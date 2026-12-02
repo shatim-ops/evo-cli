@@ -6,7 +6,9 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"sort"
 	"strconv"
@@ -496,12 +498,11 @@ func (s *Registry) planPgDelete(ctx context.Context, args map[string]any) (*Plan
 			if err != nil {
 				msg := fmt.Sprintf("delete cluster: %v", err)
 				switch {
-				case strings.Contains(msg, "force flag"):
-					// A FAILED cluster: the public API takes no force (`?force=true`
-					// is 415 at the gateway, register CRD-19; release audit re-run,
-					// N-13).
-					return errResult(clierrors.New(clierrors.CodeAPIError, msg,
-						i18n.T("Cloud.ru deletes a FAILED cluster only with force, which its public API does not accept: delete it in the Cloud.ru console or ask support.", "Кластер в FAILED Cloud.ru удаляет только с force, а публичный API его не принимает: удалите кластер в консоли Cloud.ru или обратитесь в поддержку."))), true
+				case errors.Is(err, postgresql.ErrDeleteRequiresForce):
+					return errAnswer(clierrors.New(clierrors.CodeAPIError,
+						i18n.T("Cloud.ru refused to delete the FAILED PostgreSQL cluster (HTTP 500).", "Cloud.ru отказал в удалении кластера PostgreSQL в состоянии FAILED (HTTP 500)."),
+						i18n.T("Delete it in the Cloud.ru console or contact support.", "Удалите кластер в консоли Cloud.ru или обратитесь в поддержку.")),
+						map[string]any{apiStatusField: http.StatusInternalServerError, apiRefusedField: true}), true
 				case strings.Contains(msg, "FailedPrecondition"):
 					return errResult(clierrors.New(clierrors.CodeAPIError, msg,
 						i18n.T("The cluster is still being created (DEPLOYING): Cloud.ru deletes it through the API once it is READY. Check it with pg_get, then call pg_delete again; a cluster that ends FAILED is deleted only in the Cloud.ru console.", "Кластер ещё создаётся (DEPLOYING): через API Cloud.ru удалит его, когда он станет READY. Проверьте его через pg_get и повторите pg_delete; кластер, оказавшийся в FAILED, удаляется только в консоли Cloud.ru."))), true
