@@ -587,12 +587,6 @@ type mdChunk struct {
 	startLine int
 }
 
-type mdRefDefEntry struct {
-	label string
-	raw   string
-	line  int
-}
-
 var (
 	mdLink         = regexp.MustCompile(`\[([^\]\n]*)\]\(([^)\n]+)\)`)
 	mdRefDef       = regexp.MustCompile(`(?m)^[ ]{0,3}\[([^\]\n]+)\]:[ \t]*(?:<([^>\n]+)>|([^\s\n]+))`)
@@ -631,7 +625,7 @@ func markdownLinks(src string) []docLink {
 		src = src[end+3:]
 	}
 
-	defs := map[string]mdRefDefEntry{}
+	defs := map[string]docLink{}
 	var defKeys []string
 	for _, ch := range chunks {
 		for _, m := range mdRefDef.FindAllStringSubmatchIndex(ch.text, -1) {
@@ -646,7 +640,7 @@ func markdownLinks(src string) []docLink {
 			} else {
 				raw = ch.text[m[6]:m[7]]
 			}
-			defs[key] = mdRefDefEntry{
+			defs[key] = docLink{
 				label: label,
 				raw:   strings.TrimSpace(raw),
 				line:  ch.startLine + strings.Count(ch.text[:m[0]], "\n"),
@@ -662,14 +656,13 @@ func markdownLinks(src string) []docLink {
 	}
 	for _, key := range defKeys {
 		if !used[key] {
-			d := defs[key]
-			out = append(out, docLink{label: d.label, raw: d.raw, line: d.line})
+			out = append(out, defs[key])
 		}
 	}
 	return out
 }
 
-func linksIn(src string, start int, defs map[string]mdRefDefEntry, used map[string]bool) []docLink {
+func linksIn(src string, start int, defs map[string]docLink, used map[string]bool) []docLink {
 	type span struct{ start, end int }
 	var covered []span
 	overlaps := func(a, b int) bool {
