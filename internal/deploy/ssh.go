@@ -21,6 +21,14 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
+const (
+	defaultKeepAlive = 15 * time.Second
+	keepAliveMissed  = 3
+)
+
+// ErrHandshakeTimeout means TCP connected but the SSH handshake exceeded the attempt deadline.
+var ErrHandshakeTimeout = errors.New("SSH handshake timed out")
+
 // SSHDeployer implements Deployer using real SSH connections.
 type SSHDeployer struct {
 	client          *ssh.Client
@@ -91,7 +99,7 @@ func (d *SSHDeployer) Connect(ctx context.Context, host string, port int, user s
 		}
 		_ = conn.Close()
 		err = handshakeErr
-		if attempt.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		if errors.Is(attempt.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			return clerrors.Wrap(clerrors.CodeSSHTimeout, i18n.T("SSH handshake timed out", "истекло время согласования SSH-соединения"), i18n.T("TCP connected, but the SSH handshake did not finish.", "TCP-соединение установлено, но согласование SSH не завершилось."), ErrHandshakeTimeout)
 		}
 	}
@@ -100,13 +108,6 @@ func (d *SSHDeployer) Connect(ctx context.Context, host string, port int, user s
 	}
 	return classifyDialError(err)
 }
-
-var ErrHandshakeTimeout = errors.New("SSH handshake timed out")
-
-const (
-	defaultKeepAlive = 15 * time.Second
-	keepAliveMissed  = 3
-)
 
 // keepAlive probes the connection the way OpenSSH's ServerAliveInterval
 // does and closes it when the server stops answering. Without it a link that

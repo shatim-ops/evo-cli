@@ -16,12 +16,12 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 )
 
-func TestConnectSilentHandshake_D6_D13_D14_D69(t *testing.T) {
+func TestConnectSilentHandshake_D69(t *testing.T) {
 	for _, scenario := range []string{"attempt timeout", "parent cancellation", "parent deadline"} {
 		t.Run(scenario, func(t *testing.T) {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
-				t.Fatalf("D6/D13/D14/D69 listen: %v", err)
+				t.Fatalf("D69 listen: %v", err)
 			}
 			defer listener.Close()
 			key, pub := clientKeyPair(t)
@@ -47,19 +47,19 @@ func TestConnectSilentHandshake_D6_D13_D14_D69(t *testing.T) {
 			}()
 			deadline := time.Now().Add(4 * time.Second)
 			if err := listener.(*net.TCPListener).SetDeadline(deadline); err != nil {
-				t.Fatalf("D6/D13/D14/D69 accept deadline: %v", err)
+				t.Fatalf("D69 accept deadline: %v", err)
 			}
 			peer, err := listener.Accept()
 			if err != nil {
-				t.Fatalf("D6/D13/D14/D69 accept: %v", err)
+				t.Fatalf("D69 accept: %v", err)
 			}
 			defer peer.Close()
 			if err := peer.SetReadDeadline(deadline); err != nil {
-				t.Fatalf("D6/D13/D14/D69 read deadline: %v", err)
+				t.Fatalf("D69 read deadline: %v", err)
 			}
 			reader := bufio.NewReader(peer)
 			if _, err := reader.ReadString('\n'); err != nil {
-				t.Fatalf("D6/D13/D14/D69 client SSH banner: %v", err)
+				t.Fatalf("D69 client SSH banner: %v", err)
 			}
 			if scenario == "parent cancellation" {
 				cancel()
@@ -67,22 +67,26 @@ func TestConnectSilentHandshake_D6_D13_D14_D69(t *testing.T) {
 			select {
 			case err := <-finished:
 				if codeOf(err) != clerrors.CodeSSHTimeout || !errors.Is(err, want) {
-					t.Fatalf("D6/D13/D14/D69 got %v, want SSH_TIMEOUT wrapping %v", err, want)
+					t.Fatalf("D69 got %v, want SSH_TIMEOUT wrapping %v", err, want)
 				}
 			case <-time.After(time.Until(deadline)):
-				t.Fatal("D6/D13/D14/D69 handshake did not return")
+				t.Fatal("D69 handshake did not return")
 			}
 			if _, err := reader.ReadByte(); err != io.EOF {
-				t.Fatalf("D6/D13/D14/D69 peer read: %v, want EOF", err)
+				t.Fatalf("D69 peer read: %v, want EOF", err)
 			}
 			if scenario == "attempt timeout" {
 				server := newTestSSHServer(t, pub, okHandler)
 				host, port := server.hostPort(t)
 				if err := client.Connect(ctx, host, port, "user1", key, ""); err != nil {
-					t.Fatalf("D6/D13/D14/D69 retry failed: %v", err)
+					t.Fatalf("D69 retry failed: %v", err)
 				}
 				if _, err := client.Exec(ctx, "true"); err != nil {
-					t.Fatalf("D6/D13/D14/D69 retry session unusable: %v", err)
+					t.Fatalf("D69 retry session unusable: %v", err)
+				}
+				time.Sleep(3 * client.connectTimeout)
+				if _, err := client.Exec(ctx, "true"); err != nil {
+					t.Fatalf("D69 retry session unusable after the attempt deadline: %v", err)
 				}
 			}
 		})
