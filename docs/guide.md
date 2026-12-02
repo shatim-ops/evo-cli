@@ -311,7 +311,10 @@ evo destroy
   групп. Свою группу задаёт `security_group:` в `.evo.yaml` (имя или
   UUID; список — `evo vpc security-groups`).
 - В `evo deploy --dry-run --json` откройте `preview.details.port_rules`,
-  в ответе MCP `deploy` — `port_rules`. При `status: "checked"` массив
+  в ответе MCP `deploy` — `port_rules`. Это объект с полями `status`,
+  `source`, `rules` и `lines`. В превью `destroy` по `vm_id` или `name`
+  поле `port_rules` по-прежнему содержит массив строк (`[]string`) с
+  описанием удаляемых и сохраняемых правил. В превью `deploy` при `status: "checked"` массив
   `rules` описывает каждый опубликованный порт для источника `source`.
   Например, `80/tcp` с `action: "reuse"` и `destroy_action: "keep"`
   означает, что deploy использует существующее правило и оно останется

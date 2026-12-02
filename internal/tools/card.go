@@ -135,7 +135,7 @@ var cardNotes = map[string][]string{
 		"A Container App's `name` is an RFC 1123 label: lowercase letters, digits and '-', 1-63 characters.",
 	},
 	"deploy": {
-		"Before consent, `deploy` reports `port_rules` for published compose ports. A checked rule names its action and, when reused, its cleanup outcome.",
+		"In a `deploy` preview, `port_rules` is an object with `status`, `source`, `rules` and `lines`. A checked rule names its action and cleanup outcome when reused. In a `destroy` preview by `vm_id` or `name`, `port_rules` remains an array of strings describing rules to delete or keep.",
 		"`deploy` reaches the VM over SSH: outbound port 22 must be open from the machine evo runs on.",
 		"`deploy` refuses the compose file of another deployment of its directory; the VM is `evo-<project_name>`: the project name of evo's configuration, else the directory's name.",
 		"One `deploy` at a time in a directory: another answers `STATE_LOCKED`; wait for the first.",

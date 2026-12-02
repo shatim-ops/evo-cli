@@ -29,6 +29,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/sizer"
 	"github.com/shatim-ops/evo-cli/internal/state"
 	"github.com/shatim-ops/evo-cli/internal/verify"
@@ -156,7 +157,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		probed, reach := e.ReachSSH(ctx, existing.VMIP)
 		preview := redeployPreview(existing, e.projectOf(existing), e.projectFrom(existing),
 			existing.ComposeHash != project.Hash, opts.Force, probed, reach)
-		if opts.Gate == nil {
+		if opts.Gate == nil && (opts.DryRun || !opts.Yes) {
 			u := DeployUpdate{Deployment: *existing, state: stateFile, compose: project}
 			ports, err := e.UpdatePortPreview(ctx, &u, opts.Cidr, false)
 			if err != nil {
@@ -858,12 +859,17 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	if opts.Gate != nil {
 		proceed, err = opts.Gate(context.WithValue(ctx, deployNetworkKey{}, network), nil)
 	} else {
-		ports := network.portPreview(ctx, e.Cloud, stateFile, nil, project, opts.Cidr)
-		if len(project.Ports)+len(project.UDPPorts) > 0 && ctx.Err() != nil {
-			return state.DeploymentRecord{}, ctx.Err()
+		var ports *sgrules.PortPreview
+		if opts.DryRun || !opts.Yes {
+			ports = network.portPreview(ctx, e.Cloud, stateFile, nil, project, opts.Cidr)
+			if len(project.Ports)+len(project.UDPPorts) > 0 && ctx.Err() != nil {
+				return state.DeploymentRecord{}, ctx.Err()
+			}
 		}
 		preview := e.deployPreview(ctx, req, imgDetail, diskType.ID, network, project.Ports, project.UDPPorts, opts.Cidr)
-		addPortPreview(&preview, ports)
+		if ports != nil {
+			addPortPreview(&preview, ports)
+		}
 		proceed, err = confirm.Ask(ctx, preview, e.confirmOptions(opts.Yes, opts.DryRun, opts.NonInteractive))
 	}
 	if err != nil {

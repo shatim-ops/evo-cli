@@ -146,6 +146,28 @@ func ruleReads(c *faultCloud) int {
 	return n
 }
 
+type groupWithEmbeddedRules struct{ *faultCloud }
+
+func (c groupWithEmbeddedRules) ListSecurityGroups(ctx context.Context, project string) ([]*provision.SecurityGroup, error) {
+	groups, err := c.faultCloud.ListSecurityGroups(ctx, project)
+	if err == nil {
+		groups[0].Rules = []provision.SGRule{{Direction: "ingress", IPProtocol: "tcp", PortRange: "22:22"}}
+	}
+	return groups, err
+}
+
+func TestD69_ConfirmedDeployReadsPortRulesOnlyForExecution(t *testing.T) {
+	c := groupWithEmbeddedRules{&faultCloud{}}
+	r, _ := portRegistry(t, c, `["80:80"]`)
+	for _, force := range []bool{false, true} {
+		before := ruleReads(c.faultCloud)
+		m, text, failed := callNamed(t, r, "deploy", map[string]any{"confirmed": true, "force": force})
+		if n := ruleReads(c.faultCloud) - before; failed || m["status"] != "ok" || n != 1 {
+			t.Fatalf("D69 confirmed deploy force=%t: %d rule reads; %s", force, n, text)
+		}
+	}
+}
+
 func TestD35_D105_DeployPreviewAndCleanupOfMixedPorts(t *testing.T) {
 	initial := []provision.SGRule{{ID: faultID(80), Direction: "ingress", IPProtocol: "tcp", PortRange: "80:80", RemoteIPPrefix: sgrules.Anywhere, State: "created"}}
 	cloud := &faultCloud{rules: slices.Clone(initial)}

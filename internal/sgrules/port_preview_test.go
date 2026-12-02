@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -87,25 +88,51 @@ func TestD6_PortPreviewHumanAndWireLanguages(t *testing.T) {
 }
 
 func TestD52_PortPreviewMatchesOpen(t *testing.T) {
-	for _, tc := range []struct{ name, proto, ports, source, direction, status, want string }{
-		{"exact", "tcp", "80:80", Anywhere, "ingress", "created", reuse},
-		{"range and wider source", "any", "1:100", Anywhere, "ingress", "created", reuse},
-		{"narrow source", "tcp", "80", "192.0.2.1/32", "ingress", "", create},
-		{"egress", "tcp", "80", Anywhere, "egress", "", create},
-		{"deleting", "tcp", "80", Anywhere, "ingress", "deleting", create},
-		{"different protocol", "udp", "80", Anywhere, "ingress", "", create},
+	rule := func(proto, ports, source, direction, status string) provision.SGRule {
+		return provision.SGRule{ID: "old", IPProtocol: proto, PortRange: ports, RemoteIPPrefix: source, Direction: direction, State: status}
+	}
+	for _, tc := range []struct {
+		name                 string
+		rule                 provision.SGRule
+		tcpAction, udpAction string
+	}{
+		{"exact", rule("tcp", "80:80", Anywhere, "ingress", "created"), reuse, ""},
+		{"range and wider source", rule("any", "1:100", Anywhere, "ingress", "created"), reuse, ""},
+		{"narrow source", rule("tcp", "80", "192.0.2.1/32", "ingress", ""), create, ""},
+		{"egress", rule("tcp", "80", Anywhere, "egress", ""), create, ""},
+		{"deleting", rule("tcp", "80", Anywhere, "ingress", "deleting"), create, ""},
+		{"different protocol", rule("udp", "80", Anywhere, "ingress", ""), create, ""},
+		{"group only", *groupRule(t, "80:80"), groupOnly, ""},
+		{"same number TCP and UDP", rule("tcp", "80:80", Anywhere, "ingress", "created"), reuse, create},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFake()
-			r := provision.SGRule{ID: "old", Direction: tc.direction, IPProtocol: tc.proto, PortRange: tc.ports, RemoteIPPrefix: tc.source, State: tc.status}
-			f.rules["sg"] = []provision.SGRule{r}
-			p := PreviewPorts(&state.File{}, nil, "sg", []*provision.SGRule{&r}, []int{80}, nil, "192.0.2.0/24")
-			if len(p.Rules) != 1 || p.Rules[0].Action != tc.want {
-				t.Fatalf("D52 preview %v, want %s", p.Rules, tc.want)
+			f.rules["sg"] = []provision.SGRule{tc.rule}
+			tcp := []int{80}
+			var udp []int
+			want := map[string]string{"80/tcp": tc.tcpAction}
+			if tc.udpAction != "" {
+				udp = []int{80}
+				want["80/udp"] = tc.udpAction
 			}
-			res := Open(context.Background(), f, "p", "sg", []int{80}, nil, p.Source, "vm", &state.DeploymentRecord{})
-			if (tc.want == create) != slices.Contains(res.Opened, "80") || (tc.want == reuse) != slices.Contains(res.AlreadyOpen, "80") {
-				t.Errorf("D52 preview %s, execution %+v", tc.want, res)
+			p := PreviewPorts(&state.File{}, nil, "sg", []*provision.SGRule{&tc.rule}, tcp, udp, "192.0.2.0/24")
+			preview := map[string]string{}
+			for _, r := range p.Rules {
+				preview[r.Port] = r.Action
+			}
+			res := Open(t.Context(), f, "p", "sg", tcp, udp, p.Source, "vm", &state.DeploymentRecord{})
+			applied := map[string]string{}
+			for _, port := range res.Opened {
+				applied[KeyOf(port)] = create
+			}
+			for _, port := range res.AlreadyOpen {
+				applied[KeyOf(port)] = reuse
+			}
+			for _, port := range res.OnlyFromGroups {
+				applied[KeyOf(port.Port)] = groupOnly
+			}
+			if len(p.Rules) != len(want) || len(res.Opened)+len(res.AlreadyOpen)+len(res.OnlyFromGroups) != len(want) || !maps.Equal(preview, want) || !maps.Equal(applied, want) {
+				t.Errorf("D52 preview %v, execution %+v, want %v", p.Rules, res, want)
 			}
 		})
 	}

@@ -15,10 +15,26 @@ import (
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
+
+func TestDeployGateWarnsAboutSSHWhenPreviewTokenFails(t *testing.T) {
+	e, _ := newTestEngine(t, &mockCloudAPI{}, newMockDeployer())
+	e.Auth = &mockTokenProvider{err: errors.New("token unavailable")}
+	var out bytes.Buffer
+	e.Printer = output.NewWithWriter(&out, output.ModePlain, false)
+	network := vmNetwork{SecurityGroupID: "sg", group: &provision.SecurityGroup{
+		ID: "sg", Name: "web", Rules: []provision.SGRule{{Direction: "ingress", IPProtocol: "tcp", PortRange: "80:80"}},
+	}}
+	ctx := context.WithValue(t.Context(), deployNetworkKey{}, network)
+	p := &CreatePreview{ProjectID: "p", VM: &deployplan.VMSpec{}}
+	if err := e.previewNetwork(ctx, p, nil, nil, ""); err != nil || strings.Count(out.String(), groupNoSSHWarning("web")) != 1 {
+		t.Fatalf("missing SSH warning from the selected group: %q, %v", out.String(), err)
+	}
+}
 
 // The create API answers 500 to UUIDs and to a request without an interface
 // (seen live on 2026-10-14), so deploy must send names and a zone-matched

@@ -206,18 +206,21 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 	ctx, cancel := context.WithTimeout(parent, networkCheckTimeout)
 	defer cancel()
 	tok, err := e.Auth.Token(ctx)
-	if err != nil {
-		return parent.Err()
+	if err == nil {
+		e.Cloud.SetToken(tok.Value)
 	}
-	e.Cloud.SetToken(tok.Value)
-	quiet := *e
-	quiet.Printer = output.NewWithWriter(io.Discard, output.ModeJSON, false)
-	// The live CLI has selected the VM's actual group before entering its
-	// gate. Use that selection for both the warning and the port preview.
+	// The live deploy has already authenticated and selected the VM's
+	// group. Its SSH warning still applies if the token refresh fails.
 	n, selected := ctx.Value(deployNetworkKey{}).(vmNetwork)
 	if selected {
 		n.warnGroupRules(ctx, e)
-	} else {
+	}
+	if err != nil {
+		return parent.Err()
+	}
+	quiet := *e
+	quiet.Printer = output.NewWithWriter(io.Discard, output.ModeJSON, false)
+	if !selected {
 		n, err = quiet.selectNetwork(ctx, p.ProjectID, p.VM.Zone.ID)
 	}
 	if parent.Err() != nil {

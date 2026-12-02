@@ -17,6 +17,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 type mixedPreviewCloud struct {
@@ -27,6 +28,72 @@ type mixedPreviewCloud struct {
 func (c mixedPreviewCloud) ListSecurityGroupRules(context.Context, string) ([]*provision.SGRule, error) {
 	c.reads.Add(1)
 	return []*provision.SGRule{{ID: "external", IPProtocol: "tcp", Direction: "ingress", PortRange: "80:80", Description: "private cloud text"}}, nil
+}
+
+func TestD13_TargetedDestroyPortRulesInHumanPreview(t *testing.T) {
+	w := withParityWorld(t)
+	_, done := recordDeployment(t, w)
+	t.Cleanup(done)
+	path := state.DefaultPath(w.dir)
+	sf, err := state.Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sg = "00000000-0000-0000-0000-0000000000c1"
+	d := sf.ActiveDeployment()
+	d.SecurityGroupID = sg
+	d.OpenedRules = []state.SGRule{
+		{ID: "rule-80", SecurityGroupID: sg, Port: "80/tcp"},
+		{ID: "rule-443", SecurityGroupID: sg, Port: "443/tcp"},
+	}
+	sf.UpsertDeployment(state.DeploymentRecord{ID: "other", VMID: parityStoppedVM, Status: "running",
+		ProjectID: pvProject, SecurityGroupID: sg, SecurityGroupPorts: []string{"443/tcp"}})
+	if err := state.Write(path, sf); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"delete rule rule-80 (port 80) in security group " + sg,
+		"keep port 443 in security group " + sg + " (still needed by deployment other)"}
+	server := parityServers(t).stdio
+	deploy := stdioDetails(t, server, "deploy", map[string]any{})
+	ports, ok := deploy["port_rules"].(map[string]any)
+	if !ok || ports["status"] == nil || ports["source"] == nil || ports["rules"] == nil || ports["lines"] == nil {
+		t.Fatalf("D13 deploy port_rules object: %v", deploy)
+	}
+	for _, target := range []struct{ key, value string }{{"vm_id", parityVM}, {"name", "web"}} {
+		t.Run(target.key, func(t *testing.T) {
+			resp := stdioDetails(t, server, "destroy", map[string]any{target.key: target.value})
+			if !reflect.DeepEqual(resp["port_rules"], []any{want[0], want[1]}) {
+				t.Fatalf("D13 targeted destroy port_rules array: %v", resp)
+			}
+			lines := strings.Join(toolPreview("destroy", resp).Lines, "\n")
+			newProcess()
+			code, out, errOut := runCLI(t, "", "tools", "call", "destroy", "--arg", target.key+"="+target.value, "--dry-run")
+			if code != 0 {
+				t.Fatalf("D13 targeted destroy dry run: %d, %s", code, errOut)
+			}
+			for _, line := range want {
+				if !strings.Contains(lines, line) {
+					t.Errorf("D13 toolPreview missing %q: %s", line, lines)
+				}
+				if !strings.Contains(out, line) {
+					t.Errorf("D13 human dry run missing %q: %s", line, out)
+				}
+			}
+		})
+	}
+}
+
+func TestDeployPreviewShowsUnrecognizedPortRulesVerbatim(t *testing.T) {
+	for _, raw := range []any{
+		[]string{"unrecognized rule"},
+		map[string]any{"status": "future_status", "rules": []any{}},
+		map[string]any{"status": "checked", "rules": "unexpected field type"},
+	} {
+		resp := map[string]any{"port_rules": raw}
+		if got, want := toolPreview("deploy", resp).Lines, argLines(resp); !reflect.DeepEqual(got, want) {
+			t.Errorf("lost port_rules in the human preview: %v, want %v", got, want)
+		}
+	}
 }
 
 func TestD6_D13_D14_DeployPortPlanAcrossCLIAndMCP(t *testing.T) {
