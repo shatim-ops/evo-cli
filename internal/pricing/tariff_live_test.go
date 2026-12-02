@@ -170,9 +170,7 @@ func htmlAttr(rawTag, want string) string {
 		return ""
 	}
 	s := rawTag[1 : len(rawTag)-1]
-	if strings.HasSuffix(s, "/") {
-		s = s[:len(s)-1]
-	}
+	s = strings.TrimSuffix(s, "/")
 	i := 0
 	for i < len(s) && isHTMLSpace(s[i]) {
 		i++
