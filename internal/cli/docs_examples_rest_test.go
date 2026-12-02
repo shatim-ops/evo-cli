@@ -427,12 +427,22 @@ func checkMCPJSON(root *cobra.Command, body string) error {
 // TestDocsExamples_Links checks relative links and heading anchors between
 // the user docs. Generated command pages are targets only.
 func TestDocsExamples_Links(t *testing.T) {
+	n, errs := validateDocLinks(repoRoot, userDocs)
+	for _, msg := range errs {
+		t.Error(msg)
+	}
+	if n < 20 {
+		t.Fatalf("only %d relative links parsed", n)
+	}
+}
+
+func validateDocLinks(root string, docs []string) (int, []string) {
 	anchors := map[string]map[string]bool{}
 	headingAnchors := func(rel string) map[string]bool {
 		if a, ok := anchors[rel]; ok {
 			return a
 		}
-		b, err := os.ReadFile(filepath.Join(repoRoot, rel))
+		b, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {
 			return nil
 		}
@@ -441,9 +451,16 @@ func TestDocsExamples_Links(t *testing.T) {
 		return a
 	}
 	var n int
+	var errs []string
 	foundMigrationLink := false
-	for _, rel := range userDocs {
-		text := string(mustReadRepo(t, rel))
+	readmeChangelogLinks := 0
+	for _, rel := range docs {
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", rel, err))
+			continue
+		}
+		text := string(b)
 		for _, lnk := range markdownLinks(text) {
 			if skipDocLink(lnk.raw) {
 				continue
@@ -453,32 +470,109 @@ func TestDocsExamples_Links(t *testing.T) {
 			if rel == "README.md" && lnk.label == "Миграция в CHANGELOG" {
 				foundMigrationLink = true
 				if target != "CHANGELOG.md" || frag != "миграция" {
-					t.Errorf("%s:%d: the 1.9.1 migration link must point to CHANGELOG.md#миграция, got %q", rel, lnk.line, lnk.raw)
+					errs = append(errs, fmt.Sprintf("%s:%d: the 1.9.1 migration link must point to CHANGELOG.md#миграция, got %q", rel, lnk.line, lnk.raw))
 				}
 			}
-			full := filepath.Join(repoRoot, target)
+			full := filepath.Join(root, target)
 			st, err := os.Stat(full)
 			if err != nil || st.IsDir() {
-				t.Errorf("%s:%d: %s does not resolve (%s)", rel, lnk.line, lnk.raw, target)
+				errs = append(errs, fmt.Sprintf("%s:%d: %s does not resolve (%s)", rel, lnk.line, lnk.raw, target))
 				continue
+			}
+			if rel == "README.md" && target == "CHANGELOG.md" {
+				readmeChangelogLinks++
+				if frag == "" {
+					errs = append(errs, fmt.Sprintf("%s:%d: link %q to CHANGELOG.md must include a heading anchor", rel, lnk.line, lnk.raw))
+					continue
+				}
 			}
 			if frag == "" {
 				continue
 			}
 			if !strings.HasSuffix(target, ".md") {
-				t.Errorf("%s:%d: anchor on a non-markdown file %s", rel, lnk.line, lnk.raw)
+				errs = append(errs, fmt.Sprintf("%s:%d: anchor on a non-markdown file %s", rel, lnk.line, lnk.raw))
 				continue
 			}
 			if !headingAnchors(target)[frag] {
-				t.Errorf("%s:%d: no heading #%s in %s", rel, lnk.line, frag, target)
+				errs = append(errs, fmt.Sprintf("%s:%d: no heading #%s in %s", rel, lnk.line, frag, target))
 			}
 		}
 	}
 	if !foundMigrationLink {
-		t.Error("README.md: missing link to the 1.9.1 migration in CHANGELOG.md")
+		errs = append(errs, "README.md: missing link to the 1.9.1 migration in CHANGELOG.md")
 	}
-	if n < 20 {
-		t.Fatalf("only %d relative links parsed", n)
+	if readmeChangelogLinks == 0 {
+		errs = append(errs, "README.md: missing links to CHANGELOG.md sections")
+	}
+	return n, errs
+}
+
+// TestDocsExamples_Links_ChangelogAnchors verifies that README links to
+// CHANGELOG.md (both inline and reference-style) require an existing heading
+// anchor and reject both missing and unknown anchors.
+func TestDocsExamples_Links_ChangelogAnchors(t *testing.T) {
+	changelog := "# Журнал изменений\n\n## [1.9.1] — 2026-11-27\n\n### Миграция\n\n## [1.9.0] — 2026-11-19\n\n### Миграция\n"
+	cases := []struct {
+		name      string
+		readme    string
+		wantError string
+	}{
+		{
+			name:   "existing section passes",
+			readme: "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG](CHANGELOG.md#миграция-1)\n",
+		},
+		{
+			name:      "non-existent anchor fails",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG](CHANGELOG.md#нет-такого-раздела)\n",
+			wantError: "no heading #нет-такого-раздела in CHANGELOG.md",
+		},
+		{
+			name:      "removed anchor fails",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG](CHANGELOG.md)\n",
+			wantError: `link "CHANGELOG.md" to CHANGELOG.md must include a heading anchor`,
+		},
+		{
+			name:   "reference link existing section passes",
+			readme: "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG][change-log]\n\n[change-log]: CHANGELOG.md#миграция-1\n",
+		},
+		{
+			name:      "reference link non-existent anchor fails",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG][change-log]\n\n[change-log]: CHANGELOG.md#нет-такого-раздела\n",
+			wantError: "no heading #нет-такого-раздела in CHANGELOG.md",
+		},
+		{
+			name:      "reference link removed anchor fails",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG][change-log]\n\n[change-log]: CHANGELOG.md\n",
+			wantError: `link "CHANGELOG.md" to CHANGELOG.md must include a heading anchor`,
+		},
+		{
+			name:      "collapsed reference link non-existent anchor fails",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG][]\n\n[changelog]: CHANGELOG.md#нет-такого-раздела\n",
+			wantError: "no heading #нет-такого-раздела in CHANGELOG.md",
+		},
+		{
+			name:      "shortcut reference link removed anchor fails",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG]\n\n[changelog]: CHANGELOG.md\n",
+			wantError: `link "CHANGELOG.md" to CHANGELOG.md must include a heading anchor`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "CHANGELOG.md"), changelog)
+			writeFile(t, filepath.Join(dir, "README.md"), tc.readme)
+			_, errs := validateDocLinks(dir, []string{"README.md"})
+			joined := strings.Join(errs, "\n")
+			if tc.wantError == "" {
+				if len(errs) != 0 {
+					t.Fatalf("unexpected errors:\n%s", joined)
+				}
+				return
+			}
+			if !strings.Contains(joined, tc.wantError) {
+				t.Fatalf("want error containing %q, got:\n%s", tc.wantError, joined)
+			}
+		})
 	}
 }
 
@@ -488,19 +582,39 @@ type docLink struct {
 	line  int
 }
 
-var mdLink = regexp.MustCompile(`\[([^\]\n]*)\]\(([^)\n]+)\)`)
+type mdChunk struct {
+	text      string
+	startLine int
+}
+
+type mdRefDefEntry struct {
+	label string
+	raw   string
+	line  int
+}
+
+var (
+	mdLink         = regexp.MustCompile(`\[([^\]\n]*)\]\(([^)\n]+)\)`)
+	mdRefDef       = regexp.MustCompile(`(?m)^[ ]{0,3}\[([^\]\n]+)\]:[ \t]*(?:<([^>\n]+)>|([^\s\n]+))`)
+	mdRefLink      = regexp.MustCompile(`\[([^\]\n]*)\]\[([^\]\n]*)\]`)
+	mdShortcutLink = regexp.MustCompile(`\[([^\]\n]+)\]`)
+)
+
+func normalizeRefLabel(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
 
 func markdownLinks(src string) []docLink {
 	src = strings.ReplaceAll(src, "\r\n", "\n")
-	var out []docLink
+	var chunks []mdChunk
 	line := 1
 	for {
 		i := strings.Index(src, "```")
 		if i < 0 {
-			out = append(out, linksIn(src, line)...)
+			chunks = append(chunks, mdChunk{text: src, startLine: line})
 			break
 		}
-		out = append(out, linksIn(src[:i], line)...)
+		chunks = append(chunks, mdChunk{text: src[:i], startLine: line})
 		line += strings.Count(src[:i], "\n")
 		src = src[i+3:]
 		nl := strings.IndexByte(src, '\n')
@@ -516,15 +630,114 @@ func markdownLinks(src string) []docLink {
 		line += strings.Count(src[:end], "\n")
 		src = src[end+3:]
 	}
+
+	defs := map[string]mdRefDefEntry{}
+	var defKeys []string
+	for _, ch := range chunks {
+		for _, m := range mdRefDef.FindAllStringSubmatchIndex(ch.text, -1) {
+			label := ch.text[m[2]:m[3]]
+			key := normalizeRefLabel(label)
+			if _, exists := defs[key]; exists {
+				continue
+			}
+			var raw string
+			if m[4] >= 0 {
+				raw = ch.text[m[4]:m[5]]
+			} else {
+				raw = ch.text[m[6]:m[7]]
+			}
+			defs[key] = mdRefDefEntry{
+				label: label,
+				raw:   strings.TrimSpace(raw),
+				line:  ch.startLine + strings.Count(ch.text[:m[0]], "\n"),
+			}
+			defKeys = append(defKeys, key)
+		}
+	}
+
+	var out []docLink
+	used := map[string]bool{}
+	for _, ch := range chunks {
+		out = append(out, linksIn(ch.text, ch.startLine, defs, used)...)
+	}
+	for _, key := range defKeys {
+		if !used[key] {
+			d := defs[key]
+			out = append(out, docLink{label: d.label, raw: d.raw, line: d.line})
+		}
+	}
 	return out
 }
 
-func linksIn(src string, start int) []docLink {
+func linksIn(src string, start int, defs map[string]mdRefDefEntry, used map[string]bool) []docLink {
+	type span struct{ start, end int }
+	var covered []span
+	overlaps := func(a, b int) bool {
+		for _, s := range covered {
+			if a < s.end && b > s.start {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, m := range mdRefDef.FindAllStringSubmatchIndex(src, -1) {
+		covered = append(covered, span{m[0], m[1]})
+	}
+
 	var out []docLink
 	for _, m := range mdLink.FindAllStringSubmatchIndex(src, -1) {
+		covered = append(covered, span{m[0], m[1]})
 		out = append(out, docLink{
 			label: src[m[2]:m[3]],
 			raw:   strings.TrimSpace(src[m[4]:m[5]]),
+			line:  start + strings.Count(src[:m[0]], "\n"),
+		})
+	}
+	if len(defs) == 0 {
+		return out
+	}
+
+	for _, m := range mdRefLink.FindAllStringSubmatchIndex(src, -1) {
+		if overlaps(m[0], m[1]) {
+			continue
+		}
+		label := src[m[2]:m[3]]
+		ref := src[m[4]:m[5]]
+		if ref == "" {
+			ref = label
+		}
+		key := normalizeRefLabel(ref)
+		def, ok := defs[key]
+		if !ok {
+			continue
+		}
+		covered = append(covered, span{m[0], m[1]})
+		used[key] = true
+		out = append(out, docLink{
+			label: label,
+			raw:   def.raw,
+			line:  start + strings.Count(src[:m[0]], "\n"),
+		})
+	}
+
+	for _, m := range mdShortcutLink.FindAllStringSubmatchIndex(src, -1) {
+		if overlaps(m[0], m[1]) {
+			continue
+		}
+		if m[1] < len(src) && (src[m[1]] == '(' || src[m[1]] == '[' || src[m[1]] == ':') {
+			continue
+		}
+		label := src[m[2]:m[3]]
+		key := normalizeRefLabel(label)
+		def, ok := defs[key]
+		if !ok {
+			continue
+		}
+		used[key] = true
+		out = append(out, docLink{
+			label: label,
+			raw:   def.raw,
 			line:  start + strings.Count(src[:m[0]], "\n"),
 		})
 	}
