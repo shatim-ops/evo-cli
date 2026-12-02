@@ -61,6 +61,7 @@ func renderHistory(p *output.Printer, w io.Writer, reg *tools.Registry, text str
 		Would     []historyEntry `json:"would_close"`
 		CheckNote string         `json:"check_note"`
 		Checked   *struct {
+			Gone       int            `json:"gone"`
 			Read       int            `json:"read"`
 			WouldClose int            `json:"would_close"`
 			NotChecked map[string]int `json:"not_checked"`
@@ -121,8 +122,9 @@ func renderHistory(p *output.Printer, w io.Writer, reg *tools.Registry, text str
 		for _, n := range a.Checked.NotChecked {
 			notRead += n
 		}
-		fmt.Fprintln(w, i18n.Tf("Checked: %d read by id, %d not seen by this key, %d not read.",
-			"Проверено: прочитано по id %d, этот ключ не видит %d, не прочитано %d.", a.Checked.Read, a.Checked.WouldClose, notRead))
+		fmt.Fprintln(w, i18n.Tf("Checked: %d read by id, %d confirmed deleted, %d not seen by this key, %d not read.",
+			"Проверено: прочитано по id %d, подтверждено удалений %d, этот ключ не видит %d, не прочитано %d.",
+			a.Checked.Read, a.Checked.Gone, a.Checked.WouldClose, notRead))
 		if len(a.Would) > 0 {
 			rows := make([][]string, len(a.Would))
 			for i, e := range a.Would {
