@@ -241,6 +241,10 @@ func newDeployCmd() *cobra.Command {
 		Short: i18n.T("Deploy a docker-compose project to a Cloud.ru VM", "Развернуть docker-compose проект на ВМ Cloud.ru"),
 		Long: i18n.T(`Deploy a docker-compose project to a Cloud.ru VM.
 
+The new VM is named evo-<project_name>. For example, 'project_name: Store API'
+in .evo.yaml gives evo-store-api. If no project name is configured, evo uses
+the current directory's name. Running from shop then gives evo-shop.
+
 The first run creates a VM with a floating IP, opens the compose file's ports
 in the zone's security group, installs Docker, uploads the compose file and
 runs 'docker compose up -d'. Before the VM is created it shows a preview with
@@ -248,6 +252,10 @@ the price (the Cloud.ru price calculation, else evo's estimate) and asks for
 confirmation: a question on the terminal, --yes to agree in advance,
 --dry-run for the preview only. A repeated run updates the same VM if the
 compose file changed (with --force, even if it did not).`, `Развернуть docker-compose проект на ВМ Cloud.ru.
+
+Имя новой ВМ — evo-<project_name>. Например, строка 'project_name: Store API'
+в .evo.yaml даёт имя evo-store-api. Если имя проекта не задано, evo берёт
+имя текущего каталога. При запуске из каталога shop получится evo-shop.
 
 Первый запуск создаёт ВМ с floating IP, открывает порты из compose-файла в
 группе безопасности зоны, ставит Docker, загружает compose-файл и выполняет

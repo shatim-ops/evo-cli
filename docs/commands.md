@@ -2855,6 +2855,10 @@ evo configure s3 [flags]
 ```text
 Развернуть docker-compose проект на ВМ Cloud.ru.
 
+Имя новой ВМ — evo-<project_name>. Например, строка 'project_name: Store API'
+в .evo.yaml даёт имя evo-store-api. Если имя проекта не задано, evo берёт
+имя текущего каталога. При запуске из каталога shop получится evo-shop.
+
 Первый запуск создаёт ВМ с floating IP, открывает порты из compose-файла в
 группе безопасности зоны, ставит Docker, загружает compose-файл и выполняет
 'docker compose up -d'. Перед созданием ВМ показывается превью с ценой
