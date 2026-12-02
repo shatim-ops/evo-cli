@@ -122,25 +122,45 @@ type GroupOnlyPort struct {
 // Coverage is not changed by it: no second rule is made for such a port
 // (owner's decision 12.11, variant «б») — what is said about it is.
 func GroupsOnly(rules []*provision.SGRule, proto string, port int, cidr string) []string {
-	var byAddress, byGroup []*provision.SGRule
-	for _, r := range rules {
-		switch {
-		case r == nil:
-		case r.RemoteSecurityGroup != nil:
-			byGroup = append(byGroup, r)
-		default:
-			byAddress = append(byAddress, r)
-		}
-	}
-	if covered, _ := Coverage(byAddress, proto, port, cidr); covered {
+	match := classifyPort(rules, proto, port, cidr)
+	if match.action != groupOnly {
 		return nil
 	}
-	seen := map[string]bool{}
-	var names []string
-	for _, r := range byGroup {
+	return groupNames(match.covering)
+}
+
+// classifyPort returns exactly the rules which determine Open's decision.
+// Address coverage takes precedence over access limited to another group.
+func classifyPort(rules []*provision.SGRule, proto string, port int, cidr string) portMatch {
+	var byAddress, byGroup []*provision.SGRule
+	for _, r := range rules {
 		if covered, _ := Coverage([]*provision.SGRule{r}, proto, port, cidr); !covered {
 			continue
 		}
+		if r.RemoteSecurityGroup != nil {
+			byGroup = append(byGroup, r)
+		} else {
+			byAddress = append(byAddress, r)
+		}
+	}
+	if len(byAddress) != 0 {
+		return portMatch{reuse, byAddress}
+	}
+	if len(byGroup) != 0 {
+		return portMatch{groupOnly, byGroup}
+	}
+	return portMatch{action: create}
+}
+
+type portMatch struct {
+	action   string
+	covering []*provision.SGRule
+}
+
+func groupNames(rules []*provision.SGRule) []string {
+	seen := map[string]bool{}
+	var names []string
+	for _, r := range rules {
 		name := r.RemoteSecurityGroup.Name
 		if name == "" {
 			name = r.RemoteSecurityGroup.ID
@@ -305,11 +325,11 @@ func Open(ctx context.Context, cloud provision.CloudAPI, projectID, sgID string,
 			addPort(rec, key)
 			pr := fmt.Sprintf("%d:%d", p, p)
 			label := Label(key)
-			if covered, _ := Coverage(rules, set.proto, p, source); covered || openedHere[key] {
-				if groups := GroupsOnly(rules, set.proto, p, source); len(groups) > 0 && !openedHere[key] {
+			if match := classifyPort(rules, set.proto, p, source); match.action != create || openedHere[key] {
+				if match.action == groupOnly && !openedHere[key] {
 					// Let in only from other groups: no rule is made, as
 					// before, and the port is not called open.
-					res.OnlyFromGroups = append(res.OnlyFromGroups, GroupOnlyPort{Port: label, Groups: groups})
+					res.OnlyFromGroups = append(res.OnlyFromGroups, GroupOnlyPort{Port: label, Groups: groupNames(match.covering)})
 				} else {
 					res.AlreadyOpen = append(res.AlreadyOpen, label)
 				}

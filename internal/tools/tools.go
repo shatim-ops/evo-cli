@@ -1981,6 +1981,11 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 			return "", err
 		}
 		if !u.Unchanged {
+			ports, err := eng.UpdatePortPreview(ctx, u, stringArg(args, "cidr"), s.projectBound)
+			if err != nil {
+				return "", err
+			}
+			answer["port_rules"] = ports
 			if probed, reach := eng.ReachSSH(ctx, rec.VMIP); probed {
 				answer["ssh_reachable"] = reach == nil
 				if reach != nil {
@@ -2008,6 +2013,7 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 		return "", err
 	}
 	if p != nil {
+		answer["port_rules"] = p.PortRules
 		answer["preview"] = p
 		// The keys the details of 'evo deploy --dry-run --json' had in
 		// v1.1 (cost, vm, subnet_id, security_group, open_ports, …): kept
@@ -2016,6 +2022,8 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 		for k, v := range eng.DeployDetailsV11(p) {
 			answer[k] = v
 		}
+	} else {
+		answer["port_rules"] = sgrules.UncheckedPorts(stringArg(args, "cidr"))
 	}
 	return s.deployAddressAnswer(ctx, eng, answer), nil
 }

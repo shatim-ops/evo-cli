@@ -64,6 +64,8 @@ const (
 // Values that are not known are left out rather than filled with a
 // placeholder.
 type CreatePreview struct {
+	// PortRules is returned alongside the new-VM preview by compose deploy.
+	PortRules *sgrules.PortPreview `json:"-"`
 	// Resource is what is created: vm, disk, disk_resize, pg_cluster,
 	// k8s_cluster, k8s_nodepool, k8s_addon, s3_bucket, ar_registry, ca_app,
 	// kafka_cluster, load_balancer, redis_cluster, snat_gateway, dns_zone,

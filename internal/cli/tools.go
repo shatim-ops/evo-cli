@@ -24,6 +24,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -873,6 +874,10 @@ func toolPreview(name string, resp map[string]any) confirm.Preview {
 			rest[k] = v
 		}
 	}
+	if lines := deployPortRuleLines(name, rest["port_rules"]); len(lines) > 0 {
+		p.Lines = append(p.Lines, lines...)
+		delete(rest, "port_rules")
+	}
 	// Whether evo made what a delete takes (P3), in words.
 	if prov, ok := provenanceOf(resp); ok {
 		p.Lines = append(p.Lines, engine.ProvenanceLine(prov))
@@ -912,6 +917,7 @@ func createPreview(name string, resp map[string]any) (confirm.Preview, bool) {
 		return confirm.Preview{}, false
 	}
 	p := engine.ShowCreatePreview(name, cp)
+	p.Lines = append(p.Lines, deployPortRuleLines(name, resp["port_rules"])...)
 	details := make(map[string]any, len(resp))
 	for k, v := range resp {
 		details[k] = v
@@ -921,6 +927,25 @@ func createPreview(name string, resp map[string]any) (confirm.Preview, bool) {
 	details["preview"] = cp
 	p.Details = details
 	return p, true
+}
+
+// Targeted destroy already returns port_rules as human-readable strings.
+// Only a recognized deploy object replaces the generic field in the preview.
+func deployPortRuleLines(name string, raw any) []string {
+	obj, ok := raw.(map[string]any)
+	if name != "deploy" || !ok {
+		return nil
+	}
+	var ports sgrules.PortPreview
+	b, err := json.Marshal(obj)
+	if err != nil || json.Unmarshal(b, &ports) != nil {
+		return nil
+	}
+	switch ports.Status {
+	case "checked", "not_checked", "not_applicable":
+		return ports.HumanLines()
+	}
+	return nil
 }
 
 func callSummary(tool string) string { return i18n.T("call ", "вызвать ") + tool }

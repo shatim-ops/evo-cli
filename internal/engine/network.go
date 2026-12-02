@@ -31,6 +31,11 @@ type vmNetwork struct {
 	SubnetName      string
 	SecurityGroupID string
 	SecurityGroup   string
+	group           *provision.SecurityGroup
+	gateway         string
+	listed          bool
+	rules           []*provision.SGRule
+	rulesErr        error
 }
 
 // ResolveZoneRef is the zone a person or an agent named for a new VM — its
@@ -69,6 +74,14 @@ func ResolveZoneRef(zones []*provision.AvailabilityZone, listErr error, ref stri
 // unless the project has a single candidate. The zone is zoneRef, its UUID
 // or its name (ResolveZoneRef); n.ZoneID is its UUID.
 func (e *Engine) resolveNetwork(ctx context.Context, projectID, zoneRef string) (vmNetwork, error) {
+	n, err := e.selectNetwork(ctx, projectID, zoneRef)
+	if err == nil {
+		n.warnGroupRules(ctx, e)
+	}
+	return n, err
+}
+
+func (e *Engine) selectNetwork(ctx context.Context, projectID, zoneRef string) (vmNetwork, error) {
 	n := vmNetwork{ZoneID: zoneRef}
 	zones, err := e.zoneList(ctx)
 	zone, err := ResolveZoneRef(zones, err, zoneRef)
@@ -122,7 +135,7 @@ func (e *Engine) resolveNetwork(ctx context.Context, projectID, zoneRef string) 
 						"Укажите в security_group группу этой зоны или уберите ключ: тогда evo возьмёт группу зоны по умолчанию (SSH-access_<зона>)."))
 			}
 			n.SecurityGroupID, n.SecurityGroup = g.ID, g.Name
-			e.warnGroupRules(ctx, g, gateway)
+			n.group, n.gateway = g, gateway
 			return n, nil
 		}
 		return n, clerrors.New(clerrors.CodeConfigInvalid,
@@ -137,7 +150,7 @@ func (e *Engine) resolveNetwork(ctx context.Context, projectID, zoneRef string) 
 				"в зоне %s несколько групп безопасности (%s), группы по умолчанию среди них нет: взята %s, в ней deploy откроет порты compose. Выбрать другую — security_group в .evo.yaml",
 				zoneText(n.ZoneName, zoneID), strings.Join(others, ", "), sgs[g].Name))
 		}
-		e.warnGroupRules(ctx, sgs[g], gateway)
+		n.group, n.gateway = sgs[g], gateway
 	} else {
 		return n, NoSecurityGroupError(n.ZoneName, zoneID)
 	}
@@ -240,12 +253,19 @@ func NoSecurityGroupError(zoneName, zoneID string) error {
 // not run. The rules come from the list answer, else from the rules list;
 // when neither can be read, there is no warning. A warning, not a refusal:
 // the group may be meant for it (a bastion, a VPN).
-func (e *Engine) warnGroupRules(ctx context.Context, g *provision.SecurityGroup, gateway string) {
-	rules, err := provision.GroupRules(ctx, e.Cloud, g)
-	if err != nil {
-		return
+func (n *vmNetwork) warnGroupRules(ctx context.Context, e *Engine) {
+	g := n.group
+	rules := g.Rules
+	if len(rules) == 0 {
+		listed, err := n.fullRules(ctx, e.Cloud)
+		if err != nil {
+			return
+		}
+		for _, r := range listed {
+			rules = append(rules, *r)
+		}
 	}
-	gaps := provision.CheckVMGroupRules(rules, gateway)
+	gaps := provision.CheckVMGroupRules(rules, n.gateway)
 	if gaps.NoSSH {
 		e.Printer.Warning(groupNoSSHWarning(g.Name) + i18n.T(" (security_group in .evo.yaml); without SSH deploy cannot install Docker",
 			" (security_group в .evo.yaml); без SSH deploy не установит Docker"))
@@ -253,6 +273,21 @@ func (e *Engine) warnGroupRules(ctx context.Context, g *provision.SecurityGroup,
 	if gaps.NoSystemEgress {
 		e.Printer.Warning(groupNoEgressWarning(g.Name))
 	}
+}
+
+// fullRules keeps a single bounded read (including its error) for this
+// selection. Embedded rules suffice for SSH warnings, not for coverage.
+func (n *vmNetwork) fullRules(ctx context.Context, cloud provision.CloudAPI) ([]*provision.SGRule, error) {
+	if !n.listed {
+		ctx, cancel := context.WithTimeout(ctx, networkCheckTimeout)
+		defer cancel()
+		n.rules, n.rulesErr = cloud.ListSecurityGroupRules(ctx, n.SecurityGroupID)
+		if ctx.Err() != nil {
+			n.rulesErr = ctx.Err()
+		}
+		n.listed = true
+	}
+	return n.rules, n.rulesErr
 }
 
 func groupNoSSHWarning(name string) string {

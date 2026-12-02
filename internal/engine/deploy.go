@@ -29,6 +29,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/sizer"
 	"github.com/shatim-ops/evo-cli/internal/state"
 	"github.com/shatim-ops/evo-cli/internal/verify"
@@ -154,8 +155,17 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		// Port 22 from here, before the question (M2): the update uploads
 		// over SSH and would wait for it after consent.
 		probed, reach := e.ReachSSH(ctx, existing.VMIP)
-		proceed, err := e.redeployGate(ctx, opts, redeployPreview(existing, e.projectOf(existing), e.projectFrom(existing),
-			existing.ComposeHash != project.Hash, opts.Force, probed, reach))
+		preview := redeployPreview(existing, e.projectOf(existing), e.projectFrom(existing),
+			existing.ComposeHash != project.Hash, opts.Force, probed, reach)
+		if opts.Gate == nil && (opts.DryRun || !opts.Yes) {
+			u := DeployUpdate{Deployment: *existing, state: stateFile, compose: project}
+			ports, err := e.UpdatePortPreview(ctx, &u, opts.Cidr, false)
+			if err != nil {
+				return err
+			}
+			addPortPreview(&preview, ports)
+		}
+		proceed, err := e.redeployGate(ctx, opts, preview)
 		if err != nil {
 			return err
 		}
@@ -544,6 +554,8 @@ func (e *Engine) redeployGate(ctx context.Context, opts DeployOptions, p confirm
 // deployment: it updates that deployment's VM, after consent (spec REQ-12),
 // or does nothing when the same compose file runs there.
 type DeployUpdate struct {
+	state   *state.File
+	compose *compose.Project
 	// Deployment is the record deploy updates.
 	Deployment state.DeploymentRecord
 	// ProjectID is the project of its VM.
@@ -570,8 +582,9 @@ func (e *Engine) DeployUpdateOf(force bool) *DeployUpdate {
 		return nil
 	}
 	existing := sf.ActiveComposeDeployment()
-	u := &DeployUpdate{Deployment: *existing, ProjectID: e.projectOf(existing), Creates: redeployCreates(existing)}
+	u := &DeployUpdate{state: sf, Deployment: *existing, ProjectID: e.projectOf(existing), Creates: redeployCreates(existing)}
 	if project, err := compose.Parse(e.Config.ComposeFile); err == nil {
+		u.compose = project
 		changed := existing.ComposeHash != project.Hash
 		u.ComposeChanged = &changed
 		// As Deploy skips it: a record of another project is refused
@@ -794,7 +807,16 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		return state.DeploymentRecord{}, err
 	}
 
-	network, err := e.resolveNetwork(ctx, projectID, region)
+	selectNetwork := e.resolveNetwork
+	if opts.Gate != nil {
+		// The gate's preview will inspect the chosen group before consent.
+		selectNetwork = e.selectNetwork
+	}
+	parentErr := ctx.Err()
+	network, err := selectNetwork(ctx, projectID, region)
+	if parentErr == nil && ctx.Err() != nil {
+		return state.DeploymentRecord{}, ctx.Err()
+	}
 	if err != nil {
 		return state.DeploymentRecord{}, err
 	}
@@ -835,9 +857,20 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	// it costs, and get consent (or stop here on --dry-run).
 	var proceed bool
 	if opts.Gate != nil {
-		proceed, err = opts.Gate(ctx, nil)
+		proceed, err = opts.Gate(context.WithValue(ctx, deployNetworkKey{}, network), nil)
 	} else {
-		proceed, err = confirm.Ask(ctx, e.deployPreview(ctx, req, imgDetail, diskType.ID, network, project.Ports, project.UDPPorts, opts.Cidr), e.confirmOptions(opts.Yes, opts.DryRun, opts.NonInteractive))
+		var ports *sgrules.PortPreview
+		if opts.DryRun || !opts.Yes {
+			ports = network.portPreview(ctx, e.Cloud, stateFile, nil, project, opts.Cidr)
+			if len(project.Ports)+len(project.UDPPorts) > 0 && ctx.Err() != nil {
+				return state.DeploymentRecord{}, ctx.Err()
+			}
+		}
+		preview := e.deployPreview(ctx, req, imgDetail, diskType.ID, network, project.Ports, project.UDPPorts, opts.Cidr)
+		if ports != nil {
+			addPortPreview(&preview, ports)
+		}
+		proceed, err = confirm.Ask(ctx, preview, e.confirmOptions(opts.Yes, opts.DryRun, opts.NonInteractive))
 	}
 	if err != nil {
 		return state.DeploymentRecord{}, err

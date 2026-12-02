@@ -16,6 +16,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -138,7 +139,8 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 	if err := e.completePreview(ctx, p, pick, false); err != nil {
 		return nil, err
 	}
-	if err := e.previewNetwork(ctx, p); err != nil {
+	p.PortRules = unavailablePortPreview(project, cidr)
+	if err := e.previewNetwork(ctx, p, sf, project, cidr); err != nil {
 		return nil, err
 	}
 	if p.SecurityGroup != nil {
@@ -186,31 +188,53 @@ func PlanPreview(plan *deployplan.Plan) *CreatePreview {
 	return p
 }
 
+type deployNetworkKey struct{}
+
 // previewNetwork adds to a deploy preview the subnet and the security group
 // the new VM is plugged into, and the id of its disk type: what the preview
 // of evo deploy named before the command called its tool (v1.1). Reads
 // only, best effort and bounded: a choice that fails here fails deploy at
 // its own step, with the warnings deploy prints there (not here: the
 // preview has no output of its own).
-func (e *Engine) previewNetwork(ctx context.Context, p *CreatePreview) error {
+func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *state.File, project *compose.Project, cidr string) error {
+	if err := parent.Err(); err != nil {
+		return err
+	}
 	if p.VM == nil || p.ProjectID == "" || e.Auth == nil || e.Cloud == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, networkCheckTimeout)
+	ctx, cancel := context.WithTimeout(parent, networkCheckTimeout)
 	defer cancel()
 	tok, err := e.Auth.Token(ctx)
-	if err != nil {
-		return nil
+	if err == nil {
+		e.Cloud.SetToken(tok.Value)
 	}
-	e.Cloud.SetToken(tok.Value)
+	// The live deploy has already authenticated and selected the VM's
+	// group. Its SSH warning still applies if the token refresh fails.
+	n, selected := ctx.Value(deployNetworkKey{}).(vmNetwork)
+	if selected {
+		n.warnGroupRules(ctx, e)
+	}
+	if err != nil {
+		return parent.Err()
+	}
 	quiet := *e
 	quiet.Printer = output.NewWithWriter(io.Discard, output.ModeJSON, false)
-	n, err := quiet.resolveNetwork(ctx, p.ProjectID, p.VM.Zone.ID)
+	if !selected {
+		n, err = quiet.selectNetwork(ctx, p.ProjectID, p.VM.Zone.ID)
+	}
+	if parent.Err() != nil {
+		return parent.Err()
+	}
 	var ce *clerrors.CLIError
 	switch {
 	case err == nil:
 		p.SubnetID, p.SubnetName = n.SubnetID, n.SubnetName
 		p.SecurityGroup = &NetworkRef{ID: n.SecurityGroupID, Name: n.SecurityGroup}
+		p.PortRules = n.portPreview(ctx, e.Cloud, sf, nil, project, cidr)
+		if err := parent.Err(); err != nil {
+			return err
+		}
 	case errors.As(err, &ce) && ce.Code == clerrors.CodeConfigInvalid:
 		// A zone without a subnet or a group: deploy refuses it, so the
 		// preview does, before the question (D35, G13-3). A list that
@@ -220,7 +244,58 @@ func (e *Engine) previewNetwork(ctx context.Context, p *CreatePreview) error {
 	if dt, err := quiet.resolveDiskType(ctx, p.ProjectID, defaultDiskTypeName); err == nil {
 		p.VM.Disk.TypeID = dt.ID
 	}
-	return nil
+	return parent.Err()
+}
+
+func unavailablePortPreview(project *compose.Project, cidr string) *sgrules.PortPreview {
+	if project != nil && len(project.Ports)+len(project.UDPPorts) == 0 {
+		return sgrules.NoPortChanges(cidr)
+	}
+	return sgrules.UncheckedPorts(cidr)
+}
+
+func (n *vmNetwork) portPreview(ctx context.Context, cloud provision.CloudAPI, sf *state.File, rec *state.DeploymentRecord, project *compose.Project, cidr string) *sgrules.PortPreview {
+	if project == nil || len(project.Ports)+len(project.UDPPorts) == 0 || n.SecurityGroupID == "" {
+		return unavailablePortPreview(project, cidr)
+	}
+	rules, err := n.fullRules(ctx, cloud)
+	if err != nil {
+		return sgrules.UncheckedPorts(cidr)
+	}
+	return sgrules.PreviewPorts(sf, rec, n.SecurityGroupID, rules, project.Ports, project.UDPPorts, cidr)
+}
+
+// UpdatePortPreview reads the recorded group only for a deployment this call
+// may inspect. An unreadable compose file leaves the port step unknown.
+func (e *Engine) UpdatePortPreview(parent context.Context, u *DeployUpdate, cidr string, projectBound bool) (*sgrules.PortPreview, error) {
+	rec := &u.Deployment
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
+	if u.compose == nil || rec.Status == "destroying" || rec.Status == "error" ||
+		(rec.ProjectID != "" && e.Config.ProjectID != "" && rec.ProjectID != e.Config.ProjectID) ||
+		(projectBound && (rec.ProjectID == "" || rec.ProjectID != e.Config.ProjectID)) {
+		return sgrules.UncheckedPorts(cidr), nil
+	}
+	if len(u.compose.Ports)+len(u.compose.UDPPorts) == 0 {
+		return sgrules.NoPortChanges(cidr), nil
+	}
+	if rec.SecurityGroupID == "" {
+		return sgrules.NoRecordedGroup(cidr), nil
+	}
+	if e.Auth == nil || e.Cloud == nil {
+		return sgrules.UncheckedPorts(cidr), nil
+	}
+	ctx, cancel := context.WithTimeout(parent, networkCheckTimeout)
+	defer cancel()
+	tok, err := e.Auth.Token(ctx)
+	if err != nil {
+		return sgrules.UncheckedPorts(cidr), parent.Err()
+	}
+	e.Cloud.SetToken(tok.Value)
+	n := vmNetwork{SecurityGroupID: rec.SecurityGroupID}
+	p := n.portPreview(ctx, e.Cloud, u.state, rec, u.compose, cidr)
+	return p, parent.Err()
 }
 
 // DeployDetailsV11 are the details 'evo deploy --dry-run --json' gave for a
