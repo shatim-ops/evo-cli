@@ -465,9 +465,11 @@ func validateDocLinks(root string, docs []string) (int, []string) {
 			if skipDocLink(lnk.raw) {
 				continue
 			}
-			n++
+			if !lnk.unusedDef {
+				n++
+			}
 			target, frag := resolveDocLink(rel, lnk.raw)
-			if rel == "README.md" && lnk.label == "Миграция в CHANGELOG" {
+			if !lnk.unusedDef && rel == "README.md" && lnk.label == "Миграция в CHANGELOG" {
 				foundMigrationLink = true
 				if target != "CHANGELOG.md" || frag != "миграция" {
 					errs = append(errs, fmt.Sprintf("%s:%d: the 1.9.1 migration link must point to CHANGELOG.md#миграция, got %q", rel, lnk.line, lnk.raw))
@@ -480,7 +482,9 @@ func validateDocLinks(root string, docs []string) (int, []string) {
 				continue
 			}
 			if rel == "README.md" && target == "CHANGELOG.md" {
-				readmeChangelogLinks++
+				if !lnk.unusedDef {
+					readmeChangelogLinks++
+				}
 				if frag == "" {
 					errs = append(errs, fmt.Sprintf("%s:%d: link %q to CHANGELOG.md must include a heading anchor", rel, lnk.line, lnk.raw))
 					continue
@@ -555,6 +559,29 @@ func TestDocsExamples_Links_ChangelogAnchors(t *testing.T) {
 			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG]\n\n[changelog]: CHANGELOG.md\n",
 			wantError: `link "CHANGELOG.md" to CHANGELOG.md must include a heading anchor`,
 		},
+		{
+			name:      "multiline reference definition non-existent anchor fails",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG][change-log]\n\n[change-log]:\n  CHANGELOG.md#нет-такого-раздела\n",
+			wantError: "no heading #нет-такого-раздела in CHANGELOG.md",
+		},
+		{
+			name:      "multiline reference definition removed anchor fails",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG][change-log]\n\n[change-log]:\n  CHANGELOG.md\n",
+			wantError: `link "CHANGELOG.md" to CHANGELOG.md must include a heading anchor`,
+		},
+		{
+			name:   "multiline reference definition existing section passes",
+			readme: "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG][change-log]\n\n[change-log]:\n  CHANGELOG.md#миграция-1\n",
+		},
+		{
+			name:      "unused migration definition does not satisfy visible migration link",
+			readme:    "[CHANGELOG](CHANGELOG.md#миграция-1)\n\n[Миграция в CHANGELOG]: CHANGELOG.md#миграция\n",
+			wantError: "README.md: missing link to the 1.9.1 migration in CHANGELOG.md",
+		},
+		{
+			name:   "used reference migration link passes",
+			readme: "[Миграция в CHANGELOG][mig]\n[CHANGELOG](CHANGELOG.md#миграция-1)\n\n[mig]: CHANGELOG.md#миграция\n",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -577,9 +604,10 @@ func TestDocsExamples_Links_ChangelogAnchors(t *testing.T) {
 }
 
 type docLink struct {
-	label string
-	raw   string
-	line  int
+	label     string
+	raw       string
+	line      int
+	unusedDef bool
 }
 
 type mdChunk struct {
@@ -589,7 +617,7 @@ type mdChunk struct {
 
 var (
 	mdLink         = regexp.MustCompile(`\[([^\]\n]*)\]\(([^)\n]+)\)`)
-	mdRefDef       = regexp.MustCompile(`(?m)^[ ]{0,3}\[([^\]\n]+)\]:[ \t]*(?:<([^>\n]+)>|([^\s\n]+))`)
+	mdRefDef       = regexp.MustCompile(`(?m)^[ ]{0,3}\[([^\]\n]+)\]:[ \t]*(?:\n[ \t]*)?(?:<([^>\n]+)>|([^\s\n]+))`)
 	mdRefLink      = regexp.MustCompile(`\[([^\]\n]*)\]\[([^\]\n]*)\]`)
 	mdShortcutLink = regexp.MustCompile(`\[([^\]\n]+)\]`)
 )
@@ -656,7 +684,9 @@ func markdownLinks(src string) []docLink {
 	}
 	for _, key := range defKeys {
 		if !used[key] {
-			out = append(out, defs[key])
+			d := defs[key]
+			d.unusedDef = true
+			out = append(out, d)
 		}
 	}
 	return out

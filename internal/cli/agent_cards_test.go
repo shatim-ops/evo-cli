@@ -131,7 +131,8 @@ func validateAuthCardCheckResults(card, historyPath string) []string {
 		}
 		producedValues[val] = true
 		// checkNotSeen is returned in live[].check_result and reported via would_close;
-		// the card must document would_close and may also list not_seen explicitly.
+		// the card must document would_close and may also list not_seen explicitly,
+		// without requiring a product card.go text change here.
 		if name == "checkNotSeen" {
 			continue
 		}
