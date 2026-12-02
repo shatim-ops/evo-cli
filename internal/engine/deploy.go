@@ -1890,6 +1890,9 @@ func sshDiagnosis(err error, ip string) string {
 	if err == nil {
 		return ""
 	}
+	if stderrors.Is(err, deploy.ErrHandshakeTimeout) {
+		return i18n.Tf("Diagnosis: port 22 of %s accepted TCP, but the SSH handshake did not finish in time.", "Диагноз: порт 22 адреса %s принял TCP-соединение, но согласование SSH не завершилось в срок.", ip)
+	}
 	var netErr net.Error
 	if stderrors.As(err, &netErr) && netErr.Timeout() {
 		return i18n.Tf("Diagnosis: port 22 of %s does not answer at all (the connection times out): the VM's network did not come up on boot, "+
