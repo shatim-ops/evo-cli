@@ -582,6 +582,30 @@ func TestDocsExamples_Links_ChangelogAnchors(t *testing.T) {
 			name:   "used reference migration link passes",
 			readme: "[Миграция в CHANGELOG][mig]\n[CHANGELOG](CHANGELOG.md#миграция-1)\n\n[mig]: CHANGELOG.md#миграция\n",
 		},
+		{
+			name:      "html commented shortcut migration link with single-line definition fails",
+			readme:    "<!-- [Миграция в CHANGELOG] -->\n[CHANGELOG](CHANGELOG.md#миграция-1)\n\n[Миграция в CHANGELOG]: CHANGELOG.md#миграция\n",
+			wantError: "README.md: missing link to the 1.9.1 migration in CHANGELOG.md",
+		},
+		{
+			name:      "multiline html commented reference migration link with multiline definition fails",
+			readme:    "<!--\n[Миграция в CHANGELOG][mig]\n-->\n[CHANGELOG](CHANGELOG.md#миграция-1)\n\n[mig]:\n  CHANGELOG.md#миграция\n",
+			wantError: "README.md: missing link to the 1.9.1 migration in CHANGELOG.md",
+		},
+		{
+			name:      "inline code migration link with definition fails",
+			readme:    "`[Миграция в CHANGELOG]`\n[CHANGELOG](CHANGELOG.md#миграция-1)\n\n[Миграция в CHANGELOG]: CHANGELOG.md#миграция\n",
+			wantError: "README.md: missing link to the 1.9.1 migration in CHANGELOG.md",
+		},
+		{
+			name:      "fenced code migration link with definition fails",
+			readme:    "```markdown\n[Миграция в CHANGELOG][mig]\n```\n[CHANGELOG](CHANGELOG.md#миграция-1)\n\n[mig]: CHANGELOG.md#миграция\n",
+			wantError: "README.md: missing link to the 1.9.1 migration in CHANGELOG.md",
+		},
+		{
+			name:   "visible reference migration link with multiline definition passes",
+			readme: "<!-- hidden comment -->\n[Миграция в CHANGELOG][mig]\n[CHANGELOG](CHANGELOG.md#миграция-1)\n\n[mig]:\n  CHANGELOG.md#миграция\n",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -626,6 +650,73 @@ func normalizeRefLabel(s string) string {
 	return strings.ToLower(strings.Join(strings.Fields(s), " "))
 }
 
+// maskNonLinkMarkdown blanks HTML comments (<!-- ... -->) and bracketed inline
+// code spans while preserving newlines so link line numbers remain exact and
+// commented-out or code-quoted Markdown is never treated as a visible link.
+func maskNonLinkMarkdown(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	mask := func(seg string) {
+		for j := 0; j < len(seg); j++ {
+			if seg[j] == '\n' {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+			}
+		}
+	}
+	for i := 0; i < len(src); {
+		if src[i] == '`' {
+			k := 0
+			for i+k < len(src) && src[i+k] == '`' {
+				k++
+			}
+			closeStart := -1
+			for j := i + k; j < len(src); {
+				if src[j] != '`' {
+					j++
+					continue
+				}
+				run := 0
+				for j+run < len(src) && src[j+run] == '`' {
+					run++
+				}
+				if run == k {
+					closeStart = j
+					break
+				}
+				j += run
+			}
+			if closeStart >= 0 {
+				end := closeStart + k
+				seg := src[i:end]
+				if strings.ContainsAny(seg, "[]()<>") {
+					mask(seg)
+				} else {
+					b.WriteString(seg)
+				}
+				i = end
+				continue
+			}
+			b.WriteString(src[i : i+k])
+			i += k
+			continue
+		}
+		if strings.HasPrefix(src[i:], "<!--") {
+			end := len(src)
+			if off := strings.Index(src[i+4:], "-->"); off >= 0 {
+				end = i + 4 + off + 3
+			}
+			mask(src[i:end])
+			i = end
+			continue
+		}
+		b.WriteByte(src[i])
+		i++
+	}
+	return b.String()
+}
+
 func markdownLinks(src string) []docLink {
 	src = strings.ReplaceAll(src, "\r\n", "\n")
 	var chunks []mdChunk
@@ -651,6 +742,10 @@ func markdownLinks(src string) []docLink {
 		}
 		line += strings.Count(src[:end], "\n")
 		src = src[end+3:]
+	}
+
+	for i := range chunks {
+		chunks[i].text = maskNonLinkMarkdown(chunks[i].text)
 	}
 
 	defs := map[string]docLink{}
