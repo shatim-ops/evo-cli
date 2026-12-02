@@ -53,16 +53,27 @@ func loadTariffSnapshot(t *testing.T, path string) tariffSnapshot {
 }
 
 var (
-	tariffTag     = regexp.MustCompile(`(?s)<script.*?</script>|<style.*?</style>|<[^>]+>`)
-	tariffVersion = regexp.MustCompile(`^Версия (\S+)$`)
-	tariffInForce = regexp.MustCompile(`^Вступление в силу: (.+)$`)
-	tariffRowNo   = regexp.MustCompile(`^\d+\.$`)
-	tariffPrice   = regexp.MustCompile(`^\d+(,\d+)?$`)
+	tariffTag        = regexp.MustCompile(`(?s)<script.*?</script>|<style.*?</style>|<[^>]+>`)
+	tariffVersion    = regexp.MustCompile(`^Версия (\S+)$`)
+	tariffInForce    = regexp.MustCompile(`^Вступление в силу: (.+)$`)
+	tariffUnitPeriod = regexp.MustCompile(`^([^/\s]+)\s*/\s*([^/\s]+)$`)
+	tariffPrice      = regexp.MustCompile(`^\d+(,\d+)?$`)
 )
 
+func isTariffTableHeader(lines []string, i int) bool {
+	if i+4 >= len(lines) {
+		return false
+	}
+	return lines[i] == "Наименование работ, услуг" &&
+		lines[i+1] == "Единица / Период тарификации" &&
+		strings.HasPrefix(lines[i+2], "Цена с НДС") &&
+		strings.HasPrefix(lines[i+3], "Цена, без НДС") &&
+		strings.HasPrefix(lines[i+4], "НДС")
+}
+
 // parseTariffPage reads a tariff page of cloud.ru/documents/tariffs: its
-// text lines carry «Версия N», «Вступление в силу: …» and a table whose
-// rows are «N.», name, unit, period, price with VAT, without VAT, VAT.
+// text lines carry «Версия N», «Вступление в силу: …» and a 5-column table
+// whose rows are name, «unit / period», price with VAT, without VAT, VAT.
 func parseTariffPage(page string) (tariffSnapshot, error) {
 	var s tariffSnapshot
 	var lines []string
@@ -71,6 +82,7 @@ func parseTariffPage(page string) (tariffSnapshot, error) {
 			lines = append(lines, l)
 		}
 	}
+	headerEnd := -1
 	for i, l := range lines {
 		if m := tariffVersion.FindStringSubmatch(l); m != nil && s.Version == "" {
 			s.Version = m[1]
@@ -78,12 +90,38 @@ func parseTariffPage(page string) (tariffSnapshot, error) {
 		if m := tariffInForce.FindStringSubmatch(l); m != nil && s.InForce == "" {
 			s.InForce = m[1]
 		}
-		if !tariffRowNo.MatchString(l) || i+5 >= len(lines) {
-			continue
+		if headerEnd < 0 && isTariffTableHeader(lines, i) {
+			headerEnd = i + 5
 		}
-		r := tariffRate{Name: lines[i+1], Unit: lines[i+2], Period: lines[i+3], WithVAT: lines[i+4], WithoutVAT: lines[i+5]}
-		if !tariffPrice.MatchString(r.WithVAT) || !tariffPrice.MatchString(r.WithoutVAT) {
-			return s, fmt.Errorf("row %s %q: the prices are %q and %q — the table changed its form", l, r.Name, r.WithVAT, r.WithoutVAT)
+	}
+	if headerEnd < 0 {
+		return s, fmt.Errorf("no 5-column tariff table header (version %q, date in force %q) — the page changed its form", s.Version, s.InForce)
+	}
+	for j := headerEnd; j < len(lines); j += 5 {
+		if j+1 >= len(lines) {
+			break
+		}
+		m := tariffUnitPeriod.FindStringSubmatch(lines[j+1])
+		if m == nil {
+			if (j+2 < len(lines) && tariffPrice.MatchString(lines[j+2])) ||
+				(j+3 < len(lines) && tariffPrice.MatchString(lines[j+3])) {
+				return s, fmt.Errorf("row %q: unit/period is %q — the table changed its form", lines[j], lines[j+1])
+			}
+			break
+		}
+		if j+4 >= len(lines) {
+			return s, fmt.Errorf("row %q: truncated row (%d trailing lines) — the table changed its form", lines[j], len(lines)-j)
+		}
+		r := tariffRate{
+			Name:       lines[j],
+			Unit:       m[1],
+			Period:     m[2],
+			WithVAT:    lines[j+2],
+			WithoutVAT: lines[j+3],
+		}
+		vat := lines[j+4]
+		if !tariffPrice.MatchString(r.WithVAT) || !tariffPrice.MatchString(r.WithoutVAT) || !tariffPrice.MatchString(vat) {
+			return s, fmt.Errorf("row %q: the prices are %q, %q and VAT %q — the table changed its form", r.Name, r.WithVAT, r.WithoutVAT, vat)
 		}
 		s.Rates = append(s.Rates, r)
 	}
@@ -91,6 +129,17 @@ func parseTariffPage(page string) (tariffSnapshot, error) {
 		return s, fmt.Errorf("no version (%q), date in force (%q) or rates (%d) — the page changed its form", s.Version, s.InForce, len(s.Rates))
 	}
 	return s, nil
+}
+
+func checkTariffSnapshot(got, want tariffSnapshot) []string {
+	var errs []string
+	if got.Version != want.Version || got.InForce != want.InForce {
+		errs = append(errs, fmt.Sprintf("%s: version %s in force %s, the snapshot has %s in force %s — a new tariff: update the card of pricing and %s together", want.URL, got.Version, got.InForce, want.Version, want.InForce, pgTariffSnapshot))
+	}
+	if fmt.Sprint(got.Rates) != fmt.Sprint(want.Rates) {
+		errs = append(errs, fmt.Sprintf("%s: the rates differ from %s\npage:     %v\nsnapshot: %v", want.URL, pgTariffSnapshot, got.Rates, want.Rates))
+	}
+	return errs
 }
 
 // The price of PostgreSQL before consent is reckoned from a tariff card
@@ -119,11 +168,8 @@ func TestLive_TariffPageMatchesSnapshot(t *testing.T) {
 		t.Fatalf("%s: %v", want.URL, err)
 	}
 	got.URL = want.URL
-	if got.Version != want.Version || got.InForce != want.InForce {
-		t.Errorf("%s: version %s in force %s, the snapshot has %s in force %s — a new tariff: update the card of pricing and %s together", want.URL, got.Version, got.InForce, want.Version, want.InForce, pgTariffSnapshot)
-	}
-	if fmt.Sprint(got.Rates) != fmt.Sprint(want.Rates) {
-		t.Errorf("%s: the rates differ from %s\npage:     %v\nsnapshot: %v", want.URL, pgTariffSnapshot, got.Rates, want.Rates)
+	for _, msg := range checkTariffSnapshot(got, want) {
+		t.Error(msg)
 	}
 }
 
@@ -149,29 +195,120 @@ func fetchTariffPage(u string) (string, error) {
 	return string(b), err
 }
 
-// The parse of a tariff page, offline: the snapshot is what the page of
-// its form gives, and a page whose table lost its prices is an error, not
-// an empty tariff.
+// The parse of a tariff page, offline: the snapshot is what the 5-column
+// page gives, a broken or truncated table fails parseTariffPage, and a
+// changed rate, version, date or row count fails checkTariffSnapshot.
 func TestTariffPage_Parse(t *testing.T) {
 	want := loadTariffSnapshot(t, pgTariffSnapshot)
-	var b strings.Builder
-	b.WriteString("<html><body><h1>Тарифы</h1><div>Версия " + want.Version + "</div><p>Вступление в силу: " + want.InForce + "</p><table>")
-	for i, r := range want.Rates {
-		fmt.Fprintf(&b, "<tr><td>%d.</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>0</td></tr>",
-			i+1, html.EscapeString(r.Name), r.Unit, r.Period, r.WithVAT, r.WithoutVAT)
+	buildPage := func(version, inForce string, rates []tariffRate) string {
+		var b strings.Builder
+		b.WriteString("<html><body><h1>Тарифы</h1><div>Версия " + version + "</div><p>Вступление в силу: " + inForce + "</p>")
+		b.WriteString(`<div role="row"><div role="columnheader">Наименование работ, услуг</div><div role="columnheader">Единица / Период тарификации</div><div role="columnheader">Цена с НДС*, руб.</div><div role="columnheader">Цена, без НДС, руб.</div><div role="columnheader">НДС* (22%), руб.</div></div>`)
+		for _, r := range rates {
+			fmt.Fprintf(&b, `<div role="row"><div role="cell">%s</div><div role="cell">%s / %s</div><div role="cell">%s</div><div role="cell">%s</div><div role="cell">0,01</div></div>`,
+				html.EscapeString(r.Name), r.Unit, r.Period, r.WithVAT, r.WithoutVAT)
+		}
+		b.WriteString(`<p>Примечание</p><p>«*» — если применимо.</p><script>var x = 'шт. / час';</script></body></html>`)
+		return b.String()
 	}
-	b.WriteString("</table><script>var x = '1.';</script></body></html>")
-	got, err := parseTariffPage(b.String())
+
+	page := buildPage(want.Version, want.InForce, want.Rates)
+	got, err := parseTariffPage(page)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Version != want.Version || got.InForce != want.InForce || fmt.Sprint(got.Rates) != fmt.Sprint(want.Rates) {
-		t.Errorf("parsed %+v, want %+v", got, want)
+	got.URL = want.URL
+	if errs := checkTariffSnapshot(got, want); len(errs) != 0 {
+		t.Fatalf("parsed %+v, want %+v: %v", got, want, errs)
 	}
-	if _, err := parseTariffPage(strings.Replace(b.String(), want.Rates[0].WithVAT, "по запросу", 1)); err == nil {
-		t.Error("a row without its price parsed without an error")
-	}
-	if _, err := parseTariffPage("<html>moved</html>"); err == nil {
-		t.Error("a page without a tariff parsed without an error")
-	}
+
+	t.Run("rejects_broken_pages", func(t *testing.T) {
+		truncatedTrailing := "<html><body><div>Версия " + want.Version + "</div><p>Вступление в силу: " + want.InForce + "</p>" +
+			"<table><thead><tr><th>Наименование работ, услуг</th><th>Единица / Период тарификации</th><th>Цена с НДС*, руб.</th><th>Цена, без НДС, руб.</th><th>НДС* (22%), руб.</th></tr></thead>" +
+			"<tbody><tr><td>" + html.EscapeString(want.Rates[0].Name) + "</td><td>" + want.Rates[0].Unit + " / " + want.Rates[0].Period + "</td><td>" + want.Rates[0].WithVAT + "</td></tr></tbody></table></body></html>"
+
+		var oldLayout strings.Builder
+		oldLayout.WriteString("<html><body><div>Версия " + want.Version + "</div><p>Вступление в силу: " + want.InForce + "</p><table>")
+		for i, r := range want.Rates {
+			fmt.Fprintf(&oldLayout, "<tr><td>%d.</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>0</td></tr>",
+				i+1, html.EscapeString(r.Name), r.Unit, r.Period, r.WithVAT, r.WithoutVAT)
+		}
+		oldLayout.WriteString("</table></body></html>")
+
+		cases := []struct {
+			name string
+			html string
+		}{
+			{
+				name: "missing_price",
+				html: strings.Replace(page, want.Rates[0].WithVAT, "по запросу", 1),
+			},
+			{
+				name: "truncated_row_missing_vat",
+				html: strings.Replace(page, `<div role="cell">0,01</div>`, "", 1),
+			},
+			{
+				name: "truncated_trailing_row",
+				html: truncatedTrailing,
+			},
+			{
+				name: "broken_unit_period",
+				html: strings.Replace(page, want.Rates[0].Unit+" / "+want.Rates[0].Period, want.Rates[0].Unit, 1),
+			},
+			{
+				name: "old_7_column_layout",
+				html: oldLayout.String(),
+			},
+			{
+				name: "no_tariff_page",
+				html: "<html>moved</html>",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if parsed, err := parseTariffPage(tc.html); err == nil {
+					t.Errorf("%s: parsed without an error: %+v", tc.name, parsed)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects_snapshot_drift", func(t *testing.T) {
+		wrongRate := append([]tariffRate(nil), want.Rates...)
+		wrongRate[0].WithVAT = "9,99999"
+
+		cases := []struct {
+			name string
+			html string
+		}{
+			{
+				name: "wrong_rate",
+				html: buildPage(want.Version, want.InForce, wrongRate),
+			},
+			{
+				name: "truncated_table_dropped_row",
+				html: buildPage(want.Version, want.InForce, want.Rates[:len(want.Rates)-1]),
+			},
+			{
+				name: "changed_version",
+				html: buildPage("999999", want.InForce, want.Rates),
+			},
+			{
+				name: "changed_in_force",
+				html: buildPage(want.Version, "1 октября 2026 г.", want.Rates),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				parsed, err := parseTariffPage(tc.html)
+				if err != nil {
+					t.Fatalf("%s: expected parseTariffPage to succeed before snapshot comparison, got error: %v", tc.name, err)
+				}
+				parsed.URL = want.URL
+				if errs := checkTariffSnapshot(parsed, want); len(errs) == 0 {
+					t.Errorf("%s: snapshot check passed on drifted tariff: %+v", tc.name, parsed)
+				}
+			})
+		}
+	})
 }
