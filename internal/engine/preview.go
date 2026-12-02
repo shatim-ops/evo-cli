@@ -166,6 +166,11 @@ func (e *Engine) deployPreview(ctx context.Context, req provision.CreateVMReques
 	}
 }
 
+func addPortPreview(p *confirm.Preview, ports *sgrules.PortPreview) {
+	p.Details.(map[string]any)["port_rules"] = ports
+	p.Lines = append(p.Lines, ports.HumanLines()...)
+}
+
 // flavorText is the flavor of a preview: its name and, when known, its
 // size, the guaranteed share of a vCPU, the GPUs and spot — each only as
 // the catalogue says it (С5: no field, no word).

@@ -194,10 +194,11 @@ func withAnswerDetails(err error, text, tool string) error {
 func engineGate(cmd *cobra.Command, tool string, yes, noPrompt bool) func(context.Context, string, *confirm.Preview) (bool, error) {
 	return func(ctx context.Context, answer string, human *confirm.Preview) (bool, error) {
 		var p confirm.Preview
+		resp := parseObject(answer)
 		if human != nil {
 			p = *human
+			p.Lines = append(p.Lines, portRuleLines(resp["port_rules"])...)
 		} else {
-			resp := parseObject(answer)
 			p = toolPreview(tool, resp)
 			if cp, ok := createPreview(tool, resp); ok {
 				p = cp
@@ -207,7 +208,7 @@ func engineGate(cmd *cobra.Command, tool string, yes, noPrompt bool) func(contex
 		p.Details = json.RawMessage(answer)
 		opts := confirm.Options{Yes: yes, DryRun: flagDryRun, NoPrompt: noPrompt, JSON: flagJSON,
 			Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr()}
-		if interrupted, cut := parseObject(answer)["interrupted"]; cut {
+		if interrupted, cut := resp["interrupted"]; cut {
 			// The question names an address an earlier run asked for with
 			// no answer: only a person says whether to reserve another, as
 			// for a cut call of a tool (invokeTool).
@@ -250,7 +251,8 @@ in the zone's security group, installs Docker, uploads the compose file and
 runs 'docker compose up -d'. Before the VM is created it shows a preview with
 the price (the Cloud.ru price calculation, else evo's estimate) and asks for
 confirmation: a question on the terminal, --yes to agree in advance,
---dry-run for the preview only. A repeated run updates the same VM if the
+--dry-run for the preview only. The preview lists which port rules deploy
+will create or reuse and which existing rules cleanup will keep. A repeated run updates the same VM if the
 compose file changed (with --force, even if it did not).`, `Развернуть docker-compose проект на ВМ Cloud.ru.
 
 Имя новой ВМ — evo-<project_name>. Например, строка 'project_name: Store API'
@@ -261,7 +263,9 @@ compose file changed (with --force, even if it did not).`, `Развернуть
 группе безопасности зоны, ставит Docker, загружает compose-файл и выполняет
 'docker compose up -d'. Перед созданием ВМ показывается превью с ценой
 (расчёт Cloud.ru, иначе оценка evo) и запрашивается подтверждение: вопрос на
-терминале, --yes — согласие заранее, --dry-run — только превью. Повторный
+терминале, --yes — согласие заранее, --dry-run — только превью. В превью
+видно, какие правила портов deploy создаст, какие использует и какие
+существующие правила сохранятся при удалении развёртывания. Повторный
 запуск обновляет ту же ВМ, если compose-файл изменился (с --force — и без
 изменений).`),
 		Example: i18n.T(`  evo deploy --dry-run
