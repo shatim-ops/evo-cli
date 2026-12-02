@@ -7,8 +7,15 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -30,6 +37,10 @@ func TestGroupCardsDoc(t *testing.T) {
 	for _, g := range tools.Groups() {
 		card, _ := tools.GroupCard(g)
 		want[g+".md"] = card
+	}
+	historyPath := filepath.Join(repoRoot, "internal", "tools", "tools_history.go")
+	for _, msg := range validateAuthCardCheckResults(want["auth.md"], historyPath) {
+		t.Error(msg)
 	}
 	if *updateDocs {
 		_ = os.RemoveAll(cardsDir)
@@ -58,6 +69,211 @@ func TestGroupCardsDoc(t *testing.T) {
 		if err != nil || string(got) != card {
 			t.Errorf("docs/agent-cards/%s differs from 'evo agent skill --group'; regenerate: %s", name, cardsHint)
 		}
+	}
+}
+
+var (
+	checkResultTaggedRe = regexp.MustCompile("`check_result:\\s*([a-z0-9_]+)`")
+	backtickIdentRe     = regexp.MustCompile("`([a-z0-9_]+)`")
+	parentheticalRe     = regexp.MustCompile(`\([^)]*\)`)
+)
+
+// validateAuthCardCheckResults compares the check_result values produced by
+// internal/tools/tools_history.go (check* constants and string literals
+// assigned in checkLive) with the values listed in the auth group card.
+func validateAuthCardCheckResults(card, historyPath string) []string {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, historyPath, nil, 0)
+	if err != nil {
+		return []string{fmt.Sprintf("parse %s: %v", historyPath, err)}
+	}
+
+	consts := map[string]string{}
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, ident := range vs.Names {
+				if !strings.HasPrefix(ident.Name, "check") || i >= len(vs.Values) {
+					continue
+				}
+				lit, ok := vs.Values[i].(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					continue
+				}
+				val, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					return []string{fmt.Sprintf("%s: unquote %s: %v", historyPath, ident.Name, err)}
+				}
+				consts[ident.Name] = val
+			}
+		}
+	}
+	if consts["checkThere"] == "" {
+		return []string{fmt.Sprintf("%s: missing checkThere string constant", historyPath)}
+	}
+
+	codeValues := map[string]bool{}
+	for name, val := range consts {
+		// checkNotSeen is reported via would_close; checkGone is omitted from live and counted in checked.gone.
+		if name == "checkNotSeen" || name == "checkGone" {
+			continue
+		}
+		if val != "" {
+			codeValues[val] = true
+		}
+	}
+
+	foundCheckLive := false
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name == nil || fn.Name.Name != "checkLive" || fn.Body == nil {
+			continue
+		}
+		foundCheckLive = true
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			assign, ok := n.(*ast.AssignStmt)
+			if !ok {
+				return true
+			}
+			for i, lhs := range assign.Lhs {
+				if !isCheckResultTarget(lhs) || i >= len(assign.Rhs) {
+					continue
+				}
+				collectCheckResultLiterals(assign.Rhs[i], codeValues)
+			}
+			return true
+		})
+	}
+	if !foundCheckLive {
+		return []string{fmt.Sprintf("%s: missing checkLive function", historyPath)}
+	}
+
+	var errs []string
+	if !codeValues["cleanup_unconfirmed"] {
+		errs = append(errs, fmt.Sprintf("%s: check_result values must include cleanup_unconfirmed", filepath.Base(historyPath)))
+	}
+
+	var checkLine string
+	for _, line := range strings.Split(card, "\n") {
+		if strings.Contains(line, "`history` with `check`") {
+			checkLine = line
+			break
+		}
+	}
+	if checkLine == "" {
+		return append(errs, "auth card: missing `history` with `check` note")
+	}
+	if _, ok := consts["checkNotSeen"]; ok && !strings.Contains(checkLine, "`would_close`") {
+		errs = append(errs, "auth card: missing `would_close` for checkNotSeen")
+	}
+	if _, ok := consts["checkGone"]; ok && !strings.Contains(checkLine, "`checked.gone`") {
+		errs = append(errs, "auth card: missing `checked.gone` for checkGone")
+	}
+
+	docValues := map[string]bool{}
+	for _, m := range checkResultTaggedRe.FindAllStringSubmatch(checkLine, -1) {
+		docValues[m[1]] = true
+	}
+	_, tail, ok := strings.Cut(checkLine, "Other values:")
+	if !ok {
+		errs = append(errs, "auth card: missing 'Other values:' list in `history` with `check` note")
+	} else {
+		stripped := parentheticalRe.ReplaceAllString(tail, "")
+		for _, m := range backtickIdentRe.FindAllStringSubmatch(stripped, -1) {
+			docValues[m[1]] = true
+		}
+	}
+
+	var codeList []string
+	for v := range codeValues {
+		codeList = append(codeList, v)
+	}
+	sort.Strings(codeList)
+	for _, v := range codeList {
+		if !docValues[v] {
+			errs = append(errs, fmt.Sprintf("auth card: missing check_result value %q from %s", v, filepath.Base(historyPath)))
+		}
+	}
+
+	var docList []string
+	for v := range docValues {
+		docList = append(docList, v)
+	}
+	sort.Strings(docList)
+	for _, v := range docList {
+		if !codeValues[v] {
+			errs = append(errs, fmt.Sprintf("auth card: documented check_result value %q is not produced by %s", v, filepath.Base(historyPath)))
+		}
+	}
+	return errs
+}
+
+func isCheckResultTarget(expr ast.Expr) bool {
+	if id, ok := expr.(*ast.Ident); ok && id.Name == "why" {
+		return true
+	}
+	if idx, ok := expr.(*ast.IndexExpr); ok {
+		if id, ok := idx.X.(*ast.Ident); ok && id.Name == "results" {
+			return true
+		}
+	}
+	return false
+}
+
+func collectCheckResultLiterals(expr ast.Expr, out map[string]bool) {
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		if e.Kind == token.STRING {
+			if val, err := strconv.Unquote(e.Value); err == nil && val != "" {
+				out[val] = true
+			}
+		}
+	case *ast.IndexExpr:
+		collectCheckResultLiterals(e.X, out)
+	case *ast.CompositeLit:
+		for _, elt := range e.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				collectCheckResultLiterals(kv.Value, out)
+			} else {
+				collectCheckResultLiterals(elt, out)
+			}
+		}
+	}
+}
+
+func TestGroupCardsDoc_CheckResultSync(t *testing.T) {
+	historySrc := string(mustReadRepo(t, "internal/tools/tools_history.go"))
+	authCard, ok := tools.GroupCard("auth")
+	if !ok {
+		t.Fatal("missing auth card")
+	}
+
+	mutatedHistory := strings.Replace(historySrc, `checkThere = "there"`, `checkThere = "still_there"`, 1)
+	if mutatedHistory == historySrc {
+		t.Fatal("checkThere constant not found in internal/tools/tools_history.go")
+	}
+	mutatedPath := filepath.Join(t.TempDir(), "tools_history.go")
+	writeFile(t, mutatedPath, mutatedHistory)
+
+	if errs := validateAuthCardCheckResults(authCard, mutatedPath); len(errs) == 0 {
+		t.Fatal("expected mismatch when checkThere changes without updating the auth card")
+	}
+
+	syncedCard := strings.Replace(authCard, "`there`", "`still_there`", 1)
+	if errs := validateAuthCardCheckResults(syncedCard, mutatedPath); len(errs) != 0 {
+		t.Fatalf("expected synced card to pass, got:\n%s", strings.Join(errs, "\n"))
+	}
+
+	withoutUnconfirmed := strings.Replace(authCard, "`check_result: cleanup_unconfirmed`", "`check_result: removed`", 1)
+	if errs := validateAuthCardCheckResults(withoutUnconfirmed, filepath.Join(repoRoot, "internal", "tools", "tools_history.go")); len(errs) == 0 {
+		t.Fatal("expected failure when cleanup_unconfirmed is missing from the auth card")
 	}
 }
 
