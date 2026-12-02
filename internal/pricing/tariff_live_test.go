@@ -253,8 +253,21 @@ func isTableCellTag(name, rawTag string) bool {
 }
 
 type htmlTableRow struct {
-	tableID int
-	cells   []string
+	tableID   int
+	ancestors []int
+	cells     []string
+}
+
+func (r htmlTableRow) inContainer(containerID int) bool {
+	if containerID == 0 {
+		return true
+	}
+	for _, id := range r.ancestors {
+		if id == containerID {
+			return true
+		}
+	}
+	return false
 }
 
 type htmlStackElem struct {
@@ -287,6 +300,13 @@ func extractTableRows(cleaned string) []htmlTableRow {
 			return ancestors[len(ancestors)-2].id
 		}
 		return ancestors[len(ancestors)-1].id
+	}
+	ancestorIDs := func(ancestors []htmlStackElem) []int {
+		ids := make([]int, len(ancestors))
+		for i, a := range ancestors {
+			ids[i] = a.id
+		}
+		return ids
 	}
 	popTo := func(k, pos int) {
 		if activeCellDepth >= k && activeRow != nil {
@@ -334,15 +354,16 @@ func extractTableRows(cleaned string) []htmlTableRow {
 
 		if activeRow == nil && isTableRowTag(name, rawTag) {
 			tid := tableIDForRow(stack)
+			ancs := ancestorIDs(stack)
 			if selfClosing {
-				rows = append(rows, htmlTableRow{tableID: tid})
+				rows = append(rows, htmlTableRow{tableID: tid, ancestors: ancs})
 				continue
 			}
 			elem := htmlStackElem{id: nextID, tag: name}
 			nextID++
 			stack = append(stack, elem)
 			activeRowDepth = len(stack) - 1
-			activeRow = &htmlTableRow{tableID: tid}
+			activeRow = &htmlTableRow{tableID: tid, ancestors: ancs}
 			continue
 		}
 		if activeRow != nil && activeCellDepth < 0 && isTableCellTag(name, rawTag) {
@@ -406,7 +427,7 @@ func parseTariffPage(page string) (tariffSnapshot, error) {
 	}
 	tableID := rows[headerIdx].tableID
 	for _, row := range rows[headerIdx+1:] {
-		if row.tableID != tableID {
+		if !row.inContainer(tableID) {
 			continue
 		}
 		if len(row.cells) != 5 {
@@ -617,6 +638,11 @@ func TestTariffPage_Parse(t *testing.T) {
 			{
 				name: "truncated_table_dropped_row",
 				html: buildPage(want.Version, want.InForce, want.Rates[:len(want.Rates)-1]),
+			},
+			{
+				name: "extra_row_wrapped_in_div",
+				html: buildPageWithExtraRows(want.Version, want.InForce, want.Rates,
+					`<div><div role="row"><div role="cell">Резервное копирование Evolution Managed PostgreSQL</div><div role="cell">ГБ / час</div><div role="cell">0,05</div><div role="cell">0,04</div><div role="cell">0,01</div></div></div>`),
 			},
 			{
 				name: "changed_version",
