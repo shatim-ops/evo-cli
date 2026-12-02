@@ -178,7 +178,7 @@ func TestD35_D105_DeployPreviewAndCleanupOfMixedPorts(t *testing.T) {
 	if rec == nil || !slices.Equal(rec.PortsAlreadyOpen, []string{"80/tcp"}) || len(rec.OpenedRules) != 1 || rec.OpenedRules[0].Port != "443/tcp" || len(cloud.rules) != 2 {
 		t.Fatalf("D35/D105 mixed ports after apply: %+v, %v", rec, cloud.rules)
 	}
-	m, text, failed = callNamed(t, r, "destroy", map[string]any{"confirmed": true, "vm_id": rec.VMID})
+	_, text, failed = callNamed(t, r, "destroy", map[string]any{"confirmed": true, "vm_id": rec.VMID})
 	if failed || !reflect.DeepEqual(cloud.rules, initial) {
 		t.Fatalf("D35/D105 cleanup: %s, rules %+v", text, cloud.rules)
 	}
