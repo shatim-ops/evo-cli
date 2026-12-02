@@ -53,73 +53,381 @@ func loadTariffSnapshot(t *testing.T, path string) tariffSnapshot {
 }
 
 var (
-	tariffTag        = regexp.MustCompile(`(?s)<script.*?</script>|<style.*?</style>|<[^>]+>`)
+	tariffIgnored    = regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>|<!--.*?-->`)
 	tariffVersion    = regexp.MustCompile(`^Версия (\S+)$`)
 	tariffInForce    = regexp.MustCompile(`^Вступление в силу: (.+)$`)
 	tariffUnitPeriod = regexp.MustCompile(`^([^/\s]+)\s*/\s*([^/\s]+)$`)
 	tariffPrice      = regexp.MustCompile(`^\d+(,\d+)?$`)
 )
 
-func isTariffTableHeader(lines []string, i int) bool {
-	if i+4 >= len(lines) {
+var htmlVoidTags = map[string]bool{
+	"area": true, "base": true, "br": true, "col": true, "embed": true,
+	"hr": true, "img": true, "input": true, "link": true, "meta": true,
+	"param": true, "source": true, "track": true, "wbr": true,
+}
+
+func isRubHeader(header, prefix string) bool {
+	return strings.HasPrefix(header, prefix) && strings.HasSuffix(header, ", руб.")
+}
+
+func isTariffTableHeader(cells []string) bool {
+	if len(cells) != 5 {
 		return false
 	}
-	return lines[i] == "Наименование работ, услуг" &&
-		lines[i+1] == "Единица / Период тарификации" &&
-		strings.HasPrefix(lines[i+2], "Цена с НДС") &&
-		strings.HasPrefix(lines[i+3], "Цена, без НДС") &&
-		strings.HasPrefix(lines[i+4], "НДС")
+	return cells[0] == "Наименование работ, услуг" &&
+		cells[1] == "Единица / Период тарификации" &&
+		isRubHeader(cells[2], "Цена с НДС") &&
+		isRubHeader(cells[3], "Цена, без НДС") &&
+		isRubHeader(cells[4], "НДС")
+}
+
+func isHTMLSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
+}
+
+func isHTMLTagStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '/' || c == '!' || c == '?'
+}
+
+// nextHTMLTag locates the next HTML tag <...> in s at or after from,
+// skipping '>' inside quoted attribute values.
+func nextHTMLTag(s string, from int) (start, end int, ok bool) {
+	for from < len(s) {
+		i := strings.IndexByte(s[from:], '<')
+		if i < 0 {
+			return 0, 0, false
+		}
+		start = from + i
+		if start+1 >= len(s) || !isHTMLTagStart(s[start+1]) {
+			from = start + 1
+			continue
+		}
+		var quote byte
+		for j := start + 1; j < len(s); j++ {
+			c := s[j]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+				continue
+			}
+			if c == '"' || c == '\'' {
+				quote = c
+				continue
+			}
+			if c == '>' {
+				return start, j + 1, true
+			}
+		}
+		return 0, 0, false
+	}
+	return 0, 0, false
+}
+
+func stripHTMLTags(s, sep string) string {
+	var b strings.Builder
+	pos := 0
+	for {
+		start, end, ok := nextHTMLTag(s, pos)
+		if !ok {
+			b.WriteString(s[pos:])
+			break
+		}
+		b.WriteString(s[pos:start])
+		b.WriteString(sep)
+		pos = end
+	}
+	return b.String()
+}
+
+func parseHTMLTag(raw string) (name string, closing, selfClosing bool) {
+	if len(raw) < 3 {
+		return "", false, false
+	}
+	inner := strings.TrimSpace(raw[1 : len(raw)-1])
+	if inner == "" || inner[0] == '!' || inner[0] == '?' {
+		return "", false, false
+	}
+	if inner[0] == '/' {
+		closing = true
+		inner = strings.TrimSpace(inner[1:])
+	} else if strings.HasSuffix(inner, "/") {
+		selfClosing = true
+	}
+	k := 0
+	for k < len(inner) && !isHTMLSpace(inner[k]) && inner[k] != '/' {
+		k++
+	}
+	name = strings.ToLower(inner[:k])
+	if !closing && htmlVoidTags[name] {
+		selfClosing = true
+	}
+	return name, closing, selfClosing
+}
+
+func htmlAttr(rawTag, want string) string {
+	if len(rawTag) < 3 {
+		return ""
+	}
+	s := rawTag[1 : len(rawTag)-1]
+	if strings.HasSuffix(s, "/") {
+		s = s[:len(s)-1]
+	}
+	i := 0
+	for i < len(s) && isHTMLSpace(s[i]) {
+		i++
+	}
+	for i < len(s) && !isHTMLSpace(s[i]) {
+		i++
+	}
+	for i < len(s) {
+		for i < len(s) && isHTMLSpace(s[i]) {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		nameStart := i
+		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '=' {
+			i++
+		}
+		name := s[nameStart:i]
+		for i < len(s) && isHTMLSpace(s[i]) {
+			i++
+		}
+		val := ""
+		if i < len(s) && s[i] == '=' {
+			i++
+			for i < len(s) && isHTMLSpace(s[i]) {
+				i++
+			}
+			if i < len(s) && (s[i] == '"' || s[i] == '\'') {
+				q := s[i]
+				i++
+				valStart := i
+				for i < len(s) && s[i] != q {
+					i++
+				}
+				val = s[valStart:i]
+				if i < len(s) {
+					i++
+				}
+			} else {
+				valStart := i
+				for i < len(s) && !isHTMLSpace(s[i]) {
+					i++
+				}
+				val = s[valStart:i]
+			}
+		} else if nameStart == i {
+			i++
+		}
+		if strings.EqualFold(name, want) {
+			return html.UnescapeString(strings.TrimSpace(val))
+		}
+	}
+	return ""
+}
+
+func isTableRowTag(name, rawTag string) bool {
+	if name == "tr" {
+		return true
+	}
+	if strings.EqualFold(htmlAttr(rawTag, "role"), "row") {
+		return true
+	}
+	testID := htmlAttr(rawTag, "data-test-id")
+	return testID == "table__header-row" || testID == "table__body-row"
+}
+
+func isTableCellTag(name, rawTag string) bool {
+	if name == "td" || name == "th" {
+		return true
+	}
+	switch strings.ToLower(htmlAttr(rawTag, "role")) {
+	case "cell", "columnheader", "gridcell", "rowheader":
+		return true
+	}
+	testID := htmlAttr(rawTag, "data-test-id")
+	return testID == "table__header-cell" || testID == "table__body-cell"
+}
+
+type htmlTableRow struct {
+	tableID int
+	cells   []string
+}
+
+type htmlStackElem struct {
+	id      int
+	tag     string
+	isTable bool
+	isGroup bool
+}
+
+func extractTableRows(cleaned string) []htmlTableRow {
+	var (
+		rows            []htmlTableRow
+		stack           []htmlStackElem
+		nextID          = 1
+		activeRow       *htmlTableRow
+		activeRowDepth  = -1
+		activeCellDepth = -1
+		activeCellStart = 0
+	)
+	tableIDForRow := func(ancestors []htmlStackElem) int {
+		for k := len(ancestors) - 1; k >= 0; k-- {
+			if ancestors[k].isTable {
+				return ancestors[k].id
+			}
+		}
+		if len(ancestors) == 0 {
+			return 0
+		}
+		if ancestors[len(ancestors)-1].isGroup && len(ancestors) >= 2 {
+			return ancestors[len(ancestors)-2].id
+		}
+		return ancestors[len(ancestors)-1].id
+	}
+	popTo := func(k, pos int) {
+		if activeCellDepth >= k && activeRow != nil {
+			cell := strings.Join(strings.Fields(html.UnescapeString(stripHTMLTags(cleaned[activeCellStart:pos], " "))), " ")
+			activeRow.cells = append(activeRow.cells, cell)
+			activeCellDepth = -1
+		}
+		if activeRowDepth >= k && activeRow != nil {
+			rows = append(rows, *activeRow)
+			activeRow = nil
+			activeRowDepth = -1
+		}
+		stack = stack[:k]
+	}
+
+	pos := 0
+	for {
+		start, end, ok := nextHTMLTag(cleaned, pos)
+		if !ok {
+			break
+		}
+		pos = end
+		rawTag := cleaned[start:end]
+		name, closing, selfClosing := parseHTMLTag(rawTag)
+		if name == "" {
+			continue
+		}
+		if closing {
+			for k := len(stack) - 1; k >= 0; k-- {
+				if stack[k].tag == name {
+					popTo(k, start)
+					break
+				}
+			}
+			continue
+		}
+
+		if activeCellDepth >= 0 && (name == "td" || name == "th") &&
+			(stack[activeCellDepth].tag == "td" || stack[activeCellDepth].tag == "th") {
+			popTo(activeCellDepth, start)
+		}
+		if activeRowDepth >= 0 && name == "tr" && stack[activeRowDepth].tag == "tr" {
+			popTo(activeRowDepth, start)
+		}
+
+		if activeRow == nil && isTableRowTag(name, rawTag) {
+			tid := tableIDForRow(stack)
+			if selfClosing {
+				rows = append(rows, htmlTableRow{tableID: tid})
+				continue
+			}
+			elem := htmlStackElem{id: nextID, tag: name}
+			nextID++
+			stack = append(stack, elem)
+			activeRowDepth = len(stack) - 1
+			activeRow = &htmlTableRow{tableID: tid}
+			continue
+		}
+		if activeRow != nil && activeCellDepth < 0 && isTableCellTag(name, rawTag) {
+			if selfClosing {
+				activeRow.cells = append(activeRow.cells, "")
+				continue
+			}
+			elem := htmlStackElem{id: nextID, tag: name}
+			nextID++
+			stack = append(stack, elem)
+			activeCellDepth = len(stack) - 1
+			activeCellStart = end
+			continue
+		}
+		if selfClosing {
+			continue
+		}
+		role := strings.ToLower(htmlAttr(rawTag, "role"))
+		elem := htmlStackElem{
+			id:      nextID,
+			tag:     name,
+			isTable: name == "table" || role == "table" || role == "grid",
+			isGroup: name == "thead" || name == "tbody" || name == "tfoot" || role == "rowgroup",
+		}
+		nextID++
+		stack = append(stack, elem)
+	}
+	popTo(0, len(cleaned))
+	return rows
 }
 
 // parseTariffPage reads a tariff page of cloud.ru/documents/tariffs: its
-// text lines carry «Версия N», «Вступление в силу: …» and a 5-column table
-// whose rows are name, «unit / period», price with VAT, without VAT, VAT.
+// text lines carry «Версия N», «Вступление в силу: …» and a 5-column ruble
+// table whose rows are name, «unit / period», price with VAT, without VAT, VAT.
 func parseTariffPage(page string) (tariffSnapshot, error) {
 	var s tariffSnapshot
-	var lines []string
-	for _, l := range strings.Split(html.UnescapeString(tariffTag.ReplaceAllString(page, "\n")), "\n") {
-		if l = strings.Join(strings.Fields(l), " "); l != "" {
-			lines = append(lines, l)
+	cleaned := tariffIgnored.ReplaceAllString(page, "\n")
+	for _, l := range strings.Split(html.UnescapeString(stripHTMLTags(cleaned, "\n")), "\n") {
+		l = strings.Join(strings.Fields(l), " ")
+		if l == "" {
+			continue
 		}
-	}
-	headerEnd := -1
-	for i, l := range lines {
 		if m := tariffVersion.FindStringSubmatch(l); m != nil && s.Version == "" {
 			s.Version = m[1]
 		}
 		if m := tariffInForce.FindStringSubmatch(l); m != nil && s.InForce == "" {
 			s.InForce = m[1]
 		}
-		if headerEnd < 0 && isTariffTableHeader(lines, i) {
-			headerEnd = i + 5
-		}
 	}
-	if headerEnd < 0 {
-		return s, fmt.Errorf("no 5-column tariff table header (version %q, date in force %q) — the page changed its form", s.Version, s.InForce)
-	}
-	for j := headerEnd; j < len(lines); j += 5 {
-		if j+1 >= len(lines) {
+
+	rows := extractTableRows(cleaned)
+	headerIdx := -1
+	for i, row := range rows {
+		if isTariffTableHeader(row.cells) {
+			headerIdx = i
 			break
 		}
-		m := tariffUnitPeriod.FindStringSubmatch(lines[j+1])
+	}
+	if headerIdx < 0 {
+		return s, fmt.Errorf("no 5-column ruble tariff table header (version %q, date in force %q) — the page changed its form", s.Version, s.InForce)
+	}
+	tableID := rows[headerIdx].tableID
+	for _, row := range rows[headerIdx+1:] {
+		if row.tableID != tableID {
+			continue
+		}
+		if len(row.cells) != 5 {
+			return s, fmt.Errorf("row %q: got %d cells, want 5 — the table changed its form", strings.Join(row.cells, " | "), len(row.cells))
+		}
+		name := row.cells[0]
+		if name == "" {
+			return s, fmt.Errorf("row with empty name (%q) — the table changed its form", strings.Join(row.cells, " | "))
+		}
+		m := tariffUnitPeriod.FindStringSubmatch(row.cells[1])
 		if m == nil {
-			if (j+2 < len(lines) && tariffPrice.MatchString(lines[j+2])) ||
-				(j+3 < len(lines) && tariffPrice.MatchString(lines[j+3])) {
-				return s, fmt.Errorf("row %q: unit/period is %q — the table changed its form", lines[j], lines[j+1])
-			}
-			break
-		}
-		if j+4 >= len(lines) {
-			return s, fmt.Errorf("row %q: truncated row (%d trailing lines) — the table changed its form", lines[j], len(lines)-j)
+			return s, fmt.Errorf("row %q: unit/period is %q — the table changed its form", name, row.cells[1])
 		}
 		r := tariffRate{
-			Name:       lines[j],
+			Name:       name,
 			Unit:       m[1],
 			Period:     m[2],
-			WithVAT:    lines[j+2],
-			WithoutVAT: lines[j+3],
+			WithVAT:    row.cells[2],
+			WithoutVAT: row.cells[3],
 		}
-		vat := lines[j+4]
+		vat := row.cells[4]
 		if !tariffPrice.MatchString(r.WithVAT) || !tariffPrice.MatchString(r.WithoutVAT) || !tariffPrice.MatchString(vat) {
 			return s, fmt.Errorf("row %q: the prices are %q, %q and VAT %q — the table changed its form", r.Name, r.WithVAT, r.WithoutVAT, vat)
 		}
@@ -200,16 +508,23 @@ func fetchTariffPage(u string) (string, error) {
 // changed rate, version, date or row count fails checkTariffSnapshot.
 func TestTariffPage_Parse(t *testing.T) {
 	want := loadTariffSnapshot(t, pgTariffSnapshot)
-	buildPage := func(version, inForce string, rates []tariffRate) string {
+	buildPageWithExtraRows := func(version, inForce string, rates []tariffRate, extraRows ...string) string {
 		var b strings.Builder
 		b.WriteString("<html><body><h1>Тарифы</h1><div>Версия " + version + "</div><p>Вступление в силу: " + inForce + "</p>")
+		b.WriteString(`<div class="table">`)
 		b.WriteString(`<div role="row"><div role="columnheader">Наименование работ, услуг</div><div role="columnheader">Единица / Период тарификации</div><div role="columnheader">Цена с НДС*, руб.</div><div role="columnheader">Цена, без НДС, руб.</div><div role="columnheader">НДС* (22%), руб.</div></div>`)
 		for _, r := range rates {
 			fmt.Fprintf(&b, `<div role="row"><div role="cell">%s</div><div role="cell">%s / %s</div><div role="cell">%s</div><div role="cell">%s</div><div role="cell">0,01</div></div>`,
 				html.EscapeString(r.Name), r.Unit, r.Period, r.WithVAT, r.WithoutVAT)
 		}
-		b.WriteString(`<p>Примечание</p><p>«*» — если применимо.</p><script>var x = 'шт. / час';</script></body></html>`)
+		for _, extra := range extraRows {
+			b.WriteString(extra)
+		}
+		b.WriteString(`</div><p>Примечание</p><p>«*» — если применимо.</p><script>var x = 'шт. / час';</script></body></html>`)
 		return b.String()
+	}
+	buildPage := func(version, inForce string, rates []tariffRate) string {
+		return buildPageWithExtraRows(version, inForce, rates)
 	}
 
 	page := buildPage(want.Version, want.InForce, want.Rates)
@@ -254,6 +569,20 @@ func TestTariffPage_Parse(t *testing.T) {
 			{
 				name: "broken_unit_period",
 				html: strings.Replace(page, want.Rates[0].Unit+" / "+want.Rates[0].Period, want.Rates[0].Unit, 1),
+			},
+			{
+				name: "trailing_old_format_row_on_request",
+				html: buildPageWithExtraRows(want.Version, want.InForce, want.Rates,
+					`<div role="row"><div role="cell">6.</div><div role="cell">Резервное копирование Evolution Managed PostgreSQL</div><div role="cell">ГБ</div><div role="cell">час</div><div role="cell">по запросу</div><div role="cell">по запросу</div><div role="cell">0</div></div>`),
+			},
+			{
+				name: "trailing_row_name_only",
+				html: buildPageWithExtraRows(want.Version, want.InForce, want.Rates,
+					`<div role="row"><div role="cell">Резервное копирование Evolution Managed PostgreSQL</div></div>`),
+			},
+			{
+				name: "currency_changed_to_usd",
+				html: strings.ReplaceAll(page, "руб.", "USD"),
 			},
 			{
 				name: "old_7_column_layout",
