@@ -100,6 +100,7 @@ var checkLabels = map[string][2]string{
 	"key term":              {"key term", "срок ключа"},
 	"key roles":             {"key roles", "роли ключа"},
 	"key scope":             {"key scope", "область действия ключа"},
+	"VM access":             {"VM access", "файл доступа к ВМ"},
 	"pending operation":     {"pending operation", "незавершённая операция"},
 	"journal of changes":    {"journal of changes", "журнал изменений"},
 	"lost floating IP":      {"lost floating IP", "floating IP с неизвестным исходом создания"},

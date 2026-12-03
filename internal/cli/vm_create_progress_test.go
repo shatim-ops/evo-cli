@@ -25,27 +25,27 @@ import (
 // тишины); stdout — ответ инструмента, байт в байт как раньше. stderr здесь
 // не терминал: строки, без \r (Windows, перенаправление).
 
-// vmCreateArgs: the fake creates no floating IP (withVMCreateCloud).
+const vmCreateOwnerKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
+
+// The fake creates no floating IP for this VM.
 var vmCreateArgs = []string{"vm", "create", "web", "--image", "opensearchdashboards", "--meta", "opensearch_host=db.internal",
-	"--no-public-ip", "--port", "80"}
+	"--meta", "public_key=" + vmCreateOwnerKey, "--no-public-ip", "--port", "80"}
 
 // toolAnswer is provision's answer to the same arguments, called as MCP
-// calls it (no Caller). Every create makes a password of its own: the
-// answer gets the one of the command's create (the first), so that the
-// two compare byte for byte.
+// calls it (no Caller). Both VMs receive the same explicit public key.
 func toolAnswer(t *testing.T, cloud *vmCreateCloud) string {
 	t.Helper()
 	tl, _ := newRegistry().Lookup("provision")
 	text, isErr := tl.Handler(context.Background(), map[string]any{"name": "web", "image": "opensearchdashboards",
-		"image_metadata": map[string]any{"opensearch_host": "db.internal"}, "no_public_ip": true, "ports": []any{"80"}, "confirmed": true})
+		"image_metadata": map[string]any{"opensearch_host": "db.internal", "public_key": vmCreateOwnerKey}, "no_public_ip": true, "ports": []any{"80"}, "confirmed": true})
 	if isErr {
 		t.Fatalf("tool: %s", text)
 	}
 	first, last := cloud.creates[0].ImageMetadata["linux_password"], cloud.creates[len(cloud.creates)-1].ImageMetadata["linux_password"]
-	if first == "" || !strings.Contains(text, last) {
-		t.Fatalf("no generated password in the tool's answer (%q, %q):\n%s", first, last, text)
+	if first == "" || last == "" || strings.Contains(text, last) || strings.Contains(text, first) {
+		t.Fatal("missing VM credential or credential in result")
 	}
-	return strings.Replace(text, last, first, 1)
+	return text
 }
 
 func TestVMCreate_JSONStdoutIsToolAnswerProgressNowhere(t *testing.T) {
@@ -152,7 +152,7 @@ func TestVMCreate_MCPProgressIsTheStderrStages(t *testing.T) {
 	ctx := tools.WithProgress(context.Background(), func(line string) { mcp = append(mcp, line) })
 	tl, _ := newRegistry().Lookup("provision")
 	if text, isErr := tl.Handler(ctx, map[string]any{"name": "web", "image": "opensearchdashboards",
-		"image_metadata": map[string]any{"opensearch_host": "db.internal"}, "no_public_ip": true, "ports": []any{"80"}, "confirmed": true}); isErr {
+		"image_metadata": map[string]any{"opensearch_host": "db.internal", "public_key": vmCreateOwnerKey}, "no_public_ip": true, "ports": []any{"80"}, "confirmed": true}); isErr {
 		t.Fatalf("tool: %s", text)
 	}
 	if len(mcp) == 0 || strings.Join(mcp, "\n") != strings.Join(cli, "\n") {
@@ -177,6 +177,7 @@ func TestVMCreate_UnattachedIPLanguage(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			setupCLI(t)
 			cloud := withVMCreateCloud(t)
+			cloud.detail[imgID(4)] = &provision.ImageDetail{ID: imgID(4), Name: "Ubuntu-24.04", MetadataFields: []provision.ImageMetadataField{{Name: "public_key", FieldType: "public_key", MandatoryGroup: "authentication"}}}
 			cloud.fip = &provision.FloatingIP{ID: "00000000-0000-0000-0000-00000000b004", IPAddress: "203.0.113.7", State: "available"}
 			base := toolEngine
 			toolEngine = func(opts map[string]any) (*engine.Engine, error) {
@@ -190,7 +191,7 @@ func TestVMCreate_UnattachedIPLanguage(t *testing.T) {
 			var msg, hint string
 			if mode == "stdio" || mode == "http" {
 				servers := parityServers(t)
-				args := map[string]any{"name": "web", "image": "Ubuntu-24.04", "confirmed": true}
+				args := map[string]any{"name": "web", "image": "Ubuntu-24.04", "confirmed": true, "image_metadata": map[string]any{"public_key": vmCreateOwnerKey}}
 				var reply map[string]any
 				if mode == "stdio" {
 					reply = stdioDetails(t, servers.stdio, "provision", args)

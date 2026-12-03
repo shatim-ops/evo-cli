@@ -96,7 +96,8 @@ a command: the tool `vm_list` is `evo vm list`, `vm_get` is `evo vm get`.
 
 ## Secrets
 
-- A `password` in an answer is its only copy: give it to the person and never
+- For a VM, pass the `access_file` path to the owner, or the paths by step in `access_files` for a stack.
+- A `password` from `deploy_apply` is its only copy: give it to the person and never
   repeat it in the chat, a command line or a log.
 - In the CLI a secret goes in its file flag (`--password-file`, `-` for stdin),
   never on the command line.

@@ -35,6 +35,9 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name string, drop bool)
 	}
 	var rec *state.DeploymentRecord
 	for _, d := range sf.ActiveDeployments() {
+		if same, known := d.CreatedBy.MatchRuleOwner(eng.Maker()); known && !same {
+			continue
+		}
 		if d.Source == state.SourceProvision && d.Status == "creating" && d.VMName == name &&
 			d.ProjectID == eng.Config.ProjectID && d.Region == eng.Config.Region {
 			rec = d
@@ -57,6 +60,9 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name string, drop bool)
 	case err != nil:
 		return nil, nil, fmt.Errorf(i18n.T("VM %s, which an earlier provision of %s left creating: %w",
 			"ВМ %s, которую прошлый provision с именем %s оставил создаваться: %w"), rec.VMID, name, err)
+	case vm == nil || vm.ID != rec.VMID:
+		return nil, nil, clierrors.New(clierrors.CodeAPIError, i18n.T("the VM response does not match the recorded ID",
+			"ID в ответе облака не совпадает с сохранённым ID ВМ"), "")
 	}
 	return rec, vm, nil
 }
@@ -67,7 +73,7 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name string, drop bool)
 // adopts the VM (creatingVM). next_args leave out wait (wait=false would
 // answer this again) and image_metadata (its values may be passwords; the
 // repeat does not use them).
-func provisionCreating(args map[string]any, vmID, vmName, vmStatus, password string, elapsedSec int, warning string) map[string]any {
+func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, access provisionAccess, elapsedSec int, warning string) map[string]any {
 	repeat := maps.Clone(args)
 	delete(repeat, "wait")
 	delete(repeat, "image_metadata")
@@ -86,11 +92,8 @@ func provisionCreating(args map[string]any, vmID, vmName, vmStatus, password str
 			vmName, vmID, warning),
 	}
 	nextStep(out, "provision", repeat)
-	if password != "" {
-		out["password"] = password
-		out["next"] = out["next"].(string) + passwordOnce()
-	}
-	return out
+	out["next"] = out["next"].(string) + access.note()
+	return access.fields(out)
 }
 
 // continuedVMArg is the argument of provision and deploy_apply by which

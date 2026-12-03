@@ -50,6 +50,9 @@ func (c *progressCloud) vmID() string {
 }
 
 func (c *progressCloud) GetImage(context.Context, string) (*provision.ImageDetail, error) {
+	if c.fields == nil {
+		return c.cancelCloud.GetImage(context.Background(), "img-1")
+	}
 	return &provision.ImageDetail{ID: "img-1", Name: "ubuntu", MetadataFields: c.fields}, nil
 }
 
@@ -139,7 +142,7 @@ func TestProvisionProgress_StagesInOrder(t *testing.T) {
 			t.Cleanup(func() { i18n.SetLang(i18n.EN) })
 			cloud := &progressCloud{states: []string{"creating", "creating", "active"}}
 			text, isErr, seen, _ := provisionRun(t, context.Background(), cloud, true, output.ModePlain, time.Minute,
-				map[string]any{"ports": []any{"80", "443"}})
+				map[string]any{"ports": []any{"80", "443"}, "image_metadata": map[string]any{"public_key": "ssh-ed25519 AAAA test"}})
 			if isErr {
 				t.Fatalf("answer: %s", text)
 			}

@@ -364,6 +364,7 @@ func (s *Registry) doctorChecks(ctx context.Context, verbose bool) []DoctorCheck
 		for _, in := range pendingIntents(eng.StateDir) {
 			found, settled, id := s.checkPending(ctx, in, eng)
 			if settled {
+				found += s.pendingAccessHint(in, eng.Maker())
 				intent.Close(in, settledOutcome(in, id))
 				checks = append(checks, DoctorCheck{Name: "pending operation", Status: CheckOK, Detail: found})
 				continue
@@ -379,6 +380,9 @@ func (s *Registry) doctorChecks(ctx context.Context, verbose bool) []DoctorCheck
 		// «Риск», conclusion 180, У3). The name is evo's own, not the
 		// cloud's text.
 		if sf, err := state.Read(state.DefaultPath(eng.StateDir)); err == nil {
+			for _, a := range sf.PendingVMAccess(eng.Config.ProjectID, eng.Maker(), "") {
+				checks = append(checks, DoctorCheck{Name: "VM access", Status: CheckWarn, Detail: provisionAccessNote(a)})
+			}
 			for _, m := range sf.LostFloatingIPs {
 				checks = append(checks, DoctorCheck{Name: "lost floating IP", Status: CheckWarn,
 					Detail: i18n.Tf("floating IP %s for VM %s, requested %s, got no answer from the cloud and may be billed: check list_floating_ips for the name; the next deploy of the VM takes it if it is listed; whether to release it (release_floating_ip) — ask the person",

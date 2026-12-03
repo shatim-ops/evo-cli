@@ -75,7 +75,7 @@ func TestVMCreatePreview_PriceFromAPI(t *testing.T) {
 // the new fields beside them.
 func TestVMCreatePreview_PriceFromAPIJSON(t *testing.T) {
 	withCloud(t, pricedCloud{price: probeCalc})
-	out, _, code := execCLI(t, "vm", "create", "web", "--no-public-ip", "--dry-run", "--json")
+	out, _, code := execCLI(t, "vm", "create", "web", "--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip", "--dry-run", "--json")
 	if code != 0 {
 		t.Fatalf("exit %d", code)
 	}

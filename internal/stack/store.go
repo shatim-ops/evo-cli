@@ -208,6 +208,12 @@ type Step struct {
 	StartedAt time.Time `json:"started_at,omitempty"`
 }
 
+// VMAccess binds the opaque ID of a step’s access file to the creating principal.
+type VMAccess struct {
+	ID    string `json:"id"`
+	Owner string `json:"owner"`
+}
+
 type Job struct {
 	ID       string   `json:"id"`
 	Manifest Manifest `json:"manifest"`
@@ -216,6 +222,8 @@ type Job struct {
 	// answer of the crank shows them once (Compact), the job file never
 	// holds them (FB121-7).
 	passwords map[string]string
+	// VMAccess maps VM steps to the receipts recovered by later polls.
+	VMAccess map[string]VMAccess `json:"vm_access,omitempty"`
 	// ProjectID is the Cloud.ru project the stack was planned in: its step
 	// tools run in the server's project, so apply, status and destroy refuse
 	// a server on another one. Empty in jobs from older versions.
@@ -872,7 +880,7 @@ func (j *Job) ShowPassword(step, password string) {
 // Passwords are the passwords ShowPassword gave this crank, by step.
 func (j *Job) Passwords() map[string]string { return j.passwords }
 
-func (j *Job) Compact() map[string]any {
+func (j *Job) Compact(personal bool, owner string) map[string]any {
 	var done, pending, running []string
 	for _, s := range j.Steps {
 		switch s.Status {
@@ -902,7 +910,18 @@ func (j *Job) Compact() map[string]any {
 	if j.ProjectID != "" {
 		out["project_id"] = j.ProjectID
 	}
-	if len(j.passwords) > 0 {
+	if owner != "" && len(j.VMAccess) > 0 {
+		files := map[string]string{}
+		for step, ref := range j.VMAccess {
+			if path := config.VMAccessPath(ref.ID); ref.Owner == owner && path != "" {
+				files[step] = path
+			}
+		}
+		if len(files) != 0 {
+			out["access_files"] = files
+		}
+	}
+	if personal && len(j.passwords) > 0 {
 		out["passwords"] = j.passwords
 		out["passwords_note"] = "The passwords evo generated for the VMs of these steps, in this answer only: give them to the user now, evo keeps them nowhere."
 	}

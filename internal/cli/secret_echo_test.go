@@ -124,12 +124,12 @@ func TestSecretValues_NotEchoedInTheCloudsError(t *testing.T) {
 			// of it is what must not show.
 			env, _ := c.args["env"].(map[string]any)
 			_, named := env[secretMarker]
-			check := func(where, text string) {
+			check := func(where, text string, sensitive bool) {
 				t.Helper()
-				if c.secret && (strings.Contains(text, platformWords) || !named && strings.Contains(text, secretMarker)) {
+				if sensitive && (strings.Contains(text, platformWords) || !named && strings.Contains(text, secretMarker)) {
 					t.Errorf("%s: the cloud's text of a call that sent a secret is in the answer: %s", where, text)
 				}
-				if !c.secret && !strings.Contains(text, platformWords) {
+				if !sensitive && !strings.Contains(text, platformWords) {
 					t.Errorf("%s: the platform's words are lost with no secret sent: %s", where, text)
 				}
 			}
@@ -137,16 +137,28 @@ func TestSecretValues_NotEchoedInTheCloudsError(t *testing.T) {
 			for k, v := range c.args {
 				args[k] = v
 			}
-			check("mcp stdio", string(stdioRaw(t, srv.stdio, c.tool, args)))
+			check("mcp stdio", string(stdioRaw(t, srv.stdio, c.tool, args)), c.secret)
 			forgetRun(w)
-			h, _ := json.Marshal(httpDetails(t, srv.http, c.tool, args))
-			check("mcp http", string(h))
+			if c.tool == "provision" && !c.secret {
+				before := echoes
+				refusal := httpDetails(t, srv.http, c.tool, args)
+				if refusal["reason"] != "CONFIG_INVALID" || echoes != before {
+					t.Fatal("server-only SSH access reached the VM request")
+				}
+				args["image_metadata"] = map[string]any{"public_key": vmCreateOwnerKey}
+				h, _ := json.Marshal(httpDetails(t, srv.http, c.tool, args))
+				check("mcp http with supplied key", string(h), true)
+				delete(args, "image_metadata")
+			} else {
+				h, _ := json.Marshal(httpDetails(t, srv.http, c.tool, args))
+				check("mcp http", string(h), c.secret)
+			}
 			delete(args, "confirmed")
 			raw, _ := json.Marshal(args)
 			for _, extra := range [][]string{nil, {"--json"}} {
 				forgetRun(w)
 				_, out, errOut := runCLI(t, "", append([]string{"tools", "call", c.tool, "--args-json", string(raw), "--yes"}, extra...)...)
-				check("cli "+strings.Join(extra, " "), out+errOut)
+				check("cli "+strings.Join(extra, " "), out+errOut, c.secret)
 			}
 			if echoes < 4 {
 				t.Fatalf("the service echoed %d requests, want one per surface (4): the world did not reach the write", echoes)

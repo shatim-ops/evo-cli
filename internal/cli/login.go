@@ -280,6 +280,7 @@ func (s loginStore) Save(a login.Audience, k login.Saved) error {
 	creds.Login = &config.LoginKey{ServiceAccountID: k.ServiceAccountID, AccessKeyID: k.AccessKeyID,
 		KeyExpiresAt: k.KeyExpiresAt.UTC().Format(time.RFC3339), CustomerID: k.CustomerID, Role: k.Role,
 		LoggedInAs: k.Login, LoginAt: k.LoginAt.UTC().Format(time.RFC3339)}
+	creds.BindLoginAudience(name, string(a))
 	return config.SaveProfile(name, prof, creds)
 }
 

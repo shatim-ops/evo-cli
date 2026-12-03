@@ -34,7 +34,7 @@ func TestLangA_VMAndDeployAnswersSpeakTheCLILanguage(t *testing.T) {
 	if s := passwordOnce(); !russianText(s) {
 		t.Errorf("passwordOnce: %q", s)
 	}
-	out := provisionCreating(map[string]any{"name": "web"}, faultID(0x41), "web", "creating", "pw", 10, "")
+	out := provisionCreating(map[string]any{"name": "web"}, faultID(0x41), "web", "creating", provisionAccess{password: "pw"}, 10, "")
 	if s, _ := out["next"].(string); !russianText(s, "evo vm create", "evo vm get") {
 		t.Errorf("provision, creating: %q", s)
 	}

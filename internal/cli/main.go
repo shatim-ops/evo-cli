@@ -834,6 +834,9 @@ func handleError(p *output.Printer, err error) {
 	if pw, _ := details["password"].(string); pw != "" {
 		p.Errorf("%s", vmPasswordLine(pw))
 	}
+	if path, _ := details["access_file"].(string); path != "" {
+		p.Errorf("%s", vmAccessFileLine(path))
+	}
 	// --verbose: the underlying cause too (SSH exit status, HTTP error),
 	// which the message and hint summarise (QA r4 Q14).
 	if flagVerbose && cliErr != nil && cliErr.Err != nil {

@@ -28,8 +28,10 @@ func DefaultPath(root string) string {
 // directory. JSON answers expose File, DeploymentRecord or Maker directly.
 type diskFile struct {
 	*File
-	RuleOwnerKeys map[string]string `json:"rule_owner_keys,omitempty"`
-	RuleScanKeys  map[string]string `json:"rule_scan_keys,omitempty"`
+	VMAccessIDs   map[string]vmAccessBinding `json:"vm_access_ids,omitempty"`
+	PendingAccess map[string]accessAttempt   `json:"vm_access_attempts,omitempty"`
+	RuleOwnerKeys map[string]string          `json:"rule_owner_keys,omitempty"`
+	RuleScanKeys  map[string]string          `json:"rule_scan_keys,omitempty"`
 }
 
 // Read reads the state file. Returns empty File (version=1) if file doesn't exist.
@@ -83,8 +85,14 @@ func Read(path string) (*File, error) {
 		)
 	}
 
+	f.pendingAccess = disk.PendingAccess
 	for i := range f.Deployments {
 		d := &f.Deployments[i]
+		if d.ID == d.VMID {
+			binding := disk.VMAccessIDs[d.VMID]
+			d.SetVMAccessID(binding.ID)
+			d.vmAccessIntent = binding.Intent
+		}
 		if d.CreatedBy != nil && d.CreatedBy.ServiceAccountID == "" {
 			d.CreatedBy.ruleKeyDigest = disk.RuleOwnerKeys[d.ID]
 		}
@@ -115,8 +123,14 @@ func Write(path string, f *File) error {
 		)
 	}
 
-	disk := diskFile{File: f}
+	disk := diskFile{File: f, PendingAccess: f.pendingAccess}
 	for _, d := range f.Deployments {
+		if d.ID != "" && d.ID == d.VMID && d.vmAccessID != "" {
+			if disk.VMAccessIDs == nil {
+				disk.VMAccessIDs = map[string]vmAccessBinding{}
+			}
+			disk.VMAccessIDs[d.VMID] = vmAccessBinding{ID: d.vmAccessID, Intent: d.vmAccessIntent}
+		}
 		if d.ID != "" && d.CreatedBy != nil && d.CreatedBy.ruleKeyDigest != "" {
 			if disk.RuleOwnerKeys == nil {
 				disk.RuleOwnerKeys = map[string]string{}
@@ -297,8 +311,16 @@ func (f *File) ActiveDeployments() []*DeploymentRecord {
 
 // UpsertDeployment adds or updates a deployment record by ID.
 func (f *File) UpsertDeployment(rec DeploymentRecord) {
+	if a, ok := f.pendingAccess[rec.vmAccessID]; ok && a.ProjectID == rec.ProjectID && a.Owner == rec.CreatedBy.VMAccessOwner() && rec.ID != "" && rec.ID == rec.VMID {
+		rec.vmAccessIntent = a.IntentID
+		delete(f.pendingAccess, rec.vmAccessID)
+	}
 	for i := range f.Deployments {
 		if f.Deployments[i].ID == rec.ID {
+			old := &f.Deployments[i]
+			if rec.vmAccessIntent == "" && rec.vmAccessID != "" && old.VMAccessID(rec.ProjectID, rec.CreatedBy) == rec.vmAccessID {
+				rec.vmAccessIntent = old.vmAccessIntent
+			}
 			f.Deployments[i] = rec
 			return
 		}

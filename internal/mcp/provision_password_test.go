@@ -9,6 +9,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -18,19 +21,16 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
-
-// provision returns the password evo generated for the image once (dogfood
-// 1.2.1, feedback 3). Over HTTP without --allow-secret-export H7 masks it,
-// as deploy_apply's; over stdio and with the flag it is there. The ssh
-// command is not a credential: it stays. All IDs and addresses are made up.
 
 // provisionCloud is what one provision with a boot floating IP reads and
 // makes; it records the create request.
 type provisionCloud struct {
 	provision.CloudAPI
-	mu  sync.Mutex
-	req provision.CreateVMRequest
+	mu         sync.Mutex
+	req        provision.CreateVMRequest
+	fipCreates int
 }
 
 func (*provisionCloud) SetToken(string) {}
@@ -68,7 +68,10 @@ func (*provisionCloud) ListSecurityGroupRules(context.Context, string) ([]*provi
 func (*provisionCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
 	return nil, nil
 }
-func (*provisionCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+func (c *provisionCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.mu.Lock()
+	c.fipCreates++
+	c.mu.Unlock()
 	return &provision.FloatingIP{ID: "00000000-0000-4000-8000-0000000000d1", IPAddress: "203.0.113.21", State: "available"}, nil
 }
 func (*provisionCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
@@ -115,57 +118,136 @@ func provisionServer(t *testing.T, cloud provision.CloudAPI) *Server {
 	return s
 }
 
+const provisionOwnerKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
+
+// H17 requires a usable login for the owner over HTTP, independently of H7.
 func TestSec_ProvisionPasswordMaskedOverHTTP(t *testing.T) {
-	args := map[string]any{"name": "web", "confirmed": true}
-	answer := func(t *testing.T, text string, isErr bool) map[string]any {
-		t.Helper()
-		var m map[string]any
-		if isErr || json.Unmarshal([]byte(text), &m) != nil {
-			t.Fatalf("answer (isErr %v): %s", isErr, text)
-		}
-		return m
-	}
 
-	cloud := &provisionCloud{}
-	s := provisionServer(t, cloud)
-	s.restrictForHTTP(false)
-	text, isErr := call(s, "provision", args)
-	res := answer(t, text, isErr)
-	pw := cloud.password()
-	if pw == "" || strings.Contains(text, pw) {
-		t.Errorf("over HTTP the password leaks (or none was made, %q):\n%s", pw, text)
-	}
-	if res["password"] != redacted {
-		t.Errorf("password = %v, want the mask", res["password"])
-	}
-	if got := redactedOf(t, text); len(got) != 1 || got[0] != "password" {
-		t.Errorf("redacted = %v, want [password]", got)
-	}
-	if ssh, _ := res["ssh"].(string); !strings.HasPrefix(ssh, "ssh -i ") || !strings.HasSuffix(ssh, " user1@203.0.113.21") {
-		t.Errorf("ssh is lost over HTTP: %v", res["ssh"])
-	}
-
-	for name, srv := range map[string]func() (*Server, *provisionCloud){
-		"stdio": func() (*Server, *provisionCloud) {
-			c := &provisionCloud{}
-			return provisionServer(t, c), c
-		},
-		"--allow-secret-export": func() (*Server, *provisionCloud) {
-			c := &provisionCloud{}
-			s := provisionServer(t, c)
-			s.restrictForHTTP(true)
-			return s, c
-		},
+	for _, tc := range []struct {
+		name                            string
+		http, export, ownerKey, private bool
+	}{
+		{name: "stdio with local key"},
+		{name: "stdio private VM", private: true},
+		{name: "HTTP with owner key", http: true, ownerKey: true},
+		{name: "HTTP with owner key and export", http: true, export: true, ownerKey: true},
+		{name: "HTTP with server key", http: true},
+		{name: "HTTP with server key and export", http: true, export: true},
 	} {
-		t.Run(name, func(t *testing.T) {
-			s, c := srv()
-			text, isErr := call(s, "provision", args)
-			res := answer(t, text, isErr)
-			if pw := c.password(); pw == "" || res["password"] != pw {
-				t.Errorf("password = %v, the VM got %q", res["password"], pw)
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(config.EnvConfigDir, filepath.Join(t.TempDir(), "evo"))
+			cloud := &provisionCloud{}
+			s := provisionServer(t, cloud)
+			if tc.http {
+				s.restrictForHTTP(tc.export)
 			}
-			if _, masked := res[redactedField]; masked {
-				t.Errorf("masked: %s", text)
+			args := map[string]any{"name": "web", "confirmed": true, "no_public_ip": tc.private}
+			if tc.ownerKey {
+				args["image_metadata"] = map[string]any{"public_key": provisionOwnerKey}
+			}
+			params, err := json.Marshal(map[string]any{"name": "provision", "arguments": args, "_meta": map[string]string{"progressToken": "vm"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var progress []string
+			ctx := withNotifier(context.Background(), func(n any) {
+				progress = append(progress, n.(rpcNotification).Params.(map[string]any)["message"].(string))
+			})
+			// A local caller's context may carry a personal login into the server.
+			reply := s.handleToolCall(tools.WithVMAccessMode(ctx, tools.VMAccessPersonal), &rpcRequest{ID: json.RawMessage("1"), Params: params})
+			result := reply.Result.(map[string]any)
+			text := result["content"].([]map[string]any)[0]["text"].(string)
+			var m map[string]any
+			if err := json.Unmarshal([]byte(text), &m); err != nil {
+				t.Fatal(err)
+			}
+			refusal := tc.http && !tc.ownerKey || tc.private && runtime.GOOS == "windows"
+			files, globErr := filepath.Glob(filepath.Join(config.Dir(), "vm-access", "*.txt"))
+			wantFiles := 0
+			if tc.private && !refusal {
+				wantFiles = 1
+			}
+			if globErr != nil || len(files) != wantFiles {
+				t.Fatalf("access files: got %d, want %d", len(files), wantFiles)
+			}
+			if refusal {
+				if result["isError"] != true || m["reason"] != "CONFIG_INVALID" || cloud.password() != "" || cloud.fipCreates != 0 {
+					t.Fatal("remote or unsupported access did not fail before the first billable write")
+				}
+				return
+			}
+			if result["isError"] != false || m["vm_id"] != "00000000-0000-4000-8000-0000000000e1" || len(progress) == 0 {
+				t.Fatalf("missing VM or progress: reason=%v", m["reason"])
+			}
+			pw := cloud.password()
+			if pw == "" {
+				t.Fatal("missing password in VM request")
+			}
+			if _, ok := m["password"]; ok {
+				t.Error("password field in result")
+			}
+			wire, err := json.Marshal(reply)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, channel := range map[string]string{"result": text, "wire": string(wire), "progress": strings.Join(progress, "\n")} {
+				if strings.Contains(channel, pw) {
+					t.Errorf("%s contains the generated password", name)
+				}
+			}
+			if tc.private {
+				ref, _ := m["access_file"].(string)
+				if ref == "" {
+					t.Fatal("missing access_file")
+				}
+				b, err := os.ReadFile(filepath.Join(config.Dir(), ref))
+				if err != nil || string(b) != pw {
+					t.Fatal("file does not match the VM request")
+				}
+			} else if _, ok := m["access_file"]; ok {
+				t.Error("unexpected access file for SSH access")
+			}
+			if tc.ownerKey {
+				if cloud.req.ImageMetadata["public_key"] != provisionOwnerKey {
+					t.Error("VM did not receive owner's key")
+				}
+				msg, _ := m["message"].(string)
+				if !strings.Contains(msg, "SSH: ssh user1@203.0.113.21") || strings.Contains(msg, provisionOwnerKey) {
+					t.Error("missing owner SSH command or public key in result")
+				}
+			} else if !tc.private {
+				if ssh, _ := m["ssh"].(string); !strings.HasPrefix(ssh, "ssh -i ") || !strings.HasSuffix(ssh, " user1@203.0.113.21") {
+					t.Error("missing SSH command for local key")
+				}
+			}
+		})
+	}
+	// Exercise the transport mask with an injected credential, independently
+	// of the VM's delivery mode. Only ordinary HTTP must replace the value.
+	for _, tc := range []struct {
+		name         string
+		http, export bool
+	}{
+		{"stdio", false, false}, {"HTTP", true, false}, {"HTTP export", true, true},
+	} {
+		t.Run("transport mask "+tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			const credential = "generated-transport-fixture"
+			fakeResult(s, "provision", `{"password":"`+credential+`","ssh":"ssh example"}`)
+			if tc.http {
+				s.restrictForHTTP(tc.export)
+			}
+			text, failed := call(s, "provision", map[string]any{})
+			var m map[string]any
+			if failed || json.Unmarshal([]byte(text), &m) != nil || m["ssh"] != "ssh example" {
+				t.Fatal("missing SSH information or response")
+			}
+			if tc.http && !tc.export {
+				if got := redactedOf(t, text); len(got) != 1 || got[0] != "password" || m["password"] != redacted || strings.Contains(text, credential) {
+					t.Fatal("credential was not masked and listed")
+				}
+			} else if m["password"] != credential || m[redactedField] != nil {
+				t.Error("unexpected transport mask")
 			}
 		})
 	}

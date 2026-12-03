@@ -18,3 +18,7 @@
 | `list_flavors` | `evo vm flavors` | reads |  |
 
 Filters of the lists (the rule of the `evo` skill): `vm_list` — zone, state, name, flavor, public_ip, images, ids, states; `list_flavors` — name, cpu, ram, share, zone, gpu, spot.
+
+## Notes
+
+- Give the owner the relative `access_file` path when present. Over HTTP, supply the owner’s public SSH key in the image’s key field.

@@ -88,6 +88,10 @@ type Result struct {
 	// KeyUsed says whether the key was actually put in meta.
 	KeyFields []string
 	KeyUsed   bool
+	// CallerKey and CallerPassword describe access supplied explicitly in
+	// a field the image uses for that purpose.
+	CallerKey      bool
+	CallerPassword bool
 	// Missing are the mandatory groups still unsatisfied, in field order.
 	Missing []MissingGroup
 	// Sensitive are the fields sent (or to be sent) whose value is a secret.
@@ -258,8 +262,13 @@ func FillMetadata(fields []provision.ImageMetadataField, in Inputs) (map[string]
 		}
 		if v, ok := in.Values[f.Name]; ok {
 			meta[f.Name] = v
-			if kinds[i] == kindLogin {
+			switch kinds[i] {
+			case kindLogin:
 				loginFrom[f.Name] = true
+			case kindKey:
+				res.CallerKey = true
+			case kindPassword:
+				res.CallerPassword = true
 			}
 			continue
 		}

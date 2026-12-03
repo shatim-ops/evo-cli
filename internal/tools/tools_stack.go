@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -248,6 +249,60 @@ func (s *Registry) adoptVM(ctx context.Context, job *stack.Job, st *stack.Step, 
 		st.ResourceID = id
 		failStep(job, st, clierrors.CodeVMProvisionFailed, fmt.Sprintf("%s: VM %s found in state %q (kept for stack_destroy)", st.Key, id, state))
 	}
+}
+
+type stackAccessKey struct{}
+
+type stackAccessSource struct {
+	project string
+	ref     stack.VMAccess
+}
+
+// Capture the identity of the engine that supplied the file, even if a later
+// poll loads a different profile. Tool arguments cannot supply this binding.
+func noteStackVMAccess(ctx context.Context, eng *engine.Engine, id string) {
+	if src, _ := ctx.Value(stackAccessKey{}).(*stackAccessSource); src != nil && id != "" {
+		src.project = eng.Config.ProjectID
+		src.ref = stack.VMAccess{ID: id, Owner: eng.Maker().VMAccessOwner()}
+	}
+}
+
+func (src stackAccessSource) record(job *stack.Job, step, path string) {
+	if src.project == "" || src.ref.Owner == "" || config.VMAccessPath(src.ref.ID) != path || path == "" {
+		return
+	}
+	if job.ProjectID == "" {
+		job.ProjectID = src.project
+	}
+	if job.ProjectID != src.project {
+		return
+	}
+	if job.VMAccess == nil {
+		job.VMAccess = map[string]stack.VMAccess{}
+	}
+	job.VMAccess[step] = src.ref
+}
+
+func (s *Registry) compactJob(ctx context.Context, job *stack.Job) map[string]any {
+	var owner string
+	if len(job.VMAccess) != 0 && job.ProjectID != "" {
+		if eng, err := s.newEngine(nil); err == nil && eng != nil && eng.Config.ProjectID == job.ProjectID {
+			owner = eng.Maker().VMAccessOwner()
+		}
+	}
+	return job.Compact(vmAccessModeOf(ctx) == VMAccessPersonal, owner)
+}
+
+// Keep access already issued by a VM step if saving or polling the job fails.
+func stackAccessError(err error, compact map[string]any) string {
+	fields := map[string]any{}
+	for _, k := range []string{"access_files", "passwords"} {
+		if v, ok := compact[k]; ok {
+			fields[k] = v
+			fields["job_id"] = compact["job_id"]
+		}
+	}
+	return errAnswer(err, fields)
 }
 
 // failStep ends a step and its job in error: msg is the job's error, reason
@@ -564,7 +619,18 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					// conclusion 216, У2).
 					args["vm_id"] = st.ResourceID
 				}
-				res, err := s.callTool(ctx, st.Tool, args)
+				stepCtx := ctx
+				var source stackAccessSource
+				if st.Tool == "provision" {
+					stepCtx = context.WithValue(ctx, stackAccessKey{}, &source)
+				}
+				res, err := s.callTool(stepCtx, st.Tool, args)
+				if st.Tool == "provision" {
+					source.record(job, st.Key, firstStr(res, "access_file"))
+					if pw := firstStr(res, "password"); pw != "" && vmAccessModeOf(ctx) == VMAccessPersonal {
+						job.ShowPassword(st.Key, pw)
+					}
+				}
 				if err != nil && ctx.Err() != nil {
 					// Cancelled mid-create: not a failed attempt. Keep the id
 					// the tool reported (provision names the VM it made).
@@ -652,11 +718,6 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 						return
 					}
 					continue // stay pending, no progress → retried next stack_status crank
-				}
-				// The password evo made for the step's VM: in the answer of
-				// this crank only, kept nowhere (FB121-7).
-				if pw := firstStr(res, "password"); pw != "" {
-					job.ShowPassword(st.Key, pw)
 				}
 				if st.Tool == "provision" && firstStr(res, "status") == "creating" {
 					// The VM is made and still coming up when the call's
@@ -1291,9 +1352,9 @@ func (s *Registry) planStackApply(_ context.Context, args map[string]any) (*Plan
 		unchanged := job.Done()
 		s.advance(ctx, job)
 		if e := job.Save(); e != nil {
-			return errResult(fmt.Errorf(i18n.T("persist job: %w", "сохранение задания: %w"), e)), true
+			return stackAccessError(fmt.Errorf(i18n.T("persist job: %w", "сохранение задания: %w"), e), s.compactJob(ctx, job)), true
 		}
-		out := job.Compact()
+		out := s.compactJob(ctx, job)
 		if unchanged {
 			out["unchanged"] = true
 		}
@@ -1490,7 +1551,7 @@ func (s *Registry) crankJob(ctx context.Context, id string) (*stack.Job, error) 
 		}
 		s.advance(ctx, job)
 		if e := job.Save(); e != nil {
-			return nil, fmt.Errorf(i18n.T("persist job: %w", "сохранение задания: %w"), e)
+			return job, fmt.Errorf(i18n.T("persist job: %w", "сохранение задания: %w"), e)
 		}
 	}
 	return job, nil
@@ -1526,7 +1587,7 @@ func (s *Registry) handleStackStatus(ctx context.Context, args map[string]any) (
 		for step, pw := range shown {
 			job.ShowPassword(step, pw)
 		}
-		out := job.Compact()
+		out := s.compactJob(ctx, job)
 		// A job the cloud is still deleting moves only by stack_destroy:
 		// polling stack_status would never see done or error (FB180-15).
 		if job.DeletionsPending() {
@@ -1538,6 +1599,9 @@ func (s *Registry) handleStackStatus(ctx context.Context, args map[string]any) (
 		// Reloaded on every crank: another call may have advanced it.
 		job, err := s.crankJob(ctx, id)
 		if err != nil {
+			if job != nil {
+				return stackAccessError(err, compact(job)), true
+			}
 			return errResult(err), true
 		}
 		maps.Copy(shown, job.Passwords())
@@ -1564,7 +1628,7 @@ func (s *Registry) handleStackStatus(ctx context.Context, args map[string]any) (
 		}
 		select {
 		case <-ctx.Done():
-			return errResult(ctx.Err()), true
+			return stackAccessError(ctx.Err(), compact(job)), true
 		case <-time.After(min(stackCrankInterval, rem)):
 		}
 	}

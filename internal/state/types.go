@@ -100,6 +100,9 @@ type DeploymentRecord struct {
 	SSHWait   *SSHWait  `json:"ssh_wait,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+
+	vmAccessID     string
+	vmAccessIntent string
 }
 
 // RuleScanReceipt identifies the project and principal of an unfinished search.
@@ -172,6 +175,8 @@ type File struct {
 	// Keep the receipt until its own address is identified and adopted or
 	// confirmed gone.
 	LostFloatingIPs []LostFloatingIP `json:"lost_floating_ips,omitempty"`
+
+	pendingAccess map[string]accessAttempt
 }
 
 // LostFloatingIP records a create that may have reached the cloud.
