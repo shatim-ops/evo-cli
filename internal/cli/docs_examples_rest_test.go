@@ -427,12 +427,22 @@ func checkMCPJSON(root *cobra.Command, body string) error {
 // TestDocsExamples_Links checks relative links and heading anchors between
 // the user docs. Generated command pages are targets only.
 func TestDocsExamples_Links(t *testing.T) {
+	n, errs := validateDocLinks(repoRoot, userDocs)
+	for _, msg := range errs {
+		t.Error(msg)
+	}
+	if n < 20 {
+		t.Fatalf("only %d relative links parsed", n)
+	}
+}
+
+func validateDocLinks(root string, docs []string) (int, []string) {
 	anchors := map[string]map[string]bool{}
 	headingAnchors := func(rel string) map[string]bool {
 		if a, ok := anchors[rel]; ok {
 			return a
 		}
-		b, err := os.ReadFile(filepath.Join(repoRoot, rel))
+		b, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {
 			return nil
 		}
@@ -441,9 +451,44 @@ func TestDocsExamples_Links(t *testing.T) {
 		return a
 	}
 	var n int
+	var errs []string
 	foundMigrationLink := false
-	for _, rel := range userDocs {
-		text := string(mustReadRepo(t, rel))
+	readmeChangelogLinks := 0
+	checkTarget := func(rel string, lnk docLink, countChangelog bool) {
+		target, frag := resolveDocLink(rel, lnk.raw)
+		full := filepath.Join(root, target)
+		st, err := os.Stat(full)
+		if err != nil || st.IsDir() {
+			errs = append(errs, fmt.Sprintf("%s:%d: %s does not resolve (%s)", rel, lnk.line, lnk.raw, target))
+			return
+		}
+		if rel == "README.md" && target == "CHANGELOG.md" {
+			if countChangelog {
+				readmeChangelogLinks++
+			}
+			if frag == "" {
+				errs = append(errs, fmt.Sprintf("%s:%d: link %q to CHANGELOG.md must include a heading anchor", rel, lnk.line, lnk.raw))
+				return
+			}
+		}
+		if frag == "" {
+			return
+		}
+		if !strings.HasSuffix(target, ".md") {
+			errs = append(errs, fmt.Sprintf("%s:%d: anchor on a non-markdown file %s", rel, lnk.line, lnk.raw))
+			return
+		}
+		if !headingAnchors(target)[frag] {
+			errs = append(errs, fmt.Sprintf("%s:%d: no heading #%s in %s", rel, lnk.line, frag, target))
+		}
+	}
+	for _, rel := range docs {
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", rel, err))
+			continue
+		}
+		text := string(b)
 		for _, lnk := range markdownLinks(text) {
 			if skipDocLink(lnk.raw) {
 				continue
@@ -453,32 +498,167 @@ func TestDocsExamples_Links(t *testing.T) {
 			if rel == "README.md" && lnk.label == "Миграция в CHANGELOG" {
 				foundMigrationLink = true
 				if target != "CHANGELOG.md" || frag != "миграция" {
-					t.Errorf("%s:%d: the 1.9.1 migration link must point to CHANGELOG.md#миграция, got %q", rel, lnk.line, lnk.raw)
+					errs = append(errs, fmt.Sprintf("%s:%d: the 1.9.1 migration link must point to CHANGELOG.md#миграция, got %q", rel, lnk.line, lnk.raw))
 				}
 			}
-			full := filepath.Join(repoRoot, target)
-			st, err := os.Stat(full)
-			if err != nil || st.IsDir() {
-				t.Errorf("%s:%d: %s does not resolve (%s)", rel, lnk.line, lnk.raw, target)
+			checkTarget(rel, lnk, true)
+		}
+		for _, def := range markdownRefDefs(text) {
+			if skipDocLink(def.raw) {
 				continue
 			}
-			if frag == "" {
-				continue
-			}
-			if !strings.HasSuffix(target, ".md") {
-				t.Errorf("%s:%d: anchor on a non-markdown file %s", rel, lnk.line, lnk.raw)
-				continue
-			}
-			if !headingAnchors(target)[frag] {
-				t.Errorf("%s:%d: no heading #%s in %s", rel, lnk.line, frag, target)
-			}
+			checkTarget(rel, def, false)
 		}
 	}
 	if !foundMigrationLink {
-		t.Error("README.md: missing link to the 1.9.1 migration in CHANGELOG.md")
+		errs = append(errs, "README.md: missing link to the 1.9.1 migration in CHANGELOG.md")
 	}
-	if n < 20 {
-		t.Fatalf("only %d relative links parsed", n)
+	if readmeChangelogLinks == 0 {
+		errs = append(errs, "README.md: missing links to CHANGELOG.md sections")
+	}
+	return n, errs
+}
+
+// TestDocsExamples_Links_ChangelogAnchors verifies that README inline links
+// and reference link definitions targeting CHANGELOG.md require an existing
+// heading anchor, reject missing or unknown anchors, and never satisfy the
+// required inline migration link through a reference definition alone.
+func TestDocsExamples_Links_ChangelogAnchors(t *testing.T) {
+	changelog := "# Журнал изменений\n\n## [1.9.1] — 2026-11-27\n\n### Миграция\n\n## [1.9.0] — 2026-11-19\n\n### Миграция\n"
+	cases := []struct {
+		name      string
+		readme    string
+		wantError string
+	}{
+		{
+			name:   "existing section passes",
+			readme: "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG](CHANGELOG.md#миграция-1)\n",
+		},
+		{
+			name:      "non-existent anchor fails",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG](CHANGELOG.md#нет-такого-раздела)\n",
+			wantError: "no heading #нет-такого-раздела in CHANGELOG.md",
+		},
+		{
+			name:      "removed anchor fails",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG](CHANGELOG.md)\n",
+			wantError: `link "CHANGELOG.md" to CHANGELOG.md must include a heading anchor`,
+		},
+		{
+			name:   "reference link existing section passes",
+			readme: "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG][change-log]\n\n[change-log]: CHANGELOG.md#миграция-1\n",
+		},
+		{
+			name:      "reference link non-existent anchor fails",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG][change-log]\n\n[change-log]: CHANGELOG.md#нет-такого-раздела\n",
+			wantError: "no heading #нет-такого-раздела in CHANGELOG.md",
+		},
+		{
+			name:      "reference link removed anchor fails",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG][change-log]\n\n[change-log]: CHANGELOG.md\n",
+			wantError: `link "CHANGELOG.md" to CHANGELOG.md must include a heading anchor`,
+		},
+		{
+			name:      "collapsed reference link non-existent anchor fails",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG][]\n\n[changelog]: CHANGELOG.md#нет-такого-раздела\n",
+			wantError: "no heading #нет-такого-раздела in CHANGELOG.md",
+		},
+		{
+			name:      "shortcut reference link removed anchor fails",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG]\n\n[changelog]: CHANGELOG.md\n",
+			wantError: `link "CHANGELOG.md" to CHANGELOG.md must include a heading anchor`,
+		},
+		{
+			name:      "multiline reference definition non-existent anchor fails",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG][change-log]\n\n[change-log]:\n  CHANGELOG.md#нет-такого-раздела\n",
+			wantError: "no heading #нет-такого-раздела in CHANGELOG.md",
+		},
+		{
+			name:      "multiline reference definition removed anchor fails",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG][change-log]\n\n[change-log]:\n  CHANGELOG.md\n",
+			wantError: `link "CHANGELOG.md" to CHANGELOG.md must include a heading anchor`,
+		},
+		{
+			name:   "multiline reference definition existing section passes",
+			readme: "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n[CHANGELOG][change-log]\n\n[change-log]:\n  CHANGELOG.md#миграция-1\n",
+		},
+		{
+			name:      "escaped backticks around inline link with bad anchor fail",
+			readme:    "[Миграция в CHANGELOG](CHANGELOG.md#миграция)\n\\` [Ссылка](CHANGELOG.md#раздел-аудита-отсутствует) \\`\n",
+			wantError: "no heading #раздел-аудита-отсутствует in CHANGELOG.md",
+		},
+		{
+			name:      "unused migration definition does not satisfy required inline migration link",
+			readme:    "[CHANGELOG](CHANGELOG.md#миграция-1)\n\n[Миграция в CHANGELOG]: CHANGELOG.md#миграция\n",
+			wantError: "README.md: missing link to the 1.9.1 migration in CHANGELOG.md",
+		},
+		{
+			name:      "html commented shortcut migration link with single-line definition fails",
+			readme:    "<!-- [Миграция в CHANGELOG] -->\n[CHANGELOG](CHANGELOG.md#миграция-1)\n\n[Миграция в CHANGELOG]: CHANGELOG.md#миграция\n",
+			wantError: "README.md: missing link to the 1.9.1 migration in CHANGELOG.md",
+		},
+		{
+			name:      "multiline html commented reference migration link with multiline definition fails",
+			readme:    "<!--\n[Миграция в CHANGELOG][mig]\n-->\n[CHANGELOG](CHANGELOG.md#миграция-1)\n\n[mig]:\n  CHANGELOG.md#миграция\n",
+			wantError: "README.md: missing link to the 1.9.1 migration in CHANGELOG.md",
+		},
+		{
+			name:      "html comment spanning fenced block with migration reference fails",
+			readme:    "<!--\n```text\nexample\n```\n[Миграция в CHANGELOG]\n-->\n[CHANGELOG](CHANGELOG.md#миграция-1)\n\n[Миграция в CHANGELOG]: CHANGELOG.md#миграция\n",
+			wantError: "README.md: missing link to the 1.9.1 migration in CHANGELOG.md",
+		},
+		{
+			name:      "inline code migration link with definition fails",
+			readme:    "`[Миграция в CHANGELOG]`\n[CHANGELOG](CHANGELOG.md#миграция-1)\n\n[Миграция в CHANGELOG]: CHANGELOG.md#миграция\n",
+			wantError: "README.md: missing link to the 1.9.1 migration in CHANGELOG.md",
+		},
+		{
+			name:      "backtick fenced code migration link with definition fails",
+			readme:    "```markdown\n[Миграция в CHANGELOG][mig]\n```\n[CHANGELOG](CHANGELOG.md#миграция-1)\n\n[mig]: CHANGELOG.md#миграция\n",
+			wantError: "README.md: missing link to the 1.9.1 migration in CHANGELOG.md",
+		},
+		{
+			name:      "tilde fenced code migration link with definition fails",
+			readme:    "~~~text\n[Миграция в CHANGELOG]\n~~~\n[CHANGELOG](CHANGELOG.md#миграция-1)\n\n[Миграция в CHANGELOG]: CHANGELOG.md#миграция\n",
+			wantError: "README.md: missing link to the 1.9.1 migration in CHANGELOG.md",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "CHANGELOG.md"), changelog)
+			writeFile(t, filepath.Join(dir, "README.md"), tc.readme)
+			_, errs := validateDocLinks(dir, []string{"README.md"})
+			joined := strings.Join(errs, "\n")
+			if tc.wantError == "" {
+				if len(errs) != 0 {
+					t.Fatalf("unexpected errors:\n%s", joined)
+				}
+				return
+			}
+			if !strings.Contains(joined, tc.wantError) {
+				t.Fatalf("want error containing %q, got:\n%s", tc.wantError, joined)
+			}
+		})
+	}
+}
+
+// TestDocsExamples_Links_MarkdownLinksIgnoresRefDefs verifies that markdownLinks
+// returns only inline Markdown links so other callers (such as
+// TestParity_ReadmeExceptionCount) do not treat a reference definition as a
+// visible link.
+func TestDocsExamples_Links_MarkdownLinksIgnoresRefDefs(t *testing.T) {
+	const target = "docs/mcp.md#ответ-инструмента-и---json-команды"
+	refOnly := "- Исключений семь.\n[Форматы ответов всех семи команд]: " + target + "\n"
+	if got := markdownLinks(refOnly); len(got) != 0 {
+		t.Fatalf("markdownLinks returned %d links for a reference definition only: %+v", len(got), got)
+	}
+	if got := markdownRefDefs(refOnly); len(got) != 1 || got[0].raw != target {
+		t.Fatalf("markdownRefDefs = %+v, want single definition targeting %q", got, target)
+	}
+	inline := "- Исключений семь ([Форматы ответов всех семи команд](" + target + ")).\n"
+	if got := markdownLinks(inline); len(got) != 1 || got[0].raw != target {
+		t.Fatalf("markdownLinks = %+v, want single inline link targeting %q", got, target)
 	}
 }
 
@@ -488,19 +668,21 @@ type docLink struct {
 	line  int
 }
 
-var mdLink = regexp.MustCompile(`\[([^\]\n]*)\]\(([^)\n]+)\)`)
+var (
+	mdLink   = regexp.MustCompile(`\[([^\]\n]*)\]\(([^)\n]+)\)`)
+	mdRefDef = regexp.MustCompile(`(?m)^[ ]{0,3}\[([^\]\n]+)\]:[ \t]*(?:\n[ \t]*)?(?:<([^>\n]+)>|([^\s\n]+))`)
+)
 
-func markdownLinks(src string) []docLink {
+func outsideFences(src string, visit func(chunk string, start int)) {
 	src = strings.ReplaceAll(src, "\r\n", "\n")
-	var out []docLink
 	line := 1
 	for {
 		i := strings.Index(src, "```")
 		if i < 0 {
-			out = append(out, linksIn(src, line)...)
+			visit(src, line)
 			break
 		}
-		out = append(out, linksIn(src[:i], line)...)
+		visit(src[:i], line)
 		line += strings.Count(src[:i], "\n")
 		src = src[i+3:]
 		nl := strings.IndexByte(src, '\n')
@@ -516,6 +698,21 @@ func markdownLinks(src string) []docLink {
 		line += strings.Count(src[:end], "\n")
 		src = src[end+3:]
 	}
+}
+
+func markdownLinks(src string) []docLink {
+	var out []docLink
+	outsideFences(src, func(chunk string, start int) {
+		out = append(out, linksIn(chunk, start)...)
+	})
+	return out
+}
+
+func markdownRefDefs(src string) []docLink {
+	var out []docLink
+	outsideFences(src, func(chunk string, start int) {
+		out = append(out, refDefsIn(chunk, start)...)
+	})
 	return out
 }
 
@@ -525,6 +722,24 @@ func linksIn(src string, start int) []docLink {
 		out = append(out, docLink{
 			label: src[m[2]:m[3]],
 			raw:   strings.TrimSpace(src[m[4]:m[5]]),
+			line:  start + strings.Count(src[:m[0]], "\n"),
+		})
+	}
+	return out
+}
+
+func refDefsIn(src string, start int) []docLink {
+	var out []docLink
+	for _, m := range mdRefDef.FindAllStringSubmatchIndex(src, -1) {
+		var raw string
+		if m[4] >= 0 {
+			raw = src[m[4]:m[5]]
+		} else {
+			raw = src[m[6]:m[7]]
+		}
+		out = append(out, docLink{
+			label: src[m[2]:m[3]],
+			raw:   strings.TrimSpace(raw),
 			line:  start + strings.Count(src[:m[0]], "\n"),
 		})
 	}
