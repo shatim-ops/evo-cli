@@ -211,4 +211,23 @@ var inheritedErrorText = map[string]int{
 	"internal/vmstage/vmstage.go\tsshRunner.Start\tmessage\tstart the stage %s on the VM: unexpected answer %q": 1,
 
 	"internal/vpc/client.go\tapiError\tcloud status\tvpc API %d: %s": 2,
+
+	// Untranslated fmt.Errorf formats containing only verbs, field names and punctuation.
+	"internal/cli/main.go\trun\tmessage\t%w: %w":                                           1,
+	"internal/cli/tools.go\ttoolError\tmessage\t%w: %w":                                    1,
+	"internal/engine/deploy.go\tEngine.writeDecided\tmessage\t%w. %s":                      1,
+	"internal/engine/deploy.go\tEngine.vmLeftRunning\tmessage\t%w: %w":                     1,
+	"internal/errors/errors.go\tPrefix\tmessage\t%s%w":                                     1,
+	"internal/errors/errors.go\tSuffix\tmessage\t%w%s":                                     1,
+	"internal/marketplace/marketplace.go\tList\tmessage\t%w; %w":                           1,
+	"internal/pager/pager.go\tNamed\tmessage\t%s: %w":                                      1,
+	"internal/tools/made.go\tmadeAnswer\tmessage\t%s: %w":                                  1,
+	"internal/tools/tools.go\tRegistry.provisionVM\tmessage\t%w%s":                         1,
+	"internal/tools/tools_admin.go\tQuotaProbe\tmessage\t%w: %s":                           1,
+	"internal/tools/tools_disk.go\tRegistry.planDiskCreate\tmessage\t%w (%s)":              1,
+	"internal/tools/tools_disk.go\tdiskCreated\tmessage\t%s: %w":                           1,
+	"internal/tools/tools_image.go\tRegistry.planImageCreate\tmessage\timage_metadata: %w": 1,
+	"internal/tools/tools_k8s.go\tRegistry.handleK8sKubeconfig\tmessage\tembed_token: %w":  1,
+	"internal/tools/tools_stack.go\tRegistry.handleStackPlan\tmessage\tmanifest.redis: %w": 1,
+	"internal/tools/tools_stack.go\tRegistry.normalizeStackVM\tmessage\tvm.image %q: %w":   1,
 }

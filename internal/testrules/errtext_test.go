@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,11 +26,12 @@ const (
 )
 
 var (
-	errorTextTerm     = regexp.MustCompile(`--?[A-Za-z][A-Za-z0-9_-]*|\b(API|HTTP|HTTPS|ID|UUID|DNS|VM|CPU|SSH|TCP|TLS|JSON|YAML|EOF|IP|IPv4|IPv6|VPC|URL|URI|CIDR|IAM|S3|RAM|GB|MB|KB|SSL|CA|MCP|CLI|SQL|CRUD)\b`)
-	proseWord         = regexp.MustCompile(`[A-Za-z]{2,}`)
-	errTextProduct    = regexp.MustCompile(`\b(?:Managed Kubernetes|Container Apps?|Object Storage|Certificate Manager|Let's Encrypt|Evolution DNS|Virtual Machine|Security Group|Floating IP|Service Account|Cloud\.ru|OpenCode|GitHub|PostgreSQL|Kafka|Redis|Docker|Compose|Kubernetes|Ubuntu|Linux|macOS|Windows)\b|"Temporary failure in name resolution"`)
-	errTextCommandURL = regexp.MustCompile(`https?://\S+|'%s(?:\s+(?:configure|list|login|doctor|deploy|destroy|status|vm|vpc|disk|image|s3|pg|redis|kafka|k8s|ca|dns|nlb|sg|snat|secret|cert|backup|billing|finops|audit|monitoring|marketplace|stack|project|org|iam|tools|agent|mcp|cleanup|whoami|verify|logs|version|completion|help))+'|\b(?:openssl rand -hex 32|docker compose up|docker login|compose up|helm install|kubectl get pods -A)\b|\bevo(?:\s+(?:init|diag|on|off|list-zones|deploy|destroy|vm|vpc|disk|image|s3|pg|redis|kafka|k8s|ca|dns|nlb|sg|snat|secret|cert|backup|billing|finops|audit|monitoring|marketplace|stack|project|org|iam|tools|agent|mcp|cleanup|configure|login|logout|whoami|doctor|status|history|verify|logs|version|completion|help|list|get|create|delete|update|start|stop|reboot|resize|attach|detach|apply|plan|use|setup|skill|describe|keys|receipts|resolve|subnets|fips|open-ports|close-ports|user-create|operation|--?[a-z0-9_-]+|<[^>]+>))+\b`)
-	errContraction    = strings.NewReplacer("'", "", "’", "")
+	errorTextTerm  = regexp.MustCompile(`--?[A-Za-z][A-Za-z0-9_-]*|\b(API|HTTP|HTTPS|ID|UUID|DNS|VM|CPU|SSH|TCP|TLS|JSON|YAML|EOF|IP|IPv4|IPv6|VPC|URL|URI|CIDR|IAM|S3|RAM|GB|MB|KB|SSL|CA|MCP|CLI|SQL|CRUD)\b`)
+	proseWord      = regexp.MustCompile(`[A-Za-z]{2,}`)
+	errTextProduct = regexp.MustCompile(`\b(?:Managed Kubernetes|Container Apps?|Object Storage|Certificate Manager|Let's Encrypt|Evolution DNS|Virtual Machine|Security Group|Floating IP|Service Account|Cloud\.ru|OpenCode|GitHub|PostgreSQL|Kafka|Redis|Docker|Compose|Kubernetes|Ubuntu|Linux|macOS|Windows)\b|"Temporary failure in name resolution"`)
+	errTextURL     = regexp.MustCompile(`https?://\S+`)
+	errTextCommand = regexp.MustCompile(`'%s(?:\s+(?:configure|list|login|doctor|deploy|destroy|status|vm|vpc|disk|image|s3|pg|redis|kafka|k8s|ca|dns|nlb|sg|snat|secret|cert|backup|billing|finops|audit|monitoring|marketplace|stack|project|org|iam|tools|agent|mcp|cleanup|whoami|verify|logs|version|completion|help))+'|\b(?:openssl rand -hex 32|docker compose up|docker login|compose up|helm install|kubectl get pods -A)\b|\bevo(?:\s+(?:(?:init|diag|on|off|list-zones|deploy|destroy|vm|vpc|disk|image|s3|pg|redis|kafka|k8s|ca|dns|nlb|sg|snat|secret|cert|backup|billing|finops|audit|monitoring|marketplace|stack|project|org|iam|tools|agent|mcp|cleanup|configure|login|logout|whoami|doctor|status|history|verify|logs|version|completion|help|list|get|create|delete|update|start|stop|reboot|resize|attach|detach|apply|plan|use|setup|skill|describe|keys|receipts|resolve|subnets|fips|open-ports|close-ports|user-create|operation|--?[a-z0-9_-]+)\b|<[a-z][a-z0-9_.-]*>))+`)
+	errContraction = strings.NewReplacer("'", "", "’", "")
 )
 
 // englishWraps are the packages whose %w wraps are still English only, each
@@ -138,8 +140,8 @@ func TestErrorWrapsSpeakCLILanguage(t *testing.T) {
 						}
 						counts[key]++
 						if counts[key] > inheritedErrorText[key] {
-							t.Errorf("%s:%d: D6: localize error text or move cloud status format into internal/errors: %q",
-								rel, fset.Position(pos).Line, key)
+							t.Errorf("%s: D6: localize error text or move cloud status format into internal/errors: %q",
+								errorTextLocation(root, fset, pos), key)
 						}
 					})
 				}
@@ -181,6 +183,15 @@ func TestErrorWrapsSpeakCLILanguage(t *testing.T) {
 			t.Errorf("D6: remove fixed occurrence from englishOnlyErrorTexts: %q (found %d, allowed %d)", k, englishOnlyCounts[k], n)
 		}
 	}
+}
+
+func errorTextLocation(root string, fset *token.FileSet, pos token.Pos) string {
+	at := fset.Position(pos)
+	if rel, err := filepath.Rel(root, at.Filename); err == nil {
+		at.Filename = filepath.ToSlash(rel)
+	}
+	at.Column = 0
+	return at.String()
 }
 
 // countEnglishWraps counts fmt.Errorf calls with %w and an English literal
@@ -344,17 +355,35 @@ func collectPkgExprs(files []*ast.File) *pkgExprs {
 type lexicalScope struct {
 	parent        *lexicalScope
 	declPos       map[string]token.Pos
-	exprs         map[string][]ast.Expr
+	exprs         map[string][]localWrite
 	builderWrites map[string][]ast.Expr
+	repeated      sourceSpan
+	excluded      sourceSpan
+	closure       *ast.FuncLit
+}
+
+type sourceSpan struct{ start, end token.Pos }
+
+func (r sourceSpan) contains(p token.Pos) bool { return r.start <= p && p <= r.end }
+
+type localWrite struct {
+	value    ast.Expr
+	block    *lexicalScope
+	end      token.Pos
+	additive bool
 }
 
 func newLexicalScope(parent *lexicalScope) *lexicalScope {
-	return &lexicalScope{
+	block := &lexicalScope{
 		parent:        parent,
 		declPos:       map[string]token.Pos{},
-		exprs:         map[string][]ast.Expr{},
+		exprs:         map[string][]localWrite{},
 		builderWrites: map[string][]ast.Expr{},
 	}
+	if parent != nil {
+		block.closure = parent.closure
+	}
+	return block
 }
 
 func (l *lexicalScope) declare(name string, pos token.Pos) {
@@ -378,6 +407,7 @@ func (l *lexicalScope) lookup(name string, usePos token.Pos) *lexicalScope {
 type scopeKey struct {
 	scope *lexicalScope
 	name  string
+	use   token.Pos
 }
 
 type exprScope struct {
@@ -392,6 +422,50 @@ func (s *exprScope) scopeFor(n ast.Node) *lexicalScope {
 		return sc
 	}
 	return s.root
+}
+
+// A plain assignment in an enclosing block supersedes earlier values.
+// Conditional writes and += can leave the preceding value in the error.
+func (s *exprScope) localValues(owner *lexicalScope, id *ast.Ident) []ast.Expr {
+	writes := owner.exprs[id.Name]
+	use, scope := id.Pos(), s.scopeFor(id)
+	var last token.Pos
+	var repeats, excluded []sourceSpan
+	for block := scope; block != nil && block.closure == scope.closure; block = block.parent {
+		for _, w := range writes {
+			if w.block == block && !w.additive && w.end <= use && w.end > last {
+				last = w.end
+			}
+		}
+		if block.repeated.contains(use) {
+			repeats = append(repeats, block.repeated)
+		}
+		if block.excluded.end != token.NoPos {
+			excluded = append(excluded, block.excluded)
+		}
+		if block == owner {
+			break
+		}
+	}
+	var values []ast.Expr
+	for _, w := range writes {
+		before := last <= w.end && w.end <= use && !slices.ContainsFunc(excluded, func(r sourceSpan) bool {
+			return r.contains(w.end)
+		})
+		// The preceding iteration can have taken another branch. An overwrite
+		// before this use in the current iteration cuts off that path.
+		carried := slices.ContainsFunc(repeats, func(r sourceSpan) bool {
+			return last < r.start && r.contains(w.end)
+		})
+		// A closure reads captured variables when called. Its source position
+		// alone cannot order writes in the enclosing function or another closure.
+		captured := w.block.closure != scope.closure && (scope.closure != owner.closure && last == token.NoPos ||
+			w.block.closure != nil && w.block.closure.Pos() < use)
+		if before || carried || captured {
+			values = append(values, w.value)
+		}
+	}
+	return values
 }
 
 func (s *exprScope) callName(c *ast.CallExpr) string {
@@ -449,6 +523,8 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 			return
 		case *ast.FuncLit:
 			sc := newLexicalScope(cur)
+			sc.closure = n
+			sc.repeated = sourceSpan{n.Body.Pos(), n.Body.End()}
 			s.scopeOf[n] = sc
 			s.recordFieldList(sc, n.Type.Params)
 			s.recordFieldList(sc, n.Type.Results)
@@ -459,8 +535,21 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 		case *ast.BlockStmt:
 			sc := newLexicalScope(cur)
 			s.scopeOf[n] = sc
+			var priorCases sourceSpan
 			for _, st := range n.List {
 				walk(st, sc)
+				if clause, ok := st.(*ast.CaseClause); ok {
+					if priorCases.start == token.NoPos {
+						priorCases.start = clause.Pos()
+					}
+					s.scopeOf[clause].excluded = priorCases
+					if len(clause.Body) > 0 {
+						if b, ok := clause.Body[len(clause.Body)-1].(*ast.BranchStmt); ok && b.Tok == token.FALLTHROUGH {
+							continue
+						}
+					}
+					priorCases.end = clause.End()
+				}
 			}
 			return
 		case *ast.IfStmt:
@@ -470,17 +559,25 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 			walk(n.Cond, sc)
 			walk(n.Body, sc)
 			walk(n.Else, sc)
+			if n.Else != nil {
+				s.scopeOf[n.Else].excluded = sourceSpan{n.Body.Pos(), n.Body.End()}
+			}
 			return
 		case *ast.ForStmt:
 			sc := newLexicalScope(cur)
+			sc.repeated = sourceSpan{n.Pos(), n.End()}
+			if n.Init != nil {
+				sc.repeated.start = n.Init.End() + 1
+			}
 			s.scopeOf[n] = sc
 			walk(n.Init, sc)
 			walk(n.Cond, sc)
-			walk(n.Post, sc)
+			walk(n.Post, newLexicalScope(sc))
 			walk(n.Body, sc)
 			return
 		case *ast.RangeStmt:
 			sc := newLexicalScope(cur)
+			sc.repeated = sourceSpan{n.Body.Pos(), n.Body.End()}
 			s.scopeOf[n] = sc
 			walk(n.X, cur)
 			if n.Tok == token.DEFINE {
@@ -542,7 +639,7 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 				}
 				cur.declare(name.Name, n.End())
 				if len(n.Values) == len(n.Names) {
-					cur.exprs[name.Name] = append(cur.exprs[name.Name], n.Values[i])
+					cur.exprs[name.Name] = append(cur.exprs[name.Name], localWrite{value: n.Values[i], block: cur, end: n.End()})
 				}
 			}
 			return
@@ -571,10 +668,13 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 					if !ok || id.Name == "_" {
 						continue
 					}
-					if n.Tok == token.DEFINE {
-						cur.exprs[id.Name] = append(cur.exprs[id.Name], n.Rhs[i])
-					} else if owner := cur.lookup(id.Name, id.Pos()); owner != nil {
-						owner.exprs[id.Name] = append(owner.exprs[id.Name], n.Rhs[i])
+					owner := cur
+					if n.Tok != token.DEFINE {
+						owner = cur.lookup(id.Name, id.Pos())
+					}
+					if owner != nil {
+						w := localWrite{value: n.Rhs[i], block: cur, end: n.End(), additive: n.Tok == token.ADD_ASSIGN}
+						owner.exprs[id.Name] = append(owner.exprs[id.Name], w)
 					} else if recordPkgWrites && pkg != nil && pkg.decls[id.Name] {
 						pkg.exprs[id.Name] = append(pkg.exprs[id.Name], scopedExpr{expr: n.Rhs[i], scope: s})
 					}
@@ -652,14 +752,14 @@ func (s *exprScope) constString(expr ast.Expr, seen map[scopeKey]bool) (string, 
 		return s.constString(e.X, seen)
 	case *ast.Ident:
 		owner := s.scopeFor(e).lookup(e.Name, e.Pos())
-		key := scopeKey{scope: owner, name: e.Name}
+		key := scopeKey{scope: owner, name: e.Name, use: e.Pos()}
 		if seen[key] {
 			return "", false
 		}
 		seen[key] = true
 		defer delete(seen, key)
 		if owner != nil {
-			if exprs := owner.exprs[e.Name]; len(exprs) == 1 {
+			if exprs := s.localValues(owner, e); len(exprs) == 1 {
 				return s.constString(exprs[0], seen)
 			}
 			return "", false
@@ -725,14 +825,14 @@ func (s *exprScope) extractLiterals(
 		}
 	case *ast.Ident:
 		owner := s.scopeFor(e).lookup(e.Name, e.Pos())
-		key := scopeKey{scope: owner, name: e.Name}
+		key := scopeKey{scope: owner, name: e.Name, use: e.Pos()}
 		if seen[key] {
 			return
 		}
 		seen[key] = true
 		defer delete(seen, key)
 		if owner != nil {
-			for _, rhs := range owner.exprs[e.Name] {
+			for _, rhs := range s.localValues(owner, e) {
 				s.extractLiterals(rhs, inFormatArg, inI18n, seen, emit)
 			}
 			return
@@ -770,7 +870,7 @@ func (s *exprScope) extractLiterals(
 				s.extractLiterals(e.Args[0], false, inI18n, seen, emit)
 				argMode := s.formatHasText(e.Args[0])
 				for _, a := range e.Args[1:] {
-					s.extractLiterals(a, argMode, false, seen, emit)
+					s.extractLiterals(a, argMode, inI18n, seen, emit)
 				}
 			}
 		case "fmt.Fprintf":
@@ -778,12 +878,12 @@ func (s *exprScope) extractLiterals(
 				s.extractLiterals(e.Args[1], false, inI18n, seen, emit)
 				argMode := s.formatHasText(e.Args[1])
 				for _, a := range e.Args[2:] {
-					s.extractLiterals(a, argMode, false, seen, emit)
+					s.extractLiterals(a, argMode, inI18n, seen, emit)
 				}
 			}
 		case "fmt.Sprint", "fmt.Sprintln":
 			for _, a := range e.Args {
-				s.extractLiterals(a, false, false, seen, emit)
+				s.extractLiterals(a, false, inI18n, seen, emit)
 			}
 		case "strings.Join":
 			if len(e.Args) >= 1 {
@@ -807,7 +907,7 @@ func (s *exprScope) extractLiterals(
 							seen[key] = true
 							defer delete(seen, key)
 							for _, w := range owner.builderWrites[id.Name] {
-								s.extractLiterals(w, false, false, seen, emit)
+								s.extractLiterals(w, false, inI18n, seen, emit)
 							}
 						} else if owner == nil && s.pkg != nil && len(s.pkg.builderWrites[id.Name]) > 0 {
 							seen[key] = true
@@ -817,7 +917,7 @@ func (s *exprScope) extractLiterals(
 								if w.scope != nil {
 									target = w.scope
 								}
-								target.extractLiterals(w.expr, false, false, seen, emit)
+								target.extractLiterals(w.expr, false, inI18n, seen, emit)
 							}
 						}
 					}
@@ -858,20 +958,35 @@ func isPlainEnglishWord(w string) bool {
 	return true
 }
 
+// A command can appear alongside a field name, tool or flag value in a hint.
+func isCommandContextTerm(word string) bool {
+	switch word {
+	case "addons", "all", "auto", "aws", "balance", "buckets", "call", "cp", "Debian",
+		"deploy", "destroy", "endpoint", "evo", "flavor", "flavors", "floating", "id", "image",
+		"Key", "logs", "loopback", "ls", "Marketplace", "name", "nc", "nodepools", "none",
+		"options", "Organization", "output", "printf", "rclone", "region", "running", "state", "stdin",
+		"tenant", "ubuntu", "zone", "zones":
+		return true
+	}
+	return false
+}
+
 func hasMixedEnglishPhrase(msg string) bool {
-	s := errTextCommandURL.ReplaceAllString(msg, " · ")
+	body := errTextURL.ReplaceAllString(msg, " · ")
+	s := errTextCommand.ReplaceAllString(body, " · ")
+	commandRemoved := s != body
 	s = errTextProduct.ReplaceAllString(s, " · ")
 	s = wrapVerb.ReplaceAllString(s, " · ")
 	var run int
 	for _, tok := range strings.Fields(s) {
-		core := strings.TrimLeft(tok, "([{«\"'`")
+		core := strings.TrimLeft(tok, "<([{«\"'`")
 		if core != tok {
 			run = 0
 		}
-		trimmed := strings.TrimRight(core, ",.;:!?)]}…»\"'`")
+		trimmed := strings.TrimRight(core, ">,.;:!?)]}…»\"'`")
 		if isPlainEnglishWord(errContraction.Replace(trimmed)) {
 			run++
-			if run >= 2 {
+			if run >= 2 || (commandRemoved && !isCommandContextTerm(trimmed)) {
 				return true
 			}
 		} else {
@@ -887,12 +1002,8 @@ func hasMixedEnglishPhrase(msg string) bool {
 func hasEnglishProse(msg string, formattedArg, inI18n bool) bool {
 	if cyrillic.MatchString(msg) {
 		if !inI18n {
-			// A bare literal outside i18n.T/Tf never gets a pass for commands
-			// or product names: any English prose word fails, matching the
-			// historical wrap rule strictly.
 			prose := wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(msg, " "), " ")
-			cleaned := errorTextTerm.ReplaceAllString(prose, " ")
-			return len(proseWord.FindAllString(cleaned, -1)) >= 1
+			return proseWord.MatchString(errorTextTerm.ReplaceAllString(prose, " "))
 		}
 		return hasMixedEnglishPhrase(msg)
 	}
@@ -911,17 +1022,31 @@ func hasEnglishProse(msg string, formattedArg, inI18n bool) bool {
 func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir, rel, owner string, report func(string, string, token.Pos)) {
 	scope := newExprScope(imports, pkg, decl, false)
 
-	// Historical %w wraps in englishWraps (e.g. internal/mcp) are exempted ONLY
-	// while the package remains listed in englishWraps; removing the entry
-	// immediately enforces D6 on %w wraps in that package too. Non-%w messages
-	// in internal/mcp stay English because the MCP server runs with i18n.EN.
-	emitChecked := func(kind, msg string, pos token.Pos, formattedArg, fromI18n, isErrorfFormat bool) {
-		if dir != "internal/errors" && cloudStatusFormat(msg) {
+	// Only the fmt.Errorf format itself can introduce a wrapped error.
+	type textSource int
+	const (
+		otherText textSource = iota
+		errorArgument
+		errorFormat
+	)
+	emitChecked := func(kind, msg string, pos token.Pos, formattedArg, fromI18n bool, source textSource) {
+		hasCyrillic := cyrillic.MatchString(msg)
+		isWrap := source == errorFormat && strings.Contains(msg, "%w")
+		if !fromI18n && ((source != otherText && hasCyrillic) || (isWrap && englishWraps[dir] == "")) {
+			report(kind, msg, pos)
 			return
 		}
-		isWrap := isErrorfFormat && strings.Contains(msg, "%w")
+		if dir != "internal/errors" && cloudStatusFormat(msg) {
+			return // Checked separately as a cloud status format.
+		}
 		if isWrap {
 			if englishWraps[dir] != "" {
+				return
+			}
+			// A copied format must satisfy the original wrap rule even if its
+			// only word is a technical term such as API.
+			if !hasCyrillic && wrapWord.MatchString(wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(msg, " "), " ")) {
+				report(kind, msg, pos)
 				return
 			}
 		} else if dir == "internal/mcp" {
@@ -934,21 +1059,24 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 
 	read := func(kind string, expr ast.Expr) {
 		scope.extractLiterals(expr, false, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
-			emitChecked(kind, msg, pos, formattedArg, fromI18n, false)
+			emitChecked(kind, msg, pos, formattedArg, fromI18n, otherText)
 		})
 	}
 
-	readFormatCall := func(kind string, args []ast.Expr) {
+	readStdError := func(args []ast.Expr, source textSource) {
 		if len(args) == 0 {
 			return
 		}
 		scope.extractLiterals(args[0], false, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
-			emitChecked(kind, msg, pos, formattedArg, fromI18n, true)
+			emitChecked("message", msg, pos, formattedArg, fromI18n, source)
 		})
+		if len(args) == 1 {
+			return
+		}
 		argMode := scope.formatHasText(args[0])
 		for _, a := range args[1:] {
 			scope.extractLiterals(a, argMode, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
-				emitChecked(kind, msg, pos, formattedArg, fromI18n, false)
+				emitChecked("message", msg, pos, formattedArg, fromI18n, errorArgument)
 			})
 		}
 	}
@@ -976,7 +1104,10 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 					if len(ret.Results) == 1 {
 						read(kind, ret.Results[0])
 					} else if len(ret.Results) == 0 && len(resField.Names) == 1 {
-						read(kind, resField.Names[0])
+						// An implicit result reads the variable at the return statement.
+						id := &ast.Ident{Name: resField.Names[0].Name, NamePos: ret.Pos()}
+						scope.scopeOf[id] = scope.scopeFor(ret)
+						read(kind, id)
 					}
 				}
 				return true
@@ -1030,8 +1161,10 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 			}
 			switch callee {
 			case "fmt.Errorf":
-				readFormatCall("message", e.Args)
-			case "errors.New", cliErrorsImport + ".Prefix":
+				readStdError(e.Args, errorFormat)
+			case "errors.New":
+				readStdError(e.Args, errorArgument)
+			case cliErrorsImport + ".Prefix":
 				if len(e.Args) >= 1 {
 					read("message", e.Args[0])
 				}
@@ -1142,6 +1275,17 @@ import (
 		{"literal-errors-new", "internal/tools", `func f() error { return errors.New("request failed") }`, true},
 		{"literal-fmt-errorf-no-wrap", "internal/tools", `func f() error { return fmt.Errorf("request failed: %d", 500) }`, true},
 		{"literal-fmt-errorf-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("request failed: %w", e) }`, true},
+		{"bare-ru-error", "internal/tools", `func f() error { return errors.New("Ошибка") }`, true},
+		{"mcp-bare-ru-error", "internal/mcp", `func f() error { return errors.New("Ошибка") }`, true},
+		{"bare-ru-http-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("Нет ответа HTTP: %w", e) }`, true},
+		{"bare-api-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("API: %w", e) }`, true},
+		{"bare-verbs-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("%w", e) }`, true},
+		{"copied-api-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("API: %w", "API: %w"), e) }`, true},
+		{"command-angle-prose", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("error: %w", "Ошибка: evo <Request failed already> status: %w"), e) }`, true},
+		{"command-short-angle-prose", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("error: %w", "Ошибка: evo <Request failed> status: %w"), e) }`, true},
+		{"command-single-error-word", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("error: %w", "Ошибка: docker login failed: %w"), e) }`, true},
+		{"command-final-placeholder", "internal/tools", `func f() error { return errors.New(i18n.T("run evo pg status <cluster-id>", "Запустите evo pg status <cluster-id>")) }`, false},
+		{"command-localized-error", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("error: %w", "Ошибка: команда docker login завершилась сбоем: %w"), e) }`, false},
 		{"mixed-cyrillic-english-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("Ошибка: Request failed: %w", e) }`, true},
 		{"mixed-cyrillic-english-in-i18n", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("Error: %w", "Ошибка: Request failed: %w"), e) }`, true},
 		{"mixed-git-prose-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("Ошибка: git is not installed: %w", e) }`, true},
@@ -1150,6 +1294,81 @@ import (
 		{"mixed-docker-prose-in-i18n", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("docker unavailable: %w", "Ошибка: docker daemon is unavailable: %w"), e) }`, true},
 		{"copied-en-in-i18n", "internal/tools", `func f() error { return errors.New(i18n.T("request failed", "request failed")) }`, true},
 		{"local-var-error", "internal/tools", `func f() error { msg := "request failed"; return errors.New(msg) }`, true},
+		{"local-var-write-after-error", "internal/tools", `func f() error {
+			msg := i18n.T("ready", "готово")
+			err := errors.New(msg)
+			msg = "Request failed"
+			return err
+		}`, false},
+		{"local-var-overwritten-before-error", "internal/tools", `func f() error {
+			msg := "Request failed"
+			msg = i18n.T("ready", "готово")
+			return errors.New(msg)
+		}`, false},
+		{"local-var-dependent-reassignment", "internal/tools", `func f() error {
+			msg := "Request failed"
+			msg = strings.TrimSpace(msg)
+			return errors.New(msg)
+		}`, true},
+		{"local-var-loop-carried-error", "internal/tools", `func f(items []int) {
+			msg := i18n.T("ready", "готово")
+			for range items {
+				_ = errors.New(msg)
+				msg = "Request failed"
+			}
+		}`, true},
+		{"local-var-overwritten-each-iteration", "internal/tools", `func f(items []int) {
+			var msg string
+			for range items {
+				msg = i18n.T("ready", "готово")
+				_ = errors.New(msg)
+				msg = "Request failed"
+			}
+		}`, false},
+		{"local-var-exclusive-if-arms", "internal/tools", `func f(ok bool) error {
+			msg := i18n.T("ready", "готово")
+			if ok {
+				msg = "Request failed"
+			} else {
+				return errors.New(msg)
+			}
+			return nil
+		}`, false},
+		{"local-var-exclusive-cases", "internal/tools", `func f(code int) error {
+			msg := i18n.T("ready", "готово")
+			switch code {
+			case 1: msg = "Request failed"
+			case 2: return errors.New(msg)
+			}
+			return nil
+		}`, false},
+		{"local-var-switch-join", "internal/tools", `func f(code int) error {
+			msg := i18n.T("ready", "готово")
+			switch code { case 1: msg = "Request failed" }
+			return errors.New(msg)
+		}`, true},
+		{"local-var-case-fallthrough", "internal/tools", `func f(code int) error {
+			msg := i18n.T("ready", "готово")
+			switch code {
+			case 1: msg = "Request failed"; fallthrough
+			case 2: return errors.New(msg)
+			}
+			return nil
+		}`, true},
+		{"local-var-loop-condition", "internal/tools", `func f() {
+			msg := i18n.T("ready", "готово")
+			for errors.New(msg) != nil { msg = "Request failed" }
+		}`, true},
+		{"local-var-loop-post", "internal/tools", `func f() {
+			msg := i18n.T("ready", "готово")
+			for ; errors.New(msg) != nil; msg = "Request failed" {}
+		}`, true},
+		{"local-var-captured-by-closure", "internal/tools", `func f() error {
+			msg := i18n.T("ready", "готово")
+			makeErr := func() error { return errors.New(msg) }
+			msg = "Request failed"
+			return makeErr()
+		}`, true},
 		{"local-var-later-shadow-does-not-hide-outer", "internal/tools", `func f() error {
 			msg := "Request failed"
 			{
@@ -1216,6 +1435,9 @@ import (
 		}`, false},
 		{"clean-i18n-error-method-var", "internal/tools", `type e struct{}
 		func (e) Error() string { msg := i18n.T("failed", "сбой"); return msg }`, false},
+		{"clean-composed-ru-branch", "internal/tools", `func f() error { return errors.New(i18n.T("ready", fmt.Sprint("готово"))) }`, false},
+		{"clean-formatted-ru-branch", "internal/tools", `func f() error { return errors.New(i18n.T("ready", fmt.Sprintf("%s", "готово"))) }`, false},
+		{"raw-ru-interpolation", "internal/tools", `func f() error { return errors.New(i18n.Tf("status: %s", "статус: %s", "готово")) }`, true},
 		{"clean-i18n-sprint", "internal/tools", `func f() error { return errors.New(fmt.Sprint(i18n.T("failed", "сбой"))) }`, false},
 		{"mcp-package-english-allowed", "internal/mcp", `func f() error { return errors.New("request failed") }`, false},
 		{"mcp-package-cloud-status-forbidden", "internal/mcp", `func f() error { return fmt.Errorf("foo API %d", 500) }`, true},
@@ -1263,14 +1485,13 @@ import (
 
 func TestErrorTextRule_CrossFileImportAlias(t *testing.T) {
 	fset := token.NewFileSet()
-	fa, err := parser.ParseFile(fset, "a.go", `package p
+	fa, err := parser.ParseFile(fset, "internal/tools/a.go", `package p
 import label "fmt"
-var initial = label.Sprint("Request failed")
-`, 0)
+`+strings.Repeat("\n", 17)+`var initial = label.Sprint("Request failed")`, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fb, err := parser.ParseFile(fset, "b.go", `package p
+	fb, err := parser.ParseFile(fset, "internal/tools/b.go", `package p
 import "errors"
 func f() error { return errors.New(initial) }
 `, 0)
@@ -1282,12 +1503,13 @@ func f() error { return errors.New(initial) }
 	var hits []string
 	for _, decl := range fb.Decls {
 		owner := declOwner(decl)
-		checkErrorText(imports, pkg, decl, "internal/tools", "internal/tools/b.go", owner, func(kind, msg string, _ token.Pos) {
-			hits = append(hits, kind+"\t"+msg)
+		checkErrorText(imports, pkg, decl, "internal/tools", "internal/tools/b.go", owner, func(kind, msg string, pos token.Pos) {
+			hits = append(hits, errorTextLocation(".", fset, pos)+"\t"+kind+"\t"+msg)
 		})
 	}
-	if len(hits) == 0 {
-		t.Fatal("D6: expected cross-file aliased fmt.Sprint initializer to be caught, got 0 hits")
+	const want = "internal/tools/a.go:20\tmessage\tRequest failed"
+	if len(hits) != 1 || hits[0] != want {
+		t.Errorf("D6: got %q, want one diagnostic %q", hits, want)
 	}
 }
 
