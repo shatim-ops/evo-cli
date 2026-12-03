@@ -125,8 +125,15 @@ var requestIDSuffix = regexp.MustCompile(requestIDNamed.String() + "$")
 var transportStatus = regexp.MustCompile(`^API (?:returned status \d{3}(?: after \d+ retries)?|вернул статус \d{3}(?: после \d+ повторов)?)$`)
 
 func apiErrorPrefix(msg string) string {
+	prefix, _ := splitAPIErrorPrefix(msg)
+	return prefix
+}
+
+func splitAPIErrorPrefix(msg string) (string, bool) {
 	// withRequestID appends this metadata to the final response body.
-	msg = requestIDSuffix.ReplaceAllString(msg, "")
+	trimmed := requestIDSuffix.ReplaceAllString(msg, "")
+	hasCloud := trimmed != msg
+	msg = trimmed
 	var own []string
 	for {
 		seg, rest, more := strings.Cut(msg, ": ")
@@ -138,20 +145,27 @@ func apiErrorPrefix(msg string) string {
 		libraryError := msg == io.EOF.Error() || msg == context.DeadlineExceeded.Error() || msg == context.Canceled.Error() || msg == "Object name cannot be empty" ||
 			(msg != "" && foreignRE.FindString(msg) == msg)
 		if cloudSegment.MatchString(seg) || rawJSON || quotedBody || libraryError {
+			hasCloud = true
 			break
 		}
 		// A nested CLIError code or a service name may precede more
 		// text written by evo. Skip the label but keep checking its tail.
-		if !clerrors.IsCode(seg) && !serviceLabel.MatchString(seg) {
+		if serviceLabel.MatchString(seg) {
+			hasCloud = true
+		} else if !clerrors.IsCode(seg) {
 			own = append(own, seg)
 		}
 		quotedReply := (strings.HasSuffix(seg, "Ответ облака") || seg == "Сервис ответил" || strings.HasSuffix(seg, "Cloud response")) && strings.HasPrefix(rest, "«") && strings.HasSuffix(rest, "»")
-		if !more || quotedReply || transportStatus.MatchString(seg) {
+		if quotedReply || transportStatus.MatchString(seg) {
+			hasCloud = true
+			break
+		}
+		if !more {
 			break
 		}
 		msg = rest
 	}
-	return strings.Join(own, ": ")
+	return strings.Join(own, ": "), hasCloud
 }
 
 // apiLanguageIssue checks the words surrounding a service response. Dropping
@@ -268,13 +282,22 @@ func TestQA11_APIErrorFrame(t *testing.T) {
 			t.Logf("%s/%s %q: finding=%q", tc.lang, response.Reason, response.Error, got)
 		})
 	}
-	// Non-API_ERROR refusals that carry a bare service status or bare quote
-	// must also require a Russian frame in RU (D6).
+	// Non-API_ERROR refusals that carry any recognized cloud response (or an
+	// untranslated prefix without Russian words) must also require a Russian
+	// frame in RU, regardless of reason (D6).
 	for _, tc := range []struct{ name, reason, lang, msg, want string }{
 		{"not-found-bare-ca499-ru", clerrors.CodeNotFound, i18n.RU, "container-apps API 499: Instance type by resources not found", "missing Russian context"},
 		{"not-found-bare-quote-ru", clerrors.CodeNotFound, i18n.RU, "«Instance type by resources not found»", "missing Russian context"},
 		{"not-found-framed-ca499-ru", clerrors.CodeNotFound, i18n.RU, "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: «Instance type by resources not found»", ""},
 		{"not-found-bare-ca499-en", clerrors.CodeNotFound, i18n.EN, "container-apps API 499: Instance type by resources not found", ""},
+		{"not-found-short-en-prefix-ru", clerrors.CodeNotFound, i18n.RU, "Failed: HTTP 500: Request failed", "Failed"},
+		{"usage-short-en-prefix-ru", clerrors.CodeUsage, i18n.RU, "Failed: HTTP 500: Request failed", "Failed"},
+		{"compose-invalid-short-en-prefix-ru", clerrors.CodeComposeInvalid, i18n.RU, "Failed: HTTP 500: Request failed", "Failed"},
+		{"not-found-product-prefix-ru", clerrors.CodeNotFound, i18n.RU, "Container Apps: HTTP 500: Request failed", "Container Apps"},
+		{"usage-product-prefix-ru", clerrors.CodeUsage, i18n.RU, "Container Apps: HTTP 500: Request failed", "Container Apps"},
+		{"compose-invalid-product-prefix-ru", clerrors.CodeComposeInvalid, i18n.RU, "Container Apps: HTTP 500: Request failed", "Container Apps"},
+		{"not-found-product-only-ru", clerrors.CodeNotFound, i18n.RU, "Container Apps", "missing Russian context"},
+		{"not-found-ru-product-prefix-ru", clerrors.CodeNotFound, i18n.RU, "Каталог Container Apps: HTTP 500: Request failed", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := answerLanguageIssue(tc.lang, tc.reason, "error", tc.msg, nil); got != tc.want {
@@ -565,9 +588,9 @@ func answerLanguageFields(m map[string]any) map[string]string {
 }
 
 func answerLanguageIssue(lang, reason, field, text string, args map[string]any) string {
-	orig := text
+	hasCloud := false
 	if field == "error" {
-		text = apiErrorPrefix(text)
+		text, hasCloud = splitAPIErrorPrefix(text)
 	}
 	// A quoted argument or an array of user-supplied names retains its
 	// language. Never strip individual letters or spaces out of evo's words.
@@ -588,17 +611,17 @@ func answerLanguageIssue(lang, reason, field, text string, args map[string]any) 
 			}
 		}
 	}
-	if reason == clerrors.CodeAPIError && field == "error" {
+	if field == "error" && (reason == clerrors.CodeAPIError || hasCloud) {
 		return apiLanguageIssue(lang, text)
-	}
-	if lang == i18n.RU && field == "error" && orig != "" && text == "" {
-		return "missing Russian context"
 	}
 	if lang == i18n.EN {
 		if hasCyrillic(text) {
 			return "cyrillic"
 		}
 		return ""
+	}
+	if field == "error" && text != "" && !hasCyrillic(text) {
+		return "missing Russian context"
 	}
 	return englishPhrase(text)
 }

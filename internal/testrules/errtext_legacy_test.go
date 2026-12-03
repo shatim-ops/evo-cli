@@ -31,11 +31,6 @@ var inheritedErrorText = map[string]int{
 
 	"internal/cli/engine_commands.go\tcallEngineTool\tmessage\tno tool %s": 1,
 
-	"internal/cli/mcp.go\tcheckAllowedProject\thint\tThe server has no project of its own: pass project_id (one of %s) where the tool takes one.": 1,
-	"internal/cli/mcp.go\tcheckAllowedProject\thint\tThe server runs with --allow-project %s; ask its operator to add the project.":               1,
-	"internal/cli/mcp.go\tcheckAllowedProject\tmessage\t(not set)":                                                                                1,
-	"internal/cli/mcp.go\tcheckAllowedProject\tmessage\tproject %s is not allowed on this server":                                                 1,
-
 	"internal/compose/parse.go\tparseFloat\tmessage\tnot a finite number":                                    1,
 	"internal/compose/parse.go\tparseFloat\tmessage\tnot a number":                                           1,
 	"internal/compose/parse.go\tparseLongPort\tmessage\tport %v: target is required":                         1,
@@ -119,10 +114,6 @@ var inheritedErrorText = map[string]int{
 	"internal/kubetools/flags.go\tCheckConnectionFlags\tmessage\tkubectl flag %s is not allowed: it replaces the cluster or credentials of the kubeconfig evo writes (the cluster's token would go elsewhere); the cluster is chosen by cluster_id": 1,
 
 	"internal/kubetools/kubetools.go\trun\tmessage\t%s not found on the host (install it in ~/.local/bin)": 1,
-
-	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwk":     1,
-	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwks":    1,
-	"internal/login/idtoken.go\tConfig.jwk\tmessage\tno key ": 1,
 
 	"internal/loginworld/world.go\tWorld.Browser\tmessage\tauthorize: %d": 1,
 
