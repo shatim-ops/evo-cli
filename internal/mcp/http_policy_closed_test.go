@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -85,10 +86,26 @@ func loadPackageExports(t *testing.T) (goFiles []string, exports map[string]stri
 			goBin = candidate
 		}
 	}
-	cmd := exec.Command(goBin, "list", "-export", "-json", "-deps", ".")
+	args := []string{"list", "-export", "-json", "-deps"}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "-race":
+				if s.Value == "true" {
+					args = append(args, "-race")
+				}
+			case "-tags":
+				if s.Value != "" {
+					args = append(args, "-tags="+s.Value)
+				}
+			}
+		}
+	}
+	args = append(args, ".")
+	cmd := exec.Command(goBin, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go list -export -json -deps .: %v\n%s", err, out)
+		t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, out)
 	}
 	exports = map[string]string{}
 	importMaps := map[string]string{}
@@ -454,6 +471,7 @@ func policyProbesFor(tool tools.Tool) []policyProbe {
 			{name: "filter-images", args: map[string]any{"images": []any{"ubuntu-22.04"}}, binaryOK: false},
 			{name: "filter-state", args: map[string]any{"state": "running"}, binaryOK: false},
 			{name: "filter-images-and-state", args: map[string]any{"images": []any{"ubuntu-22.04"}, "state": "stopped"}, binaryOK: false},
+			{name: "filter-ids", args: map[string]any{"ids": []any{"00000000-0000-0000-0000-000000000001"}}, binaryOK: false},
 		}
 	default:
 		return []policyProbe{
@@ -563,7 +581,7 @@ func checkStdioLineLimit(t *testing.T) {
 		Result  json.RawMessage `json:"result"`
 		Error   *rpcError       `json:"error"`
 	}
-	runLine := func(size int) stdioResp {
+	runLine := func(size int) (stdioResp, map[string]json.RawMessage) {
 		payload := []byte(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)
 		buf := make([]byte, size+1)
 		copy(buf, payload)
@@ -574,13 +592,21 @@ func checkStdioLineLimit(t *testing.T) {
 		if err := s.RunContext(t.Context(), bytes.NewReader(buf), &out); err != nil {
 			t.Fatalf("H12 stdio RunContext(%d bytes): %v", size, err)
 		}
+		trimmed := bytes.TrimSpace(out.Bytes())
 		var resp stdioResp
-		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+		if err := json.Unmarshal(trimmed, &resp); err != nil {
 			t.Fatalf("H12 stdio decode(%d bytes): %v (%s)", size, err, out.String())
 		}
-		return resp
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &raw); err != nil {
+			t.Fatalf("H12 stdio raw decode(%d bytes): %v (%s)", size, err, out.String())
+		}
+		return resp, raw
 	}
-	okResp := runLine(maxMessageSize)
+	okResp, okRaw := runLine(maxMessageSize)
+	if rawErr, hasErr := okRaw["error"]; hasErr {
+		t.Errorf("H12: stdio line of %d bytes response must not carry an error member (got error=%s)", maxMessageSize, rawErr)
+	}
 	var okResult map[string]any
 	resultValid := len(bytes.TrimSpace(okResp.Result)) > 0 &&
 		string(bytes.TrimSpace(okResp.Result)) != "null" &&
@@ -590,8 +616,12 @@ func checkStdioLineLimit(t *testing.T) {
 		t.Errorf("H12: stdio line of %d bytes got jsonrpc=%q id=%s result=%s error=%+v, want JSON-RPC 2.0 id=1 object result",
 			maxMessageSize, okResp.JSONRPC, okResp.ID, okResp.Result, okResp.Error)
 	}
-	if resp := runLine(maxMessageSize + 1); resp.Error == nil || resp.Error.Code != codeInvalidReq || !strings.Contains(resp.Error.Message, fmt.Sprintf("message larger than %d bytes", maxMessageSize)) {
-		t.Errorf("H12: stdio line of %d bytes got %+v, want error %d naming %d bytes", maxMessageSize+1, resp, codeInvalidReq, maxMessageSize)
+	errResp, errRaw := runLine(maxMessageSize + 1)
+	if rawRes, hasRes := errRaw["result"]; hasRes {
+		t.Errorf("H12: stdio line of %d bytes error response must not carry a result member (got result=%s)", maxMessageSize+1, rawRes)
+	}
+	if errResp.Error == nil || errResp.Error.Code != codeInvalidReq || !strings.Contains(errResp.Error.Message, fmt.Sprintf("message larger than %d bytes", maxMessageSize)) {
+		t.Errorf("H12: stdio line of %d bytes got %+v, want error %d naming %d bytes", maxMessageSize+1, errResp, codeInvalidReq, maxMessageSize)
 	}
 }
 
@@ -619,18 +649,19 @@ func stringConstValue(expr ast.Expr, info *types.Info) (string, bool) {
 	return constant.StringVal(tv.Value), true
 }
 
-func paramObject(fn *ast.FuncDecl, paramName string, info *types.Info) types.Object {
-	if fn == nil || fn.Type.Params == nil {
+func paramObjectAt(fn *ast.FuncDecl, index int, info *types.Info) types.Object {
+	if fn == nil || index < 0 {
 		return nil
 	}
-	for _, field := range fn.Type.Params.List {
-		for _, id := range field.Names {
-			if id.Name == paramName {
-				return info.Defs[id]
-			}
-		}
+	obj, ok := info.Defs[fn.Name].(*types.Func)
+	if !ok || obj == nil {
+		return nil
 	}
-	return nil
+	sig, ok := obj.Type().(*types.Signature)
+	if !ok || sig.Params() == nil || index >= sig.Params().Len() {
+		return nil
+	}
+	return sig.Params().At(index)
 }
 
 // isRangeOverRegTools reports whether the innermost enclosing range statement
@@ -800,6 +831,8 @@ func checkPolicyTypeInvariants(t *testing.T) {
 	}
 
 	var toolsWrapMethod types.Object
+	var toolsToolObj types.Object
+	var toolsToolHandlerField types.Object
 	for _, imported := range pkg.Imports() {
 		if imported.Path() == "github.com/shatim-ops/evo-cli/internal/tools" {
 			regObj := imported.Scope().Lookup("Registry")
@@ -811,10 +844,29 @@ func checkPolicyTypeInvariants(t *testing.T) {
 				t.Fatalf("go/types: tools.Registry is %T", regObj.Type())
 			}
 			toolsWrapMethod = methodObj(regNamed, "Wrap")
+
+			toolsToolObj = imported.Scope().Lookup("Tool")
+			if toolsToolObj == nil {
+				t.Fatal("go/types: tools.Tool not found")
+			}
+			toolNamed, ok := toolsToolObj.Type().(*types.Named)
+			if !ok {
+				t.Fatalf("go/types: tools.Tool is %T", toolsToolObj.Type())
+			}
+			toolStruct, ok := toolNamed.Underlying().(*types.Struct)
+			if !ok {
+				t.Fatalf("go/types: tools.Tool underlying is %T", toolNamed.Underlying())
+			}
+			for i := range toolStruct.NumFields() {
+				if f := toolStruct.Field(i); f.Name() == "Handler" {
+					toolsToolHandlerField = f
+					break
+				}
+			}
 		}
 	}
-	if toolsWrapMethod == nil {
-		t.Fatal("go/types: (*tools.Registry).Wrap not found in imports")
+	if toolsWrapMethod == nil || toolsToolHandlerField == nil {
+		t.Fatal("go/types: (*tools.Registry).Wrap or tools.Tool.Handler not found in imports")
 	}
 
 	handlersField := fieldObj("handlers")
@@ -847,6 +899,18 @@ func checkPolicyTypeInvariants(t *testing.T) {
 		return ok && named.Obj() == serverObj
 	}
 
+	isToolsToolType := func(typ types.Type) bool {
+		if typ == nil {
+			return false
+		}
+		typ = types.Unalias(typ)
+		if ptr, ok := typ.(*types.Pointer); ok {
+			typ = types.Unalias(ptr.Elem())
+		}
+		named, ok := typ.(*types.Named)
+		return ok && named.Obj() == toolsToolObj
+	}
+
 	sensitiveSelectorNames := map[string]bool{
 		"handlers":    true,
 		"gated":       true,
@@ -855,6 +919,7 @@ func checkPolicyTypeInvariants(t *testing.T) {
 		"wrapHandler": true,
 		"restrict":    true,
 		"Wrap":        true,
+		"Handler":     true,
 	}
 
 	seen := map[string]bool{}
@@ -889,6 +954,9 @@ func checkPolicyTypeInvariants(t *testing.T) {
 
 			switch node := n.(type) {
 			case *ast.CompositeLit:
+				if isToolsToolType(info.Types[node].Type) {
+					t.Errorf("%s: %s constructs a tools.Tool literal directly", fset.Position(node.Pos()), enclosingFn)
+				}
 				if isServerType(info.Types[node].Type) {
 					for _, elt := range node.Elts {
 						kv, ok := elt.(*ast.KeyValueExpr)
@@ -915,12 +983,21 @@ func checkPolicyTypeInvariants(t *testing.T) {
 							}
 						case httpAppliedField:
 							t.Errorf("%s: %s initializes Server.httpApplied in composite literal", fset.Position(kv.Pos()), enclosingFn)
-						case regField:
+						case toolsToolHandlerField:
+					seen["tool.Handler:"+enclosingFn] = true
+					if isWriteContext(node, parent) {
+						t.Errorf("%s: %s mutates or takes address of tools.Tool.Handler", fset.Position(node.Pos()), enclosingFn)
+					}
+				case regField:
 							if enclosingFn != "New" {
 								t.Errorf("%s: %s initializes Server.reg outside New", fset.Position(kv.Pos()), enclosingFn)
 							}
 						}
 					}
+				}
+			case *ast.IndexExpr:
+				if isToolsToolType(info.Types[node].Type) && isWriteContext(node, parent) {
+					t.Errorf("%s: %s mutates or takes address of a tools.Tool slice element", fset.Position(node.Pos()), enclosingFn)
 				}
 			case *ast.SelectorExpr:
 				sel := info.Selections[node]
@@ -963,7 +1040,7 @@ func checkPolicyTypeInvariants(t *testing.T) {
 					case "wrapHandler":
 						idx, ok := parent.(*ast.IndexExpr)
 						assign, assignOK := grandparent.(*ast.AssignStmt)
-						nameParam := paramObject(enclosingDecl, "name", info)
+						nameParam := paramObjectAt(enclosingDecl, 0, info)
 						keyIdent, keyOK := func() (*ast.Ident, bool) {
 							if !ok {
 								return nil, false
@@ -1013,7 +1090,7 @@ func checkPolicyTypeInvariants(t *testing.T) {
 						}
 					case "wrapHandler":
 						idx, ok := parent.(*ast.IndexExpr)
-						nameParam := paramObject(enclosingDecl, "name", info)
+						nameParam := paramObjectAt(enclosingDecl, 0, info)
 						keyIdent, keyOK := func() (*ast.Ident, bool) {
 							if !ok {
 								return nil, false
@@ -1039,7 +1116,7 @@ func checkPolicyTypeInvariants(t *testing.T) {
 						break
 					}
 					call, ok := parent.(*ast.CallExpr)
-					toolParam := paramObject(enclosingDecl, "tool", info)
+					toolParam := paramObjectAt(enclosingDecl, 1, info)
 					arg0, arg0OK := func() (*ast.Ident, bool) {
 						if !ok || call.Fun != node || len(call.Args) != 2 {
 							return nil, false
@@ -1059,7 +1136,7 @@ func checkPolicyTypeInvariants(t *testing.T) {
 						break
 					}
 					call, ok := parent.(*ast.CallExpr)
-					nameParam := paramObject(enclosingDecl, "name", info)
+					nameParam := paramObjectAt(enclosingDecl, 0, info)
 					arg0, arg0OK := func() (*ast.Ident, bool) {
 						if !ok || call.Fun != node || len(call.Args) != 2 {
 							return nil, false
@@ -1102,6 +1179,11 @@ func checkPolicyTypeInvariants(t *testing.T) {
 					}
 					if !validTool {
 						t.Errorf("%s: %s calls Server.restrict(%q, ...) with undeclared or dynamic tool outside closed list", fset.Position(call.Pos()), enclosingFn, id)
+					}
+				case toolsToolHandlerField:
+					seen["tool.Handler:"+enclosingFn] = true
+					if isWriteContext(node, parent) {
+						t.Errorf("%s: %s mutates or takes address of tools.Tool.Handler", fset.Position(node.Pos()), enclosingFn)
 					}
 				case regField:
 					outerSel, ok := parent.(*ast.SelectorExpr)
@@ -1146,6 +1228,8 @@ func checkPolicyTypeInvariants(t *testing.T) {
 		"wrapHandler:restrict",
 		"reg.Wrap:wrapHandler",
 		"redactSecrets:restrictSecrets",
+		"tool.Handler:New",
+		"tool.Handler:wrapHandler",
 	} {
 		if !seen[want] {
 			t.Fatalf("go/types invariant self-check: expected access %q was not observed", want)
