@@ -12,13 +12,13 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -69,12 +69,72 @@ func restrictionsFor(s *Server, http, allowSecretExport, readOnly bool) []string
 	return out
 }
 
-// containsNumberToken reports whether s contains token with no adjacent ASCII
-// digits, so "33" or "320" does not match "32" and "14 MiB" does not match
-// "4 MiB".
-func containsNumberToken(s, token string) bool {
-	re := regexp.MustCompile(`(^|[^0-9])` + regexp.QuoteMeta(token) + `($|[^0-9])`)
-	return re.MatchString(s)
+// noopImporter keeps go/types type-checking offline and fast: all mcp.Server
+// fields, methods, and package-level helpers live in package mcp and resolve
+// without loading external packages.
+type noopImporter struct{}
+
+func (noopImporter) Import(path string) (*types.Package, error) {
+	return nil, fmt.Errorf("%s is not loaded", path)
+}
+
+func matchesPattern(s, pattern string) bool {
+	return regexp.MustCompile(pattern).MatchString(s)
+}
+
+func sortedKeys(m map[string]any) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// callViaJSONRPC invokes a tool through the real JSON-RPC dispatcher
+// (Server.handle -> Server.call -> Server.handleToolCall) and unwraps the MCP
+// content/isError result.
+func callViaJSONRPC(s *Server, ctx context.Context, toolName string, args map[string]any) (string, bool, error) {
+	params, err := json.Marshal(map[string]any{
+		"name":      toolName,
+		"arguments": args,
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("marshal tools/call params: %w", err)
+	}
+	resp := s.handle(ctx, "", &rpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  "tools/call",
+		Params:  params,
+	})
+	if resp == nil {
+		return "", false, fmt.Errorf("nil JSON-RPC response")
+	}
+	if resp.Error != nil {
+		return "", false, fmt.Errorf("JSON-RPC error %d: %s", resp.Error.Code, resp.Error.Message)
+	}
+	raw, err := json.Marshal(resp.Result)
+	if err != nil {
+		return "", false, fmt.Errorf("marshal tools/call result: %w", err)
+	}
+	var payload struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		IsError bool `json:"isError"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return "", false, fmt.Errorf("decode tools/call result: %w (%s)", err, raw)
+	}
+	if len(payload.Content) != 1 || payload.Content[0].Type != "text" {
+		return "", false, fmt.Errorf("unexpected tools/call content: %+v", payload.Content)
+	}
+	return payload.Content[0].Text, payload.IsError, nil
 }
 
 type policyProbe struct {
@@ -95,22 +155,32 @@ func checkSinglePolicyCall(t *testing.T, s *Server, tool tools.Tool, probe polic
 		reason, details = probe.wantRefusal(tool, http, allow, readOnly)
 	}
 
+	wantArgKeys := sortedKeys(probe.args)
 	for _, route := range []struct {
 		name string
-		call tools.Handler
+		call func(context.Context, map[string]any) (string, bool, error)
 	}{
-		{"registry", tool.Handler},
-		{"tools/call", tools.Handler(s.handlers[tool.Name])},
+		{"registry", func(ctx context.Context, args map[string]any) (string, bool, error) {
+			if tool.Handler == nil {
+				return "", false, fmt.Errorf("nil registry handler")
+			}
+			text, isErr := tool.Handler(ctx, args)
+			return text, isErr, nil
+		}},
+		{"tools/call", func(ctx context.Context, args map[string]any) (string, bool, error) {
+			return callViaJSONRPC(s, ctx, tool.Name, args)
+		}},
 	} {
-		if route.call == nil {
-			t.Errorf("%s/%s (%s): nil handler", route.name, tool.Name, probe.name)
+		before := reached[tool.Name]
+		text, isErr, callErr := route.call(t.Context(), probe.args)
+		if callErr != nil {
+			t.Errorf("%s/%s (%s): %v", route.name, tool.Name, probe.name, callErr)
 			continue
 		}
-		before := reached[tool.Name]
-		text, isErr := route.call(t.Context(), probe.args)
 		var result struct {
 			Probe    string   `json:"probe"`
 			Password string   `json:"password"`
+			ArgKeys  []string `json:"arg_keys"`
 			Redacted []string `json:"redacted"`
 			Status   string   `json:"status"`
 			Reason   string   `json:"reason"`
@@ -144,9 +214,9 @@ func checkSinglePolicyCall(t *testing.T, s *Server, tool tools.Tool, probe polic
 			wantPassword = httpWording.mask
 			wantRedacted = []string{"password"}
 		}
-		if isErr || reached[tool.Name] != before+1 || result.Probe != tool.Name || result.Password != wantPassword || !slices.Equal(result.Redacted, wantRedacted) {
-			t.Errorf("%s/%s (%s): expected tool response probe=%q password=%q redacted=%v, got isErr=%v reached=%d->%d body=%s",
-				route.name, tool.Name, probe.name, tool.Name, wantPassword, wantRedacted, isErr, before, reached[tool.Name], text)
+		if isErr || reached[tool.Name] != before+1 || result.Probe != tool.Name || result.Password != wantPassword || !slices.Equal(result.Redacted, wantRedacted) || !slices.Equal(result.ArgKeys, wantArgKeys) {
+			t.Errorf("%s/%s (%s): expected tool response probe=%q password=%q redacted=%v arg_keys=%v, got isErr=%v reached=%d->%d body=%s",
+				route.name, tool.Name, probe.name, tool.Name, wantPassword, wantRedacted, wantArgKeys, isErr, before, reached[tool.Name], text)
 		}
 	}
 }
@@ -331,6 +401,12 @@ func policyProbesFor(tool tools.Tool) []policyProbe {
 				},
 			},
 		}
+	case "vm_list":
+		return []policyProbe{
+			{name: "default", args: map[string]any{}, binaryOK: false},
+			{name: "filter-images", args: map[string]any{"images": []any{"ubuntu-22.04"}}, binaryOK: false},
+			{name: "filter-state", args: map[string]any{"state": "running"}, binaryOK: false},
+		}
 	default:
 		return []policyProbe{
 			{
@@ -362,8 +438,9 @@ func checkPolicyCalls(t *testing.T, s *Server, http, allow, readOnly bool, reach
 	}
 }
 
-// checkReadOnlyList verifies H11's tools/list filtering: --read-only omits
-// every tool that always needs consent and keeps every other tool.
+// checkReadOnlyList verifies H11's tools/list filtering through the real
+// JSON-RPC dispatcher: --read-only omits every tool that always needs consent
+// and keeps every other tool.
 func checkReadOnlyList(t *testing.T, s *Server, readOnly bool) {
 	t.Helper()
 	var want []string
@@ -372,8 +449,28 @@ func checkReadOnlyList(t *testing.T, s *Server, readOnly bool) {
 			want = append(want, tool.Name)
 		}
 	}
+	resp := s.handle(t.Context(), "", &rpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  "tools/list",
+	})
+	if resp == nil || resp.Error != nil {
+		t.Fatalf("tools/list (readOnly=%v): unexpected JSON-RPC response %+v", readOnly, resp)
+	}
+	raw, err := json.Marshal(resp.Result)
+	if err != nil {
+		t.Fatalf("tools/list marshal: %v", err)
+	}
+	var listed struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &listed); err != nil {
+		t.Fatalf("tools/list decode: %v (%s)", err, raw)
+	}
 	var got []string
-	for _, tool := range s.ListTools() {
+	for _, tool := range listed.Tools {
 		got = append(got, tool.Name)
 	}
 	slices.Sort(want)
@@ -399,29 +496,280 @@ func checkHTTPBodyLimit(t *testing.T, h *HTTPHandler) {
 		return rec.Code
 	}
 	if code := send(httpMaxBody); code != http.StatusOK {
-		t.Errorf("H12: body of %d bytes got status %d, want %d", httpMaxBody, code, http.StatusOK)
+		t.Errorf("H12: HTTP body of %d bytes got status %d, want %d", httpMaxBody, code, http.StatusOK)
 	}
 	if code := send(httpMaxBody + 1); code != http.StatusRequestEntityTooLarge {
-		t.Errorf("H12: body of %d bytes got status %d, want %d", httpMaxBody+1, code, http.StatusRequestEntityTooLarge)
+		t.Errorf("H12: HTTP body of %d bytes got status %d, want %d", httpMaxBody+1, code, http.StatusRequestEntityTooLarge)
 	}
 }
 
-// unwrapTargetField extracts the selector field name (e.g. "handlers" or
-// "gated") from an assignment LHS or call argument such as s.handlers[k],
-// *s.gated[k], or s.handlers.
-func unwrapTargetField(expr ast.Expr) string {
-	for {
-		switch e := expr.(type) {
-		case *ast.ParenExpr:
-			expr = e.X
-		case *ast.StarExpr:
-			expr = e.X
-		case *ast.IndexExpr:
-			expr = e.X
-		case *ast.SelectorExpr:
-			return e.Sel.Name
-		default:
-			return ""
+// checkStdioLineLimit verifies H12's stdio line limit (maxMessageSize)
+// behaviorally through Server.RunContext: a line of maxMessageSize bytes is
+// accepted, and maxMessageSize+1 bytes is refused with JSON-RPC -32600.
+func checkStdioLineLimit(t *testing.T) {
+	t.Helper()
+	runLine := func(size int) rpcResponse {
+		payload := []byte(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)
+		buf := make([]byte, size+1)
+		copy(buf, payload)
+		copy(buf[len(payload):size], bytes.Repeat([]byte(" "), size-len(payload)))
+		buf[size] = '\n'
+		s := newTestServer(t)
+		var out bytes.Buffer
+		if err := s.RunContext(t.Context(), bytes.NewReader(buf), &out); err != nil {
+			t.Fatalf("H12 stdio RunContext(%d bytes): %v", size, err)
+		}
+		var resp rpcResponse
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+			t.Fatalf("H12 stdio decode(%d bytes): %v (%s)", size, err, out.String())
+		}
+		return resp
+	}
+	if resp := runLine(maxMessageSize); resp.Error != nil {
+		t.Errorf("H12: stdio line of %d bytes failed with %+v, want success", maxMessageSize, resp.Error)
+	}
+	if resp := runLine(maxMessageSize + 1); resp.Error == nil || resp.Error.Code != codeInvalidReq || !strings.Contains(resp.Error.Message, fmt.Sprintf("message larger than %d bytes", maxMessageSize)) {
+		t.Errorf("H12: stdio line of %d bytes got %+v, want error %d naming %d bytes", maxMessageSize+1, resp, codeInvalidReq, maxMessageSize)
+	}
+}
+
+func isWriteContext(expr ast.Expr, parent ast.Node) bool {
+	switch p := parent.(type) {
+	case *ast.AssignStmt:
+		for _, lhs := range p.Lhs {
+			if lhs == expr {
+				return true
+			}
+		}
+	case *ast.IncDecStmt:
+		return p.X == expr
+	case *ast.UnaryExpr:
+		return p.Op == token.AND && p.X == expr
+	}
+	return false
+}
+
+// checkPolicyTypeInvariants uses go/types to verify that only the designated
+// registration/restriction helpers touch mcp.Server's handler tables
+// (handlers, gated, httpApplied, reg, wrapHandler) or redactSecrets, without
+// false positives on unrelated structs that happen to share field names.
+func checkPolicyTypeInvariants(t *testing.T) {
+	t.Helper()
+	fset := token.NewFileSet()
+	paths, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(paths)
+	var files []*ast.File
+	for _, p := range paths {
+		if strings.HasSuffix(p, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, p, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, file)
+	}
+	info := &types.Info{
+		Types:      map[ast.Expr]types.TypeAndValue{},
+		Defs:       map[*ast.Ident]types.Object{},
+		Uses:       map[*ast.Ident]types.Object{},
+		Selections: map[*ast.SelectorExpr]*types.Selection{},
+	}
+	conf := types.Config{Importer: noopImporter{}, Error: func(error) {}}
+	pkg, _ := conf.Check("mcp", fset, files, info)
+	if pkg == nil {
+		t.Fatal("go/types failed to build package mcp")
+	}
+
+	serverObj := pkg.Scope().Lookup("Server")
+	if serverObj == nil {
+		t.Fatal("go/types: Server type not found in package mcp")
+	}
+	serverNamed, ok := serverObj.Type().(*types.Named)
+	if !ok {
+		t.Fatalf("go/types: Server is %T, want *types.Named", serverObj.Type())
+	}
+	serverStruct, ok := serverNamed.Underlying().(*types.Struct)
+	if !ok {
+		t.Fatalf("go/types: Server underlying is %T, want *types.Struct", serverNamed.Underlying())
+	}
+	fieldObj := func(name string) types.Object {
+		for i := range serverStruct.NumFields() {
+			if f := serverStruct.Field(i); f.Name() == name {
+				return f
+			}
+		}
+		t.Fatalf("go/types: Server.%s field not found", name)
+		return nil
+	}
+	methodObj := func(name string) types.Object {
+		for i := range serverNamed.NumMethods() {
+			if m := serverNamed.Method(i); m.Name() == name {
+				return m
+			}
+		}
+		t.Fatalf("go/types: Server.%s method not found", name)
+		return nil
+	}
+
+	handlersField := fieldObj("handlers")
+	gatedField := fieldObj("gated")
+	httpAppliedField := fieldObj("httpApplied")
+	regField := fieldObj("reg")
+	wrapHandlerMethod := methodObj("wrapHandler")
+	redactSecretsFunc := pkg.Scope().Lookup("redactSecrets")
+	if redactSecretsFunc == nil {
+		t.Fatal("go/types: redactSecrets function not found in package mcp")
+	}
+
+	isServerType := func(typ types.Type) bool {
+		if typ == nil {
+			return false
+		}
+		typ = types.Unalias(typ)
+		if ptr, ok := typ.(*types.Pointer); ok {
+			typ = types.Unalias(ptr.Elem())
+		}
+		named, ok := typ.(*types.Named)
+		return ok && named.Obj() == serverObj
+	}
+
+	seen := map[string]bool{}
+	for _, file := range files {
+		var stack []ast.Node
+		ast.Inspect(file, func(n ast.Node) bool {
+			if n == nil {
+				stack = stack[:len(stack)-1]
+				return false
+			}
+			var parent, grandparent ast.Node
+			if len(stack) > 0 {
+				parent = stack[len(stack)-1]
+			}
+			if len(stack) > 1 {
+				grandparent = stack[len(stack)-2]
+			}
+			enclosingFn := ""
+			for i := len(stack) - 1; i >= 0; i-- {
+				if fd, ok := stack[i].(*ast.FuncDecl); ok {
+					enclosingFn = fd.Name.Name
+					break
+				}
+			}
+
+			switch node := n.(type) {
+			case *ast.CompositeLit:
+				if isServerType(info.Types[node].Type) {
+					for _, elt := range node.Elts {
+						kv, ok := elt.(*ast.KeyValueExpr)
+						if !ok {
+							if enclosingFn != "New" {
+								t.Errorf("%s: unkeyed Server literal in %s", fset.Position(elt.Pos()), enclosingFn)
+							}
+							continue
+						}
+						keyIdent, ok := kv.Key.(*ast.Ident)
+						if !ok {
+							continue
+						}
+						switch info.Uses[keyIdent] {
+						case handlersField:
+							seen["handlers:"+enclosingFn] = true
+							if enclosingFn != "New" {
+								t.Errorf("%s: %s initializes Server.handlers outside New", fset.Position(kv.Pos()), enclosingFn)
+							}
+						case gatedField:
+							seen["gated:"+enclosingFn] = true
+							if enclosingFn != "SetReadOnly" {
+								t.Errorf("%s: %s initializes Server.gated outside SetReadOnly", fset.Position(kv.Pos()), enclosingFn)
+							}
+						case httpAppliedField:
+							t.Errorf("%s: %s initializes Server.httpApplied in composite literal", fset.Position(kv.Pos()), enclosingFn)
+						case regField:
+							if enclosingFn != "New" {
+								t.Errorf("%s: %s initializes Server.reg outside New", fset.Position(kv.Pos()), enclosingFn)
+							}
+						}
+					}
+				}
+			case *ast.SelectorExpr:
+				sel := info.Selections[node]
+				if sel == nil {
+					break
+				}
+				switch sel.Obj() {
+				case handlersField:
+					seen["handlers:"+enclosingFn] = true
+					switch enclosingFn {
+					case "New", "wrapHandler":
+						// Registration and wrapHandler own Server.handlers writes.
+					case "handleToolCall":
+						idx, ok := parent.(*ast.IndexExpr)
+						if !ok || idx.X != node || isWriteContext(idx, grandparent) {
+							t.Errorf("%s: handleToolCall uses Server.handlers outside read-only lookup", fset.Position(node.Pos()))
+						}
+					default:
+						t.Errorf("%s: %s references Server.handlers outside New/wrapHandler/handleToolCall (no aliasing or direct mutation allowed)", fset.Position(node.Pos()), enclosingFn)
+					}
+				case gatedField:
+					seen["gated:"+enclosingFn] = true
+					if enclosingFn != "SetReadOnly" && enclosingFn != "wrapHandler" {
+						t.Errorf("%s: %s references Server.gated outside SetReadOnly/wrapHandler", fset.Position(node.Pos()), enclosingFn)
+					}
+				case httpAppliedField:
+					seen["httpApplied:"+enclosingFn] = true
+					if enclosingFn != "restrict" {
+						t.Errorf("%s: %s references Server.httpApplied outside restrict", fset.Position(node.Pos()), enclosingFn)
+					}
+				case wrapHandlerMethod:
+					seen["wrapHandler:"+enclosingFn] = true
+					if enclosingFn != "restrict" {
+						t.Errorf("%s: %s references Server.wrapHandler; only restrict may (HTTPRestrictions)", fset.Position(node.Pos()), enclosingFn)
+					}
+				case regField:
+					outerSel, ok := parent.(*ast.SelectorExpr)
+					call, callOK := grandparent.(*ast.CallExpr)
+					if !ok || outerSel.X != node || !callOK || call.Fun != outerSel {
+						t.Errorf("%s: %s references Server.reg outside a direct method call (no aliasing allowed)", fset.Position(node.Pos()), enclosingFn)
+						break
+					}
+					if outerSel.Sel.Name == "Wrap" {
+						seen["reg.Wrap:"+enclosingFn] = true
+						if enclosingFn != "wrapHandler" {
+							t.Errorf("%s: %s calls Server.reg.Wrap; only wrapHandler may (HTTPRestrictions)", fset.Position(outerSel.Pos()), enclosingFn)
+						}
+					}
+				}
+			case *ast.Ident:
+				if info.Uses[node] == redactSecretsFunc {
+					seen["redactSecrets:"+enclosingFn] = true
+					if enclosingFn != "restrictSecrets" {
+						t.Errorf("%s: %s references redactSecrets; only restrictSecrets may (HTTPRestrictions)", fset.Position(node.Pos()), enclosingFn)
+					}
+				}
+			}
+
+			stack = append(stack, n)
+			return true
+		})
+	}
+
+	for _, want := range []string{
+		"handlers:New",
+		"handlers:wrapHandler",
+		"handlers:handleToolCall",
+		"gated:SetReadOnly",
+		"gated:wrapHandler",
+		"httpApplied:restrict",
+		"wrapHandler:restrict",
+		"reg.Wrap:wrapHandler",
+		"redactSecrets:restrictSecrets",
+	} {
+		if !seen[want] {
+			t.Fatalf("go/types invariant self-check: expected access %q was not observed", want)
 		}
 	}
 }
@@ -456,7 +804,7 @@ func TestHTTPPolicy_ClosedList(t *testing.T) {
 			t.Errorf("%s: %s has no %q", r.ID, r.Where, r.Symbol)
 		}
 	}
-	if !containsNumberToken(restriction("H8").Summary, strconv.Itoa(httpMaxToolCalls)) {
+	if !matchesPattern(restriction("H8").Summary, fmt.Sprintf(`at most %d tool calls at once`, httpMaxToolCalls)) {
 		t.Errorf("H8 does not name the limit %d: %s", httpMaxToolCalls, restriction("H8").Summary)
 	}
 	if httpMaxBody%(1<<20) != 0 {
@@ -465,23 +813,34 @@ func TestHTTPPolicy_ClosedList(t *testing.T) {
 	if maxMessageSize%(1<<20) != 0 {
 		t.Errorf("maxMessageSize %d is not a whole number of MiB", maxMessageSize)
 	}
-	if body := fmt.Sprintf("%d MiB", httpMaxBody>>20); !containsNumberToken(restriction("H12").Summary, body) {
-		t.Errorf("H12 does not name the limit %s: %s", body, restriction("H12").Summary)
+	if httpMaxBody >= maxMessageSize {
+		t.Errorf("httpMaxBody %d must stay below stdio maxMessageSize %d (H12)", httpMaxBody, maxMessageSize)
 	}
-	if stdio := fmt.Sprintf("%d MiB", maxMessageSize>>20); !containsNumberToken(restriction("H12").Summary, stdio) {
-		t.Errorf("H12 does not name the stdio limit %s: %s", stdio, restriction("H12").Summary)
+	if !matchesPattern(restriction("H12").Summary, fmt.Sprintf(`request body over %d MiB gets 413`, httpMaxBody>>20)) {
+		t.Errorf("H12 does not bind the HTTP limit %d MiB to request body: %s", httpMaxBody>>20, restriction("H12").Summary)
+	}
+	if !matchesPattern(restriction("H12").Summary, fmt.Sprintf(`over stdio a line may hold %d MiB([^0-9]|$)`, maxMessageSize>>20)) {
+		t.Errorf("H12 does not bind the stdio limit %d MiB to stdio lines: %s", maxMessageSize>>20, restriction("H12").Summary)
 	}
 	if tools.MCPCallBudget%time.Second != 0 {
 		t.Errorf("MCPCallBudget %v is not a whole number of seconds", tools.MCPCallBudget)
 	}
 	budgetSec := int(tools.MCPCallBudget / time.Second)
-	if budget := fmt.Sprintf("%d s", budgetSec); !containsNumberToken(restriction("H14").Summary, budget) {
-		t.Errorf("H14 does not name the limit %s: %s", budget, restriction("H14").Summary)
+	if !matchesPattern(restriction("H14").Summary, fmt.Sprintf(`wait budget is ~%d s \(MCPCallBudget\)`, budgetSec)) {
+		t.Errorf("H14 does not bind the default budget %d s: %s", budgetSec, restriction("H14").Summary)
 	}
+	if !matchesPattern(restriction("H14").Summary, fmt.Sprintf(`wait_seconds takes at most %d([^0-9]|$)`, budgetSec)) {
+		t.Errorf("H14 does not bind wait_seconds limit %d: %s", budgetSec, restriction("H14").Summary)
+	}
+	if !matchesPattern(restriction("H14").Summary, fmt.Sprintf(`wait=true waits at most %d s([^a-zA-Z0-9]|$)`, budgetSec)) {
+		t.Errorf("H14 does not bind async delete wait limit %d s: %s", budgetSec, restriction("H14").Summary)
+	}
+	checkStdioLineLimit(t)
 
 	// The handlers: exactly the listed wraps are applied, and every tool
-	// behaves as listed across both entry points (registry and tools/call) in
-	// all combinations of transport, --allow-secret-export, and --read-only.
+	// behaves as listed across both entry points (registry and real JSON-RPC
+	// tools/call) in all combinations of transport, --allow-secret-export, and
+	// --read-only.
 	originalBinaryAvailable := binaryAvailable
 	t.Cleanup(func() { binaryAvailable = originalBinaryAvailable })
 	for _, setup := range []struct{ http, allow, readOnly bool }{
@@ -502,9 +861,14 @@ func TestHTTPPolicy_ClosedList(t *testing.T) {
 			for _, tool := range s.reg.Tools() {
 				toolName := tool.Name
 				s.wrapHandler(toolName, func(tools.Handler) tools.Handler {
-					return func(context.Context, map[string]any) (string, bool) {
+					return func(_ context.Context, args map[string]any) (string, bool) {
 						reached[toolName]++
-						return fmt.Sprintf(`{"probe":%q,"password":"policy-probe-value"}`, toolName), false
+						b, _ := json.Marshal(map[string]any{
+							"probe":    toolName,
+							"password": "policy-probe-value",
+							"arg_keys": sortedKeys(args),
+						})
+						return string(b), false
 					}
 				})
 			}
@@ -531,83 +895,10 @@ func TestHTTPPolicy_ClosedList(t *testing.T) {
 		})
 	}
 
-	// In the code, handlers are wrapped only through restrict, dispatch/gate
-	// tables are not mutated directly outside registration, and results are
-	// masked only through H7: a direct wrapHandler / reg.Wrap / redactSecrets
-	// or table replacement elsewhere would bypass the list.
-	fset := token.NewFileSet()
-	files, _ := filepath.Glob("*.go")
-	for _, f := range files {
-		if strings.HasSuffix(f, "_test.go") {
-			continue
-		}
-		file, err := parser.ParseFile(fset, f, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, d := range file.Decls {
-			fn, ok := d.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
-				continue
-			}
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				if a, ok := n.(*ast.AssignStmt); ok {
-					for _, lhs := range a.Lhs {
-						switch unwrapTargetField(lhs) {
-						case "handlers":
-							if fn.Name.Name != "New" && fn.Name.Name != "wrapHandler" {
-								t.Errorf("%s: %s assigns the dispatch table outside New/wrapHandler", fset.Position(lhs.Pos()), fn.Name.Name)
-							}
-						case "gated":
-							if fn.Name.Name != "SetReadOnly" && fn.Name.Name != "wrapHandler" {
-								t.Errorf("%s: %s assigns gated handlers outside SetReadOnly/wrapHandler", fset.Position(lhs.Pos()), fn.Name.Name)
-							}
-						case "httpApplied":
-							if fn.Name.Name != "restrict" {
-								t.Errorf("%s: %s assigns httpApplied outside restrict", fset.Position(lhs.Pos()), fn.Name.Name)
-							}
-						}
-					}
-				}
-				c, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				name := ""
-				switch f := c.Fun.(type) {
-				case *ast.SelectorExpr:
-					name = f.Sel.Name
-					// Wrap of the registry (x.reg.Wrap), not clierrors.Wrap.
-					if x, ok := f.X.(*ast.SelectorExpr); name == "Wrap" && (!ok || x.Sel.Name != "reg") {
-						name = ""
-					}
-				case *ast.Ident:
-					name = f.Name
-				}
-				if (name == "delete" || name == "clear") && len(c.Args) > 0 {
-					switch unwrapTargetField(c.Args[0]) {
-					case "handlers":
-						if fn.Name.Name != "New" && fn.Name.Name != "wrapHandler" {
-							t.Errorf("%s: %s mutates the dispatch table with %s outside New/wrapHandler", fset.Position(c.Pos()), fn.Name.Name, name)
-						}
-					case "gated":
-						if fn.Name.Name != "SetReadOnly" && fn.Name.Name != "wrapHandler" {
-							t.Errorf("%s: %s mutates gated handlers with %s outside SetReadOnly/wrapHandler", fset.Position(c.Pos()), fn.Name.Name, name)
-						}
-					case "httpApplied":
-						if fn.Name.Name != "restrict" {
-							t.Errorf("%s: %s mutates httpApplied with %s outside restrict", fset.Position(c.Pos()), fn.Name.Name, name)
-						}
-					}
-				}
-				allowed := map[string]string{"wrapHandler": "restrict", "Wrap": "wrapHandler", "redactSecrets": "restrictSecrets"}
-				if in, ok := allowed[name]; ok && fn.Name.Name != in {
-					t.Errorf("%s: %s calls %s; only %s may (HTTPRestrictions)", fset.Position(c.Pos()), fn.Name.Name, name, in)
-				}
-				return true
-			})
-		}
-	}
+	// In the code, handlers are wrapped only through restrict, mcp.Server's
+	// dispatch/gate/restriction tables cannot be mutated or aliased outside
+	// registration, and results are masked only through H7.
+	checkPolicyTypeInvariants(t)
 
 	// docs/mcp.md: one row per entry, nothing more, naming the entry's tools,
 	// numeric limits, and the masked fields.
@@ -639,17 +930,20 @@ func TestHTTPPolicy_ClosedList(t *testing.T) {
 			}
 		}
 	}
-	if !containsNumberToken(rows["H8"], strconv.Itoa(httpMaxToolCalls)) {
-		t.Errorf("docs/mcp.md row H8 does not name the limit %d: %s", httpMaxToolCalls, rows["H8"])
+	if !matchesPattern(rows["H8"], fmt.Sprintf(`не больше %d вызовов инструментов одновременно`, httpMaxToolCalls)) {
+		t.Errorf("docs/mcp.md row H8 does not bind the limit %d: %s", httpMaxToolCalls, rows["H8"])
 	}
-	if body := fmt.Sprintf("%d МБ", httpMaxBody>>20); !containsNumberToken(rows["H12"], body) {
-		t.Errorf("docs/mcp.md row H12 does not name the HTTP limit %s: %s", body, rows["H12"])
+	if !matchesPattern(rows["H12"], fmt.Sprintf(`тело запроса\s*[—-]\s*до %d МБ`, httpMaxBody>>20)) {
+		t.Errorf("docs/mcp.md row H12 does not bind the HTTP limit %d МБ to request body: %s", httpMaxBody>>20, rows["H12"])
 	}
-	if stdio := fmt.Sprintf("%d МБ", maxMessageSize>>20); !containsNumberToken(rows["H12"], stdio) {
-		t.Errorf("docs/mcp.md row H12 does not name the stdio limit %s: %s", stdio, rows["H12"])
+	if !matchesPattern(rows["H12"], fmt.Sprintf(`по stdio строка\s*[—-]\s*до %d МБ`, maxMessageSize>>20)) {
+		t.Errorf("docs/mcp.md row H12 does not bind the stdio limit %d МБ to stdio line: %s", maxMessageSize>>20, rows["H12"])
 	}
-	if budget := fmt.Sprintf("%d с", budgetSec); !containsNumberToken(rows["H14"], budget) {
-		t.Errorf("docs/mcp.md row H14 does not name the budget %s: %s", budget, rows["H14"])
+	if !matchesPattern(rows["H14"], fmt.Sprintf(`бюджет ожидания облака по умолчанию\s*[—-]\s*около %d с`, budgetSec)) {
+		t.Errorf("docs/mcp.md row H14 does not bind the default budget %d с: %s", budgetSec, rows["H14"])
+	}
+	if !matchesPattern(rows["H14"], fmt.Sprintf("`wait_seconds`\\s+ограничен %d с", budgetSec)) {
+		t.Errorf("docs/mcp.md row H14 does not bind wait_seconds limit %d с: %s", budgetSec, rows["H14"])
 	}
 	for _, w := range []string{"HTTPRestrictions", "HTTPSecretFields", "HTTPNonSecretFields", "`redacted`"} {
 		if !strings.Contains(string(doc), w) {
