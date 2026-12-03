@@ -123,7 +123,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 				rec.Zone = res.Region
 			}
 		}
-		if ctx.Err() != nil || intent.OutcomeUnknown(answerReason(answer), answerHTTPStatus(answer)) {
+		if ctx.Err() != nil || answerOutcomeUnknown(answer) {
 			// No write went out — every client of evo counts its writes,
 			// and so do kubectl, helm and ssh (httpretry.NoteWrite): the
 			// call changed nothing, whatever cut it («Риск», conclusion
@@ -743,7 +743,7 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 			held = append(held, in)
 		}
 	}
-	if len(held) == 0 || intent.OutcomeUnknown(answerReason(answer), answerHTTPStatus(answer)) || answerStatus(answer) == "confirmation_required" ||
+	if len(held) == 0 || answerOutcomeUnknown(answer) || answerStatus(answer) == "confirmation_required" ||
 		refusedTheCall[answerReason(answer)] {
 		return
 	}
@@ -783,7 +783,7 @@ func (r *Registry) goesOn(ctx context.Context, name string, args map[string]any)
 // 177, У13). A call that sent nothing — it only read the operation — or
 // that has its outcome leaves the record as it was.
 func cutSendOf(ctx context.Context, held intent.Intent, answer string) {
-	if ctx.Err() == nil && !intent.OutcomeUnknown(answerReason(answer), answerHTTPStatus(answer)) {
+	if ctx.Err() == nil && !answerOutcomeUnknown(answer) {
 		return
 	}
 	if !callSent(ctx) {
@@ -935,6 +935,20 @@ func intentTarget(in intent.Intent) (a idArg, id string, ok bool) {
 // answer (withoutAPIStatus).
 const apiStatusField = "_api_status"
 
+const apiRefusedField = "_api_refused"
+
+func answerOutcomeUnknown(answer string) bool {
+	if strings.Contains(answer, `"`+apiRefusedField+`"`) {
+		var result struct {
+			Refused bool `json:"_api_refused"`
+		}
+		if json.Unmarshal([]byte(answer), &result) == nil && result.Refused {
+			return false
+		}
+	}
+	return intent.OutcomeUnknown(answerReason(answer), answerHTTPStatus(answer))
+}
+
 // answerHTTPStatus is the status of the API's answer a tool's error answer
 // carries (apiStatusField), 0 when none: a refusal of the platform (4xx)
 // is an outcome known, though its reason is API_ERROR as a 5xx's is.
@@ -960,6 +974,7 @@ func withoutAPIStatus(answer string) string {
 		return answer
 	}
 	delete(m, apiStatusField)
+	delete(m, apiRefusedField)
 	return toJSON(m)
 }
 

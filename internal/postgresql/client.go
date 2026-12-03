@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -77,11 +78,18 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	return dbaas.ReadAPIResponse(req, resp)
 }
 
+const failedDeleteMessage = `service with "FAILED" status may be delete only with force flag`
+
+var ErrDeleteRequiresForce = errors.New("postgresql API 500: " + failedDeleteMessage)
+
 func apiError(status int, body []byte) error {
 	var e struct {
 		Message string `json:"message"`
 	}
-	_ = json.Unmarshal(body, &e)
+	decoded := json.Unmarshal(body, &e) == nil
+	if status == http.StatusInternalServerError && ((decoded && e.Message == failedDeleteMessage) || strings.TrimSpace(string(body)) == failedDeleteMessage) {
+		return ErrDeleteRequiresForce
+	}
 	msg := e.Message
 	if msg == "" {
 		msg = string(body)

@@ -123,7 +123,7 @@ func historyOutcome(name string, args map[string]any, answer string) history.Out
 	case name == "destroy" && (status == "partial" || boolArg(res, "cleanup_pending", false)):
 		out.CleanupPending = true
 		out.Result, out.ResourceID, out.Reason = history.Unknown, deleteID, reason
-	case reason != "" && intent.OutcomeUnknown(reason, answerHTTPStatus(answer)):
+	case reason != "" && answerOutcomeUnknown(answer):
 		// Cut after it sent — the network, a time limit, Ctrl-C: what it
 		// made may be there, named by its argument too («Риск», conclusion
 		// 311, У2). A call that sent no write at all is an error at its
