@@ -248,8 +248,12 @@ func TestQA11_APIErrorFrame(t *testing.T) {
 		{"product-name-and-english", i18n.RU, "Каталог Managed Kubernetes Request failed: " + bare, "Request failed"},
 		{"http-body", i18n.RU, "Не удалось выполнить запрос: HTTP 500: Request failed", ""},
 		{"service-quote", i18n.RU, "Сервис ответил: «Request failed»", ""},
+		{"service-declined-quote", i18n.RU, "Сервис отклонил запрос. Ответ облака: «Request failed»", ""},
 		{"bare-quote", i18n.RU, "«Request failed»", "missing Russian context"},
 		{"quoted-ru", i18n.RU, "Cloud.ru отклонил запрос (test API 500). Ответ облака: «Cannot load example»", ""},
+		{"quoted-ca499-ru", i18n.RU, "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: «Instance type by resources not found»", ""},
+		{"english-frame-quoted-ru", i18n.RU, "Request failed. Ответ облака: «Cannot load example»", "Request failed"},
+		{"mixed-frame-quoted-ru", i18n.RU, "Ошибка Request failed: Ответ облака: «fixture»", "Request failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Read the same error field a caller receives from an API_ERROR.
@@ -262,6 +266,20 @@ func TestQA11_APIErrorFrame(t *testing.T) {
 				t.Errorf("%s/%s %q: got %q, want %q", tc.lang, response.Reason, response.Error, got, tc.want)
 			}
 			t.Logf("%s/%s %q: finding=%q", tc.lang, response.Reason, response.Error, got)
+		})
+	}
+	// Non-API_ERROR refusals that carry a bare service status or bare quote
+	// must also require a Russian frame in RU (D6).
+	for _, tc := range []struct{ name, reason, lang, msg, want string }{
+		{"not-found-bare-ca499-ru", clerrors.CodeNotFound, i18n.RU, "container-apps API 499: Instance type by resources not found", "missing Russian context"},
+		{"not-found-bare-quote-ru", clerrors.CodeNotFound, i18n.RU, "«Instance type by resources not found»", "missing Russian context"},
+		{"not-found-framed-ca499-ru", clerrors.CodeNotFound, i18n.RU, "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: «Instance type by resources not found»", ""},
+		{"not-found-bare-ca499-en", clerrors.CodeNotFound, i18n.EN, "container-apps API 499: Instance type by resources not found", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := answerLanguageIssue(tc.lang, tc.reason, "error", tc.msg, nil); got != tc.want {
+				t.Errorf("D6 %s/%s %q: got %q, want %q", tc.lang, tc.reason, tc.msg, got, tc.want)
+			}
 		})
 	}
 }
@@ -547,6 +565,7 @@ func answerLanguageFields(m map[string]any) map[string]string {
 }
 
 func answerLanguageIssue(lang, reason, field, text string, args map[string]any) string {
+	orig := text
 	if field == "error" {
 		text = apiErrorPrefix(text)
 	}
@@ -571,6 +590,9 @@ func answerLanguageIssue(lang, reason, field, text string, args map[string]any) 
 	}
 	if reason == clerrors.CodeAPIError && field == "error" {
 		return apiLanguageIssue(lang, text)
+	}
+	if lang == i18n.RU && field == "error" && orig != "" && text == "" {
+		return "missing Russian context"
 	}
 	if lang == i18n.EN {
 		if hasCyrillic(text) {
