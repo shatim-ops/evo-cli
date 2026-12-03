@@ -7,6 +7,7 @@ package deploy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,6 +20,14 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
+
+const (
+	defaultKeepAlive = 15 * time.Second
+	keepAliveMissed  = 3
+)
+
+// ErrHandshakeTimeout means TCP connected but the SSH handshake exceeded the attempt deadline.
+var ErrHandshakeTimeout = errors.New("SSH handshake timed out")
 
 // SSHDeployer implements Deployer using real SSH connections.
 type SSHDeployer struct {
@@ -68,43 +77,37 @@ func (d *SSHDeployer) Connect(ctx context.Context, host string, port int, user s
 			ssh.PublicKeys(signer),
 		},
 		HostKeyCallback: hostKeyCallback,
-		Timeout:         d.connectTimeout,
 	}
 
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 
-	// Use a goroutine so we can respect ctx cancellation during dial.
-	type dialResult struct {
-		client *ssh.Client
-		err    error
+	attempt, cancel := context.WithTimeout(ctx, d.connectTimeout)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(attempt, "tcp", addr)
+	if err == nil {
+		stop := context.AfterFunc(attempt, func() { _ = conn.Close() })
+		transport, channels, requests, handshakeErr := ssh.NewClientConn(conn, addr, cfg)
+		stopped := stop()
+		if stopped && attempt.Err() == nil && handshakeErr == nil {
+			d.client = ssh.NewClient(transport, channels, requests)
+			every := d.keepAliveInterval
+			if every <= 0 {
+				every = defaultKeepAlive
+			}
+			go keepAlive(d.client, every)
+			return nil
+		}
+		_ = conn.Close()
+		err = handshakeErr
+		if errors.Is(attempt.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			return clerrors.Wrap(clerrors.CodeSSHTimeout, i18n.T("SSH handshake timed out", "истекло время согласования SSH-соединения"), i18n.T("TCP connected, but the SSH handshake did not finish.", "TCP-соединение установлено, но согласование SSH не завершилось."), ErrHandshakeTimeout)
+		}
 	}
-	ch := make(chan dialResult, 1)
-	go func() {
-		c, dialErr := ssh.Dial("tcp", addr, cfg)
-		ch <- dialResult{client: c, err: dialErr}
-	}()
-
-	select {
-	case <-ctx.Done():
+	if ctx.Err() != nil {
 		return clerrors.Wrap(clerrors.CodeSSHTimeout, i18n.T("SSH connection cancelled", "подключение по SSH отменено"), i18n.T("The operation was cancelled before the connection could be established.", "Операция отменена до установки соединения."), ctx.Err())
-	case res := <-ch:
-		if res.err != nil {
-			return classifyDialError(res.err)
-		}
-		d.client = res.client
-		every := d.keepAliveInterval
-		if every <= 0 {
-			every = defaultKeepAlive
-		}
-		go keepAlive(res.client, every)
-		return nil
 	}
+	return classifyDialError(err)
 }
-
-const (
-	defaultKeepAlive = 15 * time.Second
-	keepAliveMissed  = 3
-)
 
 // keepAlive probes the connection the way OpenSSH's ServerAliveInterval
 // does and closes it when the server stops answering. Without it a link that
