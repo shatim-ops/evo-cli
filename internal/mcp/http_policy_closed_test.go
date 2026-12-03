@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime/debug"
 	"slices"
@@ -509,6 +510,21 @@ func policyProbesFor(tool tools.Tool) []policyProbe {
 	}
 }
 
+type policyHandlerPointers struct {
+	registry, dispatch uintptr
+}
+
+func handlerPointers(s *Server) map[string]policyHandlerPointers {
+	out := make(map[string]policyHandlerPointers)
+	for _, tool := range s.reg.Tools() {
+		out[tool.Name] = policyHandlerPointers{
+			registry: reflect.ValueOf(tool.Handler).Pointer(),
+			dispatch: reflect.ValueOf(s.handlers[tool.Name]).Pointer(),
+		}
+	}
+	return out
+}
+
 // checkPolicyCalls probes both entry points (registry and tools/call dispatch)
 // with a tool-specific response. Refused calls must stop before the tool;
 // allowed calls must return the tool's own response, with credentials masked
@@ -645,6 +661,8 @@ func checkStdioLineLimit(t *testing.T) {
 
 func isWriteContext(expr ast.Expr, parent ast.Node) bool {
 	switch p := parent.(type) {
+	case *ast.RangeStmt:
+		return p.Tok == token.ASSIGN && (p.Key == expr || p.Value == expr)
 	case *ast.AssignStmt:
 		for _, lhs := range p.Lhs {
 			if lhs == expr {
@@ -655,6 +673,17 @@ func isWriteContext(expr ast.Expr, parent ast.Node) bool {
 		return p.X == expr
 	case *ast.UnaryExpr:
 		return p.Op == token.AND && p.X == expr
+	}
+	return false
+}
+
+func writtenThroughParens(expr ast.Expr, stack []ast.Node) bool {
+	for _, ancestor := range slices.Backward(stack) {
+		paren, ok := ancestor.(*ast.ParenExpr)
+		if !ok {
+			return isWriteContext(expr, ancestor)
+		}
+		expr = paren
 	}
 	return false
 }
@@ -773,22 +802,47 @@ func isDirectToolHandlerWrap(expr ast.Expr, toolHandlerType types.Object, info *
 	return isIdent
 }
 
-// isSliceOrArrayContainer reports whether typ is a slice, an array, or a
-// pointer to an array (and NOT a map), so writes to map[string]tools.Tool do
-// not trip the tools.Tool slice-element mutation guard.
-func isSliceOrArrayContainer(typ types.Type) bool {
-	if typ == nil {
+// isStrictlyMapContainer admits an index write only if the container's
+// entire nonempty type set consists of maps.
+func isStrictlyMapContainer(t types.Type) bool {
+	if t == nil {
 		return false
 	}
-	u := types.Unalias(typ).Underlying()
-	switch c := u.(type) {
-	case *types.Slice, *types.Array:
+	if _, ok := t.Underlying().(*types.Map); ok {
 		return true
-	case *types.Pointer:
-		_, isArr := types.Unalias(c.Elem()).Underlying().(*types.Array)
-		return isArr
 	}
-	return false
+	constraint, ok := t.Underlying().(*types.Interface)
+	if !ok {
+		return false
+	}
+
+	// Collect the underlying maps that can actually satisfy the intersection
+	// of the embedded constraints. For ~map, a named map may supply methods.
+	var maps []*types.Term
+	var collect func(types.Type, bool)
+	collect = func(term types.Type, tilde bool) {
+		switch u := term.Underlying().(type) {
+		case *types.Interface:
+			for embedded := range u.EmbeddedTypes() {
+				collect(embedded, false)
+			}
+		case *types.Union:
+			for alt := range u.Terms() {
+				collect(alt.Type(), alt.Tilde())
+			}
+		case *types.Map:
+			family := types.NewTerm(true, u)
+			witness := term
+			if tilde {
+				witness = types.NewInterfaceType(slices.Collect(constraint.Methods()), []types.Type{types.NewUnion([]*types.Term{family})})
+			}
+			if types.Implements(witness, constraint) && !slices.ContainsFunc(maps, func(m *types.Term) bool { return types.Identical(m.Type(), u) }) {
+				maps = append(maps, family)
+			}
+		}
+	}
+	collect(constraint, false)
+	return len(maps) > 0 && types.Implements(t, types.NewInterfaceType(nil, []types.Type{types.NewUnion(maps)}))
 }
 
 // checkRegistryWrapIsolation behaviorally verifies on a live tools.Registry
@@ -865,64 +919,51 @@ func checkRegistryWrapIsolation(t *testing.T) {
 	}
 }
 
-// isGuardedByToolNameEqParam reports whether an enclosing if-statement body
-// directly guards the statement with <r>.tools[<i>].Name == <nameParam> (in
-// either operand order) using the same loop index variable as idxExpr.
-func isGuardedByToolNameEqParam(stack []ast.Node, idxExpr *ast.IndexExpr, toolsField, toolNameField, nameParam types.Object, info *types.Info) bool {
-	if idxExpr == nil || nameParam == nil {
-		return false
+// objectOfIdent requires a reference to the binding itself.
+func objectOfIdent(expr ast.Expr, info *types.Info) types.Object {
+	if id, ok := ast.Unparen(expr).(*ast.Ident); ok {
+		return info.ObjectOf(id)
 	}
-	wantIdxIdent, ok := idxExpr.Index.(*ast.Ident)
-	if !ok {
-		return false
-	}
-	wantIdxObj := info.Uses[wantIdxIdent]
-	if wantIdxObj == nil {
-		return false
-	}
-	isMatchingToolName := func(expr ast.Expr) bool {
-		nameSel, ok := expr.(*ast.SelectorExpr)
-		if !ok {
-			return false
-		}
-		sel := info.Selections[nameSel]
-		if sel == nil || sel.Obj() != toolNameField {
-			return false
-		}
-		elemIdx, ok := nameSel.X.(*ast.IndexExpr)
-		if !ok {
-			return false
-		}
-		idxId, ok := elemIdx.Index.(*ast.Ident)
-		if !ok || info.Uses[idxId] != wantIdxObj {
-			return false
-		}
-		toolsSel, ok := elemIdx.X.(*ast.SelectorExpr)
-		if !ok {
-			return false
-		}
-		tSel := info.Selections[toolsSel]
-		return tSel != nil && tSel.Obj() == toolsField
-	}
-	isNameParam := func(expr ast.Expr) bool {
-		id, ok := expr.(*ast.Ident)
-		return ok && info.Uses[id] == nameParam
-	}
+	return nil
+}
 
-	for i := len(stack) - 1; i >= 1; i-- {
-		ifStmt, ok := stack[i-1].(*ast.IfStmt)
-		if !ok || stack[i] != ifStmt.Body {
-			continue
-		}
-		bin, ok := ifStmt.Cond.(*ast.BinaryExpr)
-		if !ok || bin.Op != token.EQL {
-			continue
-		}
-		if (isMatchingToolName(bin.X) && isNameParam(bin.Y)) || (isNameParam(bin.X) && isMatchingToolName(bin.Y)) {
-			return true
+// wrapToolLoop finds the index declared by the traversal of the registry.
+// Only a counted loop may explicitly advance it.
+func wrapToolLoop(t *testing.T, body *ast.BlockStmt, toolsField types.Object, info *types.Info) (index *ast.Ident, source ast.Expr, advance *ast.IncDecStmt) {
+	t.Helper()
+	for _, stmt := range body.List {
+		switch loop := stmt.(type) {
+		case *ast.RangeStmt:
+			if index != nil || loop.Tok != token.DEFINE || loop.Value != nil {
+				t.Fatal("Registry.Wrap must traverse tools with a single index")
+			}
+			index, _ = loop.Key.(*ast.Ident)
+			source = loop.X
+		case *ast.ForStmt:
+			init, ok := loop.Init.(*ast.AssignStmt)
+			cond, condOK := loop.Cond.(*ast.BinaryExpr)
+			post, postOK := loop.Post.(*ast.IncDecStmt)
+			if index != nil || !ok || init.Tok != token.DEFINE || len(init.Lhs) != 1 || len(init.Rhs) != 1 || !condOK || cond.Op != token.LSS || !postOK || post.Tok != token.INC {
+				t.Fatal("Registry.Wrap must traverse tools with a single increasing index")
+			}
+			start := info.Types[init.Rhs[0]].Value
+			if start == nil || start.Kind() != constant.Int || constant.Sign(start) != 0 {
+				t.Fatal("Registry.Wrap must traverse tools from index zero")
+			}
+			index, _ = init.Lhs[0].(*ast.Ident)
+			size, ok := cond.Y.(*ast.CallExpr)
+			if index == nil || objectOfIdent(cond.X, info) != info.ObjectOf(index) || objectOfIdent(post.X, info) != info.ObjectOf(index) ||
+				!ok || objectOfIdent(size.Fun, info) != types.Universe.Lookup("len") || len(size.Args) != 1 {
+				t.Fatal("Registry.Wrap must bound its index by the number of tools")
+			}
+			source, advance = size.Args[0], post
 		}
 	}
-	return false
+	sel, ok := source.(*ast.SelectorExpr)
+	if index == nil || info.Defs[index] == nil || !ok || info.ObjectOf(sel.Sel) != toolsField {
+		t.Fatal("Registry.Wrap must traverse Registry.tools with its own index")
+	}
+	return index, source, advance
 }
 
 // checkRegistryWrapInvariants uses fail-closed go/types on internal/tools to
@@ -1023,125 +1064,202 @@ func checkRegistryWrapInvariants(t *testing.T, pkgInfo packageExportInfo) {
 		t.Fatal("go/types: (*Registry).Wrap parameters not resolved")
 	}
 
-	sensitiveNames := map[string]bool{
-		"unchecked": true,
-		"handlers":  true,
-		"tools":     true,
-		"Handler":   true,
-		"Wrap":      true,
-	}
-
-	uncheckedWrites := 0
-	handlersWrites := 0
-	toolsHandlerWrites := 0
-
-	var stack []ast.Node
-	ast.Inspect(wrapDecl.Body, func(n ast.Node) bool {
-		if n == nil {
-			stack = stack[:len(stack)-1]
+	receiver := wrapMethod.Type().(*types.Signature).Recv()
+	index, loopSource, advance := wrapToolLoop(t, wrapDecl.Body, toolsField, info)
+	indexObj := info.ObjectOf(index)
+	isToolField := func(expr ast.Expr, field types.Object) bool {
+		sel, ok := expr.(*ast.SelectorExpr)
+		if !ok || info.ObjectOf(sel.Sel) != field {
 			return false
 		}
-		var parent, grandparent ast.Node
-		if len(stack) > 0 {
-			parent = stack[len(stack)-1]
+		idx, ok := sel.X.(*ast.IndexExpr)
+		if !ok || objectOfIdent(idx.Index, info) != indexObj {
+			return false
 		}
-		if len(stack) > 1 {
+		table, ok := idx.X.(*ast.SelectorExpr)
+		return ok && info.ObjectOf(table.Sel) == toolsField && objectOfIdent(table.X, info) == receiver
+	}
+	isNameGuard := func(expr ast.Expr) bool {
+		cmp, ok := expr.(*ast.BinaryExpr)
+		return ok && cmp.Op == token.EQL &&
+			(isToolField(cmp.X, toolNameField) && objectOfIdent(cmp.Y, info) == nameParam ||
+				isToolField(cmp.Y, toolNameField) && objectOfIdent(cmp.X, info) == nameParam)
+	}
+
+	uncheckedWrites, handlersWrites, toolsHandlerWrites := 0, 0, 0
+	ast.PreorderStack(wrapDecl.Body, nil, func(n ast.Node, stack []ast.Node) bool {
+		if len(stack) == 0 {
+			return true
+		}
+		parent := stack[len(stack)-1]
+		var grandparent ast.Node
+		if len(stack) >= 2 {
 			grandparent = stack[len(stack)-2]
 		}
-
 		switch node := n.(type) {
+		case *ast.Ident:
+			obj := info.ObjectOf(node)
+			if info.Defs[node] != nil && node != index && (node.Name == nameParam.Name() || node.Name == index.Name) {
+				t.Errorf("%s: Registry.Wrap shadows %s", fset.Position(node.Pos()), node.Name)
+			}
+			if (obj == nameParam || obj == indexObj) && node != index && writtenThroughParens(node, stack) &&
+				(advance == nil || ast.Unparen(advance.X) != node) {
+				t.Errorf("%s: Registry.Wrap modifies or takes the address of %s", fset.Position(node.Pos()), node.Name)
+			}
+			if obj == receiver {
+				if sel, ok := parent.(*ast.SelectorExpr); !ok || sel.X != node {
+					t.Errorf("%s: Registry.Wrap aliases or replaces its receiver", fset.Position(node.Pos()))
+				}
+			}
 		case *ast.CallExpr:
-			allowedCall := false
-			switch fn := node.Fun.(type) {
-			case *ast.Ident:
-				obj := info.Uses[fn]
-				allowedCall = obj == wrapParam || obj == outerFunc || obj == markAlwaysFunc
-			case *ast.SelectorExpr:
-				if sel := info.Selections[fn]; sel != nil {
-					obj := sel.Obj()
-					allowedCall = obj == lookupMethod || obj == budgetedMethod
-				}
-			}
-			if !allowedCall {
-				t.Errorf("%s: (*tools.Registry).Wrap calls unexpected function (only wrap/Lookup/outer/budgeted/markAlways allowed)", fset.Position(node.Pos()))
-			}
-		case *ast.SelectorExpr:
-			sel := info.Selections[node]
-			if sel == nil {
-				if sensitiveNames[node.Sel.Name] {
-					pkgQualified := false
-					if xIdent, ok := node.X.(*ast.Ident); ok {
-						_, pkgQualified = info.Uses[xIdent].(*types.PkgName)
-					}
-					if !pkgQualified {
-						t.Errorf("%s: unresolved selector .%s in (*tools.Registry).Wrap (fail-closed)", fset.Position(node.Pos()), node.Sel.Name)
-					}
-				}
+			callee := objectOfIdent(node.Fun, info)
+			if callee == wrapParam || callee == outerFunc || callee == markAlwaysFunc {
 				break
 			}
-			switch sel.Obj() {
-			case uncheckedField:
-				idx, ok := parent.(*ast.IndexExpr)
-				keyId, keyOK := func() (*ast.Ident, bool) {
-					if !ok {
-						return nil, false
-					}
-					id, ok := idx.Index.(*ast.Ident)
-					return id, ok
-				}()
-				if !ok || idx.X != node || !keyOK || info.Uses[keyId] != nameParam {
-					t.Errorf("%s: (*tools.Registry).Wrap accesses r.unchecked outside its name parameter", fset.Position(node.Pos()))
-					break
-				}
-				if isWriteContext(idx, grandparent) {
-					uncheckedWrites++
-				}
-			case handlersField:
-				idx, ok := parent.(*ast.IndexExpr)
-				keyId, keyOK := func() (*ast.Ident, bool) {
-					if !ok {
-						return nil, false
-					}
-					id, ok := idx.Index.(*ast.Ident)
-					return id, ok
-				}()
-				if !ok || idx.X != node || !keyOK || info.Uses[keyId] != nameParam {
-					t.Errorf("%s: (*tools.Registry).Wrap accesses r.handlers outside its name parameter", fset.Position(node.Pos()))
-					break
-				}
-				if isWriteContext(idx, grandparent) {
-					handlersWrites++
-				}
-			case toolsField:
-				if rs, ok := parent.(*ast.RangeStmt); ok && rs.X == node {
-					break
-				}
-				idx, ok := parent.(*ast.IndexExpr)
-				if !ok || idx.X != node || isWriteContext(idx, grandparent) {
-					t.Errorf("%s: (*tools.Registry).Wrap uses r.tools outside range or element field access", fset.Position(node.Pos()))
-				}
-			case toolHandlerField:
-				if !isWriteContext(node, parent) {
-					break
-				}
-				elemIdx, ok := node.X.(*ast.IndexExpr)
-				if !ok || !isGuardedByToolNameEqParam(stack, elemIdx, toolsField, toolNameField, nameParam, info) {
-					t.Errorf("%s: (*tools.Registry).Wrap writes Tool.Handler without an r.tools[i].Name == name guard", fset.Position(node.Pos()))
-					break
-				}
-				toolsHandlerWrites++
+			if callee == types.Universe.Lookup("len") && advance != nil && len(node.Args) == 1 && node.Args[0] == loopSource {
+				break
+			}
+			sel, ok := node.Fun.(*ast.SelectorExpr)
+			if !ok || (info.ObjectOf(sel.Sel) != lookupMethod && info.ObjectOf(sel.Sel) != budgetedMethod) {
+				t.Errorf("%s: Registry.Wrap calls an unexpected function", fset.Position(node.Pos()))
+			}
+		case *ast.SelectorExpr:
+			switch info.ObjectOf(node.Sel) {
 			case wrapMethod:
-				t.Errorf("%s: (*tools.Registry).Wrap must not call Wrap recursively", fset.Position(node.Pos()))
+				t.Errorf("%s: Registry.Wrap must not call Wrap recursively", fset.Position(node.Pos()))
+			case handlersField, uncheckedField:
+				idx, ok := parent.(*ast.IndexExpr)
+				if !ok || idx.X != node || objectOfIdent(idx.Index, info) != nameParam || objectOfIdent(node.X, info) != receiver {
+					t.Errorf("%s: Registry.Wrap accesses %s outside its name parameter", fset.Position(node.Pos()), node.Sel.Name)
+					break
+				}
+				assign, ok := grandparent.(*ast.AssignStmt)
+				if ok && assign.Tok == token.ASSIGN && len(assign.Lhs) == 1 && assign.Lhs[0] == idx &&
+					len(stack) == 3 && stack[0] == wrapDecl.Body {
+					if info.ObjectOf(node.Sel) == handlersField {
+						handlersWrites++
+					} else {
+						uncheckedWrites++
+					}
+					break
+				}
+				if info.ObjectOf(node.Sel) == uncheckedField {
+					switch use := grandparent.(type) {
+					case *ast.AssignStmt:
+						if slices.Contains(use.Rhs, ast.Expr(idx)) {
+							return true
+						}
+					case *ast.CallExpr:
+						if slices.Contains(use.Args, ast.Expr(idx)) {
+							return true
+						}
+					}
+				}
+				t.Errorf("%s: Registry.Wrap uses %s outside its table update", fset.Position(node.Pos()), node.Sel.Name)
+			case toolsField:
+				if node == loopSource && objectOfIdent(node.X, info) == receiver {
+					break
+				}
+				idx, ok := parent.(*ast.IndexExpr)
+				field, fieldOK := grandparent.(*ast.SelectorExpr)
+				if !ok || idx.X != node || !fieldOK || field.X != idx || len(stack) < 3 {
+					t.Errorf("%s: Registry.Wrap aliases or changes Registry.tools", fset.Position(node.Pos()))
+					break
+				}
+				use := stack[len(stack)-3]
+				if cmp, ok := use.(*ast.BinaryExpr); ok && isToolField(field, toolNameField) && isNameGuard(cmp) {
+					break
+				}
+				assign, ok := use.(*ast.AssignStmt)
+				if ok && assign.Tok == token.ASSIGN && len(assign.Lhs) == 1 && assign.Lhs[0] == field && isToolField(field, toolHandlerField) &&
+					len(stack) >= 5 {
+					block := stack[len(stack)-4]
+					if guard, ok := stack[len(stack)-5].(*ast.IfStmt); ok && guard.Body == block && isNameGuard(guard.Cond) {
+						toolsHandlerWrites++
+						break
+					}
+				}
+				t.Errorf("%s: Registry.Wrap uses Registry.tools outside the named tool guard or its Handler assignment", fset.Position(node.Pos()))
 			}
 		}
-
-		stack = append(stack, n)
 		return true
 	})
 
 	if uncheckedWrites != 1 || handlersWrites != 1 || toolsHandlerWrites != 1 {
 		t.Fatalf("go/types (*tools.Registry).Wrap invariant self-check: want exactly 1 write each to unchecked/handlers/tools.Handler, got %d/%d/%d",
 			uncheckedWrites, handlersWrites, toolsHandlerWrites)
+	}
+}
+
+// Build constraints can hide policy changes from the type-checked package.
+// Inspect the remaining sources (including package initializers) for access to
+// the policy tables and handler installation paths.
+func checkInactivePolicyFiles(t *testing.T, active []string, fset *token.FileSet, imp types.Importer) {
+	t.Helper()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") || slices.Contains(active, name) {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Resolve import qualifiers where possible. References to declarations
+		// from another build may be unresolved; all syntax is still checked.
+		info := &types.Info{Uses: map[*ast.Ident]types.Object{}}
+		config := types.Config{Importer: imp, Error: func(error) {}}
+		_, _ = config.Check("github.com/shatim-ops/evo-cli/internal/mcp", fset, []*ast.File{file}, info)
+		ast.PreorderStack(file, nil, func(n ast.Node, stack []ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.SelectorExpr:
+				switch node.Sel.Name {
+				case "Wrap":
+					if pkg, ok := objectOfIdent(node.X, info).(*types.PkgName); ok && pkg.Imported().Path() == "github.com/shatim-ops/evo-cli/internal/errors" {
+						return false
+					}
+				case "handlers", "unchecked", "gated", "httpApplied", "reg", "Tools":
+					t.Errorf("%s: build-excluded file accesses %s", fset.Position(node.Pos()), node.Sel.Name)
+				case "Handler":
+					if writtenThroughParens(node, stack) {
+						t.Errorf("%s: build-excluded file changes Handler", fset.Position(node.Pos()))
+					}
+				}
+			case *ast.Ident:
+				switch node.Name {
+				case "redactSecrets", "wrapHandler", "Wrap", "restrict", "HTTPRestrictions", "HTTPSecretFields", "HTTPNonSecretFields":
+					t.Errorf("%s: build-excluded file references %s", fset.Position(node.Pos()), node.Name)
+				}
+			case *ast.CompositeLit:
+				switch typ := ast.Unparen(node.Type).(type) {
+				case *ast.Ident:
+					if typ.Name == "Server" || (typ.Name == "Tool" && info.Uses[typ] != nil && info.Uses[typ].Pkg().Path() == "github.com/shatim-ops/evo-cli/internal/tools") {
+						t.Errorf("%s: build-excluded file constructs %s", fset.Position(node.Pos()), typ.Name)
+					}
+				case *ast.SelectorExpr:
+					if typ.Sel.Name == "Tool" {
+						t.Errorf("%s: build-excluded file constructs a Tool", fset.Position(node.Pos()))
+					}
+				}
+			case *ast.KeyValueExpr:
+				if key, ok := node.Key.(*ast.Ident); ok {
+					switch key.Name {
+					case "Handler":
+						if field := info.Uses[key]; field != nil && field.Pkg() != nil && field.Pkg().Path() != "github.com/shatim-ops/evo-cli/internal/tools" {
+							break
+						}
+						fallthrough
+					case "handlers", "unchecked", "gated", "httpApplied", "reg":
+						t.Errorf("%s: build-excluded file initializes %s", fset.Position(node.Pos()), key.Name)
+					}
+				}
+			}
+			return true
+		})
 	}
 }
 
@@ -1179,6 +1297,7 @@ func checkPolicyTypeInvariants(t *testing.T) {
 		}
 		return os.Open(exportPath)
 	})
+	checkInactivePolicyFiles(t, pkgInfo.mcpFiles, fset, imp)
 	info := &types.Info{
 		Types:      map[ast.Expr]types.TypeAndValue{},
 		Defs:       map[*ast.Ident]types.Object{},
@@ -1383,8 +1502,8 @@ func checkPolicyTypeInvariants(t *testing.T) {
 					}
 				}
 			case *ast.IndexExpr:
-				if isToolsToolType(info.Types[node].Type) && isSliceOrArrayContainer(info.TypeOf(node.X)) && isWriteContext(node, parent) {
-					t.Errorf("%s: %s mutates or takes address of a tools.Tool slice/array element", fset.Position(node.Pos()), enclosingFn)
+				if isToolsToolType(info.Types[node].Type) && writtenThroughParens(node, stack) && !isStrictlyMapContainer(info.TypeOf(node.X)) {
+					t.Errorf("%s: %s mutates or takes address of a tools.Tool element outside a map", fset.Position(node.Pos()), enclosingFn)
 				}
 			case *ast.SelectorExpr:
 				sel := info.Selections[node]
@@ -1569,7 +1688,7 @@ func checkPolicyTypeInvariants(t *testing.T) {
 					}
 				case toolsToolHandlerField:
 					seen["tool.Handler:"+enclosingFn] = true
-					if isWriteContext(node, parent) {
+					if writtenThroughParens(node, stack) {
 						t.Errorf("%s: %s mutates or takes address of tools.Tool.Handler", fset.Position(node.Pos()), enclosingFn)
 					}
 				case regField:
@@ -1709,7 +1828,8 @@ func TestHTTPPolicy_ClosedList(t *testing.T) {
 				t.Errorf("call budget %v, want %v (H14)", got, tools.MCPCallBudget)
 			}
 			reached := map[string]int{}
-			for _, tool := range s.reg.Tools() {
+			registered := s.reg.Tools()
+			for i, tool := range registered {
 				toolName := tool.Name
 				s.wrapHandler(toolName, func(tools.Handler) tools.Handler {
 					return func(_ context.Context, args map[string]any) (string, bool) {
@@ -1722,7 +1842,15 @@ func TestHTTPPolicy_ClosedList(t *testing.T) {
 						return string(b), false
 					}
 				})
+				// Wrap rebuilds the same outer closure each time. Give the
+				// two public entry points a distinct forwarding function so
+				// even a transparent replacement changes their code pointer.
+				next := registered[i].Handler
+				forward := func(ctx context.Context, args map[string]any) (string, bool) { return next(ctx, args) }
+				registered[i].Handler = forward
+				s.handlers[toolName] = forward
 			}
+			before := handlerPointers(s)
 			if setup.readOnly {
 				s.SetReadOnly()
 			}
@@ -1738,8 +1866,21 @@ func TestHTTPPolicy_ClosedList(t *testing.T) {
 			}
 			got := slices.Clone(s.httpApplied)
 			slices.Sort(got)
-			if want := restrictionsFor(s, setup.http, setup.allow, setup.readOnly); !slices.Equal(got, want) {
+			want := restrictionsFor(s, setup.http, setup.allow, setup.readOnly)
+			if !slices.Equal(got, want) {
 				t.Errorf("applied\n%v\nwant\n%v", got, want)
+			}
+			wrapped := map[string]bool{}
+			for _, entry := range want {
+				_, tool, _ := strings.Cut(entry, " ")
+				wrapped[tool] = true
+			}
+			after := handlerPointers(s)
+			for name, old := range before {
+				current, ok := after[name]
+				if !ok || (current.registry != old.registry) != wrapped[name] || (current.dispatch != old.dispatch) != wrapped[name] {
+					t.Errorf("%s handler changed: registry=%v dispatch=%v, listed=%v", name, current.registry != old.registry, current.dispatch != old.dispatch, wrapped[name])
+				}
 			}
 			checkReadOnlyList(t, s, setup.readOnly)
 			checkPolicyCalls(t, s, setup.http, setup.allow, setup.readOnly, reached)
