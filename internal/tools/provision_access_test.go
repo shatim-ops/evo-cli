@@ -108,6 +108,20 @@ type vmAccessCloud struct {
 	found        bool
 	fipOutcome   string
 	addressReads int
+	readOutcome  string
+}
+
+func (c *vmAccessCloud) GetVM(ctx context.Context, id string) (*provision.VM, error) {
+	echo := vmResponseMarker + c.createReq.ImageMetadata["linux_password"]
+	switch c.readOutcome {
+	case "error":
+		return nil, &provision.StatusError{Status: 503, Body: echo}
+	case "name":
+		return &provision.VM{ID: id, Name: echo}, nil
+	case "status":
+		return &provision.VM{ID: id, Status: echo}, nil
+	}
+	return c.progressCloud.GetVM(ctx, id)
 }
 
 func (c *vmAccessCloud) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
@@ -235,8 +249,11 @@ func TestProvision_AccessFileFollowsTheCreateOutcome(t *testing.T) {
 				t.Fatalf("files %d, expected %d, error %v", len(files), tc.wantFiles, err)
 			}
 			knownVM := tc.name == "active" || tc.saveFailed || tc.postStatus == 504 && tc.visible
-			if knownVM != (res["vm_id"] == cloud.vmID()) || knownVM && res["access_file"] != "vm-access/"+files[0].Name() {
-				t.Fatal("incorrect access reference or VM ID")
+			if knownVM != (res["vm_id"] == cloud.vmID()) {
+				t.Fatal("incorrect VM ID")
+			}
+			if path, ok := res["access_file"]; ok != (tc.wantFiles == 1) || ok && path != "vm-access/"+files[0].Name() {
+				t.Fatal("the access reference must name the file this request retained")
 			}
 			if tc.fipRefused {
 				return
@@ -257,6 +274,98 @@ func TestProvision_AccessFileFollowsTheCreateOutcome(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestProvision_PersonalPasswordWaitsForProofOfCreation(t *testing.T) {
+	privateVMConfig(t)
+	cloud := &vmAccessCloud{progressCloud: progressCloud{fields: keyImageFields[2:3], id: faultID(0x41)}, postStatus: 504}
+	r, _ := fastRegistry(t, cloud, provisionCfg)
+	ctx := WithVMAccessMode(context.Background(), VMAccessPersonal)
+	text, failed := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true, "no_public_ip": true})
+	res := answerOf(t, text)
+	pw := cloud.createReq.ImageMetadata["linux_password"]
+	if !failed || pw == "" || strings.Contains(text, pw) || res["vm_id"] != nil || res["access_file"] != nil || res["password"] != nil {
+		t.Fatal("an unconfirmed VM must not publish the one-time password")
+	}
+}
+
+func TestProvision_ContinuationDiscardsCloudEcho(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("local password files require Unix permissions")
+	}
+	for _, read := range []string{"error", "error by name", "name", "status"} {
+		t.Run(read, func(t *testing.T) {
+			privateVMConfig(t)
+			cloud := &vmAccessCloud{progressCloud: progressCloud{fields: keyImageFields[2:3], id: faultID(0x41)}}
+			r, _ := fastRegistry(t, cloud, provisionCfg)
+			args := map[string]any{"name": "web", "confirmed": true, "no_public_ip": true, "wait": false}
+			first, failed := r.handlers["provision"](context.Background(), args)
+			m := answerOf(t, first)
+			pw := cloud.createReq.ImageMetadata["linux_password"]
+			if failed || pw == "" || m["access_file"] == nil {
+				t.Fatal("expected a pending VM with a generated password")
+			}
+			next := m["next_args"].(map[string]any)
+			next["wait"] = false
+			cloud.readOutcome = read
+			if read == "error by name" {
+				cloud.readOutcome = "error"
+				delete(next, "vm_id")
+			}
+			var progress []string
+			ctx := WithProgress(context.Background(), func(line string) { progress = append(progress, line) })
+			response, failed := r.handlers["provision"](ctx, next)
+			m = answerOf(t, response)
+			for _, content := range []string{response, strings.Join(progress, "\n")} {
+				if strings.Contains(content, pw) || strings.Contains(content, vmResponseMarker) {
+					t.Fatal("VM lookup exposed prior request metadata")
+				}
+			}
+			switch read {
+			case "error", "error by name":
+				if !failed || m["reason"] != "API_ERROR" || !strings.Contains(response, cloud.vmID()) || !strings.Contains(response, "503") {
+					t.Fatal("VM lookup lost its safe error class, status or VM ID")
+				}
+			case "name":
+				if !failed || m["reason"] != "USAGE" {
+					t.Fatal("continued a different VM")
+				}
+			case "status":
+				if failed || m["vm_status"] != "unknown" || m["vm_id"] != cloud.vmID() || len(progress) == 0 {
+					t.Fatal("lost the pending VM or progress")
+				}
+			}
+		})
+	}
+}
+
+const provisionOwnerKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAqpH6CquGwydHHTrIDK/mcZXCUnNqEnugLa3ugpoznp"
+
+func TestProvision_RejectsInvalidOwnerKeyBeforeConsent(t *testing.T) {
+	const marker = "invalid-owner-key-fixture"
+	for _, mode := range []VMAccessMode{VMAccessHTTP, VMAccessLocal, VMAccessPersonal} {
+		for name, key := range map[string]string{
+			"malformed":          "ssh-ed25519 " + marker,
+			"two lines":          provisionOwnerKey + "\n" + marker,
+			"authorized options": "restrict " + provisionOwnerKey + " " + marker,
+		} {
+			for _, confirmed := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%v/%s/confirmed=%t", mode, name, confirmed), func(t *testing.T) {
+					privateVMConfig(t)
+					cloud := &vmAccessCloud{progressCloud: progressCloud{fields: keyImageFields}}
+					cloud.atFIP = func() { t.Fatal("invalid key reached a floating IP reservation") }
+					r, _ := fastRegistry(t, cloud, provisionCfg)
+					args := map[string]any{"name": "web", "confirmed": confirmed, "image_metadata": map[string]any{"public_key": key}}
+					text, failed := r.handlers["provision"](WithVMAccessMode(context.Background(), mode), args)
+					res := answerOf(t, text)
+					hint, _ := res["hint"].(string)
+					if !failed || res["reason"] != "CONFIG_INVALID" || !strings.Contains(hint, "OpenSSH") || cloud.creates != 0 || strings.Contains(text, marker) {
+						t.Fatalf("invalid key: refused %t, reason %v, creates %d", failed, res["reason"], cloud.creates)
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -285,7 +394,7 @@ func TestProvision_AccessMethodsBeforeConsent(t *testing.T) {
 				r, _ := fastRegistry(t, cloud, provisionCfg)
 				meta := map[string]any{}
 				if tc.key {
-					meta["public_key"] = "ssh-ed25519 AAAAcustom caller"
+					meta["public_key"] = provisionOwnerKey + " caller\n"
 				}
 				if tc.password {
 					meta["linux_password"] = "custom-fixture-password"
@@ -309,7 +418,7 @@ func TestProvision_AccessMethodsBeforeConsent(t *testing.T) {
 					if pw == "" || strings.Contains(text, pw) || res["password"] != nil || res["access_file"] != nil {
 						t.Fatal("SSH or the supplied password did not protect the boot password")
 					}
-					if tc.key && cloud.createReq.ImageMetadata["public_key"] != meta["public_key"] {
+					if tc.key && cloud.createReq.ImageMetadata["public_key"] != provisionOwnerKey+" caller" {
 						t.Fatal("caller key missing from request")
 					}
 				}

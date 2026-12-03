@@ -29,7 +29,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
-const vmAccessPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
+const vmAccessPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAqpH6CquGwydHHTrIDK/mcZXCUnNqEnugLa3ugpoznp"
 
 // Count every attempt to write, including a rejected floating IP reservation.
 type vmAccessHTTPCloud struct {
@@ -77,12 +77,16 @@ func TestVMAccessHTTP(t *testing.T) {
 			srv.SetStateDir(root)
 			handler := mcp.NewHTTPHandler(srv, mcp.HTTPOptions{AllowSecretExport: export, Logger: slog.New(slog.NewJSONHandler(&log, nil))})
 			defer handler.Close()
-			for _, owner := range []bool{false, true} {
+			const invalidKey = "invalid-public-key-fixture"
+			for _, key := range []string{"", invalidKey, vmAccessPublicKey} {
 				log.Reset()
 				args := map[string]any{"name": "web", "confirmed": true}
+				owner := key == vmAccessPublicKey
+				if key != "" {
+					args["image_metadata"] = map[string]string{"public_key": key}
+				}
 				if owner {
 					args["no_public_ip"] = true
-					args["image_metadata"] = map[string]string{"public_key": vmAccessPublicKey}
 				}
 				params := map[string]any{"name": "provision", "arguments": args, "_meta": map[string]string{"progressToken": "create"}}
 				rpc, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
@@ -146,6 +150,9 @@ func TestVMAccessHTTP(t *testing.T) {
 					hint, _ := result["hint"].(string)
 					if !answer.IsError || result["reason"] != "CONFIG_INVALID" || !strings.Contains(hint, "image_metadata") || cloud.writes != 0 || oracle.Len() != 0 {
 						t.Fatal("unusable login reached a cloud write or returned the wrong error")
+					}
+					if key == invalidKey && (strings.Contains(w.Body.String(), key) || strings.Contains(log.String(), key)) {
+						t.Error("invalid public key was echoed in HTTP output")
 					}
 				} else {
 					if answer.IsError || result["vm_id"] != accessVM || progress == 0 || cloud.writes != 1 || result["access_file"] != nil {

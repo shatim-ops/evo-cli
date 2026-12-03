@@ -66,10 +66,10 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name: "provision",
-			Description: "Create a bare VM (docker-compose: use 'deploy'). Public floating IP unless no_public_ip. " +
+			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public floating IP unless no_public_ip. " +
 				"evo fills SSH key, VM name, login and password. Supply other required image_metadata from image_get.fields_required. " +
 				"Refuses missing image or region (see 'missing'), inaccessible image or missing field. " +
-				"Returns ssh or access_file for the owner, and state_dir (key, state). For SSH over HTTP supply your public key.",
+				"Returns ssh or access_file for the owner, and state_dir (key, state). For HTTP SSH, provide your public key.",
 			InputSchema: objSchema(map[string]any{
 				"name":       strProp("VM name."),
 				"flavor":     strProp("Flavor name or UUID. Default: smallest lowcost, not free-tier."),
@@ -2237,7 +2237,7 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	}
 	mode := vmAccessModeForConfig(ctx, eng.Config)
 	if img := preview.BootImage; vm == nil && img != nil {
-		_, filled, err := images.FillMetadata(img.MetadataFields, images.Inputs{KeyLater: true, Hostname: "vm", Login: "user1", Values: metaValues})
+		_, filled, err := images.FillMetadata(img.MetadataFields, images.Inputs{KeyLater: true, ValidateOwnerKey: true, Hostname: "vm", Login: "user1", Values: metaValues})
 		if err != nil {
 			return nil, err
 		}
@@ -2335,7 +2335,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	// status flags vmm_enabled / guest_agent_ready are never sent.
 	// Explicit values (image_metadata, --meta) win; a mandatory field nobody
 	// filled refuses the call here, before the boot FIP and the VM.
-	in := images.Inputs{Hostname: vmName, Login: "user1", Values: metaValues}
+	in := images.Inputs{Hostname: vmName, Login: "user1", Values: metaValues, ValidateOwnerKey: adopted == nil}
 	_, planned, err := images.FillMetadata(imgDetail.MetadataFields, in)
 	if err != nil {
 		return errResult(err), true
@@ -2529,12 +2529,15 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			}
 		}
 	}
-	if adopted == nil && (access.password != "" || access.fileID != "") {
+	noteStackVMAccess(ctx, eng, access.fileID)
+	if adopted == nil {
 		// The receipt and password stay local. The cloud sees an independent
 		// marker to distinguish concurrent requests for the same VM name.
 		req.Description = "evo-vm-" + crand.Text()
+		if err := bindStackVMRequest(ctx, req.Description); err != nil {
+			return errResult(err), true
+		}
 	}
-	noteStackVMAccess(ctx, eng, access.fileID)
 	var bootFIP *provision.FloatingIP
 	if adopted != nil && adoptRec.FloatingIPID != "" {
 		// The boot FIP the first call made: waited for below, not made again.
@@ -2629,9 +2632,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					// repeat after Ctrl-C lands here, and the VM is the one the
 					// interrupted run is still creating.
 					i18n.Tf("Check that VM with vm_get %s (or vm_list); pass another name.",
-						"Проверьте её: evo vm get %s — если это ВМ прерванного запуска, она ещё создаётся; иначе укажите другое имя.", vmName), err), bootFIP, fipErr), true
+						"Проверьте её: evo vm get %s — если это ВМ прерванного запуска, она ещё создаётся; иначе укажите другое имя.", vmName), err), bootFIP, fipErr, ""), true
 			}
-			return fipLeftAnswer(vmCreateError(err, req.SecretMetadata), bootFIP, fipErr), true
+			return fipLeftAnswer(vmCreateError(err, req.SecretMetadata), bootFIP, fipErr, ""), true
 		}
 		if err != nil {
 			// The VM can exist although the call failed (timeout, cancel, a
@@ -2647,7 +2650,16 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				}
 				return errAnswer(clierrors.New(reason, msg, ""), access.fields(map[string]any{"vm_id": found.ID})), true
 			}
-			return fipLeftAnswer(vmCreateError(err, req.SecretMetadata), bootFIP, eng.ReleaseBootFIP(bootFIP, projectID)), true
+			noteUnknownStackVM(ctx)
+			createErr := vmCreateError(err, req.SecretMetadata)
+			fipErr := eng.ReleaseBootFIP(bootFIP, projectID)
+			if access.fileID != "" {
+				createErr = unknownVMCreateError(err)
+				if fipErr != nil {
+					fipErr = stderrors.New(i18n.T("release could not be confirmed", "освобождение адреса не подтверждено"))
+				}
+			}
+			return fipLeftAnswer(createErr, bootFIP, fipErr, access.fileID), true
 		}
 		// Recorded at once, as the CLI deploy does: a hard stop during the wait
 		// below (kill, OOM) must not leave the VM and its boot FIP billed with no
@@ -2891,8 +2903,8 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					fipNote = i18n.Tf(" Its floating IP %s is attached and billed too; a destroy of the VM releases it — ask the person before deleting.",
 						" Плавающий IP %s тоже привязан и оплачивается. При удалении ВМ адрес освобождается. Подтвердите удаление у пользователя.", ip)
 				}
-				return errAnswer(stderrors.New(i18n.Tf("VM %[1]s entered state %[2]s. Check it before deciding whether to delete it (destroy vm_id %[1]s).%[3]s%[4]s",
-					"ВМ %[1]s перешла в состояние %[2]s. Проверьте её перед решением об удалении (evo vm delete %[1]s).%[3]s%[4]s",
+				return errAnswer(stderrors.New(i18n.Tf("VM %[1]s entered state %[2]s. Check it and ask the person whether to delete it (destroy vm_id %[1]s).%[3]s%[4]s",
+					"ВМ %[1]s перешла в состояние %[2]s. Проверьте её и спросите человека, удалять ли ВМ (evo vm delete %[1]s).%[3]s%[4]s",
 					vm.ID, quoteCloud(vmStatus), fipNote, notInState(vm.ID, serr))),
 					leftFields(map[string]any{"floating_ip_id": fipID})), true
 			}
@@ -4070,15 +4082,18 @@ func addressFields(err, werr error) map[string]any {
 	return fields
 }
 
-// fipLeftAnswer is the error answer of a provision whose VM was not created:
-// with the boot floating IP that could not be released named in it — it is
-// billed and recorded nowhere (final audit; Qwen review of PR #89).
-func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error) string {
-	if fipErr == nil || fip == nil {
-		return errResult(err)
+// fipLeftAnswer reports the resources retained after a failed VM request.
+func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error, fileID string) string {
+	fields := map[string]any{}
+	if path := config.VMAccessPath(fileID); path != "" {
+		fields["access_file"] = path
 	}
-	return errAnswer(fmt.Errorf(i18n.T("%w; the floating IP %s (%s) made for this VM was NOT released (%v) and is billed — ask the person whether to release it (release_floating_ip)", "%w; floating IP %s (%s), созданный для этой ВМ, НЕ освобождён (%v) и тарифицируется — спросите человека, освободить ли его (release_floating_ip)"),
-		err, fip.IPAddress, fip.ID, fipErr), map[string]any{"floating_ip_id": fip.ID, "floating_ip": fip.IPAddress})
+	if fipErr != nil && fip != nil {
+		fields["floating_ip_id"], fields["floating_ip"] = fip.ID, fip.IPAddress
+		err = fmt.Errorf(i18n.T("%w; the floating IP %s (%s) made for this VM was NOT released (%v) and is billed — ask the person whether to release it (release_floating_ip)", "%w; floating IP %s (%s), созданный для этой ВМ, НЕ освобождён (%v) и тарифицируется — спросите человека, освободить ли его (release_floating_ip)"),
+			err, fip.IPAddress, fip.ID, fipErr)
+	}
+	return errAnswer(err, fields)
 }
 
 // destroyUnconfirmed answers destroy vm_id=/name= whose delete Cloud.ru

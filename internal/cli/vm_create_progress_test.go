@@ -25,7 +25,7 @@ import (
 // тишины); stdout — ответ инструмента, байт в байт как раньше. stderr здесь
 // не терминал: строки, без \r (Windows, перенаправление).
 
-const vmCreateOwnerKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
+const vmCreateOwnerKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAqpH6CquGwydHHTrIDK/mcZXCUnNqEnugLa3ugpoznp"
 
 // The fake creates no floating IP for this VM.
 var vmCreateArgs = []string{"vm", "create", "web", "--image", "opensearchdashboards", "--meta", "opensearch_host=db.internal",

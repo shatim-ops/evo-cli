@@ -142,7 +142,7 @@ func TestProvisionProgress_StagesInOrder(t *testing.T) {
 			t.Cleanup(func() { i18n.SetLang(i18n.EN) })
 			cloud := &progressCloud{states: []string{"creating", "creating", "active"}}
 			text, isErr, seen, _ := provisionRun(t, context.Background(), cloud, true, output.ModePlain, time.Minute,
-				map[string]any{"ports": []any{"80", "443"}, "image_metadata": map[string]any{"public_key": "ssh-ed25519 AAAA test"}})
+				map[string]any{"ports": []any{"80", "443"}, "image_metadata": map[string]any{"public_key": provisionOwnerKey}})
 			if isErr {
 				t.Fatalf("answer: %s", text)
 			}

@@ -118,7 +118,7 @@ func TestProvision_DeployKeySSHPasswordStateDir(t *testing.T) {
 func TestProvision_CallerValuesNotEchoed(t *testing.T) {
 	cloud := &progressCloud{states: []string{"active"}, fields: keyImageFields}
 	text, isErr, seen, dir := provisionRun(t, context.Background(), cloud, true, output.ModePlain, time.Minute,
-		map[string]any{"image_metadata": map[string]any{"linux_password": "Given-Pa55word!", "public_key": "ssh-ed25519 AAAAuser me"}})
+		map[string]any{"image_metadata": map[string]any{"linux_password": "Given-Pa55word!", "public_key": provisionOwnerKey + " me"}})
 	if isErr {
 		t.Fatal("provision returned an error")
 	}

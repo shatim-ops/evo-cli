@@ -145,6 +145,10 @@ func stepFinder(st *stack.Step) (f stepFind, ok bool) {
 // findStepID is the id of a live resource named as the step's; "" when
 // there is none, or the step's create is not found by name.
 func (s *Registry) findStepID(ctx context.Context, st *stack.Step) string {
+	if st.VMRequest != "" {
+		id, _ := s.findStepResource(ctx, st)
+		return id
+	}
 	f, ok := stepFinder(st)
 	if !ok {
 		return ""
@@ -209,6 +213,17 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 	if st.StartedAt.IsZero() {
 		return "", ""
 	}
+	if st.VMRequest != "" {
+		eng, err := s.authedEngine(ctx, nil)
+		if err != nil {
+			return "", ""
+		}
+		vm := provision.FindCreatedVM(eng.Cloud, eng.Config.ProjectID, f.name, st.StartedAt, st.VMRequest)
+		if vm == nil || !isUUID(vm.ID) || (st.ResourceID != "" && vm.ID != st.ResourceID) {
+			return "", ""
+		}
+		return vm.ID, provisionStatus(vm.Status)
+	}
 	res, err := s.callTool(ctx, f.list, f.args)
 	if err != nil {
 		return "", ""
@@ -256,6 +271,29 @@ type stackAccessKey struct{}
 type stackAccessSource struct {
 	project string
 	ref     stack.VMAccess
+	job     *stack.Job
+	step    *stack.Step
+	bound   bool
+	unknown bool
+}
+
+// Persist the identity of this request before a crash can lose its response.
+func bindStackVMRequest(ctx context.Context, marker string) error {
+	src, _ := ctx.Value(stackAccessKey{}).(*stackAccessSource)
+	if src == nil || src.job == nil || marker == "" {
+		return nil
+	}
+	src.job.Status = "running"
+	src.step.Interrupted, src.step.VMRequest = true, marker
+	src.bound = true
+	src.record(src.job, src.step.Key, config.VMAccessPath(src.ref.ID))
+	return src.job.Save()
+}
+
+func noteUnknownStackVM(ctx context.Context) {
+	if src, _ := ctx.Value(stackAccessKey{}).(*stackAccessSource); src != nil {
+		src.unknown = true
+	}
 }
 
 // Capture the identity of the engine that supplied the file, even if a later
@@ -571,6 +609,10 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					if ctx.Err() != nil {
 						return
 					}
+					if id == "" && st.VMRequest != "" {
+						stepMissing(job, st, i18n.T("VM creation not yet confirmed", "создание ВМ ещё не подтверждено"), "vm_list", clierrors.CodeNotFound)
+						return
+					}
 					st.Interrupted = false
 					if id != "" {
 						if st.Tool == "provision" && state != "" {
@@ -620,13 +662,26 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					args["vm_id"] = st.ResourceID
 				}
 				stepCtx := ctx
-				var source stackAccessSource
+				source := stackAccessSource{job: job, step: st}
 				if st.Tool == "provision" {
 					stepCtx = context.WithValue(ctx, stackAccessKey{}, &source)
 				}
 				res, err := s.callTool(stepCtx, st.Tool, args)
+				noVM := source.bound && !source.unknown && createdID(st.Tool, res) == ""
 				if st.Tool == "provision" {
-					source.record(job, st.Key, firstStr(res, "access_file"))
+					path := firstStr(res, "access_file")
+					source.record(job, st.Key, path)
+					if source.ref.ID != "" && path == "" && job.VMAccess[st.Key] == source.ref {
+						delete(job.VMAccess, st.Key)
+					}
+					if source.unknown && st.VMRequest != "" {
+						st.Detail = i18n.T("VM creation not yet confirmed", "создание ВМ ещё не подтверждено")
+						return
+					}
+					st.Interrupted = false
+					if noVM {
+						st.VMRequest, st.StartedAt = "", time.Time{}
+					}
 					if pw := firstStr(res, "password"); pw != "" && vmAccessModeOf(ctx) == VMAccessPersonal {
 						job.ShowPassword(st.Key, pw)
 					}
@@ -634,7 +689,7 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 				if err != nil && ctx.Err() != nil {
 					// Cancelled mid-create: not a failed attempt. Keep the id
 					// the tool reported (provision names the VM it made).
-					st.Interrupted = true
+					st.Interrupted = !noVM
 					st.ResourceID = createdID(st.Tool, res)
 					st.Detail = "interrupted: " + err.Error()
 					return
@@ -1383,6 +1438,8 @@ func notShown(v any) string {
 // («Риск», conclusion 216, У1, У2).
 func stepMade(st *stack.Step) bool {
 	switch {
+	case st.Interrupted && st.VMRequest != "":
+		return true
 	case st.Status == "waiting":
 		return true
 	case st.Status != "pending" || st.ResourceID == "":
@@ -1704,6 +1761,9 @@ func (s *Registry) planStackDestroy(_ context.Context, args map[string]any) (*Pl
 			} else if st.MayHaveCreated() {
 				if id, _ := s.findStepResource(ctx, st); id != "" {
 					job.Outputs[st.Key] = id
+				} else if st.VMRequest != "" && st.Interrupted {
+					err := clierrors.New(clierrors.CodeAPIError, i18n.T("cannot verify the VM of the interrupted request", "не удалось установить ВМ прерванного запроса"), i18n.T("Check the VM in the project and repeat stack_destroy.", "Проверьте ВМ в проекте и повторите удаление стека."))
+					return stackAccessError(err, s.compactJob(ctx, job)), true
 				}
 			}
 		}

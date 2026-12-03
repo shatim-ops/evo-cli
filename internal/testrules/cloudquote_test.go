@@ -108,7 +108,6 @@ var unquotedCloudFlows = map[string]int{
 	"internal/tools/intent.go|Registry.checkByID":                 1,
 	"internal/tools/intent_targets.go|groupTarget":                1,
 	"internal/tools/intent_targets.go|vmTarget":                   1,
-	"internal/tools/provision_adopt.go|creatingVM":                1,
 	"internal/tools/tools.go|Registry.planDestroyTargeted":        2,
 	"internal/tools/tools.go|Registry.provisionVM":                9,
 	"internal/tools/tools.go|destroyDeleting":                     1,

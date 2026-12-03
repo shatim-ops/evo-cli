@@ -123,6 +123,20 @@ func provisionCreateRejected(err error) bool {
 	return provision.CreateRejected(err)
 }
 
+// An unanswered request retains its receipt and intent even when the VM is
+// not yet visible. Only the local diagnostic is safe to show alongside it.
+func unknownVMCreateError(err error) error {
+	reason, _, _ := errReason(err, nil)
+	if !intent.OutcomeUnknown(reason, 0) {
+		reason = clierrors.CodeAPIError
+	}
+	hint := i18n.T("Check the VM list before retrying.", "Проверьте список ВМ перед повторным вызовом.")
+	if status := provision.HTTPStatus(err); status != 0 {
+		hint += fmt.Sprintf(" (HTTP %d)", status)
+	}
+	return clierrors.New(reason, i18n.T("the VM creation outcome is unknown", "результат создания ВМ неизвестен"), hint)
+}
+
 // A rejected or malformed create can include the entire request in its
 // response. Keep only the class and HTTP status when the metadata is secret.
 func vmCreateError(err error, secret bool) error {
@@ -133,7 +147,7 @@ func vmCreateError(err error, secret bool) error {
 	msg := i18n.T("the VM creation request failed", "не удалось выполнить запрос на создание ВМ")
 	if st := apiStatus(err); st != 0 {
 		status := &provision.StatusError{Status: st}
-		return clierrors.Wrap(reason, fmt.Sprintf("%s (HTTP %d)", msg, st), uncodedHint(status, reason), status)
+		return clierrors.Wrap(reason, fmt.Sprintf("%s (HTTP %d)", msg, st), uncodedHint(status, clierrors.CodeAPIError), status)
 	}
 	return clierrors.New(reason, msg, "")
 }

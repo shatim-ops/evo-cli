@@ -97,7 +97,7 @@ func TestSecretValues_NotEchoedInTheCloudsError(t *testing.T) {
 		secret           bool
 	}{
 		{"the env of an app", "ca_deploy", "/v2/containers", map[string]any{"name": "app", "image": "nginx:1.27", "env": map[string]any{"DB_PASSWORD": secretMarker}}, true},
-		{"a value the caller gave", "provision", "/api/v1.1/vms", map[string]any{"name": "app", "image_metadata": map[string]any{"public_key": secretMarker}}, true},
+		{"a value the caller gave", "provision", "/api/v1.1/vms", map[string]any{"name": "app", "image_metadata": map[string]any{"public_key": vmCreateOwnerKey + " " + secretMarker}}, true},
 		{"evo's key and login only", "provision", "/api/v1.1/vms", map[string]any{"name": "app"}, false},
 		{"the name of an env variable", "ca_deploy", "/v2/containers", map[string]any{"name": "app", "image": "nginx:1.27", "env": map[string]any{secretMarker: ""}}, true},
 		{"the default of a field of an image", "image_create", "/api/v1/images", map[string]any{"name": "img-web", "disk_id": parityVM,

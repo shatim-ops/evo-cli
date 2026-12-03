@@ -31,7 +31,7 @@
       "spec": "compute/openapi-v3.yaml",
       "requests": [
         {"method": "POST", "path": "/api/v1.1/vms", "code": "internal/provision/adapter.go:102", "creates": ["deploy", "deploy_apply", "provision"], "impact": {"flavor_name": "цена", "disks": "цена", "image_name": "работа", "availability_zone_id": "работа", "interfaces": "безопасность", "image_metadata": "безопасность", "cloud_init": "работа; не шлёт: evo настраивает ВМ по SSH после создания (Docker, compose), а cloud-init образа оставляет как есть", "placement_group_id": "работа; пропуск: release plan 1.6, «полнота ресурса» (#496): решение «разработки»"},
-         "body": ["project_id", "name", "flavor_name", "image_name", "availability_zone_id", "disks[].name", "disks[].size", "disks[].disk_type_name", "image_metadata", "interfaces[].type", "interfaces[].subnet_id", "interfaces[].security_groups", "interfaces[].attach_external_ip_id", "interfaces[].interface_security_enabled"],
+         "body": ["project_id", "name", "description", "flavor_name", "image_name", "availability_zone_id", "disks[].name", "disks[].size", "disks[].disk_type_name", "image_metadata", "interfaces[].type", "interfaces[].subnet_id", "interfaces[].security_groups", "interfaces[].attach_external_ip_id", "interfaces[].interface_security_enabled"],
          "reads": ["id", "name", "state", "created_time", "availability_zone.id", "flavor.id", "image.id", "interfaces[].type", "interfaces[].ip_address", "interfaces[].floating_ip.ip_address", "availability_zone_id", "flavor_id", "image_id", "public_ip", "floating_ip"],
          "enums": {"state": ["running", "creating", "error", "stopped"]},
          "statuses": [401, 403, 404, 422, 429],
@@ -47,7 +47,7 @@
         {"method": "POST", "path": "/api/v1/vms/{vm_id}/set-power", "code": "internal/provision/adapter.go:521", "body": ["state"], "statuses": [422]},
         {"method": "PUT", "path": "/api/v1/vms/{vm_id}", "code": "internal/provision/adapter.go:539", "body": ["flavor_id"], "statuses": [422]},
         {"method": "GET", "path": "/api/v1/vms", "code": "internal/provision/discovery.go:176", "query": ["project_id", "limit=100", "offset=100", "availability_zone_ids", "statuses"], "paginates": true,
-         "reads": ["items[].id", "items[].name", "items[].state", "items[].created_time", "items[].availability_zone.id", "items[].availability_zone.name", "items[].flavor.id", "items[].flavor.name", "items[].image.id", "items[].interfaces[].type", "items[].interfaces[].ip_address", "items[].interfaces[].floating_ip.ip_address", "total"],
+         "reads": ["items[].id", "items[].name", "items[].description", "items[].state", "items[].created_time", "items[].availability_zone.id", "items[].availability_zone.name", "items[].flavor.id", "items[].flavor.name", "items[].image.id", "items[].interfaces[].type", "items[].interfaces[].ip_address", "items[].interfaces[].floating_ip.ip_address", "total"],
          "enums": {"items[].state": ["running", "stopped", "error", "error_creating", "error_deleting", "creating", "starting", "stopping", "rebooting", "deleting", "updating"]},
          "accepted": {"read-unknown:items[].image.id": "общий декодер VM (VM.UnmarshalJSON) читает image.id; в элементе списка спецификация образа не даёт — у ВМ из списка image_id пуст"}},
         {"method": "GET", "path": "/api/v1/flavors", "code": "internal/provision/adapter.go:168", "query": ["limit=100", "offset=100"], "paginates": true,

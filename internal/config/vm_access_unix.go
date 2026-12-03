@@ -68,6 +68,10 @@ func openAccessDir(root string, create bool) (int, error) {
 			unix.Close(fd)
 			return -1, err
 		}
+		if err := checkVMAccessACL(fd); err != nil {
+			unix.Close(fd)
+			return -1, err
+		}
 		ours := st.Uid == uint32(os.Geteuid())
 		if i >= len(parts)-2 {
 			if !ours || st.Mode&07777 != 0700 {
@@ -116,6 +120,9 @@ func createVMAccess(root, id, password string) (*VMAccess, error) {
 		if err == nil && st.Mode&07777 != 0600 {
 			err = os.ErrPermission
 		}
+	}
+	if err == nil {
+		err = checkVMAccessACL(fd)
 	}
 	if err != nil {
 		unix.Close(fd)

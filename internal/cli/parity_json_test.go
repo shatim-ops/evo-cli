@@ -319,10 +319,11 @@ func runJSONCase(t *testing.T, c jsonCase, w parityWorld, fake *jsonFake) jsonRu
 		}
 		return args, done
 	}
+	markers := provisionMarkers{}
 	reset, takeWrites := fake.reset, func() []string {
 		ws := fake.takeWrites()
 		for i := range ws {
-			ws[i] = sameVolatile(sameFIPReceipt(ws[i]))
+			ws[i] = sameVolatile(markers.comparableWrite(t, c.tool.Name, ws[i]))
 		}
 		sort.Strings(ws)
 		return ws

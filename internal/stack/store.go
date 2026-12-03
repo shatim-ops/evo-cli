@@ -186,7 +186,9 @@ type Step struct {
 	Status     string `json:"status"` // pending|running|waiting|done|error
 	OpID       string `json:"op_id,omitempty"`
 	ResourceID string `json:"resource_id,omitempty"`
-	Attempts   int    `json:"attempts,omitempty"` // create retries used (transient-error tolerance)
+	// VMRequest identifies the VM create whose reply may have been lost.
+	VMRequest string `json:"vm_request,omitempty"`
+	Attempts  int    `json:"attempts,omitempty"` // create retries used (transient-error tolerance)
 	// Missing counts the cranks that did not find the step's resource by
 	// its id while the step waits, since MissingSince, the first of them; a
 	// read that finds it resets both. A read right after a create may lag,

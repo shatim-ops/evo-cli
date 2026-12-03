@@ -105,6 +105,38 @@ func sameFIPReceipt(write string) string {
 	return fipCreateWrite + target + " " + strings.Replace(body, field, `"description":"<FIP create receipt>"`, 1)
 }
 
+const vmCreateWrite = "POST compute.api.cloud.ru/api/v1.1/vms?"
+
+var vmCreateMarker = regexp.MustCompile(`^evo-vm-[A-Z2-7]{26}$`)
+
+// Each independent provision request must send its own valid marker.
+// Compare all other bytes of the URL and body, including nested metadata.
+type provisionMarkers map[string]bool
+
+func (seen provisionMarkers) comparableWrite(t *testing.T, tool, write string) string {
+	t.Helper()
+	if tool != "provision" || !strings.HasPrefix(write, vmCreateWrite) {
+		return sameFIPReceipt(write)
+	}
+	query, body, _ := strings.Cut(strings.TrimPrefix(write, vmCreateWrite), " ")
+	var requests []struct {
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal([]byte(body), &requests); err != nil || len(requests) != 1 || !vmCreateMarker.MatchString(requests[0].Description) {
+		t.Fatal("VM create must send one spec with a valid creation marker")
+	}
+	marker := requests[0].Description
+	if seen[marker] {
+		t.Fatal("independent VM creates reused a creation marker")
+	}
+	seen[marker] = true
+	field := `"description":"` + marker + `"`
+	if strings.Count(body, field) != 1 {
+		t.Fatal("ambiguous VM creation marker in the request")
+	}
+	return vmCreateWrite + query + " " + strings.Replace(body, field, `"description":"<VM create marker>"`, 1)
+}
+
 func TestSameFIPReceipt_OnlyGeneratedDescription(t *testing.T) {
 	const first = "evo-fip-ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	const second = "evo-fip-BCDEFGHIJKLMNOPQRSTUVWXYZA"

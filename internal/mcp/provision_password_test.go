@@ -118,7 +118,7 @@ func provisionServer(t *testing.T, cloud provision.CloudAPI) *Server {
 	return s
 }
 
-const provisionOwnerKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
+const provisionOwnerKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAqpH6CquGwydHHTrIDK/mcZXCUnNqEnugLa3ugpoznp"
 
 // H17 requires a usable login for the owner over HTTP, independently of H7.
 func TestSec_ProvisionPasswordMaskedOverHTTP(t *testing.T) {

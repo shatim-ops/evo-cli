@@ -6,12 +6,94 @@ package tools
 
 import (
 	"context"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/stack"
 )
+
+type concurrentStackVM struct {
+	vmAccessCloud
+	visible bool
+	echoID  bool
+}
+
+func (c *concurrentStackVM) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	if c.creates == 0 {
+		return nil, nil
+	}
+	list := []*provision.VM{{ID: faultID(0x66), Name: "web", Status: "active", CreatedAt: time.Now(), CreationDescription: "another request"}}
+	if c.visible {
+		id := c.vmID()
+		if c.echoID {
+			id = c.createReq.ImageMetadata["linux_password"]
+		}
+		list = append(list, &provision.VM{ID: id, Name: c.createReq.Name, Status: "active", CreatedAt: time.Now(), CreationDescription: c.createReq.Description})
+	}
+	return list, nil
+}
+
+func TestStackVMAccessAfterLostReply(t *testing.T) {
+	for _, mode := range []string{"file", "ssh"} {
+		t.Run(mode, func(t *testing.T) {
+			checkLostStackVM(t, mode == "file")
+		})
+	}
+}
+
+func checkLostStackVM(t *testing.T, wantFile bool) {
+	if wantFile && runtime.GOOS == "windows" {
+		t.Skip("local password files require Unix permissions")
+	}
+	stackHome(t)
+	privateVMConfig(t)
+	fields := keyImageFields
+	if wantFile {
+		fields = keyImageFields[2:3]
+	}
+	cloud := &concurrentStackVM{vmAccessCloud: vmAccessCloud{progressCloud: progressCloud{fields: fields, id: faultID(0x65)}, postStatus: 504}}
+	r, _ := fastRegistry(t, cloud, provisionCfg)
+	job := planJob(t, `{"name":"stack","vm":{"name":"web"}}`)
+	ctx := context.Background()
+	args := map[string]any{"job_id": job.ID, "confirmed": true}
+	cloud.afterCreate = func() {
+		saved, err := stack.LoadJob(job.ID)
+		if err != nil || !saved.Running() || !saved.Steps[0].Interrupted || saved.Steps[0].VMRequest != cloud.createReq.Description || saved.Steps[0].VMRequest == "" || (saved.VMAccess["vm"].ID != "") != wantFile {
+			t.Fatal("VM request and access receipt were not saved before POST")
+		}
+	}
+	text, _ := r.handlers["stack_apply"](ctx, args)
+	files, _ := decode(t, text)["access_files"].(map[string]any)
+	path, _ := files["vm"].(string)
+	if (config.VMAccessID(path) != "") != wantFile || cloud.creates != 1 {
+		result := decode(t, text)
+		t.Fatalf("lost response: VM requests=%d, file=%t, status=%v, error=%v", cloud.creates, path != "", result["status"], result["error"])
+	}
+	got, err := r.crankJob(ctx, job.ID)
+	if err != nil || !got.Running() || got.Steps[0].ResourceID != "" || cloud.creates != 1 {
+		t.Fatal("an unrelated VM was adopted or another create was sent")
+	}
+	text, failed := r.handlers["stack_destroy"](ctx, args)
+	if !failed || !strings.Contains(text, path) {
+		t.Fatal("destroy claimed an unknown VM had been removed")
+	}
+	cloud.visible = true
+	cloud.echoID = true
+	got, err = r.crankJob(ctx, job.ID)
+	if err != nil || !got.Running() || got.Steps[0].ResourceID != "" || got.Outputs["vm"] != "" {
+		t.Fatal("invalid VM id in a list response was retained as the step's output")
+	}
+	cloud.echoID = false
+	got, err = r.crankJob(ctx, job.ID)
+	if err != nil || !got.Done() || got.Outputs["vm"] != cloud.vmID() || cloud.creates != 1 || got.VMAccess["vm"].ID != config.VMAccessID(path) {
+		t.Fatal("the matching VM was not recovered with its original receipt")
+	}
+}
 
 func TestStackVMAccessSurvivesStepAndReload(t *testing.T) {
 	const path = "vm-access/0123456789abcdef0123456789abcdef.txt"
