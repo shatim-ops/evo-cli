@@ -168,12 +168,28 @@ func splitAPIErrorPrefix(msg string) (string, bool) {
 	return strings.Join(own, ": "), hasCloud
 }
 
+// isAllowedProductSegment reports whether seg consists solely of registered
+// product names (e.g. "Container Apps", "Managed Kubernetes") and punctuation,
+// with no untranslated English prose of its own.
+func isAllowedProductSegment(seg string) bool {
+	stripped := apiProductName.ReplaceAllString(seg, "")
+	for _, r := range stripped {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return strings.TrimSpace(seg) != ""
+}
+
 // apiLanguageIssue checks the words surrounding a service response. Dropping
 // the whole message at an HTTP marker must not turn a missing Russian frame
 // into a successful check.
 func apiLanguageIssue(lang, prefix string) string {
 	if lang == i18n.RU {
-		if prefix == "" {
+		if !hasCyrillic(prefix) {
+			if seg := latinSegment(prefix); seg != "" {
+				return seg
+			}
 			return "missing Russian context"
 		}
 		return latinSegment(prefix)
@@ -187,17 +203,24 @@ func apiLanguageIssue(lang, prefix string) string {
 // latinSegment finds a wholly untranslated segment («create zone») or an
 // English phrase left inside the Russian text that introduces a service quote.
 func latinSegment(prefix string) string {
-	if prefix == "" {
+	if strings.TrimSpace(prefix) == "" {
 		return ""
 	}
+	frameHasCyrillic := hasCyrillic(prefix)
 	for _, seg := range strings.Split(prefix, ": ") {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
 		if !hasCyrillic(seg) {
+			if frameHasCyrillic && isAllowedProductSegment(seg) {
+				continue
+			}
 			return seg
 		}
 		if phrase := englishPhrase(seg); phrase != "" {
 			return phrase
 		}
-
 	}
 	return ""
 }
@@ -296,8 +319,18 @@ func TestQA11_APIErrorFrame(t *testing.T) {
 		{"not-found-product-prefix-ru", clerrors.CodeNotFound, i18n.RU, "Container Apps: HTTP 500: Request failed", "Container Apps"},
 		{"usage-product-prefix-ru", clerrors.CodeUsage, i18n.RU, "Container Apps: HTTP 500: Request failed", "Container Apps"},
 		{"compose-invalid-product-prefix-ru", clerrors.CodeComposeInvalid, i18n.RU, "Container Apps: HTTP 500: Request failed", "Container Apps"},
+		{"not-found-product-and-en-ru", clerrors.CodeNotFound, i18n.RU, "Container Apps: Failed to open app: HTTP 500: Request failed", "Container Apps"},
+		{"not-found-product-with-ru-frame", clerrors.CodeNotFound, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", ""},
+		{"usage-product-with-ru-frame", clerrors.CodeUsage, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", ""},
+		{"compose-invalid-product-with-ru-frame", clerrors.CodeComposeInvalid, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", ""},
+		{"api-error-product-with-ru-frame", clerrors.CodeAPIError, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", ""},
 		{"not-found-product-only-ru", clerrors.CodeNotFound, i18n.RU, "Container Apps", "missing Russian context"},
 		{"not-found-ru-product-prefix-ru", clerrors.CodeNotFound, i18n.RU, "Каталог Container Apps: HTTP 500: Request failed", ""},
+		{"not-found-empty-seg-after-ru", clerrors.CodeNotFound, i18n.RU, "Ошибка: : Request failed: HTTP 500: provider response", "Request failed"},
+		{"not-found-leading-empty-seg", clerrors.CodeNotFound, i18n.RU, ": Request failed: HTTP 500: provider response", "Request failed"},
+		{"not-found-only-empty-segs", clerrors.CodeNotFound, i18n.RU, ": : HTTP 500: provider response", "missing Russian context"},
+		{"not-found-bare-reason-code", clerrors.CodeNotFound, i18n.RU, clerrors.CodeNotFound, "missing Russian context"},
+		{"usage-bare-reason-code", clerrors.CodeUsage, i18n.RU, clerrors.CodeUsage, "missing Russian context"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := answerLanguageIssue(tc.lang, tc.reason, "error", tc.msg, nil); got != tc.want {
@@ -588,6 +621,7 @@ func answerLanguageFields(m map[string]any) map[string]string {
 }
 
 func answerLanguageIssue(lang, reason, field, text string, args map[string]any) string {
+	orig := strings.TrimSpace(text)
 	hasCloud := false
 	if field == "error" {
 		text, hasCloud = splitAPIErrorPrefix(text)
@@ -620,7 +654,7 @@ func answerLanguageIssue(lang, reason, field, text string, args map[string]any) 
 		}
 		return ""
 	}
-	if field == "error" && text != "" && !hasCyrillic(text) {
+	if field == "error" && orig != "" && !hasCyrillic(text) {
 		return "missing Russian context"
 	}
 	return englishPhrase(text)

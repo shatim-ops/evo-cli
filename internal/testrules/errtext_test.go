@@ -28,7 +28,7 @@ var (
 	errorTextTerm     = regexp.MustCompile(`--?[A-Za-z][A-Za-z0-9_-]*|\b(API|HTTP|HTTPS|ID|UUID|DNS|VM|CPU|SSH|TCP|TLS|JSON|YAML|EOF|IP|IPv4|IPv6|VPC|URL|URI|CIDR|IAM|S3|RAM|GB|MB|KB|SSL|CA|MCP|CLI|SQL|CRUD)\b`)
 	proseWord         = regexp.MustCompile(`[A-Za-z]{2,}`)
 	errTextProduct    = regexp.MustCompile(`\b(?:Managed Kubernetes|Container Apps?|Object Storage|Certificate Manager|Let's Encrypt|Evolution DNS|Virtual Machine|Security Group|Floating IP|Service Account|Cloud\.ru|OpenCode|GitHub|PostgreSQL|Kafka|Redis|Docker|Compose|Kubernetes|Ubuntu|Linux|macOS|Windows)\b|"Temporary failure in name resolution"`)
-	errTextCommandURL = regexp.MustCompile(`https?://\S+|'%s(?:\s+[a-z0-9_./:@<>|-]+)+'|\b(?:evo|kubectl|helm|docker|compose|openssl|ssh|curl|git)(?:\s+[a-z0-9_./:@<>|-]+)+\b`)
+	errTextCommandURL = regexp.MustCompile(`https?://\S+|'%s(?:\s+(?:configure|list|login|doctor|deploy|destroy|status|vm|vpc|disk|image|s3|pg|redis|kafka|k8s|ca|dns|nlb|sg|snat|secret|cert|backup|billing|finops|audit|monitoring|marketplace|stack|project|org|iam|tools|agent|mcp|cleanup|whoami|verify|logs|version|completion|help))+'|\b(?:openssl rand -hex 32|docker compose up|docker login|compose up|helm install|kubectl get pods -A)\b|\bevo(?:\s+(?:init|diag|on|off|list-zones|deploy|destroy|vm|vpc|disk|image|s3|pg|redis|kafka|k8s|ca|dns|nlb|sg|snat|secret|cert|backup|billing|finops|audit|monitoring|marketplace|stack|project|org|iam|tools|agent|mcp|cleanup|configure|login|logout|whoami|doctor|status|history|verify|logs|version|completion|help|list|get|create|delete|update|start|stop|reboot|resize|attach|detach|apply|plan|use|setup|skill|describe|keys|receipts|resolve|subnets|fips|open-ports|close-ports|user-create|operation|--?[a-z0-9_-]+|<[^>]+>))+\b`)
 	errContraction    = strings.NewReplacer("'", "", "’", "")
 )
 
@@ -40,13 +40,23 @@ var englishWraps = map[string]string{
 	"internal/mcp": "stays: the MCP server speaks English (internal/cli/mcp.go sets i18n.EN; D6)",
 }
 
-// englishOnlyErrorFuncs lists documented functions outside internal/mcp whose
-// error text never reaches the Russian CLI surface (D6). Every entry must stay
-// active (a stale entry fails the test); cloud status formats ("... API %d")
-// remain forbidden everywhere outside internal/errors.
-var englishOnlyErrorFuncs = map[string]string{
-	"internal/cli/mcp.go\tcheckAllowedProject": "MCP server runs with i18n.EN (internal/cli/mcp.go:runMCP; D6)",
-	"internal/login/idtoken.go\tConfig.jwk":    "internal helper whose error text is discarded by verifyIDToken in favor of localized eIDToken (D6)",
+// englishOnlyErrorTexts lists the exact documented error texts outside
+// internal/mcp that never reach the Russian CLI surface (D6):
+//   - internal/cli/mcp.go:checkAllowedProject runs only under runMCP after
+//     i18n.SetLang(i18n.EN);
+//   - internal/login/idtoken.go:Config.jwk is an unexported helper whose error
+//     text is discarded by verifyIDToken in favor of localized eIDToken.
+//
+// Any new English text in either function, any extra occurrence, any stale
+// entry, or any cloud status format ("... API %d") fails the test.
+var englishOnlyErrorTexts = map[string]int{
+	"internal/cli/mcp.go\tcheckAllowedProject\thint\tThe server has no project of its own: pass project_id (one of %s) where the tool takes one.": 1,
+	"internal/cli/mcp.go\tcheckAllowedProject\thint\tThe server runs with --allow-project %s; ask its operator to add the project.":               1,
+	"internal/cli/mcp.go\tcheckAllowedProject\tmessage\t(not set)":                                                                                1,
+	"internal/cli/mcp.go\tcheckAllowedProject\tmessage\tproject %s is not allowed on this server":                                                 1,
+	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwk":                                                                                         1,
+	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwks":                                                                                        1,
+	"internal/login/idtoken.go\tConfig.jwk\tmessage\tno key ":                                                                                     1,
 }
 
 func cloudStatusFormat(s string) bool {
@@ -62,7 +72,7 @@ func TestErrorWrapsSpeakCLILanguage(t *testing.T) {
 	root := filepath.Join("..", "..")
 	counts := make(map[string]int)
 	englishWrapLeft := make(map[string]int)
-	englishFuncUsed := make(map[string]bool)
+	englishOnlyCounts := make(map[string]int)
 
 	for _, dir := range []string{"cmd", "internal"} {
 		byDir := map[string][]string{}
@@ -115,16 +125,17 @@ func TestErrorWrapsSpeakCLILanguage(t *testing.T) {
 				imports := errorTextImports(f)
 				for _, decl := range f.Decls {
 					owner := declOwner(decl)
-					funcKey := rel + "\t" + owner
 					if englishWraps[relDir] != "" {
 						englishWrapLeft[relDir] += countEnglishWraps(imports, decl)
 					}
 					checkErrorText(imports, pkgScope, decl, relDir, rel, owner, func(kind, msg string, pos token.Pos) {
-						if kind != "cloud status" && englishOnlyErrorFuncs[funcKey] != "" {
-							englishFuncUsed[funcKey] = true
-							return
-						}
 						key := strings.Join([]string{rel, owner, kind, msg}, "\t")
+						if kind != "cloud status" && englishOnlyErrorTexts[key] > 0 {
+							englishOnlyCounts[key]++
+							if englishOnlyCounts[key] <= englishOnlyErrorTexts[key] {
+								return
+							}
+						}
 						counts[key]++
 						if counts[key] > inheritedErrorText[key] {
 							t.Errorf("%s:%d: D6: localize error text or move cloud status format into internal/errors: %q",
@@ -159,14 +170,15 @@ func TestErrorWrapsSpeakCLILanguage(t *testing.T) {
 		}
 	}
 
-	exemptFuncs := make([]string, 0, len(englishOnlyErrorFuncs))
-	for fn := range englishOnlyErrorFuncs {
-		exemptFuncs = append(exemptFuncs, fn)
+	exemptTexts := make([]string, 0, len(englishOnlyErrorTexts))
+	for k := range englishOnlyErrorTexts {
+		exemptTexts = append(exemptTexts, k)
 	}
-	sort.Strings(exemptFuncs)
-	for _, fn := range exemptFuncs {
-		if !englishFuncUsed[fn] {
-			t.Errorf("D6: englishOnlyErrorFuncs names %q, which has no English error text left: remove the line", fn)
+	sort.Strings(exemptTexts)
+	for _, k := range exemptTexts {
+		n := englishOnlyErrorTexts[k]
+		if n <= 0 || englishOnlyCounts[k] < n {
+			t.Errorf("D6: remove fixed occurrence from englishOnlyErrorTexts: %q (found %d, allowed %d)", k, englishOnlyCounts[k], n)
 		}
 	}
 }
@@ -282,6 +294,16 @@ func collectPkgExprs(files []*ast.File) *pkgExprs {
 		builderWrites: map[string][]scopedExpr{},
 	}
 	for _, f := range files {
+		imports := errorTextImports(f)
+		// Preserve each file's import aliases (e.g. import label "fmt") so
+		// cross-file package-var initializers resolve calls with their defining
+		// file's imports rather than the caller file's imports.
+		fileScope := &exprScope{
+			imports: imports,
+			pkg:     p,
+			root:    newLexicalScope(nil),
+			scopeOf: map[ast.Node]*lexicalScope{},
+		}
 		for _, decl := range f.Decls {
 			gd, ok := decl.(*ast.GenDecl)
 			if !ok || (gd.Tok != token.CONST && gd.Tok != token.VAR) {
@@ -298,7 +320,7 @@ func collectPkgExprs(files []*ast.File) *pkgExprs {
 					}
 					p.decls[n.Name] = true
 					if len(vs.Values) == len(vs.Names) {
-						p.exprs[n.Name] = append(p.exprs[n.Name], scopedExpr{expr: vs.Values[i]})
+						p.exprs[n.Name] = append(p.exprs[n.Name], scopedExpr{expr: vs.Values[i], scope: fileScope})
 					}
 				}
 			}
@@ -864,17 +886,15 @@ func hasMixedEnglishPhrase(msg string) bool {
 
 func hasEnglishProse(msg string, formattedArg, inI18n bool) bool {
 	if cyrillic.MatchString(msg) {
-		if hasMixedEnglishPhrase(msg) {
-			return true
-		}
 		if !inI18n {
-			prose := errTextCommandURL.ReplaceAllString(msg, " ")
-			prose = errTextProduct.ReplaceAllString(prose, " ")
-			prose = wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(prose, " "), " ")
+			// A bare literal outside i18n.T/Tf never gets a pass for commands
+			// or product names: any English prose word fails, matching the
+			// historical wrap rule strictly.
+			prose := wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(msg, " "), " ")
 			cleaned := errorTextTerm.ReplaceAllString(prose, " ")
 			return len(proseWord.FindAllString(cleaned, -1)) >= 1
 		}
-		return false
+		return hasMixedEnglishPhrase(msg)
 	}
 	prose := wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(msg, " "), " ")
 	cleaned := errorTextTerm.ReplaceAllString(prose, " ")
@@ -891,18 +911,30 @@ func hasEnglishProse(msg string, formattedArg, inI18n bool) bool {
 func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir, rel, owner string, report func(string, string, token.Pos)) {
 	scope := newExprScope(imports, pkg, decl, false)
 
-	read := func(kind string, expr ast.Expr) {
-		// The MCP server always runs in English (D6).
-		if dir == "internal/mcp" {
+	// Historical %w wraps in englishWraps (e.g. internal/mcp) are exempted ONLY
+	// while the package remains listed in englishWraps; removing the entry
+	// immediately enforces D6 on %w wraps in that package too. Non-%w messages
+	// in internal/mcp stay English because the MCP server runs with i18n.EN.
+	emitChecked := func(kind, msg string, pos token.Pos, formattedArg, fromI18n, isErrorfFormat bool) {
+		if dir != "internal/errors" && cloudStatusFormat(msg) {
 			return
 		}
-		scope.extractLiterals(expr, false, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
-			if dir != "internal/errors" && cloudStatusFormat(msg) {
+		isWrap := isErrorfFormat && strings.Contains(msg, "%w")
+		if isWrap {
+			if englishWraps[dir] != "" {
 				return
 			}
-			if hasEnglishProse(msg, formattedArg, fromI18n) {
-				report(kind, msg, pos)
-			}
+		} else if dir == "internal/mcp" {
+			return
+		}
+		if hasEnglishProse(msg, formattedArg, fromI18n) {
+			report(kind, msg, pos)
+		}
+	}
+
+	read := func(kind string, expr ast.Expr) {
+		scope.extractLiterals(expr, false, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
+			emitChecked(kind, msg, pos, formattedArg, fromI18n, false)
 		})
 	}
 
@@ -910,19 +942,13 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 		if len(args) == 0 {
 			return
 		}
-		read(kind, args[0])
-		if dir == "internal/mcp" {
-			return
-		}
+		scope.extractLiterals(args[0], false, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
+			emitChecked(kind, msg, pos, formattedArg, fromI18n, true)
+		})
 		argMode := scope.formatHasText(args[0])
 		for _, a := range args[1:] {
 			scope.extractLiterals(a, argMode, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
-				if dir != "internal/errors" && cloudStatusFormat(msg) {
-					return
-				}
-				if hasEnglishProse(msg, formattedArg, fromI18n) {
-					report(kind, msg, pos)
-				}
+				emitChecked(kind, msg, pos, formattedArg, fromI18n, false)
 			})
 		}
 	}
@@ -1118,6 +1144,10 @@ import (
 		{"literal-fmt-errorf-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("request failed: %w", e) }`, true},
 		{"mixed-cyrillic-english-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("Ошибка: Request failed: %w", e) }`, true},
 		{"mixed-cyrillic-english-in-i18n", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("Error: %w", "Ошибка: Request failed: %w"), e) }`, true},
+		{"mixed-git-prose-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("Ошибка: git is not installed: %w", e) }`, true},
+		{"mixed-docker-prose-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("Ошибка: docker daemon is unavailable: %w", e) }`, true},
+		{"mixed-git-prose-in-i18n", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("git missing: %w", "Ошибка: git is not installed: %w"), e) }`, true},
+		{"mixed-docker-prose-in-i18n", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("docker unavailable: %w", "Ошибка: docker daemon is unavailable: %w"), e) }`, true},
 		{"copied-en-in-i18n", "internal/tools", `func f() error { return errors.New(i18n.T("request failed", "request failed")) }`, true},
 		{"local-var-error", "internal/tools", `func f() error { msg := "request failed"; return errors.New(msg) }`, true},
 		{"local-var-later-shadow-does-not-hide-outer", "internal/tools", `func f() error {
@@ -1228,5 +1258,67 @@ import (
 	}
 	if got := count(t, header+`func f(err error) error { return fmt.Errorf(i18n.T("write response: %w", "запись ответа: %w"), err) }`); got != 0 {
 		t.Errorf("D6: expected 0 English wraps after localization, got %d", got)
+	}
+}
+
+func TestErrorTextRule_CrossFileImportAlias(t *testing.T) {
+	fset := token.NewFileSet()
+	fa, err := parser.ParseFile(fset, "a.go", `package p
+import label "fmt"
+var initial = label.Sprint("Request failed")
+`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb, err := parser.ParseFile(fset, "b.go", `package p
+import "errors"
+func f() error { return errors.New(initial) }
+`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := collectPkgExprs([]*ast.File{fa, fb})
+	imports := errorTextImports(fb)
+	var hits []string
+	for _, decl := range fb.Decls {
+		owner := declOwner(decl)
+		checkErrorText(imports, pkg, decl, "internal/tools", "internal/tools/b.go", owner, func(kind, msg string, _ token.Pos) {
+			hits = append(hits, kind+"\t"+msg)
+		})
+	}
+	if len(hits) == 0 {
+		t.Fatal("D6: expected cross-file aliased fmt.Sprint initializer to be caught, got 0 hits")
+	}
+}
+
+func TestErrorTextRule_EnglishWrapsGating(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "server.go", `package mcp
+import "fmt"
+func f(err error) error { return fmt.Errorf("write response: %w", err) }
+`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imports := errorTextImports(f)
+	pkg := collectPkgExprs([]*ast.File{f})
+
+	saved, had := englishWraps["internal/mcp"]
+	delete(englishWraps, "internal/mcp")
+	t.Cleanup(func() {
+		if had {
+			englishWraps["internal/mcp"] = saved
+		}
+	})
+
+	var hits []string
+	for _, decl := range f.Decls {
+		owner := declOwner(decl)
+		checkErrorText(imports, pkg, decl, "internal/mcp", "internal/mcp/server.go", owner, func(kind, msg string, _ token.Pos) {
+			hits = append(hits, kind+"\t"+msg)
+		})
+	}
+	if len(hits) == 0 {
+		t.Fatal("D6: expected %w wrap in internal/mcp to fail once removed from englishWraps, got 0 hits")
 	}
 }
