@@ -454,6 +454,34 @@ func validateDocLinks(root string, docs []string) (int, []string) {
 	var errs []string
 	foundMigrationLink := false
 	readmeChangelogLinks := 0
+	checkTarget := func(rel string, lnk docLink, countChangelog bool) {
+		target, frag := resolveDocLink(rel, lnk.raw)
+		full := filepath.Join(root, target)
+		st, err := os.Stat(full)
+		if err != nil || st.IsDir() {
+			errs = append(errs, fmt.Sprintf("%s:%d: %s does not resolve (%s)", rel, lnk.line, lnk.raw, target))
+			return
+		}
+		if rel == "README.md" && target == "CHANGELOG.md" {
+			if countChangelog {
+				readmeChangelogLinks++
+			}
+			if frag == "" {
+				errs = append(errs, fmt.Sprintf("%s:%d: link %q to CHANGELOG.md must include a heading anchor", rel, lnk.line, lnk.raw))
+				return
+			}
+		}
+		if frag == "" {
+			return
+		}
+		if !strings.HasSuffix(target, ".md") {
+			errs = append(errs, fmt.Sprintf("%s:%d: anchor on a non-markdown file %s", rel, lnk.line, lnk.raw))
+			return
+		}
+		if !headingAnchors(target)[frag] {
+			errs = append(errs, fmt.Sprintf("%s:%d: no heading #%s in %s", rel, lnk.line, frag, target))
+		}
+	}
 	for _, rel := range docs {
 		b, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {
@@ -465,41 +493,21 @@ func validateDocLinks(root string, docs []string) (int, []string) {
 			if skipDocLink(lnk.raw) {
 				continue
 			}
-			if !lnk.refDef {
-				n++
-			}
+			n++
 			target, frag := resolveDocLink(rel, lnk.raw)
-			if !lnk.refDef && rel == "README.md" && lnk.label == "Миграция в CHANGELOG" {
+			if rel == "README.md" && lnk.label == "Миграция в CHANGELOG" {
 				foundMigrationLink = true
 				if target != "CHANGELOG.md" || frag != "миграция" {
 					errs = append(errs, fmt.Sprintf("%s:%d: the 1.9.1 migration link must point to CHANGELOG.md#миграция, got %q", rel, lnk.line, lnk.raw))
 				}
 			}
-			full := filepath.Join(root, target)
-			st, err := os.Stat(full)
-			if err != nil || st.IsDir() {
-				errs = append(errs, fmt.Sprintf("%s:%d: %s does not resolve (%s)", rel, lnk.line, lnk.raw, target))
+			checkTarget(rel, lnk, true)
+		}
+		for _, def := range markdownRefDefs(text) {
+			if skipDocLink(def.raw) {
 				continue
 			}
-			if rel == "README.md" && target == "CHANGELOG.md" {
-				if !lnk.refDef {
-					readmeChangelogLinks++
-				}
-				if frag == "" {
-					errs = append(errs, fmt.Sprintf("%s:%d: link %q to CHANGELOG.md must include a heading anchor", rel, lnk.line, lnk.raw))
-					continue
-				}
-			}
-			if frag == "" {
-				continue
-			}
-			if !strings.HasSuffix(target, ".md") {
-				errs = append(errs, fmt.Sprintf("%s:%d: anchor on a non-markdown file %s", rel, lnk.line, lnk.raw))
-				continue
-			}
-			if !headingAnchors(target)[frag] {
-				errs = append(errs, fmt.Sprintf("%s:%d: no heading #%s in %s", rel, lnk.line, frag, target))
-			}
+			checkTarget(rel, def, false)
 		}
 	}
 	if !foundMigrationLink {
@@ -635,11 +643,29 @@ func TestDocsExamples_Links_ChangelogAnchors(t *testing.T) {
 	}
 }
 
+// TestDocsExamples_Links_MarkdownLinksIgnoresRefDefs verifies that markdownLinks
+// returns only inline Markdown links so other callers (such as
+// TestParity_ReadmeExceptionCount) do not treat a reference definition as a
+// visible link.
+func TestDocsExamples_Links_MarkdownLinksIgnoresRefDefs(t *testing.T) {
+	const target = "docs/mcp.md#ответ-инструмента-и---json-команды"
+	refOnly := "- Исключений семь.\n[Форматы ответов всех семи команд]: " + target + "\n"
+	if got := markdownLinks(refOnly); len(got) != 0 {
+		t.Fatalf("markdownLinks returned %d links for a reference definition only: %+v", len(got), got)
+	}
+	if got := markdownRefDefs(refOnly); len(got) != 1 || got[0].raw != target {
+		t.Fatalf("markdownRefDefs = %+v, want single definition targeting %q", got, target)
+	}
+	inline := "- Исключений семь ([Форматы ответов всех семи команд](" + target + ")).\n"
+	if got := markdownLinks(inline); len(got) != 1 || got[0].raw != target {
+		t.Fatalf("markdownLinks = %+v, want single inline link targeting %q", got, target)
+	}
+}
+
 type docLink struct {
-	label  string
-	raw    string
-	line   int
-	refDef bool
+	label string
+	raw   string
+	line  int
 }
 
 var (
@@ -647,17 +673,16 @@ var (
 	mdRefDef = regexp.MustCompile(`(?m)^[ ]{0,3}\[([^\]\n]+)\]:[ \t]*(?:\n[ \t]*)?(?:<([^>\n]+)>|([^\s\n]+))`)
 )
 
-func markdownLinks(src string) []docLink {
+func outsideFences(src string, visit func(chunk string, start int)) {
 	src = strings.ReplaceAll(src, "\r\n", "\n")
-	var out []docLink
 	line := 1
 	for {
 		i := strings.Index(src, "```")
 		if i < 0 {
-			out = append(out, linksIn(src, line)...)
+			visit(src, line)
 			break
 		}
-		out = append(out, linksIn(src[:i], line)...)
+		visit(src[:i], line)
 		line += strings.Count(src[:i], "\n")
 		src = src[i+3:]
 		nl := strings.IndexByte(src, '\n')
@@ -673,6 +698,21 @@ func markdownLinks(src string) []docLink {
 		line += strings.Count(src[:end], "\n")
 		src = src[end+3:]
 	}
+}
+
+func markdownLinks(src string) []docLink {
+	var out []docLink
+	outsideFences(src, func(chunk string, start int) {
+		out = append(out, linksIn(chunk, start)...)
+	})
+	return out
+}
+
+func markdownRefDefs(src string) []docLink {
+	var out []docLink
+	outsideFences(src, func(chunk string, start int) {
+		out = append(out, refDefsIn(chunk, start)...)
+	})
 	return out
 }
 
@@ -685,6 +725,11 @@ func linksIn(src string, start int) []docLink {
 			line:  start + strings.Count(src[:m[0]], "\n"),
 		})
 	}
+	return out
+}
+
+func refDefsIn(src string, start int) []docLink {
+	var out []docLink
 	for _, m := range mdRefDef.FindAllStringSubmatchIndex(src, -1) {
 		var raw string
 		if m[4] >= 0 {
@@ -693,10 +738,9 @@ func linksIn(src string, start int) []docLink {
 			raw = src[m[6]:m[7]]
 		}
 		out = append(out, docLink{
-			label:  src[m[2]:m[3]],
-			raw:    strings.TrimSpace(raw),
-			line:   start + strings.Count(src[:m[0]], "\n"),
-			refDef: true,
+			label: src[m[2]:m[3]],
+			raw:   strings.TrimSpace(raw),
+			line:  start + strings.Count(src[:m[0]], "\n"),
 		})
 	}
 	return out
