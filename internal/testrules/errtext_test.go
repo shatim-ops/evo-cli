@@ -159,27 +159,13 @@ func errorTextImports(f *ast.File) map[string]string {
 	return imports
 }
 
-func errorTextCall(c *ast.CallExpr, imports map[string]string) string {
-	sel, ok := c.Fun.(*ast.SelectorExpr)
-	if !ok {
-		return ""
-	}
-	id, ok := sel.X.(*ast.Ident)
-	if !ok || id.Obj != nil {
-		return ""
-	}
-	return imports[id.Name] + "." + sel.Sel.Name
-}
-
 type pkgExprs struct {
 	exprs map[string][]ast.Expr
-	objs  map[*ast.Object][]ast.Expr
 }
 
 func collectPkgExprs(files []*ast.File) *pkgExprs {
 	p := &pkgExprs{
 		exprs: map[string][]ast.Expr{},
-		objs:  map[*ast.Object][]ast.Expr{},
 	}
 	for _, f := range files {
 		for _, decl := range f.Decls {
@@ -194,9 +180,6 @@ func collectPkgExprs(files []*ast.File) *pkgExprs {
 				}
 				for i, n := range vs.Names {
 					p.exprs[n.Name] = append(p.exprs[n.Name], vs.Values[i])
-					if n.Obj != nil {
-						p.objs[n.Obj] = append(p.objs[n.Obj], vs.Values[i])
-					}
 				}
 			}
 		}
@@ -204,67 +187,275 @@ func collectPkgExprs(files []*ast.File) *pkgExprs {
 	return p
 }
 
+type lexicalScope struct {
+	parent        *lexicalScope
+	decl          map[string]bool
+	exprs         map[string][]ast.Expr
+	builderWrites map[string][]ast.Expr
+}
+
+func newLexicalScope(parent *lexicalScope) *lexicalScope {
+	return &lexicalScope{
+		parent:        parent,
+		decl:          map[string]bool{},
+		exprs:         map[string][]ast.Expr{},
+		builderWrites: map[string][]ast.Expr{},
+	}
+}
+
+func (l *lexicalScope) lookup(name string) *lexicalScope {
+	for cur := l; cur != nil; cur = cur.parent {
+		if cur.decl[name] {
+			return cur
+		}
+	}
+	return nil
+}
+
+type scopeKey struct {
+	scope *lexicalScope
+	name  string
+}
+
 type exprScope struct {
-	imports       map[string]string
-	pkg           *pkgExprs
-	localExprs    map[*ast.Object][]ast.Expr
-	builderWrites map[*ast.Object][]ast.Expr
+	imports map[string]string
+	pkg     *pkgExprs
+	root    *lexicalScope
+	scopeOf map[ast.Node]*lexicalScope
+}
+
+func (s *exprScope) scopeFor(n ast.Node) *lexicalScope {
+	if sc := s.scopeOf[n]; sc != nil {
+		return sc
+	}
+	return s.root
+}
+
+func (s *exprScope) callName(c *ast.CallExpr) string {
+	sel, ok := c.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return ""
+	}
+	id, ok := sel.X.(*ast.Ident)
+	if !ok || s.scopeFor(id).lookup(id.Name) != nil {
+		return ""
+	}
+	pkgPath := s.imports[id.Name]
+	if pkgPath == "" {
+		return ""
+	}
+	return pkgPath + "." + sel.Sel.Name
+}
+
+func (s *exprScope) recordFieldList(sc *lexicalScope, fl *ast.FieldList) {
+	if fl == nil {
+		return
+	}
+	for _, f := range fl.List {
+		for _, name := range f.Names {
+			s.scopeOf[name] = sc
+			if name.Name != "_" {
+				sc.decl[name.Name] = true
+			}
+		}
+	}
 }
 
 func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl) *exprScope {
+	root := newLexicalScope(nil)
 	s := &exprScope{
-		imports:       imports,
-		pkg:           pkg,
-		localExprs:    map[*ast.Object][]ast.Expr{},
-		builderWrites: map[*ast.Object][]ast.Expr{},
+		imports: imports,
+		pkg:     pkg,
+		root:    root,
+		scopeOf: map[ast.Node]*lexicalScope{},
 	}
-	ast.Inspect(decl, func(node ast.Node) bool {
+	var calls []*ast.CallExpr
+	var walk func(node ast.Node, cur *lexicalScope)
+	walk = func(node ast.Node, cur *lexicalScope) {
+		if node == nil {
+			return
+		}
+		switch n := node.(type) {
+		case *ast.FuncDecl:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			s.recordFieldList(sc, n.Recv)
+			s.recordFieldList(sc, n.Type.Params)
+			s.recordFieldList(sc, n.Type.Results)
+			if n.Body != nil {
+				walk(n.Body, sc)
+			}
+			return
+		case *ast.FuncLit:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			s.recordFieldList(sc, n.Type.Params)
+			s.recordFieldList(sc, n.Type.Results)
+			if n.Body != nil {
+				walk(n.Body, sc)
+			}
+			return
+		case *ast.BlockStmt:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			for _, st := range n.List {
+				walk(st, sc)
+			}
+			return
+		case *ast.IfStmt:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			walk(n.Init, sc)
+			walk(n.Cond, sc)
+			walk(n.Body, sc)
+			walk(n.Else, sc)
+			return
+		case *ast.ForStmt:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			walk(n.Init, sc)
+			walk(n.Cond, sc)
+			walk(n.Post, sc)
+			walk(n.Body, sc)
+			return
+		case *ast.RangeStmt:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			walk(n.X, cur)
+			if n.Tok == token.DEFINE {
+				if id, ok := n.Key.(*ast.Ident); ok && id.Name != "_" {
+					sc.decl[id.Name] = true
+				}
+				if id, ok := n.Value.(*ast.Ident); ok && id.Name != "_" {
+					sc.decl[id.Name] = true
+				}
+			}
+			walk(n.Key, sc)
+			walk(n.Value, sc)
+			walk(n.Body, sc)
+			return
+		case *ast.SwitchStmt:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			walk(n.Init, sc)
+			walk(n.Tag, sc)
+			walk(n.Body, sc)
+			return
+		case *ast.TypeSwitchStmt:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			walk(n.Init, sc)
+			walk(n.Assign, sc)
+			walk(n.Body, sc)
+			return
+		case *ast.CaseClause:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			for _, e := range n.List {
+				walk(e, sc)
+			}
+			for _, st := range n.Body {
+				walk(st, sc)
+			}
+			return
+		case *ast.CommClause:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			walk(n.Comm, sc)
+			for _, st := range n.Body {
+				walk(st, sc)
+			}
+			return
+		}
+
+		s.scopeOf[node] = cur
 		switch n := node.(type) {
 		case *ast.ValueSpec:
-			if len(n.Values) == len(n.Names) {
-				for i, name := range n.Names {
-					if name.Obj != nil {
-						s.localExprs[name.Obj] = append(s.localExprs[name.Obj], n.Values[i])
+			for _, v := range n.Values {
+				walk(v, cur)
+			}
+			for i, name := range n.Names {
+				s.scopeOf[name] = cur
+				if name.Name == "_" {
+					continue
+				}
+				cur.decl[name.Name] = true
+				if len(n.Values) == len(n.Names) {
+					cur.exprs[name.Name] = append(cur.exprs[name.Name], n.Values[i])
+				}
+			}
+			return
+		case *ast.AssignStmt:
+			for _, rhs := range n.Rhs {
+				walk(rhs, cur)
+			}
+			if n.Tok == token.DEFINE {
+				for _, lhs := range n.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
+						cur.decl[id.Name] = true
 					}
 				}
 			}
-		case *ast.AssignStmt:
+			for _, lhs := range n.Lhs {
+				walk(lhs, cur)
+			}
 			if len(n.Lhs) == len(n.Rhs) && (n.Tok == token.DEFINE || n.Tok == token.ASSIGN || n.Tok == token.ADD_ASSIGN) {
 				for i, lhs := range n.Lhs {
-					if id, ok := lhs.(*ast.Ident); ok && id.Obj != nil {
-						s.localExprs[id.Obj] = append(s.localExprs[id.Obj], n.Rhs[i])
+					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
+						owner := cur.lookup(id.Name)
+						if owner == nil {
+							owner = cur
+						}
+						owner.exprs[id.Name] = append(owner.exprs[id.Name], n.Rhs[i])
 					}
 				}
 			}
+			return
 		case *ast.CallExpr:
-			if sel, ok := n.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "WriteString" && len(n.Args) == 1 {
-				if id, ok := sel.X.(*ast.Ident); ok && id.Obj != nil {
-					s.builderWrites[id.Obj] = append(s.builderWrites[id.Obj], n.Args[0])
+			calls = append(calls, n)
+		}
+
+		ast.Inspect(node, func(child ast.Node) bool {
+			if child == nil || child == node {
+				return true
+			}
+			walk(child, cur)
+			return false
+		})
+	}
+	walk(decl, root)
+
+	for _, n := range calls {
+		if sel, ok := n.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "WriteString" && len(n.Args) == 1 {
+			if id, ok := sel.X.(*ast.Ident); ok {
+				if owner := s.scopeFor(id).lookup(id.Name); owner != nil {
+					owner.builderWrites[id.Name] = append(owner.builderWrites[id.Name], n.Args[0])
 				}
 			}
-			callee := errorTextCall(n, imports)
-			if (callee == "fmt.Fprintf" || callee == "fmt.Fprint" || callee == "fmt.Fprintln") && len(n.Args) >= 2 {
-				target := n.Args[0]
-				if u, ok := target.(*ast.UnaryExpr); ok && u.Op == token.AND {
-					target = u.X
-				}
-				if id, ok := target.(*ast.Ident); ok && id.Obj != nil {
+		}
+		callee := s.callName(n)
+		if (callee == "fmt.Fprintf" || callee == "fmt.Fprint" || callee == "fmt.Fprintln") && len(n.Args) >= 2 {
+			target := n.Args[0]
+			if u, ok := target.(*ast.UnaryExpr); ok && u.Op == token.AND {
+				target = u.X
+			}
+			if id, ok := target.(*ast.Ident); ok {
+				if owner := s.scopeFor(id).lookup(id.Name); owner != nil {
 					if callee == "fmt.Fprintf" {
-						s.builderWrites[id.Obj] = append(s.builderWrites[id.Obj], n.Args[1])
+						owner.builderWrites[id.Name] = append(owner.builderWrites[id.Name], n.Args[1])
 					} else {
-						s.builderWrites[id.Obj] = append(s.builderWrites[id.Obj], n.Args[1:]...)
+						owner.builderWrites[id.Name] = append(owner.builderWrites[id.Name], n.Args[1:]...)
 					}
 				}
 			}
 		}
-		return true
-	})
+	}
 	return s
 }
 
 // constString folds string literals, constant concatenations, and single-value
 // local/package constants. Used for cloud status format detection and map keys.
-func (s *exprScope) constString(expr ast.Expr, seen map[*ast.Object]bool) (string, bool) {
+func (s *exprScope) constString(expr ast.Expr, seen map[scopeKey]bool) (string, bool) {
 	switch e := expr.(type) {
 	case *ast.BasicLit:
 		if e.Kind == token.STRING {
@@ -280,30 +471,20 @@ func (s *exprScope) constString(expr ast.Expr, seen map[*ast.Object]bool) (strin
 	case *ast.ParenExpr:
 		return s.constString(e.X, seen)
 	case *ast.Ident:
-		if e.Obj != nil {
-			if seen[e.Obj] {
-				return "", false
-			}
-			seen[e.Obj] = true
-			defer delete(seen, e.Obj)
-			if e.Obj.Kind == ast.Con {
-				if vs, ok := e.Obj.Decl.(*ast.ValueSpec); ok && len(vs.Values) == len(vs.Names) {
-					for i, n := range vs.Names {
-						if n.Name == e.Name {
-							return s.constString(vs.Values[i], seen)
-						}
-					}
-				}
-			}
-			if exprs := s.localExprs[e.Obj]; len(exprs) == 1 {
+		owner := s.scopeFor(e).lookup(e.Name)
+		key := scopeKey{scope: owner, name: e.Name}
+		if seen[key] {
+			return "", false
+		}
+		seen[key] = true
+		defer delete(seen, key)
+		if owner != nil {
+			if exprs := owner.exprs[e.Name]; len(exprs) == 1 {
 				return s.constString(exprs[0], seen)
 			}
-			if s.pkg != nil {
-				if exprs := s.pkg.objs[e.Obj]; len(exprs) == 1 {
-					return s.constString(exprs[0], seen)
-				}
-			}
-		} else if s.pkg != nil {
+			return "", false
+		}
+		if s.pkg != nil {
 			if exprs := s.pkg.exprs[e.Name]; len(exprs) == 1 {
 				return s.constString(exprs[0], seen)
 			}
@@ -317,7 +498,7 @@ func (s *exprScope) constString(expr ast.Expr, seen map[*ast.Object]bool) (strin
 // verb like "%s" or "%s: %w").
 func (s *exprScope) formatHasText(expr ast.Expr) bool {
 	has := false
-	s.extractLiterals(expr, false, map[*ast.Object]bool{}, map[string]bool{}, func(msg string, _ token.Pos, _ bool) {
+	s.extractLiterals(expr, false, map[scopeKey]bool{}, func(msg string, _ token.Pos, _ bool) {
 		if cyrillic.MatchString(msg) || hasEnglishProse(msg, false) {
 			has = true
 		}
@@ -331,8 +512,7 @@ func (s *exprScope) formatHasText(expr ast.Expr) bool {
 func (s *exprScope) extractLiterals(
 	expr ast.Expr,
 	inFormatArg bool,
-	seenObj map[*ast.Object]bool,
-	seenPkg map[string]bool,
+	seen map[scopeKey]bool,
 	emit func(msg string, pos token.Pos, formattedArg bool),
 ) {
 	if expr == nil {
@@ -346,103 +526,88 @@ func (s *exprScope) extractLiterals(
 			}
 		}
 	case *ast.ParenExpr:
-		s.extractLiterals(e.X, inFormatArg, seenObj, seenPkg, emit)
+		s.extractLiterals(e.X, inFormatArg, seen, emit)
 	case *ast.BinaryExpr:
 		if e.Op == token.ADD {
-			a, okA := s.constString(e.X, map[*ast.Object]bool{})
-			b, okB := s.constString(e.Y, map[*ast.Object]bool{})
+			a, okA := s.constString(e.X, map[scopeKey]bool{})
+			b, okB := s.constString(e.Y, map[scopeKey]bool{})
 			if okA && okB && shouldFoldConcat(a, b) {
 				emit(a+b, e.Pos(), inFormatArg)
 				return
 			}
-			s.extractLiterals(e.X, inFormatArg, seenObj, seenPkg, emit)
-			s.extractLiterals(e.Y, inFormatArg, seenObj, seenPkg, emit)
+			s.extractLiterals(e.X, inFormatArg, seen, emit)
+			s.extractLiterals(e.Y, inFormatArg, seen, emit)
 		}
 	case *ast.Ident:
-		if e.Obj != nil {
-			if seenObj[e.Obj] {
-				return
+		owner := s.scopeFor(e).lookup(e.Name)
+		key := scopeKey{scope: owner, name: e.Name}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		defer delete(seen, key)
+		if owner != nil {
+			for _, rhs := range owner.exprs[e.Name] {
+				s.extractLiterals(rhs, inFormatArg, seen, emit)
 			}
-			seenObj[e.Obj] = true
-			defer delete(seenObj, e.Obj)
-			if e.Obj.Kind == ast.Con {
-				if vs, ok := e.Obj.Decl.(*ast.ValueSpec); ok && len(vs.Values) == len(vs.Names) {
-					for i, n := range vs.Names {
-						if n.Name == e.Name {
-							s.extractLiterals(vs.Values[i], inFormatArg, seenObj, seenPkg, emit)
-						}
-					}
-				}
-				return
-			}
-			if exprs := s.localExprs[e.Obj]; len(exprs) > 0 {
-				for _, rhs := range exprs {
-					s.extractLiterals(rhs, inFormatArg, seenObj, seenPkg, emit)
-				}
-				return
-			}
-			if s.pkg != nil {
-				for _, rhs := range s.pkg.objs[e.Obj] {
-					s.extractLiterals(rhs, inFormatArg, seenObj, seenPkg, emit)
-				}
-			}
-		} else if s.pkg != nil && !seenPkg[e.Name] {
-			if exprs := s.pkg.exprs[e.Name]; len(exprs) > 0 {
-				seenPkg[e.Name] = true
-				defer delete(seenPkg, e.Name)
-				for _, rhs := range exprs {
-					s.extractLiterals(rhs, inFormatArg, seenObj, seenPkg, emit)
-				}
+			return
+		}
+		if s.pkg != nil {
+			for _, rhs := range s.pkg.exprs[e.Name] {
+				s.extractLiterals(rhs, inFormatArg, seen, emit)
 			}
 		}
 	case *ast.CompositeLit:
 		for _, elt := range e.Elts {
-			s.extractLiterals(elt, inFormatArg, seenObj, seenPkg, emit)
+			s.extractLiterals(elt, inFormatArg, seen, emit)
 		}
 	case *ast.CallExpr:
-		callee := errorTextCall(e, s.imports)
+		callee := s.callName(e)
 		switch callee {
 		case i18nImport + ".T":
 			if len(e.Args) >= 2 {
-				s.extractLiterals(e.Args[1], false, seenObj, seenPkg, emit)
+				s.extractLiterals(e.Args[1], false, seen, emit)
 			}
 		case i18nImport + ".Tf":
 			if len(e.Args) >= 2 {
-				s.extractLiterals(e.Args[1], false, seenObj, seenPkg, emit)
+				s.extractLiterals(e.Args[1], false, seen, emit)
 				argMode := s.formatHasText(e.Args[1])
 				for _, a := range e.Args[2:] {
-					s.extractLiterals(a, argMode, seenObj, seenPkg, emit)
+					s.extractLiterals(a, argMode, seen, emit)
 				}
 			}
 		case "fmt.Sprintf":
 			if len(e.Args) >= 1 {
-				s.extractLiterals(e.Args[0], false, seenObj, seenPkg, emit)
+				s.extractLiterals(e.Args[0], false, seen, emit)
 				argMode := s.formatHasText(e.Args[0])
 				for _, a := range e.Args[1:] {
-					s.extractLiterals(a, argMode, seenObj, seenPkg, emit)
+					s.extractLiterals(a, argMode, seen, emit)
 				}
 			}
 		case "fmt.Sprint", "fmt.Sprintln":
 			for _, a := range e.Args {
-				s.extractLiterals(a, false, seenObj, seenPkg, emit)
+				s.extractLiterals(a, false, seen, emit)
 			}
 		case "strings.Join":
 			if len(e.Args) >= 1 {
-				s.extractLiterals(e.Args[0], inFormatArg, seenObj, seenPkg, emit)
+				s.extractLiterals(e.Args[0], inFormatArg, seen, emit)
 			}
 		case "strings.TrimSpace", "strings.TrimPrefix", "strings.TrimSuffix", "strings.Trim",
 			"strings.ToLower", "strings.ToUpper", "strings.ReplaceAll", "strings.Replace":
 			if len(e.Args) >= 1 {
-				s.extractLiterals(e.Args[0], inFormatArg, seenObj, seenPkg, emit)
+				s.extractLiterals(e.Args[0], inFormatArg, seen, emit)
 			}
 		default:
 			if sel, ok := e.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "String" && len(e.Args) == 0 {
-				if id, ok := sel.X.(*ast.Ident); ok && id.Obj != nil && !seenObj[id.Obj] {
-					if writes := s.builderWrites[id.Obj]; len(writes) > 0 {
-						seenObj[id.Obj] = true
-						defer delete(seenObj, id.Obj)
-						for _, w := range writes {
-							s.extractLiterals(w, false, seenObj, seenPkg, emit)
+				if id, ok := sel.X.(*ast.Ident); ok {
+					if owner := s.scopeFor(id).lookup(id.Name); owner != nil {
+						key := scopeKey{scope: owner, name: id.Name}
+						if !seen[key] && len(owner.builderWrites[id.Name]) > 0 {
+							seen[key] = true
+							defer delete(seen, key)
+							for _, w := range owner.builderWrites[id.Name] {
+								s.extractLiterals(w, false, seen, emit)
+							}
 						}
 					}
 				}
@@ -491,7 +656,7 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 		if dir == "internal/mcp" {
 			return
 		}
-		scope.extractLiterals(expr, false, map[*ast.Object]bool{}, map[string]bool{}, func(msg string, pos token.Pos, formattedArg bool) {
+		scope.extractLiterals(expr, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg bool) {
 			if dir != "internal/errors" && cloudStatusFormat(msg) {
 				return
 			}
@@ -511,7 +676,7 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 		}
 		argMode := scope.formatHasText(args[0])
 		for _, a := range args[1:] {
-			scope.extractLiterals(a, argMode, map[*ast.Object]bool{}, map[string]bool{}, func(msg string, pos token.Pos, formattedArg bool) {
+			scope.extractLiterals(a, argMode, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg bool) {
 				if dir != "internal/errors" && cloudStatusFormat(msg) {
 					return
 				}
@@ -557,7 +722,7 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 		switch e := node.(type) {
 		case *ast.BinaryExpr:
 			if dir != "internal/errors" && e.Op == token.ADD {
-				if v, ok := scope.constString(e, map[*ast.Object]bool{}); ok && cloudStatusFormat(v) {
+				if v, ok := scope.constString(e, map[scopeKey]bool{}); ok && cloudStatusFormat(v) {
 					report("cloud status", v, e.Pos())
 					return false
 				}
@@ -570,7 +735,7 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 				}
 			}
 		case *ast.CallExpr:
-			callee := errorTextCall(e, imports)
+			callee := scope.callName(e)
 			if id, ok := e.Fun.(*ast.Ident); ok && dir == "internal/errors" {
 				callee = cliErrorsImport + "." + id.Name
 			}
@@ -641,7 +806,7 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 							read(k.Sel.Name, e.Rhs[i])
 						}
 					case *ast.IndexExpr:
-						if key, ok := scope.constString(k.Index, map[*ast.Object]bool{}); ok && (key == "hint" || key == "error") {
+						if key, ok := scope.constString(k.Index, map[scopeKey]bool{}); ok && (key == "hint" || key == "error") {
 							read(key, e.Rhs[i])
 						}
 					}
