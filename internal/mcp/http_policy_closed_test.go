@@ -22,7 +22,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -74,12 +73,18 @@ func restrictionsFor(s *Server, http, allowSecretExport, readOnly bool) []string
 	return out
 }
 
-// loadPackageExports runs "go list -export -json -deps ." using the same Go
-// toolchain that runs the test, returning the build-selected non-test Go files
-// of internal/mcp and a map from import path to compiled export data (.a).
+// loadPackageExports runs "go list -export -json -deps ." using the Go
+// toolchain from GOROOT (when set) or PATH, returning the build-selected
+// non-test Go files of internal/mcp and a map from import path to compiled
+// export data (.a).
 func loadPackageExports(t *testing.T) (goFiles []string, exports map[string]string) {
 	t.Helper()
-	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
+	goBin := "go"
+	if goroot := os.Getenv("GOROOT"); goroot != "" {
+		if candidate, err := exec.LookPath(filepath.Join(goroot, "bin", "go")); err == nil {
+			goBin = candidate
+		}
+	}
 	cmd := exec.Command(goBin, "list", "-export", "-json", "-deps", ".")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
