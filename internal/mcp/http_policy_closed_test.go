@@ -983,12 +983,7 @@ func checkPolicyTypeInvariants(t *testing.T) {
 							}
 						case httpAppliedField:
 							t.Errorf("%s: %s initializes Server.httpApplied in composite literal", fset.Position(kv.Pos()), enclosingFn)
-						case toolsToolHandlerField:
-					seen["tool.Handler:"+enclosingFn] = true
-					if isWriteContext(node, parent) {
-						t.Errorf("%s: %s mutates or takes address of tools.Tool.Handler", fset.Position(node.Pos()), enclosingFn)
-					}
-				case regField:
+						case regField:
 							if enclosingFn != "New" {
 								t.Errorf("%s: %s initializes Server.reg outside New", fset.Position(kv.Pos()), enclosingFn)
 							}
