@@ -7,7 +7,6 @@ package config
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"strings"
 
 	clierr "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -25,15 +24,6 @@ func VMAccessPath(id string) string {
 		}
 	}
 	return "vm-access/" + id + ".txt"
-}
-
-// VMAccessID accepts only the relative path produced by VMAccessPath.
-func VMAccessID(path string) string {
-	id := strings.TrimSuffix(strings.TrimPrefix(path, "vm-access/"), ".txt")
-	if path != "" && VMAccessPath(id) == path {
-		return id
-	}
-	return ""
 }
 
 // VMAccess owns the directory handle until the outcome of this create is known.

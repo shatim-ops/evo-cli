@@ -61,16 +61,19 @@ func checkLostStackVM(t *testing.T, wantFile bool) {
 	job := planJob(t, `{"name":"stack","vm":{"name":"web"}}`)
 	ctx := context.Background()
 	args := map[string]any{"job_id": job.ID, "confirmed": true}
+	var receiptID string
 	cloud.afterCreate = func() {
 		saved, err := stack.LoadJob(job.ID)
 		if err != nil || !saved.Running() || !saved.Steps[0].Interrupted || saved.Steps[0].VMRequest != cloud.createReq.Description || saved.Steps[0].VMRequest == "" || (saved.VMAccess["vm"].ID != "") != wantFile {
 			t.Fatal("VM request and access receipt were not saved before POST")
 		}
+		receiptID = saved.VMAccess["vm"].ID
 	}
 	text, _ := r.handlers["stack_apply"](ctx, args)
 	files, _ := decode(t, text)["access_files"].(map[string]any)
 	path, _ := files["vm"].(string)
-	if (config.VMAccessID(path) != "") != wantFile || cloud.creates != 1 {
+	wantPath := config.VMAccessPath(receiptID)
+	if (wantPath != "") != wantFile || path != wantPath || cloud.creates != 1 {
 		result := decode(t, text)
 		t.Fatalf("lost response: VM requests=%d, file=%t, status=%v, error=%v", cloud.creates, path != "", result["status"], result["error"])
 	}
@@ -90,13 +93,14 @@ func checkLostStackVM(t *testing.T, wantFile bool) {
 	}
 	cloud.echoID = false
 	got, err = r.crankJob(ctx, job.ID)
-	if err != nil || !got.Done() || got.Outputs["vm"] != cloud.vmID() || cloud.creates != 1 || got.VMAccess["vm"].ID != config.VMAccessID(path) {
+	if err != nil || !got.Done() || got.Outputs["vm"] != cloud.vmID() || cloud.creates != 1 || got.VMAccess["vm"].ID != receiptID {
 		t.Fatal("the matching VM was not recovered with its original receipt")
 	}
 }
 
 func TestStackVMAccessSurvivesStepAndReload(t *testing.T) {
-	const path = "vm-access/0123456789abcdef0123456789abcdef.txt"
+	const receiptID = "0123456789abcdef0123456789abcdef"
+	const path = "vm-access/" + receiptID + ".txt"
 	for _, outcome := range []string{"ok", "creating", "timeout", "interrupted"} {
 		t.Run(outcome, func(t *testing.T) {
 			stackHome(t)
@@ -117,7 +121,7 @@ func TestStackVMAccessSurvivesStepAndReload(t *testing.T) {
 					return toJSON(map[string]any{"vm_id": "vm-1", "status": "ok"}), false
 				}
 				eng, _ := r.newEngine(nil)
-				noteStackVMAccess(ctx, eng, config.VMAccessID(path))
+				noteStackVMAccess(ctx, eng, receiptID)
 				if outcome == "interrupted" {
 					cancel()
 				}
