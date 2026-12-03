@@ -10,14 +10,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/constant"
+	"go/importer"
 	"go/parser"
 	"go/token"
 	"go/types"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -69,13 +74,50 @@ func restrictionsFor(s *Server, http, allowSecretExport, readOnly bool) []string
 	return out
 }
 
-// noopImporter keeps go/types type-checking offline and fast: all mcp.Server
-// fields, methods, and package-level helpers live in package mcp and resolve
-// without loading external packages.
-type noopImporter struct{}
-
-func (noopImporter) Import(path string) (*types.Package, error) {
-	return nil, fmt.Errorf("%s is not loaded", path)
+// loadPackageExports runs "go list -export -json -deps ." using the same Go
+// toolchain that runs the test, returning the build-selected non-test Go files
+// of internal/mcp and a map from import path to compiled export data (.a).
+func loadPackageExports(t *testing.T) (goFiles []string, exports map[string]string) {
+	t.Helper()
+	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
+	cmd := exec.Command(goBin, "list", "-export", "-json", "-deps", ".")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -export -json -deps .: %v\n%s", err, out)
+	}
+	exports = map[string]string{}
+	importMaps := map[string]string{}
+	dec := json.NewDecoder(bytes.NewReader(out))
+	for dec.More() {
+		var pkg struct {
+			ImportPath string            `json:"ImportPath"`
+			Export     string            `json:"Export"`
+			GoFiles    []string          `json:"GoFiles"`
+			ImportMap  map[string]string `json:"ImportMap"`
+		}
+		if err := dec.Decode(&pkg); err != nil {
+			t.Fatalf("decode go list output: %v", err)
+		}
+		if pkg.Export != "" {
+			exports[pkg.ImportPath] = pkg.Export
+		}
+		for orig, canon := range pkg.ImportMap {
+			importMaps[orig] = canon
+		}
+		if pkg.ImportPath == "github.com/shatim-ops/evo-cli/internal/mcp" {
+			goFiles = slices.Clone(pkg.GoFiles)
+		}
+	}
+	for orig, canon := range importMaps {
+		if _, ok := exports[orig]; !ok && exports[canon] != "" {
+			exports[orig] = exports[canon]
+		}
+	}
+	if len(goFiles) == 0 {
+		t.Fatal("go list returned no GoFiles for internal/mcp")
+	}
+	slices.Sort(goFiles)
+	return goFiles, exports
 }
 
 func matchesPattern(s, pattern string) bool {
@@ -406,6 +448,7 @@ func policyProbesFor(tool tools.Tool) []policyProbe {
 			{name: "default", args: map[string]any{}, binaryOK: false},
 			{name: "filter-images", args: map[string]any{"images": []any{"ubuntu-22.04"}}, binaryOK: false},
 			{name: "filter-state", args: map[string]any{"state": "running"}, binaryOK: false},
+			{name: "filter-images-and-state", args: map[string]any{"images": []any{"ubuntu-22.04"}, "state": "stopped"}, binaryOK: false},
 		}
 	default:
 		return []policyProbe{
@@ -505,10 +548,17 @@ func checkHTTPBodyLimit(t *testing.T, h *HTTPHandler) {
 
 // checkStdioLineLimit verifies H12's stdio line limit (maxMessageSize)
 // behaviorally through Server.RunContext: a line of maxMessageSize bytes is
-// accepted, and maxMessageSize+1 bytes is refused with JSON-RPC -32600.
+// accepted with a non-null JSON-RPC result and matching id, and
+// maxMessageSize+1 bytes is refused with JSON-RPC -32600.
 func checkStdioLineLimit(t *testing.T) {
 	t.Helper()
-	runLine := func(size int) rpcResponse {
+	type stdioResp struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Result  json.RawMessage `json:"result"`
+		Error   *rpcError       `json:"error"`
+	}
+	runLine := func(size int) stdioResp {
 		payload := []byte(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)
 		buf := make([]byte, size+1)
 		copy(buf, payload)
@@ -519,14 +569,21 @@ func checkStdioLineLimit(t *testing.T) {
 		if err := s.RunContext(t.Context(), bytes.NewReader(buf), &out); err != nil {
 			t.Fatalf("H12 stdio RunContext(%d bytes): %v", size, err)
 		}
-		var resp rpcResponse
+		var resp stdioResp
 		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
 			t.Fatalf("H12 stdio decode(%d bytes): %v (%s)", size, err, out.String())
 		}
 		return resp
 	}
-	if resp := runLine(maxMessageSize); resp.Error != nil {
-		t.Errorf("H12: stdio line of %d bytes failed with %+v, want success", maxMessageSize, resp.Error)
+	okResp := runLine(maxMessageSize)
+	var okResult map[string]any
+	resultValid := len(bytes.TrimSpace(okResp.Result)) > 0 &&
+		string(bytes.TrimSpace(okResp.Result)) != "null" &&
+		json.Unmarshal(okResp.Result, &okResult) == nil &&
+		okResult != nil
+	if okResp.Error != nil || okResp.JSONRPC != "2.0" || string(bytes.TrimSpace(okResp.ID)) != "1" || !resultValid {
+		t.Errorf("H12: stdio line of %d bytes got jsonrpc=%q id=%s result=%s error=%+v, want JSON-RPC 2.0 id=1 object result",
+			maxMessageSize, okResp.JSONRPC, okResp.ID, okResp.Result, okResp.Error)
 	}
 	if resp := runLine(maxMessageSize + 1); resp.Error == nil || resp.Error.Code != codeInvalidReq || !strings.Contains(resp.Error.Message, fmt.Sprintf("message larger than %d bytes", maxMessageSize)) {
 		t.Errorf("H12: stdio line of %d bytes got %+v, want error %d naming %d bytes", maxMessageSize+1, resp, codeInvalidReq, maxMessageSize)
@@ -549,39 +606,161 @@ func isWriteContext(expr ast.Expr, parent ast.Node) bool {
 	return false
 }
 
-// checkPolicyTypeInvariants uses go/types to verify that only the designated
-// registration/restriction helpers touch mcp.Server's handler tables
-// (handlers, gated, httpApplied, reg, wrapHandler) or redactSecrets, without
-// false positives on unrelated structs that happen to share field names.
-func checkPolicyTypeInvariants(t *testing.T) {
-	t.Helper()
-	fset := token.NewFileSet()
-	paths, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
+func stringConstValue(expr ast.Expr, info *types.Info) (string, bool) {
+	tv, ok := info.Types[expr]
+	if !ok || tv.Value == nil || tv.Value.Kind() != constant.String {
+		return "", false
 	}
-	slices.Sort(paths)
-	var files []*ast.File
-	for _, p := range paths {
-		if strings.HasSuffix(p, "_test.go") {
+	return constant.StringVal(tv.Value), true
+}
+
+func paramObject(fn *ast.FuncDecl, paramName string, info *types.Info) types.Object {
+	if fn == nil || fn.Type.Params == nil {
+		return nil
+	}
+	for _, field := range fn.Type.Params.List {
+		for _, id := range field.Names {
+			if id.Name == paramName {
+				return info.Defs[id]
+			}
+		}
+	}
+	return nil
+}
+
+// isRangeOverRegTools reports whether the innermost enclosing range statement
+// iterates over <server>.reg.Tools() and binds valObj as its value variable.
+func isRangeOverRegTools(stack []ast.Node, valObj types.Object, regField types.Object, info *types.Info) bool {
+	if valObj == nil {
+		return false
+	}
+	for i := len(stack) - 1; i >= 0; i-- {
+		rs, ok := stack[i].(*ast.RangeStmt)
+		if !ok {
 			continue
 		}
+		valIdent, ok := rs.Value.(*ast.Ident)
+		if !ok {
+			continue
+		}
+		if info.Defs[valIdent] != valObj && info.Uses[valIdent] != valObj {
+			continue
+		}
+		call, ok := rs.X.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		toolsSel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || toolsSel.Sel.Name != "Tools" {
+			return false
+		}
+		regSel, ok := toolsSel.X.(*ast.SelectorExpr)
+		if !ok {
+			return false
+		}
+		sel := info.Selections[regSel]
+		return sel != nil && sel.Obj() == regField
+	}
+	return false
+}
+
+// isRangeOverRestrictionTools reports whether an enclosing range statement
+// iterates over restriction(id).Tools and binds valObj as its value variable.
+func isRangeOverRestrictionTools(stack []ast.Node, valObj types.Object, wantID string, restrictionFunc types.Object, info *types.Info) bool {
+	if valObj == nil {
+		return false
+	}
+	for i := len(stack) - 1; i >= 0; i-- {
+		rs, ok := stack[i].(*ast.RangeStmt)
+		if !ok {
+			continue
+		}
+		valIdent, ok := rs.Value.(*ast.Ident)
+		if !ok {
+			continue
+		}
+		if info.Defs[valIdent] != valObj && info.Uses[valIdent] != valObj {
+			continue
+		}
+		toolsSel, ok := rs.X.(*ast.SelectorExpr)
+		if !ok || toolsSel.Sel.Name != "Tools" {
+			return false
+		}
+		call, ok := toolsSel.X.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 {
+			return false
+		}
+		fnIdent, ok := call.Fun.(*ast.Ident)
+		if !ok || info.Uses[fnIdent] != restrictionFunc {
+			return false
+		}
+		gotID, ok := stringConstValue(call.Args[0], info)
+		return ok && gotID == wantID
+	}
+	return false
+}
+
+// isDirectToolHandlerWrap checks that expr is toolHandler(<var>.Handler) where
+// <var> is an identifier (e.g. t.Handler from s.reg.Tools() or s.reg.Lookup).
+func isDirectToolHandlerWrap(expr ast.Expr, toolHandlerType types.Object, info *types.Info) bool {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		return false
+	}
+	fnIdent, ok := call.Fun.(*ast.Ident)
+	if !ok || info.Uses[fnIdent] != toolHandlerType {
+		return false
+	}
+	argSel, ok := call.Args[0].(*ast.SelectorExpr)
+	if !ok || argSel.Sel.Name != "Handler" {
+		return false
+	}
+	_, isIdent := argSel.X.(*ast.Ident)
+	return isIdent
+}
+
+// checkPolicyTypeInvariants uses fail-closed go/types with real compiled
+// imports to verify that:
+//   - only New/wrapHandler/handleToolCall touch mcp.Server.handlers,
+//     SetReadOnly/wrapHandler touch mcp.Server.gated, restrict touches
+//     mcp.Server.httpApplied, and restrictSecrets touches redactSecrets;
+//   - (*Server).wrapHandler is called exactly once (in restrict, with its tool
+//     parameter) and (*tools.Registry).Wrap is called exactly once (in
+//     wrapHandler, with its name parameter);
+//   - every (*Server).restrict call names a closed HTTPRestrictions ID and an
+//     explicitly declared tool (or AllTools range over s.reg.Tools());
+//   - unrelated structs sharing field names (e.g. sample.handlers) do not trip
+//     the check, while any unresolved sensitive selector fails closed.
+func checkPolicyTypeInvariants(t *testing.T) {
+	t.Helper()
+	goFiles, exports := loadPackageExports(t)
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for _, p := range goFiles {
 		file, err := parser.ParseFile(fset, p, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		files = append(files, file)
 	}
+
+	imp := importer.ForCompiler(fset, "gc", func(path string) (io.ReadCloser, error) {
+		exportPath, ok := exports[path]
+		if !ok {
+			return nil, fmt.Errorf("no compiled export for %s", path)
+		}
+		return os.Open(exportPath)
+	})
 	info := &types.Info{
 		Types:      map[ast.Expr]types.TypeAndValue{},
 		Defs:       map[*ast.Ident]types.Object{},
 		Uses:       map[*ast.Ident]types.Object{},
 		Selections: map[*ast.SelectorExpr]*types.Selection{},
 	}
-	conf := types.Config{Importer: noopImporter{}, Error: func(error) {}}
-	pkg, _ := conf.Check("mcp", fset, files, info)
-	if pkg == nil {
-		t.Fatal("go/types failed to build package mcp")
+	conf := types.Config{Importer: imp}
+	pkg, err := conf.Check("github.com/shatim-ops/evo-cli/internal/mcp", fset, files, info)
+	if err != nil {
+		t.Fatalf("fail-closed go/types check of internal/mcp failed: %v", err)
 	}
 
 	serverObj := pkg.Scope().Lookup("Server")
@@ -605,24 +784,50 @@ func checkPolicyTypeInvariants(t *testing.T) {
 		t.Fatalf("go/types: Server.%s field not found", name)
 		return nil
 	}
-	methodObj := func(name string) types.Object {
-		for i := range serverNamed.NumMethods() {
-			if m := serverNamed.Method(i); m.Name() == name {
+	methodObj := func(named *types.Named, name string) types.Object {
+		for i := range named.NumMethods() {
+			if m := named.Method(i); m.Name() == name {
 				return m
 			}
 		}
-		t.Fatalf("go/types: Server.%s method not found", name)
+		t.Fatalf("go/types: %s.%s method not found", named.Obj().Name(), name)
 		return nil
+	}
+
+	var toolsWrapMethod types.Object
+	for _, imported := range pkg.Imports() {
+		if imported.Path() == "github.com/shatim-ops/evo-cli/internal/tools" {
+			regObj := imported.Scope().Lookup("Registry")
+			if regObj == nil {
+				t.Fatal("go/types: tools.Registry not found")
+			}
+			regNamed, ok := regObj.Type().(*types.Named)
+			if !ok {
+				t.Fatalf("go/types: tools.Registry is %T", regObj.Type())
+			}
+			toolsWrapMethod = methodObj(regNamed, "Wrap")
+		}
+	}
+	if toolsWrapMethod == nil {
+		t.Fatal("go/types: (*tools.Registry).Wrap not found in imports")
 	}
 
 	handlersField := fieldObj("handlers")
 	gatedField := fieldObj("gated")
 	httpAppliedField := fieldObj("httpApplied")
 	regField := fieldObj("reg")
-	wrapHandlerMethod := methodObj("wrapHandler")
+	wrapHandlerMethod := methodObj(serverNamed, "wrapHandler")
+	restrictMethod := methodObj(serverNamed, "restrict")
 	redactSecretsFunc := pkg.Scope().Lookup("redactSecrets")
-	if redactSecretsFunc == nil {
-		t.Fatal("go/types: redactSecrets function not found in package mcp")
+	restrictionFunc := pkg.Scope().Lookup("restriction")
+	toolHandlerType := pkg.Scope().Lookup("toolHandler")
+	if redactSecretsFunc == nil || restrictionFunc == nil || toolHandlerType == nil {
+		t.Fatal("go/types: required mcp symbols (redactSecrets, restriction, toolHandler) not found")
+	}
+
+	restrictionsByID := map[string]Restriction{}
+	for _, r := range HTTPRestrictions {
+		restrictionsByID[r.ID] = r
 	}
 
 	isServerType := func(typ types.Type) bool {
@@ -637,7 +842,22 @@ func checkPolicyTypeInvariants(t *testing.T) {
 		return ok && named.Obj() == serverObj
 	}
 
+	sensitiveSelectorNames := map[string]bool{
+		"handlers":    true,
+		"gated":       true,
+		"httpApplied": true,
+		"reg":         true,
+		"wrapHandler": true,
+		"restrict":    true,
+		"Wrap":        true,
+	}
+
 	seen := map[string]bool{}
+	wrapHandlerCallsInRestrict := 0
+	regWrapCallsInWrapHandler := 0
+	handlersWritesInWrapHandler := 0
+	restrictCalls := 0
+
 	for _, file := range files {
 		var stack []ast.Node
 		ast.Inspect(file, func(n ast.Node) bool {
@@ -652,9 +872,11 @@ func checkPolicyTypeInvariants(t *testing.T) {
 			if len(stack) > 1 {
 				grandparent = stack[len(stack)-2]
 			}
+			var enclosingDecl *ast.FuncDecl
 			enclosingFn := ""
 			for i := len(stack) - 1; i >= 0; i-- {
 				if fd, ok := stack[i].(*ast.FuncDecl); ok {
+					enclosingDecl = fd
 					enclosingFn = fd.Name.Name
 					break
 				}
@@ -698,14 +920,58 @@ func checkPolicyTypeInvariants(t *testing.T) {
 			case *ast.SelectorExpr:
 				sel := info.Selections[node]
 				if sel == nil {
+					// Fail closed on any unresolved sensitive selector that is
+					// not a package-qualified reference (e.g. clierrors.Wrap).
+					if sensitiveSelectorNames[node.Sel.Name] {
+						pkgQualified := false
+						if xIdent, ok := node.X.(*ast.Ident); ok {
+							_, pkgQualified = info.Uses[xIdent].(*types.PkgName)
+						}
+						if !pkgQualified {
+							t.Errorf("%s: unresolved selector .%s in %s (fail-closed)", fset.Position(node.Pos()), node.Sel.Name, enclosingFn)
+						}
+					}
 					break
 				}
 				switch sel.Obj() {
 				case handlersField:
 					seen["handlers:"+enclosingFn] = true
 					switch enclosingFn {
-					case "New", "wrapHandler":
-						// Registration and wrapHandler own Server.handlers writes.
+					case "New":
+						idx, ok := parent.(*ast.IndexExpr)
+						assign, assignOK := grandparent.(*ast.AssignStmt)
+						if !ok || idx.X != node || !assignOK || len(assign.Lhs) != 1 || assign.Lhs[0] != idx || len(assign.Rhs) != 1 {
+							t.Errorf("%s: New uses Server.handlers outside direct table population", fset.Position(node.Pos()))
+							break
+						}
+						keySel, keyOK := idx.Index.(*ast.SelectorExpr)
+						keyIdent, identOK := func() (*ast.Ident, bool) {
+							if !keyOK || keySel.Sel.Name != "Name" {
+								return nil, false
+							}
+							id, ok := keySel.X.(*ast.Ident)
+							return id, ok
+						}()
+						if !identOK || !isRangeOverRegTools(stack, info.Uses[keyIdent], regField, info) || !isDirectToolHandlerWrap(assign.Rhs[0], toolHandlerType, info) {
+							t.Errorf("%s: New writes Server.handlers with non-standard key or wrapped handler", fset.Position(assign.Pos()))
+						}
+					case "wrapHandler":
+						idx, ok := parent.(*ast.IndexExpr)
+						assign, assignOK := grandparent.(*ast.AssignStmt)
+						nameParam := paramObject(enclosingDecl, "name", info)
+						keyIdent, keyOK := func() (*ast.Ident, bool) {
+							if !ok {
+								return nil, false
+							}
+							id, ok := idx.Index.(*ast.Ident)
+							return id, ok
+						}()
+						if !ok || idx.X != node || !assignOK || len(assign.Lhs) != 1 || assign.Lhs[0] != idx || len(assign.Rhs) != 1 ||
+							!keyOK || info.Uses[keyIdent] != nameParam || !isDirectToolHandlerWrap(assign.Rhs[0], toolHandlerType, info) {
+							t.Errorf("%s: wrapHandler writes Server.handlers outside its name parameter mirror", fset.Position(node.Pos()))
+							break
+						}
+						handlersWritesInWrapHandler++
 					case "handleToolCall":
 						idx, ok := parent.(*ast.IndexExpr)
 						if !ok || idx.X != node || isWriteContext(idx, grandparent) {
@@ -716,7 +982,44 @@ func checkPolicyTypeInvariants(t *testing.T) {
 					}
 				case gatedField:
 					seen["gated:"+enclosingFn] = true
-					if enclosingFn != "SetReadOnly" && enclosingFn != "wrapHandler" {
+					switch enclosingFn {
+					case "SetReadOnly":
+						// Allowed: map init (s.gated = map[...]{}) or H11 loop entry (s.gated[t.Name] = inner).
+						if assign, ok := parent.(*ast.AssignStmt); ok && len(assign.Lhs) == 1 && assign.Lhs[0] == node {
+							break
+						}
+						idx, ok := parent.(*ast.IndexExpr)
+						keySel, keyOK := func() (*ast.SelectorExpr, bool) {
+							if !ok {
+								return nil, false
+							}
+							s, ok := idx.Index.(*ast.SelectorExpr)
+							return s, ok
+						}()
+						keyIdent, identOK := func() (*ast.Ident, bool) {
+							if !keyOK || keySel.Sel.Name != "Name" {
+								return nil, false
+							}
+							id, ok := keySel.X.(*ast.Ident)
+							return id, ok
+						}()
+						if !ok || idx.X != node || !identOK || !isRangeOverRegTools(stack, info.Uses[keyIdent], regField, info) {
+							t.Errorf("%s: SetReadOnly uses Server.gated outside H11 loop", fset.Position(node.Pos()))
+						}
+					case "wrapHandler":
+						idx, ok := parent.(*ast.IndexExpr)
+						nameParam := paramObject(enclosingDecl, "name", info)
+						keyIdent, keyOK := func() (*ast.Ident, bool) {
+							if !ok {
+								return nil, false
+							}
+							id, ok := idx.Index.(*ast.Ident)
+							return id, ok
+						}()
+						if !ok || idx.X != node || isWriteContext(idx, grandparent) || !keyOK || info.Uses[keyIdent] != nameParam {
+							t.Errorf("%s: wrapHandler uses Server.gated outside lookup of its name parameter", fset.Position(node.Pos()))
+						}
+					default:
 						t.Errorf("%s: %s references Server.gated outside SetReadOnly/wrapHandler", fset.Position(node.Pos()), enclosingFn)
 					}
 				case httpAppliedField:
@@ -728,19 +1031,78 @@ func checkPolicyTypeInvariants(t *testing.T) {
 					seen["wrapHandler:"+enclosingFn] = true
 					if enclosingFn != "restrict" {
 						t.Errorf("%s: %s references Server.wrapHandler; only restrict may (HTTPRestrictions)", fset.Position(node.Pos()), enclosingFn)
+						break
+					}
+					call, ok := parent.(*ast.CallExpr)
+					toolParam := paramObject(enclosingDecl, "tool", info)
+					arg0, arg0OK := func() (*ast.Ident, bool) {
+						if !ok || call.Fun != node || len(call.Args) != 2 {
+							return nil, false
+						}
+						id, ok := call.Args[0].(*ast.Ident)
+						return id, ok
+					}()
+					if !arg0OK || info.Uses[arg0] != toolParam {
+						t.Errorf("%s: restrict calls Server.wrapHandler with tool argument other than its tool parameter", fset.Position(node.Pos()))
+						break
+					}
+					wrapHandlerCallsInRestrict++
+				case toolsWrapMethod:
+					seen["reg.Wrap:"+enclosingFn] = true
+					if enclosingFn != "wrapHandler" {
+						t.Errorf("%s: %s references (*tools.Registry).Wrap; only wrapHandler may (HTTPRestrictions)", fset.Position(node.Pos()), enclosingFn)
+						break
+					}
+					call, ok := parent.(*ast.CallExpr)
+					nameParam := paramObject(enclosingDecl, "name", info)
+					arg0, arg0OK := func() (*ast.Ident, bool) {
+						if !ok || call.Fun != node || len(call.Args) != 2 {
+							return nil, false
+						}
+						id, ok := call.Args[0].(*ast.Ident)
+						return id, ok
+					}()
+					if !arg0OK || info.Uses[arg0] != nameParam {
+						t.Errorf("%s: wrapHandler calls (*tools.Registry).Wrap with tool argument other than its name parameter", fset.Position(node.Pos()))
+						break
+					}
+					regWrapCallsInWrapHandler++
+				case restrictMethod:
+					restrictCalls++
+					call, ok := parent.(*ast.CallExpr)
+					if !ok || call.Fun != node || len(call.Args) != 3 {
+						t.Errorf("%s: %s uses Server.restrict outside a direct 3-argument call", fset.Position(node.Pos()), enclosingFn)
+						break
+					}
+					id, idOK := stringConstValue(call.Args[0], info)
+					if !idOK {
+						t.Errorf("%s: %s calls Server.restrict with non-constant restriction ID", fset.Position(call.Pos()), enclosingFn)
+						break
+					}
+					r, exists := restrictionsByID[id]
+					if !exists {
+						t.Errorf("%s: %s calls Server.restrict with unknown ID %q", fset.Position(call.Pos()), enclosingFn, id)
+						break
+					}
+					toolArg := call.Args[1]
+					validTool := false
+					if litTool, ok := stringConstValue(toolArg, info); ok {
+						validTool = r.AllTools || slices.Contains(r.Tools, litTool)
+					} else if toolIdent, ok := toolArg.(*ast.Ident); ok {
+						validTool = isRangeOverRestrictionTools(stack, info.Uses[toolIdent], id, restrictionFunc, info)
+					} else if toolSel, ok := toolArg.(*ast.SelectorExpr); ok && toolSel.Sel.Name == "Name" && r.AllTools {
+						if loopIdent, ok := toolSel.X.(*ast.Ident); ok {
+							validTool = isRangeOverRegTools(stack, info.Uses[loopIdent], regField, info)
+						}
+					}
+					if !validTool {
+						t.Errorf("%s: %s calls Server.restrict(%q, ...) with undeclared or dynamic tool outside closed list", fset.Position(call.Pos()), enclosingFn, id)
 					}
 				case regField:
 					outerSel, ok := parent.(*ast.SelectorExpr)
 					call, callOK := grandparent.(*ast.CallExpr)
 					if !ok || outerSel.X != node || !callOK || call.Fun != outerSel {
 						t.Errorf("%s: %s references Server.reg outside a direct method call (no aliasing allowed)", fset.Position(node.Pos()), enclosingFn)
-						break
-					}
-					if outerSel.Sel.Name == "Wrap" {
-						seen["reg.Wrap:"+enclosingFn] = true
-						if enclosingFn != "wrapHandler" {
-							t.Errorf("%s: %s calls Server.reg.Wrap; only wrapHandler may (HTTPRestrictions)", fset.Position(outerSel.Pos()), enclosingFn)
-						}
 					}
 				}
 			case *ast.Ident:
@@ -757,6 +1119,18 @@ func checkPolicyTypeInvariants(t *testing.T) {
 		})
 	}
 
+	if wrapHandlerCallsInRestrict != 1 {
+		t.Errorf("restrict must call Server.wrapHandler exactly once (got %d)", wrapHandlerCallsInRestrict)
+	}
+	if regWrapCallsInWrapHandler != 1 {
+		t.Errorf("wrapHandler must call (*tools.Registry).Wrap exactly once (got %d)", regWrapCallsInWrapHandler)
+	}
+	if handlersWritesInWrapHandler != 1 {
+		t.Errorf("wrapHandler must write Server.handlers exactly once (got %d)", handlersWritesInWrapHandler)
+	}
+	if restrictCalls < 9 {
+		t.Errorf("go/types invariant self-check: expected at least 9 Server.restrict calls, observed %d", restrictCalls)
+	}
 	for _, want := range []string{
 		"handlers:New",
 		"handlers:wrapHandler",
@@ -933,16 +1307,16 @@ func TestHTTPPolicy_ClosedList(t *testing.T) {
 	if !matchesPattern(rows["H8"], fmt.Sprintf(`не больше %d вызовов инструментов одновременно`, httpMaxToolCalls)) {
 		t.Errorf("docs/mcp.md row H8 does not bind the limit %d: %s", httpMaxToolCalls, rows["H8"])
 	}
-	if !matchesPattern(rows["H12"], fmt.Sprintf(`тело запроса\s*[—-]\s*до %d МБ`, httpMaxBody>>20)) {
+	if !matchesPattern(rows["H12"], fmt.Sprintf(`тело запроса\s*[—-]\s*до %d МБ(?:[^а-яА-ЯёЁa-zA-Z0-9]|$)`, httpMaxBody>>20)) {
 		t.Errorf("docs/mcp.md row H12 does not bind the HTTP limit %d МБ to request body: %s", httpMaxBody>>20, rows["H12"])
 	}
-	if !matchesPattern(rows["H12"], fmt.Sprintf(`по stdio строка\s*[—-]\s*до %d МБ`, maxMessageSize>>20)) {
+	if !matchesPattern(rows["H12"], fmt.Sprintf(`по stdio строка\s*[—-]\s*до %d МБ(?:[^а-яА-ЯёЁa-zA-Z0-9]|$)`, maxMessageSize>>20)) {
 		t.Errorf("docs/mcp.md row H12 does not bind the stdio limit %d МБ to stdio line: %s", maxMessageSize>>20, rows["H12"])
 	}
-	if !matchesPattern(rows["H14"], fmt.Sprintf(`бюджет ожидания облака по умолчанию\s*[—-]\s*около %d с`, budgetSec)) {
+	if !matchesPattern(rows["H14"], fmt.Sprintf(`бюджет ожидания облака по умолчанию\s*[—-]\s*около %d с(?:[^а-яА-ЯёЁa-zA-Z0-9]|$)`, budgetSec)) {
 		t.Errorf("docs/mcp.md row H14 does not bind the default budget %d с: %s", budgetSec, rows["H14"])
 	}
-	if !matchesPattern(rows["H14"], fmt.Sprintf("`wait_seconds`\\s+ограничен %d с", budgetSec)) {
+	if !matchesPattern(rows["H14"], fmt.Sprintf("`wait_seconds`\\s+ограничен %d с(?:[^а-яА-ЯёЁa-zA-Z0-9]|$)", budgetSec)) {
 		t.Errorf("docs/mcp.md row H14 does not bind wait_seconds limit %d с: %s", budgetSec, rows["H14"])
 	}
 	for _, w := range []string{"HTTPRestrictions", "HTTPSecretFields", "HTTPNonSecretFields", "`redacted`"} {
