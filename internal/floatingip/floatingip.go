@@ -97,6 +97,13 @@ func Reserve(ctx context.Context, cloud provision.CloudAPI, req provision.Create
 	own func(provision.FloatingIP) bool, interval time.Duration, say func(string)) (*provision.FloatingIP, error) {
 	req.Description = "evo-fip-" + rand.Text()
 	fip, err := cloud.CreateFloatingIP(ctx, req)
+	// A caller that sent secret VM metadata may need to reject an echo
+	// before the reservation is reported or recorded.
+	if checker, ok := cloud.(interface {
+		CheckFloatingIPResult(*provision.FloatingIP, error) error
+	}); ok {
+		err = checker.CheckFloatingIPResult(fip, err)
+	}
 	if err == nil && fip != nil && fip.ID != "" {
 		return fip, nil
 	}

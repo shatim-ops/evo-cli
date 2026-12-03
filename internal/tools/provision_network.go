@@ -56,9 +56,8 @@ func (n provisionNetwork) GetFloatingIP(ctx context.Context, id string) (*provis
 	return checkedNetworkValue(n, value, err)
 }
 
-func (n provisionNetwork) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
-	value, err := n.CloudAPI.CreateFloatingIP(ctx, req)
-	return checkedNetworkValue(n, value, err)
+func (n provisionNetwork) CheckFloatingIPResult(value *provision.FloatingIP, err error) error {
+	return n.check(value, err)
 }
 
 func (n provisionNetwork) ListFloatingIPs(ctx context.Context, project string) ([]*provision.FloatingIP, error) {
