@@ -74,11 +74,19 @@ func restrictionsFor(s *Server, http, allowSecretExport, readOnly bool) []string
 	return out
 }
 
+type packageExportInfo struct {
+	mcpFiles   []string
+	toolsDir   string
+	toolsFiles []string
+	exports    map[string]string
+}
+
 // loadPackageExports runs "go list -export -json -deps ." using the Go
-// toolchain from GOROOT (when set) or PATH, returning the build-selected
-// non-test Go files of internal/mcp and a map from import path to compiled
+// toolchain from GOROOT (when set) or PATH and the current test binary's build
+// flags (-race, -tags), returning the build-selected non-test Go files of
+// internal/mcp and internal/tools plus a map from import path to compiled
 // export data (.a).
-func loadPackageExports(t *testing.T) (goFiles []string, exports map[string]string) {
+func loadPackageExports(t *testing.T) packageExportInfo {
 	t.Helper()
 	goBin := "go"
 	if goroot := os.Getenv("GOROOT"); goroot != "" {
@@ -107,11 +115,12 @@ func loadPackageExports(t *testing.T) (goFiles []string, exports map[string]stri
 	if err != nil {
 		t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, out)
 	}
-	exports = map[string]string{}
+	res := packageExportInfo{exports: map[string]string{}}
 	importMaps := map[string]string{}
 	dec := json.NewDecoder(bytes.NewReader(out))
 	for dec.More() {
 		var pkg struct {
+			Dir        string            `json:"Dir"`
 			ImportPath string            `json:"ImportPath"`
 			Export     string            `json:"Export"`
 			GoFiles    []string          `json:"GoFiles"`
@@ -121,25 +130,33 @@ func loadPackageExports(t *testing.T) (goFiles []string, exports map[string]stri
 			t.Fatalf("decode go list output: %v", err)
 		}
 		if pkg.Export != "" {
-			exports[pkg.ImportPath] = pkg.Export
+			res.exports[pkg.ImportPath] = pkg.Export
 		}
 		for orig, canon := range pkg.ImportMap {
 			importMaps[orig] = canon
 		}
-		if pkg.ImportPath == "github.com/shatim-ops/evo-cli/internal/mcp" {
-			goFiles = slices.Clone(pkg.GoFiles)
+		switch pkg.ImportPath {
+		case "github.com/shatim-ops/evo-cli/internal/mcp":
+			res.mcpFiles = slices.Clone(pkg.GoFiles)
+		case "github.com/shatim-ops/evo-cli/internal/tools":
+			res.toolsDir = pkg.Dir
+			res.toolsFiles = slices.Clone(pkg.GoFiles)
 		}
 	}
 	for orig, canon := range importMaps {
-		if _, ok := exports[orig]; !ok && exports[canon] != "" {
-			exports[orig] = exports[canon]
+		if _, ok := res.exports[orig]; !ok && res.exports[canon] != "" {
+			res.exports[orig] = res.exports[canon]
 		}
 	}
-	if len(goFiles) == 0 {
+	if len(res.mcpFiles) == 0 {
 		t.Fatal("go list returned no GoFiles for internal/mcp")
 	}
-	slices.Sort(goFiles)
-	return goFiles, exports
+	if res.toolsDir == "" || len(res.toolsFiles) == 0 {
+		t.Fatal("go list returned no GoFiles for internal/tools")
+	}
+	slices.Sort(res.mcpFiles)
+	slices.Sort(res.toolsFiles)
+	return res
 }
 
 func matchesPattern(s, pattern string) bool {
@@ -471,6 +488,7 @@ func policyProbesFor(tool tools.Tool) []policyProbe {
 			{name: "filter-images", args: map[string]any{"images": []any{"ubuntu-22.04"}}, binaryOK: false},
 			{name: "filter-state", args: map[string]any{"state": "running"}, binaryOK: false},
 			{name: "filter-images-and-state", args: map[string]any{"images": []any{"ubuntu-22.04"}, "state": "stopped"}, binaryOK: false},
+			{name: "filter-images-and-name", args: map[string]any{"images": []any{"ubuntu-22.04"}, "name": "web"}, binaryOK: false},
 			{name: "filter-ids", args: map[string]any{"ids": []any{"00000000-0000-0000-0000-000000000001"}}, binaryOK: false},
 		}
 	default:
@@ -755,6 +773,378 @@ func isDirectToolHandlerWrap(expr ast.Expr, toolHandlerType types.Object, info *
 	return isIdent
 }
 
+// isSliceOrArrayContainer reports whether typ is a slice, an array, or a
+// pointer to an array (and NOT a map), so writes to map[string]tools.Tool do
+// not trip the tools.Tool slice-element mutation guard.
+func isSliceOrArrayContainer(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	u := types.Unalias(typ).Underlying()
+	switch c := u.(type) {
+	case *types.Slice, *types.Array:
+		return true
+	case *types.Pointer:
+		_, isArr := types.Unalias(c.Elem()).Underlying().(*types.Array)
+		return isArr
+	}
+	return false
+}
+
+// checkRegistryWrapIsolation behaviorally verifies on a live tools.Registry
+// that calling reg.Wrap(target, wrapper) intercepts only target and leaves
+// every sibling tool's handler untouched.
+func checkRegistryWrapIsolation(t *testing.T) {
+	t.Helper()
+	s := newTestServer(t)
+	reached := map[string]int{}
+	for _, tool := range s.reg.Tools() {
+		toolName := tool.Name
+		if !s.reg.Wrap(toolName, func(tools.Handler) tools.Handler {
+			return func(_ context.Context, args map[string]any) (string, bool) {
+				reached[toolName]++
+				b, _ := json.Marshal(map[string]any{
+					"probe":    toolName,
+					"arg_keys": sortedKeys(args),
+				})
+				return string(b), false
+			}
+		}) {
+			t.Fatalf("reg.Wrap(%q) returned false", toolName)
+		}
+	}
+
+	wrappedCalls := 0
+	for _, target := range []string{"doctor", "deploy", "k8s_kubectl"} {
+		if !s.reg.Wrap(target, func(next tools.Handler) tools.Handler {
+			return func(ctx context.Context, args map[string]any) (string, bool) {
+				wrappedCalls++
+				text, isErr := next(ctx, args)
+				return withField(text, "wrap_marker", target), isErr
+			}
+		}) {
+			t.Fatalf("reg.Wrap(%q) returned false", target)
+		}
+	}
+
+	wrappedTargets := map[string]bool{"doctor": true, "deploy": true, "k8s_kubectl": true}
+	for _, tool := range s.reg.Tools() {
+		argCases := []map[string]any{{}}
+		if tool.Name == "vm_list" {
+			argCases = append(argCases,
+				map[string]any{"images": []any{"ubuntu-22.04"}, "name": "web"},
+				map[string]any{"images": []any{"ubuntu-22.04"}, "state": "stopped"},
+				map[string]any{"ids": []any{"00000000-0000-0000-0000-000000000001"}},
+			)
+		}
+		for _, args := range argCases {
+			beforeReached := reached[tool.Name]
+			beforeWrapped := wrappedCalls
+			text, isErr := tool.Handler(t.Context(), args)
+			var res struct {
+				Probe      string   `json:"probe"`
+				ArgKeys    []string `json:"arg_keys"`
+				WrapMarker string   `json:"wrap_marker"`
+			}
+			if err := json.Unmarshal([]byte(text), &res); err != nil {
+				t.Errorf("Registry.Wrap isolation/%s: decode %v (%s)", tool.Name, err, text)
+				continue
+			}
+			wantMarker := ""
+			wantWrappedDelta := 0
+			if wrappedTargets[tool.Name] {
+				wantMarker = tool.Name
+				wantWrappedDelta = 1
+			}
+			if isErr || reached[tool.Name] != beforeReached+1 || wrappedCalls != beforeWrapped+wantWrappedDelta ||
+				res.Probe != tool.Name || res.WrapMarker != wantMarker || !slices.Equal(res.ArgKeys, sortedKeys(args)) {
+				t.Errorf("Registry.Wrap isolation/%s (args=%v): got isErr=%v reached=%d->%d wrapped=%d->%d body=%s",
+					tool.Name, args, isErr, beforeReached, reached[tool.Name], beforeWrapped, wrappedCalls, text)
+			}
+		}
+	}
+}
+
+// isGuardedByToolNameEqParam reports whether an enclosing if-statement body
+// directly guards the statement with <r>.tools[<i>].Name == <nameParam> (in
+// either operand order) using the same loop index variable as idxExpr.
+func isGuardedByToolNameEqParam(stack []ast.Node, idxExpr *ast.IndexExpr, toolsField, toolNameField, nameParam types.Object, info *types.Info) bool {
+	if idxExpr == nil || nameParam == nil {
+		return false
+	}
+	wantIdxIdent, ok := idxExpr.Index.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	wantIdxObj := info.Uses[wantIdxIdent]
+	if wantIdxObj == nil {
+		return false
+	}
+	isMatchingToolName := func(expr ast.Expr) bool {
+		nameSel, ok := expr.(*ast.SelectorExpr)
+		if !ok {
+			return false
+		}
+		sel := info.Selections[nameSel]
+		if sel == nil || sel.Obj() != toolNameField {
+			return false
+		}
+		elemIdx, ok := nameSel.X.(*ast.IndexExpr)
+		if !ok {
+			return false
+		}
+		idxId, ok := elemIdx.Index.(*ast.Ident)
+		if !ok || info.Uses[idxId] != wantIdxObj {
+			return false
+		}
+		toolsSel, ok := elemIdx.X.(*ast.SelectorExpr)
+		if !ok {
+			return false
+		}
+		tSel := info.Selections[toolsSel]
+		return tSel != nil && tSel.Obj() == toolsField
+	}
+	isNameParam := func(expr ast.Expr) bool {
+		id, ok := expr.(*ast.Ident)
+		return ok && info.Uses[id] == nameParam
+	}
+
+	for i := len(stack) - 1; i >= 1; i-- {
+		ifStmt, ok := stack[i-1].(*ast.IfStmt)
+		if !ok || stack[i] != ifStmt.Body {
+			continue
+		}
+		bin, ok := ifStmt.Cond.(*ast.BinaryExpr)
+		if !ok || bin.Op != token.EQL {
+			continue
+		}
+		if (isMatchingToolName(bin.X) && isNameParam(bin.Y)) || (isNameParam(bin.X) && isMatchingToolName(bin.Y)) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkRegistryWrapInvariants uses fail-closed go/types on internal/tools to
+// verify that (*tools.Registry).Wrap only mutates the single named tool (its
+// parameter 0) in r.unchecked, r.handlers, and r.tools, never calls itself or
+// arbitrary helper mutators, and never touches sibling tools.
+func checkRegistryWrapInvariants(t *testing.T, pkgInfo packageExportInfo) {
+	t.Helper()
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for _, p := range pkgInfo.toolsFiles {
+		file, err := parser.ParseFile(fset, filepath.Join(pkgInfo.toolsDir, p), nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, file)
+	}
+	imp := importer.ForCompiler(fset, "gc", func(path string) (io.ReadCloser, error) {
+		exportPath, ok := pkgInfo.exports[path]
+		if !ok {
+			return nil, fmt.Errorf("no compiled export for %s", path)
+		}
+		return os.Open(exportPath)
+	})
+	info := &types.Info{
+		Types:      map[ast.Expr]types.TypeAndValue{},
+		Defs:       map[*ast.Ident]types.Object{},
+		Uses:       map[*ast.Ident]types.Object{},
+		Selections: map[*ast.SelectorExpr]*types.Selection{},
+	}
+	conf := types.Config{Importer: imp}
+	pkg, err := conf.Check("github.com/shatim-ops/evo-cli/internal/tools", fset, files, info)
+	if err != nil {
+		t.Fatalf("fail-closed go/types check of internal/tools failed: %v", err)
+	}
+
+	regObj := pkg.Scope().Lookup("Registry")
+	toolObj := pkg.Scope().Lookup("Tool")
+	if regObj == nil || toolObj == nil {
+		t.Fatal("go/types: Registry or Tool not found in internal/tools")
+	}
+	regNamed := regObj.Type().(*types.Named)
+	regStruct := regNamed.Underlying().(*types.Struct)
+	toolStruct := toolObj.Type().(*types.Named).Underlying().(*types.Struct)
+
+	structField := func(st *types.Struct, owner, name string) types.Object {
+		for i := range st.NumFields() {
+			if f := st.Field(i); f.Name() == name {
+				return f
+			}
+		}
+		t.Fatalf("go/types: %s.%s not found", owner, name)
+		return nil
+	}
+	regMethod := func(name string) types.Object {
+		for i := range regNamed.NumMethods() {
+			if m := regNamed.Method(i); m.Name() == name {
+				return m
+			}
+		}
+		t.Fatalf("go/types: (*Registry).%s not found", name)
+		return nil
+	}
+
+	uncheckedField := structField(regStruct, "Registry", "unchecked")
+	handlersField := structField(regStruct, "Registry", "handlers")
+	toolsField := structField(regStruct, "Registry", "tools")
+	toolNameField := structField(toolStruct, "Tool", "Name")
+	toolHandlerField := structField(toolStruct, "Tool", "Handler")
+	wrapMethod := regMethod("Wrap")
+	lookupMethod := regMethod("Lookup")
+	budgetedMethod := regMethod("budgeted")
+	outerFunc := pkg.Scope().Lookup("outer")
+	markAlwaysFunc := pkg.Scope().Lookup("markAlways")
+	if outerFunc == nil || markAlwaysFunc == nil {
+		t.Fatal("go/types: outer or markAlways not found in internal/tools")
+	}
+
+	var wrapDecl *ast.FuncDecl
+	for _, file := range files {
+		for _, d := range file.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if ok && fn.Body != nil && info.Defs[fn.Name] == wrapMethod {
+				if wrapDecl != nil {
+					t.Fatal("go/types: duplicate (*Registry).Wrap declaration")
+				}
+				wrapDecl = fn
+			}
+		}
+	}
+	if wrapDecl == nil {
+		t.Fatal("go/types: (*Registry).Wrap declaration not found")
+	}
+
+	nameParam := paramObjectAt(wrapDecl, 0, info)
+	wrapParam := paramObjectAt(wrapDecl, 1, info)
+	if nameParam == nil || wrapParam == nil {
+		t.Fatal("go/types: (*Registry).Wrap parameters not resolved")
+	}
+
+	sensitiveNames := map[string]bool{
+		"unchecked": true,
+		"handlers":  true,
+		"tools":     true,
+		"Handler":   true,
+		"Wrap":      true,
+	}
+
+	uncheckedWrites := 0
+	handlersWrites := 0
+	toolsHandlerWrites := 0
+
+	var stack []ast.Node
+	ast.Inspect(wrapDecl.Body, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return false
+		}
+		var parent, grandparent ast.Node
+		if len(stack) > 0 {
+			parent = stack[len(stack)-1]
+		}
+		if len(stack) > 1 {
+			grandparent = stack[len(stack)-2]
+		}
+
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			allowedCall := false
+			switch fn := node.Fun.(type) {
+			case *ast.Ident:
+				obj := info.Uses[fn]
+				allowedCall = obj == wrapParam || obj == outerFunc || obj == markAlwaysFunc
+			case *ast.SelectorExpr:
+				if sel := info.Selections[fn]; sel != nil {
+					obj := sel.Obj()
+					allowedCall = obj == lookupMethod || obj == budgetedMethod
+				}
+			}
+			if !allowedCall {
+				t.Errorf("%s: (*tools.Registry).Wrap calls unexpected function (only wrap/Lookup/outer/budgeted/markAlways allowed)", fset.Position(node.Pos()))
+			}
+		case *ast.SelectorExpr:
+			sel := info.Selections[node]
+			if sel == nil {
+				if sensitiveNames[node.Sel.Name] {
+					pkgQualified := false
+					if xIdent, ok := node.X.(*ast.Ident); ok {
+						_, pkgQualified = info.Uses[xIdent].(*types.PkgName)
+					}
+					if !pkgQualified {
+						t.Errorf("%s: unresolved selector .%s in (*tools.Registry).Wrap (fail-closed)", fset.Position(node.Pos()), node.Sel.Name)
+					}
+				}
+				break
+			}
+			switch sel.Obj() {
+			case uncheckedField:
+				idx, ok := parent.(*ast.IndexExpr)
+				keyId, keyOK := func() (*ast.Ident, bool) {
+					if !ok {
+						return nil, false
+					}
+					id, ok := idx.Index.(*ast.Ident)
+					return id, ok
+				}()
+				if !ok || idx.X != node || !keyOK || info.Uses[keyId] != nameParam {
+					t.Errorf("%s: (*tools.Registry).Wrap accesses r.unchecked outside its name parameter", fset.Position(node.Pos()))
+					break
+				}
+				if isWriteContext(idx, grandparent) {
+					uncheckedWrites++
+				}
+			case handlersField:
+				idx, ok := parent.(*ast.IndexExpr)
+				keyId, keyOK := func() (*ast.Ident, bool) {
+					if !ok {
+						return nil, false
+					}
+					id, ok := idx.Index.(*ast.Ident)
+					return id, ok
+				}()
+				if !ok || idx.X != node || !keyOK || info.Uses[keyId] != nameParam {
+					t.Errorf("%s: (*tools.Registry).Wrap accesses r.handlers outside its name parameter", fset.Position(node.Pos()))
+					break
+				}
+				if isWriteContext(idx, grandparent) {
+					handlersWrites++
+				}
+			case toolsField:
+				if rs, ok := parent.(*ast.RangeStmt); ok && rs.X == node {
+					break
+				}
+				idx, ok := parent.(*ast.IndexExpr)
+				if !ok || idx.X != node || isWriteContext(idx, grandparent) {
+					t.Errorf("%s: (*tools.Registry).Wrap uses r.tools outside range or element field access", fset.Position(node.Pos()))
+				}
+			case toolHandlerField:
+				if !isWriteContext(node, parent) {
+					break
+				}
+				elemIdx, ok := node.X.(*ast.IndexExpr)
+				if !ok || !isGuardedByToolNameEqParam(stack, elemIdx, toolsField, toolNameField, nameParam, info) {
+					t.Errorf("%s: (*tools.Registry).Wrap writes Tool.Handler without an r.tools[i].Name == name guard", fset.Position(node.Pos()))
+					break
+				}
+				toolsHandlerWrites++
+			case wrapMethod:
+				t.Errorf("%s: (*tools.Registry).Wrap must not call Wrap recursively", fset.Position(node.Pos()))
+			}
+		}
+
+		stack = append(stack, n)
+		return true
+	})
+
+	if uncheckedWrites != 1 || handlersWrites != 1 || toolsHandlerWrites != 1 {
+		t.Fatalf("go/types (*tools.Registry).Wrap invariant self-check: want exactly 1 write each to unchecked/handlers/tools.Handler, got %d/%d/%d",
+			uncheckedWrites, handlersWrites, toolsHandlerWrites)
+	}
+}
+
 // checkPolicyTypeInvariants uses fail-closed go/types with real compiled
 // imports to verify that:
 //   - only New/wrapHandler/handleToolCall touch mcp.Server.handlers,
@@ -762,17 +1152,19 @@ func isDirectToolHandlerWrap(expr ast.Expr, toolHandlerType types.Object, info *
 //     mcp.Server.httpApplied, and restrictSecrets touches redactSecrets;
 //   - (*Server).wrapHandler is called exactly once (in restrict, with its tool
 //     parameter) and (*tools.Registry).Wrap is called exactly once (in
-//     wrapHandler, with its name parameter);
+//     wrapHandler, with its name parameter) and only mutates its named tool;
 //   - every (*Server).restrict call names a closed HTTPRestrictions ID and an
 //     explicitly declared tool (or AllTools range over s.reg.Tools());
-//   - unrelated structs sharing field names (e.g. sample.handlers) do not trip
-//     the check, while any unresolved sensitive selector fails closed.
+//   - unrelated structs sharing field names (e.g. sample.handlers) and local
+//     map[string]tools.Tool tables do not trip the check, while any unresolved
+//     sensitive selector fails closed.
 func checkPolicyTypeInvariants(t *testing.T) {
 	t.Helper()
-	goFiles, exports := loadPackageExports(t)
+	pkgInfo := loadPackageExports(t)
+	checkRegistryWrapInvariants(t, pkgInfo)
 	fset := token.NewFileSet()
 	var files []*ast.File
-	for _, p := range goFiles {
+	for _, p := range pkgInfo.mcpFiles {
 		file, err := parser.ParseFile(fset, p, nil, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -781,7 +1173,7 @@ func checkPolicyTypeInvariants(t *testing.T) {
 	}
 
 	imp := importer.ForCompiler(fset, "gc", func(path string) (io.ReadCloser, error) {
-		exportPath, ok := exports[path]
+		exportPath, ok := pkgInfo.exports[path]
 		if !ok {
 			return nil, fmt.Errorf("no compiled export for %s", path)
 		}
@@ -991,8 +1383,8 @@ func checkPolicyTypeInvariants(t *testing.T) {
 					}
 				}
 			case *ast.IndexExpr:
-				if isToolsToolType(info.Types[node].Type) && isWriteContext(node, parent) {
-					t.Errorf("%s: %s mutates or takes address of a tools.Tool slice element", fset.Position(node.Pos()), enclosingFn)
+				if isToolsToolType(info.Types[node].Type) && isSliceOrArrayContainer(info.TypeOf(node.X)) && isWriteContext(node, parent) {
+					t.Errorf("%s: %s mutates or takes address of a tools.Tool slice/array element", fset.Position(node.Pos()), enclosingFn)
 				}
 			case *ast.SelectorExpr:
 				sel := info.Selections[node]
@@ -1294,6 +1686,7 @@ func TestHTTPPolicy_ClosedList(t *testing.T) {
 		t.Errorf("H14 does not bind async delete wait limit %d s: %s", budgetSec, restriction("H14").Summary)
 	}
 	checkStdioLineLimit(t)
+	checkRegistryWrapIsolation(t)
 
 	// The handlers: exactly the listed wraps are applied, and every tool
 	// behaves as listed across both entry points (registry and real JSON-RPC
