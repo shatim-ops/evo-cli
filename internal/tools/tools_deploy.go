@@ -7,6 +7,7 @@ package tools
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"github.com/shatim-ops/evo-cli/internal/clock"
@@ -892,14 +893,9 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 			"Все запрошенные порты уже открыты в группе безопасности %q (%s/%s из %s): подтверждение ничего не изменит, правила не добавятся.",
 			target.Name, strings.Join(alreadyOpen, ","), proto, cidr)
 	}
-	preview := map[string]any{
-		"message":        message,
-		"security_group": target.Name,
-		"protocol":       proto,
-		"cidr":           cidr,
-		"will_open":      willOpen,
-		"already_open":   alreadyOpen,
-	}
+	preview := portGroupPreview(message, eng.Config.ProjectID, target)
+	preview["protocol"], preview["cidr"] = proto, cidr
+	preview["will_open"], preview["already_open"] = willOpen, alreadyOpen
 	openOnlyToGroups(preview, groupOnly, target, proto, cidr, false)
 	sgUseFields(preview, use)
 	if len(willOpen) > 0 {
@@ -916,6 +912,7 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 
 		var opened, skipped, skippedWider, failed []string
+		createdIDs := []string{}
 		// Why each port failed: the answer said status ok with failed ports and
 		// no reason, exit 0, when every rule was refused (QA 20.10, QA-3).
 		failures := map[string]string{}
@@ -942,7 +939,7 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 				RemoteIPPrefix: cidr,
 				Description:    "opened via open_ports",
 			}
-			if _, e := eng.Cloud.AddSecurityGroupRule(ctx, target.ID, eng.Config.ProjectID, rule); e != nil {
+			if made, e := eng.Cloud.AddSecurityGroupRule(ctx, target.ID, eng.Config.ProjectID, rule); e != nil {
 				failed = append(failed, strconv.Itoa(p))
 				failures[strconv.Itoa(p)] = e.Error()
 				if firstErr == nil {
@@ -950,20 +947,29 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 				}
 			} else {
 				opened = append(opened, strconv.Itoa(p))
+				if made != nil && made.ID != "" {
+					createdIDs = append(createdIDs, made.ID)
+				}
 				// Open now: the port is not opened a second time (R4-19).
 				openedHere[p] = true
 			}
 		}
 		res := map[string]any{
-			"status":         "ok",
-			"security_group": target.Name,
-			"protocol":       proto,
-			"cidr":           cidr,
-			"opened":         opened,
-			"already_open":   skipped,
-			"failed":         failed,
+			"status":            "ok",
+			"security_group":    target.Name,
+			"security_group_id": target.ID,
+			"created_rule_ids":  createdIDs,
+			"protocol":          proto,
+			"cidr":              cidr,
+			"opened":            opened,
+			"already_open":      skipped,
+			"failed":            failed,
 		}
 		openOnlyToGroups(res, groupOnly, target, proto, cidr, true)
+		if len(createdIDs) < len(opened) {
+			res["warning"] = i18n.T("Cloud.ru accepted a rule without returning its ID. created_rule_ids lists only the IDs received.",
+				"Cloud.ru принял правило без ID в ответе. В created_rule_ids перечислены только полученные ID.")
+		}
 		if len(skippedWider) > 0 {
 			// As the preview said it (already_open_wider).
 			res["already_open_wider"] = skippedWider
@@ -1052,8 +1058,9 @@ func (s *Registry) planClosePorts(ctx context.Context, args map[string]any) (*Pl
 		return nil, err
 	}
 	type closing struct {
-		port int
-		id   string
+		port     int
+		id       string
+		deleting bool
 	}
 	var toClose []closing
 	var closedAlready []string
@@ -1062,9 +1069,11 @@ func (s *Registry) planClosePorts(ctx context.Context, args map[string]any) (*Pl
 		found := false
 		for _, r := range rules {
 			if r.Direction == "ingress" && r.IPProtocol == proto && r.PortRange == fmt.Sprintf("%d:%d", p, p) && r.RemoteIPPrefix == cidr {
-				toClose = append(toClose, closing{p, r.ID})
-				going[r.ID] = true
 				found = true
+				if !going[r.ID] {
+					toClose = append(toClose, closing{p, r.ID, engine.DeletingState(r.State)})
+					going[r.ID] = true
+				}
 			}
 		}
 		if !found {
@@ -1073,38 +1082,57 @@ func (s *Registry) planClosePorts(ctx context.Context, args map[string]any) (*Pl
 	}
 	if len(toClose) == 0 {
 		ref := fmt.Sprintf("%s/%s from %s", strings.Join(closedAlready, ","), proto, cidr)
-		return answered(s.deleteFailedAs("close_ports", "ports", ref, clierrors.New(clierrors.CodeNotFound,
-			i18n.Tf("no rule %s in security group %q", "правила %s в группе безопасности %q нет", ref, target.Name), ""))), nil
+		out, isErr := s.deleteFailedAs("close_ports", "ports", ref, clierrors.New(clierrors.CodeNotFound,
+			i18n.Tf("no rule %s in security group %q", "правила %s в группе безопасности %q нет", ref, target.Name), ""))
+		if !isErr {
+			res := map[string]any{"security_group": target.Name, "security_group_id": target.ID, "deleted_rule_ids": []string{}}
+			if err := json.Unmarshal([]byte(out), &res); err != nil {
+				return nil, err
+			}
+			out = toJSON(res)
+		}
+		return answered(out, isErr), nil
 	}
 	// The last rule that lets SSH in to a deployment of this folder: the
 	// decision of sg_rule_delete, for the call whole — the other ports of
 	// it are not closed either.
 	cutsSSH := sgCutsSSH(eng.StateDir, target, rules, going)
 	listed := make([]map[string]any, 0, len(toClose))
+	alreadyDeleting := 0
 	for _, c := range toClose {
 		if cutsSSH && c.port == 22 && !boolArg(args, allowCutSSHArg, false) {
 			return nil, cutSSHRefusal(c.id, target)
 		}
 		listed = append(listed, map[string]any{"id": c.id, "port": c.port, "protocol": proto, "cidr": cidr})
+		if c.deleting {
+			alreadyDeleting++
+		}
 	}
-	preview := map[string]any{
-		"message": i18n.Tf("close_ports would delete %d rule(s) of security group %q (shared per zone — affects every VM in it).",
-			"close_ports удалит правила (%d) группы безопасности %q (она общая для зоны — затронет каждую ВМ в ней).", len(toClose), target.Name),
-		"security_group": target.Name,
-		"rules":          listed,
-		"already_closed": closedAlready,
+	message := i18n.Tf("close_ports would delete %d rule(s) of security group %q (shared per zone — affects every VM in it).",
+		"close_ports удалит правила (%d) группы безопасности %q (она общая для зоны — затронет каждую ВМ в ней).", len(toClose)-alreadyDeleting, target.Name)
+	if alreadyDeleting > 0 {
+		message += i18n.Tf(" Already being deleted: %d.", " Уже удаляются: %d.", alreadyDeleting)
 	}
+	preview := portGroupPreview(message, eng.Config.ProjectID, target)
+	preview["rules"], preview["already_closed"] = listed, closedAlready
 	if cutsSSH {
 		preview["cuts_ssh"] = true
 	}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		var closed, failed []string
+		var accepted []string
 		failures := map[string]string{}
 		var firstErr error
 		for _, c := range toClose {
 			port := strconv.Itoa(c.port)
+			if c.deleting {
+				closed = append(closed, port)
+				continue
+			}
 			// A rule gone meanwhile is closed (D26).
-			if e := eng.Cloud.DeleteSecurityGroupRule(ctx, target.ID, c.id); e != nil && !isGone(e) {
+			if e := eng.Cloud.DeleteSecurityGroupRule(ctx, target.ID, c.id); e == nil {
+				accepted = append(accepted, c.id)
+			} else if !isGone(e) {
 				failed = append(failed, port)
 				failures[port] = e.Error()
 				if firstErr == nil {
@@ -1114,14 +1142,21 @@ func (s *Registry) planClosePorts(ctx context.Context, args map[string]any) (*Pl
 			}
 			closed = append(closed, port)
 		}
+		deletedIDs := deletedPortRuleIDs(ctx, eng, target.ID, accepted)
 		res := map[string]any{
-			"status":         "ok",
-			"security_group": target.Name,
-			"protocol":       proto,
-			"cidr":           cidr,
-			"closed":         closed,
-			"already_closed": closedAlready,
-			"failed":         failed,
+			"status":            "ok",
+			"security_group":    target.Name,
+			"security_group_id": target.ID,
+			"deleted_rule_ids":  deletedIDs,
+			"protocol":          proto,
+			"cidr":              cidr,
+			"closed":            closed,
+			"already_closed":    closedAlready,
+			"failed":            failed,
+		}
+		if alreadyDeleting > 0 || len(deletedIDs) < len(accepted) {
+			res["warning"] = i18n.T("Some deletions are still unconfirmed. list_security_groups with rules=true shows the current rules.",
+				"Удаление части правил ещё не подтверждено. Текущие правила показывает list_security_groups с rules=true.")
 		}
 		if firstErr == nil {
 			return toJSON(res), false

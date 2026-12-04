@@ -27,6 +27,58 @@ const sgRuleGoneTimeout = 30 * time.Second
 // more.
 const sgRuleGone = "gone"
 
+// portGroupPreview identifies the group using the same project filter and
+// the same group record the planner used to select its rules.
+func portGroupPreview(message, project string, group *provision.SecurityGroup) map[string]any {
+	preview := map[string]any{"security_group": group.Name, "security_group_id": group.ID}
+	projectText := i18n.T("unspecified", "не задан")
+	if project != "" {
+		preview["project_id"], preview["project_from"] = project, "request_context"
+		projectText = quoteCloud(project)
+	}
+	zone := i18n.T("not reported", "не указана")
+	if id := group.AvailabilityZoneID; id != "" {
+		preview["zone_id"], zone = id, quoteCloud(id)
+	}
+	if name := group.AvailabilityZoneName; name != "" {
+		preview["zone_name"] = name
+		if group.AvailabilityZoneID == "" {
+			zone = quoteCloud(name)
+		} else {
+			zone = fmt.Sprintf("%q (%q)", name, group.AvailabilityZoneID)
+		}
+	}
+	preview["message"] = message + i18n.Tf(" Project (group list request): %s, zone: %s, group ID: %q.",
+		" Проект (запрос списка групп): %s, зона: %s, ID группы: %q.", projectText, zone, group.ID)
+	return preview
+}
+
+// A successful DELETE can leave the rule in "deleting". Verify all
+// accepted requests with one complete read of the group.
+func deletedPortRuleIDs(ctx context.Context, eng *engine.Engine, groupID string, accepted []string) []string {
+	deleted := []string{}
+	if len(accepted) == 0 {
+		return deleted
+	}
+	rules, err := provision.ReadSecurityGroupRulesForCleanup(ctx, eng.Cloud, groupID, eng.Config.ProjectID)
+	if err != nil {
+		return deleted
+	}
+	present := make(map[string]bool, len(rules))
+	for _, rule := range rules {
+		if rule == nil || rule.ID == "" {
+			return deleted
+		}
+		present[rule.ID] = true
+	}
+	for _, id := range accepted {
+		if !present[id] {
+			deleted = append(deleted, id)
+		}
+	}
+	return deleted
+}
+
 // sgRuleSource is the source of a rule in words: its prefix, or the group
 // it lets in — named as a group, never as «anywhere» («Риск», conclusion
 // to #1490, У2: a person who reads «22 stays open to anyone» and deletes

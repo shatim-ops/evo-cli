@@ -223,6 +223,15 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 		if err != nil {
 			return nil, err
 		}
+		if cost := preview.Cost; cost != nil {
+			total := i18n.T("Hourly total (total_hourly_rub) unavailable", "Общая цена в час (total_hourly_rub) недоступна")
+			if cost.TotalHourlyRub != 0 {
+				total = i18n.Tf("Hourly total (total_hourly_rub) %g %s", "Общая цена в час (total_hourly_rub) %g %s",
+					cost.TotalHourlyRub, cost.Currency)
+			}
+			preview.Add("description", total+i18n.Tf(", hourly compute (hourly_rub) %g %s.", ", вычисления в час (hourly_rub) %g %s.",
+				cost.HourlyRub, cost.Currency))
+		}
 		return map[string]any{
 			"message": i18n.T("disk_create makes a billable disk.",
 				"disk_create создаёт платный диск."),
