@@ -324,11 +324,12 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "subnet_delete",
-			Description: "Delete a subnet by UUID or name (from list_subnets). A subnet with VMs, balancers or clusters in it is refused before the question.",
+			Description: "Delete a subnet. Preview by name or UUID, then confirm with the UUID shown in target.id. A subnet still in use is refused before consent.",
 			InputSchema: objSchema(map[string]any{
-				"subnet_id": strProp("Subnet UUID or name. If several subnets share the name, choose a UUID from list_subnets."),
+				"subnet_id": withMinLength(uuidProp("Subnet UUID (from list_subnets). Pass subnet_id or name.")),
+				"name":      withMinLength(strProp("Unique name for preview. For hexadecimal or UUID-like names, use subnet_id.")),
 				"confirmed": confirmedProp(),
-			}, "subnet_id"),
+			}),
 		},
 		{
 			Name:        "list_security_groups",

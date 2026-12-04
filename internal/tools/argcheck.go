@@ -110,7 +110,9 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 			if err != nil {
 				return err
 			}
-			args[k] = canon
+			if canon != s {
+				args[k] = canon
+			}
 		}
 	}
 	return nil

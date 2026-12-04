@@ -142,7 +142,15 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 	if !takesConsent(t) {
 		return next
 	}
-	run := func(ctx context.Context, args map[string]any) (string, bool) {
+	return func(ctx context.Context, args map[string]any) (string, bool) {
+		if t.Name == "subnet_delete" && stringArg(args, "name") != "" {
+			confirmed, _ := args["confirmed"].(bool)
+			var err error
+			args, err = r.subnetDeleteArgs(ctx, args, confirmed)
+			if err != nil {
+				return errResult(err), true
+			}
+		}
 		// A step of a stack is a call one level deeper (journaled): the
 		// intent of the call the person consented to covers it, and the
 		// job of the stack records its steps.
@@ -230,10 +238,6 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		r.settleHeld(ctx, t.Name, args, text)
 		return r.namedKept(ctx, t.Name, args, text), isErr
 	}
-	if t.Name == "subnet_delete" {
-		return r.withSubnetDeleteID(run)
-	}
-	return run
 }
 
 // withoutConsent is the same call without the consent it was given: the

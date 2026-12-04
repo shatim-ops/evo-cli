@@ -244,51 +244,77 @@ func (s *Registry) planSubnetCreate(ctx context.Context, args map[string]any) (*
 	}, nil
 }
 
-// withSubnetDeleteID resolves the name once, so the preview, project check,
-// intent record and DELETE all use the same subnet UUID.
-func (s *Registry) withSubnetDeleteID(next Handler) Handler {
-	return func(ctx context.Context, args map[string]any) (string, bool) {
-		ref := stringArg(args, "subnet_id")
-		if ref == "" || isUUID(ref) || s.stateDirUndeclared() {
-			return next(ctx, args)
+// A hexadecimal string can be a truncated UUID even before the first
+// hyphen. Reserve it for UUIDs, as well as a UUID with a mistyped digit
+// or separator. Passing such a spelling through name lookup could turn
+// a bad delete address into an apparently successful repeat.
+func subnetUUIDShaped(name string) bool {
+	const layout = "00000000-0000-0000-0000-000000000000"
+	shape := strings.Map(func(r rune) rune {
+		if strings.ContainsRune("0123456789abcdefABCDEF", r) {
+			return '0'
 		}
-		if err := provision.ValidName(i18n.T("subnet", "подсети"), ref); err != nil {
-			return errResult(err), true
+		return r
+	}, name)
+	if strings.Trim(shape, "0") == "" || strings.HasPrefix(layout, shape) || strings.HasSuffix(layout, shape) {
+		return true
+	}
+	// One insertion, deletion or substitution in a compact or hyphenated
+	// UUID leaves at most one character outside its alphabet.
+	return len(shape) >= 31 && len(shape) <= 37 && len(strings.Trim(shape, "0-")) <= 1
+}
+
+// subnetDeleteArgs resolves the name before checking project ownership or
+// recording intent. Only the displayed UUID can authorize a write. A
+// missing name stays in the arguments so its answer is journaled as usual.
+func (s *Registry) subnetDeleteArgs(ctx context.Context, args map[string]any, confirmed bool) (map[string]any, error) {
+	if stringArg(args, "subnet_id") != "" {
+		return nil, usageErr("pass only one of subnet_id or name", "укажите только subnet_id или name")
+	}
+	name := stringArg(args, "name")
+	if subnetUUIDShaped(name) {
+		return nil, usageErr("this name looks like a UUID: pass the full subnet_id from list_subnets",
+			"имя похоже на UUID: укажите полный UUID подсети из evo vpc subnets")
+	}
+	if err := provision.ValidName(i18n.T("subnet", "подсети"), name); err != nil {
+		return nil, err
+	}
+	if s.stateDirUndeclared() {
+		return nil, errNoStateDir()
+	}
+	eng, err := s.authedEngine(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	subnets, err := eng.Cloud.ListSubnets(ctx, eng.Config.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, sn := range subnets {
+		if sn == nil || sn.Name == "" {
+			return nil, pager.Incomplete(i18n.T("a listed subnet has no name", "в списке есть подсеть без имени"))
 		}
-		eng, err := s.authedEngine(ctx, nil)
-		if err != nil {
-			return errResult(err), true
-		}
-		subnets, err := eng.Cloud.ListSubnets(ctx, eng.Config.ProjectID)
-		if err != nil {
-			return errResult(err), true
-		}
-		var ids []string
-		for _, sn := range subnets {
-			if sn == nil || sn.Name == "" {
-				return errResult(pager.Incomplete(i18n.T("a listed subnet has no name", "в списке есть подсеть без имени"))), true
+		if strings.EqualFold(sn.Name, name) {
+			if !isUUID(sn.ID) {
+				return nil, pager.Incomplete(i18n.T("a matching subnet has no valid UUID", "у подсети с таким именем нет корректного UUID"))
 			}
-			if strings.EqualFold(sn.Name, ref) {
-				if !isUUID(sn.ID) {
-					return errResult(pager.Incomplete(i18n.T("a matching subnet has no valid UUID", "у подсети с таким именем нет корректного UUID"))), true
-				}
-				ids = append(ids, sn.ID)
-			}
+			ids = append(ids, sn.ID)
 		}
-		switch len(ids) {
-		case 0:
-			return s.deleteFailedAs("subnet_delete", "name", ref, clierrors.New(clierrors.CodeNotFound,
-				i18n.T("no subnet with this name in the project", "в проекте нет подсети с таким именем"), ""))
-		case 1:
-			// The CLI confirms its preview with these arguments. Keep that
-			// UUID even if the name moves before the user answers.
-			args["subnet_id"] = ids[0]
-			return next(ctx, args)
-		default:
-			return errResult(clierrors.New(clierrors.CodeUsage,
-				i18n.Tf("multiple subnets named %q: %s", "несколько подсетей с именем %q: %s", ref, strings.Join(ids, ", ")),
-				i18n.T("Check list_subnets and pass the UUID of the intended subnet.", "Сверьте подсети в evo vpc subnets и передайте UUID нужной подсети."))), true
+	}
+	switch len(ids) {
+	case 0:
+		return args, nil
+	case 1:
+		if confirmed {
+			return nil, usageErr("confirm the subnet shown in the preview: pass target.id as subnet_id instead of name",
+				"для подтверждения передайте UUID из предварительного просмотра (target.id) в subnet_id вместо name")
 		}
+		return map[string]any{"subnet_id": ids[0]}, nil
+	default:
+		return nil, clierrors.New(clierrors.CodeUsage,
+			i18n.Tf("multiple subnets named %q: %s", "несколько подсетей с именем %q: %s", name, strings.Join(ids, ", ")),
+			i18n.T("Check list_subnets and pass the UUID of the intended subnet.", "Сверьте подсети в evo vpc subnets и передайте UUID нужной подсети."))
 	}
 }
 
@@ -299,7 +325,13 @@ func (s *Registry) withSubnetDeleteID(next Handler) Handler {
 func (s *Registry) planSubnetDelete(ctx context.Context, args map[string]any) (*Plan, error) {
 	id := stringArg(args, "subnet_id")
 	if id == "" {
-		return nil, usageErr("'subnet_id' is required (from list_subnets)", "нужен 'subnet_id' (из list_subnets)")
+		name := stringArg(args, "name")
+		if name == "" {
+			return nil, usageErr("subnet_id or name is required", "нужен subnet_id или name")
+		}
+		// subnetDeleteArgs found no subnet with this name in the project.
+		return answered(s.deleteFailedAs("subnet_delete", "name", name, clierrors.New(clierrors.CodeNotFound,
+			i18n.T("no subnet with this name in the project", "в проекте нет подсети с таким именем"), ""))), nil
 	}
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
