@@ -67,11 +67,69 @@ func writeFile(t *testing.T, path, content string, mode os.FileMode) {
 	}
 }
 
-// Release plan 1.5, «Установка автодополнения» (owner's decision 28.10):
-// install.sh puts the completion where each shell finds it without a
-// change to its configuration — fish, bash (bash-completion), zsh into a
-// directory of $fpath in the home — writes no shell's rc file, overwrites
-// only its own files on a second run, and --uninstall removes the
+// cleanToolPath builds a directory with symlinks to the basic POSIX utilities
+// install.sh uses, leaving shells out unless explicitly added by the caller.
+func cleanToolPath(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "tools")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tools := []string{
+		"sh", "uname", "tar", "curl", "wget", "sha256sum", "shasum",
+		"cut", "id", "awk", "cp", "cat", "rm", "mkdir", "dirname",
+		"chmod", "mv", "mktemp", "sed", "grep", "head",
+	}
+	for _, name := range tools {
+		p, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		if err := os.Symlink(p, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// installShFunctions writes install.sh without its trailing main invocation so
+// shell tests can source its functions directly.
+func installShFunctions(t *testing.T, dir string) string {
+	t.Helper()
+	src, err := os.ReadFile(filepath.Join("..", "..", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(src), "\n"), "\n")
+	p := filepath.Join(dir, "functions.sh")
+	writeFile(t, p, strings.Join(lines[:len(lines)-1], "\n")+"\n", 0o644)
+	return p
+}
+
+// reportedCompletions parses "Автодополнение <sh>: <path>" lines printed by
+// install.sh so tests can compare reported files with files on disk.
+func reportedCompletions(out string) map[string]string {
+	got := make(map[string]string)
+	const prefix = "Автодополнение "
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(line, prefix)
+		sh, path, ok := strings.Cut(rest, ": ")
+		if !ok || strings.Contains(sh, " ") || !filepath.IsAbs(path) {
+			continue
+		}
+		got[path] = sh
+	}
+	return got
+}
+
+// install.sh puts the completion where each installed shell finds it without a
+// change to its configuration — fish, bash (with bash-completion), zsh into a
+// user zsh directory of $fpath in the home — writes no shell's rc file,
+// overwrites only its own files on a second run, and --uninstall removes the
 // binaries and those files, nothing else.
 func TestInstallSh_CompletionFilesAndUninstall(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -86,20 +144,25 @@ func TestInstallSh_CompletionFilesAndUninstall(t *testing.T) {
 	home := filepath.Join(tmp, "home")
 	rel := filepath.Join(tmp, "release")
 	fakeRelease(t, rel)
-	// fish is found by its configuration directory; zsh is a fake whose
-	// $fpath holds ~/.zfunc (a directory of the home it may write).
-	// The fish file goes in with no fish binary on PATH: this pins the
-	// behaviour as it is, not as it should be — a completion for a shell
-	// that is not installed (#2038). The fix and this expectation change
-	// together, candidate 1.10 (release plan 1.9, Astra #2103).
 	if err := os.MkdirAll(filepath.Join(home, ".config", "fish"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(home, ".zfunc"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	shims := filepath.Join(tmp, "shims")
-	writeFile(t, filepath.Join(shims, "zsh"), "#!/bin/sh\necho \"$HOME/.zfunc\"\n", 0o755)
+	share := filepath.Join(tmp, "share")
+	writeFile(t, filepath.Join(share, "bash-completion", "bash_completion"), "# bash-completion\n", 0o644)
+
+	pathDir := cleanToolPath(t)
+	bashBin, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(bashBin, filepath.Join(pathDir, "bash")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(pathDir, "fish"), "#!/bin/sh\nexit 0\n", 0o755)
+	writeFile(t, filepath.Join(pathDir, "zsh"), "#!/bin/sh\necho \"$HOME/.zfunc\"\n", 0o755)
 	foreign := filepath.Join(home, ".config", "fish", "completions", "other.fish")
 	writeFile(t, foreign, "# not evo's\n", 0o644)
 
@@ -108,11 +171,17 @@ func TestInstallSh_CompletionFilesAndUninstall(t *testing.T) {
 		// umask 0: the modes of the files are install.sh's, not the umask's.
 		cmd := exec.Command("sh", "-c", `umask 0; exec sh "$0" "$@"`, filepath.Join("..", "..", "install.sh"))
 		cmd.Args = append(cmd.Args, args...)
-		cmd.Env = append(os.Environ(),
-			"HOME="+home, "XDG_DATA_HOME=", "XDG_CONFIG_HOME=",
-			"INSTALL_DIR="+filepath.Join(tmp, "bin"),
-			"CLOUDRU_VM_VERSION=v9.9.9", "CLOUDRU_VM_BASE_URL=file://"+rel,
-			"PATH="+shims+string(os.PathListSeparator)+os.Getenv("PATH"))
+		cmd.Env = []string{
+			"HOME=" + home,
+			"SHELL=/bin/sh",
+			"XDG_DATA_HOME=",
+			"XDG_CONFIG_HOME=",
+			"XDG_DATA_DIRS=" + share,
+			"INSTALL_DIR=" + filepath.Join(tmp, "bin"),
+			"CLOUDRU_VM_VERSION=v9.9.9",
+			"CLOUDRU_VM_BASE_URL=file://" + rel,
+			"PATH=" + pathDir,
+		}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("install.sh %v: %v\n%s", args, err, out)
@@ -154,6 +223,318 @@ func TestInstallSh_CompletionFilesAndUninstall(t *testing.T) {
 	}
 	if !strings.Contains(out, "evo.fish") {
 		t.Errorf("--uninstall does not say what it removed:\n%s", out)
+	}
+}
+
+// #2039: neither completion_files piped to an early-closing reader nor a full
+// install run with SIGPIPE ignored may print "Broken pipe" or "write error" to
+// stderr.
+func TestInstallSh_NoBrokenPipeOnEarlyReaderClose(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("install.sh is for Linux and macOS")
+	}
+	for _, tool := range []string{"sh", "tar", "curl"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("no %s here", tool)
+		}
+	}
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(filepath.Join(home, ".zfunc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	share := filepath.Join(tmp, "share")
+	writeFile(t, filepath.Join(share, "bash-completion", "bash_completion"), "# bash-completion\n", 0o644)
+
+	pathDir := cleanToolPath(t)
+	writeFile(t, filepath.Join(pathDir, "fish"), "#!/bin/sh\nexit 0\n", 0o755)
+	writeFile(t, filepath.Join(pathDir, "bash"), "#!/bin/sh\nexit 0\n", 0o755)
+	// A brief pause in zsh guarantees an early reader (grep -q '^bash ') has
+	// already closed the read end of the pipe before zsh finishes.
+	writeFile(t, filepath.Join(pathDir, "zsh"), "#!/bin/sh\n/bin/sleep 0.05 2>/dev/null || true\necho \"$HOME/.zfunc\"\n", 0o755)
+
+	funcs := installShFunctions(t, tmp)
+	for _, reader := range []string{
+		`completion_files | grep -q '^bash '`,
+		`completion_files | head -n 1 >/dev/null`,
+		`completion_files | :`,
+	} {
+		cmd := exec.Command("sh", "-c", `trap "" PIPE; . "$1"; `+reader, "probe", funcs)
+		cmd.Env = []string{
+			"HOME=" + home,
+			"XDG_DATA_DIRS=" + share,
+			"PATH=" + pathDir,
+		}
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Errorf("%s failed: %v\nstderr: %s", reader, err, stderr.String())
+		}
+		if s := stderr.String(); strings.Contains(s, "Broken pipe") || strings.Contains(s, "write error") || s != "" {
+			t.Errorf("%s wrote to stderr: %q", reader, s)
+		}
+	}
+
+	rel := filepath.Join(tmp, "release")
+	fakeRelease(t, rel)
+	cmd := exec.Command("sh", "-c", `trap "" PIPE; exec sh "$0"`, filepath.Join("..", "..", "install.sh"))
+	cmd.Env = []string{
+		"HOME=" + home,
+		"SHELL=" + filepath.Join(pathDir, "zsh"),
+		"XDG_DATA_DIRS=" + share,
+		"INSTALL_DIR=" + filepath.Join(tmp, "bin"),
+		"CLOUDRU_VM_VERSION=v9.9.9",
+		"CLOUDRU_VM_BASE_URL=file://" + rel,
+		"PATH=" + pathDir,
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("install.sh: %v\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
+	}
+	if s := stderr.String(); strings.Contains(s, "Broken pipe") || strings.Contains(s, "write error") {
+		t.Errorf("install.sh stderr contains pipe write error:\n%s", s)
+	}
+}
+
+// #2046: a shell missing from PATH gets no completion file even if its config
+// directory exists; bash gets a completion file only when bash-completion is
+// installed; foreign app dirs in zsh $fpath (such as ~/.docker/completions) are
+// skipped; and reported completion files match the files written on disk.
+func TestInstallSh_OnlyInstalledShellsAndBashCompletion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("install.sh is for Linux and macOS")
+	}
+	for _, tool := range []string{"sh", "tar", "curl", "bash"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("no %s here", tool)
+		}
+	}
+	tmp := t.TempDir()
+	rel := filepath.Join(tmp, "release")
+	fakeRelease(t, rel)
+
+	pathDir := cleanToolPath(t)
+	bashBin, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(bashBin, filepath.Join(pathDir, "bash")); err != nil {
+		t.Fatal(err)
+	}
+	// zsh reports a writable third-party app directory in $fpath (~/.docker/completions)
+	// and no user zsh directory: install.sh must ignore ~/.docker/completions and use
+	// ~/.local/share/zsh/site-functions instead.
+	zshShim := filepath.Join(pathDir, "zsh")
+	writeFile(t, zshShim, "#!/bin/sh\necho \"$HOME/.docker/completions\"\n", 0o755)
+
+	runCase := func(name string, withBashComp bool) {
+		t.Helper()
+		home := filepath.Join(tmp, name)
+		// Empty ~/.config/fish without fish in PATH, plus writable ~/.docker/completions.
+		if err := os.MkdirAll(filepath.Join(home, ".config", "fish"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(home, ".docker", "completions"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		share := filepath.Join(tmp, name+"-share")
+		if err := os.MkdirAll(share, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if withBashComp {
+			writeFile(t, filepath.Join(share, "bash-completion", "bash_completion"), "# bash-completion\n", 0o644)
+		}
+
+		cmd := exec.Command("sh", filepath.Join("..", "..", "install.sh"))
+		cmd.Env = []string{
+			"HOME=" + home,
+			"SHELL=" + zshShim,
+			"XDG_DATA_HOME=",
+			"XDG_CONFIG_HOME=",
+			"XDG_DATA_DIRS=" + share,
+			"INSTALL_DIR=" + filepath.Join(tmp, name+"-bin"),
+			"CLOUDRU_VM_VERSION=v9.9.9",
+			"CLOUDRU_VM_BASE_URL=file://" + rel,
+			"PATH=" + pathDir,
+		}
+		outBytes, err := cmd.CombinedOutput()
+		out := string(outBytes)
+		if err != nil {
+			t.Fatalf("%s: install.sh failed: %v\n%s", name, err, out)
+		}
+
+		fishFile := filepath.Join(home, ".config", "fish", "completions", "evo.fish")
+		bashFile := filepath.Join(home, ".local", "share", "bash-completion", "completions", "evo")
+		dockerZshFile := filepath.Join(home, ".docker", "completions", "_evo")
+		zshFile := filepath.Join(home, ".local", "share", "zsh", "site-functions", "_evo")
+
+		if _, err := os.Stat(fishFile); err == nil {
+			t.Errorf("%s: fish completion written without fish in PATH: %s", name, fishFile)
+		}
+		if _, err := os.Stat(dockerZshFile); err == nil {
+			t.Errorf("%s: zsh completion written into foreign app dir: %s", name, dockerZshFile)
+		}
+		if _, err := os.Stat(zshFile); err != nil {
+			t.Errorf("%s: zsh completion missing at %s: %v\n%s", name, zshFile, err, out)
+		}
+
+		wantReported := map[string]string{zshFile: "zsh"}
+		if withBashComp {
+			if _, err := os.Stat(bashFile); err != nil {
+				t.Errorf("%s: bash completion missing when bash-completion is installed: %v\n%s", name, err, out)
+			}
+			wantReported[bashFile] = "bash"
+		} else {
+			if _, err := os.Stat(bashFile); err == nil {
+				t.Errorf("%s: bash completion written without bash-completion package: %s\n%s", name, bashFile, out)
+			}
+		}
+
+		gotReported := reportedCompletions(out)
+		if len(gotReported) != len(wantReported) {
+			t.Errorf("%s: reported completions %v != disk completions %v\n%s", name, gotReported, wantReported, out)
+		}
+		for p, sh := range wantReported {
+			if gotReported[p] != sh {
+				t.Errorf("%s: reported[%s] = %q, want %q\n%s", name, p, gotReported[p], sh, out)
+			}
+		}
+	}
+
+	runCase("without-bash-completion", false)
+	runCase("with-bash-completion", true)
+}
+
+// #2047: when ~/.zshrc is a symbolic link (e.g. dotfiles or Home Manager),
+// install.sh neither modifies the target file nor replaces the symlink, and
+// prints manual setup lines instead.
+func TestInstallSh_ZshrcSymlinkUntouched(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("install.sh is for Linux and macOS")
+	}
+	for _, tool := range []string{"sh", "tar", "curl"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("no %s here", tool)
+		}
+	}
+	tmp := t.TempDir()
+	rel := filepath.Join(tmp, "release")
+	fakeRelease(t, rel)
+
+	pathDir := cleanToolPath(t)
+	zshShim := filepath.Join(pathDir, "zsh")
+	writeFile(t, zshShim, "#!/bin/sh\nexit 0\n", 0o755)
+	emptyShare := filepath.Join(tmp, "empty-share")
+	if err := os.MkdirAll(emptyShare, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		content string
+		mode    os.FileMode
+	}{
+		{
+			name:    "writable-dotfiles",
+			content: "# managed by dotfiles\nautoload -Uz compinit && compinit\n",
+			mode:    0o644,
+		},
+		{
+			name:    "readonly-store-with-old-block",
+			content: "# nix store config\n# >>> evo: автодополнение (install.sh; убрать: install.sh --uninstall; не трогать: EVO_ZSHRC=0) >>>\nfpath=(\"$HOME/.local/share/zsh/site-functions\" $fpath)\n# <<< evo <<<\n",
+			mode:    0o444,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := filepath.Join(tmp, tc.name+"-home")
+			dotfiles := filepath.Join(tmp, tc.name+"-dotfiles")
+			if err := os.MkdirAll(home, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(dotfiles, "zshrc")
+			writeFile(t, target, tc.content, tc.mode)
+			if err := os.Chmod(target, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			rc := filepath.Join(home, ".zshrc")
+			if err := os.Symlink(target, rc); err != nil {
+				t.Fatal(err)
+			}
+
+			beforeBytes, err := os.ReadFile(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeLink, err := os.Readlink(rc)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			run := func(args ...string) string {
+				t.Helper()
+				cmd := exec.Command("sh", filepath.Join("..", "..", "install.sh"))
+				cmd.Args = append(cmd.Args, args...)
+				cmd.Env = []string{
+					"HOME=" + home,
+					"SHELL=" + zshShim,
+					"XDG_DATA_DIRS=" + emptyShare,
+					"INSTALL_DIR=" + filepath.Join(tmp, tc.name+"-bin"),
+					"CLOUDRU_VM_VERSION=v9.9.9",
+					"CLOUDRU_VM_BASE_URL=file://" + rel,
+					"PATH=" + pathDir,
+				}
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("install.sh %v: %v\n%s", args, err, out)
+				}
+				return string(out)
+			}
+
+			out := run()
+			assertSymlinkAndTargetUnchanged := func(step string) {
+				t.Helper()
+				fi, err := os.Lstat(rc)
+				if err != nil {
+					t.Fatalf("%s: lstat %s: %v", step, rc, err)
+				}
+				if fi.Mode()&os.ModeSymlink == 0 {
+					t.Fatalf("%s: %s was replaced with a non-symlink (%v)", step, rc, fi.Mode())
+				}
+				gotLink, err := os.Readlink(rc)
+				if err != nil || gotLink != beforeLink {
+					t.Errorf("%s: symlink target = %q (%v), want %q", step, gotLink, err, beforeLink)
+				}
+				afterBytes, err := os.ReadFile(target)
+				if err != nil {
+					t.Fatalf("%s: read target: %v", step, err)
+				}
+				if !bytes.Equal(afterBytes, beforeBytes) {
+					t.Errorf("%s: target content changed:\ngot:  %q\nwant: %q", step, afterBytes, beforeBytes)
+				}
+				backups, _ := filepath.Glob(rc + ".evo-backup*")
+				if len(backups) != 0 {
+					t.Errorf("%s: unexpected backup files: %v", step, backups)
+				}
+			}
+
+			assertSymlinkAndTargetUnchanged("install")
+			zshComp := filepath.Join(home, ".local", "share", "zsh", "site-functions", "_evo")
+			if _, err := os.Stat(zshComp); err != nil {
+				t.Errorf("install: missing zsh completion %s: %v", zshComp, err)
+			}
+			if !strings.Contains(out, `fpath=("$HOME/.local/share/zsh/site-functions" $fpath)`) || !strings.Contains(out, "compdef _evo evo") {
+				t.Errorf("install: missing manual zshrc lines in output:\n%s", out)
+			}
+
+			run("--uninstall")
+			assertSymlinkAndTargetUnchanged("uninstall")
+			if _, err := os.Stat(zshComp); err == nil {
+				t.Errorf("uninstall: left %s", zshComp)
+			}
+		})
 	}
 }
 

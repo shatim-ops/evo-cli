@@ -160,6 +160,79 @@ check "T6: ZDOTDIR — после второго compinit _comps[evo] не пу�
 sh_install "$h" ZDOTDIR="$h/zd" -- --uninstall
 check "T5: ZDOTDIR — --uninstall убирает блок" test "$(cat "$h/zd/.zshrc")" = zd
 
+# #2039: ни установка с игнорируемым SIGPIPE, ни completion_files в пайпе с
+# ранним закрытием читателя не печатают Broken pipe / write error в stderr.
+sed '$d' "$root/install.sh" >"$work/install_funcs.sh"
+mkdir -p "$work/bcomp/bash-completion" "$work/pipe-bin"
+: >"$work/bcomp/bash-completion/bash_completion"
+for u in sh uname tar curl sha256sum shasum cut id awk cp cat rm mkdir dirname chmod mv mktemp sed grep head bash; do
+	if p=$(command -v "$u" 2>/dev/null); then ln -sf "$p" "$work/pipe-bin/$u"; fi
+done
+ln -sf "$zsh" "$work/pipe-bin/zsh"
+printf '#!/bin/sh\nexit 0\n' >"$work/pipe-bin/fish" && chmod +x "$work/pipe-bin/fish"
+# shellcheck disable=SC2016 # $1 раскрывает дочерний sh
+env -i PATH="$work/pipe-bin" HOME="$work/home" XDG_DATA_DIRS="$work/bcomp" \
+	sh -c 'trap "" PIPE; . "$1"; completion_files | grep -q "^bash "; completion_files | head -n 1 >/dev/null' _ "$work/install_funcs.sh" 2>"$work/pipe.err"
+check "#2039: completion_files в пайпе с ранним закрытием — stderr пуст" test ! -s "$work/pipe.err"
+
+h="$work/home-pipe"
+mkdir -p "$h"
+# shellcheck disable=SC2016 # $1 раскрывает дочерний sh
+env -i PATH="$work/pipe-bin" HOME="$h" SHELL="$zsh" XDG_DATA_DIRS="$work/bcomp" INSTALL_DIR="$work/bin" \
+	CLOUDRU_VM_VERSION=v9.9.9 CLOUDRU_VM_BASE_URL="file://$work/rel" \
+	sh -c 'trap "" PIPE; exec sh "$1"' _ "$root/install.sh" >"$work/pipe-install.out" 2>"$work/pipe-install.err"
+if grep -qE 'Broken pipe|write error' "$work/pipe-install.err"; then
+	failed+=("#2039: install.sh напечатал Broken pipe в stderr")
+fi
+
+# #2046: чистый HOME из zsh с пустым ~/.config/fish без fish в PATH, каталогом
+# чужого приложения ~/.docker/completions в $fpath и bash без bash-completion
+# (затем с bash-completion).
+mkdir -p "$work/nofish-bin" "$work/no-bcomp"
+for u in sh uname tar curl sha256sum shasum cut id awk cp cat rm mkdir dirname chmod mv mktemp sed grep bash; do
+	if p=$(command -v "$u" 2>/dev/null); then ln -sf "$p" "$work/nofish-bin/$u"; fi
+done
+ln -sf "$zsh" "$work/nofish-bin/zsh"
+
+h="$work/home-2046-nobc"
+mkdir -p "$h/.config/fish" "$h/.docker/completions"
+# shellcheck disable=SC2016 # $HOME и $fpath раскрывает zsh при чтении ~/.zshenv
+printf 'fpath=("$HOME/.docker/completions" $fpath)\n' >"$h/.zshenv"
+env -i PATH="$work/nofish-bin" HOME="$h" SHELL="$zsh" XDG_DATA_DIRS="$work/no-bcomp" INSTALL_DIR="$work/bin" \
+	CLOUDRU_VM_VERSION=v9.9.9 CLOUDRU_VM_BASE_URL="file://$work/rel" \
+	sh "$root/install.sh" >"$work/install.log" 2>&1
+check "#2046: без fish в PATH evo.fish не создан даже при ~/.config/fish" test ! -e "$h/.config/fish/completions/evo.fish"
+check "#2046: без bash-completion файл дополнения bash не создан" test ! -e "$h/.local/share/bash-completion/completions/evo"
+check "#2046: чужой каталог ~/.docker/completions из \$fpath пропущен" test ! -e "$h/.docker/completions/_evo"
+check "#2046: дополнение zsh установлено в site-functions" test -f "$h/.local/share/zsh/site-functions/_evo"
+
+h="$work/home-2046-bc"
+mkdir -p "$h/.config/fish"
+env -i PATH="$work/nofish-bin" HOME="$h" SHELL="$zsh" XDG_DATA_DIRS="$work/bcomp" INSTALL_DIR="$work/bin" \
+	CLOUDRU_VM_VERSION=v9.9.9 CLOUDRU_VM_BASE_URL="file://$work/rel" \
+	sh "$root/install.sh" >"$work/install.log" 2>&1
+check "#2046: с bash-completion файл дополнения bash создан" test -f "$h/.local/share/bash-completion/completions/evo"
+check "#2046: с bash-completion и без fish в PATH evo.fish не создан" test ! -e "$h/.config/fish/completions/evo.fish"
+
+# #2047: символьная ссылка ~/.zshrc — ни ссылка, ни целевой файл не меняются,
+# в выводе есть строки для ручного подключения.
+h="$work/home-symlink"
+mkdir -p "$h" "$work/dotfiles"
+printf '# dotfiles zshrc\nautoload -Uz compinit && compinit\n' >"$work/dotfiles/zshrc"
+cp "$work/dotfiles/zshrc" "$work/dotfiles.before"
+ln -s "$work/dotfiles/zshrc" "$h/.zshrc"
+link_before=$(readlink "$h/.zshrc")
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp"
+check "#2047: ~/.zshrc остаётся символьной ссылкой" test -L "$h/.zshrc"
+check "#2047: цель ссылки ~/.zshrc не изменилась" test "$(readlink "$h/.zshrc")" = "$link_before"
+check "#2047: содержимое целевого файла байт в байт прежнее" cmp -s "$work/dotfiles/zshrc" "$work/dotfiles.before"
+check "#2047: в выводе напечатана строка fpath для ручного подключения" grep -q 'fpath.*zsh/site-functions' "$work/install.log"
+check "#2047: _evo установлен в site-functions" test -f "$h/.local/share/zsh/site-functions/_evo"
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp" -- --uninstall
+check "#2047: после --uninstall ссылка ~/.zshrc сохранена" test -L "$h/.zshrc"
+check "#2047: после --uninstall целевой файл байт в байт прежний" cmp -s "$work/dotfiles/zshrc" "$work/dotfiles.before"
+check "#2047: --uninstall убрал _evo" test ! -e "$h/.local/share/zsh/site-functions/_evo"
+
 if [ "$PENDING" = 1 ]; then
 	if [ ${#failed[@]} -eq 0 ]; then
 		echo "install_zsh_test: все условия T5–T6 выполнены — снимите PENDING (Closes by 1.7)" >&2
