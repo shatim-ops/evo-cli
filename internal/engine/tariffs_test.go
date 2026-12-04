@@ -49,7 +49,7 @@ func TestPrice_UnpricedLinksTariff(t *testing.T) {
 	// A priced preview has no tariff link: the price is the answer.
 	p := CreatePreview{Resource: ResourceDisk, Disk: &deployplan.DiskSpec{SizeGB: 10, Type: "SSD"}}
 	p.Price()
-	if p.Cost == nil || p.TariffURL != "" || p.CostNote != costNote {
+	if p.Cost == nil || p.TariffURL != "" || !strings.HasPrefix(p.CostNote, costNote+".") || !strings.Contains(p.CostNote, "unavailable") {
 		t.Errorf("disk: cost %v, tariff %q, note %q", p.Cost, p.TariffURL, p.CostNote)
 	}
 }

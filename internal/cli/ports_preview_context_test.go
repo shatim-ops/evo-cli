@@ -100,3 +100,34 @@ func TestPortsPreviewContextAcrossCLIAndMCP(t *testing.T) {
 		})
 	}
 }
+
+func TestPortsConfirmedRuleTables(t *testing.T) {
+	const group = "00000000-0000-0000-0000-0000000000c1"
+	world, _ := withJSONWorld(t)
+	for _, op := range []struct{ command, fixture, section, port, cidr, ruleID string }{
+		{"open-ports", "sg_rule_create", "CREATED_RULES", "8443", "10.0.0.0/8", parityVM},
+		{"close-ports", "sg_rule_delete", "DELETED_RULES", "8080", "0.0.0.0/0", parityNIC},
+	} {
+		for _, loc := range []struct{ lang, portHeader string }{{"ru", "Порт"}, {"en", "PORT"}} {
+			t.Run(op.command+"/"+loc.lang, func(t *testing.T) {
+				_, restore := paritySetup[op.fixture](t, world)
+				t.Cleanup(restore)
+				t.Setenv("EVO_LANG", loc.lang)
+				i18n.SetLang(loc.lang)
+				t.Cleanup(func() { i18n.SetLang(i18n.EN) })
+				newProcess()
+				code, out, errOut := runCLI(t, "", "vpc", op.command, group, "--port", op.port, "--cidr", op.cidr, "--yes")
+				if code != 0 {
+					t.Fatalf("exit %d: %s", code, errOut)
+				}
+				_, table, found := strings.Cut(out, op.section+":\n")
+				lines := strings.Split(table, "\n")
+				if !found || len(lines) < 2 ||
+					!slices.Equal(strings.Fields(lines[0]), []string{"ID", loc.portHeader}) ||
+					!slices.Equal(strings.Fields(lines[1]), []string{op.ruleID, op.port}) {
+					t.Errorf("want %s table with %q header and rule %s for port %s:\n%s", op.section, loc.portHeader, op.ruleID, op.port, out)
+				}
+			})
+		}
+	}
+}

@@ -291,7 +291,7 @@ func TestDiskCreatePreview_Russian(t *testing.T) {
 		"  проект:     " + pvProject + " (из CLOUDRU_PROJECT_ID)\n",
 		"  зона:       ru.AZ-1 (" + pvZone + ")\n",
 		"  диск:       20 ГБ, тип SSD\n",
-		"  цена:       ~228.40 RUB в месяц (диск), оценка по тарифной карте evo, а не счёт\n",
+		"  цена:       ~228.40 RUB в месяц (диск), оценка по тарифной карте evo, а не счёт. Общая цена в час (total_hourly_rub) недоступна, вычисления в час (hourly_rub) 0 RUB.\n",
 		"  цена API:   не получена (price-calculation: not in this fake), показана оценка\n",
 	})
 	assertNoJargon(t, errOut)

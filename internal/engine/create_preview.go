@@ -255,19 +255,17 @@ func (p *CreatePreview) Price() {
 	switch {
 	case p.Resource == ResourceVM && p.VM != nil && p.VM.Flavor.VCPUs > 0:
 		cost := deployplan.EstimateVM(*p.VM, p.PublicIP == nil || *p.PublicIP)
-		p.Cost = &cost
+		p.Cost, p.CostNote = &cost, costNote
+		return
 	case p.Resource == ResourceDisk && p.Disk != nil && p.Disk.SizeGB > 0 && p.Disk.Type != "":
 		cost := pricing.EstimateDisk(p.Disk.SizeGB, p.Disk.Type)
-		p.Cost = &cost
+		p.Cost, p.CostNote = &cost, diskCostNote(costNote, cost)
+		return
 	case p.Resource == ResourcePGCluster && p.PG != nil && p.PG.CPU > 0 && p.PG.RAMGB > 0:
 		// By the public tariff, which may move: the note names its date and
 		// the preview its page (Ц-10).
 		cost := pricing.EstimatePG(*p.PG)
 		p.Cost, p.CostNote, p.TariffURL = &cost, pgCostNote, tariffs[p.Resource]
-		return
-	}
-	if p.Cost != nil {
-		p.CostNote = costNote
 		return
 	}
 	p.CostNote, p.TariffURL = notPriced, tariffs[p.Resource]
@@ -286,6 +284,14 @@ func (p *CreatePreview) Price() {
 	if p.Resource == ResourceDisk && p.Disk != nil && p.Disk.Type == "" {
 		p.CostNote = "not estimated: the disk type is chosen by the platform"
 	}
+}
+
+func diskCostNote(source string, cost pricing.Estimate) string {
+	note := source + ". hourly_rub is the hourly compute cost. total_hourly_rub is the hourly total"
+	if cost.TotalHourlyRub == 0 {
+		note += ", which is unavailable for this estimate"
+	}
+	return note + "."
 }
 
 // priceFromAPI prices a VM or a disk preview that has talked to the cloud:
@@ -309,7 +315,7 @@ func (p *CreatePreview) priceFromAPI(ctx context.Context, cloud provision.CloudA
 	case err == nil:
 		note := apiCostNote
 		if cost.Source == pricing.SourceAPIDisk {
-			note = apiDiskCostNote
+			note = diskCostNote(apiDiskCostNote, cost)
 		}
 		p.Cost, p.CostNote, p.TariffURL = &cost, note, ""
 	case p.Cost != nil:
@@ -968,8 +974,15 @@ func createCostLines(p CreatePreview) []string {
 				"~%.2f %s в месяц: узлы %.2f, хранилище %.2f (~%.4f %s в час); оценка по тарифу от %s, не счёт: %s",
 				c.TotalMonthlyRub, c.Currency, c.ComputeMonthlyRub, c.DiskMonthlyRub, c.TotalHourlyRub, c.Currency, pricing.PGTariffDate, p.TariffURL)}
 		}
-		lines := []string{previewLabel("cost", "цена") + i18n.Tf("~%.2f %s/month (disk), %s", "~%.2f %s в месяц (диск), %s",
-			p.Cost.TotalMonthlyRub, p.Cost.Currency, costNoteFor(*p.Cost))}
+		c := p.Cost
+		total := i18n.T("Hourly total (total_hourly_rub) unavailable", "Общая цена в час (total_hourly_rub) недоступна")
+		if c.TotalHourlyRub != 0 {
+			total = i18n.Tf("Hourly total (total_hourly_rub) %g %s", "Общая цена в час (total_hourly_rub) %g %s", c.TotalHourlyRub, c.Currency)
+		}
+		lines := []string{previewLabel("cost", "цена") + i18n.Tf(
+			"~%.2f %s/month (disk), %s. %s, hourly compute (hourly_rub) %g %s.",
+			"~%.2f %s в месяц (диск), %s. %s, вычисления в час (hourly_rub) %g %s.",
+			c.TotalMonthlyRub, c.Currency, costNoteFor(*c), total, c.HourlyRub, c.Currency)}
 		if p.Cost.PriceAPIError != "" {
 			lines = append(lines, previewLabel("API price", "цена API")+i18n.Tf("none (%s), the estimate is shown",
 				"не получена (%s), показана оценка", p.Cost.PriceAPIError))

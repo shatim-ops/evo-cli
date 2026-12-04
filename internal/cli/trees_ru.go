@@ -76,6 +76,7 @@ var moreColumnHeaderRU = map[string]string{
 	"values":               "Значения",
 	"ttl":                  "TTL",
 	"vpc_id":               "VPC",
+	"port":                 "Порт",
 	"nat_type":             "Тип NAT",
 	"availability_zone":    "Зона",
 	"availability_zone_id": "ID зоны",
