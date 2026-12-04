@@ -25,7 +25,6 @@ var linkOnly = map[string]string{
 	"internal/cli/agent_clients.go: code.visualstudio.com":   "the docs of an MCP client, printed by evo agent setup",
 	"internal/cli/agent_clients.go: geminicli.com":           "the docs of an MCP client, printed by evo agent setup",
 	"internal/cli/agent_clients.go: developers.openai.com":   "the docs of an MCP client, printed by evo agent setup",
-	"internal/cli/agent_clients.go: opencode.ai":             "the docs of an MCP client, printed by evo agent setup",
 	"internal/cli/agent_clients.go: modelcontextprotocol.io": "the docs of an MCP client (Claude Desktop), printed by evo agent setup",
 	"internal/cli/agent_clients.go: evo":                     "a placeholder entry whose keys evo owns in a client's config, never a request",
 	"internal/product/product.go: t.me":                      "the feedback links of evo --help and README",

@@ -401,8 +401,10 @@ evo agent [flags]
 Другой клиент: --print json или --print toml печатает готовый документ в stdout
 и ничего не пишет на диск. Без --client флаг --print json выводит общую схему
 mcpServers.<имя> ({"command": "evo", "args": [...]}), а --print toml —
-[mcp_servers.<имя>]. С --client <клиент> --print json|toml печатается схема
-выбранного клиента:
+[mcp_servers.<имя>]. С --client <клиент> флаг --print в родном формате клиента
+(json, а у codex — toml) печатает его собственную схему; в другом формате
+помещает поля записи этого клиента (включая полный путь или тип транспорта) в
+общую секцию mcpServers.<имя> или [mcp_servers.<имя>]:
   mcpServers.<имя>     "command" + "args"                      (--print json)
   servers.<имя>        "type": "stdio", "command" + "args"     (--client vscode --print json)
   mcp.servers.<имя>    "type": "local", "command": [cmd, ...]  (--client opencode --print json)

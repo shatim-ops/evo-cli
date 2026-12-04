@@ -10,7 +10,7 @@
           "--toolsets",
           "deploy,vm,vpc,disk,image,auth"
         ],
-        "disabled": false
+        /* mine */ "disabled": false
       }
     }
   }

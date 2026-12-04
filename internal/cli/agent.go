@@ -212,8 +212,10 @@ default for codex):
 Another client: --print json or --print toml prints a valid document on stdout
 and writes nothing. Without --client, --print json uses the common
 mcpServers.<name> schema ({"command": "evo", "args": [...]}), and --print toml
-uses [mcp_servers.<name>]. With --client <client> --print json|toml, it prints
-that client's own schema:
+uses [mcp_servers.<name>]. With --client <client>, --print in that client's
+format (json, or toml for codex) prints its own schema; in the other format it
+places that client's entry fields (including a full path or transport type)
+under mcpServers.<name> or [mcp_servers.<name>]:
   mcpServers.<name>    "command" + "args"                      (--print json)
   servers.<name>       "type": "stdio", "command" + "args"     (--client vscode --print json)
   mcp.servers.<name>   "type": "local", "command": [cmd, ...]  (--client opencode --print json)
@@ -252,8 +254,10 @@ leaves the client's evo entry as it is (a server set up with other toolsets).`,
 Другой клиент: --print json или --print toml печатает готовый документ в stdout
 и ничего не пишет на диск. Без --client флаг --print json выводит общую схему
 mcpServers.<имя> ({"command": "evo", "args": [...]}), а --print toml —
-[mcp_servers.<имя>]. С --client <клиент> --print json|toml печатается схема
-выбранного клиента:
+[mcp_servers.<имя>]. С --client <клиент> флаг --print в родном формате клиента
+(json, а у codex — toml) печатает его собственную схему; в другом формате
+помещает поля записи этого клиента (включая полный путь или тип транспорта) в
+общую секцию mcpServers.<имя> или [mcp_servers.<имя>]:
   mcpServers.<имя>     "command" + "args"                      (--print json)
   servers.<имя>        "type": "stdio", "command" + "args"     (--client vscode --print json)
   mcp.servers.<имя>    "type": "local", "command": [cmd, ...]  (--client opencode --print json)
@@ -348,9 +352,10 @@ func (o agentSetupOptions) server(c agentClient) (agentServer, error) {
 
 // releasedEntry tells the client's file whose evo entry is the one the
 // released evo wrote with the same options and its default groups; nil
-// when the entry does not name the groups (--http).
+// when the client had no entry in that release or the entry does not name
+// the groups (--http).
 func (c agentClient) releasedEntry(s agentServer) func(old []byte) bool {
-	if s.spec.url != "" || !slices.Equal(s.toolsets, defaultToolsets) {
+	if !c.legacyDefault || s.spec.url != "" || !slices.Equal(s.toolsets, defaultToolsets) {
 		return nil
 	}
 	s.toolsets = releasedDefaultToolsets
@@ -491,7 +496,19 @@ func runAgentSetup(cmd *cobra.Command, o agentSetupOptions) error {
 			return clerrors.New(clerrors.CodeUsage, i18n.T("--skill writes a file, --print writes none", "--skill пишет файл, а --print не пишет ничего"),
 				i18n.T("Print the rules with 'evo agent skill'.", "Правила печатает 'evo agent skill'."))
 		}
-		return printAgentEntry(cmd, printer, c, srv, format)
+		if o.scope != "" {
+			if o.scope != string(scopeProject) && o.scope != string(scopeUser) {
+				return clerrors.New(clerrors.CodeUsage, i18n.T("--scope: project or user", "--scope: project или user"), "")
+			}
+			if c.name != "" && len(c.config) > 0 {
+				if _, hasScope := c.config[agentScope(o.scope)]; !hasScope {
+					return clerrors.New(clerrors.CodeUsage,
+						i18n.Tf("%s has no %s configuration", "у %s нет настроек уровня %s", c.title, o.scope),
+						i18n.Tf("Leave out --scope, or print the entry without --scope: --print %s", "Уберите --scope или напечатайте запись без --scope: --print %s", format))
+				}
+			}
+		}
+		return printAgentEntry(cmd, printer, c, srv, format, o.scope)
 	}
 
 	scope, err := c.scopeFor(o.scope)
@@ -563,16 +580,12 @@ func runAgentSetup(cmd *cobra.Command, o agentSetupOptions) error {
 }
 
 // printAgentEntry prints the client's entry in format and writes nothing.
-func printAgentEntry(cmd *cobra.Command, printer *output.Printer, c agentClient, srv agentServer, format string) error {
+func printAgentEntry(cmd *cobra.Command, printer *output.Printer, c agentClient, srv agentServer, format, scope string) error {
 	if format != string(formatJSON) && format != string(formatTOML) {
 		return clerrors.New(clerrors.CodeUsage, i18n.T("--print: json or toml", "--print: json или toml"), "")
 	}
-	renderClient := c
-	if configFormat(format) != c.format {
-		renderClient = genericClient(configFormat(format))
-	}
-	entry, placeholder := renderClient.entry(srv.spec)
-	doc := renderClient.render(configFormat(format), entry)
+	entry, placeholder := c.entry(srv.spec)
+	doc := c.render(configFormat(format), entry)
 	if printer.IsJSON() {
 		// One JSON document on stdout, whatever the format printed.
 		out := map[string]string{"format": format, "config": string(doc)}
@@ -584,31 +597,61 @@ func printAgentEntry(cmd *cobra.Command, printer *output.Printer, c agentClient,
 	if _, err := cmd.OutOrStdout().Write(doc); err != nil {
 		return err
 	}
-	if len(c.config) > 0 && configFormat(format) == c.format {
-		printClientFilesHint(printer, c)
+	if len(c.config) > 0 {
+		printClientFilesHint(printer, c, scope, configFormat(format))
 	}
-	if renderClient.servers == sharedServers[formatJSON] && c.name != "gigaagent" {
+	switch {
+	case format == string(formatJSON) && (c.name == "" || (c.servers == sharedServers[formatJSON] && c.name != "gigaagent")):
 		printer.Hint(i18n.T(
 			"For a client with another schema, keep the same command and arguments: servers.<name> with \"type\": \"stdio\" (--client vscode --print json), mcp.servers.<name> with \"type\": \"local\" and \"command\": [cmd, ...] (--client opencode --print json), or [mcp_servers.<name>] (--print toml).",
 			"Для клиента с другой схемой сохраните команду и аргументы: servers.<имя> с \"type\": \"stdio\" (--client vscode --print json), mcp.servers.<имя> с \"type\": \"local\" и \"command\": [команда, ...] (--client opencode --print json) или [mcp_servers.<имя>] (--print toml)."))
+	case format == string(formatTOML) && c.name == "":
+		printer.Hint(i18n.T(
+			"For a client with another schema, keep the same command and arguments: mcpServers.<name> (--print json), servers.<name> with \"type\": \"stdio\" (--client vscode --print json), or mcp.servers.<name> with \"type\": \"local\" and \"command\": [cmd, ...] (--client opencode --print json).",
+			"Для клиента с другой схемой сохраните команду и аргументы: mcpServers.<имя> (--print json), servers.<имя> с \"type\": \"stdio\" (--client vscode --print json) или mcp.servers.<имя> с \"type\": \"local\" и \"command\": [команда, ...] (--client opencode --print json)."))
 	}
 	agentHints(printer, c, srv, placeholder)
 	return nil
 }
 
-// printClientFilesHint names the configuration file(s) of a known client when
-// its entry is printed instead of written.
-func printClientFilesHint(p *output.Printer, c agentClient) {
+// printClientFilesHint names the actual configuration file(s) of a known client
+// when its entry is printed instead of written.
+func printClientFilesHint(p *output.Printer, c agentClient, scope string, printed configFormat) {
+	resolve := func(f clientFile) string {
+		if path, err := f.path(); err == nil {
+			return path
+		}
+		return f.shown()
+	}
+	if scope != "" {
+		target := resolve(c.config[agentScope(scope)])
+		if printed == c.format {
+			p.Hint(i18n.Tf("%s reads %s.", "%s читает %s.", c.title, target))
+		} else {
+			p.Hint(i18n.Tf("%s reads %s (%s); the entry above uses the %s form.",
+				"%s читает %s (%s); выше напечатана форма %s.", c.title, target, c.format, printed))
+		}
+		return
+	}
 	project, hasProject := c.config[scopeProject]
 	user, hasUser := c.config[scopeUser]
 	switch {
-	case hasProject && hasUser:
+	case hasProject && hasUser && printed == c.format:
 		p.Hint(i18n.Tf("%s reads %s (project) or %s (user).",
-			"%s читает %s (проект) или %s (пользователь).", c.title, project.shown(), user.shown()))
+			"%s читает %s (проект) или %s (пользователь).", c.title, resolve(project), resolve(user)))
+	case hasProject && hasUser:
+		p.Hint(i18n.Tf("%s reads %s (project) or %s (user) in %s; the entry above uses the %s form.",
+			"%s читает %s (проект) или %s (пользователь) в формате %s; выше напечатана форма %s.", c.title, resolve(project), resolve(user), c.format, printed))
+	case hasUser && printed == c.format:
+		p.Hint(i18n.Tf("%s reads %s.", "%s читает %s.", c.title, resolve(user)))
 	case hasUser:
-		p.Hint(i18n.Tf("%s reads %s.", "%s читает %s.", c.title, user.shown()))
+		p.Hint(i18n.Tf("%s reads %s (%s); the entry above uses the %s form.",
+			"%s читает %s (%s); выше напечатана форма %s.", c.title, resolve(user), c.format, printed))
+	case hasProject && printed == c.format:
+		p.Hint(i18n.Tf("%s reads %s.", "%s читает %s.", c.title, resolve(project)))
 	case hasProject:
-		p.Hint(i18n.Tf("%s reads %s.", "%s читает %s.", c.title, project.shown()))
+		p.Hint(i18n.Tf("%s reads %s (%s); the entry above uses the %s form.",
+			"%s читает %s (%s); выше напечатана форма %s.", c.title, resolve(project), c.format, printed))
 	}
 }
 

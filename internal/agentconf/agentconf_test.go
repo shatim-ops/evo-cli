@@ -41,9 +41,12 @@ func TestJSON(t *testing.T) {
 		{name: "replaced: evo's keys first, the user's kept, evo's not in the entry gone", state: Replaced,
 			old:  "{\n  \"mcpServers\": {\n    \"evo\": {\n      \"type\": \"http\",\n      \"env\": {\"A\": \"1\"},\n      \"url\": \"http://x/mcp\",\n      \"timeout\": 60\n    }\n  }\n}\n",
 			want: "{\n  \"mcpServers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      \"env\": {\n        \"A\": \"1\"\n      },\n      \"timeout\": 60\n    }\n  }\n}\n"},
-		{name: "replaced in JSONC: the user's keys kept", comments: true, state: Replaced,
+		{name: "replaced in JSONC: the user's keys and comments kept", comments: true, state: Replaced,
 			old:  "{\"servers\": {\"evo\": {\"command\": \"old\", /* mine */ \"disabled\": false,},},}",
-			want: "{\"servers\": {\"evo\": {\"command\":\"evo\",\"args\":[\"mcp\",\"--toolsets\",\"vm\"],\"disabled\":false},},}"},
+			want: "{\"servers\": {\"evo\": {\"command\":\"evo\",\"args\":[\"mcp\",\"--toolsets\",\"vm\"], /* mine */ \"disabled\":false},},}"},
+		{name: "replaced in pretty JSONC: line and block comments before user keys kept", comments: true, state: Replaced,
+			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"old\",\n      // keep disabled\n      /* mine */ \"disabled\": false\n    }\n  }\n}\n",
+			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      // keep disabled\n      /* mine */ \"disabled\": false\n    }\n  }\n}\n"},
 		{name: "JSONC with CRLF: a line comment keeps its line ending", comments: true, state: Added,
 			old:  "{\r\n  \"servers\": {\r\n    \"x\": {\"command\": \"x\"} // mine\r\n  }\r\n}\r\n",
 			want: "{\r\n  \"servers\": {\r\n    \"x\": {\"command\": \"x\"},\r\n    \"evo\": {\r\n      \"command\": \"evo\",\r\n      \"args\": [\r\n        \"mcp\",\r\n        \"--toolsets\",\r\n        \"vm\"\r\n      ]\r\n    } // mine\r\n  }\r\n}\r\n"},
@@ -62,6 +65,17 @@ func TestJSON(t *testing.T) {
 			}
 			if r.State != tc.state || string(r.Data) != tc.want {
 				t.Errorf("state %d, got:\n%s\nwant:\n%s", r.State, r.Data, tc.want)
+			}
+			if tc.comments && tc.state == Replaced {
+				again, err := JSON(r.Data, servers, "evo", evo, owned, true)
+				if err != nil || again.State != Same || string(again.Data) != tc.want {
+					t.Errorf("repeat after JSONC replace: state %d, err %v, got:\n%s", again.State, err, again.Data)
+				}
+				next := Entry{{"command", "evo"}, {"args", []string{"mcp", "--toolsets", "k8s"}}}
+				second, err := JSON(r.Data, servers, "evo", next, owned, true)
+				if err != nil || second.State != Replaced || !strings.Contains(string(second.Data), "/* mine */") {
+					t.Errorf("second JSONC replace lost user comment: state %d, err %v, got:\n%s", second.State, err, second.Data)
+				}
 			}
 		})
 	}

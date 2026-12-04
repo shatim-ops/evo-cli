@@ -151,60 +151,71 @@ func TestAgentClients_WriteWhereTheClientReads(t *testing.T) {
 }
 
 // holdsEvoEntry: the file has the evo entry under the client's servers key,
-// and the entry runs evo mcp (command + args, a single command array, or the
-// TOML table).
+// and the entry runs evo mcp with strictly typed string arguments (command +
+// args, a single command string array without args, or the TOML table).
 func holdsEvoEntry(c agentClient, data []byte) bool {
 	if c.format == formatTOML {
 		text := string(data)
 		return strings.Count(text, "["+c.servers+"."+mcpServerName+"]") == 1 && strings.Contains(text, `"mcp"`)
 	}
-	var doc map[string]any
-	if json.Unmarshal(data, &doc) != nil {
-		return false
-	}
-	cur := doc
+	cur := data
 	for _, k := range strings.Split(c.servers, ".") {
-		next, ok := cur[k].(map[string]any)
+		var m map[string]json.RawMessage
+		if json.Unmarshal(cur, &m) != nil {
+			return false
+		}
+		next, ok := m[k]
 		if !ok {
 			return false
 		}
 		cur = next
 	}
-	entry, ok := cur[mcpServerName].(map[string]any)
+	if c.commandArgv {
+		var servers map[string]struct {
+			Type    string   `json:"type"`
+			Command []string `json:"command"`
+			Args    any      `json:"args"`
+		}
+		if json.Unmarshal(cur, &servers) != nil {
+			return false
+		}
+		e, ok := servers[mcpServerName]
+		if !ok || e.Args != nil {
+			return false
+		}
+		if c.stdioType != "" && e.Type != c.stdioType {
+			return false
+		}
+		return len(e.Command) >= 2 && e.Command[0] != "" && slices.Contains(e.Command[1:], "mcp")
+	}
+	var servers map[string]struct {
+		Type    string   `json:"type"`
+		Command string   `json:"command"`
+		Args    []string `json:"args"`
+	}
+	if json.Unmarshal(cur, &servers) != nil {
+		return false
+	}
+	e, ok := servers[mcpServerName]
 	if !ok {
 		return false
 	}
-	if c.stdioType != "" && entry["type"] != c.stdioType {
+	if c.stdioType != "" && e.Type != c.stdioType {
 		return false
 	}
-	if c.commandArgv {
-		if _, hasArgs := entry["args"]; hasArgs {
-			return false
-		}
-		rawCmd, ok := entry["command"].([]any)
-		if !ok || len(rawCmd) < 2 {
-			return false
-		}
-		bin, _ := rawCmd[0].(string)
-		var rest []string
-		for _, a := range rawCmd[1:] {
-			s, ok := a.(string)
-			if !ok {
-				return false
-			}
-			rest = append(rest, s)
-		}
-		return bin != "" && slices.Contains(rest, "mcp")
+	return e.Command != "" && slices.Contains(e.Args, "mcp")
+}
+
+func TestHoldsEvoEntry_StrictTypes(t *testing.T) {
+	cursor := mustClient(t, "cursor")
+	if holdsEvoEntry(cursor, []byte(`{"mcpServers": {"evo": {"command": "evo", "args": ["mcp", 42]}}}`)) {
+		t.Error("cursor accepted non-string element in args")
 	}
-	bin, _ := entry["command"].(string)
-	rawArgs, ok := entry["args"].([]any)
-	if !ok || bin == "" {
-		return false
+	opencode := mustClient(t, "opencode")
+	if holdsEvoEntry(opencode, []byte(`{"mcp": {"servers": {"evo": {"type": "local", "command": ["evo", "mcp", 42]}}}}`)) {
+		t.Error("opencode accepted non-string element in command")
 	}
-	for _, a := range rawArgs {
-		if a == "mcp" {
-			return true
-		}
+	if holdsEvoEntry(opencode, []byte(`{"mcp": {"servers": {"evo": {"type": "local", "command": ["evo", "mcp"], "args": ["mcp"]}}}}`)) {
+		t.Error("opencode accepted forbidden args field")
 	}
-	return false
 }

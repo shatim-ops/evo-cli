@@ -173,6 +173,10 @@ type agentClient struct {
 	// readOnly: --read-only by default (В-4) — the client is an agent
 	// nobody watches, which sets confirmed=true itself.
 	readOnly bool
+	// legacyDefault: an earlier release of evo wrote releasedDefaultToolsets
+	// (before auth joined defaultToolsets) for this client, so that exact
+	// entry is upgraded without --force. False for clients added in 1.10+.
+	legacyDefault bool
 	// reloadEN, reloadRU: how the client picks up a file change, when not
 	// the generic restart/reload hint.
 	reloadEN, reloadRU string
@@ -184,7 +188,7 @@ type agentClient struct {
 var agentClients = []agentClient{
 	{
 		name: "claude-code", title: "Claude Code", docs: "https://code.claude.com/docs/en/mcp",
-		format: formatJSON, servers: "mcpServers",
+		format: formatJSON, servers: "mcpServers", legacyDefault: true,
 		config: map[agentScope]clientFile{scopeProject: {base: inWorkDir, rel: ".mcp.json"}, scopeUser: {base: inHome, rel: ".claude.json"}},
 		skill: map[agentScope]skillFile{
 			scopeProject: {clientFile{base: inWorkDir, rel: ".claude/skills/evo/SKILL.md"}, true},
@@ -194,21 +198,21 @@ var agentClients = []agentClient{
 	},
 	{
 		name: "cursor", title: "Cursor", docs: "https://cursor.com/docs/context/mcp",
-		format: formatJSON, servers: "mcpServers",
+		format: formatJSON, servers: "mcpServers", legacyDefault: true,
 		config: map[agentScope]clientFile{scopeProject: {base: inWorkDir, rel: ".cursor/mcp.json"}, scopeUser: {base: inHome, rel: ".cursor/mcp.json"}},
 		skill:  map[agentScope]skillFile{scopeProject: {clientFile{base: inWorkDir, rel: "AGENTS.md"}, false}},
 		urlKey: "url", tokenRef: "${env:%s}",
 	},
 	{
 		name: "vscode", title: "VS Code", docs: "https://code.visualstudio.com/docs/copilot/reference/mcp-configuration",
-		format: formatJSON, servers: "servers", comments: true,
+		format: formatJSON, servers: "servers", comments: true, legacyDefault: true,
 		config:    map[agentScope]clientFile{scopeProject: {base: inWorkDir, rel: ".vscode/mcp.json"}, scopeUser: {base: inUserConfig, rel: "Code/User/mcp.json"}},
 		skill:     map[agentScope]skillFile{scopeProject: {clientFile{base: inWorkDir, rel: "AGENTS.md"}, false}},
 		stdioType: "stdio", httpType: "http", urlKey: "url", tokenRef: "${env:%s}",
 	},
 	{
 		name: "gemini", title: "Gemini CLI", docs: "https://geminicli.com/docs/tools/mcp-server/",
-		format: formatJSON, servers: "mcpServers",
+		format: formatJSON, servers: "mcpServers", legacyDefault: true,
 		config: map[agentScope]clientFile{scopeProject: {base: inWorkDir, rel: ".gemini/settings.json"}, scopeUser: {base: inHome, rel: ".gemini/settings.json"}},
 		skill: map[agentScope]skillFile{
 			scopeProject: {clientFile{base: inWorkDir, rel: "GEMINI.md"}, false},
@@ -218,7 +222,7 @@ var agentClients = []agentClient{
 	},
 	{
 		name: "codex", title: "Codex", docs: "https://developers.openai.com/codex/mcp",
-		format: formatTOML, servers: "mcp_servers",
+		format: formatTOML, servers: "mcp_servers", legacyDefault: true,
 		config: map[agentScope]clientFile{scopeProject: {base: inWorkDir, rel: ".codex/config.toml"}, scopeUser: {base: inHome, rel: ".codex/config.toml"}},
 		skill: map[agentScope]skillFile{
 			scopeProject: {clientFile{base: inWorkDir, rel: "AGENTS.md"}, false},
@@ -231,7 +235,8 @@ var agentClients = []agentClient{
 		noteRU: "Codex читает .codex/config.toml проекта, только если проект доверенный; --scope project пишет этот файл.",
 	},
 	{
-		name: "opencode", title: "OpenCode", docs: "https://opencode.ai/docs/mcp-servers/",
+		// Format documentation: https://opencode.ai/docs/mcp-servers/ (linked in docs/agent-setup.md).
+		name: "opencode", title: "OpenCode", docs: "docs/agent-setup.md",
 		format: formatJSON, servers: "mcp.servers", comments: true,
 		config: map[agentScope]clientFile{
 			scopeProject: {base: inWorkDir, rel: "opencode.json", alt: "opencode.jsonc"},
@@ -250,7 +255,7 @@ var agentClients = []agentClient{
 		// A desktop app: it reads only the file of the user, and starts evo
 		// without the shell's PATH. No build for Linux.
 		name: "claude-desktop", title: "Claude Desktop", docs: "https://modelcontextprotocol.io/docs/develop/connect-local-servers",
-		format: formatJSON, servers: "mcpServers",
+		format: formatJSON, servers: "mcpServers", legacyDefault: true,
 		config:    map[agentScope]clientFile{scopeUser: {base: inUserConfig, rel: "Claude/claude_desktop_config.json"}},
 		scope:     scopeUser,
 		urlKey:    "url",

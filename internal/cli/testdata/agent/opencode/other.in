@@ -2,7 +2,7 @@
   "mcp": {
     "servers": {
       /* previous setup */
-      "evo": {"type": "local", "command": ["evo", "mcp", "--read-only"], "disabled": false}
+      "evo": {"type": "local", "command": ["evo", "mcp", "--read-only"], /* mine */ "disabled": false}
     }
   }
 }

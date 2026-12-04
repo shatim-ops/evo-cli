@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"reflect"
-	"slices"
 	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -39,10 +38,10 @@ func JSONDocument(servers, name string, e Entry) []byte {
 // already there is replaced in place; the rest of the file keeps its bytes,
 // and what is added follows the file's indentation and line endings. Only the
 // keys evo writes (owned, see ownedSet) are compared and replaced: the entry
-// becomes evo's keys, then the user's keys it had. With comments the file
-// may have // and /* */ comments and trailing commas (JSONC, as VS Code and
-// OpenCode read their files); they are kept too, but for those inside a
-// replaced entry.
+// becomes evo's keys, then the user's keys it had (keeping any JSONC comments
+// attached to those user keys). With comments the file may have // and /* */
+// comments and trailing commas (JSONC, as VS Code and OpenCode read their
+// files).
 func JSON(old []byte, servers, name string, e Entry, owned []string, comments bool) (Result, error) {
 	if len(bytes.TrimSpace(old)) == 0 {
 		return Result{Data: JSONDocument(servers, name, e), State: Added}, nil
@@ -95,25 +94,44 @@ func JSON(old []byte, servers, name string, e Entry, owned []string, comments bo
 	case sameJSON(src[em.valStart:em.valEnd], e, own):
 		return Result{Data: old, State: Same}, nil
 	}
-	return Result{Data: d.replace(em, append(slices.Clone(e), keep...)), State: Replaced}, nil
+	return Result{Data: d.replace(em, e, keep), State: Replaced}, nil
 }
 
-// usersKeys are the members of the entry m that are not evo's, with their
-// values as they are (comments blanked out); none when the entry is not an
-// object. A key there twice is refused.
-func (d *jsonDoc) usersKeys(m *jsonMember, own map[string]bool) (Entry, error) {
+// keptMember is a user-owned member of a replaced entry, together with the
+// bytes between the previous separator (or "{") and its key so comments
+// preceding the user's key survive replacement.
+type keptMember struct {
+	jsonMember
+	leadStart int
+}
+
+// usersKeys are the members of the entry m that are not evo's; none when the
+// entry is not an object. A key there twice is refused.
+func (d *jsonDoc) usersKeys(m *jsonMember, own map[string]bool) ([]keptMember, error) {
 	if d.src[m.valStart] != '{' {
 		return nil, nil
 	}
-	var keep Entry
+	var keep []keptMember
 	o := d.object(m.valStart)
-	for _, mm := range o.members {
+	for i, mm := range o.members {
 		if _, err := d.only(o, mm.key); err != nil {
 			return nil, err
 		}
-		if !own[mm.key] {
-			keep = append(keep, Field{Key: mm.key, Value: json.RawMessage(d.src[mm.valStart:mm.valEnd])})
+		if own[mm.key] {
+			continue
 		}
+		leadStart := o.open + 1
+		if i > 0 {
+			p := o.members[i-1].valEnd
+			for p < mm.keyStart && d.src[p] != ',' {
+				p++
+			}
+			if p < mm.keyStart && d.src[p] == ',' {
+				p++
+			}
+			leadStart = p
+		}
+		keep = append(keep, keptMember{jsonMember: mm, leadStart: leadStart})
 	}
 	return keep, nil
 }
@@ -233,10 +251,84 @@ func (d *jsonDoc) insert(o jsonObject, key string, value any) []byte {
 	return splice(d.old, o.open+1, o.open+1, text)
 }
 
-// replace puts the entry in place of the value of the member m.
-func (d *jsonDoc) replace(m *jsonMember, e Entry) []byte {
+// replace puts the entry (followed by any kept user members and their JSONC
+// comments) in place of the value of the member m.
+func (d *jsonDoc) replace(m *jsonMember, e Entry, keep []keptMember) []byte {
 	ind, ok := d.lineIndent(m.keyStart)
-	return splice(d.old, m.valStart, m.valEnd, d.value(e, ind, ok))
+	base := d.value(e, ind, ok)
+	if len(keep) == 0 {
+		return splice(d.old, m.valStart, m.valEnd, base)
+	}
+	if !ok {
+		prefix := base[:len(base)-1]
+		for i, km := range keep {
+			sep := ","
+			if len(e) == 0 && i == 0 {
+				sep = ""
+			}
+			if d.hasComment(km.leadStart, km.keyStart) {
+				sep += string(d.old[km.leadStart:km.keyStart])
+			}
+			prefix += sep + d.keptText(km, "", false)
+		}
+		return splice(d.old, m.valStart, m.valEnd, prefix+"}")
+	}
+	suffix := d.nl + ind + "}"
+	prefix := "{"
+	if len(e) > 0 {
+		prefix = strings.TrimSuffix(base, suffix)
+	}
+	memberInd := ind + d.unit
+	for i, km := range keep {
+		comma := ","
+		if len(e) == 0 && i == 0 {
+			comma = ""
+		}
+		prefix += d.prettyLead(km.leadStart, km.keyStart, comma, memberInd) + d.keptText(km, memberInd, true)
+	}
+	return splice(d.old, m.valStart, m.valEnd, prefix+suffix)
+}
+
+// hasComment reports whether old[from:to] had a JSONC comment or trailing comma
+// blanked out in src.
+func (d *jsonDoc) hasComment(from, to int) bool {
+	return !bytes.Equal(d.old[from:to], d.src[from:to])
+}
+
+// prettyLead formats the separator, newline, any preserved comment before a
+// kept user member, and the indentation before its key.
+func (d *jsonDoc) prettyLead(from, to int, comma, memberInd string) string {
+	lead := d.old[from:to]
+	if nlIdx := bytes.IndexByte(lead, '\n'); nlIdx >= 0 {
+		afterStart := from + nlIdx + 1
+		if d.hasComment(afterStart, to) {
+			return comma + d.nl + string(d.old[afterStart:to])
+		}
+		if d.hasComment(from, from+nlIdx) {
+			inline := strings.TrimSpace(string(d.old[from : from+nlIdx]))
+			return comma + d.nl + memberInd + inline + d.nl + memberInd
+		}
+		return comma + d.nl + memberInd
+	}
+	if d.hasComment(from, to) {
+		trimmed := strings.TrimLeft(string(lead), " \t")
+		return comma + d.nl + memberInd + trimmed
+	}
+	return comma + d.nl + memberInd
+}
+
+// keptText renders a kept user member, preserving comments inside its value
+// when present.
+func (d *jsonDoc) keptText(km keptMember, ind string, pretty bool) string {
+	if d.hasComment(km.valStart, km.valEnd) {
+		k, _ := marshalJSON(km.key, "", "")
+		sep := ": "
+		if !pretty {
+			sep = ":"
+		}
+		return string(k) + sep + string(d.old[km.valStart:km.valEnd])
+	}
+	return d.member(km.key, json.RawMessage(d.src[km.valStart:km.valEnd]), ind, pretty)
 }
 
 // member is `"key": value`, the value laid out at the indentation ind, or

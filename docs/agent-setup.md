@@ -157,7 +157,7 @@ evo agent setup --profile agent --print json
 |---|---|---|---|
 | Как у Claude / Cursor / Gemini | `evo agent setup --profile agent --print json` | `mcpServers.evo` | `"command": "evo"`, `"args": [...]` |
 | Как у VS Code | `evo agent setup --client vscode --profile agent --print json` | `servers.evo` | `"type": "stdio"`, `"command": "evo"`, `"args": [...]` |
-| Как у OpenCode | `evo agent setup --client opencode --profile agent --print json` | `mcp.servers.evo` | `"type": "local"`, `"command": ["evo", ...]` (единый массив без `args`) |
+| Как у [OpenCode](https://opencode.ai/docs/mcp-servers/) | `evo agent setup --client opencode --profile agent --print json` | `mcp.servers.evo` | `"type": "local"`, `"command": ["evo", ...]` (единый массив без `args`) |
 | TOML (как у Codex) | `evo agent setup --profile agent --print toml` | `[mcp_servers.evo]` | `command = "evo"`, `args = [...]` |
 
 Покажи человеку готовый блок и точный путь к файлу настроек его клиента и
