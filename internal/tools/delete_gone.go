@@ -118,3 +118,23 @@ func (s *Registry) deleteFailedAs(tool, key, ref string, err error) (string, boo
 	}
 	return errResult(err), true
 }
+
+// Container Apps can be read by name even when its DELETE returned no
+// receipt. Keep platform refusals and errors that already identify the
+// operation, and never infer an operation ID from the app name.
+func deleteDeadlineAnswer(tool string, args map[string]any, text string) string {
+	if tool != "ca_delete" || answerOperationID(text) != "" {
+		return text
+	}
+	switch answerReason(text) {
+	case clierrors.CodeAPIUnreachable, clierrors.ReasonInterrupted:
+	default:
+		return text
+	}
+	fields := map[string]any{"name": args["name"]}
+	nextStep(fields, "ca_get", map[string]any{"name": args["name"]})
+	err := clierrors.New(clierrors.CodeAPIUnreachable,
+		i18n.T("The delete request timed out before its outcome was known.", "Истекло время ожидания ответа на запрос удаления. Его исход неизвестен."),
+		i18n.T("Read the app before deciding whether to retry the delete.", "Проверьте состояние приложения перед повторным удалением."))
+	return errAnswer(err, fields)
+}

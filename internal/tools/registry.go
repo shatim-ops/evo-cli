@@ -142,6 +142,14 @@ func (r *Registry) CallBudget() time.Duration { return r.callBudget }
 
 type callUntilKey struct{}
 
+// deleteDeadlineKey marks a delete whose preparation and writes also end at
+// the call deadline. Its waits leave time to record and return their outcome.
+type deleteDeadlineKey struct{}
+
+// Distinguish the registry's deadline from the caller's while preserving
+// errors.Is(err, context.DeadlineExceeded) in the cloud clients.
+var errDeleteDeadline = errors.Join(context.DeadlineExceeded)
+
 // withCallStart is ctx with the end of the budget of the outermost call: a
 // tool a tool calls (a step of a stack) spends the budget of the call it is
 // a step of. Without a budget ctx is as it was.
@@ -174,16 +182,24 @@ func waitOff(args map[string]any) bool {
 	return given && !w
 }
 
-// budgetLeft is what is left of the budget of the call ctx belongs to, and
-// whether it has one (withCallStart): the bound of every wait for the
-// cloud inside the call, the waits of operations included.
+// budgetLeft bounds a wait inside the outermost call. When the call itself
+// has a hard delete deadline, the wait must finish early enough for its
+// caller to observe the outcome and record it.
 func budgetLeft(ctx context.Context) (time.Duration, bool) {
 	until, ok := ctx.Value(callUntilKey{}).(time.Time)
 	if !ok {
 		return 0, false
 	}
 	// wall-clock: D69's budget is a bound on the wall clock of the call.
-	return max(time.Until(until), 0), true
+	left := max(time.Until(until), 0)
+	if ctx.Value(deleteDeadlineKey{}) != nil {
+		left = beforeReply(left)
+	}
+	return left, true
+}
+
+func beforeReply(left time.Duration) time.Duration {
+	return left - min(left/10, 2*time.Second)
 }
 
 // callBound is how long a step of this call may run: its own limit, or —
@@ -195,11 +211,13 @@ func callBound(ctx context.Context, own time.Duration) (time.Duration, bool) {
 	if !ok {
 		return own, false
 	}
-	t := left - min(left/10, 2*time.Second)
-	if t >= own {
+	if ctx.Value(deleteDeadlineKey{}) == nil {
+		left = beforeReply(left)
+	}
+	if left >= own {
 		return own, false
 	}
-	return t, true
+	return left, true
 }
 
 // callCtx is ctx ended where callBound ends this call's steps: the reads
@@ -218,8 +236,8 @@ func callCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 // time to answer callCtx leaves: a last read in that time. Without a
 // budget it is ctx.
 func callEndCtx(ctx context.Context) (context.Context, context.CancelFunc) {
-	if left, capped := budgetLeft(ctx); capped {
-		return context.WithTimeout(ctx, left)
+	if until, bounded := ctx.Value(callUntilKey{}).(time.Time); bounded {
+		return context.WithDeadline(ctx, until)
 	}
 	return ctx, func() {}
 }
@@ -370,6 +388,7 @@ type callRecordsKey struct{}
 // budgeted stamps a call with its start (withCallStart) and notes in its
 // answer what earlier calls left.
 func (r *Registry) budgeted(name string, next Handler) Handler {
+	_, isDelete := deleteOf(name)
 	return func(ctx context.Context, args map[string]any) (string, bool) {
 		if r.projectBound {
 			if raw, ok := args["project_id"].(string); ok {
@@ -381,6 +400,14 @@ func (r *Registry) budgeted(name string, next Handler) Handler {
 		note := callerOf(ctx) == nil && (!r.projectBound || ctx.Value(callRecordsKey{}) == nil)
 		own := &callRecords{}
 		ctx = context.WithValue(r.withCallStart(ctx), callRecordsKey{}, own)
+		if until, bounded := ctx.Value(callUntilKey{}).(time.Time); isDelete && bounded {
+			// Start before project checks and the consent gate. A nested call
+			// inherits the same absolute deadline as its caller.
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadlineCause(ctx, until, errDeleteDeadline)
+			defer cancel()
+			ctx = context.WithValue(ctx, deleteDeadlineKey{}, true)
+		}
 		text, isErr := next(ctx, args)
 		if note {
 			text = r.notePending(ctx, text, own.ids, callOn(name, args))
