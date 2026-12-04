@@ -110,6 +110,7 @@ var previewCalls = map[string]map[string]any{
 // like any other.
 var foreignRefused = map[string]string{
 	"dns_record_create": "the zone is looked up in the call's project: a zone of another is NOT_FOUND before any preview",
+	"dns_zone_unlink":   "the zone's project must match the selected project before unlinking a VPC",
 }
 
 // With a key of the organization and no --allow-project, the preview of a

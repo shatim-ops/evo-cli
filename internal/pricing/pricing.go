@@ -115,8 +115,10 @@ func SourceRU(source string) (ru string, ok bool) {
 		return "оценка по тарифной карте (vCPU по его доле + RAM, расчёт цены от 04.11.2026); не сумма счёта", true
 	case SourceFlavorCard:
 		return "оценка по тарифной карте (flavor); не сумма счёта", true
-	case SourceDNSZone:
-		return "тариф Evolution DNS от " + dnsTariffDate + " (версия " + dnsTariffVersion + "), с НДС (только зона). Запросы к приватным зонам бесплатны", true
+	case privateZoneSource:
+		return dnsZoneSourceRU + "Запросы к приватным зонам бесплатны", true
+	case publicZoneSource:
+		return dnsZoneSourceRU + "Запросы к публичным зонам сверх бесплатной квоты оплачиваются отдельно", true
 	case pgSource():
 		return "оценка по тарифу «" + pgTariffNameRaw + "» от " + PGTariffDate + " (версия " + PGTariffVersion +
 			"), с НДС; хранилище учтено на каждом узле; не сумма счёта", true

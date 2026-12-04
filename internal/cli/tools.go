@@ -805,11 +805,13 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			delete(confirmed, "name")
 			confirmed["subnet_id"] = id
 		}
-		preview := toolPreviewForView(t.Name, resp, t.CLI.Render)
-		if human {
-			if p, ok := createPreview(t.Name, resp); ok {
-				preview = p
-			}
+		var preview confirm.Preview
+		if !human {
+			preview = toolPreview(t.Name, resp)
+		} else if p, ok := createPreview(t.Name, resp); ok {
+			preview = p
+		} else {
+			preview = toolPreviewForView(t.Name, resp, t.CLI.Render)
 		}
 		ask := opts
 		if interrupted, cut := resp["interrupted"]; cut {

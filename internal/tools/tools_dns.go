@@ -377,19 +377,11 @@ func (s *Registry) planDnsZoneUnlink(ctx context.Context, args map[string]any) (
 	if err != nil {
 		return nil, err
 	}
-	zone, err := cli.GetZone(ctx, "private", zoneID)
+	zone, project, err := privateZoneForUnlink(ctx, cli, zoneID)
 	if err != nil {
 		return nil, err
 	}
-	if project := projectField(zone); cli.ProjectID() != "" && !strings.EqualFold(project, cli.ProjectID()) {
-		if project == "" {
-			return nil, dnsZoneInvalid("projectId")
-		}
-		return nil, clierrors.New(clierrors.CodeNotFound,
-			i18n.Tf("Private DNS zone %s is not in the selected project.", "Приватная зона DNS %s отсутствует в выбранном проекте.", zoneID),
-			i18n.T("Use the ID of a private zone from dns_zones.", "Возьмите ID приватной зоны из вывода «evo dns zones»."))
-	}
-	remaining, found, err := otherZoneVPCs(zone, zoneID, vpcID)
+	remaining, found, err := otherZoneVPCs(zone, vpcID)
 	if err != nil {
 		return nil, err
 	}
@@ -409,8 +401,10 @@ func (s *Registry) planDnsZoneUnlink(ctx context.Context, args map[string]any) (
 		target["name"] = name
 	}
 	preview := map[string]any{
-		"message": i18n.Tf("Private DNS zone %s will stop resolving in VPC %s.", "Приватная зона DNS %s перестанет разрешать имена в VPC %s.", zoneID, vpcID),
-		"target":  target,
+		"message":      i18n.Tf("Private DNS zone %s will stop resolving in VPC %s.", "Приватная зона DNS %s перестанет разрешать имена в VPC %s.", zoneID, vpcID),
+		"target":       target,
+		"project_id":   project,
+		"project_from": engine.OriginResource,
 	}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		// A confirmed call builds its own plan from the current zone. Never
@@ -440,12 +434,50 @@ func (s *Registry) planDnsZoneUnlink(ctx context.Context, args map[string]any) (
 	}}, nil
 }
 
+// The private API also answers 403 for an ID owned by the public API.
+// Only a matching public card identifies that case. Preserve the refusal
+// of the private API if the public card cannot be read.
+func privateZoneForUnlink(ctx context.Context, cli *dns.Client, zoneID string) (map[string]any, string, error) {
+	zone, err := cli.GetZone(ctx, "private", zoneID)
+	var ae *dns.APIError
+	public := errors.As(err, &ae) && ae.Status == http.StatusForbidden
+	if public {
+		card, readErr := cli.GetZone(ctx, "public", zoneID)
+		if readErr != nil {
+			return nil, "", err
+		}
+		zone = card
+	} else if err != nil {
+		return nil, "", err
+	}
+	if id, _ := zone["id"].(string); !strings.EqualFold(id, zoneID) {
+		return nil, "", dnsZoneInvalid("id")
+	}
+	project, _ := zone["projectId"].(string)
+	if !isUUID(project) {
+		return nil, "", dnsZoneInvalid("projectId")
+	}
+	if alias, exists := zone["project_id"]; exists {
+		id, _ := alias.(string)
+		if !strings.EqualFold(id, project) {
+			return nil, "", dnsZoneInvalid("project_id")
+		}
+	}
+	if cli.ProjectID() != "" && !strings.EqualFold(cli.ProjectID(), project) {
+		return nil, "", clierrors.New(clierrors.CodeNotFound,
+			i18n.Tf("DNS zone %s is not in the selected project.", "Зона DNS %s отсутствует в выбранном проекте.", zoneID),
+			i18n.T("Use the ID of a private zone from dns_zones.", "Возьмите ID приватной зоны из вывода «evo dns zones»."))
+	}
+	if public {
+		return nil, "", usageErr("This DNS zone is public. Only private DNS zones have VPC links.",
+			"Эта зона DNS публичная. Связи с VPC есть только у приватных зон DNS.")
+	}
+	return zone, project, nil
+}
+
 // The API replaces the whole list. Keep other links exactly as returned and
 // refuse a malformed response before it could turn into a partial replacement.
-func otherZoneVPCs(zone map[string]any, zoneID, vpcID string) ([]string, bool, error) {
-	if id, _ := zone["id"].(string); !strings.EqualFold(id, zoneID) {
-		return nil, false, clierrors.New(clierrors.CodeAPIError, i18n.T("The DNS API did not return the requested private zone.", "DNS API не вернул запрошенную приватную зону."), "")
-	}
+func otherZoneVPCs(zone map[string]any, vpcID string) ([]string, bool, error) {
 	if state, ok := zone["state"].(string); !ok && zone["state"] != nil {
 		return nil, false, dnsZoneInvalid("state")
 	} else if state != "" && state != "ok" {
@@ -473,7 +505,7 @@ func otherZoneVPCs(zone map[string]any, zoneID, vpcID string) ([]string, bool, e
 }
 
 func dnsZoneInvalid(field string) error {
-	return clierrors.New(clierrors.CodeAPIError, i18n.Tf("The private DNS zone has an invalid %s field.", "Ответ о приватной зоне DNS содержит некорректное поле %s.", field), "")
+	return clierrors.New(clierrors.CodeAPIError, i18n.Tf("The DNS zone has an invalid %s field.", "Ответ о зоне DNS содержит некорректное поле %s.", field), "")
 }
 
 // --- Operations ---

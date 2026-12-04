@@ -1020,6 +1020,9 @@ func renderDNSZoneUnlink(p *output.Printer, w io.Writer, text string) error {
 
 // dnsUnlinkLabels names the fields of the preview and result for a person.
 func dnsUnlinkLabels(m map[string]any) {
+	if m["project_from"] == engine.OriginResource {
+		m["project_from"] = i18n.T("DNS zone", "зона DNS")
+	}
 	if target, ok := m["target"].(map[string]any); ok {
 		for _, k := range []string{"zone_id", "vpc_id", "name", "remaining_vpc_ids"} {
 			if v, ok := target[k]; ok {

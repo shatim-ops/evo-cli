@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/confirm"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
@@ -195,6 +196,47 @@ func TestDNSZoneUnlinkLifecycle(t *testing.T) {
 			}
 			assertHas(t, strings.ToLower(out), []string{i18n.T("vpc already unlinked", "связь уже отсутствует")})
 		})
+	}
+}
+
+func TestDNSZoneUnlinkPreviewViews(t *testing.T) {
+	w := withParityWorld(t)
+	z := &linkedZone{links: []string{parityVM, parityNIC}}
+	w.rt.extra = z.answer
+	defer forgetRun(w)
+	defer i18n.SetLang(i18n.Lang())
+	prevTTY, prevIn := confirm.StdinIsTTY, confirm.Stdin
+	t.Cleanup(func() { confirm.StdinIsTTY, confirm.Stdin = prevTTY, prevIn })
+	confirm.StdinIsTTY = func() bool { return true }
+
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		t.Setenv("EVO_LANG", lang)
+		i18n.SetLang(lang)
+		for _, tc := range []struct {
+			argv []string
+			want []string
+		}{
+			{[]string{"dns", "zone-unlink", parityPrivateZoneID, "--vpc-id", parityVM},
+				[]string{i18n.T("Project source: DNS zone", "Источник проекта: зона DNS"), i18n.T("DNS zone: ", "Зона DNS: ") + parityPrivateZoneID}},
+			{[]string{"tools", "call", "dns_zone_unlink", "--arg", "zone_id=" + parityPrivateZoneID, "--arg", "vpc_id=" + parityVM},
+				[]string{"project_from: resource", "target: {", `"zone_id":"` + parityPrivateZoneID + `"`}},
+		} {
+			code, out, errOut := runCLI(t, "", append([]string{"--dry-run"}, tc.argv...)...)
+			if code != 0 {
+				t.Fatalf("%s %v --dry-run: exit %d: %s%s", lang, tc.argv, code, out, errOut)
+			}
+			assertHas(t, out, tc.want)
+			confirm.Stdin = strings.NewReader("n\n")
+			code, out, errOut = runCLI(t, "", tc.argv...)
+			before, _, asked := strings.Cut(errOut, confirm.Prompt())
+			if code != clerrors.ExitConfirmationRequired || !asked {
+				t.Fatalf("%s %v: exit %d: %s%s", lang, tc.argv, code, out, errOut)
+			}
+			assertHas(t, before, tc.want)
+			if writes := w.rt.takeWrites(); len(writes) != 0 {
+				t.Fatalf("%s %v wrote before consent: %v", lang, tc.argv, writes)
+			}
+		}
 	}
 }
 

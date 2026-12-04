@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -266,7 +267,8 @@ func (p *CreatePreview) Price() {
 		p.Cost, p.CostNote, p.TariffURL = &cost, pgCostNote, tariffs[p.Resource]
 		return
 	case p.Resource == ResourceDNSZone:
-		cost := pricing.EstimateDNSZone()
+		private := slices.Contains(p.Params, PreviewParam{Key: "visibility", Value: "private"})
+		cost := pricing.EstimateDNSZone(private)
 		p.Cost, p.CostNote, p.TariffURL = &cost, cost.Source, tariffs[p.Resource]
 		return
 	}

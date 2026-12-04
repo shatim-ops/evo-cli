@@ -45,20 +45,23 @@ func TestDNSZoneRateMatchesSnapshot(t *testing.T) {
 	if s.Version != dnsTariffVersion || s.InForce != "28 сентября 2026 г." || dnsTariffDate != "28.09.2026" {
 		t.Fatalf("DNS tariff snapshot version %s (%s), card %s (%s)", s.Version, s.InForce, dnsTariffVersion, dnsTariffDate)
 	}
-	e := EstimateDNSZone()
-	for _, name := range []string{"Evolution DNS Приватная доменная зона", "Evolution DNS Публичная доменная зона"} {
+	for _, zone := range []struct {
+		name    string
+		private bool
+	}{{"Evolution DNS Приватная доменная зона", true}, {"Evolution DNS Публичная доменная зона", false}} {
+		e := EstimateDNSZone(zone.private)
 		found := false
 		for _, rate := range s.Rates {
-			if rate.Name == name {
+			if rate.Name == zone.name {
 				found = rate.Unit == "шт." && rate.Period == "день" && rate.WithVAT == strings.ReplaceAll(fmt.Sprintf("%.3f", e.DailyRub), ".", ",")
 			}
 		}
 		if !found {
-			t.Errorf("%s: snapshot has no matching rate for %.3f RUB per zone per day", name, e.DailyRub)
+			t.Errorf("%s: snapshot has no matching rate for %.3f RUB per zone per day", zone.name, e.DailyRub)
 		}
-	}
-	if e.TotalMonthlyRub != 33.40 || e.Currency != "RUB" {
-		t.Errorf("zone cost for 730 hours: %+v", e)
+		if e.TotalMonthlyRub != 33.40 || e.Currency != "RUB" {
+			t.Errorf("%s: zone cost for 730 hours: %+v", zone.name, e)
+		}
 	}
 }
 

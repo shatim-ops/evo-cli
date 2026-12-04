@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // Release plan 1.7, C (the owner's decision 31.10): every resource a
@@ -56,6 +57,20 @@ func btoi(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+func TestPriceClasses_DNSZoneWithoutRate(t *testing.T) {
+	defer i18n.SetLang(i18n.Lang())
+	p := CreatePreview{Resource: ResourceDNSZone}
+	for _, tc := range []struct{ lang, note string }{
+		{i18n.RU, "нет дневной ставки за зону"}, {i18n.EN, "the daily zone rate is unavailable"},
+	} {
+		i18n.SetLang(tc.lang)
+		want := ResourcePrice{Resource: ResourceDNSZone, Class: PricePaidUnpriced, Note: tc.note}
+		if got := classOf(ResourceDNSZone, p); got != want {
+			t.Errorf("%s: zone without a rate: %+v, want %+v", tc.lang, got, want)
+		}
+	}
 }
 
 func TestPriceClasses_OneLinePerResource(t *testing.T) {

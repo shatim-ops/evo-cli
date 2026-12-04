@@ -27,11 +27,19 @@ func TestDNSAndSubnetPricePreviews(t *testing.T) {
 			map[string]any{"name": "office", "cidr": "10.10.0.0/24", "zone": "ru.AZ-1"}, "бесплат", "free"},
 		{"dns_zone_create", "dns_zone", "priced", "https://cloud.ru/documents/tariffs/evolution/evolution-dns",
 			[]string{"dns", "zone-create", "internal.example.", "--type", "private"},
-			map[string]any{"domain": "internal.example.", "type": "private"}, "1.098 RUB в день", "1.098 RUB/day"},
+			map[string]any{"domain": "internal.example.", "type": "private"}, "Запросы к приватным зонам бесплатны", "Queries to private zones are free"},
+		{"dns_zone_create", "dns_zone", "priced", "https://cloud.ru/documents/tariffs/evolution/evolution-dns",
+			[]string{"dns", "zone-create", "public.example.", "--type", "public"},
+			map[string]any{"domain": "public.example.", "type": "public"}, "Запросы к публичным зонам сверх бесплатной квоты оплачиваются отдельно", "Queries to public zones above the free quota are billed separately"},
 		{"vpc_create", "vpc", "paid_unpriced", "https://cloud.ru/documents/tariffs/evolution/index",
 			[]string{"vpc", "create", "net"}, map[string]any{"name": "net"}, "цена неизвестна, ресурс платный", "price unknown, the resource is billable"},
 	} {
-		t.Run(tc.resource, func(t *testing.T) {
+		name := tc.resource
+		visibility, _ := tc.args["type"].(string)
+		if visibility != "" {
+			name += "/" + visibility
+		}
+		t.Run(name, func(t *testing.T) {
 			// Machine responses are English under both input locales (D6).
 			i18n.SetLang(i18n.EN)
 			machine := stdioDetails(t, mcp.stdio, tc.tool, tc.args)
@@ -47,16 +55,19 @@ func TestDNSAndSubnetPricePreviews(t *testing.T) {
 			if price["resource"] != tc.resource || price["class"] != tc.class {
 				t.Errorf("price classification = %v, want %s %s", price, tc.resource, tc.class)
 			}
+			note, _ := p["cost_note"].(string)
 			if tc.class == "priced" {
 				cost, _ := p["cost"].(map[string]any)
 				if cost["daily_rub"] != 1.098 || cost["total_monthly_rub"] != 33.40 || cost["currency"] != "RUB" {
 					t.Errorf("expected 1.098 RUB/day for one hosted zone, ~33.40 RUB over 730 hours: %v", cost)
 				}
+				if cost["source"] != note || !strings.Contains(note, tc.en) {
+					t.Errorf("cost source %q and note %q must explain %s zone query charges", cost["source"], note, visibility)
+				}
 			} else if note, _ := price["note"].(string); note == "" || p["cost"] != nil {
 				t.Errorf("expected the reason for %s without an estimated charge: %v", tc.class, p)
 			}
-			note, _ := p["cost_note"].(string)
-			if tc.class == "zero_at_create" && !strings.Contains(note, "free") || tc.class == "priced" && !strings.Contains(note, "Queries to private zones are free") {
+			if tc.class == "zero_at_create" && !strings.Contains(note, "free") {
 				t.Errorf("cost_note must explain what the tariff covers: %q", note)
 			}
 			for _, lang := range []string{i18n.RU, i18n.EN} {
@@ -74,7 +85,8 @@ func TestDNSAndSubnetPricePreviews(t *testing.T) {
 				}
 				assertHas(t, human, []string{i18n.T("Will create:", "Будет создано:"), i18n.T("cost:", "цена:"), i18n.T(tc.en, tc.ru), tc.tariff})
 				if tc.class == "priced" {
-					assertHas(t, human, []string{"33.40 RUB", "730", i18n.T("visibility:", "видимость:"), i18n.T("private", "приватная")})
+					labelRU := map[string]string{"private": "приватная", "public": "публичная"}[visibility]
+					assertHas(t, human, []string{i18n.T("1.098 RUB/day", "1.098 RUB в день"), "33.40 RUB", "730", i18n.T("visibility:", "видимость:"), i18n.T(visibility, labelRU)})
 				}
 				if tc.class != "paid_unpriced" && strings.Contains(human, i18n.T("price unknown", "цена неизвестна")) {
 					t.Errorf("contradictory price for %s: %s", tc.resource, human)
