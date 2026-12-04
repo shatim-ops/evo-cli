@@ -113,8 +113,16 @@ install_dir() {
 }
 
 # has_bash_completion: установлен ли пакет bash-completion (без него bash
-# каталог ~/.local/share/bash-completion/completions не читает).
+# каталог ~/.local/share/bash-completion/completions не читает). Пользовательские
+# профили в $HOME проверяются независимо от пользовательского XDG_DATA_DIRS.
 has_bash_completion() {
+	bc_state=${XDG_STATE_HOME:-$HOME/.local/state}
+	for bc_home_f in \
+		"$HOME/.nix-profile/share/bash-completion/bash_completion" \
+		"${bc_state%/}/nix/profile/share/bash-completion/bash_completion" \
+		"${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/bash_completion"; do
+		[ -r "$bc_home_f" ] && return 0
+	done
 	bc_sys=1
 	if [ -n "${XDG_DATA_DIRS:-}" ]; then
 		bc_rest="$XDG_DATA_DIRS:"
@@ -129,7 +137,7 @@ has_bash_completion() {
 		for bc_f in /etc/bash_completion /opt/homebrew/etc/profile.d/bash_completion.sh /usr/local/etc/profile.d/bash_completion.sh; do
 			[ -r "$bc_f" ] && return 0
 		done
-		bc_rest="${bc_rest}/opt/homebrew/share:/opt/local/share:$HOME/.nix-profile/share:"
+		bc_rest="${bc_rest}/opt/homebrew/share:/opt/local/share:"
 	fi
 	while [ -n "$bc_rest" ]; do
 		bc_dir=${bc_rest%%:*}
@@ -139,17 +147,18 @@ has_bash_completion() {
 	return 1
 }
 
-# zsh_own_dir dir: свой каталог автодополнения zsh в домашнем каталоге, а не
-# каталог стороннего приложения из $fpath (например ~/.docker/completions).
+# zsh_own_dir dir: собственный каталог автодополнения zsh в домашнем каталоге,
+# без каталогов сторонних приложений (~/.docker/completions) и менеджеров
+# плагинов (~/.zsh/plugins/...).
 zsh_own_dir() {
 	zd_cand_norm=${1%/}
 	zd_conf=${XDG_CONFIG_HOME:-$HOME/.config}
 	zd_data=${XDG_DATA_HOME:-$HOME/.local/share}
 	case "$zd_cand_norm" in
-	"$HOME/.zfunc" | "$HOME/.zfunc/"* | "$HOME/.zfuncs" | "$HOME/.zfuncs/"* | \
-		"$HOME/.zsh" | "$HOME/.zsh/"* | \
-		"${zd_conf%/}/zsh" | "${zd_conf%/}/zsh/"* | \
-		"${zd_data%/}/zsh" | "${zd_data%/}/zsh/"*)
+	"$HOME/.zfunc" | "$HOME/.zfuncs" | \
+		"$HOME/.zsh/completions" | "$HOME/.zsh/functions" | "$HOME/.zsh/site-functions" | "$HOME/.zsh/.zfunc" | "$HOME/.zsh/.zfuncs" | \
+		"${zd_conf%/}/zsh/completions" | "${zd_conf%/}/zsh/functions" | "${zd_conf%/}/zsh/site-functions" | "${zd_conf%/}/zsh/.zfunc" | "${zd_conf%/}/zsh/.zfuncs" | \
+		"${zd_data%/}/zsh/site-functions" | "${zd_data%/}/zsh/completions" | "${zd_data%/}/zsh/functions")
 		return 0
 		;;
 	esac
@@ -158,7 +167,7 @@ zsh_own_dir() {
 		case "$zd_dot" in
 		"$HOME"/*)
 			case "$zd_cand_norm" in
-			"$zd_dot/.zfunc" | "$zd_dot/.zfunc/"* | "$zd_dot/.zfuncs" | "$zd_dot/.zfuncs/"* | \
+			"$zd_dot/.zfunc" | "$zd_dot/.zfuncs" | \
 				"$zd_dot/completions" | "$zd_dot/functions" | "$zd_dot/site-functions")
 				return 0
 				;;
@@ -169,10 +178,19 @@ zsh_own_dir() {
 	return 1
 }
 
+# is_evo_completion file: обычный (не ссылочный) файл автодополнения, созданный
+# evo completion, а не пользовательский скрипт или символьная ссылка.
+is_evo_completion() {
+	[ ! -L "$1" ] && [ -f "$1" ] && [ ! -d "$1" ] || return 1
+	awk 'NR <= 10 && /^# ((fish|bash|zsh) completion( V2)? for evo|evo completion for (fish|bash|zsh))([ \t\r]|$)/ { ok = 1; exit }
+		NR > 10 { exit }
+		END { exit(ok ? 0 : 1) }' "$1" 2>/dev/null
+}
+
 # Файлы автодополнения evo, по строке «оболочка путь»: только для реально
 # установленных в PATH оболочек туда, где оболочка их находит без правки
-# конфигов. Установка пишет их, повторная — перезаписывает, --uninstall
-# убирает; чужих файлов скрипт не трогает.
+# конфигов. Установка пишет их, повторная — перезаписывает свои файлы,
+# --uninstall убирает; чужих файлов скрипт не трогает.
 completion_files() {
 	data=${XDG_DATA_HOME:-$HOME/.local/share}
 	conf=${XDG_CONFIG_HOME:-$HOME/.config}
@@ -205,7 +223,9 @@ EOF
 		cf_out="${cf_out}zsh $zdir/_$BINARY$cf_nl"
 	fi
 	if [ -n "$cf_out" ]; then
-		printf '%s' "$cf_out" 2>/dev/null || true
+		if ! printf '%s' "$cf_out" 2>/dev/null; then
+			return 0
+		fi
 	fi
 }
 
@@ -219,16 +239,47 @@ zsh_site() {
 ZSHRC_BEGIN="# >>> evo: автодополнение (install.sh; убрать: install.sh --uninstall; не трогать: EVO_ZSHRC=0) >>>"
 ZSHRC_END="# <<< evo <<<"
 
+# sh_quote str: одинарное экранирование произвольной строки для sh и zsh
+# (буквальные $, `, ", \ и пробелы в пути не раскрываются повторно).
+sh_quote() {
+	sq_s=$1
+	sq_q="'"
+	sq_out=""
+	while :; do
+		case "$sq_s" in
+		*"$sq_q"*)
+			sq_out="${sq_out}${sq_s%%"$sq_q"*}${sq_q}\\${sq_q}${sq_q}"
+			sq_s=${sq_s#*"$sq_q"}
+			;;
+		*)
+			sq_out="${sq_out}${sq_s}"
+			break
+			;;
+		esac
+	done
+	printf "'%s'" "$sq_out"
+}
+
 # zshrc_lines dir: строки, которые добавляют dir в $fpath и подключают
 # _evo — после compinit человека (compdef) или своим compinit.
 zshrc_lines() {
-	# shellcheck disable=SC2016 # $HOME раскрывает zsh при чтении ~/.zshrc
+	zl_home=${HOME%/}
 	case $1 in
-	"$HOME"/*) d='$HOME'${1#"$HOME"} ;;
-	*) d=$1 ;;
+	"$zl_home"/*)
+		if [ -n "$zl_home" ]; then
+			zl_rel=${1#"$zl_home"}
+			# shellcheck disable=SC2016 # $HOME раскрывает zsh при чтении ~/.zshrc; хвост экранирован одинарными кавычками
+			d="\"\$HOME\"$(sh_quote "$zl_rel")"
+		else
+			d=$(sh_quote "$1")
+		fi
+		;;
+	*)
+		d=$(sh_quote "$1")
+		;;
 	esac
 	# shellcheck disable=SC2016 # $fpath раскрывает zsh
-	printf 'fpath=("%s" $fpath)\n' "$d"
+	printf 'fpath=(%s $fpath)\n' "$d"
 	# shellcheck disable=SC2016 # $+functions раскрывает zsh
 	printf '%s\n' 'if (( $+functions[compdef] )); then autoload -Uz _evo && compdef _evo evo; else autoload -Uz compinit && compinit; fi'
 }
@@ -309,22 +360,37 @@ zshrc_unblock() {
 	return 1
 }
 
-# zshrc_block [files]: для zsh, у которого _evo лежит в своём каталоге
-# (zsh_site), — блок в конце ~/.zshrc, который добавляет каталог в $fpath;
-# повторная установка заменяет блок. EVO_ZSHRC=0 или символьная ссылка
-# ~/.zshrc — файл не трогать, напечатать строки для ручного подключения.
+# zshrc_block installed_files: для подтверждённого файла _evo в zsh_site —
+# блок в конце ~/.zshrc, который добавляет каталог в $fpath; повторная
+# установка заменяет блок. EVO_ZSHRC=0 или символьная ссылка ~/.zshrc (в том
+# числе когда _evo лежит в другом каталоге $fpath, например ~/.zfunc) — файл
+# не трогать, напечатать строки для ручного подключения.
 zshrc_block() {
 	command -v zsh >/dev/null 2>&1 || return 0
+	zb_files=${1:-}
+	zb_zfile=""
+	if [ -n "$zb_files" ]; then
+		while IFS=' ' read -r zb_sh zb_path; do
+			if [ "$zb_sh" = zsh ] && [ -n "$zb_path" ]; then
+				zb_zfile=$zb_path
+				break
+			fi
+		done <<EOF
+$zb_files
+EOF
+	fi
+	[ -n "$zb_zfile" ] && [ ! -L "$zb_zfile" ] && [ -f "$zb_zfile" ] && [ ! -d "$zb_zfile" ] || return 0
+	zb_dir=$(dirname "$zb_zfile")
 	site=$(zsh_site)
-	zb_files=${1-$(completion_files)}
-	zb_nl='
-'
-	case "$zb_nl$zb_files$zb_nl" in
-	*"${zb_nl}zsh $site/"*) ;;
-	*) return 0 ;;
-	esac
 	case "${SHELL:-}" in */zsh) ;; *) return 0 ;; esac
 	rc="${ZDOTDIR:-$HOME}/.zshrc"
+	if [ "$zb_dir" != "$site" ]; then
+		if [ -L "$rc" ]; then
+			say "Автодополнение zsh: $rc — символьная ссылка, файл не тронут; при необходимости добавьте в конфигурацию zsh строки:"
+			print_zshrc_lines "$zb_dir"
+		fi
+		return 0
+	fi
 	if [ "${EVO_ZSHRC:-}" = 0 ]; then
 		say "Автодополнение zsh: EVO_ZSHRC=0, ~/.zshrc не тронут; добавьте в него строки:"
 		print_zshrc_lines "$site"
@@ -345,24 +411,48 @@ zshrc_block() {
 }
 
 # install_completions bin: файлы автодополнения из установленного бинаря;
-# сбой не мешает установке. Список оболочек считается один раз без пайпа к
-# раннему читателю.
+# сбой не мешает установке. Список оболочек считается один раз; успех и
+# настройка ~/.zshrc выполняются только после подтверждённой записи обычного
+# файла.
 install_completions() {
 	bin=$1
+	ic_nl='
+'
 	ic_files=$(completion_files)
+	ic_installed=""
 	if [ -n "$ic_files" ]; then
 		while IFS=' ' read -r sh file; do
 			[ -n "$sh" ] || continue
+			if [ -d "$file" ]; then
+				say "автодополнение $sh не установлено ($file): по этому пути находится каталог"
+				continue
+			fi
+			if { [ -e "$file" ] || [ -L "$file" ]; } && ! is_evo_completion "$file"; then
+				say "автодополнение $sh не установлено ($file): существующий файл создан не evo и не перезаписан"
+				continue
+			fi
+			if [ -d "$file.new" ]; then
+				say "автодополнение $sh не установлено ($file): по пути временного файла находится каталог"
+				continue
+			fi
 			if ic_err=$( {
 				mkdir -p "$(dirname "$file")" &&
-					rm -f "$file.new" &&
+					{ if [ -f "$file.new" ] || [ -L "$file.new" ]; then rm -f "$file.new"; fi; } &&
 					"$bin" completion "$sh" >"$file.new" &&
+					[ -s "$file.new" ] &&
 					chmod 0644 "$file.new" &&
-					mv -f "$file.new" "$file"
+					[ ! -d "$file" ] &&
+					mv -f "$file.new" "$file" &&
+					[ ! -L "$file" ] && [ -f "$file" ] && [ ! -d "$file" ]
 			} 2>&1 ); then
 				say "Автодополнение $sh: $file"
+				ic_installed="${ic_installed}${sh} ${file}${ic_nl}"
 			else
-				rm -f "$file.new" 2>/dev/null || true
+				if [ -f "$file.new" ] || [ -L "$file.new" ]; then
+					if ! rm -f "$file.new" 2>/dev/null; then
+						say "install.sh: не удалось удалить временный файл $file.new"
+					fi
+				fi
 				if [ -n "$ic_err" ]; then
 					say "автодополнение $sh не установлено ($file): $ic_err"
 				else
@@ -375,26 +465,36 @@ EOF
 	fi
 	# Строки для профиля — с полным путём: каталога установки может не быть
 	# в PATH, и профиль не должен падать на «evo: command not found».
-	zshrc_block "$ic_files"
+	zshrc_block "$ic_installed"
 	if command -v pwsh >/dev/null 2>&1; then
 		say "Автодополнение PowerShell: добавьте в \$PROFILE строку  $bin completion powershell | Out-String | Invoke-Expression"
 	fi
-	ic_nl='
-'
-	case "$ic_nl$ic_files$ic_nl" in
+	case "$ic_nl$ic_installed$ic_nl" in
 	*"${ic_nl}bash "*)
 		say "bash: автодополнение подхватит пакет bash-completion в новой оболочке"
 		;;
 	*)
 		case "${SHELL:-}" in
 		*/bash)
-			if command -v bash >/dev/null 2>&1; then
+			if command -v bash >/dev/null 2>&1 && ! has_bash_completion; then
 				say "bash: пакет bash-completion не найден — файл автодополнения не установлен; установите пакет"
 			fi
 			;;
 		esac
 		;;
 	esac
+}
+
+# remove_evo_completion file: удалить файл автодополнения, только если он
+# действительно создан evo (чужие пользовательские скрипты и ссылки не
+# трогаются).
+remove_evo_completion() {
+	rc_file=$1
+	[ -n "$rc_file" ] || return 0
+	if is_evo_completion "$rc_file"; then
+		rm -f "$rc_file"
+		say "Удалено: $rc_file"
+	fi
 }
 
 uninstall() {
@@ -408,24 +508,39 @@ uninstall() {
 	un_files=$(completion_files)
 	if [ -n "$un_files" ]; then
 		while IFS=' ' read -r _ file; do
-			if [ -n "$file" ] && { [ -e "$file" ] || [ -L "$file" ]; }; then
-				rm -f "$file"
-				say "Удалено: $file"
-			fi
+			remove_evo_completion "$file"
 		done <<EOF
 $un_files
 EOF
+	fi
+	if command -v zsh >/dev/null 2>&1; then
+		# shellcheck disable=SC2016 # $fpath раскрывает zsh
+		un_zfpath=$(zsh -c 'for d in $fpath; do print -r -- "$d"; done' 2>/dev/null </dev/null) || un_zfpath=""
+		if [ -n "$un_zfpath" ]; then
+			while IFS= read -r un_zd; do
+				case "$un_zd" in
+				"$HOME"/*) remove_evo_completion "${un_zd%/}/_$BINARY" ;;
+				esac
+			done <<EOF
+$un_zfpath
+EOF
+		fi
 	fi
 	data=${XDG_DATA_HOME:-$HOME/.local/share}
 	conf=${XDG_CONFIG_HOME:-$HOME/.config}
 	for file in \
 		"$conf/fish/completions/$BINARY.fish" \
+		"$HOME/.config/fish/completions/$BINARY.fish" \
 		"$data/bash-completion/completions/$BINARY" \
-		"$(zsh_site)/_$BINARY"; do
-		if [ -e "$file" ] || [ -L "$file" ]; then
-			rm -f "$file"
-			say "Удалено: $file"
-		fi
+		"$HOME/.local/share/bash-completion/completions/$BINARY" \
+		"$(zsh_site)/_$BINARY" \
+		"$HOME/.local/share/zsh/site-functions/_$BINARY" \
+		"$HOME/.zfunc/_$BINARY" \
+		"$HOME/.zfuncs/_$BINARY" \
+		"$HOME/.zsh/completions/_$BINARY" \
+		"$HOME/.zsh/functions/_$BINARY" \
+		"$HOME/.docker/completions/_$BINARY"; do
+		remove_evo_completion "$file"
 	done
 	rc="${ZDOTDIR:-$HOME}/.zshrc"
 	if [ -L "$rc" ]; then

@@ -39,7 +39,7 @@ evo version
 
    ```zsh
    # >>> evo: автодополнение (install.sh; убрать: install.sh --uninstall; не трогать: EVO_ZSHRC=0) >>>
-   fpath=("$HOME/.local/share/zsh/site-functions" $fpath)
+   fpath=("$HOME"'/.local/share/zsh/site-functions' $fpath)
    if (( $+functions[compdef] )); then autoload -Uz _evo && compdef _evo evo; else autoload -Uz compinit && compinit; fi
    # <<< evo <<<
    ```

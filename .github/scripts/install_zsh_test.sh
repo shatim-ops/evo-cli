@@ -233,6 +233,40 @@ check "#2047: после --uninstall ссылка ~/.zshrc сохранена" t
 check "#2047: после --uninstall целевой файл байт в байт прежний" cmp -s "$work/dotfiles/zshrc" "$work/dotfiles.before"
 check "#2047: --uninstall убрал _evo" test ! -e "$h/.local/share/zsh/site-functions/_evo"
 
+# Каталог стороннего плагина ~/.zsh/plugins/... в $fpath пропускается, а при
+# символьной ссылке ~/.zshrc и существующем ~/.zfunc печатаются рабочие строки
+# ручного подключения, находящие фактический _evo в новом zsh.
+h="$work/home-zfunc-link"
+mkdir -p "$h/.zsh/plugins/zsh-completions/src" "$h/.zfunc"
+# shellcheck disable=SC2016 # $HOME и $fpath раскрывает zsh при чтении ~/.zshenv
+printf 'fpath=("$HOME/.zsh/plugins/zsh-completions/src" "$HOME/.zfunc" $fpath)\n' >"$h/.zshenv"
+ln -s "$work/dotfiles/zshrc" "$h/.zshrc"
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp"
+check "плагин ~/.zsh/plugins/... пропущен" test ! -e "$h/.zsh/plugins/zsh-completions/src/_evo"
+check "файл .zfunc/_evo создан" test -f "$h/.zfunc/_evo"
+check "символьная ссылка ~/.zshrc при ~/.zfunc не изменена" cmp -s "$work/dotfiles/zshrc" "$work/dotfiles.before"
+manual_zfunc=$(sed -n -e 's/^  \(fpath=.*\)/\1/p' -e 's/^  \(if ((.*\)/\1/p' "$work/install.log")
+check "при ~/.zfunc и ссылке ~/.zshrc напечатана инструкция" test -n "$manual_zfunc"
+rm -f "$h/.zshenv"
+# shellcheck disable=SC2016 # ${_comps[evo]} и ${^fpath} раскрывает zsh
+got_zfunc=$(env -i PATH="$work/bin:/usr/bin:/bin" HOME="$h" SHELL="$zsh" "$zsh" -c "$manual_zfunc
+print -r -- \${_comps[evo]} \${^fpath}/_evo(N[1])" 2>/dev/null </dev/null || true)
+check "инструкция для ~/.zfunc находит _evo в новом zsh" test "$got_zfunc" = "_evo $h/.zfunc/_evo"
+
+# XDG_DATA_HOME с буквальным символом $ в имени каталога: напечатанная строка
+# не раскрывает $DOLLAR повторно, и новый zsh находит фактический файл _evo.
+h="$work/home-dollar"
+# shellcheck disable=SC2016 # буквальный $DOLLAR в имени каталога намеренный
+xdg_dollar="$h/data\$DOLLAR's/share"
+mkdir -p "$h"
+ln -s "$work/dotfiles/zshrc" "$h/.zshrc"
+sh_install "$h" XDG_DATA_HOME="$xdg_dollar" XDG_DATA_DIRS="$work/no-bcomp" DOLLAR=WRONG
+manual_dollar=$(sed -n -e 's/^  \(fpath=.*\)/\1/p' -e 's/^  \(if ((.*\)/\1/p' "$work/install.log")
+# shellcheck disable=SC2016 # ${_comps[evo]} и ${^fpath} раскрывает zsh
+got_dollar=$(env -i PATH="$work/bin:/usr/bin:/bin" HOME="$h" DOLLAR=WRONG SHELL="$zsh" "$zsh" -c "$manual_dollar
+print -r -- \${_comps[evo]} \${^fpath}/_evo(N[1])" 2>/dev/null </dev/null || true)
+check "XDG_DATA_HOME с буквальным \$: новый zsh находит _evo" test "$got_dollar" = "_evo $xdg_dollar/zsh/site-functions/_evo"
+
 if [ "$PENDING" = 1 ]; then
 	if [ ${#failed[@]} -eq 0 ]; then
 		echo "install_zsh_test: все условия T5–T6 выполнены — снимите PENDING (Closes by 1.7)" >&2
