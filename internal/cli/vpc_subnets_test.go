@@ -251,8 +251,9 @@ func TestSubnetDeleteKeepsPreviewUUID(t *testing.T) {
 }
 
 func TestSubnetDeleteRejectsMalformedUUIDBeforeCloud(t *testing.T) {
-	const alpha = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+	const alpha = "ffffffff-0000-4000-aaaa-000000000001"
 	for _, ref := range []string{
+		"f47ac10b-58cc-4372-a567-0e02b2c3d47g",
 		"g" + alpha[1:], alpha[:35] + "g", alpha[:35], alpha[:23], alpha[:8], alpha[:1], alpha[5:], alpha[19:],
 		alpha[:8] + "g" + alpha[9:], strings.Replace(alpha, "-", "", 1), strings.ReplaceAll(alpha, "-", ""),
 		subnetA[:35] + "g", subnetA[:35], subnetA[:23],
