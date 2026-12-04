@@ -306,6 +306,32 @@ type noDisksCloud struct{ previewCloud }
 
 func (noDisksCloud) ListDisks(context.Context, string) ([]map[string]any, error) { return nil, nil }
 
+type multilineDiskZoneCloud struct{ noDisksCloud }
+
+func (multilineDiskZoneCloud) ListAvailabilityZones(context.Context) ([]*provision.AvailabilityZone, error) {
+	return []*provision.AvailabilityZone{{ID: pvZone, Name: "ru.AZ-2\nZONE-INJECT"}}, nil
+}
+
+func TestDiskCreatePreview_EscapesZoneName(t *testing.T) {
+	withCloud(t, multilineDiskZoneCloud{})
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+	for _, tc := range []struct{ lang, label string }{{"ru", "зона"}, {"en", "zone"}} {
+		t.Run(tc.lang, func(t *testing.T) {
+			t.Setenv("EVO_LANG", tc.lang)
+			i18n.SetLang(tc.lang)
+			out, errOut, code := execCLI(t, "disk", "create", "data", "--size-gb", "20", "--dry-run")
+			if code != 0 {
+				t.Fatalf("exit %d: %s", code, errOut)
+			}
+			line := diskPreviewValue(out, tc.label)
+			if line != `"ru.AZ-2\nZONE-INJECT" (`+pvZone+")" || strings.Contains(out, "\nZONE-INJECT") {
+				t.Errorf("zone name and ID must fit on one preview line:\n%s", out)
+			}
+		})
+	}
+}
+
 // A billable command without a rate card: header, project, zone and the
 // key parameters, and that the cluster is paid, with its tariff — not a
 // line that reads as «free» (dogfood 1.2.1).
