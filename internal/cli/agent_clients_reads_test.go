@@ -53,6 +53,18 @@ var clientReads = map[string]map[agentScope]func(home, work, userConfig string) 
 		scopeProject: func(_, w, _ string) string { return filepath.Join(w, ".codex", "config.toml") },
 		scopeUser:    func(h, _, _ string) string { return filepath.Join(h, ".codex", "config.toml") },
 	},
+	// OpenCode: opencode.json(c) in the project root and under
+	// $XDG_CONFIG_HOME/opencode (~/.config/opencode on every OS;
+	// https://opencode.ai/docs/mcp-servers/).
+	"opencode": {
+		scopeProject: func(_, w, _ string) string { return filepath.Join(w, "opencode.json") },
+		scopeUser: func(h, _, _ string) string {
+			if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
+				return filepath.Join(d, "opencode", "opencode.json")
+			}
+			return filepath.Join(h, ".config", "opencode", "opencode.json")
+		},
+	},
 	"gigaagent": {},
 }
 
@@ -139,19 +151,60 @@ func TestAgentClients_WriteWhereTheClientReads(t *testing.T) {
 }
 
 // holdsEvoEntry: the file has the evo entry under the client's servers key,
-// and the entry runs evo mcp (a command and its args, or the TOML table).
+// and the entry runs evo mcp (command + args, a single command array, or the
+// TOML table).
 func holdsEvoEntry(c agentClient, data []byte) bool {
 	if c.format == formatTOML {
 		text := string(data)
 		return strings.Count(text, "["+c.servers+"."+mcpServerName+"]") == 1 && strings.Contains(text, `"mcp"`)
 	}
-	var doc map[string]map[string]struct {
-		Command string   `json:"command"`
-		Args    []string `json:"args"`
-	}
+	var doc map[string]any
 	if json.Unmarshal(data, &doc) != nil {
 		return false
 	}
-	e, ok := doc[c.servers][mcpServerName]
-	return ok && e.Command != "" && slices.Contains(e.Args, "mcp")
+	cur := doc
+	for _, k := range strings.Split(c.servers, ".") {
+		next, ok := cur[k].(map[string]any)
+		if !ok {
+			return false
+		}
+		cur = next
+	}
+	entry, ok := cur[mcpServerName].(map[string]any)
+	if !ok {
+		return false
+	}
+	if c.stdioType != "" && entry["type"] != c.stdioType {
+		return false
+	}
+	if c.commandArgv {
+		if _, hasArgs := entry["args"]; hasArgs {
+			return false
+		}
+		rawCmd, ok := entry["command"].([]any)
+		if !ok || len(rawCmd) < 2 {
+			return false
+		}
+		bin, _ := rawCmd[0].(string)
+		var rest []string
+		for _, a := range rawCmd[1:] {
+			s, ok := a.(string)
+			if !ok {
+				return false
+			}
+			rest = append(rest, s)
+		}
+		return bin != "" && slices.Contains(rest, "mcp")
+	}
+	bin, _ := entry["command"].(string)
+	rawArgs, ok := entry["args"].([]any)
+	if !ok || bin == "" {
+		return false
+	}
+	for _, a := range rawArgs {
+		if a == "mcp" {
+			return true
+		}
+	}
+	return false
 }

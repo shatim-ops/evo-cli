@@ -135,10 +135,11 @@ func newAgentSetupCmd() *cobra.Command {
 		Long:  agentSetupHelp(),
 		Example: `  evo agent setup --client claude-code --dry-run
   evo agent setup --client cursor --scope user --yes
+  evo agent setup --client opencode --skill
   evo agent setup --client codex --toolsets deploy,vm,vpc,k8s
-  evo agent setup --client claude-code --skill
   evo agent setup --client gigaagent
-  evo agent setup --client vscode --http http://127.0.0.1:8080/mcp`,
+  evo agent setup --client vscode --http http://127.0.0.1:8080/mcp
+  evo agent setup --print json`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			o.readOnlySet = cmd.Flags().Changed("read-only")
@@ -207,7 +208,20 @@ when there is no key at all).
 Clients and their files (--scope project, the default; --scope user, the
 default for codex):
 %s
-Another client: --print json or --print toml prints the entry, writes nothing.
+
+Another client: --print json or --print toml prints a valid document on stdout
+and writes nothing. Without --client, --print json uses the common
+mcpServers.<name> schema ({"command": "evo", "args": [...]}), and --print toml
+uses [mcp_servers.<name>]. With --client <client> --print json|toml, it prints
+that client's own schema:
+  mcpServers.<name>    "command" + "args"                      (--print json)
+  servers.<name>       "type": "stdio", "command" + "args"     (--client vscode --print json)
+  mcp.servers.<name>   "type": "local", "command": [cmd, ...]  (--client opencode --print json)
+  [mcp_servers.<name>] command + args in TOML                  (--print toml)
+If your client uses another schema, keep the same command and arguments
+(--profile, mcp, --read-only, --toolsets) and place them under the root key,
+transport type and command form (string command + args array, or one command
+array) that your client expects.
 
 The agent sees the groups %s
 unless --toolsets says otherwise (all: every group). --read-only, the default
@@ -234,7 +248,20 @@ leaves the client's evo entry as it is (a server set up with other toolsets).`,
 Клиенты и их файлы (--scope project — по умолчанию; --scope user — по
 умолчанию у codex):
 %s
-Другой клиент: --print json или --print toml печатает запись и ничего не пишет.
+
+Другой клиент: --print json или --print toml печатает готовый документ в stdout
+и ничего не пишет на диск. Без --client флаг --print json выводит общую схему
+mcpServers.<имя> ({"command": "evo", "args": [...]}), а --print toml —
+[mcp_servers.<имя>]. С --client <клиент> --print json|toml печатается схема
+выбранного клиента:
+  mcpServers.<имя>     "command" + "args"                      (--print json)
+  servers.<имя>        "type": "stdio", "command" + "args"     (--client vscode --print json)
+  mcp.servers.<имя>    "type": "local", "command": [cmd, ...]  (--client opencode --print json)
+  [mcp_servers.<имя>]  command + args в TOML                   (--print toml)
+Если у клиента своя схема, сохраните команду и все аргументы (--profile, mcp,
+--read-only, --toolsets) и перенесите их в обёртку, поле типа транспорта и
+форму команды (строка command + массив args либо единый массив command),
+которые ждёт ваш клиент.
 
 Агент видит группы %s,
 если --toolsets не задаёт другие (all — все группы).
@@ -253,16 +280,22 @@ skill'): .claude/skills/evo/SKILL.md для claude-code, раздел AGENTS.md
 		strings.TrimRight(rows.String(), "\n"), strings.Join(defaultToolsets, ","), envBearerToken)
 }
 
-// shown is the file as the help names it: relative to the project, under ~
-// or the user configuration directory.
+// shown is the file as the help names it: relative to the project, under ~,
+// ~/.config or the user configuration directory.
 func (f clientFile) shown() string {
+	rel := f.rel
+	if strings.HasSuffix(rel, ".json") && f.alt == rel+"c" {
+		rel += "(c)"
+	}
 	switch f.base {
 	case inHome:
-		return "~/" + f.rel
+		return "~/" + rel
+	case inXDGConfig:
+		return "~/.config/" + rel
 	case inUserConfig:
-		return i18n.T("<user config dir>/", "<каталог настроек>/") + f.rel
+		return i18n.T("<user config dir>/", "<каталог настроек>/") + rel
 	}
-	return f.rel
+	return rel
 }
 
 // agentServer is the server the entry starts or reaches, and how.
@@ -406,15 +439,24 @@ type agentChange struct {
 }
 
 func runAgentSetup(cmd *cobra.Command, o agentSetupOptions) error {
-	c, ok := lookupClient(o.client)
+	var c agentClient
+	var ok bool
+	if o.client == "" && o.print != "" {
+		if o.print != string(formatJSON) && o.print != string(formatTOML) {
+			return clerrors.New(clerrors.CodeUsage, i18n.T("--print: json or toml", "--print: json или toml"), "")
+		}
+		c, ok = genericClient(configFormat(o.print)), true
+	} else {
+		c, ok = lookupClient(o.client)
+	}
 	if !ok {
 		msg := i18n.T("--client is required", "нужен --client")
 		if o.client != "" {
 			msg = i18n.T("unknown client", "неизвестный клиент")
 		}
 		return clerrors.New(clerrors.CodeUsage, msg,
-			i18n.Tf("Clients: %s. Another one: --client cursor --print json gives the common mcpServers form.",
-				"Клиенты: %s. Для другого клиента: --client cursor --print json даёт общий формат mcpServers.", strings.Join(clientNames(), ", ")))
+			i18n.Tf("Clients: %s. Another one: --print json gives the common mcpServers form, --print toml gives [mcp_servers] (see --help for other schemas).",
+				"Клиенты: %s. Для другого клиента: --print json даёт общую схему mcpServers, --print toml — [mcp_servers] (другие схемы — в --help).", strings.Join(clientNames(), ", ")))
 	}
 	if o.skillOnly && o.force {
 		return clerrors.New(clerrors.CodeUsage, i18n.T("--skill-only leaves the client's entry, --force replaces it", "--skill-only оставляет запись клиента, а --force её заменяет"),
@@ -509,8 +551,12 @@ func runAgentSetup(cmd *cobra.Command, o agentSetupOptions) error {
 		}
 	}
 	if changed {
-		printer.Hint(i18n.Tf("Restart %s or reload its MCP servers to pick up the change.",
-			"Перезапустите %s или перечитайте его MCP-серверы, чтобы изменение вступило в силу.", c.title))
+		if reload := i18n.T(c.reloadEN, c.reloadRU); reload != "" {
+			printer.Hint(reload)
+		} else {
+			printer.Hint(i18n.Tf("Restart %s or reload its MCP servers to pick up the change.",
+				"Перезапустите %s или перечитайте его MCP-серверы, чтобы изменение вступило в силу.", c.title))
+		}
 	}
 	agentHints(printer, c, srv, placeholder)
 	return nil
@@ -521,17 +567,49 @@ func printAgentEntry(cmd *cobra.Command, printer *output.Printer, c agentClient,
 	if format != string(formatJSON) && format != string(formatTOML) {
 		return clerrors.New(clerrors.CodeUsage, i18n.T("--print: json or toml", "--print: json или toml"), "")
 	}
-	entry, placeholder := c.entry(srv.spec)
-	doc := c.render(configFormat(format), entry)
+	renderClient := c
+	if configFormat(format) != c.format {
+		renderClient = genericClient(configFormat(format))
+	}
+	entry, placeholder := renderClient.entry(srv.spec)
+	doc := renderClient.render(configFormat(format), entry)
 	if printer.IsJSON() {
 		// One JSON document on stdout, whatever the format printed.
-		return printer.JSON(map[string]string{"client": c.name, "format": format, "config": string(doc)})
+		out := map[string]string{"format": format, "config": string(doc)}
+		if c.name != "" {
+			out["client"] = c.name
+		}
+		return printer.JSON(out)
 	}
 	if _, err := cmd.OutOrStdout().Write(doc); err != nil {
 		return err
 	}
+	if len(c.config) > 0 && configFormat(format) == c.format {
+		printClientFilesHint(printer, c)
+	}
+	if renderClient.servers == sharedServers[formatJSON] && c.name != "gigaagent" {
+		printer.Hint(i18n.T(
+			"For a client with another schema, keep the same command and arguments: servers.<name> with \"type\": \"stdio\" (--client vscode --print json), mcp.servers.<name> with \"type\": \"local\" and \"command\": [cmd, ...] (--client opencode --print json), or [mcp_servers.<name>] (--print toml).",
+			"Для клиента с другой схемой сохраните команду и аргументы: servers.<имя> с \"type\": \"stdio\" (--client vscode --print json), mcp.servers.<имя> с \"type\": \"local\" и \"command\": [команда, ...] (--client opencode --print json) или [mcp_servers.<имя>] (--print toml)."))
+	}
 	agentHints(printer, c, srv, placeholder)
 	return nil
+}
+
+// printClientFilesHint names the configuration file(s) of a known client when
+// its entry is printed instead of written.
+func printClientFilesHint(p *output.Printer, c agentClient) {
+	project, hasProject := c.config[scopeProject]
+	user, hasUser := c.config[scopeUser]
+	switch {
+	case hasProject && hasUser:
+		p.Hint(i18n.Tf("%s reads %s (project) or %s (user).",
+			"%s читает %s (проект) или %s (пользователь).", c.title, project.shown(), user.shown()))
+	case hasUser:
+		p.Hint(i18n.Tf("%s reads %s.", "%s читает %s.", c.title, user.shown()))
+	case hasProject:
+		p.Hint(i18n.Tf("%s reads %s.", "%s читает %s.", c.title, project.shown()))
+	}
 }
 
 // applyAgentChanges writes the changes that change something, after the

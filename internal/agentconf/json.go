@@ -19,22 +19,30 @@ import (
 // own indentation cannot be told (its root object is empty).
 const jsonIndent = "  "
 
-// JSONDocument is a new JSON file holding only the entry, at servers.name:
+// JSONDocument is a new JSON file holding only the entry, at servers.name
+// (servers may be a dot-separated object path, e.g. "mcp.servers"):
 // what --print shows and what an absent or empty file becomes.
 func JSONDocument(servers, name string, e Entry) []byte {
-	b, _ := marshalJSON(Entry{{servers, Entry{{name, e}}}}, "", jsonIndent)
+	v := Entry{{name, e}}
+	keys := strings.Split(servers, ".")
+	for i := len(keys) - 1; i >= 0; i-- {
+		v = Entry{{keys[i], v}}
+	}
+	b, _ := marshalJSON(v, "", jsonIndent)
 	return append(b, '\n')
 }
 
 // JSON puts the entry at servers.name of the JSON object old (e.g.
-// mcpServers.evo). An absent servers object is added at the end of the root
-// object, an absent entry at the end of the servers object, an entry already
-// there is replaced in place; the rest of the file keeps its bytes, and what
-// is added follows the file's indentation and line endings. Only the keys
-// evo writes (owned, see ownedSet) are compared and replaced: the entry
+// mcpServers.evo or mcp.servers.evo; servers may be a dot-separated object
+// path). An absent parent or servers object is added at the end of its
+// enclosing object, an absent entry at the end of the servers object, an entry
+// already there is replaced in place; the rest of the file keeps its bytes,
+// and what is added follows the file's indentation and line endings. Only the
+// keys evo writes (owned, see ownedSet) are compared and replaced: the entry
 // becomes evo's keys, then the user's keys it had. With comments the file
-// may have // and /* */ comments and trailing commas (JSONC, as VS Code
-// reads mcp.json); they are kept too, but for those inside a replaced entry.
+// may have // and /* */ comments and trailing commas (JSONC, as VS Code and
+// OpenCode read their files); they are kept too, but for those inside a
+// replaced entry.
 func JSON(old []byte, servers, name string, e Entry, owned []string, comments bool) (Result, error) {
 	if len(bytes.TrimSpace(old)) == 0 {
 		return Result{Data: JSONDocument(servers, name, e), State: Added}, nil
@@ -53,17 +61,25 @@ func JSON(old []byte, servers, name string, e Entry, owned []string, comments bo
 	root := d.object(d.space(0))
 	d.layout(root)
 
-	sm, err := d.only(root, servers)
-	if err != nil || sm == nil {
+	keys := strings.Split(servers, ".")
+	so := root
+	for idx, key := range keys {
+		sm, err := d.only(so, key)
 		if err != nil {
 			return Result{}, err
 		}
-		return Result{Data: d.insert(root, servers, Entry{{name, e}}), State: Added}, nil
+		if sm == nil {
+			sub := Entry{{name, e}}
+			for j := len(keys) - 1; j > idx; j-- {
+				sub = Entry{{keys[j], sub}}
+			}
+			return Result{Data: d.insert(so, key, sub), State: Added}, nil
+		}
+		if src[sm.valStart] != '{' {
+			return Result{}, errorAt(old, sm.valStart, i18n.Tf("%q is not an object", "%q — не объект", key))
+		}
+		so = d.object(sm.valStart)
 	}
-	if src[sm.valStart] != '{' {
-		return Result{}, errorAt(old, sm.valStart, i18n.Tf("%q is not an object", "%q — не объект", servers))
-	}
-	so := d.object(sm.valStart)
 	em, err := d.only(so, name)
 	switch {
 	case err != nil:

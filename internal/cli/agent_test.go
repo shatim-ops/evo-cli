@@ -268,7 +268,11 @@ func TestAgentSetup_GoldenParse(t *testing.T) {
 				t.Errorf("%s/%s: %v", c.name, name, err)
 				continue
 			}
-			if servers, _ := doc[c.servers].(map[string]any); servers[mcpServerName] == nil {
+			cur := doc
+			for _, k := range strings.Split(c.servers, ".") {
+				cur, _ = cur[k].(map[string]any)
+			}
+			if cur[mcpServerName] == nil {
 				t.Errorf("%s/%s: no %s.%s", c.name, name, c.servers, mcpServerName)
 			}
 		}
@@ -664,7 +668,7 @@ func TestAgentSetup_ByteOrderMark(t *testing.T) {
 // project's (D22), except Codex, which reads .codex/config.toml of a
 // trusted project only, so its default is the user's file.
 func TestAgentSetup_DefaultScope(t *testing.T) {
-	for client, want := range map[string]agentScope{"claude-code": scopeProject, "cursor": scopeProject, "vscode": scopeProject, "gemini": scopeProject, "codex": scopeUser} {
+	for client, want := range map[string]agentScope{"claude-code": scopeProject, "cursor": scopeProject, "vscode": scopeProject, "gemini": scopeProject, "opencode": scopeProject, "codex": scopeUser} {
 		setupAgent(t)
 		c := mustClient(t, client)
 		if code, _, stderr := runCLI(t, "", "agent", "setup", "--client", client, "--yes"); code != 0 {
@@ -684,6 +688,7 @@ func TestAgentSetup_DefaultScope(t *testing.T) {
 func TestAgentSetup_KeepsUsersKeys(t *testing.T) {
 	for client, users := range map[string][2]string{
 		"claude-code": {`{"mcpServers": {"evo": {"command": "evo", "args": ["mcp", "--toolsets", "deploy,vm,vpc,disk,image,auth"], "env": {"CLOUDRU_PROFILE": "x"}, "timeout": 60000}}}`, `"timeout":60000`},
+		"opencode":    {`{"mcp": {"servers": {"evo": {"type": "local", "command": ["evo", "mcp", "--toolsets", "deploy,vm,vpc,disk,image,auth"], "environment": {"CLOUDRU_PROFILE": "x"}, "disabled": false}}}}`, `"disabled":false`},
 		"codex":       {"[mcp_servers.evo]\ncommand = \"evo\"\nargs = [\"mcp\", \"--toolsets\", \"deploy,vm,vpc,disk,image,auth\"]\ntool_timeout_sec = 600\n\n[mcp_servers.evo.env]\nCLOUDRU_PROFILE = \"x\"\n", "tool_timeout_sec = 600"},
 	} {
 		setupAgent(t)
@@ -1000,4 +1005,238 @@ func TestAgentSkill_EmptyGroupIsUsage(t *testing.T) {
 			t.Errorf("--group %q: exit %d, want USAGE naming group:\n%s%s", g, code, stdout, stderr)
 		}
 	}
+}
+
+// #2055: OpenCode keeps MCP servers at mcp.servers.<name> with "type": "local"
+// and a single "command" array (no "args" key), in opencode.json or an
+// existing opencode.jsonc; --skill writes the evo section into AGENTS.md
+// (project) or ~/.config/opencode/AGENTS.md (user), and the hint reflects
+// OpenCode's automatic config reload in both languages.
+func TestAgentSetup_OpenCode(t *testing.T) {
+	setupAgent(t)
+	saveProfile(t, "agent", manualProject)
+
+	code, stdout, stderr := runCLI(t, "", "--profile", "agent", "agent", "setup", "--client", "opencode", "--dry-run")
+	if code != 0 || !strings.Contains(stdout, `"servers": {`) || !strings.Contains(stdout, `"type": "local"`) {
+		t.Fatalf("--dry-run: exit %d:\n%s%s", code, stdout, stderr)
+	}
+	if _, err := os.Stat("opencode.json"); !os.IsNotExist(err) {
+		t.Fatalf("--dry-run wrote opencode.json: %v", err)
+	}
+
+	code, stdout, stderr = runCLI(t, "", "--profile", "agent", "agent", "setup", "--client", "opencode", "--yes")
+	if code != 0 {
+		t.Fatalf("write: exit %d: %s", code, stderr)
+	}
+	if !strings.Contains(stderr, "OpenCode reloads its configuration automatically") || strings.Contains(stderr, "Restart OpenCode") {
+		t.Errorf("EN reload hint: %s", stderr)
+	}
+	if runtime.GOOS != "windows" {
+		if st, err := os.Stat("opencode.json"); err != nil || st.Mode().Perm() != 0o600 {
+			t.Errorf("opencode.json mode: %v (%v), want 0600", st.Mode().Perm(), err)
+		}
+	}
+
+	var parsed map[string]any
+	raw := fileBytes(t, "opencode.json")
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("opencode.json invalid JSON: %v\n%s", err, raw)
+	}
+	if _, bad := parsed["mcpServers"]; bad {
+		t.Errorf("opencode.json wrote mcpServers instead of mcp.servers:\n%s", raw)
+	}
+	mcpObj, _ := parsed["mcp"].(map[string]any)
+	serversObj, _ := mcpObj["servers"].(map[string]any)
+	evoObj, ok := serversObj["evo"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing mcp.servers.evo:\n%s", raw)
+	}
+	if evoObj["type"] != "local" {
+		t.Errorf("type = %v, want local", evoObj["type"])
+	}
+	if _, hasArgs := evoObj["args"]; hasArgs {
+		t.Errorf("unexpected args key in OpenCode entry:\n%s", raw)
+	}
+	wantCmd := append([]string{"evo", "--profile", "agent", "mcp", "--toolsets"}, strings.Join(defaultToolsets, ","))
+	var gotCmd []string
+	for _, v := range evoObj["command"].([]any) {
+		gotCmd = append(gotCmd, v.(string))
+	}
+	if !slices.Equal(gotCmd, wantCmd) {
+		t.Errorf("command = %v, want %v", gotCmd, wantCmd)
+	}
+
+	// Idempotent repeat changes nothing.
+	code, stdout, stderr = runCLI(t, "", "--profile", "agent", "agent", "setup", "--client", "opencode", "--yes")
+	if code != 0 || !strings.Contains(stdout, "nothing changed") || !bytes.Equal(fileBytes(t, "opencode.json"), raw) {
+		t.Errorf("repeat: exit %d: %s%s", code, stdout, stderr)
+	}
+
+	// Existing opencode.jsonc (user scope, with XDG_CONFIG_HOME unset so ~/.config/opencode is used)
+	// is edited in place keeping comments, without creating opencode.json; --skill writes AGENTS.md;
+	// Russian CLI speaks Russian.
+	t.Run("user_jsonc_and_skill_ru", func(t *testing.T) {
+		home := setupAgent(t)
+		t.Setenv("XDG_CONFIG_HOME", "")
+		russianCLI(t)
+		saveProfile(t, "agent", manualProject)
+		userJSONC := filepath.Join(home, ".config", "opencode", "opencode.jsonc")
+		userAgents := filepath.Join(home, ".config", "opencode", "AGENTS.md")
+		putFile(t, userJSONC, []byte("{\n  // Global OpenCode settings\n  \"theme\": \"dark\",\n}\n"), 0o600)
+		putFile(t, userAgents, []byte("# Global rules\n"), 0o644)
+
+		code, stdout, stderr := runCLI(t, "", "--profile", "agent", "agent", "setup", "--client", "opencode", "--scope", "user", "--skill", "--yes")
+		if code != 0 {
+			t.Fatalf("user jsonc + skill (ru): exit %d: %s%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stderr, "OpenCode перечитывает настройки сам") {
+			t.Errorf("RU reload hint: %s", stderr)
+		}
+		if _, err := os.Stat(filepath.Join(home, ".config", "opencode", "opencode.json")); !os.IsNotExist(err) {
+			t.Errorf("created opencode.json beside existing opencode.jsonc: %v", err)
+		}
+		editedJSONC := string(fileBytes(t, userJSONC))
+		if !strings.Contains(editedJSONC, "// Global OpenCode settings") || !strings.Contains(editedJSONC, `"servers": {`) {
+			t.Errorf("opencode.jsonc lost comments or servers:\n%s", editedJSONC)
+		}
+		agentsText := string(fileBytes(t, userAgents))
+		if !strings.HasPrefix(agentsText, "# Global rules\n") || !strings.Contains(agentsText, agentSkillBody(newRootCmd(), false)) {
+			t.Errorf("user AGENTS.md:\n%s", agentsText)
+		}
+		code, stdout, stderr = runCLI(t, "", "--profile", "agent", "agent", "setup", "--client", "opencode", "--scope", "user", "--skill")
+		if code != 0 || strings.Count(stdout, "ничего не изменилось") != 2 {
+			t.Errorf("user jsonc repeat (ru): exit %d: %s%s", code, stdout, stderr)
+		}
+	})
+
+	// Symlink at opencode.jsonc is refused without touching the target.
+	setupAgent(t)
+	target := filepath.Join(t.TempDir(), "real-opencode.jsonc")
+	putFile(t, target, []byte("{}\n"), 0o600)
+	if err := os.Symlink(target, "opencode.jsonc"); err == nil {
+		code, _, stderr = runCLI(t, "", "agent", "setup", "--client", "opencode", "--yes")
+		if code != clerrors.ExitAuth || !strings.Contains(stderr, "symbolic link") {
+			t.Errorf("symlink opencode.jsonc: exit %d: %s", code, stderr)
+		}
+		if got := string(fileBytes(t, target)); got != "{}\n" {
+			t.Errorf("wrote through symlink opencode.jsonc: %s", got)
+		}
+	}
+
+	// Remote (--http) entry uses "type": "remote", "oauth": false and "{env:MCP_BEARER_TOKEN}".
+	setupAgent(t)
+	code, _, stderr = runCLI(t, "", "agent", "setup", "--client", "opencode", "--http", "http://127.0.0.1:8080/mcp", "--yes")
+	if code != 0 {
+		t.Fatalf("opencode --http: exit %d: %s", code, stderr)
+	}
+	var remoteDoc struct {
+		MCP struct {
+			Servers map[string]struct {
+				Type    string            `json:"type"`
+				URL     string            `json:"url"`
+				OAuth   *bool             `json:"oauth"`
+				Headers map[string]string `json:"headers"`
+			} `json:"servers"`
+		} `json:"mcp"`
+	}
+	if err := json.Unmarshal(fileBytes(t, "opencode.json"), &remoteDoc); err != nil {
+		t.Fatal(err)
+	}
+	re := remoteDoc.MCP.Servers["evo"]
+	if re.Type != "remote" || re.URL != "http://127.0.0.1:8080/mcp" || re.OAuth == nil || *re.OAuth || re.Headers["Authorization"] != "Bearer {env:MCP_BEARER_TOKEN}" {
+		t.Errorf("opencode --http entry: %+v", re)
+	}
+}
+
+// #2056: --print json (with or without --client) outputs valid JSON on stdout
+// and gives schema translation guidance on stderr and in --help (both EN and RU).
+func TestAgentSetup_PrintSchemas(t *testing.T) {
+	setupAgent(t)
+	wantArgs := []string{"--profile", "agent", "mcp", "--toolsets", strings.Join(defaultToolsets, ",")}
+
+	// 1. Without --client: common mcpServers schema, valid JSON on stdout, translation hint on stderr.
+	code, stdout, stderr := runCLI(t, "", "--profile", "agent", "agent", "setup", "--print", "json")
+	if code != 0 {
+		t.Fatalf("--print json without --client: exit %d: %s", code, stderr)
+	}
+	var common struct {
+		MCPServers map[string]struct {
+			Command string   `json:"command"`
+			Args    []string `json:"args"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &common); err != nil {
+		t.Fatalf("stdout is not valid JSON: %v\n%s", err, stdout)
+	}
+	if common.MCPServers["evo"].Command != "evo" || !slices.Equal(common.MCPServers["evo"].Args, wantArgs) {
+		t.Errorf("common mcpServers entry: %+v", common)
+	}
+	for _, want := range []string{"servers.<name>", "mcp.servers.<name>", "--client opencode --print json", "--print toml"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("EN --print json stderr lacks %q:\n%s", want, stderr)
+		}
+	}
+
+	// --print json --json wraps the document in valid JSON without a bogus empty client field.
+	code, stdout, stderr = runCLI(t, "", "--profile", "agent", "agent", "setup", "--print", "json", "--json")
+	if code != 0 {
+		t.Fatalf("--print json --json: exit %d: %s", code, stderr)
+	}
+	var env map[string]string
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil || env["format"] != "json" {
+		t.Fatalf("--print json --json envelope: %v: %s", err, stdout)
+	}
+	if _, hasClient := env["client"]; hasClient {
+		t.Errorf("unexpected client key in generic --print --json: %v", env)
+	}
+	if err := json.Unmarshal([]byte(env["config"]), &common); err != nil {
+		t.Errorf("config inside --json is not valid JSON: %v", err)
+	}
+
+	// 2. --client opencode --print json: native mcp.servers.evo schema + file path hint.
+	code, stdout, stderr = runCLI(t, "", "--profile", "agent", "agent", "setup", "--client", "opencode", "--print", "json")
+	if code != 0 {
+		t.Fatalf("opencode --print json: exit %d: %s", code, stderr)
+	}
+	var oc struct {
+		MCP struct {
+			Servers map[string]struct {
+				Type    string   `json:"type"`
+				Command []string `json:"command"`
+			} `json:"servers"`
+		} `json:"mcp"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &oc); err != nil {
+		t.Fatalf("opencode --print json invalid JSON: %v\n%s", err, stdout)
+	}
+	if oc.MCP.Servers["evo"].Type != "local" || !slices.Equal(oc.MCP.Servers["evo"].Command, append([]string{"evo"}, wantArgs...)) {
+		t.Errorf("opencode --print json entry: %+v", oc)
+	}
+	if !strings.Contains(stderr, "opencode.json(c)") || !strings.Contains(stderr, "~/.config/opencode/opencode.json(c)") {
+		t.Errorf("opencode --print json file path hint missing:\n%s", stderr)
+	}
+
+	// 3. --print toml (without --client and with --client opencode) uses generic [mcp_servers.evo].
+	for _, extra := range [][]string{nil, {"--client", "opencode"}} {
+		args := append(append([]string{"--profile", "agent", "agent", "setup"}, extra...), "--print", "toml")
+		code, stdout, stderr = runCLI(t, "", args...)
+		if code != 0 || !strings.Contains(stdout, "[mcp_servers.evo]\ncommand = \"evo\"\nargs = [\"--profile\", \"agent\", \"mcp\"") {
+			t.Errorf("%v: exit %d:\n%s%s", args, code, stdout, stderr)
+		}
+	}
+
+	// 4. Russian localization of --help and --print json hints.
+	t.Run("ru", func(t *testing.T) {
+		russianCLI(t)
+		code, stdout, stderr := runCLI(t, "", "agent", "setup", "--print", "json")
+		if code != 0 || !strings.Contains(stderr, "mcp.servers.<имя>") || !strings.Contains(stderr, "--client opencode --print json") {
+			t.Errorf("RU --print json hint: exit %d:\n%s%s", code, stdout, stderr)
+		}
+		code, stdout, _ = runCLI(t, "", "agent", "setup", "--help")
+		for _, want := range []string{"opencode", "opencode.json(c)", "~/.config/opencode/opencode.json(c)", "mcp.servers.<имя>", "servers.<имя>", "[mcp_servers.<имя>]"} {
+			if code != 0 || !strings.Contains(stdout, want) {
+				t.Errorf("RU --help lacks %q:\n%s", want, stdout)
+			}
+		}
+	})
 }

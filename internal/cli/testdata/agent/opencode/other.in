@@ -1,0 +1,8 @@
+{
+  "mcp": {
+    "servers": {
+      /* previous setup */
+      "evo": {"type": "local", "command": ["evo", "mcp", "--read-only"], "disabled": false}
+    }
+  }
+}

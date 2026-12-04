@@ -65,6 +65,32 @@ func TestJSON(t *testing.T) {
 			}
 		})
 	}
+
+	opencodeEvo := Entry{{"type", "local"}, {"command", []string{"evo", "mcp", "--toolsets", "vm"}}}
+	opencodeOwned := []string{"type", "command", "url", "oauth", "headers"}
+	for _, tc := range []struct {
+		name, old, want string
+		state           State
+	}{
+		{name: "nested empty", old: "", state: Added,
+			want: "{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\n          \"evo\",\n          \"mcp\",\n          \"--toolsets\",\n          \"vm\"\n        ]\n      }\n    }\n  }\n}\n"},
+		{name: "nested adds mcp.servers when mcp absent", old: "{\n  \"model\": \"x\"\n}\n", state: Added,
+			want: "{\n  \"model\": \"x\",\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\n          \"evo\",\n          \"mcp\",\n          \"--toolsets\",\n          \"vm\"\n        ]\n      }\n    }\n  }\n}\n"},
+		{name: "nested adds servers when mcp exists without servers", old: "{\n  \"mcp\": {\n    \"timeout\": {\n      \"startup\": 30000\n    }\n  }\n}\n", state: Added,
+			want: "{\n  \"mcp\": {\n    \"timeout\": {\n      \"startup\": 30000\n    },\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\n          \"evo\",\n          \"mcp\",\n          \"--toolsets\",\n          \"vm\"\n        ]\n      }\n    }\n  }\n}\n"},
+		{name: "nested same with user keys", old: `{"mcp": {"servers": {"evo": {"type": "local", "command": ["evo", "mcp", "--toolsets", "vm"], "disabled": false}}}}`, state: Same,
+			want: `{"mcp": {"servers": {"evo": {"type": "local", "command": ["evo", "mcp", "--toolsets", "vm"], "disabled": false}}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := JSON([]byte(tc.old), "mcp.servers", "evo", opencodeEvo, opencodeOwned, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.State != tc.state || string(r.Data) != tc.want {
+				t.Errorf("state %d, got:\n%s\nwant:\n%s", r.State, r.Data, tc.want)
+			}
+		})
+	}
 }
 
 func TestJSON_Refuses(t *testing.T) {
@@ -83,6 +109,21 @@ func TestJSON_Refuses(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := JSON([]byte(tc.old), "mcpServers", "evo", evo, owned, tc.comments)
+			var fe *FileError
+			if !stderrors.As(err, &fe) || !strings.Contains(fe.Msg, tc.want) || fe.Line != tc.line {
+				t.Errorf("got %v (%+v), want %q at line %d", err, fe, tc.want, tc.line)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, old, want string
+		line            int
+	}{
+		{name: "nested parent not an object", old: "{\n  \"mcp\": true\n}\n", want: `"mcp" is not an object`, line: 2},
+		{name: "nested child not an object", old: "{\n  \"mcp\": {\n    \"servers\": []\n  }\n}\n", want: `"servers" is not an object`, line: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := JSON([]byte(tc.old), "mcp.servers", "evo", evo, owned, true)
 			var fe *FileError
 			if !stderrors.As(err, &fe) || !strings.Contains(fe.Msg, tc.want) || fe.Line != tc.line {
 				t.Errorf("got %v (%+v), want %q at line %d", err, fe, tc.want, tc.line)
