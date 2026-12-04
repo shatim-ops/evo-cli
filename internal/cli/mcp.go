@@ -461,6 +461,11 @@ func mcpEngineFactory(policy projectscope.Policy, targets *sessionTargets) func(
 		if overrides == nil {
 			overrides = map[string]any{}
 		}
+		// The bounded doctor reports configuration warnings without exposing
+		// other projects. buildEngine's CLI printer would log the raw values.
+		if policy.Bound() {
+			overrides[tools.WarningsShown] = true
+		}
 		named := map[string]any{}
 		for _, k := range []string{"ProjectID", "Region"} {
 			if v, ok := overrides[k]; ok {

@@ -104,6 +104,33 @@ func TestBoundConfigurationError(t *testing.T) {
 	}
 }
 
+func TestMCPProjectOverrideWarningOnStderr(t *testing.T) {
+	for _, mode := range []string{"unrestricted", "restricted"} {
+		t.Run(mode, func(t *testing.T) {
+			setupCLI(t)
+			saveProfile(t, "default", otherProject)
+			t.Setenv("CLOUDRU_PROJECT_ID", allowedProject)
+			args := []string{"mcp"}
+			if mode == "restricted" {
+				args = append(args, "--allow-project", allowedProject)
+			}
+			req := roRequest("tools/call", map[string]any{"name": "whoami"})
+			code, out, stderr := runCLI(t, stdioInit+string(req)+"\n", args...)
+			_, reply, ok := strings.Cut(out, "\n")
+			if code != 0 || !ok {
+				t.Fatalf("stdio session: exit %d: %s%s", code, out, stderr)
+			}
+			a, _ := roDecode(t, []byte(reply))
+			if a.isErr || parseObject(a.text)["project_id"] != allowedProject {
+				t.Fatalf("whoami did not use configured project: %+v", a)
+			}
+			if strings.Contains(stderr, otherProject) != (mode == "unrestricted") {
+				t.Errorf("profile project in %s stderr: %s", mode, stderr)
+			}
+		})
+	}
+}
+
 func TestBoundDoctorConfigurationWarnings(t *testing.T) {
 	const foreign = "bbbbbb00-0000-4000-8000-00000000000f"
 	for _, source := range []string{"CLOUDRU_PROJECT_ID", "EVOLUTION_PROJECT_ID", "project file", "agent key"} {
