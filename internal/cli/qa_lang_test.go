@@ -5,10 +5,14 @@
 package cli
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"unicode"
@@ -34,6 +38,277 @@ func hasCyrillicText(s string) bool {
 		}
 	}
 	return false
+}
+
+var (
+	cliContractionMarks = strings.NewReplacer("'", "", "’", "")
+	cliCloudSegment     = regexp.MustCompile(`^(?:[\w.-]+ API \d{3}|HTTP \d{3})$`)
+	cliServiceLabel     = regexp.MustCompile(`^(?:Organization|[a-z][a-z0-9._-]*) API$`)
+	cliTransportStatus  = regexp.MustCompile(`^API (?:returned status \d{3}(?: after \d+ retries)?|вернул статус \d{3}(?: после \d+ повторов)?)$`)
+	cliProductName      = regexp.MustCompile(`\b(?:Managed Kubernetes|Container Apps?|Kafka|Redis|Certificate Manager|Let's Encrypt|Object Storage|Evolution DNS)\b`)
+	cliCommandOrURL     = regexp.MustCompile(`https?://\S+|\b(?:helm install|get pods -A|docker login|evo(?:\s+(?:(?:init|diag|on|off|list-zones|deploy|destroy|vm|vpc|disk|image|s3|pg|redis|kafka|k8s|ca|dns|nlb|sg|snat|secret|cert|backup|billing|finops|audit|monitoring|marketplace|stack|project|org|iam|tools|agent|mcp|cleanup|configure|login|logout|whoami|doctor|status|history|verify|logs|version|completion|help|list|get|create|delete|update|start|stop|reboot|resize|attach|detach|apply|plan|use|setup|skill|describe|keys|receipts|resolve|subnets|fips|open-ports|close-ports|user-create|operation|--?[a-z0-9_-]+)\b|<[a-z][a-z0-9_.-]*>))+)`)
+	cliQuoteStart       = regexp.MustCompile(`«|"(?:[^"\\]|\\.)*"`)
+	cliRequestIDSuffix  = regexp.MustCompile(`\s+\((?:X-Request-Id|request_id|trace_id)[: ]\s*[A-Za-z0-9._:-]+\)$`)
+)
+
+func cliPlainWord(w string) bool {
+	if w == "" {
+		return false
+	}
+	for i, r := range w {
+		if r > unicode.MaxASCII || !unicode.IsLetter(r) {
+			return false
+		}
+		if i > 0 && unicode.IsUpper(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isCLIVerbatimCommandOrURL(s string) bool {
+	stripped := cliCommandOrURL.ReplaceAllString(s, "")
+	if stripped == s {
+		return false
+	}
+	for _, r := range stripped {
+		if !unicode.IsSpace(r) && !strings.ContainsRune("`'\"«».,;()", r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isCLIAllowedProductSegment(seg string) bool {
+	stripped := cliProductName.ReplaceAllString(seg, "")
+	for _, r := range stripped {
+		if !unicode.IsPunct(r) && !unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return stripped != seg
+}
+
+func cliGuillemetQuoteLen(msg string) int {
+	if !strings.HasPrefix(msg, "«") {
+		return 0
+	}
+	depth := 0
+	for i, r := range msg {
+		switch r {
+		case '«':
+			depth++
+		case '»':
+			depth--
+			if depth == 0 {
+				return i + len("»")
+			}
+		}
+	}
+	return 0
+}
+
+func isCLICloudQuote(s string) bool {
+	return s != "" && cliGuillemetQuoteLen(s) == len(s)
+}
+
+func nextCLIQuote(s string) (int, int) {
+	for offset := 0; offset < len(s); {
+		match := cliQuoteStart.FindStringIndex(s[offset:])
+		if match == nil {
+			break
+		}
+		start, end := offset+match[0], offset+match[1]
+		if s[start] == '"' {
+			return start, end
+		}
+		if n := cliGuillemetQuoteLen(s[start:]); n > 0 {
+			return start, start + n
+		}
+		offset = end
+	}
+	return -1, -1
+}
+
+func cutCLIErrorSegment(s string) (string, string, bool) {
+	for offset := 0; ; {
+		before, rest, more := strings.Cut(s[offset:], ": ")
+		if !more {
+			return s, "", false
+		}
+		start, end := nextCLIQuote(s[offset:])
+		if start < 0 || start > len(before) {
+			return s[:offset+len(before)], rest, true
+		}
+		offset += end
+	}
+}
+
+func splitCLIErrorPrefix(msg, visible string) (string, bool) {
+	trimmed := cliRequestIDSuffix.ReplaceAllString(msg, "")
+	hasCloud := trimmed != msg
+	msg = trimmed
+	visible = visible[:len(trimmed)]
+	var own []string
+	for {
+		seg, rest, more := cutCLIErrorSegment(visible)
+		seg = strings.TrimSpace(seg)
+		quotedBody := len(own) == 0 && isCLICloudQuote(msg)
+		rawJSON := (strings.HasPrefix(msg, "{") || strings.HasPrefix(msg, "[")) && json.Valid([]byte(msg))
+		libraryError := msg == io.EOF.Error() || msg == context.DeadlineExceeded.Error() || msg == context.Canceled.Error()
+		if cliCloudSegment.MatchString(seg) || rawJSON || quotedBody || libraryError {
+			hasCloud = true
+			break
+		}
+		if cliServiceLabel.MatchString(seg) {
+			hasCloud = true
+		} else if !clerrors.IsCode(seg) {
+			own = append(own, seg)
+		}
+		originalRest := msg[len(visible)-len(rest):]
+		if strings.HasSuffix(seg, "Ответ облака") || seg == "Сервис ответил" || strings.HasSuffix(seg, "Cloud response") {
+			hasCloud = true
+			if isCLICloudQuote(originalRest) {
+				break
+			}
+		}
+		if cliTransportStatus.MatchString(seg) {
+			hasCloud = true
+			break
+		}
+		if !more {
+			break
+		}
+		msg, visible = originalRest, rest
+	}
+	return strings.Join(own, ": "), hasCloud
+}
+
+func cliEnglishPhrase(s string) string {
+	s = cliProductName.ReplaceAllString(s, " · ")
+	s = cliCommandOrURL.ReplaceAllString(s, " · ")
+	var run []string
+	for _, tok := range strings.Fields(s) {
+		core := strings.TrimLeft(tok, "<([{«\"'`")
+		if core != tok {
+			run = nil
+		}
+		trimmed := strings.TrimRight(core, ">,.;:!?)]}…»\"'`")
+		if cliPlainWord(cliContractionMarks.Replace(trimmed)) {
+			run = append(run, trimmed)
+			if len(run) >= 2 {
+				return strings.Join(run, " ")
+			}
+		} else {
+			run = nil
+		}
+		if trimmed != core {
+			run = nil
+		}
+	}
+	for _, seg := range strings.Split(s, ": ") {
+		for _, heading := range []string{"Ошибка ", "Сбой "} {
+			if rest, ok := strings.CutPrefix(seg, heading); ok && !hasCyrillicText(rest) {
+				for _, word := range strings.Fields(rest) {
+					if cliPlainWord(word) {
+						return word
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func cliLatinSegment(prefix string, strictAllSegments bool) string {
+	if strings.TrimSpace(prefix) == "" {
+		return ""
+	}
+	frameHasCyrillic := hasCyrillicText(prefix)
+	for rest := prefix; rest != ""; {
+		var seg string
+		seg, rest, _ = cutCLIErrorSegment(rest)
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		if !hasCyrillicText(seg) {
+			if frameHasCyrillic && isCLIAllowedProductSegment(seg) {
+				continue
+			}
+			if isCLIVerbatimCommandOrURL(seg) {
+				continue
+			}
+			if strictAllSegments {
+				return seg
+			}
+			if phrase := cliEnglishPhrase(seg); phrase != "" {
+				return phrase
+			}
+			if !strings.Contains(seg, ",") {
+				cleaned := cliCommandOrURL.ReplaceAllString(cliProductName.ReplaceAllString(seg, " "), " ")
+				for _, tok := range strings.Fields(cleaned) {
+					w := strings.Trim(tok, "<([{«\"'`>,.;:!?)]}…»")
+					plain := cliContractionMarks.Replace(w)
+					if cliPlainWord(plain) && unicode.IsUpper(rune(plain[0])) {
+						return seg
+					}
+				}
+			}
+			continue
+		}
+		if phrase := cliEnglishPhrase(seg); phrase != "" {
+			return phrase
+		}
+	}
+	return ""
+}
+
+func cliBlankEchoes(s string, echoed []string) string {
+	for _, v := range echoed {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		for _, form := range []string{fmt.Sprintf("%q", v), "«" + v + "»", "'" + v + "'", v} {
+			s = strings.ReplaceAll(s, form, strings.Repeat(" ", len(form)))
+		}
+	}
+	return s
+}
+
+func cliLanguageIssue(lang, reason, field, text string, echoed []string) string {
+	orig := text
+	visible := cliBlankEchoes(text, echoed)
+	if field == "error" {
+		prefix, hasCloud := splitCLIErrorPrefix(orig, visible)
+		strict := reason == clerrors.CodeAPIError || hasCloud
+		if lang == i18n.EN {
+			if hasCyrillicText(prefix) {
+				return "cyrillic"
+			}
+			return ""
+		}
+		if (strings.TrimSpace(orig) != "" || strict) && !hasCyrillicText(prefix) {
+			if seg := cliLatinSegment(prefix, strict); seg != "" {
+				return seg
+			}
+			return "missing Russian context"
+		}
+		return cliLatinSegment(prefix, strict)
+	}
+	if lang == i18n.EN {
+		if hasCyrillicText(visible) {
+			return "cyrillic"
+		}
+		return ""
+	}
+	if strings.TrimSpace(visible) != "" && !hasCyrillicText(visible) && !isCLIVerbatimCommandOrURL(visible) {
+		if phrase := cliEnglishPhrase(visible); phrase != "" {
+			return phrase
+		}
+		return "missing Russian context"
+	}
+	return cliLatinSegment(visible, false)
 }
 
 func TestQA11_ToolErrorsInCLILanguage(t *testing.T) {
@@ -78,11 +353,13 @@ func TestQA11_ToolErrorsInCLILanguage(t *testing.T) {
 				if e.Reason != c.reason || code != clerrors.ExitCode(clerrors.New(c.reason, "", "")) || !strings.Contains(e.Message, want) {
 					t.Errorf("%v: exit %d, %+v; want %s and %q in the message", c.args, code, e, c.reason, want)
 				}
-				if lang == i18n.EN && (hasCyrillicText(e.Message) || hasCyrillicText(e.Hint)) {
-					t.Errorf("%v: Cyrillic in English: %+v", c.args, e)
+				if issue := cliLanguageIssue(lang, e.Reason, "error", e.Message, c.args); issue != "" {
+					t.Errorf("%v (%s) message %q: %s", c.args, lang, e.Message, issue)
 				}
-				if lang == i18n.RU && (!hasCyrillicText(e.Message) || (e.Hint != "" && !hasCyrillicText(e.Hint))) {
-					t.Errorf("%v: not Russian: %+v", c.args, e)
+				if e.Hint != "" {
+					if issue := cliLanguageIssue(lang, e.Reason, "hint", e.Hint, c.args); issue != "" {
+						t.Errorf("%v (%s) hint %q: %s", c.args, lang, e.Hint, issue)
+					}
 				}
 			}
 			if n := fc.iamCalls.Load(); n != 0 {
@@ -136,8 +413,13 @@ func TestQA11_ComposeAndCloud499InCLILanguage(t *testing.T) {
 			if pe.Reason != clerrors.CodeComposeInvalid || code != clerrors.ExitCode(clerrors.New(clerrors.CodeComposeInvalid, "", "")) {
 				t.Errorf("deploy broken compose: exit %d, %+v", code, pe)
 			}
-			if (lang == i18n.RU) != hasCyrillicText(pe.Message) || (pe.Hint != "" && (lang == i18n.RU) != hasCyrillicText(pe.Hint)) {
-				t.Errorf("deploy broken compose (%s): wrong language %+v", lang, pe)
+			if issue := cliLanguageIssue(lang, pe.Reason, "error", pe.Message, []string{composePath}); issue != "" {
+				t.Errorf("deploy broken compose (%s) message %q: %s", lang, pe.Message, issue)
+			}
+			if pe.Hint == "" {
+				t.Errorf("deploy broken compose (%s): expected hint, got %+v", lang, pe)
+			} else if issue := cliLanguageIssue(lang, pe.Reason, "hint", pe.Hint, []string{composePath}); issue != "" {
+				t.Errorf("deploy broken compose (%s) hint %q: %s", lang, pe.Hint, issue)
 			}
 
 			_, _, jsonErr499 := runCLI(t, "", "--json", "ca", "deploy", "web", "--image", "example.invalid/app", "--yes")
@@ -149,8 +431,38 @@ func TestQA11_ComposeAndCloud499InCLILanguage(t *testing.T) {
 			if !strings.Contains(pe499.Message, "499") || !strings.Contains(pe499.Message, "Instance type by resources not found") {
 				t.Errorf("ca deploy 499 (%s) lost status or verbatim cloud quote: %+v", lang, pe499)
 			}
-			if (lang == i18n.RU) != hasCyrillicText(pe499.Message) {
-				t.Errorf("ca deploy 499 (%s): missing Russian frame or unexpected Cyrillic: %+v", lang, pe499)
+			if issue := cliLanguageIssue(lang, pe499.Reason, "error", pe499.Message, []string{"web", "example.invalid/app"}); issue != "" {
+				t.Errorf("ca deploy 499 (%s) message %q: %s", lang, pe499.Message, issue)
+			}
+			if pe499.Hint != "" {
+				if issue := cliLanguageIssue(lang, pe499.Reason, "hint", pe499.Hint, []string{"web", "example.invalid/app"}); issue != "" {
+					t.Errorf("ca deploy 499 (%s) hint %q: %s", lang, pe499.Hint, issue)
+				}
+			}
+		})
+	}
+}
+
+func TestQA11_CLISegmentLanguageCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason, field, text, want string
+	}{
+		{"bare-request-failed", clerrors.CodeComposeInvalid, "error", "Request failed", "Request failed"},
+		{"mixed-prefix-request-failed-compose", clerrors.CodeComposeInvalid, "error", "Request failed: в compose-файле ошибка YAML", "Request failed"},
+		{"mixed-wrapped-code-request-failed", clerrors.CodeComposeInvalid, "error", "Request failed: COMPOSE_INVALID: в compose-файле ошибка YAML", "Request failed"},
+		{"mixed-suffix-request-failed-compose", clerrors.CodeComposeInvalid, "error", "в compose-файле ошибка YAML: Request failed", "Request failed"},
+		{"mixed-inline-request-failed-compose", clerrors.CodeComposeInvalid, "error", "Ошибка Request failed в compose-файле", "Request failed"},
+		{"single-word-english-segment-compose", clerrors.CodeComposeInvalid, "error", "Failed: в compose-файле ошибка YAML", "Failed"},
+		{"bare-cloud-quote", clerrors.CodeNotFound, "error", "«Instance type by resources not found»", "missing Russian context"},
+		{"unquoted-cloud-reply", clerrors.CodeNotFound, "error", "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: Instance type by resources not found", "Instance type by resources not found"},
+		{"quoted-cloud-reply-in-ru-frame", clerrors.CodeNotFound, "error", "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: «Instance type by resources not found»", ""},
+		{"clean-ru-compose-error", clerrors.CodeComposeInvalid, "error", "в compose-файле ошибка YAML", ""},
+		{"command-only-hint", clerrors.CodeAuthFailed, "hint", "evo login", ""},
+		{"english-hint", clerrors.CodeComposeInvalid, "hint", "Request failed", "Request failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cliLanguageIssue(i18n.RU, tc.reason, tc.field, tc.text, nil); got != tc.want {
+				t.Errorf("%s (%q): got %q, want %q", tc.name, tc.text, got, tc.want)
 			}
 		})
 	}

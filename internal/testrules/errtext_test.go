@@ -5,6 +5,7 @@
 package testrules
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -28,7 +29,7 @@ const (
 var (
 	errorTextTerm  = regexp.MustCompile(`--?[A-Za-z][A-Za-z0-9_-]*|\b(API|HTTP|HTTPS|ID|UUID|DNS|VM|CPU|SSH|TCP|TLS|JSON|YAML|EOF|IP|IPv4|IPv6|VPC|URL|URI|CIDR|IAM|S3|RAM|GB|MB|KB|SSL|CA|MCP|CLI|SQL|CRUD)\b`)
 	proseWord      = regexp.MustCompile(`[A-Za-z]{2,}`)
-	errTextProduct = regexp.MustCompile(`\b(?:Managed Kubernetes|Container Apps?|Object Storage|Certificate Manager|Let's Encrypt|Evolution DNS|Virtual Machine|Security Group|Floating IP|Service Account|Cloud\.ru|OpenCode|GitHub|PostgreSQL|Kafka|Redis|Docker|Compose|Kubernetes|Ubuntu|Linux|macOS|Windows)\b|"Temporary failure in name resolution"`)
+	errTextProduct = regexp.MustCompile(`\b(?:Managed Kubernetes|Container Apps?|Object Storage|Certificate Manager|Let's Encrypt|Evolution DNS|Virtual Machine|Security Group|Floating IP|Service Account|Cloud\.ru|OpenCode|GitHub|PostgreSQL|Kafka|Redis|Docker|Compose|Kubernetes|Rocky Linux|AlmaLinux|CentOS|Fedora|Debian|Ubuntu|Linux|macOS|Windows)\b|"Temporary failure in name resolution"|«Failed to fetch»|\((?:EOF, )?connection (?:refused|reset)\)`)
 	errTextURL     = regexp.MustCompile(`https?://\S+`)
 	errTextCommand = regexp.MustCompile(`'%s(?:\s+(?:configure|list|login|doctor|deploy|destroy|status|vm|vpc|disk|image|s3|pg|redis|kafka|k8s|ca|dns|nlb|sg|snat|secret|cert|backup|billing|finops|audit|monitoring|marketplace|stack|project|org|iam|tools|agent|mcp|cleanup|whoami|verify|logs|version|completion|help))+'|\b(?:openssl rand -hex 32|docker compose up|docker login|compose up|helm install|(?:kubectl )?get pods -A)\b|\bevo(?:\s+(?:(?:init|diag|on|off|list-zones|deploy|destroy|vm|vpc|disk|image|s3|pg|redis|kafka|k8s|ca|dns|nlb|sg|snat|secret|cert|backup|billing|finops|audit|monitoring|marketplace|stack|project|org|iam|tools|agent|mcp|cleanup|configure|login|logout|whoami|doctor|status|history|verify|logs|version|completion|help|list|get|create|delete|update|start|stop|reboot|resize|attach|detach|apply|plan|use|setup|skill|describe|keys|receipts|resolve|subnets|fips|open-ports|close-ports|user-create|operation|--?[a-z0-9_-]+)\b|<[a-z][a-z0-9_.-]*>))+`)
 	errContraction = strings.NewReplacer("'", "", "’", "")
@@ -43,16 +44,20 @@ var englishWraps = map[string]string{
 }
 
 // englishOnlyErrorTexts lists the exact documented error texts outside
-// internal/mcp that never reach the Russian CLI surface (D6):
+// internal/mcp that never reach the Russian CLI surface as evo prose (D6):
 //   - internal/login/idtoken.go:Config.jwk is an unexported helper whose error
-//     text is discarded by verifyIDToken in favor of localized eIDToken.
+//     text is discarded by verifyIDToken in favor of localized eIDToken;
+//   - internal/provision/console.go:hiddenValue ("hidden") is the JSON value
+//     redaction mask substituted for VM console URLs inside raw API bodies.
 //
-// Any new English text in either function, any extra occurrence, any stale
+// Any new English text in these functions, any extra occurrence, any stale
 // entry, or any cloud status format ("... API %d") fails the test.
 var englishOnlyErrorTexts = map[string]int{
-	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwk":     1,
-	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwks":    1,
-	"internal/login/idtoken.go\tConfig.jwk\tmessage\tno key ": 1,
+	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwk":                           1,
+	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwks":                          1,
+	"internal/login/idtoken.go\tConfig.jwk\tmessage\tno key ":                       1,
+	"internal/provision/adapter.go\tCloudRuAdapter.CreateVM\tmessage\thidden":       1,
+	"internal/provision/adapter.go\tCloudRuAdapter.computeRequest\tmessage\thidden": 3,
 }
 
 func cloudStatusFormat(s string) bool {
@@ -318,7 +323,7 @@ func collectPkgExprs(files []*ast.File) *pkgExprs {
 		}
 		for _, decl := range f.Decls {
 			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Body != nil &&
-				fn.Type.Params.NumFields() == 0 && fn.Type.Results != nil && len(fn.Type.Results.List) == 1 &&
+				fn.Type.Results != nil && len(fn.Type.Results.List) == 1 &&
 				isStringIdent(fn.Type.Results.List[0].Type) {
 				p.stringFuncs[fn.Name.Name] = pkgFunc{decl: fn, imports: imports}
 				continue
@@ -418,10 +423,12 @@ type scopeKey struct {
 }
 
 type exprScope struct {
-	imports map[string]string
-	pkg     *pkgExprs
-	root    *lexicalScope
-	scopeOf map[ast.Node]*lexicalScope
+	imports     map[string]string
+	pkg         *pkgExprs
+	root        *lexicalScope
+	funcScope   *lexicalScope
+	paramValues map[string]scopedExpr
+	scopeOf     map[ast.Node]*lexicalScope
 }
 
 func (s *exprScope) scopeFor(n ast.Node) *lexicalScope {
@@ -520,6 +527,7 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 		switch n := node.(type) {
 		case *ast.FuncDecl:
 			sc := newLexicalScope(cur)
+			s.funcScope = sc
 			s.scopeOf[n] = sc
 			s.recordFieldList(sc, n.Recv)
 			s.recordFieldList(sc, n.Type.Params)
@@ -741,9 +749,9 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 }
 
 // constString folds string literals, constant concatenations, sequential +=
-// assignments, fmt.Sprint, strings.Join on literal slices, strings.Builder
-// writes, and single-value local/package constants. Used for cloud status
-// format detection and map keys.
+// assignments, fmt.Sprint/Sprintf/Sprintln, strings.Join (on literal or
+// variable slices), strings.Builder writes, and single-value local/package
+// constants. Used for cloud status format detection and map keys.
 func (s *exprScope) constString(expr ast.Expr, seen map[scopeKey]bool) (string, bool) {
 	switch e := expr.(type) {
 	case *ast.BasicLit:
@@ -771,19 +779,43 @@ func (s *exprScope) constString(expr ast.Expr, seen map[scopeKey]bool) (string, 
 				sb.WriteString(part)
 			}
 			return sb.String(), len(e.Args) > 0
+		case "fmt.Sprintln":
+			parts := make([]string, 0, len(e.Args))
+			for _, a := range e.Args {
+				part, ok := s.constString(a, seen)
+				if !ok {
+					return "", false
+				}
+				parts = append(parts, part)
+			}
+			return strings.Join(parts, " ") + "\n", len(e.Args) > 0
+		case "fmt.Sprintf":
+			if len(e.Args) >= 1 {
+				formatStr, okFmt := s.constString(e.Args[0], seen)
+				if !okFmt {
+					return "", false
+				}
+				if len(e.Args) == 1 {
+					return formatStr, true
+				}
+				fmtArgs := make([]any, 0, len(e.Args)-1)
+				for _, a := range e.Args[1:] {
+					part, ok := s.constString(a, seen)
+					if !ok {
+						return "", false
+					}
+					fmtArgs = append(fmtArgs, part)
+				}
+				rendered := fmt.Sprintf(formatStr, fmtArgs...)
+				if !strings.Contains(rendered, "%!") {
+					return rendered, true
+				}
+			}
 		case "strings.Join":
 			if len(e.Args) == 2 {
 				sep, okSep := s.constString(e.Args[1], seen)
-				cl, okSlice := e.Args[0].(*ast.CompositeLit)
-				if okSep && okSlice && len(cl.Elts) > 0 {
-					parts := make([]string, 0, len(cl.Elts))
-					for _, elt := range cl.Elts {
-						part, ok := s.constString(elt, seen)
-						if !ok {
-							return "", false
-						}
-						parts = append(parts, part)
-					}
+				parts, okSlice := s.constStringSlice(e.Args[0], seen)
+				if okSep && okSlice && len(parts) > 0 {
 					return strings.Join(parts, sep), true
 				}
 			}
@@ -845,6 +877,67 @@ func (s *exprScope) constString(expr ast.Expr, seen map[scopeKey]bool) (string, 
 		}
 	}
 	return "", false
+}
+
+func (s *exprScope) constStringSlice(expr ast.Expr, seen map[scopeKey]bool) ([]string, bool) {
+	switch e := expr.(type) {
+	case *ast.CompositeLit:
+		parts := make([]string, 0, len(e.Elts))
+		for _, elt := range e.Elts {
+			part, ok := s.constString(elt, seen)
+			if !ok {
+				return nil, false
+			}
+			parts = append(parts, part)
+		}
+		return parts, true
+	case *ast.ParenExpr:
+		return s.constStringSlice(e.X, seen)
+	case *ast.CallExpr:
+		if id, ok := e.Fun.(*ast.Ident); ok && id.Name == "append" && len(e.Args) >= 1 && s.scopeFor(id).lookup("append", id.Pos()) == nil {
+			var base []string
+			if baseID, isIdent := e.Args[0].(*ast.Ident); !isIdent || baseID.Name != "nil" {
+				var okBase bool
+				base, okBase = s.constStringSlice(e.Args[0], seen)
+				if !okBase {
+					return nil, false
+				}
+			}
+			out := slices.Clone(base)
+			for _, a := range e.Args[1:] {
+				part, ok := s.constString(a, seen)
+				if !ok {
+					return nil, false
+				}
+				out = append(out, part)
+			}
+			return out, true
+		}
+	case *ast.Ident:
+		owner := s.scopeFor(e).lookup(e.Name, e.Pos())
+		key := scopeKey{scope: owner, name: e.Name, use: e.Pos()}
+		if seen[key] {
+			return nil, false
+		}
+		seen[key] = true
+		defer delete(seen, key)
+		if owner != nil {
+			if exprs := s.localValues(owner, e); len(exprs) == 1 {
+				return s.constStringSlice(exprs[0], seen)
+			}
+			return nil, false
+		}
+		if s.pkg != nil {
+			if exprs := s.pkg.exprs[e.Name]; len(exprs) == 1 {
+				target := s
+				if exprs[0].scope != nil {
+					target = exprs[0].scope
+				}
+				return target.constStringSlice(exprs[0].expr, seen)
+			}
+		}
+	}
+	return nil, false
 }
 
 func (s *exprScope) allSequentialAdditive(owner *lexicalScope, id *ast.Ident) bool {
@@ -932,6 +1025,11 @@ func (s *exprScope) extractLiterals(
 			for _, rhs := range s.localValues(owner, e) {
 				s.extractLiterals(rhs, inFormatArg, inI18n, seen, emit)
 			}
+			if owner == s.funcScope && s.paramValues != nil && !s.isParamSuperseded(owner, e) {
+				if pv, ok := s.paramValues[e.Name]; ok && pv.scope != nil {
+					pv.scope.extractLiterals(pv.expr, inFormatArg, inI18n, seen, emit)
+				}
+			}
 			return
 		}
 		if s.pkg != nil {
@@ -1018,13 +1116,14 @@ func (s *exprScope) extractLiterals(
 					s.extractLiterals(e.Args[0], inFormatArg, inI18n, seen, emit)
 					return
 				}
-				if len(e.Args) == 0 && s.imports[id.Name] == "" && s.pkg != nil {
+				if s.imports[id.Name] == "" && s.pkg != nil && id.Name != "usageT" {
 					if pf, ok := s.pkg.stringFuncs[id.Name]; ok {
 						key := scopeKey{name: "func:" + id.Name}
 						if !seen[key] {
 							seen[key] = true
 							defer delete(seen, key)
 							fnScope := newExprScope(pf.imports, s.pkg, pf.decl, false)
+							fnScope.paramValues = bindCallParams(pf.decl, e.Args, s)
 							fnScope.extractFuncReturns(pf.decl.Body, pf.decl.Type.Results, inFormatArg, inI18n, seen, emit)
 						}
 						return
@@ -1058,6 +1157,47 @@ func (s *exprScope) extractLiterals(
 			}
 		}
 	}
+}
+
+func (s *exprScope) isParamSuperseded(owner *lexicalScope, id *ast.Ident) bool {
+	use, scope := id.Pos(), s.scopeFor(id)
+	for block := scope; block != nil && block.closure == scope.closure; block = block.parent {
+		for _, w := range owner.exprs[id.Name] {
+			if w.block == block && !w.additive && w.end <= use {
+				return true
+			}
+		}
+		if block == owner {
+			break
+		}
+	}
+	return false
+}
+
+func bindCallParams(fn *ast.FuncDecl, args []ast.Expr, caller *exprScope) map[string]scopedExpr {
+	if fn.Type.Params == nil || len(args) == 0 {
+		return nil
+	}
+	var out map[string]scopedExpr
+	argIdx := 0
+	for _, field := range fn.Type.Params.List {
+		if _, variadic := field.Type.(*ast.Ellipsis); variadic {
+			break
+		}
+		for _, name := range field.Names {
+			if argIdx >= len(args) {
+				return out
+			}
+			if name.Name != "_" {
+				if out == nil {
+					out = map[string]scopedExpr{}
+				}
+				out[name.Name] = scopedExpr{expr: args[argIdx], scope: caller}
+			}
+			argIdx++
+		}
+	}
+	return out
 }
 
 func (s *exprScope) extractFuncReturns(
@@ -1124,10 +1264,10 @@ func isPlainEnglishWord(w string) bool {
 // A command can appear alongside a field name, tool or flag value in a hint.
 func isCommandContextTerm(word string) bool {
 	switch word {
-	case "addons", "all", "args", "auto", "aws", "balance", "buckets", "call", "cp", "Debian",
+	case "addons", "all", "apt", "args", "auto", "aws", "balance", "buckets", "call", "cp", "Debian",
 		"deploy", "destroy", "endpoint", "evo", "flavor", "flavors", "floating", "id", "image",
-		"Key", "logs", "loopback", "ls", "Marketplace", "name", "nc", "nodepools", "none",
-		"options", "Organization", "output", "printf", "rclone", "region", "running", "state", "stdin",
+		"Key", "keyring", "logs", "loopback", "ls", "Marketplace", "name", "nc", "nodepools", "none",
+		"options", "Organization", "output", "printf", "rclone", "region", "Release", "running", "stable", "state", "stdin",
 		"tenant", "ubuntu", "zone", "zones":
 		return true
 	}
@@ -1165,12 +1305,20 @@ func hasMixedEnglishPhrase(msg string) bool {
 func hasEnglishProse(msg string, formattedArg, inI18n bool) bool {
 	if cyrillic.MatchString(msg) {
 		if !inI18n {
-			prose := wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(msg, " "), " ")
+			prose := msg
+			if formattedArg || inI18n {
+				prose = errTextCommand.ReplaceAllString(errTextURL.ReplaceAllString(prose, " "), " ")
+			}
+			prose = wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(prose, " "), " ")
 			return proseWord.MatchString(errorTextTerm.ReplaceAllString(prose, " "))
 		}
 		return hasMixedEnglishPhrase(msg)
 	}
-	prose := wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(msg, " "), " ")
+	prose := msg
+	if formattedArg || inI18n {
+		prose = errTextCommand.ReplaceAllString(errTextURL.ReplaceAllString(prose, " "), " ")
+	}
+	prose = wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(prose, " "), " ")
 	cleaned := errorTextTerm.ReplaceAllString(prose, " ")
 	words := proseWord.FindAllString(cleaned, -1)
 	if formattedArg {
@@ -1221,9 +1369,22 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 		}
 	}
 
+	jsonSpans := collectJSONOnlySpans(decl)
+	inJSONOnly := func(pos token.Pos) bool {
+		return slices.ContainsFunc(jsonSpans, func(sp sourceSpan) bool { return sp.contains(pos) })
+	}
+
 	read := func(kind string, expr ast.Expr) {
 		scope.extractLiterals(expr, false, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
 			emitChecked(kind, msg, pos, formattedArg, fromI18n, otherText)
+		})
+	}
+
+	readJSONOnly := func(kind string, expr ast.Expr) {
+		scope.extractLiterals(expr, false, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, _, fromI18n bool) {
+			if !fromI18n && cyrillic.MatchString(msg) {
+				report(kind, msg, pos)
+			}
 		})
 	}
 
@@ -1333,11 +1494,21 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 				}
 			}
 			if dir != "internal/errors" {
-				if (callee == "fmt.Sprint" || callee == "strings.Join") || isBuilderStringCall(e) {
+				switch {
+				case callee == "fmt.Sprint" || callee == "fmt.Sprintln" || callee == "strings.Join" || isBuilderStringCall(e):
 					if v, ok := scope.constString(e, map[scopeKey]bool{}); ok && cloudStatusFormat(v) {
 						report("cloud status", v, e.Pos())
 					}
-				} else if (callee == "fmt.Errorf" || callee == "fmt.Sprintf") && len(e.Args) >= 1 {
+				case callee == "fmt.Sprintf" && len(e.Args) >= 1:
+					f0, ok0 := scope.constString(e.Args[0], map[scopeKey]bool{})
+					if !(ok0 && cloudStatusFormat(f0)) {
+						if v, ok := scope.constString(e, map[scopeKey]bool{}); ok && cloudStatusFormat(v) {
+							report("cloud status", v, e.Pos())
+						}
+					} else if id, ok := e.Args[0].(*ast.Ident); ok && !singleLiteralCloudStatus(scope, id) {
+						report("cloud status", f0, id.Pos())
+					}
+				case callee == "fmt.Errorf" && len(e.Args) >= 1:
 					if id, ok := e.Args[0].(*ast.Ident); ok {
 						if v, ok := scope.constString(id, map[scopeKey]bool{}); ok && cloudStatusFormat(v) && !singleLiteralCloudStatus(scope, id) {
 							report("cloud status", v, id.Pos())
@@ -1352,8 +1523,8 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 				case sel.Sel.Name == "Errorf" && callee != "fmt.Errorf":
 					readStdError(e.Args, errorFormat)
 				case sel.Sel.Name == "JSONError" && len(e.Args) >= 4:
-					read("message", e.Args[2])
-					read("hint", e.Args[3])
+					readJSONOnly("message", e.Args[2])
+					readJSONOnly("hint", e.Args[3])
 				}
 			}
 			if dir == "internal/tools" {
@@ -1410,28 +1581,36 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 			if nestedStringMapKVs[e] {
 				return true
 			}
+			readKV := read
+			if inJSONOnly(e.Pos()) {
+				readKV = readJSONOnly
+			}
 			switch k := e.Key.(type) {
 			case *ast.Ident:
 				if k.Name == "Message" || k.Name == "Hint" || k.Name == "CleanupHint" {
-					read(k.Name, e.Value)
+					readKV(k.Name, e.Value)
 				}
 			case *ast.BasicLit:
 				name, _ := strconv.Unquote(k.Value)
 				if name == "hint" || name == "cleanup_hint" || name == "error" {
-					read(name, e.Value)
+					readKV(name, e.Value)
 				}
 			}
 		case *ast.AssignStmt:
 			if len(e.Lhs) == len(e.Rhs) {
+				readAssign := read
+				if inJSONOnly(e.Pos()) {
+					readAssign = readJSONOnly
+				}
 				for i, lhs := range e.Lhs {
 					switch k := lhs.(type) {
 					case *ast.SelectorExpr:
 						if k.Sel.Name == "Message" || k.Sel.Name == "Hint" || k.Sel.Name == "CleanupHint" {
-							read(k.Sel.Name, e.Rhs[i])
+							readAssign(k.Sel.Name, e.Rhs[i])
 						}
 					case *ast.IndexExpr:
 						if key, ok := scope.constString(k.Index, map[scopeKey]bool{}); ok && (key == "hint" || key == "cleanup_hint" || key == "error") {
-							read(key, e.Rhs[i])
+							readAssign(key, e.Rhs[i])
 						}
 					}
 				}
@@ -1461,8 +1640,50 @@ func isBuilderStringCall(e *ast.CallExpr) bool {
 	return ok
 }
 
+func collectJSONOnlySpans(decl ast.Decl) []sourceSpan {
+	var spans []sourceSpan
+	ast.Inspect(decl, func(node ast.Node) bool {
+		ifStmt, ok := node.(*ast.IfStmt)
+		if !ok {
+			return true
+		}
+		if isJSONModeCond(ifStmt.Cond) && ifStmt.Body != nil {
+			spans = append(spans, sourceSpan{ifStmt.Body.Pos(), ifStmt.Body.End()})
+		} else if isNegatedJSONModeCond(ifStmt.Cond) && ifStmt.Else != nil {
+			spans = append(spans, sourceSpan{ifStmt.Else.Pos(), ifStmt.Else.End()})
+		}
+		return true
+	})
+	return spans
+}
+
+func isJSONModeCond(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return isJSONModeCond(e.X)
+	case *ast.CallExpr:
+		sel, ok := e.Fun.(*ast.SelectorExpr)
+		return ok && sel.Sel.Name == "IsJSON" && len(e.Args) == 0
+	case *ast.BinaryExpr:
+		if e.Op == token.LAND {
+			return isJSONModeCond(e.X) || isJSONModeCond(e.Y)
+		}
+	}
+	return false
+}
+
+func isNegatedJSONModeCond(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return isNegatedJSONModeCond(e.X)
+	case *ast.UnaryExpr:
+		return e.Op == token.NOT && isJSONModeCond(e.X)
+	}
+	return false
+}
+
 // singleLiteralCloudStatus reports whether id resolves directly to a single
-// BasicLit or BinaryExpr whose own node already reported the cloud status.
+// BasicLit, BinaryExpr or CallExpr whose own node already reported the cloud status.
 func singleLiteralCloudStatus(scope *exprScope, id *ast.Ident) bool {
 	owner := scope.scopeFor(id).lookup(id.Name, id.Pos())
 	if owner == nil {
@@ -1472,9 +1693,12 @@ func singleLiteralCloudStatus(scope *exprScope, id *ast.Ident) bool {
 	if len(vals) != 1 {
 		return false
 	}
-	switch vals[0].(type) {
+	switch v := vals[0].(type) {
 	case *ast.BasicLit, *ast.BinaryExpr:
 		return true
+	case *ast.CallExpr:
+		callee := scope.callName(v)
+		return callee == "fmt.Sprint" || callee == "fmt.Sprintln" || callee == "fmt.Sprintf" || callee == "strings.Join" || isBuilderStringCall(v)
 	}
 	return false
 }
@@ -1722,11 +1946,57 @@ import (
 		{"printer-errorf-method", "internal/cli", `type printer struct{}
 		func (printer) Errorf(string, ...any) {}
 		func f(p printer) { p.Errorf("request failed: %d", 1) }`, true},
-		{"printer-json-error-hint", "internal/cli", `type printer struct{}
+		{"printer-json-error-english-allowed", "internal/cli", `type printer struct{}
+		func (printer) IsJSON() bool { return true }
 		func (printer) JSONError(int, string, string, string, map[string]any) error { return nil }
-		func f(p printer) error { return p.JSONError(1, "USAGE", i18n.T("bad", "ошибка"), "try again", nil) }`, true},
+		func f(p printer) error {
+			if p.IsJSON() {
+				return p.JSONError(1, "USAGE", "Request failed", "try again", nil)
+			}
+			return nil
+		}`, false},
+		{"printer-json-branch-map-english-allowed", "internal/cli", `type printer struct{}
+		func (printer) IsJSON() bool { return true }
+		func (printer) JSON(any) error { return nil }
+		func f(p printer) error {
+			if p.IsJSON() {
+				return p.JSON(map[string]any{"error": "Request failed", "hint": "try again"})
+			}
+			return nil
+		}`, false},
+		{"printer-json-error-bare-cyrillic-rejected", "internal/cli", `type printer struct{}
+		func (printer) JSONError(int, string, string, string, map[string]any) error { return nil }
+		func f(p printer) error { return p.JSONError(1, "USAGE", "Ошибка запроса", "", nil) }`, true},
+		{"printer-human-branch-after-json-branch-rejected", "internal/cli", `type printer struct{}
+		func (printer) IsJSON() bool { return false }
+		func (printer) JSONError(int, string, string, string, map[string]any) error { return nil }
+		func (printer) Errorf(string, ...any) {}
+		func f(p printer) {
+			if p.IsJSON() {
+				_ = p.JSONError(1, "USAGE", "Request failed", "", nil)
+				return
+			}
+			p.Errorf("Request failed")
+		}`, true},
 		{"helper-func-into-error", "internal/tools", `func badText() string { return "request failed" }
 		func f() error { return errors.New(badText()) }`, true},
+		{"helper-func-with-arg-untranslated", "internal/cli", `type printer struct{}
+		func (printer) Errorf(string, ...any) {}
+		func vmPasswordLine(password string) string { return fmt.Sprintf("Request failed: %s", password) }
+		func f(p printer, pw string) { p.Errorf("%s", vmPasswordLine(pw)) }`, true},
+		{"helper-func-with-arg-clean-i18n", "internal/cli", `type printer struct{}
+		func (printer) Errorf(string, ...any) {}
+		func vmPasswordLine(password string) string { return i18n.Tf("VM password: %s", "Пароль ВМ: %s", password) }
+		func f(p printer, pw string) { p.Errorf("%s", vmPasswordLine(pw)) }`, false},
+		{"helper-func-with-arg-forwarding-untranslated-literal", "internal/cli", `type printer struct{}
+		func (printer) Errorf(string, ...any) {}
+		func wrapLine(s string) string { return s }
+		func f(p printer) { p.Errorf("%s", wrapLine("Request failed")) }`, true},
+		{"helper-func-recursive-cycle-safe", "internal/tools", `func rec(n int) string {
+			if n <= 0 { return "Request failed" }
+			return rec(n - 1)
+		}
+		func f() error { return errors.New(rec(3)) }`, true},
 		{"helper-func-into-hint-clean", "internal/tools", `func okHint() string { return i18n.T("retry", "повторите") }
 		func f() error { return clierrors.New(clierrors.CodeAPIError, i18n.T("failed", "сбой"), okHint()) }`, false},
 		{"closure-call-into-error-method", "internal/tools", `type e struct{}
@@ -1740,7 +2010,10 @@ import (
 		func (e) Error() string { return i18n.Tf("request failed: %d", "запрос отклонён: %d", 500) }`, false},
 		{"cloud-status-via-add-assign", "internal/vpc", `func f() error { msg := "VPC API "; msg += "%d"; return fmt.Errorf(msg, 500) }`, true},
 		{"cloud-status-via-sprint", "internal/vpc", `func f() error { return fmt.Errorf(fmt.Sprint("VPC API ", "%d"), 500) }`, true},
+		{"cloud-status-via-sprintf", "internal/vpc", `func f() error { return fmt.Errorf(fmt.Sprintf("%s %s", "VPC API", "%d"), 500) }`, true},
 		{"cloud-status-via-join", "internal/vpc", `func f() error { return fmt.Errorf(strings.Join([]string{"VPC API", "%d"}, " "), 500) }`, true},
+		{"cloud-status-via-join-local-slice", "internal/vpc", `func f() error { parts := []string{"VPC API", "%d"}; return fmt.Errorf(strings.Join(parts, " "), 500) }`, true},
+		{"cloud-status-via-join-appended-slice", "internal/vpc", `func f() error { parts := []string{"VPC API"}; parts = append(parts, "%d"); return fmt.Errorf(strings.Join(parts, " "), 500) }`, true},
 		{"cloud-status-via-builder", "internal/vpc", `func f() error { var b strings.Builder; b.WriteString("VPC API "); b.WriteString("%d"); return fmt.Errorf(b.String(), 500) }`, true},
 	}
 

@@ -313,6 +313,19 @@ func plainWord(w string) bool {
 	return true
 }
 
+func isVerbatimCommandOrURL(s string) bool {
+	stripped := commandOrURL().ReplaceAllString(s, "")
+	if stripped == s {
+		return false
+	}
+	for _, r := range stripped {
+		if !unicode.IsSpace(r) && !strings.ContainsRune("`'\"«».,;()", r) {
+			return false
+		}
+	}
+	return true
+}
+
 func TestQA11_CloudSegment(t *testing.T) {
 	for _, tc := range []struct {
 		seg  string
@@ -362,6 +375,21 @@ func TestQA11_CloudSegment(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := answerLanguageIssue(i18n.RU, tc.reason, "error", tc.msg, nil); got != tc.want {
 				t.Errorf("RU/%s %q: got %q, want %q", tc.reason, tc.msg, got, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, hint, want string
+	}{
+		{"command-only-hint", "evo login", ""},
+		{"quoted-command-only-hint", "`evo vm list`.", ""},
+		{"english-phrase-hint", "Request failed", "Request failed"},
+		{"single-word-english-hint", "Retry!", "missing Russian context"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := answerLanguageIssue(i18n.RU, clerrors.CodeAuthFailed, "hint", tc.hint, nil); got != tc.want {
+				t.Errorf("RU hint %q: got %q, want %q", tc.hint, got, tc.want)
 			}
 		})
 	}
@@ -519,7 +547,7 @@ func TestQA11_RefusalWorlds(t *testing.T) {
 					if issue := answerLanguageIssue(lang, reason, field, val, callArgs); issue != "" {
 						t.Errorf("%s %s %q: %s", reason, field, val, issue)
 					}
-					if field != "error" && (lang == i18n.RU) != hasCyrillic(val) {
+					if field != "error" && !(lang == i18n.RU && isVerbatimCommandOrURL(val)) && (lang == i18n.RU) != hasCyrillic(val) {
 						t.Errorf("%s %s in wrong language: %q", reason, field, val)
 					}
 				}
@@ -531,7 +559,7 @@ func TestQA11_RefusalWorlds(t *testing.T) {
 					"zone_id": contractID, "name": "web", "record_type": "a", "value": "192.0.2.1", "type": "public",
 				}
 				_, text, failed := callNamed(t, r, "dns_record_create", args)
-				if reqs := rt.take(); len(reqs) == 0 || contractWrites(reqs) != 0 || !strings.Contains(text, "dns API 500") || !strings.Contains(text, "Request failed") {
+				if reqs := rt.take(); len(reqs) == 0 || contractWrites(reqs) != 0 || !strings.Contains(text, "dns API 500: Request failed") {
 					t.Fatalf("expected the preflight read and its verbatim service response: %v, %s", reqs, text)
 				}
 				check(t, text, failed, clerrors.CodeAPIError, args)
@@ -543,23 +571,19 @@ func TestQA11_RefusalWorlds(t *testing.T) {
 				_, text, failed := callNamed(t, r, "ca_get", args)
 				check(t, text, failed, clerrors.CodeAPIError, args)
 				var result struct{ Error string }
-				if err := json.Unmarshal([]byte(text), &result); err != nil {
-					t.Fatal(err)
+				want := "container-apps API 500: Request failed"
+				if lang == i18n.RU {
+					want = "Сервис вернул ошибку: " + want
 				}
-				if lang == i18n.EN {
-					const want = "container-apps API 500: Request failed"
-					if !strings.HasPrefix(result.Error, want) {
-						t.Errorf("service error %q, want prefix %q", result.Error, want)
-					}
-				} else if !strings.Contains(result.Error, "container-apps API 500") || !strings.Contains(result.Error, "Request failed") {
-					t.Errorf("service error %q lost status or cloud quote", result.Error)
+				if err := json.Unmarshal([]byte(text), &result); err != nil || !strings.HasPrefix(result.Error, want) {
+					t.Errorf("service error %q, want prefix %q", result.Error, want)
 				}
 			})
 			t.Run("organization-empty-body", func(t *testing.T) {
 				rt := &contractRT{kind: "500empty"}
 				r := contractReg(t, rt)
 				_, text, failed := callNamed(t, r, "org_projects", nil)
-				if reqs := rt.take(); len(reqs) == 0 || contractWrites(reqs) != 0 || !strings.Contains(text, "Organization API") || !strings.Contains(text, "500") {
+				if reqs := rt.take(); len(reqs) == 0 || contractWrites(reqs) != 0 || !strings.Contains(text, "Organization API: HTTP 500") {
 					t.Fatalf("expected the organization's empty 500 on the project list: %v, %s", reqs, text)
 				}
 				check(t, text, failed, clerrors.CodeAPIError, nil)
@@ -862,7 +886,10 @@ func answerLanguageIssue(lang, reason, field, text string, args map[string]any) 
 		return englishPhraseInCLIText(text)
 	}
 	if field == "hint" || field == "cleanup_hint" || field == "next" || field == "note" || field == "warning" {
-		if strings.TrimSpace(text) != "" && !hasCyrillic(text) {
+		if strings.TrimSpace(text) != "" && !hasCyrillic(text) && !isVerbatimCommandOrURL(text) {
+			if phrase := englishPhraseInCLIText(text); phrase != "" {
+				return phrase
+			}
 			return "missing Russian context"
 		}
 		return englishPhraseInCLIText(text)
