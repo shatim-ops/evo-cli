@@ -253,6 +253,18 @@ got_zfunc=$(env -i PATH="$work/bin:/usr/bin:/bin" HOME="$h" SHELL="$zsh" "$zsh" 
 print -r -- \${_comps[evo]} \${^fpath}/_evo(N[1])" 2>/dev/null </dev/null || true)
 check "инструкция для ~/.zfunc находит _evo в новом zsh" test "$got_zfunc" = "_evo $h/.zfunc/_evo"
 
+# Символическая ссылка .zfunc -> .zsh/plugins/zsh-completions/src в начале
+# $fpath также пропускается: каталог плагина не тронут, _evo ложится в
+# site-functions.
+h="$work/home-zfunc-plugin-sym"
+mkdir -p "$h/.zsh/plugins/zsh-completions/src"
+ln -s "$h/.zsh/plugins/zsh-completions/src" "$h/.zfunc"
+# shellcheck disable=SC2016 # $HOME и $fpath раскрывает zsh при чтении ~/.zshenv
+printf 'fpath=("$HOME/.zfunc" $fpath)\n' >"$h/.zshenv"
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp"
+check "ссылка .zfunc -> каталог плагина пропущена" test ! -e "$h/.zsh/plugins/zsh-completions/src/_evo"
+check "при ссылке .zfunc -> плагин _evo создан в site-functions" test -f "$h/.local/share/zsh/site-functions/_evo"
+
 # XDG_DATA_HOME с буквальным символом $ в имени каталога: напечатанная строка
 # не раскрывает $DOLLAR повторно, и новый zsh находит фактический файл _evo.
 h="$work/home-dollar"

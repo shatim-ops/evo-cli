@@ -147,28 +147,53 @@ has_bash_completion() {
 	return 1
 }
 
-# zsh_own_dir dir: собственный каталог автодополнения zsh в домашнем каталоге,
-# без каталогов сторонних приложений (~/.docker/completions) и менеджеров
-# плагинов (~/.zsh/plugins/...).
-zsh_own_dir() {
-	zd_cand_norm=${1%/}
-	zd_conf=${XDG_CONFIG_HOME:-$HOME/.config}
-	zd_data=${XDG_DATA_HOME:-$HOME/.local/share}
-	case "$zd_cand_norm" in
-	"$HOME/.zfunc" | "$HOME/.zfuncs" | \
-		"$HOME/.zsh/completions" | "$HOME/.zsh/functions" | "$HOME/.zsh/site-functions" | "$HOME/.zsh/.zfunc" | "$HOME/.zsh/.zfuncs" | \
-		"${zd_conf%/}/zsh/completions" | "${zd_conf%/}/zsh/functions" | "${zd_conf%/}/zsh/site-functions" | "${zd_conf%/}/zsh/.zfunc" | "${zd_conf%/}/zsh/.zfuncs" | \
-		"${zd_data%/}/zsh/site-functions" | "${zd_data%/}/zsh/completions" | "${zd_data%/}/zsh/functions")
+# canon_dir dir: физический путь существующего каталога без символических ссылок.
+canon_dir() {
+	[ -d "$1" ] || return 1
+	(cd -P -- "$1" 2>/dev/null && pwd -P)
+}
+
+# zsh_own_dir_at cand home conf data zdot: проверка пути cand относительно
+# заданных базовых каталогов home, conf, data и zdot (без каталогов плагинов и
+# сторонних приложений).
+zsh_own_dir_at() {
+	zoa_cand=${1%/}
+	zoa_home=${2%/}
+	zoa_conf=${3%/}
+	zoa_data=${4%/}
+	zoa_dot=${5%/}
+	[ -n "$zoa_cand" ] && [ -n "$zoa_home" ] || return 1
+	case "$zoa_cand/" in
+	*/plugins/* | */.oh-my-zsh/* | */.zim/* | */.zplug/* | */.zinit/* | */.zi/* | */.antigen/* | */.antidote/* | */.docker/*)
+		return 1
+		;;
+	esac
+	case "$zoa_cand" in
+	"$zoa_home/.zfunc" | "$zoa_home/.zfuncs" | \
+		"$zoa_home/.zsh/completions" | "$zoa_home/.zsh/functions" | "$zoa_home/.zsh/site-functions" | "$zoa_home/.zsh/.zfunc" | "$zoa_home/.zsh/.zfuncs")
 		return 0
 		;;
 	esac
-	if [ -n "${ZDOTDIR:-}" ]; then
-		zd_dot=${ZDOTDIR%/}
-		case "$zd_dot" in
-		"$HOME"/*)
-			case "$zd_cand_norm" in
-			"$zd_dot/.zfunc" | "$zd_dot/.zfuncs" | \
-				"$zd_dot/completions" | "$zd_dot/functions" | "$zd_dot/site-functions")
+	if [ -n "$zoa_conf" ]; then
+		case "$zoa_cand" in
+		"$zoa_conf/zsh/completions" | "$zoa_conf/zsh/functions" | "$zoa_conf/zsh/site-functions" | "$zoa_conf/zsh/.zfunc" | "$zoa_conf/zsh/.zfuncs")
+			return 0
+			;;
+		esac
+	fi
+	if [ -n "$zoa_data" ]; then
+		case "$zoa_cand" in
+		"$zoa_data/zsh/site-functions" | "$zoa_data/zsh/completions" | "$zoa_data/zsh/functions")
+			return 0
+			;;
+		esac
+	fi
+	if [ -n "$zoa_dot" ]; then
+		case "$zoa_dot" in
+		"$zoa_home"/*)
+			case "$zoa_cand" in
+			"$zoa_dot/.zfunc" | "$zoa_dot/.zfuncs" | \
+				"$zoa_dot/completions" | "$zoa_dot/functions" | "$zoa_dot/site-functions")
 				return 0
 				;;
 			esac
@@ -178,13 +203,38 @@ zsh_own_dir() {
 	return 1
 }
 
+# zsh_own_dir dir: собственный доступный каталог автодополнения zsh в домашнем
+# каталоге; проверяются и исходный путь, и разрешённый канонический путь (чтобы
+# ссылка ~/.zfunc -> ~/.zsh/plugins/... не вела в каталог плагина).
+zsh_own_dir() {
+	[ -n "${1:-}" ] && [ -d "$1" ] && [ -w "$1" ] || return 1
+	zd_conf=${XDG_CONFIG_HOME:-$HOME/.config}
+	zd_data=${XDG_DATA_HOME:-$HOME/.local/share}
+	zsh_own_dir_at "$1" "$HOME" "$zd_conf" "$zd_data" "${ZDOTDIR:-}" || return 1
+	zd_phys=$(canon_dir "$1") || return 1
+	zd_home_p=$(canon_dir "$HOME") || zd_home_p=${HOME%/}
+	zd_conf_p=$(canon_dir "$zd_conf") || zd_conf_p=""
+	zd_data_p=$(canon_dir "$zd_data") || zd_data_p=""
+	zd_dot_p=""
+	if [ -n "${ZDOTDIR:-}" ]; then
+		zd_dot_p=$(canon_dir "$ZDOTDIR") || zd_dot_p=""
+	fi
+	zsh_own_dir_at "$zd_phys" "$zd_home_p" "$zd_conf_p" "$zd_data_p" "$zd_dot_p"
+}
+
 # is_evo_completion file: обычный (не ссылочный) файл автодополнения, созданный
-# evo completion, а не пользовательский скрипт или символьная ссылка.
+# генератором evo completion (заголовок с маркером shell-script и служебная
+# функция __evo_debug), а не ручной пользовательский скрипт или ссылка.
 is_evo_completion() {
 	[ ! -L "$1" ] && [ -f "$1" ] && [ ! -d "$1" ] || return 1
-	awk 'NR <= 10 && /^# ((fish|bash|zsh) completion( V2)? for evo|evo completion for (fish|bash|zsh))([ \t\r]|$)/ { ok = 1; exit }
-		NR > 10 { exit }
-		END { exit(ok ? 0 : 1) }' "$1" 2>/dev/null
+	awk '
+		NR > 25 { exit }
+		{ line = $0; sub(/[ \t\r]+$/, "", line) }
+		NR <= 10 && line ~ /^# (fish|bash|zsh) completion( V2)? for evo[ \t]+-\*- shell-script -\*-$/ { hdr = 1 }
+		line ~ /^(function __evo_debug|__evo_debug\(\))$/ { dbg = 1 }
+		hdr && dbg { ok = 1; exit }
+		END { exit(ok ? 0 : 1) }
+	' "$1" 2>/dev/null
 }
 
 # Файлы автодополнения evo, по строке «оболочка путь»: только для реально
@@ -431,26 +481,34 @@ install_completions() {
 				say "автодополнение $sh не установлено ($file): существующий файл создан не evo и не перезаписан"
 				continue
 			fi
-			if [ -d "$file.new" ]; then
-				say "автодополнение $sh не установлено ($file): по пути временного файла находится каталог"
-				continue
-			fi
-			if ic_err=$( {
-				mkdir -p "$(dirname "$file")" &&
-					{ if [ -f "$file.new" ] || [ -L "$file.new" ]; then rm -f "$file.new"; fi; } &&
-					"$bin" completion "$sh" >"$file.new" &&
-					[ -s "$file.new" ] &&
-					chmod 0644 "$file.new" &&
+			ic_dir=$(dirname "$file")
+			ic_tmp=""
+			ic_ok=0
+			ic_err=""
+			if ! ic_err=$(mkdir -p "$ic_dir" 2>&1); then
+				ic_ok=0
+			elif ! ic_tmp=$(mktemp "${ic_dir%/}/.${BINARY}.comp.XXXXXX" 2>&1); then
+				ic_err=$ic_tmp
+				ic_tmp=""
+			elif ic_err=$( {
+				[ ! -L "$ic_tmp" ] && [ -f "$ic_tmp" ] &&
+					"$bin" completion "$sh" >"$ic_tmp" &&
+					[ -s "$ic_tmp" ] &&
+					chmod 0644 "$ic_tmp" &&
 					[ ! -d "$file" ] &&
-					mv -f "$file.new" "$file" &&
+					mv -f "$ic_tmp" "$file" &&
 					[ ! -L "$file" ] && [ -f "$file" ] && [ ! -d "$file" ]
 			} 2>&1 ); then
+				ic_ok=1
+				ic_tmp=""
+			fi
+			if [ "$ic_ok" = 1 ]; then
 				say "Автодополнение $sh: $file"
 				ic_installed="${ic_installed}${sh} ${file}${ic_nl}"
 			else
-				if [ -f "$file.new" ] || [ -L "$file.new" ]; then
-					if ! rm -f "$file.new" 2>/dev/null; then
-						say "install.sh: не удалось удалить временный файл $file.new"
+				if [ -n "$ic_tmp" ] && { [ -f "$ic_tmp" ] || [ -L "$ic_tmp" ]; }; then
+					if ! rm -f "$ic_tmp" 2>/dev/null; then
+						say "install.sh: не удалось удалить временный файл $ic_tmp"
 					fi
 				fi
 				if [ -n "$ic_err" ]; then
