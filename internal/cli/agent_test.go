@@ -1025,8 +1025,8 @@ func TestAgentSetup_OpenCode(t *testing.T) {
 	}
 
 	code, stdout, stderr = runCLI(t, "", "--profile", "agent", "agent", "setup", "--client", "opencode", "--yes")
-	if code != 0 {
-		t.Fatalf("write: exit %d: %s", code, stderr)
+	if code != 0 || !strings.Contains(stdout, "opencode.json: created") {
+		t.Fatalf("write: exit %d: %s%s", code, stdout, stderr)
 	}
 	if !strings.Contains(stderr, "OpenCode reloads its configuration automatically") || strings.Contains(stderr, "Restart OpenCode") {
 		t.Errorf("EN reload hint: %s", stderr)
