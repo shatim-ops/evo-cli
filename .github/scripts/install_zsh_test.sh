@@ -165,7 +165,7 @@ check "T5: ZDOTDIR — --uninstall убирает блок" test "$(cat "$h/zd/.
 sed '$d' "$root/install.sh" >"$work/install_funcs.sh"
 mkdir -p "$work/bcomp/bash-completion" "$work/pipe-bin"
 : >"$work/bcomp/bash-completion/bash_completion"
-for u in sh uname tar gzip curl sha256sum shasum cut id awk cp cat rm mkdir dirname chmod mv mktemp sed grep head bash; do
+for u in sh uname tar gzip curl sha256sum shasum cut id awk cp cat cmp rm rmdir mkdir dirname chmod mv mktemp sed grep head bash; do
 	if p=$(command -v "$u" 2>/dev/null); then ln -sf "$p" "$work/pipe-bin/$u"; fi
 done
 ln -sf "$zsh" "$work/pipe-bin/zsh"
@@ -189,7 +189,7 @@ fi
 # чужого приложения ~/.docker/completions в $fpath и bash без bash-completion
 # (затем с bash-completion).
 mkdir -p "$work/nofish-bin" "$work/no-bcomp"
-for u in sh uname tar gzip curl sha256sum shasum cut id awk cp cat rm mkdir dirname chmod mv mktemp sed grep bash; do
+for u in sh uname tar gzip curl sha256sum shasum cut id awk cp cat cmp rm rmdir mkdir dirname chmod mv mktemp sed grep bash; do
 	if p=$(command -v "$u" 2>/dev/null); then ln -sf "$p" "$work/nofish-bin/$u"; fi
 done
 ln -sf "$zsh" "$work/nofish-bin/zsh"
@@ -264,6 +264,17 @@ printf 'fpath=("$HOME/.zfunc" $fpath)\n' >"$h/.zshenv"
 sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp"
 check "ссылка .zfunc -> каталог плагина пропущена" test ! -e "$h/.zsh/plugins/zsh-completions/src/_evo"
 check "при ссылке .zfunc -> плагин _evo создан в site-functions" test -f "$h/.local/share/zsh/site-functions/_evo"
+
+# Резервный каталог .local/share/zsh/site-functions, являющийся символической
+# ссылкой на каталог плагина, также не получает _evo и не меняет ~/.zshrc.
+h="$work/home-site-plugin-sym"
+mkdir -p "$h/.zsh/plugins/zsh-completions/src" "$h/.local/share/zsh"
+printf '# untouched\n' >"$h/.zshrc"
+cp "$h/.zshrc" "$work/site-sym.before"
+ln -s "$h/.zsh/plugins/zsh-completions/src" "$h/.local/share/zsh/site-functions"
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp"
+check "резервная ссылка site-functions -> плагин пропущена" test ! -e "$h/.zsh/plugins/zsh-completions/src/_evo"
+check "при резервной ссылке site-functions -> плагин ~/.zshrc не тронут" cmp -s "$h/.zshrc" "$work/site-sym.before"
 
 # XDG_DATA_HOME с буквальным символом $ в имени каталога: напечатанная строка
 # не раскрывает $DOLLAR повторно, и новый zsh находит фактический файл _evo.

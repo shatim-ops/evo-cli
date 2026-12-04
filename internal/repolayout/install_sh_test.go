@@ -630,6 +630,12 @@ func TestInstallSh_PreservesUserCustomCompletions(t *testing.T) {
 			bash:  "# bash completion for evo\n# custom user rules\ncomplete -W 'version' evo\n",
 			zsh:   "#compdef evo\n# zsh completion for evo\n_evo() { :; }\n",
 		},
+		{
+			label: "cobra-header-and-debug-with-custom-lines",
+			fish:  fakeEvoCompletion("fish") + "\n# user custom fish rule\ncomplete -c evo -l custom-flag\n",
+			bash:  fakeEvoCompletion("bash") + "\n# user custom bash rule\ncomplete -W 'custom' evo\n",
+			zsh:   fakeEvoCompletion("zsh") + "\n# user custom zsh rule\n",
+		},
 	}
 
 	for _, style := range headerStyles {
@@ -725,6 +731,97 @@ func TestInstallSh_PreservesUserCustomCompletions(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("positive-control-exact-bytes-and-post-install-user-edit", func(t *testing.T) {
+		home := filepath.Join(tmp, "post-edit-home")
+		if err := os.MkdirAll(filepath.Join(home, ".zfunc"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		shims, testPath := cleanToolPath(t)
+		bashBin, err := exec.LookPath("bash")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(bashBin, filepath.Join(shims, "bash")); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(shims, "fish"), "#!/bin/sh\nexit 0\n", 0o755)
+		zshShim := filepath.Join(shims, "zsh")
+		writeFile(t, zshShim, "#!/bin/sh\necho \"$HOME/.zfunc\"\n", 0o755)
+		share := filepath.Join(tmp, "post-edit-share")
+		writeFile(t, filepath.Join(share, "bash-completion", "bash_completion"), "# bash-completion\n", 0o644)
+
+		run := func(args ...string) string {
+			t.Helper()
+			cmd := exec.Command("sh", filepath.Join("..", "..", "install.sh"))
+			cmd.Args = append(cmd.Args, args...)
+			cmd.Env = []string{
+				"HOME=" + home,
+				"SHELL=" + zshShim,
+				"XDG_DATA_DIRS=" + share,
+				"INSTALL_DIR=" + filepath.Join(tmp, "post-edit-bin"),
+				"CLOUDRU_VM_VERSION=v9.9.9",
+				"CLOUDRU_VM_BASE_URL=file://" + rel,
+				"PATH=" + testPath,
+			}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("install.sh %v: %v\n%s", args, err, out)
+			}
+			return string(out)
+		}
+
+		// Step 1: clean install -> exact byte-for-byte match with evo completion, clean --uninstall removes all three.
+		run()
+		fishPath := filepath.Join(home, ".config", "fish", "completions", "evo.fish")
+		bashPath := filepath.Join(home, ".local", "share", "bash-completion", "completions", "evo")
+		zshPath := filepath.Join(home, ".zfunc", "_evo")
+		allThree := map[string]string{fishPath: "fish", bashPath: "bash", zshPath: "zsh"}
+		for p, sh := range allThree {
+			got, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatalf("missing %s: %v", p, err)
+			}
+			if string(got) != fakeEvoCompletion(sh) {
+				t.Fatalf("%s is not byte-for-byte identical to evo completion %s:\ngot:  %q\nwant: %q", p, sh, got, fakeEvoCompletion(sh))
+			}
+		}
+		run("--uninstall")
+		for p := range allThree {
+			if _, err := os.Stat(p); err == nil {
+				t.Fatalf("clean --uninstall left %s", p)
+			}
+		}
+
+		// Step 2: install again, then user edits fish and bash files (keeping Cobra header + __evo_debug);
+		// subsequent install and --uninstall preserve edited fish/bash SHA-256 while removing unmodified _evo.
+		run()
+		editedFish := fakeEvoCompletion("fish") + "\n# user local tweak\n"
+		editedBash := fakeEvoCompletion("bash") + "\n# user local tweak\n"
+		writeFile(t, fishPath, editedFish, 0o644)
+		writeFile(t, bashPath, editedBash, 0o644)
+		wantFishSum := sha256.Sum256([]byte(editedFish))
+		wantBashSum := sha256.Sum256([]byte(editedBash))
+
+		run()
+		if b, err := os.ReadFile(fishPath); err != nil || sha256.Sum256(b) != wantFishSum {
+			t.Errorf("re-install overwrote user-edited fish completion: %v", err)
+		}
+		if b, err := os.ReadFile(bashPath); err != nil || sha256.Sum256(b) != wantBashSum {
+			t.Errorf("re-install overwrote user-edited bash completion: %v", err)
+		}
+
+		run("--uninstall")
+		if b, err := os.ReadFile(fishPath); err != nil || sha256.Sum256(b) != wantFishSum {
+			t.Errorf("--uninstall altered or deleted user-edited fish completion: %v", err)
+		}
+		if b, err := os.ReadFile(bashPath); err != nil || sha256.Sum256(b) != wantBashSum {
+			t.Errorf("--uninstall altered or deleted user-edited bash completion: %v", err)
+		}
+		if _, err := os.Stat(zshPath); err == nil {
+			t.Errorf("--uninstall left unmodified %s", zshPath)
+		}
+	})
 }
 
 // Upgrading from an earlier installer that wrote an evo-generated completion
@@ -806,8 +903,10 @@ func TestInstallSh_UninstallRemovesLegacyEvoCompletions(t *testing.T) {
 
 	t.Run("without-zsh-and-empty-fpath", func(t *testing.T) {
 		home := filepath.Join(tmp, "home-nozsh")
+		binDir := filepath.Join(tmp, "bin-nozsh")
 		_, noZshPath := cleanToolPath(t)
 
+		writeFile(t, filepath.Join(binDir, "evo"), fakeEvo, 0o755)
 		legacyDocker := filepath.Join(home, ".docker", "completions", "_evo")
 		foreignDocker := filepath.Join(home, ".docker", "completions", "_docker")
 		writeFile(t, legacyDocker, evoZshScript, 0o644)
@@ -818,7 +917,7 @@ func TestInstallSh_UninstallRemovesLegacyEvoCompletions(t *testing.T) {
 			"HOME=" + home,
 			"SHELL=/bin/sh",
 			"XDG_DATA_DIRS=" + emptyShare,
-			"INSTALL_DIR=" + filepath.Join(tmp, "bin-nozsh"),
+			"INSTALL_DIR=" + binDir,
 			"PATH=" + noZshPath,
 		}
 		unOut, err := cmd.CombinedOutput()
@@ -848,6 +947,8 @@ func TestInstallSh_UninstallRemovesLegacyEvoCompletions(t *testing.T) {
 		mutantScript := filepath.Join(tmp, "mutant_install.sh")
 		writeFile(t, mutantScript, mutantSrc, 0o755)
 		mutantHome := filepath.Join(tmp, "home-mutant")
+		mutantBin := filepath.Join(tmp, "bin-mutant")
+		writeFile(t, filepath.Join(mutantBin, "evo"), fakeEvo, 0o755)
 		mutantLegacy := filepath.Join(mutantHome, ".docker", "completions", "_evo")
 		writeFile(t, mutantLegacy, evoZshScript, 0o644)
 		mCmd := exec.Command("sh", mutantScript, "--uninstall")
@@ -855,7 +956,7 @@ func TestInstallSh_UninstallRemovesLegacyEvoCompletions(t *testing.T) {
 			"HOME=" + mutantHome,
 			"SHELL=/bin/sh",
 			"XDG_DATA_DIRS=" + emptyShare,
-			"INSTALL_DIR=" + filepath.Join(tmp, "bin-mutant"),
+			"INSTALL_DIR=" + mutantBin,
 			"PATH=" + noZshPath,
 		}
 		if out, err := mCmd.CombinedOutput(); err != nil {
@@ -984,6 +1085,103 @@ func TestInstallSh_SkipsZshPluginDirectories(t *testing.T) {
 			}
 		})
 	}
+
+	for _, tc := range []struct {
+		name      string
+		setupLink func(t *testing.T, home, pluginSrc string)
+	}{
+		{
+			name: "fallback-site-functions-abs-symlink-to-plugin",
+			setupLink: func(t *testing.T, home, pluginSrc string) {
+				parent := filepath.Join(home, ".local", "share", "zsh")
+				if err := os.MkdirAll(parent, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(pluginSrc, filepath.Join(parent, "site-functions")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "fallback-site-functions-rel-symlink-to-plugin",
+			setupLink: func(t *testing.T, home, _ string) {
+				parent := filepath.Join(home, ".local", "share", "zsh")
+				if err := os.MkdirAll(parent, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				relTarget := filepath.Join("..", "..", "..", ".zsh", "plugins", "zsh-completions", "src")
+				if err := os.Symlink(relTarget, filepath.Join(parent, "site-functions")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "fallback-parent-zsh-dir-symlink-to-plugin",
+			setupLink: func(t *testing.T, home, _ string) {
+				shareDir := filepath.Join(home, ".local", "share")
+				if err := os.MkdirAll(shareDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				pluginRoot := filepath.Join(home, ".zsh", "plugins", "zsh-completions")
+				if err := os.Symlink(pluginRoot, filepath.Join(shareDir, "zsh")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := filepath.Join(tmp, "home-"+tc.name)
+			pluginSrc := filepath.Join(home, ".zsh", "plugins", "zsh-completions", "src")
+			if err := os.MkdirAll(pluginSrc, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(pluginSrc, "_rg"), "#compdef rg\n", 0o644)
+			rc := filepath.Join(home, ".zshrc")
+			writeFile(t, rc, "# untouched\n", 0o644)
+			tc.setupLink(t, home, pluginSrc)
+
+			shims, testPath := cleanToolPath(t)
+			zshShim := filepath.Join(shims, "zsh")
+			siteCandidate := filepath.Join(home, ".local", "share", "zsh", "site-functions")
+			writeFile(t, zshShim, "#!/bin/sh\nprintf '%s\\n' \""+siteCandidate+"\"\n", 0o755)
+
+			cmd := exec.Command("sh", filepath.Join("..", "..", "install.sh"))
+			cmd.Env = []string{
+				"HOME=" + home,
+				"SHELL=" + zshShim,
+				"XDG_DATA_DIRS=" + emptyShare,
+				"INSTALL_DIR=" + filepath.Join(tmp, "bin-"+tc.name),
+				"CLOUDRU_VM_VERSION=v9.9.9",
+				"CLOUDRU_VM_BASE_URL=file://" + rel,
+				"PATH=" + testPath,
+			}
+			outBytes, err := cmd.CombinedOutput()
+			out := string(outBytes)
+			if err != nil {
+				t.Fatalf("install.sh: %v\n%s", err, out)
+			}
+
+			if _, err := os.Stat(filepath.Join(pluginSrc, "_evo")); err == nil {
+				t.Errorf("_evo written into plugin directory %s\n%s", pluginSrc, out)
+			}
+			entries, err := os.ReadDir(pluginSrc)
+			if err != nil || len(entries) != 1 || entries[0].Name() != "_rg" {
+				t.Errorf("plugin directory modified: entries=%v, err=%v", entries, err)
+			}
+			if _, err := os.Stat(filepath.Join(home, ".zsh", "plugins", "zsh-completions", "site-functions")); err == nil {
+				t.Errorf("created site-functions inside plugin directory\n%s", out)
+			}
+			if len(reportedCompletions(out)) != 0 {
+				t.Errorf("falsely reported installed completion: %v\n%s", reportedCompletions(out), out)
+			}
+			if !strings.Contains(out, "автодополнение zsh не установлено") {
+				t.Errorf("missing honest failure notice in output:\n%s", out)
+			}
+			if gotRC, err := os.ReadFile(rc); err != nil || string(gotRC) != "# untouched\n" {
+				t.Errorf(".zshrc modified when fallback points into plugin: %q, %v", gotRC, err)
+			}
+		})
+	}
 }
 
 // Named pipes (FIFOs) at legacy temporary paths such as _evo.new or at the
@@ -1026,6 +1224,7 @@ func TestInstallSh_NamedPipeDoesNotBlock(t *testing.T) {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, "sh", filepath.Join("..", "..", "install.sh"))
 		cmd.Args = append(cmd.Args, args...)
+		configureBoundedCommand(cmd)
 		cmd.Env = []string{
 			"HOME=" + home,
 			"SHELL=" + zshShim,
@@ -1044,6 +1243,25 @@ func TestInstallSh_NamedPipeDoesNotBlock(t *testing.T) {
 		}
 		return string(out)
 	}
+
+	t.Run("bounded-runner-kills-blocked-fifo-process-group", func(t *testing.T) {
+		fifoBlock := filepath.Join(tmp, "blocked-group.fifo")
+		makeFIFO(t, fifoBlock)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		// Nested child sh opens the FIFO for writing while holding stdout/stderr open;
+		// without Setpgid + group SIGKILL + WaitDelay, CombinedOutput blocks forever.
+		cmd := exec.CommandContext(ctx, "sh", "-c", `sh -c 'exec >"$1"' _ "$1"`, "outer", fifoBlock)
+		configureBoundedCommand(cmd)
+		_, _ = cmd.CombinedOutput()
+		if ctx.Err() != context.DeadlineExceeded {
+			t.Fatalf("expected DeadlineExceeded on blocked FIFO writer, got %v", ctx.Err())
+		}
+		if cmd.Process != nil && processGroupAlive(cmd.Process.Pid) {
+			t.Fatalf("process group %d still has live children after cancellation", cmd.Process.Pid)
+		}
+	})
 
 	t.Run("fifo-at-dot-new", func(t *testing.T) {
 		home := filepath.Join(tmp, "home-fifo-new")

@@ -153,6 +153,23 @@ canon_dir() {
 	(cd -P -- "$1" 2>/dev/null && pwd -P)
 }
 
+# canon_path_dir path: физический путь существующего или будущего каталога
+# (для ещё не созданных подкаталогов разрешается ближайший существующий предок).
+canon_path_dir() {
+	cpd_cur=${1%/}
+	[ -n "$cpd_cur" ] || cpd_cur=/
+	cpd_rel=""
+	while [ ! -e "$cpd_cur" ] && [ ! -L "$cpd_cur" ]; do
+		cpd_parent=$(dirname "$cpd_cur")
+		[ "$cpd_parent" != "$cpd_cur" ] || return 1
+		cpd_rel="/${cpd_cur##*/}${cpd_rel}"
+		cpd_cur=$cpd_parent
+	done
+	[ -d "$cpd_cur" ] || return 1
+	cpd_phys=$(canon_dir "$cpd_cur") || return 1
+	printf '%s\n' "${cpd_phys%/}${cpd_rel}"
+}
+
 # zsh_own_dir_at cand home conf data zdot: проверка пути cand относительно
 # заданных базовых каталогов home, conf, data и zdot (без каталогов плагинов и
 # сторонних приложений).
@@ -203,38 +220,107 @@ zsh_own_dir_at() {
 	return 1
 }
 
-# zsh_own_dir dir: собственный доступный каталог автодополнения zsh в домашнем
-# каталоге; проверяются и исходный путь, и разрешённый канонический путь (чтобы
-# ссылка ~/.zfunc -> ~/.zsh/plugins/... не вела в каталог плагина).
-zsh_own_dir() {
-	[ -n "${1:-}" ] && [ -d "$1" ] && [ -w "$1" ] || return 1
+# zsh_target_dir_safe dir: целевой каталог автодополнения zsh допустим и по
+# исходному, и по каноническому физическому пути (в том числе для резервного
+# каталога zsh_site до его создания).
+zsh_target_dir_safe() {
+	[ -n "${1:-}" ] || return 1
 	zd_conf=${XDG_CONFIG_HOME:-$HOME/.config}
 	zd_data=${XDG_DATA_HOME:-$HOME/.local/share}
 	zsh_own_dir_at "$1" "$HOME" "$zd_conf" "$zd_data" "${ZDOTDIR:-}" || return 1
-	zd_phys=$(canon_dir "$1") || return 1
-	zd_home_p=$(canon_dir "$HOME") || zd_home_p=${HOME%/}
-	zd_conf_p=$(canon_dir "$zd_conf") || zd_conf_p=""
-	zd_data_p=$(canon_dir "$zd_data") || zd_data_p=""
+	zd_phys=$(canon_path_dir "$1") || return 1
+	zd_home_p=$(canon_path_dir "$HOME") || zd_home_p=${HOME%/}
+	zd_conf_p=$(canon_path_dir "$zd_conf") || zd_conf_p=""
+	zd_data_p=$(canon_path_dir "$zd_data") || zd_data_p=""
 	zd_dot_p=""
 	if [ -n "${ZDOTDIR:-}" ]; then
-		zd_dot_p=$(canon_dir "$ZDOTDIR") || zd_dot_p=""
+		zd_dot_p=$(canon_path_dir "$ZDOTDIR") || zd_dot_p=""
 	fi
 	zsh_own_dir_at "$zd_phys" "$zd_home_p" "$zd_conf_p" "$zd_data_p" "$zd_dot_p"
 }
 
-# is_evo_completion file: обычный (не ссылочный) файл автодополнения, созданный
-# генератором evo completion (заголовок с маркером shell-script и служебная
-# функция __evo_debug), а не ручной пользовательский скрипт или ссылка.
-is_evo_completion() {
+# zsh_own_dir dir: собственный доступный каталог автодополнения zsh в домашнем
+# каталоге; проверяются и исходный путь, и разрешённый канонический путь (чтобы
+# ссылка ~/.zfunc -> ~/.zsh/plugins/... не вела в каталог плагина).
+zsh_own_dir() {
+	[ -n "${1:-}" ] && [ -d "$1" ] && [ -w "$1" ] && zsh_target_dir_safe "$1"
+}
+
+# comp_manifest: список контрольных сумм файлов автодополнения, установленных
+# самим install.sh (позволяет точно распознавать нетронутые файлы evo без
+# добавления меток внутрь самих файлов автодополнения).
+comp_manifest() {
+	echo "${XDG_STATE_HOME:-$HOME/.local/state}/$BINARY/completions.sha256"
+}
+
+# same_file_bytes f1 f2: побайтовое совпадение двух обычных (не ссылочных) файлов.
+same_file_bytes() {
 	[ ! -L "$1" ] && [ -f "$1" ] && [ ! -d "$1" ] || return 1
-	awk '
-		NR > 25 { exit }
-		{ line = $0; sub(/[ \t\r]+$/, "", line) }
-		NR <= 10 && line ~ /^# (fish|bash|zsh) completion( V2)? for evo[ \t]+-\*- shell-script -\*-$/ { hdr = 1 }
-		line ~ /^(function __evo_debug|__evo_debug\(\))$/ { dbg = 1 }
-		hdr && dbg { ok = 1; exit }
+	[ ! -L "$2" ] && [ -f "$2" ] && [ ! -d "$2" ] || return 1
+	if command -v cmp >/dev/null 2>&1; then
+		cmp -s "$1" "$2"
+	else
+		sfb_a=$(sha256_of "$1") || return 1
+		sfb_b=$(sha256_of "$2") || return 1
+		[ "$sfb_a" = "$sfb_b" ]
+	fi
+}
+
+# manifest_matches file: обычный файл совпадает с контрольной суммой, записанной
+# install.sh при установке этого файла.
+manifest_matches() {
+	[ ! -L "$1" ] && [ -f "$1" ] && [ ! -d "$1" ] || return 1
+	mm_mf=$(comp_manifest)
+	[ ! -L "$mm_mf" ] && [ -f "$mm_mf" ] && [ ! -d "$mm_mf" ] || return 1
+	mm_sum=$(sha256_of "$1") || return 1
+	MM_SUM=$mm_sum MM_PATH=$1 awk '
+		$1 == ENVIRON["MM_SUM"] && substr($0, length($1) + 2) == ENVIRON["MM_PATH"] { ok = 1; exit }
 		END { exit(ok ? 0 : 1) }
-	' "$1" 2>/dev/null
+	' "$mm_mf" 2>/dev/null
+}
+
+# manifest_record sum file: атомарно сохранить запись «sha256 путь» в манифесте.
+manifest_record() {
+	mr_sum=$1
+	mr_path=$2
+	mr_mf=$(comp_manifest)
+	mr_dir=$(dirname "$mr_mf")
+	[ ! -L "$mr_mf" ] && [ ! -d "$mr_mf" ] || return 0
+	[ ! -L "$mr_dir" ] || return 0
+	if ! mkdir -p "$mr_dir" 2>/dev/null; then
+		return 0
+	fi
+	[ ! -L "$mr_dir" ] && [ -d "$mr_dir" ] || return 0
+	mr_tmp=$(mktemp "${mr_dir%/}/.comp.sha256.XXXXXX" 2>/dev/null) || return 0
+	if [ -f "$mr_mf" ] && [ ! -L "$mr_mf" ]; then
+		if ! MR_PATH=$mr_path awk 'substr($0, length($1) + 2) != ENVIRON["MR_PATH"] { print }' "$mr_mf" >"$mr_tmp" 2>/dev/null; then
+			rm -f "$mr_tmp" 2>/dev/null
+			return 0
+		fi
+	fi
+	if printf '%s %s\n' "$mr_sum" "$mr_path" >>"$mr_tmp" 2>/dev/null &&
+		chmod 0600 "$mr_tmp" 2>/dev/null &&
+		mv -f "$mr_tmp" "$mr_mf" 2>/dev/null; then
+		return 0
+	fi
+	rm -f "$mr_tmp" 2>/dev/null
+	return 0
+}
+
+# manifest_remove_all: удалить манифест и пустые служебные каталоги при --uninstall.
+manifest_remove_all() {
+	mra_mf=$(comp_manifest)
+	if [ ! -L "$mra_mf" ] && [ -f "$mra_mf" ]; then
+		rm -f "$mra_mf"
+	fi
+	mra_dir=$(dirname "$mra_mf")
+	if [ ! -L "$mra_dir" ] && [ -d "$mra_dir" ]; then
+		if rmdir "$mra_dir" 2>/dev/null; then :; fi
+	fi
+	mra_parent=$(dirname "$mra_dir")
+	if [ ! -L "$mra_parent" ] && [ -d "$mra_parent" ]; then
+		if rmdir "$mra_parent" 2>/dev/null; then :; fi
+	fi
 }
 
 # Файлы автодополнения evo, по строке «оболочка путь»: только для реально
@@ -268,9 +354,17 @@ $zfpath
 EOF
 		fi
 		# Своего каталога в $fpath нет — общий каталог zsh_site, его в
-		# $fpath добавляет блок ~/.zshrc (zshrc_block).
-		if [ -z "$zdir" ]; then zdir=$(zsh_site); fi
-		cf_out="${cf_out}zsh $zdir/_$BINARY$cf_nl"
+		# $fpath добавляет блок ~/.zshrc (zshrc_block), если сам резервный путь
+		# не ведёт символической ссылкой в каталог стороннего плагина.
+		if [ -z "$zdir" ]; then
+			zsite=$(zsh_site)
+			if zsh_target_dir_safe "$zsite"; then
+				zdir=$zsite
+			fi
+		fi
+		if [ -n "$zdir" ]; then
+			cf_out="${cf_out}zsh $zdir/_$BINARY$cf_nl"
+		fi
 	fi
 	if [ -n "$cf_out" ]; then
 		if ! printf '%s' "$cf_out" 2>/dev/null; then
@@ -470,6 +564,7 @@ install_completions() {
 '
 	ic_files=$(completion_files)
 	ic_installed=""
+	ic_gen_dir=$(mktemp -d)
 	if [ -n "$ic_files" ]; then
 		while IFS=' ' read -r sh file; do
 			[ -n "$sh" ] || continue
@@ -477,7 +572,21 @@ install_completions() {
 				say "автодополнение $sh не установлено ($file): по этому пути находится каталог"
 				continue
 			fi
-			if { [ -e "$file" ] || [ -L "$file" ]; } && ! is_evo_completion "$file"; then
+			if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then
+				say "автодополнение $sh не установлено ($file): существующий файл создан не evo и не перезаписан"
+				continue
+			fi
+			ic_gen="$ic_gen_dir/$sh"
+			if ! ic_err=$("$bin" completion "$sh" 2>&1 >"$ic_gen") || [ ! -s "$ic_gen" ]; then
+				rm -f "$ic_gen"
+				if [ -n "$ic_err" ]; then
+					say "автодополнение $sh не установлено ($file): $ic_err"
+				else
+					say "автодополнение $sh не установлено: $file"
+				fi
+				continue
+			fi
+			if [ -f "$file" ] && ! same_file_bytes "$file" "$ic_gen" && ! manifest_matches "$file"; then
 				say "автодополнение $sh не установлено ($file): существующий файл создан не evo и не перезаписан"
 				continue
 			fi
@@ -487,15 +596,17 @@ install_completions() {
 			ic_err=""
 			if ! ic_err=$(mkdir -p "$ic_dir" 2>&1); then
 				ic_ok=0
+			elif [ "$sh" = zsh ] && ! zsh_own_dir "$ic_dir"; then
+				ic_err="целевой каталог ведёт в сторонний каталог или недоступен"
 			elif ! ic_tmp=$(mktemp "${ic_dir%/}/.${BINARY}.comp.XXXXXX" 2>&1); then
 				ic_err=$ic_tmp
 				ic_tmp=""
 			elif ic_err=$( {
 				[ ! -L "$ic_tmp" ] && [ -f "$ic_tmp" ] &&
-					"$bin" completion "$sh" >"$ic_tmp" &&
+					cp "$ic_gen" "$ic_tmp" &&
 					[ -s "$ic_tmp" ] &&
 					chmod 0644 "$ic_tmp" &&
-					[ ! -d "$file" ] &&
+					[ ! -d "$file" ] && [ ! -L "$file" ] &&
 					mv -f "$ic_tmp" "$file" &&
 					[ ! -L "$file" ] && [ -f "$file" ] && [ ! -d "$file" ]
 			} 2>&1 ); then
@@ -503,6 +614,9 @@ install_completions() {
 				ic_tmp=""
 			fi
 			if [ "$ic_ok" = 1 ]; then
+				if ic_sum=$(sha256_of "$file" 2>/dev/null); then
+					manifest_record "$ic_sum" "$file"
+				fi
 				say "Автодополнение $sh: $file"
 				ic_installed="${ic_installed}${sh} ${file}${ic_nl}"
 			else
@@ -520,6 +634,15 @@ install_completions() {
 		done <<EOF
 $ic_files
 EOF
+	fi
+	rm -rf "$ic_gen_dir"
+	if command -v zsh >/dev/null 2>&1; then
+		case "$ic_nl$ic_files$ic_nl" in
+		*"${ic_nl}zsh "*) ;;
+		*)
+			say "автодополнение zsh не установлено ($(zsh_site)/_$BINARY): резервный каталог ведёт в сторонний каталог или недоступен"
+			;;
+		esac
 	fi
 	# Строки для профиля — с полным путём: каталога установки может не быть
 	# в PATH, и профиль не должен падать на «evo: command not found».
@@ -543,13 +666,30 @@ EOF
 	esac
 }
 
-# remove_evo_completion file: удалить файл автодополнения, только если он
-# действительно создан evo (чужие пользовательские скрипты и ссылки не
-# трогаются).
+# is_evo_owned_completion sh file ref_dir: обычный (не ссылочный) файл
+# автодополнения совпадает байт в байт со свежесгенерированным выводом
+# установленного evo completion <sh> или сохранён с той же суммой sha256 в
+# манифесте install.sh.
+is_evo_owned_completion() {
+	ieo_sh=$1
+	ieo_file=$2
+	ieo_ref_dir=${3:-}
+	[ ! -L "$ieo_file" ] && [ -f "$ieo_file" ] && [ ! -d "$ieo_file" ] || return 1
+	if [ -n "$ieo_ref_dir" ] && [ -s "$ieo_ref_dir/$ieo_sh" ] && same_file_bytes "$ieo_file" "$ieo_ref_dir/$ieo_sh"; then
+		return 0
+	fi
+	manifest_matches "$ieo_file"
+}
+
+# remove_evo_completion sh file ref_dir: удалить файл автодополнения, только
+# если он без изменений принадлежит evo (ручные и доработанные пользователем
+# скрипты и ссылки не трогаются).
 remove_evo_completion() {
-	rc_file=$1
+	rc_sh=$1
+	rc_file=$2
+	rc_ref=${3:-}
 	[ -n "$rc_file" ] || return 0
-	if is_evo_completion "$rc_file"; then
+	if is_evo_owned_completion "$rc_sh" "$rc_file" "$rc_ref"; then
 		rm -f "$rc_file"
 		say "Удалено: $rc_file"
 	fi
@@ -557,6 +697,14 @@ remove_evo_completion() {
 
 uninstall() {
 	dir=$(install_dir)
+	un_ref_dir=$(mktemp -d)
+	if [ ! -L "$dir/$BINARY" ] && [ -f "$dir/$BINARY" ] && [ -x "$dir/$BINARY" ]; then
+		for un_sh in fish bash zsh; do
+			if ! "$dir/$BINARY" completion "$un_sh" >"$un_ref_dir/$un_sh" 2>/dev/null || [ ! -s "$un_ref_dir/$un_sh" ]; then
+				rm -f "$un_ref_dir/$un_sh"
+			fi
+		done
+	fi
 	for b in "$BINARY" "$LEGACY_ALIAS"; do
 		if [ -e "$dir/$b" ] || [ -L "$dir/$b" ]; then
 			rm -f "$dir/$b"
@@ -565,8 +713,9 @@ uninstall() {
 	done
 	un_files=$(completion_files)
 	if [ -n "$un_files" ]; then
-		while IFS=' ' read -r _ file; do
-			remove_evo_completion "$file"
+		while IFS=' ' read -r un_sh file; do
+			[ -n "$un_sh" ] || continue
+			remove_evo_completion "$un_sh" "$file" "$un_ref_dir"
 		done <<EOF
 $un_files
 EOF
@@ -577,7 +726,7 @@ EOF
 		if [ -n "$un_zfpath" ]; then
 			while IFS= read -r un_zd; do
 				case "$un_zd" in
-				"$HOME"/*) remove_evo_completion "${un_zd%/}/_$BINARY" ;;
+				"$HOME"/*) remove_evo_completion zsh "${un_zd%/}/_$BINARY" "$un_ref_dir" ;;
 				esac
 			done <<EOF
 $un_zfpath
@@ -588,9 +737,15 @@ EOF
 	conf=${XDG_CONFIG_HOME:-$HOME/.config}
 	for file in \
 		"$conf/fish/completions/$BINARY.fish" \
-		"$HOME/.config/fish/completions/$BINARY.fish" \
+		"$HOME/.config/fish/completions/$BINARY.fish"; do
+		remove_evo_completion fish "$file" "$un_ref_dir"
+	done
+	for file in \
 		"$data/bash-completion/completions/$BINARY" \
-		"$HOME/.local/share/bash-completion/completions/$BINARY" \
+		"$HOME/.local/share/bash-completion/completions/$BINARY"; do
+		remove_evo_completion bash "$file" "$un_ref_dir"
+	done
+	for file in \
 		"$(zsh_site)/_$BINARY" \
 		"$HOME/.local/share/zsh/site-functions/_$BINARY" \
 		"$HOME/.zfunc/_$BINARY" \
@@ -598,8 +753,10 @@ EOF
 		"$HOME/.zsh/completions/_$BINARY" \
 		"$HOME/.zsh/functions/_$BINARY" \
 		"$HOME/.docker/completions/_$BINARY"; do
-		remove_evo_completion "$file"
+		remove_evo_completion zsh "$file" "$un_ref_dir"
 	done
+	rm -rf "$un_ref_dir"
+	manifest_remove_all
 	rc="${ZDOTDIR:-$HOME}/.zshrc"
 	if [ -L "$rc" ]; then
 		if [ "$(zshrc_state "$rc")" != none ]; then
