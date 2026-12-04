@@ -170,40 +170,84 @@ func holdsEvoEntry(c agentClient, data []byte) bool {
 		}
 		cur = next
 	}
-	if c.commandArgv {
-		var servers map[string]struct {
-			Type    string   `json:"type"`
-			Command []string `json:"command"`
-			Args    any      `json:"args"`
-		}
-		if json.Unmarshal(cur, &servers) != nil {
-			return false
-		}
-		e, ok := servers[mcpServerName]
-		if !ok || e.Args != nil {
-			return false
-		}
-		if c.stdioType != "" && e.Type != c.stdioType {
-			return false
-		}
-		return len(e.Command) >= 2 && e.Command[0] != "" && slices.Contains(e.Command[1:], "mcp")
-	}
-	var servers map[string]struct {
-		Type    string   `json:"type"`
-		Command string   `json:"command"`
-		Args    []string `json:"args"`
-	}
-	if json.Unmarshal(cur, &servers) != nil {
+	var rawServers map[string]json.RawMessage
+	if json.Unmarshal(cur, &rawServers) != nil {
 		return false
 	}
-	e, ok := servers[mcpServerName]
-	if !ok {
-		return false
+	for name, rawEntry := range rawServers {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(rawEntry, &fields) != nil {
+			return false
+		}
+		if c.commandArgv {
+			if _, hasArgs := fields["args"]; hasArgs {
+				return false
+			}
+			cmd, ok := strictJSONStrings(fields["command"])
+			if !ok {
+				return false
+			}
+			if name == mcpServerName {
+				if c.stdioType != "" && !strictJSONStringEq(fields["type"], c.stdioType) {
+					return false
+				}
+				if len(cmd) < 2 || cmd[0] == "" || !slices.Contains(cmd[1:], "mcp") {
+					return false
+				}
+			}
+			continue
+		}
+		cmd, okCmd := strictJSONString(fields["command"])
+		args, okArgs := strictJSONStrings(fields["args"])
+		if !okCmd || !okArgs {
+			return false
+		}
+		if name == mcpServerName {
+			if c.stdioType != "" && !strictJSONStringEq(fields["type"], c.stdioType) {
+				return false
+			}
+			if cmd == "" || !slices.Contains(args, "mcp") {
+				return false
+			}
+		}
 	}
-	if c.stdioType != "" && e.Type != c.stdioType {
-		return false
+	_, ok := rawServers[mcpServerName]
+	return ok
+}
+
+func strictJSONString(raw json.RawMessage) (string, bool) {
+	if len(raw) < 2 || raw[0] != '"' {
+		return "", false
 	}
-	return e.Command != "" && slices.Contains(e.Args, "mcp")
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func strictJSONStringEq(raw json.RawMessage, want string) bool {
+	s, ok := strictJSONString(raw)
+	return ok && s == want
+}
+
+func strictJSONStrings(raw json.RawMessage) ([]string, bool) {
+	if len(raw) < 2 || raw[0] != '[' {
+		return nil, false
+	}
+	var elems []json.RawMessage
+	if json.Unmarshal(raw, &elems) != nil {
+		return nil, false
+	}
+	out := make([]string, len(elems))
+	for i, el := range elems {
+		s, ok := strictJSONString(el)
+		if !ok {
+			return nil, false
+		}
+		out[i] = s
+	}
+	return out, true
 }
 
 func TestHoldsEvoEntry_StrictTypes(t *testing.T) {
@@ -211,11 +255,20 @@ func TestHoldsEvoEntry_StrictTypes(t *testing.T) {
 	if holdsEvoEntry(cursor, []byte(`{"mcpServers": {"evo": {"command": "evo", "args": ["mcp", 42]}}}`)) {
 		t.Error("cursor accepted non-string element in args")
 	}
+	if holdsEvoEntry(cursor, []byte(`{"mcpServers": {"evo": {"command": "evo", "args": ["mcp", null]}}}`)) {
+		t.Error("cursor accepted null element in args")
+	}
 	opencode := mustClient(t, "opencode")
 	if holdsEvoEntry(opencode, []byte(`{"mcp": {"servers": {"evo": {"type": "local", "command": ["evo", "mcp", 42]}}}}`)) {
 		t.Error("opencode accepted non-string element in command")
 	}
+	if holdsEvoEntry(opencode, []byte(`{"mcp": {"servers": {"evo": {"type": "local", "command": ["evo", "mcp", null]}}}}`)) {
+		t.Error("opencode accepted null element in command")
+	}
 	if holdsEvoEntry(opencode, []byte(`{"mcp": {"servers": {"evo": {"type": "local", "command": ["evo", "mcp"], "args": ["mcp"]}}}}`)) {
 		t.Error("opencode accepted forbidden args field")
+	}
+	if holdsEvoEntry(opencode, []byte(`{"mcp": {"servers": {"evo": {"type": "local", "command": ["evo", "mcp"], "args": null}}}}`)) {
+		t.Error("opencode accepted forbidden args: null field")
 	}
 }

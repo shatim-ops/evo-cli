@@ -1138,21 +1138,57 @@ func TestAgentSetup_OpenCode(t *testing.T) {
 	})
 
 	// Replacing an OpenCode JSONC entry with --force keeps user comments attached
-	// to kept user keys, and a subsequent repeat leaves them intact.
+	// to kept user keys (including multi-line /* ... */ and consecutive // right
+	// after a comma, as well as comments inside a kept user object), and both
+	// an idempotent repeat and a second --force keep the file valid and intact.
 	t.Run("force_keeps_jsonc_user_comment", func(t *testing.T) {
-		setupAgent(t)
-		in := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\"type\": \"local\", \"command\": [\"evo\", \"mcp\", \"--read-only\"], /* mine */ \"disabled\": false}\n    }\n  }\n}\n")
-		putFile(t, "opencode.jsonc", in, 0o600)
-		if code, _, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--force", "--yes"); code != 0 {
-			t.Fatalf("--force: exit %d: %s", code, stderr)
-		}
-		replaced := fileBytes(t, "opencode.jsonc")
-		if !strings.Contains(string(replaced), "/* mine */") || !strings.Contains(string(replaced), `"disabled": false`) {
-			t.Fatalf("--force dropped user comment or key:\n%s", replaced)
-		}
-		code, stdout, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--yes")
-		if code != 0 || !strings.Contains(stdout, "nothing changed") || !bytes.Equal(fileBytes(t, "opencode.jsonc"), replaced) {
-			t.Fatalf("repeat after --force: exit %d: %s%s", code, stdout, stderr)
+		for _, tc := range []struct {
+			name    string
+			in      string
+			markers []string
+		}{
+			{
+				name:    "inline_block_comment",
+				in:      "{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\"type\": \"local\", \"command\": [\"evo\", \"mcp\", \"--read-only\"], /* mine */ \"disabled\": false}\n    }\n  }\n}\n",
+				markers: []string{"/* mine */", `"disabled": false`},
+			},
+			{
+				name:    "multiline_block_after_comma_and_inner_object_comments",
+				in:      "{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--read-only\"], /* first line\n        second line */\n        \"disabled\": false,\n        \"environment\": {\n          // inner line note\n          \"LOG\": \"1\" /* inner block note */\n        }\n      }\n    }\n  }\n}\n",
+				markers: []string{"/* first line", "second line */", "// inner line note", "/* inner block note */", `"disabled": false`},
+			},
+			{
+				name:    "consecutive_line_comments_after_comma",
+				in:      "{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--read-only\"], // first note\n        // second note\n        \"disabled\": false\n      }\n    }\n  }\n}\n",
+				markers: []string{"// first note", "// second note", `"disabled": false`},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				setupAgent(t)
+				putFile(t, "opencode.jsonc", []byte(tc.in), 0o600)
+				if code, _, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--force", "--yes"); code != 0 {
+					t.Fatalf("--force: exit %d: %s", code, stderr)
+				}
+				replaced := fileBytes(t, "opencode.jsonc")
+				for _, m := range tc.markers {
+					if !strings.Contains(string(replaced), m) {
+						t.Fatalf("--force lost %q:\n%s", m, replaced)
+					}
+				}
+				code, stdout, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--yes")
+				if code != 0 || !strings.Contains(stdout, "nothing changed") || !bytes.Equal(fileBytes(t, "opencode.jsonc"), replaced) {
+					t.Fatalf("repeat after --force: exit %d:\n%s%s\nfile:\n%s", code, stdout, stderr, fileBytes(t, "opencode.jsonc"))
+				}
+				if code, _, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--toolsets", "k8s", "--force", "--yes"); code != 0 {
+					t.Fatalf("second --force: exit %d: %s", code, stderr)
+				}
+				second := string(fileBytes(t, "opencode.jsonc"))
+				for _, m := range tc.markers {
+					if !strings.Contains(second, m) {
+						t.Fatalf("second --force lost %q:\n%s", m, second)
+					}
+				}
+			})
 		}
 	})
 
@@ -1326,8 +1362,67 @@ func TestAgentSetup_PrintSchemas(t *testing.T) {
 		t.Errorf("claude-desktop --print toml stderr missing file hint:\n%s", stderr)
 	}
 
-	// 6. Russian localization of --help and both generic --print hints.
+	// On Linux, Claude Desktop has no build or local file: --print toml/json says
+	// so instead of claiming the app reads a local file; GigaAgent --print toml
+	// tells the user to translate into JSON rather than paste TOML into mcp.json.
+	t.Run("linux_claude_desktop_and_gigaagent_toml", func(t *testing.T) {
+		setupAgent(t)
+		hostOS = "linux"
+		code, stdout, stderr := runCLI(t, "", "agent", "setup", "--client", "claude-desktop", "--print", "toml")
+		if code != 0 || !strings.Contains(stdout, "command = \""+fakeEvoPath+"\"") {
+			t.Fatalf("linux claude-desktop --print toml: exit %d:\n%s%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stderr, "no build or local configuration file on linux") || strings.Contains(stderr, "Claude Desktop reads") || strings.Contains(stderr, "claude_desktop_config.json") {
+			t.Errorf("linux claude-desktop --print toml misleading file hint:\n%s", stderr)
+		}
+
+		code, stdout, stderr = runCLI(t, "", "agent", "setup", "--client", "gigaagent", "--print", "toml")
+		if code != 0 || !strings.HasPrefix(stdout, "[mcp_servers.evo]\n") {
+			t.Fatalf("gigaagent --print toml: exit %d:\n%s%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stderr, "reads mcp.json in json") || strings.Contains(stderr, "Put this into the agent's mcp.json") {
+			t.Errorf("gigaagent --print toml misleading hint:\n%s", stderr)
+		}
+	})
+
+	// Generic remote (--http) --print json and --print toml describe remote URL/token
+	// schema translation, not stdio command/args.
+	t.Run("remote_http_translation_hints", func(t *testing.T) {
+		setupAgent(t)
+		code, stdout, stderr := runCLI(t, "", "agent", "setup", "--http", "http://127.0.0.1:8080/mcp", "--print", "toml")
+		if code != 0 || !strings.Contains(stdout, `url = "http://127.0.0.1:8080/mcp"`) || !strings.Contains(stdout, `bearer_token_env_var = "MCP_BEARER_TOKEN"`) {
+			t.Fatalf("--http --print toml stdout: exit %d:\n%s%s", code, stdout, stderr)
+		}
+		for _, want := range []string{"remote schema", `"type": "remote"`, `"oauth": false`, `{env:MCP_BEARER_TOKEN}`} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("EN --http --print toml stderr lacks %q:\n%s", want, stderr)
+			}
+		}
+		for _, bad := range []string{"command and arguments", `"stdio"`, `"local"`} {
+			if strings.Contains(stderr, bad) {
+				t.Errorf("EN --http --print toml stderr mentions stdio term %q:\n%s", bad, stderr)
+			}
+		}
+
+		code, stdout, stderr = runCLI(t, "", "agent", "setup", "--http", "http://127.0.0.1:8080/mcp", "--print", "json")
+		if code != 0 || !strings.Contains(stdout, `"url": "http://127.0.0.1:8080/mcp"`) {
+			t.Fatalf("--http --print json stdout: exit %d:\n%s%s", code, stdout, stderr)
+		}
+		for _, want := range []string{"remote schema", `"type": "remote"`, `bearer_token_env_var`} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("EN --http --print json stderr lacks %q:\n%s", want, stderr)
+			}
+		}
+		for _, bad := range []string{"command and arguments", `"stdio"`, `"local"`} {
+			if strings.Contains(stderr, bad) {
+				t.Errorf("EN --http --print json stderr mentions stdio term %q:\n%s", bad, stderr)
+			}
+		}
+	})
+
+	// 6. Russian localization of --help, stdio/remote --print hints, Linux and GigaAgent.
 	t.Run("ru", func(t *testing.T) {
+		setupAgent(t)
 		russianCLI(t)
 		code, stdout, stderr := runCLI(t, "", "agent", "setup", "--print", "json")
 		if code != 0 || !strings.Contains(stdout, `"mcpServers"`) || !strings.Contains(stderr, "mcp.servers.<имя>") || !strings.Contains(stderr, "--client opencode --print json") {
@@ -1336,6 +1431,23 @@ func TestAgentSetup_PrintSchemas(t *testing.T) {
 		code, stdout, stderr = runCLI(t, "", "agent", "setup", "--print", "toml")
 		if code != 0 || !strings.HasPrefix(stdout, "[mcp_servers.evo]\n") || !strings.Contains(stderr, "mcpServers.<имя>") || !strings.Contains(stderr, "mcp.servers.<имя>") {
 			t.Errorf("RU --print toml: exit %d:\nstdout:\n%sstderr:\n%s", code, stdout, stderr)
+		}
+		code, stdout, stderr = runCLI(t, "", "agent", "setup", "--http", "http://127.0.0.1:8080/mcp", "--print", "toml")
+		if code != 0 || !strings.Contains(stdout, `bearer_token_env_var = "MCP_BEARER_TOKEN"`) || !strings.Contains(stderr, "сервера по HTTP") || !strings.Contains(stderr, `"type": "remote"`) || strings.Contains(stderr, `"local"`) || strings.Contains(stderr, "команду и аргументы") {
+			t.Errorf("RU --http --print toml: exit %d:\nstdout:\n%sstderr:\n%s", code, stdout, stderr)
+		}
+		code, _, stderr = runCLI(t, "", "agent", "setup", "--http", "http://127.0.0.1:8080/mcp", "--print", "json")
+		if code != 0 || !strings.Contains(stderr, "сервера по HTTP") || !strings.Contains(stderr, `"type": "remote"`) || strings.Contains(stderr, `"local"`) {
+			t.Errorf("RU --http --print json: exit %d:\nstderr:\n%s", code, stderr)
+		}
+		code, _, stderr = runCLI(t, "", "agent", "setup", "--client", "gigaagent", "--print", "toml")
+		if code != 0 || !strings.Contains(stderr, "перевести в JSON") || strings.Contains(stderr, "Вставьте это в mcp.json") {
+			t.Errorf("RU gigaagent --print toml: exit %d:\nstderr:\n%s", code, stderr)
+		}
+		hostOS = "linux"
+		code, _, stderr = runCLI(t, "", "agent", "setup", "--client", "claude-desktop", "--print", "toml")
+		if code != 0 || !strings.Contains(stderr, "нет сборки и локального файла настроек для linux") || strings.Contains(stderr, "claude_desktop_config.json") {
+			t.Errorf("RU linux claude-desktop --print toml: exit %d:\nstderr:\n%s", code, stderr)
 		}
 		code, stdout, _ = runCLI(t, "", "agent", "setup", "--help")
 		for _, want := range []string{"opencode", "opencode.json(c)", "~/.config/opencode/opencode.json(c)", "mcp.servers.<имя>", "servers.<имя>", "[mcp_servers.<имя>]"} {

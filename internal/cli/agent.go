@@ -575,7 +575,7 @@ func runAgentSetup(cmd *cobra.Command, o agentSetupOptions) error {
 				"Перезапустите %s или перечитайте его MCP-серверы, чтобы изменение вступило в силу.", c.title))
 		}
 	}
-	agentHints(printer, c, srv, placeholder)
+	agentHints(printer, c, srv, placeholder, c.format)
 	return nil
 }
 
@@ -599,24 +599,64 @@ func printAgentEntry(cmd *cobra.Command, printer *output.Printer, c agentClient,
 	}
 	if len(c.config) > 0 {
 		printClientFilesHint(printer, c, scope, configFormat(format))
+	} else if c.name != "" && configFormat(format) != c.format {
+		printer.Hint(i18n.Tf(
+			"%s reads mcp.json in %s (pass --print %s for a ready block, or translate the %s entry above into JSON).",
+			"%s читает mcp.json в формате %s (готовый блок даёт --print %s; запись %s выше нужно перевести в JSON).",
+			c.title, c.format, c.format, format))
 	}
-	switch {
-	case format == string(formatJSON) && (c.name == "" || (c.servers == sharedServers[formatJSON] && c.name != "gigaagent")):
-		printer.Hint(i18n.T(
-			"For a client with another schema, keep the same command and arguments: servers.<name> with \"type\": \"stdio\" (--client vscode --print json), mcp.servers.<name> with \"type\": \"local\" and \"command\": [cmd, ...] (--client opencode --print json), or [mcp_servers.<name>] (--print toml).",
-			"Для клиента с другой схемой сохраните команду и аргументы: servers.<имя> с \"type\": \"stdio\" (--client vscode --print json), mcp.servers.<имя> с \"type\": \"local\" и \"command\": [команда, ...] (--client opencode --print json) или [mcp_servers.<имя>] (--print toml)."))
-	case format == string(formatTOML) && c.name == "":
-		printer.Hint(i18n.T(
-			"For a client with another schema, keep the same command and arguments: mcpServers.<name> (--print json), servers.<name> with \"type\": \"stdio\" (--client vscode --print json), or mcp.servers.<name> with \"type\": \"local\" and \"command\": [cmd, ...] (--client opencode --print json).",
-			"Для клиента с другой схемой сохраните команду и аргументы: mcpServers.<имя> (--print json), servers.<имя> с \"type\": \"stdio\" (--client vscode --print json) или mcp.servers.<имя> с \"type\": \"local\" и \"command\": [команда, ...] (--client opencode --print json)."))
-	}
-	agentHints(printer, c, srv, placeholder)
+	printSchemaTranslationHint(printer, c, srv, format)
+	agentHints(printer, c, srv, placeholder, configFormat(format))
 	return nil
 }
 
+// printSchemaTranslationHint explains how to adapt the printed generic entry
+// (stdio or remote HTTP) for clients that use another configuration schema.
+func printSchemaTranslationHint(printer *output.Printer, c agentClient, srv agentServer, format string) {
+	isGenericJSON := format == string(formatJSON) && (c.name == "" || (c.servers == sharedServers[formatJSON] && c.name != "gigaagent"))
+	isGenericTOML := format == string(formatTOML) && c.name == ""
+	if !isGenericJSON && !isGenericTOML {
+		return
+	}
+	if srv.spec.url != "" {
+		if isGenericJSON {
+			printer.Hint(i18n.Tf(
+				"For a client with another remote schema, keep the same URL and token variable: servers.<name> with \"type\": \"http\" and \"${env:%s}\" (--client vscode --print json), mcp.servers.<name> with \"type\": \"remote\", \"oauth\": false and \"{env:%s}\" (--client opencode --print json), or [mcp_servers.<name>] with url and bearer_token_env_var (--print toml).",
+				"Для клиента с другой схемой сервера по HTTP сохраните URL и переменную токена: servers.<имя> с \"type\": \"http\" и \"${env:%s}\" (--client vscode --print json), mcp.servers.<имя> с \"type\": \"remote\", \"oauth\": false и \"{env:%s}\" (--client opencode --print json) или [mcp_servers.<имя>] с полями адреса и переменной токена (--print toml).",
+				envBearerToken, envBearerToken))
+			return
+		}
+		printer.Hint(i18n.Tf(
+			"For a client with another remote schema, keep the same URL and token variable: mcpServers.<name> with \"type\": \"http\" and Authorization header (--print json), servers.<name> with \"${env:%s}\" (--client vscode --print json), or mcp.servers.<name> with \"type\": \"remote\", \"oauth\": false and \"{env:%s}\" (--client opencode --print json).",
+			"Для клиента с другой схемой сервера по HTTP сохраните URL и переменную токена: mcpServers.<имя> с \"type\": \"http\" и заголовком авторизации (--print json), servers.<имя> с \"${env:%s}\" (--client vscode --print json) или mcp.servers.<имя> с \"type\": \"remote\", \"oauth\": false и \"{env:%s}\" (--client opencode --print json).",
+			envBearerToken, envBearerToken))
+		return
+	}
+	if isGenericJSON {
+		printer.Hint(i18n.T(
+			"For a client with another schema, keep the same command and arguments: servers.<name> with \"type\": \"stdio\" (--client vscode --print json), mcp.servers.<name> with \"type\": \"local\" and \"command\": [cmd, ...] (--client opencode --print json), or [mcp_servers.<name>] (--print toml).",
+			"Для клиента с другой схемой сохраните команду и аргументы: servers.<имя> с \"type\": \"stdio\" (--client vscode --print json), mcp.servers.<имя> с \"type\": \"local\" и \"command\": [команда, ...] (--client opencode --print json) или [mcp_servers.<имя>] (--print toml)."))
+		return
+	}
+	printer.Hint(i18n.T(
+		"For a client with another schema, keep the same command and arguments: mcpServers.<name> (--print json), servers.<name> with \"type\": \"stdio\" (--client vscode --print json), or mcp.servers.<name> with \"type\": \"local\" and \"command\": [cmd, ...] (--client opencode --print json).",
+		"Для клиента с другой схемой сохраните команду и аргументы: mcpServers.<имя> (--print json), servers.<имя> с \"type\": \"stdio\" (--client vscode --print json) или mcp.servers.<имя> с \"type\": \"local\" и \"command\": [команда, ...] (--client opencode --print json)."))
+}
+
 // printClientFilesHint names the actual configuration file(s) of a known client
-// when its entry is printed instead of written.
+// when its entry is printed instead of written, or explains when the client has
+// no build and no local configuration file on this operating system.
 func printClientFilesHint(p *output.Printer, c agentClient, scope string, printed configFormat) {
+	if len(c.files()) == 0 {
+		if printed == c.format {
+			p.Hint(i18n.Tf("%s has no build or local configuration file on %s (it runs on %s).",
+				"У %s нет сборки и локального файла настроек для %s (работает на %s).", c.title, hostOS, c.systemNames()))
+		} else {
+			p.Hint(i18n.Tf("%s has no build or local configuration file on %s (it runs on %s, in %s); the entry above uses the %s form.",
+				"У %s нет сборки и локального файла настроек для %s (работает на %s, формат %s); выше напечатана форма %s.", c.title, hostOS, c.systemNames(), c.format, printed))
+		}
+		return
+	}
 	resolve := func(f clientFile) string {
 		if path, err := f.path(); err == nil {
 			return path
@@ -891,7 +931,7 @@ func pathEvoWarning() string {
 // agentHints tell what the entry needs beyond the file: the server of an
 // HTTP entry and its token, the groups the agent sees, the boundary of a
 // read-only server, the client's note.
-func agentHints(p *output.Printer, c agentClient, s agentServer, placeholder bool) {
+func agentHints(p *output.Printer, c agentClient, s agentServer, placeholder bool, printed configFormat) {
 	name, _ := config.ProfileName(flagProfile)
 	if _, creds, _, err := config.LoadProfile(name); err == nil {
 		if w := loginKeyWarning(name, creds); w != "" {
@@ -914,6 +954,12 @@ func agentHints(p *output.Printer, c agentClient, s agentServer, placeholder boo
 		}
 	} else {
 		p.Hint(toolsetsHint(s))
+	}
+	if c.name == "gigaagent" && printed != c.format {
+		p.Hint(i18n.T(
+			"Run 'evo configure' as the user the agent runs evo as (docs/mcp.md: the autonomous read-only agent).",
+			"Выполните 'evo configure' под тем пользователем, от имени которого агент запускает evo (docs/mcp.md, «Автономный агент только на чтение»)."))
+		return
 	}
 	if note := i18n.T(c.noteEN, c.noteRU); note != "" {
 		p.Hint(note)

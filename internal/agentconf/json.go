@@ -296,25 +296,22 @@ func (d *jsonDoc) hasComment(from, to int) bool {
 }
 
 // prettyLead formats the separator, newline, any preserved comment before a
-// kept user member, and the indentation before its key.
+// kept user member, and the indentation before its key. Because [from:to] lies
+// strictly between "," (or "{") and the member's opening quote, src[from:to] is
+// pure whitespace and old[from:to] holds only whitespace and complete JSONC
+// comments.
 func (d *jsonDoc) prettyLead(from, to int, comma, memberInd string) string {
-	lead := d.old[from:to]
-	if nlIdx := bytes.IndexByte(lead, '\n'); nlIdx >= 0 {
-		afterStart := from + nlIdx + 1
-		if d.hasComment(afterStart, to) {
-			return comma + d.nl + string(d.old[afterStart:to])
-		}
-		if d.hasComment(from, from+nlIdx) {
-			inline := strings.TrimSpace(string(d.old[from : from+nlIdx]))
-			return comma + d.nl + memberInd + inline + d.nl + memberInd
-		}
+	if !d.hasComment(from, to) {
 		return comma + d.nl + memberInd
 	}
-	if d.hasComment(from, to) {
-		trimmed := strings.TrimLeft(string(lead), " \t")
-		return comma + d.nl + memberInd + trimmed
+	trimmed := strings.TrimLeft(string(d.old[from:to]), " \t")
+	if strings.HasPrefix(trimmed, "\r\n") {
+		return comma + d.nl + trimmed[2:]
 	}
-	return comma + d.nl + memberInd
+	if strings.HasPrefix(trimmed, "\n") {
+		return comma + d.nl + trimmed[1:]
+	}
+	return comma + d.nl + memberInd + trimmed
 }
 
 // keptText renders a kept user member, preserving comments inside its value
