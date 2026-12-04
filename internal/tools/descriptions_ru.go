@@ -448,7 +448,7 @@ var toolsRU = map[string]toolRU{
 	},
 	"list_subnets": {
 		Short: "Подсети: UUID, имя, зона доступности",
-		Long: "Подсети проекта: UUID, имя, зона доступности. UUID или имя подсети передаётся в --subnet-id, например " +
+		Long: "Для каждой подсети указаны UUID, имя и зона доступности. CIDR и DNS-серверы показаны, если их вернуло облако. UUID или имя подсети передаётся в --subnet-id, например " +
 			"'evo vm create --subnet-id <UUID или имя>'. Только чтение.",
 	},
 	"list_security_groups": {
@@ -1308,10 +1308,10 @@ var toolsRU = map[string]toolRU{
 	},
 	"subnet_delete": {
 		Short: "Удалить подсеть",
-		Long: "Удалить подсеть по id (список: 'evo vpc subnets'). Подсеть, в которой ещё есть ВМ, балансировщики " +
+		Long: "Удалить подсеть по UUID или имени. Если имя совпадает у нескольких подсетей, выберите UUID в 'evo vpc subnets'. Подсеть, в которой ещё есть ВМ, балансировщики " +
 			"или кластеры, отказывает до вопроса.",
 		Args: map[string]string{
-			"subnet_id": "UUID подсети (список: evo vpc subnets), обязательный",
+			"subnet_id": "UUID или имя подсети (список: evo vpc subnets), обязательный",
 		},
 	},
 

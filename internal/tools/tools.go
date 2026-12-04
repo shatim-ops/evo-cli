@@ -304,7 +304,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "list_subnets",
-			Description: "List Cloud.ru subnets (UUID, name, availability zone). Read-only.",
+			Description: "List Cloud.ru subnets with their UUID, name, zone and, when available, CIDR and DNS servers.",
 			InputSchema: objSchema(nil),
 		},
 		{
@@ -324,9 +324,9 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "subnet_delete",
-			Description: "Delete a subnet by id (from list_subnets). A subnet with VMs, balancers or clusters in it is refused before the question.",
+			Description: "Delete a subnet by UUID or name (from list_subnets). A subnet with VMs, balancers or clusters in it is refused before the question.",
 			InputSchema: objSchema(map[string]any{
-				"subnet_id": uuidProp("Subnet UUID (from list_subnets). Required."),
+				"subnet_id": strProp("Subnet UUID or name. If several subnets share the name, choose a UUID from list_subnets."),
 				"confirmed": confirmedProp(),
 			}, "subnet_id"),
 		},

@@ -8,11 +8,13 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -240,6 +242,54 @@ func (s *Registry) planSubnetCreate(ctx context.Context, args map[string]any) (*
 				field: "subnet", idField: "subnet_id", what: "Subnet", whatRU: "Подсеть", read: list})
 		},
 	}, nil
+}
+
+// withSubnetDeleteID resolves the name once, so the preview, project check,
+// intent record and DELETE all use the same subnet UUID.
+func (s *Registry) withSubnetDeleteID(next Handler) Handler {
+	return func(ctx context.Context, args map[string]any) (string, bool) {
+		ref := stringArg(args, "subnet_id")
+		if ref == "" || isUUID(ref) || s.stateDirUndeclared() {
+			return next(ctx, args)
+		}
+		if err := provision.ValidName(i18n.T("subnet", "подсети"), ref); err != nil {
+			return errResult(err), true
+		}
+		eng, err := s.authedEngine(ctx, nil)
+		if err != nil {
+			return errResult(err), true
+		}
+		subnets, err := eng.Cloud.ListSubnets(ctx, eng.Config.ProjectID)
+		if err != nil {
+			return errResult(err), true
+		}
+		var ids []string
+		for _, sn := range subnets {
+			if sn == nil || sn.Name == "" {
+				return errResult(pager.Incomplete(i18n.T("a listed subnet has no name", "в списке есть подсеть без имени"))), true
+			}
+			if strings.EqualFold(sn.Name, ref) {
+				if !isUUID(sn.ID) {
+					return errResult(pager.Incomplete(i18n.T("a matching subnet has no valid UUID", "у подсети с таким именем нет корректного UUID"))), true
+				}
+				ids = append(ids, sn.ID)
+			}
+		}
+		switch len(ids) {
+		case 0:
+			return s.deleteFailedAs("subnet_delete", "name", ref, clierrors.New(clierrors.CodeNotFound,
+				i18n.T("no subnet with this name in the project", "в проекте нет подсети с таким именем"), ""))
+		case 1:
+			// The CLI confirms its preview with these arguments. Keep that
+			// UUID even if the name moves before the user answers.
+			args["subnet_id"] = ids[0]
+			return next(ctx, args)
+		default:
+			return errResult(clierrors.New(clierrors.CodeUsage,
+				i18n.Tf("multiple subnets named %q: %s", "несколько подсетей с именем %q: %s", ref, strings.Join(ids, ", ")),
+				i18n.T("Check list_subnets and pass the UUID of the intended subnet.", "Сверьте подсети в evo vpc subnets и передайте UUID нужной подсети."))), true
+		}
+	}
 }
 
 // planSubnetDelete plans the delete of a subnet by id (gate.go). A subnet

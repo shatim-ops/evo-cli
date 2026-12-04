@@ -124,7 +124,7 @@ var cliSpecs = map[string]CLISpec{
 	"vpc_routes":           {Group: "vpc", Verb: "routes", Args: []string{"vpc_id"}},
 	"vpc_route_create":     {Group: "vpc", Verb: "route-create", Args: []string{"vpc_id"}},
 	"vpc_route_delete":     {Group: "vpc", Verb: "route-delete", Args: []string{"vpc_id", "route_id"}},
-	"list_subnets":         {Group: "vpc", Verb: "subnets"},
+	"list_subnets":         {Group: "vpc", Verb: "subnets", Columns: []string{"id", "name", "state", "availability_zone_id", "vpc_id", "cidr", "dns_servers"}},
 	"subnet_create":        {Group: "vpc", Verb: "subnet-create", Args: []string{"name"}},
 	"subnet_delete":        {Group: "vpc", Verb: "subnet-delete", Args: []string{"subnet_id"}},
 	"list_security_groups": {Group: "vpc", Verb: "security-groups"},

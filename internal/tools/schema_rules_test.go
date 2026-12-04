@@ -260,6 +260,7 @@ var idWithoutFormat = map[string]string{
 	"redis_operation.operation_id":              idUndeclared,
 	"redis_specs.version_id":                    idUndeclared,
 	"snat_create.availability_zone_id":          idUndeclared,
+	"subnet_delete.subnet_id":                   "a subnet UUID or a name resolved in the project's subnet list",
 	"tg_create.interface_id":                    idUndeclared,
 	"tg_create.vm_id":                           idUndeclared,
 	"tg_get.id":                                 idUndeclared,
