@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -132,6 +133,34 @@ func TestDestroyTargeted_ReleasesFIPFromState(t *testing.T) {
 	}
 }
 
+type unreadableAddresses struct{ fipNameCloud }
+
+func (*unreadableAddresses) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
+	return nil, clerrors.New(clerrors.CodeAPIError, "address read refused", "")
+}
+
+// A retry without an explicit target uses the VM on the remaining rule receipt.
+func TestDestroy_RuleCleanupErrorKeepsRecordedVM(t *testing.T) {
+	r, dir := targetRegistry(t, &targetCloud{})
+	eng, err := r.newEngine(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Auth = refusingToken{}
+	r.newEngine = func(map[string]any) (*engine.Engine, error) { return eng, nil }
+	rec := state.DeploymentRecord{ID: "deployment-1", VMID: "vm-1", ProjectID: eng.Config.ProjectID,
+		Status: "destroyed", OpenedRules: []state.SGRule{{ID: "rule-1", SecurityGroupID: "group-1"}}}
+	if err := state.Write(state.DefaultPath(dir), &state.File{Deployments: []state.DeploymentRecord{rec}}); err != nil {
+		t.Fatal(err)
+	}
+	text, failed := r.handlers["destroy"](t.Context(), map[string]any{"confirmed": true})
+	var fields map[string]any
+	if !failed || json.Unmarshal([]byte(text), &fields) != nil || fields["reason"] != clerrors.CodeAuthFailed ||
+		fields["vm_id"] != rec.VMID || fields["cleanup_pending"] != true {
+		t.Fatalf("unexpected cleanup error: %s", text)
+	}
+}
+
 // The destroy message explains how to verify a missing floating-IP receipt
 // in either language. The receipt remains available for that check.
 func TestDestroyTargeted_MissingAddressReceiptInBothLanguages(t *testing.T) {
@@ -144,21 +173,29 @@ func TestDestroyTargeted_MissingAddressReceiptInBothLanguages(t *testing.T) {
 	} {
 		t.Run(tc.lang, func(t *testing.T) {
 			i18n.SetLang(tc.lang)
-			cloud := &fipNameCloud{}
+			cloud := &unreadableAddresses{}
 			r, dir := targetRegistry(t, cloud)
 			path := state.DefaultPath(dir)
 			receipt := state.LostFloatingIP{Name: "missing-address", ProjectID: "p", VMID: vmID, VMName: "web", RequestedAt: time.Unix(1792000000, 0).UTC()}
 			foreign := receipt
-			foreign.Name, foreign.ProjectID = "foreign-address", "other"
-			if err := state.Write(path, &state.File{LostFloatingIPs: []state.LostFloatingIP{receipt, foreign}}); err != nil {
+			foreign.Name, foreign.ID, foreign.ProjectID = "foreign-address", "foreign-id", "other"
+			marks := []state.LostFloatingIP{receipt, foreign}
+			ids := []string{"ip-first", "ip-second"}
+			for _, id := range ids {
+				mark := receipt
+				mark.Name, mark.ID = "address-"+id, id
+				marks = append(marks, mark)
+			}
+			if err := state.Write(path, &state.File{LostFloatingIPs: marks}); err != nil {
 				t.Fatal(err)
 			}
 			text, failed := r.handlers["destroy"](t.Context(), map[string]any{"vm_id": vmID, "confirmed": true})
 			var answer struct {
 				Message        string
-				CleanupPending bool `json:"cleanup_pending"`
+				CleanupPending bool     `json:"cleanup_pending"`
+				Unconfirmed    []string `json:"lost_floating_ip_ids_unconfirmed"`
 			}
-			if err := json.Unmarshal([]byte(text), &answer); err != nil || failed || !answer.CleanupPending {
+			if err := json.Unmarshal([]byte(text), &answer); err != nil || failed || !answer.CleanupPending || !slices.Equal(answer.Unconfirmed, ids) {
 				t.Fatalf("expected outstanding address cleanup, got %s", text)
 			}
 			if !strings.Contains(answer.Message, tc.guidance) || !strings.Contains(answer.Message, receipt.Name) ||
@@ -166,7 +203,7 @@ func TestDestroyTargeted_MissingAddressReceiptInBothLanguages(t *testing.T) {
 				t.Errorf("expected verification of the missing address before release: %s", text)
 			}
 			sf, err := state.Read(path)
-			if err != nil || len(sf.LostFloatingIPs) != 2 || sf.LostFloatingIPs[0] != receipt || sf.LostFloatingIPs[1] != foreign {
+			if err != nil || !slices.Equal(sf.LostFloatingIPs, marks) {
 				t.Errorf("receipts after destroy: %v (%v)", sf, err)
 			}
 		})

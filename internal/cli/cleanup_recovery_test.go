@@ -36,7 +36,7 @@ func TestCleanup_ReceiptToRedeploy(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := *sf.ActiveDeployment()
-	sf.LostFloatingIPs = []state.LostFloatingIP{{Name: "old-request", ProjectID: d.ProjectID, VMID: d.VMID, RequestedAt: time.Unix(100, 0)}}
+	sf.LostFloatingIPs = []state.LostFloatingIP{{Name: "old-request", ProjectID: d.ProjectID, VMID: d.VMID, RequestedAt: time.Unix(100, 0).UTC()}}
 	if err := state.Write(path, sf); err != nil {
 		t.Fatal(err)
 	}
@@ -131,6 +131,22 @@ func TestCleanup_ReceiptToRedeploy(t *testing.T) {
 	id, _ := receipt["receipt_id"].(string)
 	if id == "" || receipt["name"] != "old-request" || receipt["deployment_id"] != d.ID {
 		t.Fatalf("receipt omitted target information: %v", receipt)
+	}
+	// This ID was issued for the same request before receipts showed a region.
+	if id != "f0160493614bbae6ece43efe0a33fc64ee913bea6e37db92ae3077483fa49975" {
+		t.Errorf("existing receipt changed ID: %s", id)
+	}
+	if receipt["vm_id"] != d.VMID || receipt["region"] != d.Region {
+		t.Errorf("receipt does not identify the deployment VM and region: %v", receipt)
+	}
+	if code, out, stderr := runCLI(t, "", "cleanup", "receipts", "--deployment-id", d.ID); code != 0 || !strings.Contains(out, d.Region) {
+		t.Errorf("missing region in receipt listing: exit %d, %s%s", code, out, stderr)
+	}
+	for _, self := range []string{"region", d.Region} {
+		code, _, stderr := runCLI(t, "", "--json", "cleanup", "resolve", id, "--deployment-id", d.ID, "--outcome", "not_created", "--evidence", self, "--dry-run")
+		if e, ok := errorEnvelope(stderr); code != 1 || !ok || e.Reason != "USAGE" {
+			t.Errorf("accepted receipt evidence %q: exit %d, %s", self, code, stderr)
+		}
 	}
 	if code, _, _ := runCLI(t, "", "--json", "deploy", "--yes"); code == 0 || created != 0 {
 		t.Fatalf("deploy before reconciliation: exit %d, new VMs %d", code, created)

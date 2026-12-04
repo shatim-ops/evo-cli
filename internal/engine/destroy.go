@@ -39,10 +39,11 @@ type DestroyOptions struct {
 }
 
 type DestroyResult struct {
-	VMID               string
-	FloatingIPID       string
-	CleanupPending     bool
-	RuleCleanupPending bool
+	VMID                     string
+	FloatingIPID             string
+	UnconfirmedFloatingIPIDs []string
+	CleanupPending           bool
+	RuleCleanupPending       bool
 }
 
 // gate asks for consent to p: through opts.Gate, else confirm.Ask.
@@ -301,6 +302,10 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	// A lost create stays on the deployment until its own address is
 	// identified and the final GET confirms its removal.
 	lostReleased, lostMissing, extraErr := e.releaseLostAddresses(ctx, stateFile, active)
+	var unconfirmedIDs []string
+	if extraErr != nil {
+		unconfirmedIDs = floatingip.UnconfirmedIDs(stateFile, e.projectOf(active), active.VMName, active.VMID)
+	}
 
 	var addressHint string
 	switch {
@@ -334,6 +339,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	cleanupPending := ipPending || extraErr != nil || len(rules.Failed) > 0 || uncheckedErr != nil || len(lostMissing) > 0
 	if opts.Result != nil {
 		opts.Result.CleanupPending = cleanupPending
+		opts.Result.UnconfirmedFloatingIPIDs = unconfirmedIDs
 		opts.Result.RuleCleanupPending = len(rules.Failed) > 0 || uncheckedErr != nil
 	}
 
@@ -370,6 +376,9 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		}
 		if extraErr != nil {
 			out["warning"] = extraErr.Error()
+		}
+		if len(unconfirmedIDs) > 0 {
+			out["lost_floating_ip_ids_unconfirmed"] = unconfirmedIDs
 		}
 		if len(lostMissing) > 0 {
 			out["lost_floating_ips_not_found"] = lostMissing
@@ -578,12 +587,14 @@ func (e *Engine) finishPendingRules(ctx context.Context, opts DestroyOptions, st
 	if !proceed {
 		return nil // --dry-run
 	}
+	var vmID string
+	if len(pending) == 1 {
+		vmID = sf.FindDeployment(pending[0]).VMID
+	}
 	if opts.Result != nil {
 		opts.Result.CleanupPending = true
 		opts.Result.RuleCleanupPending = true
-		if len(pending) == 1 {
-			opts.Result.VMID = sf.FindDeployment(pending[0]).VMID
-		}
+		opts.Result.VMID = vmID
 	}
 	tok, err := e.Auth.Token(ctx)
 	if err != nil {
@@ -619,6 +630,9 @@ func (e *Engine) finishPendingRules(ctx context.Context, opts DestroyOptions, st
 			status = "rules_pending"
 		}
 		out := map[string]any{"status": status, "cleanup_pending": cleanupPending, "security_group_rules": rules}
+		if cleanupPending && vmID != "" {
+			out["vm_id"] = vmID
+		}
 		if uncheckedErr != nil {
 			out["labelled_rules_unchecked"] = clerrors.Reason(uncheckedErr)
 		}

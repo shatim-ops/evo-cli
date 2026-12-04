@@ -149,16 +149,25 @@ func callEngineTool(cmd *cobra.Command, tool string, args map[string]any, c *too
 // as over MCP (#558: the last lines of docker compose up).
 func withAnswerDetails(err error, text, tool string) error {
 	m := parseObject(text)
+	var keys []string
+	switch {
+	case tool == "deploy" && m["vm_id"] != nil:
+		keys = []string{"vm_id", "region"}
+	case tool == "destroy" && m["cleanup_pending"] == true:
+		keys = []string{"vm_id", "floating_ip_id", "cleanup_pending", "status"}
+	}
 	var ce *clerrors.CLIError
-	if m == nil || !stderrors.As(err, &ce) {
-		return err
+	if !stderrors.As(err, &ce) {
+		if len(keys) == 0 {
+			return err
+		}
+		ce = clerrors.Wrap(clerrors.Reason(err), err.Error(), "", err)
+		err = ce
 	}
 	add := map[string]any{}
-	if tool == "destroy" && m["cleanup_pending"] == true {
-		for _, k := range []string{"vm_id", "floating_ip_id", "cleanup_pending", "status"} {
-			if v, ok := m[k]; ok && !(k == "status" && v == "error") {
-				add[k] = v
-			}
+	for _, k := range keys {
+		if v, ok := m[k]; ok && !(k == "status" && v == "error") {
+			add[k] = v
 		}
 	}
 	if m["access_denied"] == true {

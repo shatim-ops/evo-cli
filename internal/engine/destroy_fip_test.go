@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -298,26 +299,29 @@ func TestDestroy_ExtraAddressRefusalKeepsTargetUntilRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sf.LostFloatingIPs = []state.LostFloatingIP{{ID: "fip-extra", Name: "extra", VMID: rec.VMID, ProjectID: eng.Config.ProjectID}}
+	ids := []string{"fip-extra", "fip-second"}
+	for _, id := range ids {
+		sf.LostFloatingIPs = append(sf.LostFloatingIPs, state.LostFloatingIP{ID: id, Name: "extra-" + id, VMID: rec.VMID, ProjectID: eng.Config.ProjectID})
+	}
 	if err := state.Write(path, sf); err != nil {
 		t.Fatal(err)
 	}
-	released := false
+	released := map[string]bool{}
 	cloud.getFloatingIPFn = func(_ context.Context, id string) (*provision.FloatingIP, error) {
-		if id == "fip-extra" && !released {
-			return &provision.FloatingIP{ID: id, Name: "extra", State: "available"}, nil
+		if slices.Contains(ids, id) && !released[id] {
+			return &provision.FloatingIP{ID: id, Name: "extra-" + id, State: "available"}, nil
 		}
 		return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
 	}
 	var deny bool
-	attempts := 0
+	attempts := map[string]int{}
 	cloud.deleteFloatingIPFn = func(_ context.Context, id, _ string) error {
-		if id == "fip-extra" {
-			attempts++
+		if slices.Contains(ids, id) {
+			attempts[id]++
 			if deny {
 				return stderrors.New("release refused")
 			}
-			released = true
+			released[id] = true
 		}
 		return nil
 	}
@@ -328,20 +332,32 @@ func TestDestroy_ExtraAddressRefusalKeepsTargetUntilRetry(t *testing.T) {
 		if err := eng.Destroy(context.Background(), DestroyOptions{Force: true, Result: &result}); err != nil {
 			t.Fatal(err)
 		}
-		var answer map[string]any
+		var answer struct {
+			Status      string   `json:"status"`
+			Pending     *bool    `json:"cleanup_pending"`
+			VMID        string   `json:"vm_id"`
+			Unconfirmed []string `json:"lost_floating_ip_ids_unconfirmed"`
+		}
 		if err := json.Unmarshal(out.Bytes(), &answer); err != nil {
 			t.Fatal(err)
 		}
 		wantStatus := "destroyed"
+		var wantIDs []string
 		if pending {
 			wantStatus = "partial"
+			wantIDs = ids
 		}
-		if answer["status"] != wantStatus || answer["cleanup_pending"] != pending || answer["vm_id"] != rec.VMID {
+		if answer.Status != wantStatus || answer.Pending == nil || *answer.Pending != pending || answer.VMID != rec.VMID || !slices.Equal(answer.Unconfirmed, wantIDs) {
 			t.Fatalf("attempt %d: destroy --json = %v", i, answer)
 		}
 		sf, err = state.Read(path)
-		if err != nil || result.VMID != rec.VMID || result.CleanupPending != pending || (sf.ActiveDeployment() != nil) != pending || (len(sf.LostFloatingIPs) != 0) != pending || attempts != i+1 {
-			t.Fatalf("attempt %d: result=%+v state=%+v releases=%d err=%v", i, result, sf, attempts, err)
+		if err != nil || result.VMID != rec.VMID || result.CleanupPending != pending || (sf.ActiveDeployment() != nil) != pending || len(sf.LostFloatingIPs) != len(wantIDs) {
+			t.Fatalf("attempt %d: result=%+v state=%+v err=%v", i, result, sf, err)
+		}
+		for _, id := range ids {
+			if attempts[id] != i+1 {
+				t.Fatalf("attempt %d: %s releases=%d", i, id, attempts[id])
+			}
 		}
 	}
 }

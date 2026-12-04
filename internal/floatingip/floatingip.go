@@ -267,6 +267,17 @@ func Of(sf *state.File, projectID, vmName, vmID string) []state.LostFloatingIP {
 	return out
 }
 
+// UnconfirmedIDs lists the known address IDs on this VM's remaining receipts.
+func UnconfirmedIDs(sf *state.File, projectID, vmName, vmID string) []string {
+	var ids []string
+	for _, mark := range Of(sf, projectID, vmName, vmID) {
+		if mark.ID != "" && !slices.Contains(ids, mark.ID) {
+			ids = append(ids, mark.ID)
+		}
+	}
+	return ids
+}
+
 // Settle recovers one address whose description matches the local create
 // receipt. Without this evidence the mark stays for a person to reconcile.
 func Settle(ctx context.Context, cloud provision.CloudAPI, sf *state.File, projectID, vmName, vmID string,

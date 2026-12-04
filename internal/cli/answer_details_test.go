@@ -37,6 +37,26 @@ func TestEngineError_CarriesTheAnswersUntrustedFields(t *testing.T) {
 	}
 }
 
+func TestPartialVMDetailsPreserveUncodedError(t *testing.T) {
+	for _, tool := range []string{"deploy", "destroy"} {
+		t.Run(tool, func(t *testing.T) {
+			cause := stderrors.New("write failed")
+			text := `{"vm_id":"vm-1","region":"zone-2"}`
+			if tool == "destroy" {
+				text = `{"vm_id":"vm-1","cleanup_pending":true}`
+			}
+			err := withAnswerDetails(cause, text, tool)
+			var ce *clerrors.CLIError
+			if !stderrors.Is(err, cause) || clerrors.Reason(err) != clerrors.Reason(cause) || clerrors.ExitCode(err) != clerrors.ExitCode(cause) {
+				t.Fatalf("lost original failure: %v", err)
+			}
+			if !stderrors.As(err, &ce) || ce.Details["vm_id"] != "vm-1" {
+				t.Fatalf("missing VM in error details: %+v", ce)
+			}
+		})
+	}
+}
+
 // The marker "_untrusted" is for a client of the JSON: the table a person
 // reads has no line of it — a list stays one table, a resource has no
 // FIELD _untrusted — and the delete's question has no line of it either.
