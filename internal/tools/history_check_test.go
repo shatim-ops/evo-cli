@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -352,40 +353,103 @@ func TestHistoryRedisProjectMembership(t *testing.T) {
 	}
 }
 
-// An invalid membership page cannot establish the project for either card.
-// Both checks share one failed inventory read, so uncertainty costs no retry.
-func TestHistoryRedisCachesIncompleteMembership(t *testing.T) {
-	checkAt(t)
-	r := ownerRegistry(t, &ownerFake{}, false, ownProject)
-	eng, err := r.newEngine(nil)
-	if err != nil {
-		t.Fatal(err)
+func TestHistoryRedisMembershipAcrossCards(t *testing.T) {
+	const clusters = "/v1/clusters"
+	type read struct {
+		path, token string
+		status      int
+		body        string
 	}
-	line := history.Line{Format: history.Format, Time: "2026-11-17T10:00:00Z", Tool: "redis_create", Kind: resourceKind("redis_create"), ProjectID: ownProject, Key: eng.Maker(), Outcome: history.Created}
-	lines := []history.Line{line, line}
-	lines[0].ResourceID = resMine
-	lines[1].ResourceID = resOther
-	pages, cards := 0, 0
-	httpr := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
-		if req.Method != http.MethodGet {
-			t.Fatalf("unexpected method %s", req.Method)
-		}
-		switch req.URL.Path {
-		case "/v1/clusters/" + resMine, "/v1/clusters/" + resOther:
-			cards++
-			fmt.Fprintf(w, `{"id":%q,"status":"ERASED"}`, strings.TrimPrefix(req.URL.Path, "/v1/clusters/"))
-		case "/v1/clusters":
-			pages++
-			fmt.Fprintf(w, `{"clusters":[{"id":%q},{"id":%q},{"name":"unidentified"}]}`, resMine, resOther)
-		default:
-			t.Fatalf("unexpected %s", req.URL.Path)
-		}
-		return true
-	}}
-	httpretry.DefaultBase = httpr
-	out, result := r.checkLive(context.Background(), lines, []int{0, 1}, eng)
-	if cards != 2 || pages != 1 || result[0] != checkReadFailed || result[1] != checkReadFailed || out.WouldClose != 0 {
-		t.Fatalf("cards=%d membership=%d checks=%v results=%v", cards, pages, out, result)
+	card := func(id string) read {
+		return read{clusters + "/" + id, "", http.StatusOK, fmt.Sprintf(`{"id":%q,"status":"ERASED"}`, id)}
+	}
+	first, second := card(resMine), card(resOther)
+	members := fmt.Sprintf(`{"id":%q},{"id":%q}`, resMine, resOther)
+	partial := read{clusters, "", http.StatusOK, `{"clusters":[` + members + `],"next_page_token":"more"}`}
+	denied := read{clusters, "more", http.StatusForbidden, `{}`}
+	complete := read{clusters, "", http.StatusOK, `{"clusters":[` + members + `]}`}
+	invalid := read{clusters, "", http.StatusOK, `{"clusters":[` + members + `,{"name":"unidentified"}]}`}
+
+	// The second scan keeps offering another page, even on the last allowed GET.
+	budget := []read{first, partial, denied, second}
+	token := ""
+	for len(budget) < historyCheckMax {
+		next := fmt.Sprint(len(budget))
+		body := fmt.Sprintf(`{"clusters":[{"id":%q}],"next_page_token":%q}`, "cluster-"+next, next)
+		budget = append(budget, read{clusters, token, http.StatusOK, body})
+		token = next
+	}
+	for _, tc := range []struct {
+		name  string
+		reads []read
+		live  []string
+	}{
+		{"retry confirms second card", []read{first, partial, denied, second, complete}, []string{resMine}},
+		{"retry is denied", []read{first, partial, denied, second, partial, denied}, []string{resMine, resOther}},
+		{"retry exhausts budget", budget, []string{resMine, resOther}},
+		{"unidentified member in both lists", []read{first, invalid, second, invalid}, []string{resMine, resOther}},
+		{"complete list is reused", []read{first, complete, second}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkAt(t)
+			r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+			eng, err := r.newEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, id := range []string{resMine, resOther} {
+				line := history.Line{Time: fmt.Sprintf("2026-11-17T10:0%d:00Z", i), Tool: "redis_create", Kind: resourceKind("redis_create"),
+					ResourceID: id, ProjectID: ownProject, Key: eng.Maker(), Outcome: history.Created, IntentID: fmt.Sprintf("%016x", i+1)}
+				if err := journalLine(eng.StateDir, line); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var reads []string
+			httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+				reads = append(reads, req.Method+" "+req.URL.RequestURI())
+				if len(reads) > len(tc.reads) {
+					t.Fatalf("extra read: %s", reads[len(reads)-1])
+				}
+				want := tc.reads[len(reads)-1]
+				q := req.URL.Query()
+				if req.Method != http.MethodGet || req.URL.Path != want.path || q.Get("page_token") != want.token ||
+					(want.path == clusters && q.Get("project_id") != ownProject) {
+					t.Fatalf("read %d: %s; want GET %s, page token %q", len(reads), req.URL, want.path, want.token)
+				}
+				w.WriteHeader(want.status)
+				fmt.Fprint(w, want.body)
+				return true
+			}}
+			raw, failed := r.handlers["history"](context.Background(), map[string]any{"check": true})
+			if failed {
+				t.Fatal(raw)
+			}
+			var out struct {
+				Checked    historyChecked
+				Live       []historyLine
+				WouldClose []historyLine `json:"would_close"`
+			}
+			if err := json.Unmarshal([]byte(raw), &out); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("reads (%d): %v\nchecked=%+v live=%+v", len(reads), reads, out.Checked, out.Live)
+			failures := map[string]int{}
+			if len(tc.live) > 0 {
+				failures[checkReadFailed] = len(tc.live)
+			}
+			if len(reads) != len(tc.reads) || out.Checked.Read != 2 || out.Checked.Gone != 2-len(tc.live) ||
+				!maps.Equal(out.Checked.NotChecked, failures) || out.Checked.WouldClose != 0 || len(out.WouldClose) != 0 {
+				t.Fatalf("got %d reads, checked=%+v, would_close=%v; want %d reads and failures %v", len(reads), out.Checked, out.WouldClose, len(tc.reads), failures)
+			}
+			if len(out.Live) != len(tc.live) {
+				t.Fatalf("live=%+v, want %v", out.Live, tc.live)
+			}
+			for i, id := range tc.live {
+				if line := out.Live[i]; line.ResourceID != id || line.CheckResult != checkReadFailed {
+					t.Errorf("live[%d]=%+v, want %s with read_failed", i, line, id)
+				}
+			}
+		})
 	}
 }
 

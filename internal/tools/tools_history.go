@@ -438,13 +438,12 @@ func historyIDReadable(l history.Line) bool {
 	return false
 }
 
-// Redis often omits project_id from GET by ID. Resolve it only through the
-// complete list of the selected project, once per check, using the same key.
+// Redis often omits project_id from GET by ID. Cache only the complete list
+// of the selected project so a later card can retry within the remaining budget.
 type redisHistoryRead struct {
-	client        *dbaas.Client
-	members       map[string]bool
-	membershipErr error
-	pages         int // project-list GETs consume budget but are not reads by ID
+	client  *dbaas.Client
+	members map[string]bool
+	pages   int // project-list GETs consume budget but are not reads by ID
 }
 
 func (r *redisHistoryRead) card(ctx context.Context, eng *engine.Engine, l history.Line, remaining int) (map[string]any, bool, error) {
@@ -464,21 +463,17 @@ func (r *redisHistoryRead) card(ctx context.Context, eng *engine.Engine, l histo
 	if stringArg(m, "id") != l.ResourceID || cardProject != "" || project == "" || (l.ProjectID != "" && l.ProjectID != project) {
 		return m, false, nil
 	}
-	if r.members == nil && r.membershipErr == nil {
+	if r.members == nil {
 		items, pages, err := r.client.ListClustersWithin(ctx, nil, remaining)
 		r.pages += pages
 		ids, err := clusterIDs(items, err)
 		if err != nil {
-			r.membershipErr = err
-		} else {
-			r.members = make(map[string]bool, len(ids))
-			for _, id := range ids {
-				r.members[id] = true
-			}
+			return nil, false, err
 		}
-	}
-	if r.membershipErr != nil {
-		return nil, false, r.membershipErr
+		r.members = make(map[string]bool, len(ids))
+		for _, id := range ids {
+			r.members[id] = true
+		}
 	}
 	if r.members[l.ResourceID] {
 		m["project_id"] = project
