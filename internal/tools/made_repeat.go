@@ -85,9 +85,8 @@ func madeKey(tool string, canon []byte, name, target string) string {
 // (the answer names its id) and whose operation goes on in the read of
 // another tool, its next step — or, with no step named, in the declared
 // list of the resource while the answer says creating or waiting: what a
-// repeat of the call reads instead of creating again. A refusal, an answer
-// that names no id, and a step of the same tool (held: sameToolNext) are
-// not.
+// repeat of the call reads instead of creating again. A PostgreSQL backup
+// can have a receipt for its operation before its backup ID is known.
 func madeGoesOn(tool, answer string) (id, next string, nextArgs map[string]any, ok bool) {
 	if _, isCreate := createdOf(tool); !isCreate || answerReason(answer) != "" {
 		return "", "", nil, false
@@ -99,6 +98,10 @@ func madeGoesOn(tool, answer string) (id, next string, nextArgs map[string]any, 
 	next, _ = m["next_tool"].(string)
 	nextArgs, _ = m["next_args"].(map[string]any)
 	id = createdID(tool, m)
+	if tool == "pg_backup_create" && id == "" && next == "pg_operation" {
+		op := stringArg(m, "operation_id")
+		return "", next, nextArgs, op != "" && op == stringArg(nextArgs, "operation_id")
+	}
 	if id == "" || next == tool {
 		return "", "", nil, false
 	}
@@ -350,9 +353,17 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 		forget()
 		return "", false, false
 	}
+	ref, refField := mc.ID, "id"
+	if name == "pg_backup_create" && mc.Next == "pg_operation" {
+		op := stringArg(mc.NextArgs, "operation_id")
+		// Older records may have saved the cluster ID as the backup ID.
+		if op != "" && !pgBackupID(mc.ID, stringArg(args, "cluster_id"), op) {
+			ref, refField = op, "operation_id"
+		}
+	}
 	said := i18n.Tf("An earlier %s of %s was taken by the platform as %s and its outcome is not known yet: no second create was sent; this is its progress.",
 		"Предыдущий вызов %s для %s принят платформой как %s, его исход ещё неизвестен: второе создание не отправлено; ниже — его ход.",
-		name, quoteCloud(resource), quoteCloud(mc.ID))
+		name, quoteCloud(resource), quoteCloud(ref))
 	out := map[string]any{"message": said}
 	// The step runs only as a read: the call that repeats has not
 	// consented to anything, whatever the file holds. A step that changes
@@ -398,7 +409,7 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 				// the list does not show it yet — or it is gone.
 				said = i18n.Tf("An earlier %s of %s was taken by the platform as %s, and its operation is done; the list does not show it yet: no second create was sent. The list may lag for up to %d minutes: read it again; if it is still not there after that, it may have been deleted — whether to create it anew is the person's decision.",
 					"Предыдущий вызов %s для %s принят платформой как %s, и его операция завершена; список его пока не показывает: второе создание не отправлено. Список может отставать до %d минут: прочитайте его снова; если его там и после этого нет, он, возможно, удалён — создавать ли заново, решает человек.",
-					name, quoteCloud(resource), quoteCloud(mc.ID), int(madeListGrace/time.Minute))
+					name, quoteCloud(resource), quoteCloud(ref), int(madeListGrace/time.Minute))
 			}
 			if was, _ := m["message"].(string); was != "" {
 				said += " " + was
@@ -412,7 +423,7 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 	if out["status"] == nil {
 		out["status"] = "waiting"
 	}
-	out["repeat_of"] = map[string]any{"tool": name, "id": mc.ID, "started_at": mc.StartedAt.UTC().Format(time.RFC3339)}
+	out["repeat_of"] = map[string]any{"tool": name, refField: ref, "started_at": mc.StartedAt.UTC().Format(time.RFC3339)}
 	nextStep(out, mc.Next, step)
 	return toJSON(out), isErr, true
 }
