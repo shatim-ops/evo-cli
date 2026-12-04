@@ -554,13 +554,9 @@ func scan(dir string, admit func(string) bool, match func(Intent) bool) (out []I
 // key was not known: no repeat settles it. Each record removed gets the
 // line out: what the call that settled it says of the cut one — the
 // caller's to tell (found with the id it made, removed, unknown).
-func Settle(dir string, done Intent, out history.Outcome) (kept []Intent) {
-	return SettleFor(dir, done, out, nil)
-}
-
-// SettleFor restricts cleanup to the project of the admitted call. In
-// this mode settlement also requires a known matching key.
-func SettleFor(dir string, done Intent, out history.Outcome, sameProject func(string) bool) (kept []Intent) {
+// When sameProject is set, cleanup requires an admitted project and a known
+// matching key. A nil predicate preserves unrestricted settlement.
+func Settle(dir string, done Intent, out history.Outcome, sameProject func(string) bool) (kept []Intent) {
 	if out.CleanupPending || (done.Name == "" && done.Target == "") {
 		return nil
 	}

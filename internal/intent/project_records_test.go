@@ -45,7 +45,7 @@ func TestProjectRecords_SelectBeforeSortAndCleanup(t *testing.T) {
 	for step, apply := range []func(){
 		func() { _ = PendingFor(dir, admit) },
 		func() {
-			SettleFor(dir, Intent{Tool: "disk_create", Name: "data", ProjectID: "a", Key: allowed.Key, StartedAt: time.Now()}, history.Outcome{Result: history.Found}, admit)
+			Settle(dir, Intent{Tool: "disk_create", Name: "data", ProjectID: "a", Key: allowed.Key, StartedAt: time.Now()}, history.Outcome{Result: history.Found}, admit)
 		},
 	} {
 		apply()

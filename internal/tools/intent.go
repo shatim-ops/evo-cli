@@ -168,7 +168,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			}
 			intent.Hold(rec, out)
 			rec.Held = true
-			intent.SettleFor(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
+			intent.Settle(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
 			return
 		}
 		// A create the platform took whose operation goes on: the same
@@ -177,7 +177,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		r.rememberMade(rec, answer)
 		forgetMadeOf(root, name, args, answer, r.sameRecordProject(rec.ProjectID))
 		intent.Close(rec, out)
-		intent.SettleFor(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
+		intent.Settle(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
 	}, nil
 }
 
