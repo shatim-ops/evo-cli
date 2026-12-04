@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -61,7 +62,11 @@ var foreignRE = regexp.MustCompile(`json: cannot unmarshal .*|unexpected end of 
 // (snake_case, CamelCase, UPPER, with digits or dots) breaks the run, and so
 // does punctuation: "tcp, udp, icmp" is a list of values, not a phrase.
 func englishPhrase(s string) string {
-	s = apiProductName.ReplaceAllString(apiErrorPrefix(s), " · ")
+	return englishPhraseInCLIText(apiErrorPrefix(s))
+}
+
+func englishPhraseInCLIText(s string) string {
+	s = apiProductName.ReplaceAllString(s, " · ")
 	s = commandOrURL().ReplaceAllString(foreignRE.ReplaceAllString(s, " · "), " · ")
 	var run []string
 	for _, tok := range strings.Fields(s) {
@@ -125,33 +130,124 @@ var requestIDSuffix = regexp.MustCompile(requestIDNamed.String() + "$")
 var transportStatus = regexp.MustCompile(`^API (?:returned status \d{3}(?: after \d+ retries)?|вернул статус \d{3}(?: после \d+ повторов)?)$`)
 
 func apiErrorPrefix(msg string) string {
+	prefix, _ := splitAPIErrorPrefix(msg, msg)
+	return prefix
+}
+
+// Return the length of one complete, possibly nested guillemet quote.
+func guillemetQuoteLen(msg string) int {
+	if !strings.HasPrefix(msg, "«") {
+		return 0
+	}
+	depth := 0
+	for i, r := range msg {
+		switch r {
+		case '«':
+			depth++
+		case '»':
+			depth--
+			if depth == 0 {
+				return i + len("»")
+			}
+		}
+	}
+	return 0
+}
+
+func isCloudQuote(s string) bool {
+	return s != "" && guillemetQuoteLen(s) == len(s)
+}
+
+var argumentQuoteStart = regexp.MustCompile(`«|"(?:[^"\\]|\\.)*"`)
+
+func nextArgumentQuote(s string) (int, int) {
+	for offset := 0; offset < len(s); {
+		match := argumentQuoteStart.FindStringIndex(s[offset:])
+		if match == nil {
+			break
+		}
+		start, end := offset+match[0], offset+match[1]
+		if s[start] == '"' {
+			return start, end
+		}
+		if n := guillemetQuoteLen(s[start:]); n > 0 {
+			return start, start + n
+		}
+		offset = end
+	}
+	return -1, -1
+}
+
+// Colons inside quoted prose or data do not introduce a service response.
+func cutErrorSegment(s string) (string, string, bool) {
+	for offset := 0; ; {
+		before, rest, more := strings.Cut(s[offset:], ": ")
+		if !more {
+			return s, "", false
+		}
+		start, end := nextArgumentQuote(s[offset:])
+		if start < 0 || start > len(before) {
+			return s[:offset+len(before)], rest, true
+		}
+		offset += end
+	}
+}
+
+// visible has the same byte offsets as msg, with echoed arguments blanked.
+// Only visible text can introduce a status marker. Check the original
+// response for JSON and service quotes since blanking could alter their syntax.
+func splitAPIErrorPrefix(msg, visible string) (string, bool) {
 	// withRequestID appends this metadata to the final response body.
-	msg = requestIDSuffix.ReplaceAllString(msg, "")
+	trimmed := requestIDSuffix.ReplaceAllString(msg, "")
+	hasCloud := trimmed != msg
+	msg = trimmed
+	visible = visible[:len(trimmed)]
 	var own []string
 	for {
-		seg, rest, more := strings.Cut(msg, ": ")
+		seg, rest, more := cutErrorSegment(visible)
 		seg = strings.TrimSpace(seg)
 		// Some clients return an unwrapped SDK or Go error. Recognize
 		// its complete text, without relying on the first letter.
-		quotedBody := strings.HasPrefix(msg, "«") && strings.HasSuffix(msg, "»") && len(own) == 0
+		quotedBody := len(own) == 0 && isCloudQuote(msg)
 		rawJSON := (strings.HasPrefix(msg, "{") || strings.HasPrefix(msg, "[")) && json.Valid([]byte(msg))
 		libraryError := msg == io.EOF.Error() || msg == context.DeadlineExceeded.Error() || msg == context.Canceled.Error() || msg == "Object name cannot be empty" ||
 			(msg != "" && foreignRE.FindString(msg) == msg)
 		if cloudSegment.MatchString(seg) || rawJSON || quotedBody || libraryError {
+			hasCloud = true
 			break
 		}
 		// A nested CLIError code or a service name may precede more
 		// text written by evo. Skip the label but keep checking its tail.
-		if !clerrors.IsCode(seg) && !serviceLabel.MatchString(seg) {
+		if serviceLabel.MatchString(seg) {
+			hasCloud = true
+		} else if !clerrors.IsCode(seg) {
 			own = append(own, seg)
 		}
-		quotedReply := (strings.HasSuffix(seg, "Ответ облака") || seg == "Сервис ответил" || strings.HasSuffix(seg, "Cloud response")) && strings.HasPrefix(rest, "«") && strings.HasSuffix(rest, "»")
-		if !more || quotedReply || transportStatus.MatchString(seg) {
+		originalRest := msg[len(visible)-len(rest):]
+		quotedReply := (strings.HasSuffix(seg, "Ответ облака") || seg == "Сервис ответил" || strings.HasSuffix(seg, "Cloud response")) && isCloudQuote(originalRest)
+		if quotedReply || transportStatus.MatchString(seg) {
+			hasCloud = true
 			break
 		}
-		msg = rest
+		if !more {
+			break
+		}
+		msg, visible = originalRest, rest
 	}
-	return strings.Join(own, ": ")
+	return strings.Join(own, ": "), hasCloud
+}
+
+// isAllowedProductSegment reports whether seg consists solely of registered
+// product names (e.g. "Container Apps", "Managed Kubernetes") and punctuation,
+// with no untranslated English prose of its own.
+func isAllowedProductSegment(seg string) bool {
+	stripped := apiProductName.ReplaceAllString(seg, "")
+	for _, r := range stripped {
+		if !unicode.IsPunct(r) && !unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return stripped != seg
 }
 
 // apiLanguageIssue checks the words surrounding a service response. Dropping
@@ -159,7 +255,10 @@ func apiErrorPrefix(msg string) string {
 // into a successful check.
 func apiLanguageIssue(lang, prefix string) string {
 	if lang == i18n.RU {
-		if prefix == "" {
+		if !hasCyrillic(prefix) {
+			if seg := latinSegment(prefix); seg != "" {
+				return seg
+			}
 			return "missing Russian context"
 		}
 		return latinSegment(prefix)
@@ -173,17 +272,26 @@ func apiLanguageIssue(lang, prefix string) string {
 // latinSegment finds a wholly untranslated segment («create zone») or an
 // English phrase left inside the Russian text that introduces a service quote.
 func latinSegment(prefix string) string {
-	if prefix == "" {
+	if strings.TrimSpace(prefix) == "" {
 		return ""
 	}
-	for _, seg := range strings.Split(prefix, ": ") {
+	frameHasCyrillic := hasCyrillic(prefix)
+	for rest := prefix; rest != ""; {
+		var seg string
+		seg, rest, _ = cutErrorSegment(rest)
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
 		if !hasCyrillic(seg) {
+			if frameHasCyrillic && isAllowedProductSegment(seg) {
+				continue
+			}
 			return seg
 		}
-		if phrase := englishPhrase(seg); phrase != "" {
+		if phrase := englishPhraseInCLIText(seg); phrase != "" {
 			return phrase
 		}
-
 	}
 	return ""
 }
@@ -248,8 +356,15 @@ func TestQA11_APIErrorFrame(t *testing.T) {
 		{"product-name-and-english", i18n.RU, "Каталог Managed Kubernetes Request failed: " + bare, "Request failed"},
 		{"http-body", i18n.RU, "Не удалось выполнить запрос: HTTP 500: Request failed", ""},
 		{"service-quote", i18n.RU, "Сервис ответил: «Request failed»", ""},
+		{"nested-service-quote", i18n.RU, "Сервис ответил: «Request failed: «user data»: fixture»", ""},
+		{"service-declined-quote", i18n.RU, "Сервис отклонил запрос. Ответ облака: «Request failed»", ""},
 		{"bare-quote", i18n.RU, "«Request failed»", "missing Russian context"},
 		{"quoted-ru", i18n.RU, "Cloud.ru отклонил запрос (test API 500). Ответ облака: «Cannot load example»", ""},
+		{"quoted-ca499-ru", i18n.RU, "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: «Instance type by resources not found»", ""},
+		{"english-frame-quoted-ru", i18n.RU, "Request failed. Ответ облака: «Cannot load example»", "Request failed"},
+		{"mixed-frame-quoted-ru", i18n.RU, "Ошибка Request failed: Ответ облака: «fixture»", "Request failed"},
+		{"punctuation-only-segment", i18n.RU, "Ошибка: ???: HTTP 500: fixture", "???"},
+		{"product-and-symbol", i18n.RU, "Ошибка: Redis ☀: HTTP 500: fixture", "Redis ☀"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Read the same error field a caller receives from an API_ERROR.
@@ -263,6 +378,65 @@ func TestQA11_APIErrorFrame(t *testing.T) {
 			}
 			t.Logf("%s/%s %q: finding=%q", tc.lang, response.Reason, response.Error, got)
 		})
+	}
+	// Non-API_ERROR refusals that carry any recognized cloud response (or an
+	// untranslated prefix without Russian words) must also require a Russian
+	// frame in RU, regardless of reason (D6).
+	for _, tc := range []struct{ name, reason, lang, msg, want string }{
+		{"not-found-bare-ca499-ru", clerrors.CodeNotFound, i18n.RU, "container-apps API 499: Instance type by resources not found", "missing Russian context"},
+		{"not-found-bare-quote-ru", clerrors.CodeNotFound, i18n.RU, "«Instance type by resources not found»", "missing Russian context"},
+		{"not-found-framed-ca499-ru", clerrors.CodeNotFound, i18n.RU, "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: «Instance type by resources not found»", ""},
+		{"not-found-bare-ca499-en", clerrors.CodeNotFound, i18n.EN, "container-apps API 499: Instance type by resources not found", ""},
+		{"not-found-short-en-prefix-ru", clerrors.CodeNotFound, i18n.RU, "Failed: HTTP 500: Request failed", "Failed"},
+		{"usage-short-en-prefix-ru", clerrors.CodeUsage, i18n.RU, "Failed: HTTP 500: Request failed", "Failed"},
+		{"compose-invalid-short-en-prefix-ru", clerrors.CodeComposeInvalid, i18n.RU, "Failed: HTTP 500: Request failed", "Failed"},
+		{"not-found-product-prefix-ru", clerrors.CodeNotFound, i18n.RU, "Container Apps: HTTP 500: Request failed", "Container Apps"},
+		{"usage-product-prefix-ru", clerrors.CodeUsage, i18n.RU, "Container Apps: HTTP 500: Request failed", "Container Apps"},
+		{"compose-invalid-product-prefix-ru", clerrors.CodeComposeInvalid, i18n.RU, "Container Apps: HTTP 500: Request failed", "Container Apps"},
+		{"not-found-product-and-en-ru", clerrors.CodeNotFound, i18n.RU, "Container Apps: Failed to open app: HTTP 500: Request failed", "Container Apps"},
+		{"not-found-product-with-ru-frame", clerrors.CodeNotFound, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", ""},
+		{"not-found-quoted-prefix", clerrors.CodeNotFound, i18n.RU, "Ошибка: «Request failed при чтении»: HTTP 500: provider response", "Request failed"},
+		{"not-found-separate-quotes", clerrors.CodeNotFound, i18n.RU, "Сервис ответил: «Request failed при чтении»: HTTP 500: «provider response»", "Request failed"},
+		{"not-found-quoted-http", clerrors.CodeNotFound, i18n.RU, "Ошибка: «при чтении: HTTP 500: Request failed»: HTTP 500: provider response", "Request failed"},
+		{"not-found-quoted-http-russian", clerrors.CodeNotFound, i18n.RU, "Ошибка: «при чтении: HTTP 500: нет ответа»: HTTP 500: provider response", ""},
+		{"not-found-http-body", clerrors.CodeNotFound, i18n.RU, "Ошибка: HTTP 500: Request failed", ""},
+		{"usage-product-with-ru-frame", clerrors.CodeUsage, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", ""},
+		{"compose-invalid-product-with-ru-frame", clerrors.CodeComposeInvalid, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", ""},
+		{"api-error-product-with-ru-frame", clerrors.CodeAPIError, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", ""},
+		{"not-found-product-only-ru", clerrors.CodeNotFound, i18n.RU, "Container Apps", "missing Russian context"},
+		{"not-found-ru-product-prefix-ru", clerrors.CodeNotFound, i18n.RU, "Каталог Container Apps: HTTP 500: Request failed", ""},
+		{"not-found-empty-seg-after-ru", clerrors.CodeNotFound, i18n.RU, "Ошибка: : Request failed: HTTP 500: provider response", "Request failed"},
+		{"not-found-leading-empty-seg", clerrors.CodeNotFound, i18n.RU, ": Request failed: HTTP 500: provider response", "Request failed"},
+		{"not-found-only-empty-segs", clerrors.CodeNotFound, i18n.RU, ": : HTTP 500: provider response", "missing Russian context"},
+		{"not-found-bare-reason-code", clerrors.CodeNotFound, i18n.RU, clerrors.CodeNotFound, "missing Russian context"},
+		{"usage-bare-reason-code", clerrors.CodeUsage, i18n.RU, clerrors.CodeUsage, "missing Russian context"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := answerLanguageIssue(tc.lang, tc.reason, "error", tc.msg, nil); got != tc.want {
+				t.Errorf("D6 %s/%s %q: got %q, want %q", tc.lang, tc.reason, tc.msg, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestQA11_EchoedResourceName(t *testing.T) {
+	const response = ": HTTP 500: Request failed"
+	for _, tc := range []struct{ prefix, name, want string }{
+		{"Container Apps: «Москва»", "Москва", "Container Apps"},
+		{"Container Apps: Москва", "Москва", "Container Apps"},
+		{"Container Apps: Не удалось открыть приложение", "Москва", ""},
+		{"Ошибка: «Request failed при чтении»", "Request failed при чтении", ""},
+		{"Ошибка: «Request failed при чтении»", "Другой ресурс", "Request failed"},
+		{"Ошибка: «Blue: HTTP 500: app»: Request failed", "Blue: HTTP 500: app", "Request failed"},
+		{"Ошибка: «Request failed при чтении»", "Request failed", "Request failed"},
+	} {
+		args := map[string]any{"name": tc.name}
+		if got := answerLanguageIssue(i18n.RU, clerrors.CodeAPIError, "error", tc.prefix+response, args); got != tc.want {
+			t.Errorf("prefix %q, name %q: got %q, want %q", tc.prefix, tc.name, got, tc.want)
+		}
+	}
+	if issue := answerLanguageIssue(i18n.EN, clerrors.CodeAPIError, "error", `Cloud response: {"name":"Москва","error":"Нет ответа"}`, map[string]any{"name": "Москва"}); issue != "" {
+		t.Errorf("echoed name in JSON response: %s", issue)
 	}
 }
 
@@ -547,30 +721,29 @@ func answerLanguageFields(m map[string]any) map[string]string {
 }
 
 func answerLanguageIssue(lang, reason, field, text string, args map[string]any) string {
-	if field == "error" {
-		text = apiErrorPrefix(text)
-	}
+	orig := text
 	// A quoted argument or an array of user-supplied names retains its
 	// language. Never strip individual letters or spaces out of evo's words.
 	for _, a := range args {
 		if v, ok := a.(string); ok && strings.TrimSpace(v) != "" {
-			text = strings.ReplaceAll(text, fmt.Sprintf("%q", v), " · ")
-			if strings.TrimSpace(v) == v && strings.Contains(v, " ") {
-				text = strings.ReplaceAll(text, v, " · ")
-			}
 			if strings.ContainsAny(v, " ,") {
-				text = strings.ReplaceAll(text, "["+strings.ReplaceAll(v, ",", " ")+"]", " · ")
+				text = blankEcho(text, "["+strings.ReplaceAll(v, ",", " ")+"]")
 			}
+			text = stripEchoedArgument(text, v)
 		}
 		if values := stringList(a); len(values) != 0 {
-			text = strings.ReplaceAll(text, "["+strings.Join(values, " ")+"]", " · ")
+			text = blankEcho(text, "["+strings.Join(values, " ")+"]")
 			for _, v := range values {
-				text = strings.ReplaceAll(text, fmt.Sprintf("%q", v), " · ")
+				text = stripEchoedArgument(text, v)
 			}
 		}
 	}
-	if reason == clerrors.CodeAPIError && field == "error" {
-		return apiLanguageIssue(lang, text)
+	if field == "error" {
+		prefix, hasCloud := splitAPIErrorPrefix(orig, text)
+		if reason == clerrors.CodeAPIError || hasCloud {
+			return apiLanguageIssue(lang, prefix)
+		}
+		text = prefix
 	}
 	if lang == i18n.EN {
 		if hasCyrillic(text) {
@@ -578,7 +751,47 @@ func answerLanguageIssue(lang, reason, field, text string, args map[string]any) 
 		}
 		return ""
 	}
+	if field == "error" {
+		if strings.TrimSpace(orig) != "" && !hasCyrillic(text) {
+			return "missing Russian context"
+		}
+		return englishPhraseInCLIText(text)
+	}
 	return englishPhrase(text)
+}
+
+func blankEcho(text, echo string) string {
+	return strings.ReplaceAll(text, echo, strings.Repeat(" ", len(echo)))
+}
+
+func stripEchoedArgument(text, value string) string {
+	text = blankEcho(text, fmt.Sprintf("%q", value))
+	text = blankEcho(text, "«"+value+"»")
+	if strings.TrimSpace(value) != value || (!strings.Contains(value, " ") && !hasCyrillic(value)) {
+		return text
+	}
+	// Match a bare name only at word boundaries, so an argument that is a
+	// substring of a Russian word cannot erase the CLI's own context.
+	word := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' }
+	for offset := 0; offset < len(text); {
+		n := strings.Index(text[offset:], value)
+		if n < 0 {
+			break
+		}
+		if start, end := nextArgumentQuote(text[offset:]); start >= 0 && start <= n {
+			offset += end
+			continue
+		}
+		start := offset + n
+		end := start + len(value)
+		before, _ := utf8.DecodeLastRuneInString(text[:start])
+		after, _ := utf8.DecodeRuneInString(text[end:])
+		if !word(before) && !word(after) {
+			text = text[:start] + strings.Repeat(" ", len(value)) + text[end:]
+		}
+		offset = end
+	}
+	return text
 }
 
 // walkLang calls every tool with every set of langArgSets and returns the
