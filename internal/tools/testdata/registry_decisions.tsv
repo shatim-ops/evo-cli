@@ -152,7 +152,7 @@ stack_plan	-	none	none	-	-	-
 stack_status	-	none	none	-	job_id=job_id	-
 status	-	none	none	-	-	-
 subnet_create	-	always	before-handler	name	vpc_id=vpc_id	-
-subnet_delete	-	always	before-handler	-	subnet_id=subnet_id	subnet_id
+subnet_delete	-	always	before-handler	name	subnet_id=subnet_id	subnet_id
 tg_create	tg_list:made	always	before-handler	name	vm_id=vm_id	resolver
 tg_delete	-	always	before-handler	-	id=id	id
 tg_get	-	none	none	-	id=id	-

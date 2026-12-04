@@ -55,6 +55,7 @@ var optionalLeftOut = map[string]string{
 	"provision vm_id":                               "the VM the step of a cut call goes on with (D102), not a value the write takes: a VM of another name is refused",
 	"provision image":                               "an alternative of image_id",
 	"destroy name":                                  "an alternative of vm_id",
+	"subnet_delete name":                            "an alternative of subnet_id for the preview; confirmation uses the UUID",
 	"vm_start name":                                 "an alternative of vm_id",
 	"vm_stop name":                                  "an alternative of vm_id",
 	"vm_reboot name":                                "an alternative of vm_id",

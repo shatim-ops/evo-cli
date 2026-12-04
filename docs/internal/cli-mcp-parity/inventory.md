@@ -382,7 +382,7 @@
 | `evo vpc sg-rule-create` | `sg_rule_create` | security_group | — | — | confirmed | — |
 | `evo vpc sg-rule-delete` | `sg_rule_delete` | security_group | — | — | confirmed | — |
 | `evo vpc subnet-create` | `subnet_create` | name | — | — | confirmed | — |
-| `evo vpc subnet-delete` | `subnet_delete` | subnet_id | — | — | confirmed | — |
+| `evo vpc subnet-delete` | `subnet_delete` | subnet_id\|name | — | — | confirmed | — |
 | `evo vpc subnets` | `list_subnets` | — | — | — | — | — |
 
 Команды без своего `CLISpec`: алиасы (`engineCommands`) и команды без инструмента — закрытый список `localCommands` (internal/cli/local_commands.go; в docs/commands.md — пометка «Локальная команда»). Группы деревьев (`evo vm`, `evo dns`, …) сюда не входят.

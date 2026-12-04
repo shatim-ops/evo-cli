@@ -143,6 +143,14 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		return next
 	}
 	return func(ctx context.Context, args map[string]any) (string, bool) {
+		if t.Name == "subnet_delete" && stringArg(args, "name") != "" {
+			confirmed, _ := args["confirmed"].(bool)
+			var err error
+			args, err = r.subnetDeleteArgs(ctx, args, confirmed)
+			if err != nil {
+				return errResult(err), true
+			}
+		}
 		// A step of a stack is a call one level deeper (journaled): the
 		// intent of the call the person consented to covers it, and the
 		// job of the stack records its steps.

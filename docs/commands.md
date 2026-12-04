@@ -11370,7 +11370,7 @@ evo vpc subnet-create <name> [flags]
 ```text
 Удалить подсеть.
 
-Удалить подсеть по id (список: 'evo vpc subnets'). Подсеть, в которой ещё есть ВМ, балансировщики или кластеры, отказывает до вопроса.
+Удалить подсеть по UUID или имени. При совпадении имён, а также для шестнадцатеричного или похожего на UUID имени укажите UUID из 'evo vpc subnets'. Используемую подсеть удалить нельзя.
 
 Вызывает инструмент subnet_delete (подробнее: 'evo tools describe subnet_delete').
 
@@ -11378,7 +11378,7 @@ evo vpc subnet-create <name> [flags]
 ```
 
 ```
-evo vpc subnet-delete <subnet-id> [flags]
+evo vpc subnet-delete <subnet-id|name> [flags]
 ```
 
 ### Options
@@ -11413,7 +11413,7 @@ evo vpc subnet-delete <subnet-id> [flags]
 ```text
 Подсети: UUID, имя, зона доступности.
 
-Подсети проекта: UUID, имя, зона доступности. UUID или имя подсети передаётся в --subnet-id, например 'evo vm create --subnet-id <UUID или имя>'. Только чтение.
+Для каждой подсети указаны UUID, имя и зона доступности. CIDR и DNS-серверы показаны, если их вернуло облако. UUID или имя подсети передаётся в --subnet-id, например 'evo vm create --subnet-id <UUID или имя>'. Только чтение.
 
 Вызывает инструмент list_subnets (подробнее: 'evo tools describe list_subnets').
 
