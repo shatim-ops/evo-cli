@@ -5,11 +5,16 @@
 package cli
 
 import (
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -82,6 +87,70 @@ func TestQA11_ToolErrorsInCLILanguage(t *testing.T) {
 			}
 			if n := fc.iamCalls.Load(); n != 0 {
 				t.Errorf("IAM asked %d times", n)
+			}
+		})
+	}
+}
+
+type ca499RT struct{}
+
+func (ca499RT) RoundTrip(r *http.Request) (*http.Response, error) {
+	hdr := http.Header{"Content-Type": {"application/json"}, "Retry-After": {"0"}}
+	code, body := http.StatusOK, `{"items":[],"total":0}`
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/iam/token"):
+		body = `{"access_token":"tok","expires_in":3600}`
+	case r.Method == http.MethodPost:
+		code = 499
+		body = `{"message":"Instance type by resources not found"}`
+	}
+	return &http.Response{StatusCode: code, Header: hdr, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+}
+
+func TestQA11_ComposeAndCloud499InCLILanguage(t *testing.T) {
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		t.Run(lang, func(t *testing.T) {
+			old := i18n.Lang()
+			i18n.SetLang(lang)
+			t.Cleanup(func() { i18n.SetLang(old) })
+
+			setupCLI(t)
+			t.Setenv("CLOUDRU_KEY_ID", "test-key")
+			t.Setenv("CLOUDRU_SECRET", "test-secret")
+			t.Setenv("CLOUDRU_PROJECT_ID", qaLangUUID)
+
+			oldRT := httpretry.DefaultBase
+			httpretry.DefaultBase = ca499RT{}
+			t.Cleanup(func() { httpretry.DefaultBase = oldRT })
+
+			composePath := filepath.Join(t.TempDir(), "compose.yaml")
+			if err := os.WriteFile(composePath, []byte("services: ["), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, jsonOut, jsonErr := runCLI(t, "", "--json", "deploy", "-f", composePath)
+			je := lastJSONError(t, jsonErr)
+			if hasCyrillicText(jsonOut) || hasCyrillicText(je.Message) || hasCyrillicText(je.Hint) {
+				t.Errorf("--json must stay English in %s: %+v", lang, je)
+			}
+			code, pe := personError(t, "deploy", "-f", composePath)
+			if pe.Reason != clerrors.CodeComposeInvalid || code != clerrors.ExitCode(clerrors.New(clerrors.CodeComposeInvalid, "", "")) {
+				t.Errorf("deploy broken compose: exit %d, %+v", code, pe)
+			}
+			if (lang == i18n.RU) != hasCyrillicText(pe.Message) || (pe.Hint != "" && (lang == i18n.RU) != hasCyrillicText(pe.Hint)) {
+				t.Errorf("deploy broken compose (%s): wrong language %+v", lang, pe)
+			}
+
+			_, _, jsonErr499 := runCLI(t, "", "--json", "ca", "deploy", "web", "--image", "example.invalid/app", "--yes")
+			je499 := lastJSONError(t, jsonErr499)
+			if hasCyrillicText(je499.Message) || hasCyrillicText(je499.Hint) || !strings.Contains(je499.Message, "Instance type by resources not found") {
+				t.Errorf("ca deploy 499 --json (%s): %+v", lang, je499)
+			}
+			_, pe499 := personError(t, "ca", "deploy", "web", "--image", "example.invalid/app", "--yes")
+			if !strings.Contains(pe499.Message, "499") || !strings.Contains(pe499.Message, "Instance type by resources not found") {
+				t.Errorf("ca deploy 499 (%s) lost status or verbatim cloud quote: %+v", lang, pe499)
+			}
+			if (lang == i18n.RU) != hasCyrillicText(pe499.Message) {
+				t.Errorf("ca deploy 499 (%s): missing Russian frame or unexpected Cyrillic: %+v", lang, pe499)
 			}
 		})
 	}

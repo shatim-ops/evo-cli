@@ -70,11 +70,11 @@ func englishPhraseInCLIText(s string) string {
 	s = commandOrURL().ReplaceAllString(foreignRE.ReplaceAllString(s, " · "), " · ")
 	var run []string
 	for _, tok := range strings.Fields(s) {
-		core := strings.TrimLeft(tok, "([{«\"'`")
+		core := strings.TrimLeft(tok, "<([{«\"'`")
 		if core != tok {
 			run = nil
 		}
-		trimmed := strings.TrimRight(core, ",.;:!?)]}…»\"'`")
+		trimmed := strings.TrimRight(core, ">,.;:!?)]}…»\"'`")
 		if plainWord(contractionMarks.Replace(trimmed)) {
 			run = append(run, trimmed)
 			if len(run) >= 2 {
@@ -90,10 +90,12 @@ func englishPhraseInCLIText(s string) string {
 	for _, seg := range strings.Split(s, ": ") {
 		// A generic heading does not localize a one-word diagnosis. Ignore
 		// identifiers and status codes; inspect only the human-readable words.
-		if rest, ok := strings.CutPrefix(seg, "Ошибка "); ok && !hasCyrillic(rest) {
-			for _, word := range strings.Fields(rest) {
-				if plainWord(word) {
-					return word
+		for _, heading := range []string{"Ошибка ", "Сбой "} {
+			if rest, ok := strings.CutPrefix(seg, heading); ok && !hasCyrillic(rest) {
+				for _, word := range strings.Fields(rest) {
+					if plainWord(word) {
+						return word
+					}
 				}
 			}
 		}
@@ -125,7 +127,7 @@ var cloudSegment = regexp.MustCompile(`^(?:[\w.-]+ API \d{3}|HTTP \d{3})$`)
 
 // Registered product names occur verbatim in localized CLI output.
 var apiProductName = regexp.MustCompile(`\b(?:Managed Kubernetes|Container Apps?|Kafka|Redis|Certificate Manager|Let's Encrypt|Object Storage|Evolution DNS)\b`)
-var serviceLabel = regexp.MustCompile(`^[\w.-]+ API$`)
+var serviceLabel = regexp.MustCompile(`^(?:Organization|[a-z][a-z0-9._-]*) API$`)
 var requestIDSuffix = regexp.MustCompile(requestIDNamed.String() + "$")
 var transportStatus = regexp.MustCompile(`^API (?:returned status \d{3}(?: after \d+ retries)?|вернул статус \d{3}(?: после \d+ повторов)?)$`)
 
@@ -311,6 +313,60 @@ func plainWord(w string) bool {
 	return true
 }
 
+func TestQA11_CloudSegment(t *testing.T) {
+	for _, tc := range []struct {
+		seg  string
+		want bool
+	}{
+		{"dns API 500", true},
+		{"container-apps API 499", true},
+		{"artifact-registry API 502", true},
+		{"HTTP 500", true},
+		{"HTTP 499", true},
+		{"Request failed", false},
+		{"Failed", false},
+		{"Cannot load example", false},
+		{"Instance type by resources not found", false},
+		{"Object name cannot be empty", false},
+		{"Ошибка Request failed", false},
+		{"Ошибка: Request failed", false},
+		{"Request failed: ошибка", false},
+		{"«Request failed»", false},
+		{`{"error":"refused"}`, false},
+		{"API_ERROR", false},
+		{"Organization API", false},
+		{"API returned status 500", false},
+	} {
+		if got := cloudSegment.MatchString(tc.seg); got != tc.want {
+			t.Errorf("cloudSegment.MatchString(%q) = %v, want %v", tc.seg, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		name, reason, msg, want string
+	}{
+		{"bare-request-failed", clerrors.CodeAPIError, "Request failed", "Request failed"},
+		{"request-failed-before-http", clerrors.CodeAPIError, "Request failed: HTTP 500: fixture", "Request failed"},
+		{"cyrillic-space-request-failed", clerrors.CodeUsage, "Ошибка Request failed", "Request failed"},
+		{"cyrillic-colon-request-failed", clerrors.CodeAPIError, "Ошибка: Request failed", "Request failed"},
+		{"request-failed-colon-cyrillic", clerrors.CodeAPIError, "Request failed: не удалось прочитать", "Request failed"},
+		{"cyrillic-angle-request-failed", clerrors.CodeAPIError, "Ошибка <Request failed>: HTTP 500: fixture", "Request failed"},
+		{"english-verb-api-label", clerrors.CodeAPIError, "Request API: Ошибка: HTTP 500: fixture", "Request API"},
+		{"bare-guillemet-quote", clerrors.CodeAPIError, "«Request failed»", "missing Russian context"},
+		{"bare-english-cloud-text", clerrors.CodeNotFound, "Instance type by resources not found", "missing Russian context"},
+		{"unquoted-cloud-reply-after-frame", clerrors.CodeAPIError, "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: Instance type by resources not found", "Instance type by resources not found"},
+		{"quoted-cloud-reply-in-ru-frame", clerrors.CodeAPIError, "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: «Instance type by resources not found»", ""},
+		{"wrapped-quoted-cloud-reply-in-ru-frame", clerrors.CodeAPIError, "список DNS-записей: Cloud.ru отклонил запрос (dns API 500). Ответ облака: «Request failed»", ""},
+		{"quoted-service-reply-in-ru-frame", clerrors.CodeAPIError, "Сервис ответил: «Request failed»", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := answerLanguageIssue(i18n.RU, tc.reason, "error", tc.msg, nil); got != tc.want {
+				t.Errorf("RU/%s %q: got %q, want %q", tc.reason, tc.msg, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestQA11_APIErrorLanguageBoundary(t *testing.T) {
 	for _, tc := range []struct{ message, wantEnglish string }{
 		{"Cannot load example: HTTP 500: fixture", "Cannot load example"},
@@ -448,81 +504,126 @@ func TestQA11_RefusalWorlds(t *testing.T) {
 	for _, lang := range []string{i18n.RU, i18n.EN} {
 		t.Run(lang, func(t *testing.T) {
 			i18n.SetLang(lang)
-			check := func(t *testing.T, text string, failed bool, code string) {
+			check := func(t *testing.T, text string, failed bool, code string, callArgs map[string]any) {
 				t.Helper()
-				var r struct{ Reason, Error, Hint string }
-				if err := json.Unmarshal([]byte(text), &r); err != nil {
+				var m map[string]any
+				if err := json.Unmarshal([]byte(text), &m); err != nil {
 					t.Fatal(err)
 				}
-				if !failed || r.Reason == "" || (code != "" && r.Reason != code) || r.Error == "" {
+				reason, _ := m["reason"].(string)
+				errMsg, _ := m["error"].(string)
+				if !failed || reason == "" || (code != "" && reason != code) || errMsg == "" {
 					t.Fatalf("unexpected tool response: %s", text)
 				}
-				if issue := apiLanguageIssue(lang, apiErrorPrefix(r.Error)); issue != "" {
-					t.Errorf("%s error %q: %s", r.Reason, r.Error, issue)
-				}
-				if r.Hint != "" && ((lang == i18n.RU) != hasCyrillic(r.Hint) || answerLanguageIssue(lang, r.Reason, "hint", r.Hint, nil) != "") {
-					t.Errorf("%s hint in wrong language: %q", r.Reason, r.Hint)
+				for field, val := range answerLanguageFields(m) {
+					if issue := answerLanguageIssue(lang, reason, field, val, callArgs); issue != "" {
+						t.Errorf("%s %s %q: %s", reason, field, val, issue)
+					}
+					if field != "error" && (lang == i18n.RU) != hasCyrillic(val) {
+						t.Errorf("%s %s in wrong language: %q", reason, field, val)
+					}
 				}
 			}
 			t.Run("dns-service-body", func(t *testing.T) {
 				rt := &contractRT{kind: "500text"}
 				r := contractReg(t, rt)
-				_, text, failed := callNamed(t, r, "dns_record_create", map[string]any{
+				args := map[string]any{
 					"zone_id": contractID, "name": "web", "record_type": "a", "value": "192.0.2.1", "type": "public",
-				})
-				if reqs := rt.take(); len(reqs) == 0 || contractWrites(reqs) != 0 || !strings.Contains(text, "dns API 500: Request failed") {
+				}
+				_, text, failed := callNamed(t, r, "dns_record_create", args)
+				if reqs := rt.take(); len(reqs) == 0 || contractWrites(reqs) != 0 || !strings.Contains(text, "dns API 500") || !strings.Contains(text, "Request failed") {
 					t.Fatalf("expected the preflight read and its verbatim service response: %v, %s", reqs, text)
 				}
-				check(t, text, failed, clerrors.CodeAPIError)
+				check(t, text, failed, clerrors.CodeAPIError, args)
 			})
 			t.Run("container-read-status", func(t *testing.T) {
 				rt := &contractRT{kind: "500text"}
 				r := contractReg(t, rt)
-				_, text, failed := callNamed(t, r, "ca_get", map[string]any{"name": "web"})
-				check(t, text, failed, clerrors.CodeAPIError)
+				args := map[string]any{"name": "web"}
+				_, text, failed := callNamed(t, r, "ca_get", args)
+				check(t, text, failed, clerrors.CodeAPIError, args)
 				var result struct{ Error string }
-				want := "container-apps API 500: Request failed"
-				if lang == i18n.RU {
-					want = "Сервис вернул ошибку: " + want
+				if err := json.Unmarshal([]byte(text), &result); err != nil {
+					t.Fatal(err)
 				}
-				if err := json.Unmarshal([]byte(text), &result); err != nil || !strings.HasPrefix(result.Error, want) {
-					t.Errorf("service error %q, want prefix %q", result.Error, want)
+				if lang == i18n.EN {
+					const want = "container-apps API 500: Request failed"
+					if !strings.HasPrefix(result.Error, want) {
+						t.Errorf("service error %q, want prefix %q", result.Error, want)
+					}
+				} else if !strings.Contains(result.Error, "container-apps API 500") || !strings.Contains(result.Error, "Request failed") {
+					t.Errorf("service error %q lost status or cloud quote", result.Error)
 				}
 			})
 			t.Run("organization-empty-body", func(t *testing.T) {
 				rt := &contractRT{kind: "500empty"}
 				r := contractReg(t, rt)
 				_, text, failed := callNamed(t, r, "org_projects", nil)
-				if reqs := rt.take(); len(reqs) == 0 || contractWrites(reqs) != 0 || !strings.Contains(text, "Organization API: HTTP 500") {
+				if reqs := rt.take(); len(reqs) == 0 || contractWrites(reqs) != 0 || !strings.Contains(text, "Organization API") || !strings.Contains(text, "500") {
 					t.Fatalf("expected the organization's empty 500 on the project list: %v, %s", reqs, text)
 				}
-				check(t, text, failed, clerrors.CodeAPIError)
+				check(t, text, failed, clerrors.CodeAPIError, nil)
 			})
 			t.Run("container-apps-499", func(t *testing.T) {
 				rt := &contractRT{kind: "ca499"}
 				r := contractReg(t, rt)
-				_, text, failed := callNamed(t, r, "ca_deploy", map[string]any{"name": "web", "image": "example.invalid/app", "confirmed": true})
-				if writes := contractWrites(rt.take()); writes != 1 || !strings.Contains(text, "Instance type by resources not found") {
+				args := map[string]any{"name": "web", "image": "example.invalid/app", "confirmed": true}
+				_, text, failed := callNamed(t, r, "ca_deploy", args)
+				if writes := contractWrites(rt.take()); writes != 1 || !strings.Contains(text, "499") || !strings.Contains(text, "Instance type by resources not found") {
 					t.Fatalf("expected the quoted 499 from the create, writes=%d: %s", writes, text)
 				}
-				check(t, text, failed, "")
+				var r499 struct{ Reason string }
+				if err := json.Unmarshal([]byte(text), &r499); err != nil || (r499.Reason != clerrors.CodeNotFound && r499.Reason != clerrors.CodeUsage) {
+					t.Fatalf("unexpected 499 reason %q in %s", r499.Reason, text)
+				}
+				check(t, text, failed, "", args)
 			})
 			t.Run("vm-timeout", func(t *testing.T) {
-				text, failed, _, _ := provisionRun(t, context.Background(), &progressCloud{states: []string{"creating"}}, false, output.ModeJSON, 20*time.Millisecond, nil)
+				text, failed, seen, _ := provisionRun(t, context.Background(), &progressCloud{states: []string{"creating"}}, true, output.ModeText, 20*time.Millisecond, nil)
 				var r struct{ Status string }
 				if err := json.Unmarshal([]byte(text), &r); err != nil || r.Status != "timeout" {
 					t.Fatalf("expected VM timeout, got %s", text)
 				}
-				check(t, text, failed, clerrors.CodeVMProvisionFailed)
+				check(t, text, failed, clerrors.CodeVMProvisionFailed, map[string]any{"name": "web"})
+				if strings.TrimSpace(seen) == "" {
+					t.Fatal("expected CLI progress and timeout hint output")
+				}
+				for _, line := range strings.Split(strings.TrimSpace(seen), "\n") {
+					line = strings.TrimSpace(line)
+					if line == "" {
+						continue
+					}
+					if issue := answerLanguageIssue(lang, clerrors.CodeVMProvisionFailed, "hint", line, map[string]any{"name": "web"}); issue != "" {
+						t.Errorf("timeout progress/hint line %q: %s", line, issue)
+					}
+				}
 			})
 			t.Run("invalid-compose", func(t *testing.T) {
-				path := filepath.Join(t.TempDir(), "compose.yaml")
-				if err := os.WriteFile(path, []byte("services: ["), 0600); err != nil {
-					t.Fatal(err)
+				for _, tc := range []struct {
+					name, content string
+				}{
+					{"malformed-yaml", "services: ["},
+					{"empty-services", "services: {}\n"},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						path := filepath.Join(t.TempDir(), "compose.yaml")
+						if err := os.WriteFile(path, []byte(tc.content), 0600); err != nil {
+							t.Fatal(err)
+						}
+						rt := &contractRT{kind: "200"}
+						r := contractRegCfg(t, rt, func(c *config.Config) { c.ComposeFile = path })
+						args := map[string]any{"compose_file": path}
+						_, text, failed := callNamed(t, r, "deploy", args)
+						if reqs := rt.take(); len(reqs) != 0 {
+							t.Fatalf("invalid compose must fail before any cloud call, got %v", reqs)
+						}
+						var res struct{ Hint string }
+						if err := json.Unmarshal([]byte(text), &res); err != nil || res.Hint == "" {
+							t.Fatalf("expected actionable compose hint, got %s", text)
+						}
+						check(t, text, failed, clerrors.CodeComposeInvalid, args)
+					})
 				}
-				r := contractRegCfg(t, &contractRT{kind: "200"}, func(c *config.Config) { c.ComposeFile = path })
-				_, text, failed := callNamed(t, r, "deploy", map[string]any{"compose_file": path})
-				check(t, text, failed, clerrors.CodeComposeInvalid)
 			})
 		})
 	}
@@ -534,6 +635,8 @@ func TestQA11_ShortInstructionsAndVerbatimValues(t *testing.T) {
 		reject           bool
 	}{
 		{"short-hint", i18n.RU, "Проверьте конфигурацию. Retry now.", true},
+		{"single-word-english-hint", i18n.RU, "Retry!", true},
+		{"bare-http-in-hint", i18n.RU, "HTTP 500: Request failed", true},
 		{"different-error", i18n.RU, "Создание прервано: access denied", true},
 		{"short-next", i18n.RU, "Reconnect later!", true},
 		{"resource-name", i18n.RU, "Диск «Blue Rocket» уже существует.", false},
@@ -584,6 +687,7 @@ func TestQA11_OwnDiagnosticsInRussian(t *testing.T) {
 		"Ошибка can't load: HTTP 500: body",
 		"Ошибка vm_id missing: HTTP 500: body",
 		"Ошибка timeout: HTTP 500: body",
+		"Сбой timeout: HTTP 500: body",
 	} {
 		t.Run(text, func(t *testing.T) {
 			if englishPhrase(text) == "" {
@@ -757,6 +861,12 @@ func answerLanguageIssue(lang, reason, field, text string, args map[string]any) 
 		}
 		return englishPhraseInCLIText(text)
 	}
+	if field == "hint" || field == "cleanup_hint" || field == "next" || field == "note" || field == "warning" {
+		if strings.TrimSpace(text) != "" && !hasCyrillic(text) {
+			return "missing Russian context"
+		}
+		return englishPhraseInCLIText(text)
+	}
 	return englishPhrase(text)
 }
 
@@ -807,30 +917,46 @@ func walkLang(t *testing.T, lang, kind string, edit func(*config.Config)) (bad m
 		if reason == "" {
 			reason = fmt.Sprint("status ", m["status"])
 		}
-		for field, s := range answerLanguageFields(m) {
-			what := answerLanguageIssue(lang, reason, field, s, c.args)
+		recordIssue := func(field, rsn, s, what string) {
 			if what == "" {
-				continue
+				return
 			}
-			if strings.HasPrefix(reason, "status ") && successEnglishLeft[c.tool+" "+field] != "" {
+			if strings.HasPrefix(rsn, "status ") && successEnglishLeft[c.tool+" "+field] != "" {
 				mu.Lock()
 				left[c.tool+" "+field] = true
 				mu.Unlock()
-				continue
+				return
 			}
-			if reason == clerrors.CodeAPIError && field == "error" && apiErrorEnglishLeft[c.tool] {
+			if rsn == clerrors.CodeAPIError && field == "error" && apiErrorEnglishLeft[c.tool] {
 				mu.Lock()
 				left[c.tool] = true
 				mu.Unlock()
-				continue
+				return
 			}
-			key := fmt.Sprintf("%s %s %s: %s", c.tool, reason, field, s)
+			key := fmt.Sprintf("%s %s %s: %s", c.tool, rsn, field, s)
 			mu.Lock()
 			if _, ok := bad[key]; !ok {
 				b, _ := json.Marshal(c.args)
 				bad[key] = fmt.Sprintf("[%s] args=%.200s", what, b)
 			}
 			mu.Unlock()
+		}
+		for field, s := range answerLanguageFields(m) {
+			recordIssue(field, reason, s, answerLanguageIssue(lang, reason, field, s, c.args))
+		}
+		if refusals, ok := m["refusals"].([]any); ok {
+			for _, raw := range refusals {
+				rm, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				rr, _ := rm["reason"].(string)
+				for _, rf := range []string{"error", "hint"} {
+					if rs, ok := rm[rf].(string); ok && rs != "" {
+						recordIssue("refusals."+rf, rr, rs, answerLanguageIssue(lang, rr, rf, rs, c.args))
+					}
+				}
+			}
 		}
 	})
 	return bad, n, left
