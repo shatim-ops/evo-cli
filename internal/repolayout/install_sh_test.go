@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -67,29 +68,59 @@ func writeFile(t *testing.T, path, content string, mode os.FileMode) {
 	}
 }
 
-// cleanToolPath builds a directory with symlinks to the basic POSIX utilities
-// install.sh uses, leaving shells out unless explicitly added by the caller.
-func cleanToolPath(t *testing.T) string {
+// cleanToolPath returns an empty shims directory and a PATH string starting
+// with shims followed by the host PATH with shells and optional tools (fish,
+// bash, zsh, pwsh, cosign) filtered out, keeping all system utilities such as
+// tar and gzip intact on both Linux and macOS.
+func cleanToolPath(t *testing.T) (string, string) {
 	t.Helper()
-	dir := filepath.Join(t.TempDir(), "tools")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	root := t.TempDir()
+	shims := filepath.Join(root, "shims")
+	if err := os.MkdirAll(shims, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	tools := []string{
-		"sh", "uname", "tar", "curl", "wget", "sha256sum", "shasum",
-		"cut", "id", "awk", "cp", "cat", "rm", "mkdir", "dirname",
-		"chmod", "mv", "mktemp", "sed", "grep", "head",
+	excluded := map[string]bool{
+		"fish":   true,
+		"bash":   true,
+		"zsh":    true,
+		"pwsh":   true,
+		"cosign": true,
 	}
-	for _, name := range tools {
-		p, err := exec.LookPath(name)
+	parts := []string{shims}
+	for i, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" {
+			continue
+		}
+		hasExcluded := false
+		for name := range excluded {
+			if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+				hasExcluded = true
+				break
+			}
+		}
+		if !hasExcluded {
+			parts = append(parts, dir)
+			continue
+		}
+		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
 		}
-		if err := os.Symlink(p, filepath.Join(dir, name)); err != nil {
+		mirror := filepath.Join(root, "path-"+strconv.Itoa(i))
+		if err := os.MkdirAll(mirror, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		for _, e := range entries {
+			if excluded[e.Name()] {
+				continue
+			}
+			if err := os.Symlink(filepath.Join(dir, e.Name()), filepath.Join(mirror, e.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+		parts = append(parts, mirror)
 	}
-	return dir
+	return shims, strings.Join(parts, string(os.PathListSeparator))
 }
 
 // installShFunctions writes install.sh without its trailing main invocation so
@@ -153,16 +184,16 @@ func TestInstallSh_CompletionFilesAndUninstall(t *testing.T) {
 	share := filepath.Join(tmp, "share")
 	writeFile(t, filepath.Join(share, "bash-completion", "bash_completion"), "# bash-completion\n", 0o644)
 
-	pathDir := cleanToolPath(t)
+	shims, testPath := cleanToolPath(t)
 	bashBin, err := exec.LookPath("bash")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(bashBin, filepath.Join(pathDir, "bash")); err != nil {
+	if err := os.Symlink(bashBin, filepath.Join(shims, "bash")); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(pathDir, "fish"), "#!/bin/sh\nexit 0\n", 0o755)
-	writeFile(t, filepath.Join(pathDir, "zsh"), "#!/bin/sh\necho \"$HOME/.zfunc\"\n", 0o755)
+	writeFile(t, filepath.Join(shims, "fish"), "#!/bin/sh\nexit 0\n", 0o755)
+	writeFile(t, filepath.Join(shims, "zsh"), "#!/bin/sh\necho \"$HOME/.zfunc\"\n", 0o755)
 	foreign := filepath.Join(home, ".config", "fish", "completions", "other.fish")
 	writeFile(t, foreign, "# not evo's\n", 0o644)
 
@@ -180,7 +211,7 @@ func TestInstallSh_CompletionFilesAndUninstall(t *testing.T) {
 			"INSTALL_DIR=" + filepath.Join(tmp, "bin"),
 			"CLOUDRU_VM_VERSION=v9.9.9",
 			"CLOUDRU_VM_BASE_URL=file://" + rel,
-			"PATH=" + pathDir,
+			"PATH=" + testPath,
 		}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -246,12 +277,12 @@ func TestInstallSh_NoBrokenPipeOnEarlyReaderClose(t *testing.T) {
 	share := filepath.Join(tmp, "share")
 	writeFile(t, filepath.Join(share, "bash-completion", "bash_completion"), "# bash-completion\n", 0o644)
 
-	pathDir := cleanToolPath(t)
-	writeFile(t, filepath.Join(pathDir, "fish"), "#!/bin/sh\nexit 0\n", 0o755)
-	writeFile(t, filepath.Join(pathDir, "bash"), "#!/bin/sh\nexit 0\n", 0o755)
+	shims, testPath := cleanToolPath(t)
+	writeFile(t, filepath.Join(shims, "fish"), "#!/bin/sh\nexit 0\n", 0o755)
+	writeFile(t, filepath.Join(shims, "bash"), "#!/bin/sh\nexit 0\n", 0o755)
 	// A brief pause in zsh guarantees an early reader (grep -q '^bash ') has
 	// already closed the read end of the pipe before zsh finishes.
-	writeFile(t, filepath.Join(pathDir, "zsh"), "#!/bin/sh\n/bin/sleep 0.05 2>/dev/null || true\necho \"$HOME/.zfunc\"\n", 0o755)
+	writeFile(t, filepath.Join(shims, "zsh"), "#!/bin/sh\nsleep 0.05 2>/dev/null || true\necho \"$HOME/.zfunc\"\n", 0o755)
 
 	funcs := installShFunctions(t, tmp)
 	for _, reader := range []string{
@@ -263,7 +294,7 @@ func TestInstallSh_NoBrokenPipeOnEarlyReaderClose(t *testing.T) {
 		cmd.Env = []string{
 			"HOME=" + home,
 			"XDG_DATA_DIRS=" + share,
-			"PATH=" + pathDir,
+			"PATH=" + testPath,
 		}
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
@@ -281,12 +312,12 @@ func TestInstallSh_NoBrokenPipeOnEarlyReaderClose(t *testing.T) {
 	cmd := exec.Command("sh", "-c", `trap "" PIPE; exec sh "$0"`, filepath.Join("..", "..", "install.sh"))
 	cmd.Env = []string{
 		"HOME=" + home,
-		"SHELL=" + filepath.Join(pathDir, "zsh"),
+		"SHELL=" + filepath.Join(shims, "zsh"),
 		"XDG_DATA_DIRS=" + share,
 		"INSTALL_DIR=" + filepath.Join(tmp, "bin"),
 		"CLOUDRU_VM_VERSION=v9.9.9",
 		"CLOUDRU_VM_BASE_URL=file://" + rel,
-		"PATH=" + pathDir,
+		"PATH=" + testPath,
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -316,18 +347,18 @@ func TestInstallSh_OnlyInstalledShellsAndBashCompletion(t *testing.T) {
 	rel := filepath.Join(tmp, "release")
 	fakeRelease(t, rel)
 
-	pathDir := cleanToolPath(t)
+	shims, testPath := cleanToolPath(t)
 	bashBin, err := exec.LookPath("bash")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(bashBin, filepath.Join(pathDir, "bash")); err != nil {
+	if err := os.Symlink(bashBin, filepath.Join(shims, "bash")); err != nil {
 		t.Fatal(err)
 	}
 	// zsh reports a writable third-party app directory in $fpath (~/.docker/completions)
 	// and no user zsh directory: install.sh must ignore ~/.docker/completions and use
 	// ~/.local/share/zsh/site-functions instead.
-	zshShim := filepath.Join(pathDir, "zsh")
+	zshShim := filepath.Join(shims, "zsh")
 	writeFile(t, zshShim, "#!/bin/sh\necho \"$HOME/.docker/completions\"\n", 0o755)
 
 	runCase := func(name string, withBashComp bool) {
@@ -358,7 +389,7 @@ func TestInstallSh_OnlyInstalledShellsAndBashCompletion(t *testing.T) {
 			"INSTALL_DIR=" + filepath.Join(tmp, name+"-bin"),
 			"CLOUDRU_VM_VERSION=v9.9.9",
 			"CLOUDRU_VM_BASE_URL=file://" + rel,
-			"PATH=" + pathDir,
+			"PATH=" + testPath,
 		}
 		outBytes, err := cmd.CombinedOutput()
 		out := string(outBytes)
@@ -424,8 +455,8 @@ func TestInstallSh_ZshrcSymlinkUntouched(t *testing.T) {
 	rel := filepath.Join(tmp, "release")
 	fakeRelease(t, rel)
 
-	pathDir := cleanToolPath(t)
-	zshShim := filepath.Join(pathDir, "zsh")
+	shims, testPath := cleanToolPath(t)
+	zshShim := filepath.Join(shims, "zsh")
 	writeFile(t, zshShim, "#!/bin/sh\nexit 0\n", 0o755)
 	emptyShare := filepath.Join(tmp, "empty-share")
 	if err := os.MkdirAll(emptyShare, 0o755); err != nil {
@@ -484,7 +515,7 @@ func TestInstallSh_ZshrcSymlinkUntouched(t *testing.T) {
 					"INSTALL_DIR=" + filepath.Join(tmp, tc.name+"-bin"),
 					"CLOUDRU_VM_VERSION=v9.9.9",
 					"CLOUDRU_VM_BASE_URL=file://" + rel,
-					"PATH=" + pathDir,
+					"PATH=" + testPath,
 				}
 				out, err := cmd.CombinedOutput()
 				if err != nil {

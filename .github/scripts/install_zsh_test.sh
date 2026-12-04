@@ -165,7 +165,7 @@ check "T5: ZDOTDIR — --uninstall убирает блок" test "$(cat "$h/zd/.
 sed '$d' "$root/install.sh" >"$work/install_funcs.sh"
 mkdir -p "$work/bcomp/bash-completion" "$work/pipe-bin"
 : >"$work/bcomp/bash-completion/bash_completion"
-for u in sh uname tar curl sha256sum shasum cut id awk cp cat rm mkdir dirname chmod mv mktemp sed grep head bash; do
+for u in sh uname tar gzip curl sha256sum shasum cut id awk cp cat rm mkdir dirname chmod mv mktemp sed grep head bash; do
 	if p=$(command -v "$u" 2>/dev/null); then ln -sf "$p" "$work/pipe-bin/$u"; fi
 done
 ln -sf "$zsh" "$work/pipe-bin/zsh"
@@ -189,7 +189,7 @@ fi
 # чужого приложения ~/.docker/completions в $fpath и bash без bash-completion
 # (затем с bash-completion).
 mkdir -p "$work/nofish-bin" "$work/no-bcomp"
-for u in sh uname tar curl sha256sum shasum cut id awk cp cat rm mkdir dirname chmod mv mktemp sed grep bash; do
+for u in sh uname tar gzip curl sha256sum shasum cut id awk cp cat rm mkdir dirname chmod mv mktemp sed grep bash; do
 	if p=$(command -v "$u" 2>/dev/null); then ln -sf "$p" "$work/nofish-bin/$u"; fi
 done
 ln -sf "$zsh" "$work/nofish-bin/zsh"
