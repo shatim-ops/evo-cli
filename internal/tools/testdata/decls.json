@@ -748,6 +748,7 @@
     "ref_args": [
       "{arg:subnet_id kind:{en:subnet ru:подсеть list:list_subnets}}"
     ],
+    "untrusted": "{fields:[will_create created cluster_id] whole:false own:[] workload:false deep:false}",
     "echoed_args": [
       "description"
     ],
