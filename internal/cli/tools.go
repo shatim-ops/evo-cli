@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"sort"
@@ -790,6 +791,20 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		}
 	}
 	if resp := parseObject(text); resp["status"] == "confirmation_required" {
+		confirmed := make(map[string]any, len(args)+1)
+		maps.Copy(confirmed, args)
+		if t.Name == "subnet_delete" && args["name"] != nil {
+			// A subnet name can move while the prompt is open. The
+			// confirmation and the journal must use the UUID shown here.
+			target, _ := resp["target"].(map[string]any)
+			id, _ := target["id"].(string)
+			if !uuidPattern.MatchString(id) {
+				return "", clerrors.New(clerrors.CodeUsage, i18n.T("the subnet preview has no target UUID", "в превью подсети отсутствует UUID цели"),
+					i18n.T("Select the subnet by UUID from 'evo vpc subnets'.", "Выберите подсеть по UUID в «evo vpc subnets»."))
+			}
+			delete(confirmed, "name")
+			confirmed["subnet_id"] = id
+		}
 		preview := toolPreviewForView(t.Name, resp, t.CLI.Render)
 		if human {
 			if p, ok := createPreview(t.Name, resp); ok {
@@ -806,15 +821,11 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			// conclusion 176, У1 and У2).
 			ask.PersonOnly = true
 			ask.Hint = cutCallHint(cmd, interrupted)
-			ask.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, t.Name, args, interrupted) }
+			ask.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, t.Name, confirmed, interrupted) }
 		}
 		ok, err := confirm.Ask(ctx, preview, ask)
 		if !ok {
 			return "", err
-		}
-		confirmed := make(map[string]any, len(args)+1)
-		for k, v := range args {
-			confirmed[k] = v
 		}
 		confirmed["confirmed"] = true
 		text, isErr = t.Handler(ctx, confirmed)

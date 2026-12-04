@@ -544,10 +544,10 @@ func (e *Engine) projectFrom(rec *state.DeploymentRecord) string {
 
 func refText(r deployplan.RefSpec) string {
 	if r.ID == "" {
-		return r.Name
+		return PreviewText(r.Name)
 	}
 	if r.Name == "" || r.Name == r.ID {
-		return r.ID
+		return PreviewText(r.ID)
 	}
-	return fmt.Sprintf("%s (%s)", r.Name, r.ID)
+	return fmt.Sprintf("%s (%s)", PreviewText(r.Name), PreviewText(r.ID))
 }

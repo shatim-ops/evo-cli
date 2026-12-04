@@ -79,7 +79,7 @@ func TestSettle_OnlyAnEarlierCallThatIsNotInFlight(t *testing.T) {
 				t.Fatal(err)
 			}
 			Close(done, history.Outcome{Result: history.Found})
-			Settle(dir, done, history.Outcome{Result: history.Found})
+			Settle(dir, done, history.Outcome{Result: history.Found}, nil)
 			if removed := len(Pending(dir)) == 0; removed != c.removed {
 				t.Errorf("removed %v, want %v: %+v", removed, c.removed, Pending(dir))
 			}
@@ -116,7 +116,7 @@ func TestSettle_TheSameArgumentsOnAnotherTargetAreAnotherCall(t *testing.T) {
 				t.Fatal(err)
 			}
 			Close(done, history.Outcome{Result: history.Found})
-			Settle(dir, done, history.Outcome{Result: history.Found})
+			Settle(dir, done, history.Outcome{Result: history.Found}, nil)
 			if removed := len(Pending(dir)) == 0; removed != c.removed {
 				t.Errorf("removed %v, want %v: %+v", removed, c.removed, Pending(dir))
 			}
@@ -155,7 +155,7 @@ func TestSettle_TheSameArgumentsOnOtherPartiesAreAnotherCall(t *testing.T) {
 				t.Fatal(err)
 			}
 			Close(done, history.Outcome{Result: history.Found})
-			Settle(dir, done, history.Outcome{Result: history.Found})
+			Settle(dir, done, history.Outcome{Result: history.Found}, nil)
 			if removed := len(Pending(dir)) == 0; removed != c.removed {
 				t.Errorf("removed %v, want %v: %+v", removed, c.removed, Pending(dir))
 			}

@@ -755,6 +755,7 @@
     "ref_args": [
       "{arg:subnet_id kind:{en:subnet ru:подсеть list:list_subnets}}"
     ],
+    "untrusted": "{fields:[will_create created cluster_id] whole:false own:[] workload:false deep:false}",
     "echoed_args": [
       "description"
     ],
@@ -1066,11 +1067,20 @@
   },
   "subnet_delete": {
     "group": "vpc",
+    "required_one_of": [
+      [
+        "subnet_id",
+        "name"
+      ]
+    ],
     "delete": "{arg:subnet_id parent: what:subnet whRU:подсеть statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
       "subnet_id why=\"\" target=true ids=false kind={what:\"subnet\" byName:false list:\"list_subnets\" check:true project:true card:false}"
     ],
-    "untrusted": "{fields:[resource_status target message] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[resource_status target message] whole:false own:[] workload:false deep:false}",
+    "completes": {
+      "subnet_id": "{list:list_subnets field:id byName:true}"
+    }
   },
   "tg_create": {
     "project": true,

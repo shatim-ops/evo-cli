@@ -131,7 +131,7 @@ func TestIntent_TheNoteSaysTheSameArgumentsSettleTheRecord(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		note := r.pendingNote(rec, eng.Maker())
+		note := r.pendingNote(rec, eng)
 		if strings.Contains(note, "settles") && !strings.Contains(note, "with the same arguments settles") {
 			t.Errorf("the note of %s promises that any call of the tool settles the record: %s", in.Tool, note)
 		}

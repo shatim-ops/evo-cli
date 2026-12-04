@@ -547,7 +547,7 @@ func liveOfRaw(all []rawLine) []bool {
 			lines = append(lines, r.line)
 		}
 	}
-	mask := liveMask(lines)
+	mask := liveMask(lines, false)
 	live := make([]bool, len(all))
 	for i, r := range all {
 		live[i] = (!r.ok && !r.stray) || (r.ok && mask[first[r.text]])

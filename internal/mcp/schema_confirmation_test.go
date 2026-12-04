@@ -97,3 +97,44 @@ func rootAdmitsBoolean(t *testing.T, schema map[string]any, key string) bool {
 	}
 	return true
 }
+
+func TestPublishedRetryConfirmation(t *testing.T) {
+	const req = `{"jsonrpc":"2.0","id":9,"method":"tools/list"}`
+	for _, bound := range []bool{false, true} {
+		for _, tr := range []string{"stdio", "http"} {
+			s := newTestServer(t)
+			if bound {
+				s.SetProjectBound()
+			}
+			var got struct{ Result struct{ Tools []Tool } }
+			if tr == "stdio" {
+				b, err := json.Marshal(roundTrip(t, s, req))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = json.Unmarshal(b, &got); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				ts := newServerFor(t, NewHTTPHandler(s, HTTPOptions{BearerToken: testToken}))
+				decodeBody(t, post(t, ts, req, nil), &got)
+			}
+			for _, name := range []string{"backup_restore", "vm_reboot", "k8s_add_nodepool", "history"} {
+				var listed bool
+				for _, tool := range got.Result.Tools {
+					if tool.Name != name {
+						continue
+					}
+					listed = true
+					prop, _ := tool.InputSchema["properties"].(map[string]any)["retry_confirmation"].(map[string]any)
+					if (prop != nil) != (bound && name != "history") || prop != nil && prop["type"] != "string" {
+						t.Errorf("%s bound=%t %s retry confirmation = %v", tr, bound, name, prop)
+					}
+				}
+				if !listed {
+					t.Errorf("%s missing %s", tr, name)
+				}
+			}
+		}
+	}
+}

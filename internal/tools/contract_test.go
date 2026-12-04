@@ -344,6 +344,9 @@ func contractArgs(tl Tool) map[string]any {
 			}
 		}
 	}
+	if tl.Name == "subnet_delete" {
+		delete(args, "name") // The confirmed call uses the UUID shown in its preview.
+	}
 	if tl.Name == "k8s_kubectl" {
 		args["args"] = "delete pod web"
 	}

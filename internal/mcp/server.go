@@ -29,6 +29,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/shatim-ops/evo-cli/internal/product"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -196,6 +197,9 @@ func (s *Server) SetUpdateNotice(fn func() string) { s.updateNotice = fn }
 // on either transport. Call it before the server serves.
 func (s *Server) SetProjectBound() { s.reg.SetProjectBound() }
 
+// SetProjectPolicy supplies the membership policy used by the engine factory.
+func (s *Server) SetProjectPolicy(policy projectscope.Policy) { s.reg.SetProjectPolicy(policy) }
+
 // ListTools returns the advertised tool definitions.
 func (s *Server) ListTools() []Tool {
 	if s.listed != nil {
@@ -338,6 +342,9 @@ type stdioCall struct {
 // lines read before EOF run to the end and are answered. When ctx is done RunContext returns
 // ctx.Err() after the running call returns (at most stdioShutdownGrace).
 func (s *Server) RunContext(ctx context.Context, in io.Reader, out io.Writer) error {
+	if s.reg.ProjectBound() {
+		ctx = tools.WithPendingNotice(ctx, new(tools.PendingNotice))
+	}
 	serve, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	// One stdio session per run: it begins with the client's initialize.
@@ -762,7 +769,7 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 	}
 
 	ctx = tools.WithVMAccessMode(ctx, s.vmAccessMode)
-	text, isErr := callHandler(withProgress(ctx, p.Meta.ProgressToken), handler, p.Name, p.Arguments)
+	text, isErr := s.callHandler(withProgress(ctx, p.Meta.ProgressToken), handler, p.Name, p.Arguments)
 	text = withApprovalNote(text)
 	if s.configNote != nil {
 		if note := s.configNote(); note != "" {
@@ -831,11 +838,15 @@ var panicLog io.Writer = os.Stderr
 
 // callHandler runs a tool handler. A panic becomes a tool error: one broken
 // handler must not take the server down, and with it every other session.
-func callHandler(ctx context.Context, h toolHandler, name string, args map[string]any) (text string, isErr bool) {
+func (s *Server) callHandler(ctx context.Context, h toolHandler, name string, args map[string]any) (text string, isErr bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Fprintf(panicLog, "evo mcp: tool %s panicked: %v\n%s", name, r, debug.Stack())
-			text, isErr = tools.ErrResult(fmt.Errorf("internal error: tool %s panicked: %v", name, r)), true
+			err := fmt.Errorf("internal error: tool %s panicked", name)
+			if !s.reg.ProjectBound() {
+				err = fmt.Errorf("%w: %v", err, r)
+			}
+			text, isErr = tools.ErrResult(err), true
 		}
 	}()
 	return h(ctx, args)

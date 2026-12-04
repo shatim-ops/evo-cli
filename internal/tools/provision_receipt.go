@@ -31,14 +31,18 @@ func forgetProvisionAccess(root, id string) error {
 	})
 }
 
-func provisionAccessNote(a state.VMAccessLocation) string {
+func (r *Registry) provisionAccessNote(a state.VMAccessLocation) string {
+	if r.projectBound {
+		return i18n.Tf("The owner's VM password file is %s in the evo configuration directory",
+			"Файл с паролем ВМ для владельца — %s в каталоге настроек evo", a.Path)
+	}
 	return i18n.Tf("VM request %s: the owner's password file is %s in the evo configuration directory",
 		"Запрос на создание ВМ %s: файл с паролем для владельца — %s в каталоге настроек evo", quoteCloud(a.Name), a.Path)
 }
 
 // Find the receipt for this exact intent before resolving the active project.
 func (r *Registry) pendingAccessHint(in intent.Intent, maker *state.Maker) string {
-	if in.ID == "" || in.ProjectID == "" || maker == nil || in.Tool != "provision" {
+	if in.ID == "" || in.ProjectID == "" || maker == nil || in.Tool != "provision" || !r.admitRecordProject(in.ProjectID) {
 		return ""
 	}
 	root, ok := r.stateDir()
@@ -59,7 +63,7 @@ func (r *Registry) pendingAccessHint(in intent.Intent, maker *state.Maker) strin
 	}
 	var note string
 	for _, a := range receipts {
-		note += ". " + provisionAccessNote(a)
+		note += ". " + r.provisionAccessNote(a)
 	}
 	return note
 }

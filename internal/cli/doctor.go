@@ -103,6 +103,7 @@ var checkLabels = map[string][2]string{
 	"VM access":             {"VM access", "файл доступа к ВМ"},
 	"pending operation":     {"pending operation", "незавершённая операция"},
 	"journal of changes":    {"journal of changes", "журнал изменений"},
+	"local journal":         {"local journal", "локальный журнал"},
 	"lost floating IP":      {"lost floating IP", "floating IP с неизвестным исходом создания"},
 	"foreign intent record": {"foreign intent record", "чужая запись намерения"},
 }

@@ -6,7 +6,6 @@ package cli
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,8 +17,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -32,6 +31,7 @@ import (
 	clog "github.com/shatim-ops/evo-cli/internal/log"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 	"github.com/shatim-ops/evo-cli/internal/updatecheck"
 )
@@ -63,14 +63,18 @@ func newMCPCmd() *cobra.Command {
 		Long: i18n.T(mcpHelpEN, mcpHelpRU),
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runMCP(cmd, httpAddr, authMode, allowSecretExport, readOnly, allowProjects, toolsets)
+			projects, err := parseAllowedProjects(allowProjects)
+			if err != nil {
+				return err
+			}
+			return runMCP(cmd, httpAddr, authMode, allowSecretExport, readOnly, projects, toolsets)
 		},
 	}
 	cmd.Flags().StringVar(&httpAddr, "http", "", i18n.T("Serve MCP over Streamable HTTP on this address (e.g. :8080) instead of stdio",
 		"Обслуживать MCP по Streamable HTTP на этом адресе (например, :8080), а не по stdio"))
 	cmd.Flags().StringVar(&authMode, "auth", authBearer, i18n.T("HTTP authentication: bearer (token from $MCP_BEARER_TOKEN) or none (loopback address only)",
 		"Аутентификация HTTP: bearer (токен из $MCP_BEARER_TOKEN) или none (только адрес loopback)"))
-	cmd.Flags().StringSliceVar(&allowProjects, "allow-project", nil, i18n.T("Allow tool calls only in these Cloud.ru projects (UUIDs; repeat or comma-separate). Default: any project the key sees",
+	cmd.Flags().StringArrayVar(&allowProjects, "allow-project", nil, i18n.T("Allow tool calls only in these Cloud.ru projects (UUIDs; repeat or comma-separate). Default: any project the key sees",
 		"Разрешить вызовы инструментов только в этих проектах Cloud.ru (UUID; флаг повторяется или через запятую). По умолчанию — любой проект, который видит ключ"))
 	cmd.Flags().BoolVar(&allowSecretExport, "allow-secret-export", false, i18n.T("HTTP mode: allow k8s_kubeconfig with an embedded token, cert_private_key, secret_value and unmasked credentials in results",
 		"Режим HTTP: разрешить k8s_kubeconfig со встроенным токеном, cert_private_key, secret_value и немаскированные учётные данные в ответах"))
@@ -81,6 +85,23 @@ func newMCPCmd() *cobra.Command {
 	noEmptyValue(cmd.Flags(), "allow-project", "toolsets")
 	cmd.AddCommand(newMCPHealthcheckCmd())
 	return cmd
+}
+
+// Keep each flag occurrence until its comma-separated elements have been checked.
+func parseAllowedProjects(values []string) ([]string, error) {
+	var ids []string
+	for _, occurrence := range values {
+		for item := range strings.SplitSeq(occurrence, ",") {
+			id := strings.TrimSpace(item)
+			if strings.ContainsFunc(item, unicode.IsControl) || !projectscope.IsUUID(id) {
+				return nil, clerrors.New(clerrors.CodeUsage,
+					i18n.T("--allow-project requires a project UUID in every position", "--allow-project требует UUID проекта в каждой позиции"),
+					i18n.T("Supply one or more UUIDs, separated by commas or repeated flags.", "Укажите UUID через запятую или повторите флаг для каждого проекта."))
+			}
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
 }
 
 const mcpHelpEN = `Run evo as a Model Context Protocol server.
@@ -282,12 +303,13 @@ func toolsetsWarning(listed []mcp.Tool) string {
 // project, not the whole billing agreement or organization. The project
 // and the zone are the server's from its start (sessionTargets).
 func newMCPServer(allowProjects []string) *mcp.Server {
-	targets := startTargets()
-	srv := mcp.New(mcpEngineFactory(allowProjects, targets), version)
+	policy := projectscope.New(allowProjects)
+	targets := startTargets(policy)
+	srv := mcp.New(mcpEngineFactory(policy, targets), version)
 	declareStateDir(srv)
 	srv.SetConfigNote(targets.note)
-	if len(allowProjects) > 0 {
-		srv.SetProjectBound()
+	if policy.Bound() {
+		srv.SetProjectPolicy(policy)
 	}
 	return srv
 }
@@ -345,13 +367,14 @@ func attachMCPUpdateCheck(ctx context.Context, srv *mcp.Server) {
 // setup, before evo login). A call that names its own project_id or zone
 // keeps it.
 type sessionTargets struct {
+	policy          projectscope.Policy
 	mu              sync.Mutex
 	set             bool
 	project, region string
 }
 
-func startTargets() *sessionTargets {
-	t := &sessionTargets{}
+func startTargets(policy projectscope.Policy) *sessionTargets {
+	t := &sessionTargets{policy: policy}
 	t.targets()
 	return t
 }
@@ -400,6 +423,12 @@ func (t *sessionTargets) note() string {
 	if err != nil {
 		return ""
 	}
+	if t.policy.Bound() {
+		if projectscope.Canonical(project) == projectscope.Canonical(cfg.ProjectID) && region == cfg.Region {
+			return ""
+		}
+		return "The server configuration changed. Calls still use the project and zone selected at startup. Ask the operator to restart evo mcp to load the new settings."
+	}
 	var changed []string
 	if cfg.ProjectID != project {
 		changed = append(changed, fmt.Sprintf("project_id %s -> %s", orUnset(project), orUnset(cfg.ProjectID)))
@@ -427,10 +456,15 @@ func orUnset(v string) string {
 // so the check sees the project the call resolves to, not only the
 // server's own. The key is read anew on each call; the project and the
 // zone are the server's from its start (sessionTargets).
-func mcpEngineFactory(allowProjects []string, targets *sessionTargets) func(map[string]any) (*engine.Engine, error) {
+func mcpEngineFactory(policy projectscope.Policy, targets *sessionTargets) func(map[string]any) (*engine.Engine, error) {
 	return func(overrides map[string]any) (*engine.Engine, error) {
 		if overrides == nil {
 			overrides = map[string]any{}
+		}
+		// The bounded doctor reports configuration warnings without exposing
+		// other projects. buildEngine's CLI printer would log the raw values.
+		if policy.Bound() {
+			overrides[tools.WarningsShown] = true
 		}
 		named := map[string]any{}
 		for _, k := range []string{"ProjectID", "Region"} {
@@ -441,6 +475,11 @@ func mcpEngineFactory(allowProjects []string, targets *sessionTargets) func(map[
 		// The SSH key stays lazy here too: only the tools that
 		// reach a VM call EnsureSSHKey.
 		eng, err := buildEngine(overrides)
+		if err != nil && policy.Bound() {
+			return nil, clerrors.Wrap(clerrors.Reason(err),
+				i18n.T("The server could not load its configuration.", "Серверу не удалось прочитать настройки."),
+				i18n.T("Ask the operator to check the profile, project settings and file permissions.", "Попросите оператора проверить профиль, настройки проекта и права файлов."), err)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -451,7 +490,11 @@ func mcpEngineFactory(allowProjects []string, targets *sessionTargets) func(map[
 		// in its own buffer (deploy, logs, destroy). They went to stdout
 		// from destroy vm_id= and provision (final audit, stage 1).
 		eng.Printer = output.NewWithWriter(os.Stderr, output.ModeText, false)
-		if err := checkAllowedProject(allowProjects, eng.Config.ProjectID); err != nil {
+		explicit, _ := named["ProjectID"].(string)
+		if policy.Bound() {
+			eng.Config.ProjectID = projectscope.Canonical(eng.Config.ProjectID)
+		}
+		if err := checkAllowedProject(policy, eng.Config.ProjectID, explicit); err != nil {
 			return nil, err
 		}
 		return eng, nil
@@ -461,23 +504,16 @@ func mcpEngineFactory(allowProjects []string, targets *sessionTargets) func(map[
 // checkAllowedProject refuses an engine for a project outside --allow-project
 // (QA P4). Every tool that reaches the cloud builds its engine through the
 // factory, so this covers project_id arguments and the server's own project.
-func checkAllowedProject(allowed []string, project string) error {
-	if len(allowed) == 0 {
+func checkAllowedProject(policy projectscope.Policy, project, explicit string) error {
+	if policy.Allows(project) {
 		return nil
 	}
-	for _, p := range allowed {
-		if p == project {
-			return nil
-		}
+	message := i18n.T("The configured project is not allowed on this server.", "Настроенный проект не разрешён на этом сервере.")
+	if id := projectscope.Canonical(explicit); projectscope.IsUUID(id) && id == projectscope.Canonical(project) {
+		message = i18n.Tf("project %s is not allowed on this server", "проект %s не разрешён на этом сервере", id)
 	}
-	list := strings.Join(allowed, ",")
-	shown, hint := project, fmt.Sprintf("The server runs with --allow-project %s; ask its operator to add the project.", list)
-	if project == "" {
-		shown = "(not set)"
-		hint = fmt.Sprintf("The server has no project of its own: pass project_id (one of %s) where the tool takes one.", list)
-	}
-	return clerrors.Wrap(clerrors.CodeConfigInvalid,
-		fmt.Sprintf("project %s is not allowed on this server", shown), hint, tools.ErrProjectNotAllowed)
+	return clerrors.Wrap(clerrors.CodeConfigInvalid, message,
+		i18n.T("Pass an allowed project_id where supported, or ask the operator to check the server configuration.", "Передайте разрешённый project_id, если инструмент его принимает, или попросите оператора проверить настройки сервера."), tools.ErrProjectNotAllowed)
 }
 
 // runMCPStdio serves the stdio transport.
@@ -585,32 +621,10 @@ type healthFailure struct {
 }
 
 func (h healthFailure) Error() string {
-	return i18n.Tf("%s: %s", "%s: %s", h.target, healthClass(h.err))
+	return i18n.Tf("%s: %s", "%s: %s", h.target, clerrors.NetworkFailureClass(h.err))
 }
 
 func (h healthFailure) Unwrap() error { return h.err }
-
-// healthClass names the class of the failure of a request: words of evo,
-// none of the text of the error.
-func healthClass(err error) string {
-	var dns *net.DNSError
-	var cert *tls.CertificateVerificationError
-	var timeout interface{ Timeout() bool }
-	switch {
-	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()):
-		return i18n.T("no answer in time", "нет ответа за отведённое время")
-	case errors.As(err, &dns):
-		return i18n.T("the host does not resolve", "имя хоста не разрешается")
-	case errors.Is(err, syscall.ECONNREFUSED):
-		return i18n.T("connection refused", "в соединении отказано")
-	case errors.As(err, &cert):
-		return i18n.T("the TLS certificate is not trusted", "сертификат TLS не доверенный")
-	case strings.Contains(err.Error(), "Location header"):
-		// The one class read from the text: net/http gives no type for it.
-		return i18n.T("the address of a redirect does not parse", "адрес перенаправления не разбирается")
-	}
-	return i18n.T("the request failed", "запрос не выполнен")
-}
 
 func newMCPHealthcheckCmd() *cobra.Command {
 	var url string
