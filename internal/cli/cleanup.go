@@ -48,7 +48,7 @@ func newCleanupCmd() *cobra.Command {
 			}
 			for _, r := range items {
 				rows := [][]string{{"receipt_id", r.ReceiptID}, {"deployment_id", r.DeploymentID}, {"kind", r.Kind}}
-				for _, field := range [][]string{{"project_id", r.ProjectID}, {"vm_id", r.VMID}, {"vm_name", r.VMName}, {"name", r.Name}, {"attempt", r.Attempt}, {"address_id", r.AddressID}, {"address", r.Address}} {
+				for _, field := range [][]string{{"project_id", r.ProjectID}, {"vm_id", r.VMID}, {"region", r.Region}, {"vm_name", r.VMName}, {"name", r.Name}, {"attempt", r.Attempt}, {"address_id", r.AddressID}, {"address", r.Address}} {
 					if field[1] != "" {
 						rows = append(rows, field)
 					}

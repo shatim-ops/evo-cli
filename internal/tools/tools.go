@@ -1790,12 +1790,10 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 				return s.addressQuestion(ctx, "deploy", eng, ask, map[string]any{"log": buf.String()}), false
 			}
 
-			result := map[string]any{"log": buf.String()}
+			result := deployResultFields(deployment)
+			result["log"] = buf.String()
 			if record := &deployment.Record; record.VMID != "" {
-				result["deploy_action"] = deployment.Action
 				result["deployment"] = record
-				result["vm_id"] = record.VMID
-				result["region"] = record.Region
 			}
 			deployPortsOnlyFromGroups(result, eng.PortsOnlyFromGroups())
 			var going *engine.InProgress
@@ -2071,10 +2069,23 @@ func (s *Registry) deployLive(ctx context.Context, args, overrides map[string]an
 			return c.ask(ctx, answer, redeploy)
 		},
 	})
+	fields := deployResultFields(deployment)
 	if err != nil {
-		return failed(ctx, err, deployFields(err, nil)), true
+		return failed(ctx, err, deployFields(err, fields)), true
 	}
-	return toJSON(map[string]any{"status": "ok", "vm_id": deployment.Record.VMID, "region": deployment.Record.Region, "deploy_action": deployment.Action}), false
+	fields["status"] = "ok"
+	return toJSON(fields), false
+}
+
+// Use the result captured under the state lock, including on partial failure.
+func deployResultFields(result engine.DeployResult) map[string]any {
+	fields := map[string]any{}
+	if result.Record.VMID != "" {
+		fields["vm_id"] = result.Record.VMID
+		fields["region"] = result.Record.Region
+		fields["deploy_action"] = result.Action
+	}
+	return fields
 }
 
 // deployFields adds to fields of a deploy error answer the argument of a
@@ -3114,7 +3125,8 @@ func (s *Registry) handleDestroy(ctx context.Context, args map[string]any) (stri
 				}
 				return errAnswer(err, fields), true
 			}
-			out := map[string]any{"status": "ok", "log": buf.String(), "deleted_vm": result.VMID, "cleanup_pending": result.CleanupPending}
+			out := destroyResultFields(result)
+			out["log"] = buf.String()
 			if result.CleanupPending {
 				if pending, _ := eng.PendingFloatingIPReceipts(""); len(pending) > 0 {
 					out["hint"] = receiptHint(ctx)
@@ -3179,11 +3191,22 @@ func (s *Registry) destroyLive(ctx context.Context, c *Caller) (string, bool) {
 	if err != nil {
 		return failed(ctx, err, destroyErrorFields(err, result)), true
 	}
-	out := map[string]any{"status": "ok", "deleted_vm": result.VMID, "cleanup_pending": result.CleanupPending}
+	out := destroyResultFields(result)
 	if result.RuleCleanupPending {
 		appendCleanupHint(out, sgrules.RuleRetryHint())
 	}
 	return toJSON(out), false
+}
+
+func destroyResultFields(result engine.DestroyResult) map[string]any {
+	out := map[string]any{"status": "ok", "deleted_vm": result.VMID, "cleanup_pending": result.CleanupPending}
+	if result.CleanupPending && result.VMID != "" {
+		out["vm_id"] = result.VMID
+	}
+	if len(result.UnconfirmedFloatingIPIDs) > 0 {
+		out["lost_floating_ip_ids_unconfirmed"] = result.UnconfirmedFloatingIPIDs
+	}
+	return out
 }
 
 // Populate errors from the operation under the state lock, after consent.
@@ -3197,6 +3220,9 @@ func destroyErrorFields(err error, result engine.DestroyResult) map[string]any {
 	}
 	if result.FloatingIPID != "" {
 		fields["floating_ip_id"] = result.FloatingIPID
+	}
+	if len(result.UnconfirmedFloatingIPIDs) > 0 {
+		fields["lost_floating_ip_ids_unconfirmed"] = result.UnconfirmedFloatingIPIDs
 	}
 	if stderrors.Is(err, engine.ErrDeletionUnconfirmed) {
 		fields["status"] = "partial"
@@ -3701,20 +3727,13 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			}
 		}
 		// An unresolved create stays on the deployment until its own address is gone.
-		var lostReleased, lostMissing []string
+		var lostReleased, lostMissing, unconfirmedIDs []string
 		var extraPending bool
 		if releaseIP {
-			var rel, miss []state.LostFloatingIP
-			lerr, werr := withAddressMarks(statePath, func(sf *state.File) (err error) {
-				vmName := firstNonEmptyStr(fipRec.VMName, target.Name)
-				scoped := fipRec
-				scoped.VMName = vmName
-				if err := eng.CheckDestroyReceipt(sf, &scoped, projectID); err != nil {
-					return err
-				}
-				rel, miss, err = floatingip.Release(ctx, eng.Cloud, sf, projectID, vmName, target.ID, fipRec.FloatingIPID)
-				return err
-			})
+			scoped := fipRec
+			scoped.VMName = firstNonEmptyStr(fipRec.VMName, target.Name)
+			rel, miss, ids, lerr := releaseTargetAddresses(ctx, eng, scoped, projectID, trackedRequests)
+			unconfirmedIDs = ids
 			for _, m := range rel {
 				lostReleased = append(lostReleased, m.Name)
 				msg += i18n.Tf("; released floating IP %s, requested with no answer from the cloud",
@@ -3726,7 +3745,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					"; floating IP %s, запрошенный %s без ответа облака, в списке не найден. Квитанция сохранена. Перед решением об освобождении сверьте запрос и ID адреса в облаке",
 					m.Name, m.RequestedAt.UTC().Format(time.RFC3339))
 			}
-			if lerr = stderrors.Join(lerr, werr); lerr != nil {
+			if lerr != nil {
 				extraPending = true
 				msg += i18n.Tf("; cleanup of the floating IPs requested with no answer is unconfirmed (%v)",
 					"; уборка floating IP, запрошенных без ответа облака, не подтверждена (%v)", lerr)
@@ -3827,6 +3846,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		if fipLeft || extraPending || receiptPending || len(rules.Failed) > 0 || stateErr != nil || uncheckedErr != nil || len(lostMissing) > 0 {
 			out["cleanup_pending"] = true
+			out["vm_id"] = target.ID
 		}
 		if alreadyGone {
 			out["status"] = "already_deleted"
@@ -3836,6 +3856,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		if len(lostMissing) > 0 {
 			out["lost_floating_ips_not_found"] = lostMissing
+		}
+		if len(unconfirmedIDs) > 0 {
+			out["lost_floating_ip_ids_unconfirmed"] = unconfirmedIDs
 		}
 		if len(rules.Closed) > 0 {
 			msg += i18n.T("; closed ports ", "; закрыты порты ") + strings.Join(rules.Closed, ",")

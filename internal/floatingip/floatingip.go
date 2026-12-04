@@ -274,6 +274,17 @@ func Of(sf *state.File, projectID, vmName, vmID string) []state.LostFloatingIP {
 	return out
 }
 
+// ReceiptIDs lists each known address ID once, in receipt order.
+func ReceiptIDs(marks []state.LostFloatingIP) []string {
+	var ids []string
+	for _, mark := range marks {
+		if mark.ID != "" && !slices.Contains(ids, mark.ID) {
+			ids = append(ids, mark.ID)
+		}
+	}
+	return ids
+}
+
 // Settle recovers one address whose description matches the local create
 // receipt. Without this evidence the mark stays for a person to reconcile.
 func Settle(ctx context.Context, cloud provision.CloudAPI, sf *state.File, projectID, vmName, vmID string,

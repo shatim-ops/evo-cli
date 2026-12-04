@@ -7,6 +7,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -31,15 +32,41 @@ func withAddressMarks(statePath string, reserve func(sf *state.File) error) (rer
 	}
 	before := slices.Clone(sf.LostFloatingIPs)
 	rerr = reserve(sf)
-	after := sf.LostFloatingIPs
+	return rerr, saveAddressMarks(statePath, before, sf.LostFloatingIPs)
+}
+
+func saveAddressMarks(path string, before, after []state.LostFloatingIP) error {
 	if len(before) == 0 && len(after) == 0 {
-		return rerr, nil
+		return nil
 	}
-	werr = state.Update(statePath, stateLockWait, func(f *state.File) error {
+	return state.Update(path, stateLockWait, func(f *state.File) error {
 		floatingip.Apply(f, before, after)
 		return nil
 	})
-	return rerr, werr
+}
+
+// releaseTargetAddresses keeps the IDs of receipts that could not be settled
+// in this directory, including when their cloud check succeeded but saving failed.
+func releaseTargetAddresses(ctx context.Context, eng *engine.Engine, rec state.DeploymentRecord, project string, approved []state.LostFloatingIP) (released, missing []state.LostFloatingIP, ids []string, err error) {
+	path := state.DefaultPath(eng.StateDir)
+	sf, err := state.Read(path)
+	if err != nil {
+		return nil, nil, floatingip.ReceiptIDs(approved), err
+	}
+	if err := eng.CheckDestroyReceipt(sf, &rec, project); err != nil {
+		// The refreshed snapshot can contain another profile's receipts.
+		current := floatingip.ReceiptIDs(floatingip.Of(sf, project, rec.VMName, rec.VMID))
+		ids = slices.DeleteFunc(floatingip.ReceiptIDs(approved), func(id string) bool { return !slices.Contains(current, id) })
+		return nil, nil, ids, err
+	}
+	before := slices.Clone(sf.LostFloatingIPs)
+	released, missing, err = floatingip.Release(ctx, eng.Cloud, sf, project, rec.VMName, rec.VMID, rec.FloatingIPID)
+	saveErr := saveAddressMarks(path, before, sf.LostFloatingIPs)
+	remaining := floatingip.Of(sf, project, rec.VMName, rec.VMID)
+	if saveErr != nil {
+		remaining = append(remaining, released...)
+	}
+	return released, missing, floatingip.ReceiptIDs(remaining), errors.Join(err, saveErr)
 }
 
 // addressAsked is the question a call that would reserve a floating IP
