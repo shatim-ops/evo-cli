@@ -739,12 +739,12 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "whoami",
-			Description: "Show the profile, masked access key ID, credential and project sources, project_id, IAM token expiry and cache status. Read-only. roles and key_expires_at describe project access and key expiry (roles_note or key_term_note when unknown). key_expires_soon warns within 5 days. With --allow-project, skip the organization inventory and omit visible_projects. With no permitted default, roles_project_id identifies the project checked. Otherwise visible_projects is available when the organization lists projects. Fails with AUTH_REQUIRED, AUTH_FAILED or CONFIG_INVALID.",
+			Description: "Show the profile, masked access key ID, credential and project sources, project_id, IAM token expiry and cache status. Read-only. roles and key_expires_at describe project access and key expiry (roles_note or key_term_note when unknown). key_expires_soon warns within 5 days. With --allow-project, skip the organization inventory and omit visible_projects. With no permitted default, roles_project_id identifies the project checked. Otherwise visible_projects is available when the organization lists projects. Fails with AUTH_REQUIRED, AUTH_FAILED or CONFIG_INVALID. Call it first when calls fail with an authentication error or land in an unexpected project.",
 			InputSchema: objSchema(nil),
 		},
 		{
 			Name:        "doctor",
-			Description: "Check configuration, IAM and Compute reachability, key roles and expiry, and pending operations. Returns ok and checks with name, status, detail and HTTP status where available. Any response from an API root shows reachability. With --allow-project, check records in their permitted projects and skip the organization inventory. Read-only for the cloud. A verified outcome can close a local intent even with --read-only. A failed check returns checks and an error (CONFIG_INVALID or API_UNREACHABLE). Over HTTP, use whoami or ask the operator to run evo doctor.",
+			Description: "Check the setup the tools use, including configuration, IAM and Compute reachability, key roles and expiry, and pending operations. Returns ok and checks with name, status, detail and HTTP status where available. Any response from an API root shows reachability. With --allow-project, check records in their permitted projects and skip the organization inventory. Read-only for the cloud. A verified outcome can close a local intent even with --read-only. A failed check returns checks and an error (CONFIG_INVALID or API_UNREACHABLE). Over HTTP, use whoami or ask the operator to run evo doctor.",
 			InputSchema: objSchema(nil),
 		},
 		{

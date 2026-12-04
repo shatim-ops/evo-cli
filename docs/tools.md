@@ -42,7 +42,7 @@
 |---|---|---|---|---|---|
 | `agent_skill` | `evo agent skill` | нет | — | Read the card of a tool group: its tools, where their ids come from, what deletes what a create made, what to wait with, and the group's notes. | Карточка группы инструментов для агента |
 | `whoami` | `evo whoami` | нет | — | Show the profile, masked access key ID, credential and project sources, project_id, IAM token expiry and cache status. | Активный профиль и проверка его ключа |
-| `doctor` | `evo doctor` | нет | — | Check configuration, IAM and Compute reachability, key roles and expiry, and pending operations. | Проверить настройки, ключ доступа и связь с API |
+| `doctor` | `evo doctor` | нет | — | Check the setup the tools use, including configuration, IAM and Compute reachability, key roles and expiry, and pending operations. | Проверить настройки, ключ доступа и связь с API |
 | `history` | `evo history` | нет | — | Read this folder's cloud change journal. | Что evo изменил в облаке из этой папки состояния (журнал изменений) |
 
 ## backup
