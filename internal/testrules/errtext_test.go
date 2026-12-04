@@ -44,20 +44,16 @@ var englishWraps = map[string]string{
 }
 
 // englishOnlyErrorTexts lists the exact documented error texts outside
-// internal/mcp that never reach the Russian CLI surface as evo prose (D6):
+// internal/mcp that never reach the Russian CLI surface (D6):
 //   - internal/login/idtoken.go:Config.jwk is an unexported helper whose error
-//     text is discarded by verifyIDToken in favor of localized eIDToken;
-//   - internal/provision/console.go:hiddenValue ("hidden") is the JSON value
-//     redaction mask substituted for VM console URLs inside raw API bodies.
+//     text is discarded by verifyIDToken in favor of localized eIDToken.
 //
-// Any new English text in these functions, any extra occurrence, any stale
+// Any new English text in either function, any extra occurrence, any stale
 // entry, or any cloud status format ("... API %d") fails the test.
 var englishOnlyErrorTexts = map[string]int{
-	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwk":                           1,
-	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwks":                          1,
-	"internal/login/idtoken.go\tConfig.jwk\tmessage\tno key ":                       1,
-	"internal/provision/adapter.go\tCloudRuAdapter.CreateVM\tmessage\thidden":       1,
-	"internal/provision/adapter.go\tCloudRuAdapter.computeRequest\tmessage\thidden": 3,
+	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwk":     1,
+	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwks":    1,
+	"internal/login/idtoken.go\tConfig.jwk\tmessage\tno key ": 1,
 }
 
 func cloudStatusFormat(s string) bool {
@@ -795,9 +791,6 @@ func (s *exprScope) constString(expr ast.Expr, seen map[scopeKey]bool) (string, 
 				if !okFmt {
 					return "", false
 				}
-				if len(e.Args) == 1 {
-					return formatStr, true
-				}
 				fmtArgs := make([]any, 0, len(e.Args)-1)
 				for _, a := range e.Args[1:] {
 					part, ok := s.constString(a, seen)
@@ -1062,7 +1055,10 @@ func (s *exprScope) extractLiterals(
 			}
 		case "fmt.Sprintf":
 			if len(e.Args) >= 1 {
-				s.extractLiterals(e.Args[0], false, inI18n, seen, emit)
+				unescapeEmit := func(text string, pos token.Pos, fmtArg, i18n bool) {
+					emit(strings.ReplaceAll(text, "%%", "%"), pos, fmtArg, i18n)
+				}
+				s.extractLiterals(e.Args[0], false, inI18n, seen, unescapeEmit)
 				argMode := s.formatHasText(e.Args[0])
 				for _, a := range e.Args[1:] {
 					s.extractLiterals(a, argMode, inI18n, seen, emit)
@@ -1070,7 +1066,10 @@ func (s *exprScope) extractLiterals(
 			}
 		case "fmt.Fprintf":
 			if len(e.Args) >= 2 {
-				s.extractLiterals(e.Args[1], false, inI18n, seen, emit)
+				unescapeEmit := func(text string, pos token.Pos, fmtArg, i18n bool) {
+					emit(strings.ReplaceAll(text, "%%", "%"), pos, fmtArg, i18n)
+				}
+				s.extractLiterals(e.Args[1], false, inI18n, seen, unescapeEmit)
 				argMode := s.formatHasText(e.Args[1])
 				for _, a := range e.Args[2:] {
 					s.extractLiterals(a, argMode, inI18n, seen, emit)
@@ -1139,7 +1138,7 @@ func (s *exprScope) extractLiterals(
 							seen[key] = true
 							defer delete(seen, key)
 							for _, w := range owner.builderWrites[id.Name] {
-								s.extractLiterals(w, false, inI18n, seen, emit)
+								s.extractLiterals(w, inFormatArg, inI18n, seen, emit)
 							}
 						} else if owner == nil && s.pkg != nil && len(s.pkg.builderWrites[id.Name]) > 0 {
 							seen[key] = true
@@ -1149,7 +1148,7 @@ func (s *exprScope) extractLiterals(
 								if w.scope != nil {
 									target = w.scope
 								}
-								target.extractLiterals(w.expr, false, inI18n, seen, emit)
+								target.extractLiterals(w.expr, inFormatArg, inI18n, seen, emit)
 							}
 						}
 					}
@@ -1501,7 +1500,10 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 					}
 				case callee == "fmt.Sprintf" && len(e.Args) >= 1:
 					f0, ok0 := scope.constString(e.Args[0], map[scopeKey]bool{})
-					if !(ok0 && cloudStatusFormat(f0)) {
+					f0Unescaped := strings.ReplaceAll(f0, "%%", "%")
+					if ok0 && !cloudStatusFormat(f0) && cloudStatusFormat(f0Unescaped) {
+						report("cloud status", f0Unescaped, e.Pos())
+					} else if !(ok0 && cloudStatusFormat(f0)) {
 						if v, ok := scope.constString(e, map[scopeKey]bool{}); ok && cloudStatusFormat(v) {
 							report("cloud status", v, e.Pos())
 						}
@@ -2011,6 +2013,9 @@ import (
 		{"cloud-status-via-add-assign", "internal/vpc", `func f() error { msg := "VPC API "; msg += "%d"; return fmt.Errorf(msg, 500) }`, true},
 		{"cloud-status-via-sprint", "internal/vpc", `func f() error { return fmt.Errorf(fmt.Sprint("VPC API ", "%d"), 500) }`, true},
 		{"cloud-status-via-sprintf", "internal/vpc", `func f() error { return fmt.Errorf(fmt.Sprintf("%s %s", "VPC API", "%d"), 500) }`, true},
+		{"cloud-status-via-sprintf-escaped-percent", "internal/vpc", `func f() error { return fmt.Errorf(fmt.Sprintf("VPC API %%d"), 500) }`, true},
+		{"cloud-status-via-sprintf-escaped-percent-local-var", "internal/vpc", `func f() error { msg := fmt.Sprintf("VPC API %%d"); return fmt.Errorf(msg, 500) }`, true},
+		{"cloud-status-via-sprintf-escaped-percent-runtime-arg", "internal/vpc", `func f(s string) error { return fmt.Errorf(fmt.Sprintf("VPC API %%d: %s", s), 500) }`, true},
 		{"cloud-status-via-join", "internal/vpc", `func f() error { return fmt.Errorf(strings.Join([]string{"VPC API", "%d"}, " "), 500) }`, true},
 		{"cloud-status-via-join-local-slice", "internal/vpc", `func f() error { parts := []string{"VPC API", "%d"}; return fmt.Errorf(strings.Join(parts, " "), 500) }`, true},
 		{"cloud-status-via-join-appended-slice", "internal/vpc", `func f() error { parts := []string{"VPC API"}; parts = append(parts, "%d"); return fmt.Errorf(strings.Join(parts, " "), 500) }`, true},

@@ -42,13 +42,39 @@ import (
 // not make it a command or a service response.
 var contractionMarks = strings.NewReplacer("'", "", "’", "")
 
-var commandOrURL = sync.OnceValue(func() *regexp.Regexp {
-	commands := []string{"helm install", "get pods -A", "docker login", "evo stack apply", "evo project use", "evo project list", "evo tools describe", "evo s3 keys create", "evo cleanup receipts", "evo cleanup resolve", "evo configure", "evo login"}
+var documentedHeading = regexp.MustCompile(`(?m)^## (evo \S[^\r\n]*)$`)
+
+var knownCLICommands = sync.OnceValue(func() []string {
+	seen := map[string]bool{}
+	var commands []string
+	add := func(cmd string) {
+		cmd = strings.TrimSpace(cmd)
+		if cmd != "" && !seen[cmd] {
+			seen[cmd] = true
+			commands = append(commands, cmd)
+		}
+	}
+	for _, cmd := range []string{"helm install", "kubectl get pods -A", "get pods -A", "docker compose up", "compose up", "docker login", "evo stack apply", "evo project use", "evo project list", "evo tools describe", "evo tools list", "evo tools call", "evo s3 keys create", "evo cleanup receipts", "evo cleanup resolve", "evo configure", "evo login"} {
+		add(cmd)
+	}
 	for name := range cliSpecs {
-		commands = append(commands, cliCommand(name))
+		add(cliCommand(name))
+	}
+	if data, err := os.ReadFile(filepath.Join("..", "..", "docs", "commands.md")); err == nil {
+		for _, m := range documentedHeading.FindAllSubmatch(data, -1) {
+			add(string(m[1]))
+		}
 	}
 	sort.Slice(commands, func(i, j int) bool { return len(commands[i]) > len(commands[j]) })
-	return regexp.MustCompile(`https?://\S+|\b(?:` + strings.Join(commands, "|") + `)\b`)
+	escaped := make([]string, len(commands))
+	for i, cmd := range commands {
+		escaped[i] = regexp.QuoteMeta(cmd)
+	}
+	return escaped
+})
+
+var commandOrURL = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`https?://\S+|\b(?:` + strings.Join(knownCLICommands(), "|") + `)\b`)
 })
 
 // foreignRE is the text of the API, of Go and of the S3 library a message
@@ -313,15 +339,73 @@ func plainWord(w string) bool {
 	return true
 }
 
+var cliArgToken = regexp.MustCompile(`^(?:--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=\S+)?|<[a-z][a-z0-9_.-]*>|[A-Za-z0-9][A-Za-z0-9._:,/=-]*)$`)
+
+var verbatimCommandPrefix = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^(?:` + strings.Join(knownCLICommands(), "|") + `)\b`)
+})
+
+func isCommandProseStopword(w string) bool {
+	switch w {
+	case "and", "or", "to", "for", "with", "from", "the", "in", "on", "at", "by",
+		"failed", "error", "retry", "again", "later", "first", "now", "please", "check":
+		return true
+	}
+	return false
+}
+
 func isVerbatimCommandOrURL(s string) bool {
-	stripped := commandOrURL().ReplaceAllString(s, "")
-	if stripped == s {
+	trimmed := strings.TrimSpace(s)
+	trimmed = strings.TrimRight(trimmed, ".,;")
+	trimmed = strings.TrimSpace(trimmed)
+	for _, pair := range [][2]string{{"`", "`"}, {"'", "'"}, {"\"", "\""}, {"«", "»"}, {"(", ")"}} {
+		if strings.HasPrefix(trimmed, pair[0]) && strings.HasSuffix(trimmed, pair[1]) && len(trimmed) >= len(pair[0])+len(pair[1]) {
+			trimmed = strings.TrimSpace(trimmed[len(pair[0]) : len(trimmed)-len(pair[1])])
+		}
+	}
+	if trimmed == "" {
 		return false
 	}
-	for _, r := range stripped {
-		if !unicode.IsSpace(r) && !strings.ContainsRune("`'\"«».,;()", r) {
+	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
+		return !strings.ContainsAny(trimmed, " \t\r\n")
+	}
+	loc := verbatimCommandPrefix().FindStringIndex(trimmed)
+	if loc == nil || loc[0] != 0 {
+		return false
+	}
+	rest := strings.TrimSpace(trimmed[loc[1]:])
+	if rest == "" {
+		return true
+	}
+	if !strings.HasPrefix(trimmed, "evo ") {
+		return false
+	}
+	consecutivePlain := 0
+	totalPlain := 0
+	prevWasFlag := false
+	for _, tok := range strings.Fields(rest) {
+		tok = strings.Trim(tok, "'\"`")
+		if !cliArgToken.MatchString(tok) {
 			return false
 		}
+		if strings.HasPrefix(tok, "-") {
+			consecutivePlain = 0
+			prevWasFlag = !strings.Contains(tok, "=")
+			continue
+		}
+		if plainWord(tok) {
+			if isCommandProseStopword(strings.ToLower(tok)) || (unicode.IsUpper(rune(tok[0])) && !prevWasFlag) {
+				return false
+			}
+			consecutivePlain++
+			totalPlain++
+			if consecutivePlain > 1 || totalPlain > 2 {
+				return false
+			}
+		} else {
+			consecutivePlain = 0
+		}
+		prevWasFlag = false
 	}
 	return true
 }
@@ -371,6 +455,7 @@ func TestQA11_CloudSegment(t *testing.T) {
 		{"quoted-cloud-reply-in-ru-frame", clerrors.CodeAPIError, "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: «Instance type by resources not found»", ""},
 		{"wrapped-quoted-cloud-reply-in-ru-frame", clerrors.CodeAPIError, "список DNS-записей: Cloud.ru отклонил запрос (dns API 500). Ответ облака: «Request failed»", ""},
 		{"quoted-service-reply-in-ru-frame", clerrors.CodeAPIError, "Сервис ответил: «Request failed»", ""},
+		{"single-word-english-segment-compose", clerrors.CodeComposeInvalid, "Failed: в compose-файле ошибка YAML", "Failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := answerLanguageIssue(i18n.RU, tc.reason, "error", tc.msg, nil); got != tc.want {
@@ -383,7 +468,13 @@ func TestQA11_CloudSegment(t *testing.T) {
 		name, hint, want string
 	}{
 		{"command-only-hint", "evo login", ""},
+		{"command-with-arg-hint", "evo vm get my-vm", ""},
+		{"command-with-flag-and-arg-hint", "evo vm get web --format json", ""},
+		{"command-from-docs-ar-hint", "evo ar get my-registry", ""},
 		{"quoted-command-only-hint", "`evo vm list`.", ""},
+		{"call-tools-prose-hint", "call tools", "call tools"},
+		{"command-followed-by-prose-hint", "evo login failed", "missing Russian context"},
+		{"command-followed-by-two-word-prose-hint", "evo login and retry", "and retry"},
 		{"english-phrase-hint", "Request failed", "Request failed"},
 		{"single-word-english-hint", "Retry!", "missing Russian context"},
 	} {
@@ -542,6 +633,9 @@ func TestQA11_RefusalWorlds(t *testing.T) {
 				errMsg, _ := m["error"].(string)
 				if !failed || reason == "" || (code != "" && reason != code) || errMsg == "" {
 					t.Fatalf("unexpected tool response: %s", text)
+				}
+				if issue := apiLanguageIssue(lang, apiErrorPrefix(errMsg)); issue != "" {
+					t.Errorf("%s error %q: %s", reason, errMsg, issue)
 				}
 				for field, val := range answerLanguageFields(m) {
 					if issue := answerLanguageIssue(lang, reason, field, val, callArgs); issue != "" {
@@ -883,7 +977,30 @@ func answerLanguageIssue(lang, reason, field, text string, args map[string]any) 
 		if strings.TrimSpace(orig) != "" && !hasCyrillic(text) {
 			return "missing Russian context"
 		}
-		return englishPhraseInCLIText(text)
+		if phrase := englishPhraseInCLIText(text); phrase != "" {
+			return phrase
+		}
+		frameHasCyrillic := hasCyrillic(text)
+		for rest := text; rest != ""; {
+			var seg string
+			seg, rest, _ = cutErrorSegment(rest)
+			seg = strings.TrimSpace(seg)
+			if seg == "" || hasCyrillic(seg) || strings.Contains(seg, ",") || isVerbatimCommandOrURL(seg) {
+				continue
+			}
+			if frameHasCyrillic && isAllowedProductSegment(seg) {
+				continue
+			}
+			cleaned := commandOrURL().ReplaceAllString(apiProductName.ReplaceAllString(seg, " "), " ")
+			for _, tok := range strings.Fields(cleaned) {
+				w := strings.Trim(tok, "<([{«\"'`>,.;:!?)]}…»")
+				plain := contractionMarks.Replace(w)
+				if plainWord(plain) && unicode.IsUpper(rune(plain[0])) {
+					return seg
+				}
+			}
+		}
+		return ""
 	}
 	if field == "hint" || field == "cleanup_hint" || field == "next" || field == "note" || field == "warning" {
 		if strings.TrimSpace(text) != "" && !hasCyrillic(text) && !isVerbatimCommandOrURL(text) {
