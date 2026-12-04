@@ -81,3 +81,32 @@ func TestRefusedTokenGoesOnceMoreWithTheRenewedOne(t *testing.T) {
 		}
 	}
 }
+
+func TestReadAttemptLimitIncludesTokenRenewal(t *testing.T) {
+	OnTokenRenewed(func(context.Context, string) (string, bool) { return "fresh", true })
+	t.Cleanup(func() { OnTokenRenewed(nil) })
+	for _, tc := range []struct {
+		limit  int
+		status int
+		tokens string
+	}{
+		{1, http.StatusUnauthorized, "old"},
+		{2, http.StatusOK, "old fresh"},
+	} {
+		ctx, attempts := LimitReadAttempts(context.Background(), tc.limit)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://svc.example.invalid/v1/x", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer old")
+		base := &refusing{refused: map[string]bool{"old": true}}
+		resp, err := (&Transport{Base: base}).RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.status || strings.Join(base.sent, " ") != tc.tokens || attempts() != len(base.sent) {
+			t.Errorf("limit %d: status %d, tokens %q, attempts %d", tc.limit, resp.StatusCode, base.sent, attempts())
+		}
+	}
+}

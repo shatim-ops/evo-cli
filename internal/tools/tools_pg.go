@@ -85,11 +85,19 @@ func (s *Registry) pgClientEng(ctx context.Context) (*postgresql.Client, *engine
 	if err != nil {
 		return nil, nil, err
 	}
-	tok, err := eng.Auth.Token(ctx)
+	cli, err := pgClientForEngine(ctx, eng)
 	if err != nil {
 		return nil, nil, err
 	}
-	return postgresql.New(tok.Value, eng.Config.ProjectID, ""), eng, nil
+	return cli, eng, nil
+}
+
+func pgClientForEngine(ctx context.Context, eng *engine.Engine) (*postgresql.Client, error) {
+	tok, err := eng.Auth.Token(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return postgresql.New(tok.Value, eng.Config.ProjectID, ""), nil
 }
 
 func pgInt(args map[string]any, key string, def int) int {
