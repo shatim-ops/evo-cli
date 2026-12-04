@@ -387,9 +387,7 @@ func (c *valCollector) collectSets(sets []string) {
 				if nk == PairValue {
 					g.vals = append(g.vals, cands)
 				} else {
-					for _, v := range cands {
-						g.names = append(g.names, v)
-					}
+					g.names = append(g.names, cands...)
 				}
 			}
 			if NonSecretBool("k8s_helm", leaf, false) {
