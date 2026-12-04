@@ -266,15 +266,20 @@ check "ссылка .zfunc -> каталог плагина пропущена" 
 check "при ссылке .zfunc -> плагин _evo создан в site-functions" test -f "$h/.local/share/zsh/site-functions/_evo"
 
 # Резервный каталог .local/share/zsh/site-functions, являющийся символической
-# ссылкой на каталог плагина, также не получает _evo и не меняет ~/.zshrc.
+# ссылкой на каталог плагина, не перезаписывается при установке и не теряет
+# плагинный _evo при --uninstall.
 h="$work/home-site-plugin-sym"
 mkdir -p "$h/.zsh/plugins/zsh-completions/src" "$h/.local/share/zsh"
+"$work/pkg/evo" completion zsh >"$h/.zsh/plugins/zsh-completions/src/_evo"
+cp "$h/.zsh/plugins/zsh-completions/src/_evo" "$work/plugin-evo.before"
 printf '# untouched\n' >"$h/.zshrc"
 cp "$h/.zshrc" "$work/site-sym.before"
 ln -s "$h/.zsh/plugins/zsh-completions/src" "$h/.local/share/zsh/site-functions"
 sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp"
-check "резервная ссылка site-functions -> плагин пропущена" test ! -e "$h/.zsh/plugins/zsh-completions/src/_evo"
+check "резервная ссылка site-functions -> плагин не изменена при установке" cmp -s "$h/.zsh/plugins/zsh-completions/src/_evo" "$work/plugin-evo.before"
 check "при резервной ссылке site-functions -> плагин ~/.zshrc не тронут" cmp -s "$h/.zshrc" "$work/site-sym.before"
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp" -- --uninstall
+check "резервная ссылка site-functions -> плагин сохраняет _evo после --uninstall" cmp -s "$h/.zsh/plugins/zsh-completions/src/_evo" "$work/plugin-evo.before"
 
 # XDG_DATA_HOME с буквальным символом $ в имени каталога: напечатанная строка
 # не раскрывает $DOLLAR повторно, и новый zsh находит фактический файл _evo.

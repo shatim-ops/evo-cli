@@ -170,6 +170,27 @@ canon_path_dir() {
 	printf '%s\n' "${cpd_phys%/}${cpd_rel}"
 }
 
+# zsh_plugin_path path: путь указывает на каталог менеджера плагинов zsh.
+zsh_plugin_path() {
+	case "${1%/}/" in
+	*/plugins/* | */.oh-my-zsh/* | */.zim/* | */.zplug/* | */.zinit/* | */.zi/* | */.antigen/* | */.antidote/*)
+		return 0
+		;;
+	esac
+	return 1
+}
+
+# is_zsh_plugin_dir dir: исходный или канонический физический путь каталога
+# ведёт в каталог стороннего плагина zsh.
+is_zsh_plugin_dir() {
+	[ -n "${1:-}" ] || return 1
+	if zsh_plugin_path "$1"; then
+		return 0
+	fi
+	izp_phys=$(canon_path_dir "$1") || return 0
+	zsh_plugin_path "$izp_phys"
+}
+
 # zsh_own_dir_at cand home conf data zdot: проверка пути cand относительно
 # заданных базовых каталогов home, conf, data и zdot (без каталогов плагинов и
 # сторонних приложений).
@@ -180,8 +201,11 @@ zsh_own_dir_at() {
 	zoa_data=${4%/}
 	zoa_dot=${5%/}
 	[ -n "$zoa_cand" ] && [ -n "$zoa_home" ] || return 1
+	if zsh_plugin_path "$zoa_cand"; then
+		return 1
+	fi
 	case "$zoa_cand/" in
-	*/plugins/* | */.oh-my-zsh/* | */.zim/* | */.zplug/* | */.zinit/* | */.zi/* | */.antigen/* | */.antidote/* | */.docker/*)
+	*/.docker/*)
 		return 1
 		;;
 	esac
@@ -246,13 +270,6 @@ zsh_own_dir() {
 	[ -n "${1:-}" ] && [ -d "$1" ] && [ -w "$1" ] && zsh_target_dir_safe "$1"
 }
 
-# comp_manifest: список контрольных сумм файлов автодополнения, установленных
-# самим install.sh (позволяет точно распознавать нетронутые файлы evo без
-# добавления меток внутрь самих файлов автодополнения).
-comp_manifest() {
-	echo "${XDG_STATE_HOME:-$HOME/.local/state}/$BINARY/completions.sha256"
-}
-
 # same_file_bytes f1 f2: побайтовое совпадение двух обычных (не ссылочных) файлов.
 same_file_bytes() {
 	[ ! -L "$1" ] && [ -f "$1" ] && [ ! -d "$1" ] || return 1
@@ -267,10 +284,16 @@ same_file_bytes() {
 }
 
 # manifest_matches file: обычный файл совпадает с контрольной суммой, записанной
-# install.sh при установке этого файла.
+# install.sh при установке этого файла (символические ссылки в пути состояния
+# не читаются).
 manifest_matches() {
 	[ ! -L "$1" ] && [ -f "$1" ] && [ ! -d "$1" ] || return 1
-	mm_mf=$(comp_manifest)
+	mm_parent=${XDG_STATE_HOME:-$HOME/.local/state}
+	mm_parent=${mm_parent%/}
+	[ -n "$mm_parent" ] && [ ! -L "$mm_parent" ] && [ -d "$mm_parent" ] || return 1
+	mm_dir="$mm_parent/$BINARY"
+	[ ! -L "$mm_dir" ] && [ -d "$mm_dir" ] || return 1
+	mm_mf="$mm_dir/completions.sha256"
 	[ ! -L "$mm_mf" ] && [ -f "$mm_mf" ] && [ ! -d "$mm_mf" ] || return 1
 	mm_sum=$(sha256_of "$1") || return 1
 	MM_SUM=$mm_sum MM_PATH=$1 awk '
@@ -279,18 +302,29 @@ manifest_matches() {
 	' "$mm_mf" 2>/dev/null
 }
 
-# manifest_record sum file: атомарно сохранить запись «sha256 путь» в манифесте.
+# manifest_record sum file: атомарно сохранить запись «sha256 путь» в манифесте
+# (если родительский каталог состояния или подкаталог evo — символическая
+# ссылка, запись пропускается).
 manifest_record() {
 	mr_sum=$1
 	mr_path=$2
-	mr_mf=$(comp_manifest)
-	mr_dir=$(dirname "$mr_mf")
-	[ ! -L "$mr_mf" ] && [ ! -d "$mr_mf" ] || return 0
+	mr_parent=${XDG_STATE_HOME:-$HOME/.local/state}
+	mr_parent=${mr_parent%/}
+	[ -n "$mr_parent" ] && [ ! -L "$mr_parent" ] || return 0
+	if [ -e "$mr_parent" ] && [ ! -d "$mr_parent" ]; then
+		return 0
+	fi
+	mr_dir="$mr_parent/$BINARY"
 	[ ! -L "$mr_dir" ] || return 0
+	if [ -e "$mr_dir" ] && [ ! -d "$mr_dir" ]; then
+		return 0
+	fi
+	mr_mf="$mr_dir/completions.sha256"
+	[ ! -L "$mr_mf" ] && [ ! -d "$mr_mf" ] || return 0
 	if ! mkdir -p "$mr_dir" 2>/dev/null; then
 		return 0
 	fi
-	[ ! -L "$mr_dir" ] && [ -d "$mr_dir" ] || return 0
+	[ ! -L "$mr_parent" ] && [ -d "$mr_parent" ] && [ ! -L "$mr_dir" ] && [ -d "$mr_dir" ] || return 0
 	mr_tmp=$(mktemp "${mr_dir%/}/.comp.sha256.XXXXXX" 2>/dev/null) || return 0
 	if [ -f "$mr_mf" ] && [ ! -L "$mr_mf" ]; then
 		if ! MR_PATH=$mr_path awk 'substr($0, length($1) + 2) != ENVIRON["MR_PATH"] { print }' "$mr_mf" >"$mr_tmp" 2>/dev/null; then
@@ -307,19 +341,22 @@ manifest_record() {
 	return 0
 }
 
-# manifest_remove_all: удалить манифест и пустые служебные каталоги при --uninstall.
+# manifest_remove_all: удалить манифест и пустой подкаталог состояния evo при
+# --uninstall (не переходя по символическим ссылкам и не удаляя корневой
+# каталог XDG_STATE_HOME пользователя).
 manifest_remove_all() {
-	mra_mf=$(comp_manifest)
-	if [ ! -L "$mra_mf" ] && [ -f "$mra_mf" ]; then
+	mra_parent=${XDG_STATE_HOME:-$HOME/.local/state}
+	mra_parent=${mra_parent%/}
+	[ -n "$mra_parent" ] || return 0
+	mra_dir="$mra_parent/$BINARY"
+	mra_mf="$mra_dir/completions.sha256"
+	[ ! -L "$mra_parent" ] && [ ! -L "$mra_dir" ] && [ ! -L "$mra_mf" ] || return 0
+	[ -d "$mra_parent" ] && [ -d "$mra_dir" ] || return 0
+	if [ -f "$mra_mf" ] && [ ! -d "$mra_mf" ]; then
 		rm -f "$mra_mf"
 	fi
-	mra_dir=$(dirname "$mra_mf")
 	if [ ! -L "$mra_dir" ] && [ -d "$mra_dir" ]; then
 		if rmdir "$mra_dir" 2>/dev/null; then :; fi
-	fi
-	mra_parent=$(dirname "$mra_dir")
-	if [ ! -L "$mra_parent" ] && [ -d "$mra_parent" ]; then
-		if rmdir "$mra_parent" 2>/dev/null; then :; fi
 	fi
 }
 
@@ -666,15 +703,58 @@ EOF
 	esac
 }
 
+# is_legacy_cobra_zsh file: неизменённый сгенерированный скрипт evo completion
+# zsh прежних выпусков (используется исключительно для уборки устаревшего пути
+# ~/.docker/completions/_evo, когда бинарь evo отсутствует или сменил версию).
+is_legacy_cobra_zsh() {
+	[ ! -L "$1" ] && [ -f "$1" ] && [ ! -d "$1" ] || return 1
+	awk '
+		{
+			line = $0
+			sub(/[ \t\r]+$/, "", line)
+			if (line != "") last = line
+		}
+		NR == 1 && line == "#compdef evo" { c1 = 1 }
+		NR == 2 && line == "compdef _evo evo" { c2 = 1 }
+		NR <= 10 && line ~ /^# zsh completion for evo[ \t]+-\*- shell-script -\*-$/ { hdr = 1 }
+		NR <= 25 && line == "__evo_debug()" { dbg = 1 }
+		END {
+			exit((c1 && c2 && hdr && dbg && (last == "fi" || last == "}")) ? 0 : 1)
+		}
+	' "$1" 2>/dev/null
+}
+
 # is_evo_owned_completion sh file ref_dir: обычный (не ссылочный) файл
 # автодополнения совпадает байт в байт со свежесгенерированным выводом
 # установленного evo completion <sh> или сохранён с той же суммой sha256 в
-# манифесте install.sh.
+# манифесте install.sh (а для устаревшего ~/.docker/completions/_evo — также
+# распознаётся сгенерированный скрипт прежнего выпуска evo). Каталоги сторонних
+# плагинов zsh (включая символические ссылки на них) никогда не затрагиваются.
 is_evo_owned_completion() {
 	ieo_sh=$1
 	ieo_file=$2
 	ieo_ref_dir=${3:-}
 	[ ! -L "$ieo_file" ] && [ -f "$ieo_file" ] && [ ! -d "$ieo_file" ] || return 1
+	if [ "$ieo_sh" = zsh ]; then
+		ieo_dir=$(dirname "$ieo_file")
+		if is_zsh_plugin_dir "$ieo_dir"; then
+			return 1
+		fi
+		if [ "$ieo_file" = "$HOME/.docker/completions/_$BINARY" ]; then
+			[ ! -L "$HOME/.docker" ] && [ ! -L "$ieo_dir" ] && [ -d "$ieo_dir" ] || return 1
+			if [ -n "$ieo_ref_dir" ] && [ -s "$ieo_ref_dir/$ieo_sh" ] && same_file_bytes "$ieo_file" "$ieo_ref_dir/$ieo_sh"; then
+				return 0
+			fi
+			if manifest_matches "$ieo_file"; then
+				return 0
+			fi
+			is_legacy_cobra_zsh "$ieo_file"
+			return $?
+		fi
+		if [ -L "$ieo_dir" ] && ! zsh_own_dir "$ieo_dir"; then
+			return 1
+		fi
+	fi
 	if [ -n "$ieo_ref_dir" ] && [ -s "$ieo_ref_dir/$ieo_sh" ] && same_file_bytes "$ieo_file" "$ieo_ref_dir/$ieo_sh"; then
 		return 0
 	fi

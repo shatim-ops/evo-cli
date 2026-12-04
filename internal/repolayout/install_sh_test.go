@@ -843,21 +843,25 @@ func TestInstallSh_UninstallRemovesLegacyEvoCompletions(t *testing.T) {
 	}
 	evoZshScript := fakeEvoCompletion("zsh")
 
-	t.Run("fpath-plugin-and-docker-outside-fpath", func(t *testing.T) {
+	t.Run("fpath-legacy-dir-and-docker-outside-fpath", func(t *testing.T) {
 		home := filepath.Join(tmp, "home-fpath")
 		shims, testPath := cleanToolPath(t)
 		zshShim := filepath.Join(shims, "zsh")
-		// $fpath contains only pluginDir (NOT ~/.docker/completions).
+		// $fpath contains a non-plugin legacy $HOME/* dir and a third-party plugin dir
+		// (NOT ~/.docker/completions).
+		legacyDir := filepath.Join(home, ".zsh", "legacy-fpath")
 		pluginDir := filepath.Join(home, ".zsh", "plugins", "custom-plugin")
-		writeFile(t, zshShim, "#!/bin/sh\nprintf '%s\\n' \""+pluginDir+"\"\n", 0o755)
+		writeFile(t, zshShim, "#!/bin/sh\nprintf '%s\\n%s\\n' \""+legacyDir+"\" \""+pluginDir+"\"\n", 0o755)
 
 		legacyDocker := filepath.Join(home, ".docker", "completions", "_evo")
-		legacyPlugin := filepath.Join(pluginDir, "_evo")
+		legacyFpath := filepath.Join(legacyDir, "_evo")
+		pluginEvo := filepath.Join(pluginDir, "_evo")
 		foreignDocker := filepath.Join(home, ".docker", "completions", "_docker")
 		customFish := filepath.Join(home, ".config", "fish", "completions", "evo.fish")
 
 		writeFile(t, legacyDocker, evoZshScript, 0o644)
-		writeFile(t, legacyPlugin, evoZshScript, 0o644)
+		writeFile(t, legacyFpath, evoZshScript, 0o644)
+		writeFile(t, pluginEvo, evoZshScript, 0o644)
 		writeFile(t, foreignDocker, "#compdef docker\n", 0o644)
 		writeFile(t, customFish, "# fish completion for evo\n# custom fish file\n", 0o644)
 
@@ -888,10 +892,13 @@ func TestInstallSh_UninstallRemovesLegacyEvoCompletions(t *testing.T) {
 		}
 
 		unOut := run("--uninstall")
-		for _, gone := range []string{newZsh, legacyDocker, legacyPlugin} {
+		for _, gone := range []string{newZsh, legacyDocker, legacyFpath} {
 			if _, err := os.Stat(gone); err == nil {
 				t.Errorf("--uninstall left evo completion %s\n%s", gone, unOut)
 			}
+		}
+		if got, err := os.ReadFile(pluginEvo); err != nil || string(got) != evoZshScript {
+			t.Errorf("third-party plugin _evo touched on --uninstall: %q, %v", got, err)
 		}
 		if got, err := os.ReadFile(foreignDocker); err != nil || string(got) != "#compdef docker\n" {
 			t.Errorf("foreign _docker touched: %q, %v", got, err)
@@ -903,10 +910,8 @@ func TestInstallSh_UninstallRemovesLegacyEvoCompletions(t *testing.T) {
 
 	t.Run("without-zsh-and-empty-fpath", func(t *testing.T) {
 		home := filepath.Join(tmp, "home-nozsh")
-		binDir := filepath.Join(tmp, "bin-nozsh")
 		_, noZshPath := cleanToolPath(t)
 
-		writeFile(t, filepath.Join(binDir, "evo"), fakeEvo, 0o755)
 		legacyDocker := filepath.Join(home, ".docker", "completions", "_evo")
 		foreignDocker := filepath.Join(home, ".docker", "completions", "_docker")
 		writeFile(t, legacyDocker, evoZshScript, 0o644)
@@ -917,7 +922,7 @@ func TestInstallSh_UninstallRemovesLegacyEvoCompletions(t *testing.T) {
 			"HOME=" + home,
 			"SHELL=/bin/sh",
 			"XDG_DATA_DIRS=" + emptyShare,
-			"INSTALL_DIR=" + binDir,
+			"INSTALL_DIR=" + filepath.Join(tmp, "bin-nozsh"),
 			"PATH=" + noZshPath,
 		}
 		unOut, err := cmd.CombinedOutput()
@@ -947,8 +952,6 @@ func TestInstallSh_UninstallRemovesLegacyEvoCompletions(t *testing.T) {
 		mutantScript := filepath.Join(tmp, "mutant_install.sh")
 		writeFile(t, mutantScript, mutantSrc, 0o755)
 		mutantHome := filepath.Join(tmp, "home-mutant")
-		mutantBin := filepath.Join(tmp, "bin-mutant")
-		writeFile(t, filepath.Join(mutantBin, "evo"), fakeEvo, 0o755)
 		mutantLegacy := filepath.Join(mutantHome, ".docker", "completions", "_evo")
 		writeFile(t, mutantLegacy, evoZshScript, 0o644)
 		mCmd := exec.Command("sh", mutantScript, "--uninstall")
@@ -956,7 +959,7 @@ func TestInstallSh_UninstallRemovesLegacyEvoCompletions(t *testing.T) {
 			"HOME=" + mutantHome,
 			"SHELL=/bin/sh",
 			"XDG_DATA_DIRS=" + emptyShare,
-			"INSTALL_DIR=" + mutantBin,
+			"INSTALL_DIR=" + filepath.Join(tmp, "bin-mutant"),
 			"PATH=" + noZshPath,
 		}
 		if out, err := mCmd.CombinedOutput(); err != nil {
@@ -964,6 +967,66 @@ func TestInstallSh_UninstallRemovesLegacyEvoCompletions(t *testing.T) {
 		}
 		if _, err := os.Stat(mutantLegacy); err != nil {
 			t.Errorf("negative control failed: mutant unexpectedly removed %s", mutantLegacy)
+		}
+	})
+
+	t.Run("upgrade-from-v1.6.0-different-cobra-size", func(t *testing.T) {
+		home := filepath.Join(tmp, "home-v160")
+		shims, testPath := cleanToolPath(t)
+		zshShim := filepath.Join(shims, "zsh")
+		writeFile(t, zshShim, "#!/bin/sh\nprintf '%s\\n' \"$HOME/.docker/completions\"\n", 0o755)
+
+		// Pre-v1.7 Cobra zsh completion script (without zstyle menu block, different byte length).
+		v160Script := "#compdef evo\ncompdef _evo evo\n\n# zsh completion for evo                                  -*- shell-script -*-\n\n__evo_debug()\n{\n    local file=\"$BASH_COMP_DEBUG_FILE\"\n    if [[ -n ${file} ]]; then\n        echo \"$*\" >> \"${file}\"\n    fi\n}\n\n_evo()\n{\n    return 0\n}\n\nif [ \"$funcstack[1]\" = \"_evo\" ]; then\n    _evo\nfi\n"
+		if v160Script == evoZshScript || len(v160Script) == len(evoZshScript) {
+			t.Fatal("v1.6.0 fixture must differ in content and size from current evo completion zsh")
+		}
+
+		legacyDocker := filepath.Join(home, ".docker", "completions", "_evo")
+		foreignDocker := filepath.Join(home, ".docker", "completions", "_docker")
+		customFish := filepath.Join(home, ".config", "fish", "completions", "evo.fish")
+		customFishBody := fakeEvoCompletion("fish") + "\n# user custom fish rule\n"
+		writeFile(t, legacyDocker, v160Script, 0o644)
+		writeFile(t, foreignDocker, "#compdef docker\n", 0o644)
+		writeFile(t, customFish, customFishBody, 0o644)
+
+		run := func(args ...string) string {
+			t.Helper()
+			cmd := exec.Command("sh", filepath.Join("..", "..", "install.sh"))
+			cmd.Args = append(cmd.Args, args...)
+			cmd.Env = []string{
+				"HOME=" + home,
+				"SHELL=" + zshShim,
+				"XDG_DATA_DIRS=" + emptyShare,
+				"INSTALL_DIR=" + filepath.Join(tmp, "bin-v160"),
+				"CLOUDRU_VM_VERSION=v9.9.9",
+				"CLOUDRU_VM_BASE_URL=file://" + rel,
+				"PATH=" + testPath,
+			}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("install.sh %v: %v\n%s", args, err, out)
+			}
+			return string(out)
+		}
+
+		run()
+		newZsh := filepath.Join(home, ".local", "share", "zsh", "site-functions", "_evo")
+		if got, err := os.ReadFile(newZsh); err != nil || string(got) != evoZshScript {
+			t.Fatalf("new site-functions/_evo: %q, %v", got, err)
+		}
+
+		unOut := run("--uninstall")
+		for _, gone := range []string{newZsh, legacyDocker} {
+			if _, err := os.Stat(gone); err == nil {
+				t.Errorf("--uninstall left %s\n%s", gone, unOut)
+			}
+		}
+		if got, err := os.ReadFile(foreignDocker); err != nil || string(got) != "#compdef docker\n" {
+			t.Errorf("foreign _docker touched: %q, %v", got, err)
+		}
+		if got, err := os.ReadFile(customFish); err != nil || string(got) != customFishBody {
+			t.Errorf("custom evo.fish touched: %q, %v", got, err)
 		}
 	})
 }
@@ -1087,37 +1150,61 @@ func TestInstallSh_SkipsZshPluginDirectories(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name      string
-		setupLink func(t *testing.T, home, pluginSrc string)
+		name         string
+		customXDG    bool
+		withPluginEv bool
+		setupLink    func(t *testing.T, home, xdgData, pluginSrc string) string
 	}{
 		{
-			name: "fallback-site-functions-abs-symlink-to-plugin",
-			setupLink: func(t *testing.T, home, pluginSrc string) {
+			name:         "fallback-site-functions-abs-symlink-to-plugin",
+			withPluginEv: true,
+			setupLink: func(t *testing.T, home, _, pluginSrc string) string {
 				parent := filepath.Join(home, ".local", "share", "zsh")
 				if err := os.MkdirAll(parent, 0o755); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.Symlink(pluginSrc, filepath.Join(parent, "site-functions")); err != nil {
+				link := filepath.Join(parent, "site-functions")
+				if err := os.Symlink(pluginSrc, link); err != nil {
 					t.Fatal(err)
 				}
+				return link
 			},
 		},
 		{
-			name: "fallback-site-functions-rel-symlink-to-plugin",
-			setupLink: func(t *testing.T, home, _ string) {
+			name:         "fallback-xdg-data-home-site-functions-symlink-to-plugin",
+			customXDG:    true,
+			withPluginEv: true,
+			setupLink: func(t *testing.T, _, xdgData, pluginSrc string) string {
+				parent := filepath.Join(xdgData, "zsh")
+				if err := os.MkdirAll(parent, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				link := filepath.Join(parent, "site-functions")
+				if err := os.Symlink(pluginSrc, link); err != nil {
+					t.Fatal(err)
+				}
+				return link
+			},
+		},
+		{
+			name:         "fallback-site-functions-rel-symlink-to-plugin",
+			withPluginEv: true,
+			setupLink: func(t *testing.T, home, _, _ string) string {
 				parent := filepath.Join(home, ".local", "share", "zsh")
 				if err := os.MkdirAll(parent, 0o755); err != nil {
 					t.Fatal(err)
 				}
+				link := filepath.Join(parent, "site-functions")
 				relTarget := filepath.Join("..", "..", "..", ".zsh", "plugins", "zsh-completions", "src")
-				if err := os.Symlink(relTarget, filepath.Join(parent, "site-functions")); err != nil {
+				if err := os.Symlink(relTarget, link); err != nil {
 					t.Fatal(err)
 				}
+				return link
 			},
 		},
 		{
 			name: "fallback-parent-zsh-dir-symlink-to-plugin",
-			setupLink: func(t *testing.T, home, _ string) {
+			setupLink: func(t *testing.T, home, _, _ string) string {
 				shareDir := filepath.Join(home, ".local", "share")
 				if err := os.MkdirAll(shareDir, 0o755); err != nil {
 					t.Fatal(err)
@@ -1126,47 +1213,70 @@ func TestInstallSh_SkipsZshPluginDirectories(t *testing.T) {
 				if err := os.Symlink(pluginRoot, filepath.Join(shareDir, "zsh")); err != nil {
 					t.Fatal(err)
 				}
+				return filepath.Join(shareDir, "zsh", "site-functions")
 			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := filepath.Join(tmp, "home-"+tc.name)
+			var xdgData string
+			if tc.customXDG {
+				xdgData = filepath.Join(tmp, "xdg-data-"+tc.name)
+			}
 			pluginSrc := filepath.Join(home, ".zsh", "plugins", "zsh-completions", "src")
 			if err := os.MkdirAll(pluginSrc, 0o755); err != nil {
 				t.Fatal(err)
 			}
 			writeFile(t, filepath.Join(pluginSrc, "_rg"), "#compdef rg\n", 0o644)
+			pluginEvoPath := filepath.Join(pluginSrc, "_evo")
+			var wantPluginEvoSum [32]byte
+			if tc.withPluginEv {
+				// Even if the plugin ships an _evo identical to evo completion zsh,
+				// neither install nor --uninstall may overwrite or delete it.
+				pluginEvoContent := fakeEvoCompletion("zsh")
+				writeFile(t, pluginEvoPath, pluginEvoContent, 0o644)
+				wantPluginEvoSum = sha256.Sum256([]byte(pluginEvoContent))
+			}
 			rc := filepath.Join(home, ".zshrc")
 			writeFile(t, rc, "# untouched\n", 0o644)
-			tc.setupLink(t, home, pluginSrc)
+			siteCandidate := tc.setupLink(t, home, xdgData, pluginSrc)
 
 			shims, testPath := cleanToolPath(t)
 			zshShim := filepath.Join(shims, "zsh")
-			siteCandidate := filepath.Join(home, ".local", "share", "zsh", "site-functions")
 			writeFile(t, zshShim, "#!/bin/sh\nprintf '%s\\n' \""+siteCandidate+"\"\n", 0o755)
 
-			cmd := exec.Command("sh", filepath.Join("..", "..", "install.sh"))
-			cmd.Env = []string{
-				"HOME=" + home,
-				"SHELL=" + zshShim,
-				"XDG_DATA_DIRS=" + emptyShare,
-				"INSTALL_DIR=" + filepath.Join(tmp, "bin-"+tc.name),
-				"CLOUDRU_VM_VERSION=v9.9.9",
-				"CLOUDRU_VM_BASE_URL=file://" + rel,
-				"PATH=" + testPath,
-			}
-			outBytes, err := cmd.CombinedOutput()
-			out := string(outBytes)
-			if err != nil {
-				t.Fatalf("install.sh: %v\n%s", err, out)
+			run := func(args ...string) string {
+				t.Helper()
+				cmd := exec.Command("sh", filepath.Join("..", "..", "install.sh"))
+				cmd.Args = append(cmd.Args, args...)
+				cmd.Env = []string{
+					"HOME=" + home,
+					"SHELL=" + zshShim,
+					"XDG_DATA_HOME=" + xdgData,
+					"XDG_DATA_DIRS=" + emptyShare,
+					"INSTALL_DIR=" + filepath.Join(tmp, "bin-"+tc.name),
+					"CLOUDRU_VM_VERSION=v9.9.9",
+					"CLOUDRU_VM_BASE_URL=file://" + rel,
+					"PATH=" + testPath,
+				}
+				outBytes, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("install.sh %v: %v\n%s", args, err, outBytes)
+				}
+				return string(outBytes)
 			}
 
-			if _, err := os.Stat(filepath.Join(pluginSrc, "_evo")); err == nil {
+			out := run()
+			if tc.withPluginEv {
+				gotBytes, err := os.ReadFile(pluginEvoPath)
+				if err != nil {
+					t.Fatalf("plugin _evo missing after install: %v", err)
+				}
+				if sha256.Sum256(gotBytes) != wantPluginEvoSum {
+					t.Errorf("plugin _evo sha256 changed after install")
+				}
+			} else if _, err := os.Stat(pluginEvoPath); err == nil {
 				t.Errorf("_evo written into plugin directory %s\n%s", pluginSrc, out)
-			}
-			entries, err := os.ReadDir(pluginSrc)
-			if err != nil || len(entries) != 1 || entries[0].Name() != "_rg" {
-				t.Errorf("plugin directory modified: entries=%v, err=%v", entries, err)
 			}
 			if _, err := os.Stat(filepath.Join(home, ".zsh", "plugins", "zsh-completions", "site-functions")); err == nil {
 				t.Errorf("created site-functions inside plugin directory\n%s", out)
@@ -1180,8 +1290,175 @@ func TestInstallSh_SkipsZshPluginDirectories(t *testing.T) {
 			if gotRC, err := os.ReadFile(rc); err != nil || string(gotRC) != "# untouched\n" {
 				t.Errorf(".zshrc modified when fallback points into plugin: %q, %v", gotRC, err)
 			}
+
+			unOut := run("--uninstall")
+			if tc.withPluginEv {
+				gotBytes, err := os.ReadFile(pluginEvoPath)
+				if err != nil {
+					t.Fatalf("plugin _evo deleted on --uninstall: %v\n%s", err, unOut)
+				}
+				if sha256.Sum256(gotBytes) != wantPluginEvoSum {
+					t.Errorf("plugin _evo sha256 changed after --uninstall")
+				}
+			}
+			if strings.Contains(unOut, pluginEvoPath) || strings.Contains(unOut, siteCandidate) {
+				t.Errorf("--uninstall mentioned plugin/symlink completion path:\n%s", unOut)
+			}
 		})
 	}
+}
+
+// XDG_STATE_HOME cleanup neither follows symlinks at $XDG_STATE_HOME or
+// $XDG_STATE_HOME/evo nor removes a pre-existing root $XDG_STATE_HOME directory.
+func TestInstallSh_XDGStateHomeSafety(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("install.sh is for Linux and macOS")
+	}
+	requireUnixTools(t, "sh", "tar", "curl")
+	tmp := t.TempDir()
+	rel := filepath.Join(tmp, "release")
+	fakeRelease(t, rel)
+	emptyShare := filepath.Join(tmp, "empty-share")
+	if err := os.MkdirAll(emptyShare, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	shims, testPath := cleanToolPath(t)
+	writeFile(t, filepath.Join(shims, "fish"), "#!/bin/sh\nexit 0\n", 0o755)
+
+	t.Run("symlink-state-subdir-preserves-foreign-manifest", func(t *testing.T) {
+		home := filepath.Join(tmp, "home-sym-sub")
+		xdgState := filepath.Join(tmp, "xdg-state-sym-sub")
+		if err := os.MkdirAll(xdgState, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		foreignDir := filepath.Join(tmp, "foreign-evo-state")
+		foreignManifest := filepath.Join(foreignDir, "completions.sha256")
+		foreignBody := "0123456789abcdef /foreign/completion\n"
+		writeFile(t, foreignManifest, foreignBody, 0o600)
+		wantSum := sha256.Sum256([]byte(foreignBody))
+
+		stateLink := filepath.Join(xdgState, "evo")
+		if err := os.Symlink(foreignDir, stateLink); err != nil {
+			t.Fatal(err)
+		}
+
+		run := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("sh", filepath.Join("..", "..", "install.sh"))
+			cmd.Args = append(cmd.Args, args...)
+			cmd.Env = []string{
+				"HOME=" + home,
+				"SHELL=/bin/sh",
+				"XDG_STATE_HOME=" + xdgState,
+				"XDG_DATA_DIRS=" + emptyShare,
+				"INSTALL_DIR=" + filepath.Join(tmp, "bin-sym-sub"),
+				"CLOUDRU_VM_VERSION=v9.9.9",
+				"CLOUDRU_VM_BASE_URL=file://" + rel,
+				"PATH=" + testPath,
+			}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("install.sh %v: %v\n%s", args, err, out)
+			}
+		}
+
+		run()
+		if got, err := os.ReadFile(foreignManifest); err != nil || sha256.Sum256(got) != wantSum {
+			t.Fatalf("install modified foreign manifest via symlink: %q, %v", got, err)
+		}
+		run("--uninstall")
+		if got, err := os.ReadFile(foreignManifest); err != nil || sha256.Sum256(got) != wantSum {
+			t.Fatalf("--uninstall removed or modified foreign manifest via symlink: %q, %v", got, err)
+		}
+		if fi, err := os.Lstat(stateLink); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("$XDG_STATE_HOME/evo symlink altered: fi=%v, err=%v", fi, err)
+		}
+	})
+
+	t.Run("symlink-xdg-state-home-root-preserves-foreign-manifest", func(t *testing.T) {
+		home := filepath.Join(tmp, "home-sym-root")
+		realRoot := filepath.Join(tmp, "real-state-root")
+		foreignManifest := filepath.Join(realRoot, "evo", "completions.sha256")
+		foreignBody := "fedcba9876543210 /foreign/root/completion\n"
+		writeFile(t, foreignManifest, foreignBody, 0o600)
+		wantSum := sha256.Sum256([]byte(foreignBody))
+
+		xdgStateLink := filepath.Join(tmp, "xdg-state-root-link")
+		if err := os.Symlink(realRoot, xdgStateLink); err != nil {
+			t.Fatal(err)
+		}
+
+		run := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("sh", filepath.Join("..", "..", "install.sh"))
+			cmd.Args = append(cmd.Args, args...)
+			cmd.Env = []string{
+				"HOME=" + home,
+				"SHELL=/bin/sh",
+				"XDG_STATE_HOME=" + xdgStateLink,
+				"XDG_DATA_DIRS=" + emptyShare,
+				"INSTALL_DIR=" + filepath.Join(tmp, "bin-sym-root"),
+				"CLOUDRU_VM_VERSION=v9.9.9",
+				"CLOUDRU_VM_BASE_URL=file://" + rel,
+				"PATH=" + testPath,
+			}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("install.sh %v: %v\n%s", args, err, out)
+			}
+		}
+
+		run()
+		run("--uninstall")
+		if got, err := os.ReadFile(foreignManifest); err != nil || sha256.Sum256(got) != wantSum {
+			t.Fatalf("foreign manifest under symlinked XDG_STATE_HOME altered: %q, %v", got, err)
+		}
+	})
+
+	t.Run("pre-existing-empty-xdg-state-home-preserved", func(t *testing.T) {
+		home := filepath.Join(tmp, "home-empty-state")
+		xdgState := filepath.Join(tmp, "xdg-state-preexisting-empty")
+		if err := os.MkdirAll(xdgState, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		run := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("sh", filepath.Join("..", "..", "install.sh"))
+			cmd.Args = append(cmd.Args, args...)
+			cmd.Env = []string{
+				"HOME=" + home,
+				"SHELL=/bin/sh",
+				"XDG_STATE_HOME=" + xdgState,
+				"XDG_DATA_DIRS=" + emptyShare,
+				"INSTALL_DIR=" + filepath.Join(tmp, "bin-empty-state"),
+				"CLOUDRU_VM_VERSION=v9.9.9",
+				"CLOUDRU_VM_BASE_URL=file://" + rel,
+				"PATH=" + testPath,
+			}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("install.sh %v: %v\n%s", args, err, out)
+			}
+		}
+
+		// Standalone --uninstall on already-empty XDG_STATE_HOME keeps XDG_STATE_HOME.
+		run("--uninstall")
+		if fi, err := os.Stat(xdgState); err != nil || !fi.IsDir() {
+			t.Fatalf("standalone --uninstall removed pre-existing empty XDG_STATE_HOME: %v", err)
+		}
+
+		// Full install -> --uninstall removes $XDG_STATE_HOME/evo but keeps $XDG_STATE_HOME.
+		run()
+		if _, err := os.Stat(filepath.Join(xdgState, "evo", "completions.sha256")); err != nil {
+			t.Fatalf("expected manifest during install: %v", err)
+		}
+		run("--uninstall")
+		if _, err := os.Stat(filepath.Join(xdgState, "evo")); err == nil {
+			t.Errorf("--uninstall left empty $XDG_STATE_HOME/evo directory")
+		}
+		if fi, err := os.Stat(xdgState); err != nil || !fi.IsDir() {
+			t.Fatalf("install -> --uninstall removed pre-existing XDG_STATE_HOME: %v", err)
+		}
+	})
 }
 
 // Named pipes (FIFOs) at legacy temporary paths such as _evo.new or at the
