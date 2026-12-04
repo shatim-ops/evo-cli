@@ -192,6 +192,7 @@ var cliSpecs = map[string]CLISpec{
 	"dns_zone_get":      {Group: "dns", Verb: "zone-get", Args: []string{"id"}},
 	"dns_zone_create":   {Group: "dns", Verb: "zone-create", Args: []string{"domain"}},
 	"dns_zone_delete":   {Group: "dns", Verb: "zone-delete", Args: []string{"id"}},
+	"dns_zone_unlink":   {Group: "dns", Verb: "zone-unlink", Args: []string{"zone_id"}, Render: "dns-unlink"},
 	"dns_records":       {Group: "dns", Verb: "records", Args: []string{"zone_id"}},
 	"dns_record_get":    {Group: "dns", Verb: "record-get", Args: []string{"record_id"}},
 	"dns_record_create": {Group: "dns", Verb: "record-create", Args: []string{"zone_id", "name"}},

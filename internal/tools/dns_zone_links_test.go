@@ -127,3 +127,99 @@ func TestDNSZoneDelete_CancelledWaitIsAnError(t *testing.T) {
 		t.Errorf("a cancelled wait: want INTERRUPTED with id, visibility and operation_id, got %s", text)
 	}
 }
+
+func dnsUnlinkFake(zone, op map[string]any) *apiFake {
+	api := dnsLinksFake("", "")
+	base := api.own
+	api.own = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/v1/privateZones/"+dnsPrivZone {
+			switch r.Method {
+			case http.MethodGet:
+				_ = json.NewEncoder(w).Encode(zone)
+				return true
+			case http.MethodPatch:
+				_ = json.NewEncoder(w).Encode(op)
+				return true
+			}
+		}
+		return base(w, r)
+	}
+	return api
+}
+
+func TestDNSZoneUnlink_RefusesUnsafeReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		field  string
+		value  any
+		reason string
+	}{
+		{"id", dnsMissing, "API_ERROR"},
+		{"projectId", ownForeign, "NOT_FOUND"},
+		{"projectId", nil, "API_ERROR"},
+		{"projectId", 42, "API_ERROR"},
+		{"readOnly", true, "USAGE"},
+		{"readOnly", "false", "API_ERROR"},
+		{"state", "updating", "USAGE"},
+		{"state", 1, "API_ERROR"},
+		{"linkedVpcIds", dnsLinkedVPC, "API_ERROR"},
+		{"linkedVpcIds", []any{dnsLinkedVPC, 1}, "API_ERROR"},
+		{"linkedVpcIds", []any{dnsLinkedVPC, "invalid"}, "API_ERROR"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			zone := map[string]any{"id": dnsPrivZone, "projectId": dbaasProject, "state": "ok", "linkedVpcIds": []string{dnsLinkedVPC}}
+			zone[tc.field] = tc.value
+			api := dnsUnlinkFake(zone, nil)
+			reg := apiFakeRegistry(t, api)
+			for _, confirmed := range []bool{false, true} {
+				m, body, isErr := callNamed(t, reg, "dns_zone_unlink", map[string]any{"zone_id": dnsPrivZone, "vpc_id": dnsLinkedVPC, "confirmed": confirmed})
+				if !isErr || m["reason"] != tc.reason {
+					t.Fatalf("confirmed=%v: got %s, want %s", confirmed, body, tc.reason)
+				}
+			}
+			for _, call := range api.calls {
+				if !strings.HasPrefix(call, "GET ") {
+					t.Errorf("unsafe replacement sent %s", call)
+				}
+			}
+		})
+	}
+}
+
+func TestDNSZoneUnlink_RereadsLinksAndReportsOperation(t *testing.T) {
+	zone := map[string]any{"id": dnsPrivZone, "projectId": dbaasProject, "state": "ok", "name": hostileName, "linkedVpcIds": []string{dnsLinkedVPC}}
+	op := map[string]any{"id": dnsDeleteOp, "done": false}
+	api := dnsUnlinkFake(zone, op)
+	reg := apiFakeRegistry(t, api)
+	args := map[string]any{"zone_id": dnsPrivZone, "vpc_id": dnsLinkedVPC}
+	preview, body, _ := callNamed(t, reg, "dns_zone_unlink", args)
+	markers, _ := preview["_untrusted"].([]any)
+	if preview["status"] != "confirmation_required" || !slices.Contains(markers, any("target")) || !slices.Contains(markers, any("linked_vpc_ids")) {
+		t.Fatalf("unmarked preview: %s", body)
+	}
+	// Someone links a second VPC while the person reads the preview.
+	zone["linkedVpcIds"] = []string{dnsLinkedVPC, subnetOtherVP}
+	args["confirmed"] = true
+	out, body, isErr := callNamed(t, reg, "dns_zone_unlink", args)
+	markers, _ = out["_untrusted"].([]any)
+	next, _ := out["next_args"].(map[string]any)
+	if isErr || out["status"] != "unlinking" || out["next_tool"] != "dns_operation" || next["operation_id"] != dnsDeleteOp ||
+		!slices.Contains(markers, any("operation_id")) || !slices.Contains(markers, any("next_args")) {
+		t.Fatalf("pending operation: %s", body)
+	}
+	patch := "PATCH dns.api.cloud.ru/v1/privateZones/" + dnsPrivZone
+	if got := api.bodies[patch]; got != `{"linkedVpcIds":["`+subnetOtherVP+`"]}` {
+		t.Fatalf("PATCH sent %q", got)
+	}
+	zone["state"] = "updating"
+	previous := len(api.calls)
+	if m, body, isErr := callNamed(t, reg, "dns_zone_unlink", args); !isErr || m["reason"] != "USAGE" || slices.Contains(api.calls[previous:], patch) {
+		t.Fatalf("repeated pending unlink: %s, calls %v", body, api.calls[previous:])
+	}
+	zone["state"] = "ok"
+	op["done"], op["error"] = true, map[string]any{"code": 7, "message": hostileName}
+	out, body, isErr = callNamed(t, reg, "dns_zone_unlink", args)
+	markers, _ = out["_untrusted"].([]any)
+	if !isErr || out["reason"] != "API_ERROR" || out["operation_id"] != dnsDeleteOp || !slices.Contains(markers, any("error")) {
+		t.Fatalf("failed operation: %s", body)
+	}
+}

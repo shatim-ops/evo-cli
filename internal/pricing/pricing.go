@@ -56,6 +56,8 @@ type Estimate struct {
 	TotalMonthlyRub float64 `json:"total_monthly_rub"`
 	Source          string  `json:"source"`
 
+	// DailyRub is the published daily rate for a DNS zone.
+	DailyRub float64 `json:"daily_rub,omitempty"`
 	// TotalHourlyRub is the API's total per hour (compute, disk, floating IP).
 	TotalHourlyRub       float64 `json:"total_hourly_rub,omitempty"`
 	FloatingIPMonthlyRub float64 `json:"floating_ip_monthly_rub,omitempty"`
@@ -113,6 +115,8 @@ func SourceRU(source string) (ru string, ok bool) {
 		return "оценка по тарифной карте (vCPU по его доле + RAM, расчёт цены от 04.11.2026); не сумма счёта", true
 	case SourceFlavorCard:
 		return "оценка по тарифной карте (flavor); не сумма счёта", true
+	case SourceDNSZone:
+		return "тариф Evolution DNS от " + dnsTariffDate + " (версия " + dnsTariffVersion + "), с НДС (только зона). Запросы к приватным зонам бесплатны", true
 	case pgSource():
 		return "оценка по тарифу «" + pgTariffNameRaw + "» от " + PGTariffDate + " (версия " + PGTariffVersion +
 			"), с НДС; хранилище учтено на каждом узле; не сумма счёта", true

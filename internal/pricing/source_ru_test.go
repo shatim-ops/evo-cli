@@ -9,7 +9,7 @@ import "testing"
 // Every source this package makes has a Russian text for the CLI, and an
 // unknown one has none (D6; Астра #1835): the value itself is not changed.
 func TestSourceRU_EverySourceOfThePackage(t *testing.T) {
-	for _, s := range []string{SourceAPI, SourceAPIDisk, SourceDiskCard, SourceVCPURAM, SourceVCPUShare, SourceFlavorCard, EstimatePG(PGSize{CPU: 2, RAMGB: 4, StorageGB: 10, Instances: 1}).Source} {
+	for _, s := range []string{SourceAPI, SourceAPIDisk, SourceDiskCard, SourceVCPURAM, SourceVCPUShare, SourceFlavorCard, SourceDNSZone, EstimatePG(PGSize{CPU: 2, RAMGB: 4, StorageGB: 10, Instances: 1}).Source} {
 		if ru, ok := SourceRU(s); !ok || ru == "" || ru == s {
 			t.Errorf("SourceRU(%q) = %q, %v", s, ru, ok)
 		}

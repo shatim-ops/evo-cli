@@ -790,7 +790,7 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		}
 	}
 	if resp := parseObject(text); resp["status"] == "confirmation_required" {
-		preview := toolPreview(t.Name, resp)
+		preview := toolPreviewForView(t.Name, resp, t.CLI.Render)
 		if human {
 			if p, ok := createPreview(t.Name, resp); ok {
 				preview = p
@@ -871,6 +871,10 @@ func parseObject(text string) map[string]any {
 // toolPreview turns a confirmation_required answer into a confirm.Preview:
 // the message first, then every other field.
 func toolPreview(name string, resp map[string]any) confirm.Preview {
+	return toolPreviewForView(name, resp, "")
+}
+
+func toolPreviewForView(name string, resp map[string]any, view string) confirm.Preview {
 	p := confirm.Preview{Action: name, Summary: callSummary(name), Details: resp}
 	if msg, ok := resp["message"].(string); ok && msg != "" {
 		p.Lines = append(p.Lines, msg)
@@ -885,6 +889,9 @@ func toolPreview(name string, resp map[string]any) confirm.Preview {
 	if lines := deployPortRuleLines(name, rest["port_rules"]); len(lines) > 0 {
 		p.Lines = append(p.Lines, lines...)
 		delete(rest, "port_rules")
+	}
+	if view == "dns-unlink" {
+		dnsUnlinkLabels(rest)
 	}
 	// Whether evo made what a delete takes (P3), in words.
 	if prov, ok := provenanceOf(resp); ok {

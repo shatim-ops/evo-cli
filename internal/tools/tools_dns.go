@@ -330,16 +330,15 @@ func (s *Registry) planDnsZoneDelete(ctx context.Context, args map[string]any) (
 // op (D66, D74): deleteOutcome, with the zone's links named after a refusal.
 func dnsZoneDeleted(ctx context.Context, args map[string]any, cli *dns.Client, vis, id string, op *dns.Operation) (string, bool) {
 	w := opWatch("dns_zone_delete", id, map[string]any{"id": id, "visibility": vis}, op.ID, "dns_operation", cli.GetOperation)
-	w.hintEN = "dns_zone_get shows the zone; its links (VPCs, DNS servers) are removed in the console: Evolution DNS → the zone → Links."
-	w.hintRU = "Зона — в выводе dns_zone_get; связи зоны (VPC, DNS-серверы) снимаются в личном кабинете: Evolution DNS → зона → Связи."
+	w.hintEN = "Check the zone with dns_zone_get. Remove VPC links with dns_zone_unlink (evo dns zone-unlink). Other links are shown in the console under Evolution DNS → the zone → Links."
+	w.hintRU = "Проверьте зону командой «evo dns zone-get». Для снятия связи с VPC используйте «evo dns zone-unlink» (dns_zone_unlink). Остальные связи видны в личном кабинете в разделе Evolution DNS → зона → Связи."
 	return deleteOutcome(ctx, args, w)
 }
 
 // dnsZoneLinked refuses the delete of a private zone linked to VPCs (D66):
 // Cloud.ru does not delete a zone with links — the console asks to remove
 // them first — yet its API takes the DELETE and the zone stays (cloud-e2e
-// run 151). evo does not remove links: the refusal names the VPCs and the
-// console's way.
+// run 151). The refusal names the VPCs so the caller can unlink each one.
 func (s *Registry) dnsZoneLinked(ctx context.Context, zone map[string]any) error {
 	raw, _ := zone["linkedVpcIds"].([]any)
 	if len(raw) == 0 {
@@ -365,8 +364,116 @@ func (s *Registry) dnsZoneLinked(ctx context.Context, zone map[string]any) error
 	return clierrors.New(clierrors.CodeUsage,
 		i18n.Tf("DNS zone %v is linked to VPC %s: Cloud.ru does not delete a zone with links",
 			"зона DNS %v связана с VPC %s: Cloud.ru не удаляет зону со связями", zone["id"], strings.Join(linked, ", ")),
-		i18n.T("Remove the zone's links in the console (Evolution DNS → the zone → Links), then delete it again.",
-			"Снимите связи зоны в личном кабинете (Evolution DNS → зона → Связи) и удалите её снова."))
+		i18n.T("Remove each VPC link with dns_zone_unlink (evo dns zone-unlink <zone-id> --vpc-id <vpc-id>), then delete the zone again.",
+			"Снимите каждую связь командой «evo dns zone-unlink <zone-id> --vpc-id <vpc-id>» (dns_zone_unlink), затем повторите удаление зоны."))
+}
+
+func (s *Registry) planDnsZoneUnlink(ctx context.Context, args map[string]any) (*Plan, error) {
+	zoneID, vpcID := stringArg(args, "zone_id"), stringArg(args, "vpc_id")
+	if zoneID == "" || vpcID == "" {
+		return nil, usageErr("zone_id and vpc_id are required", "нужны zone_id и vpc_id")
+	}
+	cli, err := s.dnsClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	zone, err := cli.GetZone(ctx, "private", zoneID)
+	if err != nil {
+		return nil, err
+	}
+	if project := projectField(zone); cli.ProjectID() != "" && !strings.EqualFold(project, cli.ProjectID()) {
+		if project == "" {
+			return nil, dnsZoneInvalid("projectId")
+		}
+		return nil, clierrors.New(clierrors.CodeNotFound,
+			i18n.Tf("Private DNS zone %s is not in the selected project.", "Приватная зона DNS %s отсутствует в выбранном проекте.", zoneID),
+			i18n.T("Use the ID of a private zone from dns_zones.", "Возьмите ID приватной зоны из вывода «evo dns zones»."))
+	}
+	remaining, found, err := otherZoneVPCs(zone, zoneID, vpcID)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"zone_id": zoneID, "vpc_id": vpcID}
+	if !found {
+		out["status"] = "already_unlinked"
+		out["message"] = i18n.T("VPC already unlinked", "Приватная зона DNS: связь уже отсутствует")
+		return answered(toJSON(out), false), nil
+	}
+	if readOnly, ok := zone["readOnly"].(bool); !ok && zone["readOnly"] != nil {
+		return nil, dnsZoneInvalid("readOnly")
+	} else if readOnly {
+		return nil, usageErr("The private DNS zone is read-only.", "Приватная зона DNS доступна только для чтения.")
+	}
+	target := map[string]any{"zone_id": zoneID, "vpc_id": vpcID}
+	if name, _ := firstNonNil(zone["name"], zone["domain"]).(string); name != "" {
+		target["name"] = name
+	}
+	preview := map[string]any{
+		"message": i18n.Tf("Private DNS zone %s will stop resolving in VPC %s.", "Приватная зона DNS %s перестанет разрешать имена в VPC %s.", zoneID, vpcID),
+		"target":  target, "linked_vpc_ids": remaining,
+	}
+	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+		// A confirmed call builds its own plan from the current zone. Never
+		// reuse the list another call saw before the person gave consent.
+		op, err := cli.SetPrivateZoneVPCs(ctx, zoneID, remaining)
+		if err != nil {
+			return errAnswer(err, out), true
+		}
+		if op.ID == "" {
+			return errAnswer(noID("operation"), out), true
+		}
+		out["operation_id"] = op.ID
+		if op.Error != nil {
+			return errAnswer(clierrors.New(clierrors.CodeAPIError, i18n.Tf("Cloud.ru could not unlink the VPC: %s (code %d)",
+				"Cloud.ru не смог снять связь с VPC: %s (код %d)", quoteCloud(op.Error.Message), op.Error.Code), ""), out), true
+		}
+		if op.Done {
+			out["status"] = "unlinked"
+			out["message"] = i18n.T("VPC unlinked", "Приватная зона DNS: связь снята")
+		} else {
+			out["status"] = "unlinking"
+			out["message"] = i18n.T("Unlinking the VPC. Check progress with dns_operation (evo dns operation).",
+				"Идёт снятие связи с VPC. Ход операции покажет «evo dns operation» (dns_operation).")
+			nextStep(out, "dns_operation", map[string]any{"operation_id": op.ID})
+		}
+		return toJSON(out), false
+	}}, nil
+}
+
+// The API replaces the whole list. Keep other links exactly as returned and
+// refuse a malformed response before it could turn into a partial replacement.
+func otherZoneVPCs(zone map[string]any, zoneID, vpcID string) ([]string, bool, error) {
+	if id, _ := zone["id"].(string); !strings.EqualFold(id, zoneID) {
+		return nil, false, clierrors.New(clierrors.CodeAPIError, i18n.T("The DNS API did not return the requested private zone.", "DNS API не вернул запрошенную приватную зону."), "")
+	}
+	if state, ok := zone["state"].(string); !ok && zone["state"] != nil {
+		return nil, false, dnsZoneInvalid("state")
+	} else if state != "" && state != "ok" {
+		return nil, false, clierrors.New(clierrors.CodeUsage, i18n.Tf("The private zone is in state %s.", "Состояние приватной зоны — %s.", quoteCloud(state)),
+			i18n.T("Check the zone with dns_zone_get and retry when it is ready.", "Проверьте зону командой «evo dns zone-get» и повторите отвязку, когда она будет готова."))
+	}
+	raw, ok := zone["linkedVpcIds"].([]any)
+	if zone["linkedVpcIds"] != nil && !ok {
+		return nil, false, dnsZoneInvalid("linkedVpcIds")
+	}
+	remaining := make([]string, 0, len(raw))
+	found := false
+	for _, v := range raw {
+		id, _ := v.(string)
+		if !isUUID(id) {
+			return nil, false, dnsZoneInvalid("linkedVpcIds")
+		}
+		if strings.EqualFold(id, vpcID) {
+			found = true
+		} else {
+			remaining = append(remaining, id)
+		}
+	}
+	return remaining, found, nil
+}
+
+func dnsZoneInvalid(field string) error {
+	return clierrors.New(clierrors.CodeAPIError, i18n.Tf("The private DNS zone has an invalid %s field.", "Ответ о приватной зоне DNS содержит некорректное поле %s.", field), "")
 }
 
 // --- Operations ---
