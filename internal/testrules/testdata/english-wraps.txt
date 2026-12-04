@@ -133,7 +133,6 @@ internal/tools	closed %s, not closed %s: %w
 internal/tools	config: %w
 internal/tools	create SNAT gateway: %w
 internal/tools	create VM: %w
-internal/tools	create VM: %w
 internal/tools	create backup: %w
 internal/tools	create cluster: %w
 internal/tools	create cluster: %w

@@ -179,12 +179,13 @@ func (c *faultCloud) listed(id string) bool {
 }
 
 type faultVM struct {
-	ID        string
-	Name      string
-	Status    string
-	CreatedAt time.Time
-	FIPID     string
-	gone      bool
+	Description string
+	ID          string
+	Name        string
+	Status      string
+	CreatedAt   time.Time
+	FIPID       string
+	gone        bool
 	// powerTo is the state a power transition in flight ends in.
 	powerTo string
 	// flavor is the configuration of the VM by id; "" is the world's one
@@ -442,7 +443,7 @@ func (c *faultCloud) storeVM(req provision.CreateVMRequest) (faultVM, bool) {
 	if c.slow {
 		status = "creating"
 	}
-	vm := faultVM{ID: id, Name: req.Name, Status: status, CreatedAt: time.Now(), FIPID: fipID}
+	vm := faultVM{ID: id, Name: req.Name, Description: req.Description, Status: status, CreatedAt: time.Now(), FIPID: fipID}
 	c.vms = append(c.vms, vm)
 	c.made(id)
 	if fipID != "" {
@@ -719,7 +720,7 @@ func (c *faultCloud) ListVMsInProject(context.Context, string) ([]*provision.VM,
 		if vm.gone || !c.listed(vm.ID) {
 			continue
 		}
-		out = append(out, &provision.VM{ID: vm.ID, Name: vm.Name, Status: vm.Status, CreatedAt: vm.CreatedAt})
+		out = append(out, &provision.VM{ID: vm.ID, Name: vm.Name, CreationDescription: vm.Description, Status: vm.Status, CreatedAt: vm.CreatedAt})
 	}
 	return out, nil
 }

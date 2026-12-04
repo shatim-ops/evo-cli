@@ -145,8 +145,12 @@ func TestGroupCards_PrintTheirNotes(t *testing.T) {
 			}
 		}
 	}
-	if card, _ := GroupCard("vm"); strings.Contains(card, "## Notes") {
-		t.Errorf("vm: a Notes section with no notes:\n%s", card)
+	for _, g := range Groups() {
+		if len(cardNotes[g]) == 0 {
+			if card, _ := GroupCard(g); strings.Contains(card, "## Notes") {
+				t.Errorf("%s: a Notes section with no notes:\n%s", g, card)
+			}
+		}
 	}
 }
 

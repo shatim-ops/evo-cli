@@ -30,14 +30,15 @@ type directWrite struct {
 }
 
 var directWrites = map[string]directWrite{
-	"internal/config/nofollow.go\tOpenNoFollow": {1, "the helper itself: O_NOFOLLOW and a regular file only (ledger 1.8, № 29)"},
-	"internal/cli/main.go\tignoreInGit":         {1, "O_CREATE|O_EXCL: an existing file or symlink fails the open, nothing is written through it"},
+	"internal/config/vm_access_unix.go\tcreateVMAccess": {1, "exclusive creation relative to a verified directory with O_NOFOLLOW"},
+	"internal/config/nofollow.go\tOpenNoFollow":         {1, "the helper itself: O_NOFOLLOW and a regular file only (ledger 1.8, № 29)"},
+	"internal/cli/main.go\tignoreInGit":                 {1, "O_CREATE|O_EXCL: an existing file or symlink fails the open, nothing is written through it"},
 	// httpretry cannot import config (config → provision → httpretry).
 	"internal/httpretry/record.go\trecorded": {1, "the file EVO_RECORD_ANSWERS names (cloud-e2e), not one of a project or a clone; a link in its place is refused by Lstat before the open"},
 }
 
 // writeFlags are the flags of os.OpenFile that make it a write.
-var writeFlags = map[string]bool{"O_WRONLY": true, "O_RDWR": true, "O_CREATE": true, "O_APPEND": true, "O_TRUNC": true}
+var writeFlags = map[string]bool{"O_CREAT": true, "O_WRONLY": true, "O_RDWR": true, "O_CREATE": true, "O_APPEND": true, "O_TRUNC": true}
 
 // R-67 («Риск», conclusions 60–61; release plan 1.8, «R-67: запись evo
 // через symlink из клонированного репозитория», (б)): evo's data directory
@@ -90,6 +91,8 @@ func TestWrites_NoNewWriteThroughALink(t *testing.T) {
 						write = true
 					case pkg == "io/ioutil" && name == "WriteFile":
 						write = true
+					case pkg == "golang.org/x/sys/unix" && name == "Openat" && len(call.Args) > 2:
+						write = hasWriteFlag(call.Args[2])
 					case pkg == "os" && name == "OpenFile" && len(call.Args) > 1:
 						write = hasWriteFlag(call.Args[1])
 					}

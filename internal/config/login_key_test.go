@@ -20,3 +20,47 @@ func TestCredentials_ForKeyDropsTheLoginOfAnotherKey(t *testing.T) {
 		t.Fatalf("another key kept the login: %+v", c)
 	}
 }
+
+func TestPersonalLoginMatchesEffectiveCredentials(t *testing.T) {
+	isolate(t)
+	for _, test := range []struct {
+		name, audience string
+		mutate         func(*Credentials)
+		env            map[string]string
+		personal       bool
+	}{
+		{name: "confirmed", audience: "me", personal: true},
+		{name: "unconfirmed"},
+		{name: "shared", audience: "shared"},
+		{name: "replaced ID", audience: "me", mutate: func(c *Credentials) { c.KeyID = "other" }},
+		{name: "replaced secret", audience: "me", mutate: func(c *Credentials) { c.Secret = "other" }},
+		{name: "rotated back", audience: "me", mutate: func(c *Credentials) { c.ForKey(c.KeyID, "other"); c.ForKey(c.KeyID, "test-secret") }},
+		{name: "environment pair", audience: "me", env: map[string]string{"CLOUDRU_KEY_ID": "test-id", "CLOUDRU_SECRET": "test-secret"}},
+		{name: "alternate spelling", audience: "me", env: map[string]string{"CLOUDRU_KEY_ID": "test-id", "CLOUDRU_KEY_SECRET": "test-secret"}},
+		{name: "service account", audience: "me", env: map[string]string{"EVOLUTION_SERVICE_ACCOUNT_KEY_ID": "test-id", "EVOLUTION_SERVICE_ACCOUNT_KEY_SECRET": "test-secret"}},
+		{name: "legacy variable", audience: "me", env: map[string]string{"CLOUDRU_API_KEY": "test-id:test-secret"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := Credentials{KeyID: "test-id", Secret: "test-secret", Login: &LoginKey{}}
+			if test.audience != "" {
+				c.BindLoginAudience(DefaultProfile, test.audience)
+			}
+			if test.mutate != nil {
+				test.mutate(&c)
+			}
+			if err := SaveProfile(DefaultProfile, Profile{}, c); err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range test.env {
+				t.Setenv(k, v)
+			}
+			cfg, _, err := ResolveWithSources(Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.PersonalLoginBinding() != ""; got != test.personal {
+				t.Errorf("personal = %t, want %t", got, test.personal)
+			}
+		})
+	}
+}

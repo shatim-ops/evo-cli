@@ -416,7 +416,7 @@ func (s *Registry) doctorChecks(ctx context.Context, verbose bool) []DoctorCheck
 	}
 	root, declared := s.stateDir()
 	if declared && (s.projectBound || err == nil) {
-		checks = append(checks, s.doctorRecords(ctx, root, eng)...)
+		checks = append(checks, s.doctorRecords(ctx, root, eng, active)...)
 	}
 	checks = append(checks,
 		s.probe(ctx, "IAM API", auth.IAMEndpoint, verbose),
@@ -487,7 +487,7 @@ func (s *Registry) diagnosticError(err error) error {
 	return clierrors.New(reason, msg, hint)
 }
 
-func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine *engine.Engine) []DoctorCheck {
+func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine *engine.Engine, activeProject string) []DoctorCheck {
 	var checks []DoctorCheck
 	for _, in := range s.pendingIntents(root) {
 		eng := defaultEngine
@@ -505,6 +505,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		}
 		found, settled, id := s.checkPending(ctx, in, eng)
 		if settled {
+			found += s.pendingAccessHint(in, eng.Maker())
 			intent.Close(in, settledOutcome(in, id))
 			checks = append(checks, DoctorCheck{Name: "pending operation", Status: CheckOK, Detail: found})
 			continue
@@ -517,6 +518,11 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 	}
 	// A floating IP with an unanswered create may still be billed.
 	if sf, err := state.Read(state.DefaultPath(root)); err == nil {
+		if activeProject != "" {
+			for _, a := range sf.PendingVMAccess(activeProject, defaultEngine.Maker(), "") {
+				checks = append(checks, DoctorCheck{Name: "VM access", Status: CheckWarn, Detail: s.provisionAccessNote(a)})
+			}
+		}
 		for _, m := range sf.LostFloatingIPs {
 			if !s.admitRecordProject(m.ProjectID) {
 				continue

@@ -116,7 +116,7 @@ var gatedPreviewFixtures = map[string]func(t *testing.T) string{
 	},
 	"provision": func(t *testing.T) string {
 		r, _ := cancelRegistry(t, &productCloud{})
-		_, text, _ := callNamed(t, r, "provision", map[string]any{"name": "web"})
+		_, text, _ := callNamed(t, r, "provision", map[string]any{"name": "web", "image_metadata": map[string]any{"admin_email": "ops@example.test"}})
 		return text
 	},
 	"deploy": func(t *testing.T) string {

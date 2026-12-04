@@ -67,9 +67,9 @@ func (s *Registry) registerTools() {
 		{
 			Name: "provision",
 			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public floating IP unless no_public_ip. " +
-				"evo fills the image metadata (SSH key, VM name, login, random password); supply other required fields in image_metadata (image_get: fields_required). " +
-				"Refused before create: no image or region (see 'missing'), inaccessible image or missing required field. " +
-				"Returns ssh, password (generated; this answer only), state_dir (key, state).",
+				"evo fills SSH key, VM name, login and password. Supply other required image_metadata from image_get.fields_required. " +
+				"Refuses missing image or region (see 'missing'), inaccessible image or missing field. " +
+				"Returns ssh or access_file for the owner, and state_dir (key, state). For HTTP SSH, provide your public key.",
 			InputSchema: objSchema(map[string]any{
 				"name":       strProp("VM name."),
 				"flavor":     strProp("Flavor name or UUID. Default: smallest lowcost, not free-tier."),
@@ -1512,7 +1512,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "stack_apply",
-			Description: "Apply a planned stack (from stack_plan). Starts the steps that are ready and returns a compact status: over MCP within ~45 s — a VM still coming up stays pending (details: creating) and stack_status finishes it; the CLI waits for the VM. Postgres, Kafka, Redis, k8s and NLB only start. passwords{step} is the password evo generated for a step's VM, in that answer only. Then poll stack_status(job_id) until status=done; do not orchestrate the resources yourself.",
+			Description: "Apply a planned stack (from stack_plan). Starts the steps that are ready and returns a compact status: over MCP within ~45 s — a VM still coming up stays pending (details: creating) and stack_status finishes it; the CLI waits for the VM. Postgres, Kafka, Redis, k8s and NLB only start. access_files maps VM steps to their owner's password files. Then poll stack_status(job_id) until status=done; do not orchestrate the resources yourself.",
 			InputSchema: objSchema(map[string]any{
 				"job_id":    strProp("Job id from stack_plan. Required."),
 				"confirmed": confirmedProp(),
@@ -1520,7 +1520,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "stack_status",
-			Description: "Poll a stack: compact progress {status, done[], running[], pending[], details{step: reason} of a step not done, error_reasons{step: reason code, e.g. USAGE, NOT_FOUND, API_ERROR} of a step in error, attempts{step: n}, outputs{postgres,vm,tg,lb,…; lb_external_ip once the balancer has a public address}, passwords{step} of a VM evo generated, in that answer only}. For a job started by stack_apply each call advances the deploy and waits (up to wait_seconds): a few calls cover a long deploy. A planned job (stack_plan without stack_apply) is reported, never started. Keep polling until status=done (then read outputs) or status=error. status=deleting (with deleting[]): a teardown not finished, which stack_status does not move — call stack_destroy again (next_tool) until destroyed. The job lives on disk: after a lost context poll the job_id again.",
+			Description: "Poll a stack: compact progress {status, done[], running[], pending[], details{step: reason} of a step not done, error_reasons{step: reason code, e.g. USAGE, NOT_FOUND, API_ERROR} of a step in error, attempts{step: n}, outputs{postgres,vm,tg,lb,…; lb_external_ip once the balancer has a public address}, access_files{step} for the owner}. For a job started by stack_apply each call advances the deploy and waits (up to wait_seconds): a few calls cover a long deploy. A planned job (stack_plan without stack_apply) is reported, never started. Keep polling until status=done (then read outputs) or status=error. status=deleting (with deleting[]): a teardown not finished, which stack_status does not move — call stack_destroy again (next_tool) until destroyed. The job lives on disk: after a lost context poll the job_id again.",
 			InputSchema: objSchema(map[string]any{
 				"job_id":       strProp("Job id. Required."),
 				"wait_seconds": inRange(1, stackStatusMaxWait, intProp("How long this call may block while advancing, in seconds (default and at most 20). Fewer calls for a long deploy.")),
@@ -2221,9 +2221,10 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		}
 	}
 	if vm != nil {
-		answer["adopts"] = map[string]any{"vm_id": rec.VMID, "vm_status": vm.Status}
+		status := provisionStatus(vm.Status)
+		answer["adopts"] = map[string]any{"vm_id": rec.VMID, "vm_status": status}
 		answer["message"] = i18n.Tf("provision finishes VM %s (%s), which an earlier call of this name left creating in this folder: no second VM is created; it waits for the VM, then gives it its public IP and ports. preview has the VM and its monthly cost.",
-			"provision доделывает ВМ %s (%s), которую прошлый вызов с этим именем оставил создаваться в этом каталоге: второй ВМ не будет; он дождётся ВМ и даст ей внешний IP и порты. В preview — ВМ и её цена в месяц.", rec.VMID, vm.Status)
+			"provision доделывает ВМ %s (%s), которую прошлый вызов с этим именем оставил создаваться в этом каталоге: второй ВМ не будет; он дождётся ВМ и даст ей внешний IP и порты. В preview — ВМ и её цена в месяц.", quoteCloud(rec.VMID), status)
 	}
 	// The address an earlier call of this name asked for with no answer,
 	// not listed now: the question, with or without consent — a person
@@ -2234,17 +2235,36 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 			return answered(s.addressQuestion(ctx, "provision", eng, ask, answer), false), nil
 		}
 	}
+	mode := vmAccessModeForConfig(ctx, eng.Config)
+	if img := preview.BootImage; vm == nil && img != nil {
+		_, filled, err := images.FillMetadata(img.MetadataFields, images.Inputs{KeyLater: true, ValidateOwnerKey: true, Hostname: "vm", Login: "user1", Values: metaValues})
+		if err != nil {
+			return nil, err
+		}
+		if err := requiredVMMetadata(filled); err != nil {
+			return nil, err
+		}
+		delivery, err := deliveryFor(mode, filled, len(filled.KeyFields) > 0, noPublicIP)
+		if err != nil {
+			return nil, err
+		}
+		if delivery == passwordFile {
+			if err := config.CheckVMAccess(); err != nil {
+				return nil, err
+			}
+		}
+	}
 	return &Plan{
 		Preview: answer,
 		Execute: func(ctx context.Context) (string, bool) {
-			return s.provisionVM(ctx, eng, args, metaValues, tcpPorts, udpPorts)
+			return s.provisionVM(ctx, eng, args, metaValues, tcpPorts, udpPorts, mode)
 		},
 	}, nil
 }
 
 // provisionVM is the execution of a provision planned by planProvision.
 func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map[string]any,
-	metaValues map[string]string, tcpPorts, udpPorts []int) (string, bool) {
+	metaValues map[string]string, tcpPorts, udpPorts []int, mode VMAccessMode) (answer string, failed bool) {
 	vmName := stringArg(args, "name")
 	if vmName == "" {
 		vmName = "evo-" + fmt.Sprintf("%d", clock.Now().Unix())
@@ -2302,12 +2322,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	}
 	diskSize, diskNote := provision.BootDiskGB(eng.Config.DiskSize, imgDetail.MinDisk)
 
-	if err := eng.EnsureSSHKey(); err != nil {
-		return errResult(err), true
-	}
-	// A VM an earlier provision of this name left creating in this folder
-	// (D69: cut by its call's budget or wait=false) is adopted and
-	// finished, not created again; its password went out in that answer.
+	// Continue the recorded VM with the access methods installed at its creation.
 	adoptRec, adopted, err := creatingVM(ctx, eng, stringArg(args, "name"), true)
 	if err != nil {
 		return errResult(err), true
@@ -2320,37 +2335,46 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	// status flags vmm_enabled / guest_agent_ready are never sent.
 	// Explicit values (image_metadata, --meta) win; a mandatory field nobody
 	// filled refuses the call here, before the boot FIP and the VM.
-	// password is the one evo generates for the image's password fields
-	// (none when image_metadata gives one): kept nowhere, it goes out once,
-	// in the answer — before, it was lost (dogfood 1.2.1).
-	var password string
-	imgMeta, filled, err := images.FillMetadata(imgDetail.MetadataFields, images.Inputs{
-		PublicKey: strings.TrimSpace(eng.SSHPubKey),
-		Hostname:  vmName,
-		Login:     "user1",
-		GenPassword: func() string {
-			password = genPassword(16)
-			return password
-		},
-		Values: metaValues,
-	})
+	in := images.Inputs{Hostname: vmName, Login: "user1", Values: metaValues, ValidateOwnerKey: adopted == nil}
+	_, planned, err := images.FillMetadata(imgDetail.MetadataFields, in)
 	if err != nil {
 		return errResult(err), true
 	}
-	if len(filled.Missing) > 0 && adopted == nil {
-		return errResult(images.MissingError(clierrors.CodeUsage, filled.Missing,
-			i18n.T(`image_metadata {"%[1]s": "<value>"} (evo vm create: --meta %[1]s=<value>)`,
-				`image_metadata {"%[1]s": "<значение>"} (evo vm create: --meta %[1]s=<значение>)`))), true
+	var password string
+	var localKeyFingerprint string
+	if adopted != nil {
+		localKeyFingerprint = adoptRec.SSHKeyFingerprint
+	} else {
+		in.GenPassword = func() string {
+			password = genPassword(16)
+			return password
+		}
 	}
-	sshUser := filled.Login
-	if sshUser == "" {
-		sshUser = "user1"
+	// A caller's key or a password-only image does not need a local SSH
+	// identity. Over HTTP the owner's key must work from outside the server.
+	if mode != VMAccessHTTP && (adopted != nil && localKeyFingerprint != "" || adopted == nil && !planned.CallerKey && len(planned.KeyFields) > 0) {
+		if err := eng.EnsureSSHKey(); err != nil {
+			return errResult(err), true
+		}
+		in.PublicKey = strings.TrimSpace(eng.SSHPubKey)
 	}
+	imgMeta, filled, err := images.FillMetadata(imgDetail.MetadataFields, in)
+	if err != nil {
+		return errResult(err), true
+	}
+	localKey := filled.KeyUsed
+	sshUser := firstNonEmptyStr(filled.Login, "user1")
 	createdAt := time.Now()
 	if adopted != nil {
-		// The VM booted with the first call's metadata: its login, and a
-		// password this call does not know.
-		password, sshUser, createdAt = "", firstNonEmptyStr(adoptRec.SSHUser, sshUser), adoptRec.CreatedAt
+		sshUser, createdAt = firstNonEmptyStr(adoptRec.SSHUser, sshUser), adoptRec.CreatedAt
+		localKey = localKeyFingerprint != "" && localKeyFingerprint == provisionKeyFingerprint(in.PublicKey)
+	} else {
+		if err := requiredVMMetadata(filled); err != nil {
+			return errResult(err), true
+		}
+		if localKey {
+			localKeyFingerprint = provisionKeyFingerprint(in.PublicKey)
+		}
 	}
 
 	// Resolve a subnet + security group for the network interface. Omitting the
@@ -2467,7 +2491,53 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	// up their apt mirror at first boot and need the internet for it; a VM
 	// that boots offline can spend 10+ minutes on mirror timeouts before
 	// sshd starts. A FIP that cannot be reserved now is attached after boot.
+	if password != "" {
+		local := *eng
+		local.Cloud = provisionNetwork{CloudAPI: eng.Cloud, password: password}
+		eng = &local
+	}
 	statePath := state.DefaultPath(eng.StateDir)
+	var access provisionAccess
+	removeFile := true
+	if adopted != nil {
+		access.fileID = adoptRec.VMAccessID(projectID, eng.Maker())
+	} else {
+		delivery, err := deliveryFor(mode, filled, filled.KeyUsed, noPublicIP)
+		if err != nil {
+			return errResult(err), true
+		}
+		switch delivery {
+		case personalPassword:
+			access.password = password
+		case passwordFile:
+			file, err := config.CreateVMAccess(password)
+			if err != nil {
+				return errResult(err), true
+			}
+			access.fileID = file.ID
+			defer func() {
+				err := file.Finish(removeFile)
+				if err == nil && removeFile {
+					err = forgetProvisionAccess(eng.StateDir, file.ID)
+				}
+				if err != nil {
+					answer = withAccessCleanupWarning(answer)
+				}
+			}()
+			if err := recordProvisionAccess(ctx, eng, projectID, vmName, file.ID); err != nil {
+				return errResult(err), true
+			}
+		}
+	}
+	noteStackVMAccess(ctx, eng, access.fileID)
+	if adopted == nil {
+		// The receipt and password stay local. The cloud sees an independent
+		// marker to distinguish concurrent requests for the same VM name.
+		req.Description = "evo-vm-" + crand.Text()
+		if err := bindStackVMRequest(ctx, req.Description); err != nil {
+			return errResult(err), true
+		}
+	}
 	var bootFIP *provision.FloatingIP
 	if adopted != nil && adoptRec.FloatingIPID != "" {
 		// The boot FIP the first call made: waited for below, not made again.
@@ -2504,7 +2574,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	var ports state.DeploymentRecord
 	saveState := func(vmID, status, publicIP string) error {
 		return state.Update(statePath, stateLockWait, func(sf *state.File) error {
-			sf.UpsertDeployment(state.DeploymentRecord{
+			rec := state.DeploymentRecord{
 				ID:                 vmID,
 				VMID:               vmID,
 				VMIP:               publicIP,
@@ -2515,6 +2585,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				VMFlavor:           flavorID,
 				Region:             region,
 				SSHUser:            sshUser,
+				SSHKeyFingerprint:  localKeyFingerprint,
 				Status:             status,
 				FloatingIPID:       fipID,
 				SecurityGroupID:    ports.SecurityGroupID,
@@ -2522,7 +2593,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				OpenedRules:        ports.OpenedRules,
 				CreatedAt:          createdAt,
 				UpdatedAt:          time.Now(),
-			})
+			}
+			rec.SetVMAccessID(access.fileID)
+			sf.UpsertDeployment(rec)
 			return nil
 		})
 	}
@@ -2540,8 +2613,13 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		pp.StepDone(i18n.Tf("VM %s (id %s), which an earlier call left creating, is adopted: no second VM", "ВМ %s (id %s), которую оставил создаваться прошлый вызов, подхвачена: второй ВМ не будет", vmName, vm.ID))
 	} else {
 		createStart := time.Now()
+		removeFile = false
 		created, err := provision.CreateVMChecked(ctx, eng.Cloud, req)
-		if err != nil && provision.CreateRejected(err) {
+		if err == nil && echoesVMPassword(created.ID, imgMeta, filled) {
+			err = clierrors.New(clierrors.CodeAPIError, i18n.T("the create response has no usable VM id", "ответ на создание ВМ не содержит пригодного ID"), "")
+		}
+		if err != nil && provisionCreateRejected(err) {
+			removeFile = true
 			// The API refused the create: this call made no VM. A VM found by
 			// the name now is another one (a 409 for a name already taken) —
 			// it is not adopted and its record is not touched; the boot FIP
@@ -2554,21 +2632,34 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					// repeat after Ctrl-C lands here, and the VM is the one the
 					// interrupted run is still creating.
 					i18n.Tf("Check that VM with vm_get %s (or vm_list); pass another name.",
-						"Проверьте её: evo vm get %s — если это ВМ прерванного запуска, она ещё создаётся; иначе укажите другое имя.", vmName), err), bootFIP, fipErr), true
+						"Проверьте её: evo vm get %s — если это ВМ прерванного запуска, она ещё создаётся; иначе укажите другое имя.", vmName), err), bootFIP, fipErr, ""), true
 			}
-			return fipLeftAnswer(fmt.Errorf(i18n.T("create VM: %w", "создание ВМ: %w"), err), bootFIP, fipErr), true
+			return fipLeftAnswer(vmCreateError(err, req.SecretMetadata), bootFIP, fipErr, ""), true
 		}
 		if err != nil {
 			// The VM can exist although the call failed (timeout, cancel, a
 			// lost answer): then it is billed and holds the FIP — record it.
-			if found := provision.FindCreatedVM(eng.Cloud, projectID, vmName, createStart); found != nil {
+			if found := provision.FindCreatedVM(eng.Cloud, projectID, vmName, createStart, req.Description); found != nil && !echoesVMPassword(found.ID, imgMeta, filled) {
 				serr := saveState(found.ID, "creating", "")
 				pp.Hint(vmLeftNote(found.ID, ""))
-				return errAnswer(fmt.Errorf("VM %s was created, but the create call failed (%v); it is billed and recorded in the state — "+
-					"check it with vm_get; whether to delete it (destroy vm_id %s), ask the person.%s", found.ID, err, found.ID, notInState(found.ID, serr)),
-					map[string]any{"vm_id": found.ID}), true
+				msg := i18n.Tf("VM %[1]s was found after the create response was lost. It is billed. Check it with vm_get before deciding whether to delete it.%[2]s",
+					"После потери ответа на создание найдена ВМ %[1]s. Она оплачивается. Проверьте её через evo vm get перед решением об удалении.%[2]s", found.ID, notInState(found.ID, serr))
+				reason := clierrors.CodeAPIError
+				if stderrors.Is(err, context.Canceled) {
+					reason = clierrors.ReasonInterrupted
+				}
+				return errAnswer(clierrors.New(reason, msg, ""), access.fields(map[string]any{"vm_id": found.ID})), true
 			}
-			return fipLeftAnswer(fmt.Errorf(i18n.T("create VM: %w", "создание ВМ: %w"), err), bootFIP, eng.ReleaseBootFIP(bootFIP, projectID)), true
+			noteUnknownStackVM(ctx)
+			createErr := vmCreateError(err, req.SecretMetadata)
+			fipErr := eng.ReleaseBootFIP(bootFIP, projectID)
+			if access.fileID != "" {
+				createErr = unknownVMCreateError(err)
+				if fipErr != nil {
+					fipErr = stderrors.New(i18n.T("release could not be confirmed", "освобождение адреса не подтверждено"))
+				}
+			}
+			return fipLeftAnswer(createErr, bootFIP, fipErr, access.fileID), true
 		}
 		// Recorded at once, as the CLI deploy does: a hard stop during the wait
 		// below (kill, OOM) must not leave the VM and its boot FIP billed with no
@@ -2578,16 +2669,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		pp.StepDone(i18n.Tf("Request accepted: VM %s, id %s", "Запрос принят: ВМ %s, id %s", vmName, vm.ID))
 	}
 
-	// leftFields are the fields of an answer that leaves the VM coming up
-	// without the call (timeout, cancel): the VM, and the password evo
-	// generated for it, as the VM may still come up with this password only
-	// (as deploy_apply's timeout; Fable audit 1.2.1, FB121-1).
 	leftFields := func(fields map[string]any) map[string]any {
 		fields["vm_id"] = vm.ID
-		if password != "" {
-			fields["password"] = password
-		}
-		return fields
+		return access.fields(fields)
 	}
 
 	// interrupted answers a cancelled call (client gone, notifications/
@@ -2596,8 +2680,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	interrupted := func(publicIP string) (string, bool) {
 		serr := saveState(vm.ID, "creating", publicIP)
 		pp.Hint(vmLeftNote(vm.ID, ""))
-		return errAnswer(fmt.Errorf("VM %s was created, but provision was interrupted (%w); it is still running and recorded in the state — "+
-			"check it with vm_get; whether to delete it (destroy vm_id %s), ask the person.%s", vm.ID, context.Canceled, vm.ID, notInState(vm.ID, serr)),
+		msg := i18n.Tf("VM %[1]s was created, but provision was interrupted. It is billed. Check it with vm_get before deciding whether to delete it.%[2]s",
+			"Создание ВМ %[1]s прервано после отправки запроса. ВМ оплачивается. Проверьте её через evo vm get перед решением об удалении.%[2]s", vm.ID, notInState(vm.ID, serr))
+		return errAnswer(clierrors.Wrap(clierrors.ReasonInterrupted, msg, "", context.Canceled),
 			leftFields(map[string]any{})), true
 	}
 
@@ -2637,7 +2722,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	// cutShort is the answer of a call the budget ended: the VM as it is.
 	cutShort := func() (string, bool) {
 		serr := saveState(vm.ID, "creating", "")
-		return toJSON(provisionCreating(args, vm.ID, vmName, vmStatus, password, int(clock.Since(started).Seconds()), notInState(vm.ID, serr))), false
+		return toJSON(provisionCreating(args, vm.ID, vmName, vmStatus, access, int(clock.Since(started).Seconds()), notInState(vm.ID, serr))), false
 	}
 
 	for {
@@ -2645,7 +2730,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		case <-budget:
 			// The state now, not the one of the last tick (axis 2).
 			if updated, err := eng.Cloud.GetVM(endCtx, vm.ID); err == nil && updated.Status != "" {
-				vmStatus = updated.Status
+				vmStatus = provisionStatus(updated.Status)
 			}
 			return cutShort()
 		case <-deadline:
@@ -2667,7 +2752,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				continue
 			}
 			if updated.Status == "active" || updated.Status == "running" {
-				vmStatus = updated.Status
+				vmStatus = provisionStatus(updated.Status)
 				pp.StepDone(i18n.Tf("VM %s active (%s)", "ВМ %s активна (%s)", vmName, engine.ElapsedText(wait.Elapsed())))
 				// Assign a floating (public) IP unless a private VM was requested.
 				publicIP := ""
@@ -2692,7 +2777,10 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 						// stops with what may be billed (D107).
 						serr := saveState(vm.ID, "provisioned", "")
 						fields := leftFields(addressFields(err, werr))
-						return errAnswer(fmt.Errorf("%w%s", err, notInState(vm.ID, serr)), fields), true
+						msg := i18n.Tf("VM %s is active and billed. The floating IP create did not return an address. Check the VM and its addresses.%s",
+							"ВМ %s работает и оплачивается. Запрос создания плавающего IP не вернул адрес. Проверьте ВМ и её адреса.%s", vm.ID, notInState(vm.ID, serr))
+						reason, _, _ := errReason(err, fields)
+						return errAnswer(clierrors.New(reason, msg, ""), fields), true
 					}
 					publicIP, fipID, fipErr = ip, id, err
 				}
@@ -2723,15 +2811,15 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					engine.ShowOpenedPorts(pp, res, &ports, firstNonEmptyStr(sgName, sgIDs[0]))
 				}
 				if serr := saveState(vm.ID, "running", publicIP); serr != nil {
-					return errAnswer(fmt.Errorf("VM %s is active at %s and billed.%s", vm.ID, firstNonEmptyStr(publicIP, "no public address"), notInState(vm.ID, serr)),
-						map[string]any{"vm_id": vm.ID, "vm_ip": publicIP}), true
+					return errAnswer(stderrors.New(i18n.Tf("VM %s is active and billed.%s", "ВМ %s работает и оплачивается.%s", vm.ID, notInState(vm.ID, serr))),
+						leftFields(map[string]any{"vm_ip": publicIP})), true
 				}
 
 				// The VM got the agent's deploy key: the ssh command
 				// uses it and the project's known_hosts, as deploy_apply's
 				// (deployKeySSH). With a key of the caller's, or none,
 				// plain ssh is theirs to make work.
-				deployKey := publicIP != "" && filled.KeyUsed
+				deployKey := publicIP != "" && localKey
 				sshCmd := fmt.Sprintf("ssh %s@%s", sshUser, publicIP)
 				sshWarning := ""
 				if deployKey {
@@ -2775,15 +2863,16 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				if portsNote != "" {
 					msg += i18n.T(" Ports: ", " Порты: ") + portsNote + "."
 				}
-				if password != "" {
-					res["password"] = password
-					msg += passwordOnce()
-				}
-				res["message"] = msg
+				access.fields(res)
+				res["message"] = msg + access.note()
 				if diskNote != "" {
 					res["warning"] = diskNote
 				}
 				if fipErr != nil {
+					if len(filled.Sensitive) > 0 {
+						reason, _, _ := errReason(fipErr, nil)
+						fipErr = clierrors.New(reason, i18n.T("address attachment failed", "не удалось привязать адрес"), "")
+					}
 					return provisionNoPublicIP(res, vm.ID, fipID, fipErr), true
 				}
 				// Only when it was: an attach that failed is the answer above.
@@ -2798,8 +2887,8 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				pp.Success(vmReadyText(vmName, firstNonEmptyStr(zoneName, region), publicIP, sshCmd, clock.Since(started)))
 				return toJSON(res), false
 			}
-			vmStatus = updated.Status
-			wait.State(updated.Status)
+			vmStatus = provisionStatus(updated.Status)
+			wait.State(vmStatus)
 			if provision.VMFailed(updated.Status) {
 				// Billed with its boot FIP: record both so destroy finds
 				// them, and say so (QA H3).
@@ -2808,14 +2897,16 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					ip = bootFIP.IPAddress
 				}
 				serr := saveState(vm.ID, "error", ip)
-				pp.Hint(vmLeftNote(vm.ID, updated.Status))
+				pp.Hint(vmLeftNote(vm.ID, vmStatus))
 				fipNote := ""
 				if fipID != "" {
-					fipNote = fmt.Sprintf(" Its floating IP %s is attached and billed too; a destroy of the VM releases it — ask the person before deleting.", ip)
+					fipNote = i18n.Tf(" Its floating IP %s is attached and billed too; a destroy of the VM releases it — ask the person before deleting.",
+						" Плавающий IP %s тоже привязан и оплачивается. При удалении ВМ адрес освобождается. Подтвердите удаление у пользователя.", ip)
 				}
-				return errAnswer(fmt.Errorf("VM %s entered state %s. It is recorded in the state; whether to delete it (destroy vm_id %s) — ask the person.%s%s",
-					vm.ID, quoteCloud(updated.Status), vm.ID, fipNote, notInState(vm.ID, serr)),
-					map[string]any{"vm_id": vm.ID, "floating_ip_id": fipID}), true
+				return errAnswer(stderrors.New(i18n.Tf("VM %[1]s entered state %[2]s. Check it and ask the person whether to delete it (destroy vm_id %[1]s).%[3]s%[4]s",
+					"ВМ %[1]s перешла в состояние %[2]s. Проверьте её и спросите человека, удалять ли ВМ (evo vm delete %[1]s).%[3]s%[4]s",
+					vm.ID, quoteCloud(vmStatus), fipNote, notInState(vm.ID, serr))),
+					leftFields(map[string]any{"floating_ip_id": fipID})), true
 			}
 		case <-ctx.Done():
 			return interrupted("")
@@ -3991,15 +4082,18 @@ func addressFields(err, werr error) map[string]any {
 	return fields
 }
 
-// fipLeftAnswer is the error answer of a provision whose VM was not created:
-// with the boot floating IP that could not be released named in it — it is
-// billed and recorded nowhere (final audit; Qwen review of PR #89).
-func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error) string {
-	if fipErr == nil || fip == nil {
-		return errResult(err)
+// fipLeftAnswer reports the resources retained after a failed VM request.
+func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error, fileID string) string {
+	fields := map[string]any{}
+	if path := config.VMAccessPath(fileID); path != "" {
+		fields["access_file"] = path
 	}
-	return errAnswer(fmt.Errorf(i18n.T("%w; the floating IP %s (%s) made for this VM was NOT released (%v) and is billed — ask the person whether to release it (release_floating_ip)", "%w; floating IP %s (%s), созданный для этой ВМ, НЕ освобождён (%v) и тарифицируется — спросите человека, освободить ли его (release_floating_ip)"),
-		err, fip.IPAddress, fip.ID, fipErr), map[string]any{"floating_ip_id": fip.ID, "floating_ip": fip.IPAddress})
+	if fipErr != nil && fip != nil {
+		fields["floating_ip_id"], fields["floating_ip"] = fip.ID, fip.IPAddress
+		err = fmt.Errorf(i18n.T("%w; the floating IP %s (%s) made for this VM was NOT released (%v) and is billed — ask the person whether to release it (release_floating_ip)", "%w; floating IP %s (%s), созданный для этой ВМ, НЕ освобождён (%v) и тарифицируется — спросите человека, освободить ли его (release_floating_ip)"),
+			err, fip.IPAddress, fip.ID, fipErr)
+	}
+	return errAnswer(err, fields)
 }
 
 // destroyUnconfirmed answers destroy vm_id=/name= whose delete Cloud.ru

@@ -47,11 +47,11 @@ func TestVMCreate_AutoFlavorOfTheZone(t *testing.T) {
 	}
 	t.Cleanup(func() { toolEngine = old })
 
-	out, errOut, code := execCLI(t, "--json", "--dry-run", "vm", "create", "web", "--image", "opensearchdashboards", "--meta", "opensearch_host=db.internal", "--no-public-ip")
+	out, errOut, code := execCLI(t, "--json", "--dry-run", "vm", "create", "web", "--image", "opensearchdashboards", "--meta", "opensearch_host=db.internal", "--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip")
 	if code != 0 || !strings.Contains(out, "lowcost10-2-4") || strings.Contains(out, "lowcost10-1-2") {
 		t.Fatalf("preview (exit %d): want lowcost10-2-4, the flavor of ru.AZ-1:\n%s\n%s", code, out, errOut)
 	}
-	out, errOut, code = execCLI(t, "--json", "--yes", "vm", "create", "web", "--image", "opensearchdashboards", "--meta", "opensearch_host=db.internal", "--no-public-ip")
+	out, errOut, code = execCLI(t, "--json", "--yes", "vm", "create", "web", "--image", "opensearchdashboards", "--meta", "opensearch_host=db.internal", "--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip")
 	if code != 0 || len(base.creates) != 1 {
 		t.Fatalf("create (exit %d):\n%s\n%s", code, out, errOut)
 	}

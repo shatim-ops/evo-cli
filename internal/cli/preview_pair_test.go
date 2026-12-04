@@ -38,6 +38,7 @@ func TestPreview_AnotherWriteIsAnotherPreview(t *testing.T) {
 		}
 		done[c.tool.Name] = true
 		tl, _ := reg.Lookup(c.tool.Name)
+		markers := provisionMarkers{}
 		call := func(args map[string]any, confirmed bool) (string, string) {
 			args = copyArgs(args)
 			end := func() {}
@@ -57,7 +58,7 @@ func TestPreview_AnotherWriteIsAnotherPreview(t *testing.T) {
 			text, _ := tl.Handler(context.Background(), args)
 			writes := fake.takeWrites()
 			for i := range writes {
-				writes[i] = sameFIPReceipt(writes[i])
+				writes[i] = markers.comparableWrite(t, c.tool.Name, writes[i])
 			}
 			sort.Strings(writes)
 			end()

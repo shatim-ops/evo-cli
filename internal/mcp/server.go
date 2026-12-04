@@ -151,7 +151,8 @@ type Server struct {
 	// httpApplied records the restrictions of HTTPRestrictions applied to
 	// the handlers (over HTTP and by --read-only), as "ID tool" (restrict),
 	// for the closed-list test.
-	httpApplied []string
+	httpApplied  []string
+	vmAccessMode tools.VMAccessMode
 }
 
 // SetStateDir declares the directory of the server's registry
@@ -767,6 +768,7 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 		return s.fail(req, codeInvalidParams, "Unknown tool: "+p.Name)
 	}
 
+	ctx = tools.WithVMAccessMode(ctx, s.vmAccessMode)
 	text, isErr := s.callHandler(withProgress(ctx, p.Meta.ProgressToken), handler, p.Name, p.Arguments)
 	text = withApprovalNote(text)
 	if s.configNote != nil {

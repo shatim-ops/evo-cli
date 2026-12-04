@@ -15,6 +15,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"golang.org/x/crypto/ssh"
 )
 
 // Field types of image_metadata as the catalogue declares them
@@ -55,6 +56,9 @@ type Inputs struct {
 	// empty PublicKey the key fields count as filled for Missing but are
 	// left out of meta, for the caller to fill.
 	KeyLater bool
+	// ValidateOwnerKey validates explicit public keys when the caller uses
+	// them to decide whether the VM needs a separate access password.
+	ValidateOwnerKey bool
 	// Values are explicit values by field name (--meta, image_metadata).
 	// They win over everything evo fills itself and may set any field
 	// except the status flags.
@@ -88,6 +92,10 @@ type Result struct {
 	// KeyUsed says whether the key was actually put in meta.
 	KeyFields []string
 	KeyUsed   bool
+	// CallerKey and CallerPassword describe access supplied explicitly in
+	// a field the image uses for that purpose.
+	CallerKey      bool
+	CallerPassword bool
 	// Missing are the mandatory groups still unsatisfied, in field order.
 	Missing []MissingGroup
 	// Sensitive are the fields sent (or to be sent) whose value is a secret.
@@ -258,8 +266,25 @@ func FillMetadata(fields []provision.ImageMetadataField, in Inputs) (map[string]
 		}
 		if v, ok := in.Values[f.Name]; ok {
 			meta[f.Name] = v
-			if kinds[i] == kindLogin {
+			switch kinds[i] {
+			case kindLogin:
 				loginFrom[f.Name] = true
+			case kindKey:
+				if in.ValidateOwnerKey {
+					key := strings.TrimSpace(v)
+					pub, _, options, _, err := ssh.ParseAuthorizedKey([]byte(key))
+					_, cert := pub.(*ssh.Certificate)
+					if err != nil || len(options) != 0 || cert || strings.ContainsAny(key, "\r\n\x00") {
+						return nil, res, clierrors.New(clierrors.CodeConfigInvalid,
+							i18n.Tf("image metadata field %q requires a public SSH key", "полю метаданных образа %q нужен публичный SSH-ключ", f.Name),
+							i18n.Tf("Set image_metadata.%[1]s (evo vm create: --meta %[1]s=…) to one OpenSSH .pub key without authorized_keys options.",
+								"Передайте в image_metadata.%[1]s (evo vm create: --meta %[1]s=…) один публичный ключ OpenSSH из файла .pub без опций authorized_keys.", f.Name))
+					}
+					meta[f.Name] = key
+				}
+				res.CallerKey = true
+			case kindPassword:
+				res.CallerPassword = true
 			}
 			continue
 		}

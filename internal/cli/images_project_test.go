@@ -175,7 +175,7 @@ func TestVMCreate_ImageNotInProjectRefused(t *testing.T) {
 	// Тот же образ, видимый проекту, создаётся: Astra Linux vm create берёт.
 	setupCLI(t)
 	cloud := withVMCreateCloud(t)
-	if code, _, errOut := runCLI(t, "", "--yes", "vm", "create", "web", "--image", "astralinuxsmolensk1.8.3kes", "--no-public-ip"); code != 0 || len(cloud.creates) != 1 {
+	if code, _, errOut := runCLI(t, "", "--yes", "vm", "create", "web", "--image", "astralinuxsmolensk1.8.3kes", "--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip"); code != 0 || len(cloud.creates) != 1 {
 		t.Errorf("доступный Astra Linux: exit %d, creates %d\n%s", code, len(cloud.creates), errOut)
 	}
 }

@@ -86,7 +86,13 @@ type Config struct {
 	// variables, secrets in the project file, loose file permissions).
 	// The caller prints them to stderr.
 	Warnings []string `yaml:"-" json:"-"`
+
+	personalLogin string
 }
+
+// PersonalLoginBinding identifies the profile and credential pair of a personal
+// browser login. An environment override always clears the binding.
+func (c Config) PersonalLoginBinding() string { return c.personalLogin }
 
 // S3Config holds Cloud.ru Object Storage settings.
 type S3Config struct {
@@ -362,6 +368,7 @@ func applyEnvCredentials(cfg *Config, origins map[string]string) error {
 		cfg.KeyEnv = p.idVar + ", " + p.secretVar
 	}
 	if keyID != "" || secret != "" {
+		cfg.personalLogin = ""
 		cfg.KeyID, cfg.Secret, cfg.KeyExpiresAt, cfg.ServiceAccountID = keyID, secret, "", ""
 		origins["KeyID"], origins["Secret"] = OriginEnv, OriginEnv
 		return nil
@@ -377,6 +384,7 @@ func applyEnvCredentials(cfg *Config, origins map[string]string) error {
 			i18n.T("Set CLOUDRU_KEY_ID and CLOUDRU_SECRET instead, or run 'evo configure'",
 				"Вместо неё задайте CLOUDRU_KEY_ID и CLOUDRU_SECRET или выполните 'evo configure'"))
 	}
+	cfg.personalLogin = ""
 	cfg.KeyID, cfg.Secret, cfg.KeyExpiresAt, cfg.ServiceAccountID = id, sec, "", ""
 	origins["KeyID"], origins["Secret"] = OriginEnv, OriginEnv
 	cfg.Warnings = append(cfg.Warnings,
@@ -479,6 +487,9 @@ func applyProfile(cfg *Config, name string, explicit bool, origins map[string]st
 		cfg.KeyExpiresAt, cfg.ServiceAccountID = "", ""
 		if c.Login != nil {
 			cfg.KeyExpiresAt, cfg.ServiceAccountID = c.Login.KeyExpiresAt, c.Login.ServiceAccountID
+			if c.Login.Audience == "me" && c.Login.AudienceBinding != "" && c.Login.AudienceBinding == loginBinding(name, c.KeyID, c.Secret) {
+				cfg.personalLogin = c.Login.AudienceBinding
+			}
 		}
 	}
 	if c.S3 != nil {

@@ -1210,7 +1210,12 @@ func (r *Registry) pendingIntents(root string) []intent.Intent {
 // directory, which comes with git clone as well as evo wrote it: each of
 // its strings goes into evo's sentence on one line and in quotes, as a
 // name from the cloud does (quoteCloud; FB180-2, R-67).
-func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) string {
+func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note string) {
+	var cur *state.Maker
+	if eng != nil {
+		cur = eng.Maker()
+		defer func() { note += r.pendingAccessHint(in, cur) }()
+	}
 	started := in.StartedAt.Local().Format("02.01.2006 15:04")
 	if in.Note != "" {
 		if r.projectBound {
@@ -1259,10 +1264,6 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) string {
 		tool, name, where, started, quoteCloud(in.Surface), in.PID, outcome)
 	// An operation that goes on: the call that started it ended at its
 	// time limit, and the step its answer named goes on with it.
-	var cur *state.Maker
-	if eng != nil {
-		cur = eng.Maker()
-	}
 	other := in.Key.Other(cur)
 	same := !other
 	if r.projectBound {

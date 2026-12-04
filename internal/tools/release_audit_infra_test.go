@@ -88,7 +88,7 @@ func (raCloud) GetImage(_ context.Context, id string) (*provision.ImageDetail, e
 	if id != raImage {
 		return nil, nil
 	}
-	return &provision.ImageDetail{ID: raImage, Name: "Ubuntu-24.04", Type: "public"}, nil
+	return &provision.ImageDetail{ID: raImage, Name: "Ubuntu-24.04", Type: "public", MetadataFields: []provision.ImageMetadataField{{Name: "public_key"}}}, nil
 }
 
 // raSubnets: по подсети в каждой зоне в vpc-1, ещё одна в ru.AZ-1 в

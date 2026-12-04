@@ -306,6 +306,83 @@ func TestProjectDoctorChecksAdmittedRecords(t *testing.T) {
 	}
 }
 
+func TestDoctorVMAccessReceipts(t *testing.T) {
+	const ownerID = "00000000000000000000000000000001"
+	const foreignID = "00000000000000000000000000000002"
+	const otherKeyID = "00000000000000000000000000000003"
+	const otherAllowedID = "00000000000000000000000000000004"
+	const intentID = "0000000000000001"
+	for _, mode := range []string{"unrestricted", "restricted", "unavailable default"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("CLOUDRU_CONFIG_DIR", t.TempDir())
+			setDiagnosticProbe(t, reachableProbe())
+			r := ownerRegistry(t, &ownerFake{}, false, ownProject, ownOther)
+			if mode != "unrestricted" {
+				r.SetProjectPolicy(projectscope.New([]string{ownProject, ownOther}))
+			}
+			eng, err := r.newEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "unavailable default" {
+				factory := r.newEngine
+				r.newEngine = func(over map[string]any) (*engine.Engine, error) {
+					if over["ProjectID"] == nil {
+						return nil, ErrProjectNotAllowed
+					}
+					return factory(over)
+				}
+			}
+			root, _ := r.stateDir()
+			in := intent.Intent{ID: intentID, Tool: "provision", ProjectID: ownProject, Name: stringArg(ownerObject(resMine), "name"), Ended: true, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng)}
+			writeDiagnosticIntent(t, intent.Dir(root), in)
+			sf := &state.File{}
+			sf.NoteVMAccess(ownerID, ownProject, filepath.Join(root, "private-receipt-name"), intentID, eng.Maker())
+			sf.NoteVMAccess(foreignID, ownForeign, "foreign-name", intentID, eng.Maker())
+			sf.NoteVMAccess(otherKeyID, ownProject, "different-key", intentID, state.NewMaker("", "other-key"))
+			sf.NoteVMAccess(otherAllowedID, ownOther, "other-allowed-vm", intentID, eng.Maker())
+			if err := state.Write(state.DefaultPath(root), sf); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "restricted" {
+				other := in
+				other.ProjectID = ownOther
+				if hint := r.pendingAccessHint(other, eng.Maker()); hint != "" {
+					t.Fatalf("receipt for a second allowed project with the same owner and intent: %s", hint)
+				}
+			}
+
+			// A resolved VM and a pending access file have separate checks.
+			raw, failed := r.handlers["doctor"](t.Context(), nil)
+			var ans struct{ Checks []DoctorCheck }
+			if err := json.Unmarshal([]byte(raw), &ans); err != nil {
+				t.Fatal(err)
+			}
+			wantAccess := mode != "unavailable default"
+			var access, settled bool
+			for _, c := range ans.Checks {
+				ref := strings.Contains(c.Detail, "vm-access/"+ownerID+".txt")
+				if c.Name == "VM access" {
+					if access || c.Status != CheckWarn || !ref {
+						t.Fatalf("unexpected VM access warning: %+v", c)
+					}
+					access = true
+				}
+				if c.Name == "pending operation" {
+					settled = c.Status == CheckOK && ref == wantAccess
+				}
+			}
+			if failed == wantAccess || access != wantAccess || !settled {
+				t.Fatalf("unexpected VM access diagnostics: %s", raw)
+			}
+			if strings.Contains(raw, foreignID) || strings.Contains(raw, otherKeyID) || strings.Contains(raw, otherAllowedID) ||
+				strings.Contains(raw, ownerID) != wantAccess || strings.Contains(raw, "private-receipt-name") != (mode == "unrestricted") {
+				t.Fatalf("receipt details in %s diagnostics: %s", mode, raw)
+			}
+		})
+	}
+}
+
 func TestProjectDoctorErrors(t *testing.T) {
 	const posix = "/private/proxy-operator/private.key"
 	const windows = `C:\Users\proxy-operator\credentials.yaml`
@@ -517,7 +594,7 @@ func TestProjectDoctorSharedFileDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := r.doctorRecords(t.Context(), root, eng)
+	before := r.doctorRecords(t.Context(), root, eng, ownProject)
 	if len(before) != 1 || before[0].Detail == "" {
 		t.Fatalf("expected operator guidance about local files, got %+v", before)
 	}
@@ -535,7 +612,7 @@ func TestProjectDoctorSharedFileDiagnostics(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	after := r.doctorRecords(t.Context(), root, eng)
+	after := r.doctorRecords(t.Context(), root, eng, ownProject)
 	if toJSON(before) != toJSON(after) {
 		t.Fatalf("unattributed files changed doctor checks: %+v", after)
 	}

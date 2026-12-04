@@ -17,10 +17,13 @@ import (
 
 // VM represents a Cloud.ru virtual machine.
 type VM struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Status   string `json:"state"` // running, stopped, error, creating
-	FlavorID string `json:"flavor_id"`
+	// CreationDescription is read for reconciliation only. It can contain
+	// arbitrary text written by another caller and is never exported.
+	CreationDescription string `json:"-"`
+	ID                  string `json:"id"`
+	Name                string `json:"name"`
+	Status              string `json:"state"` // running, stopped, error, creating
+	FlavorID            string `json:"flavor_id"`
 	// FlavorName is the name of the flavor the list gives with its id
 	// (flavor{id,name}).
 	FlavorName string    `json:"-"`
@@ -49,11 +52,13 @@ func (v *VM) UnmarshalJSON(b []byte) error {
 		// Shadows plain.CreatedAt: a time without a zone ("…T20:48:44.123")
 		// must not make the whole VM — and its state — unreadable.
 		CreatedTime string `json:"created_time"`
+		Description string `json:"description"`
 	}
 	if err := json.Unmarshal(b, &r); err != nil {
 		return err
 	}
 	*v = VM(r.plain)
+	v.CreationDescription = r.Description
 	v.CreatedAt = parseAPITime(r.CreatedTime)
 	if v.FlavorID == "" && r.Flavor != nil {
 		v.FlavorID = r.Flavor.ID
@@ -112,6 +117,7 @@ func (v *VM) ZoneID() string {
 // for "variant A" floating-IP attach at creation), and omits empty public_key
 // (an empty string triggers a 500 on this platform).
 type CreateVMRequest struct {
+	Description        string            `json:"description,omitempty"`
 	ProjectID          string            `json:"project_id"`
 	Name               string            `json:"name"`
 	FlavorID           string            `json:"flavor_id,omitempty"`

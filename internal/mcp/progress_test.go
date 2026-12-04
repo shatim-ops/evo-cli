@@ -28,7 +28,7 @@ func progressCall(token string) string {
 	if token != "" {
 		meta = `,"_meta":{"progressToken":` + token + `}`
 	}
-	return `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"provision","arguments":{"name":"web","confirmed":true}` + meta + `}}`
+	return `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"provision","arguments":{"name":"web","confirmed":true,"image_metadata":{"public_key":"` + provisionOwnerKey + `"}}` + meta + `}}`
 }
 
 // rpcMessage is a message the server sent: a notification or the answer.
@@ -48,6 +48,9 @@ type rpcMessage struct {
 // no message carries the generated password.
 func checkProgress(t *testing.T, msgs []rpcMessage, token, password string) {
 	t.Helper()
+	if password == "" {
+		t.Fatal("missing password in VM request")
+	}
 	if len(msgs) < 3 {
 		t.Fatalf("want progress and the answer, got %d messages: %+v", len(msgs), msgs)
 	}
@@ -113,7 +116,7 @@ func TestProgress_Stdio(t *testing.T) {
 // Over HTTP the stages go on the SSE stream of the call; a client that
 // takes plain JSON gets the answer only, as there is nowhere to send them
 // (H13).
-// The password H7 masks in the answer is in no stage either.
+// Neither the stages nor the result may contain the VM request password.
 func TestProgress_HTTP(t *testing.T) {
 	cloud := &provisionCloud{}
 	s := provisionServer(t, cloud)

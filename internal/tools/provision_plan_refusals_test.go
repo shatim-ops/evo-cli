@@ -42,7 +42,7 @@ func (c *imageShelfCloud) ListImages(context.Context, ...provision.ImageFilter) 
 func (c *imageShelfCloud) GetImage(_ context.Context, id string) (*provision.ImageDetail, error) {
 	for _, img := range c.images {
 		if img.ID == id {
-			return &provision.ImageDetail{ID: img.ID, Name: img.Name}, nil
+			return &provision.ImageDetail{ID: img.ID, Name: img.Name, MetadataFields: []provision.ImageMetadataField{{Name: "public_key"}}}, nil
 		}
 	}
 	return nil, clierrors.New(clierrors.CodeNotFound, "HTTP 404: image not found", "")
@@ -191,7 +191,7 @@ func (c *shelfZoneCloud) ListImages(context.Context, ...provision.ImageFilter) (
 func (c *shelfZoneCloud) GetImage(_ context.Context, id string) (*provision.ImageDetail, error) {
 	for _, img := range c.images {
 		if img.ID == id {
-			return &provision.ImageDetail{ID: img.ID, Name: img.Name}, nil
+			return &provision.ImageDetail{ID: img.ID, Name: img.Name, MetadataFields: []provision.ImageMetadataField{{Name: "public_key"}}}, nil
 		}
 	}
 	return nil, clierrors.New(clierrors.CodeNotFound, "HTTP 404: image not found", "")
