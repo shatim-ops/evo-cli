@@ -789,8 +789,12 @@ func handleError(p *output.Printer, err error) {
 	var message, hint string
 	var details map[string]any
 	var cliErr *clerrors.CLIError
-	if stderrors.As(err, &cliErr) {
+	var interrupted *interruptedVMError
+	switch {
+	case stderrors.As(err, &cliErr):
 		details = cliErr.Details
+	case stderrors.As(err, &interrupted):
+		details = interrupted.details
 	}
 	switch {
 	case code == clerrors.ExitInterrupted:
@@ -798,12 +802,12 @@ func handleError(p *output.Printer, err error) {
 		// A request the interruption cut off fails as API_UNREACHABLE
 		// ("IAM unreachable", a hint about the proxy and "interrupt signal
 		// received"): that is Ctrl-C, not the network (QA-16).
-		if stderrors.As(err, &cliErr) && cliErr.Code != clerrors.CodeAPIUnreachable {
+		if cliErr != nil && cliErr.Code != clerrors.CodeAPIUnreachable {
 			// e.g. deploy: which VM was left running and how to delete it.
 			message += ": " + cliErr.Message
 			hint = cliErr.Hint
 		}
-	case stderrors.As(err, &cliErr):
+	case cliErr != nil:
 		hint = cliErr.Hint
 		if err == error(cliErr) {
 			message = cliErr.Message

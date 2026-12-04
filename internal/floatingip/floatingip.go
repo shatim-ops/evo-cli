@@ -267,10 +267,10 @@ func Of(sf *state.File, projectID, vmName, vmID string) []state.LostFloatingIP {
 	return out
 }
 
-// UnconfirmedIDs lists the known address IDs on this VM's remaining receipts.
-func UnconfirmedIDs(sf *state.File, projectID, vmName, vmID string) []string {
+// ReceiptIDs lists each known address ID once, in receipt order.
+func ReceiptIDs(marks []state.LostFloatingIP) []string {
 	var ids []string
-	for _, mark := range Of(sf, projectID, vmName, vmID) {
+	for _, mark := range marks {
 		if mark.ID != "" && !slices.Contains(ids, mark.ID) {
 			ids = append(ids, mark.ID)
 		}

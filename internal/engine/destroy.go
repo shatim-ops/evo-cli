@@ -302,10 +302,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	// A lost create stays on the deployment until its own address is
 	// identified and the final GET confirms its removal.
 	lostReleased, lostMissing, extraErr := e.releaseLostAddresses(ctx, stateFile, active)
-	var unconfirmedIDs []string
-	if extraErr != nil {
-		unconfirmedIDs = floatingip.UnconfirmedIDs(stateFile, e.projectOf(active), active.VMName, active.VMID)
-	}
+	remaining := floatingip.Of(stateFile, e.projectOf(active), active.VMName, active.VMID)
 
 	var addressHint string
 	switch {
@@ -333,9 +330,14 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		e.Printer.Warning(UncheckedRules(uncheckedErr))
 	}
 	if err := state.Write(statePath, stateFile); err != nil {
+		if opts.Result != nil {
+			// Even a confirmed release still has a receipt on disk if this save fails.
+			opts.Result.UnconfirmedFloatingIPIDs = floatingip.ReceiptIDs(append(remaining, lostReleased...))
+		}
 		return err
 	}
 
+	unconfirmedIDs := floatingip.ReceiptIDs(remaining)
 	cleanupPending := ipPending || extraErr != nil || len(rules.Failed) > 0 || uncheckedErr != nil || len(lostMissing) > 0
 	if opts.Result != nil {
 		opts.Result.CleanupPending = cleanupPending
@@ -369,7 +371,11 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 			out["ports_left_open"] = left
 		}
 		if len(lostReleased) > 0 {
-			out["lost_floating_ips_released"] = lostReleased
+			names := make([]string, 0, len(lostReleased))
+			for _, mark := range lostReleased {
+				names = append(names, mark.Name)
+			}
+			out["lost_floating_ips_released"] = names
 		}
 		if addressHint != "" {
 			out["cleanup_hint"] = addressHint
@@ -379,6 +385,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		}
 		if len(unconfirmedIDs) > 0 {
 			out["lost_floating_ip_ids_unconfirmed"] = unconfirmedIDs
+			out["_untrusted"] = []string{"lost_floating_ip_ids_unconfirmed"}
 		}
 		if len(lostMissing) > 0 {
 			out["lost_floating_ips_not_found"] = lostMissing
@@ -400,10 +407,9 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 }
 
 // releaseLostAddresses reports released addresses and unresolved create receipts.
-func (e *Engine) releaseLostAddresses(ctx context.Context, sf *state.File, rec *state.DeploymentRecord) (released, missing []string, releaseErr error) {
+func (e *Engine) releaseLostAddresses(ctx context.Context, sf *state.File, rec *state.DeploymentRecord) (released []state.LostFloatingIP, missing []string, releaseErr error) {
 	rel, miss, err := floatingip.Release(ctx, e.Cloud, sf, e.projectOf(rec), rec.VMName, rec.VMID, rec.FloatingIPID)
 	for _, m := range rel {
-		released = append(released, m.Name)
 		e.Printer.StepDone(i18n.Tf("Floating IP %s, requested with no answer, released", "Floating IP %s, запрошенный без ответа облака, освобождён", m.Name))
 	}
 	for _, m := range miss {
@@ -415,7 +421,7 @@ func (e *Engine) releaseLostAddresses(ctx context.Context, sf *state.File, rec *
 		e.Printer.Warning(i18n.Tf("cleanup of the floating IPs requested with no answer is unconfirmed (%v); the next destroy checks the receipts again",
 			"уборка floating IP, запрошенных без ответа облака, не подтверждена (%v). Повтор destroy проверит сохранённые квитанции", err))
 	}
-	return released, missing, err
+	return rel, missing, err
 }
 
 // ErrDeletionUnconfirmed is the cause of the error destroy returns when

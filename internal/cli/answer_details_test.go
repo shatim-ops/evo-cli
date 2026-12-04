@@ -6,12 +6,15 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	stderrors "errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 )
 
@@ -54,6 +57,53 @@ func TestPartialVMDetailsPreserveUncodedError(t *testing.T) {
 				t.Fatalf("missing VM in error details: %+v", ce)
 			}
 		})
+	}
+}
+
+func TestPartialVMCancellationOutput(t *testing.T) {
+	oldVerbose := flagVerbose
+	t.Cleanup(func() { flagVerbose = oldVerbose })
+	defer i18n.SetLang(i18n.Lang())
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		i18n.SetLang(lang)
+		for _, tc := range []struct {
+			tool, answer string
+			details      map[string]any
+		}{
+			{"deploy", `{"vm_id":"vm-1","region":"zone-2"}`, map[string]any{"vm_id": "vm-1", "region": "zone-2"}},
+			{"destroy", `{"vm_id":"vm-1","cleanup_pending":true,"lost_floating_ip_ids_unconfirmed":["ip-a","ip-b"]}`,
+				map[string]any{"vm_id": "vm-1", "cleanup_pending": true, "lost_floating_ip_ids_unconfirmed": []any{"ip-a", "ip-b"}}},
+		} {
+			for _, cause := range []error{
+				context.Canceled,
+				fmt.Errorf("request aborted: %w", context.Canceled),
+				clerrors.Wrap(clerrors.CodeVMProvisionFailed, i18n.T("VM created", "ВМ создана"), i18n.T("Check the VM", "Проверьте ВМ"), context.Canceled),
+			} {
+				err := withAnswerDetails(cause, tc.answer, tc.tool)
+				for _, verbose := range []bool{false, true} {
+					flagVerbose = verbose
+					var plainText, actualText bytes.Buffer
+					handleError(output.NewWithWriter(&plainText, output.ModeText, false), cause)
+					handleError(output.NewWithWriter(&actualText, output.ModeText, false), err)
+					if plainText.String() != actualText.String() {
+						t.Errorf("%s/%s verbose=%t: text %q, want %q", lang, tc.tool, verbose, actualText.String(), plainText.String())
+					}
+				}
+
+				var envelope bytes.Buffer
+				handleError(output.NewWithWriter(&envelope, output.ModeJSON, false), err)
+				got, ok := errorEnvelope(envelope.String())
+				message, hint := i18n.T("interrupted", "прервано"), ""
+				if ce, ok := cause.(*clerrors.CLIError); ok {
+					message += ": " + ce.Message
+					hint = ce.Hint
+				}
+				if !ok || got.Code != clerrors.ExitInterrupted || got.Reason != clerrors.ReasonInterrupted ||
+					got.Message != message || got.Hint != hint || !reflect.DeepEqual(got.Details, tc.details) || !stderrors.Is(err, cause) {
+					t.Errorf("%s/%s: cancellation of %v: %s", lang, tc.tool, cause, envelope.String())
+				}
+			}
+		}
 	}
 }
 

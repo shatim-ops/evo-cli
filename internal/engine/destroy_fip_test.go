@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -337,6 +338,7 @@ func TestDestroy_ExtraAddressRefusalKeepsTargetUntilRetry(t *testing.T) {
 			Pending     *bool    `json:"cleanup_pending"`
 			VMID        string   `json:"vm_id"`
 			Unconfirmed []string `json:"lost_floating_ip_ids_unconfirmed"`
+			Untrusted   []string `json:"_untrusted"`
 		}
 		if err := json.Unmarshal(out.Bytes(), &answer); err != nil {
 			t.Fatal(err)
@@ -350,6 +352,9 @@ func TestDestroy_ExtraAddressRefusalKeepsTargetUntilRetry(t *testing.T) {
 		if answer.Status != wantStatus || answer.Pending == nil || *answer.Pending != pending || answer.VMID != rec.VMID || !slices.Equal(answer.Unconfirmed, wantIDs) {
 			t.Fatalf("attempt %d: destroy --json = %v", i, answer)
 		}
+		if slices.Contains(answer.Untrusted, "lost_floating_ip_ids_unconfirmed") != pending {
+			t.Fatalf("attempt %d: unexpected address ID marker in %v", i, answer.Untrusted)
+		}
 		sf, err = state.Read(path)
 		if err != nil || result.VMID != rec.VMID || result.CleanupPending != pending || (sf.ActiveDeployment() != nil) != pending || len(sf.LostFloatingIPs) != len(wantIDs) {
 			t.Fatalf("attempt %d: result=%+v state=%+v err=%v", i, result, sf, err)
@@ -359,6 +364,59 @@ func TestDestroy_ExtraAddressRefusalKeepsTargetUntilRetry(t *testing.T) {
 				t.Fatalf("attempt %d: %s releases=%d", i, id, attempts[id])
 			}
 		}
+	}
+}
+
+func TestDestroy_ReportsPendingAddressReceiptsWhenStateWriteFails(t *testing.T) {
+	for _, outcome := range []string{"read refused", "confirmed gone", "learned ID confirmed gone"} {
+		t.Run(outcome, func(t *testing.T) {
+			rec := runningRecord()
+			eng, cloud, _ := destroyFixture(t, rec)
+			path := state.DefaultPath(eng.StateDir)
+			sf := readState(t, eng.StateDir)
+			const addressID = "fip-extra"
+			mark := state.LostFloatingIP{ID: addressID, Name: "extra", VMID: rec.VMID, ProjectID: eng.Config.ProjectID}
+			if outcome == "learned ID confirmed gone" {
+				mark.ID, mark.Attempt = "", "create-attempt"
+				cloud.listFloatingIPsFn = func(context.Context, string) ([]*provision.FloatingIP, error) {
+					return []*provision.FloatingIP{{ID: addressID, Name: mark.Name, Description: mark.Attempt, State: "available"}}, nil
+				}
+			}
+			other := mark
+			other.ID, other.VMID = "other-id", "other-vm"
+			sf.LostFloatingIPs = []state.LostFloatingIP{mark, other}
+			if err := state.Write(path, sf); err != nil {
+				t.Fatal(err)
+			}
+			cloud.getFloatingIPFn = func(_ context.Context, id string) (*provision.FloatingIP, error) {
+				if id != addressID {
+					return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
+				}
+				// Block only the final state write, after the VM and primary IP are gone.
+				if err := os.Rename(path, path+".saved"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if outcome == "read refused" {
+					return nil, clerrors.New(clerrors.CodeAPIError, "address read refused", "")
+				}
+				return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
+			}
+			var result DestroyResult
+			err := eng.Destroy(t.Context(), DestroyOptions{Force: true, Result: &result})
+			if clerrors.Reason(err) != clerrors.CodeConfigInvalid {
+				t.Fatalf("expected the state write error, got %v", err)
+			}
+			saved, err := state.Read(path + ".saved")
+			if err != nil || !slices.Equal(saved.LostFloatingIPs, []state.LostFloatingIP{mark, other}) {
+				t.Fatalf("expected the original receipts at the failed save, got %+v, %v", saved, err)
+			}
+			if result.VMID != rec.VMID || !result.CleanupPending || !slices.Equal(result.UnconfirmedFloatingIPIDs, []string{addressID}) {
+				t.Fatalf("missing cleanup evidence after the state write failed: %+v", result)
+			}
+		})
 	}
 }
 

@@ -3129,6 +3129,9 @@ func destroyErrorFields(err error, result engine.DestroyResult) map[string]any {
 	if result.FloatingIPID != "" {
 		fields["floating_ip_id"] = result.FloatingIPID
 	}
+	if len(result.UnconfirmedFloatingIPIDs) > 0 {
+		fields["lost_floating_ip_ids_unconfirmed"] = result.UnconfirmedFloatingIPIDs
+	}
 	if stderrors.Is(err, engine.ErrDeletionUnconfirmed) {
 		fields["status"] = "partial"
 	}
@@ -3635,20 +3638,10 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		var lostReleased, lostMissing, unconfirmedIDs []string
 		var extraPending bool
 		if releaseIP {
-			var rel, miss []state.LostFloatingIP
-			lerr, werr := withAddressMarks(statePath, func(sf *state.File) (err error) {
-				vmName := firstNonEmptyStr(fipRec.VMName, target.Name)
-				scoped := fipRec
-				scoped.VMName = vmName
-				if err := eng.CheckDestroyReceipt(sf, &scoped, projectID); err != nil {
-					return err
-				}
-				rel, miss, err = floatingip.Release(ctx, eng.Cloud, sf, projectID, vmName, target.ID, fipRec.FloatingIPID)
-				if err != nil {
-					unconfirmedIDs = floatingip.UnconfirmedIDs(sf, projectID, vmName, target.ID)
-				}
-				return err
-			})
+			scoped := fipRec
+			scoped.VMName = firstNonEmptyStr(fipRec.VMName, target.Name)
+			rel, miss, ids, lerr := releaseTargetAddresses(ctx, eng, scoped, projectID, trackedRequests)
+			unconfirmedIDs = ids
 			for _, m := range rel {
 				lostReleased = append(lostReleased, m.Name)
 				msg += i18n.Tf("; released floating IP %s, requested with no answer from the cloud",
@@ -3660,7 +3653,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					"; floating IP %s, запрошенный %s без ответа облака, в списке не найден. Квитанция сохранена. Перед решением об освобождении сверьте запрос и ID адреса в облаке",
 					m.Name, m.RequestedAt.UTC().Format(time.RFC3339))
 			}
-			if lerr = stderrors.Join(lerr, werr); lerr != nil {
+			if lerr != nil {
 				extraPending = true
 				msg += i18n.Tf("; cleanup of the floating IPs requested with no answer is unconfirmed (%v)",
 					"; уборка floating IP, запрошенных без ответа облака, не подтверждена (%v)", lerr)

@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -137,6 +139,94 @@ type unreadableAddresses struct{ fipNameCloud }
 
 func (*unreadableAddresses) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
 	return nil, clerrors.New(clerrors.CodeAPIError, "address read refused", "")
+}
+
+type changedReceiptCloud struct {
+	fipNameCloud
+	afterVMDelete func()
+	addressReads  []string
+}
+
+func (c *changedReceiptCloud) GetVM(ctx context.Context, id string) (*provision.VM, error) {
+	if c.vmGone && c.afterVMDelete != nil {
+		c.afterVMDelete()
+		c.afterVMDelete = nil
+	}
+	return c.targetCloud.GetVM(ctx, id)
+}
+
+func (c *changedReceiptCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
+	c.addressReads = append(c.addressReads, id)
+	return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
+}
+
+func TestDestroyTargeted_ReceiptErrorsKeepKnownAddressIDs(t *testing.T) {
+	const vmID = "0000a1a1-0000-4000-8000-000000000001"
+	for _, fault := range []string{"read", "scope", "write"} {
+		t.Run(fault, func(t *testing.T) {
+			cloud := &changedReceiptCloud{}
+			r, dir := targetRegistry(t, cloud)
+			path := state.DefaultPath(dir)
+			mark := state.LostFloatingIP{ID: "original-ip", ProjectID: "p", VMID: vmID, Name: "original"}
+			sf := &state.File{LostFloatingIPs: []state.LostFloatingIP{mark}}
+			if err := state.Write(path, sf); err != nil {
+				t.Fatal(err)
+			}
+			cloud.afterVMDelete = func() {
+				switch fault {
+				case "read":
+					if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				case "scope":
+					other := mark
+					other.ID, other.Name, other.CreatedBy = "other-ip", "other", &state.Maker{ServiceAccountID: "another-account"}
+					sf.LostFloatingIPs = append(sf.LostFloatingIPs, other)
+					if err := state.Write(path, sf); err != nil {
+						t.Fatal(err)
+					}
+				case "write":
+					lock := filepath.Join(filepath.Dir(path), "state.lock")
+					if err := os.Rename(lock, lock+".bak"); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(lock, 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			text, failed := r.handlers["destroy"](t.Context(), map[string]any{"vm_id": vmID, "confirmed": true})
+			var answer struct {
+				Pending bool     `json:"cleanup_pending"`
+				IDs     []string `json:"lost_floating_ip_ids_unconfirmed"`
+			}
+			if failed || json.Unmarshal([]byte(text), &answer) != nil || !answer.Pending || !slices.Equal(answer.IDs, []string{mark.ID}) {
+				t.Fatalf("outstanding receipts after VM deletion: %s", text)
+			}
+			var wantReads []string
+			if fault == "write" {
+				wantReads = []string{mark.ID}
+				saved, err := state.Read(path)
+				if err != nil || !slices.Equal(saved.LostFloatingIPs, sf.LostFloatingIPs) {
+					t.Fatalf("receipt after failed write: %+v, %v", saved, err)
+				}
+			}
+			if !slices.Equal(cloud.addressReads, wantReads) {
+				t.Errorf("address reads = %v, want %v", cloud.addressReads, wantReads)
+			}
+		})
+	}
+}
+
+func TestDestroyErrorFieldsKeepUnconfirmedIDs(t *testing.T) {
+	ids := []string{"pending-ip"}
+	fields := destroyErrorFields(clerrors.New(clerrors.CodeStateCorrupted, "save failed", ""), engine.DestroyResult{
+		VMID: "vm-1", CleanupPending: true, UnconfirmedFloatingIPIDs: ids,
+	})
+	got, _ := fields["lost_floating_ip_ids_unconfirmed"].([]string)
+	if !slices.Equal(got, ids) {
+		t.Fatalf("missing address IDs: %v", fields)
+	}
 }
 
 // A retry without an explicit target uses the VM on the remaining rule receipt.
