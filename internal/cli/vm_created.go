@@ -10,6 +10,7 @@ import (
 	"io"
 	"path/filepath"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 )
@@ -28,8 +29,9 @@ func renderVMCreated(p *output.Printer, w io.Writer, text string) error {
 	}
 	ssh, _ := m["ssh"].(string)
 	password, _ := m["password"].(string)
+	accessFile, _ := m["access_file"].(string)
 	stateDir, _ := m["state_dir"].(string)
-	for k, v := range map[string]string{"ssh": ssh, "password": password, "state_dir": stateDir} {
+	for k, v := range map[string]string{"ssh": ssh, "password": password, "access_file": accessFile, "state_dir": stateDir} {
 		if v != "" {
 			delete(m, k) // shown below the table
 		}
@@ -47,6 +49,9 @@ func renderVMCreated(p *output.Printer, w io.Writer, text string) error {
 	if password != "" {
 		fmt.Fprintln(w, vmPasswordLine(password))
 	}
+	if accessFile != "" {
+		fmt.Fprintln(w, vmAccessFileLine(accessFile))
+	}
 	if stateDir != "" {
 		fmt.Fprintln(w, i18n.Tf("The SSH key and the state are in %s: run evo status and evo vm delete from %s.",
 			"Ключ SSH и state — в %s: evo status и evo vm delete запускайте из %s.", stateDir, filepath.Dir(stateDir)))
@@ -60,4 +65,9 @@ func renderVMCreated(p *output.Printer, w io.Writer, text string) error {
 func vmPasswordLine(password string) string {
 	return i18n.Tf("VM password: %s (shown only here — save it: evo keeps no copy)",
 		"Пароль ВМ: %s (записан только здесь — сохраните: evo его не хранит)", password)
+}
+
+func vmAccessFileLine(path string) string {
+	return i18n.Tf("VM owner's password file: %s (relative to the evo configuration directory %s)",
+		"Файл с паролем для владельца ВМ: %s (относительно каталога настроек evo %s)", path, config.Dir())
 }

@@ -23,6 +23,7 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/login"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/tools"
@@ -754,6 +755,13 @@ func applyWait(t tools.Tool, wait bool, args map[string]any) error {
 // tool in the words of deploy; 'evo tools call' shows the answer as is.
 // hints word a refusal for the caller (toolError).
 func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[string]any, human bool, hints toolHints) (string, error) {
+	var binding string
+	if human {
+		if cfg, err := configOf(nil); err == nil && (loginStore{name: cfg.Profile}).Refuses(login.ForMe) == nil {
+			binding = cfg.PersonalLoginBinding()
+		}
+	}
+	ctx = tools.WithPersonalVMAccess(ctx, binding)
 	// The stages of a long call go to stderr as it works (evo vm create:
 	// the wait for the VM); stdout gets only the tool's answer, unchanged.
 	ctx = tools.WithCaller(ctx, &tools.Caller{Progress: cmdPrinter(cmd).OnStderr()})

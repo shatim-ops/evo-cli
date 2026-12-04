@@ -101,6 +101,8 @@ var HTTPRestrictions = []Restriction{
 	{ID: "H16", StdioToo: true,
 		Where: "internal/cli/mcp.go", Symbol: "targets.keep(&eng.Config, named)",
 		Summary: "the project and the zone are the server's from its start (or from the first call with a key, when it started without one): a config edited later does not move the session (a call's own project_id or zone does), every answer then carries config_changed, and the key is read anew on each call; a CLI call reads the config it runs with"},
+	{ID: "H17", Where: "internal/mcp/http_policy.go", Symbol: "tools.VMAccessHTTP",
+		Summary: "VM creation requires an explicit owner SSH key or other caller-supplied login credentials when the server holds the only means of access"},
 }
 
 // wording words the refusals (and the mask of H7) of a restriction a
@@ -179,6 +181,7 @@ func (s *Server) restrict(id, tool string, wrap func(next tools.Handler) tools.H
 // Wrapping the handlers (not the tools/call dispatch) also covers calls the
 // stack orchestrator makes in-process.
 func (s *Server) restrictForHTTP(allowSecretExport bool) {
+	s.vmAccessMode = tools.VMAccessHTTP
 	// H1: kubectl/helm must be installed on the server.
 	needsBinary := map[string]string{
 		"k8s_kubectl": "kubectl",

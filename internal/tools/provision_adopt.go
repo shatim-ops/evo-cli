@@ -35,6 +35,9 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name string, drop bool)
 	}
 	var rec *state.DeploymentRecord
 	for _, d := range sf.ActiveDeployments() {
+		if same, known := d.CreatedBy.MatchRuleOwner(eng.Maker()); known && !same {
+			continue
+		}
 		if d.Source == state.SourceProvision && d.Status == "creating" && d.VMName == name &&
 			d.ProjectID == eng.Config.ProjectID && d.Region == eng.Config.Region {
 			rec = d
@@ -55,10 +58,24 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name string, drop bool)
 		}
 		return nil, nil, nil
 	case err != nil:
-		return nil, nil, fmt.Errorf(i18n.T("VM %s, which an earlier provision of %s left creating: %w",
-			"ВМ %s, которую прошлый provision с именем %s оставил создаваться: %w"), rec.VMID, name, err)
+		return nil, nil, provisionVMReadError(rec.VMID, err)
+	case vm == nil || vm.ID != rec.VMID:
+		return nil, nil, clierrors.New(clierrors.CodeAPIError, i18n.T("the VM response does not match the recorded ID",
+			"ID в ответе облака не совпадает с сохранённым ID ВМ"), "")
 	}
 	return rec, vm, nil
+}
+
+// A GET on a previous VM can echo metadata installed by the first call.
+// Retain the error class and status without carrying the service's text.
+func provisionVMReadError(id string, err error) error {
+	reason, _, _ := errReason(err, nil)
+	msg := i18n.Tf("could not read VM %s to continue its creation", "не удалось получить сведения о ВМ %s для продолжения создания", quoteCloud(id))
+	if st := apiStatus(err); st != 0 {
+		status := &provision.StatusError{Status: st}
+		return clierrors.Wrap(reason, fmt.Sprintf("%s (HTTP %d)", msg, st), uncodedHint(status, clierrors.CodeAPIError), status)
+	}
+	return clierrors.New(reason, msg, "")
 }
 
 // provisionCreating is the answer of a provision whose VM is not running
@@ -67,7 +84,7 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name string, drop bool)
 // adopts the VM (creatingVM). next_args leave out wait (wait=false would
 // answer this again) and image_metadata (its values may be passwords; the
 // repeat does not use them).
-func provisionCreating(args map[string]any, vmID, vmName, vmStatus, password string, elapsedSec int, warning string) map[string]any {
+func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, access provisionAccess, elapsedSec int, warning string) map[string]any {
 	repeat := maps.Clone(args)
 	delete(repeat, "wait")
 	delete(repeat, "image_metadata")
@@ -86,11 +103,8 @@ func provisionCreating(args map[string]any, vmID, vmName, vmStatus, password str
 			vmName, vmID, warning),
 	}
 	nextStep(out, "provision", repeat)
-	if password != "" {
-		out["password"] = password
-		out["next"] = out["next"].(string) + passwordOnce()
-	}
-	return out
+	out["next"] = out["next"].(string) + access.note()
+	return access.fields(out)
 }
 
 // continuedVMArg is the argument of provision and deploy_apply by which
@@ -139,13 +153,23 @@ func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string
 				tool, continuedVMArg, id))
 	}
 	if err != nil {
+		if tool == "provision" {
+			return provisionVMReadError(id, err)
+		}
 		return err
 	}
 	// The VM is there, but it is not the one the call names: the adoption
 	// goes by the name, and under another name the call would make a new
 	// VM on the consent of this one (the check of the shared files of
 	// D102, «разработка B»).
+	if tool == "provision" && (vm == nil || vm.ID != id) {
+		return clierrors.New(clierrors.CodeAPIError, i18n.T("the VM response does not match the requested ID", "ID в ответе облака не совпадает с запрошенным ID ВМ"), "")
+	}
 	if name != "" && vm.Name != "" && vm.Name != name {
+		if tool == "provision" {
+			return clierrors.New(clierrors.CodeUsage, i18n.Tf("VM %s does not match the requested name", "имя ВМ %s не совпадает с запрошенным", quoteCloud(id)),
+				i18n.T("Call the step with next_args as the answer gave them.", "Вызовите шаг с next_args, как их дал ответ."))
+		}
 		return clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("%s %s is VM %q, and the call names %q: the step goes on with the VM it was given, under its name", "%s %s — это ВМ %q, а вызов называет %q: шаг продолжает ту ВМ, что ему дана, под её именем", continuedVMArg, id, vm.Name, name),
 			i18n.T("Call the step with next_args as the answer gave them.", "Вызовите шаг с next_args, как их дал ответ."))

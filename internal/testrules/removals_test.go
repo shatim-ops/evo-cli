@@ -25,6 +25,7 @@ import (
 // makes before it is joined. Not a list of misses: each line is a removal
 // whose path is evo's own, declared with why; a new one is a new line.
 var removals = map[string]directWrite{
+	"internal/config/vm_access_unix.go\tremoveVMAccess":    {1, "the file made by the current call, checked by device and inode in its open private directory"},
 	"internal/auth/cache.go\tFileCache.Delete":             {1, "the token cache's own path, set by evo from the configuration directory"},
 	"internal/cli/login.go\twritableConfigDir":             {1, "the probe file os.CreateTemp made in this call"},
 	"internal/config/profile.go\tMigrateLegacyDir":         {2, "the migration's own temporary directory: the configuration base and the pid, no name read"},
@@ -79,7 +80,7 @@ func TestRemovals_PathIsNotReadFromAFile(t *testing.T) {
 						return true
 					}
 					id, ok := sel.X.(*ast.Ident)
-					if ok && local[id.Name] == "os" && (sel.Sel.Name == "Remove" || sel.Sel.Name == "RemoveAll") {
+					if ok && (local[id.Name] == "os" && (sel.Sel.Name == "Remove" || sel.Sel.Name == "RemoveAll") || local[id.Name] == "golang.org/x/sys/unix" && sel.Sel.Name == "Unlinkat") {
 						found[key] = append(found[key], fset.Position(call.Pos()).String())
 					}
 					return true

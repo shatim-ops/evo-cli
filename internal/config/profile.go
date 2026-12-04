@@ -5,6 +5,7 @@
 package config
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -70,6 +71,26 @@ type LoginKey struct {
 	Role             string `yaml:"role,omitempty"`
 	LoggedInAs       string `yaml:"logged_in_as,omitempty"`
 	LoginAt          string `yaml:"login_at,omitempty"`
+	Audience         string `yaml:"audience,omitempty"`
+	AudienceBinding  string `yaml:"audience_binding,omitempty"`
+}
+
+// BindLoginAudience records the choice made in the browser for this profile
+// and this exact credential pair. Earlier logins have no such binding.
+func (c *Credentials) BindLoginAudience(profile, audience string) {
+	c.Login.Audience = audience
+	c.Login.AudienceBinding = loginBinding(profile, c.KeyID, c.Secret)
+}
+
+func loginBinding(profile, id, secret string) string {
+	if profile == "" || id == "" || secret == "" {
+		return ""
+	}
+	// Profile names cannot contain NUL. The final field has a fixed length,
+	// so no combination of the three inputs can produce the same encoding.
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\x00%s\x00%x", profile, id, sha256.Sum256([]byte(secret)))
+	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
 // ForKey sets the key of c; a key other than the one evo login made drops
@@ -77,6 +98,8 @@ type LoginKey struct {
 func (c *Credentials) ForKey(keyID, secret string) {
 	if keyID != c.KeyID {
 		c.Login = nil
+	} else if c.Secret != secret && c.Login != nil {
+		c.Login.Audience, c.Login.AudienceBinding = "", ""
 	}
 	c.KeyID, c.Secret = keyID, secret
 }

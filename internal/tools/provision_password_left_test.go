@@ -20,7 +20,7 @@ import (
 func TestProvision_PasswordInLeftAnswers(t *testing.T) {
 	for name, run := range map[string]func(*progressCloud) (string, bool){
 		"cancel": func(cloud *progressCloud) (string, bool) {
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(WithVMAccessMode(context.Background(), VMAccessPersonal))
 			defer cancel()
 			cloud.onPoll = func(n int) {
 				if n == 2 {
@@ -31,7 +31,7 @@ func TestProvision_PasswordInLeftAnswers(t *testing.T) {
 			return text, isErr
 		},
 		"timeout": func(cloud *progressCloud) (string, bool) {
-			text, isErr, _, _ := provisionRun(t, context.Background(), cloud, false, output.ModeJSON, 20*time.Millisecond, nil)
+			text, isErr, _, _ := provisionRun(t, WithVMAccessMode(context.Background(), VMAccessPersonal), cloud, false, output.ModeJSON, 20*time.Millisecond, nil)
 			return text, isErr
 		},
 	} {
@@ -39,7 +39,7 @@ func TestProvision_PasswordInLeftAnswers(t *testing.T) {
 			cloud := &progressCloud{states: []string{"creating", "creating", "creating"}, fields: keyImageFields}
 			text, isErr := run(cloud)
 			if !isErr {
-				t.Fatalf("want an error answer, got %s", text)
+				t.Fatal("expected an error response")
 			}
 			pw := cloud.createReq.ImageMetadata["linux_password"]
 			if pw == "" {
@@ -50,7 +50,7 @@ func TestProvision_PasswordInLeftAnswers(t *testing.T) {
 				t.Fatal(err)
 			}
 			if res["vm_id"] != "vm-made" || res["password"] != pw {
-				t.Errorf("vm_id %v, password %v (the VM got %q):\n%s", res["vm_id"], res["password"], pw, text)
+				t.Error("wrong VM or password in the personal response")
 			}
 		})
 	}

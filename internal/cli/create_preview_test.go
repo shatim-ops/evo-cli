@@ -66,7 +66,7 @@ func (previewCloud) ListAvailabilityZones(context.Context) ([]*provision.Availab
 	return []*provision.AvailabilityZone{{ID: pvZone, Name: "ru.AZ-1"}}, nil
 }
 func (previewCloud) GetImage(_ context.Context, id string) (*provision.ImageDetail, error) {
-	return &provision.ImageDetail{ID: id, Name: "Ubuntu 22.04", MinDisk: 20}, nil
+	return &provision.ImageDetail{ID: id, Name: "Ubuntu 22.04", MinDisk: 20, MetadataFields: []provision.ImageMetadataField{{Name: "public_key", FieldType: "public_key", MandatoryGroup: "authentication"}}}, nil
 }
 func (previewCloud) ListImages(context.Context, ...provision.ImageFilter) ([]*provision.Image, error) {
 	return []*provision.Image{{ID: pvImage, Name: "Ubuntu 22.04"}}, nil
@@ -194,7 +194,7 @@ func TestVMCreatePreview_Russian(t *testing.T) {
 
 func TestVMCreatePreview_English(t *testing.T) {
 	withPreviewCloud(t)
-	out, _, code := execCLI(t, "vm", "create", "web", "--no-public-ip", "--dry-run")
+	out, _, code := execCLI(t, "vm", "create", "web", "--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip", "--dry-run")
 	if code != 0 {
 		t.Fatalf("exit %d", code)
 	}

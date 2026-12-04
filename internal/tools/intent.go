@@ -1088,7 +1088,8 @@ func pendingIntents(root string) []intent.Intent {
 // directory, which comes with git clone as well as evo wrote it: each of
 // its strings goes into evo's sentence on one line and in quotes, as a
 // name from the cloud does (quoteCloud; FB180-2, R-67).
-func (r *Registry) pendingNote(in intent.Intent, cur *state.Maker) string {
+func (r *Registry) pendingNote(in intent.Intent, cur *state.Maker) (note string) {
+	defer func() { note += r.pendingAccessHint(in, cur) }()
 	started := in.StartedAt.Local().Format("02.01.2006 15:04")
 	if in.Note != "" {
 		// Its own words; the record stays until the person removes it:

@@ -5,7 +5,9 @@
 package provision
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -73,5 +75,39 @@ func TestCreateRejected(t *testing.T) {
 	}
 	if !IsNameTaken(clierrors.Wrap(clierrors.CodeAPIError, "409", "", &StatusError{Status: 409})) {
 		t.Error("409 is not a taken name")
+	}
+}
+
+func TestFindCreatedVM_RequiresTheCreateMarker(t *testing.T) {
+	now := time.Now()
+	cloud := &listVMsCloud{vms: []*VM{
+		{ID: "different", Name: "web", CreatedAt: now, CreationDescription: "other-request"},
+		{ID: "ours", Name: "web", CreatedAt: now, CreationDescription: "our-request"},
+	}}
+	if vm := FindCreatedVM(cloud, "p", "web", now, "our-request"); vm == nil || vm.ID != "ours" {
+		t.Fatal("did not find the matching attempt")
+	}
+	if FindCreatedVM(cloud, "p", "web", now, "lost-request") != nil {
+		t.Fatal("name and timestamp attributed another request's VM")
+	}
+	cloud.vms[0].CreationDescription = "our-request"
+	if FindCreatedVM(cloud, "p", "web", now, "our-request") != nil {
+		t.Fatal("ambiguous create marker")
+	}
+}
+
+func TestVMCreationDescriptionIsUsedOnlyForRecovery(t *testing.T) {
+	const marker = "evo-vm-test-attempt"
+	body, err := json.Marshal(CreateVMRequest{Description: marker})
+	if err != nil || !bytes.Contains(body, []byte(`"description":"`+marker+`"`)) {
+		t.Fatal("VM creation request lost its marker")
+	}
+	var vm VM
+	if err := json.Unmarshal(body, &vm); err != nil || vm.CreationDescription != marker {
+		t.Fatal("VM response lost the creation marker")
+	}
+	body, err = json.Marshal(vm)
+	if err != nil || bytes.Contains(body, []byte(marker)) || bytes.Contains(body, []byte("description")) {
+		t.Fatal("VM output exported its cloud description")
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -144,6 +145,10 @@ func stepFinder(st *stack.Step) (f stepFind, ok bool) {
 // findStepID is the id of a live resource named as the step's; "" when
 // there is none, or the step's create is not found by name.
 func (s *Registry) findStepID(ctx context.Context, st *stack.Step) string {
+	if st.VMRequest != "" {
+		id, _ := s.findStepResource(ctx, st)
+		return id
+	}
 	f, ok := stepFinder(st)
 	if !ok {
 		return ""
@@ -208,6 +213,17 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 	if st.StartedAt.IsZero() {
 		return "", ""
 	}
+	if st.VMRequest != "" {
+		eng, err := s.authedEngine(ctx, nil)
+		if err != nil {
+			return "", ""
+		}
+		vm := provision.FindCreatedVM(eng.Cloud, eng.Config.ProjectID, f.name, st.StartedAt, st.VMRequest)
+		if vm == nil || !isUUID(vm.ID) || (st.ResourceID != "" && vm.ID != st.ResourceID) {
+			return "", ""
+		}
+		return vm.ID, provisionStatus(vm.Status)
+	}
 	res, err := s.callTool(ctx, f.list, f.args)
 	if err != nil {
 		return "", ""
@@ -248,6 +264,83 @@ func (s *Registry) adoptVM(ctx context.Context, job *stack.Job, st *stack.Step, 
 		st.ResourceID = id
 		failStep(job, st, clierrors.CodeVMProvisionFailed, fmt.Sprintf("%s: VM %s found in state %q (kept for stack_destroy)", st.Key, id, state))
 	}
+}
+
+type stackAccessKey struct{}
+
+type stackAccessSource struct {
+	project string
+	ref     stack.VMAccess
+	job     *stack.Job
+	step    *stack.Step
+	bound   bool
+	unknown bool
+}
+
+// Persist the identity of this request before a crash can lose its response.
+func bindStackVMRequest(ctx context.Context, marker string) error {
+	src, _ := ctx.Value(stackAccessKey{}).(*stackAccessSource)
+	if src == nil || src.job == nil || marker == "" {
+		return nil
+	}
+	src.job.Status = "running"
+	src.step.Interrupted, src.step.VMRequest = true, marker
+	src.bound = true
+	src.record(src.job, src.step.Key, config.VMAccessPath(src.ref.ID))
+	return src.job.Save()
+}
+
+func noteUnknownStackVM(ctx context.Context) {
+	if src, _ := ctx.Value(stackAccessKey{}).(*stackAccessSource); src != nil {
+		src.unknown = true
+	}
+}
+
+// Capture the identity of the engine that supplied the file, even if a later
+// poll loads a different profile. Tool arguments cannot supply this binding.
+func noteStackVMAccess(ctx context.Context, eng *engine.Engine, id string) {
+	if src, _ := ctx.Value(stackAccessKey{}).(*stackAccessSource); src != nil && id != "" {
+		src.project = eng.Config.ProjectID
+		src.ref = stack.VMAccess{ID: id, Owner: eng.Maker().VMAccessOwner()}
+	}
+}
+
+func (src stackAccessSource) record(job *stack.Job, step, path string) {
+	if src.project == "" || src.ref.Owner == "" || config.VMAccessPath(src.ref.ID) != path || path == "" {
+		return
+	}
+	if job.ProjectID == "" {
+		job.ProjectID = src.project
+	}
+	if job.ProjectID != src.project {
+		return
+	}
+	if job.VMAccess == nil {
+		job.VMAccess = map[string]stack.VMAccess{}
+	}
+	job.VMAccess[step] = src.ref
+}
+
+func (s *Registry) compactJob(ctx context.Context, job *stack.Job) map[string]any {
+	var owner string
+	if len(job.VMAccess) != 0 && job.ProjectID != "" {
+		if eng, err := s.newEngine(nil); err == nil && eng != nil && eng.Config.ProjectID == job.ProjectID {
+			owner = eng.Maker().VMAccessOwner()
+		}
+	}
+	return job.Compact(vmAccessModeOf(ctx) == VMAccessPersonal, owner)
+}
+
+// Keep access already issued by a VM step if saving or polling the job fails.
+func stackAccessError(err error, compact map[string]any) string {
+	fields := map[string]any{}
+	for _, k := range []string{"access_files", "passwords"} {
+		if v, ok := compact[k]; ok {
+			fields[k] = v
+			fields["job_id"] = compact["job_id"]
+		}
+	}
+	return errAnswer(err, fields)
 }
 
 // failStep ends a step and its job in error: msg is the job's error, reason
@@ -516,6 +609,10 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					if ctx.Err() != nil {
 						return
 					}
+					if id == "" && st.VMRequest != "" {
+						stepMissing(job, st, i18n.T("VM creation not yet confirmed", "создание ВМ ещё не подтверждено"), "vm_list", clierrors.CodeNotFound)
+						return
+					}
 					st.Interrupted = false
 					if id != "" {
 						if st.Tool == "provision" && state != "" {
@@ -564,11 +661,35 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					// conclusion 216, У2).
 					args["vm_id"] = st.ResourceID
 				}
-				res, err := s.callTool(ctx, st.Tool, args)
+				stepCtx := ctx
+				source := stackAccessSource{job: job, step: st}
+				if st.Tool == "provision" {
+					stepCtx = context.WithValue(ctx, stackAccessKey{}, &source)
+				}
+				res, err := s.callTool(stepCtx, st.Tool, args)
+				noVM := source.bound && !source.unknown && createdID(st.Tool, res) == ""
+				if st.Tool == "provision" {
+					path := firstStr(res, "access_file")
+					source.record(job, st.Key, path)
+					if source.ref.ID != "" && path == "" && job.VMAccess[st.Key] == source.ref {
+						delete(job.VMAccess, st.Key)
+					}
+					if source.unknown && st.VMRequest != "" {
+						st.Detail = i18n.T("VM creation not yet confirmed", "создание ВМ ещё не подтверждено")
+						return
+					}
+					st.Interrupted = false
+					if noVM {
+						st.VMRequest, st.StartedAt = "", time.Time{}
+					}
+					if pw := firstStr(res, "password"); pw != "" && vmAccessModeOf(ctx) == VMAccessPersonal {
+						job.ShowPassword(st.Key, pw)
+					}
+				}
 				if err != nil && ctx.Err() != nil {
 					// Cancelled mid-create: not a failed attempt. Keep the id
 					// the tool reported (provision names the VM it made).
-					st.Interrupted = true
+					st.Interrupted = !noVM
 					st.ResourceID = createdID(st.Tool, res)
 					st.Detail = "interrupted: " + err.Error()
 					return
@@ -652,11 +773,6 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 						return
 					}
 					continue // stay pending, no progress → retried next stack_status crank
-				}
-				// The password evo made for the step's VM: in the answer of
-				// this crank only, kept nowhere (FB121-7).
-				if pw := firstStr(res, "password"); pw != "" {
-					job.ShowPassword(st.Key, pw)
 				}
 				if st.Tool == "provision" && firstStr(res, "status") == "creating" {
 					// The VM is made and still coming up when the call's
@@ -1291,9 +1407,9 @@ func (s *Registry) planStackApply(_ context.Context, args map[string]any) (*Plan
 		unchanged := job.Done()
 		s.advance(ctx, job)
 		if e := job.Save(); e != nil {
-			return errResult(fmt.Errorf(i18n.T("persist job: %w", "сохранение задания: %w"), e)), true
+			return stackAccessError(fmt.Errorf(i18n.T("persist job: %w", "сохранение задания: %w"), e), s.compactJob(ctx, job)), true
 		}
-		out := job.Compact()
+		out := s.compactJob(ctx, job)
 		if unchanged {
 			out["unchanged"] = true
 		}
@@ -1322,6 +1438,8 @@ func notShown(v any) string {
 // («Риск», conclusion 216, У1, У2).
 func stepMade(st *stack.Step) bool {
 	switch {
+	case st.Interrupted && st.VMRequest != "":
+		return true
 	case st.Status == "waiting":
 		return true
 	case st.Status != "pending" || st.ResourceID == "":
@@ -1490,7 +1608,7 @@ func (s *Registry) crankJob(ctx context.Context, id string) (*stack.Job, error) 
 		}
 		s.advance(ctx, job)
 		if e := job.Save(); e != nil {
-			return nil, fmt.Errorf(i18n.T("persist job: %w", "сохранение задания: %w"), e)
+			return job, fmt.Errorf(i18n.T("persist job: %w", "сохранение задания: %w"), e)
 		}
 	}
 	return job, nil
@@ -1526,7 +1644,7 @@ func (s *Registry) handleStackStatus(ctx context.Context, args map[string]any) (
 		for step, pw := range shown {
 			job.ShowPassword(step, pw)
 		}
-		out := job.Compact()
+		out := s.compactJob(ctx, job)
 		// A job the cloud is still deleting moves only by stack_destroy:
 		// polling stack_status would never see done or error (FB180-15).
 		if job.DeletionsPending() {
@@ -1538,6 +1656,9 @@ func (s *Registry) handleStackStatus(ctx context.Context, args map[string]any) (
 		// Reloaded on every crank: another call may have advanced it.
 		job, err := s.crankJob(ctx, id)
 		if err != nil {
+			if job != nil {
+				return stackAccessError(err, compact(job)), true
+			}
 			return errResult(err), true
 		}
 		maps.Copy(shown, job.Passwords())
@@ -1564,7 +1685,7 @@ func (s *Registry) handleStackStatus(ctx context.Context, args map[string]any) (
 		}
 		select {
 		case <-ctx.Done():
-			return errResult(ctx.Err()), true
+			return stackAccessError(ctx.Err(), compact(job)), true
 		case <-time.After(min(stackCrankInterval, rem)):
 		}
 	}
@@ -1640,6 +1761,9 @@ func (s *Registry) planStackDestroy(_ context.Context, args map[string]any) (*Pl
 			} else if st.MayHaveCreated() {
 				if id, _ := s.findStepResource(ctx, st); id != "" {
 					job.Outputs[st.Key] = id
+				} else if st.VMRequest != "" && st.Interrupted {
+					err := clierrors.New(clierrors.CodeAPIError, i18n.T("cannot verify the VM of the interrupted request", "не удалось установить ВМ прерванного запроса"), i18n.T("Check the VM in the project and repeat stack_destroy.", "Проверьте ВМ в проекте и повторите удаление стека."))
+					return stackAccessError(err, s.compactJob(ctx, job)), true
 				}
 			}
 		}

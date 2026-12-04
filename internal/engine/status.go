@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
@@ -47,6 +48,7 @@ type CloudCheck struct {
 // cloud said about its VM.
 type DeploymentStatus struct {
 	state.DeploymentRecord
+	AccessFile string `json:"access_file,omitempty"`
 	CloudCheck
 	// The VMs of the other active records of the directory, when there are
 	// several (provision next to a deploy): status shows deploy's
@@ -173,7 +175,7 @@ func (e *Engine) Status(ctx context.Context, opts StatusOptions) error {
 		}
 	}
 
-	st := DeploymentStatus{DeploymentRecord: shown, CloudCheck: check, OtherActiveVMs: OtherActiveVMs(stateFile)}
+	st := DeploymentStatus{DeploymentRecord: shown, AccessFile: config.VMAccessPath(active.VMAccessID(e.Config.ProjectID, e.Maker())), CloudCheck: check, OtherActiveVMs: OtherActiveVMs(stateFile)}
 	if e.Printer.IsJSON() {
 		return e.Printer.JSON(st)
 	}
@@ -207,6 +209,9 @@ func ShowStatus(p *output.Printer, st DeploymentStatus, refreshed bool) {
 		[]string{i18n.T("VM ID", "ID ВМ"), shown.VMID},
 		[]string{i18n.T("VM IP", "IP ВМ"), shown.VMIP},
 	)
+	if st.AccessFile != "" {
+		rows = append(rows, []string{i18n.T("Owner’s password file (evo configuration directory)", "Файл с паролем для владельца (в каталоге настроек evo)"), st.AccessFile})
+	}
 	if shown.FloatingIPID != "" {
 		// VMIP can describe a replacement address while FloatingIPID still
 		// names the original resource awaiting cleanup.

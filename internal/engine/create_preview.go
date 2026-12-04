@@ -64,6 +64,8 @@ const (
 // Values that are not known are left out rather than filled with a
 // placeholder.
 type CreatePreview struct {
+	// BootImage is the catalogue entry already read for this preview.
+	BootImage *provision.ImageDetail `json:"-"`
 	// PortRules is returned alongside the new-VM preview by compose deploy.
 	PortRules *sgrules.PortPreview `json:"-"`
 	// Resource is what is created: vm, disk, disk_resize, pg_cluster,
@@ -472,6 +474,7 @@ func (e *Engine) completePreview(ctx context.Context, p *CreatePreview, pick fun
 		}
 		return nil
 	}()
+	p.BootImage = image
 	p.addCatalogueLines(picked, image)
 	p.SetMarketplace(marketplace)
 	p.priceFromAPI(ctx, e.Cloud, marketplace)

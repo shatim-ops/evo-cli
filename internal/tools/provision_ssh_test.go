@@ -62,7 +62,7 @@ func answerOf(t *testing.T, text string) map[string]any {
 	t.Helper()
 	var m map[string]any
 	if err := json.Unmarshal([]byte(text), &m); err != nil {
-		t.Fatalf("not JSON: %v\n%s", err, text)
+		t.Fatalf("invalid JSON response: %v", err)
 	}
 	return m
 }
@@ -71,9 +71,9 @@ func TestProvision_DeployKeySSHPasswordStateDir(t *testing.T) {
 	dir := t.TempDir()
 	knownHosts := seedKnownHosts(t, dir, "203.0.113.9")
 	cloud := &progressCloud{states: []string{"active"}, fields: keyImageFields}
-	text, isErr, seen := provisionRunIn(t, context.Background(), dir, cloud, true, output.ModePlain, time.Minute, nil)
+	text, isErr, seen := provisionRunIn(t, WithVMAccessMode(context.Background(), VMAccessPersonal), dir, cloud, true, output.ModePlain, time.Minute, nil)
 	if isErr {
-		t.Fatalf("answer: %s", text)
+		t.Fatal("provision returned an error")
 	}
 	res := answerOf(t, text)
 	ssh := deployKeyCommand(dir, "user1", "203.0.113.9")
@@ -86,10 +86,10 @@ func TestProvision_DeployKeySSHPasswordStateDir(t *testing.T) {
 	// The password is the one the VM got, once: only in its field.
 	pw := cloud.createReq.ImageMetadata["linux_password"]
 	if pw == "" || res["password"] != pw {
-		t.Errorf("password = %v, the VM got %q", res["password"], pw)
+		t.Error("response password does not match the VM request")
 	}
 	if n := strings.Count(text, pw); n != 1 {
-		t.Errorf("the password is %d times in the answer, want once:\n%s", n, text)
+		t.Errorf("response contains the password %d times, want one", n)
 	}
 	if res["state_dir"] != filepath.Join(dir, ".evo") {
 		t.Errorf("state_dir = %v, want %s", res["state_dir"], filepath.Join(dir, ".evo"))
@@ -109,7 +109,7 @@ func TestProvision_DeployKeySSHPasswordStateDir(t *testing.T) {
 		t.Errorf("the summary has not the ssh command %q:\n%s", ssh, seen)
 	}
 	if strings.Contains(seen, pw) {
-		t.Errorf("the password in the progress lines:\n%s", seen)
+		t.Error("progress contains the password")
 	}
 }
 
@@ -118,16 +118,16 @@ func TestProvision_DeployKeySSHPasswordStateDir(t *testing.T) {
 func TestProvision_CallerValuesNotEchoed(t *testing.T) {
 	cloud := &progressCloud{states: []string{"active"}, fields: keyImageFields}
 	text, isErr, seen, dir := provisionRun(t, context.Background(), cloud, true, output.ModePlain, time.Minute,
-		map[string]any{"image_metadata": map[string]any{"linux_password": "Given-Pa55word!", "public_key": "ssh-ed25519 AAAAuser me"}})
+		map[string]any{"image_metadata": map[string]any{"linux_password": "Given-Pa55word!", "public_key": provisionOwnerKey + " me"}})
 	if isErr {
-		t.Fatalf("answer: %s", text)
+		t.Fatal("provision returned an error")
 	}
 	res := answerOf(t, text)
 	if strings.Contains(text, "Given-Pa55word!") {
-		t.Errorf("the caller's password is echoed:\n%s", text)
+		t.Error("response contains the supplied password")
 	}
 	if _, ok := res["password"]; ok {
-		t.Errorf("password in the answer: %v", res["password"])
+		t.Error("unexpected password field")
 	}
 	if _, ok := res["ssh"]; ok {
 		t.Errorf("ssh with the deploy key for a VM without it: %v", res["ssh"])
@@ -147,10 +147,10 @@ func TestProvision_CallerValuesNotEchoed(t *testing.T) {
 // same.
 func TestProvision_PrivateVMPassword(t *testing.T) {
 	cloud := &progressCloud{states: []string{"active"}, fields: keyImageFields}
-	text, isErr, _, _ := provisionRun(t, context.Background(), cloud, false, output.ModePlain, time.Minute,
+	text, isErr, _, _ := provisionRun(t, WithVMAccessMode(context.Background(), VMAccessPersonal), cloud, false, output.ModePlain, time.Minute,
 		map[string]any{"no_public_ip": true})
 	if isErr {
-		t.Fatalf("answer: %s", text)
+		t.Fatal("provision returned an error")
 	}
 	res := answerOf(t, text)
 	if _, ok := res["ssh"]; ok {
@@ -158,7 +158,7 @@ func TestProvision_PrivateVMPassword(t *testing.T) {
 	}
 	pw := cloud.createReq.ImageMetadata["linux_password"]
 	if pw == "" || res["password"] != pw {
-		t.Errorf("password = %v, the VM got %q", res["password"], pw)
+		t.Error("response password does not match the VM request")
 	}
 	want := `VM "vm-made" is active (private — no public IP` + ", interface type 'regular'). Usable as a load-balancer target; reach it only from inside the VPC." +
 		" The VM password is in this answer only (password): give it to the user now, evo keeps it nowhere."
@@ -171,17 +171,17 @@ func TestProvision_PrivateVMPassword(t *testing.T) {
 // the timeout answer, as deploy_apply's does.
 func TestProvision_TimeoutAnswerHasPassword(t *testing.T) {
 	cloud := &progressCloud{states: []string{"creating"}, fields: keyImageFields}
-	text, isErr, _, _ := provisionRun(t, context.Background(), cloud, false, output.ModePlain, 30*time.Millisecond, nil)
+	text, isErr, _, _ := provisionRun(t, WithVMAccessMode(context.Background(), VMAccessPersonal), cloud, false, output.ModePlain, 30*time.Millisecond, nil)
 	if !isErr {
-		t.Fatalf("not an error: %s", text)
+		t.Fatal("expected a timeout")
 	}
 	res := answerOf(t, text)
 	pw := cloud.createReq.ImageMetadata["linux_password"]
 	if res["status"] != "timeout" || pw == "" || res["password"] != pw {
-		t.Errorf("status %v, password %v (the VM got %q)", res["status"], res["password"], pw)
+		t.Errorf("expected timeout with request password, got status %v", res["status"])
 	}
 	if n := strings.Count(text, pw); n != 1 {
-		t.Errorf("the password is %d times in the answer, want once:\n%s", n, text)
+		t.Errorf("response contains the password %d times, want one", n)
 	}
 }
 

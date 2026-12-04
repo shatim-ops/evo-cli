@@ -10,3 +10,7 @@
 | `stack_apply` | `evo stack apply` | changes |  |
 | `stack_status` | `evo stack status` | advances the running stack: its next steps create the resources approved in stack_apply; on a --read-only server only shows it |  |
 | `stack_destroy` | `evo stack destroy` | changes |  |
+
+## Notes
+
+- `access_files` lists local VM access files by step. Give these paths to the owner. Poll `stack_status` with the same job ID to recover them.

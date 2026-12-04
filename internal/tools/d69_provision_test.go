@@ -37,7 +37,7 @@ func provisionTimings() engine.Timings {
 
 func TestD69_ProvisionAnswersCreatingWithTheNextStep(t *testing.T) {
 	cloud, dir, r := provisionWorld(t)
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "ports": []any{"80"}, "confirmed": true})
+	text, isErr := r.handlers["provision"](WithVMAccessMode(context.Background(), VMAccessPersonal), map[string]any{"name": "web", "ports": []any{"80"}, "confirmed": true})
 	m := decode(t, text)
 	if isErr || m["status"] != "creating" || m["vm_id"] == nil || m["vm_id"] == "" {
 		t.Fatalf("want creating with vm_id: %s", text)

@@ -28,19 +28,30 @@ const createdVMClockSkew = 5 * time.Minute
 // a creation time no earlier than since (less clock skew), so an older VM
 // that happens to share the name is not taken for it. It uses its own
 // context and returns nil when nothing matches or the lookup fails.
-func FindCreatedVM(cloud CloudAPI, projectID, name string, since time.Time) *VM {
+// A nonempty description additionally requires the marker of this request.
+func FindCreatedVM(cloud CloudAPI, projectID, name string, since time.Time, description ...string) *VM {
 	ctx, cancel := context.WithTimeout(context.Background(), createdVMLookupTimeout)
 	defer cancel()
 	vms, err := cloud.ListVMsInProject(ctx, projectID)
 	if err != nil {
 		return nil
 	}
+	var found *VM
 	for _, vm := range vms {
-		if vm != nil && vm.ID != "" && vm.Name == name && MadeSince(vm, since) {
+		if vm == nil || vm.ID == "" || vm.Name != name || !MadeSince(vm, since) {
+			continue
+		}
+		if len(description) == 0 || description[0] == "" {
 			return vm
 		}
+		if vm.CreationDescription == description[0] {
+			if found != nil && found.ID != vm.ID {
+				return nil
+			}
+			found = vm
+		}
 	}
-	return nil
+	return found
 }
 
 // MadeSince reports whether vm was made after since, by its created_time,
