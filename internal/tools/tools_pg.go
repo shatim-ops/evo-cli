@@ -523,17 +523,7 @@ func (s *Registry) planPgCreate(ctx context.Context, args map[string]any) (*Plan
 	// question also needs the project's current quota usage.
 	previewOf := func(ctx context.Context) (map[string]any, error) {
 		p := priced
-		// The human zone line prints its reference verbatim. Keep it on
-		// one line while preserving the original values in JSON and MCP.
-		if c := callerOf(ctx); p.Zone != nil && c != nil && c.Progress != nil && !c.Progress.IsJSON() {
-			p.Zone = &deployplan.RefSpec{ID: engine.PreviewText(p.Zone.ID), Name: engine.PreviewText(p.Zone.Name)}
-		}
 		p.Quota = s.pgQuota(ctx, p.ProjectID, p.PG)
-		if p.Quota.Checked {
-			// The shared quota line renders unchecked results. A checked
-			// result is an ordinary parameter of the cluster preview.
-			p.Add("quota", p.Quota.Note)
-		}
 		preview["preview"] = p
 		return preview, nil
 	}

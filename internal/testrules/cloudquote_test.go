@@ -98,7 +98,6 @@ var unquotedCloudFlows = map[string]int{
 	"internal/engine/maker.go|makerName":                          1,
 	"internal/engine/own_record.go|AdoptedVM":                     2,
 	"internal/engine/own_record.go|uncheckedRecord":               1,
-	"internal/engine/preview.go|refText":                          1,
 	"internal/engine/preview.go|rulePreview":                      3,
 	"internal/engine/vm_stopped.go|Engine.vmStopped":              3,
 	"internal/engine/vm_stopped.go|inTransit":                     2,

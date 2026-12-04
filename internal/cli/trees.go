@@ -378,11 +378,6 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 		},
 	}
 
-	if t.Name == "pg_create" {
-		subnetHelp := i18n.T("Without --subnet-id or a profile zone, evo prefers the main subnet of an open zone with a project subnet, trying ru.AZ-2 first.",
-			"Если не заданы --subnet-id и зона профиля, evo предпочитает основную подсеть открытой зоны, в которой есть подсеть проекта. Первой проверяется ru.AZ-2.")
-		cmd.SetHelpTemplate("{{.Long}}\n\n" + subnetHelp + "\n\n{{.UsageString}}")
-	}
 	if maxArgs < 0 {
 		// Everything after the fixed arguments belongs to the tool
 		// (kubectl get pods -n x): stop parsing flags at the first argument.

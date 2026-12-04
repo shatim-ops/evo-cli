@@ -184,15 +184,29 @@ func pgContains(t *testing.T, text string, values ...string) {
 	}
 }
 
+func pgPreviewLine(t *testing.T, preview, label string) string {
+	t.Helper()
+	var values []string
+	for line := range strings.SplitSeq(preview, "\n") {
+		if value, ok := strings.CutPrefix(strings.TrimSpace(line), label+":"); ok {
+			values = append(values, strings.TrimSpace(value))
+		}
+	}
+	if len(values) != 1 {
+		t.Fatalf("want one %q line, got %d in %s", label, len(values), preview)
+	}
+	return values[0]
+}
+
 func TestPGCreatePreviewSurfaces(t *testing.T) {
 	for _, tc := range []struct {
-		world, reason     string
-		explicit, checked bool
+		world, reason, ruNote string
+		explicit, checked     bool
 	}{
-		{"available", "sufficient", false, true},
-		{"exhausted", "insufficient", false, true},
-		{"unreadable", "project_key", true, false},
-		{"unmapped", "not_mapped", true, false},
+		{"available", "sufficient", "хватает", false, true},
+		{"exhausted", "insufficient", "недостаточно", false, true},
+		{"unreadable", "project_key", "у ключа нет доступа", true, false},
+		{"unmapped", "not_mapped", "неполные или неоднозначные данные", true, false},
 	} {
 		t.Run(tc.world, func(t *testing.T) {
 			args := map[string]any{"name": "db", "cpu": 2, "ram": 4}
@@ -232,7 +246,16 @@ func TestPGCreatePreviewSurfaces(t *testing.T) {
 			if quota["checked"] != tc.checked || quota["reason"] != tc.reason {
 				t.Errorf("quota %v, want checked=%v reason=%s", quota, tc.checked, tc.reason)
 			}
-			pgContains(t, human, note)
+			for _, param := range preview["params"].([]any) {
+				if param.(map[string]any)["key"] == "quota" {
+					t.Errorf("quota duplicated in preview.params: %v", param)
+				}
+			}
+			if got := pgPreviewLine(t, human, "quota"); got != note || note == "" {
+				t.Errorf("English quota line %q, want preview.quota.note %q", got, note)
+			}
+			_, ru := pgCLI(t, tc.world, "ru", "", 3, append([]string{"pg", "create"}, line...)...)
+			pgContains(t, pgPreviewLine(t, ru, "квота"), tc.ruNote)
 		})
 	}
 }
@@ -245,7 +268,20 @@ func TestPGCreateZoneNameStaysOnOneLine(t *testing.T) {
 	if zone["name"] != name || strings.Contains(human, name) {
 		t.Errorf("zone name in JSON = %q, human preview = %q", zone["name"], human)
 	}
-	pgContains(t, human, `ru.AZ-1\nsecond line`, pgZone1)
+	if got, want := pgPreviewLine(t, human, "zone"), `"ru.AZ-1\nsecond line" (`+pgZone1+")"; got != want {
+		t.Errorf("human zone line = %q, want %q", got, want)
+	}
+
+	rawArgs, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, call := pgCLI(t, "multiline", "en", "", 3, "tools", "call", "pg_create", "--args-json", string(rawArgs))
+	var preview struct{ Zone struct{ Name string } }
+	line := pgPreviewLine(t, call, "preview")
+	if err := json.Unmarshal([]byte(line), &preview); err != nil || preview.Zone.Name != name {
+		t.Errorf("tools call preview zone = %q, want %q (decode error %v): %s", preview.Zone.Name, name, err, line)
+	}
 }
 
 func TestPGDeletePreviewSurfaces(t *testing.T) {
@@ -298,10 +334,14 @@ func TestPGDeletePreviewSurfaces(t *testing.T) {
 
 func TestPGCreateSubnetHelp(t *testing.T) {
 	for lang, sentence := range map[string]string{
-		"en": "Without --subnet-id or a profile zone, evo prefers the main subnet of an open zone with a project subnet, trying ru.AZ-2 first.",
-		"ru": "Если не заданы --subnet-id и зона профиля, evo предпочитает основную подсеть открытой зоны, в которой есть подсеть проекта. Первой проверяется ru.AZ-2.",
+		"en": "No subnet_id: prefer the main subnet of the profile's zone or, if unset, of an open zone with a project subnet (ru.AZ-2 first).",
+		"ru": "Без --subnet-id evo предпочитает основную подсеть зоны профиля. Если зона профиля не задана, evo выбирает открытую зону с подсетью проекта, начиная с ru.AZ-2, и предпочитает её основную подсеть.",
 	} {
-		out, _ := pgCLI(t, "available", lang, "", 0, "pg", "create", "--help")
-		pgContains(t, out, sentence)
+		t.Run(lang, func(t *testing.T) {
+			help, _ := pgCLI(t, "available", lang, "", 0, "pg", "create", "--help")
+			describe, _ := pgCLI(t, "available", lang, "", 0, "tools", "describe", "pg_create")
+			pgContains(t, help, sentence)
+			pgContains(t, describe, sentence)
+		})
 	}
 }
