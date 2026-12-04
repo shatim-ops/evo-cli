@@ -10,13 +10,22 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/dbaas"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 const redisHost = "https://redis.api.cloud.ru"
+
+// The catalogue, create receipt and service refusals can all return cloud
+// values alongside the preview, operation ID and errors marked for every tool.
+var redisCreateCloudFields = untrustedAnswer{fields: []string{
+	"will_create", "created", "cluster_id", "existing_id", "resolved_version_id",
+	"availability_zone", "available_specifications", "details", "http_status",
+}}
 
 func (s *Registry) redisClientEng(ctx context.Context) (*dbaas.Client, *engine.Engine, error) {
 	eng, err := s.authedEngine(ctx, nil)
@@ -124,7 +133,7 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 		return nil, fmt.Errorf(i18n.T("check the name is free: list clusters: %w", "проверка, что имя свободно: список кластеров: %w"), err)
 	}
 	if id, st, ok := takenName(existing, name); ok {
-		return answered(nameTakenResult(i18n.T("Redis cluster", "кластер Redis"), name, id, st, "redis_get cluster_id="+id)), nil
+		return answered(nameTakenResult(i18n.T("Redis cluster", "кластер Redis"), name, id, st, "redis_get cluster_id="+quoteCloud(id))), nil
 	}
 
 	versionID := stringArg(args, "version_id")
@@ -186,13 +195,18 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 		// two replicas, Multi-AZ or Single-AZ. One subnet_id puts every host
 		// in its zone.
 		warn = i18n.Tf("MASTER_REPLICA is a master and two replicas; with one subnet all hosts go to zone %s (Single-AZ, which the docs allow — Multi-AZ needs a subnet per zone, not available through evo). If the cluster ends FAILED it currently cannot be deleted via the API (Cloud.ru orphan-lock) and needs console cleanup.",
-			"MASTER_REPLICA — это мастер и две реплики; с одной подсетью все хосты будут в зоне %s (Single-AZ, документация это допускает; для Multi-AZ нужна подсеть в каждой зоне, через evo это недоступно). Если кластер окажется в FAILED, сейчас его нельзя удалить через API (orphan-lock Cloud.ru) — нужна уборка в консоли.", zone)
+			"MASTER_REPLICA — это мастер и две реплики. С одной подсетью все узлы будут в зоне %s. Для размещения в нескольких зонах нужна подсеть в каждой зоне, через evo это недоступно. Если кластер перейдёт в состояние FAILED, удалить его можно только в консоли Cloud.ru.", quoteCloud(zone))
+	}
+	preview := willPreview(engine.ResourceRedis, name, zone, willCreate,
+		[]string{"version_id", "type", "cpu", "memory_gb", "storage_gb", "shards", "hosts_per_shard", "subnet_id", "subnet_name"}, warn)
+	if preview.Cost == nil {
+		preview.CostNote = i18n.T("This cluster is billable. A cost estimate is unavailable. See tariff_url for the Managed Redis rates.",
+			"Кластер платный. Оценка стоимости недоступна. Тариф Managed Redis указан в tariff_url.")
 	}
 	out := map[string]any{"message": i18n.T("redis_create provisions a BILLABLE Managed Redis cluster (async, ~minutes).",
 		"redis_create создаёт ПЛАТНЫЙ кластер Managed Redis (асинхронно, несколько минут)."),
 		"will_create": willCreate,
-		"preview": willPreview(engine.ResourceRedis, name, zone, willCreate,
-			[]string{"version_id", "type", "cpu", "memory_gb", "storage_gb", "shards", "hosts_per_shard", "subnet_id", "subnet_name"}, warn)}
+		"preview":     preview}
 	if warn != "" {
 		out["warning"] = warn
 	}
@@ -308,9 +322,40 @@ func (s *Registry) handleRedisOperation(ctx context.Context, args map[string]any
 	if id == "" {
 		return usageT("'operation_id' is required", "нужен 'operation_id'"), true
 	}
-	cli, _, err := s.redisClientEng(ctx)
+	wait := min(pgInt(args, "wait_seconds", 0), opWaitMaxSeconds)
+	readCtx := ctx
+	if wait > 0 {
+		limit := time.Duration(wait) * time.Second
+		if left, bounded := budgetLeft(ctx); bounded {
+			limit = min(limit, left)
+		}
+		var cancel context.CancelFunc
+		readCtx, cancel = context.WithTimeout(ctx, limit)
+		defer cancel()
+		// The poller leaves part of the call budget for the final
+		// cluster status GET. Both spend the same wait_seconds.
+		deadline, _ := readCtx.Deadline()
+		readCtx = context.WithValue(readCtx, callUntilKey{}, deadline)
+	}
+	cli, _, err := s.redisClientEng(readCtx)
 	if err != nil {
 		return errResult(err), true
 	}
-	return s.operation(ctx, "redis_operation", args, func(ctx context.Context) (any, error) { return cli.GetOperation(ctx, id) })
+	text, failed := s.operation(readCtx, "redis_operation", args, func(pollCtx context.Context) (any, error) {
+		op, err := cli.GetOperation(pollCtx, id)
+		if wait > 0 && ctx.Err() == nil && pollCtx.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
+			return nil, clierrors.New(clierrors.CodeAPIUnreachable,
+				i18n.T("Redis did not return the operation status before the wait expired.", "Redis не вернул состояние операции за время ожидания."),
+				i18n.T("Check the operation again with the same ID.", "Повторите проверку операции с тем же идентификатором."))
+		}
+		return op, err
+	}, opWaitText{
+		pendingState: i18n.T("running", "выполняется"),
+		pendingNote: i18n.T("The wait expired. The operation was still running at the last check. Check again with the same ID.",
+			"Время ожидания истекло. При последней проверке операция ещё выполнялась. Повторите проверку с тем же идентификатором."),
+	})
+	if ctx.Err() != nil {
+		return errResult(ctx.Err()), true
+	}
+	return text, failed
 }

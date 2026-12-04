@@ -4,6 +4,8 @@
 
 package tools
 
+import "github.com/shatim-ops/evo-cli/internal/engine"
+
 // A tool is described twice, from one place: in English for the agent
 // (Tool.Description and the schema's descriptions — what MCP and
 // 'evo tools describe' with EVO_LANG=en show) and in Russian for the person
@@ -1413,7 +1415,8 @@ var toolsRU = map[string]toolRU{
 		Short: "Создать кластер Managed Redis (платно, асинхронно)",
 		Long: "Создать кластер Managed Redis, платно, асинхронно. Имя, которое уже носит кластер проекта, отклоняется. " +
 			"Все узлы — в зоне подсети (по умолчанию — основная подсеть зоны из настроек, иначе другой зоны). " +
-			"MASTER_REPLICA (по умолчанию): мастер и две реплики — три платных узла на шард; STANDALONE — один узел.",
+			"MASTER_REPLICA (по умолчанию): мастер и две реплики — три платных узла на шард; STANDALONE — один узел. " +
+			"Кластер платный. У evo пока нет числовой оценки для Managed Redis. В JSON это класс paid_unpriced. Тариф Managed Redis: " + engine.TariffURL(engine.ResourceRedis),
 		Args: map[string]string{
 			"cpu":              "vCPU, вместе с --ram: подбирает конфигурацию",
 			"description":      "Описание",
@@ -1439,8 +1442,8 @@ var toolsRU = map[string]toolRU{
 	"redis_operation": {
 		Short: "Состояние асинхронной операции Redis",
 		Long: "Состояние асинхронной операции Managed Redis по id — его возвращают создание и удаление кластера: " +
-			"done — завершена ли операция, error — ошибка, elapsed_sec — сколько она идёт, resource_status — состояние её ресурса. С --wait-seconds команда сама ждёт завершения до N " +
-			"секунд и выводит итоговое состояние. Только чтение.",
+			"done — завершена ли операция, error — ошибка, elapsed_sec — сколько она идёт, resource_status — состояние её ресурса. " +
+			"Лимит --wait-seconds включает чтение из API. Если время вышло, команда показывает последнее полученное состояние. Если ни одно чтение операции не удалось, она сообщает об ошибке. Только чтение.",
 		Args: map[string]string{
 			"operation_id": "UUID операции (обязательный)",
 			"wait_seconds": opWaitDescRU,

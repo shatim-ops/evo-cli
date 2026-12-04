@@ -760,7 +760,11 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 		}
 	} else {
 		if zoneName != "" {
-			lines = append(lines, previewLabel("zone", "зона")+refText(*zone))
+			shown := refText(*zone)
+			if p.Resource == ResourceRedis {
+				shown = PreviewText(shown)
+			}
+			lines = append(lines, previewLabel("zone", "зона")+shown)
 		}
 		if d := p.Disk; d != nil && p.Resource == ResourceDisk {
 			size := i18n.Tf("%d GB", "%d ГБ", d.SizeGB)
@@ -770,7 +774,11 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 			lines = append(lines, previewLabel("disk", "диск")+size)
 		}
 		for _, prm := range namedParams(p.Params) {
-			if l := paramLine(prm); l != "" {
+			label := ParamLabel(prm.Key)
+			if names, ok := redisParamLabels[prm.Key]; p.Resource == ResourceRedis && ok {
+				label = i18n.T(names.en, names.ru)
+			}
+			if l := labelledParamLine(prm, label); l != "" {
 				lines = append(lines, l)
 			}
 		}
@@ -922,7 +930,7 @@ func createdLine(p CreatePreview) string {
 	case ResourceLB:
 		what = append(what, i18n.Tf("L4 load balancer %s", "балансировщик L4 %s", p.Name))
 	case ResourceRedis:
-		what = append(what, i18n.Tf("Managed Redis cluster %s", "кластер Managed Redis %s", p.Name))
+		what = append(what, i18n.Tf("Managed Redis cluster %s", "кластер Managed Redis %s", PreviewText(p.Name)))
 	case ResourceSNAT:
 		what = append(what, i18n.Tf("public SNAT gateway %s", "публичный шлюз SNAT %s", p.Name))
 	case ResourceDNSZone:
@@ -1001,6 +1009,12 @@ func missingText(m string) string {
 		return i18n.T("zone (--region or CLOUDRU_REGION)", "зона (--region или CLOUDRU_REGION)")
 	}
 	return m
+}
+
+var redisParamLabels = map[string]struct{ en, ru string }{
+	"cpu": {"vCPU", "виртуальных ядер"}, "memory_gb": {"RAM", "память"},
+	"version_id": {"version ID", "версия Redis"}, "type": {"type", "тип кластера"},
+	"shards": {"shards", "шардов"}, "hosts_per_shard": {"hosts per shard", "узлов на шард"},
 }
 
 // paramLabels name the key parameters in both languages; gb marks a size
@@ -1178,6 +1192,10 @@ func quotePreview(s string) string {
 }
 
 func paramLine(prm PreviewParam) string {
+	return labelledParamLine(prm, ParamLabel(prm.Key))
+}
+
+func labelledParamLine(prm PreviewParam, label string) string {
 	if prm.Key == "not_checked" {
 		return notCheckedLine(prm.Value)
 	}
@@ -1188,7 +1206,6 @@ func paramLine(prm PreviewParam) string {
 	if paramLabels[prm.Key].gb {
 		v += i18n.T(" GB", " ГБ")
 	}
-	label := ParamLabel(prm.Key)
 	return previewLabel(label, label) + v
 }
 

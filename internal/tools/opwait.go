@@ -88,9 +88,13 @@ func opToMap(v any) map[string]any {
 	return m
 }
 
+// opWaitText describes a pending operation when a service returns only a
+// done flag. The progress line and wait note do not change its API fields.
+type opWaitText struct{ pendingState, pendingNote string }
+
 // waitForOpJSON polls for the caller's time limit or the remaining MCP budget,
 // whichever comes first. The *_operation tools cap their wait_seconds argument.
-func waitForOpJSON(ctx context.Context, waitSeconds int, fetch func(context.Context) (map[string]any, error)) (map[string]any, error) {
+func waitForOpJSON(ctx context.Context, waitSeconds int, fetch func(context.Context) (map[string]any, error), wording ...opWaitText) (map[string]any, error) {
 	pollCtx, cancel := callCtx(ctx)
 	defer cancel()
 	deadline := time.Now().Add(time.Duration(waitSeconds) * time.Second)
@@ -105,12 +109,16 @@ func waitForOpJSON(ctx context.Context, waitSeconds int, fetch func(context.Cont
 		return i18n.Tf("waiting for the operation… %s (%s)", "ожидание операции… %s (%s)", elapsed, state)
 	})
 	defer wait.Done()
+	note := fmt.Sprintf("not done after waiting %d s; call again (wait_seconds) to keep waiting", waitSeconds)
+	if len(wording) > 0 {
+		note = wording[0].pendingNote
+	}
 	var last map[string]any
 	for {
 		m, err := fetch(pollCtx)
 		if err != nil {
 			if cut() && last != nil {
-				return stillRunning(last, waitSeconds), nil
+				return stillRunning(last, note), nil
 			}
 			return last, err
 		}
@@ -118,15 +126,19 @@ func waitForOpJSON(ctx context.Context, waitSeconds int, fetch func(context.Cont
 		if opTerminal(m) {
 			return m, nil
 		}
-		wait.State(opState(m))
+		state := opState(m)
+		if len(wording) > 0 {
+			state = wording[0].pendingState
+		}
+		wait.State(state)
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return stillRunning(m, waitSeconds), nil
+			return stillRunning(m, note), nil
 		}
 		delay = min(delay, remaining)
 		if err := sleepShowing(pollCtx, delay, wait); err != nil {
 			if cut() {
-				return stillRunning(last, waitSeconds), nil
+				return stillRunning(last, note), nil
 			}
 			return last, err
 		}
@@ -170,13 +182,13 @@ func opState(m map[string]any) string {
 
 // stillRunning marks an operation the wait gave up on: done=false alone
 // read as an answer, not as "still going" (release audit re-run, N-08).
-func stillRunning(m map[string]any, waitSeconds int) map[string]any {
+func stillRunning(m map[string]any, note string) map[string]any {
 	out := make(map[string]any, len(m)+2)
 	for k, v := range m {
 		out[k] = v
 	}
 	out["still_running"] = true
-	out["note"] = fmt.Sprintf("not done after waiting %d s; call again (wait_seconds) to keep waiting", waitSeconds)
+	out["note"] = note
 	return out
 }
 

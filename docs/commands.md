@@ -7837,13 +7837,13 @@ evo redis [flags]
 ### Options
 
 ```
-  -h, --help   Справка по redis
+      --dry-run   Показать план изменения Redis и выйти
+  -h, --help      Справка по redis
 ```
 
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                Вывод в формате JSON
       --no-color            Без цвета
       --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7873,7 +7873,7 @@ evo redis [flags]
 ```text
 Создать кластер Managed Redis (платно, асинхронно).
 
-Создать кластер Managed Redis, платно, асинхронно. Имя, которое уже носит кластер проекта, отклоняется. Все узлы — в зоне подсети (по умолчанию — основная подсеть зоны из настроек, иначе другой зоны). MASTER_REPLICA (по умолчанию): мастер и две реплики — три платных узла на шард; STANDALONE — один узел.
+Создать кластер Managed Redis, платно, асинхронно. Имя, которое уже носит кластер проекта, отклоняется. Все узлы — в зоне подсети (по умолчанию — основная подсеть зоны из настроек, иначе другой зоны). MASTER_REPLICA (по умолчанию): мастер и две реплики — три платных узла на шард; STANDALONE — один узел. Кластер платный. У evo пока нет числовой оценки для Managed Redis. В JSON это класс paid_unpriced. Тариф Managed Redis: https://cloud.ru/documents/tariffs/evolution/managed-redis
 
 Вызывает инструмент redis_create (подробнее: 'evo tools describe redis_create').
 
@@ -7910,7 +7910,7 @@ evo redis create <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --dry-run             Показать план изменения Redis и выйти
       --json                Вывод в формате JSON
       --no-color            Без цвета
       --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7961,7 +7961,7 @@ evo redis delete <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --dry-run             Показать план изменения Redis и выйти
       --json                Вывод в формате JSON
       --no-color            Без цвета
       --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8009,7 +8009,7 @@ evo redis get <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --dry-run             Показать план изменения Redis и выйти
       --json                Вывод в формате JSON
       --no-color            Без цвета
       --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8064,7 +8064,7 @@ evo redis list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --dry-run             Показать план изменения Redis и выйти
       --json                Вывод в формате JSON
       --no-color            Без цвета
       --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8087,7 +8087,7 @@ evo redis list [flags]
 ```text
 Состояние асинхронной операции Redis.
 
-Состояние асинхронной операции Managed Redis по id — его возвращают создание и удаление кластера: done — завершена ли операция, error — ошибка, elapsed_sec — сколько она идёт, resource_status — состояние её ресурса. С --wait-seconds команда сама ждёт завершения до N секунд и выводит итоговое состояние. Только чтение.
+Состояние асинхронной операции Managed Redis по id — его возвращают создание и удаление кластера: done — завершена ли операция, error — ошибка, elapsed_sec — сколько она идёт, resource_status — состояние её ресурса. Лимит --wait-seconds включает чтение из API. Если время вышло, команда показывает последнее полученное состояние. Если ни одно чтение операции не удалось, она сообщает об ошибке. Только чтение.
 
 Вызывает инструмент redis_operation (подробнее: 'evo tools describe redis_operation').
 ```
@@ -8113,7 +8113,7 @@ evo redis operation <operation-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --dry-run             Показать план изменения Redis и выйти
       --json                Вывод в формате JSON
       --no-color            Без цвета
       --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8165,7 +8165,7 @@ evo redis specs [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --dry-run             Показать план изменения Redis и выйти
       --json                Вывод в формате JSON
       --no-color            Без цвета
       --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8212,7 +8212,7 @@ evo redis versions [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --dry-run             Показать план изменения Redis и выйти
       --json                Вывод в формате JSON
       --no-color            Без цвета
       --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
