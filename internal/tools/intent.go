@@ -1341,7 +1341,7 @@ func deleteByID(in intent.Intent) (a idArg, k *ownerKind, id string, ok bool) {
 // its outcome is now known (the record closes): a delete of a resource
 // addressed by id is checked by a read of that id (checkByID), any other
 // by the list of what it names (checkByList).
-func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engine.Engine) (found string, settled bool, listedID string) {
+func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engine.Engine, recordedVMID string) (found string, settled bool, listedID string) {
 	if r.projectBound {
 		if in.InFlight() || !in.SameMaker(eng.Maker(), makerFingerprint(eng)) {
 			return "", false, ""
@@ -1351,7 +1351,7 @@ func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engi
 	if _, k, id, ok := deleteByID(in); ok {
 		return r.checkByID(ctx, in, k, id, eng)
 	}
-	return r.checkByList(ctx, in, eng.Config.ProjectID)
+	return r.checkListedResource(ctx, in, eng.Config.ProjectID, recordedVMID)
 }
 
 // checkByID checks a cut delete of the resource id by reading it by id
@@ -1432,14 +1432,13 @@ func readSkipOf(k *ownerKind, key, cur *state.Maker) readSkip {
 	return readSent
 }
 
-// checkByList reads the list of what in names (Decl.Created: list, field),
-// as doctor does for each intent (release plan 1.8, (и), PR-2; «Риск»,
-// conclusion 46): a create whose resource is listed by its name took
-// effect; a delete whose target is not listed took effect — the outcome is
-// known, and the record closes. Anything else — not listed (yet), still
-// listed, a list that needs another argument or did not answer — keeps
-// the record; found tells what the list said, "" when it was not read.
+// checkByList settles a create by its recorded VM ID or a unique name
+// in the declared list. A delete is settled when its target is absent.
 func (r *Registry) checkByList(ctx context.Context, in intent.Intent, active string) (found string, settled bool, listedID string) {
+	return r.checkListedResource(ctx, in, active, "")
+}
+
+func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID string) {
 	// The list is the active project's: an intent of another one is not
 	// read in it — a target of a delete there is «not listed» here
 	// whatever happened to it («Риск», conclusion 47; the lesson of L3).
@@ -1447,7 +1446,12 @@ func (r *Registry) checkByList(ctx context.Context, in intent.Intent, active str
 		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, ""
 	}
 	c, isCreate := createdOf(in.Tool)
-	_, targetID, isDelete := strings.Cut(in.Target, "=")
+	parentArg, targetID, isDelete := strings.Cut(in.Target, "=")
+	// A continuation of provision targets the VM itself. Other targets
+	// of creates can be inputs (an image, subnet or parent cluster).
+	if c.id == continuedVMArg && parentArg == c.id && targetID != "" {
+		recordedVMID = targetID
+	}
 	if !isCreate {
 		for _, cc := range allCreated() {
 			if cc.delete == in.Tool && cc.list != "" {
@@ -1460,14 +1464,13 @@ func (r *Registry) checkByList(ctx context.Context, in intent.Intent, active str
 	h := t.Handler
 	// The list of a part of a parent needs the parent (listArgs): a
 	// create inside it names the parent as its target.
-	parentArg, parentID, _ := strings.Cut(in.Target, "=")
-	inParent := isCreate && len(c.listArgs) == 1 && c.listArgs[0] == parentArg && parentID != ""
-	if c.list == "" || c.field == "" || (len(c.listArgs) > 0 && !inParent) || !ok || h == nil || (isCreate && in.Name == "") || (!isCreate && !isDelete) {
+	inParent := isCreate && len(c.listArgs) == 1 && c.listArgs[0] == parentArg && targetID != ""
+	if c.list == "" || c.field == "" || (len(c.listArgs) > 0 && !inParent) || !ok || h == nil || (isCreate && in.Name == "" && recordedVMID == "") || (!isCreate && !isDelete) {
 		return "", false, ""
 	}
 	listArgs := map[string]any{}
 	if inParent {
-		listArgs[parentArg] = parentID
+		listArgs[parentArg] = targetID
 	}
 	if props, _ := t.InputSchema["properties"].(map[string]any); props["project_id"] != nil && in.ProjectID != "" {
 		listArgs["project_id"] = in.ProjectID
@@ -1478,18 +1481,30 @@ func (r *Registry) checkByList(ctx context.Context, in intent.Intent, active str
 		return "", false, ""
 	}
 	items, _ := m[c.field].([]any)
-	// found tells a match; listed is its id, which the lists of databases
-	// and users of a PostgreSQL cluster do not give — a create there is
-	// found by its name, with no id (found by name, with no id (databases and users of a PostgreSQL cluster); «разработка C» У2).
-	matched := false
+	// Count matching rows even for lists that omit IDs, such as PostgreSQL users.
+	matches := 0
 	listed := ""
+	listedName := in.Name
+	var ids []string
+	wantedID := recordedVMID
+	if !isCreate {
+		wantedID = targetID
+	}
 	for _, it := range items {
 		o, _ := it.(map[string]any)
 		id, _ := o["id"].(string)
 		name, _ := o["name"].(string)
-		if (isCreate && name == in.Name) || (!isCreate && id == targetID) {
-			matched, listed = true, id
-			break
+		if !isCreate || wantedID != "" {
+			if id == wantedID {
+				matches, listed, listedName = 1, id, name
+				break
+			}
+		} else if name == in.Name {
+			matches++
+			listed = id
+			if id != "" {
+				ids = append(ids, quoteCloud(id))
+			}
 		}
 	}
 	idPart := func(id string) string {
@@ -1499,11 +1514,21 @@ func (r *Registry) checkByList(ctx context.Context, in intent.Intent, active str
 		return i18n.Tf(" (id %s)", " (id %s)", quoteCloud(id))
 	}
 	switch {
-	case isCreate && matched:
-		return i18n.Tf("%s lists %s%s: the create took effect; the record is closed", "%s показывает %s%s: создание прошло; запись закрыта", c.list, quoteCloud(in.Name), idPart(listed)), true, listed
+	case matches > 1:
+		detail := i18n.Tf("The name %s is ambiguous (%d matches). The record remains open.",
+			"Имя %s неоднозначно (совпадений: %d). Запись остаётся открытой.", quoteCloud(in.Name), matches)
+		if len(ids) != 0 {
+			detail += i18n.T(" Matching IDs: ", " ID совпадений: ") + strings.Join(ids, ", ")
+		}
+		return detail, false, ""
+	case isCreate && matches == 1:
+		return i18n.Tf("%s lists %s%s: the create took effect; the record is closed", "%s показывает %s%s: создание прошло; запись закрыта", c.list, quoteCloud(listedName), idPart(listed)), true, listed
+	case recordedVMID != "":
+		return i18n.Tf("No VM in the list has the recorded ID %s. The record remains open.",
+			"В списке нет ВМ с сохранённым ID %s. Запись остаётся открытой.", quoteCloud(recordedVMID)), false, ""
 	case isCreate:
 		return i18n.Tf("%s has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s", "в %s пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", c.list, quoteCloud(in.Name), quoteCloud(in.Tool)), false, ""
-	case !matched:
+	case matches == 0:
 		return i18n.Tf("%s no longer lists %s: the delete took effect; the record is closed", "%s больше не показывает %s: удаление прошло; запись закрыта", c.list, quoteCloud(targetID)), true, ""
 	}
 	return i18n.Tf("%s still lists %s: the delete did not take effect (yet) — run doctor again, or the same %s", "%s ещё показывает %s: удаление не прошло (или идёт) — повторите doctor или тот же %s", c.list, quoteCloud(targetID), quoteCloud(in.Tool)), false, ""
