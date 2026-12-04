@@ -95,6 +95,7 @@
     - [evo dns zone-create](#evo-dns-zone-create)
     - [evo dns zone-delete](#evo-dns-zone-delete)
     - [evo dns zone-get](#evo-dns-zone-get)
+    - [evo dns zone-unlink](#evo-dns-zone-unlink)
     - [evo dns zones](#evo-dns-zones)
   - [evo doctor](#evo-doctor)
   - [evo history](#evo-history)
@@ -3722,6 +3723,7 @@ evo dns [flags]
 * [evo dns zone-create](#evo-dns-zone-create)	 - Создать зону DNS: публичную или приватную
 * [evo dns zone-delete](#evo-dns-zone-delete)	 - Удалить зону DNS вместе с её записями
 * [evo dns zone-get](#evo-dns-zone-get)	 - Зона DNS по ID: все сведения
+* [evo dns zone-unlink](#evo-dns-zone-unlink)	 - Отвязать приватную зону DNS от VPC
 * [evo dns zones](#evo-dns-zones)	 - Зоны DNS проекта: публичные и приватные
 
 ## evo dns operation
@@ -3733,7 +3735,7 @@ evo dns [flags]
 ```text
 Состояние асинхронной операции DNS.
 
-Состояние асинхронной операции DNS по id — его возвращают создание и удаление зон и записей DNS: done — завершена ли операция, error — ошибка, elapsed_sec — сколько она идёт, resource_status — состояние её ресурса. С --wait-seconds команда сама ждёт завершения до N секунд и выводит итоговое состояние. Только чтение.
+Состояние асинхронной операции DNS по id — его возвращают создание и удаление зон и записей DNS, а также отвязка зоны от VPC: done — завершена ли операция, error — ошибка, elapsed_sec — сколько она идёт, resource_status — состояние её ресурса. С --wait-seconds команда сама ждёт завершения до N секунд и выводит итоговое состояние. Только чтение.
 
 Вызывает инструмент dns_operation (подробнее: 'evo tools describe dns_operation').
 ```
@@ -4047,7 +4049,7 @@ evo dns zone-create <domain> [flags]
 ```text
 Удалить зону DNS вместе с её записями.
 
-Удалить зону DNS по id (список: 'evo dns zones') вместе с её записями. Видимость зоны (--type public или private) указывать не обязательно: evo определяет её по id зоны. Приватную зону, связанную с VPC, evo не удаляет: Cloud.ru удаляет её только после снятия связей в личном кабинете. evo ждёт удаления до 45 с: ответ deleted или deleting с operation_id (evo dns operation).
+Удалить зону DNS по id (список: 'evo dns zones') вместе с её записями. Видимость зоны (--type public или private) указывать не обязательно: evo определяет её по id зоны. Приватную зону, связанную с VPC, можно удалить после снятия каждой связи командой «evo dns zone-unlink». evo ждёт удаления до 45 с: ответ deleted или deleting с operation_id (evo dns operation).
 
 Вызывает инструмент dns_zone_delete (подробнее: 'evo tools describe dns_zone_delete').
 
@@ -4120,6 +4122,57 @@ evo dns zone-get <id> [flags]
 ```
   -h, --help          Справка по zone-get
       --type string   Видимость зоны: public или private. Необязательно: без неё evo определяет видимость по id
+```
+
+### Options inherited from parent commands
+
+```
+      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                Вывод в формате JSON
+      --no-color            Без цвета
+      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose             Подробный журнал
+  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+```
+
+### SEE ALSO
+
+* [evo dns](#evo-dns)	 - Evolution DNS: зоны и записи
+
+## evo dns zone-unlink
+
+Отвязать приватную зону DNS от VPC
+
+### Synopsis
+
+```text
+Отвязать приватную зону DNS от VPC.
+
+Снять связь приватной зоны DNS с одной VPC. В этой VPC перестанут разрешаться имена из зоны. ID связанных VPC перечислены в linkedVpcIds команды «evo dns zone-get».
+
+Вызывает инструмент dns_zone_unlink (подробнее: 'evo tools describe dns_zone_unlink').
+
+Спрашивает подтверждение: вопрос на терминале, --yes — согласие заранее, --dry-run — только превью.
+```
+
+```
+evo dns zone-unlink <zone-id> [flags]
+```
+
+### Examples
+
+```
+  evo dns zone-unlink <zone-id> --vpc-id <vpc-id> --dry-run
+  evo dns zone-unlink <zone-id> --vpc-id <vpc-id>
+```
+
+### Options
+
+```
+  -h, --help            Справка по zone-unlink
+      --vpc-id string   UUID VPC из поля linkedVpcIds зоны, обязательный
 ```
 
 ### Options inherited from parent commands
@@ -11320,7 +11373,7 @@ evo vpc sg-rule-delete <security-group> [flags]
 ```text
 Создать подсеть в VPC.
 
-Создать подсеть: частную сеть IPv4 в одной зоне доступности VPC. До вопроса отказывает имя или сеть, которые в VPC уже есть, и VPC не из проекта.
+Создать бесплатную подсеть: частную сеть IPv4 в одной зоне доступности VPC. До вопроса отказывает имя или сеть, которые в VPC уже есть, и VPC не из проекта.
 
 Вызывает инструмент subnet_create (подробнее: 'evo tools describe subnet_create').
 

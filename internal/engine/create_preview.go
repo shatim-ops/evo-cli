@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -194,20 +195,20 @@ var tariffs = map[string]string{
 	// The public sNAT gateway is a line of the Compute tariff.
 	ResourceSNAT:     tariffsBase + "evolution-compute",
 	ResourceDNSZone:  tariffsBase + "evolution-dns",
+	ResourceSubnet:   "https://cloud.ru/docs/subnets/ug/topics/pricing",
 	ResourceS3Object: tariffsBase + "object-storage",
 	// No line of these tariffs names a backup or a target group: the
 	// product's tariff, with noTariffLine.
 	ResourcePGBackup:    tariffsBase + "managed-postgresql",
 	ResourceTargetGroup: tariffsBase + "load-balancer",
-	// Evolution publishes no tariff of an image, a secret, a VPC or a
-	// subnet (10.2026): the index of its tariffs, with noTariffLine; a
+	// Evolution publishes no tariff of an image, a secret or a VPC
+	// (10.2026): the index of its tariffs, with noTariffLine; a
 	// stack's resources each go by their own.
 	ResourceImage: tariffsBase + "index",
 	// The tariff line of a backup's storage is the probe Г-21's to find
 	// (release plan 1.9, wave В5): the index until it does.
 	ResourceBackup:   tariffsBase + "index",
 	ResourceSecret:   tariffsBase + "index",
-	ResourceSubnet:   tariffsBase + "index",
 	ResourceVPC:      tariffsBase + "index",
 	ResourceVPCRoute: tariffsBase + "index",
 	ResourceStack:    tariffsBase + "index",
@@ -225,7 +226,7 @@ var tariffNotes = map[string]string{
 	ResourceImage:       noTariffLine,
 	ResourceBackup:      noTariffLine,
 	ResourceSecret:      noTariffLine,
-	ResourceSubnet:      noTariffLine,
+	ResourceSubnet:      priceClasses[ResourceSubnet].zero,
 	ResourceVPC:         noTariffLine,
 	ResourceVPCRoute:    noTariffLine,
 	ResourcePGBackup:    noTariffLine,
@@ -265,6 +266,11 @@ func (p *CreatePreview) Price() {
 		cost := pricing.EstimatePG(*p.PG)
 		p.Cost, p.CostNote, p.TariffURL = &cost, pgCostNote, tariffs[p.Resource]
 		return
+	case p.Resource == ResourceDNSZone:
+		private := slices.Contains(p.Params, PreviewParam{Key: "visibility", Value: "private"})
+		cost := pricing.EstimateDNSZone(private)
+		p.Cost, p.CostNote, p.TariffURL = &cost, cost.Source, tariffs[p.Resource]
+		return
 	}
 	if p.Cost != nil {
 		p.CostNote = costNote
@@ -273,8 +279,7 @@ func (p *CreatePreview) Price() {
 	p.CostNote, p.TariffURL = notPriced, tariffs[p.Resource]
 	if n, ok := tariffNotes[p.Resource]; ok {
 		p.CostNote = n
-	}
-	if priceClasses[p.Resource].zero != "" {
+	} else if priceClasses[p.Resource].zero != "" {
 		p.CostNote = zeroAtCreate
 	}
 	if p.Resource == ResourceVM && p.VM != nil {
@@ -968,6 +973,12 @@ func createCostLines(p CreatePreview) []string {
 				"~%.2f %s в месяц: узлы %.2f, хранилище %.2f (~%.4f %s в час); оценка по тарифу от %s, не счёт: %s",
 				c.TotalMonthlyRub, c.Currency, c.ComputeMonthlyRub, c.DiskMonthlyRub, c.TotalHourlyRub, c.Currency, pricing.PGTariffDate, p.TariffURL)}
 		}
+		if p.Resource == ResourceDNSZone {
+			c := p.Cost
+			ru, _ := pricing.SourceRU(c.Source)
+			return []string{previewLabel("cost", "цена") + i18n.Tf("%.3f %s/day (~%.2f %s per 730-hour month), %s: %s",
+				"%.3f %s в день (~%.2f %s за 730 ч), %s: %s", c.DailyRub, c.Currency, c.TotalMonthlyRub, c.Currency, i18n.T(c.Source, ru), p.TariffURL)}
+		}
 		lines := []string{previewLabel("cost", "цена") + i18n.Tf("~%.2f %s/month (disk), %s", "~%.2f %s в месяц (диск), %s",
 			p.Cost.TotalMonthlyRub, p.Cost.Currency, costNoteFor(*p.Cost))}
 		if p.Cost.PriceAPIError != "" {
@@ -981,6 +992,9 @@ func createCostLines(p CreatePreview) []string {
 			"не оценена: размер flavor неизвестен (см. 'evo vm flavors')")}
 	}
 	if c := classOf(p.Resource, p); c.Class == PriceZeroAtCreate {
+		if p.Resource == ResourceSubnet {
+			return []string{previewLabel("cost", "цена") + i18n.Tf("0 RUB — %s: %s", "0 ₽ — %s: %s", c.Note, p.TariffURL)}
+		}
 		return []string{previewLabel("cost", "цена") + i18n.Tf("0 at creation; billed by use — %s: tariff %s",
 			"при создании 0 ₽; оплата по использованию — %s: тариф %s", c.Note, p.TariffURL)}
 	} else if c.Note != "" {
@@ -1009,6 +1023,8 @@ var paramLabels = map[string]struct {
 	en, ru string
 	gb     bool
 }{
+	"name":              {"name", "имя", false},
+	"visibility":        {"visibility", "видимость", false},
 	"version":           {"version", "версия", false},
 	"access":            {"access", "доступ", false},
 	"cpu":               {"vCPU", "vCPU", false},
@@ -1184,6 +1200,14 @@ func paramLine(prm PreviewParam) string {
 	v := paramValue(prm.Value)
 	if v == "" {
 		return ""
+	}
+	if prm.Key == "visibility" {
+		switch v {
+		case "private":
+			v = i18n.T(v, "приватная")
+		case "public":
+			v = i18n.T(v, "публичная")
+		}
 	}
 	if paramLabels[prm.Key].gb {
 		v += i18n.T(" GB", " ГБ")

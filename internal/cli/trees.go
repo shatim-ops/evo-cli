@@ -63,6 +63,7 @@ type renderFunc func(p *output.Printer, w io.Writer, text string) error
 // logs, metrics scrape, org projects, the billing reports); --json still prints the tool's answer as is.
 var treeRenders = map[string]renderFunc{
 	"vm-created":       renderVMCreated,
+	"dns-unlink":       renderDNSZoneUnlink,
 	"image-list":       renderImageList,
 	"image-card":       renderImageCard,
 	"vm-card":          renderVMCard,
@@ -994,6 +995,54 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 		}
 	}
 	return nil
+}
+
+func renderDNSZoneUnlink(p *output.Printer, w io.Writer, text string) error {
+	m := parseObject(text)
+	if m == nil {
+		return renderAnswer(p, w, text, tableView{})
+	}
+	if m["message"] != nil {
+		m["status"] = m["message"]
+		delete(m, "message")
+	}
+	dnsUnlinkLabels(m)
+	if m["next_tool"] == "dns_operation" {
+		delete(m, "next_tool")
+		delete(m, "next_args") // the operation and its command are already shown
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	return renderAnswer(p, w, string(b), tableView{})
+}
+
+// dnsUnlinkLabels names the fields of the preview and result for a person.
+func dnsUnlinkLabels(m map[string]any) {
+	if m["project_from"] == engine.OriginResource {
+		m["project_from"] = i18n.T("DNS zone", "зона DNS")
+	}
+	if target, ok := m["target"].(map[string]any); ok {
+		for _, k := range []string{"zone_id", "vpc_id", "name", "remaining_vpc_ids"} {
+			if v, ok := target[k]; ok {
+				m[k] = v
+			}
+		}
+		delete(m, "target")
+	}
+	for key, label := range map[string]string{
+		"status": i18n.T("Status", "Состояние"), "zone_id": i18n.T("DNS zone", "Зона DNS"),
+		"vpc_id": i18n.T("VPC", "Сеть VPC"), "operation_id": i18n.T("Operation", "Операция"),
+		"name": i18n.T("Zone name", "Имя зоны"), "remaining_vpc_ids": i18n.T("Remaining VPCs", "Оставшиеся VPC"),
+		"project_id": i18n.T("Project", "Проект"), "project_from": i18n.T("Project source", "Источник проекта"),
+		"project_note": i18n.T("Project note", "Сведения о проекте"),
+	} {
+		if value, ok := m[key]; ok {
+			m[label] = value
+			delete(m, key)
+		}
+	}
 }
 
 // renderVMCard shows vm_get: with diagnose, its one result first — a

@@ -309,7 +309,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "subnet_create",
-			Description: "Create a subnet: a private IPv4 network in one zone of a VPC. Refused before the question: a name or a network the VPC already has, a VPC not in the project.",
+			Description: "Create a free subnet: a private IPv4 network in one zone of a VPC. Refused before the question: a name or a network the VPC already has, a VPC not in the project.",
 			InputSchema: objSchema(map[string]any{
 				"name":                 strProp("Subnet name: a Latin letter first, then letters, digits, '.', '-', '_'."),
 				"cidr":                 cidrProp("Network with a mask /8../29, e.g. 10.10.0.0/24."),
@@ -1183,7 +1183,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "dns_zone_delete",
-			Description: "Delete a DNS zone by id (from dns_zones) AND its records. A private zone linked to VPCs is refused: Cloud.ru deletes it only once its links are removed in the console. Waits up to 45 s: deleted, or deleting with operation_id (dns_operation).",
+			Description: "Delete a DNS zone by id (from dns_zones) AND its records. First remove each private zone VPC link with dns_zone_unlink. Waits up to 45 s: deleted, or deleting with operation_id (dns_operation).",
 			InputSchema: objSchema(map[string]any{
 				"id":        uuidProp("Zone UUID (from dns_zones). Required."),
 				"type":      enumProp("Zone visibility. Optional: evo finds it by the id.", "public", "private"),
@@ -1192,8 +1192,17 @@ func (s *Registry) registerTools() {
 			}, "id"),
 		},
 		{
+			Name:        "dns_zone_unlink",
+			Description: "Unlink one VPC from a private DNS zone. The zone stops resolving in that VPC. See linkedVpcIds in dns_zone_get.",
+			InputSchema: objSchema(map[string]any{
+				"zone_id":   uuidProp("Private zone UUID (from dns_zones). Required."),
+				"vpc_id":    uuidProp("VPC UUID from the zone's linkedVpcIds. Required."),
+				"confirmed": confirmedProp(),
+			}, "zone_id", "vpc_id"),
+		},
+		{
 			Name:        "dns_operation",
-			Description: "Poll a DNS async operation by id (from dns_zone_create/delete, dns_record_create/delete). Returns {done, error, elapsed_sec, resource_status}. Read-only.",
+			Description: "Poll a DNS async operation by id (from dns_zone_create/delete/unlink, dns_record_create/delete). Returns {done, error, elapsed_sec, resource_status}. Read-only.",
 			InputSchema: objSchema(map[string]any{"operation_id": strProp("Operation UUID. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
 		},
 		{
@@ -1670,6 +1679,7 @@ func (s *Registry) registerTools() {
 		"dns_zone_get":         s.handleDnsZoneGet,
 		"dns_zone_create":      s.gated("dns_zone_create", s.planDnsZoneCreate),
 		"dns_zone_delete":      s.gated("dns_zone_delete", s.planDnsZoneDelete),
+		"dns_zone_unlink":      s.gated("dns_zone_unlink", s.planDnsZoneUnlink),
 		"dns_operation":        s.handleDnsOperation,
 		"dns_records":          s.handleDnsRecords,
 		"dns_record_get":       s.handleDnsRecordGet,
@@ -4432,7 +4442,6 @@ var consentWords = map[string]string{
 	"backup_create":       consentBillable,
 	"backup_restore":      consentBillable,
 	"secret_create":       consentBillable,
-	"subnet_create":       consentBillable,
 	"tg_create":           consentBillable,
 	"vpc_create":          consentBillable,
 	"vpc_route_create":    consentBillable,
@@ -4455,6 +4464,7 @@ var consentWords = map[string]string{
 	"secret_delete":    consentDeletes,
 	"cert_delete":      consentDeletes,
 	"dns_zone_delete":  consentDeletes,
+	"dns_zone_unlink":  consentInterrupts,
 	"vm_stop":          consentInterrupts,
 	"vm_reboot":        consentInterrupts,
 	"secret_value":     consentReveals,

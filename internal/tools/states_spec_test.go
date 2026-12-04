@@ -80,6 +80,7 @@ var noSpecStates = map[string]string{
 	"dns_record_delete": "DNS: no enum of a state in the specification",
 	"dns_zone_create":   "DNS: no enum of a state in the specification",
 	"dns_zone_delete":   "DNS: no enum of a state in the specification",
+	"dns_zone_unlink":   "DNS: no enum of a state in the specification",
 
 	"image_create": "Compute: the specification declares no enum of an image's state",
 	"image_delete": "Compute: no enum of an image's state in the specification",

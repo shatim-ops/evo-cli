@@ -38,6 +38,32 @@ type tariffRate struct {
 }
 
 const pgTariffSnapshot = "testdata/tariff-managed-postgresql.json"
+const dnsTariffSnapshot = "testdata/tariff-evolution-dns.json"
+
+func TestDNSZoneRateMatchesSnapshot(t *testing.T) {
+	s := loadTariffSnapshot(t, dnsTariffSnapshot)
+	if s.Version != dnsTariffVersion || s.InForce != "28 сентября 2026 г." || dnsTariffDate != "28.09.2026" {
+		t.Fatalf("DNS tariff snapshot version %s (%s), card %s (%s)", s.Version, s.InForce, dnsTariffVersion, dnsTariffDate)
+	}
+	for _, zone := range []struct {
+		name    string
+		private bool
+	}{{"Evolution DNS Приватная доменная зона", true}, {"Evolution DNS Публичная доменная зона", false}} {
+		e := EstimateDNSZone(zone.private)
+		found := false
+		for _, rate := range s.Rates {
+			if rate.Name == zone.name {
+				found = rate.Unit == "шт." && rate.Period == "день" && rate.WithVAT == strings.ReplaceAll(fmt.Sprintf("%.3f", e.DailyRub), ".", ",")
+			}
+		}
+		if !found {
+			t.Errorf("%s: snapshot has no matching rate for %.3f RUB per zone per day", zone.name, e.DailyRub)
+		}
+		if e.TotalMonthlyRub != 33.40 || e.Currency != "RUB" {
+			t.Errorf("%s: zone cost for 730 hours: %+v", zone.name, e)
+		}
+	}
+}
 
 func loadTariffSnapshot(t *testing.T, path string) tariffSnapshot {
 	t.Helper()
@@ -56,7 +82,7 @@ var (
 	tariffIgnored    = regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>|<!--.*?-->`)
 	tariffVersion    = regexp.MustCompile(`^Версия (\S+)$`)
 	tariffInForce    = regexp.MustCompile(`^Вступление в силу: (.+)$`)
-	tariffUnitPeriod = regexp.MustCompile(`^([^/\s]+)\s*/\s*([^/\s]+)$`)
+	tariffUnitPeriod = regexp.MustCompile(`^([^/\s]+(?: [^/\s]+)*)\s*/\s*([^/\s]+)$`)
 	tariffPrice      = regexp.MustCompile(`^\d+(,\d+)?$`)
 )
 
@@ -461,10 +487,10 @@ func parseTariffPage(page string) (tariffSnapshot, error) {
 func checkTariffSnapshot(got, want tariffSnapshot) []string {
 	var errs []string
 	if got.Version != want.Version || got.InForce != want.InForce {
-		errs = append(errs, fmt.Sprintf("%s: version %s in force %s, the snapshot has %s in force %s — a new tariff: update the card of pricing and %s together", want.URL, got.Version, got.InForce, want.Version, want.InForce, pgTariffSnapshot))
+		errs = append(errs, fmt.Sprintf("%s: version %s in force %s, the snapshot has %s in force %s — update the pricing card and snapshot together", want.URL, got.Version, got.InForce, want.Version, want.InForce))
 	}
 	if fmt.Sprint(got.Rates) != fmt.Sprint(want.Rates) {
-		errs = append(errs, fmt.Sprintf("%s: the rates differ from %s\npage:     %v\nsnapshot: %v", want.URL, pgTariffSnapshot, got.Rates, want.Rates))
+		errs = append(errs, fmt.Sprintf("%s: the rates differ\npage:     %v\nsnapshot: %v", want.URL, got.Rates, want.Rates))
 	}
 	return errs
 }
@@ -481,7 +507,13 @@ func TestLive_TariffPageMatchesSnapshot(t *testing.T) {
 	if os.Getenv("EVO_LIVE_TARIFFS") != "1" {
 		t.Skip("network: EVO_LIVE_TARIFFS=1 (job contract)")
 	}
-	want := loadTariffSnapshot(t, pgTariffSnapshot)
+	for _, path := range []string{pgTariffSnapshot, dnsTariffSnapshot} {
+		t.Run(path, func(t *testing.T) { checkLiveTariff(t, loadTariffSnapshot(t, path)) })
+	}
+}
+
+func checkLiveTariff(t *testing.T, want tariffSnapshot) {
+	t.Helper()
 	page, err := fetchTariffPage(want.URL)
 	if err != nil {
 		// One more try: the site drops a request now and then.

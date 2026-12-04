@@ -38,7 +38,7 @@ var answerBudget = map[string]listBudget{
 	"audit_events events":                  {1, 110}, // 87
 	"backup_list backups":                  {2, 330}, // 263
 	"disk_list disks":                      {1, 140}, // 112
-	"dns_zones zones":                      {1, 220}, // 172
+	"dns_zones zones":                      {2, 220}, // 172
 	"doctor checks":                        {7, 120}, // 94
 	"history lines":                        {3, 330}, // 264
 	"history live":                         {1, 360}, // 284

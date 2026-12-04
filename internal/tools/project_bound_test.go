@@ -107,7 +107,8 @@ type ownerFake struct {
 	reqs []string
 	// diskOn is the VM every disk of the fake is attached to; "" — none
 	// (a detach needs a disk that is attached to reach its preview).
-	diskOn string
+	diskOn  string
+	zoneVPC string
 	// goneStatus is the status of a read of resGone by id; 0 — 404.
 	goneStatus    int
 	clusterStatus string
@@ -224,6 +225,9 @@ func (f *ownerFake) serve(w http.ResponseWriter, r *http.Request) {
 	for id := range projectOf {
 		if strings.Contains(r.URL.Path, id) {
 			o := ownerObject(id)
+			if f.zoneVPC != "" && strings.HasPrefix(r.URL.Path, "/v1/privateZones/") {
+				o["state"], o["linkedVpcIds"] = "ok", []string{f.zoneVPC}
+			}
 			if f.clusterStatus != "" && (r.URL.Host == "postgresql.api.cloud.ru" || r.URL.Host == "redis.api.cloud.ru") {
 				o["status"] = f.clusterStatus
 			}

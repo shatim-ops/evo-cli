@@ -341,6 +341,13 @@
     ],
     "untrusted": "{fields:[] whole:true own:[] workload:false deep:false}"
   },
+  "dns_zone_unlink": {
+    "destructive": true,
+    "id_args": [
+      "zone_id why=\"\" target=true ids=false kind={what:\"DNS zone\" byName:false list:\"dns_zones\" check:true project:true card:false}",
+      "vpc_id why=\"a part of the resource the call's other id argument names (checked): the API addresses it inside that resource\" target=false ids=false"
+    ]
+  },
   "dns_zones": {
     "project": true,
     "untrusted": "{fields:[zones] whole:false own:[] workload:false deep:false}"

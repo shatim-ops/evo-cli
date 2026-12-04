@@ -26,7 +26,8 @@ var noPriceInPreview = map[string]string{
 	"cert_issue_le": priceNoNewResource, "cert_renew": priceNoNewResource, "destroy": priceNoNewResource,
 	"disk_attach": priceNoNewResource, "disk_delete": priceNoNewResource, "disk_detach": priceNoNewResource,
 	"dns_record_create": priceNoNewResource, "dns_record_delete": priceNoNewResource, "dns_zone_delete": priceNoNewResource,
-	"fip_attach": priceNoNewResource, "image_delete": priceNoNewResource, "k8s_apply": priceNoNewResource,
+	"dns_zone_unlink": "removes a link between an existing private zone and a VPC",
+	"fip_attach":      priceNoNewResource, "image_delete": priceNoNewResource, "k8s_apply": priceNoNewResource,
 	"k8s_delete": priceNoNewResource, "k8s_nodepool_delete": priceNoNewResource, "backup_delete": priceNoNewResource, "k8s_helm": priceNoNewResource, "k8s_kubectl": priceNoNewResource,
 	"kafka_delete": priceNoNewResource, "lb_delete": priceNoNewResource, "close_ports": priceNoNewResource, "sg_rule_delete": priceNoNewResource,
 	"pg_db_create": priceNoNewResource, "pg_db_delete": priceNoNewResource, "pg_delete": priceNoNewResource,
@@ -186,6 +187,8 @@ func costPart(r string) string {
 	switch r {
 	case "vm", "pg_cluster":
 		return "compute_monthly_rub"
+	case "dns_zone":
+		return "total_monthly_rub" // one hosted zone, billed per day
 	}
 	return r + "_monthly_rub"
 }

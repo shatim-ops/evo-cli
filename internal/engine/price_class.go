@@ -21,8 +21,7 @@ type PriceClass string
 const (
 	// PricePriced: the preview's cost has the resource's price.
 	PricePriced PriceClass = "priced"
-	// PriceZeroAtCreate: nothing at creation; the tariff bills its use
-	// (ResourcePrice.Note says what, tariff_url where).
+	// PriceZeroAtCreate: free to create. Note says whether use is billed.
 	PriceZeroAtCreate PriceClass = "zero_at_create"
 	// PricePaidUnpriced: billable, evo does not know its price.
 	PricePaidUnpriced PriceClass = "paid_unpriced"
@@ -41,7 +40,7 @@ const ResourceDNSRecord = "dns_record"
 type ResourcePrice struct {
 	Resource string     `json:"resource"`
 	Class    PriceClass `json:"class"`
-	// Note is what the tariff bills by use (zero_at_create), or why evo
+	// Note is whether the tariff bills use (zero_at_create), or why evo
 	// has no price of a billable resource (paid_unpriced). Every declared
 	// kind has one; a kind priceClasses does not declare has none.
 	Note string `json:"note,omitempty"`
@@ -52,7 +51,7 @@ type priceDecl struct {
 	// priceable: Price (or the price-calculation API) prices it when the
 	// preview knows its size — priced then, paid_unpriced without it.
 	priceable bool
-	// zero is what the tariff bills by use of a resource that costs
+	// zero says whether the tariff bills use of a resource that costs
 	// nothing at creation, in English and Russian: zero_at_create. Only
 	// where the tariff of Cloud.ru says so.
 	zero, zeroRU string
@@ -97,10 +96,11 @@ var priceClasses = map[string]priceDecl{
 		whyRU: "цены Managed Redis нет до калькулятора"},
 	ResourceSNAT: {why: "evo has no price of a SNAT gateway",
 		whyRU: "у evo нет цены шлюза SNAT"},
-	ResourceDNSZone: {why: "evo has no price of Evolution DNS",
-		whyRU: "у evo нет цены Evolution DNS"},
-	ResourceDNSRecord: {why: "evo has no price of Evolution DNS",
-		whyRU: "у evo нет цены Evolution DNS"},
+	ResourceDNSZone: {priceable: true},
+	ResourceDNSRecord: {why: "the zone tariff gives no price per DNS record",
+		whyRU: "в тарифе зоны нет цены за DNS-запись"},
+	ResourceSubnet: {zero: "subnets are free in Evolution",
+		zeroRU: "подсети в Evolution бесплатны"},
 	ResourceS3Object: {why: "its storage and the upload are billed by the tariff of Object Storage",
 		whyRU: "хранение и загрузка оплачиваются по тарифу Object Storage"},
 	// No line of the tariffs names these: «count it as billable» rather
@@ -108,8 +108,6 @@ var priceClasses = map[string]priceDecl{
 	ResourceImage: {why: "no line of the tariffs names it",
 		whyRU: "в тарифах строки для него нет"},
 	ResourceSecret: {why: "no line of the tariffs names it",
-		whyRU: "в тарифах строки для него нет"},
-	ResourceSubnet: {why: "no line of the tariffs names it",
 		whyRU: "в тарифах строки для него нет"},
 	ResourceVPC: {why: "no line of the tariffs names it",
 		whyRU: "в тарифах строки для него нет"},
@@ -159,6 +157,8 @@ func unpricedNote(p CreatePreview) string {
 		return i18n.T("the flavor size is unknown", "размер flavor неизвестен")
 	case p.Resource == ResourceDisk && p.Disk != nil && p.Disk.Type == "":
 		return i18n.T("the disk type is chosen by the platform", "тип диска выберет платформа")
+	case p.Resource == ResourceDNSZone:
+		return i18n.T("the daily zone rate is unavailable", "нет дневной ставки за зону")
 	}
 	return i18n.T("its size is unknown", "его размер неизвестен")
 }
