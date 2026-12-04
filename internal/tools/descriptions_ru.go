@@ -663,7 +663,8 @@ var toolsRU = map[string]toolRU{
 		Long: "Helm в кластере: действие <action> — install, upgrade, uninstall, list или status. Каждый вызов запускает " +
 			"helm заново: повторный install или upgrade обновляет тот же релиз (helm upgrade --install --wait), а не " +
 			"создаёт второй, и без --version может перевести его на более новый чарт. Изменяющие действия — с подтверждением. Узлам нужен выход в " +
-			"интернет, чтобы скачать образы чарта ('evo snat create'); размер группы узлов подбирайте под чарт.",
+			"интернет, чтобы скачать образы чарта ('evo snat create'); размер группы узлов подбирайте под чарт. " +
+			"В выводе скрываются значения set и values под ключами учётных данных и пароли в URL; секреты под другими ключами не скрываются.",
 		Args: map[string]string{
 			"action":     "install, upgrade, uninstall, list или status",
 			"chart":      "Чарт, например bitnami/nginx (для install и upgrade)",

@@ -18,6 +18,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/kubetools"
 	"github.com/shatim-ops/evo-cli/internal/mk8s"
+	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
 
 // kubeconfigForCluster fetches a cluster's kubeconfig with an embedded bearer
@@ -172,6 +173,7 @@ func (s *Registry) planK8sKubectl(_ context.Context, args map[string]any) (*Plan
 			"kubectl %q меняет кластер. (Команды чтения выполняются без подтверждения.)", verb)
 	}
 	preview := map[string]any{"message": msg}
+	masked := secretsent.KubectlValues(fields)
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		kc, err := s.kubeconfigForCluster(ctx, clusterID)
 		if err != nil {
@@ -179,11 +181,12 @@ func (s *Registry) planK8sKubectl(_ context.Context, args map[string]any) (*Plan
 		}
 		timeout, capped := callBound(ctx, 90*time.Second)
 		out, err := kubetools.Kubectl(ctx, kc, "", timeout, fields...)
+		out = secretsent.MaskText(out, masked)
 		if capped && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 			return toJSON(kubectlAtLimit(out, verb, args)), false
 		}
 		if err != nil {
-			return errAnswer(err, map[string]any{"output": out}), true
+			return errAnswer(maskKubeErr(err, masked), map[string]any{"output": out}), true
 		}
 		return toJSON(map[string]any{"status": "ok", "output": out}), false
 	}}, nil
@@ -199,12 +202,25 @@ func kubectlAtLimit(out, verb string, args map[string]any) map[string]any {
 		"status": "stopped_at_limit",
 		"output": out,
 	}
+	cmdEN, cmdRU := "command", "команда"
+	if kubetools.Verbs[verb] {
+		cmdEN, cmdRU = verb, verb
+	}
 	if kubectlReadOnly(strings.Fields(stringArg(args, "args"))) {
 		answer["next"] = i18n.Tf("kubectl %s was stopped at the time limit of an MCP call; it reads and changes nothing. Call k8s_kubectl again: a command that waits (rollout status, wait, logs -f) goes on from the cluster's state; give it --timeout under 40s to answer within one call.",
-			"kubectl %s остановлен по пределу времени вызова MCP; команда только читает и ничего не меняет. Вызовите k8s_kubectl снова: ожидающая команда (rollout status, wait, logs -f) продолжит от состояния кластера; дайте ей --timeout меньше 40 с, чтобы она ответила за один вызов.", verb)
+			"kubectl %s остановлен по пределу времени вызова MCP; команда только читает и ничего не меняет. Вызовите k8s_kubectl снова: ожидающая команда (rollout status, wait, logs -f) продолжит от состояния кластера; дайте ей --timeout меньше 40 с, чтобы она ответила за один вызов.", cmdEN)
+		if i18n.Lang() == i18n.RU {
+			answer["next"] = i18n.Tf("kubectl %s was stopped at the time limit of an MCP call; it reads and changes nothing. Call k8s_kubectl again: a command that waits (rollout status, wait, logs -f) goes on from the cluster's state; give it --timeout under 40s to answer within one call.",
+				"kubectl %s остановлен по пределу времени вызова MCP; команда только читает и ничего не меняет. Вызовите k8s_kubectl снова: ожидающая команда (rollout status, wait, logs -f) продолжит от состояния кластера; дайте ей --timeout меньше 40 с, чтобы она ответила за один вызов.", cmdRU)
+		}
 		// A read needs no consent: the step carries none («Риск»,
 		// conclusion 126).
 		nextSameCall(answer, "k8s_kubectl", args)
+		return answer
+	}
+	if !kubetools.Verbs[verb] {
+		answer["next"] = i18n.T("This kubectl command was stopped at the time limit of an MCP call. What it sent the cluster before that goes on there; check the result with a read (k8s_kubectl \"get …\") before you repeat the change.",
+			"Команда kubectl остановлена по пределу времени вызова MCP. То, что она успела отправить в кластер, там продолжается; проверьте результат чтением (k8s_kubectl \"get …\"), прежде чем повторять изменение.")
 		return answer
 	}
 	answer["next"] = i18n.Tf("kubectl %s was stopped at the time limit of an MCP call. What it sent the cluster before that goes on there; check the result with a read (k8s_kubectl \"get …\") before you repeat the change.",
@@ -308,6 +324,8 @@ func (s *Registry) planK8sHelm(_ context.Context, args map[string]any) (*Plan, e
 		"message": i18n.Tf("helm %s changes the cluster (billable workloads).",
 			"helm %s меняет кластер (платные нагрузки).", action),
 	}
+	sets := helmSetArgs(args["set"])
+	masked := secretsent.HelmValues(stringArg(args, "values"), sets, stringArg(args, "repo_url"))
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		kc, err := s.kubeconfigForCluster(ctx, clusterID)
 		if err != nil {
@@ -332,11 +350,12 @@ func (s *Registry) planK8sHelm(_ context.Context, args map[string]any) (*Plan, e
 			} {
 				timeout, capped := callBound(ctx, st.own)
 				out, e := kubetools.Helm(ctx, kc, timeout, st.args...)
+				out = secretsent.MaskText(out, masked)
 				if capped && errors.Is(e, context.DeadlineExceeded) && ctx.Err() == nil {
 					return toJSON(helmAtLimit(out, st.name, args)), false
 				}
 				if e != nil {
-					return errAnswer(e, map[string]any{"stage": st.name, "output": out}), true
+					return errAnswer(maskKubeErr(e, masked), map[string]any{"stage": st.name, "output": out}), true
 				}
 			}
 		}
@@ -369,12 +388,8 @@ func (s *Registry) planK8sHelm(_ context.Context, args map[string]any) (*Plan, e
 				hargs = append(hargs, "-f", vf.Name())
 			}
 			// --set overrides (comma-safe: passed as repeated --set).
-			if sets, ok := args["set"].([]any); ok {
-				for _, kv := range sets {
-					if s, _ := kv.(string); s != "" {
-						hargs = append(hargs, "--set", s)
-					}
-				}
+			for _, s := range sets {
+				hargs = append(hargs, "--set", s)
 			}
 			// The CLI waits for the pods as before (H14). An MCP call does not
 			// (D69): helm answers once the cluster took the manifests, the
@@ -406,11 +421,12 @@ func (s *Registry) planK8sHelm(_ context.Context, args map[string]any) (*Plan, e
 		}
 		timeout, capped := callBound(ctx, own)
 		out, err := kubetools.Helm(ctx, kc, timeout, hargs...)
+		out = secretsent.MaskText(out, masked)
 		if capped && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 			return toJSON(helmAtLimit(out, action, args)), false
 		}
 		if err != nil {
-			return errAnswer(err, map[string]any{"output": out}), true
+			return errAnswer(maskKubeErr(err, masked), map[string]any{"output": out}), true
 		}
 		if capped && (action == "install" || action == "upgrade") {
 			answer := map[string]any{"status": "deploying", "action": action, "output": out,
@@ -421,6 +437,35 @@ func (s *Registry) planK8sHelm(_ context.Context, args map[string]any) (*Plan, e
 		}
 		return toJSON(map[string]any{"status": "ok", "action": action, "output": out}), false
 	}}, nil
+}
+
+func helmSetArgs(raw any) []string {
+	var out []string
+	switch t := raw.(type) {
+	case []any:
+		for _, kv := range t {
+			if s, _ := kv.(string); s != "" {
+				out = append(out, s)
+			}
+		}
+	case []string:
+		for _, s := range t {
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func maskKubeErr(err error, masked []string) error {
+	if err == nil || len(masked) == 0 {
+		return err
+	}
+	if m := secretsent.MaskText(err.Error(), masked); m != err.Error() {
+		return errors.New(m)
+	}
+	return err
 }
 
 // helmWaitTimeout bounds helm install and upgrade in the CLI: --wait

@@ -5,8 +5,10 @@
 package kubetools
 
 import (
-	"fmt"
+	"errors"
 	"strings"
+
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // valueShorthands are the one-letter kubectl flags that always take a
@@ -81,7 +83,7 @@ var connectionFlags = map[string]bool{
 // after "--" are the command run in a pod (exec, debug, run), not kubectl
 // flags.
 func CheckConnectionFlags(fields []string) error {
-	for _, f := range fields {
+	for i, f := range fields {
 		if f == "--" {
 			return nil
 		}
@@ -89,11 +91,18 @@ func CheckConnectionFlags(fields []string) error {
 			continue
 		}
 		for _, fl := range ParseFlags(f) {
+			label := fl.Label()
 			if fl.Name == "kuberc" {
-				return fmt.Errorf("kubectl flag %s is not allowed: evo runs kubectl with KUBERC=off, so that a preferences file (aliases, flag defaults) cannot change its commands", fl.Label())
+				return errors.New(i18n.Tf(
+					"kubectl flag %s (word %d) is not allowed: evo runs kubectl with KUBERC=off, so that a preferences file (aliases, flag defaults) cannot change its commands; omit %s",
+					"флаг kubectl %s (аргумент %d) запрещён: evo запускает kubectl с KUBERC=off, чтобы файл настроек (алиасы, значения флагов по умолчанию) не менял команды; уберите %s",
+					label, i+1, label))
 			}
 			if connectionFlags[fl.Name] {
-				return fmt.Errorf("kubectl flag %s is not allowed: it replaces the cluster or credentials of the kubeconfig evo writes (the cluster's token would go elsewhere); the cluster is chosen by cluster_id", fl.Label())
+				return errors.New(i18n.Tf(
+					"kubectl flag %s (word %d) is not allowed: it replaces the cluster or credentials of the kubeconfig evo writes (the cluster's token would go elsewhere); omit %s — the cluster is chosen by cluster_id",
+					"флаг kubectl %s (аргумент %d) запрещён: он подменяет кластер или учётные данные kubeconfig, который создаёт evo (токен кластера ушёл бы на другой адрес); уберите %s — кластер задаётся аргументом кластера",
+					label, i+1, label))
 			}
 		}
 	}

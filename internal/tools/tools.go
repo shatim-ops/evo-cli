@@ -557,13 +557,13 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "k8s_helm",
-			Description: "Helm on a cluster: install/upgrade/uninstall require confirmed=true after the user approves. Every call runs helm again; repeated install/upgrade updates the same release; over MCP: status deploying, then action=status. Nodes need egress (snat_create) to pull images; size the node pool for the chart.",
+			Description: "Helm on a cluster: install/upgrade/uninstall need confirmed=true. Every call runs helm again; repeated install/upgrade updates the same release; MCP: status deploying, then action=status. Needs egress (snat_create) and sized nodes. Output masks set/values credential keys and URL passwords, not other keys.",
 			InputSchema: objSchema(map[string]any{
 				"cluster_id": strProp("Cluster UUID."),
 				"action":     strProp("install | upgrade | uninstall | list | status."),
-				"release":    strProp("Release name (all but list)."),
+				"release":    strProp("Release name (except list)."),
 				"chart":      strProp("Chart ref, e.g. 'bitnami/nginx' (install/upgrade)."),
-				"repo_url":   strProp("Chart repo URL to add under the chart's prefix."),
+				"repo_url":   strProp("Repo URL added under the chart prefix."),
 				"namespace":  strProp("Namespace (created on install/upgrade)."),
 				"version":    strProp("Chart version (default latest: a repeat may change it)."),
 				"values":     strProp("Inline values.yaml."),

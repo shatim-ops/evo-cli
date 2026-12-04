@@ -63,6 +63,12 @@ var kubectlHTTPDeniedFlags = map[string]bool{
 // to stderr, which reaches the caller with the output.
 var kubectlHTTPVerbosityFlags = map[string]bool{"v": true, "vmodule": true}
 
+// outputArg is an -o / --output value and the 1-based word it came from.
+type outputArg struct {
+	val  string
+	word int
+}
+
 // kubectlCheck validates k8s_kubectl arguments for the HTTP transport, and
 // on a --read-only server for either transport (H3); w words the refusals.
 // allowSecrets also permits commands that print credentials.
@@ -75,7 +81,9 @@ func kubectlCheck(fields []string, allowSecrets bool, w wording) error {
 		return fmt.Errorf("k8s_kubectl %s: put the kubectl command first, flags after it (word 1 is a flag)", w.where)
 	}
 	verb := ""
-	var resources, outputs []string
+	verbWord := 0
+	var resources []string
+	var outputs []outputArg
 	template, list := false, false
 	for i := 0; i < len(fields); i++ {
 		f := fields[i]
@@ -85,9 +93,10 @@ func kubectlCheck(fields []string, allowSecrets bool, w wording) error {
 			}
 			// After "--" every word is positional: "get -o yaml -- secret x"
 			// names the resources there.
-			for _, p := range fields[i+1:] {
+			for j, p := range fields[i+1:] {
 				if verb == "" {
 					verb = p
+					verbWord = i + j + 2
 				} else {
 					resources = append(resources, p)
 				}
@@ -97,6 +106,7 @@ func kubectlCheck(fields []string, allowSecrets bool, w wording) error {
 		if !strings.HasPrefix(f, "-") || f == "-" {
 			if verb == "" {
 				verb = f
+				verbWord = i + 1
 			} else {
 				resources = append(resources, f)
 			}
@@ -111,41 +121,42 @@ func kubectlCheck(fields []string, allowSecrets bool, w wording) error {
 				// A name of the closed list is named; one refused by its
 				// shape ("…file", "…-dir") is any text typed, so the flag
 				// is named by its place (Астра, #2369).
-				flag := fl.Label()
 				if !kubectlHTTPDeniedFlags[name] {
-					flag = fmt.Sprintf("in word %d", i+1)
+					return fmt.Errorf("k8s_kubectl %s: flag in word %d is not allowed: it reaches the MCP server's own files or credentials (use k8s_apply for manifests)", w.where, i+1)
 				}
-				return fmt.Errorf("k8s_kubectl %s: flag %s is not allowed: it reaches the MCP server's own files or credentials (use k8s_apply for manifests)", w.where, flag)
+				return fmt.Errorf("k8s_kubectl %s: flag %s is not allowed (word %d): it reaches the MCP server's own files or credentials (use k8s_apply for manifests)", w.where, fl.Label(), i+1)
 			}
 			if name == "edit" {
 				// create --edit opens the object in an editor on the host
 				// before creating it (REL-5).
-				return fmt.Errorf("k8s_kubectl %s: flag %s is not allowed: it runs an editor on the MCP server's host", w.where, fl.Label())
+				return fmt.Errorf("k8s_kubectl %s: flag %s is not allowed (word %d): it runs an editor on the MCP server's host; omit %s", w.where, fl.Label(), i+1, fl.Label())
 			}
 			if kubectlHTTPVerbosityFlags[name] {
-				return fmt.Errorf("k8s_kubectl %s: flag %s is not allowed: at higher verbosity kubectl logs API responses, Secret data included, into the output", w.where, fl.Label())
+				return fmt.Errorf("k8s_kubectl %s: flag %s is not allowed (word %d): at higher verbosity kubectl logs API responses, Secret data included, into the output; omit %s", w.where, fl.Label(), i+1, fl.Label())
 			}
 			switch name {
 			case "o", "output":
+				word := i + 1
 				if !fl.HasVal && i+1 < len(fields) {
 					i++
+					word = i + 1
 					val = fields[i]
 				}
-				if strings.Contains(val, "file") {
-					return fmt.Errorf("k8s_kubectl %s: output %q reads a file on the MCP server", w.where, val)
+				if strings.Contains(strings.ToLower(val), "file") {
+					return fmt.Errorf("k8s_kubectl %s: output format in word %d reads a file on the MCP server; use -o json, -o yaml, -o wide or -o name", w.where, word)
 				}
-				outputs = append(outputs, val)
+				outputs = append(outputs, outputArg{val: val, word: word})
 			case "template", "go-template":
 				template = true // without -o it means -o go-template
 			case "list":
 				list = true
 			case "raw":
 				if !allowSecrets {
-					return fmt.Errorf("k8s_kubectl %s: --raw is disabled (it can read Secret objects); %s to enable it", w.where, w.restart)
+					return fmt.Errorf("k8s_kubectl %s: --raw is disabled (word %d, it can read Secret objects); %s to enable it", w.where, i+1, w.restart)
 				}
 			case "resolve":
 				if !allowSecrets {
-					return fmt.Errorf("k8s_kubectl %s: --resolve is disabled (set env --list --resolve prints values from Secrets); %s to enable it", w.where, w.restart)
+					return fmt.Errorf("k8s_kubectl %s: --resolve is disabled (word %d, set env --list --resolve prints values from Secrets); %s to enable it", w.where, i+1, w.restart)
 				}
 			}
 		}
@@ -154,7 +165,10 @@ func kubectlCheck(fields []string, allowSecrets bool, w wording) error {
 		return nil // the handler itself asks for args
 	}
 	if !kubectlHTTPVerbs[verb] {
-		return fmt.Errorf("k8s_kubectl %s: %q is not a built-in kubectl command allowed in this mode (plugins, cp, port-forward, proxy, edit and kustomize run on the MCP server's host); put the command first, flags after it", w.where, verb)
+		if kubetools.Verbs[verb] {
+			return fmt.Errorf("k8s_kubectl %s: %q (word %d) is not a built-in kubectl command allowed in this mode (plugins, cp, port-forward, proxy, edit and kustomize run on the MCP server's host); put an allowed command first, flags after it", w.where, verb, verbWord)
+		}
+		return fmt.Errorf("k8s_kubectl %s: word %d is not a built-in kubectl command allowed in this mode (plugins, cp, port-forward, proxy, edit and kustomize run on the MCP server's host); put the command first, flags after it", w.where, verbWord)
 	}
 	// "apply edit-last-applied" opens an editor on the host, as edit does
 	// (release audit, REL-5). Any position: a flag value before it lands
@@ -179,8 +193,11 @@ func kubectlCheck(fields []string, allowSecrets bool, w wording) error {
 	// does not (see below).
 	hint := "it prints the secret data; " + w.restart + " to enable it"
 	for _, o := range outputs {
-		if o != "" && o != "name" && o != "wide" {
-			return fmt.Errorf("k8s_kubectl %s secret with -o %s is disabled %s: %s", verb, o, w.where, hint)
+		if o.val != "" && o.val != "name" && o.val != "wide" {
+			if o.val == "yaml" || o.val == "json" {
+				return fmt.Errorf("k8s_kubectl %s secret with -o %s is disabled %s: %s", verb, o.val, w.where, hint)
+			}
+			return fmt.Errorf("k8s_kubectl %s secret with output format in word %d is disabled %s: use -o name or -o wide, or %s", verb, o.word, w.where, hint)
 		}
 	}
 	switch {

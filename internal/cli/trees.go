@@ -592,15 +592,16 @@ var evoFlagsKubectlLacks = map[string]bool{"--json": true, "--yes": true, "-y": 
 // evoFlagInRest refuses an evo flag placed in the pass-through tail, up to a
 // "--" (what follows it is a command inside the container).
 func evoFlagInRest(cmd *cobra.Command, rest []string, firstArg string) error {
-	for _, a := range rest {
+	for i, a := range rest {
 		if a == "--" {
 			return nil
 		}
 		if evoFlagsKubectlLacks[a] || strings.HasPrefix(a, "--json=") || strings.HasPrefix(a, "--yes=") {
+			flag := strings.SplitN(a, "=", 2)[0]
 			return clerrors.New(clerrors.CodeUsage,
-				i18n.Tf("%s: %s after the arguments would go to the tool", "%s: %s после аргументов достался бы инструменту", cmd.CommandPath(), a),
+				i18n.Tf("%s: %s (word %d) after the arguments would go to the tool", "%s: %s (аргумент %d) после аргументов достался бы инструменту", cmd.CommandPath(), flag, i+1),
 				i18n.Tf("Put evo flags first: '%s %s <%s> …'.", "Флаги evo ставьте первыми: '%s %s <%s> …'.",
-					cmd.CommandPath(), strings.SplitN(a, "=", 2)[0], firstArg))
+					cmd.CommandPath(), flag, firstArg))
 		}
 	}
 	return nil
