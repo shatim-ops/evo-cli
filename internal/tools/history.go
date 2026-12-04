@@ -16,6 +16,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // historyOutcome is what the answer of a call of tool name with args says
@@ -343,9 +344,22 @@ func (r *Registry) journalProvenance(del, project, id string) *engine.Provenance
 	if !ok || project == "" || id == "" {
 		return unknown
 	}
-	j, err := history.ReadAll(history.DirOf(intent.Dir(root)), r.historyCheck)
+	var selectProject func(string) bool
+	if r.projectBound {
+		project = projectscope.Canonical(project)
+		if !r.admitRecordProject(project) {
+			return unknown
+		}
+		selectProject = func(p string) bool { return projectscope.Canonical(p) == project }
+	}
+	j, err := history.ReadSelected(history.DirOf(intent.Dir(root)), r.historyCheck, selectProject)
 	if err != nil || j.Skipped > 0 {
 		return unknown
+	}
+	if r.projectBound {
+		for i := range j.Lines {
+			j.Lines[i].ProjectID = project
+		}
 	}
 	for _, l := range history.Live(j.Lines) {
 		if l.Outcome != history.Created || l.Kind != resourceKind(del) || l.ProjectID != project || l.ResourceID != id || l.Parent != "" || l.StateDir == "" || filepath.Clean(l.StateDir) != filepath.Clean(root) {

@@ -6,11 +6,14 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
@@ -20,6 +23,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -56,9 +60,12 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	// handler may yet reach the cloud, and no repeat settles a record
 	// whose key is not known (the interim delta audit of 1.9, FB19I-32;
 	// «Риск», conclusion 177, У9).
-	eng, noEngine := r.engineOfCall(args)
+	eng, noEngine := r.engineOfProjectCall(ctx, args)
 	if eng != nil {
 		in.Zone, in.Key = eng.Config.Region, eng.Maker()
+		if r.projectBound {
+			in.KeyFingerprint = makerFingerprint(eng)
+		}
 	}
 	// The surface as the journal (D46) has it: a call of the CLI carries
 	// its Caller, a call over MCP none.
@@ -75,7 +82,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	if in.Name, in.Target, err = r.resourceOf(ctx, name, args); err != nil {
 		return nil, err
 	}
-	in.ProjectID = projectOfCall(eng, in, args)
+	in.ProjectID = firstNonEmptyStr(callProject(ctx), projectOfCall(eng, in, args))
 	if z, _ := args["zone"].(string); z != "" {
 		in.Zone = z
 	}
@@ -88,7 +95,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		if noEngine != nil {
 			return nil, noEngine
 		}
-		return nil, err
+		return nil, r.intentWriteError(err)
 	}
 	if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok {
 		own.ids = append(own.ids, rec.ID)
@@ -102,7 +109,9 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		// The journal of changes is kept in its bounds after the line is
 		// written and the record ended: not on the way of the change, once
 		// a day, with a limit of time (history.Prune).
-		defer r.pruneJournal(dir)
+		if !r.projectBound {
+			defer r.pruneJournal(dir)
+		}
 		// The parties the mark of its first write named (markSent): the
 		// record keeps them, and its settling compares them. A call that
 		// wrote nothing — the resource as it asks already (already_attached,
@@ -154,22 +163,44 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			// Named as a call of the step would be (the same rule of the
 			// project of a call addressed by id).
 			rec.Name, rec.Target = intentResource(name, next)
-			if _, _, byID := intentTarget(rec); byID && stringArg(next, "project_id") == "" {
+			if _, _, byID := intentTarget(rec); byID && callProject(ctx) == "" && stringArg(next, "project_id") == "" {
 				rec.ProjectID = ""
 			}
 			intent.Hold(rec, out)
 			rec.Held = true
-			intent.Settle(dir, rec, settledOf(out))
+			intent.SettleFor(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
 			return
 		}
 		// A create the platform took whose operation goes on: the same
 		// call again reads it (rememberMade, repeatOfMade); a delete that
 		// answers its resource gone ends it (forgetMadeOf).
 		r.rememberMade(rec, answer)
-		forgetMadeOf(root, name, args, answer)
+		forgetMadeOf(root, name, args, answer, r.sameRecordProject(rec.ProjectID))
 		intent.Close(rec, out)
-		intent.Settle(dir, rec, settledOf(out))
+		intent.SettleFor(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
 	}, nil
+}
+
+// intentWriteError retains the local cause for callers while presenting an
+// operator action that can be shared with a project-bound client.
+func (r *Registry) intentWriteError(err error) error {
+	if r.projectBound {
+		return clierrors.Wrap(clierrors.CodeConfigInvalid,
+			i18n.T("Could not record this change. Nothing was sent to the cloud.", "Не удалось записать намерение. В облако ничего не отправлено."),
+			i18n.T("Ask the server operator to check write access to the state directory, then retry.", "Попросите оператора сервера проверить права записи в каталог состояния и повторите вызов."), err)
+	}
+	return err
+}
+
+// sameRecordProject narrows local mutation to the admitted project of the call.
+// A nil predicate retains the storage rules used by unrestricted callers.
+func (r *Registry) sameRecordProject(project string) func(string) bool {
+	if !r.projectBound {
+		return nil
+	}
+	project = projectscope.Canonical(project)
+	admitted := r.admitRecordProject(project)
+	return func(p string) bool { return admitted && project == projectscope.Canonical(p) }
 }
 
 // engineOfCall is the engine a call with args goes with: that of its own
@@ -184,6 +215,47 @@ func (r *Registry) engineOfCall(args map[string]any) (*engine.Engine, error) {
 		return nil, err
 	}
 	return eng, nil
+}
+
+func (r *Registry) engineOfProjectCall(ctx context.Context, args map[string]any) (*engine.Engine, error) {
+	if r.newEngine == nil {
+		return nil, clierrors.ProjectRequired()
+	}
+	if id := callProject(ctx); id != "" {
+		return r.newEngine(map[string]any{"ProjectID": id})
+	}
+	return r.engineOfCall(args)
+}
+
+func makerFingerprint(eng *engine.Engine) string {
+	if eng == nil || eng.Config.KeyID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(eng.Config.KeyID))
+	return hex.EncodeToString(sum[:])
+}
+
+func (r *Registry) matchesRecord(ctx context.Context, in intent.Intent, eng *engine.Engine) bool {
+	var cur *state.Maker
+	if eng != nil {
+		cur = eng.Maker()
+	}
+	if !r.projectBound {
+		return !in.Key.Other(cur)
+	}
+	if target, ok := targetOfCall(ctx, in.Tool); ok && !target.matches(in.Target) {
+		return false
+	}
+	project := callProject(ctx)
+	if project == "" && eng != nil {
+		// A layer used directly can establish a named create's project
+		// through its engine. A by-ID target always needs its own proof.
+		if len(targetArgs(in.Tool)) != 0 || !r.admitRecordProject(eng.Config.ProjectID) {
+			return false
+		}
+		project = projectscope.Canonical(eng.Config.ProjectID)
+	}
+	return project != "" && project == projectscope.Canonical(in.ProjectID) && in.SameMaker(cur, makerFingerprint(eng))
 }
 
 // projectOfCall is the project the record of a call names: the one its
@@ -411,6 +483,14 @@ func (r *Registry) resourceOf(ctx context.Context, name string, args map[string]
 		return rule.target(ctx, r, args)
 	}
 	resource, target = intentResource(name, args)
+	if proven, ok := targetOfCall(ctx, name); ok {
+		// VM actions accept a name as the alternative to vm_id. Their
+		// continuation uses the resolved VM ID and has no output name.
+		if proven.argument == "vm_id" && target == "" {
+			resource = ""
+		}
+		_, target = intentResource(name, map[string]any{proven.argument: proven.id})
+	}
 	return resource, target, nil
 }
 
@@ -449,7 +529,7 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 	// Records of the tool first: with none, no engine is built for the
 	// key and the project of the call — a preview stays one engine.
 	var ofTool []intent.Intent
-	for _, in := range pendingIn(ctx, root) {
+	for _, in := range r.pendingIn(ctx, root) {
 		// A held record is an operation evo goes on with, not a cut call
 		// — unless a send of it was cut (CutSend: cutSendOf, or a cut
 		// call whose change was seen going on, HoldCut).
@@ -467,14 +547,17 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 	if len(ofTool) == 0 {
 		return nil
 	}
-	eng, _ := r.engineOfCall(args)
+	eng, _ := r.engineOfProjectCall(ctx, args)
 	project := projectOfCall(eng, intent.Intent{Tool: name, Name: resource, Target: target}, args)
 	var cut []intent.Intent
 	for _, in := range ofTool {
-		if in.ProjectID != project {
+		if (r.projectBound && !r.matchesRecord(ctx, in, eng)) || (!r.projectBound && in.ProjectID != project) {
 			continue
 		}
 		if in.Name != resource || in.Target != target {
+			if r.projectBound {
+				continue
+			}
 			// A record written before the target was resolved names the
 			// resource as its call spelled it: it is resolved the same
 			// way. One that cannot be resolved now is not this call's.
@@ -729,7 +812,7 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 		return
 	}
 	var held []intent.Intent
-	for _, in := range pendingIn(ctx, root) {
+	for _, in := range r.pendingIn(ctx, root) {
 		if !in.Held || in.Tool != name {
 			continue
 		}
@@ -750,10 +833,10 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 	if _, goesOn := sameToolNext(name, answer); goesOn {
 		return
 	}
-	cur := r.maker()
+	eng, _ := r.engineOfProjectCall(ctx, args)
 	out := historyOutcome(name, args, answer)
 	for _, in := range held {
-		if !in.Key.Other(cur) {
+		if r.matchesRecord(ctx, in, eng) {
 			intent.Close(in, out)
 			forgetPending(ctx)
 		}
@@ -769,8 +852,12 @@ func (r *Registry) goesOn(ctx context.Context, name string, args map[string]any)
 	if err != nil || !rooted || (resource == "" && target == "") {
 		return intent.Intent{}, false
 	}
-	for _, in := range pendingIn(ctx, root) {
-		if in.Held && in.Tool == name && in.Name == resource && in.Target == target && !in.Key.Other(r.maker()) {
+	for _, in := range r.pendingIn(ctx, root) {
+		if in.Held && in.Tool == name && in.Name == resource && in.Target == target {
+			eng, _ := r.engineOfProjectCall(ctx, args)
+			if !r.matchesRecord(ctx, in, eng) {
+				continue
+			}
 			return in, true
 		}
 	}
@@ -798,14 +885,13 @@ func cutSendOf(ctx context.Context, held intent.Intent, answer string) {
 // record; ok false when there is none: the operation is somebody else's, or
 // another key's, or evo stopped waiting for it. The limit of the repeats
 // of the operation counts from there, not from each repeat.
-func (r *Registry) heldSince(eng *engine.Engine, tool, target string) (since time.Time, ok bool) {
+func (r *Registry) heldSince(ctx context.Context, eng *engine.Engine, tool, target string) (since time.Time, ok bool) {
 	root, ok := r.stateDir()
 	if eng == nil || !ok {
 		return time.Time{}, false
 	}
-	cur := eng.Maker()
-	for _, in := range intent.Pending(intent.Dir(root)) {
-		if in.Held && in.Tool == tool && in.Target == target && !in.Key.Other(cur) {
+	for _, in := range r.pendingIn(ctx, root) {
+		if in.Held && in.Tool == tool && in.Target == target && r.matchesRecord(ctx, in, eng) {
 			return in.StartedAt, true
 		}
 	}
@@ -858,11 +944,15 @@ func (r *Registry) namedKept(ctx context.Context, name string, args map[string]a
 	if !ok || (resource == "" && target == "") {
 		return answer
 	}
-	// The records of this directory, as withPending reads them; the key
+	// The records of this directory, as the first notice reads them; the key
 	// of the call is asked for only when one of them is of this call — a
 	// call with nothing left builds no engine.
+	own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
 	var same []intent.Intent
-	for _, in := range pendingIn(ctx, root) {
+	for _, in := range r.pendingIn(ctx, root) {
+		if r.projectBound && (in.OpenedHere() || (own != nil && slices.Contains(own.ids, in.ID))) {
+			continue
+		}
 		if in.Tool == name && in.Name == resource && in.Target == target && in.Key != nil {
 			same = append(same, in)
 		}
@@ -870,11 +960,20 @@ func (r *Registry) namedKept(ctx context.Context, name string, args map[string]a
 	if len(same) == 0 {
 		return answer
 	}
-	cur := r.maker()
+	eng, _ := r.engineOfProjectCall(ctx, args)
+	if eng == nil {
+		return answer
+	}
 	var notes []string
 	for _, in := range same {
-		if in.Key.Other(cur) {
-			notes = append(notes, r.pendingNote(in, cur))
+		if (r.projectBound && in.DifferentMaker(eng.Maker(), makerFingerprint(eng))) || (!r.projectBound && in.Key.Other(eng.Maker())) {
+			notes = append(notes, r.pendingNote(in, eng))
+			if r.projectBound && own != nil {
+				if own.kept == nil {
+					own.kept = make(map[pendingRecordID]bool)
+				}
+				own.kept[pendingRecordID{in.Dir, in.ID}] = true
+			}
 		}
 	}
 	if named, ok := withNotes(answer, notes); ok {
@@ -1011,12 +1110,24 @@ func (r *Registry) PendingNotes(root string) []string {
 // pendingNotes are PendingNotes without the records of the ids own, and
 // whether any was left out.
 func (r *Registry) pendingNotes(root string, own []string, call callResource) (notes []string, leftOut bool) {
+	notes, leftOut, _ = r.selectPending(root, own, call, nil, nil)
+	return notes, leftOut
+}
+
+type pendingRecordID struct{ dir, id string }
+
+func (r *Registry) selectPending(root string, own []string, call callResource, shown, kept map[pendingRecordID]bool) (notes []string, leftOut bool, delivered []pendingRecordID) {
 	var named []intent.Intent
-	for _, in := range pendingIntents(root) {
-		if slices.Contains(own, in.ID) {
+	for _, in := range r.pendingIntents(root) {
+		if (r.projectBound && in.OpenedHere()) || slices.Contains(own, in.ID) {
 			leftOut = true
 			continue
 		}
+		k := pendingRecordID{in.Dir, in.ID}
+		if shown[k] && !kept[k] {
+			continue
+		}
+		delivered = append(delivered, k)
 		named = append(named, in)
 	}
 	// The newest are named in full, oldest of them first; the rest in one
@@ -1026,24 +1137,35 @@ func (r *Registry) pendingNotes(root string, own []string, call callResource) (n
 	// places of the newest: for a tool that asks no question after a cut
 	// call the note is the only word of it (У3-1).
 	slices.SortStableFunc(named, func(a, b intent.Intent) int { return a.StartedAt.Compare(b.StartedAt) })
+	matches := func(in intent.Intent) bool { return kept[pendingRecordID{in.Dir, in.ID}] || call.names(in) }
 	others := 0
 	for _, in := range named {
-		if !call.names(in) {
+		if !matches(in) {
 			others++
 		}
 	}
 	if len(named) == 0 {
-		return nil, leftOut // nothing to name: no engine is built for the key
+		return nil, leftOut, nil // nothing to name: no engine is built for the key
 	}
 	fold := max(others-foldPendingAfter, 0)
 	folded := 0
-	cur := r.maker()
+	engines := map[string]*engine.Engine{}
+
 	for _, in := range named {
-		if folded < fold && !call.names(in) {
+		if folded < fold && !matches(in) {
 			folded++
 			continue
 		}
-		notes = append(notes, r.pendingNote(in, cur))
+		project := ""
+		if r.projectBound {
+			project = projectscope.Canonical(in.ProjectID)
+		}
+		eng, found := engines[project]
+		if !found {
+			eng = r.noticeEngine(project)
+			engines[project] = eng
+		}
+		notes = append(notes, r.pendingNote(in, eng))
 	}
 	if folded > 0 {
 		// One text on both surfaces; over HTTP the server has no doctor
@@ -1051,7 +1173,7 @@ func (r *Registry) pendingNotes(root string, own []string, call callResource) (n
 		notes = append(notes, i18n.Tf("and %d more, started before these: evo doctor (over MCP on stdio — the doctor tool) shows every one",
 			"и ещё %d, начатых раньше этих: evo doctor (по MCP по stdio — инструмент doctor) показывает все", folded))
 	}
-	return notes, leftOut
+	return notes, leftOut, delivered
 }
 
 // callResource is the resource a call names (intentResource), whose
@@ -1076,10 +1198,10 @@ const foldPendingAfter = 5
 
 // pendingIntents are the intents a run in root reads: the folder's and the
 // configuration directory's (evo login's key, № 37), oldest first in each.
-func pendingIntents(root string) []intent.Intent {
+func (r *Registry) pendingIntents(root string) []intent.Intent {
 	var out []intent.Intent
 	for _, dir := range intent.Dirs(root) {
-		out = append(out, intent.Pending(dir)...)
+		out = append(out, intent.PendingFor(dir, r.admitRecordProject)...)
 	}
 	return out
 }
@@ -1088,9 +1210,13 @@ func pendingIntents(root string) []intent.Intent {
 // directory, which comes with git clone as well as evo wrote it: each of
 // its strings goes into evo's sentence on one line and in quotes, as a
 // name from the cloud does (quoteCloud; FB180-2, R-67).
-func (r *Registry) pendingNote(in intent.Intent, cur *state.Maker) string {
+func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) string {
 	started := in.StartedAt.Local().Format("02.01.2006 15:04")
 	if in.Note != "" {
+		if r.projectBound {
+			return i18n.Tf("An earlier call in project %s needs review. Ask the server operator to check its local record.",
+				"Прежний вызов в проекте %s требует проверки. Попросите оператора сервера проверить локальную запись.", quoteCloud(in.ProjectID))
+		}
 		// Its own words; the record stays until the person removes it:
 		// no list of a tool tells its outcome.
 		return i18n.Tf("%s, started %s (%s, pid %d); once checked, delete the record %s",
@@ -1133,14 +1259,25 @@ func (r *Registry) pendingNote(in intent.Intent, cur *state.Maker) string {
 		tool, name, where, started, quoteCloud(in.Surface), in.PID, outcome)
 	// An operation that goes on: the call that started it ended at its
 	// time limit, and the step its answer named goes on with it.
-	if in.Held && !in.Key.Other(cur) {
+	var cur *state.Maker
+	if eng != nil {
+		cur = eng.Maker()
+	}
+	other := in.Key.Other(cur)
+	same := !other
+	if r.projectBound {
+		fingerprint := makerFingerprint(eng)
+		other = in.DifferentMaker(cur, fingerprint)
+		same = in.SameMaker(cur, fingerprint)
+	}
+	if in.Held && same {
 		return i18n.Tf("%s %s%s, started %s (%s, pid %d): the call ended at its time limit and the operation was still going — the same %s on it goes on; the record stays while evo goes on with the operation, and closes when a call of %s ends it or stops waiting for it",
 			"%s %s%s, начат %s (%s, pid %d): вызов закончился на пределе времени, операция ещё шла — тот же %s на нём продолжит; запись остаётся, пока evo сам продолжает операцию, и закрывается, когда вызов %s её завершит или перестанет её ждать",
 			tool, name, where, started, quoteCloud(in.Surface), in.PID, tool, tool)
 	}
 	// A record another key left: a call with this key does not settle it
 	// (intent.Settle), and this key may not see what that one changed.
-	if in.Key.Other(cur) {
+	if other {
 		return head + i18n.Tf(" — sent with another key (%s): a call with this key does not close the record; run evo doctor with that key",
 			" — отправлено другим ключом (%s): вызов этим ключом запись не закроет; запустите evo doctor с тем ключом", quoteCloud(in.Key.KeyID))
 	}
@@ -1171,16 +1308,18 @@ func (r *Registry) pendingNote(in intent.Intent, cur *state.Maker) string {
 		" — проверьте %s по %s; тот же %s с теми же аргументами закроет запись", quoteCloud(r.listToolOf(in.Tool)), name, tool)
 }
 
-// maker is the key the registry now runs with; nil when there is none.
-func (r *Registry) maker() *state.Maker {
+// noticeEngine uses the admitted record's project even if the default
+// project cannot be used with the current credentials.
+func (r *Registry) noticeEngine(project string) *engine.Engine {
 	if r.newEngine == nil {
 		return nil
 	}
-	eng, err := r.newEngine(nil)
-	if err != nil || eng == nil {
-		return nil
+	if project != "" {
+		eng, _ := r.engineForRecord(project)
+		return eng
 	}
-	return eng.Maker()
+	eng, _ := r.newEngine(nil)
+	return eng
 }
 
 // deleteByID tells an intent of a delete of the resource it addresses by
@@ -1202,8 +1341,14 @@ func deleteByID(in intent.Intent) (a idArg, k *ownerKind, id string, ok bool) {
 // addressed by id is checked by a read of that id (checkByID), any other
 // by the list of what it names (checkByList).
 func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engine.Engine) (found string, settled bool, listedID string) {
+	if r.projectBound {
+		if in.InFlight() || !in.SameMaker(eng.Maker(), makerFingerprint(eng)) {
+			return "", false, ""
+		}
+		ctx = withCallProject(ctx, in.ProjectID)
+	}
 	if _, k, id, ok := deleteByID(in); ok {
-		return r.checkByID(ctx, in, k, id, eng.Maker())
+		return r.checkByID(ctx, in, k, id, eng)
 	}
 	return r.checkByList(ctx, in, eng.Config.ProjectID)
 }
@@ -1211,9 +1356,9 @@ func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engi
 // checkByID checks a cut delete of the resource id by reading it by id
 // (readByID). found is "" when doctor has nothing to add to the record's
 // words.
-func (r *Registry) checkByID(ctx context.Context, in intent.Intent, k *ownerKind, id string, cur *state.Maker) (found string, settled bool, gone string) {
+func (r *Registry) checkByID(ctx context.Context, in intent.Intent, k *ownerKind, id string, eng *engine.Engine) (found string, settled bool, gone string) {
 	what, tool := quoteCloud(id), quoteCloud(in.Tool)
-	m, isGone, skip, err := r.readByID(ctx, k, id, in.Key, cur)
+	m, isGone, skip, err := r.readByID(ctx, k, id, in.Key, eng)
 	switch {
 	case skip == readNoCard || skip == readOtherKey:
 		// Never closed here; the record's own words say why (pendingNote).
@@ -1256,11 +1401,19 @@ const (
 // Only «not there», answered to the key that sent the call (key), is gone:
 // another key may not see the resource, and a read that failed says
 // nothing. m and err are the read's when it was sent.
-func (r *Registry) readByID(ctx context.Context, k *ownerKind, id string, key, cur *state.Maker) (m map[string]any, gone bool, skip readSkip, err error) {
-	if skip := readSkipOf(k, key, cur); skip != readSent {
+func (r *Registry) readByID(ctx context.Context, k *ownerKind, id string, key *state.Maker, eng *engine.Engine) (m map[string]any, gone bool, skip readSkip, err error) {
+	if skip := readSkipOf(k, key, eng.Maker()); skip != readSent {
 		return nil, false, skip, nil
 	}
-	m, err = k.card(ctx, &ownerCall{r: r, args: map[string]any{}}, id)
+	c := &ownerCall{r: r}
+	if r.projectBound {
+		if err := authorize(ctx, eng); err != nil {
+			return nil, false, readSent, err
+		}
+		c.eng = eng
+		c.args = map[string]any{"project_id": eng.Config.ProjectID}
+	}
+	m, err = k.card(ctx, c, id)
 	return m, err != nil && notThere(err), readSent, err
 }
 
@@ -1378,27 +1531,18 @@ func (r *Registry) listToolOf(tool string) string {
 	return tool
 }
 
-// withPending adds pending_operations — the intents earlier runs in this
-// directory left — to the first answer over MCP: the agent reads them
-// before it creates the same thing again (release plan 1.8, (и)).
-// The records of own — those the call of this answer opened — are not
-// named in it: the answer itself says how the call ended. They are not
-// noted yet either (false), so the next answer names them; every other
-// reader of the records sees them as before.
-func (r *Registry) withPending(answer string, own []string, call callResource) (string, bool) {
-	root, ok := r.stateDir()
-	if !ok {
-		if r.stateDirUndeclared() {
-			// Not «nothing was left»: the records were not read.
-			return withNotes(answer, []string{i18n.T(
-				"the records of earlier calls were not read: evo was built without their directory (a defect of evo; report it)",
-				"записи прежних вызовов не прочитаны: evo собран без их каталога (дефект evo; сообщите о нём)")})
-		}
-		return answer, true
-	}
-	notes, leftOut := r.pendingNotes(root, own, call)
-	answer, noted := withNotes(answer, notes)
-	return answer, noted && !leftOut
+// PendingNotice tracks the initial delivery on a single stream or session.
+type PendingNotice struct {
+	mu    sync.Mutex
+	done  bool
+	shown map[pendingRecordID]bool
+}
+
+type pendingNoticeKey struct{}
+
+// WithPendingNotice associates a transport's notice with its tool calls.
+func WithPendingNotice(ctx context.Context, n *PendingNotice) context.Context {
+	return context.WithValue(ctx, pendingNoticeKey{}, n)
 }
 
 // withNotes is answer with notes in pending_operations; false when the
@@ -1407,29 +1551,64 @@ func withNotes(answer string, notes []string) (string, bool) {
 	if len(notes) == 0 {
 		return answer, true
 	}
-	var m map[string]any
-	if json.Unmarshal([]byte(answer), &m) != nil {
-		return answer, false // not an object: the next answer carries them
+	var m map[string]json.RawMessage
+	if json.Unmarshal([]byte(answer), &m) != nil || m == nil {
+		return answer, false
 	}
-	m["pending_operations"] = notes
-	// The records' text is the project directory's, not evo's (FB180-2).
-	if u, _ := m["_untrusted"].([]any); slices.Contains(u, any("pending_operations")) {
-		// Named already: the answer of a call that kept a record.
-	} else if u != nil {
-		m["_untrusted"] = append(u, "pending_operations")
-	} else {
-		m["_untrusted"] = []string{"pending_operations"}
-	}
+	m["pending_operations"], _ = json.Marshal(notes)
+	var labels []string
+	_ = json.Unmarshal(m["_untrusted"], &labels)
+	labels = slices.DeleteFunc(labels, func(label string) bool { return label == "pending_operations" })
+	m["_untrusted"], _ = json.Marshal(append(labels, "pending_operations"))
 	return toJSON(m), true
 }
 
-// notePending is answer with the intents of earlier runs, on the first JSON
-// answer of the process; the lock is released however withPending ends.
-func (r *Registry) notePending(answer string, own []string, call callResource) string {
-	r.pendingMu.Lock()
-	defer r.pendingMu.Unlock()
-	if !r.pendingNoted {
-		answer, r.pendingNoted = r.withPending(answer, own, call)
+// notePending defers records that are still open until another call can
+// present them. The lock covers both selection and delivery accounting.
+func (r *Registry) notePending(ctx context.Context, answer string, own []string, call callResource) string {
+	n := &r.pending
+	if session, ok := ctx.Value(pendingNoticeKey{}).(*PendingNotice); r.projectBound && ok && session != nil {
+		n = session
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.done {
+		return answer
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal([]byte(answer), &obj) != nil || obj == nil {
+		return answer
+	}
+	root, ok := r.stateDir()
+	if !ok {
+		n.done = true
+		if r.stateDirUndeclared() {
+			message := i18n.T("the records of earlier calls were not read: evo was built without their directory (a defect of evo; report it)",
+				"записи прежних вызовов не прочитаны: evo собран без их каталога (дефект evo; сообщите о нём)")
+			if r.projectBound {
+				obj["pending_warning"], _ = json.Marshal(message)
+				return toJSON(obj)
+			}
+			answer, _ = withNotes(answer, []string{message})
+		}
+		return answer
+	}
+	var kept map[pendingRecordID]bool
+	if c, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok {
+		kept = c.kept
+	}
+	notes, deferred, delivered := r.selectPending(root, own, call, n.shown, kept)
+	answer, _ = withNotes(answer, notes)
+	n.done = !deferred
+	if r.projectBound && deferred {
+		if n.shown == nil {
+			n.shown = make(map[pendingRecordID]bool)
+		}
+		for _, k := range delivered {
+			n.shown[k] = true
+		}
+	} else {
+		n.shown = nil
 	}
 	return answer
 }

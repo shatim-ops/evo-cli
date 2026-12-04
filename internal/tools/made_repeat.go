@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -19,9 +20,11 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -31,15 +34,16 @@ import (
 // It is kept beside the intents, not as one: the record of the call closes
 // when the call answers, as every record does. One file per call (madeKey).
 type madeCall struct {
-	Tool      string         `json:"tool"`
-	Name      string         `json:"name,omitempty"`
-	Target    string         `json:"target,omitempty"`
-	ProjectID string         `json:"project_id,omitempty"`
-	Key       *state.Maker   `json:"key,omitempty"`
-	ID        string         `json:"id"`
-	Next      string         `json:"next"`
-	NextArgs  map[string]any `json:"next_args,omitempty"`
-	StartedAt time.Time      `json:"started_at"`
+	Tool           string         `json:"tool"`
+	Name           string         `json:"name,omitempty"`
+	Target         string         `json:"target,omitempty"`
+	ProjectID      string         `json:"project_id,omitempty"`
+	KeyFingerprint string         `json:"key_fingerprint,omitempty"`
+	Key            *state.Maker   `json:"key,omitempty"`
+	ID             string         `json:"id"`
+	Next           string         `json:"next"`
+	NextArgs       map[string]any `json:"next_args,omitempty"`
+	StartedAt      time.Time      `json:"started_at"`
 }
 
 // madeMaxAge bounds the life of a file of a create going on: older, it is
@@ -159,20 +163,39 @@ func madeNotFound(read string) bool {
 func (r *Registry) rememberMade(rec intent.Intent, answer string) {
 	id, next, nextArgs, ok := madeGoesOn(rec.Tool, answer)
 	root, rooted := r.stateDir()
-	if !ok || !rooted || rec.Key == nil {
+	if !ok || !rooted || rec.Key == nil || !r.admitRecordProject(rec.ProjectID) {
 		return
 	}
 	// The consent of this call is not kept: a later call gives its own,
 	// or none (A19-1).
 	nextArgs = withoutConsent(nextArgs)
-	mc := madeCall{Tool: rec.Tool, Name: rec.Name, Target: rec.Target, ProjectID: rec.ProjectID, Key: rec.Key,
+	mc := madeCall{Tool: rec.Tool, Name: rec.Name, Target: rec.Target, ProjectID: rec.ProjectID, Key: rec.Key, KeyFingerprint: rec.KeyFingerprint,
 		ID: id, Next: next, NextArgs: nextArgs, StartedAt: clock.Now()}
 	b, err := json.Marshal(mc)
 	dir := MadeDir(root)
 	if err != nil || os.MkdirAll(dir, 0o700) != nil {
 		return
 	}
-	_ = config.WriteFileAtomic(filepath.Join(dir, madeKey(rec.Tool, rec.Canon, rec.Name, rec.Target)), b, 0o600)
+	key := madeKey(rec.Tool, rec.Canon, rec.Name, rec.Target)
+	if r.projectBound {
+		key = projectMadeKey(key, rec.ProjectID)
+		previous, err := config.ReadFileNoFollow(filepath.Join(dir, key))
+		if !errors.Is(err, os.ErrNotExist) {
+			var prior madeCall
+			if err != nil || json.Unmarshal(previous, &prior) != nil ||
+				!r.sameRecordProject(rec.ProjectID)(prior.ProjectID) ||
+				!(intent.Intent{Key: prior.Key, KeyFingerprint: prior.KeyFingerprint}).SameMaker(rec.Key, rec.KeyFingerprint) {
+				return
+			}
+		}
+	}
+	_ = config.WriteFileAtomic(filepath.Join(dir, key), b, 0o600)
+}
+
+// A scoped write has its own file even when an older installation recorded
+// the same arguments under another project.
+func projectMadeKey(key, project string) string {
+	return madeKey(key, []byte(projectscope.Canonical(project)), "", "")
 }
 
 // madeStepReads tells that step, a read, is one the repeat of create runs
@@ -213,6 +236,65 @@ func madeByKey(m, cur *state.Maker) bool {
 	return false
 }
 
+// findMade checks both filename formats. A shared directory can contain a
+// legacy entry for a different project and a newer project-specific entry
+// for the same arguments. Only the newest eligible record can settle a repeat.
+func (r *Registry) findMade(dir, key, project string, eng *engine.Engine, entries []os.DirEntry) (mc madeCall, file string, uncertain bool) {
+	names := []string{key}
+	if project != "" {
+		names = append(names, projectMadeKey(key, project))
+	} else if !r.projectBound {
+		// A resource addressed solely by ID has no caller project in an
+		// unrestricted session. Its scoped file still binds the arguments
+		// to the stored project through the filename hash.
+		for _, entry := range entries {
+			if entry.Name() != key && madeName.MatchString(entry.Name()) {
+				names = append(names, entry.Name())
+			}
+		}
+	}
+	cur, fingerprint := eng.Maker(), makerFingerprint(eng)
+	for _, name := range names {
+		path := filepath.Join(dir, name)
+		b, err := config.ReadFileNoFollow(path)
+		var candidate madeCall
+		if err != nil || json.Unmarshal(b, &candidate) != nil {
+			continue
+		}
+		p := projectscope.Canonical(candidate.ProjectID)
+		scoped := name != key
+		if scoped && (p == "" || name != projectMadeKey(key, p)) {
+			continue
+		}
+		if r.projectBound || project != "" || !scoped {
+			if p != projectscope.Canonical(project) {
+				continue
+			}
+		}
+		if scoped || r.projectBound {
+			identity := intent.Intent{Key: candidate.Key, KeyFingerprint: candidate.KeyFingerprint}
+			if !identity.SameMaker(cur, fingerprint) {
+				// A restricted caller cannot settle another principal's create.
+				// Sending again would leave the first record in place and the
+				// new create without a recoverable receipt.
+				if r.projectBound || !identity.DifferentMaker(cur, fingerprint) {
+					uncertain = true
+				}
+				continue
+			}
+		} else if !madeByKey(candidate.Key, cur) {
+			continue
+		}
+		if file != "" && project == "" && mc.ProjectID != candidate.ProjectID {
+			return madeCall{}, "", true
+		}
+		if file == "" || candidate.StartedAt.After(mc.StartedAt) {
+			mc, file = candidate, path
+		}
+	}
+	return mc, file, uncertain
+}
+
 // repeatOfMade answers a call of tool name whose same call before was
 // taken by the platform and goes on (rememberMade): it reads the step of
 // that operation and sends no second create — the consent given was to one
@@ -230,22 +312,31 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 	}
 	// No create goes on here: nothing is read and no engine is built — the
 	// call is planned as any other.
-	if entries, err := os.ReadDir(MadeDir(root)); err != nil || len(entries) == 0 {
+	entries, err := os.ReadDir(MadeDir(root))
+	if err != nil || len(entries) == 0 {
 		return "", false, false
 	}
 	resource, target, err := r.resourceOf(ctx, name, args)
 	if err != nil || (resource == "" && target == "") {
 		return "", false, false
 	}
-	file := filepath.Join(MadeDir(root), madeKey(name, r.canonArgs(name, args), resource, target))
-	b, err := config.ReadFileNoFollow(file)
-	var mc madeCall
-	if err != nil || json.Unmarshal(b, &mc) != nil || mc.Key == nil {
+	eng, _ := r.engineOfProjectCall(ctx, args)
+	if eng == nil {
 		return "", false, false
 	}
-	eng, _ := r.engineOfCall(args)
-	if eng == nil || !madeByKey(mc.Key, eng.Maker()) ||
-		mc.ProjectID != projectOfCall(eng, intent.Intent{Tool: name, Name: resource, Target: target}, args) {
+	project := projectOfCall(eng, intent.Intent{Tool: name, Name: resource, Target: target}, args)
+	if proved := callProject(ctx); proved != "" {
+		project = proved
+	}
+	if !r.admitRecordProject(project) {
+		return "", false, false
+	}
+	key := madeKey(name, r.canonArgs(name, args), resource, target)
+	mc, file, uncertain := r.findMade(MadeDir(root), key, project, eng, entries)
+	if file == "" {
+		if uncertain {
+			return safeRetryStop(false), true, true
+		}
 		return "", false, false
 	}
 	// forget drops the file: nothing goes on, or nothing is known.
@@ -335,7 +426,7 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 // of the create that is the list's lag as much as a resource gone — the
 // file stays, or the repeat of the create would send a second, paid one
 // (A19-47; madeGone keeps the same bound for the repeat's own read).
-func forgetMadeOf(root, name string, args map[string]any, answer string) {
+func forgetMadeOf(root, name string, args map[string]any, answer string, sameProject func(string) bool) {
 	d := decls[name].Delete
 	id := stringArg(args, d.arg)
 	st := answerStatus(answer)
@@ -356,7 +447,7 @@ func forgetMadeOf(root, name string, args map[string]any, answer string) {
 		file := filepath.Join(dir, e.Name())
 		b, err := config.ReadFileNoFollow(file)
 		var mc madeCall
-		if err != nil || json.Unmarshal(b, &mc) != nil || mc.ID != id {
+		if err != nil || json.Unmarshal(b, &mc) != nil || mc.ID != id || (sameProject != nil && !sameProject(mc.ProjectID)) {
 			continue
 		}
 		if st == "already_deleted" && clock.Now().Sub(mc.StartedAt) <= madeListGrace {

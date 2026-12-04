@@ -15,12 +15,14 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/iamadmin"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -70,16 +72,52 @@ type DoctorCheck struct {
 	refused error
 }
 
-func (s *Registry) handleWhoami(ctx context.Context, _ map[string]any) (string, bool) {
-	eng, err := s.newEngine(nil)
+// diagnosticEngine uses the configured project when available. Diagnostics may
+// still read IAM and admitted records with a configured, allowed project
+// when the server has no usable default. Keep the actual active project separate.
+func (s *Registry) diagnosticEngine(over map[string]any) (*engine.Engine, string, error) {
+	eng, err := s.newEngine(over)
+	if eng == nil && err == nil {
+		err = clierrors.ProjectRequired()
+	}
+	if err == nil && (!s.projectBound || s.admitRecordProject(eng.Config.ProjectID)) {
+		return eng, eng.Config.ProjectID, nil
+	}
+	if s.projectBound && (err == nil || errors.Is(err, ErrProjectNotAllowed)) {
+		if p := s.projects.First(); p != "" {
+			eng, err = s.engineForRecord(p)
+			return eng, "", err
+		}
+		if err == nil {
+			err = clierrors.New(clierrors.CodeConfigInvalid, i18n.T("no admitted default project is configured", "не задан разрешённый проект по умолчанию"), "")
+		}
+	}
+	return nil, "", err
+}
+
+// A record may only be checked with credentials for its admitted project.
+func (s *Registry) engineForRecord(project string) (*engine.Engine, error) {
+	project = projectscope.Canonical(project)
+	eng, err := s.newEngine(map[string]any{"ProjectID": project, WarningsShown: true})
 	if err != nil {
-		return failed(ctx, err, nil), true
+		return nil, err
+	}
+	if eng == nil || projectscope.Canonical(eng.Config.ProjectID) != project {
+		return nil, clierrors.ProjectRequired()
+	}
+	return eng, nil
+}
+
+func (s *Registry) handleWhoami(ctx context.Context, _ map[string]any) (string, bool) {
+	eng, active, err := s.diagnosticEngine(nil)
+	if err != nil {
+		return failed(ctx, s.diagnosticError(err), nil), true
 	}
 	cfg := eng.Config
 	before := exchanges(eng.Auth)
 	tok, err := keyToken(ctx, eng.Auth)
 	if err != nil {
-		return failed(ctx, err, nil), true
+		return failed(ctx, s.diagnosticError(err), nil), true
 	}
 	source := "cache"
 	if exchanges(eng.Auth) != before {
@@ -89,19 +127,19 @@ func (s *Registry) handleWhoami(ctx context.Context, _ map[string]any) (string, 
 		"profile":           cfg.Profile,
 		"key_id":            config.MaskKeyID(cfg.KeyID),
 		"credentials_from":  cfg.KeyOrigin,
-		"project_id":        cfg.ProjectID,
+		"project_id":        active,
 		"project_from":      projectOrigin(cfg),
 		"token_expires_at":  tok.ExpiresAt.UTC().Format(time.RFC3339),
 		"token_ttl_seconds": int(tok.TTL().Seconds()),
 		"token_source":      source,
 	}
-	k := readKey(ctx, eng.Auth, tok, cfg)
+	k := s.readKey(ctx, eng.Auth, tok, cfg)
 	if k.refused != nil {
-		return failed(ctx, k.refused, nil), true
+		return failed(ctx, s.diagnosticError(k.refused), nil), true
 	}
 	// The number is unknown when the Organization API does not list
 	// projects for the key: then there is no field (ScopeText).
-	if k.projectsErr == nil {
+	if !s.projectBound && k.projectsErr == nil {
 		out["visible_projects"] = k.projects
 	}
 	// The roles of the key are a field more: when IAM does not tell them,
@@ -109,6 +147,9 @@ func (s *Registry) handleWhoami(ctx context.Context, _ map[string]any) (string, 
 	// conclusion 22, У-6).
 	if k.roles != nil {
 		out["roles"] = k.roles
+		if s.projectBound && active == "" {
+			out["roles_project_id"] = cfg.ProjectID
+		}
 	}
 	if k.rolesNote != "" {
 		out["roles_note"] = k.rolesNote
@@ -136,16 +177,22 @@ func keyExpiresSoon(term time.Time) bool { return term.Sub(clock.Now()) <= keyTe
 // the key's service account — the token's sub — with that keyId (A0-3).
 // It is zero when unknown, and note then says why: IAM did not tell (no
 // right to read the keys), the key is not in the list, it has no term.
-func keyTerm(ctx context.Context, tp auth.TokenProvider, tok auth.Token, keyID string) (term time.Time, note string) {
+func (s *Registry) keyTerm(ctx context.Context, tp auth.TokenProvider, tok auth.Token, keyID string) (term time.Time, note string, refused error) {
 	sub := jwtSub(tok.Value)
 	if sub == "" {
-		return time.Time{}, i18n.T("unknown: the IAM token names no service account", "неизвестен: токен IAM не называет сервисный аккаунт")
+		return time.Time{}, i18n.T("unknown: the IAM token names no service account", "неизвестен: токен IAM не называет сервисный аккаунт"), nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, doctorProbeTimeout)
 	defer cancel()
 	keys, err := iamadmin.New(tp, "").AccessKeys(ctx, sub)
 	if err != nil {
-		return time.Time{}, i18n.Tf("unknown: IAM did not tell it (%s)", "неизвестен: IAM его не сообщил (%s)", CheckDetail(err))
+		if s.projectBound && iamadmin.StatusOf(err) == http.StatusUnauthorized {
+			return time.Time{}, "", tokenRefused(err)
+		}
+		if s.projectBound {
+			return time.Time{}, i18n.T("unknown: IAM could not return the key term", "неизвестен: IAM не сообщил срок ключа"), nil
+		}
+		return time.Time{}, i18n.Tf("unknown: IAM did not tell it (%s)", "неизвестен: IAM его не сообщил (%s)", CheckDetail(err)), nil
 	}
 	for _, k := range keys {
 		if k.KeyID != keyID {
@@ -153,11 +200,11 @@ func keyTerm(ctx context.Context, tp auth.TokenProvider, tok auth.Token, keyID s
 		}
 		t, err := time.Parse(time.RFC3339, k.ExpiredAt)
 		if k.ExpiredAt == "" || err != nil {
-			return time.Time{}, i18n.T("unknown: IAM names no term of the key (no term)", "неизвестен: IAM не называет срок ключа (no term)")
+			return time.Time{}, i18n.T("unknown: IAM names no term of the key (no term)", "неизвестен: IAM не называет срок ключа (no term)"), nil
 		}
-		return t, ""
+		return t, "", nil
 	}
-	return time.Time{}, keyNotListed()
+	return time.Time{}, keyNotListed(), nil
 }
 
 // keyNotListed is the note of a key its service account's list does not
@@ -201,19 +248,21 @@ type keyFacts struct {
 
 // readKey reads the facts of the key of tok; on refused the rest is not
 // read.
-func readKey(ctx context.Context, tp auth.TokenProvider, tok auth.Token, cfg config.Config) keyFacts {
+func (s *Registry) readKey(ctx context.Context, tp auth.TokenProvider, tok auth.Token, cfg config.Config) keyFacts {
 	var k keyFacts
-	k.projects, k.projectsErr = visibleProjects(ctx, tp)
-	if k.refused = tokenRefusedBy(k.projectsErr); k.refused != nil {
-		return k
+	if !s.projectBound {
+		k.projects, k.projectsErr = visibleProjects(ctx, tp)
+		if k.refused = tokenRefusedBy(k.projectsErr); k.refused != nil {
+			return k
+		}
 	}
-	if k.roles, k.rolesNote, k.refused = keyRolesOf(ctx, tp, tok, cfg.ProjectID); k.refused != nil {
+	if k.roles, k.rolesNote, k.refused = s.keyRolesOf(ctx, tp, tok, cfg.ProjectID); k.refused != nil {
 		return k
 	}
 	// The term of the key, read here only (R-26): a person issues the
 	// next key, and the agent learns when it has to ask one. A key not in
 	// its account's list is exchanged again: IAM refuses a revoked one.
-	k.term, k.termNote = keyTerm(ctx, tp, tok, cfg.KeyID)
+	k.term, k.termNote, k.refused = s.keyTerm(ctx, tp, tok, cfg.KeyID)
 	if k.termNote == keyNotListed() {
 		k.refused = revokedKey(ctx, tp, tok, cfg.KeyID)
 	}
@@ -278,7 +327,7 @@ type keyRole struct {
 // is a permission of another resource, not read here. refused is the
 // refusal of the token itself: IAM answered 401 — the token (or its key)
 // is refused, which is no «roles unknown» (D88; «Риск», conclusion 37).
-func keyRolesOf(ctx context.Context, tp auth.TokenProvider, tok auth.Token, projectID string) (roles []keyRole, note string, refused error) {
+func (s *Registry) keyRolesOf(ctx context.Context, tp auth.TokenProvider, tok auth.Token, projectID string) (roles []keyRole, note string, refused error) {
 	if projectID == "" {
 		return nil, i18n.T("unknown: no project is set, and roles are given per project",
 			"неизвестны: проект не задан, а роли выдаются на проект"), nil
@@ -294,6 +343,9 @@ func keyRolesOf(ctx context.Context, tp auth.TokenProvider, tok auth.Token, proj
 		return nil, "", tokenRefused(err)
 	}
 	if err != nil {
+		if s.projectBound {
+			return nil, i18n.T("unknown: IAM could not return the roles", "неизвестны: IAM не сообщил роли"), nil
+		}
 		return nil, i18n.Tf("unknown: IAM did not tell them (%s)", "неизвестны: IAM их не сообщил (%s)", CheckDetail(err)), nil
 	}
 	roles = []keyRole{}
@@ -351,60 +403,24 @@ func (s *Registry) handleDoctor(ctx context.Context, _ map[string]any) (string, 
 func (s *Registry) doctorChecks(ctx context.Context, verbose bool) []DoctorCheck {
 	// The configuration's warnings are checks here: the factory does not
 	// print them as well.
-	eng, err := s.newEngine(map[string]any{WarningsShown: true})
+	eng, active, err := s.diagnosticEngine(map[string]any{WarningsShown: true})
 	var checks []DoctorCheck
-	if err != nil {
-		checks = append(checks, DoctorCheck{Name: "config", Status: CheckFail, Detail: CheckDetail(err), Auth: true})
+	if err != nil || s.projectBound && active == "" {
+		detail := i18n.T("Ask the operator to check the configuration and select an allowed default project.", "Попросите оператора проверить настройки и выбрать разрешённый проект по умолчанию.")
+		if err != nil && !s.projectBound {
+			detail = CheckDetail(err)
+		}
+		checks = append(checks, DoctorCheck{Name: "config", Status: CheckFail, Detail: detail, Auth: true})
 	} else {
-		checks = append(checks, configChecks(eng.Config)...)
-		// What a cut call may have left in the cloud (release plan 1.8,
-		// (и)): a warning, not a failure — the setup works.
-		// The list of what each names closes the ones whose outcome it
-		// shows (PR-2).
-		for _, in := range pendingIntents(eng.StateDir) {
-			found, settled, id := s.checkPending(ctx, in, eng)
-			if settled {
-				intent.Close(in, settledOutcome(in, id))
-				checks = append(checks, DoctorCheck{Name: "pending operation", Status: CheckOK, Detail: found})
-				continue
-			}
-			detail := s.pendingNote(in, eng.Maker())
-			if found != "" {
-				detail += "; " + found
-			}
-			checks = append(checks, DoctorCheck{Name: "pending operation", Status: CheckWarn, Detail: detail})
-		}
-		// A floating IP whose create got no answer may be billed: named
-		// until it is taken for its VM or destroy closes its mark (D107;
-		// «Риск», conclusion 180, У3). The name is evo's own, not the
-		// cloud's text.
-		if sf, err := state.Read(state.DefaultPath(eng.StateDir)); err == nil {
-			for _, m := range sf.LostFloatingIPs {
-				checks = append(checks, DoctorCheck{Name: "lost floating IP", Status: CheckWarn,
-					Detail: i18n.Tf("floating IP %s for VM %s, requested %s, got no answer from the cloud and may be billed: check list_floating_ips for the name; the next deploy of the VM takes it if it is listed; whether to release it (release_floating_ip) — ask the person",
-						"floating IP %s для ВМ %s, запрошенный %s, не получил ответа облака и может тарифицироваться: проверьте 'evo vpc fips' по имени; следующий deploy этой ВМ возьмёт его, если он в списке; освобождать ли его ('evo vpc fip-release') — спросите человека",
-						m.Name, firstNonEmptyStr(m.VMID, m.VMName), m.RequestedAt.Local().Format("02.01.2006 15:04"))})
-			}
-		}
-		// A file there that is not evo's record is neither read nor
-		// removed, and named: a planted one is seen («Риск», conclusion
-		// 88). Its name is the directory's, quoted.
-		for _, dir := range intent.Dirs(eng.StateDir) {
-			for _, path := range intent.Foreign(dir) {
-				checks = append(checks, DoctorCheck{Name: "foreign intent record", Status: CheckWarn,
-					Detail: i18n.Tf("%s is not a record evo wrote: evo neither reads nor removes it — check where it came from (a cloned repository may bring it) and delete it yourself",
-						"%s — не запись evo: evo её не читает и не удаляет — проверьте, откуда она (её мог принести клонированный репозиторий), и удалите сами", quoteCloud(path))})
-			}
-			// The journal of changes beside the records: its size, its
-			// oldest day, what is live in it (the ТЗ of the journal, §0, 9).
-			if c, ok := s.journalCheck(history.DirOf(dir)); ok {
-				checks = append(checks, c)
-			}
-		}
+		checks = append(checks, s.configChecks(eng.Config)...)
+	}
+	root, declared := s.stateDir()
+	if declared && (s.projectBound || err == nil) {
+		checks = append(checks, s.doctorRecords(ctx, root, eng)...)
 	}
 	checks = append(checks,
-		probe(ctx, "IAM API", auth.IAMEndpoint, verbose),
-		probe(ctx, "Compute API", ComputeBaseURL, verbose),
+		s.probe(ctx, "IAM API", auth.IAMEndpoint, verbose),
+		s.probe(ctx, "Compute API", ComputeBaseURL, verbose),
 	)
 
 	switch {
@@ -420,6 +436,7 @@ func (s *Registry) doctorChecks(ctx context.Context, verbose bool) []DoctorCheck
 		if terr != nil {
 			// The exchange refused — a revoked key with no token cached:
 			// the refusal whoami answers, one point with readKey's (D94).
+			terr = s.diagnosticError(terr)
 			c := DoctorCheck{Name: "credentials", Status: CheckFail, Detail: CheckDetail(terr),
 				Auth: clierrors.ExitCode(terr) == clierrors.ExitAuth}
 			if c.Auth {
@@ -434,21 +451,102 @@ func (s *Registry) doctorChecks(ctx context.Context, verbose bool) []DoctorCheck
 		}
 		// The key as whoami reads it: a key IAM refuses fails here too
 		// (D88, D94), not «ok» with a cached token.
-		k := readKey(ctx, eng.Auth, tok, eng.Config)
+		k := s.readKey(ctx, eng.Auth, tok, eng.Config)
 		if k.refused != nil {
+			k.refused = s.diagnosticError(k.refused)
 			checks = append(checks, DoctorCheck{Name: "credentials", Status: CheckFail, Detail: CheckDetail(k.refused), Auth: true, refused: k.refused})
 			break
 		}
 		checks = append(checks, DoctorCheck{Name: "credentials", Status: CheckOK,
 			Detail: i18n.Tf("key %s: %s, valid for %s", "ключ %s: %s, действует ещё %s",
 				config.MaskKeyID(eng.Config.KeyID), src, tok.TTL().Truncate(time.Minute))})
-		checks = append(checks, keyScopeCheck(k), keyRolesCheck(k, eng.Config.ProjectID), keyTermCheck(k))
+		if !s.projectBound {
+			checks = append(checks, keyScopeCheck(k))
+		}
+		checks = append(checks, keyRolesCheck(k, eng.Config.ProjectID), keyTermCheck(k))
+	}
+	return checks
+}
+
+// Diagnostic failures may wrap file, transport and profile errors originating
+// on the server. Keep their machine reason and a recovery action.
+func (s *Registry) diagnosticError(err error) error {
+	if !s.projectBound {
+		return err
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	reason, _, _ := errReason(err, nil)
+	msg := i18n.T("could not read the server configuration or contact the service", "не удалось прочитать настройки сервера или обратиться к сервису")
+	hint := i18n.T("Ask the operator to check the configuration and the service connection.", "Попросите оператора проверить настройки и подключение к сервису.")
+	if reason == clierrors.CodeAuthFailed || reason == clierrors.CodeAuthExpired {
+		msg = i18n.T("IAM refused the token or access key", "IAM отклонил токен или ключ доступа")
+		hint = auth.RefusedKeyHint()
+	}
+	return clierrors.New(reason, msg, hint)
+}
+
+func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine *engine.Engine) []DoctorCheck {
+	var checks []DoctorCheck
+	for _, in := range s.pendingIntents(root) {
+		eng := defaultEngine
+		if s.projectBound {
+			if in.OpenedHere() {
+				continue
+			}
+			in.ProjectID = projectscope.Canonical(in.ProjectID)
+			var err error
+			eng, err = s.engineForRecord(in.ProjectID)
+			if err != nil {
+				checks = append(checks, DoctorCheck{Name: "pending operation", Status: CheckWarn, Detail: s.pendingNote(in, nil)})
+				continue
+			}
+		}
+		found, settled, id := s.checkPending(ctx, in, eng)
+		if settled {
+			intent.Close(in, settledOutcome(in, id))
+			checks = append(checks, DoctorCheck{Name: "pending operation", Status: CheckOK, Detail: found})
+			continue
+		}
+		detail := s.pendingNote(in, eng)
+		if found != "" {
+			detail += "; " + found
+		}
+		checks = append(checks, DoctorCheck{Name: "pending operation", Status: CheckWarn, Detail: detail})
+	}
+	// A floating IP with an unanswered create may still be billed.
+	if sf, err := state.Read(state.DefaultPath(root)); err == nil {
+		for _, m := range sf.LostFloatingIPs {
+			if !s.admitRecordProject(m.ProjectID) {
+				continue
+			}
+			checks = append(checks, DoctorCheck{Name: "lost floating IP", Status: CheckWarn,
+				Detail: i18n.Tf("floating IP %s for VM %s, requested %s, got no answer from the cloud and may be billed: check list_floating_ips for the name; the next deploy of the VM takes it if it is listed; whether to release it (release_floating_ip) — ask the person",
+					"floating IP %s для ВМ %s, запрошенный %s, не получил ответа облака и может тарифицироваться: проверьте 'evo vpc fips' по имени; следующий deploy этой ВМ возьмёт его, если он в списке; освобождать ли его ('evo vpc fip-release') — спросите человека",
+					m.Name, firstNonEmptyStr(m.VMID, m.VMName), m.RequestedAt.Local().Format("02.01.2006 15:04"))})
+		}
+	}
+	// A shared journal cannot attribute foreign files or retention statistics to a project.
+	if s.projectBound {
+		return append(checks, DoctorCheck{Name: "local journal", Status: CheckSkip, Detail: i18n.T("Ask the operator to inspect shared journal files on the server.", "Попросите оператора проверить общие файлы журнала на сервере.")})
+	}
+	for _, dir := range intent.Dirs(root) {
+		for _, path := range intent.Foreign(dir) {
+			checks = append(checks, DoctorCheck{Name: "foreign intent record", Status: CheckWarn,
+				Detail: i18n.Tf("%s is not a record evo wrote: evo neither reads nor removes it — check where it came from (a cloned repository may bring it) and delete it yourself",
+					"%s — не запись evo: evo её не читает и не удаляет — проверьте, откуда она (её мог принести клонированный репозиторий), и удалите сами", quoteCloud(path))})
+		}
+		// Report the size, age and live entries of the local journal.
+		if c, ok := s.journalCheck(history.DirOf(dir)); ok {
+			checks = append(checks, c)
+		}
 	}
 	return checks
 }
 
 // configChecks show where the key settings come from.
-func configChecks(cfg config.Config) []DoctorCheck {
+func (s *Registry) configChecks(cfg config.Config) []DoctorCheck {
 	// "project_id from default" read as if a default project existed: an
 	// unset project says so (release audit, R-06).
 	project := i18n.Tf("project_id from %s", "project_id из %s", projectOrigin(cfg))
@@ -482,6 +580,9 @@ func configChecks(cfg config.Config) []DoctorCheck {
 		checks = append(checks, DoctorCheck{Name: "project_id", Status: st, Auth: true,
 			Detail: i18n.T("not set: ", "не задан: ") + hint})
 	}
+	if s.projectBound && len(cfg.Warnings) > 0 {
+		return append(checks, DoctorCheck{Name: "config", Status: CheckWarn, Detail: i18n.T("Configuration settings were overridden. Ask the operator to check the server profile.", "Настройки переопределены. Попросите оператора проверить профиль сервера.")})
+	}
 	for _, w := range cfg.Warnings {
 		checks = append(checks, DoctorCheck{Name: "config", Status: CheckWarn, Detail: w})
 	}
@@ -499,21 +600,31 @@ func projectOrigin(cfg config.Config) string {
 
 // probe checks that an API host answers HTTP at all; the status code does
 // not matter, only that TLS and the connection work.
-func probe(ctx context.Context, name, rawURL string, verbose bool) DoctorCheck {
+func (s *Registry) probe(ctx context.Context, name, rawURL string, verbose bool) DoctorCheck {
+	failure := func(err error) DoctorCheck {
+		detail := err.Error()
+		if s.projectBound {
+			detail = clierrors.NetworkFailureClass(err)
+		}
+		return DoctorCheck{Name: name, Status: CheckFail, Detail: detail}
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return DoctorCheck{Name: name, Status: CheckFail, Detail: err.Error()}
+		return failure(err)
 	}
 	base := u.Scheme + "://" + u.Host + "/"
 	ctx, cancel := context.WithTimeout(ctx, doctorProbeTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base, nil)
 	if err != nil {
-		return DoctorCheck{Name: name, Status: CheckFail, Detail: err.Error()}
+		return failure(err)
 	}
 	start := clock.Now()
 	resp, err := probeClient.Do(req)
 	if err != nil {
+		if s.projectBound {
+			return failure(err)
+		}
 		detail := i18n.Tf("%s unreachable: %v", "%s недоступен: %v", u.Host, err)
 		if hint := clierrors.NetworkHint(err, ""); hint != "" {
 			// The hint names the cause itself (the certificate, the proxy).
@@ -522,10 +633,14 @@ func probe(ctx context.Context, name, rawURL string, verbose bool) DoctorCheck {
 		return DoctorCheck{Name: name, Status: CheckFail, Detail: detail}
 	}
 	resp.Body.Close()
+	host := u.Host
+	if s.projectBound {
+		host = name
+	}
 	took := latencyText(clock.Since(start))
-	detail := i18n.Tf("%s reachable (%s)", "%s доступен (%s)", u.Host, took)
+	detail := i18n.Tf("%s reachable (%s)", "%s доступен (%s)", host, took)
 	if verbose {
-		detail = i18n.Tf("%s reachable (HTTP %d, %s)", "%s доступен (HTTP %d, %s)", u.Host, resp.StatusCode, took)
+		detail = i18n.Tf("%s reachable (HTTP %d, %s)", "%s доступен (HTTP %d, %s)", host, resp.StatusCode, took)
 	}
 	return DoctorCheck{Name: name, Status: CheckOK, Detail: detail, HTTPStatus: resp.StatusCode}
 }

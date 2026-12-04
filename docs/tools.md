@@ -41,9 +41,9 @@
 | Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
 |---|---|---|---|---|---|
 | `agent_skill` | `evo agent skill` | нет | — | Read the card of a tool group: its tools, where their ids come from, what deletes what a create made, what to wait with, and the group's notes. | Карточка группы инструментов для агента |
-| `whoami` | `evo whoami` | нет | — | Whom the tools work as: profile, masked access key ID, where the key and the project come from (profile, env, project file, flag), the project, the IAM token's … | Активный профиль и проверка его ключа |
-| `doctor` | `evo doctor` | нет | — | Check the setup the tools use: the configuration (profile, key and project sources, warnings), whether IAM and Compute APIs are reachable (http_status is what … | Проверить настройки, ключ доступа и связь с API |
-| `history` | `evo history` | нет | — | Local cloud change journal (.evo/history/): one line per completed call that changes the cloud. | Что evo изменил в облаке из этой папки состояния (журнал изменений) |
+| `whoami` | `evo whoami` | нет | — | Show the profile, masked access key ID, credential and project sources, project_id, IAM token expiry and cache status. | Активный профиль и проверка его ключа |
+| `doctor` | `evo doctor` | нет | — | Check configuration, IAM and Compute reachability, key roles and expiry, and pending operations. | Проверить настройки, ключ доступа и связь с API |
+| `history` | `evo history` | нет | — | Read this folder's cloud change journal. | Что evo изменил в облаке из этой папки состояния (журнал изменений) |
 
 ## backup
 
@@ -208,7 +208,7 @@
 
 | Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
 |---|---|---|---|---|---|
-| `org_projects` | `evo org projects` | нет | — | List Cloud.ru projects visible to the caller (id, name, status, org unit) and the active project (active). | Проекты Cloud.ru, которые видит ключ доступа |
+| `org_projects` | `evo org projects` | нет | — | List projects visible to the key (id, name, status, org unit) and the active project. | Проекты Cloud.ru, которые видит ключ доступа |
 | `org_quotas` | `evo org quotas` | нет | — | List quota usages (resource code, its name, unit and product where the quota-type catalogue names them, limit, current usage) — for capacity planning. | Квоты: ресурс, лимит, текущее использование |
 
 ## pg

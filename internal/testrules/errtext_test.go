@@ -44,21 +44,15 @@ var englishWraps = map[string]string{
 
 // englishOnlyErrorTexts lists the exact documented error texts outside
 // internal/mcp that never reach the Russian CLI surface (D6):
-//   - internal/cli/mcp.go:checkAllowedProject runs only under runMCP after
-//     i18n.SetLang(i18n.EN);
 //   - internal/login/idtoken.go:Config.jwk is an unexported helper whose error
 //     text is discarded by verifyIDToken in favor of localized eIDToken.
 //
 // Any new English text in either function, any extra occurrence, any stale
 // entry, or any cloud status format ("... API %d") fails the test.
 var englishOnlyErrorTexts = map[string]int{
-	"internal/cli/mcp.go\tcheckAllowedProject\thint\tThe server has no project of its own: pass project_id (one of %s) where the tool takes one.": 1,
-	"internal/cli/mcp.go\tcheckAllowedProject\thint\tThe server runs with --allow-project %s; ask its operator to add the project.":               1,
-	"internal/cli/mcp.go\tcheckAllowedProject\tmessage\t(not set)":                                                                                1,
-	"internal/cli/mcp.go\tcheckAllowedProject\tmessage\tproject %s is not allowed on this server":                                                 1,
-	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwk":                                                                                         1,
-	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwks":                                                                                        1,
-	"internal/login/idtoken.go\tConfig.jwk\tmessage\tno key ":                                                                                     1,
+	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwk":     1,
+	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwks":    1,
+	"internal/login/idtoken.go\tConfig.jwk\tmessage\tno key ": 1,
 }
 
 func cloudStatusFormat(s string) bool {

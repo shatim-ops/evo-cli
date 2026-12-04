@@ -61,6 +61,13 @@ type Check func(l Line) bool
 // read twice — a pruning killed between keeping a live line and removing
 // its file — is one line.
 func ReadAll(dir string, check Check) (Journal, error) {
+	return ReadSelected(dir, check, nil)
+}
+
+// ReadSelected silently omits records belonging to another project, including
+// malformed records with an identifiable owner. Anything that cannot be
+// attributed still counts as skipped, so a caller can decline to infer ownership.
+func ReadSelected(dir string, check Check, project func(string) bool) (Journal, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -86,7 +93,7 @@ func ReadAll(dir string, check Check) (Journal, error) {
 			}
 			continue
 		}
-		j.read(data, fileCheck(name, retired, check))
+		j.read(data, fileCheck(name, retired, check), project)
 	}
 	return j, nil
 }
@@ -134,12 +141,25 @@ func fileCheck(name, retired string, check Check) Check {
 }
 
 // read adds the lines of the file data.
-func (j *Journal) read(data []byte, check Check) {
+func (j *Journal) read(data []byte, check Check, project func(string) bool) {
 	for _, raw := range lines(data) {
 		if j.taken[string(raw)] {
 			continue
 		}
 		l, ok := parse(raw)
+		if project != nil {
+			if ok && !project(l.ProjectID) {
+				continue
+			}
+			if !ok {
+				var owner struct {
+					Project *string `json:"project_id"`
+				}
+				if len(raw) <= maxLine && json.Unmarshal(raw, &owner) == nil && owner.Project != nil && !project(*owner.Project) {
+					continue
+				}
+			}
+		}
 		if !ok || (check != nil && !check(l)) {
 			if !j.skipped[string(raw)] {
 				j.skipped[string(raw)] = true

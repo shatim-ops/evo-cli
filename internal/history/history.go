@@ -239,7 +239,17 @@ func FileOf(dir string, at time.Time) string {
 // or an outcome a reader does not know is live: a newer evo wrote it, and
 // what it says is not this one's to drop.
 func Live(lines []Line) []Line {
-	live := liveMask(lines)
+	return selectLive(lines, false)
+}
+
+// LiveByProject resolves each intent within its recorded project. The caller
+// has already excluded records without an admitted project.
+func LiveByProject(lines []Line) []Line {
+	return selectLive(lines, true)
+}
+
+func selectLive(lines []Line, byProject bool) []Line {
+	live := liveMask(lines, byProject)
 	var out []Line
 	for i, l := range lines {
 		if live[i] {
@@ -250,8 +260,9 @@ func Live(lines []Line) []Line {
 }
 
 // liveMask is Live by position: live[i] tells lines[i].
-func liveMask(lines []Line) []bool {
-	last := map[string]int{}
+func liveMask(lines []Line, byProject bool) []bool {
+	type receipt struct{ id, project string }
+	last := map[receipt]int{}
 	type mark struct {
 		i       int
 		project string
@@ -280,7 +291,11 @@ func liveMask(lines []Line) []bool {
 		if l.Format != Format || !Known(l.Outcome) {
 			continue
 		}
-		last[l.IntentID] = i
+		call := receipt{id: l.IntentID}
+		if byProject {
+			call.project = l.ProjectID
+		}
+		last[call] = i
 		if l.ResourceID == "" {
 			continue
 		}

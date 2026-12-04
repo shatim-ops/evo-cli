@@ -721,7 +721,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "org_projects",
-			Description: "List Cloud.ru projects visible to the caller (id, name, status, org unit) and the active project (active). Read-only. A key the Organization API lists no projects for (a project-level service account) is not an error: the answer is projects: null, the active project and a note.",
+			Description: "List projects visible to the key (id, name, status, org unit) and the active project. With --allow-project, list all permitted projects the key can see. An unavailable list returns projects: null and a note. active is empty when there is no permitted default.",
 			InputSchema: objSchema(nil),
 		},
 		{
@@ -739,17 +739,17 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "whoami",
-			Description: "Whom the tools work as: profile, masked access key ID, where the key and the project come from (profile, env, project file, flag), the project, the IAM token's expiry and whether it was cached or issued now, visible_projects (absent when the Organization API lists none for the key: not an error), roles on the project with the term of each (roles_note: why they are unknown, or that a role on the organization is not seen here), key_expires_at (key_expires_soon within 5 days: a person issues the next key; key_term_note when unknown). Read-only; IAM is asked for a token only without a valid cached one. Fails with AUTH_REQUIRED, AUTH_FAILED or CONFIG_INVALID. Call it first when calls fail with an authentication error or land in an unexpected project.",
+			Description: "Show the profile, masked access key ID, credential and project sources, project_id, IAM token expiry and cache status. Read-only. roles and key_expires_at describe project access and key expiry (roles_note or key_term_note when unknown). key_expires_soon warns within 5 days. With --allow-project, skip the organization inventory and omit visible_projects. With no permitted default, roles_project_id identifies the project checked. Otherwise visible_projects is available when the organization lists projects. Fails with AUTH_REQUIRED, AUTH_FAILED or CONFIG_INVALID.",
 			InputSchema: objSchema(nil),
 		},
 		{
 			Name:        "doctor",
-			Description: "Check the setup the tools use: the configuration (profile, key and project sources, warnings), whether IAM and Compute APIs are reachable (http_status is what the API root answered: any answer, 404 included, means reachable), the access key (an IAM token), how many projects it sees, its roles (key roles: skip when IAM does not tell, warn with none) and term (key term: warn within 5 days), and what cut calls left: pending operation (warn; one its list settles: .evo/intents file removed, even with --read-only) and foreign intent record (not evo's, kept). Read-only for the cloud. Answers ok and checks ({name, status: ok, warn, fail or skip, detail, http_status}). A failed check fails the call, with the checks in the error: CONFIG_INVALID (configuration or key broken, no project included), API_UNREACHABLE (only connectivity). The CLI's 'evo doctor' also checks its machine's config files and kubectl/helm in PATH.",
+			Description: "Check configuration, IAM and Compute reachability, key roles and expiry, and pending operations. Returns ok and checks with name, status, detail and HTTP status where available. Any response from an API root shows reachability. With --allow-project, check records in their permitted projects and skip the organization inventory. Read-only for the cloud. A verified outcome can close a local intent even with --read-only. A failed check returns checks and an error (CONFIG_INVALID or API_UNREACHABLE). Over HTTP, use whoami or ask the operator to run evo doctor.",
 			InputSchema: objSchema(nil),
 		},
 		{
 			Name:        "history",
-			Description: "Local cloud change journal (.evo/history/): one line per completed call that changes the cloud. Read-only, local: no API call unless check. Answers lines (the last 30 days or since, at most 500: time, tool, project_id, name or target, resource_id, outcome, reason, intent_id) and live: what may still be in the cloud, made and not removed or with an outcome unknown, with check, the read that tells it. A line names a resource as the call did: it does not prove the resource is there or is evo's — read it before acting on it. journal_of is the state folder's base name (the server's over MCP), not a path to read. check reads live lines by id with this key (at most 50) and writes nothing: would_close is what it does not see now, check_result why a line was not read. Codes: the auth group card.",
+			Description: "Read this folder's cloud change journal. lines covers the last 30 days or since (up to 500). live includes older resources and operations with unknown outcomes. Verify a resource before acting on it. journal_of is the folder's base name. No API calls unless check=true, which reads up to 50 cards and reports checked, would_close and check_result without writing changes. With --allow-project, records and checks cover permitted projects. Without an explicit project_id, hidden_without_project counts distinct projectless operations in the window or still live. The auth card explains check_result.",
 
 			InputSchema: objSchema(map[string]any{
 				"since":      withMinLength(strProp("Lines from this date (2026-11-01) or time (2026-11-01T10:00:00Z); default: 30 days back.")),
