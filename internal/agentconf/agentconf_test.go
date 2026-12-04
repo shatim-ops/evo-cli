@@ -56,6 +56,15 @@ func TestJSON(t *testing.T) {
 		{name: "replaced in pretty JSONC: comments inside kept user object value kept", comments: true, state: Replaced,
 			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"old\",\n      /* mine */ \"environment\": {\n        // inner line comment\n        \"FOO\": \"bar\" /* inner block comment */\n      }\n    }\n  }\n}\n",
 			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      /* mine */ \"environment\": {\n        // inner line comment\n        \"FOO\": \"bar\" /* inner block comment */\n      }\n    }\n  }\n}\n"},
+		{name: "replaced in pretty JSONC: inline comments before and after scalar value kept", comments: true, state: Replaced,
+			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"old\",\n      \"disabled\": /* до */ false /* после */,\n      \"timeout\": /* t1 */ 60 // t2\n    }\n  }\n}\n",
+			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      \"disabled\": /* до */ false /* после */,\n      \"timeout\": /* t1 */ 60 // t2\n    }\n  }\n}\n"},
+		{name: "replaced in pretty JSONC: trailing line comment before next user key embeds comma", comments: true, state: Replaced,
+			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"old\",\n      \"disabled\": /* до */ false // после\n      , \"timeout\": 60 /* конец */\n    }\n  }\n}\n",
+			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      \"disabled\": /* до */ false, // после\n      \"timeout\": 60 /* конец */\n    }\n  }\n}\n"},
+		{name: "replaced in compact JSONC: inline comments before and after value kept", comments: true, state: Replaced,
+			old:  "{\"servers\": {\"evo\": {\"command\": \"old\", \"disabled\": /* до */ false /* после */,},},}",
+			want: "{\"servers\": {\"evo\": {\"command\":\"evo\",\"args\":[\"mcp\",\"--toolsets\",\"vm\"],\"disabled\": /* до */ false /* после */},},}"},
 		{name: "JSONC with CRLF: a line comment keeps its line ending", comments: true, state: Added,
 			old:  "{\r\n  \"servers\": {\r\n    \"x\": {\"command\": \"x\"} // mine\r\n  }\r\n}\r\n",
 			want: "{\r\n  \"servers\": {\r\n    \"x\": {\"command\": \"x\"},\r\n    \"evo\": {\r\n      \"command\": \"evo\",\r\n      \"args\": [\r\n        \"mcp\",\r\n        \"--toolsets\",\r\n        \"vm\"\r\n      ]\r\n    } // mine\r\n  }\r\n}\r\n"},
@@ -85,7 +94,7 @@ func TestJSON(t *testing.T) {
 				if err != nil || second.State != Replaced {
 					t.Fatalf("second JSONC replace failed: state %d, err %v, got:\n%s", second.State, err, second.Data)
 				}
-				for _, marker := range []string{"/* mine */", "/* first line", "second line */", "// first note", "// second note", "// inner line comment", "/* inner block comment */"} {
+				for _, marker := range []string{"/* mine */", "/* first line", "second line */", "// first note", "// second note", "// inner line comment", "/* inner block comment */", "/* до */ false /* после */", "/* t1 */ 60 // t2", "// после", "/* конец */"} {
 					if strings.Contains(tc.old, marker) && !strings.Contains(string(second.Data), marker) {
 						t.Errorf("second JSONC replace lost %q:\n%s", marker, second.Data)
 					}

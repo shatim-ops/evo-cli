@@ -961,6 +961,9 @@ func agentHints(p *output.Printer, c agentClient, s agentServer, placeholder boo
 			"Выполните 'evo configure' под тем пользователем, от имени которого агент запускает evo (docs/mcp.md, «Автономный агент только на чтение»)."))
 		return
 	}
+	if len(c.config) > 0 && len(c.files()) == 0 {
+		return
+	}
 	if note := i18n.T(c.noteEN, c.noteRU); note != "" {
 		p.Hint(note)
 	}

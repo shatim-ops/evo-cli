@@ -183,6 +183,11 @@ func holdsEvoEntry(c agentClient, data []byte) bool {
 			if _, hasArgs := fields["args"]; hasArgs {
 				return false
 			}
+			for _, bad := range c.dropOnStdio {
+				if _, hasBad := fields[bad]; hasBad {
+					return false
+				}
+			}
 			cmd, ok := strictJSONStrings(fields["command"])
 			if !ok {
 				return false

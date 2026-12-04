@@ -98,11 +98,13 @@ func JSON(old []byte, servers, name string, e Entry, owned []string, comments bo
 }
 
 // keptMember is a user-owned member of a replaced entry, together with the
-// bytes between the previous separator (or "{") and its key so comments
-// preceding the user's key survive replacement.
+// leading bytes before its key and the trailing inline comment span after its
+// value so comments around the key and value survive replacement.
 type keptMember struct {
 	jsonMember
 	leadStart int
+	tailEnd   int
+	tailLine  bool // tailEnd ends at a // line comment
 }
 
 // usersKeys are the members of the entry m that are not evo's; none when the
@@ -131,7 +133,12 @@ func (d *jsonDoc) usersKeys(m *jsonMember, own map[string]bool) ([]keptMember, e
 			}
 			leadStart = p
 		}
-		keep = append(keep, keptMember{jsonMember: mm, leadStart: leadStart})
+		limit := o.close
+		if i+1 < len(o.members) {
+			limit = o.members[i+1].keyStart
+		}
+		tailEnd, tailLine := d.tailEnd(mm.valEnd, limit)
+		keep = append(keep, keptMember{jsonMember: mm, leadStart: leadStart, tailEnd: tailEnd, tailLine: tailLine})
 	}
 	return keep, nil
 }
@@ -170,8 +177,8 @@ type jsonDoc struct {
 }
 
 type jsonMember struct {
-	key                        string
-	keyStart, valStart, valEnd int
+	key                                  string
+	keyStart, colonEnd, valStart, valEnd int
 }
 
 type jsonObject struct {
@@ -188,9 +195,10 @@ func (d *jsonDoc) object(open int) jsonObject {
 		ke := d.skipString(ks)
 		var key string
 		_ = json.Unmarshal(d.src[ks:ke], &key)
-		vs := d.space(d.space(ke) + 1) // past ":"
+		colon := d.space(ke)
+		vs := d.space(colon + 1) // past ":"
 		ve := d.skipValue(vs)
-		o.members = append(o.members, jsonMember{key: key, keyStart: ks, valStart: vs, valEnd: ve})
+		o.members = append(o.members, jsonMember{key: key, keyStart: ks, colonEnd: colon + 1, valStart: vs, valEnd: ve})
 		i = d.space(ve)
 		if d.src[i] == ',' {
 			i = d.space(i + 1)
@@ -261,15 +269,28 @@ func (d *jsonDoc) replace(m *jsonMember, e Entry, keep []keptMember) []byte {
 	}
 	if !ok {
 		prefix := base[:len(base)-1]
+		prevTailLine := false
 		for i, km := range keep {
+			hasNext := i+1 < len(keep)
+			embedNextComma := hasNext && km.tailLine
 			sep := ","
 			if len(e) == 0 && i == 0 {
 				sep = ""
+			} else if prevTailLine {
+				sep = d.nl
 			}
 			if d.hasComment(km.leadStart, km.keyStart) {
-				sep += string(d.old[km.leadStart:km.keyStart])
+				lead := string(d.old[km.leadStart:km.keyStart])
+				if prevTailLine {
+					lead = strings.TrimPrefix(strings.TrimPrefix(lead, "\r\n"), "\n")
+				}
+				sep += lead
 			}
-			prefix += sep + d.keptText(km, "", false)
+			prefix += sep + d.keptText(km, "", false, embedNextComma)
+			prevTailLine = km.tailLine
+		}
+		if prevTailLine {
+			prefix += d.nl
 		}
 		return splice(d.old, m.valStart, m.valEnd, prefix+"}")
 	}
@@ -279,12 +300,19 @@ func (d *jsonDoc) replace(m *jsonMember, e Entry, keep []keptMember) []byte {
 		prefix = strings.TrimSuffix(base, suffix)
 	}
 	memberInd := ind + d.unit
+	comma := ","
+	if len(e) == 0 {
+		comma = ""
+	}
 	for i, km := range keep {
-		comma := ","
-		if len(e) == 0 && i == 0 {
+		hasNext := i+1 < len(keep)
+		embedNextComma := hasNext && km.tailLine
+		prefix += d.prettyLead(km.leadStart, km.keyStart, comma, memberInd) + d.keptText(km, memberInd, true, embedNextComma)
+		if embedNextComma {
 			comma = ""
+		} else {
+			comma = ","
 		}
-		prefix += d.prettyLead(km.leadStart, km.keyStart, comma, memberInd) + d.keptText(km, memberInd, true)
 	}
 	return splice(d.old, m.valStart, m.valEnd, prefix+suffix)
 }
@@ -293,6 +321,40 @@ func (d *jsonDoc) replace(m *jsonMember, e Entry, keep []keptMember) []byte {
 // blanked out in src.
 func (d *jsonDoc) hasComment(from, to int) bool {
 	return !bytes.Equal(d.old[from:to], d.src[from:to])
+}
+
+// tailEnd returns the offset after any inline comments between valEnd and the
+// member's "," or closing "}" (without consuming the newline before the next
+// key or closing brace), and whether it ends at a // line comment.
+func (d *jsonDoc) tailEnd(valEnd, limit int) (int, bool) {
+	p := valEnd
+	end := valEnd
+	for p < limit {
+		switch {
+		case d.old[p] == ' ' || d.old[p] == '\t':
+			p++
+		case bytes.HasPrefix(d.old[p:], []byte("/*")):
+			closeIdx := bytes.Index(d.old[p+2:limit], []byte("*/"))
+			if closeIdx < 0 {
+				return end, false
+			}
+			p += 2 + closeIdx + 2
+			end = p
+		case bytes.HasPrefix(d.old[p:], []byte("//")):
+			nl := bytes.IndexByte(d.old[p:limit], '\n')
+			if nl < 0 {
+				return limit, true
+			}
+			end = p + nl
+			if end > p && d.old[end-1] == '\r' {
+				end--
+			}
+			return end, true
+		default:
+			return end, false
+		}
+	}
+	return end, false
 }
 
 // prettyLead formats the separator, newline, any preserved comment before a
@@ -314,16 +376,15 @@ func (d *jsonDoc) prettyLead(from, to int, comma, memberInd string) string {
 	return comma + d.nl + memberInd + trimmed
 }
 
-// keptText renders a kept user member, preserving comments inside its value
-// when present.
-func (d *jsonDoc) keptText(km keptMember, ind string, pretty bool) string {
-	if d.hasComment(km.valStart, km.valEnd) {
+// keptText renders a kept user member, preserving comments between ":" and its
+// value, inside its value, and between its value and "," / "}" when present.
+func (d *jsonDoc) keptText(km keptMember, ind string, pretty, embedNextComma bool) string {
+	if d.hasComment(km.colonEnd, km.tailEnd) {
 		k, _ := marshalJSON(km.key, "", "")
-		sep := ": "
-		if !pretty {
-			sep = ":"
+		if embedNextComma {
+			return string(k) + ":" + string(d.old[km.colonEnd:km.valEnd]) + "," + string(d.old[km.valEnd:km.tailEnd])
 		}
-		return string(k) + sep + string(d.old[km.valStart:km.valEnd])
+		return string(k) + ":" + string(d.old[km.colonEnd:km.tailEnd])
 	}
 	return d.member(km.key, json.RawMessage(d.src[km.valStart:km.valEnd]), ind, pretty)
 }

@@ -87,8 +87,9 @@ func (b baseDir) dir() (string, error) {
 }
 
 // clientFile is a file of a client: rel (slash-separated) under base. When alt
-// is set and rel is absent while alt is already on disk (e.g. opencode.jsonc),
-// alt is edited instead of creating a second file beside it.
+// is set and already on disk (e.g. opencode.jsonc, which OpenCode reads after
+// opencode.json so its settings win when both exist), alt is chosen; when alt
+// is absent, rel is used.
 type clientFile struct {
 	base baseDir
 	rel  string
@@ -100,16 +101,13 @@ func (f clientFile) path() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	primary := filepath.Join(dir, filepath.FromSlash(f.rel))
 	if f.alt != "" {
-		if _, err := os.Lstat(primary); os.IsNotExist(err) {
-			alt := filepath.Join(dir, filepath.FromSlash(f.alt))
-			if _, err := os.Lstat(alt); err == nil {
-				return alt, nil
-			}
+		alt := filepath.Join(dir, filepath.FromSlash(f.alt))
+		if _, err := os.Lstat(alt); err == nil {
+			return alt, nil
 		}
 	}
-	return primary, nil
+	return filepath.Join(dir, filepath.FromSlash(f.rel)), nil
 }
 
 // skillFile is where --skill puts the rules: a file all evo's (SKILL.md,
@@ -155,6 +153,12 @@ type agentClient struct {
 	// tokenEnvKey: the client takes the name of the token's variable in
 	// this key instead of a header (Codex: bearer_token_env_var).
 	tokenEnvKey string
+	// dropKeys, dropOnHTTP, dropOnStdio: keys forbidden by the client's
+	// entry schema (always, on an HTTP entry, or on a stdio entry) so a
+	// replacement strips them instead of keeping them as user keys.
+	dropKeys    []string
+	dropOnHTTP  []string
+	dropOnStdio []string
 
 	// fullPath: the client starts evo by the full path of this evo, not
 	// from a PATH — a desktop app does not read the shell's PATH. evo
@@ -248,8 +252,11 @@ var agentClients = []agentClient{
 		},
 		stdioType: "local", commandArgv: true,
 		httpType: "remote", urlKey: "url", httpNoOAuth: true, tokenRef: "{env:%s}",
-		reloadEN: "OpenCode reloads its configuration automatically; if the evo tools do not appear in the session, check /mcps or reload MCP servers.",
-		reloadRU: "OpenCode перечитывает настройки сам; если инструменты evo не появились в сессии, проверьте /mcps или перечитайте MCP-серверы.",
+		dropKeys:    []string{"args"},
+		dropOnHTTP:  []string{"command", "environment", "cwd"},
+		dropOnStdio: []string{"url", "headers", "oauth"},
+		reloadEN:    "OpenCode reloads its configuration automatically; if the evo tools do not appear in the session, check /mcps or reload MCP servers.",
+		reloadRU:    "OpenCode перечитывает настройки сам; если инструменты evo не появились в сессии, проверьте /mcps или перечитайте MCP-серверы.",
 	},
 	{
 		// A desktop app: it reads only the file of the user, and starts evo
@@ -426,12 +433,42 @@ func (c agentClient) render(format configFormat, e agentconf.Entry) []byte {
 }
 
 // merge puts the entry into the client's configuration file old. Only the
-// keys evo writes are evo's: what the user added to the entry stays.
+// keys evo writes (and any keys forbidden by the client's schema for this
+// transport) are replaced: valid user keys stay.
 func (c agentClient) merge(old []byte, e agentconf.Entry) (agentconf.Result, error) {
+	own := c.ownedKeysFor(e)
 	if c.format == formatTOML {
-		return agentconf.TOML(old, []string{c.servers, mcpServerName}, e, c.ownedKeys())
+		return agentconf.TOML(old, []string{c.servers, mcpServerName}, e, own)
 	}
-	return agentconf.JSON(old, c.servers, mcpServerName, e, c.ownedKeys(), c.comments)
+	return agentconf.JSON(old, c.servers, mcpServerName, e, own, c.comments)
+}
+
+// ownedKeysFor are the keys evo owns or strips when merging entry e: the keys
+// evo writes on either transport, plus any keys forbidden by the client's
+// schema on every entry or on e's transport.
+func (c agentClient) ownedKeysFor(e agentconf.Entry) []string {
+	keys := c.ownedKeys()
+	add := func(more []string) {
+		for _, k := range more {
+			if !slices.Contains(keys, k) {
+				keys = append(keys, k)
+			}
+		}
+	}
+	add(c.dropKeys)
+	isHTTP := false
+	for _, f := range e {
+		if f.Key == c.urlKey {
+			isHTTP = true
+			break
+		}
+	}
+	if isHTTP {
+		add(c.dropOnHTTP)
+	} else {
+		add(c.dropOnStdio)
+	}
+	return keys
 }
 
 // ownedKeys are the keys of the client's entry evo writes, of either
