@@ -142,7 +142,12 @@ func TestProjectHistoryReadError(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, failed := r.handlers["history"](t.Context(), nil)
-	if !failed || !strings.Contains(raw, "CONFIG_INVALID") || strings.Contains(raw, dir) || !strings.Contains(raw, "journal") {
+	var answer struct{ Reason, Error, Hint string }
+	if err := json.Unmarshal([]byte(raw), &answer); err != nil {
+		t.Fatal(err)
+	}
+	detail := answer.Error + " " + answer.Hint
+	if !failed || answer.Reason != "CONFIG_INVALID" || strings.Contains(detail, dir) || !strings.Contains(detail, "journal") {
 		t.Fatalf("journal read error disclosed path or lost its cause: %s", raw)
 	}
 }

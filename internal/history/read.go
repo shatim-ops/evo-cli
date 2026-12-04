@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -68,11 +69,18 @@ func ReadAll(dir string, check Check) (Journal, error) {
 // malformed records with an identifiable owner. Anything that cannot be
 // attributed still counts as skipped, so a caller can decline to infer ownership.
 func ReadSelected(dir string, check Check, project func(string) bool) (Journal, error) {
-	entries, err := os.ReadDir(dir)
+	info, err := os.Stat(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return Journal{}, nil
 		}
+		return Journal{}, err
+	}
+	if !info.IsDir() {
+		return Journal{}, &os.PathError{Op: "readdir", Path: dir, Err: syscall.ENOTDIR}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
 		return Journal{}, err
 	}
 	var names []string
