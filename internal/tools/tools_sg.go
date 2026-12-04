@@ -30,33 +30,43 @@ const sgRuleGone = "gone"
 // portGroupPreview identifies the group using the same project filter and
 // the same group record the planner used to select its rules.
 func portGroupPreview(message, project string, group *provision.SecurityGroup) map[string]any {
-	preview := map[string]any{"security_group": group.Name, "security_group_id": group.ID}
+	target := map[string]any{"name": group.Name, "id": group.ID}
+	preview := map[string]any{"security_group": group.Name, "target": target}
 	projectText := i18n.T("unspecified", "не задан")
 	if project != "" {
 		preview["project_id"], preview["project_from"] = project, "request_context"
 		projectText = quoteCloud(project)
 	}
 	zone := i18n.T("not reported", "не указана")
+	zoneRef := map[string]string{}
 	if id := group.AvailabilityZoneID; id != "" {
-		preview["zone_id"], zone = id, quoteCloud(id)
+		zoneRef["id"], zone = id, quoteCloud(id)
 	}
 	if name := group.AvailabilityZoneName; name != "" {
-		preview["zone_name"] = name
+		zoneRef["name"] = name
 		if group.AvailabilityZoneID == "" {
 			zone = quoteCloud(name)
 		} else {
 			zone = fmt.Sprintf("%q (%q)", name, group.AvailabilityZoneID)
 		}
 	}
+	if len(zoneRef) != 0 {
+		target["zone"] = zoneRef
+	}
 	preview["message"] = message + i18n.Tf(" Project (group list request): %s, zone: %s, group ID: %q.",
 		" Проект (запрос списка групп): %s, зона: %s, ID группы: %q.", projectText, zone, group.ID)
 	return preview
 }
 
+type portRuleChange struct {
+	ID   string `json:"id"`
+	Port int    `json:"port"`
+}
+
 // A successful DELETE can leave the rule in "deleting". Verify all
 // accepted requests with one complete read of the group.
-func deletedPortRuleIDs(ctx context.Context, eng *engine.Engine, groupID string, accepted []string) []string {
-	deleted := []string{}
+func deletedPortRules(ctx context.Context, eng *engine.Engine, groupID string, accepted []portRuleChange) []portRuleChange {
+	deleted := []portRuleChange{}
 	if len(accepted) == 0 {
 		return deleted
 	}
@@ -71,9 +81,9 @@ func deletedPortRuleIDs(ctx context.Context, eng *engine.Engine, groupID string,
 		}
 		present[rule.ID] = true
 	}
-	for _, id := range accepted {
-		if !present[id] {
-			deleted = append(deleted, id)
+	for _, rule := range accepted {
+		if !present[rule.ID] {
+			deleted = append(deleted, rule)
 		}
 	}
 	return deleted

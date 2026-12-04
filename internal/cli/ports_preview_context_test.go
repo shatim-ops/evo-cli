@@ -18,7 +18,7 @@ func TestPortsPreviewContextAcrossCLIAndMCP(t *testing.T) {
 	const group = "00000000-0000-0000-0000-0000000000c1"
 	world := withParityWorld(t)
 	t.Setenv("CLOUDRU_REGION", "another-zone")
-	server := parityServers(t).stdio
+	servers := parityServers(t)
 	_, restore := paritySetup["close_ports"](t, world) // one rule for port 80, none for 8080
 	t.Cleanup(restore)
 
@@ -35,20 +35,27 @@ func TestPortsPreviewContextAcrossCLIAndMCP(t *testing.T) {
 					t.Errorf("writes before consent: %v", writes)
 				}
 			})
-			answer := stdioDetails(t, server, op.tool, map[string]any{
+			params := map[string]any{
 				"security_group": group, "ports": []any{op.port}, "cidr": op.cidr,
-			})
-			for key, value := range map[string]string{
+			}
+			answer := stdioDetails(t, servers.stdio, op.tool, params)
+			if http := httpDetails(t, servers.http, op.tool, params); !reflect.DeepEqual(http, answer) {
+				t.Errorf("MCP HTTP differs from stdio: %s", valueDiff(http, answer))
+			}
+			for key, value := range map[string]any{
 				"status": "confirmation_required", "security_group": "SSH-access_ru.AZ-1",
-				"security_group_id": group, "project_id": pvProject, "project_from": "request_context",
-				"zone_name": "ru.AZ-1", "zone_id": pvZone,
+				"project_id": pvProject, "project_from": "request_context",
+				"target": map[string]any{
+					"id": group, "name": "SSH-access_ru.AZ-1",
+					"zone": map[string]any{"id": pvZone, "name": "ru.AZ-1"},
+				},
 			} {
-				if answer[key] != value {
-					t.Errorf("MCP %s = %v, want %q", key, answer[key], value)
+				if !reflect.DeepEqual(answer[key], value) {
+					t.Errorf("MCP %s = %v, want %v", key, answer[key], value)
 				}
 			}
 			marked, _ := answer["_untrusted"].([]any)
-			cloudFields := []string{"security_group", "security_group_id", "project_id", "zone_name", "zone_id", "message"}
+			cloudFields := []string{"security_group", "target", "project_id", "message"}
 			if op.tool == "close_ports" {
 				cloudFields = append(cloudFields, "rules")
 			}

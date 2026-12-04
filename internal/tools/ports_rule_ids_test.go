@@ -6,6 +6,7 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -58,17 +59,21 @@ func (w *portsIDWorld) DeleteSecurityGroupRule(ctx context.Context, groupID, rul
 	return nil
 }
 
-func (w *portsIDWorld) groupIDs(t *testing.T, groupID string) []string {
+func (w *portsIDWorld) groupRules(t *testing.T, groupID string) []portRuleChange {
 	t.Helper()
 	rules, err := w.ListSecurityGroupRules(context.Background(), groupID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var ids []string
+	var pairs []portRuleChange
 	for _, rule := range rules {
-		ids = append(ids, rule.ID)
+		var port int
+		if _, err := fmt.Sscanf(rule.PortRange, "%d:", &port); err != nil {
+			t.Fatal(err)
+		}
+		pairs = append(pairs, portRuleChange{rule.ID, port})
 	}
-	return ids
+	return pairs
 }
 
 func callPortsForIDs(t *testing.T, r *Registry, tool, wantStatus string, ports ...any) map[string]any {
@@ -82,11 +87,14 @@ func callPortsForIDs(t *testing.T, r *Registry, tool, wantStatus string, ports .
 	return m
 }
 
-func assertPortsRuleIDs(t *testing.T, answer map[string]any, field string, want ...string) {
+func assertPortsRuleIDs(t *testing.T, answer map[string]any, field string, want ...portRuleChange) {
 	t.Helper()
-	ids, ok := answer[field].([]any)
-	if !ok || !slices.EqualFunc(ids, want, func(id any, want string) bool { return id == want }) {
-		t.Errorf("%s = %#v, want an array with %q", field, answer[field], want)
+	rules, ok := answer[field].([]any)
+	if !ok || !slices.EqualFunc(rules, want, func(v any, pair portRuleChange) bool {
+		rule, ok := v.(map[string]any)
+		return ok && rule["id"] == pair.ID && rule["port"] == float64(pair.Port)
+	}) {
+		t.Errorf("%s = %#v, want an array with %v", field, answer[field], want)
 	}
 	if answer["security_group_id"] != sgOtherGroup || answer["security_group"] != "db" {
 		t.Errorf("answer does not identify the target group: %v", answer)
@@ -102,25 +110,28 @@ func TestPortsRuleIDs_ChangesAndRepeats(t *testing.T) {
 	w := newPortsIDWorld()
 	reg, _ := sgRegistryOver(t, w)
 	open := callPortsForIDs(t, reg, "open_ports", "ok", 8080, 8080, 8081)
-	created := w.groupIDs(t, sgOtherGroup)
+	created := w.groupRules(t, sgOtherGroup)
 	ports := []string{"8080", "8081"}
-	if len(created) != 2 || slices.Contains(created, sgRuleWeb) || !slices.Equal(stringList(open["opened"]), ports) {
-		t.Fatalf("group has %v after opening two ports: %v", created, open)
+	if len(created) != 2 || created[0].Port != 8080 || created[1].Port != 8081 {
+		t.Fatalf("target group after opening two ports: %v", created)
 	}
-	assertPortsRuleIDs(t, open, "created_rule_ids", created...)
+	if !slices.Equal(stringList(open["opened"]), ports) {
+		t.Fatalf("opened ports: %v", open)
+	}
+	assertPortsRuleIDs(t, open, "created_rules", created...)
 	repeat := callPortsForIDs(t, reg, "open_ports", "ok", 8080, 8081)
-	assertPortsRuleIDs(t, repeat, "created_rule_ids")
-	if !slices.Equal(w.groupIDs(t, sgOtherGroup), created) || w.added() != 2 {
+	assertPortsRuleIDs(t, repeat, "created_rules")
+	if !slices.Equal(w.groupRules(t, sgOtherGroup), created) || w.added() != 2 {
 		t.Fatal("opening an already open port changed its rules")
 	}
 
 	closeAnswer := callPortsForIDs(t, reg, "close_ports", "ok", 8080, 8080, 8081)
-	assertPortsRuleIDs(t, closeAnswer, "deleted_rule_ids", created...)
-	if !slices.Equal(stringList(closeAnswer["closed"]), ports) || len(w.groupIDs(t, sgOtherGroup)) != 0 {
-		t.Fatalf("target rule after close: %v, answer %v", w.groupIDs(t, sgOtherGroup), closeAnswer)
+	assertPortsRuleIDs(t, closeAnswer, "deleted_rules", created...)
+	if !slices.Equal(stringList(closeAnswer["closed"]), ports) || len(w.groupRules(t, sgOtherGroup)) != 0 {
+		t.Fatalf("target rule after close: %v, answer %v", w.groupRules(t, sgOtherGroup), closeAnswer)
 	}
-	assertPortsRuleIDs(t, callPortsForIDs(t, reg, "close_ports", "already_deleted", 8080, 8081), "deleted_rule_ids")
-	if !slices.Equal(w.groupIDs(t, sgZoneGroup), []string{sgRuleWeb}) || w.deleted() != 2 {
+	assertPortsRuleIDs(t, callPortsForIDs(t, reg, "close_ports", "already_deleted", 8080, 8081), "deleted_rules")
+	if !slices.Equal(w.groupRules(t, sgZoneGroup), []portRuleChange{{sgRuleWeb, 8080}}) || w.deleted() != 2 {
 		t.Fatal("closing a port affected the matching rule of another group or sent another DELETE")
 	}
 }
@@ -130,11 +141,11 @@ func TestPortsRuleIDs_Partial(t *testing.T) {
 	w.refuseOpenRange = "8081:8081"
 	reg, _ := sgRegistryOver(t, w)
 	open := callPortsForIDs(t, reg, "open_ports", "partial", 8080, 8081)
-	created := w.groupIDs(t, sgOtherGroup)
-	if len(created) != 1 || !slices.Equal(stringList(open["failed"]), []string{"8081"}) {
+	created := w.groupRules(t, sgOtherGroup)
+	if len(created) != 1 || created[0].Port != 8080 || !slices.Equal(stringList(open["failed"]), []string{"8081"}) {
 		t.Fatalf("group has %v after partial open: %v", created, open)
 	}
-	assertPortsRuleIDs(t, open, "created_rule_ids", created...)
+	assertPortsRuleIDs(t, open, "created_rules", created...)
 
 	// A second exact match in the target group is refused. The port
 	// alone cannot distinguish the two outcomes.
@@ -143,8 +154,8 @@ func TestPortsRuleIDs_Partial(t *testing.T) {
 	w.rules[sgOtherGroup] = append(w.rules[sgOtherGroup], duplicate)
 	w.refuseDeleteID = duplicate.ID
 	closeAnswer := callPortsForIDs(t, reg, "close_ports", "partial", 8080)
-	assertPortsRuleIDs(t, closeAnswer, "deleted_rule_ids", created...)
-	if !slices.Equal(w.groupIDs(t, sgOtherGroup), []string{duplicate.ID}) || !slices.Equal(w.groupIDs(t, sgZoneGroup), []string{sgRuleWeb}) {
+	assertPortsRuleIDs(t, closeAnswer, "deleted_rules", created...)
+	if !slices.Equal(w.groupRules(t, sgOtherGroup), []portRuleChange{{duplicate.ID, 8080}}) || !slices.Equal(w.groupRules(t, sgZoneGroup), []portRuleChange{{sgRuleWeb, 8080}}) {
 		t.Fatal("partial close changed the refused or foreign rule")
 	}
 }
@@ -154,27 +165,27 @@ func TestPortsRuleIDs_NoIDInCreateResponse(t *testing.T) {
 	w.noCreateID = true
 	reg, _ := sgRegistryOver(t, w)
 	open := callPortsForIDs(t, reg, "open_ports", "ok", 8080)
-	if len(w.groupIDs(t, sgOtherGroup)) != 1 || !slices.Equal(stringList(open["opened"]), []string{"8080"}) || open["warning"] == nil {
+	if len(w.groupRules(t, sgOtherGroup)) != 1 || !slices.Equal(stringList(open["opened"]), []string{"8080"}) || open["warning"] == nil {
 		t.Fatalf("accepted create without an ID: %v", open)
 	}
-	assertPortsRuleIDs(t, open, "created_rule_ids")
+	assertPortsRuleIDs(t, open, "created_rules")
 }
 
 func TestPortsRuleIDs_GoneBeforeDelete(t *testing.T) {
 	w := newPortsIDWorld()
 	reg, _ := sgRegistryOver(t, w)
 	callPortsForIDs(t, reg, "open_ports", "ok", 8080)
-	ids := w.groupIDs(t, sgOtherGroup)
-	if len(ids) != 1 {
-		t.Fatal(ids)
+	rules := w.groupRules(t, sgOtherGroup)
+	if len(rules) != 1 {
+		t.Fatal(rules)
 	}
-	w.goneOnDeleteID = ids[0]
+	w.goneOnDeleteID = rules[0].ID
 	closeAnswer := callPortsForIDs(t, reg, "close_ports", "ok", 8080)
-	assertPortsRuleIDs(t, closeAnswer, "deleted_rule_ids")
+	assertPortsRuleIDs(t, closeAnswer, "deleted_rules")
 	if !slices.Equal(stringList(closeAnswer["closed"]), []string{"8080"}) {
 		t.Errorf("a port gone before the DELETE should still be closed: %v", closeAnswer)
 	}
-	if len(w.groupIDs(t, sgOtherGroup)) != 0 || !slices.Equal(w.groupIDs(t, sgZoneGroup), []string{sgRuleWeb}) {
+	if len(w.groupRules(t, sgOtherGroup)) != 0 || !slices.Equal(w.groupRules(t, sgZoneGroup), []portRuleChange{{sgRuleWeb, 8080}}) {
 		t.Fatal("expected only the foreign rule to remain")
 	}
 }
@@ -186,24 +197,37 @@ func TestPortsRuleIDs_StillDeleting(t *testing.T) {
 	callPortsForIDs(t, reg, "open_ports", "ok", 8080)
 	for range 2 {
 		answer := callPortsForIDs(t, reg, "close_ports", "ok", 8080)
-		assertPortsRuleIDs(t, answer, "deleted_rule_ids")
+		assertPortsRuleIDs(t, answer, "deleted_rules")
 		if answer["warning"] == nil {
 			t.Errorf("no explanation of the unconfirmed deletion: %v", answer)
 		}
 	}
-	if w.deleted() != 1 || len(w.groupIDs(t, sgOtherGroup)) != 1 || w.rules[sgOtherGroup][0].State != "deleting" {
+	if w.deleted() != 1 || len(w.groupRules(t, sgOtherGroup)) != 1 || w.rules[sgOtherGroup][0].State != "deleting" {
 		t.Fatal("expected an accepted DELETE with its rule still present")
 	}
 }
 
 func TestPortGroupPreview_OnlyReportedZoneFields(t *testing.T) {
-	for _, tc := range []struct{ id, name string }{{}, {"zone-id", ""}, {"", "zone-name"}} {
+	for _, tc := range []struct{ id, name string }{{}, {"zone-id", ""}, {"", "zone-name"}, {"zone-id", "zone-name"}} {
 		group := &provision.SecurityGroup{ID: sgOtherGroup, Name: "db", AvailabilityZoneID: tc.id, AvailabilityZoneName: tc.name}
-		preview := portGroupPreview("", "", group)
-		for key, want := range map[string]string{"zone_name": tc.name, "zone_id": tc.id, "project_id": "", "project_from": ""} {
-			got, present := preview[key]
+		preview := decode(t, toJSON(portGroupPreview("", "", group)))
+		target, _ := preview["target"].(map[string]any)
+		if target["id"] != group.ID || target["name"] != group.Name {
+			t.Fatalf("unexpected target group: %v", preview)
+		}
+		zone, ok := target["zone"].(map[string]any)
+		if _, present := target["zone"]; present != (tc.id != "" || tc.name != "") || present && !ok {
+			t.Fatalf("unexpected target zone (%q, %q): %v", tc.id, tc.name, target)
+		}
+		for key, want := range map[string]string{"id": tc.id, "name": tc.name} {
+			got, present := zone[key]
 			if present != (want != "") || present && got != want {
 				t.Errorf("zone (%q, %q): %s = %v, present %t", tc.id, tc.name, key, got, present)
+			}
+		}
+		for _, key := range []string{"project_id", "project_from"} {
+			if _, present := preview[key]; present {
+				t.Errorf("%s present with no request project: %v", key, preview)
 			}
 		}
 	}
