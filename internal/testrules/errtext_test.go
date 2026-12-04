@@ -1,0 +1,1546 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package testrules
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+	"unicode"
+)
+
+const (
+	cliErrorsImport = "github.com/shatim-ops/evo-cli/internal/errors"
+	i18nImport      = "github.com/shatim-ops/evo-cli/internal/i18n"
+)
+
+var (
+	errorTextTerm  = regexp.MustCompile(`--?[A-Za-z][A-Za-z0-9_-]*|\b(API|HTTP|HTTPS|ID|UUID|DNS|VM|CPU|SSH|TCP|TLS|JSON|YAML|EOF|IP|IPv4|IPv6|VPC|URL|URI|CIDR|IAM|S3|RAM|GB|MB|KB|SSL|CA|MCP|CLI|SQL|CRUD)\b`)
+	proseWord      = regexp.MustCompile(`[A-Za-z]{2,}`)
+	errTextProduct = regexp.MustCompile(`\b(?:Managed Kubernetes|Container Apps?|Object Storage|Certificate Manager|Let's Encrypt|Evolution DNS|Virtual Machine|Security Group|Floating IP|Service Account|Cloud\.ru|OpenCode|GitHub|PostgreSQL|Kafka|Redis|Docker|Compose|Kubernetes|Ubuntu|Linux|macOS|Windows)\b|"Temporary failure in name resolution"`)
+	errTextURL     = regexp.MustCompile(`https?://\S+`)
+	errTextCommand = regexp.MustCompile(`'%s(?:\s+(?:configure|list|login|doctor|deploy|destroy|status|vm|vpc|disk|image|s3|pg|redis|kafka|k8s|ca|dns|nlb|sg|snat|secret|cert|backup|billing|finops|audit|monitoring|marketplace|stack|project|org|iam|tools|agent|mcp|cleanup|whoami|verify|logs|version|completion|help))+'|\b(?:openssl rand -hex 32|docker compose up|docker login|compose up|helm install|kubectl get pods -A)\b|\bevo(?:\s+(?:(?:init|diag|on|off|list-zones|deploy|destroy|vm|vpc|disk|image|s3|pg|redis|kafka|k8s|ca|dns|nlb|sg|snat|secret|cert|backup|billing|finops|audit|monitoring|marketplace|stack|project|org|iam|tools|agent|mcp|cleanup|configure|login|logout|whoami|doctor|status|history|verify|logs|version|completion|help|list|get|create|delete|update|start|stop|reboot|resize|attach|detach|apply|plan|use|setup|skill|describe|keys|receipts|resolve|subnets|fips|open-ports|close-ports|user-create|operation|--?[a-z0-9_-]+)\b|<[a-z][a-z0-9_.-]*>))+`)
+	errContraction = strings.NewReplacer("'", "", "’", "")
+)
+
+// englishWraps are the packages whose %w wraps are still English only, each
+// with why it stays. The list only shrinks: a wrap elsewhere fails the test,
+// and so does a line whose package has no English %w wrap left.
+// Closes by 1.10.
+var englishWraps = map[string]string{
+	"internal/mcp": "stays: the MCP server speaks English (internal/cli/mcp.go sets i18n.EN; D6)",
+}
+
+// englishOnlyErrorTexts lists the exact documented error texts outside
+// internal/mcp that never reach the Russian CLI surface (D6):
+//   - internal/cli/mcp.go:checkAllowedProject runs only under runMCP after
+//     i18n.SetLang(i18n.EN);
+//   - internal/login/idtoken.go:Config.jwk is an unexported helper whose error
+//     text is discarded by verifyIDToken in favor of localized eIDToken.
+//
+// Any new English text in either function, any extra occurrence, any stale
+// entry, or any cloud status format ("... API %d") fails the test.
+var englishOnlyErrorTexts = map[string]int{
+	"internal/cli/mcp.go\tcheckAllowedProject\thint\tThe server has no project of its own: pass project_id (one of %s) where the tool takes one.": 1,
+	"internal/cli/mcp.go\tcheckAllowedProject\thint\tThe server runs with --allow-project %s; ask its operator to add the project.":               1,
+	"internal/cli/mcp.go\tcheckAllowedProject\tmessage\t(not set)":                                                                                1,
+	"internal/cli/mcp.go\tcheckAllowedProject\tmessage\tproject %s is not allowed on this server":                                                 1,
+	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwk":                                                                                         1,
+	"internal/login/idtoken.go\tConfig.jwk\tmessage\tjwks":                                                                                        1,
+	"internal/login/idtoken.go\tConfig.jwk\tmessage\tno key ":                                                                                     1,
+}
+
+func cloudStatusFormat(s string) bool {
+	return strings.Contains(s, " API %d") || strings.HasPrefix(s, "API %d")
+}
+
+// D6 (docs/exit-codes.md): evo's own text in errors, hints and
+// Error() methods speaks the CLI's language, with or without %w, including
+// text passed through local or package variables, nested fmt.Sprint/Sprintf/
+// Fprintf calls, strings.Join (elements and separator), and strings.Builder.
+// Service status envelopes ("<svc> API %d") belong only in internal/errors.
+func TestErrorWrapsSpeakCLILanguage(t *testing.T) {
+	root := filepath.Join("..", "..")
+	counts := make(map[string]int)
+	englishWrapLeft := make(map[string]int)
+	englishOnlyCounts := make(map[string]int)
+
+	for _, dir := range []string{"cmd", "internal"} {
+		byDir := map[string][]string{}
+		err := filepath.WalkDir(filepath.Join(root, dir), func(name string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				return err
+			}
+			pkgDir := filepath.Dir(name)
+			byDir[pkgDir] = append(byDir[pkgDir], name)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		dirs := make([]string, 0, len(byDir))
+		for d := range byDir {
+			dirs = append(dirs, d)
+		}
+		sort.Strings(dirs)
+
+		for _, pkgDir := range dirs {
+			files := byDir[pkgDir]
+			sort.Strings(files)
+			relDir, err := filepath.Rel(root, pkgDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			relDir = filepath.ToSlash(relDir)
+
+			fset := token.NewFileSet()
+			parsed := make([]*ast.File, 0, len(files))
+			rels := make([]string, 0, len(files))
+			for _, name := range files {
+				f, err := parser.ParseFile(fset, name, nil, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rel, err := filepath.Rel(root, name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				parsed = append(parsed, f)
+				rels = append(rels, filepath.ToSlash(rel))
+			}
+
+			pkgScope := collectPkgExprs(parsed)
+			for i, f := range parsed {
+				rel := rels[i]
+				imports := errorTextImports(f)
+				for _, decl := range f.Decls {
+					owner := declOwner(decl)
+					if englishWraps[relDir] != "" {
+						englishWrapLeft[relDir] += countEnglishWraps(imports, decl)
+					}
+					checkErrorText(imports, pkgScope, decl, relDir, rel, owner, func(kind, msg string, pos token.Pos) {
+						key := strings.Join([]string{rel, owner, kind, msg}, "\t")
+						if kind != "cloud status" && englishOnlyErrorTexts[key] > 0 {
+							englishOnlyCounts[key]++
+							if englishOnlyCounts[key] <= englishOnlyErrorTexts[key] {
+								return
+							}
+						}
+						counts[key]++
+						if counts[key] > inheritedErrorText[key] {
+							t.Errorf("%s: D6: localize error text or move cloud status format into internal/errors: %q",
+								errorTextLocation(root, fset, pos), key)
+						}
+					})
+				}
+			}
+		}
+	}
+
+	keys := make([]string, 0, len(inheritedErrorText))
+	for k := range inheritedErrorText {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		n := inheritedErrorText[k]
+		if n <= 0 || counts[k] < n {
+			t.Errorf("D6: remove fixed occurrence from inheritedErrorText: %q (found %d, allowed %d)", k, counts[k], n)
+		}
+	}
+
+	wrapPkgs := make([]string, 0, len(englishWraps))
+	for pkg := range englishWraps {
+		wrapPkgs = append(wrapPkgs, pkg)
+	}
+	sort.Strings(wrapPkgs)
+	for _, pkg := range wrapPkgs {
+		if englishWrapLeft[pkg] == 0 {
+			t.Errorf("D6: englishWraps names %s, which has no English wrap left: remove the line", pkg)
+		}
+	}
+
+	exemptTexts := make([]string, 0, len(englishOnlyErrorTexts))
+	for k := range englishOnlyErrorTexts {
+		exemptTexts = append(exemptTexts, k)
+	}
+	sort.Strings(exemptTexts)
+	for _, k := range exemptTexts {
+		n := englishOnlyErrorTexts[k]
+		if n <= 0 || englishOnlyCounts[k] < n {
+			t.Errorf("D6: remove fixed occurrence from englishOnlyErrorTexts: %q (found %d, allowed %d)", k, englishOnlyCounts[k], n)
+		}
+	}
+}
+
+func errorTextLocation(root string, fset *token.FileSet, pos token.Pos) string {
+	at := fset.Position(pos)
+	if rel, err := filepath.Rel(root, at.Filename); err == nil {
+		at.Filename = filepath.ToSlash(rel)
+	}
+	at.Column = 0
+	return at.String()
+}
+
+// countEnglishWraps counts fmt.Errorf calls with %w and an English literal
+// format (or copied English in i18n.T/Tf) so englishWraps entries fail when
+// their package no longer has any English %w wrap left.
+func countEnglishWraps(imports map[string]string, decl ast.Decl) int {
+	n := 0
+	ast.Inspect(decl, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallExpr)
+		if !ok || len(call.Args) == 0 {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Errorf" {
+			return true
+		}
+		id, ok := sel.X.(*ast.Ident)
+		if !ok || imports[id.Name] != "fmt" {
+			return true
+		}
+		arg := call.Args[0]
+		translated := false
+		if tr, ok := arg.(*ast.CallExpr); ok && len(tr.Args) > 1 {
+			if tsel, ok := tr.Fun.(*ast.SelectorExpr); ok && (tsel.Sel.Name == "T" || tsel.Sel.Name == "Tf") {
+				if tid, ok := tsel.X.(*ast.Ident); ok && imports[tid.Name] == i18nImport {
+					ru, ok := tr.Args[1].(*ast.BasicLit)
+					if !ok || ru.Kind != token.STRING {
+						return true
+					}
+					arg, translated = ru, true
+				}
+			}
+		}
+		lit, ok := arg.(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return true
+		}
+		format, err := strconv.Unquote(lit.Value)
+		if err != nil || !strings.Contains(format, "%w") {
+			return true
+		}
+		if translated && cyrillic.MatchString(format) {
+			return true
+		}
+		prose := wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(format, " "), " ")
+		if wrapWord.MatchString(prose) {
+			n++
+		}
+		return true
+	})
+	return n
+}
+
+func declOwner(decl ast.Decl) string {
+	fn, ok := decl.(*ast.FuncDecl)
+	if !ok {
+		return ""
+	}
+	owner := fn.Name.Name
+	if fn.Recv != nil && len(fn.Recv.List) > 0 {
+		recv := fn.Recv.List[0].Type
+		if ptr, ok := recv.(*ast.StarExpr); ok {
+			recv = ptr.X
+		}
+		if idx, ok := recv.(*ast.IndexExpr); ok {
+			recv = idx.X
+		}
+		if idxList, ok := recv.(*ast.IndexListExpr); ok {
+			recv = idxList.X
+		}
+		if typ, ok := recv.(*ast.Ident); ok {
+			owner = typ.Name + "." + owner
+		}
+	}
+	return owner
+}
+
+// errorTextImports maps each local import identifier to its full import path,
+// distinguishing stdlib errors.New from internal/errors constructors even under aliases.
+func errorTextImports(f *ast.File) map[string]string {
+	imports := map[string]string{}
+	for _, spec := range f.Imports {
+		p, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			continue
+		}
+		name := path.Base(p)
+		if spec.Name != nil {
+			name = spec.Name.Name
+		}
+		imports[name] = p
+	}
+	return imports
+}
+
+type scopedExpr struct {
+	expr  ast.Expr
+	scope *exprScope
+}
+
+type pkgExprs struct {
+	decls         map[string]bool
+	exprs         map[string][]scopedExpr
+	builderWrites map[string][]scopedExpr
+}
+
+func collectPkgExprs(files []*ast.File) *pkgExprs {
+	p := &pkgExprs{
+		decls:         map[string]bool{},
+		exprs:         map[string][]scopedExpr{},
+		builderWrites: map[string][]scopedExpr{},
+	}
+	for _, f := range files {
+		imports := errorTextImports(f)
+		// Preserve each file's import aliases (e.g. import label "fmt") so
+		// cross-file package-var initializers resolve calls with their defining
+		// file's imports rather than the caller file's imports.
+		fileScope := &exprScope{
+			imports: imports,
+			pkg:     p,
+			root:    newLexicalScope(nil),
+			scopeOf: map[ast.Node]*lexicalScope{},
+		}
+		for _, decl := range f.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || (gd.Tok != token.CONST && gd.Tok != token.VAR) {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, n := range vs.Names {
+					if n.Name == "_" {
+						continue
+					}
+					p.decls[n.Name] = true
+					if len(vs.Values) == len(vs.Names) {
+						p.exprs[n.Name] = append(p.exprs[n.Name], scopedExpr{expr: vs.Values[i], scope: fileScope})
+					}
+				}
+			}
+		}
+	}
+	// Collect assignments and builder writes to package-level variables from
+	// init() and other functions (when not shadowed by a local declaration).
+	for _, f := range files {
+		imports := errorTextImports(f)
+		for _, decl := range f.Decls {
+			if _, ok := decl.(*ast.FuncDecl); !ok {
+				continue
+			}
+			sc := newExprScope(imports, p, decl, true)
+			_ = sc
+		}
+	}
+	return p
+}
+
+type lexicalScope struct {
+	parent        *lexicalScope
+	declPos       map[string]token.Pos
+	exprs         map[string][]localWrite
+	builderWrites map[string][]ast.Expr
+	repeated      sourceSpan
+	excluded      sourceSpan
+	closure       *ast.FuncLit
+}
+
+type sourceSpan struct{ start, end token.Pos }
+
+func (r sourceSpan) contains(p token.Pos) bool { return r.start <= p && p <= r.end }
+
+type localWrite struct {
+	value    ast.Expr
+	block    *lexicalScope
+	end      token.Pos
+	additive bool
+}
+
+func newLexicalScope(parent *lexicalScope) *lexicalScope {
+	block := &lexicalScope{
+		parent:        parent,
+		declPos:       map[string]token.Pos{},
+		exprs:         map[string][]localWrite{},
+		builderWrites: map[string][]ast.Expr{},
+	}
+	if parent != nil {
+		block.closure = parent.closure
+	}
+	return block
+}
+
+func (l *lexicalScope) declare(name string, pos token.Pos) {
+	if name == "_" {
+		return
+	}
+	if prev, ok := l.declPos[name]; !ok || pos < prev {
+		l.declPos[name] = pos
+	}
+}
+
+func (l *lexicalScope) lookup(name string, usePos token.Pos) *lexicalScope {
+	for cur := l; cur != nil; cur = cur.parent {
+		if pos, ok := cur.declPos[name]; ok && (usePos == token.NoPos || pos <= usePos) {
+			return cur
+		}
+	}
+	return nil
+}
+
+type scopeKey struct {
+	scope *lexicalScope
+	name  string
+	use   token.Pos
+}
+
+type exprScope struct {
+	imports map[string]string
+	pkg     *pkgExprs
+	root    *lexicalScope
+	scopeOf map[ast.Node]*lexicalScope
+}
+
+func (s *exprScope) scopeFor(n ast.Node) *lexicalScope {
+	if sc := s.scopeOf[n]; sc != nil {
+		return sc
+	}
+	return s.root
+}
+
+// A plain assignment in an enclosing block supersedes earlier values.
+// Conditional writes and += can leave the preceding value in the error.
+func (s *exprScope) localValues(owner *lexicalScope, id *ast.Ident) []ast.Expr {
+	writes := owner.exprs[id.Name]
+	use, scope := id.Pos(), s.scopeFor(id)
+	var last token.Pos
+	var repeats, excluded []sourceSpan
+	for block := scope; block != nil && block.closure == scope.closure; block = block.parent {
+		for _, w := range writes {
+			if w.block == block && !w.additive && w.end <= use && w.end > last {
+				last = w.end
+			}
+		}
+		if block.repeated.contains(use) {
+			repeats = append(repeats, block.repeated)
+		}
+		if block.excluded.end != token.NoPos {
+			excluded = append(excluded, block.excluded)
+		}
+		if block == owner {
+			break
+		}
+	}
+	var values []ast.Expr
+	for _, w := range writes {
+		before := last <= w.end && w.end <= use && !slices.ContainsFunc(excluded, func(r sourceSpan) bool {
+			return r.contains(w.end)
+		})
+		// The preceding iteration can have taken another branch. An overwrite
+		// before this use in the current iteration cuts off that path.
+		carried := slices.ContainsFunc(repeats, func(r sourceSpan) bool {
+			return last < r.start && r.contains(w.end)
+		})
+		// A closure reads captured variables when called. Its source position
+		// alone cannot order writes in the enclosing function or another closure.
+		captured := w.block.closure != scope.closure && (scope.closure != owner.closure && last == token.NoPos ||
+			w.block.closure != nil && w.block.closure.Pos() < use)
+		if before || carried || captured {
+			values = append(values, w.value)
+		}
+	}
+	return values
+}
+
+func (s *exprScope) callName(c *ast.CallExpr) string {
+	sel, ok := c.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return ""
+	}
+	id, ok := sel.X.(*ast.Ident)
+	if !ok || s.scopeFor(id).lookup(id.Name, id.Pos()) != nil {
+		return ""
+	}
+	pkgPath := s.imports[id.Name]
+	if pkgPath == "" {
+		return ""
+	}
+	return pkgPath + "." + sel.Sel.Name
+}
+
+func (s *exprScope) recordFieldList(sc *lexicalScope, fl *ast.FieldList) {
+	if fl == nil {
+		return
+	}
+	for _, f := range fl.List {
+		for _, name := range f.Names {
+			s.scopeOf[name] = sc
+			sc.declare(name.Name, name.Pos())
+		}
+	}
+}
+
+func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recordPkgWrites bool) *exprScope {
+	root := newLexicalScope(nil)
+	s := &exprScope{
+		imports: imports,
+		pkg:     pkg,
+		root:    root,
+		scopeOf: map[ast.Node]*lexicalScope{},
+	}
+	var calls []*ast.CallExpr
+	var walk func(node ast.Node, cur *lexicalScope)
+	walk = func(node ast.Node, cur *lexicalScope) {
+		if node == nil {
+			return
+		}
+		switch n := node.(type) {
+		case *ast.FuncDecl:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			s.recordFieldList(sc, n.Recv)
+			s.recordFieldList(sc, n.Type.Params)
+			s.recordFieldList(sc, n.Type.Results)
+			if n.Body != nil {
+				walk(n.Body, sc)
+			}
+			return
+		case *ast.FuncLit:
+			sc := newLexicalScope(cur)
+			sc.closure = n
+			sc.repeated = sourceSpan{n.Body.Pos(), n.Body.End()}
+			s.scopeOf[n] = sc
+			s.recordFieldList(sc, n.Type.Params)
+			s.recordFieldList(sc, n.Type.Results)
+			if n.Body != nil {
+				walk(n.Body, sc)
+			}
+			return
+		case *ast.BlockStmt:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			var priorCases sourceSpan
+			for _, st := range n.List {
+				walk(st, sc)
+				if clause, ok := st.(*ast.CaseClause); ok {
+					if priorCases.start == token.NoPos {
+						priorCases.start = clause.Pos()
+					}
+					s.scopeOf[clause].excluded = priorCases
+					if len(clause.Body) > 0 {
+						if b, ok := clause.Body[len(clause.Body)-1].(*ast.BranchStmt); ok && b.Tok == token.FALLTHROUGH {
+							continue
+						}
+					}
+					priorCases.end = clause.End()
+				}
+			}
+			return
+		case *ast.IfStmt:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			walk(n.Init, sc)
+			walk(n.Cond, sc)
+			walk(n.Body, sc)
+			walk(n.Else, sc)
+			if n.Else != nil {
+				s.scopeOf[n.Else].excluded = sourceSpan{n.Body.Pos(), n.Body.End()}
+			}
+			return
+		case *ast.ForStmt:
+			sc := newLexicalScope(cur)
+			sc.repeated = sourceSpan{n.Pos(), n.End()}
+			if n.Init != nil {
+				sc.repeated.start = n.Init.End() + 1
+			}
+			s.scopeOf[n] = sc
+			walk(n.Init, sc)
+			walk(n.Cond, sc)
+			walk(n.Post, newLexicalScope(sc))
+			walk(n.Body, sc)
+			return
+		case *ast.RangeStmt:
+			sc := newLexicalScope(cur)
+			sc.repeated = sourceSpan{n.Body.Pos(), n.Body.End()}
+			s.scopeOf[n] = sc
+			walk(n.X, cur)
+			if n.Tok == token.DEFINE {
+				if id, ok := n.Key.(*ast.Ident); ok {
+					sc.declare(id.Name, n.Body.Pos())
+				}
+				if id, ok := n.Value.(*ast.Ident); ok {
+					sc.declare(id.Name, n.Body.Pos())
+				}
+			}
+			walk(n.Key, sc)
+			walk(n.Value, sc)
+			walk(n.Body, sc)
+			return
+		case *ast.SwitchStmt:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			walk(n.Init, sc)
+			walk(n.Tag, sc)
+			walk(n.Body, sc)
+			return
+		case *ast.TypeSwitchStmt:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			walk(n.Init, sc)
+			walk(n.Assign, sc)
+			walk(n.Body, sc)
+			return
+		case *ast.CaseClause:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			for _, e := range n.List {
+				walk(e, sc)
+			}
+			for _, st := range n.Body {
+				walk(st, sc)
+			}
+			return
+		case *ast.CommClause:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			walk(n.Comm, sc)
+			for _, st := range n.Body {
+				walk(st, sc)
+			}
+			return
+		}
+
+		s.scopeOf[node] = cur
+		switch n := node.(type) {
+		case *ast.ValueSpec:
+			for _, v := range n.Values {
+				walk(v, cur)
+			}
+			for i, name := range n.Names {
+				s.scopeOf[name] = cur
+				if name.Name == "_" {
+					continue
+				}
+				cur.declare(name.Name, n.End())
+				if len(n.Values) == len(n.Names) {
+					cur.exprs[name.Name] = append(cur.exprs[name.Name], localWrite{value: n.Values[i], block: cur, end: n.End()})
+				}
+			}
+			return
+		case *ast.AssignStmt:
+			for _, rhs := range n.Rhs {
+				walk(rhs, cur)
+			}
+			if n.Tok == token.DEFINE {
+				for _, lhs := range n.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
+						// In Go, := introduces a new local unless already declared
+						// earlier in the exact same block. Its scope starts after
+						// the AssignStmt so RHS refers to any outer variable.
+						if prev, exists := cur.declPos[id.Name]; !exists || prev > n.Pos() {
+							cur.declare(id.Name, n.End())
+						}
+					}
+				}
+			}
+			for _, lhs := range n.Lhs {
+				walk(lhs, cur)
+			}
+			if len(n.Lhs) == len(n.Rhs) && (n.Tok == token.DEFINE || n.Tok == token.ASSIGN || n.Tok == token.ADD_ASSIGN) {
+				for i, lhs := range n.Lhs {
+					id, ok := lhs.(*ast.Ident)
+					if !ok || id.Name == "_" {
+						continue
+					}
+					owner := cur
+					if n.Tok != token.DEFINE {
+						owner = cur.lookup(id.Name, id.Pos())
+					}
+					if owner != nil {
+						w := localWrite{value: n.Rhs[i], block: cur, end: n.End(), additive: n.Tok == token.ADD_ASSIGN}
+						owner.exprs[id.Name] = append(owner.exprs[id.Name], w)
+					} else if recordPkgWrites && pkg != nil && pkg.decls[id.Name] {
+						pkg.exprs[id.Name] = append(pkg.exprs[id.Name], scopedExpr{expr: n.Rhs[i], scope: s})
+					}
+				}
+			}
+			return
+		case *ast.CallExpr:
+			calls = append(calls, n)
+		}
+
+		ast.Inspect(node, func(child ast.Node) bool {
+			if child == nil || child == node {
+				return true
+			}
+			walk(child, cur)
+			return false
+		})
+	}
+	walk(decl, root)
+
+	for _, n := range calls {
+		if sel, ok := n.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "WriteString" && len(n.Args) == 1 {
+			if id, ok := sel.X.(*ast.Ident); ok {
+				if owner := s.scopeFor(id).lookup(id.Name, id.Pos()); owner != nil {
+					owner.builderWrites[id.Name] = append(owner.builderWrites[id.Name], n.Args[0])
+				} else if recordPkgWrites && pkg != nil && pkg.decls[id.Name] {
+					pkg.builderWrites[id.Name] = append(pkg.builderWrites[id.Name], scopedExpr{expr: n.Args[0], scope: s})
+				}
+			}
+		}
+		callee := s.callName(n)
+		if (callee == "fmt.Fprintf" || callee == "fmt.Fprint" || callee == "fmt.Fprintln") && len(n.Args) >= 2 {
+			target := n.Args[0]
+			if u, ok := target.(*ast.UnaryExpr); ok && u.Op == token.AND {
+				target = u.X
+			}
+			if id, ok := target.(*ast.Ident); ok {
+				var written []ast.Expr
+				if callee == "fmt.Fprintf" {
+					// Keep the whole fmt.Fprintf call so extractLiterals inspects
+					// both format (Args[1]) and interpolated arguments (Args[2:]).
+					written = []ast.Expr{n}
+				} else {
+					written = n.Args[1:]
+				}
+				if owner := s.scopeFor(id).lookup(id.Name, id.Pos()); owner != nil {
+					owner.builderWrites[id.Name] = append(owner.builderWrites[id.Name], written...)
+				} else if recordPkgWrites && pkg != nil && pkg.decls[id.Name] {
+					for _, w := range written {
+						pkg.builderWrites[id.Name] = append(pkg.builderWrites[id.Name], scopedExpr{expr: w, scope: s})
+					}
+				}
+			}
+		}
+	}
+	return s
+}
+
+// constString folds string literals, constant concatenations, and single-value
+// local/package constants. Used for cloud status format detection and map keys.
+func (s *exprScope) constString(expr ast.Expr, seen map[scopeKey]bool) (string, bool) {
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		if e.Kind == token.STRING {
+			v, err := strconv.Unquote(e.Value)
+			return v, err == nil
+		}
+	case *ast.BinaryExpr:
+		if e.Op == token.ADD {
+			a, okA := s.constString(e.X, seen)
+			b, okB := s.constString(e.Y, seen)
+			return a + b, okA && okB
+		}
+	case *ast.ParenExpr:
+		return s.constString(e.X, seen)
+	case *ast.Ident:
+		owner := s.scopeFor(e).lookup(e.Name, e.Pos())
+		key := scopeKey{scope: owner, name: e.Name, use: e.Pos()}
+		if seen[key] {
+			return "", false
+		}
+		seen[key] = true
+		defer delete(seen, key)
+		if owner != nil {
+			if exprs := s.localValues(owner, e); len(exprs) == 1 {
+				return s.constString(exprs[0], seen)
+			}
+			return "", false
+		}
+		if s.pkg != nil {
+			if exprs := s.pkg.exprs[e.Name]; len(exprs) == 1 {
+				target := s
+				if exprs[0].scope != nil {
+					target = exprs[0].scope
+				}
+				return target.constString(exprs[0].expr, seen)
+			}
+		}
+	}
+	return "", false
+}
+
+// formatHasText reports whether expr resolves to a format string that already
+// carries localized Russian text or English prose (as opposed to a pass-through
+// verb like "%s" or "%s: %w").
+func (s *exprScope) formatHasText(expr ast.Expr) bool {
+	has := false
+	s.extractLiterals(expr, false, false, map[scopeKey]bool{}, func(msg string, _ token.Pos, _, _ bool) {
+		if cyrillic.MatchString(msg) || hasEnglishProse(msg, false, false) {
+			has = true
+		}
+	})
+	return has
+}
+
+// extractLiterals walks expr, resolving local/package variables, string
+// concatenations, i18n.T/Tf Russian branches, fmt.Sprint/Sprintf/Sprintln/
+// Fprintf, strings.Join (elements and separator), and strings.Builder writes.
+func (s *exprScope) extractLiterals(
+	expr ast.Expr,
+	inFormatArg bool,
+	inI18n bool,
+	seen map[scopeKey]bool,
+	emit func(msg string, pos token.Pos, formattedArg, fromI18n bool),
+) {
+	if expr == nil {
+		return
+	}
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		if e.Kind == token.STRING {
+			if v, err := strconv.Unquote(e.Value); err == nil {
+				emit(v, e.Pos(), inFormatArg, inI18n)
+			}
+		}
+	case *ast.ParenExpr:
+		s.extractLiterals(e.X, inFormatArg, inI18n, seen, emit)
+	case *ast.BinaryExpr:
+		if e.Op == token.ADD {
+			a, okA := s.constString(e.X, map[scopeKey]bool{})
+			b, okB := s.constString(e.Y, map[scopeKey]bool{})
+			if okA && okB && shouldFoldConcat(a, b) {
+				emit(a+b, e.Pos(), inFormatArg, inI18n)
+				return
+			}
+			s.extractLiterals(e.X, inFormatArg, inI18n, seen, emit)
+			s.extractLiterals(e.Y, inFormatArg, inI18n, seen, emit)
+		}
+	case *ast.Ident:
+		owner := s.scopeFor(e).lookup(e.Name, e.Pos())
+		key := scopeKey{scope: owner, name: e.Name, use: e.Pos()}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		defer delete(seen, key)
+		if owner != nil {
+			for _, rhs := range s.localValues(owner, e) {
+				s.extractLiterals(rhs, inFormatArg, inI18n, seen, emit)
+			}
+			return
+		}
+		if s.pkg != nil {
+			for _, rhs := range s.pkg.exprs[e.Name] {
+				target := s
+				if rhs.scope != nil {
+					target = rhs.scope
+				}
+				target.extractLiterals(rhs.expr, inFormatArg, inI18n, seen, emit)
+			}
+		}
+	case *ast.CompositeLit:
+		for _, elt := range e.Elts {
+			s.extractLiterals(elt, inFormatArg, inI18n, seen, emit)
+		}
+	case *ast.CallExpr:
+		callee := s.callName(e)
+		switch callee {
+		case i18nImport + ".T":
+			if len(e.Args) >= 2 {
+				s.extractLiterals(e.Args[1], false, true, seen, emit)
+			}
+		case i18nImport + ".Tf":
+			if len(e.Args) >= 2 {
+				s.extractLiterals(e.Args[1], false, true, seen, emit)
+				argMode := s.formatHasText(e.Args[1])
+				for _, a := range e.Args[2:] {
+					s.extractLiterals(a, argMode, false, seen, emit)
+				}
+			}
+		case "fmt.Sprintf":
+			if len(e.Args) >= 1 {
+				s.extractLiterals(e.Args[0], false, inI18n, seen, emit)
+				argMode := s.formatHasText(e.Args[0])
+				for _, a := range e.Args[1:] {
+					s.extractLiterals(a, argMode, inI18n, seen, emit)
+				}
+			}
+		case "fmt.Fprintf":
+			if len(e.Args) >= 2 {
+				s.extractLiterals(e.Args[1], false, inI18n, seen, emit)
+				argMode := s.formatHasText(e.Args[1])
+				for _, a := range e.Args[2:] {
+					s.extractLiterals(a, argMode, inI18n, seen, emit)
+				}
+			}
+		case "fmt.Sprint", "fmt.Sprintln":
+			for _, a := range e.Args {
+				s.extractLiterals(a, false, inI18n, seen, emit)
+			}
+		case "strings.Join":
+			if len(e.Args) >= 1 {
+				s.extractLiterals(e.Args[0], inFormatArg, inI18n, seen, emit)
+			}
+			if len(e.Args) >= 2 {
+				s.extractLiterals(e.Args[1], false, inI18n, seen, emit)
+			}
+		case "strings.TrimSpace", "strings.TrimPrefix", "strings.TrimSuffix", "strings.Trim",
+			"strings.ToLower", "strings.ToUpper", "strings.ReplaceAll", "strings.Replace":
+			if len(e.Args) >= 1 {
+				s.extractLiterals(e.Args[0], inFormatArg, inI18n, seen, emit)
+			}
+		default:
+			if sel, ok := e.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "String" && len(e.Args) == 0 {
+				if id, ok := sel.X.(*ast.Ident); ok {
+					owner := s.scopeFor(id).lookup(id.Name, id.Pos())
+					key := scopeKey{scope: owner, name: id.Name}
+					if !seen[key] {
+						if owner != nil && len(owner.builderWrites[id.Name]) > 0 {
+							seen[key] = true
+							defer delete(seen, key)
+							for _, w := range owner.builderWrites[id.Name] {
+								s.extractLiterals(w, false, inI18n, seen, emit)
+							}
+						} else if owner == nil && s.pkg != nil && len(s.pkg.builderWrites[id.Name]) > 0 {
+							seen[key] = true
+							defer delete(seen, key)
+							for _, w := range s.pkg.builderWrites[id.Name] {
+								target := s
+								if w.scope != nil {
+									target = w.scope
+								}
+								target.extractLiterals(w.expr, false, inI18n, seen, emit)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// shouldFoldConcat avoids folding a Cyrillic prefix with an untranslated
+// English suffix (which would otherwise mask the English half).
+func shouldFoldConcat(a, b string) bool {
+	cA, cB := cyrillic.MatchString(a), cyrillic.MatchString(b)
+	if cA == cB {
+		return true
+	}
+	if cA && !hasEnglishProse(b, false, false) {
+		return true
+	}
+	if cB && !hasEnglishProse(a, false, false) {
+		return true
+	}
+	return false
+}
+
+func isPlainEnglishWord(w string) bool {
+	if len(w) < 2 {
+		return false
+	}
+	for i, r := range w {
+		if r > unicode.MaxASCII || !unicode.IsLetter(r) {
+			return false
+		}
+		if i > 0 && unicode.IsUpper(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// A command can appear alongside a field name, tool or flag value in a hint.
+func isCommandContextTerm(word string) bool {
+	switch word {
+	case "addons", "all", "auto", "aws", "balance", "buckets", "call", "cp", "Debian",
+		"deploy", "destroy", "endpoint", "evo", "flavor", "flavors", "floating", "id", "image",
+		"Key", "logs", "loopback", "ls", "Marketplace", "name", "nc", "nodepools", "none",
+		"options", "Organization", "output", "printf", "rclone", "region", "running", "state", "stdin",
+		"tenant", "ubuntu", "zone", "zones":
+		return true
+	}
+	return false
+}
+
+func hasMixedEnglishPhrase(msg string) bool {
+	body := errTextURL.ReplaceAllString(msg, " · ")
+	s := errTextCommand.ReplaceAllString(body, " · ")
+	commandRemoved := s != body
+	s = errTextProduct.ReplaceAllString(s, " · ")
+	s = wrapVerb.ReplaceAllString(s, " · ")
+	var run int
+	for _, tok := range strings.Fields(s) {
+		core := strings.TrimLeft(tok, "<([{«\"'`")
+		if core != tok {
+			run = 0
+		}
+		trimmed := strings.TrimRight(core, ">,.;:!?)]}…»\"'`")
+		if isPlainEnglishWord(errContraction.Replace(trimmed)) {
+			run++
+			if run >= 2 || (commandRemoved && !isCommandContextTerm(trimmed)) {
+				return true
+			}
+		} else {
+			run = 0
+		}
+		if trimmed != core {
+			run = 0
+		}
+	}
+	return false
+}
+
+func hasEnglishProse(msg string, formattedArg, inI18n bool) bool {
+	if cyrillic.MatchString(msg) {
+		if !inI18n {
+			prose := wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(msg, " "), " ")
+			return proseWord.MatchString(errorTextTerm.ReplaceAllString(prose, " "))
+		}
+		return hasMixedEnglishPhrase(msg)
+	}
+	prose := wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(msg, " "), " ")
+	cleaned := errorTextTerm.ReplaceAllString(prose, " ")
+	words := proseWord.FindAllString(cleaned, -1)
+	if formattedArg {
+		// Inside a localized Russian format string (e.g. "неверный %s"),
+		// a single lowercase identifier token like "port" is data, whereas
+		// multi-word prose like "request failed" is untranslated text.
+		return len(words) >= 2
+	}
+	return len(words) >= 1
+}
+
+func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir, rel, owner string, report func(string, string, token.Pos)) {
+	scope := newExprScope(imports, pkg, decl, false)
+
+	// Only the fmt.Errorf format itself can introduce a wrapped error.
+	type textSource int
+	const (
+		otherText textSource = iota
+		errorArgument
+		errorFormat
+	)
+	emitChecked := func(kind, msg string, pos token.Pos, formattedArg, fromI18n bool, source textSource) {
+		hasCyrillic := cyrillic.MatchString(msg)
+		isWrap := source == errorFormat && strings.Contains(msg, "%w")
+		if !fromI18n && ((source != otherText && hasCyrillic) || (isWrap && englishWraps[dir] == "")) {
+			report(kind, msg, pos)
+			return
+		}
+		if dir != "internal/errors" && cloudStatusFormat(msg) {
+			return // Checked separately as a cloud status format.
+		}
+		if isWrap {
+			if englishWraps[dir] != "" {
+				return
+			}
+			// A copied format must satisfy the original wrap rule even if its
+			// only word is a technical term such as API.
+			if !hasCyrillic && wrapWord.MatchString(wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(msg, " "), " ")) {
+				report(kind, msg, pos)
+				return
+			}
+		} else if dir == "internal/mcp" {
+			return
+		}
+		if hasEnglishProse(msg, formattedArg, fromI18n) {
+			report(kind, msg, pos)
+		}
+	}
+
+	read := func(kind string, expr ast.Expr) {
+		scope.extractLiterals(expr, false, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
+			emitChecked(kind, msg, pos, formattedArg, fromI18n, otherText)
+		})
+	}
+
+	readStdError := func(args []ast.Expr, source textSource) {
+		if len(args) == 0 {
+			return
+		}
+		scope.extractLiterals(args[0], false, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
+			emitChecked("message", msg, pos, formattedArg, fromI18n, source)
+		})
+		if len(args) == 1 {
+			return
+		}
+		argMode := scope.formatHasText(args[0])
+		for _, a := range args[1:] {
+			scope.extractLiterals(a, argMode, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
+				emitChecked("message", msg, pos, formattedArg, fromI18n, errorArgument)
+			})
+		}
+	}
+
+	fn, isFunc := decl.(*ast.FuncDecl)
+	if isFunc && fn.Body != nil && fn.Type.Results != nil && len(fn.Type.Results.List) == 1 {
+		resField := fn.Type.Results.List[0]
+		typ, ok := resField.Type.(*ast.Ident)
+		name := fn.Name.Name
+		kind := ""
+		if ok && typ.Name == "string" {
+			switch {
+			case fn.Recv != nil && name == "Error" && fn.Type.Params.NumFields() == 0:
+				kind = "Error()"
+			case strings.HasPrefix(name, "hint") || strings.HasSuffix(name, "Hint"):
+				kind = "hint"
+			}
+		}
+		if kind != "" {
+			ast.Inspect(fn.Body, func(node ast.Node) bool {
+				if _, nested := node.(*ast.FuncLit); nested {
+					return false
+				}
+				if ret, ok := node.(*ast.ReturnStmt); ok {
+					if len(ret.Results) == 1 {
+						read(kind, ret.Results[0])
+					} else if len(ret.Results) == 0 && len(resField.Names) == 1 {
+						// An implicit result reads the variable at the return statement.
+						id := &ast.Ident{Name: resField.Names[0].Name, NamePos: ret.Pos()}
+						scope.scopeOf[id] = scope.scopeFor(ret)
+						read(kind, id)
+					}
+				}
+				return true
+			})
+		}
+	}
+
+	// Mark KeyValueExprs of inner map[string]string tables inside
+	// map[string]map[string]string (e.g. cloud state lookup tables) so their
+	// "error": "problem" state keys are not misclassified as error prose,
+	// while still walking every descendant expression for cloud status formats.
+	nestedStringMapKVs := map[*ast.KeyValueExpr]bool{}
+
+	ast.Inspect(decl, func(node ast.Node) bool {
+		switch e := node.(type) {
+		case *ast.CompositeLit:
+			if isNestedStringMap(e.Type) {
+				for _, elt := range e.Elts {
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						if inner, ok := kv.Value.(*ast.CompositeLit); ok {
+							for _, ielt := range inner.Elts {
+								if ikv, ok := ielt.(*ast.KeyValueExpr); ok {
+									nestedStringMapKVs[ikv] = true
+								}
+							}
+						}
+					}
+				}
+			}
+		case *ast.BinaryExpr:
+			if dir != "internal/errors" && e.Op == token.ADD {
+				if v, ok := scope.constString(e, map[scopeKey]bool{}); ok && cloudStatusFormat(v) {
+					report("cloud status", v, e.Pos())
+					return false
+				}
+			}
+		case *ast.BasicLit:
+			if dir != "internal/errors" && e.Kind == token.STRING {
+				msg, _ := strconv.Unquote(e.Value)
+				if cloudStatusFormat(msg) {
+					report("cloud status", msg, e.Pos())
+				}
+			}
+		case *ast.CallExpr:
+			callee := scope.callName(e)
+			if id, ok := e.Fun.(*ast.Ident); ok && dir == "internal/errors" {
+				callee = cliErrorsImport + "." + id.Name
+			}
+			if sel, ok := e.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Hint" && len(e.Args) > 0 {
+				read("hint", e.Args[0])
+			}
+			switch callee {
+			case "fmt.Errorf":
+				readStdError(e.Args, errorFormat)
+			case "errors.New":
+				readStdError(e.Args, errorArgument)
+			case cliErrorsImport + ".Prefix":
+				if len(e.Args) >= 1 {
+					read("message", e.Args[0])
+				}
+			case cliErrorsImport + ".New", cliErrorsImport + ".Wrap":
+				if len(e.Args) >= 3 {
+					read("message", e.Args[1])
+					read("hint", e.Args[2])
+				}
+			case cliErrorsImport + ".Suffix":
+				if len(e.Args) >= 2 {
+					read("message", e.Args[1])
+				}
+			case cliErrorsImport + ".NetworkHint":
+				if len(e.Args) >= 2 {
+					read("hint", e.Args[1])
+				}
+			}
+		case *ast.KeyValueExpr:
+			if nestedStringMapKVs[e] {
+				return true
+			}
+			switch k := e.Key.(type) {
+			case *ast.Ident:
+				if k.Name == "Message" || k.Name == "Hint" {
+					read(k.Name, e.Value)
+				}
+			case *ast.BasicLit:
+				name, _ := strconv.Unquote(k.Value)
+				if name == "hint" || name == "error" {
+					read(name, e.Value)
+				}
+			}
+		case *ast.AssignStmt:
+			if len(e.Lhs) == len(e.Rhs) {
+				for i, lhs := range e.Lhs {
+					switch k := lhs.(type) {
+					case *ast.SelectorExpr:
+						if k.Sel.Name == "Message" || k.Sel.Name == "Hint" {
+							read(k.Sel.Name, e.Rhs[i])
+						}
+					case *ast.IndexExpr:
+						if key, ok := scope.constString(k.Index, map[scopeKey]bool{}); ok && (key == "hint" || key == "error") {
+							read(key, e.Rhs[i])
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+}
+
+func isStringIdent(e ast.Expr) bool {
+	id, ok := e.(*ast.Ident)
+	return ok && id.Name == "string"
+}
+
+func isNestedStringMap(e ast.Expr) bool {
+	outer, ok := e.(*ast.MapType)
+	if !ok || !isStringIdent(outer.Key) {
+		return false
+	}
+	inner, ok := outer.Value.(*ast.MapType)
+	return ok && isStringIdent(inner.Key) && isStringIdent(inner.Value)
+}
+
+// TestErrorTextRule_D6 verifies the static D6 checker directly on synthetic
+// Go declarations: literals, mixed Cyrillic+English strings, local variables
+// with position-aware shadowing, package variables assigned in init(), nested
+// fmt.Sprint/Sprintf/Fprintf, strings.Join elements and separator,
+// strings.Builder, Error() methods, hints, cloud status formats (including
+// inside nested maps), and clean i18n.
+func TestErrorTextRule_D6(t *testing.T) {
+	run := func(t *testing.T, dir, src string) []string {
+		t.Helper()
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "fixture.go", src, 0)
+		if err != nil {
+			t.Fatalf("parse fixture: %v", err)
+		}
+		imports := errorTextImports(f)
+		pkg := collectPkgExprs([]*ast.File{f})
+		var got []string
+		for _, decl := range f.Decls {
+			owner := declOwner(decl)
+			checkErrorText(imports, pkg, decl, dir, dir+"/fixture.go", owner, func(kind, msg string, _ token.Pos) {
+				got = append(got, strings.Join([]string{owner, kind, msg}, "\t"))
+			})
+		}
+		return got
+	}
+
+	const header = `package p
+import (
+	"errors"
+	"fmt"
+	"strings"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+)
+`
+	cases := []struct {
+		name    string
+		dir     string
+		body    string
+		wantHit bool
+	}{
+		{"literal-errors-new", "internal/tools", `func f() error { return errors.New("request failed") }`, true},
+		{"literal-fmt-errorf-no-wrap", "internal/tools", `func f() error { return fmt.Errorf("request failed: %d", 500) }`, true},
+		{"literal-fmt-errorf-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("request failed: %w", e) }`, true},
+		{"bare-ru-error", "internal/tools", `func f() error { return errors.New("Ошибка") }`, true},
+		{"mcp-bare-ru-error", "internal/mcp", `func f() error { return errors.New("Ошибка") }`, true},
+		{"bare-ru-http-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("Нет ответа HTTP: %w", e) }`, true},
+		{"bare-api-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("API: %w", e) }`, true},
+		{"bare-verbs-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("%w", e) }`, true},
+		{"copied-api-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("API: %w", "API: %w"), e) }`, true},
+		{"command-angle-prose", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("error: %w", "Ошибка: evo <Request failed already> status: %w"), e) }`, true},
+		{"command-short-angle-prose", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("error: %w", "Ошибка: evo <Request failed> status: %w"), e) }`, true},
+		{"command-single-error-word", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("error: %w", "Ошибка: docker login failed: %w"), e) }`, true},
+		{"command-final-placeholder", "internal/tools", `func f() error { return errors.New(i18n.T("run evo pg status <cluster-id>", "Запустите evo pg status <cluster-id>")) }`, false},
+		{"command-localized-error", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("error: %w", "Ошибка: команда docker login завершилась сбоем: %w"), e) }`, false},
+		{"mixed-cyrillic-english-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("Ошибка: Request failed: %w", e) }`, true},
+		{"mixed-cyrillic-english-in-i18n", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("Error: %w", "Ошибка: Request failed: %w"), e) }`, true},
+		{"mixed-git-prose-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("Ошибка: git is not installed: %w", e) }`, true},
+		{"mixed-docker-prose-wrap", "internal/tools", `func f(e error) error { return fmt.Errorf("Ошибка: docker daemon is unavailable: %w", e) }`, true},
+		{"mixed-git-prose-in-i18n", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("git missing: %w", "Ошибка: git is not installed: %w"), e) }`, true},
+		{"mixed-docker-prose-in-i18n", "internal/tools", `func f(e error) error { return fmt.Errorf(i18n.T("docker unavailable: %w", "Ошибка: docker daemon is unavailable: %w"), e) }`, true},
+		{"copied-en-in-i18n", "internal/tools", `func f() error { return errors.New(i18n.T("request failed", "request failed")) }`, true},
+		{"local-var-error", "internal/tools", `func f() error { msg := "request failed"; return errors.New(msg) }`, true},
+		{"local-var-write-after-error", "internal/tools", `func f() error {
+			msg := i18n.T("ready", "готово")
+			err := errors.New(msg)
+			msg = "Request failed"
+			return err
+		}`, false},
+		{"local-var-overwritten-before-error", "internal/tools", `func f() error {
+			msg := "Request failed"
+			msg = i18n.T("ready", "готово")
+			return errors.New(msg)
+		}`, false},
+		{"local-var-dependent-reassignment", "internal/tools", `func f() error {
+			msg := "Request failed"
+			msg = strings.TrimSpace(msg)
+			return errors.New(msg)
+		}`, true},
+		{"local-var-loop-carried-error", "internal/tools", `func f(items []int) {
+			msg := i18n.T("ready", "готово")
+			for range items {
+				_ = errors.New(msg)
+				msg = "Request failed"
+			}
+		}`, true},
+		{"local-var-overwritten-each-iteration", "internal/tools", `func f(items []int) {
+			var msg string
+			for range items {
+				msg = i18n.T("ready", "готово")
+				_ = errors.New(msg)
+				msg = "Request failed"
+			}
+		}`, false},
+		{"local-var-exclusive-if-arms", "internal/tools", `func f(ok bool) error {
+			msg := i18n.T("ready", "готово")
+			if ok {
+				msg = "Request failed"
+			} else {
+				return errors.New(msg)
+			}
+			return nil
+		}`, false},
+		{"local-var-exclusive-cases", "internal/tools", `func f(code int) error {
+			msg := i18n.T("ready", "готово")
+			switch code {
+			case 1: msg = "Request failed"
+			case 2: return errors.New(msg)
+			}
+			return nil
+		}`, false},
+		{"local-var-switch-join", "internal/tools", `func f(code int) error {
+			msg := i18n.T("ready", "готово")
+			switch code { case 1: msg = "Request failed" }
+			return errors.New(msg)
+		}`, true},
+		{"local-var-case-fallthrough", "internal/tools", `func f(code int) error {
+			msg := i18n.T("ready", "готово")
+			switch code {
+			case 1: msg = "Request failed"; fallthrough
+			case 2: return errors.New(msg)
+			}
+			return nil
+		}`, true},
+		{"local-var-loop-condition", "internal/tools", `func f() {
+			msg := i18n.T("ready", "готово")
+			for errors.New(msg) != nil { msg = "Request failed" }
+		}`, true},
+		{"local-var-loop-post", "internal/tools", `func f() {
+			msg := i18n.T("ready", "готово")
+			for ; errors.New(msg) != nil; msg = "Request failed" {}
+		}`, true},
+		{"local-var-captured-by-closure", "internal/tools", `func f() error {
+			msg := i18n.T("ready", "готово")
+			makeErr := func() error { return errors.New(msg) }
+			msg = "Request failed"
+			return makeErr()
+		}`, true},
+		{"local-var-later-shadow-does-not-hide-outer", "internal/tools", `func f() error {
+			msg := "Request failed"
+			{
+				err := errors.New(msg)
+				msg := "готово"
+				_ = msg
+				return err
+			}
+		}`, true},
+		{"local-var-fmt-errorf-passthrough", "internal/tools", `func f() error { msg := "request failed"; return fmt.Errorf("%s", msg) }`, true},
+		{"local-var-reassigned-hint", "internal/tools", `func f(ok bool) error {
+			hint := i18n.T("retry", "повторите")
+			if ok {
+				hint = "check your network"
+			}
+			return clierrors.New(clierrors.CodeAPIError, i18n.T("failed", "сбой"), hint)
+		}`, true},
+		{"local-var-append-hint", "internal/tools", `func f() error {
+			hint := i18n.T("retry", "повторите")
+			hint += "; check settings"
+			return clierrors.New(clierrors.CodeAPIError, i18n.T("failed", "сбой"), hint)
+		}`, true},
+		{"local-var-error-method", "internal/tools", `type e struct{}
+		func (e) Error() string { msg := "request failed"; return msg }`, true},
+		{"named-return-error-method", "internal/tools", `type e struct{}
+		func (e) Error() (msg string) { msg = "request failed"; return }`, true},
+		{"nested-sprint-error", "internal/tools", `func f() error { return errors.New(fmt.Sprint("request failed")) }`, true},
+		{"nested-sprint-in-errorf", "internal/tools", `func f() error { return fmt.Errorf("%s", fmt.Sprint("request failed")) }`, true},
+		{"nested-sprint-in-ru-errorf", "internal/tools", `func f() error { return fmt.Errorf(i18n.T("failed: %s", "сбой: %s"), fmt.Sprint("request failed")) }`, true},
+		{"nested-sprint-hint", "internal/tools", `func f() error { return clierrors.New(clierrors.CodeAPIError, i18n.T("failed", "сбой"), fmt.Sprint("try again")) }`, true},
+		{"nested-sprint-error-method", "internal/tools", `type e struct{}
+		func (e) Error() string { return fmt.Sprint("request failed") }`, true},
+		{"strings-builder-error-method", "internal/tools", `type e struct{}
+		func (e) Error() string { var b strings.Builder; b.WriteString("request failed"); return b.String() }`, true},
+		{"strings-builder-fprintf-arg", "internal/tools", `type e struct{}
+		func (e) Error() string { var b strings.Builder; fmt.Fprintf(&b, "%s", "Request failed"); return b.String() }`, true},
+		{"strings-join-error", "internal/tools", `func f() error { return errors.New(strings.Join([]string{"request failed", "retry"}, ": ")) }`, true},
+		{"strings-join-separator-error", "internal/tools", `func f(a, b string) error { return errors.New(strings.Join([]string{a, b}, " failed to reach ")) }`, true},
+		{"network-hint-fallback", "internal/tools", `func f(e error) string { return clierrors.NetworkHint(e, "check your network") }`, true},
+		{"local-var-with-sprint", "internal/tools", `func f() error { msg := fmt.Sprint("request failed"); return errors.New(msg) }`, true},
+		{"local-var-with-sprintf", "internal/tools", `func f(n int) error { msg := fmt.Sprintf("request failed: %d", n); return errors.New(msg) }`, true},
+		{"package-var-error", "internal/tools", `var errText = "request failed"
+		func f() error { return errors.New(errText) }`, true},
+		{"package-var-assigned-in-init", "internal/tools", `var pkgText string
+		func init() { pkgText = "Request failed" }
+		func f() error { return errors.New(pkgText) }`, true},
+		{"concat-ru-and-en", "internal/tools", `func f() error { return errors.New("Ошибка: " + "request failed") }`, true},
+		{"cloud-status-outside-errors", "internal/vpc", `func f() error { return fmt.Errorf("foo API %d", 500) }`, true},
+		{"cloud-status-via-var-outside-errors", "internal/vpc", `func f() error { msg := "foo API %d"; return fmt.Errorf(msg, 500) }`, true},
+		{"cloud-status-concat-outside-errors", "internal/vpc", `func f() error { svc := "foo"; return fmt.Errorf(svc+" API %d", 500) }`, true},
+		{"cloud-status-in-nested-map-sprintf", "internal/tools", `func f(code int) any { return map[string]map[string]string{"vm": {"error": fmt.Sprintf("foo API %d", code)}} }`, true},
+		{"cloud-status-inside-errors-i18n", "internal/errors", `func f(svc, body string, code int) error { return fmt.Errorf(i18n.T("%s API %d: %s", "Cloud.ru отклонил запрос (%s API %d). Ответ облака: «%s»"), svc, code, body) }`, false},
+		{"cloud-status-inside-errors-plain", "internal/errors", `func f(svc, body string, code int) error { return fmt.Errorf("%s API %d: %s", svc, code, body) }`, false},
+		{"http-status-with-ru", "internal/vpc", `func f() error { return fmt.Errorf(i18n.T("HTTP %d", "Ответ HTTP %d"), 500) }`, false},
+		{"clean-i18n-direct", "internal/tools", `func f() error { return errors.New(i18n.T("request failed", "запрос отклонён")) }`, false},
+		{"clean-i18n-product-name", "internal/tools", `func f() error { return errors.New(i18n.T("Managed Kubernetes unavailable", "Каталог Managed Kubernetes недоступен")) }`, false},
+		{"clean-i18n-command", "internal/tools", `func f() error { return errors.New(i18n.T("Run evo vm list", "Запустите 'evo vm list' и повторите")) }`, false},
+		{"clean-i18n-local-var-branches", "internal/tools", `func f(ok bool) error {
+			hint := i18n.T("retry", "повторите")
+			if ok {
+				hint = i18n.Tf("retry %s", "повторите %s", "disk")
+			}
+			return clierrors.New(clierrors.CodeAPIError, i18n.T("failed", "сбой"), hint)
+		}`, false},
+		{"clean-i18n-error-method-var", "internal/tools", `type e struct{}
+		func (e) Error() string { msg := i18n.T("failed", "сбой"); return msg }`, false},
+		{"clean-composed-ru-branch", "internal/tools", `func f() error { return errors.New(i18n.T("ready", fmt.Sprint("готово"))) }`, false},
+		{"clean-formatted-ru-branch", "internal/tools", `func f() error { return errors.New(i18n.T("ready", fmt.Sprintf("%s", "готово"))) }`, false},
+		{"raw-ru-interpolation", "internal/tools", `func f() error { return errors.New(i18n.Tf("status: %s", "статус: %s", "готово")) }`, true},
+		{"clean-i18n-sprint", "internal/tools", `func f() error { return errors.New(fmt.Sprint(i18n.T("failed", "сбой"))) }`, false},
+		{"mcp-package-english-allowed", "internal/mcp", `func f() error { return errors.New("request failed") }`, false},
+		{"mcp-package-cloud-status-forbidden", "internal/mcp", `func f() error { return fmt.Errorf("foo API %d", 500) }`, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hits := run(t, tc.dir, header+tc.body)
+			if gotHit := len(hits) > 0; gotHit != tc.wantHit {
+				t.Errorf("D6 check on %s: got hits=%v (hit=%v), want hit=%v", tc.name, hits, gotHit, tc.wantHit)
+			}
+		})
+	}
+}
+
+func TestErrorTextRule_EnglishWrapsCount(t *testing.T) {
+	count := func(t *testing.T, src string) int {
+		t.Helper()
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "fixture.go", src, 0)
+		if err != nil {
+			t.Fatalf("parse fixture: %v", err)
+		}
+		imports := errorTextImports(f)
+		n := 0
+		for _, decl := range f.Decls {
+			n += countEnglishWraps(imports, decl)
+		}
+		return n
+	}
+
+	const header = `package mcp
+import (
+	"fmt"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+)
+`
+	if got := count(t, header+`func f(err error) error { return fmt.Errorf("write response: %w", err) }`); got != 1 {
+		t.Errorf("D6: expected 1 English wrap, got %d", got)
+	}
+	if got := count(t, header+`func f(err error) error { return fmt.Errorf(i18n.T("write response: %w", "запись ответа: %w"), err) }`); got != 0 {
+		t.Errorf("D6: expected 0 English wraps after localization, got %d", got)
+	}
+}
+
+func TestErrorTextRule_CrossFileImportAlias(t *testing.T) {
+	fset := token.NewFileSet()
+	fa, err := parser.ParseFile(fset, "internal/tools/a.go", `package p
+import label "fmt"
+`+strings.Repeat("\n", 17)+`var initial = label.Sprint("Request failed")`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb, err := parser.ParseFile(fset, "internal/tools/b.go", `package p
+import "errors"
+func f() error { return errors.New(initial) }
+`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := collectPkgExprs([]*ast.File{fa, fb})
+	imports := errorTextImports(fb)
+	var hits []string
+	for _, decl := range fb.Decls {
+		owner := declOwner(decl)
+		checkErrorText(imports, pkg, decl, "internal/tools", "internal/tools/b.go", owner, func(kind, msg string, pos token.Pos) {
+			hits = append(hits, errorTextLocation(".", fset, pos)+"\t"+kind+"\t"+msg)
+		})
+	}
+	const want = "internal/tools/a.go:20\tmessage\tRequest failed"
+	if len(hits) != 1 || hits[0] != want {
+		t.Errorf("D6: got %q, want one diagnostic %q", hits, want)
+	}
+}
+
+func TestErrorTextRule_EnglishWrapsGating(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "server.go", `package mcp
+import "fmt"
+func f(err error) error { return fmt.Errorf("write response: %w", err) }
+`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imports := errorTextImports(f)
+	pkg := collectPkgExprs([]*ast.File{f})
+
+	saved, had := englishWraps["internal/mcp"]
+	delete(englishWraps, "internal/mcp")
+	t.Cleanup(func() {
+		if had {
+			englishWraps["internal/mcp"] = saved
+		}
+	})
+
+	var hits []string
+	for _, decl := range f.Decls {
+		owner := declOwner(decl)
+		checkErrorText(imports, pkg, decl, "internal/mcp", "internal/mcp/server.go", owner, func(kind, msg string, _ token.Pos) {
+			hits = append(hits, kind+"\t"+msg)
+		})
+	}
+	if len(hits) == 0 {
+		t.Fatal("D6: expected %w wrap in internal/mcp to fail once removed from englishWraps, got 0 hits")
+	}
+}

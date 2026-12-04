@@ -7,6 +7,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -135,6 +136,42 @@ func TestRegistry_WrapReachesInProcessCalls(t *testing.T) {
 	}
 	if r.Wrap("nope", func(h Handler) Handler { return h }) {
 		t.Error("Wrap of an unknown tool reported success")
+	}
+}
+
+// callTool reads the private handler table. Wrapping doctor must
+// preserve the handler of every other entry in that table.
+func TestRegistry_WrapIsolatesCallTool(t *testing.T) {
+	r := newTestServer(t)
+	for _, tool := range r.Tools() {
+		if !r.Wrap(tool.Name, func(Handler) Handler {
+			return func(context.Context, map[string]any) (string, bool) {
+				return fmt.Sprintf(`{"tool":%q}`, tool.Name), false
+			}
+		}) {
+			t.Fatalf("Wrap(%q) failed", tool.Name)
+		}
+	}
+	if !r.Wrap("doctor", func(Handler) Handler {
+		return func(context.Context, map[string]any) (string, bool) {
+			return `{"tool":"wrapped doctor"}`, false
+		}
+	}) {
+		t.Fatal("Wrap(doctor) failed")
+	}
+	for _, tool := range r.Tools() {
+		want := tool.Name
+		var args map[string]any
+		switch tool.Name {
+		case "doctor":
+			want = "wrapped doctor"
+		case "vm_list":
+			args = map[string]any{"images": []any{"ubuntu-22.04"}, "name": "web"}
+		}
+		result, err := r.callTool(t.Context(), tool.Name, args)
+		if err != nil || result["tool"] != want {
+			t.Errorf("callTool(%q): got %v, %v; want tool %q", tool.Name, result, err, want)
+		}
 	}
 }
 
