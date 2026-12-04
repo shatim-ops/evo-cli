@@ -364,8 +364,8 @@ func (s *Registry) dnsZoneLinked(ctx context.Context, zone map[string]any) error
 	return clierrors.New(clierrors.CodeUsage,
 		i18n.Tf("DNS zone %v is linked to VPC %s: Cloud.ru does not delete a zone with links",
 			"зона DNS %v связана с VPC %s: Cloud.ru не удаляет зону со связями", zone["id"], strings.Join(linked, ", ")),
-		i18n.T("Remove each VPC link with dns_zone_unlink (evo dns zone-unlink <zone-id> --vpc-id <vpc-id>), then delete the zone again.",
-			"Снимите каждую связь командой «evo dns zone-unlink <zone-id> --vpc-id <vpc-id>» (dns_zone_unlink), затем повторите удаление зоны."))
+		i18n.T("For each VPC, call dns_zone_unlink (evo dns zone-unlink) with its vpc_id and the zone_id, then retry deletion.",
+			"Снимите каждую связь командой «evo dns zone-unlink» (dns_zone_unlink), указав ID зоны и ID связанной VPC, затем повторите удаление зоны."))
 }
 
 func (s *Registry) planDnsZoneUnlink(ctx context.Context, args map[string]any) (*Plan, error) {
@@ -404,13 +404,13 @@ func (s *Registry) planDnsZoneUnlink(ctx context.Context, args map[string]any) (
 	} else if readOnly {
 		return nil, usageErr("The private DNS zone is read-only.", "Приватная зона DNS доступна только для чтения.")
 	}
-	target := map[string]any{"zone_id": zoneID, "vpc_id": vpcID}
+	target := map[string]any{"zone_id": zoneID, "vpc_id": vpcID, "remaining_vpc_ids": remaining}
 	if name, _ := firstNonNil(zone["name"], zone["domain"]).(string); name != "" {
 		target["name"] = name
 	}
 	preview := map[string]any{
 		"message": i18n.Tf("Private DNS zone %s will stop resolving in VPC %s.", "Приватная зона DNS %s перестанет разрешать имена в VPC %s.", zoneID, vpcID),
-		"target":  target, "linked_vpc_ids": remaining,
+		"target":  target,
 	}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		// A confirmed call builds its own plan from the current zone. Never

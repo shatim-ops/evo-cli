@@ -193,7 +193,7 @@ func TestDNSZoneUnlink_RereadsLinksAndReportsOperation(t *testing.T) {
 	args := map[string]any{"zone_id": dnsPrivZone, "vpc_id": dnsLinkedVPC}
 	preview, body, _ := callNamed(t, reg, "dns_zone_unlink", args)
 	markers, _ := preview["_untrusted"].([]any)
-	if preview["status"] != "confirmation_required" || !slices.Contains(markers, any("target")) || !slices.Contains(markers, any("linked_vpc_ids")) {
+	if preview["status"] != "confirmation_required" || !slices.Contains(markers, any("target")) {
 		t.Fatalf("unmarked preview: %s", body)
 	}
 	// Someone links a second VPC while the person reads the preview.

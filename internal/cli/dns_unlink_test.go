@@ -133,8 +133,8 @@ func TestDNSZoneUnlinkLifecycle(t *testing.T) {
 			target, _ := p["target"].(map[string]any)
 			marked, _ := p["_untrusted"].([]any)
 			if p["status"] != "confirmation_required" || target["zone_id"] != parityPrivateZoneID || target["vpc_id"] != parityVM ||
-				target["name"] != dnsUnlinkName || !reflect.DeepEqual(p["linked_vpc_ids"], []any{parityNIC}) ||
-				!slices.Contains(marked, any("target")) || !slices.Contains(marked, any("linked_vpc_ids")) {
+				target["name"] != dnsUnlinkName || !reflect.DeepEqual(target["remaining_vpc_ids"], []any{parityNIC}) ||
+				!slices.Contains(marked, any("target")) {
 				t.Fatalf("expected a marked target identifying the zone and selected VPC: %v", p)
 			}
 			checkWrites()
