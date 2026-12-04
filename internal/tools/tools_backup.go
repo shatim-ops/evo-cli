@@ -18,7 +18,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
-	"github.com/shatim-ops/evo-cli/internal/intent"
+
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -375,7 +375,7 @@ func backupSourceOf(ctx context.Context, eng *engine.Engine, args map[string]any
 		// The backup goes to the call's project: a disk of another one, by
 		// the project its card names, is refused, so the project of the
 		// write is the source's (the audit of #1544, С2).
-		if pid, _ := d["project_id"].(string); pid != "" && pid != eng.Config.ProjectID {
+		if pid, _ := d["project_id"].(string); pid != "" && !sameCallProject(ctx, pid, eng.Config.ProjectID) {
 			return nil, backupSourceElsewhere("disk", "диск", id, eng.Config.ProjectID)
 		}
 		src.sizeGB = int(numberOf(d["size"]))
@@ -714,7 +714,7 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 	// call answers where it stands — the disk, or that it is not listed
 	// yet — and sends nothing; no new question invites a second disk
 	// («Риск», conclusion 164, У5; the probe of #1580, У1 and У2).
-	if since, ok := s.restoreHeld(eng, id, name); ok {
+	if since, ok := s.restoreHeld(ctx, eng, id, name); ok {
 		return answered(s.restoreGoesOn(ctx, eng, args, list, id, name, since)), nil
 	}
 	// A name taken before the call: refused before the question, so the
@@ -733,7 +733,7 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 			i18n.T("backup_get shows its state.", "Состояние показывает evo backup get.")),
 			map[string]any{"backup_id": id, "state": st}), true), nil
 	}
-	if p, _ := b["project_id"].(string); p != "" && p != pid {
+	if p, _ := b["project_id"].(string); p != "" && !sameCallProject(ctx, p, pid) {
 		return nil, clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("backup %s is of another project than the call's (%s): the new disk would not be where the call looks; nothing was sent", "копия %s — из другого проекта, чем проект вызова (%s): новый диск оказался бы не там, где его ищет вызов; ничего не отправлено", id, pid),
 			i18n.T("Call it with the backup's project (project_id, --allow-project).", "Вызовите с проектом копии (project_id, --allow-project)."))
@@ -1012,16 +1012,15 @@ const restoreHeldLimit = 30 * time.Minute
 // restoreHeld is the start of this key's restore of backup id into name
 // that evo still waits for — its held record (heldSince, by the name too:
 // two restores of one backup are two disks).
-func (s *Registry) restoreHeld(eng *engine.Engine, id, name string) (since time.Time, ok bool) {
+func (s *Registry) restoreHeld(ctx context.Context, eng *engine.Engine, id, name string) (since time.Time, ok bool) {
 	// The records are in the directory declared to the registry, where the
 	// layer of intents writes them (#1578), not in the engine's.
 	root, declared := s.stateDir()
 	if eng == nil || !declared {
 		return time.Time{}, false
 	}
-	cur := eng.Maker()
-	for _, in := range intent.Pending(intent.Dir(root)) {
-		if in.Held && in.Tool == "backup_restore" && in.Name == name && in.Target == "backup_id="+id && !in.Key.Other(cur) {
+	for _, in := range s.pendingIn(ctx, root) {
+		if in.Held && in.Tool == "backup_restore" && in.Name == name && in.Target == "backup_id="+id && s.matchesRecord(ctx, in, eng) {
 			return in.StartedAt, true
 		}
 	}

@@ -129,6 +129,7 @@ var moreColumnHeaderRU = map[string]string{
 // treeColumnHeaderRU are the titles a tree gives a column its own way.
 var treeColumnHeaderRU = map[string]map[string]string{
 	"iam": {"enabled": "Включён"}, // columnHeaderRU: a zone is "Открыта"
+	"vpc": {"dns_servers": "DNS-серверы"},
 }
 
 // treeHeadersRU are the Russian column titles of the tables of a tree:

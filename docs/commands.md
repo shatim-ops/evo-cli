@@ -95,6 +95,7 @@
     - [evo dns zone-create](#evo-dns-zone-create)
     - [evo dns zone-delete](#evo-dns-zone-delete)
     - [evo dns zone-get](#evo-dns-zone-get)
+    - [evo dns zone-unlink](#evo-dns-zone-unlink)
     - [evo dns zones](#evo-dns-zones)
   - [evo doctor](#evo-doctor)
   - [evo history](#evo-history)
@@ -3722,6 +3723,7 @@ evo dns [flags]
 * [evo dns zone-create](#evo-dns-zone-create)	 - Создать зону DNS: публичную или приватную
 * [evo dns zone-delete](#evo-dns-zone-delete)	 - Удалить зону DNS вместе с её записями
 * [evo dns zone-get](#evo-dns-zone-get)	 - Зона DNS по ID: все сведения
+* [evo dns zone-unlink](#evo-dns-zone-unlink)	 - Отвязать приватную зону DNS от VPC
 * [evo dns zones](#evo-dns-zones)	 - Зоны DNS проекта: публичные и приватные
 
 ## evo dns operation
@@ -3733,7 +3735,7 @@ evo dns [flags]
 ```text
 Состояние асинхронной операции DNS.
 
-Состояние асинхронной операции DNS по id — его возвращают создание и удаление зон и записей DNS: done — завершена ли операция, error — ошибка, elapsed_sec — сколько она идёт, resource_status — состояние её ресурса. С --wait-seconds команда сама ждёт завершения до N секунд и выводит итоговое состояние. Только чтение.
+Состояние асинхронной операции DNS по id — его возвращают создание и удаление зон и записей DNS, а также отвязка зоны от VPC: done — завершена ли операция, error — ошибка, elapsed_sec — сколько она идёт, resource_status — состояние её ресурса. С --wait-seconds команда сама ждёт завершения до N секунд и выводит итоговое состояние. Только чтение.
 
 Вызывает инструмент dns_operation (подробнее: 'evo tools describe dns_operation').
 ```
@@ -4047,7 +4049,7 @@ evo dns zone-create <domain> [flags]
 ```text
 Удалить зону DNS вместе с её записями.
 
-Удалить зону DNS по id (список: 'evo dns zones') вместе с её записями. Видимость зоны (--type public или private) указывать не обязательно: evo определяет её по id зоны. Приватную зону, связанную с VPC, evo не удаляет: Cloud.ru удаляет её только после снятия связей в личном кабинете. evo ждёт удаления до 45 с: ответ deleted или deleting с operation_id (evo dns operation).
+Удалить зону DNS по id (список: 'evo dns zones') вместе с её записями. Видимость зоны (--type public или private) указывать не обязательно: evo определяет её по id зоны. Приватную зону, связанную с VPC, можно удалить после снятия каждой связи командой «evo dns zone-unlink». evo ждёт удаления до 45 с: ответ deleted или deleting с operation_id (evo dns operation).
 
 Вызывает инструмент dns_zone_delete (подробнее: 'evo tools describe dns_zone_delete').
 
@@ -4120,6 +4122,57 @@ evo dns zone-get <id> [flags]
 ```
   -h, --help          Справка по zone-get
       --type string   Видимость зоны: public или private. Необязательно: без неё evo определяет видимость по id
+```
+
+### Options inherited from parent commands
+
+```
+      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                Вывод в формате JSON
+      --no-color            Без цвета
+      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose             Подробный журнал
+  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+```
+
+### SEE ALSO
+
+* [evo dns](#evo-dns)	 - Evolution DNS: зоны и записи
+
+## evo dns zone-unlink
+
+Отвязать приватную зону DNS от VPC
+
+### Synopsis
+
+```text
+Отвязать приватную зону DNS от VPC.
+
+Снять связь приватной зоны DNS с одной VPC. В этой VPC перестанут разрешаться имена из зоны. ID связанных VPC перечислены в linkedVpcIds команды «evo dns zone-get».
+
+Вызывает инструмент dns_zone_unlink (подробнее: 'evo tools describe dns_zone_unlink').
+
+Спрашивает подтверждение: вопрос на терминале, --yes — согласие заранее, --dry-run — только превью.
+```
+
+```
+evo dns zone-unlink <zone-id> [flags]
+```
+
+### Examples
+
+```
+  evo dns zone-unlink <zone-id> --vpc-id <vpc-id> --dry-run
+  evo dns zone-unlink <zone-id> --vpc-id <vpc-id>
+```
+
+### Options
+
+```
+  -h, --help            Справка по zone-unlink
+      --vpc-id string   UUID VPC из поля linkedVpcIds зоны, обязательный
 ```
 
 ### Options inherited from parent commands
@@ -6650,13 +6703,13 @@ evo mcp [flags]
 ### Options
 
 ```
-      --allow-project strings   Разрешить вызовы инструментов только в этих проектах Cloud.ru (UUID; флаг повторяется или через запятую). По умолчанию — любой проект, который видит ключ
-      --allow-secret-export     Режим HTTP: разрешить k8s_kubeconfig со встроенным токеном, cert_private_key, secret_value и немаскированные учётные данные в ответах
-      --auth string             Аутентификация HTTP: bearer (токен из $MCP_BEARER_TOKEN) или none (только адрес loopback) (по умолчанию "bearer")
-  -h, --help                    Справка по mcp
-      --http string             Обслуживать MCP по Streamable HTTP на этом адресе (например, :8080), а не по stdio
-      --read-only               Не выполнять вызовы, которым нужно согласие человека (изменения в облаке, секреты), и не отдавать секреты — в любом транспорте: граница прав для агента без присмотра
-      --toolsets strings        Показывать агенту только эти группы инструментов (через запятую, например deploy,vm,vpc; группы — в 'evo tools list'). По умолчанию все. Экономит контекст агента; это не ограничение прав
+      --allow-project stringArray   Разрешить вызовы инструментов только в этих проектах Cloud.ru (UUID; флаг повторяется или через запятую). По умолчанию — любой проект, который видит ключ
+      --allow-secret-export         Режим HTTP: разрешить k8s_kubeconfig со встроенным токеном, cert_private_key, secret_value и немаскированные учётные данные в ответах
+      --auth string                 Аутентификация HTTP: bearer (токен из $MCP_BEARER_TOKEN) или none (только адрес loopback) (по умолчанию "bearer")
+  -h, --help                        Справка по mcp
+      --http string                 Обслуживать MCP по Streamable HTTP на этом адресе (например, :8080), а не по stdio
+      --read-only                   Не выполнять вызовы, которым нужно согласие человека (изменения в облаке, секреты), и не отдавать секреты — в любом транспорте: граница прав для агента без присмотра
+      --toolsets strings            Показывать агенту только эти группы инструментов (через запятую, например deploy,vm,vpc; группы — в 'evo tools list'). По умолчанию все. Экономит контекст агента; это не ограничение прав
 ```
 
 ### Options inherited from parent commands
@@ -7091,7 +7144,7 @@ evo pg backups <cluster-id> [flags]
 ```text
 Создать кластер PostgreSQL (платно, асинхронно).
 
-Создать кластер Managed PostgreSQL, платно, асинхронно. Имя, которое уже носит кластер проекта, отклоняется. Подсеть по умолчанию — основная подсеть зоны профиля. Публичного доступа нет: такого параметра API не принимает.
+Создать кластер Managed PostgreSQL, платно, асинхронно. Имя, которое уже носит кластер проекта, отклоняется. Без --subnet-id evo предпочитает основную подсеть зоны профиля. Если зона профиля не задана, evo выбирает открытую зону с подсетью проекта, начиная с ru.AZ-2, и предпочитает её основную подсеть. Публичного доступа нет: такого параметра API не принимает.
 
 Вызывает инструмент pg_create (подробнее: 'evo tools describe pg_create').
 
@@ -7837,13 +7890,13 @@ evo redis [flags]
 ### Options
 
 ```
-  -h, --help   Справка по redis
+      --dry-run   Показать план изменения Redis и выйти
+  -h, --help      Справка по redis
 ```
 
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                Вывод в формате JSON
       --no-color            Без цвета
       --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7873,7 +7926,7 @@ evo redis [flags]
 ```text
 Создать кластер Managed Redis (платно, асинхронно).
 
-Создать кластер Managed Redis, платно, асинхронно. Имя, которое уже носит кластер проекта, отклоняется. Все узлы — в зоне подсети (по умолчанию — основная подсеть зоны из настроек, иначе другой зоны). MASTER_REPLICA (по умолчанию): мастер и две реплики — три платных узла на шард; STANDALONE — один узел.
+Создать кластер Managed Redis, платно, асинхронно. Имя, которое уже носит кластер проекта, отклоняется. Все узлы — в зоне подсети (по умолчанию — основная подсеть зоны из настроек, иначе другой зоны). MASTER_REPLICA (по умолчанию): мастер и две реплики — три платных узла на шард; STANDALONE — один узел. Кластер платный. У evo пока нет числовой оценки для Managed Redis. В JSON это класс paid_unpriced. Тариф Managed Redis: https://cloud.ru/documents/tariffs/evolution/managed-redis
 
 Вызывает инструмент redis_create (подробнее: 'evo tools describe redis_create').
 
@@ -7910,7 +7963,7 @@ evo redis create <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --dry-run             Показать план изменения Redis и выйти
       --json                Вывод в формате JSON
       --no-color            Без цвета
       --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7961,7 +8014,7 @@ evo redis delete <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --dry-run             Показать план изменения Redis и выйти
       --json                Вывод в формате JSON
       --no-color            Без цвета
       --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8009,7 +8062,7 @@ evo redis get <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --dry-run             Показать план изменения Redis и выйти
       --json                Вывод в формате JSON
       --no-color            Без цвета
       --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8064,7 +8117,7 @@ evo redis list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --dry-run             Показать план изменения Redis и выйти
       --json                Вывод в формате JSON
       --no-color            Без цвета
       --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8087,7 +8140,7 @@ evo redis list [flags]
 ```text
 Состояние асинхронной операции Redis.
 
-Состояние асинхронной операции Managed Redis по id — его возвращают создание и удаление кластера: done — завершена ли операция, error — ошибка, elapsed_sec — сколько она идёт, resource_status — состояние её ресурса. С --wait-seconds команда сама ждёт завершения до N секунд и выводит итоговое состояние. Только чтение.
+Состояние асинхронной операции Managed Redis по id — его возвращают создание и удаление кластера: done — завершена ли операция, error — ошибка, elapsed_sec — сколько она идёт, resource_status — состояние её ресурса. Лимит --wait-seconds включает чтение из API. Если время вышло, команда показывает последнее полученное состояние. Если ни одно чтение операции не удалось, она сообщает об ошибке. Только чтение.
 
 Вызывает инструмент redis_operation (подробнее: 'evo tools describe redis_operation').
 ```
@@ -8113,7 +8166,7 @@ evo redis operation <operation-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --dry-run             Показать план изменения Redis и выйти
       --json                Вывод в формате JSON
       --no-color            Без цвета
       --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8165,7 +8218,7 @@ evo redis specs [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --dry-run             Показать план изменения Redis и выйти
       --json                Вывод в формате JSON
       --no-color            Без цвета
       --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8212,7 +8265,7 @@ evo redis versions [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --dry-run             Показать план изменения Redis и выйти
       --json                Вывод в формате JSON
       --no-color            Без цвета
       --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11320,7 +11373,7 @@ evo vpc sg-rule-delete <security-group> [flags]
 ```text
 Создать подсеть в VPC.
 
-Создать подсеть: частную сеть IPv4 в одной зоне доступности VPC. До вопроса отказывает имя или сеть, которые в VPC уже есть, и VPC не из проекта.
+Создать бесплатную подсеть: частную сеть IPv4 в одной зоне доступности VPC. До вопроса отказывает имя или сеть, которые в VPC уже есть, и VPC не из проекта.
 
 Вызывает инструмент subnet_create (подробнее: 'evo tools describe subnet_create').
 
@@ -11370,7 +11423,7 @@ evo vpc subnet-create <name> [flags]
 ```text
 Удалить подсеть.
 
-Удалить подсеть по id (список: 'evo vpc subnets'). Подсеть, в которой ещё есть ВМ, балансировщики или кластеры, отказывает до вопроса.
+Удалить подсеть по UUID или имени. При совпадении имён, а также для шестнадцатеричного или похожего на UUID имени укажите UUID из 'evo vpc subnets'. Используемую подсеть удалить нельзя.
 
 Вызывает инструмент subnet_delete (подробнее: 'evo tools describe subnet_delete').
 
@@ -11378,7 +11431,7 @@ evo vpc subnet-create <name> [flags]
 ```
 
 ```
-evo vpc subnet-delete <subnet-id> [flags]
+evo vpc subnet-delete <subnet-id|name> [flags]
 ```
 
 ### Options
@@ -11413,7 +11466,7 @@ evo vpc subnet-delete <subnet-id> [flags]
 ```text
 Подсети: UUID, имя, зона доступности.
 
-Подсети проекта: UUID, имя, зона доступности. UUID или имя подсети передаётся в --subnet-id, например 'evo vm create --subnet-id <UUID или имя>'. Только чтение.
+Для каждой подсети указаны UUID, имя и зона доступности. CIDR и DNS-серверы показаны, если их вернуло облако. UUID или имя подсети передаётся в --subnet-id, например 'evo vm create --subnet-id <UUID или имя>'. Только чтение.
 
 Вызывает инструмент list_subnets (подробнее: 'evo tools describe list_subnets').
 

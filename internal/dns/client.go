@@ -242,6 +242,11 @@ func (c *Client) DeleteZone(ctx context.Context, visibility, id string) (*Operat
 	return c.doOperation(ctx, http.MethodDelete, "/v1/"+zoneResource(visibility)+"/"+url.PathEscape(id), nil)
 }
 
+// SetPrivateZoneVPCs replaces only the VPC links. An empty array removes the last link.
+func (c *Client) SetPrivateZoneVPCs(ctx context.Context, zoneID string, vpcIDs []string) (*Operation, error) {
+	return c.doOperation(ctx, http.MethodPatch, "/v1/privateZones/"+url.PathEscape(zoneID), map[string]any{"linkedVpcIds": vpcIDs})
+}
+
 // ListServers lists the project's DNS servers of Evolution DNS: a private
 // zone resolves in a VPC only through one of them (dns/openapi.yaml,
 // v1DnsServer.vpcId).

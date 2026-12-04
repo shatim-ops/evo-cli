@@ -41,9 +41,9 @@
 | Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
 |---|---|---|---|---|---|
 | `agent_skill` | `evo agent skill` | нет | — | Read the card of a tool group: its tools, where their ids come from, what deletes what a create made, what to wait with, and the group's notes. | Карточка группы инструментов для агента |
-| `whoami` | `evo whoami` | нет | — | Whom the tools work as: profile, masked access key ID, where the key and the project come from (profile, env, project file, flag), the project, the IAM token's … | Активный профиль и проверка его ключа |
-| `doctor` | `evo doctor` | нет | — | Check the setup the tools use: the configuration (profile, key and project sources, warnings), whether IAM and Compute APIs are reachable (http_status is what … | Проверить настройки, ключ доступа и связь с API |
-| `history` | `evo history` | нет | — | Local cloud change journal (.evo/history/): one line per completed call that changes the cloud. | Что evo изменил в облаке из этой папки состояния (журнал изменений) |
+| `whoami` | `evo whoami` | нет | — | Show the profile, masked access key ID, credential and project sources, project_id, IAM token expiry and cache status. | Активный профиль и проверка его ключа |
+| `doctor` | `evo doctor` | нет | — | Check the setup the tools use, including configuration, IAM and Compute reachability, key roles and expiry, and pending operations. | Проверить настройки, ключ доступа и связь с API |
+| `history` | `evo history` | нет | — | Read this folder's cloud change journal. | Что evo изменил в облаке из этой папки состояния (журнал изменений) |
 
 ## backup
 
@@ -124,7 +124,8 @@
 | `dns_zone_get` | `evo dns zone-get` | нет | `id` | Get full details of one DNS zone by id (from dns_zones). | Зона DNS по ID: все сведения |
 | `dns_zone_create` | `evo dns zone-create` | да | `domain` | Create a DNS zone, public or private. | Создать зону DNS: публичную или приватную |
 | `dns_zone_delete` | `evo dns zone-delete` | удаляет | `id` | Delete a DNS zone by id (from dns_zones) AND its records. | Удалить зону DNS вместе с её записями |
-| `dns_operation` | `evo dns operation` | нет | `operation_id` | Poll a DNS async operation by id (from dns_zone_create/delete, dns_record_create/delete). | Состояние асинхронной операции DNS |
+| `dns_zone_unlink` | `evo dns zone-unlink` | удаляет | `zone_id`, `vpc_id` | Unlink one VPC from a private DNS zone. | Отвязать приватную зону DNS от VPC |
+| `dns_operation` | `evo dns operation` | нет | `operation_id` | Poll a DNS async operation by id (from dns_zone_create/delete/unlink, dns_record_create/delete). | Состояние асинхронной операции DNS |
 | `dns_records` | `evo dns records` | нет | `zone_id` | List resource records of a DNS zone (id, name, type, values, ttl). | Записи зоны DNS |
 | `dns_record_get` | `evo dns record-get` | нет | `record_id` | Get one DNS record by id (from dns_records). | Запись DNS по ID |
 | `dns_record_create` | `evo dns record-create` | да | `zone_id`, `name`, `record_type`, `value` или `values` | Add a DNS record to a zone (async). | Добавить запись DNS в зону (асинхронно) |
@@ -208,7 +209,7 @@
 
 | Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
 |---|---|---|---|---|---|
-| `org_projects` | `evo org projects` | нет | — | List Cloud.ru projects visible to the caller (id, name, status, org unit) and the active project (active). | Проекты Cloud.ru, которые видит ключ доступа |
+| `org_projects` | `evo org projects` | нет | — | List projects visible to the key (id, name, status, org unit) and the active project. | Проекты Cloud.ru, которые видит ключ доступа |
 | `org_quotas` | `evo org quotas` | нет | — | List quota usages (resource code, its name, unit and product where the quota-type catalogue names them, limit, current usage) — for capacity planning. | Квоты: ресурс, лимит, текущее использование |
 
 ## pg
@@ -303,9 +304,9 @@
 | Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
 |---|---|---|---|---|---|
 | `fip_attach` | `evo vpc fip-attach` | да | `fip`, `vm` | Bind an existing FREE floating IP to a VM's primary interface, giving it a public address. | Привязать свободный floating IP к основному интерфейсу ВМ |
-| `list_subnets` | `evo vpc subnets` | нет | — | List Cloud.ru subnets (UUID, name, availability zone). | Подсети: UUID, имя, зона доступности |
-| `subnet_create` | `evo vpc subnet-create` | да | `name`, `cidr` | Create a subnet: a private IPv4 network in one zone of a VPC. | Создать подсеть в VPC |
-| `subnet_delete` | `evo vpc subnet-delete` | удаляет | `subnet_id` | Delete a subnet by id (from list_subnets). | Удалить подсеть |
+| `list_subnets` | `evo vpc subnets` | нет | — | List Cloud.ru subnets with their UUID, name, zone and, when available, CIDR and DNS servers. | Подсети: UUID, имя, зона доступности |
+| `subnet_create` | `evo vpc subnet-create` | да | `name`, `cidr` | Create a free subnet: a private IPv4 network in one zone of a VPC. | Создать подсеть в VPC |
+| `subnet_delete` | `evo vpc subnet-delete` | удаляет | `subnet_id` или `name` | Delete a subnet. | Удалить подсеть |
 | `list_security_groups` | `evo vpc security-groups` | нет | — | List Cloud.ru security groups (UUID, name, availability zone). | Группы безопасности (с --rules — вместе с правилами) |
 | `list_floating_ips` | `evo vpc fips` | нет | — | List Cloud.ru floating IPs (address, state, whether available to attach, zone when the API names it). | Floating IP: адрес, состояние, свободен ли |
 | `sg_rule_create` | `evo vpc sg-rule-create` | да | `security_group`, `direction`, `protocol`, `ports` | Add one rule to a Cloud.ru security group: direction, protocol, ports and source (CIDR or another group; no default — ask the person). | Добавить правило в группу безопасности |

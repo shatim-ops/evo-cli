@@ -5,15 +5,22 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 )
@@ -185,5 +192,78 @@ func TestAllowProject_ResourceByIDNotBound(t *testing.T) {
 	if got := trip.take(); len(got) != 3 || got[0] != "GET /v1/clusters/"+clusterOther || got[1] != "DELETE /v1/clusters/"+clusterOther ||
 		!strings.HasPrefix(got[2], "GET /v1/operations/") {
 		t.Errorf("CLI pg_delete: requests %v, want its plan's GET, the DELETE and the read of its operation", got)
+	}
+}
+
+func TestAllowProject_DeniedTargetLeavesSharedRecordsUntouched(t *testing.T) {
+	for _, transport := range []string{"stdio", "http"} {
+		t.Run(transport, func(t *testing.T) {
+			setupCLI(t)
+			saveProfile(t, "default", allowedProject)
+			trip := installPGTrip(t)
+			root, err := stateDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			firstRefusal := func() roAnswer {
+				t.Helper()
+				call := mcpTransports(t, []string{allowedProject})[transport]
+				a := call("pg_delete", map[string]any{"id": clusterOther, "confirmed": true})
+				if !a.isErr || a.rpcErr != "" || parseObject(a.text)["reason"] != "NOT_FOUND" {
+					t.Fatalf("expected owner refusal: %+v", a)
+				}
+				if got := trip.take(); !slices.Equal(got, []string{"GET /v1/clusters/" + clusterOther}) {
+					t.Fatalf("unexpected requests on denied target: %v", got)
+				}
+				return a
+			}
+			baseline := firstRefusal()
+			files := map[string][]byte{}
+			dirs := intent.Dirs(root)
+			for i, p := range []string{"", otherProject} {
+				in, err := intent.Open(dirs[i], intent.Intent{Tool: "pg_delete", Target: "id=" + clusterOther, ProjectID: p, Zone: "excluded-target-zone", Sent: true, Ended: true, StartedAt: time.Now()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				file := filepath.Join(in.Dir, in.ID+".json")
+				files[file], err = os.ReadFile(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			historyAnswer := func() map[string]any {
+				t.Helper()
+				a := mcpTransports(t, []string{allowedProject})[transport]("history", nil)
+				if a.isErr || a.rpcErr != "" {
+					t.Fatalf("history failed: %+v", a)
+				}
+				return parseObject(a.text)
+			}
+			if h := historyAnswer(); h["hidden_without_project"] != float64(1) {
+				t.Fatalf("expected one legacy operation before refusal: %v", h)
+			}
+			if a := firstRefusal(); a != baseline {
+				t.Fatalf("mixed records changed refusal: %+v; baseline %+v", a, baseline)
+			}
+			if h := historyAnswer(); h["hidden_without_project"] != float64(1) {
+				t.Fatalf("owner refusal changed legacy count: %v", h)
+			}
+			for _, dir := range dirs {
+				j, err := history.ReadAll(history.DirOf(dir), nil)
+				if err != nil || j.Skipped > 0 || len(j.Lines) != 0 {
+					t.Fatalf("denied call changed journal: %v %v", j, err)
+				}
+				entries, err := os.ReadDir(dir)
+				if err != nil || len(entries) != 1 {
+					t.Fatalf("denied call changed intent directory: %v %v", entries, err)
+				}
+			}
+			for file, want := range files {
+				got, err := os.ReadFile(file)
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("denied call changed recovery file: %v", err)
+				}
+			}
+		})
 	}
 }

@@ -114,6 +114,9 @@ func (c *contractRT) RoundTrip(r *http.Request) (*http.Response, error) {
 			// clusterId: a node pool names its cluster, which its delete
 			// reads the other pools of.
 			body = `{"items":[],"total":0,"id":"` + contractID + `","clusterId":"` + contractID + `","name":"web","done":true,"status":"ACTIVE"}`
+			if r.Method == http.MethodGet && r.URL.Host == "dns.api.cloud.ru" && r.URL.Path == "/v1/privateZones/"+contractID {
+				body = `{"id":"` + contractID + `","projectId":"` + contractID + `","state":"ok","linkedVpcIds":["` + contractID + `"]}`
+			}
 			if override != "" {
 				body = override
 			}
@@ -340,6 +343,9 @@ func contractArgs(tl Tool) map[string]any {
 				args[k] = contractID
 			}
 		}
+	}
+	if tl.Name == "subnet_delete" {
+		delete(args, "name") // The confirmed call uses the UUID shown in its preview.
 	}
 	if tl.Name == "k8s_kubectl" {
 		args["args"] = "delete pod web"

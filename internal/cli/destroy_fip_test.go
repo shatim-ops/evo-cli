@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
@@ -183,10 +184,11 @@ func testDestroyPaidAddressOnRetry(t *testing.T, extra bool, first, successBody 
 		before := reads
 		code, out, errOut := runCLI(t, "", "--json", "destroy", "--yes")
 		var result struct {
-			Status      string  `json:"status"`
-			Pending     *bool   `json:"cleanup_pending"`
-			Hint        *string `json:"hint"`
-			CleanupHint *string `json:"cleanup_hint"`
+			Status      string   `json:"status"`
+			Unchecked   []string `json:"lost_floating_ip_ids_unconfirmed"`
+			Pending     *bool    `json:"cleanup_pending"`
+			Hint        *string  `json:"hint"`
+			CleanupHint *string  `json:"cleanup_hint"`
 		}
 		wantDeletes := 1
 		if gone && !extra {
@@ -199,6 +201,13 @@ func testDestroyPaidAddressOnRetry(t *testing.T, extra bool, first, successBody 
 		if result.Hint != nil || (!gone && (result.CleanupHint == nil || !strings.Contains(*result.CleanupHint, "evo cleanup receipts"))) ||
 			(gone && result.CleanupHint != nil) {
 			t.Fatalf("%s: expected only the pending address to have a cleanup_hint, got %s", want, out)
+		}
+		var wantIDs []string
+		if extra && !gone {
+			wantIDs = []string{addressID}
+		}
+		if !slices.Equal(result.Unchecked, wantIDs) {
+			t.Fatalf("%s: unconfirmed IDs = %v, want %v", want, result.Unchecked, wantIDs)
 		}
 		sf, err := state.Read(path)
 		if err != nil {
@@ -458,6 +467,7 @@ func TestDestroy_ConfirmsRuleReceiptAfterRestart(t *testing.T) {
 					} else {
 						var row struct {
 							Status, Hint   string
+							VMID           string                            `json:"vm_id"`
 							CleanupPending bool                              `json:"cleanup_pending"`
 							Rules          struct{ Closed, Failed []string } `json:"security_group_rules"`
 						}
@@ -469,6 +479,19 @@ func TestDestroy_ConfirmsRuleReceiptAfterRestart(t *testing.T) {
 						}
 						if row.CleanupPending != pending {
 							t.Fatalf("%s: incorrect cleanup_pending: %s", phase, answer)
+						}
+						if pending {
+							if row.VMID != saved.VMID {
+								t.Errorf("%s: pending VM %q, want %q", phase, row.VMID, saved.VMID)
+							}
+							j, err := history.ReadAll(filepath.Join(filepath.Dir(path), history.DirName), func(l history.Line) bool { return l.Tool == "destroy" })
+							if err != nil || len(j.Lines) != 1 {
+								t.Fatalf("%s: partial destroy in journal = %+v, %v", phase, j.Lines, err)
+							}
+							line := j.Lines[0]
+							if line.Outcome != history.Unknown || line.ResourceID != saved.VMID || line.ProjectID != pvProject {
+								t.Fatalf("%s: unexpected cleanup outcome: %+v", phase, line)
+							}
 						}
 						wantHint := `destroy with vm_id="` + parityVM + `"`
 						wantStatus := "ok"

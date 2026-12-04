@@ -20,6 +20,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // The bounds of an answer of history (the ТЗ of the journal, §0, 6): the
@@ -87,7 +88,9 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 		}
 	}
 	project := stringArg(args, "project_id")
-	allowed := map[string]bool{}
+	if s.projectBound {
+		project = projectscope.Canonical(project)
+	}
 	if project != "" {
 		// An unbound local journal is readable without a cloud profile. On a
 		// bound server the factory must finish the project check successfully.
@@ -95,43 +98,38 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 		if err != nil && (s.projectBound || stderrors.Is(err, ErrProjectNotAllowed)) {
 			return failed(ctx, err, nil), true
 		}
-		allowed[project] = err == nil
 	}
 
-	var j history.Journal
+	var j, projectless history.Journal
+	shown := func(p string) bool { return project == "" || p == project }
 	for _, dir := range intent.Dirs(root) {
 		part, err := history.ReadAll(history.DirOf(dir), s.historyCheck)
 		if err != nil {
+			if s.projectBound {
+				err = clierrors.New(clierrors.CodeConfigInvalid, i18n.T("could not read the journal of changes", "не удалось прочитать журнал изменений"), i18n.T("Ask the operator to check the journal directory.", "Попросите оператора проверить каталог журнала."))
+			}
 			return failed(ctx, err, nil), true
 		}
-		j.Lines, j.Skipped = append(j.Lines, part.Lines...), j.Skipped+part.Skipped
+		if !s.projectBound {
+			j.Lines = append(j.Lines, part.Lines...)
+			j.Skipped += part.Skipped
+			continue
+		}
+		for _, l := range part.Lines {
+			l.ProjectID = projectscope.Canonical(l.ProjectID)
+			if l.ProjectID == "" && project == "" {
+				projectless.Lines = append(projectless.Lines, l)
+				continue
+			}
+			if shown(l.ProjectID) && s.admitRecordProject(l.ProjectID) {
+				j.Lines = append(j.Lines, l)
+			}
+		}
 	}
 	sort.SliceStable(j.Lines, func(a, b int) bool { return j.Lines[a].Time < j.Lines[b].Time })
-
-	hidden := map[string]bool{}
-	shown := func(l history.Line) bool {
-		if project != "" && l.ProjectID != project {
-			return false
-		}
-		if !s.projectBound {
-			return true
-		}
-		if l.ProjectID == "" {
-			hidden[l.IntentID] = true
-			return false
-		}
-		ok, seen := allowed[l.ProjectID]
-		if !seen {
-			_, err := s.newEngine(map[string]any{"ProjectID": l.ProjectID})
-			ok = err == nil
-			allowed[l.ProjectID] = ok
-		}
-		return ok
-	}
-
 	lines := []historyLine{}
 	for _, l := range j.Since(since) {
-		if shown(l) {
+		if shown(l.ProjectID) {
 			lines = append(lines, s.historyLineOf(l))
 		}
 	}
@@ -140,19 +138,40 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 		lines = lines[len(lines)-historyMax:]
 	}
 
-	written := map[string]bool{}
-	for _, l := range j.Lines {
-		written[l.IntentID] = true
-	}
-	live := history.Live(j.Lines)
-	// A record of an intent with no line: a call killed before its end
-	// wrote one. Its outcome is not known.
-	for _, in := range pendingIntents(root) {
-		if !written[in.ID] {
-			live = append(live, history.Line{Time: in.StartedAt.UTC().Format(time.RFC3339), Tool: in.Tool, Surface: in.Surface, Key: in.Key,
-				ProjectID: in.ProjectID, Zone: in.Zone, Name: in.Name, Target: in.Target, Kind: resourceKind(in.Tool),
-				Outcome: history.Unknown, IntentID: in.ID})
+	type receipt struct{ id, project string }
+	keyOf := func(id, p string) receipt {
+		if !s.projectBound {
+			p = ""
 		}
+		return receipt{id, p}
+	}
+	written := map[receipt]bool{}
+	for _, l := range j.Lines {
+		written[keyOf(l.IntentID, l.ProjectID)] = true
+	}
+	var live []history.Line
+	if s.projectBound {
+		live = history.LiveByProject(j.Lines)
+	} else {
+		live = history.Live(j.Lines)
+	}
+	for _, in := range s.pendingIntents(root) {
+		if s.projectBound {
+			if in.OpenedHere() {
+				continue
+			}
+			in.ProjectID = projectscope.Canonical(in.ProjectID)
+		}
+		if !written[keyOf(in.ID, in.ProjectID)] && shown(in.ProjectID) {
+			live = append(live, history.Line{Time: in.StartedAt.UTC().Format(time.RFC3339), Tool: in.Tool, Surface: in.Surface, Key: in.Key,
+				ProjectID: in.ProjectID, Zone: in.Zone, Name: in.Name, Target: in.Target, Kind: resourceKind(in.Tool), Outcome: history.Unknown, IntentID: in.ID})
+			if s.projectBound {
+				written[keyOf(in.ID, in.ProjectID)] = true
+			}
+		}
+	}
+	if s.projectBound {
+		sort.SliceStable(live, func(a, b int) bool { return live[a].Time < live[b].Time })
 	}
 	var checked *historyChecked
 	results := map[int]string{}
@@ -165,13 +184,16 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 				}
 			}
 		}
-		eng, err := s.engineOfCall(args)
-		if err != nil {
-			return failed(ctx, err, nil), true
+		var eng *engine.Engine
+		if !s.projectBound {
+			eng, err = s.engineOfCall(args)
+			if err != nil {
+				return failed(ctx, err, nil), true
+			}
 		}
 		var visible []int
 		for i, l := range live {
-			if shown(l) {
+			if shown(l.ProjectID) {
 				visible = append(visible, i)
 			}
 		}
@@ -179,7 +201,7 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 	}
 	liveLines := []historyLine{}
 	for i, l := range live {
-		if shown(l) && results[i] != checkGone {
+		if shown(l.ProjectID) && results[i] != checkGone {
 			hl := s.historyLineOf(l)
 			hl.CheckResult = results[i]
 			liveLines = append(liveLines, hl)
@@ -190,8 +212,15 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 		liveLines = liveLines[len(liveLines)-historyMax:]
 	}
 
+	journalOf := filepath.Base(root)
+	if s.projectBound {
+		journalOf = filepath.Base(strings.ReplaceAll(root, `\`, "/"))
+		if journalOf == string(filepath.Separator) || strings.HasSuffix(journalOf, ":") {
+			journalOf = "state"
+		}
+	}
 	ans := map[string]any{
-		"journal_of": filepath.Base(root),
+		"journal_of": journalOf,
 		"since":      since.UTC().Format(time.RFC3339),
 		"lines":      lines,
 		"live":       liveLines,
@@ -209,11 +238,32 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 	}
 	// The lines of that day and before were pruned by age or size: what
 	// is live of them is kept, the rest is gone (history.Prune).
-	if day := history.RetiredThrough(history.DirOf(intent.Dir(root))); day != "" {
-		ans["retired_through"] = day
-	}
-	if len(hidden) > 0 {
-		ans["hidden_without_project"] = len(hidden)
+	if !s.projectBound {
+		if day := history.RetiredThrough(history.DirOf(intent.Dir(root))); day != "" {
+			ans["retired_through"] = day
+		}
+	} else if project == "" {
+		hidden := map[string]bool{}
+		for _, l := range projectless.Since(since) {
+			hidden[l.IntentID] = true
+		}
+		for _, l := range history.Live(projectless.Lines) {
+			hidden[l.IntentID] = true
+		}
+		recorded := map[string]bool{}
+		for _, l := range projectless.Lines {
+			recorded[l.IntentID] = true
+		}
+		for _, dir := range intent.Dirs(root) {
+			for _, id := range intent.ProjectlessIDs(dir) {
+				if !recorded[id] {
+					hidden[id] = true
+				}
+			}
+		}
+		if len(hidden) > 0 {
+			ans["hidden_without_project"] = len(hidden)
+		}
 	}
 	if checked != nil {
 		ans["checked"] = checked
@@ -313,9 +363,10 @@ type historyChecked struct {
 // this run, and tells what it found (the ТЗ of the journal, У7; «Риск»,
 // conclusion 315). It writes nothing: a line the read does not see is
 // would_close. The cloud is only read.
-func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible []int, eng *engine.Engine) (*historyChecked, map[int]string) {
-	cur := eng.Maker()
-	redis := redisHistoryRead{}
+func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible []int, defaultEngine *engine.Engine) (*historyChecked, map[int]string) {
+	type redisScope struct{ project, account, key string }
+	redisLists := map[redisScope]*redisHistoryRead{}
+	engines := map[string]*engine.Engine{}
 	out := &historyChecked{NotChecked: map[string]int{}}
 	results := map[int]string{}
 	type identity struct{ project, kind, parent, id, key, account string }
@@ -336,6 +387,20 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 	cardBudget := historyCheckMax
 	for _, i := range visible {
 		l := live[i]
+		eng := defaultEngine
+		if s.projectBound {
+			var known bool
+			if eng, known = engines[l.ProjectID]; !known {
+				eng, _ = s.engineForRecord(l.ProjectID)
+				engines[l.ProjectID] = eng
+			}
+			if eng == nil {
+				results[i] = checkReadFailed
+				out.NotChecked[checkReadFailed]++
+				continue
+			}
+		}
+		cur := eng.Maker()
 		at, _ := time.Parse(time.RFC3339, l.Time)
 		k := cardOf(l.Tool)
 		why := ""
@@ -359,7 +424,7 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 		case k != kindRedis:
 			why = map[readSkip]string{readNoCard: checkNoRead, readOtherKey: checkOtherKey, readNoKey: checkNoKey}[readSkipOf(k, l.Key, cur)]
 		}
-		remaining := cardBudget - redis.pages
+		remaining := cardBudget
 		if why == "" && remaining <= 0 {
 			why = checkOverBudget
 		}
@@ -378,9 +443,17 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 			m, reads, err = readPGHistoryCard(ctx, eng, l.ResourceID, remaining)
 			notSeen = reads > 0 && err != nil && notThere(err)
 		case kindRedis:
+			scope := redisScope{eng.Config.ProjectID, cur.ServiceAccountID, cur.KeyID}
+			redis := redisLists[scope]
+			if redis == nil {
+				redis = &redisHistoryRead{}
+				redisLists[scope] = redis
+			}
+			before := redis.pages
 			m, notSeen, err = redis.card(ctx, eng, l, remaining-1)
+			cardBudget -= redis.pages - before
 		default:
-			m, notSeen, _, err = s.readByID(ctx, k, l.ResourceID, l.Key, cur)
+			m, notSeen, _, err = s.readByID(ctx, k, l.ResourceID, l.Key, eng)
 		}
 		out.Read += reads
 		// A check that failed before its GET still used one of the slots
@@ -432,7 +505,7 @@ func historyCardMatches(k *ownerKind, l history.Line, m map[string]any, activePr
 		// For older deletes recorded by ID alone, the checking profile is
 		// the only project available to compare with the returned card.
 		expectedProject := firstNonEmptyStr(l.ProjectID, activeProject)
-		return expectedProject != "" && projectField(m) == expectedProject && stringArg(m, "id") == l.ResourceID
+		return expectedProject != "" && projectscope.Canonical(projectField(m)) == projectscope.Canonical(expectedProject) && stringArg(m, "id") == l.ResourceID
 	case historyVMCard:
 		return stringArg(m, "id") == l.ResourceID
 	default:
@@ -480,7 +553,7 @@ func (r *redisHistoryRead) card(ctx context.Context, eng *engine.Engine, l histo
 		return nil, notThere(err), err
 	}
 	cardProject := projectField(m)
-	if stringArg(m, "id") != l.ResourceID || cardProject != "" || project == "" || (l.ProjectID != "" && l.ProjectID != project) {
+	if stringArg(m, "id") != l.ResourceID || cardProject != "" || project == "" || (l.ProjectID != "" && projectscope.Canonical(l.ProjectID) != projectscope.Canonical(project)) {
 		return m, false, nil
 	}
 	if r.members == nil {

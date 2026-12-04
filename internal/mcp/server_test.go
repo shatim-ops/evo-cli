@@ -188,6 +188,8 @@ func TestToolsList_Annotations(t *testing.T) {
 		// vm_stop takes the service down and may lose what the VM held in
 		// memory (D99, §4.3).
 		"vm_stop": true,
+		// Unlinking stops DNS resolution in the selected VPC.
+		"dns_zone_unlink": true,
 		// A scale down deletes nodes with the data on their disks (D99).
 		"k8s_nodepool_scale": true,
 		// vm_reboot takes the service down for the time of the reboot (§5.2).

@@ -204,18 +204,47 @@ func run(args []string) int {
 		flagJSON, flagVerbose, flagNoColor, flagYes, flagDryRun = false, false, false, false, false
 		flagProfile, flagProjectID, flagRegion = "", "", ""
 	}()
-	// Until flags are parsed: plain text to stderr.
-	config.SetWarnFunc(func(msg string) { output.New(false, true).Warning(msg) })
-	if msg, err := config.MigrateLegacyDir(); err != nil {
-		output.New(jsonRequested(args), true).Warning(i18n.Tf(
-			"could not copy the profiles of %s to %s: %v; run '%s configure' again or copy them by hand",
-			"не удалось скопировать профили %s в %s: %v; выполните '%s configure' заново или скопируйте их вручную",
-			config.LegacyAppName, config.Dir(), err, config.AppName))
-	} else if msg != "" {
+	// Migrate before commands read their profiles. Emit the notice after
+	// Cobra has resolved the command and parsed its project restriction.
+	migration, migrationErr := config.MigrateLegacyDir()
+	reportMigration := func(cmd *cobra.Command, parseFailed bool) {
+		if migration == "" && migrationErr == nil {
+			return
+		}
+		scoped := inMCPCommandTree(cmd) && cmd.Flags().Changed("allow-project")
+		if parseFailed {
+			// Cobra can reject a flag before it finds the command or its scope.
+			scoped = scoped || placeOf(args, func(arg string) bool {
+				name, _, _ := strings.Cut(arg, "=")
+				return name == "--allow-project"
+			}) != 0
+		}
+		msg := migration
+		switch {
+		case scoped:
+			if migrationErr != nil {
+				msg = i18n.T("Could not copy the legacy profiles. Ask the operator to check the configuration.", "Не удалось скопировать старые профили. Попросите оператора проверить настройки.")
+			} else {
+				msg = i18n.T("Copied the legacy profiles.", "Старые профили скопированы.")
+			}
+		case migrationErr != nil:
+			msg = i18n.Tf(
+				"could not copy the profiles of %s to %s: %v; run '%s configure' again or copy them by hand",
+				"не удалось скопировать профили %s в %s: %v; выполните '%s configure' заново или скопируйте их вручную",
+				config.LegacyAppName, config.Dir(), migrationErr, config.AppName)
+		}
 		output.New(jsonRequested(args), true).Warning(msg)
+	}
+	preRun := rootCmd.PersistentPreRunE
+	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		reportMigration(cmd, false)
+		return preRun(cmd, args)
 	}
 	journal.Begin(journal.SurfaceCLI, currentVersion().Version)
 	cmd, err := rootCmd.ExecuteContextC(ctx)
+	if !commandStarted { // Help and flag errors skip the pre-run hook.
+		reportMigration(cmd, err != nil)
+	}
 	if err == nil {
 		maybePrintUpdateNotice(cmd)
 		return clerrors.ExitOK
@@ -244,6 +273,15 @@ func run(args []string) int {
 	flagJSON = flagJSON || jsonRequested(args)
 	handleError(output.New(flagJSON, flagNoColor), err)
 	return clerrors.ExitCode(err)
+}
+
+func inMCPCommandTree(cmd *cobra.Command) bool {
+	for ; cmd != nil && cmd.Parent() != nil; cmd = cmd.Parent() {
+		if cmd.Parent() == cmd.Root() {
+			return cmd.Name() == "mcp"
+		}
+	}
+	return false
 }
 
 // mcpCommand reports whether args run the server, "evo mcp …", and not
@@ -440,9 +478,12 @@ func newRootCmd() *cobra.Command {
 			if err := emptyFlagGiven(cmd); err != nil {
 				return err
 			}
-			// Warnings about legacy paths (.cloudru-vm/, .cloudru-vm.yaml)
-			// follow --json and --no-color from here on.
+			mcp := inMCPCommandTree(cmd)
+			bounded := mcp && cmd.Flags().Changed("allow-project")
 			config.SetWarnFunc(func(msg string) {
+				if bounded {
+					msg = i18n.T("Ask the operator to check the local configuration.", "Попросите оператора проверить локальные настройки.")
+				}
 				printWarnings(output.New(flagJSON, flagNoColor), []string{msg})
 			})
 			if v := os.Getenv("EVO_LANG"); i18n.Unsupported(v) {
@@ -450,9 +491,11 @@ func newRootCmd() *cobra.Command {
 					i18n.T("the value of EVO_LANG is not supported (en or ru): the output for a person is in Russian",
 						"значение EVO_LANG не поддерживается (en или ru): вывод на русском")})
 			}
-			// What a cut call of an earlier run may have left in the cloud
-			// (release plan 1.8, (и)): every command of this directory says
-			// it until it is settled; over MCP the first answer carries it.
+			// The MCP registry reports pending operations in a tool response
+			// using its own project policy. The CLI scan can also clean up files.
+			if mcp {
+				return nil
+			}
 			if cwd, err := stateDir(); err == nil {
 				printWarnings(output.New(flagJSON, flagNoColor), reg.PendingNotes(cwd))
 			}
@@ -789,8 +832,12 @@ func handleError(p *output.Printer, err error) {
 	var message, hint string
 	var details map[string]any
 	var cliErr *clerrors.CLIError
-	if stderrors.As(err, &cliErr) {
+	var interrupted *interruptedVMError
+	switch {
+	case stderrors.As(err, &cliErr):
 		details = cliErr.Details
+	case stderrors.As(err, &interrupted):
+		details = interrupted.details
 	}
 	switch {
 	case code == clerrors.ExitInterrupted:
@@ -798,12 +845,12 @@ func handleError(p *output.Printer, err error) {
 		// A request the interruption cut off fails as API_UNREACHABLE
 		// ("IAM unreachable", a hint about the proxy and "interrupt signal
 		// received"): that is Ctrl-C, not the network (QA-16).
-		if stderrors.As(err, &cliErr) && cliErr.Code != clerrors.CodeAPIUnreachable {
+		if cliErr != nil && cliErr.Code != clerrors.CodeAPIUnreachable {
 			// e.g. deploy: which VM was left running and how to delete it.
 			message += ": " + cliErr.Message
 			hint = cliErr.Hint
 		}
-	case stderrors.As(err, &cliErr):
+	case cliErr != nil:
 		hint = cliErr.Hint
 		if err == error(cliErr) {
 			message = cliErr.Message

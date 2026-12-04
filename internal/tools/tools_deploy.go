@@ -13,6 +13,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"net/netip"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -750,7 +751,7 @@ func (s *Registry) handleListDiskTypes(ctx context.Context, args map[string]any)
 	return toJSON(map[string]any{"disk_types": out}), false
 }
 
-// handleListSubnets lists subnets (id, name, zone).
+// handleListSubnets lists the project's subnets and the network settings the API supplied.
 func (s *Registry) handleListSubnets(ctx context.Context, args map[string]any) (string, bool) {
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
@@ -773,6 +774,12 @@ func (s *Registry) handleListSubnets(ctx context.Context, args map[string]any) (
 		}
 		if s.VPCID != "" {
 			item["vpc_id"] = s.VPCID
+		}
+		if _, err := netip.ParsePrefix(s.SubnetAddress); err == nil {
+			item["cidr"] = s.SubnetAddress
+		}
+		if s.DNSServers != nil {
+			item["dns_servers"] = *s.DNSServers
 		}
 		out = append(out, item)
 	}

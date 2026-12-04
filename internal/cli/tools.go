@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"sort"
@@ -790,11 +791,27 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		}
 	}
 	if resp := parseObject(text); resp["status"] == "confirmation_required" {
-		preview := toolPreview(t.Name, resp)
-		if human {
-			if p, ok := createPreview(t.Name, resp); ok {
-				preview = p
+		confirmed := make(map[string]any, len(args)+1)
+		maps.Copy(confirmed, args)
+		if t.Name == "subnet_delete" && args["name"] != nil {
+			// A subnet name can move while the prompt is open. The
+			// confirmation and the journal must use the UUID shown here.
+			target, _ := resp["target"].(map[string]any)
+			id, _ := target["id"].(string)
+			if !uuidPattern.MatchString(id) {
+				return "", clerrors.New(clerrors.CodeUsage, i18n.T("the subnet preview has no target UUID", "в превью подсети отсутствует UUID цели"),
+					i18n.T("Select the subnet by UUID from 'evo vpc subnets'.", "Выберите подсеть по UUID в «evo vpc subnets»."))
 			}
+			delete(confirmed, "name")
+			confirmed["subnet_id"] = id
+		}
+		var preview confirm.Preview
+		if !human {
+			preview = toolPreview(t.Name, resp)
+		} else if p, ok := createPreview(t.Name, resp); ok {
+			preview = p
+		} else {
+			preview = toolPreviewForView(t.Name, resp, t.CLI.Render)
 		}
 		ask := opts
 		if interrupted, cut := resp["interrupted"]; cut {
@@ -806,15 +823,11 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			// conclusion 176, У1 and У2).
 			ask.PersonOnly = true
 			ask.Hint = cutCallHint(cmd, interrupted)
-			ask.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, t.Name, args, interrupted) }
+			ask.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, t.Name, confirmed, interrupted) }
 		}
 		ok, err := confirm.Ask(ctx, preview, ask)
 		if !ok {
 			return "", err
-		}
-		confirmed := make(map[string]any, len(args)+1)
-		for k, v := range args {
-			confirmed[k] = v
 		}
 		confirmed["confirmed"] = true
 		text, isErr = t.Handler(ctx, confirmed)
@@ -871,6 +884,10 @@ func parseObject(text string) map[string]any {
 // toolPreview turns a confirmation_required answer into a confirm.Preview:
 // the message first, then every other field.
 func toolPreview(name string, resp map[string]any) confirm.Preview {
+	return toolPreviewForView(name, resp, "")
+}
+
+func toolPreviewForView(name string, resp map[string]any, view string) confirm.Preview {
 	p := confirm.Preview{Action: name, Summary: callSummary(name), Details: resp}
 	if msg, ok := resp["message"].(string); ok && msg != "" {
 		p.Lines = append(p.Lines, msg)
@@ -885,6 +902,9 @@ func toolPreview(name string, resp map[string]any) confirm.Preview {
 	if lines := deployPortRuleLines(name, rest["port_rules"]); len(lines) > 0 {
 		p.Lines = append(p.Lines, lines...)
 		delete(rest, "port_rules")
+	}
+	if view == "dns-unlink" {
+		dnsUnlinkLabels(rest)
 	}
 	// Whether evo made what a delete takes (P3), in words.
 	if prov, ok := provenanceOf(resp); ok {

@@ -126,35 +126,45 @@ func TestIntent_ACallOfAServerWithoutItsOwnProjectIsRecorded(t *testing.T) {
 		}
 		return a
 	}
-	call := func(project, answer string) {
+	call := func(r *Registry, project, answer string) {
 		r.intended(tl, func(ctx context.Context, _ map[string]any) (string, bool) {
 			_ = httpretry.NoteWrite(ctx) // the request went out
 			during = len(intent.Pending(dir))
 			return answer, strings.Contains(answer, `"error"`)
 		})(context.Background(), args(project))
 	}
-	call(other, `{"status":"error","reason":"API_ERROR"}`)
+	call(r, other, `{"status":"error","reason":"API_ERROR"}`)
 	left := intent.Pending(dir)
 	if during != 1 || len(left) != 1 || left[0].ProjectID != other || left[0].Key == nil {
 		t.Fatalf("a call with project_id on a server without its own project: %d records during it, after an unknown outcome %+v", during, left)
 	}
 	// The same call, answered, settles it.
-	call(other, `{"status":"created"}`)
+	call(r, other, `{"status":"created"}`)
 	if left := intent.Pending(dir); len(left) != 0 {
 		t.Fatalf("the repeat did not settle the record: %+v", left)
 	}
-	// No engine at all: the record is written without a key, and a
-	// repeat does not settle it.
-	call("", `{"status":"error","reason":"API_ERROR"}`)
+	// The project-bound entry point refuses an unavailable default before
+	// opening any record. A legacy projectless record stays private.
+	if text, bad := tl.Handler(context.Background(), args("")); !bad || answerReason(text) != "CONFIG_INVALID" || len(intent.Pending(dir)) != 0 {
+		t.Fatalf("bound call with an unavailable default entered the intent layer: %s", text)
+	}
+	// The unrestricted entry point keeps recording changes even when
+	// their key is unknown. A repeat cannot settle this record.
+	plain := New(r.newEngine)
+	plain.SetStateDir(root)
+	call(plain, "", `{"status":"error","reason":"API_ERROR"}`)
 	left = intent.Pending(dir)
 	if during != 1 || len(left) != 1 || left[0].Key != nil || left[0].Print == "" {
 		t.Fatalf("a call no engine is built for: %d records during it, after it %+v", during, left)
 	}
-	call("", `{"status":"created"}`)
+	call(plain, "", `{"status":"created"}`)
 	if left := intent.Pending(dir); len(left) != 1 {
 		t.Errorf("a repeat settled a record whose key is not known: %+v", left)
 	}
-	if notes := r.PendingNotes(root); len(notes) != 1 {
+	if notes := r.PendingNotes(root); len(notes) != 0 {
+		t.Errorf("project-bound server named a projectless record: %v", notes)
+	}
+	if notes := plain.PendingNotes(root); len(notes) != 1 {
 		t.Errorf("the record without a key is not named: %v", notes)
 	}
 }
