@@ -50,40 +50,134 @@ func HelmValues(values string, sets []string, repoURL string) []string {
 	return c.list()
 }
 
+// kubectlValueLongFlags are long kubectl flags that consume the next word when
+// passed without '=' (so "-n set" or "--namespace set" does not read as the
+// "set" subcommand).
+var kubectlValueLongFlags = map[string]bool{
+	"as": true, "as-group": true, "as-uid": true, "cache-dir": true,
+	"certificate-authority": true, "client-certificate": true, "client-key": true,
+	"cluster": true, "container": true, "context": true, "field-selector": true,
+	"filename": true, "for": true, "from": true, "grace-period": true,
+	"image": true, "kubeconfig": true, "kuberc": true, "kustomize": true,
+	"log-dir": true, "log-file": true, "namespace": true, "output": true,
+	"output-directory": true, "overrides": true, "password": true, "prefix": true,
+	"profile": true, "profile-output": true, "request-timeout": true,
+	"selector": true, "server": true, "serviceaccount": true, "template": true,
+	"timeout": true, "tls-server-name": true, "token": true, "user": true,
+	"username": true, "v": true, "vmodule": true,
+}
+
+// kubectlValueShortFlags are one-letter kubectl flags that consume the rest of
+// their cluster or the next argument as their value.
+const kubectlValueShortFlags = "nlLcosvkf"
+
 // KubectlValues extracts secret scalar values and URL userinfo passwords from
-// kubectl arguments (--from-literal, --set, --set-string, set env, and URLs
-// with userinfo).
+// kubectl arguments (--from-literal, --env, --set, --set-string,
+// --docker-password, "set env" after any flags, and URLs with userinfo).
+// Unlike HelmValues, kubectl arguments do not split values on commas or braces:
+// everything after the first '=' is taken whole (#2465).
 func KubectlValues(fields []string) []string {
 	c := valCollector{seen: map[string]bool{}}
-	var kvs []string
-	inSetEnv := len(fields) >= 2 && fields[0] == "set" && fields[1] == "env"
+	var posWords []string
+	inSetEnv := false
+	afterDash := false
 	for i := 0; i < len(fields); i++ {
 		f := fields[i]
-		if f == "--" {
-			break
+		if !afterDash && f == "--" {
+			afterDash = true
+			continue
 		}
 		c.addURLs(f)
-		if strings.HasPrefix(f, "--") {
+		if !afterDash && strings.HasPrefix(f, "--") {
 			name, val, hasVal := strings.Cut(strings.TrimLeft(f, "-"), "=")
 			name = strings.ReplaceAll(name, "_", "-")
 			switch name {
-			case "from-literal", "set", "set-string":
-				if !hasVal && i+1 < len(fields) {
+			case "docker-password":
+				if !hasVal && i+1 < len(fields) && fields[i+1] != "--" {
 					i++
 					val = fields[i]
+					c.addURLs(val)
 				}
-				if val != "" {
-					kvs = append(kvs, val)
+				c.add(val)
+			case "from-literal", "env", "set", "set-string":
+				if !hasVal && i+1 < len(fields) && fields[i+1] != "--" {
+					i++
+					val = fields[i]
+					c.addURLs(val)
+				}
+				c.collectLiteralKV(val)
+			default:
+				if !hasVal && kubectlValueLongFlags[name] && i+1 < len(fields) && fields[i+1] != "--" {
+					i++
+					c.addURLs(fields[i])
 				}
 			}
 			continue
 		}
-		if inSetEnv && i >= 2 && !strings.HasPrefix(f, "-") && strings.Contains(f, "=") {
-			kvs = append(kvs, "env."+f)
+		if !afterDash && strings.HasPrefix(f, "-") && f != "-" {
+			s := f[1:]
+			for j := 0; j < len(s); j++ {
+				ch := s[j]
+				if !('a' <= ch && ch <= 'z' || 'A' <= ch && ch <= 'Z') {
+					break
+				}
+				if strings.IndexByte(kubectlValueShortFlags, ch) >= 0 {
+					if j+1 == len(s) && i+1 < len(fields) && fields[i+1] != "--" {
+						i++
+						c.addURLs(fields[i])
+					}
+					break
+				}
+			}
+			continue
+		}
+		posWords = append(posWords, f)
+		if !inSetEnv && len(posWords) == 2 && posWords[0] == "set" && posWords[1] == "env" {
+			inSetEnv = true
+			continue
+		}
+		if inSetEnv && strings.Contains(f, "=") {
+			c.collectLiteralKV(f)
 		}
 	}
-	c.collectSets(kvs)
 	return c.list()
+}
+
+func (c *valCollector) collectLiteralKV(kv string) {
+	rawKey, val, ok := strings.Cut(kv, "=")
+	if !ok || val == "" {
+		return
+	}
+	c.addURLs(val)
+	if val == "true" || val == "false" || val == "null" {
+		return
+	}
+	key := strings.TrimSpace(rawKey)
+	if key == "" {
+		return
+	}
+	if HasRoot(key) && !NonSecretBool("k8s_kubectl", key, false) {
+		c.add(val)
+		return
+	}
+	segs := strings.FieldsFunc(key, func(r rune) bool { return r == '.' })
+	leaf := key
+	if len(segs) > 0 {
+		leaf = segs[len(segs)-1]
+	}
+	if NonSecretBool("k8s_kubectl", leaf, false) {
+		return
+	}
+	if PairSecret("k8s_kubectl", leaf, val) {
+		c.add(val)
+		return
+	}
+	for _, seg := range segs {
+		if HasRoot(seg) && !NonSecretBool("k8s_kubectl", seg, false) {
+			c.add(val)
+			return
+		}
+	}
 }
 
 // MaskText replaces exact occurrences of secrets in text with RedactedMask,

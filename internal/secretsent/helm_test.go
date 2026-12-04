@@ -9,7 +9,9 @@ import (
 	"testing"
 )
 
-func TestHelmValues_ExtractsCredentialsAndURLPasswords(t *testing.T) {
+// D114 / #2465: HelmValues extracts credential-key scalars and URL userinfo
+// passwords from values.yaml, --set overrides and repo_url.
+func TestD114_HelmValues_ExtractsCredentialsAndURLPasswords(t *testing.T) {
 	const (
 		mPass    = "SYNTH_HELM_PASS_901"
 		mURLPass = "SYNTH_URL_PASS_902"
@@ -76,25 +78,64 @@ func TestMaskText_LongestFirstAndSinglePass(t *testing.T) {
 	}
 }
 
-func TestHelmValues_BrokenYAMLFallbackAndKubectlValues(t *testing.T) {
+// D114 / #2465: broken YAML falls back to line scanning, and KubectlValues
+// keeps commas/braces intact while covering set env after flags, run --env and
+// --docker-password.
+func TestD114_HelmValues_BrokenYAMLFallbackAndKubectlValues(t *testing.T) {
 	broken := "auth:\n  password: BROKEN_YAML_SECRET_77\n  bad: [unclosed\n"
 	vals := HelmValues(broken, nil, "")
 	if out := MaskText("yaml error near BROKEN_YAML_SECRET_77", vals); strings.Contains(out, "BROKEN_YAML_SECRET_77") {
 		t.Errorf("broken YAML secret leaked: %s", out)
 	}
 
-	kvals := KubectlValues([]string{
-		"set", "env", "deploy/web",
-		"DB_PASSWORD=KUBE_ENV_SECRET_1",
-		"--set", "auth.password=KUBE_SET_SECRET_2",
-		"--set-string=api_key=KUBE_SETSTR_SECRET_3",
-		"--from-literal=token=KUBE_LIT_SECRET_4",
-		"DATABASE_URL=postgres://u:KUBE_URL_SECRET_5@db:5432/app",
-	})
-	kout := MaskText("KUBE_ENV_SECRET_1 KUBE_SET_SECRET_2 KUBE_SETSTR_SECRET_3 KUBE_LIT_SECRET_4 KUBE_URL_SECRET_5", kvals)
-	for _, m := range []string{"KUBE_ENV_SECRET_1", "KUBE_SET_SECRET_2", "KUBE_SETSTR_SECRET_3", "KUBE_LIT_SECRET_4", "KUBE_URL_SECRET_5"} {
-		if strings.Contains(kout, m) {
-			t.Errorf("kubectl secret %q leaked: %s", m, kout)
-		}
+	cases := []struct {
+		name      string
+		fields    []string
+		rawOut    string
+		wantClean []string
+		wantExact string
+	}{
+		{
+			name:      "from-literal with comma and braces",
+			fields:    []string{"create", "secret", "generic", "s", "--from-literal=password=PART_A,PART_B", "--from-literal", "api_key={BRACE_1,BRACE_2}"},
+			rawOut:    "err: PART_A,PART_B and {BRACE_1,BRACE_2}",
+			wantClean: []string{"PART_A", "PART_B", "BRACE_1", "BRACE_2"},
+			wantExact: "err: [redacted] and [redacted]",
+		},
+		{
+			name:      "set env after flags and double-dash with comma and braces",
+			fields:    []string{"-n", "prod", "--context", "c1", "set", "-c", "app", "env", "deploy/web", "--", "DB_PASSWORD=ENV_A,ENV_B", "SECRET_TOKEN={tok1,tok2}", "APP_MODE=production"},
+			rawOut:    "updated DB_PASSWORD=ENV_A,ENV_B SECRET_TOKEN={tok1,tok2} APP_MODE=production",
+			wantClean: []string{"ENV_A", "ENV_B", "tok1", "tok2"},
+			wantExact: "updated DB_PASSWORD=[redacted] SECRET_TOKEN=[redacted] APP_MODE=production",
+		},
+		{
+			name:      "run --env and --docker-password forms",
+			fields:    []string{"run", "job", "--image=busybox", "--env=DB_PASS=RUN_A,RUN_B", "--env", "GITHUB_TOKEN={g1,g2}", "--docker-password=REG_PASS_1,2", "--set", "auth.password=SET_COMMA_1,2", "--set-string=api_key={s1,s2}", "--env=DATABASE_URL=postgres://u:URL_PASS_9@db:5432/app"},
+			rawOut:    "RUN_A,RUN_B / {g1,g2} / REG_PASS_1,2 / SET_COMMA_1,2 / {s1,s2} / URL_PASS_9",
+			wantClean: []string{"RUN_A", "RUN_B", "g1", "g2", "REG_PASS_1,2", "SET_COMMA_1,2", "s1", "s2", "URL_PASS_9"},
+			wantExact: "[redacted] / [redacted] / [redacted] / [redacted] / [redacted] / [redacted]",
+		},
+		{
+			name:      "docker-password separate arg",
+			fields:    []string{"create", "secret", "docker-registry", "regcred", "--docker-server=cr.cloud.ru", "--docker-username=u", "--docker-password", "DOCKER_SEP_A,B"},
+			rawOut:    "server=cr.cloud.ru pass=DOCKER_SEP_A,B",
+			wantClean: []string{"DOCKER_SEP_A", "DOCKER_SEP_B"},
+			wantExact: "server=cr.cloud.ru pass=[redacted]",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kvals := KubectlValues(tc.fields)
+			got := MaskText(tc.rawOut, kvals)
+			for _, sub := range tc.wantClean {
+				if strings.Contains(got, sub) {
+					t.Errorf("substring %q leaked in %q (vals=%v)", sub, got, kvals)
+				}
+			}
+			if got != tc.wantExact {
+				t.Errorf("MaskText = %q, want %q", got, tc.wantExact)
+			}
+		})
 	}
 }

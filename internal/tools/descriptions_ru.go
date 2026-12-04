@@ -635,7 +635,8 @@ var toolsRU = map[string]toolRU{
 			"(create, delete, patch, scale, label, rollout restart, exec, cordon и другие) — с подтверждением; с " +
 			"подтверждением и любая команда с -f/--filename, -k/--kustomize, --output-directory, --cache-dir или " +
 			"форматом вывода из файла (-o go-template-file=…, jsonpath-file=…, custom-columns-file=…): она читает файлы " +
-			"или любой URL либо пишет на хост (-f у logs — это --follow). Подходит " +
+			"или любой URL либо пишет на хост (-f у logs — это --follow). Каждый вызов выполняет команду заново: повтор изменяющей команды — новое изменение. " +
+			"В выводе скрываются значения под ключами учётных данных из --from-literal, set env, run --env и --set/--set-string, --docker-password и пароли в URL, но не другие аргументы. Подходит " +
 			"для всего, чего нет в 'evo k8s helm' и 'evo k8s apply'. Примеры аргументов: 'get pods -A', " +
 			"'-n db logs deploy/postgres', 'create secret generic s --from-literal=k=v'.",
 		Args: map[string]string{
@@ -662,9 +663,9 @@ var toolsRU = map[string]toolRU{
 		Short: "Helm в кластере: install, upgrade, uninstall, list, status",
 		Long: "Helm в кластере: действие <action> — install, upgrade, uninstall, list или status. Каждый вызов запускает " +
 			"helm заново: повторный install или upgrade обновляет тот же релиз (helm upgrade --install --wait), а не " +
-			"создаёт второй, и без --version может перевести его на более новый чарт. Изменяющие действия — с подтверждением. Узлам нужен выход в " +
+			"создаёт второй, и без --version может перевести его на более новый чарт; в MCP ответ — deploying, затем action=status. Изменяющие действия — с подтверждением. Узлам нужен выход в " +
 			"интернет, чтобы скачать образы чарта ('evo snat create'); размер группы узлов подбирайте под чарт. " +
-			"В выводе скрываются значения set и values под ключами учётных данных и пароли в URL; секреты под другими ключами не скрываются.",
+			"В выводе скрываются значения set и values под ключами учётных данных и пароли в URL, но не секреты под другими ключами.",
 		Args: map[string]string{
 			"action":     "install, upgrade, uninstall, list или status",
 			"chart":      "Чарт, например bitnami/nginx (для install и upgrade)",

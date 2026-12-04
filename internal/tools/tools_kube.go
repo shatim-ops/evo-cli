@@ -15,10 +15,16 @@ import (
 	"strings"
 	"time"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/kubetools"
 	"github.com/shatim-ops/evo-cli/internal/mk8s"
 	"github.com/shatim-ops/evo-cli/internal/secretsent"
+)
+
+var (
+	runKubectl = kubetools.Kubectl
+	runHelm    = kubetools.Helm
 )
 
 // kubeconfigForCluster fetches a cluster's kubeconfig with an embedded bearer
@@ -180,7 +186,7 @@ func (s *Registry) planK8sKubectl(_ context.Context, args map[string]any) (*Plan
 			return errResult(err), true
 		}
 		timeout, capped := callBound(ctx, 90*time.Second)
-		out, err := kubetools.Kubectl(ctx, kc, "", timeout, fields...)
+		out, err := runKubectl(ctx, kc, "", timeout, fields...)
 		out = secretsent.MaskText(out, masked)
 		if capped && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 			return toJSON(kubectlAtLimit(out, verb, args)), false
@@ -202,16 +208,13 @@ func kubectlAtLimit(out, verb string, args map[string]any) map[string]any {
 		"status": "stopped_at_limit",
 		"output": out,
 	}
-	cmdEN, cmdRU := "command", "команда"
-	if kubetools.Verbs[verb] {
-		cmdEN, cmdRU = verb, verb
-	}
 	if kubectlReadOnly(strings.Fields(stringArg(args, "args"))) {
-		answer["next"] = i18n.Tf("kubectl %s was stopped at the time limit of an MCP call; it reads and changes nothing. Call k8s_kubectl again: a command that waits (rollout status, wait, logs -f) goes on from the cluster's state; give it --timeout under 40s to answer within one call.",
-			"kubectl %s остановлен по пределу времени вызова MCP; команда только читает и ничего не меняет. Вызовите k8s_kubectl снова: ожидающая команда (rollout status, wait, logs -f) продолжит от состояния кластера; дайте ей --timeout меньше 40 с, чтобы она ответила за один вызов.", cmdEN)
-		if i18n.Lang() == i18n.RU {
+		if kubetools.Verbs[verb] {
 			answer["next"] = i18n.Tf("kubectl %s was stopped at the time limit of an MCP call; it reads and changes nothing. Call k8s_kubectl again: a command that waits (rollout status, wait, logs -f) goes on from the cluster's state; give it --timeout under 40s to answer within one call.",
-				"kubectl %s остановлен по пределу времени вызова MCP; команда только читает и ничего не меняет. Вызовите k8s_kubectl снова: ожидающая команда (rollout status, wait, logs -f) продолжит от состояния кластера; дайте ей --timeout меньше 40 с, чтобы она ответила за один вызов.", cmdRU)
+				"kubectl %s остановлен по пределу времени вызова MCP; команда только читает и ничего не меняет. Вызовите k8s_kubectl снова: ожидающая команда (rollout status, wait, logs -f) продолжит от состояния кластера; дайте ей --timeout меньше 40 с, чтобы она ответила за один вызов.", verb)
+		} else {
+			answer["next"] = i18n.T("This kubectl command was stopped at the time limit of an MCP call; it reads and changes nothing. Call k8s_kubectl again: a command that waits (rollout status, wait, logs -f) goes on from the cluster's state; give it --timeout under 40s to answer within one call.",
+				"Команда kubectl остановлена по пределу времени вызова MCP; она только читает и ничего не меняет. Вызовите k8s_kubectl снова: ожидающая команда (rollout status, wait, logs -f) продолжит от состояния кластера; дайте ей --timeout меньше 40 с, чтобы она ответила за один вызов.")
 		}
 		// A read needs no consent: the step carries none («Риск»,
 		// conclusion 126).
@@ -349,7 +352,7 @@ func (s *Registry) planK8sHelm(_ context.Context, args map[string]any) (*Plan, e
 				{"repo update", 90 * time.Second, []string{"repo", "update"}},
 			} {
 				timeout, capped := callBound(ctx, st.own)
-				out, e := kubetools.Helm(ctx, kc, timeout, st.args...)
+				out, e := runHelm(ctx, kc, timeout, st.args...)
 				out = secretsent.MaskText(out, masked)
 				if capped && errors.Is(e, context.DeadlineExceeded) && ctx.Err() == nil {
 					return toJSON(helmAtLimit(out, st.name, args)), false
@@ -420,7 +423,7 @@ func (s *Registry) planK8sHelm(_ context.Context, args map[string]any) (*Plan, e
 			own = helmWaitTimeout // --wait can take a while pulling images
 		}
 		timeout, capped := callBound(ctx, own)
-		out, err := kubetools.Helm(ctx, kc, timeout, hargs...)
+		out, err := runHelm(ctx, kc, timeout, hargs...)
 		out = secretsent.MaskText(out, masked)
 		if capped && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 			return toJSON(helmAtLimit(out, action, args)), false
@@ -458,12 +461,28 @@ func helmSetArgs(raw any) []string {
 	return out
 }
 
+type maskedKubeError struct {
+	msg   string
+	cause error
+}
+
+func (e *maskedKubeError) Error() string { return e.msg }
+func (e *maskedKubeError) Unwrap() error { return e.cause }
+
 func maskKubeErr(err error, masked []string) error {
 	if err == nil || len(masked) == 0 {
 		return err
 	}
+	var ce *clierrors.CLIError
+	if errors.As(err, &ce) {
+		mMsg := secretsent.MaskText(ce.Message, masked)
+		mHint := secretsent.MaskText(ce.Hint, masked)
+		if mMsg != ce.Message || mHint != ce.Hint {
+			return clierrors.Wrap(ce.Code, mMsg, mHint, maskKubeErr(errors.Unwrap(ce), masked))
+		}
+	}
 	if m := secretsent.MaskText(err.Error(), masked); m != err.Error() {
-		return errors.New(m)
+		return &maskedKubeError{msg: m, cause: err}
 	}
 	return err
 }

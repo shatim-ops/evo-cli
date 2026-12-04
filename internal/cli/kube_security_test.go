@@ -16,11 +16,11 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
-// #2410: synthetic credential values in flags placed before the kubectl
+// D6 / #2410: synthetic credential values in flags placed before the kubectl
 // command never appear anywhere in the refusal across MCP HTTP, MCP stdio,
 // CLI human mode and CLI --json; the argument position and safe next step
 // are reported, and EVO_LANG=ru / en follow D6.
-func TestKubectlRefusal_FlagsBeforeCommand_CLIAndMCP(t *testing.T) {
+func TestD6_KubectlRefusal_FlagsBeforeCommand_CLIAndMCP(t *testing.T) {
 	const (
 		tokMarker = "SYNTH_KUBE_TOK_2410A"
 		nsMarker  = "SYNTH_KUBE_NS_2410B"
@@ -175,11 +175,11 @@ func TestKubectlRefusal_FlagsBeforeCommand_CLIAndMCP(t *testing.T) {
 	}
 }
 
-// #2465: synthetic markers passed via set and values to k8s_helm are masked
-// across preview, error and success on CLI (human and --json) and MCP (stdio
-// and HTTP), while helm itself receives the real unmasked values and benign
-// diagnostic text remains intact.
-func TestHelmMasksSetAndValues_CLIAndMCP(t *testing.T) {
+// D114 / #2465: synthetic markers passed via set and values to k8s_helm are
+// masked across preview, error and success on CLI (human and --json) and MCP
+// (stdio and HTTP), while helm itself receives the real unmasked values and
+// benign diagnostic text remains intact.
+func TestD114_HelmMasksSetAndValues_CLIAndMCP(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake helm script uses /bin/sh")
 	}
@@ -201,8 +201,6 @@ func TestHelmMasksSetAndValues_CLIAndMCP(t *testing.T) {
 	}
 
 	w, _ := withJSONWorld(t)
-	// Use a public IP for charts.example.com if needed; here chart is "bitnami/nginx" without repo_url
-	// or oci:// on public IP, wait: over HTTP helmHTTPCheck allows "bitnami/nginx" when no local dir named bitnami/nginx exists.
 	recFile := filepath.Join(t.TempDir(), "helm-received.txt")
 	modeFile := filepath.Join(t.TempDir(), "helm-mode.txt")
 	helmScript := `
