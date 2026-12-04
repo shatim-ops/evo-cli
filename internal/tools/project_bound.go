@@ -19,6 +19,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -148,6 +149,82 @@ func checkedIDArgs(tool string) []idArg {
 	return out
 }
 
+type callProjectKey struct{}
+type admittedTargetKey struct{ tool string }
+
+// admittedTarget identifies the primary argument independently of auxiliary IDs.
+type admittedTarget struct{ argument, id string }
+
+func (t admittedTarget) matches(record string) bool {
+	arg, id, ok := strings.Cut(record, "=")
+	return ok && t.argument == arg && t.id == id
+}
+
+func targetOfCall(ctx context.Context, tool string) (admittedTarget, bool) {
+	t, ok := ctx.Value(admittedTargetKey{tool}).(admittedTarget)
+	return t, ok
+}
+
+func withCallProject(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, callProjectKey{}, projectscope.Canonical(id))
+}
+
+func callProject(ctx context.Context) string {
+	id, _ := ctx.Value(callProjectKey{}).(string)
+	return id
+}
+
+func sameCallProject(ctx context.Context, a, b string) bool {
+	if callProject(ctx) != "" {
+		return projectscope.Canonical(a) == projectscope.Canonical(b)
+	}
+	return a == b
+}
+
+// admitRecordProject checks only local membership. Older embedded servers
+// delegate membership to their local factory and fail closed on every error.
+func (r *Registry) admitRecordProject(id string) bool {
+	if !r.projectBound {
+		return true
+	}
+	id = projectscope.Canonical(id)
+	if r.projects.Bound() {
+		return r.projects.Allows(id)
+	}
+	if id == "" || r.newEngine == nil {
+		return false
+	}
+	eng, err := r.newEngine(map[string]any{"ProjectID": id})
+	return err == nil && eng != nil && projectscope.Canonical(eng.Config.ProjectID) == id
+}
+
+func (r *Registry) admitCall(t Tool, next Handler) Handler {
+	return func(ctx context.Context, args map[string]any) (string, bool) {
+		id := stringArg(args, "project_id")
+		if t.Name == "org_quotas" || t.Name == "iam_service_accounts" {
+			return next(ctx, args)
+		}
+		if id != "" || t.Decl.Project || t.Mutating {
+			if r.newEngine == nil {
+				return errResult(clierrors.ProjectRequired()), true
+			}
+			var overrides map[string]any
+			if id != "" {
+				overrides = map[string]any{"ProjectID": id}
+			}
+			eng, err := r.engineFor(ctx, overrides)
+			if err != nil {
+				return errResult(err), true
+			}
+			if eng == nil || !r.admitRecordProject(eng.Config.ProjectID) || (id != "" && projectscope.Canonical(eng.Config.ProjectID) != id) {
+				return errResult(clierrors.ProjectRequired()), true
+			}
+			ctx = withCallProject(ctx, eng.Config.ProjectID)
+		}
+		return next(ctx, args)
+	}
+}
+
 // boundToProjects wraps the handler of t for a registry bound to its projects
 // (SetProjectBound): before the handler, every id argument of the call
 // must name a resource of an allowed project; after a mutating call, the
@@ -165,11 +242,36 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 		}
 		c := &ownerCall{r: r, args: args, group: t.Group}
 		for _, a := range checks {
-			for _, id := range a.values(args) {
+			ids := a.values(args)
+			if a.target && a.kind == kindVM && len(ids) == 0 && stringArg(args, "name") != "" {
+				ids = []string{stringArg(args, "name")}
+			}
+			for _, id := range ids {
+				c.verified = ""
+				if a.target && a.kind.byName && !looksUUID(id) {
+					vm, err := r.resolveVMFor(ctx, t.Name, id, callProject(ctx))
+					if err != nil {
+						return errResult(err), true
+					}
+					if !projectscope.IsUUID(vm.ID) {
+						return errResult(clierrors.New(clierrors.CodeConfigInvalid, i18n.T("The VM lookup returned an invalid ID.", "При поиске ВМ получен некорректный ID."), i18n.T("Ask the server operator to check the resource.", "Попросите оператора сервера проверить ресурс."))), true
+					}
+					id = vm.ID
+				}
 				if err := a.kind.check(ctx, c, a.kind, id); err != nil {
 					return errResult(err), true
 				}
+				if a.target && c.primary == "" {
+					c.primary = c.verified
+					if c.primary == "" {
+						return errResult(c.admit(a.kind, id, "")), true
+					}
+					ctx = context.WithValue(ctx, admittedTargetKey{t.Name}, admittedTarget{argument: a.name, id: id})
+				}
 			}
+		}
+		if c.primary != "" {
+			ctx = withCallProject(ctx, c.primary)
 		}
 		text, isErr := next(ctx, args)
 		if t.Mutating && !isErr {
@@ -182,10 +284,12 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 // ownerCall is one call being checked: the registry, the arguments and the
 // engine of the call's project, built once.
 type ownerCall struct {
-	r     *Registry
-	args  map[string]any
-	group string
-	eng   *engine.Engine
+	r        *Registry
+	args     map[string]any
+	group    string
+	eng      *engine.Engine
+	verified string
+	primary  string
 }
 
 // engine is the authenticated engine of the call's project: project_id of
@@ -229,6 +333,7 @@ var ErrProjectNotAllowed = stderrors.New("project not allowed on this server")
 // names no project is refused too, as CONFIG_INVALID: unknown is not
 // allowed, and not absent either.
 func (c *ownerCall) admit(k *ownerKind, id, project string) error {
+	project = projectscope.Canonical(project)
 	if project == "" {
 		return clierrors.New(clierrors.CodeConfigInvalid,
 			i18n.Tf("the answer for %s %s names no project, so this --allow-project server cannot tell whose it is; nothing was done",
@@ -236,14 +341,20 @@ func (c *ownerCall) admit(k *ownerKind, id, project string) error {
 			i18n.T("Ask the server's operator to check the resource in the Cloud.ru console.",
 				"Попросите оператора сервера проверить ресурс в консоли Cloud.ru."))
 	}
-	if _, err := c.r.newEngine(map[string]any{"ProjectID": project}); err != nil {
+	if c.r.projects.Bound() && !c.r.projects.Allows(project) {
+		return notInProject(k, id)
+	}
+	if eng, err := c.r.newEngine(map[string]any{"ProjectID": project}); err != nil {
 		if stderrors.Is(err, ErrProjectNotAllowed) {
 			return notInProject(k, id)
 		}
 		// A broken setup (a profile, no key) is that, not "no such
 		// resource" (audit Fable 1.2.1, FB121-5).
 		return err
+	} else if eng == nil || projectscope.Canonical(eng.Config.ProjectID) != project {
+		return clierrors.ProjectRequired()
 	}
+	c.verified = project
 	return nil
 }
 
@@ -319,10 +430,15 @@ func inProjectList(what, listTool string, list func(ctx context.Context, c *owne
 		return slices.Contains(ids, id), err
 	}
 	k.check = func(ctx context.Context, c *ownerCall, k *ownerKind, id string) error {
-		if ok, err := held(ctx, c, id); err != nil || ok {
+		ok, err := held(ctx, c, id)
+		if err != nil {
 			return err
 		}
-		return notInProject(k, id)
+		if !ok {
+			return notInProject(k, id)
+		}
+		c.verified, err = c.project(ctx)
+		return err
 	}
 	k.project = func(ctx context.Context, c *ownerCall, id string) (string, error) {
 		if ok, err := held(ctx, c, id); err != nil || !ok {
@@ -479,7 +595,8 @@ var (
 			if !slices.Contains(zones, zone) {
 				return notInProject(k, id)
 			}
-			return nil
+			c.verified, err = c.project(ctx)
+			return err
 		},
 		project: func(ctx context.Context, c *ownerCall, id string) (string, error) {
 			zone, _, err := dnsRecordZone(ctx, c, id)
@@ -586,6 +703,7 @@ var (
 		}
 		for _, img := range list {
 			if img.ID == id {
+				c.verified = eng.Config.ProjectID
 				return nil
 			}
 		}

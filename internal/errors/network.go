@@ -12,6 +12,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
+	"syscall"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
@@ -146,4 +148,32 @@ func transportCause(err error) string {
 func RouteNotFoundHint() string {
 	return i18n.T("Cloud.ru does not serve the address evo called: the API may have moved — update evo, and check the base URL if the configuration overrides it. The resource was not checked: find it in the list before relying on it being gone.",
 		"Cloud.ru не обслуживает адрес, по которому обратился evo: API мог переехать — обновите evo и проверьте базовый адрес, если он задан в настройках. Ресурс не проверен: найдите его в списке, прежде чем считать его удалённым.")
+}
+
+// NetworkFailureClass describes a reachability failure without disclosing the
+// host, proxy or resolver address to a remote caller.
+func NetworkFailureClass(err error) string {
+	var op *net.OpError
+	var addr *url.Error
+	var dns *net.DNSError
+	var cert *tls.CertificateVerificationError
+	var timeout interface{ Timeout() bool }
+	switch {
+	case stderrors.Is(err, context.DeadlineExceeded) || (stderrors.As(err, &timeout) && timeout.Timeout()):
+		return i18n.T("no answer in time", "нет ответа за отведённое время")
+	case stderrors.As(err, &addr) && addr.Op == "parse":
+		return i18n.T("invalid service address", "некорректный адрес сервиса")
+	case stderrors.As(err, &op) && op.Op == "proxyconnect":
+		return i18n.T("proxy connection failed", "сбой подключения к прокси")
+	case stderrors.As(err, &dns):
+		return i18n.T("the host does not resolve", "имя хоста не разрешается")
+	case stderrors.Is(err, syscall.ECONNREFUSED):
+		return i18n.T("connection refused", "в соединении отказано")
+	case stderrors.As(err, &cert):
+		return i18n.T("the TLS certificate is not trusted", "сертификат TLS не доверенный")
+	case strings.Contains(err.Error(), "Location header"):
+		// The one class read from the text: net/http gives no type for it.
+		return i18n.T("the address of a redirect does not parse", "адрес перенаправления не разбирается")
+	}
+	return i18n.T("the request failed", "запрос не выполнен")
 }

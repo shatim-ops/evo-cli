@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -82,15 +83,15 @@ func TestRun_MCPHTTPRefusesToStart(t *testing.T) {
 // --allow-project refuses every other project, the unset one included
 // (QA P4); without the flag nothing is refused (D12: compatible default).
 func TestCheckAllowedProject(t *testing.T) {
-	if err := checkAllowedProject(nil, "p-any"); err != nil {
+	if err := checkAllowedProject(projectscope.New(nil), "p-any", ""); err != nil {
 		t.Errorf("no allowlist: %v", err)
 	}
 	allowed := []string{"p-a", "p-b"}
-	if err := checkAllowedProject(allowed, "p-b"); err != nil {
+	if err := checkAllowedProject(projectscope.New(allowed), "p-b", ""); err != nil {
 		t.Errorf("allowed project: %v", err)
 	}
 	for _, p := range []string{"p-c", ""} {
-		err := checkAllowedProject(allowed, p)
+		err := checkAllowedProject(projectscope.New(allowed), p, "")
 		var ce *clerrors.CLIError
 		if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeConfigInvalid {
 			t.Errorf("project %q: %v, want CONFIG_INVALID", p, err)
@@ -103,15 +104,15 @@ func TestCheckAllowedProject(t *testing.T) {
 // before reaching the cloud (ревью Qwen на #55: «аргумент не проверяется»).
 func TestMCPFactory_AllowProjectCoversToolArguments(t *testing.T) {
 	setupCLI(t)
-	saveProfile(t, "default", "p-a")
-	reg := tools.New(mcpEngineFactory([]string{"p-a"}, nil))
+	saveProfile(t, "default", allowedProject)
+	reg := tools.New(mcpEngineFactory(projectscope.New([]string{allowedProject}), nil))
 	declareStateDir(reg)
 	for _, name := range []string{"provision", "deploy", "billing_consumption", "billing_finops"} {
 		tl, ok := reg.Lookup(name)
 		if !ok {
 			t.Fatalf("no tool %s", name)
 		}
-		args := map[string]any{"project_id": "p-b", "confirmed": true}
+		args := map[string]any{"project_id": otherProject, "confirmed": true}
 		switch name {
 		case "provision":
 			args["name"] = "x"
@@ -122,8 +123,8 @@ func TestMCPFactory_AllowProjectCoversToolArguments(t *testing.T) {
 			args["end"] = "2026-10-02"
 		}
 		text, isErr := tl.Handler(context.Background(), args)
-		if !isErr || !strings.Contains(text, "p-b") || !strings.Contains(text, "not allowed") {
-			t.Errorf("%s with project_id p-b = %s (error %v), want a refusal naming p-b", name, text, isErr)
+		if !isErr || !strings.Contains(text, otherProject) || !strings.Contains(text, "not allowed") {
+			t.Errorf("%s with foreign project_id = %s (error %v), want a refusal naming the requested project", name, text, isErr)
 		}
 	}
 }
@@ -140,7 +141,7 @@ func TestMCPFactory_EngineDoesNotPrintToStdout(t *testing.T) {
 	}
 	old := os.Stdout
 	os.Stdout = w // before the engine: a printer keeps the stdout it was made with
-	eng, err := mcpEngineFactory(nil, nil)(nil)
+	eng, err := mcpEngineFactory(projectscope.Policy{}, nil)(nil)
 	if err != nil {
 		os.Stdout = old
 		t.Fatal(err)

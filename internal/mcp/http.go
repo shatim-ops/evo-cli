@@ -82,7 +82,7 @@ type HTTPHandler struct {
 	opts HTTPOptions
 
 	mu       sync.Mutex
-	sessions map[string]time.Time // id -> last use
+	sessions map[string]*httpSession
 
 	calls chan struct{} // semaphore: running tool calls
 
@@ -93,6 +93,11 @@ type HTTPHandler struct {
 	// call runs under it.
 	base     context.Context
 	stopBase context.CancelCauseFunc
+}
+
+type httpSession struct {
+	lastUsed time.Time
+	notice   tools.PendingNotice
 }
 
 // NewHTTPHandler returns the HTTP transport of s. It applies the HTTP-mode
@@ -107,7 +112,7 @@ func NewHTTPHandler(s *Server, opts HTTPOptions) *HTTPHandler {
 	return &HTTPHandler{
 		srv:      s,
 		opts:     opts,
-		sessions: map[string]time.Time{},
+		sessions: map[string]*httpSession{},
 		calls:    make(chan struct{}, httpMaxToolCalls),
 		done:     make(chan struct{}),
 		base:     base,
@@ -301,23 +306,31 @@ func (h *HTTPHandler) post(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errorResponse(nullID, codeInvalidReq, "initialize must not be part of a batch"))
 		return
 	}
-	// A client without a session id is served statelessly: the server
-	// keeps no per-session state, the id only lets a client notice a
-	// restart (404 → initialize again) and scopes notifications/cancelled
-	// and DELETE to the session's own calls.
+	// A stateless POST owns its notice for just this request. A validated
+	// session shares one notice across its calls until expiry or DELETE.
 	scope := r.Header.Get(headerSessionID)
-	if scope != "" && !initialize && !h.touchSession(scope) {
-		http.Error(w, "unknown session", http.StatusNotFound)
-		return
-	}
+	var session *httpSession
 	if initialize {
 		scope = ""
+	}
+	if scope != "" {
+		session = h.touchSession(scope)
+		if session == nil {
+			http.Error(w, "unknown session", http.StatusNotFound)
+			return
+		}
 	}
 	// A tool call ends with the server (Close) or with this request: the
 	// client closed the connection, so nobody waits for the answer, and
 	// without resumable streams it could not get it later anyway.
 	ctx, release := mergeCancel(h.base, r.Context(), errClientGone)
 	defer release()
+	if h.srv.reg.ProjectBound() {
+		if session == nil {
+			session = &httpSession{}
+		}
+		ctx = tools.WithPendingNotice(ctx, &session.notice)
+	}
 
 	// Responses and notifications only: nothing to answer.
 	hasRequest := false
@@ -437,7 +450,7 @@ func (h *HTTPHandler) stream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET /mcp requires Accept: text/event-stream", http.StatusNotAcceptable)
 		return
 	}
-	if id := r.Header.Get(headerSessionID); id != "" && !h.touchSession(id) {
+	if id := r.Header.Get(headerSessionID); id != "" && h.touchSession(id) == nil {
 		http.Error(w, "unknown session", http.StatusNotFound)
 		return
 	}
@@ -569,7 +582,7 @@ func (h *HTTPHandler) newSession() string {
 	now := time.Now()
 	if len(h.sessions) >= httpMaxSessions {
 		for k, seen := range h.sessions {
-			if now.Sub(seen) > httpSessionTTL {
+			if now.Sub(seen.lastUsed) > httpSessionTTL {
 				delete(h.sessions, k)
 			}
 		}
@@ -578,27 +591,27 @@ func (h *HTTPHandler) newSession() string {
 			var oldest string
 			var oldestSeen time.Time
 			for k, seen := range h.sessions {
-				if oldest == "" || seen.Before(oldestSeen) {
-					oldest, oldestSeen = k, seen
+				if oldest == "" || seen.lastUsed.Before(oldestSeen) {
+					oldest, oldestSeen = k, seen.lastUsed
 				}
 			}
 			delete(h.sessions, oldest)
 		}
 	}
-	h.sessions[id] = now
+	h.sessions[id] = &httpSession{lastUsed: now}
 	return id
 }
 
-func (h *HTTPHandler) touchSession(id string) bool {
+func (h *HTTPHandler) touchSession(id string) *httpSession {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	seen, ok := h.sessions[id]
-	if !ok || time.Since(seen) > httpSessionTTL {
+	if !ok || time.Since(seen.lastUsed) > httpSessionTTL {
 		delete(h.sessions, id)
-		return false
+		return nil
 	}
-	h.sessions[id] = time.Now()
-	return true
+	seen.lastUsed = time.Now()
+	return seen
 }
 
 func (h *HTTPHandler) dropSession(id string) bool {

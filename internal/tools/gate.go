@@ -169,15 +169,27 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		if r.stateDirUndeclared() {
 			return errResult(errNoStateDir()), true
 		}
+		token, supplied := args["retry_confirmation"].(string)
+		if supplied {
+			args = maps.Clone(args)
+			delete(args, "retry_confirmation")
+		}
+		confirmed, _ := args["confirmed"].(bool)
+		decision, guarded := r.retryByID(ctx, t, args, token, confirmed, next)
+		if decision != "" {
+			return decision, true
+		}
 		// The same create before was taken and goes on: its progress is
 		// read, with or without consent, and no second create is sent.
 		if text, isErr, ok := r.repeatOfMade(ctx, t.Name, args); ok {
 			return text, isErr
 		}
-		if confirmed, _ := args["confirmed"].(bool); !confirmed || !NeedsConsent(t, args) {
+		if !confirmed || !NeedsConsent(t, args) {
 			text, isErr := next(ctx, args)
 			r.settleHeld(ctx, t.Name, args, text)
-			text = r.questionNamesTheCut(ctx, t.Name, args, text)
+			if !guarded {
+				text = r.questionNamesTheCut(ctx, t.Name, args, text)
+			}
 			return r.namedKept(ctx, t.Name, args, text), isErr
 		}
 		// The writes of the call are counted, the first marked in its
@@ -194,10 +206,12 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		if _, _, err := r.resourceOf(ctx, t.Name, args); err != nil {
 			return errResult(err), true
 		}
-		if text, asked := r.askAgainAfterACut(ctx, t.Name, args, func(ctx context.Context) (string, bool) {
-			return next(ctx, withoutConsent(args))
-		}); asked {
-			return text, true
+		if !guarded {
+			if text, asked := r.askAgainAfterACut(ctx, t.Name, args, func(ctx context.Context) (string, bool) {
+				return next(ctx, withoutConsent(args))
+			}); asked {
+				return text, true
+			}
 		}
 		// The operation of this call goes on under its held record: a
 		// repeat with consent is a step of it, not a new call — a new
@@ -230,7 +244,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		// out, and the call says that, not the handler's error of a request
 		// that never left.
 		if err := httpretry.WriteRefused(ctx); err != nil {
-			text, isErr = errResult(err), true
+			text, isErr = errResult(r.intentWriteError(err)), true
 		}
 		end(text)
 		// A held record the call names by another argument than its step

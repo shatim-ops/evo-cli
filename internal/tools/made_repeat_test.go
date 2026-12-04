@@ -579,7 +579,7 @@ func TestMade_ForgetTakesOnlyTheFileOfTheDeletedResource(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			forgetMadeOf(root, "dns_zone_delete", map[string]any{"id": gone, "confirmed": true}, c.answer)
+			forgetMadeOf(root, "dns_zone_delete", map[string]any{"id": gone, "confirmed": true}, c.answer, nil)
 			var left []string
 			for k, f := range files {
 				if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
