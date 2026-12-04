@@ -51,7 +51,7 @@ var operationReads = map[string][]resourceRead{
 
 // operation answers a *_operation call: get reads the operation named by
 // operation_id, wait_seconds waits for it to end (waitForOpJSON).
-func (s *Registry) operation(ctx context.Context, tool string, args map[string]any, get func(context.Context) (any, error)) (string, bool) {
+func (s *Registry) operation(ctx context.Context, tool string, args map[string]any, get func(context.Context) (any, error), wording ...opWaitText) (string, bool) {
 	fetch := func(ctx context.Context) (map[string]any, error) {
 		op, err := get(ctx)
 		if err != nil {
@@ -69,7 +69,7 @@ func (s *Registry) operation(ctx context.Context, tool string, args map[string]a
 	var m map[string]any
 	var err error
 	if w := pgInt(args, "wait_seconds", 0); w > 0 {
-		m, err = waitForOpJSON(ctx, min(w, opWaitMaxSeconds), fetch)
+		m, err = waitForOpJSON(ctx, min(w, opWaitMaxSeconds), fetch, wording...)
 	} else {
 		m, err = fetch(ctx)
 	}

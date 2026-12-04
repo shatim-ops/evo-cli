@@ -61,6 +61,7 @@ var untrustedMarkerOnly = map[string]string{
 	"kafka_delete":         "target: the name of the cluster in the target of the preview, not the output of a workload",
 	"pg_create":            "will_create, created, cluster_id: PostgreSQL catalog and network metadata and the cluster ID assigned by the service",
 	"pg_delete":            "resource_status, target, message: the status and the name of the cluster in the preview and a refusal, as its service writes it, not the output of a workload",
+	"redis_create":         "the catalogue values in the preview and the cluster ID or refusal returned by the Redis API",
 	"redis_delete":         "target: the name of the cluster in the target of the preview, not the output of a workload",
 	"k8s_list":             "clusters: the names of the clusters, not the output of a workload",
 	"pg_list":              "clusters: the names of the clusters, not the output of a workload",

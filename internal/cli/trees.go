@@ -226,6 +226,10 @@ func newTreeCmds(root *cobra.Command, reg *tools.Registry) []*cobra.Command {
 				parent = asGroup(&cobra.Command{Use: g.Name, Short: g.Short})
 				out = append(out, parent)
 			}
+			if g.Name == "redis" {
+				parent.PersistentFlags().BoolVar(&flagDryRun, "dry-run", false, i18n.T("Preview the Redis change and exit",
+					"Показать план изменения Redis и выйти"))
+			}
 		}
 		for _, c := range g.Cmds {
 			t, _ := reg.Lookup(c.Tool)
@@ -539,7 +543,11 @@ func (c treeCmd) show(p *output.Printer, w io.Writer, text string) error {
 		}
 		return c.render(p, w, text)
 	}
-	return renderAnswer(p, w, text, tableView{Columns: c.Columns, Headers: c.headers})
+	view := tableView{Columns: c.Columns, Headers: c.headers}
+	if c.Tool == "redis_operation" && view.ru() {
+		view.Fields = redisOperationFieldsRU
+	}
+	return renderAnswer(p, w, text, view)
 }
 
 // defaultTrueRE is the "(default: true)" of a schema description: pflag
@@ -884,6 +892,16 @@ type tableView struct {
 	Columns []string
 	// Headers are the Russian column titles by key (treeHeadersRU).
 	Headers map[string]string
+	// Fields labels the rows of a single object's field/value table.
+	Fields map[string]string
+}
+
+var redisOperationFieldsRU = map[string]string{
+	"id": "ID операции", "resource_id": "ID ресурса", "done": "Завершена", "error": "Ошибка",
+	"created_at": "Создана", "updated_at": "Обновлена", "elapsed_sec": "Прошло секунд",
+	"elapsed_note": "Время операции", "still_running": "Ещё выполняется", "note": "Примечание",
+	"resource_status": "Состояние ресурса", "resource_status_error": "Ошибка чтения состояния",
+	"resource_status_note": "О состоянии ресурса", "details": "Подробности", "hint": "Подсказка",
 }
 
 // ru: the CLI speaks Russian.
@@ -977,7 +995,11 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 	rows := make([][]string, 0, len(keys))
 	for _, k := range keys {
 		if _, sec := sections[k]; !sec && !namedRef(m, k) {
-			rows = append(rows, []string{k, view.cell(refValue(m, k), 0)})
+			label := k
+			if title, ok := view.Fields[k]; ok {
+				label = title
+			}
+			rows = append(rows, []string{label, view.cell(refValue(m, k), 0)})
 		}
 	}
 	if len(rows) > 0 {
