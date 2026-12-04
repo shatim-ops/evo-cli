@@ -124,6 +124,39 @@ func (t *Transport) base() http.RoundTripper {
 
 func readMethod(m string) bool { return m == http.MethodGet || m == http.MethodHead }
 
+type readAttemptsKey struct{}
+
+type readAttempts struct {
+	limit int64
+	sent  atomic.Int64
+}
+
+// LimitReadAttempts caps the GET and HEAD attempts sent through Transport
+// with ctx. The returned function reports how many reached the base transport.
+func LimitReadAttempts(ctx context.Context, limit int) (context.Context, func() int) {
+	a := &readAttempts{limit: int64(limit)}
+	return context.WithValue(ctx, readAttemptsKey{}, a), func() int { return int(a.sent.Load()) }
+}
+
+func (a *readAttempts) take() bool {
+	if a == nil {
+		return true
+	}
+	for {
+		n := a.sent.Load()
+		if n >= a.limit {
+			return false
+		}
+		if a.sent.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+func (a *readAttempts) exhausted() bool {
+	return a != nil && a.sent.Load() >= a.limit
+}
+
 type writesKey struct{}
 
 // writes counts the writes of a call; mark is told before each write
@@ -490,7 +523,11 @@ func withHeaders(req *http.Request) *http.Request {
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// One id for every attempt of the request: support sees them as one.
 	req = withHeaders(req)
-	resp, err := t.renewing(req)
+	var reads *readAttempts
+	if readMethod(req.Method) {
+		reads, _ = req.Context().Value(readAttemptsKey{}).(*readAttempts)
+	}
+	resp, err := t.renewing(req, reads)
 	// The answer RoundTrip gives, whichever way it came — the first one or
 	// the one to the renewed token (FB160-1) — is read for a 404 the
 	// service did not write (D63).
@@ -502,9 +539,9 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // renewing is roundTrip with one more try of a refused token, renewed.
-func (t *Transport) renewing(req *http.Request) (*http.Response, error) {
-	resp, err := t.roundTrip(req)
-	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+func (t *Transport) renewing(req *http.Request, reads *readAttempts) (*http.Response, error) {
+	resp, err := t.roundTrip(req, reads)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized || reads.exhausted() {
 		return resp, err
 	}
 	// A refused token (answer has reported it) is tried once with the
@@ -523,10 +560,10 @@ func (t *Transport) renewing(req *http.Request) (*http.Response, error) {
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
-	return t.roundTrip(again)
+	return t.roundTrip(again, reads)
 }
 
-func (t *Transport) roundTrip(req *http.Request) (*http.Response, error) {
+func (t *Transport) roundTrip(req *http.Request, reads *readAttempts) (*http.Response, error) {
 	backoff := t.Backoff
 	if backoff <= 0 {
 		backoff = time.Second
@@ -548,13 +585,19 @@ func (t *Transport) roundTrip(req *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 		r, below := recordBelow(r)
+		if !reads.take() {
+			if r.Body != nil {
+				r.Body.Close()
+			}
+			return nil, errors.New(i18n.T("read attempt limit reached", "достигнут предел попыток чтения"))
+		}
 		resp, err := t.base().RoundTrip(r)
 		if err == nil && !*below {
 			// The API's answer, before the transport reads it: each
 			// attempt is one (EnvRecordAnswers).
 			resp = recorded(r, resp)
 		}
-		last := attempt == MaxRetries || IsOnce(req.Context()) || req.Context().Err() != nil
+		last := attempt == MaxRetries || IsOnce(req.Context()) || req.Context().Err() != nil || reads.exhausted()
 		if err != nil {
 			// A certificate the system does not trust stays untrusted.
 			resend := readMethod(req.Method) || slices.Contains(t.Policy.DropMethods, req.Method)

@@ -17,6 +17,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 )
@@ -332,6 +333,7 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 		}
 	}
 	fresh := clock.Now().Add(-madeListGrace)
+	cardBudget := historyCheckMax
 	for _, i := range visible {
 		l := live[i]
 		at, _ := time.Parse(time.RFC3339, l.Time)
@@ -357,7 +359,8 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 		case k != kindRedis:
 			why = map[readSkip]string{readNoCard: checkNoRead, readOtherKey: checkOtherKey, readNoKey: checkNoKey}[readSkipOf(k, l.Key, cur)]
 		}
-		if why == "" && out.Read+redis.pages >= historyCheckMax {
+		remaining := cardBudget - redis.pages
+		if why == "" && remaining <= 0 {
 			why = checkOverBudget
 		}
 		if why != "" {
@@ -365,32 +368,37 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 			out.NotChecked[why]++
 			continue
 		}
-		out.Read++
 		terminalCluster := k == kindPG || k == kindRedis
 		var m map[string]any
 		var notSeen bool
 		var err error
-		if k == kindRedis {
-			m, notSeen, err = redis.card(ctx, eng, l, historyCheckMax-out.Read-redis.pages)
-		} else {
+		reads := 1
+		switch k {
+		case kindPG:
+			m, reads, err = readPGHistoryCard(ctx, eng, l.ResourceID, remaining)
+			notSeen = reads > 0 && err != nil && notThere(err)
+		case kindRedis:
+			m, notSeen, err = redis.card(ctx, eng, l, remaining-1)
+		default:
 			m, notSeen, _, err = s.readByID(ctx, k, l.ResourceID, l.Key, cur)
 		}
+		out.Read += reads
+		// A check that failed before its GET still used one of the slots
+		// for checking cards, so a failed token exchange cannot run unbounded.
+		cardBudget -= max(1, reads)
 		switch {
 		// A missing card cannot establish the project of a legacy delete.
 		case notSeen && (!terminalCluster || l.ProjectID != ""):
 			results[i] = checkNotSeen
 			out.WouldClose++
-		case err == nil && !historyCardMatches(k, l, m, eng.Config.ProjectID):
+		case err != nil || !historyCardMatches(k, l, m, eng.Config.ProjectID):
 			results[i] = checkReadFailed
 			out.NotChecked[checkReadFailed]++
-		case err == nil && terminalCluster && statusGone(firstNonEmptyStr(stringArg(m, "status"), stringArg(m, "state"))):
+		case terminalCluster && statusGone(firstNonEmptyStr(stringArg(m, "status"), stringArg(m, "state"))):
 			results[i] = checkGone
 			out.Gone++
-		case err == nil:
-			results[i] = checkThere
 		default:
-			results[i] = checkReadFailed
-			out.NotChecked[checkReadFailed]++
+			results[i] = checkThere
 		}
 	}
 	for _, i := range visible {
@@ -403,6 +411,18 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 		}
 	}
 	return out, results
+}
+
+// Read the card with the key checked against the journal line. Only GET
+// attempts spend the budget, including retries after a transient error.
+func readPGHistoryCard(ctx context.Context, eng *engine.Engine, id string, remaining int) (map[string]any, int, error) {
+	cli, err := pgClientForEngine(ctx, eng)
+	if err != nil {
+		return nil, 0, err
+	}
+	ctx, attempts := httpretry.LimitReadAttempts(ctx, remaining)
+	card, err := cli.GetCluster(ctx, id)
+	return card, attempts(), err
 }
 
 // historyCardMatches verifies the identity used to interpret VM and cluster reads.

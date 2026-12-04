@@ -10,9 +10,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -168,6 +170,193 @@ func TestHistory_CheckReadsTheLaterLineAndKeepsItsBudget(t *testing.T) {
 	}
 	if a.Checked.Read != historyCheckMax || a.Checked.NotChecked[checkOverBudget] != 3 || a.Checked.NotChecked[checkNoRead] != 3 {
 		t.Errorf("checked %+v; want %d reads, 3 over the budget, 3 with no read by id", a.Checked, historyCheckMax)
+	}
+}
+
+type pgHistoryAnswer struct {
+	Live       []historyLine
+	WouldClose []historyLine `json:"would_close"`
+	Checked    historyChecked
+}
+
+func checkPGHistory(t *testing.T, r *Registry, project string, lines ...history.Line) pgHistoryAnswer {
+	t.Helper()
+	args := map[string]any{"check": true}
+	if project != "" {
+		args["project_id"] = project
+	}
+	eng, err := r.engineOfCall(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := history.DirOf(intent.Dir(eng.StateDir))
+	start := clock.Now().Add(-2 * time.Hour)
+	for i, line := range lines {
+		line.Time = start.Add(time.Duration(i) * time.Second).Format(time.RFC3339)
+		line.IntentID = fmt.Sprintf("%016x", i+1)
+		line.Kind = resourceKind(line.Tool)
+		line.Key = eng.Maker()
+		if err := history.Append(dir, line); err != nil {
+			t.Fatal(err)
+		}
+	}
+	text, failed := r.handlers["history"](context.Background(), args)
+	if failed {
+		t.Fatal(text)
+	}
+	var got pgHistoryAnswer
+	if err := json.Unmarshal([]byte(text), &got); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func TestHistory_PostgreSQLReadsAndRepeatedLines(t *testing.T) {
+	const getCard = "GET postgresql.api.cloud.ru/v1/clusters/"
+	for _, tc := range []struct {
+		name, project, filter string
+		bound                 bool
+		reads                 []string
+		gone                  int
+	}{
+		{"local", ownProject, "", false, []string{getCard + resMine, getCard + resForeign, getCard + resGone, getCard + resMine}, 1},
+		{"bound", ownProject, "", true, []string{getCard + resForeign, getCard + resGone}, 0},
+		{"only selected project allowed", ownOther, ownOther, true, []string{getCard + resForeign, getCard + resGone}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkAt(t)
+			f := &ownerFake{clusterStatus: "DELETED", goneStatus: http.StatusForbidden}
+			r := ownerRegistry(t, f, tc.bound, tc.project)
+			got := checkPGHistory(t, r, tc.filter,
+				history.Line{Tool: "pg_delete", Target: "cluster_id=" + resMine, Outcome: history.Unknown},
+				history.Line{Tool: "pg_delete", ResourceID: resMine, Outcome: history.Unknown},
+				history.Line{Tool: "pg_create", ProjectID: tc.project, ResourceID: resForeign, Outcome: history.Created},
+				history.Line{Tool: "pg_create", ProjectID: tc.project, ResourceID: resForeign, Outcome: history.Found},
+				history.Line{Tool: "pg_create", ProjectID: tc.project, ResourceID: resGone, Outcome: history.Created},
+				history.Line{Tool: "pg_create", ProjectID: tc.project, ResourceID: resGone, Outcome: history.Found},
+				// The same ID as the legacy deletes, recorded in a different project.
+				history.Line{Tool: "pg_create", ProjectID: ownForeign, ResourceID: resMine, Outcome: history.Created},
+			)
+			requests := f.log()
+			if !slices.Equal(requests, tc.reads) || got.Checked.Read != len(requests) {
+				t.Errorf("requests = %v, checked.read = %d, want %v", requests, got.Checked.Read, tc.reads)
+			}
+			wantReasons := map[string]int{"later_line": 2, "read_failed": 2}
+			if !tc.bound {
+				wantReasons["read_failed"]++
+			}
+			if !maps.Equal(got.Checked.NotChecked, wantReasons) || got.Checked.Gone != tc.gone ||
+				got.Checked.WouldClose != 0 || len(got.WouldClose) != 0 {
+				t.Errorf("checked = %+v, would_close = %+v, want reasons %v and gone %d", got.Checked, got.WouldClose, wantReasons, tc.gone)
+			}
+			live := make(map[string]string)
+			for _, line := range got.Live {
+				live[line.IntentID] = line.CheckResult
+			}
+			wantLive := map[string]string{
+				"0000000000000003": "later_line", "0000000000000004": "read_failed",
+				"0000000000000005": "later_line", "0000000000000006": "read_failed",
+			}
+			if !tc.bound {
+				wantLive["0000000000000007"] = "read_failed"
+			}
+			if len(got.Live) != len(wantLive) || !maps.Equal(live, wantLive) {
+				t.Errorf("live = %+v, want %v", got.Live, wantLive)
+			}
+		})
+	}
+}
+
+func pgHistoryCreates(n int) []history.Line {
+	lines := make([]history.Line, n)
+	for i := range lines {
+		id := fmt.Sprintf("00000000-0000-4000-8000-%012x", i+1)
+		lines[i] = history.Line{Tool: "pg_create", ProjectID: ownProject, ResourceID: id, Outcome: history.Created}
+	}
+	return lines
+}
+
+func TestHistory_PostgreSQLTokenRefusalBeforeRead(t *testing.T) {
+	checkAt(t)
+	f := &ownerFake{}
+	r := ownerRegistry(t, f, false, ownProject)
+	factory := r.newEngine
+	r.newEngine = func(over map[string]any) (*engine.Engine, error) {
+		eng, err := factory(over)
+		if err == nil {
+			eng.Auth = refusingToken{}
+		}
+		return eng, err
+	}
+	lines := pgHistoryCreates(historyCheckMax + 1)
+	got := checkPGHistory(t, r, "", lines...)
+	if requests := f.log(); len(requests) != 0 || got.Checked.Read != len(requests) {
+		t.Errorf("requests = %v, checked.read = %d, want zero", requests, got.Checked.Read)
+	}
+	wantReasons := map[string]int{checkReadFailed: historyCheckMax, checkOverBudget: 1}
+	if !maps.Equal(got.Checked.NotChecked, wantReasons) || got.Checked.Gone != 0 ||
+		got.Checked.WouldClose != 0 || len(got.WouldClose) != 0 || len(got.Live) != len(lines) {
+		t.Fatalf("checked = %+v, would_close = %+v, live lines = %d, want %v", got.Checked, got.WouldClose, len(got.Live), wantReasons)
+	}
+	for i, line := range got.Live {
+		want := checkReadFailed
+		if i == historyCheckMax {
+			want = checkOverBudget
+		}
+		if line.ResourceID != lines[i].ResourceID || line.CheckResult != want {
+			t.Errorf("line %d = %+v, want %s with %s", i, line, lines[i].ResourceID, want)
+		}
+	}
+}
+
+func TestHistory_PostgreSQLRetriesSpendReadBudget(t *testing.T) {
+	checkAt(t)
+	r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+	lines := pgHistoryCreates(historyCheckMax)
+	var wantReads []string
+	for i, line := range lines[:len(lines)-1] {
+		wantReads = append(wantReads, line.ResourceID)
+		if i == len(lines)-3 {
+			wantReads = append(wantReads, line.ResourceID)
+		}
+	}
+	recovered := lines[len(lines)-3].ResourceID
+	refused := lines[len(lines)-2].ResourceID
+	var reads []string
+	httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+		id, ok := strings.CutPrefix(req.URL.Path, "/v1/clusters/")
+		if !ok || req.Method != http.MethodGet || req.URL.Host != "postgresql.api.cloud.ru" {
+			t.Fatalf("unexpected request %s %s", req.Method, req.URL)
+		}
+		first := !slices.Contains(reads, id)
+		reads = append(reads, id)
+		if id == refused || (id == recovered && first) {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return true
+		}
+		fmt.Fprintf(w, `{"id":%q,"project_id":%q,"status":"RUNNING"}`, id, ownProject)
+		return true
+	}}
+	got := checkPGHistory(t, r, "", lines...)
+	if !slices.Equal(reads, wantReads) || got.Checked.Read != len(reads) {
+		t.Errorf("GETs = %v, checked.read = %d, want %v", reads, got.Checked.Read, wantReads)
+	}
+	wantReasons := map[string]int{checkReadFailed: 1, checkOverBudget: 1}
+	if !maps.Equal(got.Checked.NotChecked, wantReasons) || len(got.Live) != len(lines) {
+		t.Fatalf("checked = %+v, live lines = %d, want %v and %d lines", got.Checked, len(got.Live), wantReasons, len(lines))
+	}
+	for i, line := range got.Live {
+		want := checkThere
+		switch i {
+		case len(lines) - 2:
+			want = checkReadFailed
+		case len(lines) - 1:
+			want = checkOverBudget
+		}
+		if line.ResourceID != lines[i].ResourceID || line.CheckResult != want {
+			t.Errorf("line %d = %+v, want %s with %s", i, line, lines[i].ResourceID, want)
+		}
 	}
 }
 
