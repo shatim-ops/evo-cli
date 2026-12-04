@@ -1637,7 +1637,7 @@ func (s *Registry) registerTools() {
 		"redis_get":            s.handleRedisGet,
 		"redis_versions":       s.handleRedisVersions,
 		"redis_specs":          s.handleRedisSpecs,
-		"redis_create":         markUntrusted(redisCreateCloudFields, s.gated("redis_create", s.planRedisCreate)),
+		"redis_create":         s.gated("redis_create", s.planRedisCreate),
 		"redis_delete":         s.gated("redis_delete", s.planRedisDelete),
 		"redis_operation":      s.handleRedisOperation,
 		"pg_databases":         s.handlePgDatabases,

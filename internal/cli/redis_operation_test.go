@@ -80,29 +80,50 @@ func TestRedisOperation_WaitAcrossSurfaces(t *testing.T) {
 		})
 	}
 
-	done = true
-	t.Setenv("EVO_LANG", i18n.RU)
-	i18n.SetLang(i18n.RU)
-	newProcess()
-	latestDeadline = time.Time{}
-	code, out, stderr := runCLI(t, "", append(args, "--json")...)
-	got := parseObject(out)
-	if code != 0 {
-		t.Fatalf("JSON exit %d, stdout %q, stderr %q", code, out, stderr)
-	}
-	latestDeadline = time.Time{}
-	a := callStdioTool(t, "redis_operation", map[string]any{"operation_id": parityVM, "wait_seconds": 1})
-	if a.isErr || !reflect.DeepEqual(got, parseObject(a.text)) {
-		t.Fatalf("JSON %s, MCP %s", out, a.text)
-	}
-	if got["done"] != true || got["id"] != parityVM || got["resource_id"] != clusterID || got["resource_status"] != resourceStatus ||
-		got["elapsed_note"] != "the operation carries no time of its creation" {
-		t.Errorf("incorrect operation or language in machine response: %s", out)
-	}
-	marked, _ := got["_untrusted"].([]any)
-	for _, key := range []string{"id", "resource_id", "done", "resource_status", "error", "details"} {
-		if !slices.Contains(marked, any(key)) {
-			t.Errorf("field %s missing from _untrusted %v", key, marked)
-		}
+	// runCLI and callStdioTool exercise startup's language selection. The
+	// process signal handler they install runs outside a synctest bubble.
+	for _, tc := range []struct {
+		name string
+		done bool
+	}{{"pending JSON", false}, {"quota failure JSON", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			done = tc.done
+			t.Setenv("EVO_LANG", i18n.RU)
+			i18n.SetLang(i18n.RU)
+			latestDeadline = time.Time{}
+			newProcess()
+			code, out, stderr := runCLI(t, "", append(args, "--json")...)
+			if code != 0 {
+				t.Fatalf("JSON exit %d, stdout %q, stderr %q", code, out, stderr)
+			}
+			latestDeadline = time.Time{}
+			a := callStdioTool(t, "redis_operation", map[string]any{"operation_id": parityVM, "wait_seconds": 1})
+			got := parseObject(out)
+			if a.isErr || !reflect.DeepEqual(got, parseObject(a.text)) {
+				t.Fatalf("CLI %s, MCP isError=%t %s", out, a.isErr, a.text)
+			}
+			if got["done"] != done || got["id"] != parityVM || got["resource_id"] != clusterID || got["resource_status"] != resourceStatus ||
+				got["elapsed_note"] != "the operation carries no time of its creation" {
+				t.Fatalf("incorrect operation or language: %s", out)
+			}
+			wantMarkers := []string{"id", "resource_id", "done", "resource_status"}
+			if done {
+				wantMarkers = append(wantMarkers, "error", "hint")
+				if !reflect.DeepEqual(got["details"], map[string]any{"cause": "quota", "platform_code": float64(8)}) {
+					t.Errorf("missing quota classification: %s", out)
+				}
+			} else if got["still_running"] != true || got["note"] != "The wait expired. The operation was still running at the last check. Check again with the same ID." {
+				t.Errorf("missing pending state or English waiting note: %s", out)
+			}
+			marked, _ := got["_untrusted"].([]any)
+			if len(marked) != len(wantMarkers) {
+				t.Errorf("_untrusted %v, want exactly %v", marked, wantMarkers)
+			}
+			for _, key := range wantMarkers {
+				if !slices.Contains(marked, any(key)) {
+					t.Errorf("field %s missing from _untrusted %v", key, marked)
+				}
+			}
+		})
 	}
 }

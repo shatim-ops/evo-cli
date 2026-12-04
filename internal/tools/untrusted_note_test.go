@@ -60,6 +60,7 @@ var untrustedMarkerOnly = map[string]string{
 	"k8s_delete":           "resource_status, target: the status of the cluster in a refusal, as its service writes it, and its name in the target of the preview, not the output of a workload",
 	"kafka_delete":         "target: the name of the cluster in the target of the preview, not the output of a workload",
 	"pg_delete":            "resource_status, target, message: the status and the name of the cluster in the preview and a refusal, as its service writes it, not the output of a workload",
+	"redis_create":         "the catalogue values in the preview and the cluster ID or refusal returned by the Redis API",
 	"redis_delete":         "target: the name of the cluster in the target of the preview, not the output of a workload",
 	"k8s_list":             "clusters: the names of the clusters, not the output of a workload",
 	"pg_list":              "clusters: the names of the clusters, not the output of a workload",

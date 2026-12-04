@@ -7,6 +7,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -92,6 +93,10 @@ func opToMap(v any) map[string]any {
 // done flag. The progress line and wait note do not change its API fields.
 type opWaitText struct{ pendingState, pendingNote string }
 
+// A distinct cause identifies the handler's own deadline while preserving
+// DeadlineExceeded for HTTP clients that return the context's cause.
+var errOperationWaitExpired = errors.Join(context.DeadlineExceeded)
+
 // waitForOpJSON polls for the caller's time limit or the remaining MCP budget,
 // whichever comes first. The *_operation tools cap their wait_seconds argument.
 func waitForOpJSON(ctx context.Context, waitSeconds int, fetch func(context.Context) (map[string]any, error), wording ...opWaitText) (map[string]any, error) {
@@ -102,7 +107,10 @@ func waitForOpJSON(ctx context.Context, waitSeconds int, fetch func(context.Cont
 		deadline = until
 	}
 	// cut: the budget, not the caller, ended a read or the sleep.
-	cut := func() bool { return ctx.Err() == nil && pollCtx.Err() != nil }
+	cut := func() bool {
+		cause := context.Cause(ctx)
+		return (cause == nil || cause == errOperationWaitExpired) && pollCtx.Err() != nil
+	}
 	delay := opWaitFirstDelay
 	pp, _ := progressOf(ctx)
 	wait := engine.NewWaitLine(pp, 0, func(elapsed, state string) string {

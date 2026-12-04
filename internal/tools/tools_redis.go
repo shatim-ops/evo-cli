@@ -20,13 +20,6 @@ import (
 
 const redisHost = "https://redis.api.cloud.ru"
 
-// The catalogue, create receipt and service refusals can all return cloud
-// values alongside the preview, operation ID and errors marked for every tool.
-var redisCreateCloudFields = untrustedAnswer{fields: []string{
-	"will_create", "created", "cluster_id", "existing_id", "resolved_version_id",
-	"availability_zone", "available_specifications", "details", "http_status",
-}}
-
 func (s *Registry) redisClientEng(ctx context.Context) (*dbaas.Client, *engine.Engine, error) {
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
@@ -330,7 +323,7 @@ func (s *Registry) handleRedisOperation(ctx context.Context, args map[string]any
 			limit = min(limit, left)
 		}
 		var cancel context.CancelFunc
-		readCtx, cancel = context.WithTimeout(ctx, limit)
+		readCtx, cancel = context.WithTimeoutCause(ctx, limit, errOperationWaitExpired)
 		defer cancel()
 		// The poller leaves part of the call budget for the final
 		// cluster status GET. Both spend the same wait_seconds.

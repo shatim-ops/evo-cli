@@ -29,6 +29,36 @@ func (b redisStalledBody) Read([]byte) (int, error) {
 	return 0, b.ctx.Err()
 }
 
+// The second read can return too late to leave any time for the final
+// cluster GET. Even then the first successful read is still available.
+func TestRedisOperation_LastPollAfterBothDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := apiFakeRegistry(t, &apiFake{})
+		const waitSeconds = 5
+		resume := time.After((waitSeconds + 1) * time.Second)
+		polls := 0
+		httpretry.DefaultBase = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method != http.MethodGet || req.URL.Path != "/v1/operations/"+contractID {
+				t.Fatalf("unexpected Redis request: %s %s", req.Method, req.URL.Path)
+			}
+			polls++
+			if polls == 1 {
+				body := strings.NewReader(`{"id":"` + contractID + `","done":false}`)
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(body)}, nil
+			}
+			<-req.Context().Done()
+			<-resume
+			return nil, req.Context().Err()
+		})
+		got, text, failed := callNamed(t, r, "redis_operation", map[string]any{"operation_id": contractID, "wait_seconds": waitSeconds})
+		note, _ := got["note"].(string)
+		if failed || polls != 2 || got["id"] != contractID || got["done"] != false || got["still_running"] != true ||
+			!strings.Contains(note, i18n.T("last check", "последней проверке")) {
+			t.Fatalf("lost the last successful poll at the deadline: %s", text)
+		}
+	})
+}
+
 func TestRedisOperation_WaitBoundsSlowHTTPReads(t *testing.T) {
 	was := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(was) })

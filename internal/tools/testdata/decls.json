@@ -869,6 +869,7 @@
     "ref_args": [
       "{arg:subnet_id kind:{en:subnet ru:подсеть list:list_subnets}}"
     ],
+    "untrusted": "{fields:[will_create created cluster_id existing_id resolved_version_id availability_zone available_specifications details http_status] whole:false own:[] workload:false deep:false}",
     "echoed_args": [
       "description"
     ],
@@ -898,7 +899,7 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[id resource_id done error created_at updated_at details http_status] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at done http_status] whole:false own:[] workload:false deep:false}"
   },
   "redis_specs": {
     "id_args": [
