@@ -119,24 +119,22 @@ func TestVMAccessHTTP(t *testing.T) {
 					}
 					var event struct {
 						ID     int
-						Method string
 						Result json.RawMessage
 					}
 					if err := json.Unmarshal([]byte(data), &event); err != nil {
 						t.Fatal(err)
 					}
-					if event.Method == "notifications/progress" {
-						progress++
-					}
 					if event.ID == 1 && json.Unmarshal(event.Result, &answer) != nil {
 						t.Fatal("invalid JSON-RPC result")
 					}
 					if owner {
-						var decoded any
+						var decoded map[string]any
 						if err := json.Unmarshal([]byte(data), &decoded); err != nil {
 							t.Fatal(err)
 						}
-						checkVMAccessJSON(t, "HTTP event", decoded, password)
+						if checkVMAccessEvent(t, "MCP HTTP", decoded, password, "create") {
+							progress++
+						}
 					}
 				}
 				if len(answer.Content) != 1 {
@@ -158,8 +156,10 @@ func TestVMAccessHTTP(t *testing.T) {
 					if answer.IsError || result["vm_id"] != accessVM || progress == 0 || cloud.writes != 1 || result["access_file"] != nil {
 						t.Fatalf("missing SSH result or progress, cloud writes %d, reason %v", cloud.writes, result["reason"])
 					}
-					if strings.Contains(w.Body.String(), password) || !strings.Contains(log.String(), `"tool":"provision"`) || strings.Contains(log.String(), password) {
-						t.Error("empty HTTP log or generated credential in HTTP response/log")
+					checkVMAccessText(t, "MCP HTTP response", w.Body.String(), password)
+					checkVMAccessText(t, "MCP HTTP log", log.String(), password)
+					if !strings.Contains(log.String(), `"tool":"provision"`) {
+						t.Error("HTTP log omitted the provision call")
 					}
 				}
 				if _, err := os.Stat(filepath.Join(config.Dir(), "vm-access")); !os.IsNotExist(err) {

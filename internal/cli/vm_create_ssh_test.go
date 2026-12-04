@@ -121,8 +121,8 @@ func TestVMAccessUsesTheOuterCommandAndLogin(t *testing.T) {
 				t.Setenv("CLOUDRU_PROFILE", test.envProfile)
 			}
 			if test.envKey {
-				t.Setenv("CLOUDRU_KEY_ID", fakeKeyID)
-				t.Setenv("CLOUDRU_SECRET", fakeSecret)
+				t.Setenv("CLOUDRU_KEY_ID", "replacement-fixture-id")
+				t.Setenv("CLOUDRU_SECRET", "replacement-fixture-secret")
 			}
 			args := []string{"--profile", test.profile, "--json", "--yes", "--verbose"}
 			if test.toolsCall {

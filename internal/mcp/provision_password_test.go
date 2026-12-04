@@ -30,6 +30,7 @@ type provisionCloud struct {
 	provision.CloudAPI
 	mu         sync.Mutex
 	req        provision.CreateVMRequest
+	vmCreates  int
 	fipCreates int
 }
 
@@ -83,6 +84,7 @@ func (*provisionCloud) GetFloatingIP(context.Context, string) (*provision.Floati
 func (c *provisionCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
 	c.mu.Lock()
 	c.req = req
+	c.vmCreates++
 	c.mu.Unlock()
 	return &provision.VM{ID: "00000000-0000-4000-8000-0000000000e1", Status: "creating"}, nil
 }
@@ -122,7 +124,6 @@ const provisionOwnerKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAqpH6CquGwydHHTr
 
 // H17 requires a usable login for the owner over HTTP, independently of H7.
 func TestSec_ProvisionPasswordMaskedOverHTTP(t *testing.T) {
-
 	for _, tc := range []struct {
 		name                            string
 		http, export, ownerKey, private bool
@@ -171,12 +172,12 @@ func TestSec_ProvisionPasswordMaskedOverHTTP(t *testing.T) {
 				t.Fatalf("access files: got %d, want %d", len(files), wantFiles)
 			}
 			if refusal {
-				if result["isError"] != true || m["reason"] != "CONFIG_INVALID" || cloud.password() != "" || cloud.fipCreates != 0 {
+				if result["isError"] != true || m["reason"] != "CONFIG_INVALID" || cloud.vmCreates != 0 || cloud.fipCreates != 0 {
 					t.Fatal("remote or unsupported access did not fail before the first billable write")
 				}
 				return
 			}
-			if result["isError"] != false || m["vm_id"] != "00000000-0000-4000-8000-0000000000e1" || len(progress) == 0 {
+			if result["isError"] != false || cloud.vmCreates != 1 || m["vm_id"] != "00000000-0000-4000-8000-0000000000e1" || len(progress) == 0 {
 				t.Fatalf("missing VM or progress: reason=%v", m["reason"])
 			}
 			pw := cloud.password()
@@ -197,10 +198,10 @@ func TestSec_ProvisionPasswordMaskedOverHTTP(t *testing.T) {
 			}
 			if tc.private {
 				ref, _ := m["access_file"].(string)
-				if ref == "" {
-					t.Fatal("missing access_file")
+				if filepath.ToSlash(filepath.Join("vm-access", filepath.Base(files[0]))) != ref {
+					t.Fatal("access_file does not identify the file created for this VM")
 				}
-				b, err := os.ReadFile(filepath.Join(config.Dir(), ref))
+				b, err := os.ReadFile(files[0])
 				if err != nil || string(b) != pw {
 					t.Fatal("file does not match the VM request")
 				}
@@ -222,8 +223,10 @@ func TestSec_ProvisionPasswordMaskedOverHTTP(t *testing.T) {
 			}
 		})
 	}
-	// Exercise the transport mask with an injected credential, independently
-	// of the VM's delivery mode. Only ordinary HTTP must replace the value.
+}
+
+// Only ordinary HTTP masks a credential returned by the tool handler.
+func TestSec_ProvisionTransportPasswordMask(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		http, export bool

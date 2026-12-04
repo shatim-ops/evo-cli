@@ -8,7 +8,5 @@ package config
 
 import "errors"
 
-var errPrivateFile = errors.New("owner-only VM access files require Unix")
-
-func createVMAccess(_, _, _ string) (*VMAccess, error) { return nil, errPrivateFile }
-func checkVMAccess(string) error                       { return errPrivateFile }
+func createVMAccess(_, _, _ string) (*VMAccess, error) { return nil, errors.ErrUnsupported }
+func checkVMAccess(string) error                       { return errors.ErrUnsupported }

@@ -77,7 +77,7 @@ func (f accessTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		result = []provision.VM{{ID: accessVM, Status: "creating"}}
 	case "/api/v1/vms/" + accessVM:
 		status := "active"
-		if f.scenario == "timeout" || f.scenario == "interrupt" {
+		if f.scenario == "timeout" || f.scenario == "verbose" || f.scenario == "interrupt" {
 			status = "creating"
 		}
 		if f.scenario == "interrupt" {
@@ -128,6 +128,29 @@ func checkVMAccessJSON(t *testing.T, name string, value any, password string) {
 	}
 }
 
+func checkVMAccessText(t *testing.T, channel, value, password string) {
+	t.Helper()
+	if n := strings.Count(value, password); n != 0 {
+		t.Errorf("%s contains the generated password %d times", channel, n)
+	}
+}
+
+// Inspect progress separately from the tool result, including JSON escaping.
+func checkVMAccessEvent(t *testing.T, transport string, event map[string]any, password, token string) bool {
+	t.Helper()
+	progress := event["method"] == "notifications/progress"
+	if progress {
+		transport += " notifications/progress"
+		params, _ := event["params"].(map[string]any)
+		message, _ := params["message"].(string)
+		if params["progressToken"] != token || message == "" {
+			t.Error("missing progress message for the provision call")
+		}
+	}
+	checkVMAccessJSON(t, transport, event, password)
+	return progress
+}
+
 func TestVMAccessOutput(t *testing.T) {
 	if scenario := os.Getenv("EVO_TEST_ACCESS_SCENARIO"); scenario != "" {
 		httpretry.DefaultBase = accessTransport{scenario: scenario, oracle: os.NewFile(3, "create request")}
@@ -136,7 +159,7 @@ func TestVMAccessOutput(t *testing.T) {
 		return
 	}
 	filePattern := regexp.MustCompile(`vm-access/[0-9a-f]{32}\.txt`)
-	for _, scenario := range []string{"text", "json", "interrupt", "timeout", "creating", "stdio", "stack"} {
+	for _, scenario := range []string{"text", "json", "interrupt", "timeout", "verbose", "creating", "stdio", "stack"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()
@@ -155,7 +178,7 @@ func TestVMAccessOutput(t *testing.T) {
 				cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestVMAccessOutput$", "--"}, args...)...)
 				cmd.Dir = root
 				timeout := "20"
-				if scenario == "timeout" {
+				if scenario == "timeout" || scenario == "verbose" {
 					timeout = "1"
 				}
 				cmd.Env = []string{
@@ -191,13 +214,18 @@ func TestVMAccessOutput(t *testing.T) {
 				}
 				return out.String(), stderr.String(), cmd.ProcessState.ExitCode()
 			}
-			args := []string{"--verbose", "--yes", "vm", "create", "web", "--no-public-ip"}
-			if scenario != "text" {
-				args = append([]string{"--json"}, args...)
+			args := []string{"--yes", "vm", "create", "web", "--no-public-ip"}
+			switch scenario {
+			case "text":
+			case "verbose":
+				args = append([]string{"--verbose"}, args...)
+			default:
+				args = append([]string{"--json", "--verbose"}, args...)
 			}
 			if scenario == "creating" {
 				args = append(args, "--wait=false")
 			}
+			var jobID string
 			if scenario == "stack" {
 				manifest := filepath.Join(root, "stack.json")
 				if err := os.WriteFile(manifest, []byte(`{"name":"web","vm":{"name":"web","private":true}}`), 0600); err != nil {
@@ -210,7 +238,8 @@ func TestVMAccessOutput(t *testing.T) {
 				if code != 0 || json.Unmarshal([]byte(out), &job) != nil || job.JobID == "" {
 					t.Fatalf("stack plan returned exit %d, no job: %s", code, stderr)
 				}
-				args = []string{"--yes", "--json", "stack", "apply", job.JobID}
+				jobID = job.JobID
+				args = []string{"--yes", "--json", "stack", "apply", jobID}
 			}
 			var stdin string
 			if scenario == "stdio" {
@@ -222,7 +251,7 @@ func TestVMAccessOutput(t *testing.T) {
 			switch scenario {
 			case "interrupt":
 				want = 130
-			case "timeout":
+			case "timeout", "verbose":
 				want = 1
 			}
 			if password == "" {
@@ -231,80 +260,153 @@ func TestVMAccessOutput(t *testing.T) {
 			if code != want {
 				t.Errorf("exit %d, want %d", code, want)
 			}
-			check := func(name, value string) {
-				t.Helper()
-				if strings.Contains(value, password) {
-					t.Errorf("%s contains the generated password", name)
-				}
-			}
-			check("stdout", out)
-			check("stderr", stderr)
-			if scenario != "text" {
-				stream := out
-				if want != 0 {
-					stream = stderr
-				}
-				decoder := json.NewDecoder(strings.NewReader(stream))
+			checkVMAccessText(t, scenario+" stdout", out, password)
+			checkVMAccessText(t, scenario+" stderr", stderr, password)
+			result := out
+			switch {
+			case scenario == "stdio":
+				decoder := json.NewDecoder(strings.NewReader(out))
+				progress, replies := 0, 0
 				for {
-					var v any
-					err := decoder.Decode(&v)
+					var event map[string]any
+					err := decoder.Decode(&event)
 					if err == io.EOF {
 						break
 					}
 					if err != nil {
-						t.Fatal("malformed JSON result")
+						t.Fatal("malformed stdio JSON-RPC event")
 					}
-					checkVMAccessJSON(t, scenario, v, password)
+					if checkVMAccessEvent(t, "MCP stdio", event, password, "test") {
+						progress++
+					}
+					if event["id"] == float64(1) {
+						replies++
+						answer, err := json.Marshal(event["result"])
+						if err != nil {
+							t.Fatal(err)
+						}
+						result = string(answer)
+					}
 				}
+				if replies != 1 || progress == 0 {
+					t.Fatal("expected a provision reply and progress notifications")
+				}
+			case scenario == "verbose":
+				result = stderr
+			case want != 0:
+				var details map[string]any
+				for line := range strings.SplitSeq(strings.TrimSpace(stderr), "\n") {
+					var record map[string]any
+					if json.Unmarshal([]byte(line), &record) != nil {
+						t.Fatal("malformed stderr record")
+					}
+					checkVMAccessJSON(t, "stderr", record, password)
+					if failure, ok := record["error"].(map[string]any); ok {
+						details, _ = failure["details"].(map[string]any)
+					}
+				}
+				if out != "" || details["vm_id"] != accessVM {
+					t.Fatal("expected the new VM in error.details on stderr and empty stdout")
+				}
+				checkVMAccessJSON(t, "error.details", details, password)
+				result, _ = details["access_file"].(string)
+			case scenario != "text":
+				var answer map[string]any
+				if json.Unmarshal([]byte(out), &answer) != nil {
+					t.Fatal("malformed JSON result")
+				}
+				checkVMAccessJSON(t, "stdout", answer, password)
 			}
-			if want != 0 && (out != "" || !strings.Contains(stderr, `"details"`)) {
-				t.Error("expected JSON error details on stderr and empty stdout")
-			}
-			if scenario == "stdio" && !strings.Contains(out, "notifications/progress") {
-				t.Error("missing progress notification")
-			}
-			result := out + stderr
 			path := filePattern.FindString(result)
-			if path == "" || !strings.Contains(result, accessVM) {
+			if path == "" || !strings.Contains(out+stderr, accessVM) {
 				t.Fatalf("result omitted VM ID or access file; exit %d", code)
 			}
+			if jobID != "" {
+				out, stderr, code := run("", "--json", "stack", "status", jobID)
+				var answer map[string]any
+				if code != 0 || json.Unmarshal([]byte(out), &answer) != nil || !strings.Contains(out, path) {
+					t.Fatal("stack status omitted the saved access file")
+				}
+				checkVMAccessJSON(t, "stack status", answer, password)
+				checkVMAccessText(t, "stack status stderr", stderr, password)
+			}
 			diag := filepath.Join(root, "export.jsonl")
-			_, _, code = run("", "--json", "diag", "export", "--out", diag)
+			diagOut, diagErr, code := run("", "--json", "diag", "export", "--out", diag)
+			checkVMAccessText(t, "diag export stdout", diagOut, password)
+			checkVMAccessText(t, "diag export stderr", diagErr, password)
 			data, err := os.ReadFile(diag)
 			if code != 0 || err != nil || !bytes.Contains(data, []byte(`"provision"`)) {
 				t.Fatal("export omitted the provision call")
 			}
-			files := 0
-			err = filepath.WalkDir(root, func(name string, d fs.DirEntry, err error) error {
-				if err != nil || d.IsDir() {
-					return err
-				}
-				data, err := os.ReadFile(name)
-				if err != nil {
-					return err
-				}
-				if name == filepath.Join(conf, filepath.FromSlash(path)) {
-					info, err := d.Info()
-					if err != nil {
-						return err
-					}
-					if string(data) != password || info.Mode().Perm() != 0600 {
-						t.Error("access file differs from POST or has unsafe permissions")
-					}
-					files++
-				} else {
-					check(filepath.Base(name), string(data))
-				}
-				return nil
-			})
-			entries, listErr := os.ReadDir(filepath.Join(conf, "vm-access"))
-			if listErr != nil || len(entries) != 1 {
-				t.Error("expected exactly one access file")
+			checkVMAccessText(t, "diag export", string(data), password)
+			// The interrupt and deferred call retain the intent. A stack records the
+			// outer operation in history and the VM step in the saved job.
+			required := map[string]string{
+				".evo/state.json": accessVM, ".evo/history/*.jsonl": `"provision"`,
 			}
-			dir, statErr := os.Stat(filepath.Join(conf, "vm-access"))
-			if err != nil || files != 1 || statErr != nil || dir.Mode().Perm() != 0700 {
-				t.Fatalf("invalid access directory or file count %d", files)
+			if scenario == "interrupt" || scenario == "creating" {
+				required[".evo/intents/*.json"] = `"provision"`
 			}
+			if jobID != "" {
+				required[".evo/history/*.jsonl"] = `"stack_apply"`
+				required[".evo/stack-jobs/"+jobID+".json"] = accessVM
+			}
+			checkVMAccessFiles(t, root, conf, path, password, required)
 		})
+	}
+}
+
+func checkVMAccessFiles(t *testing.T, root, conf, path, password string, required map[string]string) {
+	t.Helper()
+	dir := filepath.Join(conf, "vm-access")
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		t.Fatal("expected a private access directory with mode 0700")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || !entries[0].Type().IsRegular() || path != "vm-access/"+entries[0].Name() {
+		t.Fatal("expected exactly one file at the reported path")
+	}
+	err = filepath.WalkDir(root, func(name string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, name)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(rel, password) {
+			return fmt.Errorf("generated password in a file or directory name")
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("unexpected file type in fixture directory: %s", d.Name())
+		}
+		data, err := os.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		if name == filepath.Join(conf, path) {
+			info, err := d.Info()
+			if err != nil || info.Mode().Perm() != 0600 || string(data) != password {
+				t.Error("access file differs from POST or has unsafe permissions")
+			}
+			return nil
+		}
+		checkVMAccessText(t, rel, string(data), password)
+		for pattern, marker := range required {
+			if match, _ := filepath.Match(pattern, rel); match && bytes.Contains(data, []byte(marker)) {
+				delete(required, pattern)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pattern := range required {
+		t.Errorf("%s omitted the operation", pattern)
 	}
 }
