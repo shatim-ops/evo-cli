@@ -20,6 +20,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
@@ -39,11 +40,13 @@ type DestroyOptions struct {
 }
 
 type DestroyResult struct {
+	Status                   string
 	VMID                     string
 	FloatingIPID             string
 	UnconfirmedFloatingIPIDs []string
 	CleanupPending           bool
 	RuleCleanupPending       bool
+	SecurityGroupRules       sgrules.CloseResult
 }
 
 // gate asks for consent to p: through opts.Gate, else confirm.Ask.
@@ -289,6 +292,9 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	// delete is a warning, not a failed destroy: the record stays (as
 	// "destroyed") with the rule marked, and the next destroy retries.
 	rules := e.closeRules(ctx, stateFile, append([]string{active.ID}, pending...))
+	if opts.Result != nil {
+		opts.Result.SecurityGroupRules = rules
+	}
 	left := portLabels(active.PortsAlreadyOpen)
 	if len(left) > 0 {
 		e.Printer.StepDone(notOursText(left))
@@ -339,17 +345,18 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 
 	unconfirmedIDs := floatingip.ReceiptIDs(remaining)
 	cleanupPending := ipPending || extraErr != nil || len(rules.Failed) > 0 || uncheckedErr != nil || len(lostMissing) > 0
+	status := "destroyed"
+	if cleanupPending {
+		status = "partial"
+	}
 	if opts.Result != nil {
+		opts.Result.Status = status
 		opts.Result.CleanupPending = cleanupPending
 		opts.Result.UnconfirmedFloatingIPIDs = unconfirmedIDs
 		opts.Result.RuleCleanupPending = len(rules.Failed) > 0 || uncheckedErr != nil
 	}
 
 	if e.Printer.IsJSON() {
-		status := "destroyed"
-		if cleanupPending {
-			status = "partial"
-		}
 		out := map[string]any{"status": status, "cleanup_pending": cleanupPending, "vm_id": vmID, "vm_ip": vmIP}
 		if shown.VMName != "" {
 			out["vm_name"] = shown.VMName
@@ -399,11 +406,15 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		e.Printer.Warning(addressHint)
 	}
 	if cleanupPending {
-		e.Printer.Warning(i18n.T("Resource cleanup is incomplete.", "Уборка ресурсов не завершена."))
+		e.warnIncompleteCleanup()
 		return nil
 	}
 	e.Printer.Success(i18n.T("Deployment destroyed successfully.", "Развёртывание удалено."))
 	return nil
+}
+
+func (e *Engine) warnIncompleteCleanup() {
+	e.Printer.Warning(i18n.T("Resource cleanup is incomplete.", "Уборка ресурсов не завершена."))
 }
 
 // releaseLostAddresses reports released addresses and unresolved create receipts.
@@ -615,6 +626,9 @@ func (e *Engine) finishPendingRules(ctx context.Context, opts DestroyOptions, st
 		return err
 	}
 	rules := e.closeRules(ctx, sf, pending)
+	if opts.Result != nil {
+		opts.Result.SecurityGroupRules = rules
+	}
 	finishRuleScans(sf, completedScans)
 	for _, id := range pending {
 		sgrules.Retire(sf, id)
@@ -623,18 +637,19 @@ func (e *Engine) finishPendingRules(ctx context.Context, opts DestroyOptions, st
 		return err
 	}
 	cleanupPending := len(rules.Failed) > 0 || uncheckedErr != nil
+	status := "destroyed"
+	if cleanupPending {
+		status = "rules_pending"
+	}
 	if uncheckedErr != nil {
 		e.Printer.Warning(UncheckedRules(uncheckedErr))
 	}
 	if opts.Result != nil {
+		opts.Result.Status = status
 		opts.Result.CleanupPending = cleanupPending
-		opts.Result.RuleCleanupPending = len(rules.Failed) > 0 || uncheckedErr != nil
+		opts.Result.RuleCleanupPending = cleanupPending
 	}
 	if e.Printer.IsJSON() {
-		status := "destroyed"
-		if cleanupPending {
-			status = "rules_pending"
-		}
 		out := map[string]any{"status": status, "cleanup_pending": cleanupPending, "security_group_rules": rules}
 		if cleanupPending && vmID != "" {
 			out["vm_id"] = vmID
@@ -647,7 +662,9 @@ func (e *Engine) finishPendingRules(ctx context.Context, opts DestroyOptions, st
 		}
 		return e.Printer.JSON(out)
 	}
-	if !cleanupPending {
+	if cleanupPending {
+		e.warnIncompleteCleanup()
+	} else {
 		e.Printer.Success(i18n.T("Security group rules deleted.", "Правила группы безопасности удалены."))
 	}
 	return nil
@@ -865,15 +882,10 @@ func isNotDeletableYet(err error) bool {
 	return st == http.StatusConflict || st == http.StatusUnprocessableEntity
 }
 
-// isTransientServerError is a 502/503/504 from DELETE: the compute adapter
-// repeats those only for GET, and while waiting for a deletable VM one of
-// them should not end the wait.
+// A server error on the same VM's DELETE does not end an ongoing wait.
 func isTransientServerError(err error) bool {
-	switch provision.HTTPStatus(err) {
-	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return true
-	}
-	return false
+	status := provision.HTTPStatus(err)
+	return status >= 500 && status < 600
 }
 
 // deleteVMWhenDeletable deletes the VM, waiting while Cloud.ru refuses
@@ -938,7 +950,8 @@ func (e *Engine) waitAndDeleteVM(ctx context.Context, vmID, projectID string) (e
 			return ctx.Err()
 		case <-time.After(t.DeletablePollInterval):
 		}
-		err = remove(ctx, vmID)
+		// The wait loop decides whether this DELETE should be sent again.
+		err = remove(httpretry.NoStatusRetries(ctx), vmID)
 		if err == nil || !(isNotDeletableYet(err) || isTransientServerError(err)) {
 			return err
 		}
