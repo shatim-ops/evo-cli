@@ -356,6 +356,7 @@ func contractArgs(tl Tool) map[string]any {
 		args["release"] = "web"
 		args["chart"] = "web"
 	}
+	delete(args, "retry_confirmation") // First delivery has no recovery decision.
 	delete(args, "confirmed")
 	return args
 }

@@ -63,7 +63,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	eng, noEngine := r.engineOfProjectCall(ctx, args)
 	if eng != nil {
 		in.Zone, in.Key = eng.Config.Region, eng.Maker()
-		if r.projectBound {
+		if r.projectBound || networkCreate(name) {
 			in.KeyFingerprint = makerFingerprint(eng)
 		}
 	}
@@ -95,7 +95,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		if noEngine != nil {
 			return nil, noEngine
 		}
-		return nil, r.intentWriteError(err)
+		return nil, r.intentWriteError(name, err)
 	}
 	if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok {
 		own.ids = append(own.ids, rec.ID)
@@ -125,6 +125,10 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			rec.Parties = r.partiesOf(ctx, name, args)
 		}
 		out := historyOutcome(name, args, answer)
+		if networkCreate(name) {
+			rec.AcceptedID, rec.AcceptedOperation = out.ResourceID, out.OperationID
+			rec.OperationMAC = networkReceipt(rec).operationMAC(eng)
+		}
 		if name == "deploy" && out.ResourceID != "" {
 			var res struct {
 				Region string `json:"region"`
@@ -175,9 +179,16 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		// A create the platform took whose operation goes on: the same
 		// call again reads it (rememberMade, repeatOfMade); a delete that
 		// answers its resource gone ends it (forgetMadeOf).
-		r.rememberMade(rec, answer)
-		forgetMadeOf(root, name, args, answer, r.sameRecordProject(rec.ProjectID))
+		if !r.rememberMade(rec, answer, eng) && networkCreate(name) {
+			rec.Sent = rec.Sent || callSent(ctx)
+			intent.End(rec, out)
+			return
+		}
+		forgetMadeOf(root, name, args, answer, r.madeDeleteOwner(rec, eng))
 		intent.Close(rec, out)
+		if networkCreate(name) {
+			return // Earlier sends are closed only by observed evidence or a redeemed decision.
+		}
 		intent.Settle(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
 	}, nil
 }
@@ -212,8 +223,8 @@ func recordAcceptedVM(ctx context.Context, vmID string) error {
 
 // intentWriteError retains the local cause for callers while presenting an
 // operator action that can be shared with a project-bound client.
-func (r *Registry) intentWriteError(err error) error {
-	if r.projectBound {
+func (r *Registry) intentWriteError(tool string, err error) error {
+	if r.projectBound || networkCreate(tool) {
 		return clierrors.Wrap(clierrors.CodeConfigInvalid,
 			i18n.T("Could not record this change. Nothing was sent to the cloud.", "Не удалось записать намерение. В облако ничего не отправлено."),
 			i18n.T("Ask the server operator to check write access to the state directory, then retry.", "Попросите оператора сервера проверить права записи в каталог состояния и повторите вызов."), err)
@@ -299,7 +310,7 @@ func projectOfCall(eng *engine.Engine, in intent.Intent, args map[string]any) st
 	if eng != nil {
 		project = eng.Config.ProjectID
 	}
-	if _, _, byID := intentTarget(in); byID {
+	if _, _, byID := intentTarget(in); byID && !networkCreate(in.Tool) {
 		project = ""
 	}
 	if p := stringArg(args, "project_id"); p != "" {
@@ -354,6 +365,8 @@ type changeRule struct {
 	// that is taken — the question is asked only while the list does not
 	// show it («Риск», conclusion 179, У1).
 	made bool
+	// observe returns the ID of one live network resource matching the full stored key.
+	observe func(context.Context, *Registry, intent.Intent) string
 	// notBilled: what the tool makes has no price of its own — a database
 	// or a user of a cluster, which is billed. The question after a cut
 	// call names a second billed resource only of a billed one: a price
@@ -421,6 +434,9 @@ func nameArg(args map[string]any) string { return stringArg(args, "name") }
 // tools: a shipped tool does not join it without a decision — its
 // consented call would start to answer a question.
 var everySendIsAChange = map[string]changeRule{
+	"dns_record_create": {read: "dns_records", made: true, notBilled: true, target: dnsRecordTarget, observe: observedDNSRecord},
+	"vpc_route_create":  {read: "vpc_routes", made: true, target: vpcRouteTarget, observe: observedVPCRoute},
+	"snat_create":       {read: "snat_list", made: true, target: snatTarget, observe: observedGateway},
 	// A reboot has no «already»: the VM runs before it and after it
 	// (docs/internal/briefs/ops-wave-1.md §5).
 	"vm_reboot": {read: "vm_get", target: vmTarget("vm_reboot")},
@@ -583,7 +599,11 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 		if (r.projectBound && !r.matchesRecord(ctx, in, eng)) || (!r.projectBound && in.ProjectID != project) {
 			continue
 		}
-		if in.Name != resource || in.Target != target {
+		if networkCreate(name) {
+			if !networkTargetsOverlap(name, resource, target, in.Name, in.Target) {
+				continue
+			}
+		} else if in.Name != resource || in.Target != target {
 			if r.projectBound {
 				continue
 			}
@@ -757,6 +777,10 @@ func (r *Registry) closeAsked(ctx context.Context, mine []intent.Intent) {
 		return
 	}
 	for _, in := range mine {
+		if networkCreate(in.Tool) {
+			// A question leaves the evidence available to every process.
+			continue
+		}
 		// The person is asked; what the cut call did is still not
 		// known: its line stays unknown — live for the journal.
 		intent.Close(in, history.Outcome{Result: history.Unknown})
@@ -773,6 +797,9 @@ func (r *Registry) closeAsked(ctx context.Context, mine []intent.Intent) {
 // (interrupted.floating_ip, addressQuestion) records the person's answer
 // on its mark.
 func (r *Registry) CutCallAnswered(ctx context.Context, name string, args map[string]any, interrupted any) {
+	if networkCreate(name) {
+		return // Only redemption or an observed outcome may retire these sends.
+	}
 	r.addressAnswered(args, interrupted)
 	for _, in := range r.cutCalls(ctx, name, args) {
 		// Answered, not known: the line stays unknown (closeAsked).
@@ -1474,6 +1501,17 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	if in.ProjectID != "" && active != "" && in.ProjectID != active {
 		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, ""
 	}
+	if observe := everySendIsAChange[in.Tool].observe; observe != nil {
+		if active != "" {
+			ctx = withCallProject(ctx, active)
+		}
+		id := observe(ctx, r, in)
+		if id == "" || in.AcceptedID != "" && id != in.AcceptedID || recordedVMID != "" && id != recordedVMID {
+			return "", false, ""
+		}
+		list := decls[in.Tool].Created.list
+		return i18n.Tf("%s lists the resource with ID %s.", "%s показывает ресурс с ID %s.", list, quoteCloud(id)), true, id
+	}
 	c, isCreate := createdOf(in.Tool)
 	parentArg, targetID, isDelete := strings.Cut(in.Target, "=")
 	// A continuation of provision targets the VM itself. Other targets
@@ -1523,6 +1561,9 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 		o, _ := it.(map[string]any)
 		id, _ := o["id"].(string)
 		name, _ := o["name"].(string)
+		if isCreate && statusGone(firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))) {
+			continue
+		}
 		if !isCreate || wantedID != "" {
 			if id == wantedID {
 				matches, listed, listedName = 1, id, name
@@ -1550,7 +1591,7 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 			detail += i18n.T(" Matching IDs: ", " ID совпадений: ") + strings.Join(ids, ", ")
 		}
 		return detail, false, ""
-	case isCreate && matches == 1:
+	case isCreate && matches == 1 && (listed != "" || c.arg != "") && (wantedID == "" || listed == wantedID):
 		return i18n.Tf("%s lists %s%s: the create took effect; the record is closed", "%s показывает %s%s: создание прошло; запись закрыта", c.list, quoteCloud(listedName), idPart(listed)), true, listed
 	case recordedVMID != "":
 		return i18n.Tf("no VM in the list has the recorded ID %s. The record remains open.",

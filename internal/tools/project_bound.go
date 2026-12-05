@@ -211,6 +211,10 @@ func (r *Registry) admitCall(t Tool, next Handler) Handler {
 			var overrides map[string]any
 			if id != "" {
 				overrides = map[string]any{"ProjectID": id}
+			} else if (t.Name == "vpc_route_create" || t.Name == "dns_record_create") && callProject(ctx) == "" && r.projects.First() != "" {
+				// The parent determines where the write lands. Use permitted
+				// credentials for its ownership lookup even without a default.
+				overrides = map[string]any{"ProjectID": r.projects.First()}
 			}
 			eng, err := r.engineFor(ctx, overrides)
 			if err != nil {
@@ -248,6 +252,9 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 			}
 			for _, id := range ids {
 				c.verified = ""
+				if networkCreate(t.Name) && a.target {
+					id = projectscope.Canonical(id)
+				}
 				if a.target && a.kind.byName && !looksUUID(id) {
 					vm, err := r.resolveVMFor(ctx, t.Name, id, callProject(ctx))
 					if err != nil {
@@ -258,7 +265,10 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 					}
 					id = vm.ID
 				}
-				if err := a.kind.check(ctx, c, a.kind, id); err != nil {
+				if t.Name == "vpc_route_create" && a.name == "next_hop_vm_id" && !looksUUID(id) {
+					return errResult(notInProject(a.kind, id)), true
+				}
+				if err := c.checkArgument(ctx, t.Name, a, id); err != nil {
 					return errResult(err), true
 				}
 				if a.target && c.primary == "" {
@@ -267,6 +277,10 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 						return errResult(c.admit(a.kind, id, "")), true
 					}
 					ctx = context.WithValue(ctx, admittedTargetKey{t.Name}, admittedTarget{argument: a.name, id: id})
+					if t.Name == "vpc_route_create" {
+						ctx = withCallProject(ctx, c.primary)
+						c.eng = nil // resolve the next hop in the VPC's project
+					}
 				}
 			}
 		}
@@ -279,6 +293,25 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 		}
 		return text, isErr
 	}
+}
+
+// DNS has project-scoped zone lists. Check only allowed collections, and
+// propagate an incomplete read rather than treating it as proof of absence.
+func (c *ownerCall) checkArgument(ctx context.Context, tool string, a idArg, id string) error {
+	if tool != "dns_record_create" || a.kind != kindDNSZone || !c.r.projects.Bound() {
+		return a.kind.check(ctx, c, a.kind, id)
+	}
+	for _, project := range c.r.projects.IDs() {
+		projectCtx := withCallProject(ctx, project)
+		_, err := c.r.dnsRecordZone(projectCtx, id, stringArg(c.args, "type"))
+		if err == nil {
+			return c.admit(a.kind, id, project)
+		}
+		if !stderrors.Is(err, errRecordZoneNotListed) {
+			return err
+		}
+	}
+	return notInProject(a.kind, id)
 }
 
 // ownerCall is one call being checked: the registry, the arguments and the
@@ -714,9 +747,20 @@ var (
 	// nothing does: a bound registry polls only the operations it started
 	// (a mutating call in an allowed project), or a stack job of the
 	// server's project did (crankJob).
-	kindOperation = &ownerKind{what: "operation", check: func(_ context.Context, c *ownerCall, _ *ownerKind, id string) error {
-		if c.r.ops.known(c.group, id) {
+	kindOperation = &ownerKind{what: "operation", check: func(ctx context.Context, c *ownerCall, _ *ownerKind, id string) error {
+		owner, known := c.r.ops.lookup(c.group, id)
+		if !known && (c.group == "dns" || c.group == "vpc") {
+			owner, known = c.r.savedNetworkOperation(ctx, c.group, id)
+		}
+		if known && !owner.conflict && owner.project == "" {
 			return nil
+		}
+		if known && !owner.conflict && c.r.admitRecordProject(owner.project) {
+			eng, err := c.r.engineFor(withCallProject(ctx, owner.project), nil)
+			if err == nil && eng != nil && projectscope.Canonical(eng.Config.ProjectID) == owner.project && makerFingerprint(eng) == owner.fingerprint {
+				c.primary = owner.project
+				return nil
+			}
 		}
 		return clierrors.New(clierrors.CodeConfigInvalid,
 			i18n.Tf("operation %s was not started by this server: with --allow-project an operation is read only when this server started it",
@@ -835,25 +879,43 @@ func dnsZoneIDs(ctx context.Context, c *ownerCall) ([]string, error) {
 // operationSet is the operations a bound registry started, by group.
 type operationSet struct {
 	mu  sync.Mutex
-	ids map[string]bool
+	ids map[string]operationOwner
+}
+
+type operationOwner struct {
+	project, fingerprint string
+	conflict             bool
 }
 
 func (o *operationSet) remember(group, id string) {
+	o.rememberOwner(group, id, operationOwner{})
+}
+
+func (o *operationSet) rememberOwner(group, id string, owner operationOwner) {
 	if id == "" {
 		return
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.ids == nil {
-		o.ids = map[string]bool{}
+		o.ids = map[string]operationOwner{}
 	}
-	o.ids[group+"/"+id] = true
+	key := group + "/" + id
+	previous := o.ids[key]
+	if previous.conflict || previous.project != "" && owner.project == "" {
+		return
+	}
+	if previous.project != "" && previous != owner {
+		owner.conflict = true
+	}
+	o.ids[key] = owner
 }
 
-func (o *operationSet) known(group, id string) bool {
+func (o *operationSet) lookup(group, id string) (operationOwner, bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.ids[group+"/"+id]
+	owner, ok := o.ids[group+"/"+id]
+	return owner, ok
 }
 
 // answerOperationID is the operation a tool's answer names: operation_id,

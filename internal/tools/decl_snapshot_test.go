@@ -250,7 +250,10 @@ func TestRegistryDecisionSnapshot(t *testing.T) {
 				consent += ":outside-canon"
 			}
 		}
-		receipt := sampleReceipt(t, r, tool)
+		var receipt string
+		t.Run(tool.Name, func(t *testing.T) {
+			receipt = sampleReceipt(t, r, tool)
+		})
 		sample := map[string]any{}
 		for key := range props {
 			sample[key] = key
@@ -284,6 +287,16 @@ func sampleReceipt(t *testing.T, r *Registry, tool Tool) string {
 	if tool.Decl.PartialConsent != nil {
 		args = contractArgs(tool)
 		args["confirmed"] = true
+	}
+	if networkCreate(tool.Name) {
+		for _, c := range faultMatrixCases {
+			if c.tool == tool.Name {
+				_, r, _ = c.world(t, func() {})
+				r.SetStateDir(dir)
+				args = c.args
+				break
+			}
+		}
 	}
 	receipt := ""
 	current := func() bool {

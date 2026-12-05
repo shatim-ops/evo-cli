@@ -105,6 +105,11 @@ type Intent struct {
 	Key *state.Maker `json:"key,omitempty"`
 	// KeyFingerprint identifies a raw access key for local recovery when no service account ID is available.
 	KeyFingerprint string `json:"key_fingerprint,omitempty"`
+	// Evidence retained when a network create was accepted but its progress
+	// receipt could not be saved or the call was interrupted after acceptance.
+	AcceptedID        string `json:"accepted_id,omitempty"`
+	AcceptedOperation string `json:"accepted_operation,omitempty"`
+	OperationMAC      []byte `json:"operation_mac,omitempty"`
 	// Note is what the next run says of the intent when the words of a
 	// call that the cloud did not answer do not fit it (evo login killed
 	// after its key: findings ledger 1.8, № 37); "" for a tool's call.
@@ -487,9 +492,23 @@ func Foreign(dir string) []string {
 // Records returns validated records of the selected projects, oldest first.
 // Reading records this way leaves even abandoned unsent files untouched.
 func Records(dir string, admit func(string) bool) []Intent {
-	out, _ := scan(dir, admit, nil)
-	sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
+	out, _ := ReadRecords(dir, admit)
 	return out
+}
+
+// ReadRecords distinguishes a missing journal from one whose entries cannot
+// be enumerated. Reservations must know which earlier sends are present.
+func ReadRecords(dir string, admit func(string) bool) ([]Intent, error) {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out, _ := scanEntries(dir, entries, admit, nil)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
+	return out, nil
 }
 
 // ProjectlessIDs supplies the anonymous journal count. These records must
@@ -519,6 +538,10 @@ func scan(dir string, admit func(string) bool, match func(Intent) bool) (out []I
 	if err != nil {
 		return nil, nil
 	}
+	return scanEntries(dir, entries, admit, match)
+}
+
+func scanEntries(dir string, entries []os.DirEntry, admit func(string) bool, match func(Intent) bool) (out []Intent, foreign []string) {
 	for _, e := range entries {
 		id, ok := strings.CutSuffix(e.Name(), ".json")
 		if !ok {

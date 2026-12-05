@@ -162,8 +162,15 @@ func TestCutCall_OnlyAPersonAnswersTheQuestion(t *testing.T) {
 			// asked about no more.
 			confirm.StdinIsTTY = func() bool { return true }
 			confirm.Stdin = strings.NewReader("n\n")
-			if code, writes := run(); code != 3 || len(writes) != 0 || records() != 0 {
-				t.Errorf("a no at the terminal: exit %d, writes %v, records %d; want no write and the record closed", code, writes, records())
+			afterNo := 0
+			if c.tool.Name == "dns_record_create" || c.tool.Name == "vpc_route_create" || c.tool.Name == "snat_create" {
+				afterNo = 1 // Declining a second send preserves the unknown first outcome.
+				if interrupted["retry_confirmation"] == nil {
+					t.Error("missing retry decision")
+				}
+			}
+			if code, writes := run(); code != 3 || len(writes) != 0 || records() != afterNo {
+				t.Errorf("declined retry: exit %d, writes %v, records %d; want exit 3, no writes and %d records", code, writes, records(), afterNo)
 			}
 
 			// A person says yes, --yes or not: one request, the record

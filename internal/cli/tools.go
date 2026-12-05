@@ -810,6 +810,11 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			preview = toolPreview(t.Name, resp)
 		} else if p, ok := createPreview(t.Name, resp); ok {
 			preview = p
+			if _, cut := resp["interrupted"]; cut {
+				if warning, _ := resp["message"].(string); warning != "" {
+					preview.Lines = append(preview.Lines, warning)
+				}
+			}
 		} else {
 			preview = toolPreviewForView(t.Name, resp, t.CLI.Render)
 		}
@@ -823,7 +828,12 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			// conclusion 176, У1 and У2).
 			ask.PersonOnly = true
 			ask.Hint = cutCallHint(cmd, interrupted)
-			ask.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, t.Name, confirmed, interrupted) }
+			recovery, _ := interrupted.(map[string]any)
+			if token, _ := recovery["retry_confirmation"].(string); token != "" {
+				confirmed["retry_confirmation"] = token
+			} else {
+				ask.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, t.Name, confirmed, interrupted) }
+			}
 		}
 		ok, err := confirm.Ask(ctx, preview, ask)
 		if !ok {

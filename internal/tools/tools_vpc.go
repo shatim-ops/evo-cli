@@ -8,11 +8,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/vpc"
 )
 
@@ -207,11 +209,20 @@ func routeNextHop(args map[string]any) (map[string]any, error) {
 	return nil, errors.New(i18n.T("a next hop is required: next_hop_vm_id+next_hop_interface_id, or next_hop_vip_id, or next_hop_magic_router_id+next_hop_az", "нужен следующий узел: next_hop_vm_id+next_hop_interface_id, next_hop_vip_id или next_hop_magic_router_id+next_hop_az"))
 }
 
+func vpcRouteTarget(_ context.Context, _ *Registry, args map[string]any) (string, string, error) {
+	vpcID := projectscope.Canonical(stringArg(args, "vpc_id"))
+	prefix, err := netip.ParsePrefix(stringArg(args, "subnet"))
+	if vpcID == "" || err != nil {
+		return "", "", usageErr("'vpc_id' and 'subnet' (destination CIDR, e.g. 192.168.0.0/24) are required", "нужны 'vpc_id' и 'subnet' (CIDR назначения, например 192.168.0.0/24)")
+	}
+	return prefix.Masked().String(), "vpc_id=" + vpcID, nil
+}
+
 func (s *Registry) planVpcRouteCreate(ctx context.Context, args map[string]any) (*Plan, error) {
-	vpcID := stringArg(args, "vpc_id")
-	subnet := stringArg(args, "subnet")
-	if vpcID == "" || subnet == "" {
-		return answered(usageT("'vpc_id' and 'subnet' (destination CIDR, e.g. 192.168.0.0/24) are required", "нужны 'vpc_id' и 'subnet' (CIDR назначения, например 192.168.0.0/24)"), true), nil
+	vpcID := projectscope.Canonical(stringArg(args, "vpc_id"))
+	subnet, _, err := vpcRouteTarget(ctx, s, args)
+	if err != nil {
+		return nil, err
 	}
 	nextHop, err := routeNextHop(args)
 	if err != nil {
@@ -235,8 +246,12 @@ func (s *Registry) planVpcRouteCreate(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("check the destination is free: list routes: %w", "проверка, что назначение свободно: список маршрутов: %w"), err)
 	}
-	if id, st, ok := takenName(existing, subnet); ok {
-		return answered(nameTakenResult(i18n.T("static route", "статический маршрут"), subnet, id, st, "vpc_routes vpc_id="+vpcID)), nil
+	match, err := uniqueLiveName(existing, subnet)
+	if err != nil {
+		return nil, err
+	}
+	if match != nil {
+		return answered(nameTakenResult(i18n.T("static route", "статический маршрут"), subnet, stringArg(match, "id"), madeState(match), "vpc_routes vpc_id="+vpcID)), nil
 	}
 	preview := map[string]any{
 		"message": i18n.Tf("vpc_route_create adds a static route %s in VPC %s (async).",
@@ -260,6 +275,7 @@ func (s *Registry) planVpcRouteCreate(ctx context.Context, args map[string]any) 
 		if op.ResourceID != "" {
 			out["route_id"] = op.ResourceID
 		}
+		nextStep(out, "vpc_operation", map[string]any{"operation_id": op.ID, "wait_seconds": opWaitMaxSeconds})
 		return toJSON(out), false
 	}}, nil
 }

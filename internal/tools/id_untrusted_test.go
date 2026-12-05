@@ -26,7 +26,7 @@ func TestResourceID_MarkedInTheAnswerOfAWrite(t *testing.T) {
 	first := opWaitFirstDelay
 	opWaitFirstDelay = time.Millisecond
 	t.Cleanup(func() { opWaitFirstDelay = first })
-	body := hostileBody(map[string]any{"id": hostileName, "operation_id": hostileName, "operationId": hostileName})
+	body := hostileWriteBody()
 	seen, bad := map[string]bool{}, map[string]bool{}
 	for _, status := range []int{http.StatusOK, http.StatusAccepted} {
 		cluster := meaningfulString("cluster_id")

@@ -7,6 +7,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -92,33 +93,6 @@ func depsDone(step *stack.Step, job *stack.Job) bool {
 	return true
 }
 
-// findIDByName resolves a resource id from a list tool by matching name. extra
-// carries any params the list tool needs (e.g. dns_records needs zone_id).
-func (s *Registry) findIDByName(ctx context.Context, tool, field, name string, extra map[string]any) string {
-	args := map[string]any{}
-	for k, v := range extra {
-		args[k] = v
-	}
-	res, err := s.callTool(ctx, tool, args)
-	if err != nil {
-		return ""
-	}
-	arr, _ := res[field].([]any)
-	for _, it := range arr {
-		if m, ok := it.(map[string]any); ok {
-			// A deleted namesake is not the step's resource (as takenName).
-			if statusGone(fmt.Sprint(m["status"])) {
-				continue
-			}
-			if n, _ := m["name"].(string); n == name {
-				id, _ := m["id"].(string)
-				return id
-			}
-		}
-	}
-	return ""
-}
-
 // stepFind is how to find what a step makes by its name: the list tool of
 // its create and the array of the answer (Decl.Created), the name the step
 // gives it (Decl.CreateName) and the create's arguments the list takes too.
@@ -142,48 +116,97 @@ func stepFinder(st *stack.Step) (f stepFind, ok bool) {
 	return f, f.name != ""
 }
 
-// findStepID is the id of a live resource named as the step's; "" when
-// there is none, or the step's create is not found by name.
+// findStepID finds only a listed resource with a usable ID.
 func (s *Registry) findStepID(ctx context.Context, st *stack.Step) string {
 	if st.VMRequest != "" {
 		id, _ := s.findStepResource(ctx, st)
 		return id
 	}
-	f, ok := stepFinder(st)
-	if !ok {
-		return ""
-	}
-	return s.findIDByName(ctx, f.list, f.field, f.name, f.args)
+	id, _ := s.stackNamedResource(ctx, st, false)
+	return id
 }
 
-// takenByName is the id of a live resource named as the step's, from its
-// list tool; an error when the list could not be read (then nothing is
-// known and nothing may be created yet).
 func (s *Registry) takenByName(ctx context.Context, st *stack.Step) (string, error) {
-	f, _ := stepFinder(st)
+	return s.stackNamedResource(ctx, st, true)
+}
+
+func (s *Registry) stackNamedResource(ctx context.Context, st *stack.Step, checkingName bool) (string, error) {
+	f, ok := stepFinder(st)
+	if !ok {
+		return "", nil
+	}
 	res, err := s.callTool(ctx, f.list, f.args)
 	if err != nil {
 		return "", err
 	}
 	arr, ok := res[f.field].([]any)
 	if !ok {
-		return "", fmt.Errorf("%s answered without %q", f.list, f.field)
+		return "", fmt.Errorf(i18n.T("%s answered without %q", "в ответе %s нет поля %q"), f.list, f.field)
+	}
+	if st.Tool == "dns_record_create" {
+		return s.stackDNSRecord(ctx, st.Args, arr)
+	}
+	if st.Tool == "snat_create" && !checkingName {
+		zone, _, err := s.resolveZone(ctx, st.Args)
+		if err != nil {
+			return "", err
+		}
+		id := ""
+		for _, it := range arr {
+			row, _ := it.(map[string]any)
+			if !snatMatches(row, f.name, zone) {
+				continue
+			}
+			if id != "" {
+				return "", errors.New(i18n.T("snat_list returned multiple gateways with this name and zone", "snat_list вернул несколько шлюзов с таким именем в этой зоне"))
+			}
+			id = stringArg(row, "id")
+		}
+		return id, nil
 	}
 	for _, it := range arr {
-		m, ok := it.(map[string]any)
-		if !ok {
+		m, _ := it.(map[string]any)
+		if stringArg(m, "name") != f.name || statusGone(stringArg(m, "status")) {
 			continue
 		}
-		if n, _ := m["name"].(string); n != f.name {
-			continue
+		if id := stringArg(m, "id"); id != "" || !checkingName {
+			return id, nil
 		}
-		if statusGone(fmt.Sprint(m["status"])) {
-			continue
-		}
-		id, _ := m["id"].(string)
-		return firstNonEmptyStr(id, f.name), nil
+		return f.name, nil
 	}
 	return "", nil
+}
+
+// For simple relative names the list is already scoped by zone_id. A dotted
+// spelling on either side needs the domain from that zone to resolve it.
+func (s *Registry) stackDNSRecord(ctx context.Context, args map[string]any, records []any) (string, error) {
+	if len(records) == 0 {
+		return "", nil
+	}
+	name, typ := stringArg(args, "name"), asciiLower(stringArg(args, "record_type"))
+	rows := make([]map[string]any, 0, len(records))
+	domain := ""
+	for _, it := range records {
+		row, _ := it.(map[string]any)
+		if domain == "" && (strings.Contains(name, ".") || strings.Contains(stringArg(row, "name"), ".")) {
+			z, err := s.dnsRecordZone(ctx, stringArg(args, "zone_id"), stringArg(args, "type"))
+			if err != nil {
+				return "", err
+			}
+			domain = z.domain
+		}
+		rows = append(rows, row)
+	}
+	name, err := relativeDNSName(name, domain)
+	if err != nil {
+		return "", err
+	}
+	rows, err = keyedDNSRecords(rows, domain)
+	if err != nil {
+		return "", err
+	}
+	match, err := uniqueLiveName(rows, name+"\x00"+typ)
+	return stringArg(match, "id"), err
 }
 
 // vmClockSkew is how much earlier than the step's start a VM's creation time
@@ -204,7 +227,10 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 		return "", ""
 	}
 	if st.Tool != "provision" {
-		id := s.findIDByName(ctx, f.list, f.field, f.name, f.args)
+		if st.Tool == "snat_create" && st.ResourceID == "" {
+			return "", ""
+		}
+		id, _ := s.stackNamedResource(ctx, st, false)
 		if st.ResourceID != "" && id != st.ResourceID {
 			return "", ""
 		}
@@ -685,6 +711,17 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					if pw := firstStr(res, "password"); pw != "" && vmAccessModeOf(ctx) == VMAccessPersonal {
 						job.ShowPassword(st.Key, pw)
 					}
+				}
+				if networkCreate(st.Tool) && stringArg(res, "status") == "confirmation_required" && (res["interrupted"] != nil || res["going_on"] != nil) {
+					read := everySendIsAChange[st.Tool].read
+					st.Detail = i18n.Tf("An earlier request may still take effect. Check %s. If another send is needed, use %s directly and ask the person for fresh approval.",
+						"Предыдущий запрос ещё может вступить в силу. Проверьте %s. Если нужна повторная отправка, вызовите %s напрямую и запросите новое согласие человека.", read, st.Tool)
+					failStep(job, st, clierrors.ReasonInterrupted, st.Detail)
+					return
+				}
+				if st.Tool == "snat_create" && stringArg(res, "existing_id") != "" {
+					failStep(job, st, clierrors.CodeUsage, i18n.T("A gateway already exists. Check snat_list before changing it.", "Шлюз уже существует. Проверьте snat_list перед изменением."))
+					return
 				}
 				if err != nil && ctx.Err() != nil {
 					// Cancelled mid-create: not a failed attempt. Keep the id

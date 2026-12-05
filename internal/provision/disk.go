@@ -27,7 +27,7 @@ type CreateDiskReq struct {
 // ListDisks lists disks (volumes) in a project.
 func (a *CloudRuAdapter) ListDisks(ctx context.Context, projectID string) ([]map[string]any, error) {
 	// Every page: the API's default page is 50 disks (release QA, C-api 2).
-	return listRaw(a, ctx, "/api/v1/disks", projectID)
+	return listRaw(a, ctx, "/api/v1/disks", projectID, listCompatible)
 }
 
 // GetDisk reads one disk by id (GET /api/v1/disks/{id}); a disk that is
