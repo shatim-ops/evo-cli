@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -499,10 +500,15 @@ func Records(dir string, admit func(string) bool) []Intent {
 // ReadRecords distinguishes a missing journal from one whose entries cannot
 // be enumerated. Reservations must know which earlier sends are present.
 func ReadRecords(dir string, admit func(string) bool) ([]Intent, error) {
-	entries, err := os.ReadDir(dir)
+	journal, err := os.OpenRoot(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer journal.Close()
+	entries, err := fs.ReadDir(journal.FS(), ".")
 	if err != nil {
 		return nil, err
 	}
