@@ -619,9 +619,14 @@ func destroyRuleReceipt(t *testing.T, surface string) string {
 		}
 		return out
 	}
+	return callDestroyMCP(t, surface, map[string]any{"vm_id": parityVM, "confirmed": true})
+}
+
+func callDestroyMCP(t *testing.T, surface string, args map[string]any) string {
+	t.Helper()
 	agent := mcp.New(toolEngine, "fixture")
 	declareStateDir(agent)
-	params := map[string]any{"name": "destroy", "arguments": map[string]any{"vm_id": parityVM, "confirmed": true}}
+	params := map[string]any{"name": "destroy", "arguments": args}
 	var servers roServers
 	var a roAnswer
 	if surface == "stdio" {

@@ -3216,6 +3216,12 @@ func (s *Registry) destroyLive(ctx context.Context, c *Caller) (string, bool) {
 
 func destroyResultFields(result engine.DestroyResult) map[string]any {
 	out := map[string]any{"status": "ok", "deleted_vm": result.VMID, "cleanup_pending": result.CleanupPending}
+	if result.CleanupPending {
+		out["status"] = result.Status
+	}
+	if !result.SecurityGroupRules.Empty() {
+		out["security_group_rules"] = result.SecurityGroupRules
+	}
 	if result.CleanupPending && result.VMID != "" {
 		out["vm_id"] = result.VMID
 	}
@@ -3228,6 +3234,9 @@ func destroyResultFields(result engine.DestroyResult) map[string]any {
 // Populate errors from the operation under the state lock, after consent.
 func destroyErrorFields(err error, result engine.DestroyResult) map[string]any {
 	fields := map[string]any{}
+	if len(result.SecurityGroupRules.Failed) > 0 {
+		fields["security_group_rules"] = result.SecurityGroupRules
+	}
 	if result.VMID != "" {
 		fields["vm_id"] = result.VMID
 	}

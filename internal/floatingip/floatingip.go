@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -431,7 +432,8 @@ func releaseVerified(ctx context.Context, cloud provision.CloudAPI, m state.Lost
 		return stderrors.New(i18n.Tf("could not confirm floating IP %q is free or belongs to this VM; its receipt was kept", "не удалось подтвердить, что floating IP %q свободен или принадлежит этой ВМ. Квитанция сохранена", m.Name))
 	}
 	if m.ID != keep {
-		if err := cloud.DeleteFloatingIP(ctx, m.ID, m.ProjectID); err != nil && !NotFound(err) {
+		// If the reply is lost, the next destroy checks this receipt's ID first.
+		if err := cloud.DeleteFloatingIP(httpretry.Once(ctx), m.ID, m.ProjectID); err != nil && !NotFound(err) {
 			return err
 		}
 	}
