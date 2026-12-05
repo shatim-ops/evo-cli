@@ -84,7 +84,14 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			}
 			return toJSON(out), true
 		}
-		return p.Execute(ctx)
+		if context.Cause(ctx) == errDeleteDeadline {
+			return errResult(errDeleteDeadline), true
+		}
+		text, isErr := p.Execute(ctx)
+		if isErr && context.Cause(ctx) == errDeleteDeadline && callSent(ctx) {
+			text = deleteDeadlineAnswer(name, args, text)
+		}
+		return text, isErr
 	}
 }
 
