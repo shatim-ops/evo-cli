@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -552,7 +553,12 @@ func scan(dir string, admit func(string) bool, match func(Intent) bool) (out []I
 
 func readReceipt(file, id string) (Intent, error) {
 	var in Intent
-	data, err := config.ReadFileNoFollow(file)
+	f, err := openReceiptFile(file)
+	if err != nil {
+		return in, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return in, err
 	}

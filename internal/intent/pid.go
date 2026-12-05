@@ -72,7 +72,7 @@ func ownerBusy(dir, id string) bool {
 	if dir == "" || !validID(id) {
 		return false
 	}
-	f, err := config.OpenNoFollow(filepath.Join(dir, id+".lock"), os.O_RDONLY, 0)
+	f, err := openReceiptFile(filepath.Join(dir, id+".lock"))
 	if err != nil {
 		return !errors.Is(err, os.ErrNotExist)
 	}

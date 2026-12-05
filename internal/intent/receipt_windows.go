@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package intent
+
+import (
+	"os"
+	"path/filepath"
+	"unsafe"
+
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"golang.org/x/sys/windows"
+)
+
+// Use one handle to inspect and read the file. A second open by name can
+// race with deletion. The native status distinguishes a pending deletion
+// from an access denial, which must still be reported.
+func openReceiptFile(path string) (*os.File, error) {
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	name, err := windows.NewNTUnicodeString(filepath.Base(path))
+	if err != nil {
+		return nil, err
+	}
+	attrs := windows.OBJECT_ATTRIBUTES{RootDirectory: windows.Handle(dir.Fd()), ObjectName: name, Attributes: windows.OBJ_CASE_INSENSITIVE}
+	attrs.Length = uint32(unsafe.Sizeof(attrs))
+	var handle windows.Handle
+	err = config.YieldingToReaders(func() error {
+		err := windows.NtCreateFile(&handle, windows.FILE_GENERIC_READ, &attrs, &windows.IO_STATUS_BLOCK{}, nil, 0,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN,
+			windows.FILE_OPEN_REPARSE_POINT|windows.FILE_NON_DIRECTORY_FILE|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
+		switch err {
+		case windows.STATUS_DELETE_PENDING, windows.STATUS_FILE_DELETED:
+			return os.ErrNotExist
+		case windows.STATUS_SHARING_VIOLATION:
+			return windows.ERROR_SHARING_VIOLATION
+		}
+		return err
+	})
+	if err != nil {
+		if status, ok := err.(windows.NTStatus); ok {
+			err = status.Errno()
+		}
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(handle), path)
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		f.Close()
+		return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrInvalid}
+	}
+	return f, nil
+}
