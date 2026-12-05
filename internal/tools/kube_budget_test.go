@@ -32,11 +32,12 @@ func TestKubectl_StoppedAtTheLimitSaysWhatHolds(t *testing.T) {
 	} {
 		t.Run(tc.args, func(t *testing.T) {
 			args := map[string]any{"cluster_id": faultCluster, "args": tc.args, "confirmed": true}
-			// progressBudget, not the budget of the slow world: the test
-			// reads how far kubectl got — the line it printed — and on a
-			// loaded runner the process does not start and print within
-			// 250 ms (macOS, run 43267821110: "output": "", #793's class).
-			r := progressed(kubeWorld(t, `echo "$(basename "$0"): waiting"; exec sleep 600`))
+			// 3*progressBudget, not the budget of the slow world: the test
+			// reads how far kubectl got — the line it printed — and under a
+			// full -race run on macOS fork+exec does not start and print
+			// within 250 ms or 900 ms (#793's class).
+			r := kubeWorld(t, `echo "${0##*/}: waiting"; exec sleep 600`)
+			r.SetCallBudget(3 * progressBudget)
 			text, isErr := r.handlers["k8s_kubectl"](context.Background(), args)
 			var m map[string]any
 			if err := json.Unmarshal([]byte(text), &m); err != nil || isErr {
@@ -76,7 +77,8 @@ func TestHelm_InstallOverMCPDoesNotWaitAndSaysDeploying(t *testing.T) {
 	// helm has to finish here: progressBudget, not worldBudget (#793) —
 	// 250 ms did not hold for the fork of the world's helm on a slow macOS
 	// runner (#1246), and the answer was stopped_at_limit.
-	r := progressed(kubeWorld(t, `echo "STATUS: deployed"`))
+	r := kubeWorld(t, `echo "STATUS: deployed"`)
+	r.SetCallBudget(3 * progressBudget)
 	text, isErr := r.handlers["k8s_helm"](context.Background(), helmInstall)
 	var m map[string]any
 	if err := json.Unmarshal([]byte(text), &m); err != nil || isErr {
@@ -97,7 +99,8 @@ func TestHelm_InstallOverMCPDoesNotWaitAndSaysDeploying(t *testing.T) {
 // helm that fails by itself (a chart that does not render, a conflict) is
 // an error, not deploying («1.7 — релиз»).
 func TestHelm_AFailingInstallOverMCPIsAnError(t *testing.T) {
-	r := progressed(kubeWorld(t, `echo "Error: UPGRADE FAILED: rendered manifests contain a resource that already exists"; exit 1`))
+	r := kubeWorld(t, `echo "Error: UPGRADE FAILED: rendered manifests contain a resource that already exists"; exit 1`)
+	r.SetCallBudget(3 * progressBudget)
 	text, isErr := r.handlers["k8s_helm"](context.Background(), helmInstall)
 	if !isErr || strings.Contains(text, "deploying") {
 		t.Errorf("a failing helm reads (isError=%v): %s", isErr, text)

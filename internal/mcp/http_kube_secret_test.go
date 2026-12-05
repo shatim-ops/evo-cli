@@ -5,32 +5,433 @@
 package mcp
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
-// The HTTP policy names a refused kubectl flag without its value: the
-// value may be a token or a password (#2353).
+// The HTTP policy names a refused kubectl flag or misplaced argument by its
+// position and gives a safe next step without repeating any flag value or
+// unknown word (#2353, #2410).
 func TestKubectlCheck_NamesTheFlagNotItsValue(t *testing.T) {
-	const secret = "s3cr3tHTTP27183650904512"
+	const (
+		secret  = "s3cr3tHTTP27183650904512"
+		secret2 = "s3cr3tSecond99887766"
+	)
+	origBin := binaryAvailable
+	binaryAvailable = func(string) bool { return true }
+	t.Cleanup(func() { binaryAvailable = origBin })
+
 	for _, w := range []wording{httpWording, readOnlyWording} {
-		for _, f := range []string{"--" + secret + "file=x", "--" + secret + "-dir=x", "--" + secret + "_file", "--" + secret + "_file=x", "--" + secret + "file", "--token=" + secret, "--password=" + secret, "--client-key=" + secret, "--edit=" + secret, "--v=" + secret, "-v" + secret} {
-			// After the command, and before it, where the refusal is
-			// "put the command first".
-			for _, fields := range [][]string{{"get", "pods", f}, {f, "get", "pods"}} {
-				err := kubectlCheck(fields, false, w)
+		for _, f := range []string{
+			"--" + secret + "file=x", "--" + secret + "-dir=x", "--" + secret + "_file",
+			"--" + secret + "_file=x", "--" + secret + "file", "--token=" + secret,
+			"--kubeconfig=" + secret, "--server=https://" + secret, "-s" + secret,
+			"--password=" + secret, "--client-key=" + secret, "--edit=" + secret,
+			"--v=" + secret, "-v" + secret,
+			"--json=" + secret, "--yes=" + secret, "-y=" + secret,
+			"--verbose=" + secret, "--no-color=" + secret, "--project-id=" + secret, "--region=" + secret,
+		} {
+			for _, tc := range []struct {
+				fields   []string
+				wantWord string
+				wantStep string
+			}{
+				{[]string{"get", "pods", f}, "word 3", ""},
+				{[]string{f, "get", "pods"}, "word 1", "put the kubectl command first, flags after it"},
+				{[]string{"-n", secret2, f, "get", "pods"}, "word 1", "put the kubectl command first, flags after it"},
+			} {
+				err := kubectlCheck(tc.fields, false, w)
 				if err == nil {
-					t.Fatalf("%v: want a refusal", fields)
+					t.Fatalf("%v: want a refusal", tc.fields)
 				}
-				if strings.Contains(strings.ToLower(err.Error()), "s3cr3t") {
-					t.Errorf("%v: the refusal repeats the value: %v", fields, err)
+				low := strings.ToLower(err.Error())
+				if strings.Contains(low, "s3cr3t") {
+					t.Errorf("%v: the refusal repeats the value: %v", tc.fields, err)
 				}
+				if !strings.Contains(err.Error(), tc.wantWord) {
+					t.Errorf("%v: want %q in %q", tc.fields, tc.wantWord, err.Error())
+				}
+				if tc.wantStep != "" && !strings.Contains(err.Error(), tc.wantStep) {
+					t.Errorf("%v: want safe step %q in %q", tc.fields, tc.wantStep, err.Error())
+				}
+			}
+		}
+		// Non-flag unknown word first, and -o with file or secret format:
+		// named by word position, never echoed.
+		for _, tc := range []struct {
+			fields   []string
+			wantWord string
+			wantStep string
+		}{
+			{[]string{secret, "get", "pods"}, "word 1", "put the command first, flags after it"},
+			{[]string{"token=" + secret, "get", "pods"}, "word 1", "put the command first, flags after it"},
+			{[]string{"get", "pods", "-o", "go-template-file=" + secret}, "word 4", "use -o json, -o yaml, -o wide or -o name"},
+			{[]string{"get", "pods", "-oJSONPATH-FILE=" + secret}, "word 3", "use -o json, -o yaml, -o wide or -o name"},
+			{[]string{"get", "pods", "-o", secret}, "word 4", "use -o json, -o yaml, -o wide or -o name"},
+			{[]string{"get", "pods", "-o" + secret}, "word 3", "use -o json, -o yaml, -o wide or -o name"},
+			{[]string{"get", "pods", "--output=" + secret}, "word 3", "use -o json, -o yaml, -o wide or -o name"},
+			{[]string{"get", "pods", "-o"}, "word 3", "use -o json, -o yaml, -o wide or -o name"},
+			{[]string{"get", "secret", "db", "-o", "jsonpath={.data." + secret + "}"}, "word 5", "use -o name or -o wide"},
+		} {
+			err := kubectlCheck(tc.fields, false, w)
+			if err == nil {
+				t.Fatalf("%v: want a refusal", tc.fields)
+			}
+			if strings.Contains(strings.ToLower(err.Error()), "s3cr3t") {
+				t.Errorf("%v: the refusal repeats the value: %v", tc.fields, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantWord) || !strings.Contains(err.Error(), tc.wantStep) {
+				t.Errorf("%v: want %q and %q in %q", tc.fields, tc.wantWord, tc.wantStep, err.Error())
 			}
 		}
 		// A flag of the closed list is still named, its value is not.
 		err := kubectlCheck([]string{"get", "pods", "--kubeconfig=" + secret}, false, w)
-		if err == nil || !strings.Contains(err.Error(), "--kubeconfig") || strings.Contains(err.Error(), "s3cr3t") {
-			t.Errorf("--kubeconfig: want the flag named without its value: %v", err)
+		if err == nil || !strings.Contains(err.Error(), "--kubeconfig") || !strings.Contains(err.Error(), "word 3") || strings.Contains(err.Error(), "s3cr3t") {
+			t.Errorf("--kubeconfig: want the flag and word 3 named without its value: %v", err)
+		}
+		// kubectl explain -o plaintext and -o plaintext-openapiv2 are allowed,
+		// while get secret -o plaintext remains refused without --allow-secret-export.
+		for _, okFields := range [][]string{
+			{"explain", "pods", "-o", "plaintext"},
+			{"explain", "pods", "--output=plaintext-openapiv2"},
+		} {
+			if err := kubectlCheck(okFields, false, w); err != nil {
+				t.Errorf("%v: valid explain format refused: %v", okFields, err)
+			}
+		}
+		if err := kubectlCheck([]string{"get", "secret", "db", "-o", "plaintext"}, false, w); err == nil {
+			t.Errorf("get secret db -o plaintext allowed without --allow-secret-export")
+		}
+	}
+
+	// End-to-end through the HTTP policy handler: synthetic credentials before
+	// the command never appear anywhere in the JSON tool result.
+	s := newTestServer(t)
+	s.restrictForHTTP(false)
+	for _, rawArgs := range []string{
+		"--token=" + secret + " get pods",
+		"-n " + secret2 + " --kubeconfig=" + secret + " get pods",
+		"--server=https://" + secret + ".example.invalid get pods",
+	} {
+		text, isErr := call(s, "k8s_kubectl", map[string]any{
+			"cluster_id": "00000000-0000-4000-8000-0000000000c1",
+			"args":       rawArgs,
+		})
+		if !isErr {
+			t.Fatalf("%q: expected error over HTTP, got: %s", rawArgs, text)
+		}
+		low := strings.ToLower(text)
+		if strings.Contains(low, "s3cr3t") {
+			t.Errorf("%q: marker leaked in HTTP response: %s", rawArgs, text)
+		}
+		if !strings.Contains(text, "word 1") || !strings.Contains(text, "put the kubectl command first, flags after it") {
+			t.Errorf("%q: missing position or safe next step in HTTP response: %s", rawArgs, text)
+		}
+	}
+}
+
+// #2465: full MCP JSON-RPC answers over both stdio and HTTP when k8s_helm stops
+// at the call budget during repo add:
+//  1. benign values stay in next_args and confirmed stays true;
+//  2. values with a secret are removed from next_args and confirmed is absent;
+//  3. set with a secret pair split across 2 elements removes the secret from
+//     the entire JSON and next_args, keeps safe set items, and drops confirmed.
+func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake helm script uses /bin/sh")
+	}
+	const (
+		clusterID = "00000000-0000-4000-8000-0000000000c1"
+		projectID = "00000000-0000-4000-8000-000000000001"
+		valSecret = "CANARY_MCP_VAL_SEC_401"
+		splitSec  = "CANARY_MCP_SPLIT_SEC_402"
+	)
+
+	bin := t.TempDir()
+	helmPath := filepath.Join(bin, "helm")
+	helmScript := "#!/bin/sh\n[ \"${KUBE_WARMUP:-}\" = 1 ] && exit 0\necho \"repo progress: $*\"\nexec sleep 60\n"
+	if err := os.WriteFile(helmPath, []byte(helmScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	warm := exec.Command(helmPath)
+	warm.Env = append(os.Environ(), "KUBE_WARMUP=1")
+	_ = warm.Run()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	origBin := binaryAvailable
+	binaryAvailable = func(string) bool { return true }
+	t.Cleanup(func() { binaryAvailable = origBin })
+
+	origLookup := lookupIP
+	lookupIP = func(_ context.Context, host string) ([]net.IP, error) {
+		if host == "charts.example.com" {
+			return []net.IP{net.ParseIP("203.0.113.7")}, nil
+		}
+		return []net.IP{net.ParseIP("203.0.113.8")}, nil
+	}
+	t.Cleanup(func() { lookupIP = origLookup })
+
+	oldBase := httpretry.DefaultBase
+	httpretry.DefaultBase = roundTripper(func(r *http.Request) (*http.Response, error) {
+		body := `{"access_token":"fake-kube-token"}`
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":getKubeConfig"):
+			body = `{"config":"apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: https://k8s.invalid\ncontexts:\n- name: c\n  context:\n    cluster: c\n    user: u\ncurrent-context: c\nusers:\n- name: u\n  user:\n    exec:\n      command: cloudlogin\n"}`
+		case strings.HasPrefix(r.URL.Path, "/v3/clusters/"):
+			body = `{"id":"` + clusterID + `","controlPlane":{"zones":["mk-az1"]}}`
+		}
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        http.Header{"Content-Type": []string{"application/json"}},
+			Body:          io.NopCloser(strings.NewReader(body)),
+			ContentLength: int64(len(body)),
+			Request:       r,
+		}, nil
+	})
+	t.Cleanup(func() { httpretry.DefaultBase = oldBase })
+
+	callOver := func(t *testing.T, transport string, args map[string]any) (string, map[string]any) {
+		t.Helper()
+		dir := t.TempDir()
+		s := New(func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config:   config.Config{ProjectID: projectID, KeyID: "k", Secret: "s"},
+				Auth:     breakToken{},
+				StateDir: dir,
+				Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: httpretry.DefaultBase}, ""),
+			}, nil
+		}, "test")
+		s.SetStateDir(dir)
+		s.reg.SetCallBudget(1500 * time.Millisecond)
+
+		rawReq, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": "k8s_helm", "arguments": args},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rpc map[string]any
+		var wire string
+		if transport == "stdio" {
+			rpc = roundTrip(t, s, string(rawReq))
+			b, _ := json.Marshal(rpc)
+			wire = string(b)
+		} else {
+			h := NewHTTPHandler(s, HTTPOptions{})
+			defer h.Close()
+			req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(string(rawReq)))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			wire = w.Body.String()
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &rpc) != nil {
+				t.Fatalf("HTTP %d: %s", w.Code, wire)
+			}
+		}
+		res, _ := rpc["result"].(map[string]any)
+		if res["isError"] == true {
+			t.Fatalf("%s returned tool error: %s", transport, wire)
+		}
+		blocks, _ := res["content"].([]any)
+		if len(blocks) != 1 {
+			t.Fatalf("%s missing content block: %s", transport, wire)
+		}
+		text, _ := blocks[0].(map[string]any)["text"].(string)
+		var ans map[string]any
+		if err := json.Unmarshal([]byte(text), &ans); err != nil {
+			t.Fatalf("%s invalid JSON text: %s", transport, text)
+		}
+		if ans["status"] != "stopped_at_limit" || ans["stage"] != "repo add" {
+			t.Fatalf("%s expected stopped_at_limit at repo add, got: %s", transport, text)
+		}
+		return wire, ans
+	}
+
+	for _, transport := range []string{"stdio", "http"} {
+		t.Run(transport, func(t *testing.T) {
+			// (1) Benign values (including quoted '<<' string key) + URLs with port
+			// and '@' in path/query: kept in next_args and confirmed stays true.
+			quotedMergeValues := "base: &b\n  name: API_TOKEN\ncfg:\n  '<<': *b\n  value: \"4096\"\nreplicaCount: 3\n"
+			ipv6Chart := "https://[2001:4860:4860::8888]:8443/@x.io/y"
+			if transport == "stdio" {
+				ipv6Chart = "https://[::1]:8443/@x.io/y"
+			}
+			for _, safeCase := range []struct {
+				chart   string
+				repoURL string
+			}{
+				{"https://charts.example.com:8443/packages/@team.io/chart.tgz", "https://charts.example.com:8443/repo?maintainer=ops@example.com"},
+				{"oci://reg.example.com:5000/@org.name/chart", "https://charts.example.com"},
+				{ipv6Chart, "https://charts.example.com:8443/repo?maintainer=ops@example.com"},
+			} {
+				_, benignAns := callOver(t, transport, map[string]any{
+					"cluster_id": clusterID,
+					"action":     "install",
+					"release":    "web",
+					"chart":      safeCase.chart,
+					"repo_url":   safeCase.repoURL,
+					"values":     quotedMergeValues,
+					"confirmed":  true,
+				})
+				bNext, _ := benignAns["next_args"].(map[string]any)
+				if bNext["values"] != quotedMergeValues {
+					t.Errorf("%s (%s) benign values dropped from next_args: %v", transport, safeCase.chart, bNext)
+				}
+				if bNext["chart"] != safeCase.chart || bNext["repo_url"] != safeCase.repoURL {
+					t.Errorf("%s (%s) benign port+@ URL dropped from next_args: %v", transport, safeCase.chart, bNext)
+				}
+				if bNext["confirmed"] != true {
+					t.Errorf("%s (%s) benign call lost confirmed=true in next_args: %v", transport, safeCase.chart, bNext)
+				}
+			}
+
+			// (2) Secret values: removed from next_args AND confirmed is absent.
+			valWire, valAns := callOver(t, transport, map[string]any{
+				"cluster_id": clusterID,
+				"action":     "install",
+				"release":    "web",
+				"chart":      "repo/web",
+				"repo_url":   "https://charts.example.com",
+				"values":     "auth:\n  api_token: " + valSecret + "\nreplicaCount: 2\n",
+				"confirmed":  true,
+			})
+			if strings.Contains(valWire, valSecret) {
+				t.Errorf("%s leaked values secret in wire JSON: %s", transport, valWire)
+			}
+			vNext, _ := valAns["next_args"].(map[string]any)
+			if _, hasVals := vNext["values"]; hasVals {
+				t.Errorf("%s kept secret values in next_args: %v", transport, vNext)
+			}
+			if _, hasConf := vNext["confirmed"]; hasConf {
+				t.Errorf("%s kept confirmed in next_args after stripping secret values: %v", transport, vNext)
+			}
+
+			// (3) Split secret pair across 2 set elements: secret absent from
+			// entire JSON and next_args, safe set kept, confirmed absent.
+			setWire, setAns := callOver(t, transport, map[string]any{
+				"cluster_id": clusterID,
+				"action":     "install",
+				"release":    "web",
+				"chart":      "repo/web",
+				"repo_url":   "https://charts.example.com",
+				"set": []any{
+					"env[0].name=API_TOKEN",
+					"env[0].value=" + splitSec,
+					"service.type=ClusterIP",
+				},
+				"confirmed": true,
+			})
+			if strings.Contains(setWire, splitSec) {
+				t.Errorf("%s leaked split set secret in wire JSON: %s", transport, setWire)
+			}
+			sNext, _ := setAns["next_args"].(map[string]any)
+			if _, hasConf := sNext["confirmed"]; hasConf {
+				t.Errorf("%s kept confirmed in next_args after stripping split set secret: %v", transport, sNext)
+			}
+			sItems, _ := sNext["set"].([]any)
+			foundSafe := false
+			for _, it := range sItems {
+				if s, _ := it.(string); s == "service.type=ClusterIP" {
+					foundSafe = true
+				}
+				if s, _ := it.(string); strings.Contains(s, splitSec) {
+					t.Errorf("%s kept split secret in next_args.set: %v", transport, sItems)
+				}
+			}
+			if !foundSafe {
+				t.Errorf("%s lost safe set element service.type=ClusterIP: %v", transport, sNext)
+			}
+			if transport == "stdio" {
+				// (4) Over stdio, chart URL with unencoded '/' in password is masked in
+				// output, stripped from next_args.chart, and drops confirmed.
+				const slashChartPass = "Ab/Cd+Ef_STDIO_B64"
+				cWire, cAns := callOver(t, "stdio", map[string]any{
+					"cluster_id": clusterID,
+					"action":     "install",
+					"release":    "web",
+					"chart":      "https://ops:" + slashChartPass + "@charts.example.com/app",
+					"repo_url":   "https://charts.example.com",
+					"confirmed":  true,
+				})
+				if strings.Contains(cWire, slashChartPass) || strings.Contains(cWire, "Ab/Cd") {
+					t.Errorf("stdio leaked unencoded chart URL password in wire JSON: %s", cWire)
+				}
+				cNext, _ := cAns["next_args"].(map[string]any)
+				if _, hasChart := cNext["chart"]; hasChart {
+					t.Errorf("stdio kept credentialed chart in next_args: %v", cNext)
+				}
+				if _, hasConf := cNext["confirmed"]; hasConf {
+					t.Errorf("stdio kept confirmed in next_args after stripping chart URL: %v", cNext)
+				}
+			}
+		})
+	}
+}
+
+// #2465: over HTTP, publicURL and helmHTTPCheck accept URLs with an explicit
+// port and '@' in the path or query string, while still rejecting URLs with
+// userinfo (including unencoded '/', '?' and '#' in the password) without
+// echoing the credential.
+func TestPublicURL_PortWithAtInPathOrQuery_AndCredentialedURLs(t *testing.T) {
+	origLookup := lookupIP
+	lookupIP = func(_ context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("203.0.113.7")}, nil
+	}
+	t.Cleanup(func() { lookupIP = origLookup })
+
+	for _, safe := range []string{
+		"https://charts.example.com:8443/packages/@team.io/chart.tgz",
+		"oci://reg.example.com:5000/@org.name/chart",
+		"https://[2001:4860:4860::8888]:8443/@x.io/y",
+		"https://charts.example.com:8443/repo?maintainer=ops@example.com",
+	} {
+		if err := publicURL(context.Background(), safe); err != nil {
+			t.Errorf("publicURL(%q) unexpected error: %v", safe, err)
+		}
+		if err := helmHTTPCheck(context.Background(), map[string]any{"chart": safe}); err != nil {
+			t.Errorf("helmHTTPCheck(chart=%q) unexpected error: %v", safe, err)
+		}
+	}
+
+	// Loopback IPv6 with port and '@' in path must NOT be misclassified as
+	// malformed userinfo ("not a valid URL"); it reaches the loopback SSRF guard.
+	if err := publicURL(context.Background(), "https://[::1]:8443/@x.io/y"); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Errorf("publicURL([::1]:8443/@x.io/y) = %v, want loopback refusal", err)
+	}
+
+	for _, cred := range []struct {
+		raw  string
+		pass string
+	}{
+		{"https://ops:Ab/Cd+Ef_B64PASS@charts.example.com/app", "Ab/Cd+Ef_B64PASS"},
+		{"https://ops:p?q#r_QHPASS@charts.example.com/app", "p?q#r_QHPASS"},
+		{"https://ops:?q#r_LEADQ@charts.example.com/app", "?q#r_LEADQ"},
+	} {
+		err := publicURL(context.Background(), cred.raw)
+		if err == nil {
+			t.Fatalf("publicURL(%q) = nil, want error", cred.raw)
+		}
+		if strings.Contains(err.Error(), cred.pass) || strings.Contains(err.Error(), "Ab/Cd") || strings.Contains(err.Error(), "q#r") {
+			t.Errorf("publicURL leaked credential in error: %v", err)
 		}
 	}
 }
