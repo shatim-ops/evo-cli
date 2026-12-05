@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -66,9 +67,16 @@ var knownCLICommands = sync.OnceValue(func() []string {
 		}
 	}
 	sort.Slice(commands, func(i, j int) bool { return len(commands[i]) > len(commands[j]) })
-	escaped := make([]string, len(commands))
-	for i, cmd := range commands {
-		escaped[i] = regexp.QuoteMeta(cmd)
+	var subPaths []string
+	escaped := make([]string, 0, len(commands)+1)
+	for _, cmd := range commands {
+		escaped = append(escaped, regexp.QuoteMeta(cmd))
+		if rest, ok := strings.CutPrefix(cmd, "evo "); ok && rest != "" {
+			subPaths = append(subPaths, regexp.QuoteMeta(rest))
+		}
+	}
+	if len(subPaths) > 0 {
+		escaped = append(escaped, `evo(?:\s+--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=[A-Za-z0-9._:,/=-]+)?)+(?:\s+(?:`+strings.Join(subPaths, "|")+`))`)
 	}
 	return escaped
 })
@@ -344,8 +352,8 @@ var cliArgToken = regexp.MustCompile(`^(?:--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=\S+)?|
 type docCmdSpec struct {
 	runnable bool
 	minPos   int
-	maxPos   int // -1 means unlimited
-	flags    map[string]bool
+	maxPos   int               // -1 means unlimited
+	flags    map[string]string // flag name -> pflag value type ("bool", "int", "string", ...)
 }
 
 var (
@@ -409,14 +417,17 @@ var documentedCommandSpecs = sync.OnceValue(func() map[string]docCmdSpec {
 		if um := useRe.FindStringSubmatch(body); um != nil {
 			minPos, maxPos = arityFromDocUse(name, um[1])
 		}
-		flags := map[string]bool{"h": false, "help": false}
+		flags := map[string]string{"h": "bool", "help": "bool"}
 		for _, om := range docOptionsBlock.FindAllStringSubmatch(body, -1) {
 			for _, line := range strings.Split(om[1], "\n") {
 				if fm := docOptionLine.FindStringSubmatch(line); fm != nil {
-					needsVal := fm[3] != ""
-					flags[fm[2]] = needsVal
+					valType := fm[3]
+					if valType == "" {
+						valType = "bool"
+					}
+					flags[fm[2]] = valType
 					if fm[1] != "" {
-						flags[strings.TrimPrefix(fm[1], "-")] = needsVal
+						flags[strings.TrimPrefix(fm[1], "-")] = valType
 					}
 				}
 			}
@@ -468,6 +479,28 @@ func tokenizeSimpleShell(s string) ([]string, bool) {
 	return out, true
 }
 
+func validDocFlagValue(flagType, val string) bool {
+	if val == "" || !cliArgToken.MatchString(val) {
+		return false
+	}
+	switch flagType {
+	case "bool", "boolSlice":
+		_, err := strconv.ParseBool(val)
+		return err == nil
+	case "int", "int32", "int64", "count":
+		_, err := strconv.ParseInt(val, 0, 64)
+		return err == nil
+	case "uint", "uint32", "uint64":
+		_, err := strconv.ParseUint(val, 0, 64)
+		return err == nil
+	case "float32", "float64":
+		_, err := strconv.ParseFloat(val, 64)
+		return err == nil
+	default:
+		return true
+	}
+}
+
 func isValidDocEvoCommand(s string) bool {
 	if strings.ContainsAny(s, ";|&\r\n") {
 		return false
@@ -485,7 +518,6 @@ func isValidDocEvoCommand(s string) bool {
 	var pos []string
 	restMode := false
 	sawHelp := false
-	seenFlag := false
 	argv := toks[1:]
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
@@ -499,32 +531,39 @@ func isValidDocEvoCommand(s string) bool {
 			break
 		}
 		if !restMode && strings.HasPrefix(a, "-") && a != "-" && !strings.HasPrefix(a, "---") {
-			seenFlag = true
 			trimmedFlag := strings.TrimLeft(a, "-")
 			name, val, hasVal := strings.Cut(trimmedFlag, "=")
+			if !strings.HasPrefix(a, "--") && len(name) != 1 {
+				return false
+			}
 			if name == "help" || name == "h" {
+				if hasVal {
+					if _, err := strconv.ParseBool(val); err != nil {
+						return false
+					}
+				}
 				sawHelp = true
 				continue
 			}
-			needsVal, exists := spec.flags[name]
+			flagType, exists := spec.flags[name]
 			if !exists {
 				return false
 			}
 			if hasVal {
-				if val == "" || !cliArgToken.MatchString(val) {
+				if !validDocFlagValue(flagType, val) {
 					return false
 				}
 				continue
 			}
-			if needsVal {
-				if i+1 >= len(argv) || !cliArgToken.MatchString(argv[i+1]) {
+			if flagType != "bool" {
+				if i+1 >= len(argv) || !validDocFlagValue(flagType, argv[i+1]) {
 					return false
 				}
 				i++
 			}
 			continue
 		}
-		if !restMode && len(pos) == 0 && !seenFlag {
+		if !restMode && len(pos) == 0 {
 			candidate := cmdPath + " " + a
 			if subSpec, exists := specs[candidate]; exists {
 				cmdPath = candidate
@@ -638,6 +677,10 @@ func TestQA11_CloudSegment(t *testing.T) {
 		{"command-with-arg-hint", "evo vm get my-vm", ""},
 		{"command-with-check-vm-name-hint", "evo vm get check", ""},
 		{"command-with-flag-and-arg-hint", "evo vm get web --json", ""},
+		{"command-with-bool-flag-true-hint", "evo vm get web --json=true", ""},
+		{"command-with-bool-flag-false-hint", "evo vm get web --json=false", ""},
+		{"command-with-global-flag-before-subcommand-hint", "evo --json vm get web", ""},
+		{"command-with-invalid-bool-flag-value-rejected", "evo vm get web --json=expired", "missing Russian context"},
 		{"command-with-unknown-flag-rejected", "evo vm get web --format json", "missing Russian context"},
 		{"command-from-docs-ar-hint", "evo ar get my-registry", ""},
 		{"quoted-command-only-hint", "`evo vm list`.", ""},
@@ -1184,7 +1227,10 @@ func answerLanguageIssue(lang, reason, field, text string, args map[string]any) 
 		return ""
 	}
 	if field == "hint" || field == "cleanup_hint" || field == "next" || field == "note" || field == "warning" {
-		if strings.TrimSpace(text) != "" && !hasCyrillic(text) && !isVerbatimCommandOrURL(text) {
+		if strings.TrimSpace(text) != "" && !hasCyrillic(text) {
+			if isVerbatimCommandOrURL(text) {
+				return ""
+			}
 			if phrase := englishPhraseInCLIText(text); phrase != "" {
 				return phrase
 			}

@@ -14,12 +14,14 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"unicode"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -74,6 +76,7 @@ var cliKnownCommands = sync.OnceValue(func() []string {
 	for _, cmd := range []string{"helm install", "kubectl get pods -A", "get pods -A", "docker compose up", "compose up", "docker login", "evo s3 keys create"} {
 		add(cmd)
 	}
+	var subPaths []string
 	var walk func(prefix string, c *cobra.Command)
 	walk = func(prefix string, c *cobra.Command) {
 		for _, sub := range c.Commands() {
@@ -81,15 +84,24 @@ var cliKnownCommands = sync.OnceValue(func() []string {
 			for _, name := range names {
 				path := prefix + " " + name
 				add(path)
+				subPaths = append(subPaths, strings.TrimPrefix(path, "evo "))
 				walk(path, sub)
 			}
 		}
 	}
 	walk("evo", cliRoot())
 	sort.Slice(commands, func(i, j int) bool { return len(commands[i]) > len(commands[j]) })
-	escaped := make([]string, len(commands))
-	for i, cmd := range commands {
-		escaped[i] = regexp.QuoteMeta(cmd)
+	sort.Slice(subPaths, func(i, j int) bool { return len(subPaths[i]) > len(subPaths[j]) })
+	escaped := make([]string, 0, len(commands)+1)
+	for _, cmd := range commands {
+		escaped = append(escaped, regexp.QuoteMeta(cmd))
+	}
+	escapedSubs := make([]string, len(subPaths))
+	for i, sp := range subPaths {
+		escapedSubs[i] = regexp.QuoteMeta(sp)
+	}
+	if len(escapedSubs) > 0 {
+		escaped = append(escaped, `evo(?:\s+--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=[A-Za-z0-9._:,/=-]+)?)+(?:\s+(?:`+strings.Join(escapedSubs, "|")+`))`)
 	}
 	return escaped
 })
@@ -113,6 +125,28 @@ func cliPlainWord(w string) bool {
 	return true
 }
 
+func validCLIFlagValue(fl *pflag.Flag, val string) bool {
+	if val == "" || !cliArgToken.MatchString(val) {
+		return false
+	}
+	switch fl.Value.Type() {
+	case "bool", "boolSlice":
+		_, err := strconv.ParseBool(val)
+		return err == nil
+	case "int", "int32", "int64", "count":
+		_, err := strconv.ParseInt(val, 0, 64)
+		return err == nil
+	case "uint", "uint32", "uint64":
+		_, err := strconv.ParseUint(val, 0, 64)
+		return err == nil
+	case "float32", "float64":
+		_, err := strconv.ParseFloat(val, 64)
+		return err == nil
+	default:
+		return true
+	}
+}
+
 func isValidCLIEvoCommand(s string) bool {
 	if strings.ContainsAny(s, ";|&\r\n") {
 		return false
@@ -126,7 +160,6 @@ func isValidCLIEvoCommand(s string) bool {
 	var pos []string
 	restMode := false
 	sawHelp := false
-	seenFlag := false
 	argv := toks[1:]
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
@@ -140,9 +173,17 @@ func isValidCLIEvoCommand(s string) bool {
 			break
 		}
 		if !restMode && isFlagToken(a) {
-			seenFlag = true
 			name, hasVal, _ := splitFlag(a)
+			if !strings.HasPrefix(a, "--") && len(name) != 1 {
+				return false
+			}
 			if name == "help" || name == "h" {
+				if hasVal {
+					_, val, _ := strings.Cut(a, "=")
+					if _, err := strconv.ParseBool(val); err != nil {
+						return false
+					}
+				}
 				sawHelp = true
 				continue
 			}
@@ -152,20 +193,20 @@ func isValidCLIEvoCommand(s string) bool {
 			}
 			if hasVal {
 				_, val, _ := strings.Cut(a, "=")
-				if val == "" || !cliArgToken.MatchString(val) {
+				if !validCLIFlagValue(fl, val) {
 					return false
 				}
 				continue
 			}
 			if flagNeedsValue(fl) {
-				if i+1 >= len(argv) || !cliArgToken.MatchString(argv[i+1]) {
+				if i+1 >= len(argv) || !validCLIFlagValue(fl, argv[i+1]) {
 					return false
 				}
 				i++
 			}
 			continue
 		}
-		if !restMode && len(pos) == 0 && !seenFlag {
+		if !restMode && len(pos) == 0 {
 			if sub := findSub(cmd, a); sub != nil {
 				cmd = sub
 				continue
@@ -615,6 +656,10 @@ func TestQA11_CLISegmentLanguageCheck(t *testing.T) {
 		{"command-with-arg-hint", clerrors.CodeNotFound, "hint", "evo vm get my-vm", nil, ""},
 		{"command-with-check-vm-name-hint", clerrors.CodeNotFound, "hint", "evo vm get check", nil, ""},
 		{"command-with-flag-and-arg-hint", clerrors.CodeNotFound, "hint", "evo vm get web --json", nil, ""},
+		{"command-with-bool-flag-true-hint", clerrors.CodeNotFound, "hint", "evo vm get web --json=true", nil, ""},
+		{"command-with-bool-flag-false-hint", clerrors.CodeNotFound, "hint", "evo vm get web --json=false", nil, ""},
+		{"command-with-global-flag-before-subcommand-hint", clerrors.CodeNotFound, "hint", "evo --json vm get web", nil, ""},
+		{"command-with-invalid-bool-flag-value-rejected", clerrors.CodeNotFound, "hint", "evo vm get web --json=expired", nil, "missing Russian context"},
 		{"command-with-unknown-flag-rejected", clerrors.CodeNotFound, "hint", "evo vm get web --format json", nil, "missing Russian context"},
 		{"command-from-root-ar-hint", clerrors.CodeNotFound, "hint", "evo ar get my-registry", nil, ""},
 		{"empty-hint-rejected", clerrors.CodeUsage, "hint", "", nil, "missing Russian context"},
