@@ -2687,7 +2687,13 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		// below (kill, OOM) must not leave the VM and its boot FIP billed with no
 		// record (QA r3 R5). The later saves update it.
 		vm = created
+		recordErr := recordAcceptedVM(ctx, vm.ID)
 		_ = saveState(vm.ID, "creating", "")
+		if recordErr != nil {
+			msg := i18n.Tf("VM %s was created, but its ID could not be saved for recovery. Check the VM by ID before retrying.",
+				"ВМ %s создана, но сохранить её ID для восстановления не удалось. Проверьте ВМ по ID перед повторным вызовом.", quoteCloud(vm.ID))
+			return errAnswer(stderrors.New(msg), access.fields(map[string]any{"vm_id": vm.ID})), true
+		}
 		pp.StepDone(i18n.Tf("Request accepted: VM %s, id %s", "Запрос принят: ВМ %s, id %s", vmName, vm.ID))
 	}
 

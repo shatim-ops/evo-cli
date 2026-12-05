@@ -5,27 +5,38 @@
 package cli
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 func TestDoctorRecoversVMCreation(t *testing.T) {
+	if os.Getenv(creatingChildEnv) == "1" {
+		runVMCreateWaitingChild(t)
+		return
+	}
 	const name = "test\nvm"
 	const first = "other\nid"
 	const second = "my-id"
 	for _, tc := range []struct {
 		test, lang, target, recorded string
-		json                         bool
+		json, killDuringWait         bool
 		list                         []string
 		wantID, message              string
 	}{
@@ -35,6 +46,8 @@ func TestDoctorRecoversVMCreation(t *testing.T) {
 		{test: "unique name with image target", lang: "en", target: "image_id=boot", list: []string{first}, wantID: first},
 		{test: "continued by VM ID", lang: "en", target: "vm_id=" + second, list: []string{first, second}, wantID: second},
 		{test: "interrupted after VM ID", lang: "en", recorded: second, list: []string{first, second}, wantID: second},
+		{test: "killed during create", lang: "ru", json: true, killDuringWait: true, recorded: killedVMID,
+			list: []string{"dddddddd-4444-4444-8444-444444444444"}, message: strconv.Quote(killedVMID)},
 		{test: "missing recorded VM", lang: "en", recorded: second, list: []string{first}, message: second},
 	} {
 		t.Run(tc.test, func(t *testing.T) {
@@ -45,6 +58,10 @@ func TestDoctorRecoversVMCreation(t *testing.T) {
 			defer i18n.SetLang(i18n.Lang())
 			i18n.SetLang(tc.lang)
 
+			cloudName := name
+			if tc.killDuringWait {
+				cloudName = "qa-known"
+			}
 			reads := 0
 			base := httpretry.DefaultBase
 			httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -61,7 +78,7 @@ func TestDoctorRecoversVMCreation(t *testing.T) {
 				if reads >= len(tc.list) || reads > 0 && offset != strconv.Itoa(reads) {
 					return nil, fmt.Errorf("unexpected VM list offset %q on read %d", offset, reads+1)
 				}
-				items := []map[string]string{{"id": tc.list[reads], "name": name}}
+				items := []map[string]string{{"id": tc.list[reads], "name": cloudName}}
 				body, err := json.Marshal(map[string]any{"items": items, "total": len(tc.list)})
 				if err != nil {
 					return nil, err
@@ -72,11 +89,17 @@ func TestDoctorRecoversVMCreation(t *testing.T) {
 			t.Cleanup(func() { httpretry.DefaultBase = base })
 
 			dir := intent.Dir(".")
-			in, err := intent.Open(dir, intent.Intent{Tool: "provision", Name: name, Target: tc.target, ProjectID: pvProject})
-			if err != nil {
-				t.Fatal(err)
+			var in intent.Intent
+			if tc.killDuringWait {
+				in = killVMCreateWhilePolling(t, dir)
+			} else {
+				var err error
+				in, err = intent.Open(dir, intent.Intent{Tool: "provision", Name: name, Target: tc.target, ProjectID: pvProject})
+				if err != nil {
+					t.Fatal(err)
+				}
+				intent.End(in, history.Outcome{Kind: "VM", ResourceID: tc.recorded})
 			}
-			intent.End(in, history.Outcome{Kind: "VM", ResourceID: tc.recorded})
 			args := []string{"doctor"}
 			if tc.json {
 				args = append(args, "--json")
@@ -150,4 +173,91 @@ func TestDoctorRecoversVMCreation(t *testing.T) {
 			}
 		})
 	}
+}
+
+const killedVMID = "cccccccc-3333-4333-8333-333333333333"
+const creatingChildEnv = "EVO_TEST_VM_CREATE_WAIT_CHILD"
+
+func runVMCreateWaitingChild(t *testing.T) {
+	t.Helper()
+	const creating = `{"id":"` + killedVMID + `","name":"qa-known","state":"creating"}`
+	created, polled := false, false
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case !created && r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
+			var specs []provision.CreateVMRequest
+			if err := json.NewDecoder(r.Body).Decode(&specs); err != nil || len(specs) != 1 || specs[0].Name != "qa-known" {
+				return nil, fmt.Errorf("unexpected VM create request")
+			}
+			created = true
+			return contractRT{status: http.StatusCreated, body: "[" + creating + "]"}.RoundTrip(r)
+		case created && r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+killedVMID:
+			if polled {
+				fmt.Fprintln(os.Stdout, "polling")
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			polled = true
+			return contractRT{status: http.StatusOK, body: creating}.RoundTrip(r)
+		default:
+			return nil, fmt.Errorf("unexpected mock request: %s %s", r.Method, r.URL.Path)
+		}
+	})
+	adapter := provision.NewCloudRuAdapter(&http.Client{Transport: transport}, "")
+	withCloud(t, parityCloud{previewCloud{CloudAPI: adapter}})
+	cloud := toolEngine
+	toolEngine = func(args map[string]any) (*engine.Engine, error) {
+		e, err := cloud(args)
+		if err == nil {
+			e.Timings.VMPollInterval = time.Millisecond
+		}
+		return e, err
+	}
+	code := run([]string{"vm", "create", "qa-known", "--meta", "public_key=" + vmCreateOwnerKey, "--no-public-ip", "--yes", "--json"})
+	t.Fatalf("create returned before the parent killed it, exit %d", code)
+}
+
+func killVMCreateWhilePolling(t *testing.T, dir string) intent.Intent {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDoctorRecoversVMCreation$")
+	cmd.Env = append(os.Environ(), creatingChildEnv+"=1")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "polling" {
+		cancel()
+		_ = cmd.Wait()
+		t.Fatalf("create did not reach its second VM status poll: %q, %v\n%s", line, err, stderr.String())
+	}
+	// Read both stores before the kill: a graceful return could journal the ID later.
+	left := intent.Pending(dir)
+	j, err := history.ReadAll(history.DirOf(dir), nil)
+	if killErr := cmd.Process.Kill(); killErr != nil {
+		cancel()
+		_ = cmd.Wait()
+		t.Fatal(killErr)
+	}
+	if waitErr := cmd.Wait(); waitErr == nil {
+		t.Fatal("VM create exited successfully during its status poll")
+	}
+	if err != nil || len(left) != 1 || left[0].Tool != "provision" || left[0].Surface != "cli" || left[0].Name != "qa-known" {
+		t.Fatalf("expected one open VM create while polling, got %+v, journal error %v", left, err)
+	}
+	in := left[0]
+	journaled := slices.ContainsFunc(j.Lines, func(line history.Line) bool {
+		return line.IntentID == in.ID && line.ResourceID == killedVMID && line.Outcome == history.Unknown
+	})
+	if in.Target != "vm_id="+killedVMID && !journaled {
+		t.Errorf("VM ID %q was missing from the intent and journal during polling", killedVMID)
+	}
+	return in
 }

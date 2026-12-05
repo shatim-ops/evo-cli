@@ -119,6 +119,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		// way: its settling is told by them too («Риск», conclusion 233, У1).
 		if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own.hasOpen && own.open.ID == rec.ID {
 			rec.Parties = own.open.Parties
+			rec.Target = own.open.Target
 		}
 		if rec.Parties == nil {
 			rec.Parties = r.partiesOf(ctx, name, args)
@@ -179,6 +180,34 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		intent.Close(rec, out)
 		intent.Settle(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
 	}, nil
+}
+
+func listsCreatedVM(tool string) bool {
+	c, ok := createdOf(tool)
+	return ok && c.id == continuedVMArg && c.list != ""
+}
+
+// Record the accepted create against the original call before reporting progress.
+// Keep its input target (such as the image ID) intact for repeat matching.
+func recordAcceptedVM(ctx context.Context, vmID string) error {
+	own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
+	if own == nil || !own.hasOpen || !listsCreatedVM(own.open.Tool) {
+		return nil // a stack step has its own recovery record
+	}
+	in := own.open
+	line := history.Line{
+		Time: clock.Now().UTC().Format(time.RFC3339), IntentID: in.ID, Tool: in.Tool,
+		Surface: in.Surface, ProjectID: in.ProjectID, Zone: in.Zone, Key: in.Key,
+		Name: in.Name, Target: in.Target, StateDir: filepath.Dir(filepath.Dir(in.Dir)),
+		Kind: resourceKind(in.Tool), Outcome: history.Unknown, ResourceID: vmID,
+	}
+	// Journal fields have a size limit. Only use this store for standard VM IDs.
+	if projectscope.IsUUID(vmID) && history.Append(history.DirOf(in.Dir), line) == nil {
+		return nil
+	}
+	// Preserve the full ID in the sent intent if the journal cannot store it.
+	own.open.Target = continuedVMArg + "=" + vmID
+	return intent.MarkSent(own.open)
 }
 
 // intentWriteError retains the local cause for callers while presenting an

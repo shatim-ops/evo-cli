@@ -564,14 +564,13 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 	return checks
 }
 
-// A provision interrupted after the VM was created can have its VM ID only
-// in the journal line written by intent.End. Read each journal once and join
-// on the original call in its directory and project, never on a VM name.
+// The journal can hold the VM ID from the create response or a later
+// interruption. Read each journal once and join on the original call in
+// its directory and project, never on a VM name.
 func (s *Registry) doctorVMIDs(pending []intent.Intent) map[pendingRecordID]string {
 	byDir := make(map[string]map[string]intent.Intent)
 	for _, in := range pending {
-		c, ok := createdOf(in.Tool)
-		if !ok || c.id != continuedVMArg || c.list == "" {
+		if !listsCreatedVM(in.Tool) {
 			continue
 		}
 		if id, ok := strings.CutPrefix(in.Target, continuedVMArg+"="); ok && id != "" {

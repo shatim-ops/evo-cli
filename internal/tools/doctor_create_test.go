@@ -6,13 +6,18 @@ package tools
 
 import (
 	"context"
+	"net/http"
 	"os"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -185,5 +190,117 @@ func TestDoctorUsesOnlyTheOriginalVMCallInTheJournal(t *testing.T) {
 	appendLine(line)
 	if id, ok := r.doctorVMIDs(pending)[key]; !ok || id != "" {
 		t.Fatalf("conflicting IDs should keep the call open: ID %q, present %v", id, ok)
+	}
+}
+
+type doctorProvisionCloud struct {
+	progressCloud
+	api *provision.CloudRuAdapter
+}
+
+func TestAcceptedVMKeepsItsIDWhenTheJournalIsUnavailable(t *testing.T) {
+	r, root := historyRegistry(t, false)
+	dir := intent.Dir(root)
+	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), callRecordsKey{}, &callRecords{}))
+	defer cancel()
+	end, err := r.beginIntent(ctx, "provision", map[string]any{"name": "shared", "image_id": "boot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(history.DirOf(dir), []byte("unavailable"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const id = "cccccccc-3333-4333-8333-333333333333"
+	if err := recordAcceptedVM(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	checkTarget := func() {
+		t.Helper()
+		if pending := intent.Pending(dir); len(pending) != 1 || pending[0].Target != "vm_id="+id {
+			t.Fatalf("expected the accepted VM ID on disk, got %+v", pending)
+		}
+	}
+	checkTarget()
+	cancel()
+	end(`{"status":"error","reason":"INTERRUPTED"}`)
+	checkTarget()
+}
+
+func (c *doctorProvisionCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	return c.api.CreateVM(ctx, req)
+}
+
+func TestDoctorKeepsTheVMIDReceivedBeforeProvisionWasInterrupted(t *testing.T) {
+	const created = "cccccccc-3333-4333-8333-333333333333"
+	const foreign = "dddddddd-4444-4444-8444-444444444444"
+	api := &contractRT{kind: "200", writeBody: `[{"name":"qa-known","id":"` + created + `","state":"creating"}]`}
+	cloud := &doctorProvisionCloud{
+		progressCloud: progressCloud{id: created, states: []string{"creating"}},
+		api:           provision.NewCloudRuAdapter(&http.Client{Transport: api}, "https://compute.example"),
+	}
+	cfg := provisionCfg
+	cfg.ProjectID = ownProject
+	r, root := fastRegistry(t, cloud, cfg)
+	r.SetProjectPolicy(projectscope.New([]string{cfg.ProjectID}))
+	r.SetCallBudget(MCPCallBudget)
+	dir := intent.Dir(root)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var intentID string
+	cloud.onPoll = func(n int) {
+		switch n {
+		case 1:
+			// A process killed here never reaches the handler's final journal write.
+			pending := intent.Pending(dir)
+			if len(pending) != 1 || pending[0].Name != "qa-known" || pending[0].Surface != "mcp" {
+				t.Fatalf("expected a pending MCP create during the first poll, got %+v", pending)
+			}
+			in := pending[0]
+			intentID = in.ID
+			j, err := history.ReadAll(history.DirOf(dir), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if in.Target != "vm_id="+created && !slices.ContainsFunc(j.Lines, func(l history.Line) bool {
+				return l.IntentID == in.ID && l.ResourceID == created
+			}) {
+				t.Errorf("VM ID %s missing from intent %s and its journal at first poll", created, in.ID)
+			}
+		case 2:
+			cancel()
+		}
+	}
+	create, ok := r.Lookup("provision")
+	if !ok {
+		t.Fatal("missing provision tool")
+	}
+	text, failed := create.Handler(ctx, map[string]any{
+		"name": "qa-known", "no_public_ip": true, "confirmed": true,
+		"image_metadata": map[string]any{"public_key": provisionOwnerKey},
+	})
+	if !failed || answerReason(text) != "INTERRUPTED" || intentID == "" {
+		t.Fatalf("expected provision to be interrupted while polling, got %s", text)
+	}
+	if reqs := api.take(); !slices.Equal(reqs, []string{"POST compute.example/api/v1.1/vms"}) {
+		t.Fatalf("unexpected create requests: %v", reqs)
+	}
+
+	check := doctorCheckWithList(t, r, "vm_list", `{"vms":[{"name":"qa-known","id":"`+foreign+`"}]}`)
+	if check.Status != CheckWarn || !strings.Contains(check.Detail, "no VM in the list has the recorded ID "+quoteCloud(created)) ||
+		strings.Contains(check.Detail, foreign) || !slices.Contains(check.Untrusted, "detail") {
+		t.Errorf("expected a warning naming the recorded ID, got %+v", check)
+	}
+	if pending := intent.Pending(dir); len(pending) != 1 || pending[0].ID != intentID {
+		t.Errorf("expected intent %s to stay open, got %+v", intentID, pending)
+	}
+	j, err := history.ReadAll(history.DirOf(dir), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range j.Lines {
+		if line.IntentID == intentID && line.Outcome == history.Found {
+			t.Errorf("doctor closed the interrupted create: %+v", line)
+		}
 	}
 }
