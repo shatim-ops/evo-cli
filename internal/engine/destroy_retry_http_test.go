@@ -85,6 +85,7 @@ func TestDestroy_VMDeleteWaitHTTPStatuses(t *testing.T) {
 		status      int
 		wantDeletes int32
 	}{
+		{0, 3}, // Connection closed before any HTTP response.
 		{400, 2}, {401, 2}, {403, 2}, {404, 2}, {409, 3}, {422, 3}, {429, 2}, {499, 2},
 		{500, 3}, {501, 3}, {502, 3}, {503, 3}, {504, 3}, {599, 3}, {600, 2},
 	} {
@@ -114,6 +115,9 @@ func TestDestroy_VMDeleteWaitHTTPStatuses(t *testing.T) {
 						// Only a transitional refusal starts the wait.
 						w.WriteHeader(initialStatus)
 					case 2:
+						if tc.status == 0 {
+							panic(http.ErrAbortHandler)
+						}
 						w.WriteHeader(tc.status)
 					default:
 						w.WriteHeader(http.StatusNoContent)

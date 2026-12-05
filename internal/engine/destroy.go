@@ -951,7 +951,7 @@ func (e *Engine) waitAndDeleteVM(ctx context.Context, vmID, projectID string) (e
 		case <-time.After(t.DeletablePollInterval):
 		}
 		// The wait loop decides whether this DELETE should be sent again.
-		err = remove(httpretry.Once(ctx), vmID)
+		err = remove(httpretry.NoStatusRetries(ctx), vmID)
 		if err == nil || !(isNotDeletableYet(err) || isTransientServerError(err)) {
 			return err
 		}
