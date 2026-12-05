@@ -1830,6 +1830,29 @@ func alreadyDestroyed(id string) string {
 			"Стек удалён раньше; все его удаления завершены.")})
 }
 
+// A bounded destroy can also answer NOT_FOUND when a local receipt changed.
+// Only absence from the job project's VM list confirms that the VM is gone.
+func (s *Registry) stackVMGone(ctx context.Context, project, id string) bool {
+	if !projectscope.IsUUID(id) {
+		return false
+	}
+	project = projectscope.Canonical(project)
+	eng, err := s.engineForRecord(project)
+	if err != nil || authorize(ctx, eng) != nil {
+		return false
+	}
+	vms, err := eng.Cloud.ListVMsInProject(ctx, project)
+	if err != nil {
+		return false
+	}
+	for _, vm := range vms {
+		if vm == nil || !projectscope.IsUUID(vm.ID) || strings.EqualFold(vm.ID, id) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*Plan, error) {
 	id := stringArg(args, "job_id")
 	if id == "" {
@@ -1901,6 +1924,11 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 				if reason == "" {
 					gone = strings.Contains(msg, "404") || strings.Contains(msg, "NOT_FOUND") ||
 						strings.Contains(strings.ToLower(msg), "not found") || strings.Contains(msg, "не найден")
+				}
+				if gone && s.projectBound && tool == "destroy" && !s.stackVMGone(ctx, job.ProjectID, stringArg(dargs, "vm_id")) {
+					gone = false
+					msg = i18n.T("VM deletion could not be verified. Ask the operator to check the deployment and repeat stack_destroy.",
+						"Не удалось подтвердить удаление ВМ. Попросите оператора проверить развёртывание и повторите stack_destroy.")
 				}
 				if gone {
 					deleted = append(deleted, label+" (already gone)")

@@ -498,3 +498,134 @@ func TestStackVMProjectLifecycle(t *testing.T) {
 		}
 	}
 }
+
+func TestStackDestroyRequiresVMAbsence(t *testing.T) {
+	const project = "00000000-0000-4000-8000-00000000aabb"
+	const foreign = "00000000-0000-4000-8000-00000000ccdd"
+	const target = "00000000-0000-4000-8000-00000000ffee"
+	const unrelated = "00000000-0000-4000-8000-00000000ddcc"
+	const visible = `[{"id":"` + target + `","name":"private-vm","state":"running"}]`
+	const absent = `[{"id":"` + unrelated + `","name":"another-private-vm"}]`
+	for _, transport := range []string{"stdio", "SSE"} {
+		var unverified, gone string
+		for _, tc := range []struct {
+			name, recordedProject, first, confirmation string
+			httpStatus                                 int
+			wantGone                                   bool
+		}{
+			{"legacy-uppercase", strings.ToUpper(project), visible, visible, 200, false},
+			{"replaced-receipt", project, visible, visible, 200, false},
+			{"list-error", strings.ToUpper(project), visible, `{"message":"private-service-error"}`, 403, false},
+			{"unidentified-row", strings.ToUpper(project), visible, `[{"name":"private-vm"}]`, 200, false},
+			{"absent", project, absent, absent, 200, true},
+			{"other-project", foreign, absent, absent, 200, true},
+		} {
+			t.Run(transport+"/"+tc.name, func(t *testing.T) {
+				setupCLI(t)
+				saveProfile(t, "default", allowedProject)
+				job := stack.Plan(stack.Manifest{Name: "group", VM: &stack.VMSpec{Name: "web"}})
+				job.ProjectID, job.Status = strings.ToUpper(project), "done"
+				job.Outputs["vm"] = target
+				job.Steps[0].Status, job.Steps[0].ResourceID = "done", target
+				if err := job.Save(); err != nil {
+					t.Fatal(err)
+				}
+				dir, err := stateDir()
+				if err != nil {
+					t.Fatal(err)
+				}
+				path := state.DefaultPath(dir)
+				sf := &state.File{Deployments: []state.DeploymentRecord{{ID: target, VMID: target, ProjectID: tc.recordedProject, Status: "running", Source: state.SourceProvision}}}
+				if err := state.Write(path, sf); err != nil {
+					t.Fatal(err)
+				}
+				before, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// Replace the receipt between preview and the locked VM delete.
+				// The response must withhold the replacement's owner and details.
+				replacing := tc.name == "replaced-receipt"
+				wantState := before
+				if replacing {
+					wantState = bytes.ReplaceAll(before, []byte(project), []byte(foreign))
+				}
+				var replaced atomic.Bool
+
+				var reads atomic.Int32
+				policy := projectscope.New([]string{allowedProject, project})
+				factory := mcpEngineFactory(policy, startTargets(policy))
+				s := mcp.New(func(over map[string]any) (*engine.Engine, error) {
+					eng, err := factory(over)
+					if err != nil {
+						return nil, err
+					}
+					rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						if requested := r.URL.Query().Get("project_id"); requested != "" && requested != project {
+							t.Errorf("request used another project: %s", r.URL)
+							return consentJSON(http.StatusBadRequest, "{}"), nil
+						}
+						if eng.Config.ProjectID == project && r.Method == http.MethodGet && replacing {
+							switch r.URL.Path {
+							case "/api/v1/security-groups":
+								if replaced.CompareAndSwap(false, true) {
+									if err := os.WriteFile(path, wantState, 0600); err != nil {
+										t.Errorf("replace receipt: %v", err)
+									}
+								}
+								return consentJSON(http.StatusOK, "[]"), nil
+							case "/api/v1/floating-ips", "/api/v1/interfaces":
+								return consentJSON(http.StatusOK, "[]"), nil
+							case "/api/v1/vms/" + target:
+								return consentJSON(http.StatusOK, `{"id":"`+target+`","name":"private-vm","state":"running"}`), nil
+							}
+						}
+						if eng.Config.ProjectID != project || r.URL.Query().Get("project_id") != project || r.Method != http.MethodGet || r.URL.Path != "/api/v1/vms" {
+							t.Errorf("unexpected request with engine project %s: %s %s", eng.Config.ProjectID, r.Method, r.URL)
+							return consentJSON(http.StatusBadRequest, "{}"), nil
+						}
+						if reads.Add(1) == 1 {
+							return consentJSON(http.StatusOK, tc.first), nil
+						}
+						return consentJSON(tc.httpStatus, tc.confirmation), nil
+					})
+					eng.Auth, eng.Cloud = previewToken{}, provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
+					return eng, nil
+				}, "test")
+				s.SetStateDir(dir)
+				s.SetProjectPolicy(policy)
+				call := projectServerTransport(t, s, transport, false)
+				got := call("stack_destroy", map[string]any{"job_id": job.ID, "confirmed": true})
+				stored, err := stack.LoadJob(job.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out := parseObject(got.text)
+				if vmReads := reads.Load(); vmReads != 2 || got.isErr == tc.wantGone || stored.Destroyed() != tc.wantGone || out["status"] != stored.Status || stored.Outputs["vm"] != target {
+					t.Fatalf("VM lists %d, stored status %q, destroy result %s", vmReads, stored.Status, got.text)
+				}
+				after, err := os.ReadFile(path)
+				if err != nil || !bytes.Equal(wantState, after) || replaced.Load() != replacing {
+					t.Fatalf("deployment record changed: %v", err)
+				}
+				for _, hidden := range []string{target, unrelated, foreign, dir, "private-vm", "private-service-error"} {
+					if strings.Contains(got.text, hidden) {
+						t.Fatalf("exposed %q in result: %s", hidden, got.text)
+					}
+				}
+				if tc.wantGone {
+					if gone != "" && got.text != gone {
+						t.Fatalf("absent and other-project results differed: %s", got.text)
+					}
+					gone = got.text
+				} else {
+					if stored.Status != "destroy_failed" || out["reason"] != "API_ERROR" || unverified != "" && got.text != unverified {
+						t.Fatalf("unexpected unverified deletion result: %s", got.text)
+					}
+					unverified = got.text
+				}
+			})
+		}
+	}
+}
