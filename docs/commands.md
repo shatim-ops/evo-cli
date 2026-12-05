@@ -395,9 +395,25 @@ evo agent [flags]
   vscode       .vscode/mcp.json       <каталог настроек>/Code/User/mcp.json
   gemini       .gemini/settings.json  ~/.gemini/settings.json
   codex        .codex/config.toml     ~/.codex/config.toml
+  opencode     opencode.json(c)       ~/.config/opencode/opencode.json(c)
   claude-desktop                        <каталог настроек>/Claude/claude_desktop_config.json (macOS, Windows)
   gigaagent    печатается: mcp.json агента — на его машине
-Другой клиент: --print json или --print toml печатает запись и ничего не пишет.
+
+Другой клиент: --print json или --print toml печатает готовый документ в stdout
+и ничего не пишет на диск. Без --client флаг --print json выводит общую схему
+mcpServers.<имя> ({"command": "evo", "args": [...]}), а --print toml —
+[mcp_servers.<имя>]. С --client <клиент> флаг --print в родном формате клиента
+(json, а у codex — toml) печатает его собственную схему; в другом формате
+помещает поля записи этого клиента (включая полный путь или тип транспорта) в
+общую секцию mcpServers.<имя> или [mcp_servers.<имя>]:
+  mcpServers.<имя>     "command" + "args"                      (--print json)
+  servers.<имя>        "type": "stdio", "command" + "args"     (--client vscode --print json)
+  mcp.servers.<имя>    "type": "local", "command": [cmd, ...]  (--client opencode --print json)
+  [mcp_servers.<имя>]  command + args в TOML                   (--print toml)
+Если у клиента своя схема, сохраните команду и все аргументы (--profile, mcp,
+--read-only, --toolsets) и перенесите их в обёртку, поле типа транспорта и
+форму команды (строка command + массив args либо единый массив command),
+которые ждёт ваш клиент.
 
 Агент видит группы deploy,vm,vpc,disk,image,auth,
 если --toolsets не задаёт другие (all — все группы).
@@ -424,16 +440,17 @@ evo agent setup --client <client> [flags]
 ```
   evo agent setup --client claude-code --dry-run
   evo agent setup --client cursor --scope user --yes
+  evo agent setup --client opencode --skill
   evo agent setup --client codex --toolsets deploy,vm,vpc,k8s
-  evo agent setup --client claude-code --skill
   evo agent setup --client gigaagent
   evo agent setup --client vscode --http http://127.0.0.1:8080/mcp
+  evo agent setup --print json
 ```
 
 ### Options
 
 ```
-      --client string      MCP-клиент: claude-code, claude-desktop, codex, cursor, gemini, gigaagent, vscode
+      --client string      MCP-клиент: claude-code, claude-desktop, codex, cursor, gemini, gigaagent, opencode, vscode
       --force              Заменить запись evo, которая отличается от этой
   -h, --help               Справка по setup
       --http string        Подключаться к запущенному серверу 'evo mcp --http' по этому адресу, а не запускать evo (например, http://127.0.0.1:8080/mcp)

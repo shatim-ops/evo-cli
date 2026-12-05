@@ -5,6 +5,8 @@
 package agentconf
 
 import (
+	"bytes"
+	"encoding/json"
 	stderrors "errors"
 	"strings"
 	"testing"
@@ -41,9 +43,48 @@ func TestJSON(t *testing.T) {
 		{name: "replaced: evo's keys first, the user's kept, evo's not in the entry gone", state: Replaced,
 			old:  "{\n  \"mcpServers\": {\n    \"evo\": {\n      \"type\": \"http\",\n      \"env\": {\"A\": \"1\"},\n      \"url\": \"http://x/mcp\",\n      \"timeout\": 60\n    }\n  }\n}\n",
 			want: "{\n  \"mcpServers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      \"env\": {\n        \"A\": \"1\"\n      },\n      \"timeout\": 60\n    }\n  }\n}\n"},
-		{name: "replaced in JSONC: the user's keys kept", comments: true, state: Replaced,
+		{name: "replaced in JSONC: the user's keys and comments kept", comments: true, state: Replaced,
 			old:  "{\"servers\": {\"evo\": {\"command\": \"old\", /* mine */ \"disabled\": false,},},}",
-			want: "{\"servers\": {\"evo\": {\"command\":\"evo\",\"args\":[\"mcp\",\"--toolsets\",\"vm\"],\"disabled\":false},},}"},
+			want: "{\"servers\": {\"evo\": {\"command\":\"evo\",\"args\":[\"mcp\",\"--toolsets\",\"vm\"], /* mine */ \"disabled\":false},},}"},
+		{name: "replaced in pretty JSONC: line and block comments before user keys kept", comments: true, state: Replaced,
+			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"old\",\n      // keep disabled\n      /* mine */ \"disabled\": false\n    }\n  }\n}\n",
+			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      // keep disabled\n      /* mine */ \"disabled\": false\n    }\n  }\n}\n"},
+		{name: "replaced in pretty JSONC: multi-line block comment right after comma kept valid", comments: true, state: Replaced,
+			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"old\", /* first line\n      second line */\n      \"disabled\": false\n    }\n  }\n}\n",
+			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      /* first line\n      second line */\n      \"disabled\": false\n    }\n  }\n}\n"},
+		{name: "replaced in pretty JSONC: consecutive line comments right after comma kept valid", comments: true, state: Replaced,
+			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"old\", // first note\n      // second note\n      \"disabled\": false\n    }\n  }\n}\n",
+			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      // first note\n      // second note\n      \"disabled\": false\n    }\n  }\n}\n"},
+		{name: "replaced in pretty JSONC: comments inside kept user object value kept", comments: true, state: Replaced,
+			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"old\",\n      /* mine */ \"environment\": {\n        // inner line comment\n        \"FOO\": \"bar\" /* inner block comment */\n      }\n    }\n  }\n}\n",
+			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      /* mine */ \"environment\": {\n        // inner line comment\n        \"FOO\": \"bar\" /* inner block comment */\n      }\n    }\n  }\n}\n"},
+		{name: "replaced in pretty JSONC: inline comments before and after scalar value kept", comments: true, state: Replaced,
+			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"old\",\n      \"disabled\": /* до */ false /* после */,\n      \"timeout\": /* t1 */ 60 // t2\n    }\n  }\n}\n",
+			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      \"disabled\": /* до */ false /* после */,\n      \"timeout\": /* t1 */ 60 // t2\n    }\n  }\n}\n"},
+		{name: "replaced in pretty JSONC: trailing line comment before next user key embeds comma", comments: true, state: Replaced,
+			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"old\",\n      \"disabled\": /* до */ false // после\n      , \"timeout\": 60 /* конец */\n    }\n  }\n}\n",
+			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      \"disabled\": /* до */ false, // после\n      \"timeout\": 60 /* конец */\n    }\n  }\n}\n"},
+		{name: "replaced in pretty JSONC: comment between key and colon kept", comments: true, state: Replaced,
+			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"old\",\n      \"disabled\" /* keep-disabled */ : false\n    }\n  }\n}\n",
+			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      \"disabled\" /* keep-disabled */ : false\n    }\n  }\n}\n"},
+		{name: "replaced in pretty JSONC: trailing line comment after comma on last user key kept", comments: true, state: Replaced,
+			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"old\",\n      \"disabled\": false, // keep-disabled\n    }\n  }\n}\n",
+			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      \"disabled\": false, // keep-disabled\n    }\n  }\n}\n"},
+		{name: "replaced in pretty JSONC: multiple consecutive trailing comment lines before closing brace kept", comments: true, state: Replaced,
+			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"old\",\n      \"disabled\": false, // keep-disabled-1\n      // keep-disabled-2\n      // keep-disabled-3\n    }\n  }\n}\n",
+			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      \"disabled\": false, // keep-disabled-1\n      // keep-disabled-2\n      // keep-disabled-3\n    }\n  }\n}\n"},
+		{name: "replaced in pretty JSONC: consecutive trailing comment lines without comma on last user key kept", comments: true, state: Replaced,
+			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"old\",\n      \"disabled\": false // keep-disabled-1\n      // keep-disabled-2\n    }\n  }\n}\n",
+			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      \"disabled\": false // keep-disabled-1\n      // keep-disabled-2\n    }\n  }\n}\n"},
+		{name: "replaced in pretty JSONC: key-colon and post-comma comments across multiple user keys kept", comments: true, state: Replaced,
+			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"disabled\" /* keep-disabled */ : false, // keep-disabled-line\n      \"command\": \"old\",\n      \"timeout\": 60, /* keep-timeout */\n    }\n  }\n}\n",
+			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      \"disabled\" /* keep-disabled */ : false, // keep-disabled-line\n      \"timeout\": 60, /* keep-timeout */\n    }\n  }\n}\n"},
+		{name: "replaced in compact JSONC: inline comments before and after value kept", comments: true, state: Replaced,
+			old:  "{\"servers\": {\"evo\": {\"command\": \"old\", \"disabled\": /* до */ false /* после */,},},}",
+			want: "{\"servers\": {\"evo\": {\"command\":\"evo\",\"args\":[\"mcp\",\"--toolsets\",\"vm\"],\"disabled\": /* до */ false /* после */},},}"},
+		{name: "replaced in compact JSONC: comment between key and colon and after comma kept", comments: true, state: Replaced,
+			old:  "{\"servers\": {\"evo\": {\"command\": \"old\", \"disabled\" /* keep-disabled */ : false, /* keep-after-comma */},},}",
+			want: "{\"servers\": {\"evo\": {\"command\":\"evo\",\"args\":[\"mcp\",\"--toolsets\",\"vm\"],\"disabled\" /* keep-disabled */ : false, /* keep-after-comma */},},}"},
 		{name: "JSONC with CRLF: a line comment keeps its line ending", comments: true, state: Added,
 			old:  "{\r\n  \"servers\": {\r\n    \"x\": {\"command\": \"x\"} // mine\r\n  }\r\n}\r\n",
 			want: "{\r\n  \"servers\": {\r\n    \"x\": {\"command\": \"x\"},\r\n    \"evo\": {\r\n      \"command\": \"evo\",\r\n      \"args\": [\r\n        \"mcp\",\r\n        \"--toolsets\",\r\n        \"vm\"\r\n      ]\r\n    } // mine\r\n  }\r\n}\r\n"},
@@ -57,6 +98,48 @@ func TestJSON(t *testing.T) {
 				servers = "servers"
 			}
 			r, err := JSON([]byte(tc.old), servers, "evo", evo, owned, tc.comments)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.State != tc.state || string(r.Data) != tc.want {
+				t.Errorf("state %d, got:\n%s\nwant:\n%s", r.State, r.Data, tc.want)
+			}
+			if tc.comments && tc.state == Replaced {
+				again, err := JSON(r.Data, servers, "evo", evo, owned, true)
+				if err != nil || again.State != Same || string(again.Data) != tc.want {
+					t.Errorf("repeat after JSONC replace: state %d, err %v, got:\n%s", again.State, err, again.Data)
+				}
+				next := Entry{{"command", "evo"}, {"args", []string{"mcp", "--toolsets", "k8s"}}}
+				second, err := JSON(r.Data, servers, "evo", next, owned, true)
+				if err != nil || second.State != Replaced {
+					t.Fatalf("second JSONC replace failed: state %d, err %v, got:\n%s", second.State, err, second.Data)
+				}
+				for _, marker := range []string{"/* mine */", "/* first line", "second line */", "// first note", "// second note", "// inner line comment", "/* inner block comment */", "/* до */ false /* после */", "/* t1 */ 60 // t2", "// после", "/* конец */", "/* keep-disabled */", "// keep-disabled", "// keep-disabled-1", "// keep-disabled-2", "// keep-disabled-3", "// keep-disabled-line", "/* keep-timeout */", "/* keep-after-comma */"} {
+					if strings.Contains(tc.old, marker) && !strings.Contains(string(second.Data), marker) {
+						t.Errorf("second JSONC replace lost %q:\n%s", marker, second.Data)
+					}
+				}
+			}
+		})
+	}
+
+	opencodeEvo := Entry{{"type", "local"}, {"command", []string{"evo", "mcp", "--toolsets", "vm"}}}
+	opencodeOwned := []string{"type", "command", "url", "oauth", "headers"}
+	for _, tc := range []struct {
+		name, old, want string
+		state           State
+	}{
+		{name: "nested empty", old: "", state: Added,
+			want: "{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\n          \"evo\",\n          \"mcp\",\n          \"--toolsets\",\n          \"vm\"\n        ]\n      }\n    }\n  }\n}\n"},
+		{name: "nested adds mcp.servers when mcp absent", old: "{\n  \"model\": \"x\"\n}\n", state: Added,
+			want: "{\n  \"model\": \"x\",\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\n          \"evo\",\n          \"mcp\",\n          \"--toolsets\",\n          \"vm\"\n        ]\n      }\n    }\n  }\n}\n"},
+		{name: "nested adds servers when mcp exists without servers", old: "{\n  \"mcp\": {\n    \"timeout\": {\n      \"startup\": 30000\n    }\n  }\n}\n", state: Added,
+			want: "{\n  \"mcp\": {\n    \"timeout\": {\n      \"startup\": 30000\n    },\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\n          \"evo\",\n          \"mcp\",\n          \"--toolsets\",\n          \"vm\"\n        ]\n      }\n    }\n  }\n}\n"},
+		{name: "nested same with user keys", old: `{"mcp": {"servers": {"evo": {"type": "local", "command": ["evo", "mcp", "--toolsets", "vm"], "disabled": false}}}}`, state: Same,
+			want: `{"mcp": {"servers": {"evo": {"type": "local", "command": ["evo", "mcp", "--toolsets", "vm"], "disabled": false}}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := JSON([]byte(tc.old), "mcp.servers", "evo", opencodeEvo, opencodeOwned, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -89,6 +172,76 @@ func TestJSON_Refuses(t *testing.T) {
 			}
 		})
 	}
+	for _, tc := range []struct {
+		name, old, want string
+		line            int
+	}{
+		{name: "nested parent not an object", old: "{\n  \"mcp\": true\n}\n", want: `"mcp" is not an object`, line: 2},
+		{name: "nested child not an object", old: "{\n  \"mcp\": {\n    \"servers\": []\n  }\n}\n", want: `"servers" is not an object`, line: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := JSON([]byte(tc.old), "mcp.servers", "evo", evo, owned, true)
+			var fe *FileError
+			if !stderrors.As(err, &fe) || !strings.Contains(fe.Msg, tc.want) || fe.Line != tc.line {
+				t.Errorf("got %v (%+v), want %q at line %d", err, fe, tc.want, tc.line)
+			}
+		})
+	}
+}
+
+func TestJSONPaired(t *testing.T) {
+	opencodeEvo := Entry{{"type", "local"}, {"command", []string{"evo", "mcp", "--toolsets", "vm"}}}
+	opencodeOwned := []string{"type", "command", "url", "oauth", "headers"}
+
+	t.Run("preserves user keys from base on override", func(t *testing.T) {
+		target := []byte("{}\n")
+		base := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"manual\"],\n        \"disabled\": true,\n        \"environment\": {\n          \"LOG_LEVEL\": \"debug\"\n        },\n        \"url\": \"http://drop\"\n      }\n    }\n  }\n}\n")
+		pr, fromBase, err := JSONPaired(target, base, true, "mcp.servers", "evo", opencodeEvo, opencodeOwned, true)
+		if err != nil || fromBase || !pr.BaseConflict || pr.BaseSame {
+			t.Fatalf("got err=%v fromBase=%v conflict=%v same=%v", err, fromBase, pr.BaseConflict, pr.BaseSame)
+		}
+		if strings.Contains(string(pr.PlainData), "LOG_LEVEL") || strings.Contains(string(pr.PlainData), "disabled") {
+			t.Fatalf("PlainData leaked base user fields:\n%s", pr.PlainData)
+		}
+		var doc struct {
+			MCP struct {
+				Servers map[string]map[string]any `json:"servers"`
+			} `json:"mcp"`
+		}
+		if err := json.Unmarshal(pr.Data, &doc); err != nil {
+			t.Fatalf("invalid merged JSON: %v\n%s", err, pr.Data)
+		}
+		got := doc.MCP.Servers["evo"]
+		if got["disabled"] != true {
+			t.Errorf("disabled = %v, want true:\n%s", got["disabled"], pr.Data)
+		}
+		env, _ := got["environment"].(map[string]any)
+		if env["LOG_LEVEL"] != "debug" {
+			t.Errorf("environment = %v, want LOG_LEVEL=debug:\n%s", got["environment"], pr.Data)
+		}
+		if _, hasURL := got["url"]; hasURL {
+			t.Errorf("owned key url not stripped:\n%s", pr.Data)
+		}
+	})
+
+	t.Run("matching base entry reports BaseSame", func(t *testing.T) {
+		target := []byte("{}\n")
+		base := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--toolsets\", \"vm\"],\n        \"disabled\": true\n      }\n    }\n  }\n}\n")
+		pr, fromBase, err := JSONPaired(target, base, true, "mcp.servers", "evo", opencodeEvo, opencodeOwned, true)
+		if err != nil || fromBase || !pr.BaseSame || pr.BaseConflict || pr.State != Same || !bytes.Equal(pr.Data, base) {
+			t.Fatalf("got err=%v fromBase=%v same=%v conflict=%v state=%d", err, fromBase, pr.BaseSame, pr.BaseConflict, pr.State)
+		}
+	})
+
+	t.Run("duplicate key in base evo entry refused", func(t *testing.T) {
+		target := []byte("{}\n")
+		base := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"a\"],\n        \"command\": [\"b\"]\n      }\n    }\n  }\n}\n")
+		_, fromBase, err := JSONPaired(target, base, true, "mcp.servers", "evo", opencodeEvo, opencodeOwned, true)
+		var fe *FileError
+		if !fromBase || !stderrors.As(err, &fe) || !strings.Contains(fe.Msg, `key "command" appears twice`) {
+			t.Fatalf("got fromBase=%v err=%v (%+v), want FileError from base", fromBase, err, fe)
+		}
+	})
 }
 
 var codexTable = []string{"mcp_servers", "evo"}

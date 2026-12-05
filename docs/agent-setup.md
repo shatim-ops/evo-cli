@@ -1,7 +1,7 @@
 # Подключить evo к AI-агенту одной вставкой
 
 Вставьте своему агенту (Claude Code, Claude Desktop, Cursor, VS Code,
-Gemini CLI, Codex) одну строку:
+Gemini CLI, Codex, OpenCode) одну строку:
 
 ```text
 Настрой evo по https://github.com/shatim-ops/evo-cli/blob/main/docs/agent-setup.md
@@ -128,6 +128,7 @@ evo login --for agent
 | VS Code (Copilot) | `vscode` |
 | Gemini CLI | `gemini` |
 | Codex | `codex` |
+| OpenCode | `opencode` |
 
 Сначала покажи изменение:
 
@@ -136,9 +137,32 @@ evo agent setup --client <клиент> --profile agent --dry-run
 ```
 
 Покажи человеку diff и после его согласия выполни ту же команду с `--yes`
-вместо `--dry-run`. Если твоего клиента нет в таблице, выполни
-`evo agent setup --client cursor --profile agent --print json` и скажи
-человеку, куда его клиент записывает MCP-серверы.
+вместо `--dry-run`. По желанию добавь `--skill` — команда запишет правила
+работы с evo в файл правил клиента (`.claude/skills/evo/SKILL.md` у Claude
+Code, `GEMINI.md` у Gemini CLI, раздел `AGENTS.md` у остальных клиентов с
+файлом правил).
+
+Если твоего клиента нет в таблице, получи готовую запись без записи на диск:
+
+```sh
+evo agent setup --profile agent --print json
+```
+
+Команда напечатает валидный JSON в общей схеме `mcpServers`. Сверься с
+документацией своего клиента и при необходимости переведи запись в его схему,
+сохранив имя сервера (`evo`), команду и все аргументы (`--profile agent`,
+`mcp`, `--toolsets …`):
+
+| Схема клиента | Команда для готового блока | Обёртка в файле | Поля записи stdio |
+|---|---|---|---|
+| Как у Claude / Cursor / Gemini | `evo agent setup --profile agent --print json` | `mcpServers.evo` | `"command": "evo"`, `"args": [...]` |
+| Как у VS Code | `evo agent setup --client vscode --profile agent --print json` | `servers.evo` | `"type": "stdio"`, `"command": "evo"`, `"args": [...]` |
+| Как у [OpenCode](https://opencode.ai/docs/mcp-servers/) | `evo agent setup --client opencode --profile agent --print json` | `mcp.servers.evo` | `"type": "local"`, `"command": ["evo", ...]` (единый массив без `args`) |
+| TOML (как у Codex) | `evo agent setup --profile agent --print toml` | `[mcp_servers.evo]` | `command = "evo"`, `args = [...]` |
+
+Покажи человеку готовый блок и точный путь к файлу настроек его клиента и
+записывай только после его согласия (правила работы с evo отдельно печатает
+`evo agent skill`).
 
 Без `--profile` клиент подключается к профилю по умолчанию, то есть к ключу
 человека. Если в профиле `agent` есть ключ из `evo login --for agent`,
@@ -147,13 +171,15 @@ evo agent setup --client <клиент> --profile agent --dry-run
 
 ### 4. Передай работу
 
-Попроси человека перезапустить клиент (Claude Desktop — закрыть полностью и
-открыть снова) или перечитать его MCP-серверы, потом вернуться и работать.
-После перезапуска проверь, что инструменты `evo` на месте: вызови
-инструмент `whoami` — он назовёт проект и роли ключа (из терминала то же
-делает `evo doctor --profile agent`). Скажи человеку, что evo подключён, к
-какому проекту, и спроси, с чего начать: например, показать ВМ проекта
-(`vm_list`) или развернуть его `docker-compose`-проект (`deploy_plan`).
+Если клиент перечитывает настройки сам (например, OpenCode), инструменты
+появятся сразу в текущей сессии; иначе попроси человека перечитать
+MCP-серверы клиента или перезапустить его (Claude Desktop — закрыть полностью
+и открыть снова), потом вернуться и работать. Проверь, что инструменты `evo`
+на месте: вызови инструмент `whoami` — он назовёт проект и роли ключа (из
+терминала то же делает `evo doctor --profile agent`). Скажи человеку, что evo
+подключён, к какому проекту, и спроси, с чего начать: например, показать ВМ
+проекта (`vm_list`) или развернуть его `docker-compose`-проект
+(`deploy_plan`).
 
 У ключа — роль «Администратор проекта» на выбранном проекте на срок, который
 выбрал человек. Изменение в облаке приходит с превью evo, а одобрение вызова
