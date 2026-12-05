@@ -467,6 +467,7 @@ func New(factory EngineFactory) *Registry {
 // unrestricted and bound calls share the same handler. Bound calls must
 // establish admission before opening a record or inspecting a repeat.
 func (r *Registry) uncheckedTool(t Tool, h Handler) {
+	h = withCallerDeadlineMessage(h)
 	decorate := func(h Handler) Handler {
 		if _, ok := createdOf(t.Name); ok || targetArgs(t.Name) != nil {
 			h = r.namedProject(t, h)
@@ -499,6 +500,20 @@ func (r *Registry) uncheckedTool(t Tool, h Handler) {
 		}
 		return plain(ctx, args)
 	})
+}
+
+// Some handlers return errResult(ctx.Err()) when the caller's deadline
+// expires during a read. Give that bare diagnostic a local-language
+// message before the registry adds the request ID and other fields.
+func withCallerDeadlineMessage(next Handler) Handler {
+	return func(ctx context.Context, args map[string]any) (string, bool) {
+		text, failed := next(ctx, args)
+		if failed && ctx.Err() == context.DeadlineExceeded && text == errResult(context.DeadlineExceeded) {
+			err := fmt.Errorf(i18n.T("%w", "Истекло время ожидания ответа на вызов: %w"), context.DeadlineExceeded)
+			return errResult(err), true
+		}
+		return text, failed
+	}
 }
 
 // Tools returns the tools in registration order (the order MCP advertises).
