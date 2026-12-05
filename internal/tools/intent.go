@@ -1449,7 +1449,7 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	parentArg, targetID, isDelete := strings.Cut(in.Target, "=")
 	// A continuation of provision targets the VM itself. Other targets
 	// of creates can be inputs (an image, subnet or parent cluster).
-	if c.id == continuedVMArg && parentArg == c.id && targetID != "" {
+	if c.id == continuedVMArg && parentArg == continuedVMArg && targetID != "" {
 		recordedVMID = targetID
 	}
 	if !isCreate {
@@ -1515,8 +1515,8 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	}
 	switch {
 	case matches > 1:
-		detail := i18n.Tf("The name %s is ambiguous (%d matches). The record remains open.",
-			"Имя %s неоднозначно (совпадений: %d). Запись остаётся открытой.", quoteCloud(in.Name), matches)
+		detail := i18n.Tf("the name %s is ambiguous (%d matches). The record remains open.",
+			"имя %s неоднозначно (совпадений: %d). Запись остаётся открытой.", quoteCloud(in.Name), matches)
 		if len(ids) != 0 {
 			detail += i18n.T(" Matching IDs: ", " ID совпадений: ") + strings.Join(ids, ", ")
 		}
@@ -1524,8 +1524,8 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	case isCreate && matches == 1:
 		return i18n.Tf("%s lists %s%s: the create took effect; the record is closed", "%s показывает %s%s: создание прошло; запись закрыта", c.list, quoteCloud(listedName), idPart(listed)), true, listed
 	case recordedVMID != "":
-		return i18n.Tf("No VM in the list has the recorded ID %s. The record remains open.",
-			"В списке нет ВМ с сохранённым ID %s. Запись остаётся открытой.", quoteCloud(recordedVMID)), false, ""
+		return i18n.Tf("no VM in the list has the recorded ID %s. The record remains open.",
+			"в списке нет ВМ с сохранённым ID %s. Запись остаётся открытой.", quoteCloud(recordedVMID)), false, ""
 	case isCreate:
 		return i18n.Tf("%s has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s", "в %s пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", c.list, quoteCloud(in.Name), quoteCloud(in.Tool)), false, ""
 	case matches == 0:
