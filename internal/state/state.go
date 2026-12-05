@@ -12,6 +12,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	clierr "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // CurrentVersion is the state file format this build reads and writes.
@@ -243,6 +244,34 @@ func tmpWriteFailed() string {
 
 func checkSpace(dir string) string {
 	return i18n.T("Check disk space and permissions for ", "Проверьте свободное место и права на ") + dir
+}
+
+// UnavailableError retains the state error category without exposing its host path.
+func UnavailableError(err error) error {
+	return clierr.New(clierr.Reason(err),
+		i18n.T("Deployment state is unavailable.", "Состояние развёртывания недоступно."),
+		i18n.T("Ask the server operator to check the deployment state.", "Попросите оператора сервера проверить состояние развёртывания."))
+}
+
+// ProjectView returns a snapshot for reads in the admitted projects. Writers
+// must read the complete file under the state lock.
+func (f *File) ProjectView(admit func(string) bool) *File {
+	view := &File{Version: f.Version, Deployments: []DeploymentRecord{}}
+	for _, rec := range f.Deployments {
+		if admit(rec.ProjectID) {
+			rec.ProjectID = projectscope.Canonical(rec.ProjectID)
+			view.Deployments = append(view.Deployments, rec)
+		}
+	}
+	for _, mark := range f.LostFloatingIPs {
+		if admit(mark.ProjectID) {
+			if project := projectscope.Canonical(mark.ProjectID); mark.ProjectID != project {
+				mark.storedProject, mark.ProjectID = mark.ProjectID, project
+			}
+			view.LostFloatingIPs = append(view.LostFloatingIPs, mark)
+		}
+	}
+	return view
 }
 
 // FindDeployment returns the first deployment with the given ID, or nil.

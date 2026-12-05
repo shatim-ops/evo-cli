@@ -33,6 +33,10 @@ type Engine struct {
 	SSHPubKey string // Ed25519 public key for image metadata
 	StateDir  string // project root (for state file)
 
+	// DeploymentView pins the admitted records for a restricted MCP read or preview.
+	// Deploy always rereads the full state under its lock before making changes.
+	DeploymentView *state.File
+
 	// SSHKeyLoader loads or creates the key pair on first use (EnsureSSHKey),
 	// so commands that never reach a VM leave no key behind.
 	SSHKeyLoader func() (privPEM []byte, pubKey string, err error)

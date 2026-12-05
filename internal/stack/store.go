@@ -326,7 +326,7 @@ type OrphanRef struct {
 // exists risks duplicate billable resources (a failed job leaves e.g. a Postgres
 // cluster; a fresh apply creates a second) — the caller surfaces these so the
 // the user can stack_destroy the old job first.
-func FindResourcefulJobs(name, excludeID string) []OrphanRef {
+func FindResourcefulJobs(name, excludeID string, admit ...func(string) bool) []OrphanRef {
 	dir, err := jobsDir()
 	if err != nil {
 		return nil
@@ -345,7 +345,7 @@ func FindResourcefulJobs(name, excludeID string) []OrphanRef {
 			continue
 		}
 		j, err := LoadJob(id)
-		if err != nil || j.Manifest.Name != name || j.Destroyed() {
+		if err != nil || (len(admit) > 0 && !admit[0](j.ProjectID)) || j.Manifest.Name != name || j.Destroyed() {
 			continue
 		}
 		var res []string
@@ -383,6 +383,19 @@ func SecretHolders(path, excludeID string) []string {
 	if err != nil {
 		return nil
 	}
+	return secretHolders(dir, path, excludeID, nil)
+}
+
+// SecretHoldersFor restricts the search to jobs of accessible projects.
+func SecretHoldersFor(path, excludeID string, admit func(string) bool) []string {
+	dir, err := jobsDir()
+	if err != nil {
+		return nil
+	}
+	return secretHolders(dir, path, excludeID, admit)
+}
+
+func secretHolders(dir, path, excludeID string, admit func(string) bool) []string {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
@@ -397,7 +410,7 @@ func SecretHolders(path, excludeID string) []string {
 			continue
 		}
 		j, err := LoadJob(id)
-		if err != nil || j.SecretsDeleted() {
+		if err != nil || (admit != nil && !admit(j.ProjectID)) || j.SecretsDeleted() {
 			continue
 		}
 		for i, sc := range j.Manifest.Secrets {

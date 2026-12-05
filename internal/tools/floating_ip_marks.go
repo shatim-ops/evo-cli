@@ -74,7 +74,7 @@ func releaseTargetAddresses(ctx context.Context, eng *engine.Engine, rec state.D
 // answer is not listed (floatingip.Settle): nil when there is none. It
 // reads only; the marks stay as they are.
 func addressAsked(ctx context.Context, eng *engine.Engine, projectID, vmName string) *floatingip.AskError {
-	sf, err := state.Read(state.DefaultPath(eng.StateDir))
+	sf, err := eng.ReadDeploymentView()
 	if err != nil || len(floatingip.Of(sf, projectID, vmName, "")) == 0 {
 		return nil
 	}
@@ -96,7 +96,7 @@ func addressAsked(ctx context.Context, eng *engine.Engine, projectID, vmName str
 // follows reserves the address. A command of the CLI asks the person
 // itself and answers it when they do (CutCallAnswered).
 func (r *Registry) addressQuestion(ctx context.Context, tool string, eng *engine.Engine, ask *floatingip.AskError, answer map[string]any) string {
-	m := ask.Mark
+	m := ask.Mark.Stored()
 	price := pricing.FloatingIPMonthlyRub()
 	out := map[string]any{}
 	for k, v := range answer {
@@ -115,7 +115,13 @@ func (r *Registry) addressQuestion(ctx context.Context, tool string, eng *engine
 	out["message"], out["interrupted"] = message, interrupted
 	if callerOf(ctx) == nil {
 		_ = state.Update(state.DefaultPath(eng.StateDir), stateLockWait, func(f *state.File) error {
-			floatingip.Answer(f, m.ProjectID, m.Name)
+			if r.projectBound {
+				answered := m
+				answered.Answered = true
+				floatingip.Apply(f, []state.LostFloatingIP{m}, []state.LostFloatingIP{answered})
+			} else {
+				floatingip.Answer(f, m.ProjectID, m.Name)
+			}
 			return nil
 		})
 	}

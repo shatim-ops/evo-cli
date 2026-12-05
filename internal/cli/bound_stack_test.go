@@ -1,0 +1,373 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/mcp"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/stack"
+	"github.com/shatim-ops/evo-cli/internal/state"
+)
+
+func projectCallTransport(t *testing.T, projects []string, transport string, readOnly bool) toolCall {
+	t.Helper()
+	return projectServerTransport(t, newMCPServer(projects), transport, readOnly)
+}
+
+func projectServerTransport(t *testing.T, s *mcp.Server, transport string, readOnly bool) toolCall {
+	t.Helper()
+	if readOnly {
+		s.SetReadOnly()
+	}
+	var server *httptest.Server
+	if transport == "SSE" {
+		h := mcp.NewHTTPHandler(s, mcp.HTTPOptions{BearerToken: "test-key"})
+		server = httptest.NewServer(h)
+		t.Cleanup(func() { h.Close(); server.Close() })
+	}
+	return func(name string, args map[string]any) roAnswer {
+		t.Helper()
+		body := roRequest("tools/call", map[string]any{"name": name, "arguments": args})
+		if server == nil {
+			a, _ := roDecode(t, runStdio(t, s, body))
+			return a
+		}
+		req, err := http.NewRequest(http.MethodPost, server.URL+"/mcp", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer test-key")
+		resp, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range bytes.Split(data, []byte("\n")) {
+			if msg, ok := bytes.CutPrefix(line, []byte("data: ")); ok {
+				a, _ := roDecode(t, msg)
+				return a
+			}
+		}
+		t.Fatalf("no response in POST stream: %s", data)
+		return roAnswer{}
+	}
+}
+
+func storedStackJob(t *testing.T, project, status string) *stack.Job {
+	t.Helper()
+	j := stack.Plan(stack.Manifest{Name: "group", VPC: &stack.VPCSpec{Name: "stack-net"}})
+	j.ProjectID, j.Status = project, status
+	j.Steps[0].ResourceID = "fixture-resource-" + j.ID
+	j.Outputs["vpc"] = j.Steps[0].ResourceID
+	if err := j.Save(); err != nil {
+		t.Fatal(err)
+	}
+	return j
+}
+
+func TestStackJobsSharedDirectory(t *testing.T) {
+	for _, transport := range []string{"stdio", "SSE"} {
+		t.Run(transport+"/receipt", func(t *testing.T) {
+			setupCLI(t)
+			saveProfile(t, "default", allowedProject)
+			const second = "00000000-0000-4000-8000-00000000face"
+			const receipt = "0123456789abcdef0123456789abcdef"
+			job := storedStackJob(t, strings.ToUpper(second), "done")
+			call := projectCallTransport(t, []string{allowedProject, second}, transport, false)
+			for _, key := range []string{fakeKeyID, "another-key"} {
+				job.VMAccess = map[string]stack.VMAccess{"vm": {ID: receipt, Owner: state.NewMaker("", key).VMAccessOwner()}}
+				if err := job.Save(); err != nil {
+					t.Fatal(err)
+				}
+				got := call("stack_status", map[string]any{"job_id": job.ID})
+				out := parseObject(got.text)
+				files, _ := out["access_files"].(map[string]any)
+				if got.isErr || out["project_id"] != second || (key == fakeKeyID && files["vm"] != "vm-access/"+receipt+".txt") || (key != fakeKeyID && strings.Contains(got.text, receipt)) {
+					t.Fatalf("access files of the recorded project and owner: %s", got.text)
+				}
+			}
+		})
+		t.Run(transport+"/unavailable-project", func(t *testing.T) {
+			setupCLI(t)
+			const unavailable = "00000000-0000-4000-8000-00000000beef"
+			srv := mcp.New(func(over map[string]any) (*engine.Engine, error) {
+				if over["ProjectID"] == unavailable {
+					return nil, errors.New("private configuration details")
+				}
+				return &engine.Engine{Config: config.Config{ProjectID: allowedProject}}, nil
+			}, "test")
+			srv.SetStateDir(t.TempDir())
+			srv.SetProjectPolicy(projectscope.New([]string{allowedProject, unavailable}))
+			call := projectServerTransport(t, srv, transport, false)
+			job := storedStackJob(t, unavailable, "done")
+			for _, name := range []string{"stack_status", "stack_apply", "stack_destroy"} {
+				got := call(name, map[string]any{"job_id": job.ID})
+				absent := call(name, map[string]any{"job_id": "stk-1111111111"})
+				if !got.isErr || got != absent || parseObject(got.text)["reason"] != "NOT_FOUND" {
+					t.Fatalf("%s exposed unavailable project: %+v", name, got)
+				}
+			}
+			got := call("stack_plan", map[string]any{"manifest": map[string]any{"name": "group"}})
+			if got.isErr || strings.Contains(got.text, "existing_jobs") || strings.Contains(got.text, job.ID) {
+				t.Fatalf("project lookup failure changed the duplicate warning: %s", got.text)
+			}
+		})
+		for _, ro := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/readOnly-%t", transport, ro), func(t *testing.T) {
+				fc := setupCLI(t)
+				saveProfile(t, "default", allowedProject)
+				var requests atomic.Int32
+				old := httpretry.DefaultBase
+				httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					requests.Add(1)
+					w := httptest.NewRecorder()
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+					return w.Result(), nil
+				})
+				t.Cleanup(func() { httpretry.DefaultBase = old })
+				call := projectCallTransport(t, []string{allowedProject, otherProject}, transport, ro)
+				a := storedStackJob(t, allowedProject, "done")
+				b := storedStackJob(t, otherProject, "done")
+				args := map[string]any{"manifest": map[string]any{"name": "group"}}
+				want := call("stack_plan", args)
+				visible := parseObject(want.text)["existing_jobs"]
+				if want.isErr || !strings.Contains(want.text, a.ID) || !strings.Contains(want.text, b.ID) || parseObject(want.text)["project_id"] != allowedProject {
+					t.Fatalf("admitted jobs: %+v", want)
+				}
+				id, _ := parseObject(want.text)["job_id"].(string)
+				planned, err := stack.LoadJob(id)
+				if err != nil || planned.ProjectID != allowedProject {
+					t.Fatalf("saved plan: %+v, %v", planned, err)
+				}
+				missing := "stk-ffffffffff"
+				for _, status := range []string{"planned", "running", "done", "error", "deleting", "destroyed"} {
+					for _, project := range []string{"ffffffff-ffff-4fff-8fff-ffffffffffff", ""} {
+						job := storedStackJob(t, project, status)
+						path := filepath.Join(config.DataDir(os.Getenv("HOME")), "stack-jobs", job.ID)
+						before, err := os.ReadFile(path + ".json")
+						if err != nil {
+							t.Fatal(err)
+						}
+						tools := []string{"stack_status"}
+						if !ro {
+							tools = append(tools, "stack_apply", "stack_destroy")
+						}
+						for _, name := range tools {
+							for _, confirm := range []bool{false, true} {
+								if name == "stack_status" && confirm {
+									continue
+								}
+								input := map[string]any{"job_id": missing}
+								if confirm {
+									input["confirmed"] = true
+								}
+								absent := call(name, input)
+								input["job_id"] = job.ID
+								got := call(name, input)
+								if !got.isErr || parseObject(got.text)["reason"] != "NOT_FOUND" || got != absent || strings.Contains(got.text, "stack-jobs") {
+									t.Fatalf("%s/%s: %+v, missing %+v", name, status, got, absent)
+								}
+							}
+						}
+						after, err := os.ReadFile(path + ".json")
+						if err != nil || !bytes.Equal(before, after) {
+							t.Fatalf("changed unavailable job %s: %v", status, err)
+						}
+						if _, err := os.Stat(path + ".lock"); !os.IsNotExist(err) {
+							t.Fatalf("unavailable job acquired a lock: %v", err)
+						}
+					}
+				}
+				got := parseObject(call("stack_plan", args).text)
+				if !reflect.DeepEqual(visible, got["existing_jobs"]) || got["warning"] != parseObject(want.text)["warning"] {
+					t.Fatalf("unavailable jobs changed duplicate warning: %v", got)
+				}
+				status := call("stack_status", map[string]any{"job_id": b.ID})
+				if status.isErr || parseObject(status.text)["project_id"] != otherProject {
+					t.Fatalf("second project status: %+v", status)
+				}
+				if ro {
+					b.Status = "running"
+					if err := b.Save(); err != nil {
+						t.Fatal(err)
+					}
+					status = call("stack_status", map[string]any{"job_id": b.ID})
+					if status.isErr || parseObject(status.text)["status"] != "running" || !strings.Contains(status.text, "--read-only") {
+						t.Fatalf("read-only status: %+v", status)
+					}
+				}
+				if requests.Load() != 0 || fc.iamCalls.Load() != 0 {
+					t.Fatalf("examining jobs sent %d requests (%d IAM)", requests.Load(), fc.iamCalls.Load())
+				}
+			})
+		}
+	}
+}
+
+func TestStackJobStorageErrors(t *testing.T) {
+	for _, tr := range []string{"stdio", "SSE"} {
+		t.Run(tr, func(t *testing.T) {
+			setupCLI(t)
+			saveProfile(t, "default", allowedProject)
+			call := projectCallTransport(t, []string{allowedProject}, tr, false)
+			j := storedStackJob(t, allowedProject, "planned")
+			home := os.Getenv("HOME")
+			dir := filepath.Join(config.DataDir(home), "stack-jobs")
+			if err := os.Mkdir(filepath.Join(dir, j.ID+".lock"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			lock := call("stack_status", map[string]any{"job_id": j.ID})
+			if err := os.Rename(dir, dir+"-saved"); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, dir, "not a directory")
+			save := call("stack_plan", map[string]any{"manifest": map[string]any{"name": "group"}})
+			for _, a := range []roAnswer{lock, save} {
+				if !a.isErr || parseObject(a.text)["hint"] == nil || strings.Contains(a.text, home) || strings.Contains(a.text, "stack-jobs") {
+					t.Fatalf("storage error: %+v", a)
+				}
+			}
+		})
+	}
+}
+
+func TestUnrestrictedStackJob(t *testing.T) {
+	setupCLI(t)
+	saveProfile(t, "default", allowedProject)
+	j := storedStackJob(t, "", "planned")
+	for _, tr := range []string{"stdio", "SSE"} {
+		call := projectCallTransport(t, nil, tr, false)
+		a := call("stack_status", map[string]any{"job_id": j.ID})
+		if a.isErr || !strings.Contains(a.text, j.Steps[0].ResourceID) {
+			t.Fatalf("%s legacy status: %+v", tr, a)
+		}
+		missing := call("stack_status", map[string]any{"job_id": "stk-1111111111"})
+		if !strings.Contains(missing.text, "stack-jobs") {
+			t.Fatalf("unrestricted missing job: %+v", missing)
+		}
+	}
+	for _, lang := range []string{"en", "ru"} {
+		t.Setenv("EVO_LANG", lang)
+		code, out, errOut := runCLI(t, "", "--json", "stack", "status", j.ID)
+		var record map[string]any
+		if code != 0 || json.Unmarshal([]byte(out), &record) != nil || record["job_id"] != j.ID {
+			t.Fatalf("CLI %s status: %d %s %s", lang, code, out, errOut)
+		}
+	}
+}
+
+func TestStackApplyUsesJobProject(t *testing.T) {
+	for _, tr := range []string{"stdio", "SSE"} {
+		t.Run(tr, func(t *testing.T) {
+			setupCLI(t)
+			saveProfile(t, "default", allowedProject)
+			j := stack.Plan(stack.Manifest{Name: "group", VPC: &stack.VPCSpec{Name: "stack-net"}})
+			j.ProjectID = otherProject
+			if err := j.Save(); err != nil {
+				t.Fatal(err)
+			}
+			old := httpretry.DefaultBase
+			var gets, posts, deletes atomic.Int32
+			var owner atomic.Value
+			owner.Store(otherProject)
+			httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Hostname() == "127.0.0.1" {
+					return old.RoundTrip(r)
+				}
+				w := httptest.NewRecorder()
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/v1/vpcs" && r.Method == http.MethodGet:
+					if r.URL.Query().Get("project_id") != otherProject {
+						t.Errorf("list used %s", r.URL)
+					}
+					gets.Add(1)
+					fmt.Fprint(w, `{"vpcs":[]}`)
+				case r.URL.Path == "/v1/vpcs" && r.Method == http.MethodPost:
+					var req map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req["projectId"] != otherProject {
+						t.Errorf("create used %v: %v", req, err)
+					}
+					posts.Add(1)
+					fmt.Fprint(w, `{"id":"00000000-0000-4000-8000-000000000033","resourceId":"00000000-0000-4000-8000-000000000034"}`)
+				case r.URL.Path == "/v1/vpcs/00000000-0000-4000-8000-000000000034":
+					if r.Method == http.MethodDelete {
+						deletes.Add(1)
+						fmt.Fprint(w, `{"done":true,"id":"00000000-0000-4000-8000-000000000035"}`)
+					} else {
+						fmt.Fprintf(w, `{"id":"00000000-0000-4000-8000-000000000034","projectId":%q,"state":"READY"}`, owner.Load())
+					}
+				case strings.Contains(r.URL.Path, "/operations/"):
+					fmt.Fprintf(w, `{"done":%t}`, strings.HasSuffix(r.URL.Path, "000000000035"))
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+				}
+				return w.Result(), nil
+			})
+			t.Cleanup(func() { httpretry.DefaultBase = old })
+			call := projectCallTransport(t, []string{allowedProject, otherProject}, tr, false)
+			args := map[string]any{"job_id": j.ID}
+			preview := call("stack_apply", args)
+			if parseObject(preview.text)["status"] != "confirmation_required" || !strings.Contains(preview.text, otherProject) {
+				t.Fatalf("preview: %+v", preview)
+			}
+			args["confirmed"] = true
+			got := call("stack_apply", args)
+			if got.isErr || parseObject(got.text)["project_id"] != otherProject || posts.Load() != 1 || gets.Load() == 0 {
+				t.Fatalf("apply: %+v (%d reads, %d creates)", got, gets.Load(), posts.Load())
+			}
+			// A step whose resource has since moved to another admitted project
+			// cannot authorize deletion there.
+			for _, p := range []string{allowedProject, otherProject} {
+				job := stack.Plan(j.Manifest)
+				job.ProjectID = otherProject
+				job.Outputs["vpc"] = "00000000-0000-4000-8000-000000000034"
+				if err := job.Save(); err != nil {
+					t.Fatal(err)
+				}
+				owner.Store(p)
+				args = map[string]any{"job_id": job.ID}
+				if a := call("stack_destroy", args); parseObject(a.text)["status"] != "confirmation_required" || parseObject(a.text)["project_id"] != otherProject {
+					t.Fatalf("destroy preview: %+v", a)
+				}
+				args["confirmed"] = true
+				if a := call("stack_destroy", args); a.isErr || parseObject(a.text)["status"] != "destroyed" {
+					t.Fatalf("destroy: %+v", a)
+				}
+				want := int32(0)
+				if p == otherProject {
+					want = 1
+				}
+				if deletes.Load() != want {
+					t.Fatalf("deletes after %s: %d", p, deletes.Load())
+				}
+			}
+		})
+	}
+}

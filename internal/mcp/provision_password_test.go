@@ -102,7 +102,10 @@ func (c *provisionCloud) password() string {
 // project directory of its own.
 func provisionServer(t *testing.T, cloud provision.CloudAPI) *Server {
 	t.Helper()
-	dir := t.TempDir()
+	return provisionServerAt(t.TempDir(), cloud)
+}
+
+func provisionServerAt(dir string, cloud provision.CloudAPI) *Server {
 	s := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		return &engine.Engine{
