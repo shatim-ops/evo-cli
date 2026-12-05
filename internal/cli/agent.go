@@ -420,6 +420,11 @@ func (c agentClient) scopeFor(scope string) (agentScope, error) {
 // agentTarget is a file the setup writes, and how evo's part goes in.
 type agentTarget struct {
 	path string
+	// shadowed is a paired base file in the same directory (e.g. opencode.json
+	// beside opencode.jsonc) whose existing evo entry would be shadowed when
+	// path has no evo entry yet.
+	shadowed   string
+	exactMerge func(old []byte) (agentconf.Result, error)
 	// mode is the mode of a new file: 0600 for a client's configuration
 	// (the user may add a token to it), 0644 for the rules, a file of the
 	// project like any other. A file that is there keeps its own.
@@ -437,10 +442,13 @@ type agentTarget struct {
 // agentChange is a target as read, with evo's part put in.
 type agentChange struct {
 	agentTarget
-	old    []byte
-	exists bool
-	perm   fs.FileMode
-	result agentconf.Result
+	old        []byte
+	exists     bool
+	perm       fs.FileMode
+	result     agentconf.Result
+	shadowPath string
+	shadowDiff []string
+	shadowSame bool
 }
 
 func runAgentSetup(cmd *cobra.Command, o agentSetupOptions) error {
@@ -706,10 +714,22 @@ func applyAgentChanges(cmd *cobra.Command, printer *output.Printer, c agentClien
 	var lines []string
 	var details []map[string]string
 	var conflict string
-	for _, ch := range changes {
+	for i := range changes {
+		ch := &changes[i]
 		diff := ch.diff()
 		switch {
 		case ch.result.State == agentconf.Same:
+			continue
+		case ch.shadowSame && !force:
+			ch.result = agentconf.Result{Data: ch.old, State: agentconf.Same}
+			continue
+		case ch.shadowPath != "" && !force && !ch.generated:
+			if conflict == "" {
+				conflict = ch.shadowPath
+			}
+			if !printer.IsJSON() {
+				fmt.Fprintln(cmd.ErrOrStderr(), strings.Join(ch.shadowDiff, "\n"))
+			}
 			continue
 		case ch.result.State == agentconf.Replaced && !force && !ch.generated:
 			if conflict == "" {
@@ -720,7 +740,7 @@ func applyAgentChanges(cmd *cobra.Command, printer *output.Printer, c agentClien
 			}
 			continue
 		}
-		pending = append(pending, ch)
+		pending = append(pending, *ch)
 		lines = append(lines, diff...)
 		details = append(details, map[string]string{"path": ch.path, "status": ch.status(), "diff": strings.Join(diff, "\n")})
 	}
@@ -760,11 +780,17 @@ func applyAgentChanges(cmd *cobra.Command, printer *output.Printer, c agentClien
 // own, the cards of the groups the agent sees (toolsets; nil: every group)
 // in cards/ next to it (#515, layer B).
 func (c agentClient) targets(scope agentScope, e agentconf.Entry, rules *cobra.Command, readOnly bool, toolsets []string) ([]agentTarget, error) {
-	path, err := c.files()[scope].path()
+	path, shadowed, err := c.files()[scope].paths()
 	if err != nil {
 		return nil, err
 	}
-	out := []agentTarget{{path: path, mode: 0o600, merge: func(old []byte) (agentconf.Result, error) { return c.merge(old, e) }}}
+	out := []agentTarget{{
+		path:       path,
+		shadowed:   shadowed,
+		mode:       0o600,
+		merge:      func(old []byte) (agentconf.Result, error) { return c.merge(old, e) },
+		exactMerge: func(old []byte) (agentconf.Result, error) { return c.exactMerge(old, e) },
+	}}
 	if rules == nil {
 		return out, nil
 	}
@@ -832,7 +858,37 @@ func readChange(t agentTarget) (agentChange, error) {
 	if bom {
 		r.Data = append([]byte(utf8BOM), r.Data...)
 	}
-	return agentChange{agentTarget: t, old: old, exists: exists, perm: perm, result: r}, nil
+	ch := agentChange{agentTarget: t, old: old, exists: exists, perm: perm, result: r}
+	if r.State == agentconf.Added && t.shadowed != "" && t.exactMerge != nil {
+		sOld, _, sExists, err := readUserFile(t.shadowed)
+		if err != nil {
+			return agentChange{}, agentFileError(t.shadowed, err)
+		}
+		if sExists {
+			sBody, sBOM := bytes.CutPrefix(sOld, []byte(utf8BOM))
+			sr, err := t.exactMerge(sBody)
+			if err != nil {
+				var fe *agentconf.FileError
+				if stderrors.As(err, &fe) {
+					return agentChange{}, clerrors.Wrap(clerrors.CodeConfigInvalid, t.shadowed+": "+fe.Error(),
+						i18n.T("The file is left as it is: fix it, or print the entry with --print and add it by hand.",
+							"Файл не изменён: исправьте его или напечатайте запись с --print и добавьте вручную."), err)
+				}
+				return agentChange{}, err
+			}
+			if sBOM {
+				sr.Data = append([]byte(utf8BOM), sr.Data...)
+			}
+			switch sr.State {
+			case agentconf.Same:
+				ch.shadowSame = true
+			case agentconf.Replaced:
+				ch.shadowPath = t.shadowed
+				ch.shadowDiff = agentconf.Diff(t.shadowed, sOld, sr.Data)
+			}
+		}
+	}
+	return ch, nil
 }
 
 // readUserFile reads a file of the user's that evo is about to edit: its

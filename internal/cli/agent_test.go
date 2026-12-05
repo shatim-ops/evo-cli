@@ -1162,6 +1162,11 @@ func TestAgentSetup_OpenCode(t *testing.T) {
 				in:      "{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--read-only\"], // first note\n        // second note\n        \"disabled\": false\n      }\n    }\n  }\n}\n",
 				markers: []string{"// first note", "// second note", `"disabled": false`},
 			},
+			{
+				name:    "key_colon_and_post_comma_comments",
+				in:      "{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--read-only\"],\n        \"disabled\" /* keep-disabled */ : false, // keep-disabled\n      }\n    }\n  }\n}\n",
+				markers: []string{`"disabled" /* keep-disabled */ : false, // keep-disabled`},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				setupAgent(t)
@@ -1249,6 +1254,83 @@ func TestAgentSetup_OpenCode(t *testing.T) {
 		code, stdout, stderr = runCLI(t, "", "agent", "setup", "--client", "opencode", "--yes")
 		if code != 0 || !strings.Contains(stdout, "nothing changed") {
 			t.Errorf("repeat with both files: exit %d: %s%s", code, stdout, stderr)
+		}
+	})
+
+	// When opencode.jsonc exists without an evo entry (e.g. {}) and paired
+	// opencode.json already defines evo (manual command or disabled: true),
+	// running without --force must refuse with conflict (exit 1) and keep both
+	// files byte-for-byte unchanged rather than shadowing opencode.json; with
+	// --force it writes evo into opencode.jsonc cleanly.
+	t.Run("json_entry_conflicts_when_jsonc_lacks_evo", func(t *testing.T) {
+		setupAgent(t)
+		manualJSON := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"manual\"],\n        \"disabled\": true\n      }\n    }\n  }\n}\n")
+		emptyJSONC := []byte("{}\n")
+		putFile(t, "opencode.json", manualJSON, 0o600)
+		putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
+
+		code, _, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--yes")
+		if code != clerrors.ExitGeneral || !strings.Contains(stderr, "different evo entry") {
+			t.Fatalf("expected conflict when opencode.json has manual disabled entry: exit %d:\n%s", code, stderr)
+		}
+		if !bytes.Equal(fileBytes(t, "opencode.json"), manualJSON) {
+			t.Fatalf("opencode.json modified without --force:\n%s", fileBytes(t, "opencode.json"))
+		}
+		if !bytes.Equal(fileBytes(t, "opencode.jsonc"), emptyJSONC) {
+			t.Fatalf("opencode.jsonc modified without --force:\n%s", fileBytes(t, "opencode.jsonc"))
+		}
+
+		if code, _, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--yes"); code != 0 {
+			t.Fatalf("--force with paired opencode.json entry: exit %d: %s", code, stderr)
+		}
+		if !bytes.Equal(fileBytes(t, "opencode.json"), manualJSON) {
+			t.Errorf("opencode.json modified instead of target opencode.jsonc:\n%s", fileBytes(t, "opencode.json"))
+		}
+		if !holdsEvoEntry(mustClient(t, "opencode"), fileBytes(t, "opencode.jsonc")) {
+			t.Errorf("opencode.jsonc lacks valid evo entry after --force:\n%s", fileBytes(t, "opencode.jsonc"))
+		}
+		code, stdout, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--yes")
+		if code != 0 || !strings.Contains(stdout, "nothing changed") {
+			t.Errorf("repeat after --force: exit %d: %s%s", code, stdout, stderr)
+		}
+
+		// Same evo command in opencode.json but disabled: true must also conflict
+		// without --force when opencode.jsonc is {}.
+		setupAgent(t)
+		disabledSameCmd := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--toolsets\", \"deploy,vm,vpc,disk,image,auth\"],\n        \"disabled\": true\n      }\n    }\n  }\n}\n")
+		putFile(t, "opencode.json", disabledSameCmd, 0o600)
+		putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
+		code, _, stderr = runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--yes")
+		if code != clerrors.ExitGeneral || !strings.Contains(stderr, "different evo entry") {
+			t.Fatalf("expected conflict when opencode.json has disabled: true: exit %d:\n%s", code, stderr)
+		}
+		if !bytes.Equal(fileBytes(t, "opencode.json"), disabledSameCmd) || !bytes.Equal(fileBytes(t, "opencode.jsonc"), emptyJSONC) {
+			t.Fatalf("files modified without --force on disabled entry")
+		}
+
+		// Exact unmodified evo entry in opencode.json beside {} in opencode.jsonc
+		// is already active: nothing changed, neither file rewritten without --force.
+		setupAgent(t)
+		exactJSON := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--toolsets\", \"deploy,vm,vpc,disk,image,auth\"]\n      }\n    }\n  }\n}\n")
+		putFile(t, "opencode.json", exactJSON, 0o600)
+		putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
+		code, stdout, stderr = runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--yes")
+		if code != 0 || !strings.Contains(stdout, "nothing changed") || !bytes.Equal(fileBytes(t, "opencode.json"), exactJSON) || !bytes.Equal(fileBytes(t, "opencode.jsonc"), emptyJSONC) {
+			t.Fatalf("exact entry in opencode.json beside empty opencode.jsonc: exit %d: %s%s", code, stdout, stderr)
+		}
+
+		// User scope pair (~/.config/opencode/opencode.json + opencode.jsonc) behaves the same.
+		home := setupAgent(t)
+		userJSON := filepath.Join(home, ".config", "opencode", "opencode.json")
+		userJSONC := filepath.Join(home, ".config", "opencode", "opencode.jsonc")
+		putFile(t, userJSON, manualJSON, 0o600)
+		putFile(t, userJSONC, emptyJSONC, 0o600)
+		code, _, stderr = runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "user", "--yes")
+		if code != clerrors.ExitGeneral || !strings.Contains(stderr, "different evo entry") {
+			t.Fatalf("expected user-scope conflict: exit %d:\n%s", code, stderr)
+		}
+		if !bytes.Equal(fileBytes(t, userJSON), manualJSON) || !bytes.Equal(fileBytes(t, userJSONC), emptyJSONC) {
+			t.Fatalf("user-scope files modified without --force")
 		}
 	})
 

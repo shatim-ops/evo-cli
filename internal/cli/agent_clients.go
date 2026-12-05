@@ -97,17 +97,29 @@ type clientFile struct {
 }
 
 func (f clientFile) path() (string, error) {
+	path, _, err := f.paths()
+	return path, err
+}
+
+// paths returns the file to write (alt when it is on disk, else rel) and, when
+// alt is chosen and rel is also on disk, rel as the paired base file whose
+// existing evo entry alt would shadow.
+func (f clientFile) paths() (path, shadowed string, err error) {
 	dir, err := f.base.dir()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
+	rel := filepath.Join(dir, filepath.FromSlash(f.rel))
 	if f.alt != "" {
 		alt := filepath.Join(dir, filepath.FromSlash(f.alt))
 		if _, err := os.Lstat(alt); err == nil {
-			return alt, nil
+			if _, err := os.Lstat(rel); err == nil {
+				return alt, rel, nil
+			}
+			return alt, "", nil
 		}
 	}
-	return filepath.Join(dir, filepath.FromSlash(f.rel)), nil
+	return rel, "", nil
 }
 
 // skillFile is where --skill puts the rules: a file all evo's (SKILL.md,
@@ -441,6 +453,17 @@ func (c agentClient) merge(old []byte, e agentconf.Entry) (agentconf.Result, err
 		return agentconf.TOML(old, []string{c.servers, mcpServerName}, e, own)
 	}
 	return agentconf.JSON(old, c.servers, mcpServerName, e, own, c.comments)
+}
+
+// exactMerge compares the entire existing evo entry in old (including user
+// keys such as "disabled") against e, so a paired base file (opencode.json)
+// holding a manual or disabled entry is never silently shadowed when an
+// override file (opencode.jsonc) lacks an evo entry.
+func (c agentClient) exactMerge(old []byte, e agentconf.Entry) (agentconf.Result, error) {
+	if c.format == formatTOML {
+		return c.merge(old, e)
+	}
+	return agentconf.JSONExact(old, c.servers, mcpServerName, e, c.comments)
 }
 
 // ownedKeysFor are the keys evo owns or strips when merging entry e: the keys
