@@ -33,7 +33,10 @@ func processAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	p, err := os.FindProcess(pid)
+	return foundProcessAlive(os.FindProcess(pid))
+}
+
+func foundProcessAlive(p *os.Process, err error) bool {
 	if err != nil {
 		return errors.Is(err, os.ErrPermission)
 	}
@@ -74,5 +77,5 @@ func ownerBusy(dir, id string) bool {
 		return !errors.Is(err, os.ErrNotExist)
 	}
 	defer f.Close()
-	return config.LockFile(f) != nil
+	return config.LockFileShared(f) != nil
 }

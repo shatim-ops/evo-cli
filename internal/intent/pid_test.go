@@ -6,14 +6,18 @@ package intent
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -104,9 +108,9 @@ func TestReceiptOwner(t *testing.T) {
 		}
 	}
 	check(dir, true, false)
-	beforeSend, ok := readReceipt(recordPath(dir, id), id)
-	if !ok || beforeSend.Sent {
-		t.Fatal("expected the original unsent receipt")
+	beforeSend, err := readReceipt(recordPath(dir, id), id)
+	if err != nil || beforeSend.Sent {
+		t.Fatalf("expected the original unsent receipt: %v", err)
 	}
 	beforeSend.Dir = dir
 	done := Intent{Tool: tool, Name: name, Key: key, StartedAt: time.Now()}
@@ -135,13 +139,25 @@ func TestReceiptOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(dir, false, true)
-	final, ok := beforeSend.snapshotOwner(recordPath(dir, id))
-	if !ok || !final.Sent {
-		t.Fatal("a reader that observed the owner's exit missed its last send")
+	final, err := beforeSend.snapshotOwner(recordPath(dir, id))
+	if err != nil || !final.Sent {
+		t.Fatalf("a reader that observed the owner's exit missed its last send: %v", err)
 	}
 	Settle(dir, done, history.Outcome{Result: history.Found}, nil)
+	if _, err := beforeSend.snapshotOwner(recordPath(dir, id)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("re-reading a settled receipt returned %v, want os.ErrNotExist", err)
+	}
 	if left, err := os.ReadDir(dir); err != nil || len(left) != 0 {
 		t.Fatalf("settled receipt left files: %v, %v", left, err)
+	}
+}
+
+func TestProcessLookupError(t *testing.T) {
+	if !foundProcessAlive(nil, os.NewSyscallError("OpenProcess", os.ErrPermission)) {
+		t.Fatal("a process with restricted access was reported as dead")
+	}
+	if foundProcessAlive(nil, os.NewSyscallError("OpenProcess", os.ErrNotExist)) {
+		t.Fatal("a missing process was reported as live")
 	}
 }
 
@@ -154,6 +170,7 @@ func TestLegacyReceiptWithLivePID(t *testing.T) {
 		active bool
 	}{
 		{"recent", time.Now(), true},
+		{"future", time.Now().Add(time.Hour), false},
 		{"expired", time.Now().Add(-25 * time.Hour), false},
 		{"missing time", time.Time{}, false},
 	} {
@@ -167,5 +184,82 @@ func TestLegacyReceiptWithLivePID(t *testing.T) {
 				t.Fatalf("want legacy receipt kept, active=%t: %+v", tt.active, rows)
 			}
 		})
+	}
+}
+
+func TestPendingWithConcurrentReadersOfAbandonedLock(t *testing.T) {
+	pid := deadPID(t)
+	for _, tc := range []struct {
+		name, machine string
+		sent, removed bool
+	}{
+		{name: "sent", sent: true},
+		{name: "unsent on another machine", machine: "another-machine"},
+		{name: "unsent on this machine", removed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := Dir(t.TempDir())
+			in, err := Open(dir, Intent{PID: pid, Machine: tc.machine, Counts: true, Sent: tc.sent})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader, err := os.Create(filepath.Join(dir, in.ID+".lock"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.removed {
+				if err := reader.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// Keep one reader inside the probe while the others scan.
+				defer reader.Close()
+				if err := config.LockFileShared(reader); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var readers sync.WaitGroup
+			start := make(chan struct{})
+			for range 8 {
+				readers.Go(func() {
+					<-start
+					for range 16 {
+						rows := Pending(dir)
+						if tc.removed {
+							if len(rows) != 0 {
+								t.Errorf("abandoned local receipt still pending: %+v", rows)
+								return
+							}
+							continue
+						}
+						if len(rows) != 1 || rows[0].ID != in.ID || rows[0].Sent != tc.sent || rows[0].InFlight() {
+							t.Errorf("want one interrupted receipt with sent=%t, got %+v", tc.sent, rows)
+							return
+						}
+					}
+				})
+			}
+			close(start)
+			readers.Wait()
+			if tc.removed {
+				if left, err := os.ReadDir(dir); err != nil || len(left) != 0 {
+					t.Errorf("abandoned local receipt left files: %v, %v", left, err)
+				}
+			}
+		})
+	}
+}
+
+func TestOwnerBusyWithUnreadableLock(t *testing.T) {
+	dir := t.TempDir()
+	const id = "0123456789abcdef"
+	if ownerBusy(dir, id) {
+		t.Fatal("missing lock reported as busy")
+	}
+	if err := os.Mkdir(filepath.Join(dir, id+".lock"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !ownerBusy(dir, id) {
+		t.Fatal("could not inspect the lock, but the owner was reported as inactive")
 	}
 }

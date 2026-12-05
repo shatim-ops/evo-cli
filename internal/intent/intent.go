@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -522,57 +523,67 @@ func scan(dir string, admit func(string) bool, match func(Intent) bool) (out []I
 		if !ok {
 			continue
 		}
-		if e.Type().IsRegular() && validID(id) {
-			file := recordPath(dir, id)
-			openHere.RLock()
-			in, ok := readReceipt(file, id)
-			in.activeAtRead = openHere.files[file] != nil
-			openHere.RUnlock()
-			if ok {
-				in.Dir = dir
-				in, ok = in.snapshotOwner(file)
-			}
-			if ok {
-				if admit == nil || admit(in.ProjectID) {
-					if match != nil && !match(in) {
-						continue
-					}
-					out = append(out, in)
-				}
-				continue
-			}
+		file := filepath.Join(dir, e.Name())
+		if !e.Type().IsRegular() || !validID(id) {
+			foreign = append(foreign, file)
+			continue
 		}
-		foreign = append(foreign, filepath.Join(dir, e.Name()))
+		openHere.RLock()
+		in, err := readReceipt(file, id)
+		in.activeAtRead = openHere.files[file] != nil
+		openHere.RUnlock()
+		if err == nil {
+			in.Dir = dir
+			in, err = in.snapshotOwner(file)
+		}
+		if err != nil {
+			// Close may remove the receipt between ReadDir and either read.
+			if !errors.Is(err, os.ErrNotExist) {
+				foreign = append(foreign, file)
+			}
+			continue
+		}
+		if (admit == nil || admit(in.ProjectID)) && (match == nil || match(in)) {
+			out = append(out, in)
+		}
 	}
 	return out, foreign
 }
 
-func readReceipt(file, id string) (Intent, bool) {
+func readReceipt(file, id string) (Intent, error) {
 	var in Intent
 	data, err := config.ReadFileNoFollow(file)
-	ok := err == nil && json.Unmarshal(data, &in) == nil && in.ID == id
-	return in, ok
+	if err != nil {
+		return in, err
+	}
+	if err := json.Unmarshal(data, &in); err != nil {
+		return in, err
+	}
+	if in.ID != id {
+		return in, os.ErrInvalid
+	}
+	return in, nil
 }
 
-func (in Intent) snapshotOwner(file string) (Intent, bool) {
+func (in Intent) snapshotOwner(file string) (Intent, error) {
 	if in.activeAtRead || in.Ended || in.Held || !in.Counts || in.Sent {
-		return in, true
+		return in, nil
 	}
 	in.otherActiveAtRead = in.InFlight()
 	if in.otherActiveAtRead {
-		return in, true
+		return in, nil
 	}
 	if !in.OwnerLock && in.PID != os.Getpid() && processAlive(in.PID) {
 		// A PID or wall-clock comparison cannot prove that the original
 		// writer sent nothing. Keep its outcome unknown.
 		in.Counts = false
-		return in, true
+		return in, nil
 	}
 	// The owner may have marked the write and exited after the first read.
 	// Only its final receipt can establish that nothing was sent.
-	final, ok := readReceipt(file, in.ID)
+	final, err := readReceipt(file, in.ID)
 	final.Dir = in.Dir
-	return final, ok
+	return final, err
 }
 
 // Settle removes the earlier intents of the same call as done: a later
