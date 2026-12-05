@@ -20,8 +20,8 @@ import (
 
 // s3Client builds an S3 client from CLOUDRU_S3_ENDPOINT / _ACCESS_KEY /
 // _SECRET_KEY / _REGION or the s3 section of the profile.
-func (s *Registry) s3Client() (*s3.Client, error) {
-	cfg, err := s.s3Config()
+func (s *Registry) s3Client(ctx context.Context) (*s3.Client, error) {
+	cfg, err := s.s3Config(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -29,7 +29,7 @@ func (s *Registry) s3Client() (*s3.Client, error) {
 }
 
 func (s *Registry) handleS3Buckets(ctx context.Context, args map[string]any) (string, bool) {
-	cli, err := s.s3Client()
+	cli, err := s.s3Client(ctx)
 	if err != nil {
 		return errResult(err), true
 	}
@@ -48,7 +48,7 @@ func (s *Registry) handleS3Ls(ctx context.Context, args map[string]any) (string,
 	if err := s3.CheckBucketName(bucket); err != nil {
 		return errResult(err), true
 	}
-	cli, err := s.s3Client()
+	cli, err := s.s3Client(ctx)
 	if err != nil {
 		return errResult(err), true
 	}
@@ -72,7 +72,7 @@ func (s *Registry) handleS3Get(ctx context.Context, args map[string]any) (string
 	if err := s3.CheckBucketName(bucket); err != nil {
 		return errResult(err), true
 	}
-	cli, err := s.s3Client()
+	cli, err := s.s3Client(ctx)
 	if err != nil {
 		return errResult(err), true
 	}
@@ -101,7 +101,7 @@ func (s *Registry) handleS3Get(ctx context.Context, args map[string]any) (string
 // planS3Put plans s3_put (D35, release plan 1.7 F5a): the arguments and
 // the S3 settings of the profile before the question — without keys the
 // upload cannot run, and the refusal came after consent.
-func (s *Registry) planS3Put(_ context.Context, args map[string]any) (*Plan, error) {
+func (s *Registry) planS3Put(ctx context.Context, args map[string]any) (*Plan, error) {
 	bucket := stringArg(args, "bucket")
 	key := stringArg(args, "key")
 	if bucket == "" || key == "" {
@@ -121,7 +121,7 @@ func (s *Registry) planS3Put(_ context.Context, args map[string]any) (*Plan, err
 	} else {
 		data = []byte(stringArg(args, "content"))
 	}
-	cli, err := s.s3Client()
+	cli, err := s.s3Client(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +148,7 @@ func (s *Registry) planS3Rm(ctx context.Context, args map[string]any) (*Plan, er
 	if err := s3.CheckBucketName(bucket); err != nil {
 		return nil, err
 	}
-	cli, err := s.s3Client()
+	cli, err := s.s3Client(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +187,7 @@ func (s *Registry) planS3BucketCreate(ctx context.Context, args map[string]any) 
 	if err := bucketName(bucket); err != nil {
 		return nil, err
 	}
-	cli, err := s.s3Client()
+	cli, err := s.s3Client(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -267,7 +267,7 @@ func (s *Registry) planS3BucketDelete(ctx context.Context, args map[string]any) 
 	if err := s3.CheckBucketName(bucket); err != nil {
 		return nil, err
 	}
-	cli, err := s.s3Client()
+	cli, err := s.s3Client(ctx)
 	if err != nil {
 		return nil, err
 	}

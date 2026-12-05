@@ -1248,15 +1248,8 @@ func (e *Engine) deployAddressState(full *state.File, project string) (*state.Fi
 	if view == nil {
 		return full, project, func() {}
 	}
-	stored := func() []state.LostFloatingIP {
-		marks := make([]state.LostFloatingIP, len(view.LostFloatingIPs))
-		for i, m := range view.LostFloatingIPs {
-			marks[i] = m.Stored()
-		}
-		return marks
-	}
-	before := stored()
-	return view, projectscope.Canonical(project), func() { floatingip.Apply(full, before, stored()) }
+	before := view.StoredAddressMarks()
+	return view, projectscope.Canonical(project), func() { floatingip.Apply(full, before, view.StoredAddressMarks()) }
 }
 
 // giveFloatingIP is AssignFloatingIP with its progress.

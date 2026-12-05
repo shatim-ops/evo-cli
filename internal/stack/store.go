@@ -541,7 +541,7 @@ func LoadJob(id string) (*Job, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(filepath.Join(dir, id+".json"))
+	data, err := config.ReadFileNoFollow(filepath.Join(dir, id+".json"))
 	if os.IsNotExist(err) {
 		// Without the text of the system: on Windows it is English in a
 		// Russian message ("The system cannot find the file specified").

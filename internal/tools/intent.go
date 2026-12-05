@@ -1243,7 +1243,7 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note strin
 	var cur *state.Maker
 	if eng != nil {
 		cur = eng.Maker()
-		defer func() { note += r.pendingAccessHint(in, cur) }()
+		defer func() { note += r.pendingAccessHint(in, eng) }()
 	}
 	started := in.StartedAt.Local().Format("02.01.2006 15:04")
 	if in.Note != "" {

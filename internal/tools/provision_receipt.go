@@ -10,6 +10,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -40,9 +41,9 @@ func (r *Registry) provisionAccessNote(a state.VMAccessLocation) string {
 		"Запрос на создание ВМ %s: файл с паролем для владельца — %s в каталоге настроек evo", quoteCloud(a.Name), a.Path)
 }
 
-// Find the receipt for this exact intent before resolving the active project.
-func (r *Registry) pendingAccessHint(in intent.Intent, maker *state.Maker) string {
-	if in.ID == "" || in.ProjectID == "" || maker == nil || in.Tool != "provision" || !r.admitRecordProject(in.ProjectID) {
+// Return only receipts for this intent and the principal checking its project.
+func (r *Registry) pendingAccessHint(in intent.Intent, checked *engine.Engine) string {
+	if in.ID == "" || in.ProjectID == "" || checked == nil || in.Tool != "provision" || !r.admitRecordProject(in.ProjectID) {
 		return ""
 	}
 	root, ok := r.stateDir()
@@ -53,12 +54,29 @@ func (r *Registry) pendingAccessHint(in intent.Intent, maker *state.Maker) strin
 	if err != nil {
 		return ""
 	}
-	receipts := sf.PendingVMAccess(in.ProjectID, maker, in.ID)
+	project := in.ProjectID
+	if r.projectBound {
+		project = projectscope.Canonical(project)
+		if projectscope.Canonical(checked.Config.ProjectID) != project {
+			return ""
+		}
+		sf = sf.ProjectView(func(id string) bool { return projectscope.Canonical(id) == project })
+	}
+	maker := checked.Maker()
+	receipts := sf.PendingVMAccess(project, maker, in.ID)
 	if len(receipts) == 0 {
 		return ""
 	}
-	eng, err := r.newEngine(nil)
-	if err != nil || eng == nil || eng.Config.ProjectID != in.ProjectID || eng.Maker().VMAccessOwner() != maker.VMAccessOwner() {
+	var eng *engine.Engine
+	if r.projectBound {
+		eng, err = r.engineForRecord(project)
+	} else {
+		eng, err = r.newEngine(nil)
+		if err == nil && eng != nil && eng.Config.ProjectID != project {
+			return ""
+		}
+	}
+	if err != nil || eng == nil || eng.Maker().VMAccessOwner() != maker.VMAccessOwner() {
 		return ""
 	}
 	var note string

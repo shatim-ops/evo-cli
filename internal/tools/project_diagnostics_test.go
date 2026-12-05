@@ -347,7 +347,7 @@ func TestDoctorVMAccessReceipts(t *testing.T) {
 			if mode == "restricted" {
 				other := in
 				other.ProjectID = ownOther
-				if hint := r.pendingAccessHint(other, eng.Maker()); hint != "" {
+				if hint := r.pendingAccessHint(other, eng); hint != "" {
 					t.Fatalf("receipt for a second allowed project with the same owner and intent: %s", hint)
 				}
 			}
@@ -369,14 +369,14 @@ func TestDoctorVMAccessReceipts(t *testing.T) {
 					access = true
 				}
 				if c.Name == "pending operation" {
-					settled = c.Status == CheckOK && ref == wantAccess
+					settled = c.Status == CheckOK && ref
 				}
 			}
 			if failed == wantAccess || access != wantAccess || !settled {
 				t.Fatalf("unexpected VM access diagnostics: %s", raw)
 			}
 			if strings.Contains(raw, foreignID) || strings.Contains(raw, otherKeyID) || strings.Contains(raw, otherAllowedID) ||
-				strings.Contains(raw, ownerID) != wantAccess || strings.Contains(raw, "private-receipt-name") != (mode == "unrestricted") {
+				!strings.Contains(raw, ownerID) || strings.Contains(raw, "private-receipt-name") != (mode == "unrestricted") {
 				t.Fatalf("receipt details in %s diagnostics: %s", mode, raw)
 			}
 		})

@@ -6,6 +6,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/stack"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -369,5 +371,130 @@ func TestStackApplyUsesJobProject(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type stackLifecycleCloud struct {
+	previewCloud
+}
+
+func (c stackLifecycleCloud) ListVMsInProject(ctx context.Context, project string) ([]*provision.VM, error) {
+	return c.CloudAPI.ListVMsInProject(ctx, project)
+}
+
+type stackVMBackend struct {
+	fake                              jsonFake
+	creates, deletes, primaryRequests atomic.Int32
+}
+
+func (vm *stackVMBackend) cloud(t *testing.T, project string) stackLifecycleCloud {
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if project != otherProject {
+			vm.primaryRequests.Add(1)
+			return consentJSON(http.StatusOK, "[]"), nil
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/images":
+			return consentJSON(http.StatusOK, `[{"id":"`+pvImage+`","name":"Ubuntu 22.04","public":true}]`), nil
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+			if r.URL.Query().Get("project_id") != project {
+				t.Errorf("VM list used %s", r.URL)
+			}
+			if vm.creates.Load() == 0 || vm.fake.gone() {
+				return consentJSON(http.StatusOK, "[]"), nil
+			}
+			return consentJSON(http.StatusOK, `[{"id":"`+parityVM+`","name":"web","state":"running"}]`), nil
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
+			var req []provision.CreateVMRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req) != 1 || req[0].ProjectID != project {
+				t.Errorf("VM create has wrong project: %+v, %v", req, err)
+			}
+			vm.creates.Add(1)
+			vm.fake.mu.Lock()
+			vm.fake.fipBound = true
+			vm.fake.mu.Unlock()
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/vms/"+parityVM:
+			if r.URL.Query().Get("project_id") != project {
+				t.Errorf("VM delete used %s", r.URL)
+			}
+			vm.deletes.Add(1)
+			vm.fake.mu.Lock()
+			vm.fake.fipBound = false
+			vm.fake.mu.Unlock()
+		case r.Method == http.MethodGet && (r.URL.Path == "/api/v1/floating-ips" || r.URL.Path == "/api/v1/interfaces" || strings.HasSuffix(r.URL.Path, "/rules")):
+			return consentJSON(http.StatusOK, "[]"), nil
+		}
+		if resp := vm.fake.answer(r); resp != nil {
+			return resp, nil
+		}
+		t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		return consentJSON(http.StatusBadRequest, "{}"), nil
+	})
+	return stackLifecycleCloud{previewCloud{provision.NewCloudRuAdapter(&http.Client{Transport: transport}, "")}}
+}
+
+func TestStackVMProjectLifecycle(t *testing.T) {
+	for _, transport := range []string{"stdio", "SSE"} {
+		for _, defaultProject := range []string{allowedProject, ""} {
+			t.Run(fmt.Sprintf("%s/default-%t", transport, defaultProject != ""), func(t *testing.T) {
+				setupCLI(t)
+				saveProfile(t, "default", defaultProject)
+				t.Setenv("CLOUDRU_IMAGE_ID", pvImage)
+				t.Setenv("CLOUDRU_REGION", pvZone)
+
+				var vm stackVMBackend
+				policy := projectscope.New([]string{allowedProject, otherProject})
+				factory := mcpEngineFactory(policy, startTargets(policy))
+				engineFor := func(over map[string]any) (*engine.Engine, error) {
+					e, err := factory(over)
+					if err != nil {
+						return nil, err
+					}
+					e.Cloud, e.Auth, e.Timings = vm.cloud(t, e.Config.ProjectID), previewToken{}, parityTimings
+					return e, nil
+				}
+				server := func() *mcp.Server {
+					s := mcp.New(engineFor, "test")
+					declareStateDir(s)
+					s.SetProjectPolicy(policy)
+					return s
+				}
+				local := projectServerTransport(t, server(), "stdio", false)
+				call := local
+				if transport == "SSE" {
+					call = projectServerTransport(t, server(), transport, false)
+				}
+				plan := call("stack_plan", map[string]any{"project_id": otherProject, "manifest": map[string]any{"name": "group", "vm": map[string]any{"name": "web"}}})
+				job, _ := parseObject(plan.text)["job_id"].(string)
+				if plan.isErr || job == "" {
+					t.Fatalf("plan: %s", plan.text)
+				}
+				stored, err := stack.LoadJob(job)
+				if err != nil || stored.ProjectID != otherProject {
+					t.Fatalf("planned job for wrong project: %+v, %v", stored, err)
+				}
+				args := map[string]any{"job_id": job}
+				if got := local("stack_apply", args); parseObject(got.text)["status"] != "confirmation_required" || !strings.Contains(got.text, otherProject) {
+					t.Fatalf("apply preview: %s", got.text)
+				}
+				args["confirmed"] = true
+				// Creating a VM with the local deployment key uses stdio.
+				applied := local("stack_apply", args)
+				if applied.isErr || parseObject(applied.text)["status"] != "done" || vm.creates.Load() != 1 {
+					t.Fatalf("apply: %s (VM creates %d)", applied.text, vm.creates.Load())
+				}
+				delete(args, "confirmed")
+				preview := call("stack_destroy", args)
+				if parseObject(preview.text)["status"] != "confirmation_required" || parseObject(preview.text)["project_id"] != otherProject || vm.deletes.Load() != 0 {
+					t.Fatalf("destroy preview: %s (VM deletes %d)", preview.text, vm.deletes.Load())
+				}
+				args["confirmed"] = true
+				got := call("stack_destroy", args)
+				stored, err = stack.LoadJob(job)
+				if got.isErr || parseObject(got.text)["status"] != "destroyed" || err != nil || !stored.Destroyed() || !vm.fake.gone() || vm.deletes.Load() != 1 || vm.primaryRequests.Load() != 0 {
+					t.Fatalf("destroy: %s, stored job %+v (%v), VM gone %t, VM deletes %d, other-project requests %d", got.text, stored, err, vm.fake.gone(), vm.deletes.Load(), vm.primaryRequests.Load())
+				}
+			})
+		}
 	}
 }

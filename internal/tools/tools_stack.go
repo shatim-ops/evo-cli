@@ -1286,7 +1286,7 @@ func (s *Registry) normalizeManifest(ctx context.Context, m *stack.Manifest) ([]
 			return nil
 		}
 		var err error
-		if cli, err = s.s3Client(); err != nil {
+		if cli, err = s.s3Client(ctx); err != nil {
 			return fmt.Errorf(i18n.T("list S3 buckets: %w", "список бакетов S3: %w"), err)
 		}
 		bs, err := cli.ListBuckets(ctx)

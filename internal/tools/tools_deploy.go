@@ -78,6 +78,7 @@ func (s *Registry) loadCallPlan(tool, planID, explicitProject string) (*deploypl
 	if !declared {
 		return nil, errNoStateDir()
 	}
+	explicitProject = projectscope.Canonical(explicitProject)
 	admit := func(project string) bool {
 		return (explicitProject == "" || projectscope.Canonical(project) == explicitProject) && s.admitStoredProject(project)
 	}

@@ -117,6 +117,12 @@ func TestPlanKeepsStoredAddressIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	mark := state.LostFloatingIP{RequestedAt: time.Now().UTC(), ProjectID: strings.ToUpper(project), VMName: plan.VM.Name, Name: plan.VM.Name + "-fip", Attempt: "fixture-receipt"}
+	if _, err := r.loadCallPlan("deploy_apply", plan.PlanID, " "+strings.ToUpper(project)+" "); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.loadCallPlan("deploy_apply", plan.PlanID, faultProject); err == nil {
+		t.Fatal("loaded plan from an unrelated project")
+	}
 	foreign, legacy := mark, mark
 	foreign.ProjectID, legacy.ProjectID = "unavailable", ""
 	path := state.DefaultPath(dir)

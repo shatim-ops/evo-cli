@@ -2342,7 +2342,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	}
 	eng.Cloud.SetToken(tok.Value)
 
-	projectID := eng.Config.ProjectID
+	projectID := firstNonEmptyStr(callProject(ctx), eng.Config.ProjectID)
 	// The zone by its UUID, a name resolved (resolveVMZone), before
 	// anything else is read; the list also names the zone for the network
 	// below.
@@ -2556,7 +2556,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	var access provisionAccess
 	removeFile := true
 	if adopted != nil {
-		access.fileID = adoptRec.VMAccessID(projectID, eng.Maker())
+		access.fileID = adoptRec.VMAccessID(adoptRec.ProjectID, eng.Maker())
 	} else {
 		delivery, err := deliveryFor(mode, filled, filled.KeyUsed, noPublicIP)
 		if err != nil {
@@ -2605,7 +2605,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		// The marks of addresses lost by earlier calls are read first and
 		// this call's own is left (floatingip): no VM is created beside an
 		// address nothing finds.
-		err, werr := withAddressMarks(statePath, func(sf *state.File) (err error) {
+		err, werr := withProvisionAddressMarks(ctx, statePath, func(sf *state.File) (err error) {
 			bootFIP, err = eng.CreateBootFIP(ctx, projectID, region, vmName, sf)
 			return err
 		})
@@ -2633,8 +2633,12 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	var ports state.DeploymentRecord
 	saveState := func(vmID, status, publicIP string) error {
 		return state.Update(statePath, stateLockWait, func(sf *state.File) error {
-			if old := sf.FindDeployment(vmID); s.projectBound && old != nil && !sameCallProject(ctx, old.ProjectID, projectID) {
-				return clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Cannot update the saved deployment.", "Не удалось обновить сохранённое развёртывание."), "")
+			recordProject := projectID
+			if old := sf.FindDeployment(vmID); s.projectBound && old != nil {
+				if !sameCallProject(ctx, old.ProjectID, projectID) {
+					return clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Cannot update the saved deployment.", "Не удалось обновить сохранённое развёртывание."), "")
+				}
+				recordProject = old.ProjectID
 			}
 			rec := state.DeploymentRecord{
 				ID:                 vmID,
@@ -2643,7 +2647,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				VMName:             vmName,
 				CreatedBy:          eng.Maker(),
 				Source:             state.SourceProvision,
-				ProjectID:          projectID,
+				ProjectID:          recordProject,
 				VMFlavor:           flavorID,
 				Region:             region,
 				SSHUser:            sshUser,
@@ -2840,7 +2844,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					// The FIP made after boot is recorded too, so destroy
 					// releases it even when attaching it failed.
 					var ip, id string
-					err, werr := withAddressMarks(statePath, func(sf *state.File) (err error) {
+					err, werr := withProvisionAddressMarks(readCtx, statePath, func(sf *state.File) (err error) {
 						ip, id, err = eng.AssignFloatingIP(readCtx, vm.ID, vmName, projectID, region, sf)
 						return err
 					})
@@ -3163,7 +3167,7 @@ func (s *Registry) handleDestroy(ctx context.Context, args map[string]any) (stri
 	// Nothing to destroy is the answer 'evo destroy' gives, status none and
 	// no question (W5): there is nothing to consent to.
 	if !s.projectBound && liveCaller(ctx) == nil {
-		if eng, err := s.newEngine(nil); err == nil && eng != nil {
+		if eng, err := s.engineFor(ctx, nil); err == nil && eng != nil {
 			if none, ok := eng.NothingToDestroy(); ok {
 				return toJSON(none), false
 			}
@@ -3174,19 +3178,19 @@ func (s *Registry) handleDestroy(ctx context.Context, args map[string]any) (stri
 		func() (string, bool) {
 			// What 'evo destroy' lists before it asks (spec REQ-4): the VM by
 			// name, its floating IP, the port rules and the record.
-			if eng, err := s.newEngine(nil); err == nil && eng != nil {
+			if eng, err := s.engineFor(ctx, nil); err == nil && eng != nil {
 				p, ok, err := eng.DestroyPreview(ctx)
 				if err != nil {
 					return errResult(err), true
 				}
 				if ok {
-					return destroyAnswer(p, s.deploymentProject()), true
+					return destroyAnswer(p, s.deploymentProject(ctx)), true
 				}
 			}
-			return destroyAnswer(confirm.Preview{}, s.deploymentProject()), true
+			return destroyAnswer(confirm.Preview{}, s.deploymentProject(ctx)), true
 		},
 		func() (string, bool) {
-			eng, err := s.newEngine(nil)
+			eng, err := s.engineFor(ctx, nil)
 			if err != nil {
 				return errResult(err), true
 			}
@@ -3273,7 +3277,7 @@ func destroyAnswer(p confirm.Preview, project string) string {
 // destroyLive is 'evo destroy': the engine shows its steps and asks at its
 // gate, with destroyAnswer as the preview (Caller).
 func (s *Registry) destroyLive(ctx context.Context, c *Caller) (string, bool) {
-	eng, err := s.newEngine(nil)
+	eng, err := s.engineFor(ctx, nil)
 	if err != nil {
 		return failed(ctx, err, nil), true
 	}
@@ -3281,7 +3285,7 @@ func (s *Registry) destroyLive(ctx context.Context, c *Caller) (string, bool) {
 	var result engine.DestroyResult
 	err = eng.Destroy(ctx, engine.DestroyOptions{Result: &result, DryRun: c.DryRun,
 		Gate: func(ctx context.Context, p confirm.Preview) (bool, error) {
-			return c.ask(ctx, destroyAnswer(p, s.deploymentProject()), &p)
+			return c.ask(ctx, destroyAnswer(p, s.deploymentProject(ctx)), &p)
 		}})
 	if err != nil {
 		return failed(ctx, err, destroyErrorFields(err, result)), true
@@ -3384,7 +3388,7 @@ func logField(log string) map[string]any {
 // USAGE with the candidates, both without a question (release audit, R-03,
 // R-04, A-004).
 func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any, vmID, name string) (*Plan, error) {
-	eng, err := s.newEngine(nil)
+	eng, err := s.engineFor(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -4761,8 +4765,11 @@ func withProject(will map[string]any, project string) map[string]any {
 
 // deploymentProject is the project of the local deployment destroy would
 // delete: the one in its state record, else the configured one.
-func (s *Registry) deploymentProject() string {
-	eng, err := s.newEngine(nil)
+func (s *Registry) deploymentProject(ctx context.Context) string {
+	if s.projectBound {
+		return callProject(ctx)
+	}
+	eng, err := s.engineFor(ctx, nil)
 	if err != nil || eng == nil {
 		return ""
 	}

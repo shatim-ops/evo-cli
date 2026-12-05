@@ -271,7 +271,25 @@ func (f *File) ProjectView(admit func(string) bool) *File {
 			view.LostFloatingIPs = append(view.LostFloatingIPs, mark)
 		}
 	}
+	for id, attempt := range f.pendingAccess {
+		if admit(attempt.ProjectID) {
+			if view.pendingAccess == nil {
+				view.pendingAccess = map[string]accessAttempt{}
+			}
+			attempt.ProjectID = projectscope.Canonical(attempt.ProjectID)
+			view.pendingAccess[id] = attempt
+		}
+	}
 	return view
+}
+
+// StoredAddressMarks copies receipts with their original on-disk project IDs.
+func (f *File) StoredAddressMarks() []LostFloatingIP {
+	marks := make([]LostFloatingIP, len(f.LostFloatingIPs))
+	for i, m := range f.LostFloatingIPs {
+		marks[i] = m.Stored()
+	}
+	return marks
 }
 
 // FindDeployment returns the first deployment with the given ID, or nil.

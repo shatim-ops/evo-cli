@@ -9,6 +9,8 @@ import (
 	stderrors "errors"
 	"fmt"
 	"maps"
+	"reflect"
+	"slices"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -35,11 +37,14 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name string, drop bool)
 	}
 	var rec *state.DeploymentRecord
 	for _, d := range sf.ActiveDeployments() {
+		if !sameCallProject(ctx, d.ProjectID, eng.Config.ProjectID) {
+			continue
+		}
 		if same, known := d.CreatedBy.MatchRuleOwner(eng.Maker()); known && !same {
 			continue
 		}
 		if d.Source == state.SourceProvision && d.Status == "creating" && d.VMName == name &&
-			d.ProjectID == eng.Config.ProjectID && d.Region == eng.Config.Region {
+			d.Region == eng.Config.Region {
 			rec = d
 		}
 	}
@@ -51,16 +56,23 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name string, drop bool)
 	switch {
 	case stderrors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound:
 		if drop {
-			_ = state.Update(path, stateLockWait, func(sf *state.File) error {
-				if callProject(ctx) != "" {
-					current := sf.FindDeployment(rec.ID)
-					if current == nil || !sameCallProject(ctx, current.ProjectID, rec.ProjectID) || current.VMID != rec.VMID || current.Status != rec.Status {
-						return stderrors.New(i18n.T("deployment changed during lookup", "развёртывание изменилось во время проверки"))
-					}
+			err := state.Update(path, stateLockWait, func(sf *state.File) error {
+				if callProject(ctx) == "" {
+					sf.RemoveDeployment(rec.ID)
+					return nil
 				}
-				sf.RemoveDeployment(rec.ID)
+				i := slices.IndexFunc(sf.Deployments, func(d state.DeploymentRecord) bool {
+					return reflect.DeepEqual(d, *rec)
+				})
+				if i < 0 {
+					return stderrors.New(i18n.T("deployment changed during lookup", "развёртывание изменилось во время проверки"))
+				}
+				sf.Deployments = slices.Delete(sf.Deployments, i, i+1)
 				return nil
 			})
+			if err != nil && callProject(ctx) != "" {
+				return nil, nil, state.UnavailableError(err)
+			}
 		}
 		return nil, nil, nil
 	case err != nil:

@@ -16,10 +16,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deploy"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -366,5 +368,105 @@ func TestProjectDeploymentAddressReceipt(t *testing.T) {
 				t.Fatalf("receipt after update: %s, %+v, %v, projects %v", text, sf, err, b.addressProjects)
 			}
 		})
+	}
+}
+
+func TestProjectProvisionRecoversAddress(t *testing.T) {
+	const zone = "00000000-0000-4000-8000-000000000002"
+	const imageID = "00000000-0000-4000-8000-0000000000a1"
+	const vmID = "00000000-0000-4000-8000-0000000000e1"
+	const addressID = "00000000-0000-4000-8000-0000000000d1"
+	for _, transport := range []string{"stdio", "SSE"} {
+		for _, stage := range []string{"boot", "live"} {
+			t.Run(transport+"/"+stage, func(t *testing.T) {
+				t.Setenv(config.EnvConfigDir, t.TempDir())
+				w := &stateWorld{t: t, dir: t.TempDir()}
+				defaultCloud, cloud := new(stateBackend), new(stateBackend)
+				w.server = New(func(over map[string]any) (*engine.Engine, error) {
+					project, _ := over["ProjectID"].(string)
+					b := defaultCloud
+					switch project {
+					case "", stateEast:
+						project = stateEast
+					case stateWest:
+						b = cloud
+					default:
+						return nil, tools.ErrProjectNotAllowed
+					}
+					return &engine.Engine{Config: config.Config{ProjectID: project, Region: zone, ImageID: imageID, KeyID: "test", Secret: "test"},
+						StateDir: w.dir, Cloud: b, Auth: breakToken{}, Printer: output.NewWithWriter(io.Discard, output.ModeText, false),
+						Timings: engine.Timings{VMPollInterval: time.Millisecond, FIPPollInterval: time.Millisecond}}, nil
+				}, "test")
+				w.server.SetStateDir(w.dir)
+				w.server.SetProjectPolicy(projectscope.New([]string{stateEast, stateWest}))
+				mark := state.LostFloatingIP{Name: "saved-address", VMName: "web", ProjectID: " " + strings.ToUpper(stateWest) + " ", ID: addressID}
+				rec := state.DeploymentRecord{ID: vmID, VMID: vmID, VMName: mark.VMName, Status: "creating", Source: state.SourceProvision, ProjectID: mark.ProjectID, Region: zone}
+				if stage == "live" {
+					mark.VMID = vmID
+				}
+				var rows []state.DeploymentRecord
+				var neighbors []state.LostFloatingIP
+				for _, project := range []string{stateEast, stateOther, ""} {
+					other := mark
+					other.ProjectID = project
+					neighbors = append(neighbors, other)
+					row := rec
+					row.ID, row.VMID, row.ProjectID = "neighbor-"+project, "neighbor-"+project, project
+					rows = append(rows, row)
+				}
+				initial := slices.Clone(rows)
+				if stage == "live" {
+					initial = append(initial, rec)
+				}
+				path := state.DefaultPath(w.dir)
+				if err := state.Write(path, &state.File{Deployments: initial, LostFloatingIPs: append(slices.Clone(neighbors), mark)}); err != nil {
+					t.Fatal(err)
+				}
+				args := map[string]any{"project_id": strings.ToUpper(stateWest), "name": mark.VMName, "image_metadata": map[string]any{"public_key": provisionOwnerKey}}
+				text, _, _ := w.call(transport, "provision", args)
+				if stage == "boot" {
+					mark.Answered = true
+					sf, err := state.Read(path)
+					if !strings.Contains(text, mark.Name) || err != nil || !reflect.DeepEqual(sf.LostFloatingIPs, append(slices.Clone(neighbors), mark)) {
+						t.Fatalf("address question: %s, %+v, %v", text, sf, err)
+					}
+				} else if !strings.Contains(text, "adopts") || !strings.Contains(text, vmID) {
+					t.Fatalf("missing recorded VM in preview: %s", text)
+				}
+				if cloud.vmCreates != 0 || cloud.fipCreates != 0 {
+					t.Fatal("preview created a resource")
+				}
+				address := &provision.FloatingIP{ID: addressID, Name: mark.Name, State: "available", IPAddress: "203.0.113.21"}
+				if stage == "live" {
+					address.State = "in_use"
+					address.VM = json.RawMessage(`{"id":"` + vmID + `"}`)
+				}
+				cloud.addresses = []*provision.FloatingIP{address}
+				args["confirmed"] = true
+				text, failed, _ := w.call(transport, "provision", args)
+				sf, err := state.Read(path)
+				if failed || err != nil || !strings.Contains(text, address.IPAddress) || !reflect.DeepEqual(sf.LostFloatingIPs, neighbors) ||
+					len(sf.Deployments) != len(rows)+1 || !reflect.DeepEqual(sf.Deployments[:len(rows)], rows) || sf.Deployments[len(rows)].FloatingIPID != addressID {
+					t.Fatalf("address recovery: %s, %+v, %v", text, sf, err)
+				}
+				wantCreates := 0
+				if stage == "boot" {
+					wantCreates = 1
+				} else if sf.Deployments[len(rows)].ProjectID != rec.ProjectID {
+					t.Fatal("adoption changed the stored project of the VM access receipt")
+				}
+				if cloud.fipCreates != 0 || cloud.vmCreates != wantCreates || defaultCloud.imageReads+len(defaultCloud.reads)+len(defaultCloud.addressProjects)+defaultCloud.vmCreates+defaultCloud.fipCreates != 0 {
+					t.Fatal("unexpected cloud operations during recovery")
+				}
+				for _, id := range cloud.reads {
+					if id != vmID {
+						t.Fatalf("queried unrelated VM %q", id)
+					}
+				}
+				if len(cloud.addressProjects) == 0 || slices.ContainsFunc(cloud.addressProjects, func(project string) bool { return project != stateWest }) {
+					t.Fatalf("address lookup outside the selected project: %v", cloud.addressProjects)
+				}
+			})
+		}
 	}
 }

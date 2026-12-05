@@ -5,15 +5,33 @@
 package tools
 
 import (
-	"github.com/shatim-ops/evo-cli/internal/config"
-	"github.com/shatim-ops/evo-cli/internal/engine"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/stack"
 )
+
+func TestStackPlanProjectArgument(t *testing.T) {
+	r := New(nil)
+	plan, _ := r.Lookup("stack_plan")
+	args := map[string]any{"manifest": map[string]any{"name": "example"}, "project_id": "second"}
+	if err := CheckArgs(plan, args); err == nil {
+		t.Fatal("unrestricted stack_plan accepted a project override")
+	}
+	r.SetProjectPolicy(projectscope.New([]string{"first", "second"}))
+	plan, _ = r.Lookup("stack_plan")
+	if err := CheckArgs(plan, args); err != nil {
+		t.Fatalf("explicit project: %v", err)
+	}
+	args["project_id"] = " "
+	if err := CheckArgs(plan, args); err == nil {
+		t.Fatal("empty explicit project accepted")
+	}
+}
 
 func TestStackExecutionReloadsJob(t *testing.T) {
 	stackHome(t)
