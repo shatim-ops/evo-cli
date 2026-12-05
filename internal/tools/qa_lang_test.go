@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -42,13 +43,46 @@ import (
 // not make it a command or a service response.
 var contractionMarks = strings.NewReplacer("'", "", "’", "")
 
-var commandOrURL = sync.OnceValue(func() *regexp.Regexp {
-	commands := []string{"helm install", "get pods -A", "docker login", "evo stack apply", "evo project use", "evo project list", "evo tools describe", "evo s3 keys create", "evo cleanup receipts", "evo cleanup resolve", "evo configure", "evo login"}
+var documentedHeading = regexp.MustCompile(`(?m)^## (evo \S[^\r\n]*)$`)
+
+var knownCLICommands = sync.OnceValue(func() []string {
+	seen := map[string]bool{}
+	var commands []string
+	add := func(cmd string) {
+		cmd = strings.TrimSpace(cmd)
+		if cmd != "" && !seen[cmd] {
+			seen[cmd] = true
+			commands = append(commands, cmd)
+		}
+	}
+	for _, cmd := range []string{"helm install", "kubectl get pods -A", "get pods -A", "docker compose up", "compose up", "docker login", "evo stack apply", "evo project use", "evo project list", "evo tools describe", "evo tools list", "evo tools call", "evo s3 keys create", "evo cleanup receipts", "evo cleanup resolve", "evo configure", "evo login"} {
+		add(cmd)
+	}
 	for name := range cliSpecs {
-		commands = append(commands, cliCommand(name))
+		add(cliCommand(name))
+	}
+	if data, err := os.ReadFile(filepath.Join("..", "..", "docs", "commands.md")); err == nil {
+		for _, m := range documentedHeading.FindAllSubmatch(data, -1) {
+			add(string(m[1]))
+		}
 	}
 	sort.Slice(commands, func(i, j int) bool { return len(commands[i]) > len(commands[j]) })
-	return regexp.MustCompile(`https?://\S+|\b(?:` + strings.Join(commands, "|") + `)\b`)
+	var subPaths []string
+	escaped := make([]string, 0, len(commands)+1)
+	for _, cmd := range commands {
+		escaped = append(escaped, regexp.QuoteMeta(cmd))
+		if rest, ok := strings.CutPrefix(cmd, "evo "); ok && rest != "" {
+			subPaths = append(subPaths, regexp.QuoteMeta(rest))
+		}
+	}
+	if len(subPaths) > 0 {
+		escaped = append(escaped, `evo(?:\s+--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=[A-Za-z0-9._:,/=-]+)?)+(?:\s+(?:`+strings.Join(subPaths, "|")+`))`)
+	}
+	return escaped
+})
+
+var commandOrURL = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`https?://\S+|\b(?:` + strings.Join(knownCLICommands(), "|") + `)\b`)
 })
 
 // foreignRE is the text of the API, of Go and of the S3 library a message
@@ -70,11 +104,11 @@ func englishPhraseInCLIText(s string) string {
 	s = commandOrURL().ReplaceAllString(foreignRE.ReplaceAllString(s, " · "), " · ")
 	var run []string
 	for _, tok := range strings.Fields(s) {
-		core := strings.TrimLeft(tok, "([{«\"'`")
+		core := strings.TrimLeft(tok, "<([{«\"'`")
 		if core != tok {
 			run = nil
 		}
-		trimmed := strings.TrimRight(core, ",.;:!?)]}…»\"'`")
+		trimmed := strings.TrimRight(core, ">,.;:!?)]}…»\"'`")
 		if plainWord(contractionMarks.Replace(trimmed)) {
 			run = append(run, trimmed)
 			if len(run) >= 2 {
@@ -90,10 +124,12 @@ func englishPhraseInCLIText(s string) string {
 	for _, seg := range strings.Split(s, ": ") {
 		// A generic heading does not localize a one-word diagnosis. Ignore
 		// identifiers and status codes; inspect only the human-readable words.
-		if rest, ok := strings.CutPrefix(seg, "Ошибка "); ok && !hasCyrillic(rest) {
-			for _, word := range strings.Fields(rest) {
-				if plainWord(word) {
-					return word
+		for _, heading := range []string{"Ошибка ", "Сбой "} {
+			if rest, ok := strings.CutPrefix(seg, heading); ok && !hasCyrillic(rest) {
+				for _, word := range strings.Fields(rest) {
+					if plainWord(word) {
+						return word
+					}
 				}
 			}
 		}
@@ -125,7 +161,7 @@ var cloudSegment = regexp.MustCompile(`^(?:[\w.-]+ API \d{3}|HTTP \d{3})$`)
 
 // Registered product names occur verbatim in localized CLI output.
 var apiProductName = regexp.MustCompile(`\b(?:Managed Kubernetes|Container Apps?|Kafka|Redis|Certificate Manager|Let's Encrypt|Object Storage|Evolution DNS)\b`)
-var serviceLabel = regexp.MustCompile(`^[\w.-]+ API$`)
+var serviceLabel = regexp.MustCompile(`^(?:Organization|[a-z][a-z0-9._-]*) API$`)
 var requestIDSuffix = regexp.MustCompile(requestIDNamed.String() + "$")
 var transportStatus = regexp.MustCompile(`^API (?:returned status \d{3}(?: after \d+ retries)?|вернул статус \d{3}(?: после \d+ повторов)?)$`)
 
@@ -311,6 +347,363 @@ func plainWord(w string) bool {
 	return true
 }
 
+var cliArgToken = regexp.MustCompile(`^(?:--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=\S+)?|<[A-Za-z0-9_|.-]+>|[A-Za-z0-9][A-Za-z0-9._:,/=-]*)$`)
+
+type docCmdSpec struct {
+	runnable bool
+	minPos   int
+	maxPos   int               // -1 means unlimited
+	flags    map[string]string // flag name -> pflag value type ("bool", "int", "string", ...)
+}
+
+var (
+	docSectionSplit = regexp.MustCompile(`(?m)^## (evo[^\r\n]*)\r?\n`)
+	docOptionsBlock = regexp.MustCompile("(?s)### Options[^\\n]*\\n\\n```\\n(.*?)\\n```")
+	docOptionLine   = regexp.MustCompile(`^\s*(?:(-[A-Za-z0-9]),\s*)?--([A-Za-z0-9_-]+)(?:\s+(\S+))?\s{2,}`)
+)
+
+func arityFromDocUse(cmdPath, useLine string) (minPos, maxPos int) {
+	rest := strings.TrimSpace(strings.TrimPrefix(useLine, cmdPath))
+	if rest == "" {
+		return 0, 0
+	}
+	fields := strings.Fields(rest)
+	for i := 0; i < len(fields); i++ {
+		f := fields[i]
+		switch {
+		case f == "[flags]" || f == "[command]" || f == "[commands]":
+			continue
+		case strings.HasPrefix(f, "--") || strings.HasPrefix(f, "-"):
+			if !strings.Contains(f, "=") && i+1 < len(fields) && strings.HasPrefix(fields[i+1], "<") {
+				i++
+			}
+			continue
+		case strings.Contains(f, "..."):
+			if strings.HasPrefix(f, "[") {
+				return minPos, -1
+			}
+			return minPos + 1, -1
+		case strings.HasPrefix(f, "["):
+			maxPos++
+		default:
+			minPos++
+			maxPos++
+		}
+	}
+	return minPos, maxPos
+}
+
+var documentedCommandSpecs = sync.OnceValue(func() map[string]docCmdSpec {
+	specs := map[string]docCmdSpec{}
+	data, err := os.ReadFile(filepath.Join("..", "..", "docs", "commands.md"))
+	if err != nil {
+		return specs
+	}
+	src := strings.ReplaceAll(string(data), "\r\n", "\n")
+	matches := docSectionSplit.FindAllStringSubmatchIndex(src, -1)
+	for idx, m := range matches {
+		name := strings.TrimSpace(src[m[2]:m[3]])
+		bodyStart := m[1]
+		bodyEnd := len(src)
+		if idx+1 < len(matches) {
+			bodyEnd = matches[idx+1][0]
+		}
+		body := src[bodyStart:bodyEnd]
+		hasChild := strings.Contains(body, "* ["+name+" ")
+		runnable := name != "evo" && !(hasChild && !strings.Contains(body, "### Synopsis"))
+
+		minPos, maxPos := 0, 0
+		useRe := regexp.MustCompile("(?m)```\\n(" + regexp.QuoteMeta(name) + "(?: [^\\n]*)?)\\n```")
+		if um := useRe.FindStringSubmatch(body); um != nil {
+			minPos, maxPos = arityFromDocUse(name, um[1])
+		}
+		flags := map[string]string{"h": "bool", "help": "bool"}
+		for _, om := range docOptionsBlock.FindAllStringSubmatch(body, -1) {
+			for _, line := range strings.Split(om[1], "\n") {
+				if fm := docOptionLine.FindStringSubmatch(line); fm != nil {
+					valType := fm[3]
+					if valType == "" {
+						valType = "bool"
+					}
+					flags[fm[2]] = valType
+					if fm[1] != "" {
+						flags[strings.TrimPrefix(fm[1], "-")] = valType
+					}
+				}
+			}
+		}
+		specs[name] = docCmdSpec{
+			runnable: runnable,
+			minPos:   minPos,
+			maxPos:   maxPos,
+			flags:    flags,
+		}
+	}
+	return specs
+})
+
+func tokenizeSimpleShell(s string) ([]string, bool) {
+	var out []string
+	var b strings.Builder
+	inSingle, inDouble := false, false
+	flush := func() {
+		if b.Len() > 0 {
+			out = append(out, b.String())
+			b.Reset()
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\'' && !inDouble:
+			inSingle = !inSingle
+		case c == '"' && !inSingle:
+			inDouble = !inDouble
+		case c == '<' && !inSingle && !inDouble:
+			if j := strings.IndexByte(s[i:], '>'); j >= 0 {
+				b.WriteString(s[i : i+j+1])
+				i += j
+				continue
+			}
+			b.WriteByte(c)
+		case (c == ' ' || c == '\t') && !inSingle && !inDouble:
+			flush()
+		default:
+			b.WriteByte(c)
+		}
+	}
+	if inSingle || inDouble {
+		return nil, false
+	}
+	flush()
+	return out, true
+}
+
+func validDocFlagValue(flagType, val string) bool {
+	if val == "" || !cliArgToken.MatchString(val) {
+		return false
+	}
+	switch flagType {
+	case "bool", "boolSlice":
+		_, err := strconv.ParseBool(val)
+		return err == nil
+	case "int", "int32", "int64", "count":
+		_, err := strconv.ParseInt(val, 0, 64)
+		return err == nil
+	case "uint", "uint32", "uint64":
+		_, err := strconv.ParseUint(val, 0, 64)
+		return err == nil
+	case "float32", "float64":
+		_, err := strconv.ParseFloat(val, 64)
+		return err == nil
+	default:
+		return true
+	}
+}
+
+func isValidDocEvoCommand(s string) bool {
+	if strings.ContainsAny(s, ";|&\r\n") {
+		return false
+	}
+	toks, ok := tokenizeSimpleShell(s)
+	if !ok || len(toks) < 2 || toks[0] != "evo" {
+		return false
+	}
+	specs := documentedCommandSpecs()
+	cmdPath := "evo"
+	spec, ok := specs[cmdPath]
+	if !ok {
+		return false
+	}
+	var pos []string
+	restMode := false
+	sawHelp := false
+	argv := toks[1:]
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if a == "--" {
+			for _, p := range argv[i+1:] {
+				if !cliArgToken.MatchString(p) {
+					return false
+				}
+				pos = append(pos, p)
+			}
+			break
+		}
+		if !restMode && strings.HasPrefix(a, "-") && a != "-" && !strings.HasPrefix(a, "---") {
+			trimmedFlag := strings.TrimLeft(a, "-")
+			name, val, hasVal := strings.Cut(trimmedFlag, "=")
+			if !strings.HasPrefix(a, "--") && len(name) != 1 {
+				return false
+			}
+			if name == "help" || name == "h" {
+				if hasVal {
+					if _, err := strconv.ParseBool(val); err != nil {
+						return false
+					}
+				}
+				sawHelp = true
+				continue
+			}
+			flagType, exists := spec.flags[name]
+			if !exists {
+				return false
+			}
+			if hasVal {
+				if !validDocFlagValue(flagType, val) {
+					return false
+				}
+				continue
+			}
+			if flagType != "bool" {
+				if i+1 >= len(argv) || !validDocFlagValue(flagType, argv[i+1]) {
+					return false
+				}
+				i++
+			}
+			continue
+		}
+		if !restMode && len(pos) == 0 {
+			candidate := cmdPath + " " + a
+			if subSpec, exists := specs[candidate]; exists {
+				cmdPath = candidate
+				spec = subSpec
+				continue
+			}
+		}
+		if !cliArgToken.MatchString(a) {
+			return false
+		}
+		pos = append(pos, a)
+		if spec.maxPos < 0 {
+			restMode = true
+		}
+	}
+	if cmdPath == "evo" {
+		return false
+	}
+	if sawHelp {
+		return len(pos) == 0 || (len(pos) >= spec.minPos && (spec.maxPos < 0 || len(pos) <= spec.maxPos))
+	}
+	if !spec.runnable {
+		return false
+	}
+	return len(pos) >= spec.minPos && (spec.maxPos < 0 || len(pos) <= spec.maxPos)
+}
+
+func isVerbatimCommandOrURL(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	trimmed = strings.TrimRight(trimmed, ".,;")
+	trimmed = strings.TrimSpace(trimmed)
+	for _, pair := range [][2]string{{"`", "`"}, {"'", "'"}, {"\"", "\""}, {"«", "»"}, {"(", ")"}} {
+		if strings.HasPrefix(trimmed, pair[0]) && strings.HasSuffix(trimmed, pair[1]) && len(trimmed) >= len(pair[0])+len(pair[1]) {
+			trimmed = strings.TrimSpace(trimmed[len(pair[0]) : len(trimmed)-len(pair[1])])
+		}
+	}
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
+		return !strings.ContainsAny(trimmed, " \t\r\n")
+	}
+	switch trimmed {
+	case "helm install", "kubectl get pods -A", "get pods -A", "docker compose up", "compose up", "docker login":
+		return true
+	}
+	if strings.HasPrefix(trimmed, "evo ") {
+		return isValidDocEvoCommand(trimmed)
+	}
+	return false
+}
+
+func TestQA11_CloudSegment(t *testing.T) {
+	for _, tc := range []struct {
+		seg  string
+		want bool
+	}{
+		{"dns API 500", true},
+		{"container-apps API 499", true},
+		{"artifact-registry API 502", true},
+		{"HTTP 500", true},
+		{"HTTP 499", true},
+		{"Request failed", false},
+		{"Failed", false},
+		{"Cannot load example", false},
+		{"Instance type by resources not found", false},
+		{"Object name cannot be empty", false},
+		{"Ошибка Request failed", false},
+		{"Ошибка: Request failed", false},
+		{"Request failed: ошибка", false},
+		{"«Request failed»", false},
+		{`{"error":"refused"}`, false},
+		{"API_ERROR", false},
+		{"Organization API", false},
+		{"API returned status 500", false},
+	} {
+		if got := cloudSegment.MatchString(tc.seg); got != tc.want {
+			t.Errorf("cloudSegment.MatchString(%q) = %v, want %v", tc.seg, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		name, reason, msg, want string
+	}{
+		{"bare-request-failed", clerrors.CodeAPIError, "Request failed", "Request failed"},
+		{"request-failed-before-http", clerrors.CodeAPIError, "Request failed: HTTP 500: fixture", "Request failed"},
+		{"cyrillic-space-request-failed", clerrors.CodeUsage, "Ошибка Request failed", "Request failed"},
+		{"cyrillic-colon-request-failed", clerrors.CodeAPIError, "Ошибка: Request failed", "Request failed"},
+		{"request-failed-colon-cyrillic", clerrors.CodeAPIError, "Request failed: не удалось прочитать", "Request failed"},
+		{"cyrillic-angle-request-failed", clerrors.CodeAPIError, "Ошибка <Request failed>: HTTP 500: fixture", "Request failed"},
+		{"english-verb-api-label", clerrors.CodeAPIError, "Request API: Ошибка: HTTP 500: fixture", "Request API"},
+		{"bare-guillemet-quote", clerrors.CodeAPIError, "«Request failed»", "missing Russian context"},
+		{"bare-english-cloud-text", clerrors.CodeNotFound, "Instance type by resources not found", "missing Russian context"},
+		{"unquoted-cloud-reply-after-frame", clerrors.CodeAPIError, "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: Instance type by resources not found", "Instance type by resources not found"},
+		{"quoted-cloud-reply-in-ru-frame", clerrors.CodeAPIError, "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: «Instance type by resources not found»", ""},
+		{"wrapped-quoted-cloud-reply-in-ru-frame", clerrors.CodeAPIError, "список DNS-записей: Cloud.ru отклонил запрос (dns API 500). Ответ облака: «Request failed»", ""},
+		{"quoted-service-reply-in-ru-frame", clerrors.CodeAPIError, "Сервис ответил: «Request failed»", ""},
+		{"single-word-english-segment-compose", clerrors.CodeComposeInvalid, "Failed: в compose-файле ошибка YAML", "Failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := answerLanguageIssue(i18n.RU, tc.reason, "error", tc.msg, nil); got != tc.want {
+				t.Errorf("RU/%s %q: got %q, want %q", tc.reason, tc.msg, got, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, hint, want string
+	}{
+		{"command-only-hint", "evo login", ""},
+		{"command-with-arg-hint", "evo vm get my-vm", ""},
+		{"command-with-check-vm-name-hint", "evo vm get check", ""},
+		{"command-with-flag-and-arg-hint", "evo vm get web --json", ""},
+		{"command-with-bool-flag-true-hint", "evo vm get web --json=true", ""},
+		{"command-with-bool-flag-false-hint", "evo vm get web --json=false", ""},
+		{"command-with-global-flag-before-subcommand-hint", "evo --json vm get web", ""},
+		{"command-with-invalid-bool-flag-value-rejected", "evo vm get web --json=expired", "missing Russian context"},
+		{"command-with-unknown-flag-rejected", "evo vm get web --format json", "missing Russian context"},
+		{"command-from-docs-ar-hint", "evo ar get my-registry", ""},
+		{"quoted-command-only-hint", "`evo vm list`.", ""},
+		{"empty-hint-rejected", "", "missing Russian context"},
+		{"whitespace-hint-rejected", "   ", "missing Russian context"},
+		{"call-tools-prose-hint", "call tools", "call tools"},
+		{"command-no-args-with-extra-word-expired", "evo login expired", "missing Russian context"},
+		{"command-followed-by-prose-hint", "evo login failed", "missing Russian context"},
+		{"command-followed-by-two-word-prose-hint", "evo login and retry", "and retry"},
+		{"english-phrase-hint", "Request failed", "Request failed"},
+		{"single-word-english-hint", "Retry!", "missing Russian context"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := answerLanguageIssue(i18n.RU, clerrors.CodeAuthFailed, "hint", tc.hint, nil); got != tc.want {
+				t.Errorf("RU hint %q: got %q, want %q", tc.hint, got, tc.want)
+			}
+		})
+	}
+	if got := answerLanguageIssue(i18n.EN, clerrors.CodeUsage, "hint", "   ", nil); got == "" {
+		t.Error("EN whitespace-only hint must fail")
+	}
+}
+
 func TestQA11_APIErrorLanguageBoundary(t *testing.T) {
 	for _, tc := range []struct{ message, wantEnglish string }{
 		{"Cannot load example: HTTP 500: fixture", "Cannot load example"},
@@ -448,38 +841,47 @@ func TestQA11_RefusalWorlds(t *testing.T) {
 	for _, lang := range []string{i18n.RU, i18n.EN} {
 		t.Run(lang, func(t *testing.T) {
 			i18n.SetLang(lang)
-			check := func(t *testing.T, text string, failed bool, code string) {
+			check := func(t *testing.T, text string, failed bool, code string, callArgs map[string]any) {
 				t.Helper()
-				var r struct{ Reason, Error, Hint string }
-				if err := json.Unmarshal([]byte(text), &r); err != nil {
+				var m map[string]any
+				if err := json.Unmarshal([]byte(text), &m); err != nil {
 					t.Fatal(err)
 				}
-				if !failed || r.Reason == "" || (code != "" && r.Reason != code) || r.Error == "" {
+				reason, _ := m["reason"].(string)
+				errMsg, _ := m["error"].(string)
+				if !failed || reason == "" || (code != "" && reason != code) || errMsg == "" {
 					t.Fatalf("unexpected tool response: %s", text)
 				}
-				if issue := apiLanguageIssue(lang, apiErrorPrefix(r.Error)); issue != "" {
-					t.Errorf("%s error %q: %s", r.Reason, r.Error, issue)
+				if issue := apiLanguageIssue(lang, apiErrorPrefix(errMsg)); issue != "" {
+					t.Errorf("%s error %q: %s", reason, errMsg, issue)
 				}
-				if r.Hint != "" && ((lang == i18n.RU) != hasCyrillic(r.Hint) || answerLanguageIssue(lang, r.Reason, "hint", r.Hint, nil) != "") {
-					t.Errorf("%s hint in wrong language: %q", r.Reason, r.Hint)
+				for field, val := range answerLanguageFields(m) {
+					if issue := answerLanguageIssue(lang, reason, field, val, callArgs); issue != "" {
+						t.Errorf("%s %s %q: %s", reason, field, val, issue)
+					}
+					if field != "error" && !(lang == i18n.RU && isVerbatimCommandOrURL(val)) && (lang == i18n.RU) != hasCyrillic(val) {
+						t.Errorf("%s %s in wrong language: %q", reason, field, val)
+					}
 				}
 			}
 			t.Run("dns-service-body", func(t *testing.T) {
 				rt := &contractRT{kind: "500text"}
 				r := contractReg(t, rt)
-				_, text, failed := callNamed(t, r, "dns_record_create", map[string]any{
+				args := map[string]any{
 					"zone_id": contractID, "name": "web", "record_type": "a", "value": "192.0.2.1", "type": "public",
-				})
+				}
+				_, text, failed := callNamed(t, r, "dns_record_create", args)
 				if reqs := rt.take(); len(reqs) == 0 || contractWrites(reqs) != 0 || !strings.Contains(text, "dns API 500: Request failed") {
 					t.Fatalf("expected the preflight read and its verbatim service response: %v, %s", reqs, text)
 				}
-				check(t, text, failed, clerrors.CodeAPIError)
+				check(t, text, failed, clerrors.CodeAPIError, args)
 			})
 			t.Run("container-read-status", func(t *testing.T) {
 				rt := &contractRT{kind: "500text"}
 				r := contractReg(t, rt)
-				_, text, failed := callNamed(t, r, "ca_get", map[string]any{"name": "web"})
-				check(t, text, failed, clerrors.CodeAPIError)
+				args := map[string]any{"name": "web"}
+				_, text, failed := callNamed(t, r, "ca_get", args)
+				check(t, text, failed, clerrors.CodeAPIError, args)
 				var result struct{ Error string }
 				want := "container-apps API 500: Request failed"
 				if lang == i18n.RU {
@@ -496,33 +898,68 @@ func TestQA11_RefusalWorlds(t *testing.T) {
 				if reqs := rt.take(); len(reqs) == 0 || contractWrites(reqs) != 0 || !strings.Contains(text, "Organization API: HTTP 500") {
 					t.Fatalf("expected the organization's empty 500 on the project list: %v, %s", reqs, text)
 				}
-				check(t, text, failed, clerrors.CodeAPIError)
+				check(t, text, failed, clerrors.CodeAPIError, nil)
 			})
 			t.Run("container-apps-499", func(t *testing.T) {
 				rt := &contractRT{kind: "ca499"}
 				r := contractReg(t, rt)
-				_, text, failed := callNamed(t, r, "ca_deploy", map[string]any{"name": "web", "image": "example.invalid/app", "confirmed": true})
-				if writes := contractWrites(rt.take()); writes != 1 || !strings.Contains(text, "Instance type by resources not found") {
+				args := map[string]any{"name": "web", "image": "example.invalid/app", "confirmed": true}
+				_, text, failed := callNamed(t, r, "ca_deploy", args)
+				if writes := contractWrites(rt.take()); writes != 1 || !strings.Contains(text, "499") || !strings.Contains(text, "Instance type by resources not found") {
 					t.Fatalf("expected the quoted 499 from the create, writes=%d: %s", writes, text)
 				}
-				check(t, text, failed, "")
+				var r499 struct{ Reason string }
+				if err := json.Unmarshal([]byte(text), &r499); err != nil || (r499.Reason != clerrors.CodeNotFound && r499.Reason != clerrors.CodeUsage) {
+					t.Fatalf("unexpected 499 reason %q in %s", r499.Reason, text)
+				}
+				check(t, text, failed, "", args)
 			})
 			t.Run("vm-timeout", func(t *testing.T) {
-				text, failed, _, _ := provisionRun(t, context.Background(), &progressCloud{states: []string{"creating"}}, false, output.ModeJSON, 20*time.Millisecond, nil)
+				text, failed, seen, _ := provisionRun(t, context.Background(), &progressCloud{states: []string{"creating"}}, true, output.ModeText, 20*time.Millisecond, nil)
 				var r struct{ Status string }
 				if err := json.Unmarshal([]byte(text), &r); err != nil || r.Status != "timeout" {
 					t.Fatalf("expected VM timeout, got %s", text)
 				}
-				check(t, text, failed, clerrors.CodeVMProvisionFailed)
+				check(t, text, failed, clerrors.CodeVMProvisionFailed, map[string]any{"name": "web"})
+				if strings.TrimSpace(seen) == "" {
+					t.Fatal("expected CLI progress and timeout hint output")
+				}
+				for _, line := range strings.Split(strings.TrimSpace(seen), "\n") {
+					line = strings.TrimSpace(line)
+					if line == "" {
+						continue
+					}
+					if issue := answerLanguageIssue(lang, clerrors.CodeVMProvisionFailed, "hint", line, map[string]any{"name": "web"}); issue != "" {
+						t.Errorf("timeout progress/hint line %q: %s", line, issue)
+					}
+				}
 			})
 			t.Run("invalid-compose", func(t *testing.T) {
-				path := filepath.Join(t.TempDir(), "compose.yaml")
-				if err := os.WriteFile(path, []byte("services: ["), 0600); err != nil {
-					t.Fatal(err)
+				for _, tc := range []struct {
+					name, content string
+				}{
+					{"malformed-yaml", "services: ["},
+					{"empty-services", "services: {}\n"},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						path := filepath.Join(t.TempDir(), "compose.yaml")
+						if err := os.WriteFile(path, []byte(tc.content), 0600); err != nil {
+							t.Fatal(err)
+						}
+						rt := &contractRT{kind: "200"}
+						r := contractRegCfg(t, rt, func(c *config.Config) { c.ComposeFile = path })
+						args := map[string]any{"compose_file": path}
+						_, text, failed := callNamed(t, r, "deploy", args)
+						if reqs := rt.take(); len(reqs) != 0 {
+							t.Fatalf("invalid compose must fail before any cloud call, got %v", reqs)
+						}
+						var res struct{ Hint string }
+						if err := json.Unmarshal([]byte(text), &res); err != nil || res.Hint == "" {
+							t.Fatalf("expected actionable compose hint, got %s", text)
+						}
+						check(t, text, failed, clerrors.CodeComposeInvalid, args)
+					})
 				}
-				r := contractRegCfg(t, &contractRT{kind: "200"}, func(c *config.Config) { c.ComposeFile = path })
-				_, text, failed := callNamed(t, r, "deploy", map[string]any{"compose_file": path})
-				check(t, text, failed, clerrors.CodeComposeInvalid)
 			})
 		})
 	}
@@ -534,6 +971,8 @@ func TestQA11_ShortInstructionsAndVerbatimValues(t *testing.T) {
 		reject           bool
 	}{
 		{"short-hint", i18n.RU, "Проверьте конфигурацию. Retry now.", true},
+		{"single-word-english-hint", i18n.RU, "Retry!", true},
+		{"bare-http-in-hint", i18n.RU, "HTTP 500: Request failed", true},
 		{"different-error", i18n.RU, "Создание прервано: access denied", true},
 		{"short-next", i18n.RU, "Reconnect later!", true},
 		{"resource-name", i18n.RU, "Диск «Blue Rocket» уже существует.", false},
@@ -584,6 +1023,7 @@ func TestQA11_OwnDiagnosticsInRussian(t *testing.T) {
 		"Ошибка can't load: HTTP 500: body",
 		"Ошибка vm_id missing: HTTP 500: body",
 		"Ошибка timeout: HTTP 500: body",
+		"Сбой timeout: HTTP 500: body",
 	} {
 		t.Run(text, func(t *testing.T) {
 			if englishPhrase(text) == "" {
@@ -722,6 +1162,12 @@ func answerLanguageFields(m map[string]any) map[string]string {
 
 func answerLanguageIssue(lang, reason, field, text string, args map[string]any) string {
 	orig := text
+	if strings.TrimSpace(orig) == "" {
+		if lang == i18n.RU {
+			return "missing Russian context"
+		}
+		return "empty " + field
+	}
 	// A quoted argument or an array of user-supplied names retains its
 	// language. Never strip individual letters or spaces out of evo's words.
 	for _, a := range args {
@@ -753,6 +1199,41 @@ func answerLanguageIssue(lang, reason, field, text string, args map[string]any) 
 	}
 	if field == "error" {
 		if strings.TrimSpace(orig) != "" && !hasCyrillic(text) {
+			return "missing Russian context"
+		}
+		if phrase := englishPhraseInCLIText(text); phrase != "" {
+			return phrase
+		}
+		frameHasCyrillic := hasCyrillic(text)
+		for rest := text; rest != ""; {
+			var seg string
+			seg, rest, _ = cutErrorSegment(rest)
+			seg = strings.TrimSpace(seg)
+			if seg == "" || hasCyrillic(seg) || strings.Contains(seg, ",") || isVerbatimCommandOrURL(seg) {
+				continue
+			}
+			if frameHasCyrillic && isAllowedProductSegment(seg) {
+				continue
+			}
+			cleaned := commandOrURL().ReplaceAllString(apiProductName.ReplaceAllString(seg, " "), " ")
+			for _, tok := range strings.Fields(cleaned) {
+				w := strings.Trim(tok, "<([{«\"'`>,.;:!?)]}…»")
+				plain := contractionMarks.Replace(w)
+				if plainWord(plain) && unicode.IsUpper(rune(plain[0])) {
+					return seg
+				}
+			}
+		}
+		return ""
+	}
+	if field == "hint" || field == "cleanup_hint" || field == "next" || field == "note" || field == "warning" {
+		if strings.TrimSpace(text) != "" && !hasCyrillic(text) {
+			if isVerbatimCommandOrURL(text) {
+				return ""
+			}
+			if phrase := englishPhraseInCLIText(text); phrase != "" {
+				return phrase
+			}
 			return "missing Russian context"
 		}
 		return englishPhraseInCLIText(text)
@@ -807,30 +1288,46 @@ func walkLang(t *testing.T, lang, kind string, edit func(*config.Config)) (bad m
 		if reason == "" {
 			reason = fmt.Sprint("status ", m["status"])
 		}
-		for field, s := range answerLanguageFields(m) {
-			what := answerLanguageIssue(lang, reason, field, s, c.args)
+		recordIssue := func(field, rsn, s, what string) {
 			if what == "" {
-				continue
+				return
 			}
-			if strings.HasPrefix(reason, "status ") && successEnglishLeft[c.tool+" "+field] != "" {
+			if strings.HasPrefix(rsn, "status ") && successEnglishLeft[c.tool+" "+field] != "" {
 				mu.Lock()
 				left[c.tool+" "+field] = true
 				mu.Unlock()
-				continue
+				return
 			}
-			if reason == clerrors.CodeAPIError && field == "error" && apiErrorEnglishLeft[c.tool] {
+			if rsn == clerrors.CodeAPIError && field == "error" && apiErrorEnglishLeft[c.tool] {
 				mu.Lock()
 				left[c.tool] = true
 				mu.Unlock()
-				continue
+				return
 			}
-			key := fmt.Sprintf("%s %s %s: %s", c.tool, reason, field, s)
+			key := fmt.Sprintf("%s %s %s: %s", c.tool, rsn, field, s)
 			mu.Lock()
 			if _, ok := bad[key]; !ok {
 				b, _ := json.Marshal(c.args)
 				bad[key] = fmt.Sprintf("[%s] args=%.200s", what, b)
 			}
 			mu.Unlock()
+		}
+		for field, s := range answerLanguageFields(m) {
+			recordIssue(field, reason, s, answerLanguageIssue(lang, reason, field, s, c.args))
+		}
+		if refusals, ok := m["refusals"].([]any); ok {
+			for _, raw := range refusals {
+				rm, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				rr, _ := rm["reason"].(string)
+				for _, rf := range []string{"error", "hint"} {
+					if rs, ok := rm[rf].(string); ok && rs != "" {
+						recordIssue("refusals."+rf, rr, rs, answerLanguageIssue(lang, rr, rf, rs, c.args))
+					}
+				}
+			}
 		}
 	})
 	return bad, n, left

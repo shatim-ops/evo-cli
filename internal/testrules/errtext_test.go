@@ -5,6 +5,8 @@
 package testrules
 
 import (
+	"cmp"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -28,9 +30,9 @@ const (
 var (
 	errorTextTerm  = regexp.MustCompile(`--?[A-Za-z][A-Za-z0-9_-]*|\b(API|HTTP|HTTPS|ID|UUID|DNS|VM|CPU|SSH|TCP|TLS|JSON|YAML|EOF|IP|IPv4|IPv6|VPC|URL|URI|CIDR|IAM|S3|RAM|GB|MB|KB|SSL|CA|MCP|CLI|SQL|CRUD)\b`)
 	proseWord      = regexp.MustCompile(`[A-Za-z]{2,}`)
-	errTextProduct = regexp.MustCompile(`\b(?:Managed Kubernetes|Container Apps?|Object Storage|Certificate Manager|Let's Encrypt|Evolution DNS|Virtual Machine|Security Group|Floating IP|Service Account|Cloud\.ru|OpenCode|GitHub|PostgreSQL|Kafka|Redis|Docker|Compose|Kubernetes|Ubuntu|Linux|macOS|Windows)\b|"Temporary failure in name resolution"`)
+	errTextProduct = regexp.MustCompile(`\b(?:Managed Kubernetes|Container Apps?|Object Storage|Certificate Manager|Let's Encrypt|Evolution DNS|Virtual Machine|Security Group|Floating IP|Service Account|Cloud\.ru|OpenCode|GitHub|PostgreSQL|Kafka|Redis|Docker|Compose|Kubernetes|Rocky Linux|AlmaLinux|CentOS|Fedora|Debian|Ubuntu|Linux|macOS|Windows)\b|"Temporary failure in name resolution"|«Failed to fetch»|\((?:EOF, )?connection (?:refused|reset)\)`)
 	errTextURL     = regexp.MustCompile(`https?://\S+`)
-	errTextCommand = regexp.MustCompile(`'%s(?:\s+(?:configure|list|login|doctor|deploy|destroy|status|vm|vpc|disk|image|s3|pg|redis|kafka|k8s|ca|dns|nlb|sg|snat|secret|cert|backup|billing|finops|audit|monitoring|marketplace|stack|project|org|iam|tools|agent|mcp|cleanup|whoami|verify|logs|version|completion|help))+'|\b(?:openssl rand -hex 32|docker compose up|docker login|compose up|helm install|kubectl get pods -A)\b|\bevo(?:\s+(?:(?:init|diag|on|off|list-zones|deploy|destroy|vm|vpc|disk|image|s3|pg|redis|kafka|k8s|ca|dns|nlb|sg|snat|secret|cert|backup|billing|finops|audit|monitoring|marketplace|stack|project|org|iam|tools|agent|mcp|cleanup|configure|login|logout|whoami|doctor|status|history|verify|logs|version|completion|help|list|get|create|delete|update|start|stop|reboot|resize|attach|detach|apply|plan|use|setup|skill|describe|keys|receipts|resolve|subnets|fips|open-ports|close-ports|user-create|operation|--?[a-z0-9_-]+)\b|<[a-z][a-z0-9_.-]*>))+`)
+	errTextCommand = regexp.MustCompile(`'%s(?:\s+(?:configure|list|login|doctor|deploy|destroy|status|vm|vpc|disk|image|s3|pg|redis|kafka|k8s|ca|dns|nlb|sg|snat|secret|cert|backup|billing|finops|audit|monitoring|marketplace|stack|project|org|iam|tools|agent|mcp|cleanup|whoami|verify|logs|version|completion|help))+'|\b(?:openssl rand -hex 32|docker compose up|docker login|compose up|helm install|(?:kubectl )?get pods -A)\b|\bevo(?:\s+(?:(?:init|diag|on|off|list-zones|deploy|destroy|vm|vpc|disk|image|s3|pg|redis|kafka|k8s|ca|dns|nlb|sg|snat|secret|cert|backup|billing|finops|audit|monitoring|marketplace|stack|project|org|iam|tools|agent|mcp|cleanup|configure|login|logout|whoami|doctor|status|history|verify|logs|version|completion|help|list|get|create|delete|update|start|stop|reboot|resize|attach|detach|apply|plan|use|setup|skill|describe|keys|receipts|resolve|subnets|fips|open-ports|close-ports|user-create|operation|--?[a-z0-9_-]+)\b|<[a-z][a-z0-9_.-]*>))+`)
 	errContraction = strings.NewReplacer("'", "", "’", "")
 )
 
@@ -286,17 +288,48 @@ type scopedExpr struct {
 	scope *exprScope
 }
 
+type pkgFunc struct {
+	decl    *ast.FuncDecl
+	imports map[string]string
+}
+
+type branchChoice struct {
+	stmt ast.Node
+	arm  int // >= 0: took arm; < 0: did not take arm (-arm - 1)
+}
+
+type builderOpKind int
+
+const (
+	builderOpWrite builderOpKind = iota
+	builderOpReset
+)
+
+type builderOp struct {
+	kind    builderOpKind
+	expr    ast.Expr
+	scope   *exprScope
+	block   *lexicalScope
+	choices []branchChoice
+	pos     token.Pos
+	end     token.Pos
+}
+
 type pkgExprs struct {
-	decls         map[string]bool
-	exprs         map[string][]scopedExpr
-	builderWrites map[string][]scopedExpr
+	decls          map[string]bool
+	exprs          map[string][]scopedExpr
+	builderOps     map[string][]builderOp
+	stringFuncs    map[string]pkgFunc
+	fieldLabelVars map[string]bool
 }
 
 func collectPkgExprs(files []*ast.File) *pkgExprs {
 	p := &pkgExprs{
-		decls:         map[string]bool{},
-		exprs:         map[string][]scopedExpr{},
-		builderWrites: map[string][]scopedExpr{},
+		decls:          map[string]bool{},
+		exprs:          map[string][]scopedExpr{},
+		builderOps:     map[string][]builderOp{},
+		stringFuncs:    map[string]pkgFunc{},
+		fieldLabelVars: map[string]bool{},
 	}
 	for _, f := range files {
 		imports := errorTextImports(f)
@@ -310,6 +343,12 @@ func collectPkgExprs(files []*ast.File) *pkgExprs {
 			scopeOf: map[ast.Node]*lexicalScope{},
 		}
 		for _, decl := range f.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Body != nil &&
+				fn.Type.Results != nil && len(fn.Type.Results.List) == 1 &&
+				isStringIdent(fn.Type.Results.List[0].Type) {
+				p.stringFuncs[fn.Name.Name] = pkgFunc{decl: fn, imports: imports}
+				continue
+			}
 			gd, ok := decl.(*ast.GenDecl)
 			if !ok || (gd.Tok != token.CONST && gd.Tok != token.VAR) {
 				continue
@@ -331,11 +370,38 @@ func collectPkgExprs(files []*ast.File) *pkgExprs {
 			}
 		}
 	}
-	// Collect assignments and builder writes to package-level variables from
-	// init() and other functions (when not shadowed by a local declaration).
+	// Collect assignments, builder operations, and tableView.Fields/Headers
+	// bindings to package-level variables across all declarations.
 	for _, f := range files {
 		imports := errorTextImports(f)
 		for _, decl := range f.Decls {
+			ast.Inspect(decl, func(node ast.Node) bool {
+				switch n := node.(type) {
+				case *ast.AssignStmt:
+					if len(n.Lhs) == len(n.Rhs) {
+						for i, lhs := range n.Lhs {
+							if sel, ok := lhs.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Fields" || sel.Sel.Name == "Headers") {
+								if id, ok := n.Rhs[i].(*ast.Ident); ok && p.decls[id.Name] {
+									p.fieldLabelVars[id.Name] = true
+								}
+							}
+						}
+					}
+				case *ast.CompositeLit:
+					if isTableViewType(n.Type) {
+						for _, elt := range n.Elts {
+							if kv, ok := elt.(*ast.KeyValueExpr); ok {
+								if k, ok := kv.Key.(*ast.Ident); ok && (k.Name == "Fields" || k.Name == "Headers") {
+									if id, ok := kv.Value.(*ast.Ident); ok && p.decls[id.Name] {
+										p.fieldLabelVars[id.Name] = true
+									}
+								}
+							}
+						}
+					}
+				}
+				return true
+			})
 			if _, ok := decl.(*ast.FuncDecl); !ok {
 				continue
 			}
@@ -347,13 +413,13 @@ func collectPkgExprs(files []*ast.File) *pkgExprs {
 }
 
 type lexicalScope struct {
-	parent        *lexicalScope
-	declPos       map[string]token.Pos
-	exprs         map[string][]localWrite
-	builderWrites map[string][]ast.Expr
-	repeated      sourceSpan
-	excluded      sourceSpan
-	closure       *ast.FuncLit
+	parent     *lexicalScope
+	declPos    map[string]token.Pos
+	exprs      map[string][]localWrite
+	builderOps map[string][]builderOp
+	repeated   sourceSpan
+	excluded   sourceSpan
+	closure    *ast.FuncLit
 }
 
 type sourceSpan struct{ start, end token.Pos }
@@ -369,10 +435,10 @@ type localWrite struct {
 
 func newLexicalScope(parent *lexicalScope) *lexicalScope {
 	block := &lexicalScope{
-		parent:        parent,
-		declPos:       map[string]token.Pos{},
-		exprs:         map[string][]localWrite{},
-		builderWrites: map[string][]ast.Expr{},
+		parent:     parent,
+		declPos:    map[string]token.Pos{},
+		exprs:      map[string][]localWrite{},
+		builderOps: map[string][]builderOp{},
 	}
 	if parent != nil {
 		block.closure = parent.closure
@@ -405,10 +471,13 @@ type scopeKey struct {
 }
 
 type exprScope struct {
-	imports map[string]string
-	pkg     *pkgExprs
-	root    *lexicalScope
-	scopeOf map[ast.Node]*lexicalScope
+	imports     map[string]string
+	pkg         *pkgExprs
+	root        *lexicalScope
+	funcScope   *lexicalScope
+	paramValues map[string]scopedExpr
+	scopeOf     map[ast.Node]*lexicalScope
+	choicesOf   map[ast.Node][]branchChoice
 }
 
 func (s *exprScope) scopeFor(n ast.Node) *lexicalScope {
@@ -490,29 +559,44 @@ func (s *exprScope) recordFieldList(sc *lexicalScope, fl *ast.FieldList) {
 	}
 }
 
+func stmtTerminates(stmt ast.Stmt) bool {
+	switch st := stmt.(type) {
+	case *ast.ReturnStmt:
+		return true
+	case *ast.BranchStmt:
+		return st.Tok == token.BREAK || st.Tok == token.CONTINUE || st.Tok == token.GOTO
+	case *ast.BlockStmt:
+		return len(st.List) > 0 && stmtTerminates(st.List[len(st.List)-1])
+	}
+	return false
+}
+
 func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recordPkgWrites bool) *exprScope {
 	root := newLexicalScope(nil)
 	s := &exprScope{
-		imports: imports,
-		pkg:     pkg,
-		root:    root,
-		scopeOf: map[ast.Node]*lexicalScope{},
+		imports:   imports,
+		pkg:       pkg,
+		root:      root,
+		scopeOf:   map[ast.Node]*lexicalScope{},
+		choicesOf: map[ast.Node][]branchChoice{},
 	}
 	var calls []*ast.CallExpr
-	var walk func(node ast.Node, cur *lexicalScope)
-	walk = func(node ast.Node, cur *lexicalScope) {
+	var walk func(node ast.Node, cur *lexicalScope, choices []branchChoice)
+	walk = func(node ast.Node, cur *lexicalScope, choices []branchChoice) {
 		if node == nil {
 			return
 		}
+		s.choicesOf[node] = choices
 		switch n := node.(type) {
 		case *ast.FuncDecl:
 			sc := newLexicalScope(cur)
+			s.funcScope = sc
 			s.scopeOf[n] = sc
 			s.recordFieldList(sc, n.Recv)
 			s.recordFieldList(sc, n.Type.Params)
 			s.recordFieldList(sc, n.Type.Results)
 			if n.Body != nil {
-				walk(n.Body, sc)
+				walk(n.Body, sc, nil)
 			}
 			return
 		case *ast.FuncLit:
@@ -523,15 +607,19 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 			s.recordFieldList(sc, n.Type.Params)
 			s.recordFieldList(sc, n.Type.Results)
 			if n.Body != nil {
-				walk(n.Body, sc)
+				walk(n.Body, sc, choices)
 			}
 			return
 		case *ast.BlockStmt:
 			sc := newLexicalScope(cur)
 			s.scopeOf[n] = sc
 			var priorCases sourceSpan
+			curChoices := slices.Clone(choices)
 			for _, st := range n.List {
-				walk(st, sc)
+				walk(st, sc, curChoices)
+				if ifSt, ok := st.(*ast.IfStmt); ok && ifSt.Else == nil && stmtTerminates(ifSt.Body) {
+					curChoices = append(slices.Clone(curChoices), branchChoice{stmt: ifSt, arm: 1})
+				}
 				if clause, ok := st.(*ast.CaseClause); ok {
 					if priorCases.start == token.NoPos {
 						priorCases.start = clause.Pos()
@@ -549,11 +637,13 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 		case *ast.IfStmt:
 			sc := newLexicalScope(cur)
 			s.scopeOf[n] = sc
-			walk(n.Init, sc)
-			walk(n.Cond, sc)
-			walk(n.Body, sc)
-			walk(n.Else, sc)
+			walk(n.Init, sc, choices)
+			walk(n.Cond, sc, choices)
+			thenChoices := append(slices.Clone(choices), branchChoice{stmt: n, arm: 0})
+			walk(n.Body, sc, thenChoices)
 			if n.Else != nil {
+				elseChoices := append(slices.Clone(choices), branchChoice{stmt: n, arm: 1})
+				walk(n.Else, sc, elseChoices)
 				s.scopeOf[n.Else].excluded = sourceSpan{n.Body.Pos(), n.Body.End()}
 			}
 			return
@@ -564,16 +654,16 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 				sc.repeated.start = n.Init.End() + 1
 			}
 			s.scopeOf[n] = sc
-			walk(n.Init, sc)
-			walk(n.Cond, sc)
-			walk(n.Post, newLexicalScope(sc))
-			walk(n.Body, sc)
+			walk(n.Init, sc, choices)
+			walk(n.Cond, sc, choices)
+			walk(n.Post, newLexicalScope(sc), choices)
+			walk(n.Body, sc, choices)
 			return
 		case *ast.RangeStmt:
 			sc := newLexicalScope(cur)
 			sc.repeated = sourceSpan{n.Body.Pos(), n.Body.End()}
 			s.scopeOf[n] = sc
-			walk(n.X, cur)
+			walk(n.X, cur, choices)
 			if n.Tok == token.DEFINE {
 				if id, ok := n.Key.(*ast.Ident); ok {
 					sc.declare(id.Name, n.Body.Pos())
@@ -582,40 +672,105 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 					sc.declare(id.Name, n.Body.Pos())
 				}
 			}
-			walk(n.Key, sc)
-			walk(n.Value, sc)
-			walk(n.Body, sc)
+			walk(n.Key, sc, choices)
+			walk(n.Value, sc, choices)
+			walk(n.Body, sc, choices)
 			return
 		case *ast.SwitchStmt:
 			sc := newLexicalScope(cur)
 			s.scopeOf[n] = sc
-			walk(n.Init, sc)
-			walk(n.Tag, sc)
-			walk(n.Body, sc)
+			walk(n.Init, sc, choices)
+			walk(n.Tag, sc, choices)
+			if n.Body != nil {
+				bodySc := newLexicalScope(sc)
+				s.scopeOf[n.Body] = bodySc
+				var priorCases sourceSpan
+				arm := 0
+				for _, st := range n.Body.List {
+					clause, ok := st.(*ast.CaseClause)
+					if !ok {
+						walk(st, bodySc, choices)
+						continue
+					}
+					armChoices := append(slices.Clone(choices), branchChoice{stmt: n, arm: arm})
+					walk(clause, bodySc, armChoices)
+					if priorCases.start == token.NoPos {
+						priorCases.start = clause.Pos()
+					}
+					s.scopeOf[clause].excluded = priorCases
+					if len(clause.Body) > 0 {
+						if b, ok := clause.Body[len(clause.Body)-1].(*ast.BranchStmt); ok && b.Tok == token.FALLTHROUGH {
+							continue
+						}
+					}
+					priorCases.end = clause.End()
+					arm++
+				}
+			}
 			return
 		case *ast.TypeSwitchStmt:
 			sc := newLexicalScope(cur)
 			s.scopeOf[n] = sc
-			walk(n.Init, sc)
-			walk(n.Assign, sc)
-			walk(n.Body, sc)
+			walk(n.Init, sc, choices)
+			walk(n.Assign, sc, choices)
+			if n.Body != nil {
+				bodySc := newLexicalScope(sc)
+				s.scopeOf[n.Body] = bodySc
+				var priorCases sourceSpan
+				arm := 0
+				for _, st := range n.Body.List {
+					clause, ok := st.(*ast.CaseClause)
+					if !ok {
+						walk(st, bodySc, choices)
+						continue
+					}
+					armChoices := append(slices.Clone(choices), branchChoice{stmt: n, arm: arm})
+					walk(clause, bodySc, armChoices)
+					if priorCases.start == token.NoPos {
+						priorCases.start = clause.Pos()
+					}
+					s.scopeOf[clause].excluded = priorCases
+					priorCases.end = clause.End()
+					arm++
+				}
+			}
+			return
+		case *ast.SelectStmt:
+			sc := newLexicalScope(cur)
+			s.scopeOf[n] = sc
+			if n.Body != nil {
+				bodySc := newLexicalScope(sc)
+				s.scopeOf[n.Body] = bodySc
+				for arm, st := range n.Body.List {
+					armChoices := append(slices.Clone(choices), branchChoice{stmt: n, arm: arm})
+					walk(st, bodySc, armChoices)
+				}
+			}
 			return
 		case *ast.CaseClause:
 			sc := newLexicalScope(cur)
 			s.scopeOf[n] = sc
 			for _, e := range n.List {
-				walk(e, sc)
+				walk(e, sc, choices)
 			}
+			curChoices := slices.Clone(choices)
 			for _, st := range n.Body {
-				walk(st, sc)
+				walk(st, sc, curChoices)
+				if ifSt, ok := st.(*ast.IfStmt); ok && ifSt.Else == nil && stmtTerminates(ifSt.Body) {
+					curChoices = append(slices.Clone(curChoices), branchChoice{stmt: ifSt, arm: 1})
+				}
 			}
 			return
 		case *ast.CommClause:
 			sc := newLexicalScope(cur)
 			s.scopeOf[n] = sc
-			walk(n.Comm, sc)
+			walk(n.Comm, sc, choices)
+			curChoices := slices.Clone(choices)
 			for _, st := range n.Body {
-				walk(st, sc)
+				walk(st, sc, curChoices)
+				if ifSt, ok := st.(*ast.IfStmt); ok && ifSt.Else == nil && stmtTerminates(ifSt.Body) {
+					curChoices = append(slices.Clone(curChoices), branchChoice{stmt: ifSt, arm: 1})
+				}
 			}
 			return
 		}
@@ -624,7 +779,7 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 		switch n := node.(type) {
 		case *ast.ValueSpec:
 			for _, v := range n.Values {
-				walk(v, cur)
+				walk(v, cur, choices)
 			}
 			for i, name := range n.Names {
 				s.scopeOf[name] = cur
@@ -639,7 +794,7 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 			return
 		case *ast.AssignStmt:
 			for _, rhs := range n.Rhs {
-				walk(rhs, cur)
+				walk(rhs, cur, choices)
 			}
 			if n.Tok == token.DEFINE {
 				for _, lhs := range n.Lhs {
@@ -654,7 +809,7 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 				}
 			}
 			for _, lhs := range n.Lhs {
-				walk(lhs, cur)
+				walk(lhs, cur, choices)
 			}
 			if len(n.Lhs) == len(n.Rhs) && (n.Tok == token.DEFINE || n.Tok == token.ASSIGN || n.Tok == token.ADD_ASSIGN) {
 				for i, lhs := range n.Lhs {
@@ -669,8 +824,16 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 					if owner != nil {
 						w := localWrite{value: n.Rhs[i], block: cur, end: n.End(), additive: n.Tok == token.ADD_ASSIGN}
 						owner.exprs[id.Name] = append(owner.exprs[id.Name], w)
+						if n.Tok == token.ASSIGN {
+							op := builderOp{kind: builderOpReset, scope: s, block: cur, choices: slices.Clone(choices), pos: n.Pos(), end: n.End()}
+							owner.builderOps[id.Name] = append(owner.builderOps[id.Name], op)
+						}
 					} else if recordPkgWrites && pkg != nil && pkg.decls[id.Name] {
 						pkg.exprs[id.Name] = append(pkg.exprs[id.Name], scopedExpr{expr: n.Rhs[i], scope: s})
+						if n.Tok == token.ASSIGN {
+							op := builderOp{kind: builderOpReset, scope: s, block: cur, choices: slices.Clone(choices), pos: n.Pos(), end: n.End()}
+							pkg.builderOps[id.Name] = append(pkg.builderOps[id.Name], op)
+						}
 					}
 				}
 			}
@@ -683,19 +846,43 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 			if child == nil || child == node {
 				return true
 			}
-			walk(child, cur)
+			walk(child, cur, choices)
 			return false
 		})
 	}
-	walk(decl, root)
+	walk(decl, root, nil)
+
+	recordOp := func(id *ast.Ident, op builderOp) {
+		if owner := s.scopeFor(id).lookup(id.Name, id.Pos()); owner != nil {
+			owner.builderOps[id.Name] = append(owner.builderOps[id.Name], op)
+		} else if recordPkgWrites && pkg != nil && pkg.decls[id.Name] {
+			pkg.builderOps[id.Name] = append(pkg.builderOps[id.Name], op)
+		}
+	}
 
 	for _, n := range calls {
-		if sel, ok := n.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "WriteString" && len(n.Args) == 1 {
+		if sel, ok := n.Fun.(*ast.SelectorExpr); ok {
 			if id, ok := sel.X.(*ast.Ident); ok {
-				if owner := s.scopeFor(id).lookup(id.Name, id.Pos()); owner != nil {
-					owner.builderWrites[id.Name] = append(owner.builderWrites[id.Name], n.Args[0])
-				} else if recordPkgWrites && pkg != nil && pkg.decls[id.Name] {
-					pkg.builderWrites[id.Name] = append(pkg.builderWrites[id.Name], scopedExpr{expr: n.Args[0], scope: s})
+				switch {
+				case sel.Sel.Name == "Reset" && len(n.Args) == 0:
+					recordOp(id, builderOp{
+						kind:    builderOpReset,
+						scope:   s,
+						block:   s.scopeFor(n),
+						choices: slices.Clone(s.choicesOf[n]),
+						pos:     n.Pos(),
+						end:     n.End(),
+					})
+				case sel.Sel.Name == "WriteString" && len(n.Args) == 1:
+					recordOp(id, builderOp{
+						kind:    builderOpWrite,
+						expr:    n.Args[0],
+						scope:   s,
+						block:   s.scopeFor(n),
+						choices: slices.Clone(s.choicesOf[n]),
+						pos:     n.Pos(),
+						end:     n.End(),
+					})
 				}
 			}
 		}
@@ -714,12 +901,16 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 				} else {
 					written = n.Args[1:]
 				}
-				if owner := s.scopeFor(id).lookup(id.Name, id.Pos()); owner != nil {
-					owner.builderWrites[id.Name] = append(owner.builderWrites[id.Name], written...)
-				} else if recordPkgWrites && pkg != nil && pkg.decls[id.Name] {
-					for _, w := range written {
-						pkg.builderWrites[id.Name] = append(pkg.builderWrites[id.Name], scopedExpr{expr: w, scope: s})
-					}
+				for _, w := range written {
+					recordOp(id, builderOp{
+						kind:    builderOpWrite,
+						expr:    w,
+						scope:   s,
+						block:   s.scopeFor(n),
+						choices: slices.Clone(s.choicesOf[n]),
+						pos:     n.Pos(),
+						end:     n.End(),
+					})
 				}
 			}
 		}
@@ -727,8 +918,10 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 	return s
 }
 
-// constString folds string literals, constant concatenations, and single-value
-// local/package constants. Used for cloud status format detection and map keys.
+// constString folds string literals, constant concatenations, sequential +=
+// assignments, fmt.Sprint/Sprintf/Sprintln, strings.Join (on literal or
+// variable slices), strings.Builder writes, and single-value local/package
+// constants. Used for cloud status format detection and map keys.
 func (s *exprScope) constString(expr ast.Expr, seen map[scopeKey]bool) (string, bool) {
 	switch e := expr.(type) {
 	case *ast.BasicLit:
@@ -744,6 +937,132 @@ func (s *exprScope) constString(expr ast.Expr, seen map[scopeKey]bool) (string, 
 		}
 	case *ast.ParenExpr:
 		return s.constString(e.X, seen)
+	case *ast.CallExpr:
+		switch s.callName(e) {
+		case "fmt.Sprint":
+			var sb strings.Builder
+			for _, a := range e.Args {
+				part, ok := s.constString(a, seen)
+				if !ok {
+					return "", false
+				}
+				sb.WriteString(part)
+			}
+			return sb.String(), len(e.Args) > 0
+		case "fmt.Sprintln":
+			parts := make([]string, 0, len(e.Args))
+			for _, a := range e.Args {
+				part, ok := s.constString(a, seen)
+				if !ok {
+					return "", false
+				}
+				parts = append(parts, part)
+			}
+			return strings.Join(parts, " ") + "\n", len(e.Args) > 0
+		case "fmt.Sprintf":
+			if len(e.Args) >= 1 {
+				formatStr, okFmt := s.constString(e.Args[0], seen)
+				if !okFmt {
+					return "", false
+				}
+				fmtArgs := make([]any, 0, len(e.Args)-1)
+				for _, a := range e.Args[1:] {
+					part, ok := s.constString(a, seen)
+					if !ok {
+						return "", false
+					}
+					fmtArgs = append(fmtArgs, part)
+				}
+				rendered := fmt.Sprintf(formatStr, fmtArgs...)
+				if !strings.Contains(rendered, "%!") {
+					return rendered, true
+				}
+			}
+		case "fmt.Fprint":
+			if len(e.Args) >= 2 {
+				var sb strings.Builder
+				for _, a := range e.Args[1:] {
+					part, ok := s.constString(a, seen)
+					if !ok {
+						return "", false
+					}
+					sb.WriteString(part)
+				}
+				return sb.String(), true
+			}
+		case "fmt.Fprintln":
+			if len(e.Args) >= 2 {
+				parts := make([]string, 0, len(e.Args)-1)
+				for _, a := range e.Args[1:] {
+					part, ok := s.constString(a, seen)
+					if !ok {
+						return "", false
+					}
+					parts = append(parts, part)
+				}
+				return strings.Join(parts, " ") + "\n", true
+			}
+		case "fmt.Fprintf":
+			if len(e.Args) >= 2 {
+				formatStr, okFmt := s.constString(e.Args[1], seen)
+				if !okFmt {
+					return "", false
+				}
+				fmtArgs := make([]any, 0, len(e.Args)-2)
+				for _, a := range e.Args[2:] {
+					part, ok := s.constString(a, seen)
+					if !ok {
+						return "", false
+					}
+					fmtArgs = append(fmtArgs, part)
+				}
+				rendered := fmt.Sprintf(formatStr, fmtArgs...)
+				if !strings.Contains(rendered, "%!") {
+					return rendered, true
+				}
+			}
+		case "strings.Join":
+			if len(e.Args) == 2 {
+				sep, okSep := s.constString(e.Args[1], seen)
+				parts, okSlice := s.constStringSlice(e.Args[0], seen)
+				if okSep && okSlice && len(parts) > 0 {
+					return strings.Join(parts, sep), true
+				}
+			}
+		default:
+			if sel, ok := e.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "String" && len(e.Args) == 0 {
+				if id, ok := sel.X.(*ast.Ident); ok {
+					owner := s.scopeFor(id).lookup(id.Name, id.Pos())
+					key := scopeKey{scope: owner, name: id.Name, use: e.Pos()}
+					if !seen[key] {
+						seen[key] = true
+						defer delete(seen, key)
+						paths := s.builderWritePaths(owner, id.Name, e)
+						var nonEmpty [][]scopedExpr
+						for _, p := range paths {
+							if len(p) > 0 {
+								nonEmpty = append(nonEmpty, p)
+							}
+						}
+						if len(nonEmpty) == 1 {
+							var sb strings.Builder
+							for _, w := range nonEmpty[0] {
+								target := s
+								if w.scope != nil {
+									target = w.scope
+								}
+								part, ok := target.constString(w.expr, seen)
+								if !ok {
+									return "", false
+								}
+								sb.WriteString(part)
+							}
+							return sb.String(), true
+						}
+					}
+				}
+			}
+		}
 	case *ast.Ident:
 		owner := s.scopeFor(e).lookup(e.Name, e.Pos())
 		key := scopeKey{scope: owner, name: e.Name, use: e.Pos()}
@@ -753,8 +1072,20 @@ func (s *exprScope) constString(expr ast.Expr, seen map[scopeKey]bool) (string, 
 		seen[key] = true
 		defer delete(seen, key)
 		if owner != nil {
-			if exprs := s.localValues(owner, e); len(exprs) == 1 {
+			exprs := s.localValues(owner, e)
+			if len(exprs) == 1 {
 				return s.constString(exprs[0], seen)
+			}
+			if len(exprs) > 1 && s.allSequentialAdditive(owner, e) {
+				var sb strings.Builder
+				for _, partExpr := range exprs {
+					part, ok := s.constString(partExpr, seen)
+					if !ok {
+						return "", false
+					}
+					sb.WriteString(part)
+				}
+				return sb.String(), true
 			}
 			return "", false
 		}
@@ -769,6 +1100,94 @@ func (s *exprScope) constString(expr ast.Expr, seen map[scopeKey]bool) (string, 
 		}
 	}
 	return "", false
+}
+
+func (s *exprScope) constStringSlice(expr ast.Expr, seen map[scopeKey]bool) ([]string, bool) {
+	switch e := expr.(type) {
+	case *ast.CompositeLit:
+		parts := make([]string, 0, len(e.Elts))
+		for _, elt := range e.Elts {
+			part, ok := s.constString(elt, seen)
+			if !ok {
+				return nil, false
+			}
+			parts = append(parts, part)
+		}
+		return parts, true
+	case *ast.ParenExpr:
+		return s.constStringSlice(e.X, seen)
+	case *ast.CallExpr:
+		if id, ok := e.Fun.(*ast.Ident); ok && id.Name == "append" && len(e.Args) >= 1 && s.scopeFor(id).lookup("append", id.Pos()) == nil {
+			var base []string
+			if baseID, isIdent := e.Args[0].(*ast.Ident); !isIdent || baseID.Name != "nil" {
+				var okBase bool
+				base, okBase = s.constStringSlice(e.Args[0], seen)
+				if !okBase {
+					return nil, false
+				}
+			}
+			out := slices.Clone(base)
+			for _, a := range e.Args[1:] {
+				part, ok := s.constString(a, seen)
+				if !ok {
+					return nil, false
+				}
+				out = append(out, part)
+			}
+			return out, true
+		}
+	case *ast.Ident:
+		owner := s.scopeFor(e).lookup(e.Name, e.Pos())
+		key := scopeKey{scope: owner, name: e.Name, use: e.Pos()}
+		if seen[key] {
+			return nil, false
+		}
+		seen[key] = true
+		defer delete(seen, key)
+		if owner != nil {
+			if exprs := s.localValues(owner, e); len(exprs) == 1 {
+				return s.constStringSlice(exprs[0], seen)
+			}
+			return nil, false
+		}
+		if s.pkg != nil {
+			if exprs := s.pkg.exprs[e.Name]; len(exprs) == 1 {
+				target := s
+				if exprs[0].scope != nil {
+					target = exprs[0].scope
+				}
+				return target.constStringSlice(exprs[0].expr, seen)
+			}
+		}
+	}
+	return nil, false
+}
+
+func (s *exprScope) allSequentialAdditive(owner *lexicalScope, id *ast.Ident) bool {
+	use, scope := id.Pos(), s.scopeFor(id)
+	var last token.Pos
+	for _, w := range owner.exprs[id.Name] {
+		if w.block == scope && !w.additive && w.end <= use && w.end > last {
+			last = w.end
+		}
+	}
+	seenInit := false
+	for _, w := range owner.exprs[id.Name] {
+		if w.end < last || w.end > use {
+			continue
+		}
+		if w.block != scope {
+			return false
+		}
+		if !seenInit {
+			seenInit = true
+			continue
+		}
+		if !w.additive {
+			return false
+		}
+	}
+	return seenInit
 }
 
 // formatHasText reports whether expr resolves to a format string that already
@@ -829,6 +1248,11 @@ func (s *exprScope) extractLiterals(
 			for _, rhs := range s.localValues(owner, e) {
 				s.extractLiterals(rhs, inFormatArg, inI18n, seen, emit)
 			}
+			if owner == s.funcScope && s.paramValues != nil && !s.isParamSuperseded(owner, e) {
+				if pv, ok := s.paramValues[e.Name]; ok && pv.scope != nil {
+					pv.scope.extractLiterals(pv.expr, inFormatArg, inI18n, seen, emit)
+				}
+			}
 			return
 		}
 		if s.pkg != nil {
@@ -861,7 +1285,10 @@ func (s *exprScope) extractLiterals(
 			}
 		case "fmt.Sprintf":
 			if len(e.Args) >= 1 {
-				s.extractLiterals(e.Args[0], false, inI18n, seen, emit)
+				unescapeEmit := func(text string, pos token.Pos, fmtArg, i18n bool) {
+					emit(strings.ReplaceAll(text, "%%", "%"), pos, fmtArg, i18n)
+				}
+				s.extractLiterals(e.Args[0], false, inI18n, seen, unescapeEmit)
 				argMode := s.formatHasText(e.Args[0])
 				for _, a := range e.Args[1:] {
 					s.extractLiterals(a, argMode, inI18n, seen, emit)
@@ -869,7 +1296,10 @@ func (s *exprScope) extractLiterals(
 			}
 		case "fmt.Fprintf":
 			if len(e.Args) >= 2 {
-				s.extractLiterals(e.Args[1], false, inI18n, seen, emit)
+				unescapeEmit := func(text string, pos token.Pos, fmtArg, i18n bool) {
+					emit(strings.ReplaceAll(text, "%%", "%"), pos, fmtArg, i18n)
+				}
+				s.extractLiterals(e.Args[1], false, inI18n, seen, unescapeEmit)
 				argMode := s.formatHasText(e.Args[1])
 				for _, a := range e.Args[2:] {
 					s.extractLiterals(a, argMode, inI18n, seen, emit)
@@ -892,26 +1322,68 @@ func (s *exprScope) extractLiterals(
 				s.extractLiterals(e.Args[0], inFormatArg, inI18n, seen, emit)
 			}
 		default:
+			if lit, ok := e.Fun.(*ast.FuncLit); ok && lit.Body != nil {
+				s.extractFuncReturns(lit.Body, lit.Type.Results, inFormatArg, inI18n, seen, emit)
+				return
+			}
+			if id, ok := e.Fun.(*ast.Ident); ok {
+				owner := s.scopeFor(id).lookup(id.Name, id.Pos())
+				if owner != nil {
+					key := scopeKey{scope: owner, name: id.Name, use: id.Pos()}
+					if !seen[key] {
+						seen[key] = true
+						defer delete(seen, key)
+						for _, rhs := range s.localValues(owner, id) {
+							if lit, ok := rhs.(*ast.FuncLit); ok && lit.Body != nil {
+								s.extractFuncReturns(lit.Body, lit.Type.Results, inFormatArg, inI18n, seen, emit)
+							}
+						}
+					}
+					return
+				}
+				if id.Name == "string" && len(e.Args) == 1 && s.imports[id.Name] == "" {
+					s.extractLiterals(e.Args[0], inFormatArg, inI18n, seen, emit)
+					return
+				}
+				if s.imports[id.Name] == "" && s.pkg != nil && id.Name != "usageT" {
+					if pf, ok := s.pkg.stringFuncs[id.Name]; ok {
+						key := scopeKey{name: "func:" + id.Name}
+						if !seen[key] {
+							seen[key] = true
+							defer delete(seen, key)
+							fnScope := newExprScope(pf.imports, s.pkg, pf.decl, false)
+							fnScope.paramValues = bindCallParams(pf.decl, e.Args, s)
+							fnScope.extractFuncReturns(pf.decl.Body, pf.decl.Type.Results, inFormatArg, inI18n, seen, emit)
+						}
+						return
+					}
+				}
+			}
 			if sel, ok := e.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "String" && len(e.Args) == 0 {
 				if id, ok := sel.X.(*ast.Ident); ok {
 					owner := s.scopeFor(id).lookup(id.Name, id.Pos())
-					key := scopeKey{scope: owner, name: id.Name}
+					key := scopeKey{scope: owner, name: id.Name, use: e.Pos()}
 					if !seen[key] {
-						if owner != nil && len(owner.builderWrites[id.Name]) > 0 {
-							seen[key] = true
-							defer delete(seen, key)
-							for _, w := range owner.builderWrites[id.Name] {
-								s.extractLiterals(w, false, inI18n, seen, emit)
+						seen[key] = true
+						defer delete(seen, key)
+						paths := s.builderWritePaths(owner, id.Name, e)
+						type emitKey struct {
+							msg          string
+							pos          token.Pos
+							formattedArg bool
+							fromI18n     bool
+						}
+						emitted := map[emitKey]bool{}
+						dedupEmit := func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
+							k := emitKey{msg: msg, pos: pos, formattedArg: formattedArg, fromI18n: fromI18n}
+							if !emitted[k] {
+								emitted[k] = true
+								emit(msg, pos, formattedArg, fromI18n)
 							}
-						} else if owner == nil && s.pkg != nil && len(s.pkg.builderWrites[id.Name]) > 0 {
-							seen[key] = true
-							defer delete(seen, key)
-							for _, w := range s.pkg.builderWrites[id.Name] {
-								target := s
-								if w.scope != nil {
-									target = w.scope
-								}
-								target.extractLiterals(w.expr, false, inI18n, seen, emit)
+						}
+						for _, pathWrites := range paths {
+							if len(pathWrites) > 0 {
+								extractBuilderWrites(pathWrites, e.Pos(), inFormatArg, inI18n, seen, dedupEmit)
 							}
 						}
 					}
@@ -919,6 +1391,311 @@ func (s *exprScope) extractLiterals(
 			}
 		}
 	}
+}
+
+func choicePairConflicts(a, b branchChoice) bool {
+	if a.stmt != b.stmt {
+		return false
+	}
+	if a.arm >= 0 && b.arm >= 0 {
+		return a.arm != b.arm
+	}
+	if a.arm >= 0 && b.arm < 0 {
+		return a.arm == -(b.arm + 1)
+	}
+	if a.arm < 0 && b.arm >= 0 {
+		return b.arm == -(a.arm + 1)
+	}
+	return false
+}
+
+func choicesConflict(a, b []branchChoice) bool {
+	for _, ca := range a {
+		for _, cb := range b {
+			if choicePairConflicts(ca, cb) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func choicesMissing(have, need []branchChoice) []branchChoice {
+	var out []branchChoice
+	for _, n := range need {
+		found := false
+		for _, h := range have {
+			if h.stmt == n.stmt && h.arm == n.arm {
+				found = true
+				break
+			}
+		}
+		if !found {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func negateChoice(c branchChoice) branchChoice {
+	if ifSt, ok := c.stmt.(*ast.IfStmt); ok && ifSt.Else != nil {
+		if c.arm == 0 {
+			return branchChoice{stmt: c.stmt, arm: 1}
+		}
+		if c.arm == 1 {
+			return branchChoice{stmt: c.stmt, arm: 0}
+		}
+	}
+	return branchChoice{stmt: c.stmt, arm: -(c.arm + 1)}
+}
+
+func completedLoopSpans(opBlock *lexicalScope, usePos token.Pos) []sourceSpan {
+	var spans []sourceSpan
+	for b := opBlock; b != nil; b = b.parent {
+		if b.repeated.end != token.NoPos && b.closure == nil && !b.repeated.contains(usePos) {
+			spans = append(spans, b.repeated)
+		}
+	}
+	return spans
+}
+
+func stripLoopInternalChoices(choices []branchChoice, loops []sourceSpan) []branchChoice {
+	if len(loops) == 0 || len(choices) == 0 {
+		return choices
+	}
+	var out []branchChoice
+	for _, c := range choices {
+		insideLoop := slices.ContainsFunc(loops, func(sp sourceSpan) bool {
+			return sp.contains(c.stmt.Pos())
+		})
+		if !insideLoop {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (s *exprScope) builderWritePaths(owner *lexicalScope, name string, call *ast.CallExpr) [][]scopedExpr {
+	var rawOps []builderOp
+	if owner != nil {
+		rawOps = slices.Clone(owner.builderOps[name])
+	} else if s.pkg != nil {
+		rawOps = slices.Clone(s.pkg.builderOps[name])
+	}
+	if len(rawOps) == 0 {
+		return nil
+	}
+	slices.SortFunc(rawOps, func(a, b builderOp) int {
+		return cmp.Compare(a.pos, b.pos)
+	})
+	usePos := call.Pos()
+	useScope := s.scopeFor(call)
+	useChoices := s.choicesOf[call]
+	var enclosingRepeats []sourceSpan
+	if owner != nil {
+		for b := useScope; b != nil && b.closure == useScope.closure; b = b.parent {
+			if b.repeated.contains(usePos) {
+				enclosingRepeats = append(enclosingRepeats, b.repeated)
+			}
+			if b == owner {
+				break
+			}
+		}
+	}
+
+	var ops []builderOp
+	for _, op := range rawOps {
+		if owner != nil {
+			inRepeat := slices.ContainsFunc(enclosingRepeats, func(sp sourceSpan) bool {
+				return sp.contains(op.end)
+			})
+			captured := op.block != nil && op.block.closure != useScope.closure &&
+				(useScope.closure != owner.closure || (op.block.closure != nil && op.block.closure.Pos() < usePos))
+			if op.end > usePos && !inRepeat && !captured {
+				continue
+			}
+			op.choices = stripLoopInternalChoices(op.choices, completedLoopSpans(op.block, usePos))
+			if choicesConflict(useChoices, op.choices) {
+				continue
+			}
+		}
+		ops = append(ops, op)
+	}
+	if len(ops) == 0 {
+		return nil
+	}
+
+	type simPath struct {
+		choices []branchChoice
+		writes  []scopedExpr
+	}
+	applyOp := func(p simPath, op builderOp) simPath {
+		if op.kind == builderOpReset {
+			p.writes = nil
+			return p
+		}
+		target := s
+		if op.scope != nil {
+			target = op.scope
+		}
+		p.writes = append(p.writes, scopedExpr{expr: op.expr, scope: target})
+		return p
+	}
+
+	paths := []simPath{{choices: slices.Clone(useChoices)}}
+	const maxPaths = 64
+	for _, op := range ops {
+		var next []simPath
+		for _, p := range paths {
+			if choicesConflict(p.choices, op.choices) {
+				next = append(next, p)
+				continue
+			}
+			missing := choicesMissing(p.choices, op.choices)
+			if len(missing) == 0 || len(next)+2 > maxPaths {
+				next = append(next, applyOp(p, op))
+				continue
+			}
+			taken := simPath{
+				choices: append(slices.Clone(p.choices), missing...),
+				writes:  slices.Clone(p.writes),
+			}
+			next = append(next, applyOp(taken, op))
+			untaken := simPath{
+				choices: append(slices.Clone(p.choices), negateChoice(missing[0])),
+				writes:  slices.Clone(p.writes),
+			}
+			next = append(next, untaken)
+		}
+		paths = next
+	}
+
+	out := make([][]scopedExpr, 0, len(paths))
+	for _, p := range paths {
+		if len(p.writes) > 0 {
+			out = append(out, p.writes)
+		}
+	}
+	return out
+}
+
+func extractBuilderWrites(
+	writes []scopedExpr,
+	callPos token.Pos,
+	inFormatArg bool,
+	inI18n bool,
+	seen map[scopeKey]bool,
+	emit func(msg string, pos token.Pos, formattedArg, fromI18n bool),
+) {
+	type emittedItem struct {
+		msg          string
+		pos          token.Pos
+		formattedArg bool
+		fromI18n     bool
+	}
+	var items []emittedItem
+	var combined strings.Builder
+	nonI18nFragments := 0
+	wordWriteCount := 0
+	for _, w := range writes {
+		writeHasWord := false
+		w.scope.extractLiterals(w.expr, inFormatArg, inI18n, seen, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
+			items = append(items, emittedItem{msg: msg, pos: pos, formattedArg: formattedArg, fromI18n: fromI18n})
+			if proseWord.MatchString(msg) {
+				writeHasWord = true
+			}
+			if !fromI18n {
+				combined.WriteString(msg)
+				nonI18nFragments++
+			}
+		})
+		if writeHasWord {
+			wordWriteCount++
+		}
+	}
+	// Multiple word-bearing writes into a strings.Builder (e.g. "Request " +
+	// "failed") compose prose rather than substituting a single mask token.
+	for _, it := range items {
+		fmtArg := it.formattedArg
+		if wordWriteCount > 1 {
+			fmtArg = false
+		}
+		emit(it.msg, it.pos, fmtArg, it.fromI18n)
+	}
+	if nonI18nFragments >= 2 {
+		emit(combined.String(), callPos, inFormatArg && wordWriteCount <= 1, false)
+	}
+}
+
+func (s *exprScope) isParamSuperseded(owner *lexicalScope, id *ast.Ident) bool {
+	use, scope := id.Pos(), s.scopeFor(id)
+	for block := scope; block != nil && block.closure == scope.closure; block = block.parent {
+		for _, w := range owner.exprs[id.Name] {
+			if w.block == block && !w.additive && w.end <= use {
+				return true
+			}
+		}
+		if block == owner {
+			break
+		}
+	}
+	return false
+}
+
+func bindCallParams(fn *ast.FuncDecl, args []ast.Expr, caller *exprScope) map[string]scopedExpr {
+	if fn.Type.Params == nil || len(args) == 0 {
+		return nil
+	}
+	var out map[string]scopedExpr
+	argIdx := 0
+	for _, field := range fn.Type.Params.List {
+		if _, variadic := field.Type.(*ast.Ellipsis); variadic {
+			break
+		}
+		for _, name := range field.Names {
+			if argIdx >= len(args) {
+				return out
+			}
+			if name.Name != "_" {
+				if out == nil {
+					out = map[string]scopedExpr{}
+				}
+				out[name.Name] = scopedExpr{expr: args[argIdx], scope: caller}
+			}
+			argIdx++
+		}
+	}
+	return out
+}
+
+func (s *exprScope) extractFuncReturns(
+	body *ast.BlockStmt,
+	results *ast.FieldList,
+	inFormatArg bool,
+	inI18n bool,
+	seen map[scopeKey]bool,
+	emit func(msg string, pos token.Pos, formattedArg, fromI18n bool),
+) {
+	if body == nil {
+		return
+	}
+	ast.Inspect(body, func(node ast.Node) bool {
+		if _, nested := node.(*ast.FuncLit); nested {
+			return false
+		}
+		ret, ok := node.(*ast.ReturnStmt)
+		if !ok {
+			return true
+		}
+		if len(ret.Results) == 1 {
+			s.extractLiterals(ret.Results[0], inFormatArg, inI18n, seen, emit)
+		} else if len(ret.Results) == 0 && results != nil && len(results.List) == 1 && len(results.List[0].Names) == 1 {
+			id := &ast.Ident{Name: results.List[0].Names[0].Name, NamePos: ret.Pos()}
+			s.scopeOf[id] = s.scopeFor(ret)
+			s.extractLiterals(id, inFormatArg, inI18n, seen, emit)
+		}
+		return true
+	})
 }
 
 // shouldFoldConcat avoids folding a Cyrillic prefix with an untranslated
@@ -955,10 +1732,10 @@ func isPlainEnglishWord(w string) bool {
 // A command can appear alongside a field name, tool or flag value in a hint.
 func isCommandContextTerm(word string) bool {
 	switch word {
-	case "addons", "all", "auto", "aws", "balance", "buckets", "call", "cp", "Debian",
+	case "addons", "all", "apt", "args", "auto", "aws", "balance", "buckets", "call", "cp", "Debian",
 		"deploy", "destroy", "endpoint", "evo", "flavor", "flavors", "floating", "id", "image",
-		"Key", "logs", "loopback", "ls", "Marketplace", "name", "nc", "nodepools", "none",
-		"options", "Organization", "output", "printf", "rclone", "region", "running", "state", "stdin",
+		"Key", "keyring", "logs", "loopback", "ls", "Marketplace", "name", "nc", "nodepools", "none",
+		"options", "Organization", "output", "printf", "rclone", "region", "Release", "running", "stable", "state", "stdin",
 		"tenant", "ubuntu", "zone", "zones":
 		return true
 	}
@@ -996,12 +1773,20 @@ func hasMixedEnglishPhrase(msg string) bool {
 func hasEnglishProse(msg string, formattedArg, inI18n bool) bool {
 	if cyrillic.MatchString(msg) {
 		if !inI18n {
-			prose := wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(msg, " "), " ")
+			prose := msg
+			if formattedArg || inI18n {
+				prose = errTextCommand.ReplaceAllString(errTextURL.ReplaceAllString(prose, " "), " ")
+			}
+			prose = wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(prose, " "), " ")
 			return proseWord.MatchString(errorTextTerm.ReplaceAllString(prose, " "))
 		}
 		return hasMixedEnglishPhrase(msg)
 	}
-	prose := wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(msg, " "), " ")
+	prose := msg
+	if formattedArg || inI18n {
+		prose = errTextCommand.ReplaceAllString(errTextURL.ReplaceAllString(prose, " "), " ")
+	}
+	prose = wrapIdent.ReplaceAllString(wrapVerb.ReplaceAllString(prose, " "), " ")
 	cleaned := errorTextTerm.ReplaceAllString(prose, " ")
 	words := proseWord.FindAllString(cleaned, -1)
 	if formattedArg {
@@ -1026,7 +1811,8 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 	emitChecked := func(kind, msg string, pos token.Pos, formattedArg, fromI18n bool, source textSource) {
 		hasCyrillic := cyrillic.MatchString(msg)
 		isWrap := source == errorFormat && strings.Contains(msg, "%w")
-		if !fromI18n && ((source != otherText && hasCyrillic) || (isWrap && englishWraps[dir] == "")) {
+		bareCyrillic := hasCyrillic && (source != otherText || !strings.HasSuffix(rel, "_ru.go"))
+		if !fromI18n && (bareCyrillic || (isWrap && englishWraps[dir] == "")) {
 			report(kind, msg, pos)
 			return
 		}
@@ -1051,9 +1837,22 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 		}
 	}
 
+	jsonSpans := collectJSONOnlySpans(decl)
+	inJSONOnly := func(pos token.Pos) bool {
+		return slices.ContainsFunc(jsonSpans, func(sp sourceSpan) bool { return sp.contains(pos) })
+	}
+
 	read := func(kind string, expr ast.Expr) {
 		scope.extractLiterals(expr, false, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
 			emitChecked(kind, msg, pos, formattedArg, fromI18n, otherText)
+		})
+	}
+
+	readJSONOnly := func(kind string, expr ast.Expr) {
+		scope.extractLiterals(expr, false, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, _, fromI18n bool) {
+			if !fromI18n && cyrillic.MatchString(msg) {
+				report(kind, msg, pos)
+			}
 		})
 	}
 
@@ -1110,10 +1909,14 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 	}
 
 	// Mark KeyValueExprs of inner map[string]string tables inside
-	// map[string]map[string]string (e.g. cloud state lookup tables) so their
-	// "error": "problem" state keys are not misclassified as error prose,
-	// while still walking every descendant expression for cloud status formats.
+	// map[string]map[string]string (e.g. cloud state lookup tables) and Russian
+	// tableView.Fields/Headers field-display maps so their "error"/"hint" keys
+	// are not misclassified as error prose, while still walking every descendant
+	// expression for cloud status formats.
 	nestedStringMapKVs := map[*ast.KeyValueExpr]bool{}
+	if dir == "internal/cli" {
+		markDeclFieldLabelTableKVs(decl, pkg, nestedStringMapKVs)
+	}
 
 	ast.Inspect(decl, func(node ast.Node) bool {
 		switch e := node.(type) {
@@ -1127,6 +1930,53 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 									nestedStringMapKVs[ikv] = true
 								}
 							}
+						}
+					}
+				}
+			}
+			if dir == "internal/cli" && isTableViewType(e.Type) {
+				for _, elt := range e.Elts {
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						if k, ok := kv.Key.(*ast.Ident); ok && (k.Name == "Fields" || k.Name == "Headers") {
+							if inner, ok := kv.Value.(*ast.CompositeLit); ok {
+								markFieldLabelMapLit(inner, nestedStringMapKVs)
+							}
+						}
+					}
+				}
+			}
+			if isCLIErrorType(scope, dir, e.Type) && len(e.Elts) >= 2 {
+				if _, keyed := e.Elts[0].(*ast.KeyValueExpr); !keyed {
+					read("message", e.Elts[1])
+					if len(e.Elts) >= 3 {
+						read("hint", e.Elts[2])
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			if dir == "internal/cli" && len(e.Lhs) == len(e.Rhs) {
+				for i, lhs := range e.Lhs {
+					if sel, ok := lhs.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Fields" || sel.Sel.Name == "Headers") {
+						if inner, ok := e.Rhs[i].(*ast.CompositeLit); ok {
+							markFieldLabelMapLit(inner, nestedStringMapKVs)
+						}
+					}
+				}
+			}
+			if len(e.Lhs) == len(e.Rhs) {
+				readAssign := read
+				if inJSONOnly(e.Pos()) {
+					readAssign = readJSONOnly
+				}
+				for i, lhs := range e.Lhs {
+					switch k := lhs.(type) {
+					case *ast.SelectorExpr:
+						if k.Sel.Name == "Message" || k.Sel.Name == "Hint" || k.Sel.Name == "CleanupHint" {
+							readAssign(k.Sel.Name, e.Rhs[i])
+						}
+					case *ast.IndexExpr:
+						if key, ok := scope.constString(k.Index, map[scopeKey]bool{}); ok && (key == "hint" || key == "cleanup_hint" || key == "error") {
+							readAssign(key, e.Rhs[i])
 						}
 					}
 				}
@@ -1147,11 +1997,95 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 			}
 		case *ast.CallExpr:
 			callee := scope.callName(e)
-			if id, ok := e.Fun.(*ast.Ident); ok && dir == "internal/errors" {
-				callee = cliErrorsImport + "." + id.Name
+			localFunc := ""
+			if id, ok := e.Fun.(*ast.Ident); ok && scope.scopeFor(id).lookup(id.Name, id.Pos()) == nil && scope.imports[id.Name] == "" {
+				localFunc = id.Name
+				if dir == "internal/errors" {
+					callee = cliErrorsImport + "." + id.Name
+				}
 			}
-			if sel, ok := e.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Hint" && len(e.Args) > 0 {
-				read("hint", e.Args[0])
+			if dir != "internal/errors" {
+				switch {
+				case callee == "fmt.Sprint" || callee == "fmt.Sprintln" || callee == "strings.Join":
+					if v, ok := scope.constString(e, map[scopeKey]bool{}); ok && cloudStatusFormat(v) {
+						report("cloud status", v, e.Pos())
+					}
+				case isBuilderStringCall(e):
+					for _, v := range scope.builderConstStrings(e) {
+						if cloudStatusFormat(v) {
+							report("cloud status", v, e.Pos())
+							break
+						}
+					}
+				case callee == "fmt.Sprintf" && len(e.Args) >= 1:
+					f0, ok0 := scope.constString(e.Args[0], map[scopeKey]bool{})
+					f0Unescaped := strings.ReplaceAll(f0, "%%", "%")
+					if ok0 && !cloudStatusFormat(f0) && cloudStatusFormat(f0Unescaped) {
+						report("cloud status", f0Unescaped, e.Pos())
+					} else if !(ok0 && cloudStatusFormat(f0)) {
+						if v, ok := scope.constString(e, map[scopeKey]bool{}); ok && cloudStatusFormat(v) {
+							report("cloud status", v, e.Pos())
+						}
+					} else if id, ok := e.Args[0].(*ast.Ident); ok && !singleLiteralCloudStatus(scope, id) {
+						report("cloud status", f0, id.Pos())
+					}
+				case callee == "fmt.Fprintf" && len(e.Args) >= 2:
+					f1, ok1 := scope.constString(e.Args[1], map[scopeKey]bool{})
+					f1Unescaped := strings.ReplaceAll(f1, "%%", "%")
+					if ok1 && !cloudStatusFormat(f1) && cloudStatusFormat(f1Unescaped) {
+						report("cloud status", f1Unescaped, e.Pos())
+					} else if !(ok1 && cloudStatusFormat(f1)) {
+						if v, ok := scope.constString(e, map[scopeKey]bool{}); ok && cloudStatusFormat(v) {
+							report("cloud status", v, e.Pos())
+						}
+					} else if id, ok := e.Args[1].(*ast.Ident); ok && !singleLiteralCloudStatus(scope, id) {
+						report("cloud status", f1, id.Pos())
+					}
+				case callee == "fmt.Errorf" && len(e.Args) >= 1:
+					if id, ok := e.Args[0].(*ast.Ident); ok {
+						if v, ok := scope.constString(id, map[scopeKey]bool{}); ok && cloudStatusFormat(v) && !singleLiteralCloudStatus(scope, id) {
+							report("cloud status", v, id.Pos())
+						}
+					}
+				}
+			}
+			if sel, ok := e.Fun.(*ast.SelectorExpr); ok {
+				switch {
+				case sel.Sel.Name == "Hint" && len(e.Args) > 0:
+					read("hint", e.Args[0])
+				case sel.Sel.Name == "Errorf" && callee != "fmt.Errorf":
+					readStdError(e.Args, errorFormat)
+				case sel.Sel.Name == "JSONError" && len(e.Args) >= 4:
+					readJSONOnly("message", e.Args[2])
+					readJSONOnly("hint", e.Args[3])
+				}
+			}
+			if dir == "internal/tools" {
+				switch localFunc {
+				case "usageT", "usageErr":
+					if len(e.Args) >= 2 {
+						scope.extractLiterals(e.Args[1], false, true, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
+							emitChecked("message", msg, pos, formattedArg, fromI18n, otherText)
+						})
+						argMode := scope.formatHasText(e.Args[1])
+						for _, a := range e.Args[2:] {
+							scope.extractLiterals(a, argMode, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
+								emitChecked("message", msg, pos, formattedArg, fromI18n, errorArgument)
+							})
+						}
+					}
+				case "ruleErr":
+					if len(e.Args) >= 3 {
+						read("message", e.Args[2])
+						for _, a := range e.Args[3:] {
+							read("hint", a)
+						}
+					}
+				case "addHint", "appendCleanupHint":
+					if len(e.Args) >= 2 {
+						read("hint", e.Args[1])
+					}
+				}
 			}
 			switch callee {
 			case "fmt.Errorf":
@@ -1180,35 +2114,107 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 			if nestedStringMapKVs[e] {
 				return true
 			}
+			readKV := read
+			if inJSONOnly(e.Pos()) {
+				readKV = readJSONOnly
+			}
 			switch k := e.Key.(type) {
 			case *ast.Ident:
-				if k.Name == "Message" || k.Name == "Hint" {
-					read(k.Name, e.Value)
+				if k.Name == "Message" || k.Name == "Hint" || k.Name == "CleanupHint" {
+					readKV(k.Name, e.Value)
 				}
 			case *ast.BasicLit:
 				name, _ := strconv.Unquote(k.Value)
-				if name == "hint" || name == "error" {
-					read(name, e.Value)
-				}
-			}
-		case *ast.AssignStmt:
-			if len(e.Lhs) == len(e.Rhs) {
-				for i, lhs := range e.Lhs {
-					switch k := lhs.(type) {
-					case *ast.SelectorExpr:
-						if k.Sel.Name == "Message" || k.Sel.Name == "Hint" {
-							read(k.Sel.Name, e.Rhs[i])
-						}
-					case *ast.IndexExpr:
-						if key, ok := scope.constString(k.Index, map[scopeKey]bool{}); ok && (key == "hint" || key == "error") {
-							read(key, e.Rhs[i])
-						}
-					}
+				if name == "hint" || name == "cleanup_hint" || name == "error" {
+					readKV(name, e.Value)
 				}
 			}
 		}
 		return true
 	})
+}
+
+func isCLIErrorType(scope *exprScope, dir string, expr ast.Expr) bool {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		return dir == "internal/errors" && t.Name == "CLIError" && scope.scopeFor(t).lookup(t.Name, t.Pos()) == nil
+	case *ast.SelectorExpr:
+		id, ok := t.X.(*ast.Ident)
+		return ok && t.Sel.Name == "CLIError" && scope.scopeFor(id).lookup(id.Name, id.Pos()) == nil && scope.imports[id.Name] == cliErrorsImport
+	}
+	return false
+}
+
+func isBuilderStringCall(e *ast.CallExpr) bool {
+	sel, ok := e.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "String" || len(e.Args) != 0 {
+		return false
+	}
+	_, ok = sel.X.(*ast.Ident)
+	return ok
+}
+
+func collectJSONOnlySpans(decl ast.Decl) []sourceSpan {
+	var spans []sourceSpan
+	ast.Inspect(decl, func(node ast.Node) bool {
+		ifStmt, ok := node.(*ast.IfStmt)
+		if !ok {
+			return true
+		}
+		if isJSONModeCond(ifStmt.Cond) && ifStmt.Body != nil {
+			spans = append(spans, sourceSpan{ifStmt.Body.Pos(), ifStmt.Body.End()})
+		} else if isNegatedJSONModeCond(ifStmt.Cond) && ifStmt.Else != nil {
+			spans = append(spans, sourceSpan{ifStmt.Else.Pos(), ifStmt.Else.End()})
+		}
+		return true
+	})
+	return spans
+}
+
+func isJSONModeCond(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return isJSONModeCond(e.X)
+	case *ast.CallExpr:
+		sel, ok := e.Fun.(*ast.SelectorExpr)
+		return ok && sel.Sel.Name == "IsJSON" && len(e.Args) == 0
+	case *ast.BinaryExpr:
+		if e.Op == token.LAND {
+			return isJSONModeCond(e.X) || isJSONModeCond(e.Y)
+		}
+	}
+	return false
+}
+
+func isNegatedJSONModeCond(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return isNegatedJSONModeCond(e.X)
+	case *ast.UnaryExpr:
+		return e.Op == token.NOT && isJSONModeCond(e.X)
+	}
+	return false
+}
+
+// singleLiteralCloudStatus reports whether id resolves directly to a single
+// BasicLit, BinaryExpr or CallExpr whose own node already reported the cloud status.
+func singleLiteralCloudStatus(scope *exprScope, id *ast.Ident) bool {
+	owner := scope.scopeFor(id).lookup(id.Name, id.Pos())
+	if owner == nil {
+		return true
+	}
+	vals := scope.localValues(owner, id)
+	if len(vals) != 1 {
+		return false
+	}
+	switch v := vals[0].(type) {
+	case *ast.BasicLit, *ast.BinaryExpr:
+		return true
+	case *ast.CallExpr:
+		callee := scope.callName(v)
+		return callee == "fmt.Sprint" || callee == "fmt.Sprintln" || callee == "fmt.Sprintf" || callee == "strings.Join" || isBuilderStringCall(v)
+	}
+	return false
 }
 
 func isStringIdent(e ast.Expr) bool {
@@ -1223,6 +2229,150 @@ func isNestedStringMap(e ast.Expr) bool {
 	}
 	inner, ok := outer.Value.(*ast.MapType)
 	return ok && isStringIdent(inner.Key) && isStringIdent(inner.Value)
+}
+
+func (s *exprScope) builderConstStrings(call *ast.CallExpr) []string {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return nil
+	}
+	id, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	owner := s.scopeFor(id).lookup(id.Name, id.Pos())
+	paths := s.builderWritePaths(owner, id.Name, call)
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range paths {
+		var sb strings.Builder
+		allConst := true
+		for _, w := range p {
+			target := s
+			if w.scope != nil {
+				target = w.scope
+			}
+			part, ok := target.constString(w.expr, map[scopeKey]bool{})
+			if !ok {
+				allConst = false
+				break
+			}
+			sb.WriteString(part)
+		}
+		if allConst {
+			v := sb.String()
+			if !seen[v] {
+				seen[v] = true
+				out = append(out, v)
+			}
+		}
+	}
+	return out
+}
+
+var fieldIdentKey = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+
+func isTableViewType(e ast.Expr) bool {
+	id, ok := e.(*ast.Ident)
+	return ok && id.Name == "tableView"
+}
+
+func isStringMap(e ast.Expr) bool {
+	mt, ok := e.(*ast.MapType)
+	return ok && isStringIdent(mt.Key) && isStringIdent(mt.Value)
+}
+
+func isValidRussianFieldTitle(val string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" || !cyrillic.MatchString(trimmed) {
+		return false
+	}
+	if strings.ContainsAny(trimmed, ".!?") || len(strings.Fields(trimmed)) > 5 {
+		return false
+	}
+	cleaned := errTextProduct.ReplaceAllString(errorTextTerm.ReplaceAllString(trimmed, " "), " ")
+	return !proseWord.MatchString(cleaned) && !cloudStatusFormat(trimmed)
+}
+
+func isNonErrorFieldKey(key string) bool {
+	switch key {
+	case "error", "hint", "cleanup_hint", "reason", "code", "message", "status":
+		return false
+	}
+	return fieldIdentKey.MatchString(key)
+}
+
+func isFieldLabelKVs(kvs []*ast.KeyValueExpr) bool {
+	if len(kvs) < 2 {
+		return false
+	}
+	hasNonErrorField := false
+	for _, kv := range kvs {
+		kLit, okK := kv.Key.(*ast.BasicLit)
+		vLit, okV := kv.Value.(*ast.BasicLit)
+		if !okK || !okV || kLit.Kind != token.STRING || vLit.Kind != token.STRING {
+			return false
+		}
+		key, errK := strconv.Unquote(kLit.Value)
+		val, errV := strconv.Unquote(vLit.Value)
+		if errK != nil || errV != nil || !fieldIdentKey.MatchString(key) || !isValidRussianFieldTitle(val) {
+			return false
+		}
+		if isNonErrorFieldKey(key) {
+			hasNonErrorField = true
+		}
+	}
+	return hasNonErrorField
+}
+
+func markFieldLabelMapLit(lit *ast.CompositeLit, out map[*ast.KeyValueExpr]bool) {
+	if !isStringMap(lit.Type) {
+		return
+	}
+	kvs := make([]*ast.KeyValueExpr, 0, len(lit.Elts))
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			return
+		}
+		kvs = append(kvs, kv)
+	}
+	if isFieldLabelKVs(kvs) {
+		for _, kv := range kvs {
+			out[kv] = true
+		}
+	}
+}
+
+func isFieldLabelVarName(name string) bool {
+	return strings.HasSuffix(name, "FieldsRU") ||
+		strings.HasSuffix(name, "HeadersRU") ||
+		strings.HasSuffix(name, "HeaderRU")
+}
+
+// markDeclFieldLabelTableKVs marks KeyValueExprs belonging to a package-level
+// Russian field/column display map in internal/cli (bound to tableView.Fields
+// or tableView.Headers, or named *FieldsRU/*HeadersRU), without exempting
+// JSON/map answer literals, []CLIError, or any value containing English prose.
+func markDeclFieldLabelTableKVs(decl ast.Decl, pkg *pkgExprs, out map[*ast.KeyValueExpr]bool) {
+	gd, ok := decl.(*ast.GenDecl)
+	if !ok || gd.Tok != token.VAR {
+		return
+	}
+	for _, spec := range gd.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok || len(vs.Names) != len(vs.Values) {
+			continue
+		}
+		for i, name := range vs.Names {
+			if !isFieldLabelVarName(name.Name) && (pkg == nil || !pkg.fieldLabelVars[name.Name]) {
+				continue
+			}
+			if lit, ok := vs.Values[i].(*ast.CompositeLit); ok {
+				markFieldLabelMapLit(lit, out)
+			}
+		}
+	}
 }
 
 // TestErrorTextRule_D6 verifies the static D6 checker directly on synthetic
@@ -1435,6 +2585,163 @@ import (
 		{"clean-i18n-sprint", "internal/tools", `func f() error { return errors.New(fmt.Sprint(i18n.T("failed", "сбой"))) }`, false},
 		{"mcp-package-english-allowed", "internal/mcp", `func f() error { return errors.New("request failed") }`, false},
 		{"mcp-package-cloud-status-forbidden", "internal/mcp", `func f() error { return fmt.Errorf("foo API %d", 500) }`, true},
+		{"bare-ru-hint", "internal/tools", `func f() error { return clierrors.New(clierrors.CodeUsage, i18n.T("failed", "сбой"), "Проверьте аргументы") }`, true},
+		{"bare-ru-error-method", "internal/tools", `type e struct{}
+		func (e) Error() string { return "Ошибка запроса" }`, true},
+		{"positional-clierror-message", "internal/tools", `func f() error { return &clierrors.CLIError{clierrors.CodeUsage, "request failed", "", nil, nil} }`, true},
+		{"positional-clierror-hint", "internal/tools", `func f() error { return &clierrors.CLIError{clierrors.CodeUsage, i18n.T("failed", "сбой"), "try again", nil, nil} }`, true},
+		{"usage-err-copied-en", "internal/tools", `func usageErr(en, ru string, args ...any) error { return nil }
+		func f() error { return usageErr("request failed", "request failed") }`, true},
+		{"usage-err-clean-i18n", "internal/tools", `func usageErr(en, ru string, args ...any) error { return nil }
+		func f() error { return usageErr("request failed", "запрос отклонён") }`, false},
+		{"rule-err-message-and-hint", "internal/tools", `func ruleErr(k string, p map[string]any, msg string, hint ...string) error { return nil }
+		func f() error { msg := "request failed"; return ruleErr("name", nil, msg) }`, true},
+		{"rule-err-hint-via-sprint", "internal/tools", `func ruleErr(k string, p map[string]any, msg string, hint ...string) error { return nil }
+		func f() error { return ruleErr("name", nil, i18n.T("bad", "неверно"), fmt.Sprint("check input")) }`, true},
+		{"add-hint-helper-local-var", "internal/tools", `func addHint(m map[string]any, hint string) {}
+		func f(m map[string]any) { h := "check filters"; addHint(m, h) }`, true},
+		{"cleanup-hint-map-key", "internal/tools", `func f() map[string]any { return map[string]any{"cleanup_hint": "delete manually"} }`, true},
+		{"printer-errorf-method", "internal/cli", `type printer struct{}
+		func (printer) Errorf(string, ...any) {}
+		func f(p printer) { p.Errorf("request failed: %d", 1) }`, true},
+		{"printer-json-error-english-allowed", "internal/cli", `type printer struct{}
+		func (printer) IsJSON() bool { return true }
+		func (printer) JSONError(int, string, string, string, map[string]any) error { return nil }
+		func f(p printer) error {
+			if p.IsJSON() {
+				return p.JSONError(1, "USAGE", "Request failed", "try again", nil)
+			}
+			return nil
+		}`, false},
+		{"printer-json-branch-map-english-allowed", "internal/cli", `type printer struct{}
+		func (printer) IsJSON() bool { return true }
+		func (printer) JSON(any) error { return nil }
+		func f(p printer) error {
+			if p.IsJSON() {
+				return p.JSON(map[string]any{"error": "Request failed", "hint": "try again"})
+			}
+			return nil
+		}`, false},
+		{"printer-json-error-bare-cyrillic-rejected", "internal/cli", `type printer struct{}
+		func (printer) JSONError(int, string, string, string, map[string]any) error { return nil }
+		func f(p printer) error { return p.JSONError(1, "USAGE", "Ошибка запроса", "", nil) }`, true},
+		{"printer-human-branch-after-json-branch-rejected", "internal/cli", `type printer struct{}
+		func (printer) IsJSON() bool { return false }
+		func (printer) JSONError(int, string, string, string, map[string]any) error { return nil }
+		func (printer) Errorf(string, ...any) {}
+		func f(p printer) {
+			if p.IsJSON() {
+				_ = p.JSONError(1, "USAGE", "Request failed", "", nil)
+				return
+			}
+			p.Errorf("Request failed")
+		}`, true},
+		{"helper-func-into-error", "internal/tools", `func badText() string { return "request failed" }
+		func f() error { return errors.New(badText()) }`, true},
+		{"helper-func-with-arg-untranslated", "internal/cli", `type printer struct{}
+		func (printer) Errorf(string, ...any) {}
+		func vmPasswordLine(password string) string { return fmt.Sprintf("Request failed: %s", password) }
+		func f(p printer, pw string) { p.Errorf("%s", vmPasswordLine(pw)) }`, true},
+		{"helper-func-with-arg-clean-i18n", "internal/cli", `type printer struct{}
+		func (printer) Errorf(string, ...any) {}
+		func vmPasswordLine(password string) string { return i18n.Tf("VM password: %s", "Пароль ВМ: %s", password) }
+		func f(p printer, pw string) { p.Errorf("%s", vmPasswordLine(pw)) }`, false},
+		{"helper-func-with-arg-forwarding-untranslated-literal", "internal/cli", `type printer struct{}
+		func (printer) Errorf(string, ...any) {}
+		func wrapLine(s string) string { return s }
+		func f(p printer) { p.Errorf("%s", wrapLine("Request failed")) }`, true},
+		{"helper-func-recursive-cycle-safe", "internal/tools", `func rec(n int) string {
+			if n <= 0 { return "Request failed" }
+			return rec(n - 1)
+		}
+		func f() error { return errors.New(rec(3)) }`, true},
+		{"helper-func-into-hint-clean", "internal/tools", `func okHint() string { return i18n.T("retry", "повторите") }
+		func f() error { return clierrors.New(clierrors.CodeAPIError, i18n.T("failed", "сбой"), okHint()) }`, false},
+		{"closure-call-into-error-method", "internal/tools", `type e struct{}
+		func (e) Error() string { makeMsg := func() string { return "request failed" }; return makeMsg() }`, true},
+		{"iife-into-hint", "internal/tools", `func f() error {
+			return clierrors.New(clierrors.CodeAPIError, i18n.T("failed", "сбой"), func() string { return "check network" }())
+		}`, true},
+		{"nested-sprintf-error-method", "internal/tools", `type e struct{}
+		func (e) Error() string { return fmt.Sprintf("request failed: %d", 500) }`, true},
+		{"clean-nested-sprintf-error-method", "internal/tools", `type e struct{}
+		func (e) Error() string { return i18n.Tf("request failed: %d", "запрос отклонён: %d", 500) }`, false},
+		{"cloud-status-via-add-assign", "internal/vpc", `func f() error { msg := "VPC API "; msg += "%d"; return fmt.Errorf(msg, 500) }`, true},
+		{"cloud-status-via-sprint", "internal/vpc", `func f() error { return fmt.Errorf(fmt.Sprint("VPC API ", "%d"), 500) }`, true},
+		{"cloud-status-via-sprintf", "internal/vpc", `func f() error { return fmt.Errorf(fmt.Sprintf("%s %s", "VPC API", "%d"), 500) }`, true},
+		{"cloud-status-via-sprintf-escaped-percent", "internal/vpc", `func f() error { return fmt.Errorf(fmt.Sprintf("VPC API %%d"), 500) }`, true},
+		{"cloud-status-via-sprintf-escaped-percent-local-var", "internal/vpc", `func f() error { msg := fmt.Sprintf("VPC API %%d"); return fmt.Errorf(msg, 500) }`, true},
+		{"cloud-status-via-sprintf-escaped-percent-runtime-arg", "internal/vpc", `func f(s string) error { return fmt.Errorf(fmt.Sprintf("VPC API %%d: %s", s), 500) }`, true},
+		{"cloud-status-via-join", "internal/vpc", `func f() error { return fmt.Errorf(strings.Join([]string{"VPC API", "%d"}, " "), 500) }`, true},
+		{"cloud-status-via-join-local-slice", "internal/vpc", `func f() error { parts := []string{"VPC API", "%d"}; return fmt.Errorf(strings.Join(parts, " "), 500) }`, true},
+		{"cloud-status-via-join-appended-slice", "internal/vpc", `func f() error { parts := []string{"VPC API"}; parts = append(parts, "%d"); return fmt.Errorf(strings.Join(parts, " "), 500) }`, true},
+		{"cloud-status-via-builder", "internal/vpc", `func f() error { var b strings.Builder; b.WriteString("VPC API "); b.WriteString("%d"); return fmt.Errorf(b.String(), 500) }`, true},
+		{"cloud-status-via-fprintf-escaped-percent-builder", "internal/vpc", `func f() error { var b strings.Builder; fmt.Fprintf(&b, "Billing API %%d"); return fmt.Errorf(b.String(), 500) }`, true},
+		{"builder-split-phrase-in-i18n-format-arg", "internal/tools", `func f() error { var b strings.Builder; b.WriteString("Request "); b.WriteString("failed"); return fmt.Errorf(i18n.T("err: %s", "ошибка: %s"), b.String()) }`, true},
+		{"builder-split-phrase-with-runtime-in-i18n-format-arg", "internal/tools", `func f(s string) error { var b strings.Builder; b.WriteString(s); b.WriteString("Request "); b.WriteString("failed"); return fmt.Errorf(i18n.T("err: %s", "ошибка: %s"), b.String()) }`, true},
+		{"builder-single-mask-token-in-i18n-format-arg", "internal/provision", `const hiddenValue = "hidden"
+		func hide(s string) string { var b strings.Builder; b.WriteString(s); b.WriteString("\"" + hiddenValue + "\""); return b.String() }
+		func f(raw string) error { return fmt.Errorf("%s", i18n.Tf("body: %s", "ответ: %s", hide(raw))) }`, false},
+		{"builder-if-else-mutually-exclusive-tokens", "internal/tools", `func f(cond bool) error {
+			var b strings.Builder
+			if cond {
+				b.WriteString("port")
+			} else {
+				b.WriteString("name")
+			}
+			return fmt.Errorf(i18n.T("bad field: %s", "неверное поле: %s"), b.String())
+		}`, false},
+		{"builder-switch-mutually-exclusive-tokens", "internal/tools", `func f(k int) error {
+			var b strings.Builder
+			switch k {
+			case 1:
+				b.WriteString("port")
+			case 2:
+				b.WriteString("name")
+			default:
+				b.WriteString("zone")
+			}
+			return fmt.Errorf(i18n.T("bad field: %s", "неверное поле: %s"), b.String())
+		}`, false},
+		{"builder-write-after-read-and-reset", "internal/tools", `func f() (error, error) {
+			var b strings.Builder
+			b.WriteString("port")
+			err1 := fmt.Errorf(i18n.T("bad field: %s", "неверное поле: %s"), b.String())
+			b.Reset()
+			b.WriteString("name")
+			err2 := fmt.Errorf(i18n.T("bad field: %s", "неверное поле: %s"), b.String())
+			return err1, err2
+		}`, false},
+		{"builder-reset-clears-earlier-prose", "internal/tools", `func f() error {
+			var b strings.Builder
+			b.WriteString("Request ")
+			b.Reset()
+			b.WriteString("port")
+			return fmt.Errorf(i18n.T("bad field: %s", "неверное поле: %s"), b.String())
+		}`, false},
+		{"field-label-map-ru-allowed", "internal/cli", `type tableView struct{ Fields map[string]string }
+		var opFieldsRU = map[string]string{"id": "ID операции", "error": "Ошибка", "hint": "Подсказка"}
+		func use(v tableView) { v.Fields = opFieldsRU }`, false},
+		{"table-view-inline-fields-ru-allowed", "internal/cli", `type tableView struct{ Fields map[string]string }
+		func view() tableView { return tableView{Fields: map[string]string{"id": "ID операции", "error": "Ошибка"}} }`, false},
+		{"answer-map-status-and-mixed-error-rejected", "internal/cli", `func f() map[string]string { return map[string]string{"status": "Отказ", "error": "Запрос failed"} }`, true},
+		{"answer-any-map-status-and-mixed-error-rejected", "internal/tools", `func f() map[string]any { return map[string]any{"status": "Отказ", "error": "Запрос failed"} }`, true},
+		{"slice-of-clierrors-with-english-words-rejected", "internal/cli", `func f() []*clierrors.CLIError {
+			return []*clierrors.CLIError{
+				{Code: "expired", Message: "Сессия expired"},
+				{Code: "failed", Message: "Запрос failed"},
+			}
+		}`, true},
+		{"slice-of-any-maps-with-english-words-rejected", "internal/tools", `func f() []map[string]any {
+			return []map[string]any{
+				{"status": "expired", "error": "Сессия expired"},
+				{"status": "failed", "error": "Запрос failed"},
+			}
+		}`, true},
+		{"single-entry-error-map-bare-ru-rejected", "internal/cli", `func f() map[string]string { return map[string]string{"error": "Ошибка"} }`, true},
+		{"error-payload-map-with-reason-rejected", "internal/cli", `func f() map[string]string { return map[string]string{"reason": "USAGE", "error": "Ошибка"} }`, true},
+		{"field-label-map-english-error-rejected", "internal/cli", `var badFieldsRU = map[string]string{"id": "ID операции", "error": "Request failed"}`, true},
+		{"field-label-map-single-english-word-rejected", "internal/cli", `var badFieldsRU = map[string]string{"id": "ID операции", "error": "Запрос failed"}`, true},
 	}
 
 	for _, tc := range cases {
@@ -1442,6 +2749,18 @@ import (
 			hits := run(t, tc.dir, header+tc.body)
 			if gotHit := len(hits) > 0; gotHit != tc.wantHit {
 				t.Errorf("D6 check on %s: got hits=%v (hit=%v), want hit=%v", tc.name, hits, gotHit, tc.wantHit)
+			}
+			if tc.wantHit && strings.HasPrefix(tc.name, "cloud-status-") {
+				hasCloudStatus := false
+				for _, h := range hits {
+					if strings.Contains(h, "\tcloud status\t") {
+						hasCloudStatus = true
+						break
+					}
+				}
+				if !hasCloudStatus {
+					t.Errorf("D6 check on %s: expected cloud status diagnostic, got hits=%v", tc.name, hits)
+				}
 			}
 		})
 	}
