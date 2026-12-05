@@ -322,6 +322,48 @@ for sfx in "//" "/."; do
 	check "XDG_STATE_HOME со слешами «${sfx}» на симлинке сохраняет чужой completions.sha256" cmp -s "$work/real-xdg-state/evo/completions.sha256" "$work/foreign-sha.before"
 done
 
+# Изоляция соседних каталогов XDG_STATE_HOME «state» и «state<LF>» в обе стороны,
+# а также уборка/сохранение v1.6.0 _evo при буквальном «\» в $HOME.
+st_plain="$work/iso-state"
+st_lf_x=$(printf '%s\nx' "$st_plain")
+st_lf=${st_lf_x%x}
+mkdir -p "$st_plain/evo" "$st_lf"
+printf 'aaaa1111 /plain/completion\n' >"$st_plain/evo/completions.sha256"
+cp "$st_plain/evo/completions.sha256" "$work/iso-plain.before"
+h="$work/home-iso-lf"
+mkdir -p "$h"
+sh_install "$h" XDG_STATE_HOME="$st_lf" XDG_DATA_DIRS="$work/no-bcomp"
+check "XDG_STATE_HOME с завершающим LF создаёт свой манифест" test -f "$st_lf/evo/completions.sha256"
+check "установка с XDG_STATE_HOME=state<LF> не трогает соседний state" cmp -s "$st_plain/evo/completions.sha256" "$work/iso-plain.before"
+sh_install "$h" XDG_STATE_HOME="$st_lf" XDG_DATA_DIRS="$work/no-bcomp" -- --uninstall
+check "--uninstall с XDG_STATE_HOME=state<LF> убирает свой манифест" test ! -e "$st_lf/evo"
+check "--uninstall с XDG_STATE_HOME=state<LF> сохраняет соседний state" cmp -s "$st_plain/evo/completions.sha256" "$work/iso-plain.before"
+
+rm -rf "$st_plain/evo"
+mkdir -p "$st_plain" "$st_lf/evo"
+printf 'bbbb2222 /lf/completion\n' >"$st_lf/evo/completions.sha256"
+cp "$st_lf/evo/completions.sha256" "$work/iso-lf.before"
+h="$work/home-iso-plain"
+mkdir -p "$h"
+sh_install "$h" XDG_STATE_HOME="$st_plain" XDG_DATA_DIRS="$work/no-bcomp"
+check "установка с XDG_STATE_HOME=state не трогает соседний state<LF>" cmp -s "$st_lf/evo/completions.sha256" "$work/iso-lf.before"
+sh_install "$h" XDG_STATE_HOME="$st_plain" XDG_DATA_DIRS="$work/no-bcomp" -- --uninstall
+check "--uninstall с XDG_STATE_HOME=state сохраняет соседний state<LF>" cmp -s "$st_lf/evo/completions.sha256" "$work/iso-lf.before"
+
+h="$work/home\\bs\\clean"
+mkdir -p "$h/.docker/completions"
+cp "$work/v160_evo" "$h/.docker/completions/_evo"
+env -i PATH="$work/nofish-bin" HOME="$h" SHELL=/bin/sh XDG_DATA_DIRS="$work/no-bcomp" INSTALL_DIR="$work/empty-bin" \
+	sh "$root/install.sh" --uninstall >"$work/install.log" 2>&1
+check "автономный --uninstall с «\\» в HOME удаляет неизменённый v1.6.0 _evo" test ! -e "$h/.docker/completions/_evo"
+
+h="$work/home\\bs\\custom"
+mkdir -p "$h/.docker/completions"
+cp "$work/v160-custom.before" "$h/.docker/completions/_evo"
+env -i PATH="$work/nofish-bin" HOME="$h" SHELL=/bin/sh XDG_DATA_DIRS="$work/no-bcomp" INSTALL_DIR="$work/empty-bin" \
+	sh "$root/install.sh" --uninstall >"$work/install.log" 2>&1
+check "автономный --uninstall с «\\» в HOME сохраняет доработанный v1.6.0 _evo" cmp -s "$h/.docker/completions/_evo" "$work/v160-custom.before"
+
 # XDG_DATA_HOME с буквальным символом $ в имени каталога: напечатанная строка
 # не раскрывает $DOLLAR повторно, и новый zsh находит фактический файл _evo.
 h="$work/home-dollar"

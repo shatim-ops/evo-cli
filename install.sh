@@ -95,21 +95,39 @@ latest_tag() {
 }
 
 sha256_of() {
+	[ -f "$1" ] && [ -r "$1" ] && [ -s "$1" ] || return 1
 	if command -v sha256sum >/dev/null 2>&1; then
-		sha256sum "$1" | cut -d' ' -f1
+		so_line=$(sha256sum <"$1") || return 1
+		so_sum=${so_line%% *}
 	elif command -v shasum >/dev/null 2>&1; then
-		shasum -a 256 "$1" | cut -d' ' -f1
+		so_line=$(shasum -a 256 <"$1") || return 1
+		so_sum=${so_line%% *}
+	elif command -v openssl >/dev/null 2>&1; then
+		so_line=$(openssl dgst -sha256 <"$1") || return 1
+		so_sum=${so_line##* }
 	else
 		die "нужен sha256sum или shasum"
 	fi
+	so_sum=${so_sum#\\}
+	case "$so_sum" in
+	*[A-F]*) so_sum=$(printf '%s' "$so_sum" | tr 'A-F' 'a-f') ;;
+	esac
+	case "${#so_sum}" in
+	64) ;;
+	*) return 1 ;;
+	esac
+	case "$so_sum" in
+	*[!0-9a-f]*) return 1 ;;
+	esac
+	printf '%s\n' "$so_sum"
 }
 
 install_dir() {
-	dir=${INSTALL_DIR:-}
-	if [ -z "$dir" ]; then
-		if [ "$(id -u)" -eq 0 ]; then dir=/usr/local/bin; else dir="$HOME/.local/bin"; fi
+	id_dir=${INSTALL_DIR:-}
+	if [ -z "$id_dir" ]; then
+		if [ "$(id -u)" -eq 0 ]; then id_dir=/usr/local/bin; else id_dir="$HOME/.local/bin"; fi
 	fi
-	echo "$dir"
+	printf '%sx' "$id_dir"
 }
 
 # has_bash_completion: установлен ли пакет bash-completion (без него bash
@@ -147,27 +165,43 @@ has_bash_completion() {
 	return 1
 }
 
-# canon_dir dir: физический путь существующего каталога без символических ссылок.
+# canon_dir dir: физический путь существующего каталога без символических
+# ссылок в переменной CD_OUT (сохраняет завершающие переводы строки в имени).
 canon_dir() {
 	[ -d "$1" ] || return 1
-	(cd -P -- "$1" 2>/dev/null && pwd -P)
+	cd_nl='
+'
+	cd_px=$(cd -P -- "$1" 2>/dev/null && pwd -P && printf x) || return 1
+	CD_OUT=${cd_px%"${cd_nl}x"}
 }
 
-# canon_path_dir path: физический путь существующего или будущего каталога
-# (для ещё не созданных подкаталогов разрешается ближайший существующий предок).
+# canon_path_dir path: физический путь существующего или будущего каталога в
+# переменной CPD_OUT (для ещё не созданных подкаталогов разрешается ближайший
+# существующий предок без потери завершающих переводов строки).
 canon_path_dir() {
-	cpd_cur=${1%/}
-	[ -n "$cpd_cur" ] || cpd_cur=/
+	cpd_cur=${1:-}
+	case "$cpd_cur" in
+	/*) ;;
+	*) return 1 ;;
+	esac
+	while [ "$cpd_cur" != / ] && [ "${cpd_cur%/}" != "$cpd_cur" ]; do
+		cpd_cur=${cpd_cur%/}
+	done
 	cpd_rel=""
 	while [ ! -e "$cpd_cur" ] && [ ! -L "$cpd_cur" ]; do
-		cpd_parent=$(dirname "$cpd_cur")
+		cpd_base=${cpd_cur##*/}
+		cpd_parent=${cpd_cur%/*}
+		[ -n "$cpd_parent" ] || cpd_parent=/
 		[ "$cpd_parent" != "$cpd_cur" ] || return 1
-		cpd_rel="/${cpd_cur##*/}${cpd_rel}"
+		cpd_rel="/${cpd_base}${cpd_rel}"
 		cpd_cur=$cpd_parent
+		while [ "$cpd_cur" != / ] && [ "${cpd_cur%/}" != "$cpd_cur" ]; do
+			cpd_cur=${cpd_cur%/}
+		done
 	done
 	[ -d "$cpd_cur" ] || return 1
-	cpd_phys=$(canon_dir "$cpd_cur") || return 1
-	printf '%s\n' "${cpd_phys%/}${cpd_rel}"
+	canon_dir "$cpd_cur" || return 1
+	CPD_OUT="${CD_OUT%/}${cpd_rel}"
 }
 
 # zsh_plugin_path path: путь указывает на каталог менеджера плагинов zsh.
@@ -187,8 +221,8 @@ is_zsh_plugin_dir() {
 	if zsh_plugin_path "$1"; then
 		return 0
 	fi
-	izp_phys=$(canon_path_dir "$1") || return 0
-	zsh_plugin_path "$izp_phys"
+	canon_path_dir "$1" || return 0
+	zsh_plugin_path "$CPD_OUT"
 }
 
 # zsh_own_dir_at cand home conf data zdot: проверка пути cand относительно
@@ -252,13 +286,14 @@ zsh_target_dir_safe() {
 	zd_conf=${XDG_CONFIG_HOME:-$HOME/.config}
 	zd_data=${XDG_DATA_HOME:-$HOME/.local/share}
 	zsh_own_dir_at "$1" "$HOME" "$zd_conf" "$zd_data" "${ZDOTDIR:-}" || return 1
-	zd_phys=$(canon_path_dir "$1") || return 1
-	zd_home_p=$(canon_path_dir "$HOME") || zd_home_p=${HOME%/}
-	zd_conf_p=$(canon_path_dir "$zd_conf") || zd_conf_p=""
-	zd_data_p=$(canon_path_dir "$zd_data") || zd_data_p=""
+	canon_path_dir "$1" || return 1
+	zd_phys=$CPD_OUT
+	if canon_path_dir "$HOME"; then zd_home_p=$CPD_OUT; else zd_home_p=${HOME%/}; fi
+	if canon_path_dir "$zd_conf"; then zd_conf_p=$CPD_OUT; else zd_conf_p=""; fi
+	if canon_path_dir "$zd_data"; then zd_data_p=$CPD_OUT; else zd_data_p=""; fi
 	zd_dot_p=""
-	if [ -n "${ZDOTDIR:-}" ]; then
-		zd_dot_p=$(canon_path_dir "$ZDOTDIR") || zd_dot_p=""
+	if [ -n "${ZDOTDIR:-}" ] && canon_path_dir "$ZDOTDIR"; then
+		zd_dot_p=$CPD_OUT
 	fi
 	zsh_own_dir_at "$zd_phys" "$zd_home_p" "$zd_conf_p" "$zd_data_p" "$zd_dot_p"
 }
@@ -283,11 +318,12 @@ same_file_bytes() {
 	fi
 }
 
-# norm_state_path path: нормализовать абсолютный путь каталога состояния без
-# разыменования ссылок (убрать повторяющиеся «/» и сегменты «.» в середине и в
-# хвосте) и отклонить символические ссылки (включая «state-link//» и
-# «state-link/.») и сегменты «..».
+# norm_state_path path: нормализовать абсолютный путь каталога состояния в
+# переменной NSP_OUT без разыменования ссылок и без потери завершающих переводов
+# строки (убрать повторяющиеся «/» и сегменты «.» в середине и в хвосте,
+# отклонить символические ссылки и сегменты «..»).
 norm_state_path() {
+	NSP_OUT=""
 	nsp_in=${1:-}
 	case "$nsp_in" in
 	/*) ;;
@@ -319,7 +355,7 @@ norm_state_path() {
 	done
 	[ -n "$nsp_out" ] || return 1
 	[ ! -L "$nsp_out" ] || return 1
-	printf '%s\n' "$nsp_out"
+	NSP_OUT=$nsp_out
 }
 
 # manifest_matches file: обычный файл совпадает с контрольной суммой, записанной
@@ -328,7 +364,8 @@ norm_state_path() {
 manifest_matches() {
 	[ ! -L "$1" ] && [ -f "$1" ] && [ ! -d "$1" ] || return 1
 	mm_raw=${XDG_STATE_HOME:-$HOME/.local/state}
-	mm_parent=$(norm_state_path "$mm_raw") || return 1
+	norm_state_path "$mm_raw" || return 1
+	mm_parent=$NSP_OUT
 	[ ! -L "$mm_parent" ] && [ -d "$mm_parent" ] || return 1
 	mm_dir="$mm_parent/$BINARY"
 	[ ! -L "$mm_dir" ] && [ -d "$mm_dir" ] || return 1
@@ -348,7 +385,8 @@ manifest_record() {
 	mr_sum=$1
 	mr_path=$2
 	mr_raw=${XDG_STATE_HOME:-$HOME/.local/state}
-	mr_parent=$(norm_state_path "$mr_raw") || return 0
+	norm_state_path "$mr_raw" || return 0
+	mr_parent=$NSP_OUT
 	[ ! -L "$mr_parent" ] || return 0
 	if [ -e "$mr_parent" ] && [ ! -d "$mr_parent" ]; then
 		return 0
@@ -363,7 +401,8 @@ manifest_record() {
 	if ! mkdir -p "$mr_dir" 2>/dev/null; then
 		return 0
 	fi
-	mr_parent=$(norm_state_path "$mr_raw") || return 0
+	norm_state_path "$mr_raw" || return 0
+	mr_parent=$NSP_OUT
 	[ ! -L "$mr_parent" ] && [ -d "$mr_parent" ] && [ ! -L "$mr_dir" ] && [ -d "$mr_dir" ] || return 0
 	mr_tmp=$(mktemp "${mr_dir%/}/.comp.sha256.XXXXXX" 2>/dev/null) || return 0
 	if [ -f "$mr_mf" ] && [ ! -L "$mr_mf" ]; then
@@ -386,7 +425,8 @@ manifest_record() {
 # каталог XDG_STATE_HOME пользователя).
 manifest_remove_all() {
 	mra_raw=${XDG_STATE_HOME:-$HOME/.local/state}
-	mra_parent=$(norm_state_path "$mra_raw") || return 0
+	norm_state_path "$mra_raw" || return 0
+	mra_parent=$NSP_OUT
 	mra_dir="$mra_parent/$BINARY"
 	mra_mf="$mra_dir/completions.sha256"
 	[ ! -L "$mra_parent" ] && [ ! -L "$mra_dir" ] && [ ! -L "$mra_mf" ] || return 0
@@ -451,7 +491,7 @@ EOF
 
 # zsh_site: каталог _evo, когда в $fpath нет своего каталога zsh в домашнем.
 zsh_site() {
-	echo "${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions"
+	printf '%s\n' "${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions"
 }
 
 # Метки блока evo в ~/.zshrc: по ним повторная установка заменяет блок, а
@@ -600,7 +640,8 @@ $zb_files
 EOF
 	fi
 	[ -n "$zb_zfile" ] && [ ! -L "$zb_zfile" ] && [ -f "$zb_zfile" ] && [ ! -d "$zb_zfile" ] || return 0
-	zb_dir=$(dirname "$zb_zfile")
+	zb_dir=${zb_zfile%/*}
+	[ -n "$zb_dir" ] || zb_dir=/
 	site=$(zsh_site)
 	case "${SHELL:-}" in */zsh) ;; *) return 0 ;; esac
 	rc="${ZDOTDIR:-$HOME}/.zshrc"
@@ -666,7 +707,8 @@ install_completions() {
 				say "автодополнение $sh не установлено ($file): существующий файл создан не evo и не перезаписан"
 				continue
 			fi
-			ic_dir=$(dirname "$file")
+			ic_dir=${file%/*}
+			[ -n "$ic_dir" ] || ic_dir=/
 			ic_tmp=""
 			ic_ok=0
 			ic_err=""
@@ -770,7 +812,8 @@ is_evo_owned_completion() {
 	ieo_ref_dir=${3:-}
 	[ ! -L "$ieo_file" ] && [ -f "$ieo_file" ] && [ ! -d "$ieo_file" ] || return 1
 	if [ "$ieo_sh" = zsh ]; then
-		ieo_dir=$(dirname "$ieo_file")
+		ieo_dir=${ieo_file%/*}
+		[ -n "$ieo_dir" ] || ieo_dir=/
 		if is_zsh_plugin_dir "$ieo_dir"; then
 			return 1
 		fi
@@ -811,6 +854,7 @@ remove_evo_completion() {
 
 uninstall() {
 	dir=$(install_dir)
+	dir=${dir%x}
 	un_ref_dir=$(mktemp -d)
 	if [ ! -L "$dir/$BINARY" ] && [ -f "$dir/$BINARY" ] && [ -x "$dir/$BINARY" ]; then
 		for un_sh in fish bash zsh; do
@@ -967,6 +1011,7 @@ main() {
 	tar -xzf "$tmp/$archive" -C "$tmp" $bins
 
 	dir=$(install_dir)
+	dir=${dir%x}
 	mkdir -p "$dir"
 	# Через временное имя: запущенный старый бинарь не ломается на середине.
 	for b in $bins; do

@@ -8,6 +8,7 @@ package repolayout
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -124,4 +125,114 @@ func TestInstallSh_LegacyDockerV160UserModifiedPreserved(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Literal backslashes in $HOME neither prevent standalone --uninstall from
+// removing an unmodified v1.6.0 ~/.docker/completions/_evo (GNU sha256sum and
+// Perl shasum prepend '\' when hashing a filename argument containing '\') nor
+// cause user-modified v1.6.0 files to be deleted; sha256_of still rejects
+// empty, missing, directory, and unreadable targets.
+func TestInstallSh_BackslashInHomeAndSha256OfErrors(t *testing.T) {
+	requireUnixTools(t, "sh", "tar", "curl")
+	tmp := t.TempDir()
+	emptyShare := filepath.Join(tmp, "empty-share")
+	if err := os.MkdirAll(emptyShare, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	v160Base := legacyV160ZshCompletion(t)
+
+	t.Run("backslash-home-clean-v160-removed-and-custom-kept", func(t *testing.T) {
+		_, noShellsPath := cleanToolPath(t)
+
+		cleanHome := filepath.Join(tmp, `user\home\n\tclean`)
+		cleanDockerEvo := filepath.Join(cleanHome, ".docker", "completions", "_evo")
+		cleanForeign := filepath.Join(cleanHome, ".docker", "completions", "_docker")
+		writeFile(t, cleanDockerEvo, v160Base, 0o644)
+		writeFile(t, cleanForeign, "#compdef docker\n", 0o644)
+
+		cmd := exec.Command("sh", filepath.Join("..", "..", "install.sh"), "--uninstall")
+		cmd.Env = []string{
+			"HOME=" + cleanHome,
+			"SHELL=/bin/sh",
+			"XDG_DATA_DIRS=" + emptyShare,
+			"INSTALL_DIR=" + filepath.Join(tmp, "bin-bs-clean"),
+			"PATH=" + noShellsPath,
+		}
+		outBytes, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("install.sh --uninstall: %v\n%s", err, outBytes)
+		}
+		if _, err := os.Stat(cleanDockerEvo); err == nil {
+			t.Errorf("--uninstall left unmodified v1.6.0 _evo under backslash HOME %s\n%s", cleanDockerEvo, outBytes)
+		}
+		if !strings.Contains(string(outBytes), "Удалено: "+cleanDockerEvo) {
+			t.Errorf("--uninstall did not report removing %s:\n%s", cleanDockerEvo, outBytes)
+		}
+		if got, err := os.ReadFile(cleanForeign); err != nil || string(got) != "#compdef docker\n" {
+			t.Errorf("foreign _docker touched: %q, %v", got, err)
+		}
+
+		// User-modified v1.6.0 _evo under backslash HOME survives byte-for-byte.
+		customHome := filepath.Join(tmp, `user\home\n\tcustom`)
+		customDockerEvo := filepath.Join(customHome, ".docker", "completions", "_evo")
+		customBody := v160Base + "# user custom line\n"
+		wantCustomSum := sha256.Sum256([]byte(customBody))
+		writeFile(t, customDockerEvo, customBody, 0o644)
+
+		cmdCustom := exec.Command("sh", filepath.Join("..", "..", "install.sh"), "--uninstall")
+		cmdCustom.Env = []string{
+			"HOME=" + customHome,
+			"SHELL=/bin/sh",
+			"XDG_DATA_DIRS=" + emptyShare,
+			"INSTALL_DIR=" + filepath.Join(tmp, "bin-bs-custom"),
+			"PATH=" + noShellsPath,
+		}
+		outCustom, err := cmdCustom.CombinedOutput()
+		if err != nil {
+			t.Fatalf("install.sh --uninstall (custom): %v\n%s", err, outCustom)
+		}
+		gotCustom, err := os.ReadFile(customDockerEvo)
+		if err != nil || sha256.Sum256(gotCustom) != wantCustomSum || string(gotCustom) != customBody {
+			t.Fatalf("user-modified v1.6.0 _evo altered under backslash HOME: err=%v\n%s", err, outCustom)
+		}
+	})
+
+	t.Run("sha256-of-handles-backslash-path-and-rejects-empty-or-unreadable", func(t *testing.T) {
+		funcs := installShFunctions(t, tmp)
+		bsDir := filepath.Join(tmp, `dir\with\backslash and spaces`)
+		validFile := filepath.Join(bsDir, "payload.txt")
+		payload := "evo sha256 check\n"
+		writeFile(t, validFile, payload, 0o644)
+		sumBytes := sha256.Sum256([]byte(payload))
+		wantHex := hex.EncodeToString(sumBytes[:])
+
+		emptyFile := filepath.Join(bsDir, "empty.txt")
+		writeFile(t, emptyFile, "", 0o644)
+		missingFile := filepath.Join(bsDir, "missing.txt")
+
+		probe := exec.Command("sh", "-c", `
+. "$1"
+got=$(sha256_of "$2")
+[ "$got" = "$3" ] || { echo "got=$got want=$3" >&2; exit 1; }
+if sha256_of "$4" >/dev/null 2>&1; then echo "empty file succeeded" >&2; exit 1; fi
+if sha256_of "$5" >/dev/null 2>&1; then echo "missing file succeeded" >&2; exit 1; fi
+if sha256_of "$6" >/dev/null 2>&1; then echo "directory succeeded" >&2; exit 1; fi
+`, "probe", funcs, validFile, wantHex, emptyFile, missingFile, bsDir)
+		if out, err := probe.CombinedOutput(); err != nil {
+			t.Fatalf("sha256_of probe failed: %v\n%s", err, out)
+		}
+
+		if os.Geteuid() != 0 {
+			unreadable := filepath.Join(bsDir, "unreadable.txt")
+			writeFile(t, unreadable, "secret\n", 0o600)
+			if err := os.Chmod(unreadable, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
+			uProbe := exec.Command("sh", "-c", `. "$1"; if sha256_of "$2" >/dev/null 2>&1; then exit 1; fi`, "uprobe", funcs, unreadable)
+			if out, err := uProbe.CombinedOutput(); err != nil {
+				t.Fatalf("sha256_of accepted unreadable file: %v\n%s", err, out)
+			}
+		}
+	})
 }

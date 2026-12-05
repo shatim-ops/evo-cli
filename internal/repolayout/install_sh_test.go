@@ -1497,6 +1497,87 @@ func TestInstallSh_XDGStateHomeSafety(t *testing.T) {
 			t.Fatalf("install -> --uninstall removed pre-existing XDG_STATE_HOME: %v", err)
 		}
 	})
+
+	t.Run("trailing-lf-state-dir-isolates-from-sibling", func(t *testing.T) {
+		base := filepath.Join(tmp, "lf-isolation")
+		statePlain := filepath.Join(base, "state")
+		stateLF := filepath.Join(base, "state\n")
+		for _, d := range []string{statePlain, stateLF} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		runWithState := func(home, binDir, xdgState string, args ...string) {
+			t.Helper()
+			cmd := exec.Command("sh", filepath.Join("..", "..", "install.sh"))
+			cmd.Args = append(cmd.Args, args...)
+			cmd.Env = []string{
+				"HOME=" + home,
+				"SHELL=/bin/sh",
+				"XDG_STATE_HOME=" + xdgState,
+				"XDG_DATA_DIRS=" + emptyShare,
+				"INSTALL_DIR=" + binDir,
+				"CLOUDRU_VM_VERSION=v9.9.9",
+				"CLOUDRU_VM_BASE_URL=file://" + rel,
+				"PATH=" + testPath,
+			}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("XDG_STATE_HOME=%q install.sh %v: %v\n%s", xdgState, args, err, out)
+			}
+		}
+
+		// Direction 1: operating on state<LF> never touches sibling state/evo/completions.sha256.
+		plainManifest := filepath.Join(statePlain, "evo", "completions.sha256")
+		plainBody := "aaaa000011112222 /sibling/plain/completion\n"
+		writeFile(t, plainManifest, plainBody, 0o600)
+		wantPlainSum := sha256.Sum256([]byte(plainBody))
+
+		homeLF := filepath.Join(base, "home-for-lf")
+		binLF := filepath.Join(base, "bin-for-lf")
+		runWithState(homeLF, binLF, stateLF)
+		if _, err := os.Stat(filepath.Join(stateLF, "evo", "completions.sha256")); err != nil {
+			t.Fatalf("expected manifest inside state<LF>: %v", err)
+		}
+		if got, err := os.ReadFile(plainManifest); err != nil || sha256.Sum256(got) != wantPlainSum {
+			t.Fatalf("install with state<LF> altered sibling state manifest: %q, %v", got, err)
+		}
+
+		runWithState(homeLF, binLF, stateLF, "--uninstall")
+		if _, err := os.Stat(filepath.Join(stateLF, "evo")); err == nil {
+			t.Errorf("--uninstall left empty state<LF>/evo directory")
+		}
+		if got, err := os.ReadFile(plainManifest); err != nil || sha256.Sum256(got) != wantPlainSum {
+			t.Fatalf("--uninstall with state<LF> deleted or altered sibling state manifest: %q, %v", got, err)
+		}
+
+		// Direction 2: operating on state never touches sibling state<LF>/evo/completions.sha256.
+		if err := os.RemoveAll(filepath.Join(statePlain, "evo")); err != nil {
+			t.Fatal(err)
+		}
+		lfManifest := filepath.Join(stateLF, "evo", "completions.sha256")
+		lfBody := "bbbb333344445555 /sibling/lf/completion\n"
+		writeFile(t, lfManifest, lfBody, 0o600)
+		wantLFSum := sha256.Sum256([]byte(lfBody))
+
+		homePlain := filepath.Join(base, "home-for-plain")
+		binPlain := filepath.Join(base, "bin-for-plain")
+		runWithState(homePlain, binPlain, statePlain)
+		if _, err := os.Stat(plainManifest); err != nil {
+			t.Fatalf("expected manifest inside state: %v", err)
+		}
+		if got, err := os.ReadFile(lfManifest); err != nil || sha256.Sum256(got) != wantLFSum {
+			t.Fatalf("install with state altered sibling state<LF> manifest: %q, %v", got, err)
+		}
+
+		runWithState(homePlain, binPlain, statePlain, "--uninstall")
+		if _, err := os.Stat(filepath.Join(statePlain, "evo")); err == nil {
+			t.Errorf("--uninstall left empty state/evo directory")
+		}
+		if got, err := os.ReadFile(lfManifest); err != nil || sha256.Sum256(got) != wantLFSum {
+			t.Fatalf("--uninstall with state deleted or altered sibling state<LF> manifest: %q, %v", got, err)
+		}
+	})
 }
 
 // Named pipes (FIFOs) at legacy temporary paths such as _evo.new or at the
