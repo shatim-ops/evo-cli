@@ -7,11 +7,13 @@ package cli
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -48,8 +50,9 @@ func checkFailedRuleAnswer(t *testing.T, w parityWorld, answer, status string) {
 	t.Helper()
 	var result struct {
 		Status         string
-		VMID           string `json:"vm_id"`
-		CleanupPending bool   `json:"cleanup_pending"`
+		VMID           string   `json:"vm_id"`
+		CleanupPending bool     `json:"cleanup_pending"`
+		Untrusted      []string `json:"_untrusted"`
 		Rules          struct {
 			Failed  []string
 			Details []struct {
@@ -62,6 +65,11 @@ func checkFailedRuleAnswer(t *testing.T, w parityWorld, answer, status string) {
 	}
 	if err := json.Unmarshal([]byte(answer), &result); err != nil {
 		t.Fatalf("expected one destroy result: %v: %s", err, answer)
+	}
+	for _, field := range []string{"security_group_rules", "vm_id"} {
+		if !slices.Contains(result.Untrusted, field) {
+			t.Errorf("%s: %s is missing from _untrusted: %s", status, field, answer)
+		}
 	}
 	sf, err := state.Read(state.DefaultPath(w.dir))
 	if err != nil {
@@ -117,6 +125,51 @@ func TestDestroyMCP_FailedRuleReceipt(t *testing.T) {
 				checkFailedRuleAnswer(t, w, callDestroyMCP(t, surface, map[string]any{"confirmed": true}), "rules_pending")
 			})
 		}
+	}
+}
+
+func TestDestroyJSON_SaveFailureKeepsRuleReceipt(t *testing.T) {
+	w := withRefusedRule(t)
+	path := state.DefaultPath(w.dir)
+	sf, err := state.Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := sf.ActiveDeployment().OpenedRules[0]
+	previous := w.rt.extra
+	w.rt.extra = func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodDelete && r.URL.Path == receiptGroupPath+"/"+rule.SecurityGroupID+"/rules/"+rule.ID {
+			// Block the final save after the checkpoint and rule DELETE.
+			if err := os.Rename(path, path+".before"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return previous(r)
+	}
+	exit, stdout, stderr := runCLI(t, "", "destroy", "--json", "--yes")
+	e, ok := errorEnvelope(stderr)
+	if !ok || exit == 0 || e.Reason != "CONFIG_INVALID" || e.Details["cleanup_pending"] != true {
+		t.Fatalf("expected state save failure, exit %d: %s%s", exit, stdout, stderr)
+	}
+	marked, _ := e.Details["_untrusted"].([]any)
+	if !slices.Contains(marked, any("security_group_rules")) {
+		t.Errorf("rule failure is missing from _untrusted: %s", stderr)
+	}
+	b, err := json.Marshal(e.Details["security_group_rules"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rules sgrules.CloseResult
+	if err := json.Unmarshal(b, &rules); err != nil || len(rules.FailedDetails) != 1 {
+		t.Fatalf("missing rule failure in the error envelope: %s", stderr)
+	}
+	got := rules.FailedDetails[0]
+	if got.Port != rule.Port || got.RuleID != rule.ID || got.SecurityGroupID != rule.SecurityGroupID ||
+		!strings.Contains(got.Reason, "403") || !slices.Equal(rules.Failed, []string{rule.Port + ": " + got.Reason}) {
+		t.Fatalf("unexpected rule failure for %+v: %s", rule, b)
 	}
 }
 

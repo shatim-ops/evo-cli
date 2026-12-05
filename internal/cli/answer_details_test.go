@@ -60,6 +60,15 @@ func TestPartialVMDetailsPreserveUncodedError(t *testing.T) {
 	}
 }
 
+func TestDestroyError_KeepsFailedRulesWithoutMarker(t *testing.T) {
+	const answer = `{"cleanup_pending":true,"security_group_rules":{"failed":["53/udp: denied"],"failed_details":[{"port":"53/udp","reason":"denied","rule_id":"rule-1","security_group_id":"group-1"}]}}`
+	err := withAnswerDetails(clerrors.New(clerrors.CodeStateCorrupted, "save failed", ""), answer, "destroy")
+	var ce *clerrors.CLIError
+	if !stderrors.As(err, &ce) || !reflect.DeepEqual(ce.Details["security_group_rules"], parseObject(answer)["security_group_rules"]) {
+		t.Fatalf("lost rule failure in destroy error: %+v", ce)
+	}
+}
+
 func TestPartialVMCancellationOutput(t *testing.T) {
 	oldVerbose := flagVerbose
 	t.Cleanup(func() { flagVerbose = oldVerbose })

@@ -248,10 +248,10 @@ func TestDestroyLegacyPrimary_CheckpointAtFirstVMDelete(t *testing.T) {
 				}
 				stillVisible = false
 			}
-			before := addressDeletes
+			before := confirmations
 			text, failed := destroyLegacyPrimary(t, surface, false)
 			sf, err = state.Read(path)
-			if failed || err != nil || sf.ActiveDeployment() != nil || addressDeletes != before+1 || confirmations != before+1 {
+			if failed || err != nil || sf.ActiveDeployment() != nil || addressDeletes != 1 || confirmations != before+1 {
 				t.Fatalf("restart: %s, state %+v, error %v, address DELETEs %d, post-delete GETs %d", text, sf, err, addressDeletes, confirmations)
 			}
 			for _, pending := range intent.Pending(intentDir) {
