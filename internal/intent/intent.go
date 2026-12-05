@@ -232,7 +232,7 @@ func (in Intent) InFlight() bool {
 	case in.PID == os.Getpid():
 		return false
 	}
-	return in.recentLegacyCall() && processAlive(in.PID)
+	return in.legacyInFlight()
 }
 
 // openHere are the ids of the records this process opened (Open) whose
@@ -563,8 +563,8 @@ func (in Intent) snapshotOwner(file string) (Intent, bool) {
 		return in, true
 	}
 	if !in.OwnerLock && in.PID != os.Getpid() && processAlive(in.PID) {
-		// Expiring a legacy PID does not prove that the writer is gone.
-		// Keep the receipt as an unknown outcome, even without a sent mark.
+		// A PID or wall-clock comparison cannot prove that the original
+		// writer sent nothing. Keep its outcome unknown.
 		in.Counts = false
 		return in, true
 	}

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"testing"
 	"time"
 
@@ -65,6 +66,35 @@ func TestReceiptOwner(t *testing.T) {
 		t.Fatalf("child did not publish its receipt: %q, %v", lines.Text(), lines.Err())
 	}
 	id := lines.Text()
+	switch runtime.GOOS {
+	case "linux", "darwin", "windows":
+		t.Run("legacy receipt predates the live process", func(t *testing.T) {
+			legacyDir := t.TempDir()
+			in := Intent{Dir: legacyDir, ID: id, Machine: thisMachine(), PID: child.Process.Pid,
+				Counts: true, StartedAt: time.Now().Add(-time.Hour)}
+			for _, sent := range []bool{false, true} {
+				in.Sent = sent
+				if err := write(in); err != nil {
+					t.Fatal(err)
+				}
+				rows := Pending(legacyDir)
+				if len(rows) != 1 || rows[0].InFlight() || rows[0].Sent != sent || (!sent && rows[0].Counts) {
+					t.Fatalf("want an interrupted receipt with sent=%t: %+v", sent, rows)
+				}
+			}
+			in.StartedAt = time.Now()
+			if !in.InFlight() {
+				t.Fatal("a recent legacy call of a process already running was interrupted")
+			}
+			in.StartedAt = in.StartedAt.Add(-time.Hour)
+			for _, machine := range []string{"", "another-machine"} {
+				in.Machine = machine
+				if !in.InFlight() {
+					t.Fatalf("local process times changed a legacy receipt for machine %q", machine)
+				}
+			}
+		})
+	}
 	check := func(dir string, active, sent bool) {
 		t.Helper()
 		rows := Pending(dir)

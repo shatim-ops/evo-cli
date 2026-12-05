@@ -15,11 +15,17 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 )
 
-// Older receipts have only a PID. Allow a day for a call already running
-// during an upgrade, then report its outcome as unknown.
-func (in Intent) recentLegacyCall() bool {
+// A process created after a local receipt cannot have opened it. Older
+// receipts lack an owner lock, so bound the wait when identity is ambiguous.
+func (in Intent) legacyInFlight() bool {
 	age := clock.Since(in.StartedAt)
-	return age >= 0 && age < 24*time.Hour
+	if age < 0 || age >= 24*time.Hour || !processAlive(in.PID) {
+		return false
+	}
+	if in.Machine == "" || in.Machine != thisMachine() {
+		return true
+	}
+	return !processStartedAt(in.PID).After(in.StartedAt)
 }
 
 // processAlive is the conservative PID check for older receipts.

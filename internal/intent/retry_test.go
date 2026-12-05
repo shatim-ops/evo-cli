@@ -8,7 +8,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -47,6 +51,40 @@ func (c *rebootCloud) SetVMPower(context.Context, string, string) error {
 }
 
 func TestForeignPIDAsksBeforeAnotherReboot(t *testing.T) {
+	const childFlag = "EVO_TEST_FOREIGN_REBOOT_PID"
+	if os.Getenv(childFlag) == "1" {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		return
+	}
+	startedAt := time.Now().Add(-time.Hour)
+	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestForeignPIDAsksBeforeAnotherReboot$")
+	child.Env = append(os.Environ(), childFlag+"=1")
+	input, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		input.Close()
+		if err := child.Wait(); err != nil {
+			t.Error(err)
+		}
+	}()
+	t.Run("with owner lock", func(t *testing.T) {
+		checkRebootConsent(t, child.Process.Pid, startedAt, false)
+	})
+	switch runtime.GOOS {
+	case "linux", "darwin", "windows":
+		t.Run("legacy receipt", func(t *testing.T) {
+			checkRebootConsent(t, child.Process.Pid, startedAt, true)
+		})
+	}
+}
+
+func checkRebootConsent(t *testing.T, pid int, startedAt time.Time, legacy bool) {
+	t.Helper()
 	root := t.TempDir()
 	t.Chdir(root)
 	t.Setenv(config.EnvConfigDir, t.TempDir())
@@ -55,12 +93,22 @@ func TestForeignPIDAsksBeforeAnotherReboot(t *testing.T) {
 	registry := tools.New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
 	registry.SetStateDir(root)
 	// This receipt names a live process that never opened the call.
-	_, err := intent.Open(intent.Dir(root), intent.Intent{
+	in, err := intent.Open(intent.Dir(root), intent.Intent{
 		Tool: "vm_reboot", Target: "vm_id=" + rebootVM, Key: eng.Maker(),
-		PID: os.Getppid(), Counts: true, Sent: true, StartedAt: time.Now(),
+		PID: pid, Counts: true, Sent: true, StartedAt: startedAt,
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if legacy {
+		in.OwnerLock = false
+		data, err := json.Marshal(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(in.Dir, in.ID+".json"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	reboot, ok := registry.Lookup("vm_reboot")
 	if !ok {
