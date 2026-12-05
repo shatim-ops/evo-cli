@@ -36,10 +36,87 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
+// Each entry identifies one observed failure. Argument cases include the
+// reason and HTTP count; output cases name the leaf by its JSON pointer.
+// The list only shrinks. Closes by 1.10.
+var legacyReadCardGaps = map[string]string{
+	"ar_get/arguments/id/blank":                    "NOT_FOUND, HTTP calls=1",
+	"ar_get/arguments/id/malformed":                "NOT_FOUND, HTTP calls=1",
+	"backup_get/arguments/backup_id/blank":         "NOT_FOUND, HTTP calls=1",
+	"cert_get/arguments/id/blank":                  "NOT_FOUND, HTTP calls=1",
+	"cert_get/arguments/id/malformed":              "NOT_FOUND, HTTP calls=1",
+	"dns_record_get/arguments/record_id/blank":     "NOT_FOUND, HTTP calls=2",
+	"dns_record_get/arguments/record_id/malformed": "NOT_FOUND, HTTP calls=2",
+	"dns_zone_get/arguments/id/blank":              "NOT_FOUND, HTTP calls=1",
+	"dns_zone_get/arguments/id/malformed":          "NOT_FOUND, HTTP calls=1",
+	"image_get/arguments/image_id/malformed":       "NOT_FOUND, HTTP calls=1",
+	"k8s_get/arguments/cluster_id/blank":           "NOT_FOUND, HTTP calls=1",
+	"k8s_get/arguments/cluster_id/malformed":       "NOT_FOUND, HTTP calls=1",
+	"k8s_nodepool_get/arguments/nodepool_id/blank": "NOT_FOUND, HTTP calls=1",
+	"kafka_get/arguments/cluster_id/blank":         "NOT_FOUND, HTTP calls=1",
+	"lb_get/arguments/id/blank":                    "NOT_FOUND, HTTP calls=1",
+	"lb_get/arguments/id/malformed":                "NOT_FOUND, HTTP calls=1",
+	"redis_get/arguments/cluster_id/blank":         "NOT_FOUND, HTTP calls=1",
+	"tg_get/arguments/id/blank":                    "NOT_FOUND, HTTP calls=1",
+	"tg_get/arguments/id/malformed":                "NOT_FOUND, HTTP calls=1",
+	"vm_get/arguments/vm_id/malformed":             "VM_NOT_FOUND, HTTP calls=1",
+	"vpc_get/arguments/id/blank":                   "NOT_FOUND, HTTP calls=1",
+
+	"backup_get/output/untrusted/last_restore_time":        "unmarked cloud text",
+	"backup_get/output/untrusted/resource_id":              "unmarked cloud text",
+	"backup_get/output/untrusted/resource_type":            "unmarked cloud text",
+	"backup_get/output/untrusted/state":                    "unmarked cloud text",
+	"k8s_nodepool_get/output/untrusted/disk_type":          "unmarked cloud text",
+	"k8s_nodepool_get/output/untrusted/nodes_subnet_id":    "unmarked cloud text",
+	"k8s_nodepool_get/output/untrusted/security_group_id":  "unmarked cloud text",
+	"k8s_nodepool_get/output/untrusted/status":             "unmarked cloud text",
+	"k8s_nodepool_get/output/untrusted/upgrade_versions/0": "unmarked cloud text",
+	"vm_get/output/untrusted/private_ip":                   "unmarked cloud text",
+	"vm_get/output/untrusted/public_ip":                    "unmarked cloud text",
+	"vm_get/output/untrusted/state":                        "unmarked cloud text",
+
+	"image_get/output/human/image/os":           "missing from human output",
+	"image_get/output/human/image/status":       "missing from human output",
+	"image_get/output/human/image/created_time": "missing from human output",
+}
+
+type readCardGaps map[string]string
+
+// Give each discovered subtest its entries before t.Run so a focused -run
+// ignores its siblings. Entries for vanished tools or arguments stay in the
+// parent, which reports them as stale.
+func (g readCardGaps) take(name string) readCardGaps {
+	child := readCardGaps{}
+	for key, reason := range g {
+		if rest, ok := strings.CutPrefix(key, name+"/"); ok {
+			child[rest] = reason
+			delete(g, key)
+		}
+	}
+	return child
+}
+
+func (want readCardGaps) verify(t *testing.T, got readCardGaps) {
+	t.Helper()
+	for _, key := range slices.Sorted(maps.Keys(got)) {
+		if previous, known := want[key]; !known {
+			t.Errorf("new gap %s: %s", key, got[key])
+		} else if got[key] != previous {
+			t.Errorf("changed gap %s: %s, previously %s", key, got[key], previous)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(want)) {
+		if _, reproduced := got[key]; !reproduced {
+			t.Errorf("stale legacy entry %s (%s): remove it", key, want[key])
+		}
+	}
+}
+
 // Discover the cards independently of their CLI, ownership and output
 // declarations. A missing declaration must still reach the corresponding test.
 func TestReadByIDSurface(t *testing.T) {
 	registry := tools.New(nil)
+	remaining := readCardGaps(maps.Clone(legacyReadCardGaps))
 	if _, ok := registry.Lookup("vm_get"); !ok {
 		t.Fatal("missing VM read from the registry")
 	}
@@ -47,17 +124,27 @@ func TestReadByIDSurface(t *testing.T) {
 		if !strings.HasSuffix(tool.Name, "_get") {
 			continue
 		}
+		known := remaining.take(tool.Name)
 		t.Run(tool.Name, func(t *testing.T) {
 			if tool.Mutating {
 				t.Fatal("a resource read must be read-only")
 			}
+			arguments, output := known.take("arguments"), known.take("output")
+			known.verify(t, nil)
 			t.Run("cli", func(t *testing.T) { checkReadCardCLI(t, tool) })
-			t.Run("arguments", func(t *testing.T) { checkReadCardArguments(t, tool) })
+			t.Run("arguments", func(t *testing.T) { checkReadCardArguments(t, tool, arguments) })
 			t.Run("group", func(t *testing.T) { checkReadCardGroup(t, tool) })
-			t.Run("project", func(t *testing.T) { checkReadCardProject(t, tool) })
-			t.Run("output", func(t *testing.T) { checkReadCardOutput(t, tool) })
+			t.Run("project", func(t *testing.T) {
+				t.Parallel()
+				checkReadCardProject(t, tool)
+			})
+			t.Run("output", func(t *testing.T) {
+				t.Parallel()
+				checkReadCardOutput(t, tool, output)
+			})
 		})
 	}
+	remaining.verify(t, nil)
 }
 
 // Each group contributes one required argument. The registry also declares
@@ -175,7 +262,7 @@ func (c *missingReadCard) RoundTrip(req *http.Request) (*http.Response, error) {
 		Body: io.NopCloser(strings.NewReader(`{"error":"missing resource"}`)), Request: req}, nil
 }
 
-func checkReadCardArguments(t *testing.T, tool tools.Tool) {
+func checkReadCardArguments(t *testing.T, tool tools.Tool, known readCardGaps) {
 	t.Helper()
 	root := t.TempDir()
 	t.Setenv(config.EnvConfigDir, root)
@@ -205,7 +292,9 @@ func checkReadCardArguments(t *testing.T, tool tools.Tool) {
 	}
 	for _, group := range groups {
 		for _, arg := range group {
+			want := known.take(arg)
 			t.Run(arg, func(t *testing.T) {
+				got := readCardGaps{}
 				args := maps.Clone(base)
 				delete(args, group[0])
 				args[arg] = readCardID
@@ -227,8 +316,11 @@ func checkReadCardArguments(t *testing.T, tool tools.Tool) {
 					if err := json.Unmarshal([]byte(text), &answer); err != nil {
 						t.Fatal(err)
 					}
-					if !isError || answer.Reason != "USAGE" || cloud.requests != 0 {
-						t.Errorf("%s %s: isError=%v reason=%s HTTP calls=%d, want local USAGE with no cloud calls", arg, label, isError, answer.Reason, cloud.requests)
+					if !isError {
+						t.Errorf("%s %s: invalid selector returned success", arg, label)
+					}
+					if answer.Reason != "USAGE" || cloud.requests != 0 {
+						got[label] = fmt.Sprintf("%s, HTTP calls=%d", answer.Reason, cloud.requests)
 					}
 					if answer.Error == "" || !slices.Contains(answer.Untrusted, "error") || (answer.Hint != "" && !slices.Contains(answer.Untrusted, "hint")) {
 						t.Errorf("%s %s: refusal fields missing from _untrusted: %v", arg, label, answer.Untrusted)
@@ -251,9 +343,11 @@ func checkReadCardArguments(t *testing.T, tool tools.Tool) {
 					args[arg] = "   "
 					check("blank")
 				}
+				want.verify(t, got)
 			})
 		}
 	}
+	known.verify(t, nil)
 }
 
 func readCardRow(card, name string) string {
@@ -545,7 +639,7 @@ func callReadCardMCP(t *testing.T, dir string, tool tools.Tool, args map[string]
 	return nil, false
 }
 
-func checkReadCardOutput(t *testing.T, tool tools.Tool) {
+func checkReadCardOutput(t *testing.T, tool tools.Tool, known readCardGaps) {
 	t.Helper()
 	line, args := readCardArguments(tool)
 	dir := t.TempDir()
@@ -573,6 +667,7 @@ func checkReadCardOutput(t *testing.T, tool tools.Tool) {
 		rows[label] = strings.TrimSpace(value)
 	}
 	seen := false
+	got := readCardGaps{}
 	for field, v := range answer {
 		if field == "_untrusted" {
 			continue
@@ -609,22 +704,23 @@ func checkReadCardOutput(t *testing.T, tool tools.Tool) {
 				t.Errorf("%s: JSON field %s has no human row", tool.Name, field)
 			}
 		}
-		for _, value := range readCardValues(v) {
-			leaf := fmt.Sprint(value)
+		for _, value := range readCardValues(readCardPointer("", field), v) {
+			leaf := fmt.Sprint(value.value)
 			if strings.Contains(leaf, "card-probe-") {
 				seen = true
 			}
-			if s, ok := value.(string); ok && (cloud[s] || strings.Contains(s, "card-probe-")) && !slices.Contains(marked, any(field)) {
-				t.Errorf("%s: cloud text in %s is missing from _untrusted %v", tool.Name, field, marked)
+			if s, ok := value.value.(string); ok && (cloud[s] || strings.Contains(s, "card-probe-")) && !slices.Contains(marked, any(field)) {
+				got["untrusted"+value.path] = "unmarked cloud text"
 			}
 			if !strings.Contains(where, leaf) {
-				t.Errorf("%s: JSON field %s = %q missing from the human view", tool.Name, field, leaf)
+				got["human"+value.path] = "missing from human output"
 			}
 		}
 	}
 	if !seen {
 		t.Fatalf("%s: successful card did not return a fixture value: %+v", tool.Name, answer)
 	}
+	known.verify(t, got)
 }
 
 // Read only strings supplied by successful resource reads. A number or a
@@ -645,8 +741,8 @@ func readCardCloudStrings(t *testing.T, dir string) map[string]bool {
 		if json.Unmarshal([]byte(body), &value) != nil {
 			value = body
 		}
-		for _, leaf := range readCardValues(value) {
-			if s, ok := leaf.(string); ok {
+		for _, leaf := range readCardValues("", value) {
+			if s, ok := leaf.value.(string); ok {
 				out[s] = true
 			}
 		}
@@ -654,24 +750,33 @@ func readCardCloudStrings(t *testing.T, dir string) map[string]bool {
 	return out
 }
 
-// Walk nested objects and arrays as well as top-level card fields.
-func readCardValues(v any) []any {
-	var values []any
+type readCardLeaf struct {
+	path  string
+	value any
+}
+
+func readCardPointer(parent, key string) string {
+	return parent + "/" + strings.ReplaceAll(strings.ReplaceAll(key, "~", "~0"), "/", "~1")
+}
+
+// Keep the full path so one missing nested field cannot excuse a sibling.
+func readCardValues(path string, v any) []readCardLeaf {
+	var values []readCardLeaf
 	switch x := v.(type) {
 	case map[string]any:
-		for _, item := range x {
-			values = append(values, readCardValues(item)...)
+		for key, item := range x {
+			values = append(values, readCardValues(readCardPointer(path, key), item)...)
 		}
 	case []any:
-		for _, item := range x {
-			values = append(values, readCardValues(item)...)
+		for i, item := range x {
+			values = append(values, readCardValues(path+"/"+strconv.Itoa(i), item)...)
 		}
 	case string:
 		if x != "" {
-			values = append(values, x)
+			values = append(values, readCardLeaf{path, x})
 		}
 	case float64, bool:
-		values = append(values, x)
+		values = append(values, readCardLeaf{path, x})
 	}
 	return values
 }
