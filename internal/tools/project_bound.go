@@ -55,9 +55,8 @@ type ownerKind struct {
 	// project does not hold the resource. The preview of a change
 	// addressed by id names it (namedProject).
 	project func(ctx context.Context, c *ownerCall, id string) (string, error)
-	// card reads the resource by id, whatever its project; nil when the
-	// kind is told by a list of the call's project. doctor checks a cut
-	// delete with it (checkByID).
+	// card reads one resource by ID for diagnostics. A disk on a
+	// restricted server needs admission by its project list first.
 	card func(ctx context.Context, c *ownerCall, id string) (map[string]any, error)
 }
 
@@ -272,6 +271,9 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 		}
 		if c.primary != "" {
 			ctx = withCallProject(ctx, c.primary)
+		} else if !t.Mutating && len(checks) == 1 && c.eng != nil && c.verified != "" && c.verified == c.eng.Config.ProjectID {
+			// Pin a read to the same project that established membership.
+			ctx = withCallProject(ctx, c.verified)
 		}
 		text, isErr := next(ctx, args)
 		if t.Mutating && !isErr {
@@ -486,15 +488,40 @@ func clusterIDs(items []map[string]any, err error) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return identifiedIDs(items, i18n.T("a cluster has no ID to check", "у кластера нет ID для проверки"))
+}
+
+func identifiedIDs(items []map[string]any, missing string) ([]string, error) {
 	ids := make([]string, 0, len(items))
 	for _, item := range items {
 		id, _ := item["id"].(string)
 		if strings.TrimSpace(id) == "" {
-			return nil, pager.Incomplete(i18n.T("a cluster has no ID to check", "у кластера нет ID для проверки"))
+			return nil, pager.Incomplete(missing)
 		}
 		ids = append(ids, id)
 	}
 	return ids, nil
+}
+
+func diskOwnerKind() *ownerKind {
+	k := inProjectList("disk", "disk_list", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
+		disks, err := eng.Cloud.ListDisks(ctx, eng.Config.ProjectID)
+		if err != nil {
+			if notThere(err) {
+				return nil, pager.Incomplete(i18n.T("the project disk list was unavailable", "список дисков проекта недоступен"))
+			}
+			return nil, err
+		}
+		return identifiedIDs(disks, i18n.T("a disk has no ID to check", "у диска нет ID для проверки"))
+	}))
+	k.card = func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
+		eng, err := c.engine(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return eng.Cloud.GetDisk(ctx, id)
+	}
+	return k
 }
 
 var (
@@ -520,11 +547,8 @@ var (
 		}
 		return api.GetBackup(ctx, id)
 	})
-	kindDisk = inProjectList("disk", "disk_list", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
-		disks, err := eng.Cloud.ListDisks(ctx, eng.Config.ProjectID)
-		return mapIDs(disks), err
-	}))
-	kindFIP = inProjectList("floating IP", "list_floating_ips", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
+	kindDisk = diskOwnerKind()
+	kindFIP  = inProjectList("floating IP", "list_floating_ips", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
 		fips, err := eng.Cloud.ListFloatingIPs(ctx, eng.Config.ProjectID)
 		ids := make([]string, 0, len(fips))
 		for _, f := range fips {

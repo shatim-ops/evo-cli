@@ -1077,7 +1077,7 @@ func renderVMCard(p *output.Printer, w io.Writer, text string) error {
 	}
 	if json.Unmarshal([]byte(text), &a) == nil && a.Result != "" {
 		line := map[string]string{
-			"ok":         i18n.T("Result: ok — every check passed", "Итог: ok — все проверки прошли"),
+			"ok":         i18n.T("Result: ok — all VM and network health checks passed", "Итог: ok — все проверки состояния ВМ и сети прошли"),
 			"problem":    i18n.T("Result: problem — see the checks with result problem", "Итог: problem — см. проверки с результатом problem"),
 			"incomplete": i18n.T("Result: incomplete — not everything was checked (not_checked, unknown)", "Итог: incomplete — проверено не всё (not_checked, unknown)"),
 		}[a.Result]

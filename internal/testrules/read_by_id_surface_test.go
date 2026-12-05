@@ -64,8 +64,6 @@ var legacyReadCardGaps = map[string]string{
 	"vm_get/arguments/vm_id/malformed":             "VM_NOT_FOUND, HTTP calls=1",
 	"vpc_get/arguments/id/blank":                   "NOT_FOUND, HTTP calls=1",
 
-	"vm_get/project/name": "restricted read returned the entire foreign fixture",
-
 	"backup_get/output/untrusted/last_restore_time":        "unmarked cloud text",
 	"backup_get/output/untrusted/resource_id":              "unmarked cloud text",
 	"backup_get/output/untrusted/resource_type":            "unmarked cloud text",
@@ -467,6 +465,7 @@ const (
 	readOtherProject  = "ffffffff-ffff-4fff-8fff-ffffffffffff"
 	readOtherID       = "00000000-0000-4000-8000-000000000084"
 	readFlavorID      = "00000000-0000-4000-8000-000000000082"
+	readPartialDiskID = "00000000-0000-4000-8000-000000000088"
 )
 
 type readCardTransport struct{ responses io.Writer }
@@ -515,7 +514,7 @@ func (f readCardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	case p == "/api/v1/images":
 		body = "[" + card + "]"
 	case p == "/api/v1/interfaces":
-		body = `[{"id":"00000000-0000-4000-8000-000000000085","vm":{"id":"` + readCloudID + `"},"subnet":{"name":"card-probe-subnet"},"security_groups":[{"name":"card-probe-group"}]}]`
+		body = `[{"id":"00000000-0000-4000-8000-000000000085","vm":{"id":"` + readCloudID + `"},"subnet":{"id":"00000000-0000-4000-8000-000000000087","name":"card-probe-subnet"},"security_groups":[{"name":"card-probe-group"}]}]`
 	case p == "/api/v1/availability-zones":
 		body = "[]"
 	case p == "/v1/publicZones":
@@ -532,11 +531,13 @@ func (f readCardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		body = `{"secret":` + card + `}`
 	case p == "/v2/containers/card-app":
 		body = card
-	case p == "/api/v1/disks/"+readCardID:
+	case p == "/api/v1/disks/"+readCloudID, p == "/api/v1/disks/"+readCardID:
 		body = `{"id":"` + readCloudID + `","name":"card-probe-name","size":259,"state":"in_use","description":"card-probe-description",` +
 			`"serial_id":"card-probe-serial","bootable":false,"readonly":true,"shared":false,"encrypted":true,` +
 			`"disk_type":{"name":"card-probe-type"},"availability_zone":{"name":"card-probe-zone"},"tags":[{"name":"card-probe-tag"}],` +
 			`"project":{"id":"` + readCardProjectID + `"},"vms":[{"id":"00000000-0000-4000-8000-000000000083","name":"card-probe-vm","primary":false,"state":"running"}]}`
+	case p == "/api/v1/disks/"+readPartialDiskID:
+		body = `{"id":"` + readPartialDiskID + `","name":"data\nline","serial_id":"serial\u001b[0m","encrypted":false,"vms":[]}`
 	case strings.HasSuffix(p, "/"+readCardID):
 		body = card
 	default:
@@ -581,6 +582,10 @@ func readCardArguments(tool tools.Tool) ([]string, map[string]any) {
 		name, _, _ := strings.Cut(spec, "|")
 		value := readCardID
 		switch name {
+		case "disk_id":
+			// A disk card must confirm the requested ID. The other selector
+			// still returns this body to exercise rejection of a swapped card.
+			value = readCloudID
 		case "bucket":
 			value = "card-bucket"
 		case "key":
@@ -610,11 +615,16 @@ func readCardArguments(tool tools.Tool) ([]string, map[string]any) {
 
 func runReadCardCLI(t *testing.T, dir, stdin string, args ...string) string {
 	t.Helper()
+	return runReadCardCLIIn(t, "en", dir, stdin, args...)
+}
+
+func runReadCardCLIIn(t *testing.T, lang, dir, stdin string, args ...string) string {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestReadCardCLIHelper$", "--"}, args...)...)
 	cmd.Dir = dir
-	cmd.Env = []string{"EVO_TEST_READ_CARD=1", "EVO_LANG=en", "COLUMNS=240", "GORACE=atexit_sleep_ms=0",
+	cmd.Env = []string{"EVO_TEST_READ_CARD=1", "EVO_LANG=" + lang, "COLUMNS=240", "GORACE=atexit_sleep_ms=0",
 		"HOME=" + dir, "CLOUDRU_CONFIG_DIR=" + filepath.Join(dir, "config"),
 		"CLOUDRU_PROJECT_ID=" + readCardProjectID, "CLOUDRU_KEY_ID=test", "CLOUDRU_SECRET=test",
 		"CLOUDRU_S3_ACCESS_KEY=test", "CLOUDRU_S3_SECRET_KEY=test"}
@@ -626,6 +636,42 @@ func runReadCardCLI(t *testing.T, dir, stdin string, args ...string) string {
 		t.Fatalf("%v: %v, stdout %s, stderr %s", args, err, out, stderr.String())
 	}
 	return string(out)
+}
+
+func TestDiskAndVMCardValuesInRussianCLI(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"disk", "get", readCloudID}, []string{readCloudID, "card-probe-name", "259", "in_use", "нет", "да", "card-probe-type", "card-probe-zone", "card-probe-serial", "00000000-0000-4000-8000-000000000083", "card-probe-vm", "running"}},
+		{[]string{"disk", "get", readPartialDiskID}, []string{readPartialDiskID, "data line", "serial", "нет", "shared", "в неожиданном формате"}},
+		{[]string{"vm", "get", readCardID}, []string{readFlavorID, "card-probe-flavor", "card-probe-group", "card-probe-subnet"}},
+		{[]string{"vm", "get", readCardID, "--light"}, []string{readFlavorID, "card-probe-flavor", "not_checked"}},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			got := runReadCardCLIIn(t, "ru", dir, "", tc.args...)
+			if strings.ContainsAny(got, "\033\r") || strings.Contains(got, "data\nline") {
+				t.Errorf("cloud text changed the terminal layout: %q", got)
+			}
+			for _, value := range tc.want {
+				if !strings.Contains(got, value) {
+					t.Errorf("missing %q in %s", value, got)
+				}
+			}
+		})
+	}
+}
+
+func TestDiskCardRejectsSwappedIdentity(t *testing.T) {
+	tool, ok := tools.New(nil).Lookup("disk_get")
+	if !ok {
+		t.Fatal("disk_get missing from registry")
+	}
+	answer, failed := callReadCardMCP(t, t.TempDir(), tool, map[string]any{"disk_id": readCardID})
+	if !failed || strings.Contains(fmt.Sprint(answer), "card-probe-") {
+		t.Fatalf("disk read returned details for another ID: %v", answer)
+	}
 }
 
 func callReadCardMCP(t *testing.T, dir string, tool tools.Tool, args map[string]any, flags ...string) (map[string]any, bool) {

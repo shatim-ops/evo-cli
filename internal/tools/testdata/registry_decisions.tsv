@@ -39,6 +39,7 @@ disk_attach	-	always	before-handler	-	disk_id=disk_id	disk_id
 disk_create	-	always	before-handler	name	attach_to=attach_to	-
 disk_delete	-	always	before-handler	-	disk_id=disk_id	disk_id
 disk_detach	-	always	before-handler	-	disk_id=disk_id	disk_id
+disk_get	-	none	none	-	disk_id=disk_id	-
 disk_list	-	none	none	name	-	-
 disk_resize	-	always	before-handler	-	disk_id=disk_id	disk_id
 dns_operation	-	none	none	-	operation_id=operation_id	-

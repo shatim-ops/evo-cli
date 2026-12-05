@@ -210,7 +210,7 @@ func (f *jsonFake) answer(r *http.Request) *http.Response {
 		case p == "/api/v1/vms/"+parityVM && get && !f.gone():
 			// The VM of parityVM with its primary interface, ready: the
 			// floating IP of provision and deploy goes there.
-			return write(`{"id":"` + parityVM + `","name":"web","state":"running","interfaces":[{"id":"` + parityNIC +
+			return write(`{"id":"` + parityVM + `","name":"web","state":"running","flavor":{"id":"` + pvFlavor + `","name":"gen-2-4"},"interfaces":[{"id":"` + parityNIC +
 				`","name":"eth0","type":"regular","ip_address":"192.0.2.5","primary":true,"state":"created"}]}`)
 		case p == "/api/v1/vms/"+parityStoppedVM && get:
 			// Stopped until a power command starts it; the world ends the
