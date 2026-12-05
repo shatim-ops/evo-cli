@@ -208,6 +208,9 @@ func (s *Server) restrictForHTTP(allowSecretExport bool) {
 		return func(ctx context.Context, args map[string]any) (string, bool) {
 			if p, _ := args["compose_file"].(string); p != "" {
 				if err := insideWorkDir(p); err != nil {
+					if s.reg.ProjectBound() {
+						return refused(fmt.Errorf("compose_file must resolve inside the server's working directory")), true
+					}
 					return refused(fmt.Errorf("compose_file over HTTP: %w", err)), true
 				}
 			}

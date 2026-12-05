@@ -127,3 +127,42 @@ func TestComposeRefusal_SameFileUnderAnotherName(t *testing.T) {
 		t.Error("another file is not refused")
 	}
 }
+
+func TestDeployRechecksSelectedProjectUnderLock(t *testing.T) {
+	for _, change := range []string{"foreign", "legacy", "replaced", "removed"} {
+		t.Run(change, func(t *testing.T) {
+			cloud := &mockCloudAPI{}
+			deployer := newMockDeployer()
+			eng, dir := newTestEngine(t, cloud, deployer)
+			selected := runningRecord()
+			selected.ProjectID = eng.Config.ProjectID
+			eng.DeploymentView = &state.File{Version: 1, Deployments: []state.DeploymentRecord{selected}}
+			changed := selected
+			switch change {
+			case "foreign":
+				changed.ProjectID = "another-project"
+			case "legacy":
+				changed.ProjectID = ""
+			case "replaced":
+				changed.VMID = "different-vm"
+			}
+			full := &state.File{Version: 1}
+			if change != "removed" {
+				full.Deployments = []state.DeploymentRecord{changed}
+			}
+			path := state.DefaultPath(dir)
+			if err := state.Write(path, full); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = eng.Deploy(t.Context(), newDeployOpts(t, dir))
+			after, readErr := os.ReadFile(path)
+			if clerrors.Reason(err) != clerrors.CodeNotFound || cloud.createCalled || deployer.connectCalls != 0 || readErr != nil || !bytes.Equal(before, after) {
+				t.Fatalf("changed selection: result %v, create %t, connections %d, read %v", err, cloud.createCalled, deployer.connectCalls, readErr)
+			}
+		})
+	}
+}

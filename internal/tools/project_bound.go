@@ -21,6 +21,8 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/stack"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // The resources a project-bound registry (SetProjectBound: evo mcp
@@ -86,7 +88,7 @@ const (
 	whyProjectArg = "the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); " +
 		"org_quotas and iam_service_accounts are the documented reads of other projects"
 	whyCatalogue = "an entry of a catalogue shared by every project (zone, specification, version), not a project's resource"
-	whyLocal     = "a local object of this host (plan, stack job), not a cloud resource; a stack job runs only in the server's project (checkJobProject)"
+	whyLocal     = "a saved plan or stack job: the registry checks its stored project before using the object"
 	whyListed    = "the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, " +
 		"list_subnets) and refuses one that is not there"
 	whyFilter = "a filter of a list of the call's project (listSpecs): evo resolves it through the project's own list and only compares it with " +
@@ -198,13 +200,47 @@ func (r *Registry) admitRecordProject(id string) bool {
 	return err == nil && eng != nil && projectscope.Canonical(eng.Config.ProjectID) == id
 }
 
+// admitStoredProject also verifies that the server can build a client for
+// the recorded project. Building the engine is local and does not authenticate.
+func (r *Registry) admitStoredProject(id string) bool {
+	if !r.projectBound {
+		return true
+	}
+	id = projectscope.Canonical(id)
+	if id == "" || !r.projects.Allows(id) || r.newEngine == nil {
+		return false
+	}
+	_, err := r.engineForRecord(id)
+	return err == nil
+}
+
 func (r *Registry) admitCall(t Tool, next Handler) Handler {
 	return func(ctx context.Context, args map[string]any) (string, bool) {
 		id := stringArg(args, "project_id")
 		if t.Name == "org_quotas" || t.Name == "iam_service_accounts" {
 			return next(ctx, args)
 		}
-		if id != "" || t.Decl.Project || t.Mutating {
+		planID := stringArg(args, "base_plan_id")
+		if t.Name == "deploy_apply" {
+			planID = stringArg(args, "plan_id")
+		}
+		if planID != "" && (t.Name == "deploy_apply" || t.Name == "deploy_plan") {
+			plan, err := r.loadCallPlan(t.Name, planID, id)
+			if err != nil {
+				return errResult(err), true
+			}
+			id = projectscope.Canonical(plan.ProjectID)
+			ctx = context.WithValue(ctx, admittedPlanKey{}, plan)
+		}
+		if jobID := stringArg(args, "job_id"); jobID != "" && (t.Name == "stack_status" || t.Name == "stack_apply" || t.Name == "stack_destroy") {
+			job, err := r.loadJob(jobID)
+			if err != nil {
+				return errResult(err), true
+			}
+			id = projectscope.Canonical(job.ProjectID)
+			ctx = context.WithValue(ctx, admittedJobKey{}, job)
+		}
+		if id != "" || t.Decl.Project || t.Mutating || t.Name == "stack_plan" {
 			if r.newEngine == nil {
 				return errResult(clierrors.ProjectRequired()), true
 			}
@@ -220,6 +256,19 @@ func (r *Registry) admitCall(t Tool, next Handler) Handler {
 				return errResult(clierrors.ProjectRequired()), true
 			}
 			ctx = withCallProject(ctx, eng.Config.ProjectID)
+			if t.Name == "deploy" {
+				// Check the local target before resolving image IDs or opening an intent.
+				sf, err := state.Read(state.DefaultPath(eng.StateDir))
+				if err != nil {
+					return errResult(state.UnavailableError(err)), true
+				}
+				project := callProject(ctx)
+				if err := engine.CheckDeployTarget(sf, project); err != nil {
+					return errResult(err), true
+				}
+				view := sf.ProjectView(func(id string) bool { return projectscope.Canonical(id) == project })
+				ctx = context.WithValue(ctx, deployViewKey{}, view)
+			}
 		}
 		return next(ctx, args)
 	}
@@ -260,6 +309,9 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 				}
 				if err := a.kind.check(ctx, c, a.kind, id); err != nil {
 					return errResult(err), true
+				}
+				if job, ok := ctx.Value(admittedJobKey{}).(*stack.Job); ok && c.verified != "" && !sameCallProject(ctx, job.ProjectID, c.verified) {
+					return errResult(notInProject(a.kind, id)), true
 				}
 				if a.target && c.primary == "" {
 					c.primary = c.verified

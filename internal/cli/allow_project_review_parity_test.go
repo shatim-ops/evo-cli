@@ -139,19 +139,21 @@ func TestAllowProject_VMAccessReceipt(t *testing.T) {
 		saveProfile(t, "default", project)
 		for transport, call := range mcpTransports(t, []string{project}) {
 			list := call("list", map[string]any{})
-			if list.isErr || list.rpcErr != "" || !strings.Contains(list.text, vm) || strings.Contains(list.text, receipt) {
-				t.Errorf("%s list must show the VM without its access receipt", transport)
+			visible := project == allowedProject
+			if list.isErr || list.rpcErr != "" || strings.Contains(list.text, vm) != visible || strings.Contains(list.text, receipt) {
+				t.Errorf("%s unexpected deployment or receipt in list: %s", transport, list.text)
 			}
 			status := call("status", map[string]any{"refresh": false})
-			if status.isErr || status.rpcErr != "" || parseObject(status.text)["vm_id"] != vm {
-				t.Fatalf("%s status omitted the local VM", transport)
+			obj := parseObject(status.text)
+			if status.isErr || status.rpcErr != "" {
+				t.Fatalf("%s status failed: %s", transport, status.text)
 			}
-			if project == allowedProject {
-				if parseObject(status.text)["access_file"] != "vm-access/"+receipt+".txt" {
-					t.Errorf("%s status omitted the owner's access file", transport)
+			if visible {
+				if obj["vm_id"] != vm || obj["access_file"] != "vm-access/"+receipt+".txt" {
+					t.Errorf("%s status omitted the owner's VM or access file", transport)
 				}
-			} else if strings.Contains(status.text, receipt) {
-				t.Errorf("%s status returned a foreign access receipt", transport)
+			} else if obj["status"] != "none" || strings.Contains(status.text, vm) || strings.Contains(status.text, receipt) {
+				t.Errorf("%s status returned a foreign VM or access receipt", transport)
 			}
 		}
 	}

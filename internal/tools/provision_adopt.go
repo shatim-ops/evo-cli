@@ -52,6 +52,12 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name string, drop bool)
 	case stderrors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound:
 		if drop {
 			_ = state.Update(path, stateLockWait, func(sf *state.File) error {
+				if callProject(ctx) != "" {
+					current := sf.FindDeployment(rec.ID)
+					if current == nil || !sameCallProject(ctx, current.ProjectID, rec.ProjectID) || current.VMID != rec.VMID || current.Status != rec.Status {
+						return stderrors.New(i18n.T("deployment changed during lookup", "развёртывание изменилось во время проверки"))
+					}
+				}
 				sf.RemoveDeployment(rec.ID)
 				return nil
 			})

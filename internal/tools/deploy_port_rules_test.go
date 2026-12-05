@@ -230,6 +230,13 @@ func TestD35_DeployUpdatePortReadScope(t *testing.T) {
 			r, path := portRegistry(t, c, `["80:80"]`)
 			r.projectBound = tc.bound
 			writeRecords(t, r.stateDirOf, state.DeploymentRecord{ID: "d", VMID: "vm", Status: tc.status, ProjectID: tc.project, SecurityGroupID: "recorded-sg", ComposePath: path})
+			if tc.bound {
+				m, text, failed := callNamed(t, r, "deploy", nil)
+				if !failed || m["reason"] != "NOT_FOUND" || m["port_rules"] != nil || len(c.callLog()) != 0 {
+					t.Fatalf("unavailable deployment: %s, calls %v", text, c.callLog())
+				}
+				return
+			}
 			p := previewPortRules(t, r, nil)
 			if p.Status != "not_checked" || len(p.Rules) != 0 || ruleReads(c) != 0 {
 				t.Fatalf("D35 scope: %+v, reads %v", p, c.callLog())

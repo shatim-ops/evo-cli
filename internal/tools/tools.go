@@ -12,6 +12,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -1728,6 +1729,22 @@ func (s *Registry) registerTools() {
 
 // --- handlers ---
 
+type deployViewKey struct{}
+
+func (s *Registry) deployEngine(ctx context.Context, overrides map[string]any) (*engine.Engine, error) {
+	eng, err := s.engineFor(ctx, overrides)
+	if err != nil || !s.projectBound {
+		return eng, err
+	}
+	view, ok := ctx.Value(deployViewKey{}).(*state.File)
+	if !ok || eng == nil || !sameCallProject(ctx, eng.Config.ProjectID, callProject(ctx)) {
+		return nil, clierrors.ProjectRequired()
+	}
+	scoped := *eng
+	scoped.DeploymentView = view
+	return &scoped, nil
+}
+
 func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (string, bool) {
 	// image and image_id, or one of only spaces: refused before the
 	// preview (break r4, R4-11).
@@ -1753,7 +1770,7 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 		func() (string, bool) {
 			// An engine that cannot be built fails the confirmed call too:
 			// refused here, not answered with a preview (D48).
-			eng, err := s.newEngine(overrides)
+			eng, err := s.deployEngine(ctx, overrides)
 			if err != nil {
 				return errResult(err), true
 			}
@@ -1765,7 +1782,7 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 		},
 		func() (string, bool) {
 
-			eng, err := s.newEngine(overrides)
+			eng, err := s.deployEngine(ctx, overrides)
 			if err != nil {
 				return errResult(err), true
 			}
@@ -1803,12 +1820,15 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			result := deployResultFields(deployment)
 			result["log"] = buf.String()
 			if record := &deployment.Record; record.VMID != "" {
+				if s.projectBound {
+					record.ComposePath = ""
+				}
 				result["deployment"] = record
 			}
 			deployPortsOnlyFromGroups(result, eng.PortsOnlyFromGroups())
 			var going *engine.InProgress
 			if stderrors.As(deployErr, &going) {
-				return toJSON(deployInProgress(result, going, args)), false
+				return toJSON(deployInProgress(result, going, args, s.projectBound)), false
 			}
 			if deployErr != nil {
 				return s.deployRefusal(eng, deployErr, result), true
@@ -1824,11 +1844,15 @@ func (s *Registry) deployRefusal(eng *engine.Engine, err error, fields map[strin
 	if fields == nil {
 		fields = map[string]any{}
 	}
-	if fields["deployment"] == nil {
-		if sf, readErr := state.Read(state.DefaultPath(eng.StateDir)); readErr == nil {
+	if fields["deployment"] == nil && !(s.projectBound && clierrors.Reason(err) == clierrors.CodeNotFound) {
+		if sf, readErr := eng.ReadDeploymentView(); readErr == nil {
 			rec := sf.ActiveComposeDeployment()
 			if rec != nil && (!s.projectBound || (rec.ProjectID != "" && rec.ProjectID == eng.Config.ProjectID)) {
-				fields["deployment"] = rec
+				shown := *rec
+				if s.projectBound {
+					shown.ComposePath = ""
+				}
+				fields["deployment"] = &shown
 			}
 		}
 	}
@@ -1899,12 +1923,16 @@ func (s *Registry) composeChangedSinceConsent(ctx context.Context, args map[stri
 // yet, or a stage on the VM, which goes on without the call), and the same
 // call as the next step, which goes on from there. The last line of a
 // stage's log is the workload's: in output, marked untrusted, not in next.
-func deployInProgress(result map[string]any, going *engine.InProgress, args map[string]any) map[string]any {
+func deployInProgress(result map[string]any, going *engine.InProgress, args map[string]any, projectBound bool) map[string]any {
 	result["status"] = "deploying"
 	result["phase"] = going.Phase
 	result["phase_state"] = going.Detail
 	if going.Output != "" {
 		result["output"] = going.Output
+	}
+	privateComposeFile := projectBound && filepath.IsAbs(stringArg(args, "compose_file"))
+	if privateComposeFile {
+		going.Note = strings.TrimSpace(going.Note + " " + i18n.T("Repeat with the same compose_file argument.", "При повторном вызове передайте прежний compose_file."))
 	}
 	if going.Note != "" {
 		result["warning"] = going.Note
@@ -1928,6 +1956,9 @@ func deployInProgress(result map[string]any, going *engine.InProgress, args map[
 		// act — open outbound 22, reboot the VM (D80).
 		result["next"] = i18n.T("Read warning first: it says why the phase may never end. ", "Сначала прочитайте warning: там сказано, почему этап может не закончиться. ") + result["next"].(string)
 	}
+	if privateComposeFile {
+		delete(repeat, "compose_file")
+	}
 	nextStep(result, "deploy", repeat)
 	return result
 }
@@ -1947,6 +1978,9 @@ func deployInProgress(result map[string]any, going *engine.InProgress, args map[
 func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *engine.Engine) (string, error) {
 	will := withProject(previewArgs(args, "compose_file", "flavor", "region", "image_id", "disk_size", "force"),
 		firstNonEmptyStr(stringArg(args, "project_id"), s.projectID(ctx)))
+	if s.projectBound && filepath.IsAbs(stringArg(args, "compose_file")) {
+		delete(will, "compose_file")
+	}
 	if v := stringArg(args, "image"); v != "" {
 		will["image"] = v
 	}
@@ -2547,6 +2581,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				}
 			}()
 			if err := recordProvisionAccess(ctx, eng, projectID, vmName, file.ID); err != nil {
+				if s.projectBound {
+					err = state.UnavailableError(err)
+				}
 				return errResult(err), true
 			}
 		}
@@ -2576,7 +2613,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			return s.addressQuestion(ctx, "provision", eng, ask, nil), false
 		}
 		if err != nil {
-			return errAnswer(err, addressFields(err, werr)), true
+			return errAnswer(err, s.addressFields(err, werr)), true
 		}
 		req.Interfaces[0].AttachExternalIPID = engine.BootFIPAttachID(bootFIP)
 		if bootFIP != nil {
@@ -2596,6 +2633,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	var ports state.DeploymentRecord
 	saveState := func(vmID, status, publicIP string) error {
 		return state.Update(statePath, stateLockWait, func(sf *state.File) error {
+			if old := sf.FindDeployment(vmID); s.projectBound && old != nil && !sameCallProject(ctx, old.ProjectID, projectID) {
+				return clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Cannot update the saved deployment.", "Не удалось обновить сохранённое развёртывание."), "")
+			}
 			rec := state.DeploymentRecord{
 				ID:                 vmID,
 				VMID:               vmID,
@@ -2625,6 +2665,10 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	notInState := func(vmID string, err error) string {
 		if err == nil {
 			return ""
+		}
+		if s.projectBound {
+			return i18n.Tf(" The state file could not be saved. Check VM %s by ID with vm_get and ask the operator to recover its state before retrying.",
+				" Не удалось сохранить состояние. Проверьте ВМ %s по ID через vm_get и попросите оператора восстановить запись перед повтором.", vmID)
 		}
 		return i18n.Tf(" WARNING: the state file could not be saved (%v), so VM %s is NOT in the state and destroy will not find it by this folder; whether and when to delete it (by its id, or in the Cloud.ru console) — ask the person.",
 			" Не удалось сохранить файл состояния (%v). Запись о ВМ %s отсутствует, поэтому destroy из этой папки её не найдёт. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, vmID)
@@ -2804,7 +2848,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 						// No second address: the VM is recorded, the call
 						// stops with what may be billed (D107).
 						serr := saveState(vm.ID, "provisioned", "")
-						fields := leftFields(addressFields(err, werr))
+						fields := leftFields(s.addressFields(err, werr))
 						msg := i18n.Tf("VM %s is active and billed. The floating IP create did not return an address. Check the VM and its addresses.%s",
 							"ВМ %s работает и оплачивается. Запрос создания плавающего IP не вернул адрес. Проверьте ВМ и её адреса.%s", vm.ID, notInState(vm.ID, serr))
 						reason, _, _ := errReason(err, fields)
@@ -2851,9 +2895,13 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				sshCmd := fmt.Sprintf("ssh %s@%s", sshUser, publicIP)
 				sshWarning := ""
 				if deployKey {
-					sshCmd, sshWarning = deployKeySSH(eng.StateDir, sshUser, publicIP, "")
+					sshCmd, sshWarning = s.deploymentSSH(eng.StateDir, sshUser, publicIP, "")
 				}
-				msg := i18n.Tf("VM %s is active at %s. SSH: %s%s", "ВМ %s работает по адресу %s. SSH: %s%s", quoteCloud(vm.ID), quoteCloud(publicIP), sshCmd, sshWarning)
+				loginInfo := sshCmd
+				if deployKey && s.projectBound {
+					loginInfo = operatorDeployKeyHint()
+				}
+				msg := i18n.Tf("VM %s is active at %s. SSH: %s%s", "ВМ %s работает по адресу %s. SSH: %s%s", quoteCloud(vm.ID), quoteCloud(publicIP), loginInfo, sshWarning)
 				if noPublicIP {
 					msg = i18n.Tf("VM %s is active (private — no public IP, interface type 'regular'). Usable as a load-balancer target; reach it only from inside the VPC.",
 						"ВМ %s работает в приватной сети: публичного IP нет, тип интерфейса regular. Её можно сделать целью балансировщика; доступ — только из VPC.", quoteCloud(vm.ID))
@@ -2867,9 +2915,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					"flavor":   flavorID,
 					"region":   region,
 					"disk_gb":  diskSize,
-					// The deploy key and the state of the VM: status and
-					// destroy find it only from the directory evo ran in.
-					"state_dir": config.DataDir(eng.StateDir),
+				}
+				if !s.projectBound {
+					res["state_dir"] = config.DataDir(eng.StateDir)
 				}
 				// Names read with the catalogue and the zones (Линия CLI):
 				// a person sees «name (id)».
@@ -2879,7 +2927,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				if zoneName != "" {
 					res["region_name"] = zoneName
 				}
-				if deployKey {
+				if deployKey && sshCmd != "" {
 					res["ssh"] = sshCmd
 				}
 				if len(netWarnings) > 0 {
@@ -2912,7 +2960,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					}
 					res["warning"] = note
 				}
-				pp.Success(vmReadyText(vmName, firstNonEmptyStr(zoneName, region), publicIP, sshCmd, clock.Since(started)))
+				pp.Success(vmReadyText(vmName, firstNonEmptyStr(zoneName, region), publicIP, loginInfo, clock.Since(started)))
 				return toJSON(res), false
 			}
 			vmStatus = provisionStatus(updated.Status)
@@ -3003,12 +3051,38 @@ func passwordOnce() string {
 		" Пароль ВМ есть только в этом ответе (password): сохраните его сейчас — evo нигде его не хранит.")
 }
 
+// Select the admitted records before choosing a VM or creating its cloud client.
+func (s *Registry) deploymentReader() (*engine.Engine, error) {
+	if !s.projectBound {
+		return s.newEngine(nil)
+	}
+	dir, ok := s.stateDir()
+	if !ok {
+		return nil, errNoStateDir()
+	}
+	sf, err := state.Read(state.DefaultPath(dir))
+	if err != nil {
+		return nil, state.UnavailableError(err)
+	}
+	view := sf.ProjectView(s.admitStoredProject)
+	eng := &engine.Engine{StateDir: dir}
+	if active := view.PrimaryDeployment(); active != nil {
+		eng, err = s.engineForRecord(active.ProjectID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	scoped := *eng
+	scoped.DeploymentView = view
+	return &scoped, nil
+}
+
 // handleStatus is the answer of 'evo status --json', which it prints: the
 // local record, what the cloud said about its VM and, when the cloud
 // answered, the names of the VM, its zone and its flavor (spec REQ-4: the
 // command adds nothing of its own).
 func (s *Registry) handleStatus(ctx context.Context, args map[string]any) (string, bool) {
-	eng, err := s.newEngine(nil)
+	eng, err := s.deploymentReader()
 	if err != nil {
 		return failed(ctx, err, nil), true
 	}
@@ -3021,19 +3095,24 @@ func (s *Registry) handleStatus(ctx context.Context, args map[string]any) (strin
 }
 
 func (s *Registry) handleList(ctx context.Context, args map[string]any) (string, bool) {
-	eng, err := s.newEngine(nil)
+	eng, err := s.deploymentReader()
 	if err != nil {
 		return errResult(err), true
 	}
-	sf, err := state.Read(state.DefaultPath(eng.StateDir))
+	sf, err := eng.ReadDeploymentView()
 	if err != nil {
 		return errResult(err), true
+	}
+	if s.projectBound {
+		for i := range sf.Deployments {
+			sf.Deployments[i].ComposePath = ""
+		}
 	}
 	return toJSON(map[string]any{"deployments": sf.Deployments}), false
 }
 
 func (s *Registry) handleLogs(ctx context.Context, args map[string]any) (string, bool) {
-	eng, err := s.newEngine(nil)
+	eng, err := s.deploymentReader()
 	if err != nil {
 		return failed(ctx, err, nil), true
 	}
@@ -4111,11 +4190,14 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 // addressFields are the fields of an answer stopped by a floating IP
 // whose create got no answer: its name, to look it up by, and a state that
 // could not keep its mark.
-func addressFields(err, werr error) map[string]any {
+func (s *Registry) addressFields(err, werr error) map[string]any {
 	fields := map[string]any{}
 	if lost, ok := floatingip.AsLost(err); ok {
 		fields["floating_ip_name"] = lost.Name
 		if werr != nil {
+			if s.projectBound {
+				werr = state.UnavailableError(werr)
+			}
 			fields["state_error"] = werr.Error()
 		}
 	}
