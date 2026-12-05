@@ -1148,7 +1148,13 @@ func (s *Registry) checkStackSecrets(ctx context.Context, m *stack.Manifest) err
 		return err
 	}
 	for i, sc := range m.Secrets {
-		if holders := stack.SecretHoldersFor(sc.Path, "", s.admitStoredProject); len(holders) > 0 {
+		var holders []string
+		if s.projectBound {
+			holders = stack.SecretHoldersFor(sc.Path, "", s.admitStoredProject)
+		} else {
+			holders = stack.SecretHolders(sc.Path, "")
+		}
+		if len(holders) > 0 {
 			return clierrors.New(clierrors.CodeUsage,
 				i18n.Tf("secrets[%d]: the path %q belongs to stack job %s", "secrets[%d]: путь %q принадлежит заданию стека %s", i, sc.Path, strings.Join(holders, ", ")),
 				i18n.T("Pick another secret path in the manifest; whether to destroy that job first (stack_destroy) — ask the person.",
