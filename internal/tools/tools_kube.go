@@ -215,8 +215,8 @@ func kubectlAtLimit(out, verb string, args map[string]any) map[string]any {
 			answer["next"] = i18n.T("This kubectl command was stopped at the time limit of an MCP call; it reads and changes nothing. Call k8s_kubectl again: a command that waits (rollout status, wait, logs -f) goes on from the cluster's state; give it --timeout under 40s to answer within one call.",
 				"Команда kubectl остановлена по пределу времени вызова MCP; она только читает и ничего не меняет. Вызовите k8s_kubectl снова: ожидающая команда (rollout status, wait, logs -f) продолжит от состояния кластера; дайте ей --timeout меньше 40 с, чтобы она ответила за один вызов.")
 		}
-		// A read needs no consent: the step carries none («Риск»,
-		// conclusion 126). Sensitive flags/literals are omitted from next_args.
+		// A read needs no confirmation, so next_args carries none; sensitive
+		// flags and literal values are omitted from next_args.
 		nextSameCall(answer, "k8s_kubectl", args)
 		if next, ok := answer["next_args"].(map[string]any); ok {
 			if cleanKubectlNextArgs(next) {
@@ -514,11 +514,10 @@ func helmAtLimit(out, stage string, args map[string]any) map[string]any {
 	answer := map[string]any{"status": "stopped_at_limit", "stage": stage, "output": out}
 	switch action := strings.ToLower(stringArg(args, "action")); {
 	case strings.HasPrefix(stage, "repo "):
-		// Before helm touched the cluster: the same call again, with the
-		// consent it was given — a declared continuation (owner's
-		// decision 12.11; «Риск», conclusion 126). If any sensitive input is
-		// omitted from next_args, consent is dropped too so it never carries
-		// over to a modified mutation.
+		// Before helm touched the cluster: repeat the same call with its
+		// confirmation while the arguments are unchanged. If any sensitive
+		// input is omitted from next_args, confirmation is dropped too so
+		// approval never carries over to a modified mutation.
 		cl := maps.Clone(args)
 		if cleanHelmNextArgs(cl) {
 			cl = withoutConsent(cl)

@@ -304,6 +304,53 @@ echo "STATUS: deployed ($flat)"
 			t.Errorf("direct helmAtLimit kept confirmed after stripping URL userinfo: %v", uNext)
 		}
 
+		// 4) Broken YAML with quoted "true", 'false', "null" under secret keys:
+		//    masked in output, stripped from next_args.values, and confirmed dropped.
+		brokenBoolLimit := helmAtLimit(
+			"Error: invalid values: tok=true secret=false pass=null",
+			"repo add",
+			map[string]any{
+				"cluster_id": faultCluster,
+				"action":     "install",
+				"release":    "web",
+				"chart":      "https://charts.example.com:8443/packages/@team.io/chart.tgz",
+				"repo_url":   "https://charts.example.com:8443/repo?maintainer=ops@example.com",
+				"values":     "api_token: \"true\"\nclient_secret: 'false'\ndb_password: \"null\"\ncorrupt: [unclosed\n",
+				"confirmed":  true,
+			},
+		)
+		// Through full k8s_helm handler at repo add budget limit so MaskText + helmAtLimit both run:
+		runHelm = func(_ context.Context, _ string, _ time.Duration, _ ...string) (string, error) {
+			return "repo error: tok=true secret=false pass=null", fmt.Errorf("helm timed out: %w", context.DeadlineExceeded)
+		}
+		bbText, bbIsErr := r.handlers["k8s_helm"](context.Background(), map[string]any{
+			"cluster_id": faultCluster,
+			"action":     "install",
+			"release":    "web",
+			"chart":      "https://charts.example.com:8443/packages/@team.io/chart.tgz",
+			"repo_url":   "https://charts.example.com:8443/repo?maintainer=ops@example.com",
+			"values":     "api_token: \"true\"\nclient_secret: 'false'\ndb_password: \"null\"\ncorrupt: [unclosed\n",
+			"confirmed":  true,
+		})
+		if bbIsErr {
+			t.Fatalf("k8s_helm broken quoted bools returned error: %s", bbText)
+		}
+		for _, tok := range []string{"true", "false", "null"} {
+			if strings.Contains(bbText, tok) {
+				t.Errorf("broken YAML quoted %q leaked in full stopped_at_limit JSON: %s", tok, bbText)
+			}
+		}
+		bbNext, _ := brokenBoolLimit["next_args"].(map[string]any)
+		if _, hasVals := bbNext["values"]; hasVals {
+			t.Errorf("cleanHelmNextArgs kept broken YAML with quoted bool/null secrets: %v", bbNext)
+		}
+		if _, hasConf := bbNext["confirmed"]; hasConf {
+			t.Errorf("helmAtLimit kept confirmed after stripping broken YAML quoted bool/null secrets: %v", bbNext)
+		}
+		if bbNext["chart"] != "https://charts.example.com:8443/packages/@team.io/chart.tgz" {
+			t.Errorf("cleanHelmNextArgs stripped safe port+@ chart URL: %v", bbNext)
+		}
+
 		// Stopped during helm status read with stray sensitive args: full JSON has zero markers and no confirmed.
 		statusArgs := baseArgs(true)
 		statusArgs["action"] = "status"

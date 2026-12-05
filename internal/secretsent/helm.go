@@ -25,6 +25,11 @@ const RedactedMask = "[redacted]"
 // (Fields, NonSecretFields, PairSecret) and additionally extracts the password
 // part of any scheme://[user]:pass@host URL under any key.
 func HelmValues(values string, sets []string, urls ...string) []string {
+	vals, _, _ := helmValuesWithStats(values, sets, urls...)
+	return vals
+}
+
+func helmValuesWithStats(values string, sets []string, urls ...string) ([]string, int, int) {
 	c := newValCollector()
 	for _, u := range urls {
 		c.addURLs(u)
@@ -50,7 +55,7 @@ func HelmValues(values string, sets []string, urls ...string) []string {
 		}
 	}
 	c.collectSets(sets)
-	return c.list()
+	return c.list(), c.holdsObjSteps, c.mergeSeqSteps
 }
 
 // kubectlValueLongFlags are long kubectl flags that consume the next word when
@@ -401,22 +406,26 @@ type yamlPairInfo struct {
 }
 
 type valCollector struct {
-	seen      map[string]bool
-	walked    map[walkKey]bool
-	collected map[*yaml.Node]bool
-	holdsObj  map[*yaml.Node]bool
-	pairInfo  map[*yaml.Node]*yamlPairInfo
-	seenJSON  map[string]bool
+	seen          map[string]bool
+	walked        map[walkKey]bool
+	walkedMerge   map[walkKey]bool
+	collected     map[*yaml.Node]bool
+	holdsObj      map[*yaml.Node]bool
+	pairInfo      map[*yaml.Node]*yamlPairInfo
+	seenJSON      map[string]bool
+	holdsObjSteps int
+	mergeSeqSteps int
 }
 
 func newValCollector() valCollector {
 	return valCollector{
-		seen:      map[string]bool{},
-		walked:    map[walkKey]bool{},
-		collected: map[*yaml.Node]bool{},
-		holdsObj:  map[*yaml.Node]bool{},
-		pairInfo:  map[*yaml.Node]*yamlPairInfo{},
-		seenJSON:  map[string]bool{},
+		seen:        map[string]bool{},
+		walked:      map[walkKey]bool{},
+		walkedMerge: map[walkKey]bool{},
+		collected:   map[*yaml.Node]bool{},
+		holdsObj:    map[*yaml.Node]bool{},
+		pairInfo:    map[*yaml.Node]*yamlPairInfo{},
+		seenJSON:    map[string]bool{},
 	}
 }
 
@@ -481,6 +490,29 @@ func (c *valCollector) list() []string {
 	return out
 }
 
+func isYAMLMergeKey(kNode *yaml.Node) bool {
+	return kNode != nil && kNode.Kind == yaml.ScalarNode && kNode.Tag == "!!merge" && kNode.Value == "<<"
+}
+
+func (c *valCollector) walkMergeTarget(vNode *yaml.Node, inEnv bool) {
+	target := derefYAML(vNode)
+	if target == nil {
+		return
+	}
+	wk := walkKey{node: target, inEnv: inEnv}
+	if c.walkedMerge[wk] {
+		return
+	}
+	c.walkedMerge[wk] = true
+	if target.Kind == yaml.SequenceNode {
+		for _, ch := range target.Content {
+			c.mergeSeqSteps++
+			c.walkYAML(ch, inEnv)
+		}
+		return
+	}
+	c.walkYAML(target, inEnv)
+}
 func derefYAML(n *yaml.Node) *yaml.Node {
 	seen := map[*yaml.Node]bool{}
 	for n != nil && n.Kind == yaml.AliasNode && n.Alias != nil && !seen[n] {
@@ -532,14 +564,8 @@ func (c *valCollector) walkYAML(n *yaml.Node, inEnv bool) {
 				continue
 			}
 			k := kNode.Value
-			if k == "<<" {
-				if target := derefYAML(vNode); target != nil && target.Kind == yaml.SequenceNode {
-					for _, ch := range target.Content {
-						c.walkYAML(ch, inEnv)
-					}
-				} else {
-					c.walkYAML(vNode, inEnv)
-				}
+			if isYAMLMergeKey(kNode) {
+				c.walkMergeTarget(vNode, inEnv)
 				continue
 			}
 			holdsObj := c.yamlHoldsObjects(vNode)
@@ -555,7 +581,7 @@ func (c *valCollector) walkYAML(n *yaml.Node, inEnv bool) {
 
 func (c *valCollector) getPairInfo(n *yaml.Node) *yamlPairInfo {
 	n = derefYAML(n)
-	if n == nil || n.Kind != yaml.MappingNode {
+	if n == nil || (n.Kind != yaml.MappingNode && n.Kind != yaml.SequenceNode) {
 		return &yamlPairInfo{}
 	}
 	if pi, ok := c.pairInfo[n]; ok {
@@ -565,21 +591,9 @@ func (c *valCollector) getPairInfo(n *yaml.Node) *yamlPairInfo {
 	c.pairInfo[n] = pi // cycle guard
 
 	localSeen := map[string]bool{}
-	for i := 0; i+1 < len(n.Content); i += 2 {
-		kNode := derefYAML(n.Content[i])
-		vNode := derefYAML(n.Content[i+1])
-		if kNode == nil || vNode == nil || kNode.Value == "<<" {
-			continue
-		}
-		localSeen[kNode.Value] = true
-		nk := NormKey(kNode.Value)
-		if nk == PairValue || slices.Contains(PairNames, nk) {
-			pi.byKey[kNode.Value] = append(pi.byKey[kNode.Value], vNode)
-		}
-	}
 	mergeFrom := func(m *yaml.Node) {
 		m = derefYAML(m)
-		if m == nil || m.Kind != yaml.MappingNode {
+		if m == nil || (m.Kind != yaml.MappingNode && m.Kind != yaml.SequenceNode) {
 			return
 		}
 		child := c.getPairInfo(m)
@@ -590,23 +604,32 @@ func (c *valCollector) getPairInfo(n *yaml.Node) *yamlPairInfo {
 			}
 		}
 	}
+	if n.Kind == yaml.SequenceNode {
+		for _, ch := range n.Content {
+			c.mergeSeqSteps++
+			mergeFrom(ch)
+		}
+		return pi
+	}
+
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		kNode := derefYAML(n.Content[i])
-		if kNode == nil || kNode.Value != "<<" {
+		vNode := derefYAML(n.Content[i+1])
+		if kNode == nil || vNode == nil || isYAMLMergeKey(kNode) {
 			continue
 		}
-		target := derefYAML(n.Content[i+1])
-		if target == nil {
+		localSeen[kNode.Value] = true
+		nk := NormKey(kNode.Value)
+		if nk == PairValue || slices.Contains(PairNames, nk) {
+			pi.byKey[kNode.Value] = append(pi.byKey[kNode.Value], vNode)
+		}
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		kNode := derefYAML(n.Content[i])
+		if !isYAMLMergeKey(kNode) {
 			continue
 		}
-		switch target.Kind {
-		case yaml.MappingNode:
-			mergeFrom(target)
-		case yaml.SequenceNode:
-			for _, ch := range target.Content {
-				mergeFrom(ch)
-			}
-		}
+		mergeFrom(n.Content[i+1])
 	}
 	for kName, nodes := range pi.byKey {
 		nk := NormKey(kName)
@@ -689,6 +712,7 @@ func (c *valCollector) yamlHoldsObjects(n *yaml.Node) bool {
 	case yaml.SequenceNode:
 		res = len(n.Content) > 0
 		for _, ch := range n.Content {
+			c.holdsObjSteps++
 			target := derefYAML(ch)
 			if target == nil || target.Kind != yaml.MappingNode {
 				res = false
@@ -821,50 +845,54 @@ func (c *valCollector) scanBrokenYAML(values string) {
 		if key == "" {
 			continue
 		}
-		val := cleanBrokenYAMLVal(rawVal)
+		val, quoted := cleanBrokenYAMLVal(rawVal)
 		nk := NormKey(key)
 		var cands []string
-		if folded, isBlock := parseBlockScalarHeader(val); isBlock {
-			minIndent := keyCol + 1
-			if hasDash {
-				minIndent = baseIndent + 1
-			}
-			firstContentIndent := -1
-			var blockLines []string
-			for i+1 < len(lines) {
-				nextLine := strings.TrimRight(lines[i+1], "\r")
-				nextTrim := strings.TrimLeft(nextLine, " \t")
-				if nextTrim == "" {
-					blockLines = append(blockLines, "")
+		if !quoted {
+			if folded, isBlock := parseBlockScalarHeader(val); isBlock {
+				minIndent := keyCol + 1
+				if hasDash {
+					minIndent = baseIndent + 1
+				}
+				firstContentIndent := -1
+				var blockLines []string
+				for i+1 < len(lines) {
+					nextLine := strings.TrimRight(lines[i+1], "\r")
+					nextTrim := strings.TrimLeft(nextLine, " \t")
+					if nextTrim == "" {
+						blockLines = append(blockLines, "")
+						i++
+						continue
+					}
+					nextIndent := len(nextLine) - len(nextTrim)
+					if nextIndent < minIndent {
+						break
+					}
+					if hasDash && nextIndent <= keyCol {
+						if nextTrim == "-" || strings.HasPrefix(nextTrim, "- ") || strings.HasPrefix(nextTrim, "-\t") {
+							break
+						}
+						if nk == PairValue && looksLikePairNameLine(nextTrim) {
+							break
+						}
+						if firstContentIndent < 0 && looksLikeBrokenYAMLKeyLine(nextTrim) {
+							break
+						}
+					}
+					if firstContentIndent < 0 {
+						firstContentIndent = nextIndent
+						if firstContentIndent > keyCol {
+							minIndent = keyCol + 1
+						}
+					}
+					blockLines = append(blockLines, nextLine)
 					i++
-					continue
 				}
-				nextIndent := len(nextLine) - len(nextTrim)
-				if nextIndent < minIndent {
-					break
-				}
-				if hasDash && nextIndent <= keyCol {
-					if nextTrim == "-" || strings.HasPrefix(nextTrim, "- ") || strings.HasPrefix(nextTrim, "-\t") {
-						break
-					}
-					if nk == PairValue && looksLikePairNameLine(nextTrim) {
-						break
-					}
-					if firstContentIndent < 0 && looksLikeBrokenYAMLKeyLine(nextTrim) {
-						break
-					}
-				}
-				if firstContentIndent < 0 {
-					firstContentIndent = nextIndent
-					if firstContentIndent > keyCol {
-						minIndent = keyCol + 1
-					}
-				}
-				blockLines = append(blockLines, nextLine)
-				i++
+				cands = blockScalarCandidates(blockLines, folded)
+			} else if val != "" && !isUnquotedYAMLBoolOrNull(val) {
+				cands = []string{val}
 			}
-			cands = blockScalarCandidates(blockLines, folded)
-		} else if val != "" && val != "true" && val != "false" && val != "null" && val != "~" {
+		} else if val != "" {
 			cands = []string{val}
 		}
 		if len(cands) == 0 {
@@ -986,18 +1014,76 @@ func blockScalarCandidates(rawLines []string, folded bool) []string {
 	return out
 }
 
-func cleanBrokenYAMLVal(raw string) string {
+func isUnquotedYAMLBoolOrNull(s string) bool {
+	switch strings.ToLower(s) {
+	case "true", "false", "null", "~":
+		return true
+	}
+	return false
+}
+
+func cleanBrokenYAMLVal(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return ""
+		return "", false
 	}
-	if (s[0] == '"' || s[0] == '\'') && len(s) >= 2 && s[len(s)-1] == s[0] {
-		return s[1 : len(s)-1]
+	if s[0] == '"' {
+		var b strings.Builder
+		escaped := false
+		for i := 1; i < len(s); i++ {
+			ch := s[i]
+			if escaped {
+				switch ch {
+				case 'n':
+					b.WriteByte('\n')
+				case 'r':
+					b.WriteByte('\r')
+				case 't':
+					b.WriteByte('\t')
+				case '\\', '"':
+					b.WriteByte(ch)
+				default:
+					b.WriteByte('\\')
+					b.WriteByte(ch)
+				}
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				rem := strings.TrimSpace(s[i+1:])
+				if rem == "" || strings.HasPrefix(rem, "#") {
+					return b.String(), true
+				}
+				break
+			}
+			b.WriteByte(ch)
+		}
+	} else if s[0] == '\'' {
+		var b strings.Builder
+		for i := 1; i < len(s); i++ {
+			if s[i] == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					b.WriteByte('\'')
+					i++
+					continue
+				}
+				rem := strings.TrimSpace(s[i+1:])
+				if rem == "" || strings.HasPrefix(rem, "#") {
+					return b.String(), true
+				}
+				break
+			}
+			b.WriteByte(s[i])
+		}
 	}
 	if idx := strings.Index(s, " #"); idx >= 0 {
 		s = strings.TrimSpace(s[:idx])
 	}
-	return s
+	return s, false
 }
 
 type setGroup struct {

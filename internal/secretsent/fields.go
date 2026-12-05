@@ -5,6 +5,7 @@
 package secretsent
 
 import (
+	"net"
 	"net/url"
 	"slices"
 	"strings"
@@ -303,10 +304,17 @@ func URLPasswords(s string) []string {
 	}
 	var out []string
 	addURL := func(cand string) {
-		if rawPass, hasPass, _ := extractURLUserinfo(cand); hasPass && rawPass != "" {
+		rawPass, hasPass, hasUser := extractURLUserinfo(cand)
+		if !hasUser {
+			return
+		}
+		if hasPass && rawPass != "" {
 			out = append(out, rawPass)
 			if unesc, err := url.PathUnescape(rawPass); err == nil && unesc != "" && unesc != rawPass {
 				out = append(out, unesc)
+			}
+			if strings.ContainsAny(rawPass, "/?#@") {
+				return
 			}
 		}
 		u, err := url.Parse(cand)
@@ -368,7 +376,7 @@ func extractURLUserinfo(cand string) (rawPass string, hasPass bool, hasUser bool
 		}
 	}
 	rest := cand[idx+3:]
-	if strings.IndexByte(rest, '@') < 0 {
+	if !strings.Contains(rest, "@") {
 		return "", false, false
 	}
 	stdAuth := rest
@@ -376,17 +384,28 @@ func extractURLUserinfo(cand string) (rawPass string, hasPass bool, hasUser bool
 		stdAuth = rest[:cut]
 	}
 	stdAt := strings.LastIndexByte(stdAuth, '@')
-	if stdAt >= 0 {
+	if stdAt < 0 {
+		// When the authority segment before the first '/', '?' or '#' contains
+		// no '@' and is already a valid host or host:port, any '@' further
+		// right belongs to the path, query or fragment rather than userinfo.
+		if _, _, ok := parseHostAfterAt(stdAuth); ok {
+			return "", false, false
+		}
+	} else {
 		_, stdRich, stdOK := parseHostAfterAt(rest[stdAt+1:])
 		if stdOK && stdRich {
 			_, pass, ok := strings.Cut(stdAuth[:stdAt], ":")
 			return pass, ok, true
 		}
 	}
-	// Scan from the last '@' backwards to support unencoded '/', '?' or '#'
-	// (and '@' followed by '/', '?' or '#') inside userinfo passwords before '@host'.
-	for at := len(rest) - 1; at > stdAt && at > 0; at-- {
-		if rest[at] != '@' {
+	// Scan '@' positions after stdAt to support unencoded '/', '?' or '#'
+	// (and '@' followed by '/', '?' or '#') inside userinfo passwords before
+	// '@host', stopping at the first rich host so '@...' in query/path after
+	// '@host' is not swallowed into the password.
+	fallbackPass := ""
+	hasFallback := false
+	for at := stdAt + 1; at < len(rest); at++ {
+		if rest[at] != '@' || at == 0 {
 			continue
 		}
 		_, richHost, ok := parseHostAfterAt(rest[at+1:])
@@ -395,13 +414,17 @@ func extractURLUserinfo(cand string) (rawPass string, hasPass bool, hasUser bool
 		}
 		userinfo := rest[:at]
 		user, pass, hasColon := strings.Cut(userinfo, ":")
-		if !hasColon || strings.ContainsAny(user, "/?#") {
+		if !hasColon || (user == "" && pass == "") || strings.ContainsAny(user, "/?#") {
 			continue
 		}
-		if !richHost && isValidStdHostPort(stdAuth) {
-			continue
+		if richHost {
+			return pass, true, true
 		}
-		return pass, true, true
+		fallbackPass = pass
+		hasFallback = true
+	}
+	if hasFallback {
+		return fallbackPass, true, true
 	}
 	if stdAt >= 0 {
 		if _, _, stdOK := parseHostAfterAt(rest[stdAt+1:]); stdOK {
@@ -423,6 +446,13 @@ func parseHostAfterAt(afterAt string) (host string, rich bool, ok bool) {
 	if strings.HasPrefix(hostPort, "[") {
 		closeIdx := strings.IndexByte(hostPort, ']')
 		if closeIdx <= 1 {
+			return "", false, false
+		}
+		ipLit := hostPort[1:closeIdx]
+		if zoneIdx := strings.IndexByte(ipLit, '%'); zoneIdx >= 0 {
+			ipLit = ipLit[:zoneIdx]
+		}
+		if net.ParseIP(ipLit) == nil {
 			return "", false, false
 		}
 		rem := hostPort[closeIdx+1:]
@@ -455,20 +485,15 @@ func parseHostAfterAt(afterAt string) (host string, rich bool, ok bool) {
 	return host, rich, true
 }
 
-func isValidStdHostPort(stdAuth string) bool {
-	if stdAuth == "" || strings.Contains(stdAuth, "@") {
-		return false
-	}
-	host, port, hasColon := strings.Cut(stdAuth, ":")
-	if !hasColon || host == "" || !isValidPort(port) {
-		return false
-	}
-	_, _, ok := parseHostAfterAt(stdAuth)
-	return ok
-}
-
 func isValidPort(p string) bool {
-	return len(p) >= 1 && len(p) <= 5 && isAllDigits(p)
+	if len(p) < 1 || len(p) > 5 || !isAllDigits(p) {
+		return false
+	}
+	n := 0
+	for i := 0; i < len(p); i++ {
+		n = n*10 + int(p[i]-'0')
+	}
+	return n >= 1 && n <= 65535
 }
 
 func isSchemeChar(c byte) bool {

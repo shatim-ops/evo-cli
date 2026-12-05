@@ -268,22 +268,40 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 
 	for _, transport := range []string{"stdio", "http"} {
 		t.Run(transport, func(t *testing.T) {
-			// (1) Benign values: kept in next_args and confirmed stays true.
-			_, benignAns := callOver(t, transport, map[string]any{
-				"cluster_id": clusterID,
-				"action":     "install",
-				"release":    "web",
-				"chart":      "repo/web",
-				"repo_url":   "https://charts.example.com",
-				"values":     "replicaCount: 3\n",
-				"confirmed":  true,
-			})
-			bNext, _ := benignAns["next_args"].(map[string]any)
-			if bNext["values"] != "replicaCount: 3\n" {
-				t.Errorf("%s benign values dropped from next_args: %v", transport, bNext)
+			// (1) Benign values (including quoted '<<' string key) + URLs with port
+			// and '@' in path/query: kept in next_args and confirmed stays true.
+			quotedMergeValues := "base: &b\n  name: API_TOKEN\ncfg:\n  '<<': *b\n  value: \"4096\"\nreplicaCount: 3\n"
+			ipv6Chart := "https://[2001:4860:4860::8888]:8443/@x.io/y"
+			if transport == "stdio" {
+				ipv6Chart = "https://[::1]:8443/@x.io/y"
 			}
-			if bNext["confirmed"] != true {
-				t.Errorf("%s benign call lost confirmed=true in next_args: %v", transport, bNext)
+			for _, safeCase := range []struct {
+				chart   string
+				repoURL string
+			}{
+				{"https://charts.example.com:8443/packages/@team.io/chart.tgz", "https://charts.example.com:8443/repo?maintainer=ops@example.com"},
+				{"oci://reg.example.com:5000/@org.name/chart", "https://charts.example.com"},
+				{ipv6Chart, "https://charts.example.com:8443/repo?maintainer=ops@example.com"},
+			} {
+				_, benignAns := callOver(t, transport, map[string]any{
+					"cluster_id": clusterID,
+					"action":     "install",
+					"release":    "web",
+					"chart":      safeCase.chart,
+					"repo_url":   safeCase.repoURL,
+					"values":     quotedMergeValues,
+					"confirmed":  true,
+				})
+				bNext, _ := benignAns["next_args"].(map[string]any)
+				if bNext["values"] != quotedMergeValues {
+					t.Errorf("%s (%s) benign values dropped from next_args: %v", transport, safeCase.chart, bNext)
+				}
+				if bNext["chart"] != safeCase.chart || bNext["repo_url"] != safeCase.repoURL {
+					t.Errorf("%s (%s) benign port+@ URL dropped from next_args: %v", transport, safeCase.chart, bNext)
+				}
+				if bNext["confirmed"] != true {
+					t.Errorf("%s (%s) benign call lost confirmed=true in next_args: %v", transport, safeCase.chart, bNext)
+				}
 			}
 
 			// (2) Secret values: removed from next_args AND confirmed is absent.
@@ -366,5 +384,54 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// #2465: over HTTP, publicURL and helmHTTPCheck accept URLs with an explicit
+// port and '@' in the path or query string, while still rejecting URLs with
+// userinfo (including unencoded '/', '?' and '#' in the password) without
+// echoing the credential.
+func TestPublicURL_PortWithAtInPathOrQuery_AndCredentialedURLs(t *testing.T) {
+	origLookup := lookupIP
+	lookupIP = func(_ context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("203.0.113.7")}, nil
+	}
+	t.Cleanup(func() { lookupIP = origLookup })
+
+	for _, safe := range []string{
+		"https://charts.example.com:8443/packages/@team.io/chart.tgz",
+		"oci://reg.example.com:5000/@org.name/chart",
+		"https://[2001:4860:4860::8888]:8443/@x.io/y",
+		"https://charts.example.com:8443/repo?maintainer=ops@example.com",
+	} {
+		if err := publicURL(context.Background(), safe); err != nil {
+			t.Errorf("publicURL(%q) unexpected error: %v", safe, err)
+		}
+		if err := helmHTTPCheck(context.Background(), map[string]any{"chart": safe}); err != nil {
+			t.Errorf("helmHTTPCheck(chart=%q) unexpected error: %v", safe, err)
+		}
+	}
+
+	// Loopback IPv6 with port and '@' in path must NOT be misclassified as
+	// malformed userinfo ("not a valid URL"); it reaches the loopback SSRF guard.
+	if err := publicURL(context.Background(), "https://[::1]:8443/@x.io/y"); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Errorf("publicURL([::1]:8443/@x.io/y) = %v, want loopback refusal", err)
+	}
+
+	for _, cred := range []struct {
+		raw  string
+		pass string
+	}{
+		{"https://ops:Ab/Cd+Ef_B64PASS@charts.example.com/app", "Ab/Cd+Ef_B64PASS"},
+		{"https://ops:p?q#r_QHPASS@charts.example.com/app", "p?q#r_QHPASS"},
+		{"https://ops:?q#r_LEADQ@charts.example.com/app", "?q#r_LEADQ"},
+	} {
+		err := publicURL(context.Background(), cred.raw)
+		if err == nil {
+			t.Fatalf("publicURL(%q) = nil, want error", cred.raw)
+		}
+		if strings.Contains(err.Error(), cred.pass) || strings.Contains(err.Error(), "Ab/Cd") || strings.Contains(err.Error(), "q#r") {
+			t.Errorf("publicURL leaked credential in error: %v", err)
+		}
 	}
 }

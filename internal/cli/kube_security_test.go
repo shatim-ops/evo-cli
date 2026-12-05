@@ -796,23 +796,63 @@ func TestD114_HelmYAMLOrdersMergeAndMaxTokensControl_CLIAndMCP(t *testing.T) {
 	}
 }
 
-// #2465: end-to-end CLI and MCP answers mask string literals "true", "false"
-// and "null" passed under secret keys to k8s_kubectl.
+// #2465: end-to-end CLI and MCP answers preserve literal "true", "false" and
+// "null" arguments when invoking child kubectl while masking them across the
+// entire response (output, error diagnostics, JSON envelope and stderr) on CLI
+// --json, MCP stdio and MCP HTTP.
 func TestD114_KubectlTrueFalseNullStringLiterals_CLIAndMCP(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake kubectl script uses /bin/sh")
 	}
 	w, _ := withJSONWorld(t)
-	putFakeKube(t, `echo "applied literals: pass=true key=false tok=null mode=live"`)
+	argvFile := filepath.Join(t.TempDir(), "kubectl.argv")
+	modeFile := filepath.Join(t.TempDir(), "kubectl.fail")
+	t.Setenv("TEST_KUBE_ARGV", argvFile)
+	t.Setenv("TEST_KUBE_FAIL", modeFile)
+	putFakeKube(t, `
+: > "$TEST_KUBE_ARGV"
+for a in "$@"; do
+  printf '%s\n' "$a" >> "$TEST_KUBE_ARGV"
+done
+if [ -f "$TEST_KUBE_FAIL" ]; then
+  echo "Error from server: invalid literals pass=true key=false tok=null"
+  exit 1
+fi
+echo "applied literals: pass=true key=false tok=null mode=live"
+`)
 	srv := parityServers(t)
 
 	rawArgs := "set env deploy/web DB_PASSWORD=true --from-literal=api_key=false --env=SECRET_TOKEN=null"
-	wantMasked := "applied literals: pass=[redacted] key=[redacted] tok=[redacted] mode=live"
+	wantFields := strings.Fields(rawArgs)
+	assertChildArgv := func(t *testing.T, surface string) {
+		t.Helper()
+		b, err := os.ReadFile(argvFile)
+		if err != nil {
+			t.Fatalf("%s: child kubectl was not invoked: %v", surface, err)
+		}
+		got := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+		if strings.Join(got, "\x00") != strings.Join(wantFields, "\x00") {
+			t.Errorf("%s: child kubectl argv = %q, want %q", surface, got, wantFields)
+		}
+		_ = os.Remove(argvFile)
+	}
+	assertNoLiteralLeak := func(t *testing.T, surface, fullText string) {
+		t.Helper()
+		for _, lit := range []string{"true", "false", "null"} {
+			if strings.Contains(fullText, lit) {
+				t.Errorf("%s: secret literal %q leaked in full response:\n%s", surface, lit, fullText)
+			}
+		}
+	}
 
-	code, jOut, jErr := runCLI(t, "", append([]string{"--json", "--yes", "k8s", "kubectl", addonClusterID}, strings.Fields(rawArgs)...)...)
+	// 1. Success path: full wire/JSON/stderr on CLI --json, stdio and HTTP.
+	wantMasked := "applied literals: pass=[redacted] key=[redacted] tok=[redacted] mode=live"
+	code, jOut, jErr := runCLI(t, "", append([]string{"--json", "--yes", "k8s", "kubectl", addonClusterID}, wantFields...)...)
 	if code != 0 {
 		t.Fatalf("cli --json failed (%d): %s %s", code, jOut, jErr)
 	}
+	assertChildArgv(t, "cli --json ok")
+	assertNoLiteralLeak(t, "cli --json ok (stdout+stderr)", jOut+"\n"+jErr)
 	var cliAns map[string]any
 	if err := json.Unmarshal([]byte(jOut), &cliAns); err != nil {
 		t.Fatalf("cli --json invalid JSON: %v\n%s", err, jOut)
@@ -823,15 +863,53 @@ func TestD114_KubectlTrueFalseNullStringLiterals_CLIAndMCP(t *testing.T) {
 	forgetRun(w)
 
 	mcpArgs := map[string]any{"cluster_id": addonClusterID, "args": rawArgs, "confirmed": true}
-	stdioAns := parseObject(first(roDecode(t, stdioRaw(t, srv.stdio, "k8s_kubectl", mcpArgs))).text)
+	stdioOkRes, _ := roDecode(t, stdioRaw(t, srv.stdio, "k8s_kubectl", mcpArgs))
+	assertChildArgv(t, "mcp stdio ok")
+	assertNoLiteralLeak(t, "mcp stdio ok (full tool JSON)", stdioOkRes.text)
+	stdioAns := parseObject(stdioOkRes.text)
 	if got, _ := stdioAns["output"].(string); strings.TrimSpace(got) != wantMasked {
 		t.Errorf("mcp stdio output = %q, want %q", got, wantMasked)
 	}
 	forgetRun(w)
 
 	httpDet := httpDetails(t, srv.http, "k8s_kubectl", mcpArgs)
+	rawHTTP := mustMarshal(t, httpDet)
+	assertChildArgv(t, "mcp http ok")
+	assertNoLiteralLeak(t, "mcp http ok (full JSON)", rawHTTP)
 	if got, _ := httpDet["output"].(string); strings.TrimSpace(got) != wantMasked {
 		t.Errorf("mcp http output = %q, want %q", got, wantMasked)
+	}
+	forgetRun(w)
+
+	// 2. Error/diagnostic path (exit 1): output, error, hint and stderr are all masked.
+	if err := os.WriteFile(modeFile, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eCode, eOut, eErr := runCLI(t, "", append([]string{"--json", "--yes", "k8s", "kubectl", addonClusterID}, wantFields...)...)
+	if eCode == 0 {
+		t.Fatalf("cli --json expected non-zero exit on kubectl failure: %s %s", eOut, eErr)
+	}
+	assertChildArgv(t, "cli --json err")
+	assertNoLiteralLeak(t, "cli --json err (stdout+stderr)", eOut+"\n"+eErr)
+	if !strings.Contains(eOut+eErr, "[redacted]") {
+		t.Errorf("cli --json err missing [redacted]: %s %s", eOut, eErr)
+	}
+	forgetRun(w)
+
+	stdioErrRes, _ := roDecode(t, stdioRaw(t, srv.stdio, "k8s_kubectl", mcpArgs))
+	assertChildArgv(t, "mcp stdio err")
+	assertNoLiteralLeak(t, "mcp stdio err (full tool JSON)", stdioErrRes.text)
+	if !stdioErrRes.isErr || !strings.Contains(stdioErrRes.text, "[redacted]") {
+		t.Errorf("mcp stdio err expected masked error result: %+v", stdioErrRes)
+	}
+	forgetRun(w)
+
+	httpErrDet := httpDetails(t, srv.http, "k8s_kubectl", mcpArgs)
+	rawHTTPErr := mustMarshal(t, httpErrDet)
+	assertChildArgv(t, "mcp http err")
+	assertNoLiteralLeak(t, "mcp http err (full tool JSON)", rawHTTPErr)
+	if httpErrDet["status"] != "error" || !strings.Contains(rawHTTPErr, "[redacted]") {
+		t.Errorf("mcp http err expected masked error result: %s", rawHTTPErr)
 	}
 	forgetRun(w)
 }

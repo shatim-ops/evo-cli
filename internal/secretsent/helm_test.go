@@ -311,32 +311,41 @@ func TestD114_HelmValues_AllCredentialKeyCasingVariants(t *testing.T) {
 
 // D114 / #2465: URL passwords containing unencoded '/', '?' or '#' before
 // '@host' are extracted by URLPasswords, detected by HasURLUserinfo and
-// PairSecret, and never false-positive on '@scope' path segments.
+// PairSecret, and never false-positive on host:port URLs with '@' in the path
+// or query string.
 func TestD114_URLPasswords_UnencodedSlashQueryHashAndNoFalsePositives(t *testing.T) {
 	const (
-		b64Pass = "Ab/Cd+Ef_B64PASS"
-		qhPass  = "p?q#r_QHPASS"
-		atPass  = "p@ss/w?r#d_ATPASS"
-		numPass = "1234/Cd_NUMPASS"
+		b64Pass   = "Ab/Cd+Ef_B64PASS"
+		qhPass    = "p?q#r_QHPASS"
+		atPass    = "p@ss/w?r#d_ATPASS"
+		numPass   = "99999/Cd_NUMPASS"
+		qLeadPass = "?q#r_LEADQPASS"
+		qTailPass = "Ab/Cd_QUERYATPASS"
 	)
 	u1 := "https://ops:" + b64Pass + "@charts.example.com/app"
 	u2 := "https://ops:" + qhPass + "@charts.example.com/app?x=1#frag"
 	u3 := "https://ops:" + atPass + "@charts.example.com/app"
 	u4 := "https://ops:" + numPass + "@charts.example.com/app"
+	u5 := "https://ops:" + qLeadPass + "@charts.example.com/app"
+	u6 := "https://ops:" + qTailPass + "@charts.example.com/app?maintainer=ops@example.com"
 
-	for _, u := range []string{u1, u2, u3, u4, "https://ops@charts.example.com/app"} {
+	for _, u := range []string{u1, u2, u3, u4, u5, u6, "https://ops@charts.example.com/app"} {
 		if !HasURLUserinfo(u) {
 			t.Errorf("HasURLUserinfo(%q) = false, want true", u)
 		}
 	}
-	for _, u := range []string{u1, u2, u3, u4} {
+	for _, u := range []string{u1, u2, u3, u4, u5, u6} {
 		if !PairSecret("k8s_helm", "endpoint", u) {
 			t.Errorf("PairSecret(%q) = false, want true", u)
 		}
 	}
 	for _, safe := range []string{
+		"https://charts.example.com:8443/packages/@team.io/chart.tgz",
+		"oci://reg.example.com:5000/@org.name/chart",
+		"https://[::1]:8443/@x.io/y",
+		"https://charts.example.com:8443/repo?maintainer=ops@example.com",
 		"https://charts.example.com/packages/@scope/chart-1.0.tgz",
-		"https://charts.example.com:8443/packages/@scope/chart-1.0.tgz",
+		"https://charts.example.com/packages/v1:2/@team.io/chart.tgz",
 		"https://charts.example.com/app",
 	} {
 		if HasURLUserinfo(safe) {
@@ -345,15 +354,21 @@ func TestD114_URLPasswords_UnencodedSlashQueryHashAndNoFalsePositives(t *testing
 		if got := URLPasswords(safe); len(got) != 0 {
 			t.Errorf("URLPasswords(%q) = %v, want empty", safe, got)
 		}
+		if PairSecret("k8s_helm", "endpoint", safe) {
+			t.Errorf("PairSecret(%q) = true, want false", safe)
+		}
 	}
 
-	vals := HelmValues("", nil, u1, u2, u3, u4)
-	raw := "failed: " + u1 + " | " + u2 + " | " + u3 + " | " + u4
+	vals := HelmValues("", nil, u1, u2, u3, u4, u5, u6)
+	raw := "failed: " + u1 + " | " + u2 + " | " + u3 + " | " + u4 + " | " + u5 + " | " + u6
 	masked := MaskText(raw, vals)
-	for _, leak := range []string{b64Pass, qhPass, atPass, numPass, "Ab/Cd", "p?q#r", "p@ss/w", "1234/Cd"} {
+	for _, leak := range []string{b64Pass, qhPass, atPass, numPass, qLeadPass, qTailPass, "Ab/Cd", "p?q#r", "p@ss/w", "99999/Cd"} {
 		if strings.Contains(masked, leak) {
 			t.Errorf("unencoded URL password %q leaked in:\n%s\nvals=%v", leak, masked, vals)
 		}
+	}
+	if !strings.Contains(masked, "?maintainer=ops@example.com") {
+		t.Errorf("benign query suffix after '@host' was over-masked: %s (vals=%v)", masked, vals)
 	}
 }
 
@@ -556,4 +571,119 @@ func TestD114_MultilineSecretBracesAndGoTemplateFormat_NoOvermask(t *testing.T) 
 			t.Errorf("%v over-masked standard output format keyword: %q (vals=%v)", fields, got, kvals)
 		}
 	}
+}
+
+// #2465: quoted string key '<<' / "<<" (!!str) is not treated as a YAML merge
+// key (!!merge); shared sequences in yamlHoldsObjects and '<<' merge sequences
+// are memoized in O(M + K) steps; mappings under env keys holding objects do
+// not over-mask nested safe scalars; and broken YAML preserves quoted "true",
+// 'false' and "null" string secrets.
+func TestD114_HelmValues_QuotedMergeString_StepLinearity_HoldsObj_BrokenBoolStrings(t *testing.T) {
+	// 1. Quoted '<<' and "<<" (Tag == !!str) must NOT merge name: API_TOKEN
+	// into sibling value: "4096" and must keep HelmValues empty.
+	quotedMerge := strings.Join([]string{
+		"base: &b",
+		"  name: API_TOKEN",
+		"cfg:",
+		"  '<<': *b",
+		"  value: \"4096\"",
+		"env:",
+		"  - \"<<\": *b",
+		"    value: \"8192\"",
+	}, "\n")
+	if got := HelmValues(quotedMerge, nil); len(got) != 0 {
+		t.Errorf("quoted string key '<<' falsely extracted secrets: %v", got)
+	}
+	if out := MaskText("limits 4096 and 8192", HelmValues(quotedMerge, nil)); out != "limits 4096 and 8192" {
+		t.Errorf("quoted string key '<<' masked benign numbers: %q", out)
+	}
+
+	// 2. Step-counter verification of yamlHoldsObjects cache and shared merge
+	// sequence memoization: M=80 references to K=200-element shared sequences
+	// must execute O(K) sequence steps rather than O(M * K) = 16000.
+	const (
+		seqItems = 200
+		refs     = 80
+	)
+	var b strings.Builder
+	b.WriteString("shared_objs: &sobjs\n")
+	for i := 0; i < seqItems; i++ {
+		b.WriteString("  - item: ok\n")
+	}
+	b.WriteString("m_tok: &mtok\n  name: API_TOKEN\n")
+	for i := 0; i < seqItems-1; i++ {
+		idx := itoa3Test(i)
+		b.WriteString("m_" + idx + ": &m" + idx + "\n  k" + idx + ": v\n")
+	}
+	b.WriteString("shared_merges: &mseq\n")
+	for i := 0; i < seqItems-1; i++ {
+		b.WriteString("  - *m" + itoa3Test(i) + "\n")
+	}
+	b.WriteString("  - *mtok\n")
+	b.WriteString("holders:\n")
+	for i := 0; i < refs; i++ {
+		b.WriteString("  secret_" + itoa3Test(i) + ": *sobjs\n")
+	}
+	b.WriteString("merged_items:\n")
+	for i := 0; i < refs; i++ {
+		b.WriteString("  - <<: *mseq\n    value: MERGE_LIN_SEC_" + itoa3Test(i) + "\n")
+	}
+	linVals, holdsSteps, mergeSteps := helmValuesWithStats(b.String(), nil)
+	// Document has 3 sequences (sobjs=200, mseq=200, merged_items=80 => 480 total
+	// items); without c.holdsObj caching, sobjs alone would take 80*200 = 16000.
+	wantMaxHolds := 2*seqItems + refs
+	if holdsSteps > wantMaxHolds {
+		t.Errorf("yamlHoldsObjects cache miss: holdsObjSteps = %d, want <= %d (quadratic would be >= %d)", holdsSteps, wantMaxHolds, refs*seqItems)
+	}
+	if mergeSteps > 3*seqItems {
+		t.Errorf("shared merge sequence re-traversed quadratically: mergeSeqSteps = %d, want <= %d (quadratic would be >= %d)", mergeSteps, 3*seqItems, refs*seqItems)
+	}
+	if got := MaskText("a=MERGE_LIN_SEC_0 b=MERGE_LIN_SEC_79", linVals); got != "a=[redacted] b=[redacted]" {
+		t.Errorf("shared merge sequence missed secrets: %q", got)
+	}
+
+	// 3. !holdsObj inside env (and holdsObj at top level): nested objects under
+	// env keys like api_token (valueFrom.secretKeyRef) or key must NOT collect
+	// safe nested scalars.
+	holdsObjYAML := strings.Join([]string{
+		"api_token:",
+		"  nested: SAFE_TOP_OBJ_99",
+		"env:",
+		"  api_token:",
+		"    valueFrom:",
+		"      secretKeyRef:",
+		"        name: app-secret",
+		"        key: SAFE_REF_KEY_77",
+		"  key:",
+		"    sub: SAFE_BARE_KEY_88",
+	}, "\n")
+	if hVals := HelmValues(holdsObjYAML, nil); len(hVals) != 0 {
+		t.Errorf("mapping holding objects falsely collected scalars: %v", hVals)
+	}
+
+	// 4. Broken YAML: quoted "true", 'false' and "null" under secret keys (and
+	// pairs) stay in HelmValues, while unquoted boolean/null scalars are ignored.
+	brokenQuoted := strings.Join([]string{
+		"api_token: \"true\" # literal string",
+		"client_secret: 'false'",
+		"env:",
+		"  - name: DB_PASSWORD",
+		"    value: \"null\"",
+		"corrupt: [unclosed",
+	}, "\n")
+	bqVals := HelmValues(brokenQuoted, nil)
+	if got := MaskText("t=true f=false n=null ok=live", bqVals); got != "t=[redacted] f=[redacted] n=[redacted] ok=live" {
+		t.Errorf("broken YAML lost quoted bool/null string secrets: got %q (vals=%v)", got, bqVals)
+	}
+	brokenUnquoted := "api_token: true\nclient_secret: false\ndb_password: null\ncorrupt: [unclosed\n"
+	if buVals := HelmValues(brokenUnquoted, nil); len(buVals) != 0 {
+		t.Errorf("broken YAML treated unquoted YAML bool/null as string secrets: %v", buVals)
+	}
+}
+
+func itoa3Test(n int) string {
+	if n < 100 {
+		return itoaTest(n)
+	}
+	return string(rune('0'+(n/100))) + itoaTest(n%100)
 }
