@@ -51,6 +51,9 @@ func TestLocalDeploymentPathsInCLI(t *testing.T) {
 			}
 			code, out, stderr := runCLI(t, "", args...)
 			msg := out + stderr
+			if machine {
+				msg = lastJSONError(t, stderr).Message
+			}
 			if code == 0 || !strings.Contains(msg, rec.ComposePath) || !strings.Contains(msg, file) || !machine && hasCyrillicText(msg) != (lang == "ru") {
 				t.Fatalf("%s %v: exit %d: %s", lang, args, code, msg)
 			}
