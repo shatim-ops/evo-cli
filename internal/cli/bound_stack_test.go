@@ -630,3 +630,104 @@ func TestStackDestroyRequiresVMAbsence(t *testing.T) {
 		}
 	}
 }
+
+func TestStackDestroyConfirmsVMDeleteNotFound(t *testing.T) {
+	const target = "00000000-0000-4000-8000-00000000ffee"
+	const card = `{"id":"` + target + `","name":"private-vm","state":"running"}`
+	const visible = "[" + card + "]"
+	var unverified string
+	for _, transport := range []string{"stdio", "SSE"} {
+		for _, tc := range []struct {
+			name, after string
+			code        int
+			bound, gone bool
+		}{
+			{"still-visible", strings.Replace(visible, target, strings.ToUpper(target), 1), 200, true, false},
+			{"list-denied", `{"message":"private-service-error"}`, 403, true, false},
+			{"absent", "[]", 200, true, true},
+			{"unrestricted", visible, 200, false, true},
+		} {
+			t.Run(transport+"/"+tc.name, func(t *testing.T) {
+				setupCLI(t)
+				var projects []string
+				defaultProject, wantReads := otherProject, int32(1)
+				if tc.bound {
+					projects = []string{allowedProject, otherProject}
+					defaultProject, wantReads = allowedProject, 2
+				}
+				saveProfile(t, "default", defaultProject)
+				job := stack.Plan(stack.Manifest{Name: "group", VM: &stack.VMSpec{Name: "web"}})
+				job.ProjectID, job.Status = otherProject, "done"
+				job.Outputs["vm"] = target
+				job.Steps[0].Status, job.Steps[0].ResourceID = "done", target
+				if err := job.Save(); err != nil {
+					t.Fatal(err)
+				}
+
+				var reads, deletes atomic.Int32
+				base := httpretry.DefaultBase
+				httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Hostname() == "127.0.0.1" && r.URL.Path == "/iam/token" {
+						return base.RoundTrip(r)
+					}
+					project := r.URL.Query().Get("project_id")
+					switch {
+					case r.URL.Host != "compute.api.cloud.ru" || (project != "" && project != otherProject):
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms" && project == otherProject:
+						if reads.Add(1) == 1 {
+							return consentJSON(http.StatusOK, visible), nil
+						}
+						if deletes.Load() != 1 {
+							t.Error("VM list read again before DELETE")
+						}
+						return consentJSON(tc.code, tc.after), nil
+					case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/vms/"+target && project == otherProject:
+						if reads.Load() != 1 {
+							t.Error("DELETE outside its initial project lookup")
+						}
+						deletes.Add(1)
+						return consentJSON(http.StatusNotFound, `{"message":"private-delete-reply"}`), nil
+					case r.Method == http.MethodGet && deletes.Load() == 0:
+						switch r.URL.Path {
+						case "/api/v1/security-groups", "/api/v1/interfaces", "/api/v1/floating-ips":
+							return consentJSON(http.StatusOK, "[]"), nil
+						case "/api/v1/vms/" + target:
+							return consentJSON(http.StatusOK, card), nil
+						}
+					}
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					return consentJSON(http.StatusBadRequest, "{}"), nil
+				})
+				t.Cleanup(func() { httpretry.DefaultBase = base })
+				call := projectCallTransport(t, projects, transport, false)
+				got := call("stack_destroy", map[string]any{"job_id": job.ID, "confirmed": true})
+				stored, err := stack.LoadJob(job.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out := parseObject(got.text)
+				if reads.Load() != wantReads || deletes.Load() != 1 || got.isErr == tc.gone || stored.Destroyed() != tc.gone || stored.Outputs["vm"] != target || out["status"] != stored.Status {
+					t.Fatalf("lists %d, deletes %d, saved status %q, destroy result %s", reads.Load(), deletes.Load(), stored.Status, got.text)
+				}
+				deleted, _ := out["deleted"].([]any)
+				failed, _ := out["failed"].([]any)
+				if tc.gone {
+					if !reflect.DeepEqual(deleted, []any{"vm (already gone)"}) || len(failed) != 0 || out["reason"] != nil {
+						t.Fatalf("unexpected completed deletion: %s", got.text)
+					}
+				} else {
+					const message = "vm: VM deletion could not be verified. Ask the operator to check the deployment and repeat stack_destroy."
+					if stored.Status != "destroy_failed" || out["reason"] != "API_ERROR" || len(deleted) != 0 || !reflect.DeepEqual(failed, []any{message}) || (unverified != "" && unverified != got.text) {
+						t.Fatalf("unexpected unverified deletion: %s", got.text)
+					}
+					unverified = got.text
+				}
+				for _, hidden := range []string{target, strings.ToUpper(target), allowedProject, otherProject, os.Getenv("HOME"), "private-vm", "private-service-error", "private-delete-reply"} {
+					if strings.Contains(fmt.Sprint(out), hidden) {
+						t.Fatalf("exposed %q: %s", hidden, got.text)
+					}
+				}
+			})
+		}
+	}
+}

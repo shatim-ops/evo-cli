@@ -1912,9 +1912,12 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		// (status "deleting" with an operation): Postgres takes ~5 min, so the
 		// answer must not read as if it were gone already (release audit, L-37).
 		var deleted, deleting, failed []string
+		var vmDeletionUnverified bool
 		del := func(label, tool string, dargs map[string]any) {
 			dargs["confirmed"] = true
-			if res, e := s.callTool(ctx, tool, dargs); e != nil {
+			res, e := s.callTool(ctx, tool, dargs)
+			status, _ := res["status"].(string)
+			if e != nil {
 				msg := e.Error()
 				reason, _ := res["reason"].(string)
 				// The code decides; the text only for an answer without one: a
@@ -1925,26 +1928,25 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 					gone = strings.Contains(msg, "404") || strings.Contains(msg, "NOT_FOUND") ||
 						strings.Contains(strings.ToLower(msg), "not found") || strings.Contains(msg, "не найден")
 				}
-				if gone && s.projectBound && tool == "destroy" && !s.stackVMGone(ctx, job.ProjectID, stringArg(dargs, "vm_id")) {
-					gone = false
-					msg = i18n.T("VM deletion could not be verified. Ask the operator to check the deployment and repeat stack_destroy.",
-						"Не удалось подтвердить удаление ВМ. Попросите оператора проверить развёртывание и повторите stack_destroy.")
-				}
-				if gone {
-					deleted = append(deleted, label+" (already gone)")
-				} else {
+				if !gone {
 					failed = append(failed, label+": "+msg)
+					return
 				}
-			} else {
-				switch st, _ := res["status"].(string); st {
-				case "already_deleted":
-					deleted = append(deleted, label+" (already gone)")
-				case "deleting":
-					// Not deleted yet: in deleting only (D96).
-					deleting = append(deleting, label)
-				default:
-					deleted = append(deleted, label)
+				status = "already_deleted"
+			}
+			switch status {
+			case "already_deleted":
+				if s.projectBound && tool == "destroy" && !s.stackVMGone(ctx, job.ProjectID, stringArg(dargs, "vm_id")) {
+					vmDeletionUnverified = true
+					failed = append(failed, label+": "+i18n.T("VM deletion could not be verified. Ask the operator to check the deployment and repeat stack_destroy.",
+						"Не удалось подтвердить удаление ВМ. Попросите оператора проверить развёртывание и повторите stack_destroy."))
+					return
 				}
+				deleted = append(deleted, label+" (already gone)")
+			case "deleting":
+				deleting = append(deleting, label)
+			default:
+				deleted = append(deleted, label)
 			}
 		}
 		for _, tool := range stackTeardown {
@@ -2003,7 +2005,7 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 			// was not found, else API_ERROR — the same code and exit code
 			// (spec.md REQ-8, TestParity_ErrorReasonEqualsTool).
 			out["reason"] = clierrors.CodeAPIError
-			if low := strings.ToLower(toJSON(out)); strings.Contains(low, "not found") || strings.Contains(low, "не найден") {
+			if low := strings.ToLower(toJSON(out)); !vmDeletionUnverified && (strings.Contains(low, "not found") || strings.Contains(low, "не найден")) {
 				out["reason"] = clierrors.CodeNotFound
 			}
 		}
