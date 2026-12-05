@@ -514,6 +514,7 @@ func TestStackDestroyRequiresVMAbsence(t *testing.T) {
 			wantGone                                   bool
 		}{
 			{"legacy-uppercase", strings.ToUpper(project), visible, visible, 200, false},
+			{"uppercase-vm-id-on-recheck", project, absent, strings.Replace(visible, target, strings.ToUpper(target), 1), 200, false},
 			{"replaced-receipt", project, visible, visible, 200, false},
 			{"list-error", strings.ToUpper(project), visible, `{"message":"private-service-error"}`, 403, false},
 			{"unidentified-row", strings.ToUpper(project), visible, `[{"name":"private-vm"}]`, 200, false},
@@ -609,7 +610,7 @@ func TestStackDestroyRequiresVMAbsence(t *testing.T) {
 				if err != nil || !bytes.Equal(wantState, after) || replaced.Load() != replacing {
 					t.Fatalf("deployment record changed: %v", err)
 				}
-				for _, hidden := range []string{target, unrelated, foreign, dir, "private-vm", "private-service-error"} {
+				for _, hidden := range []string{target, strings.ToUpper(target), unrelated, foreign, dir, "private-vm", "private-service-error"} {
 					if strings.Contains(got.text, hidden) {
 						t.Fatalf("exposed %q in result: %s", hidden, got.text)
 					}
