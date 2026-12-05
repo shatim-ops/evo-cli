@@ -60,10 +60,16 @@ func (r *Registry) namedProject(t Tool, next Handler) Handler {
 			if len(ids) == 0 {
 				continue
 			}
-			project, note := r.targetProject(ctx, t, a, ids[0], args)
+			// A planner that verified the target card can supply its owner.
+			// A project from the profile still needs the target's lookup.
+			project, _ := at["project_id"].(string)
+			var note string
+			if at["project_from"] != engine.OriginResource || !isUUID(project) {
+				project, note = r.targetProject(ctx, t, a, ids[0], args)
+			}
 			if hasTarget && proven.argument == a.name && proven.id == ids[0] {
-				// The preview reads the owner again after the planner. A changed
-				// or unverified resource is no longer the one admitted to this call.
+				// A changed or unverified resource is no longer the one
+				// admitted to this call.
 				if projectscope.Canonical(project) != callProject(ctx) {
 					return errResult(notInProject(a.kind, ids[0])), true
 				}

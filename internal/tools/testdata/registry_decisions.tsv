@@ -49,6 +49,7 @@ dns_records	-	none	none	name	zone_id=zone_id	-
 dns_zone_create	-	always	before-handler	name	vpc_id=vpc_id	-
 dns_zone_delete	-	always	before-handler	-	id=id	id
 dns_zone_get	-	none	none	-	id=id	-
+dns_zone_unlink	-	always	before-handler	-	zone_id=zone_id	zone_id
 dns_zones	-	none	none	name	-	-
 doctor	-	none	none	-	-	-
 fip_attach	-	always	before-handler	-	fip=fip	-

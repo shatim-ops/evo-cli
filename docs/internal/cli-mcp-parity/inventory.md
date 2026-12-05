@@ -86,6 +86,7 @@
 | dns | `dns_zone_create` | да | дерево | `evo dns zone-create` | да/да |
 | dns | `dns_zone_delete` | да | дерево | `evo dns zone-delete` | да/да |
 | dns | `dns_zone_get` | нет | дерево | `evo dns zone-get` | да/да |
+| dns | `dns_zone_unlink` | да | дерево | `evo dns zone-unlink` | да/да |
 | dns | `dns_zones` | нет | дерево | `evo dns zones` | да/да |
 | iam | `iam_service_accounts` | нет | дерево | `evo iam service-accounts` | да/да |
 | image | `image_create` | да | дерево | `evo image create` | да/да |
@@ -266,6 +267,7 @@
 | `evo dns zone-create` | `dns_zone_create` | domain | — | — | confirmed | — |
 | `evo dns zone-delete` | `dns_zone_delete` | id | — | — | confirmed | — |
 | `evo dns zone-get` | `dns_zone_get` | id | — | — | — | — |
+| `evo dns zone-unlink` | `dns_zone_unlink` | zone_id | — | — | confirmed | render |
 | `evo dns zones` | `dns_zones` | — | — | — | — | — |
 | `evo iam service-accounts` | `iam_service_accounts` | — | project_id→--project-id | — | — | — |
 | `evo image create` | `image_create` | name | — | — | confirmed | — |

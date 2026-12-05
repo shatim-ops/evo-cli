@@ -28,7 +28,7 @@ import (
 // the call has answered, the resource is not there yet (or not gone yet).
 var statusGoingOn = map[string]bool{
 	"backing_up": true, "building": true, "creating": true, "deleting": true,
-	"deploying": true, "installing": true, "issuing": true, "renewing": true,
+	"deploying": true, "installing": true, "issuing": true, "renewing": true, "unlinking": true,
 	// vm_start (D99): the VM is on its way; and the state of another
 	// change has not settled by the limit of the call.
 	"starting": true, "waiting": true,
@@ -50,7 +50,7 @@ var statusGoingOn = map[string]bool{
 var statusOver = map[string]bool{
 	"applied": true, "attached": true, "created": true, "deleted": true,
 	"destroyed": true, "detached": true, "done": true, "imported": true,
-	"none": true, "ok": true, "resized": true, "running": true,
+	"none": true, "ok": true, "resized": true, "running": true, "unlinked": true,
 	"version_added": true,
 	"started":       true,
 	"stopped":       true,

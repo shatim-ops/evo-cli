@@ -309,7 +309,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "subnet_create",
-			Description: "Create a subnet: a private IPv4 network in one zone of a VPC. Refused before the question: a name or a network the VPC already has, a VPC not in the project.",
+			Description: "Create a free subnet: a private IPv4 network in one zone of a VPC. Refused before the question: a name or a network the VPC already has, a VPC not in the project.",
 			InputSchema: objSchema(map[string]any{
 				"name":                 strProp("Subnet name: a Latin letter first, then letters, digits, '.', '-', '_'."),
 				"cidr":                 cidrProp("Network with a mask /8../29, e.g. 10.10.0.0/24."),
@@ -932,18 +932,18 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "redis_create",
-			Description: "Create a Managed Redis cluster. Refuses a taken name. All hosts use the subnet's zone. Default: zone's main subnet, else another zone's. MASTER_REPLICA (default): a master and two replicas, three billed hosts per shard; STANDALONE: one host.",
+			Description: "Create a Managed Redis cluster. Unique name, all hosts in the subnet's zone. MASTER_REPLICA: three billed hosts per shard. STANDALONE: one. paid_unpriced: billable, no estimate. Rates: " + engine.TariffURL(engine.ResourceRedis),
 			InputSchema: objSchema(map[string]any{
 				"name":             strProp("Cluster name."),
 				"version_id":       strProp("Version UUID. Default: latest."),
-				"specification_id": strProp("Specification UUID, or cpu and ram."),
-				"cpu":              intProp("vCPU, with ram: picks the spec."),
-				"ram":              intProp("RAM GB, with cpu."),
+				"specification_id": strProp("Spec UUID or cpu + ram."),
+				"cpu":              intProp("vCPU with ram."),
+				"ram":              intProp("RAM in GB."),
 				"storage_gb":       atLeast(1, intProp("Disk, GB. Default: the spec minimum.")),
 				"shards":           intProp("Shards, 1-8 (default 1)."),
-				"replicas":         intProp("Replicas/shard, master excluded: MASTER_REPLICA 2 (default), STANDALONE 0. redis_get counts it."),
+				"replicas":         intProp("Per shard excluding master: 2 by default, 0 for STANDALONE. redis_get includes master."),
 				"type":             enumProp("Default: MASTER_REPLICA.", "MASTER_REPLICA", "STANDALONE"),
-				"subnet_id":        strProp("Subnet UUID or name."),
+				"subnet_id":        strProp("UUID or name. Default: zone's main subnet, else another zone's."),
 				"description":      strProp("Description."),
 				"confirmed":        confirmedProp(),
 			}, "name"),
@@ -959,7 +959,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "redis_operation",
-			Description: "Poll a Managed Redis async operation by id (from redis_create/redis_delete). Returns {done, error, elapsed_sec, resource_status}. Read-only.",
+			Description: "Poll a Managed Redis async operation by id (from redis_create/redis_delete). Returns {done, error, elapsed_sec, resource_status}. wait_seconds includes API reads. At the limit, returns the last observed state or an error if no poll succeeded. Read-only.",
 			InputSchema: objSchema(map[string]any{"operation_id": strProp("Operation UUID. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
 		},
 		{
@@ -1183,7 +1183,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "dns_zone_delete",
-			Description: "Delete a DNS zone by id (from dns_zones) AND its records. A private zone linked to VPCs is refused: Cloud.ru deletes it only once its links are removed in the console. Waits up to 45 s: deleted, or deleting with operation_id (dns_operation).",
+			Description: "Delete a DNS zone by id (from dns_zones) AND its records. First remove each private zone VPC link with dns_zone_unlink. Waits up to 45 s: deleted, or deleting with operation_id (dns_operation).",
 			InputSchema: objSchema(map[string]any{
 				"id":        uuidProp("Zone UUID (from dns_zones). Required."),
 				"type":      enumProp("Zone visibility. Optional: evo finds it by the id.", "public", "private"),
@@ -1192,8 +1192,17 @@ func (s *Registry) registerTools() {
 			}, "id"),
 		},
 		{
+			Name:        "dns_zone_unlink",
+			Description: "Unlink one VPC from a private DNS zone. The zone stops resolving in that VPC. See linkedVpcIds in dns_zone_get.",
+			InputSchema: objSchema(map[string]any{
+				"zone_id":   uuidProp("Private zone UUID (from dns_zones). Required."),
+				"vpc_id":    uuidProp("VPC UUID from the zone's linkedVpcIds. Required."),
+				"confirmed": confirmedProp(),
+			}, "zone_id", "vpc_id"),
+		},
+		{
 			Name:        "dns_operation",
-			Description: "Poll a DNS async operation by id (from dns_zone_create/delete, dns_record_create/delete). Returns {done, error, elapsed_sec, resource_status}. Read-only.",
+			Description: "Poll a DNS async operation by id (from dns_zone_create/delete/unlink, dns_record_create/delete). Returns {done, error, elapsed_sec, resource_status}. Read-only.",
 			InputSchema: objSchema(map[string]any{"operation_id": strProp("Operation UUID. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
 		},
 		{
@@ -1670,6 +1679,7 @@ func (s *Registry) registerTools() {
 		"dns_zone_get":         s.handleDnsZoneGet,
 		"dns_zone_create":      s.gated("dns_zone_create", s.planDnsZoneCreate),
 		"dns_zone_delete":      s.gated("dns_zone_delete", s.planDnsZoneDelete),
+		"dns_zone_unlink":      s.gated("dns_zone_unlink", s.planDnsZoneUnlink),
 		"dns_operation":        s.handleDnsOperation,
 		"dns_records":          s.handleDnsRecords,
 		"dns_record_get":       s.handleDnsRecordGet,
@@ -1790,12 +1800,10 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 				return s.addressQuestion(ctx, "deploy", eng, ask, map[string]any{"log": buf.String()}), false
 			}
 
-			result := map[string]any{"log": buf.String()}
+			result := deployResultFields(deployment)
+			result["log"] = buf.String()
 			if record := &deployment.Record; record.VMID != "" {
-				result["deploy_action"] = deployment.Action
 				result["deployment"] = record
-				result["vm_id"] = record.VMID
-				result["region"] = record.Region
 			}
 			deployPortsOnlyFromGroups(result, eng.PortsOnlyFromGroups())
 			var going *engine.InProgress
@@ -2071,10 +2079,23 @@ func (s *Registry) deployLive(ctx context.Context, args, overrides map[string]an
 			return c.ask(ctx, answer, redeploy)
 		},
 	})
+	fields := deployResultFields(deployment)
 	if err != nil {
-		return failed(ctx, err, deployFields(err, nil)), true
+		return failed(ctx, err, deployFields(err, fields)), true
 	}
-	return toJSON(map[string]any{"status": "ok", "vm_id": deployment.Record.VMID, "region": deployment.Record.Region, "deploy_action": deployment.Action}), false
+	fields["status"] = "ok"
+	return toJSON(fields), false
+}
+
+// Use the result captured under the state lock, including on partial failure.
+func deployResultFields(result engine.DeployResult) map[string]any {
+	fields := map[string]any{}
+	if result.Record.VMID != "" {
+		fields["vm_id"] = result.Record.VMID
+		fields["region"] = result.Record.Region
+		fields["deploy_action"] = result.Action
+	}
+	return fields
 }
 
 // deployFields adds to fields of a deploy error answer the argument of a
@@ -3114,7 +3135,8 @@ func (s *Registry) handleDestroy(ctx context.Context, args map[string]any) (stri
 				}
 				return errAnswer(err, fields), true
 			}
-			out := map[string]any{"status": "ok", "log": buf.String(), "deleted_vm": result.VMID, "cleanup_pending": result.CleanupPending}
+			out := destroyResultFields(result)
+			out["log"] = buf.String()
 			if result.CleanupPending {
 				if pending, _ := eng.PendingFloatingIPReceipts(""); len(pending) > 0 {
 					out["hint"] = receiptHint(ctx)
@@ -3179,11 +3201,22 @@ func (s *Registry) destroyLive(ctx context.Context, c *Caller) (string, bool) {
 	if err != nil {
 		return failed(ctx, err, destroyErrorFields(err, result)), true
 	}
-	out := map[string]any{"status": "ok", "deleted_vm": result.VMID, "cleanup_pending": result.CleanupPending}
+	out := destroyResultFields(result)
 	if result.RuleCleanupPending {
 		appendCleanupHint(out, sgrules.RuleRetryHint())
 	}
 	return toJSON(out), false
+}
+
+func destroyResultFields(result engine.DestroyResult) map[string]any {
+	out := map[string]any{"status": "ok", "deleted_vm": result.VMID, "cleanup_pending": result.CleanupPending}
+	if result.CleanupPending && result.VMID != "" {
+		out["vm_id"] = result.VMID
+	}
+	if len(result.UnconfirmedFloatingIPIDs) > 0 {
+		out["lost_floating_ip_ids_unconfirmed"] = result.UnconfirmedFloatingIPIDs
+	}
+	return out
 }
 
 // Populate errors from the operation under the state lock, after consent.
@@ -3197,6 +3230,9 @@ func destroyErrorFields(err error, result engine.DestroyResult) map[string]any {
 	}
 	if result.FloatingIPID != "" {
 		fields["floating_ip_id"] = result.FloatingIPID
+	}
+	if len(result.UnconfirmedFloatingIPIDs) > 0 {
+		fields["lost_floating_ip_ids_unconfirmed"] = result.UnconfirmedFloatingIPIDs
 	}
 	if stderrors.Is(err, engine.ErrDeletionUnconfirmed) {
 		fields["status"] = "partial"
@@ -3701,20 +3737,13 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			}
 		}
 		// An unresolved create stays on the deployment until its own address is gone.
-		var lostReleased, lostMissing []string
+		var lostReleased, lostMissing, unconfirmedIDs []string
 		var extraPending bool
 		if releaseIP {
-			var rel, miss []state.LostFloatingIP
-			lerr, werr := withAddressMarks(statePath, func(sf *state.File) (err error) {
-				vmName := firstNonEmptyStr(fipRec.VMName, target.Name)
-				scoped := fipRec
-				scoped.VMName = vmName
-				if err := eng.CheckDestroyReceipt(sf, &scoped, projectID); err != nil {
-					return err
-				}
-				rel, miss, err = floatingip.Release(ctx, eng.Cloud, sf, projectID, vmName, target.ID, fipRec.FloatingIPID)
-				return err
-			})
+			scoped := fipRec
+			scoped.VMName = firstNonEmptyStr(fipRec.VMName, target.Name)
+			rel, miss, ids, lerr := releaseTargetAddresses(ctx, eng, scoped, projectID, trackedRequests)
+			unconfirmedIDs = ids
 			for _, m := range rel {
 				lostReleased = append(lostReleased, m.Name)
 				msg += i18n.Tf("; released floating IP %s, requested with no answer from the cloud",
@@ -3726,7 +3755,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					"; floating IP %s, запрошенный %s без ответа облака, в списке не найден. Квитанция сохранена. Перед решением об освобождении сверьте запрос и ID адреса в облаке",
 					m.Name, m.RequestedAt.UTC().Format(time.RFC3339))
 			}
-			if lerr = stderrors.Join(lerr, werr); lerr != nil {
+			if lerr != nil {
 				extraPending = true
 				msg += i18n.Tf("; cleanup of the floating IPs requested with no answer is unconfirmed (%v)",
 					"; уборка floating IP, запрошенных без ответа облака, не подтверждена (%v)", lerr)
@@ -3827,6 +3856,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		if fipLeft || extraPending || receiptPending || len(rules.Failed) > 0 || stateErr != nil || uncheckedErr != nil || len(lostMissing) > 0 {
 			out["cleanup_pending"] = true
+			out["vm_id"] = target.ID
 		}
 		if alreadyGone {
 			out["status"] = "already_deleted"
@@ -3836,6 +3866,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		if len(lostMissing) > 0 {
 			out["lost_floating_ips_not_found"] = lostMissing
+		}
+		if len(unconfirmedIDs) > 0 {
+			out["lost_floating_ip_ids_unconfirmed"] = unconfirmedIDs
 		}
 		if len(rules.Closed) > 0 {
 			msg += i18n.T("; closed ports ", "; закрыты порты ") + strings.Join(rules.Closed, ",")
@@ -4409,7 +4442,6 @@ var consentWords = map[string]string{
 	"backup_create":       consentBillable,
 	"backup_restore":      consentBillable,
 	"secret_create":       consentBillable,
-	"subnet_create":       consentBillable,
 	"tg_create":           consentBillable,
 	"vpc_create":          consentBillable,
 	"vpc_route_create":    consentBillable,
@@ -4432,6 +4464,7 @@ var consentWords = map[string]string{
 	"secret_delete":    consentDeletes,
 	"cert_delete":      consentDeletes,
 	"dns_zone_delete":  consentDeletes,
+	"dns_zone_unlink":  consentInterrupts,
 	"vm_stop":          consentInterrupts,
 	"vm_reboot":        consentInterrupts,
 	"secret_value":     consentReveals,

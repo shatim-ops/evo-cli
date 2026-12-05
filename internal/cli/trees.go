@@ -63,6 +63,7 @@ type renderFunc func(p *output.Printer, w io.Writer, text string) error
 // logs, metrics scrape, org projects, the billing reports); --json still prints the tool's answer as is.
 var treeRenders = map[string]renderFunc{
 	"vm-created":       renderVMCreated,
+	"dns-unlink":       renderDNSZoneUnlink,
 	"image-list":       renderImageList,
 	"image-card":       renderImageCard,
 	"vm-card":          renderVMCard,
@@ -224,6 +225,10 @@ func newTreeCmds(root *cobra.Command, reg *tools.Registry) []*cobra.Command {
 			} else {
 				parent = asGroup(&cobra.Command{Use: g.Name, Short: g.Short})
 				out = append(out, parent)
+			}
+			if g.Name == "redis" {
+				parent.PersistentFlags().BoolVar(&flagDryRun, "dry-run", false, i18n.T("Preview the Redis change and exit",
+					"Показать план изменения Redis и выйти"))
 			}
 		}
 		for _, c := range g.Cmds {
@@ -538,7 +543,11 @@ func (c treeCmd) show(p *output.Printer, w io.Writer, text string) error {
 		}
 		return c.render(p, w, text)
 	}
-	return renderAnswer(p, w, text, tableView{Columns: c.Columns, Headers: c.headers})
+	view := tableView{Columns: c.Columns, Headers: c.headers}
+	if c.Tool == "redis_operation" && view.ru() {
+		view.Fields = redisOperationFieldsRU
+	}
+	return renderAnswer(p, w, text, view)
 }
 
 // defaultTrueRE is the "(default: true)" of a schema description: pflag
@@ -883,6 +892,16 @@ type tableView struct {
 	Columns []string
 	// Headers are the Russian column titles by key (treeHeadersRU).
 	Headers map[string]string
+	// Fields labels the rows of a single object's field/value table.
+	Fields map[string]string
+}
+
+var redisOperationFieldsRU = map[string]string{
+	"id": "ID операции", "resource_id": "ID ресурса", "done": "Завершена", "error": "Ошибка",
+	"created_at": "Создана", "updated_at": "Обновлена", "elapsed_sec": "Прошло секунд",
+	"elapsed_note": "Время операции", "still_running": "Ещё выполняется", "note": "Примечание",
+	"resource_status": "Состояние ресурса", "resource_status_error": "Ошибка чтения состояния",
+	"resource_status_note": "О состоянии ресурса", "details": "Подробности", "hint": "Подсказка",
 }
 
 // ru: the CLI speaks Russian.
@@ -976,7 +995,11 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 	rows := make([][]string, 0, len(keys))
 	for _, k := range keys {
 		if _, sec := sections[k]; !sec && !namedRef(m, k) {
-			rows = append(rows, []string{k, view.cell(refValue(m, k), 0)})
+			label := k
+			if title, ok := view.Fields[k]; ok {
+				label = title
+			}
+			rows = append(rows, []string{label, view.cell(refValue(m, k), 0)})
 		}
 	}
 	if len(rows) > 0 {
@@ -994,6 +1017,54 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 		}
 	}
 	return nil
+}
+
+func renderDNSZoneUnlink(p *output.Printer, w io.Writer, text string) error {
+	m := parseObject(text)
+	if m == nil {
+		return renderAnswer(p, w, text, tableView{})
+	}
+	if m["message"] != nil {
+		m["status"] = m["message"]
+		delete(m, "message")
+	}
+	dnsUnlinkLabels(m)
+	if m["next_tool"] == "dns_operation" {
+		delete(m, "next_tool")
+		delete(m, "next_args") // the operation and its command are already shown
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	return renderAnswer(p, w, string(b), tableView{})
+}
+
+// dnsUnlinkLabels names the fields of the preview and result for a person.
+func dnsUnlinkLabels(m map[string]any) {
+	if m["project_from"] == engine.OriginResource {
+		m["project_from"] = i18n.T("DNS zone", "зона DNS")
+	}
+	if target, ok := m["target"].(map[string]any); ok {
+		for _, k := range []string{"zone_id", "vpc_id", "name", "remaining_vpc_ids"} {
+			if v, ok := target[k]; ok {
+				m[k] = v
+			}
+		}
+		delete(m, "target")
+	}
+	for key, label := range map[string]string{
+		"status": i18n.T("Status", "Состояние"), "zone_id": i18n.T("DNS zone", "Зона DNS"),
+		"vpc_id": i18n.T("VPC", "Сеть VPC"), "operation_id": i18n.T("Operation", "Операция"),
+		"name": i18n.T("Zone name", "Имя зоны"), "remaining_vpc_ids": i18n.T("Remaining VPCs", "Оставшиеся VPC"),
+		"project_id": i18n.T("Project", "Проект"), "project_from": i18n.T("Project source", "Источник проекта"),
+		"project_note": i18n.T("Project note", "Сведения о проекте"),
+	} {
+		if value, ok := m[key]; ok {
+			m[label] = value
+			delete(m, key)
+		}
+	}
 }
 
 // renderVMCard shows vm_get: with diagnose, its one result first — a

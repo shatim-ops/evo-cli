@@ -174,6 +174,7 @@ var parityArgs = map[string]map[string]any{
 	// dns
 	"dns_zone_create":   {"domain": "example.com"},
 	"dns_zone_delete":   {"id": parityVM, "type": "public"},
+	"dns_zone_unlink":   {"zone_id": parityPrivateZoneID, "vpc_id": parityVM},
 	"dns_record_create": {"zone_id": parityVM, "name": "www", "record_type": "A", "value": "192.0.2.10"},
 	"dns_record_delete": {"record_id": parityVM, "type": "public"},
 	"dns_zones":         {},
@@ -634,6 +635,9 @@ func parityRequest(r *http.Request) string {
 // (namedProject).
 const parityObject = `{"id":"` + parityVM + `","name":"web","status":"ACTIVE","state":"ACTIVE","project_id":"` + pvProject + `","projectId":"` + pvProject + `"}`
 
+const parityPrivateZoneID = "00000000-0000-4000-8000-0000000000de"
+const parityPrivateZone = `{"id":"` + parityPrivateZoneID + `","name":"corp","domain":"corp.example.","state":"ok","projectId":"` + pvProject + `","linkedVpcIds":["` + parityVM + `"]}`
+
 // parityAnswers answer the reads of one resource and the writes that the
 // fixtures above do not model: an empty list there would be no resource at
 // all, and a tool that misreads it would still pass parity (delta audit
@@ -660,6 +664,8 @@ var parityAnswers = map[string]string{
 	"GET containers.api.cloud.ru/v2/containers/app":     `{"name":"app","status":"RUNNING"}`,
 	"GET dns.api.cloud.ru/v1/publicRecordsSole/{id}":    `{"id":"` + parityVM + `","name":"www","type":"A","values":["192.0.2.5"]}`,
 	"GET dns.api.cloud.ru/v1/publicZones/{id}":          `{"id":"` + parityVM + `","name":"example","domain":"example.com.","state":"ok"}`,
+	"GET dns.api.cloud.ru/v1/privateZones/{id}":         parityPrivateZone,
+	"GET dns.api.cloud.ru/v1/privateZones":              `{"zones":[` + parityPrivateZone + `]}`,
 	// The zone dns_record_create adds to: it looks the zone up before the
 	// question (W6).
 	"GET dns.api.cloud.ru/v1/publicZones":               `{"zones":[{"id":"` + parityVM + `","name":"example","domain":"example.com.","state":"ok"}]}`,
@@ -679,6 +685,7 @@ var parityAnswers = map[string]string{
 	"DELETE containers.api.cloud.ru/v2/containers/app":               jsonOp,
 	"DELETE dns.api.cloud.ru/v1/publicRecordsSole/{id}":              jsonOp,
 	"DELETE dns.api.cloud.ru/v1/publicZones/{id}":                    jsonOp,
+	"PATCH dns.api.cloud.ru/v1/privateZones/{id}":                    jsonOp,
 	"DELETE nlb.api.cloud.ru/v2/networkLoadBalancers/{id}":           jsonOp,
 	"DELETE nlb.api.cloud.ru/v2/targetGroups/{id}":                   jsonOp,
 	"DELETE vpc.api.cloud.ru/v1/vpcs/{id}":                           jsonOp,
@@ -712,7 +719,6 @@ var parityEmptyLists = map[string]string{
 	"GET compute.api.cloud.ru/api/v1/interfaces":                       "no interface listed: the zone's group is shared as the default one, open_ports says 0 interfaces",
 	"GET containers.api.cloud.ru/v2/containers":                        "no container app yet: ca_deploy's name is free",
 	"GET containers.api.cloud.ru/v2/containers/app/logs":               "no log lines",
-	"GET dns.api.cloud.ru/v1/privateZones":                             "no private zone: the zone of dns_record_create is public",
 	"GET dns.api.cloud.ru/v1/publicRecordsSole":                        "the zone has no records yet: dns_record_create's name is free",
 	"GET iam.api.cloud.ru/api/v2/serviceAccounts":                      "no service account: sa_list empty",
 	"GET nlb.api.cloud.ru/v2/networkLoadBalancers":                     "no balancer yet: lb_create's name is free",

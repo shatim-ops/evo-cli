@@ -236,7 +236,7 @@
     "id_args": [
       "vm_id why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false"
     ],
-    "untrusted": "{fields:[name target] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[name target lost_floating_ip_ids_unconfirmed] whole:false own:[] workload:false deep:false}"
   },
   "disk_attach": {
     "id_args": [
@@ -340,6 +340,13 @@
       "id why=\"\" target=false ids=false kind={what:\"DNS zone\" byName:false list:\"dns_zones\" check:true project:true card:false}"
     ],
     "untrusted": "{fields:[] whole:true own:[] workload:false deep:false}"
+  },
+  "dns_zone_unlink": {
+    "destructive": true,
+    "id_args": [
+      "zone_id why=\"\" target=true ids=false kind={what:\"DNS zone\" byName:false list:\"dns_zones\" check:true project:true card:false}",
+      "vpc_id why=\"a part of the resource the call's other id argument names (checked): the API addresses it inside that resource\" target=false ids=false"
+    ]
   },
   "dns_zones": {
     "project": true,
@@ -870,6 +877,7 @@
     "ref_args": [
       "{arg:subnet_id kind:{en:subnet ru:подсеть list:list_subnets}}"
     ],
+    "untrusted": "{fields:[will_create created cluster_id existing_id resolved_version_id availability_zone available_specifications details http_status] whole:false own:[] workload:false deep:false}",
     "echoed_args": [
       "description"
     ],
@@ -899,7 +907,7 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at done http_status] whole:false own:[] workload:false deep:false}"
   },
   "redis_specs": {
     "id_args": [

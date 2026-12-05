@@ -2,7 +2,7 @@
 
 <!-- Generated from the tool registry of evo: 'evo agent skill --group dns' prints it. -->
 
-9 tools. Consent, exit codes and untrusted answers: the rules of the `evo` skill. The arguments of a tool: `evo tools describe <tool> --json`.
+10 tools. Consent, exit codes and untrusted answers: the rules of the `evo` skill. The arguments of a tool: `evo tools describe <tool> --json`.
 
 | Tool | Command | Does | Ids from |
 |---|---|---|---|
@@ -10,6 +10,7 @@
 | `dns_zone_get` | `evo dns zone-get` | reads | `id` ← `dns_zones` |
 | `dns_zone_create` | `evo dns zone-create` | creates: id in `zone_id`; found with `dns_zones`; deleted with `dns_zone_delete` | `vpc_id` ← `vpc_list` |
 | `dns_zone_delete` | `evo dns zone-delete` | deletes; a repeat answers `already_deleted` | `id` ← `dns_zones` |
+| `dns_zone_unlink` | `evo dns zone-unlink` | changes | `zone_id` ← `dns_zones` |
 | `dns_operation` | `evo dns operation` | reads |  |
 | `dns_records` | `evo dns records` | reads | `zone_id` ← `dns_zones` |
 | `dns_record_get` | `evo dns record-get` | reads | `record_id` ← `dns_records` |

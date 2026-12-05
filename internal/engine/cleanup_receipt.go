@@ -32,6 +32,7 @@ type FloatingIPReceipt struct {
 	ProjectID               string    `json:"project_id"`
 	DeploymentID            string    `json:"deployment_id"`
 	VMID                    string    `json:"vm_id,omitempty"`
+	Region                  string    `json:"region,omitempty"`
 	VMName                  string    `json:"vm_name,omitempty"`
 	Name                    string    `json:"name,omitempty"`
 	Attempt                 string    `json:"attempt,omitempty"`
@@ -64,6 +65,9 @@ func makeIPReceipt(project string, d *state.DeploymentRecord, m *state.LostFloat
 	b, _ := json.Marshal([]any{r, d.CreatedAt, d.CreatedBy, d.ProjectID, markOwner, markVM, markName})
 	sum := sha256.Sum256(b)
 	r.ReceiptID = hex.EncodeToString(sum[:])
+	// The region describes the VM. Keep it outside the digest so existing
+	// receipt IDs and their recorded resolutions still match.
+	r.Region = d.Region
 	return r
 }
 
@@ -350,7 +354,7 @@ func (req FloatingIPReconciliation) CheckEvidence(r *FloatingIPReceipt) error {
 	if r.Kind == "legacy_deployment" && provision.IsEvoFIPOf(ref, r.VMID, r.VMName) {
 		return invalidIPProof()
 	}
-	for _, same := range []string{r.Name, r.VMID, r.VMName, r.ProjectID, r.ReceiptID, r.Attempt, r.Address, r.AddressID, r.DeploymentID, req.AddressID, "receipt_id", "null", "none", "empty", "not_created", "released"} {
+	for _, same := range []string{r.Name, r.VMID, r.Region, r.VMName, r.ProjectID, r.ReceiptID, r.Attempt, r.Address, r.AddressID, r.DeploymentID, req.AddressID, "receipt_id", "region", "null", "none", "empty", "not_created", "released"} {
 		if strings.EqualFold(ref, same) {
 			return invalidIPProof()
 		}

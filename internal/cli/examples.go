@@ -104,6 +104,8 @@ var commandExamples = map[string]string{
   evo dns zone-create corp.internal --type private --yes`,
 	"evo dns zone-delete": `  evo dns zone-delete <zone-id> --dry-run
   evo dns zone-delete <zone-id>`,
+	"evo dns zone-unlink": `  evo dns zone-unlink <zone-id> --vpc-id <vpc-id> --dry-run
+  evo dns zone-unlink <zone-id> --vpc-id <vpc-id>`,
 	"evo dns records": `  evo dns records <zone-id>
   evo dns records <zone-id> --json | jq -r '.records[] | "\(.name)\t\(.type)"'`,
 	"evo dns record-get": `  evo dns record-get <record-id>

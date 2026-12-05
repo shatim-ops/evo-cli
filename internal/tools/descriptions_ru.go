@@ -4,6 +4,8 @@
 
 package tools
 
+import "github.com/shatim-ops/evo-cli/internal/engine"
+
 // A tool is described twice, from one place: in English for the agent
 // (Tool.Description and the schema's descriptions — what MCP and
 // 'evo tools describe' with EVO_LANG=en show) and in Russian for the person
@@ -1009,7 +1011,7 @@ var toolsRU = map[string]toolRU{
 		Short: "Удалить зону DNS вместе с её записями",
 		Long: "Удалить зону DNS по id (список: 'evo dns zones') вместе с её записями. Видимость зоны " +
 			"(--type public или private) указывать не обязательно: evo определяет её по id зоны. Приватную зону, " +
-			"связанную с VPC, evo не удаляет: Cloud.ru удаляет её только после снятия связей в личном кабинете. " +
+			"связанную с VPC, можно удалить после снятия каждой связи командой «evo dns zone-unlink». " +
 			"evo ждёт удаления до 45 с: ответ deleted или deleting с operation_id (evo dns operation).",
 		Args: map[string]string{
 			"wait": deleteWaitRU,
@@ -1017,9 +1019,17 @@ var toolsRU = map[string]toolRU{
 			"type": "Видимость зоны: public или private. Необязательно: без неё evo определяет видимость по id",
 		},
 	},
+	"dns_zone_unlink": {
+		Short: "Отвязать приватную зону DNS от VPC",
+		Long:  "Снять связь приватной зоны DNS с одной VPC. В этой VPC перестанут разрешаться имена из зоны. ID связанных VPC перечислены в linkedVpcIds команды «evo dns zone-get».",
+		Args: map[string]string{
+			"zone_id": "UUID приватной зоны из списка «evo dns zones», обязательный",
+			"vpc_id":  "UUID VPC из поля linkedVpcIds зоны, обязательный",
+		},
+	},
 	"dns_operation": {
 		Short: "Состояние асинхронной операции DNS",
-		Long: "Состояние асинхронной операции DNS по id — его возвращают создание и удаление зон и записей DNS: " +
+		Long: "Состояние асинхронной операции DNS по id — его возвращают создание и удаление зон и записей DNS, а также отвязка зоны от VPC: " +
 			"done — завершена ли операция, error — ошибка, elapsed_sec — сколько она идёт, resource_status — состояние её ресурса. С --wait-seconds команда сама ждёт завершения до N " +
 			"секунд и выводит итоговое состояние. Только чтение.",
 		Args: map[string]string{
@@ -1294,7 +1304,7 @@ var toolsRU = map[string]toolRU{
 
 	"subnet_create": {
 		Short: "Создать подсеть в VPC",
-		Long: "Создать подсеть: частную сеть IPv4 в одной зоне доступности VPC. До вопроса отказывает имя или сеть, " +
+		Long: "Создать бесплатную подсеть: частную сеть IPv4 в одной зоне доступности VPC. До вопроса отказывает имя или сеть, " +
 			"которые в VPC уже есть, и VPC не из проекта.",
 		Args: map[string]string{
 			"name":                 "Имя подсети: первая — латинская буква, дальше буквы, цифры, '.', '-', '_'",
@@ -1414,7 +1424,8 @@ var toolsRU = map[string]toolRU{
 		Short: "Создать кластер Managed Redis (платно, асинхронно)",
 		Long: "Создать кластер Managed Redis, платно, асинхронно. Имя, которое уже носит кластер проекта, отклоняется. " +
 			"Все узлы — в зоне подсети (по умолчанию — основная подсеть зоны из настроек, иначе другой зоны). " +
-			"MASTER_REPLICA (по умолчанию): мастер и две реплики — три платных узла на шард; STANDALONE — один узел.",
+			"MASTER_REPLICA (по умолчанию): мастер и две реплики — три платных узла на шард; STANDALONE — один узел. " +
+			"Кластер платный. У evo пока нет числовой оценки для Managed Redis. В JSON это класс paid_unpriced. Тариф Managed Redis: " + engine.TariffURL(engine.ResourceRedis),
 		Args: map[string]string{
 			"cpu":              "vCPU, вместе с --ram: подбирает конфигурацию",
 			"description":      "Описание",
@@ -1440,8 +1451,8 @@ var toolsRU = map[string]toolRU{
 	"redis_operation": {
 		Short: "Состояние асинхронной операции Redis",
 		Long: "Состояние асинхронной операции Managed Redis по id — его возвращают создание и удаление кластера: " +
-			"done — завершена ли операция, error — ошибка, elapsed_sec — сколько она идёт, resource_status — состояние её ресурса. С --wait-seconds команда сама ждёт завершения до N " +
-			"секунд и выводит итоговое состояние. Только чтение.",
+			"done — завершена ли операция, error — ошибка, elapsed_sec — сколько она идёт, resource_status — состояние её ресурса. " +
+			"Лимит --wait-seconds включает чтение из API. Если время вышло, команда показывает последнее полученное состояние. Если ни одно чтение операции не удалось, она сообщает об ошибке. Только чтение.",
 		Args: map[string]string{
 			"operation_id": "UUID операции (обязательный)",
 			"wait_seconds": opWaitDescRU,

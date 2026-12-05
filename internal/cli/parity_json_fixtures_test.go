@@ -323,8 +323,6 @@ func (f *jsonFake) answer(r *http.Request) *http.Response {
 			return write(`{"zones":[{"id":"` + parityVM + `","name":"example","domain":"example.com.","state":"ok"}]}`)
 		case p == "/v1/publicZones/"+parityVM && get:
 			return write(`{"id":"` + parityVM + `","name":"example","domain":"example.com.","state":"ok"}`)
-		case p == "/v1/privateZones" && get:
-			return write(`{"zones":[]}`)
 		case strings.HasSuffix(p, "RecordsSole") && get:
 			return write(`{"records":[]}`)
 		case strings.Contains(p, "RecordsSole/") && get:

@@ -81,6 +81,7 @@ var previewCalls = map[string]map[string]any{
 	"pg_user_create":    {"name": "app-new", "password": "Preview-Pass-0"},
 	"pg_backup_create":  {"name": "nightly"},
 	"dns_record_create": {"name": "www", "record_type": "A", "value": "192.0.2.10"},
+	"dns_zone_unlink":   {"vpc_id": resMine},
 	"vpc_route_create":  {"subnet": "192.0.2.0/24", "next_hop_vip_id": resMine},
 	"disk_resize":       {"size_gb": 100},
 	"vm_resize":         {"flavor": "gen-2-4"},
@@ -109,6 +110,7 @@ var previewCalls = map[string]map[string]any{
 // like any other.
 var foreignRefused = map[string]string{
 	"dns_record_create": "the zone is looked up in the call's project: a zone of another is NOT_FOUND before any preview",
+	"dns_zone_unlink":   "the zone's project must match the selected project before unlinking a VPC",
 }
 
 // With a key of the organization and no --allow-project, the preview of a
@@ -137,6 +139,9 @@ func TestPreviewProject_NamesWhereTheWriteLands(t *testing.T) {
 			if c.tool == "disk_detach" {
 				// A detach has a preview only of a disk that is attached.
 				f.diskOn = resMine
+			}
+			if c.tool == "dns_zone_unlink" {
+				f.zoneVPC = resMine
 			}
 			r := ownerRegistry(t, f, false, ownProject, ownOther, ownForeign)
 			args := c.args(id)

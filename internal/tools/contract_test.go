@@ -114,6 +114,9 @@ func (c *contractRT) RoundTrip(r *http.Request) (*http.Response, error) {
 			// clusterId: a node pool names its cluster, which its delete
 			// reads the other pools of.
 			body = `{"items":[],"total":0,"id":"` + contractID + `","clusterId":"` + contractID + `","name":"web","done":true,"status":"ACTIVE"}`
+			if r.Method == http.MethodGet && r.URL.Host == "dns.api.cloud.ru" && r.URL.Path == "/v1/privateZones/"+contractID {
+				body = `{"id":"` + contractID + `","projectId":"` + contractID + `","state":"ok","linkedVpcIds":["` + contractID + `"]}`
+			}
 			if override != "" {
 				body = override
 			}
