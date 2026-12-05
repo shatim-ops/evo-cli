@@ -804,6 +804,49 @@ func (s *exprScope) constString(expr ast.Expr, seen map[scopeKey]bool) (string, 
 					return rendered, true
 				}
 			}
+		case "fmt.Fprint":
+			if len(e.Args) >= 2 {
+				var sb strings.Builder
+				for _, a := range e.Args[1:] {
+					part, ok := s.constString(a, seen)
+					if !ok {
+						return "", false
+					}
+					sb.WriteString(part)
+				}
+				return sb.String(), true
+			}
+		case "fmt.Fprintln":
+			if len(e.Args) >= 2 {
+				parts := make([]string, 0, len(e.Args)-1)
+				for _, a := range e.Args[1:] {
+					part, ok := s.constString(a, seen)
+					if !ok {
+						return "", false
+					}
+					parts = append(parts, part)
+				}
+				return strings.Join(parts, " ") + "\n", true
+			}
+		case "fmt.Fprintf":
+			if len(e.Args) >= 2 {
+				formatStr, okFmt := s.constString(e.Args[1], seen)
+				if !okFmt {
+					return "", false
+				}
+				fmtArgs := make([]any, 0, len(e.Args)-2)
+				for _, a := range e.Args[2:] {
+					part, ok := s.constString(a, seen)
+					if !ok {
+						return "", false
+					}
+					fmtArgs = append(fmtArgs, part)
+				}
+				rendered := fmt.Sprintf(formatStr, fmtArgs...)
+				if !strings.Contains(rendered, "%!") {
+					return rendered, true
+				}
+			}
 		case "strings.Join":
 			if len(e.Args) == 2 {
 				sep, okSep := s.constString(e.Args[1], seen)
@@ -817,18 +860,37 @@ func (s *exprScope) constString(expr ast.Expr, seen map[scopeKey]bool) (string, 
 				if id, ok := sel.X.(*ast.Ident); ok {
 					owner := s.scopeFor(id).lookup(id.Name, id.Pos())
 					key := scopeKey{scope: owner, name: id.Name}
-					if !seen[key] && owner != nil && len(owner.builderWrites[id.Name]) > 0 {
-						seen[key] = true
-						defer delete(seen, key)
-						var sb strings.Builder
-						for _, w := range owner.builderWrites[id.Name] {
-							part, ok := s.constString(w, seen)
-							if !ok {
-								return "", false
+					if !seen[key] {
+						if owner != nil && len(owner.builderWrites[id.Name]) > 0 {
+							seen[key] = true
+							defer delete(seen, key)
+							var sb strings.Builder
+							for _, w := range owner.builderWrites[id.Name] {
+								part, ok := s.constString(w, seen)
+								if !ok {
+									return "", false
+								}
+								sb.WriteString(part)
 							}
-							sb.WriteString(part)
+							return sb.String(), true
 						}
-						return sb.String(), true
+						if owner == nil && s.pkg != nil && len(s.pkg.builderWrites[id.Name]) > 0 {
+							seen[key] = true
+							defer delete(seen, key)
+							var sb strings.Builder
+							for _, w := range s.pkg.builderWrites[id.Name] {
+								target := s
+								if w.scope != nil {
+									target = w.scope
+								}
+								part, ok := target.constString(w.expr, seen)
+								if !ok {
+									return "", false
+								}
+								sb.WriteString(part)
+							}
+							return sb.String(), true
+						}
 					}
 				}
 			}
@@ -1137,24 +1199,76 @@ func (s *exprScope) extractLiterals(
 						if owner != nil && len(owner.builderWrites[id.Name]) > 0 {
 							seen[key] = true
 							defer delete(seen, key)
-							for _, w := range owner.builderWrites[id.Name] {
-								s.extractLiterals(w, inFormatArg, inI18n, seen, emit)
+							writes := make([]scopedExpr, len(owner.builderWrites[id.Name]))
+							for i, w := range owner.builderWrites[id.Name] {
+								writes[i] = scopedExpr{expr: w, scope: s}
 							}
+							extractBuilderWrites(writes, e.Pos(), inFormatArg, inI18n, seen, emit)
 						} else if owner == nil && s.pkg != nil && len(s.pkg.builderWrites[id.Name]) > 0 {
 							seen[key] = true
 							defer delete(seen, key)
-							for _, w := range s.pkg.builderWrites[id.Name] {
+							writes := make([]scopedExpr, len(s.pkg.builderWrites[id.Name]))
+							for i, w := range s.pkg.builderWrites[id.Name] {
 								target := s
 								if w.scope != nil {
 									target = w.scope
 								}
-								target.extractLiterals(w.expr, inFormatArg, inI18n, seen, emit)
+								writes[i] = scopedExpr{expr: w.expr, scope: target}
 							}
+							extractBuilderWrites(writes, e.Pos(), inFormatArg, inI18n, seen, emit)
 						}
 					}
 				}
 			}
 		}
+	}
+}
+
+func extractBuilderWrites(
+	writes []scopedExpr,
+	callPos token.Pos,
+	inFormatArg bool,
+	inI18n bool,
+	seen map[scopeKey]bool,
+	emit func(msg string, pos token.Pos, formattedArg, fromI18n bool),
+) {
+	type emittedItem struct {
+		msg          string
+		pos          token.Pos
+		formattedArg bool
+		fromI18n     bool
+	}
+	var items []emittedItem
+	var combined strings.Builder
+	nonI18nFragments := 0
+	wordWriteCount := 0
+	for _, w := range writes {
+		writeHasWord := false
+		w.scope.extractLiterals(w.expr, inFormatArg, inI18n, seen, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
+			items = append(items, emittedItem{msg: msg, pos: pos, formattedArg: formattedArg, fromI18n: fromI18n})
+			if proseWord.MatchString(msg) {
+				writeHasWord = true
+			}
+			if !fromI18n {
+				combined.WriteString(msg)
+				nonI18nFragments++
+			}
+		})
+		if writeHasWord {
+			wordWriteCount++
+		}
+	}
+	// Multiple word-bearing writes into a strings.Builder (e.g. "Request " +
+	// "failed") compose prose rather than substituting a single mask token.
+	for _, it := range items {
+		fmtArg := it.formattedArg
+		if wordWriteCount > 1 {
+			fmtArg = false
+		}
+		emit(it.msg, it.pos, fmtArg, it.fromI18n)
+	}
+	if nonI18nFragments >= 2 {
+		emit(combined.String(), callPos, inFormatArg && wordWriteCount <= 1, false)
 	}
 }
 
@@ -1440,8 +1554,9 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 	}
 
 	// Mark KeyValueExprs of inner map[string]string tables inside
-	// map[string]map[string]string (e.g. cloud state lookup tables) so their
-	// "error": "problem" state keys are not misclassified as error prose,
+	// map[string]map[string]string (e.g. cloud state lookup tables) and Russian
+	// field-display label tables (map[string]string or slice of field-key pairs)
+	// so their "error"/"hint" field keys are not misclassified as error prose,
 	// while still walking every descendant expression for cloud status formats.
 	nestedStringMapKVs := map[*ast.KeyValueExpr]bool{}
 
@@ -1461,6 +1576,7 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 					}
 				}
 			}
+			markFieldLabelTableKVs(e, nestedStringMapKVs)
 			if isCLIErrorType(scope, dir, e.Type) && len(e.Elts) >= 2 {
 				if _, keyed := e.Elts[0].(*ast.KeyValueExpr); !keyed {
 					read("message", e.Elts[1])
@@ -1509,6 +1625,18 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 						}
 					} else if id, ok := e.Args[0].(*ast.Ident); ok && !singleLiteralCloudStatus(scope, id) {
 						report("cloud status", f0, id.Pos())
+					}
+				case callee == "fmt.Fprintf" && len(e.Args) >= 2:
+					f1, ok1 := scope.constString(e.Args[1], map[scopeKey]bool{})
+					f1Unescaped := strings.ReplaceAll(f1, "%%", "%")
+					if ok1 && !cloudStatusFormat(f1) && cloudStatusFormat(f1Unescaped) {
+						report("cloud status", f1Unescaped, e.Pos())
+					} else if !(ok1 && cloudStatusFormat(f1)) {
+						if v, ok := scope.constString(e, map[scopeKey]bool{}); ok && cloudStatusFormat(v) {
+							report("cloud status", v, e.Pos())
+						}
+					} else if id, ok := e.Args[1].(*ast.Ident); ok && !singleLiteralCloudStatus(scope, id) {
+						report("cloud status", f1, id.Pos())
 					}
 				case callee == "fmt.Errorf" && len(e.Args) >= 1:
 					if id, ok := e.Args[0].(*ast.Ident); ok {
@@ -1717,6 +1845,137 @@ func isNestedStringMap(e ast.Expr) bool {
 	}
 	inner, ok := outer.Value.(*ast.MapType)
 	return ok && isStringIdent(inner.Key) && isStringIdent(inner.Value)
+}
+
+var fieldIdentKey = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+
+func isStringMap(e ast.Expr) bool {
+	mt, ok := e.(*ast.MapType)
+	return ok && isStringIdent(mt.Key) && isStringIdent(mt.Value)
+}
+
+func isValidRussianFieldTitle(val string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" || !cyrillic.MatchString(trimmed) {
+		return false
+	}
+	if strings.ContainsAny(trimmed, ".!?") || len(strings.Fields(trimmed)) > 5 {
+		return false
+	}
+	return !hasMixedEnglishPhrase(trimmed) && !cloudStatusFormat(trimmed)
+}
+
+func isNonErrorFieldKey(key string) bool {
+	switch key {
+	case "error", "hint", "cleanup_hint", "reason", "code", "message":
+		return false
+	}
+	return fieldIdentKey.MatchString(key)
+}
+
+func isFieldLabelKVs(kvs []*ast.KeyValueExpr) bool {
+	if len(kvs) < 2 {
+		return false
+	}
+	hasNonErrorField := false
+	for _, kv := range kvs {
+		kLit, okK := kv.Key.(*ast.BasicLit)
+		vLit, okV := kv.Value.(*ast.BasicLit)
+		if !okK || !okV || kLit.Kind != token.STRING || vLit.Kind != token.STRING {
+			return false
+		}
+		key, errK := strconv.Unquote(kLit.Value)
+		val, errV := strconv.Unquote(vLit.Value)
+		if errK != nil || errV != nil || !fieldIdentKey.MatchString(key) || !isValidRussianFieldTitle(val) {
+			return false
+		}
+		if isNonErrorFieldKey(key) {
+			hasNonErrorField = true
+		}
+	}
+	return hasNonErrorField
+}
+
+// markFieldLabelTableKVs marks KeyValueExprs belonging to a Russian field
+// display mapping table — either a map[string]string{"id": "ID", "error":
+// "Ошибка", ...} or a slice of field-key/label pairs — without exempting
+// single-entry error maps or answer payloads carrying English/error prose.
+func markFieldLabelTableKVs(lit *ast.CompositeLit, out map[*ast.KeyValueExpr]bool) {
+	if isStringMap(lit.Type) {
+		kvs := make([]*ast.KeyValueExpr, 0, len(lit.Elts))
+		for _, elt := range lit.Elts {
+			kv, ok := elt.(*ast.KeyValueExpr)
+			if !ok {
+				return
+			}
+			kvs = append(kvs, kv)
+		}
+		if isFieldLabelKVs(kvs) {
+			for _, kv := range kvs {
+				out[kv] = true
+			}
+		}
+		return
+	}
+	arr, ok := lit.Type.(*ast.ArrayType)
+	if !ok || arr.Len != nil || len(lit.Elts) < 2 {
+		return
+	}
+	if isStringMap(arr.Elt) {
+		var kvs []*ast.KeyValueExpr
+		for _, elt := range lit.Elts {
+			inner, ok := elt.(*ast.CompositeLit)
+			if !ok || len(inner.Elts) == 0 {
+				return
+			}
+			for _, ielt := range inner.Elts {
+				kv, ok := ielt.(*ast.KeyValueExpr)
+				if !ok {
+					return
+				}
+				kvs = append(kvs, kv)
+			}
+		}
+		if isFieldLabelKVs(kvs) {
+			for _, kv := range kvs {
+				out[kv] = true
+			}
+		}
+		return
+	}
+	// Slice of 2-field pair structs, e.g. []struct{ Key, Label string }{{Key: "id", Label: "ID"}, ...}.
+	var pairKVs []*ast.KeyValueExpr
+	hasNonErrorField := false
+	for _, elt := range lit.Elts {
+		inner, ok := elt.(*ast.CompositeLit)
+		if !ok || len(inner.Elts) != 2 {
+			return
+		}
+		kv0, ok0 := inner.Elts[0].(*ast.KeyValueExpr)
+		kv1, ok1 := inner.Elts[1].(*ast.KeyValueExpr)
+		if !ok0 || !ok1 {
+			return
+		}
+		kLit, okK := kv0.Value.(*ast.BasicLit)
+		vLit, okV := kv1.Value.(*ast.BasicLit)
+		if !okK || !okV || kLit.Kind != token.STRING || vLit.Kind != token.STRING {
+			return
+		}
+		key, errK := strconv.Unquote(kLit.Value)
+		val, errV := strconv.Unquote(vLit.Value)
+		if errK != nil || errV != nil || !fieldIdentKey.MatchString(key) || !isValidRussianFieldTitle(val) {
+			return
+		}
+		if isNonErrorFieldKey(key) {
+			hasNonErrorField = true
+		}
+		pairKVs = append(pairKVs, kv0, kv1)
+	}
+	if hasNonErrorField {
+		for _, kv := range pairKVs {
+			out[kv] = true
+		}
+	}
 }
 
 // TestErrorTextRule_D6 verifies the static D6 checker directly on synthetic
@@ -2020,6 +2279,18 @@ import (
 		{"cloud-status-via-join-local-slice", "internal/vpc", `func f() error { parts := []string{"VPC API", "%d"}; return fmt.Errorf(strings.Join(parts, " "), 500) }`, true},
 		{"cloud-status-via-join-appended-slice", "internal/vpc", `func f() error { parts := []string{"VPC API"}; parts = append(parts, "%d"); return fmt.Errorf(strings.Join(parts, " "), 500) }`, true},
 		{"cloud-status-via-builder", "internal/vpc", `func f() error { var b strings.Builder; b.WriteString("VPC API "); b.WriteString("%d"); return fmt.Errorf(b.String(), 500) }`, true},
+		{"cloud-status-via-fprintf-escaped-percent-builder", "internal/vpc", `func f() error { var b strings.Builder; fmt.Fprintf(&b, "Billing API %%d"); return fmt.Errorf(b.String(), 500) }`, true},
+		{"builder-split-phrase-in-i18n-format-arg", "internal/tools", `func f() error { var b strings.Builder; b.WriteString("Request "); b.WriteString("failed"); return fmt.Errorf(i18n.T("err: %s", "ошибка: %s"), b.String()) }`, true},
+		{"builder-split-phrase-with-runtime-in-i18n-format-arg", "internal/tools", `func f(s string) error { var b strings.Builder; b.WriteString(s); b.WriteString("Request "); b.WriteString("failed"); return fmt.Errorf(i18n.T("err: %s", "ошибка: %s"), b.String()) }`, true},
+		{"builder-single-mask-token-in-i18n-format-arg", "internal/provision", `const hiddenValue = "hidden"
+		func hide(s string) string { var b strings.Builder; b.WriteString(s); b.WriteString("\"" + hiddenValue + "\""); return b.String() }
+		func f(raw string) error { return fmt.Errorf("%s", i18n.Tf("body: %s", "ответ: %s", hide(raw))) }`, false},
+		{"field-label-map-ru-allowed", "internal/cli", `var opFieldsRU = map[string]string{"id": "ID операции", "error": "Ошибка", "hint": "Подсказка"}`, false},
+		{"field-label-pair-slice-ru-allowed", "internal/cli", `type col struct{ Key, Hint string }
+		var colsRU = []col{{Key: "id", Hint: "ID операции"}, {Key: "error", Hint: "Ошибка"}}`, false},
+		{"single-entry-error-map-bare-ru-rejected", "internal/cli", `func f() map[string]string { return map[string]string{"error": "Ошибка"} }`, true},
+		{"error-payload-map-with-reason-rejected", "internal/cli", `func f() map[string]string { return map[string]string{"reason": "USAGE", "error": "Ошибка"} }`, true},
+		{"field-label-map-english-error-rejected", "internal/cli", `var badFieldsRU = map[string]string{"id": "ID операции", "error": "Request failed"}`, true},
 	}
 
 	for _, tc := range cases {
@@ -2027,6 +2298,18 @@ import (
 			hits := run(t, tc.dir, header+tc.body)
 			if gotHit := len(hits) > 0; gotHit != tc.wantHit {
 				t.Errorf("D6 check on %s: got hits=%v (hit=%v), want hit=%v", tc.name, hits, gotHit, tc.wantHit)
+			}
+			if tc.wantHit && strings.HasPrefix(tc.name, "cloud-status-") {
+				hasCloudStatus := false
+				for _, h := range hits {
+					if strings.Contains(h, "\tcloud status\t") {
+						hasCloudStatus = true
+						break
+					}
+				}
+				if !hasCloudStatus {
+					t.Errorf("D6 check on %s: expected cloud status diagnostic, got hits=%v", tc.name, hits)
+				}
 			}
 		})
 	}

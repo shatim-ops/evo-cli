@@ -50,10 +50,16 @@ var (
 	cliServiceLabel     = regexp.MustCompile(`^(?:Organization|[a-z][a-z0-9._-]*) API$`)
 	cliTransportStatus  = regexp.MustCompile(`^API (?:returned status \d{3}(?: after \d+ retries)?|вернул статус \d{3}(?: после \d+ повторов)?)$`)
 	cliProductName      = regexp.MustCompile(`\b(?:Managed Kubernetes|Container Apps?|Kafka|Redis|Certificate Manager|Let's Encrypt|Object Storage|Evolution DNS)\b`)
-	cliArgToken         = regexp.MustCompile(`^(?:--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=\S+)?|<[a-z][a-z0-9_.-]*>|[A-Za-z0-9][A-Za-z0-9._:,/=-]*)$`)
+	cliArgToken         = regexp.MustCompile(`^(?:--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=\S+)?|<[A-Za-z0-9_|.-]+>|[A-Za-z0-9][A-Za-z0-9._:,/=-]*)$`)
 	cliQuoteStart       = regexp.MustCompile(`«|"(?:[^"\\]|\\.)*"`)
 	cliRequestIDSuffix  = regexp.MustCompile(`\s+\((?:X-Request-Id|request_id|trace_id)[: ]\s*[A-Za-z0-9._:-]+\)$`)
 )
+
+var cliRoot = sync.OnceValue(func() *cobra.Command {
+	root := newRootCmd()
+	root.InitDefaultHelpCmd()
+	return root
+})
 
 var cliKnownCommands = sync.OnceValue(func() []string {
 	seen := map[string]bool{}
@@ -68,8 +74,6 @@ var cliKnownCommands = sync.OnceValue(func() []string {
 	for _, cmd := range []string{"helm install", "kubectl get pods -A", "get pods -A", "docker compose up", "compose up", "docker login", "evo s3 keys create"} {
 		add(cmd)
 	}
-	root := newRootCmd()
-	root.InitDefaultHelpCmd()
 	var walk func(prefix string, c *cobra.Command)
 	walk = func(prefix string, c *cobra.Command) {
 		for _, sub := range c.Commands() {
@@ -81,17 +85,13 @@ var cliKnownCommands = sync.OnceValue(func() []string {
 			}
 		}
 	}
-	walk("evo", root)
+	walk("evo", cliRoot())
 	sort.Slice(commands, func(i, j int) bool { return len(commands[i]) > len(commands[j]) })
 	escaped := make([]string, len(commands))
 	for i, cmd := range commands {
 		escaped[i] = regexp.QuoteMeta(cmd)
 	}
 	return escaped
-})
-
-var cliCommandPrefix = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile(`^(?:` + strings.Join(cliKnownCommands(), "|") + `)\b`)
 })
 
 var cliCommandOrURL = sync.OnceValue(func() *regexp.Regexp {
@@ -113,13 +113,82 @@ func cliPlainWord(w string) bool {
 	return true
 }
 
-func isCLICommandProseStopword(w string) bool {
-	switch w {
-	case "and", "or", "to", "for", "with", "from", "the", "in", "on", "at", "by",
-		"failed", "error", "retry", "again", "later", "first", "now", "please", "check":
-		return true
+func isValidCLIEvoCommand(s string) bool {
+	if strings.ContainsAny(s, ";|&\r\n") {
+		return false
 	}
-	return false
+	toks := shellTokens(s)
+	if len(toks) < 2 || toks[0] != "evo" {
+		return false
+	}
+	root := cliRoot()
+	cmd := root
+	var pos []string
+	restMode := false
+	sawHelp := false
+	seenFlag := false
+	argv := toks[1:]
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if a == "--" {
+			for _, p := range argv[i+1:] {
+				if !cliArgToken.MatchString(p) {
+					return false
+				}
+				pos = append(pos, p)
+			}
+			break
+		}
+		if !restMode && isFlagToken(a) {
+			seenFlag = true
+			name, hasVal, _ := splitFlag(a)
+			if name == "help" || name == "h" {
+				sawHelp = true
+				continue
+			}
+			fl := lookupFlag(cmd, name)
+			if fl == nil {
+				return false
+			}
+			if hasVal {
+				_, val, _ := strings.Cut(a, "=")
+				if val == "" || !cliArgToken.MatchString(val) {
+					return false
+				}
+				continue
+			}
+			if flagNeedsValue(fl) {
+				if i+1 >= len(argv) || !cliArgToken.MatchString(argv[i+1]) {
+					return false
+				}
+				i++
+			}
+			continue
+		}
+		if !restMode && len(pos) == 0 && !seenFlag {
+			if sub := findSub(cmd, a); sub != nil {
+				cmd = sub
+				continue
+			}
+		}
+		if !cliArgToken.MatchString(a) {
+			return false
+		}
+		pos = append(pos, a)
+		if strings.Contains(cmd.Use, "...") {
+			restMode = true
+		}
+	}
+	if cmd == root {
+		return false
+	}
+	if sawHelp {
+		return len(pos) == 0 || checkArity(cmd, pos, false) == nil
+	}
+	if !cmd.Runnable() {
+		return false
+	}
+	return checkArity(cmd, pos, true) == nil
 }
 
 func isCLIVerbatimCommandOrURL(s string) bool {
@@ -137,45 +206,14 @@ func isCLIVerbatimCommandOrURL(s string) bool {
 	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
 		return !strings.ContainsAny(trimmed, " \t\r\n")
 	}
-	loc := cliCommandPrefix().FindStringIndex(trimmed)
-	if loc == nil || loc[0] != 0 {
-		return false
-	}
-	rest := strings.TrimSpace(trimmed[loc[1]:])
-	if rest == "" {
+	switch trimmed {
+	case "helm install", "kubectl get pods -A", "get pods -A", "docker compose up", "compose up", "docker login":
 		return true
 	}
-	if !strings.HasPrefix(trimmed, "evo ") {
-		return false
+	if strings.HasPrefix(trimmed, "evo ") {
+		return isValidCLIEvoCommand(trimmed)
 	}
-	consecutivePlain := 0
-	totalPlain := 0
-	prevWasFlag := false
-	for _, tok := range strings.Fields(rest) {
-		tok = strings.Trim(tok, "'\"`")
-		if !cliArgToken.MatchString(tok) {
-			return false
-		}
-		if strings.HasPrefix(tok, "-") {
-			consecutivePlain = 0
-			prevWasFlag = !strings.Contains(tok, "=")
-			continue
-		}
-		if cliPlainWord(tok) {
-			if isCLICommandProseStopword(strings.ToLower(tok)) || (unicode.IsUpper(rune(tok[0])) && !prevWasFlag) {
-				return false
-			}
-			consecutivePlain++
-			totalPlain++
-			if consecutivePlain > 1 || totalPlain > 2 {
-				return false
-			}
-		} else {
-			consecutivePlain = 0
-		}
-		prevWasFlag = false
-	}
-	return true
+	return false
 }
 
 func isCLIAllowedProductSegment(seg string) bool {
@@ -383,14 +421,14 @@ func cliBlankEchoes(s string, echoed []string) string {
 
 func cliLanguageIssue(lang, reason, field, text string, echoed []string) string {
 	orig := text
+	if strings.TrimSpace(orig) == "" {
+		if lang == i18n.RU {
+			return "missing Russian context"
+		}
+		return "empty " + field
+	}
 	visible := cliBlankEchoes(text, echoed)
 	if field == "error" {
-		if strings.TrimSpace(orig) == "" {
-			if lang == i18n.RU {
-				return "missing Russian context"
-			}
-			return "empty error message"
-		}
 		prefix, hasCloud := splitCLIErrorPrefix(orig, visible)
 		strict := reason == clerrors.CodeAPIError || hasCloud
 		if lang == i18n.EN {
@@ -454,6 +492,7 @@ func TestQA11_ToolErrorsInCLILanguage(t *testing.T) {
 				// (personError); --json is English in both (D6).
 				code, _, stderr := runCLI(t, "", append([]string{"--json"}, c.args...)...)
 				e := lastJSONError(t, stderr)
+				jsonHint := e.Hint
 				if lang == i18n.RU {
 					code, e = personError(t, c.args...)
 				}
@@ -467,7 +506,7 @@ func TestQA11_ToolErrorsInCLILanguage(t *testing.T) {
 				if issue := cliLanguageIssue(lang, e.Reason, "error", e.Message, nil); issue != "" {
 					t.Errorf("%v (%s) message %q: %s", c.args, lang, e.Message, issue)
 				}
-				if e.Hint != "" {
+				if e.Hint != "" || jsonHint != "" {
 					if issue := cliLanguageIssue(lang, e.Reason, "hint", e.Hint, nil); issue != "" {
 						t.Errorf("%v (%s) hint %q: %s", c.args, lang, e.Hint, issue)
 					}
@@ -574,9 +613,14 @@ func TestQA11_CLISegmentLanguageCheck(t *testing.T) {
 		{"clean-ru-compose-error", clerrors.CodeComposeInvalid, "error", "в compose-файле ошибка YAML", nil, ""},
 		{"command-only-hint", clerrors.CodeAuthFailed, "hint", "evo login", nil, ""},
 		{"command-with-arg-hint", clerrors.CodeNotFound, "hint", "evo vm get my-vm", nil, ""},
-		{"command-with-flag-and-arg-hint", clerrors.CodeNotFound, "hint", "evo vm get web --format json", nil, ""},
+		{"command-with-check-vm-name-hint", clerrors.CodeNotFound, "hint", "evo vm get check", nil, ""},
+		{"command-with-flag-and-arg-hint", clerrors.CodeNotFound, "hint", "evo vm get web --json", nil, ""},
+		{"command-with-unknown-flag-rejected", clerrors.CodeNotFound, "hint", "evo vm get web --format json", nil, "missing Russian context"},
 		{"command-from-root-ar-hint", clerrors.CodeNotFound, "hint", "evo ar get my-registry", nil, ""},
+		{"empty-hint-rejected", clerrors.CodeUsage, "hint", "", nil, "missing Russian context"},
+		{"whitespace-hint-rejected", clerrors.CodeUsage, "hint", "   ", nil, "missing Russian context"},
 		{"call-tools-prose-hint-with-cli-argv", clerrors.CodeUsage, "hint", "call tools", []string{"tools", "call", "image_get"}, "call tools"},
+		{"command-no-args-with-extra-word-expired", clerrors.CodeAuthFailed, "hint", "evo login expired", nil, "missing Russian context"},
 		{"command-followed-by-prose-hint", clerrors.CodeAuthFailed, "hint", "evo login failed", nil, "missing Russian context"},
 		{"command-followed-by-two-word-prose-hint", clerrors.CodeAuthFailed, "hint", "evo login and retry", nil, "and retry"},
 		{"english-hint", clerrors.CodeComposeInvalid, "hint", "Request failed", nil, "Request failed"},
@@ -589,5 +633,8 @@ func TestQA11_CLISegmentLanguageCheck(t *testing.T) {
 	}
 	if got := cliLanguageIssue(i18n.EN, clerrors.CodeComposeInvalid, "error", "", nil); got == "" {
 		t.Error("EN empty error message must fail")
+	}
+	if got := cliLanguageIssue(i18n.EN, clerrors.CodeUsage, "hint", "   ", nil); got == "" {
+		t.Error("EN whitespace-only hint must fail")
 	}
 }
