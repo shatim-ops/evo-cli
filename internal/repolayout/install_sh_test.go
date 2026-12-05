@@ -1643,19 +1643,39 @@ func TestInstallSh_NamedPipeDoesNotBlock(t *testing.T) {
 	t.Run("bounded-runner-kills-blocked-fifo-process-group", func(t *testing.T) {
 		fifoBlock := filepath.Join(tmp, "blocked-group.fifo")
 		makeFIFO(t, fifoBlock)
+		childPidFile := filepath.Join(tmp, "blocked-child.pid")
 
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		// Use >=500ms so even a heavily loaded CI runner spawns the inner sh and
+		// writes childPidFile well before cancellation fires.
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		defer cancel()
-		// Nested child sh opens the FIFO for writing while holding stdout/stderr open;
-		// without Setpgid + group SIGKILL + WaitDelay, CombinedOutput blocks forever.
-		cmd := exec.CommandContext(ctx, "sh", "-c", `sh -c 'exec >"$1"' _ "$1"`, "outer", fifoBlock)
+		// Trailing "; :" prevents outer sh from exec-optimizing the inner sh in-place,
+		// ensuring a distinct grandchild PID inside the process group.
+		cmd := exec.CommandContext(ctx, "sh", "-c", `sh -c 'printf "%s\n" "$$" >"$2"; exec >"$1"' _ "$1" "$2"; :`, "outer", fifoBlock, childPidFile)
 		configureBoundedCommand(cmd)
 		_, _ = cmd.CombinedOutput()
 		if ctx.Err() != context.DeadlineExceeded {
 			t.Fatalf("expected DeadlineExceeded on blocked FIFO writer, got %v", ctx.Err())
 		}
-		if cmd.Process != nil && processGroupAlive(cmd.Process.Pid) {
-			t.Fatalf("process group %d still has live children after cancellation", cmd.Process.Pid)
+		pidBytes, err := os.ReadFile(childPidFile)
+		if err != nil {
+			t.Fatalf("inner child did not record its PID before cancellation: %v", err)
+		}
+		childPid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+		if err != nil || childPid <= 0 {
+			t.Fatalf("invalid child PID %q: %v", pidBytes, err)
+		}
+		t.Cleanup(func() { forceKillPID(childPid) })
+
+		pgid := 0
+		if cmd.Process != nil {
+			pgid = cmd.Process.Pid
+		}
+		// On Linux, the killed grandchild may briefly remain a zombie until reaped
+		// by PID 1 / subreaper, during which kill(-pgid, 0) and kill(childPid, 0)
+		// still return 0. Poll up to 2s for reaping while still failing if alive.
+		if !waitForProcessGroupDead(pgid, childPid, 2*time.Second) {
+			t.Fatalf("process group %d (child %d) still alive after cancellation", pgid, childPid)
 		}
 	})
 

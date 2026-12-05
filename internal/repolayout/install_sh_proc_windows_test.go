@@ -15,6 +15,8 @@ func configureBoundedCommand(cmd *exec.Cmd) {
 	cmd.WaitDelay = time.Second
 }
 
-func processGroupAlive(_ int) bool {
-	return false
+func waitForProcessGroupDead(_, _ int, _ time.Duration) bool {
+	return true
 }
+
+func forceKillPID(_ int) {}

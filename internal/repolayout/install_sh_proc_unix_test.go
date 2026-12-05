@@ -7,6 +7,7 @@
 package repolayout
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -29,11 +30,40 @@ func configureBoundedCommand(cmd *exec.Cmd) {
 	cmd.WaitDelay = time.Second
 }
 
-func processGroupAlive(pid int) bool {
-	if pid <= 0 {
-		return false
+func processOrGroupAlive(pgid, childPid int) bool {
+	if pgid > 0 && syscall.Kill(-pgid, 0) == nil {
+		return true
 	}
-	return syscall.Kill(-pid, 0) == nil
+	if childPid > 0 && syscall.Kill(childPid, 0) == nil {
+		return true
+	}
+	return false
+}
+
+func waitForProcessGroupDead(pgid, childPid int, timeout time.Duration) bool {
+	if !processOrGroupAlive(pgid, childPid) {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if !processOrGroupAlive(pgid, childPid) {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return !processOrGroupAlive(pgid, childPid)
+		case <-ticker.C:
+		}
+	}
+}
+
+func forceKillPID(pid int) {
+	if pid > 0 {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
 }
 
 // A legacy v1.6.0 _evo in ~/.docker/completions/_evo into which a user inserted
