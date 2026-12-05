@@ -283,14 +283,53 @@ same_file_bytes() {
 	fi
 }
 
+# norm_state_path path: нормализовать абсолютный путь каталога состояния без
+# разыменования ссылок (убрать повторяющиеся «/» и сегменты «.» в середине и в
+# хвосте) и отклонить символические ссылки (включая «state-link//» и
+# «state-link/.») и сегменты «..».
+norm_state_path() {
+	nsp_in=${1:-}
+	case "$nsp_in" in
+	/*) ;;
+	*) return 1 ;;
+	esac
+	nsp_out=""
+	nsp_rest=${nsp_in#/}
+	nsp_depth=0
+	while [ -n "$nsp_rest" ]; do
+		case "$nsp_rest" in
+		*/*)
+			nsp_seg=${nsp_rest%%/*}
+			nsp_rest=${nsp_rest#*/}
+			;;
+		*)
+			nsp_seg=$nsp_rest
+			nsp_rest=""
+			;;
+		esac
+		case "$nsp_seg" in
+		"" | ".") continue ;;
+		"..") return 1 ;;
+		esac
+		nsp_depth=$((nsp_depth + 1))
+		nsp_out="$nsp_out/$nsp_seg"
+		if [ "$nsp_depth" -ge 2 ] && [ -L "$nsp_out" ]; then
+			return 1
+		fi
+	done
+	[ -n "$nsp_out" ] || return 1
+	[ ! -L "$nsp_out" ] || return 1
+	printf '%s\n' "$nsp_out"
+}
+
 # manifest_matches file: обычный файл совпадает с контрольной суммой, записанной
 # install.sh при установке этого файла (символические ссылки в пути состояния
 # не читаются).
 manifest_matches() {
 	[ ! -L "$1" ] && [ -f "$1" ] && [ ! -d "$1" ] || return 1
-	mm_parent=${XDG_STATE_HOME:-$HOME/.local/state}
-	mm_parent=${mm_parent%/}
-	[ -n "$mm_parent" ] && [ ! -L "$mm_parent" ] && [ -d "$mm_parent" ] || return 1
+	mm_raw=${XDG_STATE_HOME:-$HOME/.local/state}
+	mm_parent=$(norm_state_path "$mm_raw") || return 1
+	[ ! -L "$mm_parent" ] && [ -d "$mm_parent" ] || return 1
 	mm_dir="$mm_parent/$BINARY"
 	[ ! -L "$mm_dir" ] && [ -d "$mm_dir" ] || return 1
 	mm_mf="$mm_dir/completions.sha256"
@@ -308,9 +347,9 @@ manifest_matches() {
 manifest_record() {
 	mr_sum=$1
 	mr_path=$2
-	mr_parent=${XDG_STATE_HOME:-$HOME/.local/state}
-	mr_parent=${mr_parent%/}
-	[ -n "$mr_parent" ] && [ ! -L "$mr_parent" ] || return 0
+	mr_raw=${XDG_STATE_HOME:-$HOME/.local/state}
+	mr_parent=$(norm_state_path "$mr_raw") || return 0
+	[ ! -L "$mr_parent" ] || return 0
 	if [ -e "$mr_parent" ] && [ ! -d "$mr_parent" ]; then
 		return 0
 	fi
@@ -324,6 +363,7 @@ manifest_record() {
 	if ! mkdir -p "$mr_dir" 2>/dev/null; then
 		return 0
 	fi
+	mr_parent=$(norm_state_path "$mr_raw") || return 0
 	[ ! -L "$mr_parent" ] && [ -d "$mr_parent" ] && [ ! -L "$mr_dir" ] && [ -d "$mr_dir" ] || return 0
 	mr_tmp=$(mktemp "${mr_dir%/}/.comp.sha256.XXXXXX" 2>/dev/null) || return 0
 	if [ -f "$mr_mf" ] && [ ! -L "$mr_mf" ]; then
@@ -345,9 +385,8 @@ manifest_record() {
 # --uninstall (не переходя по символическим ссылкам и не удаляя корневой
 # каталог XDG_STATE_HOME пользователя).
 manifest_remove_all() {
-	mra_parent=${XDG_STATE_HOME:-$HOME/.local/state}
-	mra_parent=${mra_parent%/}
-	[ -n "$mra_parent" ] || return 0
+	mra_raw=${XDG_STATE_HOME:-$HOME/.local/state}
+	mra_parent=$(norm_state_path "$mra_raw") || return 0
 	mra_dir="$mra_parent/$BINARY"
 	mra_mf="$mra_dir/completions.sha256"
 	[ ! -L "$mra_parent" ] && [ ! -L "$mra_dir" ] && [ ! -L "$mra_mf" ] || return 0
@@ -703,25 +742,20 @@ EOF
 	esac
 }
 
-# is_legacy_cobra_zsh file: неизменённый сгенерированный скрипт evo completion
-# zsh прежних выпусков (используется исключительно для уборки устаревшего пути
-# ~/.docker/completions/_evo, когда бинарь evo отсутствует или сменил версию).
+# is_legacy_cobra_zsh file: точное совпадение контрольной суммы sha256 с
+# неизменённым выводом evo completion zsh выпусков v1.5–v1.6 (7640 байт) или
+# v1.7–v1.9 (7840 байт), выпущенных до появления манифеста completions.sha256.
+# Любая пользовательская правка меняет sha256 и оставляет файл нетронутым.
 is_legacy_cobra_zsh() {
 	[ ! -L "$1" ] && [ -f "$1" ] && [ ! -d "$1" ] || return 1
-	awk '
-		{
-			line = $0
-			sub(/[ \t\r]+$/, "", line)
-			if (line != "") last = line
-		}
-		NR == 1 && line == "#compdef evo" { c1 = 1 }
-		NR == 2 && line == "compdef _evo evo" { c2 = 1 }
-		NR <= 10 && line ~ /^# zsh completion for evo[ \t]+-\*- shell-script -\*-$/ { hdr = 1 }
-		NR <= 25 && line == "__evo_debug()" { dbg = 1 }
-		END {
-			exit((c1 && c2 && hdr && dbg && (last == "fi" || last == "}")) ? 0 : 1)
-		}
-	' "$1" 2>/dev/null
+	ilcz_sum=$(sha256_of "$1") || return 1
+	case "$ilcz_sum" in
+	1a663a17448fababc20ed29270b212df3f59239533230e0d5e2dfbbd2a672df6 | \
+		c25a7722c65cd29e35f9b4f6df587029eb4d3a63c8b8c9c509265f7474867321)
+		return 0
+		;;
+	esac
+	return 1
 }
 
 # is_evo_owned_completion sh file ref_dir: обычный (не ссылочный) файл

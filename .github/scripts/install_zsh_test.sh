@@ -143,6 +143,7 @@ exec /bin/cat "$@"
 FAKE
 chmod +x "$work/failbin/cat"
 if pre_path="$work/failbin:" sh_install "$h" -- --uninstall; then failed+=("T5: сбой записи — --uninstall отказывает"); fi
+pre_path=
 check "T5: сбой записи — путь копии в выводе" grep -q "$h/.zshrc.evo-backup" "$work/install.log"
 check "T5: сбой записи — копия хранит файл с блоком" grep -q '^mine$' "$h/.zshrc.evo-backup"
 
@@ -280,6 +281,46 @@ check "резервная ссылка site-functions -> плагин не из�
 check "при резервной ссылке site-functions -> плагин ~/.zshrc не тронут" cmp -s "$h/.zshrc" "$work/site-sym.before"
 sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp" -- --uninstall
 check "резервная ссылка site-functions -> плагин сохраняет _evo после --uninstall" cmp -s "$h/.zsh/plugins/zsh-completions/src/_evo" "$work/plugin-evo.before"
+
+# Устаревшее дополнение v1.6.0 (7640 байт, до блока zstyle в 1.7) в
+# ~/.docker/completions/_evo: неизменённый файл убирается при --uninstall, а
+# доработанный пользователем (строка вставлена внутрь или в конец) сохраняется
+# байт в байт. Симлинк XDG_STATE_HOME с хвостами «//» и «/.» не позволяет
+# удалить чужой completions.sha256.
+"$work/pkg/evo" completion zsh | awk '
+	/^# evo: choose a candidate with the arrows/ { skip = 4; next }
+	skip > 0 { skip--; next }
+	{ print }
+' >"$work/v160_evo"
+check "фикстура v1.6.0 _evo имеет размер 7640 байт" test "$(wc -c <"$work/v160_evo" | tr -d ' ')" = 7640
+
+h="$work/home-v160-clean"
+mkdir -p "$h/.docker/completions"
+cp "$work/v160_evo" "$h/.docker/completions/_evo"
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp" -- --uninstall
+check "неизменённый v1.6.0 _evo в .docker/completions удалён при --uninstall" test ! -e "$h/.docker/completions/_evo"
+
+h="$work/home-v160-custom"
+mkdir -p "$h/.docker/completions"
+awk '
+	/^# don'\''t run the completion function/ { print "# user custom docker-evo line" }
+	{ print }
+' "$work/v160_evo" >"$h/.docker/completions/_evo"
+cp "$h/.docker/completions/_evo" "$work/v160-custom.before"
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp"
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp" -- --uninstall
+check "доработанный пользователем v1.6.0 _evo сохранён байт в байт после --uninstall" cmp -s "$h/.docker/completions/_evo" "$work/v160-custom.before"
+
+mkdir -p "$work/real-xdg-state/evo"
+printf '0123456789abcdef /foreign/file\n' >"$work/real-xdg-state/evo/completions.sha256"
+cp "$work/real-xdg-state/evo/completions.sha256" "$work/foreign-sha.before"
+ln -s "$work/real-xdg-state" "$work/state-link"
+for sfx in "//" "/."; do
+	h="$work/home-state-sfx"
+	rm -rf "$h" && mkdir -p "$h"
+	sh_install "$h" XDG_STATE_HOME="${work}/state-link${sfx}" XDG_DATA_DIRS="$work/no-bcomp" -- --uninstall
+	check "XDG_STATE_HOME со слешами «${sfx}» на симлинке сохраняет чужой completions.sha256" cmp -s "$work/real-xdg-state/evo/completions.sha256" "$work/foreign-sha.before"
+done
 
 # XDG_DATA_HOME с буквальным символом $ в имени каталога: напечатанная строка
 # не раскрывает $DOLLAR повторно, и новый zsh находит фактический файл _evo.
