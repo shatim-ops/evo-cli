@@ -150,6 +150,7 @@ func CheckConnectionFlags(fields []string) error {
 
 var exactOutputFormats = map[string]bool{
 	"json": true, "yaml": true, "wide": true, "name": true, "kyaml": true,
+	"plaintext": true, "plaintext-openapiv2": true,
 	"template": true, "go-template": true, "templatefile": true, "go-template-file": true,
 	"jsonpath": true, "jsonpath-as-json": true, "jsonpath-file": true,
 	"custom-columns": true, "custom-columns-file": true,

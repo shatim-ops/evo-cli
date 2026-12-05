@@ -162,29 +162,24 @@ func (s *Registry) planK8sKubectl(_ context.Context, args map[string]any) (*Plan
 	}
 	fields := strings.Fields(raw)
 	verb, verbWord := kubetools.FirstCommandWord(fields)
-	// Before the read-only check: "get pods --server=…" is a read verb
-	// that would send the cluster's token to another server unasked.
+	// Before the read-only check and before asking for consent: "get pods
+	// --server=…" would send the cluster's token elsewhere unasked, and an
+	// unknown command word is bound to fail without repeating it (#2353, #2410).
 	if err := kubetools.CheckConnectionFlags(fields); err != nil {
 		return answered(usageResult(err), true), nil
 	}
-	// The verb is named only when it is kubectl's own: the first word may
-	// be anything the caller typed, a secret included (#2353).
-	msg := i18n.T("This kubectl command changes the cluster. (Read-only verbs run without confirmation.)",
-		"Эта команда kubectl меняет кластер. (Команды чтения выполняются без подтверждения.)")
-	if kubetools.Verbs[verb] {
-		msg = i18n.Tf("kubectl %q changes the cluster. (Read-only verbs run without confirmation.)",
-			"kubectl %q меняет кластер. (Команды чтения выполняются без подтверждения.)", verb)
+	if verbWord == 0 || !kubetools.Verbs[verb] {
+		w := verbWord
+		if w == 0 {
+			w = 1
+		}
+		return answered(usageResult(kubetools.UnknownVerbError(w)), true), nil
 	}
+	msg := i18n.Tf("kubectl %q changes the cluster. (Read-only verbs run without confirmation.)",
+		"kubectl %q меняет кластер. (Команды чтения выполняются без подтверждения.)", verb)
 	preview := map[string]any{"message": msg}
 	masked := secretsent.KubectlValues(fields)
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
-		if verbWord == 0 || !kubetools.Verbs[verb] {
-			w := verbWord
-			if w == 0 {
-				w = 1
-			}
-			return usageResult(kubetools.UnknownVerbError(w)), true
-		}
 		kc, err := s.kubeconfigForCluster(ctx, clusterID)
 		if err != nil {
 			return errResult(err), true
@@ -224,12 +219,10 @@ func kubectlAtLimit(out, verb string, args map[string]any) map[string]any {
 		// conclusion 126). Sensitive flags/literals are omitted from next_args.
 		nextSameCall(answer, "k8s_kubectl", args)
 		if next, ok := answer["next_args"].(map[string]any); ok {
-			if cleaned, stripped := cleanKubectlNextArgs(next); stripped {
+			if cleanKubectlNextArgs(next) {
 				answer["next"] = answer["next"].(string) + i18n.T(
 					" Sensitive flags and values are omitted from next_args; re-supply them from the original call if needed.",
 					" Чувствительные флаги и значения исключены из next_args; при необходимости передайте их повторно из исходного вызова.")
-			} else {
-				_ = cleaned
 			}
 		}
 		return answer
@@ -523,12 +516,14 @@ func helmAtLimit(out, stage string, args map[string]any) map[string]any {
 	case strings.HasPrefix(stage, "repo "):
 		// Before helm touched the cluster: the same call again, with the
 		// consent it was given — a declared continuation (owner's
-		// decision 12.11; «Риск», conclusion 126). Sensitive inputs are
-		// omitted from next_args so the answer never echoes credentials.
+		// decision 12.11; «Риск», conclusion 126). If any sensitive input is
+		// omitted from next_args, consent is dropped too so it never carries
+		// over to a modified mutation.
 		cl := maps.Clone(args)
 		if cleanHelmNextArgs(cl) {
-			answer["next"] = i18n.Tf("helm %s was stopped at the time limit of an MCP call, before the release was touched. Call k8s_helm again with next_args and re-supply any omitted sensitive inputs (values, secret set entries, URL credentials) from the original call.",
-				"helm %s остановлен по пределу времени вызова MCP, до изменения выпуска. Вызовите k8s_helm снова с next_args, добавив опущенные чувствительные аргументы (values, секретные элементы set, учётные данные в URL) из исходного вызова.", stage)
+			cl = withoutConsent(cl)
+			answer["next"] = i18n.Tf("helm %s was stopped at the time limit of an MCP call, before the release was touched. Sensitive inputs and confirmation were omitted from next_args; re-supply the omitted inputs from the original call and confirm again.",
+				"helm %s остановлен по пределу времени вызова MCP, до изменения выпуска. Чувствительные аргументы и подтверждение исключены из next_args; добавьте опущенные аргументы из исходного вызова и подтвердите вызов заново.", stage)
 		} else {
 			answer["next"] = i18n.Tf("helm %s was stopped at the time limit of an MCP call, before the release was touched. Call k8s_helm again with the same arguments.",
 				"helm %s остановлен по пределу времени вызова MCP, до изменения выпуска. Вызовите k8s_helm снова с теми же аргументами.", stage)
@@ -550,23 +545,17 @@ func helmAtLimit(out, stage string, args map[string]any) map[string]any {
 }
 
 func hasURLUserinfo(raw string) bool {
-	if raw == "" {
-		return false
-	}
-	if len(secretsent.URLPasswords(raw)) > 0 {
-		return true
-	}
-	if u, err := url.Parse(raw); err == nil && u.User != nil {
-		return true
-	}
-	return false
+	return secretsent.HasURLUserinfo(raw)
 }
 
 func cleanHelmNextArgs(next map[string]any) bool {
 	stripped := false
-	if _, hasValues := next["values"]; hasValues {
-		delete(next, "values")
-		stripped = true
+	if rawVals, hasValues := next["values"]; hasValues {
+		vals, ok := rawVals.(string)
+		if !ok || (vals != "" && len(secretsent.HelmValues(vals, nil)) > 0) {
+			delete(next, "values")
+			stripped = true
+		}
 	}
 	for _, k := range []string{"repo_url", "chart"} {
 		if hasURLUserinfo(stringArg(next, k)) {
@@ -575,25 +564,24 @@ func cleanHelmNextArgs(next map[string]any) bool {
 		}
 	}
 	if _, hasSet := next["set"]; hasSet {
-		rawItems := helmSetArgs(next["set"])
-		kept := make([]any, 0, len(rawItems))
-		for _, item := range rawItems {
-			if len(secretsent.HelmValues("", []string{item}, item)) > 0 {
-				stripped = true
-				continue
-			}
-			kept = append(kept, item)
+		keptStr, setStripped := secretsent.CleanHelmSets(helmSetArgs(next["set"]))
+		if setStripped {
+			stripped = true
 		}
-		if len(kept) == 0 {
+		if len(keptStr) == 0 {
 			delete(next, "set")
 		} else {
+			kept := make([]any, len(keptStr))
+			for i, item := range keptStr {
+				kept[i] = item
+			}
 			next["set"] = kept
 		}
 	}
 	return stripped
 }
 
-func cleanKubectlNextArgs(next map[string]any) (string, bool) {
+func cleanKubectlNextArgs(next map[string]any) bool {
 	stripped := false
 	raw := stringArg(next, "args")
 	cleaned := secretsent.CleanKubectlArgs(raw)
@@ -605,5 +593,5 @@ func cleanKubectlNextArgs(next map[string]any) (string, bool) {
 	} else {
 		next["args"] = cleaned
 	}
-	return cleaned, stripped
+	return stripped
 }

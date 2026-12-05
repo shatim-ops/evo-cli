@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/kubetools"
+	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
 
 // kubectl and helm run on the MCP server's host. Over HTTP their arguments
@@ -297,6 +298,9 @@ func helmHTTPCheck(ctx context.Context, args map[string]any) error {
 func publicURL(ctx context.Context, raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
+		return stderrors.New("not a valid URL")
+	}
+	if u.User == nil && secretsent.HasURLUserinfo(raw) {
 		return stderrors.New("not a valid URL")
 	}
 	if u.Scheme != "https" && u.Scheme != "oci" {

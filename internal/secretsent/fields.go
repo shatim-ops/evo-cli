@@ -217,11 +217,30 @@ func HasRoot(k string) bool {
 	return false
 }
 
+var nonSecretTokenPrefixes = []string{
+	"max", "min", "num", "total", "prompt", "completion", "input", "output", "context",
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // PairSecret reports whether a pair named name holds a credential in value:
 // the name holds a root of a key (HasRoot) or ends in pairSecretWords, not
 // excepted by NonSecretFields; or the value is a URL with a password in it.
 func PairSecret(tool, name string, value any) bool {
 	if s, ok := value.(string); ok {
+		if len(URLPasswords(s)) > 0 {
+			return true
+		}
 		if u, err := url.Parse(s); err == nil && u.User != nil {
 			if _, has := u.User.Password(); has {
 				return true
@@ -235,22 +254,56 @@ func PairSecret(tool, name string, value any) bool {
 		return true
 	}
 	words := KeyWords(name)
-	if len(words) == 0 || !slices.Contains(pairSecretWords, words[len(words)-1]) {
+	for len(words) > 1 && isAllDigits(words[len(words)-1]) {
+		words = words[:len(words)-1]
+	}
+	if len(words) == 0 {
 		return false
 	}
-	return len(words) < 2 || words[len(words)-2] != "public"
+	last := strings.TrimRight(words[len(words)-1], "0123456789")
+	if !slices.Contains(pairSecretWords, last) {
+		return false
+	}
+	if len(words) >= 2 {
+		prev := words[len(words)-2]
+		if prev == "public" {
+			return false
+		}
+		if last == "tokens" && slices.Contains(nonSecretTokenPrefixes, prev) {
+			return false
+		}
+	}
+	return true
+}
+
+// HasURLUserinfo reports whether s contains a URL with userinfo (even when the
+// password carries unencoded '/', '?' or '#' before '@host').
+func HasURLUserinfo(s string) bool {
+	if !strings.Contains(s, "://") {
+		return false
+	}
+	if _, _, hasUser := extractURLUserinfo(strings.TrimSpace(s)); hasUser {
+		return true
+	}
+	if len(URLPasswords(s)) > 0 {
+		return true
+	}
+	if u, err := url.Parse(strings.TrimSpace(s)); err == nil && u.User != nil {
+		return true
+	}
+	return false
 }
 
 // URLPasswords extracts userinfo passwords from any scheme://[user]:pass@host
 // URLs in s (decoded, canonical re-encoded, and raw substring between ':' and '@'
-// in the URL authority).
+// in the URL authority, including unencoded '/', '?' or '#' before '@host').
 func URLPasswords(s string) []string {
 	if !strings.Contains(s, "://") {
 		return nil
 	}
 	var out []string
 	addURL := func(cand string) {
-		if rawPass := rawAuthorityPassword(cand); rawPass != "" {
+		if rawPass, hasPass, _ := extractURLUserinfo(cand); hasPass && rawPass != "" {
 			out = append(out, rawPass)
 			if unesc, err := url.PathUnescape(rawPass); err == nil && unesc != "" && unesc != rawPass {
 				out = append(out, unesc)
@@ -300,29 +353,122 @@ func URLPasswords(s string) []string {
 	return out
 }
 
-func rawAuthorityPassword(cand string) string {
+func extractURLUserinfo(cand string) (rawPass string, hasPass bool, hasUser bool) {
 	idx := strings.Index(cand, "://")
 	if idx <= 0 {
-		return ""
+		return "", false, false
+	}
+	first := cand[0]
+	if !('a' <= first && first <= 'z' || 'A' <= first && first <= 'Z') {
+		return "", false, false
 	}
 	for i := 0; i < idx; i++ {
 		if !isSchemeChar(cand[i]) {
-			return ""
+			return "", false, false
 		}
 	}
-	auth := cand[idx+3:]
-	if cut := strings.IndexAny(auth, "/?#"); cut >= 0 {
-		auth = auth[:cut]
+	rest := cand[idx+3:]
+	if strings.IndexByte(rest, '@') < 0 {
+		return "", false, false
 	}
-	at := strings.LastIndexByte(auth, '@')
-	if at <= 0 || at+1 >= len(auth) {
-		return ""
+	stdAuth := rest
+	if cut := strings.IndexAny(rest, "/?#"); cut >= 0 {
+		stdAuth = rest[:cut]
 	}
-	_, rawPass, ok := strings.Cut(auth[:at], ":")
-	if !ok {
-		return ""
+	stdAt := strings.LastIndexByte(stdAuth, '@')
+	if stdAt >= 0 {
+		_, stdRich, stdOK := parseHostAfterAt(rest[stdAt+1:])
+		if stdOK && stdRich {
+			_, pass, ok := strings.Cut(stdAuth[:stdAt], ":")
+			return pass, ok, true
+		}
 	}
-	return rawPass
+	// Scan from the last '@' backwards to support unencoded '/', '?' or '#'
+	// (and '@' followed by '/', '?' or '#') inside userinfo passwords before '@host'.
+	for at := len(rest) - 1; at > stdAt && at > 0; at-- {
+		if rest[at] != '@' {
+			continue
+		}
+		_, richHost, ok := parseHostAfterAt(rest[at+1:])
+		if !ok {
+			continue
+		}
+		userinfo := rest[:at]
+		user, pass, hasColon := strings.Cut(userinfo, ":")
+		if !hasColon || strings.ContainsAny(user, "/?#") {
+			continue
+		}
+		if !richHost && isValidStdHostPort(stdAuth) {
+			continue
+		}
+		return pass, true, true
+	}
+	if stdAt >= 0 {
+		if _, _, stdOK := parseHostAfterAt(rest[stdAt+1:]); stdOK {
+			_, pass, ok := strings.Cut(stdAuth[:stdAt], ":")
+			return pass, ok, true
+		}
+	}
+	return "", false, false
+}
+
+func parseHostAfterAt(afterAt string) (host string, rich bool, ok bool) {
+	hostPort := afterAt
+	if cut := strings.IndexAny(afterAt, "/?#"); cut >= 0 {
+		hostPort = afterAt[:cut]
+	}
+	if hostPort == "" {
+		return "", false, false
+	}
+	if strings.HasPrefix(hostPort, "[") {
+		closeIdx := strings.IndexByte(hostPort, ']')
+		if closeIdx <= 1 {
+			return "", false, false
+		}
+		rem := hostPort[closeIdx+1:]
+		if rem != "" {
+			if !strings.HasPrefix(rem, ":") || !isValidPort(rem[1:]) {
+				return "", false, false
+			}
+		}
+		return hostPort[:closeIdx+1], true, true
+	}
+	host = hostPort
+	hasPort := false
+	if h, port, hasColon := strings.Cut(hostPort, ":"); hasColon {
+		if !isValidPort(port) {
+			return "", false, false
+		}
+		host = h
+		hasPort = true
+	}
+	if host == "" {
+		return "", false, false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '-' || c == '.' || c == '_') {
+			return "", false, false
+		}
+	}
+	rich = strings.Contains(host, ".") || hasPort || strings.EqualFold(host, "localhost")
+	return host, rich, true
+}
+
+func isValidStdHostPort(stdAuth string) bool {
+	if stdAuth == "" || strings.Contains(stdAuth, "@") {
+		return false
+	}
+	host, port, hasColon := strings.Cut(stdAuth, ":")
+	if !hasColon || host == "" || !isValidPort(port) {
+		return false
+	}
+	_, _, ok := parseHostAfterAt(stdAuth)
+	return ok
+}
+
+func isValidPort(p string) bool {
+	return len(p) >= 1 && len(p) <= 5 && isAllDigits(p)
 }
 
 func isSchemeChar(c byte) bool {

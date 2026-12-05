@@ -308,3 +308,252 @@ func TestD114_HelmValues_AllCredentialKeyCasingVariants(t *testing.T) {
 		}
 	}
 }
+
+// D114 / #2465: URL passwords containing unencoded '/', '?' or '#' before
+// '@host' are extracted by URLPasswords, detected by HasURLUserinfo and
+// PairSecret, and never false-positive on '@scope' path segments.
+func TestD114_URLPasswords_UnencodedSlashQueryHashAndNoFalsePositives(t *testing.T) {
+	const (
+		b64Pass = "Ab/Cd+Ef_B64PASS"
+		qhPass  = "p?q#r_QHPASS"
+		atPass  = "p@ss/w?r#d_ATPASS"
+		numPass = "1234/Cd_NUMPASS"
+	)
+	u1 := "https://ops:" + b64Pass + "@charts.example.com/app"
+	u2 := "https://ops:" + qhPass + "@charts.example.com/app?x=1#frag"
+	u3 := "https://ops:" + atPass + "@charts.example.com/app"
+	u4 := "https://ops:" + numPass + "@charts.example.com/app"
+
+	for _, u := range []string{u1, u2, u3, u4, "https://ops@charts.example.com/app"} {
+		if !HasURLUserinfo(u) {
+			t.Errorf("HasURLUserinfo(%q) = false, want true", u)
+		}
+	}
+	for _, u := range []string{u1, u2, u3, u4} {
+		if !PairSecret("k8s_helm", "endpoint", u) {
+			t.Errorf("PairSecret(%q) = false, want true", u)
+		}
+	}
+	for _, safe := range []string{
+		"https://charts.example.com/packages/@scope/chart-1.0.tgz",
+		"https://charts.example.com:8443/packages/@scope/chart-1.0.tgz",
+		"https://charts.example.com/app",
+	} {
+		if HasURLUserinfo(safe) {
+			t.Errorf("HasURLUserinfo(%q) = true, want false", safe)
+		}
+		if got := URLPasswords(safe); len(got) != 0 {
+			t.Errorf("URLPasswords(%q) = %v, want empty", safe, got)
+		}
+	}
+
+	vals := HelmValues("", nil, u1, u2, u3, u4)
+	raw := "failed: " + u1 + " | " + u2 + " | " + u3 + " | " + u4
+	masked := MaskText(raw, vals)
+	for _, leak := range []string{b64Pass, qhPass, atPass, numPass, "Ab/Cd", "p?q#r", "p@ss/w", "1234/Cd"} {
+		if strings.Contains(masked, leak) {
+			t.Errorf("unencoded URL password %q leaked in:\n%s\nvals=%v", leak, masked, vals)
+		}
+	}
+}
+
+// D114 / #2465: CleanHelmSets removes secret value elements even when a pair is
+// split across separate --set entries (in either order) while preserving safe
+// --set entries and non-secret pairs like max_tokens and public_key.
+func TestD114_CleanHelmSets_SplitPairsAndURLs(t *testing.T) {
+	kept, stripped := CleanHelmSets([]string{
+		"env[0].name=API_TOKEN",
+		"env[0].value=CANARY_SPLIT_SEC_1",
+		"env[1].value=CANARY_SPLIT_SEC_2",
+		"env[1].name=client_secret",
+		"chartUrl=https://ops:Ab/Cd+Ef_PASS@charts.example.com/app",
+		"replicaCount=3",
+	})
+	if !stripped {
+		t.Fatalf("CleanHelmSets stripped = false, want true (kept=%v)", kept)
+	}
+	joined := strings.Join(kept, "\n")
+	for _, leak := range []string{"CANARY_SPLIT_SEC_1", "CANARY_SPLIT_SEC_2", "Ab/Cd+Ef_PASS"} {
+		if strings.Contains(joined, leak) {
+			t.Errorf("CleanHelmSets kept secret %q in %v", leak, kept)
+		}
+	}
+	if !strings.Contains(joined, "replicaCount=3") {
+		t.Errorf("CleanHelmSets dropped safe entry replicaCount=3: %v", kept)
+	}
+
+	// Non-secret pairs (max_tokens, public_key) must NOT be stripped.
+	benignSets := []string{
+		"env[0].name=max_tokens",
+		"env[0].value=4096",
+		"env[1].name=public_key",
+		"env[1].value=ssh-ed25519-AAAAC3",
+		"replicaCount=2",
+	}
+	bKept, bStripped := CleanHelmSets(benignSets)
+	if bStripped || len(bKept) != len(benignSets) {
+		t.Errorf("CleanHelmSets stripped benign sets: stripped=%v kept=%v", bStripped, bKept)
+	}
+}
+
+// D114 / #2465: broken YAML with block scalar value: | or > before name:,
+// valid YAML with '<<' merge keys inheriting pair name or value, and a depth-45
+// DAG with shared sequences memoizing yamlHoldsObjects linearly.
+func TestD114_HelmValues_BrokenBlockValueBeforeName_MergeKeys_SharedSeqDAG(t *testing.T) {
+	broken := strings.Join([]string{
+		"env:",
+		"  - value: |",
+		"      BROKEN_VALFIRST_LIT_1",
+		"      BROKEN_VALFIRST_LIT_2",
+		"    name: DB_PASSWORD",
+		"  - value: >",
+		"      BROKEN_VALFIRST_FOLD_1",
+		"      BROKEN_VALFIRST_FOLD_2",
+		"    name: API_TOKEN",
+		"  - value: |",
+		"    BROKEN_COMPACT_LIT_3",
+		"    name: GITHUB_TOKEN",
+		"  corrupt: [unclosed",
+	}, "\n")
+	bVals := HelmValues(broken, nil)
+	bOut := MaskText("BROKEN_VALFIRST_LIT_1 / BROKEN_VALFIRST_LIT_2 / BROKEN_VALFIRST_FOLD_1 BROKEN_VALFIRST_FOLD_2 / BROKEN_COMPACT_LIT_3", bVals)
+	for _, leak := range []string{
+		"BROKEN_VALFIRST_LIT_1", "BROKEN_VALFIRST_LIT_2",
+		"BROKEN_VALFIRST_FOLD_1", "BROKEN_VALFIRST_FOLD_2",
+		"BROKEN_COMPACT_LIT_3",
+	} {
+		if strings.Contains(bOut, leak) {
+			t.Errorf("broken YAML value-before-name %q leaked in %q (vals=%v)", leak, bOut, bVals)
+		}
+	}
+
+	mergeYAML := strings.Join([]string{
+		"base_name: &bname",
+		"  name: DB_PASSWORD",
+		"nested_name: &nname",
+		"  <<: *bname",
+		"base_val: &bval",
+		"  value: MERGE_INHERITED_VAL_2",
+		"other_map: &omap",
+		"  foo: bar",
+		"env:",
+		"  - <<: *bname",
+		"    value: MERGE_LOCAL_VAL_1",
+		"  - name: API_TOKEN",
+		"    <<: *bval",
+		"  - <<: *nname",
+		"    value: MERGE_TRANSITIVE_VAL_3",
+		"  - <<: [*omap, *bname]",
+		"    value: MERGE_SEQ_VAL_4",
+		"  - <<: *bname",
+		"    name: max_tokens",
+		"    value: \"4096\"",
+	}, "\n")
+	mVals := HelmValues(mergeYAML, nil)
+	mOut := MaskText("MERGE_LOCAL_VAL_1 | MERGE_INHERITED_VAL_2 | MERGE_TRANSITIVE_VAL_3 | MERGE_SEQ_VAL_4 | 4096", mVals)
+	for _, leak := range []string{"MERGE_LOCAL_VAL_1", "MERGE_INHERITED_VAL_2", "MERGE_TRANSITIVE_VAL_3", "MERGE_SEQ_VAL_4"} {
+		if strings.Contains(mOut, leak) {
+			t.Errorf("YAML merge secret %q leaked in %q (vals=%v)", leak, mOut, mVals)
+		}
+	}
+	if !strings.Contains(mOut, "4096") {
+		t.Errorf("overridden local name max_tokens=4096 was falsely masked: %q", mOut)
+	}
+
+	// Depth-45 DAG referencing a shared 400-element SequenceNode of mappings on
+	// every level: verifies yamlHoldsObjects and getPairInfo stay O(N).
+	var dag strings.Builder
+	dag.WriteString("shared_seq: &sseq\n")
+	for i := 0; i < 400; i++ {
+		dag.WriteString("  - item: v\n")
+	}
+	dag.WriteString("n0: &n0\n  secret: *sseq\n  api_token: DAG_SEQ_SECRET_99\n")
+	for i := 1; i <= 45; i++ {
+		prev := "n" + itoaTest(i-1)
+		cur := "n" + itoaTest(i)
+		dag.WriteString("k_" + cur + ": &" + cur + "\n  <<: *" + prev + "\n  secret: *sseq\n  a: *" + prev + "\n  b: *" + prev + "\n")
+	}
+	dVals := HelmValues(dag.String(), nil)
+	if got := MaskText("tok=DAG_SEQ_SECRET_99", dVals); got != "tok=[redacted]" {
+		t.Errorf("shared-sequence DAG secret leaked: %q", got)
+	}
+}
+
+func itoaTest(n int) string {
+	if n < 10 {
+		return string(rune('0' + n))
+	}
+	return string(rune('0'+(n/10))) + string(rune('0'+(n%10)))
+}
+
+// D114 / #2465: max_tokens and public_key inside env (both map and name/value
+// list forms, and --set) are never falsely masked by PairSecret.
+func TestD114_HelmValues_MaxTokensAndPublicKeyInsideEnv_Unmasked(t *testing.T) {
+	values := strings.Join([]string{
+		"env:",
+		"  max_tokens: \"4096\"",
+		"  MAX_TOKENS: \"8192\"",
+		"  prompt_tokens: \"1024\"",
+		"  public_key: ssh-ed25519-ENV_PUB_1",
+		"  API_TOKEN: CANARY_ENV_REAL_TOK",
+		"extraEnv:",
+		"  - name: max_tokens",
+		"    value: \"2048\"",
+		"  - name: public_key",
+		"    value: ssh-ed25519-ENV_PUB_2",
+		"  - name: auth_token",
+		"    value: CANARY_EXTRA_REAL_TOK",
+	}, "\n")
+	sets := []string{
+		"env.min_tokens=512",
+		"items[0].name=max_tokens",
+		"items[0].value=16384",
+		"items[1].name=public_key",
+		"items[1].value=ssh-ed25519-SET_PUB_3",
+		"items[2].name=access_token",
+		"items[2].value=CANARY_SET_REAL_TOK",
+	}
+	vals := HelmValues(values, sets)
+	raw := "4096 | 8192 | 1024 | 2048 | 512 | 16384 | ssh-ed25519-ENV_PUB_1 | ssh-ed25519-ENV_PUB_2 | ssh-ed25519-SET_PUB_3 | CANARY_ENV_REAL_TOK | CANARY_EXTRA_REAL_TOK | CANARY_SET_REAL_TOK"
+	got := MaskText(raw, vals)
+	if strings.Contains(got, "CANARY_") {
+		t.Errorf("real token leaked in %q (vals=%v)", got, vals)
+	}
+	for _, keep := range []string{"4096", "8192", "1024", "2048", "512", "16384", "ssh-ed25519-ENV_PUB_1", "ssh-ed25519-ENV_PUB_2", "ssh-ed25519-SET_PUB_3"} {
+		if !strings.Contains(got, keep) {
+			t.Errorf("non-secret env value %q was falsely masked in %q (vals=%v)", keep, got, vals)
+		}
+	}
+}
+
+// #2465: multiline secrets with structural '{' / '}' lines do not corrupt
+// braces in surrounding text, and '-o go-template --template=...' or
+// '-o plaintext' does not mask standard format keywords.
+func TestD114_MultilineSecretBracesAndGoTemplateFormat_NoOvermask(t *testing.T) {
+	values := strings.Join([]string{
+		"secret_config: |",
+		"  {",
+		"    \"key\": \"CANARY_JSON_BODY_77\"",
+		"  }",
+	}, "\n")
+	vals := HelmValues(values, nil)
+	out := MaskText(`{"status":"ok","detail":"\"key\": \"CANARY_JSON_BODY_77\""}`, vals)
+	if strings.Contains(out, "CANARY_JSON_BODY_77") {
+		t.Errorf("multiline JSON secret leaked: %s (vals=%v)", out, vals)
+	}
+	if !strings.HasPrefix(out, `{"status":"ok"`) || !strings.HasSuffix(out, `}`) {
+		t.Errorf("surrounding braces were corrupted by multiline secret masking: %s (vals=%v)", out, vals)
+	}
+
+	for _, fields := range [][]string{
+		{"get", "pods", "-o", "go-template", "--template={{.metadata.name}}"},
+		{"explain", "pods", "-o", "plaintext"},
+		{"explain", "pods", "--output=plaintext-openapiv2"},
+	} {
+		kvals := KubectlValues(fields)
+		got := MaskText("format go-template and plaintext and plaintext-openapiv2 ok", kvals)
+		if got != "format go-template and plaintext and plaintext-openapiv2 ok" {
+			t.Errorf("%v over-masked standard output format keyword: %q (vals=%v)", fields, got, kvals)
+		}
+	}
+}

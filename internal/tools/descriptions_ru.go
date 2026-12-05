@@ -630,7 +630,7 @@ var toolsRU = map[string]toolRU{
 	},
 	"k8s_kubectl": {
 		Short: "Команда kubectl в кластере (изменяющие — с подтверждением)",
-		Long: "Любая команда kubectl в кластере; токен встраивается сам, плагин cloudlogin не нужен. Читающие " +
+		Long: "Известная команда kubectl в кластере (неизвестные глаголы отклоняются); токен встраивается сам, плагин cloudlogin не нужен. Читающие " +
 			"команды (get, describe, logs, top, events, rollout status, explain и другие) выполняются сразу, изменяющие " +
 			"(create, delete, patch, scale, label, rollout restart, exec, cordon и другие) — с подтверждением; с " +
 			"подтверждением и любая команда с -f/--filename, -k/--kustomize, --output-directory, --cache-dir или " +
@@ -665,7 +665,7 @@ var toolsRU = map[string]toolRU{
 			"helm заново: повторный install или upgrade обновляет тот же релиз (helm upgrade --install --wait), а не " +
 			"создаёт второй, и без --version может перевести его на более новый чарт; в MCP ответ — deploying, затем action=status. Изменяющие действия — с подтверждением. Узлам нужен выход в " +
 			"интернет, чтобы скачать образы чарта ('evo snat create'); размер группы узлов подбирайте под чарт. " +
-			"В выводе скрываются значения set и values под ключами учётных данных и пароли в URL, но не секреты под другими ключами; при stopped_at_limit чувствительные аргументы исключаются из next_args (клиент подставляет их из исходного вызова).",
+			"В выводе скрываются значения set и values под ключами учётных данных и пароли в URL, но не секреты под другими ключами; при stopped_at_limit чувствительные аргументы и подтверждение исключаются из next_args (клиент подставляет их из исходного вызова и подтверждает заново).",
 		Args: map[string]string{
 			"action":     "install, upgrade, uninstall, list или status",
 			"chart":      "Чарт, например bitnami/nginx (для install и upgrade)",

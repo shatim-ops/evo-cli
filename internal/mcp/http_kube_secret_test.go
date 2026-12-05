@@ -5,8 +5,24 @@
 package mcp
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // The HTTP policy names a refused kubectl flag or misplaced argument by its
@@ -89,6 +105,19 @@ func TestKubectlCheck_NamesTheFlagNotItsValue(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "--kubeconfig") || !strings.Contains(err.Error(), "word 3") || strings.Contains(err.Error(), "s3cr3t") {
 			t.Errorf("--kubeconfig: want the flag and word 3 named without its value: %v", err)
 		}
+		// kubectl explain -o plaintext and -o plaintext-openapiv2 are allowed,
+		// while get secret -o plaintext remains refused without --allow-secret-export.
+		for _, okFields := range [][]string{
+			{"explain", "pods", "-o", "plaintext"},
+			{"explain", "pods", "--output=plaintext-openapiv2"},
+		} {
+			if err := kubectlCheck(okFields, false, w); err != nil {
+				t.Errorf("%v: valid explain format refused: %v", okFields, err)
+			}
+		}
+		if err := kubectlCheck([]string{"get", "secret", "db", "-o", "plaintext"}, false, w); err == nil {
+			t.Errorf("get secret db -o plaintext allowed without --allow-secret-export")
+		}
 	}
 
 	// End-to-end through the HTTP policy handler: synthetic credentials before
@@ -114,5 +143,228 @@ func TestKubectlCheck_NamesTheFlagNotItsValue(t *testing.T) {
 		if !strings.Contains(text, "word 1") || !strings.Contains(text, "put the kubectl command first, flags after it") {
 			t.Errorf("%q: missing position or safe next step in HTTP response: %s", rawArgs, text)
 		}
+	}
+}
+
+// #2465: full MCP JSON-RPC answers over both stdio and HTTP when k8s_helm stops
+// at the call budget during repo add:
+//  1. benign values stay in next_args and confirmed stays true;
+//  2. values with a secret are removed from next_args and confirmed is absent;
+//  3. set with a secret pair split across 2 elements removes the secret from
+//     the entire JSON and next_args, keeps safe set items, and drops confirmed.
+func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake helm script uses /bin/sh")
+	}
+	const (
+		clusterID = "00000000-0000-4000-8000-0000000000c1"
+		projectID = "00000000-0000-4000-8000-000000000001"
+		valSecret = "CANARY_MCP_VAL_SEC_401"
+		splitSec  = "CANARY_MCP_SPLIT_SEC_402"
+	)
+
+	bin := t.TempDir()
+	helmPath := filepath.Join(bin, "helm")
+	helmScript := "#!/bin/sh\n[ \"${KUBE_WARMUP:-}\" = 1 ] && exit 0\necho \"repo progress: $*\"\nexec sleep 60\n"
+	if err := os.WriteFile(helmPath, []byte(helmScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	warm := exec.Command(helmPath)
+	warm.Env = append(os.Environ(), "KUBE_WARMUP=1")
+	_ = warm.Run()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	origBin := binaryAvailable
+	binaryAvailable = func(string) bool { return true }
+	t.Cleanup(func() { binaryAvailable = origBin })
+
+	origLookup := lookupIP
+	lookupIP = func(_ context.Context, host string) ([]net.IP, error) {
+		if host == "charts.example.com" {
+			return []net.IP{net.ParseIP("203.0.113.7")}, nil
+		}
+		return []net.IP{net.ParseIP("203.0.113.8")}, nil
+	}
+	t.Cleanup(func() { lookupIP = origLookup })
+
+	oldBase := httpretry.DefaultBase
+	httpretry.DefaultBase = roundTripper(func(r *http.Request) (*http.Response, error) {
+		body := `{"access_token":"fake-kube-token"}`
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":getKubeConfig"):
+			body = `{"config":"apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: https://k8s.invalid\ncontexts:\n- name: c\n  context:\n    cluster: c\n    user: u\ncurrent-context: c\nusers:\n- name: u\n  user:\n    exec:\n      command: cloudlogin\n"}`
+		case strings.HasPrefix(r.URL.Path, "/v3/clusters/"):
+			body = `{"id":"` + clusterID + `","controlPlane":{"zones":["mk-az1"]}}`
+		}
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        http.Header{"Content-Type": []string{"application/json"}},
+			Body:          io.NopCloser(strings.NewReader(body)),
+			ContentLength: int64(len(body)),
+			Request:       r,
+		}, nil
+	})
+	t.Cleanup(func() { httpretry.DefaultBase = oldBase })
+
+	callOver := func(t *testing.T, transport string, args map[string]any) (string, map[string]any) {
+		t.Helper()
+		dir := t.TempDir()
+		s := New(func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config:   config.Config{ProjectID: projectID, KeyID: "k", Secret: "s"},
+				Auth:     breakToken{},
+				StateDir: dir,
+				Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: httpretry.DefaultBase}, ""),
+			}, nil
+		}, "test")
+		s.SetStateDir(dir)
+		s.reg.SetCallBudget(1500 * time.Millisecond)
+
+		rawReq, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": "k8s_helm", "arguments": args},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rpc map[string]any
+		var wire string
+		if transport == "stdio" {
+			rpc = roundTrip(t, s, string(rawReq))
+			b, _ := json.Marshal(rpc)
+			wire = string(b)
+		} else {
+			h := NewHTTPHandler(s, HTTPOptions{})
+			defer h.Close()
+			req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(string(rawReq)))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			wire = w.Body.String()
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &rpc) != nil {
+				t.Fatalf("HTTP %d: %s", w.Code, wire)
+			}
+		}
+		res, _ := rpc["result"].(map[string]any)
+		if res["isError"] == true {
+			t.Fatalf("%s returned tool error: %s", transport, wire)
+		}
+		blocks, _ := res["content"].([]any)
+		if len(blocks) != 1 {
+			t.Fatalf("%s missing content block: %s", transport, wire)
+		}
+		text, _ := blocks[0].(map[string]any)["text"].(string)
+		var ans map[string]any
+		if err := json.Unmarshal([]byte(text), &ans); err != nil {
+			t.Fatalf("%s invalid JSON text: %s", transport, text)
+		}
+		if ans["status"] != "stopped_at_limit" || ans["stage"] != "repo add" {
+			t.Fatalf("%s expected stopped_at_limit at repo add, got: %s", transport, text)
+		}
+		return wire, ans
+	}
+
+	for _, transport := range []string{"stdio", "http"} {
+		t.Run(transport, func(t *testing.T) {
+			// (1) Benign values: kept in next_args and confirmed stays true.
+			_, benignAns := callOver(t, transport, map[string]any{
+				"cluster_id": clusterID,
+				"action":     "install",
+				"release":    "web",
+				"chart":      "repo/web",
+				"repo_url":   "https://charts.example.com",
+				"values":     "replicaCount: 3\n",
+				"confirmed":  true,
+			})
+			bNext, _ := benignAns["next_args"].(map[string]any)
+			if bNext["values"] != "replicaCount: 3\n" {
+				t.Errorf("%s benign values dropped from next_args: %v", transport, bNext)
+			}
+			if bNext["confirmed"] != true {
+				t.Errorf("%s benign call lost confirmed=true in next_args: %v", transport, bNext)
+			}
+
+			// (2) Secret values: removed from next_args AND confirmed is absent.
+			valWire, valAns := callOver(t, transport, map[string]any{
+				"cluster_id": clusterID,
+				"action":     "install",
+				"release":    "web",
+				"chart":      "repo/web",
+				"repo_url":   "https://charts.example.com",
+				"values":     "auth:\n  api_token: " + valSecret + "\nreplicaCount: 2\n",
+				"confirmed":  true,
+			})
+			if strings.Contains(valWire, valSecret) {
+				t.Errorf("%s leaked values secret in wire JSON: %s", transport, valWire)
+			}
+			vNext, _ := valAns["next_args"].(map[string]any)
+			if _, hasVals := vNext["values"]; hasVals {
+				t.Errorf("%s kept secret values in next_args: %v", transport, vNext)
+			}
+			if _, hasConf := vNext["confirmed"]; hasConf {
+				t.Errorf("%s kept confirmed in next_args after stripping secret values: %v", transport, vNext)
+			}
+
+			// (3) Split secret pair across 2 set elements: secret absent from
+			// entire JSON and next_args, safe set kept, confirmed absent.
+			setWire, setAns := callOver(t, transport, map[string]any{
+				"cluster_id": clusterID,
+				"action":     "install",
+				"release":    "web",
+				"chart":      "repo/web",
+				"repo_url":   "https://charts.example.com",
+				"set": []any{
+					"env[0].name=API_TOKEN",
+					"env[0].value=" + splitSec,
+					"service.type=ClusterIP",
+				},
+				"confirmed": true,
+			})
+			if strings.Contains(setWire, splitSec) {
+				t.Errorf("%s leaked split set secret in wire JSON: %s", transport, setWire)
+			}
+			sNext, _ := setAns["next_args"].(map[string]any)
+			if _, hasConf := sNext["confirmed"]; hasConf {
+				t.Errorf("%s kept confirmed in next_args after stripping split set secret: %v", transport, sNext)
+			}
+			sItems, _ := sNext["set"].([]any)
+			foundSafe := false
+			for _, it := range sItems {
+				if s, _ := it.(string); s == "service.type=ClusterIP" {
+					foundSafe = true
+				}
+				if s, _ := it.(string); strings.Contains(s, splitSec) {
+					t.Errorf("%s kept split secret in next_args.set: %v", transport, sItems)
+				}
+			}
+			if !foundSafe {
+				t.Errorf("%s lost safe set element service.type=ClusterIP: %v", transport, sNext)
+			}
+			if transport == "stdio" {
+				// (4) Over stdio, chart URL with unencoded '/' in password is masked in
+				// output, stripped from next_args.chart, and drops confirmed.
+				const slashChartPass = "Ab/Cd+Ef_STDIO_B64"
+				cWire, cAns := callOver(t, "stdio", map[string]any{
+					"cluster_id": clusterID,
+					"action":     "install",
+					"release":    "web",
+					"chart":      "https://ops:" + slashChartPass + "@charts.example.com/app",
+					"repo_url":   "https://charts.example.com",
+					"confirmed":  true,
+				})
+				if strings.Contains(cWire, slashChartPass) || strings.Contains(cWire, "Ab/Cd") {
+					t.Errorf("stdio leaked unencoded chart URL password in wire JSON: %s", cWire)
+				}
+				cNext, _ := cAns["next_args"].(map[string]any)
+				if _, hasChart := cNext["chart"]; hasChart {
+					t.Errorf("stdio kept credentialed chart in next_args: %v", cNext)
+				}
+				if _, hasConf := cNext["confirmed"]; hasConf {
+					t.Errorf("stdio kept confirmed in next_args after stripping chart URL: %v", cNext)
+				}
+			}
+		})
 	}
 }

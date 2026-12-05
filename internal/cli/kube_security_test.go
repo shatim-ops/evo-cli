@@ -671,3 +671,227 @@ exit 1
 	assertClean(t, "mcp http", mustMarshal(t, httpDetails(t, srv.http, "k8s_helm", mcpArgs)))
 	forgetRun(w)
 }
+
+// #2465: chart URLs containing unencoded '/', '?' and '#' in the userinfo
+// password are masked in CLI and MCP stdio output.
+func TestD114_HelmChartUnencodedSlashQueryHash_CLIAndStdio(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake helm script uses /bin/sh")
+	}
+	const (
+		slashPass = "Ab/Cd+Ef_B64PASS"
+		qhPass    = "p?q#r_QHPASS"
+	)
+	chart1 := "https://ops:" + slashPass + "@203.0.113.7/app"
+	chart2 := "https://ops:" + qhPass + "@203.0.113.7/app"
+
+	w, _ := withJSONWorld(t)
+	putFakeKube(t, `echo "Error: chart fetch failed: $*"; exit 1`)
+	srv := parityServers(t)
+
+	for _, tc := range []struct {
+		chart string
+		leak  string
+	}{
+		{chart1, slashPass},
+		{chart2, qhPass},
+	} {
+		_, out, errOut := runCLI(t, "", "--yes", "k8s", "helm", addonClusterID, "install", "--release", "web", "--chart", tc.chart)
+		if strings.Contains(out+errOut, tc.leak) || !strings.Contains(out+errOut, "[redacted]") {
+			t.Errorf("cli leaked unencoded URL password %q:\n%s", tc.leak, out+errOut)
+		}
+		forgetRun(w)
+
+		stdioText := string(stdioRaw(t, srv.stdio, "k8s_helm", map[string]any{
+			"cluster_id": addonClusterID,
+			"action":     "install",
+			"release":    "web",
+			"chart":      tc.chart,
+			"confirmed":  true,
+		}))
+		if strings.Contains(stdioText, tc.leak) || !strings.Contains(stdioText, "[redacted]") {
+			t.Errorf("mcp stdio leaked unencoded URL password %q:\n%s", tc.leak, stdioText)
+		}
+		forgetRun(w)
+	}
+}
+
+// #2465: end-to-end CLI and MCP answers mask secrets in broken YAML with
+// '- value: |' before 'name:' and valid YAML '<<' merge pairs, while keeping
+// non-secret env entries max_tokens=4096 and public_key unmasked.
+func TestD114_HelmYAMLOrdersMergeAndMaxTokensControl_CLIAndMCP(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake helm script uses /bin/sh")
+	}
+	const (
+		brokenSec = "CANARY_E2E_BROKEN_FIRST_91"
+		mergeSec  = "CANARY_E2E_MERGE_PAIR_92"
+		pubVal    = "ssh-ed25519-E2E_PUB_93"
+	)
+	w, _ := withJSONWorld(t)
+	putFakeKube(t, `echo "render summary: `+brokenSec+` | `+mergeSec+` | max=4096 | pub=`+pubVal+`"; exit 1`)
+	srv := parityServers(t)
+
+	brokenYAML := strings.Join([]string{
+		"env:",
+		"  - value: |",
+		"      " + brokenSec,
+		"    name: DB_PASSWORD",
+		"corrupt: [unclosed",
+	}, "\n")
+	mergeYAML := strings.Join([]string{
+		"base: &b",
+		"  name: API_TOKEN",
+		"env:",
+		"  - <<: *b",
+		"    value: " + mergeSec,
+		"  - name: max_tokens",
+		"    value: \"4096\"",
+		"  - name: public_key",
+		"    value: " + pubVal,
+	}, "\n")
+
+	// 1. Broken YAML with '- value: |' before 'name:'.
+	_, bOut, bErr := runCLI(t, "", "--yes", "k8s", "helm", addonClusterID, "install", "--release", "web", "--chart", "bitnami/nginx", "--values", brokenYAML)
+	if strings.Contains(bOut+bErr, brokenSec) || !strings.Contains(bOut+bErr, "[redacted]") {
+		t.Errorf("cli broken YAML value-before-name leaked:\n%s", bOut+bErr)
+	}
+	forgetRun(w)
+	bStdio := string(stdioRaw(t, srv.stdio, "k8s_helm", map[string]any{
+		"cluster_id": addonClusterID, "action": "install", "release": "web", "chart": "bitnami/nginx",
+		"values": brokenYAML, "confirmed": true,
+	}))
+	if strings.Contains(bStdio, brokenSec) || !strings.Contains(bStdio, "[redacted]") {
+		t.Errorf("mcp stdio broken YAML value-before-name leaked:\n%s", bStdio)
+	}
+	forgetRun(w)
+
+	// 2. Valid YAML with '<<' merge pair + max_tokens=4096 & public_key positive control.
+	sets := []string{"extraEnv[0].name=max_tokens", "extraEnv[0].value=4096", "extraEnv[1].name=public_key", "extraEnv[1].value=" + pubVal}
+	_, mOut, mErr := runCLI(t, "", "--yes", "k8s", "helm", addonClusterID, "install", "--release", "web", "--chart", "bitnami/nginx",
+		"--values", mergeYAML, "--set", sets[0], "--set", sets[1], "--set", sets[2], "--set", sets[3])
+	if strings.Contains(mOut+mErr, mergeSec) {
+		t.Errorf("cli YAML merge secret leaked:\n%s", mOut+mErr)
+	}
+	if !strings.Contains(mOut+mErr, "max=4096") || !strings.Contains(mOut+mErr, "pub="+pubVal) {
+		t.Errorf("cli falsely masked max_tokens=4096 or public_key:\n%s", mOut+mErr)
+	}
+	forgetRun(w)
+
+	mArgs := map[string]any{
+		"cluster_id": addonClusterID, "action": "install", "release": "web", "chart": "bitnami/nginx",
+		"values": mergeYAML, "set": []any{sets[0], sets[1], sets[2], sets[3]}, "confirmed": true,
+	}
+	for surface, resp := range map[string]string{
+		"mcp stdio": string(stdioRaw(t, srv.stdio, "k8s_helm", mArgs)),
+		"mcp http":  mustMarshal(t, httpDetails(t, srv.http, "k8s_helm", mArgs)),
+	} {
+		if strings.Contains(resp, mergeSec) {
+			t.Errorf("%s YAML merge secret leaked:\n%s", surface, resp)
+		}
+		if !strings.Contains(resp, "max=4096") || !strings.Contains(resp, "pub="+pubVal) {
+			t.Errorf("%s falsely masked max_tokens=4096 or public_key:\n%s", surface, resp)
+		}
+		forgetRun(w)
+	}
+}
+
+// #2465: end-to-end CLI and MCP answers mask string literals "true", "false"
+// and "null" passed under secret keys to k8s_kubectl.
+func TestD114_KubectlTrueFalseNullStringLiterals_CLIAndMCP(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake kubectl script uses /bin/sh")
+	}
+	w, _ := withJSONWorld(t)
+	putFakeKube(t, `echo "applied literals: pass=true key=false tok=null mode=live"`)
+	srv := parityServers(t)
+
+	rawArgs := "set env deploy/web DB_PASSWORD=true --from-literal=api_key=false --env=SECRET_TOKEN=null"
+	wantMasked := "applied literals: pass=[redacted] key=[redacted] tok=[redacted] mode=live"
+
+	code, jOut, jErr := runCLI(t, "", append([]string{"--json", "--yes", "k8s", "kubectl", addonClusterID}, strings.Fields(rawArgs)...)...)
+	if code != 0 {
+		t.Fatalf("cli --json failed (%d): %s %s", code, jOut, jErr)
+	}
+	var cliAns map[string]any
+	if err := json.Unmarshal([]byte(jOut), &cliAns); err != nil {
+		t.Fatalf("cli --json invalid JSON: %v\n%s", err, jOut)
+	}
+	if got, _ := cliAns["output"].(string); strings.TrimSpace(got) != wantMasked {
+		t.Errorf("cli --json output = %q, want %q", got, wantMasked)
+	}
+	forgetRun(w)
+
+	mcpArgs := map[string]any{"cluster_id": addonClusterID, "args": rawArgs, "confirmed": true}
+	stdioAns := parseObject(first(roDecode(t, stdioRaw(t, srv.stdio, "k8s_kubectl", mcpArgs))).text)
+	if got, _ := stdioAns["output"].(string); strings.TrimSpace(got) != wantMasked {
+		t.Errorf("mcp stdio output = %q, want %q", got, wantMasked)
+	}
+	forgetRun(w)
+
+	httpDet := httpDetails(t, srv.http, "k8s_kubectl", mcpArgs)
+	if got, _ := httpDet["output"].(string); strings.TrimSpace(got) != wantMasked {
+		t.Errorf("mcp http output = %q, want %q", got, wantMasked)
+	}
+	forgetRun(w)
+}
+
+// #2410: kubectl explain -o plaintext and -o plaintext-openapiv2 succeed across
+// CLI, stdio and HTTP, while an unknown kubectl verb is refused immediately
+// with USAGE before asking for consent and without echoing the verb across CLI,
+// stdio and HTTP.
+func TestD6_KubectlExplainPlaintextAndUnknownVerbBeforeConsent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake kubectl script uses /bin/sh")
+	}
+	w, _ := withJSONWorld(t)
+	putFakeKube(t, `echo "KIND: Pod VERSION: v1 ($*)"`)
+	srv := parityServers(t)
+
+	for _, fmtName := range []string{"plaintext", "plaintext-openapiv2"} {
+		code, out, errOut := runCLI(t, "", "k8s", "kubectl", addonClusterID, "explain", "pods", "-o", fmtName)
+		if code != 0 || !strings.Contains(out, "KIND: Pod") {
+			t.Errorf("cli explain -o %s failed (exit=%d): %s %s", fmtName, code, out, errOut)
+		}
+		forgetRun(w)
+
+		callArgs := map[string]any{"cluster_id": addonClusterID, "args": "explain pods --output=" + fmtName}
+		stdioAns, _ := roDecode(t, stdioRaw(t, srv.stdio, "k8s_kubectl", callArgs))
+		if stdioAns.isErr || !strings.Contains(stdioAns.text, "KIND: Pod") {
+			t.Errorf("mcp stdio explain -o %s failed: %+v", fmtName, stdioAns)
+		}
+		forgetRun(w)
+
+		httpDet := httpDetails(t, srv.http, "k8s_kubectl", callArgs)
+		if httpDet["status"] != "ok" || !strings.Contains(mustMarshal(t, httpDet), "KIND: Pod") {
+			t.Errorf("mcp http explain -o %s failed: %+v", fmtName, httpDet)
+		}
+		forgetRun(w)
+	}
+
+	// Unknown verb WITHOUT --yes / WITHOUT confirmed: must fail immediately
+	// with USAGE (no confirmation_required, no echo).
+	const unknownVerb = "SYNTH_UNKNOWN_BEFORE_CONSENT_99"
+	uCode, uOut, uErr := runCLI(t, "", "--json", "k8s", "kubectl", addonClusterID, unknownVerb, "pods")
+	if uCode != clerrors.ExitCode(clerrors.New(clerrors.CodeUsage, "", "")) {
+		t.Errorf("cli --json without --yes on unknown verb: exit=%d, want USAGE: %s %s", uCode, uOut, uErr)
+	}
+	if strings.Contains(uOut+uErr, unknownVerb) || strings.Contains(uOut+uErr, "confirmation_required") {
+		t.Errorf("cli --json without --yes echoed verb or asked for consent:\n%s\n%s", uOut, uErr)
+	}
+	forgetRun(w)
+
+	unconfirmedArgs := map[string]any{"cluster_id": addonClusterID, "args": unknownVerb + " pods"}
+	stdioU, _ := roDecode(t, stdioRaw(t, srv.stdio, "k8s_kubectl", unconfirmedArgs))
+	if !stdioU.isErr || parseObject(stdioU.text)["reason"] != "USAGE" || strings.Contains(stdioU.text, "confirmation_required") || strings.Contains(stdioU.text, unknownVerb) {
+		t.Errorf("mcp stdio without confirmed did not refuse unknown verb with USAGE before consent: %+v", stdioU)
+	}
+	forgetRun(w)
+
+	httpU := httpDetails(t, srv.http, "k8s_kubectl", unconfirmedArgs)
+	rawHTTPU := mustMarshal(t, httpU)
+	if httpU["status"] != "error" || httpU["reason"] != "USAGE" || strings.Contains(rawHTTPU, "confirmation_required") || strings.Contains(rawHTTPU, unknownVerb) {
+		t.Errorf("mcp http without confirmed did not refuse unknown verb with USAGE before consent: %s", rawHTTPU)
+	}
+	forgetRun(w)
+}

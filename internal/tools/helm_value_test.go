@@ -213,6 +213,9 @@ echo "STATUS: deployed ($flat)"
 		if _, hasVals := nextArgs["values"]; hasVals {
 			t.Errorf("helmAtLimit repo add kept values in next_args: %v", nextArgs)
 		}
+		if _, hasConf := nextArgs["confirmed"]; hasConf {
+			t.Errorf("helmAtLimit repo add kept confirmed in next_args after stripping secrets: %v", nextArgs)
+		}
 		if _, hasRepo := nextArgs["repo_url"]; hasRepo {
 			t.Errorf("helmAtLimit repo add kept credentialed repo_url in next_args: %v", nextArgs)
 		}
@@ -221,6 +224,84 @@ echo "STATUS: deployed ($flat)"
 		}
 		if gotSet := helmSetArgs(nextArgs["set"]); len(gotSet) != 1 || gotSet[0] != "service.type=ClusterIP" {
 			t.Errorf("helmAtLimit repo add next_args.set = %v, want [service.type=ClusterIP]", gotSet)
+		}
+
+		// Direct helmAtLimit checks (#2465):
+		// 1) Benign values stay in next_args and confirmed remains true.
+		benignLimit := helmAtLimit("fetching index", "repo add", map[string]any{
+			"cluster_id": faultCluster,
+			"action":     "install",
+			"release":    "web",
+			"chart":      "repo/web",
+			"repo_url":   "https://charts.example.com",
+			"values":     "replicaCount: 3\n",
+			"set":        []any{"service.type=ClusterIP"},
+			"confirmed":  true,
+		})
+		bNext, _ := benignLimit["next_args"].(map[string]any)
+		if bNext["values"] != "replicaCount: 3\n" || bNext["confirmed"] != true {
+			t.Errorf("direct helmAtLimit dropped benign values or confirmed: %v", bNext)
+		}
+
+		// 2) Split secret pair across 2 set elements + benign values:
+		//    secret removed, benign values & safe set kept, confirmed dropped.
+		const splitSecret = "MARKER_SPLIT_PAIR_2465G"
+		splitLimit := helmAtLimit("fetching index", "repo update", map[string]any{
+			"cluster_id": faultCluster,
+			"action":     "upgrade",
+			"release":    "web",
+			"chart":      "repo/web",
+			"repo_url":   "https://charts.example.com",
+			"values":     "replicaCount: 3\n",
+			"set": []any{
+				"env[0].name=API_TOKEN",
+				"env[0].value=" + splitSecret,
+				"replicaCount=2",
+			},
+			"confirmed": true,
+		})
+		splitJSON := toJSON(splitLimit)
+		if strings.Contains(splitJSON, splitSecret) {
+			t.Errorf("direct helmAtLimit leaked split-pair secret in JSON: %s", splitJSON)
+		}
+		sNext, _ := splitLimit["next_args"].(map[string]any)
+		if _, hasConf := sNext["confirmed"]; hasConf {
+			t.Errorf("direct helmAtLimit kept confirmed after stripping split-pair set: %v", sNext)
+		}
+		if sNext["values"] != "replicaCount: 3\n" {
+			t.Errorf("direct helmAtLimit dropped benign values on set strip: %v", sNext)
+		}
+		if !strings.Contains(strings.Join(helmSetArgs(sNext["set"]), ","), "replicaCount=2") {
+			t.Errorf("direct helmAtLimit lost safe set replicaCount=2: %v", sNext["set"])
+		}
+
+		// 3) Unencoded '/', '?' and '#' in chart and repo_url passwords:
+		//    stripped from next_args and confirmed dropped.
+		const (
+			slashPass = "Ab/Cd+Ef_B64PASS"
+			qhPass    = "p?q#r_QHPASS"
+		)
+		urlLimit := helmAtLimit("fetching chart", "repo add", map[string]any{
+			"cluster_id": faultCluster,
+			"action":     "install",
+			"release":    "web",
+			"chart":      "https://ops:" + slashPass + "@charts.example.com/app",
+			"repo_url":   "https://ops:" + qhPass + "@charts.example.com/repo",
+			"confirmed":  true,
+		})
+		urlJSON := toJSON(urlLimit)
+		if strings.Contains(urlJSON, slashPass) || strings.Contains(urlJSON, qhPass) {
+			t.Errorf("direct helmAtLimit leaked unencoded URL password in JSON: %s", urlJSON)
+		}
+		uNext, _ := urlLimit["next_args"].(map[string]any)
+		if _, hasChart := uNext["chart"]; hasChart {
+			t.Errorf("direct helmAtLimit kept chart with unencoded '/' password: %v", uNext)
+		}
+		if _, hasRepo := uNext["repo_url"]; hasRepo {
+			t.Errorf("direct helmAtLimit kept repo_url with unencoded '?#' password: %v", uNext)
+		}
+		if _, hasConf := uNext["confirmed"]; hasConf {
+			t.Errorf("direct helmAtLimit kept confirmed after stripping URL userinfo: %v", uNext)
 		}
 
 		// Stopped during helm status read with stray sensitive args: full JSON has zero markers and no confirmed.
@@ -442,13 +523,13 @@ func TestKubeDescriptions_MaskingBoundaryParity(t *testing.T) {
 	}{
 		{
 			name:   "k8s_helm",
-			wantEN: []string{"Output masks set/values credential keys", "URL passwords", "not other keys", "stopped_at_limit omits sensitive next_args"},
-			wantRU: []string{"В выводе скрываются значения set и values", "ключами учётных данных", "пароли в URL", "но не секреты под другими ключами", "при stopped_at_limit чувствительные аргументы исключаются из next_args"},
+			wantEN: []string{"Output masks set/values credential keys", "URL passwords", "not other keys", "stopped_at_limit drops secret next_args and consent"},
+			wantRU: []string{"В выводе скрываются значения set и values", "ключами учётных данных", "пароли в URL", "но не секреты под другими ключами", "при stopped_at_limit чувствительные аргументы и подтверждение исключаются из next_args"},
 		},
 		{
 			name:   "k8s_kubectl",
-			wantEN: []string{"Output masks --from-literal/env/--set credential keys", "--docker-password", "URL passwords", "not other args", "stopped_at_limit omits secret next_args"},
-			wantRU: []string{"В выводе скрываются значения под ключами учётных данных", "--from-literal", "set env", "run --env", "--docker-password", "пароли в URL", "но не другие аргументы", "при stopped_at_limit секретные аргументы исключаются из next_args"},
+			wantEN: []string{"known kubectl command", "unknown verbs refused", "Output masks --from-literal/env/--set credential keys", "--docker-password", "URL passwords", "not other args", "stopped_at_limit omits secret next_args"},
+			wantRU: []string{"Известная команда kubectl", "неизвестные глаголы отклоняются", "В выводе скрываются значения под ключами учётных данных", "--from-literal", "set env", "run --env", "--docker-password", "пароли в URL", "но не другие аргументы", "при stopped_at_limit секретные аргументы исключаются из next_args"},
 		},
 	} {
 		tl, ok := r.Lookup(tc.name)
@@ -466,5 +547,11 @@ func TestKubeDescriptions_MaskingBoundaryParity(t *testing.T) {
 				t.Errorf("%s RU description missing %q:\n%s", tc.name, w, ru)
 			}
 		}
+	}
+	htl, _ := r.Lookup("k8s_helm")
+	props, _ := htl.InputSchema["properties"].(map[string]any)
+	verProp, _ := props["version"].(map[string]any)
+	if verDesc, _ := verProp["description"].(string); !strings.Contains(verDesc, "a repeat may change it") {
+		t.Errorf("k8s_helm version description missing 'a repeat may change it': %q", verDesc)
 	}
 }

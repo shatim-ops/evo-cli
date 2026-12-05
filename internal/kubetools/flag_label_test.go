@@ -93,5 +93,16 @@ func TestCheckConnectionFlags_NameTheFlagNotItsValue(t *testing.T) {
 		if strings.Contains(strings.ToLower(uErr), "s3cr3t") {
 			t.Errorf("UnknownVerbError leaked marker: %s", uErr)
 		}
+		// Standard kubectl explain output formats (-o plaintext, -o plaintext-openapiv2) are allowed.
+		for _, okFields := range [][]string{
+			{"explain", "pods", "-o", "plaintext"},
+			{"explain", "pods", "--output=plaintext"},
+			{"explain", "pods", "-o", "plaintext-openapiv2"},
+			{"explain", "pods", "--output=plaintext-openapiv2"},
+		} {
+			if err := CheckConnectionFlags(okFields); err != nil {
+				t.Errorf("%s %v: unexpected refusal for valid explain format: %v", lang, okFields, err)
+			}
+		}
 	}
 }
