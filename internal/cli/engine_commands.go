@@ -163,7 +163,7 @@ func withAnswerDetails(err error, text, tool string) error {
 	case tool == "deploy" && m["vm_id"] != nil:
 		keys = []string{"vm_id", "region"}
 	case tool == "destroy" && m["cleanup_pending"] == true:
-		keys = []string{"vm_id", "floating_ip_id", "lost_floating_ip_ids_unconfirmed", "cleanup_pending", "status"}
+		keys = []string{"vm_id", "floating_ip_id", "lost_floating_ip_ids_unconfirmed", "security_group_rules", "cleanup_pending", "status"}
 	}
 	var ce *clerrors.CLIError
 	if !stderrors.As(err, &ce) && len(keys) == 0 {

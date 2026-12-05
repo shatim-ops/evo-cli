@@ -544,12 +544,28 @@ func Plan(sf *state.File, recIDs ...string) []Planned {
 	return out
 }
 
+// FailedRule identifies the receipt kept for a port whose cleanup failed.
+type FailedRule struct {
+	Port            string `json:"port"`
+	Reason          string `json:"reason"`
+	RuleID          string `json:"rule_id,omitempty"`
+	SecurityGroupID string `json:"security_group_id,omitempty"`
+}
+
 // CloseResult says what Close did, by port label.
 type CloseResult struct {
-	LabeledClosed []string `json:"-"` // subset of Closed, for the human-readable summary
-	Closed        []string `json:"closed,omitempty"`
-	Kept          []string `json:"kept,omitempty"`   // "80 (needed by deployment vm-2)"
-	Failed        []string `json:"failed,omitempty"` // "80: <error>"
+	LabeledClosed []string     `json:"-"` // subset of Closed, for the human-readable summary
+	Closed        []string     `json:"closed,omitempty"`
+	Kept          []string     `json:"kept,omitempty"`   // "80 (needed by deployment vm-2)"
+	Failed        []string     `json:"failed,omitempty"` // "80: <error>"
+	FailedDetails []FailedRule `json:"failed_details,omitempty"`
+}
+
+func (r *CloseResult) addFailure(label string, rule state.SGRule) {
+	r.Failed = append(r.Failed, label+": "+rule.DeleteError)
+	r.FailedDetails = append(r.FailedDetails, FailedRule{
+		Port: rule.Port, Reason: rule.DeleteError, RuleID: rule.ID, SecurityGroupID: rule.SecurityGroupID,
+	})
 }
 
 // Empty reports whether there was nothing to do.
@@ -561,6 +577,7 @@ func (r *CloseResult) Add(o CloseResult) {
 	r.LabeledClosed = append(r.LabeledClosed, o.LabeledClosed...)
 	r.Kept = append(r.Kept, o.Kept...)
 	r.Failed = append(r.Failed, o.Failed...)
+	r.FailedDetails = append(r.FailedDetails, o.FailedDetails...)
 }
 
 // readOwnedRule checks the exact group and rule IDs without filtering out
@@ -645,7 +662,7 @@ func Close(ctx context.Context, cloud provision.CloudAPI, sf *state.File, recID,
 			// An incomplete legacy receipt cannot identify a rule to delete.
 			r.DeleteError = i18n.T("no rule or group ID in state", "в записи нет ID правила или группы")
 			left = append(left, r)
-			res.Failed = append(res.Failed, label+": "+r.DeleteError)
+			res.addFailure(label, r)
 			continue
 		}
 		if other := neededBy(sf, rec, r.SecurityGroupID, r.Port); !wrongScope && other != nil {
@@ -680,7 +697,7 @@ func Close(ctx context.Context, cloud provision.CloudAPI, sf *state.File, recID,
 		}
 		r.DeleteError = err.Error()
 		left = append(left, r)
-		res.Failed = append(res.Failed, fmt.Sprintf("%s: %v", label, err))
+		res.addFailure(label, r)
 	}
 	rec.OpenedRules = left
 	rec.UpdatedAt = time.Now()

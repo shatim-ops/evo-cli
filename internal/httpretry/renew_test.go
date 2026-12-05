@@ -110,3 +110,22 @@ func TestReadAttemptLimitIncludesTokenRenewal(t *testing.T) {
 		}
 	}
 }
+
+func TestNoStatusRetriesReturnsUnauthorizedWithRenewableToken(t *testing.T) {
+	OnTokenRenewed(func(context.Context, string) (string, bool) { return "fresh", true })
+	t.Cleanup(func() { OnTokenRenewed(nil) })
+	base := &refusing{refused: map[string]bool{"old": true}}
+	req, err := http.NewRequestWithContext(NoStatusRetries(t.Context()), http.MethodDelete, "https://svc.example.invalid/vm", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer old")
+	resp, err := (&Transport{Base: base}).RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized || len(base.sent) != 1 {
+		t.Errorf("DELETE returned %d after %d attempts, want 401 after one", resp.StatusCode, len(base.sent))
+	}
+}

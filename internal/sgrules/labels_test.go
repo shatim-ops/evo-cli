@@ -114,17 +114,15 @@ func TestCloseLabeled_JSONDisplay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var fields map[string][]string
+			var fields struct{ Closed, Failed []string }
 			if err := json.Unmarshal(raw, &fields); err != nil {
 				t.Fatal(err)
 			}
-			for key, want := range map[string]string{
-				"closed": "80 (vm " + tc.display + ")",
-				"failed": "53/udp (vm " + tc.display + "): service unavailable",
-			} {
-				if got := fields[key]; len(got) != 1 || got[0] != want {
-					t.Errorf("%s = %q, want one element %q", key, got, want)
-				}
+			if want := "80 (vm " + tc.display + ")"; len(fields.Closed) != 1 || fields.Closed[0] != want {
+				t.Errorf("closed = %q, want one element %q", fields.Closed, want)
+			}
+			if want := "53/udp (vm " + tc.display + "): service unavailable"; len(fields.Failed) != 1 || fields.Failed[0] != want {
+				t.Errorf("failed = %q, want one element %q", fields.Failed, want)
 			}
 		})
 	}

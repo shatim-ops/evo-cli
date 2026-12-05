@@ -20,6 +20,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
@@ -39,11 +40,13 @@ type DestroyOptions struct {
 }
 
 type DestroyResult struct {
+	Status                   string
 	VMID                     string
 	FloatingIPID             string
 	UnconfirmedFloatingIPIDs []string
 	CleanupPending           bool
 	RuleCleanupPending       bool
+	SecurityGroupRules       sgrules.CloseResult
 }
 
 // gate asks for consent to p: through opts.Gate, else confirm.Ask.
@@ -242,6 +245,8 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		pollTick, stopPoll := newPollTicker(t.DestroyPollInterval)
 		defer stopPoll()
 		confirmed := false
+		// The poll owns the retry interval. A refused token can still be renewed.
+		pollCtx := httpretry.Once(ctx)
 	pollLoop:
 		for {
 			select {
@@ -249,12 +254,18 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 				e.Printer.Warning(i18n.T("Timeout waiting for VM deletion confirmation", "Не дождались подтверждения удаления ВМ"))
 				break pollLoop
 			case <-pollTick:
-				_, getErr := e.Cloud.GetVM(ctx, active.VMID)
-				if getErr != nil {
-					if cliErr, ok := getErr.(*clerrors.CLIError); ok && cliErr.Code == clerrors.CodeVMNotFound {
-						confirmed = true
-						break pollLoop
-					}
+				_, getErr := e.Cloud.GetVM(pollCtx, active.VMID)
+				if clerrors.Reason(getErr) == clerrors.CodeVMNotFound {
+					confirmed = true
+					break pollLoop
+				}
+				if terminalVMConfirmationError(getErr) {
+					return clerrors.Wrap(clerrors.CodeAPIError,
+						i18n.Tf("Cloud.ru accepted deletion of VM %q, but its state could not be checked: %v",
+							"Cloud.ru принял удаление ВМ %q, но проверить её состояние не удалось: %v", active.VMID, getErr),
+						i18n.T("The deployment record is kept. Check the VM and repeat destroy to finish cleanup.",
+							"Запись о развёртывании сохранена. Проверьте ВМ и повторите destroy для завершения уборки."),
+						stderrors.Join(ErrDeletionUnconfirmed, getErr))
 				}
 			case <-ctx.Done():
 				return ctx.Err()
@@ -281,7 +292,11 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	// the record stays ("destroying"), so re-running destroy retries.
 	stateFile.UpsertDeployment(*active)
 	if fipErr == nil {
-		fipErr = e.releaseFloatingIP(ctx, active)
+		// The checkpoint on disk already says "destroying". The previous status
+		// tells the release whether an earlier attempt may have sent its DELETE.
+		receipt := *active
+		receipt.Status = prevStatus
+		fipErr = e.releaseFloatingIP(ctx, &receipt)
 	}
 
 	// Port rules only now that the VM is gone: had its delete failed, the
@@ -289,6 +304,9 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	// delete is a warning, not a failed destroy: the record stays (as
 	// "destroyed") with the rule marked, and the next destroy retries.
 	rules := e.closeRules(ctx, stateFile, append([]string{active.ID}, pending...))
+	if opts.Result != nil {
+		opts.Result.SecurityGroupRules = rules
+	}
 	left := portLabels(active.PortsAlreadyOpen)
 	if len(left) > 0 {
 		e.Printer.StepDone(notOursText(left))
@@ -339,17 +357,18 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 
 	unconfirmedIDs := floatingip.ReceiptIDs(remaining)
 	cleanupPending := ipPending || extraErr != nil || len(rules.Failed) > 0 || uncheckedErr != nil || len(lostMissing) > 0
+	status := "destroyed"
+	if cleanupPending {
+		status = "partial"
+	}
 	if opts.Result != nil {
+		opts.Result.Status = status
 		opts.Result.CleanupPending = cleanupPending
 		opts.Result.UnconfirmedFloatingIPIDs = unconfirmedIDs
 		opts.Result.RuleCleanupPending = len(rules.Failed) > 0 || uncheckedErr != nil
 	}
 
 	if e.Printer.IsJSON() {
-		status := "destroyed"
-		if cleanupPending {
-			status = "partial"
-		}
 		out := map[string]any{"status": status, "cleanup_pending": cleanupPending, "vm_id": vmID, "vm_ip": vmIP}
 		if shown.VMName != "" {
 			out["vm_name"] = shown.VMName
@@ -385,12 +404,11 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		}
 		if len(unconfirmedIDs) > 0 {
 			out["lost_floating_ip_ids_unconfirmed"] = unconfirmedIDs
-			out["_untrusted"] = []string{"lost_floating_ip_ids_unconfirmed"}
 		}
 		if len(lostMissing) > 0 {
 			out["lost_floating_ips_not_found"] = lostMissing
 		}
-		return e.Printer.JSON(out)
+		return e.printDestroyJSON(out)
 	}
 	if ipPending {
 		e.Printer.Warning(fipErr.Error())
@@ -399,11 +417,15 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		e.Printer.Warning(addressHint)
 	}
 	if cleanupPending {
-		e.Printer.Warning(i18n.T("Resource cleanup is incomplete.", "Уборка ресурсов не завершена."))
+		e.warnIncompleteCleanup()
 		return nil
 	}
 	e.Printer.Success(i18n.T("Deployment destroyed successfully.", "Развёртывание удалено."))
 	return nil
+}
+
+func (e *Engine) warnIncompleteCleanup() {
+	e.Printer.Warning(i18n.T("Resource cleanup is incomplete.", "Уборка ресурсов не завершена."))
 }
 
 // releaseLostAddresses reports released addresses and unresolved create receipts.
@@ -425,9 +447,15 @@ func (e *Engine) releaseLostAddresses(ctx context.Context, sf *state.File, rec *
 }
 
 // ErrDeletionUnconfirmed is the cause of the error destroy returns when
-// Cloud.ru accepted the delete but the VM was still there after the wait:
+// Cloud.ru accepted the delete but the VM's disappearance was not confirmed:
 // the MCP tool answers it as partial.
 var ErrDeletionUnconfirmed = stderrors.New("VM deletion not confirmed")
+
+func terminalVMConfirmationError(err error) bool {
+	// Compute represents a 429 with a CLI reason instead of a StatusError.
+	status := provision.HTTPStatus(err)
+	return status >= 400 && status < 500 && !isNotDeletableYet(err) || clerrors.Reason(err) == clerrors.CodeAPIRateLimited
+}
 
 // deletionUnconfirmed is that error: API_ERROR (exit 5) — the outcome is
 // Cloud.ru's, as for a VM that "cannot be deleted in its current state"
@@ -615,6 +643,9 @@ func (e *Engine) finishPendingRules(ctx context.Context, opts DestroyOptions, st
 		return err
 	}
 	rules := e.closeRules(ctx, sf, pending)
+	if opts.Result != nil {
+		opts.Result.SecurityGroupRules = rules
+	}
 	finishRuleScans(sf, completedScans)
 	for _, id := range pending {
 		sgrules.Retire(sf, id)
@@ -623,18 +654,19 @@ func (e *Engine) finishPendingRules(ctx context.Context, opts DestroyOptions, st
 		return err
 	}
 	cleanupPending := len(rules.Failed) > 0 || uncheckedErr != nil
+	status := "destroyed"
+	if cleanupPending {
+		status = "rules_pending"
+	}
 	if uncheckedErr != nil {
 		e.Printer.Warning(UncheckedRules(uncheckedErr))
 	}
 	if opts.Result != nil {
+		opts.Result.Status = status
 		opts.Result.CleanupPending = cleanupPending
-		opts.Result.RuleCleanupPending = len(rules.Failed) > 0 || uncheckedErr != nil
+		opts.Result.RuleCleanupPending = cleanupPending
 	}
 	if e.Printer.IsJSON() {
-		status := "destroyed"
-		if cleanupPending {
-			status = "rules_pending"
-		}
 		out := map[string]any{"status": status, "cleanup_pending": cleanupPending, "security_group_rules": rules}
 		if cleanupPending && vmID != "" {
 			out["vm_id"] = vmID
@@ -645,12 +677,25 @@ func (e *Engine) finishPendingRules(ctx context.Context, opts DestroyOptions, st
 		if cleanupPending {
 			out["hint"] = sgrules.RuleRetryHint()
 		}
-		return e.Printer.JSON(out)
+		return e.printDestroyJSON(out)
 	}
-	if !cleanupPending {
+	if cleanupPending {
+		e.warnIncompleteCleanup()
+	} else {
 		e.Printer.Success(i18n.T("Security group rules deleted.", "Правила группы безопасности удалены."))
 	}
 	return nil
+}
+
+func (e *Engine) printDestroyJSON(out map[string]any) error {
+	var untrusted []string
+	for _, field := range []string{"lost_floating_ip_ids_unconfirmed", "security_group_rules", "vm_id"} {
+		if _, ok := out[field]; ok {
+			untrusted = append(untrusted, field)
+		}
+	}
+	out["_untrusted"] = untrusted
+	return e.Printer.JSON(out)
 }
 
 // fipReleaseAttempts bounds DeleteFloatingIP retries: right after the VM is
@@ -790,8 +835,19 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 	t := e.timings()
 	var lastErr error
 	for attempt := 0; attempt < fipReleaseAttempts; attempt++ {
-		err := e.Cloud.DeleteFloatingIP(ctx, fipID, projectID)
-		if err == nil || floatingip.NotFound(err) {
+		if rec.Status == "destroying" || attempt > 0 {
+			// A previous DELETE may have landed, or the address may now belong to another VM.
+			fip, err := provision.ReadFloatingIPForCleanup(ctx, e.Cloud, fipID)
+			if floatingip.ServiceNotFound(err) {
+				e.Printer.StepDone(i18n.T("Floating IP already released", "Floating IP уже освобождён"))
+				return nil
+			}
+			if err != nil || fip == nil || fip.ID != fipID || fip.State == "deleting" || fip.OnNATGateway() || !floatingip.FreeOrOf(rec.VMID)(*fip) {
+				return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
+			}
+		}
+		err := e.Cloud.DeleteFloatingIP(httpretry.Once(ctx), fipID, projectID)
+		if err == nil || floatingip.NotFound(err) || clerrors.Reason(err) == clerrors.CodeAPIUnreachable {
 			return e.confirmFloatingIPReleased(ctx, fipID, rec.VMIP, err != nil)
 		}
 		lastErr = err
@@ -826,6 +882,10 @@ func (e *Engine) confirmFloatingIPReleased(ctx context.Context, id, ip string, a
 		}
 		return nil
 	}
+	return unconfirmedFloatingIP(ctx, id, ip)
+}
+
+func unconfirmedFloatingIP(ctx context.Context, id, ip string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -865,15 +925,10 @@ func isNotDeletableYet(err error) bool {
 	return st == http.StatusConflict || st == http.StatusUnprocessableEntity
 }
 
-// isTransientServerError is a 502/503/504 from DELETE: the compute adapter
-// repeats those only for GET, and while waiting for a deletable VM one of
-// them should not end the wait.
+// A server error on the same VM's DELETE does not end an ongoing wait.
 func isTransientServerError(err error) bool {
-	switch provision.HTTPStatus(err) {
-	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return true
-	}
-	return false
+	status := provision.HTTPStatus(err)
+	return status >= 500 && status < 600
 }
 
 // deleteVMWhenDeletable deletes the VM, waiting while Cloud.ru refuses
@@ -938,7 +993,8 @@ func (e *Engine) waitAndDeleteVM(ctx context.Context, vmID, projectID string) (e
 			return ctx.Err()
 		case <-time.After(t.DeletablePollInterval):
 		}
-		err = remove(ctx, vmID)
+		// The wait loop decides whether this DELETE should be sent again.
+		err = remove(httpretry.NoStatusRetries(ctx), vmID)
 		if err == nil || !(isNotDeletableYet(err) || isTransientServerError(err)) {
 			return err
 		}
