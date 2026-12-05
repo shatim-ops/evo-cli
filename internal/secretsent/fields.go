@@ -242,13 +242,20 @@ func PairSecret(tool, name string, value any) bool {
 }
 
 // URLPasswords extracts userinfo passwords from any scheme://[user]:pass@host
-// URLs in s (both URL-unescaped and raw percent-encoded forms).
+// URLs in s (decoded, canonical re-encoded, and raw substring between ':' and '@'
+// in the URL authority).
 func URLPasswords(s string) []string {
 	if !strings.Contains(s, "://") {
 		return nil
 	}
 	var out []string
 	addURL := func(cand string) {
+		if rawPass := rawAuthorityPassword(cand); rawPass != "" {
+			out = append(out, rawPass)
+			if unesc, err := url.PathUnescape(rawPass); err == nil && unesc != "" && unesc != rawPass {
+				out = append(out, unesc)
+			}
+		}
 		u, err := url.Parse(cand)
 		if err != nil || u.Scheme == "" || u.Host == "" || u.User == nil {
 			return
@@ -256,8 +263,8 @@ func URLPasswords(s string) []string {
 		if pass, has := u.User.Password(); has && pass != "" {
 			out = append(out, pass)
 		}
-		if _, rawPass, ok := strings.Cut(u.User.String(), ":"); ok && rawPass != "" {
-			out = append(out, rawPass)
+		if _, encPass, ok := strings.Cut(u.User.String(), ":"); ok && encPass != "" {
+			out = append(out, encPass)
 		}
 	}
 	addURL(strings.TrimSpace(s))
@@ -291,6 +298,31 @@ func URLPasswords(s string) []string {
 		rest = rest[idx+3:]
 	}
 	return out
+}
+
+func rawAuthorityPassword(cand string) string {
+	idx := strings.Index(cand, "://")
+	if idx <= 0 {
+		return ""
+	}
+	for i := 0; i < idx; i++ {
+		if !isSchemeChar(cand[i]) {
+			return ""
+		}
+	}
+	auth := cand[idx+3:]
+	if cut := strings.IndexAny(auth, "/?#"); cut >= 0 {
+		auth = auth[:cut]
+	}
+	at := strings.LastIndexByte(auth, '@')
+	if at <= 0 || at+1 >= len(auth) {
+		return ""
+	}
+	_, rawPass, ok := strings.Cut(auth[:at], ":")
+	if !ok {
+		return ""
+	}
+	return rawPass
 }
 
 func isSchemeChar(c byte) bool {

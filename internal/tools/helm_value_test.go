@@ -175,25 +175,65 @@ echo "STATUS: deployed ($flat)"
 			runKubectl = origKubectl
 		})
 
-		// Stopped during repo add: output quoting repo_url password and set password is masked.
-		const repoPass = "MARKER_REPO_PASS_2465E"
-		runHelm = func(_ context.Context, _ string, _ time.Duration, args ...string) (string, error) {
-			return "adding repo with " + repoPass + " and " + mSetPass, fmt.Errorf("helm timed out: %w", context.DeadlineExceeded)
+		// Stopped during repo add with values, secret & benign set, raw
+		// percent-encoded repo_url and chart userinfo: the ENTIRE JSON answer
+		// (including next_args, output and next) contains zero markers.
+		const (
+			repoRawPass  = "REPO%2FSEC%20PASS%402465E"
+			repoDecPass  = "REPO/SEC PASS@2465E"
+			chartRawPass = "CHART%2FSEC%20PASS%402465F"
+			chartDecPass = "CHART/SEC PASS@2465F"
+		)
+		runHelm = func(_ context.Context, _ string, _ time.Duration, _ ...string) (string, error) {
+			return "adding repo with " + repoRawPass + " / " + repoDecPass + " / " + chartRawPass + " / " + chartDecPass + " and " + mSetPass,
+				fmt.Errorf("helm timed out: %w", context.DeadlineExceeded)
 		}
 		repoArgs := baseArgs(true)
-		repoArgs["repo_url"] = "https://user:" + repoPass + "@charts.example.com"
+		repoArgs["repo_url"] = "https://user:" + repoRawPass + "@charts.example.com/repo"
+		repoArgs["chart"] = "https://user:" + chartRawPass + "@charts.example.com/charts/web-1.0.tgz"
+		repoArgs["set"] = []any{
+			"auth.rootPassword=" + mSetPass,
+			"service.type=ClusterIP",
+		}
 		text, isErr := r.handlers["k8s_helm"](context.Background(), repoArgs)
 		var ans map[string]any
 		if err := json.Unmarshal([]byte(text), &ans); err != nil || isErr || ans["status"] != "stopped_at_limit" || ans["stage"] != "repo add" {
 			t.Fatalf("helmAtLimit repo add: isErr=%v, %s", isErr, text)
 		}
-		// On repo stages next_args clones args for continuation retry; output and next must mask secrets.
-		repoOut, _ := ans["output"].(string)
-		repoNext, _ := ans["next"].(string)
-		assertNoMarker(t, "helmAtLimit repo add output", repoOut)
-		assertNoMarker(t, "helmAtLimit repo add next", repoNext)
-		if strings.Contains(repoOut, repoPass) || strings.Contains(repoNext, repoPass) || !strings.Contains(repoOut, "[redacted]") {
-			t.Errorf("helmAtLimit repo add did not mask output/next: output=%q next=%q", repoOut, repoNext)
+		assertNoMarker(t, "helmAtLimit repo add full JSON", text)
+		for _, leak := range []string{repoRawPass, repoDecPass, chartRawPass, chartDecPass, "REPO%2FSEC", "CHART%2FSEC"} {
+			if strings.Contains(text, leak) {
+				t.Errorf("helmAtLimit repo add leaked %q in full JSON:\n%s", leak, text)
+			}
+		}
+		if !strings.Contains(ans["output"].(string), "[redacted]") {
+			t.Errorf("helmAtLimit repo add did not mask output: %s", text)
+		}
+		nextArgs, _ := ans["next_args"].(map[string]any)
+		if _, hasVals := nextArgs["values"]; hasVals {
+			t.Errorf("helmAtLimit repo add kept values in next_args: %v", nextArgs)
+		}
+		if _, hasRepo := nextArgs["repo_url"]; hasRepo {
+			t.Errorf("helmAtLimit repo add kept credentialed repo_url in next_args: %v", nextArgs)
+		}
+		if _, hasChart := nextArgs["chart"]; hasChart {
+			t.Errorf("helmAtLimit repo add kept credentialed chart in next_args: %v", nextArgs)
+		}
+		if gotSet := helmSetArgs(nextArgs["set"]); len(gotSet) != 1 || gotSet[0] != "service.type=ClusterIP" {
+			t.Errorf("helmAtLimit repo add next_args.set = %v, want [service.type=ClusterIP]", gotSet)
+		}
+
+		// Stopped during helm status read with stray sensitive args: full JSON has zero markers and no confirmed.
+		statusArgs := baseArgs(true)
+		statusArgs["action"] = "status"
+		statusArgs["repo_url"] = "https://user:" + repoRawPass + "@charts.example.com/repo"
+		text, isErr = r.handlers["k8s_helm"](context.Background(), statusArgs)
+		if err := json.Unmarshal([]byte(text), &ans); err != nil || isErr || ans["status"] != "stopped_at_limit" || ans["stage"] != "status" {
+			t.Fatalf("helmAtLimit status: isErr=%v, %s", isErr, text)
+		}
+		assertNoMarker(t, "helmAtLimit status full JSON", text)
+		if strings.Contains(text, repoRawPass) || strings.Contains(text, repoDecPass) {
+			t.Errorf("helmAtLimit status leaked URL secret in full JSON:\n%s", text)
 		}
 
 		// Stopped during main helm install: output quoting values and set secrets is masked.
@@ -209,19 +249,24 @@ echo "STATUS: deployed ($flat)"
 			t.Errorf("helmAtLimit install lost benign text or mask: %s", text)
 		}
 
-		// Stopped during kubectl: output is masked and non-verb first word is not echoed.
+		// Stopped during kubectl read: output is masked and secret flags/literals are omitted from next_args.
 		runKubectl = func(_ context.Context, _, _ string, _ time.Duration, _ ...string) (string, error) {
-			return "waiting with " + mValPass, fmt.Errorf("kubectl timed out: %w", context.DeadlineExceeded)
+			return "waiting with " + mValPass + " and " + mSetPass, fmt.Errorf("kubectl timed out: %w", context.DeadlineExceeded)
 		}
 		kText, kErr := r.handlers["k8s_kubectl"](context.Background(), map[string]any{
 			"cluster_id": faultCluster,
-			"args":       "--namespace=" + mSetPass + " wait --for=condition=Ready pod/web --set password=" + mValPass,
+			"args":       "wait --for=condition=Ready pod/web -n app --set password=" + mValPass + " --from-literal=api_key=" + mSetPass,
 			"confirmed":  true,
 		})
-		if kErr {
-			t.Fatalf("kubectlAtLimit returned error: %s", kText)
+		var kAns map[string]any
+		if err := json.Unmarshal([]byte(kText), &kAns); err != nil || kErr || kAns["status"] != "stopped_at_limit" {
+			t.Fatalf("kubectlAtLimit returned error: isErr=%v, %s", kErr, kText)
 		}
-		assertNoMarker(t, "kubectlAtLimit", kText)
+		assertNoMarker(t, "kubectlAtLimit read full JSON", kText)
+		kNextArgs, _ := kAns["next_args"].(map[string]any)
+		if kNextArgs["args"] != "wait --for=condition=Ready pod/web -n app" {
+			t.Errorf("kubectlAtLimit next_args.args = %v, want safe read args only", kNextArgs["args"])
+		}
 	})
 
 	t.Run("kubectl commas, braces, flags before set env, run --env and --docker-password", func(t *testing.T) {
@@ -397,13 +442,13 @@ func TestKubeDescriptions_MaskingBoundaryParity(t *testing.T) {
 	}{
 		{
 			name:   "k8s_helm",
-			wantEN: []string{"Output masks set/values", "credential keys", "URL passwords", "not secrets under other keys"},
-			wantRU: []string{"В выводе скрываются значения set и values", "ключами учётных данных", "пароли в URL", "но не секреты под другими ключами"},
+			wantEN: []string{"Output masks set/values credential keys", "URL passwords", "not other keys", "stopped_at_limit omits sensitive next_args"},
+			wantRU: []string{"В выводе скрываются значения set и values", "ключами учётных данных", "пароли в URL", "но не секреты под другими ключами", "при stopped_at_limit чувствительные аргументы исключаются из next_args"},
 		},
 		{
 			name:   "k8s_kubectl",
-			wantEN: []string{"Output masks --from-literal/env/--set credential keys", "--docker-password", "URL passwords", "not other args"},
-			wantRU: []string{"В выводе скрываются значения под ключами учётных данных", "--from-literal", "set env", "run --env", "--docker-password", "пароли в URL", "но не другие аргументы"},
+			wantEN: []string{"Output masks --from-literal/env/--set credential keys", "--docker-password", "URL passwords", "not other args", "stopped_at_limit omits secret next_args"},
+			wantRU: []string{"В выводе скрываются значения под ключами учётных данных", "--from-literal", "set env", "run --env", "--docker-password", "пароли в URL", "но не другие аргументы", "при stopped_at_limit секретные аргументы исключаются из next_args"},
 		},
 	} {
 		tl, ok := r.Lookup(tc.name)

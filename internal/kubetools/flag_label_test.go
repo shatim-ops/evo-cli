@@ -21,7 +21,12 @@ func TestCheckConnectionFlags_NameTheFlagNotItsValue(t *testing.T) {
 	t.Cleanup(func() { i18n.SetLang(i18n.EN) })
 	for _, lang := range []string{i18n.EN, i18n.RU} {
 		i18n.SetLang(lang)
-		for _, f := range []string{"--token=" + secret, "--password=" + secret, "--server=https://" + secret, "--kuberc=" + secret, "-s" + secret} {
+		for _, f := range []string{
+			"--token=" + secret, "--password=" + secret, "--server=https://" + secret,
+			"--kuberc=" + secret, "-s" + secret,
+			"--json=" + secret, "--yes=" + secret, "-y=" + secret,
+			"--verbose=" + secret, "--no-color=" + secret, "--project-id=" + secret, "--region=" + secret,
+		} {
 			// Flag after the command (word 3) and before the command (word 1 / word 3).
 			cases := []struct {
 				fields []string
@@ -52,6 +57,41 @@ func TestCheckConnectionFlags_NameTheFlagNotItsValue(t *testing.T) {
 					t.Errorf("%s %v: want position %q and next step %q in %q", lang, tc.fields, wantPos, wantStep, msg)
 				}
 			}
+		}
+		// Unknown -o / --output formats are refused by word position without echoing the value.
+		for _, tc := range []struct {
+			fields []string
+			posEN  string
+			posRU  string
+		}{
+			{[]string{"get", "pods", "-o", secret}, "word 4", "аргумент 4"},
+			{[]string{"get", "pods", "-o" + secret}, "word 3", "аргумент 3"},
+			{[]string{"get", "pods", "--output=" + secret}, "word 3", "аргумент 3"},
+			{[]string{"get", "pods", "-o"}, "word 3", "аргумент 3"},
+		} {
+			err := CheckConnectionFlags(tc.fields)
+			if err == nil {
+				t.Fatalf("%s %v: want refusal for invalid -o", lang, tc.fields)
+			}
+			msg := err.Error()
+			if strings.Contains(strings.ToLower(msg), "s3cr3t") {
+				t.Errorf("%s %v: invalid -o echoed value: %s", lang, tc.fields, msg)
+			}
+			wantPos := tc.posEN
+			wantStep := "-o json"
+			if lang == i18n.RU {
+				wantPos = tc.posRU
+			}
+			if !strings.Contains(msg, wantPos) || !strings.Contains(msg, wantStep) {
+				t.Errorf("%s %v: want %q and %q in %q", lang, tc.fields, wantPos, wantStep, msg)
+			}
+		}
+		if verb, word := FirstCommandWord([]string{"-n", nsSecret, "--context=c1", secret, "pods"}); verb != secret || word != 4 {
+			t.Errorf("FirstCommandWord = (%q, %d), want (%q, 4)", verb, word, secret)
+		}
+		uErr := UnknownVerbError(3).Error()
+		if strings.Contains(strings.ToLower(uErr), "s3cr3t") {
+			t.Errorf("UnknownVerbError leaked marker: %s", uErr)
 		}
 	}
 }

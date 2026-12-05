@@ -139,3 +139,172 @@ func TestD114_HelmValues_BrokenYAMLFallbackAndKubectlValues(t *testing.T) {
 		})
 	}
 }
+
+// D114 / #2465: URLPasswords and HelmValues extract raw percent-encoded,
+// decoded and re-encoded passwords from both repo_url and chart URLs.
+func TestD114_URLPasswords_RawPercentEncodedAndChart(t *testing.T) {
+	const (
+		rawRepoPass  = "R%2fP%2FA%20S%401"
+		decRepoPass  = "R/P/A S@1"
+		rawChartPass = "C%2fH%2FA%20R%402"
+		decChartPass = "C/H/A R@2"
+	)
+	repoURL := "https://ops:" + rawRepoPass + "@charts.example.com/repo"
+	chartURL := "https://ops:" + rawChartPass + "@charts.example.com/charts/web-1.0.tgz"
+
+	vals := HelmValues("", nil, repoURL, chartURL)
+	rawOut := "fetch failed: " + repoURL + " (" + decRepoPass + ") and " + chartURL + " (" + decChartPass + ")"
+	got := MaskText(rawOut, vals)
+	for _, leak := range []string{rawRepoPass, decRepoPass, rawChartPass, decChartPass, "R%2fP", "C%2fH", "R/P/A", "C/H/A"} {
+		if strings.Contains(got, leak) {
+			t.Errorf("URL secret %q leaked in masked output:\n%s\nvals=%v", leak, got, vals)
+		}
+	}
+}
+
+// D114 / #2465: valid YAML unwraps aliases on pair names/values and memoizes
+// DAG nodes so repeated alias subtrees do not blow up exponentially; broken
+// YAML extracts name/value pairs and multiline '|' / '>' block scalars.
+func TestD114_HelmValues_YAMLAliasDAGAndBrokenBlockPairs(t *testing.T) {
+	// (a) YAML alias on the secret pair name and value.
+	aliasYAML := strings.Join([]string{
+		"anchors:",
+		"  keyName: &kname DB_PASSWORD",
+		"  secVal: &sval ALIAS_PAIR_SECRET_801",
+		"env:",
+		"  - name: *kname",
+		"    value: *sval",
+	}, "\n")
+	if got := MaskText("val=ALIAS_PAIR_SECRET_801", HelmValues(aliasYAML, nil)); got != "val=[redacted]" {
+		t.Errorf("YAML alias pair secret leaked: %s", got)
+	}
+
+	// (b) 40-level YAML alias DAG (2^40 paths without memoization).
+	var dag strings.Builder
+	dag.WriteString("l0: &n0\n  password: DAG_LEAF_SECRET_802\n")
+	for i := 1; i <= 40; i++ {
+		prev := "n" + string(rune('0'+((i-1)/10))) + string(rune('0'+((i-1)%10)))
+		cur := "n" + string(rune('0'+(i/10))) + string(rune('0'+(i%10)))
+		if i-1 < 10 {
+			prev = "n" + string(rune('0'+(i-1)))
+		}
+		if i < 10 {
+			cur = "n" + string(rune('0'+i))
+		}
+		dag.WriteString("l_" + cur + ": &" + cur + "\n  left: *" + prev + "\n  right: *" + prev + "\n")
+	}
+	dagVals := HelmValues(dag.String(), nil)
+	if got := MaskText("dag=DAG_LEAF_SECRET_802", dagVals); got != "dag=[redacted]" {
+		t.Errorf("DAG YAML secret leaked: %s", got)
+	}
+
+	// (c) Broken YAML with name/value pairs (both orders) and '|' / '>' block scalars.
+	broken := strings.Join([]string{
+		"env:",
+		"  - name: DB_PASSWORD",
+		"    value: BROKEN_PAIR_VAL_803",
+		"  - value: BROKEN_REV_VAL_804",
+		"    name: GITHUB_TOKEN",
+		"  - name: TLS_PRIVATE_KEY",
+		"    value: |-",
+		"      BROKEN_BLOCK_LINE1_805",
+		"      BROKEN_BLOCK_LINE2_806",
+		"auth:",
+		"  secret: >",
+		"    BROKEN_FOLDED_A_807",
+		"    BROKEN_FOLDED_B_808",
+		"  corrupt: [unclosed",
+	}, "\n")
+	bVals := HelmValues(broken, nil)
+	rawBroken := "BROKEN_PAIR_VAL_803 / BROKEN_REV_VAL_804 / BROKEN_BLOCK_LINE1_805 / BROKEN_BLOCK_LINE2_806 / BROKEN_FOLDED_A_807 BROKEN_FOLDED_B_808"
+	maskedBroken := MaskText(rawBroken, bVals)
+	for _, mk := range []string{
+		"BROKEN_PAIR_VAL_803", "BROKEN_REV_VAL_804",
+		"BROKEN_BLOCK_LINE1_805", "BROKEN_BLOCK_LINE2_806",
+		"BROKEN_FOLDED_A_807", "BROKEN_FOLDED_B_808",
+	} {
+		if strings.Contains(maskedBroken, mk) {
+			t.Errorf("broken YAML marker %q leaked in %q (vals=%v)", mk, maskedBroken, bVals)
+		}
+	}
+}
+
+// D114 / #2465: kubectl literal values "true", "false" and "null" under secret
+// keys are strings, not YAML booleans/nulls, and must be collected.
+func TestD114_KubectlValues_KeepsTrueFalseNullStrings(t *testing.T) {
+	fields := []string{
+		"set", "env", "deploy/web",
+		"DB_PASSWORD=true",
+		"--from-literal=api_key=false",
+		"--env=SECRET_TOKEN=null",
+	}
+	vals := KubectlValues(fields)
+	got := MaskText("DB_PASSWORD=true api_key=false SECRET_TOKEN=null", vals)
+	want := "DB_PASSWORD=[redacted] api_key=[redacted] SECRET_TOKEN=[redacted]"
+	if got != want {
+		t.Errorf("MaskText = %q, want %q (vals=%v)", got, want, vals)
+	}
+}
+
+// D114 / #2465: CleanKubectlArgs removes secret-bearing flags, literals and URLs
+// while keeping safe read arguments.
+func TestD114_CleanKubectlArgs_StripsSecretsKeepsSafeArgs(t *testing.T) {
+	raw := "wait --for=condition=Ready pod/web -n app --set password=SEC_A --from-literal api_key=SEC_B --docker-password SEC_C --env=APP_MODE=prod https://u:SEC_D@charts.example.com"
+	got := CleanKubectlArgs(raw)
+	want := "wait --for=condition=Ready pod/web -n app --env=APP_MODE=prod"
+	if got != want {
+		t.Errorf("CleanKubectlArgs = %q, want %q", got, want)
+	}
+}
+
+// D114 / #2465: snake_case, camelCase and kebab-case credential keys in values
+// YAML and --set (api_token, auth_token, access_token, refresh_token,
+// client_secret, db_password, signing_key, db_pass, redis_pwd) are masked,
+// while non-secret exceptions (page_token, public_key, secret_name, max_tokens,
+// bare key) remain unmasked.
+func TestD114_HelmValues_AllCredentialKeyCasingVariants(t *testing.T) {
+	values := strings.Join([]string{
+		"api_token: CANARY_YAML_TOK_SNAKE",
+		"apiToken: CANARY_YAML_TOK_CAMEL",
+		"api-token: CANARY_YAML_TOK_KEBAB",
+		"auth:",
+		"  auth_token: CANARY_AUTH_TOK_1",
+		"  authToken: CANARY_AUTH_TOK_2",
+		"  auth-token: CANARY_AUTH_TOK_3",
+		"  access_token: CANARY_ACC_TOK_4",
+		"  refresh_token: CANARY_REF_TOK_5",
+		"  client_secret: CANARY_CLI_SEC_6",
+		"  db_password: CANARY_DB_PWD_7",
+		"  signing_key: CANARY_SIGN_KEY_8",
+		"  db_pass: CANARY_DB_PASS_9",
+		"  redis_pwd: CANARY_REDIS_PWD_10",
+		"  public_key: ssh-ed25519-BENIGN_PUB",
+		"  secret_name: BENIGN_SEC_NAME",
+		"  page_token: BENIGN_PAGE_CURSOR",
+		"  max_tokens: BENIGN_4096",
+		"tolerations:",
+		"  - key: BENIGN_TOL_KEY",
+	}, "\n")
+	sets := []string{
+		"extra.api_token=CANARY_SET_API_TOK",
+		"extra.authTokens={CANARY_BRACE_TOK_A,CANARY_BRACE_TOK_B}",
+	}
+	vals := HelmValues(values, sets)
+	raw := strings.Join([]string{
+		"CANARY_YAML_TOK_SNAKE", "CANARY_YAML_TOK_CAMEL", "CANARY_YAML_TOK_KEBAB",
+		"CANARY_AUTH_TOK_1", "CANARY_AUTH_TOK_2", "CANARY_AUTH_TOK_3",
+		"CANARY_ACC_TOK_4", "CANARY_REF_TOK_5", "CANARY_CLI_SEC_6",
+		"CANARY_DB_PWD_7", "CANARY_SIGN_KEY_8", "CANARY_DB_PASS_9", "CANARY_REDIS_PWD_10",
+		"CANARY_SET_API_TOK", "CANARY_BRACE_TOK_A", "CANARY_BRACE_TOK_B",
+		"ssh-ed25519-BENIGN_PUB", "BENIGN_SEC_NAME", "BENIGN_PAGE_CURSOR", "BENIGN_4096", "BENIGN_TOL_KEY",
+	}, " | ")
+	masked := MaskText(raw, vals)
+	if strings.Contains(masked, "CANARY_") {
+		t.Errorf("canary credential leaked in:\n%s\nvals=%v", masked, vals)
+	}
+	for _, keep := range []string{"ssh-ed25519-BENIGN_PUB", "BENIGN_SEC_NAME", "BENIGN_PAGE_CURSOR", "BENIGN_4096", "BENIGN_TOL_KEY"} {
+		if !strings.Contains(masked, keep) {
+			t.Errorf("benign value %q was over-masked in:\n%s", keep, masked)
+		}
+	}
+}

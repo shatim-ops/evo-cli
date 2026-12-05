@@ -680,6 +680,24 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 		}
 		if p.Type == "array" {
 			vals, _ := cmd.Flags().GetStringArray(name)
+			if t.Name == "k8s_helm" && p.Name == "set" {
+				if len(vals) == 1 && strings.HasPrefix(strings.TrimSpace(vals[0]), "[") {
+					v, err := coerceArg(p, vals[0])
+					if err != nil {
+						return nil, clerrors.New(clerrors.CodeUsage, fmt.Sprintf("--%s: %v", name, err), "")
+					}
+					out[p.Name] = v
+					continue
+				}
+				items := make([]any, 0, len(vals))
+				for _, val := range vals {
+					if val != "" {
+						items = append(items, val)
+					}
+				}
+				out[p.Name] = items
+				continue
+			}
 			raw = strings.Join(vals, ",")
 		} else {
 			raw = cmd.Flags().Lookup(name).Value.String()

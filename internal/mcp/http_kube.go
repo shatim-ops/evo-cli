@@ -63,6 +63,11 @@ var kubectlHTTPDeniedFlags = map[string]bool{
 // to stderr, which reaches the caller with the output.
 var kubectlHTTPVerbosityFlags = map[string]bool{"v": true, "vmodule": true}
 
+var kubectlHTTPEvoFlags = map[string]bool{
+	"json": true, "yes": true, "y": true, "verbose": true,
+	"no-color": true, "project-id": true, "region": true,
+}
+
 // outputArg is an -o / --output value and the 1-based word it came from.
 type outputArg struct {
 	val  string
@@ -117,6 +122,9 @@ func kubectlCheck(fields []string, allowSecrets bool, w wording) error {
 			if fl.Follows(verb) {
 				continue // logs -f is --follow, not a file
 			}
+			if kubectlHTTPEvoFlags[name] {
+				return fmt.Errorf("k8s_kubectl %s: evo flag %s (word %d) is not a kubectl flag; omit %s from args", w.where, fl.Label(), i+1, fl.Label())
+			}
 			if kubectlHTTPDeniedFlags[name] || strings.Contains(name, "file") || strings.HasSuffix(name, "-dir") {
 				// A name of the closed list is named; one refused by its
 				// shape ("…file", "…-dir") is any text typed, so the flag
@@ -137,13 +145,19 @@ func kubectlCheck(fields []string, allowSecrets bool, w wording) error {
 			switch name {
 			case "o", "output":
 				word := i + 1
-				if !fl.HasVal && i+1 < len(fields) {
+				if !fl.HasVal {
+					if i+1 >= len(fields) || fields[i+1] == "--" {
+						return fmt.Errorf("k8s_kubectl %s: flag %s in word %d requires an output format; use -o json, -o yaml, -o wide or -o name", w.where, fl.Label(), word)
+					}
 					i++
 					word = i + 1
 					val = fields[i]
 				}
 				if strings.Contains(strings.ToLower(val), "file") {
 					return fmt.Errorf("k8s_kubectl %s: output format in word %d reads a file on the MCP server; use -o json, -o yaml, -o wide or -o name", w.where, word)
+				}
+				if !kubetools.ValidOutputFormat(val) {
+					return fmt.Errorf("k8s_kubectl %s: unknown output format in word %d; use -o json, -o yaml, -o wide or -o name", w.where, word)
 				}
 				outputs = append(outputs, outputArg{val: val, word: word})
 			case "template", "go-template":

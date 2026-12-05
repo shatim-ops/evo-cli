@@ -356,3 +356,318 @@ func mustMarshal(t *testing.T, v any) string {
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
+
+// D114 / #2465: CLI --set (and evo tools call --arg set=...) preserves escaped
+// commas (\,) and brace lists ({...}) in helm's argv without splitting them,
+// masks the full secrets (including tails after commas) in errors and output,
+// and keeps diagnostic text intact.
+func TestD114_HelmCLISetPreservesEscapedCommaAndBraces(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake helm script uses /bin/sh")
+	}
+	const (
+		commaHead = "SYNTH_ESC_HEAD_2465"
+		commaTail = "SYNTH_ESC_TAIL_2465"
+		braceA    = "SYNTH_BRACE_A_2465"
+		braceB    = "SYNTH_BRACE_B_2465"
+		benign    = "ClusterIP-diag"
+	)
+	escSet := `auth.password=` + commaHead + `\,` + commaTail
+	braceSet := `auth.passwords={` + braceA + `,` + braceB + `}`
+	benignSet := `service.type=` + benign
+
+	w, _ := withJSONWorld(t)
+	argvFile := filepath.Join(t.TempDir(), "helm-argv.txt")
+	modeFile := filepath.Join(t.TempDir(), "helm-set-mode.txt")
+	script := `
+rec=` + shellQuote(argvFile) + `
+mode=$(cat ` + shellQuote(modeFile) + ` 2>/dev/null || echo fail)
+: > "$rec"
+for a in "$@"; do
+  printf 'ARG:%s\n' "$a" >> "$rec"
+done
+flat=$(tr '\n' ' ' < "$rec")
+if [ "$mode" = "fail" ]; then
+  echo "Error: CHART RENDER FAILED: $flat ("` + shellQuote(commaHead+","+commaTail) + `")"
+  exit 1
+fi
+echo "STATUS: deployed $flat ("` + shellQuote(commaHead+","+commaTail) + `")"
+`
+	putFakeKube(t, script)
+
+	checkArgv := func(t *testing.T, label string) {
+		t.Helper()
+		b, err := os.ReadFile(argvFile)
+		if err != nil {
+			t.Fatalf("%s: read argv: %v", label, err)
+		}
+		got := string(b)
+		for _, wantLine := range []string{"ARG:" + escSet + "\n", "ARG:" + braceSet + "\n", "ARG:" + benignSet + "\n"} {
+			if !strings.Contains(got, wantLine) {
+				t.Errorf("%s: helm argv lost unsplit --set item %q:\n%s", label, strings.TrimSpace(wantLine), got)
+			}
+		}
+	}
+	checkNoLeak := func(t *testing.T, label, text string) {
+		t.Helper()
+		for _, sub := range []string{commaHead, commaTail, braceA, braceB} {
+			if strings.Contains(text, sub) {
+				t.Errorf("%s: secret part %q leaked in output:\n%s", label, sub, text)
+			}
+		}
+	}
+
+	cliInvocations := [][]string{
+		{"--yes", "k8s", "helm", addonClusterID, "install", "--release", "web", "--chart", "bitnami/nginx", "--set", escSet, "--set", braceSet, "--set", benignSet},
+		{"--json", "--yes", "k8s", "helm", addonClusterID, "install", "--release", "web", "--chart", "bitnami/nginx", "--set", escSet, "--set", braceSet, "--set", benignSet},
+		{"--yes", "tools", "call", "k8s_helm", "--arg", "cluster_id=" + addonClusterID, "--arg", "action=install", "--arg", "release=web", "--arg", "chart=bitnami/nginx", "--arg", "set=" + escSet, "--arg", "set=" + braceSet, "--arg", "set=" + benignSet},
+	}
+
+	// Failure mode: exact argv, zero secret/tail leak, diagnostic text preserved.
+	if err := os.WriteFile(modeFile, []byte("fail"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, argv := range cliInvocations {
+		_ = os.Remove(argvFile)
+		code, out, errOut := runCLI(t, "", argv...)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit for %v, got 0: %s %s", argv, out, errOut)
+		}
+		combined := out + errOut
+		checkArgv(t, "fail "+strings.Join(argv[:4], " "))
+		checkNoLeak(t, "fail "+strings.Join(argv[:4], " "), combined)
+		if !strings.Contains(combined, "CHART RENDER FAILED") || !strings.Contains(combined, benign) || !strings.Contains(combined, "[redacted]") {
+			t.Errorf("fail %v lost diagnostic text or mask:\n%s", argv[:4], combined)
+		}
+		forgetRun(w)
+	}
+
+	// Success mode: exact argv, zero secret/tail leak, deployed status preserved.
+	if err := os.WriteFile(modeFile, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, argv := range cliInvocations {
+		_ = os.Remove(argvFile)
+		code, out, errOut := runCLI(t, "", argv...)
+		if code != 0 {
+			t.Fatalf("expected exit 0 for %v, got %d: %s %s", argv[:4], code, out, errOut)
+		}
+		combined := out + errOut
+		checkArgv(t, "ok "+strings.Join(argv[:4], " "))
+		checkNoLeak(t, "ok "+strings.Join(argv[:4], " "), combined)
+		if !strings.Contains(combined, "STATUS: deployed") || !strings.Contains(combined, benign) || !strings.Contains(combined, "[redacted]") {
+			t.Errorf("ok %v lost deployed status or mask:\n%s", argv[:4], combined)
+		}
+		forgetRun(w)
+	}
+}
+
+// D114 / #2465: chart URL and repo_url with raw percent-encoded userinfo
+// passwords (%2F, %2f, %20, %40) are masked in both literal and decoded forms
+// across CLI, MCP stdio and MCP HTTP.
+func TestD114_HelmChartAndRepoURLRawPercentEncoded_CLIAndMCP(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake helm script uses /bin/sh")
+	}
+	const (
+		rawRepo  = "R%2fSEC%2FPASS%20A%401"
+		decRepo  = "R/SEC/PASS A@1"
+		rawChart = "C%2fSEC%2FPASS%20B%402"
+		decChart = "C/SEC/PASS B@2"
+	)
+	repoURL := "https://ops:" + rawRepo + "@203.0.113.7/repo"
+	chartURL := "https://ops:" + rawChart + "@203.0.113.7/charts/web-1.0.tgz"
+
+	w, _ := withJSONWorld(t)
+	putFakeKube(t, `echo "helm fetch failed: $* (`+decRepo+` / `+decChart+`)"; exit 1`)
+	srv := parityServers(t)
+
+	assertClean := func(t *testing.T, where, text string) {
+		t.Helper()
+		for _, sub := range []string{rawRepo, decRepo, rawChart, decChart, "R%2fSEC", "C%2fSEC", "R/SEC", "C/SEC"} {
+			if strings.Contains(text, sub) {
+				t.Errorf("%s: URL password %q leaked in:\n%s", where, sub, text)
+			}
+		}
+		if !strings.Contains(text, "helm fetch failed") || !strings.Contains(text, "[redacted]") {
+			t.Errorf("%s: lost diagnostic text or mask:\n%s", where, text)
+		}
+	}
+
+	_, out, errOut := runCLI(t, "", "--yes", "k8s", "helm", addonClusterID, "install", "--release", "web", "--chart", chartURL, "--repo-url", repoURL)
+	assertClean(t, "cli human", out+errOut)
+	forgetRun(w)
+
+	mcpCall := map[string]any{
+		"cluster_id": addonClusterID,
+		"action":     "install",
+		"release":    "web",
+		"chart":      chartURL,
+		"repo_url":   repoURL,
+		"confirmed":  true,
+	}
+	assertClean(t, "mcp stdio", string(stdioRaw(t, srv.stdio, "k8s_helm", mcpCall)))
+	forgetRun(w)
+	assertClean(t, "mcp http", mustMarshal(t, httpDetails(t, srv.http, "k8s_helm", mcpCall)))
+	forgetRun(w)
+}
+
+// D6 / #2410: unknown kubectl command words and invalid -o / --output formats
+// never echo back through child kubectl across CLI (human & --json), MCP stdio
+// and MCP HTTP in both Russian and English.
+func TestD6_KubectlUnknownVerbAndOutputFormat_NoEcho_CLIAndMCP(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake kubectl script uses /bin/sh")
+	}
+	const (
+		badVerb = "SYNTH_BADVERB_2410X"
+		badFmt  = "SYNTH_BADFMT_2410Y"
+	)
+	oldLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(oldLang) })
+
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			w, _ := withJSONWorld(t)
+			// If child kubectl ever ran on these, it would echo every argument back.
+			putFakeKube(t, `echo "CHILD_ECHO: $*"; exit 1`)
+			srv := parityServers(t)
+
+			assertClean := func(t *testing.T, where, text string) {
+				t.Helper()
+				for _, mk := range []string{badVerb, badFmt, "CHILD_ECHO"} {
+					if strings.Contains(text, mk) {
+						t.Errorf("%s (%s): marker %q leaked in response:\n%s", where, lang, mk, text)
+					}
+				}
+			}
+
+			for _, rawArgs := range []string{
+				badVerb + " pods",
+				"get pods -o " + badFmt,
+				"get pods -o" + badFmt,
+				"get pods --output=" + badFmt,
+				"get pods --json=" + badFmt,
+				"get pods --yes=" + badFmt,
+				"get pods -y=" + badFmt,
+				"--json=" + badFmt + " get pods",
+				"get pods --json",
+				"get pods --yes",
+				"get pods -y",
+			} {
+				cliParts := strings.Fields(rawArgs)
+				i18n.SetLang(lang)
+				code, out, errOut := runCLI(t, "", append([]string{"--yes", "k8s", "kubectl", addonClusterID}, cliParts...)...)
+				if code != clerrors.ExitCode(clerrors.New(clerrors.CodeUsage, "", "")) {
+					t.Errorf("cli human (%s) %q: exit %d, want USAGE: %s %s", lang, rawArgs, code, out, errOut)
+				}
+				assertClean(t, "cli human "+rawArgs, out+errOut)
+				forgetRun(w)
+
+				i18n.SetLang(lang)
+				jCode, jOut, jErr := runCLI(t, "", append([]string{"--json", "--yes", "k8s", "kubectl", addonClusterID}, cliParts...)...)
+				if jCode != clerrors.ExitCode(clerrors.New(clerrors.CodeUsage, "", "")) {
+					t.Errorf("cli --json (%s) %q: exit %d, want USAGE: %s %s", lang, rawArgs, jCode, jOut, jErr)
+				}
+				assertClean(t, "cli --json "+rawArgs, jOut+jErr)
+				forgetRun(w)
+
+				callArgs := map[string]any{"cluster_id": addonClusterID, "args": rawArgs, "confirmed": true}
+				assertClean(t, "mcp stdio "+rawArgs, string(stdioRaw(t, srv.stdio, "k8s_kubectl", callArgs)))
+				forgetRun(w)
+				assertClean(t, "mcp http "+rawArgs, mustMarshal(t, httpDetails(t, srv.http, "k8s_kubectl", callArgs)))
+				forgetRun(w)
+				assertClean(t, "mcp http export "+rawArgs, mustMarshal(t, httpDetails(t, srv.export, "k8s_kubectl", callArgs)))
+				forgetRun(w)
+			}
+		})
+	}
+}
+
+// D114 / #2465: api_token, auth_token, access_token, refresh_token,
+// client_secret and db_password in snake_case, camelCase and kebab-case inside
+// k8s_helm values YAML (and set) are masked across CLI (RU human and --json)
+// and MCP (stdio and HTTP).
+func TestD114_HelmValues_APITokenAndCasingKeys_CLIAndMCP(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake helm script uses /bin/sh")
+	}
+	const (
+		cAPITok   = "CANARY_YAML_TOK_3"
+		cAuthTok  = "CANARY_YAML_AUTH_4"
+		cCamelTok = "CANARY_YAML_CAMEL_5"
+		cKebabTok = "CANARY_YAML_KEBAB_6"
+		cCliSec   = "CANARY_YAML_CLISEC_7"
+		cDBPwd    = "CANARY_YAML_DBPWD_8"
+		benign    = "1.27-diag-ok"
+	)
+	oldLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(oldLang) })
+	i18n.SetLang(i18n.RU)
+
+	w, _ := withJSONWorld(t)
+	helmScript := `
+prev=""
+vals=""
+for a in "$@"; do
+  if [ "$prev" = "-f" ] && [ -f "$a" ]; then
+    vals=$(tr '\n' ' ' < "$a")
+  fi
+  prev="$a"
+done
+echo "Error: helm render failed: $vals ($*)" >&2
+exit 1
+`
+	putFakeKube(t, helmScript)
+	srv := parityServers(t)
+
+	valuesYAML := strings.Join([]string{
+		"api_token: " + cAPITok,
+		"auth_token: " + cAuthTok,
+		"apiToken: " + cCamelTok,
+		"api-token: " + cKebabTok,
+		"client_secret: " + cCliSec,
+		"db_password: " + cDBPwd,
+		"image_tag: " + benign,
+	}, "\n")
+
+	assertClean := func(t *testing.T, where, text string) {
+		t.Helper()
+		if strings.Contains(text, "CANARY_YAML_") {
+			t.Errorf("%s: canary secret leaked in:\n%s", where, text)
+		}
+		if !strings.Contains(text, benign) || !strings.Contains(text, "[redacted]") {
+			t.Errorf("%s: lost benign diagnostic or [redacted]:\n%s", where, text)
+		}
+	}
+
+	i18n.SetLang(i18n.RU)
+	code, out, errOut := runCLI(t, "", "--yes", "k8s", "helm", addonClusterID, "install", "--release", "web", "--chart", "bitnami/nginx", "--values", valuesYAML)
+	if code == 0 {
+		t.Fatalf("cli ru expected non-zero exit: %s %s", out, errOut)
+	}
+	assertClean(t, "cli ru stderr", out+errOut)
+	forgetRun(w)
+
+	i18n.SetLang(i18n.RU)
+	jCode, jOut, jErr := runCLI(t, "", "--json", "--yes", "k8s", "helm", addonClusterID, "install", "--release", "web", "--chart", "bitnami/nginx", "--values", valuesYAML)
+	if jCode == 0 {
+		t.Fatalf("cli --json expected non-zero exit: %s %s", jOut, jErr)
+	}
+	assertClean(t, "cli --json stderr", jOut+jErr)
+	forgetRun(w)
+
+	mcpArgs := map[string]any{
+		"cluster_id": addonClusterID,
+		"action":     "install",
+		"release":    "web",
+		"chart":      "bitnami/nginx",
+		"values":     valuesYAML,
+		"confirmed":  true,
+	}
+	assertClean(t, "mcp stdio", string(stdioRaw(t, srv.stdio, "k8s_helm", mcpArgs)))
+	forgetRun(w)
+	assertClean(t, "mcp http", mustMarshal(t, httpDetails(t, srv.http, "k8s_helm", mcpArgs)))
+	forgetRun(w)
+}

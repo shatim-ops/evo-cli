@@ -28,6 +28,8 @@ func TestKubectlCheck_NamesTheFlagNotItsValue(t *testing.T) {
 			"--kubeconfig=" + secret, "--server=https://" + secret, "-s" + secret,
 			"--password=" + secret, "--client-key=" + secret, "--edit=" + secret,
 			"--v=" + secret, "-v" + secret,
+			"--json=" + secret, "--yes=" + secret, "-y=" + secret,
+			"--verbose=" + secret, "--no-color=" + secret, "--project-id=" + secret, "--region=" + secret,
 		} {
 			for _, tc := range []struct {
 				fields   []string
@@ -65,6 +67,10 @@ func TestKubectlCheck_NamesTheFlagNotItsValue(t *testing.T) {
 			{[]string{"token=" + secret, "get", "pods"}, "word 1", "put the command first, flags after it"},
 			{[]string{"get", "pods", "-o", "go-template-file=" + secret}, "word 4", "use -o json, -o yaml, -o wide or -o name"},
 			{[]string{"get", "pods", "-oJSONPATH-FILE=" + secret}, "word 3", "use -o json, -o yaml, -o wide or -o name"},
+			{[]string{"get", "pods", "-o", secret}, "word 4", "use -o json, -o yaml, -o wide or -o name"},
+			{[]string{"get", "pods", "-o" + secret}, "word 3", "use -o json, -o yaml, -o wide or -o name"},
+			{[]string{"get", "pods", "--output=" + secret}, "word 3", "use -o json, -o yaml, -o wide or -o name"},
+			{[]string{"get", "pods", "-o"}, "word 3", "use -o json, -o yaml, -o wide or -o name"},
 			{[]string{"get", "secret", "db", "-o", "jsonpath={.data." + secret + "}"}, "word 5", "use -o name or -o wide"},
 		} {
 			err := kubectlCheck(tc.fields, false, w)

@@ -538,7 +538,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "k8s_kubectl",
-			Description: "Run any kubectl command on a cluster (token embedded). Read verbs (get/describe/logs/top/events/'rollout status'/explain/…) run freely. Mutating verbs (create/delete/patch/scale/label/'rollout restart'/exec/cordon/…) require confirmed=true after the user approves, as does any verb with -f/--filename, -k/--kustomize, --output-directory, --cache-dir or file output (-o go-template-file=…, jsonpath-file=…, custom-columns-file=…), which touch host files or URLs. Every call runs the command again: a repeated mutating verb is a new change. Output masks --from-literal/env/--set credential keys, --docker-password and URL passwords, not other args. Prefer k8s_apply/k8s_helm for manifests/charts. E.g.: \"get pods -A\", \"-n db logs deploy/postgres\".",
+			Description: "Run kubectl on a cluster (token embedded). Read verbs (get/describe/logs/top/events/'rollout status'/explain/…) run freely. Mutating verbs (create/delete/patch/scale/label/'rollout restart'/exec/cordon/…) require confirmed=true after the user approves, as do -f/--filename, -k/--kustomize, --output-directory, --cache-dir or file -o (go-template-file=…, jsonpath-file=…, custom-columns-file=…). Every call runs the command again: a repeated mutating verb is a new change. Output masks --from-literal/env/--set credential keys, --docker-password and URL passwords, not other args; stopped_at_limit omits secret next_args (re-supply them). Prefer k8s_apply/k8s_helm.",
 			InputSchema: objSchema(map[string]any{
 				"cluster_id": strProp("Cluster UUID."),
 				"args":       strProp("kubectl arguments as a single string, e.g. \"get pods -A -o wide\"."),
@@ -557,7 +557,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "k8s_helm",
-			Description: "Helm on a cluster: install/upgrade/uninstall require confirmed=true after the user approves. Every call runs helm again; repeated install/upgrade updates the same release; MCP: status deploying, then action=status. Needs egress (snat_create) and sized nodes. Output masks set/values values under credential keys and URL passwords, not secrets under other keys.",
+			Description: "Helm: install/upgrade/uninstall require confirmed=true after the user approves. Every call runs helm again; repeated install/upgrade updates the same release; MCP: deploying, then status. Needs egress (snat_create). Output masks set/values credential keys and URL passwords, not other keys; stopped_at_limit omits sensitive next_args (re-supply them).",
 			InputSchema: objSchema(map[string]any{
 				"cluster_id": strProp("Cluster UUID."),
 				"action":     strProp("install | upgrade | uninstall | list | status."),
@@ -565,7 +565,7 @@ func (s *Registry) registerTools() {
 				"chart":      strProp("Chart ref, e.g. 'bitnami/nginx'."),
 				"repo_url":   strProp("Repo URL for chart prefix."),
 				"namespace":  strProp("Namespace (created on install/upgrade)."),
-				"version":    strProp("Chart version (default latest; repeat may upgrade)."),
+				"version":    strProp("Chart version (default latest)."),
 				"values":     strProp("Inline values.yaml."),
 				"set":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "key=value --set list."},
 				"confirmed":  confirmedPropNote("For install/upgrade/uninstall."),

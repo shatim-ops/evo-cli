@@ -19,13 +19,15 @@ import (
 const RedactedMask = "[redacted]"
 
 // HelmValues extracts secret scalar values and URL userinfo passwords from
-// k8s_helm's values YAML, --set overrides and repo_url (#2465). It shares the
-// credential-key rules with HTTP result redaction (Fields, NonSecretFields,
-// PairSecret) and additionally extracts the password part of any
-// scheme://[user]:pass@host URL under any key.
-func HelmValues(values string, sets []string, repoURL string) []string {
-	c := valCollector{seen: map[string]bool{}}
-	c.addURLs(repoURL)
+// k8s_helm's values YAML, --set overrides and URLs such as repo_url and chart
+// (#2465). It shares the credential-key rules with HTTP result redaction
+// (Fields, NonSecretFields, PairSecret) and additionally extracts the password
+// part of any scheme://[user]:pass@host URL under any key.
+func HelmValues(values string, sets []string, urls ...string) []string {
+	c := newValCollector()
+	for _, u := range urls {
+		c.addURLs(u)
+	}
 	if values != "" {
 		c.addURLs(values)
 		dec := yaml.NewDecoder(strings.NewReader(values))
@@ -40,7 +42,7 @@ func HelmValues(values string, sets []string, repoURL string) []string {
 				broken = true
 				break
 			}
-			c.walkYAML(&doc, false, map[*yaml.Node]bool{})
+			c.walkYAML(&doc, false)
 		}
 		if broken {
 			c.scanBrokenYAML(values)
@@ -71,13 +73,34 @@ var kubectlValueLongFlags = map[string]bool{
 // their cluster or the next argument as their value.
 const kubectlValueShortFlags = "nlLcosvkf"
 
+// knownKubectlVerbs are kubectl's built-in commands: an unknown first
+// positional word is collected as a candidate secret so child kubectl cannot
+// echo it back if executed.
+var knownKubectlVerbs = map[string]bool{
+	"get": true, "describe": true, "logs": true, "log": true, "top": true,
+	"version": true, "api-resources": true, "api-versions": true, "explain": true,
+	"events": true, "cluster-info": true, "config": true, "auth": true,
+	"rollout": true, "diff": true, "wait": true,
+	"create": true, "expose": true, "run": true, "set": true, "delete": true,
+	"scale": true, "autoscale": true, "certificate": true, "cordon": true,
+	"uncordon": true, "drain": true, "taint": true, "exec": true, "debug": true,
+	"apply": true, "patch": true, "replace": true, "label": true, "annotate": true,
+	"edit": true, "cp": true, "port-forward": true, "proxy": true, "attach": true,
+	"kustomize": true, "completion": true, "plugin": true,
+}
+
+var benignOutputFormats = map[string]bool{
+	"json": true, "yaml": true, "wide": true, "name": true, "kyaml": true,
+}
+
 // KubectlValues extracts secret scalar values and URL userinfo passwords from
 // kubectl arguments (--from-literal, --env, --set, --set-string,
-// --docker-password, "set env" after any flags, and URLs with userinfo).
+// --docker-password, "set env" after any flags, URLs with userinfo, and
+// unknown command words or custom -o expressions).
 // Unlike HelmValues, kubectl arguments do not split values on commas or braces:
 // everything after the first '=' is taken whole (#2465).
 func KubectlValues(fields []string) []string {
-	c := valCollector{seen: map[string]bool{}}
+	c := newValCollector()
 	var posWords []string
 	inSetEnv := false
 	afterDash := false
@@ -106,6 +129,13 @@ func KubectlValues(fields []string) []string {
 					c.addURLs(val)
 				}
 				c.collectLiteralKV(val)
+			case "output":
+				if !hasVal && i+1 < len(fields) && fields[i+1] != "--" {
+					i++
+					val = fields[i]
+					c.addURLs(val)
+				}
+				c.collectOutputVal(val)
 			default:
 				if !hasVal && kubectlValueLongFlags[name] && i+1 < len(fields) && fields[i+1] != "--" {
 					i++
@@ -122,9 +152,16 @@ func KubectlValues(fields []string) []string {
 					break
 				}
 				if strings.IndexByte(kubectlValueShortFlags, ch) >= 0 {
-					if j+1 == len(s) && i+1 < len(fields) && fields[i+1] != "--" {
+					var val string
+					if j+1 < len(s) {
+						val = strings.TrimPrefix(s[j+1:], "=")
+					} else if i+1 < len(fields) && fields[i+1] != "--" {
 						i++
-						c.addURLs(fields[i])
+						val = fields[i]
+						c.addURLs(val)
+					}
+					if ch == 'o' {
+						c.collectOutputVal(val)
 					}
 					break
 				}
@@ -132,6 +169,9 @@ func KubectlValues(fields []string) []string {
 			continue
 		}
 		posWords = append(posWords, f)
+		if len(posWords) == 1 && !knownKubectlVerbs[f] {
+			c.add(f)
+		}
 		if !inSetEnv && len(posWords) == 2 && posWords[0] == "set" && posWords[1] == "env" {
 			inSetEnv = true
 			continue
@@ -143,21 +183,158 @@ func KubectlValues(fields []string) []string {
 	return c.list()
 }
 
+func (c *valCollector) collectOutputVal(val string) {
+	v := strings.TrimSpace(val)
+	if v == "" || benignOutputFormats[strings.ToLower(v)] {
+		return
+	}
+	if _, expr, ok := strings.Cut(v, "="); ok {
+		if expr != "" {
+			c.add(expr)
+		}
+		c.add(v)
+		return
+	}
+	if !knownKubectlVerbs[strings.ToLower(v)] {
+		c.add(v)
+	}
+}
+
+// CleanKubectlArgs returns raw with secret-bearing flags, literals and
+// userinfo URLs omitted so stopped_at_limit next_args never echoes sensitive
+// inputs back.
+func CleanKubectlArgs(raw string) string {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return ""
+	}
+	var kept []string
+	var posWords []string
+	inSetEnv := false
+	afterDash := false
+	hasLiteralSecret := func(kv string) bool {
+		probe := newValCollector()
+		probe.collectLiteralKV(kv)
+		return len(probe.seen) > 0
+	}
+	for i := 0; i < len(fields); i++ {
+		f := fields[i]
+		if !afterDash && f == "--" {
+			afterDash = true
+			kept = append(kept, f)
+			continue
+		}
+		if !afterDash && strings.HasPrefix(f, "--") {
+			name, val, hasVal := strings.Cut(strings.TrimLeft(f, "-"), "=")
+			name = strings.ReplaceAll(name, "_", "-")
+			switch name {
+			case "docker-password":
+				if !hasVal && i+1 < len(fields) && fields[i+1] != "--" {
+					i++
+				}
+				continue
+			case "from-literal", "env", "set", "set-string":
+				if hasVal {
+					if hasLiteralSecret(val) || len(URLPasswords(f)) > 0 {
+						continue
+					}
+					kept = append(kept, f)
+					continue
+				}
+				if i+1 < len(fields) && fields[i+1] != "--" {
+					next := fields[i+1]
+					i++
+					if hasLiteralSecret(next) || len(URLPasswords(next)) > 0 {
+						continue
+					}
+					kept = append(kept, f, next)
+					continue
+				}
+				kept = append(kept, f)
+				continue
+			default:
+				if !hasVal && kubectlValueLongFlags[name] && i+1 < len(fields) && fields[i+1] != "--" {
+					next := fields[i+1]
+					i++
+					if len(URLPasswords(f)) > 0 || len(URLPasswords(next)) > 0 {
+						continue
+					}
+					kept = append(kept, f, next)
+					continue
+				}
+				if len(URLPasswords(f)) > 0 {
+					continue
+				}
+				kept = append(kept, f)
+				continue
+			}
+		}
+		if !afterDash && strings.HasPrefix(f, "-") && f != "-" {
+			s := f[1:]
+			consumedNext := false
+			drop := len(URLPasswords(f)) > 0
+			var next string
+			for j := 0; j < len(s); j++ {
+				ch := s[j]
+				if !('a' <= ch && ch <= 'z' || 'A' <= ch && ch <= 'Z') {
+					break
+				}
+				if strings.IndexByte(kubectlValueShortFlags, ch) >= 0 {
+					if j+1 == len(s) && i+1 < len(fields) && fields[i+1] != "--" {
+						i++
+						next = fields[i]
+						consumedNext = true
+						if len(URLPasswords(next)) > 0 {
+							drop = true
+						}
+					}
+					break
+				}
+			}
+			if drop {
+				continue
+			}
+			kept = append(kept, f)
+			if consumedNext {
+				kept = append(kept, next)
+			}
+			continue
+		}
+		posWords = append(posWords, f)
+		if !inSetEnv && len(posWords) == 2 && posWords[0] == "set" && posWords[1] == "env" {
+			inSetEnv = true
+			kept = append(kept, f)
+			continue
+		}
+		if inSetEnv && strings.Contains(f, "=") && hasLiteralSecret(f) {
+			continue
+		}
+		if len(URLPasswords(f)) > 0 {
+			continue
+		}
+		kept = append(kept, f)
+	}
+	masked := KubectlValues(fields)
+	if len(masked) > 0 {
+		filtered := kept[:0]
+		for _, tok := range kept {
+			if MaskText(tok, masked) == tok {
+				filtered = append(filtered, tok)
+			}
+		}
+		kept = filtered
+	}
+	return strings.Join(kept, " ")
+}
+
 func (c *valCollector) collectLiteralKV(kv string) {
 	rawKey, val, ok := strings.Cut(kv, "=")
 	if !ok || val == "" {
 		return
 	}
 	c.addURLs(val)
-	if val == "true" || val == "false" || val == "null" {
-		return
-	}
 	key := strings.TrimSpace(rawKey)
 	if key == "" {
-		return
-	}
-	if HasRoot(key) && !NonSecretBool("k8s_kubectl", key, false) {
-		c.add(val)
 		return
 	}
 	segs := strings.FieldsFunc(key, func(r rune) bool { return r == '.' })
@@ -165,15 +342,15 @@ func (c *valCollector) collectLiteralKV(kv string) {
 	if len(segs) > 0 {
 		leaf = segs[len(segs)-1]
 	}
-	if NonSecretBool("k8s_kubectl", leaf, false) {
+	if NonSecretBool("k8s_kubectl", leaf, false) || NonSecretBool("k8s_kubectl", key, false) {
 		return
 	}
-	if PairSecret("k8s_kubectl", leaf, val) {
+	if kubeSecretKey("k8s_kubectl", key, false) || kubeSecretKey("k8s_kubectl", leaf, false) || PairSecret("k8s_kubectl", leaf, val) {
 		c.add(val)
 		return
 	}
 	for _, seg := range segs {
-		if HasRoot(seg) && !NonSecretBool("k8s_kubectl", seg, false) {
+		if HasRoot(seg) && !NonSecretBool("k8s_kubectl", seg, true) {
 			c.add(val)
 			return
 		}
@@ -207,8 +384,25 @@ func MaskText(text string, secrets []string) string {
 	return strings.NewReplacer(pairs...).Replace(text)
 }
 
+type walkKey struct {
+	node  *yaml.Node
+	inEnv bool
+}
+
 type valCollector struct {
-	seen map[string]bool
+	seen      map[string]bool
+	walked    map[walkKey]bool
+	collected map[*yaml.Node]bool
+	seenJSON  map[string]bool
+}
+
+func newValCollector() valCollector {
+	return valCollector{
+		seen:      map[string]bool{},
+		walked:    map[walkKey]bool{},
+		collected: map[*yaml.Node]bool{},
+		seenJSON:  map[string]bool{},
+	}
 }
 
 func (c *valCollector) add(s string) {
@@ -219,10 +413,10 @@ func (c *valCollector) add(s string) {
 	if trimmed := strings.TrimRight(s, "\r\n"); trimmed != s && strings.TrimSpace(trimmed) != "" {
 		c.seen[trimmed] = true
 	}
-	if strings.Contains(s, "-----BEGIN ") {
+	if strings.Contains(s, "\n") {
 		for _, line := range strings.Split(s, "\n") {
 			line = strings.TrimSpace(line)
-			if line != "" && !strings.HasPrefix(line, "-----") && len(line) >= 8 {
+			if line != "" && !strings.HasPrefix(line, "-----") {
 				c.seen[line] = true
 			}
 		}
@@ -258,35 +452,51 @@ func (c *valCollector) list() []string {
 	return out
 }
 
-func (c *valCollector) walkYAML(n *yaml.Node, inEnv bool, active map[*yaml.Node]bool) {
+func derefYAML(n *yaml.Node) *yaml.Node {
+	seen := map[*yaml.Node]bool{}
+	for n != nil && n.Kind == yaml.AliasNode && n.Alias != nil && !seen[n] {
+		seen[n] = true
+		n = n.Alias
+	}
+	return n
+}
+
+func (c *valCollector) walkYAML(n *yaml.Node, inEnv bool) {
 	if n == nil {
 		return
 	}
+	wk := walkKey{node: n, inEnv: inEnv}
+	if c.walked[wk] {
+		return
+	}
+	c.walked[wk] = true
 	switch n.Kind {
 	case yaml.DocumentNode:
 		for _, ch := range n.Content {
-			c.walkYAML(ch, inEnv, active)
+			c.walkYAML(ch, inEnv)
 		}
 	case yaml.AliasNode:
-		if n.Alias != nil && !active[n.Alias] {
-			active[n.Alias] = true
-			c.walkYAML(n.Alias, inEnv, active)
-			delete(active, n.Alias)
+		if target := derefYAML(n); target != nil && target != n {
+			c.walkYAML(target, inEnv)
 		}
 	case yaml.SequenceNode:
 		for _, ch := range n.Content {
-			c.walkYAML(ch, false, active)
+			c.walkYAML(ch, false)
 		}
 	case yaml.ScalarNode:
 		c.addURLs(n.Value)
 		if n.Tag == "!!str" {
-			c.walkNestedJSON(n.Value, active)
+			c.walkNestedJSON(n.Value)
 		}
 	case yaml.MappingNode:
 		var names []string
 		var valNodes []*yaml.Node
 		for i := 0; i+1 < len(n.Content); i += 2 {
-			kNode, vNode := n.Content[i], n.Content[i+1]
+			kNode := derefYAML(n.Content[i])
+			vNode := derefYAML(n.Content[i+1])
+			if kNode == nil || vNode == nil {
+				continue
+			}
 			nk := NormKey(kNode.Value)
 			if nk == PairValue {
 				valNodes = append(valNodes, vNode)
@@ -297,56 +507,72 @@ func (c *valCollector) walkYAML(n *yaml.Node, inEnv bool, active map[*yaml.Node]
 		for _, vn := range valNodes {
 			vs := yamlScalarText(vn)
 			if slices.ContainsFunc(names, func(name string) bool { return PairSecret("k8s_helm", name, vs) }) {
-				c.collectAllYAML(vn, active)
+				c.collectAllYAML(vn)
 			}
 		}
 		for i := 0; i+1 < len(n.Content); i += 2 {
-			kNode, vNode := n.Content[i], n.Content[i+1]
+			kNode := derefYAML(n.Content[i])
+			vNode := n.Content[i+1]
+			if kNode == nil {
+				continue
+			}
 			k := kNode.Value
 			if k == "<<" {
-				c.walkYAML(vNode, inEnv, active)
+				c.walkYAML(vNode, inEnv)
 				continue
 			}
 			holdsObj := yamlHoldsObjects(vNode)
-			if (HasRoot(k) && !NonSecretBool("k8s_helm", k, holdsObj)) ||
+			if kubeSecretKey("k8s_helm", k, holdsObj) ||
 				(inEnv && PairSecret("k8s_helm", k, yamlScalarText(vNode))) {
-				c.collectAllYAML(vNode, active)
+				c.collectAllYAML(vNode)
 				continue
 			}
-			c.walkYAML(vNode, isEnvKey(k), active)
+			c.walkYAML(vNode, isEnvKey(k))
 		}
 	}
 }
 
-func (c *valCollector) walkNestedJSON(s string, active map[*yaml.Node]bool) {
+func (c *valCollector) walkNestedJSON(s string) {
 	t := strings.TrimLeft(s, " \t\r\n")
-	if t == "" || (t[0] != '{' && t[0] != '[') {
+	if t == "" || (t[0] != '{' && t[0] != '[') || c.seenJSON[s] {
 		return
 	}
+	c.seenJSON[s] = true
 	var sub yaml.Node
 	if yaml.Unmarshal([]byte(s), &sub) == nil {
-		c.walkYAML(&sub, false, active)
+		c.walkYAML(&sub, false)
 	}
 }
 
-func (c *valCollector) collectAllYAML(n *yaml.Node, active map[*yaml.Node]bool) {
-	if n == nil {
+func (c *valCollector) collectAllYAML(n *yaml.Node) {
+	if n == nil || c.collected[n] {
 		return
 	}
+	c.collected[n] = true
 	switch n.Kind {
 	case yaml.DocumentNode, yaml.SequenceNode:
 		for _, ch := range n.Content {
-			c.collectAllYAML(ch, active)
+			c.collectAllYAML(ch)
 		}
 	case yaml.MappingNode:
 		for i := 0; i+1 < len(n.Content); i += 2 {
-			c.collectAllYAML(n.Content[i+1], active)
+			kNode := derefYAML(n.Content[i])
+			vNode := n.Content[i+1]
+			if kNode != nil {
+				k := kNode.Value
+				if NonSecretBool("k8s_helm", k, yamlHoldsObjects(vNode)) {
+					continue
+				}
+				ws := KeyWords(k)
+				if len(ws) >= 2 && ws[len(ws)-2] == "public" && (ws[len(ws)-1] == "key" || ws[len(ws)-1] == "keys") {
+					continue
+				}
+			}
+			c.collectAllYAML(vNode)
 		}
 	case yaml.AliasNode:
-		if n.Alias != nil && !active[n.Alias] {
-			active[n.Alias] = true
-			c.collectAllYAML(n.Alias, active)
-			delete(active, n.Alias)
+		if target := derefYAML(n); target != nil && target != n {
+			c.collectAllYAML(target)
 		}
 	case yaml.ScalarNode:
 		c.addURLs(n.Value)
@@ -357,22 +583,17 @@ func (c *valCollector) collectAllYAML(n *yaml.Node, active map[*yaml.Node]bool) 
 }
 
 func yamlHoldsObjects(n *yaml.Node) bool {
+	n = derefYAML(n)
 	if n == nil {
 		return false
-	}
-	if n.Kind == yaml.AliasNode && n.Alias != nil {
-		n = n.Alias
 	}
 	switch n.Kind {
 	case yaml.MappingNode:
 		return true
 	case yaml.SequenceNode:
 		for _, ch := range n.Content {
-			target := ch
-			if target.Kind == yaml.AliasNode && target.Alias != nil {
-				target = target.Alias
-			}
-			if target.Kind != yaml.MappingNode {
+			target := derefYAML(ch)
+			if target == nil || target.Kind != yaml.MappingNode {
 				return false
 			}
 		}
@@ -382,11 +603,9 @@ func yamlHoldsObjects(n *yaml.Node) bool {
 }
 
 func yamlScalarText(n *yaml.Node) any {
+	n = derefYAML(n)
 	if n == nil {
 		return nil
-	}
-	if n.Kind == yaml.AliasNode && n.Alias != nil {
-		n = n.Alias
 	}
 	if n.Kind == yaml.ScalarNode && n.Tag != "!!null" && n.Tag != "!!bool" {
 		return n.Value
@@ -410,28 +629,230 @@ func isEnvKey(k string) bool {
 	return strings.HasSuffix(n, "envvars")
 }
 
-// scanBrokenYAML extracts obvious key: value secrets when values is not valid
-// YAML (for example, helm fails to parse values.yaml and echoes the line).
+var kubeSecretTailWords = []string{
+	"token", "tokens", "pass", "passes", "pwd", "pwds",
+	"credential", "credentials", "key", "keys",
+	"apikey", "apikeys", "passphrase", "passphrases",
+}
+
+var nonSecretTokenPrefixes = []string{
+	"max", "min", "num", "total", "prompt", "completion", "input", "output", "context",
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// kubeSecretKey reports whether key k in helm values/set or kubectl arguments
+// names a credential (covering snake_case, camelCase and kebab-case variants
+// like api_token, apiToken, api-token, auth_token, db_password, client_secret,
+// signing_key, while respecting NonSecretFields, public_key and bare 'key').
+func kubeSecretKey(tool, k string, holdsObj bool) bool {
+	if NonSecretBool(tool, k, holdsObj) {
+		return false
+	}
+	if HasRoot(k) {
+		return true
+	}
+	if holdsObj {
+		return false
+	}
+	words := KeyWords(k)
+	for len(words) > 1 && isAllDigits(words[len(words)-1]) {
+		words = words[:len(words)-1]
+	}
+	if len(words) == 0 {
+		return false
+	}
+	last := strings.TrimRight(words[len(words)-1], "0123456789")
+	if !slices.Contains(kubeSecretTailWords, last) {
+		return false
+	}
+	if (last == "key" || last == "keys") && len(words) < 2 {
+		return false
+	}
+	if len(words) >= 2 {
+		prev := words[len(words)-2]
+		if prev == "public" {
+			return false
+		}
+		if last == "tokens" && slices.Contains(nonSecretTokenPrefixes, prev) {
+			return false
+		}
+	}
+	return true
+}
+
+type brokenPairState struct {
+	names []string
+	vals  [][]string
+}
+
+// scanBrokenYAML extracts secrets when values is not valid YAML (single-line
+// scalars, name/value pairs, and indented '|' / '>' block scalars).
 func (c *valCollector) scanBrokenYAML(values string) {
-	for _, line := range strings.Split(values, "\n") {
-		trimmed := strings.TrimSpace(line)
-		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+	lines := strings.Split(values, "\n")
+	states := map[int]*brokenPairState{}
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimRight(lines[i], "\r")
+		trimmedLeft := strings.TrimLeft(line, " \t")
+		if trimmedLeft == "" || strings.HasPrefix(trimmedLeft, "#") {
 			continue
 		}
-		rawKey, rawVal, ok := strings.Cut(trimmed, ":")
+		baseIndent := len(line) - len(trimmedLeft)
+		keyCol := baseIndent
+		hasDash := false
+		body := trimmedLeft
+		if body == "-" || strings.HasPrefix(body, "- ") || strings.HasPrefix(body, "-\t") {
+			hasDash = true
+			for col := range states {
+				if col >= baseIndent {
+					delete(states, col)
+				}
+			}
+			rest := strings.TrimLeft(body[1:], " \t")
+			if rest == "" || strings.HasPrefix(rest, "#") {
+				continue
+			}
+			keyCol = len(line) - len(rest)
+			body = rest
+		} else {
+			for col := range states {
+				if col > keyCol {
+					delete(states, col)
+				}
+			}
+		}
+		rawKey, rawVal, ok := strings.Cut(body, ":")
 		if !ok {
 			continue
 		}
 		key := strings.Trim(strings.TrimSpace(rawKey), `"'`)
-		val := cleanBrokenYAMLVal(rawVal)
-		if key == "" || val == "" || val == "true" || val == "false" || val == "null" || val == "~" {
+		if key == "" {
 			continue
 		}
-		if (HasRoot(key) && !NonSecretBool("k8s_helm", key, false)) || PairSecret("k8s_helm", key, val) {
-			c.add(val)
+		val := cleanBrokenYAMLVal(rawVal)
+		var cands []string
+		if folded, isBlock := parseBlockScalarHeader(val); isBlock {
+			parentIndent := keyCol
+			if hasDash {
+				parentIndent = baseIndent
+			}
+			var blockLines []string
+			for i+1 < len(lines) {
+				nextLine := strings.TrimRight(lines[i+1], "\r")
+				nextTrim := strings.TrimLeft(nextLine, " \t")
+				if nextTrim == "" {
+					blockLines = append(blockLines, "")
+					i++
+					continue
+				}
+				if len(nextLine)-len(nextTrim) <= parentIndent {
+					break
+				}
+				blockLines = append(blockLines, nextLine)
+				i++
+			}
+			cands = blockScalarCandidates(blockLines, folded)
+		} else if val != "" && val != "true" && val != "false" && val != "null" && val != "~" {
+			cands = []string{val}
+		}
+		if len(cands) == 0 {
+			continue
+		}
+		for _, cv := range cands {
+			c.addURLs(cv)
+		}
+		nk := NormKey(key)
+		if nk == PairValue || slices.Contains(PairNames, nk) {
+			st := states[keyCol]
+			if st == nil {
+				st = &brokenPairState{}
+				states[keyCol] = st
+			}
+			if nk == PairValue {
+				st.vals = append(st.vals, cands)
+				sample := cands[0]
+				if slices.ContainsFunc(st.names, func(n string) bool { return PairSecret("k8s_helm", n, sample) }) {
+					for _, cv := range cands {
+						c.add(cv)
+					}
+				}
+			} else {
+				st.names = append(st.names, cands[0])
+				for _, prev := range st.vals {
+					if len(prev) > 0 && PairSecret("k8s_helm", cands[0], prev[0]) {
+						for _, cv := range prev {
+							c.add(cv)
+						}
+					}
+				}
+			}
+		}
+		if kubeSecretKey("k8s_helm", key, false) || PairSecret("k8s_helm", key, cands[0]) {
+			for _, cv := range cands {
+				c.add(cv)
+			}
 		}
 	}
+}
+
+func parseBlockScalarHeader(val string) (folded bool, ok bool) {
+	if val == "" || (val[0] != '|' && val[0] != '>') {
+		return false, false
+	}
+	for i := 1; i < len(val); i++ {
+		ch := val[i]
+		if ch != '+' && ch != '-' && (ch < '1' || ch > '9') {
+			return false, false
+		}
+	}
+	return val[0] == '>', true
+}
+
+func blockScalarCandidates(rawLines []string, folded bool) []string {
+	minIndent := -1
+	for _, l := range rawLines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		ind := len(l) - len(strings.TrimLeft(l, " \t"))
+		if minIndent < 0 || ind < minIndent {
+			minIndent = ind
+		}
+	}
+	if minIndent < 0 {
+		return nil
+	}
+	dedented := make([]string, 0, len(rawLines))
+	var nonEmpty []string
+	for _, l := range rawLines {
+		if strings.TrimSpace(l) == "" {
+			dedented = append(dedented, "")
+			continue
+		}
+		d := l[minIndent:]
+		dedented = append(dedented, d)
+		nonEmpty = append(nonEmpty, strings.TrimSpace(d))
+	}
+	joined := strings.TrimRight(strings.Join(dedented, "\n"), "\n")
+	var out []string
+	if joined != "" {
+		out = append(out, joined)
+	}
+	if folded && len(nonEmpty) > 1 {
+		out = append(out, strings.Join(nonEmpty, " "))
+	}
+	out = append(out, nonEmpty...)
+	return out
 }
 
 func cleanBrokenYAMLVal(raw string) string {
@@ -487,16 +908,10 @@ func (c *valCollector) collectSets(sets []string) {
 			if NonSecretBool("k8s_helm", leaf, false) {
 				continue
 			}
-			secretSeg := false
-			for _, seg := range segs {
-				if HasRoot(seg) && !NonSecretBool("k8s_helm", seg, false) {
-					secretSeg = true
-					break
-				}
-			}
-			if !secretSeg && len(segs) >= 2 {
-				for _, anc := range segs[:len(segs)-1] {
-					if isEnvKey(anc) && len(cands) > 0 && PairSecret("k8s_helm", leaf, cands[0]) {
+			secretSeg := kubeSecretKey("k8s_helm", leaf, false)
+			if !secretSeg {
+				for _, seg := range segs[:len(segs)-1] {
+					if HasRoot(seg) && !NonSecretBool("k8s_helm", seg, true) {
 						secretSeg = true
 						break
 					}
@@ -637,7 +1052,7 @@ func helmValueCandidates(raw string) []string {
 	trimmed := strings.TrimSpace(raw)
 	if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
 		inner := trimmed[1 : len(trimmed)-1]
-		var out []string
+		out := []string{trimmed}
 		for _, elem := range splitHelmCommas(inner) {
 			u := unescapeHelm(strings.TrimSpace(elem))
 			if u != "" {
