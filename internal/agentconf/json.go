@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -43,75 +44,142 @@ func JSONDocument(servers, name string, e Entry) []byte {
 // comments and trailing commas (JSONC, as VS Code and OpenCode read their
 // files).
 func JSON(old []byte, servers, name string, e Entry, owned []string, comments bool) (Result, error) {
-	return jsonMerge(old, servers, name, e, owned, false, comments)
-}
-
-// JSONExact compares the entire existing entry at servers.name (including user
-// keys such as "disabled") against e, without keeping extra keys.
-func JSONExact(old []byte, servers, name string, e Entry, comments bool) (Result, error) {
-	return jsonMerge(old, servers, name, e, nil, true, comments)
-}
-
-func jsonMerge(old []byte, servers, name string, e Entry, owned []string, exact, comments bool) (Result, error) {
 	if len(bytes.TrimSpace(old)) == 0 {
 		return Result{Data: JSONDocument(servers, name, e), State: Added}, nil
 	}
-	src := old
-	if comments {
-		var err error
-		if src, err = stripComments(old); err != nil {
-			return Result{}, err
-		}
-	}
-	if err := checkJSONObject(src); err != nil {
+	d, so, em, err := parseJSONTarget(old, servers, name, comments)
+	if err != nil {
 		return Result{}, err
 	}
-	d := &jsonDoc{old: old, src: src, nl: newline(old)}
-	root := d.object(d.space(0))
-	d.layout(root)
-
-	keys := strings.Split(servers, ".")
-	so := root
-	for idx, key := range keys {
-		sm, err := d.only(so, key)
-		if err != nil {
-			return Result{}, err
-		}
-		if sm == nil {
-			sub := Entry{{name, e}}
-			for j := len(keys) - 1; j > idx; j-- {
-				sub = Entry{{keys[j], sub}}
-			}
-			return Result{Data: d.insert(so, key, sub), State: Added}, nil
-		}
-		if src[sm.valStart] != '{' {
-			return Result{}, errorAt(old, sm.valStart, i18n.Tf("%q is not an object", "%q — не объект", key))
-		}
-		so = d.object(sm.valStart)
+	if so == nil {
+		return d.insertMissingPath(servers, name, e), nil
 	}
-	em, err := d.only(so, name)
-	switch {
-	case err != nil:
-		return Result{}, err
-	case em == nil:
-		return Result{Data: d.insert(so, name, e), State: Added}, nil
-	}
-	if exact {
-		var v any
-		if json.Unmarshal(src[em.valStart:em.valEnd], &v) == nil && reflect.DeepEqual(v, any(e.plain())) {
-			return Result{Data: old, State: Same}, nil
-		}
-		return Result{Data: d.replace(em, e, nil), State: Replaced}, nil
+	if em == nil {
+		return Result{Data: d.insert(*so, name, e), State: Added}, nil
 	}
 	own := ownedSet(e, owned)
 	keep, err := d.usersKeys(em, own)
 	switch {
 	case err != nil:
 		return Result{}, err
-	case sameJSON(src[em.valStart:em.valEnd], e, own):
+	case sameJSON(d.src[em.valStart:em.valEnd], e, own):
 		return Result{Data: old, State: Same}, nil
 	}
 	return Result{Data: d.replace(em, e, keep), State: Replaced}, nil
+}
+
+// PairedResult describes the outcome of merging into target when an optional
+// lower-precedence base file in the same directory (e.g. opencode.json beside
+// opencode.jsonc) may already define the entry.
+type PairedResult struct {
+	Result
+	PlainData    []byte // target merged with e alone, without base's user keys
+	BaseSame     bool   // target lacks the entry and base already has the same entry
+	BaseConflict bool   // target lacks the entry and base has a different entry
+}
+
+// JSONPaired merges e into target while also validating base (when baseExists)
+// with the same rules as target. When target lacks servers.name and base
+// defines it:
+//   - if base's entry matches e (ignoring user keys), BaseSame is true so
+//     neither file needs to be rewritten;
+//   - if base's entry differs, BaseConflict is true and Result.Data writes e
+//     plus base's valid user keys (disabled, environment, etc.) into target.
+//
+// The returned bool fromBase reports whether a non-nil error came from base
+// rather than target.
+func JSONPaired(target, base []byte, baseExists bool, servers, name string, e Entry, owned []string, comments bool) (PairedResult, bool, error) {
+	r, err := JSON(target, servers, name, e, owned, comments)
+	if err != nil {
+		return PairedResult{}, false, err
+	}
+	if !baseExists || len(bytes.TrimSpace(base)) == 0 {
+		return PairedResult{Result: r}, false, nil
+	}
+	bd, bso, bem, err := parseJSONTarget(base, servers, name, comments)
+	if err != nil {
+		return PairedResult{}, true, err
+	}
+	if bso == nil || bem == nil {
+		return PairedResult{Result: r}, false, nil
+	}
+	own := ownedSet(e, owned)
+	keep, err := bd.usersKeys(bem, own)
+	if err != nil {
+		return PairedResult{}, true, err
+	}
+	if r.State != Added {
+		return PairedResult{Result: r}, false, nil
+	}
+	if sameJSON(bd.src[bem.valStart:bem.valEnd], e, own) {
+		return PairedResult{Result: Result{Data: base, State: Same}, BaseSame: true}, false, nil
+	}
+	merged := slices.Clone(e)
+	for _, km := range keep {
+		raw := bytes.Clone(bd.src[km.valStart:km.valEnd])
+		merged = append(merged, Field{Key: km.key, Value: json.RawMessage(raw)})
+	}
+	tr, err := JSON(target, servers, name, merged, owned, comments)
+	if err != nil {
+		return PairedResult{}, false, err
+	}
+	return PairedResult{Result: tr, PlainData: r.Data, BaseConflict: true}, false, nil
+}
+
+// parseJSONTarget validates old and locates the servers object (nil when one of
+// the path objects is absent) and the named entry member inside it (nil when
+// absent).
+func parseJSONTarget(old []byte, servers, name string, comments bool) (*jsonDoc, *jsonObject, *jsonMember, error) {
+	src := old
+	if comments {
+		var err error
+		if src, err = stripComments(old); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	if err := checkJSONObject(src); err != nil {
+		return nil, nil, nil, err
+	}
+	d := &jsonDoc{old: old, src: src, nl: newline(old)}
+	root := d.object(d.space(0))
+	d.layout(root)
+
+	so := root
+	for _, key := range strings.Split(servers, ".") {
+		sm, err := d.only(so, key)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if sm == nil {
+			return d, nil, nil, nil
+		}
+		if src[sm.valStart] != '{' {
+			return nil, nil, nil, errorAt(old, sm.valStart, i18n.Tf("%q is not an object", "%q — не объект", key))
+		}
+		so = d.object(sm.valStart)
+	}
+	em, err := d.only(so, name)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return d, &so, em, nil
+}
+
+func (d *jsonDoc) insertMissingPath(servers, name string, e Entry) Result {
+	keys := strings.Split(servers, ".")
+	so := d.object(d.space(0))
+	for idx, key := range keys {
+		sm, _ := d.only(so, key)
+		if sm == nil {
+			sub := Entry{{name, e}}
+			for j := len(keys) - 1; j > idx; j-- {
+				sub = Entry{{keys[j], sub}}
+			}
+			return Result{Data: d.insert(so, key, sub), State: Added}
+		}
+		so = d.object(sm.valStart)
+	}
+	return Result{Data: d.insert(so, name, e), State: Added}
 }
 
 // keptMember is a user-owned member of a replaced entry, together with the
@@ -155,10 +223,12 @@ func (d *jsonDoc) usersKeys(m *jsonMember, own map[string]bool) ([]keptMember, e
 			leadStart = p
 		}
 		limit := o.close
+		atClose := true
 		if i+1 < len(o.members) {
 			limit = o.members[i+1].keyStart
+			atClose = false
 		}
-		tailEnd, tailLine, tailComma := d.tailEnd(mm.valEnd, limit)
+		tailEnd, tailLine, tailComma := d.tailEnd(mm.valEnd, limit, atClose)
 		keep = append(keep, keptMember{jsonMember: mm, leadStart: leadStart, tailEnd: tailEnd, tailLine: tailLine, tailComma: tailComma})
 	}
 	return keep, nil
@@ -348,48 +418,57 @@ func (d *jsonDoc) hasComment(from, to int) bool {
 	return !bytes.Equal(d.old[from:to], d.src[from:to])
 }
 
-// tailEnd returns the offset after any inline comments following valEnd (before
-// ",", or on the same line after ","), whether it ends at a // line comment,
-// and whether old[valEnd:end] already includes the member's "," separator.
-func (d *jsonDoc) tailEnd(valEnd, limit int) (int, bool, bool) {
-	scan := func(p int) (end int, line bool, next int) {
+// tailEnd returns the offset after any comments following valEnd (on the same
+// line before/after "," when followed by another member, or across trailing
+// comment lines before "}" when atClose is true), whether it ends at a // line
+// comment, and whether old[valEnd:end] already includes the member's ",".
+func (d *jsonDoc) tailEnd(valEnd, limit int, atClose bool) (int, bool, bool) {
+	scan := func(p int, multiline bool) (end int, line bool, next int) {
 		end = p
 		for p < limit {
 			switch {
 			case d.old[p] == ' ' || d.old[p] == '\t':
 				p++
+			case multiline && (d.old[p] == '\r' || d.old[p] == '\n'):
+				p++
 			case bytes.HasPrefix(d.old[p:], []byte("/*")):
 				closeIdx := bytes.Index(d.old[p+2:limit], []byte("*/"))
 				if closeIdx < 0 {
-					return end, false, p
+					return end, line, p
 				}
 				p += 2 + closeIdx + 2
 				end = p
+				line = false
 			case bytes.HasPrefix(d.old[p:], []byte("//")):
 				nl := bytes.IndexByte(d.old[p:limit], '\n')
 				if nl < 0 {
 					return limit, true, limit
 				}
-				end = p + nl
-				if end > p && d.old[end-1] == '\r' {
-					end--
+				cEnd := p + nl
+				if cEnd > p && d.old[cEnd-1] == '\r' {
+					cEnd--
 				}
-				return end, true, limit
+				end = cEnd
+				line = true
+				if !multiline {
+					return end, true, limit
+				}
+				p += nl + 1
 			default:
-				return end, false, p
+				return end, line, p
 			}
 		}
-		return end, false, p
+		return end, line, p
 	}
-	end, line, p := scan(valEnd)
-	if line || p >= limit || d.old[p] != ',' {
+	end, line, commaIdx := scan(valEnd, atClose)
+	if commaIdx >= limit || d.old[commaIdx] != ',' {
 		return end, line, false
 	}
-	postEnd, postLine, _ := scan(p + 1)
-	if postEnd > p+1 {
+	postEnd, postLine, _ := scan(commaIdx+1, atClose)
+	if postEnd > commaIdx+1 {
 		return postEnd, postLine, true
 	}
-	return end, false, false
+	return end, line, false
 }
 
 // prettyLead formats the separator, newline, any preserved comment before a

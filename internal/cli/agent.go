@@ -421,10 +421,11 @@ func (c agentClient) scopeFor(scope string) (agentScope, error) {
 type agentTarget struct {
 	path string
 	// shadowed is a paired base file in the same directory (e.g. opencode.json
-	// beside opencode.jsonc) whose existing evo entry would be shadowed when
-	// path has no evo entry yet.
-	shadowed   string
-	exactMerge func(old []byte) (agentconf.Result, error)
+	// beside opencode.jsonc) whose active evo entry is consulted when path has
+	// no evo entry yet, and rechecked before writing.
+	shadowed    string
+	altGuard    string
+	mergePaired func(target, base []byte, baseExists bool) (agentconf.PairedResult, bool, error)
 	// mode is the mode of a new file: 0600 for a client's configuration
 	// (the user may add a token to it), 0644 for the rules, a file of the
 	// project like any other. A file that is there keeps its own.
@@ -442,13 +443,14 @@ type agentTarget struct {
 // agentChange is a target as read, with evo's part put in.
 type agentChange struct {
 	agentTarget
-	old        []byte
-	exists     bool
-	perm       fs.FileMode
-	result     agentconf.Result
-	shadowPath string
-	shadowDiff []string
-	shadowSame bool
+	old          []byte
+	exists       bool
+	perm         fs.FileMode
+	result       agentconf.Result
+	shadowOld    []byte
+	shadowExists bool
+	shadowPath   string
+	shadowPlain  []byte
 }
 
 func runAgentSetup(cmd *cobra.Command, o agentSetupOptions) error {
@@ -713,22 +715,21 @@ func applyAgentChanges(cmd *cobra.Command, printer *output.Printer, c agentClien
 	var pending []agentChange
 	var lines []string
 	var details []map[string]string
-	var conflict string
+	var conflict, conflictTarget string
 	for i := range changes {
 		ch := &changes[i]
 		diff := ch.diff()
 		switch {
 		case ch.result.State == agentconf.Same:
 			continue
-		case ch.shadowSame && !force:
-			ch.result = agentconf.Result{Data: ch.old, State: agentconf.Same}
-			continue
 		case ch.shadowPath != "" && !force && !ch.generated:
 			if conflict == "" {
 				conflict = ch.shadowPath
+				conflictTarget = ch.path
 			}
 			if !printer.IsJSON() {
-				fmt.Fprintln(cmd.ErrOrStderr(), strings.Join(ch.shadowDiff, "\n"))
+				refusalDiff := agentconf.Diff(ch.path, ch.old, ch.shadowPlain)
+				fmt.Fprintln(cmd.ErrOrStderr(), strings.Join(refusalDiff, "\n"))
 			}
 			continue
 		case ch.result.State == agentconf.Replaced && !force && !ch.generated:
@@ -745,8 +746,12 @@ func applyAgentChanges(cmd *cobra.Command, printer *output.Printer, c agentClien
 		details = append(details, map[string]string{"path": ch.path, "status": ch.status(), "diff": strings.Join(diff, "\n")})
 	}
 	if conflict != "" {
+		msg := i18n.Tf("%s already holds a different evo entry", "в %s уже есть другая запись evo", conflict)
+		if conflictTarget != "" {
+			msg = i18n.Tf("%s already holds a different evo entry (target file: %s)", "в %s уже есть другая запись evo (целевой файл: %s)", conflict, conflictTarget)
+		}
 		return false, clerrors.New(clerrors.CodeUsage,
-			i18n.Tf("%s already holds a different evo entry", "в %s уже есть другая запись evo", conflict),
+			msg,
 			i18n.T("The client's entry is left as it is. To write only the rules of evo for the agent: --skill-only. To replace the entry with the one the diff shows: --force (--dry-run --force to see it again).",
 				"Запись клиента не тронута. Поставить только правила работы с evo для агента — --skill-only. Заменить запись на ту, что в diff, — --force (--dry-run --force — посмотреть ещё раз)."))
 	}
@@ -780,17 +785,23 @@ func applyAgentChanges(cmd *cobra.Command, printer *output.Printer, c agentClien
 // own, the cards of the groups the agent sees (toolsets; nil: every group)
 // in cards/ next to it (#515, layer B).
 func (c agentClient) targets(scope agentScope, e agentconf.Entry, rules *cobra.Command, readOnly bool, toolsets []string) ([]agentTarget, error) {
-	path, shadowed, err := c.files()[scope].paths()
+	path, shadowed, altGuard, err := c.files()[scope].paths()
 	if err != nil {
 		return nil, err
 	}
-	out := []agentTarget{{
-		path:       path,
-		shadowed:   shadowed,
-		mode:       0o600,
-		merge:      func(old []byte) (agentconf.Result, error) { return c.merge(old, e) },
-		exactMerge: func(old []byte) (agentconf.Result, error) { return c.exactMerge(old, e) },
-	}}
+	first := agentTarget{
+		path:     path,
+		shadowed: shadowed,
+		altGuard: altGuard,
+		mode:     0o600,
+		merge:    func(old []byte) (agentconf.Result, error) { return c.merge(old, e) },
+	}
+	if shadowed != "" {
+		first.mergePaired = func(target, base []byte, baseExists bool) (agentconf.PairedResult, bool, error) {
+			return c.mergePaired(target, base, baseExists, e)
+		}
+	}
+	out := []agentTarget{first}
 	if rules == nil {
 		return out, nil
 	}
@@ -845,50 +856,70 @@ func readChange(t agentTarget) (agentChange, error) {
 	if t.released != nil && t.released(body) {
 		t.generated = true
 	}
-	r, err := t.merge(body)
-	if err != nil {
+	wrapFileErr := func(path string, err error) error {
 		var fe *agentconf.FileError
 		if stderrors.As(err, &fe) {
-			return agentChange{}, clerrors.Wrap(clerrors.CodeConfigInvalid, t.path+": "+fe.Error(),
+			return clerrors.Wrap(clerrors.CodeConfigInvalid, path+": "+fe.Error(),
 				i18n.T("The file is left as it is: fix it, or print the entry with --print and add it by hand.",
 					"Файл не изменён: исправьте его или напечатайте запись с --print и добавьте вручную."), err)
 		}
-		return agentChange{}, err
+		return err
 	}
-	if bom {
-		r.Data = append([]byte(utf8BOM), r.Data...)
-	}
-	ch := agentChange{agentTarget: t, old: old, exists: exists, perm: perm, result: r}
-	if r.State == agentconf.Added && t.shadowed != "" && t.exactMerge != nil {
+	if t.shadowed != "" && t.mergePaired != nil {
 		sOld, _, sExists, err := readUserFile(t.shadowed)
 		if err != nil {
 			return agentChange{}, agentFileError(t.shadowed, err)
 		}
-		if sExists {
-			sBody, sBOM := bytes.CutPrefix(sOld, []byte(utf8BOM))
-			sr, err := t.exactMerge(sBody)
-			if err != nil {
-				var fe *agentconf.FileError
-				if stderrors.As(err, &fe) {
-					return agentChange{}, clerrors.Wrap(clerrors.CodeConfigInvalid, t.shadowed+": "+fe.Error(),
-						i18n.T("The file is left as it is: fix it, or print the entry with --print and add it by hand.",
-							"Файл не изменён: исправьте его или напечатайте запись с --print и добавьте вручную."), err)
-				}
-				return agentChange{}, err
+		sBody, _ := bytes.CutPrefix(sOld, []byte(utf8BOM))
+		pr, fromBase, err := t.mergePaired(body, sBody, sExists)
+		if err != nil {
+			errPath := t.path
+			if fromBase {
+				errPath = t.shadowed
 			}
-			if sBOM {
-				sr.Data = append([]byte(utf8BOM), sr.Data...)
-			}
-			switch sr.State {
-			case agentconf.Same:
-				ch.shadowSame = true
-			case agentconf.Replaced:
-				ch.shadowPath = t.shadowed
-				ch.shadowDiff = agentconf.Diff(t.shadowed, sOld, sr.Data)
-			}
+			return agentChange{}, wrapFileErr(errPath, err)
 		}
+		if pr.BaseSame {
+			sameTarget := t
+			sameTarget.path = t.shadowed
+			return agentChange{
+				agentTarget: sameTarget,
+				old:         sOld,
+				exists:      true,
+				result:      agentconf.Result{Data: sOld, State: agentconf.Same},
+			}, nil
+		}
+		r := pr.Result
+		if bom {
+			r.Data = append([]byte(utf8BOM), r.Data...)
+		}
+		ch := agentChange{
+			agentTarget:  t,
+			old:          old,
+			exists:       exists,
+			perm:         perm,
+			result:       r,
+			shadowOld:    sOld,
+			shadowExists: sExists,
+		}
+		if pr.BaseConflict {
+			ch.shadowPath = t.shadowed
+			plain := pr.PlainData
+			if bom {
+				plain = append([]byte(utf8BOM), plain...)
+			}
+			ch.shadowPlain = plain
+		}
+		return ch, nil
 	}
-	return ch, nil
+	r, err := t.merge(body)
+	if err != nil {
+		return agentChange{}, wrapFileErr(t.path, err)
+	}
+	if bom {
+		r.Data = append([]byte(utf8BOM), r.Data...)
+	}
+	return agentChange{agentTarget: t, old: old, exists: exists, perm: perm, result: r}, nil
 }
 
 // readUserFile reads a file of the user's that evo is about to edit: its
@@ -955,6 +986,22 @@ func (ch agentChange) write() error {
 	if exists != ch.exists || !bytes.Equal(now, ch.old) {
 		return fmt.Errorf(i18n.T("%s changed while evo waited for the answer, nothing was written to it: run the command again",
 			"%s изменился, пока evo ждал ответа, в него ничего не записано: повторите команду"), ch.path)
+	}
+	if ch.shadowed != "" {
+		sNow, _, sExists, err := readUserFile(ch.shadowed)
+		if err != nil {
+			return agentFileError(ch.shadowed, err)
+		}
+		if sExists != ch.shadowExists || !bytes.Equal(sNow, ch.shadowOld) {
+			return fmt.Errorf(i18n.T("%s changed while evo waited for the answer, nothing was written to %s: run the command again",
+				"%s изменился, пока evo ждал ответа, в %s ничего не записано: повторите команду"), ch.shadowed, ch.path)
+		}
+	}
+	if ch.altGuard != "" {
+		if _, err := os.Lstat(ch.altGuard); !stderrors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf(i18n.T("%s changed while evo waited for the answer, nothing was written to %s: run the command again",
+				"%s изменился, пока evo ждал ответа, в %s ничего не записано: повторите команду"), ch.altGuard, ch.path)
+		}
 	}
 	return config.WriteFileAtomic(ch.path, ch.result.Data, ch.perm)
 }

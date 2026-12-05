@@ -394,13 +394,18 @@ func TestAgentSetup_Prompt(t *testing.T) {
 // rewriteOnRead is a person who answers while the client rewrites its file.
 type rewriteOnRead struct {
 	path, answer string
+	data         []byte
 	done         bool
 }
 
 func (r *rewriteOnRead) Read(p []byte) (int, error) {
 	if !r.done {
 		r.done = true
-		if err := os.WriteFile(r.path, []byte("{}"), 0o600); err != nil {
+		content := r.data
+		if content == nil {
+			content = []byte("{}")
+		}
+		if err := os.WriteFile(r.path, content, 0o600); err != nil {
 			return 0, err
 		}
 	}
@@ -1167,6 +1172,11 @@ func TestAgentSetup_OpenCode(t *testing.T) {
 				in:      "{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--read-only\"],\n        \"disabled\" /* keep-disabled */ : false, // keep-disabled\n      }\n    }\n  }\n}\n",
 				markers: []string{`"disabled" /* keep-disabled */ : false, // keep-disabled`},
 			},
+			{
+				name:    "multiple_trailing_comment_lines_before_close",
+				in:      "{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--read-only\"],\n        \"disabled\": false, // keep-disabled-1\n        // keep-disabled-2\n      }\n    }\n  }\n}\n",
+				markers: []string{"// keep-disabled-1", "// keep-disabled-2", `"disabled": false`},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				setupAgent(t)
@@ -1258,20 +1268,32 @@ func TestAgentSetup_OpenCode(t *testing.T) {
 	})
 
 	// When opencode.jsonc exists without an evo entry (e.g. {}) and paired
-	// opencode.json already defines evo (manual command or disabled: true),
-	// running without --force must refuse with conflict (exit 1) and keep both
-	// files byte-for-byte unchanged rather than shadowing opencode.json; with
-	// --force it writes evo into opencode.jsonc cleanly.
+	// opencode.json already defines a different evo entry, running without
+	// --force refuses with conflict (exit 1), names both conflict source
+	// (opencode.json) and write target (opencode.jsonc), shows the target diff
+	// without leaking user values from opencode.json, and leaves both files
+	// byte-for-byte unchanged; with --force it writes the override into
+	// opencode.jsonc while preserving valid user keys from opencode.json.
 	t.Run("json_entry_conflicts_when_jsonc_lacks_evo", func(t *testing.T) {
 		setupAgent(t)
-		manualJSON := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"manual\"],\n        \"disabled\": true\n      }\n    }\n  }\n}\n")
+		manualJSON := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"manual\"],\n        \"disabled\": true,\n        \"environment\": {\n          \"LOG_LEVEL\": \"debug\"\n        }\n      }\n    }\n  }\n}\n")
 		emptyJSONC := []byte("{}\n")
 		putFile(t, "opencode.json", manualJSON, 0o600)
 		putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
 
-		code, _, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--yes")
+		code, stdout, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--yes")
 		if code != clerrors.ExitGeneral || !strings.Contains(stderr, "different evo entry") {
 			t.Fatalf("expected conflict when opencode.json has manual disabled entry: exit %d:\n%s", code, stderr)
+		}
+		if !strings.Contains(stderr, "opencode.json already holds") || !strings.Contains(stderr, "opencode.jsonc") {
+			t.Fatalf("conflict output must name source opencode.json and target opencode.jsonc:\n%s", stderr)
+		}
+		targetPath := clientPath(t, mustClient(t, "opencode"), scopeProject)
+		if !strings.Contains(stderr, "+++ "+targetPath) || strings.Contains(stderr, "opencode.json\n") {
+			t.Fatalf("conflict diff must target opencode.jsonc rather than opencode.json:\n%s", stderr)
+		}
+		if strings.Contains(stdout+stderr, "LOG_LEVEL") {
+			t.Fatalf("conflict refusal leaked LOG_LEVEL from opencode.json:\nstdout:\n%sstderr:\n%s", stdout, stderr)
 		}
 		if !bytes.Equal(fileBytes(t, "opencode.json"), manualJSON) {
 			t.Fatalf("opencode.json modified without --force:\n%s", fileBytes(t, "opencode.json"))
@@ -1286,37 +1308,30 @@ func TestAgentSetup_OpenCode(t *testing.T) {
 		if !bytes.Equal(fileBytes(t, "opencode.json"), manualJSON) {
 			t.Errorf("opencode.json modified instead of target opencode.jsonc:\n%s", fileBytes(t, "opencode.json"))
 		}
-		if !holdsEvoEntry(mustClient(t, "opencode"), fileBytes(t, "opencode.jsonc")) {
-			t.Errorf("opencode.jsonc lacks valid evo entry after --force:\n%s", fileBytes(t, "opencode.jsonc"))
+		writtenJSONC := fileBytes(t, "opencode.jsonc")
+		if !holdsEvoEntry(mustClient(t, "opencode"), writtenJSONC) {
+			t.Errorf("opencode.jsonc lacks valid evo entry after --force:\n%s", writtenJSONC)
 		}
-		code, stdout, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--yes")
-		if code != 0 || !strings.Contains(stdout, "nothing changed") {
-			t.Errorf("repeat after --force: exit %d: %s%s", code, stdout, stderr)
+		var parsed struct {
+			MCP struct {
+				Servers map[string]map[string]any `json:"servers"`
+			} `json:"mcp"`
+		}
+		if err := json.Unmarshal(writtenJSONC, &parsed); err != nil {
+			t.Fatalf("invalid opencode.jsonc after --force: %v\n%s", err, writtenJSONC)
+		}
+		evoEntry := parsed.MCP.Servers["evo"]
+		if evoEntry["disabled"] != true {
+			t.Errorf("--force lost disabled: true from paired opencode.json:\n%s", writtenJSONC)
+		}
+		envMap, _ := evoEntry["environment"].(map[string]any)
+		if envMap["LOG_LEVEL"] != "debug" {
+			t.Errorf("--force lost environment from paired opencode.json:\n%s", writtenJSONC)
 		}
 
-		// Same evo command in opencode.json but disabled: true must also conflict
-		// without --force when opencode.jsonc is {}.
-		setupAgent(t)
-		disabledSameCmd := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--toolsets\", \"deploy,vm,vpc,disk,image,auth\"],\n        \"disabled\": true\n      }\n    }\n  }\n}\n")
-		putFile(t, "opencode.json", disabledSameCmd, 0o600)
-		putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
-		code, _, stderr = runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--yes")
-		if code != clerrors.ExitGeneral || !strings.Contains(stderr, "different evo entry") {
-			t.Fatalf("expected conflict when opencode.json has disabled: true: exit %d:\n%s", code, stderr)
-		}
-		if !bytes.Equal(fileBytes(t, "opencode.json"), disabledSameCmd) || !bytes.Equal(fileBytes(t, "opencode.jsonc"), emptyJSONC) {
-			t.Fatalf("files modified without --force on disabled entry")
-		}
-
-		// Exact unmodified evo entry in opencode.json beside {} in opencode.jsonc
-		// is already active: nothing changed, neither file rewritten without --force.
-		setupAgent(t)
-		exactJSON := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--toolsets\", \"deploy,vm,vpc,disk,image,auth\"]\n      }\n    }\n  }\n}\n")
-		putFile(t, "opencode.json", exactJSON, 0o600)
-		putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
 		code, stdout, stderr = runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--yes")
-		if code != 0 || !strings.Contains(stdout, "nothing changed") || !bytes.Equal(fileBytes(t, "opencode.json"), exactJSON) || !bytes.Equal(fileBytes(t, "opencode.jsonc"), emptyJSONC) {
-			t.Fatalf("exact entry in opencode.json beside empty opencode.jsonc: exit %d: %s%s", code, stdout, stderr)
+		if code != 0 || !strings.Contains(stdout, "nothing changed") || !bytes.Equal(fileBytes(t, "opencode.jsonc"), writtenJSONC) {
+			t.Errorf("repeat after --force: exit %d: %s%s", code, stdout, stderr)
 		}
 
 		// User scope pair (~/.config/opencode/opencode.json + opencode.jsonc) behaves the same.
@@ -1325,12 +1340,130 @@ func TestAgentSetup_OpenCode(t *testing.T) {
 		userJSONC := filepath.Join(home, ".config", "opencode", "opencode.jsonc")
 		putFile(t, userJSON, manualJSON, 0o600)
 		putFile(t, userJSONC, emptyJSONC, 0o600)
-		code, _, stderr = runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "user", "--yes")
-		if code != clerrors.ExitGeneral || !strings.Contains(stderr, "different evo entry") {
-			t.Fatalf("expected user-scope conflict: exit %d:\n%s", code, stderr)
+		code, stdout, stderr = runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "user", "--yes")
+		if code != clerrors.ExitGeneral || !strings.Contains(stderr, "different evo entry") || strings.Contains(stdout+stderr, "LOG_LEVEL") {
+			t.Fatalf("expected user-scope conflict without leaking LOG_LEVEL: exit %d:\n%s%s", code, stdout, stderr)
 		}
 		if !bytes.Equal(fileBytes(t, userJSON), manualJSON) || !bytes.Equal(fileBytes(t, userJSONC), emptyJSONC) {
 			t.Fatalf("user-scope files modified without --force")
+		}
+	})
+
+	// When paired opencode.json already holds the matching evo entry (with or
+	// without user keys like disabled: true) and opencode.jsonc is {}, both
+	// normal runs and --force --yes report opencode.json and leave both files
+	// byte-for-byte unchanged without duplicating the entry into opencode.jsonc.
+	t.Run("paired_json_matching_entry_not_duplicated", func(t *testing.T) {
+		emptyJSONC := []byte("{}\n")
+		for _, tc := range []struct {
+			name string
+			json []byte
+		}{
+			{
+				name: "exact_entry",
+				json: []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--toolsets\", \"deploy,vm,vpc,disk,image,auth\"]\n      }\n    }\n  }\n}\n"),
+			},
+			{
+				name: "matching_entry_with_user_keys",
+				json: []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--toolsets\", \"deploy,vm,vpc,disk,image,auth\"],\n        \"disabled\": true\n      }\n    }\n  }\n}\n"),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				setupAgent(t)
+				putFile(t, "opencode.json", tc.json, 0o600)
+				putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
+
+				for _, args := range [][]string{
+					{"agent", "setup", "--client", "opencode", "--scope", "project", "--yes"},
+					{"agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--yes"},
+				} {
+					code, stdout, stderr := runCLI(t, "", args...)
+					if code != 0 || !strings.Contains(stdout, "opencode.json: evo is already there") || strings.Contains(stdout, "opencode.jsonc:") {
+						t.Fatalf("%v: exit %d:\nstdout:\n%sstderr:\n%s", args, code, stdout, stderr)
+					}
+					if !bytes.Equal(fileBytes(t, "opencode.json"), tc.json) || !bytes.Equal(fileBytes(t, "opencode.jsonc"), emptyJSONC) {
+						t.Fatalf("%v modified paired files:\nopencode.json:\n%s\nopencode.jsonc:\n%s", args, fileBytes(t, "opencode.json"), fileBytes(t, "opencode.jsonc"))
+					}
+				}
+			})
+		}
+	})
+
+	// Duplicate keys inside paired opencode.json's evo entry fail with exit 2
+	// and keep both files untouched even when opencode.jsonc is {}.
+	t.Run("paired_json_duplicate_key_refused", func(t *testing.T) {
+		setupAgent(t)
+		dupJSON := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"a\"],\n        \"command\": [\"b\"]\n      }\n    }\n  }\n}\n")
+		emptyJSONC := []byte("{}\n")
+		putFile(t, "opencode.json", dupJSON, 0o600)
+		putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
+
+		for _, args := range [][]string{
+			{"agent", "setup", "--client", "opencode", "--scope", "project", "--yes"},
+			{"agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--yes"},
+		} {
+			code, _, stderr := runCLI(t, "", args...)
+			if code != clerrors.ExitAuth || !strings.Contains(stderr, "opencode.json") || !strings.Contains(stderr, `key "command" appears twice`) {
+				t.Fatalf("%v: exit %d, want exit 2 naming opencode.json duplicate key:\n%s", args, code, stderr)
+			}
+			if !bytes.Equal(fileBytes(t, "opencode.json"), dupJSON) || !bytes.Equal(fileBytes(t, "opencode.jsonc"), emptyJSONC) {
+				t.Fatalf("%v modified files on duplicate key error", args)
+			}
+		}
+	})
+
+	// Modifying paired opencode.json between preview and interactive 'y'
+	// confirmation refuses the write and leaves opencode.jsonc untouched.
+	t.Run("paired_json_toctou_during_prompt_refused", func(t *testing.T) {
+		setupAgent(t)
+		emptyJSON := []byte("{}\n")
+		emptyJSONC := []byte("{}\n")
+		manualDisabled := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"manual\"],\n        \"disabled\": true\n      }\n    }\n  }\n}\n")
+		putFile(t, "opencode.json", emptyJSON, 0o600)
+		putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
+
+		confirm.StdinIsTTY = func() bool { return true }
+		oldIn := confirm.Stdin
+		t.Cleanup(func() { confirm.Stdin = oldIn })
+		confirm.Stdin = &rewriteOnRead{path: "opencode.json", data: manualDisabled, answer: "y\n"}
+
+		code, _, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project")
+		if code != clerrors.ExitGeneral || !strings.Contains(stderr, "opencode.json") || !strings.Contains(stderr, "changed while evo waited") {
+			t.Fatalf("paired opencode.json modified during prompt: exit %d:\n%s", code, stderr)
+		}
+		if !bytes.Equal(fileBytes(t, "opencode.jsonc"), emptyJSONC) {
+			t.Fatalf("opencode.jsonc modified despite paired opencode.json changing:\n%s", fileBytes(t, "opencode.jsonc"))
+		}
+		if !bytes.Equal(fileBytes(t, "opencode.json"), manualDisabled) {
+			t.Fatalf("opencode.json lost concurrent manual write:\n%s", fileBytes(t, "opencode.json"))
+		}
+
+		// Same protection when opencode.json did not exist at preview time and
+		// appeared while waiting for confirmation.
+		setupAgent(t)
+		putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
+		confirm.StdinIsTTY = func() bool { return true }
+		confirm.Stdin = &rewriteOnRead{path: "opencode.json", data: manualDisabled, answer: "y\n"}
+		code, _, stderr = runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project")
+		if code != clerrors.ExitGeneral || !strings.Contains(stderr, "opencode.json") || !strings.Contains(stderr, "changed while evo waited") {
+			t.Fatalf("paired opencode.json created during prompt: exit %d:\n%s", code, stderr)
+		}
+		if !bytes.Equal(fileBytes(t, "opencode.jsonc"), emptyJSONC) {
+			t.Fatalf("opencode.jsonc modified despite opencode.json appearing:\n%s", fileBytes(t, "opencode.jsonc"))
+		}
+
+		// And when opencode.json was the target (no .jsonc at preview) and
+		// opencode.jsonc appeared while waiting for confirmation.
+		setupAgent(t)
+		putFile(t, "opencode.json", emptyJSON, 0o600)
+		confirm.StdinIsTTY = func() bool { return true }
+		confirm.Stdin = &rewriteOnRead{path: "opencode.jsonc", data: manualDisabled, answer: "y\n"}
+		code, _, stderr = runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project")
+		if code != clerrors.ExitGeneral || !strings.Contains(stderr, "opencode.jsonc") || !strings.Contains(stderr, "changed while evo waited") {
+			t.Fatalf("opencode.jsonc created during prompt: exit %d:\n%s", code, stderr)
+		}
+		if !bytes.Equal(fileBytes(t, "opencode.json"), emptyJSON) {
+			t.Fatalf("opencode.json modified despite opencode.jsonc appearing:\n%s", fileBytes(t, "opencode.json"))
 		}
 	})
 
