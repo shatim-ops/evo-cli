@@ -5,12 +5,15 @@
 package intent
 
 import (
-	"github.com/shatim-ops/evo-cli/internal/history"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/history"
 )
 
 // FB180-1 (full audit of 1.8; R-67): Pending took the id from the record's
@@ -39,6 +42,8 @@ func TestPending_ARecordNotOfItsOwnFormIsNotReadAndRemovesNothing(t *testing.T) 
 	put("0123456789abcdef.json", `{"id":"../state","tool":"vm_create","name":"x","started_at":"2026-11-11T00:00:00Z"}`)
 	// A name not of evo's form.
 	put("notanid.json", `{"id":"notanid","tool":"vm_create","name":"x"}`)
+	put("aaaaaaaaaaaaaaaa.json", "{")
+	wantForeign := []string{"0123456789abcdef.json", "aaaaaaaaaaaaaaaa.json", "notanid.json"}
 	if runtime.GOOS != "windows" {
 		target := filepath.Join(root, "outside.json")
 		if err := os.WriteFile(target, []byte(`{"id":"fedcba9876543210","tool":"vm_create","name":"x"}`), 0o600); err != nil {
@@ -47,6 +52,22 @@ func TestPending_ARecordNotOfItsOwnFormIsNotReadAndRemovesNothing(t *testing.T) 
 		if err := os.Symlink(target, filepath.Join(dir, "fedcba9876543210.json")); err != nil {
 			t.Fatal(err)
 		}
+		wantForeign = append(wantForeign, "fedcba9876543210.json")
+		if os.Geteuid() != 0 {
+			name := "eeeeeeeeeeeeeeee.json"
+			put(name, `{"id":"eeeeeeeeeeeeeeee"}`)
+			if err := os.Chmod(filepath.Join(dir, name), 0); err != nil {
+				t.Fatal(err)
+			}
+			wantForeign = append(wantForeign, name)
+		}
+	}
+	slices.Sort(wantForeign)
+	for i, name := range wantForeign {
+		wantForeign[i] = filepath.Join(dir, name)
+	}
+	if got := Foreign(dir); !slices.Equal(got, wantForeign) {
+		t.Errorf("foreign paths = %v, want %v", got, wantForeign)
 	}
 	if got := Pending(dir); len(got) != 0 {
 		t.Errorf("records not of their own form were read: %+v", got)
@@ -62,7 +83,7 @@ func TestPending_ARecordNotOfItsOwnFormIsNotReadAndRemovesNothing(t *testing.T) 
 // A record evo wrote is read with its id and closed.
 func TestPending_EvosRecordIsReadAndClosed(t *testing.T) {
 	dir := Dir(t.TempDir())
-	if _, err := Begin(dir, Intent{Tool: "vm_create", Name: "web", StartedAt: time.Now()}); err != nil {
+	if _, err := Begin(dir, Intent{Tool: "vm_create", Name: "web", StartedAt: time.Now(), PID: os.Getpid()}); err != nil {
 		t.Fatal(err)
 	}
 	got := Pending(dir)
@@ -70,7 +91,69 @@ func TestPending_EvosRecordIsReadAndClosed(t *testing.T) {
 		t.Fatalf("evo's record: %+v", got)
 	}
 	Close(got[0], history.Outcome{Result: history.Found})
+	if left, err := os.ReadDir(dir); err != nil || len(left) != 0 {
+		t.Errorf("closed record left files: %v, %v", left, err)
+	}
 	if left := Pending(dir); len(left) != 0 {
 		t.Errorf("closed record still there: %+v", left)
+	}
+}
+
+func TestForeignDuringOpenAndClose(t *testing.T) {
+	dir := Dir(t.TempDir())
+	start := make(chan struct{})
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Go(func() {
+			<-start
+			for {
+				if got := Foreign(dir); len(got) != 0 {
+					t.Errorf("closing a valid receipt reported foreign paths: %v", got)
+					return
+				}
+				select {
+				case <-stop:
+					return
+				default:
+				}
+			}
+		})
+	}
+	close(start)
+	defer readers.Wait()
+	defer close(stop)
+	for range 32 {
+		in, err := Open(dir, Intent{PID: os.Getpid(), Counts: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		Close(in, history.Outcome{Result: history.Found})
+	}
+}
+
+func TestScanSkipsReceiptClosedAfterReadDir(t *testing.T) {
+	dir := Dir(t.TempDir())
+	var receipts []Intent
+	for range 2 {
+		in, err := Open(dir, Intent{PID: os.Getpid()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipts = append(receipts, in)
+		t.Cleanup(func() { releaseOwner(in) })
+	}
+	// ReadDir lists both receipts in name order. Close the second while
+	// scan is admitting the first.
+	second := receipts[0]
+	if receipts[1].ID > second.ID {
+		second = receipts[1]
+	}
+	got, foreign := scan(dir, func(string) bool {
+		Close(second, history.Outcome{Result: history.Found})
+		return true
+	}, nil)
+	if len(got) != 1 || got[0].ID == second.ID || len(foreign) != 0 {
+		t.Fatalf("scan after Close returned records %v, foreign %v", got, foreign)
 	}
 }
