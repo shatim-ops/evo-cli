@@ -237,7 +237,10 @@ func TestCreateReservationHonorsLockAndCancellation(t *testing.T) {
 	}
 	defer first.Close()
 	var writes atomic.Int32
-	s := gatewayServer(t, func(w http.ResponseWriter, _ *http.Request) { writes.Add(1); http.Error(w, "unavailable", 504) })
+	s := gatewayServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		writes.Add(1)
+		http.Error(w, "unavailable", http.StatusGatewayTimeout)
+	})
 	r := gatewayRegistry(root, s.URL)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -326,7 +329,10 @@ func TestGatewayMarkedButUndelivered(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv(config.EnvConfigDir, t.TempDir())
 	var writes atomic.Int32
-	s := gatewayServer(t, func(w http.ResponseWriter, _ *http.Request) { writes.Add(1); http.Error(w, "unavailable", 504) })
+	s := gatewayServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		writes.Add(1)
+		http.Error(w, "unavailable", http.StatusGatewayTimeout)
+	})
 	r := gatewayRegistry(root, s.URL)
 	build := r.newEngine
 	marked := false

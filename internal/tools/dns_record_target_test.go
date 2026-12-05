@@ -67,7 +67,7 @@ func TestDNSRecordCreateChecksTheWholeZoneAndCanonicalOwner(t *testing.T) {
 						switch tc.second {
 						case "unavailable":
 							w.Header().Set("Retry-After", "0")
-							http.Error(w, "unavailable", 503)
+							http.Error(w, "unavailable", http.StatusServiceUnavailable)
 						case "listed":
 							io.WriteString(w, `{"records":[{"id":"existing","name":"wWw","type":"a"}]}`)
 						case "ambiguous":
@@ -178,7 +178,7 @@ func TestDNSRecordRetryAcrossProcesses(t *testing.T) {
 			case "/v1/" + visibility + "Zones":
 				if os.Getenv("EVO_TEST_DNS_VISIBLE_TYPE") == "unavailable" {
 					w.Header().Set("Retry-After", "0")
-					http.Error(w, "unavailable", 503)
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
 					return true
 				}
 				fmt.Fprintf(w, `{"zones":[{"id":%q,"domain":"east.example."},{"id":%q,"domain":"west.example."}]}`, east, west)
@@ -206,7 +206,7 @@ func TestDNSRecordRetryAcrossProcesses(t *testing.T) {
 					t.Fatal(err)
 				}
 				if body[zoneField] == east && body["type"] == "a" {
-					http.Error(w, "unknown", 504)
+					http.Error(w, "unknown", http.StatusGatewayTimeout)
 				} else {
 					fmt.Fprint(w, `{"id":"op-1"}`)
 				}
@@ -301,7 +301,7 @@ func TestStackPollingNeverResendsAnInterruptedDNSCreate(t *testing.T) {
 		case "/v1/publicRecordsSole":
 			if req.Method == http.MethodPost {
 				posts++
-				http.Error(w, "unknown", 504)
+				http.Error(w, "unknown", http.StatusGatewayTimeout)
 			} else {
 				fmt.Fprint(w, `{"records":[]}`)
 			}
