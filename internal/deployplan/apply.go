@@ -35,7 +35,7 @@ import (
 // (config.DefaultTimeout).
 const DefaultPollTimeout = config.DefaultTimeout * time.Second
 
-// pollInterval is how often ApplyWithTimeout asks for the VM state (a variable for tests).
+// pollInterval is how often ApplyWithOptions asks for the VM state (a variable for tests).
 var pollInterval = 10 * time.Second
 
 // ApplyResult is the compact result returned to the agent after a deploy.
@@ -156,20 +156,14 @@ func (p *Progress) done(msg string) {
 	}
 }
 
-// ApplyWithTimeout executes a resolved plan, waiting at most pollTimeout for
+// ApplyWithOptions executes a resolved plan, waiting at most pollTimeout for
 // the VM to run (CLOUDRU_TIMEOUT through the engine's timings; zero means
 // the default), and shows it on show. until, when set, ends every wait of
 // the apply (the budget of an MCP call or wait=false, D69): a VM still
 // being made then is Status "creating", with VMStatus, for a repeat of the
-// same plan to finish. It is idempotent: if a VM with the
-// plan's name already exists, it adopts that VM instead of creating a
-// duplicate.
-func ApplyWithTimeout(ctx context.Context, cloud provision.CloudAPI, plan *Plan, pollTimeout time.Duration, until time.Time, show *Progress) (*ApplyResult, error) {
-	return ApplyWithOptions(ctx, cloud, plan, pollTimeout, until, show, ApplyOptions{})
-}
-
-// ApplyWithOptions executes a resolved plan with optional caller-managed access
-// delivery and lifecycle callbacks.
+// same plan to finish. It is idempotent: if a VM with the plan's name
+// already exists, it adopts that VM instead of creating a duplicate.
+// opts supplies optional caller-managed access delivery and lifecycle hooks.
 func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan, pollTimeout time.Duration, until time.Time, show *Progress, opts ApplyOptions) (*ApplyResult, error) {
 	if pollTimeout <= 0 {
 		pollTimeout = DefaultPollTimeout
