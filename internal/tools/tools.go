@@ -279,7 +279,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "deploy_apply",
-			Description: "Creates only the VM, without the application, from a plan of deploy_plan (STEP 2 of the deploy wizard): a compose project goes through deploy. Its own VM (in this folder's state, or made by this plan) is adopted, not duplicated; another VM with the plan's name is refused with existing_id. Returns vm_id, public_ip, ssh and (once) the generated password; a VM not running within ~45 s (MCP) gives status creating with vm_status, the password and next_tool/next_args: repeat the same call to finish it.",
+			Description: "Creates only the VM, without the application, from a plan of deploy_plan (STEP 2 of the deploy wizard): a compose project goes through deploy. Its own VM (in this folder's state, or made by this plan) is adopted, not duplicated; another VM with the plan's name is refused with existing_id. Returns vm_id, public_ip, ssh or access_file (a path relative to the evo configuration directory for the owner when login needs a generated password); a VM not running within ~45 s (MCP) gives status creating with vm_status, access_file when applicable, and next_tool/next_args: repeat the same call to finish it.",
 			InputSchema: objSchema(map[string]any{
 				"plan_id":      strProp("The plan_id returned by deploy_plan."),
 				"confirmed":    confirmedProp(),
@@ -3055,13 +3055,6 @@ func engineStep(err error, fields map[string]any) map[string]any {
 	return fields
 }
 
-// passwordOnce is the sentence of a provision answer that carries the
-// password evo generated for the image: no copy of it is kept.
-func passwordOnce() string {
-	return i18n.T(" The VM password is in this answer only (password): give it to the user now, evo keeps it nowhere.",
-		" Пароль ВМ есть только в этом ответе (password): сохраните его сейчас — evo нигде его не хранит.")
-}
-
 // Select the admitted records before choosing a VM or creating its cloud client.
 func (s *Registry) deploymentReader() (*engine.Engine, error) {
 	if !s.projectBound {
@@ -4365,8 +4358,8 @@ func provisionNoPublicIP(res map[string]any, vmID, fipID string, fipErr error) s
 	res["floating_ip_id"] = fipID
 	res["message"] = i18n.Tf("VM %s is active and billed, but it has no public IP: attaching one failed, so it cannot be reached by SSH from outside.%s",
 		"ВМ %s работает и тарифицируется. Подключить публичный IP не удалось, поэтому подключение по SSH извне недоступно.%s", vmID, fipNote)
-	if _, ok := res["password"]; ok {
-		res["message"] = res["message"].(string) + passwordOnce()
+	if pw, _ := res["password"].(string); pw != "" {
+		res["message"] = res["message"].(string) + (provisionAccess{password: pw}).note()
 	}
 	return errAnswer(clierrors.Wrap(code,
 		i18n.Tf("VM %s is active, but its public IP was not attached (%v)", "ВМ %s работает, но публичный IP не привязан: %v", vmID, fipErr),
@@ -4910,6 +4903,12 @@ func errAnswer(err error, fields map[string]any) string {
 			if _, ok := res["format"]; !ok {
 				res["format"] = re.Format
 			}
+		}
+	}
+	var afe *accessFileError
+	if stderrors.As(err, &afe) && afe.path != "" {
+		if _, ok := res["access_file"]; !ok {
+			res["access_file"] = afe.path
 		}
 	}
 	// A refusal of the platform for a quota carries one machine field for

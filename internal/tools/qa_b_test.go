@@ -7,6 +7,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -142,52 +143,85 @@ func TestQAB_DestroyTargeted_ForeignVMFloatingIP(t *testing.T) {
 // ВМ без него), план остаётся.
 type slowVMCloud struct {
 	provision.CloudAPI
+	lastPassword string
 }
 
 func (*slowVMCloud) SetToken(string) {}
 func (*slowVMCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
 	return nil, nil
 }
-func (*slowVMCloud) CreateVM(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
-	return &provision.VM{ID: "vm-slow", Status: "creating"}, nil
+func (c *slowVMCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	c.lastPassword = req.ImageMetadata["plain_password"]
+	return &provision.VM{ID: "00000000-0000-4000-8000-0000000000b1", Status: "creating"}, nil
 }
 func (*slowVMCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
 	return &provision.VM{ID: id, Status: "creating"}, nil
 }
 
 func TestQAB_DeployApply_TimeoutGivesPassword(t *testing.T) {
-	dir := t.TempDir()
-	r := New(func(map[string]any) (*engine.Engine, error) {
-		return &engine.Engine{
-			Config: config.Config{ProjectID: "p"}, Auth: staticToken{}, Cloud: &slowVMCloud{},
-			Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
-			StateDir: dir, Timings: engine.Timings{VMPollTimeout: 20 * time.Millisecond},
-		}, nil
+	t.Run("personal", func(t *testing.T) {
+		dir := t.TempDir()
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config: config.Config{ProjectID: "p"}, Auth: staticToken{}, Cloud: &slowVMCloud{},
+				Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+				StateDir: dir, Timings: engine.Timings{VMPollTimeout: 20 * time.Millisecond},
+			}, nil
+		})
+		r.SetStateDir(dir)
+		plan := &deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour), ProjectID: "p",
+			VM: deployplan.VMSpec{Name: "win-1"}, MetaFields: []string{"plain_password"}}
+		if err := deployplan.Save(dir, plan); err != nil {
+			t.Fatal(err)
+		}
+		text, isErr := r.handlers["deploy_apply"](WithVMAccessMode(context.Background(), VMAccessPersonal), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+		if !isErr || !strings.Contains(text, `"password"`) || !strings.Contains(text, "give it to the user now") {
+			t.Fatalf("ответ без пароля: %s", text)
+		}
+		if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+			t.Errorf("план удалён при таймауте: %v", err)
+		}
 	})
-	r.SetStateDir(dir)
-	plan := &deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour), ProjectID: "p",
-		VM: deployplan.VMSpec{Name: "win-1"}, MetaFields: []string{"plain_password"}}
-	if err := deployplan.Save(dir, plan); err != nil {
-		t.Fatal(err)
-	}
-	text, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
-	if !isErr || !strings.Contains(text, `"password"`) || !strings.Contains(text, "give it to the user now") {
-		t.Fatalf("ответ без пароля: %s", text)
-	}
-	if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
-		t.Errorf("план удалён при таймауте: %v", err)
-	}
+	t.Run("protected", func(t *testing.T) {
+		t.Setenv(config.EnvConfigDir, filepath.Join(t.TempDir(), "evo"))
+		dir := t.TempDir()
+		cloud := &slowVMCloud{}
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config: config.Config{ProjectID: "p", KeyID: "k", Secret: "s"}, Auth: staticToken{}, Cloud: cloud,
+				Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+				StateDir: dir, Timings: engine.Timings{VMPollTimeout: 20 * time.Millisecond},
+			}, nil
+		})
+		r.SetStateDir(dir)
+		plan := &deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour), ProjectID: "p",
+			VM: deployplan.VMSpec{Name: "win-1"}, MetaFields: []string{"plain_password"}}
+		if err := deployplan.Save(dir, plan); err != nil {
+			t.Fatal(err)
+		}
+		text, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+		if !isErr || !strings.Contains(text, `"access_file"`) || strings.Contains(text, `"password"`) {
+			t.Fatalf("защищённый ответ при таймауте: %s", text)
+		}
+		if cloud.lastPassword == "" || strings.Contains(text, cloud.lastPassword) {
+			t.Fatalf("утечка или отсутствие сгенерированного пароля")
+		}
+		if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+			t.Errorf("план удалён при таймауте: %v", err)
+		}
+	})
 }
 
 // Ревью Grok по #87: подхваченная остановленная ВМ сама не запустится —
 // подсказка «запустите в консоли», а не «повторите позже».
 func TestQAB_DeployApply_StoppedVMSaysStartIt(t *testing.T) {
+	t.Setenv(config.EnvConfigDir, filepath.Join(t.TempDir(), "evo"))
 	cloud := &sgCloud{vm: &provision.VM{ID: "0000a1a1-0000-4000-8000-000000000001", Name: "wiki-1", Status: "stopped"}}
 	r, dir := sgRegistry(t, cloud)
 	// The folder's own VM, recorded by its first apply (D73).
 	writeRecords(t, dir, state.DeploymentRecord{ID: cloud.vm.ID, VMID: cloud.vm.ID, VMName: cloud.vm.Name, Status: "running"})
 	plan := &deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour), Product: "wiki",
-		VM: deployplan.VMSpec{Name: "wiki-1"}, Network: deployplan.NetworkSpec{SecurityGroupID: "sg-1"}}
+		VM: deployplan.VMSpec{Name: "wiki-1"}, Network: deployplan.NetworkSpec{SecurityGroupID: "sg-1"}, MetaFields: []string{"linux_password"}}
 	if err := deployplan.Save(dir, plan); err != nil {
 		t.Fatal(err)
 	}

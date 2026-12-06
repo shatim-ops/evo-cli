@@ -59,7 +59,7 @@ func (*metaCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, er
 func (m *metaCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
 	m.createReq = req
 	m.cancel()
-	return &provision.VM{ID: "vm-made"}, nil
+	return &provision.VM{ID: testMadeVMID}, nil
 }
 
 // ubuntu2404Fields — набор полей Ubuntu-24.04 из каталога (проба 16.10).

@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -36,14 +37,15 @@ func faultPlan() *deployplan.Plan {
 			Zone:   deployplan.RefSpec{ID: faultZone, Name: "ru.AZ-1"},
 			Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
 		},
-		Network: deployplan.NetworkSpec{SubnetID: faultSubnet, SecurityGroupID: faultSG, FloatingIP: true},
-		SSH:     deployplan.SSHSpec{Login: "user1"},
+		Network:    deployplan.NetworkSpec{SubnetID: faultSubnet, SecurityGroupID: faultSG, FloatingIP: true},
+		SSH:        deployplan.SSHSpec{Login: "user1"},
+		MetaFields: []string{"linux_password"},
 	}
 }
 
 func faultToolsIsolate(t *testing.T) {
 	t.Helper()
-	t.Setenv("CLOUDRU_CONFIG_DIR", t.TempDir())
+	t.Setenv("CLOUDRU_CONFIG_DIR", filepath.Join(t.TempDir(), "evo"))
 	// The home on every OS: USERPROFILE is the home of Windows
 	// (os.UserHomeDir), and a stack job a call plans goes there (#2458).
 	home := t.TempDir()

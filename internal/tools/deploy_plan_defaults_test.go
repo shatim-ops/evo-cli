@@ -59,7 +59,13 @@ func (planCloud) ListImagesInProject(context.Context, string) ([]*provision.Imag
 }
 func (planCloud) GetImage(_ context.Context, id string) (*provision.ImageDetail, error) {
 	name := map[string]string{"img-u": "Ubuntu-24.04", "img-d": "Debian-12"}[id]
-	return &provision.ImageDetail{ID: id, Name: name}, nil
+	return &provision.ImageDetail{
+		ID:   id,
+		Name: name,
+		MetadataFields: []provision.ImageMetadataField{
+			{Name: "public_key", FieldType: "public_key"},
+		},
+	}, nil
 }
 func (planCloud) ListDiskTypes(context.Context, string) ([]*provision.DiskType, error) {
 	return nil, nil
