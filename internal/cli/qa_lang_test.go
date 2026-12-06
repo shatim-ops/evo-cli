@@ -491,8 +491,26 @@ func isValidCLIHTTPURL(s string) bool {
 		return false
 	}
 	u, err := url.Parse(s)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" || u.Host == "" {
 		return false
+	}
+	if _, err := url.QueryUnescape(u.RawQuery); err != nil {
+		return false
+	}
+	if u.RawPath != "" {
+		if _, err := url.PathUnescape(u.RawPath); err != nil {
+			return false
+		}
+	}
+	if u.RawFragment != "" {
+		if _, err := url.PathUnescape(u.RawFragment); err != nil {
+			return false
+		}
+	}
+	if idx := strings.IndexByte(s, '#'); idx >= 0 {
+		if _, err := url.PathUnescape(s[idx+1:]); err != nil {
+			return false
+		}
 	}
 	host := u.Hostname()
 	if host == "" {
@@ -955,7 +973,11 @@ func TestQA11_CLISegmentLanguageCheck(t *testing.T) {
 		{"bare-https-scheme-hint-rejected", clerrors.CodeAPIError, "hint", "https://", nil, "missing Russian context"},
 		{"bare-http-scheme-hint-rejected", clerrors.CodeAPIError, "hint", "http://", nil, "missing Russian context"},
 		{"https-empty-host-port-hint-rejected", clerrors.CodeAPIError, "hint", "https://:8080", nil, "missing Russian context"},
+		{"https-invalid-query-escape-hint-rejected", clerrors.CodeAPIError, "hint", "https://console.cloud.ru/?q=%ZZ", nil, "missing Russian context"},
+		{"https-invalid-path-escape-hint-rejected", clerrors.CodeAPIError, "hint", "https://console.cloud.ru/%ZZ", nil, "missing Russian context"},
+		{"https-invalid-fragment-escape-hint-rejected", clerrors.CodeAPIError, "hint", "https://console.cloud.ru/#%ZZ", nil, "missing Russian context"},
 		{"valid-https-url-hint-allowed", clerrors.CodeAPIError, "hint", "https://console.cloud.ru", nil, ""},
+		{"valid-https-url-escaped-query-hint-allowed", clerrors.CodeAPIError, "hint", "https://console.cloud.ru/?q=%20#sec%201", nil, ""},
 		{"ru-hint-with-invalid-bool-flag-command-rejected", clerrors.CodeNotFound, "hint", "Выполните evo --json=expired vm get web", nil, "evo --json=expired vm get web"},
 		{"ru-hint-with-root-local-version-flag-rejected", clerrors.CodeNotFound, "hint", "Выполните evo --version vm get web", nil, "evo --version vm get web"},
 		{"ru-hint-with-double-dash-h-rejected", clerrors.CodeNotFound, "hint", "Выполните evo --h vm get expired", nil, "evo --h vm get expired"},

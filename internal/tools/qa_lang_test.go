@@ -837,8 +837,26 @@ func isValidHTTPURL(s string) bool {
 		return false
 	}
 	u, err := url.Parse(s)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" || u.Host == "" {
 		return false
+	}
+	if _, err := url.QueryUnescape(u.RawQuery); err != nil {
+		return false
+	}
+	if u.RawPath != "" {
+		if _, err := url.PathUnescape(u.RawPath); err != nil {
+			return false
+		}
+	}
+	if u.RawFragment != "" {
+		if _, err := url.PathUnescape(u.RawFragment); err != nil {
+			return false
+		}
+	}
+	if idx := strings.IndexByte(s, '#'); idx >= 0 {
+		if _, err := url.PathUnescape(s[idx+1:]); err != nil {
+			return false
+		}
 	}
 	host := u.Hostname()
 	if host == "" {
@@ -958,7 +976,11 @@ func TestQA11_CloudSegment(t *testing.T) {
 		{"bare-https-scheme-hint-rejected", "https://", "missing Russian context"},
 		{"bare-http-scheme-hint-rejected", "http://", "missing Russian context"},
 		{"https-empty-host-port-hint-rejected", "https://:8080", "missing Russian context"},
+		{"https-invalid-query-escape-hint-rejected", "https://console.cloud.ru/?q=%ZZ", "missing Russian context"},
+		{"https-invalid-path-escape-hint-rejected", "https://console.cloud.ru/%ZZ", "missing Russian context"},
+		{"https-invalid-fragment-escape-hint-rejected", "https://console.cloud.ru/#%ZZ", "missing Russian context"},
 		{"valid-https-url-hint-allowed", "https://console.cloud.ru", ""},
+		{"valid-https-url-escaped-query-hint-allowed", "https://console.cloud.ru/?q=%20#sec%201", ""},
 		{"ru-hint-with-invalid-bool-flag-command-rejected", "Выполните evo --json=expired vm get web", "evo --json=expired vm get web"},
 		{"ru-hint-with-root-local-version-flag-rejected", "Выполните evo --version vm get web", "evo --version vm get web"},
 		{"ru-hint-with-double-dash-h-rejected", "Выполните evo --h vm get expired", "evo --h vm get expired"},
