@@ -151,7 +151,7 @@ func (s *Registry) handleVpcOperation(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return errResult(err), true
 	}
-	return s.operation(ctx, "vpc_operation", args, func(ctx context.Context) (any, error) { return cli.GetOperation(ctx, id) })
+	return s.networkOperation(ctx, "vpc_route_create", args, func(ctx context.Context) (any, error) { return cli.GetOperation(ctx, id) })
 }
 
 // --- Static routes ---
@@ -280,6 +280,23 @@ func (s *Registry) planVpcRouteCreate(ctx context.Context, args map[string]any) 
 	}}, nil
 }
 
+type routeDeleteView struct {
+	parent map[string]any
+	routes []map[string]any
+}
+
+// Scope and complete route list for both the preview and its receipt.
+func routeDeletionView(ctx context.Context, cli *vpc.Client, id string) (routeDeleteView, error) {
+	return onceACall(ctx, "route-delete\x00"+cli.ProjectID()+"\x00"+id, func() (routeDeleteView, error) {
+		parent, err := cli.GetVPC(ctx, id)
+		if err != nil {
+			return routeDeleteView{}, err
+		}
+		rows, err := cli.ListRoutes(ctx, id)
+		return routeDeleteView{parent, rows}, err
+	})
+}
+
 func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) (*Plan, error) {
 	vpcID := stringArg(args, "vpc_id")
 	routeID := stringArg(args, "route_id")
@@ -292,24 +309,28 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 	}
 	// The VPC first: one that is not there is the call's error (NOT_FOUND),
 	// not a repeat; a route that is not there is (D26).
-	if _, err := cli.GetVPC(ctx, vpcID); err != nil {
-		return nil, err
-	}
-	routes, err := cli.ListRoutes(ctx, vpcID)
+	view, err := routeDeletionView(ctx, cli, vpcID)
 	if err != nil {
 		return nil, err
 	}
-	if !slices.ContainsFunc(routes, func(m map[string]any) bool { return m["id"] == routeID }) {
+	if !slices.ContainsFunc(view.routes, func(m map[string]any) bool { return m["id"] == routeID }) {
 		return answered(s.deleteFailed("vpc_route_delete", routeID, clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("no route %s in VPC %s", "маршрута %s в VPC %s нет", routeID, vpcID), ""))), nil
 	}
 	preview := map[string]any{"message": i18n.Tf("vpc_route_delete removes static route %s from VPC %s (async).",
 		"vpc_route_delete удаляет статический маршрут %s из VPC %s (асинхронно).", routeID, vpcID)}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	p := &Plan{Preview: preview}
+	p.Execute = func(ctx context.Context) (string, bool) {
 		op, err := cli.DeleteRoute(ctx, vpcID, routeID)
 		if err != nil {
 			return s.deleteFailed("vpc_route_delete", routeID, fmt.Errorf(i18n.T("delete route: %w", "удаление маршрута: %w"), err))
 		}
+		if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
+			watch := deleteWatch{tool: "vpc_route_delete", ref: routeID, opID: op.ID}
+			return deleteOperationRefused(watch, msg, code)
+		}
+		p.deleteDone = op.ID != "" && op.Done && (op.ResourceID == "" || op.ResourceID == routeID)
 		return toJSON(map[string]any{"status": "deleting", "route_id": routeID, "operation_id": op.ID}), false
-	}}, nil
+	}
+	return p, nil
 }

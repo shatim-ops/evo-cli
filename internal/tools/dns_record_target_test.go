@@ -16,9 +16,31 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/stack"
 )
+
+func TestDNSRecordNameInNotices(t *testing.T) {
+	r := &Registry{}
+	in := intent.Intent{Tool: "dns_record_create", Name: "www\x00a"}
+	mine := []intent.Intent{in}
+	cut, _ := cutCallWarning(in.Tool, mine)
+	var going struct{ Message string }
+	if err := json.Unmarshal([]byte(goingOnAnswer(in.Tool, mine)), &going); err != nil {
+		t.Fatal(err)
+	}
+	for surface, text := range map[string]string{
+		"pending and doctor": r.pendingNote(in, nil),
+		"cut call":           cut,
+		"in flight":          going.Message,
+		"history":            r.historyLineOf(history.Line{Tool: in.Tool, Name: in.Name}).Name,
+	} {
+		if !strings.Contains(text, "www a") || strings.Contains(text, "\x00") || strings.Contains(text, `\x00`) {
+			t.Errorf("%s displayed the stored DNS key: %q", surface, text)
+		}
+	}
+}
 
 func TestDNSRecordCreateChecksTheWholeZoneAndCanonicalOwner(t *testing.T) {
 	for _, visibility := range []string{"public", "private"} {
@@ -266,7 +288,7 @@ func TestDNSRecordRetryAcrossProcesses(t *testing.T) {
 			}
 			unavailable := run(east, "WWW.EAST.EXAMPLE.", "A", 60, "unavailable")
 			cut, _ := unavailable["interrupted"].(map[string]any)
-			if unavailable["status"] != "confirmation_required" || unavailable["reason"] != "API_ERROR" || !strings.Contains(stringArg(unavailable, "message"), "may have been accepted") || cut == nil || stringArg(cut, "retry_confirmation") != "" {
+			if unavailable["status"] != "confirmation_required" || unavailable["reason"] != "CONFIRMATION_REQUIRED" || unavailable["cause_reason"] != "API_ERROR" || !strings.Contains(stringArg(unavailable, "message"), "may have been accepted") || cut == nil || stringArg(cut, "retry_confirmation") != "" {
 				t.Fatalf("unavailable zone catalogue: %v", unavailable)
 			}
 			if got := run(west, "www", "A", 300, "unavailable"); got["interrupted"] != nil || got["reason"] != "API_ERROR" {

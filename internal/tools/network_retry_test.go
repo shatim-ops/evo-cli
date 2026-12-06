@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/intent"
@@ -142,6 +143,68 @@ func TestGatewayRetryBoundToAllInterruptedSends(t *testing.T) {
 	ask(retry, 2)
 	if kept := intent.Pending(dir); len(kept) != 1 || kept[0].ID == pending[0].ID || !kept[0].Sent {
 		t.Fatalf("remaining records: %+v", kept)
+	}
+}
+
+func TestGatewayRetryIncludesBothOverlappingReceipts(t *testing.T) {
+	t.Setenv(config.EnvConfigDir, t.TempDir())
+	var posts atomic.Int32
+	server := gatewayServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"id":"00000000-0000-4000-8000-%012d","status":"CREATED"}`, posts.Add(1))
+	})
+	root, backup := t.TempDir(), t.TempDir()
+	reg := gatewayRegistry(root, server.URL)
+	create := func(r *Registry, name, zone, token string) map[string]any {
+		t.Helper()
+		args := map[string]any{"name": name, "availability_zone_id": zone, "confirmed": true}
+		if token != "" {
+			args["retry_confirmation"] = token
+		}
+		result, _, _ := callNamed(t, r, "snat_create", args)
+		return result
+	}
+	for _, start := range []struct {
+		reg        *Registry
+		name, zone string
+	}{{reg, "east", zoneAZ1}, {gatewayRegistry(backup, server.URL), "west", zoneAZ2}} {
+		if m := create(start.reg, start.name, start.zone, ""); m["status"] != "created" {
+			t.Fatalf("initial create: %v", m)
+		}
+	}
+	then := clock.Now().Add(48 * time.Hour)
+	now := clock.Now
+	clock.Now = func() time.Time { return then }
+	t.Cleanup(func() { clock.Now = now })
+	question := func(token string) string {
+		t.Helper()
+		m := create(reg, "east", zoneAZ2, token)
+		cut, _ := m["interrupted"].(map[string]any)
+		fresh := stringArg(cut, "retry_confirmation")
+		if m["status"] != "confirmation_required" || fresh == "" || posts.Load() != 2 {
+			t.Fatalf("expected a fresh decision before sending, posts=%d: %v", posts.Load(), m)
+		}
+		return fresh
+	}
+	original := question("")
+	// Restore another accepted create for the same zone under a different name.
+	// A decision issued before it appeared no longer covers the complete history.
+	files, err := filepath.Glob(filepath.Join(MadeDir(backup), "*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("backup receipt: %v, %v", files, err)
+	}
+	if err := os.Rename(files[0], filepath.Join(MadeDir(root), filepath.Base(files[0]))); err != nil {
+		t.Fatal(err)
+	}
+	fresh := question(original)
+	if original == fresh {
+		t.Fatal("the additional overlapping receipt did not invalidate the earlier decision")
+	}
+	if m := create(reg, "east", zoneAZ2, fresh); m["status"] != "created" || posts.Load() != 3 || madeFiles(t, reg) != 1 {
+		t.Fatalf("approved replacement, posts=%d, receipts=%d: %v", posts.Load(), madeFiles(t, reg), m)
+	}
+	create(reg, "east", zoneAZ2, fresh)
+	if posts.Load() != 3 {
+		t.Fatalf("replayed decision caused POST %d", posts.Load())
 	}
 }
 

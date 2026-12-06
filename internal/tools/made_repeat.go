@@ -35,18 +35,23 @@ import (
 // It is kept beside the intents, not as one: the record of the call closes
 // when the call answers, as every record does. One file per call (madeKey).
 type madeCall struct {
-	Tool           string         `json:"tool"`
-	Name           string         `json:"name,omitempty"`
-	Target         string         `json:"target,omitempty"`
-	ProjectID      string         `json:"project_id,omitempty"`
-	KeyFingerprint string         `json:"key_fingerprint,omitempty"`
-	Key            *state.Maker   `json:"key,omitempty"`
-	ID             string         `json:"id"`
-	OperationID    string         `json:"operation_id,omitempty"`
-	OperationMAC   []byte         `json:"operation_mac,omitempty"`
-	Next           string         `json:"next"`
-	NextArgs       map[string]any `json:"next_args,omitempty"`
-	StartedAt      time.Time      `json:"started_at"`
+	Tool            string         `json:"tool"`
+	Name            string         `json:"name,omitempty"`
+	Target          string         `json:"target,omitempty"`
+	ProjectID       string         `json:"project_id,omitempty"`
+	KeyFingerprint  string         `json:"key_fingerprint,omitempty"`
+	Key             *state.Maker   `json:"key,omitempty"`
+	ID              string         `json:"id"`
+	OperationID     string         `json:"operation_id,omitempty"`
+	OperationMAC    []byte         `json:"operation_mac,omitempty"`
+	DeleteOperation string         `json:"delete_operation,omitempty"`
+	DeleteStartedAt int64          `json:"delete_started_at,omitempty"`
+	DeleteMAC       []byte         `json:"delete_mac,omitempty"`
+	CreateDoneAt    int64          `json:"create_done_at,omitempty"`
+	CreateDoneMAC   []byte         `json:"create_done_mac,omitempty"`
+	Next            string         `json:"next"`
+	NextArgs        map[string]any `json:"next_args,omitempty"`
+	StartedAt       time.Time      `json:"started_at"`
 }
 
 // madeMaxAge bounds the life of a file of a create going on: older, it is
@@ -204,10 +209,14 @@ func (r *Registry) rememberMade(rec intent.Intent, answer string, eng *engine.En
 			r.ops.rememberOwner(groupOf(next), mc.OperationID, mc.operationOwner())
 		}
 	}
-	b, err := json.Marshal(mc)
 	dir := MadeDir(root)
-	if err != nil || os.MkdirAll(dir, 0o700) != nil {
-		return false
+	if rec.Tool == "snat_create" && answerStatus(answer) == "created" {
+		var result struct {
+			LastRead string `json:"last_read_at"`
+		}
+		if json.Unmarshal([]byte(answer), &result) == nil && result.LastRead != "" {
+			dir = readyGatewayDir(root)
+		}
 	}
 	key := madeKey(rec.Tool, rec.Canon, rec.Name, rec.Target)
 	if networkCreate(rec.Tool) {
@@ -215,18 +224,31 @@ func (r *Registry) rememberMade(rec intent.Intent, answer string, eng *engine.En
 	} else if r.projectBound {
 		key = projectMadeKey(key, rec.ProjectID)
 	}
-	if r.projectBound || networkCreate(rec.Tool) {
+	return r.saveMade(dir, key, mc, eng)
+}
+
+func (r *Registry) saveMade(dir, key string, mc madeCall, eng *engine.Engine) bool {
+	b, err := json.Marshal(mc)
+	if err != nil || os.MkdirAll(dir, 0o700) != nil {
+		return false
+	}
+	if networkCreate(mc.Tool) {
+		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+			return false
+		}
+	}
+	if r.projectBound || networkCreate(mc.Tool) {
 		previous, err := config.ReadFileNoFollow(filepath.Join(dir, key))
 		if !errors.Is(err, os.ErrNotExist) {
 			var prior madeCall
-			if err != nil || json.Unmarshal(previous, &prior) != nil || projectscope.Canonical(rec.ProjectID) != projectscope.Canonical(prior.ProjectID) {
+			if err != nil || json.Unmarshal(previous, &prior) != nil || projectscope.Canonical(mc.ProjectID) != projectscope.Canonical(prior.ProjectID) {
 				return false
 			}
-			if networkCreate(rec.Tool) {
-				if prior.Tool != rec.Tool || !prior.sameNetworkMaker(eng) {
+			if networkCreate(mc.Tool) {
+				if prior.Tool != mc.Tool || !prior.sameNetworkMaker(eng) {
 					return false
 				}
-			} else if !(intent.Intent{Key: prior.Key, KeyFingerprint: prior.KeyFingerprint}).SameMaker(rec.Key, rec.KeyFingerprint) {
+			} else if !(intent.Intent{Key: prior.Key, KeyFingerprint: prior.KeyFingerprint}).SameMaker(mc.Key, mc.KeyFingerprint) {
 				return false
 			}
 		}
@@ -264,7 +286,7 @@ func (mc madeCall) operationMAC(eng *engine.Engine) []byte {
 
 func networkReceipt(in intent.Intent) madeCall {
 	return madeCall{Tool: in.Tool, ProjectID: in.ProjectID, Key: in.Key, KeyFingerprint: in.KeyFingerprint,
-		Name: in.Name, Target: in.Target, ID: in.AcceptedID, OperationID: in.AcceptedOperation, OperationMAC: in.OperationMAC}
+		Name: in.Name, Target: in.Target, ID: in.AcceptedID, OperationID: in.AcceptedOperation, OperationMAC: in.OperationMAC, StartedAt: in.StartedAt}
 }
 
 func (mc madeCall) operationOwner() operationOwner {
@@ -280,14 +302,14 @@ func (r *Registry) savedNetworkOperation(ctx context.Context, group, id string) 
 	}
 	var owner operationOwner
 	verify := func(mc madeCall) {
-		if !networkCreate(mc.Tool) || receiptOperation(mc.Tool) != group+"_operation" || mc.OperationID != id ||
+		if !networkCreate(mc.Tool) || receiptOperation(mc.Tool) != group+"_operation" || (mc.OperationID != id && mc.DeleteOperation != id) ||
 			mc.ProjectID == "" || !r.admitRecordProject(mc.ProjectID) || len(mc.OperationMAC) == 0 {
 			return
 		}
 		candidate := mc.operationOwner()
 		eng, err := r.engineFor(withCallProject(ctx, candidate.project), nil)
 		if err != nil || eng == nil || projectscope.Canonical(eng.Config.ProjectID) != candidate.project ||
-			candidate.fingerprint == "" || !mc.sameNetworkMaker(eng) || !hmac.Equal(mc.OperationMAC, mc.operationMAC(eng)) {
+			candidate.fingerprint == "" || !mc.sameNetworkMaker(eng) || !hmac.Equal(mc.OperationMAC, mc.operationMAC(eng)) || (mc.OperationID != id && !mc.deleting(eng)) {
 			return
 		}
 		if owner.project != "" && owner != candidate {
@@ -318,41 +340,83 @@ func (r *Registry) savedNetworkOperation(ctx context.Context, group, id string) 
 	return owner, owner.project != ""
 }
 
-// Recover a read-only next step from an accepted create whose other
-// receipt could not be saved. Known acceptance never grants another send.
-func (r *Registry) acceptedNetworkStop(ctx context.Context, in intent.Intent, eng *engine.Engine) string {
-	if r.projectBound && (in.ProjectID == "" || callProject(ctx) != projectscope.Canonical(in.ProjectID)) {
-		return safeRetryStop(false)
+// The sent intent and the progress receipt both retain evidence of cloud
+// acceptance. A proven live resource settles either record. After a failed
+// operation or an expired wait, an empty answer asks the reservation to
+// include the evidence in a new one-use decision.
+func (r *Registry) acceptedNetworkStop(ctx context.Context, mc madeCall, eng *engine.Engine, ready bool) (answer string, listed map[string]any) {
+	if r.projectBound && (mc.ProjectID == "" || callProject(ctx) != projectscope.Canonical(mc.ProjectID)) {
+		return safeRetryStop(false), nil
 	}
-	mc := networkReceipt(in)
-	out := map[string]any{"status": "waiting", "message": i18n.T(
-		"The cloud accepted the earlier create. Read its progress before making any change.",
-		"Облако приняло предыдущий запрос создания. Прежде чем продолжить, проверьте его результат.")}
-	next := decls[in.Tool].Created.list
-	args := map[string]any{}
-	switch in.Tool {
+	if r.projectBound && mc.OperationID != "" && (len(mc.OperationMAC) == 0 || !hmac.Equal(mc.OperationMAC, mc.operationMAC(eng))) {
+		return safeRetryStop(false), nil
+	}
+	in := intent.Intent{Tool: mc.Tool, Name: mc.Name, Target: mc.Target, ProjectID: mc.ProjectID}
+	row, complete := everySendIsAChange[mc.Tool].observe(withCallProject(ctx, mc.ProjectID), r, in)
+	id := stringArg(row, "id")
+	if mc.DeleteOperation != "" || mc.DeleteStartedAt != 0 || len(mc.DeleteMAC) != 0 {
+		return r.pendingNetworkDelete(ctx, mc, eng, id, complete), nil
+	}
+	if id != "" && (mc.ID == "" || id == mc.ID) {
+		return "", row
+	}
+	age := clock.Since(mc.StartedAt)
+	opTool := receiptOperation(mc.Tool)
+	next, args := decls[mc.Tool].Created.list, map[string]any{}
+	switch mc.Tool {
 	case "dns_record_create":
-		args["zone_id"] = strings.TrimPrefix(in.Target, "zone_id=")
+		args["zone_id"] = strings.TrimPrefix(mc.Target, "zone_id=")
 	case "vpc_route_create":
-		args["vpc_id"] = strings.TrimPrefix(in.Target, "vpc_id=")
+		args["vpc_id"] = strings.TrimPrefix(mc.Target, "vpc_id=")
 	}
-	ref := map[string]any{"tool": in.Tool}
-	if in.AcceptedID != "" {
-		ref["id"] = in.AcceptedID
+	out := map[string]any{}
+	ref := map[string]any{"tool": mc.Tool, "started_at": mc.StartedAt.UTC().Format(time.RFC3339)}
+	if mc.ID != "" {
+		ref["id"] = mc.ID
 	}
-	if opTool := receiptOperation(in.Tool); opTool != "" && mc.OperationID != "" &&
-		(!r.projectBound || len(mc.OperationMAC) > 0 && hmac.Equal(mc.OperationMAC, mc.operationMAC(eng))) {
+	if opTool != "" && mc.OperationID != "" {
 		if r.projectBound {
-			op, _ := r.Lookup(opTool)
-			r.ops.rememberOwner(op.Group, mc.OperationID, mc.operationOwner())
+			r.ops.rememberOwner(groupOf(opTool), mc.OperationID, mc.operationOwner())
 		}
-		next = opTool
-		args = map[string]any{"operation_id": mc.OperationID, "wait_seconds": opWaitMaxSeconds}
 		ref["operation_id"] = mc.OperationID
+		next, args = opTool, map[string]any{"operation_id": mc.OperationID, "wait_seconds": opWaitMaxSeconds}
+		op, _ := r.Lookup(opTool)
+		// One GET under the interprocess reservation. Waiting for the
+		// operation remains a separate read step.
+		read, bad := op.Handler(context.WithValue(ctx, createReceiptRead{}, true), map[string]any{"operation_id": mc.OperationID})
+		var result map[string]any
+		_ = json.Unmarshal([]byte(read), &result)
+		switch {
+		case bad && madeNotFound(read):
+			if age > madeListGrace {
+				return "", nil
+			}
+		case bad && age <= madeMaxAge:
+			if result == nil {
+				return read, nil
+			}
+			result["repeat_of"] = ref
+			nextStep(result, next, args)
+			return toJSON(result), nil
+		case !bad && stringArg(result, "id") == mc.OperationID:
+			_, _, failed := opFailure(result["error"])
+			done, _ := result["done"].(bool)
+			if failed || done && complete && id == "" && age > madeListGrace {
+				return "", nil
+			}
+			out = result
+		}
 	}
+	if age > madeMaxAge || ready && complete && id == "" && age > madeListGrace {
+		return "", nil
+	}
+	out["status"] = "waiting"
+	out["message"] = i18n.Tf("The cloud accepted the earlier create with ID %s. Read its progress before making any change.",
+		"Облако приняло предыдущий запрос создания с ID %s. Прежде чем продолжить, проверьте его результат.",
+		quoteCloud(firstNonEmptyStr(mc.ID, mc.OperationID)))
 	out["repeat_of"] = ref
 	nextStep(out, next, args)
-	return toJSON(out)
+	return toJSON(out), nil
 }
 
 // A gateway occupies two independent slots. Use half of the 24 hex digits
@@ -473,11 +537,97 @@ func (r *Registry) findMade(dir, key, project string, eng *engine.Engine, entrie
 	return mc, file, uncertain
 }
 
+// A gateway confirmed ready by a full-key list read has completed its
+// operation. Keep the observation separately: an out-of-band deletion
+// must not turn a delayed, previously confirmed call into a new purchase.
+func readyGatewayDir(root string) string { return filepath.Join(intent.Dir(root), "observed") }
+
+func (r *Registry) recordGatewayReady(mc madeCall, row map[string]any, eng *engine.Engine) bool {
+	root, ok := r.stateDir()
+	if !ok || madeKind(madeState(row)) != stateMade {
+		return false
+	}
+	mc.Next = "snat_list"
+	mc.ID = stringArg(row, "id")
+	return r.saveMade(readyGatewayDir(root), networkMadeKey(mc), mc, eng)
+}
+
+func (g *networkReservation) reviewMade(ctx context.Context, r *Registry) (string, []string) {
+	root, _ := r.stateDir()
+	dirs := []string{MadeDir(root)}
+	if g.tool == "snat_create" {
+		dirs = append(dirs, readyGatewayDir(root))
+	}
+	var sources []string
+	proven, byID := targetOfCall(ctx, g.tool)
+	want := madeCall{Tool: g.tool, Name: g.name, Target: g.target, ProjectID: g.project}
+	for _, dir := range dirs {
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return safeRetryStop(false), nil
+		}
+		if !info.IsDir() {
+			// A regular file cannot hold receipts. An accepted sent intent
+			// supplies the durable evidence when its receipt write failed
+			// this way. An unreadable directory could contain other receipts.
+			if dir == MadeDir(root) && info.Mode().IsRegular() && slices.ContainsFunc(g.sources, func(in intent.Intent) bool {
+				return in.AcceptedID != "" || in.AcceptedOperation != ""
+			}) {
+				continue
+			}
+			return safeRetryStop(false), nil
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return safeRetryStop(false), nil
+		}
+		files, ok := findNetworkMade(dir, entries, want, g.engine, !r.projectBound || byID && proven.matches(g.target))
+		if !ok {
+			return safeRetryStop(false), nil
+		}
+		for _, file := range files {
+			mc := file.call
+			op := receiptOperation(mc.Tool)
+			if op != "" && (mc.Next != op || mc.OperationID == "" || mc.OperationID != stringArg(mc.NextArgs, "operation_id")) || op == "" && mc.Next != "snat_list" {
+				if r.projectBound {
+					return safeRetryStop(false), nil
+				}
+				// A planted step does not run; the caller can still see that an
+				// earlier call is guarded without following the untrusted file.
+				return toJSON(map[string]any{"status": "waiting", "repeat_of": map[string]any{"tool": g.tool},
+					"message": i18n.T("Check the original create before continuing.", "Проверьте исходное создание перед продолжением.")}), nil
+			}
+			ready := dir == readyGatewayDir(root)
+			answer, row := r.acceptedNetworkStop(ctx, mc, g.engine, ready)
+			if answer != "" {
+				return answer, nil
+			}
+			if id := stringArg(row, "id"); id != "" {
+				if !ready && (g.tool != "snat_create" || r.recordGatewayReady(mc, row, g.engine)) {
+					forgetMadeOf(g.dirs[0], file.path)
+				}
+				return g.observedAnswer(id, mc.Name == g.name && mc.Target == g.target), nil
+			}
+			g.receipts = append(g.receipts, file.path)
+			sources = append(sources, file.source)
+		}
+	}
+	return "", sources
+}
+
+type networkMadeFile struct {
+	call         madeCall
+	path, source string
+}
+
 // A change of TTL or next hop still addresses the original resource. A
 // gateway can also conflict by either its name or its availability zone.
-// Earlier receipts may lack a complete target or a verified project/key.
-// Keep such a receipt local without disclosing or following its next step.
-func findNetworkMade(dir string, entries []os.DirEntry, want madeCall, eng *engine.Engine, includeUnscoped bool) (mc madeCall, file string, uncertain bool) {
+// Receipts without a verified project and key cannot authorize another send.
+func findNetworkMade(dir string, entries []os.DirEntry, want madeCall, eng *engine.Engine, includeUnscoped bool) ([]networkMadeFile, bool) {
+	var files []networkMadeFile
 	key := networkMadeKey(want)
 	for _, entry := range entries {
 		if !madeName.MatchString(entry.Name()) {
@@ -493,7 +643,7 @@ func findNetworkMade(dir string, entries []os.DirEntry, want madeCall, eng *engi
 		var candidate madeCall
 		if err != nil || json.Unmarshal(b, &candidate) != nil {
 			if mayOverlap {
-				return madeCall{}, "", true
+				return nil, false
 			}
 			continue
 		}
@@ -501,16 +651,17 @@ func findNetworkMade(dir string, entries []os.DirEntry, want madeCall, eng *engi
 		if candidate.Tool != want.Tool || (p == "" && !includeUnscoped) || (p != "" && p != projectscope.Canonical(want.ProjectID)) ||
 			!networkTargetsOverlap(want.Tool, want.Name, want.Target, candidate.Name, candidate.Target) {
 			if mayOverlap {
-				return madeCall{}, "", true
+				return nil, false
 			}
 			continue
 		}
-		if p == "" || file != "" || entry.Name() != networkMadeKey(candidate) || !candidate.sameNetworkMaker(eng) {
-			return madeCall{}, "", true
+		if p == "" || entry.Name() != networkMadeKey(candidate) || !candidate.sameNetworkMaker(eng) {
+			return nil, false
 		}
-		mc, file = candidate, path
+		sum := sha256.Sum256(b)
+		files = append(files, networkMadeFile{candidate, path, path + "\x00" + hex.EncodeToString(sum[:])})
 	}
-	return mc, file, false
+	return files, true
 }
 
 // repeatOfMade answers a call of tool name whose same call before was
@@ -521,7 +672,7 @@ func findNetworkMade(dir string, entries []os.DirEntry, want madeCall, eng *engi
 // taken. A call by the same name with other arguments is another create,
 // the person's to make: another file. ok false when there is none.
 func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[string]any) (text string, isErr, ok bool) {
-	if _, isCreate := createdOf(name); !isCreate {
+	if _, isCreate := createdOf(name); !isCreate || networkCreate(name) {
 		return "", false, false
 	}
 	root, rooted := r.stateDir()
@@ -531,10 +682,7 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 	// No create goes on here: nothing is read and no engine is built — the
 	// call is planned as any other.
 	entries, err := os.ReadDir(MadeDir(root))
-	if err != nil && !errors.Is(err, os.ErrNotExist) && networkCreate(name) {
-		return safeRetryStop(false), true, true
-	}
-	if len(entries) == 0 {
+	if err != nil || len(entries) == 0 {
 		return "", false, false
 	}
 	resource, target, err := r.resourceOf(ctx, name, args)
@@ -552,53 +700,26 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 	if !r.admitRecordProject(project) {
 		return "", false, false
 	}
-	network := networkCreate(name)
-	var mc madeCall
-	var file string
-	var uncertain bool
-	if network {
-		want := madeCall{Tool: name, Name: resource, Target: target, ProjectID: project}
-		admitted, byID := targetOfCall(ctx, name)
-		mc, file, uncertain = findNetworkMade(MadeDir(root), entries, want, eng, !r.projectBound || byID && admitted.matches(target))
-	} else {
-		key := madeKey(name, r.canonArgs(name, args), resource, target)
-		mc, file, uncertain = r.findMade(MadeDir(root), key, project, eng, entries)
-	}
+	key := madeKey(name, r.canonArgs(name, args), resource, target)
+	mc, file, uncertain := r.findMade(MadeDir(root), key, project, eng, entries)
 	if file == "" {
 		if uncertain {
 			return safeRetryStop(false), true, true
 		}
 		return "", false, false
 	}
-	if network && r.projectBound && receiptOperation(name) != "" {
-		if mc.Next != receiptOperation(name) || mc.OperationID == "" || mc.OperationID != stringArg(mc.NextArgs, "operation_id") ||
-			len(mc.OperationMAC) == 0 || !hmac.Equal(mc.OperationMAC, mc.operationMAC(eng)) {
-			return safeRetryStop(false), true, true
-		}
-	}
 	// forget drops the file: nothing goes on, or nothing is known.
 	forget := func() { _ = os.Remove(file) }
-	if !network && clock.Since(mc.StartedAt) > madeMaxAge {
+	if clock.Since(mc.StartedAt) > madeMaxAge {
 		forget()
 		return "", false, false
 	}
-	in := intent.Intent{Tool: name, Name: mc.Name, Target: mc.Target, ProjectID: mc.ProjectID}
-	listSaid, listed, listedID := r.checkByList(ctx, in, mc.ProjectID)
-	if listed && (!network || listedID != "" && (mc.ID == "" || mc.ID == listedID)) {
+	listSaid, listed, _ := r.checkByList(ctx, intent.Intent{Tool: name, Name: mc.Name, Target: mc.Target, ProjectID: mc.ProjectID}, mc.ProjectID)
+	if listed {
 		forget()
-		if network {
-			fields := map[string]any{"existing_id": listedID}
-			if mc.Name == resource && mc.Target == target {
-				fields[decls[name].Created.lostField()] = listedID
-			}
-			return errAnswer(clierrors.New(clierrors.CodeUsage, i18n.T("The network resource already exists.", "Сетевой ресурс уже существует."), listSaid), fields), true, true
-		}
 		return "", false, false
 	}
 	ref, refField := mc.ID, "id"
-	if network && mc.ID == "" && mc.Next == receiptOperation(name) {
-		ref, refField = stringArg(mc.NextArgs, "operation_id"), "operation_id"
-	}
 	if name == "pg_backup_create" && mc.Next == "pg_operation" {
 		op := stringArg(mc.NextArgs, "operation_id")
 		// Older records may have saved the cluster ID as the backup ID.
@@ -606,25 +727,15 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 			ref, refField = op, "operation_id"
 		}
 	}
-	display := resource
-	if network {
-		display = mc.Name
-	}
-	if name == "dns_record_create" {
-		display = strings.ReplaceAll(display, "\x00", " ")
-	}
 	said := i18n.Tf("An earlier %s of %s was taken by the platform as %s and its outcome is not known yet: no second create was sent; this is its progress.",
 		"Предыдущий вызов %s для %s принят платформой как %s, его исход ещё неизвестен: второе создание не отправлено; ниже — его ход.",
-		name, quoteCloud(display), quoteCloud(ref))
+		name, quoteCloud(resource), quoteCloud(ref))
 	out := map[string]any{"message": said}
 	// The step runs only as a read: the call that repeats has not
 	// consented to anything, whatever the file holds. A step that changes
 	// the resource (disk_attach of disk_create with attach_to) is named,
 	// with no consent, for the caller to take (A19-1, #2418).
 	step := withoutConsent(mc.NextArgs)
-	if network && receiptOperation(name) != "" && mc.OperationID != "" && mc.Next == receiptOperation(name) {
-		step = map[string]any{"operation_id": mc.OperationID, "wait_seconds": opWaitMaxSeconds}
-	}
 	t, found := r.Lookup(mc.Next)
 	writes := found && (t.Mutating || NeedsConsent(t, step))
 	reads := found && t.Handler != nil && !writes && r.madeStepReads(name, t)
@@ -638,20 +749,14 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 		out["message"] = said + " " + i18n.Tf("Its next step, %s, does not read this resource: it was not run.",
 			"Его следующий шаг, %s, не читает этот ресурс: он не выполнен.", mc.Next)
 	}
-	// The full gateway list has already been checked against its name,
-	// zone and ID. A second read filtered by ID alone cannot establish
-	// more about the accepted gateway.
-	if reads && name != "snat_create" {
-		if network && r.projectBound && mc.Next == receiptOperation(name) {
-			r.ops.rememberOwner(t.Group, mc.OperationID, mc.operationOwner())
-		}
+	if reads {
 		read, readErr := t.Handler(ctx, maps.Clone(step))
 		// The read says the resource is not there, or its operation
 		// failed: nothing goes on, the file goes, and the call is planned
 		// as any other — a new create («Риск», conclusion 268, 1).
 		// listSaid: the list answered (checkByList says "" of a list not
 		// read).
-		if !network && madeEnded(read, readErr, clock.Since(mc.StartedAt), strings.HasSuffix(mc.Next, "_operation"), listSaid != "") {
+		if madeEnded(read, readErr, clock.Since(mc.StartedAt), strings.HasSuffix(mc.Next, "_operation"), listSaid != "") {
 			forget()
 			return "", false, false
 		}
@@ -666,19 +771,11 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 		case json.Unmarshal([]byte(read), &m) == nil:
 			out = m
 			if done, _ := m["done"].(bool); done {
-				switch {
-				case !network:
-					said = i18n.Tf("An earlier %s of %s was taken by the platform as %s, and its operation is done; the list does not show it yet: no second create was sent. The list may lag for up to %d minutes: read it again; if it is still not there after that, it may have been deleted — whether to create it anew is the person's decision.",
-						"Предыдущий вызов %s для %s принят платформой как %s, и его операция завершена; список его пока не показывает: второе создание не отправлено. Список может отставать до %d минут: прочитайте его снова; если его там и после этого нет, он, возможно, удалён — создавать ли заново, решает человек.",
-						name, quoteCloud(display), quoteCloud(ref), int(madeListGrace/time.Minute))
-				case !readErr && mc.OperationID == stringArg(m, "id"):
-					said = i18n.Tf("Operation %s has finished. The list has not confirmed the network resource yet. No second create was sent.",
-						"Операция %s завершена. Список ещё не подтвердил сетевой ресурс. Второй запрос создания не отправлен.", quoteCloud(mc.OperationID))
-					if _, _, failed := opFailure(m["error"]); failed {
-						forget()
-						out["status"] = "failed"
-					}
-				}
+				// Done with no error (madeEnded): the outcome is known,
+				// the list does not show it yet — or it is gone.
+				said = i18n.Tf("An earlier %s of %s was taken by the platform as %s, and its operation is done; the list does not show it yet: no second create was sent. The list may lag for up to %d minutes: read it again; if it is still not there after that, it may have been deleted — whether to create it anew is the person's decision.",
+					"Предыдущий вызов %s для %s принят платформой как %s, и его операция завершена; список его пока не показывает: второе создание не отправлено. Список может отставать до %d минут: прочитайте его снова; если его там и после этого нет, он, возможно, удалён — создавать ли заново, решает человек.",
+					name, quoteCloud(resource), quoteCloud(ref), int(madeListGrace/time.Minute))
 			}
 			if was, _ := m["message"].(string); was != "" {
 				said += " " + was
@@ -697,25 +794,7 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 	return toJSON(out), isErr, true
 }
 
-// A delete may clear only a network receipt whose project and maker are
-// established by this call. A gateway delete includes the engine project
-// in the request, even without a project-bound server.
-func (r *Registry) madeDeleteOwner(in intent.Intent, eng *engine.Engine) func(madeCall) bool {
-	same := r.sameRecordProject(in.ProjectID)
-	return func(mc madeCall) bool {
-		if !networkCreate(mc.Tool) {
-			return same == nil || same(mc.ProjectID)
-		}
-		project := in.ProjectID
-		if project == "" && in.Tool == "snat_delete" && eng != nil {
-			project = eng.Config.ProjectID
-		}
-		return project != "" && projectscope.Canonical(project) == projectscope.Canonical(mc.ProjectID) &&
-			r.admitRecordProject(project) && mc.sameNetworkMaker(eng)
-	}
-}
-
-// forgetMadeOf takes away the files of creates going on whose resource the
+// forgetDeletedMade takes away the files of creates going on whose resource the
 // delete tool name, called with args, answered gone: the repeat of such a
 // create would wait on what is no more (A19-8, #2428). A file names its
 // resource by the id the platform gave (madeCall.ID). «deleted» is the
@@ -724,7 +803,7 @@ func (r *Registry) madeDeleteOwner(in intent.Intent, eng *engine.Engine) func(ma
 // of the create that is the list's lag as much as a resource gone — the
 // file stays, or the repeat of the create would send a second, paid one
 // (A19-47; madeGone keeps the same bound for the repeat's own read).
-func forgetMadeOf(root, name string, args map[string]any, answer string, owned func(madeCall) bool) {
+func forgetDeletedMade(root, name string, args map[string]any, answer string, owned func(string) bool) {
 	d := decls[name].Delete
 	id := stringArg(args, d.arg)
 	st := answerStatus(answer)
@@ -745,23 +824,33 @@ func forgetMadeOf(root, name string, args map[string]any, answer string, owned f
 		file := filepath.Join(dir, e.Name())
 		b, err := config.ReadFileNoFollow(file)
 		var mc madeCall
-		if err != nil || json.Unmarshal(b, &mc) != nil || mc.ID != id || (owned != nil && !owned(mc)) {
+		if err != nil || json.Unmarshal(b, &mc) != nil || mc.ID != id || networkCreate(mc.Tool) || (owned != nil && !owned(mc.ProjectID)) {
 			continue
 		}
 		if decls[mc.Tool].Created.delete != name {
 			continue
 		}
-		if networkCreate(mc.Tool) {
-			if owned == nil || st == "already_deleted" {
-				continue
-			}
-			if name == "vpc_route_delete" && mc.Target != "vpc_id="+stringArg(args, "vpc_id") {
-				continue
-			}
-		}
 		if st == "already_deleted" && clock.Now().Sub(mc.StartedAt) <= madeListGrace {
 			continue
 		}
+		forgetMadeOf(intent.Dir(root), file)
+	}
+}
+
+// Remove only a regular receipt in one of this journal's receipt directories.
+// The file name comes from a directory entry or a key generated by evo.
+func forgetMadeOf(journal, file string) {
+	dir := filepath.Dir(file)
+	name := filepath.Base(file)
+	if (dir != filepath.Join(journal, "made") && dir != filepath.Join(journal, "observed")) || !madeName.MatchString(name) {
+		return
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() {
+		return
+	}
+	file = filepath.Join(dir, name)
+	if info, err := os.Lstat(file); err == nil && info.Mode().IsRegular() {
 		_ = os.Remove(file)
 	}
 }

@@ -184,7 +184,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			intent.End(rec, out)
 			return
 		}
-		forgetMadeOf(root, name, args, answer, r.madeDeleteOwner(rec, eng))
+		forgetDeletedMade(root, name, args, answer, r.sameRecordProject(rec.ProjectID))
 		intent.Close(rec, out)
 		if networkCreate(name) {
 			return // Earlier sends are closed only by observed evidence or a redeemed decision.
@@ -359,14 +359,18 @@ type changeRule struct {
 	// (intentResource). It reads the cloud as the plan of the tool does,
 	// through the same resolver, so the call reads once.
 	target func(ctx context.Context, r *Registry, args map[string]any) (name, target string, err error)
+	// nameSeparator divides the parts of a compound journal name. Notices
+	// display a space between those parts.
+	nameSeparator string
 	// made: the tool makes a resource its list shows by name (Decl.Created).
 	// A cut call whose resource is listed has an outcome that can be read:
 	// its record closes and the repeat is answered as any call on a name
 	// that is taken — the question is asked only while the list does not
 	// show it («Риск», conclusion 179, У1).
 	made bool
-	// observe returns the ID of one live network resource matching the full stored key.
-	observe func(context.Context, *Registry, intent.Intent) string
+	// observe reports the live ID for the full key and whether the list
+	// was complete enough to establish presence or absence.
+	observe func(context.Context, *Registry, intent.Intent) (map[string]any, bool)
 	// notBilled: what the tool makes has no price of its own — a database
 	// or a user of a cluster, which is billed. The question after a cut
 	// call names a second billed resource only of a billed one: a price
@@ -434,7 +438,7 @@ func nameArg(args map[string]any) string { return stringArg(args, "name") }
 // tools: a shipped tool does not join it without a decision — its
 // consented call would start to answer a question.
 var everySendIsAChange = map[string]changeRule{
-	"dns_record_create": {read: "dns_records", made: true, notBilled: true, target: dnsRecordTarget, observe: observedDNSRecord},
+	"dns_record_create": {read: "dns_records", made: true, notBilled: true, target: dnsRecordTarget, nameSeparator: "\x00", observe: observedDNSRecord},
 	"vpc_route_create":  {read: "vpc_routes", made: true, target: vpcRouteTarget, observe: observedVPCRoute},
 	"snat_create":       {read: "snat_list", made: true, target: snatTarget, observe: observedGateway},
 	// A reboot has no «already»: the VM runs before it and after it
@@ -672,6 +676,13 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 	return mine
 }
 
+func displayIntentName(tool, name string) string {
+	if separator := everySendIsAChange[tool].nameSeparator; separator != "" {
+		return strings.ReplaceAll(name, separator, " ")
+	}
+	return name
+}
+
 // cutCallWarning is what the question says of the cut calls mine of tool
 // name, and the field that names them: the last one, how many there were —
 // cut, or answered with no word of what was done (a 2xx with no receipt,
@@ -683,7 +694,7 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 // conclusion 145, У1).
 func cutCallWarning(name string, mine []intent.Intent) (message string, interrupted map[string]any) {
 	last := mine[len(mine)-1]
-	what := firstNonEmptyStr(last.Name, last.Target)
+	what := firstNonEmptyStr(displayIntentName(name, last.Name), last.Target)
 	rule := everySendIsAChange[name]
 	interrupted = map[string]any{"tool": name, "read_tool": rule.read, "started_at": last.StartedAt.UTC().Format(time.RFC3339), "calls": len(mine)}
 	if rule.made {
@@ -754,7 +765,7 @@ func (r *Registry) askAgainAfterACut(ctx context.Context, name string, args map[
 // call's: once it returns, its outcome is its own (A19-9, #2429).
 func goingOnAnswer(name string, going []intent.Intent) string {
 	last := going[len(going)-1]
-	what := firstNonEmptyStr(last.Name, last.Target)
+	what := firstNonEmptyStr(displayIntentName(name, last.Name), last.Target)
 	rule := everySendIsAChange[name]
 	// The reason is that of every question (the CLI exits 3 on it): the
 	// cloud was not called («Риск», conclusion 401, У3).
@@ -1121,7 +1132,7 @@ func answerHTTPStatus(answer string) int {
 // record's, not the caller's — the answer stays the same whichever 4xx
 // the platform gave (CMP-7).
 func withoutAPIStatus(answer string) string {
-	if !strings.Contains(answer, `"`+apiStatusField+`"`) {
+	if !strings.Contains(answer, `"`+apiStatusField+`"`) && !strings.Contains(answer, `"`+apiRefusedField+`"`) {
 		return answer
 	}
 	var m map[string]any
@@ -1292,10 +1303,7 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note strin
 		where += i18n.Tf(", zone %s", ", зона %s", quoteCloud(in.Zone))
 	}
 	// A call on an existing resource is named by its id (Target).
-	name := in.Name
-	if name == "" {
-		name = in.Target
-	}
+	name := firstNonEmptyStr(displayIntentName(in.Tool, in.Name), in.Target)
 	if name == "" {
 		name = i18n.T("(no name)", "(без имени)")
 	} else {
@@ -1505,7 +1513,8 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 		if active != "" {
 			ctx = withCallProject(ctx, active)
 		}
-		id := observe(ctx, r, in)
+		row, _ := observe(ctx, r, in)
+		id := stringArg(row, "id")
 		if id == "" || in.AcceptedID != "" && id != in.AcceptedID || recordedVMID != "" && id != recordedVMID {
 			return "", false, ""
 		}

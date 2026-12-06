@@ -49,8 +49,9 @@ func (r *Registry) networkPreflightError(ctx context.Context, tool string, args 
 				continue
 			}
 			read := everySendIsAChange[tool].read
-			return errAnswer(cause, map[string]any{
-				"status": "confirmation_required", "interrupted": map[string]any{"read_tool": read},
+			return toJSON(map[string]any{
+				"status": "confirmation_required", "reason": clierrors.CodeConfirmationRequired, "cause_reason": reason,
+				"interrupted": map[string]any{"read_tool": read},
 				"message": i18n.Tf("An earlier create may have been accepted. The target could not be verified and nothing was sent. An empty list immediately after an interruption does not prove that the resource is absent. Check %s when it is available before asking the person about another send.",
 					"Предыдущий запрос на создание мог быть принят. Не удалось проверить цель, запрос не отправлен. Пустой список сразу после обрыва не доказывает отсутствия ресурса. Дождитесь доступности %s и проверьте результат перед тем, как спрашивать человека о повторной отправке.", read),
 			})

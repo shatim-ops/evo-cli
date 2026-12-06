@@ -611,6 +611,9 @@ var (
 	// The refusal names the record, not the zone of another project.
 	kindDNSRecord = &ownerKind{what: "DNS record", listTool: "dns_records",
 		check: func(ctx context.Context, c *ownerCall, k *ownerKind, id string) error {
+			// Visibility and parent discovery can share their GET here.
+			// The admitted get or delete must then read the current record.
+			ctx = context.WithValue(ctx, callRecordsKey{}, &callRecords{})
 			zone, setup, err := dnsRecordZone(ctx, c, id)
 			if err != nil {
 				if setup {

@@ -101,11 +101,15 @@ func dnsRecordNotFound(vis, recordID string) error {
 		i18n.T("See dns_records (zone_id) for the record ids.", "ID записей — в выводе dns_records (zone_id)."))
 }
 
+func readDNSRecord(ctx context.Context, cli *dns.Client, vis, id string) (map[string]any, error) {
+	return onceACall(ctx, "dns-record\x00"+cli.ProjectID()+"\x00"+vis+"\x00"+id, func() (map[string]any, error) { return cli.GetRecord(ctx, vis, id) })
+}
+
 // dnsGetRecord reads record recordID in the API of vis; an answer that the
 // API has no such record is NOT_FOUND (dnsRecordNotFound), any other error
 // is as it is.
 func dnsGetRecord(ctx context.Context, cli *dns.Client, vis, recordID string) (map[string]any, error) {
-	m, err := cli.GetRecord(ctx, vis, recordID)
+	m, err := readDNSRecord(ctx, cli, vis, recordID)
 	if dnsRecordGone(err) {
 		return nil, dnsRecordNotFound(vis, recordID)
 	}
@@ -139,7 +143,7 @@ func dnsRecordVisibility(ctx context.Context, cli *dns.Client, args map[string]a
 		return dnsVisibility(args), nil
 	}
 	for _, vis := range []string{"public", "private"} {
-		_, err := cli.GetRecord(ctx, vis, recordID)
+		_, err := readDNSRecord(ctx, cli, vis, recordID)
 		if err == nil {
 			return vis, nil
 		}
@@ -527,7 +531,7 @@ func (s *Registry) handleDnsOperation(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return errResult(err), true
 	}
-	return s.operation(ctx, "dns_operation", args, func(ctx context.Context) (any, error) { return cli.GetOperation(ctx, id) })
+	return s.networkOperation(ctx, "dns_record_create", args, func(ctx context.Context) (any, error) { return cli.GetOperation(ctx, id) })
 }
 
 // --- Records ---
@@ -662,7 +666,7 @@ func (r *Registry) dnsRecordZone(ctx context.Context, zoneID, visibility string)
 			visibilities = []string{visibility}
 		}
 		for _, vis := range visibilities {
-			zones, err := cli.ListZones(ctx, vis)
+			zones, err := onceACall(ctx, "dns-zone-catalogue\x00"+cli.ProjectID()+"\x00"+vis, func() ([]map[string]any, error) { return cli.ListZones(ctx, vis) })
 			if err != nil {
 				return recordZone{}, err
 			}
@@ -902,6 +906,17 @@ func (s *Registry) planDnsRecordDelete(ctx context.Context, args map[string]any)
 		if err != nil {
 			return s.deleteFailed("dns_record_delete", id, fmt.Errorf(i18n.T("delete record: %w", "удаление записи: %w"), err))
 		}
-		return deleteOutcome(ctx, args, opWatch("dns_record_delete", id, map[string]any{"id": id}, op.ID, "dns_operation", cli.GetOperation))
+		read := func(ctx context.Context, operation string) (*dns.Operation, error) {
+			result, err := cli.GetOperation(ctx, operation)
+			if err == nil && (operation == "" || result.ID != operation || result.ResourceID != "" && result.ResourceID != id) {
+				return nil, pager.Incomplete(i18n.T("the operation does not identify this DNS record deletion", "операция не подтверждает удаление этой DNS-записи"))
+			}
+			return result, err
+		}
+		watch := opWatch("dns_record_delete", id, map[string]any{"id": id}, op.ID, "dns_operation", read)
+		if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
+			return deleteOperationRefused(watch, msg, code)
+		}
+		return deleteOutcome(ctx, args, watch)
 	}}, nil
 }

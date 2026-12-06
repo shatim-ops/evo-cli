@@ -43,6 +43,9 @@ type Plan struct {
 	PreviewOf func(ctx context.Context) (map[string]any, error)
 	// Execute makes the call; the gate runs it only with consent.
 	Execute func(ctx context.Context) (string, bool)
+	// deleteDone records a successful terminal operation returned by DELETE.
+	// An asynchronous command can still return its usual operation handle.
+	deleteDone bool
 	// answer is the whole answer of a call with nothing to consent to.
 	answer    string
 	answerErr bool
@@ -197,8 +200,10 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		}
 		// The same create before was taken and goes on: its progress is
 		// read, with or without consent, and no second create is sent.
-		if text, isErr, ok := r.repeatOfMade(ctx, t.Name, args); ok {
-			return text, isErr
+		if reservation == nil {
+			if text, isErr, ok := r.repeatOfMade(ctx, t.Name, args); ok {
+				return text, isErr
+			}
 		}
 		if !confirmed || !NeedsConsent(t, args) {
 			text, isErr := next(ctx, args)
@@ -250,7 +255,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 				return errResult(err), true
 			}
 		}
-		if reservation != nil && len(reservation.sources) == 0 {
+		if reservation != nil && len(reservation.sources) == 0 && len(reservation.receipts) == 0 {
 			// The durable in-flight record now guards the send.
 			reservation.release()
 		}

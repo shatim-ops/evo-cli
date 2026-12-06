@@ -5,7 +5,6 @@
 package cli
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"io/fs"
 	"os"
@@ -173,28 +172,6 @@ func breakingDecisions(table string) map[string]bool {
 	return out
 }
 
-// A permalink identifies an immutable revision and a line in that revision.
-// Pin the row's content so a subsequent insertion in the decision table
-// cannot turn a reference into a reference to a different decision.
-// Shallow release checkouts can check the same evidence without a fetch.
-var pinnedDecisionRows = map[string]string{
-	"https://github.com/shatim-ops/evo-cli/blob/42aef9829ad6260ef56e3e15f9c9c033e7da869a/docs/internal/standalone/DECISIONS.md#L133": "605b1d10c1e10a85a2f6b6d7720ed8da0e813b7d3e9b09150cfef59e9aa8de9d",
-}
-
-func linksBreakingDecision(item string, rows []string) bool {
-	for link, digest := range pinnedDecisionRows {
-		if !strings.Contains(item, "]("+link+")") {
-			continue
-		}
-		for _, row := range rows {
-			if fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimSuffix(row, "\r")))) == digest {
-				return len(breakingDecisions(row)) != 0
-			}
-		}
-	}
-	return false
-}
-
 // migrationItems are the items of the «Миграция» sections of text, each
 // with its title (the first bold run, or its start).
 func migrationItems(text string) map[string]string {
@@ -256,11 +233,10 @@ func TestDocs_MigrationCitesABreakingDecision(t *testing.T) {
 		}
 		sources["changelog.d/"+filepath.Base(f)] = string(b)
 	}
-	rows := strings.Split(string(table), "\n")
 	found := map[string]bool{}
 	for src, text := range sources {
 		for title, item := range migrationItems(text) {
-			ok := linksBreakingDecision(item, rows)
+			ok := false
 			for _, m := range decisionRef.FindAllStringSubmatch(item, -1) {
 				ok = ok || breaking[m[1]]
 			}
@@ -290,25 +266,6 @@ func TestDocs_MigrationCitesABreakingDecision(t *testing.T) {
 	} {
 		if got := breakingDecisions(c.table)[decisionRowAny.FindStringSubmatch(c.table)[1]]; got != c.want {
 			t.Errorf("%s: breaking %v, want %v", c.name, got, c.want)
-		}
-	}
-}
-
-func TestMigrationDecisionLinkChecksTheCitedRow(t *testing.T) {
-	table, err := os.ReadFile(filepath.Join(repoRoot, "docs", "internal", "standalone", "DECISIONS.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	rows := strings.Split(string(table), "\n")
-	for link := range pinnedDecisionRows {
-		label := "[Решение](" + link + ")"
-		if !linksBreakingDecision(label, append([]string{"New heading"}, rows...)) {
-			t.Error("moving an unchanged decision row invalidated its permalink")
-		}
-		if linksBreakingDecision(strings.Replace(label, "/blob/", "/blob/invalid-", 1), rows) ||
-			linksBreakingDecision(label, []string{"| decision | ломающее |"}) ||
-			linksBreakingDecision(strings.Replace(label, "#L", "#L0", 1), rows) {
-			t.Error("accepted a different revision, decision row or line")
 		}
 	}
 }

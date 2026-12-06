@@ -189,6 +189,10 @@ func snatMadeNotes() made {
 		unknownRU: "Сделан ли шлюз SNAT, evo не знает: его показывает 'evo snat list'. Шлюз платный; удалять ли его и когда ('evo snat delete') — спросите человека."}
 }
 
+func gatewaysForDelete(ctx context.Context, eng *engine.Engine) ([]map[string]any, error) {
+	return onceACall(ctx, "snat-delete\x00"+eng.Config.ProjectID, func() ([]map[string]any, error) { return eng.Cloud.ListNATGateways(ctx, eng.Config.ProjectID) })
+}
+
 // planSnatDelete plans the delete of a SNAT gateway by id (gate.go).
 func (s *Registry) planSnatDelete(ctx context.Context, args map[string]any) (*Plan, error) {
 	id := stringArg(args, "id")
@@ -202,7 +206,7 @@ func (s *Registry) planSnatDelete(ctx context.Context, args map[string]any) (*Pl
 	return s.deletePlan("snat_delete", "snat_delete removes SNAT gateway %s — nodes in that zone lose outbound internet.",
 		"snat_delete удаляет шлюз SNAT %s — узлы в этой зоне потеряют исходящий доступ в интернет.",
 		id, func() (map[string]any, error) {
-			gws, err := eng.Cloud.ListNATGateways(ctx, eng.Config.ProjectID)
+			gws, err := gatewaysForDelete(ctx, eng)
 			if err != nil {
 				return nil, err
 			}

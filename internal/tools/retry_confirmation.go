@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
@@ -61,10 +62,10 @@ func (d *retryDecisions) decide(binding [32]byte, token string) (string, bool) {
 
 func safeRetryStop(going bool) string {
 	if going {
-		return toJSON(map[string]any{"status": "confirmation_required", "going_on": true,
+		return toJSON(map[string]any{"status": "confirmation_required", "reason": clierrors.CodeConfirmationRequired, "going_on": true,
 			"message": i18n.T("An earlier operation may still be running. Check the admitted resource before requesting another change.", "Предыдущая операция ещё может выполняться. Проверьте ресурс перед новым изменением.")})
 	}
-	return toJSON(map[string]any{"status": "confirmation_required", "interrupted": true,
+	return toJSON(map[string]any{"status": "confirmation_required", "reason": clierrors.CodeConfirmationRequired, "interrupted": true,
 		"message": i18n.T("The previous operation cannot be attributed to this key. Ask the server operator to check its outcome before requesting another change.", "Не удалось связать предыдущую операцию с этим ключом. Попросите оператора проверить её исход перед новым изменением.")})
 }
 

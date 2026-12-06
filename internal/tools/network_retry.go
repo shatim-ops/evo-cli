@@ -23,16 +23,13 @@ func networkCreate(tool string) bool {
 	return tool == "dns_record_create" || tool == "vpc_route_create" || tool == "snat_create"
 }
 
-func observedDNSRecord(ctx context.Context, r *Registry, in intent.Intent) string {
+func observedDNSRecord(ctx context.Context, r *Registry, in intent.Intent) (map[string]any, bool) {
 	id, ok := strings.CutPrefix(in.Target, "zone_id=")
 	if !ok || id == "" || !strings.Contains(in.Name, "\x00") {
-		return ""
+		return nil, false
 	}
 	row, err := r.listedDNSRecord(ctx, id, in.Name)
-	if err != nil {
-		return ""
-	}
-	return stringArg(row, "id")
+	return row, err == nil && (row == nil || stringArg(row, "id") != "")
 }
 
 func networkListRows(ctx context.Context, r *Registry, tool string, args map[string]any) []map[string]any {
@@ -47,37 +44,40 @@ func networkListRows(ctx context.Context, r *Registry, tool string, args map[str
 	return rows
 }
 
-func observedVPCRoute(ctx context.Context, r *Registry, in intent.Intent) string {
+func observedVPCRoute(ctx context.Context, r *Registry, in intent.Intent) (map[string]any, bool) {
 	parent, ok := strings.CutPrefix(in.Target, "vpc_id=")
 	if !ok || parent == "" || in.Name == "" {
-		return ""
+		return nil, false
 	}
 	rows := networkListRows(ctx, r, in.Tool, map[string]any{"vpc_id": parent})
-	var match string
+	var match map[string]any
 	for _, row := range rows {
 		if stringArg(row, "subnet") != in.Name || statusGone(madeState(row)) {
 			continue
 		}
 		id := stringArg(row, "id")
-		if id == "" || match != "" {
-			return ""
+		if id == "" || match != nil {
+			return nil, false
 		}
-		match = id
+		match = row
 	}
-	return match
+	return match, rows != nil
 }
 
-func observedGateway(ctx context.Context, r *Registry, in intent.Intent) string {
+func observedGateway(ctx context.Context, r *Registry, in intent.Intent) (map[string]any, bool) {
 	zone, ok := strings.CutPrefix(in.Target, "availability_zone_id=")
 	if !ok || zone == "" || in.Name == "" {
-		return ""
+		return nil, false
 	}
 	rows := networkListRows(ctx, r, in.Tool, nil)
 	matches, err := matchingSNAT(rows, in.Name, zone)
-	if err != nil || len(matches) != 1 {
-		return ""
+	if err != nil || len(matches) > 1 || rows == nil {
+		return nil, false
 	}
-	return stringArg(matches[0], "id")
+	if len(matches) == 0 {
+		return nil, true
+	}
+	return matches[0], true
 }
 
 // Older records can omit the DNS record type, route destination or gateway
@@ -112,6 +112,7 @@ type networkReservation struct {
 	project, tool, name, target string
 	engine                      *engine.Engine
 	sources                     []intent.Intent
+	receipts                    []string
 }
 
 func (r *Registry) reserveNetwork(ctx context.Context, tool string, args map[string]any) (*networkReservation, error) {
@@ -133,11 +134,7 @@ func (r *Registry) reserveNetwork(ctx context.Context, tool string, args map[str
 	project := projectscope.Canonical(eng.Config.ProjectID)
 	// A gateway occupies both a name and a zone. All reservations in that
 	// project share the short check-and-open section, including renamed retries.
-	scope := tool + "\x00" + project
-	if tool != "snat_create" {
-		scope += "\x00" + target
-	}
-	lock, err := intent.LockCreate(ctx, intent.Dir(root), scope)
+	lock, err := intent.LockCreate(ctx, intent.Dir(root), networkLockScope(tool, project, target))
 	if err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeConfigInvalid,
 			i18n.T("Could not lock the state directory for this creation.", "Не удалось заблокировать каталог состояния для создания ресурса."),
@@ -145,6 +142,14 @@ func (r *Registry) reserveNetwork(ctx context.Context, tool string, args map[str
 	}
 	forgetPending(ctx)
 	return &networkReservation{lock: lock, dirs: intent.Dirs(root), project: project, tool: tool, name: name, target: target, engine: eng}, nil
+}
+
+func networkLockScope(tool, project, target string) string {
+	scope := tool + "\x00" + project
+	if tool != "snat_create" {
+		scope += "\x00" + target
+	}
+	return scope
 }
 
 func (g *networkReservation) release() {
@@ -161,6 +166,10 @@ func (g *networkReservation) sent() {
 		intent.Close(in, history.Outcome{Result: history.Unknown})
 	}
 	g.sources = nil
+	for _, file := range g.receipts {
+		forgetMadeOf(g.dirs[0], file)
+	}
+	g.receipts = nil
 	g.release()
 }
 
@@ -215,7 +224,21 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 			if !full {
 				in.Name, in.Target = g.name, g.target
 			}
-			if _, settled, id := r.checkByList(ctx, in, g.project); settled {
+			var id string
+			if in.AcceptedID != "" || in.AcceptedOperation != "" {
+				mc := networkReceipt(in)
+				progress, row := r.acceptedNetworkStop(ctx, mc, g.engine, false)
+				if progress != "" {
+					return progress
+				}
+				id = stringArg(row, "id")
+				if id != "" && in.Tool == "snat_create" && !r.recordGatewayReady(mc, row, g.engine) {
+					return g.observedAnswer(id, in.Name == g.name && in.Target == g.target)
+				}
+			} else {
+				_, _, id = r.checkByList(ctx, in, g.project)
+			}
+			if id != "" {
 				intent.Close(in, settledOutcome(in, id))
 				forgetPending(ctx)
 				observed = id
@@ -224,23 +247,17 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 				}
 				continue
 			}
-			if in.AcceptedID != "" || in.AcceptedOperation != "" {
-				return r.acceptedNetworkStop(ctx, in, g.engine)
-			}
 			g.sources = append(g.sources, in)
 		}
 	}
 	if observed != "" {
-		fields := map[string]any{"existing_id": observed}
-		if exactID != "" {
-			fields["existing_id"] = exactID
-			fields[decls[g.tool].Created.lostField()] = exactID
-		}
-		return errAnswer(clierrors.New(clierrors.CodeUsage,
-			i18n.T("The network resource already exists.", "Сетевой ресурс уже существует."),
-			i18n.T("Check the existing resource before making another change.", "Проверьте существующий ресурс перед новым изменением.")),
-			fields)
+		return g.observedAnswer(firstNonEmptyStr(exactID, observed), exactID != "")
 	}
+	answer, receipts := g.reviewMade(ctx, r)
+	if answer != "" {
+		return answer
+	}
+	ids = append(ids, receipts...)
 	if len(ids) == 0 {
 		if token != "" {
 			return safeRetryStop(false)
@@ -263,7 +280,18 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 	if !everySendIsAChange[g.tool].notBilled {
 		warning += i18n.T(" A second resource may be billed.", " Второй ресурс может быть платным.")
 	}
+	out["reason"] = clierrors.CodeConfirmationRequired
 	out["message"] = warning
 	out["interrupted"] = map[string]any{"read_tool": read, "retry_confirmation": fresh}
 	return toJSON(out)
+}
+
+func (g *networkReservation) observedAnswer(id string, exact bool) string {
+	fields := map[string]any{"existing_id": id}
+	if exact {
+		fields[decls[g.tool].Created.lostField()] = id
+	}
+	return errAnswer(clierrors.New(clierrors.CodeUsage,
+		i18n.T("The network resource already exists.", "Сетевой ресурс уже существует."),
+		i18n.T("Check the existing resource before making another change.", "Проверьте существующий ресурс перед новым изменением.")), fields)
 }
