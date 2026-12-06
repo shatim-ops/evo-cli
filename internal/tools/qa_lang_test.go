@@ -1095,11 +1095,11 @@ func TestQA11_APIErrorFrame(t *testing.T) {
 		{"not-found-framed-ca499-ru", clerrors.CodeNotFound, i18n.RU, "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: «Instance type by resources not found»", ""},
 		{"not-found-bare-ca499-en", clerrors.CodeNotFound, i18n.EN, "container-apps API 499: Instance type by resources not found", ""},
 		{"not-found-short-en-prefix-ru", clerrors.CodeNotFound, i18n.RU, "Failed: HTTP 500: Request failed", "Failed"},
-		{"usage-short-en-prefix-ru", clerrors.CodeUsage, i18n.RU, "Failed: HTTP 500: Request failed", "missing Russian context"},
-		{"compose-invalid-short-en-prefix-ru", clerrors.CodeComposeInvalid, i18n.RU, "Failed: HTTP 500: Request failed", "missing Russian context"},
+		{"usage-short-en-prefix-ru", clerrors.CodeUsage, i18n.RU, "Failed: HTTP 500: Request failed", "Failed"},
+		{"compose-invalid-short-en-prefix-ru", clerrors.CodeComposeInvalid, i18n.RU, "Failed: HTTP 500: Request failed", "Failed"},
 		{"not-found-product-prefix-ru", clerrors.CodeNotFound, i18n.RU, "Container Apps: HTTP 500: Request failed", "Container Apps"},
-		{"usage-product-prefix-ru", clerrors.CodeUsage, i18n.RU, "Container Apps: HTTP 500: Request failed", "missing Russian context"},
-		{"compose-invalid-product-prefix-ru", clerrors.CodeComposeInvalid, i18n.RU, "Container Apps: HTTP 500: Request failed", "missing Russian context"},
+		{"usage-product-prefix-ru", clerrors.CodeUsage, i18n.RU, "Container Apps: HTTP 500: Request failed", "Container Apps"},
+		{"compose-invalid-product-prefix-ru", clerrors.CodeComposeInvalid, i18n.RU, "Container Apps: HTTP 500: Request failed", "Container Apps"},
 		{"not-found-product-and-en-ru", clerrors.CodeNotFound, i18n.RU, "Container Apps: Failed to open app: HTTP 500: Request failed", "Container Apps"},
 		{"not-found-product-with-ru-frame", clerrors.CodeNotFound, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", ""},
 		{"not-found-quoted-prefix", clerrors.CodeNotFound, i18n.RU, "Ошибка: «Request failed при чтении»: HTTP 500: provider response", "Request failed"},
@@ -1113,6 +1113,9 @@ func TestQA11_APIErrorFrame(t *testing.T) {
 		{"compose-invalid-product-with-ru-frame", clerrors.CodeComposeInvalid, i18n.RU, "Container Apps: Не удалось открыть приложение", ""},
 		{"usage-http-cyrillic-en", clerrors.CodeUsage, i18n.EN, "pass image or image_id, not both: HTTP 403: Повторите запрос", "cyrillic"},
 		{"not-found-http-cyrillic-en", clerrors.CodeNotFound, i18n.EN, "image not found: HTTP 403: Повторите запрос", "cyrillic"},
+		{"usage-lowercase-en-before-http-ru", clerrors.CodeUsage, i18n.RU, "укажите image или image_id, не оба: denied: HTTP 403: повторите запрос", "denied"},
+		{"usage-lowercase-en-after-http-ru", clerrors.CodeUsage, i18n.RU, "укажите image или image_id, не оба: HTTP 403: denied", "denied"},
+		{"usage-lowercase-en-standalone-ru", clerrors.CodeUsage, i18n.RU, "укажите image или image_id, не оба: denied", "denied"},
 		{"api-error-product-with-ru-frame", clerrors.CodeAPIError, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", ""},
 		{"not-found-product-only-ru", clerrors.CodeNotFound, i18n.RU, "Container Apps", "missing Russian context"},
 		{"not-found-ru-product-prefix-ru", clerrors.CodeNotFound, i18n.RU, "Каталог Container Apps: HTTP 500: Request failed", ""},
@@ -1567,6 +1570,13 @@ func answerLanguageIssue(lang, reason, field, text string, args map[string]any) 
 		if reason == clerrors.CodeAPIError || (allowCloud && hasCloud) {
 			return apiLanguageIssue(lang, prefix)
 		}
+		if !allowCloud && lang == i18n.RU {
+			if cloudPrefix, hasCloudMarker := splitAPIErrorPrefix(orig, text, true); hasCloudMarker {
+				if issue := apiLanguageIssue(lang, cloudPrefix); issue != "" {
+					return issue
+				}
+			}
+		}
 		text = prefix
 	}
 	if lang == i18n.EN {
@@ -1583,11 +1593,19 @@ func answerLanguageIssue(lang, reason, field, text string, args map[string]any) 
 			return phrase
 		}
 		frameHasCyrillic := hasCyrillic(text)
+		seenCyrillic := false
 		for rest := text; rest != ""; {
 			var seg string
 			seg, rest, _ = cutErrorSegment(rest)
 			seg = strings.TrimSpace(seg)
-			if seg == "" || hasCyrillic(seg) || strings.Contains(seg, ",") || isVerbatimCommandOrURL(seg) {
+			if seg == "" {
+				continue
+			}
+			if hasCyrillic(seg) {
+				seenCyrillic = true
+				continue
+			}
+			if strings.Contains(seg, ",") || isVerbatimCommandOrURL(seg) {
 				continue
 			}
 			if frameHasCyrillic && isAllowedProductSegment(seg) {
@@ -1597,7 +1615,7 @@ func answerLanguageIssue(lang, reason, field, text string, args map[string]any) 
 			for _, tok := range strings.Fields(cleaned) {
 				w := strings.Trim(tok, "<([{«\"'`>,.;:!?)]}…»")
 				plain := contractionMarks.Replace(w)
-				if plainWord(plain) && unicode.IsUpper(rune(plain[0])) {
+				if plainWord(plain) && (seenCyrillic || unicode.IsUpper(rune(plain[0]))) {
 					return seg
 				}
 			}

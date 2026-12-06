@@ -458,6 +458,7 @@ func collectPkgExprs(files []*ast.File) *pkgExprs {
 type lexicalScope struct {
 	parent          *lexicalScope
 	declPos         map[string]token.Pos
+	funcFields      map[string]bool
 	exprs           map[string][]localWrite
 	builderOps      map[string][]builderOp
 	aliasedBuilders map[string]bool
@@ -481,12 +482,14 @@ type localWrite struct {
 	block    *lexicalScope
 	end      token.Pos
 	additive bool
+	fromDecl bool
 }
 
 func newLexicalScope(parent *lexicalScope) *lexicalScope {
 	block := &lexicalScope{
 		parent:          parent,
 		declPos:         map[string]token.Pos{},
+		funcFields:      map[string]bool{},
 		exprs:           map[string][]localWrite{},
 		builderOps:      map[string][]builderOp{},
 		aliasedBuilders: map[string]bool{},
@@ -558,7 +561,7 @@ func (s *exprScope) localValues(owner *lexicalScope, id *ast.Ident) []ast.Expr {
 				last = w.end
 			}
 		}
-		if block.repeated.contains(use) {
+		if block.repeated.contains(use) && (block.loopStmt != nil || owner == nil || owner.closure != block.closure) {
 			repeats = append(repeats, block.repeated)
 		}
 		if block.excluded.end != token.NoPos {
@@ -613,7 +616,11 @@ func (s *exprScope) recordFieldList(sc *lexicalScope, fl *ast.FieldList) {
 		tv := isTableViewTypeInScope(f.Type, sc, s.pkg)
 		for _, name := range f.Names {
 			s.scopeOf[name] = sc
+			if name.Name == "_" {
+				continue
+			}
 			sc.declare(name.Name, name.Pos())
+			sc.funcFields[name.Name] = true
 			// Function parameters may already be aliased by callers; never
 			// erase writes to a builder parameter via Reset or reassignment.
 			sc.aliasedBuilders[name.Name] = true
@@ -742,6 +749,40 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 	var calls []*ast.CallExpr
 	safeBuilderIdents := map[*ast.Ident]bool{}
 	var walk func(node ast.Node, cur *lexicalScope, choices []branchChoice)
+	walkBlock := func(n *ast.BlockStmt, sc *lexicalScope, choices []branchChoice) {
+		s.scopeOf[n] = sc
+		s.choicesOf[n] = choices
+		var priorCases sourceSpan
+		curChoices := slices.Clone(choices)
+		for _, st := range n.List {
+			walk(st, sc, curChoices)
+			handledIf := false
+			if ifSt, ok := st.(*ast.IfStmt); ok {
+				if ifSt.Else == nil && stmtTerminates(ifSt.Body) {
+					curChoices = append(slices.Clone(curChoices), branchChoice{stmt: ifSt, arm: 1})
+					handledIf = true
+				} else if ifSt.Else != nil && stmtTerminates(ifSt.Else) && !stmtTerminates(ifSt.Body) {
+					curChoices = append(slices.Clone(curChoices), branchChoice{stmt: ifSt, arm: 0})
+					handledIf = true
+				}
+			}
+			if !handledIf && stmtMayExitViaBranch(st) {
+				sc.noReset = true
+			}
+			if clause, ok := st.(*ast.CaseClause); ok {
+				if priorCases.start == token.NoPos {
+					priorCases.start = clause.Pos()
+				}
+				s.scopeOf[clause].excluded = priorCases
+				if len(clause.Body) > 0 {
+					if b, ok := clause.Body[len(clause.Body)-1].(*ast.BranchStmt); ok && b.Tok == token.FALLTHROUGH {
+						continue
+					}
+				}
+				priorCases.end = clause.End()
+			}
+		}
+	}
 	walk = func(node ast.Node, cur *lexicalScope, choices []branchChoice) {
 		if node == nil {
 			return
@@ -757,53 +798,27 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 			s.recordFieldList(sc, n.Type.Params)
 			s.recordFieldList(sc, n.Type.Results)
 			if n.Body != nil {
-				walk(n.Body, sc, nil)
+				// Per Go scoping rules, parameters, receiver, and named results
+				// share the function body's outermost block scope.
+				walkBlock(n.Body, sc, nil)
 			}
 			return
 		case *ast.FuncLit:
 			sc := newLexicalScope(cur)
 			sc.closure = n
-			sc.repeated = sourceSpan{n.Body.Pos(), n.Body.End()}
+			if n.Body != nil {
+				sc.repeated = sourceSpan{n.Body.Pos(), n.Body.End()}
+			}
 			s.scopeOf[n] = sc
 			s.recordFieldList(sc, n.Type.Params)
 			s.recordFieldList(sc, n.Type.Results)
 			if n.Body != nil {
-				walk(n.Body, sc, choices)
+				walkBlock(n.Body, sc, choices)
 			}
 			return
 		case *ast.BlockStmt:
 			sc := newLexicalScope(cur)
-			s.scopeOf[n] = sc
-			var priorCases sourceSpan
-			curChoices := slices.Clone(choices)
-			for _, st := range n.List {
-				walk(st, sc, curChoices)
-				handledIf := false
-				if ifSt, ok := st.(*ast.IfStmt); ok {
-					if ifSt.Else == nil && stmtTerminates(ifSt.Body) {
-						curChoices = append(slices.Clone(curChoices), branchChoice{stmt: ifSt, arm: 1})
-						handledIf = true
-					} else if ifSt.Else != nil && stmtTerminates(ifSt.Else) && !stmtTerminates(ifSt.Body) {
-						curChoices = append(slices.Clone(curChoices), branchChoice{stmt: ifSt, arm: 0})
-						handledIf = true
-					}
-				}
-				if !handledIf && stmtMayExitViaBranch(st) {
-					sc.noReset = true
-				}
-				if clause, ok := st.(*ast.CaseClause); ok {
-					if priorCases.start == token.NoPos {
-						priorCases.start = clause.Pos()
-					}
-					s.scopeOf[clause].excluded = priorCases
-					if len(clause.Body) > 0 {
-						if b, ok := clause.Body[len(clause.Body)-1].(*ast.BranchStmt); ok && b.Tok == token.FALLTHROUGH {
-							continue
-						}
-					}
-					priorCases.end = clause.End()
-				}
-			}
+			walkBlock(n, sc, choices)
 			return
 		case *ast.IfStmt:
 			sc := newLexicalScope(cur)
@@ -1070,7 +1085,7 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 					if !isFreshEmptyBuilderExpr(s, cur, n.Values[i]) {
 						cur.aliasedBuilders[name.Name] = true
 					}
-					cur.exprs[name.Name] = append(cur.exprs[name.Name], localWrite{value: n.Values[i], block: cur, end: n.End()})
+					cur.exprs[name.Name] = append(cur.exprs[name.Name], localWrite{value: n.Values[i], block: cur, end: n.End(), fromDecl: true})
 				} else if len(n.Values) > 0 {
 					cur.aliasedBuilders[name.Name] = true
 				}
@@ -1080,14 +1095,16 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 			for _, rhs := range n.Rhs {
 				walk(rhs, cur, choices)
 			}
+			freshDefs := map[int]bool{}
 			if n.Tok == token.DEFINE {
-				for _, lhs := range n.Lhs {
+				for i, lhs := range n.Lhs {
 					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
 						// In Go, := introduces a new local unless already declared
 						// earlier in the exact same block. Its scope starts after
 						// the AssignStmt so RHS refers to any outer variable.
 						if prev, exists := cur.declPos[id.Name]; !exists || prev > n.Pos() {
 							cur.declare(id.Name, n.End())
+							freshDefs[i] = true
 						}
 					}
 				}
@@ -1110,7 +1127,7 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 						if exprMakesTableViewInScope(n.Rhs[i], cur, pkg) {
 							owner.tableViewVars[id.Name] = true
 						}
-						w := localWrite{value: n.Rhs[i], block: cur, end: n.End(), additive: n.Tok == token.ADD_ASSIGN}
+						w := localWrite{value: n.Rhs[i], block: cur, end: n.End(), additive: n.Tok == token.ADD_ASSIGN, fromDecl: n.Tok == token.DEFINE && freshDefs[i]}
 						owner.exprs[id.Name] = append(owner.exprs[id.Name], w)
 						if freshBuilder && (n.Tok == token.DEFINE || n.Tok == token.ASSIGN) {
 							safeBuilderIdents[id] = true
@@ -1859,7 +1876,7 @@ func (s *exprScope) builderWritePaths(owner *lexicalScope, name string, call *as
 	var enclosingRepeats []completedLoop
 	if owner != nil {
 		for b := useScope; b != nil && b.closure == useScope.closure; b = b.parent {
-			if b.repeated.contains(usePos) {
+			if b.repeated.contains(usePos) && (b.loopStmt != nil || owner.closure != b.closure) {
 				enclosingRepeats = append(enclosingRepeats, completedLoop{span: b.repeated, stmt: b.loopStmt})
 			}
 			if b == owner {
@@ -3097,10 +3114,11 @@ func collectTableViewBindings(decl ast.Decl, sc *exprScope, pkg *pkgExprs, out m
 			return nil, (x.Sel.Name == "Fields" || x.Sel.Name == "Headers") && isTableViewExpr(x.X, sc, pkg)
 		case *ast.Ident:
 			if owner := sc.scopeFor(x).lookup(x.Name, x.Pos()); owner != nil {
-				if taintedLocalMap[localVarKey{owner: owner, name: x.Name}] {
+				if owner.funcFields[x.Name] || taintedLocalMap[localVarKey{owner: owner, name: x.Name}] {
 					return nil, false
 				}
-				if len(owner.exprs[x.Name]) != 1 {
+				writes := owner.exprs[x.Name]
+				if len(writes) != 1 || !writes[0].fromDecl || writes[0].additive || writes[0].block.deferred {
 					return nil, false
 				}
 				for _, u := range localMapUses {
@@ -3361,11 +3379,11 @@ func collectTableViewBindings(decl ast.Decl, sc *exprScope, pkg *pkgExprs, out m
 		}
 	})
 	for _, u := range localMapUses {
-		if taintedLocal[localVarKey{owner: u.owner, name: u.id.Name}] {
+		if u.owner.funcFields[u.id.Name] || taintedLocal[localVarKey{owner: u.owner, name: u.id.Name}] {
 			continue
 		}
 		writes := u.owner.exprs[u.id.Name]
-		if len(writes) != 1 || writes[0].additive || writes[0].block.deferred {
+		if len(writes) != 1 || !writes[0].fromDecl || writes[0].additive || writes[0].block.deferred {
 			continue
 		}
 		if lit, ok := writes[0].value.(*ast.CompositeLit); ok {
@@ -3373,11 +3391,11 @@ func collectTableViewBindings(decl ast.Decl, sc *exprScope, pkg *pkgExprs, out m
 		}
 	}
 	for _, u := range localPairUses {
-		if taintedLocal[localVarKey{owner: u.owner, name: u.id.Name}] {
+		if u.owner.funcFields[u.id.Name] || taintedLocal[localVarKey{owner: u.owner, name: u.id.Name}] {
 			continue
 		}
 		writes := u.owner.exprs[u.id.Name]
-		if len(writes) != 1 || writes[0].additive || writes[0].block.deferred {
+		if len(writes) != 1 || !writes[0].fromDecl || writes[0].additive || writes[0].block.deferred {
 			continue
 		}
 		if lit, ok := writes[0].value.(*ast.CompositeLit); ok {
@@ -4024,6 +4042,50 @@ import (
 			}
 			return last
 		}`, true},
+		{"tableview-named-result-pair-slice-redef-rejected", "internal/cli", `type tableView struct{ Headers map[string]string }
+		type auditRow struct{ Hint, Label string }
+		func auditR9(v *tableView) (rows []auditRow) {
+			rows, enabled := []auditRow{{Hint: "expired", Label: "Сессия истекла"}, {Hint: "id", Label: "Идентификатор"}}, v != nil
+			if enabled {
+				for _, r := range rows {
+					v.Headers[r.Hint] = r.Label
+				}
+			}
+			return
+		}`, true},
+		{"tableview-named-result-closure-pair-slice-rejected", "internal/cli", `type tableView struct{ Headers map[string]string }
+		type auditRow struct{ Hint, Label string }
+		func outer(v *tableView) []auditRow {
+			fn := func(v *tableView) (rows []auditRow) {
+				rows, enabled := []auditRow{{Hint: "expired", Label: "Сессия истекла"}, {Hint: "id", Label: "Идентификатор"}}, v != nil
+				if enabled {
+					for _, r := range rows {
+						v.Headers[r.Hint] = r.Label
+					}
+				}
+				return
+			}
+			return fn(v)
+		}`, true},
+		{"tableview-param-pair-slice-redef-rejected", "internal/cli", `type tableView struct{ Headers map[string]string }
+		type auditRow struct{ Hint, Label string }
+		func f(v *tableView, rows []auditRow) {
+			rows, enabled := []auditRow{{Hint: "expired", Label: "Сессия истекла"}, {Hint: "id", Label: "Идентификатор"}}, v != nil
+			if enabled {
+				for _, r := range rows {
+					v.Headers[r.Hint] = r.Label
+				}
+			}
+		}`, true},
+		{"tableview-assigned-var-pair-slice-rejected", "internal/cli", `type tableView struct{ Headers map[string]string }
+		type auditRow struct{ Hint, Label string }
+		func f(v *tableView) {
+			var rows []auditRow
+			rows = []auditRow{{Hint: "expired", Label: "Сессия истекла"}, {Hint: "id", Label: "Идентификатор"}}
+			for _, r := range rows {
+				v.Headers[r.Hint] = r.Label
+			}
+		}`, true},
 		{"tableview-reassigned-pkg-pair-slice-rejected", "internal/cli", `type tableView struct{ Headers map[string]string }
 		type row struct{ Hint, Label string }
 		var pkgRows = []row{{Hint: "expired", Label: "Сессия истекла"}, {Hint: "error", Label: "Ошибка"}}
@@ -4122,6 +4184,10 @@ import (
 		"tableview-assign-range-loop-var-escapes-rejected":    "\tHint\texpired",
 		"tableview-loop-var-named-map-lit-key-rejected":       "\tHint\texpired",
 		"tableview-loop-var-unnamed-map-lit-key-rejected":     "\tHint\texpired",
+		"tableview-named-result-pair-slice-redef-rejected":    "\tHint\texpired",
+		"tableview-named-result-closure-pair-slice-rejected":  "\tHint\texpired",
+		"tableview-param-pair-slice-redef-rejected":           "\tHint\texpired",
+		"tableview-assigned-var-pair-slice-rejected":          "\tHint\texpired",
 		"tableview-reassigned-pkg-pair-slice-rejected":        "\tHint\texpired",
 		"tableview-reassigned-pkg-map-rejected":               "\terror\tСбой операции",
 	}
