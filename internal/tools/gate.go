@@ -223,6 +223,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 				err = httpretry.NoteWrite(holder)
 			}
 			if marked && err == nil && reservation != nil {
+				// Readers can now open the durable sent record under the target lock.
 				reservation.sent()
 			}
 			return marked, err
@@ -254,10 +255,6 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 			if end, err = r.beginIntent(ctx, t.Name, args); err != nil {
 				return errResult(err), true
 			}
-		}
-		if reservation != nil && len(reservation.sources) == 0 && len(reservation.receipts) == 0 {
-			// The durable in-flight record now guards the send.
-			reservation.release()
 		}
 		// A handler that panics does not return: the server recovers it,
 		// and the record would read as a call still going on (InFlight)

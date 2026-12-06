@@ -10,6 +10,21 @@ import (
 	"testing"
 )
 
+// AfterFileLstat lets the reader test publish a receipt between the
+// metadata check and the open of that exact path.
+func AfterFileLstat(t *testing.T, path string, after func()) {
+	t.Helper()
+	previous := lstatBeforeOpen
+	lstatBeforeOpen = func(name string) (os.FileInfo, error) {
+		info, err := previous(name)
+		if name == path && err == nil {
+			after()
+		}
+		return info, err
+	}
+	t.Cleanup(func() { lstatBeforeOpen = previous })
+}
+
 // R-67 (а), «Риск», conclusion 61: a symlink in place of a file evo writes
 // in its configuration directory or a project's .evo/ — committed to a
 // repository, it comes with git clone — is not a way to write, create or

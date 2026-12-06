@@ -12,6 +12,15 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
+// FileReplacedError reports two distinct regular files seen during one open.
+type FileReplacedError struct{ Path string }
+
+func (e *FileReplacedError) Error() string {
+	return i18n.Tf("%s was replaced while being opened", "Файл %s заменён во время открытия", e.Path)
+}
+
+var lstatBeforeOpen = os.Lstat
+
 // OpenNoFollow opens a file evo keeps in its configuration directory or a
 // project's .evo/ only as itself: a symlink or another non-regular file put
 // in its place — committed to a repository, it comes with git clone — is
@@ -21,7 +30,7 @@ import (
 // checked to be the one Lstat saw. A file rewritten whole goes through
 // WriteFileAtomic instead: its rename replaces a link.
 func OpenNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
-	before, lerr := os.Lstat(path)
+	before, lerr := lstatBeforeOpen(path)
 	if lerr == nil && !before.Mode().IsRegular() {
 		return nil, notRegular(path)
 	}
@@ -39,9 +48,13 @@ func OpenNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
 	if err == nil && lerr != nil {
 		before, lerr = os.Lstat(path)
 	}
-	if err != nil || lerr != nil || !before.Mode().IsRegular() || !os.SameFile(before, got) {
+	if err != nil || lerr != nil || !before.Mode().IsRegular() || !got.Mode().IsRegular() {
 		f.Close()
 		return nil, notRegular(path)
+	}
+	if !os.SameFile(before, got) {
+		f.Close()
+		return nil, &FileReplacedError{path}
 	}
 	return f, nil
 }

@@ -132,8 +132,8 @@ func (r *Registry) reserveNetwork(ctx context.Context, tool string, args map[str
 		return nil, errNoStateDir()
 	}
 	project := projectscope.Canonical(eng.Config.ProjectID)
-	// A gateway occupies both a name and a zone. All reservations in that
-	// project share the short check-and-open section, including renamed retries.
+	// A gateway occupies both a name and a zone. Even renamed retries
+	// share the project's lock through the durable sent mark.
 	lock, err := intent.LockCreate(ctx, intent.Dir(root), networkLockScope(tool, project, target))
 	if err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeConfigInvalid,

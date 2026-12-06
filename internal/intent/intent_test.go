@@ -72,6 +72,9 @@ func TestPending_ARecordNotOfItsOwnFormIsNotReadAndRemovesNothing(t *testing.T) 
 	if got := Pending(dir); len(got) != 0 {
 		t.Errorf("records not of their own form were read: %+v", got)
 	}
+	if _, err := ReadRecords(dir, nil); err == nil {
+		t.Error("reservation accepted a journal containing an unreadable receipt")
+	}
 	// Even an intent handed in with such an id removes nothing.
 	Close(Intent{ID: "../state", Dir: dir}, history.Outcome{Result: history.Found})
 	Settle(dir, Intent{Tool: "vm_create", Name: "x"}, history.Outcome{Result: history.Found}, nil)

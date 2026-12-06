@@ -498,7 +498,7 @@ func Records(dir string, admit func(string) bool) []Intent {
 }
 
 // ReadRecords distinguishes a missing journal from one whose entries cannot
-// be enumerated. Reservations must know which earlier sends are present.
+// be enumerated or read. Reservations must know which earlier sends are present.
 func ReadRecords(dir string, admit func(string) bool) ([]Intent, error) {
 	journal, err := os.OpenRoot(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -512,9 +512,9 @@ func ReadRecords(dir string, admit func(string) bool) ([]Intent, error) {
 	if err != nil {
 		return nil, err
 	}
-	out, _ := scanEntries(dir, entries, admit, nil)
+	out, _, err := scanEntries(dir, entries, admit, nil)
 	sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
-	return out, nil
+	return out, err
 }
 
 // ProjectlessIDs supplies the anonymous journal count. These records must
@@ -544,10 +544,11 @@ func scan(dir string, admit func(string) bool, match func(Intent) bool) (out []I
 	if err != nil {
 		return nil, nil
 	}
-	return scanEntries(dir, entries, admit, match)
+	out, foreign, _ = scanEntries(dir, entries, admit, match)
+	return out, foreign
 }
 
-func scanEntries(dir string, entries []os.DirEntry, admit func(string) bool, match func(Intent) bool) (out []Intent, foreign []string) {
+func scanEntries(dir string, entries []os.DirEntry, admit func(string) bool, match func(Intent) bool) (out []Intent, foreign []string, readErr error) {
 	for _, e := range entries {
 		id, ok := strings.CutSuffix(e.Name(), ".json")
 		if !ok {
@@ -569,7 +570,12 @@ func scanEntries(dir string, entries []os.DirEntry, admit func(string) bool, mat
 		if err != nil {
 			// Close may remove the receipt between ReadDir and either read.
 			if !errors.Is(err, os.ErrNotExist) {
-				foreign = append(foreign, file)
+				if _, replaced := errors.AsType[*config.FileReplacedError](err); !replaced {
+					foreign = append(foreign, file)
+				}
+				if readErr == nil {
+					readErr = err
+				}
 			}
 			continue
 		}
@@ -577,12 +583,17 @@ func scanEntries(dir string, entries []os.DirEntry, admit func(string) bool, mat
 			out = append(out, in)
 		}
 	}
-	return out, foreign
+	return out, foreign, readErr
 }
 
 func readReceipt(file, id string) (Intent, error) {
 	var in Intent
 	f, err := openReceiptFile(file)
+	// MarkSent publishes by rename. If it replaced a regular file during
+	// open, repeat the complete no-follow check on the new inode once.
+	if _, replaced := errors.AsType[*config.FileReplacedError](err); replaced {
+		f, err = openReceiptFile(file)
+	}
 	if err != nil {
 		return in, err
 	}

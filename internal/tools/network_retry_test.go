@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -336,6 +337,27 @@ func TestNetworkCreateStopsWhenJournalCannotBeListed(t *testing.T) {
 	}
 }
 
+func TestNetworkCreateStopsOnUnreadableReceipt(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(config.EnvConfigDir, t.TempDir())
+	dir := intent.Dir(root)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "0123456789abcdef.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var writes atomic.Int32
+	s := gatewayServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		writes.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	out, text, failed := callNamed(t, gatewayRegistry(root, s.URL), "snat_create", map[string]any{"name": "egress", "confirmed": true})
+	if !failed || out["reason"] != "CONFIG_INVALID" || writes.Load() != 0 {
+		t.Fatalf("unreadable receipt, writes=%d: %s", writes.Load(), text)
+	}
+}
+
 func TestGatewayChecksInterruptedRecordsUnderTheCreateLock(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv(config.EnvConfigDir, t.TempDir())
@@ -398,10 +420,28 @@ func TestGatewayMarkedButUndelivered(t *testing.T) {
 	})
 	r := gatewayRegistry(root, s.URL)
 	build := r.newEngine
+	checkedPreflight := false
 	marked := false
 	r.newEngine = func(over map[string]any) (*engine.Engine, error) {
 		eng, err := build(over)
 		eng.Cloud = provision.NewCloudRuAdapter(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/api/v1/nat-gateways" && !marked {
+				// Try the reservation once at the last list and at the first send.
+				probe, cancel := context.WithCancel(req.Context())
+				cancel()
+				lock, err := intent.LockCreate(probe, intent.Dir(root), networkLockScope("snat_create", dbaasProject, ""))
+				if err == nil {
+					lock.Close()
+				}
+				if req.Method == http.MethodGet {
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("reservation during preflight: %v", err)
+					}
+					checkedPreflight = true
+				} else if err != nil {
+					t.Fatalf("reservation after the sent mark: %v", err)
+				}
+			}
 			if req.Method == http.MethodPost {
 				records := intent.Pending(intent.Dir(root))
 				if len(records) != 1 || !records[0].Sent {
@@ -418,8 +458,8 @@ func TestGatewayMarkedButUndelivered(t *testing.T) {
 	callNamed(t, r, "snat_create", args)
 	next := gatewayRegistry(root, s.URL)
 	out, text, _ := callNamed(t, next, "snat_create", args)
-	if !marked || writes.Load() != 0 || out["interrupted"] == nil {
-		t.Fatalf("marked=%t delivered=%d after restart: %s", marked, writes.Load(), text)
+	if !checkedPreflight || !marked || writes.Load() != 0 || out["interrupted"] == nil {
+		t.Fatalf("preflight=%t marked=%t delivered=%d after restart: %s", checkedPreflight, marked, writes.Load(), text)
 	}
 }
 
