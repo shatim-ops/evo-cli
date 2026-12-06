@@ -287,16 +287,11 @@ func (c *Client) ListClusterAddons(ctx context.Context, clusterID string) ([]map
 	var out []map[string]any
 	var progress pager.ItemProgress
 	err := c.pages(ctx, "/v3/clusterAddons", url.Values{"clusterId": {clusterID}}, func(data []byte) (string, error) {
-		page, next, err := pager.ObjectPage[map[string]any](data, "clusterAddons", "nextPageToken")
+		// Both response field names are used by this endpoint, never simultaneously.
+		page, next, err := pager.ObjectPage[map[string]any](data, "clusterAddons", "nextPageToken", pager.PageFields{Items: "items"})
 		if err != nil {
 			return "", err
 		}
-		// Both response field names are used by this endpoint.
-		items, _, err := pager.ObjectPage[map[string]any](data, "items", "")
-		if err != nil {
-			return "", err
-		}
-		page = append(page, items...)
 		if err := pager.CheckProgress(&progress, page, next, func(a map[string]any) string { name, _ := a["addonName"].(string); return name }); err != nil {
 			return "", err
 		}

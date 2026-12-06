@@ -291,7 +291,7 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 		}
 		ans["would_close"] = would
 		ans["check_note"] = i18n.T("would_close: a read by id, with the key that sent the call, answers «not found»: the resource was removed, or this key no longer sees it — the platform does not tell which. A matching PostgreSQL or Redis card in ERASED or DELETED is omitted from checked live. history writes nothing: the lines stay live in the journal until evo deletes the resource. check_result tells why a live line was not read.",
-			"would_close — чтение по id ключом, которым отправлен вызов, отвечает «не найдено»: ресурс удалён или этот ключ его больше не видит, — какое из двух, платформа не говорит. Кластер PostgreSQL или Redis с совпадающим ID в ERASED или DELETED исключён из проверенного live. history ничего не пишет: в журнале строки остаются живыми, пока ресурс не удалён через evo. check_result — почему живая строка не прочитана.")
+			"would_close — чтение по ID ключом, которым отправлен вызов, отвечает «не найдено»: ресурс удалён или этот ключ его больше не видит, — какое из двух, платформа не говорит. После проверки кластер PostgreSQL или Redis с совпадающим ID в ERASED или DELETED исключён из корневого массива live. `history` ничего не пишет: в журнале строки остаются живыми, пока ресурс не удалён через evo. check_result — почему живая строка не прочитана.")
 	}
 	return toJSON(ans), false
 }
