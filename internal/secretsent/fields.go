@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // SecretField is a root of a credential field name, masked in tool results
@@ -234,21 +235,25 @@ func isAllDigits(s string) bool {
 	return true
 }
 
-// PairSecret reports whether a pair named name holds a credential in value:
-// the name holds a root of a key (HasRoot) or ends in pairSecretWords, not
-// excepted by NonSecretFields; or the value is a URL with a password in it.
-func PairSecret(tool, name string, value any) bool {
-	if s, ok := value.(string); ok {
-		if len(URLPasswords(s)) > 0 {
+func hasURLPassword(s string) bool {
+	if !strings.Contains(s, "//") {
+		return false
+	}
+	if len(URLPasswords(s)) > 0 {
+		return true
+	}
+	if u, err := url.Parse(s); err == nil && u.User != nil {
+		if _, has := u.User.Password(); has {
 			return true
 		}
-		if u, err := url.Parse(s); err == nil && u.User != nil {
-			if _, has := u.User.Password(); has {
-				return true
-			}
-		}
 	}
-	if NonSecret(tool, name, value) {
+	return false
+}
+
+// PairNameSecret reports whether a pair named name holds a credential based on
+// its key name alone (ignoring URL passwords inside value).
+func PairNameSecret(tool, name string, holdsObjects bool) bool {
+	if NonSecretBool(tool, name, holdsObjects) {
 		return false
 	}
 	if HasRoot(name) {
@@ -275,6 +280,16 @@ func PairSecret(tool, name string, value any) bool {
 		}
 	}
 	return true
+}
+
+// PairSecret reports whether a pair named name holds a credential in value:
+// the name holds a root of a key (HasRoot) or ends in pairSecretWords, not
+// excepted by NonSecretFields; or the value is a URL with a password in it.
+func PairSecret(tool, name string, value any) bool {
+	if s, ok := value.(string); ok && hasURLPassword(s) {
+		return true
+	}
+	return PairNameSecret(tool, name, HoldsObjects(value))
 }
 
 // HasURLUserinfo reports whether s contains a URL with userinfo (even when the
@@ -305,10 +320,7 @@ func URLPasswords(s string) []string {
 	var out []string
 	addURL := func(cand string) {
 		rawPass, hasPass, hasUser := extractURLUserinfo(cand)
-		if !hasUser {
-			return
-		}
-		if hasPass && rawPass != "" {
+		if hasUser && hasPass && rawPass != "" {
 			out = append(out, rawPass)
 			if unesc, err := url.PathUnescape(rawPass); err == nil && unesc != "" && unesc != rawPass {
 				out = append(out, unesc)
@@ -326,6 +338,19 @@ func URLPasswords(s string) []string {
 		}
 		if _, encPass, ok := strings.Cut(u.User.String(), ":"); ok && encPass != "" {
 			out = append(out, encPass)
+		}
+		if !hasUser {
+			if idx := strings.Index(cand, "://"); idx >= 0 {
+				rest := cand[idx+3:]
+				if cut := strings.IndexAny(rest, "/?#"); cut >= 0 {
+					rest = rest[:cut]
+				}
+				if at := strings.LastIndexByte(rest, '@'); at > 0 {
+					if _, rawP, ok := strings.Cut(rest[:at], ":"); ok && rawP != "" {
+						out = append(out, rawP)
+					}
+				}
+			}
 		}
 	}
 	addURL(strings.TrimSpace(s))
@@ -386,29 +411,39 @@ func extractURLUserinfo(cand string) (rawPass string, hasPass bool, hasUser bool
 	stdAt := strings.LastIndexByte(stdAuth, '@')
 	if stdAt < 0 {
 		// When the authority segment before the first '/', '?' or '#' contains
-		// no '@' and is already a valid host or host:port, any '@' further
-		// right belongs to the path, query or fragment rather than userinfo.
-		if _, _, ok := parseHostAfterAt(stdAuth); ok {
+		// no '@', it can only be a userinfo prefix if it has ':'. If it is
+		// already a concrete host:port (dotted domain, localhost or IPv6
+		// literal with a valid port), any '@' further right belongs to the
+		// path, query or fragment rather than userinfo. A bare single-label
+		// prefix like "ops:1234" is not treated as host:port so passwords
+		// starting with digits ("ops:1234/Cd@host") are still extracted.
+		if !strings.Contains(stdAuth, ":") {
 			return "", false, false
 		}
-	} else {
-		_, stdRich, stdOK := parseHostAfterAt(rest[stdAt+1:])
-		if stdOK && stdRich {
-			_, pass, ok := strings.Cut(stdAuth[:stdAt], ":")
-			return pass, ok, true
+		if _, concrete, _, ok := parseHostAfterAt(stdAuth); ok && concrete {
+			return "", false, false
 		}
 	}
-	// Scan '@' positions after stdAt to support unencoded '/', '?' or '#'
-	// (and '@' followed by '/', '?' or '#') inside userinfo passwords before
-	// '@host', stopping at the first rich host so '@...' in query/path after
-	// '@host' is not swallowed into the password.
-	fallbackPass := ""
-	hasFallback := false
+	type atCand struct {
+		at       int
+		pass     string
+		hasColon bool
+		rich     bool
+	}
+	var cands []atCand
+	if stdAt >= 0 {
+		if _, concrete, hasPort, stdOK := parseHostAfterAt(rest[stdAt+1:]); stdOK {
+			_, pass, ok := strings.Cut(stdAuth[:stdAt], ":")
+			cands = append(cands, atCand{at: stdAt, pass: pass, hasColon: ok, rich: concrete || hasPort})
+		}
+	}
+	// Scan '@' positions after stdAt to support unencoded '/', '?', '#' or '@'
+	// inside userinfo passwords before '@host'.
 	for at := stdAt + 1; at < len(rest); at++ {
 		if rest[at] != '@' || at == 0 {
 			continue
 		}
-		_, richHost, ok := parseHostAfterAt(rest[at+1:])
+		_, concrete, hasPort, ok := parseHostAfterAt(rest[at+1:])
 		if !ok {
 			continue
 		}
@@ -417,72 +452,111 @@ func extractURLUserinfo(cand string) (rawPass string, hasPass bool, hasUser bool
 		if !hasColon || (user == "" && pass == "") || strings.ContainsAny(user, "/?#") {
 			continue
 		}
-		if richHost {
-			return pass, true, true
+		cands = append(cands, atCand{at: at, pass: pass, hasColon: true, rich: concrete || hasPort})
+	}
+	if len(cands) == 0 {
+		return "", false, false
+	}
+	// Prefer the rightmost rich '@host' candidate before any query/fragment
+	// ('?' / '#') or scoped path ('/@') following an earlier rich host, so
+	// double-'@' passwords (ops:ab/c@d.e/f@charts.example.com) are captured in
+	// full without swallowing '@...' in ?maintainer=ops@example.com or /@team.io.
+	bestIdx := -1
+	for i, c := range cands {
+		if !c.rich {
+			continue
 		}
-		fallbackPass = pass
-		hasFallback = true
-	}
-	if hasFallback {
-		return fallbackPass, true, true
-	}
-	if stdAt >= 0 {
-		if _, _, stdOK := parseHostAfterAt(rest[stdAt+1:]); stdOK {
-			_, pass, ok := strings.Cut(stdAuth[:stdAt], ":")
-			return pass, ok, true
+		if bestIdx < 0 {
+			bestIdx = i
+			continue
 		}
+		prev := cands[bestIdx]
+		between := rest[prev.at+1 : c.at]
+		if rest[c.at-1] == '/' || strings.ContainsAny(between, "?#") {
+			break
+		}
+		bestIdx = i
 	}
-	return "", false, false
+	if bestIdx >= 0 {
+		return cands[bestIdx].pass, cands[bestIdx].hasColon, true
+	}
+	last := cands[len(cands)-1]
+	return last.pass, last.hasColon, true
 }
 
-func parseHostAfterAt(afterAt string) (host string, rich bool, ok bool) {
+func parseHostAfterAt(afterAt string) (host string, concrete bool, hasPort bool, ok bool) {
 	hostPort := afterAt
 	if cut := strings.IndexAny(afterAt, "/?#"); cut >= 0 {
 		hostPort = afterAt[:cut]
 	}
 	if hostPort == "" {
-		return "", false, false
+		return "", false, false, false
 	}
 	if strings.HasPrefix(hostPort, "[") {
 		closeIdx := strings.IndexByte(hostPort, ']')
 		if closeIdx <= 1 {
-			return "", false, false
+			return "", false, false, false
 		}
 		ipLit := hostPort[1:closeIdx]
 		if zoneIdx := strings.IndexByte(ipLit, '%'); zoneIdx >= 0 {
 			ipLit = ipLit[:zoneIdx]
 		}
 		if net.ParseIP(ipLit) == nil {
-			return "", false, false
+			return "", false, false, false
 		}
 		rem := hostPort[closeIdx+1:]
 		if rem != "" {
 			if !strings.HasPrefix(rem, ":") || !isValidPort(rem[1:]) {
-				return "", false, false
+				return "", false, false, false
 			}
+			hasPort = true
 		}
-		return hostPort[:closeIdx+1], true, true
+		return hostPort[:closeIdx+1], true, hasPort, true
 	}
 	host = hostPort
-	hasPort := false
 	if h, port, hasColon := strings.Cut(hostPort, ":"); hasColon {
 		if !isValidPort(port) {
-			return "", false, false
+			return "", false, false, false
 		}
 		host = h
 		hasPort = true
 	}
-	if host == "" {
-		return "", false, false
+	if host == "" || !isValidHostName(host) {
+		return "", false, false, false
 	}
-	for i := 0; i < len(host); i++ {
-		c := host[i]
-		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '-' || c == '.' || c == '_') {
-			return "", false, false
+	concrete = strings.Contains(host, ".") || strings.EqualFold(host, "localhost")
+	return host, concrete, hasPort, true
+}
+
+func isValidHostName(host string) bool {
+	hasAlnum := false
+	for i := 0; i < len(host); {
+		if host[i] == '%' {
+			if i+2 >= len(host) || !isHexDigit(host[i+1]) || !isHexDigit(host[i+2]) {
+				return false
+			}
+			hasAlnum = true
+			i += 3
+			continue
 		}
+		r, size := utf8.DecodeRuneInString(host[i:])
+		if r == utf8.RuneError && size == 1 {
+			return false
+		}
+		switch {
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			hasAlnum = true
+		case unicode.IsMark(r) || r == '-' || r == '.' || r == '_' || r == '~':
+		default:
+			return false
+		}
+		i += size
 	}
-	rich = strings.Contains(host, ".") || hasPort || strings.EqualFold(host, "localhost")
-	return host, rich, true
+	return hasAlnum
+}
+
+func isHexDigit(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
 }
 
 func isValidPort(p string) bool {

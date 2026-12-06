@@ -5,6 +5,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -22,8 +24,43 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/journal"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
+
+func installFakeKubeBin(t *testing.T, mode string) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	for _, name := range []string{"helm", "kubectl"} {
+		dst := filepath.Join(bin, name+ext)
+		if runtime.GOOS != "windows" {
+			if err := os.Symlink(exe, dst); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.Link(exe, dst); err != nil {
+			b, rerr := os.ReadFile(exe)
+			if rerr != nil {
+				t.Fatal(rerr)
+			}
+			if werr := os.WriteFile(dst, b, 0o755); werr != nil {
+				t.Fatal(werr)
+			}
+		}
+	}
+	t.Setenv("EVO_TEST_FAKE_KUBE", mode)
+	warm := exec.Command(filepath.Join(bin, "helm"+ext))
+	warm.Env = append(os.Environ(), "KUBE_WARMUP=1")
+	_ = warm.Run()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
 
 // The HTTP policy names a refused kubectl flag or misplaced argument by its
 // position and gives a safe next step without repeating any flag value or
@@ -153,26 +190,17 @@ func TestKubectlCheck_NamesTheFlagNotItsValue(t *testing.T) {
 //  3. set with a secret pair split across 2 elements removes the secret from
 //     the entire JSON and next_args, keeps safe set items, and drops confirmed.
 func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake helm script uses /bin/sh")
-	}
 	const (
-		clusterID = "00000000-0000-4000-8000-0000000000c1"
-		projectID = "00000000-0000-4000-8000-000000000001"
-		valSecret = "CANARY_MCP_VAL_SEC_401"
-		splitSec  = "CANARY_MCP_SPLIT_SEC_402"
+		clusterID     = "00000000-0000-4000-8000-0000000000c1"
+		projectID     = "00000000-0000-4000-8000-000000000001"
+		valSecret     = "CANARY_MCP_VAL_SEC_401"
+		splitSec      = "CANARY_MCP_SPLIT_SEC_402"
+		crossSetSec   = "CANARY_U1_CROSS_SET_403"
+		crossMergeSec = "CANARY_U1_CROSS_MERGE_404"
+		crossRevSec   = "CANARY_U1_CROSS_REV_405"
 	)
 
-	bin := t.TempDir()
-	helmPath := filepath.Join(bin, "helm")
-	helmScript := "#!/bin/sh\n[ \"${KUBE_WARMUP:-}\" = 1 ] && exit 0\necho \"repo progress: $*\"\nexec sleep 60\n"
-	if err := os.WriteFile(helmPath, []byte(helmScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	warm := exec.Command(helmPath)
-	warm.Env = append(os.Environ(), "KUBE_WARMUP=1")
-	_ = warm.Run()
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	installFakeKubeBin(t, "repo-sleep")
 
 	origBin := binaryAvailable
 	binaryAvailable = func(string) bool { return true }
@@ -383,7 +411,332 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 					t.Errorf("stdio kept confirmed in next_args after stripping chart URL: %v", cNext)
 				}
 			}
+
+			// (5) U1: cross-source values + set (values sets name: API_TOKEN and
+			// merge-inherited DB_PASSWORD, set sets value; plus reverse case where
+			// values sets value and set sets name: GITHUB_TOKEN), checking next_args,
+			// all frames with progressToken, and session journal — 0 occurrences of
+			// any marker, confirmed absent.
+			t.Setenv(config.EnvConfigDir, filepath.Join(t.TempDir(), "evo"))
+			if err := config.SetJournal(true); err != nil {
+				t.Fatal(err)
+			}
+			if transport == "stdio" {
+				journal.Begin(journal.SurfaceMCPStdio, "test")
+			} else {
+				journal.Begin(journal.SurfaceMCPHTTP, "test")
+			}
+
+			callWithProgress := func(args map[string]any) (string, map[string]any) {
+				dir := t.TempDir()
+				s := New(func(map[string]any) (*engine.Engine, error) {
+					return &engine.Engine{
+						Config:   config.Config{ProjectID: projectID, KeyID: "k", Secret: "s"},
+						Auth:     breakToken{},
+						StateDir: dir,
+						Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: httpretry.DefaultBase}, ""),
+					}, nil
+				}, "test")
+				s.SetStateDir(dir)
+				s.reg.SetCallBudget(1500 * time.Millisecond)
+
+				rawReq, err := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      2,
+					"method":  "tools/call",
+					"params": map[string]any{
+						"name":      "k8s_helm",
+						"arguments": args,
+						"_meta":     map[string]any{"progressToken": "u1-tok"},
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var wire string
+				var finalRPC map[string]any
+				if transport == "stdio" {
+					var out bytes.Buffer
+					if err := s.Run(strings.NewReader(initLine+"\n"+string(rawReq)+"\n"), &out); err != nil {
+						t.Fatal(err)
+					}
+					wire = out.String()
+					for _, line := range strings.Split(strings.TrimSpace(wire), "\n") {
+						var msg map[string]any
+						if json.Unmarshal([]byte(line), &msg) == nil && msg["id"] != "init" && msg["result"] != nil {
+							finalRPC = msg
+						}
+					}
+				} else {
+					h := NewHTTPHandler(s, HTTPOptions{})
+					defer h.Close()
+					req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(string(rawReq)))
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set("Accept", "text/event-stream, application/json")
+					w := httptest.NewRecorder()
+					h.ServeHTTP(w, req)
+					wire = w.Body.String()
+					if w.Code != http.StatusOK {
+						t.Fatalf("HTTP %d: %s", w.Code, wire)
+					}
+					if strings.Contains(w.Header().Get("Content-Type"), "text/event-stream") {
+						for _, line := range strings.Split(wire, "\n") {
+							if payload, ok := strings.CutPrefix(line, "data: "); ok {
+								var msg map[string]any
+								if json.Unmarshal([]byte(payload), &msg) == nil && msg["result"] != nil {
+									finalRPC = msg
+								}
+							}
+						}
+					} else if err := json.Unmarshal(w.Body.Bytes(), &finalRPC); err != nil {
+						t.Fatalf("HTTP JSON: %v: %s", err, wire)
+					}
+				}
+				res, _ := finalRPC["result"].(map[string]any)
+				blocks, _ := res["content"].([]any)
+				if len(blocks) != 1 {
+					t.Fatalf("%s U1 missing content block: %s", transport, wire)
+				}
+				text, _ := blocks[0].(map[string]any)["text"].(string)
+				var ans map[string]any
+				if err := json.Unmarshal([]byte(text), &ans); err != nil {
+					t.Fatalf("%s U1 invalid JSON text: %s", transport, text)
+				}
+				if ans["status"] != "stopped_at_limit" || ans["stage"] != "repo add" {
+					t.Fatalf("%s U1 expected stopped_at_limit at repo add, got: %s", transport, text)
+				}
+				return wire, ans
+			}
+
+			// Forward cross-source: values defines name: API_TOKEN + merge-inherited DB_PASSWORD, set supplies values.
+			u1Wire, u1Ans := callWithProgress(map[string]any{
+				"cluster_id": clusterID,
+				"action":     "install",
+				"release":    "web",
+				"chart":      "repo/web",
+				"repo_url":   "https://charts.example.com",
+				"values":     "base: &b\n  name: DB_PASSWORD\nenv:\n  - name: API_TOKEN\n  - <<: *b\n",
+				"set": []any{
+					"env[0].value=" + crossSetSec,
+					"env[1].value=" + crossMergeSec,
+					"service.type=ClusterIP",
+				},
+				"confirmed": true,
+			})
+			for _, mk := range []string{crossSetSec, crossMergeSec} {
+				if strings.Contains(u1Wire, mk) {
+					t.Errorf("%s U1 forward leaked %q in frames:\n%s", transport, mk, u1Wire)
+				}
+			}
+			u1Next, _ := u1Ans["next_args"].(map[string]any)
+			if _, hasConf := u1Next["confirmed"]; hasConf {
+				t.Errorf("%s U1 forward kept confirmed in next_args: %v", transport, u1Next)
+			}
+			u1Set, _ := u1Next["set"].([]any)
+			if len(u1Set) != 1 || u1Set[0] != "service.type=ClusterIP" {
+				t.Errorf("%s U1 forward next_args.set = %v, want [service.type=ClusterIP]", transport, u1Set)
+			}
+
+			// Reverse cross-source: values holds secret value, set supplies name: GITHUB_TOKEN.
+			revWire, revAns := callWithProgress(map[string]any{
+				"cluster_id": clusterID,
+				"action":     "install",
+				"release":    "web",
+				"chart":      "repo/web",
+				"repo_url":   "https://charts.example.com",
+				"values":     "env:\n  - value: " + crossRevSec + "\n",
+				"set":        []any{"env[0].name=GITHUB_TOKEN", "service.type=ClusterIP"},
+				"confirmed":  true,
+			})
+			if strings.Contains(revWire, crossRevSec) {
+				t.Errorf("%s U1 reverse leaked %q in frames:\n%s", transport, crossRevSec, revWire)
+			}
+			revNext, _ := revAns["next_args"].(map[string]any)
+			if _, hasVals := revNext["values"]; hasVals {
+				t.Errorf("%s U1 reverse kept secret values in next_args: %v", transport, revNext)
+			}
+			if _, hasConf := revNext["confirmed"]; hasConf {
+				t.Errorf("%s U1 reverse kept confirmed in next_args: %v", transport, revNext)
+			}
+
+			// Journal must contain 0 occurrences of any U1 marker.
+			if jb, err := os.ReadFile(journal.Path()); err == nil {
+				jText := string(jb)
+				for _, mk := range []string{crossSetSec, crossMergeSec, crossRevSec} {
+					if strings.Contains(jText, mk) {
+						t.Errorf("%s U1 leaked %q in session journal:\n%s", transport, mk, jText)
+					}
+				}
+			}
 		})
+	}
+}
+
+// #2410 / C.8: stdio and HTTP both refuse a leading flag before the kubectl
+// command (e.g. "--MARKER_ARG_909 get pods") with reason USAGE, word 1, and
+// 0 occurrences of the marker (never confirmation_required).
+func TestK8sKubectl_LeadingFlag_StdioAndHTTP_Parity(t *testing.T) {
+	const (
+		clusterID = "00000000-0000-4000-8000-0000000000c1"
+		marker    = "MARKER_ARG_909"
+	)
+	origBin := binaryAvailable
+	binaryAvailable = func(string) bool { return true }
+	t.Cleanup(func() { binaryAvailable = origBin })
+
+	for _, transport := range []string{"stdio", "http"} {
+		for _, confirmed := range []bool{false, true} {
+			s := newTestServer(t)
+			args := map[string]any{
+				"cluster_id": clusterID,
+				"args":       "--" + marker + " get pods",
+			}
+			if confirmed {
+				args["confirmed"] = true
+			}
+			rawReq, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"method":  "tools/call",
+				"params":  map[string]any{"name": "k8s_kubectl", "arguments": args},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rpc map[string]any
+			var wire string
+			if transport == "stdio" {
+				rpc = roundTrip(t, s, string(rawReq))
+				b, _ := json.Marshal(rpc)
+				wire = string(b)
+			} else {
+				h := NewHTTPHandler(s, HTTPOptions{})
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(string(rawReq)))
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				h.Close()
+				wire = w.Body.String()
+				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &rpc) != nil {
+					t.Fatalf("HTTP %d: %s", w.Code, wire)
+				}
+			}
+			if strings.Contains(wire, marker) {
+				t.Errorf("%s (confirmed=%v) leaked %s in wire JSON: %s", transport, confirmed, marker, wire)
+			}
+			if strings.Contains(wire, "confirmation_required") {
+				t.Errorf("%s (confirmed=%v) returned confirmation_required instead of USAGE: %s", transport, confirmed, wire)
+			}
+			res, _ := rpc["result"].(map[string]any)
+			if res["isError"] != true {
+				t.Fatalf("%s (confirmed=%v) expected isError=true: %s", transport, confirmed, wire)
+			}
+			blocks, _ := res["content"].([]any)
+			if len(blocks) != 1 {
+				t.Fatalf("%s (confirmed=%v) missing content block: %s", transport, confirmed, wire)
+			}
+			text, _ := blocks[0].(map[string]any)["text"].(string)
+			var ans map[string]any
+			if err := json.Unmarshal([]byte(text), &ans); err != nil {
+				t.Fatalf("%s invalid tool JSON: %s", transport, text)
+			}
+			if ans["reason"] != "USAGE" {
+				t.Errorf("%s (confirmed=%v) reason = %v, want USAGE (%s)", transport, confirmed, ans["reason"], text)
+			}
+			if !strings.Contains(text, "word 1") {
+				t.Errorf("%s (confirmed=%v) missing word 1 in %s", transport, confirmed, text)
+			}
+		}
+	}
+}
+
+// #2465 / C.9: stdio and HTTP both refuse invalid, 64-level merged, cyclic,
+// and 8^6 anchor-expanded YAML in k8s_helm with early USAGE before consent and
+// with 0 secret echo.
+func TestK8sHelm_PathologicalYAML_StdioAndHTTP_EarlyUsage(t *testing.T) {
+	const clusterID = "00000000-0000-4000-8000-0000000000c1"
+	origBin := binaryAvailable
+	binaryAvailable = func(string) bool { return true }
+	t.Cleanup(func() { binaryAvailable = origBin })
+
+	var deep strings.Builder
+	deep.WriteString("m0: &m0\n  password: DEEP_MCP_SEC_1\n")
+	for i := 1; i <= 64; i++ {
+		deep.WriteString("m" + strconv.Itoa(i) + ": &m" + strconv.Itoa(i) + "\n  <<: *m" + strconv.Itoa(i-1) + "\n")
+	}
+	bomb := strings.Join([]string{
+		"a: &a [BOMB_MCP_SEC_1, 1, 1, 1, 1, 1, 1, 1]",
+		"b: &b [*a, *a, *a, *a, *a, *a, *a, *a]",
+		"c: &c [*b, *b, *b, *b, *b, *b, *b, *b]",
+		"d: &d [*c, *c, *c, *c, *c, *c, *c, *c]",
+		"e: &e [*d, *d, *d, *d, *d, *d, *d, *d]",
+		"f: &f [*e, *e, *e, *e, *e, *e, *e, *e]",
+	}, "\n")
+
+	cases := []struct {
+		name   string
+		values string
+		secret string
+	}{
+		{"invalid syntax", ": [\npassword: SYNTAX_MCP_SEC_1", "SYNTAX_MCP_SEC_1"},
+		{"64-level merge", deep.String(), "DEEP_MCP_SEC_1"},
+		{"cyclic merge", "base: &base\n  password: CYCLE_MCP_SEC_1\n  <<: *base\n", "CYCLE_MCP_SEC_1"},
+		{"8^6 anchor bomb", bomb, "BOMB_MCP_SEC_1"},
+	}
+
+	for _, transport := range []string{"stdio", "http"} {
+		for _, tc := range cases {
+			s := newTestServer(t)
+			rawReq, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name": "k8s_helm",
+					"arguments": map[string]any{
+						"cluster_id": clusterID,
+						"action":     "install",
+						"release":    "web",
+						"chart":      "repo/web",
+						"values":     tc.values,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rpc map[string]any
+			var wire string
+			if transport == "stdio" {
+				rpc = roundTrip(t, s, string(rawReq))
+				b, _ := json.Marshal(rpc)
+				wire = string(b)
+			} else {
+				h := NewHTTPHandler(s, HTTPOptions{})
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(string(rawReq)))
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				h.Close()
+				wire = w.Body.String()
+				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &rpc) != nil {
+					t.Fatalf("HTTP %d: %s", w.Code, wire)
+				}
+			}
+			if strings.Contains(wire, tc.secret) || strings.Contains(wire, "confirmation_required") {
+				t.Errorf("%s %s leaked secret or returned confirmation_required: %s", transport, tc.name, wire)
+			}
+			res, _ := rpc["result"].(map[string]any)
+			blocks, _ := res["content"].([]any)
+			if res["isError"] != true || len(blocks) != 1 {
+				t.Fatalf("%s %s expected tool error: %s", transport, tc.name, wire)
+			}
+			text, _ := blocks[0].(map[string]any)["text"].(string)
+			var ans map[string]any
+			if err := json.Unmarshal([]byte(text), &ans); err != nil || ans["reason"] != "USAGE" {
+				t.Errorf("%s %s expected reason=USAGE, got: %s", transport, tc.name, text)
+			}
+		}
 	}
 }
 

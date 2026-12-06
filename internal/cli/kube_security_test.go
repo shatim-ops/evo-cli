@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -180,9 +179,6 @@ func TestD6_KubectlRefusal_FlagsBeforeCommand_CLIAndMCP(t *testing.T) {
 // (stdio and HTTP), while helm itself receives the real unmasked values and
 // benign diagnostic text remains intact.
 func TestD114_HelmMasksSetAndValues_CLIAndMCP(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake helm script uses /bin/sh")
-	}
 	const (
 		mSetPass = "SYNTH_HELM_SETPASS_2465A"
 		mSetURL  = "SYNTH_HELM_SETURL_2465B"
@@ -203,26 +199,16 @@ func TestD114_HelmMasksSetAndValues_CLIAndMCP(t *testing.T) {
 	w, _ := withJSONWorld(t)
 	recFile := filepath.Join(t.TempDir(), "helm-received.txt")
 	modeFile := filepath.Join(t.TempDir(), "helm-mode.txt")
-	helmScript := `
-rec=` + shellQuote(recFile) + `
-mode=$(cat ` + shellQuote(modeFile) + ` 2>/dev/null || echo ok)
-: > "$rec"
-prev=""
-for a in "$@"; do
-  printf '%s\n' "$a" >> "$rec"
-  if [ "$prev" = "-f" ] && [ -f "$a" ]; then
-    cat "$a" >> "$rec"
-  fi
-  prev="$a"
-done
-flat=$(tr '\n' ' ' < "$rec")
-if [ "$mode" = "fail" ]; then
-  echo "Error: UPGRADE FAILED: Invalid value: $flat"
-  exit 1
-fi
-echo "STATUS: deployed ($flat)"
-`
-	putFakeKube(t, helmScript)
+	putFakeKubeHelper(t, fakeKubeConfig{
+		RecordFile:  recFile,
+		ReadDashF:   true,
+		ModeFile:    modeFile,
+		DefaultMode: "ok",
+		IncludeArgs: true,
+		FailPrefix:  "Error: UPGRADE FAILED: Invalid value: ",
+		OKPrefix:    "STATUS: deployed (",
+		OKSuffix:    ")",
+	})
 	srv := parityServers(t)
 
 	valuesYAML := "db:\n  password: " + mValPass + "\ndsn: redis://:" + mValURL + "@cache.example.com:6379/0\nimage:\n  tag: " + benign + "\n"
@@ -353,18 +339,11 @@ func mustMarshal(t *testing.T, v any) string {
 	return string(b)
 }
 
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
 // D114 / #2465: CLI --set (and evo tools call --arg set=...) preserves escaped
 // commas (\,) and brace lists ({...}) in helm's argv without splitting them,
 // masks the full secrets (including tails after commas) in errors and output,
 // and keeps diagnostic text intact.
 func TestD114_HelmCLISetPreservesEscapedCommaAndBraces(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake helm script uses /bin/sh")
-	}
 	const (
 		commaHead = "SYNTH_ESC_HEAD_2465"
 		commaTail = "SYNTH_ESC_TAIL_2465"
@@ -379,21 +358,17 @@ func TestD114_HelmCLISetPreservesEscapedCommaAndBraces(t *testing.T) {
 	w, _ := withJSONWorld(t)
 	argvFile := filepath.Join(t.TempDir(), "helm-argv.txt")
 	modeFile := filepath.Join(t.TempDir(), "helm-set-mode.txt")
-	script := `
-rec=` + shellQuote(argvFile) + `
-mode=$(cat ` + shellQuote(modeFile) + ` 2>/dev/null || echo fail)
-: > "$rec"
-for a in "$@"; do
-  printf 'ARG:%s\n' "$a" >> "$rec"
-done
-flat=$(tr '\n' ' ' < "$rec")
-if [ "$mode" = "fail" ]; then
-  echo "Error: CHART RENDER FAILED: $flat ("` + shellQuote(commaHead+","+commaTail) + `")"
-  exit 1
-fi
-echo "STATUS: deployed $flat ("` + shellQuote(commaHead+","+commaTail) + `")"
-`
-	putFakeKube(t, script)
+	putFakeKubeHelper(t, fakeKubeConfig{
+		RecordFile:   argvFile,
+		RecordPrefix: "ARG:",
+		ModeFile:     modeFile,
+		DefaultMode:  "fail",
+		IncludeArgs:  true,
+		FailPrefix:   "Error: CHART RENDER FAILED: ",
+		FailSuffix:   " (" + commaHead + "," + commaTail + ")",
+		OKPrefix:     "STATUS: deployed ",
+		OKSuffix:     " (" + commaHead + "," + commaTail + ")",
+	})
 
 	checkArgv := func(t *testing.T, label string) {
 		t.Helper()
@@ -466,9 +441,6 @@ echo "STATUS: deployed $flat ("` + shellQuote(commaHead+","+commaTail) + `")"
 // passwords (%2F, %2f, %20, %40) are masked in both literal and decoded forms
 // across CLI, MCP stdio and MCP HTTP.
 func TestD114_HelmChartAndRepoURLRawPercentEncoded_CLIAndMCP(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake helm script uses /bin/sh")
-	}
 	const (
 		rawRepo  = "R%2fSEC%2FPASS%20A%401"
 		decRepo  = "R/SEC/PASS A@1"
@@ -479,7 +451,12 @@ func TestD114_HelmChartAndRepoURLRawPercentEncoded_CLIAndMCP(t *testing.T) {
 	chartURL := "https://ops:" + rawChart + "@203.0.113.7/charts/web-1.0.tgz"
 
 	w, _ := withJSONWorld(t)
-	putFakeKube(t, `echo "helm fetch failed: $* (`+decRepo+` / `+decChart+`)"; exit 1`)
+	putFakeKubeHelper(t, fakeKubeConfig{
+		DefaultMode: "fail",
+		IncludeArgs: true,
+		FailPrefix:  "helm fetch failed: ",
+		FailSuffix:  " (" + decRepo + " / " + decChart + ")",
+	})
 	srv := parityServers(t)
 
 	assertClean := func(t *testing.T, where, text string) {
@@ -516,9 +493,6 @@ func TestD114_HelmChartAndRepoURLRawPercentEncoded_CLIAndMCP(t *testing.T) {
 // never echo back through child kubectl across CLI (human & --json), MCP stdio
 // and MCP HTTP in both Russian and English.
 func TestD6_KubectlUnknownVerbAndOutputFormat_NoEcho_CLIAndMCP(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake kubectl script uses /bin/sh")
-	}
 	const (
 		badVerb = "SYNTH_BADVERB_2410X"
 		badFmt  = "SYNTH_BADFMT_2410Y"
@@ -531,7 +505,11 @@ func TestD6_KubectlUnknownVerbAndOutputFormat_NoEcho_CLIAndMCP(t *testing.T) {
 			i18n.SetLang(lang)
 			w, _ := withJSONWorld(t)
 			// If child kubectl ever ran on these, it would echo every argument back.
-			putFakeKube(t, `echo "CHILD_ECHO: $*"; exit 1`)
+			putFakeKubeHelper(t, fakeKubeConfig{
+				DefaultMode: "fail",
+				IncludeArgs: true,
+				FailPrefix:  "CHILD_ECHO: ",
+			})
 			srv := parityServers(t)
 
 			assertClean := func(t *testing.T, where, text string) {
@@ -590,9 +568,6 @@ func TestD6_KubectlUnknownVerbAndOutputFormat_NoEcho_CLIAndMCP(t *testing.T) {
 // k8s_helm values YAML (and set) are masked across CLI (RU human and --json)
 // and MCP (stdio and HTTP).
 func TestD114_HelmValues_APITokenAndCasingKeys_CLIAndMCP(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake helm script uses /bin/sh")
-	}
 	const (
 		cAPITok   = "CANARY_YAML_TOK_3"
 		cAuthTok  = "CANARY_YAML_AUTH_4"
@@ -607,19 +582,13 @@ func TestD114_HelmValues_APITokenAndCasingKeys_CLIAndMCP(t *testing.T) {
 	i18n.SetLang(i18n.RU)
 
 	w, _ := withJSONWorld(t)
-	helmScript := `
-prev=""
-vals=""
-for a in "$@"; do
-  if [ "$prev" = "-f" ] && [ -f "$a" ]; then
-    vals=$(tr '\n' ' ' < "$a")
-  fi
-  prev="$a"
-done
-echo "Error: helm render failed: $vals ($*)" >&2
-exit 1
-`
-	putFakeKube(t, helmScript)
+	putFakeKubeHelper(t, fakeKubeConfig{
+		DefaultMode:  "fail",
+		ReadDashF:    true,
+		IncludeArgs:  true,
+		FailToStderr: true,
+		FailPrefix:   "Error: helm render failed: ",
+	})
 	srv := parityServers(t)
 
 	valuesYAML := strings.Join([]string{
@@ -675,9 +644,6 @@ exit 1
 // #2465: chart URLs containing unencoded '/', '?' and '#' in the userinfo
 // password are masked in CLI and MCP stdio output.
 func TestD114_HelmChartUnencodedSlashQueryHash_CLIAndStdio(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake helm script uses /bin/sh")
-	}
 	const (
 		slashPass = "Ab/Cd+Ef_B64PASS"
 		qhPass    = "p?q#r_QHPASS"
@@ -686,7 +652,11 @@ func TestD114_HelmChartUnencodedSlashQueryHash_CLIAndStdio(t *testing.T) {
 	chart2 := "https://ops:" + qhPass + "@203.0.113.7/app"
 
 	w, _ := withJSONWorld(t)
-	putFakeKube(t, `echo "Error: chart fetch failed: $*"; exit 1`)
+	putFakeKubeHelper(t, fakeKubeConfig{
+		DefaultMode: "fail",
+		IncludeArgs: true,
+		FailPrefix:  "Error: chart fetch failed: ",
+	})
 	srv := parityServers(t)
 
 	for _, tc := range []struct {
@@ -720,16 +690,16 @@ func TestD114_HelmChartUnencodedSlashQueryHash_CLIAndStdio(t *testing.T) {
 // '- value: |' before 'name:' and valid YAML '<<' merge pairs, while keeping
 // non-secret env entries max_tokens=4096 and public_key unmasked.
 func TestD114_HelmYAMLOrdersMergeAndMaxTokensControl_CLIAndMCP(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake helm script uses /bin/sh")
-	}
 	const (
 		brokenSec = "CANARY_E2E_BROKEN_FIRST_91"
 		mergeSec  = "CANARY_E2E_MERGE_PAIR_92"
 		pubVal    = "ssh-ed25519-E2E_PUB_93"
 	)
 	w, _ := withJSONWorld(t)
-	putFakeKube(t, `echo "render summary: `+brokenSec+` | `+mergeSec+` | max=4096 | pub=`+pubVal+`"; exit 1`)
+	putFakeKubeHelper(t, fakeKubeConfig{
+		DefaultMode: "fail",
+		FixedFail:   "render summary: " + brokenSec + " | " + mergeSec + " | max=4096 | pub=" + pubVal,
+	})
 	srv := parityServers(t)
 
 	brokenYAML := strings.Join([]string{
@@ -751,18 +721,19 @@ func TestD114_HelmYAMLOrdersMergeAndMaxTokensControl_CLIAndMCP(t *testing.T) {
 		"    value: " + pubVal,
 	}, "\n")
 
-	// 1. Broken YAML with '- value: |' before 'name:'.
-	_, bOut, bErr := runCLI(t, "", "--yes", "k8s", "helm", addonClusterID, "install", "--release", "web", "--chart", "bitnami/nginx", "--values", brokenYAML)
-	if strings.Contains(bOut+bErr, brokenSec) || !strings.Contains(bOut+bErr, "[redacted]") {
-		t.Errorf("cli broken YAML value-before-name leaked:\n%s", bOut+bErr)
+	// 1. Broken YAML with '- value: |' before 'name:': refused early with USAGE
+	//    before running helm and without echoing the secret.
+	bCode, bOut, bErr := runCLI(t, "", "--yes", "k8s", "helm", addonClusterID, "install", "--release", "web", "--chart", "bitnami/nginx", "--values", brokenYAML)
+	if bCode != clerrors.ExitCode(clerrors.New(clerrors.CodeUsage, "", "")) || strings.Contains(bOut+bErr, brokenSec) {
+		t.Errorf("cli broken YAML expected USAGE without secret echo (code=%d):\n%s\n%s", bCode, bOut, bErr)
 	}
 	forgetRun(w)
 	bStdio := string(stdioRaw(t, srv.stdio, "k8s_helm", map[string]any{
 		"cluster_id": addonClusterID, "action": "install", "release": "web", "chart": "bitnami/nginx",
-		"values": brokenYAML, "confirmed": true,
+		"values": brokenYAML,
 	}))
-	if strings.Contains(bStdio, brokenSec) || !strings.Contains(bStdio, "[redacted]") {
-		t.Errorf("mcp stdio broken YAML value-before-name leaked:\n%s", bStdio)
+	if !strings.Contains(bStdio, "USAGE") || strings.Contains(bStdio, brokenSec) || strings.Contains(bStdio, "confirmation_required") {
+		t.Errorf("mcp stdio broken YAML expected early USAGE without secret echo:\n%s", bStdio)
 	}
 	forgetRun(w)
 
@@ -801,25 +772,16 @@ func TestD114_HelmYAMLOrdersMergeAndMaxTokensControl_CLIAndMCP(t *testing.T) {
 // entire response (output, error diagnostics, JSON envelope and stderr) on CLI
 // --json, MCP stdio and MCP HTTP.
 func TestD114_KubectlTrueFalseNullStringLiterals_CLIAndMCP(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake kubectl script uses /bin/sh")
-	}
 	w, _ := withJSONWorld(t)
 	argvFile := filepath.Join(t.TempDir(), "kubectl.argv")
 	modeFile := filepath.Join(t.TempDir(), "kubectl.fail")
-	t.Setenv("TEST_KUBE_ARGV", argvFile)
-	t.Setenv("TEST_KUBE_FAIL", modeFile)
-	putFakeKube(t, `
-: > "$TEST_KUBE_ARGV"
-for a in "$@"; do
-  printf '%s\n' "$a" >> "$TEST_KUBE_ARGV"
-done
-if [ -f "$TEST_KUBE_FAIL" ]; then
-  echo "Error from server: invalid literals pass=true key=false tok=null"
-  exit 1
-fi
-echo "applied literals: pass=true key=false tok=null mode=live"
-`)
+	putFakeKubeHelper(t, fakeKubeConfig{
+		RecordFile:  argvFile,
+		ModeFile:    modeFile,
+		DefaultMode: "ok",
+		FixedOK:     "applied literals: pass=true key=false tok=null mode=live",
+		FixedFail:   "Error from server: invalid literals pass=true key=false tok=null",
+	})
 	srv := parityServers(t)
 
 	rawArgs := "set env deploy/web DB_PASSWORD=true --from-literal=api_key=false --env=SECRET_TOKEN=null"
@@ -919,11 +881,13 @@ echo "applied literals: pass=true key=false tok=null mode=live"
 // with USAGE before asking for consent and without echoing the verb across CLI,
 // stdio and HTTP.
 func TestD6_KubectlExplainPlaintextAndUnknownVerbBeforeConsent(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake kubectl script uses /bin/sh")
-	}
 	w, _ := withJSONWorld(t)
-	putFakeKube(t, `echo "KIND: Pod VERSION: v1 ($*)"`)
+	putFakeKubeHelper(t, fakeKubeConfig{
+		DefaultMode: "ok",
+		IncludeArgs: true,
+		OKPrefix:    "KIND: Pod VERSION: v1 (",
+		OKSuffix:    ")",
+	})
 	srv := parityServers(t)
 
 	for _, fmtName := range []string{"plaintext", "plaintext-openapiv2"} {
@@ -946,6 +910,23 @@ func TestD6_KubectlExplainPlaintextAndUnknownVerbBeforeConsent(t *testing.T) {
 		}
 		forgetRun(w)
 	}
+
+	// kubectl kustomize . -o manifest.yaml takes an output file path (not a
+	// printer format) and succeeds across CLI and MCP stdio (A.4).
+	kCode, kOut, kErr := runCLI(t, "", "--yes", "k8s", "kubectl", addonClusterID, "kustomize", ".", "-o", "manifest.yaml")
+	if kCode != 0 || !strings.Contains(kOut, "manifest.yaml") {
+		t.Errorf("cli kustomize . -o manifest.yaml failed (exit=%d): %s %s", kCode, kOut, kErr)
+	}
+	forgetRun(w)
+	kStdio, _ := roDecode(t, stdioRaw(t, srv.stdio, "k8s_kubectl", map[string]any{
+		"cluster_id": addonClusterID,
+		"args":       "kustomize . -o manifest.yaml",
+		"confirmed":  true,
+	}))
+	if kStdio.isErr || !strings.Contains(kStdio.text, "manifest.yaml") {
+		t.Errorf("mcp stdio kustomize . -o manifest.yaml failed: %+v", kStdio)
+	}
+	forgetRun(w)
 
 	// Unknown verb WITHOUT --yes / WITHOUT confirmed: must fail immediately
 	// with USAGE (no confirmation_required, no echo).
@@ -971,5 +952,75 @@ func TestD6_KubectlExplainPlaintextAndUnknownVerbBeforeConsent(t *testing.T) {
 	if httpU["status"] != "error" || httpU["reason"] != "USAGE" || strings.Contains(rawHTTPU, "confirmation_required") || strings.Contains(rawHTTPU, unknownVerb) {
 		t.Errorf("mcp http without confirmed did not refuse unknown verb with USAGE before consent: %s", rawHTTPU)
 	}
+	forgetRun(w)
+}
+
+// #2465 / B.5: Unicode/IDN and non-ASCII/tilde hosts in helm URLs (repo_url,
+// values, set) mask passwords in helm output and errors across CLI, MCP stdio
+// and MCP HTTP, while keeping benign :8443/@team.io intact.
+func TestD114_HelmIDNAndTildeHostURLPasswords_CLIAndMCP(t *testing.T) {
+	const (
+		idnSec1   = "IDNSECRET1"
+		idnSec2   = "IDNSECRET2"
+		tildeSec3 = "TILDESEC3"
+		safeURL   = "https://charts.example.com:8443/packages/@team.io/chart.tgz"
+	)
+	w, _ := withJSONWorld(t)
+	putFakeKubeHelper(t, fakeKubeConfig{
+		DefaultMode: "fail",
+		ReadDashF:   true,
+		IncludeArgs: true,
+		FailPrefix:  "Error: helm failed: ",
+		FailSuffix:  " safe=" + safeURL,
+	})
+	srv := parityServers(t)
+
+	valuesYAML := "upstream: https://ops:" + idnSec2 + "@bücher.example/charts\n"
+	setArg := "mirror=https://ops:" + tildeSec3 + "@my~host.example/charts"
+	repoURL := "https://ops:" + idnSec1 + "@чарты.рф/stable"
+
+	assertClean := func(t *testing.T, where, text string) {
+		t.Helper()
+		for _, sec := range []string{idnSec1, idnSec2, tildeSec3} {
+			if strings.Contains(text, sec) {
+				t.Errorf("%s leaked IDN/tilde URL password %q in:\n%s", where, sec, text)
+			}
+		}
+		if !strings.Contains(text, safeURL) || !strings.Contains(text, "[redacted]") {
+			t.Errorf("%s lost safeURL or [redacted]:\n%s", where, text)
+		}
+	}
+
+	_, out, errOut := runCLI(t, "", "--yes", "k8s", "helm", addonClusterID, "install",
+		"--release", "web", "--chart", "repo/web", "--repo-url", repoURL,
+		"--values", valuesYAML, "--set", setArg)
+	assertClean(t, "cli", out+errOut)
+	forgetRun(w)
+
+	stdioText := string(stdioRaw(t, srv.stdio, "k8s_helm", map[string]any{
+		"cluster_id": addonClusterID,
+		"action":     "install",
+		"release":    "web",
+		"chart":      "repo/web",
+		"repo_url":   repoURL,
+		"values":     valuesYAML,
+		"set":        []any{setArg},
+		"confirmed":  true,
+	}))
+	assertClean(t, "mcp stdio", stdioText)
+	forgetRun(w)
+
+	// HTTP with IDN/tilde passwords inside values and set (omit repo_url so
+	// helm runs upgrade --install with -f values and --set directly).
+	httpText := mustMarshal(t, httpDetails(t, srv.http, "k8s_helm", map[string]any{
+		"cluster_id": addonClusterID,
+		"action":     "install",
+		"release":    "web",
+		"chart":      "repo/web",
+		"values":     "primary: https://ops:" + idnSec1 + "@чарты.рф/stable\n" + valuesYAML,
+		"set":        []any{setArg},
+		"confirmed":  true,
+	}))
+	assertClean(t, "mcp http", httpText)
 	forgetRun(w)
 }

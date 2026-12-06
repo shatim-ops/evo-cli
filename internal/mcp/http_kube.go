@@ -157,7 +157,7 @@ func kubectlCheck(fields []string, allowSecrets bool, w wording) error {
 				if strings.Contains(strings.ToLower(val), "file") {
 					return fmt.Errorf("k8s_kubectl %s: output format in word %d reads a file on the MCP server; use -o json, -o yaml, -o wide or -o name", w.where, word)
 				}
-				if !kubetools.ValidOutputFormat(val) {
+				if verb != "kustomize" && !kubetools.ValidOutputFormat(val) {
 					return fmt.Errorf("k8s_kubectl %s: unknown output format in word %d; use -o json, -o yaml, -o wide or -o name", w.where, word)
 				}
 				outputs = append(outputs, outputArg{val: val, word: word})

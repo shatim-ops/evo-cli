@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -31,6 +32,10 @@ import (
 // Tests of the Russian output (ru_test.go, docs/commands.md) set the
 // language themselves.
 func TestMain(m *testing.M) {
+	if cfgPath := os.Getenv("EVO_TEST_FAKE_KUBE_CFG"); cfgPath != "" {
+		runCLIFakeKubeHelper(cfgPath)
+		return
+	}
 	i18n.SetLang("en")
 	// No test opens a browser or signs in to Cloud.ru: evo login of a test
 	// that sets no world (setupCLI, the world of B-2) ends at a discovery
@@ -61,6 +66,124 @@ func TestMain(m *testing.M) {
 		}
 	}
 	os.Exit(code)
+}
+
+type fakeKubeConfig struct {
+	RecordFile   string `json:"record_file"`
+	RecordPrefix string `json:"record_prefix"`
+	ReadDashF    bool   `json:"read_dash_f"`
+	ModeFile     string `json:"mode_file"`
+	DefaultMode  string `json:"default_mode"`
+	OKPrefix     string `json:"ok_prefix"`
+	OKSuffix     string `json:"ok_suffix"`
+	FailPrefix   string `json:"fail_prefix"`
+	FailSuffix   string `json:"fail_suffix"`
+	FailToStderr bool   `json:"fail_to_stderr"`
+	FixedOK      string `json:"fixed_ok"`
+	FixedFail    string `json:"fixed_fail"`
+	IncludeArgs  bool   `json:"include_args"`
+}
+
+func runCLIFakeKubeHelper(cfgPath string) {
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	var cfg fakeKubeConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	args := os.Args[1:]
+	var lines []string
+	for i, a := range args {
+		lines = append(lines, cfg.RecordPrefix+a)
+		if cfg.ReadDashF && i > 0 && args[i-1] == "-f" {
+			if b, rerr := os.ReadFile(a); rerr == nil {
+				lines = append(lines, string(b))
+			}
+		}
+	}
+	if cfg.RecordFile != "" {
+		content := strings.Join(lines, "\n")
+		if len(lines) > 0 {
+			content += "\n"
+		}
+		_ = os.WriteFile(cfg.RecordFile, []byte(content), 0o600)
+	}
+	mode := cfg.DefaultMode
+	if mode == "" {
+		mode = "ok"
+	}
+	if cfg.ModeFile != "" {
+		if b, rerr := os.ReadFile(cfg.ModeFile); rerr == nil {
+			if s := strings.TrimSpace(string(b)); s != "" {
+				mode = s
+			}
+		}
+	}
+	flat := strings.ReplaceAll(strings.Join(lines, " "), "\n", " ")
+	if !cfg.IncludeArgs {
+		flat = ""
+	}
+	if mode == "fail" || mode == "1" {
+		msg := cfg.FixedFail
+		if msg == "" {
+			msg = cfg.FailPrefix + flat + cfg.FailSuffix
+		}
+		if cfg.FailToStderr {
+			fmt.Fprintln(os.Stderr, msg)
+		} else {
+			fmt.Println(msg)
+		}
+		os.Exit(1)
+	}
+	msg := cfg.FixedOK
+	if msg == "" {
+		msg = cfg.OKPrefix + flat + cfg.OKSuffix
+	}
+	fmt.Println(msg)
+	os.Exit(0)
+}
+
+func putFakeKubeHelper(t *testing.T, cfg fakeKubeConfig) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	cfgBytes, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "fake-kube.json")
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	for _, name := range []string{"kubectl", "helm"} {
+		dst := filepath.Join(dir, name+ext)
+		if runtime.GOOS != "windows" {
+			if err := os.Symlink(exe, dst); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.Link(exe, dst); err != nil {
+			b, rerr := os.ReadFile(exe)
+			if rerr != nil {
+				t.Fatal(rerr)
+			}
+			if werr := os.WriteFile(dst, b, 0o755); werr != nil {
+				t.Fatal(werr)
+			}
+		}
+	}
+	t.Setenv("EVO_TEST_FAKE_KUBE_CFG", cfgPath)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 func TestHandleError_WrappedCLIErrorKeepsHint(t *testing.T) {

@@ -11,8 +11,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -47,9 +46,6 @@ func TestK8sHelm_RefusalDoesNotRepeatTheValue(t *testing.T) {
 // preview, error, success (CLI ok and MCP deploying) and stopped_at_limit
 // answers, while handing the unmasked values to helm/kubectl on disk.
 func TestD114_KubeMasksSetAndValuesSecretsInOutput(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake helm/kubectl in kubeWorld use /bin/sh")
-	}
 	const (
 		mSetPass = "MARKER_SET_PASS_2465A"
 		mSetURL  = "MARKER_SET_URL_2465B"
@@ -86,32 +82,30 @@ func TestD114_KubeMasksSetAndValuesSecretsInOutput(t *testing.T) {
 		return m
 	}
 
-	dumpScript := `
-rec="$KUBE_ARGS/received"
-: > "$rec"
-prev=""
-for a in "$@"; do
-  printf '%s\n' "$a" >> "$rec"
-  if [ "$prev" = "-f" ] && [ -f "$a" ]; then
-    cat "$a" >> "$rec"
-  fi
-  prev="$a"
-done
-`
-
 	t.Run("helm preview, error and success", func(t *testing.T) {
-		modeFile := filepath.Join(t.TempDir(), "mode")
-		script := dumpScript + `
-mode=$(cat "` + modeFile + `" 2>/dev/null || echo ok)
-flat=$(tr '\n' ' ' < "$rec")
-if [ "$mode" = "fail" ]; then
-  echo "Error: INSTALLATION FAILED: $flat"
-  exit 1
-fi
-echo "STATUS: deployed ($flat)"
-`
-		r := kubeWorld(t, script)
-		recPath := filepath.Join(os.Getenv("KUBE_ARGS"), "received")
+		r := budgetAPIRegistry(t, &faultAPI{})
+		origHelm := runHelm
+		t.Cleanup(func() { runHelm = origHelm })
+
+		mode := "ok"
+		var gotOnDisk string
+		runHelm = func(_ context.Context, _ string, _ time.Duration, args ...string) (string, error) {
+			var parts []string
+			for i, a := range args {
+				parts = append(parts, a)
+				if i > 0 && args[i-1] == "-f" {
+					if b, err := os.ReadFile(a); err == nil {
+						parts = append(parts, string(b))
+					}
+				}
+			}
+			gotOnDisk = strings.Join(parts, "\n")
+			flat := strings.ReplaceAll(gotOnDisk, "\n", " ")
+			if mode == "fail" {
+				return "Error: INSTALLATION FAILED: " + flat, errors.New("exit status 1")
+			}
+			return "STATUS: deployed (" + flat + ")", nil
+		}
 
 		// 1. Preview (without confirmed): no marker in preview.
 		text, isErr := r.handlers["k8s_helm"](context.Background(), baseArgs(false))
@@ -121,9 +115,7 @@ echo "STATUS: deployed ($flat)"
 		assertNoMarker(t, "preview", text)
 
 		// 2. Failure quoting values and set: markers masked, error text and benign value stay.
-		if err := os.WriteFile(modeFile, []byte("fail"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		mode = "fail"
 		text, isErr = r.handlers["k8s_helm"](context.Background(), baseArgs(true))
 		if !isErr {
 			t.Fatalf("expected failure, got: %s", text)
@@ -134,9 +126,7 @@ echo "STATUS: deployed ($flat)"
 		}
 
 		// 3. CLI unbudgeted success: markers masked in output, helm received real values on disk.
-		if err := os.WriteFile(modeFile, []byte("ok"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		mode = "ok"
 		text, isErr = r.handlers["k8s_helm"](context.Background(), baseArgs(true))
 		var ans map[string]any
 		if err := json.Unmarshal([]byte(text), &ans); err != nil || isErr || ans["status"] != "ok" {
@@ -146,12 +136,8 @@ echo "STATUS: deployed ($flat)"
 		if !strings.Contains(ans["output"].(string), "STATUS: deployed") || !strings.Contains(ans["output"].(string), benign) {
 			t.Errorf("helm success output missing status or benign text: %s", text)
 		}
-		gotOnDisk, err := os.ReadFile(recPath)
-		if err != nil {
-			t.Fatal(err)
-		}
 		for _, mk := range markers {
-			if !strings.Contains(string(gotOnDisk), mk) {
+			if !strings.Contains(gotOnDisk, mk) {
 				t.Errorf("helm binary did not receive real secret %q on disk:\n%s", mk, gotOnDisk)
 			}
 		}
@@ -304,8 +290,11 @@ echo "STATUS: deployed ($flat)"
 			t.Errorf("direct helmAtLimit kept confirmed after stripping URL userinfo: %v", uNext)
 		}
 
-		// 4) Broken YAML with quoted "true", 'false', "null" under secret keys:
-		//    masked in output, stripped from next_args.values, and confirmed dropped.
+		// 4) Broken YAML (including single-line flow mapping db: {password: ...})
+		//    in direct helmAtLimit strips values and drops confirmed; through
+		//    k8s_helm it is refused early with USAGE without echoing secrets,
+		//    while valid YAML with quoted "true"/"false"/"null" masks them at
+		//    stopped_at_limit.
 		brokenBoolLimit := helmAtLimit(
 			"Error: invalid values: tok=true secret=false pass=null",
 			"repo add",
@@ -319,27 +308,6 @@ echo "STATUS: deployed ($flat)"
 				"confirmed":  true,
 			},
 		)
-		// Through full k8s_helm handler at repo add budget limit so MaskText + helmAtLimit both run:
-		runHelm = func(_ context.Context, _ string, _ time.Duration, _ ...string) (string, error) {
-			return "repo error: tok=true secret=false pass=null", fmt.Errorf("helm timed out: %w", context.DeadlineExceeded)
-		}
-		bbText, bbIsErr := r.handlers["k8s_helm"](context.Background(), map[string]any{
-			"cluster_id": faultCluster,
-			"action":     "install",
-			"release":    "web",
-			"chart":      "https://charts.example.com:8443/packages/@team.io/chart.tgz",
-			"repo_url":   "https://charts.example.com:8443/repo?maintainer=ops@example.com",
-			"values":     "api_token: \"true\"\nclient_secret: 'false'\ndb_password: \"null\"\ncorrupt: [unclosed\n",
-			"confirmed":  true,
-		})
-		if bbIsErr {
-			t.Fatalf("k8s_helm broken quoted bools returned error: %s", bbText)
-		}
-		for _, tok := range []string{"true", "false", "null"} {
-			if strings.Contains(bbText, tok) {
-				t.Errorf("broken YAML quoted %q leaked in full stopped_at_limit JSON: %s", tok, bbText)
-			}
-		}
 		bbNext, _ := brokenBoolLimit["next_args"].(map[string]any)
 		if _, hasVals := bbNext["values"]; hasVals {
 			t.Errorf("cleanHelmNextArgs kept broken YAML with quoted bool/null secrets: %v", bbNext)
@@ -349,6 +317,101 @@ echo "STATUS: deployed ($flat)"
 		}
 		if bbNext["chart"] != "https://charts.example.com:8443/packages/@team.io/chart.tgz" {
 			t.Errorf("cleanHelmNextArgs stripped safe port+@ chart URL: %v", bbNext)
+		}
+
+		// Single-line flow mapping db: {password: ...} (broken/unclosed) in
+		// direct helmAtLimit must strip values and drop confirmed.
+		const flowSec = "MARKER_FLOW_SINGLE_2465"
+		flowLimit := helmAtLimit("fetching repo", "repo add", map[string]any{
+			"cluster_id": faultCluster,
+			"action":     "install",
+			"release":    "web",
+			"chart":      "repo/web",
+			"repo_url":   "https://charts.example.com",
+			"values":     "db: {password: " + flowSec,
+			"confirmed":  true,
+		})
+		flowJSON := toJSON(flowLimit)
+		if strings.Contains(flowJSON, flowSec) {
+			t.Errorf("helmAtLimit leaked single-line flow secret: %s", flowJSON)
+		}
+		fNext, _ := flowLimit["next_args"].(map[string]any)
+		if _, hasVals := fNext["values"]; hasVals {
+			t.Errorf("cleanHelmNextArgs kept single-line flow secret YAML: %v", fNext)
+		}
+		if _, hasConf := fNext["confirmed"]; hasConf {
+			t.Errorf("helmAtLimit kept confirmed after stripping single-line flow YAML: %v", fNext)
+		}
+
+		// Cross-source values (name: API_TOKEN) + set (env[0].value=SECRET) at
+		// repo add budget limit: masked in output, stripped from next_args.set,
+		// and confirmed dropped.
+		const crossSec = "MARKER_CROSS_VALSET_2465"
+		runHelm = func(_ context.Context, _ string, _ time.Duration, _ ...string) (string, error) {
+			return "repo add progress: " + crossSec, fmt.Errorf("helm timed out: %w", context.DeadlineExceeded)
+		}
+		csText, csIsErr := r.handlers["k8s_helm"](context.Background(), map[string]any{
+			"cluster_id": faultCluster,
+			"action":     "install",
+			"release":    "web",
+			"chart":      "repo/web",
+			"repo_url":   "https://charts.example.com",
+			"values":     "env:\n  - name: API_TOKEN\n",
+			"set":        []any{"env[0].value=" + crossSec, "replicaCount=2"},
+			"confirmed":  true,
+		})
+		if csIsErr {
+			t.Fatalf("k8s_helm cross-source stopped_at_limit returned error: %s", csText)
+		}
+		if strings.Contains(csText, crossSec) {
+			t.Errorf("cross-source values+set secret leaked in stopped_at_limit JSON: %s", csText)
+		}
+		var csAns map[string]any
+		if err := json.Unmarshal([]byte(csText), &csAns); err != nil {
+			t.Fatal(err)
+		}
+		csNext, _ := csAns["next_args"].(map[string]any)
+		if _, hasConf := csNext["confirmed"]; hasConf {
+			t.Errorf("cross-source values+set kept confirmed in next_args: %v", csNext)
+		}
+		if gotSet := helmSetArgs(csNext["set"]); len(gotSet) != 1 || gotSet[0] != "replicaCount=2" {
+			t.Errorf("cross-source next_args.set = %v, want [replicaCount=2]", gotSet)
+		}
+
+		// Through full k8s_helm handler: broken YAML is refused early with USAGE
+		// (0 secret echo), and valid YAML with quoted "true"/"false"/"null" masks
+		// them at repo add budget limit.
+		bbBrokenText, bbBrokenErr := r.handlers["k8s_helm"](context.Background(), map[string]any{
+			"cluster_id": faultCluster,
+			"action":     "install",
+			"release":    "web",
+			"chart":      "https://charts.example.com:8443/packages/@team.io/chart.tgz",
+			"repo_url":   "https://charts.example.com:8443/repo?maintainer=ops@example.com",
+			"values":     "api_token: \"true\"\nclient_secret: 'false'\ndb_password: \"null\"\ncorrupt: [unclosed\n",
+			"confirmed":  true,
+		})
+		if !bbBrokenErr || !strings.Contains(bbBrokenText, `"USAGE"`) {
+			t.Fatalf("k8s_helm broken YAML expected early USAGE refusal, got isErr=%v: %s", bbBrokenErr, bbBrokenText)
+		}
+		runHelm = func(_ context.Context, _ string, _ time.Duration, _ ...string) (string, error) {
+			return "repo error: tok=true secret=false pass=null", fmt.Errorf("helm timed out: %w", context.DeadlineExceeded)
+		}
+		bbText, bbIsErr := r.handlers["k8s_helm"](context.Background(), map[string]any{
+			"cluster_id": faultCluster,
+			"action":     "install",
+			"release":    "web",
+			"chart":      "https://charts.example.com:8443/packages/@team.io/chart.tgz",
+			"repo_url":   "https://charts.example.com:8443/repo?maintainer=ops@example.com",
+			"values":     "api_token: \"true\"\nclient_secret: 'false'\ndb_password: \"null\"\n",
+			"confirmed":  true,
+		})
+		if bbIsErr {
+			t.Fatalf("k8s_helm valid quoted bools returned error: %s", bbText)
+		}
+		for _, tok := range []string{"true", "false", "null"} {
+			if strings.Contains(bbText, tok) {
+				t.Errorf("valid YAML quoted %q leaked in full stopped_at_limit JSON: %s", tok, bbText)
+			}
 		}
 
 		// Stopped during helm status read with stray sensitive args: full JSON has zero markers and no confirmed.
@@ -397,16 +460,21 @@ echo "STATUS: deployed ($flat)"
 		}
 	})
 
-	t.Run("kubectl commas, braces, flags before set env, run --env and --docker-password", func(t *testing.T) {
-		r := kubeWorld(t, `echo "applied: $*"; exit 1`)
+	t.Run("kubectl commas, braces, flags before env, run --env and --docker-password", func(t *testing.T) {
+		r := budgetAPIRegistry(t, &faultAPI{})
+		origKubectl := runKubectl
+		t.Cleanup(func() { runKubectl = origKubectl })
+		runKubectl = func(_ context.Context, _, _ string, _ time.Duration, args ...string) (string, error) {
+			return "applied: " + strings.Join(args, " "), errors.New("exit status 1")
+		}
 		for _, tc := range []struct {
 			name    string
 			rawArgs string
 			parts   []string
 		}{
 			{
-				name:    "from-literal and set env after flags with commas and braces",
-				rawArgs: "-n prod set -c app env deploy/web DB_PASSWORD=K_PART1,K_PART2 --from-literal=password={K_B1,K_B2}",
+				name:    "from-literal and set env with flags between set and env",
+				rawArgs: "set -n prod -c app env deploy/web DB_PASSWORD=K_PART1,K_PART2 --from-literal=password={K_B1,K_B2}",
 				parts:   []string{"K_PART1", "K_PART2", "K_B1", "K_B2"},
 			},
 			{
@@ -433,6 +501,77 @@ echo "STATUS: deployed ($flat)"
 			}
 		}
 	})
+}
+
+// #2410 / #2465: k8s_kubectl refuses a leading flag before the command with
+// USAGE (word 1) without echoing the marker, and k8s_helm refuses invalid,
+// deep, cyclic or anchor-bloated YAML early with USAGE before consent.
+func TestKube_LeadingFlagAndInvalidYAMLEarlyUsage(t *testing.T) {
+	r := newTestServer(t)
+
+	// 1. k8s_kubectl with leading flag: USAGE + word 1 + 0 marker echo (with or without confirmed).
+	const marker = "MARKER_ARG_909"
+	for _, confirmed := range []bool{false, true} {
+		args := map[string]any{"cluster_id": faultCluster, "args": "--" + marker + " get pods"}
+		if confirmed {
+			args["confirmed"] = true
+		}
+		m, text, isErr := callNamed(t, r, "k8s_kubectl", args)
+		if !isErr || m["reason"] != "USAGE" {
+			t.Fatalf("leading flag (confirmed=%v): want USAGE, got isErr=%v: %s", confirmed, isErr, text)
+		}
+		if strings.Contains(text, marker) || strings.Contains(text, "confirmation_required") {
+			t.Errorf("leading flag (confirmed=%v) leaked marker or asked for consent: %s", confirmed, text)
+		}
+		if !strings.Contains(text, "word 1") {
+			t.Errorf("leading flag (confirmed=%v) missing word 1: %s", confirmed, text)
+		}
+	}
+
+	// 2. k8s_helm invalid/deep/cyclic/bloated YAML: USAGE before consent, 0 secret echo.
+	var deep strings.Builder
+	deep.WriteString("m0: &m0\n  password: DEEP_YAML_SEC_1\n")
+	for i := 1; i <= 64; i++ {
+		deep.WriteString("m" + strconv.Itoa(i) + ": &m" + strconv.Itoa(i) + "\n  <<: *m" + strconv.Itoa(i-1) + "\n")
+	}
+	bomb := strings.Join([]string{
+		"a: &a [BOMB_SEC_1, 1, 1, 1, 1, 1, 1, 1]",
+		"b: &b [*a, *a, *a, *a, *a, *a, *a, *a]",
+		"c: &c [*b, *b, *b, *b, *b, *b, *b, *b]",
+		"d: &d [*c, *c, *c, *c, *c, *c, *c, *c]",
+		"e: &e [*d, *d, *d, *d, *d, *d, *d, *d]",
+		"f: &f [*e, *e, *e, *e, *e, *e, *e, *e]",
+	}, "\n")
+	for _, tc := range []struct {
+		name   string
+		values string
+		secret string
+	}{
+		{"invalid syntax", ": [\npassword: SYNTAX_SEC_1", "SYNTAX_SEC_1"},
+		{"64-level merge", deep.String(), "DEEP_YAML_SEC_1"},
+		{"cyclic merge", "base: &base\n  password: CYCLE_SEC_1\n  <<: *base\n", "CYCLE_SEC_1"},
+		{"8^6 anchor bomb", bomb, "BOMB_SEC_1"},
+	} {
+		for _, confirmed := range []bool{false, true} {
+			args := map[string]any{
+				"cluster_id": faultCluster,
+				"action":     "install",
+				"release":    "web",
+				"chart":      "repo/web",
+				"values":     tc.values,
+			}
+			if confirmed {
+				args["confirmed"] = true
+			}
+			m, text, isErr := callNamed(t, r, "k8s_helm", args)
+			if !isErr || m["reason"] != "USAGE" {
+				t.Fatalf("%s (confirmed=%v): want USAGE, got isErr=%v: %s", tc.name, confirmed, isErr, text)
+			}
+			if strings.Contains(text, tc.secret) || strings.Contains(text, "confirmation_required") {
+				t.Errorf("%s (confirmed=%v): leaked secret or asked for consent: %s", tc.name, confirmed, text)
+			}
+		}
+	}
 }
 
 // D114 / #2465: when the error returned by helm or kubectl itself

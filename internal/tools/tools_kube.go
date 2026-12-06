@@ -161,13 +161,19 @@ func (s *Registry) planK8sKubectl(_ context.Context, args map[string]any) (*Plan
 		return answered(usageT("'args' is required, e.g. \"get pods -A\"", "нужен 'args', например \"get pods -A\""), true), nil
 	}
 	fields := strings.Fields(raw)
-	verb, verbWord := kubetools.FirstCommandWord(fields)
 	// Before the read-only check and before asking for consent: "get pods
-	// --server=…" would send the cluster's token elsewhere unasked, and an
-	// unknown command word is bound to fail without repeating it (#2353, #2410).
+	// --server=…" would send the cluster's token elsewhere unasked, a leading
+	// flag before the command cannot be classified safely, and an unknown
+	// command word is bound to fail without repeating it (#2353, #2410).
 	if err := kubetools.CheckConnectionFlags(fields); err != nil {
 		return answered(usageResult(err), true), nil
 	}
+	if len(fields) > 0 && strings.HasPrefix(fields[0], "-") {
+		return answered(usageT(
+			"put the kubectl command first, flags after it (word 1 is a flag)",
+			"поставьте команду kubectl первой, флаги после неё (аргумент 1 — флаг)"), true), nil
+	}
+	verb, verbWord := kubetools.FirstCommandWord(fields)
 	if verbWord == 0 || !kubetools.Verbs[verb] {
 		w := verbWord
 		if w == 0 {
@@ -329,12 +335,16 @@ func (s *Registry) planK8sHelm(_ context.Context, args map[string]any) (*Plan, e
 				"'repo_url' должен быть абсолютным URL https://, http:// или oci://"), true), nil
 		}
 	}
+	values := stringArg(args, "values")
+	if prob := secretsent.ValidateHelmValuesYAML(values); prob != secretsent.YAMLOK {
+		return answered(helmValuesUsageError(prob), true), nil
+	}
 	preview := map[string]any{
 		"message": i18n.Tf("helm %s changes the cluster (billable workloads).",
 			"helm %s меняет кластер (платные нагрузки).", action),
 	}
 	sets := helmSetArgs(args["set"])
-	masked := secretsent.HelmValues(stringArg(args, "values"), sets, stringArg(args, "repo_url"), chart)
+	masked := secretsent.HelmValues(values, sets, stringArg(args, "repo_url"), chart)
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		kc, err := s.kubeconfigForCluster(ctx, clusterID)
 		if err != nil {
@@ -543,15 +553,38 @@ func helmAtLimit(out, stage string, args map[string]any) map[string]any {
 	return answer
 }
 
+func helmValuesUsageError(prob secretsent.YAMLProblem) string {
+	switch prob {
+	case secretsent.YAMLCycle:
+		return usageT(
+			"'values' contains cyclic YAML aliases or merges; remove the cycle and try again",
+			"'values' содержит циклические YAML-якоря или слияния; уберите цикл и повторите вызов")
+	case secretsent.YAMLTooDeep:
+		return usageT(
+			"'values' exceeds maximum YAML nesting or merge depth (32); simplify the structure and try again",
+			"'values' превышает допустимую глубину вложенности или слияния YAML (32); упростите структуру и повторите вызов")
+	case secretsent.YAMLTooLarge:
+		return usageT(
+			"'values' exceeds maximum expanded YAML size; reduce anchor repetition and try again",
+			"'values' превышает допустимый размер развёрнутого YAML; уменьшите повторение якорей и повторите вызов")
+	default:
+		return usageT(
+			"'values' is not valid YAML; fix the YAML syntax and try again",
+			"'values' не является корректным YAML; исправьте синтаксис YAML и повторите вызов")
+	}
+}
+
 func hasURLUserinfo(raw string) bool {
 	return secretsent.HasURLUserinfo(raw)
 }
 
 func cleanHelmNextArgs(next map[string]any) bool {
 	stripped := false
-	if rawVals, hasValues := next["values"]; hasValues {
-		vals, ok := rawVals.(string)
-		if !ok || (vals != "" && len(secretsent.HelmValues(vals, nil)) > 0) {
+	rawVals, hasValues := next["values"]
+	vals, valsOK := rawVals.(string)
+	sets := helmSetArgs(next["set"])
+	if hasValues {
+		if !valsOK || (vals != "" && (secretsent.ValidateHelmValuesYAML(vals) != secretsent.YAMLOK || secretsent.HelmValuesHasSecretInValues(vals, sets))) {
 			delete(next, "values")
 			stripped = true
 		}
@@ -563,7 +596,11 @@ func cleanHelmNextArgs(next map[string]any) bool {
 		}
 	}
 	if _, hasSet := next["set"]; hasSet {
-		keptStr, setStripped := secretsent.CleanHelmSets(helmSetArgs(next["set"]))
+		valsForSet := ""
+		if valsOK {
+			valsForSet = vals
+		}
+		keptStr, setStripped := secretsent.CleanHelmSetsWithValues(valsForSet, sets)
 		if setStripped {
 			stripped = true
 		}

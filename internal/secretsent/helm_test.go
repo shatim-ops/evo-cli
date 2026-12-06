@@ -5,6 +5,7 @@
 package secretsent
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -315,26 +316,37 @@ func TestD114_HelmValues_AllCredentialKeyCasingVariants(t *testing.T) {
 // or query string.
 func TestD114_URLPasswords_UnencodedSlashQueryHashAndNoFalsePositives(t *testing.T) {
 	const (
-		b64Pass   = "Ab/Cd+Ef_B64PASS"
-		qhPass    = "p?q#r_QHPASS"
-		atPass    = "p@ss/w?r#d_ATPASS"
-		numPass   = "99999/Cd_NUMPASS"
-		qLeadPass = "?q#r_LEADQPASS"
-		qTailPass = "Ab/Cd_QUERYATPASS"
+		b64Pass    = "Ab/Cd+Ef_B64PASS"
+		qhPass     = "p?q#r_QHPASS"
+		atPass     = "p@ss/w?r#d_ATPASS"
+		numPass    = "1234/Cd_NUMPASS"
+		numPass2   = "2024/S3cr3tX"
+		qLeadPass  = "?q#r_LEADQPASS"
+		qTailPass  = "Ab/Cd_QUERYATPASS"
+		atDotPass  = "ab/c@d.e/f_ATDOT"
+		idnPass1   = "IDNSECRET1"
+		idnPass2   = "IDNSECRET2"
+		tildePass3 = "TILDESEC3"
 	)
 	u1 := "https://ops:" + b64Pass + "@charts.example.com/app"
 	u2 := "https://ops:" + qhPass + "@charts.example.com/app?x=1#frag"
 	u3 := "https://ops:" + atPass + "@charts.example.com/app"
 	u4 := "https://ops:" + numPass + "@charts.example.com/app"
+	u4b := "https://ops:" + numPass2 + "@charts.example.com/app"
 	u5 := "https://ops:" + qLeadPass + "@charts.example.com/app"
 	u6 := "https://ops:" + qTailPass + "@charts.example.com/app?maintainer=ops@example.com"
+	u7 := "https://ops:" + atDotPass + "@charts.example.com/app?maintainer=ops@example.com"
+	u8 := "https://ops:" + idnPass1 + "@чарты.рф/stable"
+	u9 := "https://ops:" + idnPass2 + "@bücher.example/charts"
+	u10 := "https://ops:" + tildePass3 + "@my~host.example/charts"
 
-	for _, u := range []string{u1, u2, u3, u4, u5, u6, "https://ops@charts.example.com/app"} {
+	allCredURLs := []string{u1, u2, u3, u4, u4b, u5, u6, u7, u8, u9, u10}
+	for _, u := range append(append([]string{}, allCredURLs...), "https://ops@charts.example.com/app") {
 		if !HasURLUserinfo(u) {
 			t.Errorf("HasURLUserinfo(%q) = false, want true", u)
 		}
 	}
-	for _, u := range []string{u1, u2, u3, u4, u5, u6} {
+	for _, u := range allCredURLs {
 		if !PairSecret("k8s_helm", "endpoint", u) {
 			t.Errorf("PairSecret(%q) = false, want true", u)
 		}
@@ -346,6 +358,7 @@ func TestD114_URLPasswords_UnencodedSlashQueryHashAndNoFalsePositives(t *testing
 		"https://charts.example.com:8443/repo?maintainer=ops@example.com",
 		"https://charts.example.com/packages/@scope/chart-1.0.tgz",
 		"https://charts.example.com/packages/v1:2/@team.io/chart.tgz",
+		"https://чарты.рф:8443/packages/@team.io/chart.tgz",
 		"https://charts.example.com/app",
 	} {
 		if HasURLUserinfo(safe) {
@@ -359,12 +372,16 @@ func TestD114_URLPasswords_UnencodedSlashQueryHashAndNoFalsePositives(t *testing
 		}
 	}
 
-	vals := HelmValues("", nil, u1, u2, u3, u4, u5, u6)
-	raw := "failed: " + u1 + " | " + u2 + " | " + u3 + " | " + u4 + " | " + u5 + " | " + u6
+	vals := HelmValues("", nil, allCredURLs...)
+	raw := "failed: " + strings.Join(allCredURLs, " | ")
 	masked := MaskText(raw, vals)
-	for _, leak := range []string{b64Pass, qhPass, atPass, numPass, qLeadPass, qTailPass, "Ab/Cd", "p?q#r", "p@ss/w", "99999/Cd"} {
+	for _, leak := range []string{
+		b64Pass, qhPass, atPass, numPass, numPass2, qLeadPass, qTailPass,
+		atDotPass, "d.e/f_ATDOT", idnPass1, idnPass2, tildePass3,
+		"Ab/Cd", "p?q#r", "p@ss/w", "1234/Cd", "2024/S3cr3tX",
+	} {
 		if strings.Contains(masked, leak) {
-			t.Errorf("unencoded URL password %q leaked in:\n%s\nvals=%v", leak, masked, vals)
+			t.Errorf("unencoded/IDN URL password %q leaked in:\n%s\nvals=%v", leak, masked, vals)
 		}
 	}
 	if !strings.Contains(masked, "?maintainer=ops@example.com") {
@@ -628,15 +645,15 @@ func TestD114_HelmValues_QuotedMergeString_StepLinearity_HoldsObj_BrokenBoolStri
 	for i := 0; i < refs; i++ {
 		b.WriteString("  - <<: *mseq\n    value: MERGE_LIN_SEC_" + itoa3Test(i) + "\n")
 	}
-	linVals, holdsSteps, mergeSteps := helmValuesWithStats(b.String(), nil)
+	linVals, st := helmValuesWithStats(b.String(), nil)
 	// Document has 3 sequences (sobjs=200, mseq=200, merged_items=80 => 480 total
 	// items); without c.holdsObj caching, sobjs alone would take 80*200 = 16000.
 	wantMaxHolds := 2*seqItems + refs
-	if holdsSteps > wantMaxHolds {
-		t.Errorf("yamlHoldsObjects cache miss: holdsObjSteps = %d, want <= %d (quadratic would be >= %d)", holdsSteps, wantMaxHolds, refs*seqItems)
+	if st.holdsObjSteps > wantMaxHolds {
+		t.Errorf("yamlHoldsObjects cache miss: holdsObjSteps = %d, want <= %d (quadratic would be >= %d)", st.holdsObjSteps, wantMaxHolds, refs*seqItems)
 	}
-	if mergeSteps > 3*seqItems {
-		t.Errorf("shared merge sequence re-traversed quadratically: mergeSeqSteps = %d, want <= %d (quadratic would be >= %d)", mergeSteps, 3*seqItems, refs*seqItems)
+	if st.mergeSeqSteps > 3*seqItems {
+		t.Errorf("shared merge sequence re-traversed quadratically: mergeSeqSteps = %d, want <= %d (quadratic would be >= %d)", st.mergeSeqSteps, 3*seqItems, refs*seqItems)
 	}
 	if got := MaskText("a=MERGE_LIN_SEC_0 b=MERGE_LIN_SEC_79", linVals); got != "a=[redacted] b=[redacted]" {
 		t.Errorf("shared merge sequence missed secrets: %q", got)
@@ -686,4 +703,192 @@ func itoa3Test(n int) string {
 		return itoaTest(n)
 	}
 	return string(rune('0'+(n/100))) + itoaTest(n%100)
+}
+
+// #2465: cross-source linkage between values YAML and --set overrides in both
+// directions (values sets name: API_TOKEN + set sets value, and values sets
+// value + set sets name: API_TOKEN), including YAML merge keys in values.
+func TestD114_HelmValues_CrossSourceValuesAndSet(t *testing.T) {
+	const (
+		secFromSet  = "CANARY_CROSS_SET_VAL_601"
+		secMergeSet = "CANARY_CROSS_MERGE_VAL_602"
+		secFromVals = "CANARY_CROSS_YAML_VAL_603"
+		benignVal   = "4096"
+	)
+	values := strings.Join([]string{
+		"base: &b",
+		"  name: DB_PASSWORD",
+		"env:",
+		"  - name: API_TOKEN",
+		"  - <<: *b",
+		"  - value: " + secFromVals,
+		"  - name: max_tokens",
+	}, "\n")
+	sets := []string{
+		"env[0].value=" + secFromSet,
+		"env[1].value=" + secMergeSet,
+		"env[2].name=GITHUB_TOKEN",
+		"env[3].value=" + benignVal,
+		"replicaCount=3",
+	}
+
+	vals := HelmValues(values, sets)
+	raw := secFromSet + " | " + secMergeSet + " | " + secFromVals + " | " + benignVal
+	masked := MaskText(raw, vals)
+	for _, leak := range []string{secFromSet, secMergeSet, secFromVals} {
+		if strings.Contains(masked, leak) {
+			t.Errorf("cross-source secret %q leaked in %q (vals=%v)", leak, masked, vals)
+		}
+	}
+	if !strings.Contains(masked, benignVal) {
+		t.Errorf("benign cross-source max_tokens=%s was over-masked: %q", benignVal, masked)
+	}
+
+	kept, stripped := CleanHelmSetsWithValues(values, sets)
+	if !stripped {
+		t.Fatalf("CleanHelmSetsWithValues stripped = false, want true (kept=%v)", kept)
+	}
+	joined := strings.Join(kept, "\n")
+	for _, leak := range []string{secFromSet, secMergeSet} {
+		if strings.Contains(joined, leak) {
+			t.Errorf("CleanHelmSetsWithValues kept cross-source secret %q in %v", leak, kept)
+		}
+	}
+	if !strings.Contains(joined, "env[3].value="+benignVal) || !strings.Contains(joined, "replicaCount=3") {
+		t.Errorf("CleanHelmSetsWithValues dropped safe entries: %v", kept)
+	}
+
+	// Reverse direction: values holds secFromVals, sets holds env[2].name=GITHUB_TOKEN.
+	if !HelmValuesHasSecretInValues("env:\n  - value: "+secFromVals+"\n", []string{"env[0].name=GITHUB_TOKEN"}) {
+		t.Errorf("HelmValuesHasSecretInValues = false for reverse cross-source secret, want true")
+	}
+	// Forward-only benign values (no secret inside values itself) with benign set.
+	if HelmValuesHasSecretInValues("env:\n  - name: max_tokens\n", []string{"env[0].value=4096"}) {
+		t.Errorf("HelmValuesHasSecretInValues = true for benign pair, want false")
+	}
+}
+
+// #2465: PairSecret URL scanning is memoized per *yaml.Node so N YAML-merge
+// recipients sharing one large value node of length M stay O(N+M), not O(N*M).
+func TestD114_HelmValues_PairSecretSharedValueLinearity(t *testing.T) {
+	const (
+		recipients = 1000
+		payloadLen = 64 * 1024
+	)
+	bigVal := "https://example.com/" + strings.Repeat("a", payloadLen)
+	var b strings.Builder
+	b.WriteString("base: &b\n  value: \"" + bigVal + "\"\n")
+	b.WriteString("items:\n")
+	for i := 0; i < recipients; i++ {
+		b.WriteString("  - <<: *b\n    name: item_" + strconv.Itoa(i) + "\n")
+	}
+	vals, st := helmValuesWithStats(b.String(), nil)
+	if len(vals) != 0 {
+		t.Errorf("benign shared value produced unexpected secrets: %v", vals)
+	}
+	if st.urlScanSteps != 1 {
+		t.Errorf("shared value node was re-scanned quadratically: urlScanSteps = %d, want 1 (quadratic would be %d)", st.urlScanSteps, recipients)
+	}
+}
+
+// #2465: broken YAML fallback extracts secrets from single-line and unclosed
+// flow mappings ({...}) and flow sequences ([...]) while respecting non-secret
+// exceptions.
+func TestD114_HelmValues_BrokenYAMLFlowMappings(t *testing.T) {
+	cases := []struct {
+		name     string
+		values   string
+		secrets  []string
+		keepSafe []string
+	}{
+		{
+			name:     "unclosed single-line flow mapping",
+			values:   `db: {password: FLOW_UNCLOSED_SEC_1, public_key: ssh-ed25519-SAFE1}`,
+			secrets:  []string{"FLOW_UNCLOSED_SEC_1"},
+			keepSafe: []string{"ssh-ed25519-SAFE1"},
+		},
+		{
+			name:     "single-line flow mapping with broken tail",
+			values:   "db: {auth: {password: \"FLOW_NESTED_SEC_2\", api_key: 'FLOW_KEY_SEC_3'}, max_tokens: 4096}\ncorrupt: [unclosed",
+			secrets:  []string{"FLOW_NESTED_SEC_2", "FLOW_KEY_SEC_3"},
+			keepSafe: []string{"4096"},
+		},
+		{
+			name:     "flow sequence of name/value pairs with unclosed bracket",
+			values:   `env: [{name: API_TOKEN, value: FLOW_PAIR_SEC_4}, {value: FLOW_PAIR_SEC_5, name: DB_PASS}, {name: max_tokens, value: 8192}`,
+			secrets:  []string{"FLOW_PAIR_SEC_4", "FLOW_PAIR_SEC_5"},
+			keepSafe: []string{"8192"},
+		},
+		{
+			name:     "secret container flow mapping with broken tail",
+			values:   "secrets: {custom: FLOW_CONT_SEC_6, secret_name: SAFE_NAME_7}\nbad: : [",
+			secrets:  []string{"FLOW_CONT_SEC_6"},
+			keepSafe: []string{"SAFE_NAME_7"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vals := HelmValues(tc.values, nil)
+			raw := strings.Join(append(append([]string{}, tc.secrets...), tc.keepSafe...), " | ")
+			masked := MaskText(raw, vals)
+			for _, sec := range tc.secrets {
+				if strings.Contains(masked, sec) {
+					t.Errorf("flow secret %q leaked in %q (vals=%v)", sec, masked, vals)
+				}
+			}
+			for _, safe := range tc.keepSafe {
+				if !strings.Contains(masked, safe) {
+					t.Errorf("benign flow value %q was over-masked in %q (vals=%v)", safe, masked, vals)
+				}
+			}
+		})
+	}
+}
+
+// #2465: ValidateHelmValuesYAML rejects invalid YAML, cyclic aliases/merges,
+// deep merge/nesting chains (64 levels), and alias-expansion bombs (8^6)
+// without hanging, while accepting normal Helm values.
+func TestValidateHelmValuesYAML(t *testing.T) {
+	// Valid values (including quoted '<<' and normal merge).
+	valid := "base: &b\n  replicas: 2\napp:\n  <<: *b\n  '<<': literal\n  tag: 1.27\n"
+	if prob := ValidateHelmValuesYAML(valid); prob != YAMLOK {
+		t.Errorf("valid YAML rejected: %v", prob)
+	}
+	if prob := ValidateHelmValuesYAML(""); prob != YAMLOK {
+		t.Errorf("empty YAML rejected: %v", prob)
+	}
+
+	// 1. Invalid syntax.
+	if prob := ValidateHelmValuesYAML(": ["); prob != YAMLInvalid {
+		t.Errorf("invalid syntax prob = %v, want YAMLInvalid", prob)
+	}
+
+	// 2. Cyclic merge (<<: *base).
+	cyclic := "base: &base\n  <<: *base\n"
+	if prob := ValidateHelmValuesYAML(cyclic); prob != YAMLCycle {
+		t.Errorf("cyclic merge prob = %v, want YAMLCycle", prob)
+	}
+
+	// 3. 64-level merge chain.
+	var deep strings.Builder
+	deep.WriteString("m0: &m0\n  a: 1\n")
+	for i := 1; i <= 64; i++ {
+		deep.WriteString("m" + strconv.Itoa(i) + ": &m" + strconv.Itoa(i) + "\n  <<: *m" + strconv.Itoa(i-1) + "\n")
+	}
+	if prob := ValidateHelmValuesYAML(deep.String()); prob != YAMLTooDeep {
+		t.Errorf("64-level merge prob = %v, want YAMLTooDeep", prob)
+	}
+
+	// 4. 8^6 anchor expansion bomb (262,144 expanded nodes).
+	bomb := strings.Join([]string{
+		"a: &a [1, 1, 1, 1, 1, 1, 1, 1]",
+		"b: &b [*a, *a, *a, *a, *a, *a, *a, *a]",
+		"c: &c [*b, *b, *b, *b, *b, *b, *b, *b]",
+		"d: &d [*c, *c, *c, *c, *c, *c, *c, *c]",
+		"e: &e [*d, *d, *d, *d, *d, *d, *d, *d]",
+		"f: &f [*e, *e, *e, *e, *e, *e, *e, *e]",
+	}, "\n")
+	if prob := ValidateHelmValuesYAML(bomb); prob != YAMLTooLarge {
+		t.Errorf("8^6 anchor bomb prob = %v, want YAMLTooLarge", prob)
+	}
 }

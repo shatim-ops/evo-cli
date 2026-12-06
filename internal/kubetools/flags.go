@@ -94,6 +94,7 @@ var evoGlobalFlags = map[string]bool{
 // The words after "--" are the command run in a pod (exec, debug, run), not
 // kubectl flags.
 func CheckConnectionFlags(fields []string) error {
+	verb, _ := FirstCommandWord(fields)
 	for i := 0; i < len(fields); i++ {
 		f := fields[i]
 		if f == "--" {
@@ -136,7 +137,7 @@ func CheckConnectionFlags(fields []string) error {
 					word = i + 1
 					val = fields[i]
 				}
-				if !ValidOutputFormat(val) {
+				if verb != "kustomize" && !ValidOutputFormat(val) {
 					return errors.New(i18n.Tf(
 						"unknown kubectl output format (word %d); use -o json, -o yaml, -o wide or -o name",
 						"неизвестный формат вывода kubectl (аргумент %d); используйте -o json, -o yaml, -o wide или -o name",
