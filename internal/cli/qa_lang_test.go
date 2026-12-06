@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -171,24 +172,59 @@ func isInheritedCLIFlag(cmd *cobra.Command, name string, isLong bool) bool {
 }
 
 func isCLIFlagToken(s string) bool {
-	if strings.HasPrefix(s, "---") {
-		return false
+	return len(s) >= 2 && s[0] == '-' && s != "--"
+}
+
+func tokenizeCLIShell(s string) ([]string, bool) {
+	var out []string
+	var b strings.Builder
+	inSingle, inDouble := false, false
+	hasToken := false
+	flush := func() {
+		if hasToken {
+			out = append(out, b.String())
+			b.Reset()
+			hasToken = false
+		}
 	}
-	if strings.HasPrefix(s, "--") {
-		return len(s) >= 3 && ((s[2] >= 'a' && s[2] <= 'z') || (s[2] >= 'A' && s[2] <= 'Z'))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\'' && !inDouble:
+			inSingle = !inSingle
+			hasToken = true
+		case c == '"' && !inSingle:
+			inDouble = !inDouble
+			hasToken = true
+		case c == '<' && !inSingle && !inDouble:
+			if j := strings.IndexByte(s[i:], '>'); j >= 0 {
+				b.WriteString(s[i : i+j+1])
+				hasToken = true
+				i += j
+				continue
+			}
+			b.WriteByte(c)
+			hasToken = true
+		case (c == ' ' || c == '\t') && !inSingle && !inDouble:
+			flush()
+		default:
+			b.WriteByte(c)
+			hasToken = true
+		}
 	}
-	if strings.HasPrefix(s, "-") {
-		return len(s) >= 2 && ((s[1] >= 'a' && s[1] <= 'z') || (s[1] >= 'A' && s[1] <= 'Z'))
+	if inSingle || inDouble {
+		return nil, false
 	}
-	return false
+	flush()
+	return out, true
 }
 
 func isValidCLIEvoCommand(s string) bool {
 	if strings.ContainsAny(s, ";|&\r\n") {
 		return false
 	}
-	toks := shellTokens(s)
-	if len(toks) < 2 || toks[0] != "evo" {
+	toks, ok := tokenizeCLIShell(s)
+	if !ok || len(toks) < 2 || toks[0] != "evo" {
 		return false
 	}
 	root := cliRoot()
@@ -214,6 +250,9 @@ func isValidCLIEvoCommand(s string) bool {
 			break
 		}
 		if !restMode && isCLIFlagToken(a) {
+			if strings.HasPrefix(a, "---") {
+				return false
+			}
 			isLong := strings.HasPrefix(a, "--")
 			name, hasVal, _ := splitFlag(a)
 			if name == "" || (!isLong && len(name) != 1) {
@@ -319,6 +358,9 @@ func scanEmbeddedEvoSpan(s string, start int) []cliTokenSpan {
 		if closeDelim != 0 && s[i] == closeDelim {
 			break
 		}
+		if closeDelim == 0 && s[i] == '(' {
+			break
+		}
 		tokStart := i
 		inSingle, inDouble := false, false
 		for i < len(s) {
@@ -345,10 +387,10 @@ func scanEmbeddedEvoSpan(s string, start int) []cliTokenSpan {
 			i++
 		}
 		raw := s[tokStart:i]
-		if raw == "" || hasCyrillicText(raw) {
+		if raw == "" || hasCyrillicText(raw) || raw == "—" || raw == "–" {
 			break
 		}
-		trimmed := strings.TrimRight(raw, ".,;:!?)»")
+		trimmed := strings.TrimRight(raw, ".,;:!?)»—–")
 		if closeDelim != 0 {
 			trimmed = strings.TrimRight(trimmed, string(closeDelim))
 		}
@@ -378,10 +420,29 @@ func isCLIPathPrefix(toks []cliTokenSpan) bool {
 	return findSub(cliRoot(), toks[1].text) != nil
 }
 
+func isBareCLICommandPath(toks []cliTokenSpan) bool {
+	if len(toks) < 2 || toks[0].text != "evo" {
+		return false
+	}
+	if len(toks) == 4 && toks[1].text == "s3" && toks[2].text == "keys" && toks[3].text == "create" {
+		return true
+	}
+	cmd := cliRoot()
+	for _, tk := range toks[1:] {
+		sub := findSub(cmd, tk.text)
+		if sub == nil {
+			return false
+		}
+		cmd = sub
+	}
+	return true
+}
+
 // stripEmbeddedCLIEvoCommands validates embedded `evo ...` command invocations
 // inside Russian prose using the same Cobra command/flag/arity rules as
-// standalone hints. Valid invocations are replaced with " · "; invalid flagged
-// invocations are returned as invalid so prose checks cannot silently pass them.
+// standalone hints. Valid invocations (or bare command paths without arguments)
+// are replaced with " · "; invalid invocations are rejected as a whole without
+// truncating to a valid prefix.
 func stripEmbeddedCLIEvoCommands(s string) (string, string) {
 	var out strings.Builder
 	pos := 0
@@ -404,55 +465,45 @@ func stripEmbeddedCLIEvoCommands(s string) (string, string) {
 			pos = afterEvo
 			continue
 		}
-		hasFlagAfter := func(from int) bool {
-			for j := from; j < len(toks); j++ {
-				if isCLIFlagToken(toks[j].text) {
-					return true
-				}
-			}
-			return false
+		parts := make([]string, len(toks))
+		for j, tk := range toks {
+			parts[j] = tk.text
 		}
-		bestK := 0
-		for k := len(toks); k >= 2; k-- {
-			if hasFlagAfter(k) {
-				continue
-			}
-			parts := make([]string, k)
-			for j := 0; j < k; j++ {
-				parts[j] = toks[j].text
-			}
-			if isValidCLIEvoCommand(strings.Join(parts, " ")) {
-				bestK = k
-				break
-			}
-		}
-		if bestK > 0 {
+		fullCmd := strings.Join(parts, " ")
+		if isValidCLIEvoCommand(fullCmd) || isBareCLICommandPath(toks) ||
+			(len(toks) == 2 && (toks[1].text == "--help" || toks[1].text == "-h" || toks[1].text == "--version")) {
 			out.WriteString(s[pos:idx])
 			out.WriteString(" · ")
-			pos = toks[bestK-1].end
+			pos = toks[len(toks)-1].end
 			continue
 		}
-		hasFlag := false
-		for _, tk := range toks[1:] {
-			if isCLIFlagToken(tk.text) {
-				hasFlag = true
-				break
-			}
-		}
-		if hasFlag && (isCLIFlagToken(toks[1].text) || isCLIPathPrefix(toks)) {
-			// Allow standalone root `--help`/`-h`/`--version` references without extra args.
-			if len(toks) == 2 && (toks[1].text == "--help" || toks[1].text == "-h" || toks[1].text == "--version") {
-				out.WriteString(s[pos:idx])
-				out.WriteString(" · ")
-				pos = toks[1].end
-				continue
-			}
+		if isCLIFlagToken(toks[1].text) || isCLIPathPrefix(toks) {
 			return "", s[toks[0].start:toks[len(toks)-1].end]
 		}
 		out.WriteString(s[pos:afterEvo])
 		pos = afterEvo
 	}
 	return out.String(), ""
+}
+
+func isValidCLIHTTPURL(s string) bool {
+	if strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	host := u.Hostname()
+	if host == "" {
+		return false
+	}
+	for _, r := range host {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			return true
+		}
+	}
+	return false
 }
 
 func isCLIVerbatimCommandOrURL(s string) bool {
@@ -468,7 +519,7 @@ func isCLIVerbatimCommandOrURL(s string) bool {
 		return false
 	}
 	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
-		return !strings.ContainsAny(trimmed, " \t\r\n")
+		return isValidCLIHTTPURL(trimmed)
 	}
 	switch trimmed {
 	case "helm install", "kubectl get pods -A", "get pods -A", "docker compose up", "compose up", "docker login":
@@ -893,6 +944,18 @@ func TestQA11_CLISegmentLanguageCheck(t *testing.T) {
 		{"command-with-help-false-missing-arg-rejected", clerrors.CodeNotFound, "hint", "evo --json vm get --help=false", nil, "evo --json vm get --help=false"},
 		{"command-with-invalid-bool-flag-value-rejected", clerrors.CodeNotFound, "hint", "evo vm get web --json=expired", nil, "evo vm get web --json=expired"},
 		{"command-with-unknown-flag-rejected", clerrors.CodeNotFound, "hint", "evo vm get web --format json", nil, "evo vm get web --format json"},
+		{"command-with-numeric-long-flag-rejected", clerrors.CodeNotFound, "hint", "evo vm get --0", nil, "evo vm get --0"},
+		{"command-with-numeric-short-flag-rejected", clerrors.CodeNotFound, "hint", "evo vm get -0", nil, "evo vm get -0"},
+		{"command-with-empty-quoted-arg-rejected", clerrors.CodeNotFound, "hint", `evo vm get "" web`, nil, `evo vm get "" web`},
+		{"ru-hint-with-backtick-extra-arg-rejected", clerrors.CodeNotFound, "hint", "Выполните `evo vm get web extra`", nil, "evo vm get web extra"},
+		{"ru-hint-with-bare-extra-arg-rejected", clerrors.CodeNotFound, "hint", "Выполните evo vm get web extra", nil, "evo vm get web extra"},
+		{"ru-hint-with-numeric-long-flag-rejected", clerrors.CodeNotFound, "hint", "Выполните evo vm get --0", nil, "evo vm get --0"},
+		{"ru-hint-with-numeric-short-flag-rejected", clerrors.CodeNotFound, "hint", "Выполните evo vm get -0", nil, "evo vm get -0"},
+		{"ru-hint-with-empty-quoted-arg-rejected", clerrors.CodeNotFound, "hint", "Выполните `evo vm get \"\" web`", nil, `evo vm get "" web`},
+		{"bare-https-scheme-hint-rejected", clerrors.CodeAPIError, "hint", "https://", nil, "missing Russian context"},
+		{"bare-http-scheme-hint-rejected", clerrors.CodeAPIError, "hint", "http://", nil, "missing Russian context"},
+		{"https-empty-host-port-hint-rejected", clerrors.CodeAPIError, "hint", "https://:8080", nil, "missing Russian context"},
+		{"valid-https-url-hint-allowed", clerrors.CodeAPIError, "hint", "https://console.cloud.ru", nil, ""},
 		{"ru-hint-with-invalid-bool-flag-command-rejected", clerrors.CodeNotFound, "hint", "Выполните evo --json=expired vm get web", nil, "evo --json=expired vm get web"},
 		{"ru-hint-with-root-local-version-flag-rejected", clerrors.CodeNotFound, "hint", "Выполните evo --version vm get web", nil, "evo --version vm get web"},
 		{"ru-hint-with-double-dash-h-rejected", clerrors.CodeNotFound, "hint", "Выполните evo --h vm get expired", nil, "evo --h vm get expired"},
@@ -903,9 +966,9 @@ func TestQA11_CLISegmentLanguageCheck(t *testing.T) {
 		{"empty-hint-rejected", clerrors.CodeUsage, "hint", "", nil, "missing Russian context"},
 		{"whitespace-hint-rejected", clerrors.CodeUsage, "hint", "   ", nil, "missing Russian context"},
 		{"call-tools-prose-hint-with-cli-argv", clerrors.CodeUsage, "hint", "call tools", []string{"tools", "call", "image_get"}, "call tools"},
-		{"command-no-args-with-extra-word-expired", clerrors.CodeAuthFailed, "hint", "evo login expired", nil, "missing Russian context"},
-		{"command-followed-by-prose-hint", clerrors.CodeAuthFailed, "hint", "evo login failed", nil, "missing Russian context"},
-		{"command-followed-by-two-word-prose-hint", clerrors.CodeAuthFailed, "hint", "evo login and retry", nil, "and retry"},
+		{"command-no-args-with-extra-word-expired", clerrors.CodeAuthFailed, "hint", "evo login expired", nil, "evo login expired"},
+		{"command-followed-by-prose-hint", clerrors.CodeAuthFailed, "hint", "evo login failed", nil, "evo login failed"},
+		{"command-followed-by-two-word-prose-hint", clerrors.CodeAuthFailed, "hint", "evo login and retry", nil, "evo login and retry"},
 		{"english-hint", clerrors.CodeComposeInvalid, "hint", "Request failed", nil, "Request failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

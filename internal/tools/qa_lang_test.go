@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -462,10 +463,12 @@ func tokenizeSimpleShell(s string) ([]string, bool) {
 	var out []string
 	var b strings.Builder
 	inSingle, inDouble := false, false
+	hasToken := false
 	flush := func() {
-		if b.Len() > 0 {
+		if hasToken {
 			out = append(out, b.String())
 			b.Reset()
+			hasToken = false
 		}
 	}
 	for i := 0; i < len(s); i++ {
@@ -473,19 +476,24 @@ func tokenizeSimpleShell(s string) ([]string, bool) {
 		switch {
 		case c == '\'' && !inDouble:
 			inSingle = !inSingle
+			hasToken = true
 		case c == '"' && !inSingle:
 			inDouble = !inDouble
+			hasToken = true
 		case c == '<' && !inSingle && !inDouble:
 			if j := strings.IndexByte(s[i:], '>'); j >= 0 {
 				b.WriteString(s[i : i+j+1])
+				hasToken = true
 				i += j
 				continue
 			}
 			b.WriteByte(c)
+			hasToken = true
 		case (c == ' ' || c == '\t') && !inSingle && !inDouble:
 			flush()
 		default:
 			b.WriteByte(c)
+			hasToken = true
 		}
 	}
 	if inSingle || inDouble {
@@ -548,16 +556,7 @@ func isInheritedDocFlag(spec docCmdSpec, name string, isLong bool) bool {
 }
 
 func isDocFlagToken(s string) bool {
-	if strings.HasPrefix(s, "---") {
-		return false
-	}
-	if strings.HasPrefix(s, "--") {
-		return len(s) >= 3 && ((s[2] >= 'a' && s[2] <= 'z') || (s[2] >= 'A' && s[2] <= 'Z'))
-	}
-	if strings.HasPrefix(s, "-") {
-		return len(s) >= 2 && ((s[1] >= 'a' && s[1] <= 'z') || (s[1] >= 'A' && s[1] <= 'Z'))
-	}
-	return false
+	return len(s) >= 2 && s[0] == '-' && s != "--"
 }
 
 func isValidDocEvoCommand(s string) bool {
@@ -595,6 +594,9 @@ func isValidDocEvoCommand(s string) bool {
 			break
 		}
 		if !restMode && isDocFlagToken(a) {
+			if strings.HasPrefix(a, "---") {
+				return false
+			}
 			isLong := strings.HasPrefix(a, "--")
 			trimmedFlag := strings.TrimPrefix(a, "--")
 			if !isLong {
@@ -704,6 +706,9 @@ func scanEmbeddedDocEvoSpan(s string, start int) []docTokenSpan {
 		if closeDelim != 0 && s[i] == closeDelim {
 			break
 		}
+		if closeDelim == 0 && s[i] == '(' {
+			break
+		}
 		tokStart := i
 		inSingle, inDouble := false, false
 		for i < len(s) {
@@ -730,10 +735,10 @@ func scanEmbeddedDocEvoSpan(s string, start int) []docTokenSpan {
 			i++
 		}
 		raw := s[tokStart:i]
-		if raw == "" || hasCyrillic(raw) {
+		if raw == "" || hasCyrillic(raw) || raw == "—" || raw == "–" {
 			break
 		}
-		trimmed := strings.TrimRight(raw, ".,;:!?)»")
+		trimmed := strings.TrimRight(raw, ".,;:!?)»—–")
 		if closeDelim != 0 {
 			trimmed = strings.TrimRight(trimmed, string(closeDelim))
 		}
@@ -764,9 +769,26 @@ func isDocPathPrefix(toks []docTokenSpan) bool {
 	return ok
 }
 
+func isBareDocCommandPath(toks []docTokenSpan) bool {
+	if len(toks) < 2 || toks[0].text != "evo" {
+		return false
+	}
+	parts := make([]string, len(toks))
+	for i, tk := range toks {
+		parts[i] = tk.text
+	}
+	joined := strings.Join(parts, " ")
+	if joined == "evo s3 keys create" {
+		return true
+	}
+	_, ok := documentedCommandSpecs()[joined]
+	return ok
+}
+
 // stripEmbeddedDocEvoCommands validates embedded `evo ...` invocations inside
 // Russian prose against docs/commands.md using the same rules as standalone
-// command hints.
+// command hints. Invalid invocations are rejected as a whole without
+// truncating to a valid prefix.
 func stripEmbeddedDocEvoCommands(s string) (string, string) {
 	var out strings.Builder
 	pos := 0
@@ -789,54 +811,45 @@ func stripEmbeddedDocEvoCommands(s string) (string, string) {
 			pos = afterEvo
 			continue
 		}
-		hasFlagAfter := func(from int) bool {
-			for j := from; j < len(toks); j++ {
-				if isDocFlagToken(toks[j].text) {
-					return true
-				}
-			}
-			return false
+		parts := make([]string, len(toks))
+		for j, tk := range toks {
+			parts[j] = tk.text
 		}
-		bestK := 0
-		for k := len(toks); k >= 2; k-- {
-			if hasFlagAfter(k) {
-				continue
-			}
-			parts := make([]string, k)
-			for j := 0; j < k; j++ {
-				parts[j] = toks[j].text
-			}
-			if isValidDocEvoCommand(strings.Join(parts, " ")) {
-				bestK = k
-				break
-			}
-		}
-		if bestK > 0 {
+		fullCmd := strings.Join(parts, " ")
+		if isValidDocEvoCommand(fullCmd) || isBareDocCommandPath(toks) ||
+			(len(toks) == 2 && (toks[1].text == "--help" || toks[1].text == "-h" || toks[1].text == "--version")) {
 			out.WriteString(s[pos:idx])
 			out.WriteString(" · ")
-			pos = toks[bestK-1].end
+			pos = toks[len(toks)-1].end
 			continue
 		}
-		hasFlag := false
-		for _, tk := range toks[1:] {
-			if isDocFlagToken(tk.text) {
-				hasFlag = true
-				break
-			}
-		}
-		if hasFlag && (isDocFlagToken(toks[1].text) || isDocPathPrefix(toks)) {
-			if len(toks) == 2 && (toks[1].text == "--help" || toks[1].text == "-h" || toks[1].text == "--version") {
-				out.WriteString(s[pos:idx])
-				out.WriteString(" · ")
-				pos = toks[1].end
-				continue
-			}
+		if isDocFlagToken(toks[1].text) || isDocPathPrefix(toks) {
 			return "", s[toks[0].start:toks[len(toks)-1].end]
 		}
 		out.WriteString(s[pos:afterEvo])
 		pos = afterEvo
 	}
 	return out.String(), ""
+}
+
+func isValidHTTPURL(s string) bool {
+	if strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	host := u.Hostname()
+	if host == "" {
+		return false
+	}
+	for _, r := range host {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			return true
+		}
+	}
+	return false
 }
 
 func isVerbatimCommandOrURL(s string) bool {
@@ -852,7 +865,7 @@ func isVerbatimCommandOrURL(s string) bool {
 		return false
 	}
 	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
-		return !strings.ContainsAny(trimmed, " \t\r\n")
+		return isValidHTTPURL(trimmed)
 	}
 	switch trimmed {
 	case "helm install", "kubectl get pods -A", "get pods -A", "docker compose up", "compose up", "docker login":
@@ -934,6 +947,18 @@ func TestQA11_CloudSegment(t *testing.T) {
 		{"command-with-help-false-missing-arg-rejected", "evo --json vm get --help=false", "evo --json vm get --help=false"},
 		{"command-with-invalid-bool-flag-value-rejected", "evo vm get web --json=expired", "evo vm get web --json=expired"},
 		{"command-with-unknown-flag-rejected", "evo vm get web --format json", "evo vm get web --format json"},
+		{"command-with-numeric-long-flag-rejected", "evo vm get --0", "evo vm get --0"},
+		{"command-with-numeric-short-flag-rejected", "evo vm get -0", "evo vm get -0"},
+		{"command-with-empty-quoted-arg-rejected", `evo vm get "" web`, `evo vm get "" web`},
+		{"ru-hint-with-backtick-extra-arg-rejected", "Выполните `evo vm get web extra`", "evo vm get web extra"},
+		{"ru-hint-with-bare-extra-arg-rejected", "Выполните evo vm get web extra", "evo vm get web extra"},
+		{"ru-hint-with-numeric-long-flag-rejected", "Выполните evo vm get --0", "evo vm get --0"},
+		{"ru-hint-with-numeric-short-flag-rejected", "Выполните evo vm get -0", "evo vm get -0"},
+		{"ru-hint-with-empty-quoted-arg-rejected", "Выполните `evo vm get \"\" web`", `evo vm get "" web`},
+		{"bare-https-scheme-hint-rejected", "https://", "missing Russian context"},
+		{"bare-http-scheme-hint-rejected", "http://", "missing Russian context"},
+		{"https-empty-host-port-hint-rejected", "https://:8080", "missing Russian context"},
+		{"valid-https-url-hint-allowed", "https://console.cloud.ru", ""},
 		{"ru-hint-with-invalid-bool-flag-command-rejected", "Выполните evo --json=expired vm get web", "evo --json=expired vm get web"},
 		{"ru-hint-with-root-local-version-flag-rejected", "Выполните evo --version vm get web", "evo --version vm get web"},
 		{"ru-hint-with-double-dash-h-rejected", "Выполните evo --h vm get expired", "evo --h vm get expired"},
@@ -945,9 +970,9 @@ func TestQA11_CloudSegment(t *testing.T) {
 		{"empty-hint-rejected", "", "missing Russian context"},
 		{"whitespace-hint-rejected", "   ", "missing Russian context"},
 		{"call-tools-prose-hint", "call tools", "call tools"},
-		{"command-no-args-with-extra-word-expired", "evo login expired", "missing Russian context"},
-		{"command-followed-by-prose-hint", "evo login failed", "missing Russian context"},
-		{"command-followed-by-two-word-prose-hint", "evo login and retry", "and retry"},
+		{"command-no-args-with-extra-word-expired", "evo login expired", "evo login expired"},
+		{"command-followed-by-prose-hint", "evo login failed", "evo login failed"},
+		{"command-followed-by-two-word-prose-hint", "evo login and retry", "evo login and retry"},
 		{"english-phrase-hint", "Request failed", "Request failed"},
 		{"single-word-english-hint", "Retry!", "missing Russian context"},
 	} {
@@ -1178,6 +1203,14 @@ func TestQA11_RefusalWorlds(t *testing.T) {
 				check(t, text, failed, "", args)
 			})
 			t.Run("vm-timeout", func(t *testing.T) {
+				text, failed, _, _ := provisionRun(t, context.Background(), &progressCloud{states: []string{"creating"}}, false, output.ModeJSON, 20*time.Millisecond, nil)
+				var r struct{ Status string }
+				if err := json.Unmarshal([]byte(text), &r); err != nil || r.Status != "timeout" {
+					t.Fatalf("expected VM timeout, got %s", text)
+				}
+				check(t, text, failed, clerrors.CodeVMProvisionFailed, map[string]any{"name": "web"})
+			})
+			t.Run("vm-timeout-cli-text", func(t *testing.T) {
 				text, failed, seen, _ := provisionRun(t, context.Background(), &progressCloud{states: []string{"creating"}}, true, output.ModeText, 20*time.Millisecond, nil)
 				var r struct{ Status string }
 				if err := json.Unmarshal([]byte(text), &r); err != nil || r.Status != "timeout" {
@@ -1539,12 +1572,15 @@ func blankEcho(text, echo string) string {
 func stripEchoedArgument(text, value string) string {
 	text = blankEcho(text, fmt.Sprintf("%q", value))
 	text = blankEcho(text, "«"+value+"»")
-	if strings.TrimSpace(value) != value || (!strings.Contains(value, " ") && !hasCyrillic(value)) {
+	isSignedNum := len(value) >= 2 && value[0] == '-' && strings.IndexFunc(value[1:], func(r rune) bool { return r < '0' || r > '9' }) == -1
+	isPath := strings.ContainsAny(value, `/\`) && !strings.Contains(value, "://")
+	if strings.TrimSpace(value) != value || (!strings.Contains(value, " ") && !hasCyrillic(value) && !isSignedNum && !isPath) {
 		return text
 	}
-	// Match a bare name only at word boundaries, so an argument that is a
-	// substring of a Russian word cannot erase the CLI's own context.
+	// Match a bare name only at word/token boundaries, so an argument that is a
+	// substring of a Russian word or flag cannot erase the CLI's own context.
 	word := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' }
+	tokenChar := func(r rune) bool { return word(r) || r == '-' || r == '/' || r == '\\' || r == '.' }
 	for offset := 0; offset < len(text); {
 		n := strings.Index(text[offset:], value)
 		if n < 0 {
@@ -1558,7 +1594,11 @@ func stripEchoedArgument(text, value string) string {
 		end := start + len(value)
 		before, _ := utf8.DecodeLastRuneInString(text[:start])
 		after, _ := utf8.DecodeRuneInString(text[end:])
-		if !word(before) && !word(after) {
+		blocked := word(before) || word(after)
+		if isSignedNum || isPath {
+			blocked = (start > 0 && tokenChar(before)) || (end < len(text) && tokenChar(after))
+		}
+		if !blocked {
 			text = text[:start] + strings.Repeat(" ", len(value)) + text[end:]
 		}
 		offset = end
