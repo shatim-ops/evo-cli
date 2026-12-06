@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"io"
 	"math"
@@ -417,6 +418,36 @@ func RouteNotFoundAsBadGateway(req *http.Request, resp *http.Response) *http.Res
 	resp.Body.Close()
 	message := i18n.T(routeNotFoundEN, routeNotFoundRU)
 	return badGateway(resp, `{"message":"`+message+`"}`)
+}
+
+// S3RouteNotFoundAsBadGateway turns a 404 without an S3 XML <Error> code (or
+// a service JSON error) into a 502 Bad Gateway with an S3 XML error body
+// carrying the RouteNotFound message. HEAD responses have no body and pass
+// through unchanged.
+func S3RouteNotFoundAsBadGateway(req *http.Request, resp *http.Response) *http.Response {
+	if resp.StatusCode != http.StatusNotFound || req.Method == http.MethodHead {
+		return resp
+	}
+	head, body, _ := peek(resp.Body, maxServiceBody)
+	if len(head) == maxServiceBody || s3ServiceNotFound(head) || serviceNotFound(head) {
+		resp.Body = body
+		return resp
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	var msg bytes.Buffer
+	_ = xml.EscapeText(&msg, []byte(i18n.T(routeNotFoundEN, routeNotFoundRU)))
+	out := badGateway(resp, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>BadGateway</Code><Message>`+msg.String()+`</Message></Error>`)
+	out.Header.Set("Content-Type", "application/xml")
+	return out
+}
+
+func s3ServiceNotFound(body []byte) bool {
+	var e struct {
+		XMLName xml.Name
+		Code    string `xml:"Code"`
+	}
+	return xml.Unmarshal(bytes.TrimSpace(body), &e) == nil && e.XMLName.Local == "Error" && e.Code != ""
 }
 
 // peek reads the first n bytes of body at most. It returns them and the

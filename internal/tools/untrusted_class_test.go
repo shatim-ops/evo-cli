@@ -5,9 +5,12 @@
 package tools
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -15,7 +18,13 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/stack"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // cloudMark ends every string the world of the class gives: a value of the
@@ -117,6 +126,7 @@ var classWorldArgs = map[string]map[string]any{
 	"sg_rule_create": {"cidr": "0.0.0.0/0"},
 	"k8s_helm":       {"release": "web"},
 	"destroy":        {"vm_id": "00000000-0000-4000-8000-0000000000f1"},
+	"stack_status":   {"wait_seconds": 1},
 }
 
 // classLocal are the tools whose answer is evo's own, of the folder or of
@@ -131,14 +141,93 @@ var classLocal = map[string]string{
 // bring to the cloud: each needs what an earlier call leaves in the folder
 // (a deployment, a plan, a job of a stack, a compose file). Only shrinks.
 // Closes by 1.9, before the tag (#2434).
-var classUnreachedPending = map[string]string{
-	"deploy":        "a compose file in the folder",
-	"deploy_apply":  "a plan of deploy_plan",
-	"logs":          "a deployment of the folder",
-	"status":        "a deployment of the folder",
-	"stack_apply":   "a job of stack_plan",
-	"stack_destroy": "a job of stack_plan",
-	"stack_status":  "a job of stack_plan",
+var classUnreachedPending = map[string]string{}
+
+// classWorldRegistry builds a registry for TestUntrustedClass_CloudValueMarkedOrQuoted
+// with fast timings, a mock SSH deployer, and a known state directory.
+func classWorldRegistry(t *testing.T, api http.RoundTripper, cloud provision.CloudAPI, zone string) (*Registry, string) {
+	t.Helper()
+	old := httpretry.DefaultBase
+	httpretry.DefaultBase = api
+	t.Cleanup(func() { httpretry.DefaultBase = old })
+	stateDir := t.TempDir()
+	r := New(func(overrides map[string]any) (*engine.Engine, error) {
+		var buf bytes.Buffer
+		compose, _ := overrides["ComposeFile"].(string)
+		return &engine.Engine{
+			Config: config.Config{
+				ProjectID:   raProject,
+				KeyID:       "k",
+				Secret:      "s",
+				Region:      zone,
+				Image:       "ubuntu-22.04",
+				ComposeFile: compose,
+				S3:          config.S3Config{Endpoint: "https://s3.example.invalid", AccessKey: "a", SecretKey: "s", Region: "ru-central-1"},
+			},
+			Auth:     staticToken{},
+			Cloud:    cloud,
+			Deployer: &faultDeployer{},
+			Printer:  output.NewWithWriter(&buf, output.ModeText, false),
+			StateDir: stateDir,
+			Timings:  faultToolsTimings(),
+		}, nil
+	})
+	r.SetStateDir(stateDir)
+	r.SetCallBudget(containerBudget)
+	return r, stateDir
+}
+
+// prepareClassWorld ensures local fixtures (compose file, deploy plan, state
+// record, or stack job) exist before calling tools that require them.
+func prepareClassWorld(t *testing.T, tool, stateDir, zone, composePath string, call map[string]any) {
+	t.Helper()
+	const vmID = "00000000-0000-4000-8000-0000000000f1"
+	switch tool {
+	case "deploy":
+		_ = os.Remove(state.DefaultPath(stateDir))
+		call["compose_file"] = composePath
+	case "deploy_apply":
+		_ = os.Remove(state.DefaultPath(stateDir))
+		p := faultPlan()
+		p.ProjectID = raProject
+		p.VM.Zone = deployplan.RefSpec{ID: zone, Name: "ru.AZ-1"}
+		if err := deployplan.Save(stateDir, p); err != nil {
+			t.Fatal(err)
+		}
+	case "status", "logs":
+		sf := &state.File{Deployments: []state.DeploymentRecord{{
+			ID:        "dep-class",
+			VMID:      vmID,
+			VMIP:      "203.0.113.10",
+			ProjectID: raProject,
+			Region:    zone,
+			VMName:    "web",
+			Status:    "running",
+			SSHUser:   "user1",
+		}}}
+		if err := state.Write(state.DefaultPath(stateDir), sf); err != nil {
+			t.Fatal(err)
+		}
+	case "stack_apply", "stack_destroy", "stack_status":
+		var m stack.Manifest
+		if err := json.Unmarshal([]byte(`{"name":"s","vpc":{"name":"v"}}`), &m); err != nil {
+			t.Fatal(err)
+		}
+		j := stack.Plan(m)
+		j.ID = "stk-0123456789"
+		j.ProjectID = raProject
+		switch tool {
+		case "stack_destroy":
+			j.Steps[0].ResourceID = vmID
+			j.Steps[0].Status = "done"
+			j.Status = "done"
+		case "stack_status":
+			j.Status = "running"
+		}
+		if err := j.Save(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // countingRT counts the requests of the world.
@@ -187,27 +276,26 @@ func TestUntrustedClass_CloudValueMarkedOrQuoted(t *testing.T) {
 	found := map[string]bool{}
 	reached := map[string]bool{}
 	answers := 0
+	composePath := filepath.Join(t.TempDir(), "docker-compose.yml")
+	if err := os.WriteFile(composePath, []byte("services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:80\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	// The world a person has set up: a zone and an image, the keys of
 	// Object Storage, the billing agreement — without them a tool refuses
 	// before the cloud, and the check reads its refusal (#2434).
 	t.Setenv("CLOUDRU_AGREEMENT_ID", "00000000-0000-4000-8000-0000000000a1")
 	for _, w := range worlds {
-		world := func(c *config.Config) {
-			c.Region = w.zone
-			c.Image = "ubuntu-22.04"
-			c.S3 = config.S3Config{Endpoint: "https://s3.example.invalid", AccessKey: "a", SecretKey: "s", Region: "ru-central-1"}
-		}
 		for _, status := range []int{http.StatusOK, http.StatusUnprocessableEntity} {
 			api := &countingRT{RoundTripper: &oddAPI{status: status, body: w.body}}
 			cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
 			cloud.SetToken("t")
 			cloud.Backoff = 1
-			r := raRegistry(t, api, cloud, world)
-			r.SetCallBudget(containerBudget)
+			r, stateDir := classWorldRegistry(t, api, cloud, w.zone)
 			for _, tl := range r.Tools() {
 				_, consent := schemaProps(tl)["confirmed"]
 				for _, call := range requiredCalls(tl) {
 					maps.Copy(call, classWorldArgs[tl.Name])
+					prepareClassWorld(t, tl.Name, stateDir, w.zone, composePath, call)
 					for _, confirmed := range []bool{false, true} {
 						if confirmed && !consent {
 							continue
@@ -217,12 +305,12 @@ func TestUntrustedClass_CloudValueMarkedOrQuoted(t *testing.T) {
 							args["confirmed"] = true
 						}
 						sent := api.n.Load()
-						_, text, _ := callNamed(t, r, tl.Name, args)
+						text, _ := tl.Handler(t.Context(), args)
 						texts := []string{text}
 						if confirmed {
 							// The repeat answers from the record of the first
 							// call (repeat_of, made/): the same check.
-							_, again, _ := callNamed(t, r, tl.Name, maps.Clone(args))
+							again, _ := tl.Handler(t.Context(), maps.Clone(args))
 							texts = append(texts, again)
 						}
 						for i, text := range texts {

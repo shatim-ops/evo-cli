@@ -20,8 +20,9 @@ import (
 // schema has an argument wait — evo vm create --wait=false worked, evo
 // tools call provision --wait=false did not.
 var toolsCallFlagBridges = map[string]string{
-	"provision.region": "--region is the profile's zone (Config.Region), the default the argument region takes",
-	"deploy.region":    "--region is the profile's zone (Config.Region), the default the argument region takes",
+	"provision.region":        "--region is the profile's zone (Config.Region), the default the argument region takes",
+	"deploy.region":           "--region is the profile's zone (Config.Region), the default the argument region takes",
+	"s3_bucket_create.region": "--region reaches the argument region of s3_bucket_create via applyRegion when not set explicitly",
 }
 
 // toolsCallFlagMisses are the names a flag of tools call shares with an
@@ -29,9 +30,7 @@ var toolsCallFlagBridges = map[string]string{
 // It only shrinks. Closes by 1.10 (release plan 1.9, «Сроки храповиков «к
 // 1.7–1.9»», #1590 question 19 (c)); release plan 1.8, «инвариант флагов
 // tools call», Process · 1.8 (2); the fix is the development's).
-var toolsCallFlagMisses = map[string]string{
-	"s3_bucket_create.region": "the argument is the S3 region (ru-central-1); --region sets the profile's zone, and the bucket is made in the default S3 region",
-}
+var toolsCallFlagMisses = map[string]string{}
 
 // FB170-4, the class (release plan 1.8): an argument of a tool's schema
 // that shares its name with a flag of 'evo tools call' either gets the
@@ -69,6 +68,13 @@ func TestToolsCall_FlagsDoNotShadowSchemaArgs(t *testing.T) {
 					bad = append(bad, fmt.Sprintf("%s: evo tools call %s --wait=false does not reach the argument wait: %v, args %v", key, tl.Name, err, args))
 				}
 				continue
+			}
+			if key == "s3_bucket_create.region" {
+				args := map[string]any{}
+				applyRegion(tl, "ru-central-1", args)
+				if args["region"] != "ru-central-1" {
+					bad = append(bad, fmt.Sprintf("%s: evo tools call %s --region=ru-central-1 does not reach the argument region: args %v", key, tl.Name, args))
+				}
 			}
 			if toolsCallFlagBridges[key] == "" && toolsCallFlagMisses[key] == "" {
 				bad = append(bad, key+": the argument shares its name with the flag --"+name+" of evo tools call; make the flag reach it (as applyWait does for wait) and add it to toolsCallFlagBridges, or name it otherwise")

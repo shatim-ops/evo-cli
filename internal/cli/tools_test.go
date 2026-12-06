@@ -353,6 +353,27 @@ func TestApplyWait_TheToolsOwnWait(t *testing.T) {
 	}
 }
 
+func TestApplyRegion(t *testing.T) {
+	reg := tools.New(nil)
+	s3c, _ := reg.Lookup("s3_bucket_create")
+	args := map[string]any{}
+	applyRegion(s3c, "ru-central-1", args)
+	if args["region"] != "ru-central-1" {
+		t.Errorf("s3_bucket_create --region: got %v, want ru-central-1", args["region"])
+	}
+	args = map[string]any{"region": "explicit-region"}
+	applyRegion(s3c, "ru-central-1", args)
+	if args["region"] != "explicit-region" {
+		t.Errorf("explicit region overridden: %v", args["region"])
+	}
+	vm, _ := reg.Lookup("vm_get")
+	args = map[string]any{}
+	applyRegion(vm, "ru.AZ-1", args)
+	if _, ok := args["region"]; ok {
+		t.Errorf("vm_get got unexpected region arg: %v", args)
+	}
+}
+
 // A tool error without a hint prints no "hint" key in --json, not "hint":""
 // (QA r4 Q10); the other keys stay.
 func TestToolError_JSONWithoutHint(t *testing.T) {

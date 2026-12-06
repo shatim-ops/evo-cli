@@ -20,6 +20,7 @@ check "dns и секреты — до слияния" "classes=tools${nl}before=
 check "сеть, диски, ca, стек — после" "classes=tools${nl}before=${nl}after=ca disk net stack" "internal/nlb/nlb.go internal/tools/tools_disk.go internal/containerapp/app.go internal/stack/apply.go internal/tools/tools_snat.go"
 check "группы безопасности и подсети — net" "classes=tools${nl}before=${nl}after=net" "internal/tools/tools_sg.go internal/tools/tools_sg_create.go internal/tools/tools_subnet.go"
 check "k8s и pg — после" "classes=tools${nl}before=${nl}after=dbaas k8s" "internal/tools/tools_k8s.go internal/tools/tools_pg.go"
+check "резервные копии — opsevo" "classes=tools${nl}before=${nl}after=opsevo" "internal/tools/tools_backup.go"
 check "движок — e2e до слияния" "classes=${nl}before=e2e${nl}after=" "internal/engine/deploy.go internal/sgrules/sgrules.go"
 check "ключи — секреты" "classes=secrets${nl}before=${nl}after=" "internal/tools/creds.go"
 check "адаптер: транспорт и e2e" "classes=transport${nl}before=e2e${nl}after=" "internal/provision/adapter.go"
@@ -87,6 +88,12 @@ check "классы реестра в classify.sh" "classes=new-tool policy${nl}
 # cloud-e2e: чек-лист не назовёт флажок, которого нет.
 while read -r a; do
 	[ "$a" = e2e ] && continue
+	if [ "$a" = opsevo ]; then
+		if ! grep -q 'opsevo)' "$here/../workflows/cloud-e2e.yml"; then
+			echo "FAIL область $a: нет opsevo в cloud-e2e.yml"; fail=1
+		fi
+		continue
+	fi
 	if ! grep -q "^      ${a}_smoke:" "$here/../workflows/cloud-e2e.yml"; then
 		echo "FAIL область $a: нет входа ${a}_smoke в cloud-e2e.yml"; fail=1
 	fi

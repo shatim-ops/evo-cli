@@ -42,9 +42,7 @@ var toolFilesWithoutArea = map[string]string{
 // yet: cloud-e2e has no area that calls their tools. Only shrinks. Closes by
 // 1.9, before rc.1 (release plan 1.9, «Сроки храповиков «к 1.7–1.9»»; the
 // area is «Процесс»'s).
-var toolFilesAreaPending = map[string]string{
-	"internal/tools/tools_backup.go": "backups (wave В5): the area ops makes backups through the API, not through evo's tools; an area of its own comes with backup_delete",
-}
+var toolFilesAreaPending = map[string]string{}
 
 // classifyAreaClause is a clause of classify.sh that names an area: the
 // patterns before ") area <name> ;;".

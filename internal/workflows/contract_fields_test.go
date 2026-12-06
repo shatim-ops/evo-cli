@@ -249,4 +249,4 @@ func TestWorkflows_WritesDeclareCreates(t *testing.T) {
 // group, a cluster addon, a secret version): it only shrinks. Closes by 1.10
 // (release plan 1.9, «Сроки храповиков «к 1.7–1.9»», #1590 question 19 (c));
 // process backlog, #990.
-const createsUndeclared = 3
+const createsUndeclared = 0
