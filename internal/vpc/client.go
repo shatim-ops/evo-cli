@@ -17,7 +17,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strings"
 	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -158,7 +160,7 @@ func (c *Client) listPages(ctx context.Context, path string, query url.Values, f
 		if err := pager.PageStatus(status, data, token != "", apiError); err != nil {
 			return "", err
 		}
-		page, next, err := pager.ObjectPage[map[string]any](data, field, "nextPageToken")
+		page, next, err := pager.ObjectPage[map[string]any](data, field, "nextPageToken", pager.PageFields{Token: "next_page_token"})
 		if err != nil {
 			return "", err
 		}
@@ -220,12 +222,25 @@ func (c *Client) GetOperation(ctx context.Context, id string) (*Operation, error
 
 // ListRoutes lists static routes of a VPC, every page.
 func (c *Client) ListRoutes(ctx context.Context, vpcID string) ([]map[string]any, error) {
-	return c.listPages(ctx, "/v1/vpcs/"+url.PathEscape(vpcID)+"/routes/static", url.Values{}, "routes")
+	rows, err := c.listPages(ctx, "/v1/vpcs/"+url.PathEscape(vpcID)+"/routes/static", url.Values{}, "routes")
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		id, _ := row["id"].(string)
+		subnet, _ := row["subnet"].(string)
+		prefix, err := netip.ParsePrefix(subnet)
+		if strings.TrimSpace(id) == "" || err != nil {
+			return nil, pager.Incomplete(i18n.T("a static route has no ID or valid destination CIDR", "у статического маршрута нет ID или корректного CIDR назначения"))
+		}
+		row["subnet"] = prefix.Masked().String()
+	}
+	return rows, nil
 }
 
 // CreateRoute creates a static route (async). body: {vpcId, projectId, subnet, nextHop}.
 func (c *Client) CreateRoute(ctx context.Context, vpcID string, body map[string]any) (*Operation, error) {
-	return c.doOperation(ctx, http.MethodPost, "/v1/vpcs/"+url.PathEscape(vpcID)+"/routes/static", body)
+	return c.doOperation(httpretry.Once(ctx), http.MethodPost, "/v1/vpcs/"+url.PathEscape(vpcID)+"/routes/static", body)
 }
 
 // DeleteRoute deletes a static route by id (async).

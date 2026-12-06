@@ -87,6 +87,8 @@ func TestCreate_NeverTakesWhatWasThereBefore(t *testing.T) {
 		// destination, which need not appear in the other service rows.
 		row := obj
 		switch f {
+		case "zones":
+			row = strings.Replace(obj, `"name":"web"`, `"name":"web","domain":"example.test."`, 1)
 		case "records":
 			row = fmt.Sprintf(`{"id":%q,"name":"web","type":"a"}`, takenBefore)
 		case "routes":

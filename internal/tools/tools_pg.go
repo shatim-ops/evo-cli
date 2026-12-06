@@ -995,7 +995,7 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 	}
 	// A backup of the name in the cluster: a repeat after a lost answer
 	// made a second one (fault matrix, process audit 1.2.1).
-	list := func(ctx context.Context) ([]map[string]any, error) { return cli.ListBackups(ctx, cid) }
+	list := func(ctx context.Context) ([]map[string]any, error) { return namedResources(cli.ListBackups(ctx, cid)) }
 	existing, err := list(ctx)
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("check the name is free: list backups: %w", "проверка, что имя свободно: список резервных копий: %w"), err)
@@ -1003,16 +1003,44 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 	if id, st, ok := takenName(existing, name); ok {
 		return answered(nameTakenResult(i18n.T("backup", "резервная копия"), name, id, st, "pg_backups cluster_id="+cid)), nil
 	}
+	// ListBackups reads every page. An ID that was already present before
+	// the POST cannot identify the new copy, even if its name changes.
+	previous := make(map[string]bool, len(existing))
+	for _, item := range existing {
+		previous[strings.ToLower(stringArg(item, "id"))] = true
+	}
 	preview := map[string]any{"message": i18n.Tf("pg_backup_create starts a manual backup %q of cluster %s.",
 		"pg_backup_create запускает ручное резервное копирование %q кластера %s.", name, cid),
 		"preview": willPreview(engine.ResourcePGBackup, name, "", map[string]any{"cluster_id": cid}, []string{"cluster_id"})}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		op, err := cli.CreateBackup(ctx, cid, name)
-		if err != nil || op.ID == "" {
+		var opID string
+		if op != nil {
+			opID = op.ID
+		}
+		readBackup := func(ctx context.Context) ([]map[string]any, error) {
+			items, err := list(ctx)
+			if err != nil {
+				return nil, err
+			}
+			var match []map[string]any
+			for _, item := range items {
+				id := stringArg(item, "id")
+				if item["name"] != name || previous[strings.ToLower(id)] || statusGone(stringArg(item, "status")) {
+					continue
+				}
+				if len(match) != 0 || !pgBackupID(id, cid, opID) {
+					return nil, clierrors.New(clierrors.CodeAPIError, i18n.T("the backup list does not identify a unique new backup", "по списку нельзя однозначно определить новую копию"), "")
+				}
+				match = append(match, item)
+			}
+			return match, nil
+		}
+		if err != nil || opID == "" {
 			if err == nil {
 				err = noID("operation")
 			}
-			return lostCreate(ctx, "pg_backup_create", list, i18n.T("backup", "резервная копия"), name, nil, "pg_backups cluster_id="+cid, fmt.Errorf(i18n.T("create backup: %w", "создание резервной копии: %w"), err))
+			return lostCreate(ctx, "pg_backup_create", readBackup, i18n.T("backup", "резервная копия"), name, nil, "pg_backups cluster_id="+cid, fmt.Errorf(i18n.T("create backup: %w", "создание резервной копии: %w"), err))
 		}
 		// The read of the operation knows only its id and reads no backup:
 		// the note names the read after it ends (#1816; a convention of the
@@ -1020,13 +1048,28 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 		out := map[string]any{"status": "backing_up", "operation_id": op.ID,
 			"note": i18n.T(fmt.Sprintf("Async — poll pg_operation(operation_id). The read of the operation does not read a backup: once it is done, pg_backups cluster_id=%s names the backup and its state.", cid),
 				fmt.Sprintf("Асинхронно — ход: evo pg operation %s. Чтение операции резервную копию не читает: когда операция кончится, копию и её состояние покажет evo pg backups %s.", quoteCloud(op.ID), cid))}
-		if op.ResourceID != "" {
-			out["backup_id"] = op.ResourceID
+		// The operation can identify the cluster. In that case only the
+		// cluster's backup list can supply the ID of the new backup.
+		if id := op.ResourceID; pgBackupID(id, cid, opID) && !previous[strings.ToLower(id)] {
+			out["backup_id"] = id
+			s.goingOn(ctx, out, "pg_operation", opID, id, listedBy(list, id, name))
+		} else {
+			s.goingOn(ctx, out, "pg_operation", opID, "", func(ctx context.Context) (map[string]any, error) {
+				items, err := readBackup(ctx)
+				if len(items) == 0 {
+					return nil, err
+				}
+				out["backup_id"] = items[0]["id"]
+				return items[0], nil
+			})
 		}
-		// A backup has no read of its own: the cluster's list names it.
-		s.goingOn(ctx, out, "pg_operation", op.ID, op.ResourceID, listedBy(list, op.ResourceID, name))
 		return toJSON(out), false
 	}}, nil
+}
+
+func pgBackupID(id, clusterID, operationID string) bool {
+	id = strings.TrimSpace(id)
+	return id != "" && !strings.EqualFold(id, strings.TrimSpace(clusterID)) && !strings.EqualFold(id, strings.TrimSpace(operationID))
 }
 
 // pgCreatePreview is the preview of pg_create: the cluster as resolved,

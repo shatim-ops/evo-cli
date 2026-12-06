@@ -67,9 +67,11 @@ type ApplyResult struct {
 // its stages on P, the wait for the VM on Wait, the ports opened in the
 // words of deploy (Ports). A nil *Progress shows nothing.
 type Progress struct {
-	P     *output.Printer
-	Wait  Waiter
-	Ports func(sgrules.OpenResult, *state.DeploymentRecord)
+	// OperatorSSH means the server operator holds the deployment key.
+	OperatorSSH bool
+	P           *output.Printer
+	Wait        Waiter
+	Ports       func(sgrules.OpenResult, *state.DeploymentRecord)
 }
 
 // Waiter is the wait for the VM as it is shown (engine.WaitLine): told each
@@ -372,6 +374,11 @@ poll:
 		}
 		if open, seen := waitForSSHPort(ctx, ip, sshWait, show); open {
 			sshNote = "SSH port 22 is open — connect now with the ssh command above."
+			if show != nil && show.OperatorSSH {
+				sshNote = "SSH port 22 is open."
+			}
+		} else if show != nil && show.OperatorSSH {
+			sshNote = "SSH port 22 was not confirmed reachable. Ask the server operator to check access."
 		} else {
 			sshNote = sshUnreachedNote(ip, sshWait, seen)
 		}

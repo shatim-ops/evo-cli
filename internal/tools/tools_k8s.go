@@ -425,7 +425,7 @@ func (s *Registry) handleK8sKubeconfig(ctx context.Context, args map[string]any)
 	if !embed {
 		return toJSON(map[string]any{"kubeconfig": plain, "auth": i18n.T("cloudlogin exec-plugin (must be installed)", "плагин cloudlogin (должен быть установлен)")}), false
 	}
-	keyID, secret := s.accessKey()
+	keyID, secret := s.accessKey(ctx)
 	if keyID == "" || secret == "" {
 		return toJSON(map[string]any{
 			"kubeconfig": plain,

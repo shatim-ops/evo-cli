@@ -26,10 +26,13 @@ func TestResourceID_MarkedInTheAnswerOfAWrite(t *testing.T) {
 	first := opWaitFirstDelay
 	opWaitFirstDelay = time.Millisecond
 	t.Cleanup(func() { opWaitFirstDelay = first })
-	body := hostileBody(map[string]any{"id": hostileName, "operation_id": hostileName, "operationId": hostileName})
+	body := hostileWriteBody()
 	seen, bad := map[string]bool{}, map[string]bool{}
 	for _, status := range []int{http.StatusOK, http.StatusAccepted} {
-		api := &oddAPI{status: status, body: body}
+		cluster := meaningfulString("cluster_id")
+		api := &pgBackupWorld{cluster: cluster, operation: "op-1", resource: cluster,
+			after:    []map[string]any{{"name": meaningfulString("name"), "id": hostileName, "status": "BACKUP_STATUS_STARTED"}},
+			fallback: &oddAPI{status: status, body: body}}
 		cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
 		cloud.SetToken("t")
 		cloud.Backoff = 1

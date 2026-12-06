@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -432,6 +433,9 @@ func New(factory EngineFactory) *Registry {
 			// it outside properties, which declares actual consent gates.
 			t.InputSchema["patternProperties"] = map[string]any{"^confirmed$": true}
 		}
+		if networkCreate(t.Name) {
+			declareRetryConfirmation(*t)
+		}
 		if takesConsent(*t) && t.Decl.PartialConsent == nil {
 			t.Description += " " + consentText(t.Name)
 		}
@@ -585,10 +589,15 @@ func (r *Registry) SetReadOnly() { r.readOnly = true }
 // registry serves calls.
 func (r *Registry) SetProjectBound() {
 	r.projectBound = true
-	for _, t := range r.tools {
-		if everySendIsAChange[t.Name].read != "" && len(targetArgs(t.Name)) != 0 {
+	for i := range r.tools {
+		t := &r.tools[i]
+		if t.Name == "stack_plan" {
 			props := t.InputSchema["properties"].(map[string]any)
-			props["retry_confirmation"] = map[string]any{"type": "string", "description": "One-use confirmation from interrupted.retry_confirmation. Supply with confirmed=true only after the person agrees to one additional change."}
+			props["project_id"] = withMinLength(strProp("Allowed project UUID for this stack. Defaults to the current project."))
+			t.Decl.IDArgs = append(slices.Clone(decls[t.Name].IDArgs), idArg{name: "project_id", why: whyProjectArg})
+		}
+		if everySendIsAChange[t.Name].read != "" && len(targetArgs(t.Name)) != 0 {
+			declareRetryConfirmation(*t)
 		}
 	}
 }

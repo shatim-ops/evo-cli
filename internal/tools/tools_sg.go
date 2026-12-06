@@ -27,6 +27,68 @@ const sgRuleGoneTimeout = 30 * time.Second
 // more.
 const sgRuleGone = "gone"
 
+// portGroupPreview identifies the group using the same project filter and
+// the same group record the planner used to select its rules.
+func portGroupPreview(message, project string, group *provision.SecurityGroup) map[string]any {
+	target := map[string]any{"name": group.Name, "id": group.ID}
+	preview := map[string]any{"security_group": group.Name, "target": target}
+	projectText := i18n.T("unspecified", "не задан")
+	if project != "" {
+		preview["project_id"], preview["project_from"] = project, "request_context"
+		projectText = quoteCloud(project)
+	}
+	zone := i18n.T("not reported", "не указана")
+	zoneRef := map[string]string{}
+	if id := group.AvailabilityZoneID; id != "" {
+		zoneRef["id"], zone = id, quoteCloud(id)
+	}
+	if name := group.AvailabilityZoneName; name != "" {
+		zoneRef["name"] = name
+		if group.AvailabilityZoneID == "" {
+			zone = quoteCloud(name)
+		} else {
+			zone = fmt.Sprintf("%q (%q)", name, group.AvailabilityZoneID)
+		}
+	}
+	if len(zoneRef) != 0 {
+		target["zone"] = zoneRef
+	}
+	preview["message"] = message + i18n.Tf(" Project (group list request): %s, zone: %s, group ID: %q.",
+		" Проект (запрос списка групп): %s, зона: %s, ID группы: %q.", projectText, zone, group.ID)
+	return preview
+}
+
+type portRuleChange struct {
+	ID   string `json:"id"`
+	Port int    `json:"port"`
+}
+
+// A successful DELETE can leave the rule in "deleting". Verify all
+// accepted requests with one complete read of the group.
+func deletedPortRules(ctx context.Context, eng *engine.Engine, groupID string, accepted []portRuleChange) []portRuleChange {
+	deleted := []portRuleChange{}
+	if len(accepted) == 0 {
+		return deleted
+	}
+	rules, err := provision.ReadSecurityGroupRulesForCleanup(ctx, eng.Cloud, groupID, eng.Config.ProjectID)
+	if err != nil {
+		return deleted
+	}
+	present := make(map[string]bool, len(rules))
+	for _, rule := range rules {
+		if rule == nil || rule.ID == "" {
+			return deleted
+		}
+		present[rule.ID] = true
+	}
+	for _, rule := range accepted {
+		if !present[rule.ID] {
+			deleted = append(deleted, rule)
+		}
+	}
+	return deleted
+}
+
 // sgRuleSource is the source of a rule in words: its prefix, or the group
 // it lets in — named as a group, never as «anywhere» («Риск», conclusion
 // to #1490, У2: a person who reads «22 stays open to anyone» and deletes

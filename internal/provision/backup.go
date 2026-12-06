@@ -56,7 +56,7 @@ var _ BackupAPI = (*CloudRuAdapter)(nil)
 // ListBackups lists the backups of a project, every page (listRaw); a
 // filter of the list (Narrowed) narrows the request.
 func (a *CloudRuAdapter) ListBackups(ctx context.Context, projectID string) ([]map[string]any, error) {
-	return listRaw(a, ctx, "/api/v1/backups", projectID)
+	return listRaw(a, ctx, "/api/v1/backups", projectID, listCompatible)
 }
 
 // GetBackup reads one backup by id; a backup that is not there is a 404

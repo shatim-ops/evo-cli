@@ -74,8 +74,8 @@ func TestColorAllowed_EmptyNoColorKeepsColor(t *testing.T) {
 	}
 }
 
-// Цвет сообщений об ошибках решается по stderr, а не по stdout:
-// «evo … 2>err.log» в терминале писал ANSI-коды в файл.
+// Error color is decided by stderr rather than stdout:
+// running "evo ... 2>err.log" in a terminal used to write ANSI codes to the file.
 func TestNew_ErrorColorFollowsStderr(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("TERM", "xterm")

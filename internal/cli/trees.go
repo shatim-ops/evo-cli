@@ -601,15 +601,16 @@ var evoFlagsKubectlLacks = map[string]bool{"--json": true, "--yes": true, "-y": 
 // evoFlagInRest refuses an evo flag placed in the pass-through tail, up to a
 // "--" (what follows it is a command inside the container).
 func evoFlagInRest(cmd *cobra.Command, rest []string, firstArg string) error {
-	for _, a := range rest {
+	for i, a := range rest {
 		if a == "--" {
 			return nil
 		}
 		if evoFlagsKubectlLacks[a] || strings.HasPrefix(a, "--json=") || strings.HasPrefix(a, "--yes=") {
+			flag := strings.SplitN(a, "=", 2)[0]
 			return clerrors.New(clerrors.CodeUsage,
-				i18n.Tf("%s: %s after the arguments would go to the tool", "%s: %s после аргументов достался бы инструменту", cmd.CommandPath(), a),
+				i18n.Tf("%s: %s (word %d) after the arguments would go to the tool", "%s: %s (аргумент %d) после аргументов достался бы инструменту", cmd.CommandPath(), flag, i+1),
 				i18n.Tf("Put evo flags first: '%s %s <%s> …'.", "Флаги evo ставьте первыми: '%s %s <%s> …'.",
-					cmd.CommandPath(), strings.SplitN(a, "=", 2)[0], firstArg))
+					cmd.CommandPath(), flag, firstArg))
 		}
 	}
 	return nil
@@ -688,6 +689,24 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 		}
 		if p.Type == "array" {
 			vals, _ := cmd.Flags().GetStringArray(name)
+			if t.Name == "k8s_helm" && p.Name == "set" {
+				if len(vals) == 1 && strings.HasPrefix(strings.TrimSpace(vals[0]), "[") {
+					v, err := coerceArg(p, vals[0])
+					if err != nil {
+						return nil, clerrors.New(clerrors.CodeUsage, fmt.Sprintf("--%s: %v", name, err), "")
+					}
+					out[p.Name] = v
+					continue
+				}
+				items := make([]any, 0, len(vals))
+				for _, val := range vals {
+					if val != "" {
+						items = append(items, val)
+					}
+				}
+				out[p.Name] = items
+				continue
+			}
 			raw = strings.Join(vals, ",")
 		} else {
 			raw = cmd.Flags().Lookup(name).Value.String()
@@ -1077,7 +1096,7 @@ func renderVMCard(p *output.Printer, w io.Writer, text string) error {
 	}
 	if json.Unmarshal([]byte(text), &a) == nil && a.Result != "" {
 		line := map[string]string{
-			"ok":         i18n.T("Result: ok — every check passed", "Итог: ok — все проверки прошли"),
+			"ok":         i18n.T("Result: ok — all VM and network health checks passed", "Итог: ok — все проверки состояния ВМ и сети прошли"),
 			"problem":    i18n.T("Result: problem — see the checks with result problem", "Итог: problem — см. проверки с результатом problem"),
 			"incomplete": i18n.T("Result: incomplete — not everything was checked (not_checked, unknown)", "Итог: incomplete — проверено не всё (not_checked, unknown)"),
 		}[a.Result]

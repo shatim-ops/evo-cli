@@ -69,7 +69,8 @@ func TestHistory_CheckSaysWhatAReadByIDDoesNotSee(t *testing.T) {
 		{name: "another key", tool: "cert_import", id: resGone, outcome: history.Created, key: other, says: checkOtherKey},
 		{name: "card of another project", tool: "pg_create", id: resForeign, outcome: history.Created, key: this, says: checkReadFailed, reads: 1},
 		{name: "a line with no key", tool: "pg_create", id: resGone, outcome: history.Created, says: checkNoKey},
-		{name: "a kind with no read by id", tool: "disk_create", id: resGone, outcome: history.Created, key: this, says: checkNoRead},
+		{name: "disk gone by id", tool: "disk_create", id: resGone, outcome: history.Created, key: this, says: checkNotSeen, reads: 1},
+		{name: "a kind with no read by id", tool: "kafka_create", id: resGone, outcome: history.Created, key: this, says: checkNoRead},
 		{name: "an outcome not known: the id may be a name", tool: "pg_create", id: resGone, outcome: history.Unknown, key: this, says: checkNotByID},
 		{name: "a line with no project", tool: "pg_create", id: resGone, outcome: history.Created, project: "-", key: this, says: checkNoProject},
 		{name: "a resource in a parent", tool: "k8s_add_nodepool", id: resGone, outcome: history.Created, parent: "cluster_id=" + resForeign, key: this, says: checkInParent},
@@ -89,6 +90,9 @@ func TestHistory_CheckSaysWhatAReadByIDDoesNotSee(t *testing.T) {
 			}
 			line := history.Line{Time: at, Tool: c.tool, ProjectID: project, Kind: resourceKind(c.tool), Parent: c.parent,
 				ResourceID: c.id, Outcome: c.outcome, IntentID: "a000000000000001", Key: c.key}
+			if c.tool == "disk_create" {
+				line.KeyFingerprint = makerFingerprint(eng)
+			}
 			if err := history.Append(hdir, line); err != nil {
 				t.Fatal(err)
 			}
@@ -149,7 +153,7 @@ func TestHistory_CheckReadsTheLaterLineAndKeepsItsBudget(t *testing.T) {
 	add("c000000000000002", "pg_create", history.Found, resMine)
 	// Lines it does not read spend no budget: a kind with no read by id.
 	for i := 0; i < 3; i++ {
-		add(fmt.Sprintf("d00000000000000%d", i), "disk_create", history.Created, fmt.Sprintf("00000000-0000-4000-8000-0000000d000%d", i))
+		add(fmt.Sprintf("d00000000000000%d", i), "kafka_create", history.Created, fmt.Sprintf("00000000-0000-4000-8000-0000000d000%d", i))
 	}
 	for i := 0; i < historyCheckMax+2; i++ {
 		add(fmt.Sprintf("e0000000000000%02x", i), "pg_create", history.Created, fmt.Sprintf("00000000-0000-4000-8000-0000000e00%02x", i))
@@ -173,13 +177,13 @@ func TestHistory_CheckReadsTheLaterLineAndKeepsItsBudget(t *testing.T) {
 	}
 }
 
-type pgHistoryAnswer struct {
+type historyCheckAnswer struct {
 	Live       []historyLine
 	WouldClose []historyLine `json:"would_close"`
 	Checked    historyChecked
 }
 
-func checkPGHistory(t *testing.T, r *Registry, project string, lines ...history.Line) pgHistoryAnswer {
+func checkHistoryLines(t *testing.T, r *Registry, project string, lines ...history.Line) historyCheckAnswer {
 	t.Helper()
 	args := map[string]any{"check": true}
 	if project != "" {
@@ -196,6 +200,9 @@ func checkPGHistory(t *testing.T, r *Registry, project string, lines ...history.
 		line.IntentID = fmt.Sprintf("%016x", i+1)
 		line.Kind = resourceKind(line.Tool)
 		line.Key = eng.Maker()
+		if line.Kind == "disk" {
+			line.KeyFingerprint = makerFingerprint(eng)
+		}
 		if err := history.Append(dir, line); err != nil {
 			t.Fatal(err)
 		}
@@ -204,7 +211,7 @@ func checkPGHistory(t *testing.T, r *Registry, project string, lines ...history.
 	if failed {
 		t.Fatal(text)
 	}
-	var got pgHistoryAnswer
+	var got historyCheckAnswer
 	if err := json.Unmarshal([]byte(text), &got); err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +234,7 @@ func TestHistory_PostgreSQLReadsAndRepeatedLines(t *testing.T) {
 			checkAt(t)
 			f := &ownerFake{clusterStatus: "DELETED", goneStatus: http.StatusForbidden}
 			r := ownerRegistry(t, f, tc.bound, tc.project)
-			got := checkPGHistory(t, r, tc.filter,
+			got := checkHistoryLines(t, r, tc.filter,
 				history.Line{Tool: "pg_delete", Target: "cluster_id=" + resMine, Outcome: history.Unknown},
 				history.Line{Tool: "pg_delete", ResourceID: resMine, Outcome: history.Unknown},
 				history.Line{Tool: "pg_create", ProjectID: tc.project, ResourceID: resForeign, Outcome: history.Created},
@@ -289,7 +296,7 @@ func TestHistory_PostgreSQLTokenRefusalBeforeRead(t *testing.T) {
 		return eng, err
 	}
 	lines := pgHistoryCreates(historyCheckMax + 1)
-	got := checkPGHistory(t, r, "", lines...)
+	got := checkHistoryLines(t, r, "", lines...)
 	if requests := f.log(); len(requests) != 0 || got.Checked.Read != len(requests) {
 		t.Errorf("requests = %v, checked.read = %d, want zero", requests, got.Checked.Read)
 	}
@@ -338,7 +345,7 @@ func TestHistory_PostgreSQLRetriesSpendReadBudget(t *testing.T) {
 		fmt.Fprintf(w, `{"id":%q,"project_id":%q,"status":"RUNNING"}`, id, ownProject)
 		return true
 	}}
-	got := checkPGHistory(t, r, "", lines...)
+	got := checkHistoryLines(t, r, "", lines...)
 	if !slices.Equal(reads, wantReads) || got.Checked.Read != len(reads) {
 		t.Errorf("GETs = %v, checked.read = %d, want %v", reads, got.Checked.Read, wantReads)
 	}
@@ -765,6 +772,120 @@ func TestHistory_LegacyClusterDeletionScope(t *testing.T) {
 					t.Fatalf("earlier live result=%q; want %q", got.Live[0].CheckResult, checkLater)
 				}
 			})
+		}
+	}
+}
+
+// GD-02: an earlier live line for the same PostgreSQL or Redis cluster inherits
+// a confirmed terminal status (DELETED or ERASED) from the later line
+// (checkLater -> checkGone): checked.gone is exact, the cluster is omitted from
+// root live, own object is read once, and a foreign-project line is never read.
+func TestHistory_GD02_EarlierLineInheritsTerminalClusterState(t *testing.T) {
+	for _, svc := range []struct {
+		name, host, createTool, deleteTool string
+		omitCardProject                    bool
+	}{
+		{"postgresql", "postgresql.api.cloud.ru", "pg_create", "pg_delete", false},
+		{"redis/card-project", "redis.api.cloud.ru", "redis_create", "redis_delete", false},
+		{"redis/list-project", "redis.api.cloud.ru", "redis_create", "redis_delete", true},
+	} {
+		for _, status := range []string{"DELETED", "ERASED"} {
+			for _, pair := range []struct {
+				name       string
+				secondTool string
+				secondOut  string
+			}{
+				{"create+found", svc.createTool, history.Found},
+				{"create+delete-unknown", svc.deleteTool, history.Unknown},
+			} {
+				t.Run(svc.name+"/"+status+"/"+pair.name, func(t *testing.T) {
+					checkAt(t)
+					r := ownerRegistry(t, &ownerFake{}, true, ownProject)
+					eng, err := r.newEngine(map[string]any{"ProjectID": ownProject})
+					if err != nil {
+						t.Fatal(err)
+					}
+					hdir := history.DirOf(intent.Dir(eng.StateDir))
+					lines := []history.Line{
+						{
+							Time: "2026-11-17T10:00:00Z", Tool: svc.createTool, Kind: resourceKind(svc.createTool),
+							ResourceID: resMine, ProjectID: ownProject, Outcome: history.Created,
+							Key: eng.Maker(), IntentID: "0000000000000001",
+						},
+						{
+							Time: "2026-11-17T10:01:00Z", Tool: pair.secondTool, Kind: resourceKind(pair.secondTool),
+							ResourceID: resMine, ProjectID: ownProject, Outcome: pair.secondOut,
+							Key: eng.Maker(), IntentID: "0000000000000002",
+						},
+						// Foreign project line must stay completely unread on --allow-project.
+						{
+							Time: "2026-11-17T10:02:00Z", Tool: svc.createTool, Kind: resourceKind(svc.createTool),
+							ResourceID: resForeign, ProjectID: ownForeign, Outcome: history.Created,
+							Key: eng.Maker(), IntentID: "0000000000000003",
+						},
+					}
+					for _, l := range lines {
+						if err := history.Append(hdir, l); err != nil {
+							t.Fatal(err)
+						}
+					}
+					file := filepath.Join(hdir, "2026-11-17.jsonl")
+					before, err := os.ReadFile(file)
+					if err != nil {
+						t.Fatal(err)
+					}
+					ownCardReads, foreignReads := 0, 0
+					httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+						if req.Method != http.MethodGet || req.URL.Host != svc.host {
+							t.Fatalf("unexpected request %s %s", req.Method, req.URL)
+						}
+						switch req.URL.Path {
+						case "/v1/clusters/" + resMine:
+							ownCardReads++
+							if svc.omitCardProject {
+								fmt.Fprintf(w, `{"id":%q,"status":%q}`, resMine, status)
+							} else {
+								fmt.Fprintf(w, `{"id":%q,"project_id":%q,"status":%q}`, resMine, ownProject, status)
+							}
+						case "/v1/clusters/" + resForeign:
+							foreignReads++
+							w.WriteHeader(http.StatusForbidden)
+						case "/v1/clusters":
+							if req.URL.Query().Get("project_id") == ownForeign {
+								foreignReads++
+								w.WriteHeader(http.StatusForbidden)
+								return true
+							}
+							if !svc.omitCardProject || req.URL.Query().Get("project_id") != ownProject {
+								t.Fatalf("unexpected scoped list %s", req.URL)
+							}
+							fmt.Fprintf(w, `{"clusters":[{"id":%q}]}`, resMine)
+						default:
+							t.Fatalf("unexpected read %s", req.URL)
+						}
+						return true
+					}}
+					raw, failed := r.handlers["history"](context.Background(), map[string]any{"check": true, "since": "2026-11-01"})
+					if failed {
+						t.Fatal(raw)
+					}
+					var got historyCheckAnswer
+					if err := json.Unmarshal([]byte(raw), &got); err != nil {
+						t.Fatal(err)
+					}
+					if ownCardReads != 1 || foreignReads != 0 {
+						t.Fatalf("ownCardReads=%d foreignReads=%d; want 1 and 0", ownCardReads, foreignReads)
+					}
+					if got.Checked.Read != 1 || got.Checked.Gone != 1 || got.Checked.WouldClose != 0 ||
+						len(got.Checked.NotChecked) != 0 || len(got.WouldClose) != 0 || len(got.Live) != 0 {
+						t.Fatalf("checked=%+v would_close=%+v live=%+v; want read=1 gone=1 empty not_checked/live", got.Checked, got.WouldClose, got.Live)
+					}
+					after, err := os.ReadFile(file)
+					if err != nil || !bytes.Equal(before, after) {
+						t.Fatalf("history check modified journal bytes: %v", err)
+					}
+				})
+			}
 		}
 	}
 }

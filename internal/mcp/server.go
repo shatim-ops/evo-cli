@@ -784,7 +784,8 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 // can do just that on its own. Each tool words its own message; this one
 // line, the same everywhere, says whose decision it is.
 const approvalNote = "Stop here. Show this preview to the user and ask for explicit approval. " +
-	"Call again with confirmed=true only after the user approved this action in the conversation; never decide it yourself."
+	"Call again with confirmed=true only after the user approved this action in the conversation; never decide it yourself. " +
+	"An empty list immediately after an interrupted request does not prove that the cloud rejected it. Never pass retry_confirmation without fresh, explicit user approval for one additional send."
 
 // withApprovalNote adds approvalNote to a confirmation_required answer and
 // leaves every other answer as it is. Re-encoding sorts the keys and

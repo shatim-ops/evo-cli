@@ -159,7 +159,7 @@ func historyOutcome(name string, args map[string]any, answer string) history.Out
 			out.Result = history.Unknown
 		case name == "deploy" && stringArg(res, "deploy_action") == "updated":
 			out.Result, out.ResourceID = history.Changed, id
-		case strings.HasPrefix(status, "already_") || (name == "deploy" && stringArg(res, "deploy_action") == "unchanged"):
+		case strings.HasPrefix(status, "already_") || networkCreate(name) && stringArg(res, "existing_id") == id || (name == "deploy" && stringArg(res, "deploy_action") == "unchanged"):
 			out.Result, out.ResourceID = history.Found, id
 		default:
 			out.Result, out.ResourceID = history.Created, id

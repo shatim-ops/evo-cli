@@ -94,9 +94,13 @@ func TestSubnetCreate_ARepeatAfterWaitingSendsNoSecondCreate(t *testing.T) {
 // natWaitAPI is compute's SNAT gateways with none listed: a POST is taken
 // (CREATING, an id) and counted, and the list shows it only once listed.
 type natWaitAPI struct {
-	mu     sync.Mutex
-	posts  int
-	listed bool
+	mu                   sync.Mutex
+	posts                int
+	listed               bool
+	readyOnPost          bool
+	listAfterPost        bool
+	onPost               func()
+	listedID, listedZone string
 }
 
 func (a *natWaitAPI) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -106,9 +110,20 @@ func (a *natWaitAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 	switch {
 	case r.URL.Path == "/api/v1/nat-gateways" && r.Method == http.MethodPost:
 		a.posts++
-		_, _ = io.WriteString(rec, `{"id":"00000000-0000-4000-8000-0000000000e2","name":"evo-n","status":"CREATING"}`)
-	case r.URL.Path == "/api/v1/nat-gateways" && a.listed:
-		_, _ = io.WriteString(rec, `{"items":[{"id":"00000000-0000-4000-8000-0000000000e2","name":"evo-n","status":"CREATED"}],"total":1}`)
+		if a.onPost != nil {
+			a.onPost()
+		}
+		status := "CREATING"
+		if a.readyOnPost {
+			status = "CREATED"
+		}
+		_ = json.NewEncoder(rec).Encode(map[string]any{"id": "00000000-0000-4000-8000-0000000000e2", "name": "evo-n", "status": status})
+	case r.URL.Path == "/api/v1/nat-gateways" && (a.listed || a.listAfterPost && a.posts > 0):
+		row := map[string]any{"id": firstNonEmptyStr(a.listedID, "00000000-0000-4000-8000-0000000000e2"), "name": "evo-n", "status": "CREATED", "nat_type": "Public sNAT", "availability_zone_id": firstNonEmptyStr(a.listedZone, receiptZone)}
+		_ = json.NewEncoder(rec).Encode(map[string]any{"items": []any{row}, "total": 1})
+	case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/nat-gateways/00000000-0000-4000-8000-0000000000e2":
+		a.listed, a.listAfterPost = false, false
+		rec.WriteHeader(http.StatusNoContent)
 	case r.URL.Path == "/api/v1/nat-gateways":
 		_, _ = io.WriteString(rec, `{"items":[],"total":0}`)
 	default:
@@ -162,7 +177,7 @@ var finding01 = map[string]bool{"pg_create": true, "kafka_create": true, "redis_
 // whose answer no longer goes on fails it too.
 var madeRepeatCreates = map[string]bool{"pg_create": true, "kafka_create": true, "redis_create": true, "k8s_create": true,
 	"k8s_add_nodepool": true, "lb_create": true, "ar_create": true, "vpc_create": true, "tg_create": true, "pg_backup_create": true,
-	"subnet_create": true, "snat_create": true, "disk_create": true, "dns_zone_create": true}
+	"subnet_create": true, "snat_create": true, "disk_create": true, "dns_zone_create": true, "dns_record_create": true, "vpc_route_create": true}
 
 // madeRepeatPending are the creates whose answer goes on, not yet in the
 // «Миграция» of D113, with the line of the plan that brings them there.
@@ -545,7 +560,7 @@ func TestDNSZoneCreate_ARepeatWhoseListFailsSendsNoSecondCreate(t *testing.T) {
 	}
 }
 
-// forgetMadeOf takes away only the file of the resource a delete answered
+// forgetDeletedMade takes away only the file of the resource a delete answered
 // gone: not on a delete that failed, not the files of other ids, and no
 // file whose name is not of the form madeKey makes («Риск», conclusion
 // 405, У3).
@@ -579,7 +594,7 @@ func TestMade_ForgetTakesOnlyTheFileOfTheDeletedResource(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			forgetMadeOf(root, "dns_zone_delete", map[string]any{"id": gone, "confirmed": true}, c.answer, nil)
+			forgetDeletedMade(root, "dns_zone_delete", map[string]any{"id": gone, "confirmed": true}, c.answer, nil)
 			var left []string
 			for k, f := range files {
 				if _, err := os.Stat(filepath.Join(dir, f)); err == nil {

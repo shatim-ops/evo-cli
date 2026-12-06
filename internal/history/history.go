@@ -130,6 +130,8 @@ type Line struct {
 	// only with that key — another key may not see it (У7, R-82). Not in
 	// the answer of history.
 	Key *state.Maker `json:"key,omitempty"`
+	// KeyFingerprint identifies the sending key locally when checking disk records.
+	KeyFingerprint string `json:"key_fingerprint,omitempty"`
 }
 
 // DirName is the directory of the journal: beside intents/.
@@ -157,7 +159,7 @@ func Append(dir string, l Line) error {
 	l.Format = Format
 	// What evo writes evo reads: a text longer than a reader takes is cut,
 	// with a mark, not dropped with its line (311, У1).
-	for _, f := range []*string{&l.Tool, &l.Surface, &l.ProjectID, &l.Zone, &l.Name, &l.Target, &l.Kind, &l.Parent, &l.ResourceID, &l.Reason, &l.OperationID, &l.JobID, &l.StateDir} {
+	for _, f := range []*string{&l.Tool, &l.Surface, &l.ProjectID, &l.Zone, &l.Name, &l.Target, &l.Kind, &l.Parent, &l.ResourceID, &l.Reason, &l.OperationID, &l.JobID, &l.StateDir, &l.KeyFingerprint} {
 		*f = fit(*f)
 	}
 	if l.Key != nil {

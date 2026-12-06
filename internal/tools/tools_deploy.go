@@ -7,23 +7,26 @@ package tools
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
-	"github.com/shatim-ops/evo-cli/internal/clock"
-	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
-	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"net/netip"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -66,6 +69,38 @@ func authorize(ctx context.Context, eng *engine.Engine) error {
 	return nil
 }
 
+type admittedPlanKey struct{}
+
+// loadCallPlan establishes the project before argument resolution and intent
+// handling. A project that cannot supply an engine cannot describe a plan.
+func (s *Registry) loadCallPlan(tool, planID, explicitProject string) (*deployplan.Plan, error) {
+	dir, declared := s.stateDir()
+	if !declared {
+		return nil, errNoStateDir()
+	}
+	explicitProject = projectscope.Canonical(explicitProject)
+	admit := func(project string) bool {
+		return (explicitProject == "" || projectscope.Canonical(project) == explicitProject) && s.admitStoredProject(project)
+	}
+	plan, err := deployplan.LoadFor(dir, planID, admit)
+	if err != nil && tool == "deploy_apply" && deployplan.Gone(dir, planID) {
+		if applied := appliedPlan(dir, planID, admit); applied != nil {
+			return nil, applied
+		}
+	}
+	return plan, err
+}
+
+func (s *Registry) savedPlan(ctx context.Context, dir, planID string) (*deployplan.Plan, error) {
+	if s.projectBound {
+		if plan, ok := ctx.Value(admittedPlanKey{}).(*deployplan.Plan); ok && plan.PlanID == planID {
+			return plan, nil
+		}
+		return nil, clierrors.ProjectRequired()
+	}
+	return deployplan.Load(dir, planID)
+}
+
 // handleDeployPlan resolves a plan (read-only) and returns it with a cost
 // estimate and a plan_id. Creates nothing. If base_plan_id is given, it starts
 // from that plan's parameters and overlays only the provided fields (a patch),
@@ -91,7 +126,7 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 	// Base parameters: a fresh request, or a patch on an existing plan.
 	var params deployplan.Params
 	if base := stringArg(args, "base_plan_id"); base != "" {
-		bp, lErr := deployplan.Load(eng.StateDir, base)
+		bp, lErr := s.savedPlan(ctx, eng.StateDir, base)
 		if lErr != nil {
 			return errResult(lErr), true
 		}
@@ -158,7 +193,7 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 	}
 	// A name another VM has is refused now, not at deploy_apply: only the
 	// folder's own VM is planned again (D73).
-	if ans, refused := vmNameFree(ctx, eng, plan.VM.Name, ownIn(folderVMs(eng))); refused {
+	if ans, refused := vmNameFree(ctx, eng, plan.VM.Name, ownIn(folderVMs(planDeploymentView(ctx, eng)))); refused {
 		return ans, true
 	}
 	// A patch (base_plan_id) starts from what the caller asked, not from
@@ -206,6 +241,9 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 		return toJSON(view), false
 	}
 	if err := deployplan.Save(eng.StateDir, plan); err != nil {
+		if s.projectBound {
+			err = clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Could not save the deployment plan.", "Не удалось сохранить план развёртывания."), i18n.T("Ask the server operator to check the plan storage and retry.", "Попросите оператора сервера проверить хранилище планов и повторите вызов."))
+		}
 		return errResult(err), true
 	}
 	view["plan_id"] = plan.PlanID
@@ -251,10 +289,10 @@ func overlayInt(args map[string]any, key string, dst *int) {
 	}
 }
 
-// recordDeployment records the VM of a deploy_apply in the local state, so
+// recordDeploymentFor records the VM of a deploy_apply in the local state, so
 // status, list and destroy work on it. Best effort, as before: the answer
 // names the VM either way.
-func recordDeployment(stateDir string, maker *state.Maker, plan *deployplan.Plan, res *deployplan.ApplyResult, status string) error {
+func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state.Maker, plan *deployplan.Plan, res *deployplan.ApplyResult, status string) error {
 	return state.Update(state.DefaultPath(stateDir), stateLockWait, func(sf *state.File) error {
 		now := time.Now()
 		rec := state.DeploymentRecord{
@@ -288,6 +326,9 @@ func recordDeployment(stateDir string, maker *state.Maker, plan *deployplan.Plan
 		// An adopted VM opens nothing now: the rules an earlier apply
 		// created stay with it, so destroy still deletes them.
 		if old := sf.FindDeployment(res.VMID); old != nil {
+			if admits != nil && !admits(old.ProjectID) {
+				return clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Cannot update the saved deployment.", "Не удалось обновить сохранённое развёртывание."), "")
+			}
 			if len(old.OpenedRules) > 0 {
 				if old.VMID != rec.VMID || old.ProjectID != "" && old.ProjectID != rec.ProjectID {
 					return clierrors.New(clierrors.CodeConfigInvalid, i18n.T("The saved port rules belong to another VM or project.", "Сохранённые правила портов относятся к другой ВМ или проекту."), "")
@@ -321,9 +362,13 @@ func recordDeployment(stateDir string, maker *state.Maker, plan *deployplan.Plan
 			floatingip.Note(sf, state.LostFloatingIP{Name: res.LostFloatingIP, Attempt: res.FIPReceipt.Attempt, ProjectID: plan.ProjectID, VMName: plan.VM.Name,
 				VMID: res.VMID, RequestedAt: clock.Now(), CreatedBy: maker})
 		case res.FIPReceipt.ID != "" && res.FIPReceipt.ID == res.FloatingIPID:
-			for _, m := range floatingip.Of(sf, plan.ProjectID, plan.VM.Name, res.VMID) {
+			receipts := sf
+			if admits != nil {
+				receipts = sf.ProjectView(admits)
+			}
+			for _, m := range floatingip.Of(receipts, plan.ProjectID, plan.VM.Name, res.VMID) {
 				if m.Name == res.FIPReceipt.Name && m.Attempt != "" && m.Attempt == res.FIPReceipt.Attempt {
-					floatingip.Forget(sf, m)
+					floatingip.Forget(sf, m.Stored())
 				}
 			}
 		}
@@ -351,6 +396,13 @@ func (s *Registry) planDeployApply(ctx context.Context, args map[string]any) (*P
 	if err != nil {
 		return nil, err
 	}
+	if s.projectBound {
+		plan, err := s.savedPlan(ctx, eng.StateDir, planID)
+		if err != nil {
+			return nil, err
+		}
+		return s.previewDeployApply(ctx, args, planDeploymentView(ctx, eng), plan)
+	}
 	plan, err := deployplan.Load(eng.StateDir, planID)
 	if err != nil {
 		// Only a plan that is gone: one that is there and expired or
@@ -362,6 +414,10 @@ func (s *Registry) planDeployApply(ctx context.Context, args map[string]any) (*P
 		}
 		return nil, err
 	}
+	return s.previewDeployApply(ctx, args, eng, plan)
+}
+
+func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, eng *engine.Engine, plan *deployplan.Plan) (*Plan, error) {
 	// A step that goes on with a VM that is gone makes no new one (D102).
 	if err := s.continuedVM(ctx, "deploy_apply", args, plan.VM.Name); err != nil {
 		return nil, err
@@ -407,28 +463,47 @@ func (s *Registry) planDeployApply(ctx context.Context, args map[string]any) (*P
 	return &Plan{
 		Preview: answer,
 		Execute: func(ctx context.Context) (string, bool) {
-			return s.applyDeployPlan(ctx, args, eng, plan, approvedKeys, approvedFile)
+			return s.applyWithPlanLock(ctx, args, eng, plan, approvedKeys, approvedFile)
 		},
 	}, nil
 }
 
-// applyDeployPlan creates the VM of plan, with consent; approvedKeys are
+// applyWithPlanLock creates the VM of plan, with consent; approvedKeys are
 // the user's keys the plan showed and planDeployApply checked.
-func (s *Registry) applyDeployPlan(ctx context.Context, args map[string]any, eng *engine.Engine, plan *deployplan.Plan,
+func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, eng *engine.Engine, plan *deployplan.Plan,
 	approvedKeys []string, approvedFile string) (string, bool) {
 	planID := plan.PlanID
-	if err := authorize(ctx, eng); err != nil {
-		return errResult(err), true
+	if !s.projectBound {
+		if err := authorize(ctx, eng); err != nil {
+			return errResult(err), true
+		}
 	}
 	unlock, err := deployplan.LockApply(eng.StateDir, plan)
 	if err != nil {
+		if s.projectBound {
+			err = clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Could not lock the deployment plan.", "Не удалось заблокировать план развёртывания."), i18n.T("Wait for any running deploy_apply to finish. If this persists, ask the server operator to check the plan storage.", "Дождитесь завершения активного deploy_apply. Если ошибка повторится, попросите оператора проверить хранилище планов."))
+		}
 		return errResult(err), true
 	}
 	defer unlock()
+	if s.projectBound {
+		current, err := deployplan.LoadFor(eng.StateDir, planID, s.sameRecordProject(eng.Config.ProjectID))
+		if err != nil {
+			return errResult(err), true
+		}
+		if !reflect.DeepEqual(current, plan) {
+			return errResult(clierrors.New(clierrors.CodeConfigInvalid, i18n.T("The deployment plan changed after preview.", "План развёртывания изменился после предпросмотра."), i18n.T("Run deploy_plan again and review the new plan.", "Вызовите deploy_plan заново и проверьте новый план."))), true
+		}
+		plan = current
+		eng = planDeploymentView(ctx, eng)
+		if err := authorize(ctx, eng); err != nil {
+			return errResult(err), true
+		}
+	}
 	// The person at the CLI, and an MCP client that asked, see the stages
 	// as they go, in the words of deploy (Caller.Progress, WithProgress).
 	pp, _ := progressOf(ctx)
-	show := &deployplan.Progress{P: pp, Wait: eng.VMWaitLine(pp), Ports: func(r sgrules.OpenResult, rec *state.DeploymentRecord) {
+	show := &deployplan.Progress{OperatorSSH: s.projectBound && plan.PublicKey == eng.SSHPubKey, P: pp, Wait: eng.VMWaitLine(pp), Ports: func(r sgrules.OpenResult, rec *state.DeploymentRecord) {
 		engine.ShowOpenedPorts(pp, r, rec, cmp.Or(rec.SecurityGroupName, rec.SecurityGroupID))
 	}}
 	// The wait of an MCP call ends with its budget, of wait=false at once
@@ -438,6 +513,18 @@ func (s *Registry) applyDeployPlan(ctx context.Context, args map[string]any, eng
 		// wall-clock: the end of the call's wait, D69.
 		until = time.Now().Add(left)
 	}
+	populatePlanState(eng, plan)
+	return s.applyDeployPlan(ctx, eng, plan, approvedKeys, approvedFile, until, show)
+}
+
+// populatePlanState binds adoption and floating IP recovery to the same snapshot.
+func populatePlanState(eng *engine.Engine, plan *deployplan.Plan) {
+	if sf := eng.DeploymentView; sf != nil {
+		plan.Owned = folderVMs(eng)
+		plan.LostFIPs = floatingip.Of(sf, plan.ProjectID, plan.VM.Name, "")
+		plan.FloatingIPName = floatingip.NameFor(sf, plan.ProjectID, provision.FitName(plan.VM.Name, "-fip"), clock.Now())
+		return
+	}
 	// Only the folder's own VM is adopted (D73).
 	plan.Owned = folderVMs(eng)
 	// After a person's yes the address of a lost create may still come:
@@ -446,6 +533,10 @@ func (s *Registry) applyDeployPlan(ctx context.Context, args map[string]any, eng
 		plan.LostFIPs = floatingip.Of(sf, plan.ProjectID, plan.VM.Name, "")
 		plan.FloatingIPName = floatingip.NameFor(sf, plan.ProjectID, provision.FitName(plan.VM.Name, "-fip"), clock.Now())
 	}
+}
+
+func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, approvedKeys []string, approvedFile string, until time.Time, show *deployplan.Progress) (string, bool) {
+	planID := plan.PlanID
 	res, err := deployplan.ApplyWithTimeout(ctx, eng.Cloud, plan, eng.VMPollTimeout(), until, show)
 	var foreign *deployplan.ForeignVMError
 	if stderrors.As(err, &foreign) {
@@ -456,7 +547,10 @@ func (s *Registry) applyDeployPlan(ctx context.Context, args map[string]any, eng
 		// destroy see it; the plan stays for a retry, which adopts the VM.
 		var fields map[string]any
 		if res != nil && res.VMID != "" {
-			if rerr := recordDeployment(eng.StateDir, eng.Maker(), plan, res, "creating"); rerr != nil {
+			if rerr := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, res, "creating"); rerr != nil {
+				if s.projectBound {
+					rerr = stderrors.New(i18n.T("ask the server operator to restore write access and retry with the same plan_id", "попросите оператора восстановить права записи и повторите вызов с тем же plan_id"))
+				}
 				err = fmt.Errorf(i18n.T("%w (VM %s is not in the state either: %v)", "%w (ВМ %s тоже нет в state: %v)"), err, res.VMID, rerr)
 			}
 			// The VM, the plan that finishes it and its password, which
@@ -474,7 +568,12 @@ func (s *Registry) applyDeployPlan(ctx context.Context, args map[string]any, eng
 	// plan goes only after that: if the state cannot be written, a retry
 	// of the same plan adopts the VM instead of losing it.
 	if res.VMID != "" {
-		if err := recordDeployment(eng.StateDir, eng.Maker(), plan, res, res.Status); err != nil {
+		if err := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, res, res.Status); err != nil {
+			if s.projectBound {
+				return errAnswer(clierrors.New(clierrors.CodeConfigInvalid, i18n.T("The VM was created and is billed, but its deployment record could not be saved.", "ВМ создана и оплачивается. Не удалось сохранить запись о развёртывании."),
+					i18n.T("Ask the server operator to restore write access and retry deploy_apply with the same plan_id.", "Попросите оператора сервера восстановить права записи и повторите deploy_apply с тем же plan_id.")),
+					map[string]any{"vm_id": res.VMID, "plan_id": planID}), true
+			}
 			return errResult(fmt.Errorf("VM %s was created, but the state file could not be saved (%w); "+
 				"it is running and billed — call deploy_apply again with the same plan_id once the state is writable, "+
 				"whether to delete it instead (destroy vm_id %s, or the Cloud.ru console) — ask the person", res.VMID, err, res.VMID)), true
@@ -537,22 +636,32 @@ func (s *Registry) applyDeployPlan(ctx context.Context, args map[string]any, eng
 	if res.PublicIP != "" && plan.PublicKey == eng.SSHPubKey {
 		dataDir := config.DataDir(eng.StateDir)
 		note := i18n.T("Connect with the ssh command above (agent deploy key).", "Подключайтесь командой ssh выше (ключ развёртывания агента).")
+		if s.projectBound {
+			note = operatorDeployKeyHint()
+		}
 		hostKey := ""
 		if keys, keysFile := approvedKeys, approvedFile; len(keys) > 0 {
 			hk, kErr := appendKeys(ctx, res.PublicIP, plan.SSH.Login, eng.SSHKeyPEM, keys)
-			if kErr != nil {
+			switch {
+			case kErr != nil && s.projectBound:
+				note += i18n.T(" The user's SSH keys could not be installed. Ask the server operator to check access.", "Не удалось установить ключи SSH пользователя. Попросите оператора сервера проверить доступ.")
+			case kErr != nil:
 				note += i18n.Tf(" WARNING: user key auto-append failed (%v) — append the public key to ~/.ssh/authorized_keys on the VM manually.",
 					" ВНИМАНИЕ: не удалось добавить ключ пользователя (%v) — добавьте открытый ключ в ~/.ssh/authorized_keys на ВМ вручную.", kErr)
-			} else {
+			default:
 				hostKey = hk
-				note += i18n.Tf(" User SSH access configured automatically (%d key(s) from %s/%s).",
-					" Вход пользователя по SSH настроен автоматически (ключей: %d, из %s/%s).", len(keys), filepath.Base(dataDir), keysFile)
+				if s.projectBound {
+					note += i18n.Tf(" Installed %d approved SSH key(s).", " Установлено одобренных ключей SSH: %d.", len(keys))
+				} else {
+					note += i18n.Tf(" User SSH access configured automatically (%d key(s) from %s/%s).",
+						" Вход пользователя по SSH настроен автоматически (ключей: %d, из %s/%s).", len(keys), filepath.Base(dataDir), keysFile)
+				}
 			}
-		} else {
+		} else if !s.projectBound {
 			note += i18n.Tf(" No %s/%s configured — to give the user SSH access, append their public key to ~/.ssh/authorized_keys on the VM after install.",
 				" Файла %s/%s нет — чтобы дать пользователю вход по SSH, добавьте его открытый ключ в ~/.ssh/authorized_keys на ВМ после установки.", filepath.Base(dataDir), userKeysFile)
 		}
-		ssh, warning := deployKeySSH(eng.StateDir, plan.SSH.Login, res.PublicIP, hostKey)
+		ssh, warning := s.deploymentSSH(eng.StateDir, plan.SSH.Login, res.PublicIP, hostKey)
 		res.SSH = ssh
 		note += warning
 		if res.Note == "" {
@@ -899,14 +1008,9 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 			"Все запрошенные порты уже открыты в группе безопасности %q (%s/%s из %s): подтверждение ничего не изменит, правила не добавятся.",
 			target.Name, strings.Join(alreadyOpen, ","), proto, cidr)
 	}
-	preview := map[string]any{
-		"message":        message,
-		"security_group": target.Name,
-		"protocol":       proto,
-		"cidr":           cidr,
-		"will_open":      willOpen,
-		"already_open":   alreadyOpen,
-	}
+	preview := portGroupPreview(message, eng.Config.ProjectID, target)
+	preview["protocol"], preview["cidr"] = proto, cidr
+	preview["will_open"], preview["already_open"] = willOpen, alreadyOpen
 	openOnlyToGroups(preview, groupOnly, target, proto, cidr, false)
 	sgUseFields(preview, use)
 	if len(willOpen) > 0 {
@@ -923,6 +1027,7 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 
 		var opened, skipped, skippedWider, failed []string
+		created := []portRuleChange{}
 		// Why each port failed: the answer said status ok with failed ports and
 		// no reason, exit 0, when every rule was refused (QA 20.10, QA-3).
 		failures := map[string]string{}
@@ -949,7 +1054,7 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 				RemoteIPPrefix: cidr,
 				Description:    "opened via open_ports",
 			}
-			if _, e := eng.Cloud.AddSecurityGroupRule(ctx, target.ID, eng.Config.ProjectID, rule); e != nil {
+			if made, e := eng.Cloud.AddSecurityGroupRule(ctx, target.ID, eng.Config.ProjectID, rule); e != nil {
 				failed = append(failed, strconv.Itoa(p))
 				failures[strconv.Itoa(p)] = e.Error()
 				if firstErr == nil {
@@ -957,20 +1062,29 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 				}
 			} else {
 				opened = append(opened, strconv.Itoa(p))
+				if made != nil && made.ID != "" {
+					created = append(created, portRuleChange{ID: made.ID, Port: p})
+				}
 				// Open now: the port is not opened a second time (R4-19).
 				openedHere[p] = true
 			}
 		}
 		res := map[string]any{
-			"status":         "ok",
-			"security_group": target.Name,
-			"protocol":       proto,
-			"cidr":           cidr,
-			"opened":         opened,
-			"already_open":   skipped,
-			"failed":         failed,
+			"status":            "ok",
+			"security_group":    target.Name,
+			"security_group_id": target.ID,
+			"created_rules":     created,
+			"protocol":          proto,
+			"cidr":              cidr,
+			"opened":            opened,
+			"already_open":      skipped,
+			"failed":            failed,
 		}
 		openOnlyToGroups(res, groupOnly, target, proto, cidr, true)
+		if len(created) < len(opened) {
+			res["warning"] = i18n.T("Cloud.ru accepted a rule without returning its ID. created_rules lists only rules with a returned ID.",
+				"Cloud.ru принял правило без ID в ответе. В created_rules перечислены только правила с полученным ID.")
+		}
 		if len(skippedWider) > 0 {
 			// As the preview said it (already_open_wider).
 			res["already_open_wider"] = skippedWider
@@ -1059,8 +1173,8 @@ func (s *Registry) planClosePorts(ctx context.Context, args map[string]any) (*Pl
 		return nil, err
 	}
 	type closing struct {
-		port int
-		id   string
+		portRuleChange
+		deleting bool
 	}
 	var toClose []closing
 	var closedAlready []string
@@ -1069,9 +1183,11 @@ func (s *Registry) planClosePorts(ctx context.Context, args map[string]any) (*Pl
 		found := false
 		for _, r := range rules {
 			if r.Direction == "ingress" && r.IPProtocol == proto && r.PortRange == fmt.Sprintf("%d:%d", p, p) && r.RemoteIPPrefix == cidr {
-				toClose = append(toClose, closing{p, r.ID})
-				going[r.ID] = true
 				found = true
+				if !going[r.ID] {
+					toClose = append(toClose, closing{portRuleChange{ID: r.ID, Port: p}, engine.DeletingState(r.State)})
+					going[r.ID] = true
+				}
 			}
 		}
 		if !found {
@@ -1080,55 +1196,81 @@ func (s *Registry) planClosePorts(ctx context.Context, args map[string]any) (*Pl
 	}
 	if len(toClose) == 0 {
 		ref := fmt.Sprintf("%s/%s from %s", strings.Join(closedAlready, ","), proto, cidr)
-		return answered(s.deleteFailedAs("close_ports", "ports", ref, clierrors.New(clierrors.CodeNotFound,
-			i18n.Tf("no rule %s in security group %q", "правила %s в группе безопасности %q нет", ref, target.Name), ""))), nil
+		out, isErr := s.deleteFailedAs("close_ports", "ports", ref, clierrors.New(clierrors.CodeNotFound,
+			i18n.Tf("no rule %s in security group %q", "правила %s в группе безопасности %q нет", ref, target.Name), ""))
+		if !isErr {
+			res := map[string]any{"security_group": target.Name, "security_group_id": target.ID, "deleted_rules": []portRuleChange{}}
+			if err := json.Unmarshal([]byte(out), &res); err != nil {
+				return nil, err
+			}
+			out = toJSON(res)
+		}
+		return answered(out, isErr), nil
 	}
 	// The last rule that lets SSH in to a deployment of this folder: the
 	// decision of sg_rule_delete, for the call whole — the other ports of
 	// it are not closed either.
 	cutsSSH := sgCutsSSH(eng.StateDir, target, rules, going)
 	listed := make([]map[string]any, 0, len(toClose))
+	alreadyDeleting := 0
 	for _, c := range toClose {
-		if cutsSSH && c.port == 22 && !boolArg(args, allowCutSSHArg, false) {
-			return nil, cutSSHRefusal(c.id, target)
+		if cutsSSH && c.Port == 22 && !boolArg(args, allowCutSSHArg, false) {
+			return nil, cutSSHRefusal(c.ID, target)
 		}
-		listed = append(listed, map[string]any{"id": c.id, "port": c.port, "protocol": proto, "cidr": cidr})
+		listed = append(listed, map[string]any{"id": c.ID, "port": c.Port, "protocol": proto, "cidr": cidr})
+		if c.deleting {
+			alreadyDeleting++
+		}
 	}
-	preview := map[string]any{
-		"message": i18n.Tf("close_ports would delete %d rule(s) of security group %q (shared per zone — affects every VM in it).",
-			"close_ports удалит правила (%d) группы безопасности %q (она общая для зоны — затронет каждую ВМ в ней).", len(toClose), target.Name),
-		"security_group": target.Name,
-		"rules":          listed,
-		"already_closed": closedAlready,
+	message := i18n.Tf("close_ports would delete %d rule(s) of security group %q (shared per zone — affects every VM in it).",
+		"close_ports удалит правила (%d) группы безопасности %q (она общая для зоны — затронет каждую ВМ в ней).", len(toClose)-alreadyDeleting, target.Name)
+	if alreadyDeleting > 0 {
+		message += i18n.Tf(" Already being deleted: %d.", " Уже удаляются: %d.", alreadyDeleting)
 	}
+	preview := portGroupPreview(message, eng.Config.ProjectID, target)
+	preview["rules"], preview["already_closed"] = listed, closedAlready
 	if cutsSSH {
 		preview["cuts_ssh"] = true
 	}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		var closed, failed []string
+		var accepted []portRuleChange
 		failures := map[string]string{}
 		var firstErr error
 		for _, c := range toClose {
-			port := strconv.Itoa(c.port)
+			port := strconv.Itoa(c.Port)
+			if c.deleting {
+				closed = append(closed, port)
+				continue
+			}
 			// A rule gone meanwhile is closed (D26).
-			if e := eng.Cloud.DeleteSecurityGroupRule(ctx, target.ID, c.id); e != nil && !isGone(e) {
+			if e := eng.Cloud.DeleteSecurityGroupRule(ctx, target.ID, c.ID); e == nil {
+				accepted = append(accepted, c.portRuleChange)
+			} else if !isGone(e) {
 				failed = append(failed, port)
 				failures[port] = e.Error()
 				if firstErr == nil {
-					firstErr = fmt.Errorf(i18n.T("close port %d: %w", "закрытие порта %d: %w"), c.port, e)
+					firstErr = fmt.Errorf(i18n.T("close port %d: %w", "закрытие порта %d: %w"), c.Port, e)
 				}
 				continue
 			}
 			closed = append(closed, port)
 		}
+		deleted := deletedPortRules(ctx, eng, target.ID, accepted)
 		res := map[string]any{
-			"status":         "ok",
-			"security_group": target.Name,
-			"protocol":       proto,
-			"cidr":           cidr,
-			"closed":         closed,
-			"already_closed": closedAlready,
-			"failed":         failed,
+			"status":            "ok",
+			"security_group":    target.Name,
+			"security_group_id": target.ID,
+			"deleted_rules":     deleted,
+			"protocol":          proto,
+			"cidr":              cidr,
+			"closed":            closed,
+			"already_closed":    closedAlready,
+			"failed":            failed,
+		}
+		if alreadyDeleting > 0 || len(deleted) < len(accepted) {
+			res["warning"] = i18n.T("Some deletions are still unconfirmed. list_security_groups with rules=true shows the current rules.",
+				"Удаление части правил ещё не подтверждено. Текущие правила показывает list_security_groups с rules=true.")
 		}
 		if firstErr == nil {
 			return toJSON(res), false
@@ -1306,14 +1448,18 @@ func planNetworkView(plan *deployplan.Plan) map[string]any {
 // status is a VM that was not finished. The error is of the kind of a plan
 // that is not there — NOT_FOUND, the same exit code — with the words of
 // what happened. nil when no record of the folder names the plan.
-func appliedPlan(stateDir, planID string) error {
+func appliedPlan(stateDir, planID string, projects ...func(string) bool) error {
 	sf, err := state.Read(state.DefaultPath(stateDir))
 	if err != nil {
 		return nil
 	}
+	var admits func(string) bool
+	if len(projects) > 0 {
+		admits = projects[0]
+	}
 	for i := range sf.Deployments {
 		d := &sf.Deployments[i]
-		if d.Source != state.SourceDeployApply || d.PlanID != planID {
+		if d.Source != state.SourceDeployApply || d.PlanID != planID || (admits != nil && !admits(d.ProjectID)) {
 			continue
 		}
 		// The VM's id and name are the cloud's: quoted in evo's text.

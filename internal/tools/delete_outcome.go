@@ -90,7 +90,7 @@ func deleteOutcome(ctx context.Context, args map[string]any, w deleteWatch) (str
 	}
 	if err == nil && m != nil {
 		if msg, code, failed := opFailure(m["error"]); failed {
-			return errResult(deleteRefusal(w, msg, code)), true
+			return deleteOperationRefused(w, msg, code)
 		}
 		if done, _ := m["done"].(bool); done {
 			fields["status"] = "deleted"
@@ -98,6 +98,16 @@ func deleteOutcome(ctx context.Context, args map[string]any, w deleteWatch) (str
 		}
 	}
 	return deleting(fields, w)
+}
+
+// A service-reported refusal settles the deletion. A transport or polling
+// error leaves the earlier create protected while the outcome is unknown.
+func deleteOperationRefused(w deleteWatch, msg, code any) (string, bool) {
+	err := deleteRefusal(w, msg, code)
+	if w.tool == "dns_record_delete" || w.tool == "vpc_route_delete" {
+		return errAnswer(err, map[string]any{apiRefusedField: true}), true
+	}
+	return errResult(err), true
 }
 
 // deleting is the answer of the delete w still under way: its fields and

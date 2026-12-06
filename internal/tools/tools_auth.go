@@ -53,9 +53,10 @@ const (
 
 // DoctorCheck is one check of doctor.
 type DoctorCheck struct {
-	Name   string `json:"name"`
-	Status string `json:"status"`
-	Detail string `json:"detail"`
+	Name      string   `json:"name"`
+	Status    string   `json:"status"`
+	Detail    string   `json:"detail"`
+	Untrusted []string `json:"_untrusted,omitempty"`
 	// HTTPStatus is what a reachability probe got back. Not in the detail
 	// (only with Caller.Verbose): the API root answers 404, which reads as
 	// an error to a person, while it proves the host is reachable.
@@ -489,7 +490,12 @@ func (s *Registry) diagnosticError(err error) error {
 
 func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine *engine.Engine, activeProject string) []DoctorCheck {
 	var checks []DoctorCheck
-	for _, in := range s.pendingIntents(root) {
+	pending := s.pendingIntents(root)
+	vmIDs := s.doctorVMIDs(pending)
+	pendingCheck := func(status, detail string) DoctorCheck {
+		return DoctorCheck{Name: "pending operation", Status: status, Detail: detail, Untrusted: []string{"detail"}}
+	}
+	for _, in := range pending {
 		eng := defaultEngine
 		if s.projectBound {
 			if in.OpenedHere() {
@@ -499,22 +505,29 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			var err error
 			eng, err = s.engineForRecord(in.ProjectID)
 			if err != nil {
-				checks = append(checks, DoctorCheck{Name: "pending operation", Status: CheckWarn, Detail: s.pendingNote(in, nil)})
+				checks = append(checks, pendingCheck(CheckWarn, s.pendingNote(in, nil)))
 				continue
 			}
 		}
-		found, settled, id := s.checkPending(ctx, in, eng)
+		recordedID, recorded := vmIDs[pendingRecordID{in.Dir, in.ID}]
+		if recorded && recordedID == "" {
+			checks = append(checks, pendingCheck(CheckWarn, s.pendingNote(in, eng)+"; "+i18n.T(
+				"the journal could not establish a VM ID; the record remains open",
+				"не удалось проверить ID ВМ по журналу; запись остаётся открытой")))
+			continue
+		}
+		found, settled, id := s.checkPending(ctx, in, eng, recordedID)
 		if settled {
-			found += s.pendingAccessHint(in, eng.Maker())
+			found += s.pendingAccessHint(in, eng)
 			intent.Close(in, settledOutcome(in, id))
-			checks = append(checks, DoctorCheck{Name: "pending operation", Status: CheckOK, Detail: found})
+			checks = append(checks, pendingCheck(CheckOK, found))
 			continue
 		}
 		detail := s.pendingNote(in, eng)
 		if found != "" {
 			detail += "; " + found
 		}
-		checks = append(checks, DoctorCheck{Name: "pending operation", Status: CheckWarn, Detail: detail})
+		checks = append(checks, pendingCheck(CheckWarn, detail))
 	}
 	// A floating IP with an unanswered create may still be billed.
 	if sf, err := state.Read(state.DefaultPath(root)); err == nil {
@@ -549,6 +562,55 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		}
 	}
 	return checks
+}
+
+// The journal can hold the VM ID from the create response or a later
+// interruption. Read each journal once and join on the original call in
+// its directory and project, never on a VM name.
+func (s *Registry) doctorVMIDs(pending []intent.Intent) map[pendingRecordID]string {
+	byDir := make(map[string]map[string]intent.Intent)
+	for _, in := range pending {
+		if !listsCreatedVM(in.Tool) {
+			continue
+		}
+		if id, ok := strings.CutPrefix(in.Target, continuedVMArg+"="); ok && id != "" {
+			continue
+		}
+		if byDir[in.Dir] == nil {
+			byDir[in.Dir] = make(map[string]intent.Intent)
+		}
+		byDir[in.Dir][in.ID] = in
+	}
+	ids := make(map[pendingRecordID]string)
+	for dir, records := range byDir {
+		projects := make(map[string]bool)
+		for _, in := range records {
+			projects[projectscope.Canonical(in.ProjectID)] = true
+		}
+		j, err := history.ReadSelected(history.DirOf(dir), s.historyCheck, func(p string) bool {
+			return projects[projectscope.Canonical(p)]
+		})
+		if err != nil {
+			for id := range records {
+				ids[pendingRecordID{dir, id}] = ""
+			}
+			continue
+		}
+		for _, line := range j.Lines {
+			in, ok := records[line.IntentID]
+			if !ok || line.Tool != in.Tool || line.Outcome != history.Unknown || line.ResourceID == "" ||
+				projectscope.Canonical(line.ProjectID) != projectscope.Canonical(in.ProjectID) || line.Key.Other(in.Key) {
+				continue
+			}
+			key := pendingRecordID{dir, in.ID}
+			if prev, exists := ids[key]; exists && prev != line.ResourceID {
+				ids[key] = ""
+			} else {
+				ids[key] = line.ResourceID
+			}
+		}
+	}
+	return ids
 }
 
 // configChecks show where the key settings come from.

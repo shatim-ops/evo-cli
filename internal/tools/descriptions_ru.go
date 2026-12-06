@@ -48,8 +48,14 @@ func argDescriptionsRU(t Tool, ru map[string]string) map[string]string {
 	if p, ok := props["confirmed"].(map[string]any); ok && out["confirmed"] == "" && p["description"] == confirmedDesc {
 		out["confirmed"] = confirmedDescRU
 	}
+	if props["retry_confirmation"] != nil {
+		out["retry_confirmation"] = "Одноразовое подтверждение ещё одной отправки после обрыва. Требует отдельного явного согласия человека."
+	}
 	return out
 }
+
+const networkRetryHelpRU = "\n\nЕсли ответ на создание потерялся, пустой список сразу после обрыва ещё не доказывает отсутствие ресурса. " +
+	"Для повторной отправки ответьте на отдельный вопрос в терминале. Скрипт с --yes останавливается с кодом 3."
 
 // toolsRU are the Russian descriptions of the tools, by tool name, grouped
 // as the commands are (cliSpecs). New sets Tool.ShortRU,
@@ -77,12 +83,14 @@ var toolsRU = map[string]toolRU{
 		Short: "ВМ по ID или имени: внутренний и внешний IP, состояние, интерфейсы",
 		Long: "Сведения о ВМ из облака по UUID или имени: внутренний IP (private_ip), внешний или floating IP (public_ip), " +
 			"состояние и все сетевые интерфейсы с их группами безопасности и подсетью. В отличие от 'evo status', который читает " +
-			"локальную запись развёртывания, показывает и внутренний IP — его, например, прописывают в настройки другого сервиса. " +
+			"локальную запись развёртывания, показывает и внутренний IP. ID и имя конфигурации берутся из карточки ВМ. " +
+			"С --light по UUID нужна одна карточка ВМ после проверки проекта. Пропущенные поля сети и отсутствующие данные конфигурации перечислены в not_checked. " +
 			"С --diagnose читает и правила каждой группы и отвечает проверками (ok, problem или unknown — каждая с фактом), " +
-			"доступом (порты, открытые в интернет, и источники порта 22 — как факты) и одним итогом: ok, problem или incomplete. " +
-			"Что evo прочитать не смогло — в not_checked с причиной и никогда не считается «в порядке». Ответ называет факты; " +
+			"доступом (порты, открытые в интернет, и источники порта 22) и итогом проверки состояния ВМ и сети: ok, problem или incomplete. " +
+			"Недостающие сведения о конфигурации перечислены в not_checked и на итог этой проверки не влияют. Ответ называет факты; " +
 			"изменить правило — отдельный вызов с согласием. Только чтение.",
 		Args: map[string]string{
+			"light":    "Прочитать только карточку ВМ. Пропускает группы безопасности, подсети и разрешённые пары адресов. Несовместим с --diagnose",
 			"diagnose": "Прочитать и правила групп безопасности ВМ и ответить проверками, доступом, итогом и not_checked",
 			"name":     "Имя ВМ (вместо vm_id)",
 			"vm_id":    "UUID ВМ (из ответа 'evo vm create', выходных данных стека или 'evo vm list'). Нужен vm_id или name",
@@ -313,6 +321,13 @@ var toolsRU = map[string]toolRU{
 	},
 
 	// disk
+	"disk_get": {
+		Short: "Карточка диска по UUID, включая шифрование и подключённые ВМ",
+		Long: "Прочитать диск одним запросом по UUID. С --allow-project сервер сначала проверяет список дисков проекта. " +
+			"Карточка показывает размер, тип, зону, признаки загрузочного и общего диска, шифрования и доступа только для чтения, " +
+			"серийный номер и подключённые ВМ. Поля, которые не удалось определить, перечислены в not_checked.",
+		Args: map[string]string{"disk_id": "UUID диска (из evo disk list)"},
+	},
 	"disk_list": {
 		Short: "Диски: id, имя, размер, состояние, тип, зона, к каким ВМ подключены",
 		Long:  "Диски проекта: id, имя, размер (ГБ), состояние, тип, зона и ВМ, к которым диск подключён. Только чтение.",
@@ -427,7 +442,8 @@ var toolsRU = map[string]toolRU{
 		Short: "Добавить статический маршрут в VPC (асинхронно)",
 		Long: "Добавить статический маршрут в VPC. Назначение — CIDR (--subnet); следующий узел — интерфейс ВМ " +
 			"(--next-hop-vm-id и --next-hop-interface-id), виртуальный IP (--next-hop-vip-id) или Magic Router " +
-			"(--next-hop-magic-router-id и --next-hop-az). Операция асинхронная: ход — 'evo vpc operation <operation-id>'.",
+			"(--next-hop-magic-router-id и --next-hop-az). Ход создания показывает 'evo vpc operation <operation-id>'. " +
+			"Проверьте сеть назначения в 'evo vpc routes <vpc-id>'." + networkRetryHelpRU,
 		Args: map[string]string{
 			"description":              "Описание маршрута (необязательно)",
 			"next_hop_az":              "Зона доступности (например, ru.AZ-1) для следующего узла Magic Router",
@@ -632,12 +648,13 @@ var toolsRU = map[string]toolRU{
 	},
 	"k8s_kubectl": {
 		Short: "Команда kubectl в кластере (изменяющие — с подтверждением)",
-		Long: "Любая команда kubectl в кластере; токен встраивается сам, плагин cloudlogin не нужен. Читающие " +
+		Long: "Известная команда kubectl в кластере (неизвестные глаголы отклоняются); токен встраивается сам, плагин cloudlogin не нужен. Читающие " +
 			"команды (get, describe, logs, top, events, rollout status, explain и другие) выполняются сразу, изменяющие " +
 			"(create, delete, patch, scale, label, rollout restart, exec, cordon и другие) — с подтверждением; с " +
 			"подтверждением и любая команда с -f/--filename, -k/--kustomize, --output-directory, --cache-dir или " +
 			"форматом вывода из файла (-o go-template-file=…, jsonpath-file=…, custom-columns-file=…): она читает файлы " +
-			"или любой URL либо пишет на хост (-f у logs — это --follow). Подходит " +
+			"или любой URL либо пишет на хост (-f у logs — это --follow). Каждый вызов выполняет команду заново: повтор изменяющей команды — новое изменение. " +
+			"В выводе скрываются значения под ключами учётных данных из --from-literal, set env, run --env и --set/--set-string, --docker-password и пароли в URL, но не другие аргументы; при stopped_at_limit секретные аргументы исключаются из next_args (клиент подставляет их из исходного вызова). Подходит " +
 			"для всего, чего нет в 'evo k8s helm' и 'evo k8s apply'. Примеры аргументов: 'get pods -A', " +
 			"'-n db logs deploy/postgres', 'create secret generic s --from-literal=k=v'.",
 		Args: map[string]string{
@@ -664,8 +681,9 @@ var toolsRU = map[string]toolRU{
 		Short: "Helm в кластере: install, upgrade, uninstall, list, status",
 		Long: "Helm в кластере: действие <action> — install, upgrade, uninstall, list или status. Каждый вызов запускает " +
 			"helm заново: повторный install или upgrade обновляет тот же релиз (helm upgrade --install --wait), а не " +
-			"создаёт второй, и без --version может перевести его на более новый чарт. Изменяющие действия — с подтверждением. Узлам нужен выход в " +
-			"интернет, чтобы скачать образы чарта ('evo snat create'); размер группы узлов подбирайте под чарт.",
+			"создаёт второй, и без --version может перевести его на более новый чарт; в MCP ответ — deploying, затем action=status. Изменяющие действия — с подтверждением. Узлам нужен выход в " +
+			"интернет, чтобы скачать образы чарта ('evo snat create'); размер группы узлов подбирайте под чарт. " +
+			"В выводе скрываются значения set и values под ключами учётных данных и пароли в URL, но не секреты под другими ключами; при stopped_at_limit чувствительные аргументы и подтверждение исключаются из next_args (клиент подставляет их из исходного вызова и подтверждает заново).",
 		Args: map[string]string{
 			"action":     "install, upgrade, uninstall, list или status",
 			"chart":      "Чарт, например bitnami/nginx (для install и upgrade)",
@@ -1057,9 +1075,10 @@ var toolsRU = map[string]toolRU{
 	},
 	"dns_record_create": {
 		Short: "Добавить запись DNS в зону (асинхронно)",
-		Long:  "Добавить запись DNS в зону. Операция асинхронная: ход — 'evo dns operation <operation-id>'.",
+		Long: "Ход создания показывает 'evo dns operation <operation-id>'. " +
+			"Проверьте имя и тип записи в 'evo dns records <zone-id>'." + networkRetryHelpRU,
 		Args: map[string]string{
-			"name": "Имя записи (хост), например www или @ (обязательный)",
+			"name": "Имя записи в зоне, например www, @ или полное имя с доменом этой зоны (обязательный)",
 			"record_type": "Тип записи: a, aaaa, cname, mx, ns, spf, txt, caa, srv (в любом регистре; отправляется строчными, " +
 				"как принимает API), обязательный",
 			"ttl":     "TTL, секунд (по умолчанию 300)",
@@ -1285,7 +1304,8 @@ var toolsRU = map[string]toolRU{
 			"освобождается только вместе со шлюзом. Зона — из настроек; другая — --zone (имя) или " +
 			"--availability-zone-id. Шлюз платный.\n\n" +
 			"'evo k8s create' шлюз не создаёт: кластер Managed Kubernetes поднимается без исходящего доступа. " +
-			"Если нагрузкам нужно скачивать публичные образы, создайте шлюз в зоне узлов кластера.",
+			"Если нагрузкам нужно скачивать публичные образы, создайте шлюз в зоне узлов кластера. " +
+			"Проверьте имя и зону шлюза в 'evo snat list'." + networkRetryHelpRU,
 		Args: map[string]string{
 			"availability_zone_id": "UUID зоны доступности (вместо --zone)",
 			"name":                 "Имя SNAT-шлюза (обязательный)",

@@ -53,6 +53,18 @@ var clientReads = map[string]map[agentScope]func(home, work, userConfig string) 
 		scopeProject: func(_, w, _ string) string { return filepath.Join(w, ".codex", "config.toml") },
 		scopeUser:    func(h, _, _ string) string { return filepath.Join(h, ".codex", "config.toml") },
 	},
+	// OpenCode: opencode.json(c) in the project root and under
+	// $XDG_CONFIG_HOME/opencode (~/.config/opencode on every OS;
+	// https://opencode.ai/docs/mcp-servers/).
+	"opencode": {
+		scopeProject: func(_, w, _ string) string { return filepath.Join(w, "opencode.json") },
+		scopeUser: func(h, _, _ string) string {
+			if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
+				return filepath.Join(d, "opencode", "opencode.json")
+			}
+			return filepath.Join(h, ".config", "opencode", "opencode.json")
+		},
+	},
 	"gigaagent": {},
 }
 
@@ -139,19 +151,129 @@ func TestAgentClients_WriteWhereTheClientReads(t *testing.T) {
 }
 
 // holdsEvoEntry: the file has the evo entry under the client's servers key,
-// and the entry runs evo mcp (a command and its args, or the TOML table).
+// and the entry runs evo mcp with strictly typed string arguments (command +
+// args, a single command string array without args, or the TOML table).
 func holdsEvoEntry(c agentClient, data []byte) bool {
 	if c.format == formatTOML {
 		text := string(data)
 		return strings.Count(text, "["+c.servers+"."+mcpServerName+"]") == 1 && strings.Contains(text, `"mcp"`)
 	}
-	var doc map[string]map[string]struct {
-		Command string   `json:"command"`
-		Args    []string `json:"args"`
+	cur := data
+	for _, k := range strings.Split(c.servers, ".") {
+		var m map[string]json.RawMessage
+		if json.Unmarshal(cur, &m) != nil {
+			return false
+		}
+		next, ok := m[k]
+		if !ok {
+			return false
+		}
+		cur = next
 	}
-	if json.Unmarshal(data, &doc) != nil {
+	var rawServers map[string]json.RawMessage
+	if json.Unmarshal(cur, &rawServers) != nil {
 		return false
 	}
-	e, ok := doc[c.servers][mcpServerName]
-	return ok && e.Command != "" && slices.Contains(e.Args, "mcp")
+	for name, rawEntry := range rawServers {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(rawEntry, &fields) != nil {
+			return false
+		}
+		if c.commandArgv {
+			if _, hasArgs := fields["args"]; hasArgs {
+				return false
+			}
+			for _, bad := range c.dropOnStdio {
+				if _, hasBad := fields[bad]; hasBad {
+					return false
+				}
+			}
+			cmd, ok := strictJSONStrings(fields["command"])
+			if !ok {
+				return false
+			}
+			if name == mcpServerName {
+				if c.stdioType != "" && !strictJSONStringEq(fields["type"], c.stdioType) {
+					return false
+				}
+				if len(cmd) < 2 || cmd[0] == "" || !slices.Contains(cmd[1:], "mcp") {
+					return false
+				}
+			}
+			continue
+		}
+		cmd, okCmd := strictJSONString(fields["command"])
+		args, okArgs := strictJSONStrings(fields["args"])
+		if !okCmd || !okArgs {
+			return false
+		}
+		if name == mcpServerName {
+			if c.stdioType != "" && !strictJSONStringEq(fields["type"], c.stdioType) {
+				return false
+			}
+			if cmd == "" || !slices.Contains(args, "mcp") {
+				return false
+			}
+		}
+	}
+	_, ok := rawServers[mcpServerName]
+	return ok
+}
+
+func strictJSONString(raw json.RawMessage) (string, bool) {
+	if len(raw) < 2 || raw[0] != '"' {
+		return "", false
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func strictJSONStringEq(raw json.RawMessage, want string) bool {
+	s, ok := strictJSONString(raw)
+	return ok && s == want
+}
+
+func strictJSONStrings(raw json.RawMessage) ([]string, bool) {
+	if len(raw) < 2 || raw[0] != '[' {
+		return nil, false
+	}
+	var elems []json.RawMessage
+	if json.Unmarshal(raw, &elems) != nil {
+		return nil, false
+	}
+	out := make([]string, len(elems))
+	for i, el := range elems {
+		s, ok := strictJSONString(el)
+		if !ok {
+			return nil, false
+		}
+		out[i] = s
+	}
+	return out, true
+}
+
+func TestHoldsEvoEntry_StrictTypes(t *testing.T) {
+	cursor := mustClient(t, "cursor")
+	if holdsEvoEntry(cursor, []byte(`{"mcpServers": {"evo": {"command": "evo", "args": ["mcp", 42]}}}`)) {
+		t.Error("cursor accepted non-string element in args")
+	}
+	if holdsEvoEntry(cursor, []byte(`{"mcpServers": {"evo": {"command": "evo", "args": ["mcp", null]}}}`)) {
+		t.Error("cursor accepted null element in args")
+	}
+	opencode := mustClient(t, "opencode")
+	if holdsEvoEntry(opencode, []byte(`{"mcp": {"servers": {"evo": {"type": "local", "command": ["evo", "mcp", 42]}}}}`)) {
+		t.Error("opencode accepted non-string element in command")
+	}
+	if holdsEvoEntry(opencode, []byte(`{"mcp": {"servers": {"evo": {"type": "local", "command": ["evo", "mcp", null]}}}}`)) {
+		t.Error("opencode accepted null element in command")
+	}
+	if holdsEvoEntry(opencode, []byte(`{"mcp": {"servers": {"evo": {"type": "local", "command": ["evo", "mcp"], "args": ["mcp"]}}}}`)) {
+		t.Error("opencode accepted forbidden args field")
+	}
+	if holdsEvoEntry(opencode, []byte(`{"mcp": {"servers": {"evo": {"type": "local", "command": ["evo", "mcp"], "args": null}}}}`)) {
+		t.Error("opencode accepted forbidden args: null field")
+	}
 }

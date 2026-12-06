@@ -100,6 +100,8 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 		}
 	}
 
+	pending := s.pendingIntents(root)
+	check := boolArg(args, "check", false)
 	var j, projectless history.Journal
 	shown := func(p string) bool { return project == "" || p == project }
 	for _, dir := range intent.Dirs(root) {
@@ -109,6 +111,9 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 				err = clierrors.New(clierrors.CodeConfigInvalid, i18n.T("could not read the journal of changes", "не удалось прочитать журнал изменений"), i18n.T("Ask the operator to check the journal directory.", "Попросите оператора проверить каталог журнала."))
 			}
 			return failed(ctx, err, nil), true
+		}
+		if check {
+			recoverDiskJournalKeys(part.Lines, pending, dir)
 		}
 		if !s.projectBound {
 			j.Lines = append(j.Lines, part.Lines...)
@@ -155,7 +160,7 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 	} else {
 		live = history.Live(j.Lines)
 	}
-	for _, in := range s.pendingIntents(root) {
+	for _, in := range pending {
 		if s.projectBound {
 			if in.OpenedHere() {
 				continue
@@ -175,13 +180,24 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 	}
 	var checked *historyChecked
 	results := map[int]string{}
-	if boolArg(args, "check", false) {
-		// Older pg_delete lines kept the cluster_id alias only in the target.
+	if check {
+		// An interrupted delete can keep the requested UUID only in its target.
 		for i, l := range live {
-			if l.Tool == "pg_delete" && l.Format == history.Format && l.ResourceID == "" && l.Outcome == history.Unknown {
-				if id, ok := strings.CutPrefix(l.Target, "cluster_id="); ok && isUUID(id) {
-					live[i].ResourceID = id
-				}
+			if l.Format != history.Format || l.ResourceID != "" || l.Outcome != history.Unknown {
+				continue
+			}
+			d, disk := diskDeletion(l.Tool)
+			var arg string
+			switch {
+			case l.Tool == "pg_delete":
+				arg = "cluster_id="
+			case disk:
+				arg = d.arg + "="
+			default:
+				continue
+			}
+			if id, ok := strings.CutPrefix(l.Target, arg); ok && isUUID(id) {
+				live[i].ResourceID = id
 			}
 		}
 		var eng *engine.Engine
@@ -275,7 +291,7 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 		}
 		ans["would_close"] = would
 		ans["check_note"] = i18n.T("would_close: a read by id, with the key that sent the call, answers «not found»: the resource was removed, or this key no longer sees it — the platform does not tell which. A matching PostgreSQL or Redis card in ERASED or DELETED is omitted from checked live. history writes nothing: the lines stay live in the journal until evo deletes the resource. check_result tells why a live line was not read.",
-			"would_close — чтение по id ключом, которым отправлен вызов, отвечает «не найдено»: ресурс удалён или этот ключ его больше не видит, — какое из двух, платформа не говорит. Кластер PostgreSQL или Redis с совпадающим ID в ERASED или DELETED исключён из проверенного live. history ничего не пишет: в журнале строки остаются живыми, пока ресурс не удалён через evo. check_result — почему живая строка не прочитана.")
+			"would_close — чтение по ID ключом, которым отправлен вызов, отвечает «не найдено»: ресурс удалён или этот ключ его больше не видит, — какое из двух, платформа не говорит. После проверки кластер PostgreSQL или Redis с совпадающим ID в ERASED или DELETED исключён из корневого массива live. `history` ничего не пишет: в журнале строки остаются живыми, пока ресурс не удалён через evo. check_result — почему живая строка не прочитана.")
 	}
 	return toJSON(ans), false
 }
@@ -293,7 +309,7 @@ func (s *Registry) historyCheck(l history.Line) bool {
 // historyLineOf is l as history answers it, with the read that tells an
 // outcome not known.
 func (s *Registry) historyLineOf(l history.Line) historyLine {
-	out := historyLine{Time: l.Time, Tool: l.Tool, Surface: l.Surface, ProjectID: l.ProjectID, Zone: l.Zone, Name: l.Name,
+	out := historyLine{Time: l.Time, Tool: l.Tool, Surface: l.Surface, ProjectID: l.ProjectID, Zone: l.Zone, Name: displayIntentName(l.Tool, l.Name),
 		Target: l.Target, Kind: l.Kind, Parent: l.Parent, ResourceID: l.ResourceID, Outcome: l.Outcome, Reason: l.Reason, OperationID: l.OperationID,
 		IntentID: l.IntentID, JobID: l.JobID}
 	if l.Outcome == history.Unknown && l.Tool != "login" {
@@ -369,9 +385,9 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 	engines := map[string]*engine.Engine{}
 	out := &historyChecked{NotChecked: map[string]int{}}
 	results := map[int]string{}
-	type identity struct{ project, kind, parent, id, key, account string }
+	type identity struct{ project, kind, parent, id, key, account, fingerprint string }
 	resource := func(l history.Line) identity {
-		k := identity{project: l.ProjectID, kind: l.Kind, parent: l.Parent, id: l.ResourceID}
+		k := identity{project: l.ProjectID, kind: l.Kind, parent: l.Parent, id: l.ResourceID, fingerprint: l.KeyFingerprint}
 		if l.Key != nil {
 			k.key, k.account = l.Key.KeyID, l.Key.ServiceAccountID
 		}
@@ -403,13 +419,14 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 		cur := eng.Maker()
 		at, _ := time.Parse(time.RFC3339, l.Time)
 		k := cardOf(l.Tool)
+		_, diskDelete := diskDeletion(l.Tool)
 		why := ""
 		switch {
 		case l.Tool == "destroy" && l.Outcome == history.Unknown && l.ResourceID != "":
 			why = "cleanup_unconfirmed"
 		case !historyIDReadable(l):
 			why = checkNotByID
-		case l.ProjectID == "" && !((l.Tool == "pg_delete" || l.Tool == "redis_delete") && !s.projectBound):
+		case l.ProjectID == "" && !((l.Tool == "pg_delete" || l.Tool == "redis_delete" || diskDelete) && !s.projectBound):
 			why = checkNoProject
 		case l.Parent != "":
 			why = checkInParent
@@ -422,7 +439,7 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 		case at.After(fresh):
 			why = checkTooNew
 		case k != kindRedis:
-			why = map[readSkip]string{readNoCard: checkNoRead, readOtherKey: checkOtherKey, readNoKey: checkNoKey}[readSkipOf(k, l.Key, cur)]
+			why = map[readSkip]string{readNoCard: checkNoRead, readOtherKey: checkOtherKey, readNoKey: checkNoKey, readNoKeyProof: checkNoKey}[readSkipOf(k, l.Key, l.KeyFingerprint, eng)]
 		}
 		remaining := cardBudget
 		if why == "" && remaining <= 0 {
@@ -452,8 +469,21 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 			before := redis.pages
 			m, notSeen, err = redis.card(ctx, eng, l, remaining-1)
 			cardBudget -= redis.pages - before
+		case kindDisk:
+			// Membership pages and retries share the same request budget as cards.
+			budgetCtx, attempts := httpretry.LimitReadAttempts(ctx, remaining)
+			var skip readSkip
+			m, notSeen, skip, err = s.readByID(budgetCtx, k, l.ResourceID, l.Key, l.KeyFingerprint, eng)
+			spent := attempts()
+			if skip != readSent {
+				results[i] = checkReadFailed
+				out.NotChecked[checkReadFailed]++
+				cardBudget -= max(1, spent)
+				continue
+			}
+			cardBudget -= max(0, spent-1)
 		default:
-			m, notSeen, _, err = s.readByID(ctx, k, l.ResourceID, l.Key, eng)
+			m, notSeen, _, err = s.readByID(ctx, k, l.ResourceID, l.Key, l.KeyFingerprint, eng)
 		}
 		out.Read += reads
 		// A check that failed before its GET still used one of the slots
@@ -498,7 +528,7 @@ func readPGHistoryCard(ctx context.Context, eng *engine.Engine, id string, remai
 	return card, attempts(), err
 }
 
-// historyCardMatches verifies the identity used to interpret VM and cluster reads.
+// historyCardMatches verifies the identity used to interpret a journal read.
 func historyCardMatches(k *ownerKind, l history.Line, m map[string]any, activeProject string) bool {
 	switch k {
 	case kindPG, kindRedis:
@@ -506,11 +536,45 @@ func historyCardMatches(k *ownerKind, l history.Line, m map[string]any, activePr
 		// the only project available to compare with the returned card.
 		expectedProject := firstNonEmptyStr(l.ProjectID, activeProject)
 		return expectedProject != "" && projectscope.Canonical(projectField(m)) == projectscope.Canonical(expectedProject) && stringArg(m, "id") == l.ResourceID
+	case kindDisk:
+		return diskCardMatches(m, l.ResourceID, firstNonEmptyStr(l.ProjectID, activeProject))
 	case historyVMCard:
 		return stringArg(m, "id") == l.ResourceID
 	default:
 		return true
 	}
+}
+
+// A journal written before disk reads may lack the fingerprint its pending
+// intent already stored. Match both records in the same local directory.
+func recoverDiskJournalKeys(lines []history.Line, pending []intent.Intent, dir string) {
+	byID := make(map[string]intent.Intent)
+	for _, in := range pending {
+		if in.Dir == dir && in.Ended && in.Key != nil && in.KeyFingerprint != "" {
+			byID[in.ID] = in
+		}
+	}
+	for i, l := range lines {
+		if l.KeyFingerprint != "" || l.Outcome != history.Unknown || l.Key == nil {
+			continue
+		}
+		in, ok := byID[l.IntentID]
+		if !ok || in.Tool != l.Tool || in.ProjectID != l.ProjectID || in.Target != l.Target ||
+			in.Key.KeyID != l.Key.KeyID || in.Key.ServiceAccountID != l.Key.ServiceAccountID {
+			continue
+		}
+		if d, disk := diskDeletion(l.Tool); disk {
+			if id, ok := strings.CutPrefix(in.Target, d.arg+"="); ok && isUUID(id) && (l.ResourceID == "" || l.ResourceID == id) {
+				lines[i].KeyFingerprint = in.KeyFingerprint
+			}
+		}
+	}
+}
+
+// Disk deletion receipts can name the target only in the argument recorded locally.
+func diskDeletion(tool string) (deleteTarget, bool) {
+	d, ok := deleteOf(tool)
+	return d, ok && cardOf(tool) == kindDisk
 }
 
 // A partial VM create can still name the cloud ID. A partial destroy
@@ -523,6 +587,13 @@ func historyIDReadable(l history.Line) bool {
 	case history.Created, history.Found:
 		return true
 	case history.Unknown:
+		if d, disk := diskDeletion(l.Tool); disk {
+			if l.Target == "" {
+				return isUUID(l.ResourceID)
+			}
+			id, ok := strings.CutPrefix(l.Target, d.arg+"=")
+			return ok && isUUID(id) && id == l.ResourceID
+		}
 		switch l.Tool {
 		case "deploy", "deploy_apply", "provision", "pg_delete", "redis_delete":
 			return isUUID(l.ResourceID)

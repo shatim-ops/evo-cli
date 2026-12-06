@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
@@ -60,11 +62,11 @@ func (d *retryDecisions) decide(binding [32]byte, token string) (string, bool) {
 
 func safeRetryStop(going bool) string {
 	if going {
-		return toJSON(map[string]any{"status": "confirmation_required", "going_on": true,
-			"message": "An earlier operation may still be running. Check the admitted resource before requesting another change."})
+		return toJSON(map[string]any{"status": "confirmation_required", "reason": clierrors.CodeConfirmationRequired, "going_on": true,
+			"message": i18n.T("An earlier operation may still be running. Check the admitted resource before requesting another change.", "Предыдущая операция ещё может выполняться. Проверьте ресурс перед новым изменением.")})
 	}
-	return toJSON(map[string]any{"status": "confirmation_required", "interrupted": true,
-		"message": "The previous operation cannot be attributed to this key. Ask the server operator to check its outcome before requesting another change."})
+	return toJSON(map[string]any{"status": "confirmation_required", "reason": clierrors.CodeConfirmationRequired, "interrupted": true,
+		"message": i18n.T("The previous operation cannot be attributed to this key. Ask the server operator to check its outcome before requesting another change.", "Не удалось связать предыдущую операцию с этим ключом. Попросите оператора проверить её исход перед новым изменением.")})
 }
 
 // retryByID consults projectless records solely for an already admitted
@@ -142,12 +144,10 @@ func (r *Registry) retryByID(ctx context.Context, t Tool, args map[string]any, t
 		}
 		return "", true
 	}
-	sort.Strings(sources)
-	data, _ := json.Marshal([]any{callProject(ctx), fingerprint, t.Name, target, name, r.canonArgs(t.Name, args), sources})
 	if !confirmed {
 		token = ""
 	}
-	next, authorized := r.retries.decide(sha256.Sum256(data), token)
+	next, authorized := r.retryDecision(callProject(ctx), fingerprint, t.Name, name, target, r.canonArgs(t.Name, args), sources, token)
 	if authorized {
 		return "", true
 	}
@@ -159,4 +159,15 @@ func (r *Registry) retryByID(ctx context.Context, t Tool, args map[string]any, t
 	out["interrupted"] = map[string]any{"read_tool": everySendIsAChange[t.Name].read, "retry_confirmation": next}
 	out["message"] = "The earlier request may have taken effect. Check the resource and ask the person whether to send one additional change. Only after they agree, repeat with confirmed=true and the supplied retry_confirmation."
 	return toJSON(out), true
+}
+
+func (r *Registry) retryDecision(project, fingerprint, tool, name, target string, canon []byte, sources []string, token string) (string, bool) {
+	sort.Strings(sources)
+	data, _ := json.Marshal([]any{project, fingerprint, tool, name, target, canon, sources})
+	return r.retries.decide(sha256.Sum256(data), token)
+}
+
+func declareRetryConfirmation(t Tool) {
+	props := t.InputSchema["properties"].(map[string]any)
+	props["retry_confirmation"] = map[string]any{"type": "string", "minLength": 1, "description": "One-use confirmation from interrupted.retry_confirmation. Supply with confirmed=true only after the person explicitly approves one additional send."}
 }

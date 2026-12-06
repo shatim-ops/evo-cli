@@ -16,6 +16,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -43,6 +44,29 @@ func saveAddressMarks(path string, before, after []state.LostFloatingIP) error {
 		floatingip.Apply(f, before, after)
 		return nil
 	})
+}
+
+func withProvisionAddressMarks(ctx context.Context, path string, reserve func(*state.File) error) (error, error) {
+	project := callProject(ctx)
+	if project == "" {
+		return withAddressMarks(path, reserve)
+	}
+	sf, err := state.Read(path)
+	if err != nil {
+		return state.UnavailableError(err), nil
+	}
+	view := addressProjectView(sf, project)
+	before := view.StoredAddressMarks()
+	err = reserve(view)
+	after := view.StoredAddressMarks()
+	if slices.Equal(before, after) {
+		return err, nil
+	}
+	return err, saveAddressMarks(path, before, after)
+}
+
+func addressProjectView(sf *state.File, project string) *state.File {
+	return sf.ProjectView(func(id string) bool { return projectscope.Canonical(id) == project })
 }
 
 // releaseTargetAddresses keeps the IDs of receipts that could not be settled
@@ -74,8 +98,15 @@ func releaseTargetAddresses(ctx context.Context, eng *engine.Engine, rec state.D
 // answer is not listed (floatingip.Settle): nil when there is none. It
 // reads only; the marks stay as they are.
 func addressAsked(ctx context.Context, eng *engine.Engine, projectID, vmName string) *floatingip.AskError {
-	sf, err := state.Read(state.DefaultPath(eng.StateDir))
-	if err != nil || len(floatingip.Of(sf, projectID, vmName, "")) == 0 {
+	sf, err := eng.ReadDeploymentView()
+	if err != nil {
+		return nil
+	}
+	if project := callProject(ctx); project != "" {
+		projectID = project
+		sf = addressProjectView(sf, project)
+	}
+	if len(floatingip.Of(sf, projectID, vmName, "")) == 0 {
 		return nil
 	}
 	lctx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
@@ -96,7 +127,7 @@ func addressAsked(ctx context.Context, eng *engine.Engine, projectID, vmName str
 // follows reserves the address. A command of the CLI asks the person
 // itself and answers it when they do (CutCallAnswered).
 func (r *Registry) addressQuestion(ctx context.Context, tool string, eng *engine.Engine, ask *floatingip.AskError, answer map[string]any) string {
-	m := ask.Mark
+	m := ask.Mark.Stored()
 	price := pricing.FloatingIPMonthlyRub()
 	out := map[string]any{}
 	for k, v := range answer {
@@ -115,7 +146,13 @@ func (r *Registry) addressQuestion(ctx context.Context, tool string, eng *engine
 	out["message"], out["interrupted"] = message, interrupted
 	if callerOf(ctx) == nil {
 		_ = state.Update(state.DefaultPath(eng.StateDir), stateLockWait, func(f *state.File) error {
-			floatingip.Answer(f, m.ProjectID, m.Name)
+			if r.projectBound {
+				answered := m
+				answered.Answered = true
+				floatingip.Apply(f, []state.LostFloatingIP{m}, []state.LostFloatingIP{answered})
+			} else {
+				floatingip.Answer(f, m.ProjectID, m.Name)
+			}
 			return nil
 		})
 	}
