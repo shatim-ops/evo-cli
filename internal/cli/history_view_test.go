@@ -75,8 +75,9 @@ func TestHistory_D43_CheckedTextMatchesJSON(t *testing.T) {
 			t.Setenv("EVO_LANG", tc.lang)
 			code, raw, stderr := runCLI(t, "", "history", "--check", "--json")
 			var data struct {
-				Live    []historyEntry
-				Checked struct {
+				Live      []historyEntry
+				CheckNote string `json:"check_note"`
+				Checked   struct {
 					Read, Gone int
 					WouldClose int            `json:"would_close"`
 					NotChecked map[string]int `json:"not_checked"`
@@ -102,6 +103,26 @@ func TestHistory_D43_CheckedTextMatchesJSON(t *testing.T) {
 			want := fmt.Sprintf(tc.summary, c.Read, c.Gone, c.WouldClose, 0)
 			if !strings.Contains(out, want) {
 				t.Errorf("D43: want %q in %s", want, out)
+			}
+			if tc.lang == "ru" {
+				for _, phrase := range []string{
+					"would_close — чтение по ID ключом, которым отправлен вызов",
+					"После проверки кластер PostgreSQL или Redis с совпадающим ID в ERASED или DELETED исключён из корневого массива live.",
+					"`history` ничего не пишет:",
+				} {
+					if !strings.Contains(out, phrase) {
+						t.Errorf("D43: text output missing %q: %s", phrase, out)
+					}
+				}
+				_, noteLine, ok := strings.Cut(out, "would_close — ")
+				if !ok {
+					t.Errorf("D43: missing Russian check_note in output: %s", out)
+				} else {
+					noteLine, _, _ = strings.Cut(noteLine, "\n")
+					if strings.Contains(noteLine, "по id") {
+						t.Errorf("D43: Russian check_note mixes lowercase id with ID: %q", noteLine)
+					}
+				}
 			}
 		})
 	}

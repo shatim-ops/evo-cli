@@ -223,7 +223,8 @@ func (s *Registry) planCaDeploy(ctx context.Context, args map[string]any) (*Plan
 			if err == nil {
 				err = noID("operation")
 			}
-			return lostCreate(ctx, "ca_deploy", cli.List, i18n.T("container app", "приложение"), name, nil, "ca_get name", err)
+			list := func(ctx context.Context) ([]map[string]any, error) { return namedResources(cli.List(ctx)) }
+			return lostCreate(ctx, "ca_deploy", list, i18n.T("container app", "приложение"), name, nil, "ca_get name", err)
 		}
 		return toJSON(map[string]any{
 			"status":       "deploying",

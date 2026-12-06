@@ -775,3 +775,117 @@ func TestHistory_LegacyClusterDeletionScope(t *testing.T) {
 		}
 	}
 }
+
+// GD-02: an earlier live line for the same PostgreSQL or Redis cluster inherits
+// a confirmed terminal status (DELETED or ERASED) from the later line
+// (checkLater -> checkGone): checked.gone is exact, the cluster is omitted from
+// root live, own object is read once, and a foreign-project line is never read.
+func TestHistory_GD02_EarlierLineInheritsTerminalClusterState(t *testing.T) {
+	for _, svc := range []struct {
+		name, host, createTool, deleteTool string
+		omitCardProject                    bool
+	}{
+		{"postgresql", "postgresql.api.cloud.ru", "pg_create", "pg_delete", false},
+		{"redis/card-project", "redis.api.cloud.ru", "redis_create", "redis_delete", false},
+		{"redis/list-project", "redis.api.cloud.ru", "redis_create", "redis_delete", true},
+	} {
+		for _, status := range []string{"DELETED", "ERASED"} {
+			for _, pair := range []struct {
+				name       string
+				secondTool string
+				secondOut  string
+			}{
+				{"create+found", svc.createTool, history.Found},
+				{"create+delete-unknown", svc.deleteTool, history.Unknown},
+			} {
+				t.Run(svc.name+"/"+status+"/"+pair.name, func(t *testing.T) {
+					checkAt(t)
+					r := ownerRegistry(t, &ownerFake{}, true, ownProject)
+					eng, err := r.newEngine(map[string]any{"ProjectID": ownProject})
+					if err != nil {
+						t.Fatal(err)
+					}
+					hdir := history.DirOf(intent.Dir(eng.StateDir))
+					lines := []history.Line{
+						{
+							Time: "2026-11-17T10:00:00Z", Tool: svc.createTool, Kind: resourceKind(svc.createTool),
+							ResourceID: resMine, ProjectID: ownProject, Outcome: history.Created,
+							Key: eng.Maker(), IntentID: "0000000000000001",
+						},
+						{
+							Time: "2026-11-17T10:01:00Z", Tool: pair.secondTool, Kind: resourceKind(pair.secondTool),
+							ResourceID: resMine, ProjectID: ownProject, Outcome: pair.secondOut,
+							Key: eng.Maker(), IntentID: "0000000000000002",
+						},
+						// Foreign project line must stay completely unread on --allow-project.
+						{
+							Time: "2026-11-17T10:02:00Z", Tool: svc.createTool, Kind: resourceKind(svc.createTool),
+							ResourceID: resForeign, ProjectID: ownForeign, Outcome: history.Created,
+							Key: eng.Maker(), IntentID: "0000000000000003",
+						},
+					}
+					for _, l := range lines {
+						if err := history.Append(hdir, l); err != nil {
+							t.Fatal(err)
+						}
+					}
+					file := filepath.Join(hdir, "2026-11-17.jsonl")
+					before, err := os.ReadFile(file)
+					if err != nil {
+						t.Fatal(err)
+					}
+					ownCardReads, foreignReads := 0, 0
+					httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+						if req.Method != http.MethodGet || req.URL.Host != svc.host {
+							t.Fatalf("unexpected request %s %s", req.Method, req.URL)
+						}
+						switch req.URL.Path {
+						case "/v1/clusters/" + resMine:
+							ownCardReads++
+							if svc.omitCardProject {
+								fmt.Fprintf(w, `{"id":%q,"status":%q}`, resMine, status)
+							} else {
+								fmt.Fprintf(w, `{"id":%q,"project_id":%q,"status":%q}`, resMine, ownProject, status)
+							}
+						case "/v1/clusters/" + resForeign:
+							foreignReads++
+							w.WriteHeader(http.StatusForbidden)
+						case "/v1/clusters":
+							if req.URL.Query().Get("project_id") == ownForeign {
+								foreignReads++
+								w.WriteHeader(http.StatusForbidden)
+								return true
+							}
+							if !svc.omitCardProject || req.URL.Query().Get("project_id") != ownProject {
+								t.Fatalf("unexpected scoped list %s", req.URL)
+							}
+							fmt.Fprintf(w, `{"clusters":[{"id":%q}]}`, resMine)
+						default:
+							t.Fatalf("unexpected read %s", req.URL)
+						}
+						return true
+					}}
+					raw, failed := r.handlers["history"](context.Background(), map[string]any{"check": true, "since": "2026-11-01"})
+					if failed {
+						t.Fatal(raw)
+					}
+					var got historyCheckAnswer
+					if err := json.Unmarshal([]byte(raw), &got); err != nil {
+						t.Fatal(err)
+					}
+					if ownCardReads != 1 || foreignReads != 0 {
+						t.Fatalf("ownCardReads=%d foreignReads=%d; want 1 and 0", ownCardReads, foreignReads)
+					}
+					if got.Checked.Read != 1 || got.Checked.Gone != 1 || got.Checked.WouldClose != 0 ||
+						len(got.Checked.NotChecked) != 0 || len(got.WouldClose) != 0 || len(got.Live) != 0 {
+						t.Fatalf("checked=%+v would_close=%+v live=%+v; want read=1 gone=1 empty not_checked/live", got.Checked, got.WouldClose, got.Live)
+					}
+					after, err := os.ReadFile(file)
+					if err != nil || !bytes.Equal(before, after) {
+						t.Fatalf("history check modified journal bytes: %v", err)
+					}
+				})
+			}
+		}
+	}
+}

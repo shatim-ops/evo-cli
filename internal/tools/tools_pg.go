@@ -995,7 +995,7 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 	}
 	// A backup of the name in the cluster: a repeat after a lost answer
 	// made a second one (fault matrix, process audit 1.2.1).
-	list := func(ctx context.Context) ([]map[string]any, error) { return cli.ListBackups(ctx, cid) }
+	list := func(ctx context.Context) ([]map[string]any, error) { return namedResources(cli.ListBackups(ctx, cid)) }
 	existing, err := list(ctx)
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("check the name is free: list backups: %w", "проверка, что имя свободно: список резервных копий: %w"), err)
