@@ -853,3 +853,69 @@ func TestK8sKubectl_OptionsAllowed(t *testing.T) {
 		t.Fatalf("expected execution to reach engine lookup, got: %s", text)
 	}
 }
+
+func TestK8sKubectl_HelpAndKubercPolicy(t *testing.T) {
+	origBin := binaryAvailable
+	binaryAvailable = func(string) bool { return true }
+	t.Cleanup(func() { binaryAvailable = origBin })
+
+	for _, w := range []wording{httpWording, readOnlyWording} {
+		if err := kubectlCheck([]string{"help", "get"}, false, w); err != nil {
+			t.Errorf("kubectlCheck([help get]) refused: %v", err)
+		}
+		err := kubectlCheck([]string{"kuberc", "view"}, false, w)
+		if err == nil || !strings.Contains(err.Error(), `"kuberc"`) || !strings.Contains(err.Error(), "not a built-in kubectl command allowed in this mode") {
+			t.Errorf("kubectlCheck([kuberc view]) = %v, want known-verb HTTP refusal", err)
+		}
+	}
+
+	const cid = "00000000-0000-4000-8000-0000000000c1"
+
+	// Stdio: help get needs no confirmation; kuberc requires confirmation (no USAGE); frobnicate returns USAGE before consent.
+	stdioSrv := newTestServer(t)
+	helpStdio, _ := call(stdioSrv, "k8s_kubectl", map[string]any{"cluster_id": cid, "args": "help get"})
+	if strings.Contains(helpStdio, "not a known kubectl command") ||
+		strings.Contains(helpStdio, "not a built-in kubectl command") ||
+		strings.Contains(helpStdio, "confirmation_required") ||
+		!strings.Contains(helpStdio, "no engine in tests") {
+		t.Fatalf("stdio help get unexpected response: %s", helpStdio)
+	}
+	kubercStdio, _ := call(stdioSrv, "k8s_kubectl", map[string]any{"cluster_id": cid, "args": "kuberc view"})
+	if !strings.Contains(kubercStdio, `"confirmation_required"`) || strings.Contains(kubercStdio, `"USAGE"`) {
+		t.Fatalf("stdio kuberc view without confirmed = %s, want confirmation_required without USAGE", kubercStdio)
+	}
+	frobStdio, frobErr := call(stdioSrv, "k8s_kubectl", map[string]any{"cluster_id": cid, "args": "frobnicate"})
+	if !frobErr || !strings.Contains(frobStdio, `"USAGE"`) || strings.Contains(frobStdio, "confirmation_required") || strings.Contains(frobStdio, "frobnicate") {
+		t.Fatalf("stdio frobnicate = (isErr=%v) %s, want USAGE before consent without echo", frobErr, frobStdio)
+	}
+
+	// HTTP (both default and --allow-secret-export): help get is allowed, kuberc is refused with USAGE.
+	for _, allowExport := range []bool{false, true} {
+		httpSrv := newTestServer(t)
+		httpSrv.restrictForHTTP(allowExport)
+
+		helpHTTP, _ := call(httpSrv, "k8s_kubectl", map[string]any{"cluster_id": cid, "args": "help get"})
+		if strings.Contains(helpHTTP, "not a known kubectl command") ||
+			strings.Contains(helpHTTP, "not a built-in kubectl command") ||
+			strings.Contains(helpHTTP, "confirmation_required") ||
+			!strings.Contains(helpHTTP, "no engine in tests") {
+			t.Fatalf("HTTP (allowExport=%v) help get unexpected response: %s", allowExport, helpHTTP)
+		}
+
+		for _, confirmed := range []bool{false, true} {
+			args := map[string]any{"cluster_id": cid, "args": "kuberc view"}
+			if confirmed {
+				args["confirmed"] = true
+			}
+			kubercHTTP, isErr := call(httpSrv, "k8s_kubectl", args)
+			if !isErr || !strings.Contains(kubercHTTP, `"USAGE"`) || !strings.Contains(kubercHTTP, "not a built-in kubectl command allowed in this mode") || strings.Contains(kubercHTTP, "confirmation_required") {
+				t.Fatalf("HTTP (allowExport=%v, confirmed=%v) kuberc view = (isErr=%v) %s, want USAGE refusal", allowExport, confirmed, isErr, kubercHTTP)
+			}
+		}
+
+		frobHTTP, frobHTTPErr := call(httpSrv, "k8s_kubectl", map[string]any{"cluster_id": cid, "args": "frobnicate"})
+		if !frobHTTPErr || !strings.Contains(frobHTTP, `"USAGE"`) || strings.Contains(frobHTTP, "confirmation_required") || strings.Contains(frobHTTP, "frobnicate") {
+			t.Fatalf("HTTP (allowExport=%v) frobnicate = (isErr=%v) %s, want USAGE before consent without echo", allowExport, frobHTTPErr, frobHTTP)
+		}
+	}
+}

@@ -279,7 +279,7 @@ const kubectlValueShortFlags = "nlLcosvkf"
 // echo it back if executed.
 var knownKubectlVerbs = map[string]bool{
 	"get": true, "describe": true, "logs": true, "log": true, "top": true,
-	"version": true, "api-resources": true, "api-versions": true, "explain": true, "options": true,
+	"version": true, "api-resources": true, "api-versions": true, "explain": true, "options": true, "help": true,
 	"events": true, "cluster-info": true, "config": true, "auth": true,
 	"rollout": true, "diff": true, "wait": true,
 	"create": true, "expose": true, "run": true, "set": true, "delete": true,
@@ -287,7 +287,7 @@ var knownKubectlVerbs = map[string]bool{
 	"uncordon": true, "drain": true, "taint": true, "exec": true, "debug": true,
 	"apply": true, "patch": true, "replace": true, "label": true, "annotate": true,
 	"edit": true, "cp": true, "port-forward": true, "proxy": true, "attach": true,
-	"kustomize": true, "completion": true, "plugin": true,
+	"kustomize": true, "completion": true, "plugin": true, "kuberc": true,
 }
 
 var benignOutputFormats = map[string]bool{

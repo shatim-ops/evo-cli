@@ -775,3 +775,69 @@ func TestK8sKubectl_OptionsVerbAllowed(t *testing.T) {
 		}
 	}
 }
+
+func TestK8sKubectl_HelpAndKubercVerbs(t *testing.T) {
+	r := budgetAPIRegistry(t, &faultAPI{})
+	origKubectl := runKubectl
+	t.Cleanup(func() { runKubectl = origKubectl })
+	runKubectl = func(_ context.Context, _, _ string, _ time.Duration, args ...string) (string, error) {
+		return "ok: " + strings.Join(args, " "), nil
+	}
+
+	for _, cmd := range [][]string{{"help", "get"}, {"kuberc", "view"}} {
+		if got := secretsent.KubectlValues(cmd); len(got) != 0 {
+			t.Errorf("secretsent.KubectlValues(%v) = %v, want empty", cmd, got)
+		}
+	}
+
+	// help get is read-only and passes without USAGE or confirmation_required.
+	for _, confirmed := range []bool{false, true} {
+		args := map[string]any{"cluster_id": faultCluster, "args": "help get"}
+		if confirmed {
+			args["confirmed"] = true
+		}
+		text, isErr := r.handlers["k8s_kubectl"](context.Background(), args)
+		if isErr {
+			t.Fatalf("k8s_kubectl help get (confirmed=%v) returned error: %s", confirmed, text)
+		}
+		var ans map[string]any
+		if err := json.Unmarshal([]byte(text), &ans); err != nil {
+			t.Fatalf("invalid JSON (confirmed=%v): %v: %s", confirmed, err, text)
+		}
+		if ans["status"] != "ok" {
+			t.Errorf("k8s_kubectl help get (confirmed=%v) status = %v, want ok (%s)", confirmed, ans["status"], text)
+		}
+		if out, _ := ans["output"].(string); !strings.Contains(out, "help get") {
+			t.Errorf("k8s_kubectl help get (confirmed=%v) masked or lost args: %q", confirmed, out)
+		}
+	}
+
+	// kuberc is a known verb (no false USAGE), but requires consent.
+	unconfText, unconfErr := r.handlers["k8s_kubectl"](context.Background(), map[string]any{
+		"cluster_id": faultCluster,
+		"args":       "kuberc view",
+	})
+	if !unconfErr || !strings.Contains(unconfText, `"confirmation_required"`) || strings.Contains(unconfText, `"USAGE"`) {
+		t.Fatalf("k8s_kubectl kuberc view without confirmed: got (isErr=%v) %s, want confirmation_required without USAGE", unconfErr, unconfText)
+	}
+	confText, confErr := r.handlers["k8s_kubectl"](context.Background(), map[string]any{
+		"cluster_id": faultCluster,
+		"args":       "kuberc view",
+		"confirmed":  true,
+	})
+	if confErr || !strings.Contains(confText, `"ok"`) || !strings.Contains(confText, "kuberc view") {
+		t.Fatalf("k8s_kubectl kuberc view with confirmed=true failed: (isErr=%v) %s", confErr, confText)
+	}
+
+	// Unknown verb still fails with USAGE before consent and without echo.
+	for _, confirmed := range []bool{false, true} {
+		args := map[string]any{"cluster_id": faultCluster, "args": "frobnicate"}
+		if confirmed {
+			args["confirmed"] = true
+		}
+		uText, uErr := r.handlers["k8s_kubectl"](context.Background(), args)
+		if !uErr || !strings.Contains(uText, `"USAGE"`) || strings.Contains(uText, `"confirmation_required"`) || strings.Contains(uText, "frobnicate") {
+			t.Fatalf("k8s_kubectl frobnicate (confirmed=%v): got (isErr=%v) %s, want USAGE without consent or echo", confirmed, uErr, uText)
+		}
+	}
+}

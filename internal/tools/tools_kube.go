@@ -59,7 +59,7 @@ func (s *Registry) kubeconfigForCluster(ctx context.Context, clusterID string) (
 // confirmed=true. Safe-by-default: an unknown verb is treated as mutating.
 var readOnlyKubectl = map[string]bool{
 	"get": true, "describe": true, "logs": true, "log": true, "top": true,
-	"version": true, "api-resources": true, "api-versions": true, "explain": true, "options": true,
+	"version": true, "api-resources": true, "api-versions": true, "explain": true, "options": true, "help": true,
 	"events": true, "cluster-info": true, "config": true, "auth": true,
 	"rollout": true, "diff": true, "wait": true, // rollout status/history are reads
 }

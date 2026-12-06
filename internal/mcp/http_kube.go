@@ -28,10 +28,11 @@ import (
 // Left out: plugin lookups (any other word), cp (host files), port-forward
 // and proxy (listeners on the host), edit (runs an editor on the host;
 // so do "apply edit-last-applied" and "create --edit", refused below),
-// kustomize (host directory), attach (needs a terminal), completion, plugin.
+// kustomize (host directory), attach (needs a terminal), completion, plugin,
+// kuberc (local preferences file).
 var kubectlHTTPVerbs = map[string]bool{
 	"get": true, "describe": true, "logs": true, "log": true, "top": true,
-	"version": true, "api-resources": true, "api-versions": true, "explain": true, "options": true,
+	"version": true, "api-resources": true, "api-versions": true, "explain": true, "options": true, "help": true,
 	"events": true, "cluster-info": true, "config": true, "auth": true,
 	"rollout": true, "diff": true, "wait": true,
 	"create": true, "expose": true, "run": true, "set": true, "delete": true,

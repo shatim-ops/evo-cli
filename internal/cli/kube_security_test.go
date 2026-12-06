@@ -955,6 +955,93 @@ func TestD6_KubectlExplainPlaintextAndUnknownVerbBeforeConsent(t *testing.T) {
 	forgetRun(w)
 }
 
+// help get succeeds without USAGE or confirmation across CLI, MCP stdio and MCP
+// HTTP; kuberc is recognized (no false USAGE) yet requires consent in CLI and
+// MCP stdio and is refused over MCP HTTP; frobnicate still fails with USAGE
+// before consent without echoing the word.
+func TestD6_KubectlHelpKubercAndUnknownVerb_CLIAndMCP(t *testing.T) {
+	w, _ := withJSONWorld(t)
+	putFakeKubeHelper(t, fakeKubeConfig{
+		DefaultMode: "ok",
+		IncludeArgs: true,
+		OKPrefix:    "OK (",
+		OKSuffix:    ")",
+	})
+	srv := parityServers(t)
+
+	// 1. help get: read-only across CLI, MCP stdio, MCP HTTP (no --yes / confirmed needed).
+	hCode, hOut, hErr := runCLI(t, "", "k8s", "kubectl", addonClusterID, "help", "get")
+	if hCode != 0 || !strings.Contains(hOut, "help get") {
+		t.Errorf("cli help get failed (exit=%d): %s %s", hCode, hOut, hErr)
+	}
+	forgetRun(w)
+
+	helpArgs := map[string]any{"cluster_id": addonClusterID, "args": "help get"}
+	helpStdio, _ := roDecode(t, stdioRaw(t, srv.stdio, "k8s_kubectl", helpArgs))
+	if helpStdio.isErr || !strings.Contains(helpStdio.text, "help get") {
+		t.Errorf("mcp stdio help get failed: %+v", helpStdio)
+	}
+	forgetRun(w)
+
+	helpHTTP := httpDetails(t, srv.http, "k8s_kubectl", helpArgs)
+	if helpHTTP["status"] != "ok" || !strings.Contains(mustMarshal(t, helpHTTP), "help get") {
+		t.Errorf("mcp http help get failed: %+v", helpHTTP)
+	}
+	forgetRun(w)
+
+	// 2. kuberc view: recognized without false USAGE; asks consent in CLI/stdio, refused over HTTP.
+	kCode, kOut, kErr := runCLI(t, "", "--json", "k8s", "kubectl", addonClusterID, "kuberc", "view")
+	if kCode != clerrors.ExitConfirmationRequired || !strings.Contains(kOut, `"confirmation_required"`) || strings.Contains(kOut+kErr, `"USAGE"`) {
+		t.Errorf("cli kuberc view without --yes: exit=%d, out=%s, err=%s", kCode, kOut, kErr)
+	}
+	forgetRun(w)
+
+	kYesCode, kYesOut, kYesErr := runCLI(t, "", "--yes", "k8s", "kubectl", addonClusterID, "kuberc", "view")
+	if kYesCode != 0 || !strings.Contains(kYesOut, "kuberc view") {
+		t.Errorf("cli --yes kuberc view failed (exit=%d): %s %s", kYesCode, kYesOut, kYesErr)
+	}
+	forgetRun(w)
+
+	kubercArgs := map[string]any{"cluster_id": addonClusterID, "args": "kuberc view"}
+	kubercStdio, _ := roDecode(t, stdioRaw(t, srv.stdio, "k8s_kubectl", kubercArgs))
+	if got := parseObject(kubercStdio.text); got["status"] != "confirmation_required" || got["reason"] == "USAGE" {
+		t.Errorf("mcp stdio kuberc view without confirmed = %+v, want confirmation_required", kubercStdio)
+	}
+	forgetRun(w)
+
+	kubercHTTP := httpDetails(t, srv.http, "k8s_kubectl", map[string]any{
+		"cluster_id": addonClusterID,
+		"args":       "kuberc view",
+		"confirmed":  true,
+	})
+	rawKubercHTTP := mustMarshal(t, kubercHTTP)
+	if kubercHTTP["status"] != "error" || kubercHTTP["reason"] != "USAGE" || !strings.Contains(rawKubercHTTP, "not a built-in kubectl command allowed in this mode") {
+		t.Errorf("mcp http kuberc view = %s, want USAGE refusal", rawKubercHTTP)
+	}
+	forgetRun(w)
+
+	// 3. Unknown verb frobnicate: still refused with USAGE before consent and without echo.
+	fCode, fOut, fErr := runCLI(t, "", "--json", "k8s", "kubectl", addonClusterID, "frobnicate")
+	if fCode != clerrors.ExitCode(clerrors.New(clerrors.CodeUsage, "", "")) || strings.Contains(fOut+fErr, "frobnicate") || strings.Contains(fOut+fErr, "confirmation_required") {
+		t.Errorf("cli frobnicate without --yes: exit=%d, out=%s, err=%s", fCode, fOut, fErr)
+	}
+	forgetRun(w)
+
+	frobArgs := map[string]any{"cluster_id": addonClusterID, "args": "frobnicate"}
+	frobStdio, _ := roDecode(t, stdioRaw(t, srv.stdio, "k8s_kubectl", frobArgs))
+	if !frobStdio.isErr || parseObject(frobStdio.text)["reason"] != "USAGE" || strings.Contains(frobStdio.text, "confirmation_required") || strings.Contains(frobStdio.text, "frobnicate") {
+		t.Errorf("mcp stdio frobnicate = %+v, want USAGE before consent without echo", frobStdio)
+	}
+	forgetRun(w)
+
+	frobHTTP := httpDetails(t, srv.http, "k8s_kubectl", frobArgs)
+	rawFrobHTTP := mustMarshal(t, frobHTTP)
+	if frobHTTP["status"] != "error" || frobHTTP["reason"] != "USAGE" || strings.Contains(rawFrobHTTP, "confirmation_required") || strings.Contains(rawFrobHTTP, "frobnicate") {
+		t.Errorf("mcp http frobnicate = %s, want USAGE before consent without echo", rawFrobHTTP)
+	}
+	forgetRun(w)
+}
+
 // #2465 / B.5: Unicode/IDN and non-ASCII/tilde hosts in helm URLs (repo_url,
 // values, set) mask passwords in helm output and errors across CLI, MCP stdio
 // and MCP HTTP, while keeping benign :8443/@team.io intact.
