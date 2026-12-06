@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -37,12 +38,28 @@ var requiredExportFontFiles = []string{
 }
 
 var (
-	noticeURLRe      = regexp.MustCompile(`https?://\S+`)
-	noticeSeeRefRe   = regexp.MustCompile(`(?i)\bsee\s+([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*/?)`)
-	noticeSlashRefRe = regexp.MustCompile(`(?:^|[\s(\[` + "`" + `'"«])([A-Za-z0-9_.-]+/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]*)`)
-	pagesFontURLRe   = regexp.MustCompile(`url\(/fonts/([^)/]+\.woff2)\)`)
-	exportIncludeRe  = regexp.MustCompile(`(?m)^include=\(([^)]+)\)`)
+	noticeURLRe          = regexp.MustCompile(`https?://\S+`)
+	noticeSeeRefRe       = regexp.MustCompile(`(?i)\bsee\s+(?:also\s+)?[(\[` + "`" + `'"«]*([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*/?)`)
+	noticeBacktickFileRe = regexp.MustCompile("`([A-Za-z0-9_.-]*[A-Za-z0-9_-]\\.[A-Za-z0-9_-]+/?|LICENSE|NOTICE|README|CHANGELOG|SECURITY)`")
+	noticeSlashRefRe     = regexp.MustCompile(`(?:^|[\s(\[` + "`" + `'"«])([A-Za-z0-9_.-]+/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]*)`)
+	pagesFontURLRe       = regexp.MustCompile(`url\(/fonts/([^)/]+\.woff2)\)`)
+	exportIncludeRe      = regexp.MustCompile(`(?m)^include=\(([^)]+)\)`)
+	textDocFuncRe        = regexp.MustCompile(`(?s)text_doc\(\)\s*\{\s*case\s+"\$1"\s+in(.*?)esac`)
 )
+
+func isNumericDotToken(s string) bool {
+	hasDigit := false
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r == '.':
+		default:
+			return false
+		}
+	}
+	return hasDigit
+}
 
 // noticeReferencedPaths extracts sorted, deduplicated local file and directory
 // paths referenced by a root NOTICE file.
@@ -51,12 +68,15 @@ func noticeReferencedPaths(text string) []string {
 	seen := map[string]bool{}
 	add := func(raw string) {
 		ref := strings.TrimRight(raw, ".,;:")
-		if ref == "" || strings.HasPrefix(ref, "/") || strings.Contains(ref, "..") {
+		if ref == "" || ref == "." || strings.HasPrefix(ref, "/") || strings.Contains(ref, "..") || isNumericDotToken(ref) {
 			return
 		}
 		seen[ref] = true
 	}
 	for _, m := range noticeSeeRefRe.FindAllStringSubmatch(cleaned, -1) {
+		add(m[1])
+	}
+	for _, m := range noticeBacktickFileRe.FindAllStringSubmatch(cleaned, -1) {
 		add(m[1])
 	}
 	for _, m := range noticeSlashRefRe.FindAllStringSubmatch(cleaned, -1) {
@@ -68,6 +88,36 @@ func noticeReferencedPaths(text string) []string {
 	}
 	sort.Strings(refs)
 	return refs
+}
+
+// textDocCasePatterns extracts exact case-arm glob patterns from text_doc() in
+// release_export.sh so root patterns like NOTICE* are verified independently
+// of nested patterns like */NOTICE*.
+func textDocCasePatterns(scriptText string) ([]string, error) {
+	m := textDocFuncRe.FindStringSubmatch(scriptText)
+	if len(m) != 2 {
+		return nil, errors.New("text_doc() case block not found")
+	}
+	var patterns []string
+	for _, arm := range strings.Split(m[1], ";;") {
+		arm = strings.TrimSpace(arm)
+		if arm == "" || strings.HasPrefix(arm, "#") {
+			continue
+		}
+		idx := strings.IndexByte(arm, ')')
+		if idx < 0 {
+			continue
+		}
+		for _, pat := range strings.Split(arm[:idx], "|") {
+			if p := strings.TrimSpace(pat); p != "" {
+				patterns = append(patterns, p)
+			}
+		}
+	}
+	if len(patterns) == 0 {
+		return nil, errors.New("text_doc() case block has no patterns")
+	}
+	return patterns, nil
 }
 
 // validateReleaseExportNoticesAndFonts is the single validation rule for the
@@ -226,29 +276,75 @@ func checkWOFF2File(root, rel string) error {
 	return nil
 }
 
-// copyExportBundle copies the repository's notice and font artifacts into dst
-// so validator positive and negative tests run deterministically on every OS.
+func copyExportFile(t *testing.T, srcPath, dstPath string) {
+	t.Helper()
+	data, err := os.ReadFile(srcPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", srcPath, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		t.Fatalf("mkdir for %s: %v", dstPath, err)
+	}
+	if err := os.WriteFile(dstPath, data, 0o644); err != nil {
+		t.Fatalf("write %s: %v", dstPath, err)
+	}
+}
+
+// copyExportBundle copies the repository snapshot matching release_export.sh's
+// include list and exclusions into dstRoot so validator positive and negative
+// tests run deterministically on every OS.
 func copyExportBundle(t *testing.T, srcRoot, dstRoot string) {
 	t.Helper()
-	filesToCopy := []string{
-		exportRootNoticePath,
-		"LICENSE",
-		"go.mod",
-		exportLoginPagesPath,
-		exportFontNoticePath,
+	scriptRaw, err := os.ReadFile(filepath.Join(srcRoot, ".github", "scripts", "release_export.sh"))
+	if err != nil {
+		t.Fatalf("read release_export.sh: %v", err)
 	}
-	filesToCopy = append(filesToCopy, requiredExportFontFiles...)
-	for _, rel := range filesToCopy {
-		data, err := os.ReadFile(filepath.Join(srcRoot, filepath.FromSlash(rel)))
+	m := exportIncludeRe.FindStringSubmatch(string(scriptRaw))
+	if len(m) != 2 {
+		t.Fatal("release_export.sh: include=(...) list not found")
+	}
+	for _, entry := range strings.Fields(m[1]) {
+		srcPath := filepath.Join(srcRoot, filepath.FromSlash(entry))
+		info, err := os.Lstat(srcPath)
 		if err != nil {
-			t.Fatalf("read %s: %v", rel, err)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			t.Fatalf("stat %s: %v", entry, err)
 		}
-		target := filepath.Join(dstRoot, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			t.Fatalf("mkdir for %s: %v", rel, err)
+		if info.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("unexpected symlink in export entry %s", entry)
 		}
-		if err := os.WriteFile(target, data, 0o644); err != nil {
-			t.Fatalf("write %s: %v", rel, err)
+		if !info.IsDir() {
+			copyExportFile(t, srcPath, filepath.Join(dstRoot, filepath.FromSlash(entry)))
+			continue
+		}
+		err = filepath.WalkDir(srcPath, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			relOS, err := filepath.Rel(srcRoot, p)
+			if err != nil {
+				return err
+			}
+			rel := filepath.ToSlash(relOS)
+			if rel == "docs/internal" || (d.IsDir() && d.Name() == "testdata") {
+				return filepath.SkipDir
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return fmt.Errorf("unexpected symlink in export tree: %s", rel)
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if rel == "docs/RELEASING.md" || strings.HasSuffix(d.Name(), "_test.go") {
+				return nil
+			}
+			copyExportFile(t, p, filepath.Join(dstRoot, relOS))
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk export entry %s: %v", entry, err)
 		}
 	}
 }
@@ -271,8 +367,14 @@ func TestReleaseExport_ScriptIncludesNoticeAndBundleInputs(t *testing.T) {
 			t.Errorf("release_export.sh: include list %v misses required entry %q", included, want)
 		}
 	}
-	if !strings.Contains(text, "NOTICE*") {
-		t.Error("release_export.sh: text_doc() does not cover root NOTICE*")
+	patterns, err := textDocCasePatterns(text)
+	if err != nil {
+		t.Fatalf("parse text_doc() patterns: %v", err)
+	}
+	for _, want := range []string{"NOTICE*", "*/NOTICE*"} {
+		if !slices.Contains(patterns, want) {
+			t.Errorf("release_export.sh: text_doc() patterns %v missing %q", patterns, want)
+		}
 	}
 }
 
@@ -372,25 +474,74 @@ func TestReleaseExport_NoticesAndFontsValidator(t *testing.T) {
 		t.Logf("R4 failure: %v", err)
 	})
 
-	t.Run("dangling_reference_in_NOTICE", func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		line    string
+		wantRef string
+	}{
+		{
+			name:    "dangling_reference_in_NOTICE",
+			line:    "\nSee docs/missing-notice-target.md.\n",
+			wantRef: "docs/missing-notice-target.md",
+		},
+		{
+			name:    "dangling_backtick_see_reference_in_NOTICE",
+			line:    "\nSee `MISSING.md`.\n",
+			wantRef: "MISSING.md",
+		},
+		{
+			name:    "dangling_backtick_inline_reference_in_NOTICE",
+			line:    "\nRefer to `MISSING.md` for details.\n",
+			wantRef: "MISSING.md",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			copyExportBundle(t, repoRoot, dir)
+			noticePath := filepath.Join(dir, exportRootNoticePath)
+			orig, err := os.ReadFile(noticePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			updated := append(orig, []byte(tc.line)...)
+			if err := os.WriteFile(noticePath, updated, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			err = validateReleaseExportNoticesAndFonts(dir)
+			if err == nil {
+				t.Fatalf("expected validation failure for dangling NOTICE reference %s", tc.wantRef)
+			}
+			if !strings.Contains(err.Error(), tc.wantRef) {
+				t.Fatalf("validation error %q does not name missing reference %q", err.Error(), tc.wantRef)
+			}
+			t.Logf("R4 failure: %v", err)
+		})
+	}
+
+	t.Run("readme_reference_in_NOTICE", func(t *testing.T) {
 		dir := t.TempDir()
 		copyExportBundle(t, repoRoot, dir)
-		const missingRef = "docs/missing-notice-target.md"
 		noticePath := filepath.Join(dir, exportRootNoticePath)
 		orig, err := os.ReadFile(noticePath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		updated := append(orig, []byte("\nSee "+missingRef+".\n")...)
+		updated := append(orig, []byte("\nSee README.md.\n")...)
 		if err := os.WriteFile(noticePath, updated, 0o644); err != nil {
 			t.Fatal(err)
 		}
+		if err := validateReleaseExportNoticesAndFonts(dir); err != nil {
+			t.Fatalf("expected See README.md. to pass with exported README.md: %v", err)
+		}
+		if err := os.Remove(filepath.Join(dir, "README.md")); err != nil {
+			t.Fatalf("remove README.md: %v", err)
+		}
 		err = validateReleaseExportNoticesAndFonts(dir)
 		if err == nil {
-			t.Fatalf("expected validation failure for dangling NOTICE reference %s", missingRef)
+			t.Fatal("expected validation failure when README.md is removed from snapshot")
 		}
-		if !strings.Contains(err.Error(), missingRef) {
-			t.Fatalf("validation error %q does not name missing reference %q", err.Error(), missingRef)
+		if !strings.Contains(err.Error(), "README.md") {
+			t.Fatalf("validation error %q does not name missing file README.md", err.Error())
 		}
 		t.Logf("R4 failure: %v", err)
 	})
