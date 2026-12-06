@@ -46,6 +46,7 @@ type madeCall struct {
 	OperationMAC    []byte         `json:"operation_mac,omitempty"`
 	DeleteOperation string         `json:"delete_operation,omitempty"`
 	DeleteStartedAt int64          `json:"delete_started_at,omitempty"`
+	DeleteSender    string         `json:"delete_sender,omitempty"`
 	DeleteMAC       []byte         `json:"delete_mac,omitempty"`
 	CreateDoneAt    int64          `json:"create_done_at,omitempty"`
 	CreateDoneMAC   []byte         `json:"create_done_mac,omitempty"`
@@ -344,7 +345,7 @@ func (r *Registry) savedNetworkOperation(ctx context.Context, group, id string) 
 // acceptance. A proven live resource settles either record. After a failed
 // operation or an expired wait, an empty answer asks the reservation to
 // include the evidence in a new one-use decision.
-func (r *Registry) acceptedNetworkStop(ctx context.Context, mc madeCall, eng *engine.Engine, ready bool) (answer string, listed map[string]any) {
+func (r *Registry) acceptedNetworkStop(ctx context.Context, mc madeCall, eng *engine.Engine, ready bool, receipt *networkDeletion) (answer string, listed map[string]any) {
 	if r.projectBound && (mc.ProjectID == "" || callProject(ctx) != projectscope.Canonical(mc.ProjectID)) {
 		return safeRetryStop(false), nil
 	}
@@ -355,7 +356,13 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, mc madeCall, eng *en
 	row, complete := everySendIsAChange[mc.Tool].observe(withCallProject(ctx, mc.ProjectID), r, in)
 	id := stringArg(row, "id")
 	if mc.DeleteOperation != "" || mc.DeleteStartedAt != 0 || len(mc.DeleteMAC) != 0 {
-		return r.pendingNetworkDelete(ctx, mc, eng, id, complete), nil
+		if receipt == nil {
+			return safeRetryStop(false), nil
+		}
+		if answer, review := r.pendingNetworkDelete(ctx, receipt, id, complete); !review {
+			return answer, nil
+		}
+		mc = receipt.made
 	}
 	if id != "" && (mc.ID == "" || id == mc.ID) {
 		return "", row
@@ -601,26 +608,32 @@ func (g *networkReservation) reviewMade(ctx context.Context, r *Registry) (strin
 					"message": i18n.T("Check the original create before continuing.", "Проверьте исходное создание перед продолжением.")}), nil
 			}
 			ready := dir == readyGatewayDir(root)
-			answer, row := r.acceptedNetworkStop(ctx, mc, g.engine, ready)
+			d := networkDeletion{intentDir: g.dirs[0], file: file.path, before: file.data, made: mc, eng: g.engine}
+			answer, row := r.acceptedNetworkStop(ctx, mc, g.engine, ready, &d)
 			if answer != "" {
 				return answer, nil
 			}
+			if d.before == nil {
+				continue // The delete operation succeeded and the full list confirmed absence.
+			}
 			if id := stringArg(row, "id"); id != "" {
-				if !ready && (g.tool != "snat_create" || r.recordGatewayReady(mc, row, g.engine)) {
+				if mc.DeleteOperation == "" && !ready && (g.tool != "snat_create" || r.recordGatewayReady(mc, row, g.engine)) {
 					forgetMadeOf(g.dirs[0], file.path)
 				}
 				return g.observedAnswer(id, mc.Name == g.name && mc.Target == g.target), nil
 			}
 			g.receipts = append(g.receipts, file.path)
-			sources = append(sources, file.source)
+			sum := sha256.Sum256(d.before)
+			sources = append(sources, file.path+"\x00"+hex.EncodeToString(sum[:]))
 		}
 	}
 	return "", sources
 }
 
 type networkMadeFile struct {
-	call         madeCall
-	path, source string
+	call madeCall
+	path string
+	data []byte
 }
 
 // A change of TTL or next hop still addresses the original resource. A
@@ -658,8 +671,7 @@ func findNetworkMade(dir string, entries []os.DirEntry, want madeCall, eng *engi
 		if p == "" || entry.Name() != networkMadeKey(candidate) || !candidate.sameNetworkMaker(eng) {
 			return nil, false
 		}
-		sum := sha256.Sum256(b)
-		files = append(files, networkMadeFile{candidate, path, path + "\x00" + hex.EncodeToString(sum[:])})
+		files = append(files, networkMadeFile{candidate, path, b})
 	}
 	return files, true
 }

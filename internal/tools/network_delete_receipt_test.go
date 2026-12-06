@@ -27,6 +27,7 @@ func TestRecordDeletionReleasesOnlyItsAcceptedCreation(t *testing.T) {
 			faultToolsIsolate(t)
 			posts, deletes := 0, 0
 			visible := false
+			done := transition != "async_done" && transition != "async_absent"
 			root := t.TempDir()
 			var snapshot []byte
 			var file string
@@ -111,7 +112,7 @@ func TestRecordDeletionReleasesOnlyItsAcceptedCreation(t *testing.T) {
 				case "/v1/privateRecordsSole/" + resForeign:
 					http.Error(w, `{"code":5,"message":"record not found"}`, http.StatusNotFound)
 				case "/v1/operations/" + resOther:
-					fmt.Fprintf(w, `{"id":%q,"done":true}`, resOther)
+					fmt.Fprintf(w, `{"id":%q,"done":%t}`, resOther, done)
 				default:
 					t.Fatalf("unexpected %s %s", req.Method, req.URL)
 				}
@@ -194,6 +195,7 @@ func TestRecordDeletionReleasesOnlyItsAcceptedCreation(t *testing.T) {
 				if posts != 1 || m["status"] != "waiting" || m["next_tool"] != "dns_operation" || next["operation_id"] != resOther || madeFiles(t, r) != 1 {
 					t.Fatalf("record no longer listed during delete: posts=%d: %s", posts, reply)
 				}
+				done = true
 				if transition == "async_done" {
 					r.SetProjectPolicy(projectscope.New([]string{dbaasProject}))
 					if _, reply, bad := callNamed(t, r, "dns_operation", map[string]any{"operation_id": resOther}); bad {
@@ -488,6 +490,7 @@ func TestRouteDeleteKeepsAsyncAnswerOnImmediateCompletion(t *testing.T) {
 			posts, deletes := 0, 0
 			visible := false
 			routeList := "/v1/vpcs/" + faultVPC + "/routes/static"
+			polls := 0
 			r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
 				switch {
 				case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
@@ -506,6 +509,9 @@ func TestRouteDeleteKeepsAsyncAnswerOnImmediateCompletion(t *testing.T) {
 					deletes++
 					visible = false
 					fmt.Fprintf(w, `{"id":%q,"done":true,"resourceId":%q}`, resOther, tc.completedResource)
+				case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/operations/"+resOther:
+					polls++
+					fmt.Fprintf(w, `{"id":%q,"done":true,"resourceId":%q}`, resOther, tc.completedResource)
 				default:
 					t.Fatalf("unexpected %s %s", req.Method, req.URL)
 				}
@@ -521,6 +527,9 @@ func TestRouteDeleteKeepsAsyncAnswerOnImmediateCompletion(t *testing.T) {
 			}
 			if _, text, bad := callNamed(t, r, "vpc_route_create", create); posts != tc.wantPosts || (posts == 2 && bad) {
 				t.Fatalf("recreate posts=%d: %s", posts, text)
+			}
+			if polls != tc.wantReceipts {
+				t.Fatalf("read a retained delete operation %d times, want %d", polls, tc.wantReceipts)
 			}
 		})
 	}

@@ -34,6 +34,10 @@ type networkDeletion struct {
 	eng             *engine.Engine
 }
 
+// An unknown return after a counted DELETE proves an attempt on a live ID.
+// The signed sender otherwise names the intent that still owns the request.
+const deleteReturnedUnknown = "returned_unknown"
+
 func (r *Registry) deletionReceipts(ctx context.Context, create string) []networkDeletion {
 	root, ok := r.stateDir()
 	if !ok {
@@ -88,6 +92,9 @@ func (mc madeCall) deleteMAC(eng *engine.Engine) []byte {
 	if mc.DeleteStartedAt != 0 {
 		mc.OperationID += "\x00" + strconv.FormatInt(mc.DeleteStartedAt, 10)
 	}
+	if mc.DeleteSender != "" {
+		mc.OperationID += "\x00sender=" + mc.DeleteSender
+	}
 	return mc.operationMAC(eng)
 }
 
@@ -111,7 +118,12 @@ func (d networkDeletion) previouslySeen(id string) bool {
 	if mc.ID != id || id == "" {
 		return false
 	}
-	if d.observed || mc.DeleteOperation != "" && mc.deleting(d.eng) {
+	if mc.DeleteStartedAt != 0 || mc.DeleteOperation != "" {
+		// A completed create can predate an outstanding DELETE. Its old
+		// observation must not release the active sender's receipt.
+		return (mc.DeleteOperation != "" || mc.DeleteSender == deleteReturnedUnknown) && mc.deleting(d.eng)
+	}
+	if d.observed {
 		return true
 	}
 	return len(mc.CreateDoneMAC) > 0 && hmac.Equal(mc.CreateDoneMAC, mc.createDoneMAC(d.eng)) && clock.Since(time.Unix(0, mc.CreateDoneAt)) > madeListGrace
@@ -124,12 +136,22 @@ func (d *networkDeletion) replace(ctx context.Context, next *madeCall) bool {
 		return false
 	}
 	defer lock.Close()
+	return d.replaceLocked(next)
+}
+
+// The create reservation already holds the same target lock. Compare the
+// snapshot on both paths so a later receipt can never be retired by this poll.
+func (d *networkDeletion) replaceLocked(next *madeCall) bool {
 	current, err := config.ReadFileNoFollow(d.file)
 	if err != nil || !bytes.Equal(current, d.before) {
 		return false
 	}
 	if next == nil {
 		forgetMadeOf(d.intentDir, d.file)
+		if _, err := os.Lstat(d.file); !os.IsNotExist(err) {
+			return false
+		}
+		d.before = nil
 		return true
 	}
 	data, err := json.Marshal(next)
@@ -140,18 +162,63 @@ func (d *networkDeletion) replace(ctx context.Context, next *madeCall) bool {
 	return true
 }
 
+func (mc madeCall) withoutDelete() madeCall {
+	mc.DeleteOperation, mc.DeleteStartedAt, mc.DeleteSender, mc.DeleteMAC = "", 0, "", nil
+	return mc
+}
+
 // Publish the resource seen by the delete before sending it. A concurrent
 // create may inspect the resource while the service still handles the DELETE.
 func (d *networkDeletion) bindDelete(ctx context.Context, id, op string) bool {
 	mc := d.made
+	mc.DeleteSender = ""
 	if op == "" {
 		mc.DeleteStartedAt = clock.Now().UnixNano()
+		if own, _ := ctx.Value(callRecordsKey{}).(*callRecords); own != nil && own.hasOpen {
+			mc.DeleteSender = own.open.ID
+		}
 	}
 	mc.ID = id
 	mc.OperationMAC = mc.operationMAC(d.eng)
 	mc.DeleteOperation = op
 	mc.DeleteMAC = mc.deleteMAC(d.eng)
 	return len(mc.DeleteMAC) > 0 && d.replace(ctx, &mc)
+}
+
+// An intent's owner lock ends with its call or process. Older receipts did
+// not record the intent ID, so look for a live delete of the same object.
+func (d *networkDeletion) senderActive(ctx context.Context, r *Registry, tool string, args map[string]any) bool {
+	mc := d.made
+	switch mc.DeleteSender {
+	case deleteReturnedUnknown:
+		return false
+	case "":
+		// Check older receipts below.
+	default:
+		owner := intent.Intent{Dir: d.intentDir, ID: mc.DeleteSender, OwnerLock: true}
+		return owner.InFlight()
+	}
+	inFlight, err := intent.ReadRecords(d.intentDir, func(project string) bool {
+		return project == "" || projectscope.Canonical(project) == projectscope.Canonical(mc.ProjectID)
+	})
+	if err != nil {
+		return true
+	}
+	own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
+	_, target := intentResource(tool, args)
+	canon := r.canonArgs(tool, args)
+	for _, in := range inFlight {
+		if in.Tool != tool || in.Target != target || in.StartedAt.After(time.Unix(0, mc.DeleteStartedAt)) || own != nil && in.ID == own.open.ID {
+			continue
+		}
+		if in.Key == nil || in.DifferentMaker(d.eng.Maker(), makerFingerprint(d.eng)) || tool == "vpc_route_delete" && !in.SameCall(canon) {
+			continue
+		}
+		if in.InFlight() {
+			return true
+		}
+	}
+	return false
 }
 
 // A completed deletion can release the matching creation. An asynchronous
@@ -184,6 +251,23 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		if p.Execute == nil {
 			if !p.answerErr && answerStatus(p.answer) == "already_deleted" {
 				if d := match(ctx, true); d != nil {
+					if d.made.DeleteOperation != "" {
+						if !d.made.deleting(d.eng) {
+							return p, nil
+						}
+						switch state := r.readDeleteOperation(ctx, d.made); state {
+						case deleteRefused:
+							previous := d.made.withoutDelete()
+							d.replace(ctx, &previous)
+							return p, nil
+						case deletePending, deleteUnreadable:
+							return answered(deleteProgress(d.made, "", "deleting"), false), nil
+						case deleteMissing:
+							if !d.made.deleteWaitExpired(state) {
+								return answered(deleteProgress(d.made, "", "deleting"), false), nil
+							}
+						}
+					}
 					d.replace(ctx, nil)
 				}
 			}
@@ -197,31 +281,61 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			}
 			previous := d.made
 			async := receiptOperation(create) != ""
+			if async && previous.DeleteOperation == "" && previous.DeleteStartedAt != 0 {
+				if !previous.deleting(d.eng) {
+					return safeRetryStop(false), true
+				}
+				if d.senderActive(ctx, r, tool, args) {
+					return deleteProgress(previous, id, "deleting"), false
+				}
+			}
 			// A repeated delete keeps the original operation available across
 			// restarts, including while its first HTTP response is in flight.
-			if async && previous.deleting(d.eng) && !r.staleDeleteOperation(ctx, previous) {
-				return deleteProgress(previous, id, "deleting"), false
+			if async && previous.DeleteOperation != "" {
+				if !previous.deleting(d.eng) {
+					return safeRetryStop(false), true
+				}
+				state := r.readDeleteOperation(ctx, previous)
+				if state != deleteRefused && !(state == deleteMissing && previous.deleteWaitExpired(state)) {
+					return deleteProgress(previous, id, "deleting"), false
+				}
+				previous = previous.withoutDelete()
+				if !d.replace(ctx, &previous) {
+					return safeRetryStop(false), true
+				}
 			}
 			if async && !d.bindDelete(ctx, id, "") {
 				return safeRetryStop(false), true
 			}
+			writesBefore, _ := httpretry.Writes(ctx)
 			answer, failed := run(ctx)
+			// A cancelled wait can still return the operation started by DELETE.
+			// Finish the local journal update even when the caller has left.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), engine.PreviewLookupTimeout)
+			defer cancel()
+			st := answerStatus(answer)
+			if op := answerOperationID(answer); async && op != "" && (failed || st == "deleting" && !p.deleteDone) {
+				d.bindDelete(ctx, id, op)
+				if r.projectBound {
+					r.ops.rememberOwner(groupOf(tool), op, d.made.operationOwner())
+				}
+				return answer, failed
+			}
 			if failed {
-				if async && !answerOutcomeUnknown(answer) {
-					d.replace(ctx, &previous)
+				if async {
+					n, counted := httpretry.Writes(ctx)
+					next := previous
+					if counted && n > writesBefore && answerOutcomeUnknown(answer) {
+						next = d.made
+						next.DeleteSender = deleteReturnedUnknown
+						next.DeleteMAC = next.deleteMAC(d.eng)
+					}
+					d.replace(ctx, &next)
 				}
 				return answer, true
 			}
-			switch st := answerStatus(answer); {
-			case p.deleteDone || st == "deleted" || st == "already_deleted":
+			if p.deleteDone || st == "deleted" || st == "already_deleted" {
 				d.replace(ctx, nil)
-			case st == "deleting":
-				if op := answerOperationID(answer); op != "" {
-					d.bindDelete(ctx, id, op)
-					if r.projectBound {
-						r.ops.rememberOwner(groupOf(tool), op, d.made.operationOwner())
-					}
-				}
 			}
 			return answer, failed
 		}
@@ -241,8 +355,8 @@ func (r *Registry) deleteResourceMatches(ctx context.Context, d *networkDeletion
 		if !ok {
 			return false
 		}
-		z, e := r.dnsRecordZone(ctx, zone, stringArg(args, "type"))
-		if e != nil {
+		z, ok := r.dnsRecordZoneForDeletion(ctx, args, id, zone, gone)
+		if !ok {
 			return false
 		}
 		// Record GET is authoritative for the object by ID even when its
@@ -271,12 +385,6 @@ func (r *Registry) deleteResourceMatches(ctx context.Context, d *networkDeletion
 					}
 					return raw != "" && typ != "" || mc.ID == id && mc.OperationID != ""
 				}
-			}
-		}
-		if gone {
-			_, err := readDNSRecord(ctx, z.client, z.visibility, id)
-			if !dnsRecordGone(err) {
-				return false
 			}
 		}
 		rows, err = onceACall(ctx, "delete-record-list\x00"+z.client.ProjectID()+"\x00"+z.visibility+"\x00"+z.id, func() ([]map[string]any, error) { return z.records(ctx) })
@@ -332,35 +440,99 @@ func (r *Registry) deleteResourceMatches(ctx context.Context, d *networkDeletion
 	return err == nil && stringArg(row, "id") == id
 }
 
-// A live lookup can settle an earlier create but cannot finish its accepted
-// delete. Keep the receipt and its operation authorization through list lag.
-func (r *Registry) pendingNetworkDelete(ctx context.Context, mc madeCall, eng *engine.Engine, listedID string, complete bool) string {
-	if !mc.deleting(eng) || mc.DeleteOperation != "" && mc.DeleteOperation == mc.OperationID {
-		return safeRetryStop(false)
+// A terminal delete is trusted only for its signed operation and resource.
+// One short GET under the create reservation never waits for the operation.
+type deleteOperationState uint8
+
+const (
+	deleteUnreadable deleteOperationState = iota
+	deletePending
+	deleteMissing
+	deleteSucceeded
+	deleteRefused
+)
+
+func (r *Registry) readDeleteOperation(ctx context.Context, mc madeCall) deleteOperationState {
+	if mc.DeleteOperation == "" || mc.DeleteOperation == mc.OperationID {
+		return deleteUnreadable
 	}
-	if complete && listedID == "" && r.staleDeleteOperation(ctx, mc) {
-		return ""
+	ctx, cancel := context.WithTimeout(httpretry.Once(withCallProject(ctx, mc.ProjectID)), goingOnLimit)
+	defer cancel()
+	proof := r.networkOperationProof(ctx, mc.Tool, mc.DeleteOperation)
+	if proof == nil || !hmac.Equal(mc.DeleteMAC, proof.made.DeleteMAC) {
+		return deleteUnreadable
 	}
-	return deleteProgress(mc, listedID, "waiting")
+	op, ok := r.Lookup(receiptOperation(mc.Tool))
+	if !ok {
+		return deleteUnreadable
+	}
+	read, bad := op.Handler(context.WithValue(ctx, deleteReceiptRead{}, true), map[string]any{"operation_id": mc.DeleteOperation})
+	if bad {
+		if madeNotFound(read) {
+			return deleteMissing
+		}
+		return deleteUnreadable
+	}
+	var result map[string]any
+	if json.Unmarshal([]byte(read), &result) != nil || stringArg(result, "id") != mc.DeleteOperation {
+		return deleteUnreadable
+	}
+	resource := firstNonEmptyStr(stringArg(result, "resource_id"), stringArg(result, "resourceId"))
+	if resource != "" && resource != mc.ID {
+		return deleteUnreadable
+	}
+	done, ok := result["done"].(bool)
+	if !ok {
+		return deleteUnreadable
+	}
+	if !done {
+		return deletePending
+	}
+	if _, _, refused := opFailure(result["error"]); refused {
+		return deleteRefused
+	}
+	if result["error"] != nil {
+		return deleteUnreadable
+	}
+	return deleteSucceeded
 }
 
-func (r *Registry) staleDeleteOperation(ctx context.Context, mc madeCall) bool {
+func (mc madeCall) deleteWaitExpired(state deleteOperationState) bool {
 	started := mc.StartedAt
 	if mc.DeleteStartedAt != 0 {
 		started = time.Unix(0, mc.DeleteStartedAt)
 	}
 	age := clock.Since(started)
-	if age > madeMaxAge {
-		return true
+	return age > madeMaxAge || state == deleteMissing && age > madeListGrace
+}
+
+// The caller holds the creation lock. Roll back only the failed deletion;
+// the original creation remains subject to its own observation and operation.
+func (r *Registry) pendingNetworkDelete(ctx context.Context, d *networkDeletion, listedID string, complete bool) (answer string, reviewCreation bool) {
+	mc := d.made
+	if !mc.deleting(d.eng) || mc.DeleteOperation != "" && mc.DeleteOperation == mc.OperationID {
+		return safeRetryStop(false), false
 	}
-	if age <= madeListGrace || mc.DeleteOperation == "" {
-		return false
+	state := r.readDeleteOperation(ctx, mc)
+	if state == deleteRefused {
+		previous := mc.withoutDelete()
+		if !d.replaceLocked(&previous) {
+			return safeRetryStop(false), false
+		}
+		return "", true
 	}
-	op, _ := r.Lookup(receiptOperation(mc.Tool))
-	readCtx, cancel := context.WithTimeout(httpretry.Once(ctx), goingOnLimit)
-	defer cancel()
-	read, bad := op.Handler(context.WithValue(readCtx, createReceiptRead{}, true), map[string]any{"operation_id": mc.DeleteOperation})
-	return bad && madeNotFound(read)
+	if complete && listedID == "" {
+		if state == deleteSucceeded {
+			if !d.replaceLocked(nil) {
+				return safeRetryStop(false), false
+			}
+			return "", false
+		}
+		if mc.deleteWaitExpired(state) {
+			return "", false
+		}
+	}
+	return deleteProgress(mc, listedID, "waiting"), false
 }
 
 func deleteProgress(mc madeCall, listedID, status string) string {
@@ -380,23 +552,38 @@ func deleteProgress(mc madeCall, listedID, status string) string {
 }
 
 type createReceiptRead struct{}
+type deleteReceiptRead struct{}
+
+// A service operation may omit its resource ID. Only a single matching
+// signed receipt can then identify the creation or deletion it belongs to.
+func (r *Registry) networkOperationProof(ctx context.Context, create, id string) *networkDeletion {
+	var proof *networkDeletion
+	for _, d := range r.deletionReceipts(ctx, create) {
+		created := d.made.OperationID == id
+		deleted := d.made.DeleteOperation == id && d.made.deleting(d.eng)
+		if !created && !deleted {
+			continue
+		}
+		if proof != nil || created && deleted {
+			return nil
+		}
+		proof = &d
+	}
+	return proof
+}
 
 func (r *Registry) networkOperation(ctx context.Context, create string, args map[string]any, get func(context.Context) (any, error)) (string, bool) {
+	if ctx.Value(deleteReceiptRead{}) != nil {
+		op, err := get(ctx)
+		if err != nil {
+			return errResult(err), true
+		}
+		return toJSON(op), false
+	}
 	var proof *networkDeletion
 	id := stringArg(args, "operation_id")
 	if ctx.Value(createReceiptRead{}) == nil {
-		for _, d := range r.deletionReceipts(ctx, create) {
-			created := d.made.OperationID == id
-			deleted := d.made.DeleteOperation == id && d.made.deleting(d.eng)
-			if !created && !deleted {
-				continue
-			}
-			if proof != nil || created && deleted {
-				proof = nil
-				break
-			}
-			proof = &d
-		}
+		proof = r.networkOperationProof(ctx, create, id)
 	}
 	answer, failed := r.operation(ctx, receiptOperation(create), args, get)
 	if proof == nil || failed {
@@ -421,7 +608,7 @@ func (r *Registry) networkOperation(ctx context.Context, create string, args map
 		var refusal any
 		_ = json.Unmarshal(op.Error, &refusal)
 		if _, _, denied := opFailure(refusal); denied && mc.DeleteOperation == id {
-			mc.DeleteOperation, mc.DeleteStartedAt, mc.DeleteMAC = "", 0, nil
+			mc = mc.withoutDelete()
 			proof.replace(ctx, &mc)
 		}
 		return answer, failed

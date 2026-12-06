@@ -227,7 +227,7 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 			var id string
 			if in.AcceptedID != "" || in.AcceptedOperation != "" {
 				mc := networkReceipt(in)
-				progress, row := r.acceptedNetworkStop(ctx, mc, g.engine, false)
+				progress, row := r.acceptedNetworkStop(ctx, mc, g.engine, false, nil)
 				if progress != "" {
 					return progress
 				}

@@ -697,6 +697,37 @@ func (r *Registry) dnsRecordZone(ctx context.Context, zoneID, visibility string)
 	})
 }
 
+// A live delete already resolved the record's visibility by ID. Once the
+// record disappears, require its absence by ID and positive evidence for the
+// receipt's zone in that same visibility. The other API may be forbidden.
+func (r *Registry) dnsRecordZoneForDeletion(ctx context.Context, args map[string]any, id, zone string, gone bool) (recordZone, bool) {
+	cli, err := r.dnsClient(ctx)
+	if err != nil {
+		return recordZone{}, false
+	}
+	visibility := stringArg(args, "type")
+	if !gone {
+		visibility, err = dnsRecordVisibility(ctx, cli, args, id)
+		if err != nil {
+			return recordZone{}, false
+		}
+	}
+	for _, vis := range []string{"public", "private"} {
+		if visibility != "" && visibility != vis {
+			continue
+		}
+		if gone {
+			if _, err := readDNSRecord(ctx, cli, vis, id); !dnsRecordGone(err) {
+				continue
+			}
+		}
+		if z, err := r.dnsRecordZone(ctx, zone, vis); err == nil {
+			return z, true
+		}
+	}
+	return recordZone{}, false
+}
+
 func asciiLower(s string) string {
 	return strings.Map(func(r rune) rune {
 		if r >= 'A' && r <= 'Z' {

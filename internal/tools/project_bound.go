@@ -290,6 +290,13 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 		text, isErr := next(ctx, args)
 		if t.Mutating && !isErr {
 			r.ops.remember(t.Group, answerOperationID(text))
+		} else if isErr && (t.Name == "dns_record_delete" || t.Name == "vpc_route_delete") {
+			// A cancelled wait can return the accepted operation even when
+			// the deleted resource was originally created outside evo.
+			own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
+			if own != nil && own.hasOpen && own.open.Tool == t.Name && own.open.KeyFingerprint != "" && own.open.ProjectID == c.primary && c.primary != "" {
+				r.ops.rememberOwner(t.Group, answerOperationID(text), operationOwner{project: c.primary, fingerprint: own.open.KeyFingerprint})
+			}
 		}
 		return text, isErr
 	}
@@ -614,7 +621,7 @@ var (
 			// Visibility and parent discovery can share their GET here.
 			// The admitted get or delete must then read the current record.
 			ctx = context.WithValue(ctx, callRecordsKey{}, &callRecords{})
-			zone, setup, err := dnsRecordZone(ctx, c, id)
+			zone, vis, setup, err := dnsRecordZone(ctx, c, id)
 			if err != nil {
 				if setup {
 					return err
@@ -624,7 +631,7 @@ var (
 			if zone == "" {
 				return c.admit(k, id, "")
 			}
-			zones, err := dnsZoneIDs(ctx, c)
+			zones, err := dnsZoneIDsFor(ctx, c, vis)
 			if err != nil {
 				return err
 			}
@@ -635,11 +642,11 @@ var (
 			return err
 		},
 		project: func(ctx context.Context, c *ownerCall, id string) (string, error) {
-			zone, _, err := dnsRecordZone(ctx, c, id)
+			zone, vis, _, err := dnsRecordZone(ctx, c, id)
 			if err != nil || zone == "" {
 				return "", err
 			}
-			zones, err := dnsZoneIDs(ctx, c)
+			zones, err := dnsZoneIDsFor(ctx, c, vis)
 			if err != nil || !slices.Contains(zones, zone) {
 				return "", err
 			}
@@ -808,27 +815,22 @@ func imageProject(ctx context.Context, c *ownerCall, ref string) (string, error)
 	return "", nil
 }
 
-// dnsRecordZone is the zone of DNS record id. setup marks an error of the
-// client's setup, not of the read of the record.
-func dnsRecordZone(ctx context.Context, c *ownerCall, id string) (zone string, setup bool, _ error) {
+// dnsRecordZone returns the zone and visibility of the record read by ID.
+// setup marks an error building the client.
+func dnsRecordZone(ctx context.Context, c *ownerCall, id string) (zone, visibility string, setup bool, _ error) {
 	cli, err := c.r.dnsClient(ctx)
 	if err != nil {
-		return "", true, err
+		return "", "", true, err
 	}
 	vis, err := dnsRecordVisibility(ctx, cli, c.args, id)
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
 	m, err := dnsGetRecord(ctx, cli, vis, id)
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
-	for _, f := range []string{"publicZoneId", "public_zone_id", "privateZoneId", "private_zone_id"} {
-		if v, _ := m[f].(string); v != "" {
-			return v, false, nil
-		}
-	}
-	return "", false, nil
+	return firstNonEmptyStr(stringArg(m, vis+"ZoneId"), stringArg(m, vis+"_zone_id")), vis, false, nil
 }
 
 // nodePoolProject is the project of a node pool: of its cluster (the pool
@@ -858,12 +860,16 @@ func nodePoolProject(ctx context.Context, c *ownerCall, id string) (string, erro
 // dnsZoneIDs are the project's public and private DNS zones, as
 // dnsZoneVisibility looks a zone up.
 func dnsZoneIDs(ctx context.Context, c *ownerCall) ([]string, error) {
+	return dnsZoneIDsFor(ctx, c, "public", "private")
+}
+
+func dnsZoneIDsFor(ctx context.Context, c *ownerCall, visibilities ...string) ([]string, error) {
 	cli, err := c.r.dnsClient(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var ids []string
-	for _, vis := range []string{"public", "private"} {
+	for _, vis := range visibilities {
 		zones, err := cli.ListZones(ctx, vis)
 		if err != nil {
 			return nil, err
