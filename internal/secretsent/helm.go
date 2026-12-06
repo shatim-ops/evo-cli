@@ -279,7 +279,7 @@ const kubectlValueShortFlags = "nlLcosvkf"
 // echo it back if executed.
 var knownKubectlVerbs = map[string]bool{
 	"get": true, "describe": true, "logs": true, "log": true, "top": true,
-	"version": true, "api-resources": true, "api-versions": true, "explain": true,
+	"version": true, "api-resources": true, "api-versions": true, "explain": true, "options": true,
 	"events": true, "cluster-info": true, "config": true, "auth": true,
 	"rollout": true, "diff": true, "wait": true,
 	"create": true, "expose": true, "run": true, "set": true, "delete": true,

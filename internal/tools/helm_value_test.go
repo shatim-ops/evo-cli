@@ -18,6 +18,7 @@ import (
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
 
 // k8s_helm refuses a repo_url or an action it cannot take without
@@ -739,5 +740,38 @@ func TestKubeDescriptions_MaskingBoundaryParity(t *testing.T) {
 	verProp, _ := props["version"].(map[string]any)
 	if verDesc, _ := verProp["description"].(string); !strings.Contains(verDesc, "a repeat may change it") {
 		t.Errorf("k8s_helm version description missing 'a repeat may change it': %q", verDesc)
+	}
+}
+
+func TestK8sKubectl_OptionsVerbAllowed(t *testing.T) {
+	r := budgetAPIRegistry(t, &faultAPI{})
+	origKubectl := runKubectl
+	t.Cleanup(func() { runKubectl = origKubectl })
+	runKubectl = func(_ context.Context, _, _ string, _ time.Duration, args ...string) (string, error) {
+		return "The following options can be passed to any command: " + strings.Join(args, " "), nil
+	}
+
+	if got := secretsent.KubectlValues([]string{"options"}); len(got) != 0 {
+		t.Errorf("secretsent.KubectlValues([options]) = %v, want empty", got)
+	}
+	for _, confirmed := range []bool{false, true} {
+		args := map[string]any{"cluster_id": faultCluster, "args": "options"}
+		if confirmed {
+			args["confirmed"] = true
+		}
+		text, isErr := r.handlers["k8s_kubectl"](context.Background(), args)
+		if isErr {
+			t.Fatalf("k8s_kubectl options (confirmed=%v) returned error: %s", confirmed, text)
+		}
+		var ans map[string]any
+		if err := json.Unmarshal([]byte(text), &ans); err != nil {
+			t.Fatalf("invalid JSON (confirmed=%v): %v: %s", confirmed, err, text)
+		}
+		if ans["status"] != "ok" {
+			t.Errorf("k8s_kubectl options (confirmed=%v) status = %v, want ok (%s)", confirmed, ans["status"], text)
+		}
+		if out, _ := ans["output"].(string); !strings.Contains(out, "options") {
+			t.Errorf("k8s_kubectl options (confirmed=%v) masked or lost 'options': %q", confirmed, out)
+		}
 	}
 }

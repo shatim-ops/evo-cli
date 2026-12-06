@@ -22,7 +22,7 @@ import (
 // TestMain runs the tests in English, as 'evo mcp' runs the server: tool
 // results, the engine's log in them and errors are English for agents.
 func TestMain(m *testing.M) {
-	if mode := os.Getenv("EVO_TEST_FAKE_KUBE"); mode != "" {
+	if mode := os.Getenv("EVO_TEST_FAKE_KUBE"); mode != "" && isFakeMCPKubeArg0(os.Args[0]) {
 		runFakeKubeHelper(mode)
 		return
 	}
@@ -113,4 +113,46 @@ func copyMCPExeFile(src, dst string) error {
 		err = cerr
 	}
 	return err
+}
+
+func isFakeMCPKubeArg0(arg0 string) bool {
+	name := strings.TrimSuffix(strings.ToLower(filepath.Base(arg0)), ".exe")
+	return name == "helm" || name == "kubectl"
+}
+
+func TestTestMain_IgnoresFakeKubeEnvWhenInvokedAsTestBinary(t *testing.T) {
+	if os.Getenv("EVO_TEST_D10_CHILD") == "1" {
+		fmt.Println("D10_MCP_CHILD_EXECUTED")
+		return
+	}
+	for _, tc := range []struct {
+		arg0 string
+		want bool
+	}{
+		{"helm", true},
+		{"kubectl", true},
+		{filepath.Join("bin", "HELM.EXE"), true},
+		{filepath.Join("bin", "kubectl.exe"), true},
+		{filepath.Join("bin", "mcp.test"), false},
+		{filepath.Join("bin", "mcp.test.exe"), false},
+		{"cli.test", false},
+		{"", false},
+	} {
+		if got := isFakeMCPKubeArg0(tc.arg0); got != tc.want {
+			t.Errorf("isFakeMCPKubeArg0(%q) = %v, want %v", tc.arg0, got, tc.want)
+		}
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTestMain_IgnoresFakeKubeEnvWhenInvokedAsTestBinary$", "-test.v", "-test.count=1")
+	cmd.Env = append(os.Environ(),
+		"EVO_TEST_D10_CHILD=1",
+		"EVO_TEST_FAKE_KUBE=1",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("child mcp test binary failed when fake kube env was set: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "D10_MCP_CHILD_EXECUTED") || !strings.Contains(string(out), "--- PASS: TestTestMain_IgnoresFakeKubeEnvWhenInvokedAsTestBinary") {
+		t.Fatalf("child mcp test binary did not execute requested -run test:\n%s", out)
+	}
 }

@@ -31,7 +31,7 @@ import (
 // kustomize (host directory), attach (needs a terminal), completion, plugin.
 var kubectlHTTPVerbs = map[string]bool{
 	"get": true, "describe": true, "logs": true, "log": true, "top": true,
-	"version": true, "api-resources": true, "api-versions": true, "explain": true,
+	"version": true, "api-resources": true, "api-versions": true, "explain": true, "options": true,
 	"events": true, "cluster-info": true, "config": true, "auth": true,
 	"rollout": true, "diff": true, "wait": true,
 	"create": true, "expose": true, "run": true, "set": true, "delete": true,

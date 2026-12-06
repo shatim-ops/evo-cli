@@ -398,27 +398,16 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 				journal.Begin(journal.SurfaceMCPHTTP, "test")
 			}
 
-			callWithProgress := func(args map[string]any) (string, map[string]any) {
-				dir := t.TempDir()
-				s := New(func(map[string]any) (*engine.Engine, error) {
-					return &engine.Engine{
-						Config:   config.Config{ProjectID: projectID, KeyID: "k", Secret: "s"},
-						Auth:     breakToken{},
-						StateDir: dir,
-						Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: httpretry.DefaultBase}, ""),
-					}, nil
-				}, "test")
-				s.SetStateDir(dir)
-				s.reg.SetCallBudget(1500 * time.Millisecond)
-
+			callWithProgress := func(s *Server, tool string, args map[string]any, token string) (string, []rpcMessage, map[string]any) {
+				t.Helper()
 				rawReq, err := json.Marshal(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      2,
 					"method":  "tools/call",
 					"params": map[string]any{
-						"name":      "k8s_helm",
+						"name":      tool,
 						"arguments": args,
-						"_meta":     map[string]any{"progressToken": "u1-tok"},
+						"_meta":     map[string]any{"progressToken": token},
 					},
 				})
 				if err != nil {
@@ -426,6 +415,13 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 				}
 				var wire string
 				var finalRPC map[string]any
+				var progressFrames []rpcMessage
+				collectFrame := func(raw string) {
+					var frame rpcMessage
+					if json.Unmarshal([]byte(raw), &frame) == nil && frame.Method == "notifications/progress" {
+						progressFrames = append(progressFrames, frame)
+					}
+				}
 				if transport == "stdio" {
 					var out bytes.Buffer
 					if err := s.Run(strings.NewReader(initLine+"\n"+string(rawReq)+"\n"), &out); err != nil {
@@ -433,6 +429,7 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 					}
 					wire = out.String()
 					for _, line := range strings.Split(strings.TrimSpace(wire), "\n") {
+						collectFrame(line)
 						var msg map[string]any
 						if json.Unmarshal([]byte(line), &msg) == nil && msg["id"] != "init" && msg["result"] != nil {
 							finalRPC = msg
@@ -453,6 +450,7 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 					if strings.Contains(w.Header().Get("Content-Type"), "text/event-stream") {
 						for _, line := range strings.Split(wire, "\n") {
 							if payload, ok := strings.CutPrefix(line, "data: "); ok {
+								collectFrame(payload)
 								var msg map[string]any
 								if json.Unmarshal([]byte(payload), &msg) == nil && msg["result"] != nil {
 									finalRPC = msg
@@ -473,14 +471,26 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 				if err := json.Unmarshal([]byte(text), &ans); err != nil {
 					t.Fatalf("%s U1 invalid JSON text: %s", transport, text)
 				}
-				if ans["status"] != "stopped_at_limit" || ans["stage"] != "repo add" {
-					t.Fatalf("%s U1 expected stopped_at_limit at repo add, got: %s", transport, text)
-				}
-				return wire, ans
+				return wire, progressFrames, ans
+			}
+
+			newHelmServer := func() *Server {
+				dir := t.TempDir()
+				s := New(func(map[string]any) (*engine.Engine, error) {
+					return &engine.Engine{
+						Config:   config.Config{ProjectID: projectID, KeyID: "k", Secret: "s"},
+						Auth:     breakToken{},
+						StateDir: dir,
+						Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: httpretry.DefaultBase}, ""),
+					}, nil
+				}, "test")
+				s.SetStateDir(dir)
+				s.reg.SetCallBudget(1500 * time.Millisecond)
+				return s
 			}
 
 			// Forward cross-source: values defines name: API_TOKEN + merge-inherited DB_PASSWORD, set supplies values.
-			u1Wire, u1Ans := callWithProgress(map[string]any{
+			u1Wire, u1Prog, u1Ans := callWithProgress(newHelmServer(), "k8s_helm", map[string]any{
 				"cluster_id": clusterID,
 				"action":     "install",
 				"release":    "web",
@@ -493,10 +503,18 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 					"service.type=ClusterIP",
 				},
 				"confirmed": true,
-			})
+			}, "u1-tok")
+			if u1Ans["status"] != "stopped_at_limit" || u1Ans["stage"] != "repo add" {
+				t.Fatalf("%s U1 forward expected stopped_at_limit at repo add, got: %v", transport, u1Ans)
+			}
 			for _, mk := range []string{crossSetSec, crossMergeSec} {
 				if strings.Contains(u1Wire, mk) {
 					t.Errorf("%s U1 forward leaked %q in frames:\n%s", transport, mk, u1Wire)
+				}
+				for _, pf := range u1Prog {
+					if strings.Contains(pf.Params.Message, mk) {
+						t.Errorf("%s U1 forward leaked %q in progress frame: %+v", transport, mk, pf)
+					}
 				}
 			}
 			u1Next, _ := u1Ans["next_args"].(map[string]any)
@@ -509,7 +527,7 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 			}
 
 			// Reverse cross-source: values holds secret value, set supplies name: GITHUB_TOKEN.
-			revWire, revAns := callWithProgress(map[string]any{
+			revWire, revProg, revAns := callWithProgress(newHelmServer(), "k8s_helm", map[string]any{
 				"cluster_id": clusterID,
 				"action":     "install",
 				"release":    "web",
@@ -518,9 +536,17 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 				"values":     "env:\n  - value: " + crossRevSec + "\n",
 				"set":        []any{"env[0].name=GITHUB_TOKEN", "service.type=ClusterIP"},
 				"confirmed":  true,
-			})
+			}, "u1-tok")
+			if revAns["status"] != "stopped_at_limit" || revAns["stage"] != "repo add" {
+				t.Fatalf("%s U1 reverse expected stopped_at_limit at repo add, got: %v", transport, revAns)
+			}
 			if strings.Contains(revWire, crossRevSec) {
 				t.Errorf("%s U1 reverse leaked %q in frames:\n%s", transport, crossRevSec, revWire)
+			}
+			for _, pf := range revProg {
+				if strings.Contains(pf.Params.Message, crossRevSec) {
+					t.Errorf("%s U1 reverse leaked %q in progress frame: %+v", transport, crossRevSec, pf)
+				}
 			}
 			revNext, _ := revAns["next_args"].(map[string]any)
 			if _, hasVals := revNext["values"]; hasVals {
@@ -530,13 +556,54 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 				t.Errorf("%s U1 reverse kept confirmed in next_args: %v", transport, revNext)
 			}
 
-			// Journal must contain 0 occurrences of any U1 marker.
-			if jb, err := os.ReadFile(journal.Path()); err == nil {
-				jText := string(jb)
-				for _, mk := range []string{crossSetSec, crossMergeSec, crossRevSec} {
-					if strings.Contains(jText, mk) {
-						t.Errorf("%s U1 leaked %q in session journal:\n%s", transport, mk, jText)
+			// k8s_helm stopped_at_limit on repo add emits 0 progress frames, so
+			// verify observable notifications/progress delivery on a real
+			// progress-emitting call over the same transport (stdio / HTTP SSE)
+			// and confirm zero secret leakage across every frame, output, and journal.
+			cloud := &provisionCloud{}
+			provWire, provFrames, provAns := callWithProgress(provisionServer(t, cloud), "provision", map[string]any{
+				"name":           "web",
+				"confirmed":      true,
+				"image_metadata": map[string]any{"public_key": provisionOwnerKey},
+			}, "u1-prog")
+			if len(provFrames) == 0 {
+				t.Fatalf("%s U1 expected observable notifications/progress frames, got 0:\n%s", transport, provWire)
+			}
+			pw := cloud.password()
+			if pw == "" {
+				t.Fatal("missing password in provision request")
+			}
+			var prevProg float64
+			for _, pf := range provFrames {
+				if string(pf.Params.ProgressToken) != `"u1-prog"` || pf.Params.Progress <= prevProg || pf.Params.Message == "" {
+					t.Errorf("%s U1 invalid progress frame: %+v", transport, pf)
+				}
+				prevProg = pf.Params.Progress
+				for _, sec := range []string{pw, crossSetSec, crossMergeSec, crossRevSec} {
+					if strings.Contains(pf.Params.Message, sec) {
+						t.Errorf("%s U1 leaked %q in progress frame: %+v", transport, sec, pf)
 					}
+				}
+			}
+			if strings.Contains(provWire, pw) {
+				t.Errorf("%s U1 leaked generated password in wire output:\n%s", transport, provWire)
+			}
+			if _, hasPW := provAns["password"]; hasPW {
+				t.Errorf("%s U1 exposed password in tool output: %v", transport, provAns)
+			}
+
+			// Journal must be readable, non-empty, and contain 0 occurrences of any marker.
+			jb, err := os.ReadFile(journal.Path())
+			if err != nil {
+				t.Fatalf("%s U1 read session journal: %v", transport, err)
+			}
+			if len(bytes.TrimSpace(jb)) == 0 {
+				t.Fatalf("%s U1 session journal is empty", transport)
+			}
+			jText := string(jb)
+			for _, mk := range []string{crossSetSec, crossMergeSec, crossRevSec, pw} {
+				if strings.Contains(jText, mk) {
+					t.Errorf("%s U1 leaked %q in session journal:\n%s", transport, mk, jText)
 				}
 			}
 		})
@@ -757,5 +824,32 @@ func TestPublicURL_PortWithAtInPathOrQuery_AndCredentialedURLs(t *testing.T) {
 		if strings.Contains(err.Error(), cred.pass) || strings.Contains(err.Error(), "Ab/Cd") || strings.Contains(err.Error(), "q#r") {
 			t.Errorf("publicURL leaked credential in error: %v", err)
 		}
+	}
+}
+
+func TestK8sKubectl_OptionsAllowed(t *testing.T) {
+	origBin := binaryAvailable
+	binaryAvailable = func(string) bool { return true }
+	t.Cleanup(func() { binaryAvailable = origBin })
+
+	for _, w := range []wording{httpWording, readOnlyWording} {
+		if err := kubectlCheck([]string{"options"}, false, w); err != nil {
+			t.Errorf("kubectlCheck([options]) refused: %v", err)
+		}
+	}
+
+	s := newTestServer(t)
+	s.restrictForHTTP(false)
+	text, _ := call(s, "k8s_kubectl", map[string]any{
+		"cluster_id": "00000000-0000-4000-8000-0000000000c1",
+		"args":       "options",
+	})
+	if strings.Contains(text, "not a known kubectl command") ||
+		strings.Contains(text, "not a built-in kubectl command") ||
+		strings.Contains(text, "confirmation_required") {
+		t.Fatalf("k8s_kubectl options was unexpectedly blocked: %s", text)
+	}
+	if !strings.Contains(text, "no engine in tests") {
+		t.Fatalf("expected execution to reach engine lookup, got: %s", text)
 	}
 }
