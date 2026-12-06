@@ -1,0 +1,583 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package tools
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+)
+
+const receiptZone = "00000000-0000-4000-8000-0000000000a1"
+const receiptOperationID = "00000000-0000-4000-8000-0000000000c1"
+
+type networkOperationAPI struct {
+	posts, polls   int
+	onPost         func()
+	operation      map[string]any
+	opStatus       int
+	incompleteList bool
+}
+
+func (a *networkOperationAPI) RoundTrip(req *http.Request) (*http.Response, error) {
+	out := httptest.NewRecorder()
+	switch path := req.URL.Path; {
+	case req.Method == http.MethodPost:
+		a.posts++
+		if a.onPost != nil {
+			a.onPost()
+		}
+		_ = json.NewEncoder(out).Encode(map[string]any{"id": receiptOperationID, "done": false})
+	case strings.HasPrefix(path, "/v1/operations/") || strings.HasPrefix(path, "/v1/vpcs/operations/"):
+		a.polls++
+		if a.opStatus != 0 {
+			out.Header().Set("Content-Type", "application/json")
+			out.WriteHeader(a.opStatus)
+			_, _ = io.WriteString(out, `{"message":"operation not found"}`)
+			break
+		}
+		if !strings.HasSuffix(path, "/"+receiptOperationID) {
+			http.NotFound(out, req)
+			break
+		}
+		op := a.operation
+		if op == nil {
+			op = map[string]any{"id": receiptOperationID, "done": true}
+		}
+		_ = json.NewEncoder(out).Encode(op)
+	case path == "/v1/publicZones":
+		_ = json.NewEncoder(out).Encode(map[string]any{"zones": []map[string]any{{"id": receiptZone, "domain": "east.example.", "projectId": raProject}}})
+	case path == "/v1/privateZones":
+		_, _ = io.WriteString(out, `{"zones":[]}`)
+	case path == "/v1/vpcs/"+faultVPC:
+		_ = json.NewEncoder(out).Encode(map[string]any{"id": faultVPC, "projectId": raProject})
+	case path == "/v1/publicRecordsSole":
+		_, _ = io.WriteString(out, `{"records":[]}`)
+	case strings.HasSuffix(path, "/routes/static"):
+		if a.incompleteList {
+			_, _ = io.WriteString(out, `{"routes":[{"subnet":"broken"}]}`)
+		} else {
+			_, _ = io.WriteString(out, `{"routes":[]}`)
+		}
+	default:
+		http.NotFound(out, req)
+	}
+	return out.Result(), nil
+}
+
+func TestNetworkCreateOperationReceiptSurvivesRestart(t *testing.T) {
+	for _, tc := range []struct {
+		tool, op, idField, change string
+		value                     any
+		args                      map[string]any
+	}{
+		{"dns_record_create", "dns_operation", "record_id", "ttl", 600,
+			map[string]any{"zone_id": receiptZone, "type": "public", "name": "www", "record_type": "A", "value": "192.0.2.1"}},
+		{"vpc_route_create", "vpc_operation", "route_id", "next_hop_vip_id", "00000000-0000-4000-8000-000000000002",
+			map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.3/24", "next_hop_vip_id": "00000000-0000-4000-8000-000000000001"}},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			api := new(networkOperationAPI)
+			reg := waitingRegistry(t, api)
+			first := maps.Clone(tc.args)
+			first["confirmed"] = true
+			m, answer, failed := callNamed(t, reg, tc.tool, first)
+			if failed || api.posts != 1 || m[tc.idField] != nil || m["operation_id"] != receiptOperationID || m["next_tool"] != tc.op {
+				t.Fatalf("first create: %d posts, %s", api.posts, answer)
+			}
+			root, _ := reg.stateDir()
+			fresh := waitingRegistry(t, api)
+			fresh.SetStateDir(root)
+			later := clock.Now().Add(madeListGrace / 2)
+			originalNow := clock.Now
+			clock.Now = func() time.Time { return later }
+			t.Cleanup(func() { clock.Now = originalNow })
+			again := maps.Clone(first)
+			again[tc.change] = tc.value
+			for _, confirmed := range []bool{false, true} {
+				again["confirmed"] = confirmed
+				m, answer, failed = callNamed(t, fresh, tc.tool, again)
+				ref, _ := m["repeat_of"].(map[string]any)
+				next, _ := m["next_args"].(map[string]any)
+				if failed || ref["operation_id"] != receiptOperationID || ref["id"] != nil || m["next_tool"] != tc.op ||
+					next["operation_id"] != receiptOperationID || api.posts != 1 || madeFiles(t, fresh) != 1 || api.polls == 0 {
+					t.Fatalf("confirmed=%v: %d posts, %d polls: %s", confirmed, api.posts, api.polls, answer)
+				}
+			}
+			later = later.Add(madeMaxAge + time.Hour)
+			for _, confirmed := range []bool{false, true} {
+				again["confirmed"] = confirmed
+				m, answer, _ = callNamed(t, fresh, tc.tool, again)
+				if m["status"] != "confirmation_required" || retryTokenOf(m) == "" || api.posts != 1 || madeFiles(t, fresh) != 1 {
+					t.Fatalf("expired receipt, confirmed=%v: %d posts: %s", confirmed, api.posts, answer)
+				}
+			}
+		})
+	}
+}
+
+func TestNetworkCreateUnwritableReceiptKeepsSentIntent(t *testing.T) {
+	api := new(networkOperationAPI)
+	reg := waitingRegistry(t, api)
+	policy := projectscope.New([]string{raProject})
+	reg.SetProjectPolicy(policy)
+	root, _ := reg.stateDir()
+	api.onPost = func() {
+		if err := os.WriteFile(MadeDir(root), []byte("blocked"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": "00000000-0000-4000-8000-000000000001", "confirmed": true}
+	_, answer, failed := callNamed(t, reg, "vpc_route_create", args)
+	if failed || api.posts != 1 {
+		t.Fatalf("first create: %d posts, %s", api.posts, answer)
+	}
+	open := intent.Pending(intent.Dir(root))
+	if len(open) != 1 || !open[0].Sent || !open[0].Ended || open[0].AcceptedOperation != receiptOperationID {
+		t.Fatalf("accepted operation without a receipt lost its sent intent: %+v", open)
+	}
+	restarted := waitingRegistry(t, api)
+	restarted.SetStateDir(root)
+	restarted.SetProjectPolicy(policy)
+	for _, repaired := range []bool{false, true} {
+		if repaired {
+			if err := os.Remove(MadeDir(root)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m, answer, failed := callNamed(t, restarted, "vpc_route_create", args)
+		step, _ := m["next_args"].(map[string]any)
+		if failed || api.posts != 1 || m["status"] != "waiting" || m["next_tool"] != "vpc_operation" || step["operation_id"] != receiptOperationID {
+			t.Fatalf("replayed create after receipt failure: %d posts, %s", api.posts, answer)
+		}
+		if _, text, bad := callNamed(t, restarted, "vpc_operation", step); bad || api.polls == 0 {
+			t.Fatalf("bound read of saved operation: %s", text)
+		}
+	}
+}
+
+func TestNetworkReceiptCleanupRequiresMatchingProjectAndParent(t *testing.T) {
+	const id = "shared-route"
+	reg := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+		switch req.URL.Path {
+		case "/v1/vpcs/" + faultVPC:
+			fmt.Fprintf(w, `{"id":%q,"projectId":"a1"}`, faultVPC)
+		case "/v1/vpcs/" + faultVPC + "/routes/static":
+			fmt.Fprintf(w, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24"}]}`, id)
+		default:
+			t.Fatalf("unexpected route lookup: %s", req.URL)
+		}
+		return true
+	}})
+	base := reg.newEngine
+	reg.newEngine = func(args map[string]any) (*engine.Engine, error) {
+		eng, err := base(args)
+		eng.Config.ProjectID = stringArg(args, "ProjectID")
+		return eng, err
+	}
+	reg.SetProjectPolicy(projectscope.New([]string{"a1", "a2"}))
+	root, _ := reg.stateDir()
+	dir := MadeDir(root)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	eng, err := reg.newEngine(map[string]any{"ProjectID": "a1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := "vpc_id=" + faultVPC
+	record := madeCall{Tool: "vpc_route_create", Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng), ProjectID: "a1",
+		Target: target, Name: "192.0.2.0/24", ID: id, StartedAt: time.Unix(1, 0)}
+	write := func(m madeCall) (string, []byte) {
+		t.Helper()
+		path := filepath.Join(dir, networkMadeKey(m))
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path, b
+	}
+	ours, _ := write(record)
+	kept := map[string][]byte{}
+	for _, change := range []func(*madeCall){
+		func(m *madeCall) { m.ProjectID = "foreign" },
+		func(m *madeCall) { m.ProjectID = "" },
+		func(m *madeCall) { m.ProjectID = "a2" },
+		func(m *madeCall) { m.Target = "vpc_id=another" },
+		func(m *madeCall) { m.Tool = "pg_create" },
+		func(m *madeCall) { m.Name = "10.0.0.0/8"; m.KeyFingerprint = "different-access-key" },
+		func(m *madeCall) { m.Key = nil; m.Name = "198.51.100.0/24" },
+	} {
+		m := record
+		change(&m)
+		path, b := write(m)
+		kept[path] = b
+	}
+	ctx := withCallProject(context.Background(), "a1")
+	args := map[string]any{"vpc_id": faultVPC, "route_id": id}
+	p, err := reg.networkDeletePlan("vpc_route_create", func(context.Context, map[string]any) (*Plan, error) {
+		return &Plan{Execute: func(context.Context) (string, bool) { return `{"status":"deleted"}`, false }}, nil
+	})(ctx, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, failed := p.Execute(ctx); failed {
+		t.Fatal("route delete failed")
+	}
+	if _, err := os.Stat(ours); !os.IsNotExist(err) {
+		t.Fatalf("own receipt after successful delete: %v", err)
+	}
+	for p, b := range kept {
+		after, err := os.ReadFile(p)
+		if err != nil || !bytes.Equal(b, after) {
+			t.Fatalf("unrelated receipt changed: %s %v", p, err)
+		}
+	}
+}
+
+func TestAcceptedSNATReceiptGuardsItsNameAndZone(t *testing.T) {
+	const id = "00000000-0000-4000-8000-0000000000e2"
+	const other = "00000000-0000-4000-8000-0000000000a2"
+	api := &natWaitAPI{readyOnPost: true}
+	reg := waitingRegistry(t, api)
+	first := map[string]any{"name": "evo-n", "availability_zone_id": receiptZone, "confirmed": true}
+	m, answer, failed := callNamed(t, reg, "snat_create", first)
+	if failed || api.posts != 1 || m["status"] != "created" {
+		t.Fatalf("first create: %d posts, %s", api.posts, answer)
+	}
+	for _, tc := range []struct{ name, zone, listedID, listedZone string }{
+		{"egress-two", receiptZone, "", ""},
+		{"evo-n", other, "", ""},
+		{"evo-n", receiptZone, other, receiptZone},
+		{"evo-n", receiptZone, id, other},
+	} {
+		api.listed = tc.listedID != ""
+		api.listedID, api.listedZone = tc.listedID, tc.listedZone
+		args := map[string]any{"name": tc.name, "availability_zone_id": tc.zone, "confirmed": true}
+		m, answer, failed = callNamed(t, reg, "snat_create", args)
+		rep, _ := m["repeat_of"].(map[string]any)
+		if failed || rep["id"] != id || m["existing_id"] != nil || madeFiles(t, reg) != 1 || api.posts != 1 {
+			t.Fatalf("overlapping or unproved gateway %+v: %d posts, %s", tc, api.posts, answer)
+		}
+	}
+	api.listedID, api.listedZone = id, receiptZone
+	m, answer, failed = callNamed(t, reg, "snat_create", first)
+	if !failed || m["existing_id"] != id || madeFiles(t, reg) != 0 || api.posts != 1 {
+		t.Fatalf("listed: %d posts, %s", api.posts, answer)
+	}
+}
+
+func TestBoundNetworkOperationReceiptAfterRestart(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "saved operation", true: "modified operation"}[changed], func(t *testing.T) {
+			api := new(networkOperationAPI)
+			reg := waitingRegistry(t, api)
+			policy := projectscope.New([]string{raProject})
+			reg.SetProjectPolicy(policy)
+			args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": "00000000-0000-4000-8000-000000000001", "confirmed": true}
+			m, answer, failed := callNamed(t, reg, "vpc_route_create", args)
+			if failed || m["operation_id"] != receiptOperationID || api.posts != 1 {
+				t.Fatalf("first create: %d posts, %s", api.posts, answer)
+			}
+			root, _ := reg.stateDir()
+			fresh := waitingRegistry(t, api)
+			fresh.SetStateDir(root)
+			fresh.SetProjectPolicy(policy)
+			const other = "another-operation"
+			if changed {
+				files, err := filepath.Glob(filepath.Join(MadeDir(root), "*.json"))
+				if err != nil || len(files) != 1 {
+					t.Fatal(files, err)
+				}
+				data, err := os.ReadFile(files[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(files[0], bytes.ReplaceAll(data, []byte(receiptOperationID), []byte(other)), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m, answer, failed = callNamed(t, fresh, "vpc_route_create", args)
+			if api.posts != 1 {
+				t.Fatalf("duplicate create: %s", answer)
+			}
+			if changed {
+				if !failed || api.polls != 0 || strings.Contains(answer, other) || m["interrupted"] == nil {
+					t.Fatalf("modified receipt used: %s", answer)
+				}
+			} else if failed || api.polls != 1 || m["next_tool"] != "vpc_operation" {
+				t.Fatalf("accepted operation lost after restart: %d polls, %s", api.polls, answer)
+			}
+		})
+	}
+}
+
+func TestNetworkReceiptsRequireTheOriginalAccessKey(t *testing.T) {
+	api := &natWaitAPI{readyOnPost: true}
+	root := t.TempDir()
+	registry := func(key string) *Registry {
+		r := waitingRegistry(t, api)
+		r.SetStateDir(root)
+		build := r.newEngine
+		r.newEngine = func(over map[string]any) (*engine.Engine, error) {
+			eng, err := build(over)
+			if eng != nil {
+				eng.Config.ServiceAccountID = "same-account"
+				eng.Config.KeyID = key
+			}
+			return eng, err
+		}
+		return r
+	}
+	args := map[string]any{"name": "evo-n", "availability_zone_id": receiptZone, "confirmed": true}
+	first := registry("first-key")
+	if _, text, bad := callNamed(t, first, "snat_create", args); bad || api.posts != 1 {
+		t.Fatalf("first create: %s", text)
+	}
+	files, err := filepath.Glob(filepath.Join(MadeDir(root), "*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatal(files, err)
+	}
+	before, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := registry("second-key")
+	m, text, bad := callNamed(t, other, "snat_create", args)
+	if !bad || m["interrupted"] == nil || m["repeat_of"] != nil || api.posts != 1 {
+		t.Fatalf("another key read or repeated the create: %s", text)
+	}
+	eng, err := other.engineOfCall(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := intent.Intent{Tool: "snat_create", Name: "evo-n", Target: "availability_zone_id=" + receiptZone, ProjectID: eng.Config.ProjectID, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng)}
+	if other.rememberMade(rec, `{"status":"created","nat_gateway":{"id":"other"}}`, eng) {
+		t.Fatal("another key replaced the receipt")
+	}
+	after, err := os.ReadFile(files[0])
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("original receipt changed: %v", err)
+	}
+}
+
+func TestDamagedGatewayReceiptStillGuardsBothSlots(t *testing.T) {
+	api := &natWaitAPI{readyOnPost: true}
+	reg := waitingRegistry(t, api)
+	root, _ := reg.stateDir()
+	create := func(name, zone string) (map[string]any, string, bool) {
+		return callNamed(t, reg, "snat_create", map[string]any{"name": name, "availability_zone_id": zone, "confirmed": true})
+	}
+	if _, text, bad := create("evo-n", receiptZone); bad || api.posts != 1 {
+		t.Fatalf("first create: %s", text)
+	}
+	files, err := filepath.Glob(filepath.Join(MadeDir(root), "*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatal(files, err)
+	}
+	const otherZone = "00000000-0000-4000-8000-0000000000a2"
+	for _, data := range []string{"{", "{}"} {
+		if err := os.WriteFile(files[0], []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []struct{ name, zone string }{{"valid-other-name", receiptZone}, {"evo-n", otherZone}} {
+			m, text, bad := create(c.name, c.zone)
+			if !bad || m["interrupted"] == nil || api.posts != 1 {
+				t.Fatalf("damaged receipt, overlapping gateway: %d posts, %s", api.posts, text)
+			}
+		}
+	}
+	if _, text, bad := create("independent", otherZone); bad || api.posts != 2 {
+		t.Fatalf("independent create: %d posts, %s", api.posts, text)
+	}
+}
+
+func retryTokenOf(m map[string]any) string {
+	cut, _ := m["interrupted"].(map[string]any)
+	return stringArg(cut, "retry_confirmation")
+}
+
+func TestNetworkReceiptDirectoryMustBeADirectory(t *testing.T) {
+	for _, directory := range []struct {
+		name string
+		path func(string) string
+	}{{"pending", MadeDir}, {"observed", readyGatewayDir}} {
+		t.Run(directory.name, func(t *testing.T) {
+			api := &natWaitAPI{readyOnPost: true}
+			r := waitingRegistry(t, api)
+			root, _ := r.stateDir()
+			if err := os.MkdirAll(intent.Dir(root), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(directory.path(root), []byte("blocked"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			m, answer, bad := callNamed(t, r, "snat_create", map[string]any{"name": "evo-n", "availability_zone_id": receiptZone, "confirmed": true})
+			if !bad || m["interrupted"] == nil || api.posts != 0 {
+				t.Fatalf("invalid receipt directory: %d sends: %s", api.posts, answer)
+			}
+		})
+	}
+}
+
+func TestAcceptedNetworkOperationNeedsFreshConsentToRecreate(t *testing.T) {
+	for _, evidence := range []string{"operation receipt", "sent intent"} {
+		t.Run(evidence, func(t *testing.T) {
+			for _, tc := range []struct {
+				name       string
+				age        time.Duration
+				op         map[string]any
+				opStatus   int
+				incomplete bool
+				ask        bool
+			}{
+				{"operation failed", 0, map[string]any{"done": false, "error": map[string]any{"code": 7, "message": "refused"}}, 0, false, true},
+				{"done and absent after grace", madeListGrace + time.Second, map[string]any{"done": true}, 0, false, true},
+				{"operation missing after grace", madeListGrace + time.Second, nil, http.StatusNotFound, false, true},
+				{"running past lifetime", madeMaxAge + time.Hour, map[string]any{"done": false}, 0, false, true},
+				{"operation missing within grace", time.Minute, nil, http.StatusNotFound, false, false},
+				{"done with incomplete resource list", madeListGrace + time.Second, map[string]any{"done": true}, 0, true, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					api := new(networkOperationAPI)
+					r := waitingRegistry(t, api)
+					root, _ := r.stateDir()
+					policy := projectscope.New([]string{raProject})
+					r.SetProjectPolicy(policy)
+					if evidence == "sent intent" {
+						api.onPost = func() {
+							if err := os.WriteFile(MadeDir(root), []byte("blocked"), 0600); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+					args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": "00000000-0000-4000-8000-000000000001", "confirmed": true}
+					if _, text, bad := callNamed(t, r, "vpc_route_create", args); bad || api.posts != 1 {
+						t.Fatalf("first create: %s", text)
+					}
+					if evidence == "sent intent" && tc.name != "operation failed" {
+						if err := os.Remove(MadeDir(root)); err != nil {
+							t.Fatal(err)
+						}
+						api.onPost = nil
+					}
+					api.opStatus, api.operation, api.incompleteList = tc.opStatus, tc.op, tc.incomplete
+					if api.operation != nil {
+						api.operation["id"] = receiptOperationID
+					}
+					now := clock.Now().Add(tc.age)
+					restore := clock.Now
+					clock.Now = func() time.Time { return now }
+					t.Cleanup(func() { clock.Now = restore })
+					fresh := waitingRegistry(t, api)
+					fresh.SetStateDir(root)
+					fresh.SetProjectPolicy(policy)
+					first, text, _ := callNamed(t, fresh, "vpc_route_create", args)
+					token := retryTokenOf(first)
+					if api.posts != 1 || api.polls == 0 || (token != "") != tc.ask {
+						t.Fatalf("%d sends, %d polls: %s", api.posts, api.polls, text)
+					}
+					if !tc.ask {
+						if first["status"] != "waiting" {
+							t.Fatalf("unproven: %s", text)
+						}
+						return
+					}
+					if first["status"] != "confirmation_required" {
+						t.Fatal(text)
+					}
+					if m, text, _ := callNamed(t, fresh, "vpc_route_create", args); retryTokenOf(m) == "" || api.posts != 1 {
+						t.Fatalf("bare confirmation: %s", text)
+					}
+					args["retry_confirmation"] = token
+					if _, text, bad := callNamed(t, fresh, "vpc_route_create", args); bad || api.posts != 2 {
+						t.Fatalf("approved: %d sends: %s", api.posts, text)
+					}
+					if _, text, _ := callNamed(t, fresh, "vpc_route_create", args); api.posts != 2 {
+						t.Fatalf("replayed: %d sends: %s", api.posts, text)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestReadyGatewayRemovedOutsideTheStateDirectory(t *testing.T) {
+	for _, evidence := range []string{"ready on a later repeat", "ready in the create wait", "accepted ID without receipt"} {
+		t.Run(evidence, func(t *testing.T) {
+			api := &natWaitAPI{readyOnPost: evidence != "ready in the create wait", listAfterPost: evidence == "ready in the create wait"}
+			r := waitingRegistry(t, api)
+			root, _ := r.stateDir()
+			if evidence == "accepted ID without receipt" {
+				api.onPost = func() {
+					if err := os.WriteFile(MadeDir(root), []byte("blocked"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			args := map[string]any{"name": "evo-n", "availability_zone_id": receiptZone, "confirmed": true}
+			if m, text, bad := callNamed(t, r, "snat_create", args); bad || m["status"] != "created" || api.posts != 1 {
+				t.Fatalf("first: %d posts: %s", api.posts, text)
+			}
+			api.listed = true
+			if evidence == "ready on a later repeat" {
+				if m, text, _ := callNamed(t, r, "snat_create", args); m["existing_id"] == nil {
+					t.Fatal(text)
+				}
+			}
+			if evidence == "accepted ID without receipt" {
+				open := intent.Pending(intent.Dir(root))
+				if len(open) != 1 || open[0].AcceptedID == "" || open[0].AcceptedOperation != "" {
+					t.Fatalf("missing accepted ID: %+v", open)
+				}
+			} else {
+				ready, err := os.ReadDir(readyGatewayDir(root))
+				if err != nil || len(ready) != 1 || madeFiles(t, r) != 0 {
+					t.Fatalf("completed gateway still pending or missing its observation: %v, %v", ready, err)
+				}
+			}
+			other := waitingRegistry(t, api)
+			if m, text, bad := callNamed(t, other, "snat_delete", map[string]any{"id": "00000000-0000-4000-8000-0000000000e2", "confirmed": true}); bad || m["status"] != "deleted" {
+				t.Fatalf("delete in a different state directory: %s", text)
+			}
+			now := clock.Now().Add(48 * time.Hour)
+			restore := clock.Now
+			clock.Now = func() time.Time { return now }
+			t.Cleanup(func() { clock.Now = restore })
+			fresh := waitingRegistry(t, api)
+			fresh.SetStateDir(root)
+			m, text, _ := callNamed(t, fresh, "snat_create", args)
+			token := retryTokenOf(m)
+			if token == "" || m["status"] != "confirmation_required" || api.posts != 1 {
+				t.Fatalf("out-of-band deletion: %d posts: %s", api.posts, text)
+			}
+			args["retry_confirmation"] = token
+			if _, text, bad := callNamed(t, fresh, "snat_create", args); bad || api.posts != 2 {
+				t.Fatalf("approved: %d posts: %s", api.posts, text)
+			}
+			if _, text, _ := callNamed(t, fresh, "snat_create", args); api.posts != 2 {
+				t.Fatalf("duplicate: %s", text)
+			}
+		})
+	}
+}

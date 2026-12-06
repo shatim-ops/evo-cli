@@ -309,7 +309,7 @@ func (s *Registry) historyCheck(l history.Line) bool {
 // historyLineOf is l as history answers it, with the read that tells an
 // outcome not known.
 func (s *Registry) historyLineOf(l history.Line) historyLine {
-	out := historyLine{Time: l.Time, Tool: l.Tool, Surface: l.Surface, ProjectID: l.ProjectID, Zone: l.Zone, Name: l.Name,
+	out := historyLine{Time: l.Time, Tool: l.Tool, Surface: l.Surface, ProjectID: l.ProjectID, Zone: l.Zone, Name: displayIntentName(l.Tool, l.Name),
 		Target: l.Target, Kind: l.Kind, Parent: l.Parent, ResourceID: l.ResourceID, Outcome: l.Outcome, Reason: l.Reason, OperationID: l.OperationID,
 		IntentID: l.IntentID, JobID: l.JobID}
 	if l.Outcome == history.Unknown && l.Tool != "login" {

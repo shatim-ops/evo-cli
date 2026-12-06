@@ -12,6 +12,7 @@ import (
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/receipt"
@@ -53,6 +54,22 @@ func takenName(items []map[string]any, name string) (id, status string, ok bool)
 		return id, st, true
 	}
 	return "", "", false
+}
+
+// uniqueLiveName checks a collection already scoped to the parent and kind.
+// A row without an ID or a second live match cannot identify a resource.
+func uniqueLiveName(items []map[string]any, name string) (map[string]any, error) {
+	var match map[string]any
+	for _, row := range items {
+		if stringArg(row, "name") != name || statusGone(madeState(row)) {
+			continue
+		}
+		if strings.TrimSpace(stringArg(row, "id")) == "" || match != nil {
+			return nil, pager.Incomplete(i18n.T("the list does not identify a unique live resource for this target", "список не позволяет однозначно определить действующий ресурс для этой цели"))
+		}
+		match = row
+	}
+	return match, nil
 }
 
 // statusGone reports a status that means the resource is gone though the
@@ -147,14 +164,33 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 	if idField == "" || listTool == "" {
 		panic("tools: lostCreate for " + tool + ", whose Decl.Created declare no id field or list")
 	}
-	if st := apiStatus(createErr); st >= 400 && st < 500 {
+	statusCode := apiStatus(createErr)
+	network := networkCreate(tool)
+	declined := statusCode >= 400 && statusCode < 500
+	if network {
+		declined = intent.DefiniteRefusal(statusCode) || clierrors.Reason(createErr) == clierrors.CodeNotFound
+	}
+	if declined {
 		return errResult(createErr), true
 	}
 	items, err := list(ctx)
 	var id, status string
 	var ok bool
 	if err == nil {
-		id, status, ok = takenName(items, name)
+		if network {
+			var match map[string]any
+			match, err = uniqueLiveName(items, name)
+			id, status, ok = stringArg(match, "id"), madeState(match), match != nil
+		} else {
+			id, status, ok = takenName(items, name)
+		}
+	}
+	if tool == "dns_record_create" && (err != nil || !ok) {
+		owner, typ, _ := strings.Cut(name, "\x00")
+		return errAnswer(createErr, map[string]any{"warning": i18n.Tf(
+			"The DNS record %s (%s) may already exist. Check dns_records in its zone before another create.",
+			"DNS-запись %s (%s) могла уже появиться. Перед повторным созданием проверьте dns_records в её зоне.",
+			quoteCloud(owner), quoteCloud(strings.ToUpper(typ)))}), true
 	}
 	// A server-assigned identity must actually be in the recovered row.
 	// A resource keyed by its input (such as a secret path) is identified by that match.
@@ -180,6 +216,11 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 	out := map[string]any{"status": answer, idField: id, "resource_status": status, "created": created,
 		"warning": i18n.Tf("the create answer did not come back, but the %s %q exists (id %s, status %s) and is billed", "ответ на создание не пришёл, но %s %q есть (id %s, статус %s) и оплачивается", kind, name, quoteCloud(id), quoteCloud(status)),
 		"note":    i18n.Tf("Poll %s for its status.", "Статус — %s.", getHint)}
+	if network {
+		delete(out, "created")
+		out["existing_id"] = id
+		out["warning"] = i18n.Tf("The create response was lost. %s now lists the requested %s (id %s). Its creator is unknown.", "Ответ на создание потерян. Теперь %s показывает запрошенный ресурс (%s, id %s). Кто его создал, неизвестно.", listTool, kind, quoteCloud(id))
+	}
 	// The state is the list's word, the service's: marked as goingOn marks
 	// it (Астра, #1952).
 	cloudText(out, "resource_status")

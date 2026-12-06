@@ -7,7 +7,9 @@
 package projectscope
 
 import (
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -54,6 +56,10 @@ func (p Policy) Bound() bool { return p.members != nil }
 // First returns a permitted project for account diagnostics when the server
 // has no permitted active project.
 func (p Policy) First() string { return p.first }
+
+// IDs lists permitted projects for a resource whose owner can only be
+// established from project-scoped collections.
+func (p Policy) IDs() []string { return slices.Sorted(maps.Keys(p.members)) }
 
 func (p Policy) Allows(id string) bool {
 	if !p.Bound() {

@@ -48,8 +48,14 @@ func argDescriptionsRU(t Tool, ru map[string]string) map[string]string {
 	if p, ok := props["confirmed"].(map[string]any); ok && out["confirmed"] == "" && p["description"] == confirmedDesc {
 		out["confirmed"] = confirmedDescRU
 	}
+	if props["retry_confirmation"] != nil {
+		out["retry_confirmation"] = "Одноразовое подтверждение ещё одной отправки после обрыва. Требует отдельного явного согласия человека."
+	}
 	return out
 }
+
+const networkRetryHelpRU = "\n\nЕсли ответ на создание потерялся, пустой список сразу после обрыва ещё не доказывает отсутствие ресурса. " +
+	"Для повторной отправки ответьте на отдельный вопрос в терминале. Скрипт с --yes останавливается с кодом 3."
 
 // toolsRU are the Russian descriptions of the tools, by tool name, grouped
 // as the commands are (cliSpecs). New sets Tool.ShortRU,
@@ -436,7 +442,8 @@ var toolsRU = map[string]toolRU{
 		Short: "Добавить статический маршрут в VPC (асинхронно)",
 		Long: "Добавить статический маршрут в VPC. Назначение — CIDR (--subnet); следующий узел — интерфейс ВМ " +
 			"(--next-hop-vm-id и --next-hop-interface-id), виртуальный IP (--next-hop-vip-id) или Magic Router " +
-			"(--next-hop-magic-router-id и --next-hop-az). Операция асинхронная: ход — 'evo vpc operation <operation-id>'.",
+			"(--next-hop-magic-router-id и --next-hop-az). Ход создания показывает 'evo vpc operation <operation-id>'. " +
+			"Проверьте сеть назначения в 'evo vpc routes <vpc-id>'." + networkRetryHelpRU,
 		Args: map[string]string{
 			"description":              "Описание маршрута (необязательно)",
 			"next_hop_az":              "Зона доступности (например, ru.AZ-1) для следующего узла Magic Router",
@@ -1066,9 +1073,10 @@ var toolsRU = map[string]toolRU{
 	},
 	"dns_record_create": {
 		Short: "Добавить запись DNS в зону (асинхронно)",
-		Long:  "Добавить запись DNS в зону. Операция асинхронная: ход — 'evo dns operation <operation-id>'.",
+		Long: "Ход создания показывает 'evo dns operation <operation-id>'. " +
+			"Проверьте имя и тип записи в 'evo dns records <zone-id>'." + networkRetryHelpRU,
 		Args: map[string]string{
-			"name": "Имя записи (хост), например www или @ (обязательный)",
+			"name": "Имя записи в зоне, например www, @ или полное имя с доменом этой зоны (обязательный)",
 			"record_type": "Тип записи: a, aaaa, cname, mx, ns, spf, txt, caa, srv (в любом регистре; отправляется строчными, " +
 				"как принимает API), обязательный",
 			"ttl":     "TTL, секунд (по умолчанию 300)",
@@ -1294,7 +1302,8 @@ var toolsRU = map[string]toolRU{
 			"освобождается только вместе со шлюзом. Зона — из настроек; другая — --zone (имя) или " +
 			"--availability-zone-id. Шлюз платный.\n\n" +
 			"'evo k8s create' шлюз не создаёт: кластер Managed Kubernetes поднимается без исходящего доступа. " +
-			"Если нагрузкам нужно скачивать публичные образы, создайте шлюз в зоне узлов кластера.",
+			"Если нагрузкам нужно скачивать публичные образы, создайте шлюз в зоне узлов кластера. " +
+			"Проверьте имя и зону шлюза в 'evo snat list'." + networkRetryHelpRU,
 		Args: map[string]string{
 			"availability_zone_id": "UUID зоны доступности (вместо --zone)",
 			"name":                 "Имя SNAT-шлюза (обязательный)",

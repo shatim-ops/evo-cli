@@ -8,10 +8,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -23,40 +26,45 @@ func (s *Registry) resolveZone(ctx context.Context, args map[string]any) (id, na
 	if err != nil {
 		return "", "", err
 	}
-	// A zone name was given → resolve it to a UUID.
-	if name := stringArg(args, "zone"); name != "" && stringArg(args, "availability_zone_id") == "" {
-		zs, e := eng.Cloud.ListAvailabilityZones(ctx)
-		if e != nil {
-			return "", "", e
-		}
-		for _, z := range zs {
-			if z.Name == name {
-				return z.ID, z.Name, nil
-			}
-		}
-		return "", "", fmt.Errorf(i18n.T("availability zone %q not found", "зона доступности %q не найдена"), name)
-	}
-	// The id given, else the configured region, by its UUID or its name
-	// (resolveVMZone, as a VM's: its name went out as the id, P-Z1); its
-	// name for the preview of the billable gateway (FB123-2), none when
-	// the zones cannot be read.
-	if stringArg(args, "availability_zone_id") == "" {
-		if _, _, err := resolveVMZone(ctx, eng); err != nil {
-			return "", "", err
-		}
-	}
-	id = firstNonEmptyStr(stringArg(args, "availability_zone_id"), eng.Config.Region)
-	if id == "" {
+	ref := firstNonEmptyStr(stringArg(args, "availability_zone_id"), stringArg(args, "zone"), eng.Config.Region)
+	if ref == "" {
 		return "", "", errors.New(i18n.T("no zone: pass 'zone' (name) or 'availability_zone_id', or set the region", "зона не задана: передайте 'zone' (имя) или 'availability_zone_id' либо задайте region"))
 	}
-	if zs, e := eng.Cloud.ListAvailabilityZones(ctx); e == nil {
-		for _, z := range zs {
-			if z.ID == id {
-				return id, z.Name, nil
-			}
-		}
+	zones, listErr := onceACall(ctx, "availability-zones\x00"+eng.Config.ProjectID, func() ([]*provision.AvailabilityZone, error) {
+		return eng.Cloud.ListAvailabilityZones(ctx)
+	})
+	ref = projectscope.Canonical(ref)
+	zone, err := engine.ResolveZoneRef(zones, listErr, ref)
+	if err != nil {
+		return "", "", err
 	}
-	return id, "", nil
+	if zone == nil {
+		return ref, "", nil // a UUID already identifies the zone when its display name is unavailable
+	}
+	if !projectscope.IsUUID(zone.ID) {
+		return "", "", pager.Incomplete(i18n.T("the availability zone has no valid UUID", "у зоны доступности нет корректного UUID"))
+	}
+	return projectscope.Canonical(zone.ID), zone.Name, nil
+}
+
+func snatTarget(ctx context.Context, r *Registry, args map[string]any) (string, string, error) {
+	name := stringArg(args, "name")
+	id, _, err := r.snatZone(ctx, args)
+	if err != nil {
+		return "", "", err
+	}
+	return name, "availability_zone_id=" + id, nil
+}
+
+func (r *Registry) snatZone(ctx context.Context, args map[string]any) (string, string, error) {
+	name := stringArg(args, "name")
+	if name == "" {
+		return "", "", usageErr("'name' is required", "нужен 'name'")
+	}
+	if err := provision.ValidName(i18n.T("SNAT gateway", "SNAT-шлюза"), name); err != nil {
+		return "", "", err
+	}
+	return r.resolveZone(ctx, args)
 }
 
 // handleSnatList lists SNAT gateways (outbound-internet egress for private
@@ -88,13 +96,7 @@ func (s *Registry) handleSnatList(ctx context.Context, args map[string]any) (str
 // the internet (pull public images, apt, outbound calls). Gated on confirmed.
 func (s *Registry) planSnatCreate(ctx context.Context, args map[string]any) (*Plan, error) {
 	name := stringArg(args, "name")
-	if name == "" {
-		return answered(usageT("'name' is required", "нужен 'name'"), true), nil
-	}
-	if err := provision.ValidName(i18n.T("SNAT gateway", "SNAT-шлюза"), name); err != nil {
-		return nil, err
-	}
-	zoneID, zoneName, err := s.resolveZone(ctx, args)
+	zoneID, zoneName, err := s.snatZone(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -112,10 +114,18 @@ func (s *Registry) planSnatCreate(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("check the name is free: list SNAT gateways: %w", "проверка, что имя свободно: список шлюзов SNAT: %w"), err)
 	}
-	if id, st, ok := takenName(existing, name); ok {
-		return answered(nameTakenResult(i18n.T("SNAT gateway", "шлюз SNAT"), name, id, st, "snat_list")), nil
+	match, err := uniqueLiveName(existing, name)
+	if err != nil {
+		return nil, err
 	}
-	if id, ok := gatewayInZone(existing, zoneID); ok {
+	if match != nil {
+		return answered(nameTakenResult(i18n.T("SNAT gateway", "шлюз SNAT"), name, stringArg(match, "id"), madeState(match), "snat_list")), nil
+	}
+	id, err := gatewayInZone(existing, zoneID)
+	if err != nil {
+		return nil, err
+	}
+	if id != "" {
 		// The id in a command only in the form of an id (291-2, 314).
 		hint := i18n.T("Use it (snat_list shows it) — VMs of the zone go out through it — or delete it first.", "Используйте его (его показывает snat_list) — ВМ зоны выходят через него, — или сначала удалите.")
 		if isUUID(id) {
@@ -146,14 +156,22 @@ func (s *Registry) planSnatCreate(ctx context.Context, args map[string]any) (*Pl
 			ProjectID:          eng.Config.ProjectID,
 			AvailabilityZoneID: zoneID,
 		})
-		if id, _ := gw["id"].(string); err != nil || id == "" {
+		// During recovery only the complete resource key identifies this request.
+		matching := func(ctx context.Context) ([]map[string]any, error) {
+			items, err := list(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return matchingSNAT(items, name, zoneID)
+		}
+		if id, _ := gw["id"].(string); err != nil || strings.TrimSpace(id) == "" {
 			if err == nil {
 				err = noID("gateway")
 			}
-			return lostCreate(ctx, "snat_create", list, i18n.T("SNAT gateway", "шлюз SNAT"), name, nil, "snat_list", fmt.Errorf(i18n.T("create SNAT gateway: %w", "создание шлюза SNAT: %w"), err))
+			return lostCreate(ctx, "snat_create", matching, i18n.T("SNAT gateway", "шлюз SNAT"), name, nil, "snat_list", fmt.Errorf(i18n.T("create SNAT gateway: %w", "создание шлюза SNAT: %w"), err))
 		}
 		m := snatMadeNotes()
-		m.read = list
+		m.read = matching
 		return madeAnswer(ctx, eng, map[string]any{"nat_gateway": gw}, m)
 	}}, nil
 }
@@ -171,6 +189,10 @@ func snatMadeNotes() made {
 		unknownRU: "Сделан ли шлюз SNAT, evo не знает: его показывает 'evo snat list'. Шлюз платный; удалять ли его и когда ('evo snat delete') — спросите человека."}
 }
 
+func gatewaysForDelete(ctx context.Context, eng *engine.Engine) ([]map[string]any, error) {
+	return onceACall(ctx, "snat-delete\x00"+eng.Config.ProjectID, func() ([]map[string]any, error) { return eng.Cloud.ListNATGateways(ctx, eng.Config.ProjectID) })
+}
+
 // planSnatDelete plans the delete of a SNAT gateway by id (gate.go).
 func (s *Registry) planSnatDelete(ctx context.Context, args map[string]any) (*Plan, error) {
 	id := stringArg(args, "id")
@@ -184,7 +206,7 @@ func (s *Registry) planSnatDelete(ctx context.Context, args map[string]any) (*Pl
 	return s.deletePlan("snat_delete", "snat_delete removes SNAT gateway %s — nodes in that zone lose outbound internet.",
 		"snat_delete удаляет шлюз SNAT %s — узлы в этой зоне потеряют исходящий доступ в интернет.",
 		id, func() (map[string]any, error) {
-			gws, err := eng.Cloud.ListNATGateways(ctx, eng.Config.ProjectID)
+			gws, err := gatewaysForDelete(ctx, eng)
 			if err != nil {
 				return nil, err
 			}
@@ -227,19 +249,61 @@ func nested(m map[string]any, key, field string) any {
 // router takes one, and a second was refused after consent (422 «Router
 // already …», D54, FB15-17). Only a gateway whose answer names its zone
 // counts; one that does not decides nothing.
-func gatewayInZone(gateways []map[string]any, zoneID string) (string, bool) {
-	for _, g := range gateways {
-		if id, _ := gatewayZoneID(g).(string); id != "" && id == zoneID {
-			gid, _ := g["id"].(string)
-			return gid, true
+func gatewayInZone(gateways []map[string]any, zoneID string) (string, error) {
+	var match string
+	for _, row := range gateways {
+		if statusGone(madeState(row)) || gatewayZoneID(row) != zoneID {
+			continue
 		}
+		if kind := stringArg(row, "nat_type"); kind != "" && kind != provision.NATTypePublicSNAT {
+			continue
+		}
+		id := stringArg(row, "id")
+		if strings.TrimSpace(id) == "" || match != "" {
+			return "", pager.Incomplete(i18n.T("the occupied gateway zone has no unique gateway ID", "в занятой зоне шлюз нельзя однозначно определить по ID"))
+		}
+		match = id
 	}
-	return "", false
+	return match, nil
+}
+
+// matchingSNAT returns the live gateways identified by the requested name and
+// zone. A partial competing row makes attribution unsafe.
+func matchingSNAT(items []map[string]any, name, zoneID string) ([]map[string]any, error) {
+	var matches []map[string]any
+	for _, row := range items {
+		if statusGone(madeState(row)) {
+			continue
+		}
+		if n := stringArg(row, "name"); n != name && n != "" {
+			continue
+		}
+		if id := gatewayZoneID(row); id != "" && id != zoneID {
+			continue
+		}
+		if kind := stringArg(row, "nat_type"); kind != "" && kind != provision.NATTypePublicSNAT {
+			continue
+		}
+		if !snatMatches(row, name, zoneID) {
+			return nil, pager.Incomplete(i18n.T("a gateway is missing fields needed to identify the creation", "в данных шлюза не хватает полей для сверки создания"))
+		}
+		matches = append(matches, row)
+	}
+	return matches, nil
+}
+
+func snatMatches(row map[string]any, name, zoneID string) bool {
+	return name != "" && zoneID != "" && strings.TrimSpace(stringArg(row, "id")) != "" && !statusGone(madeState(row)) &&
+		stringArg(row, "name") == name && stringArg(row, "nat_type") == provision.NATTypePublicSNAT && gatewayZoneID(row) == zoneID
 }
 
 // gatewayZoneID is the zone of a gateway as an answer names it: flat
 // (availability_zone_id) or nested (availability_zone.id); one reading for
 // snat_list and gatewayInZone.
-func gatewayZoneID(g map[string]any) any {
-	return firstNonNil(g["availability_zone_id"], nested(g, "availability_zone", "id"))
+func gatewayZoneID(g map[string]any) string {
+	id := stringArg(g, "availability_zone_id")
+	if id == "" {
+		id, _ = nested(g, "availability_zone", "id").(string)
+	}
+	return projectscope.Canonical(id)
 }

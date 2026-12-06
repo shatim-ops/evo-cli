@@ -791,6 +791,16 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		}
 	}
 	if resp := parseObject(text); resp["status"] == "confirmation_required" {
+		interrupted := resp["interrupted"]
+		recovery, _ := interrupted.(map[string]any)
+		retryToken, _ := recovery["retry_confirmation"].(string)
+		props, _ := t.InputSchema["properties"].(map[string]any)
+		// A running operation, or an interruption for which the server
+		// cannot authorize a retry, cannot proceed on a terminal answer.
+		blockedRetry := interrupted != nil && retryToken == "" && (recovery == nil || props["retry_confirmation"] != nil)
+		if resp["going_on"] != nil || blockedRetry {
+			return text, toolError(text, hints)
+		}
 		confirmed := make(map[string]any, len(args)+1)
 		maps.Copy(confirmed, args)
 		if t.Name == "subnet_delete" && args["name"] != nil {
@@ -810,11 +820,16 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			preview = toolPreview(t.Name, resp)
 		} else if p, ok := createPreview(t.Name, resp); ok {
 			preview = p
+			if interrupted != nil {
+				if warning, _ := resp["message"].(string); warning != "" {
+					preview.Lines = append(preview.Lines, warning)
+				}
+			}
 		} else {
 			preview = toolPreviewForView(t.Name, resp, t.CLI.Render)
 		}
 		ask := opts
-		if interrupted, cut := resp["interrupted"]; cut {
+		if interrupted != nil {
 			// The question names a call of this tool that was cut with
 			// its outcome unknown: a call now is one more change, and
 			// only a person says whether to send it. --yes was given
@@ -823,7 +838,11 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			// conclusion 176, У1 and У2).
 			ask.PersonOnly = true
 			ask.Hint = cutCallHint(cmd, interrupted)
-			ask.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, t.Name, confirmed, interrupted) }
+			if retryToken != "" {
+				confirmed["retry_confirmation"] = retryToken
+			} else {
+				ask.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, t.Name, confirmed, interrupted) }
+			}
 		}
 		ok, err := confirm.Ask(ctx, preview, ask)
 		if !ok {

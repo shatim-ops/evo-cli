@@ -121,12 +121,18 @@ func namesUnserved(r *Registry, served func(string) bool, lines []string) bool {
 	return false
 }
 
+const networkRetryCard = "An empty list immediately after an interruption does not prove that creation failed. " +
+	"Send `retry_confirmation` only after the person explicitly approves one additional send."
+
 // cardNotes are what the declarations of a group cannot say: the limits of
 // the platform its calls meet and the order of its calls, a short line
 // each (D68: the facts of the scenario skills, which leave the product). A
 // fact without which a call is wrong or dangerous is the tool's description
 // instead; a recipe of a task is neither.
 var cardNotes = map[string][]string{
+	"dns":  {"After an interrupted `dns_record_create`, check `dns_records` with the original `zone_id`, name and record type. " + networkRetryCard},
+	"vpc":  {"After an interrupted `vpc_route_create`, check the destination CIDR in `vpc_routes` for the original `vpc_id`. " + networkRetryCard},
+	"snat": {"After an interrupted `snat_create`, check the gateway name, Public sNAT type and zone ID with `snat_list`. " + networkRetryCard},
 	"vm": {
 		"Give the owner the relative `access_file` path when present. Over HTTP, supply the owner’s public SSH key in the image’s key field.",
 		"`vm_get` returns the VM’s reported flavor ID and name. By UUID, light=true takes one VM read on an unrestricted server. Consult not_checked for skipped network details.",

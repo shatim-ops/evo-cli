@@ -286,7 +286,9 @@ func (f *ownerFake) serve(w http.ResponseWriter, r *http.Request) {
 	items, zones := []any{}, []any{}
 	if id := resourceOf[p]; id != "" {
 		items = append(items, ownerObject(id))
-		zones = append(zones, ownerObject(id), map[string]any{"id": zoneOf[id], "name": "zone"})
+		zone := ownerObject(id)
+		zone["domain"] = "primary.example."
+		zones = append(zones, zone, map[string]any{"id": zoneOf[id], "name": "zone", "domain": "secondary.example."})
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"items": items, "total": len(items), "clusters": items, "zones": zones, "vpcs": items,

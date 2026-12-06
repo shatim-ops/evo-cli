@@ -20,3 +20,7 @@
 A change of this group that answers an `operation_id` runs on: wait for it with `dns_operation` and its `wait_seconds`, not by polling a list.
 
 Filters of the lists (the rule of the `evo` skill): `dns_zones` — name, domain, ids; `dns_records` — name, ids, type.
+
+## Notes
+
+- After an interrupted `dns_record_create`, check `dns_records` with the original `zone_id`, name and record type. An empty list immediately after an interruption does not prove that creation failed. Send `retry_confirmation` only after the person explicitly approves one additional send.

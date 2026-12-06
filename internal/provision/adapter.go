@@ -530,6 +530,9 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 
 	case resp.StatusCode == http.StatusTooManyRequests:
 		resp.Body.Close()
+		if httpretry.IsOnce(ctx) {
+			return nil, clierrors.Wrap(clierrors.CodeAPIRateLimited, i18n.T("API rate limit exceeded", "превышен лимит запросов к API"), hintRateLimited(), &StatusError{Status: resp.StatusCode})
+		}
 		return nil, clierrors.New(clierrors.CodeAPIRateLimited, msgRateLimited(), hintRateLimited())
 
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:

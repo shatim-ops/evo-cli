@@ -105,6 +105,9 @@ func madeAnswer(ctx context.Context, eng *engine.Engine, res map[string]any, m m
 	madeNote(res, m, false)
 	switch {
 	case err == nil && listed && kind == stateMade:
+		if m.tool == "snat_create" {
+			reads.put(res)
+		}
 		res[m.field] = mergedItem(res[m.field], item)
 		madeNote(res, m, true)
 		return toJSON(res), false

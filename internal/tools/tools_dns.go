@@ -9,14 +9,18 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/shatim-ops/evo-cli/internal/dns"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // dnsClient builds an authenticated Evolution DNS client (standalone → newEngine token).
@@ -25,6 +29,10 @@ func (s *Registry) dnsClient(ctx context.Context) (*dns.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	return dnsClientForEngine(ctx, eng)
+}
+
+func dnsClientForEngine(ctx context.Context, eng *engine.Engine) (*dns.Client, error) {
 	tok, err := eng.Auth.Token(ctx)
 	if err != nil {
 		return nil, err
@@ -93,11 +101,15 @@ func dnsRecordNotFound(vis, recordID string) error {
 		i18n.T("See dns_records (zone_id) for the record ids.", "ID записей — в выводе dns_records (zone_id)."))
 }
 
+func readDNSRecord(ctx context.Context, cli *dns.Client, vis, id string) (map[string]any, error) {
+	return onceACall(ctx, "dns-record\x00"+cli.ProjectID()+"\x00"+vis+"\x00"+id, func() (map[string]any, error) { return cli.GetRecord(ctx, vis, id) })
+}
+
 // dnsGetRecord reads record recordID in the API of vis; an answer that the
 // API has no such record is NOT_FOUND (dnsRecordNotFound), any other error
 // is as it is.
 func dnsGetRecord(ctx context.Context, cli *dns.Client, vis, recordID string) (map[string]any, error) {
-	m, err := cli.GetRecord(ctx, vis, recordID)
+	m, err := readDNSRecord(ctx, cli, vis, recordID)
 	if dnsRecordGone(err) {
 		return nil, dnsRecordNotFound(vis, recordID)
 	}
@@ -131,7 +143,7 @@ func dnsRecordVisibility(ctx context.Context, cli *dns.Client, args map[string]a
 		return dnsVisibility(args), nil
 	}
 	for _, vis := range []string{"public", "private"} {
-		_, err := cli.GetRecord(ctx, vis, recordID)
+		_, err := readDNSRecord(ctx, cli, vis, recordID)
 		if err == nil {
 			return vis, nil
 		}
@@ -519,7 +531,7 @@ func (s *Registry) handleDnsOperation(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return errResult(err), true
 	}
-	return s.operation(ctx, "dns_operation", args, func(ctx context.Context) (any, error) { return cli.GetOperation(ctx, id) })
+	return s.networkOperation(ctx, "dns_record_create", args, func(ctx context.Context) (any, error) { return cli.GetOperation(ctx, id) })
 }
 
 // --- Records ---
@@ -584,7 +596,11 @@ func (s *Registry) handleDnsRecords(ctx context.Context, args map[string]any) (s
 	}
 	out := make([]map[string]any, 0, len(items))
 	for _, m := range items {
-		out = append(out, map[string]any{"id": m["id"], "name": m["name"], "type": m["type"], "values": m["values"], "ttl": m["ttl"]})
+		record := map[string]any{"id": m["id"], "name": m["name"], "type": m["type"], "values": m["values"], "ttl": m["ttl"]}
+		if state := madeState(m); state != "" {
+			record["status"] = state
+		}
+		out = append(out, record)
 	}
 	return toJSON(map[string]any{"records": out}), false
 }
@@ -615,57 +631,256 @@ func (s *Registry) handleDnsRecordGet(ctx context.Context, args map[string]any) 
 // audit, L-16); the schema's enum matches any case and passes it on lower.
 var dnsRecordTypes = []string{"a", "aaaa", "cname", "mx", "ns", "spf", "txt", "caa", "srv"}
 
+// A zone's domain establishes whether a dotted owner belongs to this zone.
+// Cache the scoped catalogue lookup for the plan and the intent of the same call.
+type recordZone struct {
+	client                 *dns.Client
+	id, visibility, domain string
+}
+
+var errRecordZoneNotListed = errors.New(i18n.T("DNS zone absent from the project catalogue", "в каталоге проекта нет зоны DNS"))
+
+func (r *Registry) dnsRecordZone(ctx context.Context, zoneID, visibility string) (recordZone, error) {
+	eng, err := r.engineFor(ctx, nil)
+	if err != nil {
+		return recordZone{}, err
+	}
+	zoneID = projectscope.Canonical(zoneID)
+	key := "dns-zone\x00" + projectscope.Canonical(eng.Config.ProjectID) + "\x00" + zoneID + "\x00"
+	if visibility == "" {
+		// A list check after a cut may know only the parent ID. Reuse the
+		// visibility already proved by this call, including private-only access.
+		for _, vis := range []string{"public", "private"} {
+			if z, err := onceACall[recordZone](resolvedOnly(ctx), key+vis, nil); err == nil {
+				return z, nil
+			}
+		}
+	}
+	return onceACall(ctx, key+visibility, func() (recordZone, error) {
+		cli, err := dnsClientForEngine(ctx, eng)
+		if err != nil {
+			return recordZone{}, err
+		}
+		visibilities := []string{"public", "private"}
+		if visibility != "" {
+			visibilities = []string{visibility}
+		}
+		for _, vis := range visibilities {
+			zones, err := onceACall(ctx, "dns-zone-catalogue\x00"+cli.ProjectID()+"\x00"+vis, func() ([]map[string]any, error) { return cli.ListZones(ctx, vis) })
+			if err != nil {
+				return recordZone{}, err
+			}
+			domain := ""
+			for _, row := range zones {
+				id := projectscope.Canonical(stringArg(row, "id"))
+				if id == "" {
+					return recordZone{}, pager.Incomplete(i18n.T("a DNS zone has no id", "у зоны DNS нет ID"))
+				}
+				if id != zoneID {
+					continue
+				}
+				if domain != "" {
+					return recordZone{}, pager.Incomplete(i18n.T("the DNS zone ID occurs more than once", "ID зоны DNS встречается в списке несколько раз"))
+				}
+				domain = strings.TrimSuffix(asciiLower(stringArg(row, "domain")), ".")
+				if domain == "" || invalidDNSOwner(domain) {
+					return recordZone{}, pager.Incomplete(i18n.T("the DNS zone has no usable domain", "у зоны DNS нет корректного домена"))
+				}
+			}
+			if domain != "" {
+				return recordZone{cli, zoneID, vis, domain}, nil
+			}
+		}
+		return recordZone{}, clierrors.Wrap(clierrors.CodeNotFound,
+			i18n.Tf("DNS zone %s is not listed in this project", "зона DNS %s отсутствует в списке этого проекта", zoneID),
+			i18n.T("See dns_zones for the zone ids.", "ID зон — в выводе dns_zones."), errRecordZoneNotListed)
+	})
+}
+
+// A live delete already resolved the record's visibility by ID. Once the
+// record disappears, require its absence by ID and positive evidence for the
+// receipt's zone in that same visibility. The other API may be forbidden.
+func (r *Registry) dnsRecordZoneForDeletion(ctx context.Context, args map[string]any, id, zone string, gone bool) (recordZone, bool) {
+	cli, err := r.dnsClient(ctx)
+	if err != nil {
+		return recordZone{}, false
+	}
+	visibility := stringArg(args, "type")
+	if !gone {
+		visibility, err = dnsRecordVisibility(ctx, cli, args, id)
+		if err != nil {
+			return recordZone{}, false
+		}
+	}
+	for _, vis := range []string{"public", "private"} {
+		if visibility != "" && visibility != vis {
+			continue
+		}
+		if gone {
+			if _, err := readDNSRecord(ctx, cli, vis, id); !dnsRecordGone(err) {
+				continue
+			}
+		}
+		if z, err := r.dnsRecordZone(ctx, zone, vis); err == nil {
+			return z, true
+		}
+	}
+	return recordZone{}, false
+}
+
+func asciiLower(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			return r + 'a' - 'A'
+		}
+		return r
+	}, s)
+}
+
+func invalidDNSOwner(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) >= 0 ||
+		strings.HasPrefix(s, ".") || strings.Contains(s, "..")
+}
+
+func relativeDNSName(name, domain string) (string, error) {
+	if name == "" || invalidDNSOwner(name) {
+		return "", usageErr("invalid DNS record name", "недопустимое имя DNS-записи")
+	}
+	lower := asciiLower(name)
+	bare := strings.TrimSuffix(lower, ".")
+	switch {
+	case bare == domain:
+		return "@", nil
+	case domain != "" && strings.HasSuffix(bare, "."+domain):
+		return strings.TrimSuffix(bare, "."+domain), nil
+	case !strings.Contains(lower, "."):
+		return lower, nil
+	default:
+		return "", usageErr("a dotted record name must belong to the selected DNS zone", "имя записи с точкой должно принадлежать выбранной зоне DNS")
+	}
+}
+
+func dnsCreateRecordArgs(args map[string]any) (zone, name, typ string, values []string, err error) {
+	zone, name, typ = projectscope.Canonical(stringArg(args, "zone_id")), stringArg(args, "name"), strings.ToLower(stringArg(args, "record_type"))
+	values = recordValues(args)
+	if err = recordValueArgs(args); err != nil {
+		return
+	}
+	if zone == "" || name == "" || typ == "" || len(values) == 0 {
+		err = usageErr("'zone_id', 'name', 'record_type' (a/aaaa/cname/mx/ns/spf/txt/caa/srv) and 'value'/'values' are required", "нужны 'zone_id', 'name', 'record_type' (a/aaaa/cname/mx/ns/spf/txt/caa/srv) и 'value' или 'values'")
+	} else if !slices.Contains(dnsRecordTypes, typ) {
+		err = usageErr("record_type: the value is not one of %s", "record_type: значение не входит в список: %s", strings.Join(dnsRecordTypes, ", "))
+	}
+	return
+}
+
+func dnsRecordTarget(ctx context.Context, r *Registry, args map[string]any) (string, string, error) {
+	id, name, typ, _, err := dnsCreateRecordArgs(args)
+	if err != nil {
+		return "", "", err
+	}
+	z, err := r.dnsRecordZone(ctx, id, stringArg(args, "type"))
+	if err != nil {
+		return "", "", err
+	}
+	relative, err := relativeDNSName(name, z.domain)
+	if err != nil {
+		return "", "", err
+	}
+	return relative + "\x00" + typ, "zone_id=" + id, nil
+}
+
+func (r *Registry) legacyDNSNameMatches(ctx context.Context, args map[string]any, oldName, key string) bool {
+	z, err := r.dnsRecordZone(resolvedOnly(ctx), stringArg(args, "zone_id"), stringArg(args, "type"))
+	if err != nil {
+		return true
+	}
+	relative, err := relativeDNSName(oldName, z.domain)
+	name, _, _ := strings.Cut(key, "\x00")
+	return err != nil || relative == name
+}
+
+func (z recordZone) records(ctx context.Context) ([]map[string]any, error) {
+	rows, err := z.client.ListRecords(ctx, z.visibility, z.id)
+	if err != nil {
+		return nil, err
+	}
+	return keyedDNSRecords(rows, z.domain)
+}
+
+// A scoped list can echo the relative owner sent to the API, including its
+// interior dots. A terminating dot always denotes an absolute name.
+var nestedDNSOwner = regexp.MustCompile(`^(?:\*|[A-Za-z0-9_-]{1,63})(?:\.[A-Za-z0-9_-]{1,63})+$`)
+
+func listedDNSName(raw, domain string) (string, error) {
+	name, err := relativeDNSName(raw, domain)
+	if err != nil && domain != "" && len(raw)+1+len(domain) <= 253 && nestedDNSOwner.MatchString(raw) {
+		return asciiLower(raw), nil
+	}
+	return name, err
+}
+
+func keyedDNSRecords(rows []map[string]any, domain string) ([]map[string]any, error) {
+	for _, row := range rows {
+		name, err := listedDNSName(stringArg(row, "name"), domain)
+		typ := stringArg(row, "type")
+		if err != nil || strings.TrimSpace(typ) == "" {
+			return nil, pager.Incomplete(i18n.T("a DNS record has no usable name or type", "у DNS-записи нет корректного имени или типа"))
+		}
+		row["name"] = name + "\x00" + asciiLower(typ)
+	}
+	return rows, nil
+}
+
+func (r *Registry) listedDNSRecord(ctx context.Context, zoneID, key string) (map[string]any, error) {
+	z, err := r.dnsRecordZone(ctx, zoneID, "")
+	if err != nil {
+		return nil, err
+	}
+	rows, err := z.records(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return uniqueLiveName(rows, key)
+}
+
 // planDnsRecordCreate plans dns_record_create (D35): the zone and its
 // records are read before the question — a zone that is not there is
 // NOT_FOUND and a record of the same name and type is the taken name, both
 // before consent, not after it (W6, G13-3).
 func (s *Registry) planDnsRecordCreate(ctx context.Context, args map[string]any) (*Plan, error) {
-	zoneID := stringArg(args, "zone_id")
-	name := stringArg(args, "name")
-	rtype := strings.ToLower(stringArg(args, "record_type"))
-	if err := recordValueArgs(args); err != nil {
+	zoneID, name, rtype, vals, err := dnsCreateRecordArgs(args)
+	if err != nil {
 		return nil, err
-	}
-	vals := recordValues(args)
-	if zoneID == "" || name == "" || rtype == "" || len(vals) == 0 {
-		return nil, usageErr("'zone_id', 'name', 'record_type' (a/aaaa/cname/mx/ns/spf/txt/caa/srv) and 'value'/'values' are required", "нужны 'zone_id', 'name', 'record_type' (a/aaaa/cname/mx/ns/spf/txt/caa/srv) и 'value' или 'values'")
-	}
-	if !slices.Contains(dnsRecordTypes, rtype) {
-		return nil, usageErr("record_type: the value is not one of %s", "record_type: значение не входит в список: %s", strings.Join(dnsRecordTypes, ", "))
 	}
 	ttl := pgInt(args, "ttl", 300)
-	cli, err := s.dnsClient(ctx)
+	z, err := s.dnsRecordZone(ctx, zoneID, stringArg(args, "type"))
 	if err != nil {
 		return nil, err
 	}
-	vis, err := dnsZoneVisibility(ctx, cli, args, zoneID)
+	name, err = relativeDNSName(name, z.domain)
 	if err != nil {
 		return nil, err
 	}
-	// A record is known by its name and type in the zone: a repeat after a
-	// lost answer added a second one (fault matrix, process audit 1.2.1).
-	key := name + " " + rtype
-	list := func(ctx context.Context) ([]map[string]any, error) {
-		records, err := cli.ListRecords(ctx, vis, zoneID)
-		listed := make([]map[string]any, 0, len(records))
-		for _, r := range records {
-			recordName, recordType := stringArg(r, "name"), stringArg(r, "type")
-			if strings.TrimSpace(recordName) == "" || strings.TrimSpace(recordType) == "" {
-				return nil, pager.Incomplete(i18n.T("a DNS record has no name or type to check", "у записи DNS нет имени или типа для проверки"))
-			}
-			listed = append(listed, map[string]any{"id": r["id"], "name": recordName + " " + strings.ToLower(recordType)})
-		}
-		return listed, err
-	}
-	existing, err := list(ctx)
+	key := name + "\x00" + rtype
+	existing, err := z.records(ctx)
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("check the record is new: list records: %w", "проверка, что записи ещё нет: список записей: %w"), err)
 	}
-	if id, st, ok := takenName(existing, key); ok {
-		return answered(nameTakenResult(i18n.T("DNS record", "запись DNS"), key, id, st, "dns_records zone_id="+zoneID)), nil
+	row, err := uniqueLiveName(existing, key)
+	if err != nil {
+		return nil, err
 	}
+	if row != nil {
+		return answered(errAnswer(clierrors.New(clierrors.CodeUsage,
+			i18n.Tf("a %s record named %s already exists in this zone", "в этой зоне уже есть запись %s с именем %s", rtype, quoteCloud(name)),
+			i18n.T("Use dns_records to inspect the existing record.", "Посмотрите существующую запись через dns_records.")), map[string]any{"existing_id": row["id"]}), true), nil
+	}
+	vis := z.visibility
 	return &Plan{
 		Preview: map[string]any{
+			"project_id":   z.client.ProjectID(),
+			"project_from": engine.OriginResource,
 			"message": i18n.Tf("dns_record_create adds a %s-record %q → %v (ttl %d) in %s zone %s (async).",
 				"dns_record_create добавляет запись %s %q → %v (ttl %d) в зону (%s) %s (асинхронно).", rtype, name, vals, ttl, vis, zoneID),
 			"will_create": map[string]any{"name": name, "type": rtype, "values": vals, "ttl": ttl},
@@ -678,15 +893,16 @@ func (s *Registry) planDnsRecordCreate(ctx context.Context, args map[string]any)
 				"values":             vals,
 				"ttl":                ttl,
 			}
-			op, err := cli.CreateRecord(ctx, vis, body)
-			if err != nil || op.ID == "" {
+			op, err := z.client.CreateRecord(httpretry.Once(ctx), vis, body)
+			if err != nil || strings.TrimSpace(op.ID) == "" {
 				if err == nil {
 					err = noID("operation")
 				}
-				return lostCreate(ctx, "dns_record_create", list, i18n.T("DNS record", "запись DNS"), key, nil, "dns_records zone_id="+zoneID, fmt.Errorf(i18n.T("create record: %w", "создание записи: %w"), err))
+				return lostCreate(ctx, "dns_record_create", z.records, i18n.T("DNS record", "запись DNS"), key, nil, "dns_records zone_id="+zoneID, fmt.Errorf(i18n.T("create record: %w", "создание записи: %w"), err))
 			}
 			out := map[string]any{"status": "creating", "operation_id": op.ID, "note": i18n.T("Async — poll dns_operation(operation_id).", "Асинхронно — опрашивайте evo dns operation <operation_id>.")}
-			if op.ResourceID != "" {
+			nextStep(out, "dns_operation", map[string]any{"operation_id": op.ID})
+			if strings.TrimSpace(op.ResourceID) != "" {
 				out["record_id"] = op.ResourceID
 			}
 			return toJSON(out), false
@@ -721,6 +937,17 @@ func (s *Registry) planDnsRecordDelete(ctx context.Context, args map[string]any)
 		if err != nil {
 			return s.deleteFailed("dns_record_delete", id, fmt.Errorf(i18n.T("delete record: %w", "удаление записи: %w"), err))
 		}
-		return deleteOutcome(ctx, args, opWatch("dns_record_delete", id, map[string]any{"id": id}, op.ID, "dns_operation", cli.GetOperation))
+		read := func(ctx context.Context, operation string) (*dns.Operation, error) {
+			result, err := cli.GetOperation(ctx, operation)
+			if err == nil && (operation == "" || result.ID != operation || result.ResourceID != "" && result.ResourceID != id) {
+				return nil, pager.Incomplete(i18n.T("the operation does not identify this DNS record deletion", "операция не подтверждает удаление этой DNS-записи"))
+			}
+			return result, err
+		}
+		watch := opWatch("dns_record_delete", id, map[string]any{"id": id}, op.ID, "dns_operation", read)
+		if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
+			return deleteOperationRefused(watch, msg, code)
+		}
+		return deleteOutcome(ctx, args, watch)
 	}}, nil
 }

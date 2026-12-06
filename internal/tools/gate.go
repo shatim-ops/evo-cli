@@ -43,6 +43,9 @@ type Plan struct {
 	PreviewOf func(ctx context.Context) (map[string]any, error)
 	// Execute makes the call; the gate runs it only with consent.
 	Execute func(ctx context.Context) (string, bool)
+	// deleteDone records a successful terminal operation returned by DELETE.
+	// An asynchronous command can still return its usual operation handle.
+	deleteDone bool
 	// answer is the whole answer of a call with nothing to consent to.
 	answer    string
 	answerErr bool
@@ -151,12 +154,14 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 				return errResult(err), true
 			}
 		}
-		// A step of a stack is a call one level deeper (journaled): the
-		// intent of the call the person consented to covers it, and the
-		// job of the stack records its steps.
+		// Network steps also reserve their own target: another stack or
+		// a direct create can address it while the outer job is running.
 		depth, _ := ctx.Value(journalDepthKey{}).(int)
 		if depth > 1 {
-			return next(ctx, args)
+			if !networkCreate(t.Name) {
+				return next(ctx, args)
+			}
+			ctx = context.WithValue(ctx, callRecordsKey{}, &callRecords{})
 		}
 		// The holder of what the call reads and says of its records: the
 		// call of a tool has it (budgeted); a layer called on its own gets
@@ -175,14 +180,30 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 			delete(args, "retry_confirmation")
 		}
 		confirmed, _ := args["confirmed"].(bool)
-		decision, guarded := r.retryByID(ctx, t, args, token, confirmed, next)
+		var decision string
+		var guarded bool
+		var reservation *networkReservation
+		if networkCreate(t.Name) && r.newEngine != nil {
+			var err error
+			reservation, err = r.reserveNetwork(ctx, t.Name, args)
+			if err != nil {
+				return r.networkPreflightError(ctx, t.Name, args, err), true
+			}
+			defer reservation.release()
+			decision = reservation.review(ctx, r, args, token, confirmed, next)
+			guarded = true
+		} else {
+			decision, guarded = r.retryByID(ctx, t, args, token, confirmed, next)
+		}
 		if decision != "" {
-			return decision, true
+			return decision, reservation == nil || answerStatus(decision) != "waiting"
 		}
 		// The same create before was taken and goes on: its progress is
 		// read, with or without consent, and no second create is sent.
-		if text, isErr, ok := r.repeatOfMade(ctx, t.Name, args); ok {
-			return text, isErr
+		if reservation == nil {
+			if text, isErr, ok := r.repeatOfMade(ctx, t.Name, args); ok {
+				return text, isErr
+			}
 		}
 		if !confirmed || !NeedsConsent(t, args) {
 			text, isErr := next(ctx, args)
@@ -197,7 +218,15 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		// nothing («Риск», conclusion 187, У2).
 		holder := ctx
 		ctx = httpretry.CountWrites(ctx, func() (bool, error) {
-			return markSent(holder, func() []string { return r.partiesOf(holder, t.Name, args) })
+			marked, err := markSent(holder, func() []string { return r.partiesOf(holder, t.Name, args) })
+			if marked && err == nil && depth > 1 {
+				err = httpretry.NoteWrite(holder)
+			}
+			if marked && err == nil && reservation != nil {
+				// Readers can now open the durable sent record under the target lock.
+				reservation.sent()
+			}
+			return marked, err
 		})
 		// The resource the call names cannot be read: nothing is sent,
 		// and no record is written by the spelling — a cut call of the
@@ -244,7 +273,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		// out, and the call says that, not the handler's error of a request
 		// that never left.
 		if err := httpretry.WriteRefused(ctx); err != nil {
-			text, isErr = errResult(r.intentWriteError(err)), true
+			text, isErr = errResult(r.intentWriteError(t.Name, err)), true
 		}
 		end(text)
 		// A held record the call names by another argument than its step

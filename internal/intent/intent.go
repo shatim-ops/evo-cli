@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -105,6 +106,11 @@ type Intent struct {
 	Key *state.Maker `json:"key,omitempty"`
 	// KeyFingerprint identifies a raw access key for local recovery when no service account ID is available.
 	KeyFingerprint string `json:"key_fingerprint,omitempty"`
+	// Evidence retained when a network create was accepted but its progress
+	// receipt could not be saved or the call was interrupted after acceptance.
+	AcceptedID        string `json:"accepted_id,omitempty"`
+	AcceptedOperation string `json:"accepted_operation,omitempty"`
+	OperationMAC      []byte `json:"operation_mac,omitempty"`
 	// Note is what the next run says of the intent when the words of a
 	// call that the cloud did not answer do not fit it (evo login killed
 	// after its key: findings ledger 1.8, № 37); "" for a tool's call.
@@ -487,9 +493,28 @@ func Foreign(dir string) []string {
 // Records returns validated records of the selected projects, oldest first.
 // Reading records this way leaves even abandoned unsent files untouched.
 func Records(dir string, admit func(string) bool) []Intent {
-	out, _ := scan(dir, admit, nil)
-	sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
+	out, _ := ReadRecords(dir, admit)
 	return out
+}
+
+// ReadRecords distinguishes a missing journal from one whose entries cannot
+// be enumerated or read. Reservations must know which earlier sends are present.
+func ReadRecords(dir string, admit func(string) bool) ([]Intent, error) {
+	journal, err := os.OpenRoot(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer journal.Close()
+	entries, err := fs.ReadDir(journal.FS(), ".")
+	if err != nil {
+		return nil, err
+	}
+	out, _, err := scanEntries(dir, entries, admit, nil)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
+	return out, err
 }
 
 // ProjectlessIDs supplies the anonymous journal count. These records must
@@ -519,6 +544,11 @@ func scan(dir string, admit func(string) bool, match func(Intent) bool) (out []I
 	if err != nil {
 		return nil, nil
 	}
+	out, foreign, _ = scanEntries(dir, entries, admit, match)
+	return out, foreign
+}
+
+func scanEntries(dir string, entries []os.DirEntry, admit func(string) bool, match func(Intent) bool) (out []Intent, foreign []string, readErr error) {
 	for _, e := range entries {
 		id, ok := strings.CutSuffix(e.Name(), ".json")
 		if !ok {
@@ -540,7 +570,12 @@ func scan(dir string, admit func(string) bool, match func(Intent) bool) (out []I
 		if err != nil {
 			// Close may remove the receipt between ReadDir and either read.
 			if !errors.Is(err, os.ErrNotExist) {
-				foreign = append(foreign, file)
+				if _, replaced := errors.AsType[*config.FileReplacedError](err); !replaced {
+					foreign = append(foreign, file)
+				}
+				if readErr == nil {
+					readErr = err
+				}
 			}
 			continue
 		}
@@ -548,12 +583,17 @@ func scan(dir string, admit func(string) bool, match func(Intent) bool) (out []I
 			out = append(out, in)
 		}
 	}
-	return out, foreign
+	return out, foreign, readErr
 }
 
 func readReceipt(file, id string) (Intent, error) {
 	var in Intent
 	f, err := openReceiptFile(file)
+	// MarkSent publishes by rename. If it replaced a regular file during
+	// open, repeat the complete no-follow check on the new inode once.
+	if _, replaced := errors.AsType[*config.FileReplacedError](err); replaced {
+		f, err = openReceiptFile(file)
+	}
 	if err != nil {
 		return in, err
 	}

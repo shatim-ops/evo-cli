@@ -20,6 +20,13 @@ import (
 // of a write with the operation_id of the cloud.
 const operationIDWriters = 18
 
+func hostileWriteBody() []byte {
+	return hostileBody(map[string]any{"id": hostileName, "operation_id": hostileName, "operationId": hostileName,
+		"zones":   []any{map[string]any{"id": meaningfulString("zone_id"), "name": hostileName, "domain": "example.test."}},
+		"records": []any{map[string]any{"id": hostileName, "name": "other", "type": "a", "values": []any{hostileName}}},
+	})
+}
+
 // The id of an operation in the answer of a create or a delete is what the
 // cloud answered the write with, not evo's: "_untrusted" names
 // operation_id whenever the answer has the cloud's text in it («Риск»,
@@ -31,7 +38,7 @@ func TestOperationID_MarkedInTheAnswerOfAWrite(t *testing.T) {
 	t.Cleanup(func() { opWaitFirstDelay = first })
 	// Every body of the cloud has the hostile name for its id: the answer
 	// to the write that starts an operation, too.
-	body := hostileBody(map[string]any{"id": hostileName, "operation_id": hostileName, "operationId": hostileName})
+	body := hostileWriteBody()
 	seen, bad := map[string]bool{}, map[string]bool{}
 	for _, status := range []int{http.StatusOK, http.StatusAccepted} {
 		api := &oddAPI{status: status, body: body}

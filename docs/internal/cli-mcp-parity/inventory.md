@@ -262,7 +262,7 @@
 | `evo disk resize` | `disk_resize` | disk_id | — | — | confirmed | — |
 | `evo disk types` | `list_disk_types` | — | — | — | — | — |
 | `evo dns operation` | `dns_operation` | operation_id | — | — | — | — |
-| `evo dns record-create` | `dns_record_create` | zone_id name | — | — | confirmed | — |
+| `evo dns record-create` | `dns_record_create` | zone_id name | — | retry_confirmation | confirmed | — |
 | `evo dns record-delete` | `dns_record_delete` | record_id | — | — | confirmed | — |
 | `evo dns record-get` | `dns_record_get` | record_id | — | — | — | — |
 | `evo dns records` | `dns_records` | zone_id | — | — | — | — |
@@ -347,7 +347,7 @@
 | `evo secret get` | `secret_get` | path | — | — | — | — |
 | `evo secret list` | `secret_list` | — | — | — | — | — |
 | `evo secret value` | `secret_value` | path | — | — | confirmed | — |
-| `evo snat create` | `snat_create` | name | — | — | confirmed | — |
+| `evo snat create` | `snat_create` | name | — | retry_confirmation | confirmed | — |
 | `evo snat delete` | `snat_delete` | id | — | — | confirmed | — |
 | `evo snat list` | `snat_list` | — | — | — | — | — |
 | `evo stack apply` | `stack_apply` | job_id | — | — | confirmed | — |
@@ -379,7 +379,7 @@
 | `evo vpc list` | `vpc_list` | — | — | — | — | — |
 | `evo vpc open-ports` | `open_ports` | security_group | ports→--port | — | confirmed | — |
 | `evo vpc operation` | `vpc_operation` | operation_id | — | — | — | — |
-| `evo vpc route-create` | `vpc_route_create` | vpc_id | — | — | confirmed | — |
+| `evo vpc route-create` | `vpc_route_create` | vpc_id | — | retry_confirmation | confirmed | — |
 | `evo vpc route-delete` | `vpc_route_delete` | vpc_id route_id | — | — | confirmed | — |
 | `evo vpc routes` | `vpc_routes` | vpc_id | — | — | — | — |
 | `evo vpc security-groups` | `list_security_groups` | — | — | — | — | — |
