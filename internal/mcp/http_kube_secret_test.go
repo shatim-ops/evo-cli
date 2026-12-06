@@ -13,9 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -30,35 +28,8 @@ import (
 
 func installFakeKubeBin(t *testing.T, mode string) {
 	t.Helper()
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	bin := t.TempDir()
-	ext := ""
-	if runtime.GOOS == "windows" {
-		ext = ".exe"
-	}
-	for _, name := range []string{"helm", "kubectl"} {
-		dst := filepath.Join(bin, name+ext)
-		if runtime.GOOS != "windows" {
-			if err := os.Symlink(exe, dst); err != nil {
-				t.Fatal(err)
-			}
-		} else if err := os.Link(exe, dst); err != nil {
-			b, rerr := os.ReadFile(exe)
-			if rerr != nil {
-				t.Fatal(rerr)
-			}
-			if werr := os.WriteFile(dst, b, 0o755); werr != nil {
-				t.Fatal(werr)
-			}
-		}
-	}
+	bin := ensureMCPFakeKubeBinDir(t)
 	t.Setenv("EVO_TEST_FAKE_KUBE", mode)
-	warm := exec.Command(filepath.Join(bin, "helm"+ext))
-	warm.Env = append(os.Environ(), "KUBE_WARMUP=1")
-	_ = warm.Run()
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
