@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"time"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
@@ -100,7 +101,7 @@ func apiError(status int, body []byte) error {
 	if msg == "" {
 		msg = string(body)
 	}
-	return fmt.Errorf("nlb API %d: %s", status, msg)
+	return clierrors.Cloud("nlb", status, msg)
 }
 
 // getList reads every page of a list (swagger.yaml of NLB: the answer

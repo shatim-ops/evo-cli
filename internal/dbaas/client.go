@@ -119,7 +119,7 @@ func apiError(status int, body []byte) error {
 	if msg == "" {
 		msg = string(body)
 	}
-	return fmt.Errorf("dbaas API %d: %s", status, msg)
+	return clierrors.Cloud("dbaas", status, msg)
 }
 
 func (c *Client) listData(ctx context.Context, path string, query url.Values, token string) ([]byte, error) {

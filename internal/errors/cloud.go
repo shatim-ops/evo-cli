@@ -1,0 +1,54 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package errors
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+)
+
+// CloudError is a non-2xx HTTP response returned by a Cloud.ru service API.
+// In English (EVO_LANG=en, --json, MCP) it renders as "<service> API <status>: <body>",
+// preserving wire text byte-for-byte. In the Russian CLI it frames the verbatim
+// cloud body in Russian (D6).
+type CloudError struct {
+	Service string
+	Status  int
+	Body    string
+}
+
+// Error renders the cloud response in the active CLI language.
+func (e *CloudError) Error() string {
+	if i18n.Lang() == i18n.EN {
+		return fmt.Sprintf("%s API %d: %s", e.Service, e.Status, e.Body)
+	}
+	if strings.TrimSpace(e.Body) == "" {
+		return fmt.Sprintf("Cloud.ru отклонил запрос (%s API %d).", e.Service, e.Status)
+	}
+	return fmt.Sprintf("Cloud.ru отклонил запрос (%s API %d). Ответ облака: «%s»", e.Service, e.Status, e.Body)
+}
+
+// Cloud builds the error for a non-2xx Cloud.ru API response. If the response
+// matches a known cloud error in cloudKnown, it returns a *CLIError with the
+// mapped code and hint wrapping the *CloudError; otherwise it returns the
+// *CloudError itself.
+func Cloud(service string, status int, body string) error {
+	ce := &CloudError{Service: service, Status: status, Body: body}
+	if code, hint, ok := matchCloudKnown(service, status, body); ok {
+		return Wrap(code, ce.Error(), hint, ce)
+	}
+	return ce
+}
+
+// CloudNote wraps a *CloudError in a *CLIError with a service-specific
+// localized message and hint, appending " (<service> API <status>)". It keeps
+// specialized 401/403/429 phrasing while exposing the HTTP status to
+// errors.As(*CloudError).
+func CloudNote(code, service string, status int, message, hint string) error {
+	return Wrap(code, fmt.Sprintf("%s (%s API %d)", message, service, status), hint,
+		&CloudError{Service: service, Status: status})
+}

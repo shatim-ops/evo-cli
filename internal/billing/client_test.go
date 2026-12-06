@@ -104,7 +104,10 @@ func TestConsumption_ProjectForbidden(t *testing.T) {
 	}
 	srv, _ = consumptionServer(t, 400)
 	_, err = New("tok", "", "", srv.URL).WithProject("p-1").Consumption(context.Background(), "a", "b")
-	if err == nil || errors.As(err, &ce) || !strings.Contains(err.Error(), "billing API 400: denied") {
+	var cloudErr *clierrors.CloudError
+	if err == nil || errors.As(err, &ce) || !errors.As(err, &cloudErr) ||
+		cloudErr.Service != "billing" || cloudErr.Status != 400 || cloudErr.Body != "denied" ||
+		!strings.Contains(err.Error(), "billing API 400") || !strings.Contains(err.Error(), "denied") {
 		t.Errorf("400: %v", err)
 	}
 }

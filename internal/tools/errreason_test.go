@@ -54,6 +54,10 @@ func TestUncodedReason(t *testing.T) {
 		{"API returned status", errors.New("VM v1 was created, but the create call failed (API_ERROR: API returned status 500: x)"), nil, clierrors.CodeAPIError, 5},
 		{"Organization API", &adminHTTPError{Status: 503, Msg: "down"}, nil, clierrors.CodeAPIError, 5},
 		{"S3", fmt.Errorf("list buckets: %w", minio.ErrorResponse{Code: "AccessDenied", StatusCode: 403}), nil, clierrors.CodeAPIError, 5},
+		{"CloudError 404", fmt.Errorf("get balancer: %w", clierrors.Cloud("nlb", 404, "no such balancer")), nil, clierrors.CodeNotFound, 4},
+		{"CloudError 429", clierrors.Cloud("secret", 429, "slow down"), nil, clierrors.CodeAPIRateLimited, 5},
+		{"CloudError 499 instance type", clierrors.Cloud("container-apps", 499, "Instance type by resources not found"), nil, clierrors.CodeUsage, 1},
+		{"CloudError 499 missing app", clierrors.Cloud("container-apps", 499, "Serverless with name app is not found"), nil, clierrors.CodeNotFound, 4},
 		// Ответа нет — сеть.
 		{"сеть", fmt.Errorf("vpc request failed: %w", &url.Error{Op: "Get", URL: "https://vpc.api.cloud.ru", Err: &net.OpError{Op: "dial", Err: errors.New("refused")}}), nil, clierrors.CodeAPIUnreachable, 1},
 		{"DNS", &net.DNSError{Err: "no such host", Name: "x"}, nil, clierrors.CodeAPIUnreachable, 1},
