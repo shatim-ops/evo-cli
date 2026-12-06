@@ -1,6 +1,6 @@
 ### Миграция
 
-- **Container Apps HTTP 499 `Instance type by resources not found` возвращает `USAGE` и код выхода 1.**
+- **Container Apps HTTP 499 `Instance type by resources not found` возвращает `USAGE` и код выхода 1 (D131).**
   Было: `NOT_FOUND` (код выхода 4) без подсказки о допустимой конфигурации ресурсов.
   Стало: `USAGE` (код выхода 1) с подсказкой выбрать поддерживаемую пару vCPU и RAM (по умолчанию `0.1` / `256Mi`).
   Что поменять: если скрипты обрабатывали отказ неподдерживаемой пары `--cpu`/`--memory` в `evo ca deploy` / `ca_deploy` по `reason == "NOT_FOUND"` или коду 4, проверять `reason == "USAGE"` и код 1. Отсутствующее приложение при HTTP 499 по-прежнему возвращает `NOT_FOUND` (код 4).

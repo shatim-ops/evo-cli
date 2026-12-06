@@ -54,7 +54,7 @@ func errNoBootImage() error {
 	return &MissingSettingError{Arg: "image", ce: clerrors.New(clerrors.CodeConfigInvalid,
 		i18n.T("no boot image: image and image_id are not set", "не задан образ: нет ни image, ни image_id"),
 		i18n.T("Set image (a name from 'evo image list') or image_id in .evo.yaml ('evo init' picks one), or pass image in the call.",
-			"Задайте image (имя из 'evo image list') или image_id в .evo.yaml ('evo init' выберет образ сам) или передайте флаг --image."))}
+			"Задайте image (имя из 'evo image list') или image_id в .evo.yaml ('evo init' выберет образ сам) или передайте image в вызове."))}
 }
 
 func errNoZone() error { return NoZoneError("region") }

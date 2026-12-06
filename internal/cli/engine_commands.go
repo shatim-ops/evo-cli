@@ -136,9 +136,39 @@ func callEngineTool(cmd *cobra.Command, tool string, args map[string]any, c *too
 		return text, nil
 	}
 	if c.Err != nil {
-		return text, withAnswerDetails(c.Err, text, tool)
+		return text, cliMissingBootImageHint(withAnswerDetails(c.Err, text, tool), text)
 	}
-	return text, toolError(text, commandHints(cmd, nil))
+	return text, cliMissingBootImageHint(toolError(text, commandHints(cmd, nil)), text)
+}
+
+// cliMissingBootImageHint replaces the engine's MCP-safe boot-image argument
+// hint with the CLI --image flag hint for human CLI output (without --json),
+// preserving the argument name in --json and MCP (D48).
+func cliMissingBootImageHint(err error, text string) error {
+	if flagJSON {
+		return err
+	}
+	if engine.MissingSetting(err) != "image" && !answerHasMissing(text, "image") {
+		return err
+	}
+	var ce *clerrors.CLIError
+	if stderrors.As(err, &ce) {
+		ce.Hint = i18n.T(
+			"Set image (a name from 'evo image list') or image_id in .evo.yaml ('evo init' picks one), or pass --image.",
+			"Задайте image (имя из 'evo image list') или image_id в .evo.yaml ('evo init' выберет образ сам) или передайте флаг --image.",
+		)
+	}
+	return err
+}
+
+func answerHasMissing(text, arg string) bool {
+	missing, _ := parseObject(text)["missing"].([]any)
+	for _, a := range missing {
+		if s, _ := a.(string); s == arg {
+			return true
+		}
+	}
+	return false
 }
 
 // A cancellation with VM details still has the original interrupt message
