@@ -221,7 +221,7 @@ func validateDNSZoneDomain(domain string) error {
 				"Добавьте завершающую точку в конце домена, например 'example.com.'."))
 	}
 	bare := strings.TrimSuffix(domain, ".")
-	if bare == "" || invalidDNSOwner(bare) {
+	if invalidDNSZoneBare(bare) {
 		return clierrors.New(clierrors.CodeUsage,
 			i18n.T("invalid DNS zone domain: expected an FQDN ending with a trailing dot '.' (e.g. 'example.com.')",
 				"некорректное имя DNS-зоны (domain): нужен FQDN с завершающей точкой '.' (например, 'example.com.')"),
@@ -229,6 +229,21 @@ func validateDNSZoneDomain(domain string) error {
 				"Укажите корректный домен с завершающей точкой '.', например 'example.com.'."))
 	}
 	return nil
+}
+
+// invalidDNSZoneBare rejects empty domains, control/space characters, empty
+// labels (including a second trailing dot after stripping one '.'), labels
+// outside 1..63 bytes, and names exceeding 253 bytes without the trailing dot.
+func invalidDNSZoneBare(bare string) bool {
+	if bare == "" || len(bare) > 253 || invalidDNSOwner(bare) {
+		return true
+	}
+	for _, label := range strings.Split(bare, ".") {
+		if len(label) < 1 || len(label) > 63 {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Registry) planDnsZoneCreate(ctx context.Context, args map[string]any) (*Plan, error) {

@@ -468,3 +468,92 @@ func TestBilling_MoreServicesThanLimitTruncatesAndKeepsFullTotal(t *testing.T) {
 		})
 	}
 }
+
+// billing_finops sets by_service_truncated when >12 services exist and sets
+// anomalies_truncated only when >12 anomalies exist (independent counts).
+func TestBillingFinops_TruncatesServicesAndAnomaliesIndependently(t *testing.T) {
+	t.Setenv("CLOUDRU_AGREEMENT_ID", "")
+	const totalServices = maxBreakdown + 3 // 15 services -> by_service_truncated = 3
+
+	buildBody := func(amounts func(i int) float64) string {
+		var rows []string
+		for i := 1; i <= totalServices; i++ {
+			amt := amounts(i)
+			rows = append(rows, fmt.Sprintf(`{"servname":"Service-%02d","amount":%.2f,"amount_nds":%.2f}`, i, amt, amt*1.2))
+		}
+		return `{"consumptions":[` + strings.Join(rows, ",") + `]}`
+	}
+
+	makeRegistry := func(prevBody, curBody string) *Registry {
+		calls := &[]url.Values{}
+		old := httpretry.DefaultBase
+		httpretry.DefaultBase = fakeBilling{
+			status: 200,
+			byStart: map[string]string{
+				"2026-09-29T00:00:00Z": prevBody,
+				"2026-10-01T00:00:00Z": curBody,
+			},
+			mu:    &sync.Mutex{},
+			calls: calls,
+		}
+		t.Cleanup(func() { httpretry.DefaultBase = old })
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			var buf bytes.Buffer
+			return &engine.Engine{
+				Config:  config.Config{ProjectID: addonProject, KeyID: "k", Secret: "s"},
+				Auth:    staticToken{},
+				Printer: output.NewWithWriter(&buf, output.ModeText, false),
+			}, nil
+		})
+		r.SetStateDir(t.TempDir())
+		return r
+	}
+
+	t.Run("more than 12 services with at most 12 anomalies omits anomalies_truncated", func(t *testing.T) {
+		prev := buildBody(func(int) float64 { return 10 })
+		cur := buildBody(func(i int) float64 {
+			if i <= 2 {
+				return 30 // only 2 anomalies (>1.5x and >1 RUB delta)
+			}
+			return 10
+		})
+		r := makeRegistry(prev, cur)
+		m, text, isErr := callNamed(t, r, "billing_finops", map[string]any{"start": "2026-10-01", "end": "2026-10-02"})
+		if isErr {
+			t.Fatalf("billing_finops error: %s", text)
+		}
+		if m["by_service_truncated"] != float64(3) {
+			t.Errorf("by_service_truncated = %v, want 3: %s", m["by_service_truncated"], text)
+		}
+		if _, hasAnomTrunc := m["anomalies_truncated"]; hasAnomTrunc {
+			t.Errorf("anomalies_truncated should be omitted when <=12 anomalies exist, got %v: %s", m["anomalies_truncated"], text)
+		}
+		if anoms, _ := m["anomalies"].([]any); len(anoms) != 2 {
+			t.Errorf("len(anomalies) = %d, want 2: %s", len(anoms), text)
+		}
+	})
+
+	t.Run("more than 12 anomalies sets anomalies_truncated by anomaly count", func(t *testing.T) {
+		prev := buildBody(func(i int) float64 {
+			if i == totalServices {
+				return 30 // 15th service stays flat, so 14 anomalies total
+			}
+			return 10
+		})
+		cur := buildBody(func(int) float64 { return 30 })
+		r := makeRegistry(prev, cur)
+		m, text, isErr := callNamed(t, r, "billing_finops", map[string]any{"start": "2026-10-01", "end": "2026-10-02"})
+		if isErr {
+			t.Fatalf("billing_finops error: %s", text)
+		}
+		if m["by_service_truncated"] != float64(3) {
+			t.Errorf("by_service_truncated = %v, want 3: %s", m["by_service_truncated"], text)
+		}
+		if m["anomalies_truncated"] != float64(2) {
+			t.Errorf("anomalies_truncated = %v, want 2 (14 anomalies - 12): %s", m["anomalies_truncated"], text)
+		}
+		if anoms, _ := m["anomalies"].([]any); len(anoms) != maxBreakdown {
+			t.Errorf("len(anomalies) = %d, want %d: %s", len(anoms), maxBreakdown, text)
+		}
+	})
+}

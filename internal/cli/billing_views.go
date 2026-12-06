@@ -149,7 +149,7 @@ func billingHelpNoteEN(tool string) string {
 			"For a full breakdown, narrow the filter (--project-id, a shorter --start/--end range) or export details in the Cloud.ru web console."
 	case "billing_finops":
 		return "\n\nThe by_service breakdown and anomalies list are capped at the top 12 items. " +
-			"When more than 12 services exist, by_service_truncated (and anomalies_truncated) reports how many are omitted, while total_cost and total_cost_with_nds still sum all consumption rows in the period. " +
+			"When more than 12 services exist, by_service_truncated reports how many services are omitted; when more than 12 anomalies exist, anomalies_truncated reports how many anomalies are omitted, while total_cost and total_cost_with_nds still sum all consumption rows in the period. " +
 			"For a full breakdown, narrow the filter (--project-id, a shorter --start/--end range or --days) or export details in the Cloud.ru web console."
 	}
 	return ""

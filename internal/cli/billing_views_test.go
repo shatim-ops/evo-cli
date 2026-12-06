@@ -224,6 +224,15 @@ func TestBillingHelp_ExplainsLimitTruncationTotalAndFullBreakdown(t *testing.T) 
 					t.Errorf("%s billing %s --help missing %q:\n%s", tc.lang, sub, w, out)
 				}
 			}
+			if sub == "finops" {
+				wantAnom := "when more than 12 anomalies exist, anomalies_truncated"
+				if tc.lang == i18n.RU {
+					wantAnom = "если аномалий больше 12, поле anomalies_truncated"
+				}
+				if !strings.Contains(out, wantAnom) {
+					t.Errorf("%s billing finops --help missing %q:\n%s", tc.lang, wantAnom, out)
+				}
+			}
 		}
 	}
 
