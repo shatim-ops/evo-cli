@@ -5,12 +5,14 @@
 package tools
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"testing"
 	"testing/iotest"
 
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // pg_list and the pg_create name check depend on the same collection.
@@ -193,5 +195,225 @@ func TestClusterListAndCreateRequireCompleteHTTPBody(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// GA191-7 / RED-test «Список кластеров»: verify every raw cluster list shape
+// (omitted field, null array, empty array, null item, unnamed item, null body,
+// null cursor), valid two-page continuation reading the second item, and broken
+// continuation pages across Kafka, Redis, and PostgreSQL (list, create, and
+// --allow-project cluster membership checks), guaranteeing zero dependent writes
+// on any incomplete or contract-violating page.
+func TestClusterListContract_AllServicesAllForms(t *testing.T) {
+	for _, service := range []string{"kafka", "redis", "pg"} {
+		for _, action := range []string{"list", "create"} {
+			for _, tc := range []struct {
+				name       string
+				pages      []string
+				stat2      int
+				wantErr    string // "", "API_ERROR", "USAGE"
+				wantCount  int    // expected items for list when wantErr == ""
+				wantWrites int    // expected POST writes for create
+			}{
+				{name: "omitted field", pages: []string{`{}`}, wantCount: 0, wantWrites: 1},
+				{name: "null array", pages: []string{`{"clusters":null}`}, wantErr: "API_ERROR"},
+				{name: "empty array", pages: []string{`{"clusters":[]}`}, wantCount: 0, wantWrites: 1},
+				{name: "null element", pages: []string{`{"clusters":[null]}`}, wantErr: "API_ERROR"},
+				{
+					name:       "unnamed element",
+					pages:      []string{`{"clusters":[{"id":"only-id"}]}`},
+					wantErr:    map[bool]string{true: "API_ERROR", false: ""}[service == "pg" || action == "create"],
+					wantCount:  1,
+					wantWrites: 0,
+				},
+				{name: "null body", pages: []string{`null`}, wantErr: "API_ERROR"},
+				{name: "null cursor", pages: []string{`{"clusters":[],"next_page_token":null}`}, wantErr: "API_ERROR"},
+				{
+					name: "valid two pages reads second item",
+					pages: []string{
+						`{"clusters":[{"id":"c1","name":"first"}],"next_page_token":"p2"}`,
+						`{"clusters":[{"id":"c2","name":"requested"}]}`,
+					},
+					wantErr:   map[string]string{"list": "", "create": "USAGE"}[action],
+					wantCount: 2,
+				},
+				{
+					name: "broken second page 206",
+					pages: []string{
+						`{"clusters":[{"id":"c1","name":"first"}],"next_page_token":"p2"}`,
+						`{"clusters":[]}`,
+					},
+					stat2:   http.StatusPartialContent,
+					wantErr: "API_ERROR",
+				},
+				{
+					name: "broken second page 404",
+					pages: []string{
+						`{"clusters":[{"id":"c1","name":"first"}],"next_page_token":"p2"}`,
+						`{"message":"not found"}`,
+					},
+					stat2:   http.StatusNotFound,
+					wantErr: "API_ERROR",
+				},
+			} {
+				t.Run(service+"/"+action+"/"+tc.name, func(t *testing.T) {
+					var pages, writes int
+					catalogue := pgCatalogue(`{"versions":[{"id":"v17","name":"17"}]}`)
+					fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+						if r.URL.Path != "/v1/clusters" {
+							return catalogue(w, r)
+						}
+						if r.Method != http.MethodGet {
+							writes++
+							return dbaasCreateOK(w, r)
+						}
+						pages++
+						if pages > len(tc.pages) {
+							t.Fatalf("extra page %d", pages)
+						}
+						if pages == 2 {
+							if tok := r.URL.Query().Get("page_token"); tok != "p2" {
+								t.Errorf("page 2 token = %q, want p2", tok)
+							}
+							if tc.stat2 != 0 {
+								w.WriteHeader(tc.stat2)
+							}
+						}
+						io.WriteString(w, tc.pages[pages-1])
+						return true
+					}}
+					args := map[string]any{}
+					if action == "create" {
+						args = map[string]any{"name": "requested", "cpu": 2, "ram": 4, "confirmed": true}
+						if service == "pg" {
+							args = map[string]any{"name": "requested", "version": "17", "specification_id": "std", "subnet_id": "sn-1", "confirmed": true}
+						}
+					}
+					got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), service+"_"+action, args)
+					if pages != len(tc.pages) {
+						t.Errorf("pages=%d, want %d", pages, len(tc.pages))
+					}
+					wantWrites := 0
+					if action == "create" && tc.wantErr == "" {
+						wantWrites = tc.wantWrites
+					}
+					if writes != wantWrites {
+						t.Errorf("writes=%d, want %d (result=%s)", writes, wantWrites, raw)
+					}
+					if tc.wantErr != "" {
+						if !failed || got["reason"] != tc.wantErr || got["clusters"] != nil {
+							t.Fatalf("failed=%v reason=%v clusters=%v; want error %s (%s)", failed, got["reason"], got["clusters"], tc.wantErr, raw)
+						}
+						if tc.wantErr == "USAGE" && got["existing_id"] != "c2" {
+							t.Errorf("taken name on page 2: existing_id=%v, want c2 (%s)", got["existing_id"], raw)
+						}
+						return
+					}
+					if failed {
+						t.Fatalf("unexpected error: %s", raw)
+					}
+					if action == "list" {
+						rows, ok := got["clusters"].([]any)
+						if !ok || len(rows) != tc.wantCount {
+							t.Fatalf("clusters=%v, want %d (%s)", got["clusters"], tc.wantCount, raw)
+						}
+						if tc.wantCount == 2 {
+							second, _ := rows[1].(map[string]any)
+							if second["id"] != "c2" {
+								t.Errorf("second cluster=%v, want c2", second)
+							}
+						}
+					}
+				})
+			}
+		}
+	}
+
+	// Project-bound membership check (--allow-project): an incomplete cluster
+	// list stops kafka_delete / redis_delete before any DELETE write.
+	for _, service := range []string{"kafka", "redis"} {
+		for _, tc := range []struct {
+			name  string
+			pages []string
+			stat2 int
+		}{
+			{"null body", []string{`null`}, 0},
+			{"null array", []string{`{"clusters":null}`}, 0},
+			{"null element", []string{`{"clusters":[null]}`}, 0},
+			{"null cursor", []string{`{"clusters":[],"next_page_token":null}`}, 0},
+			{"broken second page 206", []string{
+				fmt.Sprintf(`{"clusters":[{"id":%q,"name":"mine"}],"next_page_token":"p2"}`, resMine),
+				`{"clusters":[]}`,
+			}, http.StatusPartialContent},
+		} {
+			t.Run("bound/"+service+"_delete/"+tc.name, func(t *testing.T) {
+				var pages, deletes int
+				fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+					switch {
+					case r.Method == http.MethodDelete:
+						deletes++
+						w.WriteHeader(http.StatusOK)
+						io.WriteString(w, `{"id":"op-1"}`)
+					case r.Method == http.MethodGet && r.URL.Path == "/v1/clusters":
+						pages++
+						if pages == 2 && tc.stat2 != 0 {
+							w.WriteHeader(tc.stat2)
+						}
+						io.WriteString(w, tc.pages[pages-1])
+					case r.Method == http.MethodGet && r.URL.Path == "/v1/clusters/"+resMine:
+						fmt.Fprintf(w, `{"id":%q,"name":"mine","status":"READY"}`, resMine)
+					default:
+						return false
+					}
+					return true
+				}}
+				r := ownerRegistry(t, &ownerFake{}, true, ownProject)
+				httpretry.DefaultBase = fake
+				got, raw, failed := callNamed(t, r, service+"_delete", map[string]any{"cluster_id": resMine, "confirmed": true})
+				if !failed || got["reason"] != "API_ERROR" || deletes != 0 || pages != len(tc.pages) {
+					t.Fatalf("failed=%v reason=%v deletes=%d pages=%d (%s)", failed, got["reason"], deletes, pages, raw)
+				}
+			})
+		}
+	}
+}
+
+func TestPgBackupCreate_UnnamedBackupRefusesCreate(t *testing.T) {
+	faultToolsIsolate(t)
+	w := &pgBackupWorld{
+		cluster:   faultPGCluster,
+		operation: "op-1",
+		before:    []map[string]any{{"id": "b-unnamed", "status": "READY"}},
+	}
+	r := raRegistry(t, w, provision.NewCloudRuAdapter(&http.Client{Transport: w}, ""), nil)
+	got, raw, failed := callNamed(t, r, "pg_backup_create", map[string]any{"name": "nightly", "cluster_id": faultPGCluster, "confirmed": true})
+	if !failed || got["reason"] != "API_ERROR" || w.posts != 0 {
+		t.Fatalf("unnamed backup must fail closed with 0 POSTs: failed=%v reason=%v posts=%d (%s)", failed, got["reason"], w.posts, raw)
+	}
+}
+
+func TestCaDeploy_LostCreateUnnamedAppStaysAmbiguous(t *testing.T) {
+	var posts, lists int
+	fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Host != "containers.api.cloud.ru" || r.URL.Path != "/v2/containers" {
+			return false
+		}
+		if r.Method == http.MethodPost {
+			posts++
+			w.WriteHeader(http.StatusInternalServerError)
+			io.WriteString(w, `{"message":"gateway lost reply"}`)
+			return true
+		}
+		lists++
+		io.WriteString(w, `{"data":[{"id":"app-1"}]}`)
+		return true
+	}}
+	got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), "ca_deploy", map[string]any{
+		"name":      "my-app",
+		"image":     "nginx:alpine",
+		"confirmed": true,
+	})
+	if !failed || posts != 1 || lists != 1 || got["warning"] == nil || got["status"] == "creating" {
+		t.Fatalf("unnamed container row must keep recovery ambiguous: failed=%v posts=%d lists=%d (%s)", failed, posts, lists, raw)
 	}
 }

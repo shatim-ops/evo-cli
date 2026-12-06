@@ -7,9 +7,11 @@ package pager
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // Повтор токена обрывает список. Это не конец выборки: ошибка, и запросов
@@ -102,5 +104,32 @@ func TestObjectPageAliases(t *testing.T) {
 		} else if err == nil || rows != nil || next != "" {
 			t.Fatalf("ambiguous aliases: %v %q %v", rows, next, err)
 		}
+	}
+}
+
+func TestNoNewItemsRussianParameterNames(t *testing.T) {
+	defer i18n.SetLang(i18n.Lang())
+	i18n.SetLang(i18n.RU)
+	for _, tc := range []struct {
+		name  string
+		read  int
+		total int
+		want  string
+	}{
+		{"unknown total", 10, -1, "страница повторяет уже прочитанные объекты (10): сервер игнорирует offset или page_token"},
+		{"known total", 10, 25, "страница повторяет уже прочитанные объекты (10 из 25): сервер игнорирует offset или page_token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := NoNewItems(tc.read, tc.total)
+			if clierrors.Reason(err) != clierrors.CodeAPIError {
+				t.Fatalf("reason = %q, want %q", clierrors.Reason(err), clierrors.CodeAPIError)
+			}
+			if !strings.Contains(err.Message, tc.want) {
+				t.Errorf("message = %q, want substring %q", err.Message, tc.want)
+			}
+			if strings.Contains(err.Message, "токен страницы") {
+				t.Errorf("message mixes offset with translated token phrase: %q", err.Message)
+			}
+		})
 	}
 }

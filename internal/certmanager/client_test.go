@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 )
 
 // L-17 (аудит релиза): API отказывает в списке версий без pageSize —
@@ -67,5 +69,71 @@ func TestVersions_RepeatedTokenIsError(t *testing.T) {
 	out, err := New("tok", "p", srv.URL).Versions(context.Background(), "c-1")
 	if err == nil || n != 2 {
 		t.Fatalf("requests %d, err %v, out %v", n, err, out)
+	}
+}
+
+func TestCertListAndVersions_PageShapes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		body   string
+		status int
+		want   int
+	}{
+		{"omitted field", `{}`, 200, 0},
+		{"empty array", `{"certificates":[]}`, 200, 0},
+		{"valid item", `{"certificates":[{"id":"c1","name":"tls"}]}`, 200, 1},
+		{"null array", `{"certificates":null}`, 200, -1},
+		{"null element", `{"certificates":[null]}`, 200, -1},
+		{"null body", `null`, 200, -1},
+		{"null cursor", `{"certificates":[],"nextPageToken":null}`, 200, -1},
+		{"unexpected cursor", `{"certificates":[],"nextPageToken":"p2"}`, 200, -1},
+		{"partial HTTP 206", `{"certificates":[]}`, http.StatusPartialContent, -1},
+	} {
+		t.Run("list/"+tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			got, err := New("tok", "p", srv.URL).List(context.Background(), ListOptions{})
+			if tc.want < 0 {
+				if got != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Fatalf("got=%v err=%v, want nil and API_ERROR", got, err)
+				}
+			} else if err != nil || len(got) != tc.want {
+				t.Fatalf("got=%v err=%v, want %d", got, err, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		body2 string
+		stat2 int
+	}{
+		{"null body on page 2", `null`, 200},
+		{"null array on page 2", `{"versions":null}`, 200},
+		{"null row on page 2", `{"versions":[null]}`, 200},
+		{"null cursor on page 2", `{"versions":[],"nextPageToken":null}`, 200},
+		{"partial HTTP 206 on page 2", `{"versions":[]}`, http.StatusPartialContent},
+		{"404 on page 2", `{"message":"gone"}`, http.StatusNotFound},
+	} {
+		t.Run("versions/"+tc.name, func(t *testing.T) {
+			reads := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reads++
+				if reads == 1 {
+					io.WriteString(w, `{"versions":[{"id":"v1"}],"nextPageToken":"p2"}`)
+					return
+				}
+				w.WriteHeader(tc.stat2)
+				io.WriteString(w, tc.body2)
+			}))
+			defer srv.Close()
+			out, err := New("tok", "p", srv.URL).Versions(context.Background(), "c-1")
+			if reads != 2 || out != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+				t.Fatalf("reads=%d out=%v err=%v, want 2 reads, nil, API_ERROR", reads, out, err)
+			}
+		})
 	}
 }

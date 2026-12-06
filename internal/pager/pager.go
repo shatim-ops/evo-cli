@@ -216,10 +216,10 @@ func EmptyPage(read, total int) *clierrors.CLIError {
 func NoNewItems(read, total int) *clierrors.CLIError {
 	if total < 0 {
 		return Incomplete(i18n.Tf("a page repeats items already read (%d), the server ignores the offset or the page token",
-			"страница повторяет уже прочитанные объекты (%d): сервер игнорирует offset или токен страницы", read))
+			"страница повторяет уже прочитанные объекты (%d): сервер игнорирует offset или page_token", read))
 	}
 	return Incomplete(i18n.Tf("a page repeats items already read (%d of %d), the server ignores the offset or the page token",
-		"страница повторяет уже прочитанные объекты (%d из %d): сервер игнорирует offset или токен страницы", read, total))
+		"страница повторяет уже прочитанные объекты (%d из %d): сервер игнорирует offset или page_token", read, total))
 }
 
 // PageStatus accepts a complete page only at HTTP 200. On a continuation,
