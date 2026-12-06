@@ -101,7 +101,7 @@ func TestCloudKnown_ContainerApps499InstanceType(t *testing.T) {
 		{
 			lang:        i18n.RU,
 			wantMsg:     "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: «Instance type by resources not found»",
-			wantHintSub: "--cpu 0.1 и --memory 256Mi",
+			wantHintSub: "cpu=0.1, memory=256Mi",
 		},
 	} {
 		t.Run(tc.lang, func(t *testing.T) {
@@ -127,6 +127,12 @@ func TestCloudKnown_ContainerApps499InstanceType(t *testing.T) {
 			if !strings.Contains(cliErr.Hint, tc.wantHintSub) {
 				t.Errorf("Hint = %q, want substring %q", cliErr.Hint, tc.wantHintSub)
 			}
+			if !strings.Contains(cliErr.Hint, "https://cloud.ru/docs/container-apps-evolution/ug/topics/quickstart") {
+				t.Errorf("Hint = %q, want quickstart documentation URL", cliErr.Hint)
+			}
+			if strings.Contains(cliErr.Hint, "--cpu") || strings.Contains(cliErr.Hint, "--memory") {
+				t.Errorf("Hint = %q, must not leak CLI flags --cpu/--memory", cliErr.Hint)
+			}
 			var ce *CloudError
 			if !stderrors.As(err, &ce) || ce.Service != "container-apps" || ce.Status != 499 {
 				t.Errorf("unwrapped CloudError = %+v, want container-apps 499", ce)
@@ -134,18 +140,45 @@ func TestCloudKnown_ContainerApps499InstanceType(t *testing.T) {
 		})
 	}
 
-	// Other container-apps 499 responses (missing app) stay unwrapped *CloudError
-	// so callers still classify them as NOT_FOUND.
-	t.Run("other-499-stays-unwrapped", func(t *testing.T) {
+	t.Run("case-and-whitespace-exact-match", func(t *testing.T) {
 		i18n.SetLang(i18n.EN)
-		err := Cloud("container-apps", 499, "Serverless with name app is not found")
+		err := Cloud("container-apps", 499, "  instance type by resources not found \n")
+		var cliErr *CLIError
+		if !stderrors.As(err, &cliErr) || cliErr.Code != CodeUsage || ExitCode(err) != ExitGeneral {
+			t.Fatalf("expected USAGE/1 for trimmed exact match, got %v", err)
+		}
+	})
+
+	t.Run("substring-wrapper-does-not-get-usage", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		err := Cloud("container-apps", 499, "upstream: Instance type by resources not found; retry later")
 		var cliErr *CLIError
 		if stderrors.As(err, &cliErr) {
-			t.Fatalf("expected plain *CloudError for missing app 499, got *CLIError: %+v", cliErr)
+			t.Fatalf("expected non-exact 499 substring not to match USAGE rule, got *CLIError: %+v", cliErr)
 		}
 		var ce *CloudError
 		if !stderrors.As(err, &ce) || ce.Status != 499 {
 			t.Fatalf("expected *CloudError 499, got %T (%v)", err, err)
+		}
+	})
+
+	// Other container-apps 499 responses stay unwrapped *CloudError so callers
+	// classify missing apps as NOT_FOUND and unexpected responses as API_ERROR.
+	t.Run("other-499-stays-unwrapped", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		for _, body := range []string{
+			"Serverless with name app is not found",
+			"499 Unexpected status",
+		} {
+			err := Cloud("container-apps", 499, body)
+			var cliErr *CLIError
+			if stderrors.As(err, &cliErr) {
+				t.Fatalf("body %q: expected plain *CloudError, got *CLIError: %+v", body, cliErr)
+			}
+			var ce *CloudError
+			if !stderrors.As(err, &ce) || ce.Status != 499 {
+				t.Fatalf("body %q: expected *CloudError 499, got %T (%v)", body, err, err)
+			}
 		}
 	})
 }

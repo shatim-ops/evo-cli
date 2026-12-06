@@ -15,7 +15,7 @@ import (
 type cloudKnownRule struct {
 	service string
 	status  int
-	needle  string // case-insensitive substring of the cloud response body
+	exact   string // case-insensitive exact match of the trimmed cloud response body
 	code    string
 	hint    func() string
 }
@@ -24,19 +24,19 @@ var cloudKnown = []cloudKnownRule{
 	{
 		service: "container-apps",
 		status:  499,
-		needle:  "instance type by resources not found",
+		exact:   "instance type by resources not found",
 		code:    CodeUsage,
 		hint:    caInstanceTypeHint,
 	},
 }
 
 func matchCloudKnown(service string, status int, body string) (code, hint string, ok bool) {
-	lower := strings.ToLower(body)
+	trimmed := strings.TrimSpace(body)
 	for _, r := range cloudKnown {
 		if r.service != service || r.status != status {
 			continue
 		}
-		if r.needle != "" && !strings.Contains(lower, r.needle) {
+		if r.exact != "" && !strings.EqualFold(trimmed, r.exact) {
 			continue
 		}
 		h := ""
@@ -50,7 +50,7 @@ func matchCloudKnown(service string, status int, body string) (code, hint string
 
 func caInstanceTypeHint() string {
 	return i18n.T(
-		"Container Apps accepts only fixed vCPU and RAM pairs (default: cpu=0.1, memory=256Mi). Pick a supported cpu and memory pair in the Cloud.ru Container Apps documentation: https://cloud.ru/docs/container-apps-evolution",
-		"Container Apps принимает только фиксированные пары vCPU и RAM (по умолчанию --cpu 0.1 и --memory 256Mi). Выберите допустимую пару --cpu и --memory по документации Cloud.ru Container Apps: https://cloud.ru/docs/container-apps-evolution",
+		"Container Apps accepts only fixed vCPU and RAM pairs (default: cpu=0.1, memory=256Mi). Pick a supported cpu and memory pair in the Cloud.ru Container Apps documentation: https://cloud.ru/docs/container-apps-evolution/ug/topics/quickstart",
+		"Container Apps принимает только фиксированные пары vCPU и RAM (по умолчанию cpu=0.1, memory=256Mi). Выберите допустимую пару параметров cpu и memory по документации Cloud.ru Container Apps: https://cloud.ru/docs/container-apps-evolution/ug/topics/quickstart",
 	)
 }
