@@ -414,6 +414,25 @@ func (r *rewriteOnRead) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// chmodOnRead changes a file's permissions while waiting for confirmation.
+type chmodOnRead struct {
+	path, answer string
+	mode         fs.FileMode
+	done         bool
+}
+
+func (r *chmodOnRead) Read(p []byte) (int, error) {
+	if !r.done {
+		r.done = true
+		if err := os.Chmod(r.path, r.mode); err != nil {
+			return 0, err
+		}
+	}
+	n := copy(p, r.answer)
+	r.answer = r.answer[n:]
+	return n, nil
+}
+
 // The mode of a file that is there is kept; a new file is 0600. A symbolic
 // link is not written through.
 func TestAgentSetup_ModeAndSymlink(t *testing.T) {
@@ -1523,6 +1542,152 @@ func TestAgentSetup_OpenCode(t *testing.T) {
 				t.Errorf("opencode.jsonc mode after text --force --yes = %04o, want 0600", st.Mode().Perm())
 			}
 		}
+
+		// Source 0644 (not 0600) + target 0755 + BaseCopiedEnv must strip group,
+		// other, and owner execute bits so opencode.jsonc ends up strictly 0600.
+		setupAgent(t)
+		putFile(t, "opencode.json", privJSON, 0o600)
+		putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod("opencode.json", 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod("opencode.jsonc", 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		code, stdout, stderr = runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--yes")
+		if code != 0 || strings.Contains(stdout+stderr, canary) {
+			t.Fatalf("0644 source + 0755 target --force --yes: exit %d:\nstdout:\n%sstderr:\n%s", code, stdout, stderr)
+		}
+		if runtime.GOOS != "windows" {
+			st, err := os.Stat("opencode.jsonc")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Mode().Perm() != 0o600 {
+				t.Errorf("opencode.jsonc mode with 0644 source and 0755 target = %04o, want strictly 0600", st.Mode().Perm())
+			}
+		}
+
+		// Re-tightening permissions in write(): if opencode.json is narrowed from
+		// 0644 to 0600 between preview read and confirmation write while copying
+		// non-env user keys, opencode.jsonc must still be written as 0600.
+		if runtime.GOOS != "windows" {
+			setupAgent(t)
+			disabledJSON := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"manual\"],\n        \"disabled\": true\n      }\n    }\n  }\n}\n")
+			putFile(t, "opencode.json", disabledJSON, 0o600)
+			putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
+			if err := os.Chmod("opencode.json", 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod("opencode.jsonc", 0o644); err != nil {
+				t.Fatal(err)
+			}
+			confirm.StdinIsTTY = func() bool { return true }
+			oldIn := confirm.Stdin
+			t.Cleanup(func() { confirm.Stdin = oldIn })
+			confirm.Stdin = &chmodOnRead{path: "opencode.json", mode: 0o600, answer: "y\n"}
+			code, _, stderr = runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--force")
+			if code != 0 {
+				t.Fatalf("interactive --force with source chmod 0644->0600: exit %d:\n%s", code, stderr)
+			}
+			st, err := os.Stat("opencode.jsonc")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Mode().Perm() != 0o600 {
+				t.Errorf("opencode.jsonc mode after source narrowed during prompt = %04o, want 0600", st.Mode().Perm())
+			}
+		}
+	})
+
+	// Neighboring MCP servers whose env/environment fields appear in diff
+	// context must have their values redacted in all previews (--dry-run,
+	// --json, --force, conflict refusal) while staying untouched on disk.
+	t.Run("neighbor_server_env_redacted_in_diff_context", func(t *testing.T) {
+		const envSecret = "canary-neighbor-env-secret"
+		const environmentSecret = "canary-neighbor-environment-secret"
+
+		// 1. Adding evo next to a neighboring server with env and environment.
+		setupAgent(t)
+		withNeighbor := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"other\": {\n        \"env\": {\"OTHER_ENV\": \"" + envSecret + "\"},\n        \"environment\": {\"OTHER_KEY\": \"" + environmentSecret + "\"}\n      }\n    }\n  }\n}\n")
+		putFile(t, "opencode.json", withNeighbor, 0o600)
+		for _, tc := range []struct {
+			args     []string
+			wantCode int
+		}{
+			{[]string{"agent", "setup", "--client", "opencode", "--scope", "project", "--dry-run"}, 0},
+			{[]string{"agent", "setup", "--client", "opencode", "--scope", "project", "--dry-run", "--json"}, 0},
+			{[]string{"agent", "setup", "--client", "opencode", "--scope", "project"}, clerrors.ExitConfirmationRequired},
+			{[]string{"agent", "setup", "--client", "opencode", "--scope", "project", "--json"}, clerrors.ExitConfirmationRequired},
+		} {
+			code, stdout, stderr := runCLI(t, "", tc.args...)
+			if code != tc.wantCode {
+				t.Fatalf("add %v: exit %d, want %d:\nstdout:\n%sstderr:\n%s", tc.args, code, tc.wantCode, stdout, stderr)
+			}
+			combined := stdout + stderr
+			if strings.Contains(combined, envSecret) || strings.Contains(combined, environmentSecret) {
+				t.Fatalf("add %v leaked neighboring server secret:\nstdout:\n%sstderr:\n%s", tc.args, stdout, stderr)
+			}
+			if !strings.Contains(combined, "OTHER_ENV") || !strings.Contains(combined, "OTHER_KEY") || !strings.Contains(combined, "[redacted]") {
+				t.Fatalf("add %v expected redacted neighbor env/environment in diff context:\nstdout:\n%sstderr:\n%s", tc.args, stdout, stderr)
+			}
+		}
+		if code, _, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--yes"); code != 0 {
+			t.Fatalf("add --yes with neighbor: exit %d: %s", code, stderr)
+		}
+		onDisk := string(fileBytes(t, "opencode.json"))
+		if !strings.Contains(onDisk, envSecret) || !strings.Contains(onDisk, environmentSecret) {
+			t.Fatalf("add --yes corrupted neighboring server secrets on disk:\n%s", onDisk)
+		}
+
+		// 2. Replacing evo with --force next to a neighboring server whose env
+		// and environment lines fall directly inside the diff context.
+		setupAgent(t)
+		withNeighborAndEvo := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"other\": {\n        \"env\": {\"OTHER_ENV\": \"" + envSecret + "\"},\n        \"environment\": {\"OTHER_KEY\": \"" + environmentSecret + "\"}\n      },\n      \"evo\": {\"type\": \"local\", \"command\": [\"manual\"]}\n    }\n  }\n}\n")
+		putFile(t, "opencode.json", withNeighborAndEvo, 0o600)
+		for _, tc := range []struct {
+			args     []string
+			wantCode int
+		}{
+			{[]string{"agent", "setup", "--client", "opencode", "--scope", "project", "--yes"}, clerrors.ExitGeneral},
+			{[]string{"agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--dry-run"}, 0},
+			{[]string{"agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--dry-run", "--json"}, 0},
+			{[]string{"agent", "setup", "--client", "opencode", "--scope", "project", "--force"}, clerrors.ExitConfirmationRequired},
+			{[]string{"agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--json"}, clerrors.ExitConfirmationRequired},
+		} {
+			code, stdout, stderr := runCLI(t, "", tc.args...)
+			if code != tc.wantCode {
+				t.Fatalf("replace %v: exit %d, want %d:\nstdout:\n%sstderr:\n%s", tc.args, code, tc.wantCode, stdout, stderr)
+			}
+			combined := stdout + stderr
+			if strings.Contains(combined, envSecret) || strings.Contains(combined, environmentSecret) {
+				t.Fatalf("replace %v leaked neighboring server secret:\nstdout:\n%sstderr:\n%s", tc.args, stdout, stderr)
+			}
+			if !strings.Contains(combined, "OTHER_ENV") || !strings.Contains(combined, "OTHER_KEY") || !strings.Contains(combined, "[redacted]") {
+				t.Fatalf("replace %v expected redacted neighbor env/environment in diff context:\nstdout:\n%sstderr:\n%s", tc.args, stdout, stderr)
+			}
+		}
+		if code, _, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--yes"); code != 0 {
+			t.Fatalf("replace --force --yes with neighbor: exit %d: %s", code, stderr)
+		}
+		onDisk = string(fileBytes(t, "opencode.json"))
+		if !strings.Contains(onDisk, envSecret) || !strings.Contains(onDisk, environmentSecret) {
+			t.Fatalf("replace --force --yes corrupted neighboring server secrets on disk:\n%s", onDisk)
+		}
+
+		// 3. Paired conflict refusal when opencode.jsonc has a neighboring server
+		// and opencode.json holds a conflicting evo entry.
+		setupAgent(t)
+		manualBase := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"manual\"]\n      }\n    }\n  }\n}\n")
+		putFile(t, "opencode.json", manualBase, 0o600)
+		putFile(t, "opencode.jsonc", withNeighbor, 0o600)
+		code, stdout, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--yes")
+		combined := stdout + stderr
+		if code != clerrors.ExitGeneral || strings.Contains(combined, envSecret) || strings.Contains(combined, environmentSecret) || !strings.Contains(combined, "OTHER_ENV") || !strings.Contains(combined, "OTHER_KEY") || !strings.Contains(combined, "[redacted]") {
+			t.Fatalf("paired refusal diff leaked or failed to redact neighbor secret: exit %d:\nstdout:\n%sstderr:\n%s", code, stdout, stderr)
+		}
 	})
 
 	// Duplicate keys inside paired opencode.json's evo entry (both direct and
@@ -1545,6 +1710,11 @@ func TestAgentSetup_OpenCode(t *testing.T) {
 				dupJSON: []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"manual\"],\n        \"environment\": {\n          \"LOG_LEVEL\": \"info\",\n          \"LOG_LEVEL\": \"debug\"\n        }\n      }\n    }\n  }\n}\n"),
 				wantKey: `key "LOG_LEVEL" appears twice`,
 			},
+			{
+				name:    "array_entry_with_duplicate_object_key",
+				dupJSON: []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": [\n        {\n          \"a\": 1,\n          \"a\": 2\n        }\n      ]\n    }\n  }\n}\n"),
+				wantKey: `key "a" appears twice`,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				setupAgent(t)
@@ -1561,6 +1731,24 @@ func TestAgentSetup_OpenCode(t *testing.T) {
 					}
 					if !bytes.Equal(fileBytes(t, "opencode.json"), tc.dupJSON) || !bytes.Equal(fileBytes(t, "opencode.jsonc"), emptyJSONC) {
 						t.Fatalf("%v modified files on duplicate key error", args)
+					}
+				}
+
+				// Paired opencode.jsonc itself holding the duplicate key beside valid
+				// opencode.json also refuses with exit 2 and leaves both files untouched.
+				setupAgent(t)
+				putFile(t, "opencode.json", emptyJSONC, 0o600)
+				putFile(t, "opencode.jsonc", tc.dupJSON, 0o600)
+				for _, args := range [][]string{
+					{"agent", "setup", "--client", "opencode", "--scope", "project", "--yes"},
+					{"agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--yes"},
+				} {
+					code, _, stderr := runCLI(t, "", args...)
+					if code != clerrors.ExitAuth || !strings.Contains(stderr, "opencode.jsonc") || !strings.Contains(stderr, tc.wantKey) {
+						t.Fatalf("paired-jsonc %v: exit %d, want exit 2 naming opencode.jsonc %s:\n%s", args, code, tc.wantKey, stderr)
+					}
+					if !bytes.Equal(fileBytes(t, "opencode.json"), emptyJSONC) || !bytes.Equal(fileBytes(t, "opencode.jsonc"), tc.dupJSON) {
+						t.Fatalf("paired-jsonc %v modified files on duplicate key error", args)
 					}
 				}
 

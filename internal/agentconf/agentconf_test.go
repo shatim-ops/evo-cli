@@ -173,6 +173,7 @@ func TestJSON_Refuses(t *testing.T) {
 		{name: "duplicate key of the entry", old: "{\"mcpServers\": {\"evo\": {\n\"env\": {},\n\"env\": {}}}}", want: `key "env" appears twice`, line: 3},
 		{name: "duplicate nested key in environment", old: "{\"mcpServers\": {\"evo\": {\"command\": \"evo\", \"environment\": {\n\"LOG_LEVEL\": \"info\",\n\"LOG_LEVEL\": \"debug\"\n}}}}", want: `key "LOG_LEVEL" appears twice`, line: 3},
 		{name: "duplicate nested key inside array object", old: "{\"mcpServers\": {\"evo\": {\"command\": \"evo\", \"extra\": [{\n\"k\": 1,\n\"k\": 2\n}]}}}", want: `key "k" appears twice`, line: 3},
+		{name: "duplicate nested key when entry is array", old: "{\"mcpServers\": {\"evo\": [{\n\"a\": 1,\n\"a\": 2\n}]}}", want: `key "a" appears twice`, line: 3},
 		{name: "unterminated comment", old: "{ /* x", comments: true, want: "unterminated /* comment", line: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -272,21 +273,57 @@ func TestJSONPaired(t *testing.T) {
 			t.Fatalf("got fromBase=%v err=%v (%+v), want FileError from base", fromBase, err, fe)
 		}
 	})
+
+	t.Run("duplicate nested key when base evo entry is array refused", func(t *testing.T) {
+		target := []byte("{}\n")
+		base := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": [\n        {\n          \"a\": 1,\n          \"a\": 2\n        }\n      ]\n    }\n  }\n}\n")
+		_, fromBase, err := JSONPaired(target, base, true, "mcp.servers", "evo", opencodeEvo, opencodeOwned, true)
+		var fe *FileError
+		if !fromBase || !stderrors.As(err, &fe) || !strings.Contains(fe.Msg, `key "a" appears twice`) {
+			t.Fatalf("got fromBase=%v err=%v (%+v), want FileError from base", fromBase, err, fe)
+		}
+	})
+
+	t.Run("duplicate nested key when target evo entry is array refused", func(t *testing.T) {
+		target := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": [\n        {\n          \"a\": 1,\n          \"a\": 2\n        }\n      ]\n    }\n  }\n}\n")
+		base := []byte("{}\n")
+		_, fromBase, err := JSONPaired(target, base, true, "mcp.servers", "evo", opencodeEvo, opencodeOwned, true)
+		var fe *FileError
+		if fromBase || !stderrors.As(err, &fe) || !strings.Contains(fe.Msg, `key "a" appears twice`) {
+			t.Fatalf("got fromBase=%v err=%v (%+v), want FileError from target", fromBase, err, fe)
+		}
+	})
 }
 
 func TestRedactJSONSecrets(t *testing.T) {
-	in := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\"],\n        \"disabled\": true,\n        \"environment\": {\n          \"APP_TOKEN\": \"canary-secret-123\",\n          \"NESTED\": {\"k\": \"canary-nested\"}\n        }\n      }\n    }\n  }\n}\n")
+	in := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"other\": {\n        \"type\": \"local\",\n        \"command\": [\"other\"],\n        \"env\": {\n          \"OTHER_ENV_SECRET\": \"canary-other-env\"\n        },\n        \"environment\": {\n          \"OTHER_SECRET\": \"canary-other-environment\"\n        }\n      },\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\"],\n        \"disabled\": true,\n        \"environment\": {\n          \"APP_TOKEN\": \"canary-secret-123\",\n          \"NESTED\": {\"k\": \"canary-nested\"}\n        }\n      }\n    }\n  }\n}\n")
 	got := string(RedactJSONSecrets(in, "mcp.servers", "evo", true))
-	if strings.Contains(got, "canary-secret-123") || strings.Contains(got, "canary-nested") {
-		t.Fatalf("secret leaked after redaction:\n%s", got)
+	for _, secret := range []string{"canary-secret-123", "canary-nested", "canary-other-env", "canary-other-environment"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("secret %q leaked after redaction:\n%s", secret, got)
+		}
 	}
-	for _, want := range []string{`"disabled": true`, `"APP_TOKEN": "[redacted]"`, `"NESTED": "[redacted]"`} {
+	for _, want := range []string{
+		`"disabled": true`,
+		`"APP_TOKEN": "[redacted]"`,
+		`"NESTED": "[redacted]"`,
+		`"OTHER_ENV_SECRET": "[redacted]"`,
+		`"OTHER_SECRET": "[redacted]"`,
+	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("redacted output missing %q:\n%s", want, got)
 		}
 	}
 	if _, err := JSON([]byte(got), "mcp.servers", "evo", Entry{{"type", "local"}, {"command", []string{"evo", "mcp"}}}, []string{"type", "command"}, true); err != nil {
 		t.Fatalf("redacted JSON is invalid: %v\n%s", err, got)
+	}
+
+	// Neighboring server secrets are also redacted when the evo entry is absent
+	// (e.g. first-time add diff context).
+	noEvo := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"other\": {\n        \"type\": \"local\",\n        \"command\": [\"other\"],\n        \"env\": {\n          \"SECRET\": \"canary-no-evo\"\n        }\n      }\n    }\n  }\n}\n")
+	gotNoEvo := string(RedactJSONSecrets(noEvo, "mcp.servers", "evo", true))
+	if strings.Contains(gotNoEvo, "canary-no-evo") || !strings.Contains(gotNoEvo, `"SECRET": "[redacted]"`) {
+		t.Fatalf("neighboring server secret not redacted without evo entry:\n%s", gotNoEvo)
 	}
 }
 

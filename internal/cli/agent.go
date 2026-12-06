@@ -730,7 +730,7 @@ func applyAgentChanges(cmd *cobra.Command, printer *output.Printer, c agentClien
 				conflictTarget = ch.path
 			}
 			if !printer.IsJSON() {
-				refusalDiff := agentconf.Diff(ch.path, ch.old, ch.shadowPlain)
+				refusalDiff := ch.diffTo(ch.shadowPlain)
 				fmt.Fprintln(cmd.ErrOrStderr(), strings.Join(refusalDiff, "\n"))
 			}
 			continue
@@ -903,7 +903,7 @@ func readChange(t agentTarget) (agentChange, error) {
 		if pr.BaseConflict && pr.BaseCopiedKeys {
 			perm = tightenPerm(perm, sPerm)
 			if pr.BaseCopiedEnv {
-				perm &= 0o700
+				perm &= 0o600
 			}
 		}
 		ch := agentChange{
@@ -961,7 +961,11 @@ func readUserFile(path string) ([]byte, fs.FileMode, bool, error) {
 }
 
 func (ch agentChange) diff() []string {
-	old, next := ch.old, ch.result.Data
+	return ch.diffTo(ch.result.Data)
+}
+
+func (ch agentChange) diffTo(next []byte) []string {
+	old := ch.old
 	if ch.redact != nil {
 		old = ch.redact(old)
 		next = ch.redact(next)

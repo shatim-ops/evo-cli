@@ -145,34 +145,28 @@ func isSecretMapKey(key string) bool {
 }
 
 // RedactJSONSecrets returns a copy of data with values under secret-bearing
-// map keys ("environment", "env") inside servers.name replaced with
-// "[redacted]" for safe display in diffs and previews. If data is empty or
-// does not contain that entry, data is returned unchanged.
-func RedactJSONSecrets(data []byte, servers, name string, comments bool) []byte {
+// map keys ("environment", "env") anywhere in the JSON document replaced with
+// "[redacted]" for safe display in diffs and previews (including neighboring
+// server entries that appear in diff context). If data is empty, invalid JSON,
+// or contains no such keys, data is returned unchanged.
+func RedactJSONSecrets(data []byte, _, _ string, comments bool) []byte {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return data
 	}
 	body, bom := bytes.CutPrefix(data, []byte("\xef\xbb\xbf"))
-	d, so, em, err := parseJSONTarget(body, servers, name, comments)
-	if err != nil || so == nil || em == nil || d.src[em.valStart] != '{' {
+	src := body
+	if comments {
+		var err error
+		if src, err = stripComments(body); err != nil {
+			return data
+		}
+	}
+	if err := checkJSONObject(src); err != nil {
 		return data
 	}
-	type span struct{ from, to int }
-	var spans []span
-	eo := d.object(em.valStart)
-	for _, mm := range eo.members {
-		if !isSecretMapKey(mm.key) {
-			continue
-		}
-		if d.src[mm.valStart] == '{' {
-			sub := d.object(mm.valStart)
-			for _, sm := range sub.members {
-				spans = append(spans, span{from: sm.valStart, to: sm.valEnd})
-			}
-		} else {
-			spans = append(spans, span{from: mm.valStart, to: mm.valEnd})
-		}
-	}
+	d := &jsonDoc{old: body, src: src, nl: newline(body)}
+	var spans []byteSpan
+	d.collectSecretSpans(d.space(0), &spans)
 	if len(spans) == 0 {
 		return data
 	}
@@ -184,6 +178,40 @@ func RedactJSONSecrets(data []byte, servers, name string, comments bool) []byte 
 		out = append([]byte("\xef\xbb\xbf"), out...)
 	}
 	return out
+}
+
+type byteSpan struct{ from, to int }
+
+// collectSecretSpans walks the JSON value at pos in document order and records
+// non-overlapping value spans under every "environment" or "env" object member.
+func (d *jsonDoc) collectSecretSpans(pos int, spans *[]byteSpan) {
+	switch d.src[pos] {
+	case '{':
+		o := d.object(pos)
+		for _, mm := range o.members {
+			if isSecretMapKey(mm.key) {
+				if d.src[mm.valStart] == '{' {
+					sub := d.object(mm.valStart)
+					for _, sm := range sub.members {
+						*spans = append(*spans, byteSpan{from: sm.valStart, to: sm.valEnd})
+					}
+				} else {
+					*spans = append(*spans, byteSpan{from: mm.valStart, to: mm.valEnd})
+				}
+				continue
+			}
+			d.collectSecretSpans(mm.valStart, spans)
+		}
+	case '[':
+		i := d.space(pos + 1)
+		for d.src[i] != ']' {
+			d.collectSecretSpans(i, spans)
+			i = d.space(d.skipValue(i))
+			if d.src[i] == ',' {
+				i = d.space(i + 1)
+			}
+		}
+	}
 }
 
 // parseJSONTarget validates old and locates the servers object (nil when one of
@@ -255,9 +283,13 @@ type keptMember struct {
 
 // usersKeys are the members of the entry m that are not evo's; none when the
 // entry is not an object. A duplicate key anywhere inside the entry (including
-// nested objects such as environment) is refused.
+// nested objects such as environment, or objects inside an array entry) is
+// refused.
 func (d *jsonDoc) usersKeys(m *jsonMember, own map[string]bool) ([]keptMember, error) {
 	if d.src[m.valStart] != '{' {
+		if err := d.checkValueDuplicates(m.valStart); err != nil {
+			return nil, err
+		}
 		return nil, nil
 	}
 	var keep []keptMember
