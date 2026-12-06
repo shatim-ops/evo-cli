@@ -353,24 +353,24 @@ func TestApplyWait_TheToolsOwnWait(t *testing.T) {
 	}
 }
 
-func TestApplyRegion(t *testing.T) {
-	reg := tools.New(nil)
-	s3c, _ := reg.Lookup("s3_bucket_create")
-	args := map[string]any{}
-	applyRegion(s3c, "ru-central-1", args)
-	if args["region"] != "ru-central-1" {
-		t.Errorf("s3_bucket_create --region: got %v, want ru-central-1", args["region"])
+// TestToolsCall_RegionScope verifies that global --region (Compute AZ UUID)
+// reaches Compute tools via applyScopeFlags without leaking into S3's
+// s3_bucket_create.region (which is an S3 region like ru-central-1).
+func TestToolsCall_RegionScope(t *testing.T) {
+	withS3World(t)
+	out, errOut, code := execCLI(t, "tools", "call", "s3_bucket_create", "--arg", "bucket=bk1", "--region", parityVM, "--json")
+	if code != clerrors.ExitConfirmationRequired {
+		t.Fatalf("s3_bucket_create --region: exit %d, out %q err %q", code, out, errOut)
 	}
-	args = map[string]any{"region": "explicit-region"}
-	applyRegion(s3c, "ru-central-1", args)
-	if args["region"] != "explicit-region" {
-		t.Errorf("explicit region overridden: %v", args["region"])
+	if strings.Contains(out, parityVM) {
+		t.Errorf("s3_bucket_create leaked Compute --region UUID into S3 bucket preview: %s", out)
 	}
-	vm, _ := reg.Lookup("vm_get")
-	args = map[string]any{}
-	applyRegion(vm, "ru.AZ-1", args)
-	if _, ok := args["region"]; ok {
-		t.Errorf("vm_get got unexpected region arg: %v", args)
+
+	withParityWorld(t)
+	t.Setenv("CLOUDRU_REGION", "")
+	out, errOut, code = execCLI(t, "tools", "call", "provision", "--arg", "name=web-new", "--region", pvZone, "--dry-run", "--json")
+	if code != 0 || !strings.Contains(out, pvZone) {
+		t.Errorf("provision --region: exit %d, want zone %s in preview, out %q err %q", code, pvZone, out, errOut)
 	}
 }
 

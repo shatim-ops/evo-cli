@@ -6,7 +6,10 @@ package tools
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"maps"
 	"net/http"
 	"os"
@@ -143,9 +146,27 @@ var classLocal = map[string]string{
 // Closes by 1.9, before the tag (#2434).
 var classUnreachedPending = map[string]string{}
 
+// classDeployer wraps faultDeployer so log streams include cloudMark and can
+// fail after writing partial output to exercise logs's JSON error answer.
+type classDeployer struct {
+	*faultDeployer
+	failLogs bool
+}
+
+func (d *classDeployer) ExecStream(ctx context.Context, cmd string, stdout, stderr io.Writer) error {
+	if err := d.faultDeployer.ExecStream(ctx, cmd, stdout, stderr); err != nil {
+		return err
+	}
+	_, _ = io.WriteString(stdout, "line\n"+cloudMark+"\n")
+	if d.failLogs && strings.Contains(cmd, "logs") {
+		return errors.New("stream interrupted")
+	}
+	return nil
+}
+
 // classWorldRegistry builds a registry for TestUntrustedClass_CloudValueMarkedOrQuoted
 // with fast timings, a mock SSH deployer, and a known state directory.
-func classWorldRegistry(t *testing.T, api http.RoundTripper, cloud provision.CloudAPI, zone string) (*Registry, string) {
+func classWorldRegistry(t *testing.T, api http.RoundTripper, cloud provision.CloudAPI, zone string, failLogs bool) (*Registry, string) {
 	t.Helper()
 	old := httpretry.DefaultBase
 	httpretry.DefaultBase = api
@@ -166,7 +187,7 @@ func classWorldRegistry(t *testing.T, api http.RoundTripper, cloud provision.Clo
 			},
 			Auth:     staticToken{},
 			Cloud:    cloud,
-			Deployer: &faultDeployer{},
+			Deployer: &classDeployer{faultDeployer: &faultDeployer{}, failLogs: failLogs},
 			Printer:  output.NewWithWriter(&buf, output.ModeText, false),
 			StateDir: stateDir,
 			Timings:  faultToolsTimings(),
@@ -275,6 +296,7 @@ func TestUntrustedClass_CloudValueMarkedOrQuoted(t *testing.T) {
 	}
 	found := map[string]bool{}
 	reached := map[string]bool{}
+	checked := map[string]int{}
 	answers := 0
 	composePath := filepath.Join(t.TempDir(), "docker-compose.yml")
 	if err := os.WriteFile(composePath, []byte("services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:80\"\n"), 0o600); err != nil {
@@ -290,7 +312,7 @@ func TestUntrustedClass_CloudValueMarkedOrQuoted(t *testing.T) {
 			cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
 			cloud.SetToken("t")
 			cloud.Backoff = 1
-			r, stateDir := classWorldRegistry(t, api, cloud, w.zone)
+			r, stateDir := classWorldRegistry(t, api, cloud, w.zone, status != http.StatusOK)
 			for _, tl := range r.Tools() {
 				_, consent := schemaProps(tl)["confirmed"]
 				for _, call := range requiredCalls(tl) {
@@ -305,25 +327,48 @@ func TestUntrustedClass_CloudValueMarkedOrQuoted(t *testing.T) {
 							args["confirmed"] = true
 						}
 						sent := api.n.Load()
-						text, _ := tl.Handler(t.Context(), args)
-						texts := []string{text}
+						text, isErr := tl.Handler(t.Context(), args)
+						results := []struct {
+							text  string
+							isErr bool
+						}{{text: text, isErr: isErr}}
 						if confirmed {
 							// The repeat answers from the record of the first
 							// call (repeat_of, made/): the same check.
-							again, _ := tl.Handler(t.Context(), maps.Clone(args))
-							texts = append(texts, again)
+							again, againErr := tl.Handler(t.Context(), maps.Clone(args))
+							results = append(results, struct {
+								text  string
+								isErr bool
+							}{text: again, isErr: againErr})
 						}
-						for i, text := range texts {
+						for i, res := range results {
+							text := res.text
 							// A request, or a value of the cloud a cache of an
 							// earlier call answers with: the cloud is reached.
 							if api.n.Load() > sent || strings.Contains(text, cloudMark) {
 								reached[tl.Name] = true
 							}
+							// logs is the sole tool whose success answer is plain
+							// workload text: verify it declares UntrustedOutput and
+							// Decl.Untrusted, while its JSON error path still goes
+							// through classLeaks below.
+							if tl.Name == "logs" && !res.isErr {
+								if !tl.UntrustedOutput || !tl.Decl.Untrusted.marked() {
+									t.Errorf("logs (%s, HTTP %d): returned plain text without UntrustedOutput and Decl.Untrusted", w.name, status)
+								}
+								if !strings.Contains(text, cloudMark) {
+									t.Errorf("logs (%s, HTTP %d): plain text answer did not carry workload output", w.name, status)
+								}
+								continue
+							}
 							var m map[string]any
-							if json.Unmarshal([]byte(text), &m) != nil {
+							if err := json.Unmarshal([]byte(text), &m); err != nil {
+								t.Errorf("%s (%s, HTTP %d, confirmed %v, repeat %v): not JSON: %v\n%.300s",
+									tl.Name, w.name, status, confirmed, i > 0, err, text)
 								continue
 							}
 							answers++
+							checked[tl.Name]++
 							for _, f := range classLeaks(m) {
 								key := tl.Name + ": " + f
 								if untrustedClassPending[key] == "" && untrustedClassPending[tl.Name+": *"] != "" {
@@ -344,6 +389,9 @@ func TestUntrustedClass_CloudValueMarkedOrQuoted(t *testing.T) {
 		}
 	}
 	for _, tl := range raRegistry(t, nil, nil, nil).Tools() {
+		if checked[tl.Name] == 0 {
+			t.Errorf("%s: 0 JSON answers checked by classLeaks", tl.Name)
+		}
 		_, local := classLocal[tl.Name]
 		_, pending := classUnreachedPending[tl.Name]
 		switch {

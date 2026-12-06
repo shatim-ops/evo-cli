@@ -469,9 +469,6 @@ func runToolsCall(cmd *cobra.Command, name, argsFile, argsJSON string, argPairs 
 			return err
 		}
 	}
-	if flagRegion != "" {
-		applyRegion(t, flagRegion, callArgs)
-	}
 	text, err := invokeTool(cmd.Context(), cmd, t, callArgs, false, callHints(t.Name))
 	// With --json a tool error goes to stderr only, as {"error":…}, and
 	// stdout stays empty, as in the command trees: pg_get without an id
@@ -748,17 +745,6 @@ func applyWait(t tools.Tool, wait bool, args map[string]any) error {
 		args["wait_seconds"] = float64(tools.OpWaitMaxSeconds)
 	}
 	return nil
-}
-
-// applyRegion forwards --region to s3_bucket_create's region argument unless
-// the caller already set region via --arg, --args-json, or --args-file.
-func applyRegion(t tools.Tool, region string, args map[string]any) {
-	if t.Name != "s3_bucket_create" || region == "" {
-		return
-	}
-	if _, given := args["region"]; !given {
-		args["region"] = region
-	}
 }
 
 // invokeTool calls the tool. When the tool answers confirmation_required
