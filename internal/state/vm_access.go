@@ -15,15 +15,40 @@ import (
 type vmAccessBinding struct {
 	ID     string `json:"id"`
 	Intent string `json:"intent,omitempty"`
+	PlanID string `json:"plan_id,omitempty"`
 }
 
 // A lost response can leave the VM ID unknown. Never associate an attempt
 // with a VM by name on retry.
 type accessAttempt struct {
-	ProjectID string `json:"project_id"`
-	Owner     string `json:"owner"`
-	VMName    string `json:"vm_name"`
-	IntentID  string `json:"intent_id,omitempty"`
+	ProjectID   string `json:"project_id"`
+	Owner       string `json:"owner"`
+	VMName      string `json:"vm_name"`
+	IntentID    string `json:"intent_id,omitempty"`
+	PlanID      string `json:"plan_id,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+// deployAttempt tracks a deploy_apply create request whose outcome is unknown
+// even when no local password file was needed.
+type deployAttempt struct {
+	ProjectID   string `json:"project_id"`
+	Owner       string `json:"owner,omitempty"`
+	VMName      string `json:"vm_name"`
+	PlanID      string `json:"plan_id"`
+	IntentID    string `json:"intent_id,omitempty"`
+	Description string `json:"description"`
+}
+
+// DeployAccessAttempt describes an unresolved deploy_apply attempt for a plan.
+type DeployAccessAttempt struct {
+	ID          string
+	PlanID      string
+	VMName      string
+	IntentID    string
+	Description string
+	Owner       string
+	Path        string
 }
 
 // VMAccessOwner identifies the principal allowed to recover a local VM access file.
@@ -51,11 +76,93 @@ func (f *File) NoteVMAccess(id, project, name, intentID string, maker *Maker) {
 	f.pendingAccess[id] = accessAttempt{ProjectID: project, Owner: maker.VMAccessOwner(), VMName: name, IntentID: intentID}
 }
 
+// NoteDeployVMAccess records a deploy_apply password-file attempt before the
+// first billable request, binding project, owner, plan, intent and request marker.
+func (f *File) NoteDeployVMAccess(id, project, name, planID, intentID, description string, maker *Maker) {
+	if config.VMAccessPath(id) == "" || planID == "" {
+		return
+	}
+	if f.pendingAccess == nil {
+		f.pendingAccess = map[string]accessAttempt{}
+	}
+	f.pendingAccess[id] = accessAttempt{
+		ProjectID:   project,
+		Owner:       maker.VMAccessOwner(),
+		VMName:      name,
+		IntentID:    intentID,
+		PlanID:      planID,
+		Description: description,
+	}
+}
+
+// NoteDeployAttempt records a deploy_apply attempt marker for reconciliation on retry.
+func (f *File) NoteDeployAttempt(project, name, planID, intentID, description string, maker *Maker) {
+	if planID == "" || description == "" {
+		return
+	}
+	if f.pendingDeploy == nil {
+		f.pendingDeploy = map[string]deployAttempt{}
+	}
+	f.pendingDeploy[description] = deployAttempt{
+		ProjectID:   project,
+		Owner:       maker.VMAccessOwner(),
+		VMName:      name,
+		PlanID:      planID,
+		IntentID:    intentID,
+		Description: description,
+	}
+}
+
+// ForgetDeployAttempt removes a deploy_apply attempt marker once its outcome is established.
+func (f *File) ForgetDeployAttempt(description string) { delete(f.pendingDeploy, description) }
+
 // ForgetVMAccess drops only this attempt's receipt after a definite refusal.
 func (f *File) ForgetVMAccess(id string) { delete(f.pendingAccess, id) }
 
 // VMAccessLocation describes the local attempt, without claiming a VM exists.
 type VMAccessLocation struct{ Name, Path string }
+
+// PendingDeployAttempts returns unresolved deploy_apply attempts for project and planID.
+func (f *File) PendingDeployAttempts(project, planID string) []DeployAccessAttempt {
+	if project == "" || planID == "" {
+		return nil
+	}
+	var out []DeployAccessAttempt
+	seenDesc := map[string]bool{}
+	for id, a := range f.pendingAccess {
+		path := config.VMAccessPath(id)
+		if path != "" && a.ProjectID == project && a.PlanID == planID && a.Description != "" {
+			seenDesc[a.Description] = true
+			out = append(out, DeployAccessAttempt{
+				ID:          id,
+				PlanID:      a.PlanID,
+				VMName:      a.VMName,
+				IntentID:    a.IntentID,
+				Description: a.Description,
+				Owner:       a.Owner,
+				Path:        path,
+			})
+		}
+	}
+	for desc, d := range f.pendingDeploy {
+		if d.ProjectID == project && d.PlanID == planID && d.Description != "" && !seenDesc[desc] {
+			out = append(out, DeployAccessAttempt{
+				PlanID:      d.PlanID,
+				VMName:      d.VMName,
+				IntentID:    d.IntentID,
+				Description: d.Description,
+				Owner:       d.Owner,
+			})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Path != out[j].Path {
+			return out[i].Path < out[j].Path
+		}
+		return out[i].Description < out[j].Description
+	})
+	return out
+}
 
 // PendingVMAccess returns receipts visible to the active principal and
 // project. An empty intent ID selects all of their attempts for doctor.
@@ -91,9 +198,55 @@ func (r *DeploymentRecord) SetVMAccessID(id string) {
 	}
 }
 
+// SetDeployVMAccessID binds a deploy_apply access file and its plan_id to this record.
+func (r *DeploymentRecord) SetDeployVMAccessID(id, planID string) {
+	if config.VMAccessPath(id) != "" && planID != "" {
+		r.vmAccessID = id
+		r.vmAccessPlanID = planID
+	}
+}
+
+// PreserveVMAccessFrom copies an existing proven access binding when updating
+// the same VM's record (e.g. creating -> running or retry adoption).
+func (r *DeploymentRecord) PreserveVMAccessFrom(old *DeploymentRecord) {
+	if old == nil || r.vmAccessID != "" || old.vmAccessID == "" {
+		return
+	}
+	if old.ID == "" || old.ID != old.VMID || r.ID != r.VMID || old.ID != r.ID {
+		return
+	}
+	if old.ProjectID == "" || old.ProjectID != r.ProjectID || old.Source != r.Source {
+		return
+	}
+	switch old.Source {
+	case SourceProvision:
+	case SourceDeployApply:
+		if old.PlanID == "" || old.PlanID != r.PlanID || old.vmAccessPlanID != old.PlanID {
+			return
+		}
+	default:
+		return
+	}
+	if same, known := old.CreatedBy.MatchRuleOwner(r.CreatedBy); !same || !known {
+		return
+	}
+	r.vmAccessID = old.vmAccessID
+	r.vmAccessIntent = old.vmAccessIntent
+	r.vmAccessPlanID = old.vmAccessPlanID
+}
+
 // VMAccessID requires positive evidence for the active project and principal.
 func (r *DeploymentRecord) VMAccessID(project string, maker *Maker) string {
-	if project == "" || r.ProjectID != project || r.Source != SourceProvision || r.VMID == "" || r.VMID != r.ID {
+	if project == "" || r.ProjectID != project || r.VMID == "" || r.VMID != r.ID {
+		return ""
+	}
+	switch r.Source {
+	case SourceProvision:
+	case SourceDeployApply:
+		if r.PlanID == "" || r.vmAccessPlanID == "" || r.vmAccessPlanID != r.PlanID {
+			return ""
+		}
+	default:
 		return ""
 	}
 	if same, known := r.CreatedBy.MatchRuleOwner(maker); !same || !known {

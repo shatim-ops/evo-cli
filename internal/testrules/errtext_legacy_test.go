@@ -61,8 +61,6 @@ var inheritedErrorText = map[string]int{
 
 	"internal/deploy/ssh.go\t\tmessage\tSSH handshake timed out": 1,
 
-	"internal/deployplan/apply.go\tApplyWithTimeout\tmessage\tVM %s was created, but the create call failed; it is billed — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), whether to delete it instead (destroy) — ask the person: %w":                               1,
-	"internal/deployplan/apply.go\tApplyWithTimeout\tmessage\ta VM named %q already exists in another availability zone (%s); nothing was created — choose another name in deploy_plan":                                                                                                                            1,
 	"internal/deployplan/apply.go\tfinishApply\tmessage\tVM %s was created, but deploy_apply was interrupted; it is still running — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), check it with vm_get; whether to delete it instead (destroy) — ask the person: %w": 1,
 
 	"internal/deployplan/resolve.go\tResolve\thint\t') in the Cloud.ru console, or plan in another zone.":                                           1,

@@ -94,7 +94,7 @@ func (c *planImageCatalog) GetImage(ctx context.Context, id string) (*provision.
 func planImageCLI(t *testing.T, surface, image string) (int, string, string) {
 	t.Helper()
 	newProcess()
-	args := []string{"deploy", "plan", "--mode", "manual", "--image", image, "--zone", pvZone, "--flavor", "lowcost10-2-4", "--ssh-key", "fixture"}
+	args := []string{"deploy", "plan", "--mode", "manual", "--image", image, "--zone", pvZone, "--flavor", "lowcost10-2-4", "--ssh-key", vmCreateOwnerKey}
 	if surface == "CLI" {
 		args = append(args, "--json")
 	}
@@ -149,7 +149,7 @@ func planImageMCP(t *testing.T, surface, image string) []byte {
 	}, "fixture")
 	s.SetProjectBound()
 	declareStateDir(s)
-	args := map[string]any{"mode": "manual", "image": image, "zone": pvZone, "flavor": "lowcost10-2-4", "ssh_key": "fixture"}
+	args := map[string]any{"mode": "manual", "image": image, "zone": pvZone, "flavor": "lowcost10-2-4", "ssh_key": vmCreateOwnerKey}
 	if surface == "stdio" {
 		return stdioRaw(t, s, "deploy_plan", args)
 	}

@@ -274,7 +274,7 @@ var paritySetup = map[string]func(t *testing.T, w parityWorld) (map[string]any, 
 	// executes; a plan the fake cannot make leaves the id of parityArgs.
 	"deploy_apply": func(t *testing.T, _ parityWorld) (map[string]any, func()) {
 		plan, _ := newRegistry().Lookup("deploy_plan")
-		text, isErr := plan.Handler(context.Background(), map[string]any{})
+		text, isErr := plan.Handler(context.Background(), map[string]any{"ssh_key": vmCreateOwnerKey})
 		id, _ := parseObject(text)["plan_id"].(string)
 		if isErr || id == "" {
 			return nil, func() {}

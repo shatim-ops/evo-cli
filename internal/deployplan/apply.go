@@ -18,10 +18,13 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -32,7 +35,7 @@ import (
 // (config.DefaultTimeout).
 const DefaultPollTimeout = config.DefaultTimeout * time.Second
 
-// pollInterval is how often ApplyWithTimeout asks for the VM state (a variable for tests).
+// pollInterval is how often ApplyWithOptions asks for the VM state (a variable for tests).
 var pollInterval = 10 * time.Second
 
 // ApplyResult is the compact result returned to the agent after a deploy.
@@ -49,7 +52,6 @@ type ApplyResult struct {
 	LostFloatingIP string               `json:"lost_floating_ip,omitempty"`
 	FIPReceipt     state.LostFloatingIP `json:"-"` // the attempt that was lost or recovered
 	SSH            string               `json:"ssh,omitempty"`
-	Password       string               `json:"password,omitempty"` // shown ONCE; not persisted
 	// VMStatus is the VM's state when the apply stopped waiting for it
 	// (Status "creating", D69).
 	VMStatus   string `json:"vm_status,omitempty"`
@@ -60,7 +62,65 @@ type ApplyResult struct {
 	// ports the VM needs and the rules Apply created (the caller keeps them
 	// in state so destroy deletes them). Not part of the agent's answer.
 	Ports state.DeploymentRecord `json:"-"`
+	// Adopted reports that Apply reused an existing VM instead of sending a
+	// new CreateVM request. Not part of the agent's answer.
+	Adopted bool `json:"-"`
+	// LostCreate reports that CreateVM failed with an unknown outcome and
+	// FindCreatedVM identified the created VM by its attempt marker.
+	LostCreate bool `json:"-"`
 }
+
+// ApplyOptions supplies caller-managed access secrets and lifecycle hooks for
+// ApplyWithOptions without returning any generated password in ApplyResult.
+type ApplyOptions struct {
+	// Password, when non-empty, is placed into dynamic password metadata fields
+	// of a new VM create request.
+	Password string
+	// Description is the independent marker sent in CreateVMRequest.Description
+	// and matched by FindCreatedVM on an unknown create outcome.
+	Description string
+	// SensitiveValues are extra values that must never be echoed in a VM ID.
+	SensitiveValues []string
+	// Adopted, when non-nil, skips lookup and creation and finishes this VM directly.
+	Adopted *provision.VM
+	// AdoptNote overrides the note on an Adopted VM.
+	AdoptNote string
+	// BeforeCreate runs only when Apply decides to create a new VM and before
+	// CreateVMChecked. Returning an error stops before any cloud write.
+	BeforeCreate func() (password, description string, err error)
+	// WrapCloud wraps cloud after a generated password is chosen so network
+	// responses echoing that password are rejected before reaching callers.
+	WrapCloud func(password string) provision.CloudAPI
+	// OnCreateSent runs right before CreateVMChecked is sent.
+	OnCreateSent func()
+	// OnCreateRejected runs when CreateVMChecked returned a definite refusal.
+	OnCreateRejected func()
+	// OnAccepted runs as soon as CreateVMChecked or FindCreatedVM returns a
+	// verified VM ID, before any acceptance progress message or polling.
+	OnAccepted func(vmID string) error
+	// PollInterval overrides the VM polling interval when positive (defaults to pollInterval).
+	PollInterval time.Duration
+}
+
+// PlanPasswordFields returns the dynamic access-password metadata fields that
+// Apply fills when creating a new VM from plan.
+func PlanPasswordFields(plan *Plan) []string {
+	if plan == nil {
+		return nil
+	}
+	var out []string
+	for _, f := range plan.MetaFields {
+		switch f {
+		case "name", "hostname", "public_key":
+		default:
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// GeneratePassword returns a cryptographically random password of length n.
+func GeneratePassword(n int) string { return generatePassword(n) }
 
 // Progress shows an apply to the person who waits for it, as it goes (the
 // CLI's stderr, the notifications/progress of an MCP client that asked):
@@ -96,21 +156,69 @@ func (p *Progress) done(msg string) {
 	}
 }
 
-// ApplyWithTimeout executes a resolved plan, waiting at most pollTimeout for
+// ApplyWithOptions executes a resolved plan, waiting at most pollTimeout for
 // the VM to run (CLOUDRU_TIMEOUT through the engine's timings; zero means
 // the default), and shows it on show. until, when set, ends every wait of
 // the apply (the budget of an MCP call or wait=false, D69): a VM still
 // being made then is Status "creating", with VMStatus, for a repeat of the
-// same plan to finish. It is idempotent: if a VM with the
-// plan's name already exists, it adopts that VM instead of creating a
-// duplicate.
-func ApplyWithTimeout(ctx context.Context, cloud provision.CloudAPI, plan *Plan, pollTimeout time.Duration, until time.Time, show *Progress) (*ApplyResult, error) {
+// same plan to finish. It is idempotent: if a VM with the plan's name
+// already exists, it adopts that VM instead of creating a duplicate.
+// opts supplies optional caller-managed access delivery and lifecycle hooks.
+func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan, pollTimeout time.Duration, until time.Time, show *Progress, opts ApplyOptions) (*ApplyResult, error) {
 	if pollTimeout <= 0 {
 		pollTimeout = DefaultPollTimeout
 	}
 	start := clock.Now()
 	if show != nil && show.Wait != nil {
 		defer show.Wait.Done()
+	}
+
+	adoptVM := func(existing *provision.VM, note string) (*ApplyResult, error) {
+		if provision.VMFailed(existing.Status) {
+			return &ApplyResult{
+				VMID:    existing.ID,
+				Status:  "error",
+				Adopted: true,
+				Note:    "a VM with this name already exists in error state; whether to delete it (destroy) before a retry — ask the person",
+			}, nil
+		}
+		// Adopt only the plan's own VM: one with the same name in another
+		// zone is someone else's (QA r3 R8).
+		if z := existing.ZoneID(); z != "" && plan.VM.Zone.ID != "" && z != plan.VM.Zone.ID {
+			return nil, fmt.Errorf(i18n.T("a VM named %q already exists in another availability zone (%q); nothing was created — choose another name in deploy_plan",
+				"ВМ с именем %q уже есть в другой зоне доступности (%q); ничего не создано — выберите другое имя в deploy_plan"), plan.VM.Name, z)
+		}
+		// The adopted VM goes the way of a new one: waited for while it is
+		// still being made, then its floating IP, SSH and the plan's ports.
+		// Answering at once left a VM still creating without an IP and
+		// open ports (release QA, B-lifecycle 3). A stopped VM does not
+		// start by itself: it is reported as it is, with the address it
+		// already has — a new floating IP on it would only be billed.
+		switch existing.Status {
+		case "", "running", "active", "creating", "building", "starting", "pending":
+			show.step(i18n.Tf("Adopting VM %s: it already exists…", "Беру ВМ %s: она уже есть…", plan.VM.Name))
+			res, err := finishApply(ctx, cloud, plan, existing, start, pollTimeout, opts.PollInterval, until, show, note)
+			if res != nil {
+				res.Adopted = true
+			}
+			return res, err
+		}
+		ip, fipID := attachedFloatingIP(ctx, cloud, existing.ID)
+		return &ApplyResult{
+			VMID:         existing.ID,
+			Status:       existing.Status,
+			PublicIP:     ip,
+			FloatingIPID: fipID,
+			SSH:          sshString(plan.SSH.Login, ip),
+			ElapsedSec:   int(clock.Since(start).Seconds()),
+			Adopted:      true,
+			Note:         note + "; it is " + strconv.Quote(existing.Status) + ": start it in the Cloud.ru console, then call deploy_apply again; whether to delete it instead (destroy) — ask the person",
+		}, nil
+	}
+
+	if opts.Adopted != nil {
+		note := firstNonEmpty(opts.AdoptNote, "VM already existed — adopted (idempotent), nothing recreated")
+		return adoptVM(opts.Adopted, note)
 	}
 
 	// --- Idempotency: adopt an existing VM with the same name ---
@@ -127,43 +235,23 @@ func ApplyWithTimeout(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		return nil, &ForeignVMError{ID: existing.ID, Name: existing.Name, Status: existing.Status}
 	}
 	if existing != nil {
-		if provision.VMFailed(existing.Status) {
-			return &ApplyResult{
-				VMID:   existing.ID,
-				Status: "error",
-				Note:   "a VM with this name already exists in error state; whether to delete it (destroy) before a retry — ask the person",
-			}, nil
-		}
-		// Adopt only the plan's own VM: one with the same name in another
-		// zone is someone else's (QA r3 R8).
-		if z := existing.ZoneID(); z != "" && plan.VM.Zone.ID != "" && z != plan.VM.Zone.ID {
-			return nil, fmt.Errorf("a VM named %q already exists in another availability zone (%s); nothing was created — choose another name in deploy_plan", plan.VM.Name, z)
-		}
-		// The adopted VM goes the way of a new one: waited for while it is
-		// still being made, then its floating IP, SSH and the plan's ports.
-		// Answering at once left a VM still creating without an IP and
-		// open ports (release QA, B-lifecycle 3). A stopped VM does not
-		// start by itself: it is reported as it is, with the address it
-		// already has — a new floating IP on it would only be billed.
-		switch existing.Status {
-		case "", "running", "active", "creating", "building", "starting", "pending":
-			show.step(i18n.Tf("Adopting VM %s: it already exists…", "Беру ВМ %s: она уже есть…", plan.VM.Name))
-			return finishApply(ctx, cloud, plan, existing, "", start, pollTimeout, until, show,
-				"VM already existed — adopted (idempotent), nothing recreated")
-		}
-		ip, fipID := attachedFloatingIP(ctx, cloud, existing.ID)
-		return &ApplyResult{
-			VMID:         existing.ID,
-			Status:       existing.Status,
-			PublicIP:     ip,
-			FloatingIPID: fipID,
-			SSH:          sshString(plan.SSH.Login, ip),
-			ElapsedSec:   int(clock.Since(start).Seconds()),
-			Note:         "VM already existed — adopted (idempotent), nothing recreated; it is " + strconv.Quote(existing.Status) + ": start it in the Cloud.ru console, then call deploy_apply again; whether to delete it instead (destroy) — ask the person",
-		}, nil
+		return adoptVM(existing, "VM already existed — adopted (idempotent), nothing recreated")
 	}
 
-	// --- Build image_metadata (password generated here, never persisted) ---
+	// --- Build image_metadata (password generated here or supplied by caller, never persisted) ---
+	password := opts.Password
+	reqDesc := opts.Description
+	if opts.BeforeCreate != nil {
+		var err error
+		password, reqDesc, err = opts.BeforeCreate()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if opts.WrapCloud != nil && password != "" {
+		cloud = opts.WrapCloud(password)
+	}
+
 	// Start from the image's required defaults (copied verbatim), then fill the
 	// dynamic fields. Omitting the defaults yields image_metadata_fields_missing.
 	meta := map[string]string{}
@@ -173,7 +261,6 @@ func ApplyWithTimeout(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	// MetaFields are the access-password fields (linux_password, or the
 	// plain_password of a Windows image). Plans saved before internal/images
 	// also list name, hostname and public_key there: they are still filled.
-	password := ""
 	for _, f := range plan.MetaFields {
 		switch f {
 		case "name":
@@ -209,6 +296,7 @@ func ApplyWithTimeout(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	req := provision.CreateVMRequest{
 		ProjectID:          plan.ProjectID,
 		Name:               plan.VM.Name,
+		Description:        reqDesc,
 		FlavorName:         plan.VM.Flavor.Name,
 		ImageName:          plan.VM.Image.Name,
 		AvailabilityZoneID: plan.VM.Zone.ID,
@@ -222,40 +310,166 @@ func ApplyWithTimeout(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	if len(meta) > 0 {
 		req.ImageMetadata = meta
 		// A password made here or a value the caller gave (images.SendsSecret).
-		req.SecretMetadata = password != "" || images.AnyValue(plan.SourceParams.Meta)
+		req.SecretMetadata = password != "" || len(plan.SensitiveFields) > 0 || images.AnyValue(plan.SourceParams.Meta)
 	}
+
+	sensitiveVals := collectSensitiveValues(password, opts.SensitiveValues, meta, plan)
 
 	show.step(i18n.Tf("Creating VM %s…", "Создаю ВМ %s…", plan.VM.Name))
 	createStart := time.Now()
+	if opts.OnCreateSent != nil {
+		opts.OnCreateSent()
+	}
 	vm, err := provision.CreateVMChecked(ctx, cloud, req)
+	if err == nil && !validCreatedVMID(vm.ID, sensitiveVals) {
+		err = clierrors.New(clierrors.CodeAPIError,
+			i18n.T("the create response has no usable VM id", "ответ на создание ВМ не содержит пригодного ID"), "")
+	}
 	if err != nil {
 		// The VM can exist although the call failed (timeout, cancel, a
-		// lost answer): name it, so the caller records it, and a retry of
-		// the plan adopts it. Not after a refusal (4xx, a 409 for a name
-		// taken since the check above): then the VM by that name is
-		// another one (release audit, L-01).
-		if provision.CreateRejected(err) {
-			return nil, fmt.Errorf(i18n.T("create VM: %w", "создание ВМ: %w"), err)
+		// lost answer): match it only by this request's marker when present.
+		// Not after a definite refusal (4xx except 408, including 409): then
+		// the VM by that name is another one (release audit, L-01).
+		if createDefinitelyRejected(err) {
+			if opts.OnCreateRejected != nil {
+				opts.OnCreateRejected()
+			}
+			return nil, safeCreateError(err, req.SecretMetadata)
 		}
-		if found := provision.FindCreatedVM(cloud, plan.ProjectID, plan.VM.Name, createStart); found != nil {
+		if found := provision.FindCreatedVM(cloud, plan.ProjectID, plan.VM.Name, createStart, req.Description); found != nil && validCreatedVMID(found.ID, sensitiveVals) {
+			if opts.OnAccepted != nil {
+				if accErr := opts.OnAccepted(found.ID); accErr != nil {
+					return &ApplyResult{
+						VMID:       found.ID,
+						Status:     "interrupted",
+						LostCreate: true,
+						ElapsedSec: int(clock.Since(start).Seconds()),
+					}, accErr
+				}
+			}
 			return &ApplyResult{
-					VMID: found.ID, Status: "interrupted",
-					ElapsedSec: int(clock.Since(start).Seconds()),
-				}, fmt.Errorf("VM %s was created, but the create call failed; it is billed — "+
-					"call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), "+
-					"whether to delete it instead (destroy) — ask the person: %w", found.ID, err)
+				VMID:       found.ID,
+				Status:     "interrupted",
+				LostCreate: true,
+				ElapsedSec: int(clock.Since(start).Seconds()),
+			}, lostCreateFoundError(found.ID, err, req.SecretMetadata)
 		}
-		return nil, fmt.Errorf(i18n.T("create VM: %w", "создание ВМ: %w"), err)
+		return nil, safeUnknownCreateError(err, req.SecretMetadata)
+	}
+
+	if opts.OnAccepted != nil {
+		if accErr := opts.OnAccepted(vm.ID); accErr != nil {
+			return &ApplyResult{
+				VMID:       vm.ID,
+				Status:     "creating",
+				ElapsedSec: int(clock.Since(start).Seconds()),
+			}, accErr
+		}
 	}
 
 	show.done(i18n.Tf("Request accepted: VM %s, id %q", "Запрос принят: ВМ %s, id %q", plan.VM.Name, vm.ID))
-	return finishApply(ctx, cloud, plan, vm, password, start, pollTimeout, until, show, "")
+	return finishApply(ctx, cloud, plan, vm, start, pollTimeout, opts.PollInterval, until, show, "")
+}
+
+func collectSensitiveValues(password string, extra []string, meta map[string]string, plan *Plan) []string {
+	var vals []string
+	if password != "" {
+		vals = append(vals, password)
+	}
+	for _, v := range extra {
+		if v != "" {
+			vals = append(vals, v)
+		}
+	}
+	if plan != nil {
+		for _, f := range plan.SensitiveFields {
+			if v := meta[f]; v != "" {
+				vals = append(vals, v)
+			}
+		}
+		for _, v := range plan.SourceParams.Meta {
+			if v != "" {
+				vals = append(vals, v)
+			}
+		}
+	}
+	return vals
+}
+
+func validCreatedVMID(id string, sensitive []string) bool {
+	if !projectscope.IsUUID(id) {
+		return false
+	}
+	for _, s := range sensitive {
+		if s != "" && strings.Contains(id, s) {
+			return false
+		}
+	}
+	return true
+}
+
+func createDefinitelyRejected(err error) bool {
+	if status := provision.HTTPStatus(err); status != 0 {
+		return intent.DefiniteRefusal(status)
+	}
+	return provision.CreateRejected(err)
+}
+
+func safeCreateError(err error, secret bool) error {
+	if !secret {
+		return fmt.Errorf(i18n.T("create VM: %w", "создание ВМ: %w"), err)
+	}
+	code := clierrors.Reason(err)
+	if code == "" || code == clierrors.ReasonGeneral {
+		code = clierrors.CodeAPIError
+	}
+	msg := i18n.T("the VM creation request failed", "не удалось выполнить запрос на создание ВМ")
+	if st := provision.HTTPStatus(err); st != 0 {
+		return clierrors.Wrap(code, fmt.Sprintf("%s (HTTP %d)", msg, st), "", &provision.StatusError{Status: st})
+	}
+	return clierrors.New(code, msg, "")
+}
+
+func safeUnknownCreateError(err error, secret bool) error {
+	if !secret {
+		return fmt.Errorf(i18n.T("create VM: %w", "создание ВМ: %w"), err)
+	}
+	code := clierrors.Reason(err)
+	if !intent.OutcomeUnknown(code, 0) {
+		code = clierrors.CodeAPIError
+	}
+	if errors.Is(err, context.Canceled) {
+		code = clierrors.ReasonInterrupted
+	}
+	hint := i18n.T("Check the VM list before retrying.", "Проверьте список ВМ перед повторным вызовом.")
+	if st := provision.HTTPStatus(err); st != 0 {
+		hint += fmt.Sprintf(" (HTTP %d)", st)
+	}
+	return clierrors.New(code, i18n.T("the VM creation outcome is unknown", "результат создания ВМ неизвестен"), hint)
+}
+
+func lostCreateFoundError(vmID string, err error, secret bool) error {
+	if !secret {
+		return fmt.Errorf(i18n.T("VM %q was created, but the create call failed; it is billed — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), whether to delete it instead (destroy) — ask the person: %w",
+			"ВМ %q создана, но запрос создания завершился ошибкой; она оплачивается — повторите deploy_apply с тем же plan_id, чтобы завершить (ВМ будет подхвачена, а не создана заново); удалять ли её (destroy) — спросите человека: %w"), vmID, err)
+	}
+	code := clierrors.CodeAPIError
+	if errors.Is(err, context.Canceled) {
+		code = clierrors.ReasonInterrupted
+	}
+	msg := i18n.Tf("VM %q was created, but the create response was lost; it is billed — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), whether to delete it instead (destroy) — ask the person",
+		"ВМ %q создана, но ответ создания потерян; она оплачивается — повторите deploy_apply с тем же plan_id, чтобы завершить (ВМ будет подхвачена, а не создана заново); удалять ли её (destroy) — спросите человека", vmID)
+	hint := ""
+	if st := provision.HTTPStatus(err); st != 0 {
+		hint = fmt.Sprintf("HTTP %d", st)
+	}
+	return clierrors.New(code, msg, hint)
 }
 
 // finishApply waits for the VM to run, then gives it its floating IP, waits
 // for SSH and opens the plan's ports — for a VM just created and for one a
 // retry adopts. note goes first in the answer's note.
-func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *provision.VM, password string, start time.Time, pollTimeout time.Duration, until time.Time, show *Progress, note string) (*ApplyResult, error) {
+func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *provision.VM, start time.Time, pollTimeout, interval time.Duration, until time.Time, show *Progress, note string) (*ApplyResult, error) {
 	// Cancelled from here on (the MCP client went away or cancelled the
 	// call): the VM exists and is billed. The result names it, so the
 	// caller can record it in the state, together with an error that says
@@ -263,9 +477,6 @@ func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *
 	interrupted := func(ip, fipID string) (*ApplyResult, error) {
 		return &ApplyResult{
 				VMID: vm.ID, Status: "interrupted", PublicIP: ip, FloatingIPID: fipID,
-				// Made for this VM and kept nowhere: the repeat that adopts
-				// the VM cannot give it (D69).
-				Password:   password,
 				ElapsedSec: int(clock.Since(start).Seconds()),
 			}, fmt.Errorf("VM %s was created, but deploy_apply was interrupted; it is still running — "+
 				"call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), "+
@@ -283,13 +494,16 @@ func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *
 	if !until.IsZero() {
 		budget = time.After(time.Until(until))
 	}
-	vmStatus := vm.Status
-	ticker := time.NewTicker(pollInterval)
+	if interval <= 0 {
+		interval = pollInterval
+	}
+	vmStatus := provision.SafeVMStatus(vm.Status)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	var shown <-chan time.Time // the wait's own ticks, when it is shown
 	if show != nil && show.Wait != nil {
 		shown = show.Wait.C()
-		show.Wait.State(vm.Status)
+		show.Wait.State(vmStatus)
 	}
 poll:
 	for status != "running" {
@@ -300,15 +514,14 @@ poll:
 			// The VM exists: say which, or nobody will find it.
 			return interrupted("", "")
 		case <-budget:
-			// The VM is still being made: its state so far, and the
-			// password, which the repeat that adopts the VM cannot give.
+			// The VM is still being made: its filtered state so far.
 			return &ApplyResult{
-				VMID: vm.ID, Status: "creating", VMStatus: vmStatus, Password: password,
+				VMID: vm.ID, Status: "creating", VMStatus: vmStatus,
 				ElapsedSec: int(clock.Since(start).Seconds()),
 			}, nil
 		case <-deadline:
 			return &ApplyResult{
-				VMID: vm.ID, Status: "timeout", Password: password,
+				VMID: vm.ID, Status: "timeout",
 				ElapsedSec: int(clock.Since(start).Seconds()),
 				Note:       fmt.Sprintf("VM did not reach running within %s; check status later with the status tool", pollTimeout),
 			}, nil
@@ -317,9 +530,10 @@ poll:
 			if e != nil {
 				continue
 			}
-			vmStatus = cur.Status
+			safeStatus := provision.SafeVMStatus(cur.Status)
+			vmStatus = safeStatus
 			if shown != nil {
-				show.Wait.State(cur.Status)
+				show.Wait.State(safeStatus)
 			}
 			switch cur.Status {
 			case "running", "active":
@@ -328,9 +542,9 @@ poll:
 			}
 			if provision.VMFailed(cur.Status) {
 				return &ApplyResult{
-					VMID: vm.ID, Status: "error", Password: password,
+					VMID: vm.ID, Status: "error",
 					ElapsedSec: int(clock.Since(start).Seconds()),
-					Note:       "VM entered state " + strconv.Quote(cur.Status) + "; whether to delete it (destroy) and retry — ask the person",
+					Note:       "VM entered state " + strconv.Quote(safeStatus) + "; whether to delete it (destroy) and retry — ask the person",
 				}, nil
 			}
 		}
@@ -400,7 +614,6 @@ poll:
 		LostFloatingIP: lostName,
 		FIPReceipt:     lostFIP,
 		SSH:            sshString(plan.SSH.Login, ip),
-		Password:       password,
 		ElapsedSec:     int(clock.Since(start).Seconds()),
 		Note:           joinNotes(note, fipNote, sshNote, opened.Note()),
 		Ports:          ports,

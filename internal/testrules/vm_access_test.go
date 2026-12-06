@@ -51,12 +51,19 @@ func (f accessTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		result = []provision.AvailabilityZone{{ID: accessZone, Name: "test-zone"}}
 	case "/api/v1/images/" + accessImage:
 		fields := []provision.ImageMetadataField{{Name: "linux_password", FieldType: "linux_password", Sensitive: true}}
-		if f.scenario == "http" {
+		if f.scenario == "http" || f.scenario == "http-key" {
 			fields = append(fields, provision.ImageMetadataField{Name: "public_key", FieldType: "public_key"})
+		}
+		if f.scenario == "http-getimage-fail" {
+			return &http.Response{StatusCode: http.StatusNotFound, Status: "404 Not Found", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"detail":"not found"}`)), Request: req}, nil
 		}
 		result = provision.ImageDetail{ID: accessImage, Name: "test-image", MetadataFields: fields}
 	case "/api/v1/images":
-		result = []provision.Image{{ID: accessImage, Name: "test-image"}}
+		if req.URL.Query().Get("project_id") != "" {
+			result = map[string]any{"items": []provision.Image{{ID: accessImage, Name: "test-image"}}, "total": 1}
+		} else {
+			result = []provision.Image{{ID: accessImage, Name: "test-image"}}
+		}
 	case "/api/v1/flavors":
 		result = []provision.Flavor{{ID: "00000000-0000-4000-8000-000000000004", Name: "lowcost10-1-1", VCPUs: 1, RAMGB: 1, Share: "1:10", GPU: new(int), Type: &provision.FlavorType{}}}
 	case "/api/v1/subnets":
@@ -65,10 +72,10 @@ func (f accessTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		result = []provision.SecurityGroup{{ID: "00000000-0000-4000-8000-000000000006", Default: true, Name: "default", AvailabilityZoneID: accessZone}}
 	case "/api/v1.1/vms":
 		var creates []provision.CreateVMRequest
-		if req.Method != "POST" || json.NewDecoder(req.Body).Decode(&creates) != nil || len(creates) != 1 {
+		if req.Method != http.MethodPost || json.NewDecoder(req.Body).Decode(&creates) != nil || len(creates) != 1 {
 			return nil, fmt.Errorf("invalid create request")
 		}
-		if f.scenario == "http" && creates[0].ImageMetadata["public_key"] != vmAccessPublicKey {
+		if (f.scenario == "http" || f.scenario == "http-key") && creates[0].ImageMetadata["public_key"] != vmAccessPublicKey {
 			return nil, fmt.Errorf("VM request omitted the owner key")
 		}
 		if err := json.NewEncoder(f.oracle).Encode(creates[0].ImageMetadata["linux_password"]); err != nil {
@@ -77,17 +84,18 @@ func (f accessTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		result = []provision.VM{{ID: accessVM, Status: "creating"}}
 	case "/api/v1/vms/" + accessVM:
 		status := "active"
-		if f.scenario == "timeout" || f.scenario == "verbose" || f.scenario == "interrupt" {
+		if f.scenario == "timeout" || f.scenario == "verbose" || f.scenario == "interrupt" ||
+			f.scenario == "deploy-timeout" || f.scenario == "deploy-interrupt" {
 			status = "creating"
 		}
-		if f.scenario == "interrupt" {
+		if f.scenario == "interrupt" || f.scenario == "deploy-interrupt" {
 			if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
 				return nil, err
 			}
 		}
 		result = provision.VM{ID: accessVM, Status: status}
 	default:
-		if req.Method != "GET" && req.Method != "HEAD" {
+		if req.Method != http.MethodGet && req.Method != http.MethodHead {
 			return nil, fmt.Errorf("unexpected write to %s", req.URL.Path)
 		}
 		result = map[string]any{"items": []any{}, "total": 0}
@@ -96,7 +104,7 @@ func (f accessTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &http.Response{StatusCode: 200, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body)), Request: req}, nil
+	return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body)), Request: req}, nil
 }
 
 // JSON-RPC nests the tool's serialized object in content[].text. Search strings
@@ -159,9 +167,14 @@ func TestVMAccessOutput(t *testing.T) {
 		return
 	}
 	filePattern := regexp.MustCompile(`vm-access/[0-9a-f]{32}\.txt`)
-	for _, scenario := range []string{"text", "json", "interrupt", "timeout", "verbose", "creating", "stdio", "stack"} {
+	scenarios := []string{
+		"text", "json", "interrupt", "timeout", "verbose", "creating", "stdio", "stack",
+		"deploy-text", "deploy-json", "deploy-interrupt", "deploy-timeout", "deploy-creating", "deploy-stdio",
+	}
+	for _, scenario := range scenarios {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
+			isDeploy := strings.HasPrefix(scenario, "deploy-")
 			root := t.TempDir()
 			conf := filepath.Join(root, "config")
 			if err := os.Mkdir(conf, 0700); err != nil {
@@ -178,7 +191,7 @@ func TestVMAccessOutput(t *testing.T) {
 				cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestVMAccessOutput$", "--"}, args...)...)
 				cmd.Dir = root
 				timeout := "20"
-				if scenario == "timeout" || scenario == "verbose" {
+				if scenario == "timeout" || scenario == "verbose" || scenario == "deploy-timeout" {
 					timeout = "1"
 				}
 				cmd.Env = []string{
@@ -215,14 +228,26 @@ func TestVMAccessOutput(t *testing.T) {
 				return out.String(), stderr.String(), cmd.ProcessState.ExitCode()
 			}
 			args := []string{"--yes", "vm", "create", "web", "--no-public-ip"}
+			var planID string
+			if isDeploy {
+				planOut, planErr, planCode := run("", "--json", "deploy", "plan", "--name", "web", "--external-ip=false")
+				var planned struct {
+					PlanID string `json:"plan_id"`
+				}
+				if planCode != 0 || json.Unmarshal([]byte(planOut), &planned) != nil || planned.PlanID == "" {
+					t.Fatalf("deploy plan returned exit %d, no plan_id: out=%s err=%s", planCode, planOut, planErr)
+				}
+				planID = planned.PlanID
+				args = []string{"--yes", "deploy", "apply", planID}
+			}
 			switch scenario {
-			case "text":
+			case "text", "deploy-text":
 			case "verbose":
 				args = append([]string{"--verbose"}, args...)
 			default:
 				args = append([]string{"--json", "--verbose"}, args...)
 			}
-			if scenario == "creating" {
+			if scenario == "creating" || scenario == "deploy-creating" {
 				args = append(args, "--wait=false")
 			}
 			var jobID string
@@ -245,26 +270,29 @@ func TestVMAccessOutput(t *testing.T) {
 			if scenario == "stdio" {
 				args = []string{"mcp", "--toolsets", "vm"}
 				stdin = `{"jsonrpc":"2.0","id":"init","method":"initialize","params":{}}` + "\n" + `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"provision","arguments":{"name":"web","no_public_ip":true,"confirmed":true},"_meta":{"progressToken":"test"}}}` + "\n"
+			} else if scenario == "deploy-stdio" {
+				args = []string{"mcp", "--toolsets", "deploy"}
+				stdin = `{"jsonrpc":"2.0","id":"init","method":"initialize","params":{}}` + "\n" + fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"deploy_apply","arguments":{"plan_id":%q,"confirmed":true},"_meta":{"progressToken":"test"}}}`, planID) + "\n"
 			}
 			out, stderr, code := run(stdin, args...)
 			want := 0
 			switch scenario {
-			case "interrupt":
+			case "interrupt", "deploy-interrupt":
 				want = 130
-			case "timeout", "verbose":
+			case "timeout", "verbose", "deploy-timeout":
 				want = 1
 			}
 			if password == "" {
-				t.Fatalf("no generated password sent in POST; exit %d", code)
+				t.Fatalf("no generated password sent in POST; exit %d, out=%s, stderr=%s", code, out, stderr)
 			}
 			if code != want {
-				t.Errorf("exit %d, want %d", code, want)
+				t.Errorf("exit %d, want %d (out=%s stderr=%s)", code, want, out, stderr)
 			}
 			checkVMAccessText(t, scenario+" stdout", out, password)
 			checkVMAccessText(t, scenario+" stderr", stderr, password)
 			result := out
 			switch {
-			case scenario == "stdio":
+			case scenario == "stdio" || scenario == "deploy-stdio":
 				decoder := json.NewDecoder(strings.NewReader(out))
 				progress, replies := 0, 0
 				for {
@@ -289,7 +317,7 @@ func TestVMAccessOutput(t *testing.T) {
 					}
 				}
 				if replies != 1 || progress == 0 {
-					t.Fatal("expected a provision reply and progress notifications")
+					t.Fatal("expected a tool reply and progress notifications")
 				}
 			case scenario == "verbose":
 				result = stderr
@@ -310,7 +338,7 @@ func TestVMAccessOutput(t *testing.T) {
 				}
 				checkVMAccessJSON(t, "error.details", details, password)
 				result, _ = details["access_file"].(string)
-			case scenario != "text":
+			case scenario != "text" && scenario != "deploy-text":
 				var answer map[string]any
 				if json.Unmarshal([]byte(out), &answer) != nil {
 					t.Fatal("malformed JSON result")
@@ -319,7 +347,12 @@ func TestVMAccessOutput(t *testing.T) {
 			}
 			path := filePattern.FindString(result)
 			if path == "" || !strings.Contains(out+stderr, accessVM) {
-				t.Fatalf("result omitted VM ID or access file; exit %d", code)
+				t.Fatalf("result omitted VM ID or access file; exit %d, out=%s, stderr=%s", code, out, stderr)
+			}
+			if scenario == "text" || scenario == "deploy-text" {
+				if !strings.Contains(out, conf) {
+					t.Errorf("%s output omitted config.Dir() (%s) alongside access_file:\n%s", scenario, conf, out)
+				}
 			}
 			if jobID != "" {
 				out, stderr, code := run("", "--json", "stack", "status", jobID)
@@ -334,18 +367,22 @@ func TestVMAccessOutput(t *testing.T) {
 			diagOut, diagErr, code := run("", "--json", "diag", "export", "--out", diag)
 			checkVMAccessText(t, "diag export stdout", diagOut, password)
 			checkVMAccessText(t, "diag export stderr", diagErr, password)
+			toolMarker := `"provision"`
+			if isDeploy {
+				toolMarker = `"deploy_apply"`
+			}
 			data, err := os.ReadFile(diag)
-			if code != 0 || err != nil || !bytes.Contains(data, []byte(`"provision"`)) {
-				t.Fatal("export omitted the provision call")
+			if code != 0 || err != nil || !bytes.Contains(data, []byte(toolMarker)) {
+				t.Fatalf("export omitted the %s call", toolMarker)
 			}
 			checkVMAccessText(t, "diag export", string(data), password)
 			// The interrupt and deferred call retain the intent. A stack records the
 			// outer operation in history and the VM step in the saved job.
 			required := map[string]string{
-				".evo/state.json": accessVM, ".evo/history/*.jsonl": `"provision"`,
+				".evo/state.json": accessVM, ".evo/history/*.jsonl": toolMarker,
 			}
-			if scenario == "interrupt" || scenario == "creating" {
-				required[".evo/intents/*.json"] = `"provision"`
+			if scenario == "interrupt" || scenario == "creating" || scenario == "deploy-interrupt" || scenario == "deploy-creating" {
+				required[".evo/intents/*.json"] = toolMarker
 			}
 			if jobID != "" {
 				required[".evo/history/*.jsonl"] = `"stack_apply"`

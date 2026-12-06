@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -558,6 +559,22 @@ func (i *Image) Usable() bool {
 func VMFailed(status string) bool {
 	s := strings.ToLower(status)
 	return s == "error" || strings.HasPrefix(s, "error_")
+}
+
+// KnownVMStates are the VM lifecycle states recognized from the compute API.
+var KnownVMStates = []string{"running", "stopped", "error", "error_creating", "error_deleting", "creating", "starting", "stopping", "rebooting", "deleting", "updating"}
+
+// SafeVMStatus filters a cloud VM state through the allowlist so untrusted
+// or secret-echoing cloud text cannot reach progress lines or answers.
+func SafeVMStatus(status string) string {
+	switch {
+	case status == "active" || slices.Contains(KnownVMStates, status):
+		return status
+	case VMFailed(status):
+		return "error"
+	default:
+		return "unknown"
+	}
 }
 
 // VMStatusPhrase is "status <status>" for a text of evo: the cloud's

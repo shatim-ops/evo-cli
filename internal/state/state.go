@@ -31,6 +31,7 @@ type diskFile struct {
 	*File
 	VMAccessIDs   map[string]vmAccessBinding `json:"vm_access_ids,omitempty"`
 	PendingAccess map[string]accessAttempt   `json:"vm_access_attempts,omitempty"`
+	PendingDeploy map[string]deployAttempt   `json:"deploy_attempts,omitempty"`
 	RuleOwnerKeys map[string]string          `json:"rule_owner_keys,omitempty"`
 	RuleScanKeys  map[string]string          `json:"rule_scan_keys,omitempty"`
 }
@@ -87,12 +88,16 @@ func Read(path string) (*File, error) {
 	}
 
 	f.pendingAccess = disk.PendingAccess
+	f.pendingDeploy = disk.PendingDeploy
 	for i := range f.Deployments {
 		d := &f.Deployments[i]
 		if d.ID == d.VMID {
 			binding := disk.VMAccessIDs[d.VMID]
-			d.SetVMAccessID(binding.ID)
-			d.vmAccessIntent = binding.Intent
+			if config.VMAccessPath(binding.ID) != "" {
+				d.SetVMAccessID(binding.ID)
+				d.vmAccessIntent = binding.Intent
+				d.vmAccessPlanID = binding.PlanID
+			}
 		}
 		if d.CreatedBy != nil && d.CreatedBy.ServiceAccountID == "" {
 			d.CreatedBy.ruleKeyDigest = disk.RuleOwnerKeys[d.ID]
@@ -124,13 +129,13 @@ func Write(path string, f *File) error {
 		)
 	}
 
-	disk := diskFile{File: f, PendingAccess: f.pendingAccess}
+	disk := diskFile{File: f, PendingAccess: f.pendingAccess, PendingDeploy: f.pendingDeploy}
 	for _, d := range f.Deployments {
 		if d.ID != "" && d.ID == d.VMID && d.vmAccessID != "" {
 			if disk.VMAccessIDs == nil {
 				disk.VMAccessIDs = map[string]vmAccessBinding{}
 			}
-			disk.VMAccessIDs[d.VMID] = vmAccessBinding{ID: d.vmAccessID, Intent: d.vmAccessIntent}
+			disk.VMAccessIDs[d.VMID] = vmAccessBinding{ID: d.vmAccessID, Intent: d.vmAccessIntent, PlanID: d.vmAccessPlanID}
 		}
 		if d.ID != "" && d.CreatedBy != nil && d.CreatedBy.ruleKeyDigest != "" {
 			if disk.RuleOwnerKeys == nil {
@@ -280,6 +285,15 @@ func (f *File) ProjectView(admit func(string) bool) *File {
 			view.pendingAccess[id] = attempt
 		}
 	}
+	for desc, attempt := range f.pendingDeploy {
+		if admit(attempt.ProjectID) {
+			if view.pendingDeploy == nil {
+				view.pendingDeploy = map[string]deployAttempt{}
+			}
+			attempt.ProjectID = projectscope.Canonical(attempt.ProjectID)
+			view.pendingDeploy[desc] = attempt
+		}
+	}
 	return view
 }
 
@@ -359,14 +373,25 @@ func (f *File) ActiveDeployments() []*DeploymentRecord {
 // UpsertDeployment adds or updates a deployment record by ID.
 func (f *File) UpsertDeployment(rec DeploymentRecord) {
 	if a, ok := f.pendingAccess[rec.vmAccessID]; ok && a.ProjectID == rec.ProjectID && a.Owner == rec.CreatedBy.VMAccessOwner() && rec.ID != "" && rec.ID == rec.VMID {
-		rec.vmAccessIntent = a.IntentID
-		delete(f.pendingAccess, rec.vmAccessID)
+		validSource := (rec.Source == SourceProvision && a.PlanID == "") ||
+			(rec.Source == SourceDeployApply && a.PlanID != "" && a.PlanID == rec.PlanID)
+		if validSource {
+			rec.vmAccessIntent = a.IntentID
+			rec.vmAccessPlanID = a.PlanID
+			delete(f.pendingAccess, rec.vmAccessID)
+		}
 	}
 	for i := range f.Deployments {
 		if f.Deployments[i].ID == rec.ID {
 			old := &f.Deployments[i]
-			if rec.vmAccessIntent == "" && rec.vmAccessID != "" && old.VMAccessID(rec.ProjectID, rec.CreatedBy) == rec.vmAccessID {
-				rec.vmAccessIntent = old.vmAccessIntent
+			rec.PreserveVMAccessFrom(old)
+			if rec.vmAccessID != "" && old.VMAccessID(rec.ProjectID, rec.CreatedBy) == rec.vmAccessID {
+				if rec.vmAccessIntent == "" {
+					rec.vmAccessIntent = old.vmAccessIntent
+				}
+				if rec.vmAccessPlanID == "" {
+					rec.vmAccessPlanID = old.vmAccessPlanID
+				}
 			}
 			f.Deployments[i] = rec
 			return

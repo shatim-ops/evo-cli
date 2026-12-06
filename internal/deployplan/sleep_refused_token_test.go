@@ -29,11 +29,11 @@ func (c *sleptVMCloud) GetVM(context.Context, string) (*provision.VM, error) {
 	c.polls++
 	switch c.polls {
 	case 1:
-		return &provision.VM{ID: "vm-made", Status: "building"}, nil
+		return &provision.VM{ID: testMadeVMID, Status: "building"}, nil
 	case 2:
 		return nil, clerrors.New(clerrors.CodeAuthExpired, "Cloud.ru API rejected the token (401)", "repeat the command")
 	}
-	return &provision.VM{ID: "vm-made", Status: "running"}, nil
+	return &provision.VM{ID: testMadeVMID, Status: "running"}, nil
 }
 
 // The wait of deploy_apply for its new VM (finishApply) meets the refused
@@ -49,7 +49,7 @@ func TestApply_VMWaitGoesOnAfterOneRefusedToken(t *testing.T) {
 	if cloud.polls < 3 {
 		t.Fatalf("the world did not reach the refusal (%d polls): it checks nothing — %+v %v", cloud.polls, res, err)
 	}
-	if err != nil || res == nil || res.Status != "running" || res.VMID != "vm-made" {
+	if err != nil || res == nil || res.Status != "running" || res.VMID != testMadeVMID {
 		t.Fatalf("the VM wait ends at the refused token: %+v %v", res, err)
 	}
 }
