@@ -76,7 +76,7 @@ sensitive() {
         internal/tools/secret_writes.go | internal/tools/effect.go | internal/tools/cli_spec.go | \
         internal/tools/intent.go | internal/tools/retry_confirmation.go | internal/tools/intent_targets.go | internal/tools/tools_stack.go | \
         internal/tools/network_retry.go | internal/tools/network_preflight.go | internal/tools/network_delete_receipt.go | internal/tools/namecheck.go | \
-        internal/tools/provision_receipt.go | internal/tools/provision_access.go | \
+        internal/tools/provision_receipt.go | internal/tools/provision_access.go | internal/deployplan/apply.go | \
         internal/tools/history.go | internal/history/* | internal/tools/tools_history.go | internal/cli/history_view.go | \
         internal/tools/tools_auth.go | internal/intent/* | internal/secret/* | internal/secretsent/* | internal/login/flow.go | \
         internal/cli/trees.go | internal/cli/login.go | internal/floatingip/floatingip.go | internal/receipt/receipt.go | \
