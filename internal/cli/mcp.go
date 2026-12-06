@@ -492,6 +492,15 @@ func mcpEngineFactory(policy projectscope.Policy, targets *sessionTargets) func(
 		eng.Printer = output.NewWithWriter(os.Stderr, output.ModeText, false)
 		explicit, _ := named["ProjectID"].(string)
 		if policy.Bound() {
+			eng.SSHKeyLoader = func() ([]byte, string, error) {
+				priv, pub, err := loadOrGenerateSSHKey(eng.StateDir)
+				if err != nil {
+					return nil, "", clerrors.New(clerrors.Reason(err),
+						i18n.T("The server could not use its deployment SSH key.", "Серверу не удалось использовать SSH-ключ развёртывания."),
+						i18n.T("Ask the operator to check the key files and their permissions.", "Попросите оператора проверить файлы ключа и права доступа к ним."))
+				}
+				return priv, pub, nil
+			}
 			eng.Config.ProjectID = projectscope.Canonical(eng.Config.ProjectID)
 		}
 		if err := checkAllowedProject(policy, eng.Config.ProjectID, explicit); err != nil {

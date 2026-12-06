@@ -28,6 +28,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/sizer"
@@ -55,9 +56,13 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	caller := ctx
 	defer func() { retErr = e.atBound(caller, retErr) }()
 	// Stage 1: Parse compose file.
-	project, err := compose.Parse(opts.ComposeFile)
-	if err != nil {
-		return err
+	var project *compose.Project
+	var err error
+	if e.DeploymentView == nil {
+		project, err = compose.Parse(opts.ComposeFile)
+		if err != nil {
+			return err
+		}
 	}
 
 	statePath := state.DefaultPath(e.StateDir)
@@ -67,7 +72,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	if !opts.DryRun {
 		unlock, err := state.Lock(statePath)
 		if err != nil {
-			return err
+			return e.deployStateError(err)
 		}
 		defer unlock()
 	}
@@ -75,16 +80,35 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	// Stage 2: Size — check existing state.
 	stateFile, err := state.Read(statePath)
 	if err != nil {
-		return err
+		return e.deployStateError(err)
 	}
 
 	existing := stateFile.ActiveComposeDeployment()
+	if view := e.DeploymentView; view != nil {
+		if err := CheckDeployTarget(stateFile, e.Config.ProjectID); err != nil {
+			return err
+		}
+		expected := view.ActiveComposeDeployment()
+		if (existing == nil) != (expected == nil) || existing != nil && (existing.ID != expected.ID || existing.VMID != expected.VMID) {
+			return unavailableDeployment()
+		}
+		project, err = e.parseCompose(opts.ComposeFile)
+		if err != nil {
+			return err
+		}
+		// Read-only calculations use the version under this lock. All
+		// checkpoints below operate on stateFile, including its neighbors.
+		e.DeploymentView = stateFile.ProjectView(func(id string) bool {
+			return projectscope.Canonical(id) == projectscope.Canonical(e.Config.ProjectID)
+		})
+	}
 	isNewDeploy := existing == nil
 	// Another project's compose file is never sent to this VM (D62).
-	if err := composeRefusal(existing, opts.ComposeFile); err != nil {
+	w, err := e.composeCheck(existing, opts.ComposeFile)
+	if err != nil {
 		return err
 	}
-	if w := composeUnknown(existing, opts.ComposeFile); w != "" && !isNewDeploy {
+	if w != "" {
 		e.Printer.Warning(w)
 	}
 
@@ -107,7 +131,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	}
 	// One directory holds one deployment: never send this compose file to
 	// a VM of another project, nor open its ports there.
-	if !isNewDeploy && existing.ProjectID != "" && e.Config.ProjectID != "" && existing.ProjectID != e.Config.ProjectID {
+	if e.DeploymentView == nil && !isNewDeploy && existing.ProjectID != "" && e.Config.ProjectID != "" && existing.ProjectID != e.Config.ProjectID {
 		return clerrors.New(clerrors.CodeConfigInvalid,
 			i18n.Tf("this directory already has deployment %s in project %s, not in %s",
 				"в этом каталоге уже есть развёртывание %s в проекте %s, а не в %s", existing.ID, existing.ProjectID, e.Config.ProjectID),
@@ -412,6 +436,11 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	// Upload compose file.
 	composeData, err := os.ReadFile(opts.ComposeFile)
 	if err != nil {
+		if e.DeploymentView != nil {
+			return clerrors.New(clerrors.CodeComposeNotFound,
+				i18n.T("Cannot read the Compose file.", "Не удалось прочитать Compose-файл."),
+				i18n.T("Ask the server operator to check its permissions.", "Попросите оператора сервера проверить права доступа."))
+		}
 		return clerrors.Wrap(clerrors.CodeComposeNotFound,
 			i18n.Tf("cannot read compose file: %s", "не удалось прочитать compose-файл: %s", opts.ComposeFile),
 			i18n.T("Check file permissions.", "Проверьте права на файл."),
@@ -492,7 +521,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	rec.UpdatedAt = time.Now()
 	stateFile.UpsertDeployment(rec)
 	if err := state.Write(statePath, stateFile); err != nil {
-		return err
+		return e.deployStateError(err)
 	}
 
 	// Step 5: Verify.
@@ -571,13 +600,27 @@ type DeployUpdate struct {
 	Creates []string
 }
 
+func (e *Engine) deployStateError(err error) error {
+	if e.DeploymentView != nil {
+		return state.UnavailableError(err)
+	}
+	return err
+}
+
+func (e *Engine) deployReadState(full *state.File) *state.File {
+	if e.DeploymentView != nil {
+		return e.DeploymentView
+	}
+	return full
+}
+
 // DeployUpdateOf is what deploy would do with the deployment of this
 // directory (force: redeploy an unchanged compose file), nil when there is
 // none — or the state cannot be read: deploy creates a VM or stops then.
 // Reads the state and the compose file only; the deploy tool answers it
 // without confirmed=true.
 func (e *Engine) DeployUpdateOf(force bool) *DeployUpdate {
-	sf, err := state.Read(state.DefaultPath(e.StateDir))
+	sf, err := e.ReadDeploymentView()
 	if err != nil || sf.ActiveComposeDeployment() == nil {
 		return nil
 	}
@@ -600,7 +643,7 @@ func (e *Engine) DeployUpdateOf(force bool) *DeployUpdate {
 // with no answer is not listed now (floatingip.Settle) — nil when there is
 // none, or the deploy reserves no address. It reads only.
 func (e *Engine) DeployAddressAsked(ctx context.Context) *floatingip.AskError {
-	sf, err := state.Read(state.DefaultPath(e.StateDir))
+	sf, err := e.ReadDeploymentView()
 	if err != nil || len(sf.LostFloatingIPs) == 0 {
 		return nil
 	}
@@ -745,7 +788,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	// A VM of the project with this name, one this folder did not make, is
 	// refused here, before the question (FB170-2, D73): the create would
 	// get a 409 after the consent.
-	if err := e.deployNameFree(ctx, projectID, vmName, stateFile); err != nil {
+	if err := e.deployNameFree(ctx, projectID, vmName, e.deployReadState(stateFile)); err != nil {
 		return state.DeploymentRecord{}, err
 	}
 
@@ -861,7 +904,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	} else {
 		var ports *sgrules.PortPreview
 		if opts.DryRun || !opts.Yes {
-			ports = network.portPreview(ctx, e.Cloud, stateFile, nil, project, opts.Cidr)
+			ports = network.portPreview(ctx, e.Cloud, e.deployReadState(stateFile), nil, project, opts.Cidr)
 			if len(project.Ports)+len(project.UDPPorts) > 0 && ctx.Err() != nil {
 				return state.DeploymentRecord{}, ctx.Err()
 			}
@@ -890,12 +933,14 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	// boot, the VM boots offline and cloud-init can spend 10+ minutes on
 	// mirror timeouts before sshd starts. A FIP that cannot be made now is
 	// attached after boot, as before.
-	bootFIP, err := e.createBootFIP(ctx, projectID, region, vmName, stateFile)
+	receiptState, receiptProject, checkpoint := e.deployAddressState(stateFile, projectID)
+	bootFIP, err := e.createBootFIP(ctx, receiptProject, region, vmName, receiptState)
+	checkpoint()
 	if _, lost := floatingip.AsLost(err); lost {
 		// The mark of the address goes to the state before the answer:
 		// destroy, doctor and the next deploy name it.
 		if werr := state.Write(statePath, stateFile); werr != nil {
-			e.Printer.Warning(i18n.Tf("the state file could not be saved (%v)", "файл state не удалось сохранить (%v)", werr))
+			e.Printer.Warning(i18n.Tf("the state file could not be saved (%v)", "файл state не удалось сохранить (%v)", e.deployStateError(werr)))
 		}
 	}
 	if err != nil {
@@ -972,6 +1017,11 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		rec.FloatingIPID = bootFIP.ID
 		rec.VMIP = bootFIP.IPAddress
 	}
+	if prior := stateFile.FindDeployment(rec.ID); e.DeploymentView != nil && prior != nil && projectscope.Canonical(prior.ProjectID) != projectscope.Canonical(projectID) {
+		return rec, clerrors.New(clerrors.CodeVMProvisionFailed,
+			i18n.Tf("VM %q was created, but its deployment record could not be saved", "ВМ %q создана, но записать развёртывание не удалось", vm.ID),
+			i18n.T("Ask the server operator to reconcile the billed VM in the deployment state.", "Попросите оператора сервера сверить оплачиваемую ВМ с записями состояния."))
+	}
 	stateFile.UpsertDeployment(rec)
 	if err := state.Write(statePath, stateFile); err != nil {
 		// The VM exists and is billed; without its ID here nothing would
@@ -980,7 +1030,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 			i18n.Tf("VM %s was created, but the state file could not be saved", "ВМ %s создана, но файл state не удалось сохранить", vm.ID),
 			i18n.Tf("VM %s is running and billed. Delete it in the Cloud.ru console, or fix the state file problem and record it there.",
 				"ВМ %s работает и тарифицируется. Удалите её в консоли Cloud.ru или устраните проблему с файлом state и запишите ВМ туда.", vm.ID),
-			err)
+			e.deployStateError(err))
 	}
 	if createErr != nil {
 		return rec, clerrors.Wrap(clerrors.CodeVMProvisionFailed,
@@ -1186,7 +1236,20 @@ func (e *Engine) AssignFloatingIP(ctx context.Context, vmID, vmName, projectID, 
 
 // assignFloatingIP prints its progress: the waits add up to minutes.
 func (e *Engine) assignFloatingIP(ctx context.Context, vmID, vmName, projectID, azID string, sf *state.File) (ip, fipID string, err error) {
+	sf, projectID, checkpoint := e.deployAddressState(sf, projectID)
+	defer checkpoint()
 	return e.giveFloatingIP(ctx, e.Printer.StepDone, vmID, vmName, projectID, azID, sf)
+}
+
+// deployAddressState reconciles receipts using the call's canonical project.
+// The complete locked state keeps the original identities and other projects.
+func (e *Engine) deployAddressState(full *state.File, project string) (*state.File, string, func()) {
+	view := e.DeploymentView
+	if view == nil {
+		return full, project, func() {}
+	}
+	before := view.StoredAddressMarks()
+	return view, projectscope.Canonical(project), func() { floatingip.Apply(full, before, view.StoredAddressMarks()) }
 }
 
 // giveFloatingIP is AssignFloatingIP with its progress.
@@ -1772,7 +1835,7 @@ func (e *Engine) writeDecided(statePath string, sf *state.File, err error) error
 		return err
 	}
 	note := i18n.Tf("The local state was not updated (%s): status and the next deploy still go by the step before this one.",
-		"Локальный state не обновлён (%s): status и следующий deploy пока исходят из прежнего шага.", errLine(werr))
+		"Локальный state не обновлён (%s): status и следующий deploy пока исходят из прежнего шага.", errLine(e.deployStateError(werr)))
 	var going *InProgress
 	if stderrors.As(err, &going) {
 		going.Note = strings.TrimSpace(going.Note + " " + note)

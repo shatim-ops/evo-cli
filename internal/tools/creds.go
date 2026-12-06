@@ -4,12 +4,16 @@
 
 package tools
 
-import "github.com/shatim-ops/evo-cli/internal/s3"
+import (
+	"context"
+
+	"github.com/shatim-ops/evo-cli/internal/s3"
+)
 
 // accessKey returns the resolved access key (flags, env, profile) for the
 // mk8s OIDC exchange, which needs the key itself rather than an IAM token.
-func (s *Registry) accessKey() (keyID, secret string) {
-	eng, err := s.newEngine(nil)
+func (s *Registry) accessKey(ctx context.Context) (keyID, secret string) {
+	eng, err := s.engineFor(ctx, nil)
 	if err != nil || eng == nil {
 		return "", ""
 	}
@@ -18,8 +22,8 @@ func (s *Registry) accessKey() (keyID, secret string) {
 
 // s3Config returns the resolved Object Storage settings: CLOUDRU_S3_* or
 // the s3 section of the profile.
-func (s *Registry) s3Config() (s3.Config, error) {
-	eng, err := s.newEngine(nil)
+func (s *Registry) s3Config(ctx context.Context) (s3.Config, error) {
+	eng, err := s.engineFor(ctx, nil)
 	if err != nil {
 		return s3.Config{}, err
 	}

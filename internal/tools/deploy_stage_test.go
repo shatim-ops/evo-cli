@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -389,13 +390,21 @@ func TestDeployStage_OnceAndNotCutShort(t *testing.T) {
 func TestDeployInProgress_NextArgsDropForceOnceComposeUpStarted(t *testing.T) {
 	args := map[string]any{"confirmed": true, "force": true, "compose_file": "docker-compose.yml"}
 	for phase, keep := range map[string]bool{"compose-up": false, "verify": false, "docker": true, "vm": true, "ssh": true, "upload": true} {
-		got := deployInProgress(map[string]any{}, &engine.InProgress{Phase: phase, Detail: "running"}, args)
+		got := deployInProgress(map[string]any{}, &engine.InProgress{Phase: phase, Detail: "running"}, args, false)
 		next, _ := got["next_args"].(map[string]any)
 		if _, has := next["force"]; has != keep {
 			t.Errorf("%s: next_args %v, force kept = %v, want %v", phase, next, has, keep)
 		}
 		if next["compose_file"] != "docker-compose.yml" {
 			t.Errorf("%s: next_args lost an argument: %v", phase, next)
+		}
+	}
+	args["compose_file"] = filepath.Join(t.TempDir(), "host-compose.yml")
+	for _, bound := range []bool{false, true} {
+		got := deployInProgress(map[string]any{}, &engine.InProgress{Phase: "upload"}, args, bound)
+		next := got["next_args"].(map[string]any)
+		if _, shown := next["compose_file"]; shown == bound || bound && !strings.Contains(got["warning"].(string), "compose_file") {
+			t.Fatalf("bound=%v: %v", bound, got)
 		}
 	}
 	if _, ok := args["force"]; !ok {

@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -543,7 +544,13 @@ func (r *Registry) SetReadOnly() { r.readOnly = true }
 // registry serves calls.
 func (r *Registry) SetProjectBound() {
 	r.projectBound = true
-	for _, t := range r.tools {
+	for i := range r.tools {
+		t := &r.tools[i]
+		if t.Name == "stack_plan" {
+			props := t.InputSchema["properties"].(map[string]any)
+			props["project_id"] = withMinLength(strProp("Allowed project UUID for this stack. Defaults to the current project."))
+			t.Decl.IDArgs = append(slices.Clone(decls[t.Name].IDArgs), idArg{name: "project_id", why: whyProjectArg})
+		}
 		if everySendIsAChange[t.Name].read != "" && len(targetArgs(t.Name)) != 0 {
 			props := t.InputSchema["properties"].(map[string]any)
 			props["retry_confirmation"] = map[string]any{"type": "string", "description": "One-use confirmation from interrupted.retry_confirmation. Supply with confirmed=true only after the person agrees to one additional change."}
