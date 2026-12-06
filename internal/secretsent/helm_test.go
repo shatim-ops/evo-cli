@@ -389,11 +389,12 @@ func TestD114_URLPasswords_UnencodedSlashQueryHashAndNoFalsePositives(t *testing
 	}
 }
 
-// D114 / #2465: CleanHelmSets removes secret value elements even when a pair is
-// split across separate --set entries (in either order) while preserving safe
-// --set entries and non-secret pairs like max_tokens and public_key.
+// D114 / #2465: CleanHelmSetsWithValues removes secret value elements even when
+// a pair is split across separate --set entries (in either order) while
+// preserving safe --set entries and non-secret pairs like max_tokens and
+// public_key.
 func TestD114_CleanHelmSets_SplitPairsAndURLs(t *testing.T) {
-	kept, stripped := CleanHelmSets([]string{
+	kept, stripped := CleanHelmSetsWithValues("", []string{
 		"env[0].name=API_TOKEN",
 		"env[0].value=CANARY_SPLIT_SEC_1",
 		"env[1].value=CANARY_SPLIT_SEC_2",
@@ -402,16 +403,16 @@ func TestD114_CleanHelmSets_SplitPairsAndURLs(t *testing.T) {
 		"replicaCount=3",
 	})
 	if !stripped {
-		t.Fatalf("CleanHelmSets stripped = false, want true (kept=%v)", kept)
+		t.Fatalf("CleanHelmSetsWithValues stripped = false, want true (kept=%v)", kept)
 	}
 	joined := strings.Join(kept, "\n")
 	for _, leak := range []string{"CANARY_SPLIT_SEC_1", "CANARY_SPLIT_SEC_2", "Ab/Cd+Ef_PASS"} {
 		if strings.Contains(joined, leak) {
-			t.Errorf("CleanHelmSets kept secret %q in %v", leak, kept)
+			t.Errorf("CleanHelmSetsWithValues kept secret %q in %v", leak, kept)
 		}
 	}
 	if !strings.Contains(joined, "replicaCount=3") {
-		t.Errorf("CleanHelmSets dropped safe entry replicaCount=3: %v", kept)
+		t.Errorf("CleanHelmSetsWithValues dropped safe entry replicaCount=3: %v", kept)
 	}
 
 	// Non-secret pairs (max_tokens, public_key) must NOT be stripped.
@@ -422,9 +423,9 @@ func TestD114_CleanHelmSets_SplitPairsAndURLs(t *testing.T) {
 		"env[1].value=ssh-ed25519-AAAAC3",
 		"replicaCount=2",
 	}
-	bKept, bStripped := CleanHelmSets(benignSets)
+	bKept, bStripped := CleanHelmSetsWithValues("", benignSets)
 	if bStripped || len(bKept) != len(benignSets) {
-		t.Errorf("CleanHelmSets stripped benign sets: stripped=%v kept=%v", bStripped, bKept)
+		t.Errorf("CleanHelmSetsWithValues stripped benign sets: stripped=%v kept=%v", bStripped, bKept)
 	}
 }
 

@@ -1846,16 +1846,10 @@ func (c *valCollector) collectSetsWithDocs(sets []string, docs []*yaml.Node, bro
 	}
 }
 
-// CleanHelmSets removes secret-bearing --set assignments (including secret
-// value elements of pairs split across multiple --set entries and URLs with
-// userinfo) while preserving safe --set entries.
-func CleanHelmSets(sets []string) (kept []string, stripped bool) {
-	return CleanHelmSetsWithValues("", sets)
-}
-
-// CleanHelmSetsWithValues removes secret-bearing --set assignments while also
-// resolving cross-source pairs whose name/key is defined in values YAML and
-// whose value is passed in sets.
+// CleanHelmSetsWithValues removes secret-bearing --set assignments (including
+// secret value elements of pairs split across multiple --set entries, URLs with
+// userinfo, and cross-source pairs whose name/key is defined in values YAML
+// while the value is passed in sets) while preserving safe --set entries.
 func CleanHelmSetsWithValues(values string, sets []string) (kept []string, stripped bool) {
 	if len(sets) == 0 {
 		return nil, false
