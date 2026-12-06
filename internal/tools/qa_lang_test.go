@@ -161,7 +161,7 @@ var cloudSegment = regexp.MustCompile(`^(?:[\w.-]+ API \d{3}|HTTP \d{3})$`)
 
 // Registered product names occur verbatim in localized CLI output.
 var apiProductName = regexp.MustCompile(`\b(?:Managed Kubernetes|Container Apps?|Kafka|Redis|Certificate Manager|Let's Encrypt|Object Storage|Evolution DNS)\b`)
-var serviceLabel = regexp.MustCompile(`^(?:Organization|[a-z][a-z0-9._-]*) API$`)
+var serviceLabel = regexp.MustCompile(`^(?:Organization|[A-Z][A-Z0-9._-]+|[a-z][a-z0-9._-]*) API$`)
 var requestIDSuffix = regexp.MustCompile(requestIDNamed.String() + "$")
 var transportStatus = regexp.MustCompile(`^API (?:returned status \d{3}(?: after \d+ retries)?|вернул статус \d{3}(?: после \d+ повторов)?)$`)
 
@@ -1116,6 +1116,14 @@ func TestQA11_APIErrorFrame(t *testing.T) {
 		{"usage-lowercase-en-before-http-ru", clerrors.CodeUsage, i18n.RU, "укажите image или image_id, не оба: denied: HTTP 403: повторите запрос", "denied"},
 		{"usage-lowercase-en-after-http-ru", clerrors.CodeUsage, i18n.RU, "укажите image или image_id, не оба: HTTP 403: denied", "denied"},
 		{"usage-lowercase-en-standalone-ru", clerrors.CodeUsage, i18n.RU, "укажите image или image_id, не оба: denied", "denied"},
+		{"usage-lowercase-en-before-iam-api-ru", clerrors.CodeUsage, i18n.RU, "denied: IAM API: укажите image или image_id, не оба", "denied"},
+		{"usage-lowercase-en-before-ru", clerrors.CodeUsage, i18n.RU, "denied: укажите image или image_id, не оба", "denied"},
+		{"usage-tool-prefix-before-ru", clerrors.CodeUsage, i18n.RU, "doctor: не прошли проверки: 1", ""},
+		{"usage-flag-prefix-before-ru", clerrors.CodeUsage, i18n.RU, "--image-id: укажите image или image_id, не оба", ""},
+		{"usage-snake-prefix-before-ru", clerrors.CodeUsage, i18n.RU, "image_id: укажите image или image_id, не оба", ""},
+		{"usage-uuid-prefix-before-ru", clerrors.CodeUsage, i18n.RU, "00000000-0000-4000-8000-000000000001: укажите image или image_id, не оба", ""},
+		{"api-error-iam-label-ru", clerrors.CodeAPIError, i18n.RU, "IAM API: Не удалось проверить ключ: HTTP 500: fixture", ""},
+		{"api-error-iam-label-english-prefix-ru", clerrors.CodeAPIError, i18n.RU, "denied: IAM API: Не удалось проверить ключ: HTTP 500: fixture", "denied"},
 		{"api-error-product-with-ru-frame", clerrors.CodeAPIError, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", ""},
 		{"not-found-product-only-ru", clerrors.CodeNotFound, i18n.RU, "Container Apps", "missing Russian context"},
 		{"not-found-ru-product-prefix-ru", clerrors.CodeNotFound, i18n.RU, "Каталог Container Apps: HTTP 500: Request failed", ""},
@@ -1406,6 +1414,35 @@ func TestQA11_AnswerLanguageFields(t *testing.T) {
 	if _, ok := badHint["hint"]; !ok {
 		t.Errorf("non-string array hint must be flagged, got %v", badHint)
 	}
+	for _, tc := range []struct {
+		name string
+		m    map[string]any
+		want bool
+	}{
+		{"usage-empty-error", map[string]any{"reason": clerrors.CodeUsage, "status": "error", "error": ""}, true},
+		{"status-error-without-reason-empty-error", map[string]any{"status": "error", "error": ""}, true},
+		{"ok-status-empty-error", map[string]any{"status": "ok", "error": ""}, false},
+	} {
+		gotFields := answerLanguageFields(tc.m)
+		v, ok := gotFields["error"]
+		if ok != tc.want {
+			t.Errorf("%s: answerLanguageFields error present=%v (val=%q), want %v", tc.name, ok, v, tc.want)
+		}
+		if tc.want {
+			if issue := answerLanguageIssue(i18n.RU, clerrors.CodeUsage, "error", v, nil); issue != "missing Russian context" {
+				t.Errorf("%s RU empty error: got %q, want %q", tc.name, issue, "missing Russian context")
+			}
+			if issue := answerLanguageIssue(i18n.EN, clerrors.CodeUsage, "error", v, nil); issue != "empty error" {
+				t.Errorf("%s EN empty error: got %q, want %q", tc.name, issue, "empty error")
+			}
+		}
+	}
+	if issue := answerLanguageIssue(i18n.RU, clerrors.CodeUsage, "error", "type: значение не входит в список: public, private", map[string]any{"type": "bogus"}); issue != "" {
+		t.Errorf("argument prefix before Cyrillic must be allowed, got %q", issue)
+	}
+	if issue := answerLanguageIssue(i18n.RU, clerrors.CodeUsage, "error", "denied: значение не входит в список: public, private", map[string]any{"type": "bogus"}); issue != "denied" {
+		t.Errorf("untranslated lowercase prefix before Cyrillic must fail, got %q", issue)
+	}
 }
 
 func hasCyrillic(s string) bool {
@@ -1496,8 +1533,9 @@ func answerLanguageFields(m map[string]any) map[string]string {
 	if m["reason"] == nil && m["status"] == nil {
 		return fields // Data-only answers have a separate CLI renderer and machine contract.
 	}
+	isErrorAnswer := m["reason"] != nil || m["status"] == "error"
 	for _, key := range answerLanguageFieldKeys {
-		if v, ok := m[key].(string); ok && v != "" {
+		if v, ok := m[key].(string); ok && (v != "" || (key == "error" && isErrorAnswer)) {
 			fields[key] = v
 		}
 	}
@@ -1538,6 +1576,14 @@ func toolReasonAllowsCloudResponse(reason string) bool {
 	default:
 		return true
 	}
+}
+
+func isLocalPrefixIdentifier(plain string, args map[string]any) bool {
+	if _, ok := args[plain]; ok {
+		return true
+	}
+	_, ok := cliSpecs[plain]
+	return ok
 }
 
 func answerLanguageIssue(lang, reason, field, text string, args map[string]any) string {
@@ -1615,7 +1661,7 @@ func answerLanguageIssue(lang, reason, field, text string, args map[string]any) 
 			for _, tok := range strings.Fields(cleaned) {
 				w := strings.Trim(tok, "<([{«\"'`>,.;:!?)]}…»")
 				plain := contractionMarks.Replace(w)
-				if plainWord(plain) && (seenCyrillic || unicode.IsUpper(rune(plain[0]))) {
+				if plainWord(plain) && (seenCyrillic || unicode.IsUpper(rune(plain[0])) || !isLocalPrefixIdentifier(plain, args)) {
 					return seg
 				}
 			}
@@ -1686,7 +1732,7 @@ func walkLang(t *testing.T, lang, kind string, edit func(*config.Config)) (bad m
 	bad = map[string]string{}
 	left = map[string]bool{}
 	var mu sync.Mutex
-	n = walkAnswers(t, kind, edit, func(c langCall, m map[string]any) {
+	n = walkAnswersStatus(t, kind, edit, func(c langCall, m map[string]any, isErr bool) {
 		reason, _ := m["reason"].(string)
 		if reason == "" {
 			reason = fmt.Sprint("status ", m["status"])
@@ -1718,7 +1764,13 @@ func walkLang(t *testing.T, lang, kind string, edit func(*config.Config)) (bad m
 		for field, raw := range nonStringAnswerLanguageFields(m) {
 			recordIssue(field, reason, fmt.Sprint(raw), fmt.Sprintf("non-string %T", raw))
 		}
-		for field, s := range answerLanguageFields(m) {
+		fields := answerLanguageFields(m)
+		if isErr {
+			if v, ok := m["error"].(string); ok {
+				fields["error"] = v
+			}
+		}
+		for field, s := range fields {
 			recordIssue(field, reason, s, answerLanguageIssue(lang, reason, field, s, c.args))
 		}
 		if refusals, ok := m["refusals"].([]any); ok {
@@ -1731,7 +1783,7 @@ func walkLang(t *testing.T, lang, kind string, edit func(*config.Config)) (bad m
 				for _, rf := range []string{"error", "hint"} {
 					if rv, exists := rm[rf]; exists && rv != nil {
 						if rs, ok := rv.(string); ok {
-							if rs != "" {
+							if rs != "" || rf == "error" {
 								recordIssue("refusals."+rf, rr, rs, answerLanguageIssue(lang, rr, rf, rs, c.args))
 							}
 						} else {
@@ -1750,6 +1802,12 @@ func walkLang(t *testing.T, lang, kind string, edit func(*config.Config)) (bad m
 // of its langArgSets, and hands each JSON object answer to check (called
 // from several goroutines). It returns the number of calls.
 func walkAnswers(t *testing.T, kind string, edit func(*config.Config), check func(c langCall, m map[string]any)) int {
+	return walkAnswersStatus(t, kind, edit, func(c langCall, m map[string]any, _ bool) {
+		check(c, m)
+	})
+}
+
+func walkAnswersStatus(t *testing.T, kind string, edit func(*config.Config), check func(c langCall, m map[string]any, isErr bool)) int {
 	rt := &contractRT{kind: kind}
 	reg := contractRegCfg(t, rt, edit)
 	var calls []langCall
@@ -1766,7 +1824,7 @@ func walkAnswers(t *testing.T, kind string, edit func(*config.Config), check fun
 			defer wg.Done()
 			for c := range ch {
 				tl, _ := reg.Lookup(c.tool)
-				text, _, pan := contractCall(tl, c.args, 150*time.Millisecond)
+				text, isErr, pan := contractCall(tl, c.args, 150*time.Millisecond)
 				if pan != "" {
 					continue
 				}
@@ -1774,7 +1832,7 @@ func walkAnswers(t *testing.T, kind string, edit func(*config.Config), check fun
 				if json.Unmarshal([]byte(text), &m) != nil {
 					continue
 				}
-				check(c, m)
+				check(c, m, isErr)
 			}
 		}()
 	}

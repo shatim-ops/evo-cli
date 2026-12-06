@@ -50,7 +50,7 @@ func hasCyrillicText(s string) bool {
 var (
 	cliContractionMarks = strings.NewReplacer("'", "", "’", "")
 	cliCloudSegment     = regexp.MustCompile(`^(?:[\w.-]+ API \d{3}|HTTP \d{3})$`)
-	cliServiceLabel     = regexp.MustCompile(`^(?:Organization|[a-z][a-z0-9._-]*) API$`)
+	cliServiceLabel     = regexp.MustCompile(`^(?:Organization|[A-Z][A-Z0-9._-]+|[a-z][a-z0-9._-]*) API$`)
 	cliTransportStatus  = regexp.MustCompile(`^API (?:returned status \d{3}(?: after \d+ retries)?|вернул статус \d{3}(?: после \d+ повторов)?)$`)
 	cliProductName      = regexp.MustCompile(`\b(?:Managed Kubernetes|Container Apps?|Kafka|Redis|Certificate Manager|Let's Encrypt|Object Storage|Evolution DNS)\b`)
 	cliArgToken         = regexp.MustCompile(`^(?:--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=\S+)?|<[A-Za-z0-9_|.-]+>|[A-Za-z0-9][A-Za-z0-9._:,/=-]*)$`)
@@ -695,11 +695,59 @@ func cliEnglishPhrase(s string) string {
 	return ""
 }
 
-func cliLatinSegment(prefix string, strictAllSegments bool) string {
+var cliSingleWordCommands = sync.OnceValue(func() map[string]bool {
+	cmds := map[string]bool{"evo": true}
+	for _, sub := range cliRoot().Commands() {
+		if cliPlainWord(sub.Name()) && !unicode.IsUpper(rune(sub.Name()[0])) {
+			cmds[sub.Name()] = true
+		}
+	}
+	return cmds
+})
+
+func isCLILocalPrefixIdentifier(plain string, argNames map[string]bool) bool {
+	if argNames[plain] {
+		return true
+	}
+	return cliSingleWordCommands()[plain]
+}
+
+func cliCallArgNames(argv []string) map[string]bool {
+	names := map[string]bool{}
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if a == "call" && i > 0 && argv[i-1] == "tools" && i+1 < len(argv) && !strings.HasPrefix(argv[i+1], "-") {
+			names[argv[i+1]] = true
+		}
+		if a == "--arg" && i+1 < len(argv) {
+			if k, _, ok := strings.Cut(argv[i+1], "="); ok && k != "" {
+				names[k] = true
+			}
+			i++
+			continue
+		}
+		if rest, ok := strings.CutPrefix(a, "--arg="); ok {
+			if k, _, ok := strings.Cut(rest, "="); ok && k != "" {
+				names[k] = true
+			}
+			continue
+		}
+		if rest, ok := strings.CutPrefix(a, "--"); ok && rest != "" {
+			k, _, _ := strings.Cut(rest, "=")
+			if k != "" {
+				names[k] = true
+			}
+		}
+	}
+	return names
+}
+
+func cliLatinSegment(prefix string, strictAllSegments bool, argNames map[string]bool) string {
 	if strings.TrimSpace(prefix) == "" {
 		return ""
 	}
 	frameHasCyrillic := hasCyrillicText(prefix)
+	seenCyrillic := false
 	for rest := prefix; rest != ""; {
 		var seg string
 		seg, rest, _ = cutCLIErrorSegment(rest)
@@ -715,6 +763,9 @@ func cliLatinSegment(prefix string, strictAllSegments bool) string {
 				continue
 			}
 			if strictAllSegments {
+				if !seenCyrillic && frameHasCyrillic && argNames[seg] {
+					continue
+				}
 				return seg
 			}
 			if phrase := cliEnglishPhrase(seg); phrase != "" {
@@ -725,13 +776,14 @@ func cliLatinSegment(prefix string, strictAllSegments bool) string {
 				for _, tok := range strings.Fields(cleaned) {
 					w := strings.Trim(tok, "<([{«\"'`>,.;:!?)]}…»")
 					plain := cliContractionMarks.Replace(w)
-					if cliPlainWord(plain) && unicode.IsUpper(rune(plain[0])) {
+					if cliPlainWord(plain) && (seenCyrillic || unicode.IsUpper(rune(plain[0])) || !isCLILocalPrefixIdentifier(plain, argNames)) {
 						return seg
 					}
 				}
 			}
 			continue
 		}
+		seenCyrillic = true
 		if phrase := cliEnglishPhrase(seg); phrase != "" {
 			return phrase
 		}
@@ -776,6 +828,10 @@ func cliReasonAllowsCloudResponse(reason string) bool {
 }
 
 func cliLanguageIssue(lang, reason, field, text string, echoed []string) string {
+	return cliLanguageIssueWithArgs(lang, reason, field, text, echoed, nil)
+}
+
+func cliLanguageIssueWithArgs(lang, reason, field, text string, echoed []string, argNames map[string]bool) string {
 	orig := text
 	if strings.TrimSpace(orig) == "" {
 		if lang == i18n.RU {
@@ -795,20 +851,31 @@ func cliLanguageIssue(lang, reason, field, text string, echoed []string) string 
 			prefix, hasCloud := splitCLIErrorPrefix(orig, visible)
 			strict := reason == clerrors.CodeAPIError || hasCloud
 			if !hasCyrillicText(prefix) {
-				if seg := cliLatinSegment(prefix, strict); seg != "" {
+				if seg := cliLatinSegment(prefix, strict, argNames); seg != "" {
 					return seg
 				}
 				return "missing Russian context"
 			}
-			return cliLatinSegment(prefix, strict)
+			return cliLatinSegment(prefix, strict, argNames)
+		}
+		if cloudPrefix, hasCloudMarker := splitCLIErrorPrefix(orig, visible); hasCloudMarker {
+			if !hasCyrillicText(cloudPrefix) {
+				if seg := cliLatinSegment(cloudPrefix, true, argNames); seg != "" {
+					return seg
+				}
+				return "missing Russian context"
+			}
+			if seg := cliLatinSegment(cloudPrefix, true, argNames); seg != "" {
+				return seg
+			}
 		}
 		if !hasCyrillicText(visible) {
-			if seg := cliLatinSegment(visible, false); seg != "" {
+			if seg := cliLatinSegment(visible, false, argNames); seg != "" {
 				return seg
 			}
 			return "missing Russian context"
 		}
-		return cliLatinSegment(visible, false)
+		return cliLatinSegment(visible, false, argNames)
 	}
 	if strings.TrimSpace(visible) != "" && !hasCyrillicText(visible) && !isCLIVerbatimCommandOrURL(visible) {
 		if phrase := cliEnglishPhrase(visible); phrase != "" {
@@ -816,7 +883,7 @@ func cliLanguageIssue(lang, reason, field, text string, echoed []string) string 
 		}
 		return "missing Russian context"
 	}
-	return cliLatinSegment(visible, false)
+	return cliLatinSegment(visible, false, argNames)
 }
 
 func TestQA11_ToolErrorsInCLILanguage(t *testing.T) {
@@ -862,11 +929,12 @@ func TestQA11_ToolErrorsInCLILanguage(t *testing.T) {
 				if e.Reason != c.reason || code != clerrors.ExitCode(clerrors.New(c.reason, "", "")) || !strings.Contains(e.Message, want) {
 					t.Errorf("%v: exit %d, %+v; want %s and %q in the message", c.args, code, e, c.reason, want)
 				}
-				if issue := cliLanguageIssue(lang, e.Reason, "error", e.Message, nil); issue != "" {
+				argNames := cliCallArgNames(c.args)
+				if issue := cliLanguageIssueWithArgs(lang, e.Reason, "error", e.Message, nil, argNames); issue != "" {
 					t.Errorf("%v (%s) message %q: %s", c.args, lang, e.Message, issue)
 				}
 				if e.Hint != "" || jsonHint != "" {
-					if issue := cliLanguageIssue(lang, e.Reason, "hint", e.Hint, nil); issue != "" {
+					if issue := cliLanguageIssueWithArgs(lang, e.Reason, "hint", e.Hint, nil, argNames); issue != "" {
 						t.Errorf("%v (%s) hint %q: %s", c.args, lang, e.Hint, issue)
 					}
 				}
@@ -1014,12 +1082,31 @@ func TestQA11_CLISegmentLanguageCheck(t *testing.T) {
 		{"command-followed-by-two-word-prose-hint", clerrors.CodeAuthFailed, "hint", "evo login and retry", nil, "evo login and retry"},
 		{"english-hint", clerrors.CodeComposeInvalid, "hint", "Request failed", nil, "Request failed"},
 		{"usage-http-marker-does-not-hide-english-in-ru", clerrors.CodeUsage, "error", "укажите image или image_id, не оба: HTTP 403: Request failed", nil, "Request failed"},
+		{"usage-lowercase-en-before-http-ru", clerrors.CodeUsage, "error", "укажите image или image_id, не оба: denied: HTTP 403: повторите запрос", nil, "denied"},
+		{"usage-lowercase-en-after-http-ru", clerrors.CodeUsage, "error", "укажите image или image_id, не оба: HTTP 403: denied", nil, "denied"},
+		{"usage-lowercase-en-standalone-ru", clerrors.CodeUsage, "error", "укажите image или image_id, не оба: denied", nil, "denied"},
+		{"usage-lowercase-en-before-iam-api-ru", clerrors.CodeUsage, "error", "denied: IAM API: укажите image или image_id, не оба", nil, "denied"},
+		{"usage-lowercase-en-before-ru", clerrors.CodeUsage, "error", "denied: укажите image или image_id, не оба", nil, "denied"},
+		{"usage-command-prefix-before-ru", clerrors.CodeUsage, "error", "doctor: не прошли проверки: 1", nil, ""},
+		{"usage-flag-prefix-before-ru", clerrors.CodeUsage, "error", "--image-id: укажите image или image_id, не оба", nil, ""},
+		{"usage-snake-prefix-before-ru", clerrors.CodeUsage, "error", "image_id: укажите image или image_id, не оба", nil, ""},
+		{"usage-uuid-prefix-before-ru", clerrors.CodeUsage, "error", "00000000-0000-4000-8000-000000000001: укажите image или image_id, не оба", nil, ""},
+		{"api-error-iam-label-ru", clerrors.CodeAPIError, "error", "IAM API: Не удалось проверить ключ: HTTP 500: fixture", nil, ""},
+		{"api-error-iam-label-english-prefix-ru", clerrors.CodeAPIError, "error", "denied: IAM API: Не удалось проверить ключ: HTTP 500: fixture", nil, "denied"},
+		{"api-error-request-api-label-rejected", clerrors.CodeAPIError, "error", "Request API: Ошибка: HTTP 500: fixture", nil, "Request API"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := cliLanguageIssue(i18n.RU, tc.reason, tc.field, tc.text, tc.echoed); got != tc.want {
 				t.Errorf("%s (%q): got %q, want %q", tc.name, tc.text, got, tc.want)
 			}
 		})
+	}
+	argNames := cliCallArgNames([]string{"tools", "call", "dns_zone_create", "--arg", "domain=example.com.", "--arg", "type=bogus"})
+	if got := cliLanguageIssueWithArgs(i18n.RU, clerrors.CodeUsage, "error", "type: значение не входит в список: public, private", nil, argNames); got != "" {
+		t.Errorf("CLI argument prefix before Cyrillic must be allowed, got %q", got)
+	}
+	if got := cliLanguageIssueWithArgs(i18n.RU, clerrors.CodeUsage, "error", "denied: значение не входит в список: public, private", nil, argNames); got != "denied" {
+		t.Errorf("CLI untranslated lowercase prefix before Cyrillic must fail, got %q", got)
 	}
 	if got := cliLanguageIssue(i18n.EN, clerrors.CodeComposeInvalid, "error", "", nil); got == "" {
 		t.Error("EN empty error message must fail")
