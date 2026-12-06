@@ -393,27 +393,37 @@ func TestPgBackupCreate_UnnamedBackupRefusesCreate(t *testing.T) {
 }
 
 func TestCaDeploy_LostCreateUnnamedAppStaysAmbiguous(t *testing.T) {
-	var posts, lists int
-	fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
-		if r.URL.Host != "containers.api.cloud.ru" || r.URL.Path != "/v2/containers" {
-			return false
-		}
-		if r.Method == http.MethodPost {
-			posts++
-			w.WriteHeader(http.StatusInternalServerError)
-			io.WriteString(w, `{"message":"gateway lost reply"}`)
-			return true
-		}
-		lists++
-		io.WriteString(w, `{"data":[{"id":"app-1"}]}`)
-		return true
-	}}
-	got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), "ca_deploy", map[string]any{
-		"name":      "my-app",
-		"image":     "nginx:alpine",
-		"confirmed": true,
-	})
-	if !failed || posts != 1 || lists != 1 || got["warning"] == nil || got["status"] == "creating" {
-		t.Fatalf("unnamed container row must keep recovery ambiguous: failed=%v posts=%d lists=%d (%s)", failed, posts, lists, raw)
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"unnamed_only", `{"data":[{"id":"app-1"}]}`},
+		{"mixed_named_and_unnamed", `{"data":[{"id":"app-1","name":"my-app"},{"id":"app-2"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts, lists int
+			fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Host != "containers.api.cloud.ru" || r.URL.Path != "/v2/containers" {
+					return false
+				}
+				if r.Method == http.MethodPost {
+					posts++
+					w.WriteHeader(http.StatusInternalServerError)
+					io.WriteString(w, `{"message":"gateway lost reply"}`)
+					return true
+				}
+				lists++
+				io.WriteString(w, tc.body)
+				return true
+			}}
+			got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), "ca_deploy", map[string]any{
+				"name":      "my-app",
+				"image":     "nginx:alpine",
+				"confirmed": true,
+			})
+			if !failed || posts != 1 || lists != 1 || got["warning"] == nil || got["status"] == "creating" || got["id"] != nil {
+				t.Fatalf("unnamed container row must keep recovery ambiguous: failed=%v posts=%d lists=%d (%s)", failed, posts, lists, raw)
+			}
+		})
 	}
 }
