@@ -105,11 +105,12 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "vm_get",
-			Description: "Live details of one VM by vm_id or name: private_ip, public_ip (public or floating), state, every network interface with its security groups and subnet. Use it whenever you need a VM's IP: 'list' and 'status' read the local state and omit the private IP. Do not shell out to curl or ssh for it. diagnose: true also reads the rules of each group and answers checks (ok, problem or unknown, each with its fact), exposure (ports open to the internet and the sources of port 22, as facts) and one result: ok, problem or incomplete. What evo could not read is in not_checked with why, never counted as ok. The answer names facts; changing a rule is a separate call with consent.",
+			Description: "Read a live VM by UUID or name: state, private and public IPs, interfaces, flavor_id and flavor_name. The full card adds security groups, allowed address pairs and subnets. With light=true, a UUID takes one VM GET after project admission. not_checked explains skipped network fields and missing flavor data. diagnose=true reads group rules and returns checks, internet exposure, sources of port 22 and a VM/network health result (ok, problem or incomplete). Missing flavor data does not affect that result.",
 			InputSchema: objSchema(map[string]any{
-				"vm_id":    strProp("VM UUID (from a stack output, deploy_apply/provision result, or list). vm_id or name is required."),
+				"vm_id":    strProp("VM UUID from vm_list; required unless name is given."),
 				"name":     strProp("VM name (alternative to vm_id)."),
-				"diagnose": boolProp("Also read the rules of each security group of the VM and answer checks, exposure, result and not_checked."),
+				"light":    boolProp("Read the VM card only. Incompatible with diagnose=true."),
+				"diagnose": boolProp("Read group rules and report VM and network health."),
 			}),
 		},
 		{
@@ -620,6 +621,11 @@ func (s *Registry) registerTools() {
 			Name:        "disk_list",
 			Description: "List block-storage disks (id, name, size_gb, state, disk_type, zone, attached VMs). Read-only.",
 			InputSchema: objSchema(map[string]any{}),
+		},
+		{
+			Name:        "disk_get",
+			Description: "Read a block-storage disk by UUID in one disk GET. With --allow-project the server first checks the project's disk list. Returns size, type, zone, the reported bootable, encrypted, readonly and shared flags, serial_id and attached VMs. Fields the card could not establish are in not_checked.",
+			InputSchema: objSchema(map[string]any{"disk_id": withMinLength(uuidProp("Disk UUID (from disk_list)."))}, "disk_id"),
 		},
 		{
 			Name:        "disk_create",
@@ -1611,6 +1617,7 @@ func (s *Registry) registerTools() {
 		"backup_restore":       s.gated("backup_restore", s.planBackupRestore),
 		"backup_delete":        s.gated("backup_delete", s.planBackupDelete),
 		"disk_list":            s.handleDiskList,
+		"disk_get":             s.handleDiskGet,
 		"disk_create":          s.gated("disk_create", s.planDiskCreate),
 		"disk_attach":          s.gated("disk_attach", s.planDiskAttach),
 		"disk_detach":          s.gated("disk_detach", s.planDiskDetach),

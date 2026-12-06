@@ -63,7 +63,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	eng, noEngine := r.engineOfProjectCall(ctx, args)
 	if eng != nil {
 		in.Zone, in.Key = eng.Config.Region, eng.Maker()
-		if r.projectBound {
+		if r.projectBound || cardOf(name) == kindDisk {
 			in.KeyFingerprint = makerFingerprint(eng)
 		}
 	}
@@ -1371,13 +1371,15 @@ func deleteByID(in intent.Intent) (a idArg, k *ownerKind, id string, ok bool) {
 // addressed by id is checked by a read of that id (checkByID), any other
 // by the list of what it names (checkByList).
 func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engine.Engine, recordedVMID string) (found string, settled bool, listedID string) {
+	_, k, id, byID := deleteByID(in)
 	if r.projectBound {
-		if in.InFlight() || !in.SameMaker(eng.Maker(), makerFingerprint(eng)) {
+		// Disk cards verify the key for both diagnostics in readSkipOf.
+		if in.InFlight() || (k != kindDisk && !in.SameMaker(eng.Maker(), makerFingerprint(eng))) {
 			return "", false, ""
 		}
 		ctx = withCallProject(ctx, in.ProjectID)
 	}
-	if _, k, id, ok := deleteByID(in); ok {
+	if byID {
 		return r.checkByID(ctx, in, k, id, eng)
 	}
 	return r.checkListedResource(ctx, in, eng.Config.ProjectID, recordedVMID)
@@ -1388,14 +1390,22 @@ func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engi
 // words.
 func (r *Registry) checkByID(ctx context.Context, in intent.Intent, k *ownerKind, id string, eng *engine.Engine) (found string, settled bool, gone string) {
 	what, tool := quoteCloud(id), quoteCloud(in.Tool)
-	m, isGone, skip, err := r.readByID(ctx, k, id, in.Key, eng)
+	m, isGone, skip, err := r.readByID(ctx, k, id, in.Key, in.KeyFingerprint, eng)
 	switch {
+	case k == kindDisk && skip == readOtherKey:
+		return i18n.T("not checked: the delete was sent with another key", "не проверено: удаление было отправлено другим ключом"), false, ""
+	case skip == readNoKeyProof:
+		return i18n.T("not checked: the record does not identify the original access key", "не проверено: запись не позволяет подтвердить исходный ключ доступа"), false, ""
 	case skip == readNoCard || skip == readOtherKey:
 		// Never closed here; the record's own words say why (pendingNote).
 		return "", false, ""
+	case skip == readUnverified:
+		return i18n.T("not checked: disk identity or project membership could not be verified", "не проверено: не удалось подтвердить ID диска или его принадлежность проекту"), false, ""
 	case skip == readNoKey:
 		return i18n.Tf("not checked: the record or this run names no key, and another key may not see %s — run doctor with the key that sent the delete",
 			"не проверено: запись или этот запуск не называет ключ, а другой ключ может не видеть %s — запустите doctor с ключом, который отправил удаление", what), false, ""
+	case err == nil && k == kindDisk && !diskCardMatches(m, id, firstNonEmptyStr(in.ProjectID, eng.Config.ProjectID)):
+		return i18n.T("not checked: the disk card does not match the recorded target", "не проверено: карточка диска не соответствует цели записи"), false, ""
 	case err == nil:
 		status := firstNonEmptyStr(stringArg(m, "status"), stringArg(m, "state"))
 		return i18n.Tf("%s %s is still there (status %s): the delete did not take effect, or is still going — run doctor again, or the same %s",
@@ -1421,27 +1431,36 @@ const (
 	readOtherKey
 	// readNoKey: the call or this run names no key.
 	readNoKey
+	// readNoKeyProof: the record cannot identify the original access key.
+	readNoKeyProof
+	// readUnverified: the target could not be admitted for a card read.
+	readUnverified
 )
 
-// readByID is the one rule by which a read tells that a resource evo
-// wrote of is gone: doctor closes a cut delete with it (checkByID), and
-// history a live line of the journal (У7). The resource id of kind k is
-// read by id, whatever its project: the list of a project does not tell a
-// resource gone from one of another project (R-82; «Риск», conclusion 114).
-// Only «not there», answered to the key that sent the call (key), is gone:
-// another key may not see the resource, and a read that failed says
-// nothing. m and err are the read's when it was sent.
-func (r *Registry) readByID(ctx context.Context, k *ownerKind, id string, key *state.Maker, eng *engine.Engine) (m map[string]any, gone bool, skip readSkip, err error) {
-	if skip := readSkipOf(k, key, eng.Maker()); skip != readSent {
+// readByID checks a recorded target with the key that sent the operation.
+// Only absence on the card can settle the record. A restricted disk read
+// first requires membership in the record's project.
+func (r *Registry) readByID(ctx context.Context, k *ownerKind, id string, key *state.Maker, fingerprint string, eng *engine.Engine) (m map[string]any, gone bool, skip readSkip, err error) {
+	if skip := readSkipOf(k, key, fingerprint, eng); skip != readSent {
 		return nil, false, skip, nil
 	}
+	if k == kindDisk && !isUUID(id) {
+		return nil, false, readUnverified, nil
+	}
 	c := &ownerCall{r: r}
-	if r.projectBound {
+	if r.projectBound || k == kindDisk {
 		if err := authorize(ctx, eng); err != nil {
 			return nil, false, readSent, err
 		}
 		c.eng = eng
 		c.args = map[string]any{"project_id": eng.Config.ProjectID}
+	}
+	// Only the card can establish absence. Even a list returning 404
+	// leaves the delete open and must never lead to a global lookup.
+	if r.projectBound && k == kindDisk {
+		if err := k.check(ctx, c, k, id); err != nil {
+			return nil, false, readUnverified, nil
+		}
 	}
 	m, err = k.card(ctx, c, id)
 	return m, err != nil && notThere(err), readSent, err
@@ -1449,7 +1468,8 @@ func (r *Registry) readByID(ctx context.Context, k *ownerKind, id string, key *s
 
 // readSkipOf is why readByID would send no read of kind k for a call sent
 // with key, in a run with the key cur; readSent when it would.
-func readSkipOf(k *ownerKind, key, cur *state.Maker) readSkip {
+func readSkipOf(k *ownerKind, key *state.Maker, fingerprint string, eng *engine.Engine) readSkip {
+	cur := eng.Maker()
 	switch {
 	case k == nil || k.card == nil:
 		return readNoCard
@@ -1457,6 +1477,17 @@ func readSkipOf(k *ownerKind, key, cur *state.Maker) readSkip {
 		return readOtherKey
 	case key == nil || cur == nil:
 		return readNoKey
+	case k == kindDisk && (key.KeyID == "" || cur.KeyID == ""):
+		return readNoKey
+	}
+	if k == kindDisk {
+		if key.KeyID != cur.KeyID || fingerprint != "" && fingerprint != makerFingerprint(eng) {
+			return readOtherKey
+		}
+		// An account can have two keys with the same display mask.
+		if fingerprint == "" {
+			return readNoKeyProof
+		}
 	}
 	return readSent
 }

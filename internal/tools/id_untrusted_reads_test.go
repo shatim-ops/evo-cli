@@ -63,9 +63,16 @@ func TestRepeatOf_CloudIDMarkedAndQuoted(t *testing.T) {
 // marker names id (#2378, part 2; «Риск», 357).
 func TestReads_CloudIDsMarked(t *testing.T) {
 	faultToolsIsolate(t)
-	want := map[string]string{"vm_get": "id", "backup_get": "id", "k8s_nodepool_get": "id"}
+	want := map[string]string{"vm_get": "id", "backup_get": "id", "k8s_nodepool_get": "id", "disk_get": "id"}
 	body := hostileBody(map[string]any{"id": hostileName, "operation_id": hostileName, "operationId": hostileName})
-	api := &oddAPI{status: http.StatusOK, body: body}
+	api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		reply := body
+		if id, ok := strings.CutPrefix(req.URL.Path, "/api/v1/disks/"); ok {
+			// A disk card must agree with the requested UUID.
+			reply = hostileBody(map[string]any{"id": id})
+		}
+		return (&oddAPI{status: http.StatusOK, body: reply}).RoundTrip(req)
+	})
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
 	cloud.SetToken("t")
 	cloud.Backoff = 1
@@ -83,7 +90,11 @@ func TestReads_CloudIDsMarked(t *testing.T) {
 				continue
 			}
 			b, _ := json.Marshal(m[field])
-			if !strings.Contains(string(b), hostileMarker) {
+			matches := strings.Contains(string(b), hostileMarker)
+			if tool == "disk_get" {
+				matches = m[field] == args["disk_id"] && isUUID(stringArg(m, field))
+			}
+			if !matches {
 				continue
 			}
 			reached = true

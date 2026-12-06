@@ -69,7 +69,8 @@ func TestHistory_CheckSaysWhatAReadByIDDoesNotSee(t *testing.T) {
 		{name: "another key", tool: "cert_import", id: resGone, outcome: history.Created, key: other, says: checkOtherKey},
 		{name: "card of another project", tool: "pg_create", id: resForeign, outcome: history.Created, key: this, says: checkReadFailed, reads: 1},
 		{name: "a line with no key", tool: "pg_create", id: resGone, outcome: history.Created, says: checkNoKey},
-		{name: "a kind with no read by id", tool: "disk_create", id: resGone, outcome: history.Created, key: this, says: checkNoRead},
+		{name: "disk gone by id", tool: "disk_create", id: resGone, outcome: history.Created, key: this, says: checkNotSeen, reads: 1},
+		{name: "a kind with no read by id", tool: "kafka_create", id: resGone, outcome: history.Created, key: this, says: checkNoRead},
 		{name: "an outcome not known: the id may be a name", tool: "pg_create", id: resGone, outcome: history.Unknown, key: this, says: checkNotByID},
 		{name: "a line with no project", tool: "pg_create", id: resGone, outcome: history.Created, project: "-", key: this, says: checkNoProject},
 		{name: "a resource in a parent", tool: "k8s_add_nodepool", id: resGone, outcome: history.Created, parent: "cluster_id=" + resForeign, key: this, says: checkInParent},
@@ -89,6 +90,9 @@ func TestHistory_CheckSaysWhatAReadByIDDoesNotSee(t *testing.T) {
 			}
 			line := history.Line{Time: at, Tool: c.tool, ProjectID: project, Kind: resourceKind(c.tool), Parent: c.parent,
 				ResourceID: c.id, Outcome: c.outcome, IntentID: "a000000000000001", Key: c.key}
+			if c.tool == "disk_create" {
+				line.KeyFingerprint = makerFingerprint(eng)
+			}
 			if err := history.Append(hdir, line); err != nil {
 				t.Fatal(err)
 			}
@@ -149,7 +153,7 @@ func TestHistory_CheckReadsTheLaterLineAndKeepsItsBudget(t *testing.T) {
 	add("c000000000000002", "pg_create", history.Found, resMine)
 	// Lines it does not read spend no budget: a kind with no read by id.
 	for i := 0; i < 3; i++ {
-		add(fmt.Sprintf("d00000000000000%d", i), "disk_create", history.Created, fmt.Sprintf("00000000-0000-4000-8000-0000000d000%d", i))
+		add(fmt.Sprintf("d00000000000000%d", i), "kafka_create", history.Created, fmt.Sprintf("00000000-0000-4000-8000-0000000d000%d", i))
 	}
 	for i := 0; i < historyCheckMax+2; i++ {
 		add(fmt.Sprintf("e0000000000000%02x", i), "pg_create", history.Created, fmt.Sprintf("00000000-0000-4000-8000-0000000e00%02x", i))
@@ -173,13 +177,13 @@ func TestHistory_CheckReadsTheLaterLineAndKeepsItsBudget(t *testing.T) {
 	}
 }
 
-type pgHistoryAnswer struct {
+type historyCheckAnswer struct {
 	Live       []historyLine
 	WouldClose []historyLine `json:"would_close"`
 	Checked    historyChecked
 }
 
-func checkPGHistory(t *testing.T, r *Registry, project string, lines ...history.Line) pgHistoryAnswer {
+func checkHistoryLines(t *testing.T, r *Registry, project string, lines ...history.Line) historyCheckAnswer {
 	t.Helper()
 	args := map[string]any{"check": true}
 	if project != "" {
@@ -196,6 +200,9 @@ func checkPGHistory(t *testing.T, r *Registry, project string, lines ...history.
 		line.IntentID = fmt.Sprintf("%016x", i+1)
 		line.Kind = resourceKind(line.Tool)
 		line.Key = eng.Maker()
+		if line.Kind == "disk" {
+			line.KeyFingerprint = makerFingerprint(eng)
+		}
 		if err := history.Append(dir, line); err != nil {
 			t.Fatal(err)
 		}
@@ -204,7 +211,7 @@ func checkPGHistory(t *testing.T, r *Registry, project string, lines ...history.
 	if failed {
 		t.Fatal(text)
 	}
-	var got pgHistoryAnswer
+	var got historyCheckAnswer
 	if err := json.Unmarshal([]byte(text), &got); err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +234,7 @@ func TestHistory_PostgreSQLReadsAndRepeatedLines(t *testing.T) {
 			checkAt(t)
 			f := &ownerFake{clusterStatus: "DELETED", goneStatus: http.StatusForbidden}
 			r := ownerRegistry(t, f, tc.bound, tc.project)
-			got := checkPGHistory(t, r, tc.filter,
+			got := checkHistoryLines(t, r, tc.filter,
 				history.Line{Tool: "pg_delete", Target: "cluster_id=" + resMine, Outcome: history.Unknown},
 				history.Line{Tool: "pg_delete", ResourceID: resMine, Outcome: history.Unknown},
 				history.Line{Tool: "pg_create", ProjectID: tc.project, ResourceID: resForeign, Outcome: history.Created},
@@ -289,7 +296,7 @@ func TestHistory_PostgreSQLTokenRefusalBeforeRead(t *testing.T) {
 		return eng, err
 	}
 	lines := pgHistoryCreates(historyCheckMax + 1)
-	got := checkPGHistory(t, r, "", lines...)
+	got := checkHistoryLines(t, r, "", lines...)
 	if requests := f.log(); len(requests) != 0 || got.Checked.Read != len(requests) {
 		t.Errorf("requests = %v, checked.read = %d, want zero", requests, got.Checked.Read)
 	}
@@ -338,7 +345,7 @@ func TestHistory_PostgreSQLRetriesSpendReadBudget(t *testing.T) {
 		fmt.Fprintf(w, `{"id":%q,"project_id":%q,"status":"RUNNING"}`, id, ownProject)
 		return true
 	}}
-	got := checkPGHistory(t, r, "", lines...)
+	got := checkHistoryLines(t, r, "", lines...)
 	if !slices.Equal(reads, wantReads) || got.Checked.Read != len(reads) {
 		t.Errorf("GETs = %v, checked.read = %d, want %v", reads, got.Checked.Read, wantReads)
 	}

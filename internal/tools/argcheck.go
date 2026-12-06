@@ -115,6 +115,18 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 			}
 		}
 	}
+	var enabled string
+	for _, flag := range decls[name].ExclusiveFlags {
+		if !boolArg(args, flag, false) {
+			continue
+		}
+		if enabled != "" {
+			return clierrors.New(clierrors.CodeUsage,
+				i18n.Tf("%s and %s cannot both be true", "флаги %s и %s нельзя включить одновременно", enabled, flag),
+				i18n.T("Choose one mode.", "Выберите один режим."))
+		}
+		enabled = flag
+	}
 	return nil
 }
 
