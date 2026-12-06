@@ -450,6 +450,12 @@ func deployPlanDelivery(ctx context.Context, eng *engine.Engine, plan *deploypla
 		filled.CallerPassword = true
 	}
 
+	if mode == VMAccessHTTP && !filled.CallerKey {
+		return noPassword, filled, false, clierrors.New(clierrors.CodeConfigInvalid,
+			i18n.T("the owner needs access to the VM from outside the HTTP server", "владельцу нужен доступ к ВМ за пределами HTTP-сервера"),
+			i18n.T("Run deploy_plan with your public SSH key in ssh_key or an image_metadata public-key field, or run deploy_apply locally.",
+				"Постройте план через deploy_plan со своим публичным SSH-ключом в ssh_key или ключевом поле image_metadata либо выполните deploy_apply локально."))
+	}
 	// Local server deploy key present in the final VM metadata.
 	localKey := false
 	if eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey {
@@ -460,7 +466,7 @@ func deployPlanDelivery(ctx context.Context, eng *engine.Engine, plan *deploypla
 					break
 				}
 			}
-		} else if plan.MetaStatic["public_key"] == eng.SSHPubKey || slices.Contains(plan.MetaFields, "public_key") || len(plan.MetaStatic) == 0 {
+		} else if plan.MetaStatic["public_key"] == eng.SSHPubKey || plan.MetaStatic["ssh_key"] == eng.SSHPubKey || plan.MetaStatic["ssh_public_key"] == eng.SSHPubKey || slices.Contains(plan.MetaFields, "public_key") {
 			localKey = true
 		}
 	}
@@ -475,12 +481,6 @@ func deployPlanDelivery(ctx context.Context, eng *engine.Engine, plan *deploypla
 	}
 
 	delivery, err := deliveryFor(mode, filled, localKey, !plan.Network.FloatingIP)
-	if err != nil && mode == VMAccessHTTP {
-		return noPassword, filled, localKey, clierrors.New(clierrors.CodeConfigInvalid,
-			i18n.T("the owner needs access to the VM from outside the HTTP server", "владельцу нужен доступ к ВМ за пределами HTTP-сервера"),
-			i18n.T("Run deploy_plan with your public SSH key in ssh_key or an image_metadata public-key field, or run deploy_apply locally.",
-				"Постройте план через deploy_plan со своим публичным SSH-ключом в ssh_key или ключевом поле image_metadata либо выполните deploy_apply локально."))
-	}
 	return delivery, filled, localKey, err
 }
 
@@ -787,9 +787,14 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 					}
 				}
 				if delivery != passwordFile {
-					if rerr := recordDeployAttempt(ctx, eng, plan.ProjectID, plan.VM.Name, planID, reqDesc); rerr == nil {
-						recordedAttempt = reqDesc
+					if rerr := recordDeployAttempt(ctx, eng, plan.ProjectID, plan.VM.Name, planID, reqDesc); rerr != nil {
+						access.password = ""
+						if s.projectBound {
+							rerr = state.UnavailableError(rerr)
+						}
+						return "", "", rerr
 					}
+					recordedAttempt = reqDesc
 				}
 				return password, reqDesc, nil
 			},
@@ -845,8 +850,11 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			if note := strings.TrimSpace(access.note()); note != "" {
 				fields["note"] = note
 			}
-		} else if access.fileID != "" && !removeFile {
+		} else if (access.fileID != "" || access.password != "") && !removeFile {
 			fields = access.fields(map[string]any{"plan_id": planID})
+			if note := strings.TrimSpace(access.note()); note != "" {
+				fields["note"] = note
+			}
 		}
 		return errAnswer(err, fields), true
 	}

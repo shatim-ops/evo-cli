@@ -206,10 +206,11 @@ func (r *DeploymentRecord) SetDeployVMAccessID(id, planID string) {
 	}
 }
 
-// PreserveVMAccessFrom copies an existing proven access binding when updating
-// the same VM's record (e.g. creating -> running or retry adoption).
+// PreserveVMAccessFrom keeps the original owner and proven VM access binding
+// across lifecycle updates (such as creating -> running or retry adoption),
+// even when another principal writes the status update.
 func (r *DeploymentRecord) PreserveVMAccessFrom(old *DeploymentRecord) {
-	if old == nil || r.vmAccessID != "" || old.vmAccessID == "" {
+	if old == nil || old.vmAccessID == "" {
 		return
 	}
 	if old.ID == "" || old.ID != old.VMID || r.ID != r.VMID || old.ID != r.ID {
@@ -227,12 +228,31 @@ func (r *DeploymentRecord) PreserveVMAccessFrom(old *DeploymentRecord) {
 	default:
 		return
 	}
-	if same, known := old.CreatedBy.MatchRuleOwner(r.CreatedBy); !same || !known {
+	if old.CreatedBy == nil || old.CreatedBy.VMAccessOwner() == "" {
 		return
 	}
-	r.vmAccessID = old.vmAccessID
-	r.vmAccessIntent = old.vmAccessIntent
-	r.vmAccessPlanID = old.vmAccessPlanID
+	same, known := old.CreatedBy.MatchRuleOwner(r.CreatedBy)
+	if !same || !known {
+		r.CreatedBy = old.CreatedBy
+		r.vmAccessID = old.vmAccessID
+		r.vmAccessIntent = old.vmAccessIntent
+		r.vmAccessPlanID = old.vmAccessPlanID
+		return
+	}
+	if r.vmAccessID == "" {
+		r.vmAccessID = old.vmAccessID
+		r.vmAccessIntent = old.vmAccessIntent
+		r.vmAccessPlanID = old.vmAccessPlanID
+		return
+	}
+	if r.vmAccessID == old.vmAccessID {
+		if r.vmAccessIntent == "" {
+			r.vmAccessIntent = old.vmAccessIntent
+		}
+		if r.vmAccessPlanID == "" {
+			r.vmAccessPlanID = old.vmAccessPlanID
+		}
+	}
 }
 
 // VMAccessID requires positive evidence for the active project and principal.

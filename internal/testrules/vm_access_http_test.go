@@ -231,7 +231,7 @@ func callHTTPMCPTool(t *testing.T, handler http.Handler, tool string, args map[s
 	return w.Body.String(), answer.IsError, result, progress, answer.Content[0].Text
 }
 
-// TestVMAccessHTTP_DeployApply verifies D130 and У(PR 2)-3 over HTTP MCP:
+// TestVMAccessHTTP_DeployApply verifies VM access enforcement over HTTP MCP:
 // server deploy key + .evo/user_authorized_keys, password-only image, invalid
 // ssh_key (no echo), and failed GetImage fallback are all refused with zero
 // cloud writes, while a verified owner key in ssh_key or image_metadata succeeds
@@ -318,6 +318,21 @@ func TestVMAccessHTTP_DeployApply(t *testing.T) {
 			_, isErr, res, _, _ = callHTTPMCPTool(t, handler, "deploy_apply", map[string]any{"plan_id": planned["plan_id"], "confirmed": true}, "")
 			if !isErr || res["reason"] != "CONFIG_INVALID" || cloud.writes != 0 || oracle.Len() != 0 {
 				t.Fatalf("password-only image should be refused over HTTP: %v (writes=%d)", res, cloud.writes)
+			}
+
+			// 4b. Explicit password in image_metadata without owner SSH key: refused over HTTP.
+			cloud.accessTransport.scenario = "http-key"
+			_, isErr, planned, _, _ = callHTTPMCPTool(t, handler, "deploy_plan", map[string]any{
+				"name":           "web",
+				"external_ip":    false,
+				"image_metadata": map[string]string{"linux_password": "CallerSuppliedPassword1!"},
+			}, "")
+			if isErr || planned["plan_id"] == "" {
+				t.Fatalf("explicit-password deploy_plan failed: %v", planned)
+			}
+			_, isErr, res, _, _ = callHTTPMCPTool(t, handler, "deploy_apply", map[string]any{"plan_id": planned["plan_id"], "confirmed": true}, "")
+			if !isErr || res["reason"] != "CONFIG_INVALID" || cloud.writes != 0 || oracle.Len() != 0 {
+				t.Fatalf("explicit-password plan without owner SSH key should be refused over HTTP: %v (writes=%d)", res, cloud.writes)
 			}
 
 			// 5. Verified public_key image with valid ssh_key: succeeds over HTTP without password leak.

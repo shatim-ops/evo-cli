@@ -110,6 +110,7 @@ func TestDeployApply_AppendsTheKeysTheCheckPassed(t *testing.T) {
 	keys, _ := loadUserKeys(dir)
 	plan := faultPlan()
 	plan.PublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"
+	plan.MetaFields = append(plan.MetaFields, "public_key")
 	plan.UserKeysHash = userKeysHash(keys)
 	if err := deployplan.Save(dir, plan); err != nil {
 		t.Fatal(err)

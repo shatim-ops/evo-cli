@@ -384,15 +384,29 @@ func (f *File) UpsertDeployment(rec DeploymentRecord) {
 	for i := range f.Deployments {
 		if f.Deployments[i].ID == rec.ID {
 			old := &f.Deployments[i]
-			rec.PreserveVMAccessFrom(old)
-			if rec.vmAccessID != "" && old.VMAccessID(rec.ProjectID, rec.CreatedBy) == rec.vmAccessID {
-				if rec.vmAccessIntent == "" {
-					rec.vmAccessIntent = old.vmAccessIntent
+			if old.VMAccessID(old.ProjectID, old.CreatedBy) != "" {
+				// Reject incompatible cross-project or cross-source/plan overwrites
+				// that would erase the existing owner's VM access binding.
+				if (rec.VMID != "" && rec.VMID != old.VMID) ||
+					(rec.ProjectID != "" && rec.ProjectID != old.ProjectID) ||
+					(rec.Source != "" && rec.Source != old.Source) ||
+					(old.Source == SourceDeployApply && rec.PlanID != "" && rec.PlanID != old.PlanID) {
+					return
 				}
-				if rec.vmAccessPlanID == "" {
-					rec.vmAccessPlanID = old.vmAccessPlanID
+				if rec.VMID == "" {
+					rec.VMID = old.VMID
+				}
+				if rec.ProjectID == "" {
+					rec.ProjectID = old.ProjectID
+				}
+				if rec.Source == "" {
+					rec.Source = old.Source
+				}
+				if rec.PlanID == "" {
+					rec.PlanID = old.PlanID
 				}
 			}
+			rec.PreserveVMAccessFrom(old)
 			f.Deployments[i] = rec
 			return
 		}

@@ -230,3 +230,78 @@ func TestRemoveDeployment(t *testing.T) {
 		t.Error("dep-3 should still exist")
 	}
 }
+
+func TestUpsertDeployment_PreservesVMAccessOwnerAcrossPrincipalUpdate(t *testing.T) {
+	const (
+		vmID    = "00000000-0000-4000-8000-0000000000e1"
+		project = "00000000-0000-4000-8000-0000000000p1"
+		planID  = "plan-0123456789ab"
+		fileID  = "0123456789abcdef0123456789abcdef"
+	)
+	makerA := NewMaker("acct-a", "key-a")
+	makerB := NewMaker("acct-b", "key-b")
+
+	f := &File{Version: 1, Deployments: []DeploymentRecord{}}
+	creating := DeploymentRecord{
+		ID:        vmID,
+		VMID:      vmID,
+		VMName:    "web",
+		ProjectID: project,
+		Source:    SourceDeployApply,
+		PlanID:    planID,
+		Status:    "creating",
+		CreatedBy: makerA,
+	}
+	creating.SetDeployVMAccessID(fileID, planID)
+	f.UpsertDeployment(creating)
+
+	// Status update to running by principal B (matching source/plan) preserves A's ownership and VMAccessID.
+	f.UpsertDeployment(DeploymentRecord{
+		ID:        vmID,
+		VMID:      vmID,
+		VMName:    "web",
+		ProjectID: project,
+		Source:    SourceDeployApply,
+		PlanID:    planID,
+		Status:    "running",
+		CreatedBy: makerB,
+	})
+	got := f.FindDeployment(vmID)
+	if got == nil || got.Status != "running" {
+		t.Fatalf("expected updated running record, got %+v", got)
+	}
+	if got.VMAccessID(project, makerA) != fileID {
+		t.Fatalf("VMAccessID for owner A lost after B status update: %q", got.VMAccessID(project, makerA))
+	}
+	if got.VMAccessID(project, makerB) != "" {
+		t.Fatalf("VMAccessID disclosed to foreign principal B: %q", got.VMAccessID(project, makerB))
+	}
+
+	// Status-only update by principal B (omitting Source/PlanID) also preserves A's binding.
+	f.UpsertDeployment(DeploymentRecord{
+		ID:        vmID,
+		VMID:      vmID,
+		ProjectID: project,
+		Status:    "stopped",
+		CreatedBy: makerB,
+	})
+	got = f.FindDeployment(vmID)
+	if got == nil || got.Status != "stopped" || got.VMAccessID(project, makerA) != fileID || got.VMAccessID(project, makerB) != "" {
+		t.Fatalf("status-only update by B altered owner binding: %+v", got)
+	}
+
+	// Incompatible cross-project overwrite must not erase A's VMAccessID.
+	f.UpsertDeployment(DeploymentRecord{
+		ID:        vmID,
+		VMID:      vmID,
+		ProjectID: "00000000-0000-4000-8000-0000000000p2",
+		Source:    SourceDeployApply,
+		PlanID:    planID,
+		Status:    "running",
+		CreatedBy: makerB,
+	})
+	got = f.FindDeployment(vmID)
+	if got == nil || got.ProjectID != project || got.VMAccessID(project, makerA) != fileID {
+		t.Fatalf("incompatible update overwrote owner binding: %+v", got)
+	}
+}

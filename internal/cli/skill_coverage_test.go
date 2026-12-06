@@ -62,7 +62,7 @@ var skillKnowledge = map[string]skillPlace{
 	"evo-deploy§Never§Never use `deploy_apply` for a compose project.":                                                            {tool: "deploy_apply", phrase: "a compose project goes through deploy"},
 	"evo-deploy§Never§Never ask for the yes without saying that the ports open fro":                                               {tool: "deploy", phrase: "the zone's shared security group"},
 	"evo-deploy§Never§Never run `deploy` from another directory to touch this depl":                                               {tool: "deploy", phrase: "Works in evo's directory"},
-	"evo-deploy§Never§Never repeat a password from an answer in the chat.":                                                        {builtin: true, phrase: "in the chat, a command line or a log"},
+	"evo-deploy§Never§Never repeat a password from an answer in the chat.":                                                        {builtin: true, phrase: "Never repeat a secret or password in the chat, a command line or a log"},
 	"evo-postgres§Use this skill when§The person wants a Managed PostgreSQL cluster, a user or a d":                               {tool: "pg_create", phrase: "Create a Managed PostgreSQL cluster"},
 	"evo-postgres§Use this skill when§Not for PostgreSQL inside a VM or a compose project: use `ev":                               {why: whyRouting},
 	"evo-postgres§Prerequisites§`evo doctor --json` (tool `doctor`, group `auth`) passes.":                                        {tool: "doctor", phrase: "Check the setup the tools use"},
@@ -87,7 +87,7 @@ var skillKnowledge = map[string]skillPlace{
 	"evo-postgres§Known platform limits§A zone without capacity refuses `pg_create` with":                                         {card: "pg", phrase: "(`ResourceExhausted`)"},
 	"evo-postgres§Known platform limits§Backups are set at creation and cannot be turned on or off l":                             {tool: "pg_create", phrase: "CANNOT be changed after creation"},
 	"evo-postgres§Never§Never pass `confirmed: true` or `--yes` before the person sa":                                             {builtin: true, phrase: "Consent comes only from the person"},
-	"evo-postgres§Never§Never put a password in your reply, a command line or a log.":                                             {builtin: true, phrase: "in the chat, a command line or a log"},
+	"evo-postgres§Never§Never put a password in your reply, a command line or a log.":                                             {builtin: true, phrase: "Never repeat a secret or password in the chat, a command line or a log"},
 	"evo-postgres§Never§Never call `pg_create` again after an interruption before ch":                                             {tool: "pg_create", phrase: "Refuses a taken name"},
 	"evo-postgres§Never§Never treat an answer to a delete of a FAILED cluster as suc":                                             {card: "pg", phrase: "not a success"},
 	"evo-scenarios§2. Which skill§Kafka: evo has no tools for topics and users — the console m":                                   {card: "kafka", phrase: "no tools for topics and users"},
@@ -123,7 +123,7 @@ var skillKnowledge = map[string]skillPlace{
 	"evo-vm§Known platform limits§The generated password is returned once, in the create answe":                                   {tool: "provision", phrase: "access_file for the owner"},
 	"evo-vm§Never§Never pass `confirmed: true` or `--yes` before the person sa":                                                   {builtin: true, phrase: "Consent comes only from the person"},
 	"evo-vm§Never§Never open a port from `0.0.0.0/0` without the person's sepa":                                                   {tool: "open_ports", phrase: "ask the person which source"},
-	"evo-vm§Never§Never repeat a password from an answer in the chat.":                                                            {builtin: true, phrase: "in the chat, a command line or a log"},
+	"evo-vm§Never§Never repeat a password from an answer in the chat.":                                                            {builtin: true, phrase: "Never repeat a secret or password in the chat, a command line or a log"},
 	"evo-vm§Never§Never delete a VM found only by a name several VMs share: us":                                                   {tool: "destroy", phrase: "a name several VMs share is refused"},
 }
 

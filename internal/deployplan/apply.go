@@ -204,15 +204,16 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			return res, err
 		}
 		ip, fipID := attachedFloatingIP(ctx, cloud, existing.ID)
+		safeStatus := provision.SafeVMStatus(existing.Status)
 		return &ApplyResult{
 			VMID:         existing.ID,
-			Status:       existing.Status,
+			Status:       safeStatus,
 			PublicIP:     ip,
 			FloatingIPID: fipID,
 			SSH:          sshString(plan.SSH.Login, ip),
 			ElapsedSec:   int(clock.Since(start).Seconds()),
 			Adopted:      true,
-			Note:         note + "; it is " + strconv.Quote(existing.Status) + ": start it in the Cloud.ru console, then call deploy_apply again; whether to delete it instead (destroy) — ask the person",
+			Note:         note + "; it is " + strconv.Quote(safeStatus) + ": start it in the Cloud.ru console, then call deploy_apply again; whether to delete it instead (destroy) — ask the person",
 		}, nil
 	}
 
