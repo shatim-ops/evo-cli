@@ -43,6 +43,22 @@ func faultPlan() *deployplan.Plan {
 	}
 }
 
+// withOwnerSSHKey sets an explicit verified caller SSH key on plan so
+// deploy_apply tests that check behavior after the access gate do not rely on
+// local password-file storage, which is unsupported on Windows.
+func withOwnerSSHKey(plan *deployplan.Plan) *deployplan.Plan {
+	plan.PublicKey = provisionOwnerKey
+	plan.CallerSSHKey = true
+	plan.MetaSchemaVerified = true
+	plan.SSHKeyFields = []string{"public_key"}
+	plan.SSHKeyFingerprint = deployplan.KeyFingerprint(provisionOwnerKey)
+	if plan.MetaStatic == nil {
+		plan.MetaStatic = map[string]string{}
+	}
+	plan.MetaStatic["public_key"] = provisionOwnerKey
+	return plan
+}
+
 func faultToolsIsolate(t *testing.T) {
 	t.Helper()
 	t.Setenv("CLOUDRU_CONFIG_DIR", filepath.Join(t.TempDir(), "evo"))

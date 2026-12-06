@@ -197,8 +197,8 @@ func TestCancel_DeployApplyAfterCreateRecordsVMAndKeepsPlan(t *testing.T) {
 	defer cancel()
 	cloud := &deployUUIDCancelCloud{cancelCloud: &cancelCloud{cancel: cancel}, id: madeID}
 	r, dir := cancelRegistry(t, cloud)
-	plan := &deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour),
-		VM: deployplan.VMSpec{Name: "web"}, MetaFields: []string{"linux_password"}}
+	plan := withOwnerSSHKey(&deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour),
+		VM: deployplan.VMSpec{Name: "web"}, MetaFields: []string{"linux_password"}})
 	if err := deployplan.Save(dir, plan); err != nil {
 		t.Fatal(err)
 	}

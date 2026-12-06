@@ -228,7 +228,7 @@ var gatedPreviewFixtures = map[string]func(t *testing.T) string{
 	// with no plan file is refused before the gate.
 	"deploy_apply": func(t *testing.T) string {
 		r, dir := faultToolsRegistry(t, &faultCloud{})
-		plan := faultPlan()
+		plan := withOwnerSSHKey(faultPlan())
 		if err := deployplan.Save(dir, plan); err != nil {
 			t.Fatal(err)
 		}

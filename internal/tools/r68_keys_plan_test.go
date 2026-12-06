@@ -116,10 +116,15 @@ func TestDeployApply_AppendsTheKeysTheCheckPassed(t *testing.T) {
 	}
 
 	note, release := cloud.pauseOnce("CreateVM")
+	stop := make(chan struct{})
+	defer close(stop)
 	go func() {
-		<-note
-		_ = os.WriteFile(file, []byte(seen+"\n"+unseen+"\n"), 0o600)
-		release()
+		select {
+		case <-note:
+			_ = os.WriteFile(file, []byte(seen+"\n"+unseen+"\n"), 0o600)
+			release()
+		case <-stop:
+		}
 	}()
 	text, _ := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
 	release()

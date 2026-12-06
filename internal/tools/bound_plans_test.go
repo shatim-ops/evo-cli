@@ -31,7 +31,7 @@ func TestDeploymentPlanRecheckedUnderApplyLock(t *testing.T) {
 			cloud := &faultCloud{noDial: true}
 			r, dir := faultToolsRegistry(t, cloud)
 			r.SetProjectBound()
-			p := faultPlan()
+			p := withOwnerSSHKey(faultPlan())
 			p.Network.FloatingIP = false
 			if err := deployplan.Save(dir, p); err != nil {
 				t.Fatal(err)
@@ -81,7 +81,7 @@ func TestPlanAdoptionSeesOnlyVMsInItsProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan := faultPlan()
+	plan := withOwnerSSHKey(faultPlan())
 	plan.CreatedAt = time.Now().Add(time.Hour)
 	plan.Network.FloatingIP = false
 	if err := deployplan.Save(dir, plan); err != nil {
@@ -111,7 +111,7 @@ func TestPlanKeepsStoredAddressIdentity(t *testing.T) {
 		return eng, err
 	}
 	r.SetProjectBound()
-	plan := faultPlan()
+	plan := withOwnerSSHKey(faultPlan())
 	plan.ProjectID = project
 	if err := deployplan.Save(dir, plan); err != nil {
 		t.Fatal(err)

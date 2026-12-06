@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -200,6 +201,13 @@ func TestQAB_DeployApply_TimeoutGivesPassword(t *testing.T) {
 			t.Fatal(err)
 		}
 		text, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+		if runtime.GOOS == "windows" {
+			if !isErr || !strings.Contains(text, "CONFIG_INVALID") || cloud.lastPassword != "" ||
+				strings.Contains(text, `"password"`) || strings.Contains(text, `"access_file"`) {
+				t.Fatalf("ожидался отказ CONFIG_INVALID на Windows до создания ВМ: %s", text)
+			}
+			return
+		}
 		if !isErr || !strings.Contains(text, `"access_file"`) || strings.Contains(text, `"password"`) {
 			t.Fatalf("защищённый ответ при таймауте: %s", text)
 		}
@@ -220,8 +228,8 @@ func TestQAB_DeployApply_StoppedVMSaysStartIt(t *testing.T) {
 	r, dir := sgRegistry(t, cloud)
 	// The folder's own VM, recorded by its first apply (D73).
 	writeRecords(t, dir, state.DeploymentRecord{ID: cloud.vm.ID, VMID: cloud.vm.ID, VMName: cloud.vm.Name, Status: "running"})
-	plan := &deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour), Product: "wiki",
-		VM: deployplan.VMSpec{Name: "wiki-1"}, Network: deployplan.NetworkSpec{SecurityGroupID: "sg-1"}, MetaFields: []string{"linux_password"}}
+	plan := withOwnerSSHKey(&deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour), Product: "wiki",
+		VM: deployplan.VMSpec{Name: "wiki-1"}, Network: deployplan.NetworkSpec{SecurityGroupID: "sg-1"}, MetaFields: []string{"linux_password"}})
 	if err := deployplan.Save(dir, plan); err != nil {
 		t.Fatal(err)
 	}

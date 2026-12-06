@@ -137,9 +137,9 @@ func TestDeployApply_AdoptKeepsRecordedRules(t *testing.T) {
 		SecurityGroupPorts: []string{"80/tcp"}, OpenedRules: []state.SGRule{{ID: "rule-80", SecurityGroupID: "sg-1", Port: "80/tcp"}},
 		CreatedAt: created})
 	t.Setenv("CLOUDRU_CONFIG_DIR", filepath.Join(t.TempDir(), "evo"))
-	plan := &deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour), Product: "wiki",
+	plan := withOwnerSSHKey(&deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour), Product: "wiki",
 		VM: deployplan.VMSpec{Name: "wiki-1"}, Network: deployplan.NetworkSpec{SecurityGroupID: "sg-1"}, Ports: []int{80},
-		MetaFields: []string{"linux_password"}}
+		MetaFields: []string{"linux_password"}})
 	if err := deployplan.Save(dir, plan); err != nil {
 		t.Fatal(err)
 	}
@@ -190,9 +190,9 @@ func TestDeployApply_StateNotWritable_NamesVMAndKeepsPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("CLOUDRU_CONFIG_DIR", filepath.Join(t.TempDir(), "evo"))
-	plan := &deployplan.Plan{PlanID: "plan-0123456789ab", CreatedAt: time.Now().Add(-time.Minute), ExpiresAt: time.Now().Add(time.Hour), Product: "wiki",
+	plan := withOwnerSSHKey(&deployplan.Plan{PlanID: "plan-0123456789ab", CreatedAt: time.Now().Add(-time.Minute), ExpiresAt: time.Now().Add(time.Hour), Product: "wiki",
 		VM: deployplan.VMSpec{Name: "wiki-1"}, Network: deployplan.NetworkSpec{SecurityGroupID: "sg-1"},
-		MetaFields: []string{"linux_password"}}
+		MetaFields: []string{"linux_password"}})
 	if err := deployplan.Save(dir, plan); err != nil {
 		t.Fatal(err)
 	}

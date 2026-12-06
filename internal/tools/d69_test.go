@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -101,6 +102,18 @@ func TestD69_DeployApplyCancelledNamesVMPlanAndPassword(t *testing.T) {
 		}
 		text, isErr := r.handlers["deploy_apply"](ctx, map[string]any{"plan_id": plan.PlanID, "confirmed": true})
 		m := decode(t, text)
+		if runtime.GOOS == "windows" {
+			if !isErr || m["reason"] != "CONFIG_INVALID" || cloud.creates != 0 {
+				t.Errorf("want CONFIG_INVALID before create on Windows: %s", text)
+			}
+			if _, hasPW := m["password"]; hasPW {
+				t.Errorf("protected response leaked password field: %s", text)
+			}
+			if _, hasFile := m["access_file"]; hasFile {
+				t.Errorf("Windows must not report access_file: %s", text)
+			}
+			return
+		}
 		if !isErr || m["reason"] != "INTERRUPTED" || m["vm_id"] != madeID || m["plan_id"] != plan.PlanID {
 			t.Errorf("want INTERRUPTED with vm_id and plan_id: %s", text)
 		}
@@ -158,7 +171,7 @@ func TestD69_WaitFalseDoesNotWait(t *testing.T) {
 	faultToolsIsolate(t)
 	cloud := &faultCloud{noDial: true}
 	dir := t.TempDir()
-	if err := deployplan.Save(dir, faultPlan()); err != nil {
+	if err := deployplan.Save(dir, withOwnerSSHKey(faultPlan())); err != nil {
 		t.Fatal(err)
 	}
 	cloud.slow = true
