@@ -10,11 +10,15 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/confirm"
@@ -31,6 +35,10 @@ import (
 // Tests of the Russian output (ru_test.go, docs/commands.md) set the
 // language themselves.
 func TestMain(m *testing.M) {
+	if cfgPath := os.Getenv("EVO_TEST_FAKE_KUBE_CFG"); cfgPath != "" && isFakeKubeArg0(os.Args[0]) {
+		runCLIFakeKubeHelper(cfgPath)
+		return
+	}
 	i18n.SetLang("en")
 	// No test opens a browser or signs in to Cloud.ru: evo login of a test
 	// that sets no world (setupCLI, the world of B-2) ends at a discovery
@@ -53,6 +61,7 @@ func TestMain(m *testing.M) {
 	httpretry.DefaultBase = guard
 	code := m.Run()
 	removeFakeEvos()
+	removeFakeKubeBins()
 	if leaks := guard.leaks(); len(leaks) > 0 {
 		fmt.Fprintf(os.Stderr, "FAIL: %d request(s) of the tests went off this machine; give the world its answer (CLAUDE.md §5):\n  %s\n",
 			len(leaks), strings.Join(leaks, "\n  "))
@@ -61,6 +70,168 @@ func TestMain(m *testing.M) {
 		}
 	}
 	os.Exit(code)
+}
+
+type fakeKubeConfig struct {
+	RecordFile   string `json:"record_file"`
+	RecordPrefix string `json:"record_prefix"`
+	ReadDashF    bool   `json:"read_dash_f"`
+	ModeFile     string `json:"mode_file"`
+	DefaultMode  string `json:"default_mode"`
+	OKPrefix     string `json:"ok_prefix"`
+	OKSuffix     string `json:"ok_suffix"`
+	FailPrefix   string `json:"fail_prefix"`
+	FailSuffix   string `json:"fail_suffix"`
+	FailToStderr bool   `json:"fail_to_stderr"`
+	FixedOK      string `json:"fixed_ok"`
+	FixedFail    string `json:"fixed_fail"`
+	IncludeArgs  bool   `json:"include_args"`
+}
+
+func runCLIFakeKubeHelper(cfgPath string) {
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	var cfg fakeKubeConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	args := os.Args[1:]
+	var lines []string
+	for i, a := range args {
+		lines = append(lines, cfg.RecordPrefix+a)
+		if cfg.ReadDashF && i > 0 && args[i-1] == "-f" {
+			if b, rerr := os.ReadFile(a); rerr == nil {
+				lines = append(lines, string(b))
+			}
+		}
+	}
+	if cfg.RecordFile != "" {
+		content := strings.Join(lines, "\n")
+		if len(lines) > 0 {
+			content += "\n"
+		}
+		_ = os.WriteFile(cfg.RecordFile, []byte(content), 0o600)
+	}
+	mode := cfg.DefaultMode
+	if mode == "" {
+		mode = "ok"
+	}
+	if cfg.ModeFile != "" {
+		if b, rerr := os.ReadFile(cfg.ModeFile); rerr == nil {
+			if s := strings.TrimSpace(string(b)); s != "" {
+				mode = s
+			}
+		}
+	}
+	flat := strings.ReplaceAll(strings.Join(lines, " "), "\n", " ")
+	if !cfg.IncludeArgs {
+		flat = ""
+	}
+	if mode == "fail" || mode == "1" {
+		msg := cfg.FixedFail
+		if msg == "" {
+			msg = cfg.FailPrefix + flat + cfg.FailSuffix
+		}
+		if cfg.FailToStderr {
+			fmt.Fprintln(os.Stderr, msg)
+		} else {
+			fmt.Println(msg)
+		}
+		os.Exit(1)
+	}
+	msg := cfg.FixedOK
+	if msg == "" {
+		msg = cfg.OKPrefix + flat + cfg.OKSuffix
+	}
+	fmt.Println(msg)
+	os.Exit(0)
+}
+
+var fakeKubeBins struct {
+	once sync.Once
+	dir  string
+	err  error
+}
+
+func ensureFakeKubeBinDir(t *testing.T) string {
+	t.Helper()
+	fakeKubeBins.once.Do(func() {
+		exe, err := os.Executable()
+		if err != nil {
+			fakeKubeBins.err = err
+			return
+		}
+		dir, err := os.MkdirTemp("", "evo-cli-fake-kube-*")
+		if err != nil {
+			fakeKubeBins.err = err
+			return
+		}
+		ext := ""
+		if runtime.GOOS == "windows" {
+			ext = ".exe"
+		}
+		for _, name := range []string{"kubectl", "helm"} {
+			dst := filepath.Join(dir, name+ext)
+			if runtime.GOOS != "windows" {
+				if err := os.Symlink(exe, dst); err != nil {
+					_ = os.RemoveAll(dir)
+					fakeKubeBins.err = err
+					return
+				}
+			} else if err := copyExeFile(exe, dst); err != nil {
+				_ = os.RemoveAll(dir)
+				fakeKubeBins.err = err
+				return
+			}
+		}
+		fakeKubeBins.dir = dir
+	})
+	if fakeKubeBins.err != nil {
+		t.Fatal(fakeKubeBins.err)
+	}
+	return fakeKubeBins.dir
+}
+
+func removeFakeKubeBins() {
+	if fakeKubeBins.dir != "" {
+		_ = os.RemoveAll(fakeKubeBins.dir)
+	}
+}
+
+func copyExeFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+func putFakeKubeHelper(t *testing.T, cfg fakeKubeConfig) {
+	t.Helper()
+	binDir := ensureFakeKubeBinDir(t)
+	cfgBytes, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "fake-kube.json")
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EVO_TEST_FAKE_KUBE_CFG", cfgPath)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 func TestHandleError_WrappedCLIErrorKeepsHint(t *testing.T) {
@@ -321,4 +492,47 @@ func TestRun_GlobalFlagsDoNotOutliveTheRun(t *testing.T) {
 			t.Errorf("after the run: --%s is %q, not its default %q", f.Name, got, f.DefValue)
 		}
 	})
+}
+
+func isFakeKubeArg0(arg0 string) bool {
+	name := strings.TrimSuffix(strings.ToLower(filepath.Base(arg0)), ".exe")
+	return name == "helm" || name == "kubectl"
+}
+
+func TestTestMain_IgnoresFakeKubeEnvWhenInvokedAsTestBinary(t *testing.T) {
+	if os.Getenv("EVO_TEST_D10_CHILD") == "1" {
+		fmt.Println("D10_CLI_CHILD_EXECUTED")
+		return
+	}
+	for _, tc := range []struct {
+		arg0 string
+		want bool
+	}{
+		{"helm", true},
+		{"kubectl", true},
+		{filepath.Join("bin", "HELM.EXE"), true},
+		{filepath.Join("bin", "kubectl.exe"), true},
+		{filepath.Join("bin", "cli.test"), false},
+		{filepath.Join("bin", "cli.test.exe"), false},
+		{"mcp.test", false},
+		{"", false},
+	} {
+		if got := isFakeKubeArg0(tc.arg0); got != tc.want {
+			t.Errorf("isFakeKubeArg0(%q) = %v, want %v", tc.arg0, got, tc.want)
+		}
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTestMain_IgnoresFakeKubeEnvWhenInvokedAsTestBinary$", "-test.v", "-test.count=1")
+	cmd.Env = append(os.Environ(),
+		"EVO_TEST_D10_CHILD=1",
+		"EVO_TEST_FAKE_KUBE=1",
+		"EVO_TEST_FAKE_KUBE_CFG=nonexistent-should-not-hijack",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("child cli test binary failed when fake kube env was set: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "D10_CLI_CHILD_EXECUTED") || !strings.Contains(string(out), "--- PASS: TestTestMain_IgnoresFakeKubeEnvWhenInvokedAsTestBinary") {
+		t.Fatalf("child cli test binary did not execute requested -run test:\n%s", out)
+	}
 }
