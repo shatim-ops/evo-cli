@@ -315,12 +315,19 @@ type builderOp struct {
 	end     token.Pos
 }
 
+type fieldPairSpec struct {
+	keyField string
+	valField string
+}
+
 type pkgExprs struct {
 	decls          map[string]bool
 	exprs          map[string][]scopedExpr
 	builderOps     map[string][]builderOp
 	stringFuncs    map[string]pkgFunc
+	tableViewVars  map[string]bool
 	fieldLabelVars map[string]bool
+	fieldPairVars  map[string]fieldPairSpec
 }
 
 func collectPkgExprs(files []*ast.File) *pkgExprs {
@@ -329,7 +336,9 @@ func collectPkgExprs(files []*ast.File) *pkgExprs {
 		exprs:          map[string][]scopedExpr{},
 		builderOps:     map[string][]builderOp{},
 		stringFuncs:    map[string]pkgFunc{},
+		tableViewVars:  map[string]bool{},
 		fieldLabelVars: map[string]bool{},
+		fieldPairVars:  map[string]fieldPairSpec{},
 	}
 	for _, f := range files {
 		imports := errorTextImports(f)
@@ -358,68 +367,48 @@ func collectPkgExprs(files []*ast.File) *pkgExprs {
 				if !ok {
 					continue
 				}
+				typeIsTableView := isTableViewType(vs.Type)
 				for i, n := range vs.Names {
 					if n.Name == "_" {
 						continue
 					}
 					p.decls[n.Name] = true
+					if typeIsTableView {
+						p.tableViewVars[n.Name] = true
+					}
 					if len(vs.Values) == len(vs.Names) {
+						if exprMakesTableView(vs.Values[i]) {
+							p.tableViewVars[n.Name] = true
+						}
 						p.exprs[n.Name] = append(p.exprs[n.Name], scopedExpr{expr: vs.Values[i], scope: fileScope})
 					}
 				}
 			}
 		}
 	}
-	// Collect assignments, builder operations, and tableView.Fields/Headers
+	// Collect assignments, builder operations, and verified tableView.Fields/Headers
 	// bindings to package-level variables across all declarations.
 	for _, f := range files {
 		imports := errorTextImports(f)
 		for _, decl := range f.Decls {
-			ast.Inspect(decl, func(node ast.Node) bool {
-				switch n := node.(type) {
-				case *ast.AssignStmt:
-					if len(n.Lhs) == len(n.Rhs) {
-						for i, lhs := range n.Lhs {
-							if sel, ok := lhs.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Fields" || sel.Sel.Name == "Headers") {
-								if id, ok := n.Rhs[i].(*ast.Ident); ok && p.decls[id.Name] {
-									p.fieldLabelVars[id.Name] = true
-								}
-							}
-						}
-					}
-				case *ast.CompositeLit:
-					if isTableViewType(n.Type) {
-						for _, elt := range n.Elts {
-							if kv, ok := elt.(*ast.KeyValueExpr); ok {
-								if k, ok := kv.Key.(*ast.Ident); ok && (k.Name == "Fields" || k.Name == "Headers") {
-									if id, ok := kv.Value.(*ast.Ident); ok && p.decls[id.Name] {
-										p.fieldLabelVars[id.Name] = true
-									}
-								}
-							}
-						}
-					}
-				}
-				return true
-			})
-			if _, ok := decl.(*ast.FuncDecl); !ok {
-				continue
-			}
 			sc := newExprScope(imports, p, decl, true)
-			_ = sc
+			collectTableViewBindings(decl, sc, p, nil)
 		}
 	}
 	return p
 }
 
 type lexicalScope struct {
-	parent     *lexicalScope
-	declPos    map[string]token.Pos
-	exprs      map[string][]localWrite
-	builderOps map[string][]builderOp
-	repeated   sourceSpan
-	excluded   sourceSpan
-	closure    *ast.FuncLit
+	parent        *lexicalScope
+	declPos       map[string]token.Pos
+	exprs         map[string][]localWrite
+	builderOps    map[string][]builderOp
+	tableViewVars map[string]bool
+	repeated      sourceSpan
+	loopStmt      ast.Node
+	excluded      sourceSpan
+	closure       *ast.FuncLit
+	deferred      bool
 }
 
 type sourceSpan struct{ start, end token.Pos }
@@ -435,13 +424,15 @@ type localWrite struct {
 
 func newLexicalScope(parent *lexicalScope) *lexicalScope {
 	block := &lexicalScope{
-		parent:     parent,
-		declPos:    map[string]token.Pos{},
-		exprs:      map[string][]localWrite{},
-		builderOps: map[string][]builderOp{},
+		parent:        parent,
+		declPos:       map[string]token.Pos{},
+		exprs:         map[string][]localWrite{},
+		builderOps:    map[string][]builderOp{},
+		tableViewVars: map[string]bool{},
 	}
 	if parent != nil {
 		block.closure = parent.closure
+		block.deferred = parent.deferred
 	}
 	return block
 }
@@ -552,9 +543,13 @@ func (s *exprScope) recordFieldList(sc *lexicalScope, fl *ast.FieldList) {
 		return
 	}
 	for _, f := range fl.List {
+		tv := isTableViewType(f.Type)
 		for _, name := range f.Names {
 			s.scopeOf[name] = sc
 			sc.declare(name.Name, name.Pos())
+			if tv {
+				sc.tableViewVars[name.Name] = true
+			}
 		}
 	}
 }
@@ -650,18 +645,21 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 		case *ast.ForStmt:
 			sc := newLexicalScope(cur)
 			sc.repeated = sourceSpan{n.Pos(), n.End()}
+			sc.loopStmt = n
 			if n.Init != nil {
 				sc.repeated.start = n.Init.End() + 1
 			}
 			s.scopeOf[n] = sc
 			walk(n.Init, sc, choices)
 			walk(n.Cond, sc, choices)
-			walk(n.Post, newLexicalScope(sc), choices)
-			walk(n.Body, sc, choices)
+			bodyChoices := append(slices.Clone(choices), branchChoice{stmt: n, arm: 0})
+			walk(n.Post, newLexicalScope(sc), bodyChoices)
+			walk(n.Body, sc, bodyChoices)
 			return
 		case *ast.RangeStmt:
 			sc := newLexicalScope(cur)
 			sc.repeated = sourceSpan{n.Body.Pos(), n.Body.End()}
+			sc.loopStmt = n
 			s.scopeOf[n] = sc
 			walk(n.X, cur, choices)
 			if n.Tok == token.DEFINE {
@@ -672,9 +670,22 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 					sc.declare(id.Name, n.Body.Pos())
 				}
 			}
-			walk(n.Key, sc, choices)
-			walk(n.Value, sc, choices)
-			walk(n.Body, sc, choices)
+			bodyChoices := append(slices.Clone(choices), branchChoice{stmt: n, arm: 0})
+			walk(n.Key, sc, bodyChoices)
+			walk(n.Value, sc, bodyChoices)
+			walk(n.Body, sc, bodyChoices)
+			return
+		case *ast.DeferStmt:
+			sc := newLexicalScope(cur)
+			sc.deferred = true
+			s.scopeOf[n] = sc
+			walk(n.Call, sc, choices)
+			return
+		case *ast.GoStmt:
+			sc := newLexicalScope(cur)
+			sc.deferred = true
+			s.scopeOf[n] = sc
+			walk(n.Call, sc, choices)
 			return
 		case *ast.SwitchStmt:
 			sc := newLexicalScope(cur)
@@ -781,13 +792,20 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 			for _, v := range n.Values {
 				walk(v, cur, choices)
 			}
+			typeIsTableView := isTableViewType(n.Type)
 			for i, name := range n.Names {
 				s.scopeOf[name] = cur
 				if name.Name == "_" {
 					continue
 				}
 				cur.declare(name.Name, n.End())
+				if typeIsTableView {
+					cur.tableViewVars[name.Name] = true
+				}
 				if len(n.Values) == len(n.Names) {
+					if exprMakesTableView(n.Values[i]) {
+						cur.tableViewVars[name.Name] = true
+					}
 					cur.exprs[name.Name] = append(cur.exprs[name.Name], localWrite{value: n.Values[i], block: cur, end: n.End()})
 				}
 			}
@@ -822,15 +840,18 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 						owner = cur.lookup(id.Name, id.Pos())
 					}
 					if owner != nil {
+						if exprMakesTableView(n.Rhs[i]) {
+							owner.tableViewVars[id.Name] = true
+						}
 						w := localWrite{value: n.Rhs[i], block: cur, end: n.End(), additive: n.Tok == token.ADD_ASSIGN}
 						owner.exprs[id.Name] = append(owner.exprs[id.Name], w)
-						if n.Tok == token.ASSIGN {
+						if n.Tok == token.ASSIGN && !cur.deferred {
 							op := builderOp{kind: builderOpReset, scope: s, block: cur, choices: slices.Clone(choices), pos: n.Pos(), end: n.End()}
 							owner.builderOps[id.Name] = append(owner.builderOps[id.Name], op)
 						}
 					} else if recordPkgWrites && pkg != nil && pkg.decls[id.Name] {
 						pkg.exprs[id.Name] = append(pkg.exprs[id.Name], scopedExpr{expr: n.Rhs[i], scope: s})
-						if n.Tok == token.ASSIGN {
+						if n.Tok == token.ASSIGN && !cur.deferred {
 							op := builderOp{kind: builderOpReset, scope: s, block: cur, choices: slices.Clone(choices), pos: n.Pos(), end: n.End()}
 							pkg.builderOps[id.Name] = append(pkg.builderOps[id.Name], op)
 						}
@@ -865,14 +886,16 @@ func newExprScope(imports map[string]string, pkg *pkgExprs, decl ast.Decl, recor
 			if id, ok := sel.X.(*ast.Ident); ok {
 				switch {
 				case sel.Sel.Name == "Reset" && len(n.Args) == 0:
-					recordOp(id, builderOp{
-						kind:    builderOpReset,
-						scope:   s,
-						block:   s.scopeFor(n),
-						choices: slices.Clone(s.choicesOf[n]),
-						pos:     n.Pos(),
-						end:     n.End(),
-					})
+					if !s.scopeFor(n).deferred {
+						recordOp(id, builderOp{
+							kind:    builderOpReset,
+							scope:   s,
+							block:   s.scopeFor(n),
+							choices: slices.Clone(s.choicesOf[n]),
+							pos:     n.Pos(),
+							end:     n.End(),
+						})
+					}
 				case sel.Sel.Name == "WriteString" && len(n.Args) == 1:
 					recordOp(id, builderOp{
 						kind:    builderOpWrite,
@@ -1438,7 +1461,7 @@ func choicesMissing(have, need []branchChoice) []branchChoice {
 }
 
 func negateChoice(c branchChoice) branchChoice {
-	if ifSt, ok := c.stmt.(*ast.IfStmt); ok && ifSt.Else != nil {
+	if _, ok := c.stmt.(*ast.IfStmt); ok {
 		if c.arm == 0 {
 			return branchChoice{stmt: c.stmt, arm: 1}
 		}
@@ -1449,24 +1472,29 @@ func negateChoice(c branchChoice) branchChoice {
 	return branchChoice{stmt: c.stmt, arm: -(c.arm + 1)}
 }
 
-func completedLoopSpans(opBlock *lexicalScope, usePos token.Pos) []sourceSpan {
-	var spans []sourceSpan
-	for b := opBlock; b != nil; b = b.parent {
-		if b.repeated.end != token.NoPos && b.closure == nil && !b.repeated.contains(usePos) {
-			spans = append(spans, b.repeated)
-		}
-	}
-	return spans
+type completedLoop struct {
+	span sourceSpan
+	stmt ast.Node
 }
 
-func stripLoopInternalChoices(choices []branchChoice, loops []sourceSpan) []branchChoice {
+func completedLoopSpans(opBlock *lexicalScope, usePos token.Pos) []completedLoop {
+	var loops []completedLoop
+	for b := opBlock; b != nil; b = b.parent {
+		if b.repeated.end != token.NoPos && b.closure == nil && !b.repeated.contains(usePos) {
+			loops = append(loops, completedLoop{span: b.repeated, stmt: b.loopStmt})
+		}
+	}
+	return loops
+}
+
+func stripLoopInternalChoices(choices []branchChoice, loops []completedLoop) []branchChoice {
 	if len(loops) == 0 || len(choices) == 0 {
 		return choices
 	}
 	var out []branchChoice
 	for _, c := range choices {
-		insideLoop := slices.ContainsFunc(loops, func(sp sourceSpan) bool {
-			return sp.contains(c.stmt.Pos())
+		insideLoop := slices.ContainsFunc(loops, func(lp completedLoop) bool {
+			return c.stmt != lp.stmt && lp.span.contains(c.stmt.Pos())
 		})
 		if !insideLoop {
 			out = append(out, c)
@@ -1505,6 +1533,17 @@ func (s *exprScope) builderWritePaths(owner *lexicalScope, name string, call *as
 
 	var ops []builderOp
 	for _, op := range rawOps {
+		if op.kind == builderOpReset {
+			// A Reset in a package-level builder, after the String() call,
+			// inside defer/go, or in another closure/callback cannot be proved
+			// to clear bytes already written before String() runs.
+			if owner == nil || op.end > usePos {
+				continue
+			}
+			if op.block != nil && (op.block.deferred || op.block.closure != useScope.closure) {
+				continue
+			}
+		}
 		if owner != nil {
 			inRepeat := slices.ContainsFunc(enclosingRepeats, func(sp sourceSpan) bool {
 				return sp.contains(op.end)
@@ -1543,7 +1582,7 @@ func (s *exprScope) builderWritePaths(owner *lexicalScope, name string, call *as
 	}
 
 	paths := []simPath{{choices: slices.Clone(useChoices)}}
-	const maxPaths = 64
+	const maxPaths = 256
 	for _, op := range ops {
 		var next []simPath
 		for _, p := range paths {
@@ -1552,8 +1591,17 @@ func (s *exprScope) builderWritePaths(owner *lexicalScope, name string, call *as
 				continue
 			}
 			missing := choicesMissing(p.choices, op.choices)
-			if len(missing) == 0 || len(next)+2 > maxPaths {
+			if len(missing) == 0 {
 				next = append(next, applyOp(p, op))
+				continue
+			}
+			if len(next)+len(missing)+1 > maxPaths {
+				if op.kind == builderOpReset {
+					// Never force an optional Reset when path budget is capped.
+					next = append(next, p)
+				} else {
+					next = append(next, applyOp(p, op))
+				}
 				continue
 			}
 			taken := simPath{
@@ -1561,11 +1609,17 @@ func (s *exprScope) builderWritePaths(owner *lexicalScope, name string, call *as
 				writes:  slices.Clone(p.writes),
 			}
 			next = append(next, applyOp(taken, op))
-			untaken := simPath{
-				choices: append(slices.Clone(p.choices), negateChoice(missing[0])),
-				writes:  slices.Clone(p.writes),
+			// Partition the entire complement of missing = [m_0, ..., m_{k-1}]
+			// so reachable nested else/switch arms are never dropped.
+			for idx := range missing {
+				altChoices := slices.Clone(p.choices)
+				altChoices = append(altChoices, missing[:idx]...)
+				altChoices = append(altChoices, negateChoice(missing[idx]))
+				next = append(next, simPath{
+					choices: altChoices,
+					writes:  slices.Clone(p.writes),
+				})
 			}
-			next = append(next, untaken)
 		}
 		paths = next
 	}
@@ -1837,11 +1891,6 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 		}
 	}
 
-	jsonSpans := collectJSONOnlySpans(decl)
-	inJSONOnly := func(pos token.Pos) bool {
-		return slices.ContainsFunc(jsonSpans, func(sp sourceSpan) bool { return sp.contains(pos) })
-	}
-
 	read := func(kind string, expr ast.Expr) {
 		scope.extractLiterals(expr, false, false, map[scopeKey]bool{}, func(msg string, pos token.Pos, formattedArg, fromI18n bool) {
 			emitChecked(kind, msg, pos, formattedArg, fromI18n, otherText)
@@ -1910,12 +1959,13 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 
 	// Mark KeyValueExprs of inner map[string]string tables inside
 	// map[string]map[string]string (e.g. cloud state lookup tables) and Russian
-	// tableView.Fields/Headers field-display maps so their "error"/"hint" keys
+	// tableView.Fields/Headers field-display tables so their "error"/"hint" keys
 	// are not misclassified as error prose, while still walking every descendant
 	// expression for cloud status formats.
 	nestedStringMapKVs := map[*ast.KeyValueExpr]bool{}
 	if dir == "internal/cli" {
 		markDeclFieldLabelTableKVs(decl, pkg, nestedStringMapKVs)
+		collectTableViewBindings(decl, scope, pkg, nestedStringMapKVs)
 	}
 
 	ast.Inspect(decl, func(node ast.Node) bool {
@@ -1934,17 +1984,6 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 					}
 				}
 			}
-			if dir == "internal/cli" && isTableViewType(e.Type) {
-				for _, elt := range e.Elts {
-					if kv, ok := elt.(*ast.KeyValueExpr); ok {
-						if k, ok := kv.Key.(*ast.Ident); ok && (k.Name == "Fields" || k.Name == "Headers") {
-							if inner, ok := kv.Value.(*ast.CompositeLit); ok {
-								markFieldLabelMapLit(inner, nestedStringMapKVs)
-							}
-						}
-					}
-				}
-			}
 			if isCLIErrorType(scope, dir, e.Type) && len(e.Elts) >= 2 {
 				if _, keyed := e.Elts[0].(*ast.KeyValueExpr); !keyed {
 					read("message", e.Elts[1])
@@ -1954,29 +1993,16 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 				}
 			}
 		case *ast.AssignStmt:
-			if dir == "internal/cli" && len(e.Lhs) == len(e.Rhs) {
-				for i, lhs := range e.Lhs {
-					if sel, ok := lhs.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Fields" || sel.Sel.Name == "Headers") {
-						if inner, ok := e.Rhs[i].(*ast.CompositeLit); ok {
-							markFieldLabelMapLit(inner, nestedStringMapKVs)
-						}
-					}
-				}
-			}
 			if len(e.Lhs) == len(e.Rhs) {
-				readAssign := read
-				if inJSONOnly(e.Pos()) {
-					readAssign = readJSONOnly
-				}
 				for i, lhs := range e.Lhs {
 					switch k := lhs.(type) {
 					case *ast.SelectorExpr:
 						if k.Sel.Name == "Message" || k.Sel.Name == "Hint" || k.Sel.Name == "CleanupHint" {
-							readAssign(k.Sel.Name, e.Rhs[i])
+							read(k.Sel.Name, e.Rhs[i])
 						}
 					case *ast.IndexExpr:
 						if key, ok := scope.constString(k.Index, map[scopeKey]bool{}); ok && (key == "hint" || key == "cleanup_hint" || key == "error") {
-							readAssign(key, e.Rhs[i])
+							read(key, e.Rhs[i])
 						}
 					}
 				}
@@ -2114,19 +2140,15 @@ func checkErrorText(imports map[string]string, pkg *pkgExprs, decl ast.Decl, dir
 			if nestedStringMapKVs[e] {
 				return true
 			}
-			readKV := read
-			if inJSONOnly(e.Pos()) {
-				readKV = readJSONOnly
-			}
 			switch k := e.Key.(type) {
 			case *ast.Ident:
 				if k.Name == "Message" || k.Name == "Hint" || k.Name == "CleanupHint" {
-					readKV(k.Name, e.Value)
+					read(k.Name, e.Value)
 				}
 			case *ast.BasicLit:
 				name, _ := strconv.Unquote(k.Value)
 				if name == "hint" || name == "cleanup_hint" || name == "error" {
-					readKV(name, e.Value)
+					read(name, e.Value)
 				}
 			}
 		}
@@ -2152,48 +2174,6 @@ func isBuilderStringCall(e *ast.CallExpr) bool {
 	}
 	_, ok = sel.X.(*ast.Ident)
 	return ok
-}
-
-func collectJSONOnlySpans(decl ast.Decl) []sourceSpan {
-	var spans []sourceSpan
-	ast.Inspect(decl, func(node ast.Node) bool {
-		ifStmt, ok := node.(*ast.IfStmt)
-		if !ok {
-			return true
-		}
-		if isJSONModeCond(ifStmt.Cond) && ifStmt.Body != nil {
-			spans = append(spans, sourceSpan{ifStmt.Body.Pos(), ifStmt.Body.End()})
-		} else if isNegatedJSONModeCond(ifStmt.Cond) && ifStmt.Else != nil {
-			spans = append(spans, sourceSpan{ifStmt.Else.Pos(), ifStmt.Else.End()})
-		}
-		return true
-	})
-	return spans
-}
-
-func isJSONModeCond(expr ast.Expr) bool {
-	switch e := expr.(type) {
-	case *ast.ParenExpr:
-		return isJSONModeCond(e.X)
-	case *ast.CallExpr:
-		sel, ok := e.Fun.(*ast.SelectorExpr)
-		return ok && sel.Sel.Name == "IsJSON" && len(e.Args) == 0
-	case *ast.BinaryExpr:
-		if e.Op == token.LAND {
-			return isJSONModeCond(e.X) || isJSONModeCond(e.Y)
-		}
-	}
-	return false
-}
-
-func isNegatedJSONModeCond(expr ast.Expr) bool {
-	switch e := expr.(type) {
-	case *ast.ParenExpr:
-		return isNegatedJSONModeCond(e.X)
-	case *ast.UnaryExpr:
-		return e.Op == token.NOT && isJSONModeCond(e.X)
-	}
-	return false
 }
 
 // singleLiteralCloudStatus reports whether id resolves directly to a single
@@ -2273,8 +2253,59 @@ func (s *exprScope) builderConstStrings(call *ast.CallExpr) []string {
 var fieldIdentKey = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
 func isTableViewType(e ast.Expr) bool {
+	if e == nil {
+		return false
+	}
+	if star, ok := e.(*ast.StarExpr); ok {
+		e = star.X
+	}
 	id, ok := e.(*ast.Ident)
 	return ok && id.Name == "tableView"
+}
+
+func exprMakesTableView(e ast.Expr) bool {
+	for {
+		switch x := e.(type) {
+		case *ast.ParenExpr:
+			e = x.X
+			continue
+		case *ast.UnaryExpr:
+			if x.Op == token.AND {
+				e = x.X
+				continue
+			}
+		case *ast.CompositeLit:
+			return isTableViewType(x.Type)
+		case *ast.CallExpr:
+			if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "new" && len(x.Args) == 1 {
+				return isTableViewType(x.Args[0])
+			}
+		}
+		return false
+	}
+}
+
+func isTableViewExpr(e ast.Expr, sc *exprScope, pkg *pkgExprs) bool {
+	for {
+		if p, ok := e.(*ast.ParenExpr); ok {
+			e = p.X
+			continue
+		}
+		break
+	}
+	if exprMakesTableView(e) {
+		return true
+	}
+	id, ok := e.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	if sc != nil {
+		if owner := sc.scopeFor(id).lookup(id.Name, id.Pos()); owner != nil {
+			return owner.tableViewVars[id.Name]
+		}
+	}
+	return pkg != nil && pkg.tableViewVars[id.Name]
 }
 
 func isStringMap(e ast.Expr) bool {
@@ -2290,8 +2321,7 @@ func isValidRussianFieldTitle(val string) bool {
 	if strings.ContainsAny(trimmed, ".!?") || len(strings.Fields(trimmed)) > 5 {
 		return false
 	}
-	cleaned := errTextProduct.ReplaceAllString(errorTextTerm.ReplaceAllString(trimmed, " "), " ")
-	return !proseWord.MatchString(cleaned) && !cloudStatusFormat(trimmed)
+	return !hasEnglishProse(trimmed, false, false) && !cloudStatusFormat(trimmed)
 }
 
 func isNonErrorFieldKey(key string) bool {
@@ -2344,19 +2374,277 @@ func markFieldLabelMapLit(lit *ast.CompositeLit, out map[*ast.KeyValueExpr]bool)
 	}
 }
 
-func isFieldLabelVarName(name string) bool {
-	return strings.HasSuffix(name, "FieldsRU") ||
-		strings.HasSuffix(name, "HeadersRU") ||
-		strings.HasSuffix(name, "HeaderRU")
+func markFieldLabelPairSliceLit(lit *ast.CompositeLit, spec fieldPairSpec, out map[*ast.KeyValueExpr]bool) {
+	arr, ok := lit.Type.(*ast.ArrayType)
+	if !ok || arr.Len != nil || len(lit.Elts) < 2 {
+		return
+	}
+	// Never exempt slices of CLIError or map payloads.
+	if _, isMap := arr.Elt.(*ast.MapType); isMap {
+		return
+	}
+	elemType := arr.Elt
+	if star, ok := elemType.(*ast.StarExpr); ok {
+		elemType = star.X
+	}
+	switch t := elemType.(type) {
+	case *ast.Ident:
+		if t.Name == "CLIError" {
+			return
+		}
+	case *ast.SelectorExpr:
+		if t.Sel.Name == "CLIError" {
+			return
+		}
+	}
+	var pairKVs []*ast.KeyValueExpr
+	hasNonErrorField := false
+	for _, elt := range lit.Elts {
+		inner, ok := elt.(*ast.CompositeLit)
+		if !ok || len(inner.Elts) != 2 {
+			return
+		}
+		kv0, ok0 := inner.Elts[0].(*ast.KeyValueExpr)
+		kv1, ok1 := inner.Elts[1].(*ast.KeyValueExpr)
+		if !ok0 || !ok1 {
+			return
+		}
+		kName0, okK0 := kv0.Key.(*ast.Ident)
+		kName1, okK1 := kv1.Key.(*ast.Ident)
+		if !okK0 || !okK1 {
+			return
+		}
+		var keyKV, valKV *ast.KeyValueExpr
+		switch {
+		case kName0.Name == spec.keyField && kName1.Name == spec.valField:
+			keyKV, valKV = kv0, kv1
+		case kName1.Name == spec.keyField && kName0.Name == spec.valField:
+			keyKV, valKV = kv1, kv0
+		default:
+			return
+		}
+		kLit, okK := keyKV.Value.(*ast.BasicLit)
+		vLit, okV := valKV.Value.(*ast.BasicLit)
+		if !okK || !okV || kLit.Kind != token.STRING || vLit.Kind != token.STRING {
+			return
+		}
+		key, errK := strconv.Unquote(kLit.Value)
+		val, errV := strconv.Unquote(vLit.Value)
+		if errK != nil || errV != nil || !fieldIdentKey.MatchString(key) || !isValidRussianFieldTitle(val) {
+			return
+		}
+		if isNonErrorFieldKey(key) {
+			hasNonErrorField = true
+		}
+		pairKVs = append(pairKVs, keyKV, valKV)
+	}
+	if hasNonErrorField {
+		for _, kv := range pairKVs {
+			out[kv] = true
+		}
+	}
+}
+
+type localVarKey struct {
+	owner *lexicalScope
+	name  string
+}
+
+// collectTableViewBindings finds maps and pair slices genuinely bound to a
+// verified tableView.Fields or tableView.Headers field. When out is non-nil it
+// marks qualifying KeyValueExprs inside decl; otherwise it records package-level
+// variable bindings into pkg.
+func collectTableViewBindings(decl ast.Decl, sc *exprScope, pkg *pkgExprs, out map[*ast.KeyValueExpr]bool) {
+	localMaps := map[localVarKey]bool{}
+	localPairs := map[localVarKey]fieldPairSpec{}
+
+	recordMapBinding := func(expr ast.Expr) {
+		switch rhs := expr.(type) {
+		case *ast.CompositeLit:
+			if out != nil {
+				markFieldLabelMapLit(rhs, out)
+			}
+		case *ast.Ident:
+			if owner := sc.scopeFor(rhs).lookup(rhs.Name, rhs.Pos()); owner != nil {
+				localMaps[localVarKey{owner: owner, name: rhs.Name}] = true
+			} else if pkg != nil && pkg.decls[rhs.Name] {
+				pkg.fieldLabelVars[rhs.Name] = true
+			}
+		}
+	}
+
+	recordPairBinding := func(src ast.Expr, spec fieldPairSpec) {
+		switch x := src.(type) {
+		case *ast.CompositeLit:
+			if out != nil {
+				markFieldLabelPairSliceLit(x, spec, out)
+			}
+		case *ast.Ident:
+			if owner := sc.scopeFor(x).lookup(x.Name, x.Pos()); owner != nil {
+				localPairs[localVarKey{owner: owner, name: x.Name}] = spec
+			} else if pkg != nil && pkg.decls[x.Name] {
+				pkg.fieldPairVars[x.Name] = spec
+			}
+		}
+	}
+
+	// Pass 1: direct tableView{Fields: ...} and tv.Fields = ... assignments.
+	ast.Inspect(decl, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.CompositeLit:
+			if isTableViewType(n.Type) {
+				for _, elt := range n.Elts {
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						if k, ok := kv.Key.(*ast.Ident); ok && (k.Name == "Fields" || k.Name == "Headers") {
+							recordMapBinding(kv.Value)
+						}
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			if len(n.Lhs) == len(n.Rhs) {
+				for i, lhs := range n.Lhs {
+					if sel, ok := lhs.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Fields" || sel.Sel.Name == "Headers") && isTableViewExpr(sel.X, sc, pkg) {
+						recordMapBinding(n.Rhs[i])
+					}
+				}
+			}
+		}
+		return true
+	})
+
+	isTargetMap := func(expr ast.Expr) bool {
+		switch x := expr.(type) {
+		case *ast.SelectorExpr:
+			return (x.Sel.Name == "Fields" || x.Sel.Name == "Headers") && isTableViewExpr(x.X, sc, pkg)
+		case *ast.Ident:
+			if owner := sc.scopeFor(x).lookup(x.Name, x.Pos()); owner != nil {
+				return localMaps[localVarKey{owner: owner, name: x.Name}]
+			}
+		}
+		return false
+	}
+
+	matchElemField := func(expr ast.Expr, elemName, idxName string, src ast.Expr) (string, bool) {
+		sel, ok := expr.(*ast.SelectorExpr)
+		if !ok {
+			return "", false
+		}
+		if elemName != "" {
+			if id, ok := sel.X.(*ast.Ident); ok && id.Name == elemName {
+				return sel.Sel.Name, true
+			}
+		}
+		if idxName != "" {
+			if ix, ok := sel.X.(*ast.IndexExpr); ok {
+				if idxID, ok := ix.Index.(*ast.Ident); ok && idxID.Name == idxName {
+					if srcID, okS := src.(*ast.Ident); okS {
+						if baseID, okB := ix.X.(*ast.Ident); okB && baseID.Name == srcID.Name {
+							return sel.Sel.Name, true
+						}
+					}
+				}
+			}
+		}
+		return "", false
+	}
+
+	// Pass 2: range / indexed loops populating a verified tableView.Fields/Headers
+	// map (or a local map assigned to one) from a slice of key/label pairs.
+	ast.Inspect(decl, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.RangeStmt:
+			if n.Body == nil {
+				return true
+			}
+			var idxName, elemName string
+			if id, ok := n.Key.(*ast.Ident); ok && id.Name != "_" {
+				idxName = id.Name
+			}
+			if id, ok := n.Value.(*ast.Ident); ok && id.Name != "_" {
+				elemName = id.Name
+			}
+			ast.Inspect(n.Body, func(inner ast.Node) bool {
+				as, ok := inner.(*ast.AssignStmt)
+				if !ok || as.Tok != token.ASSIGN || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+					return true
+				}
+				ix, ok := as.Lhs[0].(*ast.IndexExpr)
+				if !ok || !isTargetMap(ix.X) {
+					return true
+				}
+				kField, okK := matchElemField(ix.Index, elemName, idxName, n.X)
+				vField, okV := matchElemField(as.Rhs[0], elemName, idxName, n.X)
+				if okK && okV && kField != vField {
+					recordPairBinding(n.X, fieldPairSpec{keyField: kField, valField: vField})
+				}
+				return true
+			})
+		case *ast.ForStmt:
+			if n.Body == nil {
+				return true
+			}
+			var idxName string
+			var srcExpr ast.Expr
+			if bin, ok := n.Cond.(*ast.BinaryExpr); ok && bin.Op == token.LSS {
+				if id, ok := bin.X.(*ast.Ident); ok {
+					if call, ok := bin.Y.(*ast.CallExpr); ok && len(call.Args) == 1 {
+						if fn, ok := call.Fun.(*ast.Ident); ok && fn.Name == "len" {
+							idxName = id.Name
+							srcExpr = call.Args[0]
+						}
+					}
+				}
+			}
+			if idxName == "" || srcExpr == nil {
+				return true
+			}
+			ast.Inspect(n.Body, func(inner ast.Node) bool {
+				as, ok := inner.(*ast.AssignStmt)
+				if !ok || as.Tok != token.ASSIGN || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+					return true
+				}
+				ix, ok := as.Lhs[0].(*ast.IndexExpr)
+				if !ok || !isTargetMap(ix.X) {
+					return true
+				}
+				kField, okK := matchElemField(ix.Index, "", idxName, srcExpr)
+				vField, okV := matchElemField(as.Rhs[0], "", idxName, srcExpr)
+				if okK && okV && kField != vField {
+					recordPairBinding(srcExpr, fieldPairSpec{keyField: kField, valField: vField})
+				}
+				return true
+			})
+		}
+		return true
+	})
+
+	if out == nil {
+		return
+	}
+	for k := range localMaps {
+		for _, w := range k.owner.exprs[k.name] {
+			if lit, ok := w.value.(*ast.CompositeLit); ok {
+				markFieldLabelMapLit(lit, out)
+			}
+		}
+	}
+	for k, spec := range localPairs {
+		for _, w := range k.owner.exprs[k.name] {
+			if lit, ok := w.value.(*ast.CompositeLit); ok {
+				markFieldLabelPairSliceLit(lit, spec, out)
+			}
+		}
+	}
 }
 
 // markDeclFieldLabelTableKVs marks KeyValueExprs belonging to a package-level
-// Russian field/column display map in internal/cli (bound to tableView.Fields
-// or tableView.Headers, or named *FieldsRU/*HeadersRU), without exempting
-// JSON/map answer literals, []CLIError, or any value containing English prose.
+// Russian field/column display table in internal/cli that is genuinely bound to
+// tableView.Fields or tableView.Headers, without exempting JSON/map answer
+// literals, []CLIError, or any value containing English prose.
 func markDeclFieldLabelTableKVs(decl ast.Decl, pkg *pkgExprs, out map[*ast.KeyValueExpr]bool) {
 	gd, ok := decl.(*ast.GenDecl)
-	if !ok || gd.Tok != token.VAR {
+	if !ok || gd.Tok != token.VAR || pkg == nil {
 		return
 	}
 	for _, spec := range gd.Specs {
@@ -2365,11 +2653,14 @@ func markDeclFieldLabelTableKVs(decl ast.Decl, pkg *pkgExprs, out map[*ast.KeyVa
 			continue
 		}
 		for i, name := range vs.Names {
-			if !isFieldLabelVarName(name.Name) && (pkg == nil || !pkg.fieldLabelVars[name.Name]) {
+			lit, ok := vs.Values[i].(*ast.CompositeLit)
+			if !ok {
 				continue
 			}
-			if lit, ok := vs.Values[i].(*ast.CompositeLit); ok {
+			if pkg.fieldLabelVars[name.Name] {
 				markFieldLabelMapLit(lit, out)
+			} else if pairSpec, ok := pkg.fieldPairVars[name.Name]; ok {
+				markFieldLabelPairSliceLit(lit, pairSpec, out)
 			}
 		}
 	}
@@ -2613,7 +2904,16 @@ import (
 			}
 			return nil
 		}`, false},
-		{"printer-json-branch-map-english-allowed", "internal/cli", `type printer struct{}
+		{"printer-json-branch-map-localized-allowed", "internal/cli", `type printer struct{}
+		func (printer) IsJSON() bool { return true }
+		func (printer) JSON(any) error { return nil }
+		func f(p printer) error {
+			if p.IsJSON() {
+				return p.JSON(map[string]any{"error": i18n.T("Request failed", "Запрос отклонён"), "hint": i18n.T("try again", "повторите")})
+			}
+			return nil
+		}`, false},
+		{"printer-json-branch-raw-english-map-rejected", "internal/cli", `type printer struct{}
 		func (printer) IsJSON() bool { return true }
 		func (printer) JSON(any) error { return nil }
 		func f(p printer) error {
@@ -2621,7 +2921,15 @@ import (
 				return p.JSON(map[string]any{"error": "Request failed", "hint": "try again"})
 			}
 			return nil
-		}`, false},
+		}`, true},
+		{"input-isjson-does-not-disable-human-check", "internal/cli", `type inputDoc struct{}
+		func (inputDoc) IsJSON() bool { return true }
+		func f(input inputDoc) map[string]any {
+			if input.IsJSON() {
+				return map[string]any{"error": "Request failed"}
+			}
+			return nil
+		}`, true},
 		{"printer-json-error-bare-cyrillic-rejected", "internal/cli", `type printer struct{}
 		func (printer) JSONError(int, string, string, string, map[string]any) error { return nil }
 		func f(p printer) error { return p.JSONError(1, "USAGE", "Ошибка запроса", "", nil) }`, true},
@@ -2719,11 +3027,64 @@ import (
 			b.WriteString("port")
 			return fmt.Errorf(i18n.T("bad field: %s", "неверное поле: %s"), b.String())
 		}`, false},
+		{"builder-defer-reset-does-not-hide-error", "internal/tools", `func f() error {
+			var b strings.Builder
+			b.WriteString("Request failed")
+			defer b.Reset()
+			return errors.New(b.String())
+		}`, true},
+		{"builder-zero-iter-loop-reset-does-not-hide-error", "internal/tools", `func f(items []int) error {
+			var b strings.Builder
+			b.WriteString("Request failed")
+			for range items {
+				b.Reset()
+			}
+			return errors.New(b.String())
+		}`, true},
+		{"builder-uncalled-callback-reset-does-not-hide-error", "internal/tools", `func f() error {
+			var b strings.Builder
+			b.WriteString("Request failed")
+			cb := func() { b.Reset() }
+			_ = cb
+			return errors.New(b.String())
+		}`, true},
+		{"builder-nested-if-else-branch-reachable", "internal/tools", `func f(hasField, known bool) error {
+			var b strings.Builder
+			if hasField {
+				if known {
+					b.WriteString("port")
+				} else {
+					b.WriteString("Request failed")
+				}
+			}
+			return fmt.Errorf(i18n.T("bad field: %s", "неверное поле: %s"), b.String())
+		}`, true},
 		{"field-label-map-ru-allowed", "internal/cli", `type tableView struct{ Fields map[string]string }
 		var opFieldsRU = map[string]string{"id": "ID операции", "error": "Ошибка", "hint": "Подсказка"}
 		func use(v tableView) { v.Fields = opFieldsRU }`, false},
+		{"field-label-pair-slice-tableview-ru-allowed", "internal/cli", `type tableView struct{ Fields map[string]string }
+		type col struct{ Key, Hint string }
+		var colsRU = []col{{Key: "id", Hint: "ID операции"}, {Key: "error", Hint: "Ошибка"}}
+		func fill(v *tableView) {
+			v.Fields = map[string]string{}
+			for _, c := range colsRU {
+				v.Fields[c.Key] = c.Hint
+			}
+		}`, false},
 		{"table-view-inline-fields-ru-allowed", "internal/cli", `type tableView struct{ Fields map[string]string }
 		func view() tableView { return tableView{Fields: map[string]string{"id": "ID операции", "error": "Ошибка"}} }`, false},
+		{"non-tableview-named-fields-ru-map-rejected", "internal/cli", `var auditReplyFieldsRU = map[string]string{"id": "ID", "error": "Сервис Redis недоступен"}
+		func f() any { return auditReplyFieldsRU }`, true},
+		{"non-tableview-struct-fields-rejected", "internal/cli", `type otherReply struct{ Fields map[string]string }
+		func f(r otherReply) any {
+			r.Fields = map[string]string{"id": "ID", "error": "Сбой «Failed to fetch»"}
+			return r
+		}`, true},
+		{"tableview-map-with-product-word-rejected", "internal/cli", `type tableView struct{ Fields map[string]string }
+		var badOpFieldsRU = map[string]string{"id": "ID", "error": "Сервис Redis недоступен"}
+		func use(v tableView) { v.Fields = badOpFieldsRU }`, true},
+		{"unbound-pair-slice-rejected", "internal/cli", `type col struct{ Key, Hint string }
+		var colsRU = []col{{Key: "id", Hint: "ID операции"}, {Key: "error", Hint: "Ошибка"}}`, true},
 		{"answer-map-status-and-mixed-error-rejected", "internal/cli", `func f() map[string]string { return map[string]string{"status": "Отказ", "error": "Запрос failed"} }`, true},
 		{"answer-any-map-status-and-mixed-error-rejected", "internal/tools", `func f() map[string]any { return map[string]any{"status": "Отказ", "error": "Запрос failed"} }`, true},
 		{"slice-of-clierrors-with-english-words-rejected", "internal/cli", `func f() []*clierrors.CLIError {

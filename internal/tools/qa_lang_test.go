@@ -67,16 +67,9 @@ var knownCLICommands = sync.OnceValue(func() []string {
 		}
 	}
 	sort.Slice(commands, func(i, j int) bool { return len(commands[i]) > len(commands[j]) })
-	var subPaths []string
-	escaped := make([]string, 0, len(commands)+1)
+	escaped := make([]string, 0, len(commands))
 	for _, cmd := range commands {
 		escaped = append(escaped, regexp.QuoteMeta(cmd))
-		if rest, ok := strings.CutPrefix(cmd, "evo "); ok && rest != "" {
-			subPaths = append(subPaths, regexp.QuoteMeta(rest))
-		}
-	}
-	if len(subPaths) > 0 {
-		escaped = append(escaped, `evo(?:\s+--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=[A-Za-z0-9._:,/=-]+)?)+(?:\s+(?:`+strings.Join(subPaths, "|")+`))`)
 	}
 	return escaped
 })
@@ -101,7 +94,13 @@ func englishPhrase(s string) string {
 
 func englishPhraseInCLIText(s string) string {
 	s = apiProductName.ReplaceAllString(s, " · ")
-	s = commandOrURL().ReplaceAllString(foreignRE.ReplaceAllString(s, " · "), " · ")
+	s = foreignRE.ReplaceAllString(s, " · ")
+	var invalidCmd string
+	s, invalidCmd = stripEmbeddedDocEvoCommands(s)
+	if invalidCmd != "" {
+		return invalidCmd
+	}
+	s = commandOrURL().ReplaceAllString(s, " · ")
 	var run []string
 	for _, tok := range strings.Fields(s) {
 		core := strings.TrimLeft(tok, "<([{«\"'`")
@@ -350,15 +349,18 @@ func plainWord(w string) bool {
 var cliArgToken = regexp.MustCompile(`^(?:--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=\S+)?|<[A-Za-z0-9_|.-]+>|[A-Za-z0-9][A-Za-z0-9._:,/=-]*)$`)
 
 type docCmdSpec struct {
-	runnable bool
-	minPos   int
-	maxPos   int               // -1 means unlimited
-	flags    map[string]string // flag name -> pflag value type ("bool", "int", "string", ...)
+	runnable       bool
+	minPos         int
+	maxPos         int               // -1 means unlimited
+	longFlags      map[string]string // long flag name -> pflag value type ("bool", "int", "string", ...)
+	shortFlags     map[string]string // 1-char shorthand -> pflag value type
+	inheritedLong  map[string]string // inherited long flags (from parent commands)
+	inheritedShort map[string]string // inherited 1-char shorthands
 }
 
 var (
 	docSectionSplit = regexp.MustCompile(`(?m)^## (evo[^\r\n]*)\r?\n`)
-	docOptionsBlock = regexp.MustCompile("(?s)### Options[^\\n]*\\n\\n```\\n(.*?)\\n```")
+	docOptionsBlock = regexp.MustCompile("(?s)### Options([^\\n]*)\\n\\n```\\n(.*?)\\n```")
 	docOptionLine   = regexp.MustCompile(`^\s*(?:(-[A-Za-z0-9]),\s*)?--([A-Za-z0-9_-]+)(?:\s+(\S+))?\s{2,}`)
 )
 
@@ -417,26 +419,40 @@ var documentedCommandSpecs = sync.OnceValue(func() map[string]docCmdSpec {
 		if um := useRe.FindStringSubmatch(body); um != nil {
 			minPos, maxPos = arityFromDocUse(name, um[1])
 		}
-		flags := map[string]string{"h": "bool", "help": "bool"}
+		longFlags := map[string]string{"help": "bool"}
+		shortFlags := map[string]string{"h": "bool"}
+		inheritedLong := map[string]string{"help": "bool"}
+		inheritedShort := map[string]string{"h": "bool"}
 		for _, om := range docOptionsBlock.FindAllStringSubmatch(body, -1) {
-			for _, line := range strings.Split(om[1], "\n") {
+			isInherited := strings.Contains(om[1], "inherited")
+			for _, line := range strings.Split(om[2], "\n") {
 				if fm := docOptionLine.FindStringSubmatch(line); fm != nil {
 					valType := fm[3]
 					if valType == "" {
 						valType = "bool"
 					}
-					flags[fm[2]] = valType
+					longFlags[fm[2]] = valType
+					if isInherited {
+						inheritedLong[fm[2]] = valType
+					}
 					if fm[1] != "" {
-						flags[strings.TrimPrefix(fm[1], "-")] = valType
+						sh := strings.TrimPrefix(fm[1], "-")
+						shortFlags[sh] = valType
+						if isInherited {
+							inheritedShort[sh] = valType
+						}
 					}
 				}
 			}
 		}
 		specs[name] = docCmdSpec{
-			runnable: runnable,
-			minPos:   minPos,
-			maxPos:   maxPos,
-			flags:    flags,
+			runnable:       runnable,
+			minPos:         minPos,
+			maxPos:         maxPos,
+			longFlags:      longFlags,
+			shortFlags:     shortFlags,
+			inheritedLong:  inheritedLong,
+			inheritedShort: inheritedShort,
 		}
 	}
 	return specs
@@ -501,6 +517,49 @@ func validDocFlagValue(flagType, val string) bool {
 	}
 }
 
+func lookupDocFlag(spec docCmdSpec, name string, isLong bool) (string, bool) {
+	if name == "" {
+		return "", false
+	}
+	if isLong {
+		t, ok := spec.longFlags[name]
+		return t, ok
+	}
+	if len(name) != 1 {
+		return "", false
+	}
+	t, ok := spec.shortFlags[name]
+	return t, ok
+}
+
+func isInheritedDocFlag(spec docCmdSpec, name string, isLong bool) bool {
+	if name == "" {
+		return false
+	}
+	if isLong {
+		_, ok := spec.inheritedLong[name]
+		return ok
+	}
+	if len(name) != 1 {
+		return false
+	}
+	_, ok := spec.inheritedShort[name]
+	return ok
+}
+
+func isDocFlagToken(s string) bool {
+	if strings.HasPrefix(s, "---") {
+		return false
+	}
+	if strings.HasPrefix(s, "--") {
+		return len(s) >= 3 && ((s[2] >= 'a' && s[2] <= 'z') || (s[2] >= 'A' && s[2] <= 'Z'))
+	}
+	if strings.HasPrefix(s, "-") {
+		return len(s) >= 2 && ((s[1] >= 'a' && s[1] <= 'z') || (s[1] >= 'A' && s[1] <= 'Z'))
+	}
+	return false
+}
+
 func isValidDocEvoCommand(s string) bool {
 	if strings.ContainsAny(s, ";|&\r\n") {
 		return false
@@ -516,6 +575,11 @@ func isValidDocEvoCommand(s string) bool {
 		return false
 	}
 	var pos []string
+	type usedDocFlag struct {
+		name   string
+		isLong bool
+	}
+	var usedFlags []usedDocFlag
 	restMode := false
 	sawHelp := false
 	argv := toks[1:]
@@ -530,25 +594,33 @@ func isValidDocEvoCommand(s string) bool {
 			}
 			break
 		}
-		if !restMode && strings.HasPrefix(a, "-") && a != "-" && !strings.HasPrefix(a, "---") {
-			trimmedFlag := strings.TrimLeft(a, "-")
+		if !restMode && isDocFlagToken(a) {
+			isLong := strings.HasPrefix(a, "--")
+			trimmedFlag := strings.TrimPrefix(a, "--")
+			if !isLong {
+				trimmedFlag = strings.TrimPrefix(a, "-")
+			}
 			name, val, hasVal := strings.Cut(trimmedFlag, "=")
-			if !strings.HasPrefix(a, "--") && len(name) != 1 {
+			if name == "" || (!isLong && len(name) != 1) {
 				return false
 			}
-			if name == "help" || name == "h" {
+			if (isLong && name == "help") || (!isLong && name == "h") {
+				helpVal := true
 				if hasVal {
-					if _, err := strconv.ParseBool(val); err != nil {
+					var err error
+					helpVal, err = strconv.ParseBool(val)
+					if err != nil {
 						return false
 					}
 				}
-				sawHelp = true
+				sawHelp = helpVal
 				continue
 			}
-			flagType, exists := spec.flags[name]
+			flagType, exists := lookupDocFlag(spec, name, isLong)
 			if !exists {
 				return false
 			}
+			usedFlags = append(usedFlags, usedDocFlag{name: name, isLong: isLong})
 			if hasVal {
 				if !validDocFlagValue(flagType, val) {
 					return false
@@ -566,6 +638,14 @@ func isValidDocEvoCommand(s string) bool {
 		if !restMode && len(pos) == 0 {
 			candidate := cmdPath + " " + a
 			if subSpec, exists := specs[candidate]; exists {
+				// Any flag passed before a subcommand must be inherited by that
+				// subcommand; local flags of an ancestor (such as root --version)
+				// are rejected on subcommands.
+				for _, uf := range usedFlags {
+					if !isInheritedDocFlag(subSpec, uf.name, uf.isLong) {
+						return false
+					}
+				}
 				cmdPath = candidate
 				spec = subSpec
 				continue
@@ -582,6 +662,11 @@ func isValidDocEvoCommand(s string) bool {
 	if cmdPath == "evo" {
 		return false
 	}
+	for _, uf := range usedFlags {
+		if _, ok := lookupDocFlag(spec, uf.name, uf.isLong); !ok {
+			return false
+		}
+	}
 	if sawHelp {
 		return len(pos) == 0 || (len(pos) >= spec.minPos && (spec.maxPos < 0 || len(pos) <= spec.maxPos))
 	}
@@ -589,6 +674,169 @@ func isValidDocEvoCommand(s string) bool {
 		return false
 	}
 	return len(pos) >= spec.minPos && (spec.maxPos < 0 || len(pos) <= spec.maxPos)
+}
+
+type docTokenSpan struct {
+	text  string
+	start int
+	end   int
+}
+
+func scanEmbeddedDocEvoSpan(s string, start int) []docTokenSpan {
+	var closeDelim byte
+	if start > 0 {
+		switch s[start-1] {
+		case '`', '\'', '"':
+			closeDelim = s[start-1]
+		case '(':
+			closeDelim = ')'
+		}
+	}
+	var toks []docTokenSpan
+	i := start
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) || strings.ContainsRune(";|&;\r\n", rune(s[i])) {
+			break
+		}
+		if closeDelim != 0 && s[i] == closeDelim {
+			break
+		}
+		tokStart := i
+		inSingle, inDouble := false, false
+		for i < len(s) {
+			c := s[i]
+			if !inSingle && !inDouble {
+				if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' || c == '|' || c == '&' {
+					break
+				}
+				if closeDelim != 0 && c == closeDelim {
+					break
+				}
+				if c == '<' {
+					if j := strings.IndexByte(s[i:], '>'); j >= 0 {
+						i += j + 1
+						continue
+					}
+				}
+			}
+			if c == '\'' && !inDouble {
+				inSingle = !inSingle
+			} else if c == '"' && !inSingle {
+				inDouble = !inDouble
+			}
+			i++
+		}
+		raw := s[tokStart:i]
+		if raw == "" || hasCyrillic(raw) {
+			break
+		}
+		trimmed := strings.TrimRight(raw, ".,;:!?)»")
+		if closeDelim != 0 {
+			trimmed = strings.TrimRight(trimmed, string(closeDelim))
+		}
+		if trimmed == "" {
+			break
+		}
+		toks = append(toks, docTokenSpan{text: trimmed, start: tokStart, end: tokStart + len(trimmed)})
+		if len(trimmed) < len(raw) {
+			break
+		}
+	}
+	return toks
+}
+
+func isDocWordBoundaryBefore(s string, idx int) bool {
+	if idx == 0 {
+		return true
+	}
+	prev := s[idx-1]
+	return !((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' || prev == '-' || prev == '/' || prev == '.')
+}
+
+func isDocPathPrefix(toks []docTokenSpan) bool {
+	if len(toks) < 2 || toks[0].text != "evo" {
+		return false
+	}
+	_, ok := documentedCommandSpecs()["evo "+toks[1].text]
+	return ok
+}
+
+// stripEmbeddedDocEvoCommands validates embedded `evo ...` invocations inside
+// Russian prose against docs/commands.md using the same rules as standalone
+// command hints.
+func stripEmbeddedDocEvoCommands(s string) (string, string) {
+	var out strings.Builder
+	pos := 0
+	for pos < len(s) {
+		rel := strings.Index(s[pos:], "evo")
+		if rel < 0 {
+			out.WriteString(s[pos:])
+			break
+		}
+		idx := pos + rel
+		afterEvo := idx + len("evo")
+		if !isDocWordBoundaryBefore(s, idx) || afterEvo >= len(s) || (s[afterEvo] != ' ' && s[afterEvo] != '\t') {
+			out.WriteString(s[pos:afterEvo])
+			pos = afterEvo
+			continue
+		}
+		toks := scanEmbeddedDocEvoSpan(s, idx)
+		if len(toks) < 2 || toks[0].text != "evo" {
+			out.WriteString(s[pos:afterEvo])
+			pos = afterEvo
+			continue
+		}
+		hasFlagAfter := func(from int) bool {
+			for j := from; j < len(toks); j++ {
+				if isDocFlagToken(toks[j].text) {
+					return true
+				}
+			}
+			return false
+		}
+		bestK := 0
+		for k := len(toks); k >= 2; k-- {
+			if hasFlagAfter(k) {
+				continue
+			}
+			parts := make([]string, k)
+			for j := 0; j < k; j++ {
+				parts[j] = toks[j].text
+			}
+			if isValidDocEvoCommand(strings.Join(parts, " ")) {
+				bestK = k
+				break
+			}
+		}
+		if bestK > 0 {
+			out.WriteString(s[pos:idx])
+			out.WriteString(" · ")
+			pos = toks[bestK-1].end
+			continue
+		}
+		hasFlag := false
+		for _, tk := range toks[1:] {
+			if isDocFlagToken(tk.text) {
+				hasFlag = true
+				break
+			}
+		}
+		if hasFlag && (isDocFlagToken(toks[1].text) || isDocPathPrefix(toks)) {
+			if len(toks) == 2 && (toks[1].text == "--help" || toks[1].text == "-h" || toks[1].text == "--version") {
+				out.WriteString(s[pos:idx])
+				out.WriteString(" · ")
+				pos = toks[1].end
+				continue
+			}
+			return "", s[toks[0].start:toks[len(toks)-1].end]
+		}
+		out.WriteString(s[pos:afterEvo])
+		pos = afterEvo
+	}
+	return out.String(), ""
 }
 
 func isVerbatimCommandOrURL(s string) bool {
@@ -680,8 +928,18 @@ func TestQA11_CloudSegment(t *testing.T) {
 		{"command-with-bool-flag-true-hint", "evo vm get web --json=true", ""},
 		{"command-with-bool-flag-false-hint", "evo vm get web --json=false", ""},
 		{"command-with-global-flag-before-subcommand-hint", "evo --json vm get web", ""},
-		{"command-with-invalid-bool-flag-value-rejected", "evo vm get web --json=expired", "missing Russian context"},
-		{"command-with-unknown-flag-rejected", "evo vm get web --format json", "missing Russian context"},
+		{"command-with-profile-flag-space-value-hint", "evo --profile default version", ""},
+		{"command-with-root-local-version-flag-rejected", "evo --version vm get web", "evo --version vm get web"},
+		{"command-with-double-dash-h-flag-rejected", "evo --h vm get expired", "evo --h vm get expired"},
+		{"command-with-help-false-missing-arg-rejected", "evo --json vm get --help=false", "evo --json vm get --help=false"},
+		{"command-with-invalid-bool-flag-value-rejected", "evo vm get web --json=expired", "evo vm get web --json=expired"},
+		{"command-with-unknown-flag-rejected", "evo vm get web --format json", "evo vm get web --format json"},
+		{"ru-hint-with-invalid-bool-flag-command-rejected", "Выполните evo --json=expired vm get web", "evo --json=expired vm get web"},
+		{"ru-hint-with-root-local-version-flag-rejected", "Выполните evo --version vm get web", "evo --version vm get web"},
+		{"ru-hint-with-double-dash-h-rejected", "Выполните evo --h vm get expired", "evo --h vm get expired"},
+		{"ru-hint-with-help-false-missing-arg-rejected", "Выполните evo --json vm get --help=false", "evo --json vm get --help=false"},
+		{"ru-hint-with-profile-space-value-allowed", "Выполните evo --profile default version", ""},
+		{"ru-hint-with-profile-equals-value-allowed", "Выполните evo --profile=default version", ""},
 		{"command-from-docs-ar-hint", "evo ar get my-registry", ""},
 		{"quoted-command-only-hint", "`evo vm list`.", ""},
 		{"empty-hint-rejected", "", "missing Russian context"},
@@ -843,24 +1101,29 @@ func TestQA11_RefusalWorlds(t *testing.T) {
 			i18n.SetLang(lang)
 			check := func(t *testing.T, text string, failed bool, code string, callArgs map[string]any) {
 				t.Helper()
+				var r struct{ Reason, Error, Hint string }
+				if err := json.Unmarshal([]byte(text), &r); err != nil {
+					t.Fatal(err)
+				}
 				var m map[string]any
 				if err := json.Unmarshal([]byte(text), &m); err != nil {
 					t.Fatal(err)
 				}
-				reason, _ := m["reason"].(string)
-				errMsg, _ := m["error"].(string)
-				if !failed || reason == "" || (code != "" && reason != code) || errMsg == "" {
+				if bad := nonStringAnswerLanguageFields(m); len(bad) > 0 {
+					t.Fatalf("non-string language fields %v in tool response: %s", bad, text)
+				}
+				if !failed || r.Reason == "" || (code != "" && r.Reason != code) || r.Error == "" {
 					t.Fatalf("unexpected tool response: %s", text)
 				}
-				if issue := apiLanguageIssue(lang, apiErrorPrefix(errMsg)); issue != "" {
-					t.Errorf("%s error %q: %s", reason, errMsg, issue)
+				if issue := apiLanguageIssue(lang, apiErrorPrefix(r.Error)); issue != "" {
+					t.Errorf("%s error %q: %s", r.Reason, r.Error, issue)
 				}
 				for field, val := range answerLanguageFields(m) {
-					if issue := answerLanguageIssue(lang, reason, field, val, callArgs); issue != "" {
-						t.Errorf("%s %s %q: %s", reason, field, val, issue)
+					if issue := answerLanguageIssue(lang, r.Reason, field, val, callArgs); issue != "" {
+						t.Errorf("%s %s %q: %s", r.Reason, field, val, issue)
 					}
 					if field != "error" && !(lang == i18n.RU && isVerbatimCommandOrURL(val)) && (lang == i18n.RU) != hasCyrillic(val) {
-						t.Errorf("%s %s in wrong language: %q", reason, field, val)
+						t.Errorf("%s %s in wrong language: %q", r.Reason, field, val)
 					}
 				}
 			}
@@ -1064,6 +1327,14 @@ func TestQA11_AnswerLanguageFields(t *testing.T) {
 	if issue := answerLanguageIssue(i18n.EN, clerrors.CodeAPIError, "error", "Unable to read: HTTP 500: объект недоступен", nil); issue != "" {
 		t.Errorf("rejected the service's own Russian quote on an English surface: %s", issue)
 	}
+	badHint := nonStringAnswerLanguageFields(map[string]any{
+		"reason": clerrors.CodeAPIError,
+		"error":  "Сервис вернул ошибку: dns API 500: Request failed",
+		"hint":   []any{"Request failed"},
+	})
+	if _, ok := badHint["hint"]; !ok {
+		t.Errorf("non-string array hint must be flagged, got %v", badHint)
+	}
 }
 
 func hasCyrillic(s string) bool {
@@ -1145,6 +1416,8 @@ type langCall struct {
 	args map[string]any
 }
 
+var answerLanguageFieldKeys = []string{"error", "message", "hint", "cleanup_hint", "note", "next", "warning", "resource_status_note"}
+
 // These fields carry evo's words on failure, partial success and while a
 // request is running. Status, reason, resource IDs and next_tool are data.
 func answerLanguageFields(m map[string]any) map[string]string {
@@ -1152,12 +1425,30 @@ func answerLanguageFields(m map[string]any) map[string]string {
 	if m["reason"] == nil && m["status"] == nil {
 		return fields // Data-only answers have a separate CLI renderer and machine contract.
 	}
-	for _, key := range []string{"error", "message", "hint", "cleanup_hint", "note", "next", "warning", "resource_status_note"} {
+	for _, key := range answerLanguageFieldKeys {
 		if v, ok := m[key].(string); ok && v != "" {
 			fields[key] = v
 		}
 	}
 	return fields
+}
+
+// nonStringAnswerLanguageFields reports any human-language field present with a
+// non-nil, non-string value (such as hint: ["Request failed"]) so callers fail
+// instead of silently skipping malformed fields.
+func nonStringAnswerLanguageFields(m map[string]any) map[string]any {
+	bad := map[string]any{}
+	if m["reason"] == nil && m["status"] == nil {
+		return bad
+	}
+	for _, key := range answerLanguageFieldKeys {
+		if raw, exists := m[key]; exists && raw != nil {
+			if _, ok := raw.(string); !ok {
+				bad[key] = raw
+			}
+		}
+	}
+	return bad
 }
 
 func answerLanguageIssue(lang, reason, field, text string, args map[string]any) string {
@@ -1312,6 +1603,9 @@ func walkLang(t *testing.T, lang, kind string, edit func(*config.Config)) (bad m
 			}
 			mu.Unlock()
 		}
+		for field, raw := range nonStringAnswerLanguageFields(m) {
+			recordIssue(field, reason, fmt.Sprint(raw), fmt.Sprintf("non-string %T", raw))
+		}
 		for field, s := range answerLanguageFields(m) {
 			recordIssue(field, reason, s, answerLanguageIssue(lang, reason, field, s, c.args))
 		}
@@ -1323,8 +1617,14 @@ func walkLang(t *testing.T, lang, kind string, edit func(*config.Config)) (bad m
 				}
 				rr, _ := rm["reason"].(string)
 				for _, rf := range []string{"error", "hint"} {
-					if rs, ok := rm[rf].(string); ok && rs != "" {
-						recordIssue("refusals."+rf, rr, rs, answerLanguageIssue(lang, rr, rf, rs, c.args))
+					if rv, exists := rm[rf]; exists && rv != nil {
+						if rs, ok := rv.(string); ok {
+							if rs != "" {
+								recordIssue("refusals."+rf, rr, rs, answerLanguageIssue(lang, rr, rf, rs, c.args))
+							}
+						} else {
+							recordIssue("refusals."+rf, rr, fmt.Sprint(rv), fmt.Sprintf("non-string %T", rv))
+						}
 					}
 				}
 			}

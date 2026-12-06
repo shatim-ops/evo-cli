@@ -76,7 +76,6 @@ var cliKnownCommands = sync.OnceValue(func() []string {
 	for _, cmd := range []string{"helm install", "kubectl get pods -A", "get pods -A", "docker compose up", "compose up", "docker login", "evo s3 keys create"} {
 		add(cmd)
 	}
-	var subPaths []string
 	var walk func(prefix string, c *cobra.Command)
 	walk = func(prefix string, c *cobra.Command) {
 		for _, sub := range c.Commands() {
@@ -84,24 +83,15 @@ var cliKnownCommands = sync.OnceValue(func() []string {
 			for _, name := range names {
 				path := prefix + " " + name
 				add(path)
-				subPaths = append(subPaths, strings.TrimPrefix(path, "evo "))
 				walk(path, sub)
 			}
 		}
 	}
 	walk("evo", cliRoot())
 	sort.Slice(commands, func(i, j int) bool { return len(commands[i]) > len(commands[j]) })
-	sort.Slice(subPaths, func(i, j int) bool { return len(subPaths[i]) > len(subPaths[j]) })
-	escaped := make([]string, 0, len(commands)+1)
+	escaped := make([]string, 0, len(commands))
 	for _, cmd := range commands {
 		escaped = append(escaped, regexp.QuoteMeta(cmd))
-	}
-	escapedSubs := make([]string, len(subPaths))
-	for i, sp := range subPaths {
-		escapedSubs[i] = regexp.QuoteMeta(sp)
-	}
-	if len(escapedSubs) > 0 {
-		escaped = append(escaped, `evo(?:\s+--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=[A-Za-z0-9._:,/=-]+)?)+(?:\s+(?:`+strings.Join(escapedSubs, "|")+`))`)
 	}
 	return escaped
 })
@@ -147,6 +137,52 @@ func validCLIFlagValue(fl *pflag.Flag, val string) bool {
 	}
 }
 
+func lookupCLIFlag(cmd *cobra.Command, name string, isLong bool) *pflag.Flag {
+	if name == "" {
+		return nil
+	}
+	sets := []*pflag.FlagSet{cmd.InheritedFlags(), cmd.PersistentFlags(), cmd.LocalFlags(), cmd.Flags()}
+	for _, set := range sets {
+		if set == nil {
+			continue
+		}
+		if isLong {
+			if f := set.Lookup(name); f != nil {
+				return f
+			}
+		} else if len(name) == 1 {
+			if f := set.ShorthandLookup(name); f != nil {
+				return f
+			}
+		}
+	}
+	return nil
+}
+
+func isInheritedCLIFlag(cmd *cobra.Command, name string, isLong bool) bool {
+	set := cmd.InheritedFlags()
+	if set == nil || name == "" {
+		return false
+	}
+	if isLong {
+		return set.Lookup(name) != nil
+	}
+	return len(name) == 1 && set.ShorthandLookup(name) != nil
+}
+
+func isCLIFlagToken(s string) bool {
+	if strings.HasPrefix(s, "---") {
+		return false
+	}
+	if strings.HasPrefix(s, "--") {
+		return len(s) >= 3 && ((s[2] >= 'a' && s[2] <= 'z') || (s[2] >= 'A' && s[2] <= 'Z'))
+	}
+	if strings.HasPrefix(s, "-") {
+		return len(s) >= 2 && ((s[1] >= 'a' && s[1] <= 'z') || (s[1] >= 'A' && s[1] <= 'Z'))
+	}
+	return false
+}
+
 func isValidCLIEvoCommand(s string) bool {
 	if strings.ContainsAny(s, ";|&\r\n") {
 		return false
@@ -158,6 +194,11 @@ func isValidCLIEvoCommand(s string) bool {
 	root := cliRoot()
 	cmd := root
 	var pos []string
+	type usedFlag struct {
+		name   string
+		isLong bool
+	}
+	var usedFlags []usedFlag
 	restMode := false
 	sawHelp := false
 	argv := toks[1:]
@@ -172,25 +213,30 @@ func isValidCLIEvoCommand(s string) bool {
 			}
 			break
 		}
-		if !restMode && isFlagToken(a) {
+		if !restMode && isCLIFlagToken(a) {
+			isLong := strings.HasPrefix(a, "--")
 			name, hasVal, _ := splitFlag(a)
-			if !strings.HasPrefix(a, "--") && len(name) != 1 {
+			if name == "" || (!isLong && len(name) != 1) {
 				return false
 			}
-			if name == "help" || name == "h" {
+			if (isLong && name == "help") || (!isLong && name == "h") {
+				helpVal := true
 				if hasVal {
 					_, val, _ := strings.Cut(a, "=")
-					if _, err := strconv.ParseBool(val); err != nil {
+					var err error
+					helpVal, err = strconv.ParseBool(val)
+					if err != nil {
 						return false
 					}
 				}
-				sawHelp = true
+				sawHelp = helpVal
 				continue
 			}
-			fl := lookupFlag(cmd, name)
+			fl := lookupCLIFlag(cmd, name, isLong)
 			if fl == nil {
 				return false
 			}
+			usedFlags = append(usedFlags, usedFlag{name: name, isLong: isLong})
 			if hasVal {
 				_, val, _ := strings.Cut(a, "=")
 				if !validCLIFlagValue(fl, val) {
@@ -208,6 +254,14 @@ func isValidCLIEvoCommand(s string) bool {
 		}
 		if !restMode && len(pos) == 0 {
 			if sub := findSub(cmd, a); sub != nil {
+				// Any flag passed before a subcommand must be inherited by that
+				// subcommand; local flags of an ancestor (such as root --version)
+				// are rejected by Cobra on subcommands.
+				for _, uf := range usedFlags {
+					if !isInheritedCLIFlag(sub, uf.name, uf.isLong) {
+						return false
+					}
+				}
 				cmd = sub
 				continue
 			}
@@ -223,6 +277,11 @@ func isValidCLIEvoCommand(s string) bool {
 	if cmd == root {
 		return false
 	}
+	for _, uf := range usedFlags {
+		if lookupCLIFlag(cmd, uf.name, uf.isLong) == nil {
+			return false
+		}
+	}
 	if sawHelp {
 		return len(pos) == 0 || checkArity(cmd, pos, false) == nil
 	}
@@ -230,6 +289,170 @@ func isValidCLIEvoCommand(s string) bool {
 		return false
 	}
 	return checkArity(cmd, pos, true) == nil
+}
+
+type cliTokenSpan struct {
+	text  string
+	start int
+	end   int
+}
+
+func scanEmbeddedEvoSpan(s string, start int) []cliTokenSpan {
+	var closeDelim byte
+	if start > 0 {
+		switch s[start-1] {
+		case '`', '\'', '"':
+			closeDelim = s[start-1]
+		case '(':
+			closeDelim = ')'
+		}
+	}
+	var toks []cliTokenSpan
+	i := start
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) || strings.ContainsRune(";|&;\r\n", rune(s[i])) {
+			break
+		}
+		if closeDelim != 0 && s[i] == closeDelim {
+			break
+		}
+		tokStart := i
+		inSingle, inDouble := false, false
+		for i < len(s) {
+			c := s[i]
+			if !inSingle && !inDouble {
+				if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' || c == '|' || c == '&' {
+					break
+				}
+				if closeDelim != 0 && c == closeDelim {
+					break
+				}
+				if c == '<' {
+					if j := strings.IndexByte(s[i:], '>'); j >= 0 {
+						i += j + 1
+						continue
+					}
+				}
+			}
+			if c == '\'' && !inDouble {
+				inSingle = !inSingle
+			} else if c == '"' && !inSingle {
+				inDouble = !inDouble
+			}
+			i++
+		}
+		raw := s[tokStart:i]
+		if raw == "" || hasCyrillicText(raw) {
+			break
+		}
+		trimmed := strings.TrimRight(raw, ".,;:!?)»")
+		if closeDelim != 0 {
+			trimmed = strings.TrimRight(trimmed, string(closeDelim))
+		}
+		if trimmed == "" {
+			break
+		}
+		toks = append(toks, cliTokenSpan{text: trimmed, start: tokStart, end: tokStart + len(trimmed)})
+		if len(trimmed) < len(raw) {
+			break
+		}
+	}
+	return toks
+}
+
+func isWordBoundaryBefore(s string, idx int) bool {
+	if idx == 0 {
+		return true
+	}
+	prev := s[idx-1]
+	return !((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' || prev == '-' || prev == '/' || prev == '.')
+}
+
+func isCLIPathPrefix(toks []cliTokenSpan) bool {
+	if len(toks) < 2 || toks[0].text != "evo" {
+		return false
+	}
+	return findSub(cliRoot(), toks[1].text) != nil
+}
+
+// stripEmbeddedCLIEvoCommands validates embedded `evo ...` command invocations
+// inside Russian prose using the same Cobra command/flag/arity rules as
+// standalone hints. Valid invocations are replaced with " · "; invalid flagged
+// invocations are returned as invalid so prose checks cannot silently pass them.
+func stripEmbeddedCLIEvoCommands(s string) (string, string) {
+	var out strings.Builder
+	pos := 0
+	for pos < len(s) {
+		rel := strings.Index(s[pos:], "evo")
+		if rel < 0 {
+			out.WriteString(s[pos:])
+			break
+		}
+		idx := pos + rel
+		afterEvo := idx + len("evo")
+		if !isWordBoundaryBefore(s, idx) || afterEvo >= len(s) || (s[afterEvo] != ' ' && s[afterEvo] != '\t') {
+			out.WriteString(s[pos:afterEvo])
+			pos = afterEvo
+			continue
+		}
+		toks := scanEmbeddedEvoSpan(s, idx)
+		if len(toks) < 2 || toks[0].text != "evo" {
+			out.WriteString(s[pos:afterEvo])
+			pos = afterEvo
+			continue
+		}
+		hasFlagAfter := func(from int) bool {
+			for j := from; j < len(toks); j++ {
+				if isCLIFlagToken(toks[j].text) {
+					return true
+				}
+			}
+			return false
+		}
+		bestK := 0
+		for k := len(toks); k >= 2; k-- {
+			if hasFlagAfter(k) {
+				continue
+			}
+			parts := make([]string, k)
+			for j := 0; j < k; j++ {
+				parts[j] = toks[j].text
+			}
+			if isValidCLIEvoCommand(strings.Join(parts, " ")) {
+				bestK = k
+				break
+			}
+		}
+		if bestK > 0 {
+			out.WriteString(s[pos:idx])
+			out.WriteString(" · ")
+			pos = toks[bestK-1].end
+			continue
+		}
+		hasFlag := false
+		for _, tk := range toks[1:] {
+			if isCLIFlagToken(tk.text) {
+				hasFlag = true
+				break
+			}
+		}
+		if hasFlag && (isCLIFlagToken(toks[1].text) || isCLIPathPrefix(toks)) {
+			// Allow standalone root `--help`/`-h`/`--version` references without extra args.
+			if len(toks) == 2 && (toks[1].text == "--help" || toks[1].text == "-h" || toks[1].text == "--version") {
+				out.WriteString(s[pos:idx])
+				out.WriteString(" · ")
+				pos = toks[1].end
+				continue
+			}
+			return "", s[toks[0].start:toks[len(toks)-1].end]
+		}
+		out.WriteString(s[pos:afterEvo])
+		pos = afterEvo
+	}
+	return out.String(), ""
 }
 
 func isCLIVerbatimCommandOrURL(s string) bool {
@@ -364,6 +587,11 @@ func splitCLIErrorPrefix(msg, visible string) (string, bool) {
 
 func cliEnglishPhrase(s string) string {
 	s = cliProductName.ReplaceAllString(s, " · ")
+	var invalidCmd string
+	s, invalidCmd = stripEmbeddedCLIEvoCommands(s)
+	if invalidCmd != "" {
+		return invalidCmd
+	}
 	s = cliCommandOrURL().ReplaceAllString(s, " · ")
 	var run []string
 	for _, tok := range strings.Fields(s) {
@@ -659,8 +887,18 @@ func TestQA11_CLISegmentLanguageCheck(t *testing.T) {
 		{"command-with-bool-flag-true-hint", clerrors.CodeNotFound, "hint", "evo vm get web --json=true", nil, ""},
 		{"command-with-bool-flag-false-hint", clerrors.CodeNotFound, "hint", "evo vm get web --json=false", nil, ""},
 		{"command-with-global-flag-before-subcommand-hint", clerrors.CodeNotFound, "hint", "evo --json vm get web", nil, ""},
-		{"command-with-invalid-bool-flag-value-rejected", clerrors.CodeNotFound, "hint", "evo vm get web --json=expired", nil, "missing Russian context"},
-		{"command-with-unknown-flag-rejected", clerrors.CodeNotFound, "hint", "evo vm get web --format json", nil, "missing Russian context"},
+		{"command-with-profile-flag-space-value-hint", clerrors.CodeNotFound, "hint", "evo --profile default version", nil, ""},
+		{"command-with-root-local-version-flag-rejected", clerrors.CodeNotFound, "hint", "evo --version vm get web", nil, "evo --version vm get web"},
+		{"command-with-double-dash-h-flag-rejected", clerrors.CodeNotFound, "hint", "evo --h vm get expired", nil, "evo --h vm get expired"},
+		{"command-with-help-false-missing-arg-rejected", clerrors.CodeNotFound, "hint", "evo --json vm get --help=false", nil, "evo --json vm get --help=false"},
+		{"command-with-invalid-bool-flag-value-rejected", clerrors.CodeNotFound, "hint", "evo vm get web --json=expired", nil, "evo vm get web --json=expired"},
+		{"command-with-unknown-flag-rejected", clerrors.CodeNotFound, "hint", "evo vm get web --format json", nil, "evo vm get web --format json"},
+		{"ru-hint-with-invalid-bool-flag-command-rejected", clerrors.CodeNotFound, "hint", "Выполните evo --json=expired vm get web", nil, "evo --json=expired vm get web"},
+		{"ru-hint-with-root-local-version-flag-rejected", clerrors.CodeNotFound, "hint", "Выполните evo --version vm get web", nil, "evo --version vm get web"},
+		{"ru-hint-with-double-dash-h-rejected", clerrors.CodeNotFound, "hint", "Выполните evo --h vm get expired", nil, "evo --h vm get expired"},
+		{"ru-hint-with-help-false-missing-arg-rejected", clerrors.CodeNotFound, "hint", "Выполните evo --json vm get --help=false", nil, "evo --json vm get --help=false"},
+		{"ru-hint-with-profile-space-value-allowed", clerrors.CodeNotFound, "hint", "Выполните evo --profile default version", nil, ""},
+		{"ru-hint-with-profile-equals-value-allowed", clerrors.CodeNotFound, "hint", "Выполните evo --profile=default version", nil, ""},
 		{"command-from-root-ar-hint", clerrors.CodeNotFound, "hint", "evo ar get my-registry", nil, ""},
 		{"empty-hint-rejected", clerrors.CodeUsage, "hint", "", nil, "missing Russian context"},
 		{"whitespace-hint-rejected", clerrors.CodeUsage, "hint", "   ", nil, "missing Russian context"},
