@@ -569,8 +569,8 @@ probe_dns_op() {
 	echo "probe dns operation: http $code, ключи $(jq -c 'keys' "$tmp/dop" 2>/dev/null), done $(jq -c '.done' "$tmp/dop" 2>/dev/null), состояние $(jq -c '{status, state, metadata: (.metadata | if type == "object" then keys else . end), error: (.error | if . == null then null else (tostring | .[0:120]) end)}' "$tmp/dop" 2>/dev/null | redact)"
 }
 
-# У open_ports в ответе есть порт, но нет ID правила. Поэтому для этой
-# проверки создаём отдельную группу, не подключая к ней интерфейсы.
+# Создаём отдельную группу, не подключая к ней интерфейсы, чтобы проверить
+# open_ports и close_ports в изоляции и сверить created_rules / deleted_rules.
 # Квитанция в каталоге runner переживает обрыв шага и доступна его always.
 net_create_group() {
 	local zid=$1 rules
@@ -627,11 +627,13 @@ net_port_rules() {
 
 net_port_visible() { net_port_rules >"$tmp/net-port.json" && jq -e 'length > 0' "$tmp/net-port.json" >/dev/null; }
 net_record_opened_rule() {
-	local rule
+	local expected_id=${1:-} rule
 	poll 120 5 net_port_visible || return 1
 	# Несколько совпадений или иной автор правила — исход неоднозначен.
 	# Квитанцию не создаём даже если одно из совпадений позже исчезнет.
-	rule=$(jq -er 'select(length == 1) | .[0] | select(.description == "opened via open_ports")
+	rule=$(jq -er --arg exp "$expected_id" 'select(length == 1) | .[0]
+		| select(.description == "opened via open_ports")
+		| select($exp == "" or .id == $exp)
 		| .id | strings | select(test("^[A-Za-z0-9-]{1,64}$"))' "$tmp/net-port.json") || return 1
 	mask "$rule"
 	jq -e --arg r "$rule" 'select(.defaults | index($r) == null) | .rule = $r' "$net_sg_receipt" >"$net_sg_receipt.new" &&
@@ -650,8 +652,13 @@ net_group_detached() {
 		'.id == $g and .name == $n and .has_interfaces == false' "$tmp/api.json" >/dev/null
 }
 
+net_rules_owned() {
+	local rules=$1 owned=$2
+	jq -e --argjson owned "$owned" '([.[].id] - $owned) == []' <<<"$rules" >/dev/null
+}
+
 cleanup_net_group() {
-	local sg rules owned
+	local sg rules owned run_rules r
 	[ -e "$net_sg_receipt" ] || return 0
 	sg=$(jq -er '.group | strings | select(test("^[A-Za-z0-9-]{1,64}$"))' "$net_sg_receipt") || {
 		echo "::error::нет ID из ответа создания группы; требуется сверка остатка"; return 1;
@@ -662,14 +669,29 @@ cleanup_net_group() {
 		[ "$code" = 404 ] && return 0
 		echo "::error::не подтверждены ID, метка и отсутствие интерфейсов группы; уборка остановлена"; return 1
 	fi
-	# Уборка удаляет только созданную группу. Допустимы правило прогона и
-	# подтверждённые исходные правила этой группы; любое иное оставляем.
+	# Уборка удаляет только правила из квитанции по их точным ID и созданную
+	# группу. Допустимы правило прогона и подтверждённые исходные правила;
+	# при появлении любого чужого правила группа и чужое правило остаются.
 	owned=$(jq -ce '(.defaults // []) + [.rule | strings]' "$net_sg_receipt") || return 1
+	run_rules=$(jq -er 'if has("rule") and .rule != null then (.rule | strings | select(test("^[A-Za-z0-9-]{1,64}$"))) else "" end' "$net_sg_receipt") || return 1
 	rules=$(net_group_rules) || { echo "::error::список правил группы не подтверждён; группа оставлена"; return 1; }
-	if ! jq -e --argjson owned "$owned" '([.[].id] - $owned) == []' <<<"$rules" >/dev/null; then
+	if ! net_rules_owned "$rules" "$owned"; then
 		echo "::error::в группе есть правила вне квитанции; группа оставлена"; return 1
 	fi
-	net_group_detached || return 1
+	for r in $run_rules; do
+		if jq -e --arg r "$r" 'any(.[]; .id == $r)' <<<"$rules" >/dev/null; then
+			api DELETE "$C1/security-groups/$sg/rules/$r"
+			[[ $code == 2?? || $code == 404 ]] || { echo "::error::удаление правила прогона: HTTP $code"; return 1; }
+		fi
+	done
+	if ! net_group_detached; then
+		[ "$code" = 404 ] && return 0
+		echo "::error::не подтверждены ID, метка и отсутствие интерфейсов группы перед удалением; группа оставлена"; return 1
+	fi
+	rules=$(net_group_rules) || { echo "::error::повторное чтение правил группы не подтверждено; группа оставлена"; return 1; }
+	if ! net_rules_owned "$rules" "$owned"; then
+		echo "::error::в группе появилось правило вне квитанции; группа и правило оставлены"; return 1
+	fi
 	api DELETE "$C1/security-groups/$sg"
 	[[ $code == 2?? || $code == 404 ]] || { echo "::error::удаление своей группы: HTTP $code"; return 1; }
 	ops_settle "$C1/security-groups/$sg" 120 gone && [ "$code" = 404 ] || { echo "::error::удаление группы не подтверждено"; return 1; }
@@ -1426,22 +1448,31 @@ route_steps() {
 }
 
 net_ports() {
-	local zid=$1 sg n
+	local zid=$1 sg n created_id receipt_rule
 	# open_ports: правило с тестового адреса, повтор — already_open.
 	net_create_group "$zid" || return 1
 	# До работы с портом в выделенной группе не должно быть ни одного
 	# совпадения. Уже имеющееся правило не попадает в квитанцию.
 	if net_group_detached && no_rules && must open_ports open_ports --arg security_group="$sg" --arg ports="[$RULE_PORT]" --arg cidr="$RULE_CIDR"; then
 		# порты в ответе — строки ("18085")
-		if [ "$(j -c '(.opened // []) | map(tostring)')" = "[\"$RULE_PORT\"]" ]; then
-			if ! net_record_opened_rule; then
+		if [ "$(j -c '(.opened // []) | map(tostring)')" = "[\"$RULE_PORT\"]" ] &&
+			[ "$(j -r --arg sg "$sg" 'if has("security_group_id") then .security_group_id == $sg else true end')" = true ]; then
+			created_id=$(jq -er --argjson p "$RULE_PORT" '
+				if (.created_rules // []) | length > 0 then
+					select((.created_rules | length) == 1 and .created_rules[0].port == $p)
+					| .created_rules[0].id | strings | select(test("^[A-Za-z0-9-]{1,64}$"))
+				else "" end' "$tmp/r.json" 2>/dev/null) || {
+				bad open_ports "created_rules не соответствует открытому порту"; return 1
+			}
+			if ! net_record_opened_rule "$created_id"; then
 				bad open_ports "ID одного нового правила не подтверждён"; return 1
 			fi
 			tc open_ports --arg security_group="$sg" --arg ports="[$RULE_PORT]" --arg cidr="$RULE_CIDR"
-			if [ "$rc" = 0 ] && [ "$(j -c '(.already_open // []) | map(tostring)')" = "[\"$RULE_PORT\"]" ]; then
+			if [ "$rc" = 0 ] && [ "$(j -c '(.already_open // []) | map(tostring)')" = "[\"$RULE_PORT\"]" ] &&
+				[ "$(j -r '(.created_rules // []) == []')" = true ]; then
 				ok open_ports "opened, повтор — already_open"
 				cov open_ports
-			else bad "open_ports повтор" "код $rc, already_open=$(j -c .already_open)"; fi
+			else bad "open_ports повтор" "код $rc, already_open=$(j -c .already_open), created_rules=$(j -c .created_rules)"; fi
 		else bad open_ports "opened=$(j -c .opened), failed=$(j -c .failed)"; fi
 	else bad open_ports "группа занята, правило уже есть или порт не открыт"; fi
 
@@ -1453,18 +1484,25 @@ net_ports() {
 	# и вызовы ниже читает TestWorkflows_RuleSeenBeforeItIsCheckedGone:
 	# правка подписи — вместе с тестом.
 	if [ -n "$sg" ] && printf '%s\n' "${covered[@]}" | grep -qx open_ports; then
+		receipt_rule=$(jq -er .rule "$net_sg_receipt") || return 1
 		n=$(net_port_rules | jq -ce 'map(.id)') || return 1
 		if net_group_detached && [ "$n" = "$(jq -c '[.rule]' "$net_sg_receipt")" ]; then
 			ok "правило $RULE_PORT видно до close_ports" "port_range $RULE_PORT:$RULE_PORT, одно правило из квитанции; port_range правил из $RULE_CIDR: $(port_ranges)"
 			if must close_ports close_ports --arg security_group="$sg" --arg ports="[$RULE_PORT]" --arg cidr="$RULE_CIDR"; then
-				if [ "$(j -c '(.closed // []) | map(tostring)')" = "[\"$RULE_PORT\"]" ] && poll 120 10 no_rules; then
+				if [ "$(j -c '(.closed // []) | map(tostring)')" = "[\"$RULE_PORT\"]" ] &&
+					[ "$(j -r --arg sg "$sg" --arg r "$receipt_rule" --argjson p "$RULE_PORT" '
+						(if has("security_group_id") then .security_group_id == $sg else true end) and
+						(if has("deleted_rules") then .deleted_rules == [{"id": $r, "port": $p}] else true end)')" = true ] &&
+					poll 120 10 no_rules; then
 					# При появлении другого правила повтор возвращает превью;
 					# --dry-run гарантирует, что повтор его не удалит.
-					if evo --dry-run tools call close_ports --arg security_group="$sg" --arg ports="[$RULE_PORT]" --arg cidr="$RULE_CIDR" --json >"$tmp/r.json" 2>"$tmp/err" && [ "$(j -r '.status // empty')" = already_deleted ]; then
+					if evo --dry-run tools call close_ports --arg security_group="$sg" --arg ports="[$RULE_PORT]" --arg cidr="$RULE_CIDR" --json >"$tmp/r.json" 2>"$tmp/err" &&
+						[ "$(j -r '.status // empty')" = already_deleted ] &&
+						[ "$(j -r '(.deleted_rules // []) == []')" = true ]; then
 						ok close_ports "closed, правила нет, повтор — already_deleted"
 						cov close_ports
 					else bad "close_ports повтор" "нет ответа already_deleted"; fi
-				else bad close_ports "closed=$(j -c .closed), список правил отличается от ожидаемого"; fi
+				else bad close_ports "closed=$(j -c .closed), deleted_rules=$(j -c .deleted_rules), список правил отличается от ожидаемого"; fi
 			fi
 		else
 			bad "правило $RULE_PORT видно до close_ports" "ID правила отличается от квитанции или группа занята; port_range правил из $RULE_CIDR: $(port_ranges) — закрытие пропущено"
