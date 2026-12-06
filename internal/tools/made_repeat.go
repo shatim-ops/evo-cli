@@ -345,7 +345,7 @@ func (r *Registry) savedNetworkOperation(ctx context.Context, group, id string) 
 // acceptance. A proven live resource settles either record. After a failed
 // operation or an expired wait, an empty answer asks the reservation to
 // include the evidence in a new one-use decision.
-func (r *Registry) acceptedNetworkStop(ctx context.Context, mc madeCall, eng *engine.Engine, ready bool, receipt *networkDeletion) (answer string, listed map[string]any) {
+func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[string]any, mc madeCall, eng *engine.Engine, ready bool, receipt *networkDeletion) (answer string, listed map[string]any) {
 	if r.projectBound && (mc.ProjectID == "" || callProject(ctx) != projectscope.Canonical(mc.ProjectID)) {
 		return safeRetryStop(false), nil
 	}
@@ -353,13 +353,14 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, mc madeCall, eng *en
 		return safeRetryStop(false), nil
 	}
 	in := intent.Intent{Tool: mc.Tool, Name: mc.Name, Target: mc.Target, ProjectID: mc.ProjectID}
-	row, complete := everySendIsAChange[mc.Tool].observe(withCallProject(ctx, mc.ProjectID), r, in)
+	projectCtx := withCallProject(ctx, mc.ProjectID)
+	row, complete := everySendIsAChange[mc.Tool].observe(projectCtx, r, in)
 	id := stringArg(row, "id")
 	if mc.DeleteOperation != "" || mc.DeleteStartedAt != 0 || len(mc.DeleteMAC) != 0 {
 		if receipt == nil {
 			return safeRetryStop(false), nil
 		}
-		if answer, review := r.pendingNetworkDelete(ctx, receipt, id, complete); !review {
+		if answer, review := r.pendingNetworkDelete(projectCtx, receipt, createArgs, id, complete); !review {
 			return answer, nil
 		}
 		mc = receipt.made
@@ -559,7 +560,7 @@ func (r *Registry) recordGatewayReady(mc madeCall, row map[string]any, eng *engi
 	return r.saveMade(readyGatewayDir(root), networkMadeKey(mc), mc, eng)
 }
 
-func (g *networkReservation) reviewMade(ctx context.Context, r *Registry) (string, []string) {
+func (g *networkReservation) reviewMade(ctx context.Context, r *Registry, args map[string]any) (string, []string) {
 	root, _ := r.stateDir()
 	dirs := []string{MadeDir(root)}
 	if g.tool == "snat_create" {
@@ -609,12 +610,12 @@ func (g *networkReservation) reviewMade(ctx context.Context, r *Registry) (strin
 			}
 			ready := dir == readyGatewayDir(root)
 			d := networkDeletion{intentDir: g.dirs[0], file: file.path, before: file.data, made: mc, eng: g.engine}
-			answer, row := r.acceptedNetworkStop(ctx, mc, g.engine, ready, &d)
+			answer, row := r.acceptedNetworkStop(ctx, args, mc, g.engine, ready, &d)
 			if answer != "" {
 				return answer, nil
 			}
 			if d.before == nil {
-				continue // The delete operation succeeded and the full list confirmed absence.
+				continue // The deletion was confirmed and its receipt retired.
 			}
 			if id := stringArg(row, "id"); id != "" {
 				if mc.DeleteOperation == "" && !ready && (g.tool != "snat_create" || r.recordGatewayReady(mc, row, g.engine)) {

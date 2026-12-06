@@ -323,7 +323,7 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 					return errResult(notInProject(a.kind, id)), true
 				}
 				if a.target && c.primary == "" {
-					c.primary = c.verified
+					c.primary = projectscope.Canonical(c.verified)
 					if c.primary == "" {
 						return errResult(c.admit(a.kind, id, "")), true
 					}

@@ -227,7 +227,7 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 			var id string
 			if in.AcceptedID != "" || in.AcceptedOperation != "" {
 				mc := networkReceipt(in)
-				progress, row := r.acceptedNetworkStop(ctx, mc, g.engine, false, nil)
+				progress, row := r.acceptedNetworkStop(ctx, args, mc, g.engine, false, nil)
 				if progress != "" {
 					return progress
 				}
@@ -253,7 +253,7 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 	if observed != "" {
 		return g.observedAnswer(firstNonEmptyStr(exactID, observed), exactID != "")
 	}
-	answer, receipts := g.reviewMade(ctx, r)
+	answer, receipts := g.reviewMade(ctx, r, args)
 	if answer != "" {
 		return answer
 	}

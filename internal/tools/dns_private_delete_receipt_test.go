@@ -9,13 +9,14 @@ import (
 	"net/http"
 	"testing"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 type privateRecordDeletion struct {
 	posts, deletes, publicZoneReads, privateRecordReads int
-	visible, loseReply, failList                        bool
-	readError                                           int
+	visible, byIDOnly, failList                         bool
+	readError, deleteError                              int
 	listedZone                                          string
 }
 
@@ -54,7 +55,7 @@ func (d *privateRecordDeletion) registry(t *testing.T) *Registry {
 				http.Error(w, http.StatusText(d.readError), d.readError)
 				break
 			}
-			if !d.visible {
+			if !d.visible && !d.byIDOnly {
 				http.Error(w, `{"code":5,"message":"record not found"}`, http.StatusNotFound)
 				break
 			}
@@ -72,8 +73,8 @@ func (d *privateRecordDeletion) registry(t *testing.T) *Registry {
 			}
 			d.deletes++
 			d.visible = false
-			if d.loseReply {
-				http.Error(w, `{"message":"response lost"}`, http.StatusGatewayTimeout)
+			if d.deleteError != 0 {
+				http.Error(w, `{"message":"response lost"}`, d.deleteError)
 				break
 			}
 			fmt.Fprintf(w, `{"id":%q}`, resOther)
@@ -124,7 +125,7 @@ func TestLostPrivateRecordDeletionRequiresReadableAbsence(t *testing.T) {
 	for _, absentStatus := range []int{http.StatusNotFound, http.StatusBadRequest} {
 		t.Run(http.StatusText(absentStatus), func(t *testing.T) {
 			faultToolsIsolate(t)
-			d := &privateRecordDeletion{loseReply: true}
+			d := &privateRecordDeletion{deleteError: http.StatusGatewayTimeout}
 			r := d.registry(t)
 			root, _ := r.stateDir()
 			create := privateRecordCreate()
@@ -157,6 +158,59 @@ func TestLostPrivateRecordDeletionRequiresReadableAbsence(t *testing.T) {
 			}
 			if m, text, failed := callNamed(t, r, "dns_record_create", create); failed || m["status"] != "creating" || d.posts != 2 {
 				t.Fatalf("recreate posts=%d: %s", d.posts, text)
+			}
+		})
+	}
+}
+
+func TestBoundRecordCreateAfterLostDelete(t *testing.T) {
+	for _, scenario := range []string{"direct_create", "retry_delete_then_create", "require_readable_absence"} {
+		t.Run(scenario, func(t *testing.T) {
+			faultToolsIsolate(t)
+			d := &privateRecordDeletion{deleteError: http.StatusServiceUnavailable}
+			r := d.registry(t)
+			root, _ := r.stateDir()
+			r.SetProjectPolicy(projectscope.New([]string{dbaasProject}))
+			create := privateRecordCreate()
+			del := map[string]any{"record_id": dnsPrivRec, "confirmed": true}
+			if _, text, failed := callNamed(t, r, "dns_record_create", create); failed || d.posts != 1 {
+				t.Fatal(text, d.posts)
+			}
+			if _, text, failed := callNamed(t, r, "dns_record_delete", del); !failed || d.deletes != 1 || d.visible || madeFiles(t, r) != 1 {
+				t.Fatalf("lost DELETE, visible=%t receipts=%d: %s", d.visible, madeFiles(t, r), text)
+			}
+			r = d.registry(t)
+			r.SetStateDir(root)
+			r.SetProjectPolicy(projectscope.New([]string{dbaasProject}))
+			switch scenario {
+			case "retry_delete_then_create":
+				m, text, failed := callNamed(t, r, "dns_record_delete", del)
+				if !failed || m["reason"] != clierrors.CodeNotFound || d.deletes != 1 {
+					t.Fatalf("bound DELETE on an absent record: deletes=%d: %s", d.deletes, text)
+				}
+			case "require_readable_absence":
+				for _, step := range []struct {
+					name       string
+					byIDOnly   bool
+					readError  int
+					listedZone string
+					failList   bool
+				}{
+					{"still readable by ID", true, 0, dnsPrivZone, false},
+					{"record unreadable", false, http.StatusForbidden, dnsPrivZone, false},
+					{"zone absent", false, 0, zoneOther, false},
+					{"incomplete list", false, 0, dnsPrivZone, true},
+				} {
+					d.byIDOnly, d.readError, d.listedZone, d.failList = step.byIDOnly, step.readError, step.listedZone, step.failList
+					_, text, _ := callNamed(t, r, "dns_record_create", create)
+					if d.posts != 1 || madeFiles(t, r) != 1 {
+						t.Fatalf("%s: posts=%d receipts=%d: %s", step.name, d.posts, madeFiles(t, r), text)
+					}
+				}
+				d.failList = false
+			}
+			if m, text, failed := callNamed(t, r, "dns_record_create", create); failed || m["status"] != "creating" || d.posts != 2 || d.deletes != 1 {
+				t.Fatalf("recreate: posts=%d deletes=%d: %s", d.posts, d.deletes, text)
 			}
 		})
 	}

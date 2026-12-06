@@ -121,12 +121,45 @@ func (d networkDeletion) previouslySeen(id string) bool {
 	if mc.DeleteStartedAt != 0 || mc.DeleteOperation != "" {
 		// A completed create can predate an outstanding DELETE. Its old
 		// observation must not release the active sender's receipt.
-		return (mc.DeleteOperation != "" || mc.DeleteSender == deleteReturnedUnknown) && mc.deleting(d.eng)
+		return mc.deleting(d.eng) && (mc.DeleteOperation != "" || d.finishedDeleteSend())
 	}
 	if d.observed {
 		return true
 	}
 	return len(mc.CreateDoneMAC) > 0 && hmac.Equal(mc.CreateDoneMAC, mc.createDoneMAC(d.eng)) && clock.Since(time.Unix(0, mc.CreateDoneAt)) > madeListGrace
+}
+
+// A signed sender ID is published before the write. If the process died,
+// require both its durable sent mark and release of its owner lock.
+func (d networkDeletion) finishedDeleteSend() bool {
+	mc := d.made
+	switch mc.DeleteSender {
+	case deleteReturnedUnknown:
+		return true
+	case "":
+		return false
+	}
+	if d.senderOwnsLock() {
+		return false
+	}
+	records, err := intent.ReadRecords(d.intentDir, func(project string) bool {
+		// An unbound delete addressed by ID can have no journal project.
+		return project == "" || projectscope.Canonical(project) == projectscope.Canonical(mc.ProjectID)
+	})
+	if err != nil {
+		return false
+	}
+	for _, in := range records {
+		if in.ID == mc.DeleteSender {
+			return in.Sent && in.Tool == decls[mc.Tool].Created.delete
+		}
+	}
+	return false
+}
+
+func (d networkDeletion) senderOwnsLock() bool {
+	owner := intent.Intent{Dir: d.intentDir, ID: d.made.DeleteSender, OwnerLock: true}
+	return owner.InFlight()
 }
 
 func (d *networkDeletion) replace(ctx context.Context, next *madeCall) bool {
@@ -195,8 +228,7 @@ func (d *networkDeletion) senderActive(ctx context.Context, r *Registry, tool st
 	case "":
 		// Check older receipts below.
 	default:
-		owner := intent.Intent{Dir: d.intentDir, ID: mc.DeleteSender, OwnerLock: true}
-		return owner.InFlight()
+		return d.senderOwnsLock()
 	}
 	inFlight, err := intent.ReadRecords(d.intentDir, func(project string) bool {
 		return project == "" || projectscope.Canonical(project) == projectscope.Canonical(mc.ProjectID)
@@ -508,7 +540,7 @@ func (mc madeCall) deleteWaitExpired(state deleteOperationState) bool {
 
 // The caller holds the creation lock. Roll back only the failed deletion;
 // the original creation remains subject to its own observation and operation.
-func (r *Registry) pendingNetworkDelete(ctx context.Context, d *networkDeletion, listedID string, complete bool) (answer string, reviewCreation bool) {
+func (r *Registry) pendingNetworkDelete(ctx context.Context, d *networkDeletion, args map[string]any, listedID string, complete bool) (answer string, reviewCreation bool) {
 	mc := d.made
 	if !mc.deleting(d.eng) || mc.DeleteOperation != "" && mc.DeleteOperation == mc.OperationID {
 		return safeRetryStop(false), false
@@ -522,7 +554,15 @@ func (r *Registry) pendingNetworkDelete(ctx context.Context, d *networkDeletion,
 		return "", true
 	}
 	if complete && listedID == "" {
-		if state == deleteSucceeded {
+		gone := state == deleteSucceeded
+		if mc.DeleteOperation == "" && d.finishedDeleteSend() {
+			// A list miss by name is insufficient. Verify the signed ID
+			// and parent while the create still holds the target lock.
+			read, cancel := context.WithTimeout(httpretry.Once(ctx), goingOnLimit)
+			gone = r.deleteResourceMatches(read, d, args, mc.ID, true)
+			cancel()
+		}
+		if gone {
 			if !d.replaceLocked(nil) {
 				return safeRetryStop(false), false
 			}

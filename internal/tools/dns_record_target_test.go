@@ -186,6 +186,23 @@ func TestStackDNSRecordMatchesType(t *testing.T) {
 	}
 }
 
+func TestStackDNSRecordSingleLabelZoneApex(t *testing.T) {
+	r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+		if req.URL.Path != "/v1/privateZones" {
+			t.Fatalf("unexpected request: %s", req.URL)
+		}
+		fmt.Fprint(w, `{"zones":[{"id":"z","domain":"internal"}]}`)
+		return true
+	}})
+	for _, tc := range []struct{ name, listed string }{{"@", "internal"}, {"internal", "@"}} {
+		args := map[string]any{"zone_id": "z", "type": "private", "name": tc.name, "record_type": "A"}
+		records := []any{map[string]any{"id": "apex", "name": tc.listed, "type": "a"}}
+		if id, err := r.stackDNSRecord(t.Context(), args, records); err != nil || id != "apex" {
+			t.Errorf("name=%q listed=%q: id=%q err=%v", tc.name, tc.listed, id, err)
+		}
+	}
+}
+
 // Each call starts a separate registry process sharing only the disk state.
 // The fake logs requests at its endpoint, even the one answered with 504.
 func TestDNSRecordRetryAcrossProcesses(t *testing.T) {

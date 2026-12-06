@@ -36,8 +36,14 @@ func TestNetworkDeleteAfterLostResponse(t *testing.T) {
 			{"connection_lost", 0, false},
 			{"interrupted", 0, false},
 			{"deleted_despite_error", http.StatusServiceUnavailable, true},
+			{"create_after_lost_delete", http.StatusServiceUnavailable, true},
 			{"zero_writes", 0, false},
 			{"orphaned_sender", 0, false},
+			{"delete_after_orphaned_send", 0, true},
+			{"create_after_orphaned_send", 0, true},
+			{"orphaned_unsent_absent", 0, true},
+			{"create_after_unsent_delete", 0, true},
+			{"create_while_delete_in_flight", 0, true},
 			{"legacy_sender", 0, false},
 			{"legacy_sender_active", 0, false},
 			{"legacy_sender_absent", 0, true},
@@ -47,9 +53,15 @@ func TestNetworkDeleteAfterLostResponse(t *testing.T) {
 				faultToolsIsolate(t)
 				live := true
 				root := t.TempDir()
-				deletes := 0
+				deletes, creates := 0, 0
 				f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
 					switch req.Method {
+					case http.MethodPost:
+						if req.URL.Path != "/v1/publicRecordsSole" && req.URL.Path != "/v1/vpcs/"+faultVPC+"/routes/static" {
+							t.Fatalf("unexpected POST %s", req.URL.Path)
+						}
+						creates++
+						fmt.Fprintf(w, `{"id":%q}`, zoneOther)
 					case http.MethodDelete:
 						live = false
 						fmt.Fprintf(w, `{"id":%q,"done":true,"resourceId":%q}`, resOther, resMine)
@@ -95,20 +107,46 @@ func TestNetworkDeleteAfterLostResponse(t *testing.T) {
 				r := fresh()
 				tool := "dns_record_delete"
 				args := map[string]any{"type": "public", "record_id": resMine, "confirmed": true}
+				createArgs := map[string]any{"type": "public", "zone_id": receiptZone, "name": "www", "record_type": "A", "value": "192.0.2.1", "confirmed": true}
 				mc := madeCall{Tool: "dns_record_create", Name: "www\x00a", Target: "zone_id=" + receiptZone, ID: resMine, OperationID: receiptOperationID, ProjectID: dbaasProject, StartedAt: clock.Now()}
 				plan := r.planDnsRecordDelete
 				if resource == "route" {
 					mc.Tool, mc.Name, mc.Target = "vpc_route_create", "192.0.2.0/24", "vpc_id="+faultVPC
 					tool, args, plan = "vpc_route_delete", map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}, r.planVpcRouteDelete
+					createArgs = map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resForeign, "confirmed": true}
 				}
 				eng, err := r.newEngine(nil)
 				if err != nil {
 					t.Fatal(err)
 				}
 				mc.Key, mc.KeyFingerprint = eng.Maker(), makerFingerprint(eng)
+				mc.Next, mc.NextArgs = receiptOperation(mc.Tool), map[string]any{"operation_id": mc.OperationID}
 				mc.OperationMAC = mc.operationMAC(eng)
 				var old intent.Intent
 				switch tc.name {
+				case "delete_after_orphaned_send", "create_after_orphaned_send", "orphaned_unsent_absent", "create_after_unsent_delete", "create_while_delete_in_flight":
+					// An unfinished delete by ID has no journal project. A
+					// live sender still holds its lock even when the ID is gone.
+					_, target := intentResource(tool, args)
+					in := intent.Intent{Tool: tool, Target: target, Canon: r.canonArgs(tool, args), Key: eng.Maker(), StartedAt: clock.Now()}
+					if tc.name == "create_while_delete_in_flight" {
+						in.PID = os.Getpid()
+					}
+					old, err = intent.Open(intent.Dir(root), in)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if old.OpenedHere() {
+						t.Cleanup(func() { intent.End(old, history.Outcome{Result: history.Unknown}) })
+					}
+					if tc.name != "orphaned_unsent_absent" && tc.name != "create_after_unsent_delete" {
+						if err := intent.MarkSent(old); err != nil {
+							t.Fatal(err)
+						}
+					}
+					mc.DeleteStartedAt, mc.DeleteSender = clock.Now().UnixNano(), old.ID
+					mc.DeleteMAC = mc.deleteMAC(eng)
+					live = false
 				case "legacy_sender", "legacy_sender_active", "legacy_sender_absent", "orphaned_sender", "forged_return":
 					// A legacy receipt has the timestamp but no signed sender ID.
 					_, target := intentResource(tool, args)
@@ -198,8 +236,23 @@ func TestNetworkDeleteAfterLostResponse(t *testing.T) {
 						t.Fatalf("legacy DELETE still in flight: %d attempts, %s", deletes, reply)
 					}
 				}
+				switch tc.name {
+				case "create_after_lost_delete", "create_after_orphaned_send":
+					out, reply, failed := callNamed(t, r, mc.Tool, createArgs)
+					if failed || out["operation_id"] != zoneOther || creates != 1 || deletes != 0 {
+						t.Fatalf("direct create: POST=%d DELETE=%d: %s", creates, deletes, reply)
+					}
+					return
+				case "create_after_unsent_delete", "create_while_delete_in_flight":
+					_, reply, _ := callNamed(t, r, mc.Tool, createArgs)
+					after, err := os.ReadFile(file)
+					if creates != 0 || deletes != 0 || err != nil || !bytes.Equal(before, after) {
+						t.Fatalf("unproven deletion changed receipt: POST=%d DELETE=%d: %s (%v)", creates, deletes, reply, err)
+					}
+					return
+				}
 				out, reply, failed := callNamed(t, r, tool, args)
-				if tc.gone && tc.status == 0 {
+				if tc.gone && tc.status == 0 && tc.name != "delete_after_orphaned_send" {
 					after, err := os.ReadFile(file)
 					if failed || out["status"] != "already_deleted" || deletes != 0 || err != nil || !bytes.Equal(before, after) {
 						t.Fatalf("unproven deletion changed receipt: %d attempts, %v, %s", deletes, err, reply)

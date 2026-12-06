@@ -178,8 +178,8 @@ func (s *Registry) stackNamedResource(ctx context.Context, st *stack.Step, check
 	return "", nil
 }
 
-// For simple relative names the list is already scoped by zone_id. A dotted
-// spelling on either side needs the domain from that zone to resolve it.
+// The list is scoped by zone_id. A dotted name or the apex on either side
+// needs the zone's domain to match its equivalent spelling.
 func (s *Registry) stackDNSRecord(ctx context.Context, args map[string]any, records []any) (string, error) {
 	if len(records) == 0 {
 		return "", nil
@@ -189,7 +189,8 @@ func (s *Registry) stackDNSRecord(ctx context.Context, args map[string]any, reco
 	domain := ""
 	for _, it := range records {
 		row, _ := it.(map[string]any)
-		if domain == "" && (strings.Contains(name, ".") || strings.Contains(stringArg(row, "name"), ".")) {
+		listed := stringArg(row, "name")
+		if domain == "" && (name == "@" || listed == "@" || strings.Contains(name, ".") || strings.Contains(listed, ".")) {
 			z, err := s.dnsRecordZone(ctx, stringArg(args, "zone_id"), stringArg(args, "type"))
 			if err != nil {
 				return "", err

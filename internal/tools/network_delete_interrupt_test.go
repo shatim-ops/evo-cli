@@ -10,15 +10,24 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 func TestInterruptedRecordDeletionRetainsItsOperation(t *testing.T) {
-	for _, localCreate := range []bool{true, false} {
-		t.Run(map[bool]string{true: "local creation receipt", false: "existing cloud record"}[localCreate], func(t *testing.T) {
+	for _, tc := range []struct {
+		name, project string
+		localCreate   bool
+	}{
+		{"local creation receipt", dbaasProject, true},
+		{"existing cloud record", dbaasProject, false},
+		{"existing cloud record in uppercase project", strings.ToUpper(dbaasProject), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			faultToolsIsolate(t)
 			root := t.TempDir()
 			ctx, cancel := context.WithCancel(context.Background())
@@ -56,12 +65,18 @@ func TestInterruptedRecordDeletionRetainsItsOperation(t *testing.T) {
 			}}
 			fresh := func() *Registry {
 				r := apiFakeRegistry(t, api)
+				build := r.newEngine
+				r.newEngine = func(overrides map[string]any) (*engine.Engine, error) {
+					eng, err := build(overrides)
+					eng.Config.ProjectID = tc.project
+					return eng, err
+				}
 				r.SetStateDir(root)
 				r.SetProjectPolicy(projectscope.New([]string{dbaasProject}))
 				return r
 			}
 			r := fresh()
-			if localCreate {
+			if tc.localCreate {
 				_, text, bad := callNamed(t, r, "dns_record_create", map[string]any{"zone_id": receiptZone, "type": "public", "name": "www", "record_type": "A", "value": "192.0.2.1", "confirmed": true})
 				if bad || madeFiles(t, r) != 1 {
 					t.Fatal(text)
@@ -86,7 +101,7 @@ func TestInterruptedRecordDeletionRetainsItsOperation(t *testing.T) {
 				}
 			}
 			read(r)
-			if localCreate {
+			if tc.localCreate {
 				restarted := fresh()
 				if saved, ok := restarted.savedNetworkOperation(context.Background(), "dns", resOther); !ok || saved != owner {
 					t.Fatalf("persisted owner %+v, known=%t, want %+v", saved, ok, owner)
