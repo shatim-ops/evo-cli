@@ -2852,31 +2852,13 @@ func unwrapTypeExpr(e ast.Expr) ast.Expr {
 	}
 }
 
-func isKeyedValueType(e ast.Expr) bool {
-	switch unwrapTypeExpr(e).(type) {
-	case *ast.MapType, *ast.ArrayType:
-		return true
-	}
-	return false
-}
-
-func compositeElemType(e ast.Expr) ast.Expr {
-	switch x := unwrapTypeExpr(e).(type) {
-	case *ast.MapType:
-		return x.Value
-	case *ast.ArrayType:
-		return x.Elt
-	}
-	return nil
-}
-
 // walkValueIdents visits every identifier inside node that refers to a value
-// or variable (including assignment targets and map/slice keys), skipping
-// non-value positions (selector field names, struct literal field keys, labels,
-// types, and fresh declaration names).
+// or variable (including assignment targets and non-struct composite literal
+// keys), skipping non-value positions (selector field names, anonymous struct
+// literal field keys, labels, types, and fresh declaration names).
 func walkValueIdents(node ast.Node, sc *exprScope, fn func(*ast.Ident)) {
-	var visit func(n ast.Node, expectedType ast.Expr)
-	visit = func(n ast.Node, expectedType ast.Expr) {
+	var visit func(n ast.Node)
+	visit = func(n ast.Node) {
 		if n == nil {
 			return
 		}
@@ -2889,48 +2871,46 @@ func walkValueIdents(node ast.Node, sc *exprScope, fn func(*ast.Ident)) {
 			return
 		case *ast.FuncDecl:
 			if x.Body != nil {
-				visit(x.Body, nil)
+				visit(x.Body)
 			}
 		case *ast.FuncLit:
 			if x.Body != nil {
-				visit(x.Body, nil)
+				visit(x.Body)
 			}
 		case *ast.ValueSpec:
 			for _, v := range x.Values {
-				visit(v, nil)
+				visit(v)
 			}
 		case *ast.SelectorExpr:
 			if x.X != nil {
-				visit(x.X, nil)
+				visit(x.X)
 			}
 		case *ast.LabeledStmt:
 			if x.Stmt != nil {
-				visit(x.Stmt, nil)
+				visit(x.Stmt)
 			}
 		case *ast.TypeAssertExpr:
 			if x.X != nil {
-				visit(x.X, nil)
+				visit(x.X)
 			}
 		case *ast.CompositeLit:
-			effType := x.Type
-			if effType == nil {
-				effType = expectedType
-			}
-			keyIsValue := isKeyedValueType(effType)
-			childExpected := compositeElemType(effType)
+			// Only inline struct literals unambiguously use kv.Key as a field
+			// name; named/elided composite literals can be maps, slices, or
+			// arrays whose keys are value expressions (e.g. auditSet{r: true}).
+			_, isLiteralStruct := unwrapTypeExpr(x.Type).(*ast.StructType)
 			for _, elt := range x.Elts {
 				if kv, ok := elt.(*ast.KeyValueExpr); ok {
-					if keyIsValue {
-						visit(kv.Key, nil)
+					if !isLiteralStruct {
+						visit(kv.Key)
 					}
-					visit(kv.Value, childExpected)
+					visit(kv.Value)
 				} else {
-					visit(elt, childExpected)
+					visit(elt)
 				}
 			}
 		case *ast.AssignStmt:
 			for _, rhs := range x.Rhs {
-				visit(rhs, nil)
+				visit(rhs)
 			}
 			if x.Tok == token.DEFINE {
 				cur := sc.scopeFor(x)
@@ -2946,27 +2926,27 @@ func walkValueIdents(node ast.Node, sc *exprScope, fn func(*ast.Ident)) {
 						}
 						continue
 					}
-					visit(lhs, nil)
+					visit(lhs)
 				}
 			} else {
 				for _, lhs := range x.Lhs {
-					visit(lhs, nil)
+					visit(lhs)
 				}
 			}
 		case *ast.RangeStmt:
 			if x.X != nil {
-				visit(x.X, nil)
+				visit(x.X)
 			}
 			if x.Tok != token.DEFINE {
 				if x.Key != nil {
-					visit(x.Key, nil)
+					visit(x.Key)
 				}
 				if x.Value != nil {
-					visit(x.Value, nil)
+					visit(x.Value)
 				}
 			}
 			if x.Body != nil {
-				visit(x.Body, nil)
+				visit(x.Body)
 			}
 		case *ast.Field:
 			return
@@ -2975,12 +2955,12 @@ func walkValueIdents(node ast.Node, sc *exprScope, fn func(*ast.Ident)) {
 				if child == nil || child == n {
 					return true
 				}
-				visit(child, nil)
+				visit(child)
 				return false
 			})
 		}
 	}
-	visit(node, nil)
+	visit(node)
 }
 
 type localVarKey struct {
@@ -3179,26 +3159,20 @@ func collectTableViewBindings(decl ast.Decl, sc *exprScope, pkg *pkgExprs, out m
 	ast.Inspect(decl, func(node ast.Node) bool {
 		switch n := node.(type) {
 		case *ast.RangeStmt:
-			if n.Body == nil {
+			// Require fresh loop-scoped variables (:=) so a loop variable can
+			// never outlive the range block (e.g. var r T; for _, r = range rows).
+			if n.Body == nil || n.Tok != token.DEFINE {
 				return true
 			}
 			var idxName, elemName string
 			var idxOwner, elemOwner *lexicalScope
 			if id, ok := n.Key.(*ast.Ident); ok && id.Name != "_" {
 				idxName = id.Name
-				if n.Tok == token.DEFINE {
-					idxOwner = sc.scopeFor(n)
-				} else {
-					idxOwner = sc.scopeFor(id).lookup(id.Name, id.Pos())
-				}
+				idxOwner = sc.scopeFor(n)
 			}
 			if id, ok := n.Value.(*ast.Ident); ok && id.Name != "_" {
 				elemName = id.Name
-				if n.Tok == token.DEFINE {
-					elemOwner = sc.scopeFor(n)
-				} else {
-					elemOwner = sc.scopeFor(id).lookup(id.Name, id.Pos())
-				}
+				elemOwner = sc.scopeFor(n)
 			}
 			var srcOwner *lexicalScope
 			if srcID, ok := n.X.(*ast.Ident); ok {
@@ -3298,7 +3272,7 @@ func collectTableViewBindings(decl ast.Decl, sc *exprScope, pkg *pkgExprs, out m
 					}
 				}
 			}
-			if idxName == "" || idxOwner == nil || srcExpr == nil {
+			if idxName == "" || idxOwner == nil || idxOwner != sc.scopeFor(n) || srcExpr == nil {
 				return true
 			}
 			var srcOwner *lexicalScope
@@ -4017,6 +3991,39 @@ import (
 			}
 			return out
 		}`, true},
+		{"tableview-assign-range-loop-var-escapes-rejected", "internal/cli", `type tableView struct{ Headers map[string]string }
+		type auditRow struct{ Hint, Label string }
+		func f(v *tableView) auditRow {
+			rows := []auditRow{{Hint: "expired", Label: "Сессия истекла"}, {Hint: "error", Label: "Ошибка"}}
+			var r auditRow
+			for _, r = range rows {
+				v.Headers[r.Hint] = r.Label
+			}
+			return r
+		}`, true},
+		{"tableview-loop-var-named-map-lit-key-rejected", "internal/cli", `type tableView struct{ Headers map[string]string }
+		type auditRow struct{ Hint, Label string }
+		type auditSet map[auditRow]bool
+		func f(v *tableView) auditSet {
+			rows := []auditRow{{Hint: "expired", Label: "Сессия истекла"}, {Hint: "error", Label: "Ошибка"}}
+			var last auditSet
+			for _, r := range rows {
+				v.Headers[r.Hint] = r.Label
+				last = auditSet{r: true}
+			}
+			return last
+		}`, true},
+		{"tableview-loop-var-unnamed-map-lit-key-rejected", "internal/cli", `type tableView struct{ Headers map[string]string }
+		type auditRow struct{ Hint, Label string }
+		func f(v *tableView) map[auditRow]bool {
+			rows := []auditRow{{Hint: "expired", Label: "Сессия истекла"}, {Hint: "error", Label: "Ошибка"}}
+			var last map[auditRow]bool
+			for _, r := range rows {
+				v.Headers[r.Hint] = r.Label
+				last = map[auditRow]bool{r: true}
+			}
+			return last
+		}`, true},
 		{"tableview-reassigned-pkg-pair-slice-rejected", "internal/cli", `type tableView struct{ Headers map[string]string }
 		type row struct{ Hint, Label string }
 		var pkgRows = []row{{Hint: "expired", Label: "Сессия истекла"}, {Hint: "error", Label: "Ошибка"}}
@@ -4112,6 +4119,9 @@ import (
 		"tableview-reassigned-pair-slice-after-loop-rejected": "\tHint\texpired",
 		"tableview-reassigned-map-after-bind-rejected":        "\terror\tСбой операции",
 		"tableview-shadowed-loop-var-in-if-init-rejected":     "\tHint\texpired",
+		"tableview-assign-range-loop-var-escapes-rejected":    "\tHint\texpired",
+		"tableview-loop-var-named-map-lit-key-rejected":       "\tHint\texpired",
+		"tableview-loop-var-unnamed-map-lit-key-rejected":     "\tHint\texpired",
 		"tableview-reassigned-pkg-pair-slice-rejected":        "\tHint\texpired",
 		"tableview-reassigned-pkg-map-rejected":               "\terror\tСбой операции",
 	}

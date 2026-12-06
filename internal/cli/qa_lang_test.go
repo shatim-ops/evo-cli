@@ -757,6 +757,24 @@ func cliBlankEchoes(s string, echoed []string) string {
 	return s
 }
 
+func cliReasonAllowsCloudResponse(reason string) bool {
+	switch reason {
+	case clerrors.CodeUsage,
+		clerrors.CodeConfigInvalid,
+		clerrors.CodeComposeInvalid,
+		clerrors.CodeComposeNotFound,
+		clerrors.CodeConfirmationRequired,
+		clerrors.CodeStateCorrupted,
+		clerrors.CodeStateLocked,
+		clerrors.CodeServerBusy,
+		clerrors.CodeLoginTimeout,
+		clerrors.CodeAuthRequired:
+		return false
+	default:
+		return true
+	}
+}
+
 func cliLanguageIssue(lang, reason, field, text string, echoed []string) string {
 	orig := text
 	if strings.TrimSpace(orig) == "" {
@@ -766,28 +784,31 @@ func cliLanguageIssue(lang, reason, field, text string, echoed []string) string 
 		return "empty " + field
 	}
 	visible := cliBlankEchoes(text, echoed)
-	if field == "error" {
-		prefix, hasCloud := splitCLIErrorPrefix(orig, visible)
-		strict := reason == clerrors.CodeAPIError || hasCloud
-		if lang == i18n.EN {
-			if hasCyrillicText(prefix) {
-				return "cyrillic"
-			}
-			return ""
-		}
-		if !hasCyrillicText(prefix) {
-			if seg := cliLatinSegment(prefix, strict); seg != "" {
-				return seg
-			}
-			return "missing Russian context"
-		}
-		return cliLatinSegment(prefix, strict)
-	}
 	if lang == i18n.EN {
 		if hasCyrillicText(visible) {
 			return "cyrillic"
 		}
 		return ""
+	}
+	if field == "error" {
+		if cliReasonAllowsCloudResponse(reason) {
+			prefix, hasCloud := splitCLIErrorPrefix(orig, visible)
+			strict := reason == clerrors.CodeAPIError || hasCloud
+			if !hasCyrillicText(prefix) {
+				if seg := cliLatinSegment(prefix, strict); seg != "" {
+					return seg
+				}
+				return "missing Russian context"
+			}
+			return cliLatinSegment(prefix, strict)
+		}
+		if !hasCyrillicText(visible) {
+			if seg := cliLatinSegment(visible, false); seg != "" {
+				return seg
+			}
+			return "missing Russian context"
+		}
+		return cliLatinSegment(visible, false)
 	}
 	if strings.TrimSpace(visible) != "" && !hasCyrillicText(visible) && !isCLIVerbatimCommandOrURL(visible) {
 		if phrase := cliEnglishPhrase(visible); phrase != "" {
@@ -992,6 +1013,7 @@ func TestQA11_CLISegmentLanguageCheck(t *testing.T) {
 		{"command-followed-by-prose-hint", clerrors.CodeAuthFailed, "hint", "evo login failed", nil, "evo login failed"},
 		{"command-followed-by-two-word-prose-hint", clerrors.CodeAuthFailed, "hint", "evo login and retry", nil, "evo login and retry"},
 		{"english-hint", clerrors.CodeComposeInvalid, "hint", "Request failed", nil, "Request failed"},
+		{"usage-http-marker-does-not-hide-english-in-ru", clerrors.CodeUsage, "error", "укажите image или image_id, не оба: HTTP 403: Request failed", nil, "Request failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := cliLanguageIssue(i18n.RU, tc.reason, tc.field, tc.text, tc.echoed); got != tc.want {
@@ -1004,5 +1026,8 @@ func TestQA11_CLISegmentLanguageCheck(t *testing.T) {
 	}
 	if got := cliLanguageIssue(i18n.EN, clerrors.CodeUsage, "hint", "   ", nil); got == "" {
 		t.Error("EN whitespace-only hint must fail")
+	}
+	if got := cliLanguageIssue(i18n.EN, clerrors.CodeUsage, "error", "pass image or image_id, not both: HTTP 403: Повторите запрос", nil); got != "cyrillic" {
+		t.Errorf("EN USAGE error with HTTP marker and Cyrillic tail must fail with cyrillic, got %q", got)
 	}
 }

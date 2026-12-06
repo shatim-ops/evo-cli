@@ -166,7 +166,7 @@ var requestIDSuffix = regexp.MustCompile(requestIDNamed.String() + "$")
 var transportStatus = regexp.MustCompile(`^API (?:returned status \d{3}(?: after \d+ retries)?|вернул статус \d{3}(?: после \d+ повторов)?)$`)
 
 func apiErrorPrefix(msg string) string {
-	prefix, _ := splitAPIErrorPrefix(msg, msg)
+	prefix, _ := splitAPIErrorPrefix(msg, msg, true)
 	return prefix
 }
 
@@ -232,36 +232,45 @@ func cutErrorSegment(s string) (string, string, bool) {
 // visible has the same byte offsets as msg, with echoed arguments blanked.
 // Only visible text can introduce a status marker. Check the original
 // response for JSON and service quotes since blanking could alter their syntax.
-func splitAPIErrorPrefix(msg, visible string) (string, bool) {
-	// withRequestID appends this metadata to the final response body.
-	trimmed := requestIDSuffix.ReplaceAllString(msg, "")
-	hasCloud := trimmed != msg
-	msg = trimmed
-	visible = visible[:len(trimmed)]
+// When allowCloud is false (strictly local error reasons such as USAGE or
+// COMPOSE_INVALID), HTTP/API status markers and cloud quotes never truncate
+// the error text; only recognized Go/stdlib library errors (foreignRE) stop
+// the scan.
+func splitAPIErrorPrefix(msg, visible string, allowCloud bool) (string, bool) {
+	hasCloud := false
+	if allowCloud {
+		// withRequestID appends this metadata to the final response body.
+		trimmed := requestIDSuffix.ReplaceAllString(msg, "")
+		hasCloud = trimmed != msg
+		msg = trimmed
+		visible = visible[:len(trimmed)]
+	}
 	var own []string
 	for {
 		seg, rest, more := cutErrorSegment(visible)
 		seg = strings.TrimSpace(seg)
 		// Some clients return an unwrapped SDK or Go error. Recognize
 		// its complete text, without relying on the first letter.
-		quotedBody := len(own) == 0 && isCloudQuote(msg)
-		rawJSON := (strings.HasPrefix(msg, "{") || strings.HasPrefix(msg, "[")) && json.Valid([]byte(msg))
+		quotedBody := allowCloud && len(own) == 0 && isCloudQuote(msg)
+		rawJSON := allowCloud && (strings.HasPrefix(msg, "{") || strings.HasPrefix(msg, "[")) && json.Valid([]byte(msg))
 		libraryError := msg == io.EOF.Error() || msg == context.DeadlineExceeded.Error() || msg == context.Canceled.Error() || msg == "Object name cannot be empty" ||
 			(msg != "" && foreignRE.FindString(msg) == msg)
-		if cloudSegment.MatchString(seg) || rawJSON || quotedBody || libraryError {
-			hasCloud = true
+		if (allowCloud && cloudSegment.MatchString(seg)) || rawJSON || quotedBody || libraryError {
+			if allowCloud {
+				hasCloud = true
+			}
 			break
 		}
 		// A nested CLIError code or a service name may precede more
 		// text written by evo. Skip the label but keep checking its tail.
-		if serviceLabel.MatchString(seg) {
+		if allowCloud && serviceLabel.MatchString(seg) {
 			hasCloud = true
 		} else if !clerrors.IsCode(seg) {
 			own = append(own, seg)
 		}
 		originalRest := msg[len(visible)-len(rest):]
-		quotedReply := (strings.HasSuffix(seg, "Ответ облака") || seg == "Сервис ответил" || strings.HasSuffix(seg, "Cloud response")) && isCloudQuote(originalRest)
-		if quotedReply || transportStatus.MatchString(seg) {
+		quotedReply := allowCloud && (strings.HasSuffix(seg, "Ответ облака") || seg == "Сервис ответил" || strings.HasSuffix(seg, "Cloud response")) && isCloudQuote(originalRest)
+		if quotedReply || (allowCloud && transportStatus.MatchString(seg)) {
 			hasCloud = true
 			break
 		}
@@ -1086,11 +1095,11 @@ func TestQA11_APIErrorFrame(t *testing.T) {
 		{"not-found-framed-ca499-ru", clerrors.CodeNotFound, i18n.RU, "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: «Instance type by resources not found»", ""},
 		{"not-found-bare-ca499-en", clerrors.CodeNotFound, i18n.EN, "container-apps API 499: Instance type by resources not found", ""},
 		{"not-found-short-en-prefix-ru", clerrors.CodeNotFound, i18n.RU, "Failed: HTTP 500: Request failed", "Failed"},
-		{"usage-short-en-prefix-ru", clerrors.CodeUsage, i18n.RU, "Failed: HTTP 500: Request failed", "Failed"},
-		{"compose-invalid-short-en-prefix-ru", clerrors.CodeComposeInvalid, i18n.RU, "Failed: HTTP 500: Request failed", "Failed"},
+		{"usage-short-en-prefix-ru", clerrors.CodeUsage, i18n.RU, "Failed: HTTP 500: Request failed", "missing Russian context"},
+		{"compose-invalid-short-en-prefix-ru", clerrors.CodeComposeInvalid, i18n.RU, "Failed: HTTP 500: Request failed", "missing Russian context"},
 		{"not-found-product-prefix-ru", clerrors.CodeNotFound, i18n.RU, "Container Apps: HTTP 500: Request failed", "Container Apps"},
-		{"usage-product-prefix-ru", clerrors.CodeUsage, i18n.RU, "Container Apps: HTTP 500: Request failed", "Container Apps"},
-		{"compose-invalid-product-prefix-ru", clerrors.CodeComposeInvalid, i18n.RU, "Container Apps: HTTP 500: Request failed", "Container Apps"},
+		{"usage-product-prefix-ru", clerrors.CodeUsage, i18n.RU, "Container Apps: HTTP 500: Request failed", "missing Russian context"},
+		{"compose-invalid-product-prefix-ru", clerrors.CodeComposeInvalid, i18n.RU, "Container Apps: HTTP 500: Request failed", "missing Russian context"},
 		{"not-found-product-and-en-ru", clerrors.CodeNotFound, i18n.RU, "Container Apps: Failed to open app: HTTP 500: Request failed", "Container Apps"},
 		{"not-found-product-with-ru-frame", clerrors.CodeNotFound, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", ""},
 		{"not-found-quoted-prefix", clerrors.CodeNotFound, i18n.RU, "Ошибка: «Request failed при чтении»: HTTP 500: provider response", "Request failed"},
@@ -1098,8 +1107,12 @@ func TestQA11_APIErrorFrame(t *testing.T) {
 		{"not-found-quoted-http", clerrors.CodeNotFound, i18n.RU, "Ошибка: «при чтении: HTTP 500: Request failed»: HTTP 500: provider response", "Request failed"},
 		{"not-found-quoted-http-russian", clerrors.CodeNotFound, i18n.RU, "Ошибка: «при чтении: HTTP 500: нет ответа»: HTTP 500: provider response", ""},
 		{"not-found-http-body", clerrors.CodeNotFound, i18n.RU, "Ошибка: HTTP 500: Request failed", ""},
-		{"usage-product-with-ru-frame", clerrors.CodeUsage, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", ""},
-		{"compose-invalid-product-with-ru-frame", clerrors.CodeComposeInvalid, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", ""},
+		{"usage-product-with-ru-frame-http-rejected", clerrors.CodeUsage, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", "Request failed"},
+		{"compose-invalid-product-with-ru-frame-http-rejected", clerrors.CodeComposeInvalid, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", "Request failed"},
+		{"usage-product-with-ru-frame", clerrors.CodeUsage, i18n.RU, "Container Apps: Не удалось открыть приложение", ""},
+		{"compose-invalid-product-with-ru-frame", clerrors.CodeComposeInvalid, i18n.RU, "Container Apps: Не удалось открыть приложение", ""},
+		{"usage-http-cyrillic-en", clerrors.CodeUsage, i18n.EN, "pass image or image_id, not both: HTTP 403: Повторите запрос", "cyrillic"},
+		{"not-found-http-cyrillic-en", clerrors.CodeNotFound, i18n.EN, "image not found: HTTP 403: Повторите запрос", "cyrillic"},
 		{"api-error-product-with-ru-frame", clerrors.CodeAPIError, i18n.RU, "Container Apps: Не удалось открыть приложение: HTTP 500: Request failed", ""},
 		{"not-found-product-only-ru", clerrors.CodeNotFound, i18n.RU, "Container Apps", "missing Russian context"},
 		{"not-found-ru-product-prefix-ru", clerrors.CodeNotFound, i18n.RU, "Каталог Container Apps: HTTP 500: Request failed", ""},
@@ -1506,6 +1519,24 @@ func nonStringAnswerLanguageFields(m map[string]any) map[string]any {
 	return bad
 }
 
+func toolReasonAllowsCloudResponse(reason string) bool {
+	switch reason {
+	case clerrors.CodeUsage,
+		clerrors.CodeConfigInvalid,
+		clerrors.CodeComposeInvalid,
+		clerrors.CodeComposeNotFound,
+		clerrors.CodeConfirmationRequired,
+		clerrors.CodeStateCorrupted,
+		clerrors.CodeStateLocked,
+		clerrors.CodeServerBusy,
+		clerrors.CodeLoginTimeout,
+		clerrors.CodeAuthRequired:
+		return false
+	default:
+		return true
+	}
+}
+
 func answerLanguageIssue(lang, reason, field, text string, args map[string]any) string {
 	orig := text
 	if strings.TrimSpace(orig) == "" {
@@ -1530,9 +1561,10 @@ func answerLanguageIssue(lang, reason, field, text string, args map[string]any) 
 			}
 		}
 	}
-	if field == "error" {
-		prefix, hasCloud := splitAPIErrorPrefix(orig, text)
-		if reason == clerrors.CodeAPIError || hasCloud {
+	if field == "error" && (lang == i18n.RU || reason == clerrors.CodeAPIError) {
+		allowCloud := toolReasonAllowsCloudResponse(reason)
+		prefix, hasCloud := splitAPIErrorPrefix(orig, text, allowCloud)
+		if reason == clerrors.CodeAPIError || (allowCloud && hasCloud) {
 			return apiLanguageIssue(lang, prefix)
 		}
 		text = prefix
