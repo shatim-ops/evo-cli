@@ -703,6 +703,9 @@ func journal(in Intent, out history.Outcome) {
 		ProjectID: in.ProjectID, Zone: in.Zone, Name: in.Name, Target: in.Target,
 		CreateReceipt: out.CreateReceipt, Kind: out.Kind, Parent: out.Parent, ResourceID: out.ResourceID, Outcome: out.Result, Reason: out.Reason, OperationID: out.OperationID,
 		IntentID: in.ID, JobID: out.JobID, StateDir: stateDirOf(in.Dir), Key: in.Key}
+	if out.Kind == "disk" {
+		l.KeyFingerprint = in.KeyFingerprint
+	}
 	if err := appendLine(history.DirOf(in.Dir), l); err != nil {
 		config.Warn(i18n.Tf("the journal of changes in %s got no line of %s (%v); the call is as it answered",
 			"в журнал изменений %s не записана строка %s (%v); вызов — как он ответил", history.DirOf(in.Dir), in.Tool, err))

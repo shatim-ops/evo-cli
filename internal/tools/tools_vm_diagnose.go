@@ -155,7 +155,7 @@ func vmGroupsOnRows(rows []map[string]any, det *provision.VMDetail, listed map[s
 // vmDiagnosis is what diagnose adds to the answer of vm_get: the groups of
 // the VM with their rules, the checks, the exposure and the result.
 func vmDiagnosis(ctx context.Context, eng *engine.Engine, det *provision.VMDetail, listed map[string]*provision.Interface,
-	notCheckedSoFar []map[string]any) map[string]any {
+	notCheckedSoFar []map[string]any) (map[string]any, []map[string]any) {
 	checks := []map[string]any{stateCheck("vm_state", "vm", i18n.T("the VM", "ВМ"), det.State)}
 	missing := notCheckedSoFar
 	hasPrimaryAddress := false
@@ -258,11 +258,7 @@ func vmDiagnosis(ctx context.Context, eng *engine.Engine, det *provision.VMDetai
 	if len(missing) > 0 && result == checkOK {
 		result = resultIncomplete
 	}
-	out := map[string]any{"checks": checks, "exposure": exposure, "result": result, "security_groups": orEmpty(groups)}
-	if len(missing) > 0 {
-		out["not_checked"] = missing
-	}
-	return out
+	return map[string]any{"checks": checks, "exposure": exposure, "result": result, "security_groups": orEmpty(groups)}, missing
 }
 
 // vmRule is a rule of a group as the diagnosis names it.

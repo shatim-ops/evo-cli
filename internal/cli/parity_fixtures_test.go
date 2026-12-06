@@ -75,6 +75,7 @@ var parityArgs = map[string]map[string]any{
 	"disk_resize":     {"disk_id": parityVM, "size_gb": float64(50)},
 	"disk_delete":     {"disk_id": parityVM},
 	"disk_list":       {},
+	"disk_get":        {"disk_id": parityAttachedDisk},
 	"backup_list":     {},
 	"backup_get":      {"backup_id": parityVM},
 	"backup_create":   {"vm_id": parityVM, "name": "web-backup"},
@@ -850,7 +851,8 @@ func computeParity(r *http.Request) *httptest.ResponseRecorder {
 		if r.Method != http.MethodGet {
 			return nil
 		}
-		_, _ = io.WriteString(w, `{"id":"`+parityAttachedDisk+`","name":"data","size":20,"state":"in_use","vms":[{"id":"`+parityVM+`","name":"web","primary":false}]}`)
+		_, _ = io.WriteString(w, `{"id":"`+parityAttachedDisk+`","name":"data","size":20,"state":"in_use","disk_type":{"name":"SSD"},"availability_zone":{"name":"zone-a"},`+
+			`"bootable":false,"encrypted":true,"readonly":false,"serial_id":"test-serial","vms":[{"id":"`+parityVM+`","name":"web","primary":false,"state":"running"}]}`)
 	case "/api/v1/disks":
 		if r.Method != http.MethodPost {
 			items := `{"id":"` + parityVM + `","name":"old","size":20,"availability_zone":{"id":"` + pvZone + `"}}`

@@ -49,7 +49,7 @@
     "create_name": "{args:[name] rule:provision.ValidName: the compute name pattern what: whRU:}",
     "id_args": [
       "vm_id why=\"\" target=false ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:false}",
-      "disk_id why=\"\" target=false ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:false}"
+      "disk_id why=\"\" target=false ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[preview will_create backup name] whole:false own:[] workload:false deep:false}"
   },
@@ -216,7 +216,7 @@
     "created": "{id:vm_id lost: arg: none: list: field: listArgs:[] read: delete:destroy}",
     "nameless": "the VM is named by the saved plan, checked by deploy_plan",
     "id_args": [
-      "plan_id why=\"a local object of this host (plan, stack job), not a cloud resource; a stack job runs only in the server's project (checkJobProject)\" target=false ids=false",
+      "plan_id why=\"a saved plan or stack job: the registry checks its stored project before using the object\" target=false ids=false",
       "vm_id why=\"the VM the next step of a call goes on with (continuedVM): the call only reads it by id, to refuse when it is gone; what the call writes lands in its own project, as without the argument\" target=false ids=false"
     ],
     "untrusted": "{fields:[vm_status public_ip floating_ip_id ssh note existing_id] whole:false own:[] workload:false deep:false}"
@@ -226,7 +226,7 @@
     "project": true,
     "id_args": [
       "image why=\"\" target=false ids=false kind={what:\"image\" byName:false list:\"image_list\" check:true project:true card:false}",
-      "base_plan_id why=\"a local object of this host (plan, stack job), not a cloud resource; a stack job runs only in the server's project (checkJobProject)\" target=false ids=false"
+      "base_plan_id why=\"a saved plan or stack job: the registry checks its stored project before using the object\" target=false ids=false"
     ]
   },
   "destroy": {
@@ -240,7 +240,7 @@
   },
   "disk_attach": {
     "id_args": [
-      "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:false}",
+      "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:true}",
       "vm why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false"
     ],
     "untrusted": "{fields:[will_attach attached_vms result disk_state] whole:false own:[] workload:false deep:false}"
@@ -257,16 +257,22 @@
   "disk_delete": {
     "delete": "{arg:disk_id parent: what:disk whRU:диск statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
-      "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:false}"
+      "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[attached_vms] whole:false own:[] workload:false deep:false}"
   },
   "disk_detach": {
     "id_args": [
-      "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:false}",
+      "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:true}",
       "vm why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false"
     ],
     "untrusted": "{fields:[will_detach attached_vms result] whole:false own:[] workload:false deep:false}"
+  },
+  "disk_get": {
+    "id_args": [
+      "disk_id why=\"\" target=false ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:true}"
+    ],
+    "untrusted": "{fields:[id name state disk_type zone serial_id vms] whole:false own:[] workload:false deep:false}"
   },
   "disk_list": {
     "project": true,
@@ -277,7 +283,7 @@
   },
   "disk_resize": {
     "id_args": [
-      "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:false}"
+      "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[disk] whole:false own:[] workload:false deep:false}"
   },
@@ -383,7 +389,7 @@
     "created": "{id:image.id lost:image_id arg: none: list:image_list field:images listArgs:[] read: delete:image_delete}",
     "create_name": "{args:[name] rule:provision.ValidName: the compute name pattern what: whRU:}",
     "id_args": [
-      "disk_id why=\"\" target=false ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:false}"
+      "disk_id why=\"\" target=false ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[image will_create] whole:false own:[] workload:false deep:false}",
     "echoed_args": [
@@ -1031,14 +1037,14 @@
   },
   "stack_apply": {
     "id_args": [
-      "job_id why=\"a local object of this host (plan, stack job), not a cloud resource; a stack job runs only in the server's project (checkJobProject)\" target=false ids=false"
+      "job_id why=\"a saved plan or stack job: the registry checks its stored project before using the object\" target=false ids=false"
     ],
     "untrusted": "{fields:[preview error details outputs] whole:false own:[] workload:false deep:false}"
   },
   "stack_destroy": {
     "destructive": true,
     "id_args": [
-      "job_id why=\"a local object of this host (plan, stack job), not a cloud resource; a stack job runs only in the server's project (checkJobProject)\" target=false ids=false"
+      "job_id why=\"a saved plan or stack job: the registry checks its stored project before using the object\" target=false ids=false"
     ],
     "untrusted": "{fields:[resources] whole:false own:[] workload:false deep:false}"
   },
@@ -1048,7 +1054,7 @@
   "stack_status": {
     "side_effects": "advances the running stack: its next steps create the resources approved in stack_apply; on a --read-only server only shows it",
     "id_args": [
-      "job_id why=\"a local object of this host (plan, stack job), not a cloud resource; a stack job runs only in the server's project (checkJobProject)\" target=false ids=false"
+      "job_id why=\"a saved plan or stack job: the registry checks its stored project before using the object\" target=false ids=false"
     ],
     "untrusted": "{fields:[error details outputs] whole:false own:[] workload:false deep:false}"
   },
@@ -1128,7 +1134,7 @@
       ]
     ],
     "id_args": [
-      "vm_id why=\"\" target=false ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:false}"
+      "vm_id why=\"\" target=false ids=true kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:false}"
     ],
     "untrusted": "{fields:[name where note] whole:false own:[] workload:false deep:false}"
   },
@@ -1140,10 +1146,14 @@
         "name"
       ]
     ],
-    "id_args": [
-      "vm_id why=\"\" target=false ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:false}"
+    "exclusive_flags": [
+      "light",
+      "diagnose"
     ],
-    "untrusted": "{fields:[id name interfaces security_groups checks not_checked exposure image] whole:false own:[] workload:false deep:false}"
+    "id_args": [
+      "vm_id why=\"\" target=false ids=true kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:false}"
+    ],
+    "untrusted": "{fields:[id name interfaces security_groups checks not_checked exposure image flavor_id flavor_name] whole:false own:[] workload:false deep:false}"
   },
   "vm_list": {
     "project": true,

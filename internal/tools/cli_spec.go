@@ -107,6 +107,7 @@ var cliSpecs = map[string]CLISpec{
 	"backup_create":   {Group: "backup", Verb: "create", Args: []string{"name"}},
 	"backup_restore":  {Group: "backup", Verb: "restore", Args: []string{"backup_id"}},
 	"backup_delete":   {Group: "backup", Verb: "delete", Args: []string{"backup_id"}},
+	"disk_get":        {Group: "disk", Verb: "get", Args: []string{"disk_id"}},
 	"disk_list":       {Group: "disk", Verb: "list", Columns: []string{"id", "name", "size_gb", "state", "disk_type", "zone", "attached_to"}},
 	"list_disk_types": {Group: "disk", Verb: "types"},
 	"disk_create":     {Group: "disk", Verb: "create", Args: []string{"name"}},

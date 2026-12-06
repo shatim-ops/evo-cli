@@ -26,6 +26,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -206,16 +207,41 @@ func validPlanID(id string) bool {
 // loads the plan for its preview before consent (B12-8), and a read-only
 // server reads a base_plan_id, so no directory is made here.
 func Load(stateDir, planID string) (*Plan, error) {
+	return LoadFor(stateDir, planID, nil)
+}
+
+// LoadFor admits the identity in the saved document before decoding any of
+// its parameters or reporting its expiry. A nil predicate is unrestricted.
+func LoadFor(stateDir, planID string, admits func(string) bool) (*Plan, error) {
 	if !validPlanID(planID) {
 		return nil, fmt.Errorf(i18n.T("plan %q not found: a plan_id looks like plan-0123456789ab (run deploy_plan to get one)", "план %q не найден: plan_id выглядит как plan-0123456789ab (его выдаёт deploy_plan)"), planID)
 	}
-	data, err := os.ReadFile(filepath.Join(plansPath(stateDir), planID+".json"))
+	read := os.ReadFile
+	if admits != nil {
+		read = config.ReadFileNoFollow
+	}
+	data, err := read(filepath.Join(plansPath(stateDir), planID+".json"))
 	if err != nil {
-		return nil, fmt.Errorf(i18n.T("plan %q not found (it may have expired; run deploy_plan again)", "план %q не найден (возможно, истёк срок; снова выполните deploy_plan)"), planID)
+		return nil, planNotFound(planID)
+	}
+	if admits != nil {
+		var owner struct {
+			PlanID    string `json:"plan_id"`
+			ProjectID string `json:"project_id"`
+		}
+		if json.Unmarshal(data, &owner) != nil || owner.PlanID != planID || !admits(owner.ProjectID) {
+			return nil, planNotFound(planID)
+		}
 	}
 	var p Plan
 	if err := json.Unmarshal(data, &p); err != nil {
+		if admits != nil {
+			return nil, planNotFound(planID)
+		}
 		return nil, fmt.Errorf(i18n.T("plan %q is corrupt: %w", "план %q повреждён: %w"), planID, err)
+	}
+	if admits != nil {
+		p.ProjectID = projectscope.Canonical(p.ProjectID)
 	}
 	// deploy_plan sets expires_at on every plan it saves: a plan without it
 	// came from elsewhere (a repository with .evo/ in it) and is refused as
@@ -229,6 +255,10 @@ func Load(stateDir, planID string) (*Plan, error) {
 			"срок действия плана %q истёк %s. Снова выполните deploy_plan"), planID, p.ExpiresAt.Format(time.RFC3339))
 	}
 	return &p, nil
+}
+
+func planNotFound(planID string) error {
+	return fmt.Errorf(i18n.T("plan %q not found (it may have expired; run deploy_plan again)", "план %q не найден (возможно, истёк срок; снова выполните deploy_plan)"), planID)
 }
 
 // Gone reports whether planID has the form of a plan's id and no plan file:

@@ -161,3 +161,27 @@ func TestJobs_NoHomeNeverRelative(t *testing.T) {
 		t.Errorf("files written into the working directory: %v", entries)
 	}
 }
+
+func TestLoadJobRejectsSymlink(t *testing.T) {
+	job := secJob(t)
+	if err := job.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := LoadJob(job.ID); err != nil || got.ID != job.ID {
+		t.Fatalf("load regular job: %v, %v", got, err)
+	}
+	path := filepath.Join(mustJobsDir(t), job.ID+".json")
+	target := filepath.Join(t.TempDir(), "job.json")
+	if err := os.Rename(path, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("cannot create a symlink on this runner: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if got, err := LoadJob(job.ID); err == nil || got != nil {
+		t.Fatal("loaded job through a symlink")
+	}
+}

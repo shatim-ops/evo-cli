@@ -265,6 +265,22 @@ func deployKeySSH(stateDir, login, ip, hostKey string) (command, warning string)
 	return command, warning
 }
 
+func operatorDeployKeyHint() string {
+	return i18n.T("Ask the server operator for SSH access.", "Обратитесь к оператору сервера за доступом по SSH.")
+}
+
+// deploymentSSH maintains host key pinning even when the caller cannot see local paths.
+func (r *Registry) deploymentSSH(stateDir, login, ip, hostKey string) (string, string) {
+	command, warning := deployKeySSH(stateDir, login, ip, hostKey)
+	if !r.projectBound {
+		return command, warning
+	}
+	if warning != "" {
+		warning = i18n.T(" Ask the operator to check the saved SSH host key.", " Попросите оператора проверить сохранённый ключ хоста SSH.")
+	}
+	return "", warning
+}
+
 // pinHostKey makes the project's known_hosts trust key for host and nothing
 // else for it: Cloud.ru reuses public IPs, so an entry for an earlier VM on
 // the same address is dropped. An empty key only drops the old entries (the

@@ -130,10 +130,16 @@ const networkRetryCard = "An empty list immediately after an interruption does n
 // fact without which a call is wrong or dangerous is the tool's description
 // instead; a recipe of a task is neither.
 var cardNotes = map[string][]string{
-	"dns":   {"After an interrupted `dns_record_create`, check `dns_records` with the original `zone_id`, name and record type. " + networkRetryCard},
-	"vpc":   {"After an interrupted `vpc_route_create`, check the destination CIDR in `vpc_routes` for the original `vpc_id`. " + networkRetryCard},
-	"snat":  {"After an interrupted `snat_create`, check the gateway name, Public sNAT type and zone ID with `snat_list`. " + networkRetryCard},
-	"vm":    {"Give the owner the relative `access_file` path when present. Over HTTP, supply the owner’s public SSH key in the image’s key field."},
+	"dns":  {"After an interrupted `dns_record_create`, check `dns_records` with the original `zone_id`, name and record type. " + networkRetryCard},
+	"vpc":  {"After an interrupted `vpc_route_create`, check the destination CIDR in `vpc_routes` for the original `vpc_id`. " + networkRetryCard},
+	"snat": {"After an interrupted `snat_create`, check the gateway name, Public sNAT type and zone ID with `snat_list`. " + networkRetryCard},
+	"vm": {
+		"Give the owner the relative `access_file` path when present. Over HTTP, supply the owner’s public SSH key in the image’s key field.",
+		"`vm_get` returns the VM’s reported flavor ID and name. By UUID, light=true takes one VM read on an unrestricted server. Consult not_checked for skipped network details.",
+	},
+	"disk": {
+		"`disk_get` takes a disk_id UUID. It reads one disk card, after checking project membership on a restricted server. Missing facts appear in not_checked. A reported false flag and an empty vms list are known values.",
+	},
 	"stack": {"`access_files` lists local VM access files by step. Give these paths to the owner. Poll `stack_status` with the same job ID to recover them."},
 	"auth": {
 		"`history` outcomes: created, deleted, already_deleted, changed, error, unknown, found, not_found. `retired_through`, when set, is the last day pruned (90 days, 64 MB): of it and before only what is live is kept.",

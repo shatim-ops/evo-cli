@@ -518,7 +518,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		}
 		found, settled, id := s.checkPending(ctx, in, eng, recordedID)
 		if settled {
-			found += s.pendingAccessHint(in, eng.Maker())
+			found += s.pendingAccessHint(in, eng)
 			intent.Close(in, settledOutcome(in, id))
 			checks = append(checks, pendingCheck(CheckOK, found))
 			continue

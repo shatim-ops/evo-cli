@@ -26,6 +26,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/s3"
 	"github.com/shatim-ops/evo-cli/internal/stack"
@@ -295,12 +296,13 @@ func (s *Registry) adoptVM(ctx context.Context, job *stack.Job, st *stack.Step, 
 type stackAccessKey struct{}
 
 type stackAccessSource struct {
-	project string
-	ref     stack.VMAccess
-	job     *stack.Job
-	step    *stack.Step
-	bound   bool
-	unknown bool
+	project    string
+	ref        stack.VMAccess
+	job        *stack.Job
+	step       *stack.Step
+	bound      bool
+	unknown    bool
+	restricted bool
 }
 
 // Persist the identity of this request before a crash can lose its response.
@@ -313,7 +315,7 @@ func bindStackVMRequest(ctx context.Context, marker string) error {
 	src.step.Interrupted, src.step.VMRequest = true, marker
 	src.bound = true
 	src.record(src.job, src.step.Key, config.VMAccessPath(src.ref.ID))
-	return src.job.Save()
+	return stackStorageError(src.job.Save(), src.restricted)
 }
 
 func noteUnknownStackVM(ctx context.Context) {
@@ -350,7 +352,7 @@ func (src stackAccessSource) record(job *stack.Job, step, path string) {
 func (s *Registry) compactJob(ctx context.Context, job *stack.Job) map[string]any {
 	var owner string
 	if len(job.VMAccess) != 0 && job.ProjectID != "" {
-		if eng, err := s.newEngine(nil); err == nil && eng != nil && eng.Config.ProjectID == job.ProjectID {
+		if eng, err := s.engineFor(ctx, nil); err == nil && eng != nil && eng.Config.ProjectID == job.ProjectID {
 			owner = eng.Maker().VMAccessOwner()
 		}
 	}
@@ -688,7 +690,7 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					args["vm_id"] = st.ResourceID
 				}
 				stepCtx := ctx
-				source := stackAccessSource{job: job, step: st}
+				source := stackAccessSource{job: job, step: st, restricted: s.projectBound}
 				if st.Tool == "provision" {
 					stepCtx = context.WithValue(ctx, stackAccessKey{}, &source)
 				}
@@ -1019,13 +1021,18 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 		}
 	}
 	job := stack.Plan(m)
-	if eng, e := s.newEngine(nil); e == nil && eng != nil {
+	if s.projectBound {
+		job.ProjectID = callProject(ctx)
+		if !s.admitStoredProject(job.ProjectID) {
+			return errResult(clierrors.ProjectRequired()), true
+		}
+	} else if eng, e := s.newEngine(nil); e == nil && eng != nil {
 		job.ProjectID = eng.Config.ProjectID
 	}
 	if err := job.CheckDeps(); err != nil {
 		return errResult(fmt.Errorf(i18n.T("invalid manifest: %w", "неверный манифест: %w"), err)), true
 	}
-	if err := job.Save(); err != nil {
+	if err := stackStorageError(job.Save(), s.projectBound); err != nil {
 		return errResult(fmt.Errorf(i18n.T("persist plan: %w", "сохранение плана: %w"), err)), true
 	}
 	steps := make([]string, 0, len(job.Steps))
@@ -1058,7 +1065,7 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 	}
 	// Warn if a prior job for this stack name still holds resources — applying now
 	// would create duplicates (double billing). Point the user at stack_destroy.
-	if orphans := stack.FindResourcefulJobs(m.Name, job.ID); len(orphans) > 0 {
+	if orphans := stack.FindResourcefulJobs(m.Name, job.ID, s.admitStoredProject); len(orphans) > 0 {
 		out["warning"] = i18n.Tf("%d earlier job(s) for stack %q still hold resources — applying THIS plan will create DUPLICATES. Whether to destroy them first (stack_destroy) — ask the person.",
 			"прежних заданий стека %[2]q с ресурсами: %[1]d — выполнение ЭТОГО плана создаст ДУБЛИ. Удалять ли их сначала (evo stack destroy) — спросите человека.", len(orphans), m.Name)
 		out["existing_jobs"] = orphans
@@ -1178,7 +1185,13 @@ func (s *Registry) checkStackSecrets(ctx context.Context, m *stack.Manifest) err
 		return err
 	}
 	for i, sc := range m.Secrets {
-		if holders := stack.SecretHolders(sc.Path, ""); len(holders) > 0 {
+		var holders []string
+		if s.projectBound {
+			holders = stack.SecretHoldersFor(sc.Path, "", s.admitStoredProject)
+		} else {
+			holders = stack.SecretHolders(sc.Path, "")
+		}
+		if len(holders) > 0 {
 			return clierrors.New(clierrors.CodeUsage,
 				i18n.Tf("secrets[%d]: the path %q belongs to stack job %s", "secrets[%d]: путь %q принадлежит заданию стека %s", i, sc.Path, strings.Join(holders, ", ")),
 				i18n.T("Pick another secret path in the manifest; whether to destroy that job first (stack_destroy) — ask the person.",
@@ -1310,7 +1323,7 @@ func (s *Registry) normalizeManifest(ctx context.Context, m *stack.Manifest) ([]
 			return nil
 		}
 		var err error
-		if cli, err = s.s3Client(); err != nil {
+		if cli, err = s.s3Client(ctx); err != nil {
 			return fmt.Errorf(i18n.T("list S3 buckets: %w", "список бакетов S3: %w"), err)
 		}
 		bs, err := cli.ListBuckets(ctx)
@@ -1375,7 +1388,7 @@ func (s *Registry) normalizeManifest(ctx context.Context, m *stack.Manifest) ([]
 	return notes, flavor, nil
 }
 
-func (s *Registry) planStackApply(_ context.Context, args map[string]any) (*Plan, error) {
+func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Plan, error) {
 	id := stringArg(args, "job_id")
 	if id == "" {
 		return answered(usageT("'job_id' is required (from stack_plan)", "нужен 'job_id' (из stack_plan)"), true), nil
@@ -1388,9 +1401,15 @@ func (s *Registry) planStackApply(_ context.Context, args map[string]any) (*Plan
 	if err != nil {
 		return nil, err
 	}
+	if admitted, ok := ctx.Value(admittedJobKey{}).(*stack.Job); ok && !reflect.DeepEqual(admitted, job) {
+		return nil, unavailableJob()
+	}
 	// The preview is built for the question only: its price reads what a
 	// consented call does not need.
 	previewOf := func(ctx context.Context) (map[string]any, error) {
+		if s.projectBound {
+			ctx = withCallProject(ctx, job.ProjectID)
+		}
 		create, finish, failed, steps := s.stackSteps(job)
 		will := map[string]any{"will_create": create}
 		keys := []string{"will_create"}
@@ -1415,8 +1434,12 @@ func (s *Registry) planStackApply(_ context.Context, args map[string]any) (*Plan
 			will["steps_cost"] = s.stackCost(ctx, &pending)
 			keys = append(keys, "steps_cost")
 		}
+		change := willPreview(engine.ResourceStack, id, "", will, keys, warnings...)
+		if s.projectBound {
+			change.ProjectID = job.ProjectID
+		}
 		preview := map[string]any{"message": i18n.T("stack_apply provisions BILLABLE resources.",
-			"stack_apply создаёт ПЛАТНЫЕ ресурсы."), "preview": willPreview(engine.ResourceStack, id, "", will, keys, warnings...)}
+			"stack_apply создаёт ПЛАТНЫЕ ресурсы."), "preview": change}
 		// A job done: the question is asked as before — answering without
 		// it would change an exit code, which waits for the major — and
 		// says that the consent creates nothing, as deploy's does of an
@@ -1429,12 +1452,15 @@ func (s *Registry) planStackApply(_ context.Context, args map[string]any) (*Plan
 		return preview, nil
 	}
 	return &Plan{PreviewOf: previewOf, Execute: func(ctx context.Context) (string, bool) {
+		if s.projectBound {
+			ctx = withCallProject(ctx, job.ProjectID)
+		}
 		unlock, err := s.lockJob(id)
 		if err != nil {
 			return errResult(err), true
 		}
 		defer unlock()
-		job, err := s.appliableJob(id)
+		job, err := s.reloadJob(job, true)
 		if err != nil {
 			return errResult(err), true
 		}
@@ -1444,6 +1470,7 @@ func (s *Registry) planStackApply(_ context.Context, args map[string]any) (*Plan
 		unchanged := job.Done()
 		s.advance(ctx, job)
 		if e := job.Save(); e != nil {
+			e = stackStorageError(e, s.projectBound)
 			return stackAccessError(fmt.Errorf(i18n.T("persist job: %w", "сохранение задания: %w"), e), s.compactJob(ctx, job)), true
 		}
 		out := s.compactJob(ctx, job)
@@ -1543,16 +1570,71 @@ func (s *Registry) stackSteps(job *stack.Job) (create, finish, failed []map[stri
 	return create, finish, failed, steps
 }
 
+// A missing or unreadable job and a job outside the allowed projects have
+// the same public error, including when the file changes between reads.
+func unavailableJob() error {
+	return clierrors.New(clierrors.CodeNotFound,
+		i18n.T("Stack job unavailable.", "Задание стека недоступно."),
+		i18n.T("Check the job ID or ask the server operator.", "Проверьте ID задания или обратитесь к оператору сервера."))
+}
+
+func stackStorageError(err error, restricted bool) error {
+	if !restricted || err == nil {
+		return err
+	}
+	return clierrors.New(clierrors.CodeAPIError,
+		i18n.T("Could not lock or save the stack job.", "Не удалось заблокировать или сохранить задание стека."),
+		i18n.T("Ask the server operator to check the job storage and retry.", "Попросите оператора сервера проверить хранилище заданий и повторите вызов."))
+}
+
+type admittedJobKey struct{}
+
+// jobOfCall returns the version admitted before the intent was opened.
+// The executor reloads it under the job lock.
+func (s *Registry) jobOfCall(ctx context.Context, id string) (*stack.Job, error) {
+	if job, ok := ctx.Value(admittedJobKey{}).(*stack.Job); ok && job.ID == id {
+		return job, nil
+	}
+	return s.loadJob(id)
+}
+
+func (s *Registry) loadJob(id string) (*stack.Job, error) {
+	job, err := stack.LoadJob(id)
+	if s.projectBound && (err != nil || job.ID != id) {
+		return nil, unavailableJob()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkJobProject(job); err != nil {
+		return nil, err
+	}
+	if s.projectBound {
+		job.ProjectID = projectscope.Canonical(job.ProjectID)
+	}
+	return job, nil
+}
+
+// A bound execution under the file lock must act on the job the call
+// admitted. Another process can replace the file between the two reads.
+func (s *Registry) reloadJob(expected *stack.Job, apply bool) (*stack.Job, error) {
+	if !s.projectBound && apply {
+		return s.appliableJob(expected.ID)
+	}
+	job, err := s.loadJob(expected.ID)
+	if err == nil && s.projectBound && !reflect.DeepEqual(expected, job) {
+		return nil, unavailableJob()
+	}
+	return job, err
+}
+
 // appliableJob is the job stack_apply may advance: there, of this server's
 // project, and not torn down — its steps are all "done" from the first
 // apply, so advancing would report status=done for resources that no
 // longer exist.
 func (s *Registry) appliableJob(id string) (*stack.Job, error) {
-	job, err := stack.LoadJob(id)
+	job, err := s.loadJob(id)
 	if err != nil {
-		return nil, err
-	}
-	if err := s.checkJobProject(job); err != nil {
 		return nil, err
 	}
 	if job.TornDown() {
@@ -1582,7 +1664,7 @@ func (s *Registry) lockJob(id string) (unlock func(), err error) {
 	fileUnlock, err := stack.LockJob(id, jobLockWait)
 	if err != nil {
 		mu.Unlock()
-		return nil, err
+		return nil, stackStorageError(err, s.projectBound)
 	}
 	return func() {
 		fileUnlock()
@@ -1594,6 +1676,20 @@ func (s *Registry) lockJob(id string) (unlock func(), err error) {
 // this server works in: every step tool (pg_create, k8s_delete, destroy…)
 // runs in the server's project, where the job's resources are not.
 func (s *Registry) checkJobProject(job *stack.Job) error {
+	if s.projectBound {
+		if !s.admitStoredProject(job.ProjectID) {
+			return unavailableJob()
+		}
+		for _, step := range job.Steps {
+			if step == nil {
+				return unavailableJob()
+			}
+			if id := stringArg(step.Args, "project_id"); id != "" && projectscope.Canonical(id) != projectscope.Canonical(job.ProjectID) {
+				return unavailableJob()
+			}
+		}
+		return nil
+	}
 	if job.ProjectID == "" {
 		return nil // planned by an older version
 	}
@@ -1624,19 +1720,32 @@ func (s *Registry) crankJob(ctx context.Context, id string) (*stack.Job, error) 
 		return nil, err
 	}
 	defer unlock()
-	job, err := stack.LoadJob(id)
+	var job *stack.Job
+	if s.projectBound {
+		job, err = s.loadJob(id)
+	} else {
+		job, err = stack.LoadJob(id)
+	}
 	if err != nil {
 		return nil, err
 	}
+	if s.projectBound {
+		if p := callProject(ctx); p != "" && !sameCallProject(ctx, p, job.ProjectID) {
+			return nil, unavailableJob()
+		}
+		ctx = withCallProject(ctx, job.ProjectID)
+	}
 	if job.Running() && !s.readOnly {
-		if err := s.checkJobProject(job); err != nil {
-			return nil, err
+		if !s.projectBound {
+			if err := s.checkJobProject(job); err != nil {
+				return nil, err
+			}
 		}
 		// The operations of a job of the server's project (checkJobProject)
 		// were started by evo's own create calls there, maybe before this
 		// server did: a bound registry polls them as its own
 		// (kindOperation). A job without a project proves nothing.
-		if s.projectBound && job.ProjectID != "" {
+		if s.projectBound {
 			for _, st := range job.Steps {
 				if st.OpID != "" && st.PollTool != "" {
 					s.ops.remember(groupOf(st.PollTool), st.OpID)
@@ -1644,7 +1753,7 @@ func (s *Registry) crankJob(ctx context.Context, id string) (*stack.Job, error) 
 			}
 		}
 		s.advance(ctx, job)
-		if e := job.Save(); e != nil {
+		if e := stackStorageError(job.Save(), s.projectBound); e != nil {
 			return job, fmt.Errorf(i18n.T("persist job: %w", "сохранение задания: %w"), e)
 		}
 	}
@@ -1758,27 +1867,52 @@ func alreadyDestroyed(id string) string {
 			"Стек удалён раньше; все его удаления завершены.")})
 }
 
-func (s *Registry) planStackDestroy(_ context.Context, args map[string]any) (*Plan, error) {
+// A bounded destroy can also answer NOT_FOUND when a local receipt changed.
+// Only absence from the job project's VM list confirms that the VM is gone.
+func (s *Registry) stackVMGone(ctx context.Context, project, id string) bool {
+	if !projectscope.IsUUID(id) {
+		return false
+	}
+	project = projectscope.Canonical(project)
+	eng, err := s.engineForRecord(project)
+	if err != nil || authorize(ctx, eng) != nil {
+		return false
+	}
+	vms, err := eng.Cloud.ListVMsInProject(ctx, project)
+	if err != nil {
+		return false
+	}
+	for _, vm := range vms {
+		if vm == nil || !projectscope.IsUUID(vm.ID) || strings.EqualFold(vm.ID, id) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*Plan, error) {
 	id := stringArg(args, "job_id")
 	if id == "" {
 		return answered(usageT("'job_id' is required", "нужен 'job_id'"), true), nil
 	}
-	// The execution checks the job again under its lock: another process
-	// may have changed it since the plan.
+	job, err := s.jobOfCall(ctx, id)
+	if err != nil {
+		return nil, err
+	}
 	execute := func(ctx context.Context) (string, bool) {
 		unlock, err := s.lockJob(id)
 		if err != nil {
 			return errResult(err), true
 		}
 		defer unlock()
-		job, err := stack.LoadJob(id)
+		job, err := s.reloadJob(job, false)
 		if err != nil {
 			return errResult(err), true
 		}
 		// A 404 from another project would read as "already gone" and the job
 		// would be marked destroyed with its resources still billed (QA P2).
-		if err := s.checkJobProject(job); err != nil {
-			return errResult(err), true
+		if s.projectBound {
+			ctx = withCallProject(ctx, job.ProjectID)
 		}
 		// confirmed=true answers as the preview: the CLI's --yes stops at the
 		// preview's already_destroyed, MCP gets here (TestParity_YesEqualsConfirmed).
@@ -1815,9 +1949,12 @@ func (s *Registry) planStackDestroy(_ context.Context, args map[string]any) (*Pl
 		// (status "deleting" with an operation): Postgres takes ~5 min, so the
 		// answer must not read as if it were gone already (release audit, L-37).
 		var deleted, deleting, failed []string
+		var vmDeletionUnverified bool
 		del := func(label, tool string, dargs map[string]any) {
 			dargs["confirmed"] = true
-			if res, e := s.callTool(ctx, tool, dargs); e != nil {
+			res, e := s.callTool(ctx, tool, dargs)
+			status, _ := res["status"].(string)
+			if e != nil {
 				msg := e.Error()
 				reason, _ := res["reason"].(string)
 				// The code decides; the text only for an answer without one: a
@@ -1828,21 +1965,25 @@ func (s *Registry) planStackDestroy(_ context.Context, args map[string]any) (*Pl
 					gone = strings.Contains(msg, "404") || strings.Contains(msg, "NOT_FOUND") ||
 						strings.Contains(strings.ToLower(msg), "not found") || strings.Contains(msg, "не найден")
 				}
-				if gone {
-					deleted = append(deleted, label+" (already gone)")
-				} else {
+				if !gone {
 					failed = append(failed, label+": "+msg)
+					return
 				}
-			} else {
-				switch st, _ := res["status"].(string); st {
-				case "already_deleted":
-					deleted = append(deleted, label+" (already gone)")
-				case "deleting":
-					// Not deleted yet: in deleting only (D96).
-					deleting = append(deleting, label)
-				default:
-					deleted = append(deleted, label)
+				status = "already_deleted"
+			}
+			switch status {
+			case "already_deleted":
+				if s.projectBound && tool == "destroy" && !s.stackVMGone(ctx, job.ProjectID, stringArg(dargs, "vm_id")) {
+					vmDeletionUnverified = true
+					failed = append(failed, label+": "+i18n.T("VM deletion could not be verified. Ask the operator to check the deployment and repeat stack_destroy.",
+						"Не удалось подтвердить удаление ВМ. Попросите оператора проверить развёртывание и повторите stack_destroy."))
+					return
 				}
+				deleted = append(deleted, label+" (already gone)")
+			case "deleting":
+				deleting = append(deleting, label)
+			default:
+				deleted = append(deleted, label)
 			}
 		}
 		for _, tool := range stackTeardown {
@@ -1882,7 +2023,7 @@ func (s *Registry) planStackDestroy(_ context.Context, args map[string]any) (*Pl
 		if len(failed) > 0 {
 			job.Status = "destroy_failed"
 		}
-		if e := job.Save(); e != nil {
+		if e := stackStorageError(job.Save(), s.projectBound); e != nil {
 			failed = append(failed, "persist job: "+e.Error())
 		}
 		out := map[string]any{"status": job.Status, "deleted": deleted, "failed": failed}
@@ -1901,22 +2042,11 @@ func (s *Registry) planStackDestroy(_ context.Context, args map[string]any) (*Pl
 			// was not found, else API_ERROR — the same code and exit code
 			// (spec.md REQ-8, TestParity_ErrorReasonEqualsTool).
 			out["reason"] = clierrors.CodeAPIError
-			if low := strings.ToLower(toJSON(out)); strings.Contains(low, "not found") || strings.Contains(low, "не найден") {
+			if low := strings.ToLower(toJSON(out)); !vmDeletionUnverified && (strings.Contains(low, "not found") || strings.Contains(low, "не найден")) {
 				out["reason"] = clierrors.CodeNotFound
 			}
 		}
 		return toJSON(out), len(failed) > 0
-	}
-	// The preview names what goes: each step's resource as the job
-	// knows it (release audit, R-04, re-run N-11).
-	job, err := stack.LoadJob(id)
-	if err != nil {
-		return nil, err
-	}
-	// The confirmed call refuses a job of another project: the preview
-	// does so before the question (Cursor review of PR #89).
-	if err := s.checkJobProject(job); err != nil {
-		return nil, err
 	}
 	// Its resources were deleted by an earlier stack_destroy and none
 	// was still being deleted: nothing to ask about (D26, G130-31; D41).
@@ -1933,9 +2063,13 @@ func (s *Registry) planStackDestroy(_ context.Context, args map[string]any) (*Pl
 				res = append(res, map[string]any{"step": st.Key, "status": "deleting", "id": job.Outputs[st.Key]})
 			}
 		}
-		return &Plan{Execute: execute, Preview: map[string]any{"resources": res,
+		out := map[string]any{"resources": res,
 			"message": i18n.Tf("stack %s is being deleted: the cloud is still deleting %d resource(s) listed in resources; stack_destroy checks them again and deletes what is left.",
-				"стек %s удаляется: облако ещё удаляет ресурсы (%d), перечисленные в resources; stack_destroy проверит их снова и удалит, что осталось.", id, len(res))}}, nil
+				"стек %s удаляется: облако ещё удаляет ресурсы (%d), перечисленные в resources; stack_destroy проверит их снова и удалит, что осталось.", id, len(res))}
+		if s.projectBound {
+			out["project_id"] = job.ProjectID
+		}
+		return &Plan{Execute: execute, Preview: out}, nil
 	}
 	var res []map[string]any
 	for _, st := range job.Steps {
@@ -1959,6 +2093,9 @@ func (s *Registry) planStackDestroy(_ context.Context, args map[string]any) (*Pl
 	if len(res) == 0 {
 		out["message"] = i18n.Tf("stack %s has created nothing yet; stack_destroy only marks it destroyed.",
 			"стек %s ещё ничего не создал; stack_destroy только отметит его удалённым.", id)
+	}
+	if s.projectBound {
+		out["project_id"] = job.ProjectID
 	}
 	return &Plan{Execute: execute, Preview: out}, nil
 }
