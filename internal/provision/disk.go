@@ -10,6 +10,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // CreateDiskReq mirrors POST /api/v1/disks. Required (confirmed via the live 422
@@ -27,22 +31,44 @@ type CreateDiskReq struct {
 // ListDisks lists disks (volumes) in a project.
 func (a *CloudRuAdapter) ListDisks(ctx context.Context, projectID string) ([]map[string]any, error) {
 	// Every page: the API's default page is 50 disks (release QA, C-api 2).
-	return listRaw(a, ctx, "/api/v1/disks", projectID)
+	return listRaw(a, ctx, "/api/v1/disks", projectID, listCompatible)
 }
 
 // GetDisk reads one disk by id (GET /api/v1/disks/{id}); a disk that is
 // not there is a 404 error.
 func (a *CloudRuAdapter) GetDisk(ctx context.Context, diskID string) (map[string]any, error) {
-	resp, err := a.doWithRetry(ctx, http.MethodGet, fmt.Sprintf("/api/v1/disks/%s", seg(diskID)), nil)
+	path := fmt.Sprintf("/api/v1/disks/%s", seg(diskID))
+	resp, err := a.computeRequest(ctx, http.MethodGet, path, nil, verifyDiskMissing)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	var m map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+	body, status, err := httpretry.ReadAPIResponse(resp.Request, resp, maxListBody)
+	if err != nil {
 		return nil, err
 	}
+	if status != http.StatusOK || resp.Request.Response != nil {
+		return nil, invalidDiskReply()
+	}
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil || m == nil {
+		return nil, invalidDiskReply()
+	}
 	return m, nil
+}
+
+// A partial or redirected 404 does not establish that the recorded disk is gone.
+func verifyDiskMissing(req *http.Request, resp *http.Response) error {
+	defer resp.Body.Close()
+	if resp.Header.Get("Content-Range") != "" || resp.Request != nil && resp.Request.URL.String() != req.URL.String() {
+		return invalidDiskReply()
+	}
+	_, _, err := httpretry.ReadAPIResponse(req, resp, maxErrorBody)
+	return err
+}
+
+func invalidDiskReply() error {
+	return clierrors.New(clierrors.CodeAPIError, i18n.T("The service did not return a complete response for this disk.", "Сервис не вернул полный ответ о диске."), hintUnexpectedFormat())
 }
 
 // CreateDisk creates a disk and returns the raw API object.

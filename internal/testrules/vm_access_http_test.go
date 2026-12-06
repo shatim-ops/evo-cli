@@ -26,6 +26,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -50,12 +51,15 @@ func (vmAccessToken) Token(context.Context) (auth.Token, error) {
 	return auth.Token{Value: "fixture"}, nil
 }
 
-// H17 holds at the HTTP entry point both with and without secret export.
+// The HTTP access requirement also holds with project limits or secret export.
 // Capture the actual cloud request, the raw SSE stream, the decoded JSON-RPC
 // events and the HTTP log independently.
 func TestVMAccessHTTP(t *testing.T) {
-	for _, export := range []bool{false, true} {
-		t.Run(fmt.Sprintf("export=%t", export), func(t *testing.T) {
+	const projectID = "00000000-0000-4000-8000-000000000007"
+	for _, tc := range []struct{ export, bounded bool }{
+		{}, {export: true}, {bounded: true}, {export: true, bounded: true},
+	} {
+		t.Run(fmt.Sprintf("export=%t/bounded=%t", tc.export, tc.bounded), func(t *testing.T) {
 			root := t.TempDir()
 			t.Chdir(root)
 			t.Setenv(config.EnvConfigDir, filepath.Join(root, "config"))
@@ -65,7 +69,7 @@ func TestVMAccessHTTP(t *testing.T) {
 			srv := mcp.New(func(map[string]any) (*engine.Engine, error) {
 				return &engine.Engine{
 					Config: config.Config{
-						ProjectID: "00000000-0000-4000-8000-000000000007",
+						ProjectID: projectID,
 						Region:    accessZone, ImageID: accessImage,
 						KeyID: "fixture-key", Secret: "fixture-secret",
 					},
@@ -75,7 +79,10 @@ func TestVMAccessHTTP(t *testing.T) {
 				}, nil
 			}, "test")
 			srv.SetStateDir(root)
-			handler := mcp.NewHTTPHandler(srv, mcp.HTTPOptions{AllowSecretExport: export, Logger: slog.New(slog.NewJSONHandler(&log, nil))})
+			if tc.bounded {
+				srv.SetProjectPolicy(projectscope.New([]string{projectID}))
+			}
+			handler := mcp.NewHTTPHandler(srv, mcp.HTTPOptions{AllowSecretExport: tc.export, Logger: slog.New(slog.NewJSONHandler(&log, nil))})
 			defer handler.Close()
 			const invalidKey = "invalid-public-key-fixture"
 			for _, key := range []string{"", invalidKey, vmAccessPublicKey} {

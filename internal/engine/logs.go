@@ -11,7 +11,6 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deploy"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
-	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // LogsOptions holds parameters for the logs command.
@@ -30,8 +29,7 @@ func (e *Engine) Logs(ctx context.Context, opts LogsOptions) error {
 			i18n.T("tail is the number of last lines; 0 shows the whole log.",
 				"tail — число последних строк; 0 — весь журнал."))
 	}
-	statePath := state.DefaultPath(e.StateDir)
-	stateFile, err := state.Read(statePath)
+	stateFile, err := e.ReadDeploymentView()
 	if err != nil {
 		return err
 	}

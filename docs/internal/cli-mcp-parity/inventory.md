@@ -75,6 +75,7 @@
 | disk | `disk_create` | да | дерево | `evo disk create` | да/да |
 | disk | `disk_delete` | да | дерево | `evo disk delete` | да/да |
 | disk | `disk_detach` | да | дерево | `evo disk detach` | да/да |
+| disk | `disk_get` | нет | дерево | `evo disk get` | да/да |
 | disk | `disk_list` | нет | дерево | `evo disk list` | да/да |
 | disk | `disk_resize` | да | дерево | `evo disk resize` | да/да |
 | disk | `list_disk_types` | нет | дерево | `evo disk types` | да/да |
@@ -86,6 +87,7 @@
 | dns | `dns_zone_create` | да | дерево | `evo dns zone-create` | да/да |
 | dns | `dns_zone_delete` | да | дерево | `evo dns zone-delete` | да/да |
 | dns | `dns_zone_get` | нет | дерево | `evo dns zone-get` | да/да |
+| dns | `dns_zone_unlink` | да | дерево | `evo dns zone-unlink` | да/да |
 | dns | `dns_zones` | нет | дерево | `evo dns zones` | да/да |
 | iam | `iam_service_accounts` | нет | дерево | `evo iam service-accounts` | да/да |
 | image | `image_create` | да | дерево | `evo image create` | да/да |
@@ -255,17 +257,19 @@
 | `evo disk create` | `disk_create` | name | — | — | confirmed | — |
 | `evo disk delete` | `disk_delete` | disk_id | — | — | confirmed | — |
 | `evo disk detach` | `disk_detach` | disk_id | — | — | confirmed | — |
+| `evo disk get` | `disk_get` | disk_id | — | — | — | — |
 | `evo disk list` | `disk_list` | — | — | — | — | — |
 | `evo disk resize` | `disk_resize` | disk_id | — | — | confirmed | — |
 | `evo disk types` | `list_disk_types` | — | — | — | — | — |
 | `evo dns operation` | `dns_operation` | operation_id | — | — | — | — |
-| `evo dns record-create` | `dns_record_create` | zone_id name | — | — | confirmed | — |
+| `evo dns record-create` | `dns_record_create` | zone_id name | — | retry_confirmation | confirmed | — |
 | `evo dns record-delete` | `dns_record_delete` | record_id | — | — | confirmed | — |
 | `evo dns record-get` | `dns_record_get` | record_id | — | — | — | — |
 | `evo dns records` | `dns_records` | zone_id | — | — | — | — |
 | `evo dns zone-create` | `dns_zone_create` | domain | — | — | confirmed | — |
 | `evo dns zone-delete` | `dns_zone_delete` | id | — | — | confirmed | — |
 | `evo dns zone-get` | `dns_zone_get` | id | — | — | — | — |
+| `evo dns zone-unlink` | `dns_zone_unlink` | zone_id | — | — | confirmed | render |
 | `evo dns zones` | `dns_zones` | — | — | — | — | — |
 | `evo iam service-accounts` | `iam_service_accounts` | — | project_id→--project-id | — | — | — |
 | `evo image create` | `image_create` | name | — | — | confirmed | — |
@@ -343,7 +347,7 @@
 | `evo secret get` | `secret_get` | path | — | — | — | — |
 | `evo secret list` | `secret_list` | — | — | — | — | — |
 | `evo secret value` | `secret_value` | path | — | — | confirmed | — |
-| `evo snat create` | `snat_create` | name | — | — | confirmed | — |
+| `evo snat create` | `snat_create` | name | — | retry_confirmation | confirmed | — |
 | `evo snat delete` | `snat_delete` | id | — | — | confirmed | — |
 | `evo snat list` | `snat_list` | — | — | — | — | — |
 | `evo stack apply` | `stack_apply` | job_id | — | — | confirmed | — |
@@ -375,14 +379,14 @@
 | `evo vpc list` | `vpc_list` | — | — | — | — | — |
 | `evo vpc open-ports` | `open_ports` | security_group | ports→--port | — | confirmed | — |
 | `evo vpc operation` | `vpc_operation` | operation_id | — | — | — | — |
-| `evo vpc route-create` | `vpc_route_create` | vpc_id | — | — | confirmed | — |
+| `evo vpc route-create` | `vpc_route_create` | vpc_id | — | retry_confirmation | confirmed | — |
 | `evo vpc route-delete` | `vpc_route_delete` | vpc_id route_id | — | — | confirmed | — |
 | `evo vpc routes` | `vpc_routes` | vpc_id | — | — | — | — |
 | `evo vpc security-groups` | `list_security_groups` | — | — | — | — | — |
 | `evo vpc sg-rule-create` | `sg_rule_create` | security_group | — | — | confirmed | — |
 | `evo vpc sg-rule-delete` | `sg_rule_delete` | security_group | — | — | confirmed | — |
 | `evo vpc subnet-create` | `subnet_create` | name | — | — | confirmed | — |
-| `evo vpc subnet-delete` | `subnet_delete` | subnet_id | — | — | confirmed | — |
+| `evo vpc subnet-delete` | `subnet_delete` | subnet_id\|name | — | — | confirmed | — |
 | `evo vpc subnets` | `list_subnets` | — | — | — | — | — |
 
 Команды без своего `CLISpec`: алиасы (`engineCommands`) и команды без инструмента — закрытый список `localCommands` (internal/cli/local_commands.go; в docs/commands.md — пометка «Локальная команда»). Группы деревьев (`evo vm`, `evo dns`, …) сюда не входят.

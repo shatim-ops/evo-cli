@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -45,6 +46,18 @@ func vmRefNotBoth() error {
 		i18n.T("pass vm_id or name, not both", "укажите vm_id или name, не оба"),
 		i18n.T("vm_id is the VM's UUID; name finds the VM by its name.",
 			"vm_id — UUID ВМ; по name ВМ ищется по имени."))
+}
+
+// vmReadRefs gives project admission the selectors of a VM read. Both
+// spellings accept a UUID, and oneOfArgs trims either before the lookup.
+func vmReadRefs(args map[string]any) []string {
+	var refs []string
+	for _, key := range []string{"vm_id", "name"} {
+		if ref := strings.TrimSpace(stringArg(args, key)); ref != "" {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
 }
 
 func (s *Registry) handleVMGet(ctx context.Context, args map[string]any) (string, bool) {
@@ -109,11 +122,34 @@ func (s *Registry) handleVMGet(ctx context.Context, args map[string]any) (string
 	if img := vmImage(det); img != nil {
 		out["image"] = img
 	}
-	// The groups and the subnet of each interface: the list of the
-	// project's interfaces names them, the card does not. Without diagnose
-	// one attempt, its failure named in not_checked («Риск», conclusion
-	// 209, У1).
+	missing := vmCardNetwork(ctx, eng, det, ifaces, out, boolArg(args, "light", false), diagnose)
+	if det.Flavor != nil && det.Flavor.ID != "" {
+		out["flavor_id"] = det.Flavor.ID
+	} else {
+		missing = append(missing, fieldNotReported("flavor_id"))
+	}
+	if name := flavorName(det); name != "" {
+		out["flavor_name"] = name
+	} else {
+		missing = append(missing, fieldNotReported("flavor_name"))
+	}
+	if len(missing) > 0 {
+		out["not_checked"] = missing
+	}
+	return toJSON(out), false
+}
+
+// vmCardNetwork adds details that need reads beyond the VM card.
+func vmCardNetwork(ctx context.Context, eng *engine.Engine, det *provision.VMDetail, ifaces []map[string]any, out map[string]any, light, diagnose bool) []map[string]any {
 	var missing []map[string]any
+	if light {
+		for _, field := range []string{"security_groups", "subnet", "allowed_address_pairs"} {
+			missing = append(missing, map[string]any{"check": field, "reason": "light",
+				"why": i18n.T("light mode skips the interface lookup", "при light=true пропущен запрос интерфейсов")})
+		}
+		return missing
+	}
+
 	listed, err := vmInterfaces(ctx, eng, det.ID, !diagnose)
 	if err != nil {
 		missing = append(missing, notChecked("interfaces", err))
@@ -121,13 +157,11 @@ func (s *Registry) handleVMGet(ctx context.Context, args map[string]any) (string
 		missing = vmGroupsOnRows(ifaces, det, listed)
 	}
 	if diagnose {
-		for k, v := range vmDiagnosis(ctx, eng, det, listed, missing) {
-			out[k] = v
-		}
-	} else if len(missing) > 0 {
-		out["not_checked"] = missing
+		findings, unchecked := vmDiagnosis(ctx, eng, det, listed, missing)
+		maps.Copy(out, findings)
+		return unchecked
 	}
-	return toJSON(out), false
+	return missing
 }
 
 // handleVMConsole answers where a person opens the console of one VM, and
@@ -450,7 +484,7 @@ func (s *Registry) planVMPower(tool string) Planner {
 		case state == act.via:
 			// A start in flight: this call's own, cut before its end, or
 			// another caller's. No command is sent, so no question.
-			since, _ := s.heldSince(eng, tool, "vm_id="+vm.ID)
+			since, _ := s.heldSince(ctx, eng, tool, "vm_id="+vm.ID)
 			text, isErr := s.finishVMPower(ctx, eng, tool, act, vm, args, false, since)
 			return answered(text, isErr), nil
 		case vmStable[state] && state != act.from:
@@ -867,7 +901,7 @@ func (s *Registry) planVMResize() Planner {
 		case resizingTo(vm, target):
 			// A change to the target in flight: this call's own, cut before
 			// its end, or another caller's. Nothing is sent, so no question.
-			since, _ := s.heldSince(eng, tool, "vm_id="+vm.ID)
+			since, _ := s.heldSince(ctx, eng, tool, "vm_id="+vm.ID)
 			text, isErr := s.finishVMResize(ctx, eng, vm, target, args, false, since)
 			return answered(text, isErr), nil
 		case onFlavor(vm, target):

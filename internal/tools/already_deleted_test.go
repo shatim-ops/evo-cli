@@ -323,7 +323,7 @@ func liveWorld(w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Set("Content-Type", "application/json")
 	item := `{"id":"` + liveID + `","name":"` + liveName + `","status":"RUNNING"}`
 	_, _ = io.WriteString(w, `{"id":"`+liveID+`","name":"`+liveName+`","status":"RUNNING","project_id":"`+dbaasProject+`",`+
-		`"items":[`+item+`],"total":1,"databases":[`+item+`],"users":[`+item+`],"routes":[`+item+`]}`)
+		`"items":[`+item+`],"total":1,"databases":[`+item+`],"users":[`+item+`],"routes":[{"id":"`+liveID+`","subnet":"192.0.2.0/24"}]}`)
 	return true
 }
 

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // The id of a resource in the answer of a write is what the cloud answered
@@ -25,10 +26,13 @@ func TestResourceID_MarkedInTheAnswerOfAWrite(t *testing.T) {
 	first := opWaitFirstDelay
 	opWaitFirstDelay = time.Millisecond
 	t.Cleanup(func() { opWaitFirstDelay = first })
-	body := hostileBody(map[string]any{"id": hostileName, "operation_id": hostileName, "operationId": hostileName})
+	body := hostileWriteBody()
 	seen, bad := map[string]bool{}, map[string]bool{}
 	for _, status := range []int{http.StatusOK, http.StatusAccepted} {
-		api := &oddAPI{status: status, body: body}
+		cluster := meaningfulString("cluster_id")
+		api := &pgBackupWorld{cluster: cluster, operation: "op-1", resource: cluster,
+			after:    []map[string]any{{"name": meaningfulString("name"), "id": hostileName, "status": "BACKUP_STATUS_STARTED"}},
+			fallback: &oddAPI{status: status, body: body}}
 		cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
 		cloud.SetToken("t")
 		cloud.Backoff = 1
@@ -128,5 +132,26 @@ func TestResourceID_CertificateIDOfAnIssueMarked(t *testing.T) {
 	}
 	if list, _ := m["_untrusted"].([]any); !slices.Contains(list, any("certificate_id")) {
 		t.Errorf("certificate_id is the cloud's, and \"_untrusted\" %v does not name it: %s", list, text)
+	}
+}
+
+func TestDestroy_UnconfirmedAddressIDFromCloudIsMarked(t *testing.T) {
+	const vmID = "0000a1a1-0000-4000-8000-000000000001"
+	receipt := state.LostFloatingIP{VMID: vmID, ProjectID: "p", Name: "pending-address", Attempt: "reserve-address"}
+	cloud := &unreadableAddresses{}
+	cloud.fips = []*provision.FloatingIP{{ID: hostileName, Name: receipt.Name, Description: receipt.Attempt}}
+	r, dir := targetRegistry(t, cloud)
+	if err := state.Write(state.DefaultPath(dir), &state.File{LostFloatingIPs: []state.LostFloatingIP{receipt}}); err != nil {
+		t.Fatal(err)
+	}
+
+	answer, text, failed := callNamed(t, r, "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+	const field = "lost_floating_ip_ids_unconfirmed"
+	ids, _ := answer[field].([]any)
+	if failed || answer["cleanup_pending"] != true || !slices.Equal(ids, []any{hostileName}) {
+		t.Fatalf("expected the address ID from the cloud in the partial result: %s", text)
+	}
+	if !slices.Contains(stringList(answer["_untrusted"]), field) {
+		t.Errorf("partial destroy returned the cloud's address ID without marking %s: %s", field, text)
 	}
 }

@@ -36,6 +36,8 @@ var optionalArgs = map[string]map[string]any{
 	"pg_create":        {"storage_gb": float64(30), "version": "17", "subnet_id": optionalSubnet, "backup_schedule": "0 3 * * *"},
 	"lb_create":        {"subnet_id": optionalSubnet},
 	"backup_restore":   {"disk_type": "SSD"},
+	// The zone used by this preview belongs to the public catalogue.
+	"dns_record_create": {"type": "public"},
 }
 
 // optionalSubnet is the subnet of the world's project.
@@ -45,6 +47,9 @@ const optionalSubnet = "00000000-0000-0000-0000-0000000000d1"
 // "tool argument" → why. An alternative of another argument (image or
 // image_id) goes here, the other one is set.
 var optionalLeftOut = map[string]string{
+	"dns_record_create retry_confirmation":          "issued only after an interrupted record creation",
+	"vpc_route_create retry_confirmation":           "issued only after an interrupted route creation",
+	"snat_create retry_confirmation":                "issued only after an interrupted gateway creation",
 	"deploy image":                                  "an alternative of image_id",
 	"backup_create disk_id":                         "an alternative of vm_id: one backup is of one resource",
 	"sg_rule_create remote_group":                   "an alternative of cidr",
@@ -55,6 +60,7 @@ var optionalLeftOut = map[string]string{
 	"provision vm_id":                               "the VM the step of a cut call goes on with (D102), not a value the write takes: a VM of another name is refused",
 	"provision image":                               "an alternative of image_id",
 	"destroy name":                                  "an alternative of vm_id",
+	"subnet_delete name":                            "an alternative of subnet_id for the preview; confirmation uses the UUID",
 	"vm_start name":                                 "an alternative of vm_id",
 	"vm_stop name":                                  "an alternative of vm_id",
 	"vm_reboot name":                                "an alternative of vm_id",

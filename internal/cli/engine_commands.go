@@ -141,6 +141,15 @@ func callEngineTool(cmd *cobra.Command, tool string, args map[string]any, c *too
 	return text, toolError(text, commandHints(cmd, nil))
 }
 
+// A cancellation with VM details still has the original interrupt message
+// and no CLIError explanation or hint of its own.
+type interruptedVMError struct {
+	error
+	details map[string]any
+}
+
+func (e *interruptedVMError) Unwrap() error { return e.error }
+
 // withAnswerDetails is err, the engine's error of the command, with what
 // the tool's answer text adds to it: access_denied and http_status — a
 // refusal of rights says so as the answer of any other command does
@@ -149,16 +158,21 @@ func callEngineTool(cmd *cobra.Command, tool string, args map[string]any, c *too
 // as over MCP (#558: the last lines of docker compose up).
 func withAnswerDetails(err error, text, tool string) error {
 	m := parseObject(text)
+	var keys []string
+	switch {
+	case tool == "deploy" && m["vm_id"] != nil:
+		keys = []string{"vm_id", "region"}
+	case tool == "destroy" && m["cleanup_pending"] == true:
+		keys = []string{"vm_id", "floating_ip_id", "lost_floating_ip_ids_unconfirmed", "security_group_rules", "cleanup_pending", "status"}
+	}
 	var ce *clerrors.CLIError
-	if m == nil || !stderrors.As(err, &ce) {
+	if !stderrors.As(err, &ce) && len(keys) == 0 {
 		return err
 	}
 	add := map[string]any{}
-	if tool == "destroy" && m["cleanup_pending"] == true {
-		for _, k := range []string{"vm_id", "floating_ip_id", "cleanup_pending", "status"} {
-			if v, ok := m[k]; ok && !(k == "status" && v == "error") {
-				add[k] = v
-			}
+	for _, k := range keys {
+		if v, ok := m[k]; ok && !(k == "status" && v == "error") {
+			add[k] = v
 		}
 	}
 	if m["access_denied"] == true {
@@ -174,6 +188,14 @@ func withAnswerDetails(err error, text, tool string) error {
 	}
 	if len(add) == 0 {
 		return err
+	}
+	if ce == nil {
+		if stderrors.Is(err, context.Canceled) {
+			return &interruptedVMError{err, add}
+		}
+		ce = clerrors.Wrap(clerrors.Reason(err), err.Error(), "", err)
+		ce.Details = add
+		return ce
 	}
 	details := make(map[string]any, len(ce.Details)+len(add))
 	for k, v := range ce.Details {

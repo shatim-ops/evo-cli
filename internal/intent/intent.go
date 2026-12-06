@@ -8,12 +8,13 @@
 // names it — the resource may exist and be billed with no record of it
 // (release plan 1.8, (и); «Риск», conclusion 46; R-59, cloud-e2e 181).
 //
-// An intent is one file in the data directory next to state.json:
+// The receipt is a file in the data directory next to state.json:
 // <data dir>/intents/<id>.json, 0600, written whole (temp file and
 // rename). It holds no secret and no value of an argument but the name of
 // the resource, the project and the zone: the names of the arguments, the
 // tool, the surface, the pid and the key the call was sent with (its
-// account and its masked Key ID, as a deployment record keeps them).
+// account and its masked Key ID, as a deployment record keeps them). A
+// sibling <id>.lock identifies the active writer across processes.
 package intent
 
 import (
@@ -21,6 +22,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -100,6 +104,13 @@ type Intent struct {
 	// resource only with the key that saw it (state.Maker.Other). Nil in a
 	// record of evo before 1.9.
 	Key *state.Maker `json:"key,omitempty"`
+	// KeyFingerprint identifies a raw access key for local recovery when no service account ID is available.
+	KeyFingerprint string `json:"key_fingerprint,omitempty"`
+	// Evidence retained when a network create was accepted but its progress
+	// receipt could not be saved or the call was interrupted after acceptance.
+	AcceptedID        string `json:"accepted_id,omitempty"`
+	AcceptedOperation string `json:"accepted_operation,omitempty"`
+	OperationMAC      []byte `json:"operation_mac,omitempty"`
 	// Note is what the next run says of the intent when the words of a
 	// call that the cloud did not answer do not fit it (evo login killed
 	// after its key: findings ledger 1.8, № 37); "" for a tool's call.
@@ -107,6 +118,9 @@ type Intent struct {
 	Surface   string    `json:"surface"`
 	PID       int       `json:"pid"`
 	StartedAt time.Time `json:"started_at"`
+	// OwnerLock identifies receipts whose active writer must hold the OS
+	// lock for this ID. Reusing its PID cannot acquire that lock.
+	OwnerLock bool `json:"owner_lock,omitempty"`
 	// Held tells a call that ended at its time limit with the operation
 	// still going (its answer named the same tool as the next step): the
 	// record stays until a call of that step ends the operation, and
@@ -155,7 +169,9 @@ type Intent struct {
 	// saved. The caller sets it before Open and keeps it for Settle.
 	Canon []byte `json:"-"`
 	// Dir is the directory the intent was read from (Pending); not saved.
-	Dir string `json:"-"`
+	Dir               string `json:"-"`
+	activeAtRead      bool
+	otherActiveAtRead bool
 }
 
 // thisMachine is the mark of the machine evo runs on: a hash of its host
@@ -186,45 +202,74 @@ func (in Intent) SameCall(canon []byte) bool {
 	return in.Print != "" && canon != nil && in.Print == printOf(in.ID, canon)
 }
 
-// InFlight tells a record of a call that may not have returned yet: it
-// has not said it ended, and its process lives — this one, or another
-// (two agents of one server, two terminals). In doubt it is in flight:
-// its record is not another call's to remove. A record of this pid is in
-// flight only while this process holds it open (openHere): one of the
-// same pid it does not hold was left by a process before it — a server in
-// a container killed and started again — and that call does not return
-// («Риск», conclusion 401, У1).
+// SameMaker proves the same principal from an account ID or a complete key
+// fingerprint. Display masks are insufficient to establish identity.
+func (in Intent) SameMaker(cur *state.Maker, fingerprint string) bool {
+	if in.Key == nil || cur == nil {
+		return false
+	}
+	if in.Key.ServiceAccountID != "" && cur.ServiceAccountID != "" {
+		return in.Key.ServiceAccountID == cur.ServiceAccountID
+	}
+	return fingerprint != "" && in.KeyFingerprint == fingerprint
+}
+
+// DifferentMaker detects a known different key even when two stored display
+// masks happen to match. Legacy records without fingerprints use the mask and
+// account information available at the time.
+func (in Intent) DifferentMaker(cur *state.Maker, fingerprint string) bool {
+	if in.Key != nil && cur != nil && in.Key.ServiceAccountID != "" && cur.ServiceAccountID != "" {
+		return in.Key.ServiceAccountID != cur.ServiceAccountID
+	}
+	if in.KeyFingerprint != "" && fingerprint != "" {
+		return in.KeyFingerprint != fingerprint
+	}
+	return in.Key.Other(cur)
+}
+
+// InFlight reports whether the opener still owns the call. A reader of an
+// unsent receipt remembers a live owner, which could still mark its send.
 func (in Intent) InFlight() bool {
 	switch {
 	case in.Ended || in.Held:
 		return false
+	case in.OpenedHere() || in.otherActiveAtRead:
+		return true
+	case in.OwnerLock:
+		return ownerBusy(in.Dir, in.ID)
 	case in.PID == os.Getpid():
-		return openedHere(in.ID)
+		return false
 	}
-	return processAlive(in.PID)
+	return in.legacyInFlight()
 }
 
 // openHere are the ids of the records this process opened (Open) whose
 // call has not ended them (End, Hold, Close).
 var openHere = struct {
-	sync.Mutex
-	ids map[string]bool
-}{ids: map[string]bool{}}
+	sync.RWMutex
+	files map[string]*os.File
+}{files: map[string]*os.File{}}
 
-func holdOpen(id string, open bool) {
+func releaseOwner(in Intent) {
 	openHere.Lock()
 	defer openHere.Unlock()
-	if open {
-		openHere.ids[id] = true
-	} else {
-		delete(openHere.ids, id)
+	file := recordPath(in.Dir, in.ID)
+	if f := openHere.files[file]; f != nil {
+		f.Close()
+		delete(openHere.files, file)
 	}
 }
 
-func openedHere(id string) bool {
-	openHere.Lock()
-	defer openHere.Unlock()
-	return openHere.ids[id]
+// OpenedHere reports whether this process held the file open when it was
+// read or still owns the call. A reader can defer its notification until
+// the call returns, even if the call ends while the directory is scanned.
+func (in Intent) OpenedHere() bool {
+	if in.activeAtRead {
+		return true
+	}
+	openHere.RLock()
+	defer openHere.RUnlock()
+	return openHere.files[recordPath(in.Dir, in.ID)] != nil
 }
 
 // MarkSent marks the record in as a call whose write goes out (Sent). An
@@ -259,7 +304,7 @@ func MarkCutSend(in Intent, at time.Time) {
 // known: the record stays, and a later call of the same may settle it.
 // Its line is unknown, with what out says of the answer (its code).
 func End(in Intent, out history.Outcome) {
-	defer holdOpen(in.ID, false)
+	defer releaseOwner(in)
 	out.Result = history.Unknown
 	journal(in, out)
 	in.Ended = true
@@ -314,6 +359,10 @@ func Begin(dir string, in Intent) (done func(out history.Outcome, keep bool), er
 // id and directory: Close removes it, Hold keeps it as an operation that
 // goes on.
 func Open(dir string, in Intent) (Intent, error) {
+	return openRecord(dir, in, write)
+}
+
+func openRecord(dir string, in Intent, publish func(Intent) error) (Intent, error) {
 	if err := config.MkdirPrivate(dir); err != nil {
 		return Intent{}, notWritten(dir, err)
 	}
@@ -322,6 +371,7 @@ func Open(dir string, in Intent) (Intent, error) {
 		return Intent{}, notWritten(dir, err)
 	}
 	in.ID, in.Dir = hex.EncodeToString(b[:]), dir
+	in.OwnerLock = true
 	if in.Machine == "" {
 		in.Machine = thisMachine()
 	}
@@ -330,11 +380,21 @@ func Open(dir string, in Intent) (Intent, error) {
 	}
 	sort.Strings(in.Args)
 	sort.Strings(in.Parties)
-	if err := write(in); err != nil {
-		return Intent{}, notWritten(dir, err)
+	if in.PID == os.Getpid() && !in.Ended && !in.Held {
+		f, err := in.lockOwner()
+		if err != nil {
+			return Intent{}, notWritten(dir, err)
+		}
+		openHere.Lock()
+		openHere.files[recordPath(dir, in.ID)] = f
+		openHere.Unlock()
 	}
-	if in.PID == os.Getpid() {
-		holdOpen(in.ID, true)
+	if err := publish(in); err != nil {
+		if in.OpenedHere() {
+			releaseOwner(in)
+			remove(dir, in.ID, ".lock")
+		}
+		return Intent{}, notWritten(dir, err)
 	}
 	return in, nil
 }
@@ -359,7 +419,7 @@ func write(in Intent) error {
 // says of it. Its line is unknown — the operation has not ended — with
 // what out says of the answer: the resource, the operation.
 func Hold(in Intent, out history.Outcome) {
-	defer holdOpen(in.ID, false)
+	defer releaseOwner(in)
 	out.Result = history.Unknown
 	journal(in, out)
 	in.Held = true
@@ -404,11 +464,16 @@ func recordPath(dir, id string) string {
 // It has no line in the journal: nothing was changed, and no end of it
 // was written (a call killed before its first write).
 func Pending(dir string) []Intent {
-	all, _ := scan(dir)
+	return PendingFor(dir, nil)
+}
+
+// PendingFor selects projects before sorting or cleaning up abandoned calls.
+func PendingFor(dir string, admit func(string) bool) []Intent {
+	all := Records(dir, admit)
 	var out []Intent
 	for _, in := range all {
 		if in.Counts && !in.Sent && !in.Ended && !in.Held && in.Machine != "" && in.Machine == thisMachine() && !in.InFlight() {
-			remove(dir, in.ID)
+			in.removeFiles()
 			continue
 		}
 		out = append(out, in)
@@ -421,35 +486,150 @@ func Pending(dir string) []Intent {
 // them («Риск», conclusion 88: a record skipped silently hides a planted
 // one). The names are the directory's, not evo's.
 func Foreign(dir string) []string {
-	_, foreign := scan(dir)
+	_, foreign := scan(dir, nil, nil)
 	return foreign
+}
+
+// Records returns validated records of the selected projects, oldest first.
+// Reading records this way leaves even abandoned unsent files untouched.
+func Records(dir string, admit func(string) bool) []Intent {
+	out, _ := ReadRecords(dir, admit)
+	return out
+}
+
+// ReadRecords distinguishes a missing journal from one whose entries cannot
+// be enumerated or read. Reservations must know which earlier sends are present.
+func ReadRecords(dir string, admit func(string) bool) ([]Intent, error) {
+	journal, err := os.OpenRoot(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer journal.Close()
+	entries, err := fs.ReadDir(journal.FS(), ".")
+	if err != nil {
+		return nil, err
+	}
+	out, _, err := scanEntries(dir, entries, admit, nil)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
+	return out, err
+}
+
+// ProjectlessIDs supplies the anonymous journal count. These records must
+// never enter the sorted pending inventory or abandoned-record cleanup.
+func ProjectlessIDs(dir string) []string {
+	records, _ := scan(dir, func(project string) bool { return strings.TrimSpace(project) == "" }, nil)
+	ids := make([]string, 0, len(records))
+	for _, in := range records {
+		ids = append(ids, in.ID)
+	}
+	return ids
+}
+
+// LegacyCalls reads only the projectless records matching an already resolved
+// operation. It neither sorts nor cleans up the shared directories.
+func LegacyCalls(dir, tool, name, target string) []Intent {
+	records, _ := scan(dir, func(project string) bool { return strings.TrimSpace(project) == "" }, func(in Intent) bool {
+		return in.Tool == tool && in.Name == name && in.Target == target
+	})
+	return records
 }
 
 // scan reads dir once: the records of evo's form, and the paths of the
 // other *.json files.
-func scan(dir string) (out []Intent, foreign []string) {
+func scan(dir string, admit func(string) bool, match func(Intent) bool) (out []Intent, foreign []string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, nil
 	}
+	out, foreign, _ = scanEntries(dir, entries, admit, match)
+	return out, foreign
+}
+
+func scanEntries(dir string, entries []os.DirEntry, admit func(string) bool, match func(Intent) bool) (out []Intent, foreign []string, readErr error) {
 	for _, e := range entries {
 		id, ok := strings.CutSuffix(e.Name(), ".json")
 		if !ok {
 			continue
 		}
-		var in Intent
-		if e.Type().IsRegular() && validID(id) {
-			if data, err := config.ReadFileNoFollow(recordPath(dir, id)); err == nil &&
-				json.Unmarshal(data, &in) == nil && in.ID == id {
-				in.Dir = dir
-				out = append(out, in)
-				continue
-			}
+		file := filepath.Join(dir, e.Name())
+		if !e.Type().IsRegular() || !validID(id) {
+			foreign = append(foreign, file)
+			continue
 		}
-		foreign = append(foreign, filepath.Join(dir, e.Name()))
+		openHere.RLock()
+		in, err := readReceipt(file, id)
+		in.activeAtRead = openHere.files[file] != nil
+		openHere.RUnlock()
+		if err == nil {
+			in.Dir = dir
+			in, err = in.snapshotOwner(file)
+		}
+		if err != nil {
+			// Close may remove the receipt between ReadDir and either read.
+			if !errors.Is(err, os.ErrNotExist) {
+				if _, replaced := errors.AsType[*config.FileReplacedError](err); !replaced {
+					foreign = append(foreign, file)
+				}
+				if readErr == nil {
+					readErr = err
+				}
+			}
+			continue
+		}
+		if (admit == nil || admit(in.ProjectID)) && (match == nil || match(in)) {
+			out = append(out, in)
+		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
-	return out, foreign
+	return out, foreign, readErr
+}
+
+func readReceipt(file, id string) (Intent, error) {
+	var in Intent
+	f, err := openReceiptFile(file)
+	// MarkSent publishes by rename. If it replaced a regular file during
+	// open, repeat the complete no-follow check on the new inode once.
+	if _, replaced := errors.AsType[*config.FileReplacedError](err); replaced {
+		f, err = openReceiptFile(file)
+	}
+	if err != nil {
+		return in, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return in, err
+	}
+	if err := json.Unmarshal(data, &in); err != nil {
+		return in, err
+	}
+	if in.ID != id {
+		return in, os.ErrInvalid
+	}
+	return in, nil
+}
+
+func (in Intent) snapshotOwner(file string) (Intent, error) {
+	if in.activeAtRead || in.Ended || in.Held || !in.Counts || in.Sent {
+		return in, nil
+	}
+	in.otherActiveAtRead = in.InFlight()
+	if in.otherActiveAtRead {
+		return in, nil
+	}
+	if !in.OwnerLock && in.PID != os.Getpid() && processAlive(in.PID) {
+		// A PID or wall-clock comparison cannot prove that the original
+		// writer sent nothing. Keep its outcome unknown.
+		in.Counts = false
+		return in, nil
+	}
+	// The owner may have marked the write and exited after the first read.
+	// Only its final receipt can establish that nothing was sent.
+	final, err := readReceipt(file, in.ID)
+	final.Dir = in.Dir
+	return final, err
 }
 
 // Settle removes the earlier intents of the same call as done: a later
@@ -472,12 +652,14 @@ func scan(dir string) (out []Intent, foreign []string) {
 // key was not known: no repeat settles it. Each record removed gets the
 // line out: what the call that settled it says of the cut one — the
 // caller's to tell (found with the id it made, removed, unknown).
-func Settle(dir string, done Intent, out history.Outcome) (kept []Intent) {
+// When sameProject is set, cleanup requires an admitted project and a known
+// matching key. A nil predicate preserves unrestricted settlement.
+func Settle(dir string, done Intent, out history.Outcome, sameProject func(string) bool) (kept []Intent) {
 	if out.CleanupPending || (done.Name == "" && done.Target == "") {
 		return nil
 	}
-	for _, in := range Pending(dir) {
-		if in.ID == done.ID || in.Tool != done.Tool || in.ProjectID != done.ProjectID {
+	for _, in := range PendingFor(dir, sameProject) {
+		if in.ID == done.ID || in.Tool != done.Tool || (sameProject == nil && in.ProjectID != done.ProjectID) {
 			continue
 		}
 		if in.Print != "" {
@@ -493,7 +675,7 @@ func Settle(dir string, done Intent, out history.Outcome) (kept []Intent) {
 		} else if in.Name != done.Name || in.Target != done.Target {
 			continue
 		}
-		if in.Key.Other(done.Key) {
+		if in.Key.Other(done.Key) || (sameProject != nil && !in.SameMaker(done.Key, done.KeyFingerprint)) {
 			kept = append(kept, in)
 			continue
 		}
@@ -501,7 +683,7 @@ func Settle(dir string, done Intent, out history.Outcome) (kept []Intent) {
 			continue
 		}
 		journal(in, out)
-		remove(dir, in.ID)
+		in.removeFiles()
 	}
 	return kept
 }
@@ -509,9 +691,9 @@ func Settle(dir string, done Intent, out history.Outcome) (kept []Intent) {
 // Close removes the intent in: what the call did is now known, and out
 // says it — the line of the journal is written first.
 func Close(in Intent, out history.Outcome) {
-	defer holdOpen(in.ID, false)
+	defer releaseOwner(in)
 	journal(in, out)
-	remove(in.Dir, in.ID)
+	in.removeFiles()
 }
 
 // journal writes the line of what is known now of the record in, before
@@ -532,6 +714,9 @@ func journal(in Intent, out history.Outcome) {
 		ProjectID: in.ProjectID, Zone: in.Zone, Name: in.Name, Target: in.Target,
 		CreateReceipt: out.CreateReceipt, Kind: out.Kind, Parent: out.Parent, ResourceID: out.ResourceID, Outcome: out.Result, Reason: out.Reason, OperationID: out.OperationID,
 		IntentID: in.ID, JobID: out.JobID, StateDir: stateDirOf(in.Dir), Key: in.Key}
+	if out.Kind == "disk" {
+		l.KeyFingerprint = in.KeyFingerprint
+	}
 	if err := appendLine(history.DirOf(in.Dir), l); err != nil {
 		config.Warn(i18n.Tf("the journal of changes in %s got no line of %s (%v); the call is as it answered",
 			"в журнал изменений %s не записана строка %s (%v); вызов — как он ответил", history.DirOf(in.Dir), in.Tool, err))
@@ -552,10 +737,16 @@ func stateDirOf(dir string) string {
 	return filepath.Dir(data)
 }
 
-// remove removes the record id of dir; an id not of evo's form removes
-// nothing.
-func remove(dir, id string) {
-	if path := recordPath(dir, id); path != "" {
+func (in Intent) removeFiles() {
+	remove(in.Dir, in.ID, ".json")
+	remove(in.Dir, in.ID, ".lock")
+}
+
+// remove accepts only an ID of evo's form. The suffix is supplied by the
+// caller, never read from a receipt.
+func remove(dir, id, suffix string) {
+	if validID(id) {
+		path := filepath.Join(dir, id+suffix)
 		// A concurrent read of the record by another call blocks the
 		// removal on Windows: it is retried (config.YieldingToReaders).
 		_ = config.YieldingToReaders(func() error { return os.Remove(path) })

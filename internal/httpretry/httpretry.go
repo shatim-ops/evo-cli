@@ -256,6 +256,14 @@ func IsOnce(ctx context.Context) bool {
 	return once
 }
 
+type noStatusRetriesKey struct{}
+
+// NoStatusRetries returns each HTTP response to the caller's retry loop.
+// Connection errors still follow the transport's replay policy.
+func NoStatusRetries(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noStatusRetriesKey{}, true)
+}
+
 type countedKey struct{}
 
 // noteWrite counts req when it is a write of a counting context, once: a
@@ -540,8 +548,9 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 // renewing is roundTrip with one more try of a refused token, renewed.
 func (t *Transport) renewing(req *http.Request, reads *readAttempts) (*http.Response, error) {
-	resp, err := t.roundTrip(req, reads)
-	if err != nil || resp.StatusCode != http.StatusUnauthorized || reads.exhausted() {
+	retryStatus := req.Context().Value(noStatusRetriesKey{}) == nil
+	resp, err := t.roundTrip(req, reads, retryStatus)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized || reads.exhausted() || !retryStatus {
 		return resp, err
 	}
 	// A refused token (answer has reported it) is tried once with the
@@ -560,10 +569,10 @@ func (t *Transport) renewing(req *http.Request, reads *readAttempts) (*http.Resp
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
-	return t.roundTrip(again, reads)
+	return t.roundTrip(again, reads, retryStatus)
 }
 
-func (t *Transport) roundTrip(req *http.Request, reads *readAttempts) (*http.Response, error) {
+func (t *Transport) roundTrip(req *http.Request, reads *readAttempts, retryStatus bool) (*http.Response, error) {
 	backoff := t.Backoff
 	if backoff <= 0 {
 		backoff = time.Second
@@ -610,7 +619,7 @@ func (t *Transport) roundTrip(req *http.Request, reads *readAttempts) (*http.Res
 					resp.StatusCode == http.StatusServiceUnavailable ||
 					resp.StatusCode == http.StatusGatewayTimeout ||
 					slices.Contains(t.Policy.ReadStatuses, resp.StatusCode)))
-			if !retry || last {
+			if !retry || last || !retryStatus {
 				return answer(req, resp), nil
 			}
 			if d, ok := retryAfter(resp.Header.Get("Retry-After")); ok && !t.Policy.BackoffOnly {

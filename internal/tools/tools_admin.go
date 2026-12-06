@@ -172,20 +172,19 @@ var OrgProjectsURL = "https://organization.api.cloud.ru/v3/projects"
 // (it was NOT_FOUND, exit 4, from "user not found" in the message). Only
 // 400/403/404 are that case: a 401, a 429 or a 5xx is a failure of the
 // call (orgHTTPError), not a property of the key. A project-bound registry
-// (SetProjectBound) lists the active project only.
+// (SetProjectBound) lists accessible projects admitted by its policy.
 func (s *Registry) handleOrgProjects(ctx context.Context, args map[string]any) (string, bool) {
-	eng, err := s.engineFor(ctx, nil)
+	eng, active, err := s.diagnosticEngine(nil)
 	if err != nil {
-		return failed(ctx, err, nil), true
+		return failed(ctx, s.diagnosticError(err), nil), true
 	}
 	// Only a refusal of the first page says the key cannot list projects;
 	// one of a later page is a failure of the call.
 	raw, laterPage, err := orgProjectPages(ctx, eng.Auth)
 	var he *adminHTTPError
 	if errors.As(err, &he) && (laterPage || he.Status != http.StatusBadRequest && he.Status != http.StatusForbidden && he.Status != http.StatusNotFound) {
-		return failed(ctx, orgHTTPError(he), nil), true
+		return failed(ctx, s.diagnosticError(orgHTTPError(he)), nil), true
 	}
-	active := eng.Config.ProjectID
 	if errors.As(err, &he) {
 		hint := "Not an error: the key works in the active project (whoami). Pass project_id where a tool takes one."
 		if active == "" {
@@ -202,17 +201,16 @@ func (s *Registry) handleOrgProjects(ctx context.Context, args map[string]any) (
 		}), false
 	}
 	if err != nil {
-		return failed(ctx, err, nil), true
+		return failed(ctx, s.diagnosticError(err), nil), true
 	}
 	out := make([]map[string]any, 0, len(raw))
 	for _, p := range raw {
-		// Bound to its project (SetProjectBound), the registry names no
-		// other project of the organization.
+		// An unidentified row makes the bounded list incomplete.
 		id, _ := p["id"].(string)
 		if s.projectBound && strings.TrimSpace(id) == "" {
 			return failed(ctx, pager.Incomplete(i18n.T("project without an ID", "проект без ID")), nil), true
 		}
-		if s.projectBound && id != active {
+		if !s.admitRecordProject(id) {
 			continue
 		}
 		out = append(out, map[string]any{

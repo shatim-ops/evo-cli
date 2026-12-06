@@ -135,10 +135,11 @@ func newAgentSetupCmd() *cobra.Command {
 		Long:  agentSetupHelp(),
 		Example: `  evo agent setup --client claude-code --dry-run
   evo agent setup --client cursor --scope user --yes
+  evo agent setup --client opencode --skill
   evo agent setup --client codex --toolsets deploy,vm,vpc,k8s
-  evo agent setup --client claude-code --skill
   evo agent setup --client gigaagent
-  evo agent setup --client vscode --http http://127.0.0.1:8080/mcp`,
+  evo agent setup --client vscode --http http://127.0.0.1:8080/mcp
+  evo agent setup --print json`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			o.readOnlySet = cmd.Flags().Changed("read-only")
@@ -207,7 +208,22 @@ when there is no key at all).
 Clients and their files (--scope project, the default; --scope user, the
 default for codex):
 %s
-Another client: --print json or --print toml prints the entry, writes nothing.
+
+Another client: --print json or --print toml prints a valid document on stdout
+and writes nothing. Without --client, --print json uses the common
+mcpServers.<name> schema ({"command": "evo", "args": [...]}), and --print toml
+uses [mcp_servers.<name>]. With --client <client>, --print in that client's
+format (json, or toml for codex) prints its own schema; in the other format it
+places that client's entry fields (including a full path or transport type)
+under mcpServers.<name> or [mcp_servers.<name>]:
+  mcpServers.<name>    "command" + "args"                      (--print json)
+  servers.<name>       "type": "stdio", "command" + "args"     (--client vscode --print json)
+  mcp.servers.<name>   "type": "local", "command": [cmd, ...]  (--client opencode --print json)
+  [mcp_servers.<name>] command + args in TOML                  (--print toml)
+If your client uses another schema, keep the same command and arguments
+(--profile, mcp, --read-only, --toolsets) and place them under the root key,
+transport type and command form (string command + args array, or one command
+array) that your client expects.
 
 The agent sees the groups %s
 unless --toolsets says otherwise (all: every group). --read-only, the default
@@ -234,7 +250,22 @@ leaves the client's evo entry as it is (a server set up with other toolsets).`,
 Клиенты и их файлы (--scope project — по умолчанию; --scope user — по
 умолчанию у codex):
 %s
-Другой клиент: --print json или --print toml печатает запись и ничего не пишет.
+
+Другой клиент: --print json или --print toml печатает готовый документ в stdout
+и ничего не пишет на диск. Без --client флаг --print json выводит общую схему
+mcpServers.<имя> ({"command": "evo", "args": [...]}), а --print toml —
+[mcp_servers.<имя>]. С --client <клиент> флаг --print в родном формате клиента
+(json, а у codex — toml) печатает его собственную схему; в другом формате
+помещает поля записи этого клиента (включая полный путь или тип транспорта) в
+общую секцию mcpServers.<имя> или [mcp_servers.<имя>]:
+  mcpServers.<имя>     "command" + "args"                      (--print json)
+  servers.<имя>        "type": "stdio", "command" + "args"     (--client vscode --print json)
+  mcp.servers.<имя>    "type": "local", "command": [cmd, ...]  (--client opencode --print json)
+  [mcp_servers.<имя>]  command + args в TOML                   (--print toml)
+Если у клиента своя схема, сохраните команду и все аргументы (--profile, mcp,
+--read-only, --toolsets) и перенесите их в обёртку, поле типа транспорта и
+форму команды (строка command + массив args либо единый массив command),
+которые ждёт ваш клиент.
 
 Агент видит группы %s,
 если --toolsets не задаёт другие (all — все группы).
@@ -253,16 +284,22 @@ skill'): .claude/skills/evo/SKILL.md для claude-code, раздел AGENTS.md
 		strings.TrimRight(rows.String(), "\n"), strings.Join(defaultToolsets, ","), envBearerToken)
 }
 
-// shown is the file as the help names it: relative to the project, under ~
-// or the user configuration directory.
+// shown is the file as the help names it: relative to the project, under ~,
+// ~/.config or the user configuration directory.
 func (f clientFile) shown() string {
+	rel := f.rel
+	if strings.HasSuffix(rel, ".json") && f.alt == rel+"c" {
+		rel += "(c)"
+	}
 	switch f.base {
 	case inHome:
-		return "~/" + f.rel
+		return "~/" + rel
+	case inXDGConfig:
+		return "~/.config/" + rel
 	case inUserConfig:
-		return i18n.T("<user config dir>/", "<каталог настроек>/") + f.rel
+		return i18n.T("<user config dir>/", "<каталог настроек>/") + rel
 	}
-	return f.rel
+	return rel
 }
 
 // agentServer is the server the entry starts or reaches, and how.
@@ -315,9 +352,10 @@ func (o agentSetupOptions) server(c agentClient) (agentServer, error) {
 
 // releasedEntry tells the client's file whose evo entry is the one the
 // released evo wrote with the same options and its default groups; nil
-// when the entry does not name the groups (--http).
+// when the client had no entry in that release or the entry does not name
+// the groups (--http).
 func (c agentClient) releasedEntry(s agentServer) func(old []byte) bool {
-	if s.spec.url != "" || !slices.Equal(s.toolsets, defaultToolsets) {
+	if !c.legacyDefault || s.spec.url != "" || !slices.Equal(s.toolsets, defaultToolsets) {
 		return nil
 	}
 	s.toolsets = releasedDefaultToolsets
@@ -382,11 +420,18 @@ func (c agentClient) scopeFor(scope string) (agentScope, error) {
 // agentTarget is a file the setup writes, and how evo's part goes in.
 type agentTarget struct {
 	path string
+	// shadowed is a paired base file in the same directory (e.g. opencode.json
+	// beside opencode.jsonc) whose active evo entry is consulted when path has
+	// no evo entry yet, and rechecked before writing.
+	shadowed    string
+	altGuard    string
+	mergePaired func(target, base []byte, baseExists bool) (agentconf.PairedResult, bool, error)
 	// mode is the mode of a new file: 0600 for a client's configuration
 	// (the user may add a token to it), 0644 for the rules, a file of the
 	// project like any other. A file that is there keeps its own.
-	mode  fs.FileMode
-	merge func(old []byte) (agentconf.Result, error)
+	mode   fs.FileMode
+	merge  func(old []byte) (agentconf.Result, error)
+	redact func(data []byte) []byte
 	// generated: evo's part is generated by evo (the rules), so a newer
 	// one replaces it without --force, after the diff and consent; an evo
 	// entry of a client's file may be the user's choice.
@@ -399,22 +444,36 @@ type agentTarget struct {
 // agentChange is a target as read, with evo's part put in.
 type agentChange struct {
 	agentTarget
-	old    []byte
-	exists bool
-	perm   fs.FileMode
-	result agentconf.Result
+	old          []byte
+	exists       bool
+	perm         fs.FileMode
+	result       agentconf.Result
+	shadowOld    []byte
+	shadowExists bool
+	shadowCopied bool
+	shadowPath   string
+	shadowPlain  []byte
 }
 
 func runAgentSetup(cmd *cobra.Command, o agentSetupOptions) error {
-	c, ok := lookupClient(o.client)
+	var c agentClient
+	var ok bool
+	if o.client == "" && o.print != "" {
+		if o.print != string(formatJSON) && o.print != string(formatTOML) {
+			return clerrors.New(clerrors.CodeUsage, i18n.T("--print: json or toml", "--print: json или toml"), "")
+		}
+		c, ok = genericClient(configFormat(o.print)), true
+	} else {
+		c, ok = lookupClient(o.client)
+	}
 	if !ok {
 		msg := i18n.T("--client is required", "нужен --client")
 		if o.client != "" {
 			msg = i18n.T("unknown client", "неизвестный клиент")
 		}
 		return clerrors.New(clerrors.CodeUsage, msg,
-			i18n.Tf("Clients: %s. Another one: --client cursor --print json gives the common mcpServers form.",
-				"Клиенты: %s. Для другого клиента: --client cursor --print json даёт общий формат mcpServers.", strings.Join(clientNames(), ", ")))
+			i18n.Tf("Clients: %s. Another one: --print json gives the common mcpServers form, --print toml gives [mcp_servers] (see --help for other schemas).",
+				"Клиенты: %s. Для другого клиента: --print json даёт общую схему mcpServers, --print toml — [mcp_servers] (другие схемы — в --help).", strings.Join(clientNames(), ", ")))
 	}
 	if o.skillOnly && o.force {
 		return clerrors.New(clerrors.CodeUsage, i18n.T("--skill-only leaves the client's entry, --force replaces it", "--skill-only оставляет запись клиента, а --force её заменяет"),
@@ -449,7 +508,19 @@ func runAgentSetup(cmd *cobra.Command, o agentSetupOptions) error {
 			return clerrors.New(clerrors.CodeUsage, i18n.T("--skill writes a file, --print writes none", "--skill пишет файл, а --print не пишет ничего"),
 				i18n.T("Print the rules with 'evo agent skill'.", "Правила печатает 'evo agent skill'."))
 		}
-		return printAgentEntry(cmd, printer, c, srv, format)
+		if o.scope != "" {
+			if o.scope != string(scopeProject) && o.scope != string(scopeUser) {
+				return clerrors.New(clerrors.CodeUsage, i18n.T("--scope: project or user", "--scope: project или user"), "")
+			}
+			if c.name != "" && len(c.config) > 0 {
+				if _, hasScope := c.config[agentScope(o.scope)]; !hasScope {
+					return clerrors.New(clerrors.CodeUsage,
+						i18n.Tf("%s has no %s configuration", "у %s нет настроек уровня %s", c.title, o.scope),
+						i18n.Tf("Leave out --scope, or print the entry without --scope: --print %s", "Уберите --scope или напечатайте запись без --scope: --print %s", format))
+				}
+			}
+		}
+		return printAgentEntry(cmd, printer, c, srv, format, o.scope)
 	}
 
 	scope, err := c.scopeFor(o.scope)
@@ -509,15 +580,19 @@ func runAgentSetup(cmd *cobra.Command, o agentSetupOptions) error {
 		}
 	}
 	if changed {
-		printer.Hint(i18n.Tf("Restart %s or reload its MCP servers to pick up the change.",
-			"Перезапустите %s или перечитайте его MCP-серверы, чтобы изменение вступило в силу.", c.title))
+		if reload := i18n.T(c.reloadEN, c.reloadRU); reload != "" {
+			printer.Hint(reload)
+		} else {
+			printer.Hint(i18n.Tf("Restart %s or reload its MCP servers to pick up the change.",
+				"Перезапустите %s или перечитайте его MCP-серверы, чтобы изменение вступило в силу.", c.title))
+		}
 	}
-	agentHints(printer, c, srv, placeholder)
+	agentHints(printer, c, srv, placeholder, c.format)
 	return nil
 }
 
 // printAgentEntry prints the client's entry in format and writes nothing.
-func printAgentEntry(cmd *cobra.Command, printer *output.Printer, c agentClient, srv agentServer, format string) error {
+func printAgentEntry(cmd *cobra.Command, printer *output.Printer, c agentClient, srv agentServer, format, scope string) error {
 	if format != string(formatJSON) && format != string(formatTOML) {
 		return clerrors.New(clerrors.CodeUsage, i18n.T("--print: json or toml", "--print: json или toml"), "")
 	}
@@ -525,13 +600,111 @@ func printAgentEntry(cmd *cobra.Command, printer *output.Printer, c agentClient,
 	doc := c.render(configFormat(format), entry)
 	if printer.IsJSON() {
 		// One JSON document on stdout, whatever the format printed.
-		return printer.JSON(map[string]string{"client": c.name, "format": format, "config": string(doc)})
+		out := map[string]string{"format": format, "config": string(doc)}
+		if c.name != "" {
+			out["client"] = c.name
+		}
+		return printer.JSON(out)
 	}
 	if _, err := cmd.OutOrStdout().Write(doc); err != nil {
 		return err
 	}
-	agentHints(printer, c, srv, placeholder)
+	if len(c.config) > 0 {
+		printClientFilesHint(printer, c, scope, configFormat(format))
+	} else if c.name != "" && configFormat(format) != c.format {
+		printer.Hint(i18n.Tf(
+			"%s reads mcp.json in %s (pass --print %s for a ready block, or translate the %s entry above into JSON).",
+			"%s читает mcp.json в формате %s (готовый блок даёт --print %s; запись %s выше нужно перевести в JSON).",
+			c.title, c.format, c.format, format))
+	}
+	printSchemaTranslationHint(printer, c, srv, format)
+	agentHints(printer, c, srv, placeholder, configFormat(format))
 	return nil
+}
+
+// printSchemaTranslationHint explains how to adapt the printed generic entry
+// (stdio or remote HTTP) for clients that use another configuration schema.
+func printSchemaTranslationHint(printer *output.Printer, c agentClient, srv agentServer, format string) {
+	isGenericJSON := format == string(formatJSON) && (c.name == "" || (c.servers == sharedServers[formatJSON] && c.name != "gigaagent"))
+	isGenericTOML := format == string(formatTOML) && c.name == ""
+	if !isGenericJSON && !isGenericTOML {
+		return
+	}
+	if srv.spec.url != "" {
+		if isGenericJSON {
+			printer.Hint(i18n.Tf(
+				"For a client with another remote schema, keep the same URL and token variable: servers.<name> with \"type\": \"http\" and \"${env:%s}\" (--client vscode --print json), mcp.servers.<name> with \"type\": \"remote\", \"oauth\": false and \"{env:%s}\" (--client opencode --print json), or [mcp_servers.<name>] with url and bearer_token_env_var (--print toml).",
+				"Для клиента с другой схемой сервера по HTTP сохраните URL и переменную токена: servers.<имя> с \"type\": \"http\" и \"${env:%s}\" (--client vscode --print json), mcp.servers.<имя> с \"type\": \"remote\", \"oauth\": false и \"{env:%s}\" (--client opencode --print json) или [mcp_servers.<имя>] с полями адреса и переменной токена (--print toml).",
+				envBearerToken, envBearerToken))
+			return
+		}
+		printer.Hint(i18n.Tf(
+			"For a client with another remote schema, keep the same URL and token variable: mcpServers.<name> with \"type\": \"http\" and Authorization header (--print json), servers.<name> with \"${env:%s}\" (--client vscode --print json), or mcp.servers.<name> with \"type\": \"remote\", \"oauth\": false and \"{env:%s}\" (--client opencode --print json).",
+			"Для клиента с другой схемой сервера по HTTP сохраните URL и переменную токена: mcpServers.<имя> с \"type\": \"http\" и заголовком авторизации (--print json), servers.<имя> с \"${env:%s}\" (--client vscode --print json) или mcp.servers.<имя> с \"type\": \"remote\", \"oauth\": false и \"{env:%s}\" (--client opencode --print json).",
+			envBearerToken, envBearerToken))
+		return
+	}
+	if isGenericJSON {
+		printer.Hint(i18n.T(
+			"For a client with another schema, keep the same command and arguments: servers.<name> with \"type\": \"stdio\" (--client vscode --print json), mcp.servers.<name> with \"type\": \"local\" and \"command\": [cmd, ...] (--client opencode --print json), or [mcp_servers.<name>] (--print toml).",
+			"Для клиента с другой схемой сохраните команду и аргументы: servers.<имя> с \"type\": \"stdio\" (--client vscode --print json), mcp.servers.<имя> с \"type\": \"local\" и \"command\": [команда, ...] (--client opencode --print json) или [mcp_servers.<имя>] (--print toml)."))
+		return
+	}
+	printer.Hint(i18n.T(
+		"For a client with another schema, keep the same command and arguments: mcpServers.<name> (--print json), servers.<name> with \"type\": \"stdio\" (--client vscode --print json), or mcp.servers.<name> with \"type\": \"local\" and \"command\": [cmd, ...] (--client opencode --print json).",
+		"Для клиента с другой схемой сохраните команду и аргументы: mcpServers.<имя> (--print json), servers.<имя> с \"type\": \"stdio\" (--client vscode --print json) или mcp.servers.<имя> с \"type\": \"local\" и \"command\": [команда, ...] (--client opencode --print json)."))
+}
+
+// printClientFilesHint names the actual configuration file(s) of a known client
+// when its entry is printed instead of written, or explains when the client has
+// no build and no local configuration file on this operating system.
+func printClientFilesHint(p *output.Printer, c agentClient, scope string, printed configFormat) {
+	if len(c.files()) == 0 {
+		if printed == c.format {
+			p.Hint(i18n.Tf("%s has no build or local configuration file on %s (it runs on %s).",
+				"У %s нет сборки и локального файла настроек для %s (работает на %s).", c.title, hostOS, c.systemNames()))
+		} else {
+			p.Hint(i18n.Tf("%s has no build or local configuration file on %s (it runs on %s, in %s); the entry above uses the %s form.",
+				"У %s нет сборки и локального файла настроек для %s (работает на %s, формат %s); выше напечатана форма %s.", c.title, hostOS, c.systemNames(), c.format, printed))
+		}
+		return
+	}
+	resolve := func(f clientFile) string {
+		if path, err := f.path(); err == nil {
+			return path
+		}
+		return f.shown()
+	}
+	if scope != "" {
+		target := resolve(c.config[agentScope(scope)])
+		if printed == c.format {
+			p.Hint(i18n.Tf("%s reads %s.", "%s читает %s.", c.title, target))
+		} else {
+			p.Hint(i18n.Tf("%s reads %s (%s); the entry above uses the %s form.",
+				"%s читает %s (%s); выше напечатана форма %s.", c.title, target, c.format, printed))
+		}
+		return
+	}
+	project, hasProject := c.config[scopeProject]
+	user, hasUser := c.config[scopeUser]
+	switch {
+	case hasProject && hasUser && printed == c.format:
+		p.Hint(i18n.Tf("%s reads %s (project) or %s (user).",
+			"%s читает %s (проект) или %s (пользователь).", c.title, resolve(project), resolve(user)))
+	case hasProject && hasUser:
+		p.Hint(i18n.Tf("%s reads %s (project) or %s (user) in %s; the entry above uses the %s form.",
+			"%s читает %s (проект) или %s (пользователь) в формате %s; выше напечатана форма %s.", c.title, resolve(project), resolve(user), c.format, printed))
+	case hasUser && printed == c.format:
+		p.Hint(i18n.Tf("%s reads %s.", "%s читает %s.", c.title, resolve(user)))
+	case hasUser:
+		p.Hint(i18n.Tf("%s reads %s (%s); the entry above uses the %s form.",
+			"%s читает %s (%s); выше напечатана форма %s.", c.title, resolve(user), c.format, printed))
+	case hasProject && printed == c.format:
+		p.Hint(i18n.Tf("%s reads %s.", "%s читает %s.", c.title, resolve(project)))
+	case hasProject:
+		p.Hint(i18n.Tf("%s reads %s (%s); the entry above uses the %s form.",
+			"%s читает %s (%s); выше напечатана форма %s.", c.title, resolve(project), c.format, printed))
+	}
 }
 
 // applyAgentChanges writes the changes that change something, after the
@@ -544,11 +717,22 @@ func applyAgentChanges(cmd *cobra.Command, printer *output.Printer, c agentClien
 	var pending []agentChange
 	var lines []string
 	var details []map[string]string
-	var conflict string
-	for _, ch := range changes {
+	var conflict, conflictTarget string
+	for i := range changes {
+		ch := &changes[i]
 		diff := ch.diff()
 		switch {
 		case ch.result.State == agentconf.Same:
+			continue
+		case ch.shadowPath != "" && !force && !ch.generated:
+			if conflict == "" {
+				conflict = ch.shadowPath
+				conflictTarget = ch.path
+			}
+			if !printer.IsJSON() {
+				refusalDiff := ch.diffTo(ch.shadowPlain)
+				fmt.Fprintln(cmd.ErrOrStderr(), strings.Join(refusalDiff, "\n"))
+			}
 			continue
 		case ch.result.State == agentconf.Replaced && !force && !ch.generated:
 			if conflict == "" {
@@ -559,13 +743,17 @@ func applyAgentChanges(cmd *cobra.Command, printer *output.Printer, c agentClien
 			}
 			continue
 		}
-		pending = append(pending, ch)
+		pending = append(pending, *ch)
 		lines = append(lines, diff...)
 		details = append(details, map[string]string{"path": ch.path, "status": ch.status(), "diff": strings.Join(diff, "\n")})
 	}
 	if conflict != "" {
+		msg := i18n.Tf("%s already holds a different evo entry", "в %s уже есть другая запись evo", conflict)
+		if conflictTarget != "" {
+			msg = i18n.Tf("%s already holds a different evo entry (target file: %s)", "в %s уже есть другая запись evo (целевой файл: %s)", conflict, conflictTarget)
+		}
 		return false, clerrors.New(clerrors.CodeUsage,
-			i18n.Tf("%s already holds a different evo entry", "в %s уже есть другая запись evo", conflict),
+			msg,
 			i18n.T("The client's entry is left as it is. To write only the rules of evo for the agent: --skill-only. To replace the entry with the one the diff shows: --force (--dry-run --force to see it again).",
 				"Запись клиента не тронута. Поставить только правила работы с evo для агента — --skill-only. Заменить запись на ту, что в diff, — --force (--dry-run --force — посмотреть ещё раз)."))
 	}
@@ -599,11 +787,28 @@ func applyAgentChanges(cmd *cobra.Command, printer *output.Printer, c agentClien
 // own, the cards of the groups the agent sees (toolsets; nil: every group)
 // in cards/ next to it (#515, layer B).
 func (c agentClient) targets(scope agentScope, e agentconf.Entry, rules *cobra.Command, readOnly bool, toolsets []string) ([]agentTarget, error) {
-	path, err := c.files()[scope].path()
+	path, shadowed, altGuard, err := c.files()[scope].paths()
 	if err != nil {
 		return nil, err
 	}
-	out := []agentTarget{{path: path, mode: 0o600, merge: func(old []byte) (agentconf.Result, error) { return c.merge(old, e) }}}
+	first := agentTarget{
+		path:     path,
+		shadowed: shadowed,
+		altGuard: altGuard,
+		mode:     0o600,
+		merge:    func(old []byte) (agentconf.Result, error) { return c.merge(old, e) },
+	}
+	if shadowed != "" {
+		first.mergePaired = func(target, base []byte, baseExists bool) (agentconf.PairedResult, bool, error) {
+			return c.mergePaired(target, base, baseExists, e)
+		}
+	}
+	if c.format == formatJSON {
+		first.redact = func(data []byte) []byte {
+			return agentconf.RedactJSONSecrets(data, c.servers, mcpServerName, c.comments)
+		}
+	}
+	out := []agentTarget{first}
 	if rules == nil {
 		return out, nil
 	}
@@ -658,15 +863,72 @@ func readChange(t agentTarget) (agentChange, error) {
 	if t.released != nil && t.released(body) {
 		t.generated = true
 	}
-	r, err := t.merge(body)
-	if err != nil {
+	wrapFileErr := func(path string, err error) error {
 		var fe *agentconf.FileError
 		if stderrors.As(err, &fe) {
-			return agentChange{}, clerrors.Wrap(clerrors.CodeConfigInvalid, t.path+": "+fe.Error(),
+			return clerrors.Wrap(clerrors.CodeConfigInvalid, path+": "+fe.Error(),
 				i18n.T("The file is left as it is: fix it, or print the entry with --print and add it by hand.",
 					"Файл не изменён: исправьте его или напечатайте запись с --print и добавьте вручную."), err)
 		}
-		return agentChange{}, err
+		return err
+	}
+	if t.shadowed != "" && t.mergePaired != nil {
+		sOld, sPerm, sExists, err := readUserFile(t.shadowed)
+		if err != nil {
+			return agentChange{}, agentFileError(t.shadowed, err)
+		}
+		sBody, _ := bytes.CutPrefix(sOld, []byte(utf8BOM))
+		pr, fromBase, err := t.mergePaired(body, sBody, sExists)
+		if err != nil {
+			errPath := t.path
+			if fromBase {
+				errPath = t.shadowed
+			}
+			return agentChange{}, wrapFileErr(errPath, err)
+		}
+		if pr.BaseSame {
+			sameTarget := t
+			sameTarget.path = t.shadowed
+			return agentChange{
+				agentTarget: sameTarget,
+				old:         sOld,
+				exists:      true,
+				result:      agentconf.Result{Data: sOld, State: agentconf.Same},
+			}, nil
+		}
+		r := pr.Result
+		if bom {
+			r.Data = append([]byte(utf8BOM), r.Data...)
+		}
+		if pr.BaseConflict && pr.BaseCopiedKeys {
+			perm = tightenPerm(perm, sPerm)
+			if pr.BaseCopiedEnv {
+				perm &= 0o600
+			}
+		}
+		ch := agentChange{
+			agentTarget:  t,
+			old:          old,
+			exists:       exists,
+			perm:         perm,
+			result:       r,
+			shadowOld:    sOld,
+			shadowExists: sExists,
+			shadowCopied: pr.BaseConflict && pr.BaseCopiedKeys,
+		}
+		if pr.BaseConflict {
+			ch.shadowPath = t.shadowed
+			plain := pr.PlainData
+			if bom {
+				plain = append([]byte(utf8BOM), plain...)
+			}
+			ch.shadowPlain = plain
+		}
+		return ch, nil
+	}
+	r, err := t.merge(body)
+	if err != nil {
+		return agentChange{}, wrapFileErr(t.path, err)
 	}
 	if bom {
 		r.Data = append([]byte(utf8BOM), r.Data...)
@@ -698,7 +960,24 @@ func readUserFile(path string) ([]byte, fs.FileMode, bool, error) {
 	return data, st.Mode().Perm(), true, err
 }
 
-func (ch agentChange) diff() []string { return agentconf.Diff(ch.path, ch.old, ch.result.Data) }
+func (ch agentChange) diff() []string {
+	return ch.diffTo(ch.result.Data)
+}
+
+func (ch agentChange) diffTo(next []byte) []string {
+	old := ch.old
+	if ch.redact != nil {
+		old = ch.redact(old)
+		next = ch.redact(next)
+	}
+	return agentconf.Diff(ch.path, old, next)
+}
+
+// tightenPerm restricts target's group/other permission bits so copying user
+// fields from source never widens file access beyond source.
+func tightenPerm(target, source fs.FileMode) fs.FileMode {
+	return (target & 0o700) | (target & source & 0o077)
+}
 
 // status is what happens to the file: created, added (the entry, to a file
 // that was there), replaced, unchanged.
@@ -739,7 +1018,27 @@ func (ch agentChange) write() error {
 		return fmt.Errorf(i18n.T("%s changed while evo waited for the answer, nothing was written to it: run the command again",
 			"%s изменился, пока evo ждал ответа, в него ничего не записано: повторите команду"), ch.path)
 	}
-	return config.WriteFileAtomic(ch.path, ch.result.Data, ch.perm)
+	writePerm := ch.perm
+	if ch.shadowed != "" {
+		sNow, sPerm, sExists, err := readUserFile(ch.shadowed)
+		if err != nil {
+			return agentFileError(ch.shadowed, err)
+		}
+		if sExists != ch.shadowExists || !bytes.Equal(sNow, ch.shadowOld) {
+			return fmt.Errorf(i18n.T("%s changed while evo waited for the answer, nothing was written to %s: run the command again",
+				"%s изменился, пока evo ждал ответа, в %s ничего не записано: повторите команду"), ch.shadowed, ch.path)
+		}
+		if ch.shadowCopied {
+			writePerm = tightenPerm(writePerm, sPerm)
+		}
+	}
+	if ch.altGuard != "" {
+		if _, err := os.Lstat(ch.altGuard); !stderrors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf(i18n.T("%s changed while evo waited for the answer, nothing was written to %s: run the command again",
+				"%s изменился, пока evo ждал ответа, в %s ничего не записано: повторите команду"), ch.altGuard, ch.path)
+		}
+	}
+	return config.WriteFileAtomic(ch.path, ch.result.Data, writePerm)
 }
 
 // pathEvoWarning is the warning about the evo the client starts from its
@@ -770,7 +1069,7 @@ func pathEvoWarning() string {
 // agentHints tell what the entry needs beyond the file: the server of an
 // HTTP entry and its token, the groups the agent sees, the boundary of a
 // read-only server, the client's note.
-func agentHints(p *output.Printer, c agentClient, s agentServer, placeholder bool) {
+func agentHints(p *output.Printer, c agentClient, s agentServer, placeholder bool, printed configFormat) {
 	name, _ := config.ProfileName(flagProfile)
 	if _, creds, _, err := config.LoadProfile(name); err == nil {
 		if w := loginKeyWarning(name, creds); w != "" {
@@ -793,6 +1092,15 @@ func agentHints(p *output.Printer, c agentClient, s agentServer, placeholder boo
 		}
 	} else {
 		p.Hint(toolsetsHint(s))
+	}
+	if c.name == "gigaagent" && printed != c.format {
+		p.Hint(i18n.T(
+			"Run 'evo configure' as the user the agent runs evo as (docs/mcp.md: the autonomous read-only agent).",
+			"Выполните 'evo configure' под тем пользователем, от имени которого агент запускает evo (docs/mcp.md, «Автономный агент только на чтение»)."))
+		return
+	}
+	if len(c.config) > 0 && len(c.files()) == 0 {
+		return
 	}
 	if note := i18n.T(c.noteEN, c.noteRU); note != "" {
 		p.Hint(note)

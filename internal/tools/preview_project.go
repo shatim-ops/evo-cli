@@ -10,6 +10,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // namedProject is the handler of a tool whose preview names the project
@@ -52,10 +53,28 @@ func (r *Registry) namedProject(t Tool, next Handler) Handler {
 		}
 		for _, a := range targets {
 			ids := a.values(args)
+			proven, hasTarget := targetOfCall(ctx, t.Name)
+			if hasTarget && proven.argument == a.name {
+				ids = []string{proven.id}
+			}
 			if len(ids) == 0 {
 				continue
 			}
-			project, note := r.targetProject(ctx, t, a, ids[0], args)
+			// A planner that verified the target card can supply its owner.
+			// A project from the profile still needs the target's lookup.
+			project, _ := at["project_id"].(string)
+			var note string
+			if at["project_from"] != engine.OriginResource || !isUUID(project) {
+				project, note = r.targetProject(ctx, t, a, ids[0], args)
+			}
+			if hasTarget && proven.argument == a.name && proven.id == ids[0] {
+				// A changed or unverified resource is no longer the one
+				// admitted to this call.
+				if projectscope.Canonical(project) != callProject(ctx) {
+					return errResult(notInProject(a.kind, ids[0])), true
+				}
+				project = callProject(ctx)
+			}
 			if provenance := r.journalProvenance(t.Name, project, ids[0]); provenance != nil {
 				at["provenance"] = provenance
 			}
@@ -72,7 +91,10 @@ func (r *Registry) namedProject(t Tool, next Handler) Handler {
 		if namesProject(m) {
 			return text, isErr
 		}
-		project := r.callProject(args)
+		project := callProject(ctx)
+		if project == "" {
+			project = r.callProject(args)
+		}
 		if project == "" {
 			return text, isErr
 		}
@@ -107,7 +129,7 @@ func (r *Registry) targetProject(ctx context.Context, t Tool, a idArg, id string
 	case project == "":
 		return "", i18n.Tf("not determined: the call's project does not hold %s %s, and its API names no project; the change goes to the project of that resource. Confirm only if you know whose resource it is; if the task names no project, ask the person",
 			"не определён: ресурса «%s» %s нет в проекте вызова, а его API проект не называет; изменение уйдёт в проект этого ресурса. Подтверждайте, только если знаете, чей это ресурс; если проект не назван в задаче — спросите человека", a.kind.what, id)
-	case project != r.callProject(args):
+	case !sameCallProject(ctx, project, r.callProject(args)):
 		return project, i18n.Tf("%s %s is in another project, not the call's; the change goes there. Confirm only if that is the project you mean; if the task names no project, ask the person",
 			"ресурс «%s» %s — в другом проекте, не в проекте вызова; изменение уйдёт туда. Подтверждайте, только если это нужный проект; если проект не назван в задаче — спросите человека", a.kind.what, id)
 	}

@@ -182,7 +182,6 @@ var inheritedErrorText = map[string]int{
 
 	"internal/tools/tools_stack.go\tRegistry.callTool\tmessage\t%s: unparseable result: %s": 1,
 	"internal/tools/tools_stack.go\tRegistry.callTool\tmessage\tunknown tool %q":            1,
-	"internal/tools/tools_stack.go\tRegistry.takenByName\tmessage\t%s answered without %q":  1,
 
 	"internal/tools/userkeys.go\tdescribeUserKeys\terror\t; not sent to the VM":                             1,
 	"internal/tools/userkeys.go\tdescribeUserKeys\terror\tline %d":                                          1,

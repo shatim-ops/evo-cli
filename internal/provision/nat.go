@@ -10,6 +10,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // NATTypePublicSNAT is the only nat_type the Cloud.ru Compute API accepts for a
@@ -36,7 +40,7 @@ type CreateNATGatewayRequest struct {
 // ListNATGateways lists SNAT gateways in a project.
 func (a *CloudRuAdapter) ListNATGateways(ctx context.Context, projectID string) ([]map[string]any, error) {
 	// Every page, as ListDisks.
-	return listRaw(a, ctx, "/api/v1/nat-gateways", projectID)
+	return listRaw(a, ctx, "/api/v1/nat-gateways", projectID, listComplete)
 }
 
 // CreateNATGateway creates a SNAT gateway and returns the raw API object (its
@@ -51,15 +55,19 @@ func (a *CloudRuAdapter) CreateNATGateway(ctx context.Context, req CreateNATGate
 	if req.ProjectID != "" {
 		path += "?project_id=" + url.QueryEscape(req.ProjectID)
 	}
-	resp, err := a.doWithRetry(ctx, http.MethodPost, path, body)
+	resp, err := a.doWithRetry(httpretry.Once(ctx), http.MethodPost, path, body)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
-	var m map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+	data, _, err := httpretry.ReadAPIResponse(resp.Request, resp, maxListBody)
+	if err != nil {
 		return nil, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, clierrors.Wrap(clierrors.CodeAPIError, i18n.T("could not read the gateway creation response", "не удалось разобрать ответ о создании шлюза"), hintUnexpectedFormat(), err)
 	}
 	return m, nil
 }

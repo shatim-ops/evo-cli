@@ -42,7 +42,7 @@ func (s *Registry) kubeconfigForCluster(ctx context.Context, clusterID string) (
 	if b, e := base64.StdEncoding.DecodeString(cfg); e == nil && len(b) > 0 {
 		plain = string(b)
 	}
-	keyID, secret := s.accessKey()
+	keyID, secret := s.accessKey(ctx)
 	if keyID == "" || secret == "" {
 		return "", errors.New(i18n.T("no Cloud.ru access key configured (evo configure, or CLOUDRU_KEY_ID/CLOUDRU_SECRET) — cannot mint a kube token",
 			"не задан ключ доступа Cloud.ru (evo configure или CLOUDRU_KEY_ID/CLOUDRU_SECRET): токен для кластера не получить"))

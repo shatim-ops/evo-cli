@@ -23,6 +23,12 @@ func TestTariffs_EveryResource(t *testing.T) {
 		t.Errorf("tariffs has %d entries, the resources are %d", len(tariffs), len(allResources))
 	}
 	for _, r := range allResources {
+		if r == ResourceSubnet {
+			if tariffs[r] != "https://cloud.ru/docs/subnets/ug/topics/pricing" {
+				t.Errorf("subnet pricing documentation: %q", tariffs[r])
+			}
+			continue
+		}
 		if u := tariffs[r]; !strings.HasPrefix(u, tariffsBase) || len(u) == len(tariffsBase) {
 			t.Errorf("%s: tariff %q, want a page under %s", r, u, tariffsBase)
 		}
@@ -35,7 +41,7 @@ func TestTariffs_EveryResource(t *testing.T) {
 // paid cluster was created (dogfood 1.2.1).
 func TestPrice_UnpricedLinksTariff(t *testing.T) {
 	for _, r := range []string{ResourcePGCluster, ResourceK8sCluster, ResourceK8sNodePool, ResourceK8sAddon, ResourceS3Bucket, ResourceDiskResize,
-		ResourceARRegistry, ResourceCAApp, ResourceKafka, ResourceLB, ResourceRedis, ResourceSNAT, ResourceDNSZone, ResourceS3Object} {
+		ResourceARRegistry, ResourceCAApp, ResourceKafka, ResourceLB, ResourceRedis, ResourceSNAT, ResourceS3Object} {
 		p := CreatePreview{Resource: r, Name: "x"}
 		p.Price()
 		if p.Cost != nil || p.TariffURL != tariffs[r] || !strings.Contains(p.CostNote, "tariff_url") || strings.Contains(p.CostNote, "no rate card") {
@@ -49,7 +55,7 @@ func TestPrice_UnpricedLinksTariff(t *testing.T) {
 	// A priced preview has no tariff link: the price is the answer.
 	p := CreatePreview{Resource: ResourceDisk, Disk: &deployplan.DiskSpec{SizeGB: 10, Type: "SSD"}}
 	p.Price()
-	if p.Cost == nil || p.TariffURL != "" || p.CostNote != costNote {
+	if p.Cost == nil || p.TariffURL != "" || !strings.HasPrefix(p.CostNote, costNote+".") || !strings.Contains(p.CostNote, "unavailable") {
 		t.Errorf("disk: cost %v, tariff %q, note %q", p.Cost, p.TariffURL, p.CostNote)
 	}
 }
@@ -60,7 +66,7 @@ func TestPrice_UnpricedLinksTariff(t *testing.T) {
 // person would take for the tariff's: a wrong link is worse than none
 // (release-plan 1.3, A5). Counted as billable (owner's decision 22.10). A stack points to stack_plan, its resources.
 func TestPrice_NoTariffLineSaysSo(t *testing.T) {
-	for r, want := range map[string]string{ResourceImage: noTariffLine, ResourceSecret: noTariffLine, ResourceSubnet: noTariffLine, ResourceVPC: noTariffLine,
+	for r, want := range map[string]string{ResourceImage: noTariffLine, ResourceSecret: noTariffLine, ResourceVPC: noTariffLine,
 		ResourceVPCRoute: noTariffLine, ResourcePGBackup: noTariffLine, ResourceTargetGroup: noTariffLine, ResourceStack: stackNotPriced} {
 		p := CreatePreview{Resource: r, Name: "x"}
 		p.Price()

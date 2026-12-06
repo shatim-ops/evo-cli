@@ -145,8 +145,7 @@ func (e *Engine) checkCloud(ctx context.Context, rec *state.DeploymentRecord) (C
 // Status displays the current deployment status: the local record and,
 // unless opts.NoRefresh, the VM's live state from one bounded GET.
 func (e *Engine) Status(ctx context.Context, opts StatusOptions) error {
-	statePath := state.DefaultPath(e.StateDir)
-	stateFile, err := state.Read(statePath)
+	stateFile, err := e.ReadDeploymentView()
 	if err != nil {
 		return err
 	}
@@ -175,6 +174,9 @@ func (e *Engine) Status(ctx context.Context, opts StatusOptions) error {
 		}
 	}
 
+	if e.DeploymentView != nil {
+		shown.ComposePath = ""
+	}
 	st := DeploymentStatus{DeploymentRecord: shown, AccessFile: config.VMAccessPath(active.VMAccessID(e.Config.ProjectID, e.Maker())), CloudCheck: check, OtherActiveVMs: OtherActiveVMs(stateFile)}
 	if e.Printer.IsJSON() {
 		return e.Printer.JSON(st)

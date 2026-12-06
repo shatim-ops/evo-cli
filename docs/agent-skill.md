@@ -131,8 +131,8 @@ of a group before its first change.
 | `ca` | `evo ca …` | 7 | 4 |
 | `cert` | `evo cert …` | 10 | 4 |
 | `deploy` | `evo deploy`, `evo deploy apply`, `evo deploy list`, `evo deploy plan`, `evo destroy`, `evo logs`, `evo status`, `evo vm delete`, `evo vpc close-ports`, `evo vpc open-ports` | 9 | 5 |
-| `disk` | `evo disk …` | 7 | 5 |
-| `dns` | `evo dns …` | 9 | 4 |
+| `disk` | `evo disk …` | 8 | 5 |
+| `dns` | `evo dns …` | 10 | 5 |
 | `iam` | `evo iam …` | 1 | 0 |
 | `image` | `evo image create`, `evo image delete`, `evo image get`, `evo image list`, `evo marketplace list` | 6 | 2 |
 | `k8s` | `evo k8s …` | 19 | 9 |

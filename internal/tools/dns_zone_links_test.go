@@ -8,11 +8,16 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 const (
@@ -125,5 +130,218 @@ func TestDNSZoneDelete_CancelledWaitIsAnError(t *testing.T) {
 	// started (FB160-14).
 	if m["reason"] != "INTERRUPTED" || m["id"] != dnsPrivZone || m["visibility"] == nil || m["operation_id"] != dnsDeleteOp {
 		t.Errorf("a cancelled wait: want INTERRUPTED with id, visibility and operation_id, got %s", text)
+	}
+}
+
+func dnsUnlinkFake(zone, op map[string]any) *apiFake {
+	api := dnsLinksFake("", "")
+	base := api.own
+	api.own = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/v1/privateZones/"+dnsPrivZone {
+			switch r.Method {
+			case http.MethodGet:
+				_ = json.NewEncoder(w).Encode(zone)
+				return true
+			case http.MethodPatch:
+				_ = json.NewEncoder(w).Encode(op)
+				return true
+			}
+		}
+		return base(w, r)
+	}
+	return api
+}
+
+func TestDNSZoneUnlink_RefusesUnsafeReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		field  string
+		value  any
+		reason string
+	}{
+		{"id", dnsMissing, "API_ERROR"},
+		{"readOnly", true, "USAGE"},
+		{"readOnly", "false", "API_ERROR"},
+		{"state", "updating", "USAGE"},
+		{"state", 1, "API_ERROR"},
+		{"linkedVpcIds", dnsLinkedVPC, "API_ERROR"},
+		{"linkedVpcIds", []any{dnsLinkedVPC, 1}, "API_ERROR"},
+		{"linkedVpcIds", []any{dnsLinkedVPC, "invalid"}, "API_ERROR"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			zone := map[string]any{"id": dnsPrivZone, "projectId": dbaasProject, "state": "ok", "linkedVpcIds": []string{dnsLinkedVPC}}
+			zone[tc.field] = tc.value
+			api := dnsUnlinkFake(zone, nil)
+			reg := apiFakeRegistry(t, api)
+			for _, confirmed := range []bool{false, true} {
+				m, body, isErr := callNamed(t, reg, "dns_zone_unlink", map[string]any{"zone_id": dnsPrivZone, "vpc_id": dnsLinkedVPC, "confirmed": confirmed})
+				if !isErr || m["reason"] != tc.reason {
+					t.Fatalf("confirmed=%v: got %s, want %s", confirmed, body, tc.reason)
+				}
+			}
+			for _, call := range api.calls {
+				if !strings.HasPrefix(call, "GET ") {
+					t.Errorf("unsafe replacement sent %s", call)
+				}
+			}
+		})
+	}
+}
+
+func TestDNSZoneUnlink_ProjectFromZone(t *testing.T) {
+	const read = "GET dns.api.cloud.ru/v1/privateZones/" + dnsPrivZone
+	for _, selected := range []string{dbaasProject, ""} {
+		for _, tc := range []struct {
+			name   string
+			fields map[string]any
+			reason string
+		}{
+			{"missing", nil, "API_ERROR"},
+			{"missing canonical field", map[string]any{"project_id": dbaasProject}, "API_ERROR"},
+			{"empty", map[string]any{"projectId": ""}, "API_ERROR"},
+			{"not a UUID", map[string]any{"projectId": "invalid"}, "API_ERROR"},
+			{"invalid canonical field", map[string]any{"projectId": 42, "project_id": dbaasProject}, "API_ERROR"},
+			{"invalid alias", map[string]any{"projectId": dbaasProject, "project_id": 42}, "API_ERROR"},
+			{"conflicting fields", map[string]any{"projectId": ownForeign, "project_id": dbaasProject}, "API_ERROR"},
+			{"selected project", map[string]any{"projectId": dbaasProject}, ""},
+			{"different project", map[string]any{"projectId": ownForeign}, ""},
+		} {
+			t.Run(selected+"/"+tc.name, func(t *testing.T) {
+				zone := map[string]any{"id": dnsPrivZone, "linkedVpcIds": []string{dnsLinkedVPC}}
+				maps.Copy(zone, tc.fields)
+				api := dnsUnlinkFake(zone, map[string]any{"id": dnsDeleteOp, "done": true})
+				reg := apiFakeRegistry(t, api)
+				eng, err := reg.newEngine(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				eng.Config.ProjectID = selected
+				reg.newEngine = func(map[string]any) (*engine.Engine, error) { return eng, nil }
+				args := map[string]any{"zone_id": dnsPrivZone, "vpc_id": dnsLinkedVPC}
+				reason := tc.reason
+				if reason == "" && selected != "" && selected != tc.fields["projectId"] {
+					reason = "NOT_FOUND"
+				}
+				for _, confirmed := range []bool{false, true} {
+					args["confirmed"] = confirmed
+					api.calls = nil
+					m, body, isErr := callNamed(t, reg, "dns_zone_unlink", args)
+					wantCalls := []string{read}
+					switch {
+					case reason != "":
+						if !isErr || m["reason"] != reason {
+							t.Fatalf("confirmed=%v: want %s, got %s", confirmed, reason, body)
+						}
+					case !confirmed:
+						if m["status"] != "confirmation_required" || m["project_id"] != tc.fields["projectId"] || m["project_from"] != "resource" || m["project_note"] != nil {
+							t.Fatalf("expected the owner from the private zone card: %s", body)
+						}
+					default:
+						wantCalls = append(wantCalls, "PATCH dns.api.cloud.ru/v1/privateZones/"+dnsPrivZone)
+						if isErr || m["status"] != "unlinked" {
+							t.Fatalf("confirmed unlink: %s", body)
+						}
+					}
+					if !slices.Equal(api.calls, wantCalls) {
+						t.Fatalf("confirmed=%v: calls %v, want %v", confirmed, api.calls, wantCalls)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestDNSZoneUnlink_PublicZone(t *testing.T) {
+	defer i18n.SetLang(i18n.Lang())
+	for _, scope := range []string{"unrestricted", "allow-project"} {
+		t.Run(scope, func(t *testing.T) {
+			publicReadable := true
+			api := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+				switch r.URL.Path {
+				case "/v1/publicZones":
+					_, _ = io.WriteString(w, `{"zones":[{"id":"`+dnsPrivZone+`"}]}`)
+				case "/v1/privateZones":
+					_, _ = io.WriteString(w, `{"zones":[]}`)
+				case "/v1/publicZones/" + dnsPrivZone:
+					if publicReadable {
+						_, _ = io.WriteString(w, `{"id":"`+dnsPrivZone+`","projectId":"`+dbaasProject+`"}`)
+						break
+					}
+					fallthrough
+				case "/v1/privateZones/" + dnsPrivZone:
+					http.Error(w, `{"message":"forbidden"}`, http.StatusForbidden)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+				return true
+			}}
+			reg := apiFakeRegistry(t, api)
+			if scope == "allow-project" {
+				reg.SetProjectPolicy(projectscope.New([]string{dbaasProject}))
+			}
+			args := map[string]any{"zone_id": dnsPrivZone, "vpc_id": dnsLinkedVPC}
+			for _, lang := range []string{i18n.EN, i18n.RU} {
+				i18n.SetLang(lang)
+				for _, confirmed := range []bool{false, true} {
+					args["confirmed"] = confirmed
+					m, body, isErr := callNamed(t, reg, "dns_zone_unlink", args)
+					want := i18n.T("Only private DNS zones have VPC links", "Связи с VPC есть только у приватных зон DNS")
+					if !isErr || m["reason"] != "USAGE" || !strings.Contains(body, want) {
+						t.Fatalf("lang=%s confirmed=%v: expected the public-zone refusal, got %s", lang, confirmed, body)
+					}
+				}
+			}
+			publicReadable = false
+			if m, body, isErr := callNamed(t, reg, "dns_zone_unlink", args); !isErr || m["reason"] != "API_ERROR" || m["access_denied"] != true {
+				t.Fatalf("a private-API refusal without a public card must keep its access error: %s", body)
+			}
+			for _, call := range api.calls {
+				if !strings.HasPrefix(call, "GET ") {
+					t.Errorf("refusal sent %s", call)
+				}
+			}
+		})
+	}
+}
+
+func TestDNSZoneUnlink_RereadsLinksAndReportsOperation(t *testing.T) {
+	zone := map[string]any{"id": dnsPrivZone, "projectId": dbaasProject, "state": "ok", "name": hostileName, "linkedVpcIds": []string{dnsLinkedVPC}}
+	op := map[string]any{"id": dnsDeleteOp, "done": false}
+	api := dnsUnlinkFake(zone, op)
+	reg := apiFakeRegistry(t, api)
+	args := map[string]any{"zone_id": dnsPrivZone, "vpc_id": dnsLinkedVPC}
+	preview, body, _ := callNamed(t, reg, "dns_zone_unlink", args)
+	markers, _ := preview["_untrusted"].([]any)
+	if preview["status"] != "confirmation_required" || !slices.Contains(markers, any("target")) {
+		t.Fatalf("unmarked preview: %s", body)
+	}
+	// Someone links a second VPC while the person reads the preview.
+	zone["linkedVpcIds"] = []string{dnsLinkedVPC, subnetOtherVP}
+	args["confirmed"] = true
+	out, body, isErr := callNamed(t, reg, "dns_zone_unlink", args)
+	markers, _ = out["_untrusted"].([]any)
+	next, _ := out["next_args"].(map[string]any)
+	if isErr || out["status"] != "unlinking" || out["next_tool"] != "dns_operation" || next["operation_id"] != dnsDeleteOp ||
+		!slices.Contains(markers, any("operation_id")) || !slices.Contains(markers, any("next_args")) {
+		t.Fatalf("pending operation: %s", body)
+	}
+	patch := "PATCH dns.api.cloud.ru/v1/privateZones/" + dnsPrivZone
+	if got := api.bodies[patch]; got != `{"linkedVpcIds":["`+subnetOtherVP+`"]}` {
+		t.Fatalf("PATCH sent %q", got)
+	}
+	zone["state"] = "updating"
+	previous := len(api.calls)
+	if m, body, isErr := callNamed(t, reg, "dns_zone_unlink", args); !isErr || m["reason"] != "USAGE" || slices.Contains(api.calls[previous:], patch) {
+		t.Fatalf("repeated pending unlink: %s, calls %v", body, api.calls[previous:])
+	}
+	zone["state"] = "ok"
+	op["done"], op["error"] = true, map[string]any{"code": 7, "message": hostileName}
+	out, body, isErr = callNamed(t, reg, "dns_zone_unlink", args)
+	markers, _ = out["_untrusted"].([]any)
+	if !isErr || out["reason"] != "API_ERROR" || out["operation_id"] != dnsDeleteOp || !slices.Contains(markers, any("error")) {
+		t.Fatalf("failed operation: %s", body)
+	}
+	if msg, _ := out["error"].(string); strings.ContainsAny(msg, "\r\n") || !strings.Contains(msg, quoteCloud(hostileName)) {
+		t.Errorf("operation error must keep the cloud message quoted on one line: %q", msg)
 	}
 }

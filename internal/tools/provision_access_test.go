@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -33,6 +34,30 @@ func privateVMConfig(t *testing.T) string {
 	}
 	t.Setenv(config.EnvConfigDir, root)
 	return root
+}
+
+func TestProvisionRetainsOtherProjectsWhenVMIsGone(t *testing.T) {
+	r, dir := faultToolsRegistry(t, &faultCloud{})
+	eng, err := r.newEngine(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const project = "00000000-0000-4000-8000-0000000000ab"
+	eng.Config.ProjectID = project
+	row := state.DeploymentRecord{ID: "existing", VMID: "existing", VMName: "web", ProjectID: strings.ToUpper(project), Region: eng.Config.Region, Status: "creating", Source: state.SourceProvision}
+	foreign, legacy := row, row
+	foreign.ProjectID, legacy.ProjectID = faultProject, ""
+	path := state.DefaultPath(dir)
+	if err := state.Write(path, &state.File{Deployments: []state.DeploymentRecord{foreign, row, legacy}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := creatingVM(withCallProject(t.Context(), project), eng, row.VMName, true); err != nil {
+		t.Fatal(err)
+	}
+	sf, err := state.Read(path)
+	if err != nil || !reflect.DeepEqual(sf.Deployments, []state.DeploymentRecord{foreign, legacy}) {
+		t.Fatalf("unexpected records after lookup: %+v, %v", sf, err)
+	}
 }
 
 func TestProvision_PrivateAccessOnEveryExit(t *testing.T) {

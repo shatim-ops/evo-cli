@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
@@ -172,9 +173,8 @@ func testDestroyPaidAddressOnRetry(t *testing.T, extra bool, first, successBody 
 		return previous(r)
 	}
 	outcomes := []string{"partial", "destroyed"}
-	if extra && first != "visible" {
-		// Retry also reads the extra address before submitting a new DELETE.
-		// An inconclusive preflight must keep the same durable receipt.
+	if first != "visible" {
+		// An inconclusive read on retry must keep either kind of receipt.
 		outcomes = []string{"partial", "partial", "destroyed"}
 	}
 	for _, want := range outcomes {
@@ -183,22 +183,26 @@ func testDestroyPaidAddressOnRetry(t *testing.T, extra bool, first, successBody 
 		before := reads
 		code, out, errOut := runCLI(t, "", "--json", "destroy", "--yes")
 		var result struct {
-			Status      string  `json:"status"`
-			Pending     *bool   `json:"cleanup_pending"`
-			Hint        *string `json:"hint"`
-			CleanupHint *string `json:"cleanup_hint"`
-		}
-		wantDeletes := 1
-		if gone && !extra {
-			wantDeletes++ // the ordinary destroy retries the same recorded ID
+			Status      string   `json:"status"`
+			Unchecked   []string `json:"lost_floating_ip_ids_unconfirmed"`
+			Pending     *bool    `json:"cleanup_pending"`
+			Hint        *string  `json:"hint"`
+			CleanupHint *string  `json:"cleanup_hint"`
 		}
 		if code != 0 || json.Unmarshal([]byte(out), &result) != nil || result.Status != want ||
-			result.Pending == nil || *result.Pending == gone || reads == before || deletes != wantDeletes {
-			t.Fatalf("%s: exit %d, %d reads after acceptance, %d deletes (want %d): %s%s", want, code, reads-before, deletes, wantDeletes, out, errOut)
+			result.Pending == nil || *result.Pending == gone || reads == before || deletes != 1 {
+			t.Fatalf("%s: exit %d, %d reads after acceptance, %d deletes (want 1): %s%s", want, code, reads-before, deletes, out, errOut)
 		}
 		if result.Hint != nil || (!gone && (result.CleanupHint == nil || !strings.Contains(*result.CleanupHint, "evo cleanup receipts"))) ||
 			(gone && result.CleanupHint != nil) {
 			t.Fatalf("%s: expected only the pending address to have a cleanup_hint, got %s", want, out)
+		}
+		var wantIDs []string
+		if extra && !gone {
+			wantIDs = []string{addressID}
+		}
+		if !slices.Equal(result.Unchecked, wantIDs) {
+			t.Fatalf("%s: unconfirmed IDs = %v, want %v", want, result.Unchecked, wantIDs)
 		}
 		sf, err := state.Read(path)
 		if err != nil {
@@ -239,7 +243,8 @@ func TestDestroyJSON_RuleAndAddressHints(t *testing.T) {
 	}
 	d := sf.ActiveDeployment()
 	d.OpenedRules = []state.SGRule{{ID: "pending-rule", SecurityGroupID: "own-group", Port: "8081/tcp"}}
-	sf.LostFloatingIPs = []state.LostFloatingIP{{Name: "unconfirmed-address", VMID: d.VMID, ProjectID: d.ProjectID}}
+	const extraID = "00000000-0000-4000-8000-000000000008"
+	sf.LostFloatingIPs = []state.LostFloatingIP{{ID: extraID, Name: "unconfirmed-address", VMID: d.VMID, ProjectID: d.ProjectID}}
 	if err := state.Write(path, sf); err != nil {
 		t.Fatal(err)
 	}
@@ -248,17 +253,30 @@ func TestDestroyJSON_RuleAndAddressHints(t *testing.T) {
 		if r.Method == http.MethodDelete && r.URL.Path == "/api/v1/security-groups/own-group/rules/pending-rule" {
 			return contractRT{status: http.StatusForbidden, body: `{"message":"forbidden"}`}.RoundTrip(r)
 		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+extraID {
+			return contractRT{status: http.StatusForbidden, body: `{"message":"forbidden"}`}.RoundTrip(r)
+		}
 		return previous(r)
 	}
 	exit, out, stderr := runCLI(t, "", "--json", "destroy", "--yes")
 	var result struct {
 		Status      string
 		Hint        string
-		CleanupHint string `json:"cleanup_hint"`
+		CleanupHint string   `json:"cleanup_hint"`
+		AddressIDs  []string `json:"lost_floating_ip_ids_unconfirmed"`
+		Untrusted   []string `json:"_untrusted"`
 	}
 	if exit != 0 || json.Unmarshal([]byte(out), &result) != nil || result.Status != "partial" ||
 		!strings.Contains(result.Hint, "evo destroy") || !strings.Contains(result.CleanupHint, "evo cleanup receipts") {
 		t.Fatalf("expected both recovery actions: exit %d, %s%s", exit, out, stderr)
+	}
+	if !slices.Equal(result.AddressIDs, []string{extraID}) {
+		t.Fatalf("missing unconfirmed address ID: %s", out)
+	}
+	for _, field := range []string{"lost_floating_ip_ids_unconfirmed", "security_group_rules", "vm_id"} {
+		if !slices.Contains(result.Untrusted, field) {
+			t.Errorf("%s is missing from _untrusted: %s", field, out)
+		}
 	}
 }
 
@@ -458,17 +476,35 @@ func TestDestroy_ConfirmsRuleReceiptAfterRestart(t *testing.T) {
 					} else {
 						var row struct {
 							Status, Hint   string
+							Untrusted      []string                          `json:"_untrusted"`
+							VMID           string                            `json:"vm_id"`
 							CleanupPending bool                              `json:"cleanup_pending"`
 							Rules          struct{ Closed, Failed []string } `json:"security_group_rules"`
 						}
 						if err := json.Unmarshal([]byte(answer), &row); err != nil {
 							t.Fatal(err)
 						}
+						if !slices.Contains(row.Untrusted, "security_group_rules") {
+							t.Errorf("%s: rule receipt missing from _untrusted: %s", phase, answer)
+						}
 						if pending && (surface == "stdio" || surface == "HTTP") && strings.Contains(row.Hint, "evo ") {
 							t.Fatalf("agent was sent to a CLI for a normal rule retry: %s", answer)
 						}
 						if row.CleanupPending != pending {
 							t.Fatalf("%s: incorrect cleanup_pending: %s", phase, answer)
+						}
+						if pending {
+							if row.VMID != saved.VMID {
+								t.Errorf("%s: pending VM %q, want %q", phase, row.VMID, saved.VMID)
+							}
+							j, err := history.ReadAll(filepath.Join(filepath.Dir(path), history.DirName), func(l history.Line) bool { return l.Tool == "destroy" })
+							if err != nil || len(j.Lines) != 1 {
+								t.Fatalf("%s: partial destroy in journal = %+v, %v", phase, j.Lines, err)
+							}
+							line := j.Lines[0]
+							if line.Outcome != history.Unknown || line.ResourceID != saved.VMID || line.ProjectID != pvProject {
+								t.Fatalf("%s: unexpected cleanup outcome: %+v", phase, line)
+							}
 						}
 						wantHint := `destroy with vm_id="` + parityVM + `"`
 						wantStatus := "ok"
@@ -596,9 +632,14 @@ func destroyRuleReceipt(t *testing.T, surface string) string {
 		}
 		return out
 	}
+	return callDestroyMCP(t, surface, map[string]any{"vm_id": parityVM, "confirmed": true})
+}
+
+func callDestroyMCP(t *testing.T, surface string, args map[string]any) string {
+	t.Helper()
 	agent := mcp.New(toolEngine, "fixture")
 	declareStateDir(agent)
-	params := map[string]any{"name": "destroy", "arguments": map[string]any{"vm_id": parityVM, "confirmed": true}}
+	params := map[string]any{"name": "destroy", "arguments": args}
 	var servers roServers
 	var a roAnswer
 	if surface == "stdio" {

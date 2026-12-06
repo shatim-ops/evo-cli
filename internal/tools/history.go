@@ -16,6 +16,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // historyOutcome is what the answer of a call of tool name with args says
@@ -158,7 +159,7 @@ func historyOutcome(name string, args map[string]any, answer string) history.Out
 			out.Result = history.Unknown
 		case name == "deploy" && stringArg(res, "deploy_action") == "updated":
 			out.Result, out.ResourceID = history.Changed, id
-		case strings.HasPrefix(status, "already_") || (name == "deploy" && stringArg(res, "deploy_action") == "unchanged"):
+		case strings.HasPrefix(status, "already_") || networkCreate(name) && stringArg(res, "existing_id") == id || (name == "deploy" && stringArg(res, "deploy_action") == "unchanged"):
 			out.Result, out.ResourceID = history.Found, id
 		default:
 			out.Result, out.ResourceID = history.Created, id
@@ -343,9 +344,22 @@ func (r *Registry) journalProvenance(del, project, id string) *engine.Provenance
 	if !ok || project == "" || id == "" {
 		return unknown
 	}
-	j, err := history.ReadAll(history.DirOf(intent.Dir(root)), r.historyCheck)
+	var selectProject func(string) bool
+	if r.projectBound {
+		project = projectscope.Canonical(project)
+		if !r.admitRecordProject(project) {
+			return unknown
+		}
+		selectProject = func(p string) bool { return projectscope.Canonical(p) == project }
+	}
+	j, err := history.ReadSelected(history.DirOf(intent.Dir(root)), r.historyCheck, selectProject)
 	if err != nil || j.Skipped > 0 {
 		return unknown
+	}
+	if r.projectBound {
+		for i := range j.Lines {
+			j.Lines[i].ProjectID = project
+		}
 	}
 	for _, l := range history.Live(j.Lines) {
 		if l.Outcome != history.Created || l.Kind != resourceKind(del) || l.ProjectID != project || l.ResourceID != id || l.Parent != "" || l.StateDir == "" || filepath.Clean(l.StateDir) != filepath.Clean(root) {

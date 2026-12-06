@@ -39,16 +39,18 @@ disk_attach	-	always	before-handler	-	disk_id=disk_id	disk_id
 disk_create	-	always	before-handler	name	attach_to=attach_to	-
 disk_delete	-	always	before-handler	-	disk_id=disk_id	disk_id
 disk_detach	-	always	before-handler	-	disk_id=disk_id	disk_id
+disk_get	-	none	none	-	disk_id=disk_id	-
 disk_list	-	none	none	name	-	-
 disk_resize	-	always	before-handler	-	disk_id=disk_id	disk_id
 dns_operation	-	none	none	-	operation_id=operation_id	-
-dns_record_create	-	always	before-handler	name	zone_id=zone_id	zone_id
+dns_record_create	dns_records:made:unbilled	always	before-handler	name	zone_id=zone_id	zone_id,resolver
 dns_record_delete	-	always	before-handler	-	record_id=record_id	record_id
 dns_record_get	-	none	none	-	record_id=record_id	-
 dns_records	-	none	none	name	zone_id=zone_id	-
 dns_zone_create	-	always	before-handler	name	vpc_id=vpc_id	-
 dns_zone_delete	-	always	before-handler	-	id=id	id
 dns_zone_get	-	none	none	-	id=id	-
+dns_zone_unlink	-	always	before-handler	-	zone_id=zone_id	zone_id
 dns_zones	-	none	none	name	-	-
 doctor	-	none	none	-	-	-
 fip_attach	-	always	before-handler	-	fip=fip	-
@@ -143,7 +145,7 @@ secret_list	-	none	none	name	-	-
 secret_value	-	always	before-handler	-	-	-
 sg_rule_create	list_security_groups	always	before-handler	-	security_group=security_group	resolver
 sg_rule_delete	-	always	before-handler	-	security_group=security_group	-
-snat_create	-	always	before-handler	name	availability_zone_id=availability_zone_id	-
+snat_create	snat_list:made	always	before-handler	name	availability_zone_id=availability_zone_id	resolver
 snat_delete	-	always	before-handler	-	id=id	id
 snat_list	-	none	none	name	-	-
 stack_apply	-	always	before-handler	-	job_id=job_id	-
@@ -152,7 +154,7 @@ stack_plan	-	none	none	-	-	-
 stack_status	-	none	none	-	job_id=job_id	-
 status	-	none	none	-	-	-
 subnet_create	-	always	before-handler	name	vpc_id=vpc_id	-
-subnet_delete	-	always	before-handler	-	subnet_id=subnet_id	subnet_id
+subnet_delete	-	always	before-handler	name	subnet_id=subnet_id	subnet_id
 tg_create	tg_list:made	always	before-handler	name	vm_id=vm_id	resolver
 tg_delete	-	always	before-handler	-	id=id	id
 tg_get	-	none	none	-	id=id	-
@@ -169,7 +171,7 @@ vpc_delete	-	always	before-handler	-	id=id	id
 vpc_get	-	none	none	-	id=id	-
 vpc_list	-	none	none	name	-	-
 vpc_operation	-	none	none	-	operation_id=operation_id	-
-vpc_route_create	-	always	before-handler	-	vpc_id=vpc_id	vpc_id
+vpc_route_create	vpc_routes:made	always	before-handler	-	vpc_id=vpc_id	vpc_id,resolver
 vpc_route_delete	-	always	before-handler	-	vpc_id=vpc_id	vpc_id
 vpc_routes	-	none	none	-	vpc_id=vpc_id	-
 whoami	-	none	none	-	-	-

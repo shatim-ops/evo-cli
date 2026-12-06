@@ -30,8 +30,8 @@ const (
 
 // listProjectScoped fetches every page of a project-scoped list endpoint.
 // listRaw is listProjectScoped for answers kept as raw objects.
-func listRaw(a *CloudRuAdapter, ctx context.Context, path, projectID string) ([]map[string]any, error) {
-	items, err := listProjectScoped[map[string]any](a, ctx, path, projectID)
+func listRaw(a *CloudRuAdapter, ctx context.Context, path, projectID string, shape listShape) ([]map[string]any, error) {
+	items, err := listProjectPages[map[string]any](a, ctx, path, projectID, shape)
 	if err != nil {
 		return nil, err
 	}
@@ -46,6 +46,10 @@ func listRaw(a *CloudRuAdapter, ctx context.Context, path, projectID string) ([]
 // requires project_id there: without one nothing is sent, and the caller
 // gets CONFIG_INVALID instead of the API's 422 (release audit, R-06).
 func listProjectScoped[T any](a *CloudRuAdapter, ctx context.Context, path, projectID string) ([]*T, error) {
+	return listProjectPages[T](a, ctx, path, projectID, listCompatible)
+}
+
+func listProjectPages[T any](a *CloudRuAdapter, ctx context.Context, path, projectID string, shape listShape) ([]*T, error) {
 	if projectID == "" {
 		return nil, clierrors.ProjectRequired()
 	}
@@ -53,7 +57,10 @@ func listProjectScoped[T any](a *CloudRuAdapter, ctx context.Context, path, proj
 	for k, v := range NarrowOf(ctx, path) {
 		q.Set(k, v)
 	}
-	items, err := listAll[T](a, ctx, path, q, true)
+	items, err := listPages[T](a, ctx, path, q, true, shape)
+	if errors.Is(err, errMissingListPage) {
+		return nil, invalidListPage(path)
+	}
 	return items, projectNotVisible(err, projectID)
 }
 

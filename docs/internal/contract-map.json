@@ -178,6 +178,9 @@
       "no_refusal": "a zone in creating is deleted, slowly (NET-13): no refusal"
     }
   },
+  "dns_zone_unlink": {
+    "destructive": true
+  },
   "fip_attach": {
     "destructive": false
   },

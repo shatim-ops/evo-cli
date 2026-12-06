@@ -136,7 +136,7 @@ const madeStepWriters = 60
 // --dry-run and a run without --yes call the same handler without
 // consent (invokeTool), so this holds for them too.
 func TestMadeRepeat_NoCreateRunsAWriteStepWithoutConsent(t *testing.T) {
-	a := &faultAPI{}
+	a := &faultAPI{made: []faultResource{{host: "dns.api.cloud.ru", path: "/v1/publicZones", ID: "z-1", Name: "example.test.", before: true}}}
 	r := budgetAPIRegistry(t, a)
 	root, _ := r.stateDir()
 	dir := MadeDir(root)
@@ -146,7 +146,15 @@ func TestMadeRepeat_NoCreateRunsAWriteStepWithoutConsent(t *testing.T) {
 		if !ok {
 			continue
 		}
-		for _, args := range requiredCalls(tl) {
+		calls := requiredCalls(tl)
+		if networkCreate(name) {
+			for _, c := range faultMatrixCases {
+				if c.tool == name {
+					calls = append(calls, withoutConsent(c.args))
+				}
+			}
+		}
+		for _, args := range calls {
 			resource, target, err := r.resourceOf(context.Background(), name, args)
 			if err != nil || (resource == "" && target == "") {
 				continue
@@ -156,7 +164,6 @@ func TestMadeRepeat_NoCreateRunsAWriteStepWithoutConsent(t *testing.T) {
 				continue
 			}
 			project := projectOfCall(eng, intent.Intent{Tool: name, Name: resource, Target: target}, args)
-			key, _ := json.Marshal(eng.Maker())
 			// Two steps that take consent: the create itself, a write; and
 			// secret_value, a read that reveals a secret — each with the
 			// consent the file claims.
@@ -165,12 +172,17 @@ func TestMadeRepeat_NoCreateRunsAWriteStepWithoutConsent(t *testing.T) {
 				args map[string]any
 			}{{name, maps.Clone(args)}, {"secret_value", map[string]any{"path": "app/db"}}} {
 				next.args["confirmed"] = true
-				body, _ := json.Marshal(map[string]any{"tool": name, "project_id": project, "id": "x", "next": next.tool, "next_args": next.args,
-					"started_at": clock.Now().UTC(), "key": json.RawMessage(key)})
+				rec := madeCall{Tool: name, ProjectID: project, ID: "x", Next: next.tool, NextArgs: next.args, StartedAt: clock.Now().UTC(), Key: eng.Maker()}
+				fileName := madeKey(name, r.canonArgs(name, args), resource, target)
+				if networkCreate(name) {
+					rec.Name, rec.Target, rec.KeyFingerprint = resource, target, makerFingerprint(eng)
+					fileName = networkMadeKey(rec)
+				}
+				body, _ := json.Marshal(rec)
 				if err := os.MkdirAll(dir, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				file := filepath.Join(dir, madeKey(name, r.canonArgs(name, args), resource, target))
+				file := filepath.Join(dir, fileName)
 				if err := os.WriteFile(file, body, 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -191,6 +203,13 @@ func TestMadeRepeat_NoCreateRunsAWriteStepWithoutConsent(t *testing.T) {
 					}
 				}
 				_ = os.Remove(file)
+			}
+		}
+	}
+	for _, tool := range []string{"dns_record_create", "vpc_route_create", "snat_create"} {
+		for _, step := range []string{tool, "secret_value"} {
+			if !read[tool+" "+step] {
+				t.Errorf("did not exercise a receipt of %s naming %s", tool, step)
 			}
 		}
 	}

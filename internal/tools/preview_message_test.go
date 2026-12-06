@@ -326,6 +326,8 @@ func TestContract_PreviewMessageHasNoConfirmedHint(t *testing.T) {
 			}
 			rt.body = ""
 			switch tl.Name {
+			case "dns_record_create":
+				rt.body = `{"zones":[{"id":"` + contractID + `","domain":"example.test."}],"records":[]}`
 			case "snat_delete", "lb_create":
 				rt.body = gatedPreviewBody
 			case "stack_apply":

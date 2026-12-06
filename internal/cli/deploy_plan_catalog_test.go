@@ -25,6 +25,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -137,7 +138,7 @@ func planImageMCP(t *testing.T, surface, image string) []byte {
 	// Same ownership policy as an --allow-project server, on the fixture engine.
 	s := mcp.New(func(o map[string]any) (*engine.Engine, error) {
 		if p, _ := o["ProjectID"].(string); p != "" {
-			if err := checkAllowedProject([]string{pvProject}, p); err != nil {
+			if err := checkAllowedProject(projectscope.New([]string{pvProject}), p, ""); err != nil {
 				return nil, err
 			}
 		}

@@ -20,16 +20,41 @@ import (
 
 // Parse reads a docker-compose.yml file at path and returns a populated Project.
 func Parse(path string) (*Project, error) {
+	return parseFile(path, true)
+}
+
+// ParsePrivate reads the same file while leaving its host path out of errors.
+func ParsePrivate(path string) (*Project, error) {
+	// With no file selected the ordinary diagnostic contains no host path.
+	return parseFile(path, path == "")
+}
+
+func parseFile(path string, showPath bool) (*Project, error) {
 	// A FIFO or a device would block ReadFile until someone writes to it,
 	// whatever the caller's context: an MCP deploy would hold its slot for
 	// good (R2-5). A symlink to a regular file is fine.
 	if st, err := os.Stat(path); err == nil && !st.Mode().IsRegular() {
+		if !showPath {
+			return nil, clierr.New(clierr.CodeComposeInvalid,
+				i18n.T("The selected Compose file is not a regular file.", "Выбранный Compose-файл не является обычным файлом."),
+				i18n.T("Ask the server operator to select a regular file.", "Попросите оператора сервера выбрать обычный файл."))
+		}
 		return nil, clierr.New(clierr.CodeComposeInvalid,
 			i18n.Tf("%s is not a regular file", "%s — не обычный файл", path),
 			i18n.T("Point -f (compose_file) at a regular compose file.", "Укажите в -f (compose_file) обычный compose-файл."))
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
+		if !showPath {
+			if os.IsNotExist(err) {
+				return nil, clierr.New(clierr.CodeComposeNotFound,
+					i18n.T("Compose file not found.", "Compose-файл не найден."),
+					i18n.T("Ask the server operator to check the selected file.", "Попросите оператора сервера проверить выбранный файл."))
+			}
+			return nil, clierr.New(clierr.CodeComposeNotFound,
+				i18n.T("Cannot read the Compose file.", "Не удалось прочитать Compose-файл."),
+				i18n.T("Ask the server operator to check its permissions.", "Попросите оператора сервера проверить права доступа."))
+		}
 		if os.IsNotExist(err) {
 			return nil, clierr.Wrap(
 				clierr.CodeComposeNotFound,

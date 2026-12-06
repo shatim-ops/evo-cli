@@ -344,6 +344,12 @@ var consentWorlds = map[string]consentWorld{
 		alreadyFor: []string{"disk_attach"}},
 	"disk attached to no VM": {answer: consentDiskAnswer(`"state":"available","vms":[]`),
 		alreadyFor: []string{"disk_detach"}},
+	"private zone without the VPC link": {answer: func(r *http.Request) *http.Response {
+		if r.Method == "GET" && r.URL.Host == "dns.api.cloud.ru" && r.URL.Path == "/v1/privateZones/"+parityPrivateZoneID {
+			return consentJSON(http.StatusOK, `{"id":"`+parityPrivateZoneID+`","projectId":"`+pvProject+`","state":"ok","linkedVpcIds":[]}`)
+		}
+		return nil
+	}, alreadyFor: []string{"dns_zone_unlink"}},
 	"floating IP on this VM": {cloud: func(c provision.CloudAPI) provision.CloudAPI { return ownFIPCloud{c} },
 		alreadyFor: []string{"fip_attach"}},
 	// The group of open_ports allows its ports already; the group of

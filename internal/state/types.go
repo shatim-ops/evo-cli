@@ -199,6 +199,17 @@ type LostFloatingIP struct {
 	// the first address may still come and be billed.
 	Answered  bool   `json:"answered,omitempty"`
 	CreatedBy *Maker `json:"created_by,omitempty"`
+	// storedProject retains the original receipt identity in a project view.
+	storedProject string
+}
+
+// Stored returns the persisted identity of a receipt copied into a project view.
+func (m LostFloatingIP) Stored() LostFloatingIP {
+	if m.storedProject != "" {
+		m.ProjectID = m.storedProject
+		m.storedProject = ""
+	}
+	return m
 }
 
 // Maker is the key that made a deployment record: the service account of

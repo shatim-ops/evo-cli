@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // Release plan 1.7, C (the owner's decision 31.10): every resource a
@@ -58,6 +59,20 @@ func btoi(b bool) int {
 	return 0
 }
 
+func TestPriceClasses_DNSZoneWithoutRate(t *testing.T) {
+	defer i18n.SetLang(i18n.Lang())
+	p := CreatePreview{Resource: ResourceDNSZone}
+	for _, tc := range []struct{ lang, note string }{
+		{i18n.RU, "нет дневной ставки за зону"}, {i18n.EN, "the daily zone rate is unavailable"},
+	} {
+		i18n.SetLang(tc.lang)
+		want := ResourcePrice{Resource: ResourceDNSZone, Class: PricePaidUnpriced, Note: tc.note}
+		if got := classOf(ResourceDNSZone, p); got != want {
+			t.Errorf("%s: zone without a rate: %+v, want %+v", tc.lang, got, want)
+		}
+	}
+}
+
 func TestPriceClasses_OneLinePerResource(t *testing.T) {
 	no := false
 	vm := deployplan.VMSpec{Flavor: deployplan.FlavorSpec{Name: "f", VCPUs: 2, RAMGB: 4}, Disk: deployplan.DiskSpec{SizeGB: 20, Type: "SSD"}}
@@ -75,7 +90,8 @@ func TestPriceClasses_OneLinePerResource(t *testing.T) {
 			[]ResourcePrice{{Resource: ResourceVM, Class: PricePaidUnpriced, Note: "the flavor size is unknown"},
 				{Resource: ResourceDisk, Class: PricePaidUnpriced, Note: "the flavor size is unknown"},
 				{Resource: ResourceFloatingIP, Class: PricePaidUnpriced, Note: "the flavor size is unknown"}}},
-		{"subnet", CreatePreview{Resource: ResourceSubnet, Name: "s"}, []ResourcePrice{{Resource: ResourceSubnet, Class: PricePaidUnpriced, Note: "no line of the tariffs names it"}}},
+		{"subnet", CreatePreview{Resource: ResourceSubnet, Name: "s"}, []ResourcePrice{{Resource: ResourceSubnet, Class: PriceZeroAtCreate, Note: "subnets are free in Evolution"}}},
+		{"DNS zone", CreatePreview{Resource: ResourceDNSZone}, []ResourcePrice{{Resource: ResourceDNSZone, Class: PricePriced}}},
 	} {
 		c.p.Price()
 		if !reflect.DeepEqual(c.p.PriceClasses, c.want) {
@@ -109,10 +125,10 @@ func TestPriceClasses_OneLinePerResource(t *testing.T) {
 		t.Errorf("JSON: %s", b)
 	}
 	// A billable resource without a price says it is billable.
-	p = CreatePreview{Resource: ResourceSubnet, Name: "s"}
+	p = CreatePreview{Resource: ResourceVPC, Name: "v"}
 	p.Price()
 	if line := strings.Join(createCostLines(p), "\n"); !strings.Contains(line, "billable") || strings.Contains(line, "free") ||
 		!strings.Contains(line, p.PriceClasses[0].Note) {
-		t.Errorf("subnet cost line %q: want billable and why (%q)", line, p.PriceClasses[0].Note)
+		t.Errorf("VPC cost line %q: want billable and why (%q)", line, p.PriceClasses[0].Note)
 	}
 }

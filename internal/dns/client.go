@@ -172,7 +172,7 @@ func (c *Client) getList(ctx context.Context, path string, query url.Values, fie
 		if err := pager.PageStatus(status, data, token != "", apiError); err != nil {
 			return "", err
 		}
-		page, next, err := pager.ObjectPage[map[string]any](data, field, "nextPageToken")
+		page, next, err := pager.ObjectPage[map[string]any](data, field, "nextPageToken", pager.PageFields{Token: "next_page_token"})
 		if err != nil {
 			return "", err
 		}
@@ -240,6 +240,11 @@ func (c *Client) CreateZone(ctx context.Context, visibility string, body map[str
 // DeleteZone deletes a zone by id (async).
 func (c *Client) DeleteZone(ctx context.Context, visibility, id string) (*Operation, error) {
 	return c.doOperation(ctx, http.MethodDelete, "/v1/"+zoneResource(visibility)+"/"+url.PathEscape(id), nil)
+}
+
+// SetPrivateZoneVPCs replaces only the VPC links. An empty array removes the last link.
+func (c *Client) SetPrivateZoneVPCs(ctx context.Context, zoneID string, vpcIDs []string) (*Operation, error) {
+	return c.doOperation(ctx, http.MethodPatch, "/v1/privateZones/"+url.PathEscape(zoneID), map[string]any{"linkedVpcIds": vpcIDs})
 }
 
 // ListServers lists the project's DNS servers of Evolution DNS: a private

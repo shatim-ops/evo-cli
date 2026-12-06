@@ -130,6 +130,8 @@ type Line struct {
 	// only with that key — another key may not see it (У7, R-82). Not in
 	// the answer of history.
 	Key *state.Maker `json:"key,omitempty"`
+	// KeyFingerprint identifies the sending key locally when checking disk records.
+	KeyFingerprint string `json:"key_fingerprint,omitempty"`
 }
 
 // DirName is the directory of the journal: beside intents/.
@@ -157,7 +159,7 @@ func Append(dir string, l Line) error {
 	l.Format = Format
 	// What evo writes evo reads: a text longer than a reader takes is cut,
 	// with a mark, not dropped with its line (311, У1).
-	for _, f := range []*string{&l.Tool, &l.Surface, &l.ProjectID, &l.Zone, &l.Name, &l.Target, &l.Kind, &l.Parent, &l.ResourceID, &l.Reason, &l.OperationID, &l.JobID, &l.StateDir} {
+	for _, f := range []*string{&l.Tool, &l.Surface, &l.ProjectID, &l.Zone, &l.Name, &l.Target, &l.Kind, &l.Parent, &l.ResourceID, &l.Reason, &l.OperationID, &l.JobID, &l.StateDir, &l.KeyFingerprint} {
 		*f = fit(*f)
 	}
 	if l.Key != nil {
@@ -239,7 +241,17 @@ func FileOf(dir string, at time.Time) string {
 // or an outcome a reader does not know is live: a newer evo wrote it, and
 // what it says is not this one's to drop.
 func Live(lines []Line) []Line {
-	live := liveMask(lines)
+	return selectLive(lines, false)
+}
+
+// LiveByProject resolves each intent within its recorded project. The caller
+// has already excluded records without an admitted project.
+func LiveByProject(lines []Line) []Line {
+	return selectLive(lines, true)
+}
+
+func selectLive(lines []Line, byProject bool) []Line {
+	live := liveMask(lines, byProject)
 	var out []Line
 	for i, l := range lines {
 		if live[i] {
@@ -250,8 +262,9 @@ func Live(lines []Line) []Line {
 }
 
 // liveMask is Live by position: live[i] tells lines[i].
-func liveMask(lines []Line) []bool {
-	last := map[string]int{}
+func liveMask(lines []Line, byProject bool) []bool {
+	type receipt struct{ id, project string }
+	last := map[receipt]int{}
 	type mark struct {
 		i       int
 		project string
@@ -280,7 +293,11 @@ func liveMask(lines []Line) []bool {
 		if l.Format != Format || !Known(l.Outcome) {
 			continue
 		}
-		last[l.IntentID] = i
+		call := receipt{id: l.IntentID}
+		if byProject {
+			call.project = l.ProjectID
+		}
+		last[call] = i
 		if l.ResourceID == "" {
 			continue
 		}

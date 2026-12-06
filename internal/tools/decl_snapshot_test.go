@@ -38,6 +38,7 @@ type declSnap struct {
 	Group          string     `json:"group,omitempty"`
 	Project        bool       `json:"project,omitempty"`
 	RequiredOneOf  [][]string `json:"required_one_of,omitempty"`
+	ExclusiveFlags []string   `json:"exclusive_flags,omitempty"`
 	AlwaysListed   string     `json:"always_listed,omitempty"`
 	Sensitive      bool       `json:"sensitive,omitempty"`
 	SideEffects    string     `json:"side_effects,omitempty"`
@@ -85,13 +86,14 @@ func declsSnapshot() map[string]declSnap {
 	out := map[string]declSnap{}
 	for _, tl := range New(nil).Tools() {
 		s := declSnap{
-			Group:         tl.Decl.Group,
-			Project:       tl.Decl.Project,
-			RequiredOneOf: tl.Decl.RequiredOneOf,
-			AlwaysListed:  tl.Decl.AlwaysListed,
-			Sensitive:     tl.Decl.Sensitive,
-			SideEffects:   tl.Decl.SideEffects,
-			Destructive:   tl.Decl.Destructive,
+			Group:          tl.Decl.Group,
+			Project:        tl.Decl.Project,
+			RequiredOneOf:  tl.Decl.RequiredOneOf,
+			ExclusiveFlags: tl.Decl.ExclusiveFlags,
+			AlwaysListed:   tl.Decl.AlwaysListed,
+			Sensitive:      tl.Decl.Sensitive,
+			SideEffects:    tl.Decl.SideEffects,
+			Destructive:    tl.Decl.Destructive,
 		}
 		s.PartialConsent = funcName(tl.Decl.PartialConsent)
 		if c := tl.Decl.Created; c.declared() {
@@ -250,7 +252,10 @@ func TestRegistryDecisionSnapshot(t *testing.T) {
 				consent += ":outside-canon"
 			}
 		}
-		receipt := sampleReceipt(t, r, tool)
+		var receipt string
+		t.Run(tool.Name, func(t *testing.T) {
+			receipt = sampleReceipt(t, r, tool)
+		})
 		sample := map[string]any{}
 		for key := range props {
 			sample[key] = key
@@ -284,6 +289,16 @@ func sampleReceipt(t *testing.T, r *Registry, tool Tool) string {
 	if tool.Decl.PartialConsent != nil {
 		args = contractArgs(tool)
 		args["confirmed"] = true
+	}
+	if networkCreate(tool.Name) {
+		for _, c := range faultMatrixCases {
+			if c.tool == tool.Name {
+				_, r, _ = c.world(t, func() {})
+				r.SetStateDir(dir)
+				args = c.args
+				break
+			}
+		}
 	}
 	receipt := ""
 	current := func() bool {

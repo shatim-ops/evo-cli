@@ -1,0 +1,11 @@
+{
+  "url": "https://cloud.ru/documents/tariffs/evolution/evolution-dns",
+  "version": "260918",
+  "in_force": "28 сентября 2026 г.",
+  "rates": [
+    {"name": "Evolution DNS Приватная доменная зона", "unit": "шт.", "period": "день", "with_vat": "1,098", "without_vat": "0,9"},
+    {"name": "Evolution DNS Публичная доменная зона", "unit": "шт.", "period": "день", "with_vat": "1,098", "without_vat": "0,9"},
+    {"name": "Evolution DNS запросы к внешним доменным зонам от 1 млн. шт", "unit": "100 тыс. шт", "period": "месяц", "with_vat": "2,928", "without_vat": "2,4"},
+    {"name": "Evolution DNS запросы к публичным доменным зонам (с клиентским правом) от 1 млн. шт", "unit": "100 тыс. шт", "period": "месяц", "with_vat": "2,928", "without_vat": "2,4"}
+  ]
+}

@@ -38,6 +38,17 @@ func complete(t *testing.T, args ...string) string {
 	return out.String()
 }
 
+func TestSubnetDeleteCompletesNameAndUUID(t *testing.T) {
+	const id = "00000000-0000-0000-0000-0000000000d1"
+	const name = "Default_ru.AZ-1"
+	out := complete(t, "vpc", "subnet-delete", "")
+	for _, line := range []string{id + "\t" + name, name + "\t" + id} {
+		if !strings.Contains(out, line+"\n") {
+			t.Errorf("subnet completion missing %q in:\n%s", line, out)
+		}
+	}
+}
+
 // Release plan 1.5, Tab: a flag of a tree command, a positional of one, an
 // engine command's flag and the root's --region complete from the same
 // declaration of the registry; a flag that names a file keeps the shell's

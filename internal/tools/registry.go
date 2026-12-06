@@ -22,7 +22,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -33,6 +35,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // EngineFactory builds an *engine.Engine from a set of config overrides.
@@ -110,19 +113,17 @@ type Registry struct {
 	// organization, and a resource named by id must be of an allowed
 	// project (boundToProjects).
 	projectBound bool
+	projects     projectscope.Policy
+	retries      retryDecisions
 	// ops are the operations this bound registry started (kindOperation).
 	ops operationSet
 	// callBudget: SetCallBudget; 0 — a call waits as long as its work
 	// takes (the CLI).
 	callBudget time.Duration
-	// pendingNoted: an answer of this process over MCP carried the intents
-	// earlier runs left (withPending) — the first JSON object; the CLI says
-	// them on stderr.
 	// stateDirOf: SetStateDir.
 	stateDirOf string
 
-	pendingMu    sync.Mutex
-	pendingNoted bool
+	pending PendingNotice
 }
 
 // MCPCallBudget is how long a call of evo mcp may wait for the cloud before
@@ -236,6 +237,8 @@ func callEndCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 // one after another, in its goroutine.
 type callRecords struct {
 	ids []string
+	// kept names admitted records the repeat warning also delivers.
+	kept map[pendingRecordID]bool
 
 	root    string
 	pending []intent.Intent
@@ -290,13 +293,17 @@ func onceACall[T any](ctx context.Context, key string, read func() (T, error)) (
 // pendingIn are the records of root as the call of ctx sees them: read
 // once for the call, and again after forgetPending. A call with no holder
 // (a layer called on its own) reads the directory.
-func pendingIn(ctx context.Context, root string) []intent.Intent {
+func (r *Registry) pendingIn(ctx context.Context, root string) []intent.Intent {
+	read := readPending
+	if r.projectBound {
+		read = func(dir string) []intent.Intent { return intent.PendingFor(dir, r.admitRecordProject) }
+	}
 	c, ok := ctx.Value(callRecordsKey{}).(*callRecords)
 	if !ok {
-		return readPending(intent.Dir(root))
+		return read(intent.Dir(root))
 	}
 	if !c.read || c.root != root {
-		c.root, c.pending, c.read = root, readPending(intent.Dir(root)), true
+		c.root, c.pending, c.read = root, read(intent.Dir(root)), true
 	}
 	return c.pending
 }
@@ -365,10 +372,19 @@ type callRecordsKey struct{}
 // answer what earlier calls left.
 func (r *Registry) budgeted(name string, next Handler) Handler {
 	return func(ctx context.Context, args map[string]any) (string, bool) {
+		if r.projectBound {
+			if raw, ok := args["project_id"].(string); ok {
+				if id := projectscope.Canonical(raw); id != raw {
+					args["project_id"] = id
+				}
+			}
+		}
+		note := callerOf(ctx) == nil && (!r.projectBound || ctx.Value(callRecordsKey{}) == nil)
 		own := &callRecords{}
-		text, isErr := next(context.WithValue(r.withCallStart(ctx), callRecordsKey{}, own), args)
-		if callerOf(ctx) == nil {
-			text = r.notePending(text, own.ids, callOn(name, args))
+		ctx = context.WithValue(r.withCallStart(ctx), callRecordsKey{}, own)
+		text, isErr := next(ctx, args)
+		if note {
+			text = r.notePending(ctx, text, own.ids, callOn(name, args))
 		}
 		return text, isErr
 	}
@@ -389,6 +405,9 @@ func New(factory EngineFactory) *Registry {
 			// checkArgs accepts and ignores confirmed on these tools. Keep
 			// it outside properties, which declares actual consent gates.
 			t.InputSchema["patternProperties"] = map[string]any{"^confirmed$": true}
+		}
+		if networkCreate(t.Name) {
+			declareRetryConfirmation(*t)
 		}
 		if takesConsent(*t) && t.Decl.PartialConsent == nil {
 			t.Description += " " + consentText(t.Name)
@@ -412,29 +431,7 @@ func New(factory EngineFactory) *Registry {
 			if isList && spec.args() != nil {
 				h = r.filtered(spec, h)
 			}
-			// Inside requireProject: the check's engine sees its mark.
-			h = r.boundToProjects(*t, h)
-			// Inside requireProject too: the list of a name is the call's
-			// project's; outside boundToProjects: it checks the id.
-			if refs := decls[t.Name].RefArgs; refs != nil {
-				h = r.resolveRefs(refs, h)
-			}
-			if t.Decl.Project {
-				h = r.requireProject(h)
-			}
-			if _, ok := createdOf(t.Name); ok || targetArgs(t.Name) != nil {
-				h = r.namedProject(*t, h)
-			}
-			if echoed := t.Decl.EchoedArgs; echoed != nil {
-				h = namedArgs(echoed, h)
-			}
-			if u := t.Decl.Untrusted; u.marked() {
-				h = markUntrusted(u, h)
-			}
-			if r.unchecked == nil {
-				r.unchecked = map[string]Handler{}
-			}
-			r.unchecked[t.Name] = checkedCreateName(t.Name, r.intended(*t, h))
+			r.uncheckedTool(*t, h)
 			// Outermost: the fields every answer marks (markAlways), over
 			// the answer every surface shows.
 			r.handlers[t.Name] = markAlways(r.budgeted(t.Name, outer(t.Name, t.InputSchema, r.unchecked[t.Name])))
@@ -442,6 +439,43 @@ func New(factory EngineFactory) *Registry {
 		t.Handler = r.handlers[t.Name]
 	}
 	return r
+}
+
+// unrestricted and bound calls share the same handler. Bound calls must
+// establish admission before opening a record or inspecting a repeat.
+func (r *Registry) uncheckedTool(t Tool, h Handler) {
+	decorate := func(h Handler) Handler {
+		if _, ok := createdOf(t.Name); ok || targetArgs(t.Name) != nil {
+			h = r.namedProject(t, h)
+		}
+		if echoed := t.Decl.EchoedArgs; echoed != nil {
+			h = namedArgs(echoed, h)
+		}
+		if u := t.Decl.Untrusted; u.marked() {
+			h = markUntrusted(u, h)
+		}
+		return h
+	}
+	projectAndRefs := func(h Handler) Handler {
+		if refs := t.Decl.RefArgs; refs != nil {
+			h = r.resolveRefs(refs, h)
+		}
+		if t.Decl.Project {
+			h = r.requireProject(h)
+		}
+		return h
+	}
+	plain := r.intended(t, decorate(projectAndRefs(h)))
+	bound := r.admitCall(t, projectAndRefs(r.boundToProjects(t, r.intended(t, decorate(h)))))
+	if r.unchecked == nil {
+		r.unchecked = map[string]Handler{}
+	}
+	r.unchecked[t.Name] = checkedCreateName(t.Name, func(ctx context.Context, args map[string]any) (string, bool) {
+		if r.projectBound {
+			return bound(ctx, args)
+		}
+		return plain(ctx, args)
+	})
 }
 
 // Tools returns the tools in registration order (the order MCP advertises).
@@ -511,7 +545,32 @@ func (r *Registry) SetReadOnly() { r.readOnly = true }
 // projects. Without it the CLI and MCP read as documented: the agreement,
 // the organization, a resource by id with no check. Call it before the
 // registry serves calls.
-func (r *Registry) SetProjectBound() { r.projectBound = true }
+func (r *Registry) SetProjectBound() {
+	r.projectBound = true
+	for i := range r.tools {
+		t := &r.tools[i]
+		if t.Name == "stack_plan" {
+			props := t.InputSchema["properties"].(map[string]any)
+			props["project_id"] = withMinLength(strProp("Allowed project UUID for this stack. Defaults to the current project."))
+			t.Decl.IDArgs = append(slices.Clone(decls[t.Name].IDArgs), idArg{name: "project_id", why: whyProjectArg})
+		}
+		if everySendIsAChange[t.Name].read != "" && len(targetArgs(t.Name)) != 0 {
+			declareRetryConfirmation(*t)
+		}
+	}
+}
+
+// ProjectBound reports whether MCP responses are restricted to allowed projects.
+func (r *Registry) ProjectBound() bool { return r.projectBound }
+
+// SetProjectPolicy installs the same membership policy as the engine factory,
+// before serving calls.
+func (r *Registry) SetProjectPolicy(p projectscope.Policy) {
+	r.projects = p
+	if p.Bound() {
+		r.SetProjectBound()
+	}
+}
 
 // ErrResult formats an error as a JSON tool result, as a handler's answer
 // reads to its caller (outer: without the status of the record).
@@ -630,6 +689,13 @@ func (r *Registry) requireProject(next Handler) Handler {
 // code 2): it is the first step of a new setup, and 'evo configure' sets
 // both, while the project hint alone led to a second refusal.
 func (r *Registry) engineFor(ctx context.Context, overrides map[string]any) (*engine.Engine, error) {
+	if project := callProject(ctx); project != "" && overrides["ProjectID"] == nil {
+		overrides = maps.Clone(overrides)
+		if overrides == nil {
+			overrides = map[string]any{}
+		}
+		overrides["ProjectID"] = project
+	}
 	eng, err := r.newEngine(overrides)
 	if err != nil || eng == nil {
 		return eng, err

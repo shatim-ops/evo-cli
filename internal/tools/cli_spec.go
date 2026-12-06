@@ -107,6 +107,7 @@ var cliSpecs = map[string]CLISpec{
 	"backup_create":   {Group: "backup", Verb: "create", Args: []string{"name"}},
 	"backup_restore":  {Group: "backup", Verb: "restore", Args: []string{"backup_id"}},
 	"backup_delete":   {Group: "backup", Verb: "delete", Args: []string{"backup_id"}},
+	"disk_get":        {Group: "disk", Verb: "get", Args: []string{"disk_id"}},
 	"disk_list":       {Group: "disk", Verb: "list", Columns: []string{"id", "name", "size_gb", "state", "disk_type", "zone", "attached_to"}},
 	"list_disk_types": {Group: "disk", Verb: "types"},
 	"disk_create":     {Group: "disk", Verb: "create", Args: []string{"name"}},
@@ -122,11 +123,11 @@ var cliSpecs = map[string]CLISpec{
 	"vpc_delete":           {Group: "vpc", Verb: "delete", Args: []string{"id"}},
 	"vpc_operation":        {Group: "vpc", Verb: "operation", Args: []string{"operation_id"}},
 	"vpc_routes":           {Group: "vpc", Verb: "routes", Args: []string{"vpc_id"}},
-	"vpc_route_create":     {Group: "vpc", Verb: "route-create", Args: []string{"vpc_id"}},
+	"vpc_route_create":     {Group: "vpc", Verb: "route-create", Omit: map[string]bool{"retry_confirmation": true}, Args: []string{"vpc_id"}},
 	"vpc_route_delete":     {Group: "vpc", Verb: "route-delete", Args: []string{"vpc_id", "route_id"}},
-	"list_subnets":         {Group: "vpc", Verb: "subnets"},
+	"list_subnets":         {Group: "vpc", Verb: "subnets", Columns: []string{"id", "name", "state", "availability_zone_id", "vpc_id", "cidr", "dns_servers"}},
 	"subnet_create":        {Group: "vpc", Verb: "subnet-create", Args: []string{"name"}},
-	"subnet_delete":        {Group: "vpc", Verb: "subnet-delete", Args: []string{"subnet_id"}},
+	"subnet_delete":        {Group: "vpc", Verb: "subnet-delete", Args: []string{"subnet_id|name"}},
 	"list_security_groups": {Group: "vpc", Verb: "security-groups"},
 	"list_floating_ips":    {Group: "vpc", Verb: "fips"},
 	"fip_attach":           {Group: "vpc", Verb: "fip-attach", Args: []string{"fip"}},
@@ -192,9 +193,10 @@ var cliSpecs = map[string]CLISpec{
 	"dns_zone_get":      {Group: "dns", Verb: "zone-get", Args: []string{"id"}},
 	"dns_zone_create":   {Group: "dns", Verb: "zone-create", Args: []string{"domain"}},
 	"dns_zone_delete":   {Group: "dns", Verb: "zone-delete", Args: []string{"id"}},
+	"dns_zone_unlink":   {Group: "dns", Verb: "zone-unlink", Args: []string{"zone_id"}, Render: "dns-unlink"},
 	"dns_records":       {Group: "dns", Verb: "records", Args: []string{"zone_id"}},
 	"dns_record_get":    {Group: "dns", Verb: "record-get", Args: []string{"record_id"}},
-	"dns_record_create": {Group: "dns", Verb: "record-create", Args: []string{"zone_id", "name"}},
+	"dns_record_create": {Group: "dns", Verb: "record-create", Omit: map[string]bool{"retry_confirmation": true}, Args: []string{"zone_id", "name"}},
 	"dns_record_delete": {Group: "dns", Verb: "record-delete", Args: []string{"record_id"}},
 	"dns_operation":     {Group: "dns", Verb: "operation", Args: []string{"operation_id"}},
 
@@ -224,7 +226,7 @@ var cliSpecs = map[string]CLISpec{
 
 	// snat
 	"snat_list":   {Group: "snat", Verb: "list", Columns: []string{"id", "name", "status", "availability_zone", "nat_type"}},
-	"snat_create": {Group: "snat", Verb: "create", Args: []string{"name"}},
+	"snat_create": {Group: "snat", Verb: "create", Omit: map[string]bool{"retry_confirmation": true}, Args: []string{"name"}},
 	"snat_delete": {Group: "snat", Verb: "delete", Args: []string{"id"}},
 
 	// kafka

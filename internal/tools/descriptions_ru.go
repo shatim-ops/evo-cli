@@ -4,6 +4,8 @@
 
 package tools
 
+import "github.com/shatim-ops/evo-cli/internal/engine"
+
 // A tool is described twice, from one place: in English for the agent
 // (Tool.Description and the schema's descriptions — what MCP and
 // 'evo tools describe' with EVO_LANG=en show) and in Russian for the person
@@ -46,8 +48,14 @@ func argDescriptionsRU(t Tool, ru map[string]string) map[string]string {
 	if p, ok := props["confirmed"].(map[string]any); ok && out["confirmed"] == "" && p["description"] == confirmedDesc {
 		out["confirmed"] = confirmedDescRU
 	}
+	if props["retry_confirmation"] != nil {
+		out["retry_confirmation"] = "Одноразовое подтверждение ещё одной отправки после обрыва. Требует отдельного явного согласия человека."
+	}
 	return out
 }
+
+const networkRetryHelpRU = "\n\nЕсли ответ на создание потерялся, пустой список сразу после обрыва ещё не доказывает отсутствие ресурса. " +
+	"Для повторной отправки ответьте на отдельный вопрос в терминале. Скрипт с --yes останавливается с кодом 3."
 
 // toolsRU are the Russian descriptions of the tools, by tool name, grouped
 // as the commands are (cliSpecs). New sets Tool.ShortRU,
@@ -75,12 +83,14 @@ var toolsRU = map[string]toolRU{
 		Short: "ВМ по ID или имени: внутренний и внешний IP, состояние, интерфейсы",
 		Long: "Сведения о ВМ из облака по UUID или имени: внутренний IP (private_ip), внешний или floating IP (public_ip), " +
 			"состояние и все сетевые интерфейсы с их группами безопасности и подсетью. В отличие от 'evo status', который читает " +
-			"локальную запись развёртывания, показывает и внутренний IP — его, например, прописывают в настройки другого сервиса. " +
+			"локальную запись развёртывания, показывает и внутренний IP. ID и имя конфигурации берутся из карточки ВМ. " +
+			"С --light по UUID нужна одна карточка ВМ после проверки проекта. Пропущенные поля сети и отсутствующие данные конфигурации перечислены в not_checked. " +
 			"С --diagnose читает и правила каждой группы и отвечает проверками (ok, problem или unknown — каждая с фактом), " +
-			"доступом (порты, открытые в интернет, и источники порта 22 — как факты) и одним итогом: ok, problem или incomplete. " +
-			"Что evo прочитать не смогло — в not_checked с причиной и никогда не считается «в порядке». Ответ называет факты; " +
+			"доступом (порты, открытые в интернет, и источники порта 22) и итогом проверки состояния ВМ и сети: ok, problem или incomplete. " +
+			"Недостающие сведения о конфигурации перечислены в not_checked и на итог этой проверки не влияют. Ответ называет факты; " +
 			"изменить правило — отдельный вызов с согласием. Только чтение.",
 		Args: map[string]string{
+			"light":    "Прочитать только карточку ВМ. Пропускает группы безопасности, подсети и разрешённые пары адресов. Несовместим с --diagnose",
 			"diagnose": "Прочитать и правила групп безопасности ВМ и ответить проверками, доступом, итогом и not_checked",
 			"name":     "Имя ВМ (вместо vm_id)",
 			"vm_id":    "UUID ВМ (из ответа 'evo vm create', выходных данных стека или 'evo vm list'). Нужен vm_id или name",
@@ -311,6 +321,13 @@ var toolsRU = map[string]toolRU{
 	},
 
 	// disk
+	"disk_get": {
+		Short: "Карточка диска по UUID, включая шифрование и подключённые ВМ",
+		Long: "Прочитать диск одним запросом по UUID. С --allow-project сервер сначала проверяет список дисков проекта. " +
+			"Карточка показывает размер, тип, зону, признаки загрузочного и общего диска, шифрования и доступа только для чтения, " +
+			"серийный номер и подключённые ВМ. Поля, которые не удалось определить, перечислены в not_checked.",
+		Args: map[string]string{"disk_id": "UUID диска (из evo disk list)"},
+	},
 	"disk_list": {
 		Short: "Диски: id, имя, размер, состояние, тип, зона, к каким ВМ подключены",
 		Long:  "Диски проекта: id, имя, размер (ГБ), состояние, тип, зона и ВМ, к которым диск подключён. Только чтение.",
@@ -425,7 +442,8 @@ var toolsRU = map[string]toolRU{
 		Short: "Добавить статический маршрут в VPC (асинхронно)",
 		Long: "Добавить статический маршрут в VPC. Назначение — CIDR (--subnet); следующий узел — интерфейс ВМ " +
 			"(--next-hop-vm-id и --next-hop-interface-id), виртуальный IP (--next-hop-vip-id) или Magic Router " +
-			"(--next-hop-magic-router-id и --next-hop-az). Операция асинхронная: ход — 'evo vpc operation <operation-id>'.",
+			"(--next-hop-magic-router-id и --next-hop-az). Ход создания показывает 'evo vpc operation <operation-id>'. " +
+			"Проверьте сеть назначения в 'evo vpc routes <vpc-id>'." + networkRetryHelpRU,
 		Args: map[string]string{
 			"description":              "Описание маршрута (необязательно)",
 			"next_hop_az":              "Зона доступности (например, ru.AZ-1) для следующего узла Magic Router",
@@ -448,7 +466,7 @@ var toolsRU = map[string]toolRU{
 	},
 	"list_subnets": {
 		Short: "Подсети: UUID, имя, зона доступности",
-		Long: "Подсети проекта: UUID, имя, зона доступности. UUID или имя подсети передаётся в --subnet-id, например " +
+		Long: "Для каждой подсети указаны UUID, имя и зона доступности. CIDR и DNS-серверы показаны, если их вернуло облако. UUID или имя подсети передаётся в --subnet-id, например " +
 			"'evo vm create --subnet-id <UUID или имя>'. Только чтение.",
 	},
 	"list_security_groups": {
@@ -757,8 +775,9 @@ var toolsRU = map[string]toolRU{
 	"pg_create": {
 		Short: "Создать кластер PostgreSQL (платно, асинхронно)",
 		Long: "Создать кластер Managed PostgreSQL, платно, асинхронно. Имя, которое уже носит кластер проекта, " +
-			"отклоняется. Подсеть по умолчанию — основная подсеть зоны профиля. Публичного доступа нет: такого " +
-			"параметра API не принимает.",
+			"отклоняется. Без --subnet-id evo предпочитает основную подсеть зоны профиля. Если зона профиля не задана, " +
+			"evo выбирает открытую зону с подсетью проекта, начиная с ru.AZ-2, и предпочитает её основную подсеть. " +
+			"Публичного доступа нет: такого параметра API не принимает.",
 		Args: map[string]string{
 			"backup_retention_days": "Срок хранения резервных копий, дней (по умолчанию 14)",
 			"backup_schedule":       "Расписание резервных копий, CRON (по умолчанию '0 3 * * 0'; не чаще раза в 6 часов)",
@@ -1010,7 +1029,7 @@ var toolsRU = map[string]toolRU{
 		Short: "Удалить зону DNS вместе с её записями",
 		Long: "Удалить зону DNS по id (список: 'evo dns zones') вместе с её записями. Видимость зоны " +
 			"(--type public или private) указывать не обязательно: evo определяет её по id зоны. Приватную зону, " +
-			"связанную с VPC, evo не удаляет: Cloud.ru удаляет её только после снятия связей в личном кабинете. " +
+			"связанную с VPC, можно удалить после снятия каждой связи командой «evo dns zone-unlink». " +
 			"evo ждёт удаления до 45 с: ответ deleted или deleting с operation_id (evo dns operation).",
 		Args: map[string]string{
 			"wait": deleteWaitRU,
@@ -1018,9 +1037,17 @@ var toolsRU = map[string]toolRU{
 			"type": "Видимость зоны: public или private. Необязательно: без неё evo определяет видимость по id",
 		},
 	},
+	"dns_zone_unlink": {
+		Short: "Отвязать приватную зону DNS от VPC",
+		Long:  "Снять связь приватной зоны DNS с одной VPC. В этой VPC перестанут разрешаться имена из зоны. ID связанных VPC перечислены в linkedVpcIds команды «evo dns zone-get».",
+		Args: map[string]string{
+			"zone_id": "UUID приватной зоны из списка «evo dns zones», обязательный",
+			"vpc_id":  "UUID VPC из поля linkedVpcIds зоны, обязательный",
+		},
+	},
 	"dns_operation": {
 		Short: "Состояние асинхронной операции DNS",
-		Long: "Состояние асинхронной операции DNS по id — его возвращают создание и удаление зон и записей DNS: " +
+		Long: "Состояние асинхронной операции DNS по id — его возвращают создание и удаление зон и записей DNS, а также отвязка зоны от VPC: " +
 			"done — завершена ли операция, error — ошибка, elapsed_sec — сколько она идёт, resource_status — состояние её ресурса. С --wait-seconds команда сама ждёт завершения до N " +
 			"секунд и выводит итоговое состояние. Только чтение.",
 		Args: map[string]string{
@@ -1048,9 +1075,10 @@ var toolsRU = map[string]toolRU{
 	},
 	"dns_record_create": {
 		Short: "Добавить запись DNS в зону (асинхронно)",
-		Long:  "Добавить запись DNS в зону. Операция асинхронная: ход — 'evo dns operation <operation-id>'.",
+		Long: "Ход создания показывает 'evo dns operation <operation-id>'. " +
+			"Проверьте имя и тип записи в 'evo dns records <zone-id>'." + networkRetryHelpRU,
 		Args: map[string]string{
-			"name": "Имя записи (хост), например www или @ (обязательный)",
+			"name": "Имя записи в зоне, например www, @ или полное имя с доменом этой зоны (обязательный)",
 			"record_type": "Тип записи: a, aaaa, cname, mx, ns, spf, txt, caa, srv (в любом регистре; отправляется строчными, " +
 				"как принимает API), обязательный",
 			"ttl":     "TTL, секунд (по умолчанию 300)",
@@ -1276,7 +1304,8 @@ var toolsRU = map[string]toolRU{
 			"освобождается только вместе со шлюзом. Зона — из настроек; другая — --zone (имя) или " +
 			"--availability-zone-id. Шлюз платный.\n\n" +
 			"'evo k8s create' шлюз не создаёт: кластер Managed Kubernetes поднимается без исходящего доступа. " +
-			"Если нагрузкам нужно скачивать публичные образы, создайте шлюз в зоне узлов кластера.",
+			"Если нагрузкам нужно скачивать публичные образы, создайте шлюз в зоне узлов кластера. " +
+			"Проверьте имя и зону шлюза в 'evo snat list'." + networkRetryHelpRU,
 		Args: map[string]string{
 			"availability_zone_id": "UUID зоны доступности (вместо --zone)",
 			"name":                 "Имя SNAT-шлюза (обязательный)",
@@ -1295,7 +1324,7 @@ var toolsRU = map[string]toolRU{
 
 	"subnet_create": {
 		Short: "Создать подсеть в VPC",
-		Long: "Создать подсеть: частную сеть IPv4 в одной зоне доступности VPC. До вопроса отказывает имя или сеть, " +
+		Long: "Создать бесплатную подсеть: частную сеть IPv4 в одной зоне доступности VPC. До вопроса отказывает имя или сеть, " +
 			"которые в VPC уже есть, и VPC не из проекта.",
 		Args: map[string]string{
 			"name":                 "Имя подсети: первая — латинская буква, дальше буквы, цифры, '.', '-', '_'",
@@ -1310,10 +1339,10 @@ var toolsRU = map[string]toolRU{
 	},
 	"subnet_delete": {
 		Short: "Удалить подсеть",
-		Long: "Удалить подсеть по id (список: 'evo vpc subnets'). Подсеть, в которой ещё есть ВМ, балансировщики " +
-			"или кластеры, отказывает до вопроса.",
+		Long:  "Удалить подсеть по UUID или имени. При совпадении имён, а также для шестнадцатеричного или похожего на UUID имени укажите UUID из 'evo vpc subnets'. Используемую подсеть удалить нельзя.",
 		Args: map[string]string{
-			"subnet_id": "UUID подсети (список: evo vpc subnets), обязательный",
+			"subnet_id": "UUID подсети (список: evo vpc subnets). Нужен subnet_id или name",
+			"name":      "Имя подсети для предварительного просмотра. Удаление подтверждается по UUID",
 		},
 	},
 
@@ -1415,7 +1444,8 @@ var toolsRU = map[string]toolRU{
 		Short: "Создать кластер Managed Redis (платно, асинхронно)",
 		Long: "Создать кластер Managed Redis, платно, асинхронно. Имя, которое уже носит кластер проекта, отклоняется. " +
 			"Все узлы — в зоне подсети (по умолчанию — основная подсеть зоны из настроек, иначе другой зоны). " +
-			"MASTER_REPLICA (по умолчанию): мастер и две реплики — три платных узла на шард; STANDALONE — один узел.",
+			"MASTER_REPLICA (по умолчанию): мастер и две реплики — три платных узла на шард; STANDALONE — один узел. " +
+			"Кластер платный. У evo пока нет числовой оценки для Managed Redis. В JSON это класс paid_unpriced. Тариф Managed Redis: " + engine.TariffURL(engine.ResourceRedis),
 		Args: map[string]string{
 			"cpu":              "vCPU, вместе с --ram: подбирает конфигурацию",
 			"description":      "Описание",
@@ -1441,8 +1471,8 @@ var toolsRU = map[string]toolRU{
 	"redis_operation": {
 		Short: "Состояние асинхронной операции Redis",
 		Long: "Состояние асинхронной операции Managed Redis по id — его возвращают создание и удаление кластера: " +
-			"done — завершена ли операция, error — ошибка, elapsed_sec — сколько она идёт, resource_status — состояние её ресурса. С --wait-seconds команда сама ждёт завершения до N " +
-			"секунд и выводит итоговое состояние. Только чтение.",
+			"done — завершена ли операция, error — ошибка, elapsed_sec — сколько она идёт, resource_status — состояние её ресурса. " +
+			"Лимит --wait-seconds включает чтение из API. Если время вышло, команда показывает последнее полученное состояние. Если ни одно чтение операции не удалось, она сообщает об ошибке. Только чтение.",
 		Args: map[string]string{
 			"operation_id": "UUID операции (обязательный)",
 			"wait_seconds": opWaitDescRU,

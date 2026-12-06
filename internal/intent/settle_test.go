@@ -46,7 +46,7 @@ func TestSettle_OnlyAnEarlierCallThatIsNotInFlight(t *testing.T) {
 		{"a cut call of a process that is gone", Intent{PID: gone, StartedAt: t0, Canon: canon}, false, true},
 		{"a call of this process that returned", Intent{PID: os.Getpid(), StartedAt: t0, Canon: canon}, true, true},
 		{"a call of this process in flight", Intent{PID: os.Getpid(), StartedAt: t0, Canon: canon}, false, false},
-		{"a call of another live process in flight", Intent{PID: os.Getppid(), StartedAt: t0, Canon: canon}, false, false},
+		{"an old receipt naming an unrelated live process", Intent{PID: os.Getppid(), StartedAt: t0, Canon: canon}, false, true},
 		{"a call of another live process that returned", Intent{PID: os.Getppid(), StartedAt: t0, Canon: canon}, true, true},
 		{"a later call", Intent{PID: gone, StartedAt: t0.Add(2 * time.Minute), Canon: canon}, true, false},
 		{"another call on the same resource", Intent{PID: gone, StartedAt: t0, Canon: []byte(`{"name":"data","size_gb":20}`)}, true, false},
@@ -79,7 +79,7 @@ func TestSettle_OnlyAnEarlierCallThatIsNotInFlight(t *testing.T) {
 				t.Fatal(err)
 			}
 			Close(done, history.Outcome{Result: history.Found})
-			Settle(dir, done, history.Outcome{Result: history.Found})
+			Settle(dir, done, history.Outcome{Result: history.Found}, nil)
 			if removed := len(Pending(dir)) == 0; removed != c.removed {
 				t.Errorf("removed %v, want %v: %+v", removed, c.removed, Pending(dir))
 			}
@@ -116,7 +116,7 @@ func TestSettle_TheSameArgumentsOnAnotherTargetAreAnotherCall(t *testing.T) {
 				t.Fatal(err)
 			}
 			Close(done, history.Outcome{Result: history.Found})
-			Settle(dir, done, history.Outcome{Result: history.Found})
+			Settle(dir, done, history.Outcome{Result: history.Found}, nil)
 			if removed := len(Pending(dir)) == 0; removed != c.removed {
 				t.Errorf("removed %v, want %v: %+v", removed, c.removed, Pending(dir))
 			}
@@ -155,7 +155,7 @@ func TestSettle_TheSameArgumentsOnOtherPartiesAreAnotherCall(t *testing.T) {
 				t.Fatal(err)
 			}
 			Close(done, history.Outcome{Result: history.Found})
-			Settle(dir, done, history.Outcome{Result: history.Found})
+			Settle(dir, done, history.Outcome{Result: history.Found}, nil)
 			if removed := len(Pending(dir)) == 0; removed != c.removed {
 				t.Errorf("removed %v, want %v: %+v", removed, c.removed, Pending(dir))
 			}

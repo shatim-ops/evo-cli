@@ -11,14 +11,30 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
+// planDeploymentView selects the folder records that can establish VM ownership
+// for this call. An unreadable state supplies no ownership evidence.
+func planDeploymentView(ctx context.Context, eng *engine.Engine) *engine.Engine {
+	project := callProject(ctx)
+	if project == "" {
+		return eng
+	}
+	local := *eng
+	local.DeploymentView = &state.File{}
+	if sf, err := state.Read(state.DefaultPath(eng.StateDir)); err == nil {
+		local.DeploymentView = sf.ProjectView(func(id string) bool { return projectscope.Canonical(id) == project })
+	}
+	return &local
+}
+
 // folderVMs are the VMs the state of eng's folder records: the folder's
 // own, which deploy_plan plans again and deploy_apply adopts (D73).
 func folderVMs(eng *engine.Engine) []string {
-	sf, err := state.Read(state.DefaultPath(eng.StateDir))
+	sf, err := eng.ReadDeploymentView()
 	if err != nil {
 		return nil
 	}
@@ -44,7 +60,7 @@ func vmNameFree(ctx context.Context, eng *engine.Engine, name string, own func(i
 		// A VM own does not pass may still be this folder's: provision takes
 		// none but one it left creating (agent run of 1.7.0, №10: the
 		// refusal said the state did not record a VM it records).
-		if slices.Contains(folderVMs(eng), vm.ID) {
+		if slices.Contains(folderVMs(planDeploymentView(ctx, eng)), vm.ID) {
 			return recordedVMResult(name, vm.ID, vm.Status)
 		}
 		return foreignVMResult(name, vm.ID, vm.Status)

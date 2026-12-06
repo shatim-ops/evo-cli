@@ -157,7 +157,8 @@ var faultMatrixCases = []faultMatrixCase{
 	apiCase("pg_backup_create", map[string]any{"cluster_id": faultPGCluster, "name": "evo-b", "confirmed": true}),
 	apiCase("tg_create", map[string]any{"name": "evo-tg", "targets": []any{map[string]any{"id": faultTargetVM, "interface_id": faultNIC}}, "confirmed": true}),
 	apiCase("vpc_route_create", map[string]any{"vpc_id": faultVPC, "subnet": "192.168.10.0/24", "next_hop_vip_id": "vip-1", "confirmed": true}),
-	apiCase("dns_record_create", map[string]any{"zone_id": "z-1", "type": "public", "name": "www", "record_type": "a", "value": "203.0.113.7", "confirmed": true}),
+	apiCase("dns_record_create", map[string]any{"zone_id": "z-1", "type": "public", "name": "www", "record_type": "a", "value": "203.0.113.7", "confirmed": true},
+		faultResource{host: "dns.api.cloud.ru", path: "/v1/publicZones", ID: "z-1", Name: "example.test.", before: true}),
 	func() faultMatrixCase {
 		c := apiCase("cert_issue_le", map[string]any{"name": "evo-le", "dns_names": []any{"www.example.com"}, "confirmed": true})
 		// The issue's operation names no certificate (api-contract.json);
@@ -314,7 +315,8 @@ var faultMatrixOut = map[string]string{
 	"ar_delete": faultOutRemoves, "ca_delete": faultOutRemoves, "close_ports": faultOutRemoves, "sg_rule_delete": faultOutRemoves, "ca_stop": faultOutRemoves,
 	"cert_delete": faultOutRemoves, "disk_delete": faultOutRemoves, "disk_detach": faultOutRemoves,
 	"dns_record_delete": faultOutRemoves, "dns_zone_delete": faultOutRemoves, "image_delete": faultOutRemoves,
-	"k8s_delete": faultOutRemoves, "k8s_nodepool_delete": faultOutRemoves, "backup_delete": faultOutRemoves, "kafka_delete": faultOutRemoves, "lb_delete": faultOutRemoves,
+	"dns_zone_unlink": faultOutRemoves,
+	"k8s_delete":      faultOutRemoves, "k8s_nodepool_delete": faultOutRemoves, "backup_delete": faultOutRemoves, "kafka_delete": faultOutRemoves, "lb_delete": faultOutRemoves,
 	"pg_db_delete": faultOutRemoves, "pg_delete": faultOutRemoves, "pg_user_delete": faultOutRemoves,
 	"redis_delete": faultOutRemoves, "release_floating_ip": faultOutRemoves, "s3_bucket_delete": faultOutRemoves,
 	"s3_rm": faultOutRemoves, "secret_delete": faultOutRemoves, "snat_delete": faultOutRemoves,

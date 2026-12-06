@@ -28,7 +28,10 @@ func stateDirWorld(t *testing.T) (dir string) {
 	t.Setenv("CLOUDRU_KEY_ID", "k")
 	t.Setenv("CLOUDRU_SECRET", "s")
 	t.Setenv("CLOUDRU_PROJECT_ID", "00000000-0000-4000-8000-0000000000aa")
-	if _, err := intent.Open(intent.Dir(dir), intent.Intent{Tool: "vm_reboot", Target: "vm_id=left-by-an-earlier-run"}); err != nil {
+	if _, err := intent.Open(intent.Dir(dir), intent.Intent{Tool: "vm_reboot", Target: "vm_id=left-by-an-earlier-run", ProjectID: "00000000-0000-4000-8000-0000000000aa"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := intent.Open(intent.Dir(dir), intent.Intent{Tool: "vm_reboot", Target: "vm_id=legacy-unscoped"}); err != nil {
 		t.Fatal(err)
 	}
 	return dir
@@ -62,12 +65,12 @@ func TestStateDir_EveryBuildOfTheProductDeclaresTheEnginesDirectory(t *testing.T
 
 	names := func(answer string) bool { return strings.Contains(answer, "left-by-an-earlier-run") }
 	skill, _ := newRegistry().Lookup("agent_skill")
-	if text, _ := skill.Handler(context.Background(), map[string]any{"group": "vm"}); !names(text) {
+	if text, _ := skill.Handler(context.Background(), map[string]any{"group": "vm"}); !names(text) || !strings.Contains(text, "legacy-unscoped") {
 		t.Errorf("the CLI's registry does not read the records of %s:\n%s", dir, text)
 	}
 	for _, allow := range [][]string{nil, {"00000000-0000-4000-8000-0000000000aa"}} {
 		for transport, call := range mcpTransports(t, allow) {
-			if a := call("agent_skill", map[string]any{"group": "vm"}); !names(a.text) {
+			if a := call("agent_skill", map[string]any{"group": "vm"}); !names(a.text) || strings.Contains(a.text, "legacy-unscoped") != (len(allow) == 0) {
 				t.Errorf("evo mcp over %s, --allow-project %v, does not read the records of %s:\n%s", transport, allow, dir, a.text)
 			}
 		}

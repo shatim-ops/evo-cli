@@ -64,21 +64,24 @@ func TestProvisionAccessRecoveryScope(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			project, key = test.project, test.key
 			cur, _ := reg.newEngine(nil)
-			if strings.Contains(reg.pendingNote(in, cur.Maker()), id) != test.visible {
+			if strings.Contains(reg.pendingNote(in, cur), id) != test.visible {
 				t.Fatal("wrong file visibility in pending note")
 			}
 			status, _ := reg.Lookup("status")
 			list, _ := reg.Lookup("list")
 			text, isErr := status.Handler(ctx, map[string]any{"refresh": false})
 			var out map[string]any
-			if isErr || json.Unmarshal([]byte(text), &out) != nil || out["vm_id"] != resMine {
+			if isErr || json.Unmarshal([]byte(text), &out) != nil || (out["vm_id"] == resMine) != (project == ownProject) {
 				t.Fatal("missing status")
+			}
+			if project != ownProject && out["status"] != "none" {
+				t.Fatalf("foreign deployment in status: %s", text)
 			}
 			if strings.Contains(text, id) != test.visible {
 				t.Fatal("wrong file visibility in status")
 			}
 			text, isErr = list.Handler(ctx, nil)
-			if isErr || !strings.Contains(text, resMine) || strings.Contains(text, id) {
+			if isErr || strings.Contains(text, resMine) != (project == ownProject) || strings.Contains(text, id) {
 				t.Fatal("list must retain deployment without exposing its receipt")
 			}
 		})

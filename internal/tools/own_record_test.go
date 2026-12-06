@@ -78,22 +78,23 @@ func TestIntent_ACallsOwnRecordIsNotInItsOwnAnswer(t *testing.T) {
 // the cost of the layer on Windows).
 func TestIntent_ACallReadsTheRecordsOnceUntilItWritesThere(t *testing.T) {
 	dir := t.TempDir()
+	r := New(nil)
 	ctx := context.WithValue(context.Background(), callRecordsKey{}, &callRecords{})
-	if n := len(pendingIn(ctx, dir)); n != 0 {
+	if n := len(r.pendingIn(ctx, dir)); n != 0 {
 		t.Fatalf("%d records in an empty directory", n)
 	}
 	if _, err := intent.Open(intent.Dir(dir), intent.Intent{Tool: "vm_reboot", Target: "vm_id=" + resMine}); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(pendingIn(ctx, dir)); n != 0 {
+	if n := len(r.pendingIn(ctx, dir)); n != 0 {
 		t.Errorf("the call read the directory again: %d records, want the first reading", n)
 	}
 	forgetPending(ctx)
-	if n := len(pendingIn(ctx, dir)); n != 1 {
+	if n := len(r.pendingIn(ctx, dir)); n != 1 {
 		t.Errorf("%d records after the call wrote there, want 1", n)
 	}
 	// A layer called on its own, with no call around it, reads the directory.
-	if n := len(pendingIn(context.Background(), dir)); n != 1 {
+	if n := len(r.pendingIn(context.Background(), dir)); n != 1 {
 		t.Errorf("%d records read with no call, want 1", n)
 	}
 }

@@ -36,7 +36,7 @@ var errNoSize = errors.New("no compose file to size the VM by")
 // the reads found, an image the project cannot use, or a setting a new VM
 // needs and none gives (DeployInputError).
 func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview, error) {
-	sf, err := state.Read(state.DefaultPath(e.StateDir))
+	sf, err := e.ReadDeploymentView()
 	if err != nil || sf.ActiveComposeDeployment() != nil {
 		return nil, nil
 	}
@@ -46,7 +46,7 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 	// answer — and the zone with the network (previewNetwork). Without the
 	// key the preview shows what is known and names what is missing (D31):
 	// the key is needed to create, not to look.
-	project, err := compose.Parse(e.Config.ComposeFile)
+	project, err := e.parseCompose(e.Config.ComposeFile)
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +305,7 @@ func (e *Engine) UpdatePortPreview(parent context.Context, u *DeployUpdate, cidr
 // v2.0: use preview (preview.cost, preview.vm, …).
 func (e *Engine) DeployDetailsV11(p *CreatePreview) map[string]any {
 	var tcp, udp []int
-	if project, err := compose.Parse(e.Config.ComposeFile); err == nil {
+	if project, err := e.parseCompose(e.Config.ComposeFile); err == nil {
 		tcp, udp = project.Ports, project.UDPPorts
 	}
 	sg := map[string]string{"id": "", "name": ""}

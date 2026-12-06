@@ -64,6 +64,7 @@ const (
 	inWorkDir    baseDir = iota // the working directory: the project
 	inHome                      // os.UserHomeDir
 	inUserConfig                // os.UserConfigDir: %APPDATA% on Windows, ~/Library/Application Support on macOS
+	inXDGConfig                 // $XDG_CONFIG_HOME, or ~/.config on every OS (OpenCode)
 )
 
 func (b baseDir) dir() (string, error) {
@@ -72,22 +73,52 @@ func (b baseDir) dir() (string, error) {
 		return os.UserHomeDir()
 	case inUserConfig:
 		return os.UserConfigDir()
+	case inXDGConfig:
+		if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
+			return d, nil
+		}
+		h, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(h, ".config"), nil
 	}
 	return os.Getwd()
 }
 
-// clientFile is a file of a client: rel (slash-separated) under base.
+// clientFile is a file of a client: rel (slash-separated) under base. When alt
+// is set and already on disk (e.g. opencode.jsonc, which OpenCode reads after
+// opencode.json so its settings win when both exist), alt is chosen; when alt
+// is absent, rel is used.
 type clientFile struct {
 	base baseDir
 	rel  string
+	alt  string
 }
 
 func (f clientFile) path() (string, error) {
+	path, _, _, err := f.paths()
+	return path, err
+}
+
+// paths returns the file to write (alt when it is on disk, else rel), the
+// paired base file rel whenever alt is chosen (whether rel already exists or
+// may appear while waiting for confirmation), and altGuard when rel is chosen
+// so write can detect if alt appeared while waiting.
+func (f clientFile) paths() (path, shadowed, altGuard string, err error) {
 	dir, err := f.base.dir()
 	if err != nil {
-		return "", err
+		return "", "", "", err
 	}
-	return filepath.Join(dir, filepath.FromSlash(f.rel)), nil
+	rel := filepath.Join(dir, filepath.FromSlash(f.rel))
+	if f.alt != "" {
+		alt := filepath.Join(dir, filepath.FromSlash(f.alt))
+		if _, err := os.Lstat(alt); err == nil {
+			return alt, rel, "", nil
+		}
+		return rel, "", alt, nil
+	}
+	return rel, "", "", nil
 }
 
 // skillFile is where --skill puts the rules: a file all evo's (SKILL.md,
@@ -118,8 +149,14 @@ type agentClient struct {
 
 	// How the client spells an entry.
 	stdioType string // "type" of a stdio entry; "" for none
-	httpType  string // "type" of an HTTP entry; "" for none
-	urlKey    string // the key of the server's URL
+	// commandArgv: "command" is one array of the executable and its
+	// arguments, with no "args" key (OpenCode).
+	commandArgv bool
+	httpType    string // "type" of an HTTP entry; "" for none
+	urlKey      string // the key of the server's URL
+	// httpNoOAuth: "oauth": false on an HTTP entry so the client uses
+	// the Bearer header instead of starting OAuth discovery (OpenCode).
+	httpNoOAuth bool
 	// tokenRef is how the client reads an environment variable in a
 	// header, a format of the variable's name; "" when it cannot, and
 	// the header gets a placeholder to replace.
@@ -127,6 +164,12 @@ type agentClient struct {
 	// tokenEnvKey: the client takes the name of the token's variable in
 	// this key instead of a header (Codex: bearer_token_env_var).
 	tokenEnvKey string
+	// dropKeys, dropOnHTTP, dropOnStdio: keys forbidden by the client's
+	// entry schema (always, on an HTTP entry, or on a stdio entry) so a
+	// replacement strips them instead of keeping them as user keys.
+	dropKeys    []string
+	dropOnHTTP  []string
+	dropOnStdio []string
 
 	// fullPath: the client starts evo by the full path of this evo, not
 	// from a PATH — a desktop app does not read the shell's PATH. evo
@@ -145,6 +188,13 @@ type agentClient struct {
 	// readOnly: --read-only by default (В-4) — the client is an agent
 	// nobody watches, which sets confirmed=true itself.
 	readOnly bool
+	// legacyDefault: an earlier release of evo wrote releasedDefaultToolsets
+	// (before auth joined defaultToolsets) for this client, so that exact
+	// entry is upgraded without --force. False for clients added in 1.10+.
+	legacyDefault bool
+	// reloadEN, reloadRU: how the client picks up a file change, when not
+	// the generic restart/reload hint.
+	reloadEN, reloadRU string
 	// noteEN, noteRU: what to know about the client after setup.
 	noteEN, noteRU string
 }
@@ -153,45 +203,45 @@ type agentClient struct {
 var agentClients = []agentClient{
 	{
 		name: "claude-code", title: "Claude Code", docs: "https://code.claude.com/docs/en/mcp",
-		format: formatJSON, servers: "mcpServers",
-		config: map[agentScope]clientFile{scopeProject: {inWorkDir, ".mcp.json"}, scopeUser: {inHome, ".claude.json"}},
+		format: formatJSON, servers: "mcpServers", legacyDefault: true,
+		config: map[agentScope]clientFile{scopeProject: {base: inWorkDir, rel: ".mcp.json"}, scopeUser: {base: inHome, rel: ".claude.json"}},
 		skill: map[agentScope]skillFile{
-			scopeProject: {clientFile{inWorkDir, ".claude/skills/evo/SKILL.md"}, true},
-			scopeUser:    {clientFile{inHome, ".claude/skills/evo/SKILL.md"}, true},
+			scopeProject: {clientFile{base: inWorkDir, rel: ".claude/skills/evo/SKILL.md"}, true},
+			scopeUser:    {clientFile{base: inHome, rel: ".claude/skills/evo/SKILL.md"}, true},
 		},
 		httpType: "http", urlKey: "url", tokenRef: "${%s}",
 	},
 	{
 		name: "cursor", title: "Cursor", docs: "https://cursor.com/docs/context/mcp",
-		format: formatJSON, servers: "mcpServers",
-		config: map[agentScope]clientFile{scopeProject: {inWorkDir, ".cursor/mcp.json"}, scopeUser: {inHome, ".cursor/mcp.json"}},
-		skill:  map[agentScope]skillFile{scopeProject: {clientFile{inWorkDir, "AGENTS.md"}, false}},
+		format: formatJSON, servers: "mcpServers", legacyDefault: true,
+		config: map[agentScope]clientFile{scopeProject: {base: inWorkDir, rel: ".cursor/mcp.json"}, scopeUser: {base: inHome, rel: ".cursor/mcp.json"}},
+		skill:  map[agentScope]skillFile{scopeProject: {clientFile{base: inWorkDir, rel: "AGENTS.md"}, false}},
 		urlKey: "url", tokenRef: "${env:%s}",
 	},
 	{
 		name: "vscode", title: "VS Code", docs: "https://code.visualstudio.com/docs/copilot/reference/mcp-configuration",
-		format: formatJSON, servers: "servers", comments: true,
-		config:    map[agentScope]clientFile{scopeProject: {inWorkDir, ".vscode/mcp.json"}, scopeUser: {inUserConfig, "Code/User/mcp.json"}},
-		skill:     map[agentScope]skillFile{scopeProject: {clientFile{inWorkDir, "AGENTS.md"}, false}},
+		format: formatJSON, servers: "servers", comments: true, legacyDefault: true,
+		config:    map[agentScope]clientFile{scopeProject: {base: inWorkDir, rel: ".vscode/mcp.json"}, scopeUser: {base: inUserConfig, rel: "Code/User/mcp.json"}},
+		skill:     map[agentScope]skillFile{scopeProject: {clientFile{base: inWorkDir, rel: "AGENTS.md"}, false}},
 		stdioType: "stdio", httpType: "http", urlKey: "url", tokenRef: "${env:%s}",
 	},
 	{
 		name: "gemini", title: "Gemini CLI", docs: "https://geminicli.com/docs/tools/mcp-server/",
-		format: formatJSON, servers: "mcpServers",
-		config: map[agentScope]clientFile{scopeProject: {inWorkDir, ".gemini/settings.json"}, scopeUser: {inHome, ".gemini/settings.json"}},
+		format: formatJSON, servers: "mcpServers", legacyDefault: true,
+		config: map[agentScope]clientFile{scopeProject: {base: inWorkDir, rel: ".gemini/settings.json"}, scopeUser: {base: inHome, rel: ".gemini/settings.json"}},
 		skill: map[agentScope]skillFile{
-			scopeProject: {clientFile{inWorkDir, "GEMINI.md"}, false},
-			scopeUser:    {clientFile{inHome, ".gemini/GEMINI.md"}, false},
+			scopeProject: {clientFile{base: inWorkDir, rel: "GEMINI.md"}, false},
+			scopeUser:    {clientFile{base: inHome, rel: ".gemini/GEMINI.md"}, false},
 		},
 		urlKey: "httpUrl", tokenRef: "${%s}",
 	},
 	{
 		name: "codex", title: "Codex", docs: "https://developers.openai.com/codex/mcp",
-		format: formatTOML, servers: "mcp_servers",
-		config: map[agentScope]clientFile{scopeProject: {inWorkDir, ".codex/config.toml"}, scopeUser: {inHome, ".codex/config.toml"}},
+		format: formatTOML, servers: "mcp_servers", legacyDefault: true,
+		config: map[agentScope]clientFile{scopeProject: {base: inWorkDir, rel: ".codex/config.toml"}, scopeUser: {base: inHome, rel: ".codex/config.toml"}},
 		skill: map[agentScope]skillFile{
-			scopeProject: {clientFile{inWorkDir, "AGENTS.md"}, false},
-			scopeUser:    {clientFile{inHome, ".codex/AGENTS.md"}, false},
+			scopeProject: {clientFile{base: inWorkDir, rel: "AGENTS.md"}, false},
+			scopeUser:    {clientFile{base: inHome, rel: ".codex/AGENTS.md"}, false},
 		},
 		// Codex reads .codex/config.toml of a trusted project only (D22).
 		scope:  scopeUser,
@@ -200,11 +250,31 @@ var agentClients = []agentClient{
 		noteRU: "Codex читает .codex/config.toml проекта, только если проект доверенный; --scope project пишет этот файл.",
 	},
 	{
+		// Format documentation: https://opencode.ai/docs/mcp-servers/ (linked in docs/agent-setup.md).
+		name: "opencode", title: "OpenCode", docs: "docs/agent-setup.md",
+		format: formatJSON, servers: "mcp.servers", comments: true,
+		config: map[agentScope]clientFile{
+			scopeProject: {base: inWorkDir, rel: "opencode.json", alt: "opencode.jsonc"},
+			scopeUser:    {base: inXDGConfig, rel: "opencode/opencode.json", alt: "opencode/opencode.jsonc"},
+		},
+		skill: map[agentScope]skillFile{
+			scopeProject: {clientFile{base: inWorkDir, rel: "AGENTS.md"}, false},
+			scopeUser:    {clientFile{base: inXDGConfig, rel: "opencode/AGENTS.md"}, false},
+		},
+		stdioType: "local", commandArgv: true,
+		httpType: "remote", urlKey: "url", httpNoOAuth: true, tokenRef: "{env:%s}",
+		dropKeys:    []string{"args"},
+		dropOnHTTP:  []string{"command", "environment", "cwd"},
+		dropOnStdio: []string{"url", "headers", "oauth"},
+		reloadEN:    "OpenCode reloads its configuration automatically; if the evo tools do not appear in the session, check /mcps or reload MCP servers.",
+		reloadRU:    "OpenCode перечитывает настройки сам; если инструменты evo не появились в сессии, проверьте /mcps или перечитайте MCP-серверы.",
+	},
+	{
 		// A desktop app: it reads only the file of the user, and starts evo
 		// without the shell's PATH. No build for Linux.
 		name: "claude-desktop", title: "Claude Desktop", docs: "https://modelcontextprotocol.io/docs/develop/connect-local-servers",
-		format: formatJSON, servers: "mcpServers",
-		config:    map[agentScope]clientFile{scopeUser: {inUserConfig, "Claude/claude_desktop_config.json"}},
+		format: formatJSON, servers: "mcpServers", legacyDefault: true,
+		config:    map[agentScope]clientFile{scopeUser: {base: inUserConfig, rel: "Claude/claude_desktop_config.json"}},
 		scope:     scopeUser,
 		urlKey:    "url",
 		fullPath:  true,
@@ -326,12 +396,19 @@ func (c agentClient) entry(s serverSpec) (e agentconf.Entry, placeholder bool) {
 		if c.stdioType != "" {
 			e = append(e, agentconf.Field{Key: "type", Value: c.stdioType})
 		}
+		if c.commandArgv {
+			cmd := append([]string{c.command()}, s.args...)
+			return append(e, agentconf.Field{Key: "command", Value: cmd}), false
+		}
 		return append(e, agentconf.Field{Key: "command", Value: c.command()}, agentconf.Field{Key: "args", Value: s.args}), false
 	}
 	if c.httpType != "" {
 		e = append(e, agentconf.Field{Key: "type", Value: c.httpType})
 	}
 	e = append(e, agentconf.Field{Key: c.urlKey, Value: s.url})
+	if c.httpNoOAuth {
+		e = append(e, agentconf.Field{Key: "oauth", Value: false})
+	}
 	if c.tokenEnvKey != "" {
 		return append(e, agentconf.Field{Key: c.tokenEnvKey, Value: envBearerToken}), false
 	}
@@ -340,6 +417,16 @@ func (c agentClient) entry(s serverSpec) (e agentconf.Entry, placeholder bool) {
 		token, placeholder = fmt.Sprintf(c.tokenRef, envBearerToken), false
 	}
 	return append(e, agentconf.Field{Key: "headers", Value: agentconf.Entry{{Key: "Authorization", Value: "Bearer " + token}}}), placeholder
+}
+
+// genericClient is the common entry schema printed when --print is used
+// without --client, or in a format other than the client's own: mcpServers in
+// JSON, [mcp_servers] in TOML.
+func genericClient(format configFormat) agentClient {
+	if format == formatTOML {
+		return agentClient{format: formatTOML, servers: sharedServers[formatTOML], urlKey: "url", tokenEnvKey: "bearer_token_env_var"}
+	}
+	return agentClient{format: formatJSON, servers: sharedServers[formatJSON], httpType: "http", urlKey: "url", tokenRef: "${%s}"}
 }
 
 // render is a configuration file holding only the entry, in format: under
@@ -351,18 +438,55 @@ func (c agentClient) render(format configFormat, e agentconf.Entry) []byte {
 		servers = sharedServers[format]
 	}
 	if format == formatTOML {
-		return agentconf.TOMLDocument([]string{servers, mcpServerName}, e)
+		return agentconf.TOMLDocument(append(strings.Split(servers, "."), mcpServerName), e)
 	}
 	return agentconf.JSONDocument(servers, mcpServerName, e)
 }
 
 // merge puts the entry into the client's configuration file old. Only the
-// keys evo writes are evo's: what the user added to the entry stays.
+// keys evo writes (and any keys forbidden by the client's schema for this
+// transport) are replaced: valid user keys stay.
 func (c agentClient) merge(old []byte, e agentconf.Entry) (agentconf.Result, error) {
+	own := c.ownedKeysFor(e)
 	if c.format == formatTOML {
-		return agentconf.TOML(old, []string{c.servers, mcpServerName}, e, c.ownedKeys())
+		return agentconf.TOML(old, []string{c.servers, mcpServerName}, e, own)
 	}
-	return agentconf.JSON(old, c.servers, mcpServerName, e, c.ownedKeys(), c.comments)
+	return agentconf.JSON(old, c.servers, mcpServerName, e, own, c.comments)
+}
+
+// mergePaired merges e into target while consulting and validating a paired
+// lower-precedence file base (e.g. opencode.json beside opencode.jsonc).
+func (c agentClient) mergePaired(target, base []byte, baseExists bool, e agentconf.Entry) (agentconf.PairedResult, bool, error) {
+	own := c.ownedKeysFor(e)
+	return agentconf.JSONPaired(target, base, baseExists, c.servers, mcpServerName, e, own, c.comments)
+}
+
+// ownedKeysFor are the keys evo owns or strips when merging entry e: the keys
+// evo writes on either transport, plus any keys forbidden by the client's
+// schema on every entry or on e's transport.
+func (c agentClient) ownedKeysFor(e agentconf.Entry) []string {
+	keys := c.ownedKeys()
+	add := func(more []string) {
+		for _, k := range more {
+			if !slices.Contains(keys, k) {
+				keys = append(keys, k)
+			}
+		}
+	}
+	add(c.dropKeys)
+	isHTTP := false
+	for _, f := range e {
+		if f.Key == c.urlKey {
+			isHTTP = true
+			break
+		}
+	}
+	if isHTTP {
+		add(c.dropOnHTTP)
+	} else {
+		add(c.dropOnStdio)
+	}
+	return keys
 }
 
 // ownedKeys are the keys of the client's entry evo writes, of either

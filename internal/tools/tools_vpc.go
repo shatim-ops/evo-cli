@@ -8,11 +8,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/vpc"
 )
 
@@ -149,7 +151,7 @@ func (s *Registry) handleVpcOperation(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return errResult(err), true
 	}
-	return s.operation(ctx, "vpc_operation", args, func(ctx context.Context) (any, error) { return cli.GetOperation(ctx, id) })
+	return s.networkOperation(ctx, "vpc_route_create", args, func(ctx context.Context) (any, error) { return cli.GetOperation(ctx, id) })
 }
 
 // --- Static routes ---
@@ -207,11 +209,20 @@ func routeNextHop(args map[string]any) (map[string]any, error) {
 	return nil, errors.New(i18n.T("a next hop is required: next_hop_vm_id+next_hop_interface_id, or next_hop_vip_id, or next_hop_magic_router_id+next_hop_az", "нужен следующий узел: next_hop_vm_id+next_hop_interface_id, next_hop_vip_id или next_hop_magic_router_id+next_hop_az"))
 }
 
+func vpcRouteTarget(_ context.Context, _ *Registry, args map[string]any) (string, string, error) {
+	vpcID := projectscope.Canonical(stringArg(args, "vpc_id"))
+	prefix, err := netip.ParsePrefix(stringArg(args, "subnet"))
+	if vpcID == "" || err != nil {
+		return "", "", usageErr("'vpc_id' and 'subnet' (destination CIDR, e.g. 192.168.0.0/24) are required", "нужны 'vpc_id' и 'subnet' (CIDR назначения, например 192.168.0.0/24)")
+	}
+	return prefix.Masked().String(), "vpc_id=" + vpcID, nil
+}
+
 func (s *Registry) planVpcRouteCreate(ctx context.Context, args map[string]any) (*Plan, error) {
-	vpcID := stringArg(args, "vpc_id")
-	subnet := stringArg(args, "subnet")
-	if vpcID == "" || subnet == "" {
-		return answered(usageT("'vpc_id' and 'subnet' (destination CIDR, e.g. 192.168.0.0/24) are required", "нужны 'vpc_id' и 'subnet' (CIDR назначения, например 192.168.0.0/24)"), true), nil
+	vpcID := projectscope.Canonical(stringArg(args, "vpc_id"))
+	subnet, _, err := vpcRouteTarget(ctx, s, args)
+	if err != nil {
+		return nil, err
 	}
 	nextHop, err := routeNextHop(args)
 	if err != nil {
@@ -235,8 +246,12 @@ func (s *Registry) planVpcRouteCreate(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("check the destination is free: list routes: %w", "проверка, что назначение свободно: список маршрутов: %w"), err)
 	}
-	if id, st, ok := takenName(existing, subnet); ok {
-		return answered(nameTakenResult(i18n.T("static route", "статический маршрут"), subnet, id, st, "vpc_routes vpc_id="+vpcID)), nil
+	match, err := uniqueLiveName(existing, subnet)
+	if err != nil {
+		return nil, err
+	}
+	if match != nil {
+		return answered(nameTakenResult(i18n.T("static route", "статический маршрут"), subnet, stringArg(match, "id"), madeState(match), "vpc_routes vpc_id="+vpcID)), nil
 	}
 	preview := map[string]any{
 		"message": i18n.Tf("vpc_route_create adds a static route %s in VPC %s (async).",
@@ -260,8 +275,26 @@ func (s *Registry) planVpcRouteCreate(ctx context.Context, args map[string]any) 
 		if op.ResourceID != "" {
 			out["route_id"] = op.ResourceID
 		}
+		nextStep(out, "vpc_operation", map[string]any{"operation_id": op.ID, "wait_seconds": opWaitMaxSeconds})
 		return toJSON(out), false
 	}}, nil
+}
+
+type routeDeleteView struct {
+	parent map[string]any
+	routes []map[string]any
+}
+
+// Scope and complete route list for both the preview and its receipt.
+func routeDeletionView(ctx context.Context, cli *vpc.Client, id string) (routeDeleteView, error) {
+	return onceACall(ctx, "route-delete\x00"+cli.ProjectID()+"\x00"+id, func() (routeDeleteView, error) {
+		parent, err := cli.GetVPC(ctx, id)
+		if err != nil {
+			return routeDeleteView{}, err
+		}
+		rows, err := cli.ListRoutes(ctx, id)
+		return routeDeleteView{parent, rows}, err
+	})
 }
 
 func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) (*Plan, error) {
@@ -276,24 +309,28 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 	}
 	// The VPC first: one that is not there is the call's error (NOT_FOUND),
 	// not a repeat; a route that is not there is (D26).
-	if _, err := cli.GetVPC(ctx, vpcID); err != nil {
-		return nil, err
-	}
-	routes, err := cli.ListRoutes(ctx, vpcID)
+	view, err := routeDeletionView(ctx, cli, vpcID)
 	if err != nil {
 		return nil, err
 	}
-	if !slices.ContainsFunc(routes, func(m map[string]any) bool { return m["id"] == routeID }) {
+	if !slices.ContainsFunc(view.routes, func(m map[string]any) bool { return m["id"] == routeID }) {
 		return answered(s.deleteFailed("vpc_route_delete", routeID, clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("no route %s in VPC %s", "маршрута %s в VPC %s нет", routeID, vpcID), ""))), nil
 	}
 	preview := map[string]any{"message": i18n.Tf("vpc_route_delete removes static route %s from VPC %s (async).",
 		"vpc_route_delete удаляет статический маршрут %s из VPC %s (асинхронно).", routeID, vpcID)}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	p := &Plan{Preview: preview}
+	p.Execute = func(ctx context.Context) (string, bool) {
 		op, err := cli.DeleteRoute(ctx, vpcID, routeID)
 		if err != nil {
 			return s.deleteFailed("vpc_route_delete", routeID, fmt.Errorf(i18n.T("delete route: %w", "удаление маршрута: %w"), err))
 		}
+		if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
+			watch := deleteWatch{tool: "vpc_route_delete", ref: routeID, opID: op.ID}
+			return deleteOperationRefused(watch, msg, code)
+		}
+		p.deleteDone = op.ID != "" && op.Done && (op.ResourceID == "" || op.ResourceID == routeID)
 		return toJSON(map[string]any{"status": "deleting", "route_id": routeID, "operation_id": op.ID}), false
-	}}, nil
+	}
+	return p, nil
 }
