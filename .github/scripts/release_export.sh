@@ -4,7 +4,7 @@
 #
 # Из РЕВИЗИИ (тег или SHA) берётся только список включения: код продукта
 # (cmd/, internal/ без тестов и тестовых данных, go.mod, go.sum),
-# документы пользователя (README.md, LICENSE, CHANGELOG.md, SECURITY.md,
+# документы пользователя (README.md, LICENSE, NOTICE, CHANGELOG.md, SECURITY.md,
 # docs/ без docs/internal/ и без docs/RELEASING.md — процесс разработки),
 # установка (install.sh, install.ps1, .goreleaser.yaml). Всё прочее —
 # changelog.d/, .github/, срезы, брифы, планы — в снимок не идёт.
@@ -51,7 +51,7 @@ out=$(cd "$out" && pwd -P)
 [ -n "$out" ] && [ "$out" != / ] || { echo "release_export: каталог «${out}» не годится" >&2; exit 2; }
 
 # Список включения: каталоги и файлы верхнего уровня.
-include=(cmd internal go.mod go.sum README.md LICENSE CHANGELOG.md SECURITY.md docs install.sh install.ps1 .goreleaser.yaml)
+include=(cmd internal go.mod go.sum README.md LICENSE NOTICE CHANGELOG.md SECURITY.md docs install.sh install.ps1 .goreleaser.yaml)
 present=()
 for p in "${include[@]}"; do
 	if git -C "$src" cat-file -e "$sha:$p" 2>/dev/null; then present+=("$p"); fi
@@ -460,7 +460,7 @@ markers='docs/internal|«Риск|«Риска»|Risk», conclusion|conclusion [
 text_doc() {
 	case "$1" in
 	*.md | *.txt | *.html | *.htm | *.yaml | *.yml | *.json | *.sh | *.ps1 | *.toml | *.css | *.js | *.go | *.mod | *.sum | *.xml | *.svg) return 0 ;;
-	README* | LICENSE* | SECURITY* | CHANGELOG* | */README* | */LICENSE* | */NOTICE*) return 0 ;;
+	README* | LICENSE* | NOTICE* | SECURITY* | CHANGELOG* | */README* | */LICENSE* | */NOTICE*) return 0 ;;
 	esac
 	return 1
 }
