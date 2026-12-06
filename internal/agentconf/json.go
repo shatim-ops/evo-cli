@@ -65,7 +65,8 @@ func JSON(old []byte, servers, name string, e Entry, owned []string, comments bo
 	case sameJSON(d.src[em.valStart:em.valEnd], e, own):
 		return Result{Data: old, State: Same}, nil
 	}
-	return Result{Data: d.replace(em, e, keep), State: Replaced}, nil
+	tail := d.objectTrailingComments(em, own)
+	return Result{Data: d.replace(em, e, keep, tail), State: Replaced}, nil
 }
 
 // PairedResult describes the outcome of merging into target when an optional
@@ -73,18 +74,21 @@ func JSON(old []byte, servers, name string, e Entry, owned []string, comments bo
 // opencode.jsonc) may already define the entry.
 type PairedResult struct {
 	Result
-	PlainData    []byte // target merged with e alone, without base's user keys
-	BaseSame     bool   // target lacks the entry and base already has the same entry
-	BaseConflict bool   // target lacks the entry and base has a different entry
+	PlainData      []byte // target merged with e alone, without base's user keys
+	BaseSame       bool   // target lacks the entry and base already has the exact same entry
+	BaseConflict   bool   // target lacks the entry and base has a different entry
+	BaseCopiedKeys bool   // Result.Data carries user keys copied from base
+	BaseCopiedEnv  bool   // Result.Data carries an environment/env key copied from base
 }
 
 // JSONPaired merges e into target while also validating base (when baseExists)
 // with the same rules as target. When target lacks servers.name and base
 // defines it:
-//   - if base's entry matches e (ignoring user keys), BaseSame is true so
-//     neither file needs to be rewritten;
-//   - if base's entry differs, BaseConflict is true and Result.Data writes e
-//     plus base's valid user keys (disabled, environment, etc.) into target.
+//   - if base's entry matches e exactly (with no extra user keys), BaseSame is
+//     true so neither file needs to be rewritten;
+//   - if base's entry differs (different owned keys or additional user keys
+//     such as disabled or environment), BaseConflict is true and Result.Data
+//     writes e plus base's valid user keys into target.
 //
 // The returned bool fromBase reports whether a non-nil error came from base
 // rather than target.
@@ -111,19 +115,75 @@ func JSONPaired(target, base []byte, baseExists bool, servers, name string, e En
 	if r.State != Added {
 		return PairedResult{Result: r}, false, nil
 	}
-	if sameJSON(bd.src[bem.valStart:bem.valEnd], e, own) {
+	if sameJSONExact(bd.src[bem.valStart:bem.valEnd], e) {
 		return PairedResult{Result: Result{Data: base, State: Same}, BaseSame: true}, false, nil
 	}
 	merged := slices.Clone(e)
+	copiedEnv := false
 	for _, km := range keep {
 		raw := bytes.Clone(bd.src[km.valStart:km.valEnd])
 		merged = append(merged, Field{Key: km.key, Value: json.RawMessage(raw)})
+		if isSecretMapKey(km.key) {
+			copiedEnv = true
+		}
 	}
 	tr, err := JSON(target, servers, name, merged, owned, comments)
 	if err != nil {
 		return PairedResult{}, false, err
 	}
-	return PairedResult{Result: tr, PlainData: r.Data, BaseConflict: true}, false, nil
+	return PairedResult{
+		Result:         tr,
+		PlainData:      r.Data,
+		BaseConflict:   true,
+		BaseCopiedKeys: len(keep) > 0,
+		BaseCopiedEnv:  copiedEnv,
+	}, false, nil
+}
+
+func isSecretMapKey(key string) bool {
+	return key == "environment" || key == "env"
+}
+
+// RedactJSONSecrets returns a copy of data with values under secret-bearing
+// map keys ("environment", "env") inside servers.name replaced with
+// "[redacted]" for safe display in diffs and previews. If data is empty or
+// does not contain that entry, data is returned unchanged.
+func RedactJSONSecrets(data []byte, servers, name string, comments bool) []byte {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return data
+	}
+	body, bom := bytes.CutPrefix(data, []byte("\xef\xbb\xbf"))
+	d, so, em, err := parseJSONTarget(body, servers, name, comments)
+	if err != nil || so == nil || em == nil || d.src[em.valStart] != '{' {
+		return data
+	}
+	type span struct{ from, to int }
+	var spans []span
+	eo := d.object(em.valStart)
+	for _, mm := range eo.members {
+		if !isSecretMapKey(mm.key) {
+			continue
+		}
+		if d.src[mm.valStart] == '{' {
+			sub := d.object(mm.valStart)
+			for _, sm := range sub.members {
+				spans = append(spans, span{from: sm.valStart, to: sm.valEnd})
+			}
+		} else {
+			spans = append(spans, span{from: mm.valStart, to: mm.valEnd})
+		}
+	}
+	if len(spans) == 0 {
+		return data
+	}
+	out := bytes.Clone(body)
+	for i := len(spans) - 1; i >= 0; i-- {
+		out = splice(out, spans[i].from, spans[i].to, `"[redacted]"`)
+	}
+	if bom {
+		out = append([]byte("\xef\xbb\xbf"), out...)
+	}
+	return out
 }
 
 // parseJSONTarget validates old and locates the servers object (nil when one of
@@ -194,15 +254,21 @@ type keptMember struct {
 }
 
 // usersKeys are the members of the entry m that are not evo's; none when the
-// entry is not an object. A key there twice is refused.
+// entry is not an object. A duplicate key anywhere inside the entry (including
+// nested objects such as environment) is refused.
 func (d *jsonDoc) usersKeys(m *jsonMember, own map[string]bool) ([]keptMember, error) {
 	if d.src[m.valStart] != '{' {
 		return nil, nil
 	}
 	var keep []keptMember
 	o := d.object(m.valStart)
+	seen := make(map[string]struct{}, len(o.members))
 	for i, mm := range o.members {
-		if _, err := d.only(o, mm.key); err != nil {
+		if _, dup := seen[mm.key]; dup {
+			return nil, errorAt(d.old, mm.keyStart, i18n.Tf("key %q appears twice", "ключ %q встречается дважды", mm.key))
+		}
+		seen[mm.key] = struct{}{}
+		if err := d.checkValueDuplicates(mm.valStart); err != nil {
 			return nil, err
 		}
 		if own[mm.key] {
@@ -234,6 +300,129 @@ func (d *jsonDoc) usersKeys(m *jsonMember, own map[string]bool) ([]keptMember, e
 	return keep, nil
 }
 
+// checkValueDuplicates recursively refuses duplicate keys in any JSON object
+// inside the value starting at pos (including objects nested inside arrays).
+func (d *jsonDoc) checkValueDuplicates(pos int) error {
+	switch d.src[pos] {
+	case '{':
+		o := d.object(pos)
+		seen := make(map[string]struct{}, len(o.members))
+		for _, mm := range o.members {
+			if _, dup := seen[mm.key]; dup {
+				return errorAt(d.old, mm.keyStart, i18n.Tf("key %q appears twice", "ключ %q встречается дважды", mm.key))
+			}
+			seen[mm.key] = struct{}{}
+			if err := d.checkValueDuplicates(mm.valStart); err != nil {
+				return err
+			}
+		}
+	case '[':
+		i := d.space(pos + 1)
+		for d.src[i] != ']' {
+			if err := d.checkValueDuplicates(i); err != nil {
+				return err
+			}
+			i = d.space(d.skipValue(i))
+			if d.src[i] == ',' {
+				i = d.space(i + 1)
+			}
+		}
+	}
+	return nil
+}
+
+// trailingComment holds any JSONC comments between the last owned member of an
+// entry object (or the opening brace of an empty entry object) and its closing
+// brace "}", so replacing the entry preserves them.
+type trailingComment struct {
+	text      string
+	onNewLine bool
+	endsLine  bool
+}
+
+func (d *jsonDoc) objectTrailingComments(m *jsonMember, own map[string]bool) trailingComment {
+	if d.src[m.valStart] != '{' {
+		return trailingComment{}
+	}
+	o := d.object(m.valStart)
+	var from int
+	if len(o.members) == 0 {
+		from = o.open + 1
+	} else {
+		last := o.members[len(o.members)-1]
+		if !own[last.key] {
+			return trailingComment{}
+		}
+		from = last.valEnd
+	}
+	return d.trailingComments(from, o.close)
+}
+
+func (d *jsonDoc) trailingComments(from, closePos int) trailingComment {
+	firstComment := -1
+	lastEnd := -1
+	endsLine := false
+	commaPos := -1
+
+	p := from
+	for p < closePos {
+		switch {
+		case d.old[p] == ' ' || d.old[p] == '\t' || d.old[p] == '\r' || d.old[p] == '\n':
+			p++
+		case d.old[p] == ',' && commaPos < 0:
+			commaPos = p
+			p++
+		case bytes.HasPrefix(d.old[p:], []byte("/*")):
+			closeIdx := bytes.Index(d.old[p+2:closePos], []byte("*/"))
+			if closeIdx < 0 {
+				return trailingComment{}
+			}
+			if firstComment < 0 {
+				firstComment = p
+			}
+			p += 2 + closeIdx + 2
+			lastEnd = p
+			endsLine = false
+		case bytes.HasPrefix(d.old[p:], []byte("//")):
+			if firstComment < 0 {
+				firstComment = p
+			}
+			nl := bytes.IndexByte(d.old[p:closePos], '\n')
+			if nl < 0 {
+				lastEnd = closePos
+				endsLine = true
+				p = closePos
+			} else {
+				cEnd := p + nl
+				if cEnd > p && d.old[cEnd-1] == '\r' {
+					cEnd--
+				}
+				lastEnd = cEnd
+				endsLine = true
+				p += nl + 1
+			}
+		default:
+			return trailingComment{}
+		}
+	}
+	if firstComment < 0 {
+		return trailingComment{}
+	}
+	start := firstComment
+	onNewLine := false
+	if nl := bytes.LastIndexByte(d.old[from:firstComment], '\n'); nl >= 0 {
+		start = from + nl + 1
+		onNewLine = true
+	}
+	var text string
+	if commaPos >= start && commaPos < lastEnd {
+		text = string(d.old[start:commaPos]) + string(d.old[commaPos+1:lastEnd])
+	} else {
+		text = string(d.old[start:lastEnd])
+	}
+	return trailingComment{text: text, onNewLine: onNewLine, endsLine: endsLine}
+}
+
 // checkJSONObject refuses src that is not one valid JSON object, naming the
 // place encoding/json stopped at.
 func checkJSONObject(src []byte) error {
@@ -256,6 +445,13 @@ func checkJSONObject(src []byte) error {
 func sameJSON(raw []byte, e Entry, own map[string]bool) bool {
 	var v any
 	return json.Unmarshal(raw, &v) == nil && reflect.DeepEqual(ownedPart(v, own), any(e.plain()))
+}
+
+// sameJSONExact reports whether the JSON value raw equals e exactly, with no
+// extra user keys (key order and layout do not count).
+func sameJSONExact(raw []byte, e Entry) bool {
+	var v any
+	return json.Unmarshal(raw, &v) == nil && reflect.DeepEqual(v, any(e.plain()))
 }
 
 // jsonDoc is a JSON file being edited: old as read, src the same bytes with
@@ -351,11 +547,12 @@ func (d *jsonDoc) insert(o jsonObject, key string, value any) []byte {
 }
 
 // replace puts the entry (followed by any kept user members and their JSONC
-// comments) in place of the value of the member m.
-func (d *jsonDoc) replace(m *jsonMember, e Entry, keep []keptMember) []byte {
+// comments, plus any trailing comments before "}") in place of the value of
+// the member m.
+func (d *jsonDoc) replace(m *jsonMember, e Entry, keep []keptMember, tail trailingComment) []byte {
 	ind, ok := d.lineIndent(m.keyStart)
 	base := d.value(e, ind, ok)
-	if len(keep) == 0 {
+	if len(keep) == 0 && tail.text == "" {
 		return splice(d.old, m.valStart, m.valEnd, base)
 	}
 	if !ok {
@@ -384,6 +581,14 @@ func (d *jsonDoc) replace(m *jsonMember, e Entry, keep []keptMember) []byte {
 			prevTailLine = km.tailLine
 			prevTailComma = km.tailComma || embedNextComma
 		}
+		if tail.text != "" {
+			if tail.onNewLine || prevTailLine {
+				prefix += d.nl + tail.text
+			} else {
+				prefix += " " + tail.text
+			}
+			prevTailLine = tail.endsLine
+		}
 		if prevTailLine {
 			prefix += d.nl
 		}
@@ -407,6 +612,13 @@ func (d *jsonDoc) replace(m *jsonMember, e Entry, keep []keptMember) []byte {
 			comma = ""
 		} else {
 			comma = ","
+		}
+	}
+	if tail.text != "" {
+		if tail.onNewLine {
+			prefix += d.nl + tail.text
+		} else {
+			prefix += d.nl + memberInd + tail.text
 		}
 	}
 	return splice(d.old, m.valStart, m.valEnd, prefix+suffix)

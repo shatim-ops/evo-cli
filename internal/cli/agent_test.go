@@ -1177,6 +1177,16 @@ func TestAgentSetup_OpenCode(t *testing.T) {
 				in:      "{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--read-only\"],\n        \"disabled\": false, // keep-disabled-1\n        // keep-disabled-2\n      }\n    }\n  }\n}\n",
 				markers: []string{"// keep-disabled-1", "// keep-disabled-2", `"disabled": false`},
 			},
+			{
+				name:    "trailing_comment_lines_after_last_owned_command",
+				in:      "{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"disabled\": false,\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--read-only\"]\n        // tail-after-cmd-1\n        // tail-after-cmd-2\n      }\n    }\n  }\n}\n",
+				markers: []string{"// tail-after-cmd-1", "// tail-after-cmd-2", `"disabled": false`},
+			},
+			{
+				name:    "trailing_comment_lines_after_owned_command_without_user_keys",
+				in:      "{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--read-only\"],\n        // tail-only-1\n        // tail-only-2\n      }\n    }\n  }\n}\n",
+				markers: []string{"// tail-only-1", "// tail-only-2"},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				setupAgent(t)
@@ -1349,66 +1359,227 @@ func TestAgentSetup_OpenCode(t *testing.T) {
 		}
 	})
 
-	// When paired opencode.json already holds the matching evo entry (with or
-	// without user keys like disabled: true) and opencode.jsonc is {}, both
-	// normal runs and --force --yes report opencode.json and leave both files
-	// byte-for-byte unchanged without duplicating the entry into opencode.jsonc.
+	// When paired opencode.json already holds the exact unmodified evo entry
+	// and opencode.jsonc is {}, both normal runs and --force --yes report
+	// opencode.json and leave both files byte-for-byte unchanged without
+	// duplicating the entry into opencode.jsonc. When opencode.json has the
+	// same evo command plus extra user keys (e.g. disabled: true), running
+	// without --force must refuse with conflict (exit 1) and keep both files
+	// untouched.
 	t.Run("paired_json_matching_entry_not_duplicated", func(t *testing.T) {
 		emptyJSONC := []byte("{}\n")
+
+		t.Run("exact_entry", func(t *testing.T) {
+			setupAgent(t)
+			exactJSON := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--toolsets\", \"deploy,vm,vpc,disk,image,auth\"]\n      }\n    }\n  }\n}\n")
+			putFile(t, "opencode.json", exactJSON, 0o600)
+			putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
+
+			for _, args := range [][]string{
+				{"agent", "setup", "--client", "opencode", "--scope", "project", "--yes"},
+				{"agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--yes"},
+			} {
+				code, stdout, stderr := runCLI(t, "", args...)
+				if code != 0 || !strings.Contains(stdout, "opencode.json: evo is already there") || strings.Contains(stdout, "opencode.jsonc:") {
+					t.Fatalf("%v: exit %d:\nstdout:\n%sstderr:\n%s", args, code, stdout, stderr)
+				}
+				if !bytes.Equal(fileBytes(t, "opencode.json"), exactJSON) || !bytes.Equal(fileBytes(t, "opencode.jsonc"), emptyJSONC) {
+					t.Fatalf("%v modified paired files:\nopencode.json:\n%s\nopencode.jsonc:\n%s", args, fileBytes(t, "opencode.json"), fileBytes(t, "opencode.jsonc"))
+				}
+			}
+			code, stdout, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--json")
+			if code != 0 || !strings.Contains(stdout, "opencode.json\"") || strings.Contains(stdout, "opencode.jsonc") {
+				t.Fatalf("--json on exact paired entry: exit %d:\nstdout:\n%sstderr:\n%s", code, stdout, stderr)
+			}
+		})
+
+		t.Run("same_command_with_disabled_conflicts_without_force", func(t *testing.T) {
+			setupAgent(t)
+			disabledSameCmd := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--toolsets\", \"deploy,vm,vpc,disk,image,auth\"],\n        \"disabled\": true\n      }\n    }\n  }\n}\n")
+			putFile(t, "opencode.json", disabledSameCmd, 0o600)
+			putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
+
+			code, _, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--yes")
+			if code != clerrors.ExitGeneral || !strings.Contains(stderr, "different evo entry") || !strings.Contains(stderr, "opencode.json already holds") || !strings.Contains(stderr, "opencode.jsonc") {
+				t.Fatalf("expected conflict when opencode.json has disabled: true: exit %d:\n%s", code, stderr)
+			}
+			if !bytes.Equal(fileBytes(t, "opencode.json"), disabledSameCmd) || !bytes.Equal(fileBytes(t, "opencode.jsonc"), emptyJSONC) {
+				t.Fatalf("files modified without --force on disabled entry")
+			}
+
+			if code, _, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--yes"); code != 0 {
+				t.Fatalf("--force on disabled entry: exit %d:\n%s", code, stderr)
+			}
+			if !bytes.Equal(fileBytes(t, "opencode.json"), disabledSameCmd) {
+				t.Errorf("opencode.json modified on --force")
+			}
+			written := string(fileBytes(t, "opencode.jsonc"))
+			if !holdsEvoEntry(mustClient(t, "opencode"), []byte(written)) || !strings.Contains(written, `"disabled": true`) {
+				t.Errorf("opencode.jsonc did not preserve disabled: true:\n%s", written)
+			}
+		})
+	})
+
+	// Copying environment from private opencode.json (0600) into looser
+	// opencode.jsonc (0644) tightens opencode.jsonc's mode to 0600 and never
+	// prints environment values in --force --dry-run (text or JSON) or
+	// confirmation previews.
+	t.Run("paired_json_env_confidentiality_and_mode", func(t *testing.T) {
+		setupAgent(t)
+		const canary = "canary-app-token-9f3e7a"
+		privJSON := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"manual\"],\n        \"disabled\": true,\n        \"environment\": {\n          \"APP_TOKEN\": \"" + canary + "\"\n        }\n      }\n    }\n  }\n}\n")
+		emptyJSONC := []byte("{}\n")
+		putFile(t, "opencode.json", privJSON, 0o600)
+		putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod("opencode.json", 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod("opencode.jsonc", 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Refusal without --force leaks neither key nor value.
+		code, stdout, stderr := runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--yes")
+		if code != clerrors.ExitGeneral || strings.Contains(stdout+stderr, canary) || strings.Contains(stdout+stderr, "APP_TOKEN") {
+			t.Fatalf("conflict refusal leaked secret: exit %d:\nstdout:\n%sstderr:\n%s", code, stdout, stderr)
+		}
+
+		// --force --dry-run (text and JSON) and non-TTY --force previews redact
+		// environment values and leave files untouched.
 		for _, tc := range []struct {
-			name string
-			json []byte
+			args     []string
+			wantCode int
+		}{
+			{[]string{"agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--dry-run"}, 0},
+			{[]string{"agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--dry-run", "--json"}, 0},
+			{[]string{"agent", "setup", "--client", "opencode", "--scope", "project", "--force"}, clerrors.ExitConfirmationRequired},
+			{[]string{"agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--json"}, clerrors.ExitConfirmationRequired},
+		} {
+			code, stdout, stderr = runCLI(t, "", tc.args...)
+			if code != tc.wantCode {
+				t.Fatalf("%v: exit %d, want %d:\nstdout:\n%sstderr:\n%s", tc.args, code, tc.wantCode, stdout, stderr)
+			}
+			if strings.Contains(stdout+stderr, canary) {
+				t.Fatalf("%v leaked secret value:\nstdout:\n%sstderr:\n%s", tc.args, stdout, stderr)
+			}
+			if !strings.Contains(stdout+stderr, "[redacted]") {
+				t.Fatalf("%v expected [redacted] placeholder in preview:\nstdout:\n%sstderr:\n%s", tc.args, stdout, stderr)
+			}
+			if !bytes.Equal(fileBytes(t, "opencode.json"), privJSON) || !bytes.Equal(fileBytes(t, "opencode.jsonc"), emptyJSONC) {
+				t.Fatalf("%v modified files", tc.args)
+			}
+		}
+
+		// --force --yes preserves the real value in opencode.jsonc and tightens
+		// opencode.jsonc's permissions so access is never widened past 0600.
+		code, stdout, stderr = runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--yes", "--json")
+		if code != 0 {
+			t.Fatalf("--force --yes --json: exit %d:\nstdout:\n%sstderr:\n%s", code, stdout, stderr)
+		}
+		if strings.Contains(stdout+stderr, canary) {
+			t.Fatalf("--force --yes --json leaked secret value:\nstdout:\n%sstderr:\n%s", stdout, stderr)
+		}
+		if !bytes.Equal(fileBytes(t, "opencode.json"), privJSON) {
+			t.Errorf("opencode.json modified on --force --yes")
+		}
+		written := fileBytes(t, "opencode.jsonc")
+		if !strings.Contains(string(written), canary) || !strings.Contains(string(written), `"disabled": true`) {
+			t.Errorf("opencode.jsonc lost environment or disabled on --force --yes:\n%s", written)
+		}
+		if runtime.GOOS != "windows" {
+			st, err := os.Stat("opencode.jsonc")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Mode().Perm() != 0o600 {
+				t.Errorf("opencode.jsonc mode = %04o, want 0600 (must not widen 0600 source to 0644)", st.Mode().Perm())
+			}
+		}
+
+		// Plain --force --yes (text mode) also tightens 0644 opencode.jsonc to 0600.
+		setupAgent(t)
+		putFile(t, "opencode.json", privJSON, 0o600)
+		putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod("opencode.json", 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod("opencode.jsonc", 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		code, stdout, stderr = runCLI(t, "", "agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--yes")
+		if code != 0 || strings.Contains(stdout+stderr, canary) {
+			t.Fatalf("--force --yes text: exit %d:\nstdout:\n%sstderr:\n%s", code, stdout, stderr)
+		}
+		if runtime.GOOS != "windows" {
+			st, err := os.Stat("opencode.jsonc")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Mode().Perm() != 0o600 {
+				t.Errorf("opencode.jsonc mode after text --force --yes = %04o, want 0600", st.Mode().Perm())
+			}
+		}
+	})
+
+	// Duplicate keys inside paired opencode.json's evo entry (both direct and
+	// nested inside environment) fail with exit 2 and keep both files untouched
+	// even when opencode.jsonc is {}.
+	t.Run("paired_json_duplicate_key_refused", func(t *testing.T) {
+		emptyJSONC := []byte("{}\n")
+		for _, tc := range []struct {
+			name    string
+			dupJSON []byte
+			wantKey string
 		}{
 			{
-				name: "exact_entry",
-				json: []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--toolsets\", \"deploy,vm,vpc,disk,image,auth\"]\n      }\n    }\n  }\n}\n"),
+				name:    "direct_command",
+				dupJSON: []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"a\"],\n        \"command\": [\"b\"]\n      }\n    }\n  }\n}\n"),
+				wantKey: `key "command" appears twice`,
 			},
 			{
-				name: "matching_entry_with_user_keys",
-				json: []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--toolsets\", \"deploy,vm,vpc,disk,image,auth\"],\n        \"disabled\": true\n      }\n    }\n  }\n}\n"),
+				name:    "nested_environment",
+				dupJSON: []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"manual\"],\n        \"environment\": {\n          \"LOG_LEVEL\": \"info\",\n          \"LOG_LEVEL\": \"debug\"\n        }\n      }\n    }\n  }\n}\n"),
+				wantKey: `key "LOG_LEVEL" appears twice`,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				setupAgent(t)
-				putFile(t, "opencode.json", tc.json, 0o600)
+				putFile(t, "opencode.json", tc.dupJSON, 0o600)
 				putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
 
 				for _, args := range [][]string{
 					{"agent", "setup", "--client", "opencode", "--scope", "project", "--yes"},
 					{"agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--yes"},
 				} {
-					code, stdout, stderr := runCLI(t, "", args...)
-					if code != 0 || !strings.Contains(stdout, "opencode.json: evo is already there") || strings.Contains(stdout, "opencode.jsonc:") {
-						t.Fatalf("%v: exit %d:\nstdout:\n%sstderr:\n%s", args, code, stdout, stderr)
+					code, _, stderr := runCLI(t, "", args...)
+					if code != clerrors.ExitAuth || !strings.Contains(stderr, "opencode.json") || !strings.Contains(stderr, tc.wantKey) {
+						t.Fatalf("%v: exit %d, want exit 2 naming opencode.json %s:\n%s", args, code, tc.wantKey, stderr)
 					}
-					if !bytes.Equal(fileBytes(t, "opencode.json"), tc.json) || !bytes.Equal(fileBytes(t, "opencode.jsonc"), emptyJSONC) {
-						t.Fatalf("%v modified paired files:\nopencode.json:\n%s\nopencode.jsonc:\n%s", args, fileBytes(t, "opencode.json"), fileBytes(t, "opencode.jsonc"))
+					if !bytes.Equal(fileBytes(t, "opencode.json"), tc.dupJSON) || !bytes.Equal(fileBytes(t, "opencode.jsonc"), emptyJSONC) {
+						t.Fatalf("%v modified files on duplicate key error", args)
+					}
+				}
+
+				// Single opencode.json without opencode.jsonc refuses identically.
+				setupAgent(t)
+				putFile(t, "opencode.json", tc.dupJSON, 0o600)
+				for _, args := range [][]string{
+					{"agent", "setup", "--client", "opencode", "--scope", "project", "--yes"},
+					{"agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--yes"},
+				} {
+					code, _, stderr := runCLI(t, "", args...)
+					if code != clerrors.ExitAuth || !strings.Contains(stderr, "opencode.json") || !strings.Contains(stderr, tc.wantKey) {
+						t.Fatalf("single-file %v: exit %d, want exit 2 naming opencode.json %s:\n%s", args, code, tc.wantKey, stderr)
+					}
+					if !bytes.Equal(fileBytes(t, "opencode.json"), tc.dupJSON) {
+						t.Fatalf("single-file %v modified opencode.json on duplicate key error", args)
 					}
 				}
 			})
-		}
-	})
-
-	// Duplicate keys inside paired opencode.json's evo entry fail with exit 2
-	// and keep both files untouched even when opencode.jsonc is {}.
-	t.Run("paired_json_duplicate_key_refused", func(t *testing.T) {
-		setupAgent(t)
-		dupJSON := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"a\"],\n        \"command\": [\"b\"]\n      }\n    }\n  }\n}\n")
-		emptyJSONC := []byte("{}\n")
-		putFile(t, "opencode.json", dupJSON, 0o600)
-		putFile(t, "opencode.jsonc", emptyJSONC, 0o600)
-
-		for _, args := range [][]string{
-			{"agent", "setup", "--client", "opencode", "--scope", "project", "--yes"},
-			{"agent", "setup", "--client", "opencode", "--scope", "project", "--force", "--yes"},
-		} {
-			code, _, stderr := runCLI(t, "", args...)
-			if code != clerrors.ExitAuth || !strings.Contains(stderr, "opencode.json") || !strings.Contains(stderr, `key "command" appears twice`) {
-				t.Fatalf("%v: exit %d, want exit 2 naming opencode.json duplicate key:\n%s", args, code, stderr)
-			}
-			if !bytes.Equal(fileBytes(t, "opencode.json"), dupJSON) || !bytes.Equal(fileBytes(t, "opencode.jsonc"), emptyJSONC) {
-				t.Fatalf("%v modified files on duplicate key error", args)
-			}
 		}
 	})
 

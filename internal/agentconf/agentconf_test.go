@@ -76,6 +76,15 @@ func TestJSON(t *testing.T) {
 		{name: "replaced in pretty JSONC: consecutive trailing comment lines without comma on last user key kept", comments: true, state: Replaced,
 			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"old\",\n      \"disabled\": false // keep-disabled-1\n      // keep-disabled-2\n    }\n  }\n}\n",
 			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      \"disabled\": false // keep-disabled-1\n      // keep-disabled-2\n    }\n  }\n}\n"},
+		{name: "replaced in pretty JSONC: standalone trailing comment lines after last owned key kept", comments: true, state: Replaced,
+			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"disabled\": false,\n      \"command\": \"old\"\n      // tail-after-cmd-1\n      // tail-after-cmd-2\n    }\n  }\n}\n",
+			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      \"disabled\": false\n      // tail-after-cmd-1\n      // tail-after-cmd-2\n    }\n  }\n}\n"},
+		{name: "replaced in pretty JSONC: standalone trailing comment lines after last owned key with comma and no user keys kept", comments: true, state: Replaced,
+			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"old\",\n      // tail-only-1\n      // tail-only-2\n    }\n  }\n}\n",
+			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ]\n      // tail-only-1\n      // tail-only-2\n    }\n  }\n}\n"},
+		{name: "replaced in compact JSONC: trailing comment after last owned key kept", comments: true, state: Replaced,
+			old:  "{\"servers\": {\"evo\": {\"disabled\": false, \"command\": \"old\" /* compact-tail */}}}",
+			want: "{\"servers\": {\"evo\": {\"command\":\"evo\",\"args\":[\"mcp\",\"--toolsets\",\"vm\"],\"disabled\":false /* compact-tail */}}}"},
 		{name: "replaced in pretty JSONC: key-colon and post-comma comments across multiple user keys kept", comments: true, state: Replaced,
 			old:  "{\n  \"servers\": {\n    \"evo\": {\n      \"disabled\" /* keep-disabled */ : false, // keep-disabled-line\n      \"command\": \"old\",\n      \"timeout\": 60, /* keep-timeout */\n    }\n  }\n}\n",
 			want: "{\n  \"servers\": {\n    \"evo\": {\n      \"command\": \"evo\",\n      \"args\": [\n        \"mcp\",\n        \"--toolsets\",\n        \"vm\"\n      ],\n      \"disabled\" /* keep-disabled */ : false, // keep-disabled-line\n      \"timeout\": 60, /* keep-timeout */\n    }\n  }\n}\n"},
@@ -114,7 +123,7 @@ func TestJSON(t *testing.T) {
 				if err != nil || second.State != Replaced {
 					t.Fatalf("second JSONC replace failed: state %d, err %v, got:\n%s", second.State, err, second.Data)
 				}
-				for _, marker := range []string{"/* mine */", "/* first line", "second line */", "// first note", "// second note", "// inner line comment", "/* inner block comment */", "/* до */ false /* после */", "/* t1 */ 60 // t2", "// после", "/* конец */", "/* keep-disabled */", "// keep-disabled", "// keep-disabled-1", "// keep-disabled-2", "// keep-disabled-3", "// keep-disabled-line", "/* keep-timeout */", "/* keep-after-comma */"} {
+				for _, marker := range []string{"/* mine */", "/* first line", "second line */", "// first note", "// second note", "// inner line comment", "/* inner block comment */", "/* до */ false /* после */", "/* t1 */ 60 // t2", "// после", "/* конец */", "/* keep-disabled */", "// keep-disabled", "// keep-disabled-1", "// keep-disabled-2", "// keep-disabled-3", "// keep-disabled-line", "/* keep-timeout */", "/* keep-after-comma */", "// tail-after-cmd-1", "// tail-after-cmd-2", "// tail-only-1", "// tail-only-2", "/* compact-tail */"} {
 					if strings.Contains(tc.old, marker) && !strings.Contains(string(second.Data), marker) {
 						t.Errorf("second JSONC replace lost %q:\n%s", marker, second.Data)
 					}
@@ -162,6 +171,8 @@ func TestJSON_Refuses(t *testing.T) {
 		{name: "servers not an object", old: "{\"mcpServers\": [1]}", want: `"mcpServers" is not an object`, line: 1},
 		{name: "duplicate entry", old: "{\"mcpServers\": {\n\"evo\": {},\n\"evo\": {}}}", want: `key "evo" appears twice`, line: 3},
 		{name: "duplicate key of the entry", old: "{\"mcpServers\": {\"evo\": {\n\"env\": {},\n\"env\": {}}}}", want: `key "env" appears twice`, line: 3},
+		{name: "duplicate nested key in environment", old: "{\"mcpServers\": {\"evo\": {\"command\": \"evo\", \"environment\": {\n\"LOG_LEVEL\": \"info\",\n\"LOG_LEVEL\": \"debug\"\n}}}}", want: `key "LOG_LEVEL" appears twice`, line: 3},
+		{name: "duplicate nested key inside array object", old: "{\"mcpServers\": {\"evo\": {\"command\": \"evo\", \"extra\": [{\n\"k\": 1,\n\"k\": 2\n}]}}}", want: `key "k" appears twice`, line: 3},
 		{name: "unterminated comment", old: "{ /* x", comments: true, want: "unterminated /* comment", line: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -197,8 +208,8 @@ func TestJSONPaired(t *testing.T) {
 		target := []byte("{}\n")
 		base := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"manual\"],\n        \"disabled\": true,\n        \"environment\": {\n          \"LOG_LEVEL\": \"debug\"\n        },\n        \"url\": \"http://drop\"\n      }\n    }\n  }\n}\n")
 		pr, fromBase, err := JSONPaired(target, base, true, "mcp.servers", "evo", opencodeEvo, opencodeOwned, true)
-		if err != nil || fromBase || !pr.BaseConflict || pr.BaseSame {
-			t.Fatalf("got err=%v fromBase=%v conflict=%v same=%v", err, fromBase, pr.BaseConflict, pr.BaseSame)
+		if err != nil || fromBase || !pr.BaseConflict || pr.BaseSame || !pr.BaseCopiedKeys || !pr.BaseCopiedEnv {
+			t.Fatalf("got err=%v fromBase=%v conflict=%v same=%v copied=%v copiedEnv=%v", err, fromBase, pr.BaseConflict, pr.BaseSame, pr.BaseCopiedKeys, pr.BaseCopiedEnv)
 		}
 		if strings.Contains(string(pr.PlainData), "LOG_LEVEL") || strings.Contains(string(pr.PlainData), "disabled") {
 			t.Fatalf("PlainData leaked base user fields:\n%s", pr.PlainData)
@@ -224,12 +235,21 @@ func TestJSONPaired(t *testing.T) {
 		}
 	})
 
-	t.Run("matching base entry reports BaseSame", func(t *testing.T) {
+	t.Run("exact base entry reports BaseSame", func(t *testing.T) {
 		target := []byte("{}\n")
-		base := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--toolsets\", \"vm\"],\n        \"disabled\": true\n      }\n    }\n  }\n}\n")
+		base := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--toolsets\", \"vm\"]\n      }\n    }\n  }\n}\n")
 		pr, fromBase, err := JSONPaired(target, base, true, "mcp.servers", "evo", opencodeEvo, opencodeOwned, true)
 		if err != nil || fromBase || !pr.BaseSame || pr.BaseConflict || pr.State != Same || !bytes.Equal(pr.Data, base) {
 			t.Fatalf("got err=%v fromBase=%v same=%v conflict=%v state=%d", err, fromBase, pr.BaseSame, pr.BaseConflict, pr.State)
+		}
+	})
+
+	t.Run("matching evo keys with disabled user key reports BaseConflict", func(t *testing.T) {
+		target := []byte("{}\n")
+		base := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\", \"--toolsets\", \"vm\"],\n        \"disabled\": true\n      }\n    }\n  }\n}\n")
+		pr, fromBase, err := JSONPaired(target, base, true, "mcp.servers", "evo", opencodeEvo, opencodeOwned, true)
+		if err != nil || fromBase || pr.BaseSame || !pr.BaseConflict || !pr.BaseCopiedKeys || pr.BaseCopiedEnv {
+			t.Fatalf("got err=%v fromBase=%v same=%v conflict=%v copied=%v copiedEnv=%v", err, fromBase, pr.BaseSame, pr.BaseConflict, pr.BaseCopiedKeys, pr.BaseCopiedEnv)
 		}
 	})
 
@@ -242,6 +262,32 @@ func TestJSONPaired(t *testing.T) {
 			t.Fatalf("got fromBase=%v err=%v (%+v), want FileError from base", fromBase, err, fe)
 		}
 	})
+
+	t.Run("duplicate nested key in base environment refused", func(t *testing.T) {
+		target := []byte("{}\n")
+		base := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"manual\"],\n        \"environment\": {\n          \"LOG_LEVEL\": \"info\",\n          \"LOG_LEVEL\": \"debug\"\n        }\n      }\n    }\n  }\n}\n")
+		_, fromBase, err := JSONPaired(target, base, true, "mcp.servers", "evo", opencodeEvo, opencodeOwned, true)
+		var fe *FileError
+		if !fromBase || !stderrors.As(err, &fe) || !strings.Contains(fe.Msg, `key "LOG_LEVEL" appears twice`) {
+			t.Fatalf("got fromBase=%v err=%v (%+v), want FileError from base", fromBase, err, fe)
+		}
+	})
+}
+
+func TestRedactJSONSecrets(t *testing.T) {
+	in := []byte("{\n  \"mcp\": {\n    \"servers\": {\n      \"evo\": {\n        \"type\": \"local\",\n        \"command\": [\"evo\", \"mcp\"],\n        \"disabled\": true,\n        \"environment\": {\n          \"APP_TOKEN\": \"canary-secret-123\",\n          \"NESTED\": {\"k\": \"canary-nested\"}\n        }\n      }\n    }\n  }\n}\n")
+	got := string(RedactJSONSecrets(in, "mcp.servers", "evo", true))
+	if strings.Contains(got, "canary-secret-123") || strings.Contains(got, "canary-nested") {
+		t.Fatalf("secret leaked after redaction:\n%s", got)
+	}
+	for _, want := range []string{`"disabled": true`, `"APP_TOKEN": "[redacted]"`, `"NESTED": "[redacted]"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("redacted output missing %q:\n%s", want, got)
+		}
+	}
+	if _, err := JSON([]byte(got), "mcp.servers", "evo", Entry{{"type", "local"}, {"command", []string{"evo", "mcp"}}}, []string{"type", "command"}, true); err != nil {
+		t.Fatalf("redacted JSON is invalid: %v\n%s", err, got)
+	}
 }
 
 var codexTable = []string{"mcp_servers", "evo"}
