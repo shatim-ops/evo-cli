@@ -199,3 +199,47 @@ func TestRenderBilling_Sanitized(t *testing.T) {
 		t.Errorf("escape in:\n%q", got)
 	}
 }
+
+// #2489: CLI help for billing consumption and billing finops explains the 12-item
+// cap, by_service_truncated, full-period total calculation, and how to get a
+// full breakdown; truncated text output explains the cap and full total.
+func TestBillingHelp_ExplainsLimitTruncationTotalAndFullBreakdown(t *testing.T) {
+	defer i18n.SetLang(i18n.Lang())
+	for _, tc := range []struct {
+		lang string
+		want []string
+	}{
+		{i18n.RU, []string{"12", "by_service_truncated", "всем строкам", "--project-id", "личном кабинете Cloud.ru"}},
+		{i18n.EN, []string{"12", "by_service_truncated", "all consumption rows", "--project-id", "Cloud.ru web console"}},
+	} {
+		t.Setenv("EVO_LANG", tc.lang)
+		i18n.SetLang(tc.lang)
+		for _, sub := range []string{"consumption", "finops"} {
+			code, out, errOut := runCLI(t, "", "billing", sub, "--help")
+			if code != 0 {
+				t.Fatalf("%s billing %s --help exited %d: %s%s", tc.lang, sub, code, out, errOut)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(out, w) {
+					t.Errorf("%s billing %s --help missing %q:\n%s", tc.lang, sub, w, out)
+				}
+			}
+		}
+	}
+
+	got := renderRU(t, renderBillingConsumption, `{
+ "period":{"start":"2026-10-01","end":"2026-10-21"},"currency":"RUB",
+ "total":1200,"total_with_nds":1440,"records":15,
+ "by_service":[{"service":"Compute","cost":500,"cost_with_nds":600}],
+ "by_service_truncated":14,"scope":"project","project_id":"p-1"}`)
+	for _, want := range []string{
+		"показано 1 из 15",
+		"итог посчитан по всем 15 сервисам",
+		"--project-id",
+		"личном кабинете Cloud.ru",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("truncated consumption render missing %q:\n%s", want, got)
+		}
+	}
+}

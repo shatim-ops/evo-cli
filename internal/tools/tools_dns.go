@@ -205,10 +205,36 @@ func (s *Registry) handleDnsZoneGet(ctx context.Context, args map[string]any) (s
 	return toJSON(m), false
 }
 
+// validateDNSZoneDomain checks the domain of dns_zone_create before any cloud
+// read or consent prompt: Evolution DNS requires an FQDN ending with a
+// trailing dot (e.g. "example.com.").
+func validateDNSZoneDomain(domain string) error {
+	if domain == "" {
+		return usageErr("'domain' is required (FQDN, e.g. 'example.com.')",
+			"нужен 'domain' (FQDN, например 'example.com.')")
+	}
+	if !strings.HasSuffix(domain, ".") {
+		return clierrors.New(clierrors.CodeUsage,
+			i18n.T("DNS zone domain must be an FQDN ending with a trailing dot '.' (e.g. 'example.com.')",
+				"имя DNS-зоны (domain) должно быть FQDN с завершающей точкой '.' (например, 'example.com.')"),
+			i18n.T("Add a trailing dot to the domain name, e.g. 'example.com.'.",
+				"Добавьте завершающую точку в конце домена, например 'example.com.'."))
+	}
+	bare := strings.TrimSuffix(domain, ".")
+	if bare == "" || invalidDNSOwner(bare) {
+		return clierrors.New(clierrors.CodeUsage,
+			i18n.T("invalid DNS zone domain: expected an FQDN ending with a trailing dot '.' (e.g. 'example.com.')",
+				"некорректное имя DNS-зоны (domain): нужен FQDN с завершающей точкой '.' (например, 'example.com.')"),
+			i18n.T("Pass a valid domain name ending with '.', e.g. 'example.com.'.",
+				"Укажите корректный домен с завершающей точкой '.', например 'example.com.'."))
+	}
+	return nil
+}
+
 func (s *Registry) planDnsZoneCreate(ctx context.Context, args map[string]any) (*Plan, error) {
 	domain := stringArg(args, "domain")
-	if domain == "" {
-		return answered(usageT("'domain' is required (FQDN, e.g. 'example.com.')", "нужен 'domain' (FQDN, например 'example.com.')"), true), nil
+	if err := validateDNSZoneDomain(domain); err != nil {
+		return answered(errResult(err), true), nil
 	}
 	vis := dnsVisibility(args)
 	cli, err := s.dnsClient(ctx)

@@ -139,6 +139,22 @@ type billingService struct {
 	CostWithNDS float64 `json:"cost_with_nds"`
 }
 
+// billingHelpNoteEN appends breakdown cap, truncation, total calculation, and
+// full-breakdown guidance to the English CLI help of billing consumption/finops.
+func billingHelpNoteEN(tool string) string {
+	switch tool {
+	case "billing_consumption":
+		return "\n\nThe by_service breakdown is capped at the top 12 services sorted by cost without VAT. " +
+			"When more than 12 services exist, by_service_truncated reports how many are omitted, while total and total_with_nds still sum all consumption rows in the period. " +
+			"For a full breakdown, narrow the filter (--project-id, a shorter --start/--end range) or export details in the Cloud.ru web console."
+	case "billing_finops":
+		return "\n\nThe by_service breakdown and anomalies list are capped at the top 12 items. " +
+			"When more than 12 services exist, by_service_truncated (and anomalies_truncated) reports how many are omitted, while total_cost and total_cost_with_nds still sum all consumption rows in the period. " +
+			"For a full breakdown, narrow the filter (--project-id, a shorter --start/--end range or --days) or export details in the Cloud.ru web console."
+	}
+	return ""
+}
+
 // printServices prints the services of by_service with their sums
 // including VAT.
 func printServices(p *output.Printer, w io.Writer, svcs []billingService, cut int) {
@@ -152,6 +168,12 @@ func printServices(p *output.Printer, w io.Writer, svcs []billingService, cut in
 		rows[i] = []string{s.Service, rub(s.CostWithNDS)}
 	}
 	p.Table([]string{i18n.T("Service", "Сервис"), i18n.T("With VAT", "С НДС")}, rows)
+	if cut > 0 {
+		fmt.Fprintln(w, i18n.Tf(
+			"Note: the total sums all %d services; the table shows the top %d by cost without VAT. For a full breakdown, narrow --project-id or the date range, or export details in the Cloud.ru web console.",
+			"Примечание: итог посчитан по всем %d сервисам; в таблице показаны топ-%d по расходу без НДС. Для полной разбивки сузьте --project-id или период либо выгрузите детализацию в личном кабинете Cloud.ru.",
+			len(svcs)+cut, len(svcs)))
+	}
 }
 
 // num is a number of the answer: a JSON number or a numeric string.

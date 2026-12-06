@@ -83,6 +83,24 @@ func TestDNSZoneCreate_PrivateZoneLinksAVPC(t *testing.T) {
 		t.Errorf("vpc_id %s: %v, %s", subnetOtherVP, api.zone["linkedVpcIds"], text)
 	}
 
+	// Domain without trailing dot or malformed FQDN: USAGE before any cloud call or consent.
+	for _, bad := range []string{"example.com", "corp.internal", ".", "..", "bad..example.com."} {
+		for _, confirmed := range []bool{false, true} {
+			api.zone = nil
+			m, text, isErr := callNamed(t, r, "dns_zone_create", map[string]any{"domain": bad, "confirmed": confirmed})
+			if !isErr || m["reason"] != "USAGE" || api.zone != nil || m["status"] == "confirmation_required" {
+				t.Errorf("domain %q (confirmed=%v): want USAGE before consent and no write, got %s", bad, confirmed, text)
+			}
+			if !strings.HasSuffix(bad, ".") && !strings.Contains(text, "trailing dot") {
+				t.Errorf("domain %q: want trailing dot explanation, got %s", bad, text)
+			}
+		}
+	}
+	// Invalid domain value is not echoed back in the refusal.
+	if _, text, isErr := callNamed(t, r, "dns_zone_create", map[string]any{"domain": "secret-tok-12345"}); !isErr || strings.Contains(text, "secret-tok-12345") {
+		t.Errorf("secret domain value echoed in refusal: %s", text)
+	}
+
 	for _, c := range []struct {
 		name, reason string
 		args         map[string]any

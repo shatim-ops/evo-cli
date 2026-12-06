@@ -99,9 +99,9 @@ var commandExamples = map[string]string{
   evo dns zones --json | jq -r '.zones[] | "\(.id)\t\(.domain)"'`,
 	"evo dns zone-get": `  evo dns zone-get <zone-id>
   evo dns zone-get <zone-id> --json`,
-	"evo dns zone-create": `  evo dns zone-create example.com --dry-run
-  evo dns zone-create example.com --yes
-  evo dns zone-create corp.internal --type private --yes`,
+	"evo dns zone-create": `  evo dns zone-create example.com. --dry-run
+  evo dns zone-create example.com. --yes
+  evo dns zone-create corp.internal. --type private --yes`,
 	"evo dns zone-delete": `  evo dns zone-delete <zone-id> --dry-run
   evo dns zone-delete <zone-id>`,
 	"evo dns zone-unlink": `  evo dns zone-unlink <zone-id> --vpc-id <vpc-id> --dry-run
@@ -226,10 +226,10 @@ var commandExamples = map[string]string{
 	"evo billing balance": `  CLOUDRU_AGREEMENT_ID=<agreement-id> evo billing balance
   evo billing balance --json`,
 	"evo billing consumption": `  evo billing consumption --start 2026-10-01 --end 2026-10-19
-  evo billing consumption --start 2026-10-01 --project-id <UUID> --json | jq '.by_service'`,
+  evo billing consumption --start 2026-10-01 --project-id <UUID> --json | jq '{total, total_with_nds, by_service, by_service_truncated}'`,
 	"evo billing finops": `  evo billing finops
   evo billing finops --days 7 --budget 50000
-  evo billing finops --json`,
+  evo billing finops --project-id <UUID> --json | jq '{total_cost, by_service, by_service_truncated}'`,
 	"evo audit events": `  evo audit events
   evo audit events --since 30m
   evo audit events --since 1d --page-size 500 --json | jq -r '.next_page_token'`,

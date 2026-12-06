@@ -23,9 +23,15 @@ func TestTariffs_EveryResource(t *testing.T) {
 		t.Errorf("tariffs has %d entries, the resources are %d", len(tariffs), len(allResources))
 	}
 	for _, r := range allResources {
-		if r == ResourceSubnet {
+		switch r {
+		case ResourceSubnet:
 			if tariffs[r] != "https://cloud.ru/docs/subnets/ug/topics/pricing" {
 				t.Errorf("subnet pricing documentation: %q", tariffs[r])
+			}
+			continue
+		case ResourceVPC:
+			if tariffs[r] != "https://cloud.ru/docs/evolution-vpc/ug/topics/pricing" {
+				t.Errorf("VPC pricing documentation: %q", tariffs[r])
 			}
 			continue
 		}
@@ -66,7 +72,7 @@ func TestPrice_UnpricedLinksTariff(t *testing.T) {
 // person would take for the tariff's: a wrong link is worse than none
 // (release-plan 1.3, A5). Counted as billable (owner's decision 22.10). A stack points to stack_plan, its resources.
 func TestPrice_NoTariffLineSaysSo(t *testing.T) {
-	for r, want := range map[string]string{ResourceImage: noTariffLine, ResourceSecret: noTariffLine, ResourceVPC: noTariffLine,
+	for r, want := range map[string]string{ResourceImage: noTariffLine, ResourceSecret: noTariffLine,
 		ResourceVPCRoute: noTariffLine, ResourcePGBackup: noTariffLine, ResourceTargetGroup: noTariffLine, ResourceStack: stackNotPriced} {
 		p := CreatePreview{Resource: r, Name: "x"}
 		p.Price()

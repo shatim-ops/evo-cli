@@ -6,6 +6,7 @@ package tools
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -405,5 +406,65 @@ func TestBillingBalance_WholeAnswerUntrusted(t *testing.T) {
 		if f != "_untrusted" && !slices.Contains(marked, f) {
 			t.Errorf("the field %q of the balance is not in _untrusted %v: %s", f, marked, text)
 		}
+	}
+}
+
+// #2489: when more than maxBreakdown (12) services exist, both
+// billing_consumption and billing_finops cap by_service at 12, report the
+// omitted count in by_service_truncated, and compute totals over all rows.
+func TestBilling_MoreServicesThanLimitTruncatesAndKeepsFullTotal(t *testing.T) {
+	t.Setenv("CLOUDRU_AGREEMENT_ID", "")
+	const totalServices = maxBreakdown + 3 // 15 services
+	var rows []string
+	var wantTotal, wantTotalNDS, wantTop12 float64
+	for i := 1; i <= totalServices; i++ {
+		amt := float64(i * 10)
+		amtNDS := amt * 1.2
+		wantTotal += amt
+		wantTotalNDS += amtNDS
+		if i > totalServices-maxBreakdown {
+			wantTop12 += amt
+		}
+		rows = append(rows, fmt.Sprintf(`{"servname":"Service-%02d","amount":%.2f,"amount_nds":%.2f}`, i, amt, amtNDS))
+	}
+	body := `{"consumptions":[` + strings.Join(rows, ",") + `]}`
+	r, _ := billingRegistry(t, addonProject, 200, body)
+
+	for _, tc := range []struct {
+		tool     string
+		args     map[string]any
+		totalKey string
+		ndsKey   string
+		countKey string
+	}{
+		{"billing_consumption", map[string]any{"start": "2026-10-01"}, "total", "total_with_nds", "records"},
+		{"billing_finops", map[string]any{"start": "2026-10-01", "end": "2026-10-02"}, "total_cost", "total_cost_with_nds", "line_items"},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			m, text, isErr := callNamed(t, r, tc.tool, tc.args)
+			if isErr {
+				t.Fatalf("%s error: %s", tc.tool, text)
+			}
+			svcs, _ := m["by_service"].([]any)
+			if len(svcs) != maxBreakdown {
+				t.Fatalf("len(by_service) = %d, want %d: %s", len(svcs), maxBreakdown, text)
+			}
+			if m["by_service_truncated"] != float64(totalServices-maxBreakdown) {
+				t.Errorf("by_service_truncated = %v, want %d: %s", m["by_service_truncated"], totalServices-maxBreakdown, text)
+			}
+			if m[tc.totalKey] != wantTotal || m[tc.ndsKey] != wantTotalNDS || m[tc.countKey] != float64(totalServices) {
+				t.Errorf("totals = (%v, %v, count=%v), want (%.2f, %.2f, %d): %s",
+					m[tc.totalKey], m[tc.ndsKey], m[tc.countKey], wantTotal, wantTotalNDS, totalServices, text)
+			}
+			var shownSum float64
+			for _, raw := range svcs {
+				row, _ := raw.(map[string]any)
+				c, _ := row["cost"].(float64)
+				shownSum += c
+			}
+			if shownSum != wantTop12 || wantTotal <= shownSum {
+				t.Errorf("shown top-%d sum = %.2f (want %.2f), full total = %.2f", maxBreakdown, shownSum, wantTop12, wantTotal)
+			}
+		})
 	}
 }

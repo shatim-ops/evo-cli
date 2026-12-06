@@ -28,7 +28,7 @@ var gatedPreviewArgs = map[string]func(a map[string]any){
 	"image_create":        func(a map[string]any) { delete(a, "image_metadata") },
 	"disk_create":         func(a map[string]any) { delete(a, "attach_to") },
 	"backup_create":       func(a map[string]any) { delete(a, "vm_id") },  // one source: the disk
-	"dns_zone_create":     func(a map[string]any) { delete(a, "vpc_id") }, // a public zone takes no VPC
+	"dns_zone_create":     func(a map[string]any) { delete(a, "vpc_id"); a["domain"] = "example.com." }, // a public zone takes no VPC
 	"release_floating_ip": func(a map[string]any) { delete(a, "ip_address") },
 	"tg_create":           func(a map[string]any) { delete(a, "targets") },
 	"vpc_route_create": func(a map[string]any) {

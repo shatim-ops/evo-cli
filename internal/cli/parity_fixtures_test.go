@@ -173,7 +173,7 @@ var parityArgs = map[string]map[string]any{
 	"tg_list":      {},
 	"tg_get":       {"id": parityVM},
 	// dns
-	"dns_zone_create":   {"domain": "example.com"},
+	"dns_zone_create":   {"domain": "example.com."},
 	"dns_zone_delete":   {"id": parityVM, "type": "public"},
 	"dns_zone_unlink":   {"zone_id": parityPrivateZoneID, "vpc_id": parityVM},
 	"dns_record_create": {"zone_id": parityVM, "name": "www", "record_type": "A", "value": "192.0.2.10"},
