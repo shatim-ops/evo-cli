@@ -1003,12 +1003,16 @@ main() {
 
 	say "Скачиваю $archive ($tag)"
 	download "$base/$tag/$archive" "$tmp/$archive" || die "не удалось скачать $base/$tag/$archive"
-	got=$(sha256_of "$tmp/$archive")
+	[ -s "$tmp/$archive" ] || die "скачанный архив $archive пуст"
+	got=$(sha256_of "$tmp/$archive") || die "не удалось вычислить sha256 архива $archive"
 	[ "$want" = "$got" ] || die "sha256 не совпал: ожидался $want, получен $got"
 	say "sha256: OK"
 
 	# shellcheck disable=SC2086 # bins — список имён без пробелов
-	tar -xzf "$tmp/$archive" -C "$tmp" $bins
+	tar -xzf "$tmp/$archive" -C "$tmp" $bins || die "не удалось распаковать $archive (архив повреждён или пуст)"
+	for b in $bins; do
+		[ ! -L "$tmp/$b" ] && [ -f "$tmp/$b" ] && [ -s "$tmp/$b" ] || die "в архиве $archive отсутствует или пуст бинарь $b"
+	done
 
 	dir=$(install_dir)
 	dir=${dir%x}

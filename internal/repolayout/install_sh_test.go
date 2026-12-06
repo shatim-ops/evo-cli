@@ -1665,7 +1665,12 @@ func TestInstallSh_NamedPipeDoesNotBlock(t *testing.T) {
 		if err != nil || childPid <= 0 {
 			t.Fatalf("invalid child PID %q: %v", pidBytes, err)
 		}
-		t.Cleanup(func() { forceKillPID(childPid) })
+		groupDead := false
+		t.Cleanup(func() {
+			if !groupDead {
+				forceKillPID(childPid)
+			}
+		})
 
 		pgid := 0
 		if cmd.Process != nil {
@@ -1677,6 +1682,7 @@ func TestInstallSh_NamedPipeDoesNotBlock(t *testing.T) {
 		if !waitForProcessGroupDead(pgid, childPid, 2*time.Second) {
 			t.Fatalf("process group %d (child %d) still alive after cancellation", pgid, childPid)
 		}
+		groupDead = true
 	})
 
 	t.Run("fifo-at-dot-new", func(t *testing.T) {

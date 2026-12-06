@@ -7,12 +7,17 @@
 package repolayout
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -265,4 +270,129 @@ if sha256_of "$6" >/dev/null 2>&1; then echo "directory succeeded" >&2; exit 1; 
 			}
 		}
 	})
+}
+
+// Empty release archives (0-byte file, valid empty .tar.gz, or .tar.gz with
+// 0-byte binaries) fail with exit code 1 and an explicit Russian diagnostic on
+// stderr rather than exiting silently after "Скачиваю ...".
+func TestInstallSh_EmptyReleaseArchiveReportsError(t *testing.T) {
+	requireUnixTools(t, "sh", "tar", "curl")
+	tmp := t.TempDir()
+	emptyShare := filepath.Join(tmp, "empty-share")
+	if err := os.MkdirAll(emptyShare, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, testPath := cleanToolPath(t)
+	archive := "evo_9.9.9_" + runtime.GOOS + "_" + runtime.GOARCH + ".tar.gz"
+
+	type tarEntry struct {
+		name    string
+		content string
+	}
+	makeTarGz := func(t *testing.T, entries []tarEntry) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		for _, e := range entries {
+			if err := tw.WriteHeader(&tar.Header{Name: e.name, Mode: 0o755, Size: int64(len(e.content))}); err != nil {
+				t.Fatal(err)
+			}
+			if len(e.content) > 0 {
+				if _, err := tw.Write([]byte(e.content)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	cases := []struct {
+		name      string
+		payload   []byte
+		wantInErr string
+	}{
+		{
+			name:      "zero-byte-archive-file",
+			payload:   nil,
+			wantInErr: "скачанный архив " + archive + " пуст",
+		},
+		{
+			name:      "empty-tar-gz-archive",
+			payload:   makeTarGz(t, nil),
+			wantInErr: "не удалось распаковать " + archive,
+		},
+		{
+			name: "zero-byte-binary-inside-archive",
+			payload: makeTarGz(t, []tarEntry{
+				{name: "evo", content: ""},
+				{name: "cloudru-vm", content: ""},
+			}),
+			wantInErr: "в архиве " + archive + " отсутствует или пуст бинарь evo",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			relRoot := filepath.Join(tmp, "rel-"+tc.name)
+			relDir := filepath.Join(relRoot, "v9.9.9")
+			if err := os.MkdirAll(relDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			sum := sha256.Sum256(tc.payload)
+			if err := os.WriteFile(filepath.Join(relDir, archive), tc.payload, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(relDir, "checksums.txt"), hex.EncodeToString(sum[:])+"  "+archive+"\n", 0o644)
+
+			home := filepath.Join(tmp, "home-"+tc.name)
+			binDir := filepath.Join(tmp, "bin-"+tc.name)
+			if err := os.MkdirAll(home, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			cmd := exec.Command("sh", filepath.Join("..", "..", "install.sh"))
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			cmd.Env = []string{
+				"HOME=" + home,
+				"SHELL=/bin/sh",
+				"XDG_DATA_DIRS=" + emptyShare,
+				"INSTALL_DIR=" + binDir,
+				"CLOUDRU_VM_VERSION=v9.9.9",
+				"CLOUDRU_VM_BASE_URL=file://" + relRoot,
+				"PATH=" + testPath,
+			}
+			err := cmd.Run()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("install.sh err=%v (want exit code 1)\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+			}
+
+			errText := stderr.String()
+			if !strings.Contains(errText, "install.sh: ") || !strings.Contains(errText, tc.wantInErr) {
+				t.Errorf("stderr missing expected Russian error %q:\n%s", tc.wantInErr, errText)
+			}
+			lines := strings.Split(strings.TrimSpace(errText), "\n")
+			lastLine := lines[len(lines)-1]
+			if strings.HasPrefix(lastLine, "Скачиваю ") {
+				t.Errorf("last stderr line should not be %q:\n%s", lastLine, errText)
+			}
+			if !strings.Contains(lastLine, "install.sh: ") {
+				t.Errorf("last stderr line %q should explain the error:\n%s", lastLine, errText)
+			}
+			for _, binName := range []string{"evo", "cloudru-vm"} {
+				if _, statErr := os.Stat(filepath.Join(binDir, binName)); statErr == nil {
+					t.Errorf("binary %s unexpectedly installed on empty archive", binName)
+				}
+			}
+		})
+	}
 }
