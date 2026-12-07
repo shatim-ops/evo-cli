@@ -486,7 +486,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	composeInput := stageInput(composeUp, string(composeData))
 	st, err := e.runStage(ctx, "compose-up", composeInput, composeUp, time.Time{}, opts.Force)
 	if err == nil && st.State == "failed" {
-		err = fmt.Errorf("exit status %d", st.Exit)
+		err = fmt.Errorf(i18n.T("exit status %d", "код завершения %d"), st.Exit)
 	}
 	if err != nil {
 		// At the bound or cancelled the record stays deploying (D76), as
@@ -1846,7 +1846,7 @@ func (e *Engine) writeDecided(statePath string, sf *state.File, err error) error
 		c.Hint = strings.TrimSpace(c.Hint + " " + note)
 		return &c
 	}
-	return fmt.Errorf("%w. %s", err, note)
+	return fmt.Errorf(i18n.T("%w. %s", "%w. %s"), err, note)
 }
 
 // keepUnfinished leaves rec, whose wait for SSH has not ended, among the
@@ -2032,7 +2032,7 @@ func (e *Engine) prepareDocker(ctx context.Context, ip, user, hostKey string) er
 			return err
 		}
 		if err == nil && st.State == "failed" {
-			err = fmt.Errorf("exit status %d", st.Exit)
+			err = fmt.Errorf(i18n.T("exit status %d", "код завершения %d"), st.Exit)
 		}
 		out := bytes.NewBufferString(st.LogTail)
 		if err == nil {
@@ -2284,7 +2284,7 @@ func (e *Engine) vmLeftRunning(ctx context.Context, err error, vmID string) erro
 	e.Printer.Warning(i18n.Tf("Interrupted. VM %s left running.", "Прервано. ВМ %s продолжает работать.", vmID))
 	cause := err
 	if !stderrors.Is(err, context.Canceled) {
-		cause = fmt.Errorf("%w: %w", context.Canceled, err)
+		cause = fmt.Errorf(i18n.T("%w: %w", "%w: %w"), context.Canceled, err)
 	}
 	hint := vmStillRunningHint(vmID)
 	if isLost {

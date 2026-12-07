@@ -449,7 +449,7 @@ func (e *Engine) releaseLostAddresses(ctx context.Context, sf *state.File, rec *
 // ErrDeletionUnconfirmed is the cause of the error destroy returns when
 // Cloud.ru accepted the delete but the VM's disappearance was not confirmed:
 // the MCP tool answers it as partial.
-var ErrDeletionUnconfirmed = stderrors.New("VM deletion not confirmed")
+var ErrDeletionUnconfirmed = i18n.Err("VM deletion not confirmed", "удаление ВМ не подтверждено")
 
 func terminalVMConfirmationError(err error) bool {
 	// Compute represents a 429 with a CLI reason instead of a StatusError.
@@ -868,7 +868,7 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 		lastErr)
 }
 
-var errFloatingIPReleaseUnconfirmed = stderrors.New("floating IP release not confirmed")
+var errFloatingIPReleaseUnconfirmed = i18n.Err("floating IP release not confirmed", "освобождение floating IP не подтверждено")
 
 // An accepted DELETE can leave the address billed. A definite GET 404 on
 // its recorded ID confirms release. An uncertain read keeps it for retry.

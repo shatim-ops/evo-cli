@@ -251,7 +251,7 @@ func run(args []string) int {
 	}
 	if ctx.Err() != nil && !stderrors.Is(err, context.Canceled) {
 		// The command was interrupted but reported it as something else.
-		err = fmt.Errorf("%w: %w", context.Canceled, err)
+		err = fmt.Errorf(i18n.T("%w: %w", "%w: %w"), context.Canceled, err)
 	}
 	if cmd == nil {
 		cmd = rootCmd

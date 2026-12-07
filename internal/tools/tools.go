@@ -2219,7 +2219,7 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	// answers, so the plan refuses it before the question (dogfood 1.2.0).
 	eng, err := s.engineFor(ctx, overrides)
 	if err == nil && eng == nil {
-		err = stderrors.New("engine unavailable")
+		err = stderrors.New(i18n.T("engine unavailable", "движок недоступен"))
 	}
 	if err != nil {
 		return nil, err
@@ -2460,7 +2460,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		return errResult(fmt.Errorf(i18n.T("list subnets: %w", "список подсетей: %w"), err)), true
 	}
 	if len(subnets) == 0 {
-		return errResult(fmt.Errorf("no subnets in project — cannot attach a network interface")), true
+		return errResult(fmt.Errorf("%s", i18n.T("no subnets in project — cannot attach a network interface", "в проекте нет подсетей — невозможно подключить сетевой интерфейс"))), true
 	}
 	// subnet_id as given; else the zone's main subnet, then a routed one
 	// (provision.PickSubnet, as deploy). A subnet the project does not
@@ -2678,11 +2678,15 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			return ""
 		}
 		if s.projectBound {
-			return i18n.Tf(" The state file could not be saved. Check VM %s by ID with vm_get and ask the operator to recover its state before retrying.",
-				" Не удалось сохранить состояние. Проверьте ВМ %s по ID через vm_get и попросите оператора восстановить запись перед повтором.", vmID)
+			if isUUID(vmID) {
+				return i18n.Tf(" The state file could not be saved. Check VM %s by ID with vm_get and ask the operator to recover its state before retrying.",
+					" Не удалось сохранить состояние. Проверьте ВМ %[1]s командой evo vm get %[1]s и попросите оператора восстановить запись перед повтором.", vmID)
+			}
+			return i18n.Tf(" The state file could not be saved. Find VM %s with vm_list (or evo vm list) and ask the operator to recover its state before retrying.",
+				" Не удалось сохранить состояние. Найдите ВМ %s через evo vm list и попросите оператора восстановить запись перед повтором.", quoteCloud(vmID))
 		}
 		return i18n.Tf(" WARNING: the state file could not be saved (%v), so VM %s is NOT in the state and destroy will not find it by this folder; whether and when to delete it (by its id, or in the Cloud.ru console) — ask the person.",
-			" Не удалось сохранить файл состояния (%v). Запись о ВМ %s отсутствует, поэтому destroy из этой папки её не найдёт. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, vmID)
+			" Не удалось сохранить файл состояния (%v). Запись о ВМ %s отсутствует, поэтому evo destroy из этой папки её не найдёт. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, safeVMID(vmID))
 	}
 
 	vm := adopted
@@ -2719,8 +2723,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			if found := provision.FindCreatedVM(eng.Cloud, projectID, vmName, createStart, req.Description); found != nil && !echoesVMPassword(found.ID, imgMeta, filled) {
 				serr := saveState(found.ID, "creating", "")
 				pp.Hint(vmLeftNote(found.ID, ""))
-				msg := i18n.Tf("VM %[1]s was found after the create response was lost. It is billed. Check it with vm_get before deciding whether to delete it.%[2]s",
-					"После потери ответа на создание найдена ВМ %[1]s. Она оплачивается. Проверьте её через evo vm get перед решением об удалении.%[2]s", found.ID, notInState(found.ID, serr))
+				msg := provisionLostOrInterruptedMsg(found.ID, notInState(found.ID, serr), true)
 				reason := clierrors.CodeAPIError
 				if stderrors.Is(err, context.Canceled) {
 					reason = clierrors.ReasonInterrupted
@@ -2763,8 +2766,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	interrupted := func(publicIP string) (string, bool) {
 		serr := saveState(vm.ID, "creating", publicIP)
 		pp.Hint(vmLeftNote(vm.ID, ""))
-		msg := i18n.Tf("VM %[1]s was created, but provision was interrupted. It is billed. Check it with vm_get before deciding whether to delete it.%[2]s",
-			"Создание ВМ %[1]s прервано после отправки запроса. ВМ оплачивается. Проверьте её через evo vm get перед решением об удалении.%[2]s", vm.ID, notInState(vm.ID, serr))
+		msg := provisionLostOrInterruptedMsg(vm.ID, notInState(vm.ID, serr), false)
 		return errAnswer(clierrors.Wrap(clierrors.ReasonInterrupted, msg, "", context.Canceled),
 			leftFields(map[string]any{})), true
 	}
@@ -2824,8 +2826,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			if serr == nil {
 				saved = i18n.T(", and it is recorded in the state", ". Запись о ВМ сохранена в файле состояния")
 			}
-			msg := i18n.Tf("VM %[1]s created but did not become active within %[2]s; it is still being created and is billed%[3]s — check it with vm_get; whether to delete it (destroy vm_id %[1]s) — ask the person; to wait longer, set CLOUDRU_TIMEOUT (seconds).%[4]s",
-				"ВМ %[1]s не стала активной за %[2]s. Создание продолжается, ВМ оплачивается%[3]s. Проверьте её через vm_get. Спросите человека, нужно ли удалить ВМ (destroy vm_id %[1]s). Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%[4]s", vm.ID, pollTimeout, saved, notInState(vm.ID, serr))
+			msg := provisionTimeoutMsg(vm.ID, pollTimeout, saved, notInState(vm.ID, serr))
 			return errAnswer(stderrors.New(msg), leftFields(map[string]any{"status": "timeout"})), true
 		case <-wait.C():
 			wait.Show()
@@ -2990,15 +2991,87 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					fipNote = i18n.Tf(" Its floating IP %s is attached and billed too; a destroy of the VM releases it — ask the person before deleting.",
 						" Плавающий IP %s тоже привязан и оплачивается. При удалении ВМ адрес освобождается. Подтвердите удаление у пользователя.", ip)
 				}
-				return errAnswer(stderrors.New(i18n.Tf("VM %[1]s entered state %[2]s. Check it and ask the person whether to delete it (destroy vm_id %[1]s).%[3]s%[4]s",
-					"ВМ %[1]s перешла в состояние %[2]s. Проверьте её и спросите человека, удалять ли ВМ (evo vm delete %[1]s).%[3]s%[4]s",
-					vm.ID, quoteCloud(vmStatus), fipNote, notInState(vm.ID, serr))),
+				return errAnswer(stderrors.New(provisionFailedMsg(vm.ID, vmStatus, fipNote, notInState(vm.ID, serr))),
 					leftFields(map[string]any{"floating_ip_id": fipID})), true
 			}
 		case <-ctx.Done():
 			return interrupted("")
 		}
 	}
+}
+
+// safeVMID keeps a UUID bare for display and quotes any non-UUID cloud value.
+func safeVMID(vmID string) string {
+	if isUUID(vmID) {
+		return vmID
+	}
+	return quoteCloud(vmID)
+}
+
+// provisionLostOrInterruptedMsg formats the billed-VM error when create's
+// response was lost or waiting was cancelled. A non-UUID cloud ID is quoted
+// and never placed into a copyable command.
+func provisionLostOrInterruptedMsg(vmID, notInState string, lostCreate bool) string {
+	if lostCreate {
+		if isUUID(vmID) {
+			return i18n.Tf(
+				"VM %[1]s was found after the create response was lost. It is billed. Check it with vm_get before deciding whether to delete it.%[2]s",
+				"После потери ответа на создание найдена ВМ %[1]s. Она оплачивается. Проверьте её командой evo vm get %[1]s и спросите человека, нужно ли удалить ВМ (evo vm delete %[1]s).%[2]s",
+				vmID, notInState,
+			)
+		}
+		return i18n.Tf(
+			"VM %[1]s was found after the create response was lost. It is billed. Find it with vm_list (or evo vm list) before deciding whether to delete it.%[2]s",
+			"После потери ответа на создание найдена ВМ %[1]s. Она оплачивается. Найдите её через evo vm list и спросите человека, нужно ли удалить ВМ.%[2]s",
+			quoteCloud(vmID), notInState,
+		)
+	}
+	if isUUID(vmID) {
+		return i18n.Tf(
+			"VM %[1]s was created, but provision was interrupted. It is billed. Check it with vm_get before deciding whether to delete it.%[2]s",
+			"Создание ВМ %[1]s прервано после отправки запроса. ВМ оплачивается. Проверьте её командой evo vm get %[1]s и спросите человека, нужно ли удалить ВМ (evo vm delete %[1]s).%[2]s",
+			vmID, notInState,
+		)
+	}
+	return i18n.Tf(
+		"VM %[1]s was created, but provision was interrupted. It is billed. Find it with vm_list (or evo vm list) before deciding whether to delete it.%[2]s",
+		"Создание ВМ %[1]s прервано после отправки запроса. ВМ оплачивается. Найдите её через evo vm list и спросите человека, нужно ли удалить ВМ.%[2]s",
+		quoteCloud(vmID), notInState,
+	)
+}
+
+// provisionTimeoutMsg formats the billed-VM timeout error. Commands include
+// vmID only when it has UUID form.
+func provisionTimeoutMsg(vmID string, pollTimeout time.Duration, saved, notInState string) string {
+	if isUUID(vmID) {
+		return i18n.Tf(
+			"VM %[1]s created but did not become active within %[2]s; it is still being created and is billed%[3]s — check it with vm_get; whether to delete it (destroy vm_id %[1]s) — ask the person; to wait longer, set CLOUDRU_TIMEOUT (seconds).%[4]s",
+			"ВМ %[1]s не стала активной за %[2]s. Создание продолжается, ВМ оплачивается%[3]s. Проверьте её командой evo vm get %[1]s. Спросите человека, нужно ли удалить ВМ (evo vm delete %[1]s). Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%[4]s",
+			vmID, pollTimeout, saved, notInState,
+		)
+	}
+	return i18n.Tf(
+		"VM %[1]s created but did not become active within %[2]s; it is still being created and is billed%[3]s — find it with vm_list (or evo vm list); whether to delete it (destroy) — ask the person; to wait longer, set CLOUDRU_TIMEOUT (seconds).%[4]s",
+		"ВМ %[1]s не стала активной за %[2]s. Создание продолжается, ВМ оплачивается%[3]s. Найдите её через evo vm list. Спросите человека, нужно ли удалить ВМ. Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%[4]s",
+		quoteCloud(vmID), pollTimeout, saved, notInState,
+	)
+}
+
+// provisionFailedMsg formats the billed-VM failure error. Commands include
+// vmID only when it has UUID form.
+func provisionFailedMsg(vmID, vmStatus, fipNote, notInState string) string {
+	if isUUID(vmID) {
+		return i18n.Tf(
+			"VM %[1]s entered state %[2]s. Check it and ask the person whether to delete it (destroy vm_id %[1]s).%[3]s%[4]s",
+			"ВМ %[1]s перешла в состояние %[2]s. Проверьте её командой evo vm get %[1]s и спросите человека, удалять ли ВМ (evo vm delete %[1]s).%[3]s%[4]s",
+			vmID, quoteCloud(vmStatus), fipNote, notInState,
+		)
+	}
+	return i18n.Tf(
+		"VM %[1]s entered state %[2]s. Find it with vm_list (or evo vm list) and ask the person whether to delete it (destroy).%[3]s%[4]s",
+		"ВМ %[1]s перешла в состояние %[2]s. Найдите её через evo vm list и спросите человека, удалять ли ВМ.%[3]s%[4]s",
+		quoteCloud(vmID), quoteCloud(vmStatus), fipNote, notInState,
+	)
 }
 
 // vmLeftNote is the next step for the person at the CLI (Caller.Progress)
@@ -3402,7 +3475,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		return nil, err
 	}
 	if eng == nil {
-		return nil, fmt.Errorf("engine unavailable")
+		return nil, fmt.Errorf("%s", i18n.T("engine unavailable", "движок недоступен"))
 	}
 	projectID := eng.Config.ProjectID
 	if projectID == "" {
@@ -3500,8 +3573,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				target, alreadyGone = &provision.VM{ID: vmID}, true
 			case gerr != nil:
 				// Not "no VM matching": the cloud did not say the VM is gone.
-				return nil, fmt.Errorf("VM %s is not in this project's VM list, and asking for it by ID failed (%w); "+
-					"nothing was deleted and its local record is kept — call destroy again", vmID, gerr)
+				return nil, fmt.Errorf(i18n.T(
+					"VM %s is not in this project's VM list, and asking for it by ID failed (%w); nothing was deleted and its local record is kept — call destroy again",
+					"ВМ %s нет в списке ВМ этого проекта, а запрос по ID завершился ошибкой (%w); ничего не удалено, локальная запись сохранена — повторите evo destroy"), vmID, gerr)
 			}
 		}
 		if target == nil && vmID != "" {
@@ -4359,18 +4433,26 @@ func provisionNoPublicIP(res map[string]any, vmID, fipID string, fipErr error) s
 		fipNote = i18n.Tf(" Its floating IP %s is recorded in the state: a destroy of the VM releases it — ask the person before deleting.",
 			" Плавающий IP %s записан в состоянии развёртывания. При удалении ВМ evo освобождает этот адрес. Сначала подтвердите удаление у пользователя.", fipID)
 	}
+	id := safeVMID(vmID)
 	res["status"] = "partial"
 	res["vm_ip"] = ""
 	res["floating_ip_id"] = fipID
 	res["message"] = i18n.Tf("VM %s is active and billed, but it has no public IP: attaching one failed, so it cannot be reached by SSH from outside.%s",
-		"ВМ %s работает и тарифицируется. Подключить публичный IP не удалось, поэтому подключение по SSH извне недоступно.%s", vmID, fipNote)
+		"ВМ %s работает и тарифицируется. Подключить публичный IP не удалось, поэтому подключение по SSH извне недоступно.%s", id, fipNote)
 	if pw, _ := res["password"].(string); pw != "" {
 		res["message"] = res["message"].(string) + (provisionAccess{password: pw}).note()
 	}
+	var hint string
+	if isUUID(vmID) {
+		hint = i18n.Tf("Attach a free address with fip_attach (vm %[1]s; addresses from list_floating_ips); whether to delete the VM instead (destroy vm_id=%[1]s) — ask the person.",
+			"Посмотрите свободные адреса командой evo vpc fips. Чтобы привязать выбранный адрес, выполните evo vpc fip-attach <адрес> --vm %[1]s. Если хотите удалить ВМ, спросите человека и выполните evo vm delete %[1]s.", vmID)
+	} else {
+		hint = i18n.Tf("Attach a free address with fip_attach (addresses from list_floating_ips; find VM %s with vm_list or evo vm list); whether to delete the VM instead (destroy) — ask the person.",
+			"Посмотрите свободные адреса командой evo vpc fips и найдите ВМ %s через evo vm list, затем привяжите выбранный адрес командой evo vpc fip-attach <адрес> --vm <id>. Если хотите удалить ВМ, спросите человека.", quoteCloud(vmID))
+	}
 	return errAnswer(clierrors.Wrap(code,
-		i18n.Tf("VM %s is active, but its public IP was not attached (%v)", "ВМ %s работает, но публичный IP не привязан: %v", vmID, fipErr),
-		i18n.Tf("Attach a free address with fip_attach (vm %s; addresses from list_floating_ips); whether to delete the VM instead (destroy vm_id=%s) — ask the person.",
-			"Посмотрите свободные адреса командой evo vpc fips. Чтобы привязать выбранный адрес, выполните evo vpc fip-attach <адрес> --vm %s. Если хотите удалить ВМ, подтвердите у пользователя удаление ВМ %s.", vmID, vmID),
+		i18n.Tf("VM %s is active, but its public IP was not attached (%v)", "ВМ %s работает, но публичный IP не привязан: %v", id, fipErr),
+		hint,
 		fipErr), res)
 }
 

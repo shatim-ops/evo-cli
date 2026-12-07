@@ -6,7 +6,6 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -66,7 +65,7 @@ func previewLabel(en, ru string) string {
 
 // errDryRun stops provisionVM before the VM is created; Deploy turns it into
 // success.
-var errDryRun = errors.New("dry run")
+var errDryRun = i18n.Err("dry run", "предпросмотр")
 
 // confirmOptions wires confirm.Ask to the engine's printer: results to its
 // writer, previews and prompts to its error writer.

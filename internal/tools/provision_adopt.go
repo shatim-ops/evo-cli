@@ -110,15 +110,23 @@ func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, acces
 	repeat["confirmed"] = true
 	// The consent goes on for this VM and no other (continuedVM, D102).
 	repeat[continuedVMArg] = vmID
+	var next string
+	if isUUID(vmID) {
+		next = i18n.Tf("The VM is still being created. Call provision again with next_args (name %s, confirmed=true, vm_id) from the same folder: it adopts this VM (no second one), waits and finishes it (public IP, ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.%s",
+			"ВМ ещё создаётся. Повторите evo vm create %s с --vm-id %[2]s из той же папки: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.%[3]s",
+			vmName, vmID, warning)
+	} else {
+		next = i18n.Tf("The VM %s is still being created. Call provision again with next_args (name %s, confirmed=true, vm_id) from the same folder: it adopts this VM (no second one), waits and finishes it (public IP, ports); if the VM is gone by then, it refuses and creates nothing. Find it with vm_list (or evo vm list).%s",
+			"ВМ %s ещё создаётся. Повторите evo vm create %s из той же папки (команда продолжит эту ВМ и не создаст вторую); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Найти ВМ: evo vm list.%s",
+			quoteCloud(vmID), vmName, warning)
+	}
 	out := map[string]any{
 		"status":      "creating",
 		"vm_id":       vmID,
 		"vm_status":   vmStatus,
 		"name":        vmName,
 		"elapsed_sec": elapsedSec,
-		"next": i18n.Tf("The VM is still being created. Call provision again with next_args (name %s, confirmed=true, vm_id) from the same folder: it adopts this VM (no second one), waits and finishes it (public IP, ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.%s",
-			"ВМ ещё создаётся. Повторите evo vm create %s с --vm-id %[2]s из той же папки: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.%[3]s",
-			vmName, vmID, warning),
+		"next":        next,
 	}
 	nextStep(out, "provision", repeat)
 	out["next"] = out["next"].(string) + access.note()

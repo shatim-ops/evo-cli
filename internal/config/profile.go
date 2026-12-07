@@ -428,7 +428,7 @@ func LoadProfile(name string) (Profile, Credentials, bool, error) {
 const lockName = ".lock"
 
 // ErrLocked is what LockFile returns when another holder has the lock.
-var ErrLocked = errors.New("locked")
+var ErrLocked = i18n.Err("locked", "заблокировано")
 
 // Waiting for the lock: the holder only rewrites two small files.
 var (

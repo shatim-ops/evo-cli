@@ -175,12 +175,12 @@ func Named(what string, err error) error {
 		return clierrors.Prefix(what+": ", err)
 	}
 	// Prefix on the inner CLIError would discard the service's parse context.
-	return fmt.Errorf("%s: %w", what, err)
+	return fmt.Errorf(i18n.T("%s: %w", "%s: %w"), what, err)
 }
 
 // errIncomplete is the cause of every error of this package: Named knows
 // them by it.
-var errIncomplete = stderrors.New("the list is not complete")
+var errIncomplete = i18n.Err("the list is not complete", "список не полон")
 
 // Incomplete is the error of a list read only in part: API_ERROR, as
 // billing answered a broken page sequence before (QA-2).

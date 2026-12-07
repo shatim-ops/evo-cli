@@ -486,12 +486,20 @@ func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *
 	// caller can record it in the state, together with an error that says
 	// what to do with it.
 	interrupted := func(ip, fipID string) (*ApplyResult, error) {
-		return &ApplyResult{
-				VMID: vm.ID, Status: "interrupted", PublicIP: ip, FloatingIPID: fipID,
-				ElapsedSec: int(clock.Since(start).Seconds()),
-			}, fmt.Errorf("VM %s was created, but deploy_apply was interrupted; it is still running — "+
-				"call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), "+
-				"check it with vm_get; whether to delete it instead (destroy) — ask the person: %w", vm.ID, ctx.Err())
+		res := &ApplyResult{
+			VMID: vm.ID, Status: "interrupted", PublicIP: ip, FloatingIPID: fipID,
+			ElapsedSec: int(clock.Since(start).Seconds()),
+		}
+		if uuidRe.MatchString(vm.ID) {
+			return res, fmt.Errorf(i18n.T(
+				"VM %s was created, but deploy_apply was interrupted; it is still running — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), check it with vm_get; whether to delete it instead (destroy) — ask the person: %w",
+				"ВМ %[1]s создана, но выполнение evo deploy apply было прервано; ВМ продолжает работать — повторите evo deploy apply с тем же plan_id для завершения (ВМ будет подхвачена, а не создана заново), проверьте её командой evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека: %[2]w"),
+				vm.ID, ctx.Err())
+		}
+		return res, fmt.Errorf(i18n.T(
+			"VM %s was created, but deploy_apply was interrupted; it is still running — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), find it with vm_list (or evo vm list); whether to delete it instead (destroy) — ask the person: %w",
+			"ВМ %s создана, но выполнение evo deploy apply было прервано; ВМ продолжает работать — повторите evo deploy apply с тем же plan_id для завершения (ВМ будет подхвачена, а не создана заново), найдите её через evo vm list; удалять ли её — спросите человека: %w"),
+			strconv.Quote(vm.ID), ctx.Err())
 	}
 
 	// --- Poll until running ---

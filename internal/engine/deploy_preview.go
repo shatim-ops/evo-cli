@@ -13,6 +13,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/compose"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -22,7 +23,7 @@ import (
 
 // errNoSize: the flavor is auto and the compose file cannot be read, so
 // there is nothing to size the VM by (deploy itself stops on the file).
-var errNoSize = errors.New("no compose file to size the VM by")
+var errNoSize = i18n.Err("no compose file to size the VM by", "нет compose-файла для подбора размера ВМ")
 
 // DeployPreview is the preview of the MCP deploy (spec REQ-7, owner's
 // decision Q6): the VM deploy creates in a directory that has no deployment

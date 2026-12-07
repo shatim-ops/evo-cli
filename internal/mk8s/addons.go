@@ -80,7 +80,7 @@ func (n *flexInt) UnmarshalJSON(b []byte) error {
 	}
 	v, err := strconv.Atoi(s)
 	if err != nil {
-		return fmt.Errorf("readyWorkers: %q is not an integer", s)
+		return fmt.Errorf(i18n.T("readyWorkers: %q is not an integer", "readyWorkers: %q не является целым числом"), s)
 	}
 	*n = flexInt(v)
 	return nil
@@ -263,16 +263,18 @@ func (c *Client) CreateClusterAddon(ctx context.Context, req CreateClusterAddonR
 		// Nothing to follow: not "installing" without a single identifier.
 		// The POST answered 2xx, so the install may have started: say so
 		// before a retry, and keep the API's own error text.
-		msg := "unexpected answer of POST /v3/clusterAddons: no operation or addon id"
+		msg := i18n.T("unexpected answer of POST /v3/clusterAddons: no operation or addon id",
+			"неожиданный ответ POST /v3/clusterAddons: нет ID операции или дополнения")
 		if len(r.Error) > 0 && string(r.Error) != "null" {
 			msg += ": " + string(r.Error)
 		}
-		return nil, fmt.Errorf("%s; the install may have started — check the addons of the cluster in the Cloud.ru console before retrying", msg)
+		return nil, fmt.Errorf(i18n.T("%s; the install may have started — check the addons of the cluster in the Cloud.ru console before retrying",
+			"%s; установка могла начаться — проверьте дополнения кластера в консоли Cloud.ru перед повтором"), msg)
 	}
 	if r.Done != nil || r.ResourceID != "" || (r.Status == "" && r.ClusterID == "" && r.AppVersion == "" && r.Name == "") {
 		res := &ClusterAddonResult{OperationID: r.ID, ID: r.ResourceID, Done: r.Done != nil && *r.Done}
 		if len(r.Error) > 0 && string(r.Error) != "null" {
-			return res, fmt.Errorf("mk8s operation %s failed: %s", r.ID, r.Error)
+			return res, fmt.Errorf(i18n.T("mk8s operation %s failed: %s", "операция mk8s %s завершилась ошибкой: %s"), r.ID, r.Error)
 		}
 		return res, nil
 	}

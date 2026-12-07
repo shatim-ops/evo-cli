@@ -46,12 +46,12 @@ import (
 func (s *Registry) callTool(ctx context.Context, name string, args map[string]any) (map[string]any, error) {
 	h, ok := s.handlers[name]
 	if !ok {
-		return nil, fmt.Errorf("unknown tool %q", name)
+		return nil, fmt.Errorf(i18n.T("unknown tool %q", "неизвестный инструмент %q"), name)
 	}
 	text, isErr := h(stepOf(ctx), args)
 	var out map[string]any
 	if e := json.Unmarshal([]byte(text), &out); e != nil {
-		return nil, fmt.Errorf("%s: unparseable result: %s", name, text)
+		return nil, fmt.Errorf(i18n.T("%s: unparseable result: %s", "%s: не удалось разобрать ответ: %s"), name, text)
 	}
 	if isErr {
 		msg, _ := out["error"].(string)
@@ -1010,7 +1010,7 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 			ra["replicas"] = r.Replicas
 		}
 		if _, _, _, err := redisShape(ra); err != nil {
-			return usageResult(fmt.Errorf("manifest.redis: %w", err)), true
+			return usageResult(fmt.Errorf(i18n.T("manifest.redis: %w", "manifest.redis: %w"), err)), true
 		}
 	}
 	if m.Kafka != nil && m.Kafka.Brokers < 0 {
@@ -1232,7 +1232,7 @@ func (s *Registry) normalizeStackVM(ctx context.Context, vm *stack.VMSpec, flavo
 	cat := images.Catalog{Cloud: eng.Cloud, ProjectID: eng.Config.ProjectID}
 	img, err := cat.Get(ctx, imageRef)
 	if err != nil {
-		return nil, fmt.Errorf("vm.image %q: %w", imageRef, err)
+		return nil, fmt.Errorf(i18n.T("vm.image %q: %w", "vm.image %q: %w"), imageRef, err)
 	}
 	if img.NotInProject {
 		return nil, images.NotInProjectError(img.Name)

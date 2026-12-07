@@ -660,7 +660,7 @@ func setFieldAny(cfg *Config, field string, val any) error {
 	case "NoColor":
 		cfg.NoColor = toBool(val)
 	default:
-		return fmt.Errorf("unknown field %q", field)
+		return fmt.Errorf(i18n.T("unknown field %q", "неизвестное поле %q"), field)
 	}
 	return nil
 }
@@ -685,7 +685,7 @@ func toInt(v any) (int, error) {
 	case string:
 		return strconv.Atoi(n)
 	default:
-		return 0, fmt.Errorf("cannot convert %T to int", v)
+		return 0, fmt.Errorf(i18n.T("cannot convert %T to int", "не удалось преобразовать %T в целое число"), v)
 	}
 }
 

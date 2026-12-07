@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/marketplace"
 	"github.com/shatim-ops/evo-cli/internal/mk8s"
@@ -97,7 +98,7 @@ func (s *Registry) handleMarketplaceList(ctx context.Context, args map[string]an
 		return errResult(err), true
 	}
 	if eng == nil {
-		return errResult(fmt.Errorf("engine unavailable")), true
+		return errResult(fmt.Errorf("%s", i18n.T("engine unavailable", "движок недоступен"))), true
 	}
 	tok, err := eng.Auth.Token(ctx)
 	if err != nil {

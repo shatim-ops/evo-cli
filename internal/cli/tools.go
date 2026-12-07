@@ -1238,7 +1238,7 @@ func toolError(text string, h toolHints) error {
 	if reason == clerrors.ReasonInterrupted {
 		// The tool was cancelled (D69): exit code 130, reason INTERRUPTED,
 		// as a command the person interrupted.
-		return fmt.Errorf("%w: %w", context.Canceled, ce)
+		return fmt.Errorf(i18n.T("%w: %w", "%w: %w"), context.Canceled, ce)
 	}
 	return ce
 }

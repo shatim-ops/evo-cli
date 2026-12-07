@@ -36,7 +36,7 @@ var (
 // ErrConfirmationRequired matches (via errors.Is) every error Ask returns when
 // consent was not given: no terminal to ask, --non-interactive, or a refusal
 // at the prompt. Its exit code is 3.
-var ErrConfirmationRequired = clerrors.New(clerrors.CodeConfirmationRequired, "confirmation required", "")
+var ErrConfirmationRequired = clerrors.New(clerrors.CodeConfirmationRequired, i18n.T("confirmation required", "требуется подтверждение"), "")
 
 // Preview describes what an operation is about to do.
 type Preview struct {

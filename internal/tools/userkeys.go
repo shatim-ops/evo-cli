@@ -157,7 +157,7 @@ func describeUserKeys(keys []string, rejected []rejectedKeyLine) []map[string]an
 	for _, k := range keys {
 		pub, comment, options, _, err := ssh.ParseAuthorizedKey([]byte(k))
 		if err != nil { // loadUserKeyLines parsed it already
-			out = append(out, map[string]any{"error": "not an authorized_keys entry; not sent to the VM"})
+			out = append(out, map[string]any{"error": i18n.T("not an authorized_keys entry; not sent to the VM", "не является записью authorized_keys; не отправлено на ВМ")})
 			continue
 		}
 		e := map[string]any{"type": pub.Type(), "fingerprint": ssh.FingerprintSHA256(pub), "comment": comment}
@@ -167,13 +167,13 @@ func describeUserKeys(keys []string, rejected []rejectedKeyLine) []map[string]an
 		out = append(out, e)
 	}
 	for _, r := range rejected {
-		where := fmt.Sprintf("line %d", r.first)
+		where := i18n.Tf("line %d", "строка %d", r.first)
 		if r.first == 0 {
-			where = "the file"
+			where = i18n.T("the file", "файл")
 		} else if r.last > r.first {
-			where = fmt.Sprintf("lines %d-%d", r.first, r.last)
+			where = i18n.Tf("lines %d-%d", "строки %d-%d", r.first, r.last)
 		}
-		out = append(out, map[string]any{"error": where + ": " + r.why + "; not sent to the VM"})
+		out = append(out, map[string]any{"error": where + ": " + r.why + i18n.T("; not sent to the VM", "; не отправлено на ВМ")})
 	}
 	return out
 }

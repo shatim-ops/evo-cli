@@ -568,7 +568,7 @@ func configureZones(ctx context.Context, eng *engine.Engine) ([]*provision.Avail
 	reg.SetStateDir(eng.StateDir)
 	t, ok := reg.Lookup("list_zones")
 	if !ok {
-		return nil, stderrors.New("no tool list_zones")
+		return nil, stderrors.New(i18n.T("no tool list_zones", "инструмент list_zones недоступен"))
 	}
 	text, isErr := t.Handler(ctx, map[string]any{})
 	if isErr {

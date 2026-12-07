@@ -190,7 +190,7 @@ func List(ctx context.Context, src Sources, opt Options) (*Result, error) {
 			return nil, errs[0]
 		}
 		// The first error's code (errors.As) gives the exit code.
-		return nil, fmt.Errorf("%w; %w", errs[0], errs[1])
+		return nil, fmt.Errorf(i18n.T("%w; %w", "%w; %w"), errs[0], errs[1])
 	}
 	for _, e := range errs {
 		res.Warnings = append(res.Warnings, e.Error())

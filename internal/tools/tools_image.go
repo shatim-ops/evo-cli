@@ -94,7 +94,7 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 		// (release audit, A-003).
 		blob, err := json.Marshal(raw)
 		if err != nil {
-			return answered(usageResult(fmt.Errorf("image_metadata: %w", err)), true), nil
+			return answered(usageResult(fmt.Errorf(i18n.T("image_metadata: %w", "image_metadata: %w"), err)), true), nil
 		}
 		if err := json.Unmarshal(blob, &req.ImageMetadata); err != nil {
 			return answered(usageResult(fmt.Errorf(i18n.T("image_metadata must be an array of field objects: %w", "image_metadata должен быть массивом объектов полей: %w"), err)), true), nil

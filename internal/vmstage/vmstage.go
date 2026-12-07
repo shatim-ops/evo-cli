@@ -76,10 +76,10 @@ func command(args ...string) string {
 
 func checkName(name, input string) error {
 	if !nameRE.MatchString(name) {
-		return fmt.Errorf("stage name %q: lower-case letters, digits and dashes", name)
+		return fmt.Errorf(i18n.T("stage name %q: lower-case letters, digits and dashes", "имя этапа %q: допускаются только строчные буквы, цифры и дефисы"), name)
 	}
 	if strings.ContainsAny(input, "'\n") {
-		return fmt.Errorf("stage input of %s: no quotes or line breaks", name)
+		return fmt.Errorf(i18n.T("stage input of %s: no quotes or line breaks", "входные данные этапа %s: кавычки и переводы строк не допускаются"), name)
 	}
 	return nil
 }
@@ -98,7 +98,7 @@ func (r sshRunner) Start(ctx context.Context, name, input, script string) (bool,
 	case "started=false":
 		return false, nil
 	}
-	return false, fmt.Errorf("start the stage %s on the VM: unexpected answer %q", name, strings.TrimSpace(out))
+	return false, fmt.Errorf(i18n.T("start the stage %s on the VM: unexpected answer %q", "запуск этапа %s на ВМ: неожиданный ответ %q"), name, strings.TrimSpace(out))
 }
 
 func (r sshRunner) Read(ctx context.Context, name string) (Stage, error) {
@@ -133,7 +133,7 @@ func parse(out string) (Stage, error) {
 	switch st.State {
 	case "none", "running", "done", "failed", "lost":
 	default:
-		return Stage{}, fmt.Errorf("the stage's status on the VM is not read: %q", out)
+		return Stage{}, fmt.Errorf(i18n.T("the stage's status on the VM is not read: %q", "не удалось прочитать статус этапа на ВМ: %q"), out)
 	}
 	st.LogTail = strings.TrimRight(log, "\n")
 	return st, nil

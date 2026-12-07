@@ -95,7 +95,7 @@ func fetchOIDCTokenOnce(ctx context.Context, tokenURL, keyID, secret string) (to
 		return "", false, err
 	}
 	if resp.StatusCode != 200 {
-		return "", resp.StatusCode >= 500, fmt.Errorf("OIDC token HTTP %d: %s", resp.StatusCode, string(data[:min(len(data), 200)]))
+		return "", resp.StatusCode >= 500, fmt.Errorf(i18n.T("OIDC token HTTP %d: %s", "токен OIDC HTTP %d: %s"), resp.StatusCode, string(data[:min(len(data), 200)]))
 	}
 	var r struct {
 		IDToken     string `json:"id_token"`
@@ -145,7 +145,7 @@ func EmbedToken(raw, token string) (string, error) {
 	}
 	users, ok := kc["users"].([]any)
 	if !ok || len(users) == 0 {
-		return "", fmt.Errorf("kubeconfig has no users to rewrite")
+		return "", fmt.Errorf("%s", i18n.T("kubeconfig has no users to rewrite", "в kubeconfig нет пользователей для перезаписи"))
 	}
 	for _, u := range users {
 		if um, _ := u.(map[string]any); um != nil {
