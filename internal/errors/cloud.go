@@ -23,13 +23,18 @@ type CloudError struct {
 
 // Error renders the cloud response in the active CLI language.
 func (e *CloudError) Error() string {
-	if i18n.Lang() == i18n.EN {
-		return fmt.Sprintf("%s API %d: %s", e.Service, e.Status, e.Body)
-	}
 	if strings.TrimSpace(e.Body) == "" {
-		return fmt.Sprintf("Cloud.ru отклонил запрос (%s API %d).", e.Service, e.Status)
+		return i18n.Tf(
+			"%s API %d: %s",
+			"Cloud.ru отклонил запрос (%s API %d).%s",
+			e.Service, e.Status, i18n.T(e.Body, ""),
+		)
 	}
-	return fmt.Sprintf("Cloud.ru отклонил запрос (%s API %d). Ответ облака: «%s»", e.Service, e.Status, e.Body)
+	return i18n.Tf(
+		"%s API %d: %s",
+		"Cloud.ru отклонил запрос (%s API %d). Ответ облака: «%s»",
+		e.Service, e.Status, e.Body,
+	)
 }
 
 // Cloud builds the error for a non-2xx Cloud.ru API response. If the response

@@ -41,6 +41,14 @@ func TestCloudError_FormattingByLanguage(t *testing.T) {
 			want:    "vpc API 502: ",
 		},
 		{
+			name:    "en whitespace body",
+			lang:    i18n.EN,
+			service: "vpc",
+			status:  503,
+			body:    "   \n\t ",
+			want:    "vpc API 503:    \n\t ",
+		},
+		{
 			name:    "ru standard body",
 			lang:    i18n.RU,
 			service: "dns",
