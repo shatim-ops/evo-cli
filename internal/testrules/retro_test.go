@@ -35,12 +35,12 @@ const retroMaxWords = 150
 // retroOutcomes are the results an item may end in.
 var retroOutcomes = []string{"правило", "проверка", "бэклог", "пример"}
 
-// retroKnown are items written before the checks, each with what is to be
-// done about it: "<version> «<role>»: <check>" → the work item. The list
-// only shrinks: an item not here fails the test, and so does a line the
-// journals no longer give.
-// Closes by 1.10: moved from 1.8 by the owner's decision of 13.11 (#1590,
-// question 19; release plan 1.9, «Просроченные убывающие списки»).
+// retroKnown is a closed list of permanent historical exceptions for
+// already-released versions 1.3.1–1.4.1, not a list of misses: historical
+// retros are not rewritten, and these entries predate R2/R3 or cite tests
+// removed with skills/ (D68, 1.7) (owner's decision #2 of 07.12.2026).
+// No new line is added: any new retro item violating R1–R5 fails the test,
+// and a line the journals no longer give still fails.
 var retroKnown = map[string]string{
 	"1.3.1 «релиз»: R2 an item without a reference":                  "the first retro, written before R2; stays as it is",
 	"1.3.1 «Процесс»: R2 an outcome not in the list":                 "the first retro, written before R2; stays as it is",
