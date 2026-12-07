@@ -347,12 +347,12 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "list_interfaces",
-			Description: "List Cloud.ru project network interfaces, including free (unattached) ones: private IP, floating IP, state, type, primary, owner VM or free, subnet, and security groups. Read-only.",
+			Description: "List Cloud.ru project network interfaces, including free ones: IP address (private for regular, public for direct_ip), floating IP, state, type, primary, owner VM or free, subnet, security groups. Read-only.",
 			InputSchema: objSchema(nil),
 		},
 		{
 			Name:        "interface_get",
-			Description: "Read one project network interface by UUID (attached to a VM or free): owner VM, subnet, private IP, floating IP, type, primary, state, security groups, and allowed address pairs. Read-only.",
+			Description: "Read one project network interface by UUID (attached or free): owner VM, subnet, IP address (private for regular, public for direct_ip), floating IP, type, primary, state, security groups, allowed address pairs. Read-only.",
 			InputSchema: objSchema(map[string]any{"interface_id": withMinLength(uuidProp("Interface UUID (from list_interfaces)."))}, "interface_id"),
 		},
 		{

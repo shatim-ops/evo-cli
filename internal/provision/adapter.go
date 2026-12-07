@@ -642,5 +642,14 @@ func (a *CloudRuAdapter) SetVMFlavor(ctx context.Context, id, flavorID string) e
 // ListInterfaces lists the project's network interfaces via
 // GET /api/v1/interfaces?project_id=….
 func (a *CloudRuAdapter) ListInterfaces(ctx context.Context, projectID string) ([]*Interface, error) {
-	return listProjectScoped[Interface](a, ctx, "/api/v1/interfaces", projectID)
+	items, err := listProjectPages[Interface](a, ctx, "/api/v1/interfaces", projectID, listComplete)
+	if err != nil {
+		return nil, err
+	}
+	for _, in := range items {
+		if in == nil || strings.TrimSpace(in.ID) == "" {
+			return nil, invalidListPage("/api/v1/interfaces")
+		}
+	}
+	return items, nil
 }

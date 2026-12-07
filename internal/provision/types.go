@@ -252,8 +252,10 @@ type Interface struct {
 	AllowedAddressPairs []AddressPair    `json:"allowed_address_pairs,omitempty"`
 }
 
-// UnmarshalJSON decodes an interface item, tolerating null or non-object
-// nested references.
+// UnmarshalJSON decodes an interface item. Nested references must be null or
+// valid objects (except subnet, which older fixtures may encode as a CIDR
+// string); a malformed nested object or non-null non-object vm fails decoding
+// so an attached interface is never silently treated as free.
 func (in *Interface) UnmarshalJSON(b []byte) error {
 	type plain Interface
 	var raw struct {
@@ -266,22 +268,32 @@ func (in *Interface) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	*in = Interface(raw.plain)
-	in.Subnet = decodeNestedObject[InterfaceSubnet](raw.Subnet)
-	in.VM = decodeNestedObject[InterfaceVM](raw.VM)
-	in.FloatingIP = decodeNestedObject[IfaceFloatingIP](raw.FloatingIP)
+	var err error
+	if in.Subnet, err = decodeNestedObject[InterfaceSubnet](raw.Subnet, true); err != nil {
+		return err
+	}
+	if in.VM, err = decodeNestedObject[InterfaceVM](raw.VM, false); err != nil {
+		return err
+	}
+	if in.FloatingIP, err = decodeNestedObject[IfaceFloatingIP](raw.FloatingIP, false); err != nil {
+		return err
+	}
 	return nil
 }
 
-func decodeNestedObject[T any](raw json.RawMessage) *T {
+func decodeNestedObject[T any](raw json.RawMessage, allowString bool) (*T, error) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return nil
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if allowString && trimmed[0] == '"' {
+		return nil, nil
 	}
 	var out T
 	if err := json.Unmarshal(trimmed, &out); err != nil {
-		return nil
+		return nil, err
 	}
-	return &out
+	return &out, nil
 }
 
 // AddressPair is an allowed address pair of an interface

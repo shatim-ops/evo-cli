@@ -76,6 +76,11 @@ type listFilter struct {
 	many bool
 	// ref is the read tool that lists what a filterRef names.
 	ref string
+	// byID: a filterRef whose item field holds the referenced resource's id
+	// (e.g. vpc_id, vm_id, subnet_id, security_group_ids). Once listed resolves
+	// the reference to its id, matching compares strictly against that id so
+	// two resources sharing a name never collide when filtered by UUID.
+	byID bool
 	// en and ru describe the argument, in one line: the schema and the
 	// flag of the command.
 	en, ru string
@@ -135,7 +140,7 @@ func zoneFilter(fields ...string) listFilter {
 }
 
 func vpcFilter() listFilter {
-	return listFilter{arg: "vpc_id", kind: filterRef, ref: "vpc_list",
+	return listFilter{arg: "vpc_id", kind: filterRef, ref: "vpc_list", byID: true,
 		en: "Only in this VPC: UUID or name.", ru: "Только в этой VPC: UUID или имя"}
 }
 
@@ -235,9 +240,9 @@ var listSpecs = withSets(map[string]listSpec{
 	"list_interfaces": {rows: "interfaces", filters: []listFilter{
 		enumFilter("state", networkStates...), nameFilter(),
 		boolFilter("free", "true: only free (unattached); false: only attached to a VM.", "true — только свободные (не привязанные к ВМ), false — только привязанные"),
-		{arg: "vm_id", kind: filterRef, ref: "vm_list", fields: []string{"vm_id", "vm_name"}, en: "Only interfaces of this VM: UUID or name.", ru: "Только интерфейсы этой ВМ: UUID или имя"},
-		{arg: "subnet_id", kind: filterRef, ref: "list_subnets", fields: []string{"subnet_id", "subnet_name"}, en: "Only in this subnet: UUID or name.", ru: "Только в этой подсети: UUID или имя"},
-		{arg: "security_group_id", kind: filterRef, ref: "list_security_groups", fields: []string{"security_groups"}, en: "Only with this security group: UUID or name.", ru: "Только с этой группой безопасности: UUID или имя"},
+		{arg: "vm_id", kind: filterRef, ref: "vm_list", fields: []string{"vm_id"}, byID: true, en: "Only interfaces of this VM: UUID or name.", ru: "Только интерфейсы этой ВМ: UUID или имя"},
+		{arg: "subnet_id", kind: filterRef, ref: "list_subnets", fields: []string{"subnet_id"}, byID: true, en: "Only in this subnet: UUID or name.", ru: "Только в этой подсети: UUID или имя"},
+		{arg: "security_group_id", kind: filterRef, ref: "list_security_groups", fields: []string{"security_groups"}, byID: true, en: "Only with this security group: UUID or name.", ru: "Только с этой группой безопасности: UUID или имя"},
 	}},
 	"list_subnets": {rows: "subnets", filters: []listFilter{
 		zoneFilter("availability_zone_id", "availability_zone_name").inCloud("/api/v1/subnets", "availability_zone_ids"),
@@ -482,7 +487,11 @@ func (c condition) matches(row map[string]any) bool {
 				return true
 			}
 		default:
-			for _, s := range fieldValues(v) {
+			vals := fieldValues(v)
+			if c.f.byID {
+				vals = fieldIDValues(v)
+			}
+			for _, s := range vals {
 				for _, w := range c.want {
 					if strings.EqualFold(s, w) {
 						return true
@@ -492,6 +501,26 @@ func (c condition) matches(row map[string]any) bool {
 		}
 	}
 	return false
+}
+
+// fieldIDValues are the id strings a field of an item holds: a string, the id
+// of an object, or the id values of a list (never object names).
+func fieldIDValues(v any) []string {
+	switch x := v.(type) {
+	case string:
+		return []string{x}
+	case map[string]any:
+		if s, ok := x["id"].(string); ok && s != "" {
+			return []string{s}
+		}
+	case []any:
+		var out []string
+		for _, item := range x {
+			out = append(out, fieldIDValues(item)...)
+		}
+		return out
+	}
+	return nil
 }
 
 // fieldValues are the strings a field of an item holds: the string, the id
@@ -873,7 +902,11 @@ func (r *Registry) condition(ctx context.Context, f listFilter, v any) (_ condit
 		if err != nil || refusal != "" {
 			return c, refusal, err
 		}
-		c.want = nonEmpty(id, name)
+		if f.byID && id != "" {
+			c.want = []string{id}
+		} else {
+			c.want = nonEmpty(id, name)
+		}
 		c.cloud = id
 		c.shown = addrLabel(name, id)
 	}
@@ -927,7 +960,7 @@ func (r *Registry) listed(ctx context.Context, f listFilter, ref string) (id, na
 		return "", "", "", err
 	}
 	type entry struct{ id, name string }
-	var found []entry
+	var byID, byName []entry
 	var known []string
 	for _, row := range rows {
 		item, _ := row.(map[string]any)
@@ -935,9 +968,15 @@ func (r *Registry) listed(ctx context.Context, f listFilter, ref string) (id, na
 		// A name or id of the cloud in evo's hint is quoted, one line, as
 		// the other cloud words of these refusals (quoteCloud).
 		known = append(known, quoteCloud(firstNonEmptyStr(e.name, e.id)))
-		if (e.id != "" && strings.EqualFold(e.id, ref)) || (e.name != "" && strings.EqualFold(e.name, ref)) {
-			found = append(found, e)
+		if e.id != "" && strings.EqualFold(e.id, ref) {
+			byID = append(byID, e)
+		} else if e.name != "" && strings.EqualFold(e.name, ref) {
+			byName = append(byName, e)
 		}
+	}
+	found := byID
+	if len(found) == 0 {
+		found = byName
 	}
 	switch len(found) {
 	case 1:

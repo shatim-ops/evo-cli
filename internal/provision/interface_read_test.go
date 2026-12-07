@@ -85,6 +85,88 @@ func TestInterfaceUnmarshal_AttachedFreeAndNonObjectSubnet(t *testing.T) {
 	}
 }
 
+func TestInterfaceUnmarshal_CorruptVMDoesNotDecodeAsFree(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "numeric vm.name with valid vm.id",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":{"id":"00000000-0000-4000-8000-000000000021","name":123}}`,
+		},
+		{
+			name: "non-object non-null vm",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":"00000000-0000-4000-8000-000000000021"}`,
+		},
+		{
+			name: "malformed subnet object",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","subnet":{"id":"00000000-0000-4000-8000-000000000031","routed_network":"yes"}}`,
+		},
+		{
+			name: "malformed floating_ip object",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","floating_ip":{"id":42}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var in Interface
+			if err := json.Unmarshal([]byte(tc.raw), &in); err == nil {
+				t.Fatalf("expected unmarshal error for %s, got %+v (vm=%+v)", tc.name, in, in.VM)
+			}
+		})
+	}
+}
+
+func TestListInterfaces_MissingTotalOrIDReturnsAPIError(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "missing total",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1"}]}`,
+		},
+		{
+			name: "total smaller than items",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1"},{"id":"00000000-0000-4000-8000-000000000002","name":"nic-2"}],"total":1}`,
+		},
+		{
+			name: "item without id",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1"},{"name":"no-id"}],"total":2}`,
+		},
+		{
+			name: "item with blank id",
+			body: `{"items":[{"id":"   ","name":"blank-id"}],"total":1}`,
+		},
+		{
+			name: "corrupt vm.name with valid vm.id",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","vm":{"id":"00000000-0000-4000-8000-000000000021","name":123}}],"total":1}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := NewCloudRuAdapter(&http.Client{Transport: ifaceRTFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+					Request:    req,
+				}, nil
+			})}, "https://compute.api.cloud.ru")
+			a.SetToken("tok")
+
+			_, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")
+			if err == nil {
+				t.Fatalf("%s: expected API_ERROR, got nil", tc.name)
+			}
+			var ce *clierrors.CLIError
+			if !errors.As(err, &ce) || ce.Code != clierrors.CodeAPIError {
+				t.Fatalf("%s: got error %v, want %s", tc.name, err, clierrors.CodeAPIError)
+			}
+		})
+	}
+}
+
 type ifaceRTFunc func(*http.Request) (*http.Response, error)
 
 func (f ifaceRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

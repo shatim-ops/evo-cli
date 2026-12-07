@@ -753,7 +753,7 @@ evo mcp --http 127.0.0.1:8080 --auth bearer --read-only --toolsets vm,vpc,disk,i
 в режиме «только чтение», включая свободные (не привязанные к ВМ: `free: true`,
 без поля `vm`). Список поддерживает фильтры `state`, `states`, `name`, `free`,
 `vm_id`, `subnet_id`, `security_group_id` и `ids`; карточка возвращает владельца,
-подсеть, приватный IP, floating IP, тип, `primary`, `state`, группы безопасности
+подсеть, IP-адрес (приватный для `regular` или публичный для `direct_ip`), floating IP, тип, `primary`, `state`, группы безопасности
 и `allowed_address_pairs`. Оба инструмента читают список интерфейсов выбранного
 проекта: при `--allow-project` несуществующий или чужой UUID даёт нейтральный
 `NOT_FOUND`.
