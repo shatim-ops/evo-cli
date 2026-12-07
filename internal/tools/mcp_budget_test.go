@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -75,7 +76,7 @@ const faultCluster = "00000000-0000-4000-8000-0000000000c1"
 // they are shell scripts.
 func kubeBudget(tool string, args map[string]any) func(t *testing.T) (func(ctx context.Context) (string, bool), func()) {
 	return func(t *testing.T) (func(ctx context.Context) (string, bool), func()) {
-		r := budgeted(kubeWorld(t, `echo "$(basename "$0"): waiting"; exec sleep 600`))
+		r := budgeted(kubeWorld(t, `echo "${0##*/}: waiting"; exec sleep 600`))
 		return func(ctx context.Context) (string, bool) { return r.handlers[tool](ctx, args) }, nil
 	}
 }
@@ -89,10 +90,16 @@ func kubeWorld(t *testing.T, body string) *Registry {
 	}
 	bin := t.TempDir()
 	for _, name := range []string{"kubectl", "helm"} {
-		script := "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$KUBE_ARGS/" + name + "\"\n" + body + "\n"
-		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+		script := "#!/bin/sh\n[ \"${KUBE_WARMUP:-}\" = 1 ] && exit 0\nprintf '%s\\n' \"$@\" >\"$KUBE_ARGS/" + name + "\"\n" + body + "\n"
+		p := filepath.Join(bin, name)
+		if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		// Pre-exec each new script outside any call budget so macOS
+		// syspolicyd/amfid and TSAN fork overhead settle during setup.
+		warm := exec.Command(p)
+		warm.Env = append(os.Environ(), "KUBE_WARMUP=1")
+		_ = warm.Run()
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("KUBE_ARGS", t.TempDir())

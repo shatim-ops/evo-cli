@@ -83,9 +83,6 @@ var inheritedErrorText = map[string]int{
 
 	"internal/journal/journal.go\t\tmessage\tthe journal is empty": 1,
 
-	"internal/kubetools/flags.go\tCheckConnectionFlags\tmessage\tkubectl flag %s is not allowed: evo runs kubectl with KUBERC=off, so that a preferences file (aliases, flag defaults) cannot change its commands":                                  1,
-	"internal/kubetools/flags.go\tCheckConnectionFlags\tmessage\tkubectl flag %s is not allowed: it replaces the cluster or credentials of the kubeconfig evo writes (the cluster's token would go elsewhere); the cluster is chosen by cluster_id": 1,
-
 	"internal/kubetools/kubetools.go\trun\tmessage\t%s not found on the host (install it in ~/.local/bin)": 1,
 
 	"internal/loginworld/world.go\tWorld.Browser\tmessage\tauthorize: %d": 1,
