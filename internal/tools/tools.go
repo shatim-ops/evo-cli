@@ -4407,15 +4407,19 @@ func (s *Registry) handleListZones(ctx context.Context, args map[string]any) (st
 // objSchema builds a JSON Schema object with the given properties and required
 // keys. Pass nil props for a no-argument tool.
 // genPassword returns a random n-char password guaranteed to contain at least
-// one lower, upper, digit and special char (Cloud.ru rejects weaker ones).
+// one lower, upper, digit, non-hyphen special char and non-hex letter
+// (Cloud.ru rejects weaker ones, and characters outside [0-9a-fA-F-] ensure a
+// generated password can never match or appear inside a valid UUID).
 func genPassword(n int) string {
 	if n < 8 {
 		n = 16
 	}
 	const lower = "abcdefghijkmnpqrstuvwxyz"
+	const nonHexLower = "ghijkmnpqrstuvwxyz"
 	const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ"
 	const digit = "23456789"
-	const special = "!@#$%_-"
+	const specialNonHyphen = "!@#$%_"
+	const special = specialNonHyphen + "-"
 	all := lower + upper + digit + special
 	rb := make([]byte, n)
 	_, _ = crand.Read(rb)
@@ -4423,8 +4427,9 @@ func genPassword(n int) string {
 	out[0] = lower[int(rb[0])%len(lower)]
 	out[1] = upper[int(rb[1])%len(upper)]
 	out[2] = digit[int(rb[2])%len(digit)]
-	out[3] = special[int(rb[3])%len(special)]
-	for i := 4; i < n; i++ {
+	out[3] = specialNonHyphen[int(rb[3])%len(specialNonHyphen)]
+	out[4] = nonHexLower[int(rb[4])%len(nonHexLower)]
+	for i := 5; i < n; i++ {
 		out[i] = all[int(rb[i])%len(all)]
 	}
 	return string(out)

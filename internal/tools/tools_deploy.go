@@ -350,9 +350,6 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			CreatedAt:          now,
 			UpdatedAt:          now,
 		}
-		if fileID != "" {
-			rec.SetDeployVMAccessID(fileID, plan.PlanID)
-		}
 		// The record is as old as the plan the VM was made by, not the end
 		// of the wait for it: a VM slow to SSH would be older than its own
 		// record, and D73 would refuse its destroy (FB170-1). The plan's
@@ -362,6 +359,9 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 		}
 		// An adopted VM opens nothing now: the rules an earlier apply
 		// created stay with it, so destroy still deletes them.
+		var preserveRuleOwner bool
+		var oldRuleOwner *state.Maker
+		var oldRuleProject string
 		if old := sf.FindDeployment(res.VMID); old != nil {
 			if admits != nil && !admits(old.ProjectID) {
 				return clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Cannot update the saved deployment.", "Не удалось обновить сохранённое развёртывание."), "")
@@ -371,10 +371,13 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 					return clierrors.New(clierrors.CodeConfigInvalid, i18n.T("The saved port rules belong to another VM or project.", "Сохранённые правила портов относятся к другой ВМ или проекту."), "")
 				}
 				// An apply retry does not change who opened the saved rules
-				// or establish the missing project of a legacy receipt.
-				rec.CreatedBy, rec.ProjectID = old.CreatedBy, old.ProjectID
+				// or establish the missing project of a legacy receipt. Keep
+				// the caller's CreatedBy until after UpsertDeployment so
+				// PreserveVMAccessFrom can verify the caller principal and
+				// keep any existing VM access binding and pending receipts.
+				preserveRuleOwner = true
+				oldRuleOwner, oldRuleProject = old.CreatedBy, old.ProjectID
 			}
-			rec.PreserveVMAccessFrom(old)
 			rec.CreatedAt = old.CreatedAt
 			// A retry that could not read the VM's interface returns no
 			// floating IP: the one recorded before stays, else destroy
@@ -392,7 +395,18 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			rec.SecurityGroupPorts = mergeStrings(old.SecurityGroupPorts, rec.SecurityGroupPorts)
 			rec.OpenedRules = mergeRules(old.OpenedRules, rec.OpenedRules)
 		}
+		if fileID != "" {
+			sameRuleOwner, knownRuleOwner := oldRuleOwner.MatchRuleOwner(rec.CreatedBy)
+			if !preserveRuleOwner || (sameRuleOwner && knownRuleOwner && oldRuleProject == rec.ProjectID) {
+				rec.SetDeployVMAccessID(fileID, plan.PlanID)
+			}
+		}
 		sf.UpsertDeployment(rec)
+		if preserveRuleOwner {
+			if saved := sf.FindDeployment(res.VMID); saved != nil {
+				saved.CreatedBy, saved.ProjectID = oldRuleOwner, oldRuleProject
+			}
+		}
 		// A lost request stays open until this apply identifies the address of
 		// that same attempt. An unrelated address on the VM closes no receipt.
 		switch {

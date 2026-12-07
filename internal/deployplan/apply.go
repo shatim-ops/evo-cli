@@ -891,25 +891,29 @@ func sshString(login, ip string) string {
 }
 
 // generatePassword returns a random password of n chars that is GUARANTEED to
-// contain at least one lowercase, one uppercase, one digit and one special
-// character. Cloud.ru rejects passwords without a digit
-// ("the password must contain at least one number"), so a purely random draw is
-// not safe — we seed one char from each class, then fill and shuffle.
+// contain at least one lowercase, one uppercase, one digit, one non-hyphen
+// special character and one non-hex lowercase letter. Cloud.ru rejects
+// passwords without a digit ("the password must contain at least one number"),
+// so a purely random draw is not safe — we seed one char from each class, then
+// fill and shuffle. Guaranteeing characters outside [0-9a-fA-F-] also ensures
+// no generated password can ever match or be embedded inside a valid UUID.
 // Ambiguous characters (0/O/1/l/I) are avoided.
 func generatePassword(n int) string {
 	if n < 8 {
 		n = 8
 	}
 	const (
-		lower   = "abcdefghijkmnpqrstuvwxyz"
-		upper   = "ABCDEFGHJKLMNPQRSTUVWXYZ"
-		digits  = "23456789"
-		special = "!@#%-_+="
+		lower            = "abcdefghijkmnpqrstuvwxyz"
+		nonHexLower      = "ghijkmnpqrstuvwxyz"
+		upper            = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+		digits           = "23456789"
+		specialNonHyphen = "!@#%_+="
+		special          = specialNonHyphen + "-"
 	)
 	all := lower + upper + digits + special
 
 	pw := make([]byte, 0, n)
-	pw = append(pw, pickChar(lower), pickChar(upper), pickChar(digits), pickChar(special))
+	pw = append(pw, pickChar(lower), pickChar(upper), pickChar(digits), pickChar(specialNonHyphen), pickChar(nonHexLower))
 	for len(pw) < n {
 		pw = append(pw, pickChar(all))
 	}

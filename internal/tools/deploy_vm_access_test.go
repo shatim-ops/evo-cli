@@ -492,3 +492,192 @@ func TestDeployApply_PendingAttemptRejectsSecretEchoInVMID(t *testing.T) {
 		t.Fatalf("secret-echoing VM ID was recorded in state: %+v", sf.Deployments)
 	}
 }
+
+// TestDeployApply_RecordDeploymentPreservesVMAccessWithOpenedRules verifies
+// that when principal A's saved deployment already has OpenedRules and an
+// access file binding fileA, a replay by principal B carrying pending receipt
+// fileB for the same VM/plan/project keeps A bound strictly to fileA (never
+// fileB), returns fileA to A in appliedPlan, and keeps B's pending receipt.
+func TestDeployApply_RecordDeploymentPreservesVMAccessWithOpenedRules(t *testing.T) {
+	const (
+		proj  = "00000000-0000-4000-8000-0000000000a1"
+		vmID  = "00000000-0000-4000-8000-0000000000e8"
+		fileA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		fileB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+
+	newTestEngine := func(dir, keyID string) *engine.Engine {
+		return &engine.Engine{
+			Config:   config.Config{ProjectID: proj, KeyID: keyID, Secret: "sec"},
+			Auth:     staticToken{},
+			Cloud:    &faultCloud{},
+			StateDir: dir,
+			Printer:  output.NewWithWriter(os.Stderr, output.ModeText, false),
+		}
+	}
+
+	t.Run("with_existing_access_file", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv(config.EnvConfigDir, filepath.Join(t.TempDir(), "evo"))
+
+		engA := newTestEngine(dir, "key-principal-a")
+		engB := newTestEngine(dir, "key-principal-b")
+		r := New(func(map[string]any) (*engine.Engine, error) { return engA, nil })
+		r.SetStateDir(dir)
+
+		plan := faultPlan()
+		plan.ProjectID = proj
+		resA := &deployplan.ApplyResult{
+			VMID:   vmID,
+			Status: "running",
+			Ports: state.DeploymentRecord{
+				SecurityGroupID:    "sg-1",
+				SecurityGroupPorts: []string{"80/tcp"},
+				OpenedRules:        []state.SGRule{{ID: "rule-a", SecurityGroupID: "sg-1", Port: "80/tcp"}},
+			},
+		}
+
+		// Record A's deployment with OpenedRules and fileA.
+		if err := recordDeployAccess(context.Background(), engA, proj, plan.VM.Name, plan.PlanID, fileA, "evo-vm-A"); err != nil {
+			t.Fatal(err)
+		}
+		if err := recordDeploymentFor(r.sameRecordProject(proj), dir, engA.Maker(), plan, resA, "running", fileA); err != nil {
+			t.Fatal(err)
+		}
+
+		// Principal B has a pending receipt fileB for the same plan and project.
+		if err := recordDeployAccess(context.Background(), engB, proj, plan.VM.Name, plan.PlanID, fileB, "evo-vm-B"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Replay by B targeting the same VM of the same plan/project with fileB.
+		resB := &deployplan.ApplyResult{VMID: vmID, Status: "running"}
+		if err := recordDeploymentFor(r.sameRecordProject(proj), dir, engB.Maker(), plan, resB, "running", fileB); err != nil {
+			t.Fatal(err)
+		}
+
+		sf, err := state.Read(state.DefaultPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dep := sf.FindDeployment(vmID)
+		if dep == nil {
+			t.Fatal("deployment record missing after replay")
+		}
+		if got := dep.VMAccessID(proj, engA.Maker()); got != fileA {
+			t.Fatalf("owner A VMAccessID = %q, want %q", got, fileA)
+		}
+		if got := dep.VMAccessID(proj, engB.Maker()); got != "" {
+			t.Fatalf("foreign principal B got VMAccessID = %q, want empty", got)
+		}
+		if len(dep.OpenedRules) != 1 || dep.OpenedRules[0].ID != "rule-a" {
+			t.Fatalf("OpenedRules = %+v, want rule-a preserved", dep.OpenedRules)
+		}
+
+		wantPathA := config.VMAccessPath(fileA)
+		wantPathB := config.VMAccessPath(fileB)
+
+		// appliedPlan for A returns fileA and never fileB.
+		appliedA := r.appliedPlan(dir, plan.PlanID, nil, engA)
+		if appliedA == nil {
+			t.Fatal("appliedPlan for A returned nil")
+		}
+		outA := errResult(appliedA)
+		if !strings.Contains(outA, wantPathA) || strings.Contains(outA, wantPathB) {
+			t.Fatalf("appliedPlan for A = %s, want %q and never %q", outA, wantPathA, wantPathB)
+		}
+
+		// appliedPlan for B exposes neither fileA nor fileB.
+		appliedB := r.appliedPlan(dir, plan.PlanID, nil, engB)
+		if appliedB == nil {
+			t.Fatal("appliedPlan for B returned nil")
+		}
+		outB := errResult(appliedB)
+		if strings.Contains(outB, wantPathA) || strings.Contains(outB, wantPathB) {
+			t.Fatalf("appliedPlan for B leaked access file: %s", outB)
+		}
+
+		// B's pending receipt remains intact.
+		pendingB := sf.PendingVMAccess(proj, engB.Maker(), "")
+		if len(pendingB) != 1 || pendingB[0].Path != wantPathB {
+			t.Fatalf("pending receipts for B = %+v, want [%s]", pendingB, wantPathB)
+		}
+	})
+
+	t.Run("without_existing_access_file", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv(config.EnvConfigDir, filepath.Join(t.TempDir(), "evo"))
+
+		engA := newTestEngine(dir, "key-principal-a")
+		engB := newTestEngine(dir, "key-principal-b")
+		r := New(func(map[string]any) (*engine.Engine, error) { return engA, nil })
+		r.SetStateDir(dir)
+
+		plan := faultPlan()
+		plan.ProjectID = proj
+		resA := &deployplan.ApplyResult{
+			VMID:   vmID,
+			Status: "running",
+			Ports: state.DeploymentRecord{
+				SecurityGroupID:    "sg-1",
+				SecurityGroupPorts: []string{"80/tcp"},
+				OpenedRules:        []state.SGRule{{ID: "rule-a", SecurityGroupID: "sg-1", Port: "80/tcp"}},
+			},
+		}
+		if err := recordDeploymentFor(r.sameRecordProject(proj), dir, engA.Maker(), plan, resA, "running"); err != nil {
+			t.Fatal(err)
+		}
+		if err := recordDeployAccess(context.Background(), engB, proj, plan.VM.Name, plan.PlanID, fileB, "evo-vm-B"); err != nil {
+			t.Fatal(err)
+		}
+
+		resB := &deployplan.ApplyResult{VMID: vmID, Status: "running"}
+		if err := recordDeploymentFor(r.sameRecordProject(proj), dir, engB.Maker(), plan, resB, "running", fileB); err != nil {
+			t.Fatal(err)
+		}
+
+		sf, err := state.Read(state.DefaultPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dep := sf.FindDeployment(vmID)
+		if dep == nil {
+			t.Fatal("deployment record missing after replay")
+		}
+		if got := dep.VMAccessID(proj, engA.Maker()); got != "" {
+			t.Fatalf("owner A unexpectedly inherited B's file: %q", got)
+		}
+		if same, _ := dep.CreatedBy.MatchRuleOwner(engA.Maker()); !same {
+			t.Fatalf("owner A lost rule ownership: %+v", dep.CreatedBy)
+		}
+		wantPathB := config.VMAccessPath(fileB)
+		pendingB := sf.PendingVMAccess(proj, engB.Maker(), "")
+		if len(pendingB) != 1 || pendingB[0].Path != wantPathB {
+			t.Fatalf("pending receipts for B = %+v, want [%s]", pendingB, wantPathB)
+		}
+	})
+}
+
+// TestProvisionGenPassword_NeverValidUUID verifies that provision's password
+// generator also structurally guarantees characters outside [0-9a-fA-F-], so
+// generated passwords can never pass IsUUID or ValidCreatedVMID.
+func TestProvisionGenPassword_NeverValidUUID(t *testing.T) {
+	hasNonUUID := func(s string) bool {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+			if !isHex && c != '-' {
+				return true
+			}
+		}
+		return false
+	}
+	for _, length := range []int{16, 36} {
+		for i := 0; i < 1000; i++ {
+			pw := genPassword(length)
+			if len(pw) != length || !hasNonUUID(pw) || projectscope.IsUUID(pw) || deployplan.ValidCreatedVMID(pw, nil) {
+				t.Fatalf("genPassword(%d) produced UUID-compatible password: %q", length, pw)
+			}
+		}
+	}
+}
