@@ -109,7 +109,7 @@ fi
 # netloc в тексте ошибки. Строка отброшена со счётом, генератор не падает,
 # в stderr — ни части записи.
 cat >"$work/hostile.jsonl" <<'J'
-{"request":"GET https://SECRET_MARKER\uff1abad.api.cloud.ru/api/v1/vms/id","status":200,"paths":{}}
+{"request":"GET https://SECRET_MARKER\uff1abad.example/api/v1/vms/id","status":200,"paths":{}}
 {"request":"GET https://[SECRET_MARKER2/api/v1/vms/id","status":200,"paths":{}}
 J
 rc=0
