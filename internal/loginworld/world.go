@@ -141,6 +141,10 @@ type Variant struct {
 	// BeforeKey, when set, runs as POST accessKeys begins: a test acts
 	// while the grant is under way (a Ctrl-C, a second «Grant access»).
 	BeforeKey func()
+	// BeforeAdmin, when set, runs before an /api/ administration request
+	// without holding the world's mutex. Returning true means the hook
+	// handled the response; returning false continues normal handling.
+	BeforeAdmin func(rw http.ResponseWriter, r *http.Request) bool
 	// KeyForbidden: POST accessKeys answers 403 («Риск», R-55: a refusal
 	// of the platform at the key is AUTH_FAILED, as at the account).
 	KeyForbidden bool
@@ -447,6 +451,11 @@ func fail(rw http.ResponseWriter, code int, msg string) {
 }
 
 func (w *World) serve(rw http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") && w.v.BeforeAdmin != nil {
+		if w.v.BeforeAdmin(rw, r) {
+			return
+		}
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.calls = append(w.calls, r.Method+" "+r.URL.Path)

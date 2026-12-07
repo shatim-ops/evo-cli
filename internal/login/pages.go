@@ -196,6 +196,10 @@ type consentData struct {
 	AccountMe, AccountAgent   string
 	PlanAnyProject, RoleName  string
 	PlanRole                  [3]string
+	PlanRoleUnknown           []part
+	ShowPlanRole              bool
+	PlanRoleHidden            bool
+	ShowPlanRoleUnknown       bool
 	PlanExistingRoles         []planExistingRole
 	AccountHint, RoleHint     hint
 	Replace, Other            []planRow
@@ -302,38 +306,104 @@ func consentPage(s *session) page {
 			"#" + id + ":checked ~ .cbody .seg label[for=" + id + "] { background: var(--bg2); color: var(--text); }\n" +
 			"#" + id + ":focus-visible ~ .cbody .seg label[for=" + id + "] { outline: 2px solid var(--primary); outline-offset: 2px; }\n")
 	}
+	type previewEntry struct {
+		domRef     string
+		aud        Audience
+		er         existingRole
+		matchDays  []int
+		longerDays []int
+	}
+	var confirmedEntries []previewEntry
+	var anyUnknown, anyMatchesKey, anyLonger bool
 	for i, p := range s.projects {
-		if len(p.ExistingRoles) == 0 {
+		if !p.Allowed {
 			continue
 		}
-		pid := fmt.Sprintf("p%d", i)
+		domRef := fmt.Sprintf("p%d", i)
 		for _, aud := range []Audience{ForMe, ForAgent} {
 			er, ok := p.ExistingRoles[aud]
-			if !ok || !er.Known {
+			if !ok || !er.Checked {
+				anyUnknown = true
 				continue
 			}
-			var longerDays []int
+			entry := previewEntry{domRef: domRef, aud: aud, er: er}
 			for _, n := range Terms {
 				keyUntil := now.Add(time.Duration(n) * 24 * time.Hour)
 				if roleLongerThanKey(er.ExpiresAt, er.Unbounded, keyUntil) {
-					longerDays = append(longerDays, n)
+					entry.longerDays = append(entry.longerDays, n)
+				} else {
+					entry.matchDays = append(entry.matchDays, n)
 				}
 			}
-			if len(longerDays) == 0 {
+			anyMatchesKey = anyMatchesKey || len(entry.matchDays) > 0
+			anyLonger = anyLonger || len(entry.longerDays) > 0
+			confirmedEntries = append(confirmedEntries, entry)
+		}
+	}
+
+	roleParts := func(er existingRole) []part {
+		if er.Unbounded {
+			return fill(tPlanExistingRole(mark(0), mark(1), true), bold(tQuoted(auth.LoginRoleDisplayName)), bold(tUnbounded()))
+		}
+		return fill(tPlanExistingRole(mark(0), mark(1), false), bold(tQuoted(auth.LoginRoleDisplayName)), bold(day(er.ExpiresAt)))
+	}
+	termSel := func(aud Audience, days int, domRef string) string {
+		return fmt.Sprintf("#a-%s:checked ~ #t-%d:checked ~ .cbody:has(#%s:checked)", aud, days, domRef)
+	}
+
+	switch {
+	case !anyMatchesKey && !anyLonger:
+		// Preview unavailable for all allowed choices: render only the honest
+		// neutral text so neither the browser nor plain HTML claims the role
+		// ends with the new key.
+		d.ShowPlanRoleUnknown = true
+		d.PlanRoleUnknown = fill(tPlanRoleUnknown(mark(0)), bold(tQuoted(auth.LoginRoleDisplayName)))
+	case !anyUnknown && (d.Picked || !anyLonger):
+		// Every allowed choice was confirmed and either a project is picked or
+		// no choice has a longer role: confirmed term is the default, overridden
+		// only for (project, audience, term) combinations with a longer role.
+		d.ShowPlanRole = anyMatchesKey
+		for _, e := range confirmedEntries {
+			if len(e.longerDays) == 0 {
 				continue
 			}
-			erID := fmt.Sprintf("er-%s-%s", pid, aud)
-			var parts []part
-			if er.Unbounded {
-				parts = fill(tPlanExistingRole(mark(0), mark(1), true), bold(tQuoted(auth.LoginRoleDisplayName)), bold(tUnbounded()))
-			} else {
-				parts = fill(tPlanExistingRole(mark(0), mark(1), false), bold(tQuoted(auth.LoginRoleDisplayName)), bold(day(er.ExpiresAt)))
-			}
-			d.PlanExistingRoles = append(d.PlanExistingRoles, planExistingRole{ID: erID, Parts: parts})
-			for _, n := range longerDays {
-				sel := fmt.Sprintf("#a-%s:checked ~ #t-%d:checked ~ .cbody:has(#%s:checked)", aud, n, pid)
+			erID := "er-" + e.domRef + "-" + string(e.aud)
+			d.PlanExistingRoles = append(d.PlanExistingRoles, planExistingRole{ID: erID, Parts: roleParts(e.er)})
+			for _, n := range e.longerDays {
+				sel := termSel(e.aud, n, e.domRef)
 				rules.WriteString(sel + " .s-" + erID + " { display: inline; }\n")
-				rules.WriteString(sel + " .role-default { display: none; }\n")
+				if d.ShowPlanRole {
+					rules.WriteString(sel + " .role-default { display: none; }\n")
+				}
+			}
+		}
+	default:
+		// Mixed preview (some choices confirmed, others unchecked — e.g. beyond
+		// the 20-project cap, 403 on one project, or partial timeout) or no
+		// project selected yet while at least one project holds a longer role:
+		// neutral wording is the safe default, overridden per confirmed choice.
+		d.ShowPlanRoleUnknown = true
+		d.PlanRoleUnknown = fill(tPlanRoleUnknown(mark(0)), bold(tQuoted(auth.LoginRoleDisplayName)))
+		d.ShowPlanRole = anyMatchesKey
+		d.PlanRoleHidden = anyMatchesKey
+		for _, e := range confirmedEntries {
+			if len(e.longerDays) == 0 {
+				sel := "#a-" + string(e.aud) + ":checked ~ .cbody:has(#" + e.domRef + ":checked)"
+				rules.WriteString(sel + " .role-default { display: inline; }\n")
+				rules.WriteString(sel + " .role-unknown { display: none; }\n")
+				continue
+			}
+			for _, n := range e.matchDays {
+				sel := termSel(e.aud, n, e.domRef)
+				rules.WriteString(sel + " .role-default { display: inline; }\n")
+				rules.WriteString(sel + " .role-unknown { display: none; }\n")
+			}
+			erID := "er-" + e.domRef + "-" + string(e.aud)
+			d.PlanExistingRoles = append(d.PlanExistingRoles, planExistingRole{ID: erID, Parts: roleParts(e.er)})
+			for _, n := range e.longerDays {
+				sel := termSel(e.aud, n, e.domRef)
+				rules.WriteString(sel + " .s-" + erID + " { display: inline; }\n")
+				rules.WriteString(sel + " .role-unknown { display: none; }\n")
 			}
 		}
 	}

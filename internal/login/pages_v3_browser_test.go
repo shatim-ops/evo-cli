@@ -103,13 +103,36 @@ func TestPages_FitTheScreenAndButtonsStayOnOneLine(t *testing.T) {
 	br := startChrome(t, chrome)
 	for _, lang := range []string{i18n.RU, i18n.EN} {
 		i18n.SetLang(lang)
+		longerSess := &session{cfg: Config{Now: func() time.Time { return time.Date(2026, 11, 10, 8, 40, 0, 0, time.Local) }},
+			store: &twoProfiles{}, who: person{Sub: "u", Login: "demo@example.com"},
+			until:     time.Date(2026, 11, 10, 9, 10, 0, 0, time.Local),
+			choice:    Choice{Preselect: "prj-3", PreselectFrom: TFromProfile("default"), Days: 7},
+			unchecked: "x",
+			projects: []project{
+				{ID: "prj-1", Name: "analytics-dev", Customer: "c1", CustomerName: "ООО «Пример»", Allowed: true,
+					ExistingRoles: map[Audience]existingRole{ForMe: {Checked: true}, ForAgent: {Checked: true}}},
+				{ID: "prj-2", Name: "analytics-prod", Customer: "c1", CustomerName: "ООО «Пример»"},
+				{ID: "prj-3", Name: "ml-sandbox", Customer: "c1", CustomerName: "ООО «Пример»", Allowed: true,
+					ExistingRoles: map[Audience]existingRole{
+						ForMe:    {Checked: true, ExpiresAt: time.Date(2026, 12, 10, 8, 40, 0, 0, time.Local)},
+						ForAgent: {Checked: true, ExpiresAt: time.Date(2026, 12, 10, 8, 40, 0, 0, time.Local)},
+					}},
+				{ID: "prj-4", Name: "web-staging", Customer: "c2", CustomerName: "Demo Org", Allowed: true,
+					ExistingRoles: map[Audience]existingRole{ForMe: {Checked: true}, ForAgent: {Checked: true}}},
+				{ID: "prj-5", Name: "web-prod", Customer: "c2", CustomerName: "Demo Org"},
+			}}
+		longer := consentPage(longerSess)
+		ld := longer.data.(consentData)
+		ld.For = string(ForAgent)
+		longer.data = ld
 		pages := map[string]page{
-			"consent08": tallestConsent(false),
-			"consent09": tallestConsent(true),
-			"done":      donePage(done).signed(user),
-			"cancelled": cancelledPage().signed(user),
-			"error":     errorPage(errors.New("the cloud did not answer")).signed(user),
-			"refused":   refusedPage(tForeignTitle(), tForeignLink()).signed(user),
+			"consent08":     tallestConsent(false),
+			"consent09":     tallestConsent(true),
+			"consent09long": longer,
+			"done":          donePage(done).signed(user),
+			"cancelled":     cancelledPage().signed(user),
+			"error":         errorPage(errors.New("the cloud did not answer")).signed(user),
+			"refused":       refusedPage(tForeignTitle(), tForeignLink()).signed(user),
 		}
 		for name, p := range pages {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

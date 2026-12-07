@@ -5,12 +5,19 @@
 package login
 
 import (
+	"bytes"
+	"context"
+	"fmt"
+	"net/http"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/loginworld"
 )
@@ -184,4 +191,305 @@ func TestLogin_ShortKeyWithLongerExistingRole_PreviewAndDonePage(t *testing.T) {
 			}
 		})
 	}
+}
+
+func loginWithConfig(t *testing.T, w *loginworld.World, b *browser, ch Choice, tweak func(*Config)) run {
+	t.Helper()
+	b.t, b.w, b.ended = t, w, make(chan struct{})
+	var out bytes.Buffer
+	r := run{b: b}
+	st := &memStore{}
+	cfg := worldConfig(w, &out, b.open)
+	cfg.Tell = func(line string) { fmt.Fprintln(&out, line) }
+	cfg.IntentDir = filepath.Join(t.TempDir(), "intents")
+	if tweak != nil {
+		tweak(&cfg)
+	}
+	res, err := Login(context.Background(), cfg, ch, st)
+	r.saved, r.auds = st.saved, st.auds
+	r.res, r.err, r.out = res, err, out.String()
+	<-b.ended
+	return r
+}
+
+func TestLogin_RolePreview403_HonestNeutralTextAndLoginSucceeds(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	for _, tc := range []struct {
+		lang        string
+		wantKey     string
+		wantNeutral string
+		forbidRole  string
+	}{
+		{
+			lang:        i18n.RU,
+			wantKey:     "Новый ключ — до ",
+			wantNeutral: "не короче срока ключа; более длительную этот вход не сократит",
+			forbidRole:  "общая роль «" + auth.LoginRoleDisplayName + "» — до ",
+		},
+		{
+			lang:        i18n.EN,
+			wantKey:     "New key — until ",
+			wantNeutral: "at least for the key term; a longer one will not be shortened",
+			forbidRole:  "shared role “" + auth.LoginRoleDisplayName + "” — until ",
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			for _, denyPath := range []string{"/api/v2/serviceAccounts", "/api/v3/permissions"} {
+				t.Run("403 on "+denyPath, func(t *testing.T) {
+					var inPreview atomic.Bool
+					inPreview.Store(true)
+					var deniedCalls atomic.Int32
+
+					w := newWorld(t, loginworld.Variant{
+						PermExpiresIn: 30 * 24 * time.Hour,
+						BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+							if inPreview.Load() && r.Method == http.MethodGet && r.URL.Path == denyPath {
+								deniedCalls.Add(1)
+								rw.Header().Set("Content-Type", "application/json")
+								rw.WriteHeader(http.StatusForbidden)
+								_, _ = rw.Write([]byte(`{"code":403,"message":"forbidden"}`))
+								return true
+							}
+							return false
+						},
+					})
+
+					r := loginWithConfig(t, w, &browser{form: func(f url.Values) {
+						inPreview.Store(false)
+						f.Set("ttl", "7")
+					}}, Choice{For: ForMe, Days: 7}, nil)
+
+					if r.err != nil {
+						t.Fatalf("login failed after 403 on preview: %v", r.err)
+					}
+					if !r.res.RoleKept || r.res.RoleExpiresAt.Sub(r.res.KeyExpiresAt) < 20*24*time.Hour {
+						t.Fatalf("expected existing 30d role to be kept after login, got %+v", r.res)
+					}
+					if got := deniedCalls.Load(); got != 1 {
+						t.Errorf("expected 1 403 preview call (break audience loop, no retries), got %d", got)
+					}
+
+					planMatch := regexp.MustCompile(`(?s)<div class="plan".*?</div>`).FindString(r.b.consent)
+					if planMatch == "" {
+						t.Fatalf("consent page has no plan block")
+					}
+					planText := visibleText(planMatch)
+					keyDate := day(r.res.KeyExpiresAt)
+					if !strings.Contains(planText, tc.wantKey+keyDate) {
+						t.Errorf("consent preview lacks key expiry %q:\n%s", tc.wantKey+keyDate, planText)
+					}
+					if !strings.Contains(planText, tc.wantNeutral) {
+						t.Errorf("consent preview lacks neutral role wording %q:\n%s", tc.wantNeutral, planText)
+					}
+					if strings.Contains(planText, tc.forbidRole) || strings.Contains(r.b.consent, "role-default") {
+						t.Errorf("consent preview must not claim role ends with key on 403:\n%s", planText)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestLogin_RolePreviewTimeout_ShortBudgetHonestNeutralTextAndLoginSucceeds(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	for _, tc := range []struct {
+		lang        string
+		wantKey     string
+		wantNeutral string
+		forbidRole  string
+	}{
+		{
+			lang:        i18n.RU,
+			wantKey:     "Новый ключ — до ",
+			wantNeutral: "не короче срока ключа; более длительную этот вход не сократит",
+			forbidRole:  "общая роль «" + auth.LoginRoleDisplayName + "» — до ",
+		},
+		{
+			lang:        i18n.EN,
+			wantKey:     "New key — until ",
+			wantNeutral: "at least for the key term; a longer one will not be shortened",
+			forbidRole:  "shared role “" + auth.LoginRoleDisplayName + "” — until ",
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			var inPreview atomic.Bool
+			inPreview.Store(true)
+			var previewCalls atomic.Int32
+			var canceled atomic.Bool
+			unblock := make(chan struct{})
+			t.Cleanup(func() { close(unblock) })
+
+			w := newWorld(t, loginworld.Variant{
+				PermExpiresIn: 30 * 24 * time.Hour,
+				BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+					if inPreview.Load() && r.Method == http.MethodGet &&
+						(r.URL.Path == "/api/v2/serviceAccounts" || r.URL.Path == "/api/v3/permissions") {
+						previewCalls.Add(1)
+						select {
+						case <-r.Context().Done():
+							canceled.Store(true)
+						case <-unblock:
+						}
+						return true
+					}
+					return false
+				},
+			})
+
+			r := loginWithConfig(t, w, &browser{form: func(f url.Values) {
+				inPreview.Store(false)
+				f.Set("ttl", "7")
+			}}, Choice{For: ForMe, Days: 7}, func(cfg *Config) {
+				cfg.PreviewRoleTimeout = 80 * time.Millisecond
+			})
+
+			if r.err != nil {
+				t.Fatalf("login failed after preview timeout: %v", r.err)
+			}
+			if !canceled.Load() {
+				t.Fatalf("expected hanging IAM preview request to be canceled by PreviewRoleTimeout")
+			}
+			if got := previewCalls.Load(); got != 1 {
+				t.Errorf("expected immediate exit after 1 timed-out preview request (no retries, no second audience), got %d", got)
+			}
+			if !r.res.RoleKept || r.res.RoleExpiresAt.Sub(r.res.KeyExpiresAt) < 20*24*time.Hour {
+				t.Fatalf("expected existing 30d role to be kept after login, got %+v", r.res)
+			}
+
+			planMatch := regexp.MustCompile(`(?s)<div class="plan".*?</div>`).FindString(r.b.consent)
+			if planMatch == "" {
+				t.Fatalf("consent page has no plan block")
+			}
+			planText := visibleText(planMatch)
+			keyDate := day(r.res.KeyExpiresAt)
+			if !strings.Contains(planText, tc.wantKey+keyDate) {
+				t.Errorf("consent preview lacks key expiry %q:\n%s", tc.wantKey+keyDate, planText)
+			}
+			if !strings.Contains(planText, tc.wantNeutral) {
+				t.Errorf("consent preview lacks neutral role wording %q:\n%s", tc.wantNeutral, planText)
+			}
+			if strings.Contains(planText, tc.forbidRole) || strings.Contains(r.b.consent, "role-default") {
+				t.Errorf("consent preview must not claim role ends with key on timeout:\n%s", planText)
+			}
+		})
+	}
+}
+
+func TestLogin_RolePreview503_NoRetryAndHonestNeutralText(t *testing.T) {
+	prevLang := i18n.Lang()
+	i18n.SetLang(i18n.EN)
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	var inPreview atomic.Bool
+	inPreview.Store(true)
+	var previewCalls atomic.Int32
+
+	w := newWorld(t, loginworld.Variant{
+		PermExpiresIn: 30 * 24 * time.Hour,
+		BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+			if inPreview.Load() && r.Method == http.MethodGet &&
+				(r.URL.Path == "/api/v2/serviceAccounts" || r.URL.Path == "/api/v3/permissions") {
+				previewCalls.Add(1)
+				rw.Header().Set("Content-Type", "application/json")
+				rw.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = rw.Write([]byte(`{"code":503,"message":"unavailable"}`))
+				return true
+			}
+			return false
+		},
+	})
+
+	r := loginWithConfig(t, w, &browser{form: func(f url.Values) {
+		inPreview.Store(false)
+		f.Set("ttl", "7")
+	}}, Choice{For: ForMe, Days: 7}, nil)
+
+	if r.err != nil {
+		t.Fatalf("login failed after 503 on preview: %v", r.err)
+	}
+	if got := previewCalls.Load(); got != 1 {
+		t.Errorf("expected exactly 1 preview call (httpretry.Once, no retries on 503), got %d", got)
+	}
+	planText := visibleText(regexp.MustCompile(`(?s)<div class="plan".*?</div>`).FindString(r.b.consent))
+	if !strings.Contains(planText, "at least for the key term; a longer one will not be shortened") {
+		t.Errorf("consent preview lacks neutral wording on 503:\n%s", planText)
+	}
+	if strings.Contains(r.b.consent, "role-default") {
+		t.Errorf("consent preview must not emit role-default when all preview calls failed")
+	}
+}
+
+func TestLogin_RolePreview_UnparseableDateAndOverCapProjects(t *testing.T) {
+	prevLang := i18n.Lang()
+	i18n.SetLang(i18n.RU)
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	t.Run("unparseable expiresAt stays unknown", func(t *testing.T) {
+		var inPreview atomic.Bool
+		inPreview.Store(true)
+		w := newWorld(t, loginworld.Variant{
+			PermExpiresIn: 30 * 24 * time.Hour,
+			BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+				if inPreview.Load() && r.Method == http.MethodGet && r.URL.Path == "/api/v3/permissions" {
+					rw.Header().Set("Content-Type", "application/json")
+					rw.WriteHeader(http.StatusOK)
+					_, _ = rw.Write([]byte(`{"permissions":[{"id":"perm-1","roleName":"` + auth.LoginRoleName + `","expiresAt":"not-a-date","enabled":true}]}`))
+					return true
+				}
+				return false
+			},
+		})
+		r := loginWithConfig(t, w, &browser{form: func(f url.Values) {
+			inPreview.Store(false)
+			f.Set("ttl", "7")
+		}}, Choice{For: ForMe, Days: 7}, nil)
+		if r.err != nil {
+			t.Fatalf("login failed on unparseable preview expiry: %v", r.err)
+		}
+		// ForMe has unparseable date (unknown), ForAgent has no account (confirmed):
+		// mixed mode defaults to .role-unknown and only reveals .role-default for ForAgent.
+		if !strings.Contains(r.b.consent, `<span class="role-unknown">`) {
+			t.Errorf("expected default role-unknown span for unparseable date")
+		}
+		if !strings.Contains(r.b.consent, `#a-agent:checked ~ .cbody:has(#p0:checked) .role-default { display: inline; }`) {
+			t.Errorf("expected confirmed ForAgent to still show role-default")
+		}
+		if strings.Contains(r.b.consent, `#a-me:checked ~ .cbody:has(#p0:checked) .role-default`) {
+			t.Errorf("unparseable ForMe must not activate role-default")
+		}
+	})
+
+	t.Run("projects beyond maxPreviewRoleProjects default to neutral text", func(t *testing.T) {
+		now := time.Date(2026, 11, 10, 8, 40, 0, 0, time.Local)
+		projects := make([]project, maxPreviewRoleProjects+2)
+		for i := range projects {
+			p := project{
+				ID: fmt.Sprintf("prj-%02d", i), Name: fmt.Sprintf("proj-%02d", i),
+				Customer: "c1", CustomerName: "Org", Allowed: true,
+			}
+			if i < maxPreviewRoleProjects {
+				p.ExistingRoles = map[Audience]existingRole{
+					ForMe:    {Checked: true},
+					ForAgent: {Checked: true},
+				}
+			}
+			projects[i] = p
+		}
+		html := renderPage(t, consentPage(&session{cfg: Config{Now: func() time.Time { return now }}, projects: projects}))
+		if !strings.Contains(html, `<span class="role-unknown">`) {
+			t.Errorf("expected default role-unknown span when projects exceed preview cap")
+		}
+		if !strings.Contains(html, `#a-me:checked ~ .cbody:has(#p0:checked) .role-default { display: inline; }`) {
+			t.Errorf("expected checked project p0 to show confirmed role-default")
+		}
+		if strings.Contains(html, fmt.Sprintf("#p%d:checked) .role-default", maxPreviewRoleProjects)) {
+			t.Errorf("project beyond maxPreviewRoleProjects must stay on neutral role-unknown")
+		}
+	})
 }

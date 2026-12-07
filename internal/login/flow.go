@@ -190,9 +190,10 @@ func withStatus(ce *clierrors.CLIError, status int) *clierrors.CLIError {
 
 // existingRole is the login role an audience's service account already holds
 // in a project before the person clicks «Grant access», read best-effort for
-// the consent page preview.
+// the consent page preview. Checked is true only when IAM confirmed the current
+// role state (no account, no role, or a parsed/unbounded role expiry).
 type existingRole struct {
-	Known     bool
+	Checked   bool
 	Unbounded bool
 	ExpiresAt time.Time
 }
@@ -371,14 +372,22 @@ func (s *session) prepare(ctx context.Context) error {
 	return nil
 }
 
-// maxPreviewRoleProjects bounds best-effort role lookups during prepare so
-// organizations with many projects do not stall the consent page.
-const maxPreviewRoleProjects = 20
+const (
+	// maxPreviewRoleProjects bounds best-effort role lookups during prepare so
+	// organizations with many projects do not stall the consent page.
+	maxPreviewRoleProjects = 20
+	// defaultPreviewRoleTimeout bounds all best-effort role preview lookups
+	// together so a slow or failing IAM never stalls the consent page.
+	defaultPreviewRoleTimeout = 3 * time.Second
+)
 
 // readExistingRoles looks up the existing login role of evo and evo-agent in
-// allowed projects (read-only, best-effort) so the consent page can show
-// when a shared role already outlasts the selected key validity. Any lookup
-// error is ignored here and handled authoritatively after consent in make().
+// allowed projects (read-only, best-effort, single-attempt, bounded by one
+// short overall timeout) so the consent page can show when a shared role
+// already outlasts the selected key validity. Unchecked projects/audiences
+// (timeout, 403, read error, unparseable date, or beyond maxPreviewRoleProjects)
+// stay Checked=false so the consent page shows neutral wording rather than
+// claiming the role ends with the key.
 func (s *session) readExistingRoles(ctx context.Context) {
 	if s.admin == nil {
 		return
@@ -396,34 +405,86 @@ func (s *session) readExistingRoles(ctx context.Context) {
 	if len(order) > maxPreviewRoleProjects {
 		order = order[:maxPreviewRoleProjects]
 	}
+	if len(order) == 0 {
+		return
+	}
+	timeout := s.cfg.PreviewRoleTimeout
+	if timeout <= 0 {
+		timeout = defaultPreviewRoleTimeout
+	}
+	previewCtx, cancel := context.WithTimeout(httpretry.NoStatusRetries(httpretry.Once(ctx)), timeout)
+	defer cancel()
+
+	audiences := [2]Audience{ForMe, ForAgent}
+	if s.choice.For == ForAgent {
+		audiences = [2]Audience{ForAgent, ForMe}
+	}
 	for _, idx := range order {
-		if ctx.Err() != nil {
+		if previewCtx.Err() != nil {
 			return
 		}
 		p := &s.projects[idx]
-		for _, aud := range []Audience{ForMe, ForAgent} {
-			sas, err := s.admin.ServiceAccounts(ctx, p.ID, aud.account())
-			if err != nil || len(sas) == 0 {
+		for _, aud := range audiences {
+			if previewCtx.Err() != nil {
+				return
+			}
+			sas, err := s.admin.ServiceAccounts(previewCtx, p.ID, aud.account())
+			if err != nil {
+				if stopRolePreview(previewCtx, err) {
+					return
+				}
+				if iamadmin.StatusOf(err) == http.StatusForbidden {
+					break
+				}
 				continue
 			}
-			perms, err := s.admin.RolePermissions(ctx, p.ID, sas[0].ID, auth.LoginRoleName)
-			if err != nil || len(perms) == 0 {
+			if len(sas) == 0 {
+				setExistingRole(p, aud, existingRole{Checked: true})
 				continue
 			}
-			var er existingRole
+			perms, err := s.admin.RolePermissions(previewCtx, p.ID, sas[0].ID, auth.LoginRoleName)
+			if err != nil {
+				if stopRolePreview(previewCtx, err) {
+					return
+				}
+				if iamadmin.StatusOf(err) == http.StatusForbidden {
+					break
+				}
+				continue
+			}
+			if len(perms) == 0 {
+				setExistingRole(p, aud, existingRole{Checked: true})
+				continue
+			}
 			if perms[0].ExpiresAt == "" {
-				er = existingRole{Known: true, Unbounded: true}
-			} else if t, perr := time.Parse(time.RFC3339, perms[0].ExpiresAt); perr == nil {
-				er = existingRole{Known: true, ExpiresAt: t}
-			} else {
+				setExistingRole(p, aud, existingRole{Checked: true, Unbounded: true})
 				continue
 			}
-			if p.ExistingRoles == nil {
-				p.ExistingRoles = map[Audience]existingRole{}
+			t, perr := time.Parse(time.RFC3339, perms[0].ExpiresAt)
+			if perr != nil {
+				continue
 			}
-			p.ExistingRoles[aud] = er
+			setExistingRole(p, aud, existingRole{Checked: true, ExpiresAt: t})
 		}
 	}
+}
+
+func setExistingRole(p *project, aud Audience, er existingRole) {
+	if p.ExistingRoles == nil {
+		p.ExistingRoles = map[Audience]existingRole{}
+	}
+	p.ExistingRoles[aud] = er
+}
+
+// stopRolePreview reports whether a preview lookup error indicates a deadline,
+// transport, auth, rate-limit, or server failure where further preview calls
+// would only stall the consent page.
+func stopRolePreview(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	status := iamadmin.StatusOf(err)
+	return status == 0 || status == http.StatusUnauthorized || status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
 }
 
 // uncheck takes an error of evaluate as no answer, not a refusal («Риск»,

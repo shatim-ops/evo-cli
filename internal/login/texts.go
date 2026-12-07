@@ -176,6 +176,14 @@ func tPlanExistingRole(role, until string, unbounded bool) string {
 		"общая роль %s уже действует до %s (этот вход ее не сократит)", role, until)
 }
 
+// tPlanRoleUnknown is the neutral shared role phrasing in the consent plan
+// when the existing role could not be checked beforehand (403, timeout, read
+// error, unparseable expiry, or project beyond the preview cap).
+func tPlanRoleUnknown(role string) string {
+	return i18n.Tf("shared role %s — at least for the key term; a longer one will not be shortened",
+		"общая роль %s — не короче срока ключа; более длительную этот вход не сократит", role)
+}
+
 // tPlanReplace: only when the profile holds a key of evo login, which the
 // login deletes after the new one is kept (step 18).
 func tPlanReplace(key string) string {
