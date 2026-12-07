@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
@@ -97,7 +98,7 @@ func apiError(status int, body []byte) error {
 	if msg == "" {
 		msg = http.StatusText(status)
 	}
-	return fmt.Errorf("certmanager API %d: %s", status, msg)
+	return clierrors.Cloud("certmanager", status, msg)
 }
 
 func (c *Client) decode(data []byte, status int, out any) error {

@@ -176,3 +176,186 @@ func TestVMAccessHTTP(t *testing.T) {
 		})
 	}
 }
+
+func callHTTPMCPTool(t *testing.T, handler http.Handler, tool string, args map[string]any, token string) (string, bool, map[string]any, int, string) {
+	t.Helper()
+	params := map[string]any{"name": tool, "arguments": args}
+	if token != "" {
+		params["_meta"] = map[string]string{"progressToken": token}
+	}
+	rpc, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", bytes.NewReader(rpc))
+	r.Header.Set("Accept", "application/json, text/event-stream")
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("%s invalid HTTP response: %d", tool, w.Code)
+	}
+	var answer struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	progress := 0
+	for line := range strings.SplitSeq(w.Body.String(), "\n") {
+		data, ok := strings.CutPrefix(line, "data: ")
+		if !ok {
+			continue
+		}
+		var event map[string]any
+		if err := json.Unmarshal([]byte(data), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event["method"] == "notifications/progress" {
+			progress++
+		}
+		if event["id"] == float64(1) {
+			raw, _ := json.Marshal(event["result"])
+			if err := json.Unmarshal(raw, &answer); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if len(answer.Content) != 1 {
+		t.Fatalf("%s missing tool result: %s", tool, w.Body.String())
+	}
+	var result map[string]any
+	if err := json.Unmarshal([]byte(answer.Content[0].Text), &result); err != nil {
+		t.Fatalf("%s non-JSON tool result: %s", tool, answer.Content[0].Text)
+	}
+	return w.Body.String(), answer.IsError, result, progress, answer.Content[0].Text
+}
+
+// TestVMAccessHTTP_DeployApply verifies VM access enforcement over HTTP MCP:
+// server deploy key + .evo/user_authorized_keys, password-only image, invalid
+// ssh_key (no echo), and failed GetImage fallback are all refused with zero
+// cloud writes, while a verified owner key in ssh_key or image_metadata succeeds
+// with zero password leakage across SSE, JSON-RPC, and HTTP logs.
+func TestVMAccessHTTP_DeployApply(t *testing.T) {
+	const projectID = "00000000-0000-4000-8000-000000000007"
+	for _, tc := range []struct{ export, bounded bool }{
+		{}, {export: true}, {bounded: true}, {export: true, bounded: true},
+	} {
+		t.Run(fmt.Sprintf("export=%t/bounded=%t", tc.export, tc.bounded), func(t *testing.T) {
+			root := t.TempDir()
+			t.Chdir(root)
+			t.Setenv(config.EnvConfigDir, filepath.Join(root, "config"))
+			// Place an owner key in .evo/user_authorized_keys — must NEVER satisfy HTTP access.
+			dataDir := config.DataDir(root)
+			if err := os.MkdirAll(dataDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dataDir, "user_authorized_keys"), []byte(vmAccessPublicKey+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			var oracle, log bytes.Buffer
+			cloud := &vmAccessHTTPCloud{accessTransport: accessTransport{scenario: "http", oracle: &oracle}}
+			adapter := provision.NewCloudRuAdapter(&http.Client{Transport: cloud}, "https://example.invalid")
+			srv := mcp.New(func(map[string]any) (*engine.Engine, error) {
+				return &engine.Engine{
+					Config: config.Config{
+						ProjectID: projectID,
+						Region:    accessZone, ImageID: accessImage,
+						KeyID: "fixture-key", Secret: "fixture-secret",
+					},
+					Auth: vmAccessToken{}, Cloud: adapter, StateDir: root,
+					Printer: output.NewWithWriter(io.Discard, output.ModeJSON, false),
+					Timings: engine.Timings{VMPollInterval: time.Millisecond},
+				}, nil
+			}, "test")
+			srv.SetStateDir(root)
+			if tc.bounded {
+				srv.SetProjectPolicy(projectscope.New([]string{projectID}))
+			}
+			handler := mcp.NewHTTPHandler(srv, mcp.HTTPOptions{AllowSecretExport: tc.export, Logger: slog.New(slog.NewJSONHandler(&log, nil))})
+			defer handler.Close()
+
+			// 1. Invalid ssh_key: refused in deploy_plan without echoing raw value.
+			const badKey = "not-a-valid-openssh-key-secret-canary"
+			log.Reset()
+			body, isErr, res, _, _ := callHTTPMCPTool(t, handler, "deploy_plan", map[string]any{"name": "web", "external_ip": false, "ssh_key": badKey}, "")
+			if !isErr || res["reason"] != "CONFIG_INVALID" || cloud.writes != 0 {
+				t.Fatalf("invalid ssh_key should fail with CONFIG_INVALID: %v", res)
+			}
+			if strings.Contains(body, badKey) || strings.Contains(log.String(), badKey) {
+				t.Error("invalid ssh_key was echoed in HTTP body or log")
+			}
+
+			// 2. Server deploy key (+ .evo/user_authorized_keys): refused at deploy_apply with 0 cloud writes.
+			log.Reset()
+			_, isErr, planned, _, _ := callHTTPMCPTool(t, handler, "deploy_plan", map[string]any{"name": "web", "external_ip": false}, "")
+			if isErr || planned["plan_id"] == "" {
+				t.Fatalf("server-key deploy_plan failed: %v", planned)
+			}
+			_, isErr, res, _, _ = callHTTPMCPTool(t, handler, "deploy_apply", map[string]any{"plan_id": planned["plan_id"], "confirmed": true}, "")
+			if !isErr || res["reason"] != "CONFIG_INVALID" || cloud.writes != 0 || oracle.Len() != 0 {
+				t.Fatalf("server-key deploy_apply should be refused over HTTP: %v (writes=%d)", res, cloud.writes)
+			}
+
+			// 3. GetImage error fallback with valid ssh_key: MetaSchemaVerified=false -> refused over HTTP.
+			cloud.accessTransport.scenario = "http-getimage-fail"
+			_, isErr, planned, _, _ = callHTTPMCPTool(t, handler, "deploy_plan", map[string]any{"name": "web", "image": "test-image", "external_ip": false, "ssh_key": vmAccessPublicKey}, "")
+			if isErr || planned["plan_id"] == "" {
+				t.Fatalf("getimage-fail deploy_plan failed: %v", planned)
+			}
+			_, isErr, res, _, _ = callHTTPMCPTool(t, handler, "deploy_apply", map[string]any{"plan_id": planned["plan_id"], "confirmed": true}, "")
+			if !isErr || res["reason"] != "CONFIG_INVALID" || cloud.writes != 0 || oracle.Len() != 0 {
+				t.Fatalf("unverified image schema should be refused over HTTP: %v (writes=%d)", res, cloud.writes)
+			}
+
+			// 4. Password-only image with valid ssh_key: refused over HTTP.
+			cloud.accessTransport.scenario = "password-only"
+			_, isErr, planned, _, _ = callHTTPMCPTool(t, handler, "deploy_plan", map[string]any{"name": "web", "external_ip": false, "ssh_key": vmAccessPublicKey}, "")
+			if isErr || planned["plan_id"] == "" {
+				t.Fatalf("password-only deploy_plan failed: %v", planned)
+			}
+			_, isErr, res, _, _ = callHTTPMCPTool(t, handler, "deploy_apply", map[string]any{"plan_id": planned["plan_id"], "confirmed": true}, "")
+			if !isErr || res["reason"] != "CONFIG_INVALID" || cloud.writes != 0 || oracle.Len() != 0 {
+				t.Fatalf("password-only image should be refused over HTTP: %v (writes=%d)", res, cloud.writes)
+			}
+
+			// 4b. Explicit password in image_metadata without owner SSH key: refused over HTTP.
+			cloud.accessTransport.scenario = "http-key"
+			_, isErr, planned, _, _ = callHTTPMCPTool(t, handler, "deploy_plan", map[string]any{
+				"name":           "web",
+				"external_ip":    false,
+				"image_metadata": map[string]string{"linux_password": "CallerSuppliedPassword1!"},
+			}, "")
+			if isErr || planned["plan_id"] == "" {
+				t.Fatalf("explicit-password deploy_plan failed: %v", planned)
+			}
+			_, isErr, res, _, _ = callHTTPMCPTool(t, handler, "deploy_apply", map[string]any{"plan_id": planned["plan_id"], "confirmed": true}, "")
+			if !isErr || res["reason"] != "CONFIG_INVALID" || cloud.writes != 0 || oracle.Len() != 0 {
+				t.Fatalf("explicit-password plan without owner SSH key should be refused over HTTP: %v (writes=%d)", res, cloud.writes)
+			}
+
+			// 5. Verified public_key image with valid ssh_key: succeeds over HTTP without password leak.
+			cloud.accessTransport.scenario = "http-key"
+			log.Reset()
+			oracle.Reset()
+			_, isErr, planned, _, _ = callHTTPMCPTool(t, handler, "deploy_plan", map[string]any{"name": "web", "external_ip": false, "ssh_key": vmAccessPublicKey}, "")
+			if isErr || planned["plan_id"] == "" {
+				t.Fatalf("owner-key deploy_plan failed: %v", planned)
+			}
+			body, isErr, res, progress, _ := callHTTPMCPTool(t, handler, "deploy_apply", map[string]any{"plan_id": planned["plan_id"], "confirmed": true}, "deploy")
+			var password string
+			if json.Unmarshal(oracle.Bytes(), &password) != nil || password == "" {
+				t.Fatal("missing password in VM create request")
+			}
+			if isErr || res["vm_id"] != accessVM || progress == 0 || cloud.writes != 1 || res["access_file"] != nil || res["password"] != nil {
+				t.Fatalf("owner-key deploy_apply failed: isErr=%v writes=%d progress=%d res=%v", isErr, cloud.writes, progress, res)
+			}
+			checkVMAccessText(t, "HTTP deploy_apply SSE", body, password)
+			checkVMAccessText(t, "HTTP deploy_apply log", log.String(), password)
+			if _, err := os.Stat(filepath.Join(config.Dir(), "vm-access")); !os.IsNotExist(err) {
+				t.Fatal("HTTP deploy_apply created a password directory")
+			}
+		})
+	}
+}

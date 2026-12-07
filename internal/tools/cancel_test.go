@@ -191,19 +191,22 @@ func TestProvision_CreateFails_ReleasesBootFIP(t *testing.T) {
 }
 
 func TestCancel_DeployApplyAfterCreateRecordsVMAndKeepsPlan(t *testing.T) {
+	t.Setenv("CLOUDRU_CONFIG_DIR", filepath.Join(t.TempDir(), "evo"))
+	const madeID = "00000000-0000-4000-8000-0000000000d2"
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cloud := &cancelCloud{cancel: cancel}
+	cloud := &deployUUIDCancelCloud{cancelCloud: &cancelCloud{cancel: cancel}, id: madeID}
 	r, dir := cancelRegistry(t, cloud)
-	plan := &deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour), VM: deployplan.VMSpec{Name: "web"}}
+	plan := withOwnerSSHKey(&deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour),
+		VM: deployplan.VMSpec{Name: "web"}, MetaFields: []string{"linux_password"}})
 	if err := deployplan.Save(dir, plan); err != nil {
 		t.Fatal(err)
 	}
 	text, isErr := r.handlers["deploy_apply"](ctx, map[string]any{"plan_id": plan.PlanID, "confirmed": true})
-	if !isErr || !strings.Contains(text, "vm-made") {
+	if !isErr || !strings.Contains(text, madeID) {
 		t.Fatalf("ответ не называет ВМ: %s", text)
 	}
-	if rec := stateHasVM(t, dir, "vm-made"); rec.Status != "creating" {
+	if rec := stateHasVM(t, dir, madeID); rec.Status != "creating" {
 		t.Errorf("status в state = %q", rec.Status)
 	}
 	// План остаётся: повтор с тем же plan_id подхватывает ВМ по имени.

@@ -5,6 +5,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"reflect"
 	"slices"
 	"strconv"
@@ -129,5 +130,62 @@ func TestPortsConfirmedRuleTables(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPortsConfirmedParityAcrossCLIAndMCP(t *testing.T) {
+	const group = "00000000-0000-0000-0000-0000000000c1"
+	world, _ := withJSONWorld(t)
+	servers := parityServers(t)
+	for _, op := range []struct {
+		command, tool, fixture, field, cidr, ruleID string
+		port                                        int
+	}{
+		{"open-ports", "open_ports", "sg_rule_create", "created_rules", "10.0.0.0/8", parityVM, 8443},
+		{"close-ports", "close_ports", "sg_rule_delete", "deleted_rules", "0.0.0.0/0", parityNIC, 8080},
+	} {
+		t.Run(op.tool, func(t *testing.T) {
+			params := map[string]any{
+				"security_group": group, "ports": []any{op.port}, "cidr": op.cidr, "confirmed": true,
+			}
+			_, restoreStdio := paritySetup[op.fixture](t, world)
+			forgetRun(world)
+			stdioAns := stdioDetails(t, servers.stdio, op.tool, params)
+			restoreStdio()
+
+			_, restoreHTTP := paritySetup[op.fixture](t, world)
+			forgetRun(world)
+			httpAns := httpDetails(t, servers.http, op.tool, params)
+			restoreHTTP()
+			if !reflect.DeepEqual(httpAns, stdioAns) {
+				t.Errorf("MCP HTTP differs from stdio: %s", valueDiff(httpAns, stdioAns))
+			}
+
+			_, restoreCLI := paritySetup[op.fixture](t, world)
+			forgetRun(world)
+			newProcess()
+			code, out, errOut := runCLI(t, "", "vpc", op.command, group, "--port", strconv.Itoa(op.port), "--cidr", op.cidr, "--yes", "--json")
+			restoreCLI()
+			if code != 0 {
+				t.Fatalf("--yes --json exit %d: %s", code, errOut)
+			}
+			var cliAns map[string]any
+			if err := json.Unmarshal([]byte(out), &cliAns); err != nil {
+				t.Fatalf("decode CLI --json: %v: %s", err, out)
+			}
+			if !reflect.DeepEqual(cliAns, stdioAns) {
+				t.Errorf("CLI --yes --json differs from MCP: %s", valueDiff(cliAns, stdioAns))
+			}
+			wantRules := []any{map[string]any{"id": op.ruleID, "port": float64(op.port)}}
+			if cliAns["security_group_id"] != group || !reflect.DeepEqual(cliAns[op.field], wantRules) {
+				t.Errorf("unexpected %s or security_group_id: %v", op.field, cliAns)
+			}
+			marked, _ := cliAns["_untrusted"].([]any)
+			for _, key := range []string{"security_group", "security_group_id", op.field} {
+				if !slices.Contains(marked, any(key)) {
+					t.Errorf("_untrusted %v omits %q", marked, key)
+				}
+			}
+		})
 	}
 }

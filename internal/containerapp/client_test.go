@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -194,6 +195,44 @@ func TestLogs_APIError(t *testing.T) {
 	_, err := New("tok", "proj", srv.URL).Logs(context.Background(), "app", false, 100)
 	if err == nil || !strings.Contains(err.Error(), "499") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCreate_499InstanceTypeNotFoundIsUsage(t *testing.T) {
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(499)
+		fmt.Fprint(w, `{"message":"Instance type by resources not found"}`)
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		lang    string
+		wantMsg string
+	}{
+		{i18n.EN, "container-apps API 499: Instance type by resources not found"},
+		{i18n.RU, "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: «Instance type by resources not found»"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			_, err := New("tok", "proj", srv.URL).Create(context.Background(), CreateContainerReq{Name: "app"})
+			var cliErr *clierrors.CLIError
+			if !errors.As(err, &cliErr) || cliErr.Code != clierrors.CodeUsage {
+				t.Fatalf("expected USAGE CLIError, got %v", err)
+			}
+			if cliErr.Message != tc.wantMsg {
+				t.Errorf("Message = %q, want %q", cliErr.Message, tc.wantMsg)
+			}
+			if clierrors.ExitCode(err) != clierrors.ExitGeneral {
+				t.Errorf("ExitCode = %d, want %d", clierrors.ExitCode(err), clierrors.ExitGeneral)
+			}
+			var ce *clierrors.CloudError
+			if !errors.As(err, &ce) || ce.Status != 499 || ce.Service != "container-apps" {
+				t.Errorf("CloudError = %+v, want container-apps 499", ce)
+			}
+		})
 	}
 }
 

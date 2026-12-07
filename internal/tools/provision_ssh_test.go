@@ -195,6 +195,7 @@ func TestDeployApply_DeployKeySSHUnchanged(t *testing.T) {
 	t.Cleanup(func() { deployplan.SSHPortWait = prev })
 	plan := faultPlan()
 	plan.PublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test" // the engine's deploy key
+	plan.MetaFields = append(plan.MetaFields, "public_key")
 	if err := deployplan.Save(dir, plan); err != nil {
 		t.Fatal(err)
 	}
@@ -268,6 +269,7 @@ func TestDeployKeySSH_KnownHostsNotWritable(t *testing.T) {
 		t.Cleanup(func() { deployplan.SSHPortWait = prev })
 		plan := faultPlan()
 		plan.PublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"
+		plan.MetaFields = append(plan.MetaFields, "public_key")
 		if err := deployplan.Save(dir, plan); err != nil {
 			t.Fatal(err)
 		}

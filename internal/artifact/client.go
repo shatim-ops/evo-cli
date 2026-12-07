@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"time"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
@@ -102,7 +103,7 @@ func apiError(status int, body []byte) error {
 	if msg == "" {
 		msg = string(body)
 	}
-	return fmt.Errorf("artifact-registry API %d: %s", status, msg)
+	return clierrors.Cloud("artifact-registry", status, msg)
 }
 
 func (c *Client) projectQuery() url.Values {

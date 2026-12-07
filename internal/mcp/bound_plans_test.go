@@ -33,6 +33,8 @@ type savedPlanCloud struct {
 	tokenUses    atomic.Int32
 	addressReads atomic.Int32
 	lostCreate   bool
+	onCreate     func()
+	onGetVM      func()
 }
 
 func (c *savedPlanCloud) SetToken(string) { c.tokenUses.Add(1) }
@@ -44,16 +46,28 @@ func (c *savedPlanCloud) ListFloatingIPs(ctx context.Context, project string) ([
 
 func (c *savedPlanCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
 	vm, err := c.provisionCloud.CreateVM(ctx, req)
+	if c.onCreate != nil {
+		c.onCreate()
+	}
 	if c.lostCreate {
 		return nil, errors.New("create reply unavailable")
 	}
-	vm.Status = "running"
+	if c.onGetVM == nil {
+		vm.Status = "running"
+	}
 	return vm, err
+}
+
+func (c *savedPlanCloud) GetVM(ctx context.Context, id string) (*provision.VM, error) {
+	if c.onGetVM != nil {
+		c.onGetVM()
+	}
+	return c.provisionCloud.GetVM(ctx, id)
 }
 
 func (c *savedPlanCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
 	if c.lostCreate && c.vmCreates != 0 {
-		return []*provision.VM{{ID: "00000000-0000-4000-8000-0000000000e1", Name: c.req.Name, CreatedAt: time.Now()}}, nil
+		return []*provision.VM{{ID: "00000000-0000-4000-8000-0000000000e1", Name: c.req.Name, CreationDescription: c.req.Description, CreatedAt: time.Now()}}, nil
 	}
 	return nil, nil
 }
@@ -153,9 +167,15 @@ func TestSavedPlanProjectOnBothTransports(t *testing.T) {
 					t.Fatalf("missing plan: %v", missing[i])
 				}
 			}
-			plan := &deployplan.Plan{PlanID: planID, PublicKey: provisionOwnerKey, ExpiresAt: time.Now().Add(-time.Hour),
+			plan := &deployplan.Plan{PlanID: planID, PublicKey: provisionOwnerKey, CallerSSHKey: transport == "SSE", MetaSchemaVerified: true,
+				SSHKeyFields: []string{"public_key"}, SSHKeyFingerprint: deployplan.KeyFingerprint(provisionOwnerKey),
+				MetaStatic: map[string]string{"public_key": provisionOwnerKey}, ExpiresAt: time.Now().Add(-time.Hour),
 				VM: deployplan.VMSpec{Name: "fixture-web"}, Network: deployplan.NetworkSpec{FloatingIP: true}, SSH: deployplan.SSHSpec{Login: "user1"},
 				SourceParams: deployplan.Params{Name: "fixture-web", Image: "Ubuntu-24.04", ExternalIP: true}}
+			if transport == "SSE" {
+				plan.SourceParams.SSHKey = provisionOwnerKey
+				plan.SourceParams.CallerSSHKey = true
+			}
 			path := filepath.Join(config.DataDir(dir), "plans", planID+".json")
 			for _, project := range []string{foreign, "", unknown} {
 				plan.ProjectID = project
@@ -214,12 +234,21 @@ func TestSavedPlanProjectOnBothTransports(t *testing.T) {
 				t.Fatalf("second project's preview: %s", raw)
 			}
 			applied, raw := call(cases[2].tool, cases[2].args)
-			if applied["status"] != "running" || applied["public_ip"] != "203.0.113.21" || !strings.Contains(raw, "operator") || strings.Contains(raw, dir) {
+			if applied["status"] != "running" || applied["public_ip"] != "203.0.113.21" || strings.Contains(raw, dir) {
 				t.Fatalf("second project's apply: %s", raw)
 			}
 			marks := applied["_untrusted"].([]any)
-			if _, ok := applied["ssh"]; ok || slices.Contains(marks, any("ssh")) || !slices.Contains(marks, any("public_ip")) {
-				t.Fatalf("SSH fields: %s", raw)
+			if transport == "stdio" {
+				if !strings.Contains(raw, "operator") {
+					t.Fatalf("stdio bound apply missing operator hint: %s", raw)
+				}
+				if _, ok := applied["ssh"]; ok || slices.Contains(marks, any("ssh")) || !slices.Contains(marks, any("public_ip")) {
+					t.Fatalf("SSH fields: %s", raw)
+				}
+			} else {
+				if applied["ssh"] != "ssh user1@203.0.113.21" || !slices.Contains(marks, any("ssh")) || !slices.Contains(marks, any("public_ip")) {
+					t.Fatalf("SSE caller-key SSH fields: %s", raw)
+				}
 			}
 			sf, err := state.Read(state.DefaultPath(dir))
 			if err != nil || !reflect.DeepEqual(sf.LostFloatingIPs, marksBefore) || clouds[second].addressReads.Load() != 0 {
@@ -245,13 +274,24 @@ func TestBoundPlanStorageErrors(t *testing.T) {
 				cloud := &savedPlanCloud{lostCreate: failure == "partial record"}
 				s := provisionServerAt(dir, cloud)
 				s.SetProjectBound()
-				p := &deployplan.Plan{PlanID: "plan-123456789abc", ProjectID: "00000000-0000-4000-8000-000000000001", VM: deployplan.VMSpec{Name: "web"}, ExpiresAt: time.Now().Add(time.Hour)}
+				p := &deployplan.Plan{PlanID: "plan-123456789abc", ProjectID: "00000000-0000-4000-8000-000000000001", VM: deployplan.VMSpec{Name: "web"},
+					PublicKey: provisionOwnerKey, CallerSSHKey: true, MetaSchemaVerified: true, SSHKeyFields: []string{"public_key"},
+					SSHKeyFingerprint: deployplan.KeyFingerprint(provisionOwnerKey), MetaStatic: map[string]string{"public_key": provisionOwnerKey},
+					ExpiresAt: time.Now().Add(time.Hour)}
 				plansDir := filepath.Join(config.DataDir(dir), "plans")
 				if err := deployplan.Save(dir, p); err != nil {
 					t.Fatal(err)
 				}
 				args := map[string]any{"plan_id": p.PlanID, "confirmed": true}
 				tool := "deploy_apply"
+				var breakErr error
+				// Make state.json unreadable after the pre-POST attempt marker is
+				// written so post-create partial/completed record recovery is exercised.
+				breakState := func() {
+					statePath := state.DefaultPath(dir)
+					_ = os.Remove(statePath)
+					breakErr = os.Mkdir(statePath, 0700)
+				}
 				switch failure {
 				case "save":
 					if err := os.Rename(plansDir, plansDir+"-old"); err != nil {
@@ -277,12 +317,15 @@ func TestBoundPlanStorageErrors(t *testing.T) {
 					if err := os.Mkdir(files[0], 0700); err != nil {
 						t.Fatal(err)
 					}
+				case "partial record":
+					cloud.onCreate = breakState
 				default:
-					if err := os.Mkdir(state.DefaultPath(dir), 0700); err != nil {
-						t.Fatal(err)
-					}
+					cloud.onGetVM = breakState
 				}
 				obj, text := planCall(t, s, transport, tool, args, dir)
+				if breakErr != nil {
+					t.Fatal(breakErr)
+				}
 				if obj["status"] != "error" || strings.Contains(text, dir) || !strings.Contains(text, "operator") {
 					t.Fatalf("storage failure: %s", text)
 				}
@@ -311,15 +354,28 @@ func TestUnrestrictedApplyKeepsSSHCommand(t *testing.T) {
 			t.Cleanup(func() { deployplan.DialSSH = dial })
 			plan := &deployplan.Plan{PlanID: "plan-123456789abc", ProjectID: "00000000-0000-4000-8000-000000000001",
 				ExpiresAt: time.Now().Add(time.Hour), VM: deployplan.VMSpec{Name: "web"}, Network: deployplan.NetworkSpec{FloatingIP: true}, SSH: deployplan.SSHSpec{Login: "user1"},
-				PublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"}
+				PublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test", MetaSchemaVerified: true, SSHKeyFields: []string{"public_key"},
+				MetaStatic: map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"}}
+			if transport == "SSE" {
+				plan.PublicKey = provisionOwnerKey
+				plan.CallerSSHKey = true
+				plan.SSHKeyFingerprint = deployplan.KeyFingerprint(provisionOwnerKey)
+				plan.MetaStatic = map[string]string{"public_key": provisionOwnerKey}
+			}
 			if err := deployplan.Save(dir, plan); err != nil {
 				t.Fatal(err)
 			}
 			got, text := planCall(t, s, transport, "deploy_apply", map[string]any{"plan_id": plan.PlanID, "confirmed": true}, dir)
 			ssh, _ := got["ssh"].(string)
 			marked, _ := got["_untrusted"].([]any)
-			if got["status"] != "running" || !strings.Contains(ssh, filepath.Join(config.DataDir(dir), "id_ed25519")) || !slices.Contains(marked, any("ssh")) {
-				t.Fatalf("unrestricted SSH command: %s", text)
+			if transport == "stdio" {
+				if got["status"] != "running" || !strings.Contains(ssh, filepath.Join(config.DataDir(dir), "id_ed25519")) || !slices.Contains(marked, any("ssh")) {
+					t.Fatalf("unrestricted SSH command: %s", text)
+				}
+			} else {
+				if got["status"] != "running" || ssh != "ssh user1@203.0.113.21" || strings.Contains(ssh, "id_ed25519") || !slices.Contains(marked, any("ssh")) {
+					t.Fatalf("SSE caller-key SSH command: %s", text)
+				}
 			}
 		})
 	}

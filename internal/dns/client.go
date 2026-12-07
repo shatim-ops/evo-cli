@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"time"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
@@ -137,7 +138,9 @@ type APIError struct {
 	Message string
 }
 
-func (e *APIError) Error() string { return fmt.Sprintf("dns API %d: %s", e.Status, e.Message) }
+func (e *APIError) cloud() error  { return clierrors.Cloud("dns", e.Status, e.Message) }
+func (e *APIError) Error() string { return e.cloud().Error() }
+func (e *APIError) Unwrap() error { return e.cloud() }
 
 func apiError(status int, body []byte) error {
 	var e struct {

@@ -196,12 +196,13 @@ var tariffs = map[string]string{
 	ResourceSNAT:     tariffsBase + "evolution-compute",
 	ResourceDNSZone:  tariffsBase + "evolution-dns",
 	ResourceSubnet:   "https://cloud.ru/docs/subnets/ug/topics/pricing",
+	ResourceVPC:      "https://cloud.ru/docs/evolution-vpc/ug/topics/pricing",
 	ResourceS3Object: tariffsBase + "object-storage",
 	// No line of these tariffs names a backup or a target group: the
 	// product's tariff, with noTariffLine.
 	ResourcePGBackup:    tariffsBase + "managed-postgresql",
 	ResourceTargetGroup: tariffsBase + "load-balancer",
-	// Evolution publishes no tariff of an image, a secret or a VPC
+	// Evolution publishes no tariff of an image, a secret or a VPC route
 	// (10.2026): the index of its tariffs, with noTariffLine; a
 	// stack's resources each go by their own.
 	ResourceImage: tariffsBase + "index",
@@ -209,7 +210,6 @@ var tariffs = map[string]string{
 	// (release plan 1.9, wave В5): the index until it does.
 	ResourceBackup:   tariffsBase + "index",
 	ResourceSecret:   tariffsBase + "index",
-	ResourceVPC:      tariffsBase + "index",
 	ResourceVPCRoute: tariffsBase + "index",
 	ResourceStack:    tariffsBase + "index",
 }
@@ -227,7 +227,7 @@ var tariffNotes = map[string]string{
 	ResourceBackup:      noTariffLine,
 	ResourceSecret:      noTariffLine,
 	ResourceSubnet:      priceClasses[ResourceSubnet].zero,
-	ResourceVPC:         noTariffLine,
+	ResourceVPC:         priceClasses[ResourceVPC].zero,
 	ResourceVPCRoute:    noTariffLine,
 	ResourcePGBackup:    noTariffLine,
 	ResourceTargetGroup: noTariffLine,
@@ -1015,6 +1015,9 @@ func createCostLines(p CreatePreview) []string {
 	if c := classOf(p.Resource, p); c.Class == PriceZeroAtCreate {
 		if p.Resource == ResourceSubnet {
 			return []string{previewLabel("cost", "цена") + i18n.Tf("0 RUB — %s: %s", "0 ₽ — %s: %s", c.Note, p.TariffURL)}
+		}
+		if p.Resource == ResourceVPC {
+			return []string{previewLabel("cost", "цена") + i18n.Tf("0 RUB (%s): %s", "0 ₽ (%s): %s", c.Note, p.TariffURL)}
 		}
 		return []string{previewLabel("cost", "цена") + i18n.Tf("0 at creation; billed by use — %s: tariff %s",
 			"при создании 0 ₽; оплата по использованию — %s: тариф %s", c.Note, p.TariffURL)}

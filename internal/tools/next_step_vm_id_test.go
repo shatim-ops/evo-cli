@@ -36,7 +36,7 @@ func TestNextStep_VMGoneRefusesWithoutANextStep(t *testing.T) {
 			cloud := &faultCloud{noDial: c.noDial}
 			dir := t.TempDir()
 			if c.plan {
-				if err := deployplan.Save(dir, faultPlan()); err != nil {
+				if err := deployplan.Save(dir, withOwnerSSHKey(faultPlan())); err != nil {
 					t.Fatal(err)
 				}
 			}

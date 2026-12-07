@@ -62,6 +62,37 @@ func TestRouteNotFoundAsBadGateway(t *testing.T) {
 	}
 }
 
+func TestS3RouteNotFoundAsBadGateway(t *testing.T) {
+	for _, c := range []struct {
+		name, method, ctype, body string
+		want                      int
+	}{
+		{"S3 NoSuchBucket XML", http.MethodGet, "application/xml", `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchBucket</Code><Message>not found</Message></Error>`, 404},
+		{"S3 HEAD", http.MethodHead, "", "", 404},
+		{"empty", http.MethodGet, "", "", 502},
+		{"html", http.MethodGet, "text/html", "<html>404</html>", 502},
+		{"plain text", http.MethodDelete, "text/plain", "404 page not found", 502},
+		{"error_msg", http.MethodDelete, "application/json", `{"error_msg":"no route"}`, 502},
+		{"grpc-gateway routing", http.MethodDelete, "application/json", `{"code":5,"message":"Not Found","details":[]}`, 502},
+	} {
+		req, _ := http.NewRequest(c.method, "https://s3.cloud.ru/bucket", nil)
+		resp := &http.Response{StatusCode: 404, Header: http.Header{"Content-Type": {c.ctype}},
+			Body: io.NopCloser(strings.NewReader(c.body)), Request: req}
+		got := S3RouteNotFoundAsBadGateway(req, resp)
+		body, _ := io.ReadAll(got.Body)
+		got.Body.Close()
+		if got.StatusCode != c.want {
+			t.Errorf("%s: status %d, want %d", c.name, got.StatusCode, c.want)
+		}
+		if c.want == 404 && string(body) != c.body {
+			t.Errorf("%s: body modified: %s", c.name, body)
+		}
+		if c.want == 502 && !strings.Contains(string(body), "<Code>BadGateway</Code>") {
+			t.Errorf("%s: want S3 XML BadGateway, got %s", c.name, body)
+		}
+	}
+}
+
 type rtFunc func(*http.Request) (*http.Response, error)
 
 func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

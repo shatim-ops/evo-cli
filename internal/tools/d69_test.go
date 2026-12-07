@@ -10,11 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -62,29 +65,82 @@ func TestD69_ProvisionCancelledIsInterrupted(t *testing.T) {
 }
 
 // deploy_apply cancelled after the VM was made: INTERRUPTED with the VM, the
-// plan to repeat and the password, which the repeat cannot give (D69: the
-// password is not lost).
+// plan to repeat and the access delivery for the caller's audience (D69, D130).
 func TestD69_DeployApplyCancelledNamesVMPlanAndPassword(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	r, dir := cancelRegistry(t, &cancelCloud{cancel: cancel})
-	plan := &deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour),
-		VM: deployplan.VMSpec{Name: "web"}, MetaFields: []string{"linux_password"}}
-	if err := deployplan.Save(dir, plan); err != nil {
-		t.Fatal(err)
+	const madeID = "00000000-0000-4000-8000-0000000000d6"
+	t.Run("personal", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(WithVMAccessMode(context.Background(), VMAccessPersonal))
+		defer cancel()
+		r, dir := cancelRegistry(t, &deployUUIDCancelCloud{cancelCloud: &cancelCloud{cancel: cancel}, id: madeID})
+		plan := &deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour),
+			ProjectID: "p", VM: deployplan.VMSpec{Name: "web"}, MetaFields: []string{"linux_password"}}
+		if err := deployplan.Save(dir, plan); err != nil {
+			t.Fatal(err)
+		}
+		text, isErr := r.handlers["deploy_apply"](ctx, map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+		m := decode(t, text)
+		if !isErr || m["reason"] != "INTERRUPTED" || m["vm_id"] != madeID || m["plan_id"] != plan.PlanID {
+			t.Errorf("want INTERRUPTED with vm_id and plan_id: %s", text)
+		}
+		if p, _ := m["password"].(string); p == "" {
+			t.Errorf("the password made for this VM is lost: %s", text)
+		}
+		if n, _ := m["note"].(string); n != strings.TrimSpace((provisionAccess{password: "x"}).note()) {
+			t.Errorf("the answer does not say the password is shown once: %s", text)
+		}
+	})
+	t.Run("protected", func(t *testing.T) {
+		t.Setenv("CLOUDRU_CONFIG_DIR", filepath.Join(t.TempDir(), "evo"))
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cloud := &deployUUIDCancelCloud{cancelCloud: &cancelCloud{cancel: cancel}, id: madeID}
+		r, dir := cancelRegistry(t, cloud)
+		plan := &deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour),
+			ProjectID: "p", VM: deployplan.VMSpec{Name: "web"}, MetaFields: []string{"linux_password"}}
+		if err := deployplan.Save(dir, plan); err != nil {
+			t.Fatal(err)
+		}
+		text, isErr := r.handlers["deploy_apply"](ctx, map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+		m := decode(t, text)
+		if runtime.GOOS == "windows" {
+			if !isErr || m["reason"] != "CONFIG_INVALID" || cloud.creates != 0 {
+				t.Errorf("want CONFIG_INVALID before create on Windows: %s", text)
+			}
+			if _, hasPW := m["password"]; hasPW {
+				t.Errorf("protected response leaked password field: %s", text)
+			}
+			if _, hasFile := m["access_file"]; hasFile {
+				t.Errorf("Windows must not report access_file: %s", text)
+			}
+			return
+		}
+		if !isErr || m["reason"] != "INTERRUPTED" || m["vm_id"] != madeID || m["plan_id"] != plan.PlanID {
+			t.Errorf("want INTERRUPTED with vm_id and plan_id: %s", text)
+		}
+		if _, hasPW := m["password"]; hasPW {
+			t.Errorf("protected response leaked password field: %s", text)
+		}
+		if pw := cloud.createReq.ImageMetadata["linux_password"]; pw == "" || strings.Contains(text, pw) {
+			t.Errorf("protected response leaked generated password or skipped generation")
+		}
+		if af, _ := m["access_file"].(string); !strings.HasPrefix(af, "vm-access/") {
+			t.Errorf("want access_file in protected cancel response: %s", text)
+		}
+	})
+}
+
+type deployUUIDCancelCloud struct {
+	*cancelCloud
+	id string
+}
+
+func (c *deployUUIDCancelCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	vm, err := c.cancelCloud.CreateVM(ctx, req)
+	if err != nil {
+		return nil, err
 	}
-	text, isErr := r.handlers["deploy_apply"](ctx, map[string]any{"plan_id": plan.PlanID, "confirmed": true})
-	m := decode(t, text)
-	if !isErr || m["reason"] != "INTERRUPTED" || m["vm_id"] != "vm-made" || m["plan_id"] != plan.PlanID {
-		t.Errorf("want INTERRUPTED with vm_id and plan_id: %s", text)
-	}
-	if p, _ := m["password"].(string); p == "" {
-		t.Errorf("the password made for this VM is lost: %s", text)
-	}
-	// The agent learns it gets the password once (Qwen on #745).
-	if n, _ := m["note"].(string); n != strings.TrimSpace(passwordOnce()) {
-		t.Errorf("the answer does not say the password is shown once: %s", text)
-	}
+	vm.ID = c.id
+	return vm, nil
 }
 
 // deploy_apply in the slow cloud under the budget of an MCP call: the state
@@ -115,7 +171,7 @@ func TestD69_WaitFalseDoesNotWait(t *testing.T) {
 	faultToolsIsolate(t)
 	cloud := &faultCloud{noDial: true}
 	dir := t.TempDir()
-	if err := deployplan.Save(dir, faultPlan()); err != nil {
+	if err := deployplan.Save(dir, withOwnerSSHKey(faultPlan())); err != nil {
 		t.Fatal(err)
 	}
 	cloud.slow = true

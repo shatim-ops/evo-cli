@@ -31,8 +31,8 @@ func russianText(s string, keep ...string) bool {
 func TestLangA_VMAndDeployAnswersSpeakTheCLILanguage(t *testing.T) {
 	i18n.SetLang(i18n.RU)
 	t.Cleanup(func() { i18n.SetLang(i18n.EN) })
-	if s := passwordOnce(); !russianText(s) {
-		t.Errorf("passwordOnce: %q", s)
+	if s := (provisionAccess{password: "pw"}).note(); !russianText(s) {
+		t.Errorf("provisionAccess.note: %q", s)
 	}
 	out := provisionCreating(map[string]any{"name": "web"}, faultID(0x41), "web", "creating", provisionAccess{password: "pw"}, 10, "")
 	if s, _ := out["next"].(string); !russianText(s, "evo vm create", "evo vm get") {

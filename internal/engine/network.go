@@ -531,14 +531,17 @@ func (e *Engine) flavorAPIName(ctx context.Context, ref string) (string, error) 
 	return "", flavorNotFound(ref, flavors)
 }
 
-// randomPassword satisfies the image's complexity rules: one of each class,
-// the rest from all of them, crypto/rand throughout.
+// randomPassword satisfies the image's complexity rules: one of each class
+// plus a non-hyphen special char and non-hex letter so no generated password
+// can ever match or appear inside a valid UUID, crypto/rand throughout.
 func randomPassword(n int) string {
 	const (
-		lower   = "abcdefghijkmnpqrstuvwxyz"
-		upper   = "ABCDEFGHJKLMNPQRSTUVWXYZ"
-		digit   = "23456789"
-		special = "!@#$%_-"
+		lower            = "abcdefghijkmnpqrstuvwxyz"
+		nonHexLower      = "ghijkmnpqrstuvwxyz"
+		upper            = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+		digit            = "23456789"
+		specialNonHyphen = "!@#$%_"
+		special          = specialNonHyphen + "-"
 	)
 	all := lower + upper + digit + special
 	rb := make([]byte, n)
@@ -554,7 +557,9 @@ func randomPassword(n int) string {
 		case 2:
 			set = digit
 		case 3:
-			set = special
+			set = specialNonHyphen
+		case 4:
+			set = nonHexLower
 		}
 		out[i] = set[int(rb[i])%len(set)]
 	}

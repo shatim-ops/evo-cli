@@ -14,7 +14,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,6 +22,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/dbaas"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
@@ -80,7 +80,11 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 
 const failedDeleteMessage = `service with "FAILED" status may be delete only with force flag`
 
-var ErrDeleteRequiresForce = errors.New("postgresql API 500: " + failedDeleteMessage)
+var ErrDeleteRequiresForce error = &clierrors.CloudError{
+	Service: "postgresql",
+	Status:  http.StatusInternalServerError,
+	Body:    failedDeleteMessage,
+}
 
 func apiError(status int, body []byte) error {
 	var e struct {
@@ -94,7 +98,7 @@ func apiError(status int, body []byte) error {
 	if msg == "" {
 		msg = string(body)
 	}
-	return fmt.Errorf("postgresql API %d: %s", status, msg)
+	return clierrors.Cloud("postgresql", status, msg)
 }
 
 // Operation is the async result of create/delete/backup/switchover.

@@ -146,6 +146,11 @@ func TestPortsRuleIDs_Partial(t *testing.T) {
 		t.Fatalf("group has %v after partial open: %v", created, open)
 	}
 	assertPortsRuleIDs(t, open, "created_rules", created...)
+	for _, key := range []string{"error", "failed", "failures"} {
+		if !slices.Contains(marked(open), key) {
+			t.Errorf("partial open_ports %s missing from _untrusted: %v", key, open)
+		}
+	}
 
 	// A second exact match in the target group is refused. The port
 	// alone cannot distinguish the two outcomes.
@@ -155,8 +160,44 @@ func TestPortsRuleIDs_Partial(t *testing.T) {
 	w.refuseDeleteID = duplicate.ID
 	closeAnswer := callPortsForIDs(t, reg, "close_ports", "partial", 8080)
 	assertPortsRuleIDs(t, closeAnswer, "deleted_rules", created...)
+	for _, key := range []string{"error", "failed", "failures"} {
+		if !slices.Contains(marked(closeAnswer), key) {
+			t.Errorf("partial close_ports %s missing from _untrusted: %v", key, closeAnswer)
+		}
+	}
 	if !slices.Equal(w.groupRules(t, sgOtherGroup), []portRuleChange{{duplicate.ID, 8080}}) || !slices.Equal(w.groupRules(t, sgZoneGroup), []portRuleChange{{sgRuleWeb, 8080}}) {
 		t.Fatal("partial close changed the refused or foreign rule")
+	}
+}
+
+func TestPortsRuleIDs_TotalFailure(t *testing.T) {
+	w := newPortsIDWorld()
+	w.refuseOpenRange = "8081:8081"
+	reg, _ := sgRegistryOver(t, w)
+	open := callPortsForIDs(t, reg, "open_ports", "error", 8081)
+	assertPortsRuleIDs(t, open, "created_rules")
+	for _, key := range []string{"error", "failed", "failures"} {
+		if !slices.Contains(marked(open), key) {
+			t.Errorf("error open_ports %s missing from _untrusted: %v", key, open)
+		}
+	}
+
+	w.refuseOpenRange = ""
+	callPortsForIDs(t, reg, "open_ports", "ok", 8080)
+	created := w.groupRules(t, sgOtherGroup)
+	if len(created) != 1 {
+		t.Fatal(created)
+	}
+	w.refuseDeleteID = created[0].ID
+	closeAnswer := callPortsForIDs(t, reg, "close_ports", "error", 8080)
+	assertPortsRuleIDs(t, closeAnswer, "deleted_rules")
+	for _, key := range []string{"error", "failed", "failures"} {
+		if !slices.Contains(marked(closeAnswer), key) {
+			t.Errorf("error close_ports %s missing from _untrusted: %v", key, closeAnswer)
+		}
+	}
+	if !slices.Equal(w.groupRules(t, sgOtherGroup), created) || !slices.Equal(w.groupRules(t, sgZoneGroup), []portRuleChange{{sgRuleWeb, 8080}}) {
+		t.Fatal("failed close changed rules")
 	}
 }
 

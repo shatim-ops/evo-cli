@@ -414,7 +414,10 @@
     }
   },
   "secret_add_version": {
-    "destructive": false
+    "destructive": false,
+    "creates": {
+      "none": "a version of a secret that is already there; it goes with the secret"
+    }
   },
   "secret_create": {
     "destructive": false,

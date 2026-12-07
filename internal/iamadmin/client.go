@@ -313,7 +313,9 @@ type StatusError struct {
 	Msg    string
 }
 
-func (e *StatusError) Error() string { return fmt.Sprintf("iam API %d: %s", e.Status, e.Msg) }
+func (e *StatusError) cloud() error  { return clierrors.Cloud("iam", e.Status, e.Msg) }
+func (e *StatusError) Error() string { return e.cloud().Error() }
+func (e *StatusError) Unwrap() error { return e.cloud() }
 
 // StatusOf is the status of err's answer, 0 when err is no answer of the API.
 func StatusOf(err error) int {
@@ -335,11 +337,11 @@ func apiError(status int, body []byte) error {
 	}
 	se := &StatusError{Status: status, Msg: msg}
 	if status == http.StatusTooManyRequests {
-		return clierrors.Wrap(clierrors.CodeAPIRateLimited,
-			i18n.Tf("iam API %d: %s", "iam API %d: %s", status, msg), i18n.T("Retry in a minute.", "Повторите через минуту."), se)
+		return clierrors.Wrap(clierrors.CodeAPIRateLimited, se.Error(),
+			i18n.T("Retry in a minute.", "Повторите через минуту."), se)
 	}
 	if status == http.StatusForbidden {
-		return clierrors.Wrap(clierrors.CodeAPIError, i18n.Tf("iam API %d: %s", "iam API %d: %s", status, msg),
+		return clierrors.Wrap(clierrors.CodeAPIError, se.Error(),
 			i18n.T("The role does not let it do this in IAM.", "Роль не даёт сделать это в IAM."), se)
 	}
 	// Any other status: «iam API <status>: …», whose reason the status, or

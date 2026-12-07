@@ -8,6 +8,8 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"net/http"
+	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -88,18 +90,29 @@ func vmInterfaces(ctx context.Context, eng *engine.Engine, id string, once bool)
 }
 
 // notChecked is a check evo could not make, with why: the reason of the
-// read that failed, in evo's words — a refusal of IAM by its name.
+// read that failed, in evo's words — never raw error text or secrets, and
+// a refusal of IAM by its name.
 func notChecked(check string, err error) map[string]any {
-	why := i18n.Tf("Cloud.ru did not answer the read (%s)", "Cloud.ru не ответил на чтение (%s)", clierrors.Reason(err))
+	reason := clierrors.Reason(err)
+	why := i18n.Tf("Cloud.ru did not answer the read (%s)", "Cloud.ru не ответил на чтение (%s)", reason)
 	var ce *clierrors.CLIError
+	var se *provision.StatusError
 	switch {
-	case stderrors.As(err, &ce) && ce.Code == clierrors.CodeAuthFailed:
+	case (stderrors.As(err, &ce) && ce.Code == clierrors.CodeAuthFailed) || (stderrors.As(err, &se) && se.Status == http.StatusForbidden):
+		if reason == clierrors.ReasonGeneral {
+			reason = clierrors.CodeAuthFailed
+		}
 		why = i18n.T("the key has no role to read it (IAM, 403)", "у ключа нет роли на это чтение (IAM, 403)")
 	case stderrors.Is(err, context.DeadlineExceeded):
 		why = i18n.T("the read ran out of its time limit; diagnose reads it with the usual repeats",
 			"чтение не уложилось в свой предел времени; diagnose читает его с обычными повторами")
+	case (stderrors.As(err, &ce) && ce.Code == clierrors.CodeAPIError) || stderrors.As(err, &se):
+		if reason == clierrors.ReasonGeneral {
+			reason = clierrors.CodeAPIError
+		}
+		why = i18n.Tf("Cloud.ru returned an API error for this read (%s)", "Cloud.ru вернул ошибку API при этом чтении (%s)", reason)
 	}
-	return map[string]any{"check": check, "reason": clierrors.Reason(err), "why": why}
+	return map[string]any{"check": check, "reason": reason, "why": why}
 }
 
 // interfaceGroups are the groups of in as an answer names them.
@@ -234,15 +247,10 @@ func vmDiagnosis(ctx context.Context, eng *engine.Engine, det *provision.VMDetai
 		groups = append(groups, row)
 	}
 
-	// Exposure: facts, no judgement and no next step (У4). A rule from a
-	// group lets in that group's interfaces, and a rule with no source is
-	// not judged (sgrules.OpenToInternet): said, not counted.
-	exposure := map[string]any{
-		"open_to_internet": orEmpty(internet),
-		"port_22":          orEmpty(port22),
-		"not_counted": i18n.T("a rule whose source is a security group lets in only that group's interfaces, and a rule that names no source is not judged: neither is counted as open to the internet",
-			"правило с группой-источником пускает только интерфейсы этой группы, правило без источника не оценивается: ни то ни другое не считается открытым в интернет"),
-	}
+	// Exposure: facts, no judgement and no next step (У4). When the interface
+	// list or rules could not be read, mark exposure as not_checked/incomplete
+	// so callers distinguish unknown exposure from confirmed zero open ports.
+	exposure, missing, includeGroups := vmExposure(internet, port22, missing, listed)
 
 	result := checkOK
 	for _, c := range checks {
@@ -258,7 +266,70 @@ func vmDiagnosis(ctx context.Context, eng *engine.Engine, det *provision.VMDetai
 	if len(missing) > 0 && result == checkOK {
 		result = resultIncomplete
 	}
-	return map[string]any{"checks": checks, "exposure": exposure, "result": result, "security_groups": orEmpty(groups)}, missing
+	findings := map[string]any{"checks": checks, "exposure": exposure, "result": result}
+	if includeGroups {
+		findings["security_groups"] = orEmpty(groups)
+	}
+	return findings, missing
+}
+
+// vmExposure builds the exposure section of vm_get diagnose and records
+// port-check incompleteness when the interface list or security group rules
+// could not be read.
+func vmExposure(internet, port22, missing []map[string]any, listed map[string]*provision.Interface) (map[string]any, []map[string]any, bool) {
+	notCounted := i18n.T("a rule whose source is a security group lets in only that group's interfaces, and a rule that names no source is not judged: neither is counted as open to the internet",
+		"правило с группой-источником пускает только интерфейсы этой группы, правило без источника не оценивается: ни то ни другое не считается открытым в интернет")
+	if reason, failed := missingCheckReason(missing, "interfaces"); failed && listed == nil {
+		missing = append(missing, map[string]any{
+			"check":  "ports",
+			"reason": reason,
+			"why": i18n.T("open ports and security groups were not checked because the interface list could not be read",
+				"открытые порты и группы безопасности не проверены: не удалось прочитать список интерфейсов"),
+		})
+		return map[string]any{
+			"status":      "not_checked",
+			"not_checked": true,
+			"why": i18n.T("open ports were not checked because the interface list could not be read; port lists are omitted so unknown exposure is not mistaken for no open ports",
+				"открытые порты не проверены из-за ошибки чтения списка интерфейсов; списки портов опущены, чтобы неизвестный доступ не путать с подтверждённым отсутствием открытых портов"),
+			"not_counted": notCounted,
+		}, missing, false
+	}
+	if hasIncompletePortChecks(missing) {
+		return map[string]any{
+			"status":           resultIncomplete,
+			"not_checked":      true,
+			"why":              i18n.T("not all interfaces or security group rules were read; open_to_internet and port_22 reflect only the rules that were checked", "прочитаны не все интерфейсы или правила групп безопасности; open_to_internet и port_22 отражают только проверенные правила"),
+			"open_to_internet": orEmpty(internet),
+			"port_22":          orEmpty(port22),
+			"not_counted":      notCounted,
+		}, missing, true
+	}
+	return map[string]any{
+		"status":           "checked",
+		"open_to_internet": orEmpty(internet),
+		"port_22":          orEmpty(port22),
+		"not_counted":      notCounted,
+	}, missing, true
+}
+
+func missingCheckReason(missing []map[string]any, check string) (string, bool) {
+	for _, entry := range missing {
+		if entry["check"] == check {
+			reason, _ := entry["reason"].(string)
+			return reason, true
+		}
+	}
+	return "", false
+}
+
+func hasIncompletePortChecks(missing []map[string]any) bool {
+	for _, entry := range missing {
+		check, _ := entry["check"].(string)
+		if check == "interfaces" || strings.HasPrefix(check, "security_groups:") || strings.HasPrefix(check, "rules:") {
+			return true
+		}
+	}
+	return false
 }
 
 // vmRule is a rule of a group as the diagnosis names it.

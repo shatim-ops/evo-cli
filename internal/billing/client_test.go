@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // consumptionServer answers /v2/consumption with two pages (the second by
@@ -102,10 +103,21 @@ func TestConsumption_ProjectForbidden(t *testing.T) {
 	if !errors.As(err, &ce) || ce.Code != clierrors.CodeAPIError || !strings.Contains(ce.Hint, "platform.project.admin") || !strings.Contains(ce.Hint, DocAPIStart) {
 		t.Errorf("err %v", err)
 	}
+	oldLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(oldLang) })
+
 	srv, _ = consumptionServer(t, 400)
+	i18n.SetLang(i18n.EN)
 	_, err = New("tok", "", "", srv.URL).WithProject("p-1").Consumption(context.Background(), "a", "b")
-	if err == nil || errors.As(err, &ce) || !strings.Contains(err.Error(), "billing API 400: denied") {
-		t.Errorf("400: %v", err)
+	var cloudErr *clierrors.CloudError
+	if err == nil || errors.As(err, &ce) || !errors.As(err, &cloudErr) ||
+		cloudErr.Service != "billing" || cloudErr.Status != 400 || cloudErr.Body != "denied" ||
+		!strings.Contains(err.Error(), "billing API 400: denied") {
+		t.Errorf("400 EN: %v", err)
+	}
+	i18n.SetLang(i18n.RU)
+	if !strings.Contains(err.Error(), "Cloud.ru отклонил запрос (billing API 400). Ответ облака: «denied»") {
+		t.Errorf("400 RU: %v", err)
 	}
 }
 

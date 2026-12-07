@@ -353,6 +353,27 @@ func TestApplyWait_TheToolsOwnWait(t *testing.T) {
 	}
 }
 
+// TestToolsCall_RegionScope verifies that global --region (Compute AZ UUID)
+// reaches Compute tools via applyScopeFlags without leaking into S3's
+// s3_bucket_create.region (which is an S3 region like ru-central-1).
+func TestToolsCall_RegionScope(t *testing.T) {
+	withS3World(t)
+	out, errOut, code := execCLI(t, "tools", "call", "s3_bucket_create", "--arg", "bucket=bk1", "--region", parityVM, "--json")
+	if code != clerrors.ExitConfirmationRequired {
+		t.Fatalf("s3_bucket_create --region: exit %d, out %q err %q", code, out, errOut)
+	}
+	if strings.Contains(out, parityVM) {
+		t.Errorf("s3_bucket_create leaked Compute --region UUID into S3 bucket preview: %s", out)
+	}
+
+	withParityWorld(t)
+	t.Setenv("CLOUDRU_REGION", "")
+	out, errOut, code = execCLI(t, "tools", "call", "provision", "--arg", "name=web-new", "--region", pvZone, "--dry-run", "--json")
+	if code != 0 || !strings.Contains(out, pvZone) {
+		t.Errorf("provision --region: exit %d, want zone %s in preview, out %q err %q", code, pvZone, out, errOut)
+	}
+}
+
 // A tool error without a hint prints no "hint" key in --json, not "hint":""
 // (QA r4 Q10); the other keys stay.
 func TestToolError_JSONWithoutHint(t *testing.T) {
