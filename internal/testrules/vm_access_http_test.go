@@ -24,6 +24,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
@@ -65,6 +66,9 @@ func TestVMAccessHTTP(t *testing.T) {
 			t.Setenv(config.EnvConfigDir, filepath.Join(root, "config"))
 			var oracle, log bytes.Buffer
 			cloud := &vmAccessHTTPCloud{accessTransport: accessTransport{scenario: "http", oracle: &oracle}}
+			prevBase := httpretry.DefaultBase
+			httpretry.DefaultBase = cloud
+			t.Cleanup(func() { httpretry.DefaultBase = prevBase })
 			adapter := provision.NewCloudRuAdapter(&http.Client{Transport: cloud}, "https://example.invalid")
 			srv := mcp.New(func(map[string]any) (*engine.Engine, error) {
 				return &engine.Engine{
@@ -256,6 +260,9 @@ func TestVMAccessHTTP_DeployApply(t *testing.T) {
 
 			var oracle, log bytes.Buffer
 			cloud := &vmAccessHTTPCloud{accessTransport: accessTransport{scenario: "http", oracle: &oracle}}
+			prevBase := httpretry.DefaultBase
+			httpretry.DefaultBase = cloud
+			t.Cleanup(func() { httpretry.DefaultBase = prevBase })
 			adapter := provision.NewCloudRuAdapter(&http.Client{Transport: cloud}, "https://example.invalid")
 			srv := mcp.New(func(map[string]any) (*engine.Engine, error) {
 				return &engine.Engine{
