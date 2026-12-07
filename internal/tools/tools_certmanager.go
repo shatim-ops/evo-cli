@@ -81,7 +81,8 @@ func (s *Registry) planCertIssueLE(ctx context.Context, args map[string]any) (*P
 			return taken, true
 		}
 		op, err := cli.IssueLetsEncrypt(ctx, name, stringArg(args, "description"), dnsNames)
-		if id, _ := op["id"].(string); err != nil || id == "" {
+		opID, _ := op["id"].(string)
+		if err != nil || opID == "" {
 			if err == nil {
 				err = noID("operation")
 			}
@@ -90,6 +91,7 @@ func (s *Registry) planCertIssueLE(ctx context.Context, args map[string]any) (*P
 		// Async: return the operation; the caller polls cert_operation until done.
 		out := map[string]any{"status": "issuing", "note": i18n.T("Let's Encrypt issuance is async — poll cert_operation with this operation id until done=true. Domains must have delegated zones in Evolution DNS.",
 			"Сертификат Let's Encrypt выпускается асинхронно — опрашивайте evo cert operation с id этой операции до done=true. Зоны доменов должны быть делегированы в Evolution DNS."), "operation": op}
+		nextStep(out, "cert_operation", map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
 		// The operation does not name the certificate; the list does, at once
 		// (fault matrix, process audit 1.2.1).
 		if items, err := list(ctx); err == nil {
@@ -191,7 +193,13 @@ func (s *Registry) planCertRenew(ctx context.Context, args map[string]any) (*Pla
 		if err != nil {
 			return errResult(err), true
 		}
-		return toJSON(map[string]any{"status": "renewing", "operation": op}), false
+		out := map[string]any{"status": "renewing", "operation": op}
+		if opID, _ := op["id"].(string); opID != "" {
+			nextStep(out, "cert_operation", map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
+		} else {
+			nextStep(out, "cert_get", map[string]any{"id": id})
+		}
+		return toJSON(out), false
 	}}, nil
 }
 

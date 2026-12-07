@@ -177,7 +177,8 @@ var finding01 = map[string]bool{"pg_create": true, "kafka_create": true, "redis_
 // whose answer no longer goes on fails it too.
 var madeRepeatCreates = map[string]bool{"pg_create": true, "kafka_create": true, "redis_create": true, "k8s_create": true,
 	"k8s_add_nodepool": true, "lb_create": true, "ar_create": true, "vpc_create": true, "tg_create": true, "pg_backup_create": true,
-	"subnet_create": true, "snat_create": true, "disk_create": true, "dns_zone_create": true, "dns_record_create": true, "vpc_route_create": true}
+	"subnet_create": true, "snat_create": true, "disk_create": true, "dns_zone_create": true, "dns_record_create": true, "vpc_route_create": true,
+	"cert_issue_le": true, "image_create": true}
 
 // madeRepeatPending are the creates whose answer goes on, not yet in the
 // «Миграция» of D113, with the line of the plan that brings them there.

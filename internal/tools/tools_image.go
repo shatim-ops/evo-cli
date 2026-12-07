@@ -172,7 +172,8 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 
 		img, err := eng.Cloud.CreateImage(ctx, req)
-		if id, _ := img["id"].(string); err != nil || id == "" {
+		id, _ := img["id"].(string)
+		if err != nil || id == "" {
 			if err == nil {
 				err = noID("image")
 			}
@@ -182,14 +183,16 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 		// service answers goes out without it, as image_get shows it
 		// (secretsent).
 		delete(img, "user_data_template")
-		return toJSON(map[string]any{
+		out := map[string]any{
 			"status": "building",
 			"image":  img,
 			"note": i18n.T("Image build is queued, not finished: it runs at roughly 0.7 GB per minute. "+
 				"Poll image_get until it reports ready=true before booting from it.",
 				"Сборка образа поставлена в очередь и ещё не завершена: она идёт со скоростью примерно 0,7 ГБ в минуту. "+
 					"Прежде чем создавать из образа ВМ, дождитесь ready=true в evo image get."),
-		}), false
+		}
+		nextStep(out, "image_get", map[string]any{"image_id": id})
+		return toJSON(out), false
 	}}, nil
 }
 

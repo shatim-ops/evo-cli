@@ -68,13 +68,7 @@ var statusOver = map[string]bool{
 // 1.9, «Сроки храповиков «к 1.7–1.9»», #1590 question 19 (c)); release plan
 // 1.9, «Инварианты до новых изменяющих операций», Н3; R-17: next_tool and
 // next_args are additive, not breaking).
-var noNextStep = map[string]string{
-	"ca_deploy":        "deploying, operation_id",
-	"cert_issue_le":    "issuing, no operation_id",
-	"cert_renew":       "renewing, no operation_id",
-	"image_create":     "building, no operation_id",
-	"vpc_route_delete": "deleting, operation_id: next is vpc_operation",
-}
+var noNextStep = map[string]string{}
 
 // resourceStateNamed are the creates whose answer, while the cloud makes
 // the resource, names its state now (resource_status), beside the step
@@ -92,14 +86,21 @@ var resourceStateNamed = map[string]bool{
 // is the backlog of 1.10).
 var afterOperation = map[string]string{"pg_backup_create": "pg_backups", "k8s_add_addon": "k8s_kubectl"}
 
+type nextStepToolInfo struct {
+	group    string
+	mutating bool
+}
+
 // nextStepProblem reads the answer of a change that is going on: "" when
 // it names the machine's next step (D69, nextStep), else what is wrong.
-// One rule for the two ways the platform reports a change: with an
-// operation — the next step is the service's *_operation with the id of
-// the answer; without one (a VM's power: 204 and no id, D99) — the tool
-// itself, whose repeat reads the state and waits without a write, or a
-// tool that only reads.
-func nextStepProblem(tool string, answer map[string]any, registry map[string]bool) string {
+// One rule for the ways the platform reports a change: with an operation
+// when the service group has an *_operation tool — the next step is that
+// *_operation with the id of the answer; with an operation when the
+// service has no *_operation tool (Container Apps) — a read-only tool of
+// the same group; without one (a VM's power: 204 and no id, D99) — the
+// tool itself, whose repeat reads the state and waits without a write, or
+// a tool that only reads.
+func nextStepProblem(tool string, answer map[string]any, registry map[string]nextStepToolInfo, groupOp map[string]bool) string {
 	next, _ := answer["next_tool"].(string)
 	args, _ := answer["next_args"].(map[string]any)
 	switch {
@@ -108,20 +109,29 @@ func nextStepProblem(tool string, answer map[string]any, registry map[string]boo
 	case len(args) == 0:
 		return "names next_tool " + next + " without next_args"
 	}
-	mutating, known := registry[next]
+	nextInfo, known := registry[next]
 	if !known {
 		return "names next_tool " + next + ", which is not a tool of the registry"
 	}
 	if op, _ := answer["operation_id"].(string); op != "" {
-		if !strings.HasSuffix(next, "_operation") {
-			return fmt.Sprintf("has operation_id, and its next_tool is %s, not the read of the operation (*_operation)", next)
+		if groupOp[registry[tool].group] {
+			if !strings.HasSuffix(next, "_operation") {
+				return fmt.Sprintf("has operation_id, and its next_tool is %s, not the read of the operation (*_operation)", next)
+			}
+			if args["operation_id"] != op {
+				return fmt.Sprintf("next_args.operation_id is %v, the answer's operation_id is %s", args["operation_id"], op)
+			}
+			return ""
 		}
-		if args["operation_id"] != op {
-			return fmt.Sprintf("next_args.operation_id is %v, the answer's operation_id is %s", args["operation_id"], op)
+		if nextInfo.mutating {
+			return fmt.Sprintf("has operation_id and group %s has no *_operation tool, yet next_tool %s mutates the cloud: must be a read tool of the same group", registry[tool].group, next)
+		}
+		if nextInfo.group != registry[tool].group {
+			return fmt.Sprintf("has operation_id and group %s has no *_operation tool, yet next_tool %s is in group %s", registry[tool].group, next, nextInfo.group)
 		}
 		return ""
 	}
-	if mutating && next != tool {
+	if nextInfo.mutating && next != tool {
 		return "names next_tool " + next + ", another tool that changes the cloud: the next step of a change going on is the same call or a read"
 	}
 	return ""
@@ -134,9 +144,13 @@ func nextStepProblem(tool string, answer map[string]any, registry map[string]boo
 func TestProgress_ChangeGoingOnNamesTheNextStep(t *testing.T) {
 	w, fake := withJSONWorld(t)
 	cases, _, _ := jsonCases(t)
-	registry := map[string]bool{}
+	registry := map[string]nextStepToolInfo{}
+	groupOp := map[string]bool{}
 	for _, tl := range newRegistry().Tools() {
-		registry[tl.Name] = tl.Mutating
+		registry[tl.Name] = nextStepToolInfo{group: tl.Group, mutating: tl.Mutating}
+		if strings.HasSuffix(tl.Name, "_operation") {
+			groupOp[tl.Group] = true
+		}
 	}
 	found := map[string]string{}
 	goingOn := 0
@@ -157,7 +171,7 @@ func TestProgress_ChangeGoingOnNamesTheNextStep(t *testing.T) {
 		case statusOver[status] || strings.HasPrefix(status, "already_"):
 		case statusGoingOn[status]:
 			goingOn++
-			if problem := nextStepProblem(c.tool.Name, answer, registry); problem != "" {
+			if problem := nextStepProblem(c.tool.Name, answer, registry, groupOp); problem != "" {
 				found[c.tool.Name] = fmt.Sprintf("status %s, %s", status, problem)
 			}
 			// A create of the database and Kubernetes services names the

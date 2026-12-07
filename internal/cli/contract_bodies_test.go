@@ -5,17 +5,35 @@
 package cli
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/login"
+	"github.com/shatim-ops/evo-cli/internal/loginworld"
+	"github.com/shatim-ops/evo-cli/internal/mk8s"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // inventoryHosts are the hosts of the JSON world whose first label is not
 // the name of the service in scripts/api-contract.json.
-var inventoryHosts = map[string]string{}
+var inventoryHosts = map[string]string{
+	"id.cloud.ru": "oidc",
+}
 
 // bodiesNotInInventory are the fields of request bodies known to be sent and
 // not listed in scripts/api-contract.json: "METHOD service path: field" →
@@ -32,18 +50,7 @@ var bodiesNotInInventory = map[string]string{}
 // body comes with a case of the world that sends it. Closes by 1.10: the
 // bodies of the worlds of internal/login and internal/auth join the check
 // (backlog of the process, docs/internal/audits/process-handoff.md).
-var bodiesNotSent = map[string]string{
-	"POST compute /api/v1/projects/{project_id}/price-calculation":   "the price of a preview: no case with consent sends it as a write of the JSON world",
-	"POST dns /v1/privateRecordsSole":                                "no case of the JSON world creates a private record",
-	"POST dns /v1/privateZones":                                      "no case of the JSON world creates a private zone",
-	"POST iam /api/v1/auth/token":                                    "the exchange of the key for a token: the worlds of internal/auth, not the JSON world",
-	"POST iam /api/v1/permissions/bulk-evaluate":                     "evo login checks the permissions (internal/iamadmin): the world of internal/login",
-	"POST iam /api/v2/serviceAccounts":                               "evo login makes the service account: the world of internal/login",
-	"POST iam /api/v2/serviceAccounts/{serviceAccountId}/accessKeys": "evo login makes the key: the world of internal/login",
-	"POST iam /api/v3/permissions":                                   "evo login grants the role: the world of internal/login",
-	"POST oidc /auth/system/openid/token":                            "the exchange of a code or a refresh token: the worlds of internal/auth and internal/login",
-	"PUT iam /api/v3/permissions/{permissionId}":                     "evo login grants the role: the world of internal/login",
-}
+var bodiesNotSent = map[string]string{}
 
 // inventoryRequest is a request of scripts/api-contract.json: the segments
 // of its path and the fields of its body.
@@ -124,6 +131,38 @@ func bodyFields(v any, prefix string, out map[string]bool) {
 	}
 }
 
+// parseSentBody extracts the field names from a recorded request body:
+// JSON objects/arrays, or application/x-www-form-urlencoded forms (OIDC token
+// exchanges). Returns ok=false for empty bodies or raw uploads.
+func parseSentBody(body string) (map[string]bool, bool) {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return nil, false
+	}
+	var parsed any
+	if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+		raw := map[string]bool{}
+		bodyFields(parsed, "", raw)
+		fields := make(map[string]bool, len(raw))
+		for f := range raw {
+			// A body that is a list (POST vms) sends the fields of
+			// its items: the inventory names them without the list.
+			fields[strings.TrimPrefix(f, "[].")] = true
+		}
+		return fields, true
+	}
+	if strings.Contains(trimmed, "=") && !strings.ContainsAny(trimmed, "\r\n{[<") {
+		if vals, err := url.ParseQuery(trimmed); err == nil && len(vals) > 0 {
+			fields := make(map[string]bool, len(vals))
+			for k := range vals {
+				fields[k] = true
+			}
+			return fields, true
+		}
+	}
+	return nil, false
+}
+
 // listed reports whether the inventory names field: itself, or an object
 // or a list it is inside of (the inventory names a free-form object —
 // labels, metadata — once, not by its keys).
@@ -136,6 +175,314 @@ func listed(inventory []string, field string) bool {
 	return false
 }
 
+// pickInventoryEntry picks the inventory entry matching a sent request. When
+// scripts/api-contract.json lists two distinct body schemas for the same
+// METHOD + service + path (POST oidc /auth/system/openid/token: client
+// credentials vs authorization code), it selects the schema that covers the
+// sent fields so both entries are independently validated and must be seen.
+func pickInventoryEntry(matches []*inventoryRequest, fields map[string]bool, seen map[*inventoryRequest]bool) *inventoryRequest {
+	if len(matches) == 1 {
+		return matches[0]
+	}
+	best := matches[0]
+	bestUnlisted := len(fields) + 1
+	bestCovered := -1
+	for _, e := range matches {
+		unlisted, covered := 0, 0
+		for f := range fields {
+			if listed(e.body, f) {
+				covered++
+			} else {
+				unlisted++
+			}
+		}
+		better := unlisted < bestUnlisted ||
+			(unlisted == bestUnlisted && covered > bestCovered) ||
+			(unlisted == bestUnlisted && covered == bestCovered && !seen[e] && seen[best])
+		if better {
+			best, bestUnlisted, bestCovered = e, unlisted, covered
+		}
+	}
+	return best
+}
+
+type contractWrite struct {
+	source string
+	write  string
+}
+
+type contractLoginStore struct{}
+
+func (contractLoginStore) Profile(login.Audience) string           { return "default" }
+func (contractLoginStore) Previous(login.Audience) *login.Previous { return nil }
+func (contractLoginStore) Save(login.Audience, login.Saved) error  { return nil }
+
+type recordingTransport struct {
+	mu      sync.Mutex
+	base    http.RoundTripper
+	rewrite func(*http.Request) string // optional Cloud.ru host override for local loginworld
+	writes  []string
+}
+
+func (rt *recordingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		var body []byte
+		if r.Body != nil {
+			body, _ = io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		host := r.URL.Host
+		if rt.rewrite != nil {
+			if h := rt.rewrite(r); h != "" {
+				host = h
+			}
+		}
+		rt.mu.Lock()
+		rt.writes = append(rt.writes, r.Method+" "+host+r.URL.Path+"?"+r.URL.RawQuery+" "+string(body))
+		rt.mu.Unlock()
+	}
+	return rt.base.RoundTrip(r)
+}
+
+// extraContractWrites exercises real client and tool code for the Cloud.ru
+// requests that the standard parity JSON cases do not send: compute price
+// calculation, private DNS zone/record creation, IAM token exchange, OIDC
+// client-credentials & authorization-code exchanges, and evo login IAM writes.
+func extraContractWrites(t *testing.T, w parityWorld, fake *jsonFake) []contractWrite {
+	t.Helper()
+	var out []contractWrite
+	ctx := context.Background()
+
+	// 1. Compute price-calculation via internal/deployplan + internal/provision.
+	{
+		rec := &recordingTransport{
+			base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				rw := httptest.NewRecorder()
+				rw.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(rw, `{"total_price_hour":1.5,"total_price_month":1080}`)
+				return rw.Result(), nil
+			}),
+		}
+		cloud := provision.NewCloudRuAdapter(&http.Client{Transport: rec}, "")
+		cloud.SetToken("contract-token")
+		if _, err := deployplan.QuoteVM(ctx, cloud, deployplan.PriceInput{
+			ProjectID: parityVM,
+			VM: deployplan.VMSpec{
+				Flavor: deployplan.FlavorSpec{ID: parityVM},
+				Image:  deployplan.RefSpec{ID: pvImage},
+				Disk:   deployplan.DiskSpec{TypeID: parityVM, SizeGB: 10},
+			},
+			PublicIP: true,
+		}); err != nil {
+			t.Fatalf("deployplan.QuoteVM: %v", err)
+		}
+		for _, wr := range rec.writes {
+			out = append(out, contractWrite{source: "deployplan.QuoteVM", write: wr})
+		}
+	}
+
+	// 2. Private DNS zone & private DNS record via real dns_zone_create and
+	// dns_record_create tools in the JSON world.
+	{
+		prevExtra := w.rt.extra
+		privZoneCreated := false
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "dns.api.cloud.ru" {
+				fake.record(r)
+				rw := httptest.NewRecorder()
+				rw.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/dnsServers":
+					_, _ = io.WriteString(rw, `{"servers":[{"vpcId":"`+parityVM+`"}]}`)
+					return rw.Result(), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/privateZones":
+					if privZoneCreated {
+						_, _ = io.WriteString(rw, `{"zones":[{"id":"`+parityVM+`","name":"priv-zone","domain":"priv.example.com.","state":"ACTIVE"}]}`)
+					} else {
+						_, _ = io.WriteString(rw, `{"zones":[]}`)
+					}
+					return rw.Result(), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/privateZones/"+parityVM:
+					_, _ = io.WriteString(rw, `{"id":"`+parityVM+`","name":"priv-zone","domain":"priv.example.com.","state":"ACTIVE"}`)
+					return rw.Result(), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/privateRecordsSole":
+					_, _ = io.WriteString(rw, `{"records":[]}`)
+					return rw.Result(), nil
+				case r.Method == http.MethodPost && r.URL.Path == "/v1/privateZones":
+					privZoneCreated = true
+					_, _ = io.WriteString(rw, jsonOp)
+					return rw.Result(), nil
+				case r.Method == http.MethodPost && r.URL.Path == "/v1/privateRecordsSole":
+					_, _ = io.WriteString(rw, jsonOp)
+					return rw.Result(), nil
+				}
+			}
+			return prevExtra(r)
+		}
+		reg := newRegistry()
+		for _, call := range []struct {
+			tool string
+			args map[string]any
+		}{
+			{"dns_zone_create", map[string]any{
+				"name": "priv-zone", "domain": "priv.example.com.", "type": "private",
+				"vpc_id": parityVM, "description": "internal", "confirmed": true,
+			}},
+			{"dns_record_create", map[string]any{
+				"zone_id": parityVM, "type": "private", "name": "app",
+				"record_type": "a", "value": "192.0.2.10", "ttl": float64(300), "confirmed": true,
+			}},
+		} {
+			fake.reset()
+			tl, ok := reg.Lookup(call.tool)
+			if !ok {
+				t.Fatalf("registry missing %s", call.tool)
+			}
+			text, isErr := tl.Handler(ctx, call.args)
+			if isErr {
+				t.Fatalf("%s failed: %s", call.tool, text)
+			}
+			for _, wr := range fake.takeWrites() {
+				out = append(out, contractWrite{source: call.tool, write: wr})
+			}
+		}
+		w.rt.extra = prevExtra
+	}
+
+	// 3. IAM key→token exchange via internal/auth.
+	{
+		rec := &recordingTransport{
+			base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				rw := httptest.NewRecorder()
+				rw.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(rw, `{"access_token":"contract-iam-token","expires_in":3600}`)
+				return rw.Result(), nil
+			}),
+		}
+		prov := auth.NewIAMProvider(auth.Credentials{KeyID: "contract-key", Secret: "contract-secret"}, &http.Client{Transport: rec}, nil)
+		if _, err := prov.Token(ctx); err != nil {
+			t.Fatalf("auth.IAMProvider.Token: %v", err)
+		}
+		for _, wr := range rec.writes {
+			out = append(out, contractWrite{source: "auth.IAMProvider", write: wr})
+		}
+	}
+
+	// 4. OIDC client-credentials exchange via internal/mk8s.
+	{
+		rec := &recordingTransport{
+			base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				rw := httptest.NewRecorder()
+				rw.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(rw, `{"access_token":"contract-oidc-token","id_token":"contract-id-token"}`)
+				return rw.Result(), nil
+			}),
+		}
+		prevBase := httpretry.DefaultBase
+		httpretry.DefaultBase = rec
+		_, err := mk8s.FetchOIDCToken(ctx, auth.OIDCTokenURL, "contract-key", "contract-secret")
+		httpretry.DefaultBase = prevBase
+		if err != nil {
+			t.Fatalf("mk8s.FetchOIDCToken: %v", err)
+		}
+		for _, wr := range rec.writes {
+			out = append(out, contractWrite{source: "mk8s.FetchOIDCToken", write: wr})
+		}
+	}
+
+	// 5. evo login (internal/login + internal/iamadmin + internal/auth) on
+	// loginworld: fresh account with RoleCollision covers bulk-evaluate,
+	// serviceAccounts POST, permissions POST (both roleName and roleId),
+	// accessKeys POST, auth/token POST, and OIDC authorization_code POST;
+	// PermShorter covers permissions PUT.
+	stateRe := regexp.MustCompile(`name="state" value="([^"]+)"`)
+	consentRe := regexp.MustCompile(`name="consent" value="([^"]+)"`)
+	for _, run := range []struct {
+		name     string
+		variant  loginworld.Variant
+		audience login.Audience
+	}{
+		{"login(fresh+role-collision)", loginworld.Variant{AnyLoopbackPort: true, RoleCollision: true}, login.ForAgent},
+		{"login(extend-permission)", loginworld.Variant{AnyLoopbackPort: true, Perm: loginworld.PermShorter}, login.ForMe},
+	} {
+		lw := loginworld.New(t, run.variant)
+		lwURL, err := url.Parse(lw.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rewriteHost := func(r *http.Request) string {
+			if r.URL.Host != lwURL.Host {
+				return ""
+			}
+			if strings.HasPrefix(r.URL.Path, "/auth/") {
+				return "id.cloud.ru"
+			}
+			return "iam.api.cloud.ru"
+		}
+		baseTransport := lw.Client().Transport
+		if baseTransport == nil {
+			baseTransport = http.DefaultTransport
+		}
+		rec := &recordingTransport{base: baseTransport, rewrite: rewriteHost}
+
+		prevBase := httpretry.DefaultBase
+		httpretry.DefaultBase = rec
+		aud := run.audience
+		cfg := login.Default(func(string, string) {}, func(authURL string) error {
+			go func() {
+				c := lw.Client()
+				resp, err := c.Get(authURL)
+				if err != nil {
+					return
+				}
+				resp.Body.Close()
+				cb, _ := url.Parse(resp.Header.Get("Location"))
+				resp, err = c.Get(cb.String())
+				if err != nil {
+					return
+				}
+				page, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				sm, cm := stateRe.FindSubmatch(page), consentRe.FindSubmatch(page)
+				if sm == nil || cm == nil {
+					return
+				}
+				r, err := c.PostForm("http://"+cb.Host+"/grant", url.Values{
+					"state":    {string(sm[1])},
+					"consent":  {string(cm[1])},
+					"project":  {loginworld.Project},
+					"audience": {string(aud)},
+					"ttl":      {"7"},
+				})
+				if err == nil {
+					r.Body.Close()
+				}
+			}()
+			return nil
+		})
+		cfg.Issuer = lw.Issuer
+		cfg.OrgBase = lw.URL
+		cfg.AdminBase = lw.URL
+		cfg.KeyToken = lw.URL + "/api/v1/auth/token"
+		cfg.Trusted = func(u string) bool { return strings.HasPrefix(u, lw.URL+"/") }
+		cfg.HTTP = &http.Client{Timeout: 10 * time.Second, Transport: rec, CheckRedirect: lw.Client().CheckRedirect}
+		cfg.Ports = []int{0}
+		cfg.Now = time.Now
+		cfg.LockPath = t.TempDir() + "/login.lock"
+
+		_, loginErr := login.Login(ctx, cfg, login.Choice{For: aud, Days: 7}, contractLoginStore{})
+		httpretry.DefaultBase = prevBase
+		if loginErr != nil {
+			t.Fatalf("%s: login.Login: %v", run.name, loginErr)
+		}
+		for _, wr := range rec.writes {
+			out = append(out, contractWrite{source: run.name, write: wr})
+		}
+	}
+
+	return out
+}
+
 // TestContract_WorldBodiesInTheInventory keeps the fields evo sends in the
 // inventory of its requests (owner's decision 11.11, Н2). The check of the
 // inventory against the specifications of Cloud.ru (scripts/api-contract-
@@ -143,9 +490,11 @@ func listed(inventory []string, field string) bool {
 // field the code sends and the inventory does not name is checked against
 // nothing — not that the platform has it, nor its impact on the price. The
 // bodies are those of the JSON world: every command and tool with a case
-// of parity, called with consent. A write the world sees and the inventory
-// does not have fails too: the paths were compared by the literals of the
-// code only (code-uncovered), not by what is sent.
+// of parity, called with consent, plus real client calls for price
+// calculation, private DNS, IAM auth, OIDC token exchange and evo login. A
+// write the world sees and the inventory does not have fails too: the paths
+// were compared by the literals of the code only (code-uncovered), not by
+// what is sent.
 func TestContract_WorldBodiesInTheInventory(t *testing.T) {
 	inventory := inventoryWrites(t)
 	w, fake := withJSONWorld(t)
@@ -153,51 +502,55 @@ func TestContract_WorldBodiesInTheInventory(t *testing.T) {
 	found := map[string]string{}
 	seen := map[*inventoryRequest]bool{}
 	sent := 0
-	for _, c := range cases {
-		r := runJSONCase(t, c, w, fake)
-		for _, write := range append(r.cliWrites, r.toolWrites...) {
-			method, rest, _ := strings.Cut(write, " ")
-			url, body, _ := strings.Cut(rest, " ")
-			url, _, _ = strings.Cut(url, "?")
-			host, path, _ := strings.Cut(url, "/")
-			path = "/" + path
-			if !strings.HasSuffix(host, ".cloud.ru") {
-				continue // the cluster's own API, a registry: not Cloud.ru's
+
+	checkWrite := func(source, write string) {
+		method, rest, _ := strings.Cut(write, " ")
+		rawURL, body, _ := strings.Cut(rest, " ")
+		rawURL, _, _ = strings.Cut(rawURL, "?")
+		host, path, _ := strings.Cut(rawURL, "/")
+		path = "/" + path
+		if !strings.HasSuffix(host, ".cloud.ru") {
+			return // the cluster's own API, a registry: not Cloud.ru's
+		}
+		service := inventoryHosts[host]
+		if service == "" {
+			service, _, _ = strings.Cut(host, ".")
+		}
+		fields, ok := parseSentBody(body)
+		if !ok {
+			return // no body, or an opaque upload
+		}
+		sent++
+		var matches []*inventoryRequest
+		for i := range inventory {
+			if e := &inventory[i]; e.service == service && e.method == method && pathMatches(e.path, path) {
+				matches = append(matches, e)
 			}
-			service := inventoryHosts[host]
-			if service == "" {
-				service, _, _ = strings.Cut(host, ".")
-			}
-			var parsed any
-			if strings.TrimSpace(body) == "" || json.Unmarshal([]byte(body), &parsed) != nil {
-				continue // no body, or not JSON (a form, an upload)
-			}
-			sent++
-			var entry *inventoryRequest
-			for i := range inventory {
-				if e := &inventory[i]; e.service == service && e.method == method && pathMatches(e.path, path) {
-					entry = e
-					break
-				}
-			}
-			key := method + " " + service + " "
-			if entry == nil {
-				found[key+path+": the request"] = fmt.Sprintf("%s sends it, and no request of the inventory is %s %s of %s", c.tool.Name, method, path, service)
-				continue
-			}
-			seen[entry] = true
-			fields := map[string]bool{}
-			bodyFields(parsed, "", fields)
-			for f := range fields {
-				// A body that is a list (POST vms) sends the fields of
-				// its items: the inventory names them without the list.
-				f = strings.TrimPrefix(f, "[].")
-				if !listed(entry.body, f) {
-					found[key+entry.path+": "+f] = fmt.Sprintf("%s sends the field, and the inventory's body does not name it", c.tool.Name)
-				}
+		}
+		key := method + " " + service + " "
+		if len(matches) == 0 {
+			found[key+path+": the request"] = fmt.Sprintf("%s sends it, and no request of the inventory is %s %s of %s", source, method, path, service)
+			return
+		}
+		entry := pickInventoryEntry(matches, fields, seen)
+		seen[entry] = true
+		for f := range fields {
+			if !listed(entry.body, f) {
+				found[key+entry.path+": "+f] = fmt.Sprintf("%s sends the field, and the inventory's body does not name it", source)
 			}
 		}
 	}
+
+	for _, c := range cases {
+		r := runJSONCase(t, c, w, fake)
+		for _, write := range append(r.cliWrites, r.toolWrites...) {
+			checkWrite(c.tool.Name, write)
+		}
+	}
+	for _, cw := range extraContractWrites(t, w, fake) {
+		checkWrite(cw.source, cw.write)
+	}
+
 	if sent == 0 {
 		t.Fatal("the JSON world recorded no body: the check sees nothing")
 	}
