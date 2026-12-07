@@ -2,12 +2,18 @@
 # П-68: маршрут в общей сети и правила с теми же параметрами принадлежат
 # разным запускам. Проверяем адресата каждого удаления без доступа к облаку.
 set -euo pipefail
+exec 3>&2
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 finish_test() {
 	local rc=$?
-	if [ "$rc" -ne 0 ] && [ -f "${FAKE_DIR:-}/out" ]; then cat "$FAKE_DIR/out" >&2; fi
-	rm -rf "$work"
+	set +e
+	if [ "${BASHPID:-$$}" = "$$" ]; then
+		if [ "$rc" -ne 0 ] && [ -f "${FAKE_DIR:-}/out" ]; then
+			tail -n 200 "$FAKE_DIR/out" >&3 2>/dev/null || true
+		fi
+		rm -rf "${work:-}"
+	fi
 }
 trap finish_test EXIT
 # shellcheck source-path=SCRIPTDIR source=fake_evo.sh
@@ -71,12 +77,28 @@ evo() {
 		esac
 		case " $* " in
 		*' open_ports '*)
-			if [ -e "$FAKE_DIR/$group-rule" ]; then answer='{"already_open":["18085"]}'; else answer='{"opened":["18085"]}'; fi
+			if [ -e "$FAKE_DIR/$group-rule" ]; then
+				answer=$(printf '{"security_group_id":"%s-sg","created_rules":[],"already_open":["18085"]}' "$group")
+				[ ! -f "$FAKE_DIR/omit-repeat-open-sg-id" ] || answer=$(jq -c 'del(.security_group_id)' <<<"$answer")
+				[ ! -f "$FAKE_DIR/omit-repeat-open-created" ] || answer=$(jq -c 'del(.created_rules)' <<<"$answer")
+			else
+				answer=$(printf '{"security_group_id":"%s-sg","created_rules":[{"id":"%s-rule","port":18085}],"opened":["18085"]}' "$group" "$group")
+				[ ! -f "$FAKE_DIR/omit-open-sg-id" ] || answer=$(jq -c 'del(.security_group_id)' <<<"$answer")
+				[ ! -f "$FAKE_DIR/omit-open-created" ] || answer=$(jq -c 'del(.created_rules)' <<<"$answer")
+			fi
 			touch "$FAKE_DIR/$group-rule"
 			printf '%s\n' "$answer" >"$FAKE_DIR/open_ports.0.json"
 			;;
 		*' close_ports '*)
-			if [ -e "$FAKE_DIR/$group-rule" ]; then answer='{"closed":["18085"]}'; else answer='{"status":"already_deleted"}'; fi
+			if [ -e "$FAKE_DIR/$group-rule" ]; then
+				answer=$(printf '{"security_group_id":"%s-sg","deleted_rules":[{"id":"%s-rule","port":18085}],"closed":["18085"]}' "$group" "$group")
+				[ ! -f "$FAKE_DIR/omit-close-sg-id" ] || answer=$(jq -c 'del(.security_group_id)' <<<"$answer")
+				[ ! -f "$FAKE_DIR/omit-close-deleted" ] || answer=$(jq -c 'del(.deleted_rules)' <<<"$answer")
+			else
+				answer=$(printf '{"security_group_id":"%s-sg","deleted_rules":[],"status":"already_deleted"}' "$group")
+				[ ! -f "$FAKE_DIR/omit-repeat-close-sg-id" ] || answer=$(jq -c 'del(.security_group_id)' <<<"$answer")
+				[ ! -f "$FAKE_DIR/omit-repeat-close-deleted" ] || answer=$(jq -c 'del(.deleted_rules)' <<<"$answer")
+			fi
 			case " $* " in *' --yes '*) rm -f "$FAKE_DIR/$group-rule" ;; esac
 			printf '%s\n' "$answer" >"$FAKE_DIR/close_ports.0.json"
 			;;
@@ -136,16 +158,57 @@ curl() {
 		code=201 body='{"id":"own-sg","ingress_rules_count":0,"egress_rules_count":1}' ;;
 	'GET /security-groups/own-sg')
 		if [ -f "$FAKE_DIR/own-sg" ]; then
-			code=200 body='{"id":"own-sg","name":"evo-e2e-net-r5a1-sg","state":"created","has_interfaces":false}'
+			if [ -f "$FAKE_DIR/own-sg-attached" ]; then
+				code=200 body='{"id":"own-sg","name":"evo-e2e-net-r5a1-sg","state":"created","has_interfaces":true}'
+			else
+				code=200 body='{"id":"own-sg","name":"evo-e2e-net-r5a1-sg","state":"created","has_interfaces":false}'
+			fi
+			if [ -f "$FAKE_DIR/inject-foreign-on-second-sg-get" ]; then
+				if [ -f "$FAKE_DIR/seen-first-sg-get" ]; then
+					touch "$FAKE_DIR/foreign-in-sg"
+					rm -f "$FAKE_DIR/inject-foreign-on-second-sg-get"
+				else
+					touch "$FAKE_DIR/seen-first-sg-get"
+				fi
+			fi
 		else code=404; fi ;;
-	'GET /security-groups/own-sg/rules?offset=0&limit=100') code=200 body=$(rule_page own) ;;
+	'GET /security-groups/own-sg/rules?offset=0&limit=100')
+		if [ -f "$FAKE_DIR/fail-second-rules-get" ]; then
+			if [ -f "$FAKE_DIR/seen-first-rules-get" ]; then
+				code=500 body='{"message":"boom"}'
+			else
+				touch "$FAKE_DIR/seen-first-rules-get"
+				code=200 body=$(rule_page own)
+			fi
+		else
+			code=200 body=$(rule_page own)
+			if [ -f "$FAKE_DIR/inject-foreign-after-rules" ]; then
+				touch "$FAKE_DIR/foreign-in-sg"
+				rm -f "$FAKE_DIR/inject-foreign-after-rules"
+			fi
+		fi ;;
+	'GET /security-groups/foreign-sg')
+		code=200 body='{"id":"foreign-sg","name":"shared","state":"created","has_interfaces":false}' ;;
 	*'/security-groups/foreign-sg/'* | *'/security-groups/old-sg/'* | 'GET /security-groups?'*)
 		echo "outside current group: $method $path" >>"$FAKE_DIR/actions"
 		case "$method $path" in
 		'GET /security-groups/foreign-sg/rules?'*) code=200 body=$(rule_page foreign) ;;
 		'GET /security-groups/old-sg/rules?'*) code=200 body=$(rule_page old) ;;
 		esac ;;
-	'DELETE /security-groups/own-sg') rm -f "$FAKE_DIR/own-sg" "$FAKE_DIR/own-rule"; code=204 ;;
+	'DELETE /security-groups/own-sg/rules/own-rule')
+		if [ -f "$FAKE_DIR/own-rule" ]; then
+			rm -f "$FAKE_DIR/own-rule"
+			code=204
+		else
+			code=404
+		fi ;;
+	'DELETE /security-groups/own-sg')
+		if [ -f "$FAKE_DIR/delete-sg-409" ]; then
+			code=409 body='{"message":"conflict"}'
+		else
+			rm -f "$FAKE_DIR/own-sg" "$FAKE_DIR/own-rule" "$FAKE_DIR/foreign-in-sg"
+			code=204
+		fi ;;
 	esac
 	[ "$method" != DELETE ] || echo "$method $path" >>"$FAKE_DIR/actions"
 	printf '%s' "$body" >"$out"
@@ -177,16 +240,21 @@ check_actions() {
 	fi
 }
 own_route_delete='--yes tools call vpc_route_delete --arg vpc_id=shared-vpc --arg route_id=own-route --json'
+own_rule_delete='DELETE /security-groups/own-sg/rules/own-rule'
 own_group_delete='DELETE /security-groups/own-sg'
-create_receipts() {
+create_sg_rule_receipt() {
 	net_create_group test-zone
 	# В выделенной группе появился результат open_ports; такие же правила
 	# уже существуют в чужой группе и в группе прежнего запуска.
-	touch "$FAKE_DIR/own-rule" "$FAKE_DIR/own-route"
-	net_record_opened_rule
+	touch "$FAKE_DIR/own-rule"
+	net_record_opened_rule own-rule
+}
+create_receipts() {
+	create_sg_rule_receipt
+	touch "$FAKE_DIR/own-route"
 	record_route_receipt shared-vpc create-op own-route
 }
-export -f create_receipts
+export -f create_sg_rule_receipt create_receipts
 
 # Штатный сценарий проверяет обе команды на собственной группе; код выхода
 # и журнал также подтверждают, что EXIT убрал именно эту группу.
@@ -216,7 +284,7 @@ check_actions ''
 world sweep
 net_steps interrupted create_receipts >"$FAKE_DIR/out" 2>&1
 "$here/cloud-live.sh" sweep "$prefix" net >>"$FAKE_DIR/out" 2>&1
-check_actions "$own_group_delete"$'\n'"$own_route_delete"$'\n'
+check_actions "$own_rule_delete"$'\n'"$own_group_delete"$'\n'"$own_route_delete"$'\n'
 : >"$FAKE_DIR/actions"
 "$here/cloud-live.sh" sweep "$prefix" net >>"$FAKE_DIR/out" 2>&1
 check_actions ''
@@ -248,4 +316,118 @@ for pagination_error in incomplete-page invalid-total; do
 	fi
 	check_actions ''
 done
+
+# Гонка: чужое правило с тем же портом и адресом появляется в собственной
+# группе между проверкой принадлежности и удалением. Свое правило (если есть)
+# снимается строго по ID, а чужое правило и сама группа сохраняются.
+world race
+net_steps interrupted create_receipts >"$FAKE_DIR/out" 2>&1
+touch "$FAKE_DIR/inject-foreign-after-rules"
+if "$here/cloud-live.sh" sweep "$prefix" net >>"$FAKE_DIR/out" 2>&1; then
+	echo 'ждали отказ уборки при появлении чужого правила после проверки'; exit 1
+fi
+[ -f "$FAKE_DIR/own-sg" ] && [ -f "$FAKE_DIR/foreign-in-sg" ] || { echo 'гонка: удалена группа или чужое правило'; exit 1; }
+check_actions "$own_rule_delete"$'\n'"$own_route_delete"$'\n'
+
+world race_no_rule
+net_steps interrupted net_create_group test-zone >"$FAKE_DIR/out" 2>&1
+touch "$FAKE_DIR/inject-foreign-on-second-sg-get"
+if "$here/cloud-live.sh" sweep "$prefix" net >>"$FAKE_DIR/out" 2>&1; then
+	echo 'ждали отказ уборки при появлении чужого правила перед DELETE группы'; exit 1
+fi
+[ -f "$FAKE_DIR/own-sg" ] && [ -f "$FAKE_DIR/foreign-in-sg" ] || { echo 'гонка без своего правила: удалена группа или чужое правило'; exit 1; }
+check_actions ''
+
+# Граница HTTP без ETag: отказ сервера (HTTP 409) при DELETE, сбой повторного
+# чтения правил, подмена ID в квитанции на чужую группу и привязанная группа
+# завершают уборку с ошибкой и оставляют саму группу и чужие правила
+# нетронутыми.
+world delete_409
+net_steps interrupted net_create_group test-zone >"$FAKE_DIR/out" 2>&1
+touch "$FAKE_DIR/delete-sg-409"
+if "$here/cloud-live.sh" sweep "$prefix" net >>"$FAKE_DIR/out" 2>&1; then
+	echo 'ждали ошибку уборки при HTTP 409 на DELETE группы'; exit 1
+fi
+[ -f "$FAKE_DIR/own-sg" ] || { echo 'HTTP 409: группа не должна удаляться'; exit 1; }
+check_actions "$own_group_delete"$'\n'
+
+# К моменту HTTP 500 на втором чтении правил удалено только своё правило
+# прогона; затем cleanup_net_group возвращает ошибку, а маршрут удаляется
+# по ID уже в следующем sweep, при этом сама группа безопасности и чужие
+# правила сохраняются.
+world second_rules_500
+net_steps interrupted create_receipts >"$FAKE_DIR/out" 2>&1
+touch "$FAKE_DIR/fail-second-rules-get"
+if "$here/cloud-live.sh" sweep "$prefix" net >>"$FAKE_DIR/out" 2>&1; then
+	echo 'ждали ошибку уборки при сбое повторного чтения правил'; exit 1
+fi
+[ -f "$FAKE_DIR/own-sg" ] || { echo 'сбой чтения правил: группа не должна удаляться'; exit 1; }
+check_actions "$own_rule_delete"$'\n'"$own_route_delete"$'\n'
+
+world foreign_receipt
+net_steps interrupted net_create_group test-zone >"$FAKE_DIR/out" 2>&1
+printf '{"group":"foreign-sg","defaults":[]}\n' >"$FAKE_DIR/evo-e2e-net-$RUN.sg.json"
+if "$here/cloud-live.sh" sweep "$prefix" net >>"$FAKE_DIR/out" 2>&1; then
+	echo 'ждали отказ при чужой группе в квитанции'; exit 1
+fi
+check_actions ''
+
+world attached_sg
+net_steps interrupted net_create_group test-zone >"$FAKE_DIR/out" 2>&1
+touch "$FAKE_DIR/own-sg-attached"
+if "$here/cloud-live.sh" sweep "$prefix" net >>"$FAKE_DIR/out" 2>&1; then
+	echo 'ждали отказ при наличии интерфейсов на группе'; exit 1
+fi
+[ -f "$FAKE_DIR/own-sg" ] || { echo 'attached_sg: группа не должна удаляться'; exit 1; }
+check_actions ''
+
+# Отсутствие security_group_id, created_rules или deleted_rules в ответах
+# open_ports/close_ports (включая повторные вызовы) должно проваливать
+# net_ports без эвристики по порту и без подстановки пустого массива.
+for omit_case in omit-open-sg-id omit-open-created omit-repeat-open-sg-id omit-repeat-open-created \
+	omit-close-sg-id omit-close-deleted omit-repeat-close-sg-id omit-repeat-close-deleted; do
+	world "$omit_case"
+	touch "$FAKE_DIR/$omit_case"
+	if net_steps normal net_ports test-zone >"$FAKE_DIR/out" 2>&1; then
+		echo "ждали отказ net_ports при $omit_case"; exit 1
+	fi
+	grep -Fq 'FAIL' "$FAKE_DIR/out" || { echo "нет FAIL в выводе при $omit_case"; exit 1; }
+	case "$omit_case" in
+	omit-open-*)
+		! grep -Fq 'close_ports' "$FAKE_DIR/actions" || { echo "$omit_case: close_ports не должен запускаться"; exit 1; }
+		;;
+	omit-repeat-open-*)
+		[ "$(grep -Fc 'open_ports' "$FAKE_DIR/actions")" = 2 ] || { echo "$omit_case: ждали два вызова open_ports"; exit 1; }
+		grep -Fq 'open_ports повтор' "$FAKE_DIR/out" || { echo "$omit_case: ждали FAIL на повторе open_ports"; exit 1; }
+		! grep -Fq 'close_ports' "$FAKE_DIR/actions" || { echo "$omit_case: close_ports не должен запускаться"; exit 1; }
+		;;
+	omit-close-*)
+		! grep -Fq -- '--dry-run tools call close_ports' "$FAKE_DIR/actions" || { echo "$omit_case: повтор close_ports не должен запускаться"; exit 1; }
+		;;
+	omit-repeat-close-*)
+		grep -Fq -- '--dry-run tools call close_ports' "$FAKE_DIR/actions" || { echo "$omit_case: ждали повтор close_ports"; exit 1; }
+		grep -Fq 'close_ports повтор' "$FAKE_DIR/out" || { echo "$omit_case: ждали FAIL на повторе close_ports"; exit 1; }
+		;;
+	esac
+done
+
+# Ошибка jq (код 5) при проверке принадлежности правила должна немедленно
+# прерывать уборку без единого вызова DELETE.
+world jq_exit_5
+net_steps interrupted create_sg_rule_receipt >"$FAKE_DIR/out" 2>&1
+real_jq=$(command -v jq)
+mkdir -p "$work/jq5"
+cat >"$work/jq5/jq" <<EOF
+#!/usr/bin/env bash
+case " \$* " in
+*'any(.[]; .id == \$r)'*) exit 5 ;;
+esac
+exec "$real_jq" "\$@"
+EOF
+chmod +x "$work/jq5/jq"
+if PATH="$work/jq5:$PATH" "$here/cloud-live.sh" sweep "$prefix" net >>"$FAKE_DIR/out" 2>&1; then
+	echo 'ждали отказ уборки при коде 5 от jq'; exit 1
+fi
+[ -f "$FAKE_DIR/own-sg" ] && [ -f "$FAKE_DIR/own-rule" ] || { echo 'jq=5: удалена группа или правило'; exit 1; }
+check_actions ''
 echo 'cloud-live net cleanup: ok'
