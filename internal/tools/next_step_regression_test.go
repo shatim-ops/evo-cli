@@ -5,6 +5,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -16,10 +17,17 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // TestNextStep_GoingOnToolsClosed verifies the five tools closed out of
@@ -925,14 +933,15 @@ func TestK8sAddNodePool_LostCreateRepeatUsesK8sNodepoolsWithClusterID(t *testing
 		assertNextStepAnswer(t, "k8s_add_nodepool", m, text, "waiting", "k8s_nodepools", "cluster_id", faultK8sCluster, false)
 	}
 
-	// Once k8s_nodepools lists the node pool again, the receipt retires and
-	// nameFree refuses the duplicate without sending a second POST.
+	// Once k8s_nodepools lists the node pool again, the repeat answers directly
+	// from the first list read and keeps the receipt so a later lagging list read
+	// cannot allow a second POST.
 	mu.Lock()
 	listed = true
 	mu.Unlock()
 	args["confirmed"] = true
 	m, text, isErr = callNamed(t, r, "k8s_add_nodepool", args)
-	if !isErr || posts != 1 || m["existing_id"] != npID || madeFiles(t, r) != 0 {
+	if !isErr || posts != 1 || m["existing_id"] != npID || madeFiles(t, r) != 1 {
 		t.Fatalf("once node pool listed: isErr=%v posts=%d existing_id=%v madeFiles=%d\n%s", isErr, posts, m["existing_id"], madeFiles(t, r), text)
 	}
 }
@@ -1000,4 +1009,402 @@ func TestVpcRouteDelete_WhitespaceOperationIDWithoutCreateReceiptRepeat(t *testi
 	if len(left) != 0 {
 		t.Fatalf("standalone delete receipt stayed after already_deleted: %v", left)
 	}
+}
+
+// TestCADeploy_RepeatWhileListedDeployingSendsOnePost verifies that when
+// ca_deploy recovers after an empty POST body and ca_list keeps showing the app
+// in DEPLOYING, a confirmed repeat keeps the receipt, returns the current state
+// without calling Create again, and sends strictly 1 POST.
+func TestCADeploy_RepeatWhileListedDeployingSendsOnePost(t *testing.T) {
+	faultToolsIsolate(t)
+	var mu sync.Mutex
+	posts, gets, lists := 0, 0, 0
+	listed := false
+	r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case req.Method == http.MethodPost && req.URL.Path == "/v2/containers":
+			posts++
+			listed = true
+			io.WriteString(w, `{}`)
+		case req.Method == http.MethodGet && req.URL.Path == "/v2/containers":
+			lists++
+			if listed {
+				io.WriteString(w, `{"data":[{"id":"ca-1","name":"web-app","status":"DEPLOYING"}]}`)
+			} else {
+				io.WriteString(w, `{"data":[]}`)
+			}
+		case req.Method == http.MethodGet && req.URL.Path == "/v2/containers/web-app":
+			gets++
+			http.Error(w, `{"message":"not found"}`, http.StatusNotFound)
+		default:
+			return false
+		}
+		return true
+	}})
+	args := map[string]any{"name": "web-app", "image": "nginx:1.27", "confirmed": true}
+
+	m, text, isErr := callNamed(t, r, "ca_deploy", args)
+	if isErr {
+		t.Fatalf("first ca_deploy failed: %s", text)
+	}
+	assertNextStepAnswer(t, "ca_deploy", m, text, "creating", "ca_get", "name", "web-app", false)
+	if posts != 1 || madeFiles(t, r) != 1 {
+		t.Fatalf("after first ca_deploy: posts=%d madeFiles=%d, want 1 and 1", posts, madeFiles(t, r))
+	}
+
+	// Confirmed repeat while ca_list still shows web-app in DEPLOYING:
+	// MUST keep the receipt and MUST NOT send a second POST.
+	m, text, isErr = callNamed(t, r, "ca_deploy", args)
+	if isErr {
+		t.Fatalf("confirmed repeat while DEPLOYING returned error: %s", text)
+	}
+	if posts != 1 {
+		t.Fatalf("confirmed repeat while DEPLOYING sent %d POSTs, want strictly 1\n%s", posts, text)
+	}
+	if gets != 0 {
+		t.Fatalf("confirmed repeat while DEPLOYING called ca_get %d times, want 0", gets)
+	}
+	if madeFiles(t, r) != 1 {
+		t.Fatalf("confirmed repeat while DEPLOYING removed receipt (%d left), want 1", madeFiles(t, r))
+	}
+	if m["existing_id"] != "ca-1" || m["resource_status"] != "DEPLOYING" {
+		t.Errorf("repeat should return existing_id=ca-1 and resource_status=DEPLOYING, got: %s", text)
+	}
+	assertNextStepAnswer(t, "ca_deploy", m, text, "waiting", "ca_get", "name", "web-app", false)
+	untrusted := stringList(m["_untrusted"])
+	for _, field := range []string{"existing_id", "resource_status", "repeat_of"} {
+		if !slices.Contains(untrusted, field) {
+			t.Errorf("repeat _untrusted %v missing %q", untrusted, field)
+		}
+	}
+
+	// A subsequent repeat when ca_list transiently lags (empty) STILL keeps the
+	// receipt and sends strictly 1 POST.
+	mu.Lock()
+	listed = false
+	mu.Unlock()
+	m, text, isErr = callNamed(t, r, "ca_deploy", args)
+	if isErr || posts != 1 || madeFiles(t, r) != 1 || m["status"] != "waiting" {
+		t.Fatalf("lagging repeat after DEPLOYING: isErr=%v posts=%d madeFiles=%d status=%v\n%s", isErr, posts, madeFiles(t, r), m["status"], text)
+	}
+}
+
+// TestImageCreate_EmptyTypeInProjectListSendsOnePost verifies that when the
+// project image list returns the newly created image with an omitted/empty type
+// field (which the image catalog treats as private), image_create treats it as
+// private in its pre-create name check too and sends strictly 1 POST.
+func TestImageCreate_EmptyTypeInProjectListSendsOnePost(t *testing.T) {
+	const imgID = "00000000-0000-4000-8000-000000000e55"
+	var mu sync.Mutex
+	posts := 0
+	listed := false
+	api := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/availability-zones":
+			io.WriteString(rec, `{"items":[{"id":"00000000-0000-4000-8000-0000000000a1","name":"ru.AZ-1"}]}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/images":
+			posts++
+			fmt.Fprintf(rec, `{"id":%q,"name":"app-img","status":"building"}`, imgID)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/images":
+			if listed {
+				// No "type" field: catalog treats project-list items with empty type as private.
+				fmt.Fprintf(rec, `{"items":[{"id":%q,"name":"app-img","status":"building"}],"total":1}`, imgID)
+			} else {
+				io.WriteString(rec, `{"items":[],"total":0}`)
+			}
+		default:
+			http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+		}
+		return rec.Result(), nil
+	})
+
+	r := waitingRegistry(t, api)
+	args := map[string]any{
+		"name": "app-img", "disk_id": faultDisk, "zone": "ru.AZ-1", "confirmed": true,
+	}
+
+	m, text, isErr := callNamed(t, r, "image_create", args)
+	if isErr {
+		t.Fatalf("first image_create failed: %s", text)
+	}
+	assertNextStepAnswer(t, "image_create", m, text, "building", "image_get", "image_id", imgID, true)
+	if posts != 1 || madeFiles(t, r) != 1 {
+		t.Fatalf("after first image_create: posts=%d madeFiles=%d, want 1 and 1", posts, madeFiles(t, r))
+	}
+
+	// Now the created image appears in the project list without a "type" field.
+	mu.Lock()
+	listed = true
+	mu.Unlock()
+
+	m, text, isErr = callNamed(t, r, "image_create", args)
+	if !isErr || posts != 1 || m["existing_id"] != imgID {
+		t.Fatalf("repeat with empty type in list: isErr=%v posts=%d existing_id=%v\n%s", isErr, posts, m["existing_id"], text)
+	}
+}
+
+// TestK8sAddNodepool_RepeatDoesNotRequeryOrDoublePostOnEmptySecondGet verifies
+// that when k8s_add_nodepool recovers via lostCreate after {} and a confirmed
+// repeat's first GET sees the created node pool, it returns directly without
+// removing the receipt or falling through to a second GET (which may be empty)
+// and Create, sending strictly 1 POST.
+func TestK8sAddNodepool_RepeatDoesNotRequeryOrDoublePostOnEmptySecondGet(t *testing.T) {
+	const npID = "00000000-0000-4000-8000-000000000f77"
+	base := &faultAPI{}
+	var mu sync.Mutex
+	posts := 0
+	repeatPhase := false
+	repeatListGets := 0
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case req.Method == http.MethodPost && req.URL.Path == "/v3/nodePools":
+			posts++
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			io.WriteString(rec, `{}`)
+			return rec.Result(), nil
+		case req.Method == http.MethodGet && req.URL.Path == "/v3/nodePools":
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			if !repeatPhase {
+				if posts == 0 {
+					io.WriteString(rec, `{"nodePools":[]}`)
+				} else {
+					fmt.Fprintf(rec, `{"nodePools":[{"id":%q,"name":"evo-np","status":"STATE_CREATING"}]}`, npID)
+				}
+				return rec.Result(), nil
+			}
+			repeatListGets++
+			if repeatListGets == 1 {
+				// First GET during confirmed repeat sees the created node pool.
+				fmt.Fprintf(rec, `{"nodePools":[{"id":%q,"name":"evo-np","status":"STATE_CREATING"}]}`, npID)
+			} else {
+				// Second (and later) GETs return an empty list due to lag.
+				io.WriteString(rec, `{"nodePools":[]}`)
+			}
+			return rec.Result(), nil
+		}
+		return base.RoundTrip(req)
+	})
+
+	r := waitingRegistry(t, rt)
+	args := map[string]any{
+		"cluster_id": faultK8sCluster, "name": "evo-np", "confirmed": true,
+	}
+
+	m, text, isErr := callNamed(t, r, "k8s_add_nodepool", args)
+	if isErr {
+		t.Fatalf("first k8s_add_nodepool failed: %s", text)
+	}
+	assertNextStepAnswer(t, "k8s_add_nodepool", m, text, "creating", "k8s_nodepool_get", "nodepool_id", npID, true)
+	if posts != 1 || madeFiles(t, r) != 1 {
+		t.Fatalf("after first k8s_add_nodepool: posts=%d madeFiles=%d, want 1 and 1", posts, madeFiles(t, r))
+	}
+
+	mu.Lock()
+	repeatPhase = true
+	mu.Unlock()
+
+	// Confirmed repeat: first GET finds npID -> MUST answer directly without a
+	// second GET and without sending a second POST.
+	m, text, isErr = callNamed(t, r, "k8s_add_nodepool", args)
+	if !isErr || posts != 1 || m["existing_id"] != npID || madeFiles(t, r) != 1 {
+		t.Fatalf("confirmed repeat: isErr=%v posts=%d existing_id=%v madeFiles=%d\n%s", isErr, posts, m["existing_id"], madeFiles(t, r), text)
+	}
+	mu.Lock()
+	gotGets := repeatListGets
+	mu.Unlock()
+	if gotGets != 1 {
+		t.Fatalf("confirmed repeat issued %d GET /v3/nodePools calls, want 1", gotGets)
+	}
+
+	// Even if a subsequent confirmed repeat now gets an empty list, the kept
+	// receipt still blocks a second POST.
+	m, text, isErr = callNamed(t, r, "k8s_add_nodepool", args)
+	if isErr || posts != 1 || m["status"] != "waiting" {
+		t.Fatalf("follow-up empty-list repeat: isErr=%v posts=%d status=%v\n%s", isErr, posts, m["status"], text)
+	}
+}
+
+func emptyProjectRegistry(t *testing.T, api http.RoundTripper) *Registry {
+	t.Helper()
+	old := httpretry.DefaultBase
+	httpretry.DefaultBase = api
+	t.Cleanup(func() { httpretry.DefaultBase = old })
+	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
+	cloud.SetToken("t")
+	r := New(func(map[string]any) (*engine.Engine, error) {
+		var buf bytes.Buffer
+		return &engine.Engine{
+			Config:  config.Config{ProjectID: "", KeyID: "k", Secret: "s"},
+			Auth:    staticToken{},
+			Cloud:   cloud,
+			Printer: output.NewWithWriter(&buf, output.ModeText, false),
+			Timings: engine.Timings{VMPollInterval: time.Millisecond, VMPollTimeout: 20 * time.Millisecond},
+		}, nil
+	})
+	r.SetStateDir(t.TempDir())
+	return r
+}
+
+// TestVpcRouteDelete_EmptyConfigProjectIDResolvesParentProject verifies that
+// when eng.Config.ProjectID is empty and there is no creation receipt,
+// vpc_route_delete resolves projectId from GET of the parent VPC for both
+// loading and saving the standalone delete receipt, sending strictly 1 DELETE
+// across sequential repeats when DELETE returns a whitespace operation_id.
+func TestVpcRouteDelete_EmptyConfigProjectIDResolvesParentProject(t *testing.T) {
+	var mu sync.Mutex
+	deletes := 0
+	visible := true
+	routeList := "/v1/vpcs/" + faultVPC + "/routes/static"
+	api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+			fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
+		case req.Method == http.MethodGet && req.URL.Path == routeList:
+			if visible {
+				fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24"}]}`, resMine)
+			} else {
+				io.WriteString(rec, `{"routes":[]}`)
+			}
+		case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
+			deletes++
+			io.WriteString(rec, `{"id":"   ","done":false}`)
+		default:
+			http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+		}
+		return rec.Result(), nil
+	})
+
+	r := emptyProjectRegistry(t, api)
+	delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
+	for attempt := 1; attempt <= 2; attempt++ {
+		m, text, isErr := callNamed(t, r, "vpc_route_delete", delArgs)
+		if isErr {
+			t.Fatalf("attempt %d: vpc_route_delete returned error: %s", attempt, text)
+		}
+		mu.Lock()
+		gotDeletes := deletes
+		mu.Unlock()
+		if gotDeletes != 1 {
+			t.Fatalf("attempt %d: sent %d DELETEs, want strictly 1\n%s", attempt, gotDeletes, text)
+		}
+		assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+	}
+
+	// Once the route disappears, already_deleted cleans up the standalone receipt.
+	mu.Lock()
+	visible = false
+	mu.Unlock()
+	m, text, isErr := callNamed(t, r, "vpc_route_delete", delArgs)
+	if isErr || m["status"] != "already_deleted" || deletes != 1 {
+		t.Fatalf("after route gone: isErr=%v status=%v deletes=%d\n%s", isErr, m["status"], deletes, text)
+	}
+	root, _ := r.stateDir()
+	left, _ := filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json"))
+	if len(left) != 0 {
+		t.Fatalf("standalone delete receipt stayed after already_deleted: %v", left)
+	}
+}
+
+// TestVpcRouteDelete_ConcurrentDelayedRepeatSendsOneDelete verifies that when
+// the first standalone vpc_route_delete HTTP DELETE is delayed in flight, a
+// concurrent repeat on the same Registry with the same key and route ID does
+// not send a second DELETE (strictly 1 DELETE total, race-clean).
+func TestVpcRouteDelete_ConcurrentDelayedRepeatSendsOneDelete(t *testing.T) {
+	var deletes atomic.Int32
+	deleteStarted := make(chan struct{})
+	releaseDelete := make(chan struct{})
+	routeList := "/v1/vpcs/" + faultVPC + "/routes/static"
+
+	api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		switch {
+		case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+			fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
+		case req.Method == http.MethodGet && req.URL.Path == routeList:
+			fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24"}]}`, resMine)
+		case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
+			if deletes.Add(1) == 1 {
+				close(deleteStarted)
+				<-releaseDelete
+			}
+			io.WriteString(rec, `{"id":"   ","done":false}`)
+		default:
+			http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+		}
+		return rec.Result(), nil
+	})
+
+	r := waitingRegistry(t, api)
+	tl, ok := r.Lookup("vpc_route_delete")
+	if !ok {
+		t.Fatal("vpc_route_delete not found in registry")
+	}
+
+	type callRes struct {
+		text  string
+		isErr bool
+	}
+	firstDone := make(chan callRes, 1)
+	go func() {
+		text, isErr := tl.Handler(context.Background(), map[string]any{
+			"vpc_id": faultVPC, "route_id": resMine, "confirmed": true,
+		})
+		firstDone <- callRes{text: text, isErr: isErr}
+	}()
+
+	// Wait until the first DELETE is in flight inside the server.
+	select {
+	case <-deleteStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first DELETE to start")
+	}
+
+	// Second concurrent call on the same Registry with the same key and route ID.
+	secondText, secondErr := tl.Handler(context.Background(), map[string]any{
+		"vpc_id": faultVPC, "route_id": resMine, "confirmed": true,
+	})
+	close(releaseDelete)
+
+	first := <-firstDone
+	if deletes.Load() != 1 {
+		t.Fatalf("concurrent vpc_route_delete sent %d DELETEs, want strictly 1\nfirst=%s\nsecond=%s", deletes.Load(), first.text, secondText)
+	}
+	for label, res := range map[string]callRes{
+		"first":  first,
+		"second": {text: secondText, isErr: secondErr},
+	} {
+		if res.isErr {
+			t.Fatalf("%s call failed: %s", label, res.text)
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(res.text), &m); err != nil {
+			t.Fatalf("%s invalid JSON: %v\n%s", label, err, res.text)
+		}
+		assertNextStepAnswer(t, "vpc_route_delete", m, res.text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+	}
+
+	// A third sequential call after the delayed first DELETE completes still
+	// reads the saved standalone receipt and sends strictly 1 DELETE total.
+	m, text, isErr := callNamed(t, r, "vpc_route_delete", map[string]any{
+		"vpc_id": faultVPC, "route_id": resMine, "confirmed": true,
+	})
+	if isErr || deletes.Load() != 1 {
+		t.Fatalf("post-completion repeat: isErr=%v deletes=%d\n%s", isErr, deletes.Load(), text)
+	}
+	assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
 }

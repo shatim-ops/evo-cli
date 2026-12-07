@@ -105,6 +105,13 @@ type Registry struct {
 	jobMu    sync.Mutex
 	jobLocks map[string]*sync.Mutex
 
+	// standaloneDeleteMu serializes standalone vpc_route_delete receipt checks
+	// and tracks in-flight standalone deletes so concurrent repeats do not send
+	// a second DELETE before the first completes.
+	standaloneDeleteMu  sync.Mutex
+	standaloneDeleteSeq uint64
+	standaloneDeletes   map[string]standaloneInFlight
+
 	// readOnly: SetReadOnly was called; stack_status advances no stack,
 	// deploy_plan writes no deploy key and no plan.
 	readOnly bool

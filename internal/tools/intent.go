@@ -1547,15 +1547,25 @@ func readSkipOf(k *ownerKind, key *state.Maker, fingerprint string, eng *engine.
 // checkByList settles a create by its recorded VM ID or a unique name
 // in the declared list. A delete is settled when its target is absent.
 func (r *Registry) checkByList(ctx context.Context, in intent.Intent, active string) (found string, settled bool, listedID string) {
-	return r.checkListedResource(ctx, in, active, "")
+	found, settled, listedID, _ = r.checkListedResourceStatus(ctx, in, active, "")
+	return found, settled, listedID
+}
+
+func (r *Registry) checkByListWithStatus(ctx context.Context, in intent.Intent, active string) (found string, settled bool, listedID, listedStatus string) {
+	return r.checkListedResourceStatus(ctx, in, active, "")
 }
 
 func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID string) {
+	found, settled, listedID, _ = r.checkListedResourceStatus(ctx, in, active, recordedVMID)
+	return found, settled, listedID
+}
+
+func (r *Registry) checkListedResourceStatus(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID, listedStatus string) {
 	// The list is the active project's: an intent of another one is not
 	// read in it — a target of a delete there is «not listed» here
 	// whatever happened to it («Риск», conclusion 47; the lesson of L3).
 	if in.ProjectID != "" && active != "" && in.ProjectID != active {
-		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, ""
+		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, "", ""
 	}
 	if observe := everySendIsAChange[in.Tool].observe; observe != nil {
 		if active != "" {
@@ -1564,10 +1574,11 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 		row, _ := observe(ctx, r, in)
 		id := stringArg(row, "id")
 		if id == "" || in.AcceptedID != "" && id != in.AcceptedID || recordedVMID != "" && id != recordedVMID {
-			return "", false, ""
+			return "", false, "", ""
 		}
 		list := decls[in.Tool].Created.list
-		return i18n.Tf("%s lists the resource with ID %s.", "%s показывает ресурс с ID %s.", list, quoteCloud(id)), true, id
+		st := firstNonEmptyStr(stringArg(row, "status"), stringArg(row, "state"))
+		return i18n.Tf("%s lists the resource with ID %s.", "%s показывает ресурс с ID %s.", list, quoteCloud(id)), true, id, st
 	}
 	c, isCreate := createdOf(in.Tool)
 	if isCreate && c.list == "" && listsCreatedVM(in.Tool) {
@@ -1594,7 +1605,7 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	// create inside it names the parent as its target.
 	inParent := isCreate && len(c.listArgs) == 1 && c.listArgs[0] == parentArg && targetID != ""
 	if c.list == "" || c.field == "" || (len(c.listArgs) > 0 && !inParent) || !ok || h == nil || (isCreate && in.Name == "" && recordedVMID == "") || (!isCreate && !isDelete) {
-		return "", false, ""
+		return "", false, "", ""
 	}
 	listArgs := map[string]any{}
 	if inParent {
@@ -1609,13 +1620,14 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	text, isErr := h(ctx, listArgs)
 	var m map[string]any
 	if isErr || json.Unmarshal([]byte(text), &m) != nil {
-		return "", false, ""
+		return "", false, "", ""
 	}
 	items, _ := m[c.field].([]any)
 	// Count matching rows even for lists that omit IDs, such as PostgreSQL users.
 	matches := 0
 	listed := ""
 	listedName := in.Name
+	matchedStatus := ""
 	var ids []string
 	wantedID := recordedVMID
 	if !isCreate {
@@ -1628,17 +1640,19 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 		}
 		id, _ := o["id"].(string)
 		name, _ := o["name"].(string)
-		if isCreate && statusGone(firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))) {
+		st := firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))
+		if isCreate && statusGone(st) {
 			continue
 		}
 		if !isCreate || wantedID != "" {
 			if id == wantedID {
-				matches, listed, listedName = 1, id, name
+				matches, listed, listedName, matchedStatus = 1, id, name, st
 				break
 			}
 		} else if name == in.Name {
 			matches++
 			listed = id
+			matchedStatus = st
 			if id != "" {
 				ids = append(ids, quoteCloud(id))
 			}
@@ -1657,18 +1671,18 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 		if len(ids) != 0 {
 			detail += i18n.T(" Matching IDs: ", " ID совпадений: ") + strings.Join(ids, ", ")
 		}
-		return detail, false, ""
+		return detail, false, "", ""
 	case isCreate && matches == 1 && (listed != "" || c.arg != "") && (wantedID == "" || listed == wantedID):
-		return i18n.Tf("%s lists %s%s: the create took effect; the record is closed", "%s показывает %s%s: создание прошло; запись закрыта", c.list, quoteCloud(listedName), idPart(listed)), true, listed
+		return i18n.Tf("%s lists %s%s: the create took effect; the record is closed", "%s показывает %s%s: создание прошло; запись закрыта", c.list, quoteCloud(listedName), idPart(listed)), true, listed, matchedStatus
 	case recordedVMID != "":
 		return i18n.Tf("no VM in the list has the recorded ID %s. The record remains open.",
-			"в списке нет ВМ с сохранённым ID %s. Запись остаётся открытой.", quoteCloud(recordedVMID)), false, ""
+			"в списке нет ВМ с сохранённым ID %s. Запись остаётся открытой.", quoteCloud(recordedVMID)), false, "", ""
 	case isCreate:
-		return i18n.Tf("%s has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s", "в %s пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", c.list, quoteCloud(in.Name), quoteCloud(in.Tool)), false, ""
+		return i18n.Tf("%s has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s", "в %s пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", c.list, quoteCloud(in.Name), quoteCloud(in.Tool)), false, "", ""
 	case matches == 0:
-		return i18n.Tf("%s no longer lists %s: the delete took effect; the record is closed", "%s больше не показывает %s: удаление прошло; запись закрыта", c.list, quoteCloud(targetID)), true, ""
+		return i18n.Tf("%s no longer lists %s: the delete took effect; the record is closed", "%s больше не показывает %s: удаление прошло; запись закрыта", c.list, quoteCloud(targetID)), true, "", ""
 	}
-	return i18n.Tf("%s still lists %s: the delete did not take effect (yet) — run doctor again, or the same %s", "%s ещё показывает %s: удаление не прошло (или идёт) — повторите doctor или тот же %s", c.list, quoteCloud(targetID), quoteCloud(in.Tool)), false, ""
+	return i18n.Tf("%s still lists %s: the delete did not take effect (yet) — run doctor again, or the same %s", "%s ещё показывает %s: удаление не прошло (или идёт) — повторите doctor или тот же %s", c.list, quoteCloud(targetID), quoteCloud(in.Tool)), false, "", ""
 }
 
 // listToolOf is the read that names what tool may have made: <service>_list

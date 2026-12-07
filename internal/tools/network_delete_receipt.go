@@ -269,6 +269,11 @@ func (d *networkDeletion) senderActive(ctx context.Context, r *Registry, tool st
 // them into creation receipts.
 func networkDeleteDir(root string) string { return filepath.Join(intent.Dir(root), "deleting") }
 
+type standaloneInFlight struct {
+	token uint64
+	mc    madeCall
+}
+
 func standaloneDeleteKey(create, projectID, target, id string) string {
 	h := sha256.New()
 	for _, part := range []string{create, projectscope.Canonical(projectID), target, id} {
@@ -278,16 +283,51 @@ func standaloneDeleteKey(create, projectID, target, id string) string {
 	return hex.EncodeToString(h.Sum(nil)[:12]) + ".json"
 }
 
-func (r *Registry) loadStandaloneDelete(ctx context.Context, create, target, id string) (madeCall, bool) {
-	root, ok := r.stateDir()
-	if !ok || id == "" {
-		return madeCall{}, false
-	}
+func (r *Registry) standaloneDeleteScope(ctx context.Context, args map[string]any) (*engine.Engine, string, bool) {
 	eng, err := r.engineFor(ctx, nil)
-	if err != nil || eng == nil || eng.Config.ProjectID == "" || !r.admitRecordProject(eng.Config.ProjectID) {
+	if err != nil || eng == nil {
+		return nil, "", false
+	}
+	projectID := strings.TrimSpace(callProject(ctx))
+	if projectID == "" {
+		projectID = strings.TrimSpace(eng.Config.ProjectID)
+	}
+	if projectID == "" {
+		if vpcID := stringArg(args, "vpc_id"); vpcID != "" {
+			if cli, err := r.vpcClient(ctx); err == nil {
+				if view, err := routeDeletionView(ctx, cli, vpcID); err == nil &&
+					projectscope.Canonical(stringArg(view.parent, "id")) == projectscope.Canonical(vpcID) {
+					projectID = strings.TrimSpace(projectField(view.parent))
+				}
+			}
+		}
+	}
+	if projectID == "" || !r.admitRecordProject(projectID) {
+		return nil, "", false
+	}
+	return eng, projectID, true
+}
+
+func (r *Registry) newStandaloneDeleteReceipt(eng *engine.Engine, projectID, create, target, id, sender string) madeCall {
+	mc := madeCall{
+		Tool:            create,
+		Target:          target,
+		ProjectID:       projectID,
+		Key:             eng.Maker(),
+		KeyFingerprint:  makerFingerprint(eng),
+		ID:              id,
+		DeleteStartedAt: clock.Now().UnixNano(),
+		DeleteSender:    sender,
+	}
+	mc.DeleteMAC = mc.deleteMAC(eng)
+	return mc
+}
+
+func (r *Registry) loadStandaloneDeleteLocked(root string, rooted bool, eng *engine.Engine, projectID, create, target, id string) (madeCall, bool) {
+	if !rooted || id == "" || eng == nil || projectID == "" || !r.admitRecordProject(projectID) {
 		return madeCall{}, false
 	}
-	file := filepath.Join(networkDeleteDir(root), standaloneDeleteKey(create, eng.Config.ProjectID, target, id))
+	file := filepath.Join(networkDeleteDir(root), standaloneDeleteKey(create, projectID, target, id))
 	data, err := config.ReadFileNoFollow(file)
 	if err != nil {
 		return madeCall{}, false
@@ -297,65 +337,66 @@ func (r *Registry) loadStandaloneDelete(ctx context.Context, create, target, id 
 		return madeCall{}, false
 	}
 	if mc.Tool != create || mc.ID != id || mc.Target != target ||
-		projectscope.Canonical(mc.ProjectID) != projectscope.Canonical(eng.Config.ProjectID) ||
-		!mc.sameNetworkMaker(eng) || !mc.deleting(eng) || mc.DeleteSender != deleteAcceptedNoOp {
+		projectscope.Canonical(mc.ProjectID) != projectscope.Canonical(projectID) ||
+		!mc.sameNetworkMaker(eng) || !mc.deleting(eng) {
 		return madeCall{}, false
 	}
-	if mc.deleteWaitExpired(deletePending) {
-		forgetMadeOf(intent.Dir(root), file)
+	switch mc.DeleteSender {
+	case deleteAcceptedNoOp:
+		if mc.deleteWaitExpired(deletePending) {
+			forgetMadeOf(intent.Dir(root), file)
+			return madeCall{}, false
+		}
+	case "", deleteReturnedUnknown:
 		return madeCall{}, false
+	default:
+		owner := intent.Intent{Dir: intent.Dir(root), ID: mc.DeleteSender, OwnerLock: true}
+		if !owner.InFlight() {
+			forgetMadeOf(intent.Dir(root), file)
+			return madeCall{}, false
+		}
 	}
 	return mc, true
 }
 
-func (r *Registry) saveStandaloneDelete(ctx context.Context, create, target, id string) {
-	root, ok := r.stateDir()
-	if !ok || id == "" {
-		return
-	}
-	eng, err := r.engineFor(ctx, nil)
-	if err != nil || eng == nil || eng.Config.ProjectID == "" || eng.Maker() == nil || !r.admitRecordProject(eng.Config.ProjectID) {
-		return
-	}
-	mc := madeCall{
-		Tool:            create,
-		Target:          target,
-		ProjectID:       eng.Config.ProjectID,
-		Key:             eng.Maker(),
-		KeyFingerprint:  makerFingerprint(eng),
-		ID:              id,
-		DeleteStartedAt: clock.Now().UnixNano(),
-		DeleteSender:    deleteAcceptedNoOp,
-	}
-	mc.DeleteMAC = mc.deleteMAC(eng)
-	if len(mc.DeleteMAC) == 0 {
-		return
+func (r *Registry) writeStandaloneDeleteLocked(root string, rooted bool, fileKey string, mc madeCall) bool {
+	if !rooted || mc.ID == "" || mc.ProjectID == "" || mc.Key == nil || len(mc.DeleteMAC) == 0 || !r.admitRecordProject(mc.ProjectID) {
+		return false
 	}
 	dir := networkDeleteDir(root)
 	if os.MkdirAll(dir, 0o700) != nil {
-		return
+		return false
 	}
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
-		return
+		return false
 	}
 	data, err := json.Marshal(mc)
 	if err != nil {
-		return
+		return false
 	}
-	_ = config.WriteFileAtomic(filepath.Join(dir, standaloneDeleteKey(create, eng.Config.ProjectID, target, id)), data, 0o600)
+	return config.WriteFileAtomic(filepath.Join(dir, fileKey), data, 0o600) == nil
 }
 
-func (r *Registry) clearStandaloneDelete(ctx context.Context, create, target, id string) {
-	root, ok := r.stateDir()
-	if !ok || id == "" {
+func (r *Registry) removeStandaloneDeleteLocked(root string, rooted bool, fileKey string) {
+	if !rooted || fileKey == "" {
 		return
 	}
-	eng, err := r.engineFor(ctx, nil)
-	if err != nil || eng == nil || eng.Config.ProjectID == "" || !r.admitRecordProject(eng.Config.ProjectID) {
+	forgetMadeOf(intent.Dir(root), filepath.Join(networkDeleteDir(root), fileKey))
+}
+
+func (r *Registry) clearStandaloneDelete(eng *engine.Engine, projectID, create, target, id string) {
+	root, rooted := r.stateDir()
+	if !rooted || id == "" || eng == nil || projectID == "" || !r.admitRecordProject(projectID) {
 		return
 	}
-	file := filepath.Join(networkDeleteDir(root), standaloneDeleteKey(create, eng.Config.ProjectID, target, id))
-	forgetMadeOf(intent.Dir(root), file)
+	fileKey := standaloneDeleteKey(create, projectID, target, id)
+	flightKey := fileKey + "\x00" + makerFingerprint(eng)
+	r.standaloneDeleteMu.Lock()
+	defer r.standaloneDeleteMu.Unlock()
+	if _, active := r.standaloneDeletes[flightKey]; active {
+		return
+	}
+	r.removeStandaloneDeleteLocked(root, rooted, fileKey)
 }
 
 // A completed deletion can release the matching creation. An asynchronous
@@ -371,8 +412,12 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		}
 		id := stringArg(args, decls[tool].Delete.arg)
 		standaloneTarget := ""
+		var standaloneEng *engine.Engine
+		var standaloneProject string
+		var standaloneScoped bool
 		if standalone {
 			standaloneTarget = "vpc_id=" + projectscope.Canonical(stringArg(args, "vpc_id"))
+			standaloneEng, standaloneProject, standaloneScoped = r.standaloneDeleteScope(ctx, args)
 		}
 		match := func(ctx context.Context, gone bool) *networkDeletion {
 			var found *networkDeletion
@@ -412,8 +457,8 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					}
 					d.replace(ctx, nil)
 				}
-				if standalone {
-					r.clearStandaloneDelete(ctx, create, standaloneTarget, id)
+				if standalone && standaloneScoped {
+					r.clearStandaloneDelete(standaloneEng, standaloneProject, create, standaloneTarget, id)
 				}
 			}
 			return p, nil
@@ -422,22 +467,76 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		p.Execute = func(ctx context.Context) (string, bool) {
 			d := match(ctx, false)
 			if d == nil {
-				if !standalone {
+				if !standalone || !standaloneScoped {
 					return run(ctx)
 				}
-				if mc, active := r.loadStandaloneDelete(ctx, create, standaloneTarget, id); active {
+				fileKey := standaloneDeleteKey(create, standaloneProject, standaloneTarget, id)
+				flightKey := fileKey + "\x00" + makerFingerprint(standaloneEng)
+				root, rooted := r.stateDir()
+
+				r.standaloneDeleteMu.Lock()
+				if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.sameNetworkMaker(standaloneEng) {
+					r.standaloneDeleteMu.Unlock()
+					return deleteProgress(active.mc, id, "deleting"), false
+				}
+				if mc, active := r.loadStandaloneDeleteLocked(root, rooted, standaloneEng, standaloneProject, create, standaloneTarget, id); active {
+					r.standaloneDeleteMu.Unlock()
 					return deleteProgress(mc, id, "deleting"), false
 				}
-				answer, failed := run(ctx)
-				if !failed {
-					st := answerStatus(answer)
-					op := strings.TrimSpace(answerOperationID(answer))
-					if p.deleteDone || st == "deleted" || st == "already_deleted" {
-						r.clearStandaloneDelete(ctx, create, standaloneTarget, id)
-					} else if st == "deleting" && op == "" {
-						r.saveStandaloneDelete(ctx, create, standaloneTarget, id)
-					}
+				r.standaloneDeleteSeq++
+				token := r.standaloneDeleteSeq
+				sender := ""
+				if own, _ := ctx.Value(callRecordsKey{}).(*callRecords); own != nil && own.hasOpen {
+					sender = own.open.ID
 				}
+				pendingMC := r.newStandaloneDeleteReceipt(standaloneEng, standaloneProject, create, standaloneTarget, id, sender)
+				if r.standaloneDeletes == nil {
+					r.standaloneDeletes = map[string]standaloneInFlight{}
+				}
+				r.standaloneDeletes[flightKey] = standaloneInFlight{token: token, mc: pendingMC}
+				wrotePending := false
+				if sender != "" && len(pendingMC.DeleteMAC) > 0 {
+					wrotePending = r.writeStandaloneDeleteLocked(root, rooted, fileKey, pendingMC)
+				}
+				r.standaloneDeleteMu.Unlock()
+
+				var (
+					answer string
+					failed bool
+					done   bool
+				)
+				defer func() {
+					r.standaloneDeleteMu.Lock()
+					defer r.standaloneDeleteMu.Unlock()
+					if cur, ok := r.standaloneDeletes[flightKey]; ok && cur.token == token {
+						delete(r.standaloneDeletes, flightKey)
+					}
+					if !done {
+						if wrotePending {
+							r.removeStandaloneDeleteLocked(root, rooted, fileKey)
+						}
+						return
+					}
+					if !failed {
+						st := answerStatus(answer)
+						op := strings.TrimSpace(answerOperationID(answer))
+						if p.deleteDone || st == "deleted" || st == "already_deleted" {
+							r.removeStandaloneDeleteLocked(root, rooted, fileKey)
+							return
+						}
+						if st == "deleting" && op == "" {
+							acceptedMC := r.newStandaloneDeleteReceipt(standaloneEng, standaloneProject, create, standaloneTarget, id, deleteAcceptedNoOp)
+							r.writeStandaloneDeleteLocked(root, rooted, fileKey, acceptedMC)
+							return
+						}
+					}
+					if wrotePending {
+						r.removeStandaloneDeleteLocked(root, rooted, fileKey)
+					}
+				}()
+
+				answer, failed = run(ctx)
+				done = true
 				return answer, failed
 			}
 			previous := d.made

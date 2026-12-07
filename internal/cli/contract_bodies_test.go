@@ -233,6 +233,7 @@ type contractWrite struct {
 	method      string
 	host        string
 	path        string
+	rawQuery    string
 	contentType string
 	body        string
 }
@@ -254,6 +255,7 @@ func captureWrite(r *http.Request, source string, rewrite func(*http.Request) st
 		method:      r.Method,
 		host:        host,
 		path:        r.URL.Path,
+		rawQuery:    r.URL.RawQuery,
 		contentType: r.Header.Get("Content-Type"),
 		body:        string(body),
 	}
@@ -576,6 +578,9 @@ func isS3NonJSONWrite(cw contractWrite) bool {
 	if cw.host != "s3.cloud.ru" || cw.method != http.MethodPut {
 		return false
 	}
+	if cw.rawQuery != "" || strings.Contains(cw.path, "?") {
+		return false
+	}
 	trimmed := strings.TrimSpace(cw.body)
 	if trimmed == "" {
 		return false
@@ -866,12 +871,56 @@ func TestContract_S3HostDoesNotBypassUnknownOrJSONWrites(t *testing.T) {
 			contentType: "text/plain",
 			body:        "raw-data",
 		},
+		{
+			source:      "synthetic-put-object-tagging-query",
+			method:      http.MethodPut,
+			host:        "s3.cloud.ru",
+			path:        "/bucket-web/k.txt",
+			rawQuery:    "tagging",
+			contentType: "application/xml",
+			body:        `<Tagging><TagSet/></Tagging>`,
+		},
+		{
+			source:      "synthetic-put-bucket-lifecycle-query",
+			method:      http.MethodPut,
+			host:        "s3.cloud.ru",
+			path:        "/bucket-new/",
+			rawQuery:    "lifecycle",
+			contentType: "application/xml",
+			body:        `<LifecycleConfiguration/>`,
+		},
 	} {
 		found := map[string]string{}
 		seen := map[*inventoryRequest]bool{}
 		checkContractWrite(cw, inventory, found, seen)
 		if len(found) == 0 {
-			t.Errorf("%s (%s https://%s%s) was silently bypassed instead of failing contract check", cw.source, cw.method, cw.host, cw.path)
+			t.Errorf("%s (%s https://%s%s?%s) was silently bypassed instead of failing contract check", cw.source, cw.method, cw.host, cw.path, cw.rawQuery)
+		}
+	}
+
+	// captureWrite must preserve r.URL.RawQuery so XML subresource PUTs such as
+	// PUT /bucket/key?tagging are not mistaken for raw object uploads.
+	for _, rawURL := range []string{
+		"https://s3.cloud.ru/bucket-web/k.txt?tagging",
+		"https://s3.cloud.ru/bucket-new/?lifecycle",
+	} {
+		req, err := http.NewRequest(http.MethodPut, rawURL, strings.NewReader(`<Tagging><TagSet/></Tagging>`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/xml")
+		cw := captureWrite(req, "captured-s3-xml-query", nil)
+		if cw.rawQuery == "" {
+			t.Fatalf("captureWrite dropped query for %s", rawURL)
+		}
+		if isS3NonJSONWrite(cw) {
+			t.Errorf("isS3NonJSONWrite wrongly bypassed %s", rawURL)
+		}
+		found := map[string]string{}
+		seen := map[*inventoryRequest]bool{}
+		checkContractWrite(cw, inventory, found, seen)
+		if len(found) == 0 {
+			t.Errorf("captured %s was silently bypassed instead of failing contract check", rawURL)
 		}
 	}
 

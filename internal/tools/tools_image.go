@@ -120,7 +120,9 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 		images, err := eng.Cloud.ListImagesInProject(ctx, req.ProjectID)
 		listed := make([]map[string]any, 0, len(images))
 		for _, im := range images {
-			if strings.EqualFold(im.Type, provision.ImageTypePrivate) {
+			// Project-scoped list entries may omit type; treat empty type as
+			// private, matching the image catalog.
+			if typ := strings.TrimSpace(im.Type); typ == "" || strings.EqualFold(typ, provision.ImageTypePrivate) {
 				listed = append(listed, map[string]any{"id": im.ID, "name": im.Name, "status": im.Status})
 			}
 		}

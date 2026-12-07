@@ -805,10 +805,45 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 		forget()
 		return "", false, false
 	}
-	listSaid, listed, listedID := r.checkByList(ctx, intent.Intent{Tool: name, Name: mc.Name, Target: mc.Target, ProjectID: mc.ProjectID}, mc.ProjectID)
-	if listed && (name != "image_create" || mc.ID == "" || listedID == mc.ID) {
-		forget()
-		return "", false, false
+	listSaid, listed, listedID, listedStatus := r.checkByListWithStatus(ctx, intent.Intent{Tool: name, Name: mc.Name, Target: mc.Target, ProjectID: mc.ProjectID}, mc.ProjectID)
+	if listed {
+		switch name {
+		case "ca_deploy":
+			// Keep the receipt while the app appears in ca_list (including DEPLOYING)
+			// and answer directly without falling through to Create.
+			out := map[string]any{
+				"status": "waiting",
+				"name":   mc.Name,
+				"message": i18n.Tf(
+					"An earlier %s of %s is already listed (status %s): no second create was sent.",
+					"Предыдущий вызов %s для %s уже есть в списке (статус %s): второе создание не отправлено.",
+					name, quoteCloud(resource), quoteCloud(firstNonEmptyStr(listedStatus, "unknown"))),
+				"repeat_of": map[string]any{"tool": name, "id": mc.ID, "started_at": mc.StartedAt.UTC().Format(time.RFC3339)},
+			}
+			if listedID != "" {
+				out["id"] = listedID
+				out["existing_id"] = listedID
+				cloudText(out, "id", "existing_id")
+			}
+			if listedStatus != "" {
+				out["resource_status"] = listedStatus
+				cloudText(out, "resource_status")
+			}
+			nextStep(out, "ca_get", map[string]any{"name": mc.Name})
+			return toJSON(out), false, true
+		case "k8s_add_nodepool":
+			// The receipt already matched a live node pool in the first list read.
+			// Answer directly and keep the receipt so a stale second list read
+			// cannot allow another Create.
+			clusterID := firstNonEmptyStr(strings.TrimPrefix(mc.Target, "cluster_id="), stringArg(args, "cluster_id"))
+			text, isErr := nameTakenResult(i18n.T("node pool", "группа узлов"), mc.Name, listedID, listedStatus, "k8s_nodepools cluster_id="+clusterID)
+			return text, isErr, true
+		default:
+			if name != "image_create" || mc.ID == "" || listedID == mc.ID {
+				forget()
+				return "", false, false
+			}
+		}
 	}
 	ref, refField := mc.ID, "id"
 	if name == "pg_backup_create" && mc.Next == "pg_operation" {
