@@ -125,14 +125,38 @@ func TestPages_FitTheScreenAndButtonsStayOnOneLine(t *testing.T) {
 		ld := longer.data.(consentData)
 		ld.For = string(ForAgent)
 		longer.data = ld
+		unboundedSess := &session{cfg: Config{Now: func() time.Time { return time.Date(2026, 11, 10, 8, 40, 0, 0, time.Local) }},
+			store: &twoProfiles{}, who: person{Sub: "u", Login: "demo@example.com"},
+			until:     time.Date(2026, 11, 10, 9, 10, 0, 0, time.Local),
+			choice:    Choice{Preselect: "prj-3", PreselectFrom: TFromProfile("default"), Days: 7},
+			unchecked: "x",
+			projects: []project{
+				{ID: "prj-1", Name: "analytics-dev", Customer: "c1", CustomerName: "ООО «Пример»", Allowed: true,
+					ExistingRoles: map[Audience]existingRole{ForMe: {Checked: true}, ForAgent: {Checked: true}}},
+				{ID: "prj-3", Name: "ml-sandbox", Customer: "c1", CustomerName: "ООО «Пример»", Allowed: true,
+					ExistingRoles: map[Audience]existingRole{
+						ForMe:    {Checked: true, Unbounded: true},
+						ForAgent: {Checked: true, Unbounded: true},
+					}},
+			}}
+		unboundedPage := consentPage(unboundedSess)
+		ud := unboundedPage.data.(consentData)
+		ud.For = string(ForAgent)
+		unboundedPage.data = ud
+		doneUnparseable := done
+		doneUnparseable.RoleKept = true
+		doneUnparseable.RoleUnbounded = false
+		doneUnparseable.RoleExpiresAt = time.Time{}
 		pages := map[string]page{
-			"consent08":     tallestConsent(false),
-			"consent09":     tallestConsent(true),
-			"consent09long": longer,
-			"done":          donePage(done).signed(user),
-			"cancelled":     cancelledPage().signed(user),
-			"error":         errorPage(errors.New("the cloud did not answer")).signed(user),
-			"refused":       refusedPage(tForeignTitle(), tForeignLink()).signed(user),
+			"consent08":        tallestConsent(false),
+			"consent09":        tallestConsent(true),
+			"consent09long":    longer,
+			"consent09forever": unboundedPage,
+			"done":             donePage(done).signed(user),
+			"doneUnparseable":  donePage(doneUnparseable).signed(user),
+			"cancelled":        cancelledPage().signed(user),
+			"error":            errorPage(errors.New("the cloud did not answer")).signed(user),
+			"refused":          refusedPage(tForeignTitle(), tForeignLink()).signed(user),
 		}
 		for name, p := range pages {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -156,6 +180,14 @@ func TestPages_FitTheScreenAndButtonsStayOnOneLine(t *testing.T) {
 					}
 					if got := br.eval(t, wrappedButtons); got != "" {
 						t.Errorf("%s: buttons not on one line: %s", label, got)
+					}
+					if name == "consent09forever" {
+						// Verify in real Chromium CSS that the account tooltip for an
+						// unbounded role shows the unbounded wording and never claims expiry.
+						tip := br.eval(t, `(()=>{const el=document.getElementById('h-account');const parts=[...el.childNodes].filter(n=>n.nodeType===3||getComputedStyle(n).display!=='none').map(n=>n.textContent);return parts.join('').trim()})()`)
+						if tip != tAccountHintUnbounded() {
+							t.Errorf("%s: #h-account visible tooltip = %q, want %q", label, tip, tAccountHintUnbounded())
+						}
 					}
 				}
 			}

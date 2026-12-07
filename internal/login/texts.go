@@ -144,12 +144,18 @@ func tPlanAccountToChoose() string {
 	return i18n.T(" in the project you choose", " в проекте, который вы выберете")
 }
 
-// tAccountHint: whether the account is new is known only after the page
-// (step 12), so the role «expires in its term», not «with the key»
-// («Риск», conclusion 28.3).
+// tAccountHint: after sign-out the account stays and its role keeps its term
+// (timed or unbounded, without claiming an unbounded role expires).
 func tAccountHint() string {
-	return i18n.Tf("It will be created, or the existing one reused. After you sign out of %s, the account remains and the role expires at the end of its term",
-		"Будет создан или использован уже созданный. После выхода из %s аккаунт останется, а роль истечет в свой срок", product.PageName)
+	return i18n.Tf("It will be created, or the existing one reused. After you sign out of %s, the account remains, and its role keeps its term (or stays with no end date)",
+		"Будет создан или использован уже созданный. После выхода из %s аккаунт останется, а его роль сохранит свой срок (или останется бессрочной)", product.PageName)
+}
+
+// tAccountHintUnbounded is the account hint when the selected project and
+// audience already hold an unbounded role.
+func tAccountHintUnbounded() string {
+	return i18n.Tf("It will be created, or the existing one reused. After you sign out of %s, the account remains, and its role stays active with no end date",
+		"Будет создан или использован уже созданный. После выхода из %s аккаунт останется, а его роль продолжит действовать бессрочно", product.PageName)
 }
 
 // tPlanKey is the new access key's term in the consent plan, shown
@@ -264,6 +270,10 @@ func tQuoted(name string) string { return i18n.Tf("“%s”", "«%s»", name) }
 // unbounded role the account held stays so (A18-26).
 func tUntil(day string) string { return i18n.Tf("until %s", "до %s", day) }
 func tUnbounded() string       { return i18n.T("with no end date", "бессрочно") }
+func tRoleTermUnknown() string {
+	return i18n.T("previous term kept (expiry date could not be read)",
+		"прежний срок сохранен (дату окончания не удалось прочитать)")
+}
 func tRoleTerm(until time.Time, unbounded bool) string {
 	if unbounded {
 		return tUnbounded()
@@ -362,8 +372,8 @@ func tAgentWarnLine(until string) string {
 		return i18n.T("The agent will get project administrator rights: it can delete any resources of the project, including those not created through evo CMCP, and issue new keys",
 			"Агент получит права администратора проекта: любые ресурсы проекта, в том числе созданные не через evo CMCP, он может удалять, а также выпускать новые ключи")
 	}
-	return i18n.Tf("The agent will get project administrator rights: it can delete any resources of the project, including those not created through evo CMCP, and issue new keys. The role is granted until %s",
-		"Агент получит права администратора проекта: любые ресурсы проекта, в том числе созданные не через evo CMCP, он может удалять, а также выпускать новые ключи. Роль выдается со сроком до %s", until)
+	return i18n.Tf("The agent will get project administrator rights: it can delete any resources of the project, including those not created through evo CMCP, and issue new keys. The key will be valid until %s (the role term may differ if the account already holds a longer or unbounded role — see the consent page)",
+		"Агент получит права администратора проекта: любые ресурсы проекта, в том числе созданные не через evo CMCP, он может удалять, а также выпускать новые ключи. Ключ будет действовать до %s (срок роли может отличаться, если у аккаунта уже есть более длительная или бессрочная роль — подробнее на странице согласия)", until)
 }
 func tAgentRevokeLine() string {
 	return i18n.T("To revoke earlier: evo logout deletes the key; the role is removed in the Cloud.ru console",
@@ -412,8 +422,23 @@ func tStepAccount(account string, reused bool) string {
 	}
 	return i18n.Tf("account %s… created", "аккаунт %s… создан", account)
 }
-func tStepRole() string { return i18n.T("role… granted", "роль… выдана") }
-func tStepKey() string  { return i18n.T("key… issued", "ключ… выпущен") }
+func tStepRole(until time.Time, unbounded, unchanged bool) string {
+	if !unchanged {
+		return i18n.T("role… granted", "роль… выдана")
+	}
+	switch {
+	case unbounded:
+		return i18n.T("role… existing role kept unchanged (with no end date)",
+			"роль… существующая сохранена без изменений (бессрочно)")
+	case until.IsZero():
+		return i18n.T("role… existing role kept unchanged (expiry date could not be read)",
+			"роль… существующая сохранена без изменений (срок не распознан)")
+	default:
+		return i18n.Tf("role… existing role kept unchanged (until %s)",
+			"роль… существующая сохранена без изменений (до %s)", day(until))
+	}
+}
+func tStepKey() string { return i18n.T("key… issued", "ключ… выпущен") }
 func tStepKeyCheck() string {
 	return i18n.T("key check… passed", "проверка ключа… пройдена")
 }
@@ -450,20 +475,28 @@ func TResultRole(until time.Time, unbounded bool) string {
 }
 
 // TResultRoleForKey names the shared role's term in the CLI result,
-// distinguishing it from the new key's term and explicitly noting when an
-// existing longer or unbounded role was left unchanged by this sign-in.
+// distinguishing it from the new key's term and reporting unchanged strictly
+// from whether this sign-in left the existing permission untouched in IAM.
 func TResultRoleForKey(account string, roleUntil time.Time, roleUnbounded bool, keyUntil time.Time, roleKept bool) string {
+	if roleKept && !roleUnbounded && roleUntil.IsZero() {
+		return i18n.Tf("The role “%s” keeps its previous term — expiry date could not be read (shared role of account %s — unchanged by this sign-in)",
+			"Роль «%s» сохранена с прежним сроком — дату окончания не удалось прочитать (общая роль аккаунта %s — этим входом не изменена)",
+			auth.LoginRoleDisplayName, account)
+	}
 	base := TResultRole(roleUntil, roleUnbounded)
 	switch {
+	case !roleKept:
+		return base + i18n.Tf(" (shared role of account %s)",
+			" (общая роль аккаунта %s)", account)
 	case roleUnbounded:
 		return base + i18n.Tf(" (shared role of account %s — unchanged by this sign-in)",
 			" (общая роль аккаунта %s — этим входом не изменена)", account)
-	case roleKept || roleLongerThanKey(roleUntil, false, keyUntil):
+	case !keyUntil.IsZero() && roleUntil.After(keyUntil):
 		return base + i18n.Tf(" (shared role of account %s, longer than the new key — unchanged by this sign-in)",
 			" (общая роль аккаунта %s, длиннее нового ключа — этим входом не изменена)", account)
 	default:
-		return base + i18n.Tf(" (shared role of account %s)",
-			" (общая роль аккаунта %s)", account)
+		return base + i18n.Tf(" (shared role of account %s — unchanged by this sign-in)",
+			" (общая роль аккаунта %s — этим входом не изменена)", account)
 	}
 }
 func TResultReused(account, previousKey string) string {

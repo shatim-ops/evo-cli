@@ -106,13 +106,14 @@ type Result struct {
 	// CustomerName is the organization of the project, for the page.
 	CustomerName string
 	// RoleExpiresAt is the role's actual term: a longer one the account
-	// held is kept («Риск», conclusion 26); zero when RoleUnbounded — the
-	// account held the role without a term, and it stays so (A18-26).
+	// held is kept («Риск», conclusion 26); zero when RoleUnbounded (the
+	// account held the role without a term, A18-26) or when an existing
+	// active permission's non-empty expiry could not be parsed (RoleKept
+	// is true, RoleUnbounded is false).
 	RoleExpiresAt time.Time
 	RoleUnbounded bool
-	// RoleKept is true when the account already held the shared role for
-	// longer than the new key (or with no end date) and this sign-in left
-	// that role unchanged.
+	// RoleKept is true when this sign-in left an existing active role
+	// permission unchanged (sent no create or extend write to IAM).
 	RoleKept      bool
 	AccountReused bool
 	// RevokedKeyID is the key ID of the previous key, revoked; PreviousNote
@@ -452,21 +453,51 @@ func (s *session) readExistingRoles(ctx context.Context) {
 				}
 				continue
 			}
-			if len(perms) == 0 {
+			active := activePermissions(perms)
+			if len(active) == 0 {
 				setExistingRole(p, aud, existingRole{Checked: true})
 				continue
 			}
-			if perms[0].ExpiresAt == "" {
+			var best time.Time
+			unbounded := false
+			unparseable := false
+			for _, perm := range active {
+				if perm.ExpiresAt == "" {
+					unbounded = true
+					break
+				}
+				t, perr := time.Parse(time.RFC3339, perm.ExpiresAt)
+				if perr != nil {
+					unparseable = true
+					continue
+				}
+				if t.After(best) {
+					best = t
+				}
+			}
+			if unbounded {
 				setExistingRole(p, aud, existingRole{Checked: true, Unbounded: true})
 				continue
 			}
-			t, perr := time.Parse(time.RFC3339, perms[0].ExpiresAt)
-			if perr != nil {
+			if unparseable {
 				continue
 			}
-			setExistingRole(p, aud, existingRole{Checked: true, ExpiresAt: t})
+			setExistingRole(p, aud, existingRole{Checked: true, ExpiresAt: best})
 		}
 	}
+}
+
+// activePermissions keeps only enabled role permissions, matching whoami:
+// disabled permissions (enabled: false) do not grant access and must not be
+// treated as an active or unbounded role.
+func activePermissions(perms []iamadmin.Permission) []iamadmin.Permission {
+	var out []iamadmin.Permission
+	for _, p := range perms {
+		if p.Enabled {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func setExistingRole(p *project, aud Audience, er existingRole) {
@@ -823,12 +854,12 @@ func (s *session) make(ctx context.Context, pl plan, say func(string)) (Result, 
 
 	// 15. The role until the key's term: a shorter one is moved forward,
 	// a longer one kept, none created.
-	roleTerm, roleKept, err := s.role(ctx, p, sa, pl.term)
+	roleTerm, roleUnbounded, roleKept, err := s.role(ctx, p, sa, pl.term)
 	if err != nil {
 		return res, at(stepPermission, refused(forbidden(err, p.Name), eNotGrantedRole(), eRoleRefusedHint()))
 	}
-	res.RoleExpiresAt, res.RoleUnbounded = roleTerm, roleTerm.IsZero()
-	say(tStepRole())
+	res.RoleExpiresAt, res.RoleUnbounded, res.RoleKept = roleTerm, roleUnbounded, roleKept
+	say(tStepRole(roleTerm, roleUnbounded, roleKept))
 
 	// 16. The key, last.
 	key, err := s.admin.CreateAccessKey(ctx, sa, desc, time.Duration(pl.days)*24*time.Hour)
@@ -847,7 +878,6 @@ func (s *session) make(ctx context.Context, pl plan, say func(string)) (Result, 
 	if t, err := time.Parse(time.RFC3339, key.ExpiredAt); err == nil {
 		res.KeyExpiresAt = t
 	}
-	res.RoleKept = roleKept && roleLongerThanKey(res.RoleExpiresAt, res.RoleUnbounded, res.KeyExpiresAt)
 	say(tStepKey())
 
 	// 17. The key works, by the exchange of every later command.
@@ -873,34 +903,52 @@ func (s *session) make(ctx context.Context, pl plan, say func(string)) (Result, 
 	return res, nil
 }
 
-// role grants the account the login role until term: a permission of a
-// shorter term is moved forward, a longer one kept.
-// It returns the role's actual term (zero for an unbounded one) and whether
-// the existing permission was left unchanged.
-func (s *session) role(ctx context.Context, p project, sa string, term time.Time) (time.Time, bool, error) {
+// role grants the account the login role until term: a shorter active
+// permission is moved forward, while a longer, unbounded, or unparseable
+// active permission is left unchanged so existing access is never shortened.
+// It returns the role's actual term (zero when unbounded or unparseable),
+// whether it is unbounded, and whether the existing permission was left
+// unchanged (no write request sent to IAM).
+func (s *session) role(ctx context.Context, p project, sa string, term time.Time) (time.Time, bool, bool, error) {
 	perms, err := s.admin.RolePermissions(ctx, p.ID, sa, auth.LoginRoleName)
 	if err != nil {
-		return term, false, err
+		return term, false, false, err
 	}
-	if len(perms) > 0 {
-		have, perr := time.Parse(time.RFC3339, perms[0].ExpiresAt)
-		if perms[0].ExpiresAt != "" && (perr != nil || have.Before(term)) {
-			if err := s.admin.ExtendPermission(ctx, perms[0].ID, term); err != nil {
-				return term, false, err
+	active := activePermissions(perms)
+	if len(active) > 0 {
+		var latestPerm iamadmin.Permission
+		var latest time.Time
+		hasLatest := false
+		hasUnparseable := false
+		for _, perm := range active {
+			if perm.ExpiresAt == "" {
+				// Unbounded: kept, and named so, not by the key's term (A18-26).
+				return time.Time{}, true, true, nil
 			}
-			// A later refusal moves the term back (R-55); an unreadable
-			// one has nothing to go back to.
-			if perr == nil {
-				s.made = append(s.made, undo{tUndoRoleTerm(),
-					func(ctx context.Context) error { return s.admin.ExtendPermission(ctx, perms[0].ID, have) }})
+			have, perr := time.Parse(time.RFC3339, perm.ExpiresAt)
+			if perr != nil {
+				hasUnparseable = true
+				continue
 			}
-			return term, false, nil
+			if !hasLatest || have.After(latest) {
+				latestPerm, latest, hasLatest = perm, have, true
+			}
 		}
-		if perms[0].ExpiresAt == "" {
-			// Unbounded: kept, and named so, not by the key's term (A18-26).
-			return time.Time{}, true, nil
+		if hasUnparseable {
+			// An active permission with a non-empty unparseable expiry could
+			// outlast term (e.g., RFC1123 date); never overwrite or shorten it.
+			return time.Time{}, false, true, nil
 		}
-		return have, true, nil
+		if hasLatest && latest.Before(term) {
+			if err := s.admin.ExtendPermission(ctx, latestPerm.ID, term); err != nil {
+				return term, false, false, err
+			}
+			// A later refusal moves the term back (R-55).
+			s.made = append(s.made, undo{tUndoRoleTerm(),
+				func(ctx context.Context) error { return s.admin.ExtendPermission(ctx, latestPerm.ID, latest) }})
+			return term, false, false, nil
+		}
+		return latest, false, true, nil
 	}
 	g := iamadmin.Grant{SubjectID: sa, ResourceID: p.ID, RoleName: auth.LoginRoleName, ExpiresAt: term}
 	perm, err := s.admin.CreatePermission(ctx, g)
@@ -908,17 +956,17 @@ func (s *session) role(ctx context.Context, p project, sa string, term time.Time
 		// A custom role of the same name: the product role by its id.
 		id, rerr := s.admin.RoleID(ctx, p.Customer, auth.LoginRoleName)
 		if rerr != nil {
-			return term, false, err
+			return term, false, false, err
 		}
 		g.RoleName, g.RoleID = "", id
 		perm, err = s.admin.CreatePermission(ctx, g)
 	}
 	if err != nil {
-		return term, false, err
+		return term, false, false, err
 	}
 	s.made = append(s.made, undo{tUndoRole(),
 		func(ctx context.Context) error { return s.admin.DeletePermission(ctx, perm.ID) }})
-	return term, false, nil
+	return term, false, false, nil
 }
 
 // checkKey exchanges the new key for a token as every later command will.

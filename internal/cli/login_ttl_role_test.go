@@ -8,9 +8,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -226,6 +228,170 @@ func TestLoginCLI_ShortKeyWithLongerExistingRole_TextAndJSON(t *testing.T) {
 					}
 				})
 			}
+		})
+	}
+}
+
+func TestLoginCLI_RoleUnchangedFact_ClockSkew_30sMargin_And_RFC1123(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	for _, tc := range []struct {
+		lang              string
+		wantUnchanged     string
+		wantStepGranted   string
+		wantStepUnchanged string
+	}{
+		{
+			lang:              i18n.RU,
+			wantUnchanged:     "этим входом не изменена",
+			wantStepGranted:   "роль… выдана",
+			wantStepUnchanged: "роль… существующая сохранена без изменений",
+		},
+		{
+			lang:              i18n.EN,
+			wantUnchanged:     "unchanged by this sign-in",
+			wantStepGranted:   "role… granted",
+			wantStepUnchanged: "role… existing role kept unchanged",
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+
+			t.Run("client clock +2m ahead on first creation: role_unchanged=false in JSON, CLI, and HTML", func(t *testing.T) {
+				for _, jsonMode := range []bool{false, true} {
+					setupCLI(t)
+					w, pages := grantingWorldWithPages(t, loginworld.Variant{}, login.ForMe, "7")
+					baseCfg := loginConfig
+					loginConfig = func(say func(string, string), open func(string) error) login.Config {
+						c := baseCfg(say, open)
+						c.Now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+						return c
+					}
+					args := []string{"login", "--for", "me", "--key-ttl", "7d"}
+					if jsonMode {
+						args = append([]string{"--json"}, args...)
+					}
+					code, stdout, stderr := runCLI(t, "", args...)
+					_, doneHTML := pages()
+					if code != 0 {
+						t.Fatalf("json=%v exit %d\n%s\n%s", jsonMode, code, stdout, stderr)
+					}
+					sawPost := false
+					for _, call := range w.Calls() {
+						if call == "POST /api/v3/permissions" {
+							sawPost = true
+						}
+					}
+					if !sawPost {
+						t.Fatalf("expected POST /api/v3/permissions, calls=%v", w.Calls())
+					}
+					wantHTMLUnchanged := tc.wantUnchanged
+					if jsonMode {
+						wantHTMLUnchanged = "unchanged by this sign-in"
+					}
+					if strings.Contains(doneHTML, wantHTMLUnchanged) {
+						t.Errorf("json=%v done HTML falsely says unchanged:\n%s", jsonMode, doneHTML)
+					}
+					if jsonMode {
+						var got map[string]any
+						if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+							t.Fatalf("invalid JSON %q: %v", stdout, err)
+						}
+						if got["role_unchanged"] != false || got["role_unbounded"] != false {
+							t.Errorf("clock skew first login JSON unexpected role flags: %s", stdout)
+						}
+					} else {
+						out := stdout + stderr
+						if strings.Contains(out, tc.wantUnchanged) || !strings.Contains(out, tc.wantStepGranted) {
+							t.Errorf("clock skew first login CLI output unexpected:\n%s", out)
+						}
+					}
+				}
+			})
+
+			t.Run("existing role 30s longer than key: 0 writes and role_unchanged=true in JSON, CLI, and HTML", func(t *testing.T) {
+				for _, jsonMode := range []bool{false, true} {
+					setupCLI(t)
+					w, pages := grantingWorldWithPages(t, loginworld.Variant{PermExpiresIn: 7*24*time.Hour + 30*time.Second}, login.ForMe, "7")
+					args := []string{"login", "--for", "me", "--key-ttl", "7d"}
+					if jsonMode {
+						args = append([]string{"--json"}, args...)
+					}
+					code, stdout, stderr := runCLI(t, "", args...)
+					_, doneHTML := pages()
+					if code != 0 {
+						t.Fatalf("json=%v exit %d\n%s\n%s", jsonMode, code, stdout, stderr)
+					}
+					for _, call := range w.Calls() {
+						if call == "POST /api/v3/permissions" || strings.HasPrefix(call, "PUT /api/v3/permissions/") {
+							t.Fatalf("expected 0 role writes for +30s existing role, saw %q", call)
+						}
+					}
+					wantHTMLUnchanged := tc.wantUnchanged
+					if jsonMode {
+						wantHTMLUnchanged = "unchanged by this sign-in"
+					}
+					if !strings.Contains(doneHTML, wantHTMLUnchanged) {
+						t.Errorf("json=%v done HTML lacks unchanged wording %q", jsonMode, wantHTMLUnchanged)
+					}
+					if jsonMode {
+						var got map[string]any
+						if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+							t.Fatalf("invalid JSON %q: %v", stdout, err)
+						}
+						if got["role_unchanged"] != true || got["role_unbounded"] != false {
+							t.Errorf("+30s existing role JSON unexpected role flags: %s", stdout)
+						}
+					} else {
+						out := stdout + stderr
+						if !strings.Contains(out, tc.wantUnchanged) || !strings.Contains(out, tc.wantStepUnchanged) || strings.Contains(out, tc.wantStepGranted) {
+							t.Errorf("+30s existing role CLI output unexpected:\n%s", out)
+						}
+					}
+				}
+			})
+
+			t.Run("RFC1123 expiresAt in preview and grant: 0 PUT writes, role_unchanged=true, no bogus role_expires_at", func(t *testing.T) {
+				setupCLI(t)
+				var writes atomic.Int32
+				w, pages := grantingWorldWithPages(t, loginworld.Variant{
+					PermExpiresIn: 30 * 24 * time.Hour,
+					BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+						if r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet {
+							rw.Header().Set("Content-Type", "application/json")
+							rw.WriteHeader(http.StatusOK)
+							_, _ = rw.Write([]byte(`{"permissions":[{"id":"perm-rfc1123","roleName":"` + auth.LoginRoleName + `","expiresAt":"Thu, 07 Jan 2027 00:00:00 GMT","enabled":true}]}`))
+							return true
+						}
+						if strings.HasPrefix(r.URL.Path, "/api/v3/permissions") && (r.Method == http.MethodPut || r.Method == http.MethodPost) {
+							writes.Add(1)
+						}
+						return false
+					},
+				}, login.ForMe, "7")
+				code, stdout, stderr := runCLI(t, "", "--json", "login", "--for", "me", "--key-ttl", "7d")
+				_, doneHTML := pages()
+				if code != 0 {
+					t.Fatalf("RFC1123 --json exit %d\n%s\n%s", code, stdout, stderr)
+				}
+				if writes.Load() != 0 {
+					t.Fatalf("expected 0 role writes on RFC1123 expiresAt, got %d; calls=%v", writes.Load(), w.Calls())
+				}
+				var got map[string]any
+				if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+					t.Fatalf("invalid JSON %q: %v", stdout, err)
+				}
+				if got["role_unchanged"] != true || got["role_unbounded"] != false {
+					t.Errorf("RFC1123 JSON unexpected role flags: %s", stdout)
+				}
+				if _, hasExp := got["role_expires_at"]; hasExp {
+					t.Errorf("RFC1123 JSON must omit unparseable role_expires_at: %s", stdout)
+				}
+				if strings.Contains(doneHTML, "01.01.0001") || !strings.Contains(doneHTML, "unchanged by this sign-in") {
+					t.Errorf("RFC1123 done HTML unexpected:\n%s", doneHTML)
+				}
+			})
 		})
 	}
 }

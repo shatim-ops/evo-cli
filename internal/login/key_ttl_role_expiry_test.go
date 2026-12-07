@@ -8,17 +8,22 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/iamadmin"
 	"github.com/shatim-ops/evo-cli/internal/loginworld"
 )
 
@@ -492,4 +497,515 @@ func TestLogin_RolePreview_UnparseableDateAndOverCapProjects(t *testing.T) {
 			t.Errorf("project beyond maxPreviewRoleProjects must stay on neutral role-unknown")
 		}
 	})
+}
+
+func TestLogin_UnparseableRoleExpiryRFC1123_NeverShortensExistingRole(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const rfc1123Date = "Thu, 07 Jan 2027 00:00:00 GMT"
+
+	for _, tc := range []struct {
+		lang              string
+		wantPreview       string
+		wantStepUnchanged string
+		forbidStepGranted string
+		wantDoneUnknown   string
+		wantDoneUnchanged string
+		wantCLIUnknown    string
+	}{
+		{
+			lang:              i18n.RU,
+			wantPreview:       "не короче срока ключа; более длительную этот вход не сократит",
+			wantStepUnchanged: "существующая сохранена без изменений (срок не распознан)",
+			forbidStepGranted: "роль… выдана",
+			wantDoneUnknown:   "прежний срок сохранен (дату окончания не удалось прочитать)",
+			wantDoneUnchanged: "этим входом не изменена",
+			wantCLIUnknown:    "сохранена с прежним сроком — дату окончания не удалось прочитать",
+		},
+		{
+			lang:              i18n.EN,
+			wantPreview:       "at least for the key term; a longer one will not be shortened",
+			wantStepUnchanged: "existing role kept unchanged (expiry date could not be read)",
+			forbidStepGranted: "role… granted",
+			wantDoneUnknown:   "previous term kept (expiry date could not be read)",
+			wantDoneUnchanged: "unchanged by this sign-in",
+			wantCLIUnknown:    "keeps its previous term — expiry date could not be read",
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			var permReads atomic.Int32
+			var permWrites atomic.Int32
+
+			w := newWorld(t, loginworld.Variant{
+				PermExpiresIn: 30 * 24 * time.Hour,
+				BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+					if r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet {
+						permReads.Add(1)
+						rw.Header().Set("Content-Type", "application/json")
+						rw.WriteHeader(http.StatusOK)
+						_, _ = rw.Write([]byte(`{"permissions":[{"id":"perm-rfc1123","roleName":"` + auth.LoginRoleName + `","expiresAt":"` + rfc1123Date + `","enabled":true}]}`))
+						return true
+					}
+					if strings.HasPrefix(r.URL.Path, "/api/v3/permissions") && (r.Method == http.MethodPut || r.Method == http.MethodPost) {
+						permWrites.Add(1)
+					}
+					return false
+				},
+			})
+
+			r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, nil)
+			if r.err != nil {
+				t.Fatalf("login failed on RFC1123 expiresAt: %v", r.err)
+			}
+			if permReads.Load() < 2 {
+				t.Fatalf("expected IAM permissions to be read in both preview and post-consent grant, got %d reads", permReads.Load())
+			}
+			if got := permWrites.Load(); got != 0 {
+				t.Fatalf("unparseable existing role must never be overwritten (expected 0 PUT/POST writes), got %d; calls=%v", got, w.Calls())
+			}
+			for _, call := range w.Calls() {
+				if call == "POST /api/v3/permissions" || strings.HasPrefix(call, "PUT /api/v3/permissions/") {
+					t.Fatalf("unexpected permission write %q on RFC1123 expiresAt", call)
+				}
+			}
+			if !r.res.RoleKept || r.res.RoleUnbounded || !r.res.RoleExpiresAt.IsZero() {
+				t.Fatalf("unexpected result flags: kept=%v unbounded=%v expires=%v", r.res.RoleKept, r.res.RoleUnbounded, r.res.RoleExpiresAt)
+			}
+
+			planText := visibleText(regexp.MustCompile(`(?s)<div class="plan".*?</div>`).FindString(r.b.consent))
+			if !strings.Contains(planText, tc.wantPreview) {
+				t.Errorf("preview lacks neutral role wording %q:\n%s", tc.wantPreview, planText)
+			}
+			if strings.Contains(r.out, tc.forbidStepGranted) {
+				t.Errorf("terminal step falsely claimed role was granted:\n%s", r.out)
+			}
+			if !strings.Contains(r.out, tc.wantStepUnchanged) {
+				t.Errorf("terminal step lacks unchanged unknown-term wording %q:\n%s", tc.wantStepUnchanged, r.out)
+			}
+
+			doneText := visibleText(r.b.page)
+			for _, want := range []string{tc.wantDoneUnknown, tc.wantDoneUnchanged} {
+				if !strings.Contains(doneText, want) {
+					t.Errorf("done page lacks %q:\n%s", want, doneText)
+				}
+			}
+			if strings.Contains(doneText, "01.01.0001") {
+				t.Errorf("done page rendered zero date:\n%s", doneText)
+			}
+
+			cliLine := TResultRoleForKey(r.res.Account, r.res.RoleExpiresAt, r.res.RoleUnbounded, r.res.KeyExpiresAt, r.res.RoleKept)
+			if !strings.Contains(cliLine, tc.wantCLIUnknown) || strings.Contains(cliLine, "01.01.0001") {
+				t.Errorf("unexpected CLI role summary line: %q", cliLine)
+			}
+		})
+	}
+}
+
+func TestLogin_DisabledPermission_NotTreatedAsActiveOrUnbounded(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	for _, tc := range []struct {
+		lang              string
+		wantUnbounded     string
+		wantDoneUnchanged string
+		wantStepGranted   string
+	}{
+		{
+			lang:              i18n.RU,
+			wantUnbounded:     "бессрочно",
+			wantDoneUnchanged: "этим входом не изменена",
+			wantStepGranted:   "роль… выдана",
+		},
+		{
+			lang:              i18n.EN,
+			wantUnbounded:     "with no end date",
+			wantDoneUnchanged: "unchanged by this sign-in",
+			wantStepGranted:   "role… granted",
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			var granted atomic.Bool
+
+			w := newWorld(t, loginworld.Variant{
+				AccountExists: true,
+				BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+					if r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet && !granted.Load() {
+						rw.Header().Set("Content-Type", "application/json")
+						rw.WriteHeader(http.StatusOK)
+						_, _ = rw.Write([]byte(`{"permissions":[{"id":"perm-disabled","roleName":"` + auth.LoginRoleName + `","expiresAt":"","enabled":false}]}`))
+						return true
+					}
+					if r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodPost {
+						granted.Store(true)
+					}
+					return false
+				},
+			})
+
+			r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, nil)
+			if r.err != nil {
+				t.Fatalf("login failed with disabled permission: %v", r.err)
+			}
+			if r.res.RoleUnbounded || r.res.RoleKept || r.res.RoleExpiresAt.IsZero() {
+				t.Fatalf("disabled permission must not produce unbounded/unchanged role: %+v", r.res)
+			}
+			if !granted.Load() {
+				t.Fatalf("expected POST /api/v3/permissions to grant active role when only disabled binding exists; calls=%v", w.Calls())
+			}
+			if len(w.Permissions()) != 1 {
+				t.Fatalf("expected 1 active permission created in cloud, got %d", len(w.Permissions()))
+			}
+
+			planText := visibleText(regexp.MustCompile(`(?s)<div class="plan".*?</div>`).FindString(r.b.consent))
+			if strings.Contains(planText, tc.wantUnbounded) || strings.Contains(r.b.consent, "s-er-") {
+				t.Errorf("preview falsely treated disabled permission as active unbounded role:\n%s", planText)
+			}
+			if !strings.Contains(r.out, tc.wantStepGranted) {
+				t.Errorf("expected granted step in terminal output:\n%s", r.out)
+			}
+			doneText := visibleText(r.b.page)
+			if strings.Contains(doneText, tc.wantUnbounded) || strings.Contains(doneText, tc.wantDoneUnchanged) {
+				t.Errorf("done page falsely reported disabled permission as unbounded/unchanged:\n%s", doneText)
+			}
+		})
+	}
+}
+
+func TestLogin_TextsConsistentBeforeAndAfterConsent_RUAndEN(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	for _, tc := range []struct {
+		lang                 string
+		wantAgentKeyWarn     string
+		forbidAgentRoleClaim string
+		wantStepKeptPrefix   string
+		forbidStepGranted    string
+		wantUnbounded        string
+		forbidAccountExpire  string
+		wantAccountUnbounded string
+	}{
+		{
+			lang:                 i18n.RU,
+			wantAgentKeyWarn:     "Ключ будет действовать до ",
+			forbidAgentRoleClaim: "Роль выдается со сроком до",
+			wantStepKeptPrefix:   "роль… существующая сохранена без изменений",
+			forbidStepGranted:    "роль… выдана",
+			wantUnbounded:        "бессрочно",
+			forbidAccountExpire:  "роль истечет в свой срок",
+			wantAccountUnbounded: "продолжит действовать бессрочно",
+		},
+		{
+			lang:                 i18n.EN,
+			wantAgentKeyWarn:     "The key will be valid until ",
+			forbidAgentRoleClaim: "The role is granted until",
+			wantStepKeptPrefix:   "role… existing role kept unchanged",
+			forbidStepGranted:    "role… granted",
+			wantUnbounded:        "with no end date",
+			forbidAccountExpire:  "expires at the end of its term",
+			wantAccountUnbounded: "stays active with no end date",
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+
+			t.Run("agent pre-consent warning and unchanged unbounded role step", func(t *testing.T) {
+				var makeUnbounded atomic.Bool
+				w := newWorld(t, loginworld.Variant{
+					BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+						if makeUnbounded.Load() && r.Method == http.MethodGet && r.URL.Path == "/api/v3/permissions" {
+							rw.Header().Set("Content-Type", "application/json")
+							rw.WriteHeader(http.StatusOK)
+							_, _ = rw.Write([]byte(`{"permissions":[{"id":"perm-agent-forever","roleName":"` + auth.LoginRoleName + `","expiresAt":"","enabled":true}]}`))
+							return true
+						}
+						return false
+					},
+				})
+				// First login creates evo-agent in the fake cloud.
+				seed := loginWithConfig(t, w, &browser{form: func(f url.Values) {
+					f.Set("audience", "agent")
+					f.Set("ttl", "30")
+				}}, Choice{For: ForAgent, Days: 30}, nil)
+				if seed.err != nil {
+					t.Fatalf("seed agent login failed: %v", seed.err)
+				}
+				// Second login sees an existing unbounded role on evo-agent.
+				makeUnbounded.Store(true)
+				r := loginWithConfig(t, w, &browser{form: func(f url.Values) {
+					f.Set("audience", "agent")
+					f.Set("ttl", "7")
+				}}, Choice{For: ForAgent, Days: 7}, nil)
+				if r.err != nil {
+					t.Fatalf("agent login failed: %v", r.err)
+				}
+				if !r.res.RoleUnbounded || !r.res.RoleKept {
+					t.Fatalf("expected unbounded kept role for agent, got %+v", r.res)
+				}
+				keyDate := day(r.res.KeyExpiresAt)
+				if !strings.Contains(r.out, tc.wantAgentKeyWarn+keyDate) {
+					t.Errorf("agent warning lacks honest key term %q:\n%s", tc.wantAgentKeyWarn+keyDate, r.out)
+				}
+				if strings.Contains(r.out, tc.forbidAgentRoleClaim) {
+					t.Errorf("agent warning falsely claimed role ends with key:\n%s", r.out)
+				}
+				if strings.Contains(r.out, tc.forbidStepGranted) {
+					t.Errorf("terminal step falsely claimed role was granted when unchanged:\n%s", r.out)
+				}
+				if !strings.Contains(r.out, tc.wantStepKeptPrefix) || !strings.Contains(r.out, tc.wantUnbounded) {
+					t.Errorf("terminal step lacks unchanged unbounded role message:\n%s", r.out)
+				}
+				hints := tipText(r.b.consent)
+				if strings.Contains(hints, tc.forbidAccountExpire) {
+					t.Errorf("account tooltip contradicts unbounded role:\n%s", hints)
+				}
+				if !strings.Contains(hints, tc.wantAccountUnbounded) {
+					t.Errorf("account tooltip lacks unbounded wording %q:\n%s", tc.wantAccountUnbounded, hints)
+				}
+			})
+
+			t.Run("me unchanged 30d role step and unbounded consent tooltip", func(t *testing.T) {
+				w := newWorld(t, loginworld.Variant{PermExpiresIn: 30 * 24 * time.Hour})
+				r := login(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, nil, nil)
+				if r.err != nil {
+					t.Fatalf("me login failed: %v", r.err)
+				}
+				if strings.Contains(r.out, tc.forbidStepGranted) {
+					t.Errorf("me terminal step falsely claimed role was granted:\n%s", r.out)
+				}
+				roleDate := day(r.res.RoleExpiresAt)
+				if !strings.Contains(r.out, tc.wantStepKeptPrefix) || !strings.Contains(r.out, roleDate) {
+					t.Errorf("me terminal step lacks unchanged role message with date %s:\n%s", roleDate, r.out)
+				}
+
+				wForever := newWorld(t, loginworld.Variant{Perm: loginworld.PermForever})
+				rForever := login(t, wForever, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, nil, nil)
+				if rForever.err != nil {
+					t.Fatalf("unbounded login failed: %v", rForever.err)
+				}
+				hints := tipText(rForever.b.consent)
+				if strings.Contains(hints, tc.forbidAccountExpire) {
+					t.Errorf("unbounded consent tooltip contradicts unbounded role:\n%s", hints)
+				}
+				if !strings.Contains(hints, tc.wantAccountUnbounded) {
+					t.Errorf("unbounded consent tooltip lacks %q:\n%s", tc.wantAccountUnbounded, hints)
+				}
+				if !strings.Contains(rForever.b.consent, "#a-me:checked ~ .cbody:has(#p0:checked) .h-account-alt { display: inline; }") {
+					t.Errorf("unbounded consent CSS missing tooltip switch rule")
+				}
+			})
+		})
+	}
+}
+
+func TestLogin_RoleUnchangedMatchesIAMWriteFact_ClockSkewAndShortMargin(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	for _, tc := range []struct {
+		lang              string
+		wantUnchanged     string
+		wantStepGranted   string
+		wantStepUnchanged string
+	}{
+		{
+			lang:              i18n.RU,
+			wantUnchanged:     "этим входом не изменена",
+			wantStepGranted:   "роль… выдана",
+			wantStepUnchanged: "роль… существующая сохранена без изменений",
+		},
+		{
+			lang:              i18n.EN,
+			wantUnchanged:     "unchanged by this sign-in",
+			wantStepGranted:   "role… granted",
+			wantStepUnchanged: "role… existing role kept unchanged",
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+
+			t.Run("client clock +2m ahead on first role creation reports RoleKept=false everywhere", func(t *testing.T) {
+				w := newWorld(t, loginworld.Variant{})
+				r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, func(cfg *Config) {
+					cfg.Now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+				})
+				if r.err != nil {
+					t.Fatalf("login failed: %v", r.err)
+				}
+				sawPost := false
+				for _, call := range w.Calls() {
+					if call == "POST /api/v3/permissions" {
+						sawPost = true
+					}
+				}
+				if !sawPost {
+					t.Fatalf("expected POST /api/v3/permissions on first login, calls=%v", w.Calls())
+				}
+				if r.res.RoleExpiresAt.Sub(r.res.KeyExpiresAt) <= time.Minute {
+					t.Fatalf("test setup error: expected clock skew > 1m between role (%s) and key (%s)", r.res.RoleExpiresAt, r.res.KeyExpiresAt)
+				}
+				if r.res.RoleKept {
+					t.Fatalf("first role creation must have RoleKept=false even with +2m clock skew")
+				}
+				if !strings.Contains(r.out, tc.wantStepGranted) || strings.Contains(r.out, tc.wantStepUnchanged) {
+					t.Errorf("terminal step mismatch on created role:\n%s", r.out)
+				}
+				if doneText := visibleText(r.b.page); strings.Contains(doneText, tc.wantUnchanged) {
+					t.Errorf("done page falsely claimed newly created role was unchanged:\n%s", doneText)
+				}
+				if cliLine := TResultRoleForKey(r.res.Account, r.res.RoleExpiresAt, r.res.RoleUnbounded, r.res.KeyExpiresAt, r.res.RoleKept); strings.Contains(cliLine, tc.wantUnchanged) {
+					t.Errorf("CLI summary falsely claimed newly created role was unchanged: %q", cliLine)
+				}
+			})
+
+			t.Run("existing role 30s longer than key has 0 writes and reports RoleKept=true everywhere", func(t *testing.T) {
+				w := newWorld(t, loginworld.Variant{PermExpiresIn: 7*24*time.Hour + 30*time.Second})
+				r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, nil)
+				if r.err != nil {
+					t.Fatalf("login failed: %v", r.err)
+				}
+				for _, call := range w.Calls() {
+					if call == "POST /api/v3/permissions" || strings.HasPrefix(call, "PUT /api/v3/permissions/") {
+						t.Fatalf("expected 0 role writes when existing role is 30s longer than key, saw %q", call)
+					}
+				}
+				if !r.res.RoleKept {
+					t.Fatalf("expected RoleKept=true when 0 role writes were sent to IAM")
+				}
+				if strings.Contains(r.out, tc.wantStepGranted) || !strings.Contains(r.out, tc.wantStepUnchanged) {
+					t.Errorf("terminal step mismatch on unchanged role:\n%s", r.out)
+				}
+				if doneText := visibleText(r.b.page); !strings.Contains(doneText, tc.wantUnchanged) {
+					t.Errorf("done page lacks unchanged wording %q:\n%s", tc.wantUnchanged, doneText)
+				}
+				if cliLine := TResultRoleForKey(r.res.Account, r.res.RoleExpiresAt, r.res.RoleUnbounded, r.res.KeyExpiresAt, r.res.RoleKept); !strings.Contains(cliLine, tc.wantUnchanged) {
+					t.Errorf("CLI summary lacks unchanged wording %q: %q", tc.wantUnchanged, cliLine)
+				}
+			})
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRolePreview_DefaultBudgetIsShort(t *testing.T) {
+	if defaultPreviewRoleTimeout <= 0 || defaultPreviewRoleTimeout > 5*time.Second {
+		t.Fatalf("defaultPreviewRoleTimeout = %v, want (0, 5s]", defaultPreviewRoleTimeout)
+	}
+	if def := Default(nil, nil).PreviewRoleTimeout; def != defaultPreviewRoleTimeout {
+		t.Fatalf("Default().PreviewRoleTimeout = %v, want %v", def, defaultPreviewRoleTimeout)
+	}
+
+	var seen bool
+	var remaining time.Duration
+	oldBase := httpretry.DefaultBase
+	httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if deadline, ok := r.Context().Deadline(); ok && !seen {
+			seen = true
+			remaining = time.Until(deadline)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"serviceAccounts":[]}`)),
+			Request:    r,
+		}, nil
+	})
+	t.Cleanup(func() { httpretry.DefaultBase = oldBase })
+
+	s := &session{
+		cfg:      Config{Now: time.Now}, // PreviewRoleTimeout intentionally zero
+		admin:    iamadmin.New(humanToken("tok"), "http://127.0.0.1:1"),
+		projects: []project{{ID: "prj-00", Name: "proj-00", Allowed: true}},
+	}
+	s.readExistingRoles(context.Background())
+
+	if !seen {
+		t.Fatal("readExistingRoles with zero PreviewRoleTimeout set no request deadline")
+	}
+	if remaining <= 0 || remaining > 5*time.Second {
+		t.Fatalf("default preview deadline remaining = %v, want (0, 5s]", remaining)
+	}
+}
+
+func TestRolePreview_CapsIAMLookupsAt20ProjectsThroughReadExistingRoles(t *testing.T) {
+	prevLang := i18n.Lang()
+	i18n.SetLang(i18n.RU)
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	var mu sync.Mutex
+	var queriedOrder []string
+	queriedSet := map[string]bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v2/serviceAccounts" {
+			pid := r.URL.Query().Get("target.projectId")
+			mu.Lock()
+			if !queriedSet[pid] {
+				queriedSet[pid] = true
+				queriedOrder = append(queriedOrder, pid)
+			}
+			mu.Unlock()
+			rw.Header().Set("Content-Type", "application/json")
+			_, _ = rw.Write([]byte(`{"serviceAccounts":[]}`))
+			return
+		}
+		rw.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	const totalProjects = 24
+	projects := make([]project, totalProjects)
+	for i := range projects {
+		projects[i] = project{
+			ID:           fmt.Sprintf("prj-%02d", i),
+			Name:         fmt.Sprintf("proj-%02d", i),
+			Customer:     "c1",
+			CustomerName: "Org",
+			Allowed:      true,
+		}
+	}
+
+	s := &session{
+		cfg:      Config{Now: time.Now, PreviewRoleTimeout: 5 * time.Second},
+		choice:   Choice{Preselect: "prj-22"},
+		admin:    iamadmin.New(humanToken("tok"), srv.URL),
+		projects: projects,
+	}
+	s.readExistingRoles(context.Background())
+
+	if len(queriedOrder) != maxPreviewRoleProjects || len(queriedOrder) > 20 {
+		t.Fatalf("readExistingRoles queried %d projects at IAM, want exactly %d (<= 20); queried=%v", len(queriedOrder), maxPreviewRoleProjects, queriedOrder)
+	}
+	if queriedOrder[0] != "prj-22" {
+		t.Fatalf("expected preselected project prj-22 to be checked first, got %q", queriedOrder[0])
+	}
+	if !s.projects[22].ExistingRoles[ForMe].Checked || !s.projects[22].ExistingRoles[ForAgent].Checked {
+		t.Fatalf("expected preselected project prj-22 to be marked Checked=true, got %+v", s.projects[22].ExistingRoles)
+	}
+	for _, skippedIdx := range []int{19, 20, 21, 23} {
+		pid := projects[skippedIdx].ID
+		if queriedSet[pid] {
+			t.Errorf("project %s beyond the 20-project cap must not be queried at IAM", pid)
+		}
+		if s.projects[skippedIdx].ExistingRoles[ForMe].Checked {
+			t.Errorf("project %s beyond cap must stay Checked=false", pid)
+		}
+	}
+
+	html := renderPage(t, consentPage(s))
+	if !strings.Contains(html, `<span class="role-unknown">`) {
+		t.Errorf("expected neutral role-unknown fallback when 24 projects exceed the 20-project preview cap")
+	}
+	if !strings.Contains(html, `#a-me:checked ~ .cbody:has(#p22:checked) .role-default { display: inline; }`) {
+		t.Errorf("expected preselected project p22 to have confirmed role-default CSS rule")
+	}
+	if strings.Contains(html, `#p23:checked) .role-default`) {
+		t.Errorf("project p23 beyond cap must not activate role-default")
+	}
 }

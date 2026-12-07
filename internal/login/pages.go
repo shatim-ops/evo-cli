@@ -131,7 +131,9 @@ func cut(text string, marks ...string) []string {
 }
 
 // hint is a «?» with its tooltip; ID ties the two for a screen reader.
-type hint struct{ ID, Text string }
+// AltText, when set, replaces Text via CSS for states that need a distinct
+// tooltip (e.g., an unbounded existing role).
+type hint struct{ ID, Text, AltText string }
 
 type consentProject struct {
 	// Source says where a preselected project came from (R-48).
@@ -221,15 +223,15 @@ func consentPage(s *session) page {
 	h.Heading, h.User = tHeading(), s.user()
 	d := consentData{head: h, State: s.state, Consent: s.consent,
 		ProjectLegend: tProject(), ChooseProject: tChooseProject(), NeedAdmin: tNoRightMark(),
-		ProjectHint: hint{"h-project", tNoRightNote()},
+		ProjectHint: hint{ID: "h-project", Text: tNoRightNote()},
 		ForLegend:   tForWhom(), ForMe: tForMe(), ForMeNote: tForMeNote(), ForAgent: tForAgent(), ForAgentNote: tForAgentNote(),
 		For:            string(ForMe),
 		AgentWarnTitle: tAgentWarnTitle(), AgentWarnText: tAgentWarn(),
-		TermLegend: tTerm(), TermHint: hint{"h-term", tForeverInConsole()},
+		TermLegend: tTerm(), TermHint: hint{ID: "h-term", Text: tForeverInConsole()},
 		AccountMe: ForMe.account(), AccountAgent: ForAgent.account(),
 		PlanAnyProject: tPlanAccountToChoose(), RoleName: tQuoted(auth.LoginRoleDisplayName),
-		AccountHint: hint{"h-account", tAccountHint()}, RoleHint: hint{"h-role", tRoleNote()},
-		Grant: tGrant(), Cancel: tCancel(), SecretNote: tSecretNote(), SecretHint: hint{"h-secret", tSecretHint()},
+		AccountHint: hint{ID: "h-account", Text: tAccountHint()}, RoleHint: hint{ID: "h-role", Text: tRoleNote()},
+		Grant: tGrant(), Cancel: tCancel(), SecretNote: tSecretNote(), SecretHint: hint{ID: "h-secret", Text: tSecretHint()},
 	}
 	copy(d.PlanAccount[:], cut(tPlanAccount(mark(0), mark(1)), mark(0), mark(1)))
 	copy(d.PlanKey[:], cut(tPlanKey(mark(0)), mark(0)))
@@ -314,7 +316,8 @@ func consentPage(s *session) page {
 		longerDays []int
 	}
 	var confirmedEntries []previewEntry
-	var anyUnknown, anyMatchesKey, anyLonger bool
+	var anyUnknown, anyMatchesKey, anyLonger, anyUnbounded bool
+	allUnbounded := true
 	for i, p := range s.projects {
 		if !p.Allowed {
 			continue
@@ -324,7 +327,13 @@ func consentPage(s *session) page {
 			er, ok := p.ExistingRoles[aud]
 			if !ok || !er.Checked {
 				anyUnknown = true
+				allUnbounded = false
 				continue
+			}
+			if er.Unbounded {
+				anyUnbounded = true
+			} else {
+				allUnbounded = false
 			}
 			entry := previewEntry{domRef: domRef, aud: aud, er: er}
 			for _, n := range Terms {
@@ -338,6 +347,21 @@ func consentPage(s *session) page {
 			anyMatchesKey = anyMatchesKey || len(entry.matchDays) > 0
 			anyLonger = anyLonger || len(entry.longerDays) > 0
 			confirmedEntries = append(confirmedEntries, entry)
+		}
+	}
+	if anyUnbounded {
+		if allUnbounded && !anyUnknown {
+			d.AccountHint = hint{ID: "h-account", Text: tAccountHintUnbounded()}
+		} else {
+			d.AccountHint = hint{ID: "h-account", Text: tAccountHint(), AltText: tAccountHintUnbounded()}
+			for _, e := range confirmedEntries {
+				if !e.er.Unbounded {
+					continue
+				}
+				sel := "#a-" + string(e.aud) + ":checked ~ .cbody:has(#" + e.domRef + ":checked)"
+				rules.WriteString(sel + " .h-account-alt { display: inline; }\n")
+				rules.WriteString(sel + " .h-account-def { display: none; }\n")
+			}
 		}
 	}
 
@@ -462,11 +486,22 @@ func donePage(r Result) page {
 		org = " · " + r.CustomerName
 	}
 	account := fill(tDoneAccount(mark(0), mark(1)+mark(2), r.AccountReused), bold(r.Account), bold(r.ProjectName), plain(org))
-	role := fill(tDoneRole(mark(0), tUnbounded())+tDoneRoleKept(true), bold(tQuoted(auth.LoginRoleDisplayName)))
-	if !r.RoleUnbounded {
+	var role []part
+	switch {
+	case r.RoleUnbounded:
+		roleText := tDoneRole(mark(0), tUnbounded())
+		if r.RoleKept {
+			roleText += tDoneRoleKept(true)
+		}
+		role = fill(roleText, bold(tQuoted(auth.LoginRoleDisplayName)))
+	case r.RoleKept && r.RoleExpiresAt.IsZero():
+		roleText := tDoneRole(mark(0), tRoleTermUnknown()) + tDoneRoleKept(true)
+		role = fill(roleText, bold(tQuoted(auth.LoginRoleDisplayName)))
+	default:
 		roleText := tDoneRole(mark(0), tUntil(mark(1)))
-		if r.RoleKept || roleLongerThanKey(r.RoleExpiresAt, false, r.KeyExpiresAt) {
-			roleText += tDoneRoleKept(false)
+		if r.RoleKept {
+			longer := !r.KeyExpiresAt.IsZero() && r.RoleExpiresAt.After(r.KeyExpiresAt)
+			roleText += tDoneRoleKept(!longer)
 		}
 		role = fill(roleText, bold(tQuoted(auth.LoginRoleDisplayName)), bold(day(roleTerm(r))))
 	}
