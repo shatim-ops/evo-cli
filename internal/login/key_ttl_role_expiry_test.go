@@ -1148,3 +1148,103 @@ func TestLogin_ShortMargin30s_MidnightCrossingAndSameDayWording(t *testing.T) {
 		})
 	}
 }
+
+func TestLogin_HelpAndRoleHint_IncludeUnparseableExpiry(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	for _, tc := range []struct {
+		lang         string
+		wantLong     []string
+		forbidLong   string
+		wantRoleNote []string
+		forbidNote   string
+		wantPlanRow  string
+	}{
+		{
+			lang: i18n.RU,
+			wantLong: []string{
+				"на дольше, бессрочно или ее срок не удалось прочитать",
+				"прежнее назначение сохраняется без изменений",
+			},
+			forbidLong: "на дольше или бессрочно",
+			wantRoleNote: []string{
+				"на дольше, бессрочно или ее срок не удалось прочитать",
+				"прежнее назначение останется без изменений",
+			},
+			forbidNote:  "на дольше или бессрочно",
+			wantPlanRow: "прежний срок без изменений (дату окончания не удалось прочитать)",
+		},
+		{
+			lang: i18n.EN,
+			wantLong: []string{
+				"for longer, with no end date, or with an expiry date that could not be read",
+				"the existing assignment stays unchanged",
+			},
+			forbidLong: "a longer or unbounded role",
+			wantRoleNote: []string{
+				"for longer, with no end date, or with an expiry date that could not be read",
+				"the existing assignment stays unchanged",
+			},
+			forbidNote:  "for longer or with no end date",
+			wantPlanRow: "existing term will be kept unchanged (expiry date could not be read)",
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+
+			longText := strings.Join(strings.Fields(TLoginLong()), " ")
+			for _, want := range tc.wantLong {
+				if !strings.Contains(longText, want) {
+					t.Errorf("TLoginLong() lacks %q:\n%s", want, longText)
+				}
+			}
+			if strings.Contains(longText, tc.forbidLong) {
+				t.Errorf("TLoginLong() still contains outdated two-case wording %q:\n%s", tc.forbidLong, longText)
+			}
+
+			note := tRoleNote()
+			for _, want := range tc.wantRoleNote {
+				if !strings.Contains(note, want) {
+					t.Errorf("tRoleNote() lacks %q:\n%s", want, note)
+				}
+			}
+			if strings.Contains(note, tc.forbidNote) {
+				t.Errorf("tRoleNote() still contains outdated two-case wording %q:\n%s", tc.forbidNote, note)
+			}
+
+			// Verify rendered consent page with unparseable role expiry keeps #h-role
+			// consistent with the plan row.
+			now := time.Date(2026, 11, 10, 8, 40, 0, 0, time.Local)
+			s := &session{
+				cfg:    Config{Now: func() time.Time { return now }},
+				choice: Choice{For: ForMe, Days: 7},
+				projects: []project{{
+					ID: "prj-1", Name: "alpha", Customer: "c1", CustomerName: "Org", Allowed: true,
+					ExistingRoles: map[Audience]existingRole{
+						ForMe:    {Checked: true, Unparseable: true},
+						ForAgent: {Checked: true},
+					},
+				}},
+			}
+			html := renderPage(t, consentPage(s))
+			planText := visibleText(regexp.MustCompile(`(?s)<div class="plan".*?</div>`).FindString(html))
+			if !strings.Contains(planText, tc.wantPlanRow) {
+				t.Errorf("consent plan lacks %q:\n%s", tc.wantPlanRow, planText)
+			}
+			roleTipMatch := regexp.MustCompile(`(?s)<span class="tip"[^>]*id="h-role"[^>]*>(.*?)</span>`).FindStringSubmatch(html)
+			if roleTipMatch == nil {
+				t.Fatalf("consent page missing #h-role tooltip")
+			}
+			roleTip := flatText(roleTipMatch[1])
+			for _, want := range tc.wantRoleNote {
+				if !strings.Contains(roleTip, want) {
+					t.Errorf("#h-role tooltip lacks %q:\n%s", want, roleTip)
+				}
+			}
+			if strings.Contains(roleTip, tc.forbidNote) {
+				t.Errorf("#h-role tooltip still contains outdated wording %q:\n%s", tc.forbidNote, roleTip)
+			}
+		})
+	}
+}

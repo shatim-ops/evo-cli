@@ -212,12 +212,17 @@ func TestPages_FitTheScreenAndButtonsStayOnOneLine(t *testing.T) {
 					}
 					if name == "consent09unparse" {
 						// Verify in real Chromium CSS that unparseable role preview renders
-						// the kept-unchanged wording and never promises a minimum key term.
+						// the kept-unchanged wording and never promises a minimum key term,
+						// and that the role tooltip agrees with it.
 						roleRow := br.eval(t, `(()=>{const row=document.querySelectorAll('.plan .row .rt')[1];return row?row.innerText.trim():''})()`)
 						want := tPlanRoleUnparseable(tQuoted(auth.LoginRoleDisplayName))
 						forbid := tPlanRoleUnknown(tQuoted(auth.LoginRoleDisplayName))
 						if !strings.Contains(roleRow, want) || strings.Contains(roleRow, forbid) {
 							t.Errorf("%s: visible role row = %q, want %q and not %q", label, roleRow, want, forbid)
+						}
+						roleTip := br.eval(t, `(()=>{const el=document.getElementById('h-role');const parts=[...el.childNodes].filter(n=>n.nodeType===3||getComputedStyle(n).display!=='none').map(n=>n.textContent);return parts.join('').trim()})()`)
+						if roleTip != tRoleNote() {
+							t.Errorf("%s: #h-role visible tooltip = %q, want %q", label, roleTip, tRoleNote())
 						}
 					}
 				}

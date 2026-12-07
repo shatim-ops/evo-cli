@@ -78,14 +78,14 @@ func tForAgentNote() string {
 	return i18n.T("Works on its own through the MCP server", "Работает сам через MCP-сервер")
 }
 
-// tRoleNote is the hint of the role in the plan: what it allows, a longer
-// term kept, and the way to revoke. «Any resources of the project» stays
-// the agent's warning, once on the page (conclusion 26.3). For «Мне» the
-// right and the way back are in this hint by the owner's decision of 11.11
-// («Риск», conclusion 100, R-75).
+// tRoleNote is the hint of the role in the plan: what it allows, a longer,
+// unbounded, or unparseable term kept unchanged, and the way to revoke.
+// «Any resources of the project» stays the agent's warning, once on the page
+// (conclusion 26.3). For «Мне» the right and the way back are in this hint by
+// the owner's decision of 11.11 («Риск», conclusion 100, R-75).
 func tRoleNote() string {
-	return i18n.Tf("The role allows deleting project resources and managing service accounts and access keys. If the account already holds it for longer or with no end date, it stays so. To revoke access earlier, sign out of %s on this computer — the key will be deleted. The role is removed in the Cloud.ru console",
-		"Роль дает право удалять ресурсы проекта и управлять сервисными аккаунтами и ключами доступа. Если у аккаунта она уже выдана на дольше или бессрочно, она останется такой. Чтобы отозвать доступ раньше, выйдите из %s на этом компьютере — ключ будет удален. Роль снимается в личном кабинете Cloud.ru",
+	return i18n.Tf("The role allows deleting project resources and managing service accounts and access keys. If the account already holds it for longer, with no end date, or with an expiry date that could not be read, the existing assignment stays unchanged. To revoke access earlier, sign out of %s on this computer — the key will be deleted. The role is removed in the Cloud.ru console",
+		"Роль дает право удалять ресурсы проекта и управлять сервисными аккаунтами и ключами доступа. Если у аккаунта она уже выдана на дольше, бессрочно или ее срок не удалось прочитать, прежнее назначение останется без изменений. Чтобы отозвать доступ раньше, выйдите из %s на этом компьютере — ключ будет удален. Роль снимается в личном кабинете Cloud.ru",
 		product.PageName)
 }
 func tAgentWarnTitle() string {
@@ -953,8 +953,10 @@ terminal asks nothing: the choice is made on the page. Access is
 granted only by the “Grant access” button on the page; there is no --yes
 flag. With your rights, evo creates a service account or reuses the
 existing one, grants it the role “Project administrator” until the key
-expires (a longer or unbounded role the account holds stays so, and the
-result names its term), creates the key and saves it to the profile. The role allows
+expires (if the account already holds it for longer, with no end date, or
+with an expiry date that could not be read, the existing assignment stays
+unchanged and the result names its term), creates the key and saves it to
+the profile. The role allows
 deleting any resources of the project and managing service accounts and
 keys. The previous key evo login created for this profile is deleted. Your
 tokens stay in memory only; the key's secret is never shown. A refusal
@@ -966,8 +968,9 @@ container. To undo: evo logout.`, `Войти в Cloud.ru через брауз�
 ничего не спрашивает: выбор делается на странице. Доступ выдается только кнопкой «Выдать доступ»
 на странице, флага --yes нет. С вашими правами evo создает сервисный
 аккаунт или использует уже созданный, выдает ему роль «Администратор
-проекта» до конца срока ключа (если у аккаунта роль уже на дольше или
-бессрочно, она остается такой, срок называет итог), создает ключ и
+проекта» до конца срока ключа (если у аккаунта роль уже на дольше,
+бессрочно или ее срок не удалось прочитать, прежнее назначение
+сохраняется без изменений, а итог называет его срок), создает ключ и
 записывает его в профиль.
 Роль дает право удалять любые ресурсы проекта и управлять сервисными
 аккаунтами и ключами. Прежний ключ evo login для этого профиля удаляется.
