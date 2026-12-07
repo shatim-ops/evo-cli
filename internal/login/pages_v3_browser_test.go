@@ -13,9 +13,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -143,6 +145,24 @@ func TestPages_FitTheScreenAndButtonsStayOnOneLine(t *testing.T) {
 		ud := unboundedPage.data.(consentData)
 		ud.For = string(ForAgent)
 		unboundedPage.data = ud
+		unparsedSess := &session{cfg: Config{Now: func() time.Time { return time.Date(2026, 11, 10, 8, 40, 0, 0, time.Local) }},
+			store: &twoProfiles{}, who: person{Sub: "u", Login: "demo@example.com"},
+			until:     time.Date(2026, 11, 10, 9, 10, 0, 0, time.Local),
+			choice:    Choice{Preselect: "prj-3", PreselectFrom: TFromProfile("default"), Days: 7},
+			unchecked: "x",
+			projects: []project{
+				{ID: "prj-1", Name: "analytics-dev", Customer: "c1", CustomerName: "ООО «Пример»", Allowed: true,
+					ExistingRoles: map[Audience]existingRole{ForMe: {Checked: true}, ForAgent: {Checked: true}}},
+				{ID: "prj-3", Name: "ml-sandbox", Customer: "c1", CustomerName: "ООО «Пример»", Allowed: true,
+					ExistingRoles: map[Audience]existingRole{
+						ForMe:    {Checked: true, Unparseable: true},
+						ForAgent: {Checked: true, Unparseable: true},
+					}},
+			}}
+		unparsedPage := consentPage(unparsedSess)
+		upd := unparsedPage.data.(consentData)
+		upd.For = string(ForAgent)
+		unparsedPage.data = upd
 		doneUnparseable := done
 		doneUnparseable.RoleKept = true
 		doneUnparseable.RoleUnbounded = false
@@ -152,6 +172,7 @@ func TestPages_FitTheScreenAndButtonsStayOnOneLine(t *testing.T) {
 			"consent09":        tallestConsent(true),
 			"consent09long":    longer,
 			"consent09forever": unboundedPage,
+			"consent09unparse": unparsedPage,
 			"done":             donePage(done).signed(user),
 			"doneUnparseable":  donePage(doneUnparseable).signed(user),
 			"cancelled":        cancelledPage().signed(user),
@@ -187,6 +208,16 @@ func TestPages_FitTheScreenAndButtonsStayOnOneLine(t *testing.T) {
 						tip := br.eval(t, `(()=>{const el=document.getElementById('h-account');const parts=[...el.childNodes].filter(n=>n.nodeType===3||getComputedStyle(n).display!=='none').map(n=>n.textContent);return parts.join('').trim()})()`)
 						if tip != tAccountHintUnbounded() {
 							t.Errorf("%s: #h-account visible tooltip = %q, want %q", label, tip, tAccountHintUnbounded())
+						}
+					}
+					if name == "consent09unparse" {
+						// Verify in real Chromium CSS that unparseable role preview renders
+						// the kept-unchanged wording and never promises a minimum key term.
+						roleRow := br.eval(t, `(()=>{const row=document.querySelectorAll('.plan .row .rt')[1];return row?row.innerText.trim():''})()`)
+						want := tPlanRoleUnparseable(tQuoted(auth.LoginRoleDisplayName))
+						forbid := tPlanRoleUnknown(tQuoted(auth.LoginRoleDisplayName))
+						if !strings.Contains(roleRow, want) || strings.Contains(roleRow, forbid) {
+							t.Errorf("%s: visible role row = %q, want %q and not %q", label, roleRow, want, forbid)
 						}
 					}
 				}

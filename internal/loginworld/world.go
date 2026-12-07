@@ -106,9 +106,10 @@ type Variant struct {
 	Conflict409   bool          // POST serviceAccounts: 409, the account appears in the list
 	Perm          Perm          // the account evo exists and holds the role (step 15)
 	PermExpiresIn time.Duration // when > 0, seeds account evo with a role expiring in this duration
-	PermForbidden bool          // permissions: 403
-	RoleCollision bool          // POST permissions by roleName: 400, by roleId: created
-	AccountLimit  bool          // the project has 10 service accounts, and IAM refuses one more
+	Now           func() time.Time
+	PermForbidden bool // permissions: 403
+	RoleCollision bool // POST permissions by roleName: 400, by roleId: created
+	AccountLimit  bool // the project has 10 service accounts, and IAM refuses one more
 	// OtherAccounts: the project has this many accounts of others, and IAM
 	// still creates one more (acceptance C2.1, 06.11: 20, then 18 — no
 	// limit of 10 on the platform).
@@ -288,11 +289,11 @@ func New(t testing.TB, v Variant) *World {
 		// a year — shorter or longer than any key of 7, 30 or 90 days.
 		switch {
 		case v.PermExpiresIn > 0:
-			w.seedPermission(a.ID, time.Now().Add(v.PermExpiresIn))
+			w.seedPermission(a.ID, w.now().Add(v.PermExpiresIn))
 		case v.Perm == PermShorter:
-			w.seedPermission(a.ID, time.Now().Add(24*time.Hour))
+			w.seedPermission(a.ID, w.now().Add(24*time.Hour))
 		case v.Perm == PermLonger:
-			w.seedPermission(a.ID, time.Now().Add(365*24*time.Hour))
+			w.seedPermission(a.ID, w.now().Add(365*24*time.Hour))
 		case v.Perm == PermForever:
 			w.seedPermission(a.ID, time.Time{})
 		}
@@ -574,9 +575,17 @@ func (w *World) token(rw http.ResponseWriter, r *http.Request) {
 	writeJSON(rw, 200, map[string]any{"access_token": w.human, "id_token": id, "expires_in": 3600, "token_type": "Bearer"})
 }
 
+// now returns the fake cloud's current time.
+func (w *World) now() time.Time {
+	if w.v.Now != nil {
+		return w.v.Now()
+	}
+	return time.Now()
+}
+
 // idToken signs the ID token of step 7, broken as BadIDToken says.
 func (w *World) idToken(nonce string) string {
-	now := time.Now()
+	now := w.now()
 	claims := map[string]any{"iss": w.Issuer, "aud": []string{ClientID}, "sub": UserID,
 		"nonce": nonce, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()}
 	switch w.v.BadIDToken {
@@ -941,7 +950,7 @@ func (w *World) accessKeys(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 		k := &Key{ID: w.next("key"), KeyID: w.next("keyid"), Secret: w.secret("keysecret"), Account: account,
-			Description: body.Description, ExpiredAt: time.Now().Add(ttl)}
+			Description: body.Description, ExpiredAt: w.now().Add(ttl)}
 		w.keys[k.ID] = k
 		if w.v.KeyAnswerLost {
 			if hj, ok := rw.(http.Hijacker); ok {

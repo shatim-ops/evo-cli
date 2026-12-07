@@ -309,15 +309,16 @@ func consentPage(s *session) page {
 			"#" + id + ":focus-visible ~ .cbody .seg label[for=" + id + "] { outline: 2px solid var(--primary); outline-offset: 2px; }\n")
 	}
 	type previewEntry struct {
-		domRef     string
-		aud        Audience
-		er         existingRole
-		matchDays  []int
-		longerDays []int
+		domRef       string
+		aud          Audience
+		er           existingRole
+		matchDays    []int
+		overrideDays []int
 	}
 	var confirmedEntries []previewEntry
-	var anyUnknown, anyMatchesKey, anyLonger, anyUnbounded bool
+	var anyUnknown, anyMatchesKey, anyOverride, anyUnbounded bool
 	allUnbounded := true
+	allUnparseable := true
 	for i, p := range s.projects {
 		if !p.Allowed {
 			continue
@@ -328,6 +329,7 @@ func consentPage(s *session) page {
 			if !ok || !er.Checked {
 				anyUnknown = true
 				allUnbounded = false
+				allUnparseable = false
 				continue
 			}
 			if er.Unbounded {
@@ -335,17 +337,20 @@ func consentPage(s *session) page {
 			} else {
 				allUnbounded = false
 			}
+			if !er.Unparseable {
+				allUnparseable = false
+			}
 			entry := previewEntry{domRef: domRef, aud: aud, er: er}
 			for _, n := range Terms {
 				keyUntil := now.Add(time.Duration(n) * 24 * time.Hour)
-				if roleLongerThanKey(er.ExpiresAt, er.Unbounded, keyUntil) {
-					entry.longerDays = append(entry.longerDays, n)
+				if er.Unparseable || roleLongerThanKey(er.ExpiresAt, er.Unbounded, keyUntil) {
+					entry.overrideDays = append(entry.overrideDays, n)
 				} else {
 					entry.matchDays = append(entry.matchDays, n)
 				}
 			}
 			anyMatchesKey = anyMatchesKey || len(entry.matchDays) > 0
-			anyLonger = anyLonger || len(entry.longerDays) > 0
+			anyOverride = anyOverride || len(entry.overrideDays) > 0
 			confirmedEntries = append(confirmedEntries, entry)
 		}
 	}
@@ -366,34 +371,42 @@ func consentPage(s *session) page {
 	}
 
 	roleParts := func(er existingRole) []part {
-		if er.Unbounded {
+		switch {
+		case er.Unbounded:
 			return fill(tPlanExistingRole(mark(0), mark(1), true), bold(tQuoted(auth.LoginRoleDisplayName)), bold(tUnbounded()))
+		case er.Unparseable:
+			return fill(tPlanRoleUnparseable(mark(0)), bold(tQuoted(auth.LoginRoleDisplayName)))
+		default:
+			return fill(tPlanExistingRole(mark(0), mark(1), false), bold(tQuoted(auth.LoginRoleDisplayName)), bold(day(er.ExpiresAt)))
 		}
-		return fill(tPlanExistingRole(mark(0), mark(1), false), bold(tQuoted(auth.LoginRoleDisplayName)), bold(day(er.ExpiresAt)))
 	}
 	termSel := func(aud Audience, days int, domRef string) string {
 		return fmt.Sprintf("#a-%s:checked ~ #t-%d:checked ~ .cbody:has(#%s:checked)", aud, days, domRef)
 	}
 
 	switch {
-	case !anyMatchesKey && !anyLonger:
-		// Preview unavailable for all allowed choices: render only the honest
-		// neutral text so neither the browser nor plain HTML claims the role
-		// ends with the new key.
+	case !anyMatchesKey && !anyOverride:
+		// Preview unavailable for all allowed choices (403, timeout, read
+		// error, or beyond the preview cap): render only the honest neutral text.
 		d.ShowPlanRoleUnknown = true
 		d.PlanRoleUnknown = fill(tPlanRoleUnknown(mark(0)), bold(tQuoted(auth.LoginRoleDisplayName)))
-	case !anyUnknown && (d.Picked || !anyLonger):
+	case !anyUnknown && !anyMatchesKey && allUnparseable && len(confirmedEntries) > 0:
+		// Every allowed choice already has an active role with an unparseable
+		// expiry that this sign-in will leave unchanged.
+		d.ShowPlanRoleUnknown = true
+		d.PlanRoleUnknown = fill(tPlanRoleUnparseable(mark(0)), bold(tQuoted(auth.LoginRoleDisplayName)))
+	case !anyUnknown && (d.Picked || !anyOverride):
 		// Every allowed choice was confirmed and either a project is picked or
-		// no choice has a longer role: confirmed term is the default, overridden
-		// only for (project, audience, term) combinations with a longer role.
+		// no choice has an override: confirmed term is the default, overridden
+		// for (project, audience, term) combinations kept unchanged.
 		d.ShowPlanRole = anyMatchesKey
 		for _, e := range confirmedEntries {
-			if len(e.longerDays) == 0 {
+			if len(e.overrideDays) == 0 {
 				continue
 			}
 			erID := "er-" + e.domRef + "-" + string(e.aud)
 			d.PlanExistingRoles = append(d.PlanExistingRoles, planExistingRole{ID: erID, Parts: roleParts(e.er)})
-			for _, n := range e.longerDays {
+			for _, n := range e.overrideDays {
 				sel := termSel(e.aud, n, e.domRef)
 				rules.WriteString(sel + " .s-" + erID + " { display: inline; }\n")
 				if d.ShowPlanRole {
@@ -404,14 +417,15 @@ func consentPage(s *session) page {
 	default:
 		// Mixed preview (some choices confirmed, others unchecked — e.g. beyond
 		// the 20-project cap, 403 on one project, or partial timeout) or no
-		// project selected yet while at least one project holds a longer role:
-		// neutral wording is the safe default, overridden per confirmed choice.
+		// project selected yet while at least one project holds a longer,
+		// unbounded, or unparseable role: neutral wording is the safe default,
+		// overridden per confirmed choice.
 		d.ShowPlanRoleUnknown = true
 		d.PlanRoleUnknown = fill(tPlanRoleUnknown(mark(0)), bold(tQuoted(auth.LoginRoleDisplayName)))
 		d.ShowPlanRole = anyMatchesKey
 		d.PlanRoleHidden = anyMatchesKey
 		for _, e := range confirmedEntries {
-			if len(e.longerDays) == 0 {
+			if len(e.overrideDays) == 0 {
 				sel := "#a-" + string(e.aud) + ":checked ~ .cbody:has(#" + e.domRef + ":checked)"
 				rules.WriteString(sel + " .role-default { display: inline; }\n")
 				rules.WriteString(sel + " .role-unknown { display: none; }\n")
@@ -424,7 +438,7 @@ func consentPage(s *session) page {
 			}
 			erID := "er-" + e.domRef + "-" + string(e.aud)
 			d.PlanExistingRoles = append(d.PlanExistingRoles, planExistingRole{ID: erID, Parts: roleParts(e.er)})
-			for _, n := range e.longerDays {
+			for _, n := range e.overrideDays {
 				sel := termSel(e.aud, n, e.domRef)
 				rules.WriteString(sel + " .s-" + erID + " { display: inline; }\n")
 				rules.WriteString(sel + " .role-unknown { display: none; }\n")
@@ -491,17 +505,16 @@ func donePage(r Result) page {
 	case r.RoleUnbounded:
 		roleText := tDoneRole(mark(0), tUnbounded())
 		if r.RoleKept {
-			roleText += tDoneRoleKept(true)
+			roleText += tDoneRoleKept(false)
 		}
 		role = fill(roleText, bold(tQuoted(auth.LoginRoleDisplayName)))
 	case r.RoleKept && r.RoleExpiresAt.IsZero():
-		roleText := tDoneRole(mark(0), tRoleTermUnknown()) + tDoneRoleKept(true)
+		roleText := tDoneRole(mark(0), tRoleTermUnknown()) + tDoneRoleKept(false)
 		role = fill(roleText, bold(tQuoted(auth.LoginRoleDisplayName)))
 	default:
 		roleText := tDoneRole(mark(0), tUntil(mark(1)))
 		if r.RoleKept {
-			longer := !r.KeyExpiresAt.IsZero() && r.RoleExpiresAt.After(r.KeyExpiresAt)
-			roleText += tDoneRoleKept(!longer)
+			roleText += tDoneRoleKept(roleLaterDay(r.RoleExpiresAt, r.KeyExpiresAt))
 		}
 		role = fill(roleText, bold(tQuoted(auth.LoginRoleDisplayName)), bold(day(roleTerm(r))))
 	}

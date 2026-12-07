@@ -184,10 +184,18 @@ func tPlanExistingRole(role, until string, unbounded bool) string {
 
 // tPlanRoleUnknown is the neutral shared role phrasing in the consent plan
 // when the existing role could not be checked beforehand (403, timeout, read
-// error, unparseable expiry, or project beyond the preview cap).
+// error, or project beyond the preview cap).
 func tPlanRoleUnknown(role string) string {
 	return i18n.Tf("shared role %s — at least for the key term; a longer one will not be shortened",
 		"общая роль %s — не короче срока ключа; более длительную этот вход не сократит", role)
+}
+
+// tPlanRoleUnparseable is the shared role phrasing in the consent plan when an
+// existing active permission has a non-empty expiry date that cannot be parsed
+// as RFC3339: role() will leave it unchanged without sending any write to IAM.
+func tPlanRoleUnparseable(role string) string {
+	return i18n.Tf("shared role %s — existing term will be kept unchanged (expiry date could not be read)",
+		"общая роль %s — прежний срок без изменений (дату окончания не удалось прочитать)", role)
 }
 
 // tPlanReplace: only when the profile holds a key of evo login, which the
@@ -243,14 +251,15 @@ func tDoneRole(name, role string) string {
 }
 
 // tDoneRoleKept notes on the result page when the account's shared role was
-// already longer than the new key (or unbounded) and was left unchanged.
-func tDoneRoleKept(unbounded bool) string {
-	if unbounded {
-		return i18n.T(" (shared role of the account — unchanged by this sign-in)",
-			" (общая роль аккаунта — этим входом не изменена)")
+// left unchanged by this sign-in. longerDay is true only when the role's
+// formatted calendar date is strictly later than the new key's date.
+func tDoneRoleKept(longerDay bool) string {
+	if longerDay {
+		return i18n.T(" (shared role of the account, longer than the new key — unchanged by this sign-in)",
+			" (общая роль аккаунта, длиннее нового ключа — этим входом не изменена)")
 	}
-	return i18n.T(" (shared role of the account, longer than the new key — unchanged by this sign-in)",
-		" (общая роль аккаунта, длиннее нового ключа — этим входом не изменена)")
+	return i18n.T(" (shared role of the account — unchanged by this sign-in)",
+		" (общая роль аккаунта — этим входом не изменена)")
 }
 
 // tDoneKey is the key in its profile; with the previous key deleted, it
@@ -464,7 +473,7 @@ func tPreselectOtherProfile(from, to string) string {
 }
 
 // The result in the terminal (internal/cli): the dates are the key's and
-// the role's actual terms (conclusion 26.2).
+// the role's actual terms.
 func TSignedInCLI(keyID, account, project, profile string, until time.Time) string {
 	return i18n.Tf("Access granted: the new key %s of %s in the project %s is saved to the profile “%s”, key valid until %s",
 		"Доступ выдан: новый ключ %s аккаунта %s в проекте %s записан в профиль «%s», срок ключа — до %s",
@@ -491,7 +500,7 @@ func TResultRoleForKey(account string, roleUntil time.Time, roleUnbounded bool, 
 	case roleUnbounded:
 		return base + i18n.Tf(" (shared role of account %s — unchanged by this sign-in)",
 			" (общая роль аккаунта %s — этим входом не изменена)", account)
-	case !keyUntil.IsZero() && roleUntil.After(keyUntil):
+	case roleLaterDay(roleUntil, keyUntil):
 		return base + i18n.Tf(" (shared role of account %s, longer than the new key — unchanged by this sign-in)",
 			" (общая роль аккаунта %s, длиннее нового ключа — этим входом не изменена)", account)
 	default:

@@ -435,7 +435,7 @@ func TestLogin_RolePreview_UnparseableDateAndOverCapProjects(t *testing.T) {
 	i18n.SetLang(i18n.RU)
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
 
-	t.Run("unparseable expiresAt stays unknown", func(t *testing.T) {
+	t.Run("unparseable expiresAt uses dedicated kept-unchanged wording", func(t *testing.T) {
 		var inPreview atomic.Bool
 		inPreview.Store(true)
 		w := newWorld(t, loginworld.Variant{
@@ -457,16 +457,24 @@ func TestLogin_RolePreview_UnparseableDateAndOverCapProjects(t *testing.T) {
 		if r.err != nil {
 			t.Fatalf("login failed on unparseable preview expiry: %v", r.err)
 		}
-		// ForMe has unparseable date (unknown), ForAgent has no account (confirmed):
-		// mixed mode defaults to .role-unknown and only reveals .role-default for ForAgent.
-		if !strings.Contains(r.b.consent, `<span class="role-unknown">`) {
-			t.Errorf("expected default role-unknown span for unparseable date")
+		// ForMe has unparseable date (kept unchanged, not unchecked), ForAgent has no account (confirmed):
+		// preview must NOT promise "не короче срока ключа"; ForMe gets dedicated .s-er-p0-me override
+		// and hides .role-default, while ForAgent stays on .role-default.
+		if strings.Contains(r.b.consent, `<span class="role-unknown">`) || strings.Contains(r.b.consent, "не короче срока ключа") {
+			t.Errorf("unparseable existing role must not render unchecked minimum-term wording")
 		}
-		if !strings.Contains(r.b.consent, `#a-agent:checked ~ .cbody:has(#p0:checked) .role-default { display: inline; }`) {
-			t.Errorf("expected confirmed ForAgent to still show role-default")
+		if !strings.Contains(r.b.consent, "прежний срок без изменений (дату окончания не удалось прочитать)") {
+			t.Errorf("expected dedicated unparseable role wording in consent preview")
 		}
-		if strings.Contains(r.b.consent, `#a-me:checked ~ .cbody:has(#p0:checked) .role-default`) {
-			t.Errorf("unparseable ForMe must not activate role-default")
+		for _, days := range Terms {
+			wantShow := fmt.Sprintf("#a-me:checked ~ #t-%d:checked ~ .cbody:has(#p0:checked) .s-er-p0-me { display: inline; }", days)
+			wantHide := fmt.Sprintf("#a-me:checked ~ #t-%d:checked ~ .cbody:has(#p0:checked) .role-default { display: none; }", days)
+			if !strings.Contains(r.b.consent, wantShow) || !strings.Contains(r.b.consent, wantHide) {
+				t.Errorf("missing CSS override for unparseable ForMe at %dd", days)
+			}
+		}
+		if strings.Contains(r.b.consent, "s-er-p0-agent") {
+			t.Errorf("confirmed ForAgent without existing role must not get an existing-role override")
 		}
 	})
 
@@ -508,6 +516,7 @@ func TestLogin_UnparseableRoleExpiryRFC1123_NeverShortensExistingRole(t *testing
 	for _, tc := range []struct {
 		lang              string
 		wantPreview       string
+		forbidPreview     string
 		wantStepUnchanged string
 		forbidStepGranted string
 		wantDoneUnknown   string
@@ -516,7 +525,8 @@ func TestLogin_UnparseableRoleExpiryRFC1123_NeverShortensExistingRole(t *testing
 	}{
 		{
 			lang:              i18n.RU,
-			wantPreview:       "не короче срока ключа; более длительную этот вход не сократит",
+			wantPreview:       "прежний срок без изменений (дату окончания не удалось прочитать)",
+			forbidPreview:     "не короче срока ключа",
 			wantStepUnchanged: "существующая сохранена без изменений (срок не распознан)",
 			forbidStepGranted: "роль… выдана",
 			wantDoneUnknown:   "прежний срок сохранен (дату окончания не удалось прочитать)",
@@ -525,7 +535,8 @@ func TestLogin_UnparseableRoleExpiryRFC1123_NeverShortensExistingRole(t *testing
 		},
 		{
 			lang:              i18n.EN,
-			wantPreview:       "at least for the key term; a longer one will not be shortened",
+			wantPreview:       "existing term will be kept unchanged (expiry date could not be read)",
+			forbidPreview:     "at least for the key term",
 			wantStepUnchanged: "existing role kept unchanged (expiry date could not be read)",
 			forbidStepGranted: "role… granted",
 			wantDoneUnknown:   "previous term kept (expiry date could not be read)",
@@ -576,7 +587,14 @@ func TestLogin_UnparseableRoleExpiryRFC1123_NeverShortensExistingRole(t *testing
 
 			planText := visibleText(regexp.MustCompile(`(?s)<div class="plan".*?</div>`).FindString(r.b.consent))
 			if !strings.Contains(planText, tc.wantPreview) {
-				t.Errorf("preview lacks neutral role wording %q:\n%s", tc.wantPreview, planText)
+				t.Errorf("preview lacks honest unparseable role wording %q:\n%s", tc.wantPreview, planText)
+			}
+			if strings.Contains(planText, tc.forbidPreview) || strings.Contains(r.b.consent, `<span class="role-unknown">`) {
+				t.Errorf("preview must not promise minimum key term %q on unparseable existing role:\n%s", tc.forbidPreview, planText)
+			}
+			if !strings.Contains(r.b.consent, `#a-me:checked ~ #t-7:checked ~ .cbody:has(#p0:checked) .s-er-p0-me { display: inline; }`) ||
+				!strings.Contains(r.b.consent, `#a-me:checked ~ #t-7:checked ~ .cbody:has(#p0:checked) .role-default { display: none; }`) {
+				t.Errorf("preview CSS missing unparseable override rules for ForMe 7d")
 			}
 			if strings.Contains(r.out, tc.forbidStepGranted) {
 				t.Errorf("terminal step falsely claimed role was granted:\n%s", r.out)
@@ -1007,5 +1025,126 @@ func TestRolePreview_CapsIAMLookupsAt20ProjectsThroughReadExistingRoles(t *testi
 	}
 	if strings.Contains(html, `#p23:checked) .role-default`) {
 		t.Errorf("project p23 beyond cap must not activate role-default")
+	}
+}
+
+func TestLogin_ShortMargin30s_MidnightCrossingAndSameDayWording(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	for _, tc := range []struct {
+		lang             string
+		wantPreviewNoCut string
+		wantLonger       string
+		wantSameDayDone  string
+		wantSameDayCLI   string
+	}{
+		{
+			lang:             i18n.RU,
+			wantPreviewNoCut: "этот вход ее не сократит",
+			wantLonger:       "длиннее нового ключа",
+			wantSameDayDone:  "общая роль аккаунта — этим входом не изменена",
+			wantSameDayCLI:   "общая роль аккаунта evo — этим входом не изменена",
+		},
+		{
+			lang:             i18n.EN,
+			wantPreviewNoCut: "this sign-in will not shorten it",
+			wantLonger:       "longer than the new key",
+			wantSameDayDone:  "shared role of the account — unchanged by this sign-in",
+			wantSameDayCLI:   "shared role of account evo — unchanged by this sign-in",
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+
+			t.Run("30s gap across midnight: preview and done both show next day", func(t *testing.T) {
+				fixedNow := time.Date(2026, 12, 7, 23, 59, 45, 0, time.Local)
+				w := newWorld(t, loginworld.Variant{
+					PermExpiresIn: 7*24*time.Hour + 30*time.Second,
+					Now:           func() time.Time { return fixedNow },
+				})
+				r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, func(cfg *Config) {
+					cfg.Now = func() time.Time { return fixedNow }
+				})
+				if r.err != nil {
+					t.Fatalf("login failed: %v", r.err)
+				}
+				for _, call := range w.Calls() {
+					if call == "POST /api/v3/permissions" || strings.HasPrefix(call, "PUT /api/v3/permissions/") {
+						t.Fatalf("expected 0 role writes across midnight +30s gap, saw %q", call)
+					}
+				}
+				if !r.res.RoleKept {
+					t.Fatalf("expected RoleKept=true, got %+v", r.res)
+				}
+				if gotKey, gotRole := day(r.res.KeyExpiresAt), day(r.res.RoleExpiresAt); gotKey != "14.12.2026" || gotRole != "15.12.2026" {
+					t.Fatalf("expected key=14.12.2026 role=15.12.2026, got key=%s role=%s", gotKey, gotRole)
+				}
+
+				// Preview must strictly match role() (no 1-minute margin) and show 15.12.2026.
+				planText := visibleText(regexp.MustCompile(`(?s)<div class="plan".*?</div>`).FindString(r.b.consent))
+				if !strings.Contains(planText, "15.12.2026") || !strings.Contains(planText, tc.wantPreviewNoCut) {
+					t.Errorf("consent preview must show actual kept role date 15.12.2026:\n%s", planText)
+				}
+				wantShow := "#a-me:checked ~ #t-7:checked ~ .cbody:has(#p0:checked) .s-er-p0-me { display: inline; }"
+				wantHide := "#a-me:checked ~ #t-7:checked ~ .cbody:has(#p0:checked) .role-default { display: none; }"
+				if !strings.Contains(r.b.consent, wantShow) || !strings.Contains(r.b.consent, wantHide) {
+					t.Errorf("consent preview CSS missing midnight override rules for 7d")
+				}
+
+				// Done page and CLI both show 15.12.2026 and "longer than the new key".
+				doneText := visibleText(r.b.page)
+				for _, want := range []string{"14.12.2026", "15.12.2026", tc.wantLonger} {
+					if !strings.Contains(doneText, want) {
+						t.Errorf("done page lacks %q:\n%s", want, doneText)
+					}
+				}
+				cliLine := TResultRoleForKey(r.res.Account, r.res.RoleExpiresAt, r.res.RoleUnbounded, r.res.KeyExpiresAt, r.res.RoleKept)
+				if !strings.Contains(cliLine, "15.12.2026") || !strings.Contains(cliLine, tc.wantLonger) {
+					t.Errorf("CLI summary lacks 15.12.2026 or %q: %q", tc.wantLonger, cliLine)
+				}
+			})
+
+			t.Run("30s gap on same calendar day: omits contradictory longer-than-key wording", func(t *testing.T) {
+				fixedNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.Local)
+				w := newWorld(t, loginworld.Variant{
+					PermExpiresIn: 7*24*time.Hour + 30*time.Second,
+					Now:           func() time.Time { return fixedNow },
+				})
+				r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, func(cfg *Config) {
+					cfg.Now = func() time.Time { return fixedNow }
+				})
+				if r.err != nil {
+					t.Fatalf("login failed: %v", r.err)
+				}
+				for _, call := range w.Calls() {
+					if call == "POST /api/v3/permissions" || strings.HasPrefix(call, "PUT /api/v3/permissions/") {
+						t.Fatalf("expected 0 role writes for same-day +30s gap, saw %q", call)
+					}
+				}
+				if !r.res.RoleKept {
+					t.Fatalf("expected RoleKept=true, got %+v", r.res)
+				}
+				if gotKey, gotRole := day(r.res.KeyExpiresAt), day(r.res.RoleExpiresAt); gotKey != "14.12.2026" || gotRole != "14.12.2026" {
+					t.Fatalf("expected both dates 14.12.2026, got key=%s role=%s", gotKey, gotRole)
+				}
+
+				doneText := visibleText(r.b.page)
+				if !strings.Contains(doneText, tc.wantSameDayDone) {
+					t.Errorf("done page lacks same-day unchanged wording %q:\n%s", tc.wantSameDayDone, doneText)
+				}
+				if strings.Contains(doneText, tc.wantLonger) {
+					t.Errorf("done page must not say %q when key and role share calendar date 14.12.2026:\n%s", tc.wantLonger, doneText)
+				}
+
+				cliLine := TResultRoleForKey(r.res.Account, r.res.RoleExpiresAt, r.res.RoleUnbounded, r.res.KeyExpiresAt, r.res.RoleKept)
+				if !strings.Contains(cliLine, tc.wantSameDayCLI) {
+					t.Errorf("CLI summary lacks same-day unchanged wording %q: %q", tc.wantSameDayCLI, cliLine)
+				}
+				if strings.Contains(cliLine, tc.wantLonger) {
+					t.Errorf("CLI summary must not say %q when key and role share calendar date 14.12.2026: %q", tc.wantLonger, cliLine)
+				}
+			})
+		})
 	}
 }

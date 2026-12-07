@@ -106,8 +106,8 @@ type Result struct {
 	// CustomerName is the organization of the project, for the page.
 	CustomerName string
 	// RoleExpiresAt is the role's actual term: a longer one the account
-	// held is kept («Риск», conclusion 26); zero when RoleUnbounded (the
-	// account held the role without a term, A18-26) or when an existing
+	// already held is kept unchanged; zero when RoleUnbounded (the
+	// account holds the role without an end date) or when an existing
 	// active permission's non-empty expiry could not be parsed (RoleKept
 	// is true, RoleUnbounded is false).
 	RoleExpiresAt time.Time
@@ -192,16 +192,19 @@ func withStatus(ce *clierrors.CLIError, status int) *clierrors.CLIError {
 // existingRole is the login role an audience's service account already holds
 // in a project before the person clicks «Grant access», read best-effort for
 // the consent page preview. Checked is true only when IAM confirmed the current
-// role state (no account, no role, or a parsed/unbounded role expiry).
+// role state (no account, no role, a parsed/unbounded expiry, or an active
+// permission with an unparseable non-empty expiry).
 type existingRole struct {
-	Checked   bool
-	Unbounded bool
-	ExpiresAt time.Time
+	Checked     bool
+	Unbounded   bool
+	Unparseable bool
+	ExpiresAt   time.Time
 }
 
-// roleLongerThanKey reports whether a shared role outlasts the new access key
-// (unbounded, or expiring meaningfully after the key). A one-minute margin
-// ignores clock skew between planFor and CreateAccessKey on equal terms.
+// roleLongerThanKey reports whether an existing shared role will be kept
+// unchanged by role() for a key expiring at keyUntil (unbounded, or expiring
+// at or after keyUntil). No grace margin is applied so the preview matches
+// role() strictly, including short gaps across midnight.
 func roleLongerThanKey(roleUntil time.Time, roleUnbounded bool, keyUntil time.Time) bool {
 	if roleUnbounded {
 		return true
@@ -209,7 +212,17 @@ func roleLongerThanKey(roleUntil time.Time, roleUnbounded bool, keyUntil time.Ti
 	if roleUntil.IsZero() || keyUntil.IsZero() {
 		return false
 	}
-	return roleUntil.After(keyUntil.Add(time.Minute))
+	return !roleUntil.Before(keyUntil)
+}
+
+// roleLaterDay reports whether roleUntil is after keyUntil and renders as a
+// different calendar date in day(). When both fall on the same displayed date
+// (e.g. a 30s gap), result wording omits "longer than the new key".
+func roleLaterDay(roleUntil, keyUntil time.Time) bool {
+	if roleUntil.IsZero() || keyUntil.IsZero() {
+		return false
+	}
+	return roleUntil.After(keyUntil) && day(roleUntil) != day(keyUntil)
 }
 
 // project is a project the person may choose.
@@ -385,10 +398,10 @@ const (
 // readExistingRoles looks up the existing login role of evo and evo-agent in
 // allowed projects (read-only, best-effort, single-attempt, bounded by one
 // short overall timeout) so the consent page can show when a shared role
-// already outlasts the selected key validity. Unchecked projects/audiences
-// (timeout, 403, read error, unparseable date, or beyond maxPreviewRoleProjects)
-// stay Checked=false so the consent page shows neutral wording rather than
-// claiming the role ends with the key.
+// already outlasts the selected key validity or has an unparseable expiry that
+// will be kept unchanged. Unchecked projects/audiences (timeout, 403, read
+// error, or beyond maxPreviewRoleProjects) stay Checked=false so the consent
+// page shows neutral wording rather than claiming the role ends with the key.
 func (s *session) readExistingRoles(ctx context.Context) {
 	if s.admin == nil {
 		return
@@ -480,6 +493,7 @@ func (s *session) readExistingRoles(ctx context.Context) {
 				continue
 			}
 			if unparseable {
+				setExistingRole(p, aud, existingRole{Checked: true, Unparseable: true})
 				continue
 			}
 			setExistingRole(p, aud, existingRole{Checked: true, ExpiresAt: best})
