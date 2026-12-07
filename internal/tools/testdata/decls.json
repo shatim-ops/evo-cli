@@ -31,7 +31,10 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "audit_events": {
     "project": true,
@@ -71,7 +74,10 @@
     "id_args": [
       "resource_id why=\"a filter of a list of the call's project (listSpecs): evo resolves it through the project's own list and only compares it with the items that list read; it reaches no API as an id\" target=false ids=false"
     ],
-    "untrusted": "{fields:[backups] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[backups] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "resource_id": "a VM or a disk: no single list holds both kinds"
+    }
   },
   "backup_restore": {
     "created": "{id:disk_id lost: arg: none: list:disk_list field:disks listArgs:[] read: delete:disk_delete}",
@@ -166,7 +172,10 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error] whole:true own:[details elapsed_note elapsed_sec hint next_args next_tool note still_running] workload:false deep:false}"
+    "untrusted": "{fields:[error] whole:true own:[details elapsed_note elapsed_sec hint next_args next_tool note still_running] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "cert_private_key": {
     "sensitive": true,
@@ -174,7 +183,10 @@
       "certificate_id why=\"\" target=true ids=false kind={what:\"certificate\" byName:false list:\"cert_list\" check:true project:true card:true}",
       "version_id why=\"a part of the resource the call's other id argument names (checked): the API addresses it inside that resource\" target=false ids=false"
     ],
-    "untrusted": "{fields:[] whole:true own:[key_format] workload:false deep:false}"
+    "untrusted": "{fields:[] whole:true own:[key_format] workload:false deep:false}",
+    "no_completion": {
+      "version_id": "cert_versions requires certificate_id, which Tab has no value for"
+    }
   },
   "cert_renew": {
     "id_args": [
@@ -219,7 +231,10 @@
       "plan_id why=\"a saved plan or stack job: the registry checks its stored project before using the object\" target=false ids=false",
       "vm_id why=\"the VM the next step of a call goes on with (continuedVM): the call only reads it by id, to refuse when it is gone; what the call writes lands in its own project, as without the argument\" target=false ids=false"
     ],
-    "untrusted": "{fields:[vm_status public_ip floating_ip_id ssh note existing_id] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[vm_status public_ip floating_ip_id ssh note existing_id] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "plan_id": "returned by deploy_plan: no tool lists saved plans"
+    }
   },
   "deploy_plan": {
     "group": "deploy",
@@ -227,7 +242,10 @@
     "id_args": [
       "image why=\"\" target=false ids=false kind={what:\"image\" byName:false list:\"image_list\" check:true project:true card:false}",
       "base_plan_id why=\"a saved plan or stack job: the registry checks its stored project before using the object\" target=false ids=false"
-    ]
+    ],
+    "no_completion": {
+      "base_plan_id": "returned by deploy_plan: no tool lists saved plans"
+    }
   },
   "destroy": {
     "group": "deploy",
@@ -291,7 +309,10 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "dns_record_create": {
     "required_one_of": [
@@ -310,13 +331,19 @@
     "delete": "{arg:record_id parent: what:DNS record whRU:DNS-запись statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
       "record_id why=\"\" target=true ids=false kind={what:\"DNS record\" byName:false list:\"dns_records\" check:true project:true card:false}"
-    ]
+    ],
+    "no_completion": {
+      "record_id": "dns_records requires zone_id, which Tab has no value for"
+    }
   },
   "dns_record_get": {
     "id_args": [
       "record_id why=\"\" target=false ids=false kind={what:\"DNS record\" byName:false list:\"dns_records\" check:true project:true card:false}"
     ],
-    "untrusted": "{fields:[] whole:true own:[] workload:false deep:false}"
+    "untrusted": "{fields:[] whole:true own:[] workload:false deep:false}",
+    "no_completion": {
+      "record_id": "dns_records requires zone_id, which Tab has no value for"
+    }
   },
   "dns_records": {
     "id_args": [
@@ -526,20 +553,29 @@
     "id_args": [
       "nodepool_id why=\"\" target=true ids=false kind={what:\"node pool\" byName:false list:\"k8s_nodepools\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[preview target resource_status] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[preview target resource_status] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "nodepool_id": "k8s_nodepools requires cluster_id, which Tab has no value for"
+    }
   },
   "k8s_nodepool_get": {
     "id_args": [
       "nodepool_id why=\"\" target=false ids=false kind={what:\"node pool\" byName:false list:\"k8s_nodepools\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[id name cluster_name labels taints flavor version zone] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[id name cluster_name labels taints flavor version zone] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "nodepool_id": "k8s_nodepools requires cluster_id, which Tab has no value for"
+    }
   },
   "k8s_nodepool_scale": {
     "destructive": true,
     "id_args": [
       "nodepool_id why=\"\" target=true ids=false kind={what:\"node pool\" byName:false list:\"k8s_nodepools\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[preview name details] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[preview name details] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "nodepool_id": "k8s_nodepools requires cluster_id, which Tab has no value for"
+    }
   },
   "k8s_nodepools": {
     "id_args": [
@@ -550,7 +586,10 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "k8s_options": {
     "project": true,
@@ -614,7 +653,10 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "kafka_specs": {
     "id_args": [
@@ -667,7 +709,10 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "list": {
     "group": "deploy"
@@ -827,7 +872,10 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "pg_specs": {
     "untrusted": "{fields:[specifications] whole:false own:[] workload:false deep:false}"
@@ -913,7 +961,10 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at done http_status] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at done http_status] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "redis_specs": {
     "id_args": [
@@ -950,7 +1001,10 @@
     "delete": "{arg:bucket parent: what:bucket whRU:бакет statePrefix: creatingUnseen: failedUnseen:}"
   },
   "s3_get": {
-    "untrusted": "{fields:[content content_base64 key] whole:false own:[] workload:true deep:false}"
+    "untrusted": "{fields:[content content_base64 key] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "key": "s3_ls requires bucket, which Tab has no value for"
+    }
   },
   "s3_ls": {
     "untrusted": "{fields:[objects] whole:false own:[] workload:false deep:false}"
@@ -958,11 +1012,17 @@
   "s3_put": {
     "destructive": true,
     "created": "{id: lost: arg:key none: list: field: listArgs:[] read: delete:s3_rm}",
-    "nameless": "an object key may hold spaces anywhere: S3 takes any UTF-8"
+    "nameless": "an object key may hold spaces anywhere: S3 takes any UTF-8",
+    "no_completion": {
+      "key": "s3_ls requires bucket, which Tab has no value for"
+    }
   },
   "s3_rm": {
     "destructive": true,
-    "delete": "{arg:key parent:bucket what:object whRU:объект statePrefix: creatingUnseen: failedUnseen:}"
+    "delete": "{arg:key parent:bucket what:object whRU:объект statePrefix: creatingUnseen: failedUnseen:}",
+    "no_completion": {
+      "key": "s3_ls requires bucket, which Tab has no value for"
+    }
   },
   "secret_add_version": {
     "project": true,
@@ -978,6 +1038,7 @@
       "kms_key_id why=\"a reference inside a request on a checked resource or a create in the call's project, which the service resolves within that project; evo has no lookup of its project\" target=false ids=false"
     ],
     "no_completion": {
+      "kms_key_id": "no tool lists this resource",
       "path": "the path of a new secret: an existing one is refused"
     }
   },
@@ -1014,7 +1075,10 @@
       "security_group why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false",
       "rule_id why=\"a part of the resource the call's other id argument names (checked): the API addresses it inside that resource\" target=false ids=false"
     ],
-    "untrusted": "{fields:[security_group resource_status rule still_allowed_by still_allowed_from_groups vms] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[security_group resource_status rule still_allowed_by still_allowed_from_groups vms] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "rule_id": "rules belong to a security group and are nested under list_security_groups (rules=true)"
+    }
   },
   "snat_create": {
     "project": true,
@@ -1040,14 +1104,20 @@
     "id_args": [
       "job_id why=\"a saved plan or stack job: the registry checks its stored project before using the object\" target=false ids=false"
     ],
-    "untrusted": "{fields:[preview error details outputs] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[preview error details outputs] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "job_id": "returned by stack_plan: no tool lists stack jobs"
+    }
   },
   "stack_destroy": {
     "destructive": true,
     "id_args": [
       "job_id why=\"a saved plan or stack job: the registry checks its stored project before using the object\" target=false ids=false"
     ],
-    "untrusted": "{fields:[resources] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[resources] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "job_id": "returned by stack_plan: no tool lists stack jobs"
+    }
   },
   "stack_plan": {
     "untrusted": "{fields:[unknown_fields error vm s3] whole:false own:[] workload:false deep:false}"
@@ -1057,7 +1127,10 @@
     "id_args": [
       "job_id why=\"a saved plan or stack job: the registry checks its stored project before using the object\" target=false ids=false"
     ],
-    "untrusted": "{fields:[error details outputs] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error details outputs] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "job_id": "returned by stack_plan: no tool lists stack jobs"
+    }
   },
   "status": {
     "group": "deploy",
@@ -1105,7 +1178,10 @@
       "targets why=\"\" target=false ids=true kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:false}",
       "interface_id why=\"a part of the resource the call's other id argument names (checked): the API addresses it inside that resource\" target=false ids=false"
     ],
-    "untrusted": "{fields:[targets] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[targets] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "interface_id": "no tool lists this resource"
+    }
   },
   "tg_delete": {
     "delete": "{arg:id parent: what:target group whRU:группа целей statePrefix:TARGET_GROUP_STATUS_ creatingUnseen:no run has shown the refusal: after two runs of probe Г-12 (release plan 1.9) failedUnseen:no run has shown the refusal: after two runs of probe Г-12 (release plan 1.9)}",
@@ -1244,7 +1320,10 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "vpc_route_create": {
     "project": true,
@@ -1266,14 +1345,22 @@
     ],
     "echoed_args": [
       "description"
-    ]
+    ],
+    "no_completion": {
+      "next_hop_interface_id": "no tool lists this resource",
+      "next_hop_magic_router_id": "no tool lists this resource",
+      "next_hop_vip_id": "no tool lists this resource"
+    }
   },
   "vpc_route_delete": {
     "delete": "{arg:route_id parent:vpc_id what:route whRU:маршрут statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
       "vpc_id why=\"\" target=true ids=false kind={what:\"VPC\" byName:false list:\"vpc_list\" check:true project:true card:true}",
       "route_id why=\"a part of the resource the call's other id argument names (checked): the API addresses it inside that resource\" target=false ids=false"
-    ]
+    ],
+    "no_completion": {
+      "route_id": "vpc_routes requires vpc_id, which Tab has no value for"
+    }
   },
   "vpc_routes": {
     "id_args": [

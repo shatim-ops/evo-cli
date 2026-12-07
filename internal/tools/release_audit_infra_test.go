@@ -105,8 +105,14 @@ func raSubnets() []*provision.Subnet {
 // balancer the world has not: both named by UUIDs, as the schemas of the
 // deletes take them (D36).
 const (
-	raTargetGroup = "00000000-0000-4000-8000-0000000000b7"
-	raMissingLB   = "00000000-0000-4000-8000-0000000000b8"
+	raTargetGroup    = "00000000-0000-4000-8000-0000000000b7"
+	raMissingLB      = "00000000-0000-4000-8000-0000000000b8"
+	raCluster        = "00000000-0000-4000-8000-0000000000c1"
+	raClusterNoZone  = "00000000-0000-4000-8000-0000000000c2"
+	raClusterMissing = "00000000-0000-4000-8000-0000000000c3"
+	raClusterSA      = "00000000-0000-4000-8000-0000000000c4"
+	raTG             = "00000000-0000-4000-8000-0000000000c5"
+	raVPCOther       = "00000000-0000-4000-8000-0000000000c6"
 )
 
 // raAPI — mk8s, nlb и Container Apps за httpretry.DefaultBase.
@@ -157,17 +163,17 @@ func (f *raAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 	case r.Method == http.MethodGet && r.URL.Path == "/v2/networkLoadBalancers":
 		_, _ = io.WriteString(rec, `{"balancers":[]}`)
 	case r.Method == http.MethodPost && r.URL.Path == "/v3/clusters":
-		_, _ = io.WriteString(rec, `{"id":"op-1","resourceId":"cl-1","done":false}`)
-	case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/cl-1":
-		_, _ = io.WriteString(rec, `{"id":"cl-1","controlPlane":{"zones":["mk-az1"]}}`)
-	case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/cl-nozone":
-		_, _ = io.WriteString(rec, `{"id":"cl-nozone","controlPlane":{"zones":[]}}`)
+		_, _ = io.WriteString(rec, `{"id":"op-1","resourceId":"`+raCluster+`","done":false}`)
+	case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+raCluster:
+		_, _ = io.WriteString(rec, `{"id":"`+raCluster+`","controlPlane":{"zones":["mk-az1"]}}`)
+	case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+raClusterNoZone:
+		_, _ = io.WriteString(rec, `{"id":"`+raClusterNoZone+`","controlPlane":{"zones":[]}}`)
 	case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools":
 		_, _ = io.WriteString(rec, `{"nodePools":[`+f.pools+`]}`)
 	case r.Method == http.MethodPost && r.URL.Path == "/v3/nodePools":
 		_, _ = io.WriteString(rec, `{"id":"op-np","resourceId":"np-1","done":false}`)
-	case r.URL.Path == "/v2/targetGroups/tg-1":
-		_, _ = io.WriteString(rec, `{"id":"tg-1","name":"tg","vpc_id":"vpc-1","target_vms":[`+f.targetVMs+`]}`)
+	case r.URL.Path == "/v2/targetGroups/"+raTG:
+		_, _ = io.WriteString(rec, `{"id":"`+raTG+`","name":"tg","vpc_id":"vpc-1","target_vms":[`+f.targetVMs+`]}`)
 	case r.URL.Path == "/v2/targetGroups/"+raTargetGroup:
 		// The group tg_delete names by a UUID (its schema, D36).
 		_, _ = io.WriteString(rec, `{"id":"`+raTargetGroup+`","name":"tg","vpc_id":"vpc-1","target_vms":[`+f.targetVMs+`]}`)
@@ -242,7 +248,7 @@ func TestK8s_ControlPlaneZoneAndVIPSubnet(t *testing.T) {
 	f := &raAPI{}
 	r := raRegistry(t, f, raCloud{subnets: raSubnets()}, nil)
 
-	m, text, isErr := callNamed(t, r, "k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1", "confirmed": true})
+	m, text, isErr := callNamed(t, r, "k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA, "confirmed": true})
 	if isErr {
 		t.Fatalf("k8s_create: %s", text)
 	}
@@ -257,7 +263,7 @@ func TestK8s_ControlPlaneZoneAndVIPSubnet(t *testing.T) {
 	}
 
 	// Зона по подсети, когда зона не задана.
-	m, text, isErr = callNamed(t, r, "k8s_plan", map[string]any{"subnet_id": "sn-1", "cluster_sa_id": "sa-1"})
+	m, text, isErr = callNamed(t, r, "k8s_plan", map[string]any{"subnet_id": "sn-1", "cluster_sa_id": raClusterSA})
 	if isErr || m["zone"] != "ru.AZ-1" || m["subnet_id"] != "sn-1" {
 		t.Errorf("plan by subnet: %s", text)
 	}
@@ -273,7 +279,7 @@ func TestK8s_ControlPlaneZoneAndVIPSubnet(t *testing.T) {
 		{"неизвестная зона", map[string]any{"zone": "ru.AZ-9"}, "USAGE"},
 	} {
 		for _, tool := range []string{"k8s_plan", "k8s_create"} {
-			args := map[string]any{"cluster_sa_id": "sa-1", "confirmed": true}
+			args := map[string]any{"cluster_sa_id": raClusterSA, "confirmed": true}
 			for k, v := range c.args {
 				args[k] = v
 			}
@@ -292,7 +298,7 @@ func TestK8s_ControlPlaneZoneAndVIPSubnet(t *testing.T) {
 	// В зоне нет подсети: раньше бралась первая подсеть проекта (другой зоны).
 	f2 := &raAPI{}
 	r2 := raRegistry(t, f2, raCloud{subnets: []*provision.Subnet{{ID: "sn-2", AvailabilityZoneID: raAZ2}}}, nil)
-	m, text, isErr = callNamed(t, r2, "k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1", "confirmed": true})
+	m, text, isErr = callNamed(t, r2, "k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA, "confirmed": true})
 	if !isErr || f2.postCount() != 0 {
 		t.Fatalf("no subnet in the zone: %s", text)
 	}
@@ -325,12 +331,12 @@ func TestK8s_MasterCountRefused(t *testing.T) {
 // L-10: превью k8s_add_nodepool без имени показывало пустое имя.
 func TestK8sAddNodePool_PreviewShowsDefaultName(t *testing.T) {
 	r := raRegistry(t, &raAPI{}, raCloud{subnets: raSubnets()}, nil)
-	m, text, _ := callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": "cl-1", "security_group_id": "sg-1"})
+	m, text, _ := callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": raCluster, "security_group_id": "sg-1"})
 	p, _ := m["preview"].(map[string]any)
 	if p["name"] != "nodepool-1" {
 		t.Errorf("preview name %v, want nodepool-1: %s", p["name"], text)
 	}
-	m, _, _ = callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": "cl-1", "security_group_id": "sg-1", "name": "workers"})
+	m, _, _ = callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": raCluster, "security_group_id": "sg-1", "name": "workers"})
 	if p, _ := m["preview"].(map[string]any); p["name"] != "workers" {
 		t.Errorf("explicit name: %v", p["name"])
 	}
@@ -343,7 +349,7 @@ func TestK8sAddNodePool_TakenNameRefusedBeforeConsent(t *testing.T) {
 	f := &raAPI{pools: `{"id":"np-7","name":"workers","status":"RUNNING"},{"id":"np-8","name":"old","status":"DELETED"}`}
 	r := raRegistry(t, f, raCloud{subnets: raSubnets()}, nil)
 	for _, confirmed := range []bool{false, true} {
-		m, text, _ := callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": "cl-1", "name": "workers", "confirmed": confirmed})
+		m, text, _ := callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": raCluster, "name": "workers", "confirmed": confirmed})
 		wantReason(t, "taken name", m, text, "USAGE")
 		if m["existing_id"] != "np-7" {
 			t.Errorf("confirmed=%v: existing_id %v, want np-7: %s", confirmed, m["existing_id"], text)
@@ -352,7 +358,7 @@ func TestK8sAddNodePool_TakenNameRefusedBeforeConsent(t *testing.T) {
 	if n := f.postCount(); n != 0 {
 		t.Errorf("%d creates sent for a taken name", n)
 	}
-	if m, text, _ := callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": "cl-1", "security_group_id": "sg-1", "name": "old"}); m["status"] != "confirmation_required" {
+	if m, text, _ := callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": raCluster, "security_group_id": "sg-1", "name": "old"}); m["status"] != "confirmation_required" {
 		t.Errorf("the name of a deleted pool is refused: %s", text)
 	}
 }
@@ -364,7 +370,7 @@ func TestK8sAddNodePool_TakenNameRefusedBeforeConsent(t *testing.T) {
 func TestLbCreate_ZoneFromTargetGroup(t *testing.T) {
 	f := &raAPI{targetVMs: `{"id":"vm-1","interface_id":"if-1","vpc_id":"vpc-1","zone_id":"` + raAZ1 + `","zone_name":"ru.AZ-1"}`}
 	r := raRegistry(t, f, raCloud{subnets: raSubnets()}, nil)
-	base := map[string]any{"name": "web", "target_group_id": "tg-1", "port": float64(80)}
+	base := map[string]any{"name": "web", "target_group_id": raTG, "port": float64(80)}
 	with := func(extra map[string]any) map[string]any {
 		out := map[string]any{}
 		for k, v := range base {
@@ -657,7 +663,7 @@ func TestDeletePreviews_NameTheResource(t *testing.T) {
 func TestK8sAddNodePool_ClusterZoneSubnet(t *testing.T) {
 	f := &raAPI{}
 	r := raRegistry(t, f, raCloud{subnets: raSubnets()}, nil)
-	args := map[string]any{"cluster_id": "cl-1", "security_group_id": "sg-1", "confirmed": true}
+	args := map[string]any{"cluster_id": raCluster, "security_group_id": "sg-1", "confirmed": true}
 	if _, text, isErr := callNamed(t, r, "k8s_add_nodepool", args); isErr {
 		t.Fatalf("k8s_add_nodepool: %s", text)
 	}
@@ -685,8 +691,8 @@ func TestK8sAddNodePool_ClusterZoneUnknownRefused(t *testing.T) {
 	f := &raAPI{}
 	r := raRegistry(t, f, raCloud{subnets: raSubnets()}, nil)
 	for _, c := range []struct{ cluster, reason string }{
-		{"cl-missing", "NOT_FOUND"},
-		{"cl-nozone", "CONFIG_INVALID"},
+		{raClusterMissing, "NOT_FOUND"},
+		{raClusterNoZone, "CONFIG_INVALID"},
 	} {
 		m, text, isErr := callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": c.cluster, "security_group_id": "sg-1", "confirmed": true})
 		if !isErr {
@@ -706,7 +712,7 @@ func TestK8sAddNodePool_NoSecurityGroupInZoneRefused(t *testing.T) {
 	f := &raAPI{}
 	r := raRegistry(t, f, raCloud{subnets: raSubnets(),
 		sgs: []*provision.SecurityGroup{{ID: "sg-az2", Name: "SSH-access_ru.AZ-2", AvailabilityZoneID: raAZ2}}}, nil)
-	m, text, isErr := callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": "cl-1", "confirmed": true})
+	m, text, isErr := callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": raCluster, "confirmed": true})
 	if !isErr {
 		t.Fatalf("pool without a security group created: %s", text)
 	}
@@ -717,7 +723,7 @@ func TestK8sAddNodePool_NoSecurityGroupInZoneRefused(t *testing.T) {
 
 	r = raRegistry(t, f, raCloud{subnets: raSubnets(),
 		sgs: []*provision.SecurityGroup{{ID: "sg-az1", Name: "SSH-access_ru.AZ-1", AvailabilityZoneID: raAZ1}}}, nil)
-	if _, text, isErr := callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": "cl-1", "confirmed": true}); isErr {
+	if _, text, isErr := callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": raCluster, "confirmed": true}); isErr {
 		t.Fatalf("k8s_add_nodepool: %s", text)
 	}
 	nc, _ := f.post("/v3/nodePools")["networkConfiguration"].(map[string]any)
@@ -731,7 +737,7 @@ func TestK8sAddNodePool_NoSecurityGroupInZoneRefused(t *testing.T) {
 func TestLbCreate_SubnetOfAnotherVPCRefused(t *testing.T) {
 	f := &raAPI{targetVMs: `{"id":"vm-1","interface_id":"if-1","vpc_id":"vpc-1","zone_id":"` + raAZ1 + `","zone_name":"ru.AZ-1"}`}
 	r := raRegistry(t, f, raCloud{subnets: raSubnets()}, nil)
-	m, text, isErr := callNamed(t, r, "lb_create", map[string]any{"name": "web", "target_group_id": "tg-1", "port": float64(80),
+	m, text, isErr := callNamed(t, r, "lb_create", map[string]any{"name": "web", "target_group_id": raTG, "port": float64(80),
 		"subnet_id": "sn-other-vpc", "confirmed": true})
 	if !isErr {
 		t.Fatalf("subnet of another VPC accepted: %s", text)
@@ -747,13 +753,13 @@ func TestLbCreate_SubnetOfAnotherVPCRefused(t *testing.T) {
 func TestLbCreate_VPCOfAnotherTargetGroupRefused(t *testing.T) {
 	f := &raAPI{targetVMs: `{"id":"vm-1","interface_id":"if-1","vpc_id":"vpc-1","zone_id":"` + raAZ1 + `","zone_name":"ru.AZ-1"}`}
 	r := raRegistry(t, f, raCloud{subnets: raSubnets()}, nil)
-	m, text, isErr := callNamed(t, r, "lb_create", map[string]any{"name": "web", "target_group_id": "tg-1", "port": float64(80),
-		"vpc_id": "vpc-other", "confirmed": true})
+	m, text, isErr := callNamed(t, r, "lb_create", map[string]any{"name": "web", "target_group_id": raTG, "port": float64(80),
+		"vpc_id": raVPCOther, "confirmed": true})
 	if !isErr {
 		t.Fatalf("vpc_id of another VPC accepted: %s", text)
 	}
 	wantReason(t, "vpc_id of another VPC", m, text, "CONFIG_INVALID")
-	if !strings.Contains(text, `target group tg-1 is in VPC \"vpc-1\"`) {
+	if !strings.Contains(text, `target group `+raTG+` is in VPC \"vpc-1\"`) {
 		t.Errorf("refusal does not name the target group's VPC: %s", text)
 	}
 	if f.postCount() != 0 {
@@ -800,15 +806,15 @@ func TestK8s_NotesInCLIWords(t *testing.T) {
 		args   map[string]any
 		en, ru []string
 	}{
-		{"k8s_plan", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1"},
+		{"k8s_plan", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA},
 			[]string{"k8s_create", "confirmed=true", "k8s_get", "k8s_add_nodepool"},
 			[]string{"evo k8s create", "--yes", "evo k8s get", "evo k8s add-nodepool"}},
-		{"k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1", "confirmed": true},
+		{"k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA, "confirmed": true},
 			[]string{"k8s_get", "k8s_kubeconfig"},
-			[]string{"evo k8s get cl-1", "evo k8s kubeconfig cl-1"}},
-		{"k8s_add_nodepool", map[string]any{"cluster_id": "cl-1", "security_group_id": "sg-1", "confirmed": true},
+			[]string{"evo k8s get " + raCluster, "evo k8s kubeconfig " + raCluster}},
+		{"k8s_add_nodepool", map[string]any{"cluster_id": raCluster, "security_group_id": "sg-1", "confirmed": true},
 			[]string{"k8s_nodepools"},
-			[]string{"evo k8s nodepools cl-1"}},
+			[]string{"evo k8s nodepools " + raCluster}},
 	}
 	// Each language its own state: the same k8s_create again in one
 	// state is a repeat of the first, which goes on, and reads it.
@@ -919,7 +925,7 @@ func TestK8s_SmallestFittingFlavorWhateverCatalogOrder(t *testing.T) {
 		{"flavorId":"fl-2-2","name":"gen-2-2","cpu":2,"ram":2},
 		{"flavorId":"fl-2-4","name":"gen-2-4","cpu":2,"ram":4}]`}
 	r := raRegistry(t, f, raCloud{subnets: raSubnets()}, nil)
-	args := map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1"}
+	args := map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA}
 	m, text, isErr := callNamed(t, r, "k8s_plan", args)
 	if isErr || m["flavor"] != "gen-2-4" || m["flavor_id"] != "fl-2-4" {
 		t.Errorf("k8s_plan: want gen-2-4 (fl-2-4): %s", text)
@@ -934,7 +940,7 @@ func TestK8s_SmallestFittingFlavorWhateverCatalogOrder(t *testing.T) {
 		t.Errorf("k8s_create sent flavor %v, want fl-2-4", sz["flavorId"])
 	}
 	// An explicit flavor is still taken by its name.
-	m, text, _ = callNamed(t, r, "k8s_plan", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1", "flavor": "gen-4-8"})
+	m, text, _ = callNamed(t, r, "k8s_plan", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA, "flavor": "gen-4-8"})
 	if m["flavor"] != "gen-4-8" || m["flavor_id"] != "fl-4-8" {
 		t.Errorf("k8s_plan --flavor gen-4-8: %s", text)
 	}
@@ -949,7 +955,7 @@ func TestK8s_EqualFlavorsByNameWhateverCatalogOrder(t *testing.T) {
 	} {
 		f := &raAPI{flavors: flavors}
 		r := raRegistry(t, f, raCloud{subnets: raSubnets()}, nil)
-		m, text, isErr := callNamed(t, r, "k8s_plan", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1"})
+		m, text, isErr := callNamed(t, r, "k8s_plan", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA})
 		if isErr || m["flavor"] != "gen-2-4-a" || m["flavor_id"] != "fl-a" {
 			t.Errorf("catalogue %s: want gen-2-4-a (fl-a): %s", flavors, text)
 		}

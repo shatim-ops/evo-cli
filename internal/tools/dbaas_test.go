@@ -90,7 +90,7 @@ func (f *fakeDbaas) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"message":"bad page_token"}`, 400)
 		}
 	case r.URL.Path == "/v1/versions":
-		_, _ = io.WriteString(w, `{"versions":[{"id":"v1","name":"1"},{"id":"v2","name":"2"}]}`)
+		_, _ = io.WriteString(w, `{"versions":[{"id":"`+dbaasVer1+`","name":"1"},{"id":"`+dbaasVer2+`","name":"2"}]}`)
 	case r.URL.Path == "/v1/specifications":
 		if q.Get("availability_zone_id") == "" {
 			// Живой API: пустое тело, причина в grpc-message.
@@ -103,6 +103,12 @@ func (f *fakeDbaas) serve(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"message":"not found"}`, 404)
 	}
 }
+
+const (
+	dbaasVer1       = "00000000-0000-4000-8000-000000000061"
+	dbaasVer2       = "00000000-0000-4000-8000-000000000062"
+	dbaasVerMissing = "00000000-0000-4000-8000-000000000069"
+)
 
 func (f *fakeDbaas) take() []string {
 	f.mu.Lock()
@@ -178,8 +184,8 @@ func TestDbaasSpecs_ZoneResolution(t *testing.T) {
 			if m["availability_zone"] != c.wantShown {
 				t.Errorf("%s %s: availability_zone %v, want %s", tool, c.name, m["availability_zone"], c.wantShown)
 			}
-			if m["resolved_version_id"] != "v2" {
-				t.Errorf("%s %s: version %v, want the latest v2", tool, c.name, m["resolved_version_id"])
+			if m["resolved_version_id"] != dbaasVer2 {
+				t.Errorf("%s %s: version %v, want the latest %s", tool, c.name, m["resolved_version_id"], dbaasVer2)
 			}
 			var specReq string
 			for _, q := range f.take() {

@@ -114,8 +114,18 @@ func TestArgs_SchemaRulesDeclared(t *testing.T) {
 // handler; a value at the bound passes (D36). Every rule of every tool,
 // not only those above.
 func TestArgs_SchemaConstraintsEnforced(t *testing.T) {
-	good := map[string]any{"uuid": "00000000-0000-4000-8000-000000000001", "cidr": "10.0.0.0/16"}
-	bad := map[string][]any{"uuid": {"bad", "vm-1", "00000000-0000-4000-8000-00000000000g"}, "cidr": {"bad", "10.0.0.0", "10.0.0.0/33"}}
+	good := map[string]any{
+		"uuid":         "00000000-0000-4000-8000-000000000001",
+		"cidr":         "10.0.0.0/16",
+		"plan-id":      "plan-0123456789ab",
+		"stack-job-id": "stk-0123456789",
+	}
+	bad := map[string][]any{
+		"uuid":         {"bad", "vm-1", "00000000-0000-4000-8000-00000000000g"},
+		"cidr":         {"bad", "10.0.0.0", "10.0.0.0/33"},
+		"plan-id":      {"bad", "plan-1", "../x", "plan-0123456789ag"},
+		"stack-job-id": {"bad", "stk-1", "../../etc/passwd", "stk-012345678g"},
+	}
 	refused := func(t *testing.T, tl Tool, arg string, v any) {
 		t.Helper()
 		err := CheckArgs(tl, map[string]any{arg: v})
@@ -159,27 +169,6 @@ func TestArgs_SchemaConstraintsEnforced(t *testing.T) {
 	}
 }
 
-// The reasons an id argument of idWithoutFormat gives for having no
-// format of the schema.
-const (
-	// The description says UUID, the schema does not: CheckArgs lets
-	// "vm-1" or a typo through, and the cloud answers it after the call
-	// with a raw 400 or 422 — for a mutating tool, after the question of
-	// consent. The fix is uuidProp, by «разработка» (D36). It checks the
-	// form of a UUID, not its version: disk_delete declares the format and
-	// still got a raw 422 on a UUID that is not version 4 (live run 27.10);
-	// which version a service takes is for the api-probe of 1.4.
-	idUndeclared = "description says UUID, schema does not"
-	idFilter     = "a filter of a list (listSpecs): a UUID or a name, resolved through the project's list before the read"
-	// evo's own id, not the cloud's: plan-<hex> (deployplan), stk-<hex>
-	// (stack, checked by its store).
-	idOfEvo = "evo's own id, not a UUID"
-	// The description does not say what the id is, though cert_delete.id
-	// is a UUID (G13-21): which form the service takes is for the
-	// api-probe of 1.4.
-	idUnknown = "form of the id not checked"
-)
-
 // idWithoutFormat are the string arguments named id or *_id that declare
 // no format in the schema, each with its reason. The list only shrinks: a
 // new id argument with no format fails the test, and so does a line whose
@@ -187,96 +176,35 @@ const (
 // known without a write is checked before the question).
 // Closes by 1.10: moved from 1.8 by the owner's decision of 13.11 (#1590,
 // question 19; release plan 1.9, «Просроченные убывающие списки»).
-var idWithoutFormat = map[string]string{
-	"cert_get.id":                               idUnknown,
-	"cert_operation.operation_id":               idUnknown,
-	"k8s_operation.operation_id":                idUnknown,
-	"cert_private_key.certificate_id":           idUnknown,
-	"cert_renew.certificate_id":                 idUnknown,
-	"cert_usage.id":                             idUnknown,
-	"cert_versions.certificate_id":              idUnknown,
-	"secret_create.kms_key_id":                  idUnknown,
-	"deploy_apply.plan_id":                      idOfEvo,
-	"deploy_plan.base_plan_id":                  idOfEvo,
-	"stack_apply.job_id":                        idOfEvo,
-	"stack_destroy.job_id":                      idOfEvo,
-	"stack_status.job_id":                       idOfEvo,
-	"ar_get.id":                                 idUndeclared,
-	"ar_operation.operation_id":                 idUndeclared,
-	"billing_consumption.project_id":            idUndeclared,
-	"billing_finops.project_id":                 idUndeclared,
-	"deploy.image_id":                           idUndeclared,
-	"deploy.project_id":                         idUndeclared,
-	"dns_operation.operation_id":                idUndeclared,
-	"dns_record_create.zone_id":                 idUndeclared,
-	"dns_record_get.record_id":                  idUndeclared,
-	"dns_records.zone_id":                       idUndeclared,
-	"dns_zone_get.id":                           idUndeclared,
-	"iam_service_accounts.project_id":           idUndeclared,
-	"image_create.disk_id":                      idUndeclared,
-	"image_get.image_id":                        idUndeclared,
-	"k8s_add_addon.cluster_id":                  idUndeclared,
-	"k8s_add_nodepool.cluster_id":               idUndeclared,
-	"k8s_add_nodepool.nodes_subnet_id":          idUndeclared,
-	"k8s_add_nodepool.security_group_id":        idUndeclared,
-	"k8s_apply.cluster_id":                      idUndeclared,
-	"k8s_create.cluster_sa_id":                  idUndeclared,
-	"k8s_create.subnet_id":                      idUndeclared,
-	"k8s_get.cluster_id":                        idUndeclared,
-	"k8s_helm.cluster_id":                       idUndeclared,
-	"k8s_kubeconfig.cluster_id":                 idUndeclared,
-	"k8s_kubectl.cluster_id":                    idUndeclared,
-	"k8s_nodepools.cluster_id":                  idUndeclared,
-	"k8s_plan.cluster_sa_id":                    idUndeclared,
-	"k8s_plan.subnet_id":                        idUndeclared,
-	"kafka_create.specification_id":             idUndeclared,
-	"kafka_create.subnet_id":                    idUndeclared,
-	"kafka_create.version_id":                   idUndeclared,
-	"kafka_operation.operation_id":              idUndeclared,
-	"kafka_specs.version_id":                    idUndeclared,
-	"lb_create.subnet_id":                       idUndeclared,
-	"lb_create.target_group_id":                 idUndeclared,
-	"lb_create.vpc_id":                          idUndeclared,
-	"lb_get.id":                                 idUndeclared,
-	"lb_operation.operation_id":                 idUndeclared,
-	"org_quotas.project_id":                     idUndeclared,
-	"pg_backup_create.cluster_id":               idUndeclared,
-	"pg_backups.cluster_id":                     idUndeclared,
-	"pg_create.specification_id":                idUndeclared,
-	"pg_create.subnet_id":                       idUndeclared,
-	"pg_databases.cluster_id":                   idUndeclared,
-	"pg_db_create.cluster_id":                   idUndeclared,
-	"pg_operation.operation_id":                 idUndeclared,
-	"pg_user_create.cluster_id":                 idUndeclared,
-	"pg_users.cluster_id":                       idUndeclared,
-	"provision.image_id":                        idUndeclared,
-	"provision.project_id":                      idUndeclared,
-	"provision.subnet_id":                       idUndeclared,
-	"list_subnets.vpc_id":                       idFilter,
-	"backup_list.resource_id":                   idFilter,
-	"lb_list.vpc_id":                            idFilter,
-	"tg_list.vpc_id":                            idFilter,
-	"redis_create.specification_id":             idUndeclared,
-	"redis_create.subnet_id":                    idUndeclared,
-	"redis_create.version_id":                   idUndeclared,
-	"redis_operation.operation_id":              idUndeclared,
-	"redis_specs.version_id":                    idUndeclared,
-	"snat_create.availability_zone_id":          idUndeclared,
-	"tg_create.interface_id":                    idUndeclared,
-	"tg_create.vm_id":                           idUndeclared,
-	"tg_get.id":                                 idUndeclared,
-	"vm_get.vm_id":                              idUndeclared,
-	"vpc_operation.operation_id":                idUndeclared,
-	"vpc_route_create.next_hop_interface_id":    idUndeclared,
-	"vpc_route_create.next_hop_magic_router_id": idUndeclared,
-	"vpc_route_create.next_hop_vip_id":          idUndeclared,
-	"vpc_route_create.next_hop_vm_id":           idUndeclared,
-	"vpc_route_create.vpc_id":                   idUndeclared,
+var idWithoutFormat = map[string]string{}
+
+// idAcceptsName reports whether (tool, arg) is declared to accept a
+// resource name in addition to a UUID: a name-resolved reference
+// (Decl.RefArgs), a reference filter of a list (listSpecs filterRef), or a
+// shipped VM reference that keeps taking a name in its id argument
+// (shippedVMRefCalls). Such arguments must not declare format:uuid, which
+// would refuse names before resolution.
+func idAcceptsName(tool, arg string) bool {
+	if takesName(tool, arg) {
+		return true
+	}
+	for _, f := range listSpecs[tool].filters {
+		if f.arg == arg && f.kind == filterRef {
+			return true
+		}
+	}
+	if call, ok := shippedVMRefCalls[tool]; ok {
+		if v, _ := call("name-probe")[arg].(string); v == "name-probe" {
+			return true
+		}
+	}
+	return false
 }
 
 // An id the description calls a UUID is a UUID in the schema too, so
 // CheckArgs refuses another form before the call (D36): every string
-// argument named id or *_id declares a format, outside idWithoutFormat.
+// argument named id or *_id declares a format, outside name-taking
+// references declared by idAcceptsName and idWithoutFormat.
 func TestArgs_IDsDeclareTheirFormat(t *testing.T) {
 	seen := map[string]bool{}
 	for _, tl := range New(nil).Tools() {
@@ -287,6 +215,12 @@ func TestArgs_IDsDeclareTheirFormat(t *testing.T) {
 				continue
 			}
 			key := tl.Name + "." + arg
+			if idAcceptsName(tl.Name, arg) {
+				if p["format"] == "uuid" {
+					t.Errorf("%s: declared to accept a name, must not set format:uuid", key)
+				}
+				continue
+			}
 			if p["format"] != nil {
 				continue
 			}

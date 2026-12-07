@@ -16,10 +16,11 @@ import (
 // create after it. It is USAGE before the question, with confirmed or
 // without, and nothing is created; the minimum itself is taken.
 func TestDbaasCreate_StorageBelowSpecMinimumBeforeTheQuestion(t *testing.T) {
+	const pgSpecID = "00000000-0000-4000-8000-000000000055"
 	specs := map[string]string{
 		"kafka.api.cloud.ru":      `{"specifications":[{"id":"s-k","name":"small","cpu":2,"memory":4,"min_storage_gigs":50}]}`,
 		"redis.api.cloud.ru":      `{"specifications":[{"id":"s-r","name":"small","cpu":2,"memory":4,"min_storage_gb":50}]}`,
-		"postgresql.api.cloud.ru": `{"specifications":[{"id":"std","display_name":"std","cpu":2,"memory":4,"deployment_mode":"STANDARD","min_storage_gb":50,"max_hosts":2}]}`,
+		"postgresql.api.cloud.ru": `{"specifications":[{"id":"` + pgSpecID + `","display_name":"std","cpu":2,"memory":4,"deployment_mode":"STANDARD","min_storage_gb":50,"max_hosts":2}]}`,
 	}
 	fake := func() *apiFake {
 		return &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
@@ -48,7 +49,7 @@ func TestDbaasCreate_StorageBelowSpecMinimumBeforeTheQuestion(t *testing.T) {
 	}{
 		{"kafka_create", "kafka.api.cloud.ru", "storage_gib", map[string]any{"name": "c1", "cpu": 2, "ram": 4}},
 		{"redis_create", "redis.api.cloud.ru", "storage_gb", map[string]any{"name": "c1", "cpu": 2, "ram": 4}},
-		{"pg_create", "postgresql.api.cloud.ru", "storage_gb", map[string]any{"name": "web", "specification_id": "std"}},
+		{"pg_create", "postgresql.api.cloud.ru", "storage_gb", map[string]any{"name": "web", "specification_id": pgSpecID}},
 	} {
 		for _, confirmed := range []bool{false, true} {
 			f := fake()

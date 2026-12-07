@@ -124,7 +124,7 @@ func TestContract_HistoryAfterAsyncClusterDelete(t *testing.T) {
 		service, host string
 		size          []string
 	}{
-		{"pg", "postgresql.api.cloud.ru", []string{"--specification-id", "std"}},
+		{"pg", "postgresql.api.cloud.ru", []string{"--specification-id", parityPGSpec}},
 		{"redis", "redis.api.cloud.ru", []string{"--cpu", "2", "--ram", "4"}},
 	} {
 		t.Run(tc.service, func(t *testing.T) {

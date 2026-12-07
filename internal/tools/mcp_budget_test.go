@@ -227,7 +227,7 @@ func vmPowerBudget(tool, state string) budgetWait {
 // opBudget is a *_operation call that asks to wait longer than the budget
 // for an operation that never ends.
 func opBudget(tool string) budgetWait {
-	w := apiBudget(tool, map[string]any{"operation_id": "op-1", "wait_seconds": int(mcpBudgetSeconds)})
+	w := apiBudget(tool, map[string]any{"operation_id": "00000000-0000-4000-8000-0000000000e1", "wait_seconds": int(mcpBudgetSeconds)})
 	w.done = func(m map[string]any) string {
 		if m["done"] != false {
 			return "an operation that runs on is not done: false"

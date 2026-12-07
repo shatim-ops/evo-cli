@@ -150,7 +150,7 @@ func waitTools(t *testing.T) []string {
 func sleepCall(t *testing.T, c *sleptCloud, name string) (string, bool) {
 	t.Helper()
 	tl, _ := sleepWorld(t, c).Lookup(name)
-	return tl.Handler(context.Background(), map[string]any{"operation_id": "op-1", "wait_seconds": 30})
+	return tl.Handler(context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-0000000000e1", "wait_seconds": 30})
 }
 
 // finished reports whether an answer of a wait says the operation is done.

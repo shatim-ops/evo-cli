@@ -61,7 +61,7 @@ func TestNeedsConsent_Classified(t *testing.T) {
 		{"k8s_helm", map[string]any{"action": "uninstall", "release": "web"}, true},
 	} {
 		tl, _ := reg.Lookup(c.tool)
-		c.args["cluster_id"] = "c"
+		c.args["cluster_id"] = "00000000-0000-4000-8000-000000000001"
 		if got := NeedsConsent(tl, c.args); got != c.needs {
 			t.Errorf("%s %v: NeedsConsent %v, want %v", c.tool, c.args, got, c.needs)
 		}
@@ -78,7 +78,7 @@ func TestNeedsConsent_Classified(t *testing.T) {
 	// (safe-by-default for --read-only), while the planner refuses it with
 	// USAGE before asking for consent and without echoing the word (#2410).
 	ktl, _ := reg.Lookup("k8s_kubectl")
-	unknownArgs := map[string]any{"cluster_id": "c", "args": "frobnicate"}
+	unknownArgs := map[string]any{"cluster_id": "00000000-0000-4000-8000-000000000001", "args": "frobnicate"}
 	if !NeedsConsent(ktl, unknownArgs) {
 		t.Errorf("NeedsConsent on unknown kubectl verb = false, want true")
 	}

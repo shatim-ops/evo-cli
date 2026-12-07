@@ -265,6 +265,14 @@ func ruleArg(k string, p map[string]any, v any) error {
 		if _, err := netip.ParsePrefix(s); err != nil {
 			return ruleErr(k, p, i18n.Tf("%s: the value is not a CIDR (address/prefix length, e.g. 10.0.0.0/16)", "%s: значение — не CIDR (адрес/длина префикса, например 10.0.0.0/16)", k))
 		}
+	case "plan-id":
+		if !isPlanID(s) {
+			return ruleErr(k, p, i18n.Tf("%s: the value is not a plan id: a plan_id looks like plan-0123456789ab", "%s: значение — не id плана: plan_id выглядит как plan-0123456789ab", k))
+		}
+	case "stack-job-id":
+		if !isStackJobID(s) {
+			return ruleErr(k, p, i18n.Tf("invalid %s: want stk-<10 hex digits>", "неверный %s: нужен stk-<10 шестнадцатеричных цифр>", k))
+		}
 	}
 	return nil
 }

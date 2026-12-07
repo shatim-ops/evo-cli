@@ -106,12 +106,12 @@ var gatedPreviewFixtures = map[string]func(t *testing.T) string{
 	// flavor, from the catalogue of Managed Kubernetes (D29).
 	"k8s_create": func(t *testing.T) string {
 		_, text, _ := callNamed(t, raRegistry(t, &raAPI{}, raCloud{subnets: raSubnets()}, nil), "k8s_create",
-			map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1"})
+			map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA})
 		return text
 	},
 	"k8s_add_nodepool": func(t *testing.T) string {
 		_, text, _ := callNamed(t, raRegistry(t, &raAPI{}, raCloud{subnets: raSubnets()}, nil), "k8s_add_nodepool",
-			map[string]any{"cluster_id": "cl-1", "security_group_id": "sg-1"})
+			map[string]any{"cluster_id": raCluster, "security_group_id": "sg-1"})
 		return text
 	},
 	"provision": func(t *testing.T) string {
@@ -259,13 +259,13 @@ var gatedPreviewFixtures = map[string]func(t *testing.T) string{
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/versions":
 				_, _ = io.WriteString(w, `{"versions":[{"id":"v17","name":"17"}]}`)
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/specifications":
-				_, _ = io.WriteString(w, `{"specifications":[{"id":"std","display_name":"std","cpu":2,"memory":4,"deployment_mode":"STANDARD","min_storage_gb":20,"max_hosts":2}]}`)
+				_, _ = io.WriteString(w, `{"specifications":[{"id":"`+pgFakeStd+`","display_name":"std","cpu":2,"memory":4,"deployment_mode":"STANDARD","min_storage_gb":20,"max_hosts":2}]}`)
 			default:
 				http.Error(w, `{"message":"no such path"}`, 404)
 			}
 			return true
 		}}
-		_, text, _ := callNamed(t, apiFakeRegistry(t, f), "pg_create", map[string]any{"name": "web", "specification_id": "std"})
+		_, text, _ := callNamed(t, apiFakeRegistry(t, f), "pg_create", map[string]any{"name": "web", "specification_id": pgFakeStd})
 		return text
 	},
 }

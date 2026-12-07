@@ -125,9 +125,12 @@ func TestCompletion_DeclarationsHold(t *testing.T) {
 			continue
 		}
 		props, _ := tl.InputSchema["properties"].(map[string]any)
-		for arg := range args {
+		for arg, reason := range args {
 			if _, ok := props[arg]; !ok {
 				t.Errorf("Decl.NoCompletion of %s names %s, which the tool does not take", tool, arg)
+			}
+			if reason == "" {
+				t.Errorf("Decl.NoCompletion of %s names %s without a reason", tool, arg)
 			}
 			// One declaration per argument: a list and a "no list" for the
 			// same argument leave Tab to whichever is read first (Qwen to

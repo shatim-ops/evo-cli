@@ -149,16 +149,16 @@ var faultMatrixCases = []faultMatrixCase{
 		faultResource{host: "vpc.api.cloud.ru", path: "/v1/vpcs", ID: faultVPC, Name: "net", before: true}),
 	apiCase("secret_create", map[string]any{"path": "evo-s", "value": "x", "confirmed": true}),
 	apiCase("disk_create", map[string]any{"name": "evo-d", "size_gb": 10, "zone": "ru.AZ-1", "confirmed": true}),
-	apiCase("k8s_create", map[string]any{"name": "evo-kc", "zone": "ru.AZ-1", "cluster_sa_id": "sa-1", "confirmed": true}),
-	apiCase("lb_create", map[string]any{"name": "evo-lb", "target_group_id": "tg-1", "port": 80, "zone": "ru.AZ-1", "confirmed": true}),
+	apiCase("k8s_create", map[string]any{"name": "evo-kc", "zone": "ru.AZ-1", "cluster_sa_id": faultClusterSA, "confirmed": true}),
+	apiCase("lb_create", map[string]any{"name": "evo-lb", "target_group_id": faultTG, "port": 80, "zone": "ru.AZ-1", "confirmed": true}),
 	apiCase("s3_bucket_create", map[string]any{"bucket": "evo-bucket", "confirmed": true}),
 	apiCase("s3_put", map[string]any{"bucket": "evo-bucket", "key": "site/index.html", "content": "ok", "confirmed": true},
 		faultResource{host: faultS3Host, path: "bucket", ID: "evo-bucket", Name: "evo-bucket", before: true}),
 	apiCase("pg_backup_create", map[string]any{"cluster_id": faultPGCluster, "name": "evo-b", "confirmed": true}),
 	apiCase("tg_create", map[string]any{"name": "evo-tg", "targets": []any{map[string]any{"id": faultTargetVM, "interface_id": faultNIC}}, "confirmed": true}),
-	apiCase("vpc_route_create", map[string]any{"vpc_id": faultVPC, "subnet": "192.168.10.0/24", "next_hop_vip_id": "vip-1", "confirmed": true}),
-	apiCase("dns_record_create", map[string]any{"zone_id": "z-1", "type": "public", "name": "www", "record_type": "a", "value": "203.0.113.7", "confirmed": true},
-		faultResource{host: "dns.api.cloud.ru", path: "/v1/publicZones", ID: "z-1", Name: "example.test.", before: true}),
+	apiCase("vpc_route_create", map[string]any{"vpc_id": faultVPC, "subnet": "192.168.10.0/24", "next_hop_vip_id": faultVIP, "confirmed": true}),
+	apiCase("dns_record_create", map[string]any{"zone_id": faultDNSZone, "type": "public", "name": "www", "record_type": "a", "value": "203.0.113.7", "confirmed": true},
+		faultResource{host: "dns.api.cloud.ru", path: "/v1/publicZones", ID: faultDNSZone, Name: "example.test.", before: true}),
 	func() faultMatrixCase {
 		c := apiCase("cert_issue_le", map[string]any{"name": "evo-le", "dns_names": []any{"www.example.com"}, "confirmed": true})
 		// The issue's operation names no certificate (api-contract.json);
@@ -171,6 +171,13 @@ var faultMatrixCases = []faultMatrixCase{
 	apiCase("image_create", map[string]any{"name": "evo-img", "disk_id": faultDisk, "zone": "ru.AZ-1", "confirmed": true}),
 	apiCase("k8s_add_nodepool", map[string]any{"cluster_id": faultK8sCluster, "name": "evo-np", "confirmed": true}),
 }
+
+const (
+	faultClusterSA = "00000000-0000-4000-8000-00000000f001"
+	faultTG        = "00000000-0000-4000-8000-00000000f002"
+	faultVIP       = "00000000-0000-4000-8000-00000000f003"
+	faultDNSZone   = "00000000-0000-4000-8000-00000000f004"
+)
 
 // faultTargetVM and faultNIC are the VM and its interface tg_create
 // targets.

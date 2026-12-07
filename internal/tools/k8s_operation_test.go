@@ -61,22 +61,28 @@ func TestK8sOperation_AnswersTheOperationAndItsResource(t *testing.T) {
 	clock.Now = func() time.Time { return now }
 	t.Cleanup(func() { clock.Now = old })
 
-	const pool = "00000000-0000-0000-0000-0000000000d1"
+	const (
+		pool      = "00000000-0000-0000-0000-0000000000d1"
+		opCluster = "00000000-0000-4000-8000-0000000000e1"
+		opPool    = "00000000-0000-4000-8000-0000000000e2"
+		opFailed  = "00000000-0000-4000-8000-0000000000e3"
+		opNone    = "00000000-0000-4000-8000-0000000000e4"
+	)
 	r := mk8sRegistry(t, mk8sPaths{fakeMK8s: &fakeMK8s{}, bodies: map[string]string{
-		"/v3/operations/op-cluster": `{"id":"op-cluster","resourceId":"` + addonCluster + `","done":false,"createdAt":"2026-11-12T08:58:00Z"}`,
-		"/v3/operations/op-pool":    `{"id":"op-pool","resourceId":"` + pool + `","done":true,"createdAt":"2026-11-12T08:50:00Z","updatedAt":"2026-11-12T08:51:30Z"}`,
-		"/v3/operations/op-failed":  `{"id":"op-failed","resourceId":"` + addonCluster + `","done":true,"error":{"code":9,"message":"quota exceeded"},"createdAt":"2026-11-12T08:50:00Z","updatedAt":"2026-11-12T08:50:05Z"}`,
+		"/v3/operations/" + opCluster: `{"id":"` + opCluster + `","resourceId":"` + addonCluster + `","done":false,"createdAt":"2026-11-12T08:58:00Z"}`,
+		"/v3/operations/" + opPool:    `{"id":"` + opPool + `","resourceId":"` + pool + `","done":true,"createdAt":"2026-11-12T08:50:00Z","updatedAt":"2026-11-12T08:51:30Z"}`,
+		"/v3/operations/" + opFailed:  `{"id":"` + opFailed + `","resourceId":"` + addonCluster + `","done":true,"error":{"code":9,"message":"quota exceeded"},"createdAt":"2026-11-12T08:50:00Z","updatedAt":"2026-11-12T08:50:05Z"}`,
 	}})
 
-	m, text, isErr := callNamed(t, r, "k8s_operation", map[string]any{"operation_id": "op-cluster"})
+	m, text, isErr := callNamed(t, r, "k8s_operation", map[string]any{"operation_id": opCluster})
 	if isErr || m["done"] != false || m["elapsed_sec"] != float64(120) || m["resource_status"] != "RUNNING" {
 		t.Errorf("a running operation of a cluster: want done false, elapsed_sec 120, resource_status RUNNING: %s", text)
 	}
-	m, text, isErr = callNamed(t, r, "k8s_operation", map[string]any{"operation_id": "op-pool"})
+	m, text, isErr = callNamed(t, r, "k8s_operation", map[string]any{"operation_id": opPool})
 	if isErr || m["done"] != true || m["elapsed_sec"] != float64(90) || m["resource_status"] != "not_found" || m["resource_status_note"] == nil {
 		t.Errorf("a done operation of a node pool: want done true, elapsed_sec 90, resource_status not_found with its note: %s", text)
 	}
-	m, text, isErr = callNamed(t, r, "k8s_operation", map[string]any{"operation_id": "op-failed"})
+	m, text, isErr = callNamed(t, r, "k8s_operation", map[string]any{"operation_id": opFailed})
 	if e, _ := m["error"].(map[string]any); isErr || m["done"] != true || e["message"] != "quota exceeded" {
 		t.Errorf("a failed operation: want done true and the service's error: %s", text)
 	}
@@ -89,7 +95,7 @@ func TestK8sOperation_AnswersTheOperationAndItsResource(t *testing.T) {
 	if u, _ := m["_untrusted"].([]any); len(u) != 7 || !slices.Contains(u, any("createdAt")) || !slices.Contains(u, any("updatedAt")) || !slices.Contains(u, any("error")) || !slices.Contains(u, any("id")) || !slices.Contains(u, any("resourceId")) || !slices.Contains(u, any("resource_status")) || !slices.Contains(u, any("hint")) {
 		t.Errorf("a failed operation: _untrusted %v, want error, id, resourceId, resource_status, hint, createdAt and updatedAt: %s", m["_untrusted"], text)
 	}
-	if _, text, isErr = callNamed(t, r, "k8s_operation", map[string]any{"operation_id": "op-none"}); !isErr || !strings.Contains(text, "NOT_FOUND") {
+	if _, text, isErr = callNamed(t, r, "k8s_operation", map[string]any{"operation_id": opNone}); !isErr || !strings.Contains(text, "NOT_FOUND") {
 		t.Errorf("an operation that is not there: want NOT_FOUND: %s", text)
 	}
 	if _, text, isErr = callNamed(t, r, "k8s_operation", nil); !isErr || !strings.Contains(text, "USAGE") {

@@ -15,7 +15,7 @@ import (
 // path, so the person agreed without seeing it. The preview names the key
 // and the description it sends; the value never.
 func TestSecretCreate_PreviewNamesTheKMSKey(t *testing.T) {
-	const kms = "kms-key-of-the-test"
+	const kms = "00000000-0000-4000-8000-0000000000aa"
 	rt := &contractRT{kind: "200", body: `{"secrets":[],"items":[],"total":0}`}
 	tl, _ := contractReg(t, rt).Lookup("secret_create")
 	text, _, _ := contractCall(tl, map[string]any{"path": "app/db", "value": "never-in-a-preview",
