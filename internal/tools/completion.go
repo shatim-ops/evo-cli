@@ -57,6 +57,7 @@ var valueRefs = map[string]completion{
 	"subnet_id":            {list: "list_subnets", field: "id"},
 	"vpc_id":               {list: "vpc_list", field: "id"},
 	"disk_id":              {list: "disk_list", field: "id"},
+	"interface_id":         {list: "list_interfaces", field: "id"},
 	"security_group_id":    {list: "list_security_groups", field: "id"},
 }
 

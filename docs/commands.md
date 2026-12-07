@@ -237,6 +237,8 @@
     - [evo vpc fip-release](#evo-vpc-fip-release)
     - [evo vpc fips](#evo-vpc-fips)
     - [evo vpc get](#evo-vpc-get)
+    - [evo vpc interface-get](#evo-vpc-interface-get)
+    - [evo vpc interfaces](#evo-vpc-interfaces)
     - [evo vpc list](#evo-vpc-list)
     - [evo vpc open-ports](#evo-vpc-open-ports)
     - [evo vpc operation](#evo-vpc-operation)
@@ -334,7 +336,7 @@ evo [flags]
 * [evo verify](#evo-verify)	 - Проверить, отвечает ли приложение (код 1 — не отвечает, 4 — ничего не развёрнуто)
 * [evo version](#evo-version)	 - Версия, коммит, дата сборки, версия Go и платформа
 * [evo vm](#evo-vm)	 - Виртуальные машины
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 * [evo whoami](#evo-whoami)	 - Активный профиль и проверка его ключа
 
 ## evo agent
@@ -10627,7 +10629,7 @@ evo vm zones [flags]
 
 ## evo vpc
 
-Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ```
 evo vpc [flags]
@@ -10662,6 +10664,8 @@ evo vpc [flags]
 * [evo vpc fip-release](#evo-vpc-fip-release)	 - Освободить floating IP (адрес, занятый ВМ или SNAT-шлюзом, не освобождается)
 * [evo vpc fips](#evo-vpc-fips)	 - Floating IP: адрес, состояние, свободен ли
 * [evo vpc get](#evo-vpc-get)	 - VPC по ID: все сведения
+* [evo vpc interface-get](#evo-vpc-interface-get)	 - Карточка сетевого интерфейса по UUID
+* [evo vpc interfaces](#evo-vpc-interfaces)	 - Сетевые интерфейсы проекта, включая свободные
 * [evo vpc list](#evo-vpc-list)	 - Список VPC проекта
 * [evo vpc open-ports](#evo-vpc-open-ports)	 - Открыть входящие порты в группе безопасности
 * [evo vpc operation](#evo-vpc-operation)	 - Состояние асинхронной операции VPC
@@ -10720,7 +10724,7 @@ evo vpc close-ports <security-group> [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc create
 
@@ -10764,7 +10768,7 @@ evo vpc create <name> [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc delete
 
@@ -10808,7 +10812,7 @@ evo vpc delete <id> [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc fip-attach
 
@@ -10852,7 +10856,7 @@ evo vpc fip-attach <fip> [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc fip-release
 
@@ -10896,7 +10900,7 @@ evo vpc fip-release [id] [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc fips
 
@@ -10951,7 +10955,7 @@ evo vpc fips [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc get
 
@@ -10992,7 +10996,105 @@ evo vpc get <id> [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
+
+## evo vpc interface-get
+
+Карточка сетевого интерфейса по UUID
+
+### Synopsis
+
+```text
+Карточка сетевого интерфейса по UUID.
+
+Сетевой интерфейс проекта по UUID (привязанный к ВМ или свободный): владелец (ВМ или свободен), подсеть, приватный IP, floating IP, тип, основной ли интерфейс, состояние, группы безопасности и разрешённые пары адресов. Только чтение.
+
+Вызывает инструмент interface_get (подробнее: 'evo tools describe interface_get').
+```
+
+```
+evo vpc interface-get <interface-id> [flags]
+```
+
+### Options
+
+```
+  -h, --help   Справка по interface-get
+```
+
+### Options inherited from parent commands
+
+```
+      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                Вывод в формате JSON
+      --no-color            Без цвета
+      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose             Подробный журнал
+  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+```
+
+### SEE ALSO
+
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
+
+## evo vpc interfaces
+
+Сетевые интерфейсы проекта, включая свободные
+
+### Synopsis
+
+```text
+Сетевые интерфейсы проекта, включая свободные.
+
+Сетевые интерфейсы проекта, включая свободные (не привязанные к ВМ): приватный IP, floating IP, состояние, тип, основной ли интерфейс, владелец (ВМ или свободен), подсеть и группы безопасности. Только чтение.
+
+Вызывает инструмент list_interfaces (подробнее: 'evo tools describe list_interfaces').
+
+Фильтры — отдельным блоком флагов ниже. Несколько фильтров — «и»; пустая выборка — не «в проекте нет».
+```
+
+```
+evo vpc interfaces [flags]
+```
+
+### Examples
+
+```
+  evo vpc interfaces --state created --name web
+```
+
+### Options
+
+```
+      --free                       true — только свободные (не привязанные к ВМ), false — только привязанные (false задаётся так: --free=false)
+  -h, --help                       Справка по interfaces
+      --ids stringArray            Только с одним из этих id (флаг повторяется или значения через запятую)
+      --name string                Только с этой частью имени, регистр не важен
+      --security-group-id string   Только с этой группой безопасности: UUID или имя
+      --state string               Только в этом состоянии: created, error, error_creating, error_deleting, creating, deleting, updating
+      --states stringArray         Только в одном из этих состояний: значения — как у state (флаг повторяется или значения через запятую)
+      --subnet-id string           Только в этой подсети: UUID или имя
+      --vm-id string               Только интерфейсы этой ВМ: UUID или имя
+```
+
+### Options inherited from parent commands
+
+```
+      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                Вывод в формате JSON
+      --no-color            Без цвета
+      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose             Подробный журнал
+  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+```
+
+### SEE ALSO
+
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc list
 
@@ -11043,7 +11145,7 @@ evo vpc list [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc open-ports
 
@@ -11098,7 +11200,7 @@ evo vpc open-ports <security-group> [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc operation
 
@@ -11140,7 +11242,7 @@ evo vpc operation <operation-id> [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc route-create
 
@@ -11192,7 +11294,7 @@ evo vpc route-create <vpc-id> [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc route-delete
 
@@ -11235,7 +11337,7 @@ evo vpc route-delete <vpc-id> <route-id> [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc routes
 
@@ -11281,7 +11383,7 @@ evo vpc routes <vpc-id> [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc security-groups
 
@@ -11334,7 +11436,7 @@ evo vpc security-groups [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc sg-rule-create
 
@@ -11384,7 +11486,7 @@ evo vpc sg-rule-create <security-group> [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc sg-rule-delete
 
@@ -11429,7 +11531,7 @@ evo vpc sg-rule-delete <security-group> [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc subnet-create
 
@@ -11479,7 +11581,7 @@ evo vpc subnet-create <name> [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc subnet-delete
 
@@ -11522,7 +11624,7 @@ evo vpc subnet-delete <subnet-id|name> [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo vpc subnets
 
@@ -11577,7 +11679,7 @@ evo vpc subnets [flags]
 
 ### SEE ALSO
 
-* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, группы безопасности, floating IP
+* [evo vpc](#evo-vpc)	 - Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP
 
 ## evo whoami
 

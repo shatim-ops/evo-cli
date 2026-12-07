@@ -87,7 +87,7 @@ var treeGroupShort = map[string]string{
 	"marketplace": "Showcase: VM images and Kubernetes addons, with the command that deploys each",
 	"disk":        "Disks",
 	"backup":      "Backups of VMs and disks",
-	"vpc":         "Networks: VPCs, routes, subnets, security groups, floating IPs",
+	"vpc":         "Networks: VPCs, routes, subnets, interfaces, security groups, floating IPs",
 	"k8s":         "Managed Kubernetes clusters",
 	"pg":          "Managed PostgreSQL clusters, databases, users, backups",
 	"s3":          "Object Storage: buckets and objects",

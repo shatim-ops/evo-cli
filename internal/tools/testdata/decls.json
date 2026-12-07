@@ -421,6 +421,14 @@
     "group": "image",
     "untrusted": "{fields:[images] whole:false own:[] workload:false deep:false}"
   },
+  "interface_get": {
+    "group": "vpc",
+    "project": true,
+    "id_args": [
+      "interface_id why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[id name description state type ip_address vm subnet floating_ip security_groups allowed_address_pairs created_time modified_time] whole:false own:[] workload:false deep:false}"
+  },
   "k8s_add_addon": {
     "project": true,
     "destructive": true,
@@ -688,6 +696,16 @@
   "list_images": {
     "group": "image",
     "untrusted": "{fields:[images] whole:false own:[] workload:false deep:false}"
+  },
+  "list_interfaces": {
+    "group": "vpc",
+    "project": true,
+    "id_args": [
+      "vm_id why=\"a filter of a list of the call's project (listSpecs): evo resolves it through the project's own list and only compares it with the items that list read; it reaches no API as an id\" target=false ids=false",
+      "subnet_id why=\"a filter of a list of the call's project (listSpecs): evo resolves it through the project's own list and only compares it with the items that list read; it reaches no API as an id\" target=false ids=false",
+      "security_group_id why=\"a filter of a list of the call's project (listSpecs): evo resolves it through the project's own list and only compares it with the items that list read; it reaches no API as an id\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[interfaces] whole:false own:[] workload:false deep:false}"
   },
   "list_security_groups": {
     "group": "vpc",

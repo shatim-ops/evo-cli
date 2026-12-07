@@ -1,0 +1,185 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package provision
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+)
+
+func TestInterfaceUnmarshal_AttachedFreeAndNonObjectSubnet(t *testing.T) {
+	raw := `[
+		{
+			"id": "00000000-0000-4000-8000-000000000011",
+			"name": "app-nic",
+			"description": "primary nic",
+			"ip_address": "10.0.0.5",
+			"state": "created",
+			"type": "regular",
+			"primary": true,
+			"created_time": "2026-01-02T03:04:05Z",
+			"modified_time": "2026-01-02T04:05:06Z",
+			"vm": {"id": "00000000-0000-4000-8000-000000000021", "name": "app-vm", "state": "running"},
+			"subnet": {"id": "00000000-0000-4000-8000-000000000031", "name": "app-sub", "subnet_address": "10.0.0.0/24", "state": "created", "routed_network": true},
+			"floating_ip": {"id": "00000000-0000-4000-8000-000000000041", "name": "app-fip", "ip_address": "198.51.100.10", "state": "in_use"},
+			"security_groups": [{"id": "00000000-0000-4000-8000-000000000051", "name": "app-sg", "state": "created"}],
+			"allowed_address_pairs": [{"ip_address": "10.0.0.50", "mac_address": "02:00:00:00:00:01"}]
+		},
+		{
+			"id": "00000000-0000-4000-8000-000000000012",
+			"name": "free-nic",
+			"ip_address": "10.0.0.9",
+			"state": "created",
+			"type": "regular",
+			"primary": false,
+			"vm": null,
+			"floating_ip": null,
+			"subnet": "10.0.0.0/24",
+			"security_groups": [],
+			"allowed_address_pairs": []
+		}
+	]`
+	var list []*Interface
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		t.Fatalf("unmarshal interfaces: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("got %d interfaces, want 2", len(list))
+	}
+	attached := list[0]
+	if attached.Name != "app-nic" || attached.Description != "primary nic" || attached.IPAddress != "10.0.0.5" ||
+		attached.State != "created" || attached.Type != "regular" || !attached.Primary ||
+		attached.CreatedTime != "2026-01-02T03:04:05Z" || attached.ModifiedTime != "2026-01-02T04:05:06Z" {
+		t.Fatalf("attached scalar fields mismatch: %+v", attached)
+	}
+	if attached.VM == nil || attached.VM.ID != "00000000-0000-4000-8000-000000000021" || attached.VM.Name != "app-vm" || attached.VM.State != "running" {
+		t.Fatalf("attached VM mismatch: %+v", attached.VM)
+	}
+	if attached.Subnet == nil || attached.Subnet.ID != "00000000-0000-4000-8000-000000000031" || attached.Subnet.Address != "10.0.0.0/24" || attached.Subnet.RoutedNetwork == nil || !*attached.Subnet.RoutedNetwork {
+		t.Fatalf("attached subnet mismatch: %+v", attached.Subnet)
+	}
+	if attached.FloatingIP == nil || attached.FloatingIP.Name != "app-fip" || attached.FloatingIP.IPAddress != "198.51.100.10" || attached.FloatingIP.State != "in_use" {
+		t.Fatalf("attached floating_ip mismatch: %+v", attached.FloatingIP)
+	}
+	if len(attached.SecurityGroups) != 1 || attached.SecurityGroups[0].Name != "app-sg" {
+		t.Fatalf("attached security_groups mismatch: %+v", attached.SecurityGroups)
+	}
+	if len(attached.AllowedAddressPairs) != 1 || attached.AllowedAddressPairs[0].IPAddress != "10.0.0.50" || attached.AllowedAddressPairs[0].MACAddress != "02:00:00:00:00:01" {
+		t.Fatalf("attached allowed_address_pairs mismatch: %+v", attached.AllowedAddressPairs)
+	}
+
+	free := list[1]
+	if free.VM != nil || free.FloatingIP != nil || free.Subnet != nil {
+		t.Fatalf("free interface nested fields should be nil: vm=%+v fip=%+v subnet=%+v", free.VM, free.FloatingIP, free.Subnet)
+	}
+}
+
+type ifaceRTFunc func(*http.Request) (*http.Response, error)
+
+func (f ifaceRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestListInterfaces_PaginationCompleteAndTruncatedError(t *testing.T) {
+	t.Run("paginates all pages", func(t *testing.T) {
+		a := NewCloudRuAdapter(&http.Client{Transport: ifaceRTFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path != "/api/v1/interfaces" {
+				return nil, fmt.Errorf("unexpected path %s", req.URL.Path)
+			}
+			offset := req.URL.Query().Get("offset")
+			var items []string
+			switch offset {
+			case "", "0":
+				for i := range 100 {
+					items = append(items, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-%012d","name":"nic-%d"}`, i+1, i+1))
+				}
+			case "100":
+				for i := 100; i < 103; i++ {
+					items = append(items, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-%012d","name":"nic-%d"}`, i+1, i+1))
+				}
+			default:
+				return nil, fmt.Errorf("unexpected offset %q", offset)
+			}
+			body := fmt.Sprintf(`{"items":[%s],"total":103}`, strings.Join(items, ","))
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+		})}, "https://compute.api.cloud.ru")
+		a.SetToken("tok")
+
+		got, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")
+		if err != nil {
+			t.Fatalf("ListInterfaces failed: %v", err)
+		}
+		if len(got) != 103 {
+			t.Fatalf("got %d interfaces, want 103", len(got))
+		}
+	})
+
+	t.Run("truncated page before total returns error", func(t *testing.T) {
+		a := NewCloudRuAdapter(&http.Client{Transport: ifaceRTFunc(func(req *http.Request) (*http.Response, error) {
+			offset := req.URL.Query().Get("offset")
+			var body string
+			if offset == "" || offset == "0" {
+				body = `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1"}],"total":5}`
+			} else {
+				body = `{"items":[],"total":5}`
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+		})}, "https://compute.api.cloud.ru")
+		a.SetToken("tok")
+
+		_, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")
+		if err == nil {
+			t.Fatal("expected pagination error on truncated response, got nil")
+		}
+	})
+}
+
+func TestListInterfaces_CloudErrors(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		netErr   error
+		wantCode string
+	}{
+		{"401", http.StatusUnauthorized, nil, clierrors.CodeAuthExpired},
+		{"403", http.StatusForbidden, nil, clierrors.CodeAuthFailed},
+		{"429", http.StatusTooManyRequests, nil, clierrors.CodeAPIRateLimited},
+		{"500", http.StatusInternalServerError, nil, clierrors.CodeAPIError},
+		{"timeout", 0, context.DeadlineExceeded, clierrors.CodeAPIUnreachable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := NewCloudRuAdapter(&http.Client{Transport: ifaceRTFunc(func(req *http.Request) (*http.Response, error) {
+				if tc.netErr != nil {
+					return nil, tc.netErr
+				}
+				return &http.Response{
+					StatusCode: tc.status,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"message":"cloud failure"}`)),
+					Request:    req,
+				}, nil
+			})}, "https://compute.api.cloud.ru")
+			a.SetToken("tok")
+			a.Backoff = time.Millisecond
+
+			_, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")
+			if err == nil {
+				t.Fatalf("%s: expected error, got nil", tc.name)
+			}
+			var ce *clierrors.CLIError
+			if !errors.As(err, &ce) || ce.Code != tc.wantCode {
+				t.Fatalf("%s: got error %v, want code %s", tc.name, err, tc.wantCode)
+			}
+		})
+	}
+}

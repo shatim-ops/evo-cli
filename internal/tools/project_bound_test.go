@@ -640,6 +640,7 @@ func listedCases(id string) map[string]map[string]any {
 		"k8s_plan.subnet_id":               {"name": "cl-1", "subnet_id": id},
 		"k8s_create.subnet_id":             {"name": "cl-1", "subnet_id": id},
 		"lb_create.subnet_id":              {"name": "lb", "target_group_id": resMine, "port": float64(80), "vpc_id": resMine, "subnet_id": id},
+		"interface_get.interface_id":       {"interface_id": id},
 	}
 }
 

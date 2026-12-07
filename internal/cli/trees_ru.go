@@ -28,7 +28,7 @@ var treeGroupShortRU = map[string]string{
 	"marketplace": "Витрина: образы ВМ и плагины Kubernetes с командой развёртывания каждого",
 	"disk":        "Диски",
 	"backup":      "Резервные копии ВМ и дисков",
-	"vpc":         "Сети: VPC, маршруты, подсети, группы безопасности, floating IP",
+	"vpc":         "Сети: VPC, маршруты, подсети, интерфейсы, группы безопасности, floating IP",
 	"k8s":         "Кластеры Managed Kubernetes",
 	"pg":          "Managed PostgreSQL: кластеры, базы данных, пользователи, резервные копии",
 	"s3":          "Object Storage: бакеты и объекты",
@@ -129,7 +129,15 @@ var moreColumnHeaderRU = map[string]string{
 // treeColumnHeaderRU are the titles a tree gives a column its own way.
 var treeColumnHeaderRU = map[string]map[string]string{
 	"iam": {"enabled": "Включён"}, // columnHeaderRU: a zone is "Открыта"
-	"vpc": {"dns_servers": "DNS-серверы"},
+	"vpc": {
+		"dns_servers":     "DNS-серверы",
+		"floating_ip":     "Floating IP",
+		"primary":         "Основной",
+		"free":            "Свободен",
+		"vm_id":           "ВМ",
+		"subnet_id":       "Подсеть",
+		"security_groups": "Группы безопасности",
+	},
 }
 
 // treeHeadersRU are the Russian column titles of the tables of a tree:

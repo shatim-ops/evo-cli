@@ -641,7 +641,7 @@ evo mcp --http 127.0.0.1:8080 --auth bearer --read-only --toolsets vm,vpc,disk,i
 сессии. У клиентов есть и предел числа: VS Code с GitHub Copilot принимает не
 больше 128 инструментов в одном запросе чата и сверх этого отвечает ошибкой
 ([документация VS Code](https://code.visualstudio.com/docs/copilot/agents/agent-tools)).
-Группы `vm,vpc,disk,image` дают 19 инструментов на чтение, ~18 КБ схем
+Группы `vm,vpc,disk,image` дают 21 инструментов на чтение, ~20 КБ схем
 вместе с общими `agent_skill` и `history`.
 
 **Тайм-аут вызова.** Часть инструментов ждёт внутри вызова: `*_operation` с
@@ -745,6 +745,18 @@ evo mcp --http 127.0.0.1:8080 --auth bearer --read-only --toolsets vm,vpc,disk,i
 `light=false` сервер запрашивает сведения об интерфейсах, группах и
 подсетях по обычным правилам. Сочетание `light=true` и `diagnose=true`
 даёт `USAGE` до обращения к облаку.
+
+## Сетевые интерфейсы
+
+`list_interfaces` (`evo vpc interfaces`) и `interface_get(interface_id)`
+(`evo vpc interface-get <interface-id>`) читают сетевые интерфейсы проекта
+в режиме «только чтение», включая свободные (не привязанные к ВМ: `free: true`,
+без поля `vm`). Список поддерживает фильтры `state`, `states`, `name`, `free`,
+`vm_id`, `subnet_id`, `security_group_id` и `ids`; карточка возвращает владельца,
+подсеть, приватный IP, floating IP, тип, `primary`, `state`, группы безопасности
+и `allowed_address_pairs`. Оба инструмента читают список интерфейсов выбранного
+проекта: при `--allow-project` несуществующий или чужой UUID даёт нейтральный
+`NOT_FOUND`.
 
 ## Образы ВМ
 

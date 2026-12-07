@@ -346,6 +346,16 @@ func (s *Registry) registerTools() {
 			InputSchema: objSchema(nil),
 		},
 		{
+			Name:        "list_interfaces",
+			Description: "List Cloud.ru project network interfaces, including free (unattached) ones: private IP, floating IP, state, type, primary, owner VM or free, subnet, and security groups. Read-only.",
+			InputSchema: objSchema(nil),
+		},
+		{
+			Name:        "interface_get",
+			Description: "Read one project network interface by UUID (attached to a VM or free): owner VM, subnet, private IP, floating IP, type, primary, state, security groups, and allowed address pairs. Read-only.",
+			InputSchema: objSchema(map[string]any{"interface_id": withMinLength(uuidProp("Interface UUID (from list_interfaces)."))}, "interface_id"),
+		},
+		{
 			Name:        "open_ports",
 			Description: "Open inbound ports on a Cloud.ru security group (add ingress rules, tcp, from 0.0.0.0/0 by default). For web access, use e.g. 80,443. Pass the group name or UUID in 'security_group'. Skips ports already open. NOTE: security groups are shared per availability zone — opening a port affects every VM in that group; the preview says how many. A source that is the whole internet (shorter than /8) on a shared group is refused without allow_internet_on_shared_group. Each rule added is billable, price unknown.",
 			InputSchema: objSchema(map[string]any{
@@ -1582,6 +1592,8 @@ func (s *Registry) registerTools() {
 		"list_subnets":         s.handleListSubnets,
 		"list_security_groups": s.handleListSecurityGroups,
 		"list_floating_ips":    s.handleListFloatingIPs,
+		"list_interfaces":      s.handleListInterfaces,
+		"interface_get":        s.handleInterfaceGet,
 		"release_floating_ip":  s.gated("release_floating_ip", s.planReleaseFloatingIP),
 		"open_ports":           s.gated("open_ports", s.planOpenPorts),
 		"close_ports":          s.gated("close_ports", s.planClosePorts),

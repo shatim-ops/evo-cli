@@ -266,6 +266,8 @@ var decls = map[string]Decl{
 	"subnet_delete":        {Group: "vpc", RequiredOneOf: [][]string{{"subnet_id", "name"}}, Delete: deleteTarget{arg: "subnet_id", what: "subnet", whRU: "подсеть"}, IDArgs: []idArg{{name: "subnet_id", kind: kindSubnet, target: true}}, Completes: map[string]completion{"subnet_id": {list: "list_subnets", field: "id", byName: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 	"list_security_groups": {Group: "vpc", Project: true, Untrusted: untrustedAnswer{fields: []string{"security_groups"}}},
 	"list_floating_ips":    {Group: "vpc", Project: true, Untrusted: untrustedAnswer{fields: []string{"floating_ips"}}},
+	"list_interfaces":      {Group: "vpc", Project: true, IDArgs: []idArg{{name: "vm_id", why: whyFilter}, {name: "subnet_id", why: whyFilter}, {name: "security_group_id", why: whyFilter}}, Untrusted: untrustedAnswer{fields: []string{"interfaces"}}},
+	"interface_get":        {Group: "vpc", Project: true, IDArgs: []idArg{{name: "interface_id", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"id", "name", "description", "state", "type", "ip_address", "vm", "subnet", "floating_ip", "security_groups", "allowed_address_pairs", "created_time", "modified_time"}}},
 	// The names of the source groups of a port only groups let in, and
 	// the name of the group of the call: the caller names it by its id,
 	// the answer by the name the cloud has (A19-4, #2425).

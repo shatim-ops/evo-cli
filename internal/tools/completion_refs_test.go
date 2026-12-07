@@ -69,7 +69,6 @@ var refUncompleted = map[string]struct{ why, item string }{
 	"s3_rm key":                                 {why: refParent},
 	"secret_create kms_key_id":                  {why: refNoList},
 	"backup_list resource_id":                   {why: refTwoKinds},
-	"tg_create interface_id":                    {why: refNoList},
 	"vpc_route_create next_hop_interface_id":    {why: refNoList},
 	"vpc_route_create next_hop_magic_router_id": {why: refNoList},
 	"vpc_route_create next_hop_vip_id":          {why: refNoList},

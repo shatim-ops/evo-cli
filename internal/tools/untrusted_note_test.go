@@ -138,6 +138,8 @@ var untrustedMarkerOnly = map[string]string{
 	"list_flavors":         "flavors: the names of the flavors as Compute has them, not the output of a workload",
 	"list_floating_ips":    "floating_ips: the project's floating IPs as Compute has them, names included, not the output of a workload",
 	"list_security_groups": "security_groups: the project's security groups as Compute has them, names included, not the output of a workload",
+	"list_interfaces":      "interfaces: the project's network interfaces as Compute has them, names included, not the output of a workload",
+	"interface_get":        "the interface card: the project's network interface as Compute has it, names and descriptions included, not the output of a workload",
 	"list_subnets":         "subnets: the names of the project's subnets, not the output of a workload",
 	"list_zones":           "zones: the names of the availability zones as Compute has them, not the output of a workload",
 	"snat_list":            "nat_gateways: the names of the project's SNAT gateways, not the output of a workload",

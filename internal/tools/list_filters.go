@@ -232,6 +232,13 @@ var listSpecs = withSets(map[string]listSpec{
 		zoneFilter().inCloud("/api/v1/floating-ips", "availability_zone_id"), enumFilter("state", fipStates...), nameFilter(),
 		boolFilter("free", "true: only free to attach; false: only taken.", "true — только свободные для привязки, false — только занятые", "available"),
 	}},
+	"list_interfaces": {rows: "interfaces", filters: []listFilter{
+		enumFilter("state", networkStates...), nameFilter(),
+		boolFilter("free", "true: only free (unattached); false: only attached to a VM.", "true — только свободные (не привязанные к ВМ), false — только привязанные"),
+		{arg: "vm_id", kind: filterRef, ref: "vm_list", fields: []string{"vm_id", "vm_name"}, en: "Only interfaces of this VM: UUID or name.", ru: "Только интерфейсы этой ВМ: UUID или имя"},
+		{arg: "subnet_id", kind: filterRef, ref: "list_subnets", fields: []string{"subnet_id", "subnet_name"}, en: "Only in this subnet: UUID or name.", ru: "Только в этой подсети: UUID или имя"},
+		{arg: "security_group_id", kind: filterRef, ref: "list_security_groups", fields: []string{"security_groups"}, en: "Only with this security group: UUID or name.", ru: "Только с этой группой безопасности: UUID или имя"},
+	}},
 	"list_subnets": {rows: "subnets", filters: []listFilter{
 		zoneFilter("availability_zone_id", "availability_zone_name").inCloud("/api/v1/subnets", "availability_zone_ids"),
 		enumFilter("state", networkStates...), nameFilter(), vpcFilter(),
@@ -487,8 +494,8 @@ func (c condition) matches(row map[string]any) bool {
 	return false
 }
 
-// fieldValues are the strings a field of an item holds: the string, or
-// the id and the name of an object.
+// fieldValues are the strings a field of an item holds: the string, the id
+// and the name of an object, or the values of a list.
 func fieldValues(v any) []string {
 	switch x := v.(type) {
 	case string:
@@ -499,6 +506,12 @@ func fieldValues(v any) []string {
 			if s, ok := x[k].(string); ok && s != "" {
 				out = append(out, s)
 			}
+		}
+		return out
+	case []any:
+		var out []string
+		for _, item := range x {
+			out = append(out, fieldValues(item)...)
 		}
 		return out
 	}

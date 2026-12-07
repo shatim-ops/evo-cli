@@ -98,6 +98,8 @@ var parityArgs = map[string]map[string]any{
 	"list_subnets":         {},
 	"list_security_groups": {},
 	"list_floating_ips":    {},
+	"list_interfaces":      {},
+	"interface_get":        {"interface_id": parityRunningNIC},
 	"snat_list":            {},
 	"fip_attach":           {"fip": parityVM, "vm": "web"},
 	"release_floating_ip":  {"id": parityVM},
@@ -717,7 +719,6 @@ var parityEmptyLists = map[string]string{
 	"GET certificatemanager.api.cloud.ru/v1/certificate/{id}/versions": "no versions: cert_get lists none",
 	"GET compute.api.cloud.ru/api/v1/images":                           "no private image: image_create's name is free, image_list empty",
 	"GET compute.api.cloud.ru/api/v1/security-groups/{id}/rules":       "a group without rules: open_ports adds them all",
-	"GET compute.api.cloud.ru/api/v1/interfaces":                       "no interface listed: the zone's group is shared as the default one, open_ports says 0 interfaces",
 	"GET containers.api.cloud.ru/v2/containers":                        "no container app yet: ca_deploy's name is free",
 	"GET containers.api.cloud.ru/v2/containers/app/logs":               "no log lines",
 	"GET dns.api.cloud.ru/v1/publicRecordsSole":                        "the zone has no records yet: dns_record_create's name is free",
@@ -778,6 +779,15 @@ func runningVMJSON(state string) string {
 	return `{"id":"` + parityRunningVM + `","name":"cron","state":"` + state + `","interfaces":[{"id":"` + parityNIC +
 		`","name":"eth0","type":"regular","ip_address":"192.0.2.7","primary":true,"state":"created"}]}`
 }
+
+// parityRunningNIC is an attached interface of parityRunningVM and
+// parityFreeNIC is an unattached (free) interface in the parity world.
+const (
+	parityRunningNIC = "00000000-0000-4000-8000-0000000000f6"
+	parityFreeNIC    = "00000000-0000-4000-8000-0000000000f7"
+	parityAppSG      = "00000000-0000-4000-8000-0000000000f8"
+	paritySubnet     = "00000000-0000-4000-8000-0000000000f9"
+)
 
 // parityResizeVM is a fourth VM of the project, running on lowcost10-2-4:
 // vm_resize takes it to lowcost10-4-8 (the flavors of previewCloud).
@@ -880,6 +890,24 @@ func computeParity(r *http.Request) *httptest.ResponseRecorder {
 			break
 		}
 		_, _ = io.WriteString(w, `{"id":"`+parityVM+`","name":"sub-new","state":"creating"}`)
+	case "/api/v1/interfaces":
+		if r.Method != http.MethodGet {
+			return nil
+		}
+		_, _ = io.WriteString(w, `{"items":[`+
+			`{"id":"`+parityRunningNIC+`","name":"api-nic","description":"primary interface","ip_address":"192.0.2.7","state":"created","type":"regular","primary":true,`+
+			`"created_time":"2026-01-02T00:00:00Z","modified_time":"2026-01-02T01:00:00Z",`+
+			`"vm":{"id":"`+parityRunningVM+`","name":"api","state":"running"},`+
+			`"subnet":{"id":"`+paritySubnet+`","name":"default","subnet_address":"192.0.2.0/24","state":"created","routed_network":true},`+
+			`"floating_ip":{"id":"`+parityVM+`","name":"api-fip","ip_address":"203.0.113.10","state":"in_use"},`+
+			`"security_groups":[{"id":"`+parityAppSG+`","name":"app-sg","state":"created"}],`+
+			`"allowed_address_pairs":[{"ip_address":"192.0.2.50","mac_address":"02:00:00:00:00:01"}]},`+
+			`{"id":"`+parityFreeNIC+`","name":"spare-nic","ip_address":"192.0.2.9","state":"created","type":"regular","primary":false,`+
+			`"vm":null,`+
+			`"subnet":{"id":"`+paritySubnet+`","name":"default","subnet_address":"192.0.2.0/24","state":"created"},`+
+			`"security_groups":[{"id":"`+parityAppSG+`","name":"app-sg","state":"created"}],`+
+			`"allowed_address_pairs":[]}`+
+			`],"total":2}`)
 	case "/api/v1/nat-gateways":
 		if r.Method == http.MethodPost {
 			_, _ = io.WriteString(w, `{"id":"`+parityVM+`","name":"nat-new","status":"CREATING"}`)

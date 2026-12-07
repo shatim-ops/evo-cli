@@ -233,20 +233,55 @@ type SecurityGroup struct {
 }
 
 // Interface is a network interface of the project
-// (GET /api/v1/interfaces): the VM it belongs to and the security groups
-// it is in — what a rule of a group acts on.
+// (GET /api/v1/interfaces): attached to a VM or free, with its addressing,
+// subnet, floating IP, security groups, and allowed address pairs.
 type Interface struct {
-	ID             string           `json:"id"`
-	VM             *InterfaceVM     `json:"vm,omitempty"`
-	SecurityGroups []InterfaceGroup `json:"security_groups,omitempty"`
-	// Subnet is the subnet of the interface (vm_get): the card of a VM
-	// does not name it.
-	Subnet *InterfaceSubnet `json:"subnet,omitempty"`
-	// AllowedAddressPairs are the addresses besides its own the interface
-	// lets through (vm_get). evo reads them and does not set them: the
-	// write is 1.10 (release plan 1.9, «Разрешённые пары адресов
-	// интерфейса ВМ»).
-	AllowedAddressPairs []AddressPair `json:"allowed_address_pairs,omitempty"`
+	ID                  string           `json:"id"`
+	Name                string           `json:"name,omitempty"`
+	Description         string           `json:"description,omitempty"`
+	IPAddress           string           `json:"ip_address,omitempty"`
+	State               string           `json:"state,omitempty"`
+	Type                string           `json:"type,omitempty"`
+	Primary             bool             `json:"primary,omitempty"`
+	CreatedTime         string           `json:"created_time,omitempty"`
+	ModifiedTime        string           `json:"modified_time,omitempty"`
+	VM                  *InterfaceVM     `json:"vm,omitempty"`
+	FloatingIP          *IfaceFloatingIP `json:"floating_ip,omitempty"`
+	SecurityGroups      []InterfaceGroup `json:"security_groups,omitempty"`
+	Subnet              *InterfaceSubnet `json:"subnet,omitempty"`
+	AllowedAddressPairs []AddressPair    `json:"allowed_address_pairs,omitempty"`
+}
+
+// UnmarshalJSON decodes an interface item, tolerating null or non-object
+// nested references.
+func (in *Interface) UnmarshalJSON(b []byte) error {
+	type plain Interface
+	var raw struct {
+		plain
+		Subnet     json.RawMessage `json:"subnet"`
+		VM         json.RawMessage `json:"vm"`
+		FloatingIP json.RawMessage `json:"floating_ip"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*in = Interface(raw.plain)
+	in.Subnet = decodeNestedObject[InterfaceSubnet](raw.Subnet)
+	in.VM = decodeNestedObject[InterfaceVM](raw.VM)
+	in.FloatingIP = decodeNestedObject[IfaceFloatingIP](raw.FloatingIP)
+	return nil
+}
+
+func decodeNestedObject[T any](raw json.RawMessage) *T {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var out T
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return nil
+	}
+	return &out
 }
 
 // AddressPair is an allowed address pair of an interface
@@ -266,16 +301,18 @@ type InterfaceGroup struct {
 // InterfaceSubnet is the subnet of an interface, as the list names it
 // (SubnetWithAddressMiniResponse).
 type InterfaceSubnet struct {
-	ID      string `json:"id"`
-	Name    string `json:"name,omitempty"`
-	State   string `json:"state,omitempty"`
-	Address string `json:"subnet_address,omitempty"`
+	ID            string `json:"id"`
+	Name          string `json:"name,omitempty"`
+	State         string `json:"state,omitempty"`
+	Address       string `json:"subnet_address,omitempty"`
+	RoutedNetwork *bool  `json:"routed_network,omitempty"`
 }
 
 // InterfaceVM is the VM of an interface, as the list names it.
 type InterfaceVM struct {
-	ID   string `json:"id"`
-	Name string `json:"name,omitempty"`
+	ID    string `json:"id"`
+	Name  string `json:"name,omitempty"`
+	State string `json:"state,omitempty"`
 }
 
 // UnmarshalJSON reads the zone from the nested availability_zone{id}, as
@@ -788,9 +825,10 @@ type VMInterface struct {
 	FloatingIP *IfaceFloatingIP `json:"floating_ip,omitempty"`
 }
 
-// IfaceFloatingIP is the public (floating) IP bound to a VM interface.
+// IfaceFloatingIP is the public (floating) IP bound to an interface.
 type IfaceFloatingIP struct {
 	ID        string `json:"id"`
+	Name      string `json:"name,omitempty"`
 	IPAddress string `json:"ip_address"`
 	State     string `json:"state"`
 }
