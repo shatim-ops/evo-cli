@@ -212,7 +212,9 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 
 	// A name taken before the call: refused before the question, so a lost
 	// answer's disk found by the name is the call's own (D49).
-	list := func(ctx context.Context) ([]map[string]any, error) { return eng.Cloud.ListDisks(ctx, pid) }
+	list := func(ctx context.Context) ([]map[string]any, error) {
+		return namedResources(eng.Cloud.ListDisks(ctx, pid))
+	}
 	if ans, refused := nameFree(ctx, list, i18n.T("disk", "диск"), name, "disk_list"); refused {
 		return answered(ans, true), nil
 	}

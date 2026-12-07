@@ -186,14 +186,17 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 				Items []struct {
 					ID string `json:"id"`
 				} `json:"items"`
-				Total  *int `json:"total"`
-				Offset *int `json:"offset"`
 			}
+			var rawPage map[string]json.RawMessage
 			idsErr := json.Unmarshal(body, &ids)
-			if idsErr != nil || complete && ids.Total == nil || ids.Offset != nil && *ids.Offset != offset {
+			rawErr := json.Unmarshal(body, &rawPage)
+			totalVal, hasTotal, totalOK := parseOptionalNonNegInt(rawPage, "total")
+			offsetVal, hasOffset, offsetOK := parseOptionalNonNegInt(rawPage, "offset")
+			if idsErr != nil || rawErr != nil || !totalOK || !offsetOK || complete && !hasTotal || hasOffset && offsetVal != offset {
 				return nil, invalidListPage(path)
 			}
-			if ids.Total != nil {
+			if hasTotal {
+				page.Total = totalVal
 				if page.Total < offset+len(page.Items) || expectedTotal >= 0 && expectedTotal != page.Total {
 					return nil, invalidListPage(path)
 				}
@@ -255,6 +258,21 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 	// Past listMaxPages the list is cut short: an error, as pager.All
 	// gives, not a partial list without a word (QA-9).
 	return nil, pager.Named(path, pager.TooManyPages(listMaxPages))
+}
+
+func parseOptionalNonNegInt(raw map[string]json.RawMessage, key string) (val int, present, ok bool) {
+	b, exists := raw[key]
+	if !exists {
+		return 0, false, true
+	}
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || b[0] < '0' || b[0] > '9' {
+		return 0, true, false
+	}
+	if err := json.Unmarshal(b, &val); err != nil || val < 0 {
+		return 0, true, false
+	}
+	return val, true, true
 }
 
 func readListPage(resp *http.Response, path string) ([]byte, error) {
@@ -417,26 +435,27 @@ func (a *CloudRuAdapter) ListSecurityGroupRules(ctx context.Context, sgID string
 			return nil, err
 		}
 		var page struct {
-			Items  []*SGRule `json:"items"`
-			Total  *int      `json:"total"`
-			Offset *int      `json:"offset"`
+			Items []*SGRule `json:"items"`
 		}
+		var rawPage map[string]json.RawMessage
 		if err := json.Unmarshal(body, &page); err != nil {
 			return nil, clierrors.Wrap(clierrors.CodeAPIError, i18n.T("failed to decode security group rules", "не удалось разобрать правила группы безопасности"), hintUnexpectedFormatVerbose(), err)
 		}
-		total := 0
-		if page.Total != nil {
-			total = *page.Total
-		}
-		if page.Items == nil {
+		if page.Items == nil || json.Unmarshal(body, &rawPage) != nil {
 			return nil, invalidListPage(base)
 		}
-		if strict || page.Total != nil {
-			if page.Total == nil || total < offset+len(page.Items) ||
-				(expectedTotal >= 0 && total != expectedTotal) || (page.Offset != nil && *page.Offset != offset) {
+		total, hasTotal, totalOK := parseOptionalNonNegInt(rawPage, "total")
+		pageOffset, hasOffset, offsetOK := parseOptionalNonNegInt(rawPage, "offset")
+		if !totalOK || !offsetOK || (hasOffset && pageOffset != offset) {
+			return nil, invalidListPage(base)
+		}
+		if strict || hasTotal {
+			if !hasTotal || total < offset+len(page.Items) || (expectedTotal >= 0 && total != expectedTotal) {
 				return nil, invalidListPage(base)
 			}
 			expectedTotal = total
+		} else if expectedTotal >= 0 {
+			return nil, invalidListPage(base)
 		}
 		fresh := 0
 		for i := range page.Items {

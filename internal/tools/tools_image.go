@@ -124,7 +124,7 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 				listed = append(listed, map[string]any{"id": im.ID, "name": im.Name, "status": im.Status})
 			}
 		}
-		return listed, err
+		return namedResources(listed, err)
 	}
 	if ans, refused := nameFree(ctx, list, i18n.T("image", "образ"), name, "image_list type=private"); refused {
 		return answered(ans, true), nil

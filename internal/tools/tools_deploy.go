@@ -1272,7 +1272,10 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 	// The group list carries no rules: read them, as deploy does. A port
 	// is open already when a rule lets it in from cidr or wider, of the
 	// protocol (release audit, L-25) — one rule with deploy (D52).
-	rules, _ := eng.Cloud.ListSecurityGroupRules(ctx, target.ID)
+	rules, err := eng.Cloud.ListSecurityGroupRules(ctx, target.ID)
+	if err != nil {
+		return nil, err
+	}
 	willOpen, alreadyOpen, wider := []string{}, []string{}, []string{}
 	// Ports a rule lets in only from another security group: not open to
 	// cidr, and no rule is added for them (sgrules.GroupsOnly) — named
@@ -1380,7 +1383,7 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 				}
 			} else {
 				opened = append(opened, strconv.Itoa(p))
-				if made != nil && made.ID != "" {
+				if made != nil && made.ID != "" && strings.TrimSpace(made.ID) == made.ID {
 					created = append(created, portRuleChange{ID: made.ID, Port: p})
 				}
 				// Open now: the port is not opened a second time (R4-19).

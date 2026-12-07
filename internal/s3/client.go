@@ -25,6 +25,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
 
 // Client wraps a minio S3 client. Each method that takes a ctx is one
@@ -96,6 +97,12 @@ func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	if req.Method == http.MethodGet && req.Header.Get("Range") == "" &&
+		(resp.StatusCode == http.StatusPartialContent || resp.Header.Get("Content-Range") != "") {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		return nil, pager.Incomplete(i18n.T("S3 returned an unexpected partial response", "S3 вернул неожиданный частичный ответ"))
+	}
 	return httpretry.S3RouteNotFoundAsBadGateway(req, resp), nil
 }
 
@@ -114,6 +121,9 @@ func (c *Client) ListBuckets(ctx context.Context) ([]Bucket, error) {
 	}
 	out := make([]Bucket, 0, len(bs))
 	for _, b := range bs {
+		if strings.TrimSpace(b.Name) == "" {
+			return nil, pager.Incomplete(i18n.T("a bucket in the list has no name", "у бакета в списке нет имени"))
+		}
 		out = append(out, Bucket{Name: b.Name, Created: b.CreationDate.Format(time.RFC3339)})
 	}
 	return out, nil
@@ -137,6 +147,9 @@ func (c *Client) ListObjects(ctx context.Context, bucket, prefix string, maxKeys
 	for obj := range c.mc.ListObjects(ctx, bucket, opts) {
 		if obj.Err != nil {
 			return nil, notFound(fmt.Errorf(i18n.T("list objects: %w", "список объектов: %w"), obj.Err), bucket, prefix)
+		}
+		if obj.Key == "" {
+			return nil, pager.Incomplete(i18n.T("an object in the list has no key", "у объекта в списке нет ключа"))
 		}
 		out = append(out, Object{Key: obj.Key, Size: obj.Size, LastModified: obj.LastModified.Format(time.RFC3339)})
 		if len(out) >= maxKeys {

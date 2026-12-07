@@ -18,7 +18,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
-
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -475,7 +475,14 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 		}
 		out := make([]map[string]any, 0, len(all))
 		for _, b := range all {
-			if row := backupRow(b); row["resource_id"] == src.id {
+			row := backupRow(b)
+			if strings.TrimSpace(stringArg(row, "resource_id")) == "" {
+				return nil, pager.Incomplete(i18n.T("a backup in the list has no source resource ID to check", "у резервной копии в списке нет ID исходного ресурса для проверки"))
+			}
+			if row["resource_id"] == src.id {
+				if strings.TrimSpace(stringArg(row, "name")) == "" {
+					return nil, pager.Incomplete(i18n.T("a backup in the list has no name to check", "у резервной копии в списке нет имени для проверки"))
+				}
 				out = append(out, map[string]any{"id": row["id"], "name": row["name"], "status": row["state"],
 					"created_at": row["created_at"], "size_mb": row["size_mb"]})
 			}
@@ -708,7 +715,9 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 		return nil, err
 	}
 	pid := eng.Config.ProjectID
-	list := func(ctx context.Context) ([]map[string]any, error) { return eng.Cloud.ListDisks(ctx, pid) }
+	list := func(ctx context.Context) ([]map[string]any, error) {
+		return namedResources(eng.Cloud.ListDisks(ctx, pid))
+	}
 	// A restore of this backup into this name that the platform took and
 	// whose disk evo still waits for (the held record of the call): the
 	// call answers where it stands — the disk, or that it is not listed

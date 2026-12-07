@@ -1,0 +1,292 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package tools
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+)
+
+// Every create tool that reads an inventory list before creating must fail
+// closed with zero dependent write requests when that list is incomplete,
+// malformed, has null pagination fields, or contains an unnamed item.
+func TestCreateTools_IncompleteOrUnnamedListBlocksWrites(t *testing.T) {
+	const (
+		projID   = "00000000-0000-4000-8000-000000000001"
+		zoneID   = "00000000-0000-4000-8000-0000000000a1"
+		diskID   = "00000000-0000-4000-8000-0000000000d1"
+		backupID = "00000000-0000-4000-8000-0000000000b1"
+	)
+
+	type listCase struct {
+		name  string
+		pages []string
+		stat2 int
+	}
+
+	computeBad := []listCase{
+		{"unnamed item", []string{`{"items":[{"id":"x1"}],"total":1}`}, 200},
+		{"null items", []string{`{"items":null}`}, 200},
+		{"null offset", []string{`{"items":[],"offset":null}`}, 200},
+		{"null total", []string{`{"items":[],"total":null}`}, 200},
+		{"broken second page 206", []string{
+			`{"items":[{"id":"x1","name":"other"}],"total":2,"offset":0}`,
+			`{"items":[{"id":"x2","name":"two"}],"total":2,"offset":1}`,
+		}, http.StatusPartialContent},
+	}
+
+	t.Run("disk_create", func(t *testing.T) {
+		for _, tc := range computeBad {
+			t.Run(tc.name, func(t *testing.T) {
+				var pages, writes int
+				fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+					switch {
+					case r.Method != http.MethodGet:
+						writes++
+						http.Error(w, "unexpected write", http.StatusMethodNotAllowed)
+					case r.URL.Path == "/api/v1/disks":
+						pages++
+						if pages == 2 {
+							w.WriteHeader(tc.stat2)
+						}
+						_, _ = io.WriteString(w, tc.pages[pages-1])
+					case r.URL.Path == "/api/v1/disk-types":
+						_, _ = io.WriteString(w, `{"items":[{"id":"dt-1","name":"SSD"}],"total":1}`)
+					case r.URL.Path == "/api/v1/availability-zones":
+						_, _ = io.WriteString(w, fmt.Sprintf(`{"items":[{"id":%q,"name":"ru.AZ-1","enabled":true}],"total":1}`, zoneID))
+					default:
+						return false
+					}
+					return true
+				}}
+				got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), "disk_create", map[string]any{
+					"name": "data", "size_gb": 10, "zone": zoneID, "disk_type": "SSD", "confirmed": true,
+				})
+				if !failed || got["reason"] != "API_ERROR" || writes != 0 || pages != len(tc.pages) {
+					t.Fatalf("failed=%v reason=%v writes=%d pages=%d (%s)", failed, got["reason"], writes, pages, raw)
+				}
+			})
+		}
+	})
+
+	t.Run("backup_create", func(t *testing.T) {
+		cases := []listCase{
+			{"unnamed backup for source", []string{fmt.Sprintf(`{"items":[{"id":"b1","resource":{"resource_id":%q,"resource_type":"disk"}}],"total":1}`, diskID)}, 200},
+			{"missing resource id", []string{`{"items":[{"id":"b1","name":"old"}],"total":1}`}, 200},
+			{"null items", []string{`{"items":null}`}, 200},
+			{"null offset", []string{`{"items":[],"offset":null}`}, 200},
+			{"broken second page 206", []string{
+				fmt.Sprintf(`{"items":[{"id":"b1","name":"old","resource":{"resource_id":%q,"resource_type":"disk"}}],"total":2,"offset":0}`, diskID),
+				fmt.Sprintf(`{"items":[{"id":"b2","name":"two","resource":{"resource_id":%q,"resource_type":"disk"}}],"total":2,"offset":1}`, diskID),
+			}, http.StatusPartialContent},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var pages, writes int
+				fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+					switch {
+					case r.Method != http.MethodGet:
+						writes++
+						http.Error(w, "unexpected write", http.StatusMethodNotAllowed)
+					case r.URL.Path == "/api/v1/disks/"+diskID:
+						_, _ = io.WriteString(w, fmt.Sprintf(`{"id":%q,"name":"data","size":10,"project_id":%q,"availability_zone":{"name":"ru.AZ-1"}}`, diskID, dbaasProject))
+					case r.URL.Path == "/api/v1/backups":
+						pages++
+						if pages == 2 {
+							w.WriteHeader(tc.stat2)
+						}
+						_, _ = io.WriteString(w, tc.pages[pages-1])
+					default:
+						return false
+					}
+					return true
+				}}
+				got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), "backup_create", map[string]any{
+					"disk_id": diskID, "name": "nightly", "confirmed": true,
+				})
+				if !failed || got["reason"] != "API_ERROR" || writes != 0 || pages != len(tc.pages) {
+					t.Fatalf("failed=%v reason=%v writes=%d pages=%d (%s)", failed, got["reason"], writes, pages, raw)
+				}
+			})
+		}
+	})
+
+	t.Run("backup_restore", func(t *testing.T) {
+		for _, tc := range computeBad {
+			t.Run(tc.name, func(t *testing.T) {
+				var pages, writes int
+				fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+					switch {
+					case r.Method != http.MethodGet:
+						writes++
+						http.Error(w, "unexpected write", http.StatusMethodNotAllowed)
+					case r.URL.Path == "/api/v1/disks":
+						pages++
+						if pages == 2 {
+							w.WriteHeader(tc.stat2)
+						}
+						_, _ = io.WriteString(w, tc.pages[pages-1])
+					case r.URL.Path == "/api/v1/backups/"+backupID:
+						_, _ = io.WriteString(w, fmt.Sprintf(`{"id":%q,"state":"created","project_id":%q,"resource":{"resource_type":"disk","resource_state":{"size":10,"availability_zone":{"id":%q}}}}`, backupID, dbaasProject, zoneID))
+					default:
+						return false
+					}
+					return true
+				}}
+				got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), "backup_restore", map[string]any{
+					"backup_id": backupID, "name": "restored", "confirmed": true,
+				})
+				if !failed || got["reason"] != "API_ERROR" || writes != 0 || pages != len(tc.pages) {
+					t.Fatalf("failed=%v reason=%v writes=%d pages=%d (%s)", failed, got["reason"], writes, pages, raw)
+				}
+			})
+		}
+	})
+
+	type protoService struct {
+		tool  string
+		host  string
+		path  string
+		field string
+		tok   string
+		args  map[string]any
+		extra func(w http.ResponseWriter, r *http.Request) bool
+	}
+
+	protoServices := []protoService{
+		{
+			tool: "ca_list", host: "containers.api.cloud.ru", path: "/v2/containers", field: "data", tok: "nextPageToken",
+			args: map[string]any{},
+		},
+		{
+			tool: "vpc_create", host: "vpc.api.cloud.ru", path: "/v1/vpcs", field: "vpcs", tok: "nextPageToken",
+			args: map[string]any{"name": "vpc-new", "confirmed": true},
+		},
+		{
+			tool: "dns_zone_create", host: "dns.api.cloud.ru", path: "/v1/publicZones", field: "zones", tok: "nextPageToken",
+			args: map[string]any{"domain": "example.test.", "name": "example.test.", "confirmed": true},
+		},
+		{
+			tool: "lb_create", host: "nlb.api.cloud.ru", path: "/v2/networkLoadBalancers", field: "balancers", tok: "next_page_token",
+			args: map[string]any{"name": "nlb-new", "target_group_id": projID, "port": 80, "confirmed": true},
+		},
+		{
+			tool: "cert_issue_le", host: "certificatemanager.api.cloud.ru", path: "/v1/certificate", field: "certificates", tok: "nextPageToken",
+			args: map[string]any{"name": "tls-new", "dns_names": []any{"app.example.test"}, "confirmed": true},
+		},
+		{
+			tool: "secret_create", host: "secretmanager.api.cloud.ru", path: "/v2/secret", field: "secrets", tok: "nextPageToken",
+			args: map[string]any{"path": "app/db", "value": "topsecret-value", "confirmed": true},
+		},
+	}
+
+	for _, svc := range protoServices {
+		t.Run(svc.tool, func(t *testing.T) {
+			cases := []listCase{
+				{"null array", []string{fmt.Sprintf(`{%q:null}`, svc.field)}, 200},
+				{"null element", []string{fmt.Sprintf(`{%q:[null]}`, svc.field)}, 200},
+				{"null body", []string{`null`}, 200},
+				{"null cursor", []string{fmt.Sprintf(`{%q:[],%q:null}`, svc.field, svc.tok)}, 200},
+			}
+			if svc.tool != "ca_list" {
+				cases = append([]listCase{{"unnamed item", []string{fmt.Sprintf(`{%q:[{"id":"row-1"}]}`, svc.field)}, 200}}, cases...)
+			}
+			if svc.tool != "cert_issue_le" && svc.tool != "secret_create" {
+				cases = append(cases, listCase{
+					name: "broken second page 206",
+					pages: []string{
+						fmt.Sprintf(`{%q:[{"id":"row-1","name":"other"}],%q:"p2"}`, svc.field, svc.tok),
+						fmt.Sprintf(`{%q:[]}`, svc.field),
+					},
+					stat2: http.StatusPartialContent,
+				})
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					var pages, writes int
+					fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+						if r.URL.Host == svc.host && r.Method != http.MethodGet {
+							writes++
+							http.Error(w, "unexpected write", http.StatusMethodNotAllowed)
+							return true
+						}
+						if r.URL.Host == svc.host && r.URL.Path == svc.path {
+							pages++
+							if pages == 2 {
+								w.WriteHeader(tc.stat2)
+							}
+							_, _ = io.WriteString(w, tc.pages[pages-1])
+							return true
+						}
+						if svc.extra != nil && svc.extra(w, r) {
+							return true
+						}
+						return false
+					}}
+					got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), svc.tool, svc.args)
+					if !failed || got["reason"] != "API_ERROR" || writes != 0 || pages != len(tc.pages) {
+						t.Fatalf("failed=%v reason=%v writes=%d pages=%d (%s)", failed, got["reason"], writes, pages, raw)
+					}
+				})
+			}
+		})
+	}
+
+	t.Run("s3_bucket_create", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{"unnamed bucket", http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Buckets><Bucket><Name></Name><CreationDate>2026-10-12T10:00:00Z</CreationDate></Bucket></Buckets></ListAllMyBucketsResult>`},
+			{"partial status 206", http.StatusPartialContent, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Buckets></Buckets></ListAllMyBucketsResult>`},
+			{"malformed xml", http.StatusOK, `<ListAllMyBucketsResult><Buckets>`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var writes int
+				old := httpretry.DefaultBase
+				httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.Method != http.MethodGet {
+						writes++
+						return &http.Response{StatusCode: http.StatusMethodNotAllowed, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}, Request: r}, nil
+					}
+					return &http.Response{
+						StatusCode: tc.status,
+						Body:       io.NopCloser(strings.NewReader(tc.body)),
+						Header:     http.Header{"Content-Type": {"application/xml"}},
+						Request:    r,
+					}, nil
+				})
+				t.Cleanup(func() { httpretry.DefaultBase = old })
+
+				t.Setenv("CLOUDRU_S3_ENDPOINT", "http://s3.local.test")
+				t.Setenv("CLOUDRU_S3_ACCESS_KEY", "ak")
+				t.Setenv("CLOUDRU_S3_SECRET_KEY", "sk")
+				reg := New(func(map[string]any) (*engine.Engine, error) {
+					return &engine.Engine{
+						Config:  config.Config{ProjectID: projID, KeyID: "k", Secret: "s"},
+						Auth:    staticToken{},
+						Cloud:   provision.NewCloudRuAdapter(&http.Client{}, ""),
+						Printer: output.NewWithWriter(io.Discard, output.ModeText, false),
+					}, nil
+				})
+				reg.SetStateDir(t.TempDir())
+				got, raw, failed := callNamed(t, reg, "s3_bucket_create", map[string]any{"bucket": "new-bucket-123", "confirmed": true})
+				if !failed || writes != 0 || got["status"] == "created" {
+					t.Fatalf("failed=%v writes=%d (%s)", failed, writes, raw)
+				}
+			})
+		}
+	})
+}

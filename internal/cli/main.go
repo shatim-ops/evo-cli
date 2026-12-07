@@ -884,6 +884,9 @@ func handleError(p *output.Printer, err error) {
 	if path, _ := details["access_file"].(string); path != "" {
 		p.Errorf("%s", vmAccessFileLine(path))
 	}
+	if line := portRulePartialLine(details); line != "" {
+		p.Errorf("%s", line)
+	}
 	// --verbose: the underlying cause too (SSH exit status, HTTP error),
 	// which the message and hint summarise (QA r4 Q14).
 	if flagVerbose && cliErr != nil && cliErr.Err != nil {
@@ -892,6 +895,49 @@ func handleError(p *output.Printer, err error) {
 	if hint != "" {
 		p.Hint(hint)
 	}
+}
+
+// portRulePartialLine summarizes confirmed created or deleted rule IDs and the
+// target security group ID when open_ports or close_ports ends partially.
+func portRulePartialLine(details map[string]any) string {
+	if details == nil || details["status"] != "partial" {
+		return ""
+	}
+	sgID, _ := details["security_group_id"].(string)
+	if sgID == "" {
+		return ""
+	}
+	for _, spec := range []struct {
+		key, en, ru string
+	}{
+		{"created_rules", "created rules", "созданные правила"},
+		{"deleted_rules", "deleted rules", "удалённые правила"},
+	} {
+		raw, ok := details[spec.key].([]any)
+		if !ok {
+			continue
+		}
+		var parts []string
+		for _, item := range raw {
+			m, _ := item.(map[string]any)
+			id, _ := m["id"].(string)
+			if id == "" {
+				continue
+			}
+			if port, ok := m["port"].(float64); ok && port > 0 {
+				parts = append(parts, fmt.Sprintf("%s (%s %d)", output.SanitizeCell(id), i18n.T("port", "порт"), int(port)))
+			} else {
+				parts = append(parts, output.SanitizeCell(id))
+			}
+		}
+		summary := i18n.T("none", "нет")
+		if len(parts) > 0 {
+			summary = strings.Join(parts, ", ")
+		}
+		return i18n.Tf("security group %s: %s: %s", "группа безопасности %s: %s: %s",
+			output.SanitizeCell(sgID), i18n.T(spec.en, spec.ru), summary)
+	}
+	return ""
 }
 
 // --- verify ---

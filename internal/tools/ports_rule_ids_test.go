@@ -212,6 +212,18 @@ func TestPortsRuleIDs_NoIDInCreateResponse(t *testing.T) {
 	assertPortsRuleIDs(t, open, "created_rules")
 }
 
+func TestOpenPorts_IncompleteRulesListBlocksWrites(t *testing.T) {
+	w := newPortsIDWorld()
+	w.unread = map[string]error{sgOtherGroup: clierrors.New(clierrors.CodeAPIError, "broken rule page", "")}
+	reg, _ := sgRegistryOver(t, w)
+	got, text, isErr := callNamed(t, reg, "open_ports", map[string]any{
+		"security_group": "db", "ports": []any{8080}, "cidr": "10.0.0.0/8", "confirmed": true,
+	})
+	if !isErr || got["reason"] != clierrors.CodeAPIError || w.added() != 0 {
+		t.Fatalf("broken rules list must fail closed with 0 POSTs: isErr=%v added=%d (%s)", isErr, w.added(), text)
+	}
+}
+
 func TestPortsRuleIDs_GoneBeforeDelete(t *testing.T) {
 	w := newPortsIDWorld()
 	reg, _ := sgRegistryOver(t, w)

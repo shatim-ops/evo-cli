@@ -6,13 +6,21 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 func TestPortsPreviewContextAcrossCLIAndMCP(t *testing.T) {
@@ -188,4 +196,359 @@ func TestPortsConfirmedParityAcrossCLIAndMCP(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPortsRuleIDs_PartialRepeatAndForeignGroupAcrossCLIAndMCP(t *testing.T) {
+	const (
+		sgTarget   = "00000000-0000-4000-8000-0000000000a1"
+		sgForeign  = "00000000-0000-4000-8000-0000000000a2"
+		foreignID  = "00000000-0000-4000-8000-00000000f080"
+		refusedDel = "00000000-0000-4000-8000-00000000d082"
+	)
+
+	type sgRuleState struct {
+		ID             string `json:"id"`
+		Direction      string `json:"direction"`
+		EtherType      string `json:"ether_type"`
+		IPProtocol     string `json:"ip_protocol"`
+		PortRange      string `json:"port_range"`
+		RemoteIPPrefix string `json:"remote_ip_prefix"`
+		State          string `json:"state"`
+	}
+
+	type portsHTTPFake struct {
+		mu             sync.Mutex
+		rules          map[string][]sgRuleState
+		createdLog     []string // "group:id:port_range"
+		deletedLog     []string // "group:id"
+		refuseOpenPort string
+		refuseDeleteID string
+		seq            int
+	}
+
+	newFake := func() *portsHTTPFake {
+		return &portsHTTPFake{
+			rules: map[string][]sgRuleState{
+				sgTarget: nil,
+				sgForeign: {{
+					ID: foreignID, Direction: "ingress", EtherType: "IPv4",
+					IPProtocol: "tcp", PortRange: "8080:8080", RemoteIPPrefix: "10.0.0.0/8", State: "created",
+				}},
+			},
+			refuseOpenPort: "8081:8081",
+			refuseDeleteID: refusedDel,
+		}
+	}
+
+	mountFake := func(t *testing.T, f *portsHTTPFake) parityMCP {
+		t.Helper()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("CLOUDRU_CONFIG_DIR", home)
+		t.Setenv("CLOUDRU_PROJECT_ID", pvProject)
+		t.Setenv("CLOUDRU_REGION", pvZone)
+		t.Setenv("EVO_LANG", "en")
+		t.Chdir(home)
+
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			p := r.URL.Path
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			switch {
+			case r.Method == http.MethodGet && p == "/api/v1/security-groups":
+				_, _ = io.WriteString(rec, fmt.Sprintf(`{"items":[`+
+					`{"id":%q,"name":"app-sg","project_id":%q,"availability_zone":{"id":%q,"name":"ru.AZ-1"}},`+
+					`{"id":%q,"name":"other-sg","project_id":%q,"availability_zone":{"id":%q,"name":"ru.AZ-1"}}`+
+					`],"total":2}`, sgTarget, pvProject, pvZone, sgForeign, pvProject, pvZone))
+				return rec.Result(), nil
+			case r.Method == http.MethodGet && p == "/api/v1/interfaces":
+				_, _ = io.WriteString(rec, `{"items":[],"total":0}`)
+				return rec.Result(), nil
+			case r.Method == http.MethodGet && strings.HasPrefix(p, "/api/v1/security-groups/") && strings.HasSuffix(p, "/rules"):
+				gid := strings.TrimSuffix(strings.TrimPrefix(p, "/api/v1/security-groups/"), "/rules")
+				list := f.rules[gid]
+				if list == nil {
+					list = []sgRuleState{}
+				}
+				_ = json.NewEncoder(rec).Encode(map[string]any{"items": list, "total": len(list), "offset": 0})
+				return rec.Result(), nil
+			case r.Method == http.MethodPost && strings.HasPrefix(p, "/api/v1/security-groups/") && strings.HasSuffix(p, "/rules"):
+				gid := strings.TrimSuffix(strings.TrimPrefix(p, "/api/v1/security-groups/"), "/rules")
+				var req sgRuleState
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				if req.PortRange == f.refuseOpenPort {
+					rec.WriteHeader(http.StatusUnprocessableEntity)
+					_, _ = io.WriteString(rec, `{"message":"rule quota exceeded"}`)
+					return rec.Result(), nil
+				}
+				f.seq++
+				req.ID = fmt.Sprintf("00000000-0000-4000-8000-%012d", f.seq)
+				req.State = "created"
+				f.rules[gid] = append(f.rules[gid], req)
+				f.createdLog = append(f.createdLog, gid+":"+req.ID+":"+req.PortRange)
+				rec.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(rec).Encode(req)
+				return rec.Result(), nil
+			case r.Method == http.MethodDelete && strings.Contains(p, "/rules/"):
+				rest := strings.TrimPrefix(p, "/api/v1/security-groups/")
+				gid, rid, _ := strings.Cut(rest, "/rules/")
+				if rid == f.refuseDeleteID {
+					rec.WriteHeader(http.StatusUnprocessableEntity)
+					_, _ = io.WriteString(rec, `{"message":"rule protected"}`)
+					return rec.Result(), nil
+				}
+				kept := make([]sgRuleState, 0, len(f.rules[gid]))
+				found := false
+				for _, existing := range f.rules[gid] {
+					if existing.ID == rid {
+						found = true
+						continue
+					}
+					kept = append(kept, existing)
+				}
+				if !found {
+					rec.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(rec, `{"message":"not found"}`)
+					return rec.Result(), nil
+				}
+				f.rules[gid] = kept
+				f.deletedLog = append(f.deletedLog, gid+":"+rid)
+				rec.WriteHeader(http.StatusNoContent)
+				return rec.Result(), nil
+			}
+			rec.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(rec, `{"message":"unexpected route"}`)
+			return rec.Result(), nil
+		})
+		oldRT := httpretry.DefaultBase
+		httpretry.DefaultBase = rt
+		compute := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
+		compute.SetToken("fake-token")
+		oldEng := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			if o == nil {
+				o = map[string]any{}
+			}
+			e, err := buildEngine(o)
+			if err != nil {
+				return nil, err
+			}
+			e.Auth, e.Cloud = previewToken{}, compute
+			e.Timings = parityTimings
+			return e, nil
+		}
+		t.Cleanup(func() {
+			toolEngine, httpretry.DefaultBase = oldEng, oldRT
+		})
+		stoppedClock(t)
+		return parityServers(t)
+	}
+
+	decodeCLIErrorDetails := func(t *testing.T, out string) map[string]any {
+		t.Helper()
+		dec := json.NewDecoder(strings.NewReader(out))
+		for dec.More() {
+			var env struct {
+				Error *struct {
+					Details map[string]any `json:"details"`
+				} `json:"error"`
+			}
+			if err := dec.Decode(&env); err != nil {
+				t.Fatalf("decode CLI error JSON: %v: %s", err, out)
+			}
+			if env.Error != nil {
+				return env.Error.Details
+			}
+		}
+		t.Fatalf("no error JSON object in stderr: %s", out)
+		return nil
+	}
+
+	assertForeignIntact := func(t *testing.T, f *portsHTTPFake) {
+		t.Helper()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.rules[sgForeign]) != 1 || f.rules[sgForeign][0].ID != foreignID {
+			t.Fatalf("foreign group rules changed: %+v", f.rules[sgForeign])
+		}
+	}
+
+	// 1. Partial open_ports across CLI RU/EN, CLI --json, MCP stdio, and MCP HTTP.
+	for _, channel := range []string{"cli-json", "mcp-stdio", "mcp-http", "cli-ru", "cli-en"} {
+		t.Run("open_partial/"+channel, func(t *testing.T) {
+			f := newFake()
+			servers := mountFake(t, f)
+			wantCreatedID := "00000000-0000-4000-8000-000000000001"
+			wantRules := []any{map[string]any{"id": wantCreatedID, "port": float64(8080)}}
+
+			switch channel {
+			case "cli-json":
+				newProcess()
+				code, out, errOut := runCLI(t, "", "vpc", "open-ports", sgTarget, "--port", "8080,8081", "--cidr", "10.0.0.0/8", "--yes", "--json")
+				if code == 0 {
+					t.Fatalf("expected non-zero exit on partial open_ports: %s", out)
+				}
+				details := decodeCLIErrorDetails(t, errOut)
+				if details["status"] != "partial" || details["security_group_id"] != sgTarget || !reflect.DeepEqual(details["created_rules"], wantRules) {
+					t.Fatalf("cli-json details = %#v", details)
+				}
+			case "mcp-stdio":
+				ans := stdioDetails(t, servers.stdio, "open_ports", map[string]any{
+					"security_group": sgTarget, "ports": []any{8080, 8081}, "cidr": "10.0.0.0/8", "confirmed": true,
+				})
+				if ans["status"] != "partial" || ans["security_group_id"] != sgTarget || !reflect.DeepEqual(ans["created_rules"], wantRules) {
+					t.Fatalf("mcp-stdio = %#v", ans)
+				}
+			case "mcp-http":
+				ans := httpDetails(t, servers.http, "open_ports", map[string]any{
+					"security_group": sgTarget, "ports": []any{8080, 8081}, "cidr": "10.0.0.0/8", "confirmed": true,
+				})
+				if ans["status"] != "partial" || ans["security_group_id"] != sgTarget || !reflect.DeepEqual(ans["created_rules"], wantRules) {
+					t.Fatalf("mcp-http = %#v", ans)
+				}
+			case "cli-ru", "cli-en":
+				lang := strings.TrimPrefix(channel, "cli-")
+				t.Setenv("EVO_LANG", lang)
+				i18n.SetLang(lang)
+				t.Cleanup(func() { i18n.SetLang(i18n.EN) })
+				newProcess()
+				code, _, errOut := runCLI(t, "", "vpc", "open-ports", sgTarget, "--port", "8080,8081", "--cidr", "10.0.0.0/8", "--yes")
+				if code == 0 {
+					t.Fatalf("expected non-zero exit on partial open_ports (%s)", lang)
+				}
+				if !strings.Contains(errOut, sgTarget) || !strings.Contains(errOut, wantCreatedID) || strings.Contains(errOut, foreignID) {
+					t.Fatalf("%s partial output must name group ID and created rule ID only:\n%s", lang, errOut)
+				}
+			}
+			assertForeignIntact(t, f)
+			if !slices.Equal(f.createdLog, []string{sgTarget + ":" + wantCreatedID + ":8080:8080"}) {
+				t.Fatalf("actual POST log = %v", f.createdLog)
+			}
+		})
+	}
+
+	// 2. Repeat open_ports with no changes -> 0 new POSTs and empty created_rules.
+	t.Run("open_repeat_no_changes", func(t *testing.T) {
+		f := newFake()
+		f.rules[sgTarget] = []sgRuleState{{
+			ID: "00000000-0000-4000-8000-000000000099", Direction: "ingress", EtherType: "IPv4",
+			IPProtocol: "tcp", PortRange: "8080:8080", RemoteIPPrefix: "10.0.0.0/8", State: "created",
+		}}
+		servers := mountFake(t, f)
+		stdioAns := stdioDetails(t, servers.stdio, "open_ports", map[string]any{
+			"security_group": sgTarget, "ports": []any{8080}, "cidr": "10.0.0.0/8", "confirmed": true,
+		})
+		httpAns := httpDetails(t, servers.http, "open_ports", map[string]any{
+			"security_group": sgTarget, "ports": []any{8080}, "cidr": "10.0.0.0/8", "confirmed": true,
+		})
+		newProcess()
+		code, out, errOut := runCLI(t, "", "vpc", "open-ports", sgTarget, "--port", "8080", "--cidr", "10.0.0.0/8", "--yes", "--json")
+		if code != 0 {
+			t.Fatalf("exit %d: %s", code, errOut)
+		}
+		var cliAns map[string]any
+		if err := json.Unmarshal([]byte(out), &cliAns); err != nil {
+			t.Fatal(err)
+		}
+		for name, ans := range map[string]map[string]any{"cli": cliAns, "stdio": stdioAns, "http": httpAns} {
+			if ans["security_group_id"] != sgTarget || !reflect.DeepEqual(ans["created_rules"], []any{}) {
+				t.Fatalf("%s repeat answer = %#v", name, ans)
+			}
+		}
+		if len(f.createdLog) != 0 {
+			t.Fatalf("repeat sent POSTs: %v", f.createdLog)
+		}
+		assertForeignIntact(t, f)
+	})
+
+	// 3. Partial close_ports across CLI RU/EN, CLI --json, MCP stdio, and MCP HTTP.
+	for _, channel := range []string{"cli-json", "mcp-stdio", "mcp-http", "cli-ru", "cli-en"} {
+		t.Run("close_partial/"+channel, func(t *testing.T) {
+			f := newFake()
+			const delID = "00000000-0000-4000-8000-00000000d080"
+			f.rules[sgTarget] = []sgRuleState{
+				{ID: delID, Direction: "ingress", EtherType: "IPv4", IPProtocol: "tcp", PortRange: "8080:8080", RemoteIPPrefix: "10.0.0.0/8", State: "created"},
+				{ID: refusedDel, Direction: "ingress", EtherType: "IPv4", IPProtocol: "tcp", PortRange: "8082:8082", RemoteIPPrefix: "10.0.0.0/8", State: "created"},
+			}
+			servers := mountFake(t, f)
+			wantRules := []any{map[string]any{"id": delID, "port": float64(8080)}}
+
+			switch channel {
+			case "cli-json":
+				newProcess()
+				code, out, errOut := runCLI(t, "", "vpc", "close-ports", sgTarget, "--port", "8080,8082", "--cidr", "10.0.0.0/8", "--yes", "--json")
+				if code == 0 {
+					t.Fatalf("expected non-zero exit on partial close_ports: %s", out)
+				}
+				details := decodeCLIErrorDetails(t, errOut)
+				if details["status"] != "partial" || details["security_group_id"] != sgTarget || !reflect.DeepEqual(details["deleted_rules"], wantRules) {
+					t.Fatalf("cli-json details = %#v", details)
+				}
+			case "mcp-stdio":
+				ans := stdioDetails(t, servers.stdio, "close_ports", map[string]any{
+					"security_group": sgTarget, "ports": []any{8080, 8082}, "cidr": "10.0.0.0/8", "confirmed": true,
+				})
+				if ans["status"] != "partial" || ans["security_group_id"] != sgTarget || !reflect.DeepEqual(ans["deleted_rules"], wantRules) {
+					t.Fatalf("mcp-stdio = %#v", ans)
+				}
+			case "mcp-http":
+				ans := httpDetails(t, servers.http, "close_ports", map[string]any{
+					"security_group": sgTarget, "ports": []any{8080, 8082}, "cidr": "10.0.0.0/8", "confirmed": true,
+				})
+				if ans["status"] != "partial" || ans["security_group_id"] != sgTarget || !reflect.DeepEqual(ans["deleted_rules"], wantRules) {
+					t.Fatalf("mcp-http = %#v", ans)
+				}
+			case "cli-ru", "cli-en":
+				lang := strings.TrimPrefix(channel, "cli-")
+				t.Setenv("EVO_LANG", lang)
+				i18n.SetLang(lang)
+				t.Cleanup(func() { i18n.SetLang(i18n.EN) })
+				newProcess()
+				code, _, errOut := runCLI(t, "", "vpc", "close-ports", sgTarget, "--port", "8080,8082", "--cidr", "10.0.0.0/8", "--yes")
+				if code == 0 {
+					t.Fatalf("expected non-zero exit on partial close_ports (%s)", lang)
+				}
+				if !strings.Contains(errOut, sgTarget) || !strings.Contains(errOut, delID) || strings.Contains(errOut, refusedDel) || strings.Contains(errOut, foreignID) {
+					t.Fatalf("%s partial close output must name group ID and confirmed deleted ID only:\n%s", lang, errOut)
+				}
+			}
+			assertForeignIntact(t, f)
+			if !slices.Equal(f.deletedLog, []string{sgTarget + ":" + delID}) {
+				t.Fatalf("actual DELETE log = %v", f.deletedLog)
+			}
+		})
+	}
+
+	// 4. Repeat close_ports when target group has no matching rule -> already_deleted,
+	// empty deleted_rules, 0 DELETEs, and foreign group's identical rule untouched.
+	t.Run("close_repeat_foreign_untouched", func(t *testing.T) {
+		f := newFake()
+		servers := mountFake(t, f)
+		stdioAns := stdioDetails(t, servers.stdio, "close_ports", map[string]any{
+			"security_group": sgTarget, "ports": []any{8080}, "cidr": "10.0.0.0/8", "confirmed": true,
+		})
+		httpAns := httpDetails(t, servers.http, "close_ports", map[string]any{
+			"security_group": sgTarget, "ports": []any{8080}, "cidr": "10.0.0.0/8", "confirmed": true,
+		})
+		newProcess()
+		code, out, errOut := runCLI(t, "", "vpc", "close-ports", sgTarget, "--port", "8080", "--cidr", "10.0.0.0/8", "--yes", "--json")
+		if code != 0 {
+			t.Fatalf("exit %d: %s", code, errOut)
+		}
+		var cliAns map[string]any
+		if err := json.Unmarshal([]byte(out), &cliAns); err != nil {
+			t.Fatal(err)
+		}
+		for name, ans := range map[string]map[string]any{"cli": cliAns, "stdio": stdioAns, "http": httpAns} {
+			if ans["status"] != "already_deleted" || ans["security_group_id"] != sgTarget || !reflect.DeepEqual(ans["deleted_rules"], []any{}) {
+				t.Fatalf("%s repeat close = %#v", name, ans)
+			}
+		}
+		if len(f.deletedLog) != 0 {
+			t.Fatalf("repeat close sent DELETEs: %v", f.deletedLog)
+		}
+		assertForeignIntact(t, f)
+	})
 }
