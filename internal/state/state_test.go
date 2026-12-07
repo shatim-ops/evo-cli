@@ -305,3 +305,75 @@ func TestUpsertDeployment_PreservesVMAccessOwnerAcrossPrincipalUpdate(t *testing
 		t.Fatalf("incompatible update overwrote owner binding: %+v", got)
 	}
 }
+
+func TestUpsertDeployment_RejectedIncompatibleUpdatePreservesPendingReceipt(t *testing.T) {
+	const (
+		vmID    = "00000000-0000-4000-8000-0000000000e2"
+		project = "00000000-0000-4000-8000-0000000000p1"
+		planA   = "plan-aaaaaaaaaaaa"
+		planB   = "plan-bbbbbbbbbbbb"
+		fileA   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		fileB   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+	makerA := NewMaker("acct-a", "key-a")
+	makerB := NewMaker("acct-b", "key-b")
+
+	f := &File{Version: 1, Deployments: []DeploymentRecord{}}
+	f.NoteDeployVMAccess(fileA, project, "web-a", planA, "intent-a", "evo-vm-a", makerA)
+	recA := DeploymentRecord{
+		ID:        vmID,
+		VMID:      vmID,
+		VMName:    "web-a",
+		ProjectID: project,
+		Source:    SourceDeployApply,
+		PlanID:    planA,
+		Status:    "creating",
+		CreatedBy: makerA,
+	}
+	recA.SetDeployVMAccessID(fileA, planA)
+	f.UpsertDeployment(recA)
+
+	if got := f.PendingVMAccess(project, makerA, ""); len(got) != 0 {
+		t.Fatalf("accepted deployment should consume A's pending receipt, got %+v", got)
+	}
+
+	// Owner B has an unresolved pending receipt for another plan.
+	f.NoteDeployVMAccess(fileB, project, "web-b", planB, "intent-b", "evo-vm-b", makerB)
+	wantPathB := "vm-access/" + fileB + ".txt"
+	if got := f.PendingVMAccess(project, makerB, ""); len(got) != 1 || got[0].Path != wantPathB {
+		t.Fatalf("expected 1 pending receipt for B before upsert, got %+v", got)
+	}
+
+	// Rejected incompatible update (different plan_id) for the same VM must
+	// keep A's binding AND keep B's pending receipt intact.
+	recB := DeploymentRecord{
+		ID:        vmID,
+		VMID:      vmID,
+		VMName:    "web-b",
+		ProjectID: project,
+		Source:    SourceDeployApply,
+		PlanID:    planB,
+		Status:    "running",
+		CreatedBy: makerB,
+	}
+	recB.SetDeployVMAccessID(fileB, planB)
+	f.UpsertDeployment(recB)
+
+	got := f.FindDeployment(vmID)
+	if got == nil {
+		t.Fatal("deployment record missing after rejected update")
+	}
+	if got.VMAccessID(project, makerA) != fileA {
+		t.Fatalf("owner A VMAccessID = %q, want %q", got.VMAccessID(project, makerA), fileA)
+	}
+	if got.CreatedBy.VMAccessOwner() != makerA.VMAccessOwner() {
+		t.Fatalf("owner A CreatedBy changed to %+v", got.CreatedBy)
+	}
+	if got.PlanID != planA || got.Status != "creating" {
+		t.Fatalf("rejected update mutated record: plan=%q status=%q", got.PlanID, got.Status)
+	}
+	pendingB := f.PendingVMAccess(project, makerB, "")
+	if len(pendingB) != 1 || pendingB[0].Path != wantPathB || pendingB[0].Name != "web-b" {
+		t.Fatalf("rejected incompatible update dropped B's pending receipt: got %+v, want [%s]", pendingB, wantPathB)
+	}
+}

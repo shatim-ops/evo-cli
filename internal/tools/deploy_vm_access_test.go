@@ -433,3 +433,62 @@ func TestDeployApply_AdoptNonStandardStatusSanitized(t *testing.T) {
 		t.Fatalf("saved state status = %+v, want unknown", dep)
 	}
 }
+
+// TestDeployApply_PendingAttemptRejectsSecretEchoInVMID verifies that when
+// replaying an unresolved deploy_apply attempt, a cloud VM whose UUID echoes a
+// sensitive plan metadata value is rejected instead of adopted, without leaking
+// the secret or issuing a duplicate CreateVM request.
+func TestDeployApply_PendingAttemptRejectsSecretEchoInVMID(t *testing.T) {
+	const (
+		secretUUID = "deadbeef-0000-4000-8000-0000000000e7"
+		marker     = "evo-vm-TESTECHO0000000000000000"
+	)
+	fc := &faultCloud{
+		noDial: true,
+		vms: []faultVM{{
+			ID:          secretUUID,
+			Name:        "web",
+			Description: marker,
+			Status:      "active",
+			CreatedAt:   time.Now(),
+		}},
+	}
+	cloud := &passwordCaptureCloud{faultCloud: fc}
+	r, dir := faultToolsRegistryOver(t, cloud)
+	eng, err := r.newEngine(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plan := withOwnerSSHKey(faultPlan())
+	plan.CreatedAt = time.Now().Add(-time.Minute)
+	plan.MetaFields = nil
+	plan.SensitiveFields = []string{"linux_password"}
+	plan.MetaStatic["linux_password"] = secretUUID
+	plan.SourceParams.Meta = map[string]string{"linux_password": secretUUID}
+	if err := deployplan.Save(dir, plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordDeployAttempt(context.Background(), eng, plan.ProjectID, plan.VM.Name, plan.PlanID, marker); err != nil {
+		t.Fatal(err)
+	}
+
+	text, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+	var res map[string]any
+	if err := json.Unmarshal([]byte(text), &res); err != nil {
+		t.Fatalf("non-JSON response: %s", text)
+	}
+	if !isErr || res["reason"] != "API_ERROR" || cloud.creates != 0 {
+		t.Fatalf("expected API_ERROR and 0 creates on secret-echoing VM ID: isErr=%v creates=%d text=%s", isErr, cloud.creates, text)
+	}
+	if strings.Contains(text, secretUUID) {
+		t.Fatalf("secret-echoing VM ID leaked into deploy_apply response: %s", text)
+	}
+	sf, err := state.Read(state.DefaultPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sf.FindDeployment(secretUUID) != nil {
+		t.Fatalf("secret-echoing VM ID was recorded in state: %+v", sf.Deployments)
+	}
+}

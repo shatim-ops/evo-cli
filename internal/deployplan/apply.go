@@ -397,6 +397,16 @@ func collectSensitiveValues(password string, extra []string, meta map[string]str
 	return vals
 }
 
+// ValidCreatedVMID reports whether id is a usable VM UUID that does not echo
+// any sensitive value from plan or extra secrets.
+func ValidCreatedVMID(id string, plan *Plan, extra ...string) bool {
+	var meta map[string]string
+	if plan != nil {
+		meta = plan.MetaStatic
+	}
+	return validCreatedVMID(id, collectSensitiveValues("", extra, meta, plan))
+}
+
 func validCreatedVMID(id string, sensitive []string) bool {
 	if !projectscope.IsUUID(id) {
 		return false

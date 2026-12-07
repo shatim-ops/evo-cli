@@ -726,7 +726,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		var matchedAttempt state.DeployAccessAttempt
 		for _, a := range pendingAttempts {
 			found := provision.FindCreatedVM(eng.Cloud, plan.ProjectID, plan.VM.Name, plan.CreatedAt, a.Description)
-			if found != nil && projectscope.IsUUID(found.ID) {
+			if found != nil && deployplan.ValidCreatedVMID(found.ID, plan) {
 				matched = found
 				matchedAttempt = a
 				break

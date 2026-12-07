@@ -372,44 +372,62 @@ func (f *File) ActiveDeployments() []*DeploymentRecord {
 
 // UpsertDeployment adds or updates a deployment record by ID.
 func (f *File) UpsertDeployment(rec DeploymentRecord) {
+	idx := -1
+	for i := range f.Deployments {
+		if f.Deployments[i].ID == rec.ID {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		old := &f.Deployments[idx]
+		if old.VMAccessID(old.ProjectID, old.CreatedBy) != "" {
+			// Reject incompatible cross-project or cross-source/plan overwrites
+			// that would erase the existing owner's VM access binding.
+			if (rec.VMID != "" && rec.VMID != old.VMID) ||
+				(rec.ProjectID != "" && rec.ProjectID != old.ProjectID) ||
+				(rec.Source != "" && rec.Source != old.Source) ||
+				(old.Source == SourceDeployApply && rec.PlanID != "" && rec.PlanID != old.PlanID) {
+				return
+			}
+			if rec.VMID == "" {
+				rec.VMID = old.VMID
+			}
+			if rec.ProjectID == "" {
+				rec.ProjectID = old.ProjectID
+			}
+			if rec.Source == "" {
+				rec.Source = old.Source
+			}
+			if rec.PlanID == "" {
+				rec.PlanID = old.PlanID
+			}
+		}
+	}
+
+	pendingID := ""
+	pendingOwner := ""
 	if a, ok := f.pendingAccess[rec.vmAccessID]; ok && a.ProjectID == rec.ProjectID && a.Owner == rec.CreatedBy.VMAccessOwner() && rec.ID != "" && rec.ID == rec.VMID {
 		validSource := (rec.Source == SourceProvision && a.PlanID == "") ||
 			(rec.Source == SourceDeployApply && a.PlanID != "" && a.PlanID == rec.PlanID)
 		if validSource {
 			rec.vmAccessIntent = a.IntentID
 			rec.vmAccessPlanID = a.PlanID
-			delete(f.pendingAccess, rec.vmAccessID)
+			pendingID = rec.vmAccessID
+			pendingOwner = a.Owner
 		}
 	}
-	for i := range f.Deployments {
-		if f.Deployments[i].ID == rec.ID {
-			old := &f.Deployments[i]
-			if old.VMAccessID(old.ProjectID, old.CreatedBy) != "" {
-				// Reject incompatible cross-project or cross-source/plan overwrites
-				// that would erase the existing owner's VM access binding.
-				if (rec.VMID != "" && rec.VMID != old.VMID) ||
-					(rec.ProjectID != "" && rec.ProjectID != old.ProjectID) ||
-					(rec.Source != "" && rec.Source != old.Source) ||
-					(old.Source == SourceDeployApply && rec.PlanID != "" && rec.PlanID != old.PlanID) {
-					return
-				}
-				if rec.VMID == "" {
-					rec.VMID = old.VMID
-				}
-				if rec.ProjectID == "" {
-					rec.ProjectID = old.ProjectID
-				}
-				if rec.Source == "" {
-					rec.Source = old.Source
-				}
-				if rec.PlanID == "" {
-					rec.PlanID = old.PlanID
-				}
-			}
-			rec.PreserveVMAccessFrom(old)
-			f.Deployments[i] = rec
-			return
+
+	if idx >= 0 {
+		rec.PreserveVMAccessFrom(&f.Deployments[idx])
+		if pendingID != "" && rec.vmAccessID == pendingID && rec.CreatedBy.VMAccessOwner() == pendingOwner {
+			delete(f.pendingAccess, pendingID)
 		}
+		f.Deployments[idx] = rec
+		return
+	}
+	if pendingID != "" {
+		delete(f.pendingAccess, pendingID)
 	}
 	f.Deployments = append(f.Deployments, rec)
 }
