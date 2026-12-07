@@ -3796,8 +3796,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				waitCtx, cancel = context.WithTimeout(ctx, left)
 				defer cancel()
 			}
-			if !eng.WaitVMGone(waitCtx, target.ID) {
-				if ctx.Err() == nil && waitCtx.Err() != nil {
+			if waitCtx.Err() != nil || !eng.WaitVMGone(waitCtx, target.ID) {
+				if callerErr(ctx) == nil && waitCtx.Err() != nil {
 					// The budget ended the wait, not the cloud: the VM is
 					// being deleted, the repeat waits for it again.
 					return destroyDeleting(ctx, eng, statePath, projectID, target, &fipRec, releaseIP && hasFIP, args), false
@@ -4281,8 +4281,14 @@ func (s *Registry) destroyUnconfirmed(ctx context.Context, statePath, projectID 
 func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP bool, args map[string]any) string {
 	_, stateErr := markDestroying(statePath, projectID, target, fipRec, keepFIP)
 	vmStatus := firstNonEmptyStr(target.Status, "deleting")
-	if vm, err := eng.Cloud.GetVM(ctx, target.ID); err == nil && vm.Status != "" {
-		vmStatus = vm.Status
+	if ctx.Err() == nil {
+		readCtx, cancel := callCtx(ctx)
+		defer cancel()
+		if readCtx.Err() == nil {
+			if vm, err := eng.Cloud.GetVM(readCtx, target.ID); err == nil && vm.Status != "" {
+				vmStatus = vm.Status
+			}
+		}
 	}
 	out := map[string]any{"status": "deleting", "vm_id": target.ID, "name": target.Name, "vm_status": vmStatus, "cleanup_pending": true,
 		"next": i18n.Tf("Cloud.ru is deleting VM %q. The VM is billed until it is gone.", "Cloud.ru удаляет ВМ %q. Пока ВМ существует, она оплачивается.", target.ID) + " " + i18n.T("Use the same destroy call in next_args to continue waiting.", "Продолжите ожидание тем же вызовом destroy с параметрами из next_args.")}

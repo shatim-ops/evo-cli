@@ -78,7 +78,7 @@ func deleteOutcome(ctx context.Context, args map[string]any, w deleteWatch) (str
 	m, err := waitForOpJSON(readCtx, wait, w.read)
 	// A transport can return the MCP cancellation cause instead of context.Canceled.
 	// Only the caller's cancellation interrupts a started delete; a read timeout leaves it pending.
-	if err != nil && ctx.Err() == context.Canceled {
+	if err != nil && callerErr(ctx) == context.Canceled {
 		err = context.Canceled
 	}
 	if errors.Is(err, context.Canceled) {

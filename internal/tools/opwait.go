@@ -109,7 +109,7 @@ func waitForOpJSON(ctx context.Context, waitSeconds int, fetch func(context.Cont
 	// cut: the budget, not the caller, ended a read or the sleep.
 	cut := func() bool {
 		cause := context.Cause(ctx)
-		return (cause == nil || cause == errOperationWaitExpired) && pollCtx.Err() != nil
+		return (cause == nil || cause == errOperationWaitExpired || (cause == errDeleteDeadline && callerErr(ctx) == nil)) && pollCtx.Err() != nil
 	}
 	delay := opWaitFirstDelay
 	pp, _ := progressOf(ctx)
@@ -125,8 +125,15 @@ func waitForOpJSON(ctx context.Context, waitSeconds int, fetch func(context.Cont
 	for {
 		m, err := fetch(pollCtx)
 		if err != nil {
-			if cut() && last != nil {
-				return stillRunning(last, note), nil
+			if cut() {
+				if last != nil {
+					return stillRunning(last, note), nil
+				}
+				// A transport may report cancellation when our deadline
+				// stopped the first read of an acknowledged operation.
+				if hasDeleteDeadline(ctx) && errors.Is(err, context.Canceled) {
+					return nil, pollCtx.Err()
+				}
 			}
 			return last, err
 		}

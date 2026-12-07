@@ -137,7 +137,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 				rec.Zone = res.Region
 			}
 		}
-		if ctx.Err() != nil || answerOutcomeUnknown(answer) {
+		if callerErr(ctx) != nil || answerOutcomeUnknown(answer) {
 			// No write went out — every client of evo counts its writes,
 			// and so do kubectl, helm and ssh (httpretry.NoteWrite): the
 			// call changed nothing, whatever cut it («Риск», conclusion
@@ -937,7 +937,7 @@ func (r *Registry) goesOn(ctx context.Context, name string, args map[string]any)
 // 177, У13). A call that sent nothing — it only read the operation — or
 // that has its outcome leaves the record as it was.
 func cutSendOf(ctx context.Context, held intent.Intent, answer string) {
-	if ctx.Err() == nil && !answerOutcomeUnknown(answer) {
+	if callerErr(ctx) == nil && !answerOutcomeUnknown(answer) {
 		return
 	}
 	if !callSent(ctx) {
