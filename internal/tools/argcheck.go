@@ -51,10 +51,41 @@ func CheckArgs(t Tool, args map[string]any) error {
 }
 
 // legacyArgAliases maps tool -> legacy argument name -> canonical schema argument name.
-// Legacy names are omitted from InputSchema (keeping CLI flags collision-free)
-// while remaining accepted in MCP and `evo tools call` for backward compatibility.
+// Legacy names stay outside InputSchema.properties (keeping CLI flags collision-free)
+// and are admitted via patternProperties with the canonical scalar rules so both
+// strict JSON Schema validators and CheckArgs accept them for backward compatibility.
 var legacyArgAliases = map[string]map[string]string{
 	"s3_bucket_create": {"region": "s3_region"},
+}
+
+// declareLegacyAliases publishes compatibility aliases in patternProperties
+// (outside properties, keeping CLI flag collision checks clean) so strict JSON
+// Schema validators on tools/list accept legacy callers with the same scalar
+// constraints as the canonical argument.
+func declareLegacyAliases(t *Tool) {
+	aliases := legacyArgAliases[t.Name]
+	if len(aliases) == 0 {
+		return
+	}
+	props, _ := t.InputSchema["properties"].(map[string]any)
+	patterns, _ := t.InputSchema["patternProperties"].(map[string]any)
+	if patterns == nil {
+		patterns = map[string]any{}
+		t.InputSchema["patternProperties"] = patterns
+	}
+	for alias, canon := range aliases {
+		p, ok := props[canon].(map[string]any)
+		if !ok {
+			continue
+		}
+		rule := map[string]any{}
+		for _, k := range []string{"type", "minLength", "format", "enum", "minimum", "maximum", "minItems", "items"} {
+			if v, ok := p[k]; ok {
+				rule[k] = v
+			}
+		}
+		patterns["^"+regexp.QuoteMeta(alias)+"$"] = rule
+	}
 }
 
 // LegacyArgTarget returns the canonical schema argument name for a compatibility
@@ -341,7 +372,7 @@ func (r *Registry) argRefused(tool, arg string, v any) bool {
 // An empty one moved the call to the project or the zone of the profile;
 // it is USAGE by the schema of every tool that takes one (D100), as the
 // flags of the CLI are since D89 (cli.scopeFlags).
-var scopeArgs = []string{"project_id", "region", "zone", "availability_zone_id"}
+var scopeArgs = []string{"project_id", "region", "s3_region", "zone", "availability_zone_id"}
 
 // noEmptyValue declares that the string arguments of t named take no empty
 // value (minLength, D36): the one place a scope argument and a handler's

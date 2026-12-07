@@ -438,6 +438,30 @@ func TestS3BucketCreate_RegionAliasCompatibility(t *testing.T) {
 	if !a.isErr || !strings.Contains(a.text, `"USAGE"`) || strings.Contains(a.text, `"confirmation_required"`) {
 		t.Fatalf("MCP both s3_region and region: isErr=%v text=%s", a.isErr, a.text)
 	}
+
+	// Explicit empty region / s3_region must be refused with USAGE (exit 1),
+	// never accepted as the default S3 region.
+	out, errOut, code = execCLI(t, "tools", "call", "s3_bucket_create", "--args-json", `{"bucket":"bk-compat","region":""}`, "--json")
+	if code != clerrors.ExitGeneral || !strings.Contains(errOut, "USAGE") {
+		t.Fatalf("CLI empty region: exit %d, out %q err %q", code, out, errOut)
+	}
+	out, errOut, code = execCLI(t, "tools", "call", "s3_bucket_create", "--arg", "bucket=bk-compat", "--arg", "s3_region=", "--json")
+	if code != clerrors.ExitGeneral || !strings.Contains(errOut, "USAGE") {
+		t.Fatalf("CLI empty s3_region: exit %d, out %q err %q", code, out, errOut)
+	}
+	out, errOut, code = execCLI(t, "s3", "bucket-create", "bk-compat", "--s3-region", "", "--json")
+	if code != clerrors.ExitGeneral || !strings.Contains(errOut, "USAGE") {
+		t.Fatalf("CLI s3 bucket-create empty --s3-region: exit %d, out %q err %q", code, out, errOut)
+	}
+	for _, arg := range []string{"region", "s3_region"} {
+		a = first(srv.stdio(t, srv.plain, "tools/call", map[string]any{
+			"name":      "s3_bucket_create",
+			"arguments": map[string]any{"bucket": "bk-compat", arg: ""},
+		}))
+		if !a.isErr || !strings.Contains(a.text, `"USAGE"`) || strings.Contains(a.text, `"confirmation_required"`) {
+			t.Fatalf("MCP empty %s: isErr=%v text=%s", arg, a.isErr, a.text)
+		}
+	}
 }
 
 func TestDNSRecords_TableShowsValuesAndStatus(t *testing.T) {

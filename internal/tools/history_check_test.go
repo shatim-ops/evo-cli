@@ -1078,3 +1078,117 @@ func TestDNSCardNotFoundQuotesID(t *testing.T) {
 		}
 	}
 }
+
+func TestHistory_CheckKafkaRetrySpendsSharedBudget(t *testing.T) {
+	t.Run("Kafka 503 retry plus 49 DNS zones stays within historyCheckMax GETs", func(t *testing.T) {
+		checkAt(t)
+		r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+		const kafkaID = "00000000-0000-4000-8000-0000000000f1"
+		lines := make([]history.Line, 0, historyCheckMax)
+		lines = append(lines, history.Line{Tool: "kafka_create", ProjectID: ownProject, ResourceID: kafkaID, Outcome: history.Created})
+		for i := 0; i < historyCheckMax-1; i++ {
+			id := fmt.Sprintf("00000000-0000-4000-8000-%012x", i+1)
+			lines = append(lines, history.Line{Tool: "dns_zone_create", ProjectID: ownProject, ResourceID: id, Outcome: history.Created})
+		}
+		gets := 0
+		kafkaGets := 0
+		httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			if req.Method != http.MethodGet {
+				t.Fatalf("unexpected method %s %s", req.Method, req.URL)
+			}
+			gets++
+			switch req.URL.Host {
+			case "kafka.api.cloud.ru":
+				kafkaGets++
+				if kafkaGets == 1 {
+					w.Header().Set("Retry-After", "0")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return true
+				}
+				fmt.Fprintf(w, `{"id":%q,"status":"RUNNING"}`, kafkaID)
+				return true
+			case "dns.api.cloud.ru":
+				id := strings.TrimPrefix(req.URL.Path, "/v1/publicZones/")
+				fmt.Fprintf(w, `{"id":%q,"name":"example","state":"ok"}`, id)
+				return true
+			default:
+				t.Fatalf("unexpected request %s %s", req.Method, req.URL)
+				return true
+			}
+		}}
+		got := checkHistoryLines(t, r, "", lines...)
+		if gets != historyCheckMax {
+			t.Fatalf("total GETs = %d (kafka=%d), want %d", gets, kafkaGets, historyCheckMax)
+		}
+		if got.Checked.Read != historyCheckMax || got.Checked.NotChecked[checkOverBudget] != 1 {
+			t.Fatalf("checked = %+v, want read=%d over_budget=1", got.Checked, historyCheckMax)
+		}
+		if got.Live[0].CheckResult != checkThere {
+			t.Fatalf("kafka line check_result = %q, want %q", got.Live[0].CheckResult, checkThere)
+		}
+		if last := got.Live[len(got.Live)-1]; last.CheckResult != checkOverBudget {
+			t.Fatalf("last DNS line check_result = %q, want %q", last.CheckResult, checkOverBudget)
+		}
+	})
+
+	t.Run("Kafka retry blocked when only 1 GET remains in budget", func(t *testing.T) {
+		checkAt(t)
+		r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+		const kafkaID = "00000000-0000-4000-8000-0000000000f2"
+		lines := make([]history.Line, 0, historyCheckMax)
+		for i := 0; i < historyCheckMax-1; i++ {
+			id := fmt.Sprintf("00000000-0000-4000-8000-%012x", i+1)
+			lines = append(lines, history.Line{Tool: "dns_zone_create", ProjectID: ownProject, ResourceID: id, Outcome: history.Created})
+		}
+		lines = append(lines, history.Line{Tool: "kafka_create", ProjectID: ownProject, ResourceID: kafkaID, Outcome: history.Created})
+		gets := 0
+		httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			gets++
+			if req.URL.Host == "kafka.api.cloud.ru" {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return true
+			}
+			id := strings.TrimPrefix(req.URL.Path, "/v1/publicZones/")
+			fmt.Fprintf(w, `{"id":%q,"name":"example","state":"ok"}`, id)
+			return true
+		}}
+		got := checkHistoryLines(t, r, "", lines...)
+		if gets != historyCheckMax {
+			t.Fatalf("total GETs = %d, want %d (must not retry past budget)", gets, historyCheckMax)
+		}
+		if got.Checked.Read != historyCheckMax || got.Checked.NotChecked[checkReadFailed] != 1 {
+			t.Fatalf("checked = %+v, want read=%d read_failed=1", got.Checked, historyCheckMax)
+		}
+		if last := got.Live[len(got.Live)-1]; last.CheckResult != checkReadFailed {
+			t.Fatalf("kafka line check_result = %q, want %q", last.CheckResult, checkReadFailed)
+		}
+	})
+}
+
+func TestHistory_CheckUnknownDeletesNotByIDForKafkaAndDNS(t *testing.T) {
+	for _, tool := range []string{"kafka_delete", "dns_zone_delete", "dns_record_delete"} {
+		t.Run(tool, func(t *testing.T) {
+			checkAt(t)
+			r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+			gets := 0
+			httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+				gets++
+				t.Fatalf("unexpected request %s %s", req.Method, req.URL)
+				return true
+			}}
+			got := checkHistoryLines(t, r, "", history.Line{
+				Tool:       tool,
+				ProjectID:  ownProject,
+				ResourceID: resGone,
+				Outcome:    history.Unknown,
+			})
+			if gets != 0 || got.Checked.Read != 0 || got.Checked.NotChecked[checkNotByID] != 1 {
+				t.Fatalf("%s: gets=%d checked=%+v, want 0 GETs and not_by_id=1", tool, gets, got.Checked)
+			}
+			if len(got.Live) != 1 || got.Live[0].CheckResult != checkNotByID {
+				t.Fatalf("%s: live=%+v, want check_result=%q", tool, got.Live, checkNotByID)
+			}
+		})
+	}
+}
