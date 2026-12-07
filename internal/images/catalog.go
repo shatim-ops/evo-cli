@@ -8,11 +8,13 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"sort"
 	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
@@ -114,8 +116,31 @@ func wrapOwnImagesErr(err error) error {
 	return clierrors.Prefix(i18n.T("read project images: ", "чтение образов проекта: "), err)
 }
 
+// isSharedImage reports whether an image declares itself public or Marketplace,
+// taking precedence over any publisher project_id carried on the card.
+func isSharedImage(typ string, public bool) bool {
+	return public || typ == provision.ImageTypePublic || typ == provision.ImageTypeMarketplace
+}
+
 func isPrivateImage(img *provision.Image) bool {
-	return img != nil && (img.Type == provision.ImageTypePrivate || img.ProjectID != "")
+	if img == nil || isSharedImage(img.Type, img.Public) {
+		return false
+	}
+	return img.Type == provision.ImageTypePrivate || img.ProjectID != ""
+}
+
+// maskedImageList reports a first-page service 404 concealing an empty or
+// hidden project image catalogue. Gateway 404s carry API_ERROR with
+// RouteNotFound, and missing continuation pages carry API_ERROR.
+func maskedImageList(err error) bool {
+	if httpretry.RouteNotFound(err) {
+		return false
+	}
+	var coded *clierrors.CLIError
+	if stderrors.As(err, &coded) {
+		return coded.Code == clierrors.CodeNotFound
+	}
+	return provision.HTTPStatus(err) == http.StatusNotFound
 }
 
 // fetch reads the images that may match: the shared catalogue through the
@@ -125,8 +150,14 @@ func isPrivateImage(img *provision.Image) bool {
 // project sees the catalogue (project_id=): a shared image missing from
 // that answer is marked NotInProject. Partial failures for the project view
 // or project's own images are recorded in fetchResult so overview Search can
-// warn while targeted Resolve/Get can fail closed.
-func (c Catalog) fetch(ctx context.Context, query string, f Filter) (fetchResult, error) {
+// warn while targeted Resolve/Get/Inspect can fail closed. When forSelection
+// is true, reads require complete pages and a first-page service 404 on the
+// project's own images is treated identically to an empty project list.
+func (c Catalog) fetch(ctx context.Context, query string, f Filter, forSelection bool) (fetchResult, error) {
+	readCtx := ctx
+	if forSelection {
+		readCtx = provision.WithImageSelection(ctx)
+	}
 	var out []*provision.Image
 	seen := map[string]bool{}
 	add := func(list []*provision.Image, private bool) {
@@ -145,14 +176,14 @@ func (c Catalog) fetch(ctx context.Context, query string, f Filter) (fetchResult
 	var projectViewErr, ownErr error
 	if f.Type != provision.ImageTypePrivate {
 		base := provision.ImageFilter{Type: f.Type, AvailabilityZoneID: f.ZoneID}
-		list, err := c.search(ctx, query, base)
+		list, err := c.search(readCtx, query, base)
 		if err != nil {
 			return fetchResult{}, err
 		}
 		add(list, false)
 		if c.ProjectID != "" {
 			base.ProjectID = c.ProjectID
-			inProject, err := c.search(ctx, query, base)
+			inProject, err := c.search(readCtx, query, base)
 			if err != nil {
 				projectViewErr = err
 				warnings = append(warnings, i18n.Tf("the catalogue as the project sees it was not read, so images the project cannot use are not marked: %v",
@@ -173,7 +204,16 @@ func (c Catalog) fetch(ctx context.Context, query string, f Filter) (fetchResult
 		}
 	}
 	if (f.Type == "" || f.Type == provision.ImageTypePrivate) && c.ProjectID != "" && !f.Shared {
-		own, err := c.Cloud.ListImagesInProject(ctx, c.ProjectID)
+		var own []*provision.Image
+		var err error
+		if forSelection {
+			own, err = provision.ProjectImagesForSelection(ctx, c.Cloud, c.ProjectID)
+			if err != nil && maskedImageList(err) {
+				own, err = nil, nil
+			}
+		} else {
+			own, err = c.Cloud.ListImagesInProject(ctx, c.ProjectID)
+		}
 		switch {
 		case err != nil && f.Type == provision.ImageTypePrivate:
 			return fetchResult{}, err
@@ -297,7 +337,7 @@ func (c Catalog) Search(ctx context.Context, query string, f Filter) (*SearchRes
 			i18n.Tf("unknown image type %q", "неизвестный тип образа %q", f.Type),
 			i18n.Tf("Types: %s.", "Типы: %s.", strings.Join(Types, ", ")))
 	}
-	fr, err := c.fetch(ctx, query, f)
+	fr, err := c.fetch(ctx, query, f, false)
 	if err != nil {
 		return nil, err
 	}
@@ -421,10 +461,11 @@ func FromDetail(d *provision.ImageDetail) *provision.Image {
 // (case-insensitive); else an exact display name; else the only image whose
 // name or display name contains it. Several matches at the first step that
 // has any are an ambiguity (USAGE, with up to MaxCandidates candidates);
-// none at all is NOT_FOUND. If reading the project's own images fails and
-// the reference is not resolved among the shared images, that error is
-// returned instead of NOT_FOUND. If checking a shared image's availability
-// in the project fails, Resolve fails closed and returns that error.
+// none at all is NOT_FOUND. If reading the project's own images fails (other
+// than a first-page service 404), Resolve fails closed with that error before
+// matching so a shared image cannot substitute for an unreadable project
+// image. If checking a shared image's availability in the project fails,
+// Resolve fails closed and returns that error.
 func (c Catalog) Resolve(ctx context.Context, ref string) (*provision.Image, error) {
 	img, _, err := c.resolve(ctx, ref, true)
 	return img, err
@@ -451,14 +492,18 @@ func (c Catalog) resolve(ctx context.Context, ref string, strictVisibility bool)
 		}
 		return FromDetail(d), nil, nil
 	}
-	fr, err := c.fetch(ctx, ref, Filter{All: true})
+	fr, err := c.fetch(ctx, ref, Filter{All: true}, true)
 	if err != nil {
 		return nil, nil, err
 	}
 	if stderrors.Is(fr.projectViewErr, context.Canceled) {
 		return nil, nil, wrapProjectViewErr(fr.projectViewErr)
 	}
-	if stderrors.Is(fr.ownErr, context.Canceled) {
+	// If reading the project's own images failed, neither candidate priority
+	// (a project image with exact Name beats a shared DisplayName) nor
+	// uniqueness (a project image sharing the same Name or DisplayName makes
+	// the reference ambiguous) can be proved. Fail closed before matching.
+	if fr.ownErr != nil {
 		return nil, nil, wrapOwnImagesErr(fr.ownErr)
 	}
 	var matched []*provision.Image
@@ -497,14 +542,15 @@ func (c Catalog) resolve(ctx context.Context, ref string, strictVisibility bool)
 		case 1:
 			return checkVisibility(hit[0])
 		default:
+			if strictVisibility && fr.projectViewErr != nil {
+				for _, img := range hit {
+					if !isPrivateImage(img) {
+						return nil, nil, wrapProjectViewErr(fr.projectViewErr)
+					}
+				}
+			}
 			return nil, nil, ambiguous(ref, hit)
 		}
-	}
-	// No exact match. If reading the project's own images failed, do not turn
-	// that failure into a false NOT_FOUND or silently pick a shared substring
-	// match while the project's catalogue was unreadable.
-	if fr.ownErr != nil {
-		return nil, nil, wrapOwnImagesErr(fr.ownErr)
 	}
 	if len(matched) == 0 {
 		return nil, nil, notFound(ref)
@@ -595,9 +641,9 @@ type InspectResult struct {
 // the shared image is read but verifying its availability in the project fails
 // (other than context cancellation), Inspect returns the detail along with
 // VisibilityErr so the card can report unverified visibility without falsely
-// claiming availability. If the image is not found in the shared catalogue and
-// reading the project's own images fails, Inspect returns that error instead
-// of NOT_FOUND.
+// claiming availability. If reading the project's own images fails (other than
+// a first-page service 404), Inspect fails closed with that error before
+// matching by name.
 func (c Catalog) Inspect(ctx context.Context, ref string) (*InspectResult, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
@@ -632,23 +678,27 @@ func (c Catalog) Inspect(ctx context.Context, ref string) (*InspectResult, error
 }
 
 // MarkInProject checks an image read by UUID against the catalogue as the
-// project sees it: the project-scoped list filtered by the image's name
-// must hold its id, else NotInProject is set. The project's own images and
-// a catalogue without a project are not checked; a private image owned by a
-// different project is marked NotInProject. When reading the project-scoped
-// catalogue fails, NotInProject stays unset and the wrapped error is returned.
+// project sees it: the project-scoped list (filtered by the image's name when
+// present, else by ID across the project view) must hold its id, else
+// NotInProject is set. Explicitly shared images (public or Marketplace) are
+// always checked against the project view even when the card also carries a
+// publisher project_id. Private images owned by another project are marked
+// NotInProject. When reading the project-scoped catalogue fails, NotInProject
+// stays unset and the wrapped error is returned.
 func (c Catalog) MarkInProject(ctx context.Context, d *provision.ImageDetail) error {
 	if d == nil {
 		return nil
 	}
-	if d.ProjectID != "" {
-		if c.ProjectID != "" && !strings.EqualFold(d.ProjectID, c.ProjectID) {
-			d.NotInProject = true
+	if !isSharedImage(d.Type, d.Public) {
+		if d.ProjectID != "" {
+			if c.ProjectID != "" && !strings.EqualFold(d.ProjectID, c.ProjectID) {
+				d.NotInProject = true
+			}
+			return nil
 		}
-		return nil
-	}
-	if d.Type == provision.ImageTypePrivate {
-		return nil
+		if d.Type == provision.ImageTypePrivate {
+			return nil
+		}
 	}
 	missing, err := c.MissingFromProject(ctx, d.ID, d.Name)
 	if err != nil {
@@ -659,14 +709,22 @@ func (c Catalog) MarkInProject(ctx context.Context, d *provision.ImageDetail) er
 }
 
 // MissingFromProject reports whether the catalogue as the project sees it
-// lacks a shared image: the project-scoped list filtered by the name was
-// read and does not hold the id. No project or no name returns (false, nil).
-// A failing project-scoped read returns an error wrapping the underlying cause.
+// lacks a shared image: the project-scoped list (filtered by name when
+// non-empty, else unfiltered and matched by ID) was read completely and does
+// not hold the id. No project returns (false, nil). An empty ID or a failing
+// project-scoped read returns an error wrapping the underlying cause.
 func (c Catalog) MissingFromProject(ctx context.Context, id, name string) (bool, error) {
-	if c.ProjectID == "" || name == "" {
+	if c.ProjectID == "" {
 		return false, nil
 	}
-	list, err := c.Cloud.ListImages(ctx, provision.ImageFilter{ProjectID: c.ProjectID, Name: name})
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false, wrapProjectViewErr(clierrors.New(clierrors.CodeAPIError,
+			i18n.T("image response has no ID", "ответ с данными образа не содержит ID"),
+			i18n.T("Retry reading the image.", "Повторите чтение образа.")))
+	}
+	filter := provision.ImageFilter{ProjectID: c.ProjectID, Name: strings.TrimSpace(name)}
+	list, err := c.Cloud.ListImages(provision.WithImageSelection(ctx), filter)
 	if err != nil {
 		return false, wrapProjectViewErr(err)
 	}

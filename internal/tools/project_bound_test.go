@@ -760,3 +760,39 @@ func TestProjectBound_IncompleteClusterListRefusesConfirmedDelete(t *testing.T) 
 		}
 	}
 }
+
+type sharedImgProjCloud struct {
+	provision.CloudAPI
+	detail *provision.ImageDetail
+}
+
+func (c sharedImgProjCloud) GetImage(_ context.Context, _ string) (*provision.ImageDetail, error) {
+	return c.detail, nil
+}
+
+// A public or Marketplace image that also carries a publisher project_id is
+// treated as shared (not owned by that project) by both kindImage.check and
+// imageProject.
+func TestProjectBound_SharedImageWithProjectIDIsShared(t *testing.T) {
+	const imgID = "00000000-0000-4000-8000-000000000444"
+	for _, tc := range []struct {
+		name   string
+		detail *provision.ImageDetail
+	}{
+		{"public_with_project_id", &provision.ImageDetail{ID: imgID, Name: "ubuntu", Type: provision.ImageTypePublic, Public: true, ProjectID: ownForeign}},
+		{"marketplace_with_project_id", &provision.ImageDetail{ID: imgID, Name: "astra", Type: provision.ImageTypeMarketplace, ProjectID: ownForeign}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := &engine.Engine{Config: config.Config{ProjectID: ownProject}, Cloud: sharedImgProjCloud{detail: tc.detail}}
+			r := New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
+			r.SetProjectBound()
+			oc := &ownerCall{r: r, eng: eng}
+			if err := kindImage.check(context.Background(), oc, kindImage, imgID); err != nil {
+				t.Errorf("kindImage.check refused shared image: %v", err)
+			}
+			if proj, err := imageProject(context.Background(), oc, imgID); err != nil || proj != "" {
+				t.Errorf("imageProject = (%q, %v), want (\"\", nil)", proj, err)
+			}
+		})
+	}
+}

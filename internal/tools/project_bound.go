@@ -899,11 +899,11 @@ func imageProject(ctx context.Context, c *ownerCall, ref string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	if d.ProjectID != "" {
-		return d.ProjectID, nil
-	}
 	if d.Public || d.Type == provision.ImageTypePublic || d.Type == provision.ImageTypeMarketplace {
 		return "", nil
+	}
+	if d.ProjectID != "" {
+		return d.ProjectID, nil
 	}
 	list, err := eng.Cloud.ListImagesInProject(ctx, eng.Config.ProjectID)
 	if err != nil {

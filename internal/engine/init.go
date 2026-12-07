@@ -514,10 +514,18 @@ func (e *Engine) initImage(ctx context.Context, ref string) (*provision.Image, s
 		return img, idLine, nil
 	}
 	if back, err := cat.Resolve(ctx, img.Name); err != nil {
-		if stderrors.Is(err, context.Canceled) {
-			return nil, "", err
+		var amb *images.AmbiguousError
+		if stderrors.As(err, &amb) {
+			for _, cand := range amb.Candidates {
+				if cand != nil && cand.ID == img.ID && cand.NotInProject {
+					return nil, "", images.NotInProjectError(firstNonEmpty(img.Name, img.ID))
+				}
+			}
+			return img, idLine, nil
 		}
-		return img, idLine, nil
+		return nil, "", err
+	} else if back.ID == img.ID && back.NotInProject {
+		return nil, "", images.NotInProjectError(firstNonEmpty(img.Name, img.ID))
 	} else if back.ID != img.ID {
 		return img, idLine, nil
 	}

@@ -31,6 +31,9 @@ func (e *Engine) BootImage(ctx context.Context, projectID string) (*provision.Im
 		if err != nil {
 			return nil, clerrors.Prefix(i18n.T("get image details: ", "сведения об образе: "), err)
 		}
+		if d == nil || d.ID == "" {
+			return nil, images.NotFoundError(e.Config.ImageID)
+		}
 		if err := cat.MarkInProject(ctx, d); err != nil {
 			return nil, err
 		}
@@ -44,7 +47,7 @@ func (e *Engine) BootImage(ctx context.Context, projectID string) (*provision.Im
 	}
 	if img != nil {
 		if img.NotInProject {
-			return nil, images.NotInProjectError(img.Name)
+			return nil, images.NotInProjectError(firstNonEmpty(img.Name, img.ID))
 		}
 		return img, nil
 	}

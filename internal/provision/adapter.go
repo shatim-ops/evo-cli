@@ -202,7 +202,18 @@ func (a *CloudRuAdapter) ListImages(ctx context.Context, filter ...ImageFilter) 
 	if len(filter) > 0 {
 		q = filter[0].Query()
 	}
-	return listAll[Image](a, ctx, "/api/v1/images", q, true)
+	complete, _ := ctx.Value(imageSelectionKey{}).(bool)
+	shape := listCompatible
+	if complete {
+		shape = listComplete
+	}
+	items, err := listPages[Image](a, ctx, "/api/v1/images", q, true, shape)
+	if errors.Is(err, errMissingListPage) {
+		return nil, clierrors.New(clierrors.CodeAPIError,
+			i18n.T("Could not finish reading the image catalogue.", "Не удалось дочитать каталог образов."),
+			i18n.T("Retry reading the catalogue.", "Повторите чтение каталога."))
+	}
+	return items, err
 }
 
 // ListImagesInProject returns the images owned by one project — the ones
@@ -227,11 +238,25 @@ func (a *CloudRuAdapter) ListImagesInProject(ctx context.Context, projectID stri
 
 type imageSelectionKey struct{}
 
-// ProjectImagesForSelection reads a complete list before a deploy plan
-// declares an explicitly requested image absent. The context carries this
-// requirement through CloudAPI wrappers to the project catalogue reader.
-func ProjectImagesForSelection(ctx context.Context, cloud CloudAPI, projectID string) ([]*Image, error) {
-	items, err := cloud.ListImagesInProject(context.WithValue(ctx, imageSelectionKey{}, true), projectID)
+// WithImageSelection marks ctx for complete-page image catalogue reads:
+// pages without total or with a missing continuation fail with API_ERROR
+// instead of looking like an empty catalogue.
+func WithImageSelection(ctx context.Context) context.Context {
+	return context.WithValue(ctx, imageSelectionKey{}, true)
+}
+
+// ProjectImageLister is the minimal surface needed to read a project's own
+// images for selection.
+type ProjectImageLister interface {
+	ListImagesInProject(ctx context.Context, projectID string) ([]*Image, error)
+}
+
+// ProjectImagesForSelection reads a complete list before image selection
+// declares an explicitly requested or configured image absent. The context
+// carries this requirement through CloudAPI wrappers to the project catalogue
+// reader.
+func ProjectImagesForSelection(ctx context.Context, cloud ProjectImageLister, projectID string) ([]*Image, error) {
+	items, err := cloud.ListImagesInProject(WithImageSelection(ctx), projectID)
 	if err != nil {
 		return nil, err
 	}

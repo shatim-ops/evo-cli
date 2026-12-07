@@ -458,30 +458,40 @@ func (e *Engine) completePreview(ctx context.Context, p *CreatePreview, pick fun
 			if imageDecided(err) {
 				return images.NotFoundError(vm.Image.ID)
 			}
-			if err == nil {
+			if err != nil {
 				if !checked {
-					if err := cat.MarkInProject(ctx, img); err != nil {
-						return err
-					}
-					if img.NotInProject {
-						return images.NotInProjectError(img.Name)
-					}
+					return clerrors.Prefix(i18n.T("get image details: ", "сведения об образе: "), err)
 				}
-				if img.Name != "" {
-					vm.Image.Name = img.Name
-				}
-				if img.Type != "" {
-					marketplace = img.Type == provision.ImageTypeMarketplace
-				}
-				// Raised to the image's minimum: said before the question,
-				// as the create says it (agent run of 1.7.0, №15).
-				var raised string
-				vm.Disk.SizeGB, raised = provision.BootDiskGB(vm.Disk.SizeGB, img.MinDisk)
-				if raised != "" {
-					p.Warnings = append(p.Warnings, raised)
-				}
-				image = img
+				return nil
 			}
+			if img == nil || img.ID == "" {
+				if !checked {
+					return images.NotFoundError(vm.Image.ID)
+				}
+				return nil
+			}
+			if !checked {
+				if err := cat.MarkInProject(ctx, img); err != nil {
+					return err
+				}
+				if img.NotInProject {
+					return images.NotInProjectError(firstNonEmpty(img.Name, img.ID))
+				}
+			}
+			if img.Name != "" {
+				vm.Image.Name = img.Name
+			}
+			if img.Type != "" {
+				marketplace = img.Type == provision.ImageTypeMarketplace
+			}
+			// Raised to the image's minimum: said before the question,
+			// as the create says it (agent run of 1.7.0, №15).
+			var raised string
+			vm.Disk.SizeGB, raised = provision.BootDiskGB(vm.Disk.SizeGB, img.MinDisk)
+			if raised != "" {
+				p.Warnings = append(p.Warnings, raised)
+			}
+			image = img
 		}
 		return nil
 	}()

@@ -237,6 +237,10 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 	if needs == nil {
 		needs = []string{}
 	}
+	createRef := img.Name
+	if createRef == "" {
+		createRef = img.ID
+	}
 	out := map[string]any{
 		"image":           card,
 		"ready":           img.Ready(),
@@ -245,7 +249,7 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 		"fields":          fields,
 		"fields_required": needs,
 		"create": map[string]any{
-			"cli":  "evo vm create <vm-name> --image " + images.ShellQuote(img.Name) + images.MetaFlags(needs, "<value>"),
+			"cli":  "evo vm create <vm-name> --image " + images.ShellQuote(createRef) + images.MetaFlags(needs, "<value>"),
 			"tool": "provision",
 			"args": map[string]any{"image_id": img.ID},
 		},
