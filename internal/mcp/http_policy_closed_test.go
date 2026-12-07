@@ -2207,7 +2207,7 @@ func TestSec_NonSecretFieldsKept(t *testing.T) {
 	s := newTestServer(t)
 	fakeResult(s, "k8s_kubeconfig", kubeconfig)
 	s.restrictForHTTP(false)
-	if text, _ := call(s, "k8s_kubeconfig", map[string]any{"cluster_id": "c", "embed_token": false}); text != kubeconfig {
+	if text, _ := call(s, "k8s_kubeconfig", map[string]any{"cluster_id": "00000000-0000-4000-8000-000000000001", "embed_token": false}); text != kubeconfig {
 		t.Errorf("k8s_kubeconfig embed_token=false (the HTTP alternative, no credentials inside) changed: %s", text)
 	}
 }

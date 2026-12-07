@@ -118,19 +118,19 @@ func TestReadOnly_Calls(t *testing.T) {
 		tool, args string
 		want       string // "" runs; else a part of the refusal
 	}{
-		{"k8s_kubectl", `{"cluster_id":"c","args":"get pods -A"}`, ""},
-		{"k8s_kubectl", `{"cluster_id":"c","args":"rollout status deploy/web"}`, ""},
-		{"k8s_kubectl", `{"cluster_id":"c","args":"delete pod web","confirmed":true}`, "this server runs with --read-only"},
-		{"k8s_kubectl", `{"cluster_id":"c","args":"rollout restart deploy/web"}`, "this server runs with --read-only"},
-		{"k8s_kubectl", `{"cluster_id":"c","args":"get pods -f /etc/passwd"}`, "this server runs with --read-only"},
-		{"k8s_kubectl", `{"cluster_id":"c","args":"config view --raw"}`, "k8s_kubectl config is disabled on this --read-only server"},
-		{"k8s_kubectl", `{"cluster_id":"c","args":"get secret db -o jsonpath={.data}"}`, "is disabled on this --read-only server"},
-		{"k8s_kubectl", `{"cluster_id":"c","args":"get --raw /api/v1/namespaces/default/secrets"}`, "k8s_kubectl on this --read-only server: --raw is disabled"},
-		{"k8s_kubectl", `{"cluster_id":"c","args":"get secret db -v=8"}`, "at higher verbosity"},
-		{"k8s_helm", `{"cluster_id":"c","action":"status","release":"web"}`, ""},
-		{"k8s_helm", `{"cluster_id":"c","action":"uninstall","release":"web","confirmed":true}`, "this server runs with --read-only"},
-		{"k8s_kubeconfig", `{"cluster_id":"c"}`, "k8s_kubeconfig with an embedded token is disabled on this --read-only server"},
-		{"k8s_kubeconfig", `{"cluster_id":"c","embed_token":false}`, ""},
+		{"k8s_kubectl", `{"cluster_id":"00000000-0000-4000-8000-000000000001","args":"get pods -A"}`, ""},
+		{"k8s_kubectl", `{"cluster_id":"00000000-0000-4000-8000-000000000001","args":"rollout status deploy/web"}`, ""},
+		{"k8s_kubectl", `{"cluster_id":"00000000-0000-4000-8000-000000000001","args":"delete pod web","confirmed":true}`, "this server runs with --read-only"},
+		{"k8s_kubectl", `{"cluster_id":"00000000-0000-4000-8000-000000000001","args":"rollout restart deploy/web"}`, "this server runs with --read-only"},
+		{"k8s_kubectl", `{"cluster_id":"00000000-0000-4000-8000-000000000001","args":"get pods -f /etc/passwd"}`, "this server runs with --read-only"},
+		{"k8s_kubectl", `{"cluster_id":"00000000-0000-4000-8000-000000000001","args":"config view --raw"}`, "k8s_kubectl config is disabled on this --read-only server"},
+		{"k8s_kubectl", `{"cluster_id":"00000000-0000-4000-8000-000000000001","args":"get secret db -o jsonpath={.data}"}`, "is disabled on this --read-only server"},
+		{"k8s_kubectl", `{"cluster_id":"00000000-0000-4000-8000-000000000001","args":"get --raw /api/v1/namespaces/default/secrets"}`, "k8s_kubectl on this --read-only server: --raw is disabled"},
+		{"k8s_kubectl", `{"cluster_id":"00000000-0000-4000-8000-000000000001","args":"get secret db -v=8"}`, "at higher verbosity"},
+		{"k8s_helm", `{"cluster_id":"00000000-0000-4000-8000-000000000001","action":"status","release":"web"}`, ""},
+		{"k8s_helm", `{"cluster_id":"00000000-0000-4000-8000-000000000001","action":"uninstall","release":"web","confirmed":true}`, "this server runs with --read-only"},
+		{"k8s_kubeconfig", `{"cluster_id":"00000000-0000-4000-8000-000000000001"}`, "k8s_kubeconfig with an embedded token is disabled on this --read-only server"},
+		{"k8s_kubeconfig", `{"cluster_id":"00000000-0000-4000-8000-000000000001","embed_token":false}`, ""},
 	} {
 		var args map[string]any
 		if err := json.Unmarshal([]byte(c.args), &args); err != nil {
@@ -173,7 +173,7 @@ func TestReadOnly_Wording(t *testing.T) {
 	}
 	s := newTestServer(t)
 	s.restrictForHTTP(false)
-	if text, _ := call(s, "k8s_kubectl", map[string]any{"cluster_id": "c", "args": "config view"}); !strings.Contains(text,
+	if text, _ := call(s, "k8s_kubectl", map[string]any{"cluster_id": "00000000-0000-4000-8000-000000000001", "args": "config view"}); !strings.Contains(text,
 		"k8s_kubectl config is disabled over HTTP: the kubeconfig holds the cluster token. Start the server with --allow-secret-export to enable it") {
 		t.Errorf("H6 over HTTP: %s", text)
 	}

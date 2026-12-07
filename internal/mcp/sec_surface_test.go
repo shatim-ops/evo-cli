@@ -230,7 +230,7 @@ func TestSec_KubectlPolicyWiring(t *testing.T) {
 	binaryAvailable = func(string) bool { return true }
 	t.Cleanup(func() { binaryAvailable = orig })
 
-	args := map[string]any{"cluster_id": "c", "args": "cp ns/p:/x /tmp/x", "confirmed": true}
+	args := map[string]any{"cluster_id": "00000000-0000-4000-8000-000000000001", "args": "cp ns/p:/x /tmp/x", "confirmed": true}
 	s := newTestServer(t)
 	s.restrictForHTTP(true)
 	if text, isErr := call(s, "k8s_kubectl", args); !isErr || !strings.Contains(text, "not a built-in kubectl command") {

@@ -662,7 +662,7 @@
     "id_args": [
       "version_id why=\"an entry of a catalogue shared by every project (zone, specification, version), not a project's resource\" target=false ids=false"
     ],
-    "untrusted": "{fields:[availability_zone specifications] whole:false own:[] workload:false deep:false}",
+    "untrusted": "{fields:[availability_zone resolved_version_name specifications] whole:false own:[] workload:false deep:false}",
     "completes": {
       "version_id": "{list:kafka_versions field:id byName:false}"
     }
@@ -970,7 +970,7 @@
     "id_args": [
       "version_id why=\"an entry of a catalogue shared by every project (zone, specification, version), not a project's resource\" target=false ids=false"
     ],
-    "untrusted": "{fields:[availability_zone specifications] whole:false own:[] workload:false deep:false}",
+    "untrusted": "{fields:[availability_zone resolved_version_name specifications] whole:false own:[] workload:false deep:false}",
     "completes": {
       "version_id": "{list:redis_versions field:id byName:false}"
     }

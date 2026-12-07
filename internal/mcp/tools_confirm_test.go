@@ -49,7 +49,7 @@ func TestNewGates_PreviewFirstThenAction(t *testing.T) {
 		{"ca_stop", map[string]any{"name": "app-1"}, "app_status_note", 1},
 		{"cert_issue_le", map[string]any{"name": "site", "dns_names": "example.ru"}, "example.ru", 1},
 		{"cert_import", map[string]any{"name": "byo", "server_certificate": "Y2VydA==", "private_key": "a2V5"}, "byo", 1},
-		{"cert_renew", map[string]any{"certificate_id": "cert-1"}, "cert-1", 1},
+		{"cert_renew", map[string]any{"certificate_id": "00000000-0000-4000-8000-000000000001"}, "00000000-0000-4000-8000-000000000001", 1},
 	}
 	for _, c := range cases {
 		t.Run(c.tool, func(t *testing.T) {

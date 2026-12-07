@@ -386,26 +386,27 @@ func TestHTTPPolicy_SecretExport(t *testing.T) {
 		return text
 	}
 
+	const testID = "00000000-0000-4000-8000-000000000001"
 	s := newTestServer(t)
 	s.restrictForHTTP(false)
-	if got := call(s, "cert_private_key", map[string]any{"certificate_id": "c", "confirmed": true}); !strings.Contains(got, "--allow-secret-export") {
+	if got := call(s, "cert_private_key", map[string]any{"certificate_id": testID, "confirmed": true}); !strings.Contains(got, "--allow-secret-export") {
 		t.Errorf("cert_private_key over HTTP: %s", got)
 	}
-	if got := call(s, "k8s_kubeconfig", map[string]any{"cluster_id": "c"}); !strings.Contains(got, "embed_token=false") {
+	if got := call(s, "k8s_kubeconfig", map[string]any{"cluster_id": testID}); !strings.Contains(got, "embed_token=false") {
 		t.Errorf("k8s_kubeconfig (default embed) over HTTP: %s", got)
 	}
 	// Without the token the original handler runs (and fails on the
 	// missing engine, not on the policy).
-	if got := call(s, "k8s_kubeconfig", map[string]any{"cluster_id": "c", "embed_token": false}); strings.Contains(got, "allow-secret-export") {
+	if got := call(s, "k8s_kubeconfig", map[string]any{"cluster_id": testID, "embed_token": false}); strings.Contains(got, "allow-secret-export") {
 		t.Errorf("k8s_kubeconfig embed_token=false refused: %s", got)
 	}
 
 	allowed := newTestServer(t)
 	allowed.restrictForHTTP(true)
-	if got := call(allowed, "cert_private_key", map[string]any{"certificate_id": "c"}); strings.Contains(got, "allow-secret-export") {
+	if got := call(allowed, "cert_private_key", map[string]any{"certificate_id": testID}); strings.Contains(got, "allow-secret-export") {
 		t.Errorf("cert_private_key with --allow-secret-export refused: %s", got)
 	}
-	if got := call(allowed, "k8s_kubeconfig", map[string]any{"cluster_id": "c"}); strings.Contains(got, "allow-secret-export") {
+	if got := call(allowed, "k8s_kubeconfig", map[string]any{"cluster_id": testID}); strings.Contains(got, "allow-secret-export") {
 		t.Errorf("k8s_kubeconfig with --allow-secret-export refused: %s", got)
 	}
 }
@@ -419,9 +420,9 @@ func TestHTTPPolicy_KubeBinariesMissing(t *testing.T) {
 	// Each with its own arguments: an argument a tool does not take is the
 	// check of the arguments' USAGE first (G13-1).
 	for tool, args := range map[string]map[string]any{
-		"k8s_kubectl": {"cluster_id": "c", "args": "get pods"},
-		"k8s_apply":   {"cluster_id": "c", "manifest": "x"},
-		"k8s_helm":    {"cluster_id": "c", "action": "list"},
+		"k8s_kubectl": {"cluster_id": "00000000-0000-4000-8000-000000000001", "args": "get pods"},
+		"k8s_apply":   {"cluster_id": "00000000-0000-4000-8000-000000000001", "manifest": "x"},
+		"k8s_helm":    {"cluster_id": "00000000-0000-4000-8000-000000000001", "action": "list"},
 	} {
 		text, isErr := s.handlers[tool](context.Background(), args)
 		if !isErr || !strings.Contains(text, "not available in this mode") {

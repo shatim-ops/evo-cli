@@ -344,9 +344,12 @@ func (s *Registry) handleKafkaSpecs(ctx context.Context, args map[string]any) (s
 		return errResult(err), true
 	}
 	versionID := stringArg(args, "version_id")
+	versionName := ""
 	if versionID == "" {
 		if vers, e := cli.ListVersions(ctx, kafkaQuery()); e == nil && len(vers) > 0 {
-			versionID, _ = vers[len(vers)-1]["id"].(string)
+			last := vers[len(vers)-1]
+			versionID, _ = last["id"].(string)
+			versionName, _ = last["name"].(string)
 		}
 	}
 	zoneID, zone, err := dbaasZone(ctx, eng, stringArg(args, "zone"))
@@ -359,6 +362,9 @@ func (s *Registry) handleKafkaSpecs(ctx context.Context, args map[string]any) (s
 	}
 	out, trunc := compactSpecs(items, specMenuCap)
 	res := map[string]any{"resolved_version_id": versionID, "availability_zone": zone, "specifications": out}
+	if versionName != "" {
+		res["resolved_version_name"] = versionName
+	}
 	if trunc > 0 {
 		res["specifications_truncated"] = trunc
 	}
@@ -425,7 +431,9 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 		}
 		return answered(needSpecResult("kafka_specs", specArg, cpu, ram, out)), nil
 	}
+	versionName := dbaasVersionName(vers, versionID)
 	specID, _ := spec["id"].(string)
+	specName, _ := spec["name"].(string)
 
 	storage, err := specStorage(args, "storage_gib", spec, 40)
 	if err != nil {
@@ -444,6 +452,12 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 		// then a broker and a controller, and the mode cannot be changed
 		// after the creation — the preview names it (axis 4).
 		"controllers": "combined"}
+	if versionName != "" {
+		willCreate["version_name"] = versionName
+	}
+	if specName != "" {
+		willCreate["specification_name"] = specName
+	}
 	if subnetName != "" {
 		willCreate["subnet_name"] = subnetName
 	}
@@ -451,7 +465,7 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 		"kafka_create создаёт ПЛАТНЫЙ кластер Managed Kafka (асинхронно, несколько минут)."),
 		"will_create": willCreate,
 		"preview": willPreview(engine.ResourceKafka, name, zone, willCreate,
-			[]string{"version_id", "cpu", "memory_gb", "storage_gib", "brokers", "subnet_id", "subnet_name", "ui_enabled",
+			[]string{"version_id", "version_name", "specification_name", "cpu", "memory_gb", "storage_gib", "brokers", "subnet_id", "subnet_name", "ui_enabled",
 				"cruise_control_enabled", "cruise_control_rebalance_auto_enabled", "controllers"}, brokersNote)}
 	if brokersNote != "" {
 		out["warning"] = brokersNote
@@ -482,6 +496,17 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 		s.goingOn(ctx, out, "kafka_operation", op.ID, op.ResourceID, nil)
 		return toJSON(out), false
 	}}, nil
+}
+
+// dbaasVersionName returns the display name of version id in vers, or "".
+func dbaasVersionName(vers []map[string]any, id string) string {
+	for _, v := range vers {
+		if vid, _ := v["id"].(string); vid == id {
+			name, _ := v["name"].(string)
+			return name
+		}
+	}
+	return ""
 }
 
 // kafkaBrokers is the broker count of kafka_create: the argument, else the

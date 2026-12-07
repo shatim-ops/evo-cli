@@ -259,7 +259,7 @@ func TestPreviewProject_ConfirmedCallReadsNothingMore(t *testing.T) {
 		{"pg_delete", "id", []string{
 			"GET postgresql.api.cloud.ru/v1/clusters/" + resForeign,
 			"DELETE postgresql.api.cloud.ru/v1/clusters/" + resForeign,
-			"GET postgresql.api.cloud.ru/v1/operations/op-new",
+			"GET postgresql.api.cloud.ru/v1/operations/" + opNew,
 		}},
 		{"cert_renew", "certificate_id", []string{
 			"POST certificatemanager.api.cloud.ru/v1/certificate/" + resForeign + ":renew",
