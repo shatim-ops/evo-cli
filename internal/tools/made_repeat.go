@@ -808,19 +808,18 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 }
 
 // forgetDeletedMade takes away the files of creates going on whose resource the
-// delete tool name, called with args, answered gone: the repeat of such a
+// delete tool name, called with args, confirmed deleted: the repeat of such a
 // create would wait on what is no more (A19-8, #2428). A file names its
 // resource by the id the platform gave (madeCall.ID). «deleted» is the
 // platform's word that it took the delete: the file goes at once.
-// «already_deleted» is a read that found nothing, and within madeListGrace
-// of the create that is the list's lag as much as a resource gone — the
-// file stays, or the repeat of the create would send a second, paid one
-// (A19-47; madeGone keeps the same bound for the repeat's own read).
+// «already_deleted» is only a read that found nothing, which does not prove
+// that an ongoing create operation has finished even past madeListGrace: the
+// receipt stays and repeatOfMade checks the operation or read on the next
+// repeat so no second billable create is sent while creation is still running.
 func forgetDeletedMade(root, name string, args map[string]any, answer string, owned func(string) bool) {
 	d := decls[name].Delete
 	id := stringArg(args, d.arg)
-	st := answerStatus(answer)
-	if d.arg == "" || id == "" || (st != "deleted" && st != "already_deleted") {
+	if d.arg == "" || id == "" || answerStatus(answer) != "deleted" {
 		return
 	}
 	dir := MadeDir(root)
@@ -841,9 +840,6 @@ func forgetDeletedMade(root, name string, args map[string]any, answer string, ow
 			continue
 		}
 		if decls[mc.Tool].Created.delete != name {
-			continue
-		}
-		if st == "already_deleted" && clock.Now().Sub(mc.StartedAt) <= madeListGrace {
 			continue
 		}
 		forgetMadeOf(intent.Dir(root), file)

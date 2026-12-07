@@ -655,11 +655,14 @@ func (in Intent) snapshotOwner(file string) (Intent, error) {
 // When sameProject is set, cleanup requires an admitted project and a known
 // matching key. A nil predicate preserves unrestricted settlement.
 func Settle(dir string, done Intent, out history.Outcome, sameProject func(string) bool) (kept []Intent) {
-	if out.CleanupPending || (done.Name == "" && done.Target == "") {
+	if out.CleanupPending || (done.Name == "" && done.Target == "" && done.AcceptedID == "") {
 		return nil
 	}
 	for _, in := range PendingFor(dir, sameProject) {
 		if in.ID == done.ID || in.Tool != done.Tool || (sameProject == nil && in.ProjectID != done.ProjectID) {
+			continue
+		}
+		if in.AcceptedID != "" && done.AcceptedID != "" && in.AcceptedID != done.AcceptedID {
 			continue
 		}
 		if in.Print != "" {
@@ -672,7 +675,12 @@ func Settle(dir string, done Intent, out history.Outcome, sameProject func(strin
 				in.Parties != nil && done.Parties != nil && !slices.Equal(in.Parties, done.Parties) {
 				continue
 			}
-		} else if in.Name != done.Name || in.Target != done.Target {
+			// A tool that names no resource in its arguments (such as deploy)
+			// settles only an earlier identical call without a distinct target.
+			if done.Name == "" && done.Target == "" && (in.Name != "" || in.Target != "") {
+				continue
+			}
+		} else if (done.Name == "" && done.Target == "") || in.Name != done.Name || in.Target != done.Target {
 			continue
 		}
 		if in.Key.Other(done.Key) || (sameProject != nil && !in.SameMaker(done.Key, done.KeyFingerprint)) {

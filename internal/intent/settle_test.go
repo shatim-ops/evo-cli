@@ -183,3 +183,40 @@ func TestPrint_OfTheRecordNotOfTheArgumentsAlone(t *testing.T) {
 		t.Errorf("the file of the record: %v, %v", info.Mode().Perm(), err)
 	}
 }
+
+func TestSettle_AcceptedIDDistinguishesNamelessCreates(t *testing.T) {
+	key := &state.Maker{KeyID: "k"}
+	canon := []byte(`{}`)
+	t0 := time.Date(2026, 11, 14, 10, 0, 0, 0, time.UTC)
+	gone := deadPID(t)
+	dir := Dir(t.TempDir())
+	mine, err := Open(dir, Intent{Tool: "deploy", ProjectID: "p", Key: key, PID: gone, StartedAt: t0, Canon: canon, AcceptedID: "vm-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := Open(dir, Intent{Tool: "deploy", ProjectID: "p", Key: key, PID: gone, StartedAt: t0, Canon: canon, AcceptedID: "vm-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A refusal with no accepted resource ID settles neither record.
+	refused, err := Open(dir, Intent{Tool: "deploy", ProjectID: "p", Key: key, PID: os.Getpid(), StartedAt: t0.Add(time.Minute), Canon: canon})
+	if err != nil {
+		t.Fatal(err)
+	}
+	Close(refused, history.Outcome{Result: history.Error})
+	Settle(dir, refused, history.Outcome{Result: history.Unknown}, nil)
+	if len(Pending(dir)) != 2 {
+		t.Fatalf("refusal without resource ID settled nameless creates: %+v", Pending(dir))
+	}
+	// A successful retry for vm-1 closes only vm-1 and leaves vm-2 open.
+	done, err := Open(dir, Intent{Tool: "deploy", ProjectID: "p", Key: key, PID: os.Getpid(), StartedAt: t0.Add(2 * time.Minute), Canon: canon, AcceptedID: "vm-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	Close(done, history.Outcome{Result: history.Found, ResourceID: "vm-1"})
+	Settle(dir, done, history.Outcome{Result: history.Found, ResourceID: "vm-1"}, nil)
+	left := Pending(dir)
+	if len(left) != 1 || left[0].ID != other.ID || left[0].ID == mine.ID {
+		t.Fatalf("pending = %+v, want only %s (vm-2)", left, other.ID)
+	}
+}

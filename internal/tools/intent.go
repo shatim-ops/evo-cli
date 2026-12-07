@@ -131,6 +131,9 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			rec.Parties = r.partiesOf(ctx, name, args)
 		}
 		out := historyOutcome(name, args, answer)
+		if c, isCreate := createdOf(name); isCreate && c.id != "" && out.ResourceID != "" {
+			rec.AcceptedID = out.ResourceID
+		}
 		if networkCreate(name) {
 			rec.AcceptedID, rec.AcceptedOperation = out.ResourceID, out.OperationID
 			rec.OperationMAC = networkReceipt(rec).operationMAC(eng)
@@ -196,7 +199,137 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			return // Earlier sends are closed only by observed evidence or a redeemed decision.
 		}
 		intent.Settle(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
+		r.settleCreatedByDelete(dir, rec, args, out, eng)
 	}, nil
+}
+
+// settleCreatedByDelete closes earlier cut create intents of the same target
+// once its declared delete (Decl.Created.delete) finishes deleting the resource.
+// An already_deleted answer, a partial/pending cleanup, or a delete that skips
+// releasing resources the create may have made (release_ip=false) leaves open
+// create records intact so no billed remainder is hidden.
+func (r *Registry) settleCreatedByDelete(dir string, done intent.Intent, args map[string]any, out history.Outcome, eng *engine.Engine) {
+	d, isDelete := deleteOf(done.Tool)
+	if !isDelete || out.Result != history.Deleted || out.CleanupPending || out.ResourceID == "" {
+		return
+	}
+	if release, given := args["release_ip"].(bool); given && !release {
+		return
+	}
+	deleteProject := done.ProjectID
+	if deleteProject == "" && eng != nil {
+		deleteProject = eng.Config.ProjectID
+	}
+	sameProject := r.sameRecordProject(deleteProject)
+	var eligible []intent.Intent
+	var needJournal []intent.Intent
+	for _, in := range intent.PendingFor(dir, sameProject) {
+		c, isCreate := createdOf(in.Tool)
+		if !isCreate || c.delete != done.Tool {
+			continue
+		}
+		if in.ID == done.ID || in.StartedAt.After(done.StartedAt) || in.Held || in.InFlight() {
+			continue
+		}
+		if sameProject == nil {
+			if in.ProjectID != "" {
+				if projectscope.Canonical(in.ProjectID) != projectscope.Canonical(deleteProject) {
+					continue
+				}
+			} else if done.ProjectID != "" {
+				continue
+			}
+		}
+		if (in.Key != nil && done.Key == nil) || (in.Print != "" && in.Key == nil) ||
+			in.Key.Other(done.Key) || in.DifferentMaker(done.Key, done.KeyFingerprint) ||
+			(sameProject != nil && !in.SameMaker(done.Key, done.KeyFingerprint)) {
+			continue
+		}
+		eligible = append(eligible, in)
+		if c.arg == "" && c.id != "" && in.AcceptedID == "" && !targetMatchesCreateID(in.Target, c, d, out.ResourceID) {
+			needJournal = append(needJournal, in)
+		}
+	}
+	if len(eligible) == 0 {
+		return
+	}
+	var journalIDs map[string]string
+	if len(needJournal) > 0 {
+		journalIDs = r.recordedCreateIDs(dir, needJournal)
+	}
+	settled := settledOf(out)
+	for _, in := range eligible {
+		c, _ := createdOf(in.Tool)
+		if createMatchesDeleted(in, c, d, out, journalIDs[in.ID]) {
+			intent.Close(in, settled)
+		}
+	}
+}
+
+func targetMatchesCreateID(target string, c created, d deleteTarget, id string) bool {
+	arg, got, ok := strings.Cut(target, "=")
+	if !ok || got == "" || got != id {
+		return false
+	}
+	return arg == d.arg || (!strings.Contains(c.id, ".") && arg == c.id)
+}
+
+func createMatchesDeleted(in intent.Intent, c created, d deleteTarget, out history.Outcome, journalID string) bool {
+	if out.ResourceID == "" {
+		return false
+	}
+	if c.arg != "" {
+		if in.Name == "" || in.Name != out.ResourceID {
+			return false
+		}
+		if d.parent != "" || out.Parent != "" {
+			return out.Parent != "" && in.Target == out.Parent
+		}
+		return true
+	}
+	if c.id == "" {
+		return false
+	}
+	if in.AcceptedID != "" {
+		return in.AcceptedID == out.ResourceID
+	}
+	if targetMatchesCreateID(in.Target, c, d, out.ResourceID) {
+		return true
+	}
+	return journalID != "" && journalID == out.ResourceID
+}
+
+// recordedCreateIDs looks up the unique unknown-outcome ResourceID recorded in
+// the journal for each open create intent whose ID was not stored on the intent
+// file itself (e.g. a call killed after recordAcceptedVM).
+func (r *Registry) recordedCreateIDs(dir string, pending []intent.Intent) map[string]string {
+	records := make(map[string]intent.Intent, len(pending))
+	projects := make(map[string]bool, len(pending))
+	for _, in := range pending {
+		records[in.ID] = in
+		projects[projectscope.Canonical(in.ProjectID)] = true
+	}
+	j, err := history.ReadSelected(history.DirOf(dir), r.historyCheck, func(p string) bool {
+		return projects[projectscope.Canonical(p)]
+	})
+	if err != nil {
+		return nil
+	}
+	ids := make(map[string]string, len(pending))
+	for _, line := range j.Lines {
+		in, ok := records[line.IntentID]
+		if !ok || line.Tool != in.Tool || line.Outcome != history.Unknown || line.ResourceID == "" ||
+			projectscope.Canonical(line.ProjectID) != projectscope.Canonical(in.ProjectID) ||
+			line.Key.Other(in.Key) || (in.KeyFingerprint != "" && line.KeyFingerprint != "" && line.KeyFingerprint != in.KeyFingerprint) {
+			continue
+		}
+		if prev, exists := ids[in.ID]; exists && prev != line.ResourceID {
+			ids[in.ID] = ""
+		} else {
+			ids[in.ID] = line.ResourceID
+		}
+	}
+	return ids
 }
 
 func listsCreatedVM(tool string) bool {
@@ -1320,7 +1453,7 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note strin
 		where += i18n.Tf(", zone %s", ", зона %s", quoteCloud(in.Zone))
 	}
 	// A call on an existing resource is named by its id (Target).
-	name := firstNonEmptyStr(displayIntentName(in.Tool, in.Name), in.Target)
+	name := firstNonEmptyStr(displayIntentName(in.Tool, in.Name), in.Target, in.AcceptedID)
 	if name == "" {
 		name = i18n.T("(no name)", "(без имени)")
 	} else {
