@@ -461,7 +461,7 @@ func addRule(rec *state.DeploymentRecord, r state.SGRule) {
 func GroupOnlyNote(g GroupOnlyPort) string {
 	return i18n.Tf(
 		"port %s is NOT open to the source asked for: a rule lets it in only from another security group (list_security_groups with rules=true names it) — no rule created; to open it, ask the person and add the rule with sg_rule_create",
-		"порт %s НЕ открыт для запрошенного источника: правило пускает его только из другой группы безопасности (список правил: evo vpc sgs) — правило не создавалось; чтобы открыть его, спросите человека и добавьте правило через evo vpc sg-rule-create",
+		"порт %s НЕ открыт для запрошенного источника: правило пускает его только из другой группы безопасности (список правил: evo vpc security-groups --rules) — правило не создавалось; чтобы открыть его, спросите человека и добавьте правило через evo vpc sg-rule-create",
 		g.Port,
 	)
 }

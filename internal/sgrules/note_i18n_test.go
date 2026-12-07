@@ -39,6 +39,7 @@ func TestOpenResult_NoteLanguage(t *testing.T) {
 		"открыты порты 80",
 		"уже открыты 443",
 		"порт 8080 НЕ открыт для запрошенного источника",
+		"evo vpc security-groups --rules",
 		"не удалось открыть 9090",
 		"ID правила для 8443 неизвестен",
 	} {
@@ -47,6 +48,7 @@ func TestOpenResult_NoteLanguage(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{
+		"evo vpc sgs",
 		"opened ports",
 		"already open",
 		"is NOT open",
