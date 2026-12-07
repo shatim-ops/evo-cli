@@ -151,8 +151,29 @@ func tAccountHint() string {
 	return i18n.Tf("It will be created, or the existing one reused. After you sign out of %s, the account remains and the role expires at the end of its term",
 		"Будет создан или использован уже созданный. После выхода из %s аккаунт останется, а роль истечет в свой срок", product.PageName)
 }
+
+// tPlanKey is the new access key's term in the consent plan, shown
+// separately from the shared role's term.
+func tPlanKey(until string) string {
+	return i18n.Tf("New key — until %s; ", "Новый ключ — до %s; ", until)
+}
+
+// tPlanRole is the shared role's term in the consent plan when it follows
+// the chosen key validity.
 func tPlanRole(role, until string) string {
-	return i18n.Tf("Role %s and the access key — until %s", "Роль %s и ключ доступа — до %s", role, until)
+	return i18n.Tf("shared role %s — until %s", "общая роль %s — до %s", role, until)
+}
+
+// tPlanExistingRole is the shared role's actual term in the consent plan
+// when the existing account already holds it for longer than the new key
+// (or with no end date) and this sign-in will not shorten or change it.
+func tPlanExistingRole(role, until string, unbounded bool) string {
+	if unbounded {
+		return i18n.Tf("shared role %s is already valid %s (this sign-in will not change it)",
+			"общая роль %s уже действует %s (этот вход ее не изменит)", role, until)
+	}
+	return i18n.Tf("shared role %s is already valid until %s (this sign-in will not shorten it)",
+		"общая роль %s уже действует до %s (этот вход ее не сократит)", role, until)
 }
 
 // tPlanReplace: only when the profile holds a key of evo login, which the
@@ -205,6 +226,17 @@ func tDoneAccount(account, project string, reused bool) string {
 // tDoneRole: role is tRoleTerm, the role's actual term (A18-26).
 func tDoneRole(name, role string) string {
 	return i18n.Tf("Role %s — %s", "Роль %s — %s", name, role)
+}
+
+// tDoneRoleKept notes on the result page when the account's shared role was
+// already longer than the new key (or unbounded) and was left unchanged.
+func tDoneRoleKept(unbounded bool) string {
+	if unbounded {
+		return i18n.T(" (shared role of the account — unchanged by this sign-in)",
+			" (общая роль аккаунта — этим входом не изменена)")
+	}
+	return i18n.T(" (shared role of the account, longer than the new key — unchanged by this sign-in)",
+		" (общая роль аккаунта, длиннее нового ключа — этим входом не изменена)")
 }
 
 // tDoneKey is the key in its profile; with the previous key deleted, it
@@ -398,15 +430,33 @@ func tPreselectOtherProfile(from, to string) string {
 		"Проект отмечен по профилю evo «%s», а ключ сохранится в профиль «%s»: проверьте, тот ли проект выбран", from, to)
 }
 
-// The result in the terminal (internal/cli): the dates are the role's
-// actual term (conclusion 26.2).
+// The result in the terminal (internal/cli): the dates are the key's and
+// the role's actual terms (conclusion 26.2).
 func TSignedInCLI(keyID, account, project, profile string, until time.Time) string {
-	return i18n.Tf("Access granted: the key %s of %s in the project %s is saved to the profile “%s”, valid until %s",
-		"Доступ выдан: ключ %s аккаунта %s в проекте %s записан в профиль «%s», действует до %s",
+	return i18n.Tf("Access granted: the new key %s of %s in the project %s is saved to the profile “%s”, key valid until %s",
+		"Доступ выдан: новый ключ %s аккаунта %s в проекте %s записан в профиль «%s», срок ключа — до %s",
 		keyID, account, project, profile, day(until))
 }
 func TResultRole(until time.Time, unbounded bool) string {
 	return i18n.Tf("The role “%s” is valid %s", "Роль «%s» действует %s", auth.LoginRoleDisplayName, tRoleTerm(until, unbounded))
+}
+
+// TResultRoleForKey names the shared role's term in the CLI result,
+// distinguishing it from the new key's term and explicitly noting when an
+// existing longer or unbounded role was left unchanged by this sign-in.
+func TResultRoleForKey(account string, roleUntil time.Time, roleUnbounded bool, keyUntil time.Time, roleKept bool) string {
+	base := TResultRole(roleUntil, roleUnbounded)
+	switch {
+	case roleUnbounded:
+		return base + i18n.Tf(" (shared role of account %s — unchanged by this sign-in)",
+			" (общая роль аккаунта %s — этим входом не изменена)", account)
+	case roleKept || roleLongerThanKey(roleUntil, false, keyUntil):
+		return base + i18n.Tf(" (shared role of account %s, longer than the new key — unchanged by this sign-in)",
+			" (общая роль аккаунта %s, длиннее нового ключа — этим входом не изменена)", account)
+	default:
+		return base + i18n.Tf(" (shared role of account %s)",
+			" (общая роль аккаунта %s)", account)
+	}
 }
 func TResultReused(account, previousKey string) string {
 	if previousKey == "" {

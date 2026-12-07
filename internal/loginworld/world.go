@@ -100,14 +100,15 @@ type Variant struct {
 	// TokenDrop: the exchange of the code is cut — the connection closes
 	// after the code is used, with no answer (a network break, R3-09).
 	TokenDrop     bool
-	BadIDToken    string // "iss", "aud", "nonce", "sig", "exp": the ID token fails that check
-	Denied        bool   // evaluate and bulk-evaluate: accessGranted false
-	AccountExists bool   // the project already has the account evo (step 13)
-	Conflict409   bool   // POST serviceAccounts: 409, the account appears in the list
-	Perm          Perm   // the account evo exists and holds the role (step 15)
-	PermForbidden bool   // permissions: 403
-	RoleCollision bool   // POST permissions by roleName: 400, by roleId: created
-	AccountLimit  bool   // the project has 10 service accounts, and IAM refuses one more
+	BadIDToken    string        // "iss", "aud", "nonce", "sig", "exp": the ID token fails that check
+	Denied        bool          // evaluate and bulk-evaluate: accessGranted false
+	AccountExists bool          // the project already has the account evo (step 13)
+	Conflict409   bool          // POST serviceAccounts: 409, the account appears in the list
+	Perm          Perm          // the account evo exists and holds the role (step 15)
+	PermExpiresIn time.Duration // when > 0, seeds account evo with a role expiring in this duration
+	PermForbidden bool          // permissions: 403
+	RoleCollision bool          // POST permissions by roleName: 400, by roleId: created
+	AccountLimit  bool          // the project has 10 service accounts, and IAM refuses one more
 	// OtherAccounts: the project has this many accounts of others, and IAM
 	// still creates one more (acceptance C2.1, 06.11: 20, then 18 — no
 	// limit of 10 on the platform).
@@ -274,19 +275,21 @@ func New(t testing.TB, v Variant) *World {
 	for i := 0; i < v.OrgAccounts; i++ {
 		w.addAccount(fmt.Sprintf("org-%d", i), "").Org = true
 	}
-	if v.AccountExists || v.Conflict409 || v.KeyLimit || v.Perm != PermNone {
+	if v.AccountExists || v.Conflict409 || v.KeyLimit || v.Perm != PermNone || v.PermExpiresIn > 0 {
 		a := w.addAccount("evo", "evo login, earlier")
 		if v.Conflict409 {
 			a.Name = "" // hidden from the first list, shown after the 409
 		}
 		// The account holds the role from an earlier login: a day left, or
 		// a year — shorter or longer than any key of 7, 30 or 90 days.
-		switch v.Perm {
-		case PermShorter:
+		switch {
+		case v.PermExpiresIn > 0:
+			w.seedPermission(a.ID, time.Now().Add(v.PermExpiresIn))
+		case v.Perm == PermShorter:
 			w.seedPermission(a.ID, time.Now().Add(24*time.Hour))
-		case PermLonger:
+		case v.Perm == PermLonger:
 			w.seedPermission(a.ID, time.Now().Add(365*24*time.Hour))
-		case PermForever:
+		case v.Perm == PermForever:
 			w.seedPermission(a.ID, time.Time{})
 		}
 	}

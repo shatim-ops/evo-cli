@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
@@ -59,6 +60,7 @@ func showWhoami(p *output.Printer, text string) error {
 		Profile         string    `json:"profile"`
 		KeyID           string    `json:"key_id"`
 		CredentialsFrom string    `json:"credentials_from"`
+		ServiceAccount  string    `json:"service_account"`
 		ProjectID       string    `json:"project_id"`
 		ProjectFrom     string    `json:"project_from"`
 		TokenExpiresAt  time.Time `json:"token_expires_at"`
@@ -87,9 +89,19 @@ func showWhoami(p *output.Printer, text string) error {
 	} else {
 		project += i18n.T(" (from ", " (источник: ") + a.ProjectFrom + ")"
 	}
+	account := a.ServiceAccount
+	if account == "" && a.CredentialsFrom == config.OriginProfile && a.Profile != "" {
+		if _, creds, found, err := config.LoadProfile(a.Profile); err == nil && found &&
+			creds.Login != nil && creds.KeyID != "" && config.MaskKeyID(creds.KeyID) == a.KeyID {
+			account = creds.Login.AccountName()
+		}
+	}
 	w := p.Writer()
 	fmt.Fprintf(w, i18n.T("Profile:     %s\n", "Профиль:     %s\n"), a.Profile)
 	fmt.Fprintf(w, i18n.T("Key ID:      %s (from %s)\n", "Key ID:      %s (источник: %s)\n"), a.KeyID, a.CredentialsFrom)
+	if account != "" {
+		fmt.Fprintf(w, i18n.T("Account:     %s\n", "Аккаунт:     %s\n"), formatAccountName(account))
+	}
 	fmt.Fprintf(w, i18n.T("Project ID:  %s\n", "Проект:      %s\n"), project)
 	fmt.Fprintf(w, i18n.T("Projects:    %s\n", "Проекты:     %s\n"), scope)
 	fmt.Fprintf(w, i18n.T("Token:       valid until %s (%s left, %s)\n", "Токен:       действует до %s (осталось %s, %s)\n"),
@@ -144,3 +156,13 @@ func tokenSourceText(s string) string {
 
 // notSet stands for an empty project ID.
 func notSet() string { return i18n.T("(not set)", "(не задан)") }
+
+func formatAccountName(name string) string {
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			continue
+		}
+		return strconv.Quote(name)
+	}
+	return name
+}

@@ -64,15 +64,35 @@ type Credentials struct {
 // term names an expired key on a 401 (R-26). It belongs to KeyID: a key
 // set any other way drops it (ForKey).
 type LoginKey struct {
-	ServiceAccountID string `yaml:"service_account_id"`
-	AccessKeyID      string `yaml:"access_key_id"`
-	KeyExpiresAt     string `yaml:"key_expires_at,omitempty"`
-	CustomerID       string `yaml:"customer_id,omitempty"`
-	Role             string `yaml:"role,omitempty"`
-	LoggedInAs       string `yaml:"logged_in_as,omitempty"`
-	LoginAt          string `yaml:"login_at,omitempty"`
-	Audience         string `yaml:"audience,omitempty"`
-	AudienceBinding  string `yaml:"audience_binding,omitempty"`
+	ServiceAccountID   string `yaml:"service_account_id"`
+	ServiceAccountName string `yaml:"service_account_name,omitempty"`
+	AccessKeyID        string `yaml:"access_key_id"`
+	KeyExpiresAt       string `yaml:"key_expires_at,omitempty"`
+	CustomerID         string `yaml:"customer_id,omitempty"`
+	Role               string `yaml:"role,omitempty"`
+	LoggedInAs         string `yaml:"logged_in_as,omitempty"`
+	LoginAt            string `yaml:"login_at,omitempty"`
+	Audience           string `yaml:"audience,omitempty"`
+	AudienceBinding    string `yaml:"audience_binding,omitempty"`
+}
+
+// AccountName returns the service account name recorded for this login key,
+// falling back to the standard evo login account for the recorded audience
+// on profiles written before service_account_name was persisted.
+func (k *LoginKey) AccountName() string {
+	if k == nil {
+		return ""
+	}
+	if k.ServiceAccountName != "" {
+		return k.ServiceAccountName
+	}
+	switch k.Audience {
+	case "agent":
+		return "evo-agent"
+	case "me":
+		return "evo"
+	}
+	return ""
 }
 
 // BindLoginAudience records the choice made in the browser for this profile

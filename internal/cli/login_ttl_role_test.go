@@ -1,0 +1,329 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/url"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/login"
+	"github.com/shatim-ops/evo-cli/internal/loginworld"
+	"github.com/shatim-ops/evo-cli/internal/output"
+)
+
+// grantingWorldWithPages points evo login at the fake world and returns a
+// function that waits for the browser goroutine and returns the consent and
+// done pages served during the run.
+func grantingWorldWithPages(t *testing.T, v loginworld.Variant, aud login.Audience, days string) (*loginworld.World, func() (consent, done string)) {
+	t.Helper()
+	v.AnyLoopbackPort = true
+	w := loginworld.New(t, v)
+	oldCfg, oldOpen, oldIAM := loginConfig, openBrowser, auth.IAMEndpoint
+	t.Cleanup(func() { loginConfig, openBrowser, auth.IAMEndpoint = oldCfg, oldOpen, oldIAM })
+	auth.IAMEndpoint = w.URL + "/api/v1/auth/token"
+	loginConfig = func(say func(string, string), open func(string) error) login.Config {
+		c := login.Default(say, open)
+		c.Issuer, c.OrgBase, c.AdminBase, c.KeyToken = w.Issuer, w.URL, w.URL, w.URL+"/api/v1/auth/token"
+		c.Trusted = func(u string) bool { return strings.HasPrefix(u, w.URL+"/") }
+		c.HTTP = w.Client()
+		c.Ports = []int{0}
+		return c
+	}
+	stateRe := regexp.MustCompile(`name="state" value="([^"]+)"`)
+	consentRe := regexp.MustCompile(`name="consent" value="([^"]+)"`)
+	var consentPage, donePage string
+	finished := make(chan struct{})
+	openBrowser = func(authURL string) error {
+		go func() {
+			defer close(finished)
+			c := w.Client()
+			resp, err := c.Get(authURL)
+			if err != nil {
+				return
+			}
+			resp.Body.Close()
+			cb, _ := url.Parse(resp.Header.Get("Location"))
+			resp, err = c.Get(cb.String())
+			if err != nil {
+				return
+			}
+			page, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			consentPage = string(page)
+			m, tok := stateRe.FindSubmatch(page), consentRe.FindSubmatch(page)
+			if m == nil || tok == nil {
+				return
+			}
+			r, err := c.PostForm("http://"+cb.Host+"/grant", url.Values{
+				"state": {string(m[1])}, "consent": {string(tok[1])},
+				"project": {loginworld.Project}, "audience": {string(aud)}, "ttl": {days},
+			})
+			if err == nil {
+				b, _ := io.ReadAll(r.Body)
+				r.Body.Close()
+				donePage = string(b)
+			}
+		}()
+		return nil
+	}
+	return w, func() (string, string) {
+		<-finished
+		return consentPage, donePage
+	}
+}
+
+func TestLoginCLI_ShortKeyWithLongerExistingRole_TextAndJSON(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	for _, tc := range []struct {
+		lang               string
+		wantPreviewNoCut   string
+		wantKeyLabel       string
+		wantRoleUnchanged  string
+		wantSharedAccount  string
+		wantNoFalseWarning string
+	}{
+		{
+			lang:               i18n.RU,
+			wantPreviewNoCut:   "этот вход ее не сократит",
+			wantKeyLabel:       "срок ключа — до ",
+			wantRoleUnchanged:  "длиннее нового ключа — этим входом не изменена",
+			wantSharedAccount:  "общая роль аккаунта evo",
+			wantNoFalseWarning: "этим входом не изменена",
+		},
+		{
+			lang:               i18n.EN,
+			wantPreviewNoCut:   "this sign-in will not shorten it",
+			wantKeyLabel:       "key valid until ",
+			wantRoleUnchanged:  "longer than the new key — unchanged by this sign-in",
+			wantSharedAccount:  "shared role of account evo",
+			wantNoFalseWarning: "unchanged by this sign-in",
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+
+			// 1. Text mode: short 7d key with longer 30d existing role on account evo.
+			setupCLI(t)
+			w, pages := grantingWorldWithPages(t, loginworld.Variant{PermExpiresIn: 30 * 24 * time.Hour}, login.ForMe, "7")
+			code, stdout, stderr := runCLI(t, "", "login", "--for", "me", "--key-ttl", "7d")
+			consentHTML, doneHTML := pages()
+			if code != 0 {
+				t.Fatalf("login text exit %d\n%s\n%s", code, stdout, stderr)
+			}
+			for _, sec := range w.Secrets() {
+				if strings.Contains(stdout+stderr+consentHTML+doneHTML, sec) {
+					t.Fatalf("secret leaked: %q", sec)
+				}
+			}
+			keys := w.Keys()
+			perms := w.Permissions()
+			if len(keys) != 1 || len(perms) != 1 {
+				t.Fatalf("unexpected cloud state: keys=%d perms=%d", len(keys), len(perms))
+			}
+			keyDay := keys[0].ExpiredAt.Local().Format("02.01.2006")
+			roleDay := perms[0].ExpiresAt.Local().Format("02.01.2006")
+			if keyDay == roleDay {
+				t.Fatalf("expected distinct key (%s) and role (%s) dates", keyDay, roleDay)
+			}
+
+			// Preview page distinguishes key and role dates and states role won't be shortened.
+			for _, want := range []string{keyDay, roleDay, tc.wantPreviewNoCut} {
+				if !strings.Contains(consentHTML, want) {
+					t.Errorf("consent preview lacks %q", want)
+				}
+			}
+			// CLI result distinguishes new key expiry from longer unchanged shared role.
+			out := stdout + stderr
+			for _, want := range []string{tc.wantKeyLabel + keyDay, roleDay, tc.wantSharedAccount, tc.wantRoleUnchanged} {
+				if !strings.Contains(out, want) {
+					t.Errorf("CLI result lacks %q:\n%s", want, out)
+				}
+			}
+			// Saved profile records service_account_name so whoami can display it.
+			_, creds, found, err := config.LoadProfile("default")
+			if err != nil || !found || creds.Login == nil || creds.Login.ServiceAccountName != "evo" {
+				t.Fatalf("saved profile login metadata: found=%v err=%v login=%+v", found, err, creds.Login)
+			}
+
+			// 2. JSON mode: additive role_unchanged=true alongside distinct key_expires_at and role_expires_at.
+			setupCLI(t)
+			wJSON, jsonPages := grantingWorldWithPages(t, loginworld.Variant{PermExpiresIn: 30 * 24 * time.Hour}, login.ForMe, "7")
+			code, stdout, stderr = runCLI(t, "", "--json", "login", "--for", "me", "--key-ttl", "7d")
+			_, _ = jsonPages()
+			if code != 0 {
+				t.Fatalf("login --json exit %d\n%s\n%s", code, stdout, stderr)
+			}
+			for _, sec := range wJSON.Secrets() {
+				if strings.Contains(stdout+stderr, sec) {
+					t.Fatalf("secret leaked in JSON mode: %q", sec)
+				}
+			}
+			var got map[string]any
+			if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+				t.Fatalf("invalid JSON %q: %v", stdout, err)
+			}
+			if got["service_account"] != "evo" || got["reused_account"] != true || got["role_unbounded"] != false || got["role_unchanged"] != true {
+				t.Errorf("unexpected JSON flags: %s", stdout)
+			}
+			keyExp, err1 := time.Parse(time.RFC3339, got["key_expires_at"].(string))
+			roleExp, err2 := time.Parse(time.RFC3339, got["role_expires_at"].(string))
+			if err1 != nil || err2 != nil || roleExp.Sub(keyExp) < 20*24*time.Hour {
+				t.Errorf("expected role_expires_at (%v) > key_expires_at (%v) by >=20d (errs %v, %v)", roleExp, keyExp, err1, err2)
+			}
+
+			// 3. Control cases: new account and shorter existing role extended to key TTL (no false warnings).
+			for _, ctrl := range []struct {
+				name    string
+				variant loginworld.Variant
+			}{
+				{name: "control new account", variant: loginworld.Variant{}},
+				{name: "control shorter role extended", variant: loginworld.Variant{Perm: loginworld.PermShorter}},
+			} {
+				t.Run(ctrl.name, func(t *testing.T) {
+					setupCLI(t)
+					_, ctrlPages := grantingWorldWithPages(t, ctrl.variant, login.ForMe, "7")
+					code, stdout, stderr := runCLI(t, "", "login", "--for", "me", "--key-ttl", "7d")
+					ctrlConsent, _ := ctrlPages()
+					if code != 0 {
+						t.Fatalf("control text exit %d\n%s\n%s", code, stdout, stderr)
+					}
+					if strings.Contains(ctrlConsent, tc.wantPreviewNoCut) {
+						t.Errorf("control preview has false warning %q", tc.wantPreviewNoCut)
+					}
+					if strings.Contains(stdout+stderr, tc.wantNoFalseWarning) {
+						t.Errorf("control CLI output has false warning %q:\n%s%s", tc.wantNoFalseWarning, stdout, stderr)
+					}
+					if !strings.Contains(stdout+stderr, tc.wantSharedAccount) {
+						t.Errorf("control CLI output lacks %q:\n%s%s", tc.wantSharedAccount, stdout, stderr)
+					}
+
+					setupCLI(t)
+					_, ctrlJSONPages := grantingWorldWithPages(t, ctrl.variant, login.ForMe, "7")
+					code, stdout, stderr = runCLI(t, "", "--json", "login", "--for", "me", "--key-ttl", "7d")
+					_, _ = ctrlJSONPages()
+					if code != 0 {
+						t.Fatalf("control --json exit %d\n%s\n%s", code, stdout, stderr)
+					}
+					var ctrlJSON map[string]any
+					if err := json.Unmarshal([]byte(stdout), &ctrlJSON); err != nil {
+						t.Fatalf("invalid control JSON %q: %v", stdout, err)
+					}
+					if ctrlJSON["role_unchanged"] != false || ctrlJSON["role_unbounded"] != false {
+						t.Errorf("control JSON unexpected role flags: %s", stdout)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestWhoami_ShowsServiceAccountName(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	for _, tc := range []struct {
+		lang      string
+		wantLabel string
+	}{
+		{lang: i18n.EN, wantLabel: "Account:     "},
+		{lang: i18n.RU, wantLabel: "Аккаунт:     "},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			setupCLI(t)
+
+			// Two login profiles (personal + temporary) for the same service account "evo".
+			personal := config.Credentials{
+				KeyID: "pers0000key0001", Secret: "sec-1",
+				Login: &config.LoginKey{ServiceAccountID: "sa-1", ServiceAccountName: "evo", AccessKeyID: "ak-1", Audience: "me"},
+			}
+			temp := config.Credentials{
+				KeyID: "temp0000key0002", Secret: "sec-2",
+				Login: &config.LoginKey{ServiceAccountID: "sa-1", ServiceAccountName: "evo", AccessKeyID: "ak-2", Audience: "me"},
+			}
+			// Legacy login profile saved before service_account_name existed (fallback from audience).
+			legacyAgent := config.Credentials{
+				KeyID: "agnt0000key0003", Secret: "sec-3",
+				Login: &config.LoginKey{ServiceAccountID: "sa-2", AccessKeyID: "ak-3", Audience: "agent"},
+			}
+			// Manual console/configure profile without Login metadata.
+			manual := config.Credentials{KeyID: "manu0000key0004", Secret: "sec-4"}
+
+			for name, creds := range map[string]config.Credentials{
+				"default": personal, "temp": temp, "agent": legacyAgent, "manual": manual,
+			} {
+				if err := config.SaveProfile(name, config.Profile{ProjectID: "p-1"}, creds); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			for _, check := range []struct {
+				name    string
+				payload string
+				want    string
+				absent  bool
+			}{
+				{
+					name:    "personal key shows evo",
+					payload: `{"profile":"default","key_id":"pers****0001","credentials_from":"profile","project_id":"p-1","project_from":"profile"}`,
+					want:    tc.wantLabel + "evo\n",
+				},
+				{
+					name:    "temporary key shows same evo account",
+					payload: `{"profile":"temp","key_id":"temp****0002","credentials_from":"profile","project_id":"p-1","project_from":"profile"}`,
+					want:    tc.wantLabel + "evo\n",
+				},
+				{
+					name:    "legacy agent profile falls back from audience",
+					payload: `{"profile":"agent","key_id":"agnt****0003","credentials_from":"profile","project_id":"p-1","project_from":"profile"}`,
+					want:    tc.wantLabel + "evo-agent\n",
+				},
+				{
+					name:    "manual configure key omits account",
+					payload: `{"profile":"manual","key_id":"manu****0004","credentials_from":"profile","project_id":"p-1","project_from":"profile"}`,
+					absent:  true,
+				},
+				{
+					name:    "env credentials do not leak profile account",
+					payload: `{"profile":"default","key_id":"envk****9999","credentials_from":"env (CLOUDRU_KEY_ID)","project_id":"p-1","project_from":"profile"}`,
+					absent:  true,
+				},
+				{
+					name:    "untrusted account name is quoted",
+					payload: `{"profile":"manual","key_id":"manu****0004","credentials_from":"profile","service_account":"bad\nname"}`,
+					want:    tc.wantLabel + `"bad\nname"` + "\n",
+				},
+			} {
+				t.Run(check.name, func(t *testing.T) {
+					var buf bytes.Buffer
+					if err := showWhoami(output.NewWithWriter(&buf, output.ModePlain, false), check.payload); err != nil {
+						t.Fatal(err)
+					}
+					got := buf.String()
+					if check.absent {
+						if strings.Contains(got, tc.wantLabel) {
+							t.Errorf("did not expect account line:\n%s", got)
+						}
+						return
+					}
+					if !strings.Contains(got, check.want) {
+						t.Errorf("expected %q in whoami output:\n%s", check.want, got)
+					}
+				})
+			}
+		})
+	}
+}

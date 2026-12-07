@@ -58,15 +58,15 @@ b { font-weight: 600; letter-spacing: 0; color: var(--text); }
 .brand .product { color: var(--support); }
 .until { color: var(--support); }
 .content { width: 680px; max-width: 100%; background: var(--bg1); border-radius: 12px; padding: 20px 0; display: flex; flex-direction: column; gap: 24px; }
-.content.consent { flex: 1 1 auto; justify-content: space-between; gap: 20px; }
+.content.consent { flex: 1 1 auto; justify-content: space-between; gap: 12px; }
 /* Отступы внутри согласия плотнее макета на 4–8 px, подсказки поля и строка
    находки 90 — мелким кеглем (12/16): самое высокое состояние («Агенту»,
    замена ключа, строка находки 90 и «право не проверено» вместе) помещается
    в 1280×720 без прокрутки; вертикальные паддинги блока — 20, как в макете. */
-.cbody { padding: 0 32px; display: flex; flex-direction: column; gap: 16px; flex: 1 1 auto; }
+.cbody { padding: 0 32px; display: flex; flex-direction: column; gap: 12px; flex: 1 1 auto; }
 .sbody { padding: 0 32px; display: flex; flex-direction: column; gap: 24px; }
 .rule { height: 1px; background: var(--decor); }
-.footer { display: flex; flex-direction: column; gap: 20px; }
+.footer { display: flex; flex-direction: column; gap: 14px; }
 .footer-row { padding: 0 32px; display: flex; align-items: center; gap: 24px; }
 .footer-note { padding: 0 32px; color: var(--support); }
 /* форма */
@@ -232,7 +232,7 @@ button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
       </div>
       <div class="plan" aria-live="polite">
         <p class="row">{{template "icon" "user"}}<span class="rt">{{index .PlanAccount 0}}<b><span class="x s-a-me">{{.AccountMe}}</span><span class="x s-a-agent">{{.AccountAgent}}</span></b><span class="s-any">{{.PlanAnyProject}}</span>{{range .Projects}}<span class="x s-{{.HTMLID}}">{{index $.PlanAccount 1}}<b>{{.Name}}</b></span>{{end}}{{index .PlanAccount 2}}</span>{{template "q" .AccountHint}}</p>
-        <p class="row">{{template "icon" "key"}}<span class="rt">{{index .PlanRole 0}}<b>{{.RoleName}}</b>{{index .PlanRole 1}}<b>{{range .Terms}}<span class="x s-t-{{.Days}}">{{.Until}}</span>{{end}}</b>{{index .PlanRole 2}}</span>{{template "q" .RoleHint}}</p>
+        <p class="row">{{template "icon" "key"}}<span class="rt">{{index .PlanKey 0}}<b>{{range .Terms}}<span class="x s-t-{{.Days}}">{{.Until}}</span>{{end}}</b>{{index .PlanKey 1}}<span class="role-default">{{index .PlanRole 0}}<b>{{.RoleName}}</b>{{index .PlanRole 1}}<b>{{range .Terms}}<span class="x s-t-{{.Days}}">{{.Until}}</span>{{end}}</b>{{index .PlanRole 2}}</span>{{range .PlanExistingRoles}}<span class="x s-{{.ID}}">{{template "parts" .Parts}}</span>{{end}}</span>{{template "q" .RoleHint}}</p>
 {{range .Replace}}        <p class="row xr s-{{.For}}">{{template "icon" "lock"}}<span class="rt">{{template "parts" .Parts}}</span></p>
 {{end}}{{range .Other}}        <p class="row xr warning s-{{.For}}">{{template "icon" "alarm16"}}<span class="rt">{{template "parts" .Parts}}</span></p>
 {{end}}      </div>

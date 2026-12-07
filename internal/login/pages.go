@@ -154,6 +154,14 @@ type consentTerm struct {
 	Checked      bool
 }
 
+// planExistingRole is an override span for the shared role in the consent plan
+// when a (project, audience) already holds a role that outlasts at least one
+// selectable key term.
+type planExistingRole struct {
+	ID    string
+	Parts []part
+}
+
 // planRow is a line of the plan shown for one audience only (its radio's
 // id): the previous key replaced, a project picked by another profile.
 type planRow struct {
@@ -181,12 +189,14 @@ type consentData struct {
 	TermHint   hint
 	Terms      []consentTerm
 
-	// PlanAccount and PlanRole are the plan's lines, cut where the
+	// PlanAccount, PlanKey and PlanRole are the plan's lines, cut where the
 	// account, the project, the role and the day go in.
 	PlanAccount               [3]string
+	PlanKey                   [2]string
 	AccountMe, AccountAgent   string
 	PlanAnyProject, RoleName  string
 	PlanRole                  [3]string
+	PlanExistingRoles         []planExistingRole
 	AccountHint, RoleHint     hint
 	Replace, Other            []planRow
 	Grant, Cancel, SecretNote string
@@ -218,6 +228,7 @@ func consentPage(s *session) page {
 		Grant: tGrant(), Cancel: tCancel(), SecretNote: tSecretNote(), SecretHint: hint{"h-secret", tSecretHint()},
 	}
 	copy(d.PlanAccount[:], cut(tPlanAccount(mark(0), mark(1)), mark(0), mark(1)))
+	copy(d.PlanKey[:], cut(tPlanKey(mark(0)), mark(0)))
 	copy(d.PlanRole[:], cut(tPlanRole(mark(0), mark(1)), mark(0), mark(1)))
 	// «Мне» unless --for agent: a key for an agent is only an explicit
 	// choice (the owner's decision of 06.11, R-47).
@@ -291,7 +302,42 @@ func consentPage(s *session) page {
 			"#" + id + ":checked ~ .cbody .seg label[for=" + id + "] { background: var(--bg2); color: var(--text); }\n" +
 			"#" + id + ":focus-visible ~ .cbody .seg label[for=" + id + "] { outline: 2px solid var(--primary); outline-offset: 2px; }\n")
 	}
-	// Ids are evo's own (p0…, t-7…, a-me): no text of the cloud in the CSS.
+	for i, p := range s.projects {
+		if len(p.ExistingRoles) == 0 {
+			continue
+		}
+		pid := fmt.Sprintf("p%d", i)
+		for _, aud := range []Audience{ForMe, ForAgent} {
+			er, ok := p.ExistingRoles[aud]
+			if !ok || !er.Known {
+				continue
+			}
+			var longerDays []int
+			for _, n := range Terms {
+				keyUntil := now.Add(time.Duration(n) * 24 * time.Hour)
+				if roleLongerThanKey(er.ExpiresAt, er.Unbounded, keyUntil) {
+					longerDays = append(longerDays, n)
+				}
+			}
+			if len(longerDays) == 0 {
+				continue
+			}
+			erID := fmt.Sprintf("er-%s-%s", pid, aud)
+			var parts []part
+			if er.Unbounded {
+				parts = fill(tPlanExistingRole(mark(0), mark(1), true), bold(tQuoted(auth.LoginRoleDisplayName)), bold(tUnbounded()))
+			} else {
+				parts = fill(tPlanExistingRole(mark(0), mark(1), false), bold(tQuoted(auth.LoginRoleDisplayName)), bold(day(er.ExpiresAt)))
+			}
+			d.PlanExistingRoles = append(d.PlanExistingRoles, planExistingRole{ID: erID, Parts: parts})
+			for _, n := range longerDays {
+				sel := fmt.Sprintf("#a-%s:checked ~ #t-%d:checked ~ .cbody:has(#%s:checked)", aud, n, pid)
+				rules.WriteString(sel + " .s-" + erID + " { display: inline; }\n")
+				rules.WriteString(sel + " .role-default { display: none; }\n")
+			}
+		}
+	}
+	// Ids are evo's own (p0…, t-7…, a-me, er-p0-me): no text of the cloud in the CSS.
 	d.Rules = template.CSS(rules.String())
 	return page{"consent", d}
 }
@@ -346,9 +392,13 @@ func donePage(r Result) page {
 		org = " · " + r.CustomerName
 	}
 	account := fill(tDoneAccount(mark(0), mark(1)+mark(2), r.AccountReused), bold(r.Account), bold(r.ProjectName), plain(org))
-	role := fill(tDoneRole(mark(0), tUnbounded()), bold(tQuoted(auth.LoginRoleDisplayName)))
+	role := fill(tDoneRole(mark(0), tUnbounded())+tDoneRoleKept(true), bold(tQuoted(auth.LoginRoleDisplayName)))
 	if !r.RoleUnbounded {
-		role = fill(tDoneRole(mark(0), tUntil(mark(1))), bold(tQuoted(auth.LoginRoleDisplayName)), bold(day(roleTerm(r))))
+		roleText := tDoneRole(mark(0), tUntil(mark(1)))
+		if r.RoleKept || roleLongerThanKey(r.RoleExpiresAt, false, r.KeyExpiresAt) {
+			roleText += tDoneRoleKept(false)
+		}
+		role = fill(roleText, bold(tQuoted(auth.LoginRoleDisplayName)), bold(day(roleTerm(r))))
 	}
 	prev := ""
 	if r.RevokedKeyID != "" {
