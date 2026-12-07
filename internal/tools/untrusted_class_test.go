@@ -116,6 +116,7 @@ var untrustedClassPending = map[string]string{}
 var classWorldArgs = map[string]map[string]any{
 	"sg_rule_create": {"cidr": "0.0.0.0/0"},
 	"k8s_helm":       {"release": "web"},
+	"k8s_kubectl":    {"args": "delete pod web"},
 	"destroy":        {"vm_id": "00000000-0000-4000-8000-0000000000f1"},
 }
 
