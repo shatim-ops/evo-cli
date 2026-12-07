@@ -143,13 +143,28 @@ func (r *Registry) CallBudget() time.Duration { return r.callBudget }
 
 type callUntilKey struct{}
 
-// deleteDeadlineKey marks a delete whose preparation and writes also end at
-// the call deadline. Its waits leave time to record and return their outcome.
+// deleteDeadlineKey holds the caller's context before budgeted applies
+// errDeleteDeadline, so handlers and intent tracking can distinguish the
+// internal MCP delete budget from caller cancellation or an outer deadline.
 type deleteDeadlineKey struct{}
 
 // Distinguish the registry's deadline from the caller's while preserving
 // errors.Is(err, context.DeadlineExceeded) in the cloud clients.
 var errDeleteDeadline = errors.Join(context.DeadlineExceeded)
+
+func hasDeleteDeadline(ctx context.Context) bool {
+	_, ok := ctx.Value(deleteDeadlineKey{}).(context.Context)
+	return ok
+}
+
+// callerErr reports the error of the caller's context, ignoring the internal
+// delete call budget applied by budgeted.
+func callerErr(ctx context.Context) error {
+	if caller, ok := ctx.Value(deleteDeadlineKey{}).(context.Context); ok && caller != nil {
+		return caller.Err()
+	}
+	return ctx.Err()
+}
 
 // withCallStart is ctx with the end of the budget of the outermost call: a
 // tool a tool calls (a step of a stack) spends the budget of the call it is
@@ -193,7 +208,7 @@ func budgetLeft(ctx context.Context) (time.Duration, bool) {
 	}
 	// wall-clock: D69's budget is a bound on the wall clock of the call.
 	left := max(time.Until(until), 0)
-	if ctx.Value(deleteDeadlineKey{}) != nil {
+	if hasDeleteDeadline(ctx) {
 		left = beforeReply(left)
 	}
 	return left, true
@@ -212,7 +227,7 @@ func callBound(ctx context.Context, own time.Duration) (time.Duration, bool) {
 	if !ok {
 		return own, false
 	}
-	if ctx.Value(deleteDeadlineKey{}) == nil {
+	if !hasDeleteDeadline(ctx) {
 		left = beforeReply(left)
 	}
 	if left >= own {
@@ -401,13 +416,14 @@ func (r *Registry) budgeted(name string, next Handler) Handler {
 		note := callerOf(ctx) == nil && (!r.projectBound || ctx.Value(callRecordsKey{}) == nil)
 		own := &callRecords{}
 		ctx = context.WithValue(r.withCallStart(ctx), callRecordsKey{}, own)
-		if until, bounded := ctx.Value(callUntilKey{}).(time.Time); isDelete && bounded {
+		if until, bounded := ctx.Value(callUntilKey{}).(time.Time); isDelete && bounded && !hasDeleteDeadline(ctx) {
 			// Start before project checks and the consent gate. A nested call
-			// inherits the same absolute deadline as its caller.
+			// inherits the same absolute deadline and caller context.
+			caller := ctx
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithDeadlineCause(ctx, until, errDeleteDeadline)
 			defer cancel()
-			ctx = context.WithValue(ctx, deleteDeadlineKey{}, true)
+			ctx = context.WithValue(ctx, deleteDeadlineKey{}, caller)
 		}
 		text, isErr := next(ctx, args)
 		if note {

@@ -34,14 +34,16 @@ func checkDeleteCallBudget(t *testing.T, budget time.Duration) {
 			name                 string
 			preflight, ack, poll time.Duration
 			confirmed            bool
+			cancelAck            bool
 			status               string
 			deletes, polls       int
 		}{
-			{"completed", time.Second, time.Second, time.Second, true, "deleted", 1, 1},
-			{"accepted", budget / 2, budget / 3, budget, true, "deleting", 1, 1},
-			{"preflight timed out", budget + time.Second, 0, 0, true, "error", 0, 0},
-			{"ack timed out", budget / 2, budget, 0, true, "error", 1, 0},
-			{"preview", budget / 2, 0, 0, false, "confirmation_required", 0, 0},
+			{"completed", time.Second, time.Second, time.Second, true, false, "deleted", 1, 1},
+			{"accepted", budget / 2, budget / 3, budget, true, false, "deleting", 1, 1},
+			{"preflight timed out", budget + time.Second, 0, 0, true, false, "error", 0, 0},
+			{"ack timed out", budget / 2, budget, 0, true, false, "error", 1, 0},
+			{"ack canceled at deadline", budget / 2, budget, 0, true, true, "error", 1, 0},
+			{"preview", budget / 2, 0, 0, false, false, "confirmation_required", 0, 0},
 		} {
 			t.Run(transport+"/"+tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
@@ -74,9 +76,9 @@ func checkDeleteCallBudget(t *testing.T, budget time.Duration) {
 						}
 						select {
 						case <-req.Context().Done():
-							if req.Method == http.MethodGet && deletes > 0 {
+							if (req.Method == http.MethodGet && deletes > 0) || (req.Method == http.MethodDelete && tc.cancelAck) {
 								// Some transports report cancellation when the
-								// read deadline closes the connection.
+								// deadline closes the connection.
 								return nil, context.Canceled
 							}
 							return nil, req.Context().Err()
