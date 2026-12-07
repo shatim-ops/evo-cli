@@ -304,7 +304,11 @@ func (s *Registry) planDnsZoneCreate(ctx context.Context, args map[string]any) (
 			if err == nil {
 				err = noID("operation")
 			}
-			return lostCreate(ctx, "dns_zone_create", list, i18n.T("DNS zone", "зона DNS"), name, nil, "dns_zone_get zone_id", fmt.Errorf(i18n.T("create zone: %w", "создание зоны: %w"), err))
+			hint := "dns_zone_get zone_id"
+			if vis == "private" {
+				hint = "dns_zone_get zone_id type=private"
+			}
+			return lostCreate(ctx, "dns_zone_create", list, i18n.T("DNS zone", "зона DNS"), name, nil, hint, fmt.Errorf(i18n.T("create zone: %w", "создание зоны: %w"), err))
 		}
 		out := map[string]any{"status": "creating", "visibility": vis, "operation_id": op.ID, "note": i18n.T("Async — poll dns_operation(operation_id); then dns_zones for the id (public zones return a verification_token to delegate).",
 			"Асинхронно — опрашивайте evo dns operation <operation_id>; затем id покажет evo dns zones (у публичной зоны есть verification_token для делегирования).")}

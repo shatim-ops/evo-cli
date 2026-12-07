@@ -125,6 +125,11 @@ func madeGoesOn(tool, answer string) (id, next string, nextArgs map[string]any, 
 	}
 	if id == "" && next != "" && next == receiptOperation(tool) {
 		op := stringArg(m, "operation_id")
+		if op == "" {
+			if opObj, ok := m["operation"].(map[string]any); ok {
+				op = strings.TrimSpace(stringArg(opObj, "id"))
+			}
+		}
 		return "", next, nextArgs, op != "" && op == stringArg(nextArgs, "operation_id")
 	}
 	if id == "" || next == tool {
@@ -156,6 +161,8 @@ func receiptOperation(tool string) string {
 		return "vpc_operation"
 	case "pg_backup_create":
 		return "pg_operation"
+	case "cert_issue_le":
+		return "cert_operation"
 	}
 	return ""
 }
@@ -805,10 +812,19 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 	if listed {
 		switch name {
 		case "ca_deploy":
-			// Keep the receipt while the app appears in ca_list (including DEPLOYING)
-			// and answer directly without falling through to Create.
+			// Keep the receipt while the app appears in ca_list and answer
+			// directly without falling through to Create.
+			topStatus := "waiting"
+			switch strings.ToUpper(strings.TrimSpace(listedStatus)) {
+			case "RUNNING", "ACTIVE", "READY", "STARTED":
+				topStatus = "already_exists"
+			default:
+				if resourceFailed(listedStatus) {
+					topStatus = "failed"
+				}
+			}
 			out := map[string]any{
-				"status": "waiting",
+				"status": topStatus,
 				"name":   mc.Name,
 				"message": i18n.Tf(
 					"An earlier %s of %s is already listed (status %s): no second create was sent.",
@@ -816,6 +832,7 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 					name, quoteCloud(resource), quoteCloud(firstNonEmptyStr(listedStatus, "unknown"))),
 				"repeat_of": map[string]any{"tool": name, "id": mc.ID, "started_at": mc.StartedAt.UTC().Format(time.RFC3339)},
 			}
+			cloudText(out, "message")
 			if listedID != "" {
 				out["id"] = listedID
 				out["existing_id"] = listedID
@@ -832,20 +849,30 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 			// Answer directly and keep the receipt so a stale second list read
 			// cannot allow another Create.
 			clusterID := firstNonEmptyStr(strings.TrimPrefix(mc.Target, "cluster_id="), stringArg(args, "cluster_id"))
-			text, isErr := nameTakenResult(i18n.T("node pool", "группа узлов"), mc.Name, listedID, listedStatus, "k8s_nodepools cluster_id="+clusterID)
+			text, isErr := nameTakenResult(i18n.T("node pool", "группа узлов"), mc.Name, listedID, listedStatus, "k8s_nodepools cluster_id="+quoteCloud(clusterID))
+			return text, isErr, true
+		case "image_create":
+			if mc.ID == "" || listedID == mc.ID {
+				// Answer directly from the first list read and keep the receipt so
+				// a stale second list read cannot allow another Create.
+				text, isErr := nameTakenResult(i18n.T("image", "образ"), mc.Name, listedID, listedStatus, "image_list type=private")
+				return text, isErr, true
+			}
+		case "cert_issue_le":
+			// Answer directly from the first list read and keep the receipt so
+			// a stale second list read cannot allow another Create.
+			text, isErr := nameTakenResult(i18n.T("certificate", "сертификат"), mc.Name, listedID, listedStatus, "cert_list")
 			return text, isErr, true
 		default:
-			if name != "image_create" || mc.ID == "" || listedID == mc.ID {
-				forget()
-				return "", false, false
-			}
+			forget()
+			return "", false, false
 		}
 	}
 	ref, refField := mc.ID, "id"
-	if name == "pg_backup_create" && mc.Next == "pg_operation" {
+	if (name == "pg_backup_create" && mc.Next == "pg_operation") || (name == "cert_issue_le" && mc.Next == "cert_operation" && mc.ID == "") {
 		op := stringArg(mc.NextArgs, "operation_id")
-		// Older records may have saved the cluster ID as the backup ID.
-		if op != "" && !pgBackupID(mc.ID, stringArg(args, "cluster_id"), op) {
+		// Older pg_backup_create records may have saved the cluster ID as the backup ID.
+		if op != "" && (name != "pg_backup_create" || !pgBackupID(mc.ID, stringArg(args, "cluster_id"), op)) {
 			ref, refField = op, "operation_id"
 		}
 	}
@@ -872,7 +899,12 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 			"Его следующий шаг, %s, не читает этот ресурс: он не выполнен.", mc.Next)
 	}
 	if reads {
-		read, readErr := t.Handler(ctx, maps.Clone(step))
+		readArgs := maps.Clone(step)
+		if strings.HasSuffix(mc.Next, "_operation") {
+			// Poll the operation once on repeat rather than blocking for wait_seconds.
+			delete(readArgs, "wait_seconds")
+		}
+		read, readErr := t.Handler(ctx, readArgs)
 		// The read says the resource is not there, or its operation
 		// failed: nothing goes on, the file goes, and the call is planned
 		// as any other — a new create («Риск», conclusion 268, 1).

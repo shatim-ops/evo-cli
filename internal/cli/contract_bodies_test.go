@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"mime"
@@ -570,6 +571,19 @@ func extraContractWrites(t *testing.T, w parityWorld, fake *jsonFake) []contract
 	return out
 }
 
+func isCreateBucketConfigurationXML(body string) bool {
+	dec := xml.NewDecoder(strings.NewReader(body))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if se, ok := tok.(xml.StartElement); ok {
+			return se.Name.Local == "CreateBucketConfiguration"
+		}
+	}
+}
+
 // isS3NonJSONWrite reports whether cw is one of the known S3 object/bucket
 // non-JSON PUT calls on s3.cloud.ru (object upload or CreateBucketConfiguration
 // XML). Any JSON body or unknown method/path (e.g. POST /unknown-route) returns
@@ -600,8 +614,8 @@ func isS3NonJSONWrite(cw contractWrite) bool {
 		return false
 	}
 	if !hasKey {
-		// MakeBucket sends XML CreateBucketConfiguration to /<bucket>/.
-		return strings.HasPrefix(trimmed, "<CreateBucketConfiguration") || strings.HasPrefix(trimmed, "<?xml")
+		// MakeBucket sends XML with root CreateBucketConfiguration to /<bucket>/.
+		return isCreateBucketConfigurationXML(trimmed)
 	}
 	// PutObject uploads raw object bytes to /<bucket>/<key>.
 	return key != ""
@@ -889,6 +903,14 @@ func TestContract_S3HostDoesNotBypassUnknownOrJSONWrites(t *testing.T) {
 			contentType: "application/xml",
 			body:        `<LifecycleConfiguration/>`,
 		},
+		{
+			source:      "synthetic-put-bucket-arbitrary-xml",
+			method:      http.MethodPut,
+			host:        "s3.cloud.ru",
+			path:        "/bucket-new/",
+			contentType: "application/xml",
+			body:        `<?xml version="1.0" encoding="UTF-8"?><Other/>`,
+		},
 	} {
 		found := map[string]string{}
 		seen := map[*inventoryRequest]bool{}
@@ -942,6 +964,14 @@ func TestContract_S3HostDoesNotBypassUnknownOrJSONWrites(t *testing.T) {
 			path:        "/bucket-new/",
 			contentType: "application/xml",
 			body:        `<CreateBucketConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><LocationConstraint>ru-central-1</LocationConstraint></CreateBucketConfiguration>`,
+		},
+		{
+			source:      "s3_bucket_create_xml_decl",
+			method:      http.MethodPut,
+			host:        "s3.cloud.ru",
+			path:        "/bucket-new/",
+			contentType: "application/xml",
+			body:        `<?xml version="1.0" encoding="UTF-8"?><CreateBucketConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><LocationConstraint>ru-central-1</LocationConstraint></CreateBucketConfiguration>`,
 		},
 	} {
 		found := map[string]string{}

@@ -170,6 +170,7 @@ func (s *Registry) handleVpcRoutes(ctx context.Context, args map[string]any) (st
 	if err != nil {
 		return errResult(err), true
 	}
+	s.reconcileStandaloneRouteDeletes(ctx, vpcID, items)
 	out := make([]map[string]any, 0, len(items))
 	for _, m := range items {
 		out = append(out, map[string]any{"id": m["id"], "subnet": m["subnet"], "next_hop_type": m["nextHopType"], "status": m["status"]})

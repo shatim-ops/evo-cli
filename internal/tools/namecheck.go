@@ -268,7 +268,13 @@ func lostCreateNextStep(tool, id, name, getHint string, c created) (string, map[
 		}
 	case "dns_zone_create":
 		if trimmedID != "" {
-			return "dns_zone_get", map[string]any{"id": trimmedID}, true
+			args := map[string]any{"id": trimmedID}
+			for _, field := range strings.Fields(getHint) {
+				if k, v, ok := strings.Cut(field, "="); ok && k == "type" && (v == "private" || v == "public") {
+					args["type"] = v
+				}
+			}
+			return "dns_zone_get", args, true
 		}
 	case "dns_record_create":
 		if trimmedID != "" {
