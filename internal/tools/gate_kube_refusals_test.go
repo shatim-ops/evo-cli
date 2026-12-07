@@ -21,6 +21,8 @@ func TestGateKube_RefusalWithoutConsentIsTheRefusalWithIt(t *testing.T) {
 		args       map[string]any
 	}{
 		{"no args", "k8s_kubectl", map[string]any{"cluster_id": resMine}},
+		{"unknown verb", "k8s_kubectl", map[string]any{"cluster_id": resMine, "args": "frobnicate pod/web"}},
+		{"flags only without verb", "k8s_kubectl", map[string]any{"cluster_id": resMine, "args": "-n default"}},
 		{"another server, a change", "k8s_kubectl", map[string]any{"cluster_id": resMine, "args": "delete pod web --server=https://example.invalid"}},
 		{"another server, a read", "k8s_kubectl", map[string]any{"cluster_id": resMine, "args": "get pods --server=https://example.invalid"}},
 		{"no manifest", "k8s_apply", map[string]any{"cluster_id": resMine}},

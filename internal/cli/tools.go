@@ -536,6 +536,13 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[stri
 			// (Астра, #2316).
 			return nil, unknownArgError(t, i18n.Tf("%s has no argument named by --arg number %d", "у %s нет аргумента, названного в --arg номер %d", t.Name, i+1))
 		}
+		if t.Name == "k8s_helm" && name == "set" && !strings.HasPrefix(strings.TrimSpace(value), "[") {
+			if value != "" {
+				prev, _ := args[name].([]any)
+				args[name] = append(prev, value)
+			}
+			continue
+		}
 		v, err := coerceArg(p, value)
 		if err != nil {
 			return nil, clerrors.New(clerrors.CodeUsage, fmt.Sprintf("--arg %s: %v", name, err), "")
