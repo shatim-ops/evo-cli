@@ -71,6 +71,23 @@ func TestDELETE_RetriesDroppedConnection(t *testing.T) {
 	}
 }
 
+// A 404 returned on the retry of a dropped DELETE cannot prove the resource
+// was absent before the call; report API_UNREACHABLE instead of NOT_FOUND.
+func TestDELETE_Retry404AfterDropIsUnreachableNotNotFound(t *testing.T) {
+	adapter, calls := dropFirst(t, 1, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"code":5,"message":"not found"}`))
+	})
+	err := adapter.DeleteDisk(context.Background(), "disk-1", "proj-1")
+	if cliCode(err) != clierrors.CodeAPIUnreachable {
+		t.Fatalf("DeleteDisk after drop + 404 = %v (code %s), want %s", err, cliCode(err), clierrors.CodeAPIUnreachable)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2", calls.Load())
+	}
+}
+
 // POST is never repeated: the server may have created the VM before the
 // connection broke, and a second POST would create another one.
 func TestPOST_DroppedConnectionNotRetried(t *testing.T) {

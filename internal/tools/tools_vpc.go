@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -313,9 +314,24 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return nil, err
 	}
-	if !slices.ContainsFunc(view.routes, func(m map[string]any) bool { return m["id"] == routeID }) {
+	idx := slices.IndexFunc(view.routes, func(m map[string]any) bool { return m["id"] == routeID })
+	if idx < 0 {
 		return answered(s.deleteFailed("vpc_route_delete", routeID, clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("no route %s in VPC %s", "маршрута %s в VPC %s нет", routeID, vpcID), ""))), nil
+	}
+	route := view.routes[idx]
+	status := firstNonEmptyStr(stringArg(route, "status"), stringArg(route, "state"))
+	state := strings.TrimPrefix(status, decls["vpc_route_delete"].Delete.statePrefix)
+	if statusGone(state) {
+		return answered(s.deleteFailed("vpc_route_delete", routeID, clierrors.New(clierrors.CodeNotFound,
+			i18n.Tf("route %s in VPC %s is %s", "маршрут %s в VPC %s в состоянии %s", routeID, vpcID, quoteCloud(status)), ""))), nil
+	}
+	target := map[string]any{"id": routeID, "vpc_id": vpcID, "status": status}
+	if subnet := stringArg(route, "subnet"); subnet != "" {
+		target["subnet"] = subnet
+	}
+	if deleting := alreadyDeleting(routeID, state, target); deleting != nil {
+		return deleting, nil
 	}
 	preview := map[string]any{"message": i18n.Tf("vpc_route_delete removes static route %s from VPC %s (async).",
 		"vpc_route_delete удаляет статический маршрут %s из VPC %s (асинхронно).", routeID, vpcID)}

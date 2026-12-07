@@ -7,6 +7,7 @@ package tools
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -27,6 +28,7 @@ import (
 // then on the resource is gone, as in goneWorld — and its answer is lost.
 // The parent of the resource stays.
 type lostDeleteWorld struct {
+	tool   string
 	mu     sync.Mutex
 	taken  bool
 	writes []string
@@ -48,7 +50,51 @@ func (w *lostDeleteWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 			return nil, errors.New("read tcp: connection reset by peer")
 		}
 	}
+	if r.Method == http.MethodGet {
+		switch {
+		case (w.tool == "sg_rule_delete" || w.tool == "close_ports") && r.URL.Path == "/api/v1/security-groups":
+			rec.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(rec, `{"items":[{"id":%q,"name":"fixture-group"}],"total":1}`, lostDeleteParentID)
+			return rec.Result(), nil
+		case (w.tool == "sg_rule_delete" || w.tool == "close_ports") && r.URL.Path == "/api/v1/security-groups/"+lostDeleteParentID+"/rules":
+			rec.Header().Set("Content-Type", "application/json")
+			if w.taken {
+				fmt.Fprint(rec, `{"items":[],"total":0}`)
+			} else {
+				fmt.Fprintf(rec, `{"items":[{"id":%q,"direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"80:80","remote_ip_prefix":"0.0.0.0/0","state":"created"}],"total":1}`, liveID)
+			}
+			return rec.Result(), nil
+		case w.tool == "dns_zone_delete" && r.URL.Path == "/v1/publicZones":
+			rec.Header().Set("Content-Type", "application/json")
+			if w.taken {
+				fmt.Fprint(rec, `{"zones":[]}`)
+			} else {
+				fmt.Fprintf(rec, `{"zones":[{"id":%q,"domain":"fixture.example."}]}`, liveID)
+			}
+			return rec.Result(), nil
+		case w.tool == "dns_zone_delete" && r.URL.Path == "/v1/privateZones":
+			rec.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(rec, `{"zones":[]}`)
+			return rec.Result(), nil
+		case w.tool == "k8s_nodepool_delete" && r.URL.Path == "/v3/nodePools/"+liveID && !w.taken:
+			rec.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(rec, `{"id":%q,"name":%q,"clusterId":%q,"status":"OBJECT_STATUS_RUNNING"}`, liveID, liveName, lostDeleteParentID)
+			return rec.Result(), nil
+		case w.tool == "k8s_nodepool_delete" && r.URL.Path == "/v3/nodePools":
+			rec.Header().Set("Content-Type", "application/json")
+			if w.taken {
+				fmt.Fprint(rec, `{"nodePools":[]}`)
+			} else {
+				fmt.Fprintf(rec, `{"nodePools":[{"id":%q,"name":%q,"clusterId":%q,"status":"OBJECT_STATUS_RUNNING"}]}`, liveID, liveName, lostDeleteParentID)
+			}
+			return rec.Result(), nil
+		}
+	}
 	if !w.taken {
+		if w.tool == "s3_bucket_delete" && r.Method == http.MethodGet && (r.URL.Host == "s3.cloud.ru" || strings.HasSuffix(r.URL.Host, ".s3.cloud.ru")) {
+			goneWorld(rec, r)
+			return rec.Result(), nil
+		}
 		liveWorld(rec, r)
 		return rec.Result(), nil
 	}
@@ -70,28 +116,14 @@ func (w *lostDeleteWorld) sent() []string {
 // lostDeleteUnreached are the deletes this world does not bring to their
 // request, each with why: the class says nothing of them yet. The list
 // only shrinks. Closes by 1.10.
-var lostDeleteUnreached = map[string]string{
-	"close_ports":         "the rule of a port is found in the list of rules of the group; liveWorld lists no rule of a port",
-	"dns_zone_delete":     "the zone is read from the list of zones; liveWorld lists none",
-	"k8s_nodepool_delete": "the node pool is read with its cluster in the body; liveWorld names no cluster there (unreachedDeletes, #1465)",
-	"s3_bucket_delete":    "the bucket must be empty before the question; liveWorld lists an object in it",
-	"sg_rule_delete":      "the group is found in the list of groups; the list of the world names liveID, and the rule and its group cannot both be it",
-}
+var lostDeleteUnreached = map[string]string{}
 
 // lostDeleteSaysNeverExisted are the deletes whose client sends the DELETE
 // again after the lost answer and reads the 404 to its own repeat as
 // «already deleted»: the call that removed the resource answers that it
 // did not exist («deleted earlier, or the id is wrong») though it read it
 // alive before the question. The list only shrinks. Closes by 1.10.
-var lostDeleteSaysNeverExisted = map[string]string{
-	"backup_delete":       "the compute client repeats the DELETE; the 404 to the repeat is answered as already_deleted",
-	"destroy":             "the compute client repeats the DELETE; the answer is «VM already deleted (not found in the cloud)»",
-	"disk_delete":         "the compute client repeats the DELETE; existed false, «deleted earlier, or the disk_id is wrong»",
-	"image_delete":        "the compute client repeats the DELETE; the 404 to the repeat is answered as already_deleted",
-	"release_floating_ip": "the compute client repeats the DELETE; the 404 to the repeat is answered as already_deleted",
-	"snat_delete":         "the compute client repeats the DELETE; the 404 to the repeat is answered as already_deleted",
-	"subnet_delete":       "the compute client repeats the DELETE; the 404 to the repeat is answered as already_deleted",
-}
+var lostDeleteSaysNeverExisted = map[string]string{}
 
 // Release plan 1.9, «Находки промежуточного дельта-аудита», class 1, for
 // the deletes: the request is taken and its answer is lost. For every
@@ -133,7 +165,7 @@ func TestDeleteLostAnswer_TheRepeatConverges(t *testing.T) {
 		}
 		args["confirmed"] = true
 
-		w := &lostDeleteWorld{}
+		w := &lostDeleteWorld{tool: name}
 		stackHome(t)
 		bare := httpretry.DefaultBase
 		httpretry.DefaultBase = w

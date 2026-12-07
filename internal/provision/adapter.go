@@ -546,6 +546,13 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 			clierrors.NoRoleHint(), cause)
 
 	case resp.StatusCode == http.StatusNotFound:
+		if resp.Header.Get(httpretry.RetriedAfterDrop) != "" {
+			resp.Body.Close()
+			return nil, clierrors.New(clierrors.CodeAPIUnreachable,
+				i18n.Tf("delete response was lost and the retry returned 404: %s %s", "ответ на удаление потерян, повтор вернул 404: %s %s", method, path),
+				i18n.T("The first delete request may have already removed the resource. Check it or repeat the delete to confirm it is gone.",
+					"Первый запрос уже мог удалить ресурс. Проверьте его состояние или повторите удаление, чтобы подтвердить отсутствие."))
+		}
 		var evidence error
 		if verifyMissing != nil {
 			if err := verifyMissing(req, resp); err != nil {

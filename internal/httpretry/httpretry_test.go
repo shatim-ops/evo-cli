@@ -317,6 +317,36 @@ func TestPolicyWidensOnlyWhatItNames(t *testing.T) {
 	}
 }
 
+func TestRetriedAfterDropHeaderSetOnlyOnRetriedWrite(t *testing.T) {
+	compute := Policy{DropMethods: []string{http.MethodDelete}}
+
+	// Retried DELETE after a drop carries RetriedAfterDrop on its final response.
+	dropped := &flaky{n: 1, err: errors.New("EOF")}
+	tr := &Transport{Base: dropped, Backoff: time.Millisecond, Policy: compute}
+	req, _ := http.NewRequest(http.MethodDelete, "https://example.invalid/x", nil)
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.Header.Get(RetriedAfterDrop) == "" {
+		t.Error("expected RetriedAfterDrop header after dropped DELETE retry")
+	}
+
+	// First-attempt response does not carry RetriedAfterDrop.
+	clean := &flaky{n: 0}
+	tr2 := &Transport{Base: clean, Backoff: time.Millisecond, Policy: compute}
+	req2, _ := http.NewRequest(http.MethodDelete, "https://example.invalid/x", nil)
+	resp2, err := tr2.RoundTrip(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.Header.Get(RetriedAfterDrop) != "" {
+		t.Error("unexpected RetriedAfterDrop header on first-attempt response")
+	}
+}
+
 // BackoffOnly keeps the doubling backoff where Retry-After asks for more.
 func TestPolicyBackoffOnlyIgnoresRetryAfter(t *testing.T) {
 	f := &flaky{n: 1, status: http.StatusTooManyRequests}

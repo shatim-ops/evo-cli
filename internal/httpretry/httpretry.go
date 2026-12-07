@@ -494,6 +494,12 @@ func RouteNotFound(err error) bool {
 // repeated, whatever its method.
 const Replaced = "Evo-Replaced-Answer"
 
+// RetriedAfterDrop is the header set on a response obtained after an earlier
+// non-read attempt was retried following a transport drop. A 404 carrying this
+// header cannot distinguish a previously missing resource from one deleted by
+// the first attempt.
+const RetriedAfterDrop = "Evo-Retried-After-Drop"
+
 // maxServiceBody is how much of a 404 serviceNotFound reads.
 const maxServiceBody = 64 << 10
 
@@ -609,6 +615,7 @@ func (t *Transport) roundTrip(req *http.Request, reads *readAttempts, retryStatu
 		backoff = time.Second
 	}
 	replayable := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
+	dropped := false
 	for attempt := 0; ; attempt++ {
 		r := req
 		if attempt > 0 && req.Body != nil && req.Body != http.NoBody {
@@ -644,6 +651,9 @@ func (t *Transport) roundTrip(req *http.Request, reads *readAttempts, retryStatu
 			if last || !resend || !replayable || clerrors.TLSUntrusted(err) {
 				return nil, err
 			}
+			if !readMethod(req.Method) {
+				dropped = true
+			}
 		} else {
 			retry := replayable && (resp.StatusCode == http.StatusTooManyRequests ||
 				readMethod(req.Method) && (resp.StatusCode == http.StatusBadGateway ||
@@ -651,7 +661,16 @@ func (t *Transport) roundTrip(req *http.Request, reads *readAttempts, retryStatu
 					resp.StatusCode == http.StatusGatewayTimeout ||
 					slices.Contains(t.Policy.ReadStatuses, resp.StatusCode)))
 			if !retry || last || !retryStatus {
-				return answer(req, resp), nil
+				resp = answer(req, resp)
+				if dropped {
+					if resp.Header == nil {
+						resp.Header = make(http.Header)
+					} else {
+						resp.Header = resp.Header.Clone()
+					}
+					resp.Header.Set(RetriedAfterDrop, "1")
+				}
+				return resp, nil
 			}
 			if d, ok := retryAfter(resp.Header.Get("Retry-After")); ok && !t.Policy.BackoffOnly {
 				wait = d
