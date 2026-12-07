@@ -24,6 +24,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -885,6 +886,194 @@ func TestHistory_GD02_EarlierLineInheritsTerminalClusterState(t *testing.T) {
 						t.Fatalf("history check modified journal bytes: %v", err)
 					}
 				})
+			}
+		}
+	}
+}
+
+func TestHistory_CheckBoundMultiProjectWithoutDefaultReadsKafkaAndDNS(t *testing.T) {
+	checkAt(t)
+	// Two allowed projects; default project (ownProject) is NOT allowed.
+	projA, projB := ownOther, ownForeign
+	r := ownerRegistry(t, &ownerFake{}, true, projA, projB)
+	if _, err := r.newEngine(nil); !errors.Is(err, ErrProjectNotAllowed) {
+		t.Fatalf("default engine unexpectedly allowed: %v", err)
+	}
+	engA, err := r.newEngine(map[string]any{"ProjectID": projA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdir := history.DirOf(intent.Dir(engA.StateDir))
+	key := engA.Maker()
+	const (
+		kafkaA  = "00000000-0000-4000-8000-0000000000a1"
+		kafkaB  = "00000000-0000-4000-8000-0000000000b1"
+		zoneA   = "00000000-0000-4000-8000-0000000000a2"
+		recordB = "00000000-0000-4000-8000-0000000000b2"
+	)
+	for i, l := range []history.Line{
+		{Time: "2026-11-17T10:00:00Z", Tool: "kafka_create", ProjectID: projA, Kind: resourceKind("kafka_create"), ResourceID: kafkaA, Outcome: history.Created, Key: key},
+		{Time: "2026-11-17T10:01:00Z", Tool: "kafka_create", ProjectID: projB, Kind: resourceKind("kafka_create"), ResourceID: kafkaB, Outcome: history.Created, Key: key},
+		{Time: "2026-11-17T10:02:00Z", Tool: "dns_zone_create", ProjectID: projA, Kind: resourceKind("dns_zone_create"), ResourceID: zoneA, Outcome: history.Created, Key: key},
+		{Time: "2026-11-17T10:03:00Z", Tool: "dns_record_create", ProjectID: projB, Kind: resourceKind("dns_record_create"), ResourceID: recordB, Outcome: history.Created, Key: key},
+	} {
+		l.IntentID = fmt.Sprintf("f00000000000000%d", i+1)
+		if err := history.Append(hdir, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var gotReads []string
+	httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method != http.MethodGet {
+			t.Fatalf("unexpected method %s %s", req.Method, req.URL)
+		}
+		gotReads = append(gotReads, req.URL.Host+req.URL.Path)
+		switch {
+		case req.URL.Host == "kafka.api.cloud.ru" && req.URL.Path == "/v1/clusters/"+kafkaA:
+			fmt.Fprintf(w, `{"id":%q,"status":"RUNNING"}`, kafkaA)
+		case req.URL.Host == "kafka.api.cloud.ru" && req.URL.Path == "/v1/clusters/"+kafkaB:
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"message":"not found"}`)
+		case req.URL.Host == "dns.api.cloud.ru" && req.URL.Path == "/v1/publicZones/"+zoneA:
+			fmt.Fprintf(w, `{"id":%q,"name":"example","state":"ok"}`, zoneA)
+		case req.URL.Host == "dns.api.cloud.ru" && req.URL.Path == "/v1/publicRecordsSole/"+recordB:
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"message":"not found"}`)
+		case req.URL.Host == "dns.api.cloud.ru" && req.URL.Path == "/v1/privateRecordsSole/"+recordB:
+			fmt.Fprintf(w, `{"id":%q,"name":"api","type":"A","values":["10.0.0.5"]}`, recordB)
+		default:
+			t.Fatalf("unexpected request %s %s", req.Method, req.URL)
+		}
+		return true
+	}}
+	raw, failed := r.handlers["history"](context.Background(), map[string]any{"check": true, "since": "2026-11-01"})
+	if failed {
+		t.Fatal(raw)
+	}
+	var ans historyCheckAnswer
+	if err := json.Unmarshal([]byte(raw), &ans); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotReads) != 5 {
+		t.Fatalf("expected 5 GETs across Kafka and DNS, got %d: %v", len(gotReads), gotReads)
+	}
+	if ans.Checked.NotChecked[checkReadFailed] != 0 || ans.Checked.WouldClose != 1 {
+		t.Fatalf("unexpected checked summary: %+v\n%s", ans.Checked, raw)
+	}
+	byID := map[string]string{}
+	for _, l := range ans.Live {
+		byID[l.ResourceID] = l.CheckResult
+	}
+	want := map[string]string{
+		kafkaA:  checkThere,
+		kafkaB:  checkNotSeen,
+		zoneA:   checkThere,
+		recordB: checkThere,
+	}
+	if !maps.Equal(byID, want) {
+		t.Fatalf("results = %v, want %v", byID, want)
+	}
+}
+
+func TestHistory_CheckDNSReadBudget(t *testing.T) {
+	t.Run("50 missing zones spend at most historyCheckMax GETs", func(t *testing.T) {
+		checkAt(t)
+		r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+		lines := make([]history.Line, historyCheckMax)
+		for i := range lines {
+			id := fmt.Sprintf("00000000-0000-4000-8000-%012x", i+1)
+			lines[i] = history.Line{Tool: "dns_zone_create", ProjectID: ownProject, ResourceID: id, Outcome: history.Created}
+		}
+		gets := 0
+		httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			if req.Method != http.MethodGet || req.URL.Host != "dns.api.cloud.ru" {
+				t.Fatalf("unexpected request %s %s", req.Method, req.URL)
+			}
+			gets++
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"message":"not found"}`)
+			return true
+		}}
+		got := checkHistoryLines(t, r, "", lines...)
+		if gets != historyCheckMax {
+			t.Fatalf("DNS GETs = %d, want %d (must not exceed historyCheckMax)", gets, historyCheckMax)
+		}
+		if got.Checked.Read != historyCheckMax || got.Checked.WouldClose != historyCheckMax/2 ||
+			got.Checked.NotChecked[checkOverBudget] != historyCheckMax/2 {
+			t.Fatalf("checked = %+v, want read=%d would_close=%d over_budget=%d",
+				got.Checked, historyCheckMax, historyCheckMax/2, historyCheckMax/2)
+		}
+	})
+
+	t.Run("odd remaining budget stops before private probe without false not_seen", func(t *testing.T) {
+		checkAt(t)
+		r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+		lines := make([]history.Line, 0, historyCheckMax/2+1)
+		lines = append(lines, history.Line{Tool: "pg_create", ProjectID: ownProject, ResourceID: resMine, Outcome: history.Created})
+		for i := 0; i < historyCheckMax/2; i++ {
+			id := fmt.Sprintf("00000000-0000-4000-8000-%012x", i+1)
+			lines = append(lines, history.Line{Tool: "dns_zone_create", ProjectID: ownProject, ResourceID: id, Outcome: history.Created})
+		}
+		gets := 0
+		httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			gets++
+			if req.URL.Host == "postgresql.api.cloud.ru" {
+				fmt.Fprintf(w, `{"id":%q,"project_id":%q,"status":"RUNNING"}`, resMine, ownProject)
+				return true
+			}
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"message":"not found"}`)
+			return true
+		}}
+		got := checkHistoryLines(t, r, "", lines...)
+		if gets != historyCheckMax {
+			t.Fatalf("total GETs = %d, want %d", gets, historyCheckMax)
+		}
+		if got.Checked.Read != historyCheckMax || got.Checked.WouldClose != historyCheckMax/2-1 ||
+			got.Checked.NotChecked[checkReadFailed] != 1 {
+			t.Fatalf("checked = %+v, want read=%d would_close=%d read_failed=1",
+				got.Checked, historyCheckMax, historyCheckMax/2-1)
+		}
+		last := got.Live[len(got.Live)-1]
+		if last.CheckResult != checkReadFailed {
+			t.Fatalf("last DNS line check_result = %q, want %q (not false not_seen)", last.CheckResult, checkReadFailed)
+		}
+	})
+}
+
+func TestDNSCardNotFoundQuotesID(t *testing.T) {
+	r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+	eng, err := r.newEngine(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"message":"not found"}`)
+		return true
+	}}
+	hostile := "bad\nid\r\ninjected"
+	oldLang := i18n.Lang()
+	defer i18n.SetLang(oldLang)
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		i18n.SetLang(lang)
+		for _, tc := range []struct {
+			name string
+			kind *ownerKind
+		}{
+			{"zone", kindDNSZone},
+			{"record", kindDNSRecord},
+		} {
+			_, err := tc.kind.card(context.Background(), &ownerCall{r: r, eng: eng}, hostile)
+			if err == nil {
+				t.Fatalf("%s (%s): expected not-found error", tc.name, lang)
+			}
+			msg := err.Error()
+			if strings.ContainsAny(msg, "\r\n") {
+				t.Errorf("%s (%s): unescaped newline in error %q", tc.name, lang, msg)
+			}
+			if !strings.Contains(msg, quoteCloud(hostile)) {
+				t.Errorf("%s (%s): missing quoteCloud(%q) in %q", tc.name, lang, hostile, msg)
 			}
 		}
 	}

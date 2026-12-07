@@ -651,7 +651,11 @@ func kafkaOwnerKind() *ownerKind {
 		return clusterIDs(cli.ListClusters(ctx, kafkaQuery()))
 	})
 	k.card = func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
-		cli, _, err := c.r.kafkaClientEng(ctx)
+		eng, err := c.engine(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cli, err := kafkaClientForEngine(ctx, eng)
 		if err != nil {
 			return nil, err
 		}
@@ -669,7 +673,11 @@ func redisOwnerKind() *ownerKind {
 		return clusterIDs(cli.ListClusters(ctx, url.Values{}))
 	})
 	k.card = func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
-		cli, _, err := c.r.redisClientEng(ctx)
+		eng, err := c.engine(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cli, err := redisClientForEngine(ctx, eng)
 		if err != nil {
 			return nil, err
 		}
@@ -681,7 +689,11 @@ func redisOwnerKind() *ownerKind {
 func dnsZoneOwnerKind() *ownerKind {
 	k := inProjectList("DNS zone", "dns_zones", dnsZoneIDs)
 	k.card = func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
-		cli, err := c.r.dnsClient(ctx)
+		eng, err := c.engine(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cli, err := dnsClientForEngine(ctx, eng)
 		if err != nil {
 			return nil, err
 		}
@@ -705,7 +717,7 @@ func dnsZoneOwnerKind() *ownerKind {
 			return nil, forbidden
 		}
 		return nil, clierrors.New(clierrors.CodeNotFound,
-			i18n.Tf("DNS zone %s is in neither the public nor the private API", "DNS-зоны %s нет ни в публичном, ни в приватном API", id),
+			i18n.Tf("DNS zone %s is in neither the public nor the private API", "DNS-зоны %s нет ни в публичном, ни в приватном API", quoteCloud(id)),
 			i18n.T("See dns_zones for the zone ids.", "ID зон — в выводе dns_zones."))
 	}
 	return k
@@ -770,7 +782,11 @@ var (
 	// The refusal names the record, not the zone of another project.
 	kindDNSRecord = &ownerKind{what: "DNS record", listTool: "dns_records",
 		card: func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
-			cli, err := c.r.dnsClient(ctx)
+			eng, err := c.engine(ctx)
+			if err != nil {
+				return nil, err
+			}
+			cli, err := dnsClientForEngine(ctx, eng)
 			if err != nil {
 				return nil, err
 			}
@@ -794,7 +810,7 @@ var (
 				return nil, forbidden
 			}
 			return nil, clierrors.New(clierrors.CodeNotFound,
-				i18n.Tf("DNS record %s is found in neither the public nor the private API", "DNS-запись %s не найдена ни в публичном, ни в приватном API", id),
+				i18n.Tf("DNS record %s is found in neither the public nor the private API", "DNS-запись %s не найдена ни в публичном, ни в приватном API", quoteCloud(id)),
 				i18n.T("See dns_records (zone_id) for the record ids.", "ID записей — в выводе dns_records (zone_id)."))
 		},
 		check: func(ctx context.Context, c *ownerCall, k *ownerKind, id string) error {

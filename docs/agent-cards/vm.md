@@ -22,5 +22,6 @@ Filters of the lists (the rule of the `evo` skill): `vm_list` — zone, state, n
 ## Notes
 
 - Give the owner the relative `access_file` path when present. Over HTTP, supply the owner’s public SSH key in the image’s key field.
-- `provision` fills SSH key, VM name, login and password, refuses missing image/region or undeclared `image_metadata`, and opens `ports` from `cidr` in the zone's shared security group (`destroy` deletes evo's rules).
+- `provision` fills SSH key, VM name, login and password, refuses missing image/region or undeclared `image_metadata`, and opens `ports` in the zone's shared security group (omitted `cidr` opens to the whole internet; `destroy` deletes evo's rules).
+- `provision` `wait`: omitted returns `creating` after ~45 s over MCP and waits in CLI; `wait=false` returns `creating` at once; `wait=true` waits for VM start (may exceed the client's tool timeout).
 - `vm_get` returns the VM’s reported flavor ID and name. By UUID, light=true takes one VM read on an unrestricted server. Consult not_checked for skipped network details.

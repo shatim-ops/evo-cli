@@ -482,6 +482,14 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 				continue
 			}
 			cardBudget -= max(0, spent-1)
+		case kindDNSZone, kindDNSRecord:
+			// Checking both public and private APIs shares the same request budget.
+			budgetCtx, attempts := httpretry.LimitReadAttempts(ctx, remaining)
+			m, notSeen, _, err = s.readByID(budgetCtx, k, l.ResourceID, l.Key, l.KeyFingerprint, eng)
+			reads = attempts()
+			if reads == 0 {
+				notSeen = false
+			}
 		default:
 			m, notSeen, _, err = s.readByID(ctx, k, l.ResourceID, l.Key, l.KeyFingerprint, eng)
 		}

@@ -67,23 +67,23 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name: "provision",
-			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public IP unless no_public_ip. " +
+			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public IP. " +
 				"Returns ssh/access_file for the owner, state_dir (key, state).",
 			InputSchema: objSchema(map[string]any{
-				"name":       strProp("Name."),
-				"flavor":     strProp("Default: smallest lowcost, not free-tier."),
-				"region":     strProp("Zone."),
-				"project_id": strProp("Project."),
-				"image":      strProp("Name/UUID."),
-				"image_id":   strProp("UUID."),
+				"name":       strProp("Name"),
+				"flavor":     strProp("smallest lowcost, not free-tier"),
+				"region":     strProp("Zone"),
+				"project_id": strProp("ID"),
+				"image":      strProp("Image"),
+				"image_id":   strProp("UUID"),
 				"image_metadata": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"},
-					"description": "Overrides (image_get)."},
+					"description": "Fields"},
 				"ports": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
-					"description": "Ports (shared SG)."},
-				"cidr":         cidrProp("Source CIDR."),
-				"disk_size":    atLeast(0, intProp("GB.")),
-				"subnet_id":    strProp("Subnet UUID or name."),
-				"no_public_ip": boolProp("No IP."),
+					"description": "Ports"},
+				"cidr":         cidrProp("Default 0.0.0.0/0 (internet, SG)"),
+				"disk_size":    atLeast(0, intProp("GB")),
+				"subnet_id":    strProp("UUID or name"),
+				"no_public_ip": boolProp("Private VM, no public IP."),
 				"confirmed":    confirmedProp(),
 				"wait":         boolProp(waitDesc),
 				continuedVMArg: uuidProp(continuedVMDesc),
@@ -252,7 +252,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "deploy_plan",
-			Description: "Read-only VM plan: flavor, image, zone, disk, SSH, monthly cost (no license) and plan_id. Show the person, then deploy_apply.",
+			Description: "Read-only VM plan: size, image, zone, disk, cost (no license), plan_id. Show the person, then deploy_apply.",
 			InputSchema: objSchema(map[string]any{
 				"base_plan_id": strProp("Patch plan_id."),
 				"product":      strProp("Product."),
@@ -260,10 +260,10 @@ func (s *Registry) registerTools() {
 				"cpu":          intProp("vCPUs."),
 				"ram_gb":       intProp("RAM GB."),
 				"disk_gb":      intProp("Disk GB (10)."),
-				"ports":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Ports (shared SG)."},
-				"cidr":         cidrProp("Source CIDR."),
+				"ports":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Ports."},
+				"cidr":         cidrProp("Default 0.0.0.0/0 (internet, shared SG)."),
 				"name":         strProp("VM name."),
-				"compose_file": strProp("Compose file (Ubuntu/Deb)."),
+				"compose_file": strProp("Compose (Ubuntu/Deb)."),
 				"external_ip":  boolProp("Public IP."),
 				"flavor":       strProp("Flavor (manual)."),
 				"zone":         strProp("Zone."),
@@ -272,7 +272,7 @@ func (s *Registry) registerTools() {
 				"login":        strProp("Login."),
 				"ssh_key":      strProp("SSH public key."),
 				"image_metadata": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"},
-					"description": "Required image fields."},
+					"description": "Image fields."},
 			}),
 		},
 		{
@@ -4628,7 +4628,7 @@ const deleteWaitDesc = "false: answer deleting at once. Default: wait up to ~45 
 // waitDesc is the wait argument of a tool that waits for what it creates
 // (D69): over MCP the call answers within MCPCallBudget, in the CLI it
 // waits until the work ends.
-const waitDesc = "MCP ~45 s (creating), CLI waits; false/true."
+const waitDesc = "Omitted: MCP ~45s (creating), CLI waits; false: creating; true: wait for start (may time out)."
 
 const confirmedDesc = "Omit for the preview; true only after the person approved it."
 

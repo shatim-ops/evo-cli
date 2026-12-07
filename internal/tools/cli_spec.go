@@ -194,7 +194,7 @@ var cliSpecs = map[string]CLISpec{
 	"dns_zone_create":   {Group: "dns", Verb: "zone-create", Args: []string{"domain"}},
 	"dns_zone_delete":   {Group: "dns", Verb: "zone-delete", Args: []string{"id"}},
 	"dns_zone_unlink":   {Group: "dns", Verb: "zone-unlink", Args: []string{"zone_id"}, Render: "dns-unlink"},
-	"dns_records":       {Group: "dns", Verb: "records", Args: []string{"zone_id"}, Columns: []string{"id", "name", "type", "values", "ttl"}},
+	"dns_records":       {Group: "dns", Verb: "records", Args: []string{"zone_id"}, Columns: []string{"id", "name", "type", "values", "ttl", "status"}},
 	"dns_record_get":    {Group: "dns", Verb: "record-get", Args: []string{"record_id"}},
 	"dns_record_create": {Group: "dns", Verb: "record-create", Omit: map[string]bool{"retry_confirmation": true}, Args: []string{"zone_id", "name"}},
 	"dns_record_delete": {Group: "dns", Verb: "record-delete", Args: []string{"record_id"}},

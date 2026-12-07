@@ -50,13 +50,37 @@ func CheckArgs(t Tool, args map[string]any) error {
 	return checkArgs(t.Name, t.InputSchema, args)
 }
 
+// legacyArgAliases maps tool -> legacy argument name -> canonical schema argument name.
+// Legacy names are omitted from InputSchema (keeping CLI flags collision-free)
+// while remaining accepted in MCP and `evo tools call` for backward compatibility.
+var legacyArgAliases = map[string]map[string]string{
+	"s3_bucket_create": {"region": "s3_region"},
+}
+
+// LegacyArgTarget returns the canonical schema argument name for a compatibility
+// alias of tool, or "" when arg is not a compatibility alias.
+func LegacyArgTarget(tool, arg string) string {
+	return legacyArgAliases[tool][arg]
+}
+
 func checkArgs(name string, schema map[string]any, args map[string]any) error {
 	props, _ := schema["properties"].(map[string]any)
+	propOf := func(k string) (map[string]any, bool) {
+		if p, ok := props[k].(map[string]any); ok {
+			return p, true
+		}
+		if canon := legacyArgAliases[name][k]; canon != "" {
+			if p, ok := props[canon].(map[string]any); ok {
+				return p, true
+			}
+		}
+		return nil, false
+	}
 	unknown := 0
 	for k := range args {
 		// confirmed on a read-only tool is harmless: agents send it
 		// after an approval they got for another call.
-		if _, ok := props[k]; !ok && k != "confirmed" {
+		if _, ok := propOf(k); !ok && k != "confirmed" {
 			unknown++
 		}
 	}
@@ -77,8 +101,15 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 			i18n.Tf("%d unknown argument(s)", "неизвестных аргументов: %d", unknown),
 			hint)
 	}
+	for alias, canon := range legacyArgAliases[name] {
+		if args[alias] != nil && args[canon] != nil {
+			return clierrors.New(clierrors.CodeUsage,
+				i18n.Tf("pass either %s or %s, not both", "укажите либо %s, либо %s, не оба сразу", canon, alias),
+				i18n.Tf("Use %s (%s is a compatibility alias).", "Используйте %s (%s — алиас совместимости).", canon, alias))
+		}
+	}
 	for k, v := range args {
-		p, _ := props[k].(map[string]any)
+		p, _ := propOf(k)
 		typ, _ := p["type"].(string)
 		if v != nil && !scalarOfType(typ, v) {
 			return clierrors.New(clierrors.CodeUsage,
@@ -88,13 +119,13 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 		}
 	}
 	for k, v := range args {
-		p, _ := props[k].(map[string]any)
+		p, _ := propOf(k)
 		if err := ruleArg(k, p, v); err != nil {
 			return err
 		}
 	}
 	for k, v := range args {
-		p, _ := props[k].(map[string]any)
+		p, _ := propOf(k)
 		if _, ruled := p["minItems"]; ruled {
 			list, err := ruledList(k, p, v)
 			if err != nil {

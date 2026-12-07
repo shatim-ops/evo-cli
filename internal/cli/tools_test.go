@@ -17,6 +17,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
@@ -387,5 +388,102 @@ func TestToolError_JSONWithoutHint(t *testing.T) {
 	want := `{"error":{"code":4,"reason":"NOT_FOUND","message":"dns_zones: zone not found"}}` + "\n"
 	if buf.String() != want {
 		t.Errorf("got %q, want %q", buf.String(), want)
+	}
+}
+
+func TestS3BucketCreate_RegionAliasCompatibility(t *testing.T) {
+	withS3World(t)
+
+	// CLI: legacy --arg region=ru-central-1 reaches preview (exit 3).
+	out, errOut, code := execCLI(t, "tools", "call", "s3_bucket_create", "--arg", "bucket=bk-compat", "--arg", "region=ru-central-1", "--json")
+	if code != clerrors.ExitConfirmationRequired || !strings.Contains(out, "ru-central-1") {
+		t.Fatalf("CLI --arg region: exit %d, out %q err %q", code, out, errOut)
+	}
+	// CLI: legacy --args-json with region reaches preview (exit 3).
+	out, errOut, code = execCLI(t, "tools", "call", "s3_bucket_create", "--args-json", `{"bucket":"bk-compat","region":"ru-central-1"}`, "--json")
+	if code != clerrors.ExitConfirmationRequired || !strings.Contains(out, "ru-central-1") {
+		t.Fatalf("CLI --args-json region: exit %d, out %q err %q", code, out, errOut)
+	}
+	// CLI: canonical --arg s3_region=ru-central-1 reaches preview (exit 3).
+	out, errOut, code = execCLI(t, "tools", "call", "s3_bucket_create", "--arg", "bucket=bk-compat", "--arg", "s3_region=ru-central-1", "--json")
+	if code != clerrors.ExitConfirmationRequired || !strings.Contains(out, "ru-central-1") {
+		t.Fatalf("CLI --arg s3_region: exit %d, out %q err %q", code, out, errOut)
+	}
+	// CLI: passing both s3_region and region is refused with USAGE (exit 1).
+	out, errOut, code = execCLI(t, "tools", "call", "s3_bucket_create", "--arg", "bucket=bk-compat", "--arg", "s3_region=ru-central-1", "--arg", "region=ru-central-1", "--json")
+	if code != clerrors.ExitGeneral || !strings.Contains(errOut, "USAGE") {
+		t.Fatalf("CLI both s3_region and region: exit %d, out %q err %q", code, out, errOut)
+	}
+
+	// MCP: legacy region, canonical s3_region, and both-together refusal.
+	srv := newROServers(t)
+	a := first(srv.stdio(t, srv.plain, "tools/call", map[string]any{
+		"name":      "s3_bucket_create",
+		"arguments": map[string]any{"bucket": "bk-compat", "region": "ru-central-1"},
+	}))
+	if !strings.Contains(a.text, `"confirmation_required"`) || !strings.Contains(a.text, `"ru-central-1"`) || strings.Contains(a.text, `"USAGE"`) {
+		t.Fatalf("MCP region alias: isErr=%v text=%s", a.isErr, a.text)
+	}
+	a = first(srv.stdio(t, srv.plain, "tools/call", map[string]any{
+		"name":      "s3_bucket_create",
+		"arguments": map[string]any{"bucket": "bk-compat", "s3_region": "ru-central-1"},
+	}))
+	if !strings.Contains(a.text, `"confirmation_required"`) || !strings.Contains(a.text, `"ru-central-1"`) || strings.Contains(a.text, `"USAGE"`) {
+		t.Fatalf("MCP s3_region: isErr=%v text=%s", a.isErr, a.text)
+	}
+	a = first(srv.stdio(t, srv.plain, "tools/call", map[string]any{
+		"name":      "s3_bucket_create",
+		"arguments": map[string]any{"bucket": "bk-compat", "s3_region": "ru-central-1", "region": "ru-central-1"},
+	}))
+	if !a.isErr || !strings.Contains(a.text, `"USAGE"`) || strings.Contains(a.text, `"confirmation_required"`) {
+		t.Fatalf("MCP both s3_region and region: isErr=%v text=%s", a.isErr, a.text)
+	}
+}
+
+func TestDNSRecords_TableShowsValuesAndStatus(t *testing.T) {
+	tl, ok := newRegistry().Lookup("dns_records")
+	if !ok {
+		t.Fatal("missing dns_records tool")
+	}
+	var buf bytes.Buffer
+	p := output.NewWithWriter(&buf, output.ModePlain, false)
+	payload := `{"records":[{"id":"00000000-0000-4000-8000-000000000001","name":"api","type":"A","values":["192.0.2.20"],"ttl":300,"status":"ok"}]}`
+	oldLang := i18n.Lang()
+	i18n.SetLang(i18n.EN)
+	defer i18n.SetLang(oldLang)
+	if err := renderAnswer(p, &buf, payload, tableView{Columns: tl.CLI.Columns}); err != nil {
+		t.Fatal(err)
+	}
+	got := buf.String()
+	for _, want := range []string{"VALUES", "STATUS", "192.0.2.20", "ok"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("dns records table missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestRenderProjectList_EmptyShowsActiveProject(t *testing.T) {
+	const activeID = "00000000-0000-4000-8000-0000000000aa"
+	payload := `{"projects":[],"active":"` + activeID + `"}`
+	oldLang := i18n.Lang()
+	defer i18n.SetLang(oldLang)
+	for _, tc := range []struct {
+		lang       string
+		wantEmpty  string
+		wantActive string
+	}{
+		{i18n.EN, "The key sees no projects.", "Active project: " + activeID},
+		{i18n.RU, "Ключ не видит ни одного проекта.", "Активный проект: " + activeID},
+	} {
+		i18n.SetLang(tc.lang)
+		var buf bytes.Buffer
+		p := output.NewWithWriter(&buf, output.ModePlain, false)
+		if err := renderProjectList(p, &buf, payload); err != nil {
+			t.Fatalf("%s: %v", tc.lang, err)
+		}
+		got := buf.String()
+		if !strings.Contains(got, tc.wantEmpty) || !strings.Contains(got, tc.wantActive) {
+			t.Errorf("%s: got %q, want %q and %q", tc.lang, got, tc.wantEmpty, tc.wantActive)
+		}
 	}
 }
