@@ -83,10 +83,14 @@ func TestCreate_NeverTakesWhatWasThereBefore(t *testing.T) {
 	}
 	var parts []string
 	for f := range fields {
-		// The DNS record's key includes its type; a route is keyed by
-		// destination, which need not appear in the other service rows.
+		// Compute backup rows carry a source resource reference; the DNS
+		// zone row carries a domain; the DNS record's key includes its type;
+		// a route is keyed by destination, which need not appear in the other
+		// service rows.
 		row := obj
 		switch f {
+		case "items":
+			row = strings.Replace(obj, `"name":"web"`, `"name":"web","resource":{"resource_id":"`+takenBefore+`","resource_type":"disk"}`, 1)
 		case "zones":
 			row = strings.Replace(obj, `"name":"web"`, `"name":"web","domain":"example.test."`, 1)
 		case "records":
