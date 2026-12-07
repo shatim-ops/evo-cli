@@ -39,48 +39,7 @@ import (
 // Each entry identifies one observed failure. Argument cases include the
 // reason and HTTP count; output cases name the leaf by its JSON pointer.
 // The list only shrinks. Closes by 1.10.
-var legacyReadCardGaps = map[string]string{
-	"ar_get/arguments/id/blank":                    "NOT_FOUND, HTTP calls=1",
-	"ar_get/arguments/id/malformed":                "NOT_FOUND, HTTP calls=1",
-	"backup_get/arguments/backup_id/blank":         "NOT_FOUND, HTTP calls=1",
-	"ca_get/arguments/name/blank":                  "NOT_FOUND, HTTP calls=1",
-	"cert_get/arguments/id/blank":                  "NOT_FOUND, HTTP calls=1",
-	"cert_get/arguments/id/malformed":              "NOT_FOUND, HTTP calls=1",
-	"dns_record_get/arguments/record_id/blank":     "NOT_FOUND, HTTP calls=2",
-	"dns_record_get/arguments/record_id/malformed": "NOT_FOUND, HTTP calls=2",
-	"dns_zone_get/arguments/id/blank":              "NOT_FOUND, HTTP calls=1",
-	"dns_zone_get/arguments/id/malformed":          "NOT_FOUND, HTTP calls=1",
-	"image_get/arguments/image_id/malformed":       "NOT_FOUND, HTTP calls=1",
-	"k8s_get/arguments/cluster_id/blank":           "NOT_FOUND, HTTP calls=1",
-	"k8s_get/arguments/cluster_id/malformed":       "NOT_FOUND, HTTP calls=1",
-	"k8s_nodepool_get/arguments/nodepool_id/blank": "NOT_FOUND, HTTP calls=1",
-	"kafka_get/arguments/cluster_id/blank":         "NOT_FOUND, HTTP calls=1",
-	"lb_get/arguments/id/blank":                    "NOT_FOUND, HTTP calls=1",
-	"lb_get/arguments/id/malformed":                "NOT_FOUND, HTTP calls=1",
-	"redis_get/arguments/cluster_id/blank":         "NOT_FOUND, HTTP calls=1",
-	"secret_get/arguments/path/blank":              "NOT_FOUND, HTTP calls=1",
-	"tg_get/arguments/id/blank":                    "NOT_FOUND, HTTP calls=1",
-	"tg_get/arguments/id/malformed":                "NOT_FOUND, HTTP calls=1",
-	"vm_get/arguments/vm_id/malformed":             "VM_NOT_FOUND, HTTP calls=1",
-	"vpc_get/arguments/id/blank":                   "NOT_FOUND, HTTP calls=1",
-
-	"backup_get/output/untrusted/last_restore_time":        "unmarked cloud text",
-	"backup_get/output/untrusted/resource_id":              "unmarked cloud text",
-	"backup_get/output/untrusted/resource_type":            "unmarked cloud text",
-	"backup_get/output/untrusted/state":                    "unmarked cloud text",
-	"k8s_nodepool_get/output/untrusted/disk_type":          "unmarked cloud text",
-	"k8s_nodepool_get/output/untrusted/nodes_subnet_id":    "unmarked cloud text",
-	"k8s_nodepool_get/output/untrusted/security_group_id":  "unmarked cloud text",
-	"k8s_nodepool_get/output/untrusted/status":             "unmarked cloud text",
-	"k8s_nodepool_get/output/untrusted/upgrade_versions/0": "unmarked cloud text",
-	"vm_get/output/untrusted/private_ip":                   "unmarked cloud text",
-	"vm_get/output/untrusted/public_ip":                    "unmarked cloud text",
-	"vm_get/output/untrusted/state":                        "unmarked cloud text",
-
-	"image_get/output/human/image/os":           "missing from human output",
-	"image_get/output/human/image/status":       "missing from human output",
-	"image_get/output/human/image/created_time": "missing from human output",
-}
+var legacyReadCardGaps = map[string]string{}
 
 type readCardGaps map[string]string
 

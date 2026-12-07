@@ -31,6 +31,7 @@ type marketplaceAnswer struct {
 		Name               string        `json:"name"`
 		DisplayName        string        `json:"display_name"`
 		AvailableInProject *bool         `json:"available_in_project"`
+		Billable           *bool         `json:"billable"`
 		Ready              *bool         `json:"ready"`
 		Deploy             *marketDeploy `json:"deploy"`
 	} `json:"items"`
@@ -61,10 +62,12 @@ func renderMarketplaceList(p *output.Printer, w io.Writer, text string) error {
 	if len(why) > 0 {
 		hidden = i18n.Tf("Hidden images: %s; show them: --all.", "Скрыты образы: %s; показать — --all.", strings.Join(why, "; "))
 	}
-	flagged, hasImages := false, false
+	flagged, hasImages, hasAvailable, hasBillable := false, false, false, false
 	for _, it := range a.Items {
 		flagged = flagged || (it.AvailableInProject != nil && !*it.AvailableInProject)
 		hasImages = hasImages || it.Kind != marketplace.KindAddon
+		hasAvailable = hasAvailable || it.AvailableInProject != nil
+		hasBillable = hasBillable || it.Billable != nil
 	}
 
 	if len(a.Items) == 0 {
@@ -81,11 +84,39 @@ func renderMarketplaceList(p *output.Printer, w io.Writer, text string) error {
 	}
 	rows := make([][]string, 0, len(a.Items))
 	for _, it := range a.Items {
-		rows = append(rows, []string{it.Kind, it.Name, clip(it.DisplayName, 48), deployCell(it.Kind, it.AvailableInProject, it.Ready, it.Deploy)})
+		row := []string{it.Kind, it.Name, clip(it.DisplayName, 48)}
+		if hasAvailable {
+			avail := "—"
+			if it.AvailableInProject != nil {
+				if *it.AvailableInProject {
+					avail = i18n.T("yes", "да")
+				} else {
+					avail = i18n.T("NO", "НЕТ")
+				}
+			}
+			row = append(row, avail)
+		}
+		if hasBillable {
+			bill := "—"
+			if it.Billable != nil {
+				bill = yesNo(*it.Billable)
+			}
+			row = append(row, bill)
+		}
+		row = append(row, deployCell(it.Kind, it.AvailableInProject, it.Ready, it.Deploy))
+		rows = append(rows, row)
 	}
-	p.Table([]string{
-		i18n.T("KIND", "ВИД"), i18n.T("NAME", "ИМЯ"), i18n.T("DISPLAY NAME", "ОТОБРАЖАЕМОЕ ИМЯ"), i18n.T("HOW TO DEPLOY", "КАК РАЗВЕРНУТЬ"),
-	}, rows)
+	headers := []string{
+		i18n.T("KIND", "ВИД"), i18n.T("NAME", "ИМЯ"), i18n.T("DISPLAY NAME", "ОТОБРАЖАЕМОЕ ИМЯ"),
+	}
+	if hasAvailable {
+		headers = append(headers, i18n.T("AVAILABLE IN PROJECT", "ДОСТУПЕН ПРОЕКТУ"))
+	}
+	if hasBillable {
+		headers = append(headers, i18n.T("BILLABLE", "ПЛАТНЫЙ"))
+	}
+	headers = append(headers, i18n.T("HOW TO DEPLOY", "КАК РАЗВЕРНУТЬ"))
+	p.Table(headers, rows)
 	fmt.Fprintln(w, i18n.Tf("Shown %d of %d: vm-os %d, vm-app %d, k8s-addon %d.",
 		"Показаны %d из %d: vm-os — %d, vm-app — %d, k8s-addon — %d.",
 		len(a.Items), a.Total, a.Counts[marketplace.KindOS], a.Counts[marketplace.KindApp], a.Counts[marketplace.KindAddon]))

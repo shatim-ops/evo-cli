@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -33,45 +34,7 @@ var readForm = map[string]string{
 // value the answer no longer has, fails the test. Closes by 1.10: what
 // stays is an exception declared with a reason «Риск» accepted (plan 1.9,
 // phase 0, И1).
-var readUnnamed = map[string]struct{ class, why string }{
-	"billing_consumption currency":                     {unnamedNoise, "валюта; человеку — знак ₽ у каждой суммы"},
-	"billing_consumption vat.by_service":               {unnamedNoise, "пояснение колонок; человеку — «with VAT / without VAT» у суммы"},
-	"billing_consumption vat.by_service.cost_with_nds": {unnamedNoise, "пояснение колонок; человеку — «with VAT / without VAT» у суммы"},
-	"billing_consumption vat.total":                    {unnamedNoise, "пояснение суммы; человеку — «without VAT» у суммы"},
-	"billing_consumption vat.total_with_nds":           {unnamedNoise, "пояснение суммы; человеку — «with VAT» у суммы"},
-	"billing_finops currency":                          {unnamedNoise, "валюта; человеку — знак ₽ у каждой суммы"},
-	"billing_finops runway_note":                       {unnamedNoise, "строка Runway говорит то же своими словами"},
-	"billing_finops vat.anomalies.now_with_nds":        {unnamedNoise, "пояснение колонок роста; человеку — «with VAT / without VAT»"},
-	"billing_finops vat.anomalies.prev_with_nds":       {unnamedNoise, "пояснение колонок роста; человеку — «with VAT / without VAT»"},
-	"billing_finops vat.by_service":                    {unnamedNoise, "пояснение колонок; человеку — «with VAT / without VAT» у суммы"},
-	"billing_finops vat.by_service.cost_with_nds":      {unnamedNoise, "пояснение колонок; человеку — «with VAT / without VAT» у суммы"},
-	"billing_finops vat.daily_burn_with_nds":           {unnamedNoise, "пояснение суммы в день; человеку — «with VAT» у суммы"},
-	"billing_finops vat.total_cost":                    {unnamedNoise, "пояснение суммы; человеку — «without VAT» у суммы"},
-	"billing_finops vat.total_cost_with_nds":           {unnamedNoise, "пояснение суммы; человеку — «with VAT» у суммы"},
-	"doctor checks.http_status":                        {unnamedNoise, "код ответа пробы; человеку — «reachable» в строке проверки"},
-	"image_get create.tool":                            {unnamedNoise, "инструмент MCP для агента; человеку — команда CLI"},
-	"image_get fields.mandatory_group":                 {unnamedWork, "группа обязательных полей образа; человеку — только REQUIRED"},
-	"image_get fields.role":                            {unnamedNoise, "роль поля; человеку — «evo: the SSH key» в FILLED BY"},
-	"k8s_addon_versions billable":                      {unnamedPrice, "платный ли аддон: карточка версий не говорит, список аддонов говорит"},
-	"k8s_addon_versions deploy_with.tool":              {unnamedNoise, "инструмент MCP для агента; человеку — команда CLI"},
-	"k8s_addon_versions releases.has_schema":           {unnamedNoise, "есть ли схема настроек; человеку — размер схемы или «—»"},
-	"k8s_addon_versions releases.latest":               {unnamedNoise, "последняя версия; человеку — «*» у версии"},
-	"k8s_addons addons.deploy_with.tool":               {unnamedNoise, "инструмент MCP для агента; человеку — команда CLI"},
-	"k8s_addons categories":                            {unnamedWork, "все категории каталога (значения отбора); человеку — только категории показанных аддонов"},
-	"list_flavors flavors.zones":                       {unnamedWork, "зоны, где есть конфигурация: таблица — не больше семи колонок"},
-	"marketplace_list items.available_in_project":      {unnamedWork, "доступен ли образ проекту"},
-	"marketplace_list items.billable":                  {unnamedPrice, "платный ли аддон"},
-	"marketplace_list items.deploy.tool":               {unnamedNoise, "инструмент MCP для агента; человеку — команда CLI"},
-	"metrics_scrape format":                            {unnamedNoise, "формат выгрузки; человеку — сама выгрузка"},
-	"metrics_scrape match":                             {unnamedWork, "отбор метрик, по которому сделана выгрузка"},
-	"metrics_scrape project":                           {unnamedNoise, "проект выгрузки: тот, что в профиле"},
-	"org_projects active":                              {unnamedWork, "текущий проект ключа: строка «The key sees no projects» его не называет"},
-	"pg_specs specifications.min_storage_gb":           {unnamedPrice, "минимум диска спецификации: таблица — не больше семи колонок"},
-	"status cloud_checked":                             {unnamedNoise, "сверено ли с облаком; человеку — строка «In the cloud»"},
-	"status project_id":                                {unnamedWork, "проект развёртывания"},
-	"status ssh_user":                                  {unnamedWork, "пользователь SSH ВМ развёртывания"},
-	"whoami token_ttl_seconds":                         {unnamedNoise, "срок токена; человеку — «1h0m0s left»"},
-}
+var readUnnamed = map[string]struct{ class, why string }{}
 
 // Release plan 1.9, phase 0, И1 («человек видит каждое поле карточки»):
 // what the agent reads in a card or a list (--json, the same as MCP), the
@@ -147,16 +110,8 @@ func TestRead_HumanShowsEveryValue(t *testing.T) {
 			if shownAsWritten(miss.value, human) {
 				continue
 			}
-			if key == "metrics_history series.timestamps" {
-				// The JSON stores Unix milliseconds; the text prints each
-				// sample in UTC, including the milliseconds.
-				ms, err := strconv.ParseFloat(miss.value, 64)
-				if err == nil && ms == float64(int64(ms)) {
-					stamp := time.UnixMilli(int64(ms)).UTC().Format("2006-01-02T15:04:05.000Z")
-					if strings.Contains(out, "\n"+stamp+" ") {
-						continue
-					}
-				}
+			if shownInHumanForm(key, miss.value, human, out, answer) {
+				continue
 			}
 			if namedBySibling(answer, miss.path, miss.value, human) {
 				verified[key] = true
@@ -199,6 +154,89 @@ func TestRead_HumanShowsEveryValue(t *testing.T) {
 		sort.Strings(bad)
 		t.Fatal(strings.Join(bad, "\n"))
 	}
+}
+
+// shownInHumanForm verifies fields whose human output deliberately renders
+// the exact JSON fact in a human-native format (units, symbols, durations,
+// equivalent CLI commands, or markers) rather than the raw JSON value.
+func shownInHumanForm(key, value, human, out string, answer any) bool {
+	oneLine := strings.Join(strings.Fields(human), " ")
+	switch key {
+	case "metrics_history series.timestamps":
+		// The JSON stores Unix milliseconds; the text prints each
+		// sample in UTC, including the milliseconds.
+		ms, err := strconv.ParseFloat(value, 64)
+		if err == nil && ms == float64(int64(ms)) {
+			stamp := time.UnixMilli(int64(ms)).UTC().Format("2006-01-02T15:04:05.000Z")
+			return strings.Contains(out, "\n"+stamp+" ")
+		}
+	case "billing_consumption currency", "billing_finops currency":
+		return value == "RUB" && strings.Contains(human, "₽")
+	case "billing_finops runway_note":
+		// The Runway card row states the same note after its label.
+		note := strings.TrimPrefix(value, "runway ")
+		return strings.Contains(oneLine, "Runway: "+note)
+	case "doctor checks.http_status":
+		// Reachability probes omit the raw status code without --verbose
+		// because the API root answers 404 while proving reachability.
+		code, err := strconv.Atoi(value)
+		return err == nil && code >= 100 && code < 500 && strings.Contains(human, "reachable")
+	case "image_get create.tool", "k8s_addon_versions deploy_with.tool", "k8s_addons addons.deploy_with.tool", "marketplace_list items.deploy.tool":
+		// The JSON names the MCP tool; the CLI shows its equivalent command.
+		if cmd, ok := commandsByTool()[value]; ok {
+			return strings.Contains(human, "evo "+cmd.group.Name+" "+cmd.cmd.Verb)
+		}
+	case "image_get fields.role":
+		switch value {
+		case images.RoleKey:
+			return strings.Contains(human, "evo: the SSH key")
+		case images.RoleHostname:
+			return strings.Contains(human, "evo: the VM name")
+		case images.RoleLogin:
+			return strings.Contains(human, "evo: the login")
+		case images.RolePassword:
+			return strings.Contains(human, "evo: a random password")
+		}
+	case "k8s_addon_versions releases.has_schema":
+		if !strings.Contains(human, "SETTINGS SCHEMA") {
+			return false
+		}
+		if value == "true" {
+			return strings.Contains(human, " B") || strings.Contains(human, " KB")
+		}
+		return strings.Contains(human, "—")
+	case "k8s_addon_versions releases.latest":
+		m, _ := answer.(map[string]any)
+		latest, _ := m["latest"].(string)
+		if latest != "" {
+			return strings.Contains(human, latest+" *")
+		}
+		return strings.Contains(human, "No version to install")
+	case "status cloud_checked":
+		if !strings.Contains(human, "In the cloud") {
+			return false
+		}
+		if value == "false" {
+			return strings.Contains(human, "not checked")
+		}
+		return !strings.Contains(human, "not checked")
+	case "whoami token_ttl_seconds":
+		sec, err := strconv.ParseFloat(value, 64)
+		if err == nil && sec == float64(int64(sec)) {
+			want := (time.Duration(int64(sec)) * time.Second).Truncate(time.Minute).String() + " left"
+			return strings.Contains(human, want)
+		}
+	default:
+		if strings.HasPrefix(key, "billing_consumption vat.") || strings.HasPrefix(key, "billing_finops vat.") {
+			switch {
+			case strings.HasPrefix(value, "including VAT:"):
+				return strings.Contains(human, "with VAT")
+			case strings.HasPrefix(value, "excluding VAT:"):
+				return strings.Contains(human, "without VAT")
+			}
+		}
+	}
+	return false
 }
 
 // A value is never «shown» by the digits of a temporary directory of the
@@ -293,6 +331,42 @@ func groupThousands(n int64, sep string) string {
 		return "-" + b.String()
 	}
 	return b.String()
+}
+
+func TestShownInHumanForm(t *testing.T) {
+	for _, c := range []struct {
+		name, key, value, human, out string
+		answer                       any
+		want                         bool
+	}{
+		{"currency rub", "billing_consumption currency", "RUB", "Total: 1,000 ₽", "", nil, true},
+		{"currency rub missing sign", "billing_consumption currency", "RUB", "Total: 1,000", "", nil, false},
+		{"currency non-rub", "billing_finops currency", "USD", "Total: 1,000 ₽", "", nil, false},
+		{"vat incl", "billing_finops vat.total_cost_with_nds", "including VAT: sum of amount_nds", "10 ₽ with VAT", "", nil, true},
+		{"vat excl", "billing_consumption vat.total", "excluding VAT: sum of amount", "10 ₽ without VAT", "", nil, true},
+		{"vat mismatch", "billing_consumption vat.total", "excluding VAT: sum of amount", "10 ₽ with VAT", "", nil, false},
+		{"runway note", "billing_finops runway_note", "runway not computed: the balance is the agreement's", "Runway:   not computed: the balance is the agreement's", "", nil, true},
+		{"doctor http_status", "doctor checks.http_status", "200", "ok  IAM  iam.api.cloud.ru reachable (5ms)", "", nil, true},
+		{"doctor http_status unreachable", "doctor checks.http_status", "200", "fail  IAM  timeout", "", nil, false},
+		{"tool to cli", "image_get create.tool", "provision", "  evo vm create <vm-name> --image Ubuntu", "", nil, true},
+		{"tool to cli wrong cmd", "k8s_addons addons.deploy_with.tool", "k8s_add_addon", "evo vm create", "", nil, false},
+		{"image role", "image_get fields.role", images.RoleKey, "evo: the SSH key", "", nil, true},
+		{"image role mismatch", "image_get fields.role", images.RoleKey, "evo: the login", "", nil, false},
+		{"has_schema true", "k8s_addon_versions releases.has_schema", "true", "SETTINGS SCHEMA\n62 B", "", nil, true},
+		{"has_schema false", "k8s_addon_versions releases.has_schema", "false", "SETTINGS SCHEMA\n—", "", nil, true},
+		{"releases latest", "k8s_addon_versions releases.latest", "true", "v1.14.0 *", "", map[string]any{"latest": "v1.14.0"}, true},
+		{"status cloud_checked true", "status cloud_checked", "true", "In the cloud  running", "", nil, true},
+		{"status cloud_checked false", "status cloud_checked", "false", "In the cloud  not checked: timeout", "", nil, true},
+		{"status cloud_checked mismatch", "status cloud_checked", "true", "In the cloud  not checked: timeout", "", nil, false},
+		{"whoami ttl", "whoami token_ttl_seconds", "3600", "Token: valid until ... (1h0m0s left, cached)", "", nil, true},
+		{"whoami ttl mismatch", "whoami token_ttl_seconds", "3600", "Token: valid until ... (30m0s left, cached)", "", nil, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := shownInHumanForm(c.key, c.value, c.human, c.out, c.answer); got != c.want {
+				t.Errorf("shownInHumanForm(%q, %q) = %v, want %v", c.key, c.value, got, c.want)
+			}
+		})
+	}
 }
 
 func TestShownAsWritten_Forms(t *testing.T) {

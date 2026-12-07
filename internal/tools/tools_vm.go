@@ -64,12 +64,20 @@ func (s *Registry) handleVMGet(ctx context.Context, args map[string]any) (string
 	// Both: the vm_id was taken and the name dropped without a word (QA
 	// 20.10, QA-11), as release_floating_ip did with id and ip_address; one
 	// of only spaces was dropped as well (break r4, R4-11).
-	ref, _, err := oneOfArgs(args, vmRefNotBoth(), "vm_id", "name")
+	ref, key, err := oneOfArgs(args, vmRefNotBoth(), "vm_id", "name")
 	if err != nil {
 		return errResult(err), true
 	}
 	if ref == "" {
 		return usageT("vm_id or name is required", "нужен vm_id или name"), true
+	}
+	// Accept either a UUID or a valid Compute VM name in vm_id (kept for
+	// released callers); reject malformed IDs before calling the API.
+	if key == "vm_id" && !looksUUID(ref) && provision.ValidName(i18n.T("VM", "ВМ"), ref) != nil {
+		return errResult(clierrors.New(clierrors.CodeUsage,
+			i18n.T("vm_id must be a VM UUID or a valid VM name", "vm_id должен быть UUID или корректным именем ВМ"),
+			i18n.T("Pass a VM UUID from vm_list, or pass the VM name via name.",
+				"Передайте UUID ВМ из vm_list или имя ВМ через name."))), true
 	}
 
 	eng, err := s.authedEngine(ctx, nil)

@@ -60,11 +60,11 @@ func TestMarketplaceList_RussianTable(t *testing.T) {
 	}
 	t.Logf("\n%s", out)
 	assertHas(t, out, []string{
-		"ВИД        ИМЯ                   ОТОБРАЖАЕМОЕ ИМЯ                КАК РАЗВЕРНУТЬ\n",
-		"vm-os      alse-base-1-7-7       Astra Linux SE «Базовый» 1.7.7  evo vm create <имя-вм> --image alse-base-1-7-7\n",
-		"vm-os      Ubuntu-24.04          Ubuntu 24.04                    evo vm create <имя-вм> --image Ubuntu-24.04\n",
-		"vm-app     OpensearchDashboards  OpenSearch Dashboards           evo vm create <имя-вм> --image OpensearchDashboards\n",
-		"k8s-addon  cert-manager          Cert Manager                    evo k8s add-addon <id-кластера> cert-manager\n",
+		"ВИД        ИМЯ                   ОТОБРАЖАЕМОЕ ИМЯ                ДОСТУПЕН ПРОЕКТУ  ПЛАТНЫЙ  КАК РАЗВЕРНУТЬ\n",
+		"vm-os      alse-base-1-7-7       Astra Linux SE «Базовый» 1.7.7  да                —        evo vm create <имя-вм> --image alse-base-1-7-7\n",
+		"vm-os      Ubuntu-24.04          Ubuntu 24.04                    да                —        evo vm create <имя-вм> --image Ubuntu-24.04\n",
+		"vm-app     OpensearchDashboards  OpenSearch Dashboards           да                —        evo vm create <имя-вм> --image OpensearchDashboards\n",
+		"k8s-addon  cert-manager          Cert Manager                    —                 нет      evo k8s add-addon <id-кластера> cert-manager\n",
 		"Показаны 6 из 8: vm-os — 2, vm-app — 1, k8s-addon — 3.\n",
 		"Скрыты образы: недоступны проекту: 1; не готовы ни в одной зоне: 1; показать — --all.\n",
 		"Недоступные проекту образы есть в каталоге Cloud.ru",
@@ -89,8 +89,8 @@ func TestMarketplaceList_RussianTable(t *testing.T) {
 	out, _, _ = execCLI(t, "marketplace", "list", "astra", "--all")
 	t.Logf("\n%s", out)
 	assertHas(t, out, []string{
-		"vm-os  AstraLinuxSmolensk1.8.3KES  Astra Linux Смоленск 1.8.3 KES  недоступен проекту\n",
-		"vm-os  astra-voronej               astra-voronej-cc11079           не готов ни в одной зоне\n",
+		"vm-os  AstraLinuxSmolensk1.8.3KES  Astra Linux Смоленск 1.8.3 KES  НЕТ               недоступен проекту\n",
+		"vm-os  astra-voronej               astra-voronej-cc11079           да                не готов ни в одной зоне\n",
 		"Показаны 3 из 3: vm-os — 3, vm-app — 0, k8s-addon — 0.",
 	})
 
