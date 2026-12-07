@@ -60,24 +60,63 @@ func vmReadRefs(args map[string]any) []string {
 	return refs
 }
 
+// checkedVMGetSelector validates vm_get's vm_id/name selector locally before
+// project admission and any HTTP calls (including IAM token requests on
+// --allow-project servers, D133).
+func checkedVMGetSelector(name string, next Handler) Handler {
+	if name != "vm_get" {
+		return next
+	}
+	return func(ctx context.Context, args map[string]any) (string, bool) {
+		if err := checkVMGetArgs(args); err != nil {
+			return errResult(err), true
+		}
+		return next(ctx, args)
+	}
+}
+
+// checkVMGetArgs validates vm_get's vm_id/name selector locally before project
+// admission and any HTTP calls (including IAM token requests on --allow-project
+// servers, D133). A missing selector is rejected by handleVMGet before auth.
+func checkVMGetArgs(args map[string]any) error {
+	ref, key, err := oneOfArgs(args, vmRefNotBoth(), "vm_id", "name")
+	if err != nil {
+		return err
+	}
+	if ref == "" {
+		return nil
+	}
+	// Accept either a strict hex UUID or a valid Compute VM name; reject
+	// malformed selectors (including UUID-like strings with non-hex characters)
+	// before calling IAM or Compute.
+	if !isUUID(ref) && provision.ValidName(i18n.T("VM", "ВМ"), ref) != nil {
+		if key == "vm_id" {
+			return clierrors.New(clierrors.CodeUsage,
+				i18n.T("vm_id must be a VM UUID or a valid VM name", "vm_id должен быть UUID или корректным именем ВМ"),
+				i18n.T("Pass a VM UUID from vm_list, or pass the VM name via name.",
+					"Передайте UUID ВМ из vm_list или имя ВМ через name."))
+		}
+		return clierrors.New(clierrors.CodeUsage,
+			i18n.T("name must be a valid VM name or UUID", "name должен быть корректным именем ВМ или UUID"),
+			i18n.T("Use 1-64 characters (Latin letter first, then letters, digits, '.', '-', '_'), or pass a VM UUID from vm_list.",
+				"Допустимо 1–64 символа (первая — латинская буква, дальше буквы, цифры, '.', '-', '_'), или передайте UUID ВМ из vm_list."))
+	}
+	return nil
+}
+
 func (s *Registry) handleVMGet(ctx context.Context, args map[string]any) (string, bool) {
 	// Both: the vm_id was taken and the name dropped without a word (QA
 	// 20.10, QA-11), as release_floating_ip did with id and ip_address; one
 	// of only spaces was dropped as well (break r4, R4-11).
-	ref, key, err := oneOfArgs(args, vmRefNotBoth(), "vm_id", "name")
+	if err := checkVMGetArgs(args); err != nil {
+		return errResult(err), true
+	}
+	ref, _, err := oneOfArgs(args, vmRefNotBoth(), "vm_id", "name")
 	if err != nil {
 		return errResult(err), true
 	}
 	if ref == "" {
 		return usageT("vm_id or name is required", "нужен vm_id или name"), true
-	}
-	// Accept either a UUID or a valid Compute VM name in vm_id (kept for
-	// released callers); reject malformed IDs before calling the API.
-	if key == "vm_id" && !looksUUID(ref) && provision.ValidName(i18n.T("VM", "ВМ"), ref) != nil {
-		return errResult(clierrors.New(clierrors.CodeUsage,
-			i18n.T("vm_id must be a VM UUID or a valid VM name", "vm_id должен быть UUID или корректным именем ВМ"),
-			i18n.T("Pass a VM UUID from vm_list, or pass the VM name via name.",
-				"Передайте UUID ВМ из vm_list или имя ВМ через name."))), true
 	}
 
 	eng, err := s.authedEngine(ctx, nil)
@@ -85,9 +124,9 @@ func (s *Registry) handleVMGet(ctx context.Context, args map[string]any) (string
 		return errResult(err), true
 	}
 
-	// Accept either a UUID or a human name.
+	// Accept either a strict UUID or a human name.
 	vmID := ref
-	if !looksUUID(ref) {
+	if !isUUID(ref) {
 		vm, e := s.resolveVM(ctx, ref, eng.Config.ProjectID)
 		if e != nil {
 			return errResult(e), true

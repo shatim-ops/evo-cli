@@ -281,7 +281,7 @@ func renderBillingFinops(p *output.Printer, w io.Writer, text string) error {
 		fmt.Fprintln(w, growth+i18n.T(": none.", ": нет."))
 		return nil
 	}
-	fmt.Fprintln(w, growth+i18n.T(", sums with VAT", ", суммы с НДС")+shown(len(a.Anomalies), a.AnomCut)+":")
+	fmt.Fprintln(w, growth+i18n.T(", sums with VAT (growth without VAT)", ", суммы с НДС (рост без НДС)")+shown(len(a.Anomalies), a.AnomCut)+":")
 	rows := make([][]string, len(a.Anomalies))
 	for i, an := range a.Anomalies {
 		delta := i18n.T("new", "новое")

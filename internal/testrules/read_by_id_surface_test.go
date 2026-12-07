@@ -294,11 +294,16 @@ func checkReadCardArguments(t *testing.T, tool tools.Tool, known readCardGaps) {
 				args[arg] = 123
 				check("non-string")
 				// A name, path or object key can contain punctuation. A new ID
-				// selector and any declared UUID must refuse a malformed ID.
+				// selector and any declared UUID must refuse a malformed ID,
+				// including a UUID-shaped string with non-hex characters (D133).
 				id := arg == "id" || strings.HasSuffix(arg, "_id")
 				if property["format"] == "uuid" || id || (card.Name == "s3_get" && arg == "bucket") {
 					args[arg] = "not-a-valid-id!@#"
 					check("malformed")
+				}
+				if property["format"] == "uuid" || id {
+					args[arg] = "00000000-0000-0000-0000-00000000000Z"
+					check("malformed-uuid")
 				}
 				// Spaces can be the entire S3 object key.
 				if property["type"] == "string" && !(card.Name == "s3_get" && arg == "key") {

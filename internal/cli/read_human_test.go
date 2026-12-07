@@ -16,6 +16,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -176,11 +177,77 @@ func shownInHumanForm(key, value, human, out string, answer any) bool {
 		// The Runway card row states the same note after its label.
 		note := strings.TrimPrefix(value, "runway ")
 		return strings.Contains(oneLine, "Runway: "+note)
+	case "billing_consumption vat.total":
+		return strings.HasPrefix(value, "excluding VAT:") && hasLineWith(human, "Total:", "without VAT")
+	case "billing_consumption vat.total_with_nds":
+		return strings.HasPrefix(value, "including VAT:") && hasLineWith(human, "Total:", "with VAT")
+	case "billing_consumption vat.by_service", "billing_finops vat.by_service":
+		if !strings.HasPrefix(value, "excluding VAT:") {
+			return false
+		}
+		if answerHasItems(answer, "by_service") {
+			return hasLineWith(human, "By service, sums with VAT")
+		}
+		return hasLineWith(human, "By service: no costs.")
+	case "billing_consumption vat.by_service.cost_with_nds", "billing_finops vat.by_service.cost_with_nds":
+		if !strings.HasPrefix(value, "including VAT:") {
+			return false
+		}
+		if answerHasItems(answer, "by_service") {
+			return hasLineWith(human, "By service, sums with VAT")
+		}
+		return hasLineWith(human, "By service: no costs.")
+	case "billing_finops vat.total_cost":
+		return strings.HasPrefix(value, "excluding VAT:") && hasLineWith(human, "Costs of the period:", "without VAT")
+	case "billing_finops vat.total_cost_with_nds":
+		return strings.HasPrefix(value, "including VAT:") && hasLineWith(human, "Costs of the period:", "with VAT")
+	case "billing_finops vat.daily_burn_with_nds":
+		return strings.HasPrefix(value, "including VAT:") && hasLineWith(human, "Per day:", "with VAT")
+	case "billing_finops vat.anomalies.now_with_nds":
+		if !strings.HasPrefix(value, "including VAT:") {
+			return false
+		}
+		if answerHasItems(answer, "anomalies") {
+			return hasLineWith(human, "Growth against ", "sums with VAT", "growth without VAT")
+		}
+		return hasLineWith(human, "Growth against ", ": none.")
+	case "billing_finops vat.anomalies.prev_with_nds":
+		if !strings.HasPrefix(value, "including VAT:") {
+			return false
+		}
+		if answerHasItems(answer, "anomalies") {
+			return hasLineWith(human, "Growth against ", "sums with VAT")
+		}
+		return hasLineWith(human, "Growth against ", ": none.")
 	case "doctor checks.http_status":
 		// Reachability probes omit the raw status code without --verbose
 		// because the API root answers 404 while proving reachability.
 		code, err := strconv.Atoi(value)
-		return err == nil && code >= 100 && code < 500 && strings.Contains(human, "reachable")
+		if err != nil || code < 100 || code >= 500 {
+			return false
+		}
+		m, _ := answer.(map[string]any)
+		checks, _ := m["checks"].([]any)
+		if len(checks) == 0 {
+			return false
+		}
+		matched := false
+		for _, item := range checks {
+			ch, _ := item.(map[string]any)
+			st, ok := num(ch["http_status"])
+			if !ok || int(st) != code {
+				continue
+			}
+			name, _ := ch["name"].(string)
+			if name == "" {
+				return false
+			}
+			matched = true
+			if !hasReachableLine(human, checkLabel(name)) {
+				return false
+			}
+		}
+		return matched
 	case "image_get create.tool", "k8s_addon_versions deploy_with.tool", "k8s_addons addons.deploy_with.tool", "marketplace_list items.deploy.tool":
 		// The JSON names the MCP tool; the CLI shows its equivalent command.
 		if cmd, ok := commandsByTool()[value]; ok {
@@ -207,11 +274,35 @@ func shownInHumanForm(key, value, human, out string, answer any) bool {
 		return strings.Contains(human, "—")
 	case "k8s_addon_versions releases.latest":
 		m, _ := answer.(map[string]any)
-		latest, _ := m["latest"].(string)
-		if latest != "" {
-			return strings.Contains(human, latest+" *")
+		releases, _ := m["releases"].([]any)
+		if len(releases) == 0 {
+			return false
 		}
-		return strings.Contains(human, "No version to install")
+		wantLatest := value == "true"
+		matched := false
+		for _, item := range releases {
+			rel, _ := item.(map[string]any)
+			ver, _ := rel["version"].(string)
+			isLatest, _ := rel["latest"].(bool)
+			if ver == "" || isLatest != wantLatest {
+				continue
+			}
+			matched = true
+			hasStar := strings.Contains(human, ver+" *")
+			if wantLatest && !hasStar {
+				return false
+			}
+			if !wantLatest && (hasStar || !strings.Contains(human, ver)) {
+				return false
+			}
+		}
+		if !matched {
+			return false
+		}
+		if latest, _ := m["latest"].(string); latest == "" {
+			return strings.Contains(human, "No version to install")
+		}
+		return true
 	case "status cloud_checked":
 		if !strings.Contains(human, "In the cloud") {
 			return false
@@ -226,17 +317,41 @@ func shownInHumanForm(key, value, human, out string, answer any) bool {
 			want := (time.Duration(int64(sec)) * time.Second).Truncate(time.Minute).String() + " left"
 			return strings.Contains(human, want)
 		}
-	default:
-		if strings.HasPrefix(key, "billing_consumption vat.") || strings.HasPrefix(key, "billing_finops vat.") {
-			switch {
-			case strings.HasPrefix(value, "including VAT:"):
-				return strings.Contains(human, "with VAT")
-			case strings.HasPrefix(value, "excluding VAT:"):
-				return strings.Contains(human, "without VAT")
+	}
+	return false
+}
+
+var reachableWord = regexp.MustCompile(`\breachable\b`)
+
+func hasLineWith(text string, parts ...string) bool {
+	for line := range strings.SplitSeq(text, "\n") {
+		ok := true
+		for _, p := range parts {
+			if !strings.Contains(line, p) {
+				ok = false
+				break
 			}
+		}
+		if ok {
+			return true
 		}
 	}
 	return false
+}
+
+func hasReachableLine(text, checkName string) bool {
+	for line := range strings.SplitSeq(text, "\n") {
+		if strings.Contains(line, checkName) && reachableWord.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
+func answerHasItems(answer any, field string) bool {
+	m, _ := answer.(map[string]any)
+	items, _ := m[field].([]any)
+	return len(items) > 0
 }
 
 // A value is never «shown» by the digits of a temporary directory of the
@@ -334,6 +449,18 @@ func groupThousands(n int64, sep string) string {
 }
 
 func TestShownInHumanForm(t *testing.T) {
+	doctorOK := map[string]any{"checks": []any{
+		map[string]any{"name": "IAM", "http_status": float64(200)},
+		map[string]any{"name": "Compute", "http_status": float64(404)},
+	}}
+	releasesAnswer := map[string]any{
+		"latest": "v1.14.0",
+		"releases": []any{
+			map[string]any{"version": "v1.14.0", "latest": true},
+			map[string]any{"version": "v1.13.0", "latest": false},
+		},
+	}
+	anomaliesPresent := map[string]any{"anomalies": []any{map[string]any{"service": "Compute"}}}
 	for _, c := range []struct {
 		name, key, value, human, out string
 		answer                       any
@@ -342,19 +469,28 @@ func TestShownInHumanForm(t *testing.T) {
 		{"currency rub", "billing_consumption currency", "RUB", "Total: 1,000 ₽", "", nil, true},
 		{"currency rub missing sign", "billing_consumption currency", "RUB", "Total: 1,000", "", nil, false},
 		{"currency non-rub", "billing_finops currency", "USD", "Total: 1,000 ₽", "", nil, false},
-		{"vat incl", "billing_finops vat.total_cost_with_nds", "including VAT: sum of amount_nds", "10 ₽ with VAT", "", nil, true},
-		{"vat excl", "billing_consumption vat.total", "excluding VAT: sum of amount", "10 ₽ without VAT", "", nil, true},
-		{"vat mismatch", "billing_consumption vat.total", "excluding VAT: sum of amount", "10 ₽ with VAT", "", nil, false},
+		{"vat incl on right row", "billing_finops vat.total_cost_with_nds", "including VAT: sum of amount_nds", "Costs of the period: 10 ₽ with VAT · 8 ₽ without VAT", "", nil, true},
+		{"vat incl on other row does not count", "billing_finops vat.daily_burn_with_nds", "including VAT: total_cost_with_nds per day", "Costs of the period: 10 ₽ with VAT\nPer day: 1 ₽", "", nil, false},
+		{"vat excl on right row", "billing_consumption vat.total", "excluding VAT: sum of amount", "Total: 10 ₽ with VAT · 8 ₽ without VAT", "", nil, true},
+		{"vat mismatch", "billing_consumption vat.total", "excluding VAT: sum of amount", "Total: 10 ₽ with VAT", "", nil, false},
+		{"vat anomalies both bases", "billing_finops vat.anomalies.now_with_nds", "including VAT: amount_nds; the growth is found by the sums excluding VAT", "Growth against 01.09–30.09, sums with VAT (growth without VAT):", "", anomaliesPresent, true},
+		{"vat anomalies missing growth basis", "billing_finops vat.anomalies.now_with_nds", "including VAT: amount_nds; the growth is found by the sums excluding VAT", "Growth against 01.09–30.09, sums with VAT:", "", anomaliesPresent, false},
+		{"vat unknown key refused", "billing_finops vat.credit_adjustment", "including VAT: manual adjustment 73c6da to next invoice", "Costs of the period: 10 ₽ with VAT · 8 ₽ without VAT", "", nil, false},
+		{"vat consumption unknown key refused", "billing_consumption vat.credit_adjustment", "excluding VAT: manual adjustment", "Total: 10 ₽ with VAT · 8 ₽ without VAT", "", nil, false},
 		{"runway note", "billing_finops runway_note", "runway not computed: the balance is the agreement's", "Runway:   not computed: the balance is the agreement's", "", nil, true},
-		{"doctor http_status", "doctor checks.http_status", "200", "ok  IAM  iam.api.cloud.ru reachable (5ms)", "", nil, true},
-		{"doctor http_status unreachable", "doctor checks.http_status", "200", "fail  IAM  timeout", "", nil, false},
+		{"doctor http_status", "doctor checks.http_status", "200", "ok  IAM  iam.api.cloud.ru reachable (5ms)\nok  Compute  compute.api.cloud.ru reachable (5ms)", "", doctorOK, true},
+		{"doctor http_status unreachable does not match", "doctor checks.http_status", "200", "fail  IAM  iam.api.cloud.ru unreachable (timeout)", "", doctorOK, false},
+		{"doctor http_status other check reachable does not match", "doctor checks.http_status", "200", "fail  IAM  timeout\nok  Compute  compute.api.cloud.ru reachable (5ms)", "", doctorOK, false},
 		{"tool to cli", "image_get create.tool", "provision", "  evo vm create <vm-name> --image Ubuntu", "", nil, true},
 		{"tool to cli wrong cmd", "k8s_addons addons.deploy_with.tool", "k8s_add_addon", "evo vm create", "", nil, false},
 		{"image role", "image_get fields.role", images.RoleKey, "evo: the SSH key", "", nil, true},
 		{"image role mismatch", "image_get fields.role", images.RoleKey, "evo: the login", "", nil, false},
 		{"has_schema true", "k8s_addon_versions releases.has_schema", "true", "SETTINGS SCHEMA\n62 B", "", nil, true},
 		{"has_schema false", "k8s_addon_versions releases.has_schema", "false", "SETTINGS SCHEMA\n—", "", nil, true},
-		{"releases latest", "k8s_addon_versions releases.latest", "true", "v1.14.0 *", "", map[string]any{"latest": "v1.14.0"}, true},
+		{"releases latest true", "k8s_addon_versions releases.latest", "true", "v1.14.0 *\nv1.13.0", "", releasesAnswer, true},
+		{"releases latest false", "k8s_addon_versions releases.latest", "false", "v1.14.0 *\nv1.13.0", "", releasesAnswer, true},
+		{"releases latest wrong star", "k8s_addon_versions releases.latest", "false", "v1.14.0 *\nv1.13.0 *", "", releasesAnswer, false},
+		{"releases latest missing star", "k8s_addon_versions releases.latest", "true", "v1.14.0\nv1.13.0", "", releasesAnswer, false},
 		{"status cloud_checked true", "status cloud_checked", "true", "In the cloud  running", "", nil, true},
 		{"status cloud_checked false", "status cloud_checked", "false", "In the cloud  not checked: timeout", "", nil, true},
 		{"status cloud_checked mismatch", "status cloud_checked", "true", "In the cloud  not checked: timeout", "", nil, false},
@@ -366,6 +502,61 @@ func TestShownInHumanForm(t *testing.T) {
 				t.Errorf("shownInHumanForm(%q, %q) = %v, want %v", c.key, c.value, got, c.want)
 			}
 		})
+	}
+}
+
+// Regression test: an unrendered VAT field added to billing_finops or
+// billing_consumption must be flagged as missing by the completeness pipeline,
+// never masked by a prefix match in shownInHumanForm.
+func TestRead_HumanShowsEveryValue_UnrenderedVATKeyFails(t *testing.T) {
+	lang := i18n.Lang()
+	i18n.SetLang(i18n.EN)
+	defer i18n.SetLang(lang)
+
+	var answer map[string]any
+	if err := json.Unmarshal([]byte(finopsAnswer), &answer); err != nil {
+		t.Fatal(err)
+	}
+	answer["vat"] = map[string]any{
+		"total_cost":               "excluding VAT: sum of amount",
+		"by_service":               "excluding VAT: amount",
+		"total_cost_with_nds":      "including VAT: sum of amount_nds",
+		"daily_burn_with_nds":      "including VAT: total_cost_with_nds per day",
+		"by_service.cost_with_nds": "including VAT: amount_nds",
+		"anomalies.now_with_nds":   "including VAT: amount_nds; the growth is found by the sums excluding VAT",
+		"anomalies.prev_with_nds":  "including VAT: amount_nds of the previous period",
+		"credit_adjustment":        "including VAT: manual adjustment 73c6da to next invoice",
+	}
+	raw, err := json.Marshal(answer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	p := output.NewWithWriter(&buf, output.ModePlain, false)
+	if err := renderBillingFinops(p, &buf, string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	human := buf.String()
+	if !strings.Contains(human, "sums with VAT (growth without VAT)") {
+		t.Fatalf("finops anomalies header must show both VAT bases, got:\n%s", human)
+	}
+	var unrendered []string
+	for _, miss := range valueMisses(answer, human, readForm) {
+		key := "billing_finops " + miss.path
+		if shownAsWritten(miss.value, human) || shownInHumanForm(key, miss.value, human, human, answer) || namedBySibling(answer, miss.path, miss.value, human) {
+			continue
+		}
+		unrendered = append(unrendered, key)
+	}
+	found := false
+	for _, k := range unrendered {
+		if k == "billing_finops vat.credit_adjustment" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("unrendered VAT key billing_finops vat.credit_adjustment was falsely accepted; unrendered=%v", unrendered)
 	}
 }
 

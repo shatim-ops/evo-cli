@@ -303,7 +303,7 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 				if networkCreate(t.Name) && a.target {
 					id = projectscope.Canonical(id)
 				}
-				if a.target && a.kind.byName && !looksUUID(id) {
+				if a.target && a.kind.byName && !isUUID(id) {
 					vm, err := r.resolveVMFor(ctx, t.Name, id, callProject(ctx))
 					if err != nil {
 						return errResult(err), true
@@ -313,7 +313,7 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 					}
 					id = vm.ID
 				}
-				if t.Name == "vpc_route_create" && a.name == "next_hop_vm_id" && !looksUUID(id) {
+				if t.Name == "vpc_route_create" && a.name == "next_hop_vm_id" && !isUUID(id) {
 					return errResult(notInProject(a.kind, id)), true
 				}
 				if err := c.checkArgument(ctx, t.Name, a, id); err != nil {
@@ -517,7 +517,7 @@ func inProjectList(what, listTool string, list func(ctx context.Context, c *owne
 	// held: the call's project holds id (a name is the handler's to find
 	// there, byName).
 	held := func(ctx context.Context, c *ownerCall, id string) (bool, error) {
-		if k.byName && !looksUUID(id) {
+		if k.byName && !isUUID(id) {
 			return true, nil
 		}
 		ids, err := list(ctx, c)
