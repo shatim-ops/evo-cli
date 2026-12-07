@@ -91,6 +91,7 @@ func TestPriceClasses_OneLinePerResource(t *testing.T) {
 				{Resource: ResourceDisk, Class: PricePaidUnpriced, Note: "the flavor size is unknown"},
 				{Resource: ResourceFloatingIP, Class: PricePaidUnpriced, Note: "the flavor size is unknown"}}},
 		{"subnet", CreatePreview{Resource: ResourceSubnet, Name: "s"}, []ResourcePrice{{Resource: ResourceSubnet, Class: PriceZeroAtCreate, Note: "subnets are free in Evolution"}}},
+		{"vpc", CreatePreview{Resource: ResourceVPC, Name: "v"}, []ResourcePrice{{Resource: ResourceVPC, Class: PriceZeroAtCreate, Note: "empty VPC is free; billable resources inside it are charged by their own tariffs"}}},
 		{"DNS zone", CreatePreview{Resource: ResourceDNSZone}, []ResourcePrice{{Resource: ResourceDNSZone, Class: PricePriced}}},
 	} {
 		c.p.Price()
@@ -124,11 +125,22 @@ func TestPriceClasses_OneLinePerResource(t *testing.T) {
 	if !strings.Contains(string(b), `"price_classes":[{"resource":"s3_bucket","class":"zero_at_create"`) {
 		t.Errorf("JSON: %s", b)
 	}
-	// A billable resource without a price says it is billable.
+	// An empty VPC costs 0 at creation; resources inside it are charged by their own tariffs.
 	p = CreatePreview{Resource: ResourceVPC, Name: "v"}
+	p.Price()
+	if line := strings.Join(createCostLines(p), "\n"); !strings.Contains(line, "0 RUB") || !strings.Contains(line, "free") ||
+		!strings.Contains(line, p.PriceClasses[0].Note) || !strings.Contains(line, p.TariffURL) {
+		t.Errorf("VPC cost line %q: want 0 RUB, free note (%q) and tariff URL (%q)", line, p.PriceClasses[0].Note, p.TariffURL)
+	}
+	b, _ = json.Marshal(p)
+	if !strings.Contains(string(b), `"price_classes":[{"resource":"vpc","class":"zero_at_create"`) {
+		t.Errorf("VPC JSON: %s", b)
+	}
+	// A billable resource without a price says it is billable.
+	p = CreatePreview{Resource: ResourceVPCRoute, Name: "r"}
 	p.Price()
 	if line := strings.Join(createCostLines(p), "\n"); !strings.Contains(line, "billable") || strings.Contains(line, "free") ||
 		!strings.Contains(line, p.PriceClasses[0].Note) {
-		t.Errorf("VPC cost line %q: want billable and why (%q)", line, p.PriceClasses[0].Note)
+		t.Errorf("VPC route cost line %q: want billable and why (%q)", line, p.PriceClasses[0].Note)
 	}
 }

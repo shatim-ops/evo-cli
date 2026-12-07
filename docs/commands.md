@@ -1272,7 +1272,7 @@ evo billing balance [flags]
 ```text
 Стоимость потребления за период по сервисам: по договору или по проекту.
 
-Стоимость потребления за период — по договору (CLOUDRU_AGREEMENT_ID) или, без него, по проекту; поле scope в ответе говорит, по чему. Сводка по сервисам: total (без НДС, сумма amount), total_with_nds (с НДС, сумма amount_nds), records, by_service — по убыванию стоимости (без НДС), с cost_with_nds (с НДС). Только чтение. Роли: для договора — администратор организации или администратор затрат; для проекта — администратор проекта (platform.project.admin). Для FinOps и анализа затрат. Для задачи только на чтение человек может запустить сервер с evo mcp --read-only: такой сервер ничего не меняет в облаке.
+Стоимость потребления за период — по договору (CLOUDRU_AGREEMENT_ID) или, без него, по проекту; поле scope в ответе говорит, по чему. Сводка по сервисам: total (без НДС, сумма amount), total_with_nds (с НДС, сумма amount_nds), records, by_service — по убыванию стоимости (без НДС), с cost_with_nds (с НДС). Разбивка by_service ограничена 12 верхними сервисами по убыванию стоимости без НДС; если сервисов больше, поле by_service_truncated показывает число скрытых позиций, но итог (total и total_with_nds) всегда считается по всем строкам потребления за период. Чтобы получить полную разбивку, сузьте отбор (--project-id, более короткий период --start/--end) или выгрузите детализацию в личном кабинете Cloud.ru. Только чтение. Роли: для договора — администратор организации или администратор затрат; для проекта — администратор проекта (platform.project.admin). Для FinOps и анализа затрат. Для задачи только на чтение человек может запустить сервер с evo mcp --read-only: такой сервер ничего не меняет в облаке.
 
 Вызывает инструмент billing_consumption (подробнее: 'evo tools describe billing_consumption').
 ```
@@ -1285,7 +1285,7 @@ evo billing consumption [flags]
 
 ```
   evo billing consumption --start 2026-10-01 --end 2026-10-19
-  evo billing consumption --start 2026-10-01 --project-id <UUID> --json | jq '.by_service'
+  evo billing consumption --start 2026-10-01 --project-id <UUID> --json | jq '{total, total_with_nds, by_service, by_service_truncated}'
 ```
 
 ### Options
@@ -1322,7 +1322,7 @@ evo billing consumption [flags]
 ```text
 Отчёт FinOps: распределение затрат, аномалии, темп расходов, запас баланса.
 
-Отчёт FinOps (только чтение). INFORM — распределение затрат по сервисам и аномалии относительно предыдущего периода той же длины; QUANTIFY — дневной темп расходов, на сколько дней хватит баланса, прогнозная дата нулевого баланса и, если задан бюджет, его проверка. Затраты без НДС (amount); total_cost_with_nds, daily_burn_with_nds, cost_with_nds в by_service и prev_with_nds/now_with_nds в anomalies — с НДС (amount_nds); запас и бюджет — по затратам без НДС. Отбор — как у 'evo billing consumption'; без CLOUDRU_AGREEMENT_ID баланс и запас неизвестны. Перенесён из finops_report.py. Для анализа затрат, предупреждений о запасе и проверки бюджета. Для задачи только на чтение человек может запустить сервер с evo mcp --read-only: такой сервер ничего не меняет в облаке.
+Отчёт FinOps (только чтение). INFORM — распределение затрат по сервисам и аномалии относительно предыдущего периода той же длины; QUANTIFY — дневной темп расходов, на сколько дней хватит баланса, прогнозная дата нулевого баланса и, если задан бюджет, его проверка. Затраты без НДС (amount); total_cost_with_nds, daily_burn_with_nds, cost_with_nds в by_service и prev_with_nds/now_with_nds в anomalies — с НДС (amount_nds); запас и бюджет — по затратам без НДС. Разбивка by_service и список anomalies ограничены 12 верхними позициями: если сервисов больше 12, поле by_service_truncated показывает число скрытых сервисов; если аномалий больше 12, поле anomalies_truncated показывает число скрытых аномалий, но итог (total_cost и total_cost_with_nds) всегда считается по всем строкам потребления за период. Чтобы получить полную разбивку, сузьте отбор (--project-id, более короткий период --start/--end или --days) или выгрузите детализацию в личном кабинете Cloud.ru. Отбор — как у 'evo billing consumption'; без CLOUDRU_AGREEMENT_ID баланс и запас неизвестны. Перенесён из finops_report.py. Для анализа затрат, предупреждений о запасе и проверки бюджета. Для задачи только на чтение человек может запустить сервер с evo mcp --read-only: такой сервер ничего не меняет в облаке.
 
 Вызывает инструмент billing_finops (подробнее: 'evo tools describe billing_finops').
 ```
@@ -1336,7 +1336,7 @@ evo billing finops [flags]
 ```
   evo billing finops
   evo billing finops --days 7 --budget 50000
-  evo billing finops --json
+  evo billing finops --project-id <UUID> --json | jq '{total_cost, by_service, by_service_truncated}'
 ```
 
 ### Options
@@ -4070,9 +4070,9 @@ evo dns zone-create <domain> [flags]
 ### Examples
 
 ```
-  evo dns zone-create example.com --dry-run
-  evo dns zone-create example.com --yes
-  evo dns zone-create corp.internal --type private --yes
+  evo dns zone-create example.com. --dry-run
+  evo dns zone-create example.com. --yes
+  evo dns zone-create corp.internal. --type private --yes
 ```
 
 ### Options

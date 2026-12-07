@@ -27,6 +27,7 @@ func TestGateNet_RefusalWithoutConsentIsTheRefusalWithIt(t *testing.T) {
 		{"no name", "ar_create", map[string]any{}, "USAGE"},
 		{"no name", "snat_create", map[string]any{}, "USAGE"},
 		{"no domain", "dns_zone_create", map[string]any{}, "USAGE"},
+		{"domain without trailing dot", "dns_zone_create", map[string]any{"domain": "example.com"}, "USAGE"},
 		{"vpc_id of a public zone", "dns_zone_create", map[string]any{"domain": "example.com.", "vpc_id": resMine}, "USAGE"},
 		{"no name", "tg_create", map[string]any{}, "USAGE"},
 	} {

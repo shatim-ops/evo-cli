@@ -279,3 +279,95 @@ func TestVMGet_NamesTheAllowedAddressPairs(t *testing.T) {
 		t.Errorf("an interface with no pairs: %s, want an empty allowed_address_pairs", text)
 	}
 }
+
+// #2673 + #2669: when the VM card is read but the separate interface list fails
+// (API_ERROR or IAM 403), vm_get diagnose keeps checking the interface state
+// from the card, gives a safe explanation without leaking raw error text or
+// secrets, and marks ports/exposure as not_checked so callers distinguish
+// unknown exposure from confirmed zero open ports.
+func TestVMGet_DiagnoseInterfacesListFailedMarksPortsNotChecked(t *testing.T) {
+	const secretLeak = "Bearer_s3cr3t_internal_token_9988"
+
+	// Baseline: healthy VM with confirmed zero open ports.
+	okWorld := newDiagWorld(t)
+	okWorld.rules[faultSG] = nil
+	okMap, okText := diagnosis(t, okWorld)
+	okExp, _ := okMap["exposure"].(map[string]any)
+	if okMap["result"] != "ok" || okMap["not_checked"] != nil || okExp["status"] != "checked" || okExp["not_checked"] != nil {
+		t.Fatalf("confirmed zero open ports baseline: %s", okText)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		err        error
+		wantReason string
+		wantWhy    string
+	}{
+		{"api error with raw secret", clierrors.New(clierrors.CodeAPIError, "status 500: "+secretLeak, "raw hint "+secretLeak), "API_ERROR", "API_ERROR"},
+		{"status error 500 with secret body", &provision.StatusError{Status: 500, Body: secretLeak}, "API_ERROR", "API_ERROR"},
+		{"iam 403", clierrors.New(clierrors.CodeAuthFailed, "forbidden: "+secretLeak, ""), "AUTH_FAILED", "IAM, 403"},
+		{"status error 403", &provision.StatusError{Status: 403, Body: secretLeak}, "AUTH_FAILED", "IAM, 403"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newDiagWorld(t)
+			w.ifaceErr = tc.err
+			m, text := diagnosis(t, w)
+
+			if strings.Contains(text, secretLeak) {
+				t.Fatalf("raw error/secret leaked in diagnose output: %s", text)
+			}
+			if m["result"] != "incomplete" {
+				t.Errorf("result = %v, want incomplete: %s", m["result"], text)
+			}
+			if m["security_groups"] != nil {
+				t.Errorf("security_groups should be omitted when interface list failed, got %v", m["security_groups"])
+			}
+
+			// Interface state from the VM card is still checked alongside not_checked.
+			checks, _ := m["checks"].([]any)
+			hasIfaceCheck := false
+			for _, raw := range checks {
+				c, _ := raw.(map[string]any)
+				if name, _ := c["check"].(string); strings.HasPrefix(name, "interface_state:") && c["result"] == "ok" {
+					hasIfaceCheck = true
+				}
+			}
+			if !hasIfaceCheck {
+				t.Errorf("missing interface_state check from card: %s", text)
+			}
+
+			// not_checked lists both interfaces (with safe explanation) and ports.
+			nc, _ := m["not_checked"].([]any)
+			var seenIface, seenPorts bool
+			for _, raw := range nc {
+				entry, _ := raw.(map[string]any)
+				why, _ := entry["why"].(string)
+				switch entry["check"] {
+				case "interfaces":
+					seenIface = entry["reason"] == tc.wantReason && strings.Contains(why, tc.wantWhy)
+				case "ports":
+					seenPorts = entry["reason"] == tc.wantReason && strings.Contains(why, "ports")
+				}
+			}
+			if !seenIface || !seenPorts {
+				t.Errorf("not_checked = %v, want interfaces (%s/%s) and ports: %s", nc, tc.wantReason, tc.wantWhy, text)
+			}
+
+			// Exposure explicitly reports not_checked and omits empty port arrays.
+			exp, _ := m["exposure"].(map[string]any)
+			if exp["status"] != "not_checked" || exp["not_checked"] != true || exp["open_to_internet"] != nil || exp["port_22"] != nil {
+				t.Errorf("exposure = %v, want status=not_checked, not_checked=true, and omitted port arrays: %s", exp, text)
+			}
+		})
+	}
+
+	// Partial rules failure: exposure is marked incomplete (not_checked=true)
+	// while keeping the existing single rules entry in not_checked.
+	rw := newDiagWorld(t)
+	rw.rulesErr[faultSG] = clierrors.New(clierrors.CodeAPIError, "status 500: "+secretLeak, "")
+	rm, rtext := diagnosis(t, rw)
+	rexp, _ := rm["exposure"].(map[string]any)
+	if strings.Contains(rtext, secretLeak) || rm["result"] != "incomplete" || rexp["status"] != "incomplete" || rexp["not_checked"] != true {
+		t.Errorf("partial rules failure: want safe incomplete exposure, got %s", rtext)
+	}
+}

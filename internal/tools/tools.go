@@ -632,7 +632,7 @@ func (s *Registry) registerTools() {
 			Description: "Create a block-storage disk. Pass attach_to=<VM name/uuid> to create it in that VM's zone and (with confirmed) attach it in one step — disks must be in the SAME zone as the VM. NB: attaching adds a NEW block device; it does NOT grow the VM's existing filesystem (you then partition/format/mount it on the VM). Resizing the boot disk in place is NOT available via this API (console-only).",
 			InputSchema: objSchema(map[string]any{
 				"name":      strProp("Disk name."),
-				"size_gb":   intProp("Disk size in GB (required; max 16384)."),
+				"size_gb":   inRange(1, provision.MaxDiskGB, intProp("Disk size in GB (required; max 16384).")),
 				"disk_type": strProp("Disk type name (e.g. from list_disk_types) or UUID. Default: an SSD type."),
 				"attach_to": strProp("VM name or UUID to create-in-zone and auto-attach to (e.g. 'vm-712c44')."),
 				"zone":      strProp("Availability zone name or UUID (alternative to attach_to; default: configured region)."),

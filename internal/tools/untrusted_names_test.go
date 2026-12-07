@@ -254,6 +254,8 @@ func meaningfulString(a string) string {
 		return "80"
 	case a == "start" || a == "end" || a == "from" || a == "to" || strings.HasSuffix(a, "_date"):
 		return "2026-11-01"
+	case a == "domain":
+		return "example.com."
 	case a == "name" || strings.HasSuffix(a, "_name"):
 		return "web"
 	}

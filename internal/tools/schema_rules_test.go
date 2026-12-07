@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // schemaRule is a static rule of an argument the schema declares (D36):
@@ -25,6 +26,7 @@ type schemaRule struct {
 // and the CLI alike.
 var schemaRules = map[string]schemaRule{
 	"deploy.disk_size":                {min: 0},
+	"disk_create.size_gb":             {min: 1, max: provision.MaxDiskGB},
 	"provision.disk_size":             {min: 0},
 	"billing_finops.days":             {min: 1, max: maxFinopsDays},
 	"image_create.min_cpu":            {min: 0},

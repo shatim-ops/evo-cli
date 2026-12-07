@@ -101,6 +101,11 @@ var priceClasses = map[string]priceDecl{
 		whyRU: "в тарифе зоны нет цены за DNS-запись"},
 	ResourceSubnet: {zero: "subnets are free in Evolution",
 		zeroRU: "подсети в Evolution бесплатны"},
+	// Evolution VPC itself is free; billable resources created inside it
+	// (VMs, disks, public IPs, load balancers, SNAT) are charged by their
+	// own tariffs (https://cloud.ru/docs/evolution-vpc/ug/topics/pricing).
+	ResourceVPC: {zero: "empty VPC is free; billable resources inside it are charged by their own tariffs",
+		zeroRU: "пустая VPC бесплатна; тарифицируемые ресурсы внутри неё оплачиваются по своим тарифам"},
 	ResourceS3Object: {why: "its storage and the upload are billed by the tariff of Object Storage",
 		whyRU: "хранение и загрузка оплачиваются по тарифу Object Storage"},
 	// No line of the tariffs names these: «count it as billable» rather
@@ -108,8 +113,6 @@ var priceClasses = map[string]priceDecl{
 	ResourceImage: {why: "no line of the tariffs names it",
 		whyRU: "в тарифах строки для него нет"},
 	ResourceSecret: {why: "no line of the tariffs names it",
-		whyRU: "в тарифах строки для него нет"},
-	ResourceVPC: {why: "no line of the tariffs names it",
 		whyRU: "в тарифах строки для него нет"},
 	ResourceVPCRoute: {why: "no line of the tariffs names it",
 		whyRU: "в тарифах строки для него нет"},
