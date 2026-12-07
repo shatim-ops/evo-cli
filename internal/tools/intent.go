@@ -179,7 +179,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		// A create the platform took whose operation goes on: the same
 		// call again reads it (rememberMade, repeatOfMade); a delete that
 		// answers its resource gone ends it (forgetMadeOf).
-		if !r.rememberMade(rec, answer, eng) && networkCreate(name) {
+		if !r.rememberMadeWithArgs(rec, args, answer, eng) && networkCreate(name) {
 			rec.Sent = rec.Sent || callSent(ctx)
 			intent.End(rec, out)
 			return
@@ -1582,6 +1582,9 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	if props, _ := t.InputSchema["properties"].(map[string]any); props["project_id"] != nil && in.ProjectID != "" {
 		listArgs["project_id"] = in.ProjectID
 	}
+	for k, v := range listedCheckArgs(in.Tool) {
+		listArgs[k] = v
+	}
 	text, isErr := h(ctx, listArgs)
 	var m map[string]any
 	if isErr || json.Unmarshal([]byte(text), &m) != nil {
@@ -1599,6 +1602,9 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	}
 	for _, it := range items {
 		o, _ := it.(map[string]any)
+		if !listedRowMatchesTool(in.Tool, o) {
+			continue
+		}
 		id, _ := o["id"].(string)
 		name, _ := o["name"].(string)
 		if isCreate && statusGone(firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))) {

@@ -26,6 +26,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -97,7 +98,8 @@ func madeKey(tool string, canon []byte, name, target string) string {
 // repeat of the call reads instead of creating again. A PostgreSQL backup
 // can have a receipt for its operation before its backup ID is known.
 func madeGoesOn(tool, answer string) (id, next string, nextArgs map[string]any, ok bool) {
-	if _, isCreate := createdOf(tool); !isCreate || answerReason(answer) != "" {
+	c, isCreate := createdOf(tool)
+	if !isCreate || answerReason(answer) != "" {
 		return "", "", nil, false
 	}
 	var m map[string]any
@@ -107,6 +109,20 @@ func madeGoesOn(tool, answer string) (id, next string, nextArgs map[string]any, 
 	next, _ = m["next_tool"].(string)
 	nextArgs, _ = m["next_args"].(map[string]any)
 	id = createdID(tool, m)
+	if id == "" && c.arg != "" {
+		// Resources keyed by an input argument (e.g. ca_deploy by name,
+		// secret_create by path) have c.id == "" so createdID returns "".
+		// Prefer c.arg (matching Decl.Delete.arg for forgetDeletedMade),
+		// falling back to next_args[c.arg] or c.lost (e.g. lostCreate).
+		id = firstNonEmptyStr(strings.TrimSpace(stringArg(m, c.arg)), strings.TrimSpace(stringArg(nextArgs, c.arg)), strings.TrimSpace(stringArg(m, c.lost)))
+	}
+	if opTool := receiptOperation(tool); opTool != "" && networkCreate(tool) {
+		op := stringArg(m, "operation_id")
+		if next != opTool || op == "" || op != stringArg(nextArgs, "operation_id") {
+			return "", "", nil, false
+		}
+		return id, next, nextArgs, true
+	}
 	if id == "" && next != "" && next == receiptOperation(tool) {
 		op := stringArg(m, "operation_id")
 		return "", next, nextArgs, op != "" && op == stringArg(nextArgs, "operation_id")
@@ -186,10 +202,56 @@ func madeNotFound(read string) bool {
 	return reason == clierrors.CodeNotFound || reason == clierrors.CodeVMNotFound
 }
 
+// listedCheckArgs returns extra list arguments needed to scope a create's list
+// check to resources owned by tool (e.g. private images for image_create,
+// matching tools_image.go).
+func listedCheckArgs(tool string) map[string]any {
+	if tool == "image_create" {
+		return map[string]any{"type": provision.ImageTypePrivate}
+	}
+	return nil
+}
+
+// listedRowMatchesTool reports whether a list row belongs to the resource scope
+// owned by tool (e.g. private images only for image_create).
+func listedRowMatchesTool(tool string, row map[string]any) bool {
+	if tool == "image_create" {
+		if typ := stringArg(row, "type"); typ != "" && !strings.EqualFold(typ, provision.ImageTypePrivate) {
+			return false
+		}
+	}
+	return true
+}
+
+// listArgsFromCall builds the required parent arguments for c.list from the
+// create call's args (with fallback to rec.Target when args is omitted).
+func listArgsFromCall(c created, args map[string]any, target string) (map[string]any, bool) {
+	if len(c.listArgs) == 0 {
+		return nil, true
+	}
+	targetKey, targetVal, hasTarget := strings.Cut(target, "=")
+	out := make(map[string]any, len(c.listArgs))
+	for _, k := range c.listArgs {
+		v := stringArg(args, k)
+		if v == "" && hasTarget && targetKey == k {
+			v = targetVal
+		}
+		if v == "" {
+			return nil, false
+		}
+		out[k] = v
+	}
+	return out, true
+}
+
 // rememberMade keeps the create of the call of record rec when its answer
 // goes on. A false result means that the accepted create has no durable
 // receipt. Its sent intent can then continue to guard its target.
 func (r *Registry) rememberMade(rec intent.Intent, answer string, eng *engine.Engine) bool {
+	return r.rememberMadeWithArgs(rec, nil, answer, eng)
+}
+
+func (r *Registry) rememberMadeWithArgs(rec intent.Intent, args map[string]any, answer string, eng *engine.Engine) bool {
 	id, next, nextArgs, ok := madeGoesOn(rec.Tool, answer)
 	root, rooted := r.stateDir()
 	if !ok {
@@ -201,6 +263,22 @@ func (r *Registry) rememberMade(rec intent.Intent, answer string, eng *engine.En
 	// The consent of this call is not kept: a later call gives its own,
 	// or none (A19-1).
 	nextArgs = withoutConsent(nextArgs)
+	// A read next_tool returned for a machine caller (e.g. image_get, cert_get,
+	// ca_get, k8s_nodepool_get) may not belong to the closed madeStepReads list.
+	// Do not persist an unpermitted read in made/; use the resource's list tool
+	// (copying any required c.listArgs from args) instead so a repeat checks the
+	// list without contradicting its own step. Mutating next steps (e.g.
+	// disk_attach) are preserved and reported without being executed.
+	if stepTool, found := r.Lookup(next); found && !stepTool.Mutating && !NeedsConsent(stepTool, nextArgs) && !r.madeStepReads(rec.Tool, stepTool) {
+		if c, ok := createdOf(rec.Tool); ok && c.list != "" && !networkCreate(rec.Tool) {
+			if listArgs, ok := listArgsFromCall(c, args, rec.Target); ok {
+				if rec.Tool == "image_create" {
+					listArgs = map[string]any{"type": provision.ImageTypePrivate}
+				}
+				next, nextArgs = c.list, listArgs
+			}
+		}
+	}
 	mc := madeCall{Tool: rec.Tool, Name: rec.Name, Target: rec.Target, ProjectID: rec.ProjectID, Key: rec.Key, KeyFingerprint: rec.KeyFingerprint,
 		ID: id, Next: next, NextArgs: nextArgs, StartedAt: clock.Now()}
 	if networkCreate(rec.Tool) && next == receiptOperation(rec.Tool) {
@@ -727,8 +805,8 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 		forget()
 		return "", false, false
 	}
-	listSaid, listed, _ := r.checkByList(ctx, intent.Intent{Tool: name, Name: mc.Name, Target: mc.Target, ProjectID: mc.ProjectID}, mc.ProjectID)
-	if listed {
+	listSaid, listed, listedID := r.checkByList(ctx, intent.Intent{Tool: name, Name: mc.Name, Target: mc.Target, ProjectID: mc.ProjectID}, mc.ProjectID)
+	if listed && (name != "image_create" || mc.ID == "" || listedID == mc.ID) {
 		forget()
 		return "", false, false
 	}
@@ -855,7 +933,7 @@ func forgetDeletedMade(root, name string, args map[string]any, answer string, ow
 func forgetMadeOf(journal, file string) {
 	dir := filepath.Dir(file)
 	name := filepath.Base(file)
-	if (dir != filepath.Join(journal, "made") && dir != filepath.Join(journal, "observed")) || !madeName.MatchString(name) {
+	if (dir != filepath.Join(journal, "made") && dir != filepath.Join(journal, "observed") && dir != filepath.Join(journal, "deleting")) || !madeName.MatchString(name) {
 		return
 	}
 	info, err := os.Lstat(dir)

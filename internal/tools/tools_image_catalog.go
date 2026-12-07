@@ -159,6 +159,7 @@ func (s *Registry) handleImageList(ctx context.Context, args map[string]any) (st
 // notInProjectNote explains available_in_project=false and
 // hidden_not_in_project to an agent.
 const notInProjectNote = "Some images of the shared Cloud.ru catalogue are not available to this project (the catalogue as the project sees it, project_id=, leaves them out): a VM cannot be created from them — provision, deploy and deploy_plan refuse them before anything is created (the API would answer 422 wrong_image). Why is unverified: probably the Marketplace product has to be connected to the project first."
+const notInProjectNoteRU = "Часть образов общего каталога Cloud.ru недоступна этому проекту (каталог проекта их не включает): создать ВМ из них нельзя — provision, deploy и deploy_plan отклонят вызов заранее (API вернул бы 422 wrong_image). Причина не подтверждена: вероятно, продукт Маркетплейса нужно сначала подключить к проекту."
 
 func hasNotInProject(list []*provision.Image) bool {
 	for _, img := range list {
@@ -250,14 +251,20 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 		},
 	}
 	if len(needs) > 0 {
-		out["note"] = "The image has mandatory fields evo cannot fill (" + strings.Join(needs, ", ") +
-			"): pass them to provision in image_metadata (CLI: --meta field=value), or the call is refused before anything is created."
+		out["note"] = i18n.Tf(
+			"The image has mandatory fields evo cannot fill (%s): pass them to provision in image_metadata (CLI: --meta field=value), or the call is refused before anything is created.",
+			"У образа есть обязательные поля, которые evo не заполняет сам (%s): передайте их в provision через image_metadata (CLI: --meta имя=значение), иначе вызов будет отклонён до создания ВМ.",
+			strings.Join(needs, ", "),
+		)
 	}
 	if img.NotInProject {
 		// No "create": provision would refuse it.
 		delete(out, "create")
 		out["available_in_project"] = false
-		out["note"] = notInProjectNote + " Pick another image: image_list (it hides such images by default)."
+		out["note"] = i18n.T(
+			notInProjectNote+" Pick another image: image_list (it hides such images by default).",
+			notInProjectNoteRU+" Выберите другой образ через image_list (по умолчанию такие образы скрыты).",
+		)
 	}
 	return toJSON(out), false
 }

@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -35,8 +37,14 @@ type networkDeletion struct {
 }
 
 // An unknown return after a counted DELETE proves an attempt on a live ID.
-// The signed sender otherwise names the intent that still owns the request.
-const deleteReturnedUnknown = "returned_unknown"
+// An accepted asynchronous DELETE without a usable operation ID records that
+// the cloud accepted the deletion so repeats report progress without sending a
+// second DELETE. The signed sender otherwise names the intent that still owns
+// the request.
+const (
+	deleteReturnedUnknown = "returned_unknown"
+	deleteAcceptedNoOp    = "accepted_no_op"
+)
 
 func (r *Registry) deletionReceipts(ctx context.Context, create string) []networkDeletion {
 	root, ok := r.stateDir()
@@ -134,7 +142,7 @@ func (d networkDeletion) previouslySeen(id string) bool {
 func (d networkDeletion) finishedDeleteSend() bool {
 	mc := d.made
 	switch mc.DeleteSender {
-	case deleteReturnedUnknown:
+	case deleteReturnedUnknown, deleteAcceptedNoOp:
 		return true
 	case "":
 		return false
@@ -203,6 +211,7 @@ func (mc madeCall) withoutDelete() madeCall {
 // Publish the resource seen by the delete before sending it. A concurrent
 // create may inspect the resource while the service still handles the DELETE.
 func (d *networkDeletion) bindDelete(ctx context.Context, id, op string) bool {
+	op = strings.TrimSpace(op)
 	mc := d.made
 	mc.DeleteSender = ""
 	if op == "" {
@@ -223,7 +232,7 @@ func (d *networkDeletion) bindDelete(ctx context.Context, id, op string) bool {
 func (d *networkDeletion) senderActive(ctx context.Context, r *Registry, tool string, args map[string]any) bool {
 	mc := d.made
 	switch mc.DeleteSender {
-	case deleteReturnedUnknown:
+	case deleteReturnedUnknown, deleteAcceptedNoOp:
 		return false
 	case "":
 		// Check older receipts below.
@@ -253,17 +262,118 @@ func (d *networkDeletion) senderActive(ctx context.Context, r *Registry, tool st
 	return false
 }
 
+// networkDeleteDir stores signed receipts for standalone asynchronous
+// vpc_route_delete calls that were accepted without an operation ID and had no
+// creation receipt in made/. Keeping them in a sibling directory inside the
+// intent journal prevents repeats from sending a second DELETE without mixing
+// them into creation receipts.
+func networkDeleteDir(root string) string { return filepath.Join(intent.Dir(root), "deleting") }
+
+func standaloneDeleteKey(create, projectID, target, id string) string {
+	h := sha256.New()
+	for _, part := range []string{create, projectscope.Canonical(projectID), target, id} {
+		h.Write([]byte(part))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil)[:12]) + ".json"
+}
+
+func (r *Registry) loadStandaloneDelete(ctx context.Context, create, target, id string) (madeCall, bool) {
+	root, ok := r.stateDir()
+	if !ok || id == "" {
+		return madeCall{}, false
+	}
+	eng, err := r.engineFor(ctx, nil)
+	if err != nil || eng == nil || eng.Config.ProjectID == "" || !r.admitRecordProject(eng.Config.ProjectID) {
+		return madeCall{}, false
+	}
+	file := filepath.Join(networkDeleteDir(root), standaloneDeleteKey(create, eng.Config.ProjectID, target, id))
+	data, err := config.ReadFileNoFollow(file)
+	if err != nil {
+		return madeCall{}, false
+	}
+	var mc madeCall
+	if json.Unmarshal(data, &mc) != nil {
+		return madeCall{}, false
+	}
+	if mc.Tool != create || mc.ID != id || mc.Target != target ||
+		projectscope.Canonical(mc.ProjectID) != projectscope.Canonical(eng.Config.ProjectID) ||
+		!mc.sameNetworkMaker(eng) || !mc.deleting(eng) || mc.DeleteSender != deleteAcceptedNoOp {
+		return madeCall{}, false
+	}
+	if mc.deleteWaitExpired(deletePending) {
+		forgetMadeOf(intent.Dir(root), file)
+		return madeCall{}, false
+	}
+	return mc, true
+}
+
+func (r *Registry) saveStandaloneDelete(ctx context.Context, create, target, id string) {
+	root, ok := r.stateDir()
+	if !ok || id == "" {
+		return
+	}
+	eng, err := r.engineFor(ctx, nil)
+	if err != nil || eng == nil || eng.Config.ProjectID == "" || eng.Maker() == nil || !r.admitRecordProject(eng.Config.ProjectID) {
+		return
+	}
+	mc := madeCall{
+		Tool:            create,
+		Target:          target,
+		ProjectID:       eng.Config.ProjectID,
+		Key:             eng.Maker(),
+		KeyFingerprint:  makerFingerprint(eng),
+		ID:              id,
+		DeleteStartedAt: clock.Now().UnixNano(),
+		DeleteSender:    deleteAcceptedNoOp,
+	}
+	mc.DeleteMAC = mc.deleteMAC(eng)
+	if len(mc.DeleteMAC) == 0 {
+		return
+	}
+	dir := networkDeleteDir(root)
+	if os.MkdirAll(dir, 0o700) != nil {
+		return
+	}
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return
+	}
+	data, err := json.Marshal(mc)
+	if err != nil {
+		return
+	}
+	_ = config.WriteFileAtomic(filepath.Join(dir, standaloneDeleteKey(create, eng.Config.ProjectID, target, id)), data, 0o600)
+}
+
+func (r *Registry) clearStandaloneDelete(ctx context.Context, create, target, id string) {
+	root, ok := r.stateDir()
+	if !ok || id == "" {
+		return
+	}
+	eng, err := r.engineFor(ctx, nil)
+	if err != nil || eng == nil || eng.Config.ProjectID == "" || !r.admitRecordProject(eng.Config.ProjectID) {
+		return
+	}
+	file := filepath.Join(networkDeleteDir(root), standaloneDeleteKey(create, eng.Config.ProjectID, target, id))
+	forgetMadeOf(intent.Dir(root), file)
+}
+
 // A completed deletion can release the matching creation. An asynchronous
 // acknowledgment binds its operation to the observed ID for a later poll.
 func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 	return func(ctx context.Context, args map[string]any) (*Plan, error) {
 		receipts := r.deletionReceipts(ctx, create)
 		p, err := plan(ctx, args)
-		if err != nil || len(receipts) == 0 {
+		tool := decls[create].Created.delete
+		standalone := tool == "vpc_route_delete"
+		if err != nil || (len(receipts) == 0 && !standalone) {
 			return p, err
 		}
-		tool := decls[create].Created.delete
 		id := stringArg(args, decls[tool].Delete.arg)
+		standaloneTarget := ""
+		if standalone {
+			standaloneTarget = "vpc_id=" + projectscope.Canonical(stringArg(args, "vpc_id"))
+		}
 		match := func(ctx context.Context, gone bool) *networkDeletion {
 			var found *networkDeletion
 			for i := range receipts {
@@ -283,7 +393,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		if p.Execute == nil {
 			if !p.answerErr && answerStatus(p.answer) == "already_deleted" {
 				if d := match(ctx, true); d != nil {
-					if d.made.DeleteOperation != "" {
+					if strings.TrimSpace(d.made.DeleteOperation) != "" {
 						if !d.made.deleting(d.eng) {
 							return p, nil
 						}
@@ -302,6 +412,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					}
 					d.replace(ctx, nil)
 				}
+				if standalone {
+					r.clearStandaloneDelete(ctx, create, standaloneTarget, id)
+				}
 			}
 			return p, nil
 		}
@@ -309,21 +422,37 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		p.Execute = func(ctx context.Context) (string, bool) {
 			d := match(ctx, false)
 			if d == nil {
-				return run(ctx)
+				if !standalone {
+					return run(ctx)
+				}
+				if mc, active := r.loadStandaloneDelete(ctx, create, standaloneTarget, id); active {
+					return deleteProgress(mc, id, "deleting"), false
+				}
+				answer, failed := run(ctx)
+				if !failed {
+					st := answerStatus(answer)
+					op := strings.TrimSpace(answerOperationID(answer))
+					if p.deleteDone || st == "deleted" || st == "already_deleted" {
+						r.clearStandaloneDelete(ctx, create, standaloneTarget, id)
+					} else if st == "deleting" && op == "" {
+						r.saveStandaloneDelete(ctx, create, standaloneTarget, id)
+					}
+				}
+				return answer, failed
 			}
 			previous := d.made
 			async := receiptOperation(create) != ""
-			if async && previous.DeleteOperation == "" && previous.DeleteStartedAt != 0 {
+			if async && strings.TrimSpace(previous.DeleteOperation) == "" && previous.DeleteStartedAt != 0 {
 				if !previous.deleting(d.eng) {
 					return safeRetryStop(false), true
 				}
-				if d.senderActive(ctx, r, tool, args) {
+				if d.senderActive(ctx, r, tool, args) || previous.DeleteSender == deleteAcceptedNoOp && !previous.deleteWaitExpired(deletePending) {
 					return deleteProgress(previous, id, "deleting"), false
 				}
 			}
 			// A repeated delete keeps the original operation available across
 			// restarts, including while its first HTTP response is in flight.
-			if async && previous.DeleteOperation != "" {
+			if async && strings.TrimSpace(previous.DeleteOperation) != "" {
 				if !previous.deleting(d.eng) {
 					return safeRetryStop(false), true
 				}
@@ -346,7 +475,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), engine.PreviewLookupTimeout)
 			defer cancel()
 			st := answerStatus(answer)
-			if op := answerOperationID(answer); async && op != "" && (failed || st == "deleting" && !p.deleteDone) {
+			if op := strings.TrimSpace(answerOperationID(answer)); async && op != "" && (failed || st == "deleting" && !p.deleteDone) {
 				d.bindDelete(ctx, id, op)
 				if r.projectBound {
 					r.ops.rememberOwner(groupOf(tool), op, d.made.operationOwner())
@@ -368,6 +497,11 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			}
 			if p.deleteDone || st == "deleted" || st == "already_deleted" {
 				d.replace(ctx, nil)
+			} else if async && st == "deleting" {
+				next := d.made
+				next.DeleteSender = deleteAcceptedNoOp
+				next.DeleteMAC = next.deleteMAC(d.eng)
+				d.replace(ctx, &next)
 			}
 			return answer, failed
 		}
@@ -580,9 +714,9 @@ func deleteProgress(mc madeCall, listedID, status string) string {
 	if listedID != "" && listedID == mc.ID {
 		out["existing_id"] = listedID
 	}
-	if mc.DeleteOperation != "" {
-		out["operation_id"] = mc.DeleteOperation
-		nextStep(out, receiptOperation(mc.Tool), map[string]any{"operation_id": mc.DeleteOperation, "wait_seconds": opWaitMaxSeconds})
+	if op := strings.TrimSpace(mc.DeleteOperation); op != "" {
+		out["operation_id"] = op
+		nextStep(out, receiptOperation(mc.Tool), map[string]any{"operation_id": op, "wait_seconds": opWaitMaxSeconds})
 	} else if mc.Tool == "dns_record_create" {
 		nextStep(out, "dns_records", map[string]any{"zone_id": strings.TrimPrefix(mc.Target, "zone_id=")})
 	} else {
