@@ -333,7 +333,7 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 	}
 
 	short := summary(t.Description, 100)
-	long := t.Description + "\n\nRuns the " + t.Name + " tool (see 'evo tools describe " + t.Name + "')."
+	long := t.Description + billingHelpNoteEN(t.Name) + "\n\nRuns the " + t.Name + " tool (see 'evo tools describe " + t.Name + "')."
 	if t.Mutating {
 		long += "\nAsks for confirmation: a prompt on a terminal, --yes to confirm in advance, --dry-run to see the preview only."
 	} else if tools.IsSensitive(t) {
@@ -995,6 +995,10 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 		fmt.Fprintln(w, text)
 		return nil
 	}
+	accessFile, _ := m["access_file"].(string)
+	if accessFile != "" {
+		delete(m, "access_file") // shown below the table with config.Dir()
+	}
 	// A resource (it has an id or a name) is one FIELD/VALUE table. A
 	// composite answer without one (k8s_options: versions, flavors, zones)
 	// shows each list of objects as its own table under the fields.
@@ -1034,6 +1038,9 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 			renderList(p, w, a, tableView{Headers: view.Headers})
 			printed = true
 		}
+	}
+	if accessFile != "" {
+		fmt.Fprintln(w, vmAccessFileLine(accessFile))
 	}
 	return nil
 }

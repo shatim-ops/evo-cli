@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
@@ -87,7 +88,7 @@ func apiError(status int, body []byte) error {
 	if msg == "" {
 		msg = http.StatusText(status)
 	}
-	return fmt.Errorf("monitoring API %d: %s", status, msg)
+	return clierrors.Cloud("monitoring", status, msg)
 }
 
 // Series is one metric time series returned by export_metrics.

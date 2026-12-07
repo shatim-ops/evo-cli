@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"time"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
@@ -109,9 +110,9 @@ func apiError(status int, body []byte) error {
 		}
 	}
 	if len(viol) > 0 {
-		return fmt.Errorf("mk8s API %d: %s (%v)", status, msg, viol)
+		msg = fmt.Sprintf("%s (%v)", msg, viol)
 	}
-	return fmt.Errorf("mk8s API %d: %s", status, msg)
+	return clierrors.Cloud("mk8s", status, msg)
 }
 
 // --- Types ---

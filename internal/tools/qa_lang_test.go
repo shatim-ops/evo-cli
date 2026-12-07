@@ -470,7 +470,11 @@ func TestQA11_RefusalWorlds(t *testing.T) {
 				_, text, failed := callNamed(t, r, "dns_record_create", map[string]any{
 					"zone_id": contractID, "name": "web", "record_type": "a", "value": "192.0.2.1", "type": "public",
 				})
-				if reqs := rt.take(); len(reqs) == 0 || contractWrites(reqs) != 0 || !strings.Contains(text, "dns API 500: Request failed") {
+				wantDNS := "dns API 500: Request failed"
+				if lang == i18n.RU {
+					wantDNS = "Cloud.ru отклонил запрос (dns API 500). Ответ облака: «Request failed»"
+				}
+				if reqs := rt.take(); len(reqs) == 0 || contractWrites(reqs) != 0 || !strings.Contains(text, wantDNS) {
 					t.Fatalf("expected the preflight read and its verbatim service response: %v, %s", reqs, text)
 				}
 				check(t, text, failed, clerrors.CodeAPIError)
@@ -483,7 +487,7 @@ func TestQA11_RefusalWorlds(t *testing.T) {
 				var result struct{ Error string }
 				want := "container-apps API 500: Request failed"
 				if lang == i18n.RU {
-					want = "Сервис вернул ошибку: " + want
+					want = "Cloud.ru отклонил запрос (container-apps API 500). Ответ облака: «Request failed»"
 				}
 				if err := json.Unmarshal([]byte(text), &result); err != nil || !strings.HasPrefix(result.Error, want) {
 					t.Errorf("service error %q, want prefix %q", result.Error, want)

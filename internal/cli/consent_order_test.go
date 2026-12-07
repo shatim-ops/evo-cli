@@ -20,9 +20,11 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -66,7 +68,8 @@ var repeatIsANewChange = map[string]string{
 // is closed: a new change answers already_<outcome> (D99, П3; «1.9 —
 // релиз», 12.11, variant «а»).
 var repeatRefused = map[string]string{
-	"disk_resize": "disk of the size asked",
+	"deploy_apply": "plan applied already",
+	"disk_resize":  "disk of the size asked",
 }
 
 // repeatUndeclared are the changes shipped before the invariant whose repeat
@@ -78,9 +81,7 @@ var repeatRefused = map[string]string{
 // 1.9, before rc.1 (release plan 1.9, «Сроки храповиков «к 1.7–1.9»»): each
 // line is a world or a declaration of «разработка» (release plan 1.9,
 // «Инварианты до новых изменяющих операций», Н1).
-var repeatUndeclared = map[string]string{
-	"deploy_apply": "an apply of a plan applied: no world",
-}
+var repeatUndeclared = map[string]string{}
 
 // repeatAsksUntilTheMajor are the changes shipped before the invariant
 // whose repeat asks for consent to nothing, or is refused by the platform
@@ -237,9 +238,30 @@ type consentWorld struct {
 	// A world with a job alone leaves the cloud as it is: it needs no
 	// answer and no cloud of its own.
 	job func(t *testing.T) *stack.Job
+	// setup prepares local state after paritySetup runs and returns its
+	// cleanup.
+	setup func(t *testing.T, w parityWorld, args map[string]any) func()
 }
 
 var consentWorlds = map[string]consentWorld{
+	// The plan of deploy_apply has been applied already: the plan file is gone
+	// and state records the VM it made (TestDeployApply_RepeatAfterAppliedSaysSo).
+	"plan applied already": {setup: func(t *testing.T, w parityWorld, args map[string]any) func() {
+		planID, _ := args["plan_id"].(string)
+		if planID == "" {
+			return func() {}
+		}
+		deployplan.Delete(w.dir, planID)
+		sf := &state.File{Deployments: []state.DeploymentRecord{{
+			ID: parityVM, VMID: parityVM, VMName: "web",
+			ProjectID: pvProject, Region: pvZone, Status: "running",
+			Source: state.SourceDeployApply, PlanID: planID,
+		}}}
+		if err := state.Write(state.DefaultPath(w.dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		return func() { _ = os.Remove(state.DefaultPath(w.dir)) }
+	}, refusedBy: []string{"deploy_apply"}, names: "applied"},
 	// The profile has no S3 keys (agent runs of Grok on 1.6.0, F5a): the
 	// S3 tools know it from the configuration, before the question; the
 	// write would fail on the client, without a request.
@@ -734,6 +756,11 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 		}
 		if c.world.job != nil {
 			a["job_id"] = c.world.job(t).ID
+		}
+		if c.world.setup != nil {
+			teardown := c.world.setup(t, w, a)
+			prev := done
+			done = func() { teardown(); prev() }
 		}
 		// The variant's cloud wraps the tool's own world (paritySetup),
 		// so what the variant breaks is what the tool reads.

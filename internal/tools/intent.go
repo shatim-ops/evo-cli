@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
@@ -83,6 +84,11 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		return nil, err
 	}
 	in.ProjectID = firstNonEmptyStr(callProject(ctx), projectOfCall(eng, in, args))
+	if planID := stringArg(args, "plan_id"); planID != "" && callProject(ctx) == "" {
+		if plan, lErr := deployplan.Load(root, planID); lErr == nil && plan != nil && plan.ProjectID != "" {
+			in.ProjectID = plan.ProjectID
+		}
+	}
 	if z, _ := args["zone"].(string); z != "" {
 		in.Zone = z
 	}
@@ -137,7 +143,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 				rec.Zone = res.Region
 			}
 		}
-		if ctx.Err() != nil || answerOutcomeUnknown(answer) {
+		if callerErr(ctx) != nil || answerOutcomeUnknown(answer) {
 			// No write went out — every client of evo counts its writes,
 			// and so do kubectl, helm and ssh (httpretry.NoteWrite): the
 			// call changed nothing, whatever cut it («Риск», conclusion
@@ -194,8 +200,19 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 }
 
 func listsCreatedVM(tool string) bool {
-	c, ok := createdOf(tool)
-	return ok && c.id == continuedVMArg && c.list != ""
+	d, ok := decls[tool]
+	if !ok || d.Created.id != continuedVMArg {
+		return false
+	}
+	if d.Created.list != "" {
+		return true
+	}
+	for _, a := range d.IDArgs {
+		if a.name == continuedVMArg {
+			return true
+		}
+	}
+	return false
 }
 
 // Record the accepted create against the original call before reporting progress.
@@ -937,7 +954,7 @@ func (r *Registry) goesOn(ctx context.Context, name string, args map[string]any)
 // 177, У13). A call that sent nothing — it only read the operation — or
 // that has its outcome leaves the record as it was.
 func cutSendOf(ctx context.Context, held intent.Intent, answer string) {
-	if ctx.Err() == nil && !answerOutcomeUnknown(answer) {
+	if callerErr(ctx) == nil && !answerOutcomeUnknown(answer) {
 		return
 	}
 	if !callSent(ctx) {
@@ -1553,6 +1570,10 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 		return i18n.Tf("%s lists the resource with ID %s.", "%s показывает ресурс с ID %s.", list, quoteCloud(id)), true, id
 	}
 	c, isCreate := createdOf(in.Tool)
+	if isCreate && c.list == "" && listsCreatedVM(in.Tool) {
+		c.list = r.listToolOf(in.Tool)
+		c.field = "vms"
+	}
 	parentArg, targetID, isDelete := strings.Cut(in.Target, "=")
 	// A continuation of provision targets the VM itself. Other targets
 	// of creates can be inputs (an image, subnet or parent cluster).

@@ -279,7 +279,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "deploy_apply",
-			Description: "Creates only the VM, without the application, from a plan of deploy_plan (STEP 2 of the deploy wizard): a compose project goes through deploy. Its own VM (in this folder's state, or made by this plan) is adopted, not duplicated; another VM with the plan's name is refused with existing_id. Returns vm_id, public_ip, ssh and (once) the generated password; a VM not running within ~45 s (MCP) gives status creating with vm_status, the password and next_tool/next_args: repeat the same call to finish it.",
+			Description: "Creates only the VM, without the application, from a plan of deploy_plan (STEP 2 of the deploy wizard): a compose project goes through deploy. Its own VM (in this folder's state, or made by this plan) is adopted, not duplicated; another VM with the plan's name is refused with existing_id. Returns vm_id, public_ip, ssh or access_file (a path relative to the evo configuration directory for the owner when login needs a generated password); a VM not running within ~45 s (MCP) gives status creating with vm_status, access_file when applicable, and next_tool/next_args: repeat the same call to finish it.",
 			InputSchema: objSchema(map[string]any{
 				"plan_id":      strProp("The plan_id returned by deploy_plan."),
 				"confirmed":    confirmedProp(),
@@ -632,7 +632,7 @@ func (s *Registry) registerTools() {
 			Description: "Create a block-storage disk. Pass attach_to=<VM name/uuid> to create it in that VM's zone and (with confirmed) attach it in one step — disks must be in the SAME zone as the VM. NB: attaching adds a NEW block device; it does NOT grow the VM's existing filesystem (you then partition/format/mount it on the VM). Resizing the boot disk in place is NOT available via this API (console-only).",
 			InputSchema: objSchema(map[string]any{
 				"name":      strProp("Disk name."),
-				"size_gb":   intProp("Disk size in GB (required; max 16384)."),
+				"size_gb":   inRange(1, provision.MaxDiskGB, intProp("Disk size in GB (required; max 16384).")),
 				"disk_type": strProp("Disk type name (e.g. from list_disk_types) or UUID. Default: an SSD type."),
 				"attach_to": strProp("VM name or UUID to create-in-zone and auto-attach to (e.g. 'vm-712c44')."),
 				"zone":      strProp("Availability zone name or UUID (alternative to attach_to; default: configured region)."),
@@ -3055,13 +3055,6 @@ func engineStep(err error, fields map[string]any) map[string]any {
 	return fields
 }
 
-// passwordOnce is the sentence of a provision answer that carries the
-// password evo generated for the image: no copy of it is kept.
-func passwordOnce() string {
-	return i18n.T(" The VM password is in this answer only (password): give it to the user now, evo keeps it nowhere.",
-		" Пароль ВМ есть только в этом ответе (password): сохраните его сейчас — evo нигде его не хранит.")
-}
-
 // Select the admitted records before choosing a VM or creating its cloud client.
 func (s *Registry) deploymentReader() (*engine.Engine, error) {
 	if !s.projectBound {
@@ -3796,8 +3789,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				waitCtx, cancel = context.WithTimeout(ctx, left)
 				defer cancel()
 			}
-			if !eng.WaitVMGone(waitCtx, target.ID) {
-				if ctx.Err() == nil && waitCtx.Err() != nil {
+			if waitCtx.Err() != nil || !eng.WaitVMGone(waitCtx, target.ID) {
+				if callerErr(ctx) == nil && waitCtx.Err() != nil {
 					// The budget ended the wait, not the cloud: the VM is
 					// being deleted, the repeat waits for it again.
 					return destroyDeleting(ctx, eng, statePath, projectID, target, &fipRec, releaseIP && hasFIP, args), false
@@ -4281,8 +4274,14 @@ func (s *Registry) destroyUnconfirmed(ctx context.Context, statePath, projectID 
 func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP bool, args map[string]any) string {
 	_, stateErr := markDestroying(statePath, projectID, target, fipRec, keepFIP)
 	vmStatus := firstNonEmptyStr(target.Status, "deleting")
-	if vm, err := eng.Cloud.GetVM(ctx, target.ID); err == nil && vm.Status != "" {
-		vmStatus = vm.Status
+	if ctx.Err() == nil {
+		readCtx, cancel := callCtx(ctx)
+		defer cancel()
+		if readCtx.Err() == nil {
+			if vm, err := eng.Cloud.GetVM(readCtx, target.ID); err == nil && vm.Status != "" {
+				vmStatus = vm.Status
+			}
+		}
 	}
 	out := map[string]any{"status": "deleting", "vm_id": target.ID, "name": target.Name, "vm_status": vmStatus, "cleanup_pending": true,
 		"next": i18n.Tf("Cloud.ru is deleting VM %q. The VM is billed until it is gone.", "Cloud.ru удаляет ВМ %q. Пока ВМ существует, она оплачивается.", target.ID) + " " + i18n.T("Use the same destroy call in next_args to continue waiting.", "Продолжите ожидание тем же вызовом destroy с параметрами из next_args.")}
@@ -4365,8 +4364,8 @@ func provisionNoPublicIP(res map[string]any, vmID, fipID string, fipErr error) s
 	res["floating_ip_id"] = fipID
 	res["message"] = i18n.Tf("VM %s is active and billed, but it has no public IP: attaching one failed, so it cannot be reached by SSH from outside.%s",
 		"ВМ %s работает и тарифицируется. Подключить публичный IP не удалось, поэтому подключение по SSH извне недоступно.%s", vmID, fipNote)
-	if _, ok := res["password"]; ok {
-		res["message"] = res["message"].(string) + passwordOnce()
+	if pw, _ := res["password"].(string); pw != "" {
+		res["message"] = res["message"].(string) + (provisionAccess{password: pw}).note()
 	}
 	return errAnswer(clierrors.Wrap(code,
 		i18n.Tf("VM %s is active, but its public IP was not attached (%v)", "ВМ %s работает, но публичный IP не привязан: %v", vmID, fipErr),
@@ -4414,15 +4413,19 @@ func (s *Registry) handleListZones(ctx context.Context, args map[string]any) (st
 // objSchema builds a JSON Schema object with the given properties and required
 // keys. Pass nil props for a no-argument tool.
 // genPassword returns a random n-char password guaranteed to contain at least
-// one lower, upper, digit and special char (Cloud.ru rejects weaker ones).
+// one lower, upper, digit, non-hyphen special char and non-hex letter
+// (Cloud.ru rejects weaker ones, and characters outside [0-9a-fA-F-] ensure a
+// generated password can never match or appear inside a valid UUID).
 func genPassword(n int) string {
 	if n < 8 {
 		n = 16
 	}
 	const lower = "abcdefghijkmnpqrstuvwxyz"
+	const nonHexLower = "ghijkmnpqrstuvwxyz"
 	const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ"
 	const digit = "23456789"
-	const special = "!@#$%_-"
+	const specialNonHyphen = "!@#$%_"
+	const special = specialNonHyphen + "-"
 	all := lower + upper + digit + special
 	rb := make([]byte, n)
 	_, _ = crand.Read(rb)
@@ -4430,8 +4433,9 @@ func genPassword(n int) string {
 	out[0] = lower[int(rb[0])%len(lower)]
 	out[1] = upper[int(rb[1])%len(upper)]
 	out[2] = digit[int(rb[2])%len(digit)]
-	out[3] = special[int(rb[3])%len(special)]
-	for i := 4; i < n; i++ {
+	out[3] = specialNonHyphen[int(rb[3])%len(specialNonHyphen)]
+	out[4] = nonHexLower[int(rb[4])%len(nonHexLower)]
+	for i := 5; i < n; i++ {
 		out[i] = all[int(rb[i])%len(all)]
 	}
 	return string(out)
@@ -4910,6 +4914,12 @@ func errAnswer(err error, fields map[string]any) string {
 			if _, ok := res["format"]; !ok {
 				res["format"] = re.Format
 			}
+		}
+	}
+	var afe *accessFileError
+	if stderrors.As(err, &afe) && afe.path != "" {
+		if _, ok := res["access_file"]; !ok {
+			res["access_file"] = afe.path
 		}
 	}
 	// A refusal of the platform for a quota carries one machine field for

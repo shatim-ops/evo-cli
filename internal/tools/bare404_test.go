@@ -34,19 +34,11 @@ var bare404Kinds = []string{"404html", "404empty", "404text", "404errormsg", "40
 // and so does a line whose delete no longer does it.
 // Closes by 1.10: moved from 1.8 by the owner's decision of 13.11 (#1590,
 // question 19; release plan 1.9, «Просроченные убывающие списки»).
-var bare404Gone = map[string]bool{"s3_bucket_delete": true}
+var bare404Gone = map[string]bool{}
 
 // bare404Outside are the deletes D63 does not reach, each with why: their
 // 404 is not answered API_ERROR with the hint of the address.
-var bare404Outside = map[string]string{
-	"s3_bucket_delete": s3Outside,
-	"s3_rm":            s3Outside,
-}
-
-// s3Outside: S3 is not a client of httpretry.Transport — minio reads the
-// XML of the answer and gives a 404 without it a code itself (NoSuchBucket),
-// and its HEAD has no body to tell a route by. Not in the probe of D63.
-const s3Outside = "S3: minio, not httpretry.Transport; not in the probe of D63"
+var bare404Outside = map[string]string{}
 
 // bare404Unreached are the deletes of Decl.Delete whose confirmed call
 // with the contract arguments reaches no request in the contract world, so

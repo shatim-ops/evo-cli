@@ -106,7 +106,7 @@ func apiError(status int, body []byte) error {
 	if msg == "" {
 		msg = string(body)
 	}
-	return fmt.Errorf("billing API %d: %s", status, msg)
+	return clierrors.Cloud("billing", status, msg)
 }
 
 // ErrNoAgreement is the error of a consumption call with neither an
@@ -140,15 +140,15 @@ func (c *Client) consumptionError(status int, body []byte) error {
 		return apiError(status, body)
 	}
 	if c.agreementID == "" {
-		return clierrors.New(clierrors.CodeAPIError,
-			i18n.Tf("no access to the consumption of project %s: the key's role lacks it (billing API %d)",
-				"нет доступа к потреблению проекта %s: у роли ключа нет прав (billing API %d)", c.projectID, status),
+		return clierrors.CloudNote(clierrors.CodeAPIError, "billing", status,
+			i18n.Tf("no access to the consumption of project %s: the key's role lacks it",
+				"нет доступа к потреблению проекта %s: у роли ключа нет прав", c.projectID),
 			i18n.T("Consumption of a project is read by its project administrator (platform.project.admin): give the service account this role in the project, "+DocAPIStart+".",
 				"Потребление проекта доступно администратору проекта (platform.project.admin): дайте сервисному аккаунту эту роль в проекте, "+DocAPIStart+"."))
 	}
-	return clierrors.New(clierrors.CodeAPIError,
-		i18n.Tf("no access to the consumption of agreement %s: the key's role lacks it (billing API %d)",
-			"нет доступа к потреблению договора %s: у роли ключа нет прав (billing API %d)", c.agreementID, status),
+	return clierrors.CloudNote(clierrors.CodeAPIError, "billing", status,
+		i18n.Tf("no access to the consumption of agreement %s: the key's role lacks it",
+			"нет доступа к потреблению договора %s: у роли ключа нет прав", c.agreementID),
 		i18n.T("Consumption of an agreement is read by the organization administrator (platform.customer.admin) or the cost administrator (platform.customer.expense-admin); a project administrator reads its project: unset CLOUDRU_AGREEMENT_ID, "+DocAPIStart+".",
 			"Потребление договора доступно администратору организации (platform.customer.admin) и администратору затрат (platform.customer.expense-admin); администратору проекта — потребление проекта: уберите CLOUDRU_AGREEMENT_ID, "+DocAPIStart+"."))
 }

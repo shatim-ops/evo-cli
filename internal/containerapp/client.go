@@ -18,6 +18,7 @@ import (
 	"slices"
 	"time"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
@@ -85,7 +86,7 @@ func apiError(status int, body []byte) error {
 	if msg == "" {
 		msg = string(body)
 	}
-	return fmt.Errorf("container-apps API %d: %s", status, msg)
+	return clierrors.Cloud("container-apps", status, msg)
 }
 
 // --- Types ---

@@ -130,7 +130,7 @@ var faultMatrixCases = []faultMatrixCase{
 	computeCase("provision", map[string]any{"name": "web", "confirmed": true}, false, nil),
 	computeCase("deploy_apply", map[string]any{"plan_id": "plan-0123456789ab", "confirmed": true}, true,
 		func(t *testing.T, dir string) {
-			if err := deployplan.Save(dir, faultPlan()); err != nil {
+			if err := deployplan.Save(dir, withOwnerSSHKey(faultPlan())); err != nil {
 				t.Fatal(err)
 			}
 		}),

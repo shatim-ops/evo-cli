@@ -7,7 +7,6 @@ package tools
 import (
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
@@ -26,6 +25,16 @@ type provisionAccess struct {
 	fileID   string
 }
 
+// accessFileError carries the proven relative access_file path on an error
+// (such as appliedPlan) so errAnswer emits it without copying arbitrary Details.
+type accessFileError struct {
+	err  error
+	path string
+}
+
+func (e *accessFileError) Error() string { return e.err.Error() }
+func (e *accessFileError) Unwrap() error { return e.err }
+
 func (a provisionAccess) fields(out map[string]any) map[string]any {
 	if a.password != "" {
 		out["password"] = a.password
@@ -37,7 +46,8 @@ func (a provisionAccess) fields(out map[string]any) map[string]any {
 
 func (a provisionAccess) note() string {
 	if a.password != "" {
-		return passwordOnce()
+		return i18n.T(" The VM password is in this answer only (password): give it to the user now, evo keeps it nowhere.",
+			" Пароль ВМ есть только в этом ответе (password): сохраните его сейчас — evo нигде его не хранит.")
 	}
 	return ""
 }
@@ -83,14 +93,7 @@ func deliveryFor(mode VMAccessMode, filled images.Result, localKey, private bool
 // A cloud status is visible in both progress and the final result. Preserve
 // the failure classification even for an unrecognized error state.
 func provisionStatus(status string) string {
-	switch {
-	case status == "active" || slices.Contains(vmStates, status):
-		return status
-	case provision.VMFailed(status):
-		return "error"
-	default:
-		return "unknown"
-	}
+	return provision.SafeVMStatus(status)
 }
 
 func withAccessCleanupWarning(answer string) string {

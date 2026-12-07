@@ -31,8 +31,8 @@ func TestDNSAndSubnetPricePreviews(t *testing.T) {
 		{"dns_zone_create", "dns_zone", "priced", "https://cloud.ru/documents/tariffs/evolution/evolution-dns",
 			[]string{"dns", "zone-create", "public.example.", "--type", "public"},
 			map[string]any{"domain": "public.example.", "type": "public"}, "Запросы к публичным зонам сверх бесплатной квоты оплачиваются отдельно", "Queries to public zones above the free quota are billed separately"},
-		{"vpc_create", "vpc", "paid_unpriced", "https://cloud.ru/documents/tariffs/evolution/index",
-			[]string{"vpc", "create", "net"}, map[string]any{"name": "net"}, "цена неизвестна, ресурс платный", "price unknown, the resource is billable"},
+		{"vpc_create", "vpc", "zero_at_create", "https://cloud.ru/docs/evolution-vpc/ug/topics/pricing",
+			[]string{"vpc", "create", "net"}, map[string]any{"name": "net"}, "0 ₽ (пустая VPC бесплатна; тарифицируемые ресурсы внутри неё оплачиваются по своим тарифам)", "0 RUB (empty VPC is free; billable resources inside it are charged by their own tariffs)"},
 	} {
 		name := tc.resource
 		visibility, _ := tc.args["type"].(string)
@@ -96,5 +96,56 @@ func TestDNSAndSubnetPricePreviews(t *testing.T) {
 				t.Errorf("price preview mutated the cloud: %v", writes)
 			}
 		})
+	}
+}
+
+func TestDNSZoneCreate_DomainWithoutTrailingDotRefusedBeforeConsent(t *testing.T) {
+	w := withParityWorld(t)
+	mcp := parityServers(t)
+	defer i18n.SetLang(i18n.Lang())
+
+	for _, confirmed := range []bool{false, true} {
+		args := map[string]any{"domain": "example.com", "type": "public"}
+		if confirmed {
+			args["confirmed"] = true
+		}
+		i18n.SetLang(i18n.EN)
+		stdio := stdioDetails(t, mcp.stdio, "dns_zone_create", args)
+		http := httpDetails(t, mcp.http, "dns_zone_create", args)
+		if !reflect.DeepEqual(stdio, http) {
+			t.Fatalf("confirmed=%v: MCP transports differ: stdio=%v http=%v", confirmed, stdio, http)
+		}
+		errMsg, _ := stdio["error"].(string)
+		hint, _ := stdio["hint"].(string)
+		if stdio["status"] != "error" || stdio["reason"] != "USAGE" ||
+			!strings.Contains(errMsg, "trailing dot") || !strings.Contains(hint, "example.com.") {
+			t.Errorf("confirmed=%v: MCP want USAGE explaining trailing dot, got %v", confirmed, stdio)
+		}
+	}
+
+	for _, tc := range []struct {
+		lang string
+		want string
+	}{
+		{i18n.RU, "завершающей точкой"},
+		{i18n.EN, "trailing dot"},
+	} {
+		t.Setenv("EVO_LANG", tc.lang)
+		i18n.SetLang(tc.lang)
+		for _, flag := range []string{"--dry-run", "--yes"} {
+			code, out, errOut := runCLI(t, "", "dns", "zone-create", "example.com", flag)
+			if code != 1 || !strings.Contains(errOut, tc.want) || strings.Contains(out+errOut, "confirmation_required") {
+				t.Errorf("%s %s (human): exit %d, out=%q, err=%q, want %q and no prompt", tc.lang, flag, code, out, errOut, tc.want)
+			}
+			code, out, errOut = runCLI(t, "", "--json", "dns", "zone-create", "example.com", flag)
+			env, ok := errorEnvelope(errOut)
+			if code != 1 || !ok || env.Reason != "USAGE" || !strings.Contains(errOut, "trailing dot") || strings.Contains(out, "confirmation_required") {
+				t.Errorf("%s %s (--json): exit %d, out=%q, err=%q, want USAGE with trailing dot and no prompt", tc.lang, flag, code, out, errOut)
+			}
+		}
+	}
+
+	if writes := w.rt.takeWrites(); len(writes) != 0 {
+		t.Errorf("invalid DNS zone domain mutated the cloud: %v", writes)
 	}
 }

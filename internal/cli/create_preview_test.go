@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -377,15 +378,22 @@ type noCloud struct{ provision.CloudAPI }
 func TestDeployApplyPreview_ShowsThePlan(t *testing.T) {
 	russian(t)
 	dir := t.TempDir()
+	t.Setenv("CLOUDRU_CONFIG_DIR", filepath.Join(t.TempDir(), "evo"))
 	plan := &deployplan.Plan{PlanID: "plan-0123456789ab", ProjectID: pvProject, ExpiresAt: time.Now().Add(time.Hour),
 		VM: deployplan.VMSpec{Name: "web",
 			Flavor: deployplan.FlavorSpec{ID: pvFlavor, Name: "lowcost10-2-4", VCPUs: 2, RAMGB: 4, Share: "1:10"},
 			Image:  deployplan.RefSpec{ID: pvImage, Name: "Ubuntu 22.04"},
 			Zone:   deployplan.RefSpec{ID: pvZone, Name: "ru.AZ-1"},
 			Disk:   deployplan.DiskSpec{SizeGB: 20, Type: "SSD"}},
-		Network: deployplan.NetworkSpec{FloatingIP: true},
-		Ports:   []int{80, 443},
-		Cost:    pricing.Estimate{Currency: "RUB", ComputeMonthlyRub: 1000, DiskMonthlyRub: 234.5, TotalMonthlyRub: 1234.5, Source: "estimate: rate-card"}}
+		Network:            deployplan.NetworkSpec{FloatingIP: true},
+		Ports:              []int{80, 443},
+		PublicKey:          vmCreateOwnerKey,
+		CallerSSHKey:       true,
+		MetaSchemaVerified: true,
+		SSHKeyFields:       []string{"public_key"},
+		SSHKeyFingerprint:  deployplan.KeyFingerprint(vmCreateOwnerKey),
+		MetaStatic:         map[string]string{"public_key": vmCreateOwnerKey},
+		Cost:               pricing.Estimate{Currency: "RUB", ComputeMonthlyRub: 1000, DiskMonthlyRub: 234.5, TotalMonthlyRub: 1234.5, Source: "estimate: rate-card"}}
 	if err := deployplan.Save(dir, plan); err != nil {
 		t.Fatal(err)
 	}

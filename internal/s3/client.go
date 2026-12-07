@@ -76,13 +76,27 @@ func New(cfg Config) (*Client, error) {
 		Creds:  credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
 		Secure: secure,
 		Region: region,
-		// evo's User-Agent, and a 2xx HTML page (a gateway's) read as 502.
-		Transport: httpretry.UserAgent(nil),
+		// evo's User-Agent, 2xx HTML as 502, and bare 404 without S3 XML as 502.
+		Transport: s3Transport{httpretry.UserAgent(nil)},
 	})
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("init S3 client: %w", "инициализация клиента S3: %w"), err)
 	}
 	return &Client{mc: mc, region: region}, nil
+}
+
+// s3Transport wraps httpretry.UserAgent so a bare gateway 404 (not an S3
+// <Error> response) is turned into a 502 before minio synthesizes NoSuchBucket.
+type s3Transport struct {
+	base http.RoundTripper
+}
+
+func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	return httpretry.S3RouteNotFoundAsBadGateway(req, resp), nil
 }
 
 // Bucket describes a bucket.

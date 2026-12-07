@@ -110,3 +110,38 @@ func TestDiskCreate_HourlyPrice(t *testing.T) {
 		})
 	}
 }
+
+func TestDiskCreate_SizeAboveMaximumRefusedBeforePreview(t *testing.T) {
+	w := withParityWorld(t)
+	srv := parityServers(t)
+	defer i18n.SetLang(i18n.Lang())
+
+	for _, confirmed := range []bool{false, true} {
+		args := map[string]any{"name": "data", "size_gb": 16385}
+		if confirmed {
+			args["confirmed"] = true
+		}
+		i18n.SetLang(i18n.EN)
+		stdio := stdioDetails(t, srv.stdio, "disk_create", args)
+		http := httpDetails(t, srv.http, "disk_create", args)
+		if !reflect.DeepEqual(stdio, http) {
+			t.Fatalf("confirmed=%v: MCP transports differ: stdio=%v http=%v", confirmed, stdio, http)
+		}
+		msg, _ := stdio["error"].(string)
+		if stdio["status"] != "error" || stdio["reason"] != "USAGE" || !strings.Contains(msg, "16384") || stdio["preview"] != nil {
+			t.Errorf("confirmed=%v: MCP want USAGE naming 16384 before preview, got %v", confirmed, stdio)
+		}
+	}
+
+	for _, flag := range []string{"--dry-run", "--yes"} {
+		code, out, errOut := runCLI(t, "", "--json", "disk", "create", "data", "--size-gb", "16385", flag)
+		env, ok := errorEnvelope(errOut)
+		if code != 1 || !ok || env.Reason != "USAGE" || !strings.Contains(errOut, "16384") || strings.Contains(out, "confirmation_required") {
+			t.Errorf("%s: exit %d, out=%q, err=%q, want USAGE naming 16384 before preview", flag, code, out, errOut)
+		}
+	}
+
+	if writes := w.rt.takeWrites(); len(writes) != 0 {
+		t.Errorf("disk_create above maximum mutated the cloud: %v", writes)
+	}
+}
