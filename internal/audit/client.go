@@ -82,20 +82,20 @@ func apiError(status int, body []byte) error {
 	// answers 401 to a valid token (register AUD-1): not a reason to log in
 	// again. A 403 may as well be a role without access to the logs.
 	if status == http.StatusForbidden {
-		return clierrors.New(clierrors.CodeAPIError,
-			i18n.Tf("no access to audit logs: the key's role lacks it, or audit logging is not enabled for the project (audit API %d)",
-				"нет доступа к аудит-логам: у роли ключа нет прав на них или аудит не включён для проекта (audit API %d)", status),
+		return clierrors.CloudNote(clierrors.CodeAPIError, "audit", status,
+			i18n.T("no access to audit logs: the key's role lacks it, or audit logging is not enabled for the project",
+				"нет доступа к аудит-логам: у роли ключа нет прав на них или аудит не включён для проекта"),
 			i18n.T("Check the role of the service account in the Cloud.ru console; if it has access, audit logs are enabled by Cloud.ru support.",
 				"Проверьте роль сервисного аккаунта в консоли Cloud.ru; если права есть — доступ к аудит-логам включает поддержка Cloud.ru."))
 	}
 	if status == http.StatusTooManyRequests {
-		return clierrors.New(clierrors.CodeAPIRateLimited,
-			i18n.Tf("audit API rate limit (audit API %d)", "превышена частота запросов к аудиту (audit API %d)", status),
+		return clierrors.CloudNote(clierrors.CodeAPIRateLimited, "audit", status,
+			i18n.T("audit API rate limit", "превышена частота запросов к аудиту"),
 			i18n.T("Retry in a minute.", "Повторите через минуту."))
 	}
 	if status == http.StatusUnauthorized {
-		return clierrors.New(clierrors.CodeAPIError,
-			i18n.Tf("audit logging is not enabled for the project (audit API %d)", "аудит не включён для проекта (audit API %d)", status),
+		return clierrors.CloudNote(clierrors.CodeAPIError, "audit", status,
+			i18n.T("audit logging is not enabled for the project", "аудит не включён для проекта"),
 			i18n.T("Access to audit logs is enabled by Cloud.ru support: contact it (the key itself is valid if other commands work).",
 				"Доступ к аудит-логам включает поддержка Cloud.ru — обратитесь в неё (сам ключ в порядке, если другие команды работают)."))
 	}
@@ -114,7 +114,7 @@ func apiError(status int, body []byte) error {
 	if msg == "" {
 		msg = http.StatusText(status)
 	}
-	return fmt.Errorf("audit API %d: %s", status, msg)
+	return clierrors.Cloud("audit", status, msg)
 }
 
 // EventPage is one page of audit events plus the continuation token.

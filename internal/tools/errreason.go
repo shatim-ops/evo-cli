@@ -163,6 +163,10 @@ var bareServiceStatus = regexp.MustCompile(`^(?:[A-Za-z0-9_.-]+ API(?:: HTTP)?|H
 
 // apiStatus is the HTTP status of the API answer behind err, 0 without one.
 func apiStatus(err error) int {
+	var ce *clierrors.CloudError
+	if stderrors.As(err, &ce) && ce.Status != 0 {
+		return ce.Status
+	}
 	if st := provision.HTTPStatus(err); st != 0 {
 		return st
 	}

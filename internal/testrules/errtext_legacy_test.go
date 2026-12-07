@@ -9,24 +9,6 @@ package testrules
 // File, function, kind and exact text identify each legacy occurrence;
 // any new occurrence or stale entry fails the test.
 var inheritedErrorText = map[string]int{
-	"internal/artifact/client.go\tapiError\tcloud status\tartifact-registry API %d: %s": 1,
-
-	"internal/audit/client.go\tapiError\tcloud status\taudit API %d: %s":                                                                                                 1,
-	"internal/audit/client.go\tapiError\tcloud status\taudit API rate limit (audit API %d)":                                                                              1,
-	"internal/audit/client.go\tapiError\tcloud status\taudit logging is not enabled for the project (audit API %d)":                                                      1,
-	"internal/audit/client.go\tapiError\tcloud status\tno access to audit logs: the key's role lacks it, or audit logging is not enabled for the project (audit API %d)": 1,
-	"internal/audit/client.go\tapiError\tcloud status\tаудит не включён для проекта (audit API %d)":                                                                      1,
-	"internal/audit/client.go\tapiError\tcloud status\tнет доступа к аудит-логам: у роли ключа нет прав на них или аудит не включён для проекта (audit API %d)":          1,
-	"internal/audit/client.go\tapiError\tcloud status\tпревышена частота запросов к аудиту (audit API %d)":                                                               1,
-
-	"internal/billing/client.go\tClient.consumptionError\tcloud status\tno access to the consumption of agreement %s: the key's role lacks it (billing API %d)": 1,
-	"internal/billing/client.go\tClient.consumptionError\tcloud status\tno access to the consumption of project %s: the key's role lacks it (billing API %d)":   1,
-	"internal/billing/client.go\tClient.consumptionError\tcloud status\tнет доступа к потреблению договора %s: у роли ключа нет прав (billing API %d)":          1,
-	"internal/billing/client.go\tClient.consumptionError\tcloud status\tнет доступа к потреблению проекта %s: у роли ключа нет прав (billing API %d)":           1,
-	"internal/billing/client.go\tapiError\tcloud status\tbilling API %d: %s":                                                                                    1,
-
-	"internal/certmanager/client.go\tapiError\tcloud status\tcertmanager API %d: %s": 1,
-
 	"internal/cli/configure.go\tconfigureZones\tmessage\tno tool list_zones": 1,
 
 	"internal/cli/engine_commands.go\tcallEngineTool\tmessage\tno tool %s": 1,
@@ -55,10 +37,6 @@ var inheritedErrorText = map[string]int{
 
 	"internal/confirm/confirm.go\t\tmessage\tconfirmation required": 1,
 
-	"internal/containerapp/client.go\tapiError\tcloud status\tcontainer-apps API %d: %s": 1,
-
-	"internal/dbaas/client.go\tapiError\tcloud status\tdbaas API %d: %s": 1,
-
 	"internal/deploy/ssh.go\t\tmessage\tSSH handshake timed out": 1,
 
 	"internal/deployplan/apply.go\tApplyWithTimeout\tmessage\tVM %s was created, but the create call failed; it is billed — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), whether to delete it instead (destroy) — ask the person: %w":                               1,
@@ -74,8 +52,6 @@ var inheritedErrorText = map[string]int{
 	"internal/deployplan/resolve.go\tpickImage\tmessage\tno images available":                                                                       1,
 
 	"internal/deployplan/store.go\tLockApply\tmessage\tanother deploy_apply for VM %q is running; wait for it to finish, then call deploy_apply again (the VM is adopted, not recreated)": 1,
-
-	"internal/dns/client.go\tAPIError.Error\tcloud status\tdns API %d: %s": 1,
 
 	"internal/engine/deploy.go\tEngine.Deploy\tmessage\texit status %d":        1,
 	"internal/engine/deploy.go\tEngine.prepareDocker\tmessage\texit status %d": 1,
@@ -102,9 +78,6 @@ var inheritedErrorText = map[string]int{
 	"internal/history/history.go\tAppend\tmessage\t%s is not a directory of evo":     1,
 	"internal/history/history.go\tAppend\tmessage\toutcome %q is not of the journal": 1,
 
-	"internal/iamadmin/client.go\tStatusError.Error\tcloud status\tiam API %d: %s": 1,
-	"internal/iamadmin/client.go\tapiError\tcloud status\tiam API %d: %s":          4,
-
 	"internal/iamadmin/login.go\tClient.BulkEvaluate\tmessage\tiam: bulk-evaluate answered %d results to %d checks": 1,
 	"internal/iamadmin/login.go\tClient.RoleID\tmessage\tiam: no product role %s":                                   1,
 
@@ -119,22 +92,12 @@ var inheritedErrorText = map[string]int{
 	"internal/mk8s/addons.go\tClient.CreateClusterAddon\tmessage\tunexpected answer of POST /v3/clusterAddons: no operation or addon id":                                      1,
 	"internal/mk8s/addons.go\tflexInt.UnmarshalJSON\tmessage\treadyWorkers: %q is not an integer":                                                                             1,
 
-	"internal/mk8s/client.go\tapiError\tcloud status\tmk8s API %d: %s (%v)": 1,
-	"internal/mk8s/client.go\tapiError\tcloud status\tmk8s API %d: %s":      1,
-
 	"internal/mk8s/kubeconfig.go\tEmbedToken\tmessage\tkubeconfig has no users to rewrite": 1,
 	"internal/mk8s/kubeconfig.go\tfetchOIDCTokenOnce\tmessage\tOIDC token HTTP %d: %s":     1,
 
 	"internal/mk8s/nodepool.go\tClient.ListNodePools\tmessage\tmk8s: node pools need a cluster ID": 1,
 
-	"internal/monitoring/client.go\tapiError\tcloud status\tmonitoring API %d: %s": 1,
-
-	"internal/nlb/client.go\tapiError\tcloud status\tnlb API %d: %s": 1,
-
 	"internal/pager/pager.go\t\tmessage\tthe list is not complete": 1,
-
-	"internal/postgresql/client.go\t\tmessage\tpostgresql API 500: service with \"FAILED\" status may be delete only with force flag": 1,
-	"internal/postgresql/client.go\tapiError\tcloud status\tpostgresql API %d: %s":                                                    1,
 
 	"internal/provision/discovery.go\t\tmessage\ta promised list page was not found":        1,
 	"internal/provision/discovery.go\t\tmessage\tcompute reported a missing security group": 1,
@@ -143,8 +106,6 @@ var inheritedErrorText = map[string]int{
 
 	"internal/s3/client.go\tTooLargeError.Error\tError()\tobject is %d bytes, over the %d-byte limit": 1,
 	"internal/s3/client.go\tTooLargeError.Error\tError()\tobject is over the %d-byte limit":           1,
-
-	"internal/secret/client.go\tapiError\tcloud status\tsecret API %d: %s": 1,
 
 	"internal/state/lock.go\t\tmessage\theld by another process": 1,
 
@@ -200,8 +161,6 @@ var inheritedErrorText = map[string]int{
 	"internal/vmstage/vmstage.go\tcheckName\tmessage\tstage name %q: lower-case letters, digits and dashes":     1,
 	"internal/vmstage/vmstage.go\tparse\tmessage\tthe stage's status on the VM is not read: %q":                 1,
 	"internal/vmstage/vmstage.go\tsshRunner.Start\tmessage\tstart the stage %s on the VM: unexpected answer %q": 1,
-
-	"internal/vpc/client.go\tapiError\tcloud status\tvpc API %d: %s": 2,
 
 	// Untranslated fmt.Errorf formats containing only verbs, field names and punctuation.
 	"internal/cli/main.go\trun\tmessage\t%w: %w":                                           1,

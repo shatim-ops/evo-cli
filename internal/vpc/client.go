@@ -105,13 +105,14 @@ func apiError(status int, body []byte) error {
 	if msg == "" {
 		msg = string(body)
 	}
+	ce := clierrors.Cloud("vpc", status, msg)
 	if status == http.StatusNotFound {
 		// A VPC, route or operation that does not exist: NOT_FOUND (exit 4),
 		// not API_ERROR (release audit, L-15).
-		return clierrors.New(clierrors.CodeNotFound, fmt.Sprintf("vpc API %d: %s", status, msg),
-			i18n.T("Check the id: vpc_list lists the VPCs, vpc_routes the routes of one.", "Проверьте id: VPC — в выводе vpc_list, маршруты VPC — в выводе vpc_routes."))
+		return clierrors.Wrap(clierrors.CodeNotFound, ce.Error(),
+			i18n.T("Check the id: vpc_list lists the VPCs, vpc_routes the routes of one.", "Проверьте id: VPC — в выводе vpc_list, маршруты VPC — в выводе vpc_routes."), ce)
 	}
-	return fmt.Errorf("vpc API %d: %s", status, msg)
+	return ce
 }
 
 func (c *Client) doOperation(ctx context.Context, method, path string, body any) (*Operation, error) {
