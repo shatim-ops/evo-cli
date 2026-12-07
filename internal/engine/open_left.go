@@ -73,6 +73,7 @@ func (e *Engine) OpenLeft(ctx context.Context, projectID, vmID string, groupIDs 
 			return &OpenLeft{Unread: clerrors.Reason(ifErr)}
 		}
 		seen := map[string]bool{}
+		vmKey := strings.TrimSpace(vmID)
 		for _, in := range interfaces {
 			if in == nil {
 				continue
@@ -80,13 +81,18 @@ func (e *Engine) OpenLeft(ctx context.Context, projectID, vmID string, groupIDs 
 			if in.VM != nil && strings.TrimSpace(in.VM.ID) == "" {
 				return &OpenLeft{Unread: clerrors.CodeAPIError}
 			}
-			if in.VM == nil || in.VM.ID != vmID {
+			if in.VM == nil || !strings.EqualFold(strings.TrimSpace(in.VM.ID), vmKey) {
 				continue
 			}
 			for _, g := range in.SecurityGroups {
-				if !seen[g.ID] {
-					seen[g.ID] = true
-					groupIDs = append(groupIDs, g.ID)
+				gid := strings.TrimSpace(g.ID)
+				if gid == "" {
+					return &OpenLeft{Unread: clerrors.CodeAPIError}
+				}
+				gKey := strings.ToLower(gid)
+				if !seen[gKey] {
+					seen[gKey] = true
+					groupIDs = append(groupIDs, gid)
 				}
 			}
 		}
@@ -101,22 +107,22 @@ func (e *Engine) OpenLeft(ctx context.Context, projectID, vmID string, groupIDs 
 	byID := map[string]*provision.SecurityGroup{}
 	for _, g := range groups {
 		if g != nil {
-			byID[g.ID] = g
+			byID[strings.ToLower(strings.TrimSpace(g.ID))] = g
 		}
 	}
 	out := &OpenLeft{}
 	for _, id := range groupIDs {
-		group := byID[id]
+		group := byID[strings.ToLower(strings.TrimSpace(id))]
 		if group == nil {
 			// Not a group of this project any more: nothing of it to say.
 			continue
 		}
-		rules, err := e.Cloud.ListSecurityGroupRules(ctx, id)
+		rules, err := e.Cloud.ListSecurityGroupRules(ctx, group.ID)
 		if err != nil {
 			out.Unread = clerrors.Reason(err)
 			continue
 		}
-		left := OpenLeftGroup{ID: id, Name: group.Name}
+		left := OpenLeftGroup{ID: group.ID, Name: group.Name}
 		for _, r := range rules {
 			if r == nil || closing[r.ID] || !sgrules.OpenToInternet(r) {
 				continue

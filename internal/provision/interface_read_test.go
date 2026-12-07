@@ -59,7 +59,7 @@ func TestInterfaceUnmarshal_AttachedFreeAndNonObjectSubnet(t *testing.T) {
 	}
 	attached := list[0]
 	if attached.Name != "app-nic" || attached.Description != "primary nic" || attached.IPAddress != "10.0.0.5" ||
-		attached.State != "created" || attached.Type != "regular" || !attached.Primary ||
+		attached.State != "created" || attached.Type != "regular" || attached.Primary == nil || !*attached.Primary ||
 		attached.CreatedTime != "2026-01-02T03:04:05Z" || attached.ModifiedTime != "2026-01-02T04:05:06Z" {
 		t.Fatalf("attached scalar fields mismatch: %+v", attached)
 	}
@@ -80,8 +80,55 @@ func TestInterfaceUnmarshal_AttachedFreeAndNonObjectSubnet(t *testing.T) {
 	}
 
 	free := list[1]
-	if free.VM != nil || free.FloatingIP != nil || free.Subnet != nil {
-		t.Fatalf("free interface nested fields should be nil: vm=%+v fip=%+v subnet=%+v", free.VM, free.FloatingIP, free.Subnet)
+	if free.VM != nil || free.FloatingIP != nil || free.Subnet != nil || free.Primary == nil || *free.Primary {
+		t.Fatalf("free interface fields mismatch: vm=%+v fip=%+v subnet=%+v primary=%v", free.VM, free.FloatingIP, free.Subnet, free.Primary)
+	}
+}
+
+func TestInterfaceUnmarshal_PrimaryTriStateAndOptionalPairs(t *testing.T) {
+	cases := []struct {
+		name        string
+		raw         string
+		wantPrimary *bool
+	}{
+		{
+			name:        "primary omitted stays nil",
+			raw:         `{"id":"00000000-0000-4000-8000-000000000011","name":"nic","security_groups":[]}`,
+			wantPrimary: nil,
+		},
+		{
+			name:        "primary null stays nil",
+			raw:         `{"id":"00000000-0000-4000-8000-000000000011","name":"nic","primary":null,"security_groups":[],"allowed_address_pairs":null}`,
+			wantPrimary: nil,
+		},
+		{
+			name:        "primary explicit false",
+			raw:         `{"id":"00000000-0000-4000-8000-000000000011","name":"nic","primary":false,"security_groups":[]}`,
+			wantPrimary: func() *bool { b := false; return &b }(),
+		},
+		{
+			name:        "primary explicit true",
+			raw:         `{"id":"00000000-0000-4000-8000-000000000011","name":"nic","primary":true,"security_groups":[]}`,
+			wantPrimary: func() *bool { b := true; return &b }(),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var in Interface
+			if err := json.Unmarshal([]byte(tc.raw), &in); err != nil {
+				t.Fatalf("unexpected unmarshal error: %v", err)
+			}
+			if tc.wantPrimary == nil {
+				if in.Primary != nil {
+					t.Fatalf("Primary = %v, want nil", *in.Primary)
+				}
+			} else if in.Primary == nil || *in.Primary != *tc.wantPrimary {
+				t.Fatalf("Primary = %v, want %v", in.Primary, *tc.wantPrimary)
+			}
+			if len(in.AllowedAddressPairs) != 0 {
+				t.Fatalf("AllowedAddressPairs = %+v, want empty", in.AllowedAddressPairs)
+			}
+		})
 	}
 }
 
@@ -125,6 +172,30 @@ func TestInterfaceUnmarshal_CorruptVMDoesNotDecodeAsFree(t *testing.T) {
 		{
 			name: "null entry in security_groups array",
 			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":null,"security_groups":[null]}`,
+		},
+		{
+			name: "empty object in security_groups array",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":{"id":"00000000-0000-4000-8000-000000000021"},"security_groups":[{}]}`,
+		},
+		{
+			name: "security_groups entry with name only and no id",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":{"id":"00000000-0000-4000-8000-000000000021"},"security_groups":[{"name":"web"}]}`,
+		},
+		{
+			name: "security_groups entry with blank id",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":{"id":"00000000-0000-4000-8000-000000000021"},"security_groups":[{"id":"   ","name":"web"}]}`,
+		},
+		{
+			name: "null entry in allowed_address_pairs array",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":null,"security_groups":[],"allowed_address_pairs":[null]}`,
+		},
+		{
+			name: "empty object in allowed_address_pairs array",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":null,"security_groups":[],"allowed_address_pairs":[{}]}`,
+		},
+		{
+			name: "non-array allowed_address_pairs",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":null,"security_groups":[],"allowed_address_pairs":{}}`,
 		},
 		{
 			name: "malformed subnet object",
@@ -193,6 +264,22 @@ func TestListInterfaces_MissingTotalOrIDReturnsAPIError(t *testing.T) {
 		{
 			name: "legacy array case-variant duplicate UUID",
 			body: `[{"id":"00000000-0000-4000-8000-0000000000ab","name":"free-nic","vm":null,"security_groups":[]},{"id":"00000000-0000-4000-8000-0000000000AB","name":"attached-nic","vm":{"id":"00000000-0000-4000-8000-000000000021"},"security_groups":[]}]`,
+		},
+		{
+			name: "security_groups empty object entry",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","vm":{"id":"00000000-0000-4000-8000-000000000021"},"security_groups":[{}]}],"total":1}`,
+		},
+		{
+			name: "security_groups name-only entry without id",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","vm":{"id":"00000000-0000-4000-8000-000000000021"},"security_groups":[{"name":"web"}]}],"total":1}`,
+		},
+		{
+			name: "allowed_address_pairs null element",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","security_groups":[],"allowed_address_pairs":[null]}],"total":1}`,
+		},
+		{
+			name: "whitespace-padded duplicate UUID",
+			body: `{"items":[{"id":" 00000000-0000-4000-8000-0000000000ab ","name":"nic-1","security_groups":[]},{"id":"00000000-0000-4000-8000-0000000000ab","name":"nic-2","security_groups":[]}],"total":2}`,
 		},
 	}
 	for _, tc := range cases {
@@ -313,6 +400,22 @@ func TestListInterfaces_PaginationCompleteAndTruncatedError(t *testing.T) {
 		}
 		if len(got) != 2 {
 			t.Fatalf("got %d interfaces, want 2", len(got))
+		}
+	})
+
+	t.Run("trims surrounding whitespace on interface ID consistently", func(t *testing.T) {
+		a := NewCloudRuAdapter(&http.Client{Transport: ifaceRTFunc(func(req *http.Request) (*http.Response, error) {
+			body := `{"items":[{"id":"  00000000-0000-4000-8000-0000000000ab  ","name":"nic-1","vm":null,"security_groups":[]}],"total":1}`
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+		})}, "https://compute.api.cloud.ru")
+		a.SetToken("tok")
+
+		got, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")
+		if err != nil {
+			t.Fatalf("ListInterfaces failed: %v", err)
+		}
+		if len(got) != 1 || got[0].ID != "00000000-0000-4000-8000-0000000000ab" {
+			t.Fatalf("got %+v, want trimmed ID", got)
 		}
 	})
 }

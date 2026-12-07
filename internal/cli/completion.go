@@ -36,13 +36,15 @@ func completeValues(tool, arg string) cobra.CompletionFunc {
 		}
 		var out []cobra.Completion
 		for _, c := range registryOf(cmd).Complete(ctx, tool, arg, toComplete) {
-			val := output.SanitizeCell(c.Value)
-			note := strings.TrimSpace(output.SanitizeCell(c.Note))
-			if note == "" {
-				out = append(out, val)
+			if c.Value == "" || output.SanitizeCell(c.Value) != c.Value {
 				continue
 			}
-			out = append(out, cobra.CompletionWithDesc(val, note))
+			note := strings.TrimSpace(output.SanitizeCell(c.Note))
+			if note == "" {
+				out = append(out, c.Value)
+				continue
+			}
+			out = append(out, cobra.CompletionWithDesc(c.Value, note))
 		}
 		return out, cobra.ShellCompDirectiveNoFileComp
 	}

@@ -343,12 +343,38 @@ func interfaceAttached(in *provision.Interface) bool {
 	return in != nil && in.VM != nil && strings.TrimSpace(in.VM.ID) != ""
 }
 
-func validateInterfaceOwner(in *provision.Interface) error {
-	if in != nil && in.VM != nil && strings.TrimSpace(in.VM.ID) == "" {
+func validateInterface(in *provision.Interface) error {
+	if in == nil {
+		return clierrors.New(clierrors.CodeAPIError,
+			i18n.T("interface response contains empty item", "ответ об интерфейсах содержит пустой элемент"),
+			i18n.T("Retry the read.", "Повторите чтение."))
+	}
+	if !isUUID(strings.TrimSpace(in.ID)) {
+		return clierrors.New(clierrors.CodeAPIError,
+			i18n.T("interface response has invalid id", "ответ об интерфейсе содержит некорректный id"),
+			i18n.T("Retry the read; every project interface must have a valid UUID.",
+				"Повторите чтение: у каждого интерфейса проекта должен быть корректный UUID."))
+	}
+	if in.VM != nil && strings.TrimSpace(in.VM.ID) == "" {
 		return clierrors.New(clierrors.CodeAPIError,
 			i18n.T("interface response has incomplete vm object without id", "ответ об интерфейсе содержит неполный объект ВМ без id"),
 			i18n.T("Retry the read; evo does not treat an interface with an incomplete owner as free.",
 				"Повторите чтение: evo не считает интерфейс с неполными сведениями о владельце свободным."))
+	}
+	for _, g := range in.SecurityGroups {
+		if strings.TrimSpace(g.ID) == "" {
+			return clierrors.New(clierrors.CodeAPIError,
+				i18n.T("interface response has security group without id", "ответ об интерфейсе содержит группу безопасности без id"),
+				i18n.T("Retry the read; evo does not hide incomplete security group bindings.",
+					"Повторите чтение: evo не скрывает неполные привязки групп безопасности."))
+		}
+	}
+	for _, p := range in.AllowedAddressPairs {
+		if strings.TrimSpace(p.IPAddress) == "" {
+			return clierrors.New(clierrors.CodeAPIError,
+				i18n.T("interface response has incomplete allowed_address_pairs entry", "ответ об интерфейсе содержит неполную запись allowed_address_pairs"),
+				i18n.T("Retry the read.", "Повторите чтение."))
+		}
 	}
 	return nil
 }
@@ -357,8 +383,8 @@ func interfaceListGroups(in *provision.Interface) []map[string]any {
 	out := make([]map[string]any, 0, len(in.SecurityGroups))
 	for _, g := range in.SecurityGroups {
 		entry := map[string]any{}
-		if g.ID != "" {
-			entry["id"] = g.ID
+		if gid := strings.TrimSpace(g.ID); gid != "" {
+			entry["id"] = gid
 		}
 		if g.Name != "" {
 			entry["name"] = g.Name
@@ -422,23 +448,25 @@ func interfaceCardFloatingIP(in *provision.Interface) map[string]any {
 func projectInterfaceCard(in *provision.Interface) map[string]any {
 	attached := interfaceAttached(in)
 	out := map[string]any{
-		"id":                    in.ID,
+		"id":                    strings.TrimSpace(in.ID),
 		"name":                  in.Name,
 		"state":                 in.State,
 		"type":                  in.Type,
-		"primary":               in.Primary,
 		"ip_address":            in.IPAddress,
 		"free":                  !attached,
 		"security_groups":       interfaceGroups(in),
 		"allowed_address_pairs": interfacePairs(in),
+	}
+	if in.Primary != nil {
+		out["primary"] = *in.Primary
 	}
 	if in.Description != "" {
 		out["description"] = in.Description
 	}
 	if attached {
 		vm := map[string]any{}
-		if in.VM.ID != "" {
-			vm["id"] = in.VM.ID
+		if vmID := strings.TrimSpace(in.VM.ID); vmID != "" {
+			vm["id"] = vmID
 		}
 		if in.VM.Name != "" {
 			vm["name"] = in.VM.Name
@@ -475,29 +503,28 @@ func (s *Registry) handleListInterfaces(ctx context.Context, args map[string]any
 	}
 	out := make([]map[string]any, 0, len(ifaces))
 	for _, in := range ifaces {
-		if in == nil {
-			continue
-		}
-		if err := validateInterfaceOwner(in); err != nil {
+		if err := validateInterface(in); err != nil {
 			return errResult(err), true
 		}
 		attached := interfaceAttached(in)
 		row := map[string]any{
-			"id":              in.ID,
+			"id":              strings.TrimSpace(in.ID),
 			"name":            in.Name,
 			"ip_address":      in.IPAddress,
 			"state":           in.State,
 			"type":            in.Type,
-			"primary":         in.Primary,
 			"free":            !attached,
 			"security_groups": interfaceListGroups(in),
+		}
+		if in.Primary != nil {
+			row["primary"] = *in.Primary
 		}
 		if in.FloatingIP != nil && in.FloatingIP.IPAddress != "" {
 			row["floating_ip"] = in.FloatingIP.IPAddress
 		}
 		if attached {
-			if in.VM.ID != "" {
-				row["vm_id"] = in.VM.ID
+			if vmID := strings.TrimSpace(in.VM.ID); vmID != "" {
+				row["vm_id"] = vmID
 			}
 			if in.VM.Name != "" {
 				row["vm_name"] = in.VM.Name
@@ -533,12 +560,12 @@ func (s *Registry) handleInterfaceGet(ctx context.Context, args map[string]any) 
 		return errResult(err), true
 	}
 	for _, in := range ifaces {
-		if err := validateInterfaceOwner(in); err != nil {
+		if err := validateInterface(in); err != nil {
 			return errResult(err), true
 		}
 	}
 	for _, in := range ifaces {
-		if in != nil && strings.EqualFold(in.ID, id) {
+		if strings.EqualFold(strings.TrimSpace(in.ID), id) {
 			return toJSON(projectInterfaceCard(in)), false
 		}
 	}

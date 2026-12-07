@@ -3694,7 +3694,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	var groupIDs []string
 	if readErr == nil {
 		for _, d := range sf.Deployments {
-			if d.VMID == target.ID && d.SecurityGroupID != "" && !slices.Contains(groupIDs, d.SecurityGroupID) {
+			if strings.EqualFold(strings.TrimSpace(d.VMID), strings.TrimSpace(target.ID)) && d.SecurityGroupID != "" && !slices.Contains(groupIDs, d.SecurityGroupID) {
 				groupIDs = append(groupIDs, d.SecurityGroupID)
 			}
 		}

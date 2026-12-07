@@ -161,3 +161,54 @@ func TestDestroyPreview_SaysWhatStaysOpenToTheInternet(t *testing.T) {
 		t.Errorf("the lines of the preview do not say it: %s", lines)
 	}
 }
+
+func TestOpenLeft_UppercaseVMUUIDAndCorruptGroupBinding(t *testing.T) {
+	const (
+		vmLower = "00000000-0000-4000-8000-00000000aa11"
+		sgLower = "00000000-0000-4000-8000-00000000bb22"
+	)
+
+	t.Run("uppercase VM and group UUIDs in interface still read rules", func(t *testing.T) {
+		cloud := &mockCloudAPI{
+			listSecurityGroupsFn: func(context.Context, string) ([]*provision.SecurityGroup, error) {
+				return []*provision.SecurityGroup{{ID: sgLower, Name: "web-sg", Rules: []provision.SGRule{ingress("r-ssh", "22:22", "0.0.0.0/0")}}}, nil
+			},
+			listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+				return []*provision.Interface{{
+					ID:             "00000000-0000-4000-8000-00000000cc33",
+					VM:             &provision.InterfaceVM{ID: strings.ToUpper(vmLower), Name: "web"},
+					SecurityGroups: []provision.InterfaceGroup{{ID: strings.ToUpper(sgLower), Name: "web-sg"}},
+				}}, nil
+			},
+		}
+		eng, _ := newTestEngine(t, cloud, newMockDeployer())
+		left := eng.OpenLeft(context.Background(), "p", vmLower, nil, nil)
+		if left == nil || left.Unread != "" || len(left.Groups) != 1 || left.Groups[0].ID != sgLower || len(left.Groups[0].Rules) != 1 {
+			t.Fatalf("OpenLeft uppercase VM/SG UUID = %+v, want 1 rule on canonical group %s", left, sgLower)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		groups []provision.InterfaceGroup
+	}{
+		{name: "empty group object", groups: []provision.InterfaceGroup{{}}},
+		{name: "name-only group without id", groups: []provision.InterfaceGroup{{Name: "web"}}},
+	} {
+		t.Run("corrupt group binding warns instead of silent nil: "+tc.name, func(t *testing.T) {
+			cloud := leftWorld([]provision.SGRule{ingress("r-ssh", "22:22", "0.0.0.0/0")})
+			cloud.listInterfacesFn = func(context.Context, string) ([]*provision.Interface, error) {
+				return []*provision.Interface{{
+					ID:             "00000000-0000-4000-8000-00000000cc33",
+					VM:             &provision.InterfaceVM{ID: vmLower, Name: "web"},
+					SecurityGroups: tc.groups,
+				}}, nil
+			}
+			eng, _ := newTestEngine(t, cloud, newMockDeployer())
+			left := eng.OpenLeft(context.Background(), "p", vmLower, nil, nil)
+			if left == nil || left.Unread != clerrors.CodeAPIError {
+				t.Fatalf("OpenLeft (%s) = %+v, want Unread=%s", tc.name, left, clerrors.CodeAPIError)
+			}
+		})
+	}
+}

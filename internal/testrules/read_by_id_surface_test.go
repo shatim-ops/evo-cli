@@ -520,7 +520,7 @@ func (f readCardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	case p == "/api/v1/images":
 		body = "[" + card + "]"
 	case p == "/api/v1/interfaces":
-		body = `[{"id":"00000000-0000-4000-8000-000000000085","vm":{"id":"` + readCloudID + `"},"subnet":{"id":"00000000-0000-4000-8000-000000000087","name":"card-probe-subnet"},"security_groups":[{"name":"card-probe-group"}]},` +
+		body = `[{"id":"00000000-0000-4000-8000-000000000085","vm":{"id":"` + readCloudID + `"},"subnet":{"id":"00000000-0000-4000-8000-000000000087","name":"card-probe-subnet"},"security_groups":[{"id":"00000000-0000-4000-8000-000000000088","name":"card-probe-group","state":"created"}]},` +
 			`{"id":"` + readInterfaceID + `","name":"card-probe-name","description":"card-probe-description","ip_address":"192.0.2.42","state":"created","type":"regular","primary":true,` +
 			`"created_time":"2026-01-21T11:23:52Z","modified_time":"2026-01-22T12:00:00Z",` +
 			`"vm":{"id":"00000000-0000-4000-8000-000000000083","name":"card-probe-vm","state":"running"},` +

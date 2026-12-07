@@ -152,9 +152,16 @@ func (r *Registry) Complete(ctx context.Context, tool, arg, prefix string) []Can
 	var out []Candidate
 	low := strings.ToLower(prefix)
 	add := func(v, note string) {
-		v = output.SanitizeCell(v)
+		// Never mutate Candidate.Value: rewriting control/tab/separator
+		// characters would change the inserted shell argument and could
+		// collide with or select a different resource. Skip unsafe values
+		// (ID-backed resources remain completable by their safe ID) and
+		// sanitize only the human-readable Note.
+		if v == "" || output.SanitizeCell(v) != v {
+			return
+		}
 		note = strings.TrimSpace(output.SanitizeCell(note))
-		if v != "" && strings.HasPrefix(strings.ToLower(v), low) {
+		if strings.HasPrefix(strings.ToLower(v), low) {
 			out = append(out, Candidate{Value: v, Note: note})
 		}
 	}

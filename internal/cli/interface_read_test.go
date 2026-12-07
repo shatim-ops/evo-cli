@@ -167,6 +167,13 @@ func TestRenderAnswer_SelectionLineSanitizesHostileFilterCloudNames(t *testing.T
 
 type hostileIfaceCompletionCloud struct{ previewCloud }
 
+func (hostileIfaceCompletionCloud) ListSubnets(context.Context, string) ([]*provision.Subnet, error) {
+	return []*provision.Subnet{
+		{ID: paritySubnet, Name: "ops\tblue", SubnetAddress: "192.0.2.0/24", State: "created"},
+		{ID: "00000000-0000-0000-0000-0000000000b2", Name: "ops blue", SubnetAddress: "192.0.3.0/24", State: "created"},
+	}, nil
+}
+
 func (hostileIfaceCompletionCloud) ListInterfaces(context.Context, string) ([]*provision.Interface, error) {
 	return []*provision.Interface{
 		{
@@ -224,6 +231,22 @@ func TestCLI_InterfaceCompletionSanitizesNoteAndSkipsTgCreate(t *testing.T) {
 	}
 	if strings.Contains(nicOut, "\x1b") || strings.Contains(nicOut, "\r") || strings.Contains(nicOut, "\u202e") || strings.Contains(nicOut, "\u200b") {
 		t.Fatalf("completion output leaked control/format characters: %q", nicOut)
+	}
+
+	// vpc interfaces --subnet must not rewrite "ops\tblue" into a duplicate "ops blue" value,
+	// while still completing the first subnet by its UUID with a sanitized note.
+	subOut := runComplete("vpc", "interfaces", "--subnet", "")
+	if !strings.Contains(subOut, paritySubnet+"\tops blue") {
+		t.Fatalf("subnet completion missing UUID candidate for TAB-named subnet:\n%q", subOut)
+	}
+	if strings.Contains(subOut, "ops blue\t"+paritySubnet) {
+		t.Fatalf("subnet completion rewrote ops\\tblue into ops blue pointing to the first subnet:\n%q", subOut)
+	}
+	if count := strings.Count(subOut, "ops blue\t00000000-0000-0000-0000-0000000000b2"); count != 1 {
+		t.Fatalf("subnet completion expected exactly one ops blue candidate for second subnet, got %d:\n%q", count, subOut)
+	}
+	if why := unclean(strings.ReplaceAll(subOut, "\t", " ")); why != "" {
+		t.Fatalf("subnet completion output contained unsafe characters (%s): %q", why, subOut)
 	}
 }
 
