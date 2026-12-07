@@ -172,7 +172,7 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 
 		img, err := eng.Cloud.CreateImage(ctx, req)
-		id, _ := img["id"].(string)
+		id := strings.TrimSpace(stringArg(img, "id"))
 		if err != nil || id == "" {
 			if err == nil {
 				err = noID("image")

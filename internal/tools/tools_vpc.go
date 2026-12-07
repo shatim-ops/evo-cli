@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -331,8 +332,8 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 		}
 		p.deleteDone = op.ID != "" && op.Done && (op.ResourceID == "" || op.ResourceID == routeID)
 		out := map[string]any{"status": "deleting", "route_id": routeID, "operation_id": op.ID}
-		if op.ID != "" {
-			nextStep(out, "vpc_operation", map[string]any{"operation_id": op.ID, "wait_seconds": opWaitMaxSeconds})
+		if opID := strings.TrimSpace(op.ID); opID != "" {
+			nextStep(out, "vpc_operation", map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
 		} else {
 			nextStep(out, "vpc_routes", map[string]any{"vpc_id": vpcID})
 		}

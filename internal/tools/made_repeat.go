@@ -107,6 +107,13 @@ func madeGoesOn(tool, answer string) (id, next string, nextArgs map[string]any, 
 	next, _ = m["next_tool"].(string)
 	nextArgs, _ = m["next_args"].(map[string]any)
 	id = createdID(tool, m)
+	if opTool := receiptOperation(tool); opTool != "" && networkCreate(tool) {
+		op := stringArg(m, "operation_id")
+		if next != opTool || op == "" || op != stringArg(nextArgs, "operation_id") {
+			return "", "", nil, false
+		}
+		return id, next, nextArgs, true
+	}
 	if id == "" && next != "" && next == receiptOperation(tool) {
 		op := stringArg(m, "operation_id")
 		return "", next, nextArgs, op != "" && op == stringArg(nextArgs, "operation_id")
@@ -460,7 +467,7 @@ func (r *Registry) madeStepReads(create string, step Tool) bool {
 	if !ok || step.Decl.Sensitive || step.Decl.SideEffects != "" {
 		return false
 	}
-	if step.Name == c.list || step.Name == c.read {
+	if step.Name == c.list || step.Name == c.read || (create == "image_create" && step.Name == "image_get") {
 		return true
 	}
 	ct, ok := r.Lookup(create)

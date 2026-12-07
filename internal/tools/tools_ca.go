@@ -219,7 +219,7 @@ func (s *Registry) planCaDeploy(ctx context.Context, args map[string]any) (*Plan
 			return errResult(err), true
 		}
 		op, err := cli.Create(ctx, req)
-		if err != nil || op.ID == "" {
+		if err != nil || strings.TrimSpace(op.ID) == "" {
 			if err == nil {
 				err = noID("operation")
 			}
