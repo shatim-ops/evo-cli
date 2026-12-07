@@ -231,6 +231,12 @@ func (f *ownerFake) serve(w http.ResponseWriter, r *http.Request) {
 			if f.clusterStatus != "" && (r.URL.Host == "postgresql.api.cloud.ru" || r.URL.Host == "redis.api.cloud.ru") {
 				o["status"] = f.clusterStatus
 			}
+			if r.URL.Host == "mk8s.api.cloud.ru" && (strings.HasPrefix(r.URL.Path, "/v3/clusters/") || strings.HasPrefix(r.URL.Path, "/v3/nodePools/")) {
+				o["status"] = poolRunning
+				o["version"] = "v1.31.4"
+				o["controlPlane"] = map[string]any{"version": "v1.31.4"}
+				o["versionUpgrade"] = map[string]any{"upgradeAvailable": true, "availableVersions": []string{"v1.32.1"}}
+			}
 			if strings.HasPrefix(r.URL.Path, "/api/v1/backups/") {
 				// A backup is a disk's, created: what a restore reads
 				// before its question.

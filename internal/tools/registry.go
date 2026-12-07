@@ -449,7 +449,7 @@ func New(factory EngineFactory) *Registry {
 			// it outside properties, which declares actual consent gates.
 			t.InputSchema["patternProperties"] = map[string]any{"^confirmed$": true}
 		}
-		if networkCreate(t.Name) {
+		if networkCreate(t.Name) || t.Decl.RetryReview != nil {
 			declareRetryConfirmation(*t)
 		}
 		if takesConsent(*t) && t.Decl.PartialConsent == nil {

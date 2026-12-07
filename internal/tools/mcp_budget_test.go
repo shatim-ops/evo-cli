@@ -358,6 +358,30 @@ var mcpWaits = map[string]budgetWait{
 		}
 		return ""
 	}},
+	"k8s_upgrade": {run: func(t *testing.T) (func(context.Context) (string, bool), func()) {
+		w := defaultUpgradeWorld()
+		w.opRuns = true
+		r := budgeted(upgradeRegistry(t, w))
+		args := map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true}
+		return func(ctx context.Context) (string, bool) { return r.handlers["k8s_upgrade"](ctx, args) }, nil
+	}, done: func(m map[string]any) string {
+		if m["status"] != "upgrading" || m["next_tool"] != "k8s_operation" {
+			return "an upgrade whose operation runs on is upgrading, with k8s_operation as the next step"
+		}
+		return ""
+	}},
+	"k8s_nodepool_upgrade": {run: func(t *testing.T) (func(context.Context) (string, bool), func()) {
+		w := defaultUpgradeWorld()
+		w.opRuns = true
+		r := budgeted(upgradeRegistry(t, w))
+		args := map[string]any{"nodepool_id": upgradePoolID, "version": "v1.32.1", "confirmed": true}
+		return func(ctx context.Context) (string, bool) { return r.handlers["k8s_nodepool_upgrade"](ctx, args) }, nil
+	}, done: func(m map[string]any) string {
+		if m["status"] != "upgrading" || m["next_tool"] != "k8s_operation" {
+			return "a node pool upgrade whose operation runs on is upgrading, with k8s_operation as the next step"
+		}
+		return ""
+	}},
 	"vm_reboot": vmPowerBudget("vm_reboot", "running"),
 	// vm_resize waits for the VM to leave updating: one that never does.
 	"vm_resize": {run: func(t *testing.T) (func(context.Context) (string, bool), func()) {

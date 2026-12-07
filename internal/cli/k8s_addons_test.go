@@ -30,12 +30,15 @@ const addonClusterID = "00000000-0000-0000-0000-0000000000e1"
 // a summary or a detailed card from it.
 const addonNodePool = `{"id":"` + parityVM + `","clusterId":"` + addonClusterID + `","name":"pool-1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING",
 			"scalePolicy":{"fixedScale":{"count":2}},"machineConfiguration":{"flavor":{"name":"k8s-2-4","cpu":2,"ram":4},"disk":{"size":20,"typeName":"SSD"}},
-			"networkConfiguration":{"nodesSubnetId":"00000000-0000-4000-8000-0000000005b1","securityGroupId":"00000000-0000-4000-8000-0000000005c1"},"autoRepair":{"enabled":true}}`
+			"networkConfiguration":{"nodesSubnetId":"00000000-0000-4000-8000-0000000005b1","securityGroupId":"00000000-0000-4000-8000-0000000005c1"},"autoRepair":{"enabled":true},
+			"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`
 
 // addonAPI отвечает вместо mk8s.api.cloud.ru и запоминает тела POST.
 type addonAPI struct {
-	mu    sync.Mutex
-	posts []string
+	mu             sync.Mutex
+	posts          []string
+	clusterVersion string
+	poolVersion    string
 }
 
 func (a *addonAPI) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -56,18 +59,46 @@ func (a *addonAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 			{"addonVersion":"1.1.0","appVersion":"v1.14.0","addonNamespace":"cert-manager","configurationSchema":"{\"type\":\"object\",\"properties\":{\"replicas\":{\"type\":\"integer\"}}}","mode":"SUPPORT_MODE_ACTIVE","requirements":{"kubeVersions":">=1.26.0-0","readyWorkers":1}}]}`)
 	case r.URL.Path == "/v3/clusters" && r.Method == http.MethodGet:
 		_, _ = io.WriteString(w, `{"clusters":[]}`)
+	case r.URL.Path == "/v3/clusters/"+addonClusterID+":upgrade" && r.Method == http.MethodPost:
+		b, _ := io.ReadAll(r.Body)
+		a.posts = append(a.posts, string(b))
+		var body struct {
+			Version string `json:"version"`
+		}
+		if json.Unmarshal(b, &body) == nil && body.Version != "" {
+			a.clusterVersion = body.Version
+		}
+		_, _ = io.WriteString(w, `{"id":"`+parityVM+`","resourceId":"`+addonClusterID+`","done":false}`)
 	case r.URL.Path == "/v3/clusters/"+addonClusterID:
-		_, _ = io.WriteString(w, `{"id":"`+addonClusterID+`","name":"k8s-dev","version":"v1.31.4","projectId":"`+pvProject+`"}`)
+		ver := a.clusterVersion
+		if ver == "" {
+			ver = "v1.31.4"
+		}
+		_, _ = io.WriteString(w, `{"id":"`+addonClusterID+`","name":"k8s-dev","status":"OBJECT_STATUS_RUNNING","version":"`+ver+`","projectId":"`+pvProject+`","controlPlane":{"version":"`+ver+`"},"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`)
 	case r.URL.Path == "/v3/clusters/"+parityVM:
 		// The cluster the operation of the parity world is of (jsonOp):
 		// k8s_operation reads it for resource_status.
 		_, _ = io.WriteString(w, `{"id":"`+parityVM+`","name":"k8s-dev","version":"v1.31.4","status":"RUNNING","projectId":"`+pvProject+`"}`)
+	case r.URL.Path == "/v3/nodePools/"+parityVM+":upgrade" && r.Method == http.MethodPost:
+		b, _ := io.ReadAll(r.Body)
+		a.posts = append(a.posts, string(b))
+		var body struct {
+			Version string `json:"version"`
+		}
+		if json.Unmarshal(b, &body) == nil && body.Version != "" {
+			a.poolVersion = body.Version
+		}
+		_, _ = io.WriteString(w, `{"id":"`+parityVM+`","resourceId":"`+parityVM+`","done":false}`)
 	case r.URL.Path == "/v3/nodePools/"+parityVM && (r.Method == http.MethodPatch || r.Method == http.MethodDelete):
 		// The scale and the delete of the pool below: its operation.
 		_, _ = io.WriteString(w, `{"id":"`+parityVM+`","resourceId":"`+parityVM+`","done":false}`)
 	case r.URL.Path == "/v3/nodePools/"+parityVM:
 		// The node pool k8s_nodepool_get reads.
-		_, _ = io.WriteString(w, addonNodePool)
+		np := addonNodePool
+		if a.poolVersion != "" {
+			np = strings.Replace(np, `"version":"v1.31.4"`, `"version":"`+a.poolVersion+`"`, 1)
+		}
+		_, _ = io.WriteString(w, np)
 	case r.URL.Path == "/v3/nodePools" && r.Method == http.MethodGet:
 		_, _ = io.WriteString(w, `{"nodePools":[`+addonNodePool+`]}`)
 	case r.URL.Path == "/v3/clusterAddons" && r.Method == http.MethodGet:

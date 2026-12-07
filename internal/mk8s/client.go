@@ -285,6 +285,30 @@ func (c *Client) DeleteCluster(ctx context.Context, id string) (*Operation, erro
 	return &op, nil
 }
 
+type upgradeClusterReq struct {
+	ClusterID string `json:"clusterId"`
+	Version   string `json:"version"`
+}
+
+// UpgradeCluster upgrades the control plane of a cluster to an explicit version
+// (ClusterService_Upgrade, POST /v3/clusters/{clusterId}:upgrade) and returns
+// the async operation.
+func (c *Client) UpgradeCluster(ctx context.Context, id, version string) (*Operation, error) {
+	req := upgradeClusterReq{ClusterID: id, Version: version}
+	data, st, err := c.do(ctx, http.MethodPost, "/v3/clusters/"+seg(id)+":upgrade", nil, req)
+	if err != nil {
+		return nil, err
+	}
+	if st != 200 {
+		return nil, apiError(st, data)
+	}
+	var op Operation
+	if err := json.Unmarshal(data, &op); err != nil {
+		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), err)
+	}
+	return &op, nil
+}
+
 // GetKubeConfig fetches the kubeconfig (base64) for a cluster. network is
 // "NETWORK_TYPE_PUBLIC" or "NETWORK_TYPE_PRIVATE" (empty → default).
 func (c *Client) GetKubeConfig(ctx context.Context, id, network string) (string, error) {

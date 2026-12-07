@@ -1046,6 +1046,9 @@ func nodePoolCard(np map[string]any) map[string]any {
 	put("labels", sub(np, "labels")["labels"])
 	put("taints", sub(np, "taints")["taints"])
 	put("upgrade_versions", sub(np, "versionUpgrade")["availableVersions"])
+	if ui := sub(np, "upgradeInfo"); len(ui) > 0 {
+		out["upgrade_info"] = ui
+	}
 	return out
 }
 

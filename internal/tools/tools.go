@@ -458,6 +458,15 @@ func (s *Registry) registerTools() {
 			}, "cluster_id"),
 		},
 		{
+			Name:        "k8s_upgrade",
+			Description: "Irreversibly upgrade the control plane of a billable Managed Kubernetes cluster to an explicit version from versionUpgrade.availableVersions ('latest' is refused). Already on version answers already_upgraded; upgrading to same version returns progress. Async — returns operation_id: wait with k8s_operation.",
+			InputSchema: objSchema(map[string]any{
+				"cluster_id": uuidProp("Cluster UUID (from k8s_list)."),
+				"version":    withMinLength(strProp("Explicit target Kubernetes version (from k8s_get versionUpgrade.availableVersions; 'latest' is refused).")),
+				"confirmed":  confirmedProp(),
+			}, "cluster_id", "version"),
+		},
+		{
 			Name:        "k8s_operation",
 			Description: "Poll a Managed Kubernetes async operation by id (from k8s_create, k8s_delete and the node pool changes). Returns {done, error, elapsed_sec, resource_status}. Read-only.",
 			InputSchema: objSchema(map[string]any{
@@ -483,6 +492,15 @@ func (s *Registry) registerTools() {
 				"count":       inRange(0, maxPoolCount, intProp("The number of nodes the pool is to have.")),
 				"confirmed":   confirmedProp(),
 			}, "nodepool_id", "count"),
+		},
+		{
+			Name:        "k8s_nodepool_upgrade",
+			Description: "Irreversibly upgrade a billable Managed Kubernetes node pool to an explicit version from upgrade_versions ('latest' is refused). Nodes may be recreated or restarted. Already on version answers already_upgraded; upgrading to same version returns progress. Async — returns operation_id: wait with k8s_operation.",
+			InputSchema: objSchema(map[string]any{
+				"nodepool_id": uuidProp("Node pool UUID (from k8s_nodepools)."),
+				"version":     withMinLength(strProp("Explicit target Kubernetes version (from k8s_nodepool_get upgrade_versions; 'latest' is refused).")),
+				"confirmed":   confirmedProp(),
+			}, "nodepool_id", "version"),
 		},
 		{
 			Name:        "k8s_nodepool_delete",
@@ -1599,11 +1617,13 @@ func (s *Registry) registerTools() {
 		"k8s_create":           s.gated("k8s_create", s.planK8sCreate),
 		"k8s_kubeconfig":       s.handleK8sKubeconfig,
 		"k8s_delete":           s.gated("k8s_delete", s.planK8sDelete),
+		"k8s_upgrade":          s.gated("k8s_upgrade", s.planK8sUpgrade),
 		"k8s_operation":        s.handleK8sOperation,
 		"k8s_add_nodepool":     s.gated("k8s_add_nodepool", s.planK8sAddNodePool),
 		"k8s_nodepools":        s.handleK8sNodePools,
 		"k8s_nodepool_get":     s.handleK8sNodePoolGet,
 		"k8s_nodepool_scale":   s.gated("k8s_nodepool_scale", s.planK8sNodePoolScale),
+		"k8s_nodepool_upgrade": s.gated("k8s_nodepool_upgrade", s.planK8sNodePoolUpgrade),
 		"k8s_nodepool_delete":  s.gated("k8s_nodepool_delete", s.planK8sNodePoolDelete),
 		"k8s_addons":           s.handleK8sAddons,
 		"k8s_addon_versions":   s.handleK8sAddonVersions,
@@ -4569,19 +4589,21 @@ var consentWords = map[string]string{
 	"k8s_delete":          consentDeletes,
 	// What is lost with these is data, not a setting the caller names
 	// again (FB19I-29).
-	"disk_delete":      consentDeletes,
-	"image_delete":     consentDeletes,
-	"ar_delete":        consentDeletes,
-	"pg_db_delete":     consentDeletes,
-	"secret_delete":    consentDeletes,
-	"cert_delete":      consentDeletes,
-	"dns_zone_delete":  consentDeletes,
-	"dns_zone_unlink":  consentInterrupts,
-	"vm_stop":          consentInterrupts,
-	"vm_reboot":        consentInterrupts,
-	"secret_value":     consentReveals,
-	"cert_private_key": consentReveals,
-	"s3_put":           consentOverwrites,
+	"disk_delete":          consentDeletes,
+	"image_delete":         consentDeletes,
+	"ar_delete":            consentDeletes,
+	"pg_db_delete":         consentDeletes,
+	"secret_delete":        consentDeletes,
+	"cert_delete":          consentDeletes,
+	"dns_zone_delete":      consentDeletes,
+	"dns_zone_unlink":      consentInterrupts,
+	"vm_stop":              consentInterrupts,
+	"vm_reboot":            consentInterrupts,
+	"k8s_upgrade":          consentInterrupts,
+	"k8s_nodepool_upgrade": consentInterrupts,
+	"secret_value":         consentReveals,
+	"cert_private_key":     consentReveals,
+	"s3_put":               consentOverwrites,
 }
 
 // consentWordless are the deletes (Decl.Delete) whose consent note has

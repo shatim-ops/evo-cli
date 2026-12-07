@@ -75,10 +75,12 @@ k8s_list	-	none	none	name	-	-
 k8s_nodepool_delete	-	always	before-handler	-	nodepool_id=nodepool_id	nodepool_id
 k8s_nodepool_get	-	none	none	-	nodepool_id=nodepool_id	-
 k8s_nodepool_scale	-	always	before-handler	-	nodepool_id=nodepool_id	nodepool_id
+k8s_nodepool_upgrade	-	always	before-handler	-	nodepool_id=nodepool_id	nodepool_id
 k8s_nodepools	-	none	none	name	cluster_id=cluster_id	-
 k8s_operation	-	none	none	-	operation_id=operation_id	-
 k8s_options	-	none	none	-	-	-
 k8s_plan	-	none	none	name	subnet_id=subnet_id	-
+k8s_upgrade	-	always	before-handler	-	cluster_id=cluster_id	cluster_id
 kafka_create	kafka_list:made	always	before-handler	name	specification_id=specification_id	resolver
 kafka_delete	-	always	before-handler	-	cluster_id=cluster_id	cluster_id
 kafka_get	-	none	none	-	cluster_id=cluster_id	-

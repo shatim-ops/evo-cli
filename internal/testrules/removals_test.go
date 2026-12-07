@@ -25,20 +25,21 @@ import (
 // makes before it is joined. Not a list of misses: each line is a removal
 // whose path is evo's own, declared with why; a new one is a new line.
 var removals = map[string]directWrite{
-	"internal/config/vm_access_unix.go\tremoveVMAccess":    {1, "the file made by the current call, checked by device and inode in its open private directory"},
-	"internal/auth/cache.go\tFileCache.Delete":             {1, "the token cache's own path, set by evo from the configuration directory"},
-	"internal/cli/login.go\twritableConfigDir":             {1, "the probe file os.CreateTemp made in this call"},
-	"internal/config/profile.go\tMigrateLegacyDir":         {2, "the migration's own temporary directory: the configuration base and the pid, no name read"},
-	"internal/config/profile.go\tDeleteProfile":            {1, "the token cache of a profile whose name, read from the file, is checked by ValidateProfileName before the path"},
-	"internal/config/profile.go\tWriteFileAtomic":          {1, "the temporary file os.CreateTemp made in this call"},
-	"internal/tools/made_repeat.go\tRegistry.repeatOfMade": {1, "the file madeKey names: a hash evo makes of the call, no name read"},
-	"internal/tools/made_repeat.go\tforgetMadeOf":          {1, "a file of made/ whose name has the form madeKey makes (madeName), not a symlink: no path read from a file"},
-	"internal/deployplan/store.go\tDelete":                 {1, "the plan id is checked by validPlanID (the form newPlanID makes) before the join"},
-	"internal/intent/intent.go\tremove":                    {1, "Close and Settle: the id is a record file's name, checked against begin's form (recordPath); never the content's"},
-	"internal/history/prune.go\tPrune":                     {2, "a file of a day of the journal: a name of the directory's listing that matches evo's form (fileForm, a date), never a line's content; the mark of a pruning put off (deferredName), a constant"},
-	"internal/kubetools/kubetools.go\trun":                 {1, "the temporary file os.CreateTemp made in this call"},
-	"internal/state/state.go\tWrite":                       {2, "the temporary file os.CreateTemp made in this call"},
-	"internal/tools/tools_kube.go\tRegistry.planK8sHelm":   {1, "the temporary values file os.CreateTemp made in this call"},
+	"internal/config/vm_access_unix.go\tremoveVMAccess":            {1, "the file made by the current call, checked by device and inode in its open private directory"},
+	"internal/auth/cache.go\tFileCache.Delete":                     {1, "the token cache's own path, set by evo from the configuration directory"},
+	"internal/cli/login.go\twritableConfigDir":                     {1, "the probe file os.CreateTemp made in this call"},
+	"internal/config/profile.go\tMigrateLegacyDir":                 {2, "the migration's own temporary directory: the configuration base and the pid, no name read"},
+	"internal/config/profile.go\tDeleteProfile":                    {1, "the token cache of a profile whose name, read from the file, is checked by ValidateProfileName before the path"},
+	"internal/config/profile.go\tWriteFileAtomic":                  {1, "the temporary file os.CreateTemp made in this call"},
+	"internal/tools/made_repeat.go\tRegistry.repeatOfMade":         {1, "the file madeKey names: a hash evo makes of the call, no name read"},
+	"internal/tools/made_repeat.go\tforgetMadeOf":                  {1, "a file of made/ whose name has the form madeKey makes (madeName), not a symlink: no path read from a file"},
+	"internal/deployplan/store.go\tDelete":                         {1, "the plan id is checked by validPlanID (the form newPlanID makes) before the join"},
+	"internal/intent/intent.go\tremove":                            {1, "Close and Settle: the id is a record file's name, checked against begin's form (recordPath); never the content's"},
+	"internal/history/prune.go\tPrune":                             {2, "a file of a day of the journal: a name of the directory's listing that matches evo's form (fileForm, a date), never a line's content; the mark of a pruning put off (deferredName), a constant"},
+	"internal/kubetools/kubetools.go\trun":                         {1, "the temporary file os.CreateTemp made in this call"},
+	"internal/state/state.go\tWrite":                               {2, "the temporary file os.CreateTemp made in this call"},
+	"internal/tools/tools_kube.go\tRegistry.planK8sHelm":           {1, "the temporary values file os.CreateTemp made in this call"},
+	"internal/tools/tools_k8s_upgrade.go\tremoveK8sUpgradeReceipt": {1, "the file k8sUpgradeReceiptPath names: a hash evo makes of the tool and target UUID, no name read"},
 }
 
 // Full audit 1.8, FB180-1: the path a removal is joined from is not read

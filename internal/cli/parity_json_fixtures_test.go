@@ -56,16 +56,18 @@ type jsonFake struct {
 	// it took.
 	vmRebooting int
 	// vmResized: parityResizeVM took the change to lowcost10-4-8.
-	vmResized    bool
-	releasedFIPs map[string]bool // a successful DELETE makes the GET for that ID return 404
-	fipBound     bool            // the floating IP was attached to the VM
-	writes       []string        // every request that is not a read, with its body
+	vmResized          bool
+	k8sClusterUpgraded bool
+	k8sPoolUpgraded    bool
+	releasedFIPs       map[string]bool // a successful DELETE makes the GET for that ID return 404
+	fipBound           bool            // the floating IP was attached to the VM
+	writes             []string        // every request that is not a read, with its body
 }
 
 func (f *jsonFake) reset() {
 	f.mu.Lock()
 	f.vmGone, f.vmStarted, f.vmStopped, f.fipBound, f.writes = false, false, false, false, nil
-	f.vmRebooting, f.vmResized, f.releasedFIPs = 0, false, nil
+	f.vmRebooting, f.vmResized, f.k8sClusterUpgraded, f.k8sPoolUpgraded, f.releasedFIPs = 0, false, false, false, nil
 	f.mu.Unlock()
 }
 
@@ -334,6 +336,30 @@ func (f *jsonFake) answer(r *http.Request) *http.Response {
 		switch {
 		case p == "/v3/clusters" && get:
 			return write(`{"clusters":[]}`)
+		case p == "/v3/clusters/"+addonClusterID && get:
+			f.mu.Lock()
+			upgraded := f.k8sClusterUpgraded
+			f.mu.Unlock()
+			if upgraded {
+				return write(`{"id":"` + addonClusterID + `","name":"k8s-dev","status":"OBJECT_STATUS_RUNNING","version":"v1.32.1","projectId":"` + pvProject + `","controlPlane":{"version":"v1.32.1"},"versionUpgrade":{"upgradeAvailable":false,"availableVersions":[]}}`)
+			}
+		case p == "/v3/clusters/"+addonClusterID+":upgrade" && r.Method == http.MethodPost:
+			f.mu.Lock()
+			f.k8sClusterUpgraded = true
+			f.mu.Unlock()
+			return write(jsonOp)
+		case p == "/v3/nodePools/"+parityVM && get:
+			f.mu.Lock()
+			upgraded := f.k8sPoolUpgraded
+			f.mu.Unlock()
+			if upgraded {
+				return write(strings.Replace(addonNodePool, `"version":"v1.31.4"`, `"version":"v1.32.1"`, 1))
+			}
+		case p == "/v3/nodePools/"+parityVM+":upgrade" && r.Method == http.MethodPost:
+			f.mu.Lock()
+			f.k8sPoolUpgraded = true
+			f.mu.Unlock()
+			return write(jsonOp)
 		case strings.HasSuffix(p, ":getKubeConfig"):
 			kc := "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: https://192.0.2.1:6443\ncontexts:\n- name: c\n  context:\n    cluster: c\n    user: u\ncurrent-context: c\nusers:\n- name: u\n  user:\n    token: fake\n"
 			return write(`{"config":"` + base64.StdEncoding.EncodeToString([]byte(kc)) + `"}`)

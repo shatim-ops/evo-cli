@@ -448,7 +448,25 @@ var consentWorlds = map[string]consentWorld{
 			return nil
 		}
 		return consentJSON(http.StatusOK, `{"id":"`+parityVM+`","clusterId":"`+addonClusterID+`","name":"pool-1","status":"OBJECT_STATUS_DELETING","scalePolicy":{"fixedScale":{"count":2}}}`)
-	}, refusedBy: []string{"k8s_nodepool_scale"}, names: "DELETING"},
+	}, refusedBy: []string{"k8s_nodepool_scale", "k8s_nodepool_upgrade"}, names: "DELETING"},
+	"k8s cluster already on target version": {answer: func(r *http.Request) *http.Response {
+		if r.Method != http.MethodGet || r.URL.Host != "mk8s.api.cloud.ru" || r.URL.Path != "/v3/clusters/"+addonClusterID {
+			return nil
+		}
+		return consentJSON(http.StatusOK, `{"id":"`+addonClusterID+`","name":"k8s-dev","status":"OBJECT_STATUS_RUNNING","projectId":"`+pvProject+`","controlPlane":{"version":"v1.32.1"},"versionUpgrade":{"upgradeAvailable":false,"availableVersions":[]}}`)
+	}, alreadyFor: []string{"k8s_upgrade"}},
+	"k8s cluster being deleted": {answer: func(r *http.Request) *http.Response {
+		if r.Method != http.MethodGet || r.URL.Host != "mk8s.api.cloud.ru" || r.URL.Path != "/v3/clusters/"+addonClusterID {
+			return nil
+		}
+		return consentJSON(http.StatusOK, `{"id":"`+addonClusterID+`","name":"k8s-dev","status":"OBJECT_STATUS_DELETING","projectId":"`+pvProject+`","controlPlane":{"version":"v1.31.4"}}`)
+	}, refusedBy: []string{"k8s_upgrade"}, names: "DELETING"},
+	"node pool already on target version": {answer: func(r *http.Request) *http.Response {
+		if r.Method != http.MethodGet || r.URL.Host != "mk8s.api.cloud.ru" || r.URL.Path != "/v3/nodePools/"+parityVM {
+			return nil
+		}
+		return consentJSON(http.StatusOK, `{"id":"`+parityVM+`","clusterId":"`+addonClusterID+`","name":"pool-1","status":"OBJECT_STATUS_RUNNING","version":"v1.32.1","versionUpgrade":{"upgradeAvailable":false,"availableVersions":[]}}`)
+	}, alreadyFor: []string{"k8s_nodepool_upgrade"}},
 	// The VM of vm_start is being deleted: the platform refuses a power
 	// command in this state (422), and a read tells it before the question.
 	"vm being deleted": {answer: func(r *http.Request) *http.Response {

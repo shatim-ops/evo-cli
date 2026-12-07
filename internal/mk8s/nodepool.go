@@ -173,3 +173,27 @@ func (c *Client) DeleteNodePool(ctx context.Context, id string) (*Operation, err
 	}
 	return &op, nil
 }
+
+type upgradeNodePoolReq struct {
+	NodePoolID string `json:"nodePoolId"`
+	Version    string `json:"version"`
+}
+
+// UpgradeNodePool upgrades a node pool to an explicit Kubernetes version
+// (NodePoolService_Upgrade, POST /v3/nodePools/{nodePoolId}:upgrade) and
+// returns the async operation.
+func (c *Client) UpgradeNodePool(ctx context.Context, id, version string) (*Operation, error) {
+	req := upgradeNodePoolReq{NodePoolID: id, Version: version}
+	data, st, err := c.do(ctx, http.MethodPost, "/v3/nodePools/"+seg(id)+":upgrade", nil, req)
+	if err != nil {
+		return nil, err
+	}
+	if st != 200 {
+		return nil, apiError(st, data)
+	}
+	var op Operation
+	if err := json.Unmarshal(data, &op); err != nil {
+		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), err)
+	}
+	return &op, nil
+}

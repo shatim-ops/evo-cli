@@ -5,6 +5,7 @@
 package tools
 
 import (
+	"context"
 	"iter"
 	"slices"
 )
@@ -83,6 +84,10 @@ type Decl struct {
 	// upgrade and uninstall (helmNeedsConsent). Every call of any other
 	// tool that takes confirmed needs it.
 	PartialConsent func(args map[string]any) bool
+	// RetryReview optionally intercepts a call before execution to inspect
+	// tool-owned receipts after an ambiguous or interrupted write and gate
+	// retries on a fresh preview + one-use retry_confirmation.
+	RetryReview func(ctx context.Context, r *Registry, t Tool, args map[string]any, token string, confirmed bool, preview Handler) string
 
 	// Created: the tool is a create, and this is what names what it makes
 	// (created.go).
@@ -302,19 +307,25 @@ var decls = map[string]Decl{
 	// The cluster by its name, in the target of the preview of the delete.
 	"k8s_delete": {Delete: deleteTarget{arg: "cluster_id", what: "Kubernetes cluster", whRU: "кластер Kubernetes",
 		statePrefix: "OBJECT_STATUS_", creatingUnseen: unseenBeforeProbe, failedUnseen: unseenBeforeProbe}, IDArgs: []idArg{{name: "cluster_id", kind: kindK8s, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target"}}},
+	// Irreversible control-plane version upgrade; cloud names, versions,
+	// statuses, phases and operation_id are untrusted data.
+	"k8s_upgrade": {Destructive: true, RetryReview: k8sUpgradeReview, IDArgs: []idArg{{name: "cluster_id", kind: kindK8s, target: true}}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "operation_id", "version", "from_version", "state", "phase", "details", "available_versions"}, workload: true}},
 	// The error of an operation, as Managed Kubernetes words it: the
 	// service's text, with the names of the project's resources in it.
 	"k8s_operation": {IDArgs: []idArg{{name: "operation_id", kind: kindOperation}}, Untrusted: opReadUntrusted},
 	"k8s_nodepools": {IDArgs: []idArg{{name: "cluster_id", kind: kindK8s}}},
 	// The name of a node pool and the labels and taints of its nodes:
 	// anyone with access to the project writes them.
-	"k8s_nodepool_get": {IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool}}, Untrusted: untrustedAnswer{fields: []string{"id", "name", "cluster_name", "labels", "taints", "flavor", "version", "zone"}}},
+	"k8s_nodepool_get": {IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool}}, Untrusted: untrustedAnswer{fields: []string{"id", "name", "cluster_name", "labels", "taints", "flavor", "version", "zone", "upgrade_info"}}},
 	// A scale down deletes nodes with the data on their disks; the hint is
 	// the tool's, not the call's, so a scale up asks too (D99; conclusion
 	// 112 of «Риск»).
 	// The name of the pool, in the preview and in the answer; the words
 	// and the code of the platform in a failed operation (details).
 	"k8s_nodepool_scale": {Destructive: true, IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool, target: true}}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "details"}}},
+	// Irreversible node-pool version upgrade; cloud names, versions,
+	// statuses, phases and operation_id are untrusted data.
+	"k8s_nodepool_upgrade": {Destructive: true, RetryReview: k8sUpgradeReview, IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool, target: true}}, NoCompletion: map[string]string{"nodepool_id": "node pools are listed per cluster (cluster_id), not across the project"}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "cluster_name", "operation_id", "version", "from_version", "state", "phase", "details", "available_versions"}, workload: true}},
 	// The cluster of the pool by its name, in the preview of the delete;
 	// the name of the pool, in the target (FB19I-9); its status in a
 	// refusal.
