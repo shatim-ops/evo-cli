@@ -97,7 +97,7 @@ list_disk_types	-	none	none	-	-	-
 list_flavors	-	none	none	name	-	-
 list_floating_ips	-	none	none	name	-	-
 list_images	-	none	none	-	-	-
-list_interfaces	-	none	none	name	vm_id=vm_id	-
+list_interfaces	-	none	none	name	vm=vm	-
 list_security_groups	-	none	none	name	-	-
 list_subnets	-	none	none	name	vpc_id=vpc_id	-
 list_zones	-	none	none	-	-	-

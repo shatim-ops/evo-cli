@@ -240,9 +240,9 @@ var listSpecs = withSets(map[string]listSpec{
 	"list_interfaces": {rows: "interfaces", filters: []listFilter{
 		enumFilter("state", networkStates...), nameFilter(),
 		boolFilter("free", "true: only free (unattached); false: only attached to a VM.", "true — только свободные (не привязанные к ВМ), false — только привязанные"),
-		{arg: "vm_id", kind: filterRef, ref: "vm_list", fields: []string{"vm_id"}, byID: true, en: "Only interfaces of this VM: UUID or name.", ru: "Только интерфейсы этой ВМ: UUID или имя"},
-		{arg: "subnet_id", kind: filterRef, ref: "list_subnets", fields: []string{"subnet_id"}, byID: true, en: "Only in this subnet: UUID or name.", ru: "Только в этой подсети: UUID или имя"},
-		{arg: "security_group_id", kind: filterRef, ref: "list_security_groups", fields: []string{"security_groups"}, byID: true, en: "Only with this security group: UUID or name.", ru: "Только с этой группой безопасности: UUID или имя"},
+		{arg: "vm", kind: filterRef, ref: "vm_list", fields: []string{"vm_id"}, byID: true, en: "Only interfaces of this VM: UUID or name.", ru: "Только интерфейсы этой ВМ: UUID или имя"},
+		{arg: "subnet", kind: filterRef, ref: "list_subnets", fields: []string{"subnet_id"}, byID: true, en: "Only in this subnet: UUID or name.", ru: "Только в этой подсети: UUID или имя"},
+		{arg: "security_group", kind: filterRef, ref: "list_security_groups", fields: []string{"security_groups"}, byID: true, en: "Only with this security group: UUID or name.", ru: "Только с этой группой безопасности: UUID или имя"},
 	}},
 	"list_subnets": {rows: "subnets", filters: []listFilter{
 		zoneFilter("availability_zone_id", "availability_zone_name").inCloud("/api/v1/subnets", "availability_zone_ids"),

@@ -6,6 +6,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 func TestCLI_VPCInterfacesReadOnlyENAndRU(t *testing.T) {
@@ -113,9 +116,9 @@ func TestCLI_VPCInterfacesReadOnlyENAndRU(t *testing.T) {
 	// Filtered JSON includes "filters" in "_untrusted".
 	fake.reset()
 	newProcess()
-	code, out, errOut = runCLI(t, "", "--json", "vpc", "interfaces", "--security-group-id", "00000000-0000-0000-0000-0000000000c1")
+	code, out, errOut = runCLI(t, "", "--json", "vpc", "interfaces", "--security-group", "00000000-0000-0000-0000-0000000000c1")
 	if code != 0 {
-		t.Fatalf("evo vpc interfaces --security-group-id failed: code=%d stderr=%s", code, errOut)
+		t.Fatalf("evo vpc interfaces --security-group failed: code=%d stderr=%s", code, errOut)
 	}
 	var sgFiltered map[string]any
 	if err := json.Unmarshal([]byte(out), &sgFiltered); err != nil {
@@ -135,8 +138,8 @@ func TestRenderAnswer_SelectionLineSanitizesHostileFilterCloudNames(t *testing.T
 			{"id": parityRunningNIC, "name": "api-nic", "state": "created"},
 		},
 		"filters": map[string]any{
-			"security_group_id": hostileSG,
-			"subnet_id":         hostileSubnet,
+			"security_group": hostileSG,
+			"subnet":         hostileSubnet,
 		},
 		"count":       1,
 		"total":       2,
@@ -157,7 +160,111 @@ func TestRenderAnswer_SelectionLineSanitizesHostileFilterCloudNames(t *testing.T
 		t.Fatalf("selection line printed unsanitized cloud text (%s):\n%q", why, rendered)
 	}
 	firstLine, _, _ := strings.Cut(rendered, "\n")
-	if !strings.Contains(firstLine, "security_group_id") || !strings.Contains(firstLine, "subnet_id") || strings.Contains(firstLine, "\x1b") || strings.Contains(firstLine, "\r") {
+	if !strings.Contains(firstLine, "security_group") || !strings.Contains(firstLine, "subnet") || strings.Contains(firstLine, "\x1b") || strings.Contains(firstLine, "\r") {
 		t.Fatalf("unexpected selection line: %q", firstLine)
+	}
+}
+
+type hostileIfaceCompletionCloud struct{ previewCloud }
+
+func (hostileIfaceCompletionCloud) ListInterfaces(context.Context, string) ([]*provision.Interface, error) {
+	return []*provision.Interface{
+		{
+			ID:             parityRunningNIC,
+			Name:           "api\x1b[31m-nic\r\nFAKE\tTAB\u202eBIDI\u200b",
+			IPAddress:      "192.0.2.7",
+			State:          "created",
+			Type:           "regular",
+			VM:             &provision.InterfaceVM{ID: parityRunningVM, Name: "api", State: "running"},
+			SecurityGroups: []provision.InterfaceGroup{},
+		},
+		{
+			ID:             parityFreeNIC,
+			Name:           "spare-nic",
+			IPAddress:      "192.0.2.9",
+			State:          "created",
+			Type:           "regular",
+			SecurityGroups: []provision.InterfaceGroup{},
+		},
+	}, nil
+}
+
+func TestCLI_InterfaceCompletionSanitizesNoteAndSkipsTgCreate(t *testing.T) {
+	withCloud(t, hostileIfaceCompletionCloud{})
+	t.Setenv("CLOUDRU_CONFIG_DIR", t.TempDir())
+	t.Setenv("CLOUDRU_KEY_ID", "00000000000000000000000000000000")
+	t.Setenv("CLOUDRU_SECRET", "00000000000000000000000000000000")
+
+	runComplete := func(args ...string) string {
+		t.Helper()
+		root := newRootCmd()
+		root.SetArgs(append([]string{"__complete"}, args...))
+		var out bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&bytes.Buffer{})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("__complete %v: %v", args, err)
+		}
+		return out.String()
+	}
+
+	// tg create --interface-id must not offer project-wide interfaces (free or other VM's).
+	tgOut := runComplete("tg", "create", "--interface-id", "")
+	if strings.Contains(tgOut, parityRunningNIC) || strings.Contains(tgOut, parityFreeNIC) {
+		t.Fatalf("tg create --interface-id must not complete project-wide interfaces:\n%s", tgOut)
+	}
+
+	// vpc interface-get completes project interfaces and strips ESC/control/bidi chars from Cobra completion output.
+	nicOut := runComplete("vpc", "interface-get", "")
+	if !strings.Contains(nicOut, parityRunningNIC+"\t") || !strings.Contains(nicOut, parityFreeNIC+"\tspare-nic") {
+		t.Fatalf("vpc interface-get completion missing expected interface entries:\n%q", nicOut)
+	}
+	if why := unclean(strings.ReplaceAll(nicOut, "\t", " ")); why != "" {
+		t.Fatalf("completion output contained unsafe characters (%s): %q", why, nicOut)
+	}
+	if strings.Contains(nicOut, "\x1b") || strings.Contains(nicOut, "\r") || strings.Contains(nicOut, "\u202e") || strings.Contains(nicOut, "\u200b") {
+		t.Fatalf("completion output leaked control/format characters: %q", nicOut)
+	}
+}
+
+func TestDocsExamples_InterfacesDirectIPPublic(t *testing.T) {
+	doc := string(mustReadRepo(t, "docs/mcp.md"))
+	const heading = "## Сетевые интерфейсы"
+	_, rest, ok := strings.Cut(doc, heading)
+	if !ok {
+		t.Fatalf("docs/mcp.md missing section %q", heading)
+	}
+	section, _, _ := strings.Cut(rest, "\n## ")
+	if !strings.Contains(section, "приватный для `regular`") {
+		t.Errorf("docs/mcp.md interfaces section must state private IP for regular:\n%s", section)
+	}
+	if !strings.Contains(section, "публичный для `direct_ip`") {
+		t.Errorf("docs/mcp.md interfaces section must state public IP for direct_ip:\n%s", section)
+	}
+	if strings.Contains(section, "приватный для `direct_ip`") {
+		t.Errorf("docs/mcp.md interfaces section falsely calls direct_ip private:\n%s", section)
+	}
+
+	r := tools.New(nil)
+	listTool, ok := r.Lookup("list_interfaces")
+	if !ok {
+		t.Fatal("list_interfaces not registered")
+	}
+	for _, f := range tools.ListFilters(listTool) {
+		if !strings.Contains(section, "`"+f+"`") {
+			t.Errorf("docs/mcp.md interfaces section missing filter `%s`:\n%s", f, section)
+		}
+	}
+	for _, name := range []string{"list_interfaces", "interface_get"} {
+		tl, ok := r.Lookup(name)
+		if !ok {
+			t.Fatalf("tool %s not registered", name)
+		}
+		if !strings.Contains(tl.Description, "private for regular") || !strings.Contains(tl.Description, "public for direct_ip") {
+			t.Errorf("%s EN description must distinguish private regular and public direct_ip: %q", name, tl.Description)
+		}
+		if !strings.Contains(tl.DescriptionRU, "приватный для regular") || !strings.Contains(tl.DescriptionRU, "публичный для direct_ip") {
+			t.Errorf("%s RU description must distinguish private regular and public direct_ip: %q", name, tl.DescriptionRU)
+		}
 	}
 }

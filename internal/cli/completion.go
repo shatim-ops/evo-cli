@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -35,11 +36,13 @@ func completeValues(tool, arg string) cobra.CompletionFunc {
 		}
 		var out []cobra.Completion
 		for _, c := range registryOf(cmd).Complete(ctx, tool, arg, toComplete) {
-			if c.Note == "" {
-				out = append(out, c.Value)
+			val := output.SanitizeCell(c.Value)
+			note := strings.TrimSpace(output.SanitizeCell(c.Note))
+			if note == "" {
+				out = append(out, val)
 				continue
 			}
-			out = append(out, cobra.CompletionWithDesc(c.Value, c.Note))
+			out = append(out, cobra.CompletionWithDesc(val, note))
 		}
 		return out, cobra.ShellCompDirectiveNoFileComp
 	}

@@ -74,7 +74,13 @@ func (e *Engine) OpenLeft(ctx context.Context, projectID, vmID string, groupIDs 
 		}
 		seen := map[string]bool{}
 		for _, in := range interfaces {
-			if in == nil || in.VM == nil || in.VM.ID != vmID {
+			if in == nil {
+				continue
+			}
+			if in.VM != nil && strings.TrimSpace(in.VM.ID) == "" {
+				return &OpenLeft{Unread: clerrors.CodeAPIError}
+			}
+			if in.VM == nil || in.VM.ID != vmID {
 				continue
 			}
 			for _, g := range in.SecurityGroups {

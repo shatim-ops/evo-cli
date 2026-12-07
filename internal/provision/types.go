@@ -7,6 +7,7 @@ package provision
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"slices"
 	"strconv"
@@ -254,15 +255,17 @@ type Interface struct {
 
 // UnmarshalJSON decodes an interface item. Nested references must be null or
 // valid objects (except subnet, which older fixtures may encode as a CIDR
-// string); a malformed nested object or non-null non-object vm fails decoding
-// so an attached interface is never silently treated as free.
+// string); a non-null vm object must carry a non-empty id, and security_groups
+// must be an explicit JSON array (never omitted or null) so an incomplete API
+// response is never mistaken for a free interface or an empty group list.
 func (in *Interface) UnmarshalJSON(b []byte) error {
 	type plain Interface
 	var raw struct {
 		plain
-		Subnet     json.RawMessage `json:"subnet"`
-		VM         json.RawMessage `json:"vm"`
-		FloatingIP json.RawMessage `json:"floating_ip"`
+		Subnet         json.RawMessage `json:"subnet"`
+		VM             json.RawMessage `json:"vm"`
+		FloatingIP     json.RawMessage `json:"floating_ip"`
+		SecurityGroups json.RawMessage `json:"security_groups"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
@@ -275,10 +278,43 @@ func (in *Interface) UnmarshalJSON(b []byte) error {
 	if in.VM, err = decodeNestedObject[InterfaceVM](raw.VM, false); err != nil {
 		return err
 	}
+	if in.VM != nil && strings.TrimSpace(in.VM.ID) == "" {
+		return fmt.Errorf("%s", i18n.T("interface vm missing id", "в объекте ВМ интерфейса отсутствует id"))
+	}
 	if in.FloatingIP, err = decodeNestedObject[IfaceFloatingIP](raw.FloatingIP, false); err != nil {
 		return err
 	}
+	if in.SecurityGroups, err = decodeRequiredObjectArray[InterfaceGroup](raw.SecurityGroups, "security_groups"); err != nil {
+		return err
+	}
 	return nil
+}
+
+func decodeRequiredObjectArray[T any](raw json.RawMessage, field string) ([]T, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, fmt.Errorf("%s", i18n.Tf("interface missing %s array", "в ответе интерфейса отсутствует массив %s", field))
+	}
+	if trimmed[0] != '[' {
+		return nil, fmt.Errorf("%s", i18n.Tf("interface %s is not an array", "поле %s интерфейса не является массивом", field))
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &elems); err != nil {
+		return nil, err
+	}
+	out := make([]T, 0, len(elems))
+	for _, el := range elems {
+		item := bytes.TrimSpace(el)
+		if len(item) == 0 || item[0] != '{' {
+			return nil, fmt.Errorf("%s", i18n.Tf("interface %s entry is not an object", "элемент %s интерфейса не является объектом", field))
+		}
+		var v T
+		if err := json.Unmarshal(item, &v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, nil
 }
 
 func decodeNestedObject[T any](raw json.RawMessage, allowString bool) (*T, error) {

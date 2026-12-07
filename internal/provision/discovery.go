@@ -211,10 +211,11 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 					id = ids.Items[i].ID
 				}
 				if id != "" {
-					if seen[id] {
+					key := strings.ToLower(strings.TrimSpace(id))
+					if seen[key] {
 						continue
 					}
-					seen[id] = true
+					seen[key] = true
 				}
 				fresh++
 				out = append(out, page.Items[i])
@@ -243,9 +244,25 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 			if shape == listCompleteEnvelope || arr == nil || offset != 0 {
 				return nil, invalidListPage(path)
 			}
-			for _, item := range arr {
+			var ids []struct {
+				ID string `json:"id"`
+			}
+			idsErr := json.Unmarshal(body, &ids)
+			if idsErr != nil && complete {
+				return nil, invalidListPage(path)
+			}
+			arrSeen := map[string]bool{}
+			for i, item := range arr {
 				if item == nil {
 					return nil, invalidListPage(path)
+				}
+				if idsErr == nil && i < len(ids) {
+					if key := strings.ToLower(strings.TrimSpace(ids[i].ID)); key != "" {
+						if arrSeen[key] {
+							return nil, invalidListPage(path)
+						}
+						arrSeen[key] = true
+					}
 				}
 			}
 			return arr, nil

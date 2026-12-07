@@ -92,19 +92,47 @@ func TestInterfaceUnmarshal_CorruptVMDoesNotDecodeAsFree(t *testing.T) {
 	}{
 		{
 			name: "numeric vm.name with valid vm.id",
-			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":{"id":"00000000-0000-4000-8000-000000000021","name":123}}`,
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":{"id":"00000000-0000-4000-8000-000000000021","name":123},"security_groups":[]}`,
 		},
 		{
 			name: "non-object non-null vm",
-			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":"00000000-0000-4000-8000-000000000021"}`,
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":"00000000-0000-4000-8000-000000000021","security_groups":[]}`,
+		},
+		{
+			name: "vm object with state only and no id",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":{"state":"running"},"security_groups":[]}`,
+		},
+		{
+			name: "empty vm object without id",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":{},"security_groups":[]}`,
+		},
+		{
+			name: "vm object with blank id",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":{"id":"   ","name":"web"},"security_groups":[]}`,
+		},
+		{
+			name: "missing security_groups field",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":{"id":"00000000-0000-4000-8000-000000000021","name":"web"}}`,
+		},
+		{
+			name: "null security_groups field",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":{"id":"00000000-0000-4000-8000-000000000021","name":"web"},"security_groups":null}`,
+		},
+		{
+			name: "non-array security_groups field",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":null,"security_groups":{}}`,
+		},
+		{
+			name: "null entry in security_groups array",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":null,"security_groups":[null]}`,
 		},
 		{
 			name: "malformed subnet object",
-			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","subnet":{"id":"00000000-0000-4000-8000-000000000031","routed_network":"yes"}}`,
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","subnet":{"id":"00000000-0000-4000-8000-000000000031","routed_network":"yes"},"security_groups":[]}`,
 		},
 		{
 			name: "malformed floating_ip object",
-			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","floating_ip":{"id":42}}`,
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","floating_ip":{"id":42},"security_groups":[]}`,
 		},
 	}
 	for _, tc := range cases {
@@ -124,23 +152,47 @@ func TestListInterfaces_MissingTotalOrIDReturnsAPIError(t *testing.T) {
 	}{
 		{
 			name: "missing total",
-			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1"}]}`,
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","security_groups":[]}]}`,
 		},
 		{
 			name: "total smaller than items",
-			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1"},{"id":"00000000-0000-4000-8000-000000000002","name":"nic-2"}],"total":1}`,
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","security_groups":[]},{"id":"00000000-0000-4000-8000-000000000002","name":"nic-2","security_groups":[]}],"total":1}`,
 		},
 		{
 			name: "item without id",
-			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1"},{"name":"no-id"}],"total":2}`,
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","security_groups":[]},{"name":"no-id","security_groups":[]}],"total":2}`,
 		},
 		{
 			name: "item with blank id",
-			body: `{"items":[{"id":"   ","name":"blank-id"}],"total":1}`,
+			body: `{"items":[{"id":"   ","name":"blank-id","security_groups":[]}],"total":1}`,
 		},
 		{
 			name: "corrupt vm.name with valid vm.id",
-			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","vm":{"id":"00000000-0000-4000-8000-000000000021","name":123}}],"total":1}`,
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","vm":{"id":"00000000-0000-4000-8000-000000000021","name":123},"security_groups":[]}],"total":1}`,
+		},
+		{
+			name: "incomplete vm object without id",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","vm":{"state":"running"},"security_groups":[]}],"total":1}`,
+		},
+		{
+			name: "missing security_groups",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","vm":{"id":"00000000-0000-4000-8000-000000000021"}}],"total":1}`,
+		},
+		{
+			name: "null security_groups",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","vm":{"id":"00000000-0000-4000-8000-000000000021"},"security_groups":null}],"total":1}`,
+		},
+		{
+			name: "duplicate UUID same page different case",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-0000000000ab","name":"nic-1","security_groups":[]},{"id":"00000000-0000-4000-8000-0000000000AB","name":"nic-2","security_groups":[]}],"total":2}`,
+		},
+		{
+			name: "legacy array exact duplicate UUID",
+			body: `[{"id":"00000000-0000-4000-8000-0000000000ab","name":"free-nic","vm":null,"security_groups":[]},{"id":"00000000-0000-4000-8000-0000000000ab","name":"attached-nic","vm":{"id":"00000000-0000-4000-8000-000000000021"},"security_groups":[]}]`,
+		},
+		{
+			name: "legacy array case-variant duplicate UUID",
+			body: `[{"id":"00000000-0000-4000-8000-0000000000ab","name":"free-nic","vm":null,"security_groups":[]},{"id":"00000000-0000-4000-8000-0000000000AB","name":"attached-nic","vm":{"id":"00000000-0000-4000-8000-000000000021"},"security_groups":[]}]`,
 		},
 	}
 	for _, tc := range cases {
@@ -182,11 +234,11 @@ func TestListInterfaces_PaginationCompleteAndTruncatedError(t *testing.T) {
 			switch offset {
 			case "", "0":
 				for i := range 100 {
-					items = append(items, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-%012d","name":"nic-%d"}`, i+1, i+1))
+					items = append(items, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-%012d","name":"nic-%d","security_groups":[]}`, i+1, i+1))
 				}
 			case "100":
 				for i := 100; i < 103; i++ {
-					items = append(items, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-%012d","name":"nic-%d"}`, i+1, i+1))
+					items = append(items, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-%012d","name":"nic-%d","security_groups":[]}`, i+1, i+1))
 				}
 			default:
 				return nil, fmt.Errorf("unexpected offset %q", offset)
@@ -210,7 +262,7 @@ func TestListInterfaces_PaginationCompleteAndTruncatedError(t *testing.T) {
 			offset := req.URL.Query().Get("offset")
 			var body string
 			if offset == "" || offset == "0" {
-				body = `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1"}],"total":5}`
+				body = `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","security_groups":[]}],"total":5}`
 			} else {
 				body = `{"items":[],"total":5}`
 			}
@@ -221,6 +273,46 @@ func TestListInterfaces_PaginationCompleteAndTruncatedError(t *testing.T) {
 		_, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")
 		if err == nil {
 			t.Fatal("expected pagination error on truncated response, got nil")
+		}
+	})
+
+	t.Run("duplicate UUID across pages in different case returns error", func(t *testing.T) {
+		var calls int
+		a := NewCloudRuAdapter(&http.Client{Transport: ifaceRTFunc(func(req *http.Request) (*http.Response, error) {
+			calls++
+			offset := req.URL.Query().Get("offset")
+			var body string
+			if offset == "" || offset == "0" {
+				body = `{"items":[{"id":"00000000-0000-4000-8000-0000000000ab","name":"nic-lower","security_groups":[]}],"total":2}`
+			} else {
+				body = `{"items":[{"id":"00000000-0000-4000-8000-0000000000AB","name":"nic-upper","security_groups":[]}],"total":2}`
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+		})}, "https://compute.api.cloud.ru")
+		a.SetToken("tok")
+
+		_, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")
+		if err == nil {
+			t.Fatal("expected pagination error on case-variant duplicate UUID across pages, got nil")
+		}
+		if calls != 2 {
+			t.Fatalf("expected 2 page requests, got %d", calls)
+		}
+	})
+
+	t.Run("legacy standalone array with distinct UUIDs succeeds", func(t *testing.T) {
+		a := NewCloudRuAdapter(&http.Client{Transport: ifaceRTFunc(func(req *http.Request) (*http.Response, error) {
+			body := `[{"id":"00000000-0000-4000-8000-0000000000ab","name":"nic-1","vm":null,"security_groups":[]},{"id":"00000000-0000-4000-8000-0000000000cd","name":"nic-2","vm":{"id":"00000000-0000-4000-8000-000000000021"},"security_groups":[]}]`
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+		})}, "https://compute.api.cloud.ru")
+		a.SetToken("tok")
+
+		got, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")
+		if err != nil {
+			t.Fatalf("expected legacy array with distinct UUIDs to succeed, got %v", err)
+		}
+		if len(got) != 2 {
+			t.Fatalf("got %d interfaces, want 2", len(got))
 		}
 	})
 }

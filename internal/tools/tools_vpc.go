@@ -340,7 +340,17 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 // --- Network interfaces: read ---
 
 func interfaceAttached(in *provision.Interface) bool {
-	return in != nil && in.VM != nil && (in.VM.ID != "" || in.VM.Name != "")
+	return in != nil && in.VM != nil && strings.TrimSpace(in.VM.ID) != ""
+}
+
+func validateInterfaceOwner(in *provision.Interface) error {
+	if in != nil && in.VM != nil && strings.TrimSpace(in.VM.ID) == "" {
+		return clierrors.New(clierrors.CodeAPIError,
+			i18n.T("interface response has incomplete vm object without id", "ответ об интерфейсе содержит неполный объект ВМ без id"),
+			i18n.T("Retry the read; evo does not treat an interface with an incomplete owner as free.",
+				"Повторите чтение: evo не считает интерфейс с неполными сведениями о владельце свободным."))
+	}
+	return nil
 }
 
 func interfaceListGroups(in *provision.Interface) []map[string]any {
@@ -468,6 +478,9 @@ func (s *Registry) handleListInterfaces(ctx context.Context, args map[string]any
 		if in == nil {
 			continue
 		}
+		if err := validateInterfaceOwner(in); err != nil {
+			return errResult(err), true
+		}
 		attached := interfaceAttached(in)
 		row := map[string]any{
 			"id":              in.ID,
@@ -518,6 +531,11 @@ func (s *Registry) handleInterfaceGet(ctx context.Context, args map[string]any) 
 	ifaces, err := eng.Cloud.ListInterfaces(ctx, eng.Config.ProjectID)
 	if err != nil {
 		return errResult(err), true
+	}
+	for _, in := range ifaces {
+		if err := validateInterfaceOwner(in); err != nil {
+			return errResult(err), true
+		}
 	}
 	for _, in := range ifaces {
 		if in != nil && strings.EqualFold(in.ID, id) {

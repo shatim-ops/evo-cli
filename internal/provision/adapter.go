@@ -646,10 +646,16 @@ func (a *CloudRuAdapter) ListInterfaces(ctx context.Context, projectID string) (
 	if err != nil {
 		return nil, err
 	}
+	seen := make(map[string]bool, len(items))
 	for _, in := range items {
-		if in == nil || strings.TrimSpace(in.ID) == "" {
+		if in == nil {
 			return nil, invalidListPage("/api/v1/interfaces")
 		}
+		key := strings.ToLower(strings.TrimSpace(in.ID))
+		if key == "" || seen[key] {
+			return nil, invalidListPage("/api/v1/interfaces")
+		}
+		seen[key] = true
 	}
 	return items, nil
 }

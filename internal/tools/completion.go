@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/output"
 )
 
 // Completion of argument values by Tab (release plan 1.5, dogfood 28.10):
@@ -57,7 +58,6 @@ var valueRefs = map[string]completion{
 	"subnet_id":            {list: "list_subnets", field: "id"},
 	"vpc_id":               {list: "vpc_list", field: "id"},
 	"disk_id":              {list: "disk_list", field: "id"},
-	"interface_id":         {list: "list_interfaces", field: "id"},
 	"security_group_id":    {list: "list_security_groups", field: "id"},
 }
 
@@ -152,6 +152,8 @@ func (r *Registry) Complete(ctx context.Context, tool, arg, prefix string) []Can
 	var out []Candidate
 	low := strings.ToLower(prefix)
 	add := func(v, note string) {
+		v = output.SanitizeCell(v)
+		note = strings.TrimSpace(output.SanitizeCell(note))
 		if v != "" && strings.HasPrefix(strings.ToLower(v), low) {
 			out = append(out, Candidate{Value: v, Note: note})
 		}

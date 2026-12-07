@@ -11068,15 +11068,15 @@ evo vpc interfaces [flags]
 ### Options
 
 ```
-      --free                       true — только свободные (не привязанные к ВМ), false — только привязанные (false задаётся так: --free=false)
-  -h, --help                       Справка по interfaces
-      --ids stringArray            Только с одним из этих id (флаг повторяется или значения через запятую)
-      --name string                Только с этой частью имени, регистр не важен
-      --security-group-id string   Только с этой группой безопасности: UUID или имя
-      --state string               Только в этом состоянии: created, error, error_creating, error_deleting, creating, deleting, updating
-      --states stringArray         Только в одном из этих состояний: значения — как у state (флаг повторяется или значения через запятую)
-      --subnet-id string           Только в этой подсети: UUID или имя
-      --vm-id string               Только интерфейсы этой ВМ: UUID или имя
+      --free                    true — только свободные (не привязанные к ВМ), false — только привязанные (false задаётся так: --free=false)
+  -h, --help                    Справка по interfaces
+      --ids stringArray         Только с одним из этих id (флаг повторяется или значения через запятую)
+      --name string             Только с этой частью имени, регистр не важен
+      --security-group string   Только с этой группой безопасности: UUID или имя
+      --state string            Только в этом состоянии: created, error, error_creating, error_deleting, creating, deleting, updating
+      --states stringArray      Только в одном из этих состояний: значения — как у state (флаг повторяется или значения через запятую)
+      --subnet string           Только в этой подсети: UUID или имя
+      --vm string               Только интерфейсы этой ВМ: UUID или имя
 ```
 
 ### Options inherited from parent commands
