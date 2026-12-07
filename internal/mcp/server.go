@@ -796,14 +796,11 @@ const approvalNoteDestroyTarget = "Stop here. Show this preview to the user and 
 	"after the user approves, call destroy with confirmed=true and an explicit target from this preview (vm_id or an unambiguous name). " +
 	"Never decide it yourself."
 
-// withApprovalNote adds approvalNote to a confirmation_required answer and
-// leaves every other answer as it is. Re-encoding sorts the keys and
-// indents: tools already answer that way (toJSON over a map), so nothing a
+// withApprovalNoteFor adds approvalNote (or approvalNoteDestroyTarget for an
+// untargeted destroy preview with a recorded VM) to a confirmation_required
+// answer and leaves every other answer as it is. Re-encoding sorts the keys
+// and indents: tools already answer that way (toJSON over a map), so nothing a
 // client relies on changes.
-func withApprovalNote(text string) string {
-	return withApprovalNoteFor("", nil, text)
-}
-
 func withApprovalNoteFor(tool string, args map[string]any, text string) string {
 	if !bytes.Contains([]byte(text), []byte(`"confirmation_required"`)) {
 		return text
@@ -856,7 +853,7 @@ func hasPreviewVMTarget(obj map[string]any) bool {
 
 // withField adds key to an answer that is a JSON object and leaves any
 // other answer, or one that has key already, as it is (re-encoded as
-// withApprovalNote does).
+// withApprovalNoteFor does).
 func withField(text, key, value string) string {
 	dec := json.NewDecoder(bytes.NewReader([]byte(text)))
 	dec.UseNumber()
