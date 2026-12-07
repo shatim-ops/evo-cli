@@ -856,6 +856,32 @@ var (
 	}}
 )
 
+// checkConfiguredImage enforces kindImage ownership on a UUID image from
+// configuration (.evo.yaml / CLOUDRU_IMAGE_ID) when the registry is bound to
+// --allow-project and the call did not supply an explicit image argument.
+// Foreign private image UUIDs are cut off with a neutral NOT_FOUND before
+// BootImage or Resolve runs.
+func (r *Registry) checkConfiguredImage(ctx context.Context, eng *engine.Engine, args map[string]any) error {
+	if !r.projectBound || eng == nil {
+		return nil
+	}
+	if strings.TrimSpace(stringArg(args, "image")) != "" || strings.TrimSpace(stringArg(args, "image_id")) != "" {
+		return nil
+	}
+	ref := strings.TrimSpace(eng.ImageRef())
+	if !images.IsUUID(ref) {
+		return nil
+	}
+	if eng.Auth != nil && eng.Cloud != nil {
+		tok, err := eng.Auth.Token(ctx)
+		if err != nil {
+			return err
+		}
+		eng.Cloud.SetToken(tok.Value)
+	}
+	return kindImage.check(ctx, &ownerCall{r: r, args: args, eng: eng}, kindImage, ref)
+}
+
 // imageProject is the project of image ref (kindImage.project): the one
 // its card names, else the call's when the call's project lists it. A
 // name is resolved within the call's project; a public or Marketplace

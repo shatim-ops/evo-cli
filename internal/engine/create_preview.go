@@ -440,20 +440,18 @@ func (e *Engine) completePreview(ctx context.Context, p *CreatePreview, pick fun
 		checked := false
 		if vm.Image.ID == "" && vm.Image.Name != "" {
 			// image by name: the call resolves it the same way. The
-			// catalogue without the image, or with several, refuses the
-			// preview as the call would refuse after the question
-			// (G130-02, D39).
+			// catalogue without the image, with several, or with an
+			// unreadable project catalogue/visibility view refuses the
+			// preview before consent.
 			img, err := cat.Resolve(ctx, vm.Image.Name)
-			if imageDecided(err) {
+			if err != nil {
 				return err
 			}
-			if err == nil {
-				if img.NotInProject {
-					return images.NotInProjectError(img.Name)
-				}
-				vm.Image.ID, vm.Image.Name, checked = img.ID, img.Name, true
-				marketplace = img.Type == provision.ImageTypeMarketplace
+			if img.NotInProject {
+				return images.NotInProjectError(img.Name)
 			}
+			vm.Image.ID, vm.Image.Name, checked = img.ID, img.Name, true
+			marketplace = img.Type == provision.ImageTypeMarketplace
 		}
 		if vm.Image.ID != "" {
 			img, err := e.Cloud.GetImage(ctx, vm.Image.ID)
@@ -462,7 +460,9 @@ func (e *Engine) completePreview(ctx context.Context, p *CreatePreview, pick fun
 			}
 			if err == nil {
 				if !checked {
-					cat.MarkInProject(ctx, img)
+					if err := cat.MarkInProject(ctx, img); err != nil {
+						return err
+					}
 					if img.NotInProject {
 						return images.NotInProjectError(img.Name)
 					}

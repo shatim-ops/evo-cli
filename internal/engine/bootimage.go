@@ -7,7 +7,6 @@ package engine
 import (
 	"context"
 	stderrors "errors"
-	"fmt"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -30,9 +29,11 @@ func (e *Engine) BootImage(ctx context.Context, projectID string) (*provision.Im
 	case e.Config.ImageID != "":
 		d, err := e.Cloud.GetImage(ctx, e.Config.ImageID)
 		if err != nil {
-			return nil, fmt.Errorf(i18n.T("get image details: %w", "сведения об образе: %w"), err)
+			return nil, clerrors.Prefix(i18n.T("get image details: ", "сведения об образе: "), err)
 		}
-		cat.MarkInProject(ctx, d)
+		if err := cat.MarkInProject(ctx, d); err != nil {
+			return nil, err
+		}
 		img = d
 	case e.Config.Image != "":
 		d, err := cat.Get(ctx, e.Config.Image)

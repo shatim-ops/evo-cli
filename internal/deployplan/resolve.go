@@ -368,8 +368,16 @@ func selectImage(ctx context.Context, cloud provision.CloudAPI, projectID, want 
 	}
 	// A shared image the project cannot use: the create call would answer
 	// 422 wrong_image after the plan is approved — refuse the plan.
-	if !own && (images.Catalog{Cloud: cloud, ProjectID: projectID}).MissingFromProject(ctx, img.ID, img.Name) {
-		return provision.Image{}, images.NotInProjectError(img.Name)
+	// If reading the project-scoped catalogue fails, fail closed instead of
+	// assuming the image is available to the project.
+	if !own {
+		missing, err := (images.Catalog{Cloud: cloud, ProjectID: projectID}).MissingFromProject(ctx, img.ID, img.Name)
+		if err != nil {
+			return provision.Image{}, err
+		}
+		if missing {
+			return provision.Image{}, images.NotInProjectError(img.Name)
+		}
 	}
 	return img, nil
 }

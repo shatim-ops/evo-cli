@@ -1,0 +1,828 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/mcp"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+)
+
+const (
+	parityVisUbuntuID  = "00000000-0000-4000-8000-000000000101"
+	parityVisAstraID   = "00000000-0000-4000-8000-000000000102"
+	parityVisForeignID = "00000000-0000-4000-8000-0000000001ff"
+	parityVisOtherProj = "00000000-0000-4000-8000-000000000999"
+)
+
+type visibilityFaultSpec struct {
+	name       string
+	status     int
+	body       string
+	readErr    error
+	wantReason string
+	wantExit   int
+	want403    bool
+	untrusted  bool
+}
+
+func visibilityFaultSpecs() []visibilityFaultSpec {
+	return []visibilityFaultSpec{
+		{
+			name:       "timeout",
+			readErr:    context.DeadlineExceeded,
+			wantReason: clerrors.CodeAPIUnreachable,
+			wantExit:   clerrors.ExitGeneral,
+		},
+		{
+			name:       "http_403",
+			status:     http.StatusForbidden,
+			body:       `{"message":"permission denied for project images"}`,
+			wantReason: clerrors.CodeAuthFailed,
+			wantExit:   clerrors.ExitAuth,
+			want403:    true,
+			untrusted:  true,
+		},
+		{
+			name:       "http_429",
+			status:     http.StatusTooManyRequests,
+			body:       `{"message":"rate limit exceeded"}`,
+			wantReason: clerrors.CodeAPIRateLimited,
+			wantExit:   clerrors.ExitAPI,
+			untrusted:  true,
+		},
+		{
+			name:       "http_503",
+			status:     http.StatusServiceUnavailable,
+			body:       `{"message":"backend temporarily unavailable"}`,
+			wantReason: clerrors.CodeAPIError,
+			wantExit:   clerrors.ExitAPI,
+			untrusted:  true,
+		},
+		{
+			name:       "canceled",
+			readErr:    context.Canceled,
+			wantReason: clerrors.ReasonInterrupted,
+			wantExit:   clerrors.ExitInterrupted,
+		},
+	}
+}
+
+// visibilityParityCloud delegates image catalogue calls to a real CloudRuAdapter
+// over a controllable RoundTripper, while stubbing non-image reads and failing
+// on any cloud mutation.
+type visibilityParityCloud struct {
+	previewCloud
+	adapter *provision.CloudRuAdapter
+
+	mu            sync.Mutex
+	failOwn       *visibilityFaultSpec
+	failProjView  *visibilityFaultSpec
+	hiddenIDs     map[string]bool
+	ownReads      int
+	projViewReads int
+	detailReads   int
+	mutations     []string
+}
+
+func newVisibilityParityCloud() *visibilityParityCloud {
+	c := &visibilityParityCloud{
+		hiddenIDs: map[string]bool{parityVisAstraID: true},
+	}
+	c.adapter = provision.NewCloudRuAdapter(&http.Client{Transport: httpretry.UserAgent(c)}, "https://fixture.invalid")
+	c.adapter.SetToken("fixture")
+	c.adapter.Backoff = time.Millisecond
+	return c
+}
+
+func (c *visibilityParityCloud) ListImages(ctx context.Context, filter ...provision.ImageFilter) ([]*provision.Image, error) {
+	return c.adapter.ListImages(ctx, filter...)
+}
+
+func (c *visibilityParityCloud) ListImagesInProject(ctx context.Context, projectID string) ([]*provision.Image, error) {
+	return c.adapter.ListImagesInProject(ctx, projectID)
+}
+
+func (c *visibilityParityCloud) GetImage(ctx context.Context, id string) (*provision.ImageDetail, error) {
+	return c.adapter.GetImage(ctx, id)
+}
+
+func (c *visibilityParityCloud) CreateVM(_ context.Context, _ provision.CreateVMRequest) (*provision.VM, error) {
+	c.mu.Lock()
+	c.mutations = append(c.mutations, "CreateVM")
+	c.mu.Unlock()
+	return nil, fmt.Errorf("unexpected CreateVM")
+}
+
+func (c *visibilityParityCloud) CreateFloatingIP(_ context.Context, _ provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.mu.Lock()
+	c.mutations = append(c.mutations, "CreateFloatingIP")
+	c.mu.Unlock()
+	return nil, fmt.Errorf("unexpected CreateFloatingIP")
+}
+
+func (c *visibilityParityCloud) resetCounts() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ownReads, c.projViewReads, c.detailReads = 0, 0, 0
+	c.mutations = nil
+}
+
+func (c *visibilityParityCloud) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.mu.Lock()
+	failOwn := c.failOwn
+	failProjView := c.failProjView
+	hidden := make(map[string]bool, len(c.hiddenIDs))
+	for k, v := range c.hiddenIDs {
+		hidden[k] = v
+	}
+	c.mu.Unlock()
+
+	resp := func(status int, body string) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: status,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    r,
+		}, nil
+	}
+
+	if strings.HasPrefix(r.URL.Path, "/api/v1/images/") {
+		id := strings.TrimPrefix(r.URL.Path, "/api/v1/images/")
+		c.mu.Lock()
+		c.detailReads++
+		c.mu.Unlock()
+		switch id {
+		case parityVisUbuntuID:
+			return resp(http.StatusOK, fmt.Sprintf(`{"id":%q,"name":"Ubuntu-24.04","display_name":"Ubuntu 24.04","type":"public","min_disk":10,"availability_zones":[{"availability_zone_id":%q,"availability_zone_name":"ru.AZ-2","state":"created"}],"image_metadata":[{"name":"name","field_type":"linux_login","default_value":"user1","mandatory_group":"name"},{"name":"public_key","field_type":"public_key","mandatory_group":"authentication"}]}`, parityVisUbuntuID, pvZone))
+		case parityVisAstraID:
+			return resp(http.StatusOK, fmt.Sprintf(`{"id":%q,"name":"AstraLinuxSmolensk1.8.3KES","display_name":"Astra Linux 1.8.3","type":"marketplace","min_disk":10,"availability_zones":[{"availability_zone_id":%q,"availability_zone_name":"ru.AZ-2","state":"created"}],"image_metadata":[{"name":"name","field_type":"linux_login","default_value":"user1","mandatory_group":"name"},{"name":"public_key","field_type":"public_key","mandatory_group":"authentication"}]}`, parityVisAstraID, pvZone))
+		case parityVisForeignID:
+			return resp(http.StatusOK, fmt.Sprintf(`{"id":%q,"name":"foreign-secret-image","type":"private","project_id":%q}`, parityVisForeignID, parityVisOtherProj))
+		default:
+			return resp(http.StatusNotFound, `{"message":"image missing"}`)
+		}
+	}
+
+	if r.URL.Path == "/api/v1/images" {
+		q := r.URL.Query()
+		proj := q.Get("project_id")
+		nameFilter := strings.ToLower(q.Get("name"))
+		displayFilter := strings.ToLower(q.Get("display_name"))
+
+		if proj != "" {
+			// Project-scoped list without name/display_name is ListImagesInProject;
+			// with name or display_name it is the project-visibility view query.
+			if nameFilter == "" && displayFilter == "" {
+				c.mu.Lock()
+				c.ownReads++
+				c.mu.Unlock()
+				if failOwn != nil {
+					if failOwn.readErr != nil {
+						return nil, failOwn.readErr
+					}
+					return resp(failOwn.status, failOwn.body)
+				}
+				return resp(http.StatusOK, `{"items":[],"total":0}`)
+			}
+			c.mu.Lock()
+			c.projViewReads++
+			c.mu.Unlock()
+			if failProjView != nil {
+				if failProjView.readErr != nil {
+					return nil, failProjView.readErr
+				}
+				return resp(failProjView.status, failProjView.body)
+			}
+		}
+
+		all := []provision.Image{
+			{
+				ID:          parityVisUbuntuID,
+				Name:        "Ubuntu-24.04",
+				DisplayName: "Ubuntu 24.04",
+				Type:        provision.ImageTypePublic,
+				AvailZones:  []provision.ImageAvailZone{{AvailabilityZoneID: pvZone, AvailabilityZoneName: "ru.AZ-2", State: "created"}},
+			},
+			{
+				ID:          parityVisAstraID,
+				Name:        "AstraLinuxSmolensk1.8.3KES",
+				DisplayName: "Astra Linux 1.8.3",
+				Type:        provision.ImageTypeMarketplace,
+				AvailZones:  []provision.ImageAvailZone{{AvailabilityZoneID: pvZone, AvailabilityZoneName: "ru.AZ-2", State: "created"}},
+			},
+		}
+		var items []provision.Image
+		for _, img := range all {
+			if proj != "" && hidden[img.ID] {
+				continue
+			}
+			if nameFilter != "" && !strings.Contains(strings.ToLower(img.Name), nameFilter) {
+				continue
+			}
+			if displayFilter != "" && !strings.Contains(strings.ToLower(img.DisplayName), displayFilter) {
+				continue
+			}
+			items = append(items, img)
+		}
+		if items == nil {
+			items = []provision.Image{}
+		}
+		payload, _ := json.Marshal(map[string]any{"items": items, "total": len(items)})
+		return resp(http.StatusOK, string(payload))
+	}
+
+	return resp(http.StatusNotFound, `{"message":"unexpected route"}`)
+}
+
+func setupVisibilityParityEnv(t *testing.T, cloud *visibilityParityCloud, evoYAML string, withCompose bool) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Chdir(dir)
+	isolateHome(t)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("CLOUDRU_KEY_ID", fakeKeyID)
+	t.Setenv("CLOUDRU_SECRET", fakeSecret)
+	t.Setenv("EVO_LANG", "en")
+	if evoYAML != "" {
+		if err := os.WriteFile(filepath.Join(dir, ".evo.yaml"), []byte(evoYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if withCompose {
+		compose := "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:80\"\n"
+		if err := os.WriteFile(filepath.Join(dir, "docker-compose.yml"), []byte(compose), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	withCloud(t, cloud)
+	t.Setenv("CLOUDRU_PROJECT_ID", pvProject)
+	t.Setenv("CLOUDRU_REGION", pvZone)
+	t.Setenv("CLOUDRU_IMAGE_ID", "")
+	return dir
+}
+
+func newBoundParityMCP(t *testing.T) *mcp.Server {
+	t.Helper()
+	s := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+		if p, _ := o["ProjectID"].(string); p != "" {
+			if err := checkAllowedProject(projectscope.New([]string{pvProject}), p, ""); err != nil {
+				return nil, err
+			}
+		}
+		if o == nil {
+			o = map[string]any{}
+		}
+		return toolEngine(o)
+	}, "fixture")
+	s.SetProjectBound()
+	declareStateDir(s)
+	return s
+}
+
+func callParityMCP(t *testing.T, transport, tool string, args map[string]any) (map[string]any, string, bool) {
+	t.Helper()
+	s := newBoundParityMCP(t)
+	var raw []byte
+	if transport == "stdio" {
+		raw = stdioRaw(t, s, tool, args)
+	} else {
+		h := mcp.NewHTTPHandler(s, mcp.HTTPOptions{})
+		ts := httptest.NewServer(h)
+		defer ts.Close()
+		defer h.Close()
+		body := roRequest("tools/call", map[string]any{"name": tool, "arguments": args})
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, err = io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("HTTP %d: %s (%v)", resp.StatusCode, raw, err)
+		}
+	}
+	ans, _ := roDecode(t, raw)
+	var m map[string]any
+	if err := json.Unmarshal([]byte(ans.text), &m); err != nil {
+		t.Fatalf("%s %s: non-JSON answer %q: %v", transport, tool, ans.text, err)
+	}
+	return m, ans.text, ans.isErr
+}
+
+func runCLIJSONFailure(t *testing.T, args ...string) (int, map[string]any, string) {
+	t.Helper()
+	newProcess()
+	full := append([]string{"--json"}, args...)
+	code, stdout, stderr := runCLI(t, "", full...)
+	if stdout != "" {
+		t.Errorf("CLI --json failure %v wrote stdout: %q", args, stdout)
+	}
+	var env struct {
+		Error output.ErrorBody `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(lastLine(stderr)), &env); err != nil {
+		t.Fatalf("CLI --json %v: stderr is not JSON (%v): %s", args, err, stderr)
+	}
+	fields := map[string]any{}
+	for k, v := range env.Error.Details {
+		fields[k] = v
+	}
+	fields["reason"] = env.Error.Reason
+	fields["error"] = env.Error.Message
+	fields["hint"] = env.Error.Hint
+	fields["code"] = env.Error.Code
+	return code, fields, stderr
+}
+
+func assertMachineFault(t *testing.T, surface string, fields map[string]any, exit int, tc visibilityFaultSpec) {
+	t.Helper()
+	if fields["reason"] != tc.wantReason {
+		t.Errorf("%s/%s: reason=%v, want %s (fields=%v)", surface, tc.name, fields["reason"], tc.wantReason, fields)
+	}
+	if surface == "CLI" && exit != tc.wantExit {
+		t.Errorf("%s/%s: exit=%d, want %d (fields=%v)", surface, tc.name, exit, tc.wantExit, fields)
+	}
+	if tc.want403 {
+		if fields["access_denied"] != true || fields["http_status"] != float64(403) {
+			t.Errorf("%s/%s: missing access_denied/http_status: %v", surface, tc.name, fields)
+		}
+	}
+	if tc.untrusted {
+		u, _ := fields["_untrusted"].([]any)
+		if !slices.Contains(u, any("error")) {
+			t.Errorf("%s/%s: _untrusted %v missing \"error\" (fields=%v)", surface, tc.name, fields["_untrusted"], fields)
+		}
+	}
+}
+
+func assertHumanCLIError(t *testing.T, lang string, args []string, wantExit int, wantSubstr string) {
+	t.Helper()
+	was := i18n.Lang()
+	i18n.SetLang(lang)
+	t.Setenv("EVO_LANG", lang)
+	t.Cleanup(func() { i18n.SetLang(was) })
+	newProcess()
+	code, _, stderr := runCLI(t, "", args...)
+	if code != wantExit {
+		t.Errorf("%s %v: exit=%d, want %d; stderr=%s", lang, args, code, wantExit, stderr)
+	}
+	if wantSubstr != "" && !strings.Contains(strings.ToLower(stderr), strings.ToLower(wantSubstr)) {
+		t.Errorf("%s %v: stderr lacks %q:\n%s", lang, args, wantSubstr, stderr)
+	}
+}
+
+func TestImageCatalogVisibilityParity_Provision(t *testing.T) {
+	// Test both .evo.yaml image:/image_id: and explicit arguments across CLI --json, CLI text (EN/RU), stdio, HTTP.
+	for _, tc := range visibilityFaultSpecs() {
+		t.Run("own_images_fail/"+tc.name, func(t *testing.T) {
+			cloud := newVisibilityParityCloud()
+			cloud.failOwn = &tc
+			setupVisibilityParityEnv(t, cloud, "image: my-private-missing\n", false)
+
+			// CLI --json from .evo.yaml and explicit --image
+			for _, cliArgs := range [][]string{
+				{"--yes", "vm", "create", "web", "--no-public-ip", "--meta", "public_key=" + vmCreateOwnerKey},
+				{"--yes", "vm", "create", "web", "--image", "my-private-missing", "--no-public-ip", "--meta", "public_key=" + vmCreateOwnerKey},
+			} {
+				code, fields, _ := runCLIJSONFailure(t, cliArgs...)
+				assertMachineFault(t, "CLI", fields, code, tc)
+			}
+			// CLI text EN & RU
+			assertHumanCLIError(t, i18n.EN, []string{"--yes", "vm", "create", "web", "--image", "my-private-missing", "--no-public-ip"}, tc.wantExit, "")
+			assertHumanCLIError(t, i18n.RU, []string{"--yes", "vm", "create", "web", "--image", "my-private-missing", "--no-public-ip"}, tc.wantExit, "")
+			t.Setenv("EVO_LANG", "en")
+			i18n.SetLang(i18n.EN)
+
+			// MCP stdio and Streamable HTTP (explicit image and .evo.yaml image)
+			for _, transport := range []string{"stdio", "HTTP"} {
+				for _, args := range []map[string]any{
+					{"name": "web", "no_public_ip": true, "confirmed": true, "image_metadata": map[string]any{"public_key": vmCreateOwnerKey}},
+					{"name": "web", "image": "my-private-missing", "no_public_ip": true, "confirmed": true, "image_metadata": map[string]any{"public_key": vmCreateOwnerKey}},
+				} {
+					m, _, isErr := callParityMCP(t, transport, "provision", args)
+					if !isErr {
+						t.Fatalf("%s provision expected error, got %v", transport, m)
+					}
+					assertMachineFault(t, transport, m, 0, tc)
+				}
+			}
+			if len(cloud.mutations) != 0 {
+				t.Errorf("mutations happened on error: %v", cloud.mutations)
+			}
+		})
+
+		t.Run("project_view_fail/"+tc.name, func(t *testing.T) {
+			cloud := newVisibilityParityCloud()
+			cloud.failProjView = &tc
+			setupVisibilityParityEnv(t, cloud, "image_id: "+parityVisUbuntuID+"\n", false)
+
+			for _, cliArgs := range [][]string{
+				{"--yes", "vm", "create", "web", "--no-public-ip", "--meta", "public_key=" + vmCreateOwnerKey},
+				{"--yes", "vm", "create", "web", "--image", "Ubuntu-24.04", "--no-public-ip", "--meta", "public_key=" + vmCreateOwnerKey},
+				{"--yes", "vm", "create", "web", "--image", parityVisUbuntuID, "--no-public-ip", "--meta", "public_key=" + vmCreateOwnerKey},
+			} {
+				code, fields, _ := runCLIJSONFailure(t, cliArgs...)
+				assertMachineFault(t, "CLI", fields, code, tc)
+			}
+			for _, transport := range []string{"stdio", "HTTP"} {
+				for _, args := range []map[string]any{
+					{"name": "web", "no_public_ip": true, "confirmed": true, "image_metadata": map[string]any{"public_key": vmCreateOwnerKey}},
+					{"name": "web", "image": "Ubuntu-24.04", "no_public_ip": true, "confirmed": true, "image_metadata": map[string]any{"public_key": vmCreateOwnerKey}},
+					{"name": "web", "image_id": parityVisUbuntuID, "no_public_ip": true, "confirmed": true, "image_metadata": map[string]any{"public_key": vmCreateOwnerKey}},
+				} {
+					m, _, isErr := callParityMCP(t, transport, "provision", args)
+					if !isErr {
+						t.Fatalf("%s provision expected fail-closed error, got %v", transport, m)
+					}
+					assertMachineFault(t, transport, m, 0, tc)
+				}
+			}
+			if len(cloud.mutations) != 0 {
+				t.Errorf("mutations happened on visibility failure: %v", cloud.mutations)
+			}
+		})
+	}
+
+	// Complete read: absent -> NOT_FOUND/4; NotInProject -> NOT_FOUND/4 with NotInProjectError.
+	t.Run("complete_absent_and_not_in_project", func(t *testing.T) {
+		cloud := newVisibilityParityCloud()
+		setupVisibilityParityEnv(t, cloud, "", false)
+
+		code, fields, _ := runCLIJSONFailure(t, "--yes", "vm", "create", "web", "--image", "no-such-image", "--no-public-ip")
+		if code != clerrors.ExitNotFound || fields["reason"] != clerrors.CodeNotFound {
+			t.Errorf("absent: exit=%d fields=%v", code, fields)
+		}
+		code, fields, _ = runCLIJSONFailure(t, "--yes", "vm", "create", "web", "--image", "AstraLinuxSmolensk1.8.3KES", "--no-public-ip")
+		if code != clerrors.ExitNotFound || fields["reason"] != clerrors.CodeNotFound || !strings.Contains(fmt.Sprint(fields["error"]), "not available to the project") {
+			t.Errorf("not in project: exit=%d fields=%v", code, fields)
+		}
+	})
+}
+
+func TestImageCatalogVisibilityParity_DeployAndPlan(t *testing.T) {
+	for _, tc := range visibilityFaultSpecs() {
+		t.Run("deploy_own_images_fail/"+tc.name, func(t *testing.T) {
+			cloud := newVisibilityParityCloud()
+			cloud.failOwn = &tc
+			setupVisibilityParityEnv(t, cloud, "image: my-private-missing\n", true)
+
+			// deploy --dry-run and deploy --yes via CLI --json
+			for _, cliArgs := range [][]string{
+				{"deploy", "--dry-run"},
+				{"deploy", "--yes"},
+				{"deploy", "--yes", "--image", "my-private-missing"},
+				{"deploy", "plan", "--mode", "manual", "--zone", pvZone, "--flavor", "lowcost10-2-4", "--ssh-key", vmCreateOwnerKey},
+			} {
+				code, fields, _ := runCLIJSONFailure(t, cliArgs...)
+				assertMachineFault(t, "CLI", fields, code, tc)
+			}
+			assertHumanCLIError(t, i18n.EN, []string{"deploy", "--dry-run"}, tc.wantExit, "")
+			assertHumanCLIError(t, i18n.RU, []string{"deploy", "--dry-run"}, tc.wantExit, "")
+			t.Setenv("EVO_LANG", "en")
+			i18n.SetLang(i18n.EN)
+
+			for _, transport := range []string{"stdio", "HTTP"} {
+				for _, call := range []struct {
+					tool string
+					args map[string]any
+				}{
+					{"deploy", map[string]any{}},
+					{"deploy", map[string]any{"image": "my-private-missing", "confirmed": true}},
+					{"deploy_plan", map[string]any{"mode": "manual", "zone": pvZone, "flavor": "lowcost10-2-4", "ssh_key": vmCreateOwnerKey}},
+				} {
+					m, _, isErr := callParityMCP(t, transport, call.tool, call.args)
+					if !isErr {
+						t.Fatalf("%s %s expected error, got %v", transport, call.tool, m)
+					}
+					assertMachineFault(t, transport, m, 0, tc)
+				}
+			}
+			if len(cloud.mutations) != 0 {
+				t.Errorf("mutations happened: %v", cloud.mutations)
+			}
+		})
+
+		t.Run("deploy_project_view_fail/"+tc.name, func(t *testing.T) {
+			cloud := newVisibilityParityCloud()
+			cloud.failProjView = &tc
+			setupVisibilityParityEnv(t, cloud, "image_id: "+parityVisUbuntuID+"\n", true)
+
+			for _, cliArgs := range [][]string{
+				{"deploy", "--dry-run"},
+				{"deploy", "--yes"},
+				{"deploy", "--yes", "--image", "Ubuntu-24.04"},
+				{"deploy", "plan", "--mode", "manual", "--image", "Ubuntu-24.04", "--zone", pvZone, "--flavor", "lowcost10-2-4", "--ssh-key", vmCreateOwnerKey},
+			} {
+				code, fields, _ := runCLIJSONFailure(t, cliArgs...)
+				assertMachineFault(t, "CLI", fields, code, tc)
+			}
+			for _, transport := range []string{"stdio", "HTTP"} {
+				for _, call := range []struct {
+					tool string
+					args map[string]any
+				}{
+					{"deploy", map[string]any{}},
+					{"deploy", map[string]any{"image_id": parityVisUbuntuID, "confirmed": true}},
+					{"deploy_plan", map[string]any{"mode": "manual", "image": "Ubuntu-24.04", "zone": pvZone, "flavor": "lowcost10-2-4", "ssh_key": vmCreateOwnerKey}},
+				} {
+					m, _, isErr := callParityMCP(t, transport, call.tool, call.args)
+					if !isErr {
+						t.Fatalf("%s %s expected fail-closed error, got %v", transport, call.tool, m)
+					}
+					assertMachineFault(t, transport, m, 0, tc)
+				}
+			}
+			if len(cloud.mutations) != 0 {
+				t.Errorf("mutations happened: %v", cloud.mutations)
+			}
+		})
+	}
+}
+
+func TestImageCatalogVisibilityParity_Init(t *testing.T) {
+	for _, tc := range visibilityFaultSpecs() {
+		t.Run("own_images_fail/"+tc.name, func(t *testing.T) {
+			cloud := newVisibilityParityCloud()
+			dir := setupVisibilityParityEnv(t, cloud, "", false)
+			cloud.failOwn = &tc
+
+			code, fields, _ := runCLIJSONFailure(t, "init", "--non-interactive", "--image", "my-private-missing")
+			assertMachineFault(t, "CLI", fields, code, tc)
+			assertHumanCLIError(t, i18n.EN, []string{"init", "--non-interactive", "--image", "my-private-missing"}, tc.wantExit, "")
+			assertHumanCLIError(t, i18n.RU, []string{"init", "--non-interactive", "--image", "my-private-missing"}, tc.wantExit, "")
+			if _, err := os.Stat(filepath.Join(dir, ".evo.yaml")); err == nil {
+				t.Errorf("init created .evo.yaml on error")
+			}
+		})
+
+		t.Run("project_view_fail/"+tc.name, func(t *testing.T) {
+			cloud := newVisibilityParityCloud()
+			dir := setupVisibilityParityEnv(t, cloud, "", false)
+			cloud.failProjView = &tc
+
+			for _, ref := range []string{"Ubuntu-24.04", parityVisUbuntuID} {
+				code, fields, _ := runCLIJSONFailure(t, "init", "--non-interactive", "--image", ref)
+				assertMachineFault(t, "CLI", fields, code, tc)
+			}
+			assertHumanCLIError(t, i18n.EN, []string{"init", "--non-interactive", "--image", "Ubuntu-24.04"}, tc.wantExit, "")
+			assertHumanCLIError(t, i18n.RU, []string{"init", "--non-interactive", "--image", "Ubuntu-24.04"}, tc.wantExit, "")
+			if _, err := os.Stat(filepath.Join(dir, ".evo.yaml")); err == nil {
+				t.Errorf("init created .evo.yaml on project view failure")
+			}
+		})
+	}
+
+	t.Run("complete_absent_and_not_in_project", func(t *testing.T) {
+		cloud := newVisibilityParityCloud()
+		dir := setupVisibilityParityEnv(t, cloud, "", false)
+
+		code, fields, _ := runCLIJSONFailure(t, "init", "--non-interactive", "--image", "no-such-image")
+		if code != clerrors.ExitNotFound || fields["reason"] != clerrors.CodeNotFound {
+			t.Errorf("init absent: exit=%d fields=%v", code, fields)
+		}
+		code, fields, _ = runCLIJSONFailure(t, "init", "--non-interactive", "--image", parityVisAstraID)
+		if code != clerrors.ExitNotFound || fields["reason"] != clerrors.CodeNotFound || !strings.Contains(fmt.Sprint(fields["error"]), "not available to the project") {
+			t.Errorf("init not in project: exit=%d fields=%v", code, fields)
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".evo.yaml")); err == nil {
+			t.Errorf("init created .evo.yaml on refusal")
+		}
+	})
+}
+
+func TestImageCatalogVisibilityParity_ImageGet(t *testing.T) {
+	// 1. Image absent from shared catalogue + project own images read fails -> propagates error (never false NOT_FOUND).
+	for _, tc := range visibilityFaultSpecs() {
+		t.Run("own_images_fail/"+tc.name, func(t *testing.T) {
+			cloud := newVisibilityParityCloud()
+			cloud.failOwn = &tc
+			setupVisibilityParityEnv(t, cloud, "", false)
+
+			code, fields, _ := runCLIJSONFailure(t, "image", "get", "my-private-missing")
+			assertMachineFault(t, "CLI", fields, code, tc)
+			assertHumanCLIError(t, i18n.EN, []string{"image", "get", "my-private-missing"}, tc.wantExit, "")
+			assertHumanCLIError(t, i18n.RU, []string{"image", "get", "my-private-missing"}, tc.wantExit, "")
+			t.Setenv("EVO_LANG", "en")
+			i18n.SetLang(i18n.EN)
+
+			for _, transport := range []string{"stdio", "HTTP"} {
+				m, _, isErr := callParityMCP(t, transport, "image_get", map[string]any{"image": "my-private-missing"})
+				if !isErr {
+					t.Fatalf("%s image_get expected error, got %v", transport, m)
+				}
+				assertMachineFault(t, transport, m, 0, tc)
+			}
+		})
+	}
+
+	// 2. Shared image found + project visibility check fails -> read-only card explicitly reports
+	// unverified visibility (no "create" offered; warning marked untrusted); canceled -> INTERRUPTED/130.
+	for _, tc := range visibilityFaultSpecs() {
+		t.Run("project_view_fail/"+tc.name, func(t *testing.T) {
+			cloud := newVisibilityParityCloud()
+			cloud.failProjView = &tc
+			setupVisibilityParityEnv(t, cloud, "", false)
+
+			if tc.name == "canceled" {
+				for _, ref := range []string{"Ubuntu-24.04", parityVisUbuntuID} {
+					code, fields, _ := runCLIJSONFailure(t, "image", "get", ref)
+					assertMachineFault(t, "CLI", fields, code, tc)
+					for _, transport := range []string{"stdio", "HTTP"} {
+						m, _, isErr := callParityMCP(t, transport, "image_get", map[string]any{"image": ref})
+						if !isErr {
+							t.Fatalf("%s image_get canceled expected error, got %v", transport, m)
+						}
+						assertMachineFault(t, transport, m, 0, tc)
+					}
+				}
+				return
+			}
+
+			checkUnverifiedCard := func(t *testing.T, surface string, m map[string]any) {
+				t.Helper()
+				if m["project_visibility_checked"] != false {
+					t.Errorf("%s: project_visibility_checked=%v, want false: %v", surface, m["project_visibility_checked"], m)
+				}
+				if m["project_visibility_reason"] != tc.wantReason {
+					t.Errorf("%s: project_visibility_reason=%v, want %s: %v", surface, m["project_visibility_reason"], tc.wantReason, m)
+				}
+				if _, hasCreate := m["create"]; hasCreate {
+					t.Errorf("%s: card with unverified visibility must not offer create: %v", surface, m)
+				}
+				if _, hasAvail := m["available_in_project"]; hasAvail {
+					t.Errorf("%s: card with unverified visibility must not claim available_in_project: %v", surface, m)
+				}
+				if w, _ := m["warning"].(string); w == "" {
+					t.Errorf("%s: missing warning: %v", surface, m)
+				}
+				u, _ := m["_untrusted"].([]any)
+				if !slices.Contains(u, any("warning")) {
+					t.Errorf("%s: _untrusted %v missing \"warning\"", surface, m["_untrusted"])
+				}
+			}
+
+			for _, ref := range []string{"Ubuntu-24.04", parityVisUbuntuID} {
+				// CLI --json
+				newProcess()
+				code, stdout, stderr := runCLI(t, "", "--json", "image", "get", ref)
+				if code != 0 {
+					t.Fatalf("CLI --json image get %s: exit=%d stderr=%s", ref, code, stderr)
+				}
+				var cliObj map[string]any
+				if err := json.Unmarshal([]byte(stdout), &cliObj); err != nil {
+					t.Fatalf("CLI --json image get %s: %v (%s)", ref, err, stdout)
+				}
+				checkUnverifiedCard(t, "CLI", cliObj)
+
+				// MCP stdio and Streamable HTTP
+				for _, transport := range []string{"stdio", "HTTP"} {
+					m, _, isErr := callParityMCP(t, transport, "image_get", map[string]any{"image": ref})
+					if isErr {
+						t.Fatalf("%s image_get %s unexpected error: %v", transport, ref, m)
+					}
+					checkUnverifiedCard(t, transport, m)
+				}
+			}
+
+			// Human output (EN & RU): explicit unverified status, no "Create a VM:" / "Создать ВМ:".
+			for _, langCheck := range []struct {
+				lang      string
+				wantLine  string
+				forbidCmd string
+			}{
+				{i18n.EN, "availability NOT verified", "Create a VM:"},
+				{i18n.RU, "доступность НЕ проверена", "Создать ВМ:"},
+			} {
+				was := i18n.Lang()
+				i18n.SetLang(langCheck.lang)
+				t.Setenv("EVO_LANG", langCheck.lang)
+				newProcess()
+				code, stdout, stderr := runCLI(t, "", "image", "get", parityVisUbuntuID)
+				i18n.SetLang(was)
+				if code != 0 {
+					t.Fatalf("%s image get: exit=%d stderr=%s", langCheck.lang, code, stderr)
+				}
+				if !strings.Contains(stdout, langCheck.wantLine) {
+					t.Errorf("%s image get output lacks %q:\n%s", langCheck.lang, langCheck.wantLine, stdout)
+				}
+				if strings.Contains(stdout, langCheck.forbidCmd) {
+					t.Errorf("%s image get offered %q despite unverified visibility:\n%s", langCheck.lang, langCheck.forbidCmd, stdout)
+				}
+				if stderr == "" {
+					t.Errorf("%s image get expected warning on stderr", langCheck.lang)
+				}
+			}
+			t.Setenv("EVO_LANG", "en")
+		})
+	}
+}
+
+func TestImageCatalogVisibilityParity_AllowProjectBoundary(t *testing.T) {
+	cloud := newVisibilityParityCloud()
+	// Make own images and project view fail loudly so any leak into Resolve/BootImage is caught.
+	boom := visibilityFaultSpec{status: http.StatusInternalServerError, body: `{"message":"must not reach catalog"}`}
+	cloud.failOwn = &boom
+	cloud.failProjView = &boom
+	setupVisibilityParityEnv(t, cloud, "image_id: "+parityVisForeignID+"\n", true)
+
+	for _, transport := range []string{"stdio", "HTTP"} {
+		t.Run(transport+"/foreign_image_uuid_arg", func(t *testing.T) {
+			for _, call := range []struct {
+				tool string
+				args map[string]any
+			}{
+				{"image_get", map[string]any{"image_id": parityVisForeignID}},
+				{"image_get", map[string]any{"image": parityVisForeignID}},
+				{"provision", map[string]any{"name": "web", "image_id": parityVisForeignID, "no_public_ip": true, "confirmed": true}},
+				{"provision", map[string]any{"name": "web", "image": parityVisForeignID, "no_public_ip": true}},
+				{"deploy", map[string]any{"image_id": parityVisForeignID}},
+				{"deploy_plan", map[string]any{"mode": "manual", "image": parityVisForeignID, "zone": pvZone, "flavor": "lowcost10-2-4", "ssh_key": vmCreateOwnerKey}},
+			} {
+				cloud.resetCounts()
+				m, raw, isErr := callParityMCP(t, transport, call.tool, call.args)
+				if !isErr || m["reason"] != clerrors.CodeNotFound {
+					t.Errorf("%s %s: want neutral NOT_FOUND, got isErr=%v %s", transport, call.tool, isErr, raw)
+				}
+				if strings.Contains(raw, parityVisOtherProj) || strings.Contains(raw, "foreign-secret-image") {
+					t.Errorf("%s %s leaked foreign image metadata: %s", transport, call.tool, raw)
+				}
+				if cloud.ownReads != 0 || cloud.projViewReads != 0 || cloud.detailReads != 1 {
+					t.Errorf("%s %s reads: own=%d projView=%d detail=%d, want 0/0/1", transport, call.tool, cloud.ownReads, cloud.projViewReads, cloud.detailReads)
+				}
+			}
+		})
+
+		t.Run(transport+"/foreign_image_uuid_from_evo_yaml", func(t *testing.T) {
+			for _, call := range []struct {
+				tool string
+				args map[string]any
+			}{
+				{"provision", map[string]any{"name": "web", "no_public_ip": true}},
+				{"provision", map[string]any{"name": "web", "no_public_ip": true, "confirmed": true}},
+				{"deploy", map[string]any{}},
+				{"deploy_plan", map[string]any{"mode": "manual", "zone": pvZone, "flavor": "lowcost10-2-4", "ssh_key": vmCreateOwnerKey}},
+			} {
+				cloud.resetCounts()
+				m, raw, isErr := callParityMCP(t, transport, call.tool, call.args)
+				if !isErr || m["reason"] != clerrors.CodeNotFound {
+					t.Errorf("%s %s (.evo.yaml): want neutral NOT_FOUND, got isErr=%v %s", transport, call.tool, isErr, raw)
+				}
+				if strings.Contains(raw, parityVisOtherProj) || strings.Contains(raw, "foreign-secret-image") {
+					t.Errorf("%s %s (.evo.yaml) leaked foreign image metadata: %s", transport, call.tool, raw)
+				}
+				if cloud.ownReads != 0 || cloud.projViewReads != 0 || cloud.detailReads != 1 {
+					t.Errorf("%s %s (.evo.yaml) reads: own=%d projView=%d detail=%d, want 0/0/1", transport, call.tool, cloud.ownReads, cloud.projViewReads, cloud.detailReads)
+				}
+			}
+		})
+
+		t.Run(transport+"/foreign_project_id", func(t *testing.T) {
+			for _, call := range []struct {
+				tool string
+				args map[string]any
+			}{
+				{"provision", map[string]any{"name": "web", "project_id": parityVisOtherProj, "image": "Ubuntu-24.04"}},
+				{"deploy", map[string]any{"project_id": parityVisOtherProj, "image": "Ubuntu-24.04"}},
+				{"deploy_plan", map[string]any{"project_id": parityVisOtherProj, "image": "Ubuntu-24.04"}},
+			} {
+				cloud.resetCounts()
+				m, raw, isErr := callParityMCP(t, transport, call.tool, call.args)
+				if !isErr || m["reason"] == clerrors.CodeNotFound && strings.Contains(raw, "Ubuntu-24.04") {
+					t.Errorf("%s %s foreign project_id: unexpected answer %s", transport, call.tool, raw)
+				}
+				if cloud.ownReads != 0 || cloud.projViewReads != 0 || cloud.detailReads != 0 {
+					t.Errorf("%s %s foreign project_id touched cloud: own=%d projView=%d detail=%d", transport, call.tool, cloud.ownReads, cloud.projViewReads, cloud.detailReads)
+				}
+			}
+		})
+	}
+}

@@ -6,6 +6,7 @@ package engine
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -512,7 +513,12 @@ func (e *Engine) initImage(ctx context.Context, ref string) (*provision.Image, s
 	if images.IsUUID(strings.TrimSpace(ref)) {
 		return img, idLine, nil
 	}
-	if back, err := cat.Resolve(ctx, img.Name); err != nil || back.ID != img.ID {
+	if back, err := cat.Resolve(ctx, img.Name); err != nil {
+		if stderrors.Is(err, context.Canceled) {
+			return nil, "", err
+		}
+		return img, idLine, nil
+	} else if back.ID != img.ID {
 		return img, idLine, nil
 	}
 	return img, "image: " + yamlName(img.Name) + "  # " + yamlComment(img.ID), nil

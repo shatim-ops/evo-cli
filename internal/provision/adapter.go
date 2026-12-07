@@ -533,7 +533,7 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		if httpretry.IsOnce(ctx) {
 			return nil, clierrors.Wrap(clierrors.CodeAPIRateLimited, i18n.T("API rate limit exceeded", "превышен лимит запросов к API"), hintRateLimited(), &StatusError{Status: resp.StatusCode})
 		}
-		return nil, clierrors.New(clierrors.CodeAPIRateLimited, msgRateLimited(), hintRateLimited())
+		return nil, clierrors.Wrap(clierrors.CodeAPIRateLimited, msgRateLimited(), hintRateLimited(), &StatusError{Status: resp.StatusCode})
 
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		respBody := readErrorBody(resp)
@@ -565,7 +565,7 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		// A read the transport repeated (computeRetry) and still failed.
 		respBody := readErrorBody(resp)
 		msg := i18n.Tf("API returned status %d after %d retries: %s", "API вернул статус %d после %d повторов: %s", resp.StatusCode, httpretry.MaxRetries, respBody)
-		return nil, clierrors.New(clierrors.CodeAPIError, msg, hintStatusPage())
+		return nil, clierrors.Wrap(clierrors.CodeAPIError, msg, hintStatusPage(), &StatusError{Status: resp.StatusCode, Body: respBody})
 
 	default:
 		respBody := readErrorBody(resp)
