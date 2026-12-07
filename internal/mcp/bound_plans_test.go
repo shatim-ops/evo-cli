@@ -33,6 +33,8 @@ type savedPlanCloud struct {
 	tokenUses    atomic.Int32
 	addressReads atomic.Int32
 	lostCreate   bool
+	onCreate     func()
+	onGetVM      func()
 }
 
 func (c *savedPlanCloud) SetToken(string) { c.tokenUses.Add(1) }
@@ -44,11 +46,23 @@ func (c *savedPlanCloud) ListFloatingIPs(ctx context.Context, project string) ([
 
 func (c *savedPlanCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
 	vm, err := c.provisionCloud.CreateVM(ctx, req)
+	if c.onCreate != nil {
+		c.onCreate()
+	}
 	if c.lostCreate {
 		return nil, errors.New("create reply unavailable")
 	}
-	vm.Status = "running"
+	if c.onGetVM == nil {
+		vm.Status = "running"
+	}
 	return vm, err
+}
+
+func (c *savedPlanCloud) GetVM(ctx context.Context, id string) (*provision.VM, error) {
+	if c.onGetVM != nil {
+		c.onGetVM()
+	}
+	return c.provisionCloud.GetVM(ctx, id)
 }
 
 func (c *savedPlanCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
@@ -270,6 +284,14 @@ func TestBoundPlanStorageErrors(t *testing.T) {
 				}
 				args := map[string]any{"plan_id": p.PlanID, "confirmed": true}
 				tool := "deploy_apply"
+				var breakErr error
+				// Make state.json unreadable after the pre-POST attempt marker is
+				// written so post-create partial/completed record recovery is exercised.
+				breakState := func() {
+					statePath := state.DefaultPath(dir)
+					_ = os.Remove(statePath)
+					breakErr = os.Mkdir(statePath, 0700)
+				}
 				switch failure {
 				case "save":
 					if err := os.Rename(plansDir, plansDir+"-old"); err != nil {
@@ -295,12 +317,15 @@ func TestBoundPlanStorageErrors(t *testing.T) {
 					if err := os.Mkdir(files[0], 0700); err != nil {
 						t.Fatal(err)
 					}
+				case "partial record":
+					cloud.onCreate = breakState
 				default:
-					if err := os.Mkdir(state.DefaultPath(dir), 0700); err != nil {
-						t.Fatal(err)
-					}
+					cloud.onGetVM = breakState
 				}
 				obj, text := planCall(t, s, transport, tool, args, dir)
+				if breakErr != nil {
+					t.Fatal(breakErr)
+				}
 				if obj["status"] != "error" || strings.Contains(text, dir) || !strings.Contains(text, "operator") {
 					t.Fatalf("storage failure: %s", text)
 				}
