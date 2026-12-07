@@ -966,6 +966,7 @@
   },
   "secret_add_version": {
     "project": true,
+    "created": "{id: lost: arg: none:a version of a secret that is already there; it goes with the secret list: field: listArgs:[] read: delete:}",
     "nameless": "a version of a secret that is there",
     "untrusted": "{fields:[version] whole:false own:[] workload:false deep:false}"
   },
