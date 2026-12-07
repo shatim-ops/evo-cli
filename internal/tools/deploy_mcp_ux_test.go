@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
@@ -184,9 +185,9 @@ func TestDeploy422_HiddenDetailsHintConsistentInJSONAndText(t *testing.T) {
 			i18n.SetLang(tc.lang)
 			t.Cleanup(func() { i18n.SetLang(prev) })
 
-			calls := 0
+			var calls atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls++
+				calls.Add(1)
 				w.WriteHeader(http.StatusUnprocessableEntity)
 				_, _ = w.Write([]byte(`{"code":"validation_error","message":"bad metadata: ` + canarySecret + `"}`))
 			}))
@@ -206,8 +207,8 @@ func TestDeploy422_HiddenDetailsHintConsistentInJSONAndText(t *testing.T) {
 			if createErr == nil {
 				t.Fatal("CreateVM succeeded, want 422 error")
 			}
-			if calls != 1 {
-				t.Errorf("HTTP 422 was retried: calls = %d, want 1", calls)
+			if gotCalls := calls.Load(); gotCalls != 1 {
+				t.Errorf("HTTP 422 was retried: calls = %d, want 1", gotCalls)
 			}
 			if !secretsent.Sent(ctx) {
 				t.Fatal("expected secretsent mark on SecretMetadata request")

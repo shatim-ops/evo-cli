@@ -171,9 +171,9 @@ func TestClientError422_EmptyBodyDoesNotPointToMissingDetails(t *testing.T) {
 			i18n.SetLang(tc.lang)
 			t.Cleanup(func() { i18n.SetLang(prev) })
 
-			calls := 0
+			var calls atomic.Int32
 			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
-				calls++
+				calls.Add(1)
 				w.WriteHeader(http.StatusUnprocessableEntity)
 			})
 			defer srv.Close()
@@ -183,8 +183,8 @@ func TestClientError422_EmptyBodyDoesNotPointToMissingDetails(t *testing.T) {
 			if !errors.As(err, &ce) || ce.Code != clierrors.CodeAPIError {
 				t.Fatalf("DeleteVM = %v, want API_ERROR", err)
 			}
-			if calls != 1 {
-				t.Errorf("422 retried: calls = %d, want 1", calls)
+			if gotCalls := calls.Load(); gotCalls != 1 {
+				t.Errorf("422 retried: calls = %d, want 1", gotCalls)
 			}
 			if !strings.Contains(ce.Message, tc.wantMsg) {
 				t.Errorf("message = %q, want %q", ce.Message, tc.wantMsg)

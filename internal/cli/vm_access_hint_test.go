@@ -5,14 +5,19 @@
 package cli
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 func TestVMAccessFileLine_TellsNotToReadContents(t *testing.T) {
 	const fakePath = "vm-access/0123456789abcdef0123456789abcdef.txt"
+	cfgDir := filepath.Join(t.TempDir(), "evo")
+	t.Setenv(config.EnvConfigDir, cfgDir)
+	t.Setenv("APPDATA", filepath.Dir(cfgDir))
 	for _, tc := range []struct {
 		lang       string
 		wantGive   string
@@ -27,8 +32,8 @@ func TestVMAccessFileLine_TellsNotToReadContents(t *testing.T) {
 			t.Cleanup(func() { i18n.SetLang(prev) })
 
 			line := vmAccessFileLine(fakePath)
-			if !strings.Contains(line, fakePath) {
-				t.Errorf("vmAccessFileLine(%q) = %q, missing path", fakePath, line)
+			if !strings.Contains(line, fakePath) || !strings.Contains(line, cfgDir) {
+				t.Errorf("vmAccessFileLine(%q) = %q, missing path or config dir %q", fakePath, line, cfgDir)
 			}
 			if !strings.Contains(line, tc.wantGive) || !strings.Contains(line, tc.wantNoRead) {
 				t.Errorf("vmAccessFileLine(%q) = %q, want %q and %q", fakePath, line, tc.wantGive, tc.wantNoRead)
