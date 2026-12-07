@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -72,6 +73,10 @@ func stateWorldReg(t *testing.T, rt http.RoundTripper) *Registry {
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("XDG_CACHE_HOME", home)
+	t.Setenv("APPDATA", home)
+	t.Setenv("LOCALAPPDATA", home)
+	t.Setenv(config.EnvConfigDir, filepath.Join(home, "evo"))
 	t.Setenv("EVO_LANG", "en")
 	old := httpretry.DefaultBase
 	httpretry.DefaultBase = rt

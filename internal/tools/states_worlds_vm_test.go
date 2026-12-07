@@ -158,7 +158,10 @@ func TestStates_VMLifecycle_EveryStateOfTheSpecHasAWorld(t *testing.T) {
 				}
 				cloud.setVMState(vm.ID, state)
 				r, dir := faultToolsRegistry(t, cloud)
-				plan := faultPlan()
+				// Use an explicit owner SSH key so deploy_apply passes the access gate
+				// without local password-file storage (unsupported on Windows) and
+				// exercises every VM state on every OS.
+				plan := withOwnerSSHKey(faultPlan())
 				plan.PlanID = "plan-0123456789ab"
 				plan.VM.Name = "web"
 				plan.Network.FloatingIP = false
