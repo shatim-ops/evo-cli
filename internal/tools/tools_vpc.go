@@ -326,13 +326,14 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 		if err != nil {
 			return s.deleteFailed("vpc_route_delete", routeID, fmt.Errorf(i18n.T("delete route: %w", "удаление маршрута: %w"), err))
 		}
+		opID := strings.TrimSpace(op.ID)
 		if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
-			watch := deleteWatch{tool: "vpc_route_delete", ref: routeID, opID: op.ID}
+			watch := deleteWatch{tool: "vpc_route_delete", ref: routeID, opID: opID}
 			return deleteOperationRefused(watch, msg, code)
 		}
-		p.deleteDone = op.ID != "" && op.Done && (op.ResourceID == "" || op.ResourceID == routeID)
-		out := map[string]any{"status": "deleting", "route_id": routeID, "operation_id": op.ID}
-		if opID := strings.TrimSpace(op.ID); opID != "" {
+		p.deleteDone = opID != "" && op.Done && (op.ResourceID == "" || op.ResourceID == routeID)
+		out := map[string]any{"status": "deleting", "route_id": routeID, "operation_id": opID}
+		if opID != "" {
 			nextStep(out, "vpc_operation", map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
 		} else {
 			nextStep(out, "vpc_routes", map[string]any{"vpc_id": vpcID})

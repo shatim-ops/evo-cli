@@ -35,8 +35,14 @@ type networkDeletion struct {
 }
 
 // An unknown return after a counted DELETE proves an attempt on a live ID.
-// The signed sender otherwise names the intent that still owns the request.
-const deleteReturnedUnknown = "returned_unknown"
+// An accepted asynchronous DELETE without a usable operation ID records that
+// the cloud accepted the deletion so repeats report progress without sending a
+// second DELETE. The signed sender otherwise names the intent that still owns
+// the request.
+const (
+	deleteReturnedUnknown = "returned_unknown"
+	deleteAcceptedNoOp    = "accepted_no_op"
+)
 
 func (r *Registry) deletionReceipts(ctx context.Context, create string) []networkDeletion {
 	root, ok := r.stateDir()
@@ -134,7 +140,7 @@ func (d networkDeletion) previouslySeen(id string) bool {
 func (d networkDeletion) finishedDeleteSend() bool {
 	mc := d.made
 	switch mc.DeleteSender {
-	case deleteReturnedUnknown:
+	case deleteReturnedUnknown, deleteAcceptedNoOp:
 		return true
 	case "":
 		return false
@@ -203,6 +209,7 @@ func (mc madeCall) withoutDelete() madeCall {
 // Publish the resource seen by the delete before sending it. A concurrent
 // create may inspect the resource while the service still handles the DELETE.
 func (d *networkDeletion) bindDelete(ctx context.Context, id, op string) bool {
+	op = strings.TrimSpace(op)
 	mc := d.made
 	mc.DeleteSender = ""
 	if op == "" {
@@ -223,7 +230,7 @@ func (d *networkDeletion) bindDelete(ctx context.Context, id, op string) bool {
 func (d *networkDeletion) senderActive(ctx context.Context, r *Registry, tool string, args map[string]any) bool {
 	mc := d.made
 	switch mc.DeleteSender {
-	case deleteReturnedUnknown:
+	case deleteReturnedUnknown, deleteAcceptedNoOp:
 		return false
 	case "":
 		// Check older receipts below.
@@ -283,7 +290,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		if p.Execute == nil {
 			if !p.answerErr && answerStatus(p.answer) == "already_deleted" {
 				if d := match(ctx, true); d != nil {
-					if d.made.DeleteOperation != "" {
+					if strings.TrimSpace(d.made.DeleteOperation) != "" {
 						if !d.made.deleting(d.eng) {
 							return p, nil
 						}
@@ -313,17 +320,17 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			}
 			previous := d.made
 			async := receiptOperation(create) != ""
-			if async && previous.DeleteOperation == "" && previous.DeleteStartedAt != 0 {
+			if async && strings.TrimSpace(previous.DeleteOperation) == "" && previous.DeleteStartedAt != 0 {
 				if !previous.deleting(d.eng) {
 					return safeRetryStop(false), true
 				}
-				if d.senderActive(ctx, r, tool, args) {
+				if d.senderActive(ctx, r, tool, args) || previous.DeleteSender == deleteAcceptedNoOp && !previous.deleteWaitExpired(deletePending) {
 					return deleteProgress(previous, id, "deleting"), false
 				}
 			}
 			// A repeated delete keeps the original operation available across
 			// restarts, including while its first HTTP response is in flight.
-			if async && previous.DeleteOperation != "" {
+			if async && strings.TrimSpace(previous.DeleteOperation) != "" {
 				if !previous.deleting(d.eng) {
 					return safeRetryStop(false), true
 				}
@@ -346,7 +353,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), engine.PreviewLookupTimeout)
 			defer cancel()
 			st := answerStatus(answer)
-			if op := answerOperationID(answer); async && op != "" && (failed || st == "deleting" && !p.deleteDone) {
+			if op := strings.TrimSpace(answerOperationID(answer)); async && op != "" && (failed || st == "deleting" && !p.deleteDone) {
 				d.bindDelete(ctx, id, op)
 				if r.projectBound {
 					r.ops.rememberOwner(groupOf(tool), op, d.made.operationOwner())
@@ -368,6 +375,11 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			}
 			if p.deleteDone || st == "deleted" || st == "already_deleted" {
 				d.replace(ctx, nil)
+			} else if async && st == "deleting" {
+				next := d.made
+				next.DeleteSender = deleteAcceptedNoOp
+				next.DeleteMAC = next.deleteMAC(d.eng)
+				d.replace(ctx, &next)
 			}
 			return answer, failed
 		}
@@ -580,9 +592,9 @@ func deleteProgress(mc madeCall, listedID, status string) string {
 	if listedID != "" && listedID == mc.ID {
 		out["existing_id"] = listedID
 	}
-	if mc.DeleteOperation != "" {
-		out["operation_id"] = mc.DeleteOperation
-		nextStep(out, receiptOperation(mc.Tool), map[string]any{"operation_id": mc.DeleteOperation, "wait_seconds": opWaitMaxSeconds})
+	if op := strings.TrimSpace(mc.DeleteOperation); op != "" {
+		out["operation_id"] = op
+		nextStep(out, receiptOperation(mc.Tool), map[string]any{"operation_id": op, "wait_seconds": opWaitMaxSeconds})
 	} else if mc.Tool == "dns_record_create" {
 		nextStep(out, "dns_records", map[string]any{"zone_id": strings.TrimPrefix(mc.Target, "zone_id=")})
 	} else {

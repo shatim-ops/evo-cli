@@ -208,6 +208,17 @@ func (r *Registry) rememberMade(rec intent.Intent, answer string, eng *engine.En
 	// The consent of this call is not kept: a later call gives its own,
 	// or none (A19-1).
 	nextArgs = withoutConsent(nextArgs)
+	// A read next_tool returned for a machine caller (e.g. image_get, cert_get,
+	// ca_get) may not belong to the closed madeStepReads list. Do not persist an
+	// unpermitted read in made/; use the resource's parameterless list tool
+	// instead so a repeat checks the list without contradicting its own step.
+	// Mutating next steps (e.g. disk_attach) are preserved and reported without
+	// being executed.
+	if stepTool, found := r.Lookup(next); found && !stepTool.Mutating && !NeedsConsent(stepTool, nextArgs) && !r.madeStepReads(rec.Tool, stepTool) {
+		if c, ok := createdOf(rec.Tool); ok && c.list != "" && len(c.listArgs) == 0 && !networkCreate(rec.Tool) {
+			next, nextArgs = c.list, nil
+		}
+	}
 	mc := madeCall{Tool: rec.Tool, Name: rec.Name, Target: rec.Target, ProjectID: rec.ProjectID, Key: rec.Key, KeyFingerprint: rec.KeyFingerprint,
 		ID: id, Next: next, NextArgs: nextArgs, StartedAt: clock.Now()}
 	if networkCreate(rec.Tool) && next == receiptOperation(rec.Tool) {
@@ -467,7 +478,7 @@ func (r *Registry) madeStepReads(create string, step Tool) bool {
 	if !ok || step.Decl.Sensitive || step.Decl.SideEffects != "" {
 		return false
 	}
-	if step.Name == c.list || step.Name == c.read || (create == "image_create" && step.Name == "image_get") {
+	if step.Name == c.list || step.Name == c.read {
 		return true
 	}
 	ct, ok := r.Lookup(create)

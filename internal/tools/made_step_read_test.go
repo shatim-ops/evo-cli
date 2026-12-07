@@ -275,7 +275,7 @@ var madeSteps = map[string][]string{
 	"disk_create":       {"disk_list"},
 	"dns_record_create": {"dns_operation", "dns_records"},
 	"dns_zone_create":   {"dns_operation", "dns_zones"},
-	"image_create":      {"image_get", "image_list"},
+	"image_create":      {"image_list"},
 	"k8s_add_addon":     {"k8s_operation"},
 	"k8s_add_nodepool":  {"k8s_nodepools", "k8s_operation"},
 	"k8s_create":        {"k8s_list", "k8s_operation"},
