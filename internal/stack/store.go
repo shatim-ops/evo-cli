@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -351,7 +352,7 @@ func FindResourcefulJobs(name, excludeID string, admit ...func(string) bool) []O
 		var res []string
 		for _, st := range j.Steps {
 			if st.ResourceID != "" {
-				res = append(res, st.Key+"="+st.ResourceID)
+				res = append(res, st.Key+"="+strconv.Quote(st.ResourceID))
 			}
 		}
 		if len(res) > 0 {

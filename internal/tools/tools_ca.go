@@ -341,7 +341,7 @@ func (s *Registry) planCaStartStop(action string) Planner {
 					"приложение с таким именем не найдено: платформа откажет вызову; приложения показывает ca_list")
 			case err != nil:
 				reason, _, _ := errReason(err, nil)
-				out["app_status_note"] = i18n.Tf("the state of the app could not be read (%s): ca_get shows it", "состояние приложения прочитать не удалось (%s): его показывает ca_get", reason)
+				out["app_status_note"] = i18n.Tf("the state of the app could not be read (%s): ca_get shows it", "состояние приложения прочитать не удалось (%s): его показывает ca_get", quoteCloud(reason))
 			case state != "":
 				out["app_status"] = state
 			}
@@ -372,7 +372,7 @@ func caStartStopAnswer(ctx context.Context, cli *containerapp.Client, name, acti
 	if msg, code, failed := opFailure(op.Error); failed {
 		e := clierrors.New(clierrors.CodeAPIError,
 			i18n.Tf("Cloud.ru did not %s container app %q: %s (operation %s)", "Cloud.ru не выполнил %s приложения %q: %s (операция %s)",
-				action, name, quoteCloud(fmt.Sprint(msg)), op.ID),
+				action, name, quoteCloud(fmt.Sprint(msg)), quoteCloud(op.ID)),
 			i18n.T("ca_get shows the state of the app.", "Состояние приложения показывает ca_get."))
 		fields := map[string]any{"name": name, "action": action, "operation_id": op.ID}
 		if code != nil {

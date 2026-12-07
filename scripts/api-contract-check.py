@@ -545,7 +545,12 @@ def check_request(spec, req):
         ss = success_schema(op)
         fields = set(schema_fields(ss)) if ss else set()
         top = {f for f in fields if "." not in f and "[" not in f}
-        named = "id" in top or (len(top) == 1 and next(iter(top)) + ".id" in fields)
+        leaf = path.rstrip("/").rsplit("/", 1)[-1]
+        named = (
+            "id" in top
+            or (len(top) == 1 and next(iter(top)) + ".id" in fields)
+            or (leaf in top and leaf + ".id" in fields and leaf + ".id" in (req.get("reads") or []))
+        )
         if re.search(r"/\{[^}]+\}/action$", path):
             add("error", "create-answer-no-id",
                 "создание — действие над другим ресурсом: ответ называет его, а не созданное; повтор принятого запроса, "

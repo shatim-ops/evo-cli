@@ -645,7 +645,7 @@ func PickVMFlavor(flavors []*provision.Flavor, want string) (string, error) {
 func flavorNotFound(ref string, flavors []*provision.Flavor) error {
 	names := make([]string, len(flavors))
 	for i, f := range flavors {
-		names[i] = f.Name + " (" + f.ID + ")"
+		names[i] = f.Name + " (" + strconv.Quote(f.ID) + ")"
 	}
 	return clerrors.New(clerrors.CodeNotFound,
 		i18n.Tf("flavor %q not found. Available: %s", "flavor %q не найден. Есть: %s", ref, strings.Join(names, ", ")),
@@ -738,9 +738,9 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 		case p.SubnetID != "":
 			// deploy_apply: the subnet of the plan, by name when the plan
 			// kept it (Линия CLI).
-			subnet := p.SubnetID
+			subnet := strconv.Quote(p.SubnetID)
 			if p.SubnetName != "" && p.SubnetName != p.SubnetID {
-				subnet = p.SubnetName + " (" + p.SubnetID + ")"
+				subnet = p.SubnetName + " (" + strconv.Quote(p.SubnetID) + ")"
 			}
 			lines = append(lines, previewLabel("network", "сеть")+i18n.Tf("subnet %s", "подсеть %s", subnet))
 		}

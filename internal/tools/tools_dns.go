@@ -416,7 +416,7 @@ func (s *Registry) dnsZoneLinked(ctx context.Context, zone map[string]any) error
 	}
 	return clierrors.New(clierrors.CodeUsage,
 		i18n.Tf("DNS zone %v is linked to VPC %s: Cloud.ru does not delete a zone with links",
-			"зона DNS %v связана с VPC %s: Cloud.ru не удаляет зону со связями", zone["id"], strings.Join(linked, ", ")),
+			"зона DNS %v связана с VPC %s: Cloud.ru не удаляет зону со связями", quoteCloud(fmt.Sprint(zone["id"])), strings.Join(linked, ", ")),
 		i18n.T("For each VPC, call dns_zone_unlink (evo dns zone-unlink) with its vpc_id and the zone_id, then retry deletion.",
 			"Снимите каждую связь командой «evo dns zone-unlink» (dns_zone_unlink), указав ID зоны и ID связанной VPC, затем повторите удаление зоны."))
 }

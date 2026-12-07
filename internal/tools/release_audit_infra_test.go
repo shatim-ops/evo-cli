@@ -805,7 +805,7 @@ func TestK8s_NotesInCLIWords(t *testing.T) {
 			[]string{"evo k8s create", "--yes", "evo k8s get", "evo k8s add-nodepool"}},
 		{"k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1", "confirmed": true},
 			[]string{"k8s_get", "k8s_kubeconfig"},
-			[]string{"evo k8s get cl-1", "evo k8s kubeconfig cl-1"}},
+			[]string{`evo k8s get "cl-1"`, `evo k8s kubeconfig "cl-1"`}},
 		{"k8s_add_nodepool", map[string]any{"cluster_id": "cl-1", "security_group_id": "sg-1", "confirmed": true},
 			[]string{"k8s_nodepools"},
 			[]string{"evo k8s nodepools cl-1"}},

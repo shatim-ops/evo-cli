@@ -248,4 +248,4 @@ func TestWorkflows_WritesDeclareCreates(t *testing.T) {
 // resource of a tool without declaring it (a secret version): it only
 // shrinks. Closes by 1.10 (release plan 1.9, «Сроки храповиков «к 1.7–1.9»»,
 // #1590 question 19 (c)); process backlog, #990.
-const createsUndeclared = 1
+const createsUndeclared = 0

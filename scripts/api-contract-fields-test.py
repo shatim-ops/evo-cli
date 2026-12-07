@@ -313,6 +313,11 @@ paths:
       requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}
       responses:
         "200": {content: {application/json: {schema: {type: object, properties: {id: {type: string}}}}}}
+  /v1/version:
+    post:
+      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}
+      responses:
+        "200": {content: {application/json: {schema: {type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer}}}}}}}}
 """
 
 
@@ -372,6 +377,19 @@ class CreateAnswer(unittest.TestCase):
             del r["creates"]
         _, lines = self.run_check()
         self.assertEqual(lines, [])
+
+    def test_wrapped_leaf_object_with_read_id_is_named(self):
+        # A response with both parent and created objects names what it made
+        # when evo explicitly reads <leaf>.id (e.g. POST /v2/version reading version.id).
+        self.requests = [{"method": "POST", "path": "/v1/version", "creates": ["thing_create"], "body": ["name"], "reads": ["version.id"]}]
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(lines, [])
+        # Without reading version.id, the check still fails.
+        self.requests[0]["reads"] = ["parent.id"]
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1, lines)
+        self.assertEqual(len(lines), 1, lines)
 
 
 CONSOLE_SPEC = """

@@ -2687,7 +2687,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 
 	vm := adopted
 	if vm != nil {
-		pp.StepDone(i18n.Tf("VM %s (id %s), which an earlier call left creating, is adopted: no second VM", "ВМ %s (id %s), которую оставил создаваться прошлый вызов, подхвачена: второй ВМ не будет", vmName, vm.ID))
+		pp.StepDone(i18n.Tf("VM %s (id %s), which an earlier call left creating, is adopted: no second VM", "ВМ %s (id %s), которую оставил создаваться прошлый вызов, подхвачена: второй ВМ не будет", vmName, quoteCloud(vm.ID)))
 	} else {
 		createStart := time.Now()
 		removeFile = false
@@ -2720,7 +2720,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				serr := saveState(found.ID, "creating", "")
 				pp.Hint(vmLeftNote(found.ID, ""))
 				msg := i18n.Tf("VM %[1]s was found after the create response was lost. It is billed. Check it with vm_get before deciding whether to delete it.%[2]s",
-					"После потери ответа на создание найдена ВМ %[1]s. Она оплачивается. Проверьте её через evo vm get перед решением об удалении.%[2]s", found.ID, notInState(found.ID, serr))
+					"После потери ответа на создание найдена ВМ %[1]s. Она оплачивается. Проверьте её через evo vm get перед решением об удалении.%[2]s", quoteCloud(found.ID), notInState(found.ID, serr))
 				reason := clierrors.CodeAPIError
 				if stderrors.Is(err, context.Canceled) {
 					reason = clierrors.ReasonInterrupted
@@ -2749,7 +2749,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				"ВМ %s создана, но сохранить её ID для восстановления не удалось. Проверьте ВМ по ID перед повторным вызовом.", quoteCloud(vm.ID))
 			return errAnswer(stderrors.New(msg), access.fields(map[string]any{"vm_id": vm.ID})), true
 		}
-		pp.StepDone(i18n.Tf("Request accepted: VM %s, id %s", "Запрос принят: ВМ %s, id %s", vmName, vm.ID))
+		pp.StepDone(i18n.Tf("Request accepted: VM %s, id %s", "Запрос принят: ВМ %s, id %s", vmName, quoteCloud(vm.ID)))
 	}
 
 	leftFields := func(fields map[string]any) map[string]any {
@@ -2764,7 +2764,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		serr := saveState(vm.ID, "creating", publicIP)
 		pp.Hint(vmLeftNote(vm.ID, ""))
 		msg := i18n.Tf("VM %[1]s was created, but provision was interrupted. It is billed. Check it with vm_get before deciding whether to delete it.%[2]s",
-			"Создание ВМ %[1]s прервано после отправки запроса. ВМ оплачивается. Проверьте её через evo vm get перед решением об удалении.%[2]s", vm.ID, notInState(vm.ID, serr))
+			"Создание ВМ %[1]s прервано после отправки запроса. ВМ оплачивается. Проверьте её через evo vm get перед решением об удалении.%[2]s", quoteCloud(vm.ID), notInState(vm.ID, serr))
 		return errAnswer(clierrors.Wrap(clierrors.ReasonInterrupted, msg, "", context.Canceled),
 			leftFields(map[string]any{})), true
 	}
@@ -2825,7 +2825,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				saved = i18n.T(", and it is recorded in the state", ". Запись о ВМ сохранена в файле состояния")
 			}
 			msg := i18n.Tf("VM %[1]s created but did not become active within %[2]s; it is still being created and is billed%[3]s — check it with vm_get; whether to delete it (destroy vm_id %[1]s) — ask the person; to wait longer, set CLOUDRU_TIMEOUT (seconds).%[4]s",
-				"ВМ %[1]s не стала активной за %[2]s. Создание продолжается, ВМ оплачивается%[3]s. Проверьте её через vm_get. Спросите человека, нужно ли удалить ВМ (destroy vm_id %[1]s). Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%[4]s", vm.ID, pollTimeout, saved, notInState(vm.ID, serr))
+				"ВМ %[1]s не стала активной за %[2]s. Создание продолжается, ВМ оплачивается%[3]s. Проверьте её через vm_get. Спросите человека, нужно ли удалить ВМ (destroy vm_id %[1]s). Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%[4]s", quoteCloud(vm.ID), pollTimeout, saved, notInState(vm.ID, serr))
 			return errAnswer(stderrors.New(msg), leftFields(map[string]any{"status": "timeout"})), true
 		case <-wait.C():
 			wait.Show()
@@ -2861,7 +2861,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 						serr := saveState(vm.ID, "provisioned", "")
 						fields := leftFields(s.addressFields(err, werr))
 						msg := i18n.Tf("VM %s is active and billed. The floating IP create did not return an address. Check the VM and its addresses.%s",
-							"ВМ %s работает и оплачивается. Запрос создания плавающего IP не вернул адрес. Проверьте ВМ и её адреса.%s", vm.ID, notInState(vm.ID, serr))
+							"ВМ %s работает и оплачивается. Запрос создания плавающего IP не вернул адрес. Проверьте ВМ и её адреса.%s", quoteCloud(vm.ID), notInState(vm.ID, serr))
 						reason, _, _ := errReason(err, fields)
 						return errAnswer(clierrors.New(reason, msg, ""), fields), true
 					}
@@ -2894,7 +2894,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					engine.ShowOpenedPorts(pp, res, &ports, firstNonEmptyStr(sgName, sgIDs[0]))
 				}
 				if serr := saveState(vm.ID, "running", publicIP); serr != nil {
-					return errAnswer(stderrors.New(i18n.Tf("VM %s is active and billed.%s", "ВМ %s работает и оплачивается.%s", vm.ID, notInState(vm.ID, serr))),
+					return errAnswer(stderrors.New(i18n.Tf("VM %s is active and billed.%s", "ВМ %s работает и оплачивается.%s", quoteCloud(vm.ID), notInState(vm.ID, serr))),
 						leftFields(map[string]any{"vm_ip": publicIP})), true
 				}
 
@@ -2952,8 +2952,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				}
 				access.fields(res)
 				res["message"] = msg + access.note()
-				if diskNote != "" {
-					res["warning"] = diskNote
+				warning := diskNote
+				if warning != "" {
+					res["warning"] = warning
 				}
 				if fipErr != nil {
 					if len(filled.Sensitive) > 0 {
@@ -2966,8 +2967,8 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				if !noPublicIP && bootFIP == nil {
 					note := i18n.T("the public IP could not be reserved before the VM was created; it was attached after boot, so the first boot can be slow",
 						"публичный IP не удалось зарезервировать до создания ВМ; он подключён после запуска, поэтому первый запуск может быть медленнее")
-					if w, ok := res["warning"].(string); ok {
-						note = w + "; " + note
+					if warning != "" {
+						note = warning + "; " + note
 					}
 					res["warning"] = note
 				}
@@ -2992,7 +2993,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				}
 				return errAnswer(stderrors.New(i18n.Tf("VM %[1]s entered state %[2]s. Check it and ask the person whether to delete it (destroy vm_id %[1]s).%[3]s%[4]s",
 					"ВМ %[1]s перешла в состояние %[2]s. Проверьте её и спросите человека, удалять ли ВМ (evo vm delete %[1]s).%[3]s%[4]s",
-					vm.ID, quoteCloud(vmStatus), fipNote, notInState(vm.ID, serr))),
+					quoteCloud(vm.ID), quoteCloud(vmStatus), fipNote, notInState(vm.ID, serr))),
 					leftFields(map[string]any{"floating_ip_id": fipID})), true
 			}
 		case <-ctx.Done():
@@ -3439,7 +3440,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		ids := make([]string, 0, len(byName))
 		for _, v := range byName {
 			cands = append(cands, map[string]any{"id": v.ID, "zone": vmZone(v), "status": v.Status})
-			ids = append(ids, fmt.Sprintf("%s (zone %s)", v.ID, firstNonEmptyStr(vmZone(v), "unknown")))
+			ids = append(ids, fmt.Sprintf("%s (zone %s)", quoteCloud(v.ID), firstNonEmptyStr(vmZone(v), "unknown")))
 		}
 		return answered(errAnswer(clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("%d VMs in this project are named %s: %s; nothing was deleted", "в проекте %d ВМ с именем %s: %s; ничего не удалено", len(byName), name, strings.Join(ids, ", ")),
@@ -3676,6 +3677,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	hasFIP := !onlyRuleReceipts && (fipRec.FloatingIPID != "" || fipRec.VMIP != "" || identifyErr != nil)
 
 	preview := destroyTargetPreview(target, alreadyGone, projectID, releaseIP, hasFIP, &fipRec, keptFIP, keptWhy, rulesPlanned)
+	previewMsg := destroyTargetMessage(target, alreadyGone)
 	// What this delete leaves open to the internet in the VM's groups
 	// (engine.OpenLeft): the groups its records here name, else those of
 	// its interfaces.
@@ -3691,17 +3693,19 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		preview["open_to_internet_left"] = left
 		// Before the call for approval: a part of what is approved.
 		fact := upperFirst(strings.Join(left.Lines(), "; ")) + ". "
-		msg, ask := fmt.Sprint(preview["message"]), i18n.T("Get the user's approval", "Получите согласие")
-		if at := strings.Index(msg, ask); at >= 0 {
-			preview["message"] = msg[:at] + fact + msg[at:]
+		ask := i18n.T("Get the user's approval", "Получите согласие")
+		if at := strings.Index(previewMsg, ask); at >= 0 {
+			previewMsg = previewMsg[:at] + fact + previewMsg[at:]
 		} else {
-			preview["message"] = fact + msg
+			previewMsg = fact + previewMsg
 		}
+		preview["message"] = previewMsg
 	}
 	preview["provenance"] = engine.ProvenanceOf(engine.ProvenanceVM, target.ID, target.CreatedAt, nil, sf, readErr)
 	if uncheckedErr != nil {
 		preview["labelled_rules_unchecked"] = clierrors.Reason(uncheckedErr)
-		preview["message"] = fmt.Sprint(preview["message"]) + "; " + engine.UncheckedRules(uncheckedErr)
+		previewMsg = previewMsg + "; " + engine.UncheckedRules(uncheckedErr)
+		preview["message"] = previewMsg
 	}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		// The wait for the VM to be gone (WaitVMGone) says the VM's state
@@ -4132,6 +4136,28 @@ func addrLabel(ip, id string) string {
 // the VM it deletes, the floating IP it releases or keeps and the port
 // rules evo opened for it (release audit, R-04). The person approving sees
 // which VM goes, not only an instruction.
+func destroyTargetMessage(target *provision.VM, alreadyGone bool) string {
+	// The name and the zone are the cloud's: quoted on one line in evo's
+	// words, as the target beside them is marked (#2427, #2463).
+	label := quoteCloud(target.ID)
+	if target.Name != "" {
+		label = quoteCloud(target.Name) + " (" + quoteCloud(target.ID) + ")"
+	}
+	if z := vmZone(target); z != "" {
+		label += i18n.T(" in zone ", " в зоне ") + quoteCloud(z)
+	}
+	if alreadyGone {
+		return i18n.Tf("VM %s is recorded here but is no longer in the cloud: destroy cleans up its local record and releases what is listed below. "+
+			"Get the user's approval, then call again with confirmed=true.",
+			"ВМ %s записана здесь, но в облаке её уже нет: destroy удаляет её локальную запись и освобождает перечисленное ниже. "+
+				"Получите согласие пользователя, затем вызовите снова с confirmed=true.", quoteCloud(target.ID))
+	}
+	return i18n.Tf("destroy permanently deletes VM %s and all data on its disks (irreversible). "+
+		"Get the user's approval, then call again with confirmed=true.",
+		"destroy безвозвратно удаляет ВМ %s и все данные на её дисках. "+
+			"Получите согласие пользователя, затем вызовите снова с confirmed=true.", label)
+}
+
 func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID string, releaseIP, hasFIP bool,
 	fipRec *state.DeploymentRecord, keptFIP, keptWhy string, rules []sgrules.Planned) map[string]any {
 	tgt := map[string]any{"id": target.ID, "name": target.Name, "zone": vmZone(target), "status": target.Status,
@@ -4139,25 +4165,7 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	if !target.CreatedAt.IsZero() {
 		tgt["created_at"] = target.CreatedAt
 	}
-	// The name and the zone are the cloud's: quoted on one line in evo's
-	// words, as the target beside them is marked (#2427, #2463).
-	label := target.ID
-	if target.Name != "" {
-		label = quoteCloud(target.Name) + " (" + target.ID + ")"
-	}
-	if z := vmZone(target); z != "" {
-		label += i18n.T(" in zone ", " в зоне ") + quoteCloud(z)
-	}
-	msg := i18n.Tf("destroy permanently deletes VM %s and all data on its disks (irreversible). "+
-		"Get the user's approval, then call again with confirmed=true.",
-		"destroy безвозвратно удаляет ВМ %s и все данные на её дисках. "+
-			"Получите согласие пользователя, затем вызовите снова с confirmed=true.", label)
-	if alreadyGone {
-		msg = i18n.Tf("VM %s is recorded here but is no longer in the cloud: destroy cleans up its local record and releases what is listed below. "+
-			"Get the user's approval, then call again with confirmed=true.",
-			"ВМ %s записана здесь, но в облаке её уже нет: destroy удаляет её локальную запись и освобождает перечисленное ниже. "+
-				"Получите согласие пользователя, затем вызовите снова с confirmed=true.", target.ID)
-	}
+	msg := destroyTargetMessage(target, alreadyGone)
 	fip := i18n.T("none: no floating IP of this VM is known", "нет: floating IP этой ВМ не известен")
 	switch {
 	case keptFIP != "":
@@ -4185,10 +4193,10 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	for _, p := range rules {
 		if p.KeptFor != "" {
 			ports = append(ports, i18n.Tf("keep port %s in security group %s (still needed by deployment %s)",
-				"сохранить порт %s в группе безопасности %s (он ещё нужен развёртыванию %s)", sgrules.Label(p.Rule.Port), p.Rule.SecurityGroupID, p.KeptFor))
+				"сохранить порт %s в группе безопасности %s (он ещё нужен развёртыванию %s)", sgrules.Label(p.Rule.Port), quoteCloud(p.Rule.SecurityGroupID), p.KeptFor))
 			continue
 		}
-		line := i18n.Tf("delete rule %s (port %s) in security group %s", "удалить правило %s (порт %s) в группе безопасности %s", p.Rule.ID, sgrules.Label(p.Rule.Port), p.Rule.SecurityGroupID)
+		line := i18n.Tf("delete rule %s (port %s) in security group %s", "удалить правило %s (порт %s) в группе безопасности %s", quoteCloud(p.Rule.ID), sgrules.Label(p.Rule.Port), quoteCloud(p.Rule.SecurityGroupID))
 		if p.RecordID == "" {
 			line += i18n.T(" (labelled for this VM, not recorded in this folder)", " (помечено для этой ВМ, в этой папке не записано)")
 		}
@@ -4226,7 +4234,7 @@ func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error, fileID st
 	if fipErr != nil && fip != nil {
 		fields["floating_ip_id"], fields["floating_ip"] = fip.ID, fip.IPAddress
 		err = fmt.Errorf(i18n.T("%w; the floating IP %s (%s) made for this VM was NOT released (%v) and is billed — ask the person whether to release it (release_floating_ip)", "%w; floating IP %s (%s), созданный для этой ВМ, НЕ освобождён (%v) и тарифицируется — спросите человека, освободить ли его (release_floating_ip)"),
-			err, fip.IPAddress, fip.ID, fipErr)
+			err, fip.IPAddress, quoteCloud(fip.ID), fipErr)
 	}
 	return errAnswer(err, fields)
 }
@@ -4283,8 +4291,9 @@ func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, project
 			}
 		}
 	}
+	next := i18n.Tf("Cloud.ru is deleting VM %q. The VM is billed until it is gone.", "Cloud.ru удаляет ВМ %q. Пока ВМ существует, она оплачивается.", target.ID) + " " + i18n.T("Use the same destroy call in next_args to continue waiting.", "Продолжите ожидание тем же вызовом destroy с параметрами из next_args.")
 	out := map[string]any{"status": "deleting", "vm_id": target.ID, "name": target.Name, "vm_status": vmStatus, "cleanup_pending": true,
-		"next": i18n.Tf("Cloud.ru is deleting VM %q. The VM is billed until it is gone.", "Cloud.ru удаляет ВМ %q. Пока ВМ существует, она оплачивается.", target.ID) + " " + i18n.T("Use the same destroy call in next_args to continue waiting.", "Продолжите ожидание тем же вызовом destroy с параметрами из next_args.")}
+		"next": next}
 
 	if fipRec.FloatingIPID != "" {
 		out["floating_ip_id"] = fipRec.FloatingIPID
@@ -4300,7 +4309,7 @@ func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, project
 	// billed: the way out of DeleteWayOut, the one for every delete.
 	if _, way := engine.DeleteWayOut(target.Status, target.ID); way != "" && strings.EqualFold(target.Status, "deleting") {
 		out["way_out"] = way
-		out["next"] = out["next"].(string) + " " + way
+		out["next"] = next + " " + way
 	}
 	repeat := map[string]any{"vm_id": target.ID, "confirmed": true}
 	if v, ok := args["release_ip"]; ok {

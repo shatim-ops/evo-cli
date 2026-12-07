@@ -63,7 +63,7 @@ func TestWaits_SayTheStateOfTheResource(t *testing.T) {
 		if !e.waitVMGone(context.Background(), "vm-1") {
 			t.Fatal("the VM is gone, the wait says it is not")
 		}
-		once(t, buf.String(), "VM vm-1: deleting")
+		once(t, buf.String(), `VM vm-1: "deleting"`)
 	})
 
 	t.Run("boot FIP settles", func(t *testing.T) {
@@ -71,7 +71,7 @@ func TestWaits_SayTheStateOfTheResource(t *testing.T) {
 		if f := e.settledBootFIP(context.Background(), &provision.FloatingIP{ID: "fip-1", IPAddress: "203.0.113.7", State: "creating"}, "p"); f == nil || !f.Available() {
 			t.Fatalf("the FIP became available, got %+v", f)
 		}
-		once(t, buf.String(), "Floating IP 203.0.113.7: creating")
+		once(t, buf.String(), `Floating IP 203.0.113.7: "creating"`)
 	})
 
 	t.Run("boot FIP attached", func(t *testing.T) {
@@ -79,7 +79,7 @@ func TestWaits_SayTheStateOfTheResource(t *testing.T) {
 		if _, _, err := e.waitBootFIP(context.Background(), &provision.FloatingIP{ID: "fip-1", IPAddress: "203.0.113.7"}, "vm-1", "p"); err != nil {
 			t.Fatal(err)
 		}
-		once(t, buf.String(), "Floating IP 203.0.113.7: available")
+		once(t, buf.String(), `Floating IP 203.0.113.7: "available"`)
 	})
 }
 

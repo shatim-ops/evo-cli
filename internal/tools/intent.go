@@ -480,7 +480,7 @@ var everySendIsAChange = map[string]changeRule{
 	// the list of rules may not show it yet: a repeat would make a second
 	// rule (the interim delta audit of 1.9, FB19I-12).
 	// The group is told by its id however the call names it (#1608).
-	"sg_rule_create": {read: "list_security_groups", target: groupTarget("security_group", sgRuleArgsValid)},
+	"sg_rule_create": {read: "list_security_groups", target: groupTarget("sg_rule_create", "security_group", sgRuleArgsValid)},
 	// The creates billed at the price of a cluster (D107).
 	// The name is the one the plan of the tool makes the resource by:
 	// the same function, where the tool has a default of its own.
@@ -969,11 +969,12 @@ func cutSendOf(ctx context.Context, held intent.Intent, answer string) {
 // record; ok false when there is none: the operation is somebody else's, or
 // another key's, or evo stopped waiting for it. The limit of the repeats
 // of the operation counts from there, not from each repeat.
-func (r *Registry) heldSince(ctx context.Context, eng *engine.Engine, tool, target string) (since time.Time, ok bool) {
+func (r *Registry) heldSince(ctx context.Context, eng *engine.Engine, tool, arg, id string) (since time.Time, ok bool) {
 	root, ok := r.stateDir()
 	if eng == nil || !ok {
 		return time.Time{}, false
 	}
+	target := arg + "=" + id
 	for _, in := range r.pendingIn(ctx, root) {
 		if in.Held && in.Tool == tool && in.Target == target && r.matchesRecord(ctx, in, eng) {
 			return in.StartedAt, true
@@ -1468,7 +1469,7 @@ func (r *Registry) checkByID(ctx context.Context, in intent.Intent, k *ownerKind
 	}
 	reason, _, _ := errReason(err, nil)
 	return i18n.Tf("could not read %s %s by id (%s): not checked — run doctor again",
-		"не удалось прочитать ресурс «%s» %s по id (%s): не проверено — повторите doctor", k.what, what, reason), false, ""
+		"не удалось прочитать ресурс «%s» %s по id (%s): не проверено — повторите doctor", k.what, what, quoteCloud(reason)), false, ""
 }
 
 // readSkip is why a read by id was not sent.
