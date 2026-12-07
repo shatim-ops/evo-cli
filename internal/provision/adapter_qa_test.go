@@ -14,6 +14,7 @@ import (
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // dropFirst answers the first n requests by closing the connection without
@@ -149,5 +150,51 @@ func TestClientErrorCarriesStatus(t *testing.T) {
 	}
 	if HTTPStatus(err) != http.StatusUnprocessableEntity {
 		t.Errorf("HTTPStatus = %d, want 422", HTTPStatus(err))
+	}
+	if !IsRejectedSeeMessageHint(ce.Hint) {
+		t.Errorf("IsRejectedSeeMessageHint(%q) = false, want true", ce.Hint)
+	}
+}
+
+func TestClientError422_EmptyBodyDoesNotPointToMissingDetails(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		lang     string
+		wantMsg  string
+		wantHint string
+	}{
+		{"en", i18n.EN, "with no details", "Do not repeat the same call unchanged"},
+		{"ru", i18n.RU, "без деталей", "Не повторяйте тот же вызов без изменений"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := i18n.Lang()
+			i18n.SetLang(tc.lang)
+			t.Cleanup(func() { i18n.SetLang(prev) })
+
+			calls := 0
+			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.WriteHeader(http.StatusUnprocessableEntity)
+			})
+			defer srv.Close()
+
+			err := adapter.DeleteVM(context.Background(), "vm-1")
+			var ce *clierrors.CLIError
+			if !errors.As(err, &ce) || ce.Code != clierrors.CodeAPIError {
+				t.Fatalf("DeleteVM = %v, want API_ERROR", err)
+			}
+			if calls != 1 {
+				t.Errorf("422 retried: calls = %d, want 1", calls)
+			}
+			if !strings.Contains(ce.Message, tc.wantMsg) {
+				t.Errorf("message = %q, want %q", ce.Message, tc.wantMsg)
+			}
+			if IsRejectedSeeMessageHint(ce.Hint) {
+				t.Errorf("empty-body 422 hint %q points to missing details", ce.Hint)
+			}
+			if !strings.Contains(ce.Hint, tc.wantHint) {
+				t.Errorf("hint = %q, want %q", ce.Hint, tc.wantHint)
+			}
+		})
 	}
 }

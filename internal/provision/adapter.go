@@ -573,10 +573,24 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		hint := hintStatusPage()
 		if resp.StatusCode < 500 {
 			// 400/409/422: this request is refused; waiting will not help.
-			hint = i18n.T("Cloud.ru rejected the request; the message above says why.", "Cloud.ru отклонил запрос; причина — в сообщении выше.")
+			if strings.TrimSpace(respBody) == "" {
+				msg = i18n.Tf("API returned status %d with no details", "API вернул статус %d без деталей", resp.StatusCode)
+				hint = i18n.T("Cloud.ru rejected the request without details. Do not repeat the same call unchanged: check the request parameters and resource state.",
+					"Cloud.ru отклонил запрос без деталей. Не повторяйте тот же вызов без изменений: проверьте параметры запроса и состояние ресурсов.")
+			} else {
+				hint = i18n.T("Cloud.ru rejected the request; the message above says why.", "Cloud.ru отклонил запрос; причина — в сообщении выше.")
+			}
 		}
 		return nil, clierrors.Wrap(clierrors.CodeAPIError, msg, hint, &StatusError{Status: resp.StatusCode, Body: respBody})
 	}
+}
+
+// IsRejectedSeeMessageHint reports whether hint points the caller to the
+// service's own refusal text above. Callers that hide the service's text
+// replace it so the hint stays consistent with what is visible.
+func IsRejectedSeeMessageHint(hint string) bool {
+	return hint == "Cloud.ru rejected the request; the message above says why." ||
+		hint == "Cloud.ru отклонил запрос; причина — в сообщении выше."
 }
 
 // notFoundCode is the code of a 404 on path: VM_NOT_FOUND for a VM

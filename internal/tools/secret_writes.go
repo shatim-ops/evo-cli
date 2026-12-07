@@ -10,6 +10,7 @@ import (
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
 
@@ -137,11 +138,26 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 	if d, _ := m["details"].(map[string]any); d != nil && d["cause"] != nil {
 		out["details"] = map[string]any{"cause": d["cause"]}
 	}
+	hint, _ := out["hint"].(string)
+	if provision.IsRejectedSeeMessageHint(hint) || (hint == "" && status >= 400 && status < 500) {
+		out["hint"] = hiddenRefusalHint(status)
+	}
 	if c := callerOf(ctx); c != nil && c.Err != nil {
 		hint, _ := out["hint"].(string)
 		c.Err = clierrors.New(reason, msg, hint)
 	}
 	return toJSON(out)
+}
+
+func hiddenRefusalHint(status int) string {
+	if status >= 400 && status < 500 {
+		return i18n.T(
+			"Cloud.ru rejected the request; the service's details are hidden because the call carried a secret. Do not repeat the same call unchanged: check the request parameters and resource state, or inspect the error in the Cloud.ru console.",
+			"Cloud.ru отклонил запрос; детали ответа сервиса скрыты, так как вызов нёс секрет. Не повторяйте тот же вызов без изменений: проверьте параметры запроса и состояние ресурсов или посмотрите ошибку в консоли Cloud.ru.")
+	}
+	return i18n.T(
+		"The service's details are hidden because the call carried a secret. Do not repeat the same call unchanged: check the request parameters and resource state, or inspect the error in the Cloud.ru console.",
+		"Детали ответа сервиса скрыты, так как вызов нёс секрет. Не повторяйте тот же вызов без изменений: проверьте параметры запроса и состояние ресурсов или посмотрите ошибку в консоли Cloud.ru.")
 }
 
 // publicFields is obj with the keys of keys only: an object or a list of

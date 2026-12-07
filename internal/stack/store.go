@@ -934,6 +934,9 @@ func (j *Job) Compact(personal bool, owner string) map[string]any {
 		}
 		if len(files) != 0 {
 			out["access_files"] = files
+			out["access_files_note"] = i18n.T(
+				"The VM password files by step (relative to the evo configuration directory): give these paths to the person and do not read the files.",
+				"Файлы с паролями ВМ по шагам (относительно каталога настроек evo): передайте эти пути человеку и не читайте файлы.")
 		}
 	}
 	if personal && len(j.passwords) > 0 {

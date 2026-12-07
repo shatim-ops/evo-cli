@@ -770,7 +770,7 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 
 	ctx = tools.WithVMAccessMode(ctx, s.vmAccessMode)
 	text, isErr := s.callHandler(withProgress(ctx, p.Meta.ProgressToken), handler, p.Name, p.Arguments)
-	text = withApprovalNote(text)
+	text = withApprovalNoteFor(p.Name, p.Arguments, text)
 	if s.configNote != nil {
 		if note := s.configNote(); note != "" {
 			text = withField(text, "config_changed", note)
@@ -787,11 +787,24 @@ const approvalNote = "Stop here. Show this preview to the user and ask for expli
 	"Call again with confirmed=true only after the user approved this action in the conversation; never decide it yourself. " +
 	"An empty list immediately after an interrupted request does not prove that the cloud rejected it. Never pass retry_confirmation without fresh, explicit user approval for one additional send."
 
+// approvalNoteDestroyTarget goes into an untargeted destroy preview over MCP
+// when a deployment VM is recorded in the server's folder: H15 rejects
+// confirmed=true without vm_id or name with USAGE, so the preview states
+// before approval that confirmation must name an explicit target from it.
+const approvalNoteDestroyTarget = "Stop here. Show this preview to the user and ask for explicit approval. " +
+	"Confirming destroy with confirmed=true without vm_id or name is refused with USAGE (H15): " +
+	"after the user approves, call destroy with confirmed=true and an explicit target from this preview (vm_id or an unambiguous name). " +
+	"Never decide it yourself."
+
 // withApprovalNote adds approvalNote to a confirmation_required answer and
 // leaves every other answer as it is. Re-encoding sorts the keys and
 // indents: tools already answer that way (toJSON over a map), so nothing a
 // client relies on changes.
 func withApprovalNote(text string) string {
+	return withApprovalNoteFor("", nil, text)
+}
+
+func withApprovalNoteFor(tool string, args map[string]any, text string) string {
 	if !bytes.Contains([]byte(text), []byte(`"confirmation_required"`)) {
 		return text
 	}
@@ -804,12 +817,41 @@ func withApprovalNote(text string) string {
 	if _, ok := obj["approval"]; ok {
 		return text
 	}
-	obj["approval"] = approvalNote
+	note := approvalNote
+	if isUntargetedDestroy(tool, args) && hasPreviewVMTarget(obj) {
+		note = approvalNoteDestroyTarget
+	}
+	obj["approval"] = note
 	b, err := json.MarshalIndent(obj, "", "  ")
 	if err != nil {
 		return text
 	}
 	return string(b)
+}
+
+func isUntargetedDestroy(tool string, args map[string]any) bool {
+	if tool != "destroy" {
+		return false
+	}
+	vmID, _ := args["vm_id"].(string)
+	name, _ := args["name"].(string)
+	return strings.TrimSpace(vmID) == "" && strings.TrimSpace(name) == ""
+}
+
+func hasPreviewVMTarget(obj map[string]any) bool {
+	resources, _ := obj["resources"].([]any)
+	for _, item := range resources {
+		res, _ := item.(map[string]any)
+		if res == nil {
+			continue
+		}
+		typ, _ := res["type"].(string)
+		id, _ := res["id"].(string)
+		if typ == "vm" && strings.TrimSpace(id) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // withField adds key to an answer that is a JSON object and leaves any

@@ -21,5 +21,5 @@ Filters of the lists (the rule of the `evo` skill): `vm_list` — zone, state, n
 
 ## Notes
 
-- Give the owner the relative `access_file` path when present. Over HTTP, supply the owner’s public SSH key in the image’s key field.
+- Give the owner the relative `access_file` path when present and do not read the password file. Over HTTP, supply the owner’s public SSH key in the image’s key field.
 - `vm_get` returns the VM’s reported flavor ID and name. By UUID, light=true takes one VM read on an unrestricted server. Consult not_checked for skipped network details.

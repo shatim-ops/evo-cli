@@ -4222,6 +4222,7 @@ func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error, fileID st
 	fields := map[string]any{}
 	if path := config.VMAccessPath(fileID); path != "" {
 		fields["access_file"] = path
+		fields["note"] = strings.TrimSpace(accessFileNote())
 	}
 	if fipErr != nil && fip != nil {
 		fields["floating_ip_id"], fields["floating_ip"] = fip.ID, fip.IPAddress
@@ -4366,6 +4367,8 @@ func provisionNoPublicIP(res map[string]any, vmID, fipID string, fipErr error) s
 		"ВМ %s работает и тарифицируется. Подключить публичный IP не удалось, поэтому подключение по SSH извне недоступно.%s", vmID, fipNote)
 	if pw, _ := res["password"].(string); pw != "" {
 		res["message"] = res["message"].(string) + (provisionAccess{password: pw}).note()
+	} else if af, _ := res["access_file"].(string); af != "" {
+		res["message"] = res["message"].(string) + accessFileNote()
 	}
 	return errAnswer(clierrors.Wrap(code,
 		i18n.Tf("VM %s is active, but its public IP was not attached (%v)", "ВМ %s работает, но публичный IP не привязан: %v", vmID, fipErr),
@@ -4920,6 +4923,9 @@ func errAnswer(err error, fields map[string]any) string {
 	if stderrors.As(err, &afe) && afe.path != "" {
 		if _, ok := res["access_file"]; !ok {
 			res["access_file"] = afe.path
+		}
+		if _, ok := res["note"]; !ok {
+			res["note"] = strings.TrimSpace(accessFileNote())
 		}
 	}
 	// A refusal of the platform for a quota carries one machine field for

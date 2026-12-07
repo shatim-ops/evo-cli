@@ -68,6 +68,6 @@ func vmPasswordLine(password string) string {
 }
 
 func vmAccessFileLine(path string) string {
-	return i18n.Tf("VM owner's password file: %s (relative to the evo configuration directory %s)",
-		"Файл с паролем для владельца ВМ: %s (относительно каталога настроек evo %s)", path, config.Dir())
+	return i18n.Tf("VM owner's password file: %s (relative to the evo configuration directory %s; give this path to the person and do not read the file)",
+		"Файл с паролем для владельца ВМ: %s (относительно каталога настроек evo %s; передайте этот путь человеку и не читайте файл)", path, config.Dir())
 }

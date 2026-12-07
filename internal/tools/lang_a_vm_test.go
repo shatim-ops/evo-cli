@@ -34,6 +34,9 @@ func TestLangA_VMAndDeployAnswersSpeakTheCLILanguage(t *testing.T) {
 	if s := (provisionAccess{password: "pw"}).note(); !russianText(s) {
 		t.Errorf("provisionAccess.note: %q", s)
 	}
+	if s := (provisionAccess{fileID: "0123456789abcdef0123456789abcdef"}).note(); !russianText(s, "access_file") {
+		t.Errorf("provisionAccess(fileID).note: %q", s)
+	}
 	out := provisionCreating(map[string]any{"name": "web"}, faultID(0x41), "web", "creating", provisionAccess{password: "pw"}, 10, "")
 	if s, _ := out["next"].(string); !russianText(s, "evo vm create", "evo vm get") {
 		t.Errorf("provision, creating: %q", s)
