@@ -268,7 +268,6 @@ func TestDNSRecordRetryAcrossProcesses(t *testing.T) {
 		}
 		return
 	}
-	const zoneID = "00000000-0000-4000-8000-0000000000a1"
 	for _, visibility := range []string{"public", "private"} {
 		t.Run(visibility, func(t *testing.T) {
 			root := t.TempDir()
