@@ -7,6 +7,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -51,8 +52,8 @@ func TestD13_TargetedDestroyPortRulesInHumanPreview(t *testing.T) {
 	if err := state.Write(path, sf); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"delete rule rule-80 (port 80) in security group " + sg,
-		"keep port 443 in security group " + sg + " (still needed by deployment other)"}
+	want := []string{`delete rule "rule-80" (port 80) in security group "` + sg + `"`,
+		`keep port 443 in security group "` + sg + `" (still needed by deployment other)`}
 	server := parityServers(t).stdio
 	deploy := stdioDetails(t, server, "deploy", map[string]any{})
 	ports, ok := deploy["port_rules"].(map[string]any)
@@ -72,11 +73,15 @@ func TestD13_TargetedDestroyPortRulesInHumanPreview(t *testing.T) {
 				t.Fatalf("D13 targeted destroy dry run: %d, %s", code, errOut)
 			}
 			for _, line := range want {
-				if !strings.Contains(lines, line) {
-					t.Errorf("D13 toolPreview missing %q: %s", line, lines)
+				encoded, err := json.Marshal(line)
+				if err != nil {
+					t.Fatal(err)
 				}
-				if !strings.Contains(out, line) {
-					t.Errorf("D13 human dry run missing %q: %s", line, out)
+				if !strings.Contains(lines, string(encoded)) {
+					t.Errorf("D13 toolPreview missing %q: %s", encoded, lines)
+				}
+				if !strings.Contains(out, string(encoded)) {
+					t.Errorf("D13 human dry run missing %q: %s", encoded, out)
 				}
 			}
 		})

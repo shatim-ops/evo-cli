@@ -144,6 +144,15 @@ func interfaceSubnet(in *provision.Interface) map[string]any {
 	return map[string]any{"id": in.Subnet.ID, "name": in.Subnet.Name, "cidr": in.Subnet.Address, "state": in.Subnet.State}
 }
 
+// vmCheckID builds a structured check identifier "<prefix>:<id>".
+// A valid UUID stands bare; any other value from the cloud is quoted.
+func vmCheckID(prefix, id string) string {
+	if isUUID(id) {
+		return prefix + ":" + id
+	}
+	return prefix + ":" + quoteCloud(id)
+}
+
 // vmGroupsOnRows puts the groups and the subnet of each interface of det
 // into its row of the answer, from listed; an interface the list does not
 // name is said in not_checked rather than shown with no groups.
@@ -151,7 +160,7 @@ func vmGroupsOnRows(rows []map[string]any, det *provision.VMDetail, listed map[s
 	for i, in := range det.Interfaces {
 		li := listed[in.ID]
 		if li == nil {
-			missing = append(missing, map[string]any{"check": "security_groups:" + quoteCloud(in.ID), "reason": "not_listed",
+			missing = append(missing, map[string]any{"check": vmCheckID("security_groups", in.ID), "reason": "not_listed",
 				"why": i18n.T("the list of the project's interfaces does not name this interface",
 					"список интерфейсов проекта не называет этот интерфейс")})
 			continue
@@ -174,16 +183,16 @@ func vmDiagnosis(ctx context.Context, eng *engine.Engine, det *provision.VMDetai
 	hasPrimaryAddress := false
 	for _, in := range det.Interfaces {
 		name := i18n.Tf("interface %s", "интерфейс %s", quoteCloud(cmpName(in.Name, in.ID)))
-		checks = append(checks, stateCheck("interface_state:"+quoteCloud(in.ID), "interface", name, in.State))
+		checks = append(checks, stateCheck(vmCheckID("interface_state", in.ID), "interface", name, in.State))
 		if in.Primary && in.IPAddress != "" {
 			hasPrimaryAddress = true
 		}
 		if in.FloatingIP != nil && in.FloatingIP.ID != "" {
-			checks = append(checks, stateCheck("public_address_state:"+quoteCloud(in.FloatingIP.ID), "floating_ip",
+			checks = append(checks, stateCheck(vmCheckID("public_address_state", in.FloatingIP.ID), "floating_ip",
 				i18n.Tf("public address %s", "публичный адрес %s", in.FloatingIP.IPAddress), in.FloatingIP.State))
 		}
 		if li := listed[in.ID]; li != nil && li.Subnet != nil && li.Subnet.ID != "" {
-			checks = append(checks, stateCheck("subnet_state:"+quoteCloud(li.Subnet.ID), "subnet",
+			checks = append(checks, stateCheck(vmCheckID("subnet_state", li.Subnet.ID), "subnet",
 				i18n.Tf("subnet %s", "подсеть %s", quoteCloud(cmpName(li.Subnet.Name, li.Subnet.ID))), li.Subnet.State))
 		}
 	}
@@ -214,12 +223,12 @@ func vmDiagnosis(ctx context.Context, eng *engine.Engine, det *provision.VMDetai
 	var internet, port22 []map[string]any
 	for _, g := range order {
 		name := cmpName(g.Name, g.ID)
-		checks = append(checks, stateCheck("group_state:"+quoteCloud(g.ID), "security_group",
+		checks = append(checks, stateCheck(vmCheckID("group_state", g.ID), "security_group",
 			i18n.Tf("security group %s", "группа безопасности %s", quoteCloud(name)), g.State))
 		row := map[string]any{"id": g.ID, "name": g.Name, "state": g.State}
 		rules, err := eng.Cloud.ListSecurityGroupRules(ctx, g.ID)
 		if err != nil {
-			missing = append(missing, notChecked("rules:"+quoteCloud(g.ID), err))
+			missing = append(missing, notChecked(vmCheckID("rules", g.ID), err))
 			groups = append(groups, row)
 			continue
 		}

@@ -228,7 +228,7 @@ func TestAudit_DestroyPreviewNamesTarget(t *testing.T) {
 		if f, _ := m["floating_ip"].(string); strings.Contains(f, "released:") && !strings.Contains(f, "will be released:") {
 			t.Errorf("%v: preview uses past tense: %q", args, f)
 		}
-		if msg, _ := m["message"].(string); !strings.Contains(msg, `"web" (0000a1a1-0000-4000-8000-000000000001) in zone "ru.AZ-2"`) {
+		if msg, _ := m["message"].(string); !strings.Contains(msg, `"web" ("0000a1a1-0000-4000-8000-000000000001") in zone "ru.AZ-2"`) {
 			t.Errorf("%v: message = %q", args, msg)
 		}
 		if m["project_id"] != "p" || !strings.Contains(text, "release_ip=true") {
@@ -275,7 +275,8 @@ func TestAudit_DestroyAmbiguousName(t *testing.T) {
 	r, _ := targetRegistry(t, cloud)
 	for _, confirmed := range []bool{false, true} {
 		m, text, isErr := callNamed(t, r, "destroy", map[string]any{"name": "web", "confirmed": confirmed})
-		if !isErr || m["reason"] != "USAGE" || !strings.Contains(text, "0000a1a1-0000-4000-8000-00000000000a (zone ru.AZ-1)") || !strings.Contains(text, "0000a1a1-0000-4000-8000-00000000000b (zone ru.AZ-2)") {
+		errText, _ := m["error"].(string)
+		if !isErr || m["reason"] != "USAGE" || !strings.Contains(errText, `"0000a1a1-0000-4000-8000-00000000000a" (zone ru.AZ-1)`) || !strings.Contains(errText, `"0000a1a1-0000-4000-8000-00000000000b" (zone ru.AZ-2)`) {
 			t.Fatalf("confirmed=%v: %s", confirmed, text)
 		}
 		if c, _ := m["candidates"].([]any); len(c) != 2 {
