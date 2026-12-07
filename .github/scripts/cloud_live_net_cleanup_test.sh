@@ -79,6 +79,8 @@ evo() {
 		*' open_ports '*)
 			if [ -e "$FAKE_DIR/$group-rule" ]; then
 				answer=$(printf '{"security_group_id":"%s-sg","created_rules":[],"already_open":["18085"]}' "$group")
+				[ ! -f "$FAKE_DIR/omit-repeat-open-sg-id" ] || answer=$(jq -c 'del(.security_group_id)' <<<"$answer")
+				[ ! -f "$FAKE_DIR/omit-repeat-open-created" ] || answer=$(jq -c 'del(.created_rules)' <<<"$answer")
 			else
 				answer=$(printf '{"security_group_id":"%s-sg","created_rules":[{"id":"%s-rule","port":18085}],"opened":["18085"]}' "$group" "$group")
 				[ ! -f "$FAKE_DIR/omit-open-sg-id" ] || answer=$(jq -c 'del(.security_group_id)' <<<"$answer")
@@ -94,6 +96,8 @@ evo() {
 				[ ! -f "$FAKE_DIR/omit-close-deleted" ] || answer=$(jq -c 'del(.deleted_rules)' <<<"$answer")
 			else
 				answer=$(printf '{"security_group_id":"%s-sg","deleted_rules":[],"status":"already_deleted"}' "$group")
+				[ ! -f "$FAKE_DIR/omit-repeat-close-sg-id" ] || answer=$(jq -c 'del(.security_group_id)' <<<"$answer")
+				[ ! -f "$FAKE_DIR/omit-repeat-close-deleted" ] || answer=$(jq -c 'del(.deleted_rules)' <<<"$answer")
 			fi
 			case " $* " in *' --yes '*) rm -f "$FAKE_DIR/$group-rule" ;; esac
 			printf '%s\n' "$answer" >"$FAKE_DIR/close_ports.0.json"
@@ -336,7 +340,8 @@ check_actions ''
 
 # Граница HTTP без ETag: отказ сервера (HTTP 409) при DELETE, сбой повторного
 # чтения правил, подмена ID в квитанции на чужую группу и привязанная группа
-# завершают уборку с ошибкой и оставляют группу с правилами нетронутыми.
+# завершают уборку с ошибкой и оставляют саму группу и чужие правила
+# нетронутыми.
 world delete_409
 net_steps interrupted net_create_group test-zone >"$FAKE_DIR/out" 2>&1
 touch "$FAKE_DIR/delete-sg-409"
@@ -346,6 +351,8 @@ fi
 [ -f "$FAKE_DIR/own-sg" ] || { echo 'HTTP 409: группа не должна удаляться'; exit 1; }
 check_actions "$own_group_delete"$'\n'
 
+# Своё правило прогона (и маршрут) уже удалены по точным ID до второго чтения;
+# при HTTP 500 на повторном чтении сама группа и чужие правила остаются нетронутыми.
 world second_rules_500
 net_steps interrupted create_receipts >"$FAKE_DIR/out" 2>&1
 touch "$FAKE_DIR/fail-second-rules-get"
@@ -373,8 +380,10 @@ fi
 check_actions ''
 
 # Отсутствие security_group_id, created_rules или deleted_rules в ответах
-# open_ports/close_ports должно проваливать net_ports без эвристики по порту.
-for omit_case in omit-open-sg-id omit-open-created omit-close-sg-id omit-close-deleted; do
+# open_ports/close_ports (включая повторные вызовы) должно проваливать
+# net_ports без эвристики по порту и без подстановки пустого массива.
+for omit_case in omit-open-sg-id omit-open-created omit-repeat-open-sg-id omit-repeat-open-created \
+	omit-close-sg-id omit-close-deleted omit-repeat-close-sg-id omit-repeat-close-deleted; do
 	world "$omit_case"
 	touch "$FAKE_DIR/$omit_case"
 	if net_steps normal net_ports test-zone >"$FAKE_DIR/out" 2>&1; then
@@ -385,8 +394,17 @@ for omit_case in omit-open-sg-id omit-open-created omit-close-sg-id omit-close-d
 	omit-open-*)
 		! grep -Fq 'close_ports' "$FAKE_DIR/actions" || { echo "$omit_case: close_ports не должен запускаться"; exit 1; }
 		;;
+	omit-repeat-open-*)
+		[ "$(grep -Fc 'open_ports' "$FAKE_DIR/actions")" = 2 ] || { echo "$omit_case: ждали два вызова open_ports"; exit 1; }
+		grep -Fq 'open_ports повтор' "$FAKE_DIR/out" || { echo "$omit_case: ждали FAIL на повторе open_ports"; exit 1; }
+		! grep -Fq 'close_ports' "$FAKE_DIR/actions" || { echo "$omit_case: close_ports не должен запускаться"; exit 1; }
+		;;
 	omit-close-*)
 		! grep -Fq -- '--dry-run tools call close_ports' "$FAKE_DIR/actions" || { echo "$omit_case: повтор close_ports не должен запускаться"; exit 1; }
+		;;
+	omit-repeat-close-*)
+		grep -Fq -- '--dry-run tools call close_ports' "$FAKE_DIR/actions" || { echo "$omit_case: ждали повтор close_ports"; exit 1; }
+		grep -Fq 'close_ports повтор' "$FAKE_DIR/out" || { echo "$omit_case: ждали FAIL на повторе close_ports"; exit 1; }
 		;;
 	esac
 done
