@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -47,8 +48,10 @@ func TestDeployApply_AVMOfAnotherFolderIsNotAdopted(t *testing.T) {
 	_, dirA := sgRegistry(t, cloud)
 	writeRecords(t, dirA, state.DeploymentRecord{ID: vm.ID, VMID: vm.ID, VMName: vm.Name, Status: "running", CreatedAt: vm.CreatedAt})
 	rB, dirB := sgRegistry(t, cloud)
-	plan := &deployplan.Plan{PlanID: "plan-0123456789ab", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), Product: "wiki",
-		VM: deployplan.VMSpec{Name: "wiki-1"}, Network: deployplan.NetworkSpec{SecurityGroupID: "sg-1"}, Ports: []int{80}}
+	plan := withOwnerSSHKey(&deployplan.Plan{PlanID: "plan-0123456789ab", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), Product: "wiki",
+		VM: deployplan.VMSpec{Name: "wiki-1"}, Network: deployplan.NetworkSpec{SecurityGroupID: "sg-1"}, Ports: []int{80},
+		MetaFields: []string{"linux_password"}})
+	t.Setenv("CLOUDRU_CONFIG_DIR", filepath.Join(t.TempDir(), "evo"))
 	if err := deployplan.Save(dirB, plan); err != nil {
 		t.Fatal(err)
 	}

@@ -4,7 +4,7 @@
 
 // Package deployplan implements the two-phase deploy used by the MCP wizard:
 // Resolve() turns a request (auto or manual) into a fully-resolved, costed Plan
-// without creating anything, and ApplyWithTimeout() executes a previously-saved Plan.
+// without creating anything, and ApplyWithOptions() executes a previously-saved Plan.
 //
 // Plans are persisted to disk so deploy_plan and deploy_apply survive across
 // separate MCP tool calls (and even an MCP server restart). Plans never contain
@@ -131,6 +131,14 @@ type Plan struct {
 	MetaFields  []string          `json:"meta_fields,omitempty"` // image_metadata password fields generated at apply (older plans: also name/hostname/public_key)
 	MetaStatic  map[string]string `json:"meta_static,omitempty"` // image_metadata fields sent verbatim (no generated password; the caller's image_metadata values as given)
 	PublicKey   string            `json:"public_key,omitempty"`  // user public key (safe to persist)
+	// Access provenance persisted at plan time (no secrets).
+	CallerSSHKey       bool     `json:"caller_ssh_key,omitempty"`
+	SSHKeyFingerprint  string   `json:"ssh_key_fingerprint,omitempty"`
+	SSHKeyFields       []string `json:"ssh_key_fields,omitempty"`
+	MetaSchemaVerified bool     `json:"meta_schema_verified,omitempty"`
+	CallerMetaKey      bool     `json:"caller_meta_key,omitempty"`
+	CallerMetaPassword bool     `json:"caller_meta_password,omitempty"`
+	SensitiveFields    []string `json:"sensitive_fields,omitempty"`
 	// UserKeysHash is the hash of the keys of .evo/user_authorized_keys the
 	// plan showed (user_ssh_keys): deploy_apply appends the keys it reads
 	// then only when they are these (R-68, as compose_hash for deploy).

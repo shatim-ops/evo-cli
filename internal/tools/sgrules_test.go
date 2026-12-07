@@ -136,8 +136,10 @@ func TestDeployApply_AdoptKeepsRecordedRules(t *testing.T) {
 	writeRecords(t, dir, state.DeploymentRecord{ID: "0000a1a1-0000-4000-8000-000000000001", VMID: "0000a1a1-0000-4000-8000-000000000001", Status: "running", SecurityGroupID: "sg-1",
 		SecurityGroupPorts: []string{"80/tcp"}, OpenedRules: []state.SGRule{{ID: "rule-80", SecurityGroupID: "sg-1", Port: "80/tcp"}},
 		CreatedAt: created})
-	plan := &deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour), Product: "wiki",
-		VM: deployplan.VMSpec{Name: "wiki-1"}, Network: deployplan.NetworkSpec{SecurityGroupID: "sg-1"}, Ports: []int{80}}
+	t.Setenv("CLOUDRU_CONFIG_DIR", filepath.Join(t.TempDir(), "evo"))
+	plan := withOwnerSSHKey(&deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour), Product: "wiki",
+		VM: deployplan.VMSpec{Name: "wiki-1"}, Network: deployplan.NetworkSpec{SecurityGroupID: "sg-1"}, Ports: []int{80},
+		MetaFields: []string{"linux_password"}})
 	if err := deployplan.Save(dir, plan); err != nil {
 		t.Fatal(err)
 	}
@@ -187,8 +189,10 @@ func TestDeployApply_StateNotWritable_NamesVMAndKeepsPlan(t *testing.T) {
 	if err := os.WriteFile(state.DefaultPath(dir), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	plan := &deployplan.Plan{PlanID: "plan-0123456789ab", CreatedAt: time.Now().Add(-time.Minute), ExpiresAt: time.Now().Add(time.Hour), Product: "wiki",
-		VM: deployplan.VMSpec{Name: "wiki-1"}, Network: deployplan.NetworkSpec{SecurityGroupID: "sg-1"}}
+	t.Setenv("CLOUDRU_CONFIG_DIR", filepath.Join(t.TempDir(), "evo"))
+	plan := withOwnerSSHKey(&deployplan.Plan{PlanID: "plan-0123456789ab", CreatedAt: time.Now().Add(-time.Minute), ExpiresAt: time.Now().Add(time.Hour), Product: "wiki",
+		VM: deployplan.VMSpec{Name: "wiki-1"}, Network: deployplan.NetworkSpec{SecurityGroupID: "sg-1"},
+		MetaFields: []string{"linux_password"}})
 	if err := deployplan.Save(dir, plan); err != nil {
 		t.Fatal(err)
 	}

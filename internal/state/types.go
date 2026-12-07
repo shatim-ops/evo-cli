@@ -103,6 +103,7 @@ type DeploymentRecord struct {
 
 	vmAccessID     string
 	vmAccessIntent string
+	vmAccessPlanID string
 }
 
 // RuleScanReceipt identifies the project and principal of an unfinished search.
@@ -177,6 +178,7 @@ type File struct {
 	LostFloatingIPs []LostFloatingIP `json:"lost_floating_ips,omitempty"`
 
 	pendingAccess map[string]accessAttempt
+	pendingDeploy map[string]deployAttempt
 }
 
 // LostFloatingIP records a create that may have reached the cloud.

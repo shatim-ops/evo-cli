@@ -115,7 +115,7 @@ func TestD68_DeployPortPlanInCardAndOutsideApply(t *testing.T) {
 	if err != nil || strings.Contains(string(list), "port_rules") {
 		t.Fatalf("D68 port_rules in tools/list: %v", err)
 	}
-	plan := faultPlan()
+	plan := withOwnerSSHKey(faultPlan())
 	if err := deployplan.Save(dir, plan); err != nil {
 		t.Fatal(err)
 	}

@@ -25,6 +25,38 @@ func recordProvisionAccess(ctx context.Context, eng *engine.Engine, project, nam
 	})
 }
 
+func recordDeployAccess(ctx context.Context, eng *engine.Engine, project, name, planID, id, description string) error {
+	var intentID string
+	if c, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && c.hasOpen {
+		intentID = c.open.ID
+	}
+	return state.Update(state.DefaultPath(eng.StateDir), stateLockWait, func(sf *state.File) error {
+		sf.NoteDeployVMAccess(id, project, name, planID, intentID, description, eng.Maker())
+		return nil
+	})
+}
+
+func recordDeployAttempt(ctx context.Context, eng *engine.Engine, project, name, planID, description string) error {
+	var intentID string
+	if c, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && c.hasOpen {
+		intentID = c.open.ID
+	}
+	return state.Update(state.DefaultPath(eng.StateDir), stateLockWait, func(sf *state.File) error {
+		sf.NoteDeployAttempt(project, name, planID, intentID, description, eng.Maker())
+		return nil
+	})
+}
+
+func forgetDeployAttempt(root, description string) {
+	if description == "" {
+		return
+	}
+	_ = state.Update(state.DefaultPath(root), stateLockWait, func(sf *state.File) error {
+		sf.ForgetDeployAttempt(description)
+		return nil
+	})
+}
+
 func forgetProvisionAccess(root, id string) error {
 	return state.Update(state.DefaultPath(root), stateLockWait, func(sf *state.File) error {
 		sf.ForgetVMAccess(id)
@@ -43,7 +75,7 @@ func (r *Registry) provisionAccessNote(a state.VMAccessLocation) string {
 
 // Return only receipts for this intent and the principal checking its project.
 func (r *Registry) pendingAccessHint(in intent.Intent, checked *engine.Engine) string {
-	if in.ID == "" || in.ProjectID == "" || checked == nil || in.Tool != "provision" || !r.admitRecordProject(in.ProjectID) {
+	if in.ID == "" || in.ProjectID == "" || checked == nil || (in.Tool != "provision" && in.Tool != "deploy_apply") || !r.admitRecordProject(in.ProjectID) {
 		return ""
 	}
 	root, ok := r.stateDir()

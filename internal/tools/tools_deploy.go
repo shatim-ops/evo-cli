@@ -7,6 +7,7 @@ package tools
 import (
 	"cmp"
 	"context"
+	crand "crypto/rand"
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -84,7 +86,7 @@ func (s *Registry) loadCallPlan(tool, planID, explicitProject string) (*deploypl
 	}
 	plan, err := deployplan.LoadFor(dir, planID, admit)
 	if err != nil && tool == "deploy_apply" && deployplan.Gone(dir, planID) {
-		if applied := appliedPlan(dir, planID, admit); applied != nil {
+		if applied := s.appliedPlan(dir, planID, admit, nil); applied != nil {
 			return nil, applied
 		}
 	}
@@ -131,6 +133,17 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 			return errResult(lErr), true
 		}
 		params = bp.SourceParams
+		// Never inherit CallerSSHKey from an auto-populated local deploy key or
+		// a plan written before explicit key provenance existed.
+		if !bp.CallerSSHKey {
+			params.CallerSSHKey = false
+			params.SSHKey = ""
+		} else {
+			params.CallerSSHKey = true
+			if params.SSHKey == "" {
+				params.SSHKey = bp.PublicKey
+			}
+		}
 	} else {
 		params.ExternalIP = true // default for a fresh plan
 	}
@@ -148,7 +161,26 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 	overlayString(args, "image", &params.Image)
 	overlayString(args, "disk_type", &params.DiskType)
 	overlayString(args, "login", &params.Login)
-	overlayString(args, "ssh_key", &params.SSHKey)
+	if _, ok := args["ssh_key"]; ok {
+		rawKey := stringArg(args, "ssh_key")
+		if rawKey == "" {
+			params.SSHKey = ""
+			params.CallerSSHKey = false
+		} else {
+			validKey, err := deployplan.ParseOwnerPublicKey(rawKey)
+			if err != nil {
+				return errResult(err), true
+			}
+			params.SSHKey = validKey
+			params.CallerSSHKey = true
+		}
+	} else if params.CallerSSHKey {
+		validKey, err := deployplan.ParseOwnerPublicKey(params.SSHKey)
+		if err != nil {
+			return errResult(err), true
+		}
+		params.SSHKey = validKey
+	}
 	if v, ok := args["external_ip"].(bool); ok {
 		params.ExternalIP = v
 	}
@@ -164,26 +196,23 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 		params.Meta = meta
 	}
 
-	// Default to the AGENT's deploy key so the agent can SSH in to install
-	// software (the image is pubkey-only; password SSH is disabled). The
-	// the user's own key is added to authorized_keys post-install (see SKILL).
-	// An explicit ssh_key arg overrides this.
-	//
-	// A read-only server writes nothing for a plan nobody may apply there
-	// (B12-9): it makes no key (the plan is for the deploy key all the
-	// same, KeyLater) and saves no plan, so it hands out no plan_id.
-	deployKey := params.SSHKey == ""
+	// Keep the caller's own SourceParams separate from the server's local
+	// deploy key so patching via base_plan_id never turns a local key into
+	// an explicit caller key.
+	sourceParams := params
+	deployKey := !params.CallerSSHKey && params.SSHKey == ""
+	resolvedParams := params
 	switch {
 	case deployKey && s.readOnly:
-		params.KeyLater = true
+		resolvedParams.KeyLater = true
 	case deployKey:
 		if err := eng.EnsureSSHKey(); err != nil {
 			return errResult(err), true
 		}
-		params.SSHKey = eng.SSHPubKey
+		resolvedParams.SSHKey = eng.SSHPubKey
 	}
 
-	resolved, err := planDefaults(ctx, eng, params)
+	resolved, err := planDefaults(ctx, eng, resolvedParams)
 	if err != nil {
 		return errResult(err), true
 	}
@@ -199,7 +228,7 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 	// A patch (base_plan_id) starts from what the caller asked, not from
 	// the defaults filled in: "cpu: 4" on top of a configured flavor must
 	// size anew.
-	plan.SourceParams = params
+	plan.SourceParams = sourceParams
 
 	apply := i18n.T("On explicit approval, call deploy_apply with this plan_id and confirmed=true.",
 		"После явного согласия примените план: evo deploy apply с plan_id этого плана.")
@@ -222,7 +251,7 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 	}
 	// deploy_apply appends these to authorized_keys of the VM: the user
 	// approves them with the plan.
-	if deployKey || params.SSHKey == eng.SSHPubKey {
+	if deployKey {
 		if keys, rejected, keysFile := loadUserKeyLines(eng.StateDir); len(keys)+len(rejected) > 0 {
 			plan.UserKeysHash = userKeysHash(keys)
 			view["user_ssh_keys"] = describeUserKeys(keys, rejected)
@@ -292,13 +321,18 @@ func overlayInt(args map[string]any, key string, dst *int) {
 // recordDeploymentFor records the VM of a deploy_apply in the local state, so
 // status, list and destroy work on it. Best effort, as before: the answer
 // names the VM either way.
-func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state.Maker, plan *deployplan.Plan, res *deployplan.ApplyResult, status string) error {
+func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state.Maker, plan *deployplan.Plan, res *deployplan.ApplyResult, status string, accessID ...string) error {
+	var fileID string
+	if len(accessID) > 0 {
+		fileID = accessID[0]
+	}
 	return state.Update(state.DefaultPath(stateDir), stateLockWait, func(sf *state.File) error {
 		now := time.Now()
 		rec := state.DeploymentRecord{
 			ID:           res.VMID,
 			VMID:         res.VMID,
 			VMIP:         res.PublicIP,
+			VMName:       plan.VM.Name,
 			FloatingIPID: res.FloatingIPID,
 			CreatedBy:    maker,
 			ProjectID:    plan.ProjectID,
@@ -325,6 +359,9 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 		}
 		// An adopted VM opens nothing now: the rules an earlier apply
 		// created stay with it, so destroy still deletes them.
+		var preserveRuleOwner bool
+		var oldRuleOwner *state.Maker
+		var oldRuleProject string
 		if old := sf.FindDeployment(res.VMID); old != nil {
 			if admits != nil && !admits(old.ProjectID) {
 				return clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Cannot update the saved deployment.", "Не удалось обновить сохранённое развёртывание."), "")
@@ -334,8 +371,12 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 					return clierrors.New(clierrors.CodeConfigInvalid, i18n.T("The saved port rules belong to another VM or project.", "Сохранённые правила портов относятся к другой ВМ или проекту."), "")
 				}
 				// An apply retry does not change who opened the saved rules
-				// or establish the missing project of a legacy receipt.
-				rec.CreatedBy, rec.ProjectID = old.CreatedBy, old.ProjectID
+				// or establish the missing project of a legacy receipt. Keep
+				// the caller's CreatedBy until after UpsertDeployment so
+				// PreserveVMAccessFrom can verify the caller principal and
+				// keep any existing VM access binding and pending receipts.
+				preserveRuleOwner = true
+				oldRuleOwner, oldRuleProject = old.CreatedBy, old.ProjectID
 			}
 			rec.CreatedAt = old.CreatedAt
 			// A retry that could not read the VM's interface returns no
@@ -354,7 +395,18 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			rec.SecurityGroupPorts = mergeStrings(old.SecurityGroupPorts, rec.SecurityGroupPorts)
 			rec.OpenedRules = mergeRules(old.OpenedRules, rec.OpenedRules)
 		}
+		if fileID != "" {
+			sameRuleOwner, knownRuleOwner := oldRuleOwner.MatchRuleOwner(rec.CreatedBy)
+			if !preserveRuleOwner || (sameRuleOwner && knownRuleOwner && oldRuleProject == rec.ProjectID) {
+				rec.SetDeployVMAccessID(fileID, plan.PlanID)
+			}
+		}
 		sf.UpsertDeployment(rec)
+		if preserveRuleOwner {
+			if saved := sf.FindDeployment(res.VMID); saved != nil {
+				saved.CreatedBy, saved.ProjectID = oldRuleOwner, oldRuleProject
+			}
+		}
 		// A lost request stays open until this apply identifies the address of
 		// that same attempt. An unrelated address on the VM closes no receipt.
 		switch {
@@ -374,6 +426,76 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 		}
 		return nil
 	})
+}
+
+// deployPlanDelivery decides how the owner can reach a VM created from plan
+// using the actual engine, final image metadata and delivery audience.
+func deployPlanDelivery(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan) (passwordDelivery, images.Result, bool, error) {
+	mode := vmAccessModeForConfig(ctx, eng.Config)
+	passwordFields := deployplan.PlanPasswordFields(plan)
+	filled := images.Result{
+		PasswordFields: passwordFields,
+		Sensitive:      append([]string(nil), plan.SensitiveFields...),
+	}
+	for _, f := range passwordFields {
+		if !slices.Contains(filled.Sensitive, f) {
+			filled.Sensitive = append(filled.Sensitive, f)
+		}
+	}
+
+	// Verified owner SSH key: requires verified image schema, explicit origin,
+	// concrete key field in final metadata, valid OpenSSH key and matching fingerprint.
+	if plan.MetaSchemaVerified && (plan.CallerSSHKey || plan.CallerMetaKey) && len(plan.SSHKeyFields) > 0 && plan.SSHKeyFingerprint != "" {
+		for _, kf := range plan.SSHKeyFields {
+			val := plan.MetaStatic[kf]
+			if val == "" {
+				continue
+			}
+			if plan.CallerSSHKey && !plan.CallerMetaKey && (plan.PublicKey == "" || val != plan.PublicKey) {
+				continue
+			}
+			if validKey, err := deployplan.ParseOwnerPublicKey(val); err == nil && deployplan.KeyFingerprint(validKey) == plan.SSHKeyFingerprint {
+				filled.CallerKey = true
+				break
+			}
+		}
+	}
+	if plan.MetaSchemaVerified && plan.CallerMetaPassword {
+		filled.CallerPassword = true
+	}
+
+	if mode == VMAccessHTTP && !filled.CallerKey {
+		return noPassword, filled, false, clierrors.New(clierrors.CodeConfigInvalid,
+			i18n.T("the owner needs access to the VM from outside the HTTP server", "владельцу нужен доступ к ВМ за пределами HTTP-сервера"),
+			i18n.T("Run deploy_plan with your public SSH key in ssh_key or an image_metadata public-key field, or run deploy_apply locally.",
+				"Постройте план через deploy_plan со своим публичным SSH-ключом в ssh_key или ключевом поле image_metadata либо выполните deploy_apply локально."))
+	}
+	// Local server deploy key present in the final VM metadata.
+	localKey := false
+	if eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey {
+		if plan.MetaSchemaVerified {
+			for _, kf := range plan.SSHKeyFields {
+				if plan.MetaStatic[kf] == eng.SSHPubKey {
+					localKey = true
+					break
+				}
+			}
+		} else if plan.MetaStatic["public_key"] == eng.SSHPubKey || plan.MetaStatic["ssh_key"] == eng.SSHPubKey || plan.MetaStatic["ssh_public_key"] == eng.SSHPubKey || slices.Contains(plan.MetaFields, "public_key") {
+			localKey = true
+		}
+	}
+
+	// Legacy local plan with an explicit valid public key (never sufficient over HTTP).
+	if mode != VMAccessHTTP && !plan.MetaSchemaVerified && !filled.CallerKey && plan.PublicKey != "" && plan.PublicKey != eng.SSHPubKey {
+		if plan.MetaStatic["public_key"] == plan.PublicKey || slices.Contains(plan.MetaFields, "public_key") {
+			if _, err := deployplan.ParseOwnerPublicKey(plan.PublicKey); err == nil {
+				filled.CallerKey = true
+			}
+		}
+	}
+
+	delivery, err := deliveryFor(mode, filled, localKey, !plan.Network.FloatingIP)
+	return delivery, filled, localKey, err
 }
 
 // stateLockWait is how long an MCP tool waits for a CLI deploy or destroy in
@@ -408,7 +530,7 @@ func (s *Registry) planDeployApply(ctx context.Context, args map[string]any) (*P
 		// Only a plan that is gone: one that is there and expired or
 		// corrupt keeps Load's own words («Риск», conclusion 131, К1).
 		if deployplan.Gone(eng.StateDir, planID) {
-			if applied := appliedPlan(eng.StateDir, planID); applied != nil {
+			if applied := s.appliedPlan(eng.StateDir, planID, nil, eng); applied != nil {
 				return nil, applied
 			}
 		}
@@ -422,26 +544,38 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	if err := s.continuedVM(ctx, "deploy_apply", args, plan.VM.Name); err != nil {
 		return nil, err
 	}
+	mode := vmAccessModeForConfig(ctx, eng.Config)
 	// The keys deploy_apply appends are the ones the plan showed (R-68):
 	// a key added since gets no SSH login nobody saw — refused before
 	// anything is written, as deploy refuses a compose file changed since
 	// its consent.
-	if err := eng.EnsureSSHKey(); err != nil {
+	if mode != VMAccessHTTP {
+		if err := eng.EnsureSSHKey(); err != nil {
+			return nil, err
+		}
+	}
+	delivery, _, _, err := deployPlanDelivery(ctx, eng, plan)
+	if err != nil {
 		return nil, err
+	}
+	if delivery == passwordFile {
+		if err := config.CheckVMAccess(); err != nil {
+			return nil, err
+		}
 	}
 	// The keys read here are the ones appended after the create: the file
 	// is not read again, so a key written while the VM is made gets no
 	// login either («Риск», conclusion 76).
 	var approvedKeys []string
 	approvedFile := ""
-	if plan.PublicKey == eng.SSHPubKey {
+	if !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey {
 		approvedKeys, approvedFile = loadUserKeys(eng.StateDir)
 		if userKeysHash(approvedKeys) != plan.UserKeysHash {
 			return nil, errUserKeysChangedSincePlan(plan.PlanID)
 		}
 	}
 	preview := engine.PlanPreview(plan)
-	preview.Add("ssh_public_key", describeVMKey(plan.PublicKey, plan.PublicKey == eng.SSHPubKey))
+	preview.Add("ssh_public_key", describeVMKey(plan.PublicKey, !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey))
 	if len(approvedKeys) > 0 {
 		preview.Add("user_ssh_public_keys", userKeyNames(approvedKeys))
 	}
@@ -500,10 +634,20 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 			return errResult(err), true
 		}
 	}
+	// Re-verify the actual plan and access delivery under the apply lock.
+	delivery, _, localKey, err := deployPlanDelivery(ctx, eng, plan)
+	if err != nil {
+		return errResult(err), true
+	}
+	if delivery == passwordFile {
+		if err := config.CheckVMAccess(); err != nil {
+			return errResult(err), true
+		}
+	}
 	// The person at the CLI, and an MCP client that asked, see the stages
 	// as they go, in the words of deploy (Caller.Progress, WithProgress).
 	pp, _ := progressOf(ctx)
-	show := &deployplan.Progress{OperatorSSH: s.projectBound && plan.PublicKey == eng.SSHPubKey, P: pp, Wait: eng.VMWaitLine(pp), Ports: func(r sgrules.OpenResult, rec *state.DeploymentRecord) {
+	show := &deployplan.Progress{OperatorSSH: s.projectBound && localKey, P: pp, Wait: eng.VMWaitLine(pp), Ports: func(r sgrules.OpenResult, rec *state.DeploymentRecord) {
 		engine.ShowOpenedPorts(pp, r, rec, cmp.Or(rec.SecurityGroupName, rec.SecurityGroupID))
 	}}
 	// The wait of an MCP call ends with its budget, of wait=false at once
@@ -514,7 +658,7 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 		until = time.Now().Add(left)
 	}
 	populatePlanState(eng, plan)
-	return s.applyDeployPlan(ctx, eng, plan, approvedKeys, approvedFile, until, show)
+	return s.applyDeployPlan(ctx, eng, plan, approvedKeys, approvedFile, until, show, localKey)
 }
 
 // populatePlanState binds adoption and floating IP recovery to the same snapshot.
@@ -535,30 +679,195 @@ func populatePlanState(eng *engine.Engine, plan *deployplan.Plan) {
 	}
 }
 
-func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, approvedKeys []string, approvedFile string, until time.Time, show *deployplan.Progress) (string, bool) {
+func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, approvedKeys []string, approvedFile string, until time.Time, show *deployplan.Progress, localKey bool) (answer string, failed bool) {
 	planID := plan.PlanID
-	res, err := deployplan.ApplyWithTimeout(ctx, eng.Cloud, plan, eng.VMPollTimeout(), until, show)
+	var access provisionAccess
+	var accessFile *config.VMAccess
+	removeFile := true
+	var recordedAttempt string
+	earlySaveFailed := false
+
+	defer func() {
+		if accessFile == nil {
+			return
+		}
+		err := accessFile.Finish(removeFile)
+		if err == nil && removeFile {
+			err = forgetProvisionAccess(eng.StateDir, accessFile.ID)
+		}
+		if err != nil {
+			answer = withAccessCleanupWarning(answer)
+		}
+	}()
+
+	onAccepted := func(vmID string) error {
+		recErr := recordAcceptedVM(ctx, vmID)
+		stateErr := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, &deployplan.ApplyResult{VMID: vmID, Status: "creating"}, "creating", access.fileID)
+		if stateErr == nil && recordedAttempt != "" {
+			forgetDeployAttempt(eng.StateDir, recordedAttempt)
+			recordedAttempt = ""
+		}
+		if recErr != nil || stateErr != nil {
+			earlySaveFailed = true
+			if s.projectBound {
+				return clierrors.New(clierrors.CodeConfigInvalid,
+					i18n.T("The VM was created and is billed, but its deployment record could not be saved.", "ВМ создана и оплачивается. Не удалось сохранить запись о развёртывании."),
+					i18n.T("Ask the server operator to restore write access and retry deploy_apply with the same plan_id.", "Попросите оператора сервера восстановить права записи и повторите deploy_apply с тем же plan_id."))
+			}
+			cause := stateErr
+			if cause == nil {
+				cause = recErr
+			}
+			return fmt.Errorf(i18n.T("VM %s was created, but its recovery state could not be saved (%w); it is billed — call deploy_apply again with the same plan_id once the state is writable, whether to delete it instead (destroy vm_id %s, or the Cloud.ru console) — ask the person",
+				"ВМ %s создана, но не удалось сохранить её состояние для восстановления (%w); она оплачивается — повторите deploy_apply с тем же plan_id, когда каталог состояния станет доступен на запись; удалять ли её (destroy vm_id %s или в консоли Cloud.ru) — спросите человека"), quoteCloud(vmID), cause, quoteCloud(vmID))
+		}
+		return nil
+	}
+
+	// Reconcile any unresolved earlier deploy_apply attempt for this plan first:
+	// never send a new POST or bind a namesake while its outcome is still unknown.
+	var res *deployplan.ApplyResult
+	var err error
+	var pendingAttempts []state.DeployAccessAttempt
+	if sf := eng.DeploymentView; sf != nil {
+		pendingAttempts = sf.PendingDeployAttempts(plan.ProjectID, planID)
+	} else if sf, rerr := state.Read(state.DefaultPath(eng.StateDir)); rerr == nil {
+		pendingAttempts = sf.PendingDeployAttempts(plan.ProjectID, planID)
+	}
+	if len(pendingAttempts) > 0 {
+		makerOwner := eng.Maker().VMAccessOwner()
+		var matched *provision.VM
+		var matchedAttempt state.DeployAccessAttempt
+		for _, a := range pendingAttempts {
+			found := provision.FindCreatedVM(eng.Cloud, plan.ProjectID, plan.VM.Name, plan.CreatedAt, a.Description)
+			if found != nil && deployplan.ValidCreatedVMID(found.ID, plan) {
+				matched = found
+				matchedAttempt = a
+				break
+			}
+		}
+		if matched == nil {
+			for _, a := range pendingAttempts {
+				if a.ID != "" && a.Owner != "" && a.Owner == makerOwner {
+					access.fileID = a.ID
+					break
+				}
+			}
+			unk := clierrors.New(clierrors.CodeAPIError,
+				i18n.T("the previous VM creation attempt for this plan still has an unknown outcome", "результат предыдущей попытки создания ВМ по этому плану всё ещё неизвестен"),
+				i18n.T("Check the VM list before retrying deploy_apply with this plan_id. No new VM was requested.", "Проверьте список ВМ перед повторным deploy_apply с этим plan_id. Новый запрос создания не отправлялся."))
+			return errAnswer(unk, access.fields(map[string]any{"plan_id": planID})), true
+		}
+		if matchedAttempt.ID != "" && matchedAttempt.Owner != "" && matchedAttempt.Owner == makerOwner {
+			access.fileID = matchedAttempt.ID
+		}
+		recordedAttempt = matchedAttempt.Description
+		if accErr := onAccepted(matched.ID); accErr != nil {
+			return errAnswer(accErr, access.fields(map[string]any{"vm_id": matched.ID, "plan_id": planID})), true
+		}
+		res, err = deployplan.ApplyWithOptions(ctx, eng.Cloud, plan, eng.VMPollTimeout(), until, show, deployplan.ApplyOptions{
+			Adopted:      matched,
+			AdoptNote:    "VM of the earlier apply attempt was found — finishing it (idempotent), nothing recreated",
+			PollInterval: eng.Timings.VMPollInterval,
+		})
+	} else {
+		res, err = deployplan.ApplyWithOptions(ctx, eng.Cloud, plan, eng.VMPollTimeout(), until, show, deployplan.ApplyOptions{
+			BeforeCreate: func() (string, string, error) {
+				delivery, filled, _, derr := deployPlanDelivery(ctx, eng, plan)
+				if derr != nil {
+					return "", "", derr
+				}
+				password := ""
+				if len(filled.PasswordFields) > 0 {
+					password = deployplan.GeneratePassword(16)
+				}
+				reqDesc := "evo-vm-" + crand.Text()
+				switch delivery {
+				case personalPassword:
+					access.password = password
+				case passwordFile:
+					file, ferr := config.CreateVMAccess(password)
+					if ferr != nil {
+						return "", "", ferr
+					}
+					accessFile = file
+					access.fileID = file.ID
+					removeFile = true
+					if rerr := recordDeployAccess(ctx, eng, plan.ProjectID, plan.VM.Name, planID, file.ID, reqDesc); rerr != nil {
+						if s.projectBound {
+							rerr = state.UnavailableError(rerr)
+						}
+						return "", "", rerr
+					}
+				}
+				if delivery != passwordFile {
+					if rerr := recordDeployAttempt(ctx, eng, plan.ProjectID, plan.VM.Name, planID, reqDesc); rerr != nil {
+						access.password = ""
+						if s.projectBound {
+							rerr = state.UnavailableError(rerr)
+						}
+						return "", "", rerr
+					}
+					recordedAttempt = reqDesc
+				}
+				return password, reqDesc, nil
+			},
+			WrapCloud: func(pw string) provision.CloudAPI {
+				return provisionNetwork{CloudAPI: eng.Cloud, password: pw}
+			},
+			OnCreateSent: func() { removeFile = false },
+			OnCreateRejected: func() {
+				removeFile = true
+				forgetDeployAttempt(eng.StateDir, recordedAttempt)
+				recordedAttempt = ""
+			},
+			OnAccepted:   onAccepted,
+			PollInterval: eng.Timings.VMPollInterval,
+		})
+	}
+
 	var foreign *deployplan.ForeignVMError
 	if stderrors.As(err, &foreign) {
 		return foreignVMResult(foreign.Name, foreign.ID, foreign.Status)
 	}
+
+	// On adopt (no new password generated), recover the proven access_file link
+	// without reading the file's bytes or restoring any personal password.
+	if res != nil && res.Adopted && access.fileID == "" && res.VMID != "" {
+		var sf *state.File
+		if eng.DeploymentView != nil {
+			sf = eng.DeploymentView
+		} else {
+			sf, _ = state.Read(state.DefaultPath(eng.StateDir))
+		}
+		if sf != nil {
+			if old := sf.FindDeployment(res.VMID); old != nil {
+				access.fileID = old.VMAccessID(plan.ProjectID, eng.Maker())
+			}
+		}
+	}
+
 	if err != nil {
-		// Interrupted after the VM was created: record it, so status and
+		// Interrupted or failed after the VM was created: record it, so status and
 		// destroy see it; the plan stays for a retry, which adopts the VM.
 		var fields map[string]any
 		if res != nil && res.VMID != "" {
-			if rerr := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, res, "creating"); rerr != nil {
-				if s.projectBound {
-					rerr = stderrors.New(i18n.T("ask the server operator to restore write access and retry with the same plan_id", "попросите оператора восстановить права записи и повторите вызов с тем же plan_id"))
+			if !earlySaveFailed && !res.LostCreate {
+				if rerr := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, res, "creating", access.fileID); rerr != nil {
+					if s.projectBound {
+						rerr = stderrors.New(i18n.T("ask the server operator to restore write access and retry with the same plan_id", "попросите оператора восстановить права записи и повторите вызов с тем же plan_id"))
+					}
+					err = fmt.Errorf(i18n.T("%w (VM %s is not in the state either: %v)", "%w (ВМ %s тоже нет в state: %v)"), err, res.VMID, rerr)
 				}
-				err = fmt.Errorf(i18n.T("%w (VM %s is not in the state either: %v)", "%w (ВМ %s тоже нет в state: %v)"), err, res.VMID, rerr)
 			}
-			// The VM, the plan that finishes it and its password, which
-			// the repeat does not give (D69).
-			fields = map[string]any{"vm_id": res.VMID, "plan_id": planID}
-			if res.Password != "" {
-				fields["password"] = res.Password
-				fields["note"] = strings.TrimSpace(passwordOnce())
+			fields = access.fields(map[string]any{"vm_id": res.VMID, "plan_id": planID})
+			if note := strings.TrimSpace(access.note()); note != "" {
+				fields["note"] = note
+			}
+		} else if (access.fileID != "" || access.password != "") && !removeFile {
+			fields = access.fields(map[string]any{"plan_id": planID})
+			if note := strings.TrimSpace(access.note()); note != "" {
+				fields["note"] = note
 			}
 		}
 		return errAnswer(err, fields), true
@@ -568,54 +877,51 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	// plan goes only after that: if the state cannot be written, a retry
 	// of the same plan adopts the VM instead of losing it.
 	if res.VMID != "" {
-		if err := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, res, res.Status); err != nil {
+		if err := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, res, res.Status, access.fileID); err != nil {
+			fields := access.fields(map[string]any{"vm_id": res.VMID, "plan_id": planID})
+			if note := strings.TrimSpace(access.note()); note != "" {
+				fields["note"] = note
+			}
 			if s.projectBound {
 				return errAnswer(clierrors.New(clierrors.CodeConfigInvalid, i18n.T("The VM was created and is billed, but its deployment record could not be saved.", "ВМ создана и оплачивается. Не удалось сохранить запись о развёртывании."),
 					i18n.T("Ask the server operator to restore write access and retry deploy_apply with the same plan_id.", "Попросите оператора сервера восстановить права записи и повторите deploy_apply с тем же plan_id.")),
-					map[string]any{"vm_id": res.VMID, "plan_id": planID}), true
+					fields), true
 			}
-			return errResult(fmt.Errorf("VM %s was created, but the state file could not be saved (%w); "+
+			return errAnswer(fmt.Errorf("VM %s was created, but the state file could not be saved (%w); "+
 				"it is running and billed — call deploy_apply again with the same plan_id once the state is writable, "+
-				"whether to delete it instead (destroy vm_id %s, or the Cloud.ru console) — ask the person", res.VMID, err, res.VMID)), true
+				"whether to delete it instead (destroy vm_id %s, or the Cloud.ru console) — ask the person", res.VMID, err, res.VMID), fields), true
 		}
 	}
 	// The plan stays until the VM runs: a timeout or a VM still creating
 	// is finished by the same plan_id (the VM is adopted, its IP and ports
 	// set then); answering such a VM as a success and dropping the plan made
 	// that retry impossible (release QA, B-lifecycle 3). A VM in error does
-	// not get better: its plan goes, and the answer says to destroy it.
+	// not get better: its plan goes after state is saved, while the access file
+	// and its binding remain as long as the failed VM exists in the cloud.
 	switch res.Status {
 	case "running":
 		deployplan.Delete(eng.StateDir, planID)
 	case "creating":
 		// Cut by the call's budget or wait=false: not an error, the state
 		// so far and the plan to repeat, which finishes the VM (D69).
-		out := map[string]any{"status": "creating", "vm_id": res.VMID, "vm_status": res.VMStatus, "plan_id": planID,
+		out := access.fields(map[string]any{"status": "creating", "vm_id": res.VMID, "vm_status": res.VMStatus, "plan_id": planID,
 			"elapsed_sec": res.ElapsedSec,
 			"next": i18n.Tf("The VM is still being created. Call deploy_apply again with next_args (plan_id %s, confirmed=true, vm_id): it adopts this VM (no second one), waits and finishes it (public IP, SSH, ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.",
-				"ВМ ещё создаётся. Повторите evo deploy apply %s с --vm-id %[2]s: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, SSH, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.", planID, quoteCloud(res.VMID))}
+				"ВМ ещё создаётся. Повторите evo deploy apply %s с --vm-id %[2]s: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, SSH, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.", planID, quoteCloud(res.VMID))})
 		// The consent goes on for this VM and no other (continuedVM, D102).
 		nextStep(out, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true, continuedVMArg: res.VMID})
-		if res.Password != "" {
-			out["password"] = res.Password
-			out["next"] = out["next"].(string) + passwordOnce()
-		}
+		out["next"] = out["next"].(string) + access.note()
 		return toJSON(out), false
 	case "error":
 		deployplan.Delete(eng.StateDir, planID)
 		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
 			i18n.Tf("VM %s is in an error state — %s", "ВМ %s в состоянии ошибки — %s", res.VMID, res.Note),
 			i18n.Tf("Whether to delete it (destroy vm_id %s) — ask the person; then run deploy_plan again (in another zone if it repeats).", "Удалять ли её (destroy vm_id %s) — спросите человека; затем снова выполните deploy_plan (при повторе — в другой зоне).", res.VMID)),
-			map[string]any{"vm_id": res.VMID}), true
+			access.fields(map[string]any{"vm_id": res.VMID})), true
 	case "timeout":
-		// The password is made for this create and kept nowhere: the retry
-		// adopts the VM without it, so it goes out now (Grok, PR #87).
-		fields := map[string]any{"vm_id": res.VMID, "vm_status": res.Status, "plan_id": planID}
+		fields := access.fields(map[string]any{"vm_id": res.VMID, "vm_status": res.Status, "plan_id": planID})
 		hint := fmt.Sprintf("Call deploy_apply again with the same plan_id %s in a few minutes: it adopts the VM and finishes it (IP, SSH, ports); it is billed meanwhile; whether to delete it instead (destroy vm_id %s) — ask the person.", planID, res.VMID)
-		if res.Password != "" {
-			fields["password"] = res.Password
-			hint += passwordOnce()
-		}
+		hint += access.note()
 		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
 			i18n.Tf("VM %s is not running yet: %s", "ВМ %s ещё не запущена: %s", res.VMID, res.Note), hint), fields), true
 	default:
@@ -624,7 +930,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
 			fmt.Sprintf("VM %s is %s: %s", res.VMID, quoteCloud(res.Status), res.Note),
 			fmt.Sprintf("Ask the user to start it in the Cloud.ru console, then call deploy_apply again with the same plan_id %s; whether to delete it instead (destroy vm_id %s) — ask the person. Retrying before it runs answers the same.", planID, res.VMID)),
-			map[string]any{"vm_id": res.VMID, "vm_status": res.Status, "plan_id": planID}), true
+			access.fields(map[string]any{"vm_id": res.VMID, "vm_status": res.Status, "plan_id": planID})), true
 	}
 
 	// If we injected the agent's own deploy key (EnsureSSHKey above), hand back an ssh command that
@@ -633,7 +939,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	// pinned from the first connection when we make one (user keys), else
 	// recorded by the first ssh (accept-new). The entry of an earlier VM on
 	// the same reused IP is dropped first, so the new VM is not refused.
-	if res.PublicIP != "" && plan.PublicKey == eng.SSHPubKey {
+	if res.PublicIP != "" && localKey {
 		dataDir := config.DataDir(eng.StateDir)
 		note := i18n.T("Connect with the ssh command above (agent deploy key).", "Подключайтесь командой ssh выше (ключ развёртывания агента).")
 		if s.projectBound {
@@ -670,7 +976,19 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			res.Note = res.Note + "; " + note
 		}
 	}
-	return toJSON(res), false
+	if pwNote := strings.TrimSpace(access.note()); pwNote != "" {
+		if res.Note == "" {
+			res.Note = pwNote
+		} else {
+			res.Note = res.Note + " " + pwNote
+		}
+	}
+	out := map[string]any{}
+	if b, merr := json.Marshal(res); merr == nil {
+		_ = json.Unmarshal(b, &out)
+	}
+	access.fields(out)
+	return toJSON(out), false
 }
 
 // describeVMKey names the key a VM of deploy_apply is created with: its
@@ -1448,19 +1766,41 @@ func planNetworkView(plan *deployplan.Plan) map[string]any {
 // status is a VM that was not finished. The error is of the kind of a plan
 // that is not there — NOT_FOUND, the same exit code — with the words of
 // what happened. nil when no record of the folder names the plan.
-func appliedPlan(stateDir, planID string, projects ...func(string) bool) error {
+func (s *Registry) appliedPlan(stateDir, planID string, admits func(string) bool, callerEng *engine.Engine) error {
 	sf, err := state.Read(state.DefaultPath(stateDir))
 	if err != nil {
 		return nil
 	}
-	var admits func(string) bool
-	if len(projects) > 0 {
-		admits = projects[0]
+	if admits != nil {
+		sf = sf.ProjectView(admits)
 	}
 	for i := range sf.Deployments {
 		d := &sf.Deployments[i]
-		if d.Source != state.SourceDeployApply || d.PlanID != planID || (admits != nil && !admits(d.ProjectID)) {
+		if d.Source != state.SourceDeployApply || d.PlanID != planID {
 			continue
+		}
+		// Only disclose access_file when the active principal and project match
+		// the proven binding of this deployment record.
+		var accessPath string
+		if d.Status != "destroyed" {
+			eng := callerEng
+			if s.projectBound {
+				eng, _ = s.engineForRecord(d.ProjectID)
+			}
+			if eng != nil {
+				project := eng.Config.ProjectID
+				if s.projectBound {
+					project = projectscope.Canonical(project)
+				}
+				accessPath = config.VMAccessPath(d.VMAccessID(project, eng.Maker()))
+			}
+		}
+		withAccess := func(ce *clierrors.CLIError) error {
+			if accessPath != "" {
+				ce.Details = map[string]any{"access_file": accessPath}
+				return &accessFileError{err: ce, path: accessPath}
+			}
+			return ce
 		}
 		// The VM's id and name are the cloud's: quoted in evo's text.
 		vm := quoteCloud(d.VMID)
@@ -1469,27 +1809,27 @@ func appliedPlan(stateDir, planID string, projects ...func(string) bool) error {
 		}
 		switch d.Status {
 		case "running":
-			return clierrors.New(clierrors.CodeNotFound,
+			return withAccess(clierrors.New(clierrors.CodeNotFound,
 				i18n.Tf("plan %q has been applied already: it made VM %s; there is nothing to apply",
 					"план %q уже применён: он создал ВМ %s; применять нечего", planID, vm),
-				i18n.T("status and vm_get show the VM.", "ВМ показывают status и vm_get."))
+				i18n.T("status and vm_get show the VM.", "ВМ показывают status и vm_get.")))
 		case "destroyed":
 			return clierrors.New(clierrors.CodeNotFound,
 				i18n.Tf("plan %q has been applied already: it made VM %s, which has been destroyed since; there is nothing to apply",
 					"план %q уже применён: он создал ВМ %s, с тех пор она удалена; применять нечего", planID, vm),
 				i18n.T("The plan is done with. Whether to make another VM is the person's decision.", "План исчерпан. Создавать ли другую ВМ — решает человек."))
 		case "error":
-			return clierrors.New(clierrors.CodeNotFound,
+			return withAccess(clierrors.New(clierrors.CodeNotFound,
 				i18n.Tf("plan %q is gone: the VM it made, %s, is in an error state and the plan went with it",
 					"плана %q больше нет: ВМ, которую он создал, %s, в состоянии ошибки, и план снят вместе с ней", planID, vm),
 				i18n.Tf("The VM may still be there and billed. Whether to delete it (destroy vm_id %s) — ask the person; a new VM is a new deploy_plan.",
-					"ВМ, возможно, осталась и оплачивается. Удалять ли её (destroy vm_id %s) — спросите человека; новая ВМ — новый deploy_plan.", d.VMID))
+					"ВМ, возможно, осталась и оплачивается. Удалять ли её (destroy vm_id %s) — спросите человека; новая ВМ — новый deploy_plan.", quoteCloud(d.VMID))))
 		}
-		return clierrors.New(clierrors.CodeNotFound,
+		return withAccess(clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("plan %q is gone, and the VM it made, %s, was not finished (the record says %s)",
 				"плана %q больше нет, а ВМ, которую он создал, %s, не доведена (в записи — %s)", planID, vm, quoteCloud(d.Status)),
 			i18n.Tf("status and vm_get show the VM. It may still be there and billed: whether to delete it (destroy vm_id %s) — ask the person.",
-				"ВМ показывают status и vm_get. Она, возможно, ещё есть и оплачивается: удалять ли её (destroy vm_id %s) — спросите человека.", d.VMID))
+				"ВМ показывают status и vm_get. Она, возможно, ещё есть и оплачивается: удалять ли её (destroy vm_id %s) — спросите человека.", quoteCloud(d.VMID))))
 	}
 	return nil
 }

@@ -25,7 +25,7 @@ import (
 func TestBreak12_B12_8_DeployApplyBlindPreview(t *testing.T) {
 	cloud := &faultCloud{}
 	r, dir := faultToolsRegistry(t, cloud)
-	plan := faultPlan()
+	plan := withOwnerSSHKey(faultPlan())
 	plan.Cost = pricing.Estimate{Currency: "RUB", TotalMonthlyRub: 1234.5, Source: "test"}
 	if err := deployplan.Save(dir, plan); err != nil {
 		t.Fatal(err)
