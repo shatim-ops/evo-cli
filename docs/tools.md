@@ -99,7 +99,7 @@
 | `list` | `evo deploy list` | нет | — | List all recorded deployments for this project (VM IP, status, flavor, creation time). | Локальные записи развёртываний этого проекта |
 | `logs` | `evo logs` | нет | — | Retrieve container logs from the deployed VM via 'docker compose logs' over SSH. | Журналы контейнеров развёрнутой ВМ |
 | `destroy` | `evo vm delete` | удаляет | — | Permanently delete a VM and all data on it. | Удалить ВМ и все данные на ней (безвозвратно) |
-| `deploy_plan` | `evo deploy plan` | нет | — | Read-only VM plan: flavor, image, zone, disk, network, SSH, monthly cost and plan_id (cost.source: the Cloud.ru price API, else a rate-card estimate; an image … | Шаг 1 мастера развёртывания: рассчитать ВМ и её цену, ничего не создавая |
+| `deploy_plan` | `evo deploy plan` | нет | — | Read-only VM plan: flavor, image, zone, disk, SSH, monthly cost (no license) and plan_id. | Шаг 1 мастера развёртывания: рассчитать ВМ и её цену, ничего не создавая |
 | `deploy_apply` | `evo deploy apply` | да | `plan_id` | Creates only the VM, without the application, from a plan of deploy_plan (STEP 2 of the deploy wizard): a compose project goes through deploy. | Создать только ВМ по плану, без приложения (шаг 2 мастера; compose запускает evo deploy) |
 | `open_ports` | `evo vpc open-ports` | да | `security_group`, `ports` | Open inbound ports on a Cloud.ru security group (add ingress rules, tcp, from 0.0.0.0/0 by default). | Открыть входящие порты в группе безопасности |
 | `close_ports` | `evo vpc close-ports` | да | `security_group`, `ports` | Delete ingress rules for the given ports in a Cloud.ru security group (defaults: tcp, 0.0.0.0/0). | Закрыть входящие порты в группе безопасности |

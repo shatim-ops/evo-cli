@@ -203,7 +203,7 @@ func (s *Registry) planS3BucketCreate(ctx context.Context, args map[string]any) 
 	if slices.ContainsFunc(own, func(b s3.Bucket) bool { return b.Name == bucket }) {
 		return answered(s3BucketExists(bucket), false), nil
 	}
-	region := stringArg(args, "region")
+	region := stringArg(args, "s3_region")
 	preview, err := s.completePreview(ctx, nil, s3BucketPreview(bucket, region))
 	if err != nil {
 		return nil, err

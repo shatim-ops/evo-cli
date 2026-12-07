@@ -355,7 +355,7 @@ func TestApplyWait_TheToolsOwnWait(t *testing.T) {
 
 // TestToolsCall_RegionScope verifies that global --region (Compute AZ UUID)
 // reaches Compute tools via applyScopeFlags without leaking into S3's
-// s3_bucket_create.region (which is an S3 region like ru-central-1).
+// s3_bucket_create.s3_region (which is an S3 region like ru-central-1).
 func TestToolsCall_RegionScope(t *testing.T) {
 	withS3World(t)
 	out, errOut, code := execCLI(t, "tools", "call", "s3_bucket_create", "--arg", "bucket=bk1", "--region", parityVM, "--json")
@@ -364,6 +364,10 @@ func TestToolsCall_RegionScope(t *testing.T) {
 	}
 	if strings.Contains(out, parityVM) {
 		t.Errorf("s3_bucket_create leaked Compute --region UUID into S3 bucket preview: %s", out)
+	}
+	out, errOut, code = execCLI(t, "tools", "call", "s3_bucket_create", "--arg", "bucket=bk1", "--arg", "s3_region=ru-central-1", "--json")
+	if code != clerrors.ExitConfirmationRequired || !strings.Contains(out, "ru-central-1") {
+		t.Fatalf("s3_bucket_create --arg s3_region: exit %d, out %q err %q", code, out, errOut)
 	}
 
 	withParityWorld(t)

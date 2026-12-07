@@ -70,7 +70,7 @@ func TestHistory_CheckSaysWhatAReadByIDDoesNotSee(t *testing.T) {
 		{name: "card of another project", tool: "pg_create", id: resForeign, outcome: history.Created, key: this, says: checkReadFailed, reads: 1},
 		{name: "a line with no key", tool: "pg_create", id: resGone, outcome: history.Created, says: checkNoKey},
 		{name: "disk gone by id", tool: "disk_create", id: resGone, outcome: history.Created, key: this, says: checkNotSeen, reads: 1},
-		{name: "a kind with no read by id", tool: "kafka_create", id: resGone, outcome: history.Created, key: this, says: checkNoRead},
+		{name: "a kind with no read by id", tool: "snat_create", id: resGone, outcome: history.Created, key: this, says: checkNoRead},
 		{name: "an outcome not known: the id may be a name", tool: "pg_create", id: resGone, outcome: history.Unknown, key: this, says: checkNotByID},
 		{name: "a line with no project", tool: "pg_create", id: resGone, outcome: history.Created, project: "-", key: this, says: checkNoProject},
 		{name: "a resource in a parent", tool: "k8s_add_nodepool", id: resGone, outcome: history.Created, parent: "cluster_id=" + resForeign, key: this, says: checkInParent},
@@ -153,7 +153,7 @@ func TestHistory_CheckReadsTheLaterLineAndKeepsItsBudget(t *testing.T) {
 	add("c000000000000002", "pg_create", history.Found, resMine)
 	// Lines it does not read spend no budget: a kind with no read by id.
 	for i := 0; i < 3; i++ {
-		add(fmt.Sprintf("d00000000000000%d", i), "kafka_create", history.Created, fmt.Sprintf("00000000-0000-4000-8000-0000000d000%d", i))
+		add(fmt.Sprintf("d00000000000000%d", i), "snat_create", history.Created, fmt.Sprintf("00000000-0000-4000-8000-0000000d000%d", i))
 	}
 	for i := 0; i < historyCheckMax+2; i++ {
 		add(fmt.Sprintf("e0000000000000%02x", i), "pg_create", history.Created, fmt.Sprintf("00000000-0000-4000-8000-0000000e00%02x", i))
