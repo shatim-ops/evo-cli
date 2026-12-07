@@ -185,7 +185,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		// A create the platform took whose operation goes on: the same
 		// call again reads it (rememberMade, repeatOfMade); a delete that
 		// answers its resource gone ends it (forgetMadeOf).
-		if !r.rememberMadeWithArgs(rec, args, answer, eng) && networkCreate(name) {
+		if !r.rememberMade(rec, args, answer, eng) && networkCreate(name) {
 			rec.Sent = rec.Sent || callSent(ctx)
 			intent.End(rec, out)
 			return

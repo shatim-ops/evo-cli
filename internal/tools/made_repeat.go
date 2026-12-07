@@ -247,11 +247,7 @@ func listArgsFromCall(c created, args map[string]any, target string) (map[string
 // rememberMade keeps the create of the call of record rec when its answer
 // goes on. A false result means that the accepted create has no durable
 // receipt. Its sent intent can then continue to guard its target.
-func (r *Registry) rememberMade(rec intent.Intent, answer string, eng *engine.Engine) bool {
-	return r.rememberMadeWithArgs(rec, nil, answer, eng)
-}
-
-func (r *Registry) rememberMadeWithArgs(rec intent.Intent, args map[string]any, answer string, eng *engine.Engine) bool {
+func (r *Registry) rememberMade(rec intent.Intent, args map[string]any, answer string, eng *engine.Engine) bool {
 	id, next, nextArgs, ok := madeGoesOn(rec.Tool, answer)
 	root, rooted := r.stateDir()
 	if !ok {
