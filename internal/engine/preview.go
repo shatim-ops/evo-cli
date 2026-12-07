@@ -217,8 +217,11 @@ func vmCostLines(cost pricing.Estimate, sizeKnown bool) []string {
 	if cost.Source == pricing.SourceAPI {
 		lines = append(lines, apiCostLine(cost))
 	} else {
-		parts := i18n.Tf("compute %.2f (%g/hour) + disk %.2f", "вычисления %.2f (%g в час) + диск %.2f",
-			cost.ComputeMonthlyRub, cost.HourlyRub, cost.DiskMonthlyRub)
+		computePart := i18n.Tf("compute %.2f", "вычисления %.2f", cost.ComputeMonthlyRub)
+		if cost.HourlyRub > 0 {
+			computePart = i18n.Tf("compute %.2f, %g/hour", "вычисления %.2f, %g в час", cost.ComputeMonthlyRub, cost.HourlyRub)
+		}
+		parts := computePart + i18n.Tf(" + disk %.2f", " + диск %.2f", cost.DiskMonthlyRub)
 		if cost.FloatingIPMonthlyRub > 0 {
 			parts += i18n.Tf(" + floating IP %.2f", " + floating IP %.2f", cost.FloatingIPMonthlyRub)
 		}
@@ -248,7 +251,7 @@ func apiCostLine(cost pricing.Estimate) string {
 	if b := cost.Breakdown; b != nil && b.Period != "unknown" {
 		vmPart := i18n.Tf("VM %.2f", "ВМ %.2f", cost.ComputeMonthlyRub)
 		if cost.HourlyRub > 0 {
-			vmPart = i18n.Tf("VM %.2f (%g/hour)", "ВМ %.2f (%g в час)", cost.ComputeMonthlyRub, cost.HourlyRub)
+			vmPart = i18n.Tf("VM %.2f, %g/hour", "ВМ %.2f, %g в час", cost.ComputeMonthlyRub, cost.HourlyRub)
 		}
 		parts := []string{vmPart, i18n.Tf("disk %.2f", "диск %.2f", cost.DiskMonthlyRub)}
 		if cost.FloatingIPMonthlyRub > 0 {
