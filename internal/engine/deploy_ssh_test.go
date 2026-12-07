@@ -14,6 +14,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/bootstrap"
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/deploy"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
@@ -79,7 +80,7 @@ func TestWaitForSSH_DiagnosisByLastError(t *testing.T) {
 					t.Errorf("hint lacks %q:\n%s", want, ce.Hint)
 				}
 			}
-			for _, not := range []string{"destroy", "run 'evo deploy' again in a few minutes"} {
+			for _, not := range []string{"destroy", "run 'evo deploy' again in a few minutes", "%!("} {
 				if strings.Contains(ce.Hint, not) {
 					t.Errorf("hint has %q (R-1: what next is the person's):\n%s", not, ce.Hint)
 				}
@@ -192,5 +193,91 @@ func TestInstallDiagnosis_PermanentRussian(t *testing.T) {
 		if got := installDiagnosis(out); !strings.HasPrefix(got, want) {
 			t.Errorf("installDiagnosis(%q) = %q, want prefix %q", out, got, want)
 		}
+	}
+}
+
+func TestWaitForSSH_DiagnosisFormatNoExtraArgs(t *testing.T) {
+	const ip = "192.0.2.10"
+	cases := []struct {
+		name   string
+		err    error
+		wantEN string
+		wantRU string
+	}{
+		{
+			name:   "refused",
+			err:    dialErr(stderrors.New("dial tcp 192.0.2.10:22: connect: connection refused")),
+			wantEN: "Diagnosis: " + ip + " answers, but nothing listens on port 22 (connection refused)",
+			wantRU: "Диагноз: " + ip + " отвечает, но порт 22 никто не слушает (connection refused)",
+		},
+		{
+			name:   "timeout",
+			err:    dialErr(timeoutErr{}),
+			wantEN: "Diagnosis: port 22 of " + ip + " does not answer at all",
+			wantRU: "Диагноз: порт 22 адреса " + ip + " не отвечает совсем",
+		},
+		{
+			name:   "handshake_timeout",
+			err:    dialErr(deploy.ErrHandshakeTimeout),
+			wantEN: "Diagnosis: port 22 of " + ip + " accepted TCP",
+			wantRU: "Диагноз: порт 22 адреса " + ip + " принял TCP-соединение",
+		},
+		{
+			name:   "handshake_eof",
+			err:    dialErr(stderrors.New("ssh: handshake failed: EOF")),
+			wantEN: "Diagnosis: sshd on " + ip + " accepts connections and drops them before login",
+			wantRU: "Диагноз: sshd на " + ip + " принимает подключение и обрывает его до входа",
+		},
+		{
+			name: "unknown",
+			err:  dialErr(stderrors.New("something else")),
+		},
+	}
+
+	for _, lang := range []struct {
+		code string
+		ru   bool
+	}{
+		{code: i18n.EN, ru: false},
+		{code: i18n.RU, ru: true},
+	} {
+		t.Run(lang.code, func(t *testing.T) {
+			i18n.SetLang(lang.code)
+			t.Cleanup(func() { i18n.SetLang(i18n.EN) })
+
+			if slow := sshSlowText(ip, 5); strings.Contains(slow, "%!(") || !strings.Contains(slow, ip) {
+				t.Errorf("sshSlowText(%s) malformed: %q", lang.code, slow)
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					dep := newMockDeployer()
+					dep.connectErr = tc.err
+					eng, _ := newTestEngine(t, &mockCloudAPI{}, dep)
+
+					err := eng.waitForSSH(context.Background(), ip, "user1", "", &state.SSHWait{Since: clock.Now(), Limit: 2})
+					var ce *clerrors.CLIError
+					if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeSSHTimeout {
+						t.Fatalf("err = %v, want SSH_TIMEOUT", err)
+					}
+					if strings.Contains(ce.Message, "%!(") {
+						t.Errorf("message contains fmt format artifact: %q", ce.Message)
+					}
+					if strings.Contains(ce.Hint, "%!(") {
+						t.Errorf("hint contains fmt format artifact: %q", ce.Hint)
+					}
+					if !strings.Contains(ce.Hint, "nc -vz "+ip+" 22") {
+						t.Errorf("hint missing IP check command: %q", ce.Hint)
+					}
+					wantDiag := tc.wantEN
+					if lang.ru {
+						wantDiag = tc.wantRU
+					}
+					if wantDiag != "" && !strings.Contains(ce.Hint, wantDiag) {
+						t.Errorf("hint missing diagnosis %q:\n%s", wantDiag, ce.Hint)
+					}
+				})
+			}
+		})
 	}
 }

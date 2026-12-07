@@ -185,6 +185,9 @@ func (f *deployAccessTransport) RoundTrip(req *http.Request) (*http.Response, er
 
 func newDeployAccessRegistry(t *testing.T, root string, transport http.RoundTripper, defaultProject string, allowed []string, keyID string) *tools.Registry {
 	t.Helper()
+	prevBase := httpretry.DefaultBase
+	httpretry.DefaultBase = transport
+	t.Cleanup(func() { httpretry.DefaultBase = prevBase })
 	adapter := provision.NewCloudRuAdapter(&http.Client{Transport: transport}, "https://example.invalid")
 	reg := tools.New(func(over map[string]any) (*engine.Engine, error) {
 		proj := defaultProject
@@ -324,6 +327,9 @@ func TestVMAccessDeployApply_Invariants(t *testing.T) {
 			t.Fatal(err)
 		}
 		tr := &deployAccessTransport{mode: "http-key"}
+		prevBase := httpretry.DefaultBase
+		httpretry.DefaultBase = tr
+		t.Cleanup(func() { httpretry.DefaultBase = prevBase })
 		adapter := provision.NewCloudRuAdapter(&http.Client{Transport: tr}, "https://example.invalid")
 		srv := mcp.New(func(map[string]any) (*engine.Engine, error) {
 			return &engine.Engine{

@@ -210,7 +210,10 @@ func prepareClassWorld(t *testing.T, tool, stateDir, zone, composePath string, c
 		call["compose_file"] = composePath
 	case "deploy_apply":
 		_ = os.Remove(state.DefaultPath(stateDir))
-		p := faultPlan()
+		// Use an explicit owner SSH key so deploy_apply passes the access gate
+		// without local password-file storage (unsupported on Windows) and
+		// reaches the cloud on every OS.
+		p := withOwnerSSHKey(faultPlan())
 		p.ProjectID = raProject
 		p.VM.Zone = deployplan.RefSpec{ID: zone, Name: "ru.AZ-1"}
 		if err := deployplan.Save(stateDir, p); err != nil {
@@ -451,4 +454,32 @@ func mustJSON(t *testing.T, v any) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// TestUntrustedClass_DeployApplyPlanDoesNotRequirePasswordFile verifies that
+// the deploy_apply fixture prepared by prepareClassWorld satisfies the access
+// gate via an owner SSH key rather than local password-file storage, so
+// TestUntrustedClass_CloudValueMarkedOrQuoted reaches the cloud on Windows too.
+func TestUntrustedClass_DeployApplyPlanDoesNotRequirePasswordFile(t *testing.T) {
+	stateDir := t.TempDir()
+	call := map[string]any{}
+	prepareClassWorld(t, "deploy_apply", stateDir, "ru.AZ-1", "", call)
+	plan, err := deployplan.Load(stateDir, faultPlan().PlanID)
+	if err != nil {
+		t.Fatalf("load prepared deploy_apply plan: %v", err)
+	}
+	eng := &engine.Engine{
+		Config: config.Config{
+			ProjectID: raProject,
+			Region:    "ru.AZ-1",
+		},
+		StateDir: stateDir,
+	}
+	delivery, filled, _, err := deployPlanDelivery(t.Context(), eng, plan)
+	if err != nil {
+		t.Fatalf("deployPlanDelivery failed: %v", err)
+	}
+	if !filled.CallerKey || delivery != noPassword {
+		t.Fatalf("prepared deploy_apply plan requires delivery=%v (CallerKey=%v), want noPassword with CallerKey=true", delivery, filled.CallerKey)
+	}
 }
