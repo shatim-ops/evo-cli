@@ -6,6 +6,7 @@ package tools
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -229,4 +230,100 @@ func TestDeleteLostAnswer_TheRepeatConverges(t *testing.T) {
 		t.Errorf("the world reached %d deletes, want %d of %d (at least 20)", reached, want, len(names))
 	}
 	t.Logf("deletes: %d, reached: %d, answer their own delete as «was not there»: %d", len(names), reached, len(lostDeleteSaysNeverExisted))
+}
+
+// Compute delete tools must keep the lost-answer uncertainty even when the
+// retry after a dropped DELETE receives 401 and succeeds in renewing the token
+// before the third attempt gets a service 404.
+func TestDeleteLostAnswer_TokenRenewalAfterDropNeverClaimsNeverExisted(t *testing.T) {
+	computeDeletes := []string{
+		"backup_delete", "destroy", "disk_delete", "image_delete",
+		"release_floating_ip", "sg_rule_delete", "snat_delete", "subnet_delete",
+	}
+	prev := httpretry.OnTokenRenewed(func(_ context.Context, tok string) (string, bool) {
+		if tok != "renewed-token" {
+			return "renewed-token", true
+		}
+		return "", false
+	})
+	t.Cleanup(func() { httpretry.OnTokenRenewed(prev) })
+	for _, name := range computeDeletes {
+		t.Run(name, func(t *testing.T) {
+			d := decls[name].Delete
+			args := goneArgs(name, d)
+			for k, v := range args {
+				switch v {
+				case goneID:
+					args[k] = liveID
+				case goneName:
+					args[k] = liveName
+				}
+			}
+			if d.parent != "" {
+				args[d.parent] = lostDeleteParentID
+			}
+			args["confirmed"] = true
+
+			base := &lostDeleteWorld{tool: name}
+			var mu sync.Mutex
+			writeCalls := 0
+			tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodGet && r.Method != http.MethodHead {
+					mu.Lock()
+					writeCalls++
+					n := writeCalls
+					mu.Unlock()
+					if n == 2 {
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						rec.WriteHeader(http.StatusUnauthorized)
+						_, _ = rec.WriteString(`{"message":"token expired"}`)
+						return rec.Result(), nil
+					}
+				}
+				return base.RoundTrip(r)
+			})
+
+			stackHome(t)
+			bare := httpretry.DefaultBase
+			httpretry.DefaultBase = tr
+			t.Cleanup(func() { httpretry.DefaultBase = bare })
+			dir := t.TempDir()
+			cloud := provision.NewCloudRuAdapter(&http.Client{Transport: tr}, "")
+			cloud.Backoff = time.Millisecond
+			r := New(func(map[string]any) (*engine.Engine, error) {
+				var buf bytes.Buffer
+				return &engine.Engine{
+					Config:   config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "s"},
+					Auth:     staticToken{},
+					Cloud:    cloud,
+					Printer:  output.NewWithWriter(&buf, output.ModeText, false),
+					StateDir: dir,
+				}, nil
+			})
+			r.SetStateDir(dir)
+
+			first, firstText, firstErr := callNamed(t, r, name, args)
+			mu.Lock()
+			firstWrites := writeCalls
+			mu.Unlock()
+			if firstWrites != 3 {
+				t.Fatalf("%s: expected 3 DELETE attempts (drop, 401, renewed 404), got %d: %s", name, firstWrites, firstText)
+			}
+			if !firstErr || first["status"] == "already_deleted" {
+				t.Fatalf("%s: drop + 401 + renew + 404 falsely succeeded as %v: %s", name, first["status"], firstText)
+			}
+
+			again, againText, againErr := callNamed(t, r, name, args)
+			mu.Lock()
+			afterWrites := writeCalls - firstWrites
+			mu.Unlock()
+			if againErr || (again["status"] != "already_deleted" && again["status"] != "deleted") {
+				t.Fatalf("%s: repeat did not converge after lost answer + token renewal: %s", name, againText)
+			}
+			if afterWrites != 0 {
+				t.Fatalf("%s: repeat sent %d write(s), want 0", name, afterWrites)
+			}
+		})
+	}
 }

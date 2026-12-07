@@ -175,7 +175,8 @@ func testNetworkState(t *testing.T, tool, state, want string) {
 				t.Fatal(text)
 			}
 		case "underway":
-			if failed || out["status"] != "deleting" || out["already_deleting"] != true || out["resource_status"] != state {
+			target, _ := out["target"].(map[string]any)
+			if failed || out["status"] != "deleting" || out["already_deleting"] != true || out["resource_status"] != state || target["id"] != subnetOld {
 				t.Fatal(text)
 			}
 		case "already":
@@ -222,20 +223,22 @@ func TestNetworkStates_PerSpec(t *testing.T) {
 }
 
 // Releasing a floating IP already in deleting must return already_deleting with
-// zero DELETE requests and no confirmation prompt, whether addressed by id or
-// by ip_address.
+// zero DELETE requests, no confirmation prompt, selector-specific GET reads,
+// and complete target metadata (including target.id), whether addressed by id
+// or by ip_address.
 func TestReleaseFloatingIP_DeletingByIDAndAddress(t *testing.T) {
 	const ip = "192.0.2.40"
 	for _, tc := range []struct {
 		name string
 		args map[string]any
+		byID bool
 	}{
-		{"by_id", map[string]any{"id": liveID}},
-		{"by_ip_address", map[string]any{"ip_address": ip}},
+		{"by_id", map[string]any{"id": liveID}, true},
+		{"by_ip_address", map[string]any{"ip_address": ip}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, confirmed := range []bool{false, true} {
-				deletes := 0
+				reads, deletes := 0, 0
 				f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
 					w.Header().Set("Content-Type", "application/json")
 					if r.Method != http.MethodGet {
@@ -245,26 +248,98 @@ func TestReleaseFloatingIP_DeletingByIDAndAddress(t *testing.T) {
 						return true
 					}
 					item := fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"deleting","project_id":%q}`, liveID, ip, dbaasProject)
-					if strings.HasSuffix(r.URL.Path, "/floating-ips/"+liveID) {
+					if tc.byID && r.URL.Path == "/api/v1/floating-ips/"+liveID {
+						reads++
 						_, _ = io.WriteString(w, item)
 						return true
 					}
-					if strings.HasSuffix(r.URL.Path, "/floating-ips") {
+					if !tc.byID && r.URL.Path == "/api/v1/floating-ips" && r.URL.Query().Get("project_id") == dbaasProject {
+						reads++
 						_, _ = io.WriteString(w, `{"items":[`+item+`],"total":1}`)
 						return true
 					}
-					return false
+					t.Errorf("confirmed=%v: unexpected %s %s", confirmed, r.Method, r.URL)
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"code":5,"message":"unexpected request"}`)
+					return true
 				}}
 				r := apiFakeRegistry(t, f)
 				out, text, isErr := callNamed(t, r, "release_floating_ip", withConfirmed(tc.args, confirmed))
-				if isErr || out["status"] != "deleting" || out["already_deleting"] != true || out["resource_status"] != "deleting" {
-					t.Errorf("confirmed=%v: want already_deleting without question, got %s", confirmed, text)
+				target, _ := out["target"].(map[string]any)
+				if isErr || out["status"] != "deleting" || out["already_deleting"] != true || out["resource_status"] != "deleting" ||
+					target["id"] != liveID || target["ip_address"] != ip || target["status"] != "deleting" {
+					t.Errorf("confirmed=%v: want already_deleting with target.id=%s, got %s", confirmed, liveID, text)
 				}
-				if deletes != 0 {
-					t.Errorf("confirmed=%v: sent %d write(s), want 0: %v", confirmed, deletes, f.calls)
+				if reads == 0 || deletes != 0 {
+					t.Errorf("confirmed=%v: reads=%d writes=%d, want reads>0 writes=0: %v", confirmed, reads, deletes, f.calls)
 				}
 			}
 		})
+	}
+}
+
+// A floating IP bound to a SNAT gateway that is already in deleting must
+// answer already_deleting with zero DELETE requests for both selectors and
+// both confirmed values; a non-deleting SNAT floating IP must still be refused
+// with USAGE.
+func TestReleaseFloatingIP_DeletingOnNATGateway(t *testing.T) {
+	const ip = "192.0.2.41"
+	const natID = "33330000-0000-4000-8000-000000000003"
+	for _, state := range []string{"deleting", "available"} {
+		for _, tc := range []struct {
+			name string
+			args map[string]any
+			byID bool
+		}{
+			{"by_id", map[string]any{"id": liveID}, true},
+			{"by_ip_address", map[string]any{"ip_address": ip}, false},
+		} {
+			t.Run(state+"/"+tc.name, func(t *testing.T) {
+				for _, confirmed := range []bool{false, true} {
+					reads, deletes := 0, 0
+					f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+						w.Header().Set("Content-Type", "application/json")
+						if r.Method != http.MethodGet {
+							deletes++
+							w.WriteHeader(http.StatusConflict)
+							_, _ = io.WriteString(w, `{"message":"unexpected write"}`)
+							return true
+						}
+						item := fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":%q,"project_id":%q,"nat_gateway":{"id":%q,"name":"snat-1"}}`, liveID, ip, state, dbaasProject, natID)
+						if tc.byID && r.URL.Path == "/api/v1/floating-ips/"+liveID {
+							reads++
+							_, _ = io.WriteString(w, item)
+							return true
+						}
+						if !tc.byID && r.URL.Path == "/api/v1/floating-ips" && r.URL.Query().Get("project_id") == dbaasProject {
+							reads++
+							_, _ = io.WriteString(w, `{"items":[`+item+`],"total":1}`)
+							return true
+						}
+						t.Errorf("confirmed=%v: unexpected %s %s", confirmed, r.Method, r.URL)
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = io.WriteString(w, `{"code":5,"message":"unexpected request"}`)
+						return true
+					}}
+					r := apiFakeRegistry(t, f)
+					out, text, isErr := callNamed(t, r, "release_floating_ip", withConfirmed(tc.args, confirmed))
+					if state == "deleting" {
+						target, _ := out["target"].(map[string]any)
+						if isErr || out["status"] != "deleting" || out["already_deleting"] != true || out["resource_status"] != "deleting" ||
+							target["id"] != liveID || target["ip_address"] != ip || target["status"] != "deleting" {
+							t.Errorf("confirmed=%v: want already_deleting for deleting SNAT IP, got %s", confirmed, text)
+						}
+					} else {
+						if !isErr || out["reason"] != "USAGE" || out["status"] != "refused" {
+							t.Errorf("confirmed=%v: want USAGE refusal for non-deleting SNAT IP, got %s", confirmed, text)
+						}
+					}
+					if reads == 0 || deletes != 0 {
+						t.Errorf("confirmed=%v: reads=%d writes=%d, want reads>0 writes=0", confirmed, reads, deletes)
+					}
+				}
+			})
+		}
 	}
 }
 

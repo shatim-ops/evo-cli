@@ -1658,6 +1658,11 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 		}
 	}
 
+	target := map[string]any{"id": fipID, "ip_address": fipIP, "status": state}
+	if deleting := alreadyDeleting(firstNonEmptyStr(fipIP, fipID), state, target); deleting != nil {
+		return deleting, nil
+	}
+
 	// A SNAT gateway's address goes with the gateway: the API refuses to
 	// release it alone (422 floating_ip_address_is_used_by_nat_gateway).
 	// A refusal is local, nothing was released: USAGE (exit 1) with the
@@ -1679,12 +1684,8 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 			map[string]any{"status": "refused", "message": msg, "id": fipID, "ip_address": fipIP}), true), nil
 	}
 
-	target := map[string]any{"id": fipID, "ip_address": fipIP, "status": state}
 	if refused := passingRefusal(fipIP, fipID, state, target); refused != nil {
 		return refused, nil
-	}
-	if deleting := alreadyDeleting(firstNonEmptyStr(fipIP, fipID), state, target); deleting != nil {
-		return deleting, nil
 	}
 	preview := map[string]any{"message": i18n.Tf("release_floating_ip releases floating IP %s: the address leaves the project.",
 		"release_floating_ip освободит floating IP %s: адрес уйдёт из проекта.", ref),

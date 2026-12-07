@@ -317,34 +317,189 @@ func TestPolicyWidensOnlyWhatItNames(t *testing.T) {
 	}
 }
 
-func TestRetriedAfterDropHeaderSetOnlyOnRetriedWrite(t *testing.T) {
+func TestWriteRetry_TracksDroppedWriteAcrossTokenRenewalAndRedirect(t *testing.T) {
 	compute := Policy{DropMethods: []string{http.MethodDelete}}
 
-	// Retried DELETE after a drop carries RetriedAfterDrop on its final response.
-	dropped := &flaky{n: 1, err: errors.New("EOF")}
-	tr := &Transport{Base: dropped, Backoff: time.Millisecond, Policy: compute}
-	req, _ := http.NewRequest(http.MethodDelete, "https://example.invalid/x", nil)
-	resp, err := tr.RoundTrip(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.Header.Get(RetriedAfterDrop) == "" {
-		t.Error("expected RetriedAfterDrop header after dropped DELETE retry")
-	}
+	t.Run("dropped DELETE sets tracker", func(t *testing.T) {
+		dropped := &flaky{n: 1, err: errors.New("EOF")}
+		tr := &Transport{Base: dropped, Backoff: time.Millisecond, Policy: compute}
+		ctx, wr := WithWriteRetry(context.Background())
+		req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, "https://example.invalid/x", nil)
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if !wr.RetriedAfterDrop() {
+			t.Error("expected WriteRetry.RetriedAfterDrop() after dropped DELETE retry")
+		}
+	})
 
-	// First-attempt response does not carry RetriedAfterDrop.
-	clean := &flaky{n: 0}
-	tr2 := &Transport{Base: clean, Backoff: time.Millisecond, Policy: compute}
-	req2, _ := http.NewRequest(http.MethodDelete, "https://example.invalid/x", nil)
-	resp2, err := tr2.RoundTrip(req2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp2.Body.Close()
-	if resp2.Header.Get(RetriedAfterDrop) != "" {
-		t.Error("unexpected RetriedAfterDrop header on first-attempt response")
-	}
+	t.Run("clean DELETE leaves tracker false even with spoofed header", func(t *testing.T) {
+		base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Header:     http.Header{"Content-Type": {"application/json"}, "Evo-Retried-After-Drop": {"1"}},
+				Body:       io.NopCloser(strings.NewReader(`{"code":5,"message":"not found"}`)),
+				Request:    req,
+			}, nil
+		})
+		tr := &Transport{Base: base, Backoff: time.Millisecond, Policy: compute}
+		ctx, wr := WithWriteRetry(context.Background())
+		req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, "https://example.invalid/x", nil)
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if wr.RetriedAfterDrop() {
+			t.Error("unexpected RetriedAfterDrop on first-attempt response")
+		}
+	})
+
+	t.Run("dropped GET leaves tracker false", func(t *testing.T) {
+		dropped := &flaky{n: 1, err: errors.New("EOF")}
+		tr := &Transport{Base: dropped, Backoff: time.Millisecond, Policy: compute}
+		ctx, wr := WithWriteRetry(context.Background())
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.invalid/x", nil)
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if wr.RetriedAfterDrop() {
+			t.Error("unexpected RetriedAfterDrop on dropped GET")
+		}
+	})
+
+	t.Run("drop then 401 token renewal then 404 preserves tracker", func(t *testing.T) {
+		t.Cleanup(func() { OnTokenRenewed(nil) })
+		OnTokenRenewed(func(_ context.Context, tok string) (string, bool) {
+			if tok == "old" {
+				return "fresh", true
+			}
+			return "", false
+		})
+		var calls atomic.Int32
+		base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch calls.Add(1) {
+			case 1:
+				return nil, errors.New("connection reset by peer")
+			case 2:
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"message":"expired"}`)),
+					Request:    req,
+				}, nil
+			default:
+				if got := req.Header.Get("Authorization"); got != "Bearer fresh" {
+					t.Errorf("renewed Authorization = %q, want Bearer fresh", got)
+				}
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"code":5,"message":"not found"}`)),
+					Request:    req,
+				}, nil
+			}
+		})
+		tr := &Transport{Base: base, Backoff: time.Millisecond, Policy: compute}
+		ctx, wr := WithWriteRetry(context.Background())
+		req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, "https://example.invalid/x", nil)
+		req.Header.Set("Authorization", "Bearer old")
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound || calls.Load() != 3 {
+			t.Fatalf("status=%d calls=%d, want 404 after 3 calls", resp.StatusCode, calls.Load())
+		}
+		if !wr.RetriedAfterDrop() {
+			t.Error("WriteRetry lost dropped state across 401 token renewal")
+		}
+	})
+
+	t.Run("clean 401 token renewal then 404 leaves tracker false", func(t *testing.T) {
+		t.Cleanup(func() { OnTokenRenewed(nil) })
+		OnTokenRenewed(func(_ context.Context, tok string) (string, bool) {
+			if tok == "old" {
+				return "fresh", true
+			}
+			return "", false
+		})
+		var calls atomic.Int32
+		base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if calls.Add(1) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"message":"expired"}`)),
+					Request:    req,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"code":5,"message":"not found"}`)),
+				Request:    req,
+			}, nil
+		})
+		tr := &Transport{Base: base, Backoff: time.Millisecond, Policy: compute}
+		ctx, wr := WithWriteRetry(context.Background())
+		req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, "https://example.invalid/x", nil)
+		req.Header.Set("Authorization", "Bearer old")
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound || calls.Load() != 2 {
+			t.Fatalf("status=%d calls=%d, want 404 after 2 calls", resp.StatusCode, calls.Load())
+		}
+		if wr.RetriedAfterDrop() {
+			t.Error("unexpected RetriedAfterDrop when first attempt got 401 without drop")
+		}
+	})
+
+	t.Run("drop then 307 redirect then 404 preserves tracker", func(t *testing.T) {
+		var calls atomic.Int32
+		base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch calls.Add(1) {
+			case 1:
+				return nil, errors.New("EOF")
+			case 2:
+				return &http.Response{
+					StatusCode: http.StatusTemporaryRedirect,
+					Header:     http.Header{"Location": {"https://example.invalid/x2"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    req,
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"code":5,"message":"not found"}`)),
+					Request:    req,
+				}, nil
+			}
+		})
+		client := &http.Client{Transport: &Transport{Base: base, Backoff: time.Millisecond, Policy: compute}}
+		ctx, wr := WithWriteRetry(context.Background())
+		req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, "https://example.invalid/x", nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound || calls.Load() != 3 {
+			t.Fatalf("status=%d calls=%d, want 404 after 3 calls", resp.StatusCode, calls.Load())
+		}
+		if !wr.RetriedAfterDrop() {
+			t.Error("WriteRetry lost dropped state across 307 redirect")
+		}
+	})
 }
 
 // BackoffOnly keeps the doubling backoff where Retry-After asks for more.

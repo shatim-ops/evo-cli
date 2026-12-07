@@ -341,17 +341,19 @@ func apiFakeS3Registry(t *testing.T, f *apiFake) *Registry {
 	old := httpretry.DefaultBase
 	httpretry.DefaultBase = f
 	t.Cleanup(func() { httpretry.DefaultBase = old })
+	dir := t.TempDir()
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		return &engine.Engine{
 			Config: config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "s",
 				S3: config.S3Config{AccessKey: "a", SecretKey: "s"}},
-			Auth:    staticToken{},
-			Cloud:   provision.NewCloudRuAdapter(&http.Client{Transport: f}, ""),
-			Printer: output.NewWithWriter(&buf, output.ModeText, false),
+			Auth:     staticToken{},
+			Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: f}, ""),
+			Printer:  output.NewWithWriter(&buf, output.ModeText, false),
+			StateDir: dir,
 		}, nil
 	})
-	r.SetStateDir(t.TempDir())
+	r.SetStateDir(dir)
 	return r
 }
 
@@ -609,25 +611,49 @@ var deletesWithoutStateCheck = map[string]string{
 	"secret_delete":     "does not check secret DESTROYED state before DELETE",
 }
 
+// deleteContractDeletingState returns the real deleting (or terminal
+// DESTROYED) state declared in scripts/api-contract-states.json for tool name,
+// falling back to a prefixed DELETING/deleting word only when the tool's API
+// declares no such state.
+func deleteContractDeletingState(specStates map[string][]string, name string, d deleteTarget) string {
+	if enum := specStatesOf[name]; enum != "" {
+		vals := specStates[enum]
+		for _, v := range vals {
+			if engine.DeletingState(strings.TrimPrefix(v, d.statePrefix)) {
+				return v
+			}
+		}
+		for _, v := range vals {
+			if strings.EqualFold(v, "DESTROYED") {
+				return v
+			}
+		}
+	}
+	if d.statePrefix != "" {
+		return d.statePrefix + "DELETING"
+	}
+	return "deleting"
+}
+
 // Every delete of Decl.Delete is exercised against a live resource already in
-// a deleting state: tools that check state must settle with zero DELETE
-// requests; tools not yet checking state must be listed in
+// its contract deleting state (or DESTROYED for secrets, parent cluster ERASING
+// for child PostgreSQL resources): tools that check state must settle with zero
+// DELETE requests; tools not yet checking state must be listed in
 // deletesWithoutStateCheck, which can only shrink.
 func TestDelete_ReadsStateBeforeDeleteOnlyShrinks(t *testing.T) {
+	specStates := loadSpecStates(t)
 	var names []string
 	for name := range allDeletes() {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	checked := 0
+	ran, ranPending, checked := 0, 0, 0
 	for _, name := range names {
 		t.Run(name, func(t *testing.T) {
+			ran++
 			stackHome(t)
 			d := decls[name].Delete
-			state := "deleting"
-			if d.statePrefix != "" {
-				state = d.statePrefix + "DELETING"
-			}
+			state := deleteContractDeletingState(specStates, name, d)
 			args := goneArgs(name, d)
 			for k, v := range args {
 				switch v {
@@ -669,6 +695,15 @@ func TestDelete_ReadsStateBeforeDeleteOnlyShrinks(t *testing.T) {
 					return true
 				}
 				switch {
+				case (name == "pg_db_delete" || name == "pg_user_delete") && r.URL.Path == "/v1/clusters/"+lostDeleteParentID:
+					_, _ = fmt.Fprintf(w, `{"id":%q,"name":"parent-cluster","status":%q,"project_id":%q}`, lostDeleteParentID, state, dbaasProject)
+					return true
+				case name == "pg_db_delete" && r.URL.Path == "/v1/clusters/"+lostDeleteParentID+"/databases":
+					_, _ = fmt.Fprintf(w, `{"databases":[{"name":%q}]}`, liveName)
+					return true
+				case name == "pg_user_delete" && r.URL.Path == "/v1/clusters/"+lostDeleteParentID+"/users":
+					_, _ = fmt.Fprintf(w, `{"users":[{"name":%q}]}`, liveName)
+					return true
 				case (name == "sg_rule_delete" || name == "close_ports") && r.URL.Path == "/api/v1/security-groups":
 					_, _ = fmt.Fprintf(w, `{"items":[{"id":%q,"name":"fixture-group"}],"total":1}`, lostDeleteParentID)
 					return true
@@ -701,6 +736,9 @@ func TestDelete_ReadsStateBeforeDeleteOnlyShrinks(t *testing.T) {
 			reg := apiFakeS3Registry(t, fake)
 			out, text, failed := callNamed(t, reg, name, args)
 			pending := deletesWithoutStateCheck[name] != ""
+			if pending {
+				ranPending++
+			}
 			if writes > 0 {
 				if !pending {
 					t.Errorf("%s sent %d write(s) for a resource in %s and is not in deletesWithoutStateCheck: %s", name, writes, state, text)
@@ -722,8 +760,13 @@ func TestDelete_ReadsStateBeforeDeleteOnlyShrinks(t *testing.T) {
 			t.Errorf("deletesWithoutStateCheck names %s, which Decl.Delete does not have", name)
 		}
 	}
-	if want := len(names) - len(deletesWithoutStateCheck); checked != want {
-		t.Errorf("verified %d state-checking deletes, want %d of %d", checked, want, len(names))
+	if want := ran - ranPending; checked != want {
+		t.Errorf("verified %d state-checking deletes, want %d of %d run", checked, want, ran)
+	}
+	if ran == len(names) {
+		if want := len(names) - len(deletesWithoutStateCheck); checked != want {
+			t.Errorf("verified %d state-checking deletes, want %d of %d", checked, want, len(names))
+		}
 	}
 }
 

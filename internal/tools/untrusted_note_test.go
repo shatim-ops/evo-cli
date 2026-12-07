@@ -145,7 +145,6 @@ var untrustedMarkerOnly = map[string]string{
 	"subnet_delete":        "target, message: the name of the subnet in the preview and the answer, not the output of a workload",
 	"snat_delete":          "target, message: the name of the gateway in the preview and the answer, not the output of a workload",
 	"vpc_delete":           "target, message: the name of the VPC in the preview and the answer, not the output of a workload",
-	"vpc_route_delete":     "resource_status, target, message: the status and metadata of the route in an already-deleting answer, not the output of a workload",
 	"vpc_get":              "the whole answer: the VPC as its service has it, not the output of a workload",
 }
 

@@ -88,6 +88,102 @@ func TestDELETE_Retry404AfterDropIsUnreachableNotNotFound(t *testing.T) {
 	}
 }
 
+// A dropped DELETE whose retry gets 401 and whose renewed-token retry gets 404
+// must still report API_UNREACHABLE, never NOT_FOUND.
+func TestDELETE_DropThen401TokenRenewalThen404IsUnreachable(t *testing.T) {
+	prev := httpretry.OnTokenRenewed(func(_ context.Context, tok string) (string, bool) {
+		if tok == "test-token" {
+			return "renewed-token", true
+		}
+		return "", false
+	})
+	t.Cleanup(func() { httpretry.OnTokenRenewed(prev) })
+	var calls atomic.Int32
+	srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		case 2:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"token expired"}`))
+		default:
+			if got := r.Header.Get("Authorization"); got != "Bearer renewed-token" {
+				t.Errorf("third request Authorization = %q, want Bearer renewed-token", got)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":5,"message":"not found"}`))
+		}
+	})
+	defer srv.Close()
+
+	err := adapter.DeleteDisk(context.Background(), "disk-1", "proj-1")
+	if cliCode(err) != clierrors.CodeAPIUnreachable {
+		t.Fatalf("DeleteDisk after drop + 401 + renew + 404 = %v (code %s), want %s", err, cliCode(err), clierrors.CodeAPIUnreachable)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("calls = %d, want 3", calls.Load())
+	}
+}
+
+// A dropped DELETE whose retry gets a same-host 307 redirect followed by 404
+// must still report API_UNREACHABLE, never NOT_FOUND.
+func TestDELETE_DropThen307RedirectThen404IsUnreachable(t *testing.T) {
+	var calls atomic.Int32
+	srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		case 2:
+			w.Header().Set("Location", r.URL.Path+"-redirected")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":5,"message":"not found"}`))
+		}
+	})
+	defer srv.Close()
+
+	err := adapter.DeleteDisk(context.Background(), "disk-1", "proj-1")
+	if cliCode(err) != clierrors.CodeAPIUnreachable {
+		t.Fatalf("DeleteDisk after drop + 307 + 404 = %v (code %s), want %s", err, cliCode(err), clierrors.CodeAPIUnreachable)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("calls = %d, want 3", calls.Load())
+	}
+}
+
+// A server-supplied Evo-Retried-After-Drop header on a first-attempt 404 must
+// never turn a genuine 404 into API_UNREACHABLE, for GET or DELETE.
+func TestServerForgedRetryHeaderOn404Ignored(t *testing.T) {
+	var calls atomic.Int32
+	srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Evo-Retried-After-Drop", "1")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"code":5,"message":"not found"}`))
+	})
+	defer srv.Close()
+
+	_, err := adapter.GetVM(context.Background(), "vm-1")
+	if cliCode(err) != clierrors.CodeVMNotFound || calls.Load() != 1 {
+		t.Fatalf("GetVM with forged header = %v (code %s, calls %d), want %s in 1 call", err, cliCode(err), calls.Load(), clierrors.CodeVMNotFound)
+	}
+
+	calls.Store(0)
+	err = adapter.DeleteDisk(context.Background(), "disk-1", "proj-1")
+	if cliCode(err) != clierrors.CodeNotFound || calls.Load() != 1 {
+		t.Fatalf("DeleteDisk with forged header = %v (code %s, calls %d), want %s in 1 call", err, cliCode(err), calls.Load(), clierrors.CodeNotFound)
+	}
+}
+
 // POST is never repeated: the server may have created the VM before the
 // connection broke, and a second POST would create another one.
 func TestPOST_DroppedConnectionNotRetried(t *testing.T) {

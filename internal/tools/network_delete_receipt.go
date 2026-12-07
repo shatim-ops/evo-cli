@@ -281,26 +281,50 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			return found
 		}
 		if p.Execute == nil {
-			if !p.answerErr && answerStatus(p.answer) == "already_deleted" {
-				if d := match(ctx, true); d != nil {
-					if d.made.DeleteOperation != "" {
-						if !d.made.deleting(d.eng) {
-							return p, nil
-						}
-						switch state := r.readDeleteOperation(ctx, d.made); state {
-						case deleteRefused:
-							previous := d.made.withoutDelete()
-							d.replace(ctx, &previous)
-							return p, nil
-						case deletePending, deleteUnreadable:
-							return answered(deleteProgress(d.made, "", "deleting"), false), nil
-						case deleteMissing:
-							if !d.made.deleteWaitExpired(state) {
+			if !p.answerErr {
+				switch answerStatus(p.answer) {
+				case "already_deleted":
+					if d := match(ctx, true); d != nil {
+						if d.made.DeleteOperation != "" {
+							if !d.made.deleting(d.eng) {
+								return p, nil
+							}
+							switch state := r.readDeleteOperation(ctx, d.made); state {
+							case deleteRefused:
+								previous := d.made.withoutDelete()
+								d.replace(ctx, &previous)
+								return p, nil
+							case deletePending, deleteUnreadable:
 								return answered(deleteProgress(d.made, "", "deleting"), false), nil
+							case deleteMissing:
+								if !d.made.deleteWaitExpired(state) {
+									return answered(deleteProgress(d.made, "", "deleting"), false), nil
+								}
+							}
+						}
+						d.replace(ctx, nil)
+					}
+				case "deleting":
+					if receiptOperation(create) != "" {
+						if d := match(ctx, false); d != nil {
+							previous := d.made
+							if previous.DeleteOperation != "" {
+								if !previous.deleting(d.eng) {
+									return p, nil
+								}
+								state := r.readDeleteOperation(ctx, previous)
+								if state != deleteRefused && !(state == deleteMissing && previous.deleteWaitExpired(state)) {
+									return answered(deleteProgress(previous, id, "deleting"), false), nil
+								}
+								previous = previous.withoutDelete()
+								d.replace(ctx, &previous)
+								return p, nil
+							}
+							if previous.DeleteStartedAt != 0 && previous.deleting(d.eng) && d.senderActive(ctx, r, tool, args) {
+								return answered(deleteProgress(previous, id, "deleting"), false), nil
 							}
 						}
 					}
-					d.replace(ctx, nil)
 				}
 			}
 			return p, nil
@@ -461,8 +485,9 @@ func (r *Registry) deleteResourceMatches(ctx context.Context, d *networkDeletion
 		return false
 	}
 	if gone {
+		prefix := decls[decls[mc.Tool].Created.delete].Delete.statePrefix
 		for _, row := range rows {
-			if !statusGone(madeState(row)) && (stringArg(row, "id") == id || strings.TrimSpace(stringArg(row, "id")) == "") {
+			if !statusGone(strings.TrimPrefix(madeState(row), prefix)) && (stringArg(row, "id") == id || strings.TrimSpace(stringArg(row, "id")) == "") {
 				return false
 			}
 		}

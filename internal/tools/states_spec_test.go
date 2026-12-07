@@ -137,7 +137,8 @@ var stateWorldsPendingShipped = map[string]bool{
 	"secret_create": true, "secret_delete": true, "secret_add_version": true,
 }
 
-func TestStates_EveryChangeHasAWorldForEveryStateOfTheSpec(t *testing.T) {
+func loadSpecStates(t *testing.T) map[string][]string {
+	t.Helper()
 	b, err := os.ReadFile(filepath.Join("..", "..", "scripts", "api-contract-states.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -148,6 +149,14 @@ func TestStates_EveryChangeHasAWorldForEveryStateOfTheSpec(t *testing.T) {
 	if err := json.Unmarshal(b, &file); err != nil || len(file.States) == 0 {
 		t.Fatalf("scripts/api-contract-states.json: no states: %v", err)
 	}
+	return file.States
+}
+
+func TestStates_EveryChangeHasAWorldForEveryStateOfTheSpec(t *testing.T) {
+	statesMap := loadSpecStates(t)
+	file := struct {
+		States map[string][]string
+	}{States: statesMap}
 	for _, tool := range stateRowsTwice {
 		t.Errorf("%s: two tables «state → answer» name it (addStateRows): one tool, one table", tool)
 	}

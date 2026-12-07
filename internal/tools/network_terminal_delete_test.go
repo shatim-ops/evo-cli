@@ -152,3 +152,65 @@ func TestNetworkRetryReadsAcceptedDeleteOutcome(t *testing.T) {
 		}
 	}
 }
+
+// When a VPC route already has a signed delete receipt with an in-flight
+// operation and transitions into ROUTE_STATUS_DELETING, repeating
+// vpc_route_delete (including after a restart) must read that operation and
+// keep returning operation_id and next_tool=vpc_operation with zero new DELETEs.
+func TestVpcRouteDelete_DeletingPreservesSignedDeleteReceipt(t *testing.T) {
+	faultToolsIsolate(t)
+	postPath := "/v1/vpcs/" + faultVPC + "/routes/static"
+	operationPath := "/v1/vpcs/operations/"
+	createArgs := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.3/24", "next_hop_vip_id": resForeign, "confirmed": true}
+	deleteArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
+
+	root := t.TempDir()
+	visible := false
+	routeStatus := "ROUTE_STATUS_CREATED"
+	posts, deletes, polls := 0, 0, 0
+	api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+		switch {
+		case req.Method == http.MethodPost && req.URL.Path == postPath:
+			posts++
+			visible = true
+			fmt.Fprintf(w, `{"id":%q}`, receiptOperationID)
+		case req.Method == http.MethodDelete && req.URL.Path == postPath+"/"+resMine:
+			deletes++
+			routeStatus = "ROUTE_STATUS_DELETING"
+			fmt.Fprintf(w, `{"id":%q,"done":false}`, resOther)
+		case req.Method == http.MethodGet && req.URL.Path == operationPath+resOther:
+			polls++
+			fmt.Fprintf(w, `{"id":%q,"done":false,"resourceId":%q}`, resOther, resMine)
+		case req.Method == http.MethodGet && req.URL.Path == postPath:
+			if visible {
+				fmt.Fprintf(w, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24","status":%q,"vpcId":%q}]}`, resMine, routeStatus, faultVPC)
+			} else {
+				io.WriteString(w, `{"routes":[]}`)
+			}
+		case req.URL.Path == "/v1/vpcs/"+faultVPC:
+			fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
+		default:
+			t.Fatalf("unexpected %s %s", req.Method, req.URL)
+		}
+		return true
+	}}
+
+	fresh := func() *Registry { r := apiFakeRegistry(t, api); r.SetStateDir(root); return r }
+	r := fresh()
+	if _, reply, bad := callNamed(t, r, "vpc_route_create", createArgs); bad || posts != 1 || madeFiles(t, r) != 1 {
+		t.Fatalf("create: %s (posts=%d receipts=%d)", reply, posts, madeFiles(t, r))
+	}
+	if m, reply, bad := callNamed(t, r, "vpc_route_delete", deleteArgs); bad || deletes != 1 || m["operation_id"] != resOther {
+		t.Fatalf("first delete: %s (deletes=%d)", reply, deletes)
+	}
+
+	// Simulate restart: route is now in ROUTE_STATUS_DELETING.
+	r = fresh()
+	m, reply, bad := callNamed(t, r, "vpc_route_delete", deleteArgs)
+	if bad || m["status"] != "deleting" || m["operation_id"] != resOther || m["next_tool"] != "vpc_operation" || m["existing_id"] != resMine {
+		t.Fatalf("repeat delete in ROUTE_STATUS_DELETING lost receipt operation: %s", reply)
+	}
+	if deletes != 1 || polls != 1 || madeFiles(t, r) != 1 {
+		t.Fatalf("deletes=%d polls=%d receipts=%d, want 1, 1, 1: %s", deletes, polls, madeFiles(t, r), reply)
+	}
+}
