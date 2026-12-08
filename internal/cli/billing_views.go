@@ -162,7 +162,7 @@ func printServices(p *output.Printer, w io.Writer, svcs []billingService, cut in
 		fmt.Fprintln(w, i18n.T("By service: no costs.", "По сервисам: расхода нет."))
 		return
 	}
-	fmt.Fprintln(w, i18n.T("By service, sums with VAT", "По сервисам, суммы с НДС")+shown(len(svcs), cut)+":")
+	fmt.Fprintln(w, i18n.T("By service, sums with VAT, sorted without VAT", "По сервисам, суммы с НДС, сортировка без НДС")+shown(len(svcs), cut)+":")
 	rows := make([][]string, len(svcs))
 	for i, s := range svcs {
 		rows[i] = []string{s.Service, rub(s.CostWithNDS)}

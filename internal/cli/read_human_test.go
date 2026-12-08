@@ -106,18 +106,12 @@ func TestRead_HumanShowsEveryValue(t *testing.T) {
 		// limit on a slow runner, C(7) on #2218), or its text found in the
 		// output (hypotheses, one run).
 		seenIn[c.tool.Name] = clipLong(jsonOut) + " | human: " + clipLong(human)
-		for _, miss := range valueMisses(answer, human, readForm) {
+		misses, named := readUnrendered(c.tool.Name, answer, human, out)
+		for _, k := range named {
+			verified[k] = true
+		}
+		for _, miss := range misses {
 			key := c.tool.Name + " " + miss.path
-			if shownAsWritten(miss.value, human) {
-				continue
-			}
-			if shownInHumanForm(key, miss.value, human, out, answer) {
-				continue
-			}
-			if namedBySibling(answer, miss.path, miss.value, human) {
-				verified[key] = true
-				continue
-			}
 			if d, ok := readUnnamed[key]; ok {
 				if !seen[key] {
 					byClass[d.class]++
@@ -186,7 +180,7 @@ func shownInHumanForm(key, value, human, out string, answer any) bool {
 			return false
 		}
 		if answerHasItems(answer, "by_service") {
-			return hasLineWith(human, "By service, sums with VAT")
+			return hasLineWith(human, "By service, sums with VAT", "without VAT")
 		}
 		return hasLineWith(human, "By service: no costs.")
 	case "billing_consumption vat.by_service.cost_with_nds", "billing_finops vat.by_service.cost_with_nds":
@@ -283,17 +277,20 @@ func shownInHumanForm(key, value, human, out string, answer any) bool {
 		for _, item := range releases {
 			rel, _ := item.(map[string]any)
 			ver, _ := rel["version"].(string)
+			addonVer, _ := rel["addon_version"].(string)
 			isLatest, _ := rel["latest"].(bool)
 			if ver == "" || isLatest != wantLatest {
 				continue
 			}
 			matched = true
-			hasStar := strings.Contains(human, ver+" *")
-			if wantLatest && !hasStar {
-				return false
-			}
-			if !wantLatest && (hasStar || !strings.Contains(human, ver)) {
-				return false
+			if wantLatest {
+				if !hasReleaseRow(human, ver, addonVer, true) {
+					return false
+				}
+			} else {
+				if hasReleaseRow(human, ver, addonVer, true) || !hasReleaseRow(human, ver, addonVer, false) {
+					return false
+				}
 			}
 		}
 		if !matched {
@@ -352,6 +349,104 @@ func answerHasItems(answer any, field string) bool {
 	m, _ := answer.(map[string]any)
 	items, _ := m[field].([]any)
 	return len(items) > 0
+}
+
+// hasReleaseRow checks whether text contains a release table row for the
+// specific (version, addonVersion) pair, with or without the "*" latest marker.
+func hasReleaseRow(text, ver, addonVer string, starred bool) bool {
+	for line := range strings.SplitSeq(text, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != ver {
+			continue
+		}
+		isStar := len(fields) >= 2 && fields[1] == "*"
+		if isStar != starred {
+			continue
+		}
+		if addonVer == "" {
+			return true
+		}
+		idx := 1
+		if isStar {
+			idx = 2
+		}
+		if len(fields) > idx && fields[idx] == addonVer {
+			return true
+		}
+	}
+	return false
+}
+
+// vatLeaves collects every scalar leaf under answer["vat"] (as "vat.<key>"),
+// without applying substring matching against human output. Every VAT field
+// must be explicitly verified against its row/section in shownInHumanForm.
+func vatLeaves(answer any) []humanMiss {
+	m, ok := answer.(map[string]any)
+	if !ok {
+		return nil
+	}
+	vat, ok := m["vat"]
+	if !ok {
+		return nil
+	}
+	var out []humanMiss
+	var walk func(v any, path string)
+	walk = func(v any, path string) {
+		switch x := v.(type) {
+		case map[string]any:
+			keys := make([]string, 0, len(x))
+			for k := range x {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				walk(x[k], path+"."+k)
+			}
+		case []any:
+			for _, e := range x {
+				walk(e, path)
+			}
+		case nil:
+		default:
+			if s := fmt.Sprint(x); s != "" {
+				out = append(out, humanMiss{path: path, value: s})
+			}
+		}
+	}
+	walk(vat, "vat")
+	return out
+}
+
+// readUnrendered returns the JSON values of a read tool answer that are not
+// shown in its human output. VAT metadata leaves (vat.*) bypass substring
+// matching and are accepted only when shownInHumanForm verifies their exact
+// key and scope in the human output.
+func readUnrendered(tool string, answer any, human, out string) (misses []humanMiss, named []string) {
+	for _, miss := range valueMisses(answer, human, readForm) {
+		if strings.HasPrefix(miss.path, "vat.") {
+			continue
+		}
+		key := tool + " " + miss.path
+		if shownAsWritten(miss.value, human) {
+			continue
+		}
+		if shownInHumanForm(key, miss.value, human, out, answer) {
+			continue
+		}
+		if namedBySibling(answer, miss.path, miss.value, human) {
+			named = append(named, key)
+			continue
+		}
+		misses = append(misses, miss)
+	}
+	for _, leaf := range vatLeaves(answer) {
+		key := tool + " " + leaf.path
+		if shownInHumanForm(key, leaf.value, human, out, answer) {
+			continue
+		}
+		misses = append(misses, leaf)
+	}
+	return misses, named
 }
 
 // A value is never «shown» by the digits of a temporary directory of the
@@ -460,6 +555,14 @@ func TestShownInHumanForm(t *testing.T) {
 			map[string]any{"version": "v1.13.0", "latest": false},
 		},
 	}
+	twoBuildsAnswer := map[string]any{
+		"latest": "v1.9.0",
+		"releases": []any{
+			map[string]any{"version": "v1.9.0", "addon_version": "2", "latest": true},
+			map[string]any{"version": "v1.9.0", "addon_version": "1", "latest": false},
+		},
+	}
+	byServicePresent := map[string]any{"by_service": []any{map[string]any{"service": "one"}}}
 	anomaliesPresent := map[string]any{"anomalies": []any{map[string]any{"service": "Compute"}}}
 	for _, c := range []struct {
 		name, key, value, human, out string
@@ -473,9 +576,12 @@ func TestShownInHumanForm(t *testing.T) {
 		{"vat incl on other row does not count", "billing_finops vat.daily_burn_with_nds", "including VAT: total_cost_with_nds per day", "Costs of the period: 10 ₽ with VAT\nPer day: 1 ₽", "", nil, false},
 		{"vat excl on right row", "billing_consumption vat.total", "excluding VAT: sum of amount", "Total: 10 ₽ with VAT · 8 ₽ without VAT", "", nil, true},
 		{"vat mismatch", "billing_consumption vat.total", "excluding VAT: sum of amount", "Total: 10 ₽ with VAT", "", nil, false},
+		{"vat by_service both bases", "billing_consumption vat.by_service", "excluding VAT: amount", "By service, sums with VAT, sorted without VAT:\nService  With VAT\none      990 ₽", "", byServicePresent, true},
+		{"vat by_service missing without VAT basis", "billing_consumption vat.by_service", "excluding VAT: amount", "By service, sums with VAT:\nService  With VAT\none      990 ₽", "", byServicePresent, false},
 		{"vat anomalies both bases", "billing_finops vat.anomalies.now_with_nds", "including VAT: amount_nds; the growth is found by the sums excluding VAT", "Growth against 01.09–30.09, sums with VAT (growth without VAT):", "", anomaliesPresent, true},
 		{"vat anomalies missing growth basis", "billing_finops vat.anomalies.now_with_nds", "including VAT: amount_nds; the growth is found by the sums excluding VAT", "Growth against 01.09–30.09, sums with VAT:", "", anomaliesPresent, false},
 		{"vat unknown key refused", "billing_finops vat.credit_adjustment", "including VAT: manual adjustment 73c6da to next invoice", "Costs of the period: 10 ₽ with VAT · 8 ₽ without VAT", "", nil, false},
+		{"vat unknown short matching text refused", "billing_finops vat.invoice_fees_basis", "with VAT", "Costs of the period: 10 ₽ with VAT · 8 ₽ without VAT", "", nil, false},
 		{"vat consumption unknown key refused", "billing_consumption vat.credit_adjustment", "excluding VAT: manual adjustment", "Total: 10 ₽ with VAT · 8 ₽ without VAT", "", nil, false},
 		{"runway note", "billing_finops runway_note", "runway not computed: the balance is the agreement's", "Runway:   not computed: the balance is the agreement's", "", nil, true},
 		{"doctor http_status", "doctor checks.http_status", "200", "ok  IAM  iam.api.cloud.ru reachable (5ms)\nok  Compute  compute.api.cloud.ru reachable (5ms)", "", doctorOK, true},
@@ -491,6 +597,11 @@ func TestShownInHumanForm(t *testing.T) {
 		{"releases latest false", "k8s_addon_versions releases.latest", "false", "v1.14.0 *\nv1.13.0", "", releasesAnswer, true},
 		{"releases latest wrong star", "k8s_addon_versions releases.latest", "false", "v1.14.0 *\nv1.13.0 *", "", releasesAnswer, false},
 		{"releases latest missing star", "k8s_addon_versions releases.latest", "true", "v1.14.0\nv1.13.0", "", releasesAnswer, false},
+		{"releases latest two builds same version true", "k8s_addon_versions releases.latest", "true", "v1.9.0 *  2  active\nv1.9.0    1  active", "", twoBuildsAnswer, true},
+		{"releases latest two builds same version false", "k8s_addon_versions releases.latest", "false", "v1.9.0 *  2  active\nv1.9.0    1  active", "", twoBuildsAnswer, true},
+		{"releases latest two builds star on wrong build true", "k8s_addon_versions releases.latest", "true", "v1.9.0    2  active\nv1.9.0 *  1  active", "", twoBuildsAnswer, false},
+		{"releases latest two builds star on wrong build false", "k8s_addon_versions releases.latest", "false", "v1.9.0    2  active\nv1.9.0 *  1  active", "", twoBuildsAnswer, false},
+		{"releases latest two builds star on both false", "k8s_addon_versions releases.latest", "false", "v1.9.0 *  2  active\nv1.9.0 *  1  active", "", twoBuildsAnswer, false},
 		{"status cloud_checked true", "status cloud_checked", "true", "In the cloud  running", "", nil, true},
 		{"status cloud_checked false", "status cloud_checked", "false", "In the cloud  not checked: timeout", "", nil, true},
 		{"status cloud_checked mismatch", "status cloud_checked", "true", "In the cloud  not checked: timeout", "", nil, false},
@@ -507,7 +618,7 @@ func TestShownInHumanForm(t *testing.T) {
 
 // Regression test: an unrendered VAT field added to billing_finops or
 // billing_consumption must be flagged as missing by the completeness pipeline,
-// never masked by a prefix match in shownInHumanForm.
+// even when its value (e.g. "with VAT") already appears elsewhere in the report.
 func TestRead_HumanShowsEveryValue_UnrenderedVATKeyFails(t *testing.T) {
 	lang := i18n.Lang()
 	i18n.SetLang(i18n.EN)
@@ -526,6 +637,7 @@ func TestRead_HumanShowsEveryValue_UnrenderedVATKeyFails(t *testing.T) {
 		"anomalies.now_with_nds":   "including VAT: amount_nds; the growth is found by the sums excluding VAT",
 		"anomalies.prev_with_nds":  "including VAT: amount_nds of the previous period",
 		"credit_adjustment":        "including VAT: manual adjustment 73c6da to next invoice",
+		"invoice_fees_basis":       "with VAT",
 	}
 	raw, err := json.Marshal(answer)
 	if err != nil {
@@ -540,23 +652,88 @@ func TestRead_HumanShowsEveryValue_UnrenderedVATKeyFails(t *testing.T) {
 	if !strings.Contains(human, "sums with VAT (growth without VAT)") {
 		t.Fatalf("finops anomalies header must show both VAT bases, got:\n%s", human)
 	}
-	var unrendered []string
-	for _, miss := range valueMisses(answer, human, readForm) {
-		key := "billing_finops " + miss.path
-		if shownAsWritten(miss.value, human) || shownInHumanForm(key, miss.value, human, human, answer) || namedBySibling(answer, miss.path, miss.value, human) {
-			continue
-		}
-		unrendered = append(unrendered, key)
+	if !strings.Contains(human, "By service, sums with VAT, sorted without VAT") {
+		t.Fatalf("finops by_service header must show both VAT bases, got:\n%s", human)
 	}
-	found := false
-	for _, k := range unrendered {
-		if k == "billing_finops vat.credit_adjustment" {
-			found = true
+	misses, _ := readUnrendered("billing_finops", answer, human, human)
+	missed := map[string]bool{}
+	for _, m := range misses {
+		missed["billing_finops "+m.path] = true
+	}
+	for _, want := range []string{"billing_finops vat.credit_adjustment", "billing_finops vat.invoice_fees_basis"} {
+		if !missed[want] {
+			t.Fatalf("unrendered VAT key %s was falsely accepted; misses=%v", want, misses)
+		}
+	}
+
+	// Single-service billing_consumption without truncation: both bases are
+	// shown in the By service header, and stripping "sorted without VAT"
+	// causes vat.by_service to fail.
+	consJSON := `{"period":{"start":"2026-10-01","end":"2026-10-21"},"currency":"RUB",` +
+		`"total":825,"total_with_nds":990,"records":1,"scope":"project","project_id":"p-1",` +
+		`"by_service":[{"service":"one","cost":825,"cost_with_nds":990}],` +
+		`"vat":{"total":"excluding VAT: sum of amount","total_with_nds":"including VAT: sum of amount_nds",` +
+		`"by_service":"excluding VAT: amount","by_service.cost_with_nds":"including VAT: amount_nds"}}`
+	var consAns map[string]any
+	if err := json.Unmarshal([]byte(consJSON), &consAns); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	p = output.NewWithWriter(&buf, output.ModePlain, false)
+	if err := renderBillingConsumption(p, &buf, consJSON); err != nil {
+		t.Fatal(err)
+	}
+	consHuman := buf.String()
+	consMisses, _ := readUnrendered("billing_consumption", consAns, consHuman, consHuman)
+	for _, m := range consMisses {
+		if strings.HasPrefix(m.path, "vat.") {
+			t.Fatalf("unexpected VAT miss on valid billing_consumption render: %v\n%s", m, consHuman)
+		}
+	}
+	stripped := strings.ReplaceAll(consHuman, ", sorted without VAT", "")
+	strippedMisses, _ := readUnrendered("billing_consumption", consAns, stripped, stripped)
+	foundBySvc := false
+	for _, m := range strippedMisses {
+		if m.path == "vat.by_service" {
+			foundBySvc = true
 			break
 		}
 	}
-	if !found {
-		t.Fatalf("unrendered VAT key billing_finops vat.credit_adjustment was falsely accepted; unrendered=%v", unrendered)
+	if !foundBySvc {
+		t.Fatalf("expected vat.by_service miss when 'sorted without VAT' is absent from header:\n%s", stripped)
+	}
+}
+
+// Regression test: renderAddonVersions with two builds of the same version
+// (e.g. v1.9.0 build 2 latest=true, build 1 latest=false) marks only build 2
+// with "*" and passes both releases.latest=true and releases.latest=false checks.
+func TestRead_HumanShowsEveryValue_AddonVersionsSameVersionTwoBuilds(t *testing.T) {
+	lang := i18n.Lang()
+	i18n.SetLang(i18n.EN)
+	defer i18n.SetLang(lang)
+
+	raw := `{"addon":"cert-manager","display_name":"Cert Manager","billable":false,"latest":"v1.9.0","releases":[` +
+		`{"version":"v1.9.0","addon_version":"2","mode":"ACTIVE","kube_versions":">=1.28","ready_workers":1,"namespace":"cert-manager","has_schema":true,"schema_bytes":62,"latest":true},` +
+		`{"version":"v1.9.0","addon_version":"1","mode":"ACTIVE","kube_versions":">=1.28","ready_workers":1,"namespace":"cert-manager","has_schema":false,"schema_bytes":0,"latest":false}` +
+		`]}`
+	var ans map[string]any
+	if err := json.Unmarshal([]byte(raw), &ans); err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	p := output.NewWithWriter(&buf, output.ModePlain, false)
+	if err := renderAddonVersions(p, &buf, raw); err != nil {
+		t.Fatal(err)
+	}
+	human := buf.String()
+	if !shownInHumanForm("k8s_addon_versions releases.latest", "true", human, human, ans) {
+		t.Fatalf("releases.latest=true failed on valid two-build output:\n%s", human)
+	}
+	if !shownInHumanForm("k8s_addon_versions releases.latest", "false", human, human, ans) {
+		t.Fatalf("releases.latest=false failed on valid two-build output:\n%s", human)
+	}
+	if misses, _ := readUnrendered("k8s_addon_versions", ans, human, human); len(misses) != 0 {
+		t.Fatalf("unexpected misses on two-build addon versions: %v\n%s", misses, human)
 	}
 }
 
