@@ -189,7 +189,7 @@ func loadK8sUpgradeReceipt(root, tool, resourceID string) (*k8sUpgradeReceipt, b
 
 func saveK8sUpgradeReceipt(root string, rec k8sUpgradeReceipt) error {
 	dir := k8sUpgradeReceiptDir(root)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := config.MkdirPrivate(dir); err != nil {
 		return err
 	}
 	info, err := os.Lstat(dir)
@@ -207,7 +207,8 @@ func saveK8sUpgradeReceipt(root string, rec k8sUpgradeReceipt) error {
 }
 
 func removeK8sUpgradeReceipt(root, tool, resourceID string) {
-	_ = os.Remove(k8sUpgradeReceiptPath(root, tool, resourceID))
+	path := k8sUpgradeReceiptPath(root, tool, resourceID)
+	_ = config.YieldingToReaders(func() error { return os.Remove(path) })
 }
 
 func isUpgradeRollbackOrCancelled(phase string) bool {

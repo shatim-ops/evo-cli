@@ -250,7 +250,7 @@ func (w *upgradeWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func upgradeRegistryWithDir(t *testing.T, w *upgradeWorld, root, keyID string) *Registry {
 	t.Helper()
-	t.Setenv(config.EnvConfigDir, t.TempDir())
+	faultToolsIsolate(t)
 	prevTransport := httpretry.DefaultBase
 	httpretry.DefaultBase = w
 	prevFirst := opWaitFirstDelay
@@ -280,6 +280,28 @@ func upgradeRegistryWithDir(t *testing.T, w *upgradeWorld, root, keyID string) *
 func upgradeRegistry(t *testing.T, w *upgradeWorld) *Registry {
 	t.Helper()
 	return upgradeRegistryWithDir(t, w, t.TempDir(), "k8s-upgrade-key")
+}
+
+// upgradeBudgetRegistry keeps the production wait and poll intervals so
+// TestMCP_NoCallOutlivesTheBudget proves the MCP call budget cuts the wait
+// without spinning under -race on Windows.
+func upgradeBudgetRegistry(t *testing.T, w *upgradeWorld) *Registry {
+	t.Helper()
+	faultToolsIsolate(t)
+	prevTransport := httpretry.DefaultBase
+	httpretry.DefaultBase = w
+	t.Cleanup(func() { httpretry.DefaultBase = prevTransport })
+	root := t.TempDir()
+	r := New(func(map[string]any) (*engine.Engine, error) {
+		return &engine.Engine{
+			Config:   config.Config{ProjectID: "proj-1", Region: "ru.AZ-1", KeyID: "k8s-upgrade-key", Secret: "test-secret"},
+			Auth:     staticToken{},
+			StateDir: root,
+			Printer:  output.NewWithWriter(io.Discard, output.ModeText, false),
+		}, nil
+	})
+	r.SetStateDir(root)
+	return r
 }
 
 // upgradeStateRow is what k8s_upgrade / k8s_nodepool_upgrade answers in each

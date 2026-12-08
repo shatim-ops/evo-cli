@@ -361,7 +361,7 @@ var mcpWaits = map[string]budgetWait{
 	"k8s_upgrade": {run: func(t *testing.T) (func(context.Context) (string, bool), func()) {
 		w := defaultUpgradeWorld()
 		w.opRuns = true
-		r := budgeted(upgradeRegistry(t, w))
+		r := progressed(upgradeBudgetRegistry(t, w))
 		args := map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true}
 		return func(ctx context.Context) (string, bool) { return r.handlers["k8s_upgrade"](ctx, args) }, nil
 	}, done: func(m map[string]any) string {
@@ -373,7 +373,7 @@ var mcpWaits = map[string]budgetWait{
 	"k8s_nodepool_upgrade": {run: func(t *testing.T) (func(context.Context) (string, bool), func()) {
 		w := defaultUpgradeWorld()
 		w.opRuns = true
-		r := budgeted(upgradeRegistry(t, w))
+		r := progressed(upgradeBudgetRegistry(t, w))
 		args := map[string]any{"nodepool_id": upgradePoolID, "version": "v1.32.1", "confirmed": true}
 		return func(ctx context.Context) (string, bool) { return r.handlers["k8s_nodepool_upgrade"](ctx, args) }, nil
 	}, done: func(m map[string]any) string {
