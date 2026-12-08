@@ -83,7 +83,7 @@ type Caller struct {
 	answeredYes bool
 	// preConsent runs before Gate asks for consent when not in DryRun: a
 	// call whose intent directory is not writable is refused before the
-	// question (A19-22, FB19I-35(б)).
+	// question (#2517).
 	preConsent func() error
 	// consent runs on a yes, before the engine writes anything: the gate
 	// writes the intent of the call there (engineGated). Its error refuses

@@ -16,7 +16,7 @@ import (
 
 // Every handler-level numeric USAGE refusal names the argument and the rule or
 // bound, never the caller's number — before consent and without writing to the
-// cloud (#2583: all 22 pairs from risk finding 412, plus storage minimums,
+// cloud (#2583: numeric arguments across handlers, storage minimums,
 // master_count and stack manifest kafka brokers, in both EN and RU).
 func TestHandlers_NumberRefusalDoesNotEchoTheValue(t *testing.T) {
 	t.Cleanup(func() { i18n.SetLang(i18n.EN) })
@@ -85,7 +85,7 @@ func checkHandlerNumberRefusals(t *testing.T) {
 	m, text, isErr := callNamed(t, rLogs, "logs", map[string]any{"tail": float64(-canary)})
 	assertNoNumberEcho(t, "logs.tail", m, text, isErr, canaryStr, canarySci)
 
-	// 6b: disk_resize.size_gb smaller than current disk size.
+	// 6b: disk_resize.size_gb smaller than or equal to current disk size.
 	diskID := "00000000-0000-4000-8000-0000000000d1"
 	fDisk := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/disks/"+diskID) {
@@ -98,6 +98,11 @@ func checkHandlerNumberRefusals(t *testing.T) {
 	rDisk := apiFakeRegistry(t, fDisk)
 	m, text, isErr = callNamed(t, rDisk, "disk_resize", map[string]any{"disk_id": diskID, "size_gb": float64(317)})
 	assertNoNumberEcho(t, "disk_resize.size_gb smaller", m, text, isErr, "317")
+	m, text, isErr = callNamed(t, rDisk, "disk_resize", map[string]any{"disk_id": diskID, "size_gb": float64(500)})
+	assertNoNumberEcho(t, "disk_resize.size_gb equal", m, text, isErr, "500")
+	if !strings.Contains(text, "size_gb") {
+		t.Errorf("disk_resize.size_gb equal: refusal must name size_gb: %s", text)
+	}
 	if _, posted := fDisk.posted(""); posted {
 		t.Errorf("disk_resize sent POST on USAGE refusal")
 	}

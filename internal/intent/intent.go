@@ -440,7 +440,7 @@ func notWritten(dir string, err error) error {
 // CheckWritable verifies that dir (or its nearest existing ancestor when dir
 // does not exist yet) is a writable directory, without creating dir or leaving
 // files behind. Used before asking for consent so a call that cannot record
-// its intent is refused before the question (FB19I-35(б), A19-22).
+// its intent is refused before the question (#2517).
 func CheckWritable(dir string) error {
 	probeDir, err := existingParentDir(dir)
 	if err != nil {
@@ -460,8 +460,14 @@ func CheckWritable(dir string) error {
 	if err != nil {
 		return notWritten(dir, err)
 	}
-	f.Close()
-	_ = root.Remove(name)
+	closeErr := f.Close()
+	removeErr := root.Remove(name)
+	if closeErr != nil {
+		return notWritten(dir, closeErr)
+	}
+	if removeErr != nil {
+		return notWritten(dir, removeErr)
+	}
 	return nil
 }
 

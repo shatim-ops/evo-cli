@@ -151,6 +151,9 @@ func (r *Registry) retryByID(ctx context.Context, t Tool, args map[string]any, t
 	if authorized {
 		return "", true
 	}
+	if err := r.checkWritableForConsent(ctx, t.Name); err != nil {
+		return errResult(err), true
+	}
 
 	out := map[string]any{"status": "confirmation_required"}
 	if text, _ := preview(ctx, withoutConsent(args)); answerStatus(text) == "confirmation_required" {

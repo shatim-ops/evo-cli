@@ -250,7 +250,7 @@ func (r *Registry) intentWriteError(tool string, err error) error {
 }
 
 // checkIntentDirWritable verifies that the intent directory can accept a
-// record before evo asks for consent (A19-22, FB19I-35(б)).
+// record before evo asks for consent (#2517).
 func (r *Registry) checkIntentDirWritable(tool string) error {
 	if r.newEngine == nil {
 		return nil
@@ -263,6 +263,15 @@ func (r *Registry) checkIntentDirWritable(tool string) error {
 		return r.intentWriteError(tool, err)
 	}
 	return nil
+}
+
+// checkWritableForConsent verifies that the intent directory is writable
+// before asking for consent. Dry-run previews do not write an intent and skip it.
+func (r *Registry) checkWritableForConsent(ctx context.Context, tool string) error {
+	if c := callerOf(ctx); c != nil && c.DryRun {
+		return nil
+	}
+	return r.checkIntentDirWritable(tool)
 }
 
 // sameRecordProject narrows local mutation to the admitted project of the call.
@@ -406,7 +415,7 @@ type changeRule struct {
 	observe func(context.Context, *Registry, intent.Intent) (map[string]any, bool)
 	// checkList checks a recorded create against its list when the tool
 	// scopes names to a source resource or requires a specific state
-	// (backup_create: resource_id + state == "created", A19-20).
+	// (backup_create: resource_id + resource_type + state == "created", #2517).
 	checkList func(ctx context.Context, r *Registry, in intent.Intent) (found string, settled bool, listedID string)
 	// notBilled: what the tool makes has no price of its own — a database
 	// or a user of a cluster, which is billed. The question after a cut
@@ -777,6 +786,9 @@ func (r *Registry) askAgainAfterACut(ctx context.Context, name string, args map[
 	mine := r.cutCalls(ctx, name, args)
 	if len(mine) == 0 {
 		return "", false
+	}
+	if err := r.checkWritableForConsent(ctx, name); err != nil {
+		return errResult(err), true
 	}
 	message, interrupted := cutCallWarning(name, mine)
 	out := map[string]any{"status": "confirmation_required"}
@@ -1693,7 +1705,8 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 
 // checkBackupCreateList settles a cut backup_create intent only when
 // backup_list shows a unique backup with the recorded name, matching source
-// resource (vm_id or disk_id) and state "created" (D106; A19-20, FB19I-33).
+// resource (vm_id or disk_id, both resource_id and resource_type) and state
+// "created" (#2517).
 func checkBackupCreateList(ctx context.Context, r *Registry, in intent.Intent) (found string, settled bool, listedID string) {
 	if in.Name == "" {
 		return "", false, ""
@@ -1769,7 +1782,7 @@ func checkBackupCreateList(ctx context.Context, r *Registry, in intent.Intent) (
 
 // backupRowMatchesTarget reports whether a backup_list row belongs to the
 // source resource recorded on a backup_create intent (vm_id or disk_id).
-// Backup names are unique only within one source resource (D106; A19-20).
+// Both resource_id and resource_type must match (#2517).
 func backupRowMatchesTarget(row map[string]any, targetArg, targetID string) bool {
 	if targetID == "" {
 		return false
@@ -1786,10 +1799,7 @@ func backupRowMatchesTarget(row map[string]any, targetArg, targetID string) bool
 	if stringArg(row, "resource_id") != targetID {
 		return false
 	}
-	if rt := stringArg(row, "resource_type"); rt != "" && rt != wantType {
-		return false
-	}
-	return true
+	return stringArg(row, "resource_type") == wantType
 }
 
 // listToolOf is the read that names what tool may have made: <service>_list

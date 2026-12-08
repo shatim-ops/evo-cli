@@ -713,7 +713,8 @@ func (s *Registry) planDiskResize(ctx context.Context, args map[string]any) (*Pl
 				i18n.T("Pass a size larger than the current one.", "Укажите размер больше текущего."))
 		case float64(sizeGB) == cur:
 			return nil, clierrors.New(clierrors.CodeUsage,
-				i18n.Tf("disk %s already has %v GB: nothing to change", "у диска %s уже %v ГБ: менять нечего", diskID, cur),
+				i18n.Tf("disk %s already has the requested size: size_gb must be larger than the current size",
+					"диск %s уже имеет запрошенный размер: size_gb должен быть больше текущего", diskID),
 				i18n.T("Pass a size larger than the current one.", "Укажите размер больше текущего."))
 		}
 	}

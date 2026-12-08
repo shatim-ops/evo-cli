@@ -225,10 +225,8 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		if !confirmed || !NeedsConsent(t, args) {
 			text, isErr := next(ctx, args)
 			if answerStatus(text) == "confirmation_required" {
-				if c := callerOf(ctx); c == nil || !c.DryRun {
-					if err := r.checkIntentDirWritable(t.Name); err != nil {
-						return errResult(err), true
-					}
+				if err := r.checkWritableForConsent(ctx, t.Name); err != nil {
+					return errResult(err), true
 				}
 			}
 			r.settleHeld(ctx, t.Name, args, text)
