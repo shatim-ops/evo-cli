@@ -110,7 +110,7 @@ func (e *Engine) OpenLeft(ctx context.Context, projectID, vmID string, groupIDs 
 			}
 			for _, g := range in.SecurityGroups {
 				gid := strings.TrimSpace(g.ID)
-				if gid == "" {
+				if gid == "" || (isUUID(vmKey) && !isUUID(gid)) {
 					out.Unread = clerrors.CodeAPIError
 					break
 				}

@@ -151,6 +151,13 @@ func (r *Registry) Complete(ctx context.Context, tool, arg, prefix string) []Can
 	}
 	primaryVals := make(map[string]bool, len(items))
 	var nameCounts map[string]int
+	foldName := completionNameFold(tool, arg)
+	nameKey := func(name string) string {
+		if foldName {
+			return strings.ToLower(name)
+		}
+		return name
+	}
 	if c.byName && c.field != "name" {
 		nameCounts = make(map[string]int, len(items))
 	}
@@ -163,7 +170,7 @@ func (r *Registry) Complete(ctx context.Context, tool, arg, prefix string) []Can
 		}
 		if nameCounts != nil {
 			if name := it["name"]; name != "" {
-				nameCounts[strings.ToLower(name)]++
+				nameCounts[nameKey(name)]++
 			}
 		}
 	}
@@ -193,18 +200,35 @@ func (r *Registry) Complete(ctx context.Context, tool, arg, prefix string) []Can
 		add(v, note)
 		if c.byName && c.field != "name" {
 			name := it["name"]
-			nameKey := strings.ToLower(name)
 			// Omit secondary name candidates that collide with any item's
 			// primary value (where ID matching wins) or are shared by
 			// multiple items; each item stays unambiguously selectable by
 			// its primary value.
-			if name != "" && !primaryVals[nameKey] && nameCounts[nameKey] == 1 {
+			if name != "" && !primaryVals[strings.ToLower(name)] && nameCounts[nameKey(name)] == 1 {
 				add(name, v)
 			}
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Value < out[j].Value })
 	return out
+}
+
+// completionNameFold reports whether (tool, arg) resolves secondary names
+// case-insensitively: Decl.RefArgs (refByName), list_filters filterRef
+// (listed) and subnet_delete use strings.EqualFold, whereas VM name lookups
+// (resolveVM / listedVM) use exact case-sensitive equality.
+func completionNameFold(tool, arg string) bool {
+	if takesName(tool, arg) || tool == "subnet_delete" {
+		return true
+	}
+	if spec, ok := listSpecs[tool]; ok {
+		for _, f := range spec.filters {
+			if f.arg == arg && f.kind == filterRef {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // completionItems are the id, name and path of each item of the list in a
