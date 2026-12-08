@@ -738,9 +738,9 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 		case p.SubnetID != "":
 			// deploy_apply: the subnet of the plan, by name when the plan
 			// kept it (Линия CLI).
-			subnet := p.SubnetID
+			subnet := strconv.Quote(p.SubnetID)
 			if p.SubnetName != "" && p.SubnetName != p.SubnetID {
-				subnet = p.SubnetName + " (" + p.SubnetID + ")"
+				subnet = PreviewText(p.SubnetName) + " (" + strconv.Quote(p.SubnetID) + ")"
 			}
 			lines = append(lines, previewLabel("network", "сеть")+i18n.Tf("subnet %s", "подсеть %s", subnet))
 		}
@@ -983,9 +983,9 @@ func createCostLines(p CreatePreview) []string {
 		}
 		if p.Resource == ResourcePGCluster {
 			c := p.Cost
-			return []string{previewLabel("cost", "цена") + i18n.Tf("~%.2f %s/month: nodes %.2f, storage %.2f (~%.4f %s/hour); estimate by the tariff of %s, not a bill: %s",
-				"~%.2f %s в месяц: узлы %.2f, хранилище %.2f (~%.4f %s в час); оценка по тарифу от %s, не счёт: %s",
-				c.TotalMonthlyRub, c.Currency, c.ComputeMonthlyRub, c.DiskMonthlyRub, c.TotalHourlyRub, c.Currency, pricing.PGTariffDate, p.TariffURL)}
+			return []string{previewLabel("cost", "цена") + i18n.Tf("~%.2f %s/month: nodes %.2f (%g/hour), storage %.2f (~%.4f %s/hour); estimate by the tariff of %s, not a bill: %s",
+				"~%.2f %s в месяц: узлы %.2f (%g в час), хранилище %.2f (~%.4f %s в час); оценка по тарифу от %s, не счёт: %s",
+				c.TotalMonthlyRub, c.Currency, c.ComputeMonthlyRub, c.HourlyRub, c.DiskMonthlyRub, c.TotalHourlyRub, c.Currency, pricing.PGTariffDate, p.TariffURL)}
 		}
 		if p.Resource == ResourceDNSZone {
 			c := p.Cost
@@ -1042,7 +1042,8 @@ func missingText(m string) string {
 }
 
 var redisParamLabels = map[string]struct{ en, ru string }{
-	"cpu": {"vCPU", "виртуальных ядер"}, "memory_gb": {"RAM", "память"},
+	"specification_id": {"specification", "конфигурация"},
+	"cpu":              {"vCPU", "виртуальных ядер"}, "memory_gb": {"RAM", "память"},
 	"version_id": {"version ID", "версия Redis"}, "type": {"type", "тип кластера"},
 	"shards": {"shards", "шардов"}, "hosts_per_shard": {"hosts per shard", "узлов на шард"},
 }
@@ -1054,6 +1055,16 @@ var paramLabels = map[string]struct {
 	gb     bool
 }{
 	"name":              {"name", "имя", false},
+	"action":            {"action", "действие", false},
+	"direction":         {"direction", "направление", false},
+	"ether_type":        {"ether type", "тип сети", false},
+	"flavor_id":         {"flavor", "flavor", false},
+	"ip_protocol":       {"protocol", "протокол", false},
+	"listener_name":     {"listener name", "имя слушателя", false},
+	"port_range":        {"port range", "диапазон портов", false},
+	"rule_name":         {"rule name", "имя правила", false},
+	"specification_id":  {"specification", "конфигурация", false},
+	"update":            {"update", "обновление", false},
 	"visibility":        {"visibility", "видимость", false},
 	"version":           {"version", "версия", false},
 	"access":            {"access", "доступ", false},
