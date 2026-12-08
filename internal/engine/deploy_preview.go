@@ -7,6 +7,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
 
@@ -124,6 +125,26 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 		}
 	}
 	p.AddPorts(project.Ports, project.UDPPorts, cidr)
+	if len(project.Ports)+len(project.UDPPorts) > 0 {
+		var protos []any
+		if len(project.Ports) > 0 {
+			protos = append(protos, "tcp")
+		}
+		if len(project.UDPPorts) > 0 {
+			protos = append(protos, "udp")
+		}
+		ranges := make([]any, 0, len(project.Ports)+len(project.UDPPorts))
+		for _, port := range project.Ports {
+			ranges = append(ranges, fmt.Sprintf("%d:%d", port, port))
+		}
+		for _, port := range project.UDPPorts {
+			ranges = append(ranges, fmt.Sprintf("%d:%d", port, port))
+		}
+		p.Add("direction", "ingress")
+		p.Add("ether_type", "IPv4")
+		p.Add("ip_protocol", protos)
+		p.Add("port_range", ranges)
+	}
 	p.Add("upload", SSHUpload(""))
 	// The flavor deploy takes (resolveFlavor): the one given, else the
 	// smallest that fits the compose file's services.

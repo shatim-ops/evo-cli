@@ -971,6 +971,24 @@ func createPreview(name string, resp map[string]any) (confirm.Preview, bool) {
 		return confirm.Preview{}, false
 	}
 	p := engine.ShowCreatePreview(name, cp)
+	if name == "deploy" {
+		if upd, ok := resp["update"].(bool); ok {
+			val := i18n.T("no (creates a new VM)", "нет (создаст новую ВМ)")
+			if upd {
+				val = i18n.T("yes (existing VM)", "да (существующая ВМ)")
+			}
+			p.Lines = append(p.Lines, engine.ParamLabel("update")+": "+val)
+		}
+	}
+	if name == "deploy_apply" {
+		if planID, _ := resp["plan_id"].(string); planID != "" {
+			line := i18n.Tf("plan: %s", "план: %s", engine.PreviewText(planID))
+			if exp, _ := resp["expires_at"].(string); exp != "" {
+				line += i18n.Tf(" (expires %s)", " (действует до %s)", engine.PreviewText(exp))
+			}
+			p.Lines = append(p.Lines, line)
+		}
+	}
 	p.Lines = append(p.Lines, deployPortRuleLines(name, resp["port_rules"])...)
 	details := make(map[string]any, len(resp))
 	for k, v := range resp {

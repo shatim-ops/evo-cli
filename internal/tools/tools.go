@@ -2481,7 +2481,11 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	if subnet != nil {
 		gateway = subnet.DefaultGateway
 		if subnet.NoDNS() {
-			netWarnings = append(netWarnings, "subnet "+quoteCloud(subnet.Name)+" has no DNS servers: the VM will not resolve names — Docker and images will not download; add a DNS server to the subnet in the Cloud.ru console")
+			netWarnings = append(netWarnings, i18n.Tf(
+				"subnet %s has no DNS servers: the VM will not resolve names — Docker and images will not download; add a DNS server to the subnet in the Cloud.ru console",
+				"в подсети %s не указаны DNS-серверы: ВМ не будет разрешать имена — Docker и образы не скачаются; добавьте DNS-сервер в настройках подсети в консоли Cloud.ru",
+				quoteCloud(subnet.Name),
+			))
 		}
 	}
 	// The zone's default group (provision.PickSecurityGroup, as deploy).
@@ -2684,6 +2688,10 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			}
 			return i18n.Tf(" The state file could not be saved. Find VM %s with vm_list (or evo vm list) and ask the operator to recover its state before retrying.",
 				" Не удалось сохранить состояние. Найдите ВМ %s через evo vm list и попросите оператора восстановить запись перед повтором.", quoteCloud(vmID))
+		}
+		if recorded, _ := recordedVM(statePath, vmID); recorded {
+			return i18n.Tf(" WARNING: the state file could not be updated (%v); an earlier record for VM %s remains in the state and may lack its final status, IP or opened ports; whether and when to delete it (by its id, or in the Cloud.ru console) — ask the person.",
+				" Не удалось обновить файл состояния (%v). В файле состояния осталась прежняя запись о ВМ %s без итогового статуса, IP или открытых портов. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, quoteCloud(vmID))
 		}
 		return i18n.Tf(" WARNING: the state file could not be saved (%v), so VM %s is NOT in the state and destroy will not find it by this folder; whether and when to delete it (by its id, or in the Cloud.ru console) — ask the person.",
 			" Не удалось сохранить файл состояния (%v). Запись о ВМ %s отсутствует, поэтому evo destroy из этой папки её не найдёт. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, safeVMID(vmID))
@@ -4215,9 +4223,9 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	}
 	// The name and the zone are the cloud's: quoted on one line in evo's
 	// words, as the target beside them is marked (#2427, #2463).
-	label := target.ID
+	label := quoteCloud(target.ID)
 	if target.Name != "" {
-		label = quoteCloud(target.Name) + " (" + target.ID + ")"
+		label = quoteCloud(target.Name) + " (" + quoteCloud(target.ID) + ")"
 	}
 	if z := vmZone(target); z != "" {
 		label += i18n.T(" in zone ", " в зоне ") + quoteCloud(z)
@@ -4230,7 +4238,7 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 		msg = i18n.Tf("VM %s is recorded here but is no longer in the cloud: destroy cleans up its local record and releases what is listed below. "+
 			"Get the user's approval, then call again with confirmed=true.",
 			"ВМ %s записана здесь, но в облаке её уже нет: destroy удаляет её локальную запись и освобождает перечисленное ниже. "+
-				"Получите согласие пользователя, затем вызовите снова с confirmed=true.", target.ID)
+				"Получите согласие пользователя, затем вызовите снова с confirmed=true.", quoteCloud(target.ID))
 	}
 	fip := i18n.T("none: no floating IP of this VM is known", "нет: floating IP этой ВМ не известен")
 	switch {

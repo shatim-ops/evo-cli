@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -157,10 +158,12 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 		return nil, err
 	}
 	req.AvailZones = []provision.ImageAZTarget{{AvailabilityZoneID: zoneID}}
+	imgPreview := willPreview(engine.ResourceImage, name, firstNonEmptyStr(zoneName, zoneID), withCloudInit(args, req.UserDataTemplate != ""), []string{"disk_id", "min_cpu", "min_ram", "min_disk", "has_user_data_template"})
+	imgPreview.Zone = &deployplan.RefSpec{ID: zoneID, Name: firstNonEmptyStr(zoneName, zoneID)}
 	preview := map[string]any{
 		"message": i18n.T("image_create makes a billable image from a disk.",
 			"image_create создаёт платный образ из диска."),
-		"preview": willPreview(engine.ResourceImage, name, firstNonEmptyStr(zoneName, zoneID), withCloudInit(args, req.UserDataTemplate != ""), []string{"disk_id", "min_cpu", "min_ram", "min_disk", "has_user_data_template"}),
+		"preview": imgPreview,
 		"will_create": map[string]any{
 			"name": name, "from_disk": diskID,
 			"zone":    firstNonEmptyStr(zoneRef, zoneName, zoneID),
@@ -296,13 +299,17 @@ func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Pla
 	if name == "" {
 		name = provision.FitName("fip-"+detail.Name, "")
 	}
+	willAttach := map[string]any{"fip": fipRef, "vm": vmRef, "vm_id": vmID, "interface_id": ifaceID, "name": name}
+	if ifaceName != "" {
+		willAttach["interface_name"] = ifaceName
+	}
 	return &Plan{
 		Preview: map[string]any{
 			"message": i18n.T("fip_attach gives the VM a public address.",
 				"fip_attach даёт ВМ публичный адрес."),
 			// The VM by the id its name resolved to too: two VMs may share a
 			// name (§6, axis 4).
-			"will_attach": map[string]any{"fip": fipRef, "vm": vmRef, "vm_id": vmID},
+			"will_attach": willAttach,
 		},
 		Execute: func(ctx context.Context) (string, bool) {
 			res, err := eng.Cloud.AttachFloatingIP(ctx, fipID, pid, ifaceID, name)
