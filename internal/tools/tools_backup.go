@@ -821,6 +821,7 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 		dp := diskCreatePreview(eng, req, "", "", backupZoneName(ctx, eng, src, zoneID))
 		// What the disk is made of, and what stays as it is: in the lines
 		// the person reads, not in the details only.
+		dp.Add("action", "restore")
 		dp.Add("backup_id", id)
 		dp.Add("backup_name", b["name"])
 		dp.Add("source_disk", fmt.Sprintf("%s (%v)", srcName, r["resource_id"]))
@@ -835,7 +836,7 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 			"message": i18n.T("backup_restore makes a new billable disk from the backup; the backup and the disk it was made of are not changed.",
 				"backup_restore создаёт из копии новый платный диск; копия и диск, из которого она сделана, не меняются."),
 			"will_create": map[string]any{
-				"name": name, "size_gb": sizeGB, "disk_type": typeName, "disk_type_from": typeFrom, "zone_id": zoneID,
+				"action": "restore", "name": name, "size_gb": sizeGB, "disk_type": typeName, "disk_type_from": typeFrom, "zone_id": zoneID,
 				"backup_id": id, "backup_name": b["name"], "description": cfg.Description,
 				"source_disk_id": r["resource_id"], "source_disk_name": srcName, "source_exists": r["resource_exists"],
 				"unchanged": i18n.T("the backup and the disk it was made of", "копия и диск, из которого она сделана"),
