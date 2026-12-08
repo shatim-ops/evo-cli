@@ -330,6 +330,54 @@ func TestOpenLeft_UppercaseVMUUIDAndCorruptGroupBinding(t *testing.T) {
 			t.Fatalf("OpenLeft malformed security_groups[0].id = %+v (ruleCalls=%d), want Unread=%s and 0 ruleCalls", left, cloud.total, clerrors.CodeAPIError)
 		}
 	})
+
+	t.Run("malformed security_groups[0].id matching catalog still warns API_ERROR", func(t *testing.T) {
+		cloud := &countingRulesCloud{
+			mockCloudAPI: &mockCloudAPI{
+				listSecurityGroupsFn: func(context.Context, string) ([]*provision.SecurityGroup, error) {
+					return []*provision.SecurityGroup{{ID: "malformed-id", Name: "web-sg"}}, nil
+				},
+				listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+					return []*provision.Interface{{
+						ID:             "00000000-0000-4000-8000-00000000cc33",
+						VM:             &provision.InterfaceVM{ID: vmLower, Name: "web"},
+						SecurityGroups: []provision.InterfaceGroup{{ID: "malformed-id", Name: "web-sg", State: "created"}},
+					}}, nil
+				},
+			},
+			calls: map[string]int{},
+		}
+		eng, _ := newTestEngine(t, cloud.mockCloudAPI, newMockDeployer())
+		eng.Cloud = cloud
+		left := eng.OpenLeft(context.Background(), "p", vmLower, nil, nil)
+		if left == nil || left.Unread != clerrors.CodeAPIError || cloud.total != 0 {
+			t.Fatalf("OpenLeft malformed security_groups[0].id matching catalog = %+v (ruleCalls=%d), want Unread=%s and 0 ruleCalls", left, cloud.total, clerrors.CodeAPIError)
+		}
+	})
+
+	t.Run("malformed security_groups[0].id warns API_ERROR when catalog is unreachable", func(t *testing.T) {
+		cloud := &countingRulesCloud{
+			mockCloudAPI: &mockCloudAPI{
+				listSecurityGroupsFn: func(context.Context, string) ([]*provision.SecurityGroup, error) {
+					return nil, clerrors.New(clerrors.CodeAPIUnreachable, "cannot reach Cloud.ru API", "")
+				},
+				listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+					return []*provision.Interface{{
+						ID:             "00000000-0000-4000-8000-00000000cc33",
+						VM:             &provision.InterfaceVM{ID: vmLower, Name: "web"},
+						SecurityGroups: []provision.InterfaceGroup{{ID: "malformed-id", Name: "web-sg", State: "created"}},
+					}}, nil
+				},
+			},
+			calls: map[string]int{},
+		}
+		eng, _ := newTestEngine(t, cloud.mockCloudAPI, newMockDeployer())
+		eng.Cloud = cloud
+		left := eng.OpenLeft(context.Background(), "p", vmLower, nil, nil)
+		if left == nil || left.Unread != clerrors.CodeAPIError || cloud.total != 0 {
+			t.Fatalf("OpenLeft malformed security_groups[0].id with unreachable catalog = %+v (ruleCalls=%d), want Unread=%s and 0 ruleCalls", left, cloud.total, clerrors.CodeAPIError)
+		}
+	})
 }
 
 type countingRulesCloud struct {
