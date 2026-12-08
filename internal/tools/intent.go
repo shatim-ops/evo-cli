@@ -1216,15 +1216,20 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 		return eng
 	}
 	hasDecisions := intent.HasManualDecisions()
+	manuallyClosed := 0
 	for _, in := range r.pendingIntents(root) {
 		if (r.projectBound && in.OpenedHere()) || slices.Contains(own, in.ID) {
 			leftOut = true
 			continue
 		}
+		k := pendingRecordID{in.Dir, in.ID}
 		if hasDecisions && manualReviewClosed(root, in, engineFor(in)) {
+			if !shown[k] {
+				delivered = append(delivered, k)
+				manuallyClosed++
+			}
 			continue
 		}
-		k := pendingRecordID{in.Dir, in.ID}
 		if shown[k] && !kept[k] {
 			continue
 		}
@@ -1245,7 +1250,7 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 			others++
 		}
 	}
-	if len(named) == 0 {
+	if len(named) == 0 && manuallyClosed == 0 {
 		return nil, leftOut, nil // nothing to name: no engine is built for the key
 	}
 	fold := max(others-foldPendingAfter, 0)
@@ -1263,6 +1268,9 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 		// (H10), and the default says so («Риск», conclusion 187).
 		notes = append(notes, i18n.Tf("and %d more, started before these: evo doctor (over MCP on stdio — the doctor tool) shows every one",
 			"и ещё %d, начатых раньше этих: evo doctor (по MCP по stdio — инструмент doctor) показывает все", folded))
+	}
+	if manuallyClosed > 0 {
+		notes = append(notes, manualClosedSummary(manuallyClosed))
 	}
 	return notes, leftOut, delivered
 }

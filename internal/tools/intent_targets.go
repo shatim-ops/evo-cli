@@ -255,6 +255,13 @@ func manualReviewClosed(root string, in intent.Intent, eng *engine.Engine) bool 
 	return err == nil && closed
 }
 
+// manualClosedSummary reports only the count of receipts dismissed via local
+// manual review, without revealing receipt IDs, resource names, or targets.
+func manualClosedSummary(n int) string {
+	return i18n.Tf("closed manually: %d (cloud outcome unknown)",
+		"закрыто вручную: %d (облачный исход неизвестен)", n)
+}
+
 func sameReceiptDirectory(a, b string) bool {
 	x, err := os.Stat(a)
 	if err != nil {
