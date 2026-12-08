@@ -459,27 +459,30 @@ func addRule(rec *state.DeploymentRecord, r state.SGRule) {
 // goes into fields of answers that are not marked as such; the rules of
 // the group name them (list_security_groups).
 func GroupOnlyNote(g GroupOnlyPort) string {
-	return "port " + g.Port + " is NOT open to the source asked for: a rule lets it in only from another security group " +
-		"(list_security_groups with rules=true names it) — no rule created; to open it, ask the person and add the rule with sg_rule_create"
+	return i18n.Tf(
+		"port %s is NOT open to the source asked for: a rule lets it in only from another security group (list_security_groups with rules=true names it) — no rule created; to open it, ask the person and add the rule with sg_rule_create",
+		"порт %s НЕ открыт для запрошенного источника: правило пускает его только из другой группы безопасности (список правил: evo vpc security-groups --rules) — правило не создавалось; чтобы открыть его, спросите человека и добавьте правило через evo vpc sg-rule-create",
+		g.Port,
+	)
 }
 
-// Note is a one-line summary of an OpenResult for MCP results.
+// Note is a one-line summary of an OpenResult for tool answers.
 func (r OpenResult) Note() string {
 	var parts []string
 	if len(r.Opened) > 0 {
-		parts = append(parts, "opened ports "+strings.Join(r.Opened, ","))
+		parts = append(parts, i18n.Tf("opened ports %s", "открыты порты %s", strings.Join(r.Opened, ",")))
 	}
 	if len(r.AlreadyOpen) > 0 {
-		parts = append(parts, "already open "+strings.Join(r.AlreadyOpen, ","))
+		parts = append(parts, i18n.Tf("already open %s", "уже открыты %s", strings.Join(r.AlreadyOpen, ",")))
 	}
 	for _, g := range r.OnlyFromGroups {
 		parts = append(parts, GroupOnlyNote(g))
 	}
 	if len(r.Failed) > 0 {
-		parts = append(parts, "FAILED to open "+strings.Join(r.Failed, ",")+" — open them manually in the console")
+		parts = append(parts, i18n.Tf("FAILED to open %s — open them manually in the console", "не удалось открыть %s — откройте их вручную в консоли", strings.Join(r.Failed, ",")))
 	}
 	if len(r.Untracked) > 0 {
-		parts = append(parts, "rule ID unknown for "+strings.Join(r.Untracked, ",")+" — destroy will not close it")
+		parts = append(parts, i18n.Tf("rule ID unknown for %s — destroy will not close it", "ID правила для %s неизвестен — destroy его не закроет", strings.Join(r.Untracked, ",")))
 	}
 	return strings.Join(parts, "; ")
 }

@@ -183,7 +183,7 @@ func TestVMCreatePreview_Russian(t *testing.T) {
 		"  образ:      Ubuntu 22.04 (" + pvImage + ")\n",
 		"  диск:       загрузочный, 20 ГБ (цена по тарифу SSD)\n", // raised to the image's min_disk
 		"  внешний IP: будет создан и привязан floating IP\n",
-		"  цена:       ~1090.65 RUB в месяц (вычисления 712.92 + диск 228.40 + floating IP 149.33), оценка по тарифной карте evo, а не счёт\n",
+		"  цена:       ~1090.65 RUB в месяц (вычисления 712.92, 0.98 в час + диск 228.40 + floating IP 149.33), оценка по тарифной карте evo, а не счёт\n",
 		"  цена API:   не получена (price-calculation: not in this fake), показана оценка\n",
 		"provision не выполняется: нужно подтверждение, а stdin — не терминал",
 	})
@@ -208,7 +208,7 @@ func TestVMCreatePreview_English(t *testing.T) {
 		"  image:     Ubuntu 22.04 (" + pvImage + ")\n",
 		"  disk:      20 GB boot disk (priced at the SSD rate)\n",
 		"  public IP: none (private VM, no floating IP)\n",
-		"  cost:      ~941.32 RUB/month (compute 712.92 + disk 228.40), evo rate-card estimate, not a bill\n",
+		"  cost:      ~941.32 RUB/month (compute 712.92, 0.98/hour + disk 228.40), evo rate-card estimate, not a bill\n",
 		"  API price: none (price-calculation: not in this fake), the estimate is shown\n",
 	})
 	assertNoJargon(t, out)
@@ -352,8 +352,8 @@ func TestK8sCreatePreview_NoPrice(t *testing.T) {
 		"План: создать кластер Kubernetes k-1 в зоне ru.AZ-1\n",
 		"  Будет создано: кластер Managed Kubernetes k-1\n",
 		"  проект:     " + pvProject + " (из CLOUDRU_PROJECT_ID)\n",
-		"  зона:       ru.AZ-1\n",
-		"  flavor:     gen-2-4\n",
+		"  зона:       ru.AZ-1 (" + pvZone + ")\n",
+		"  flavor:     gen-2-4 (" + pvFlavor + ")\n",
 		"  vCPU:       2\n",
 		"  RAM:        4 ГБ\n",
 		"  версия:     v1.31.4\n",

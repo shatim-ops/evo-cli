@@ -153,12 +153,16 @@ type k8sPlan struct {
 // the preview of k8s_create (k8sPreview).
 func (p k8sPlan) resolved() map[string]any {
 	cp := p.req.ControlPlaneConfiguration
-	return map[string]any{
+	out := map[string]any{
 		"zone": p.zone, "subnet_id": p.req.NetworkConfiguration.PrivateVipSubnetID, "subnet_name": p.subnetName,
-		"flavor": p.flavor.Name, "cpu": p.flavor.CPU, "ram_gb": p.flavor.RAM,
+		"flavor": p.flavor.Name, "flavor_id": p.flavor.FlavorID, "cpu": p.flavor.CPU, "ram_gb": p.flavor.RAM,
 		"version": cp.Version, "master_count": cp.SizingConfiguration.MasterCount,
 		"kube_api_internet": p.req.NetworkConfiguration.KubeApiInternet,
 	}
+	if len(cp.Zones) > 0 && cp.Zones[0] != "" {
+		out["zone_id"] = cp.Zones[0]
+	}
+	return out
 }
 
 // pickK8sFlavor is the flavor of the masters (k8s_create, k8s_plan) or of
@@ -1143,7 +1147,7 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 	// a consented call does not make.
 	preview := func(ctx context.Context) (map[string]any, error) {
 		preview, err := s.completePreview(ctx, nil, k8sPreview(engine.ResourceK8sNodePool, name, args,
-			map[string]any{"flavor": flavor.Name, "cpu": flavor.CPU, "ram_gb": flavor.RAM, "count": count, "disk_gb": diskSize,
+			map[string]any{"flavor": flavor.Name, "flavor_id": flavor.FlavorID, "cpu": flavor.CPU, "ram_gb": flavor.RAM, "count": count, "disk_gb": diskSize,
 				"zone": zone.name, "nodes_subnet_id": nodesSubnetID, "nodes_subnet_name": nodesSubnetName,
 				"security_group_id": sgID, "security_group_name": sgName,
 				// evo chooses it: the preview names it (CLAUDE.md §6, axis 4).
@@ -1420,7 +1424,9 @@ func k8sPreview(resource, name string, args, resolved map[string]any) engine.Cre
 	if z == "" {
 		z = stringArg(args, "zone")
 	}
-	if z != "" {
+	if zoneID, _ := resolved["zone_id"].(string); zoneID != "" {
+		p.Zone = &deployplan.RefSpec{ID: zoneID, Name: z}
+	} else if z != "" {
 		if looksUUID(z) {
 			p.Zone = &deployplan.RefSpec{ID: z}
 		} else {
@@ -1429,7 +1435,7 @@ func k8sPreview(resource, name string, args, resolved map[string]any) engine.Cre
 	}
 	p.Add("cluster_id", stringArg(args, "cluster_id"))
 	skip := []string{"name", "zone", "cluster_id"}
-	for _, k := range []string{"flavor", "cpu", "ram_gb", "count", "disk_gb", "version", "master_count", "subnet_id", "subnet_name", "nodes_subnet_id", "nodes_subnet_name", "security_group_id", "security_group_name", "kube_api_internet", "update_strategy"} {
+	for _, k := range []string{"flavor", "flavor_id", "cpu", "ram_gb", "count", "disk_gb", "version", "master_count", "subnet_id", "subnet_name", "nodes_subnet_id", "nodes_subnet_name", "security_group_id", "security_group_name", "kube_api_internet", "update_strategy"} {
 		if v, ok := resolved[k]; ok {
 			p.Add(k, v)
 			skip = append(skip, k)
