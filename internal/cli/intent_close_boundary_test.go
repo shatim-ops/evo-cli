@@ -222,3 +222,117 @@ func TestIntentClose_Refusals(t *testing.T) {
 		t.Fatalf("intent-decisions created after refused calls: %v", err)
 	}
 }
+
+func TestIntentClose_UnsupportedSkipsLegacyMigration(t *testing.T) {
+	w, _ := withJSONWorld(t)
+	home := t.TempDir()
+	t.Setenv(config.EnvConfigDir, "")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+	t.Setenv("APPDATA", filepath.Join(home, "appdata"))
+
+	base, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(base, config.LegacyAppName)
+	if err := os.MkdirAll(legacy, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgBytes := []byte("profiles:\n  default:\n    project_id: " + pvProject + "\n")
+	credBytes := []byte("profiles:\n  default:\n    key_id: " + fakeKeyID + "\n    secret: " + fakeSecret + "\n")
+	if err := os.WriteFile(filepath.Join(legacy, "config.yaml"), cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, "credentials.yaml"), credBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	modern := filepath.Join(base, config.AppName)
+	if _, err := os.Stat(modern); !os.IsNotExist(err) {
+		t.Fatalf("modern config dir already exists: %v", err)
+	}
+
+	rec, err := intent.Open(intent.Dir(w.dir), intent.Intent{
+		Tool:      "redis_create",
+		Name:      "legacy-migration-target",
+		StartedAt: time.Now(),
+		Surface:   "cli",
+		Counts:    true,
+		Ended:     true,
+		Sent:      true,
+		ProjectID: pvProject,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(rec.Dir, rec.ID+".json")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if runtime.GOOS != "windows" {
+		old := manualCloseSupported
+		manualCloseSupported = func() error {
+			return clerrors.New(
+				clerrors.CodeConfigInvalid,
+				"Manual closing of intent receipts is not supported on Windows yet and is planned for 1.11.",
+				"Use 'evo doctor' or 'evo history --check' to inspect open receipts.",
+			)
+		}
+		t.Cleanup(func() { manualCloseSupported = old })
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		json bool
+	}{
+		{"plain", []string{"intent", "close", rec.ID}, false},
+		{"trailing json", []string{"intent", "close", rec.ID, "--json"}, true},
+		{"leading json", []string{"--json", "intent", "close", rec.ID}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out, stderr := runCLI(t, "", tc.args...)
+			if code != clerrors.ExitAuth {
+				t.Fatalf("exit = %d, want %d (out=%q stderr=%q)", code, clerrors.ExitAuth, out, stderr)
+			}
+			if tc.json {
+				var payload struct {
+					Error struct {
+						Reason  string `json:"reason"`
+						Message string `json:"message"`
+					} `json:"error"`
+				}
+				if err := json.Unmarshal([]byte(stderr), &payload); err != nil {
+					t.Fatalf("invalid JSON error: %v (%q)", err, stderr)
+				}
+				if payload.Error.Reason != clerrors.CodeConfigInvalid {
+					t.Fatalf("reason = %q, want %q", payload.Error.Reason, clerrors.CodeConfigInvalid)
+				}
+			} else if !strings.Contains(stderr, "Windows") || !strings.Contains(stderr, "1.11") {
+				t.Fatalf("stderr = %q, want Windows 1.11 refusal", stderr)
+			}
+			if _, err := os.Stat(modern); !os.IsNotExist(err) {
+				t.Fatalf("legacy config was migrated to %s during refused intent close: %v", modern, err)
+			}
+			entries, err := os.ReadDir(base)
+			if err != nil || len(entries) != 1 || entries[0].Name() != config.LegacyAppName {
+				t.Fatalf("unexpected entries in %s: %v, %v", base, entries, err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("receipt changed: %v", err)
+			}
+		})
+	}
+
+	// Prove the fixture really triggers MigrateLegacyDir when allowed.
+	if _, err := config.MigrateLegacyDir(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(modern); err != nil {
+		t.Fatalf("expected fixture to migrate when MigrateLegacyDir runs: %v", err)
+	}
+}

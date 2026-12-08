@@ -52,7 +52,10 @@ func manualDirectory(path string, private bool) error {
 	if err != nil {
 		return err
 	}
-	if !st.IsDir() || (private && (runtime.GOOS != "windows" && st.Mode().Perm()&0077 != 0 || config.PrivateDirWarning(path) != "")) {
+	if !st.IsDir() || runtime.GOOS != "windows" && (st.Mode().Perm()&0022 != 0 || !manualSafeOwnership(st)) {
+		return manualError("Unsafe directory for manual decisions.", "Небезопасный каталог для ручных решений.")
+	}
+	if private && (runtime.GOOS != "windows" && st.Mode().Perm()&0077 != 0 || config.PrivateDirWarning(path) != "") {
 		return manualError("Unsafe directory for manual decisions.", "Небезопасный каталог для ручных решений.")
 	}
 	return nil
@@ -66,7 +69,7 @@ func trustedConfigDirectory() error {
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() || runtime.GOOS != "windows" && info.Mode().Perm()&0022 != 0 || config.PrivateDirWarning(path) != "" {
+	if !info.IsDir() || runtime.GOOS != "windows" && (info.Mode().Perm()&0022 != 0 || !manualSafeOwnership(info)) || config.PrivateDirWarning(path) != "" {
 		return manualError("The configuration directory is not safe for manual decisions.", "Каталог конфигурации не защищён от подмены ручных решений.")
 	}
 	return nil
@@ -128,6 +131,19 @@ func PreviewManual(root, id, profile string) (*ManualSnapshot, error) {
 	return &ManualSnapshot{Record: in, source: f, digest: hex.EncodeToString(hash[:]), profile: profile, audit: filepath.Join(config.Dir(), "intent-decisions", hex.EncodeToString(bucket[:]))}, nil
 }
 
+// manualRecordLifecycleError enforces lifecycle invariants directly on the
+// snapshot's record without probing lock files. Legacy receipts without
+// OwnerLock are refused whenever their PID is alive, regardless of age or clock skew.
+func manualRecordLifecycleError(in Intent) error {
+	if in.Held || in.OpenedHere() || in.otherActiveAtRead || !in.Sent || !in.Counts {
+		return manualError("The receipt may be active, held or of an unsupported format.", "Квитанция может быть активной, удержанной или неподдерживаемого формата.")
+	}
+	if !in.Ended && (in.Machine == "" || in.Machine != thisMachine() || in.PID <= 0 || !in.OwnerLock && processAlive(in.PID)) {
+		return manualError("The receipt may be active, held or of an unsupported format.", "Квитанция может быть активной, удержанной или неподдерживаемого формата.")
+	}
+	return nil
+}
+
 // Eligible returns an error if the known owner, project or lifecycle does not
 // allow a human to dismiss this receipt. Tool-specific scope is checked by the caller.
 func (s *ManualSnapshot) Eligible(key *state.Maker, project string) error {
@@ -135,10 +151,10 @@ func (s *ManualSnapshot) Eligible(key *state.Maker, project string) error {
 	if in.Key == nil || key == nil || in.Key.ServiceAccountID == "" || in.Key.ServiceAccountID != key.ServiceAccountID || project == "" || in.ProjectID != project {
 		return manualError("Cannot verify the owner and project of this receipt.", "Не удалось подтвердить владельца и проект квитанции.")
 	}
-	if in.Held || in.InFlight() || !in.Ended && (in.Machine == "" || in.Machine != thisMachine() || in.PID <= 0) || !in.Sent || !in.Counts {
+	if in.InFlight() {
 		return manualError("The receipt may be active, held or of an unsupported format.", "Квитанция может быть активной, удержанной или неподдерживаемого формата.")
 	}
-	return nil
+	return manualRecordLifecycleError(in)
 }
 
 type manualDecision struct {
@@ -202,7 +218,12 @@ func (s *ManualSnapshot) Marked() (bool, error) {
 		if !same {
 			continue
 		}
-		data, err := config.ReadFileNoFollow(filepath.Join(dir, "decision.json"))
+		df, err := openManualReceipt(filepath.Join(dir, "decision.json"))
+		if err != nil {
+			return false, err
+		}
+		data, err := io.ReadAll(df)
+		df.Close()
 		if err != nil {
 			return false, err
 		}
@@ -222,6 +243,9 @@ func (s *ManualSnapshot) Marked() (bool, error) {
 // Replacements by older clients invalidate the anchor without any cooperation.
 func (s *ManualSnapshot) Apply(recheck func() (*ManualSnapshot, error)) error {
 	if err := ManualCloseSupported(); err != nil {
+		return err
+	}
+	if err := manualRecordLifecycleError(s.Record); err != nil {
 		return err
 	}
 	if err := trustedConfigDirectory(); err != nil {
@@ -249,6 +273,9 @@ func (s *ManualSnapshot) Apply(recheck func() (*ManualSnapshot, error)) error {
 			return err
 		}
 		defer fresh.Close()
+		if err := manualRecordLifecycleError(fresh.Record); err != nil {
+			return err
+		}
 		if s.audit != fresh.audit || s.digest != fresh.digest || !sameObject(s.source, fresh.source) {
 			return manualError("Receipt changed. Review it again.", "Квитанция изменилась. Проверьте её заново.")
 		}

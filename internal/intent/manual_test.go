@@ -327,3 +327,178 @@ func TestManualOwnerEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestManualLegacyLivePIDRefused(t *testing.T) {
+	key := &state.Maker{ServiceAccountID: "account", KeyID: "1234****5678"}
+	for _, tc := range []struct {
+		name  string
+		pid   int
+		start time.Time
+	}{
+		{"25h old live ppid", os.Getppid(), time.Now().Add(-25 * time.Hour)},
+		{"25h old current pid", os.Getpid(), time.Now().Add(-25 * time.Hour)},
+		{"future start live ppid", os.Getppid(), time.Now().Add(time.Hour)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("CLOUDRU_CONFIG_DIR", t.TempDir())
+			dir := Dir(root)
+			if err := config.MkdirPrivate(dir); err != nil {
+				t.Fatal(err)
+			}
+			rec := Intent{
+				Dir:       dir,
+				ID:        "0123456789abcdef",
+				Tool:      "redis_create",
+				Name:      "data",
+				Surface:   "cli",
+				StartedAt: tc.start,
+				Machine:   thisMachine(),
+				PID:       tc.pid,
+				Counts:    true,
+				Sent:      true,
+				Key:       key,
+				ProjectID: "project",
+			}
+			if err := write(rec); err != nil {
+				t.Fatal(err)
+			}
+			load := func() (*ManualSnapshot, error) { return PreviewManual(root, rec.ID, "default") }
+			s, err := load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if s.Record.OwnerLock || s.Record.Ended {
+				t.Fatalf("expected unfinished legacy receipt: %+v", s.Record)
+			}
+			if err := s.Eligible(key, "project"); err == nil {
+				t.Fatalf("Eligible accepted unfinished legacy receipt with live PID %d", tc.pid)
+			}
+			if err := s.Apply(load); err == nil {
+				t.Fatalf("Apply accepted unfinished legacy receipt with live PID %d", tc.pid)
+			}
+			if files, _ := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*", "decision.json")); len(files) != 0 {
+				t.Fatalf("decision published for live legacy PID: %v", files)
+			}
+		})
+	}
+
+	t.Run("25h old dead pid allowed", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("CLOUDRU_CONFIG_DIR", t.TempDir())
+		dir := Dir(root)
+		if err := config.MkdirPrivate(dir); err != nil {
+			t.Fatal(err)
+		}
+		rec := Intent{
+			Dir:       dir,
+			ID:        "fedcba9876543210",
+			Tool:      "redis_create",
+			Name:      "data",
+			Surface:   "cli",
+			StartedAt: time.Now().Add(-25 * time.Hour),
+			Machine:   thisMachine(),
+			PID:       deadPID(t),
+			Counts:    true,
+			Sent:      true,
+			Key:       key,
+			ProjectID: "project",
+		}
+		if err := write(rec); err != nil {
+			t.Fatal(err)
+		}
+		load := func() (*ManualSnapshot, error) { return PreviewManual(root, rec.ID, "default") }
+		s, err := load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if err := s.Eligible(key, "project"); err != nil {
+			t.Fatalf("Eligible refused dead legacy PID: %v", err)
+		}
+		if err := s.Apply(load); err != nil {
+			t.Fatalf("Apply refused dead legacy PID: %v", err)
+		}
+	})
+}
+
+func TestManualUnsafeReceiptPermissions(t *testing.T) {
+	for _, mode := range []os.FileMode{0o664, 0o666} {
+		t.Run(mode.String(), func(t *testing.T) {
+			root, rec, load := manualFixture(t)
+			path := recordPath(rec.Dir, rec.ID)
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+			if s, err := load(); err == nil {
+				s.Close()
+				t.Fatalf("PreviewManual accepted receipt with mode %04o", mode)
+			}
+			if files, _ := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*", "decision.json")); len(files) != 0 {
+				t.Fatalf("decision published for unsafe receipt mode %04o: %v", mode, files)
+			}
+			if p := Pending(Dir(root)); len(p) != 1 || p[0].ID != rec.ID {
+				t.Fatalf("original receipt affected: %+v", p)
+			}
+		})
+	}
+
+	t.Run("hardlink to world-writable receipt", func(t *testing.T) {
+		root, rec, load := manualFixture(t)
+		origPath := recordPath(rec.Dir, rec.ID)
+		data, err := os.ReadFile(origPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outside := filepath.Join(t.TempDir(), "shared.json")
+		if err := os.WriteFile(outside, data, 0o666); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(outside, 0o666); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(origPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(outside, origPath); err != nil {
+			t.Fatal(err)
+		}
+		if s, err := load(); err == nil {
+			s.Close()
+			t.Fatalf("PreviewManual accepted hardlink to 0666 receipt in %s", root)
+		}
+		if files, _ := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*", "decision.json")); len(files) != 0 {
+			t.Fatalf("decision published for hardlink to 0666 receipt: %v", files)
+		}
+	})
+
+	t.Run("chmod after preview blocks apply", func(t *testing.T) {
+		_, rec, load := manualFixture(t)
+		s, err := load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if err := os.Chmod(recordPath(rec.Dir, rec.ID), 0o664); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Apply(load); err == nil {
+			t.Fatal("Apply published decision after receipt became group-writable")
+		}
+		if files, _ := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*", "decision.json")); len(files) != 0 {
+			t.Fatalf("decision published after receipt chmod: %v", files)
+		}
+	})
+
+	t.Run("group-writable intents directory", func(t *testing.T) {
+		_, rec, load := manualFixture(t)
+		if err := os.Chmod(rec.Dir, 0o775); err != nil {
+			t.Fatal(err)
+		}
+		if s, err := load(); err == nil {
+			s.Close()
+			t.Fatal("PreviewManual accepted receipt in group-writable intents directory")
+		}
+	})
+}

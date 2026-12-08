@@ -180,16 +180,61 @@ func partyFloatingIP(ctx context.Context, r *Registry, ref string) (string, erro
 }
 
 // CheckManualIntentScope uses the project and repeat rules of the exact tool.
-// In particular, a manual review cannot change the evidence for a network retry.
+// In particular, a manual review cannot change the evidence for a network retry
+// or accept a receipt whose target form does not match the tool's rules.
 func CheckManualIntentScope(in intent.Intent, cfg config.Config) error {
 	if everySendIsAChange[in.Tool].observe != nil {
 		return errors.New(i18n.T("This receipt protects a network create from being repeated. Verify its target with the original key.", "Эта квитанция защищает от повторного создания сетевого ресурса. Проверьте цель исходным ключом."))
 	}
+	d, ok := decls[in.Tool]
 	eng := &engine.Engine{Config: cfg}
-	if !decls[in.Tool].Project || projectOfCall(eng, in, nil) != cfg.ProjectID || in.Name == "" && in.Target == "" {
+	if !ok || !d.Project || cfg.ProjectID == "" || len(targetArgs(in.Tool)) != 0 || projectOfCall(eng, in, nil) != cfg.ProjectID || !validManualIntentTarget(in) {
 		return errors.New(i18n.T("Cannot establish the project's scope and exact target of this operation.", "Не удалось установить область проекта и точную цель этой операции."))
 	}
 	return nil
+}
+
+func validManualIntentTarget(in intent.Intent) bool {
+	args := spelledArgs(in)
+	var wantName, wantTarget string
+	if rule := everySendIsAChange[in.Tool]; rule.target != nil {
+		var err error
+		wantName, wantTarget, err = rule.target(nil, nil, args)
+		if err != nil {
+			return false
+		}
+	} else {
+		wantName, wantTarget = intentResource(in.Tool, args)
+	}
+	if wantName != in.Name || wantTarget != in.Target {
+		return false
+	}
+	hasName := strings.TrimSpace(in.Name) != ""
+	hasTarget := false
+	if in.Target != "" {
+		arg, val, ok := strings.Cut(in.Target, "=")
+		if !ok || arg == "" || strings.TrimSpace(val) == "" {
+			return false
+		}
+		hasTarget = true
+	}
+	if _, ok := createNameOf(in.Tool); ok {
+		return hasName
+	}
+	if del, ok := deleteOf(in.Tool); ok {
+		for _, a := range decls[in.Tool].IDArgs {
+			if a.name == del.arg && a.why != whyProjectArg {
+				arg, _, _ := strings.Cut(in.Target, "=")
+				return !hasName && hasTarget && arg == del.arg
+			}
+		}
+		return del.arg == "name" && hasName && !hasTarget
+	}
+	if everySendIsAChange[in.Tool].target != nil {
+		return hasName || hasTarget
+	}
+	cli := decls[in.Tool].CLI
+	return hasName && !hasTarget && len(cli.Args) == 1 && cli.Args[0] == "name" && (cli.Verb == "start" || cli.Verb == "stop")
 }
 
 // manualReviewClosed affects diagnostic output only. A failed read always

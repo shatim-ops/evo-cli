@@ -29,6 +29,7 @@ func ManualCloseSupported() error {
 	)
 }
 
+func manualSafeOwnership(os.FileInfo) bool       { return false }
 func openManualReceipt(string) (*os.File, error) { return nil, ManualCloseSupported() }
 func publishManualDirectory(string, string) error {
 	return ManualCloseSupported()

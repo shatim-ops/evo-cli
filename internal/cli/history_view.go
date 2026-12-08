@@ -168,6 +168,10 @@ func renderHistory(p *output.Printer, w io.Writer, reg *tools.Registry, text str
 	return nil
 }
 
+// manualCloseSupported is overridden in tests to exercise unsupported platforms
+// without skipping the real Windows implementation on Windows.
+var manualCloseSupported = intent.ManualCloseSupported
+
 func newIntentCmd() *cobra.Command {
 	group := &cobra.Command{
 		Use:   "intent",
@@ -185,7 +189,7 @@ func newIntentCmd() *cobra.Command {
 		),
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := intent.ManualCloseSupported(); err != nil {
+			if err := manualCloseSupported(); err != nil {
 				return err
 			}
 			refused := func() error {

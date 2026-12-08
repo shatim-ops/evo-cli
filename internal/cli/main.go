@@ -204,9 +204,14 @@ func run(args []string) int {
 		flagJSON, flagVerbose, flagNoColor, flagYes, flagDryRun = false, false, false, false, false
 		flagProfile, flagProjectID, flagRegion = "", "", ""
 	}()
-	// Migrate before commands read their profiles. Emit the notice after
-	// Cobra has resolved the command and parsed its project restriction.
-	migration, migrationErr := config.MigrateLegacyDir()
+	// Migrate before commands read their profiles. Skip migration when
+	// manual intent close is unsupported on this OS (Windows) so the refusal
+	// makes zero filesystem modifications even with a legacy cloudru-vm dir.
+	var migration string
+	var migrationErr error
+	if !(manualCloseSupported() != nil && isIntentCloseCommand(rootCmd, args)) {
+		migration, migrationErr = config.MigrateLegacyDir()
+	}
 	reportMigration := func(cmd *cobra.Command, parseFailed bool) {
 		if migration == "" && migrationErr == nil {
 			return
@@ -282,6 +287,11 @@ func inMCPCommandTree(cmd *cobra.Command) bool {
 		}
 	}
 	return false
+}
+
+func isIntentCloseCommand(root *cobra.Command, args []string) bool {
+	c, _, err := root.Find(args)
+	return err == nil && c != nil && c.Name() == "close" && c.Parent() != nil && c.Parent().Name() == "intent" && c.Parent().Parent() == root
 }
 
 // mcpCommand reports whether args run the server, "evo mcp …", and not
