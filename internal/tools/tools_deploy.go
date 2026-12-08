@@ -575,6 +575,9 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		}
 	}
 	preview := engine.PlanPreview(plan)
+	if plan.Network.FloatingIP {
+		preview.Add("floating_ip_name", plannedFloatingIPName(ctx, eng, plan.ProjectID, provision.FitName(plan.VM.Name, "-fip")))
+	}
 	preview.Add("ssh_public_key", describeVMKey(plan.PublicKey, !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey))
 	if len(approvedKeys) > 0 {
 		preview.Add("user_ssh_public_keys", userKeyNames(approvedKeys))

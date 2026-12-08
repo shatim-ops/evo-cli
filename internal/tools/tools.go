@@ -2293,7 +2293,11 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	// not listed now: the question, with or without consent — a person
 	// says whether to reserve another (D107; «Риск», conclusion 180, У2).
 	if vm == nil && !noPublicIP {
-		project := firstNonEmptyStr(stringArg(args, "project_id"), eng.Config.ProjectID)
+		project := firstNonEmptyStr(stringArg(args, "project_id"), preview.ProjectID, eng.Config.ProjectID)
+		if vmName := stringArg(args, "name"); vmName != "" {
+			preview.Add("floating_ip_name", plannedFloatingIPName(ctx, eng, project, provision.DefaultBootFIPName(vmName)))
+			answer["preview"] = preview
+		}
 		if ask := addressAsked(ctx, eng, project, stringArg(args, "name")); ask != nil {
 			return answered(s.addressQuestion(ctx, "provision", eng, ask, answer), false), nil
 		}

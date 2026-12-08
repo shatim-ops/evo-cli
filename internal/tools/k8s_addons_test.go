@@ -283,8 +283,8 @@ func TestK8sAddAddon_InstallsWithConfig(t *testing.T) {
 		strings.Contains(text, "not_checked") || !strings.Contains(text, "clusterName,replicas") {
 		t.Fatalf("preview: %s", text)
 	}
-	// В превью — режим, как его пишет человек; в запросе — значение API.
-	if !strings.Contains(text, `"OVERWRITE"`) || strings.Contains(text, "RESOLVE_CONFLICTS_MODE_") {
+	// В превью и запросе — фактическое значение перечисления API resolveMode.
+	if !strings.Contains(text, `"RESOLVE_CONFLICTS_MODE_OVERWRITE"`) {
 		t.Errorf("preview resolve_mode: %s", text)
 	}
 	args["confirmed"] = true

@@ -1140,6 +1140,7 @@ var paramLabels = map[string]struct {
 	"flavor_zones":             {"flavor zones", "зоны flavor", false},
 	"image_min_cpu":            {"image minimum, vCPU", "минимум образа, vCPU", false},
 	"image_min_ram_gb":         {"image minimum, RAM", "минимум образа, RAM", true},
+	"floating_ip_name":         {"floating IP name", "имя floating IP", false},
 	"interface_types":          {"target interface types", "типы интерфейсов целей", false},
 }
 

@@ -41,6 +41,12 @@ func TestFitNameAndBootFIPName(t *testing.T) {
 	if far := BootFIPName(long, time.Unix(1<<35, 0)); len(far) > MaxNameLen {
 		t.Errorf("FIP name of a far date: %q (%d)", far, len(far))
 	}
+	if got := DefaultBootFIPName("web"); got != "fip-web-boot" {
+		t.Errorf("DefaultBootFIPName(web) = %q, want fip-web-boot", got)
+	}
+	if dl := DefaultBootFIPName(long); len(dl) > MaxNameLen || !strings.HasPrefix(dl, BootFIPPrefix(long)) || !valid.MatchString(dl) {
+		t.Errorf("DefaultBootFIPName(long) = %q (%d)", dl, len(dl))
+	}
 }
 
 // Имя FIP ВМ «web-2» — не имя FIP ВМ «web», хотя начинается с «fip-web-».
@@ -52,6 +58,10 @@ func TestIsBootFIPOf(t *testing.T) {
 		want     bool
 	}{
 		{BootFIPName("web", now), "web", true},
+		{DefaultBootFIPName("web"), "web", true},
+		{DefaultBootFIPName("web-2"), "web", false},
+		{DefaultBootFIPName("web"), "web-2", false},
+		{DefaultBootFIPName(long), long, true},
 		{BootFIPName("web-2", now), "web", false},
 		{BootFIPName("web", now), "web-2", false},
 		{BootFIPName(long, now), long, true},

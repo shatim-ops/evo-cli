@@ -12,6 +12,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -91,6 +92,22 @@ func releaseTargetAddresses(ctx context.Context, eng *engine.Engine, rec state.D
 		remaining = append(remaining, released...)
 	}
 	return released, missing, floatingip.ReceiptIDs(remaining), errors.Join(err, saveErr)
+}
+
+// plannedFloatingIPName returns the floating IP name a create for projectID
+// will reserve given the current lost-address marks of eng.
+func plannedFloatingIPName(ctx context.Context, eng *engine.Engine, projectID, base string) string {
+	sf, err := eng.ReadDeploymentView()
+	if err != nil {
+		sf = nil
+	}
+	if project := callProject(ctx); project != "" {
+		projectID = project
+		if sf != nil {
+			sf = addressProjectView(sf, project)
+		}
+	}
+	return floatingip.NameFor(sf, projectID, base, clock.Now())
 }
 
 // addressAsked is the question a call that would reserve a floating IP

@@ -41,62 +41,41 @@ const (
 var bodyUnnamed = map[string]struct{ class, why string }{}
 
 // bodySecrets is a closed list of permanent security exceptions, not a list
-// of misses (accepted by «Риск», conclusion 294): secret values must never
-// appear in a preview, either in base64 or decoded. Every entry must be
-// reached by a write and verified absent from the preview.
+// of misses (D132; accepted by «Риск», conclusion 294): secret values must
+// never appear in a preview, either in base64 or decoded. Every entry must
+// be reached by a write and verified absent from the preview.
 var bodySecrets = map[string]string{
-	"secret_add_version payload": "значение секрета не может попадать в превью (принято «Риском», 294)",
-	"secret_create payload":      "значение секрета не может попадать в превью (принято «Риском», 294)",
+	"secret_add_version payload": "значение секрета не может попадать в превью (D132; принято «Риском», 294)",
+	"secret_create payload":      "значение секрета не может попадать в превью (D132; принято «Риском», 294)",
 }
 
 // bodyRuntimeGenerated is a closed list of permanent exceptions for values
-// that do not exist yet at preview time or are generated at execution time,
-// not a list of misses: post-create cloud IDs (new VM interface_id and the
-// VM ID embedded in P6 SG rule labels) and runtime-generated floating IP
-// resource names (floatingip.NameFor / BootFIPName with execution clock and
-// lost-FIP state). Each entry is restricted by match to its exact API write
-// and value form; any other unnamed field — or the same field on another
-// write — fails the test, and an unreached entry fails too.
+// that do not exist yet at preview time, not a list of misses (D132):
+// post-create cloud IDs only — the new VM's primary interface_id and the
+// VM ID embedded in P6 SG rule labels, both issued by Cloud.ru only after
+// POST /vms. Each entry is restricted by match to its exact API write and
+// value form; any other unnamed field — or the same field on another write
+// — fails the test, and an unreached entry fails too.
 var bodyRuntimeGenerated = map[string]struct {
 	why   string
 	match func(write, value string) bool
 }{
 	"deploy interface_id": {
-		why:   "UUID основного интерфейса новой ВМ выдаётся облаком только после POST /vms",
+		why:   "UUID основного интерфейса новой ВМ выдаётся облаком только после POST /vms (D132)",
 		match: isFloatingIPWrite,
 	},
-	"deploy name": {
-		why:   "автоимя floating IP (BootFIPName / NameFor / fip-<vmID>) включает время выполнения или ID созданной ВМ",
-		match: isFloatingIPAutoName,
-	},
 	"deploy description": {
-		why:   "метка правила SG «evo: port <N> (vm <vmID>)» (P6) включает ID ВМ, которого нет до создания",
+		why:   "метка правила SG «evo: port <N> (vm <vmID>)» (P6) включает ID ВМ, которого нет до POST /vms (D132)",
 		match: isDeploySGRuleLabel,
 	},
 	"deploy_apply interface_id": {
-		why:   "UUID основного интерфейса новой ВМ выдаётся облаком только после POST /vms",
+		why:   "UUID основного интерфейса новой ВМ выдаётся облаком только после POST /vms (D132)",
 		match: isFloatingIPWrite,
-	},
-	"deploy_apply name": {
-		why:   "автоимя floating IP (NameFor под блокировкой apply) зависит от отметок потерянных адресов и времени выполнения",
-		match: isFloatingIPAutoName,
 	},
 	"provision interface_id": {
-		why:   "UUID основного интерфейса новой ВМ выдаётся облаком только после POST /vms",
+		why:   "UUID основного интерфейса новой ВМ выдаётся облаком только после POST /vms (D132)",
 		match: isFloatingIPWrite,
 	},
-	"provision name": {
-		why:   "автоимя floating IP (BootFIPName / NameFor / fip-<vmID>) включает время выполнения или ID созданной ВМ",
-		match: isFloatingIPAutoName,
-	},
-}
-
-// bodyValuePrefix maps "tool path" to an API enum prefix that the confirmed
-// write prepends to the value the preview already names under the same key
-// (or bodyNamedAs). Both the prefix and the stripped value must match the
-// preview; a line no write reaches fails.
-var bodyValuePrefix = map[string]string{
-	"k8s_add_addon resolveMode": "RESOLVE_CONFLICTS_MODE_",
 }
 
 // bodyNamedAs are the values the preview names under the argument of the
@@ -134,8 +113,11 @@ var bodyNamedAs = map[string]string{
 	"deploy remote_ip_prefix":     "ports_source",
 
 	"deploy availability_zone_id":                               "id",
+	"deploy name":                                               "floating_ip_name",
 	"deploy_apply availability_zone_id":                         "id",
+	"deploy_apply name":                                         "floating_ip_name",
 	"provision availability_zone_id":                            "id",
+	"provision name":                                            "floating_ip_name",
 	"disk_create availability_zone_id":                          "id",
 	"disk_create size":                                          "size_gb",
 	"disk_resize size":                                          "size_gb",
@@ -242,10 +224,6 @@ func TestPreview_NamesWhatTheWriteSends(t *testing.T) {
 					seen[key] = true
 					continue
 				}
-				if matchesValuePrefix(key, last, value, named) {
-					seen[key] = true
-					continue
-				}
 				if d, ok := bodyRuntimeGenerated[key]; ok && d.match != nil && d.match(wr, value) {
 					if !seen[key] {
 						byClass[unnamedNoise]++
@@ -305,14 +283,6 @@ func TestPreview_NamesWhatTheWriteSends(t *testing.T) {
 			bad = append(bad, key+": in bodyRuntimeGenerated without why")
 		case d.match == nil:
 			bad = append(bad, key+": in bodyRuntimeGenerated without match")
-		}
-	}
-	for key, prefix := range bodyValuePrefix {
-		switch {
-		case !seen[key]:
-			bad = append(bad, key+": in bodyValuePrefix, but not sent with that prefix or not named so: remove the line")
-		case prefix == "":
-			bad = append(bad, key+": in bodyValuePrefix without prefix")
 		}
 	}
 	for key := range bodyNamedAs {
@@ -433,32 +403,9 @@ func normKey(k string) string {
 	return strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(k))
 }
 
-func matchesValuePrefix(key, last, value string, named map[string]map[string]bool) bool {
-	prefix, ok := bodyValuePrefix[key]
-	if !ok || prefix == "" {
-		return false
-	}
-	trimmed, hasPrefix := strings.CutPrefix(value, prefix)
-	if !hasPrefix || trimmed == "" {
-		return false
-	}
-	if named[normKey(last)][trimmed] {
-		return true
-	}
-	if as, ok := bodyNamedAs[key]; ok && named[normKey(as)][trimmed] {
-		return true
-	}
-	return false
-}
-
 func isFloatingIPWrite(write, value string) bool {
 	return value != "" && (strings.HasPrefix(write, fipCreateWrite) ||
 		strings.HasPrefix(write, "PUT compute.api.cloud.ru/api/v1/floating-ips/"))
-}
-
-func isFloatingIPAutoName(write, value string) bool {
-	return isFloatingIPWrite(write, value) &&
-		(strings.HasPrefix(value, "fip-") || strings.HasSuffix(value, "-fip") || strings.Contains(value, "-fip-"))
 }
 
 func isDeploySGRuleLabel(write, value string) bool {
@@ -468,18 +415,7 @@ func isDeploySGRuleLabel(write, value string) bool {
 		strings.HasSuffix(path, "/rules") && sgrules.IsRuleLabel(value)
 }
 
-func TestPreviewBody_PrefixAndRuntimeMatch(t *testing.T) {
-	named := namedValues(`{"params":[{"key":"resolve_mode","value":"NONE"}]}`, nil)
-	if !matchesValuePrefix("k8s_add_addon resolveMode", "resolveMode", "RESOLVE_CONFLICTS_MODE_NONE", named) {
-		t.Fatal("expected RESOLVE_CONFLICTS_MODE_NONE to match preview resolve_mode=NONE")
-	}
-	if matchesValuePrefix("k8s_add_addon resolveMode", "resolveMode", "RESOLVE_CONFLICTS_MODE_OVERWRITE", named) {
-		t.Fatal("mismatched enum value must not match")
-	}
-	if matchesValuePrefix("k8s_add_addon resolveMode", "resolveMode", "NONE", named) {
-		t.Fatal("value without declared API prefix must not match via bodyValuePrefix")
-	}
-
+func TestPreviewBody_RuntimeMatch(t *testing.T) {
 	if !isFloatingIPWrite(fipCreateWrite+"project_id=p {}", "nic-1") {
 		t.Fatal("expected floating IP create write to match")
 	}
@@ -488,16 +424,6 @@ func TestPreviewBody_PrefixAndRuntimeMatch(t *testing.T) {
 	}
 	if isFloatingIPWrite("POST compute.api.cloud.ru/api/v1.1/vms? {}", "nic-1") {
 		t.Fatal("VM create write must not match floating IP interface_id exception")
-	}
-
-	if !isFloatingIPAutoName(fipCreateWrite+"project_id=p {}", "fip-web-t1abc") ||
-		!isFloatingIPAutoName(fipCreateWrite+"project_id=p {}", "web-fip") ||
-		!isFloatingIPAutoName("PUT compute.api.cloud.ru/api/v1/floating-ips/fip-1? {}", "fip-00000000-0000-4000-8000-000000000001") {
-		t.Fatal("expected evo floating IP auto-names to match on FIP create/attach")
-	}
-	if isFloatingIPAutoName("POST compute.api.cloud.ru/api/v1.1/vms? {}", "web-fip") ||
-		isFloatingIPAutoName(fipCreateWrite+"project_id=p {}", "custom-name") {
-		t.Fatal("unexpected write or non-auto name must not match")
 	}
 
 	sgWrite := "POST compute.api.cloud.ru/api/v1/security-groups/sg-1/rules?project_id=p {}"

@@ -1435,7 +1435,7 @@ func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName stri
 		return f, nil
 	}
 	now := clock.Now()
-	name := floatingip.NameFor(sf, projectID, provision.BootFIPName(vmName, now), now)
+	name := floatingip.NameFor(sf, projectID, provision.DefaultBootFIPName(vmName), now)
 	fip, err := floatingip.Reserve(ctx, e.Cloud, provision.CreateFloatingIPRequest{
 		Name:               name,
 		ProjectID:          projectID,
@@ -1459,6 +1459,9 @@ func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName stri
 		e.Printer.Warning(i18n.Tf("could not reserve a public IP before creating the VM (%v); it will be attached after boot, which can make the first boot slow",
 			"не удалось зарезервировать внешний IP до создания ВМ (%v); он будет привязан после загрузки, из-за этого первая загрузка может затянуться", err))
 		return nil, nil
+	}
+	if fip != nil && fip.Name == "" {
+		fip.Name = name
 	}
 	return e.settledBootFIP(ctx, fip, projectID), nil
 }
@@ -1542,6 +1545,9 @@ func (e *Engine) settledBootFIP(ctx context.Context, fip *provision.FloatingIP, 
 		case <-time.After(t.FIPPollInterval):
 		}
 		if f, err := e.Cloud.GetFloatingIP(ctx, fip.ID); err == nil && f != nil {
+			if f.Name == "" {
+				f.Name = fip.Name
+			}
 			fip = f
 		}
 	}
@@ -1644,6 +1650,9 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 	last := ""
 	for attempt := 0; attempt < 12; attempt++ {
 		if f, err := e.Cloud.GetFloatingIP(ctx, fip.ID); err == nil && f != nil {
+			if f.Name == "" {
+				f.Name = fip.Name
+			}
 			fip = f
 			if f.State == "in_use" || f.State == "active" {
 				return f.IPAddress, f.ID, nil

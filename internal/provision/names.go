@@ -103,6 +103,13 @@ func BootFIPName(vmName string, t time.Time) string {
 	return BootFIPPrefix(vmName) + strconv.FormatInt(t.Unix(), 36)
 }
 
+// DefaultBootFIPName is the deterministic name of a boot floating IP made
+// for VM vmName: BootFIPPrefix(vmName) + "boot", within MaxNameLen and
+// matched by IsBootFIPOf and IsEvoFIPOf.
+func DefaultBootFIPName(vmName string) string {
+	return BootFIPPrefix(vmName) + "boot"
+}
+
 // BootFIPPrefix is what every BootFIPName of vmName starts with: destroy
 // finds the VM's floating IP by it.
 func BootFIPPrefix(vmName string) string {
