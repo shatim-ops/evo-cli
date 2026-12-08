@@ -816,8 +816,11 @@ var (
 		case d.ProjectID != "":
 			return c.admit(k, id, d.ProjectID)
 		}
-		list, err := eng.Cloud.ListImagesInProject(ctx, eng.Config.ProjectID)
+		list, err := provision.ProjectImagesForSelection(ctx, eng.Cloud, eng.Config.ProjectID)
 		if err != nil {
+			if images.MaskedImageList(err) {
+				return notInProject(k, id)
+			}
 			return err
 		}
 		for _, img := range list {
@@ -905,8 +908,11 @@ func imageProject(ctx context.Context, c *ownerCall, ref string) (string, error)
 	if d.ProjectID != "" {
 		return d.ProjectID, nil
 	}
-	list, err := eng.Cloud.ListImagesInProject(ctx, eng.Config.ProjectID)
+	list, err := provision.ProjectImagesForSelection(ctx, eng.Cloud, eng.Config.ProjectID)
 	if err != nil {
+		if images.MaskedImageList(err) {
+			return "", nil
+		}
 		return "", err
 	}
 	for _, img := range list {

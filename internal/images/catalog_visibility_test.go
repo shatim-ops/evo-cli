@@ -665,3 +665,87 @@ func TestMarkInProject_NamelessSharedCardChecksByID(t *testing.T) {
 		}
 	})
 }
+
+func TestMarkInProject_NamelessSharedCardMasked404AndMissingIDRow(t *testing.T) {
+	const (
+		projID   = "00000000-0000-4000-8000-0000000000f1"
+		ubuntuID = "00000000-0000-4000-8000-000000000301"
+	)
+
+	// 1. First-page service 404 on project view matches complete empty (total:0) with no leak.
+	t.Run("first_page_404_matches_empty_complete", func(t *testing.T) {
+		run := func(status int, body string) *InspectResult {
+			cat := newAdapterCatalog(t, projID, func(r *http.Request) (int, string) {
+				if r.URL.Path == "/api/v1/images/"+ubuntuID {
+					return http.StatusOK, `{"id":"` + ubuntuID + `","type":"public"}`
+				}
+				return status, body
+			})
+			insp, err := cat.Inspect(context.Background(), ubuntuID)
+			if err != nil || insp == nil || insp.Image == nil {
+				t.Fatalf("Inspect(%d) = (%+v, %v)", status, insp, err)
+			}
+			img, rerr := cat.Resolve(context.Background(), ubuntuID)
+			if rerr != nil || img == nil || !img.NotInProject {
+				t.Fatalf("Resolve(%d) = (%+v, %v), want NotInProject=true", status, img, rerr)
+			}
+			return insp
+		}
+		empty := run(http.StatusOK, `{"items":[],"total":0}`)
+		masked := run(http.StatusNotFound, `{"message":"private-service-message"}`)
+		if !empty.Image.NotInProject || empty.VisibilityErr != nil {
+			t.Fatalf("empty Inspect = %+v, want NotInProject=true VisibilityErr=nil", empty)
+		}
+		if !masked.Image.NotInProject || masked.VisibilityErr != nil {
+			t.Fatalf("masked 404 Inspect = %+v, want NotInProject=true VisibilityErr=nil (same as empty)", masked)
+		}
+	})
+
+	// 2. Project-view row without ID must return API_ERROR, never false available_in_project=false.
+	t.Run("row_without_id_fails_closed", func(t *testing.T) {
+		cat := newAdapterCatalog(t, projID, func(r *http.Request) (int, string) {
+			if r.URL.Path == "/api/v1/images/"+ubuntuID {
+				return http.StatusOK, `{"id":"` + ubuntuID + `","type":"public"}`
+			}
+			return http.StatusOK, `{"items":[{"name":"mine"}],"total":1}`
+		})
+		missing, err := cat.MissingFromProject(context.Background(), ubuntuID, "")
+		if missing || err == nil || clierrors.Reason(err) != clierrors.CodeAPIError || clierrors.ExitCode(err) != clierrors.ExitAPI {
+			t.Fatalf("MissingFromProject(row without id) = (%v, %v), want (false, API_ERROR/5)", missing, err)
+		}
+		insp, err := cat.Inspect(context.Background(), ubuntuID)
+		if err != nil || insp == nil || insp.Image == nil || insp.Image.NotInProject || insp.VisibilityErr == nil || clierrors.Reason(insp.VisibilityErr) != clierrors.CodeAPIError {
+			t.Fatalf("Inspect(row without id) = (%+v, %v), want NotInProject=false VisibilityErr=API_ERROR", insp, err)
+		}
+		if img, err := cat.Resolve(context.Background(), ubuntuID); img != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+			t.Fatalf("Resolve(row without id) = (%+v, %v), want API_ERROR", img, err)
+		}
+	})
+
+	// 3. Promised continuation 404 and gateway route 404 stay API_ERROR (not masked).
+	t.Run("continuation_404_and_route_404_fail_closed", func(t *testing.T) {
+		const otherID = "00000000-0000-4000-8000-000000000399"
+		catCont := newAdapterCatalog(t, projID, func(r *http.Request) (int, string) {
+			if r.URL.Path == "/api/v1/images/"+ubuntuID {
+				return http.StatusOK, `{"id":"` + ubuntuID + `","type":"public"}`
+			}
+			if r.URL.Query().Get("offset") == "" {
+				return http.StatusOK, `{"items":[{"id":"` + otherID + `","name":"other"}],"total":2}`
+			}
+			return http.StatusNotFound, `{"message":"page gone"}`
+		})
+		if img, err := catCont.Resolve(context.Background(), ubuntuID); img != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+			t.Fatalf("continuation 404 Resolve = (%+v, %v), want API_ERROR", img, err)
+		}
+
+		catRoute := newAdapterCatalog(t, projID, func(r *http.Request) (int, string) {
+			if r.URL.Path == "/api/v1/images/"+ubuntuID {
+				return http.StatusOK, `{"id":"` + ubuntuID + `","type":"public"}`
+			}
+			return http.StatusNotFound, `404 page not found`
+		})
+		if img, err := catRoute.Resolve(context.Background(), ubuntuID); img != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+			t.Fatalf("route 404 Resolve = (%+v, %v), want API_ERROR", img, err)
+		}
+	})
+}

@@ -7,6 +7,7 @@ package engine
 import (
 	"context"
 	stderrors "errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -395,5 +396,142 @@ func TestInit_SecondResolvePreservesVisibilityAndErrors(t *testing.T) {
 				t.Errorf("expected image_id fallback in .evo.yaml, got:\n%s", raw)
 			}
 		})
+	}
+}
+
+func TestInit_SecondResolveManyCandidatesAndDisappearedUUID(t *testing.T) {
+	// 1. 11 same-name images: selected image is 11th in sort order (outside truncated AmbiguousError.Candidates[:10]).
+	for _, hiddenOnSecond := range []bool{true, false} {
+		name := "eleventh_candidate_visible_writes_uuid"
+		if hiddenOnSecond {
+			name = "eleventh_candidate_hidden_refuses"
+		}
+		t.Run(name, func(t *testing.T) {
+			cloud := catalogForDeploy()
+			all := make([]*provision.Image, 0, 11)
+			for i := 1; i <= 11; i++ {
+				disp := fmt.Sprintf("Candidate %02d", i)
+				if i == 11 {
+					disp = "Zzz Target Unique"
+				}
+				all = append(all, &provision.Image{
+					ID:          fmt.Sprintf("00000000-0000-4000-8000-00000000d0%02d", i),
+					Name:        "shared-same-name",
+					DisplayName: disp,
+					Type:        provision.ImageTypePublic,
+					AvailZones:  []provision.ImageAvailZone{{AvailabilityZoneID: "z1", State: "created"}},
+				})
+			}
+			targetID := all[10].ID
+			cloud.listImagesFn = func(_ context.Context) ([]*provision.Image, error) {
+				return all, nil
+			}
+			calls := 0
+			cloud.projectViewFn = func(_ context.Context, _ provision.ImageFilter) ([]*provision.Image, error) {
+				calls++
+				if hiddenOnSecond && calls > 2 {
+					return all[:10], nil
+				}
+				return all, nil
+			}
+			eng, _ := newTestEngine(t, cloud, newMockDeployer())
+			path := filepath.Join(t.TempDir(), ".evo.yaml")
+			err := eng.Init(context.Background(), InitOptions{Path: path, NonInteractive: true, Image: "Zzz Target Unique"})
+			if hiddenOnSecond {
+				if clerrors.Reason(err) != clerrors.CodeNotFound || !strings.Contains(err.Error(), "not available to the project") {
+					t.Fatalf("expected NotInProjectError for hidden 11th candidate, got %v", err)
+				}
+				if _, statErr := os.Stat(path); statErr == nil {
+					t.Errorf("init wrote %s for hidden 11th candidate", path)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected visible 11th candidate to write image_id, got %v", err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(raw), "image_id: "+targetID) {
+				t.Errorf("expected image_id: %s in .evo.yaml, got:\n%s", targetID, raw)
+			}
+		})
+	}
+
+	// 2. Original UUID disappears on second read while another UUID remains under the same Name -> must refuse and not write.
+	t.Run("disappeared_uuid_on_second_read_refuses", func(t *testing.T) {
+		const (
+			origUUID  = "00000000-0000-4000-8000-00000000e001"
+			otherUUID = "00000000-0000-4000-8000-00000000e002"
+		)
+		cloud := catalogForDeploy()
+		orig := &provision.Image{
+			ID: origUUID, Name: "Ubuntu-24.04", DisplayName: "Ubuntu 24.04 Original", Type: provision.ImageTypePublic,
+			AvailZones: []provision.ImageAvailZone{{AvailabilityZoneID: "z1", State: "created"}},
+		}
+		other := &provision.Image{
+			ID: otherUUID, Name: "Ubuntu-24.04", DisplayName: "Ubuntu 24.04 Replacement", Type: provision.ImageTypePublic,
+			AvailZones: []provision.ImageAvailZone{{AvailabilityZoneID: "z1", State: "created"}},
+		}
+		listCalls := 0
+		cloud.listImagesFn = func(_ context.Context) ([]*provision.Image, error) {
+			listCalls++
+			if listCalls <= 2 {
+				return []*provision.Image{orig}, nil
+			}
+			return []*provision.Image{other}, nil
+		}
+		viewCalls := 0
+		cloud.projectViewFn = func(_ context.Context, _ provision.ImageFilter) ([]*provision.Image, error) {
+			viewCalls++
+			if viewCalls <= 2 {
+				return []*provision.Image{orig}, nil
+			}
+			return []*provision.Image{other}, nil
+		}
+		eng, _ := newTestEngine(t, cloud, newMockDeployer())
+		path := filepath.Join(t.TempDir(), ".evo.yaml")
+		err := eng.Init(context.Background(), InitOptions{Path: path, NonInteractive: true, Image: "Ubuntu 24.04 Original"})
+		if clerrors.Reason(err) != clerrors.CodeNotFound || clerrors.ExitCode(err) != clerrors.ExitNotFound {
+			t.Fatalf("expected NOT_FOUND/4 for disappeared UUID, got %v", err)
+		}
+		if _, statErr := os.Stat(path); statErr == nil {
+			t.Errorf("init wrote %s despite original UUID disappearing", path)
+		}
+	})
+}
+
+func TestInit_NamelessImageByUniqueDisplayNameWritesUUID(t *testing.T) {
+	const namelessUUID = "00000000-0000-4000-8000-00000000f001"
+	cloud := catalogForDeploy()
+	nameless := &provision.Image{
+		ID:          namelessUUID,
+		Name:        "",
+		DisplayName: "Nameless Ubuntu 24.04",
+		OS:          "ubuntu",
+		Type:        provision.ImageTypePublic,
+		AvailZones:  []provision.ImageAvailZone{{AvailabilityZoneID: "z1", State: "created"}},
+	}
+	cloud.listImagesFn = func(_ context.Context) ([]*provision.Image, error) {
+		return []*provision.Image{nameless}, nil
+	}
+	cloud.projectViewFn = func(_ context.Context, _ provision.ImageFilter) ([]*provision.Image, error) {
+		return []*provision.Image{nameless}, nil
+	}
+	cloud.listImagesInProjFn = func(context.Context, string) ([]*provision.Image, error) {
+		return nil, nil
+	}
+	eng, _ := newTestEngine(t, cloud, newMockDeployer())
+	path := filepath.Join(t.TempDir(), ".evo.yaml")
+	if err := eng.Init(context.Background(), InitOptions{Path: path, NonInteractive: true, Image: "Nameless Ubuntu 24.04"}); err != nil {
+		t.Fatalf("Init(nameless by DisplayName) failed: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "image_id: "+namelessUUID) {
+		t.Errorf("expected image_id: %s in .evo.yaml, got:\n%s", namelessUUID, raw)
 	}
 }

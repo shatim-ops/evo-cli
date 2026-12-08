@@ -129,10 +129,10 @@ func isPrivateImage(img *provision.Image) bool {
 	return img.Type == provision.ImageTypePrivate || img.ProjectID != ""
 }
 
-// maskedImageList reports a first-page service 404 concealing an empty or
+// MaskedImageList reports a first-page service 404 concealing an empty or
 // hidden project image catalogue. Gateway 404s carry API_ERROR with
 // RouteNotFound, and missing continuation pages carry API_ERROR.
-func maskedImageList(err error) bool {
+func MaskedImageList(err error) bool {
 	if httpretry.RouteNotFound(err) {
 		return false
 	}
@@ -141,6 +141,12 @@ func maskedImageList(err error) bool {
 		return coded.Code == clierrors.CodeNotFound
 	}
 	return provision.HTTPStatus(err) == http.StatusNotFound
+}
+
+func invalidImageListPage() error {
+	return clierrors.New(clierrors.CodeAPIError,
+		i18n.T("incomplete or invalid list response for /api/v1/images", "неполный или некорректный список /api/v1/images"),
+		i18n.T("Retry reading the catalogue.", "Повторите чтение каталога."))
 }
 
 // fetch reads the images that may match: the shared catalogue through the
@@ -176,14 +182,14 @@ func (c Catalog) fetch(ctx context.Context, query string, f Filter, forSelection
 	var projectViewErr, ownErr error
 	if f.Type != provision.ImageTypePrivate {
 		base := provision.ImageFilter{Type: f.Type, AvailabilityZoneID: f.ZoneID}
-		list, err := c.search(readCtx, query, base)
+		list, err := c.search(readCtx, query, base, forSelection)
 		if err != nil {
 			return fetchResult{}, err
 		}
 		add(list, false)
 		if c.ProjectID != "" {
 			base.ProjectID = c.ProjectID
-			inProject, err := c.search(readCtx, query, base)
+			inProject, err := c.search(readCtx, query, base, forSelection)
 			if err != nil {
 				projectViewErr = err
 				warnings = append(warnings, i18n.Tf("the catalogue as the project sees it was not read, so images the project cannot use are not marked: %v",
@@ -208,7 +214,7 @@ func (c Catalog) fetch(ctx context.Context, query string, f Filter, forSelection
 		var err error
 		if forSelection {
 			own, err = provision.ProjectImagesForSelection(ctx, c.Cloud, c.ProjectID)
-			if err != nil && maskedImageList(err) {
+			if err != nil && MaskedImageList(err) {
 				own, err = nil, nil
 			}
 		} else {
@@ -234,9 +240,23 @@ func (c Catalog) fetch(ctx context.Context, query string, f Filter, forSelection
 
 // search is the server-side search of one query: the whole list for "",
 // else name= and display_name=, merged by id.
-func (c Catalog) search(ctx context.Context, query string, base provision.ImageFilter) ([]*provision.Image, error) {
+func (c Catalog) search(ctx context.Context, query string, base provision.ImageFilter, forSelection bool) ([]*provision.Image, error) {
 	if query == "" {
-		return c.Cloud.ListImages(ctx, base)
+		list, err := c.Cloud.ListImages(ctx, base)
+		if err != nil {
+			if forSelection && base.ProjectID != "" && MaskedImageList(err) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		if forSelection {
+			for _, img := range list {
+				if img == nil || strings.TrimSpace(img.ID) == "" {
+					return nil, invalidImageListPage()
+				}
+			}
+		}
+		return list, nil
 	}
 	byName, byDisplay := base, base
 	byName.Name, byDisplay.DisplayName = query, query
@@ -245,10 +265,22 @@ func (c Catalog) search(ctx context.Context, query string, base provision.ImageF
 	for _, q := range []provision.ImageFilter{byName, byDisplay} {
 		list, err := c.Cloud.ListImages(ctx, q)
 		if err != nil {
+			if forSelection && base.ProjectID != "" && MaskedImageList(err) {
+				continue
+			}
 			return nil, err
 		}
 		for _, img := range list {
-			if img != nil && !seen[img.ID] {
+			if img == nil {
+				if forSelection {
+					return nil, invalidImageListPage()
+				}
+				continue
+			}
+			if forSelection && strings.TrimSpace(img.ID) == "" {
+				return nil, invalidImageListPage()
+			}
+			if !seen[img.ID] {
 				seen[img.ID] = true
 				out = append(out, img)
 			}
@@ -367,11 +399,23 @@ const MaxCandidates = 10
 type AmbiguousError struct {
 	Ref        string
 	Candidates []*provision.Image
+	all        []*provision.Image
 	err        *clierrors.CLIError
 }
 
 func (e *AmbiguousError) Error() string { return e.err.Error() }
 func (e *AmbiguousError) Unwrap() error { return e.err }
+
+// Candidate looks up an image by ID across all ambiguous matches, including
+// candidates beyond MaxCandidates.
+func (e *AmbiguousError) Candidate(id string) (*provision.Image, bool) {
+	for _, cand := range e.all {
+		if cand != nil && cand.ID == id {
+			return cand, true
+		}
+	}
+	return nil, false
+}
 
 // CandidateLine is one candidate as an ambiguity lists it.
 func CandidateLine(img *provision.Image) string {
@@ -396,7 +440,7 @@ func ambiguous(ref string, cands []*provision.Image) error {
 	if len(shown) > MaxCandidates {
 		shown = shown[:MaxCandidates]
 	}
-	return &AmbiguousError{Ref: ref, Candidates: shown, err: clierrors.New(clierrors.CodeUsage,
+	return &AmbiguousError{Ref: ref, Candidates: shown, all: cands, err: clierrors.New(clierrors.CodeUsage,
 		strings.Join(lines, "\n"),
 		i18n.Tf("Give the exact name or the UUID; all matches: evo image list %s", "Укажите точное имя или UUID; все совпадения: evo image list %s", shellQuote(ref)))}
 }
@@ -726,14 +770,21 @@ func (c Catalog) MissingFromProject(ctx context.Context, id, name string) (bool,
 	filter := provision.ImageFilter{ProjectID: c.ProjectID, Name: strings.TrimSpace(name)}
 	list, err := c.Cloud.ListImages(provision.WithImageSelection(ctx), filter)
 	if err != nil {
+		if MaskedImageList(err) {
+			return true, nil
+		}
 		return false, wrapProjectViewErr(err)
 	}
+	found := false
 	for _, img := range list {
-		if img != nil && img.ID == id {
-			return false, nil
+		if img == nil || strings.TrimSpace(img.ID) == "" {
+			return false, wrapProjectViewErr(invalidImageListPage())
+		}
+		if img.ID == id {
+			found = true
 		}
 	}
-	return true, nil
+	return !found, nil
 }
 
 // NotInProjectError refuses a VM from an image the project cannot use

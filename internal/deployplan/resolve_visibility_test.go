@@ -7,6 +7,7 @@ package deployplan
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -85,5 +86,79 @@ func TestResolve_ImageVisibilityFailureFailsClosed(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type adapterImageCloud struct {
+	*projectViewCloud
+	adapter *provision.CloudRuAdapter
+}
+
+func (c *adapterImageCloud) ListImages(ctx context.Context, filter ...provision.ImageFilter) ([]*provision.Image, error) {
+	return c.adapter.ListImages(ctx, filter...)
+}
+
+func (c *adapterImageCloud) ListImagesInProject(ctx context.Context, projectID string) ([]*provision.Image, error) {
+	return c.adapter.ListImagesInProject(ctx, projectID)
+}
+
+func TestResolve_IncompleteSharedCatalogFailsClosedWithoutSubstitution(t *testing.T) {
+	const (
+		projID   = "00000000-0000-4000-8000-0000000000f1"
+		sharedID = "00000000-0000-4000-8000-000000000101"
+		ownID    = "00000000-0000-4000-8000-000000000105"
+	)
+
+	makeCloud := func(sharedBody, ownBody string) *adapterImageCloud {
+		base := newProjectViewCloud()
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			body := sharedBody
+			if r.URL.Query().Get("project_id") != "" {
+				body = ownBody
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    r,
+			}, nil
+		})}
+		adapter := provision.NewCloudRuAdapter(client, "https://compute.invalid")
+		adapter.SetToken("tok")
+		return &adapterImageCloud{projectViewCloud: base, adapter: adapter}
+	}
+
+	// Complete shared and project catalogues select the shared UUID.
+	completeShared := `{"items":[{"id":"` + sharedID + `","name":"stable","type":"public"}],"total":1}`
+	completeOwn := `{"items":[{"id":"` + ownID + `","name":"stable","type":"private"}],"total":1}`
+	completeView := `{"items":[{"id":"` + sharedID + `","name":"stable","type":"public"},{"id":"` + ownID + `","name":"stable","type":"private"}],"total":2}`
+	if img, err := selectImage(context.Background(), makeCloud(completeShared, completeView), projID, "stable"); err != nil || img.ID != sharedID {
+		t.Fatalf("complete catalogues: got (%q, %v), want %q", img.ID, err, sharedID)
+	}
+
+	// Incomplete shared responses must fail closed with API_ERROR/5 before falling back to ownID or NOT_FOUND.
+	for _, tc := range []struct {
+		name       string
+		sharedBody string
+		ownBody    string
+	}{
+		{"null_total_with_own_collision", `{"items":[],"total":null}`, completeOwn},
+		{"missing_total_with_own_collision", `{"items":[]}`, completeOwn},
+		{"missing_total_with_empty_own", `{"items":[]}`, `{"items":[],"total":0}`},
+		{"row_without_id_with_own_collision", `{"items":[{"name":"stable"}],"total":1}`, completeOwn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			img, err := selectImage(context.Background(), makeCloud(tc.sharedBody, tc.ownBody), projID, "stable")
+			if err == nil || img.ID != "" {
+				t.Fatalf("expected API_ERROR refusal without substitution, got img=%+v err=%v", img, err)
+			}
+			if clierrors.Reason(err) != clierrors.CodeAPIError || clierrors.ExitCode(err) != clierrors.ExitAPI {
+				t.Fatalf("reason=%q exit=%d (%v), want API_ERROR/5", clierrors.Reason(err), clierrors.ExitCode(err), err)
+			}
+		})
 	}
 }

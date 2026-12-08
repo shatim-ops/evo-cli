@@ -238,7 +238,7 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 		needs = []string{}
 	}
 	createRef := img.Name
-	if createRef == "" {
+	if strings.TrimSpace(createRef) == "" {
 		createRef = img.ID
 	}
 	out := map[string]any{

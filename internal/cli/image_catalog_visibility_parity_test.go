@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -31,11 +32,12 @@ import (
 )
 
 const (
-	parityVisUbuntuID   = "00000000-0000-4000-8000-000000000101"
-	parityVisAstraID    = "00000000-0000-4000-8000-000000000102"
-	parityVisNamelessID = "00000000-0000-4000-8000-000000000105"
-	parityVisForeignID  = "00000000-0000-4000-8000-0000000001ff"
-	parityVisOtherProj  = "00000000-0000-4000-8000-000000000999"
+	parityVisUbuntuID        = "00000000-0000-4000-8000-000000000101"
+	parityVisAstraID         = "00000000-0000-4000-8000-000000000102"
+	parityVisNamelessID      = "00000000-0000-4000-8000-000000000105"
+	parityVisPrivateNoProjID = "00000000-0000-4000-8000-000000000106"
+	parityVisForeignID       = "00000000-0000-4000-8000-0000000001ff"
+	parityVisOtherProj       = "00000000-0000-4000-8000-000000000999"
 )
 
 type visibilityFaultSpec struct {
@@ -122,6 +124,8 @@ type visibilityParityCloud struct {
 	failDetail           *visibilityFaultSpec
 	ownPages             []parityOwnPage
 	ownPageIdx           int
+	sharedPage           *parityOwnPage
+	projViewPage         *parityOwnPage
 	hiddenIDs            map[string]bool
 	ownReads             int
 	projViewReads        int
@@ -180,6 +184,8 @@ func (c *visibilityParityCloud) RoundTrip(r *http.Request) (*http.Response, erro
 	failNamelessProjView := c.failNamelessProjView
 	failDetail := c.failDetail
 	ownPages := c.ownPages
+	sharedPage := c.sharedPage
+	projViewPage := c.projViewPage
 	hidden := make(map[string]bool, len(c.hiddenIDs))
 	for k, v := range c.hiddenIDs {
 		hidden[k] = v
@@ -212,7 +218,9 @@ func (c *visibilityParityCloud) RoundTrip(r *http.Request) (*http.Response, erro
 		case parityVisAstraID:
 			return resp(http.StatusOK, fmt.Sprintf(`{"id":%q,"name":"AstraLinuxSmolensk1.8.3KES","display_name":"Astra Linux 1.8.3","type":"marketplace","min_disk":10,"availability_zones":[{"availability_zone_id":%q,"availability_zone_name":"ru.AZ-2","state":"created"}],"image_metadata":[{"name":"name","field_type":"linux_login","default_value":"user1","mandatory_group":"name"},{"name":"public_key","field_type":"public_key","mandatory_group":"authentication"}]}`, parityVisAstraID, pvZone))
 		case parityVisNamelessID:
-			return resp(http.StatusOK, fmt.Sprintf(`{"id":%q,"type":"public","min_disk":10,"availability_zones":[{"availability_zone_id":%q,"availability_zone_name":"ru.AZ-2","state":"created"}]}`, parityVisNamelessID, pvZone))
+			return resp(http.StatusOK, fmt.Sprintf(`{"id":%q,"type":"public","min_disk":10,"availability_zones":[{"availability_zone_id":%q,"availability_zone_name":"ru.AZ-2","state":"created"}],"image_metadata":[{"name":"name","field_type":"linux_login","default_value":"user1","mandatory_group":"name"},{"name":"public_key","field_type":"public_key","mandatory_group":"authentication"}]}`, parityVisNamelessID, pvZone))
+		case parityVisPrivateNoProjID:
+			return resp(http.StatusOK, fmt.Sprintf(`{"id":%q,"type":"private"}`, parityVisPrivateNoProjID))
 		case parityVisForeignID:
 			return resp(http.StatusOK, fmt.Sprintf(`{"id":%q,"name":"foreign-secret-image","type":"private","project_id":%q}`, parityVisForeignID, parityVisOtherProj))
 		default:
@@ -266,6 +274,11 @@ func (c *visibilityParityCloud) RoundTrip(r *http.Request) (*http.Response, erro
 				}
 				return resp(failProjView.status, failProjView.body)
 			}
+			if projViewPage != nil {
+				return resp(projViewPage.status, projViewPage.body)
+			}
+		} else if sharedPage != nil {
+			return resp(sharedPage.status, sharedPage.body)
 		}
 
 		all := []provision.Image{
@@ -1126,6 +1139,254 @@ func TestImageCatalogVisibilityParity_ExactSharedNameOwnFailIncompleteMasked404A
 					t.Errorf("mutations happened on GetImage preview fault: %v", cloud.mutations)
 				}
 			})
+		}
+	})
+}
+
+func TestDeployPlan_ExplicitImageIncompleteSharedCatalogFailsClosed(t *testing.T) {
+	const (
+		sharedStableID = parityVisUbuntuID
+		ownStableID    = "00000000-0000-4000-8000-000000000105"
+	)
+
+	completeShared := fmt.Sprintf(`{"items":[{"id":%q,"name":"stable","display_name":"Stable Shared","type":"public","availability_zones":[{"availability_zone_id":%q,"availability_zone_name":"ru.AZ-2","state":"created"}]}],"total":1}`, sharedStableID, pvZone)
+	completeOwn := fmt.Sprintf(`{"items":[{"id":%q,"name":"stable","display_name":"Stable Own","type":"private"}],"total":1}`, ownStableID)
+
+	// Baseline: complete shared + own catalogues saves a plan referencing the shared UUID.
+	t.Run("complete_shared_saves_shared_uuid", func(t *testing.T) {
+		cloud := newVisibilityParityCloud()
+		cloud.sharedPage = &parityOwnPage{status: http.StatusOK, body: completeShared}
+		cloud.projViewPage = &parityOwnPage{status: http.StatusOK, body: completeShared}
+		cloud.ownPages = []parityOwnPage{{status: http.StatusOK, body: completeOwn}}
+		dir := setupVisibilityParityEnv(t, cloud, "", false)
+
+		newProcess()
+		exit, stdout, stderr := runCLI(t, "", "deploy", "plan", "--mode", "manual", "--image", "stable", "--zone", pvZone, "--flavor", "lowcost10-2-4", "--ssh-key", vmCreateOwnerKey, "--json")
+		if exit != 0 {
+			t.Fatalf("baseline deploy plan failed: exit=%d stdout=%s stderr=%s", exit, stdout, stderr)
+		}
+		var out map[string]any
+		if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+			t.Fatalf("decode baseline plan output: %v (%s)", err, stdout)
+		}
+		planID, _ := out["plan_id"].(string)
+		saved, err := deployplan.Load(dir, planID)
+		if err != nil {
+			t.Fatalf("deployplan.Load(%q): %v", planID, err)
+		}
+		if saved.VM.Image.ID != sharedStableID {
+			t.Fatalf("saved plan image_id=%q, want shared %q", saved.VM.Image.ID, sharedStableID)
+		}
+	})
+
+	// Regression: incomplete shared page (total:null or missing total) must fail closed with API_ERROR/5 and save NO plan.
+	for _, tc := range []struct {
+		name       string
+		sharedBody string
+		ownBody    string
+	}{
+		{"null_total_with_own_collision", `{"items":[],"total":null}`, completeOwn},
+		{"missing_total_with_own_collision", `{"items":[]}`, completeOwn},
+		{"missing_total_with_empty_own", `{"items":[]}`, `{"items":[],"total":0}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := newVisibilityParityCloud()
+			cloud.sharedPage = &parityOwnPage{status: http.StatusOK, body: tc.sharedBody}
+			cloud.ownPages = []parityOwnPage{{status: http.StatusOK, body: tc.ownBody}}
+			dir := setupVisibilityParityEnv(t, cloud, "", false)
+
+			code, fields, _ := runCLIJSONFailure(t, "deploy", "plan", "--mode", "manual", "--image", "stable", "--zone", pvZone, "--flavor", "lowcost10-2-4", "--ssh-key", vmCreateOwnerKey)
+			if code != clerrors.ExitAPI || fields["reason"] != clerrors.CodeAPIError {
+				t.Fatalf("CLI deploy plan(%s): exit=%d fields=%v, want API_ERROR/5", tc.name, code, fields)
+			}
+			if entries, err := os.ReadDir(filepath.Join(dir, ".evo", "plans")); err == nil && len(entries) > 0 {
+				t.Errorf("CLI deploy plan(%s) saved a plan despite incomplete shared catalogue: %v", tc.name, entries)
+			}
+
+			for _, transport := range []string{"stdio", "HTTP"} {
+				cloud.resetCounts()
+				m, _, isErr := callParityMCP(t, transport, "deploy_plan", map[string]any{
+					"mode":    "manual",
+					"image":   "stable",
+					"zone":    pvZone,
+					"flavor":  "lowcost10-2-4",
+					"ssh_key": vmCreateOwnerKey,
+				})
+				if !isErr || m["reason"] != clerrors.CodeAPIError {
+					t.Fatalf("%s deploy_plan(%s): isErr=%v resp=%v, want API_ERROR", transport, tc.name, isErr, m)
+				}
+			}
+		})
+	}
+}
+
+func TestCLI_ImageGet_NamelessCardSuggestsUUIDForCreate(t *testing.T) {
+	cloud := newVisibilityParityCloud()
+	cloud.ownPages = []parityOwnPage{{
+		status: http.StatusOK,
+		body:   fmt.Sprintf(`{"items":[{"id":%q,"name":"","type":"public"}],"total":1}`, parityVisNamelessID),
+	}}
+	// Configure a DIFFERENT image in .evo.yaml to prove running the suggested command never falls back to .evo.yaml.
+	setupVisibilityParityEnv(t, cloud, "image_id: "+parityVisUbuntuID+"\n", false)
+
+	newProcess()
+	exit, stdout, stderr := runCLI(t, "", "image", "get", parityVisNamelessID)
+	if exit != 0 {
+		t.Fatalf("evo image get(nameless) failed: exit=%d stdout=%s stderr=%s", exit, stdout, stderr)
+	}
+	if strings.Contains(stdout, "--image ''") {
+		t.Fatalf("human image get card suggested empty --image '':\n%s", stdout)
+	}
+	wantFlag := "--image " + parityVisNamelessID
+	if !strings.Contains(stdout, wantFlag) {
+		t.Fatalf("human image get card missing %q:\n%s", wantFlag, stdout)
+	}
+
+	// Execute the suggested command with --dry-run --no-public-ip --json and confirm the preview selects parityVisNamelessID.
+	cloud.resetCounts()
+	newProcess()
+	exit, stdout, stderr = runCLI(t, "", "vm", "create", "test-vm", "--image", parityVisNamelessID, "--meta", "public_key="+vmCreateOwnerKey, "--dry-run", "--no-public-ip", "--json")
+	if exit != 0 {
+		t.Fatalf("dry-run vm create with suggested UUID failed: exit=%d stdout=%s stderr=%s", exit, stdout, stderr)
+	}
+	var out struct {
+		Preview struct {
+			Details struct {
+				Preview struct {
+					VM struct {
+						Image struct {
+							ID string `json:"id"`
+						} `json:"image"`
+					} `json:"vm"`
+				} `json:"preview"`
+			} `json:"details"`
+		} `json:"preview"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("decode dry-run JSON: %v (%s)", err, stdout)
+	}
+	if out.Preview.Details.Preview.VM.Image.ID != parityVisNamelessID {
+		t.Fatalf("preview.details.preview.vm.image.id=%q, want %q (not .evo.yaml %q); stdout=%s", out.Preview.Details.Preview.VM.Image.ID, parityVisNamelessID, parityVisUbuntuID, stdout)
+	}
+}
+
+func TestImageGet_NamelessSharedCardMasked404AndMissingIDRow(t *testing.T) {
+	// 1. First-page service 404 produces the exact same machine card as complete empty (total:0), with no URL/project leak.
+	t.Run("first_page_404_equals_empty_complete", func(t *testing.T) {
+		fetch := func(status int, body string) map[string]string {
+			res := map[string]string{}
+			for _, transport := range []string{"stdio", "HTTP"} {
+				cloud := newVisibilityParityCloud()
+				cloud.ownPages = []parityOwnPage{{status: status, body: body}}
+				setupVisibilityParityEnv(t, cloud, "", false)
+				m, raw, isErr := callParityMCP(t, transport, "image_get", map[string]any{"image_id": parityVisNamelessID})
+				if isErr {
+					t.Fatalf("%s image_get(%d) unexpected error: %s", transport, status, raw)
+				}
+				if m["available_in_project"] != false {
+					t.Errorf("%s image_get(%d): want available_in_project=false, got %s", transport, status, raw)
+				}
+				if _, hasChecked := m["project_visibility_checked"]; hasChecked {
+					t.Errorf("%s image_get(%d): unexpected project_visibility_checked in %s", transport, status, raw)
+				}
+				if _, hasCreate := m["create"]; hasCreate {
+					t.Errorf("%s image_get(%d): unexpected create in %s", transport, status, raw)
+				}
+				for _, leak := range []string{pvProject, "/api/v1/images", "private-service-message"} {
+					if strings.Contains(raw, leak) {
+						t.Errorf("%s image_get(%d) leaked %q in %s", transport, status, leak, raw)
+					}
+				}
+				res[transport] = raw
+			}
+			return res
+		}
+		empty := fetch(http.StatusOK, `{"items":[],"total":0}`)
+		masked := fetch(http.StatusNotFound, `{"message":"private-service-message"}`)
+		for _, transport := range []string{"stdio", "HTTP"} {
+			if empty[transport] != masked[transport] {
+				t.Errorf("%s nameless card diverged:\nempty:  %s\nmasked: %s", transport, empty[transport], masked[transport])
+			}
+		}
+	})
+
+	// 2. Project-view row without ID fails visibility check with API_ERROR instead of false available_in_project=false.
+	t.Run("row_without_id_reports_unverified_api_error", func(t *testing.T) {
+		cloud := newVisibilityParityCloud()
+		cloud.ownPages = []parityOwnPage{{status: http.StatusOK, body: `{"items":[{"name":"mine"}],"total":1}`}}
+		setupVisibilityParityEnv(t, cloud, "", false)
+
+		for _, transport := range []string{"stdio", "HTTP"} {
+			cloud.resetCounts()
+			m, raw, isErr := callParityMCP(t, transport, "image_get", map[string]any{"image_id": parityVisNamelessID})
+			if isErr {
+				t.Fatalf("%s image_get(missing id row) unexpected error: %s", transport, raw)
+			}
+			if m["project_visibility_checked"] != false || m["project_visibility_reason"] != clerrors.CodeAPIError {
+				t.Errorf("%s image_get(missing id row): want unverified API_ERROR, got %s", transport, raw)
+			}
+			if _, hasAvail := m["available_in_project"]; hasAvail {
+				t.Errorf("%s image_get(missing id row) must not claim available_in_project: %s", transport, raw)
+			}
+			if _, hasCreate := m["create"]; hasCreate {
+				t.Errorf("%s image_get(missing id row) must not offer create: %s", transport, raw)
+			}
+		}
+	})
+}
+
+func TestProjectBound_ConfiguredPrivateNoProjectID_MCPStdioAndHTTP(t *testing.T) {
+	boundCalls := []struct {
+		tool string
+		args map[string]any
+	}{
+		{"provision", map[string]any{"name": "web", "no_public_ip": true}},
+		{"deploy_plan", map[string]any{"mode": "manual", "zone": pvZone, "flavor": "lowcost10-2-4", "ssh_key": vmCreateOwnerKey}},
+	}
+
+	// 1. Incomplete own-images page (missing total) must return API_ERROR, not NOT_FOUND.
+	t.Run("incomplete_own_page_returns_api_error", func(t *testing.T) {
+		for _, transport := range []string{"stdio", "HTTP"} {
+			for _, call := range boundCalls {
+				cloud := newVisibilityParityCloud()
+				cloud.ownPages = []parityOwnPage{{status: http.StatusOK, body: `{"items":[]}`}}
+				setupVisibilityParityEnv(t, cloud, "image_id: "+parityVisPrivateNoProjID+"\n", false)
+
+				m, raw, isErr := callParityMCP(t, transport, call.tool, call.args)
+				if !isErr || m["reason"] != clerrors.CodeAPIError {
+					t.Errorf("%s %s(incomplete own list): want API_ERROR, got isErr=%v %s", transport, call.tool, isErr, raw)
+				}
+			}
+		}
+	})
+
+	// 2. First-page service 404 on own-images list matches complete empty (total:0) with identical neutral message and no leak.
+	t.Run("masked_first_page_404_equals_empty_complete", func(t *testing.T) {
+		run := func(transport, tool string, args map[string]any, status int, body string) string {
+			cloud := newVisibilityParityCloud()
+			cloud.ownPages = []parityOwnPage{{status: status, body: body}}
+			setupVisibilityParityEnv(t, cloud, "image_id: "+parityVisPrivateNoProjID+"\n", false)
+
+			m, raw, isErr := callParityMCP(t, transport, tool, args)
+			if !isErr || m["reason"] != clerrors.CodeNotFound {
+				t.Fatalf("%s %s(%d): want NOT_FOUND, got isErr=%v %s", transport, tool, status, isErr, raw)
+			}
+			for _, leak := range []string{pvProject, "/api/v1/images", "private-service-message", "404"} {
+				if strings.Contains(raw, leak) {
+					t.Errorf("%s %s(%d) leaked %q in %s", transport, tool, status, leak, raw)
+				}
+			}
+			return raw
+		}
+
+		for _, transport := range []string{"stdio", "HTTP"} {
+			for _, call := range boundCalls {
+				empty := run(transport, call.tool, call.args, http.StatusOK, `{"items":[],"total":0}`)
+				masked := run(transport, call.tool, call.args, http.StatusNotFound, `{"message":"private-service-message"}`)
+				if empty != masked {
+					t.Errorf("%s %s first-page 404 diverged from empty complete:\nempty:  %s\nmasked: %s", transport, call.tool, empty, masked)
+				}
+			}
 		}
 	})
 }

@@ -284,11 +284,12 @@ func renderImageCard(p *output.Printer, w io.Writer, text string) error {
 		return nil
 	}
 	fmt.Fprintln(w, i18n.T("Create a VM:", "Создать ВМ:"))
-	// A name the terminal would not print as it is (a separator, a format
-	// or control character: output.SanitizeCell changes it) is no command
-	// to copy: the image goes by its UUID.
+	// A name that is empty, whitespace-only, or that the terminal would not
+	// print as it is (a separator, a format or control character:
+	// output.SanitizeCell changes it) is no command to copy: the image goes
+	// by its UUID.
 	ref := img.Name
-	if output.SanitizeCell(ref) != ref {
+	if strings.TrimSpace(ref) == "" || output.SanitizeCell(ref) != ref {
 		ref = img.ID
 	}
 	fmt.Fprintf(w, "  evo vm create %s --image %s%s\n", i18n.T("<vm-name>", "<имя-вм>"), images.ShellQuote(ref), meta)

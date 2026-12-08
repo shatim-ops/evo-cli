@@ -501,33 +501,66 @@ func (e *Engine) initImage(ctx context.Context, ref string) (*provision.Image, s
 		return nil, "", err
 	}
 	if img.NotInProject {
-		return nil, "", images.NotInProjectError(img.Name)
+		return nil, "", images.NotInProjectError(firstNonEmpty(img.Name, img.ID))
 	}
 	if family := images.NoDockerFamily(img.Name, img.DisplayName, img.OS); family != "" {
-		return nil, "", images.NoDockerError(clerrors.CodeUsage, img.Name, family)
+		return nil, "", images.NoDockerError(clerrors.CodeUsage, firstNonEmpty(img.Name, img.DisplayName, img.ID), family)
 	}
 	if !img.Usable() && img.Type != provision.ImageTypePrivate {
-		e.Printer.Warning(i18n.Tf("image %s is not ready in any zone yet: deploy may fail on it", "образ %s ещё не готов ни в одной зоне: deploy на нём может не пройти", img.Name))
+		e.Printer.Warning(i18n.Tf("image %s is not ready in any zone yet: deploy may fail on it", "образ %s ещё не готов ни в одной зоне: deploy на нём может не пройти", firstNonEmpty(img.Name, img.DisplayName, img.ID)))
 	}
-	idLine := "image_id: " + yamlComment(img.ID) + "  # " + yamlComment(img.Name)
+	idLine := "image_id: " + yamlComment(img.ID) + "  # " + yamlComment(firstNonEmpty(img.Name, img.DisplayName))
 	if images.IsUUID(strings.TrimSpace(ref)) {
 		return img, idLine, nil
+	}
+	if strings.TrimSpace(img.Name) == "" {
+		if !images.IsUUID(strings.TrimSpace(img.ID)) {
+			return nil, "", clerrors.New(clerrors.CodeAPIError,
+				i18n.T("image response has no valid ID", "ответ с данными образа не содержит корректный ID"),
+				i18n.T("Retry reading the image.", "Повторите чтение образа."))
+		}
+		return img, idLine, nil
+	}
+	verifyByID := func() (*provision.Image, string, error) {
+		if !images.IsUUID(strings.TrimSpace(img.ID)) {
+			return nil, "", clerrors.New(clerrors.CodeAPIError,
+				i18n.T("image response has no valid ID", "ответ с данными образа не содержит корректный ID"),
+				i18n.T("Retry reading the image.", "Повторите чтение образа."))
+		}
+		checked, err := cat.Resolve(ctx, img.ID)
+		if err != nil {
+			return nil, "", err
+		}
+		if checked.NotInProject {
+			return nil, "", images.NotInProjectError(firstNonEmpty(checked.Name, img.Name, img.ID))
+		}
+		return checked, idLine, nil
 	}
 	if back, err := cat.Resolve(ctx, img.Name); err != nil {
 		var amb *images.AmbiguousError
 		if stderrors.As(err, &amb) {
-			for _, cand := range amb.Candidates {
-				if cand != nil && cand.ID == img.ID && cand.NotInProject {
-					return nil, "", images.NotInProjectError(firstNonEmpty(img.Name, img.ID))
+			cand, ok := amb.Candidate(img.ID)
+			if !ok {
+				if strings.TrimSpace(img.Name) != img.Name {
+					return verifyByID()
 				}
+				return nil, "", images.NotFoundError(img.ID)
+			}
+			if cand.NotInProject {
+				return nil, "", images.NotInProjectError(firstNonEmpty(img.Name, img.ID))
 			}
 			return img, idLine, nil
 		}
 		return nil, "", err
-	} else if back.ID == img.ID && back.NotInProject {
-		return nil, "", images.NotInProjectError(firstNonEmpty(img.Name, img.ID))
-	} else if back.ID != img.ID {
-		return img, idLine, nil
+	} else if back.ID == img.ID {
+		if back.NotInProject {
+			return nil, "", images.NotInProjectError(firstNonEmpty(img.Name, img.ID))
+		}
+	} else {
+		if strings.TrimSpace(img.Name) != img.Name {
+			return verifyByID()
+		}
+		return nil, "", images.NotFoundError(img.ID)
 	}
 	return img, "image: " + yamlName(img.Name) + "  # " + yamlComment(img.ID), nil
 }
