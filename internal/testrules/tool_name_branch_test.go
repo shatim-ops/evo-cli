@@ -56,15 +56,22 @@ type toolNameBranchHit struct {
 }
 
 // registeredToolNames returns the exact set of tool names registered in the
-// tools registry so ordinary field/status literals ("confirmed", "name",
-// "vm_id", "creating", etc.) never trigger false positives.
+// tools registry, derived CLI aliases (Group + "_" + Verb with hyphens
+// replaced by underscores, e.g. "vm_delete" for destroy and "vm_create" for
+// provision), and the journal pseudo-tool "login", so ordinary field/status
+// literals ("confirmed", "name", "vm_id", "creating", etc.) never trigger
+// false positives.
 func registeredToolNames(t *testing.T) map[string]bool {
 	t.Helper()
 	reg := tools.New(nil)
-	out := make(map[string]bool, len(reg.Tools()))
+	out := make(map[string]bool, len(reg.Tools())+20)
 	for _, tool := range reg.Tools() {
 		out[tool.Name] = true
+		if tool.CLI.Group != "" && tool.CLI.Verb != "" {
+			out[tool.CLI.Group+"_"+strings.ReplaceAll(tool.CLI.Verb, "-", "_")] = true
+		}
 	}
+	out["login"] = true
 	if len(out) < 50 {
 		t.Fatalf("registeredToolNames: found only %d tools, expected the full registry", len(out))
 	}
@@ -90,6 +97,29 @@ func stringLiteralValue(e ast.Expr) (string, bool) {
 	return s, true
 }
 
+func matchToolNameLiteral(e ast.Expr, toolNames map[string]bool, fold bool) (string, bool) {
+	lit, ok := stringLiteralValue(e)
+	if !ok {
+		return "", false
+	}
+	head, _, _ := strings.Cut(lit, " ")
+	if fold {
+		if !toolNames[strings.ToLower(head)] {
+			return "", false
+		}
+		return strings.ToLower(lit), true
+	}
+	if !toolNames[head] {
+		return "", false
+	}
+	return lit, true
+}
+
+func isEqualFoldCall(call *ast.CallExpr) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == "EqualFold"
+}
+
 func findToolNameBranchesInSource(rel string, src []byte, toolNames map[string]bool) ([]toolNameBranchHit, error) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, rel, src, 0)
@@ -108,30 +138,36 @@ func findToolNameBranches(rel string, fset *token.FileSet, f *ast.File, toolName
 				continue
 			}
 			collectToolNameBranches(rel, funcName(d), fset, d.Body, toolNames, &hits)
-		default:
-			owner := declName(decl)
-			ast.Inspect(decl, func(n ast.Node) bool {
-				fl, ok := n.(*ast.FuncLit)
-				if !ok || fl.Body == nil {
-					return true
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
 				}
-				collectToolNameBranches(rel, owner, fset, fl.Body, toolNames, &hits)
-				return false
-			})
+				for i, val := range vs.Values {
+					owner := "?"
+					if i < len(vs.Names) {
+						owner = vs.Names[i].Name
+					} else if len(vs.Names) > 0 {
+						owner = vs.Names[0].Name
+					}
+					collectToolNameBranches(rel, owner, fset, val, toolNames, &hits)
+				}
+			}
 		}
 	}
 	return hits
 }
 
-func collectToolNameBranches(rel, owner string, fset *token.FileSet, body *ast.BlockStmt, toolNames map[string]bool, hits *[]toolNameBranchHit) {
-	ast.Inspect(body, func(n ast.Node) bool {
+func collectToolNameBranches(rel, owner string, fset *token.FileSet, root ast.Node, toolNames map[string]bool, hits *[]toolNameBranchHit) {
+	ast.Inspect(root, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.BinaryExpr:
 			if x.Op != token.EQL && x.Op != token.NEQ {
 				return true
 			}
 			for _, side := range []ast.Expr{x.X, x.Y} {
-				if lit, ok := stringLiteralValue(side); ok && toolNames[lit] {
+				if lit, ok := matchToolNameLiteral(side, toolNames, false); ok {
 					*hits = append(*hits, toolNameBranchHit{
 						key:  rel + ": " + owner + ": compare: " + lit,
 						pos:  fset.Position(x.Pos()).String(),
@@ -142,11 +178,25 @@ func collectToolNameBranches(rel, owner string, fset *token.FileSet, body *ast.B
 			}
 		case *ast.CaseClause:
 			for _, expr := range x.List {
-				if lit, ok := stringLiteralValue(expr); ok && toolNames[lit] {
+				if lit, ok := matchToolNameLiteral(expr, toolNames, false); ok {
 					*hits = append(*hits, toolNameBranchHit{
 						key:  rel + ": " + owner + ": case: " + lit,
 						pos:  fset.Position(expr.Pos()).String(),
 						kind: "case",
+						tool: lit,
+					})
+				}
+			}
+		case *ast.CallExpr:
+			if !isEqualFoldCall(x) {
+				return true
+			}
+			for _, arg := range x.Args {
+				if lit, ok := matchToolNameLiteral(arg, toolNames, true); ok {
+					*hits = append(*hits, toolNameBranchHit{
+						key:  rel + ": " + owner + ": compare: " + lit,
+						pos:  fset.Position(x.Pos()).String(),
+						kind: "compare",
 						tool: lit,
 					})
 				}
@@ -318,11 +368,7 @@ func check(name string) bool {
 	return false
 }
 `)
-		names := map[string]bool{"vm_delete": true}
-		for k := range toolNames {
-			names[k] = true
-		}
-		hits, err := findToolNameBranchesInSource("internal/tools/intent.go", src, names)
+		hits, err := findToolNameBranchesInSource("internal/tools/intent.go", src, toolNames)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -405,9 +451,12 @@ func resolveTarget(tool string) bool {
 
 	t.Run("func_lit_in_var_decl", func(t *testing.T) {
 		src := []byte(`package tools
-var hook = func(tool string) bool {
-	return tool == "vpc_create"
-}
+var (
+	first = 1
+	hook = func(tool string) bool {
+		return tool == "vpc_create"
+	}
+)
 `)
 		hits, err := findToolNameBranchesInSource("internal/tools/intent.go", src, toolNames)
 		if err != nil {
@@ -418,10 +467,52 @@ var hook = func(tool string) bool {
 		}
 	})
 
+	t.Run("equal_fold_and_compound_tool_arg", func(t *testing.T) {
+		src := []byte(`package tools
+import "strings"
+func check(tool, pair string) bool {
+	if strings.EqualFold(tool, "vm_delete") || strings.EqualFold("VM_CREATE", tool) || strings.EqualFold(tool, "login") {
+		return true
+	}
+	if pair == "s3_get key" {
+		return true
+	}
+	switch pair {
+	case "disk_delete disk_id":
+		return true
+	}
+	return false
+}
+`)
+		hits, err := findToolNameBranchesInSource("internal/tools/completion.go", src, toolNames)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantKeys := []string{
+			"internal/tools/completion.go: check: compare: vm_delete",
+			"internal/tools/completion.go: check: compare: vm_create",
+			"internal/tools/completion.go: check: compare: login",
+			"internal/tools/completion.go: check: compare: s3_get key",
+			"internal/tools/completion.go: check: case: disk_delete disk_id",
+		}
+		if len(hits) != len(wantKeys) {
+			t.Fatalf("expected %d hits, got %+v", len(wantKeys), hits)
+		}
+		for i, want := range wantKeys {
+			if hits[i].key != want {
+				t.Fatalf("hit[%d]: got %q, want %q", i, hits[i].key, want)
+			}
+		}
+		if bad := diffToolNameBranches(hits, map[string]toolNameBranchEntry{}); len(bad) != len(wantKeys) {
+			t.Fatalf("expected %d violations, got %v", len(wantKeys), bad)
+		}
+	})
+
 	t.Run("neutral_strings_do_not_trigger", func(t *testing.T) {
 		src := []byte(`package tools
+import "strings"
 func neutral(status, field string) bool {
-	if status == "creating" || status == "updating" || field == "name" {
+	if status == "creating" || status == "updating" || field == "name" || strings.EqualFold(status, "creating") || field == "confirmed key" {
 		return true
 	}
 	switch field {
