@@ -409,8 +409,10 @@ func (s *Registry) planLbCreate(ctx context.Context, args map[string]any) (*Plan
 
 	willCreate := map[string]any{
 		"name": name, "vpc_id": vpcID, "target_group_id": tgID,
-		"listener": fmt.Sprintf("%d→%d", port, targetPort), "health_check_port": hcPort,
-		"subnet_id": subnetID, "zone": firstNonEmptyStr(zone.Name, zone.ID), "external": external,
+		"listener": fmt.Sprintf("%d→%d", port, targetPort), "target_port": targetPort,
+		"rule_name": "rule-" + name, "listener_name": fmt.Sprintf("lst-%d", port),
+		"health_check_port": hcPort,
+		"subnet_id":         subnetID, "zone": firstNonEmptyStr(zone.Name, zone.ID), "external": external,
 		"health_check": healthCheck,
 	}
 	if subnetName != "" {
@@ -418,7 +420,7 @@ func (s *Registry) planLbCreate(ctx context.Context, args map[string]any) (*Plan
 	}
 	tgName, _ := tg["name"].(string)
 	preview := willPreview(engine.ResourceLB, name, firstNonEmptyStr(zone.Name, zone.ID), willCreate,
-		[]string{"listener", "health_check_port", "health_check", "external", "subnet_id", "subnet_name"}, warnings...)
+		[]string{"listener", "target_port", "rule_name", "listener_name", "health_check_port", "health_check", "external", "subnet_id", "subnet_name"}, warnings...)
 	preview.Add("target_group_id", tgID)
 	preview.Add("target_group_name", tgName)
 	preview.Add("vpc_id", vpcID)

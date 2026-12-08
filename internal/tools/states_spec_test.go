@@ -123,19 +123,7 @@ var stateRowsTwice []string
 // stateWorldsPendingShipped are the tools shipped before the invariant
 // with no row for every state of the specification. Only shrinks, and a
 // new tool does not join it. Closes by 1.10.
-var stateWorldsPendingShipped = map[string]bool{
-	"ar_create": true, "ar_delete": true,
-	"cert_delete": true, "cert_import": true, "cert_issue_le": true, "cert_renew": true,
-	"close_ports": true, "open_ports": true,
-	"deploy": true, "deploy_apply": true, "destroy": true, "provision": true,
-	"disk_attach": true, "disk_create": true, "disk_delete": true, "disk_detach": true, "disk_resize": true,
-	"k8s_create": true, "k8s_add_nodepool": true, "k8s_add_addon": true,
-	"kafka_create": true, "kafka_delete": true, "redis_create": true, "redis_delete": true,
-	"pg_create": true, "pg_delete": true, "pg_db_create": true, "pg_db_delete": true,
-	"pg_user_create": true, "pg_user_delete": true, "pg_backup_create": true,
-	"lb_create": true, "tg_create": true,
-	"secret_create": true, "secret_delete": true, "secret_add_version": true,
-}
+var stateWorldsPendingShipped = map[string]bool{}
 
 func loadSpecStates(t *testing.T) map[string][]string {
 	t.Helper()

@@ -25,7 +25,7 @@ import (
 // an accepted simulated write does not establish provider transition rules.
 var networkOccupiedCompute = map[string]string{"created": "occupied", "error": "occupied", "error_creating": "occupied", "error_deleting": "occupied", "creating": "occupied", "deleting": "occupied", "updating": "occupied"}
 var networkDeleteCompute = map[string]string{"created": "send", "error": "send", "error_creating": "send", "error_deleting": "send", "creating": "refuse", "deleting": "underway", "updating": "send"}
-var networkStateRows = map[string]map[string]string{
+var networkStateContractRows = map[string]map[string]string{
 	"fip_attach":          {"available": "send", "in_use": "refuse", "error": "refuse", "error_creating": "refuse", "error_deleting": "refuse", "creating": "refuse", "deleting": "refuse", "updating": "refuse", "attaching": "refuse", "detaching": "refuse"},
 	"release_floating_ip": {"available": "send", "in_use": "refuse", "error": "send", "error_creating": "send", "error_deleting": "send", "creating": "refuse", "deleting": "underway", "updating": "send", "attaching": "send", "detaching": "send"},
 	"snat_create":         networkOccupiedCompute, "subnet_create": networkOccupiedCompute,
@@ -33,8 +33,6 @@ var networkStateRows = map[string]map[string]string{
 	"vpc_route_create": {"ROUTE_STATUS_UNSPECIFIED": "occupied", "ROUTE_STATUS_NEW": "occupied", "ROUTE_STATUS_CREATING": "occupied", "ROUTE_STATUS_CREATED": "occupied", "ROUTE_STATUS_FAILED_CREATE": "occupied", "ROUTE_STATUS_DELETING": "occupied", "ROUTE_STATUS_DELETED": "occupied", "ROUTE_STATUS_FAILED_DELETE": "occupied"},
 	"vpc_route_delete": {"ROUTE_STATUS_UNSPECIFIED": "send", "ROUTE_STATUS_NEW": "send", "ROUTE_STATUS_CREATING": "send", "ROUTE_STATUS_CREATED": "send", "ROUTE_STATUS_FAILED_CREATE": "send", "ROUTE_STATUS_DELETING": "underway", "ROUTE_STATUS_DELETED": "already", "ROUTE_STATUS_FAILED_DELETE": "send"},
 }
-
-func init() { addStateRows(stateRowsOf, networkStateRows) }
 
 const networkRoutePath = "/v1/vpcs/" + subnetVPC + "/routes/static"
 const networkDest = "192.0.2.0/24"
@@ -211,7 +209,7 @@ func testNetworkState(t *testing.T, tool, state, want string) {
 }
 
 func TestNetworkStates_PerSpec(t *testing.T) {
-	for tool, rows := range networkStateRows {
+	for tool, rows := range networkStateContractRows {
 		for state, want := range rows {
 			t.Run(tool+"/"+state, func(t *testing.T) { testNetworkState(t, tool, state, want) })
 		}
