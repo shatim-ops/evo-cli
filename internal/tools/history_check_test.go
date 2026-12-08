@@ -65,8 +65,8 @@ func TestHistory_CheckSaysWhatAReadByIDDoesNotSee(t *testing.T) {
 		{name: "same account different key", tool: "pg_create", id: resGone, outcome: history.Created, key: &state.Maker{KeyID: "different"}, says: checkOtherKey},
 		{name: "still there", tool: "pg_create", id: resMine, outcome: history.Created, key: this, says: checkThere, reads: 1},
 		{name: "the read is refused", tool: "lb_create", id: resGone, outcome: history.Created, key: this, status: http.StatusForbidden, says: checkReadFailed, reads: 1},
-		{name: "the read is throttled", tool: "vpc_create", id: resGone, outcome: history.Created, key: this, status: http.StatusTooManyRequests, says: checkReadFailed, reads: 1},
-		{name: "the API fails", tool: "k8s_create", id: resGone, outcome: history.Created, key: this, status: http.StatusBadGateway, says: checkReadFailed, reads: 1},
+		{name: "the read is throttled", tool: "vpc_create", id: resGone, outcome: history.Created, key: this, status: http.StatusTooManyRequests, says: checkReadFailed, reads: httpretry.MaxRetries + 1},
+		{name: "the API fails", tool: "k8s_create", id: resGone, outcome: history.Created, key: this, status: http.StatusBadGateway, says: checkReadFailed, reads: httpretry.MaxRetries + 1},
 		{name: "another key", tool: "cert_import", id: resGone, outcome: history.Created, key: other, says: checkOtherKey},
 		{name: "card of another project", tool: "pg_create", id: resForeign, outcome: history.Created, key: this, says: checkReadFailed, reads: 1},
 		{name: "a line with no key", tool: "pg_create", id: resGone, outcome: history.Created, says: checkNoKey},
@@ -1190,5 +1190,297 @@ func TestHistory_CheckUnknownDeletesNotByIDForKafkaAndDNS(t *testing.T) {
 				t.Fatalf("%s: live=%+v, want check_result=%q", tool, got.Live, checkNotByID)
 			}
 		})
+	}
+}
+
+func TestHistory_CheckRedisRetrySpendsSharedBudget(t *testing.T) {
+	t.Run("49 DNS zones plus Redis 503->200 stays within historyCheckMax GETs", func(t *testing.T) {
+		checkAt(t)
+		r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+		const redisID = "00000000-0000-4000-8000-0000000000e1"
+		lines := make([]history.Line, 0, historyCheckMax)
+		for i := 0; i < historyCheckMax-1; i++ {
+			id := fmt.Sprintf("00000000-0000-4000-8000-%012x", i+1)
+			lines = append(lines, history.Line{Tool: "dns_zone_create", ProjectID: ownProject, ResourceID: id, Outcome: history.Created})
+		}
+		lines = append(lines, history.Line{Tool: "redis_create", ProjectID: ownProject, ResourceID: redisID, Outcome: history.Created})
+		gets := 0
+		redisGets := 0
+		httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			if req.Method != http.MethodGet {
+				t.Fatalf("unexpected method %s %s", req.Method, req.URL)
+			}
+			gets++
+			switch req.URL.Host {
+			case "redis.api.cloud.ru":
+				redisGets++
+				if redisGets == 1 {
+					w.Header().Set("Retry-After", "0")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return true
+				}
+				fmt.Fprintf(w, `{"id":%q,"project_id":%q,"status":"RUNNING"}`, redisID, ownProject)
+				return true
+			case "dns.api.cloud.ru":
+				id := strings.TrimPrefix(req.URL.Path, "/v1/publicZones/")
+				fmt.Fprintf(w, `{"id":%q,"name":"example","state":"ok"}`, id)
+				return true
+			default:
+				t.Fatalf("unexpected request %s %s", req.Method, req.URL)
+				return true
+			}
+		}}
+		got := checkHistoryLines(t, r, "", lines...)
+		if gets != historyCheckMax {
+			t.Fatalf("total GETs = %d (redis=%d), want %d (must not retry past budget)", gets, redisGets, historyCheckMax)
+		}
+		if got.Checked.Read != historyCheckMax || got.Checked.NotChecked[checkReadFailed] != 1 {
+			t.Fatalf("checked = %+v, want read=%d read_failed=1", got.Checked, historyCheckMax)
+		}
+		if last := got.Live[len(got.Live)-1]; last.CheckResult != checkReadFailed {
+			t.Fatalf("redis line check_result = %q, want %q", last.CheckResult, checkReadFailed)
+		}
+	})
+
+	t.Run("Redis card 503->200 plus 49 DNS zones spends shared budget", func(t *testing.T) {
+		checkAt(t)
+		r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+		const redisID = "00000000-0000-4000-8000-0000000000e2"
+		lines := make([]history.Line, 0, historyCheckMax)
+		lines = append(lines, history.Line{Tool: "redis_create", ProjectID: ownProject, ResourceID: redisID, Outcome: history.Created})
+		for i := 0; i < historyCheckMax-1; i++ {
+			id := fmt.Sprintf("00000000-0000-4000-8000-%012x", i+1)
+			lines = append(lines, history.Line{Tool: "dns_zone_create", ProjectID: ownProject, ResourceID: id, Outcome: history.Created})
+		}
+		gets := 0
+		redisGets := 0
+		httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			if req.Method != http.MethodGet {
+				t.Fatalf("unexpected method %s %s", req.Method, req.URL)
+			}
+			gets++
+			switch req.URL.Host {
+			case "redis.api.cloud.ru":
+				redisGets++
+				if redisGets == 1 {
+					w.Header().Set("Retry-After", "0")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return true
+				}
+				fmt.Fprintf(w, `{"id":%q,"project_id":%q,"status":"RUNNING"}`, redisID, ownProject)
+				return true
+			case "dns.api.cloud.ru":
+				id := strings.TrimPrefix(req.URL.Path, "/v1/publicZones/")
+				fmt.Fprintf(w, `{"id":%q,"name":"example","state":"ok"}`, id)
+				return true
+			default:
+				t.Fatalf("unexpected request %s %s", req.Method, req.URL)
+				return true
+			}
+		}}
+		got := checkHistoryLines(t, r, "", lines...)
+		if gets != historyCheckMax {
+			t.Fatalf("total GETs = %d (redis=%d), want %d", gets, redisGets, historyCheckMax)
+		}
+		if got.Checked.Read != historyCheckMax || got.Checked.NotChecked[checkOverBudget] != 1 {
+			t.Fatalf("checked = %+v, want read=%d over_budget=1", got.Checked, historyCheckMax)
+		}
+		if got.Live[0].CheckResult != checkThere {
+			t.Fatalf("redis line check_result = %q, want %q", got.Live[0].CheckResult, checkThere)
+		}
+		if last := got.Live[len(got.Live)-1]; last.CheckResult != checkOverBudget {
+			t.Fatalf("last DNS line check_result = %q, want %q", last.CheckResult, checkOverBudget)
+		}
+	})
+
+	t.Run("Redis membership list 503->200 retry spends shared budget without inflating card reads", func(t *testing.T) {
+		checkAt(t)
+		r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+		const redisID = "00000000-0000-4000-8000-0000000000e3"
+		lines := make([]history.Line, 0, historyCheckMax-1)
+		lines = append(lines, history.Line{Tool: "redis_create", ProjectID: ownProject, ResourceID: redisID, Outcome: history.Created})
+		for i := 0; i < historyCheckMax-2; i++ {
+			id := fmt.Sprintf("00000000-0000-4000-8000-%012x", i+1)
+			lines = append(lines, history.Line{Tool: "dns_zone_create", ProjectID: ownProject, ResourceID: id, Outcome: history.Created})
+		}
+		gets := 0
+		listGets := 0
+		httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			if req.Method != http.MethodGet {
+				t.Fatalf("unexpected method %s %s", req.Method, req.URL)
+			}
+			gets++
+			switch {
+			case req.URL.Host == "redis.api.cloud.ru" && req.URL.Path == "/v1/clusters/"+redisID:
+				fmt.Fprintf(w, `{"id":%q,"status":"RUNNING"}`, redisID)
+				return true
+			case req.URL.Host == "redis.api.cloud.ru" && req.URL.Path == "/v1/clusters":
+				listGets++
+				if listGets == 1 {
+					w.Header().Set("Retry-After", "0")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return true
+				}
+				fmt.Fprintf(w, `{"clusters":[{"id":%q}]}`, redisID)
+				return true
+			case req.URL.Host == "dns.api.cloud.ru":
+				id := strings.TrimPrefix(req.URL.Path, "/v1/publicZones/")
+				fmt.Fprintf(w, `{"id":%q,"name":"example","state":"ok"}`, id)
+				return true
+			default:
+				t.Fatalf("unexpected request %s %s", req.Method, req.URL)
+				return true
+			}
+		}}
+		got := checkHistoryLines(t, r, "", lines...)
+		if gets != historyCheckMax || listGets != 2 {
+			t.Fatalf("total GETs = %d (list=%d), want %d (list=2)", gets, listGets, historyCheckMax)
+		}
+		// 1 Redis card + 47 DNS zones = 48 reads by ID; the 2 Redis list GETs
+		// consume shared budget without being counted as reads by ID.
+		if got.Checked.Read != historyCheckMax-2 || got.Checked.NotChecked[checkOverBudget] != 1 {
+			t.Fatalf("checked = %+v, want read=%d over_budget=1", got.Checked, historyCheckMax-2)
+		}
+		if got.Live[0].CheckResult != checkThere {
+			t.Fatalf("redis line check_result = %q, want %q", got.Live[0].CheckResult, checkThere)
+		}
+		if last := got.Live[len(got.Live)-1]; last.CheckResult != checkOverBudget {
+			t.Fatalf("last DNS line check_result = %q, want %q", last.CheckResult, checkOverBudget)
+		}
+	})
+
+	t.Run("Redis membership list 503 retry blocked at budget limit", func(t *testing.T) {
+		checkAt(t)
+		r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+		const redisID = "00000000-0000-4000-8000-0000000000e4"
+		lines := make([]history.Line, 0, historyCheckMax-1)
+		for i := 0; i < historyCheckMax-2; i++ {
+			id := fmt.Sprintf("00000000-0000-4000-8000-%012x", i+1)
+			lines = append(lines, history.Line{Tool: "dns_zone_create", ProjectID: ownProject, ResourceID: id, Outcome: history.Created})
+		}
+		lines = append(lines, history.Line{Tool: "redis_create", ProjectID: ownProject, ResourceID: redisID, Outcome: history.Created})
+		gets := 0
+		listGets := 0
+		httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			if req.Method != http.MethodGet {
+				t.Fatalf("unexpected method %s %s", req.Method, req.URL)
+			}
+			gets++
+			switch {
+			case req.URL.Host == "redis.api.cloud.ru" && req.URL.Path == "/v1/clusters/"+redisID:
+				fmt.Fprintf(w, `{"id":%q,"status":"RUNNING"}`, redisID)
+				return true
+			case req.URL.Host == "redis.api.cloud.ru" && req.URL.Path == "/v1/clusters":
+				listGets++
+				if listGets == 1 {
+					w.Header().Set("Retry-After", "0")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return true
+				}
+				fmt.Fprintf(w, `{"clusters":[{"id":%q}]}`, redisID)
+				return true
+			case req.URL.Host == "dns.api.cloud.ru":
+				id := strings.TrimPrefix(req.URL.Path, "/v1/publicZones/")
+				fmt.Fprintf(w, `{"id":%q,"name":"example","state":"ok"}`, id)
+				return true
+			default:
+				t.Fatalf("unexpected request %s %s", req.Method, req.URL)
+				return true
+			}
+		}}
+		got := checkHistoryLines(t, r, "", lines...)
+		if gets != historyCheckMax || listGets != 1 {
+			t.Fatalf("total GETs = %d (list=%d), want %d (list=1)", gets, listGets, historyCheckMax)
+		}
+		if got.Checked.Read != historyCheckMax-1 || got.Checked.NotChecked[checkReadFailed] != 1 {
+			t.Fatalf("checked = %+v, want read=%d read_failed=1", got.Checked, historyCheckMax-1)
+		}
+		if last := got.Live[len(got.Live)-1]; last.CheckResult != checkReadFailed {
+			t.Fatalf("redis line check_result = %q, want %q", last.CheckResult, checkReadFailed)
+		}
+	})
+}
+
+func TestHistory_CheckVPCRetrySpendsSharedBudget(t *testing.T) {
+	checkAt(t)
+	r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+	const vpcID = "00000000-0000-4000-8000-0000000000d1"
+	lines := make([]history.Line, 0, historyCheckMax)
+	lines = append(lines, history.Line{Tool: "vpc_create", ProjectID: ownProject, ResourceID: vpcID, Outcome: history.Created})
+	for i := 0; i < historyCheckMax-1; i++ {
+		id := fmt.Sprintf("00000000-0000-4000-8000-%012x", i+1)
+		lines = append(lines, history.Line{Tool: "dns_zone_create", ProjectID: ownProject, ResourceID: id, Outcome: history.Created})
+	}
+	gets := 0
+	vpcGets := 0
+	httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method != http.MethodGet {
+			t.Fatalf("unexpected method %s %s", req.Method, req.URL)
+		}
+		gets++
+		switch req.URL.Host {
+		case "vpc.api.cloud.ru":
+			vpcGets++
+			if vpcGets == 1 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return true
+			}
+			fmt.Fprintf(w, `{"id":%q,"project_id":%q,"name":"main"}`, vpcID, ownProject)
+			return true
+		case "dns.api.cloud.ru":
+			id := strings.TrimPrefix(req.URL.Path, "/v1/publicZones/")
+			fmt.Fprintf(w, `{"id":%q,"name":"example","state":"ok"}`, id)
+			return true
+		default:
+			t.Fatalf("unexpected request %s %s", req.Method, req.URL)
+			return true
+		}
+	}}
+	got := checkHistoryLines(t, r, "", lines...)
+	if gets != historyCheckMax || vpcGets != 2 {
+		t.Fatalf("total GETs = %d (vpc=%d), want %d (vpc=2)", gets, vpcGets, historyCheckMax)
+	}
+	if got.Checked.Read != historyCheckMax || got.Checked.NotChecked[checkOverBudget] != 1 {
+		t.Fatalf("checked = %+v, want read=%d over_budget=1", got.Checked, historyCheckMax)
+	}
+	if got.Live[0].CheckResult != checkThere {
+		t.Fatalf("vpc line check_result = %q, want %q", got.Live[0].CheckResult, checkThere)
+	}
+	if last := got.Live[len(got.Live)-1]; last.CheckResult != checkOverBudget {
+		t.Fatalf("last DNS line check_result = %q, want %q", last.CheckResult, checkOverBudget)
+	}
+}
+
+func TestHistory_CheckNullCardIsReadFailed(t *testing.T) {
+	for _, tool := range []string{"kafka_create", "dns_zone_create", "dns_record_create"} {
+		for _, body := range []string{"null", "{}"} {
+			t.Run(tool+"/"+body, func(t *testing.T) {
+				checkAt(t)
+				r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+				gets := 0
+				httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					if req.Method != http.MethodGet {
+						t.Fatalf("unexpected method %s %s", req.Method, req.URL)
+					}
+					gets++
+					w.WriteHeader(http.StatusOK)
+					fmt.Fprint(w, body)
+					return true
+				}}
+				got := checkHistoryLines(t, r, "", history.Line{
+					Tool:       tool,
+					ProjectID:  ownProject,
+					ResourceID: resMine,
+					Outcome:    history.Created,
+				})
+				if gets != 1 || got.Checked.Read != 1 || got.Checked.NotChecked[checkReadFailed] != 1 || got.Checked.WouldClose != 0 {
+					t.Fatalf("%s (%s): gets=%d checked=%+v, want 1 GET, read=1, read_failed=1", tool, body, gets, got.Checked)
+				}
+				if len(got.Live) != 1 || got.Live[0].CheckResult != checkReadFailed {
+					t.Fatalf("%s (%s): live=%+v, want check_result=%q", tool, body, got.Live, checkReadFailed)
+				}
+			})
+		}
 	}
 }

@@ -59,9 +59,10 @@ var legacyArgAliases = map[string]map[string]string{
 }
 
 // declareLegacyAliases publishes compatibility aliases in patternProperties
-// (outside properties, keeping CLI flag collision checks clean) so strict JSON
-// Schema validators on tools/list accept legacy callers with the same scalar
-// constraints as the canonical argument.
+// (outside properties, keeping CLI flag collision checks clean) and forbids
+// passing the alias alongside its canonical argument via dependentSchemas so
+// strict JSON Schema validators on tools/list match CheckArgs without using
+// top-level composition keywords.
 func declareLegacyAliases(t *Tool) {
 	aliases := legacyArgAliases[t.Name]
 	if len(aliases) == 0 {
@@ -73,6 +74,7 @@ func declareLegacyAliases(t *Tool) {
 		patterns = map[string]any{}
 		t.InputSchema["patternProperties"] = patterns
 	}
+	deps, _ := t.InputSchema["dependentSchemas"].(map[string]any)
 	for alias, canon := range aliases {
 		p, ok := props[canon].(map[string]any)
 		if !ok {
@@ -85,6 +87,15 @@ func declareLegacyAliases(t *Tool) {
 			}
 		}
 		patterns["^"+regexp.QuoteMeta(alias)+"$"] = rule
+		if deps == nil {
+			deps = map[string]any{}
+			t.InputSchema["dependentSchemas"] = deps
+		}
+		deps[alias] = map[string]any{
+			"properties": map[string]any{
+				canon: false,
+			},
+		}
 	}
 }
 
