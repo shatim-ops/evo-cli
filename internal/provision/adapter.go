@@ -438,6 +438,11 @@ func hintStatusPage() string {
 	return i18n.T("Check Cloud.ru status page or try again later", "Проверьте страницу статуса Cloud.ru или повторите позже")
 }
 
+func hintRequestTimeout() string {
+	return i18n.T("Request timed out (HTTP 408); the outcome is unknown. Check the actual result in Cloud.ru before retrying.",
+		"Истекло время ожидания запроса (HTTP 408); исход операции неизвестен. Проверьте фактический результат в Cloud.ru перед повтором.")
+}
+
 // StatusError is the HTTP status of a failed API call; it is the cause
 // wrapped in the CLIError the adapter returns.
 type StatusError struct {
@@ -571,10 +576,18 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		respBody := readErrorBody(resp)
 		msg := i18n.Tf("API returned status %d: %s", "API вернул статус %d: %s", resp.StatusCode, respBody)
 		hint := hintStatusPage()
-		if resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout {
+		switch {
+		case resp.StatusCode == http.StatusRequestTimeout:
+			// 408 Request Timeout has an unknown outcome (intent.OutcomeUnknown):
+			// a write such as CreateVM may have succeeded on the server, so tell
+			// the caller to verify the actual result before retrying rather than
+			// advising a blind retry or framing it as a parameter rejection.
+			if strings.TrimSpace(respBody) == "" {
+				msg = i18n.Tf("API returned status %d with no details", "API вернул статус %d без деталей", resp.StatusCode)
+			}
+			hint = hintRequestTimeout()
+		case resp.StatusCode < 500:
 			// 400/409/422: this request is refused; waiting will not help.
-			// 408 Request Timeout has an unknown outcome and must not be
-			// framed as a definite parameter rejection.
 			if strings.TrimSpace(respBody) == "" {
 				msg = i18n.Tf("API returned status %d with no details", "API вернул статус %d без деталей", resp.StatusCode)
 				hint = i18n.T("Cloud.ru rejected the request without details. Do not repeat the same call unchanged: check the request parameters and resource state.",

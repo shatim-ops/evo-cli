@@ -170,7 +170,9 @@ func TestDestroy_UntargetedPreviewWarnsAboutH15OverStdioAndHTTP(t *testing.T) {
 			for _, want := range []string{
 				"Stop here.",
 				"Show this preview to the user and ask for explicit approval.",
-				"targeted preview",
+				"first call destroy with the shown vm_id (UUID) from this preview for a targeted preview",
+				"show that targeted preview to the user for explicit approval",
+				"then call destroy with that same vm_id and confirmed=true",
 				"Never decide it yourself.",
 				"H15",
 				"USAGE",
@@ -182,6 +184,12 @@ func TestDestroy_UntargetedPreviewWarnsAboutH15OverStdioAndHTTP(t *testing.T) {
 				if !strings.Contains(approval, want) {
 					t.Errorf("destroy({}) approval %q does not mention %q", approval, want)
 				}
+			}
+			idxTargeted := strings.Index(approval, "for a targeted preview")
+			idxShowTargeted := strings.Index(approval, "show that targeted preview to the user for explicit approval")
+			idxConfirmSame := strings.Index(approval, "then call destroy with that same vm_id and confirmed=true")
+			if idxTargeted < 0 || idxShowTargeted < 0 || idxConfirmSame < 0 || !(idxTargeted < idxShowTargeted && idxShowTargeted < idxConfirmSame) {
+				t.Errorf("destroy({}) approval %q must require showing the targeted preview to the user for explicit approval before confirming with that same vm_id", approval)
 			}
 			for _, forbidden := range []string{"vm_id or", "unambiguous name"} {
 				if strings.Contains(approval, forbidden) {
@@ -218,13 +226,27 @@ func TestDestroy_UntargetedPreviewWarnsAboutH15OverStdioAndHTTP(t *testing.T) {
 				t.Errorf("H15 refusal hint %q does not name target vm_id %s", hint, vmID)
 			}
 
-			// 3. Targeted preview keeps the standard approval note.
+			// 3. Targeted preview keeps the standard approval note requiring explicit
+			// user approval on the targeted preview before confirmed=true executes.
 			targeted, isErr := callToolOverTransport(t, s, transport, "destroy", map[string]any{"vm_id": vmID})
 			if !isErr || targeted["status"] != "confirmation_required" {
 				t.Fatalf("targeted destroy preview = %v (isErr=%v), want confirmation_required", targeted, isErr)
 			}
-			if targeted["approval"] != approvalNote {
-				t.Errorf("targeted destroy preview approval = %q, want standard approvalNote", targeted["approval"])
+			targetedApproval, _ := targeted["approval"].(string)
+			if targetedApproval != approvalNote {
+				t.Errorf("targeted destroy preview approval = %q, want standard approvalNote", targetedApproval)
+			}
+			for _, want := range []string{
+				"Stop here.",
+				"Show this preview to the user and ask for explicit approval.",
+				"Call again with confirmed=true only after the user approved this action",
+			} {
+				if !strings.Contains(targetedApproval, want) {
+					t.Errorf("targeted destroy preview approval %q does not mention %q", targetedApproval, want)
+				}
+			}
+			if cloud.deleteCount() != 0 {
+				t.Fatalf("targeted preview deleted %d VMs", cloud.deleteCount())
 			}
 
 			// 4. Targeted confirmed call deletes the VM.

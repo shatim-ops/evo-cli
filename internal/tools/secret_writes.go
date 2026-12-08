@@ -122,11 +122,17 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 	if st, ok := m[apiStatusField].(float64); ok {
 		status = int(st)
 	}
-	msg := i18n.Tf("%s refused (%s): the service's text is not shown, the call carried a secret",
-		"Отказ %s (%s): текст сервиса не показан — вызов нёс секрет", tool, reason)
-	if status != 0 {
+	var msg string
+	switch {
+	case status == http.StatusRequestTimeout:
+		msg = i18n.Tf("%s outcome is unknown (%s, HTTP %d): the service's text is not shown, the call carried a secret",
+			"Исход %s неизвестен (%s, HTTP %d): текст сервиса не показан — вызов нёс секрет", tool, reason, status)
+	case status != 0:
 		msg = i18n.Tf("%s refused (%s, HTTP %d): the service's text is not shown, the call carried a secret",
 			"Отказ %s (%s, HTTP %d): текст сервиса не показан — вызов нёс секрет", tool, reason, status)
+	default:
+		msg = i18n.Tf("%s refused (%s): the service's text is not shown, the call carried a secret",
+			"Отказ %s (%s): текст сервиса не показан — вызов нёс секрет", tool, reason)
 	}
 	out := map[string]any{"error": msg}
 	for k, v := range m {
@@ -142,9 +148,17 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 	}
 	hint, _ := out["hint"].(string)
 	switch {
-	case status == http.StatusRequestTimeout || status == http.StatusTooManyRequests:
-		// 408 has an unknown outcome (intent.DefiniteRefusal(408) == false)
-		// and 429 is a temporary rate limit: never apply the "rejected,
+	case status == http.StatusRequestTimeout:
+		// 408 has an unknown outcome (intent.OutcomeUnknown == true): the
+		// service may have applied the write (for example, added a secret
+		// version or created a VM). Never leave an empty hint or a
+		// "see message above" hint; always advise verifying the actual
+		// result before retrying.
+		if hint == "" || provision.IsRejectedSeeMessageHint(hint) {
+			out["hint"] = hiddenTimeoutHint()
+		}
+	case status == http.StatusTooManyRequests:
+		// 429 is a temporary rate limit: never apply the "rejected,
 		// do not repeat without changing parameters" hint. Drop a
 		// "see message above" hint if an upstream adapter attached one
 		// because the service message is hidden.
@@ -167,6 +181,12 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 // Requests).
 func isHiddenClientRejection(status int) bool {
 	return intent.DefiniteRefusal(status) && status != http.StatusTooManyRequests
+}
+
+func hiddenTimeoutHint() string {
+	return i18n.T(
+		"Request timed out (HTTP 408) and the outcome is unknown; the service's details are hidden because the call carried a secret. Check the actual result before retrying to avoid duplicates.",
+		"Истекло время ожидания запроса (HTTP 408), исход операции неизвестен; детали ответа сервиса скрыты, так как вызов нёс секрет. Проверьте фактический результат перед повтором, чтобы избежать дублей.")
 }
 
 func hiddenRefusalHint(status int) string {

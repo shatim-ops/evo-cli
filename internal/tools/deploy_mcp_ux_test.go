@@ -570,25 +570,43 @@ func TestSecretWriteAnswer_StatusBoundaries(t *testing.T) {
 	const canary = "S3cr3t-Boundary-Canary"
 
 	for _, tc := range []struct {
-		lang          string
-		wantNoRep     string
-		wantHidden    string
-		wantRejected  string
-		wantCheckParm string
+		lang            string
+		wantNoRep       string
+		wantHidden      string
+		wantRejected    string
+		wantCheckParm   string
+		wantRefused     string
+		wantUnknownErr  string
+		wantUnknownHint string
+		wantCheckResult string
+		wantBeforeRetry string
+		wantTryLater    string
 	}{
 		{
-			lang:          i18n.EN,
-			wantNoRep:     "Do not repeat the same call unchanged",
-			wantHidden:    "the service's details are hidden",
-			wantRejected:  "Cloud.ru rejected the request",
-			wantCheckParm: "check the request parameters",
+			lang:            i18n.EN,
+			wantNoRep:       "Do not repeat the same call unchanged",
+			wantHidden:      "the service's details are hidden",
+			wantRejected:    "Cloud.ru rejected the request",
+			wantCheckParm:   "check the request parameters",
+			wantRefused:     "refused",
+			wantUnknownErr:  "outcome is unknown",
+			wantUnknownHint: "outcome is unknown",
+			wantCheckResult: "Check the actual result",
+			wantBeforeRetry: "before retrying",
+			wantTryLater:    "try again later",
 		},
 		{
-			lang:          i18n.RU,
-			wantNoRep:     "Не повторяйте тот же вызов без изменений",
-			wantHidden:    "детали ответа сервиса скрыты",
-			wantRejected:  "Cloud.ru отклонил запрос",
-			wantCheckParm: "проверьте параметры запроса",
+			lang:            i18n.RU,
+			wantNoRep:       "Не повторяйте тот же вызов без изменений",
+			wantHidden:      "детали ответа сервиса скрыты",
+			wantRejected:    "Cloud.ru отклонил запрос",
+			wantCheckParm:   "проверьте параметры запроса",
+			wantRefused:     "Отказ",
+			wantUnknownErr:  "неизвестен",
+			wantUnknownHint: "исход операции неизвестен",
+			wantCheckResult: "Проверьте фактический результат",
+			wantBeforeRetry: "перед повтором",
+			wantTryLater:    "повторите позже",
 		},
 	} {
 		t.Run(tc.lang, func(t *testing.T) {
@@ -596,21 +614,172 @@ func TestSecretWriteAnswer_StatusBoundaries(t *testing.T) {
 			i18n.SetLang(tc.lang)
 			t.Cleanup(func() { i18n.SetLang(prev) })
 
-			// 1. 408 Request Timeout (unknown outcome) in secret_add_version:
-			// must hide canary secret and NOT claim rejection or advise changing parameters.
-			t.Run("408_unknown_outcome", func(t *testing.T) {
-				err408 := &clierrors.CloudError{Status: http.StatusRequestTimeout, Body: "timed out: " + canary}
-				raw := errAnswer(err408, nil)
-				got := withoutAPIStatus(secretWriteAnswer(context.Background(), "secret_add_version", map[string]any{"confirmed": true}, raw, true))
+			// 1. 408 Request Timeout (unknown outcome) through the real
+			// secret_add_version handler on a fake HTTP transport:
+			// must hide canary secret, avoid "refused"/"Отказ", report unknown
+			// outcome in both error and hint, and ask to check the actual result
+			// before retrying (JSON and CLI Caller.Err).
+			t.Run("408_secret_add_version_unknown_outcome", func(t *testing.T) {
+				home := t.TempDir()
+				t.Setenv("HOME", home)
+				t.Setenv("USERPROFILE", home)
+				t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+				t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+				t.Setenv(config.EnvConfigDir, filepath.Join(home, "config", "evo"))
+
+				var posts atomic.Int32
+				r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					if req.URL.Host != "secretmanager.api.cloud.ru" || req.Method != http.MethodPost {
+						return false
+					}
+					posts.Add(1)
+					w.WriteHeader(http.StatusRequestTimeout)
+					_, _ = w.Write([]byte(`{"message":"timed out while saving ` + canary + `"}`))
+					return true
+				}})
+				caller := &Caller{}
+				ctx := WithCaller(context.Background(), caller)
+				got, isErr := r.handlers["secret_add_version"](ctx, map[string]any{
+					"path":      "app/db",
+					"value":     canary,
+					"confirmed": true,
+				})
+				if !isErr {
+					t.Fatalf("secret_add_version 408 succeeded: %s", got)
+				}
+				if gotPosts := posts.Load(); gotPosts != 1 {
+					t.Fatalf("secret_add_version 408 POST count = %d, want 1", gotPosts)
+				}
 				if strings.Contains(got, canary) {
 					t.Fatalf("408 leaked canary secret: %s", got)
 				}
 				m := decode(t, got)
-				hint, _ := m["hint"].(string)
-				for _, bad := range []string{tc.wantNoRep, tc.wantRejected, tc.wantCheckParm} {
-					if strings.Contains(hint, bad) {
-						t.Errorf("408 secret write must not emit parameter-rejection hint %q, got %q", bad, hint)
+				if m["reason"] != clierrors.CodeAPIError {
+					t.Errorf("408 reason = %v, want %s", m["reason"], clierrors.CodeAPIError)
+				}
+				errMsg, _ := m["error"].(string)
+				if strings.Contains(errMsg, tc.wantRefused) {
+					t.Errorf("408 secret_add_version error %q must not say %q", errMsg, tc.wantRefused)
+				}
+				for _, want := range []string{"secret_add_version", "HTTP 408", tc.wantUnknownErr} {
+					if !strings.Contains(errMsg, want) {
+						t.Errorf("408 secret_add_version error %q missing %q", errMsg, want)
 					}
+				}
+				hint, _ := m["hint"].(string)
+				if hint == "" {
+					t.Fatalf("408 secret_add_version hint is empty: %s", got)
+				}
+				for _, want := range []string{tc.wantUnknownHint, tc.wantHidden, tc.wantCheckResult, tc.wantBeforeRetry} {
+					if !strings.Contains(hint, want) {
+						t.Errorf("408 secret_add_version hint %q missing %q", hint, want)
+					}
+				}
+				for _, bad := range []string{tc.wantNoRep, tc.wantRejected, tc.wantCheckParm, tc.wantTryLater, tc.wantRefused} {
+					if strings.Contains(hint, bad) {
+						t.Errorf("408 secret_add_version hint %q must not contain %q", hint, bad)
+					}
+				}
+				if caller.Err != nil {
+					var ce *clierrors.CLIError
+					if !errors.As(caller.Err, &ce) {
+						t.Fatalf("Caller.Err = %T (%v), want *CLIError", caller.Err, caller.Err)
+					}
+					if strings.Contains(ce.Error()+ce.Hint, canary) {
+						t.Fatalf("CLI Caller.Err leaked canary secret: msg=%q hint=%q", ce.Message, ce.Hint)
+					}
+					if ce.Message != errMsg || ce.Hint != hint {
+						t.Errorf("CLI Caller.Err (msg=%q hint=%q) != JSON (msg=%q hint=%q)", ce.Message, ce.Hint, errMsg, hint)
+					}
+				}
+			})
+
+			// 2. 408 Request Timeout through real Compute CreateVM (with secret
+			// metadata) + secretWriteAnswer: verifies both raw Compute adapter
+			// hint and secret-filtered JSON/CLI output ask to check the actual
+			// result before retrying (not "try again later" or parameter rejection).
+			t.Run("408_compute_create_vm_unknown_outcome", func(t *testing.T) {
+				var calls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					w.WriteHeader(http.StatusRequestTimeout)
+					_, _ = w.Write([]byte(`{"message":"timed out creating VM: ` + canary + `"}`))
+				}))
+				defer srv.Close()
+
+				adapter := provision.NewCloudRuAdapter(srv.Client(), srv.URL)
+				ctx := secretsent.Watch(context.Background())
+				caller := &Caller{}
+				ctx = WithCaller(ctx, caller)
+
+				_, createErr := adapter.CreateVM(ctx, provision.CreateVMRequest{
+					ProjectID:      "p1",
+					Name:           "evo-demo",
+					SecretMetadata: true,
+					ImageMetadata:  map[string]string{"linux_password": canary},
+				})
+				if createErr == nil {
+					t.Fatal("CreateVM succeeded, want 408 error")
+				}
+				if gotCalls := calls.Load(); gotCalls != 1 {
+					t.Errorf("408 CreateVM retried: calls = %d, want 1", gotCalls)
+				}
+				var rawCE *clierrors.CLIError
+				if !errors.As(createErr, &rawCE) {
+					t.Fatalf("CreateVM err = %T (%v), want *CLIError", createErr, createErr)
+				}
+				if provision.IsRejectedSeeMessageHint(rawCE.Hint) {
+					t.Errorf("Compute 408 raw hint %q must not be a client-rejection hint", rawCE.Hint)
+				}
+				for _, want := range []string{tc.wantUnknownHint, tc.wantCheckResult, tc.wantBeforeRetry} {
+					if !strings.Contains(rawCE.Hint, want) {
+						t.Errorf("Compute 408 raw hint %q missing %q", rawCE.Hint, want)
+					}
+				}
+				for _, bad := range []string{tc.wantTryLater, tc.wantRejected, tc.wantNoRep} {
+					if strings.Contains(rawCE.Hint, bad) {
+						t.Errorf("Compute 408 raw hint %q must not contain %q", rawCE.Hint, bad)
+					}
+				}
+
+				raw := failed(ctx, createErr, nil)
+				got := withoutAPIStatus(secretWriteAnswer(ctx, "deploy", map[string]any{"confirmed": true}, raw, true))
+				if strings.Contains(got, canary) {
+					t.Fatalf("408 CreateVM leaked canary secret: %s", got)
+				}
+				m := decode(t, got)
+				if m["reason"] != clierrors.CodeAPIError {
+					t.Errorf("408 CreateVM reason = %v, want %s", m["reason"], clierrors.CodeAPIError)
+				}
+				errMsg, _ := m["error"].(string)
+				if strings.Contains(errMsg, tc.wantRefused) {
+					t.Errorf("408 CreateVM error %q must not say %q", errMsg, tc.wantRefused)
+				}
+				for _, want := range []string{"deploy", "HTTP 408", tc.wantUnknownErr} {
+					if !strings.Contains(errMsg, want) {
+						t.Errorf("408 CreateVM error %q missing %q", errMsg, want)
+					}
+				}
+				hint, _ := m["hint"].(string)
+				for _, want := range []string{tc.wantUnknownHint, tc.wantCheckResult, tc.wantBeforeRetry} {
+					if !strings.Contains(hint, want) {
+						t.Errorf("408 CreateVM hint %q missing %q", hint, want)
+					}
+				}
+				for _, bad := range []string{tc.wantTryLater, tc.wantRejected, tc.wantNoRep, tc.wantCheckParm} {
+					if strings.Contains(hint, bad) {
+						t.Errorf("408 CreateVM hint %q must not contain %q", hint, bad)
+					}
+				}
+				var ce *clierrors.CLIError
+				if !errors.As(caller.Err, &ce) {
+					t.Fatalf("Caller.Err = %T (%v), want *CLIError", caller.Err, caller.Err)
+				}
+				if strings.Contains(ce.Error()+ce.Hint, canary) {
+					t.Fatalf("CLI Caller.Err leaked canary secret: msg=%q hint=%q", ce.Message, ce.Hint)
+				}
+				if ce.Message != errMsg || ce.Hint != hint {
+					t.Errorf("CLI Caller.Err (msg=%q hint=%q) != JSON (msg=%q hint=%q)", ce.Message, ce.Hint, errMsg, hint)
 				}
 			})
 
