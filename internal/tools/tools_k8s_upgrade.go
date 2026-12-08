@@ -130,6 +130,16 @@ func k8sUpgradeReservationOf(ctx context.Context) *k8sUpgradeReservation {
 	return res
 }
 
+// k8sUpgradeReserve is the declarative ReserveTarget hook for k8s_upgrade and
+// k8s_nodepool_upgrade.
+func k8sUpgradeReserve(ctx context.Context, r *Registry, t Tool, args map[string]any) (context.Context, func(), error) {
+	res, err := r.reserveK8sUpgrade(ctx, t.Name, args)
+	if err != nil || res == nil {
+		return ctx, nil, err
+	}
+	return withK8sUpgradeReservation(ctx, res), res.release, nil
+}
+
 func (r *Registry) reserveK8sUpgrade(ctx context.Context, tool string, args map[string]any) (*k8sUpgradeReservation, error) {
 	spec, ok := k8sUpgradeTargetOf(tool)
 	if !ok {

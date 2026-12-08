@@ -199,14 +199,16 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		var decision string
 		var guarded bool
 		var reservation *networkReservation
-		if _, isK8sUpgrade := k8sUpgradeTargetOf(t.Name); isK8sUpgrade {
-			upgradeRes, err := r.reserveK8sUpgrade(ctx, t.Name, args)
+		if t.Decl.ReserveTarget != nil {
+			resCtx, release, err := t.Decl.ReserveTarget(ctx, r, t, args)
 			if err != nil {
 				return errResult(err), true
 			}
-			if upgradeRes != nil {
-				defer upgradeRes.release()
-				ctx = withK8sUpgradeReservation(ctx, upgradeRes)
+			if release != nil {
+				defer release()
+			}
+			if resCtx != nil {
+				ctx = resCtx
 			}
 		}
 		if networkCreate(t.Name) && r.newEngine != nil {
