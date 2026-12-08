@@ -54,6 +54,9 @@ func TestWorkflows_ProbeHostsAreDeclared(t *testing.T) {
 				}
 				continue
 			}
+			if h == "${host}.api.cloud.ru" {
+				h = "$host" + ".api.cloud.ru"
+			}
 			seen[h] = true
 			if _, ok := probeHosts[h]; !ok {
 				t.Errorf("cloud-live.sh has a request to %q, which is not in probeHosts: a new host of a workflow with a secret needs a note of the risk role", h)

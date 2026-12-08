@@ -282,12 +282,7 @@ func traceIn(file, text string, services map[string]bool) []traceFinding {
 // roles; examples a model sees — «разработка C», release plan «правки
 // вперёд по публичному следу»), or turns it into a synthetic form; a count
 // that falls is lowered here.
-var publicTraceMisses = map[string]map[string]int{
-	".github/scripts/answers_catalogue_test.sh": {"host": 1},
-	".github/scripts/cloud-live.sh":             {"host": 1},
-	".github/scripts/redact_test.sh":            {"host": 3},
-	".github/workflows/api-probe.yml":           {"host": 4},
-}
+var publicTraceMisses = map[string]map[string]int{}
 
 func TestPublicTrace_HEAD(t *testing.T) {
 	root := filepath.Join("..", "..")
