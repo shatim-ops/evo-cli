@@ -166,6 +166,8 @@ var humanLocalCommands = map[string]struct {
 	"evo diag off":              {false, "config.yaml"},
 	"evo diag status":           {false, "the session log's file"},
 	"evo diag export":           {false, "copies the session log's file"},
+	"evo intent":                {false, "a group"},
+	"evo intent close":          {true, "shows local receipt fields quoted with %q only in an interactive terminal; non-interactive calls refuse without reading the cloud"},
 	"evo crew":                  {false, "credits"},
 	"evo help":                  {false, "help of cobra"},
 }
