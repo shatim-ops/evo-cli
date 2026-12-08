@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -387,8 +388,16 @@ func TestVpcRouteDelete_DeletedAndDeletingStates(t *testing.T) {
 				if isErr || out["status"] != tc.wantStatus {
 					t.Errorf("confirmed=%v: want status %s, got %s", confirmed, tc.wantStatus, text)
 				}
-				if tc.deleting && (out["already_deleting"] != true || out["resource_status"] != tc.status) {
-					t.Errorf("confirmed=%v: want already_deleting and resource_status %s, got %s", confirmed, tc.status, text)
+				if tc.deleting {
+					if out["already_deleting"] != true || out["resource_status"] != tc.status {
+						t.Errorf("confirmed=%v: want already_deleting and resource_status %s, got %s", confirmed, tc.status, text)
+					}
+					untrusted, _ := out["_untrusted"].([]any)
+					for _, field := range []string{"target", "resource_status", "message"} {
+						if !slices.Contains(untrusted, any(field)) {
+							t.Errorf("confirmed=%v: want %q in _untrusted %v: %s", confirmed, field, untrusted, text)
+						}
+					}
 				}
 				if !tc.deleting && out["existed"] != false {
 					t.Errorf("confirmed=%v: want existed=false, got %s", confirmed, text)

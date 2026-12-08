@@ -484,17 +484,34 @@ func (r *Registry) deleteResourceMatches(ctx context.Context, d *networkDeletion
 	if err != nil {
 		return false
 	}
+	prefix := decls[decls[mc.Tool].Created.delete].Delete.statePrefix
 	if gone {
-		prefix := decls[decls[mc.Tool].Created.delete].Delete.statePrefix
 		for _, row := range rows {
-			if !statusGone(strings.TrimPrefix(madeState(row), prefix)) && (stringArg(row, "id") == id || strings.TrimSpace(stringArg(row, "id")) == "") {
+			if !statusGoneWithPrefix(madeState(row), prefix) && (stringArg(row, "id") == id || strings.TrimSpace(stringArg(row, "id")) == "") {
 				return false
 			}
 		}
 		return true
 	}
+	if prefix != "" {
+		live := make([]map[string]any, 0, len(rows))
+		for _, row := range rows {
+			if !statusGoneWithPrefix(madeState(row), prefix) {
+				live = append(live, row)
+			}
+		}
+		rows = live
+	}
 	row, err := uniqueLiveName(rows, mc.Name)
 	return err == nil && stringArg(row, "id") == id
+}
+
+func statusGoneWithPrefix(status, prefix string) bool {
+	s := strings.ToUpper(strings.TrimSpace(status))
+	if prefix != "" {
+		s = strings.TrimPrefix(s, strings.ToUpper(prefix))
+	}
+	return statusGone(s)
 }
 
 // A terminal delete is trusted only for its signed operation and resource.
@@ -602,6 +619,9 @@ func (r *Registry) pendingNetworkDelete(ctx context.Context, d *networkDeletion,
 
 func deleteProgress(mc madeCall, listedID, status string) string {
 	out := map[string]any{"status": status, "message": i18n.T("The deletion is still unresolved. Check its progress before creating this resource again.", "Исход удаления ещё не известен. Проверьте его перед повторным созданием ресурса.")}
+	if status == "deleting" {
+		out["already_deleting"] = true
+	}
 	if listedID != "" && listedID == mc.ID {
 		out["existing_id"] = listedID
 	}
