@@ -260,7 +260,10 @@ func deployKeySSH(stateDir, login, ip, hostKey string) (command, warning string)
 	if err := pinHostKey(knownHosts, ip, hostKey); err != nil {
 		// Without the file the ssh command still works (accept-new
 		// creates it); a stale entry would make it refuse the new VM.
-		warning = fmt.Sprintf(" WARNING: could not update %s (%v); if ssh reports a changed host key, remove the line for %s from it.", knownHosts, err, ip)
+		warning = i18n.Tf(
+			" WARNING: could not update %s (%v); if ssh reports a changed host key, remove the line for %s from it.",
+			" ПРЕДУПРЕЖДЕНИЕ: не удалось обновить %s (%v); если ssh сообщит об изменённом ключе хоста, удалите строку для %s из этого файла.",
+			knownHosts, err, ip)
 	}
 	return command, warning
 }

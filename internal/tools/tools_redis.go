@@ -205,7 +205,7 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 			"MASTER_REPLICA — это мастер и две реплики. С одной подсетью все узлы будут в зоне %s. Для размещения в нескольких зонах нужна подсеть в каждой зоне, через evo это недоступно. Если кластер перейдёт в состояние FAILED, удалить его можно только в консоли Cloud.ru.", quoteCloud(zone))
 	}
 	preview := willPreview(engine.ResourceRedis, name, zone, willCreate,
-		[]string{"version_id", "version_name", "specification_name", "type", "cpu", "memory_gb", "storage_gb", "shards", "hosts_per_shard", "subnet_id", "subnet_name"}, warn)
+		[]string{"version_id", "version_name", "type", "specification_id", "specification_name", "cpu", "memory_gb", "storage_gb", "shards", "hosts_per_shard", "subnet_id", "subnet_name"}, warn)
 	if preview.Cost == nil {
 		preview.CostNote = i18n.T("This cluster is billable. A cost estimate is unavailable. See tariff_url for the Managed Redis rates.",
 			"Кластер платный. Оценка стоимости недоступна. Тариф Managed Redis указан в tariff_url.")
