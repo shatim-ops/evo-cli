@@ -454,7 +454,7 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 		var m map[string]any
 		var notSeen bool
 		var err error
-		reads := 1
+		var reads int
 		switch k {
 		case kindPG:
 			m, reads, err = readPGHistoryCard(ctx, eng, l.ResourceID, remaining)
@@ -481,20 +481,21 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 				cardBudget -= max(1, spent)
 				continue
 			}
-			cardBudget -= max(0, spent-1)
-		case kindKafka, kindDNSZone, kindDNSRecord:
+			if spent == 0 {
+				notSeen = false
+			} else if !s.projectBound {
+				reads = spent
+			} else {
+				reads = 1
+				cardBudget -= max(0, spent-1)
+			}
+		default:
 			// Retries and public/private API probes share the same request budget.
 			budgetCtx, attempts := httpretry.LimitReadAttempts(ctx, remaining)
 			m, notSeen, _, err = s.readByID(budgetCtx, k, l.ResourceID, l.Key, l.KeyFingerprint, eng)
 			reads = attempts()
 			if reads == 0 {
 				notSeen = false
-			}
-		default:
-			budgetCtx, attempts := httpretry.LimitReadAttempts(ctx, remaining)
-			m, notSeen, _, err = s.readByID(budgetCtx, k, l.ResourceID, l.Key, l.KeyFingerprint, eng)
-			if n := attempts(); n > 0 {
-				reads = n
 			}
 		}
 		out.Read += reads

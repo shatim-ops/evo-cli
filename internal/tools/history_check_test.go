@@ -317,6 +317,68 @@ func TestHistory_PostgreSQLTokenRefusalBeforeRead(t *testing.T) {
 	}
 }
 
+func assertTokenRefusalBeforeRead(t *testing.T, tool, outcome string) {
+	t.Helper()
+	checkAt(t)
+	f := &ownerFake{}
+	r := ownerRegistry(t, f, false, ownProject)
+	factory := r.newEngine
+	r.newEngine = func(over map[string]any) (*engine.Engine, error) {
+		eng, err := factory(over)
+		if err == nil {
+			eng.Auth = refusingToken{}
+		}
+		return eng, err
+	}
+	lines := make([]history.Line, historyCheckMax+1)
+	for i := range lines {
+		id := fmt.Sprintf("00000000-0000-4000-8000-%012x", i+1)
+		lines[i] = history.Line{Tool: tool, ProjectID: ownProject, ResourceID: id, Outcome: outcome}
+	}
+	got := checkHistoryLines(t, r, "", lines...)
+	if requests := f.log(); len(requests) != 0 || got.Checked.Read != 0 {
+		t.Errorf("requests = %v, checked.read = %d, want zero", requests, got.Checked.Read)
+	}
+	wantReasons := map[string]int{checkReadFailed: historyCheckMax, checkOverBudget: 1}
+	if !maps.Equal(got.Checked.NotChecked, wantReasons) || got.Checked.Gone != 0 ||
+		got.Checked.WouldClose != 0 || len(got.WouldClose) != 0 || len(got.Live) != len(lines) {
+		t.Fatalf("checked = %+v, would_close = %+v, live lines = %d, want %v", got.Checked, got.WouldClose, len(got.Live), wantReasons)
+	}
+	for i, line := range got.Live {
+		want := checkReadFailed
+		if i == historyCheckMax {
+			want = checkOverBudget
+		}
+		if line.ResourceID != lines[i].ResourceID || line.CheckResult != want {
+			t.Errorf("line %d = %+v, want %s with %s", i, line, lines[i].ResourceID, want)
+		}
+	}
+}
+
+func TestHistory_VPCTokenRefusalBeforeRead(t *testing.T) {
+	assertTokenRefusalBeforeRead(t, "vpc_create", history.Created)
+}
+
+func TestHistory_TokenRefusalBeforeReadAcrossBranches(t *testing.T) {
+	for _, tc := range []struct {
+		tool    string
+		outcome string
+	}{
+		{"redis_create", history.Created},
+		{"disk_create", history.Created},
+		{"kafka_create", history.Created},
+		{"dns_zone_create", history.Created},
+		{"dns_record_create", history.Created},
+		{"lb_create", history.Created},
+		{"k8s_create", history.Created},
+		{"provision", history.Unknown},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			assertTokenRefusalBeforeRead(t, tc.tool, tc.outcome)
+		})
+	}
+}
+
 func TestHistory_PostgreSQLRetriesSpendReadBudget(t *testing.T) {
 	checkAt(t)
 	r := ownerRegistry(t, &ownerFake{}, false, ownProject)
