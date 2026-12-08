@@ -214,11 +214,15 @@ func (r *Registry) Complete(ctx context.Context, tool, arg, prefix string) []Can
 }
 
 // completionNameFold reports whether (tool, arg) resolves secondary names
-// case-insensitively: Decl.RefArgs (refByName), list_filters filterRef
-// (listed) and subnet_delete use strings.EqualFold, whereas VM name lookups
-// (resolveVM / listedVM) use exact case-sensitive equality.
+// case-insensitively: Decl.RefArgs (refByName), Decl.Completes entries with
+// byName (such as subnet_delete and list_interfaces filters) and list_filters
+// filterRef (listed) use strings.EqualFold, whereas VM name lookups from
+// valueRefs / kindVM (resolveVM / listedVM) use exact case-sensitive equality.
 func completionNameFold(tool, arg string) bool {
-	if takesName(tool, arg) || tool == "subnet_delete" {
+	if takesName(tool, arg) {
+		return true
+	}
+	if c, ok := decls[tool].Completes[arg]; ok && c.byName {
 		return true
 	}
 	if spec, ok := listSpecs[tool]; ok {

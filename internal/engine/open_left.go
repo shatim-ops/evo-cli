@@ -71,29 +71,33 @@ func (e *Engine) OpenLeft(ctx context.Context, projectID, vmID string, groupIDs 
 	defer cancel()
 	interfaces, ifErr := e.Cloud.ListInterfaces(ctx, projectID)
 	seen := map[string]bool{}
+	ifaceGroups := map[string]bool{}
 	var merged []string
-	addGroup := func(raw string) {
+	addGroup := func(raw string, fromInterface bool) {
 		gid := strings.TrimSpace(raw)
 		if gid == "" {
 			return
 		}
 		gKey := strings.ToLower(gid)
+		if fromInterface {
+			ifaceGroups[gKey] = true
+		}
 		if !seen[gKey] {
 			seen[gKey] = true
 			merged = append(merged, gid)
 		}
 	}
 	for _, gid := range groupIDs {
-		addGroup(gid)
+		addGroup(gid, false)
 	}
 	out := &OpenLeft{}
+	vmKey := strings.TrimSpace(vmID)
 	if ifErr != nil {
 		if len(merged) == 0 {
 			return &OpenLeft{Unread: clerrors.Reason(ifErr)}
 		}
 		out.Unread = clerrors.Reason(ifErr)
 	} else {
-		vmKey := strings.TrimSpace(vmID)
 		for _, in := range interfaces {
 			if in == nil {
 				continue
@@ -110,11 +114,11 @@ func (e *Engine) OpenLeft(ctx context.Context, projectID, vmID string, groupIDs 
 			}
 			for _, g := range in.SecurityGroups {
 				gid := strings.TrimSpace(g.ID)
-				if gid == "" || (isUUID(vmKey) && !isUUID(gid)) {
+				if gid == "" {
 					out.Unread = clerrors.CodeAPIError
 					break
 				}
-				addGroup(gid)
+				addGroup(gid, true)
 			}
 			if out.Unread != "" {
 				break
@@ -138,8 +142,12 @@ func (e *Engine) OpenLeft(ctx context.Context, projectID, vmID string, groupIDs 
 		}
 	}
 	for _, id := range merged {
-		group := byID[strings.ToLower(strings.TrimSpace(id))]
+		gKey := strings.ToLower(strings.TrimSpace(id))
+		group := byID[gKey]
 		if group == nil {
+			if ifaceGroups[gKey] && isUUID(vmKey) && !isUUID(id) {
+				out.Unread = clerrors.CodeAPIError
+			}
 			// Not a group of this project any more: nothing of it to say.
 			continue
 		}
