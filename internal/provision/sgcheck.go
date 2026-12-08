@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // GroupGaps is what a security group's rules lack for a new VM.
@@ -41,15 +43,22 @@ func GroupRules(ctx context.Context, cloud CloudAPI, g *SecurityGroup) ([]SGRule
 	return out, nil
 }
 
-// Warnings words the gaps of group name for an agent (English, as MCP
-// answers are).
+// Warnings words the gaps of group name in the current CLI/MCP language.
 func (g GroupGaps) Warnings(name string) []string {
 	var out []string
 	if g.NoSSH {
-		out = append(out, "security group "+strconv.Quote(name)+" has no ingress rule for TCP 22: SSH to the VM will not come up; add an ingress TCP 22 rule or choose another group")
+		out = append(out, i18n.Tf(
+			"security group %s has no ingress rule for TCP 22: SSH to the VM will not come up; add an ingress TCP 22 rule or choose another group",
+			"в группе безопасности %s нет входящего правила для TCP 22: SSH к ВМ не поднимется; добавьте входящее правило TCP 22 или выберите другую группу",
+			strconv.Quote(name),
+		))
 	}
 	if g.NoSystemEgress {
-		out = append(out, "security group "+strconv.Quote(name)+" does not allow the VM's system egress (metadata service 169.254.169.254/32 and UDP 67 to the subnet gateway): the VM gets no IP by DHCP and cloud-init does not run; allow all egress or these two rules (Cloud.ru docs: security groups, limitations)")
+		out = append(out, i18n.Tf(
+			"security group %s does not allow the VM's system egress (metadata service 169.254.169.254/32 and UDP 67 to the subnet gateway): the VM gets no IP by DHCP and cloud-init does not run; allow all egress or these two rules (Cloud.ru docs: security groups, limitations)",
+			"группа безопасности %s не разрешает исходящий системный трафик ВМ (сервис метаданных 169.254.169.254/32 и UDP 67 до шлюза подсети): ВМ не получит IP по DHCP, cloud-init не запустится; разрешите весь исходящий трафик или эти два правила (документация Cloud.ru: группы безопасности, ограничения)",
+			strconv.Quote(name),
+		))
 	}
 	return out
 }

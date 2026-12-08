@@ -283,10 +283,6 @@ func traceIn(file, text string, services map[string]bool) []traceFinding {
 // вперёд по публичному следу»), or turns it into a synthetic form; a count
 // that falls is lowered here.
 var publicTraceMisses = map[string]map[string]int{
-	".github/scripts/answers_catalogue_test.sh":         {"host": 1},
-	".github/scripts/cloud-live.sh":                     {"host": 1},
-	".github/scripts/redact_test.sh":                    {"host": 3},
-	".github/workflows/api-probe.yml":                   {"host": 4},
 	"docs/internal/archive/release-plan-1.2-1.8.md":     {"internal-path": 13},
 	"docs/internal/audits/blind-spots-1.5.md":           {"internal-path": 1},
 	"docs/internal/audits/full-1.8.md":                  {"internal-path": 2},
