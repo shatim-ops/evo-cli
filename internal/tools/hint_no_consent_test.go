@@ -13,9 +13,12 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -232,6 +235,61 @@ func TestHintAndNextArgs_NoReadyConsent_CatchesMutants(t *testing.T) {
 			leaks := hintAndNextArgsConsentLeaks(tc.tool, tc.answer, tc.callerConfirmed, tc.allowedCont)
 			if got := len(leaks) > 0; got != tc.wantLeak {
 				t.Errorf("leaks=%v (got %v, want %v)", leaks, got, tc.wantLeak)
+			}
+		})
+	}
+}
+
+// TestRetryByID_NoConfirmedTrueInMessage verifies that repeating an
+// everySendIsAChange tool with an open interrupted receipt (the retryByID path)
+// never returns confirmed=true in message in either EN or RU, and localizes
+// the message cleanly.
+func TestRetryByID_NoConfirmedTrueInMessage(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	t.Setenv("CLOUDRU_CONFIG_DIR", t.TempDir())
+	w := (&restoreWorld{never: true, lost: true}).stateIn(t)
+	r := boundRestore(t, w)
+
+	args := map[string]any{"backup_id": brBackup, "name": "restored", "confirmed": true}
+	if out, text, _ := callNamed(t, r, "backup_restore", args); out["reason"] == nil || w.restores != 1 {
+		t.Fatalf("first request was not interrupted after a write: %s", text)
+	}
+	if records := intent.Pending(intent.Dir(w.dir)); len(records) != 1 || !records[0].Sent {
+		t.Fatalf("expected one open interrupted receipt, got %+v", records)
+	}
+
+	for _, tc := range []struct {
+		lang       string
+		wantSubstr string
+		forbid     string
+	}{
+		{lang: i18n.EN, wantSubstr: "ask the person", forbid: "Предыдущий запрос"},
+		{lang: i18n.RU, wantSubstr: "спросите человека", forbid: "The earlier request"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			out, text, _ := callNamed(t, r, "backup_restore", args)
+			if out["status"] != "confirmation_required" {
+				t.Fatalf("expected confirmation_required, got: %s", text)
+			}
+			interrupted, _ := out["interrupted"].(map[string]any)
+			if stringArg(interrupted, "retry_confirmation") == "" || stringArg(interrupted, "read_tool") == "" {
+				t.Fatalf("expected interrupted.retry_confirmation and read_tool, got: %s", text)
+			}
+			msg, _ := out["message"].(string)
+			if readyConsentRE.MatchString(msg) {
+				t.Errorf("retryByID (%s) message leaks ready consent: %q", tc.lang, msg)
+			}
+			if leaks := hintAndNextArgsConsentLeaks("backup_restore", out, true, false); len(leaks) > 0 {
+				t.Errorf("retryByID (%s) leaks ready consent: %v\n%s", tc.lang, leaks, text)
+			}
+			if !strings.Contains(msg, tc.wantSubstr) {
+				t.Errorf("retryByID (%s) message %q missing expected %q", tc.lang, msg, tc.wantSubstr)
+			}
+			if strings.Contains(msg, tc.forbid) {
+				t.Errorf("retryByID (%s) message %q contains wrong-language text %q", tc.lang, msg, tc.forbid)
 			}
 		})
 	}

@@ -156,8 +156,13 @@ func (r *Registry) retryByID(ctx context.Context, t Tool, args map[string]any, t
 	if text, _ := preview(ctx, withoutConsent(args)); answerStatus(text) == "confirmation_required" {
 		_ = json.Unmarshal([]byte(text), &out)
 	}
-	out["interrupted"] = map[string]any{"read_tool": everySendIsAChange[t.Name].read, "retry_confirmation": next}
-	out["message"] = "The earlier request may have taken effect. Check the resource and ask the person whether to send one additional change. Only after they agree, repeat with confirmed=true and the supplied retry_confirmation."
+	readTool := everySendIsAChange[t.Name].read
+	out["interrupted"] = map[string]any{"read_tool": readTool, "retry_confirmation": next}
+	out["message"] = i18n.Tf(
+		"The earlier request may have taken effect. Check the resource with %s, ask the person whether to send one additional change, and proceed with the supplied retry_confirmation only after their explicit yes.",
+		"Предыдущий запрос мог сработать. Проверьте ресурс через %s, спросите человека, отправлять ли ещё одно изменение, и продолжайте с выданным retry_confirmation только после его явного «да».",
+		readTool,
+	)
 	return toJSON(out), true
 }
 

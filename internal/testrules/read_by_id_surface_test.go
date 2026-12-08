@@ -70,7 +70,6 @@ var legacyReadCardGaps = map[string]string{
 	"backup_get/output/untrusted/state":                    "unmarked cloud text",
 	"k8s_nodepool_get/output/untrusted/disk_type":          "unmarked cloud text",
 	"k8s_nodepool_get/output/untrusted/nodes_subnet_id":    "unmarked cloud text",
-	"k8s_nodepool_get/output/untrusted/security_group_id":  "unmarked cloud text",
 	"k8s_nodepool_get/output/untrusted/status":             "unmarked cloud text",
 	"k8s_nodepool_get/output/untrusted/upgrade_versions/0": "unmarked cloud text",
 	"vm_get/output/untrusted/private_ip":                   "unmarked cloud text",

@@ -184,8 +184,8 @@ func (s *Registry) planSGRuleCreate(ctx context.Context, args map[string]any) (*
 			default:
 				return answered(toJSON(map[string]any{"status": "already_exists", "rule_id": r.ID, "rule": sgRuleFields(r),
 					"security_group": group.Name, "security_group_id": group.ID,
-					"message": i18n.Tf("security group %s has this rule already (%s): nothing was created",
-						"в группе безопасности %s такое правило уже есть (%s): ничего не создано", quoteCloud(group.Name), r.ID)}), false), nil
+					"message": i18n.T("this rule already exists in the security group (see rule and security_group): nothing was created",
+						"такое правило уже есть в группе безопасности (см. rule и security_group): ничего не создано")}), false), nil
 			}
 		case sgrules.Wider(r, want):
 			coveredBy = append(coveredBy, sgRuleFields(r))
