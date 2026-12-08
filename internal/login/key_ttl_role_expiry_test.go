@@ -326,7 +326,8 @@ func TestLogin_RolePreviewTimeout_ShortBudgetHonestNeutralTextAndLoginSucceeds(t
 			var inPreview atomic.Bool
 			inPreview.Store(true)
 			var previewCalls atomic.Int32
-			var canceled atomic.Bool
+			canceled := make(chan struct{})
+			var cancelOnce sync.Once
 			unblock := make(chan struct{})
 			t.Cleanup(func() { close(unblock) })
 
@@ -338,7 +339,7 @@ func TestLogin_RolePreviewTimeout_ShortBudgetHonestNeutralTextAndLoginSucceeds(t
 						previewCalls.Add(1)
 						select {
 						case <-r.Context().Done():
-							canceled.Store(true)
+							cancelOnce.Do(func() { close(canceled) })
 						case <-unblock:
 						}
 						return true
@@ -357,7 +358,9 @@ func TestLogin_RolePreviewTimeout_ShortBudgetHonestNeutralTextAndLoginSucceeds(t
 			if r.err != nil {
 				t.Fatalf("login failed after preview timeout: %v", r.err)
 			}
-			if !canceled.Load() {
+			select {
+			case <-canceled:
+			case <-time.After(2 * time.Second):
 				t.Fatalf("expected hanging IAM preview request to be canceled by PreviewRoleTimeout")
 			}
 			if got := previewCalls.Load(); got != 1 {
@@ -847,9 +850,10 @@ func TestLogin_RoleUnchangedMatchesIAMWriteFact_ClockSkewAndShortMargin(t *testi
 			i18n.SetLang(tc.lang)
 
 			t.Run("client clock +2m ahead on first role creation reports RoleKept=false everywhere", func(t *testing.T) {
-				w := newWorld(t, loginworld.Variant{})
+				fixedNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+				w := newWorld(t, loginworld.Variant{Now: func() time.Time { return fixedNow }})
 				r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, func(cfg *Config) {
-					cfg.Now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+					cfg.Now = func() time.Time { return fixedNow.Add(2 * time.Minute) }
 				})
 				if r.err != nil {
 					t.Fatalf("login failed: %v", r.err)
@@ -881,8 +885,14 @@ func TestLogin_RoleUnchangedMatchesIAMWriteFact_ClockSkewAndShortMargin(t *testi
 			})
 
 			t.Run("existing role 30s longer than key has 0 writes and reports RoleKept=true everywhere", func(t *testing.T) {
-				w := newWorld(t, loginworld.Variant{PermExpiresIn: 7*24*time.Hour + 30*time.Second})
-				r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, nil)
+				fixedNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+				w := newWorld(t, loginworld.Variant{
+					PermExpiresIn: 7*24*time.Hour + 30*time.Second,
+					Now:           func() time.Time { return fixedNow },
+				})
+				r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, func(cfg *Config) {
+					cfg.Now = func() time.Time { return fixedNow }
+				})
 				if r.err != nil {
 					t.Fatalf("login failed: %v", r.err)
 				}

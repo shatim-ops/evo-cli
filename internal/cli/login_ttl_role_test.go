@@ -45,23 +45,40 @@ func grantingWorldWithPages(t *testing.T, v loginworld.Variant, aud login.Audien
 	stateRe := regexp.MustCompile(`name="state" value="([^"]+)"`)
 	consentRe := regexp.MustCompile(`name="consent" value="([^"]+)"`)
 	var consentPage, donePage string
+	var opened atomic.Bool
 	finished := make(chan struct{})
 	openBrowser = func(authURL string) error {
+		opened.Store(true)
 		go func() {
 			defer close(finished)
+			// One connection per request: on Windows a keep-alive connection
+			// closed by the loopback's Shutdown after /grant can fail the
+			// client read with WSAECONNRESET / EOF (see loopback_repeat_test.go).
 			c := w.Client()
+			if tr, ok := c.Transport.(*http.Transport); ok {
+				tr = tr.Clone()
+				tr.DisableKeepAlives = true
+				c.Transport = tr
+			}
+			defer c.CloseIdleConnections()
 			resp, err := c.Get(authURL)
 			if err != nil {
+				t.Errorf("browser GET authURL: %v", err)
 				return
 			}
 			resp.Body.Close()
 			cb, _ := url.Parse(resp.Header.Get("Location"))
 			resp, err = c.Get(cb.String())
 			if err != nil {
+				t.Errorf("browser GET callback: %v", err)
 				return
 			}
-			page, _ := io.ReadAll(resp.Body)
+			page, err := io.ReadAll(resp.Body)
 			resp.Body.Close()
+			if err != nil {
+				t.Errorf("browser read consent page: %v", err)
+				return
+			}
 			consentPage = string(page)
 			m, tok := stateRe.FindSubmatch(page), consentRe.FindSubmatch(page)
 			if m == nil || tok == nil {
@@ -71,16 +88,24 @@ func grantingWorldWithPages(t *testing.T, v loginworld.Variant, aud login.Audien
 				"state": {string(m[1])}, "consent": {string(tok[1])},
 				"project": {loginworld.Project}, "audience": {string(aud)}, "ttl": {days},
 			})
-			if err == nil {
-				b, _ := io.ReadAll(r.Body)
-				r.Body.Close()
-				donePage = string(b)
+			if err != nil {
+				t.Errorf("browser POST /grant: %v", err)
+				return
 			}
+			b, err := io.ReadAll(r.Body)
+			r.Body.Close()
+			if err != nil {
+				t.Errorf("browser read done page: %v", err)
+				return
+			}
+			donePage = string(b)
 		}()
 		return nil
 	}
 	return w, func() (string, string) {
-		<-finished
+		if opened.Load() {
+			<-finished
+		}
 		return consentPage, donePage
 	}
 }
@@ -118,73 +143,77 @@ func TestLoginCLI_ShortKeyWithLongerExistingRole_TextAndJSON(t *testing.T) {
 			i18n.SetLang(tc.lang)
 
 			// 1. Text mode: short 7d key with longer 30d existing role on account evo.
-			setupCLI(t)
-			w, pages := grantingWorldWithPages(t, loginworld.Variant{PermExpiresIn: 30 * 24 * time.Hour}, login.ForMe, "7")
-			code, stdout, stderr := runCLI(t, "", "login", "--for", "me", "--key-ttl", "7d")
-			consentHTML, doneHTML := pages()
-			if code != 0 {
-				t.Fatalf("login text exit %d\n%s\n%s", code, stdout, stderr)
-			}
-			for _, sec := range w.Secrets() {
-				if strings.Contains(stdout+stderr+consentHTML+doneHTML, sec) {
-					t.Fatalf("secret leaked: %q", sec)
+			t.Run("text", func(t *testing.T) {
+				setupCLI(t)
+				w, pages := grantingWorldWithPages(t, loginworld.Variant{PermExpiresIn: 30 * 24 * time.Hour}, login.ForMe, "7")
+				code, stdout, stderr := runCLI(t, "", "login", "--for", "me", "--key-ttl", "7d")
+				consentHTML, doneHTML := pages()
+				if code != 0 {
+					t.Fatalf("login text exit %d\n%s\n%s", code, stdout, stderr)
 				}
-			}
-			keys := w.Keys()
-			perms := w.Permissions()
-			if len(keys) != 1 || len(perms) != 1 {
-				t.Fatalf("unexpected cloud state: keys=%d perms=%d", len(keys), len(perms))
-			}
-			keyDay := keys[0].ExpiredAt.Local().Format("02.01.2006")
-			roleDay := perms[0].ExpiresAt.Local().Format("02.01.2006")
-			if keyDay == roleDay {
-				t.Fatalf("expected distinct key (%s) and role (%s) dates", keyDay, roleDay)
-			}
+				for _, sec := range w.Secrets() {
+					if strings.Contains(stdout+stderr+consentHTML+doneHTML, sec) {
+						t.Fatalf("secret leaked: %q", sec)
+					}
+				}
+				keys := w.Keys()
+				perms := w.Permissions()
+				if len(keys) != 1 || len(perms) != 1 {
+					t.Fatalf("unexpected cloud state: keys=%d perms=%d", len(keys), len(perms))
+				}
+				keyDay := keys[0].ExpiredAt.Local().Format("02.01.2006")
+				roleDay := perms[0].ExpiresAt.Local().Format("02.01.2006")
+				if keyDay == roleDay {
+					t.Fatalf("expected distinct key (%s) and role (%s) dates", keyDay, roleDay)
+				}
 
-			// Preview page distinguishes key and role dates and states role won't be shortened.
-			for _, want := range []string{keyDay, roleDay, tc.wantPreviewNoCut} {
-				if !strings.Contains(consentHTML, want) {
-					t.Errorf("consent preview lacks %q", want)
+				// Preview page distinguishes key and role dates and states role won't be shortened.
+				for _, want := range []string{keyDay, roleDay, tc.wantPreviewNoCut} {
+					if !strings.Contains(consentHTML, want) {
+						t.Errorf("consent preview lacks %q", want)
+					}
 				}
-			}
-			// CLI result distinguishes new key expiry from longer unchanged shared role.
-			out := stdout + stderr
-			for _, want := range []string{tc.wantKeyLabel + keyDay, roleDay, tc.wantSharedAccount, tc.wantRoleUnchanged} {
-				if !strings.Contains(out, want) {
-					t.Errorf("CLI result lacks %q:\n%s", want, out)
+				// CLI result distinguishes new key expiry from longer unchanged shared role.
+				out := stdout + stderr
+				for _, want := range []string{tc.wantKeyLabel + keyDay, roleDay, tc.wantSharedAccount, tc.wantRoleUnchanged} {
+					if !strings.Contains(out, want) {
+						t.Errorf("CLI result lacks %q:\n%s", want, out)
+					}
 				}
-			}
-			// Saved profile records service_account_name so whoami can display it.
-			_, creds, found, err := config.LoadProfile("default")
-			if err != nil || !found || creds.Login == nil || creds.Login.ServiceAccountName != "evo" {
-				t.Fatalf("saved profile login metadata: found=%v err=%v login=%+v", found, err, creds.Login)
-			}
+				// Saved profile records service_account_name so whoami can display it.
+				_, creds, found, err := config.LoadProfile("default")
+				if err != nil || !found || creds.Login == nil || creds.Login.ServiceAccountName != "evo" {
+					t.Fatalf("saved profile login metadata: found=%v err=%v login=%+v", found, err, creds.Login)
+				}
+			})
 
 			// 2. JSON mode: additive role_unchanged=true alongside distinct key_expires_at and role_expires_at.
-			setupCLI(t)
-			wJSON, jsonPages := grantingWorldWithPages(t, loginworld.Variant{PermExpiresIn: 30 * 24 * time.Hour}, login.ForMe, "7")
-			code, stdout, stderr = runCLI(t, "", "--json", "login", "--for", "me", "--key-ttl", "7d")
-			_, _ = jsonPages()
-			if code != 0 {
-				t.Fatalf("login --json exit %d\n%s\n%s", code, stdout, stderr)
-			}
-			for _, sec := range wJSON.Secrets() {
-				if strings.Contains(stdout+stderr, sec) {
-					t.Fatalf("secret leaked in JSON mode: %q", sec)
+			t.Run("json", func(t *testing.T) {
+				setupCLI(t)
+				wJSON, jsonPages := grantingWorldWithPages(t, loginworld.Variant{PermExpiresIn: 30 * 24 * time.Hour}, login.ForMe, "7")
+				code, stdout, stderr := runCLI(t, "", "--json", "login", "--for", "me", "--key-ttl", "7d")
+				_, _ = jsonPages()
+				if code != 0 {
+					t.Fatalf("login --json exit %d\n%s\n%s", code, stdout, stderr)
 				}
-			}
-			var got map[string]any
-			if err := json.Unmarshal([]byte(stdout), &got); err != nil {
-				t.Fatalf("invalid JSON %q: %v", stdout, err)
-			}
-			if got["service_account"] != "evo" || got["reused_account"] != true || got["role_unbounded"] != false || got["role_unchanged"] != true {
-				t.Errorf("unexpected JSON flags: %s", stdout)
-			}
-			keyExp, err1 := time.Parse(time.RFC3339, got["key_expires_at"].(string))
-			roleExp, err2 := time.Parse(time.RFC3339, got["role_expires_at"].(string))
-			if err1 != nil || err2 != nil || roleExp.Sub(keyExp) < 20*24*time.Hour {
-				t.Errorf("expected role_expires_at (%v) > key_expires_at (%v) by >=20d (errs %v, %v)", roleExp, keyExp, err1, err2)
-			}
+				for _, sec := range wJSON.Secrets() {
+					if strings.Contains(stdout+stderr, sec) {
+						t.Fatalf("secret leaked in JSON mode: %q", sec)
+					}
+				}
+				var got map[string]any
+				if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+					t.Fatalf("invalid JSON %q: %v", stdout, err)
+				}
+				if got["service_account"] != "evo" || got["reused_account"] != true || got["role_unbounded"] != false || got["role_unchanged"] != true {
+					t.Errorf("unexpected JSON flags: %s", stdout)
+				}
+				keyExp, err1 := time.Parse(time.RFC3339, got["key_expires_at"].(string))
+				roleExp, err2 := time.Parse(time.RFC3339, got["role_expires_at"].(string))
+				if err1 != nil || err2 != nil || roleExp.Sub(keyExp) < 20*24*time.Hour {
+					t.Errorf("expected role_expires_at (%v) > key_expires_at (%v) by >=20d (errs %v, %v)", roleExp, keyExp, err1, err2)
+				}
+			})
 
 			// 3. Control cases: new account and shorter existing role extended to key TTL (no false warnings).
 			for _, ctrl := range []struct {
@@ -195,37 +224,41 @@ func TestLoginCLI_ShortKeyWithLongerExistingRole_TextAndJSON(t *testing.T) {
 				{name: "control shorter role extended", variant: loginworld.Variant{Perm: loginworld.PermShorter}},
 			} {
 				t.Run(ctrl.name, func(t *testing.T) {
-					setupCLI(t)
-					_, ctrlPages := grantingWorldWithPages(t, ctrl.variant, login.ForMe, "7")
-					code, stdout, stderr := runCLI(t, "", "login", "--for", "me", "--key-ttl", "7d")
-					ctrlConsent, _ := ctrlPages()
-					if code != 0 {
-						t.Fatalf("control text exit %d\n%s\n%s", code, stdout, stderr)
-					}
-					if strings.Contains(ctrlConsent, tc.wantPreviewNoCut) {
-						t.Errorf("control preview has false warning %q", tc.wantPreviewNoCut)
-					}
-					if strings.Contains(stdout+stderr, tc.wantNoFalseWarning) {
-						t.Errorf("control CLI output has false warning %q:\n%s%s", tc.wantNoFalseWarning, stdout, stderr)
-					}
-					if !strings.Contains(stdout+stderr, tc.wantSharedAccount) {
-						t.Errorf("control CLI output lacks %q:\n%s%s", tc.wantSharedAccount, stdout, stderr)
-					}
+					t.Run("text", func(t *testing.T) {
+						setupCLI(t)
+						_, ctrlPages := grantingWorldWithPages(t, ctrl.variant, login.ForMe, "7")
+						code, stdout, stderr := runCLI(t, "", "login", "--for", "me", "--key-ttl", "7d")
+						ctrlConsent, _ := ctrlPages()
+						if code != 0 {
+							t.Fatalf("control text exit %d\n%s\n%s", code, stdout, stderr)
+						}
+						if strings.Contains(ctrlConsent, tc.wantPreviewNoCut) {
+							t.Errorf("control preview has false warning %q", tc.wantPreviewNoCut)
+						}
+						if strings.Contains(stdout+stderr, tc.wantNoFalseWarning) {
+							t.Errorf("control CLI output has false warning %q:\n%s%s", tc.wantNoFalseWarning, stdout, stderr)
+						}
+						if !strings.Contains(stdout+stderr, tc.wantSharedAccount) {
+							t.Errorf("control CLI output lacks %q:\n%s%s", tc.wantSharedAccount, stdout, stderr)
+						}
+					})
 
-					setupCLI(t)
-					_, ctrlJSONPages := grantingWorldWithPages(t, ctrl.variant, login.ForMe, "7")
-					code, stdout, stderr = runCLI(t, "", "--json", "login", "--for", "me", "--key-ttl", "7d")
-					_, _ = ctrlJSONPages()
-					if code != 0 {
-						t.Fatalf("control --json exit %d\n%s\n%s", code, stdout, stderr)
-					}
-					var ctrlJSON map[string]any
-					if err := json.Unmarshal([]byte(stdout), &ctrlJSON); err != nil {
-						t.Fatalf("invalid control JSON %q: %v", stdout, err)
-					}
-					if ctrlJSON["role_unchanged"] != false || ctrlJSON["role_unbounded"] != false {
-						t.Errorf("control JSON unexpected role flags: %s", stdout)
-					}
+					t.Run("json", func(t *testing.T) {
+						setupCLI(t)
+						_, ctrlJSONPages := grantingWorldWithPages(t, ctrl.variant, login.ForMe, "7")
+						code, stdout, stderr := runCLI(t, "", "--json", "login", "--for", "me", "--key-ttl", "7d")
+						_, _ = ctrlJSONPages()
+						if code != 0 {
+							t.Fatalf("control --json exit %d\n%s\n%s", code, stdout, stderr)
+						}
+						var ctrlJSON map[string]any
+						if err := json.Unmarshal([]byte(stdout), &ctrlJSON); err != nil {
+							t.Fatalf("invalid control JSON %q: %v", stdout, err)
+						}
+						if ctrlJSON["role_unchanged"] != false || ctrlJSON["role_unbounded"] != false {
+							t.Errorf("control JSON unexpected role flags: %s", stdout)
+						}
+					})
 				})
 			}
 		})
@@ -259,96 +292,121 @@ func TestLoginCLI_RoleUnchangedFact_ClockSkew_30sMargin_And_RFC1123(t *testing.T
 			i18n.SetLang(tc.lang)
 
 			t.Run("client clock +2m ahead on first creation: role_unchanged=false in JSON, CLI, and HTML", func(t *testing.T) {
+				fixedNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 				for _, jsonMode := range []bool{false, true} {
-					setupCLI(t)
-					w, pages := grantingWorldWithPages(t, loginworld.Variant{}, login.ForMe, "7")
-					baseCfg := loginConfig
-					loginConfig = func(say func(string, string), open func(string) error) login.Config {
-						c := baseCfg(say, open)
-						c.Now = func() time.Time { return time.Now().Add(2 * time.Minute) }
-						return c
-					}
-					args := []string{"login", "--for", "me", "--key-ttl", "7d"}
+					mode := "text"
 					if jsonMode {
-						args = append([]string{"--json"}, args...)
+						mode = "json"
 					}
-					code, stdout, stderr := runCLI(t, "", args...)
-					_, doneHTML := pages()
-					if code != 0 {
-						t.Fatalf("json=%v exit %d\n%s\n%s", jsonMode, code, stdout, stderr)
-					}
-					sawPost := false
-					for _, call := range w.Calls() {
-						if call == "POST /api/v3/permissions" {
-							sawPost = true
+					t.Run(mode, func(t *testing.T) {
+						setupCLI(t)
+						w, pages := grantingWorldWithPages(t, loginworld.Variant{
+							Now: func() time.Time { return fixedNow },
+						}, login.ForMe, "7")
+						baseCfg := loginConfig
+						loginConfig = func(say func(string, string), open func(string) error) login.Config {
+							c := baseCfg(say, open)
+							c.Now = func() time.Time { return fixedNow.Add(2 * time.Minute) }
+							return c
 						}
-					}
-					if !sawPost {
-						t.Fatalf("expected POST /api/v3/permissions, calls=%v", w.Calls())
-					}
-					wantHTMLUnchanged := tc.wantUnchanged
-					if jsonMode {
-						wantHTMLUnchanged = "unchanged by this sign-in"
-					}
-					if strings.Contains(doneHTML, wantHTMLUnchanged) {
-						t.Errorf("json=%v done HTML falsely says unchanged:\n%s", jsonMode, doneHTML)
-					}
-					if jsonMode {
-						var got map[string]any
-						if err := json.Unmarshal([]byte(stdout), &got); err != nil {
-							t.Fatalf("invalid JSON %q: %v", stdout, err)
+						args := []string{"login", "--for", "me", "--key-ttl", "7d"}
+						if jsonMode {
+							args = append([]string{"--json"}, args...)
 						}
-						if got["role_unchanged"] != false || got["role_unbounded"] != false {
-							t.Errorf("clock skew first login JSON unexpected role flags: %s", stdout)
+						code, stdout, stderr := runCLI(t, "", args...)
+						_, doneHTML := pages()
+						if code != 0 {
+							t.Fatalf("json=%v exit %d\n%s\n%s", jsonMode, code, stdout, stderr)
 						}
-					} else {
-						out := stdout + stderr
-						if strings.Contains(out, tc.wantUnchanged) || !strings.Contains(out, tc.wantStepGranted) {
-							t.Errorf("clock skew first login CLI output unexpected:\n%s", out)
+						sawPost := false
+						for _, call := range w.Calls() {
+							if call == "POST /api/v3/permissions" {
+								sawPost = true
+							}
 						}
-					}
+						if !sawPost {
+							t.Fatalf("expected POST /api/v3/permissions, calls=%v", w.Calls())
+						}
+						wantHTMLUnchanged := tc.wantUnchanged
+						if jsonMode {
+							wantHTMLUnchanged = "unchanged by this sign-in"
+						}
+						if strings.Contains(doneHTML, wantHTMLUnchanged) {
+							t.Errorf("json=%v done HTML falsely says unchanged:\n%s", jsonMode, doneHTML)
+						}
+						if jsonMode {
+							var got map[string]any
+							if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+								t.Fatalf("invalid JSON %q: %v", stdout, err)
+							}
+							if got["role_unchanged"] != false || got["role_unbounded"] != false {
+								t.Errorf("clock skew first login JSON unexpected role flags: %s", stdout)
+							}
+						} else {
+							out := stdout + stderr
+							if strings.Contains(out, tc.wantUnchanged) || !strings.Contains(out, tc.wantStepGranted) {
+								t.Errorf("clock skew first login CLI output unexpected:\n%s", out)
+							}
+						}
+					})
 				}
 			})
 
 			t.Run("existing role 30s longer than key: 0 writes and role_unchanged=true in JSON, CLI, and HTML", func(t *testing.T) {
+				fixedNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 				for _, jsonMode := range []bool{false, true} {
-					setupCLI(t)
-					w, pages := grantingWorldWithPages(t, loginworld.Variant{PermExpiresIn: 7*24*time.Hour + 30*time.Second}, login.ForMe, "7")
-					args := []string{"login", "--for", "me", "--key-ttl", "7d"}
+					mode := "text"
 					if jsonMode {
-						args = append([]string{"--json"}, args...)
+						mode = "json"
 					}
-					code, stdout, stderr := runCLI(t, "", args...)
-					_, doneHTML := pages()
-					if code != 0 {
-						t.Fatalf("json=%v exit %d\n%s\n%s", jsonMode, code, stdout, stderr)
-					}
-					for _, call := range w.Calls() {
-						if call == "POST /api/v3/permissions" || strings.HasPrefix(call, "PUT /api/v3/permissions/") {
-							t.Fatalf("expected 0 role writes for +30s existing role, saw %q", call)
+					t.Run(mode, func(t *testing.T) {
+						setupCLI(t)
+						w, pages := grantingWorldWithPages(t, loginworld.Variant{
+							PermExpiresIn: 7*24*time.Hour + 30*time.Second,
+							Now:           func() time.Time { return fixedNow },
+						}, login.ForMe, "7")
+						baseCfg := loginConfig
+						loginConfig = func(say func(string, string), open func(string) error) login.Config {
+							c := baseCfg(say, open)
+							c.Now = func() time.Time { return fixedNow }
+							return c
 						}
-					}
-					wantHTMLUnchanged := tc.wantUnchanged
-					if jsonMode {
-						wantHTMLUnchanged = "unchanged by this sign-in"
-					}
-					if !strings.Contains(doneHTML, wantHTMLUnchanged) {
-						t.Errorf("json=%v done HTML lacks unchanged wording %q", jsonMode, wantHTMLUnchanged)
-					}
-					if jsonMode {
-						var got map[string]any
-						if err := json.Unmarshal([]byte(stdout), &got); err != nil {
-							t.Fatalf("invalid JSON %q: %v", stdout, err)
+						args := []string{"login", "--for", "me", "--key-ttl", "7d"}
+						if jsonMode {
+							args = append([]string{"--json"}, args...)
 						}
-						if got["role_unchanged"] != true || got["role_unbounded"] != false {
-							t.Errorf("+30s existing role JSON unexpected role flags: %s", stdout)
+						code, stdout, stderr := runCLI(t, "", args...)
+						_, doneHTML := pages()
+						if code != 0 {
+							t.Fatalf("json=%v exit %d\n%s\n%s", jsonMode, code, stdout, stderr)
 						}
-					} else {
-						out := stdout + stderr
-						if !strings.Contains(out, tc.wantUnchanged) || !strings.Contains(out, tc.wantStepUnchanged) || strings.Contains(out, tc.wantStepGranted) {
-							t.Errorf("+30s existing role CLI output unexpected:\n%s", out)
+						for _, call := range w.Calls() {
+							if call == "POST /api/v3/permissions" || strings.HasPrefix(call, "PUT /api/v3/permissions/") {
+								t.Fatalf("expected 0 role writes for +30s existing role, saw %q", call)
+							}
 						}
-					}
+						wantHTMLUnchanged := tc.wantUnchanged
+						if jsonMode {
+							wantHTMLUnchanged = "unchanged by this sign-in"
+						}
+						if !strings.Contains(doneHTML, wantHTMLUnchanged) {
+							t.Errorf("json=%v done HTML lacks unchanged wording %q", jsonMode, wantHTMLUnchanged)
+						}
+						if jsonMode {
+							var got map[string]any
+							if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+								t.Fatalf("invalid JSON %q: %v", stdout, err)
+							}
+							if got["role_unchanged"] != true || got["role_unbounded"] != false {
+								t.Errorf("+30s existing role JSON unexpected role flags: %s", stdout)
+							}
+						} else {
+							out := stdout + stderr
+							if !strings.Contains(out, tc.wantUnchanged) || !strings.Contains(out, tc.wantStepUnchanged) || strings.Contains(out, tc.wantStepGranted) {
+								t.Errorf("+30s existing role CLI output unexpected:\n%s", out)
+							}
+						}
+					})
 				}
 			})
 
