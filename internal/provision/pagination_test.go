@@ -296,6 +296,7 @@ func TestProjectImagesForSelection_CompletePages(t *testing.T) {
 		{"legacy_array", []string{`[` + rowA + `,` + rowB + `]`}, 2},
 		{"two_pages", []string{first, `{"items":[` + rowB + `],"total":2,"offset":1}`}, 2},
 		{"nameless_row", []string{`{"items":[{"id":"one","name":"","display_name":"Ubuntu Display Only"}],"total":1}`}, 1},
+		{"nameless_id_only_row", []string{`{"items":[{"id":"one","name":""}],"total":1}`}, 1},
 		{"missing_id", []string{`{"items":[{"name":"first"}],"total":1}`}, -1},
 		{"blank_id", []string{`{"items":[{"id":"   ","name":"first"}],"total":1}`}, -1},
 		{"missing_total", []string{`{"items":[]}`}, -1},

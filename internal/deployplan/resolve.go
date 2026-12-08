@@ -384,6 +384,12 @@ func selectImage(ctx context.Context, cloud provision.CloudAPI, projectID, want 
 	return img, nil
 }
 
+func invalidImageListError() error {
+	return clierrors.New(clierrors.CodeAPIError,
+		i18n.T("incomplete or invalid list response for /api/v1/images", "неполный или некорректный список /api/v1/images"),
+		i18n.T("Retry reading the catalogue.", "Повторите чтение каталога."))
+}
+
 // pickImage is the image of the plan: by exact name or UUID in the shared
 // catalogue, then among the project's own (the bool is true for those); by
 // default Ubuntu 24.04.
@@ -395,9 +401,7 @@ func pickImage(ctx context.Context, cloud provision.CloudAPI, projectID, want st
 	if want != "" {
 		for _, img := range list {
 			if img == nil || strings.TrimSpace(img.ID) == "" {
-				return provision.Image{}, false, clierrors.New(clierrors.CodeAPIError,
-					i18n.T("incomplete or invalid list response for /api/v1/images", "неполный или некорректный список /api/v1/images"),
-					i18n.T("Retry reading the catalogue.", "Повторите чтение каталога."))
+				return provision.Image{}, false, invalidImageListError()
 			}
 		}
 		for _, img := range list {
@@ -410,6 +414,14 @@ func pickImage(ctx context.Context, cloud provision.CloudAPI, projectID, want st
 			return provision.Image{}, false, err
 		}
 		if err == nil {
+			// deployplan matches project rows strictly by Name or ID (never
+			// DisplayName), so every row in the project list must carry a
+			// non-blank Name before a lookup can trust the list.
+			for _, img := range own {
+				if img == nil || strings.TrimSpace(img.Name) == "" {
+					return provision.Image{}, false, invalidImageListError()
+				}
+			}
 			for _, img := range own {
 				if img.Name == want || img.ID == want {
 					return *img, true, nil

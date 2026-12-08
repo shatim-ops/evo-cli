@@ -1462,4 +1462,41 @@ func TestInit_NamelessVisibleImageInFullProjectList(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("id_only_row_in_project_list_allows_init_and_fails_deploy_plan_closed", func(t *testing.T) {
+		ownWithNameless := fmt.Sprintf(`{"items":[{"id":%q,"name":"requested-own","type":"private"},{"id":%q,"name":"","type":"public"}],"total":2}`, parityVisPrivateNoProjID, parityVisNamelessID)
+
+		// Catalog selection (evo init) accepts an ID-only visible row in the full project list.
+		cloud := newVisibilityParityCloud()
+		cloud.ownPages = []parityOwnPage{{status: http.StatusOK, body: ownWithNameless}}
+		dir := setupVisibilityParityEnv(t, cloud, "", false)
+
+		newProcess()
+		code, stdout, stderr := runCLI(t, "", "--json", "init", "--non-interactive", "--image", "Ubuntu-24.04")
+		if code != 0 {
+			t.Fatalf("evo --json init with ID-only project row failed: exit=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		if cloud.ownReads == 0 {
+			t.Fatalf("expected full project list to be read during init, got ownReads=0")
+		}
+		if raw, err := os.ReadFile(filepath.Join(dir, ".evo.yaml")); err != nil || !strings.Contains(string(raw), "image: Ubuntu-24.04") {
+			t.Errorf("expected image: Ubuntu-24.04 in .evo.yaml, err=%v raw=%s", err, raw)
+		}
+
+		// deployplan matches project rows strictly by Name or ID and rejects nameless project rows with API_ERROR/5.
+		cloud = newVisibilityParityCloud()
+		cloud.ownPages = []parityOwnPage{{status: http.StatusOK, body: ownWithNameless}}
+		dir = setupVisibilityParityEnv(t, cloud, "", false)
+
+		code, fields, _ := runCLIJSONFailure(t, "deploy", "plan", "--mode", "manual", "--image", "requested-own", "--zone", pvZone, "--flavor", "lowcost10-2-4", "--ssh-key", vmCreateOwnerKey)
+		if code != clerrors.ExitAPI || fields["reason"] != clerrors.CodeAPIError {
+			t.Fatalf("CLI deploy plan with nameless project row: exit=%d fields=%v, want API_ERROR/%d", code, fields, clerrors.ExitAPI)
+		}
+		if cloud.ownReads == 0 {
+			t.Fatalf("expected full project list to be read during deploy plan, got ownReads=0")
+		}
+		if entries, err := os.ReadDir(filepath.Join(dir, ".evo", "plans")); err == nil && len(entries) > 0 {
+			t.Errorf("CLI deploy plan saved a plan despite nameless project row: %v", entries)
+		}
+	})
 }
