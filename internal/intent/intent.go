@@ -437,6 +437,60 @@ func notWritten(dir string, err error) error {
 			"Сделайте каталог %s доступным для записи (evo хранит там, что мог оставить в облаке прерванный вызов) и повторите вызов.", filepath.Dir(dir)), err)
 }
 
+// CheckWritable verifies that dir (or its nearest existing ancestor when dir
+// does not exist yet) is a writable directory, without creating dir or leaving
+// files behind. Used before asking for consent so a call that cannot record
+// its intent is refused before the question (FB19I-35(б), A19-22).
+func CheckWritable(dir string) error {
+	probeDir, err := existingParentDir(dir)
+	if err != nil {
+		return notWritten(dir, err)
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return notWritten(dir, err)
+	}
+	name := ".evo-probe-" + hex.EncodeToString(b[:])
+	root, err := os.OpenRoot(probeDir)
+	if err != nil {
+		return notWritten(dir, err)
+	}
+	defer root.Close()
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return notWritten(dir, err)
+	}
+	f.Close()
+	_ = root.Remove(name)
+	return nil
+}
+
+func existingParentDir(dir string) (string, error) {
+	cur := filepath.Clean(dir)
+	for {
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if info.IsDir() {
+				return cur, nil
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				if target, serr := os.Stat(cur); serr == nil && target.IsDir() {
+					return cur, nil
+				}
+			}
+			return "", errors.New(i18n.T("not a directory", "не каталог"))
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		cur = parent
+	}
+}
+
 // idForm is the form of the id begin gives a record: its file's name.
 var idForm = regexp.MustCompile(`^[0-9a-f]{16}$`)
 

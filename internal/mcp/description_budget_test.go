@@ -28,9 +28,9 @@ const toolBudget = 1500
 // budget of bytes per description; what P13 does not reach in 1.7 goes on
 // in 1.8).
 var toolsOverBudget = map[string]int{
-	"deploy_plan": 2712,
-	"pg_create":   1674,
-	"provision":   2326,
+	"deploy_plan": 2687,
+	"pg_create":   1667,
+	"provision":   2319,
 }
 
 // P13 and D68 (release plan 1.7; agent runs of Grok on 1.6.0): D68 moves

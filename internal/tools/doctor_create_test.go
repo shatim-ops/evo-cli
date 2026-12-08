@@ -81,7 +81,7 @@ func TestDoctorRecoversBackupByNameWithSourceVMID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	check := doctorCheckWithList(t, r, "backup_list", `{"backups":[{"id":"backup-id","name":"daily"}]}`)
+	check := doctorCheckWithList(t, r, "backup_list", `{"backups":[{"id":"backup-id","name":"daily","resource_id":"source-vm","resource_type":"virtual_machine","state":"created"}]}`)
 	if check.Status != CheckOK || len(intent.Pending(dir)) != 0 {
 		t.Fatalf("expected the backup create record to close, got %+v", check)
 	}

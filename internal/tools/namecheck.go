@@ -166,9 +166,9 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 	}
 	statusCode := apiStatus(createErr)
 	network := networkCreate(tool)
-	declined := statusCode >= 400 && statusCode < 500
+	declined := intent.DefiniteRefusal(statusCode)
 	if network {
-		declined = intent.DefiniteRefusal(statusCode) || clierrors.Reason(createErr) == clierrors.CodeNotFound
+		declined = declined || clierrors.Reason(createErr) == clierrors.CodeNotFound
 	}
 	if declined {
 		return errResult(createErr), true
@@ -240,8 +240,8 @@ func needSpecResult(specsTool, specID string, cpu, ram int, fields map[string]an
 		msg = i18n.Tf("specification_id %q is not one of available_specifications",
 			"specification_id %q нет среди available_specifications", specID)
 	case cpu > 0 && ram > 0:
-		msg = i18n.Tf("no specification with cpu=%d and ram=%d; pick one of available_specifications",
-			"нет конфигурации с cpu=%d и ram=%d; выберите одну из available_specifications", cpu, ram)
+		msg = i18n.T("no specification matches the requested cpu and ram; pick one of available_specifications",
+			"нет конфигурации с указанными cpu и ram; выберите одну из available_specifications")
 	}
 	fields["status"] = "need_specification"
 	return errAnswer(clierrors.New(clierrors.CodeUsage, msg,

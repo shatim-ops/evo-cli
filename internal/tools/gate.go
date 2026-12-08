@@ -111,6 +111,13 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 		// confirmed has it from intended already.
 		var end func(string)
 		prev := c.consent
+		prevPre := c.preConsent
+		c.preConsent = func() error {
+			if confirmed, _ := args["confirmed"].(bool); end != nil || confirmed {
+				return nil
+			}
+			return r.checkIntentDirWritable(name)
+		}
 		c.consent = func(p *confirm.Preview) error {
 			if confirmed, _ := args["confirmed"].(bool); end != nil || confirmed {
 				return nil
@@ -129,7 +136,10 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 			end = e
 			return err
 		}
-		defer func() { c.consent = prev }()
+		defer func() {
+			c.consent = prev
+			c.preConsent = prevPre
+		}()
 		text, isErr := live(c)
 		if end != nil {
 			end(text)
@@ -214,6 +224,13 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		}
 		if !confirmed || !NeedsConsent(t, args) {
 			text, isErr := next(ctx, args)
+			if answerStatus(text) == "confirmation_required" {
+				if c := callerOf(ctx); c == nil || !c.DryRun {
+					if err := r.checkIntentDirWritable(t.Name); err != nil {
+						return errResult(err), true
+					}
+				}
+			}
 			r.settleHeld(ctx, t.Name, args, text)
 			if !guarded {
 				text = r.questionNamesTheCut(ctx, t.Name, args, text)

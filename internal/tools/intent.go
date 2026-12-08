@@ -249,6 +249,22 @@ func (r *Registry) intentWriteError(tool string, err error) error {
 	return err
 }
 
+// checkIntentDirWritable verifies that the intent directory can accept a
+// record before evo asks for consent (A19-22, FB19I-35(б)).
+func (r *Registry) checkIntentDirWritable(tool string) error {
+	if r.newEngine == nil {
+		return nil
+	}
+	root, ok := r.stateDir()
+	if !ok {
+		return errNoStateDir()
+	}
+	if err := intent.CheckWritable(intent.Dir(root)); err != nil {
+		return r.intentWriteError(tool, err)
+	}
+	return nil
+}
+
 // sameRecordProject narrows local mutation to the admitted project of the call.
 // A nil predicate retains the storage rules used by unrestricted callers.
 func (r *Registry) sameRecordProject(project string) func(string) bool {
@@ -388,6 +404,10 @@ type changeRule struct {
 	// observe reports the live ID for the full key and whether the list
 	// was complete enough to establish presence or absence.
 	observe func(context.Context, *Registry, intent.Intent) (map[string]any, bool)
+	// checkList checks a recorded create against its list when the tool
+	// scopes names to a source resource or requires a specific state
+	// (backup_create: resource_id + state == "created", A19-20).
+	checkList func(ctx context.Context, r *Registry, in intent.Intent) (found string, settled bool, listedID string)
 	// notBilled: what the tool makes has no price of its own — a database
 	// or a user of a cluster, which is billed. The question after a cut
 	// call names a second billed resource only of a billed one: a price
@@ -471,7 +491,7 @@ var everySendIsAChange = map[string]changeRule{
 	// answer may leave it not yet listed: a repeat would make a second,
 	// billed with no term («Риск», conclusion 164, У5; the audit of #1544,
 	// Б2).
-	"backup_create": {read: "backup_list"},
+	"backup_create": {read: "backup_list", checkList: checkBackupCreateList},
 	// A restore makes a new disk each time it is sent: the disk of a cut
 	// one may come and be billed though the list does not show it yet
 	// («Риск», conclusion 164, У5; the probe of #1580).
@@ -1557,6 +1577,12 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	if in.ProjectID != "" && active != "" && in.ProjectID != active {
 		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, ""
 	}
+	if checkList := everySendIsAChange[in.Tool].checkList; checkList != nil {
+		if active != "" {
+			ctx = withCallProject(ctx, active)
+		}
+		return checkList(ctx, r, in)
+	}
 	if observe := everySendIsAChange[in.Tool].observe; observe != nil {
 		if active != "" {
 			ctx = withCallProject(ctx, active)
@@ -1663,6 +1689,107 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 		return i18n.Tf("%s no longer lists %s: the delete took effect; the record is closed", "%s больше не показывает %s: удаление прошло; запись закрыта", c.list, quoteCloud(targetID)), true, ""
 	}
 	return i18n.Tf("%s still lists %s: the delete did not take effect (yet) — run doctor again, or the same %s", "%s ещё показывает %s: удаление не прошло (или идёт) — повторите doctor или тот же %s", c.list, quoteCloud(targetID), quoteCloud(in.Tool)), false, ""
+}
+
+// checkBackupCreateList settles a cut backup_create intent only when
+// backup_list shows a unique backup with the recorded name, matching source
+// resource (vm_id or disk_id) and state "created" (D106; A19-20, FB19I-33).
+func checkBackupCreateList(ctx context.Context, r *Registry, in intent.Intent) (found string, settled bool, listedID string) {
+	if in.Name == "" {
+		return "", false, ""
+	}
+	targetArg, targetID, _ := strings.Cut(in.Target, "=")
+	t, ok := r.Lookup("backup_list")
+	if !ok || t.Handler == nil {
+		return "", false, ""
+	}
+	listArgs := map[string]any{}
+	if props, _ := t.InputSchema["properties"].(map[string]any); props["project_id"] != nil && in.ProjectID != "" {
+		listArgs["project_id"] = in.ProjectID
+	}
+	text, isErr := t.Handler(ctx, listArgs)
+	var m map[string]any
+	if isErr || json.Unmarshal([]byte(text), &m) != nil {
+		return "", false, ""
+	}
+	items, _ := m["backups"].([]any)
+	matches := 0
+	listed := ""
+	listedState := ""
+	var ids []string
+	for _, it := range items {
+		o, _ := it.(map[string]any)
+		rowState := firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))
+		if statusGone(rowState) || !backupRowMatchesTarget(o, targetArg, targetID) {
+			continue
+		}
+		if stringArg(o, "name") != in.Name {
+			continue
+		}
+		matches++
+		listed = stringArg(o, "id")
+		listedState = rowState
+		if listed != "" {
+			ids = append(ids, quoteCloud(listed))
+		}
+	}
+	idPart := ""
+	if listed != "" {
+		idPart = i18n.Tf(" (id %s)", " (id %s)", quoteCloud(listed))
+	}
+	switch {
+	case matches > 1:
+		detail := i18n.Tf("the name %s is ambiguous (%d matches). The record remains open.",
+			"имя %s неоднозначно (совпадений: %d). Запись остаётся открытой.", quoteCloud(in.Name), matches)
+		if len(ids) != 0 {
+			detail += i18n.T(" Matching IDs: ", " ID совпадений: ") + strings.Join(ids, ", ")
+		}
+		return detail, false, ""
+	case matches == 1 && strings.ToLower(strings.TrimSpace(listedState)) == "created" && listed != "":
+		return i18n.Tf("backup_list lists %s%s: the create took effect; the record is closed",
+			"backup_list показывает %s%s: создание прошло; запись закрыта", quoteCloud(in.Name), idPart), true, listed
+	case matches == 1:
+		st := strings.TrimSpace(listedState)
+		switch strings.ToLower(st) {
+		case "creating", "updating":
+			return i18n.Tf("backup_list lists %s%s in state %s: the backup is still being made — run doctor again, or backup_get",
+				"backup_list показывает %s%s в состоянии %s: копия ещё делается — повторите doctor или backup_get",
+				quoteCloud(in.Name), idPart, quoteCloud(st)), false, ""
+		}
+		if st == "" {
+			st = "unknown"
+		}
+		return i18n.Tf("backup_list lists %s%s in state %s: the backup is not created — check backup_get",
+			"backup_list показывает %s%s в состоянии %s: копия не создана — проверьте backup_get",
+			quoteCloud(in.Name), idPart, quoteCloud(st)), false, ""
+	}
+	return i18n.Tf("backup_list has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s",
+		"в backup_list пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", quoteCloud(in.Name), quoteCloud(in.Tool)), false, ""
+}
+
+// backupRowMatchesTarget reports whether a backup_list row belongs to the
+// source resource recorded on a backup_create intent (vm_id or disk_id).
+// Backup names are unique only within one source resource (D106; A19-20).
+func backupRowMatchesTarget(row map[string]any, targetArg, targetID string) bool {
+	if targetID == "" {
+		return false
+	}
+	wantType := ""
+	switch targetArg {
+	case "disk_id":
+		wantType = "disk"
+	case "vm_id":
+		wantType = "virtual_machine"
+	default:
+		return false
+	}
+	if stringArg(row, "resource_id") != targetID {
+		return false
+	}
+	if rt := stringArg(row, "resource_type"); rt != "" && rt != wantType {
+		return false
+	}
+	return true
 }
 
 // listToolOf is the read that names what tool may have made: <service>_list

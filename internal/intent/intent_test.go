@@ -160,3 +160,24 @@ func TestScanSkipsReceiptClosedAfterReadDir(t *testing.T) {
 		t.Fatalf("scan after Close returned records %v, foreign %v", got, foreign)
 	}
 }
+
+func TestCheckWritable_DoesNotCreateDirAndCatchesUnwritable(t *testing.T) {
+	root := t.TempDir()
+	dir := Dir(root)
+	if err := CheckWritable(dir); err != nil {
+		t.Fatalf("CheckWritable on clean writable root: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(dir)); !os.IsNotExist(err) {
+		t.Errorf("CheckWritable must not create .evo on preview, stat err = %v", err)
+	}
+	// Regular file blocking .evo/intents must fail.
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckWritable(dir); err == nil {
+		t.Errorf("CheckWritable accepted regular file at %s", dir)
+	}
+}

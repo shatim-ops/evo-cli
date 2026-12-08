@@ -136,8 +136,7 @@ var inheritedErrorText = map[string]int{
 
 	"internal/tools/tools_marketplace.go\tRegistry.handleMarketplaceList\tmessage\tengine unavailable": 1,
 
-	"internal/tools/tools_pg.go\tRegistry.planPgCreate\tmessage\tinstances %d: specification %s (%s) takes 1-%d nodes": 1,
-	"internal/tools/tools_pg.go\tRegistry.planPgDelete\tmessage\tdelete cluster: %v":                                   1,
+	"internal/tools/tools_pg.go\tRegistry.planPgDelete\tmessage\tdelete cluster: %v": 1,
 
 	"internal/tools/tools_stack.go\tRegistry.callTool\tmessage\t%s: unparseable result: %s": 1,
 	"internal/tools/tools_stack.go\tRegistry.callTool\tmessage\tunknown tool %q":            1,

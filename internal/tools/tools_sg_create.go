@@ -238,10 +238,10 @@ func (s *Registry) planSGRuleCreate(ctx context.Context, args map[string]any) (*
 			// and not before the request, is the one this call made.
 			var refused *provision.StatusError
 			errors.As(err, &refused)
-			// A refusal of the platform (4xx) made nothing; anything else
-			// — a lost answer, a 5xx, an answer with no id — leaves the
-			// outcome unknown.
-			refusedByPlatform := refused != nil && refused.Status >= 400 && refused.Status < 500
+			// A refusal of the platform (4xx other than 408) made nothing;
+			// anything else — a lost answer, 408, a 5xx, an answer with no id —
+			// leaves the outcome unknown.
+			refusedByPlatform := err != nil && definiteRefusal(err)
 			again, listErr := eng.Cloud.ListSecurityGroupRules(ctx, group.ID)
 			there := sgRuleSame(again, want)
 			if there == nil && !refusedByPlatform {

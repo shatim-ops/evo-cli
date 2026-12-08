@@ -846,7 +846,7 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 	return &Plan{PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		asked := clock.Now()
 		_, err := api.RestoreBackup(ctx, id, cfg)
-		if err != nil && apiStatus(err) >= 400 && apiStatus(err) < 500 {
+		if err != nil && definiteRefusal(err) {
 			return errResult(fmt.Errorf(i18n.T("restore backup: %w", "восстановление копии: %w"), err)), true
 		}
 		return s.backupRestored(ctx, eng, args, list, id, name, asked, err, boolArg(args, "wait", true))

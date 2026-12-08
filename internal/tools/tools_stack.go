@@ -882,7 +882,7 @@ func createRefused(res map[string]any, err error) bool {
 		return true
 	}
 	st := apiStatus(err)
-	return st >= 400 && st < 500 && st != http.StatusTooManyRequests
+	return definiteRefusal(err) && st != http.StatusTooManyRequests
 }
 
 func firstStr(m map[string]any, keys ...string) string {
@@ -1014,7 +1014,7 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 		}
 	}
 	if m.Kafka != nil && m.Kafka.Brokers < 0 {
-		return usageT("manifest.kafka.brokers %d: must be 1 or more (or omitted)", "manifest.kafka.brokers %d: нужно 1 или больше (или не указывать)", m.Kafka.Brokers), true
+		return usageT("manifest.kafka.brokers: must be 1 or more (or omitted)", "manifest.kafka.brokers: нужно 1 или больше (или не указывать)"), true
 	}
 	if m.K8s != nil && m.K8s.MasterCount != 0 {
 		if err := k8sArgsError(map[string]any{"master_count": m.K8s.MasterCount}); err != nil {
