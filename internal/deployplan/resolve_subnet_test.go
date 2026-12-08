@@ -1,0 +1,121 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package deployplan
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+)
+
+const (
+	subnetTestZoneID = "00000000-0000-4000-8000-0000000000a1"
+	subnetOtherZone  = "00000000-0000-4000-8000-0000000000a2"
+)
+
+type noSubnetCloud struct {
+	provision.CloudAPI
+	subnets []*provision.Subnet
+}
+
+func (noSubnetCloud) ListAvailabilityZones(context.Context) ([]*provision.AvailabilityZone, error) {
+	return []*provision.AvailabilityZone{
+		{ID: subnetTestZoneID, Name: "ru.AZ-1"},
+		{ID: subnetOtherZone, Name: "ru.AZ-2"},
+	}, nil
+}
+
+func (noSubnetCloud) ListFlavors(context.Context) ([]*provision.Flavor, error) {
+	return []*provision.Flavor{
+		{
+			ID: "fl-1", Name: "lowcost10-2-4", VCPUs: 2, RAMGB: 4, Share: "1:10",
+			GPU: new(int), Type: &provision.FlavorType{},
+			Zones: []provision.FlavorZone{{ID: subnetTestZoneID, Name: "ru.AZ-1", Enabled: true}},
+		},
+	}, nil
+}
+
+func (noSubnetCloud) ListImages(context.Context, ...provision.ImageFilter) ([]*provision.Image, error) {
+	return []*provision.Image{{ID: "img-1", Name: "Ubuntu-24.04"}}, nil
+}
+
+func (noSubnetCloud) ListImagesInProject(context.Context, string) ([]*provision.Image, error) {
+	return nil, nil
+}
+
+func (noSubnetCloud) GetImage(_ context.Context, id string) (*provision.ImageDetail, error) {
+	return &provision.ImageDetail{ID: id, Name: "Ubuntu-24.04"}, nil
+}
+
+func (noSubnetCloud) ListDiskTypes(context.Context, string) ([]*provision.DiskType, error) {
+	return nil, nil
+}
+
+func (c noSubnetCloud) ListSubnets(context.Context, string) ([]*provision.Subnet, error) {
+	return c.subnets, nil
+}
+
+// Missing subnet in the target zone must carry a typed CodeNotFound CLIError
+// in every language so reason (NOT_FOUND) and CLI exit code (4) never diverge
+// between RU and EN.
+func TestResolve_NoSubnetInZone_TypedNotFoundInBothLanguages(t *testing.T) {
+	prev := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prev) })
+
+	cases := []struct {
+		name    string
+		subnets []*provision.Subnet
+	}{
+		{name: "no_subnets_at_all", subnets: nil},
+		{
+			name: "only_other_zone_subnet",
+			subnets: []*provision.Subnet{
+				{ID: "sn-other", Name: "Default_ru.AZ-2", AvailabilityZoneID: subnetOtherZone},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, lang := range []string{i18n.RU, i18n.EN} {
+				t.Run(lang, func(t *testing.T) {
+					i18n.SetLang(lang)
+					_, err := Resolve(context.Background(), noSubnetCloud{subnets: tc.subnets}, "proj-1", Params{
+						Zone:   "ru.AZ-1",
+						Flavor: "lowcost10-2-4",
+						Image:  "Ubuntu-24.04",
+					})
+					if err == nil {
+						t.Fatalf("Resolve(%s): expected error when no subnet in zone", lang)
+					}
+					var ce *clierrors.CLIError
+					if !errors.As(err, &ce) {
+						t.Fatalf("Resolve(%s): expected *CLIError, got %T: %v", lang, err, err)
+					}
+					if ce.Code != clierrors.CodeNotFound {
+						t.Errorf("Resolve(%s): Code = %q, want %q", lang, ce.Code, clierrors.CodeNotFound)
+					}
+					if got := clierrors.Reason(err); got != clierrors.CodeNotFound {
+						t.Errorf("Resolve(%s): Reason = %q, want %q", lang, got, clierrors.CodeNotFound)
+					}
+					if got := clierrors.ExitCode(err); got != clierrors.ExitNotFound {
+						t.Errorf("Resolve(%s): ExitCode = %d, want %d", lang, got, clierrors.ExitNotFound)
+					}
+					if !strings.Contains(ce.Message, "ru.AZ-1") {
+						t.Errorf("Resolve(%s): Message %q does not name zone ru.AZ-1", lang, ce.Message)
+					}
+					if strings.TrimSpace(ce.Hint) == "" {
+						t.Errorf("Resolve(%s): empty Hint", lang)
+					}
+				})
+			}
+		})
+	}
+}
