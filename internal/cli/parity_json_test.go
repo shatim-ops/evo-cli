@@ -158,15 +158,20 @@ var jsonAliasCompat = map[string]jsonCompat{
 			"как с v1.0, у инструмента API_UNREACHABLE (тот же код 1): вопрос владельцу",
 		check: func(cmdOut, _, text string) string {
 			var tool struct {
-				Checks []tools.DoctorCheck `json:"checks"`
-				OK     bool                `json:"ok"`
+				Checks         []tools.DoctorCheck `json:"checks"`
+				OK             bool                `json:"ok"`
+				AccessFileNote string              `json:"access_file_note,omitempty"`
 			}
 			if err := json.Unmarshal([]byte(text), &tool); err != nil {
 				return "the tool's answer is not doctor's"
 			}
 			// The CLI's part is the same on this machine; the probes take
 			// their own time in each run.
-			want := sameVolatile(toJSONText(map[string]any{"checks": doctorLocal(tool.Checks), "ok": tool.OK}))
+			wantObj := map[string]any{"checks": doctorLocal(tool.Checks), "ok": tool.OK}
+			if tool.AccessFileNote != "" {
+				wantObj["access_file_note"] = tool.AccessFileNote
+			}
+			want := sameVolatile(toJSONText(wantObj))
 			if got := sameVolatile(cmdOut); !reflect.DeepEqual(parseObject(got), parseObject(want)) {
 				return "not the tool's checks with the CLI's around them: " + jsonDiff(got, want)
 			}

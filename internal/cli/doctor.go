@@ -56,8 +56,9 @@ update_check: false в config.yaml; предупреждение, не ошиб�
 			c := &tools.Caller{Verbose: flagVerbose, Doctor: doctorLocal}
 			text, err := callEngineTool(cmd, "doctor", map[string]any{}, c)
 			var answer struct {
-				Checks []tools.DoctorCheck `json:"checks"`
-				OK     bool                `json:"ok"`
+				Checks         []tools.DoctorCheck `json:"checks"`
+				OK             bool                `json:"ok"`
+				AccessFileNote string              `json:"access_file_note,omitempty"`
 			}
 			if jerr := json.Unmarshal([]byte(text), &answer); jerr != nil {
 				return jerr
@@ -65,7 +66,11 @@ update_check: false в config.yaml; предупреждение, не ошиб�
 			if p := cmdPrinter(cmd); p.IsJSON() {
 				// The checks and ok, as since v1.0: the error is the
 				// envelope in stderr.
-				if jerr := p.JSON(map[string]any{"checks": answer.Checks, "ok": answer.OK}); jerr != nil {
+				out := map[string]any{"checks": answer.Checks, "ok": answer.OK}
+				if answer.AccessFileNote != "" {
+					out["access_file_note"] = answer.AccessFileNote
+				}
+				if jerr := p.JSON(out); jerr != nil {
 					return jerr
 				}
 			} else {
@@ -74,6 +79,9 @@ update_check: false в config.yaml; предупреждение, не ошиб�
 					rows[i] = []string{statusText(ch.Status), checkLabel(ch.Name), ch.Detail}
 				}
 				p.Table([]string{i18n.T("Status", "Статус"), i18n.T("Check", "Проверка"), i18n.T("Detail", "Подробности")}, rows)
+				if answer.AccessFileNote != "" {
+					fmt.Fprintln(p.Writer(), answer.AccessFileNote)
+				}
 			}
 			var ce *clerrors.CLIError
 			if stderrors.As(err, &ce) && ce.Code == clerrors.CodeAPIUnreachable {

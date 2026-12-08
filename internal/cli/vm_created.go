@@ -36,6 +36,9 @@ func renderVMCreated(p *output.Printer, w io.Writer, text string) error {
 			delete(m, k) // shown below the table
 		}
 	}
+	if accessFile != "" {
+		delete(m, "access_file_note") // included in vmAccessFileLine below the table
+	}
 	rest, err := json.Marshal(m)
 	if err != nil {
 		return err

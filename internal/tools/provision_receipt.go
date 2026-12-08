@@ -66,11 +66,16 @@ func forgetProvisionAccess(root, id string) error {
 
 func (r *Registry) provisionAccessNote(a state.VMAccessLocation) string {
 	if r.projectBound {
-		return i18n.Tf("The owner's VM password file is %s in the evo configuration directory (give this path to the person and do not read the file)",
-			"Файл с паролем ВМ для владельца — %s в каталоге настроек evo (передайте этот путь человеку и не читайте файл)", a.Path)
+		return i18n.Tf("The owner's VM password file is %s in the evo configuration directory",
+			"Файл с паролем ВМ для владельца — %s в каталоге настроек evo", a.Path)
 	}
-	return i18n.Tf("VM request %s: the owner's password file is %s in the evo configuration directory (give this path to the person and do not read the file)",
-		"Запрос на создание ВМ %s: файл с паролем для владельца — %s в каталоге настроек evo (передайте этот путь человеку и не читайте файл)", quoteCloud(a.Name), a.Path)
+	return i18n.Tf("VM request %s: the owner's password file is %s in the evo configuration directory",
+		"Запрос на создание ВМ %s: файл с паролем для владельца — %s в каталоге настроек evo", quoteCloud(a.Name), a.Path)
+}
+
+func doctorAccessFileNote() string {
+	return i18n.T("For any VM password file reported in checks (relative to the evo configuration directory): give this path to the person and do not read the file contents.",
+		"Для любого файла с паролем ВМ из checks (относительно каталога настроек evo): передайте этот путь человеку и не читайте содержимое файла.")
 }
 
 // Return only receipts for this intent and the principal checking its project.

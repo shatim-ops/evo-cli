@@ -40,6 +40,7 @@ func (a provisionAccess) fields(out map[string]any) map[string]any {
 		out["password"] = a.password
 	} else if path := config.VMAccessPath(a.fileID); path != "" {
 		out["access_file"] = path
+		out["access_file_note"] = accessFileNote()
 	}
 	return out
 }
@@ -49,15 +50,12 @@ func (a provisionAccess) note() string {
 		return i18n.T(" The VM password is in this answer only (password): give it to the user now, evo keeps it nowhere.",
 			" Пароль ВМ есть только в этом ответе (password): сохраните его сейчас — evo нигде его не хранит.")
 	}
-	if config.VMAccessPath(a.fileID) != "" {
-		return accessFileNote()
-	}
 	return ""
 }
 
 func accessFileNote() string {
-	return i18n.T(" The VM password is saved in the local file named in access_file (relative to the evo configuration directory): give this path to the person and do not read the file contents.",
-		" Пароль ВМ сохранён в локальном файле из поля access_file (относительно каталога настроек evo): передайте этот путь человеку и не читайте содержимое файла.")
+	return i18n.T("The VM password is saved in the local file named in access_file (relative to the evo configuration directory): give this path to the person and do not read the file contents.",
+		"Пароль ВМ сохранён в локальном файле из поля access_file (относительно каталога настроек evo): передайте этот путь человеку и не читайте содержимое файла.")
 }
 
 type passwordDelivery int

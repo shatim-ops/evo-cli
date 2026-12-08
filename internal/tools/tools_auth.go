@@ -387,12 +387,15 @@ func keyRolesCheck(k keyFacts, projectID string) DoctorCheck {
 
 func (s *Registry) handleDoctor(ctx context.Context, _ map[string]any) (string, bool) {
 	c := callerOf(ctx)
-	checks := s.doctorChecks(ctx, c != nil && c.Verbose)
+	checks, hasAccessFile := s.doctorChecksWithAccess(ctx, c != nil && c.Verbose)
 	if c != nil && c.Doctor != nil {
 		checks = c.Doctor(checks)
 	}
 	err := doctorVerdict(checks)
 	answer := map[string]any{"checks": checks, "ok": err == nil}
+	if hasAccessFile {
+		answer["access_file_note"] = doctorAccessFileNote()
+	}
 	if err != nil {
 		return failed(ctx, err, answer), true
 	}
@@ -402,10 +405,16 @@ func (s *Registry) handleDoctor(ctx context.Context, _ map[string]any) (string, 
 // doctorChecks are doctor's own checks: the configuration the next call
 // uses, the reachability of IAM and Compute, the key and what it sees.
 func (s *Registry) doctorChecks(ctx context.Context, verbose bool) []DoctorCheck {
+	checks, _ := s.doctorChecksWithAccess(ctx, verbose)
+	return checks
+}
+
+func (s *Registry) doctorChecksWithAccess(ctx context.Context, verbose bool) ([]DoctorCheck, bool) {
 	// The configuration's warnings are checks here: the factory does not
 	// print them as well.
 	eng, active, err := s.diagnosticEngine(map[string]any{WarningsShown: true})
 	var checks []DoctorCheck
+	hasAccessFile := false
 	if err != nil || s.projectBound && active == "" {
 		detail := i18n.T("Ask the operator to check the configuration and select an allowed default project.", "Попросите оператора проверить настройки и выбрать разрешённый проект по умолчанию.")
 		if err != nil && !s.projectBound {
@@ -417,7 +426,9 @@ func (s *Registry) doctorChecks(ctx context.Context, verbose bool) []DoctorCheck
 	}
 	root, declared := s.stateDir()
 	if declared && (s.projectBound || err == nil) {
-		checks = append(checks, s.doctorRecords(ctx, root, eng, active)...)
+		recChecks, recAccess := s.doctorRecordsWithAccess(ctx, root, eng, active)
+		checks = append(checks, recChecks...)
+		hasAccessFile = hasAccessFile || recAccess
 	}
 	checks = append(checks,
 		s.probe(ctx, "IAM API", auth.IAMEndpoint, verbose),
@@ -466,7 +477,7 @@ func (s *Registry) doctorChecks(ctx context.Context, verbose bool) []DoctorCheck
 		}
 		checks = append(checks, keyRolesCheck(k, eng.Config.ProjectID), keyTermCheck(k))
 	}
-	return checks
+	return checks, hasAccessFile
 }
 
 // Diagnostic failures may wrap file, transport and profile errors originating
@@ -489,7 +500,13 @@ func (s *Registry) diagnosticError(err error) error {
 }
 
 func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine *engine.Engine, activeProject string) []DoctorCheck {
+	checks, _ := s.doctorRecordsWithAccess(ctx, root, defaultEngine, activeProject)
+	return checks
+}
+
+func (s *Registry) doctorRecordsWithAccess(ctx context.Context, root string, defaultEngine *engine.Engine, activeProject string) ([]DoctorCheck, bool) {
 	var checks []DoctorCheck
+	hasAccessFile := false
 	pending := s.pendingIntents(root)
 	vmIDs := s.doctorVMIDs(pending)
 	pendingCheck := func(status, detail string) DoctorCheck {
@@ -511,6 +528,9 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		}
 		recordedID, recorded := vmIDs[pendingRecordID{in.Dir, in.ID}]
 		if recorded && recordedID == "" {
+			if s.pendingAccessHint(in, eng) != "" {
+				hasAccessFile = true
+			}
 			checks = append(checks, pendingCheck(CheckWarn, s.pendingNote(in, eng)+"; "+i18n.T(
 				"the journal could not establish a VM ID; the record remains open",
 				"не удалось проверить ID ВМ по журналу; запись остаётся открытой")))
@@ -518,10 +538,16 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		}
 		found, settled, id := s.checkPending(ctx, in, eng, recordedID)
 		if settled {
-			found += s.pendingAccessHint(in, eng)
+			if ah := s.pendingAccessHint(in, eng); ah != "" {
+				found += ah
+				hasAccessFile = true
+			}
 			intent.Close(in, settledOutcome(in, id))
 			checks = append(checks, pendingCheck(CheckOK, found))
 			continue
+		}
+		if s.pendingAccessHint(in, eng) != "" {
+			hasAccessFile = true
 		}
 		detail := s.pendingNote(in, eng)
 		if found != "" {
@@ -534,6 +560,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		if activeProject != "" {
 			for _, a := range sf.PendingVMAccess(activeProject, defaultEngine.Maker(), "") {
 				checks = append(checks, DoctorCheck{Name: "VM access", Status: CheckWarn, Detail: s.provisionAccessNote(a)})
+				hasAccessFile = true
 			}
 		}
 		for _, m := range sf.LostFloatingIPs {
@@ -548,7 +575,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 	}
 	// A shared journal cannot attribute foreign files or retention statistics to a project.
 	if s.projectBound {
-		return append(checks, DoctorCheck{Name: "local journal", Status: CheckSkip, Detail: i18n.T("Ask the operator to inspect shared journal files on the server.", "Попросите оператора проверить общие файлы журнала на сервере.")})
+		return append(checks, DoctorCheck{Name: "local journal", Status: CheckSkip, Detail: i18n.T("Ask the operator to inspect shared journal files on the server.", "Попросите оператора проверить общие файлы журнала на сервере.")}), hasAccessFile
 	}
 	for _, dir := range intent.Dirs(root) {
 		for _, path := range intent.Foreign(dir) {
@@ -561,7 +588,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			checks = append(checks, c)
 		}
 	}
-	return checks
+	return checks, hasAccessFile
 }
 
 // The journal can hold the VM ID from the create response or a later

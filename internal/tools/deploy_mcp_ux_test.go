@@ -24,7 +24,9 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/secretsent"
 	"github.com/shatim-ops/evo-cli/internal/stack"
@@ -105,10 +107,18 @@ func TestAccessFileHint_TellsAgentNotToReadContents(t *testing.T) {
 			i18n.SetLang(tc.lang)
 			t.Cleanup(func() { i18n.SetLang(prev) })
 
-			// 1. provisionAccess.note() (used by provision, provisionCreating, deploy_apply).
-			note := (provisionAccess{fileID: fakeID}).note()
+			// 1. provisionAccess.fields() puts the static instruction into
+			// access_file_note (and leaves provisionAccess.note() for personal passwords only).
+			fields := (provisionAccess{fileID: fakeID}).fields(map[string]any{})
+			if fields["access_file"] != fakePath {
+				t.Errorf("provisionAccess.fields access_file = %v, want %q", fields["access_file"], fakePath)
+			}
+			note, _ := fields["access_file_note"].(string)
 			if !strings.Contains(note, tc.wantGive) || !strings.Contains(note, tc.wantNoRead) {
-				t.Errorf("provisionAccess.note() = %q, want %q and %q", note, tc.wantGive, tc.wantNoRead)
+				t.Errorf("provisionAccess.fields access_file_note = %q, want %q and %q", note, tc.wantGive, tc.wantNoRead)
+			}
+			if pwNote := (provisionAccess{fileID: fakeID}).note(); pwNote != "" {
+				t.Errorf("provisionAccess{fileID}.note() = %q, want empty (must not mix into untrusted note/hint)", pwNote)
 			}
 
 			// 2. errAnswer with accessFileError (e.g., appliedPlan repeat) AND
@@ -134,8 +144,11 @@ func TestAccessFileHint_TellsAgentNotToReadContents(t *testing.T) {
 				if errObj["access_file"] != fakePath {
 					t.Errorf("%s access_file = %v, want %q", sub.label, errObj["access_file"], fakePath)
 				}
-				if n, _ := errObj["note"].(string); !strings.Contains(n, tc.wantGive) || !strings.Contains(n, tc.wantNoRead) {
-					t.Errorf("%s note = %q, want %q and %q", sub.label, n, tc.wantGive, tc.wantNoRead)
+				if n, _ := errObj["access_file_note"].(string); !strings.Contains(n, tc.wantGive) || !strings.Contains(n, tc.wantNoRead) {
+					t.Errorf("%s access_file_note = %q, want %q and %q", sub.label, n, tc.wantGive, tc.wantNoRead)
+				}
+				if n, _ := errObj["note"].(string); strings.Contains(n, tc.wantNoRead) {
+					t.Errorf("%s must not place access_file instruction into untrusted note: %q", sub.label, n)
 				}
 			}
 
@@ -148,31 +161,38 @@ func TestAccessFileHint_TellsAgentNotToReadContents(t *testing.T) {
 			if fipObj["access_file"] != fakePath {
 				t.Errorf("fipLeftAnswer access_file = %v, want %q", fipObj["access_file"], fakePath)
 			}
-			if n, _ := fipObj["note"].(string); !strings.Contains(n, tc.wantGive) || !strings.Contains(n, tc.wantNoRead) {
-				t.Errorf("fipLeftAnswer note = %q, want %q and %q", n, tc.wantGive, tc.wantNoRead)
+			if n, _ := fipObj["access_file_note"].(string); !strings.Contains(n, tc.wantGive) || !strings.Contains(n, tc.wantNoRead) {
+				t.Errorf("fipLeftAnswer access_file_note = %q, want %q and %q", n, tc.wantGive, tc.wantNoRead)
 			}
 
 			// 4. provisionNoPublicIP with access_file separates pure static
-			// instruction into note (outside cloud-interpolated message).
+			// instruction into access_file_note (outside cloud-interpolated message).
 			rawPartial := provisionNoPublicIP(map[string]any{"access_file": fakePath}, "vm-1", "fip-1", errors.New("attach failed"))
 			var partialObj map[string]any
 			if err := json.Unmarshal([]byte(rawPartial), &partialObj); err != nil {
 				t.Fatal(err)
 			}
-			if n, _ := partialObj["note"].(string); !strings.Contains(n, tc.wantGive) || !strings.Contains(n, tc.wantNoRead) {
-				t.Errorf("provisionNoPublicIP note = %q, want %q and %q", n, tc.wantGive, tc.wantNoRead)
+			if n, _ := partialObj["access_file_note"].(string); !strings.Contains(n, tc.wantGive) || !strings.Contains(n, tc.wantNoRead) {
+				t.Errorf("provisionNoPublicIP access_file_note = %q, want %q and %q", n, tc.wantGive, tc.wantNoRead)
 			}
 			if msg, _ := partialObj["message"].(string); strings.Contains(msg, tc.wantNoRead) {
 				t.Errorf("provisionNoPublicIP message should not mix static access_file note into cloud-interpolated prose: %q", msg)
 			}
 
-			// 5. doctor / pendingAccessHint note (unbound and bound).
+			// 5. doctor: provisionAccessNote (inside checks) names the path only;
+			// doctorAccessFileNote (top-level access_file_note) carries the instruction.
 			for _, bound := range []bool{false, true} {
 				reg := &Registry{projectBound: bound}
 				locNote := reg.provisionAccessNote(state.VMAccessLocation{Name: "web", Path: fakePath})
-				if !strings.Contains(locNote, fakePath) || !strings.Contains(locNote, tc.wantGive) || !strings.Contains(locNote, tc.wantNoRead) {
-					t.Errorf("provisionAccessNote(bound=%v) = %q, want path, %q and %q", bound, locNote, tc.wantGive, tc.wantNoRead)
+				if !strings.Contains(locNote, fakePath) {
+					t.Errorf("provisionAccessNote(bound=%v) = %q, want path %q", bound, locNote, fakePath)
 				}
+				if strings.Contains(locNote, tc.wantNoRead) {
+					t.Errorf("provisionAccessNote(bound=%v) must not embed %q inside untrusted checks: %q", bound, tc.wantNoRead, locNote)
+				}
+			}
+			if docNote := doctorAccessFileNote(); !strings.Contains(docNote, tc.wantGive) || !strings.Contains(docNote, tc.wantNoRead) {
+				t.Errorf("doctorAccessFileNote() = %q, want %q and %q", docNote, tc.wantGive, tc.wantNoRead)
 			}
 
 			// 6. stack.Job.Compact with synthetic VMAccess entry.
@@ -371,90 +391,271 @@ func (c *deployAccessStatusCloud) CreateVM(ctx context.Context, req provision.Cr
 	return &provision.VM{ID: c.id, Name: req.Name, Status: c.vmState}, nil
 }
 
+func (c *deployAccessStatusCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{
+		ID:    id,
+		Name:  "web",
+		State: c.vmState,
+		Interfaces: []provision.VMInterface{{
+			ID:        "iface-1",
+			IPAddress: "10.0.0.10",
+		}},
+	}, nil
+}
+
+func (c *deployAccessStatusCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	return &provision.FloatingIP{ID: "fip-deploy-1", IPAddress: "203.0.113.55", State: "available"}, nil
+}
+
+func (c *deployAccessStatusCloud) AttachFloatingIP(context.Context, string, string, string, string) (*provision.FloatingIP, error) {
+	return &provision.FloatingIP{ID: "fip-deploy-1", IPAddress: "203.0.113.55", State: "in_use"}, nil
+}
+
+func assertTrustedAccessFileNote(t *testing.T, label, text string, m map[string]any, wantGive, wantNoRead string) {
+	t.Helper()
+	marked := stringList(m["_untrusted"])
+	note, _ := m["access_file_note"].(string)
+	if !strings.Contains(note, wantGive) || !strings.Contains(note, wantNoRead) {
+		t.Errorf("%s missing trusted top-level access_file_note (%q) with %q and %q: %s", label, note, wantGive, wantNoRead, text)
+	}
+	if slices.Contains(marked, "access_file_note") {
+		t.Errorf("%s listed access_file_note in _untrusted %v: %s", label, marked, text)
+	}
+	var trustedHits, untrustedHits []string
+	for k, v := range m {
+		if k == "_untrusted" {
+			continue
+		}
+		b, err := json.Marshal(v)
+		if err != nil {
+			continue
+		}
+		if strings.Contains(string(b), wantNoRead) {
+			if slices.Contains(marked, k) {
+				untrustedHits = append(untrustedHits, k)
+			} else {
+				trustedHits = append(trustedHits, k)
+			}
+		}
+	}
+	if len(trustedHits) == 0 {
+		t.Errorf("%s instruction %q appears only in _untrusted fields %v (or nowhere): %s", label, wantNoRead, untrustedHits, text)
+	}
+	if len(untrustedHits) > 0 {
+		t.Errorf("%s placed static instruction %q inside _untrusted field(s) %v: %s", label, wantNoRead, untrustedHits, text)
+	}
+}
+
 func TestAccessFileExits_AlwaysCarryNote(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("local password files require Unix permissions")
 	}
 
-	assertAccessFileNote := func(t *testing.T, label, text string, m map[string]any) {
-		t.Helper()
-		af, _ := m["access_file"].(string)
-		if !strings.HasPrefix(af, "vm-access/") {
-			t.Fatalf("%s missing access_file: %s", label, text)
-		}
-		note, _ := m["note"].(string)
-		if !strings.Contains(note, "give this path to the person") || !strings.Contains(note, "do not read") {
-			t.Errorf("%s returned access_file without handling instruction in note (%q): %s", label, note, text)
-		}
-	}
+	prevWait := deployplan.SSHPortWait
+	deployplan.SSHPortWait = time.Millisecond
+	t.Cleanup(func() { deployplan.SSHPortWait = prevWait })
 
-	// 1. deploy_apply: VM transitions to error AND stopped (default branch).
-	for _, vmState := range []string{"error", "stopped"} {
-		t.Run("deploy_apply_"+vmState, func(t *testing.T) {
-			t.Setenv(config.EnvConfigDir, filepath.Join(t.TempDir(), "evo"))
-			dir := t.TempDir()
-			cloud := &deployAccessStatusCloud{
-				progressCloud: progressCloud{id: faultID(0x51), fields: keyImageFields[2:3]},
-				vmState:       vmState,
+	for _, langTC := range []struct {
+		lang       string
+		wantGive   string
+		wantNoRead string
+	}{
+		{i18n.EN, "give this path to the person", "do not read"},
+		{i18n.RU, "передайте этот путь человеку", "не читайте"},
+	} {
+		t.Run(langTC.lang, func(t *testing.T) {
+			prev := i18n.Lang()
+			i18n.SetLang(langTC.lang)
+			t.Cleanup(func() { i18n.SetLang(prev) })
+
+			// 1. Live deploy_apply: success (active -> running), error, and stopped (default branch).
+			for _, tc := range []struct {
+				name       string
+				vmState    string
+				externalIP bool
+				wantErr    bool
+				wantNote   bool
+			}{
+				{name: "success", vmState: "active", externalIP: true, wantErr: false, wantNote: true},
+				{name: "error", vmState: "error", externalIP: false, wantErr: true, wantNote: false},
+				{name: "stopped", vmState: "stopped", externalIP: false, wantErr: true, wantNote: false},
+			} {
+				t.Run("deploy_apply_"+tc.name, func(t *testing.T) {
+					t.Setenv(config.EnvConfigDir, filepath.Join(t.TempDir(), "evo"))
+					dir := t.TempDir()
+					cloud := &deployAccessStatusCloud{
+						progressCloud: progressCloud{id: faultID(0x51), fields: keyImageFields[2:3]},
+						vmState:       tc.vmState,
+					}
+					r := New(func(map[string]any) (*engine.Engine, error) {
+						return &engine.Engine{
+							Config:   config.Config{ProjectID: "p", KeyID: "k", Secret: "s"},
+							Auth:     staticToken{},
+							Cloud:    cloud,
+							Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+							StateDir: dir,
+							Timings:  engine.Timings{VMPollTimeout: time.Second, VMPollInterval: time.Millisecond},
+						}, nil
+					})
+					r.SetStateDir(dir)
+					plan := &deployplan.Plan{
+						PlanID:     "plan-0123456789ab",
+						ExpiresAt:  time.Now().Add(time.Hour),
+						ProjectID:  "p",
+						VM:         deployplan.VMSpec{Name: "web"},
+						Network:    deployplan.NetworkSpec{FloatingIP: tc.externalIP},
+						MetaFields: []string{"linux_password"},
+					}
+					if err := deployplan.Save(dir, plan); err != nil {
+						t.Fatal(err)
+					}
+					text, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+					if isErr != tc.wantErr {
+						t.Fatalf("deploy_apply(%s) isErr=%v, want %v: %s", tc.name, isErr, tc.wantErr, text)
+					}
+					m := decode(t, text)
+					if pw := cloud.createReq.ImageMetadata["linux_password"]; pw == "" || strings.Contains(text, pw) {
+						t.Fatalf("deploy_apply(%s) leaked or skipped password", tc.name)
+					}
+					if af, _ := m["access_file"].(string); !strings.HasPrefix(af, "vm-access/") {
+						t.Fatalf("deploy_apply(%s) missing access_file: %s", tc.name, text)
+					}
+					assertTrustedAccessFileNote(t, "deploy_apply/"+tc.name, text, m, langTC.wantGive, langTC.wantNoRead)
+					if tc.wantNote {
+						note, _ := m["note"].(string)
+						if note == "" {
+							t.Errorf("deploy_apply(%s) expected VM/SSH note field alongside access_file_note: %s", tc.name, text)
+						}
+						if !slices.Contains(stringList(m["_untrusted"]), "note") {
+							t.Errorf("deploy_apply(%s) must keep note in _untrusted: %s", tc.name, text)
+						}
+					}
+				})
 			}
-			r := New(func(map[string]any) (*engine.Engine, error) {
-				return &engine.Engine{
-					Config:   config.Config{ProjectID: "p", KeyID: "k", Secret: "s"},
-					Auth:     staticToken{},
-					Cloud:    cloud,
-					Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
-					StateDir: dir,
-					Timings:  engine.Timings{VMPollTimeout: time.Second, VMPollInterval: time.Millisecond},
-				}, nil
+
+			// 2. Live doctor: VM access check (ok=true) AND settled pending operation
+			// (project-bound with and without default project), plus clean doctor without access_file_note.
+			t.Run("doctor_vm_access_check", func(t *testing.T) {
+				faultToolsIsolate(t)
+				setDiagnosticProbe(t, reachableProbe())
+				r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+				dir, _ := r.stateDir()
+				eng, err := r.newEngine(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				const receipt = "f0000000000000000000000000000002"
+				sf := &state.File{}
+				sf.NoteVMAccess(receipt, eng.Config.ProjectID, "web", "", eng.Maker())
+				if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+					t.Fatal(err)
+				}
+				text, isErr := r.handlers["doctor"](context.Background(), nil)
+				if isErr {
+					t.Fatalf("doctor failed unexpectedly: %s", text)
+				}
+				m := decode(t, text)
+				if !strings.Contains(text, config.VMAccessPath(receipt)) {
+					t.Fatalf("doctor omitted VM access receipt path: %s", text)
+				}
+				if !slices.Contains(stringList(m["_untrusted"]), "checks") {
+					t.Errorf("doctor must mark checks in _untrusted: %s", text)
+				}
+				assertTrustedAccessFileNote(t, "doctor/vm_access", text, m, langTC.wantGive, langTC.wantNoRead)
 			})
-			r.SetStateDir(dir)
-			plan := &deployplan.Plan{
-				PlanID:     "plan-0123456789ab",
-				ExpiresAt:  time.Now().Add(time.Hour),
-				ProjectID:  "p",
-				VM:         deployplan.VMSpec{Name: "web"},
-				MetaFields: []string{"linux_password"},
-			}
-			if err := deployplan.Save(dir, plan); err != nil {
-				t.Fatal(err)
-			}
-			text, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
-			if !isErr {
-				t.Fatalf("deploy_apply(%s) succeeded, want error: %s", vmState, text)
-			}
-			m := decode(t, text)
-			if pw := cloud.createReq.ImageMetadata["linux_password"]; pw == "" || strings.Contains(text, pw) {
-				t.Fatalf("deploy_apply(%s) leaked or skipped password", vmState)
-			}
-			assertAccessFileNote(t, "deploy_apply/"+vmState, text, m)
+
+			t.Run("doctor_pending_operation_access", func(t *testing.T) {
+				const receipt = "f0000000000000000000000000000003"
+				for _, hasDefault := range []bool{true, false} {
+					t.Run(map[bool]string{true: "ok", false: "no_default"}[hasDefault], func(t *testing.T) {
+						faultToolsIsolate(t)
+						setDiagnosticProbe(t, reachableProbe())
+						r := ownerRegistry(t, &ownerFake{}, true, ownProject, ownOther)
+						r.SetProjectPolicy(projectscope.New([]string{ownProject, ownOther}))
+						factory := r.newEngine
+						r.newEngine = func(over map[string]any) (*engine.Engine, error) {
+							if !hasDefault && over["ProjectID"] == nil {
+								return nil, ErrProjectNotAllowed
+							}
+							eng, err := factory(over)
+							if err == nil {
+								eng.Config.KeyID = "key-" + eng.Config.ProjectID
+							}
+							return eng, err
+						}
+						root, _ := r.stateDir()
+						eng, err := r.engineForRecord(ownOther)
+						if err != nil {
+							t.Fatal(err)
+						}
+						const operation = "0000000000000002"
+						in := intent.Intent{ID: operation, Tool: "provision", ProjectID: strings.ToUpper(ownOther), Name: stringArg(ownerObject(resOther), "name"), Ended: true, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng)}
+						writeDiagnosticIntent(t, intent.Dir(root), in)
+						sf := &state.File{}
+						sf.NoteVMAccess(receipt, strings.ToUpper(ownOther), "web", operation, eng.Maker())
+						if err := state.Write(state.DefaultPath(root), sf); err != nil {
+							t.Fatal(err)
+						}
+						text, isErr := r.handlers["doctor"](context.Background(), nil)
+						if isErr == hasDefault {
+							t.Fatalf("doctor(hasDefault=%v) isErr=%v: %s", hasDefault, isErr, text)
+						}
+						m := decode(t, text)
+						if !strings.Contains(text, config.VMAccessPath(receipt)) {
+							t.Fatalf("doctor omitted settled pending access path: %s", text)
+						}
+						if !slices.Contains(stringList(m["_untrusted"]), "checks") {
+							t.Errorf("doctor must mark checks in _untrusted: %s", text)
+						}
+						assertTrustedAccessFileNote(t, "doctor/pending", text, m, langTC.wantGive, langTC.wantNoRead)
+					})
+				}
+			})
+
+			t.Run("doctor_without_access_file_omits_note", func(t *testing.T) {
+				faultToolsIsolate(t)
+				setDiagnosticProbe(t, reachableProbe())
+				r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+				text, isErr := r.handlers["doctor"](context.Background(), nil)
+				if isErr {
+					t.Fatalf("doctor failed: %s", text)
+				}
+				m := decode(t, text)
+				if _, ok := m["access_file_note"]; ok {
+					t.Errorf("clean doctor must not emit access_file_note: %s", text)
+				}
+			})
+
+			// 3. provision: interrupted after VM creation (cancel during poll).
+			t.Run("provision_interrupted", func(t *testing.T) {
+				privateVMConfig(t)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				cloud := &progressCloud{
+					id:     faultID(0x52),
+					states: []string{"creating"},
+					fields: keyImageFields[2:3],
+					onPoll: func(int) { cancel() },
+				}
+				r, _ := fastRegistry(t, cloud, provisionCfg)
+				text, isErr := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true, "no_public_ip": true})
+				if !isErr {
+					t.Fatalf("provision cancel succeeded, want error: %s", text)
+				}
+				m := decode(t, text)
+				if m["reason"] != clierrors.ReasonInterrupted {
+					t.Fatalf("provision cancel reason = %v, want INTERRUPTED: %s", m["reason"], text)
+				}
+				if pw := cloud.createReq.ImageMetadata["linux_password"]; pw == "" || strings.Contains(text, pw) {
+					t.Fatalf("provision cancel leaked or skipped password")
+				}
+				if af, _ := m["access_file"].(string); !strings.HasPrefix(af, "vm-access/") {
+					t.Fatalf("provision/interrupted missing access_file: %s", text)
+				}
+				assertTrustedAccessFileNote(t, "provision/interrupted", text, m, langTC.wantGive, langTC.wantNoRead)
+			})
 		})
 	}
-
-	// 2. provision: interrupted after VM creation (cancel during poll).
-	t.Run("provision_interrupted", func(t *testing.T) {
-		privateVMConfig(t)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		cloud := &progressCloud{
-			id:     faultID(0x52),
-			states: []string{"creating"},
-			fields: keyImageFields[2:3],
-			onPoll: func(int) { cancel() },
-		}
-		r, _ := fastRegistry(t, cloud, provisionCfg)
-		text, isErr := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true, "no_public_ip": true})
-		if !isErr {
-			t.Fatalf("provision cancel succeeded, want error: %s", text)
-		}
-		m := decode(t, text)
-		if m["reason"] != clierrors.ReasonInterrupted {
-			t.Fatalf("provision cancel reason = %v, want INTERRUPTED: %s", m["reason"], text)
-		}
-		if pw := cloud.createReq.ImageMetadata["linux_password"]; pw == "" || strings.Contains(text, pw) {
-			t.Fatalf("provision cancel leaked or skipped password")
-		}
-		assertAccessFileNote(t, "provision/interrupted", text, m)
-	})
 }
 
 type fipAttachFailCloud struct {
@@ -508,18 +709,12 @@ func TestUntrusted_ProvisionNoPublicIPAndDestroyResources(t *testing.T) {
 		if af, _ := m["access_file"].(string); !strings.HasPrefix(af, "vm-access/") {
 			t.Fatalf("missing access_file: %s", text)
 		}
-		note, _ := m["note"].(string)
-		if !strings.Contains(note, "give this path to the person") || !strings.Contains(note, "do not read") {
-			t.Errorf("provision partial note = %q, want access_file instruction", note)
-		}
+		assertTrustedAccessFileNote(t, "provision/partial", text, m, "give this path to the person", "do not read")
 		marked := stringList(m["_untrusted"])
 		for _, want := range []string{"message", "floating_ip_id", "vm_id", "error", "hint"} {
 			if !slices.Contains(marked, want) {
 				t.Errorf("provision partial _untrusted = %v, missing %q: %s", marked, want, text)
 			}
-		}
-		if slices.Contains(marked, "note") {
-			t.Errorf("provision partial _untrusted must not taint static note field: %v", marked)
 		}
 	})
 

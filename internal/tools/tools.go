@@ -2951,14 +2951,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					msg += i18n.T(" Ports: ", " Порты: ") + portsNote + "."
 				}
 				access.fields(res)
-				if access.password != "" {
-					res["message"] = msg + access.note()
-				} else {
-					res["message"] = msg
-					if note := strings.TrimSpace(access.note()); note != "" {
-						res["note"] = note
-					}
-				}
+				res["message"] = msg + access.note()
 				if diskNote != "" {
 					res["warning"] = diskNote
 				}
@@ -4229,7 +4222,7 @@ func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error, fileID st
 	fields := map[string]any{}
 	if path := config.VMAccessPath(fileID); path != "" {
 		fields["access_file"] = path
-		fields["note"] = strings.TrimSpace(accessFileNote())
+		fields["access_file_note"] = accessFileNote()
 	}
 	if fipErr != nil && fip != nil {
 		fields["floating_ip_id"], fields["floating_ip"] = fip.ID, fip.IPAddress
@@ -4375,7 +4368,7 @@ func provisionNoPublicIP(res map[string]any, vmID, fipID string, fipErr error) s
 	if pw, _ := res["password"].(string); pw != "" {
 		res["note"] = strings.TrimSpace((provisionAccess{password: pw}).note())
 	} else if af, _ := res["access_file"].(string); af != "" {
-		res["note"] = strings.TrimSpace(accessFileNote())
+		res["access_file_note"] = accessFileNote()
 	}
 	return errAnswer(clierrors.Wrap(code,
 		i18n.Tf("VM %s is active, but its public IP was not attached (%v)", "ВМ %s работает, но публичный IP не привязан: %v", vmID, fipErr),
@@ -4933,11 +4926,8 @@ func errAnswer(err error, fields map[string]any) string {
 		}
 	}
 	if af, _ := res["access_file"].(string); af != "" {
-		noteText := strings.TrimSpace(accessFileNote())
-		if existing, _ := res["note"].(string); existing == "" {
-			res["note"] = noteText
-		} else if !strings.Contains(existing, noteText) {
-			res["note"] = existing + " " + noteText
+		if _, ok := res["access_file_note"]; !ok {
+			res["access_file_note"] = accessFileNote()
 		}
 	}
 	// A refusal of the platform for a quota carries one machine field for

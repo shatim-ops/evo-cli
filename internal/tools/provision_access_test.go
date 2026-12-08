@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -281,9 +282,12 @@ func TestProvision_AccessFileFollowsTheCreateOutcome(t *testing.T) {
 				t.Fatal("the access reference must name the file this request retained")
 			}
 			if tc.wantFiles == 1 {
-				note, _ := res["note"].(string)
+				note, _ := res["access_file_note"].(string)
 				if !strings.Contains(note, "give this path to the person") || !strings.Contains(note, "do not read") {
-					t.Errorf("outcome %q returned access_file without handling instruction in note: %s", tc.name, text)
+					t.Errorf("outcome %q returned access_file without handling instruction in access_file_note: %s", tc.name, text)
+				}
+				if slices.Contains(stringList(res["_untrusted"]), "access_file_note") {
+					t.Errorf("outcome %q tainted access_file_note in _untrusted: %s", tc.name, text)
 				}
 			}
 			if tc.fipRefused {
