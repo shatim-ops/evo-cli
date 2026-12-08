@@ -532,7 +532,7 @@
     "id_args": [
       "nodepool_id why=\"\" target=false ids=false kind={what:\"node pool\" byName:false list:\"k8s_nodepools\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[id name cluster_name labels taints flavor version zone upgrade_info] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[id name cluster_name labels taints flavor version zone upgrade_info upgrade_versions] whole:false own:[] workload:false deep:false}"
   },
   "k8s_nodepool_scale": {
     "destructive": true,
@@ -546,7 +546,7 @@
     "id_args": [
       "nodepool_id why=\"\" target=true ids=false kind={what:\"node pool\" byName:false list:\"k8s_nodepools\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[preview name cluster_name operation_id version from_version state phase details available_versions] whole:false own:[] workload:true deep:false}",
+    "untrusted": "{fields:[preview name cluster_id cluster_name operation_id version from_version state phase details available_versions] whole:false own:[] workload:true deep:false}",
     "no_completion": {
       "nodepool_id": "node pools are listed per cluster (cluster_id), not across the project"
     }

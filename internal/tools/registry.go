@@ -115,6 +115,7 @@ type Registry struct {
 	projectBound bool
 	projects     projectscope.Policy
 	retries      retryDecisions
+	previews     previewBindings
 	// ops are the operations this bound registry started (kindOperation).
 	ops operationSet
 	// callBudget: SetCallBudget; 0 — a call waits as long as its work

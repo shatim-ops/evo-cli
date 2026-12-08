@@ -362,6 +362,10 @@ var mcpWaits = map[string]budgetWait{
 		w := defaultUpgradeWorld()
 		w.opRuns = true
 		r := progressed(upgradeBudgetRegistry(t, w))
+		previewArgs := map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"}
+		if text, isErr := r.handlers["k8s_upgrade"](context.Background(), previewArgs); !isErr || answerStatus(text) != "confirmation_required" {
+			t.Fatalf("k8s_upgrade preview before budget run: err=%v %s", isErr, text)
+		}
 		args := map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true}
 		return func(ctx context.Context) (string, bool) { return r.handlers["k8s_upgrade"](ctx, args) }, nil
 	}, done: func(m map[string]any) string {
@@ -372,8 +376,13 @@ var mcpWaits = map[string]budgetWait{
 	}},
 	"k8s_nodepool_upgrade": {run: func(t *testing.T) (func(context.Context) (string, bool), func()) {
 		w := defaultUpgradeWorld()
+		w.clusterVersion = "v1.32.1"
 		w.opRuns = true
 		r := progressed(upgradeBudgetRegistry(t, w))
+		previewArgs := map[string]any{"nodepool_id": upgradePoolID, "version": "v1.32.1"}
+		if text, isErr := r.handlers["k8s_nodepool_upgrade"](context.Background(), previewArgs); !isErr || answerStatus(text) != "confirmation_required" {
+			t.Fatalf("k8s_nodepool_upgrade preview before budget run: err=%v %s", isErr, text)
+		}
 		args := map[string]any{"nodepool_id": upgradePoolID, "version": "v1.32.1", "confirmed": true}
 		return func(ctx context.Context) (string, bool) { return r.handlers["k8s_nodepool_upgrade"](ctx, args) }, nil
 	}, done: func(m map[string]any) string {

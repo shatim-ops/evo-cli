@@ -168,7 +168,9 @@ var gatedPreviewFixtures = map[string]func(t *testing.T) string{
 		return text
 	},
 	"k8s_nodepool_upgrade": func(t *testing.T) string {
-		r := upgradeRegistry(t, defaultUpgradeWorld())
+		w := defaultUpgradeWorld()
+		w.clusterVersion = "v1.32.1"
+		r := upgradeRegistry(t, w)
 		_, text, _ := callNamed(t, r, "k8s_nodepool_upgrade", map[string]any{"nodepool_id": upgradePoolID, "version": "v1.32.1"})
 		return text
 	},

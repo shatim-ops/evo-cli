@@ -944,6 +944,14 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 				}
 				continue
 			}
+			// Preview-bound upgrade tools refuse a first confirmed=true without
+			// a prior preview (returning confirmation_required with 0 writes);
+			// now that before above showed the preview, repeat confirmed=true
+			// to verify no late non-write refusal follows the question.
+			if (tl.Name == "k8s_upgrade" || tl.Name == "k8s_nodepool_upgrade") && failed && writes == 0 && after["status"] == "confirmation_required" {
+				after, failed, writes = call(tl, c, true)
+				emptyIn(key+" (after preview consent)", after)
+			}
 			if writes > 0 && !failed && jobStarts[tl.Name] == "" {
 				// The world refused the write: a success is a resource
 				// that is not there, or not the call's (K1 after the

@@ -283,6 +283,26 @@ var paritySetup = map[string]func(t *testing.T, w parityWorld) (map[string]any, 
 		}
 		return map[string]any{"plan_id": id}, func() {}
 	},
+	// k8s_nodepool_upgrade: a node pool can only upgrade to a version at or
+	// below its cluster control plane (upgrade control plane first), so the
+	// parity world serves the parent cluster already on v1.32.1.
+	"k8s_nodepool_upgrade": func(t *testing.T, w parityWorld) (map[string]any, func()) {
+		world := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if world != nil {
+				if resp, err := world(r); resp != nil || err != nil {
+					return resp, err
+				}
+			}
+			if r.URL.Host == "mk8s.api.cloud.ru" && r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+addonClusterID {
+				rec := httptest.NewRecorder()
+				_, _ = io.WriteString(rec, `{"id":"`+addonClusterID+`","name":"k8s-dev","status":"OBJECT_STATUS_RUNNING","version":"v1.32.1","projectId":"`+pvProject+`","controlPlane":{"version":"v1.32.1"},"versionUpgrade":{"upgradeAvailable":false,"availableVersions":[]}}`)
+				return rec.Result(), nil
+			}
+			return nil, nil
+		}
+		return nil, func() { w.rt.extra = world }
+	},
 	// fip_attach: a free floating IP (the preview world has none, so that
 	// destroy bills none); it looks the address up before the question
 	// (W6).

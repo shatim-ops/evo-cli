@@ -6,8 +6,13 @@ package tools
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"maps"
+	"sync"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -43,6 +48,10 @@ type Plan struct {
 	PreviewOf func(ctx context.Context) (map[string]any, error)
 	// Execute makes the call; the gate runs it only with consent.
 	Execute func(ctx context.Context) (string, bool)
+	// PreviewBinding, when non-empty, requires a confirmed call to match a
+	// preview previously shown for the same transition in PreviewSession.
+	PreviewBinding string
+	PreviewSession string
 	// deleteDone records a successful terminal operation returned by DELETE.
 	// An asynchronous command can still return its usual operation handle.
 	deleteDone bool
@@ -74,18 +83,18 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			return p.answer, p.answerErr
 		}
 		t, _ := r.Lookup(name)
-		if confirmed, _ := args["confirmed"].(bool); !confirmed && NeedsConsent(t, args) {
-			preview := p.Preview
-			if p.PreviewOf != nil {
-				if preview, err = p.PreviewOf(ctx); err != nil {
-					return errResult(err), true
+		confirmed, _ := args["confirmed"].(bool)
+		if p.PreviewBinding != "" {
+			if !confirmed || !r.consumePreviewBinding(p.PreviewBinding) {
+				text, isErr, ok := previewResponse(ctx, p)
+				if ok {
+					r.recordPreviewBinding(p.PreviewSession, p.PreviewBinding)
 				}
+				return text, isErr
 			}
-			out := map[string]any{"status": "confirmation_required"}
-			for k, v := range preview {
-				out[k] = v
-			}
-			return toJSON(out), true
+		} else if !confirmed && NeedsConsent(t, args) {
+			text, isErr, _ := previewResponse(ctx, p)
+			return text, isErr
 		}
 		if context.Cause(ctx) == errDeleteDeadline {
 			return errResult(errDeleteDeadline), true
@@ -190,6 +199,16 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		var decision string
 		var guarded bool
 		var reservation *networkReservation
+		if _, isK8sUpgrade := k8sUpgradeTargetOf(t.Name); isK8sUpgrade {
+			upgradeRes, err := r.reserveK8sUpgrade(ctx, t.Name, args)
+			if err != nil {
+				return errResult(err), true
+			}
+			if upgradeRes != nil {
+				defer upgradeRes.release()
+				ctx = withK8sUpgradeReservation(ctx, upgradeRes)
+			}
+		}
 		if networkCreate(t.Name) && r.newEngine != nil {
 			var err error
 			reservation, err = r.reserveNetwork(ctx, t.Name, args)
@@ -311,4 +330,149 @@ func nextSameCall(answer map[string]any, tool string, args map[string]any) {
 	next := maps.Clone(args)
 	delete(next, "confirmed")
 	nextStep(answer, tool, next)
+}
+
+func previewResponse(ctx context.Context, p *Plan) (string, bool, bool) {
+	preview := p.Preview
+	if p.PreviewOf != nil {
+		var err error
+		if preview, err = p.PreviewOf(ctx); err != nil {
+			return errResult(err), true, false
+		}
+	}
+	out := map[string]any{"status": "confirmation_required"}
+	for k, v := range preview {
+		out[k] = v
+	}
+	return toJSON(out), true, true
+}
+
+const (
+	previewBindingTTL     = 30 * time.Minute
+	previewBindingMaxSize = 4096
+)
+
+type consentSessionKey struct{}
+
+// WithConsentSession binds tool calls under ctx to session so a preview-bound
+// tool only accepts confirmed=true for a preview shown in the same session.
+func WithConsentSession(ctx context.Context, session string) context.Context {
+	return context.WithValue(ctx, consentSessionKey{}, session)
+}
+
+// HasConsentSession reports whether ctx already carries a consent session.
+func HasConsentSession(ctx context.Context) bool {
+	s, _ := ctx.Value(consentSessionKey{}).(string)
+	return s != ""
+}
+
+// NewEphemeralConsentSession returns a fresh non-guessable session id with the
+// given prefix (used for one CLI invocation or one stateless HTTP call).
+func NewEphemeralConsentSession(prefix string) string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return prefix + ":" + hex.EncodeToString(b[:])
+}
+
+func consentSession(ctx context.Context) string {
+	if s, ok := ctx.Value(consentSessionKey{}).(string); ok && s != "" {
+		return s
+	}
+	return "direct"
+}
+
+type previewBindingEntry struct {
+	session string
+	expires time.Time
+}
+
+type previewBindings struct {
+	mu      sync.Mutex
+	entries map[string]previewBindingEntry
+}
+
+func (b *previewBindings) pruneLocked(now time.Time) {
+	for k, e := range b.entries {
+		if !e.expires.After(now) {
+			delete(b.entries, k)
+		}
+	}
+	if len(b.entries) < previewBindingMaxSize {
+		return
+	}
+	var oldestKey string
+	var oldestExp time.Time
+	for k, e := range b.entries {
+		if oldestKey == "" || e.expires.Before(oldestExp) {
+			oldestKey, oldestExp = k, e.expires
+		}
+	}
+	if oldestKey != "" {
+		delete(b.entries, oldestKey)
+	}
+}
+
+func (r *Registry) recordPreviewBinding(session, key string) {
+	if key == "" {
+		return
+	}
+	r.previews.mu.Lock()
+	defer r.previews.mu.Unlock()
+	now := clock.Now()
+	if r.previews.entries == nil {
+		r.previews.entries = map[string]previewBindingEntry{}
+	}
+	r.previews.pruneLocked(now)
+	r.previews.entries[key] = previewBindingEntry{
+		session: session,
+		expires: now.Add(previewBindingTTL),
+	}
+}
+
+func (r *Registry) hasPreviewBinding(key string) bool {
+	if key == "" {
+		return false
+	}
+	r.previews.mu.Lock()
+	defer r.previews.mu.Unlock()
+	now := clock.Now()
+	e, ok := r.previews.entries[key]
+	if !ok {
+		return false
+	}
+	if !e.expires.After(now) {
+		delete(r.previews.entries, key)
+		return false
+	}
+	return true
+}
+
+func (r *Registry) consumePreviewBinding(key string) bool {
+	if key == "" {
+		return false
+	}
+	r.previews.mu.Lock()
+	defer r.previews.mu.Unlock()
+	now := clock.Now()
+	e, ok := r.previews.entries[key]
+	if !ok {
+		return false
+	}
+	delete(r.previews.entries, key)
+	return e.expires.After(now)
+}
+
+// DropConsentSession drops all preview bindings recorded for session (for
+// example when an MCP HTTP session is closed or evicted).
+func (r *Registry) DropConsentSession(session string) {
+	if session == "" {
+		return
+	}
+	r.previews.mu.Lock()
+	defer r.previews.mu.Unlock()
+	for k, e := range r.previews.entries {
+		if e.session == session {
+			delete(r.previews.entries, k)
+		}
+	}
 }

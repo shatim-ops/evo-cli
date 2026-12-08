@@ -316,7 +316,7 @@ var decls = map[string]Decl{
 	"k8s_nodepools": {IDArgs: []idArg{{name: "cluster_id", kind: kindK8s}}},
 	// The name of a node pool and the labels and taints of its nodes:
 	// anyone with access to the project writes them.
-	"k8s_nodepool_get": {IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool}}, Untrusted: untrustedAnswer{fields: []string{"id", "name", "cluster_name", "labels", "taints", "flavor", "version", "zone", "upgrade_info"}}},
+	"k8s_nodepool_get": {IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool}}, Untrusted: untrustedAnswer{fields: []string{"id", "name", "cluster_name", "labels", "taints", "flavor", "version", "zone", "upgrade_info", "upgrade_versions"}}},
 	// A scale down deletes nodes with the data on their disks; the hint is
 	// the tool's, not the call's, so a scale up asks too (D99; conclusion
 	// 112 of «Риск»).
@@ -325,7 +325,7 @@ var decls = map[string]Decl{
 	"k8s_nodepool_scale": {Destructive: true, IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool, target: true}}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "details"}}},
 	// Irreversible node-pool version upgrade; cloud names, versions,
 	// statuses, phases and operation_id are untrusted data.
-	"k8s_nodepool_upgrade": {Destructive: true, RetryReview: k8sUpgradeReview, IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool, target: true}}, NoCompletion: map[string]string{"nodepool_id": "node pools are listed per cluster (cluster_id), not across the project"}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "cluster_name", "operation_id", "version", "from_version", "state", "phase", "details", "available_versions"}, workload: true}},
+	"k8s_nodepool_upgrade": {Destructive: true, RetryReview: k8sUpgradeReview, IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool, target: true}}, NoCompletion: map[string]string{"nodepool_id": "node pools are listed per cluster (cluster_id), not across the project"}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "cluster_id", "cluster_name", "operation_id", "version", "from_version", "state", "phase", "details", "available_versions"}, workload: true}},
 	// The cluster of the pool by its name, in the preview of the delete;
 	// the name of the pool, in the target (FB19I-9); its status in a
 	// refusal.

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -45,6 +46,11 @@ const (
 	// did not start and unlocks a fresh preview with one-use retry_confirmation.
 	k8sUpgradeVisibilityWindow = 10 * time.Minute
 )
+
+// k8sVersionRe accepts explicit semantic Kubernetes versions such as v1.32.1
+// or 1.32.1 (with optional prerelease/build suffixes) and rejects aliases or
+// arbitrary strings before any HTTP call.
+var k8sVersionRe = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?(?:\+[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$`)
 
 // upgradeWait bounds how long k8s_upgrade / k8s_nodepool_upgrade waits for its
 // operation before returning status=upgrading with k8s_operation as next_tool.
@@ -97,6 +103,62 @@ func k8sUpgradeTargetOf(tool string) (k8sUpgradeTarget, bool) {
 	}
 }
 
+type k8sUpgradeReservationKey struct{}
+
+// k8sUpgradeReservation holds the per-target OS file lock serializing receipt
+// inspection, exclusive receipt creation, and POST across goroutines and
+// processes sharing the state directory.
+type k8sUpgradeReservation struct {
+	lock            *os.File
+	retryAuthorized bool
+}
+
+func (g *k8sUpgradeReservation) release() {
+	if g == nil || g.lock == nil {
+		return
+	}
+	_ = g.lock.Close()
+	g.lock = nil
+}
+
+func withK8sUpgradeReservation(ctx context.Context, res *k8sUpgradeReservation) context.Context {
+	return context.WithValue(ctx, k8sUpgradeReservationKey{}, res)
+}
+
+func k8sUpgradeReservationOf(ctx context.Context) *k8sUpgradeReservation {
+	res, _ := ctx.Value(k8sUpgradeReservationKey{}).(*k8sUpgradeReservation)
+	return res
+}
+
+func (r *Registry) reserveK8sUpgrade(ctx context.Context, tool string, args map[string]any) (*k8sUpgradeReservation, error) {
+	spec, ok := k8sUpgradeTargetOf(tool)
+	if !ok {
+		return nil, nil
+	}
+	targetID := stringArg(args, spec.idArg)
+	if targetID == "" {
+		return nil, nil
+	}
+	// Reject invalid version syntax before touching the state directory or lock.
+	if _, err := validateK8sUpgradeVersionArg(args, spec); err != nil {
+		return nil, nil
+	}
+	root, rooted := r.stateDir()
+	if !rooted {
+		return nil, nil
+	}
+	scope := spec.tool + "\x00" + projectscope.Canonical(targetID)
+	lock, err := intent.LockCreate(ctx, k8sUpgradeReceiptDir(root), scope)
+	if err != nil {
+		return nil, clierrors.Wrap(clierrors.CodeConfigInvalid,
+			i18n.T("Could not lock the state directory for this Kubernetes upgrade.",
+				"Не удалось заблокировать каталог состояния для обновления Kubernetes."),
+			i18n.T("Check access to the state directory before retrying.",
+				"Проверьте доступ к каталогу состояния перед повтором."), err)
+	}
+	return &k8sUpgradeReservation{lock: lock}, nil
+}
+
 // k8sUpgradeSnapshot is what a read of a cluster or node pool tells evo about
 // its current version, upgrade progress and allowed target versions.
 type k8sUpgradeSnapshot struct {
@@ -110,6 +172,7 @@ type k8sUpgradeSnapshot struct {
 	availableVersions []string
 	clusterID         string
 	clusterName       string
+	clusterStatus     string
 	clusterVersion    string
 }
 
@@ -187,7 +250,7 @@ func loadK8sUpgradeReceipt(root, tool, resourceID string) (*k8sUpgradeReceipt, b
 	return &rec, true, nil
 }
 
-func saveK8sUpgradeReceipt(root string, rec k8sUpgradeReceipt) error {
+func ensureK8sUpgradeReceiptDir(root string) error {
 	dir := k8sUpgradeReceiptDir(root)
 	if err := config.MkdirPrivate(dir); err != nil {
 		return err
@@ -197,6 +260,39 @@ func saveK8sUpgradeReceipt(root string, rec k8sUpgradeReceipt) error {
 		if err == nil {
 			err = errors.New(i18n.T("k8s upgrade receipt path is not a directory", "путь каталога квитанций обновления k8s не является каталогом"))
 		}
+		return err
+	}
+	return nil
+}
+
+func createK8sUpgradeReceiptExclusive(root string, rec k8sUpgradeReceipt) error {
+	if err := ensureK8sUpgradeReceiptDir(root); err != nil {
+		return err
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	path := k8sUpgradeReceiptPath(root, rec.Tool, rec.ResourceID)
+	f, err := config.OpenNoFollow(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(data)
+	serr := f.Sync()
+	cerr := f.Close()
+	if werr != nil {
+		removeK8sUpgradeReceipt(root, rec.Tool, rec.ResourceID)
+		return werr
+	}
+	if serr != nil {
+		return serr
+	}
+	return cerr
+}
+
+func saveK8sUpgradeReceipt(root string, rec k8sUpgradeReceipt) error {
+	if err := ensureK8sUpgradeReceiptDir(root); err != nil {
 		return err
 	}
 	data, err := json.Marshal(rec)
@@ -211,9 +307,37 @@ func removeK8sUpgradeReceipt(root, tool, resourceID string) {
 	_ = config.YieldingToReaders(func() error { return os.Remove(path) })
 }
 
-func isUpgradeRollbackOrCancelled(phase string) bool {
+func isUpgradeTerminalErrorPhase(phase string) bool {
 	upper := strings.ToUpper(phase)
-	return strings.Contains(upper, "ROLLBACK") || strings.Contains(upper, "CANCELLED") || strings.Contains(upper, "CANCELED")
+	return strings.Contains(upper, "ROLLBACK") ||
+		strings.Contains(upper, "CANCELLED") ||
+		strings.Contains(upper, "CANCELED") ||
+		strings.Contains(upper, "ERROR") ||
+		strings.Contains(upper, "FAILED")
+}
+
+func k8sUpgradeOpMatchesTarget(op *mk8s.Operation, targetID string) bool {
+	if op == nil {
+		return false
+	}
+	if op.ResourceID == "" {
+		return true
+	}
+	return projectscope.Canonical(op.ResourceID) == projectscope.Canonical(targetID)
+}
+
+func isValidK8sVersion(v string) bool {
+	return k8sVersionRe.MatchString(v)
+}
+
+func sameK8sVersion(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	return isValidK8sVersion(a) && isValidK8sVersion(b) && mk8s.CompareVersions(a, b) == 0
 }
 
 func parseK8sClusterSnapshot(id string, m map[string]any) k8sUpgradeSnapshot {
@@ -267,14 +391,22 @@ func readK8sUpgradeSnapshotFresh(ctx context.Context, cli *mk8s.Client, spec k8s
 		return k8sUpgradeSnapshot{}, err
 	}
 	snap := parseK8sNodePoolSnapshot(id, np)
-	if snap.clusterID != "" {
-		if c, err := cli.GetCluster(ctx, snap.clusterID); err == nil {
-			snap.clusterName = stringArg(c, "name")
-			snap.projectID = stringArg(c, "projectId")
-			if cp, ok := c["controlPlane"].(map[string]any); ok {
-				snap.clusterVersion = stringArg(cp, "version")
-			}
-		}
+	if snap.clusterID == "" {
+		return k8sUpgradeSnapshot{}, clierrors.New(clierrors.CodeAPIError,
+			i18n.Tf("node pool %s card is incomplete (missing parent clusterId); nothing was sent",
+				"карточка группы узлов %s неполная (отсутствует clusterId родительского кластера); ничего не отправлено",
+				id),
+			k8sUpgradeReadHint(spec))
+	}
+	c, err := cli.GetCluster(ctx, snap.clusterID)
+	if err != nil {
+		return k8sUpgradeSnapshot{}, err
+	}
+	snap.clusterName = stringArg(c, "name")
+	snap.clusterStatus = stringArg(c, "status")
+	snap.projectID = stringArg(c, "projectId")
+	if cp, ok := c["controlPlane"].(map[string]any); ok {
+		snap.clusterVersion = stringArg(cp, "version")
 	}
 	return snap, nil
 }
@@ -302,7 +434,94 @@ func validateK8sUpgradeVersionArg(args map[string]any, spec k8sUpgradeTarget) (s
 				"метка версии 'latest' не принимается: для необратимого обновления Kubernetes нужна явная целевая версия"),
 			k8sUpgradeReadHint(spec))
 	}
+	if !isValidK8sVersion(version) {
+		return "", clierrors.New(clierrors.CodeUsage,
+			i18n.T("invalid Kubernetes version format: expected an explicit semantic version such as v1.32.1; nothing was sent",
+				"некорректный формат версии Kubernetes: ожидается явная семантическая версия вида v1.32.1; ничего не отправлено"),
+			k8sUpgradeReadHint(spec))
+	}
 	return version, nil
+}
+
+func validateK8sUpgradeTransition(spec k8sUpgradeTarget, snap k8sUpgradeSnapshot, version string) (string, bool, error) {
+	if snap.currentVersion == "" || !isValidK8sVersion(snap.currentVersion) {
+		return "", false, clierrors.New(clierrors.CodeAPIError,
+			i18n.Tf("%s %s card is incomplete (current version %s is missing or invalid); nothing was sent",
+				"карточка %s %s неполная (текущая версия %s отсутствует или некорректна); ничего не отправлено",
+				i18n.T(spec.whatEN, spec.whatRU), quoteCloud(snap.id), quoteCloud(firstNonEmptyStr(snap.currentVersion, "empty"))),
+			k8sUpgradeReadHint(spec))
+	}
+	if mk8s.CompareVersions(version, snap.currentVersion) < 0 {
+		return "", false, clierrors.New(clierrors.CodeUsage,
+			i18n.Tf("cannot downgrade %s %s from %s to %s: Kubernetes versions can only be upgraded; nothing was sent",
+				"нельзя понизить версию %s %s с %s до %s: версию Kubernetes можно только повышать; ничего не отправлено",
+				i18n.T(spec.whatEN, spec.whatRU), quoteCloud(snap.id), quoteCloud(snap.currentVersion), quoteCloud(version)),
+			k8sUpgradeReadHint(spec))
+	}
+	if spec.isPool {
+		if snap.clusterID == "" || snap.clusterStatus == "" || snap.clusterVersion == "" || !isValidK8sVersion(snap.clusterVersion) {
+			return "", false, clierrors.New(clierrors.CodeAPIError,
+				i18n.Tf("parent cluster card for node pool %s is incomplete (status %s, control plane version %s); nothing was sent",
+					"карточка родительского кластера для группы узлов %s неполная (состояние %s, версия плоскости управления %s); ничего не отправлено",
+					quoteCloud(snap.id), quoteCloud(firstNonEmptyStr(snap.clusterStatus, "empty")), quoteCloud(firstNonEmptyStr(snap.clusterVersion, "empty"))),
+				k8sUpgradeReadHint(spec))
+		}
+		if snap.clusterStatus != poolRunning {
+			return "", false, clierrors.New(clierrors.CodeUsage,
+				i18n.Tf("parent cluster %s is in status %s, not running: wait until the cluster control plane settles before upgrading node pool %s; nothing was sent",
+					"родительский кластер %s в состоянии %s, а не работает: дождитесь OBJECT_STATUS_RUNNING плоскости управления перед обновлением группы узлов %s; ничего не отправлено",
+					quoteCloud(snap.clusterID), quoteCloud(snap.clusterStatus), quoteCloud(snap.id)),
+				k8sUpgradeReadHint(spec))
+		}
+		if mk8s.CompareVersions(version, snap.clusterVersion) > 0 {
+			return "", false, clierrors.New(clierrors.CodeUsage,
+				i18n.Tf("cannot upgrade node pool %s to %s while parent cluster %s control plane is on %s: upgrade the cluster control plane first; nothing was sent",
+					"нельзя обновить группу узлов %s до %s, пока плоскость управления кластера %s на версии %s: сначала обновите плоскость управления кластера; ничего не отправлено",
+					quoteCloud(snap.id), quoteCloud(version), quoteCloud(snap.clusterID), quoteCloud(snap.clusterVersion)),
+				i18n.T("Upgrade the cluster first with k8s_upgrade, then upgrade its node pools.",
+					"Сначала обновите плоскость управления кластера (k8s_upgrade), затем обновите группы узлов."))
+		}
+	}
+	if !slices.Contains(snap.availableVersions, version) {
+		txt, isErr := k8sUpgradeRefuseVersionNotAvailable(spec, snap, version)
+		return txt, isErr, nil
+	}
+	return "", false, nil
+}
+
+func k8sUpgradeSubject(eng *engine.Engine) (string, string) {
+	if eng == nil {
+		return "", ""
+	}
+	var saID string
+	if m := eng.Maker(); m != nil {
+		saID = m.ServiceAccountID
+	}
+	return makerFingerprint(eng), saID
+}
+
+func k8sUpgradePreviewBinding(ctx context.Context, spec k8sUpgradeTarget, eng *engine.Engine, snap k8sUpgradeSnapshot, version string) (session, key string) {
+	session = consentSession(ctx)
+	var engProject string
+	if eng != nil {
+		engProject = eng.Config.ProjectID
+	}
+	project := projectscope.Canonical(firstNonEmptyStr(callProject(ctx), snap.projectID, engProject))
+	fp, saID := k8sUpgradeSubject(eng)
+	payload, _ := json.Marshal([]string{
+		session,
+		project,
+		fp,
+		saID,
+		spec.tool,
+		projectscope.Canonical(snap.id),
+		snap.currentVersion,
+		version,
+		projectscope.Canonical(snap.clusterID),
+		snap.clusterVersion,
+	})
+	sum := sha256.Sum256(payload)
+	return session, hex.EncodeToString(sum[:])
 }
 
 func k8sUpgradeReadHint(spec k8sUpgradeTarget) string {
@@ -312,6 +531,44 @@ func k8sUpgradeReadHint(spec k8sUpgradeTarget) string {
 	}
 	return i18n.T("Read available versions with k8s_get (versionUpgrade.availableVersions).",
 		"Доступные версии показывает evo k8s get <ID кластера> (versionUpgrade.availableVersions).")
+}
+
+func k8sUpgradeOpNext(opID string) string {
+	return i18n.Tf(
+		"k8s_operation operation_id=%s shows when the upgrade ends",
+		"ход операции обновления показывает evo k8s operation %s",
+		quoteCloud(opID),
+	)
+}
+
+func k8sUpgradeProgressNext(spec k8sUpgradeTarget, id, status string) string {
+	if spec.isPool {
+		return i18n.Tf(
+			"k8s_nodepool_get nodepool_id=%s shows the upgrade progress (%s).",
+			"ход обновления показывает evo k8s nodepool-get %s (%s).",
+			id, quoteCloud(status),
+		)
+	}
+	return i18n.Tf(
+		"k8s_get cluster_id=%s shows the upgrade progress (%s).",
+		"ход обновления показывает evo k8s get %s (%s).",
+		id, quoteCloud(status),
+	)
+}
+
+func k8sUpgradeDoneConfirmNext(spec k8sUpgradeTarget, opID, id string) string {
+	if spec.isPool {
+		return i18n.Tf(
+			"Upgrade operation %s reported done; confirm version with k8s_nodepool_get nodepool_id=%s.",
+			"Операция обновления %s сообщила о завершении; проверьте версию командой evo k8s nodepool-get %s.",
+			quoteCloud(opID), id,
+		)
+	}
+	return i18n.Tf(
+		"Upgrade operation %s reported done; confirm version with k8s_get cluster_id=%s.",
+		"Операция обновления %s сообщила о завершении; проверьте версию командой evo k8s get %s.",
+		quoteCloud(opID), id,
+	)
 }
 
 func k8sUpgradeAnswer(spec k8sUpgradeTarget, snap k8sUpgradeSnapshot, status, version string) map[string]any {
@@ -326,7 +583,7 @@ func k8sUpgradeAnswer(spec k8sUpgradeTarget, snap k8sUpgradeSnapshot, status, ve
 	if snap.status != "" {
 		ans["state"] = snap.status
 	}
-	if snap.currentVersion != "" && snap.currentVersion != version {
+	if snap.currentVersion != "" && !sameK8sVersion(snap.currentVersion, version) {
 		ans["from_version"] = snap.currentVersion
 	}
 	if snap.phase != "" {
@@ -379,6 +636,9 @@ func k8sUpgradeRefusePhase(spec k8sUpgradeTarget, snap k8sUpgradeSnapshot, opID 
 	if opID != "" {
 		fields["operation_id"] = opID
 	}
+	if spec.isPool && snap.clusterID != "" {
+		fields["cluster_id"] = snap.clusterID
+	}
 	return errAnswer(clierrors.New(clierrors.CodeAPIError,
 		i18n.Tf("the upgrade of %s %s did not succeed (status %s, phase %s)",
 			"обновление %s %s не завершилось успехом (состояние %s, фаза %s)",
@@ -422,6 +682,9 @@ func k8sUpgradeBlockedUnknown(t Tool, spec k8sUpgradeTarget, id string, rec *k8s
 		spec.idArg:    id,
 		"interrupted": interrupted,
 	}
+	if rec.OperationID != "" {
+		out["operation_id"] = rec.OperationID
+	}
 	if snap != nil {
 		if snap.status != "" {
 			out["state"] = snap.status
@@ -432,12 +695,15 @@ func k8sUpgradeBlockedUnknown(t Tool, spec k8sUpgradeTarget, id string, rec *k8s
 		if snap.name != "" {
 			out["name"] = snap.name
 		}
+		if spec.isPool && snap.clusterID != "" {
+			out["cluster_id"] = snap.clusterID
+		}
 	}
 	if readErr != nil {
 		out["cause_reason"] = clierrors.CodeAPIError
 		out["message"] = i18n.Tf(
-			"An earlier %s of %s to %s (started %s) has an unknown outcome, and reading the resource now failed: nothing was sent. Check %s before retrying.",
-			"Исход предыдущего %s для %s до %s (начато %s) неизвестен, а чтение ресурса сейчас не удалось: ничего не отправлено. Проверьте %s перед повтором.",
+			"An earlier %s of %s to %s (started %s) has an unknown outcome, and reading the current status could not complete: nothing was sent. Check %s before retrying.",
+			"Исход предыдущего %s для %s до %s (начато %s) неизвестен, а чтение текущего состояния не удалось: ничего не отправлено. Проверьте %s перед повтором.",
 			spec.tool, id, quoteCloud(rec.TargetVersion), rec.StartedAt.Local().Format("02.01.2006 15:04"), spec.readTool,
 		)
 	} else {
@@ -450,19 +716,39 @@ func k8sUpgradeBlockedUnknown(t Tool, spec k8sUpgradeTarget, id string, rec *k8s
 	return withUntrusted(t.Decl.Untrusted, toJSON(out))
 }
 
+func (r *Registry) requireK8sUpgradePreview(ctx context.Context, spec k8sUpgradeTarget, args map[string]any, eng *engine.Engine, snap k8sUpgradeSnapshot, requestedVersion string, preview Handler) string {
+	_, binding := k8sUpgradePreviewBinding(ctx, spec, eng, snap, requestedVersion)
+	if r.hasPreviewBinding(binding) {
+		return ""
+	}
+	text, _ := preview(ctx, withoutConsent(args))
+	if answerStatus(text) == "confirmation_required" {
+		return text
+	}
+	return ""
+}
+
 // k8sUpgradeReview is the declarative RetryReview hook for k8s_upgrade and
-// k8s_nodepool_upgrade. All Kubernetes upgrade receipt logic lives here,
-// outside gate.go:
-//   - No receipt on disk → ordinary call (stale retry_confirmation refused).
+// k8s_nodepool_upgrade. All Kubernetes upgrade receipt and preview-binding
+// review logic lives here, serialized under the per-target lock:
+//   - Malformed version or 'latest' → USAGE before any HTTP call (0 GET, 0 POST).
+//   - No receipt on disk → stale retry_confirmation refused; confirmed=true
+//     requires a previously shown preview matching the exact transition in this
+//     session, otherwise returns a fresh preview with 0 POST and no intent.
 //   - Receipt on disk → always read the cloud resource first:
-//   - RUNNING at target_version → clear receipt, let planner answer already_upgraded (0 POST).
-//   - UPGRADING to target_version (or active OperationID) → let planner answer upgrading (0 POST).
-//   - ROLLBACK / CANCELLED / failed OperationID → clear receipt, answer API_ERROR (0 POST).
+//   - Terminal error phase (ROLLBACK, CANCELLED, ERROR, FAILED) → API_ERROR
+//     preserving receipt and operation_id, even if card shows target version.
+//   - Known OperationID → verify target ownership and operation state; GET
+//     failure or contradictory done/version keeps receipt & operation_id (0 POST).
+//   - Proven RUNNING at target_version (no error phase) → clear receipt; if
+//     requesting a newer version with confirmed=true, still require preview.
+//   - Proven UPGRADING to target_version → let planner answer upgrading (0 POST).
 //   - Unproven (within visibility window, read failed, foreign key, non-running) →
 //     block strictly with 0 POST and no retry_confirmation token.
-//   - Proven not started after visibility window (RUNNING at from_version, no upgradeInfo) →
-//     require fresh preview + one-use retry_confirmation bound to this call;
-//     0 POST until explicitly redeemed, then exactly 1 POST.
+//   - Proven not started after visibility window (no OperationID, RUNNING at
+//     from_version, no upgradeInfo) → require fresh preview + one-use
+//     retry_confirmation bound to this transition and session; 0 POST until
+//     explicitly redeemed, then exactly 1 POST.
 func k8sUpgradeReview(ctx context.Context, r *Registry, t Tool, args map[string]any, token string, confirmed bool, preview Handler) string {
 	spec, ok := k8sUpgradeTargetOf(t.Name)
 	if !ok {
@@ -474,6 +760,10 @@ func k8sUpgradeReview(ctx context.Context, r *Registry, t Tool, args map[string]
 			return safeRetryStop(false)
 		}
 		return ""
+	}
+	requestedVersion, verErr := validateK8sUpgradeVersionArg(args, spec)
+	if verErr != nil {
+		return errResult(verErr)
 	}
 	root, rooted := r.stateDir()
 	if !rooted {
@@ -487,7 +777,22 @@ func k8sUpgradeReview(ctx context.Context, r *Registry, t Tool, args map[string]
 		if token != "" {
 			return safeRetryStop(false)
 		}
-		return ""
+		if !confirmed {
+			return ""
+		}
+		eng, engErr := r.engineOfProjectCall(ctx, args)
+		if engErr != nil || eng == nil {
+			return ""
+		}
+		cli, _, _, cliErr := r.k8sClient(ctx)
+		if cliErr != nil {
+			return ""
+		}
+		snap, snapErr := readK8sUpgradeSnapshot(ctx, cli, spec, targetID)
+		if snapErr != nil {
+			return ""
+		}
+		return r.requireK8sUpgradePreview(ctx, spec, args, eng, snap, requestedVersion, preview)
 	}
 	eng, err := r.engineOfProjectCall(ctx, args)
 	if err != nil || eng == nil || !rec.sameMaker(eng) {
@@ -495,10 +800,6 @@ func k8sUpgradeReview(ctx context.Context, r *Registry, t Tool, args map[string]
 	}
 	if r.projectBound && rec.ProjectID != "" && callProject(ctx) != "" && projectscope.Canonical(rec.ProjectID) != callProject(ctx) {
 		return safeRetryStop(false)
-	}
-	requestedVersion, verErr := validateK8sUpgradeVersionArg(args, spec)
-	if verErr != nil {
-		return errResult(verErr)
 	}
 	cli, _, _, err := r.k8sClient(ctx)
 	if err != nil {
@@ -512,22 +813,91 @@ func k8sUpgradeReview(ctx context.Context, r *Registry, t Tool, args map[string]
 		}
 		return k8sUpgradeBlockedUnknown(t, spec, targetID, rec, nil, err)
 	}
-	// Proven completed: resource is running on the receipt's target version.
-	if snap.status == poolRunning && snap.currentVersion != "" && snap.currentVersion == rec.TargetVersion {
-		removeK8sUpgradeReceipt(root, t.Name, targetID)
-		return ""
+	// Terminal failure phase always takes precedence over version checks, and
+	// preserves the receipt and known operation_id so contradictory reads do
+	// not turn a rollback/cancellation into a false upgraded or blind retry.
+	if isUpgradeTerminalErrorPhase(snap.phase) {
+		txt, _ := k8sUpgradeRefusePhase(spec, snap, rec.OperationID)
+		return withUntrusted(t.Decl.Untrusted, txt)
 	}
-	// Proven upgrading: check phase and desired version.
-	if snap.status == k8sStatusUpgrading {
-		if isUpgradeRollbackOrCancelled(snap.phase) {
-			txt, _ := k8sUpgradeRefusePhase(spec, snap, rec.OperationID)
+	// Known operation id from an accepted request: always inspect and verify
+	// ownership before treating the upgrade as completed or not started.
+	if rec.OperationID != "" {
+		op, opErr := readK8sUpgradeOp(ctx, cli, rec.OperationID)
+		if opErr != nil || op == nil {
+			if snap.status == k8sStatusUpgrading && (snap.desiredVersion == requestedVersion || (snap.desiredVersion == "" && rec.TargetVersion == requestedVersion)) {
+				return ""
+			}
+			if opErr == nil {
+				opErr = errors.New(i18n.T("empty operation response", "пустой ответ операции"))
+			}
+			return k8sUpgradeBlockedUnknown(t, spec, targetID, rec, &snap, opErr)
+		}
+		if !k8sUpgradeOpMatchesTarget(op, targetID) {
+			return k8sUpgradeBlockedUnknown(t, spec, targetID, rec, &snap, errors.New(i18n.Tf(
+				"operation %s belongs to resource %s, not %s",
+				"операция %s относится к ресурсу %s, а не %s",
+				quoteCloud(rec.OperationID), quoteCloud(op.ResourceID), targetID)))
+		}
+		if !op.Done {
+			if requestedVersion == rec.TargetVersion {
+				return ""
+			}
+			return errResult(clierrors.New(clierrors.CodeUsage,
+				i18n.Tf("%s %s has an upgrade operation %s in progress for %s: wait until it finishes; nothing was sent",
+					"у %s %s выполняется операция обновления %s до %s: дождитесь её завершения; ничего не отправлено",
+					i18n.T(spec.whatEN, spec.whatRU), targetID, quoteCloud(rec.OperationID), quoteCloud(rec.TargetVersion)),
+				i18n.T("Check the operation with k8s_operation.", "Ход операции показывает evo k8s operation <ID операции>.")))
+		}
+		if msg, code, failed := opFailure(op.Error); failed {
+			removeK8sUpgradeReceipt(root, t.Name, targetID)
+			txt, _ := k8sUpgradeRefuseOperationFailed(spec, targetID, rec.OperationID, snap.status, msg, code)
 			return withUntrusted(t.Decl.Untrusted, txt)
 		}
+		// Operation reported done without error: only clear the receipt once the
+		// resource card itself confirms RUNNING at the target version with no
+		// contradictory phase.
+		if snap.status == poolRunning && sameK8sVersion(snap.currentVersion, rec.TargetVersion) && (snap.desiredVersion == "" || sameK8sVersion(snap.desiredVersion, rec.TargetVersion)) {
+			removeK8sUpgradeReceipt(root, t.Name, targetID)
+			if confirmed {
+				return r.requireK8sUpgradePreview(ctx, spec, args, eng, snap, requestedVersion, preview)
+			}
+			return ""
+		}
+		if snap.status == k8sStatusUpgrading {
+			if snap.desiredVersion == requestedVersion || (snap.desiredVersion == "" && rec.TargetVersion == requestedVersion) {
+				return ""
+			}
+			other := firstNonEmptyStr(snap.desiredVersion, rec.TargetVersion)
+			return errResult(clierrors.New(clierrors.CodeUsage,
+				i18n.Tf("%s %s is already upgrading to %s: wait until it finishes before requesting %s; nothing was sent",
+					"%s %s уже обновляется до %s: дождитесь завершения, прежде чем запрашивать %s; ничего не отправлено",
+					i18n.T(spec.whatEN, spec.whatRU), targetID, quoteCloud(other), quoteCloud(requestedVersion)),
+				k8sUpgradeReadHint(spec)))
+		}
+		return k8sUpgradeBlockedUnknown(t, spec, targetID, rec, &snap, errors.New(i18n.Tf(
+			"operation %s reported done, but %s is %s at %s instead of %s",
+			"операция %s сообщила о завершении, но %s в состоянии %s на версии %s вместо %s",
+			quoteCloud(rec.OperationID), i18n.T(spec.whatEN, spec.whatRU), quoteCloud(snap.status), quoteCloud(firstNonEmptyStr(snap.currentVersion, "unknown")), quoteCloud(rec.TargetVersion))))
+	}
+	// Proven completed (no stored operation_id): resource is running on the
+	// receipt's target version with no terminal error phase.
+	if snap.status == poolRunning && sameK8sVersion(snap.currentVersion, rec.TargetVersion) && (snap.desiredVersion == "" || sameK8sVersion(snap.desiredVersion, rec.TargetVersion)) {
+		removeK8sUpgradeReceipt(root, t.Name, targetID)
+		if confirmed {
+			return r.requireK8sUpgradePreview(ctx, spec, args, eng, snap, requestedVersion, preview)
+		}
+		return ""
+	}
+	// Proven upgrading: check desired version.
+	if snap.status == k8sStatusUpgrading {
 		if snap.desiredVersion == requestedVersion || (snap.desiredVersion == "" && rec.TargetVersion == requestedVersion) {
 			if rec.State != k8sUpgradeReceiptAccepted {
 				rec.State = k8sUpgradeReceiptAccepted
 				rec.UpdatedAt = clock.Now()
-				_ = saveK8sUpgradeReceipt(root, *rec)
+				if saveErr := saveK8sUpgradeReceipt(root, *rec); saveErr != nil {
+					return errResult(r.intentWriteError(spec.tool, saveErr))
+				}
 			}
 			return ""
 		}
@@ -537,33 +907,6 @@ func k8sUpgradeReview(ctx context.Context, r *Registry, t Tool, args map[string]
 				"%s %s уже обновляется до %s: дождитесь завершения, прежде чем запрашивать %s; ничего не отправлено",
 				i18n.T(spec.whatEN, spec.whatRU), targetID, quoteCloud(other), quoteCloud(requestedVersion)),
 			k8sUpgradeReadHint(spec)))
-	}
-	// Known operation id from an accepted request: check its state.
-	if rec.OperationID != "" {
-		op, opErr := readK8sUpgradeOp(ctx, cli, rec.OperationID)
-		if opErr == nil && op != nil {
-			if !op.Done {
-				if requestedVersion == rec.TargetVersion {
-					return ""
-				}
-				return errResult(clierrors.New(clierrors.CodeUsage,
-					i18n.Tf("%s %s has an upgrade operation %s in progress for %s: wait until it finishes; nothing was sent",
-						"у %s %s выполняется операция обновления %s до %s: дождитесь её завершения; ничего не отправлено",
-						i18n.T(spec.whatEN, spec.whatRU), targetID, quoteCloud(rec.OperationID), quoteCloud(rec.TargetVersion)),
-					i18n.T("Check the operation with k8s_operation.", "Ход операции показывает evo k8s operation <ID операции>.")))
-			}
-			if msg, code, failed := opFailure(op.Error); failed {
-				removeK8sUpgradeReceipt(root, t.Name, targetID)
-				txt, _ := k8sUpgradeRefuseOperationFailed(spec, targetID, rec.OperationID, snap.status, msg, code)
-				return withUntrusted(t.Decl.Untrusted, txt)
-			}
-		}
-	}
-	// Rollback or cancelled reported in upgradeInfo after returning from UPGRADING.
-	if isUpgradeRollbackOrCancelled(snap.phase) {
-		removeK8sUpgradeReceipt(root, t.Name, targetID)
-		txt, _ := k8sUpgradeRefusePhase(spec, snap, rec.OperationID)
-		return withUntrusted(t.Decl.Untrusted, txt)
 	}
 	age := clock.Now().Sub(rec.StartedAt)
 	provenNotStarted := age >= k8sUpgradeVisibilityWindow &&
@@ -575,23 +918,39 @@ func k8sUpgradeReview(ctx context.Context, r *Registry, t Tool, args map[string]
 	if !provenNotStarted {
 		return k8sUpgradeBlockedUnknown(t, spec, targetID, rec, &snap, nil)
 	}
-	// Proven not started after visibility window: validate the requested version
-	// before asking for a fresh confirmation.
-	if requestedVersion == snap.currentVersion {
-		removeK8sUpgradeReceipt(root, t.Name, targetID)
+	// Querying the already-installed version never deletes the receipt for a
+	// different target version: answer already_upgraded with 0 POST.
+	if sameK8sVersion(requestedVersion, snap.currentVersion) {
 		return ""
 	}
-	if !slices.Contains(snap.availableVersions, requestedVersion) {
-		txt, _ := k8sUpgradeRefuseVersionNotAvailable(spec, snap, requestedVersion)
-		return withUntrusted(t.Decl.Untrusted, txt)
+	if refuseTxt, _, transErr := validateK8sUpgradeTransition(spec, snap, requestedVersion); transErr != nil {
+		return errResult(transErr)
+	} else if refuseTxt != "" {
+		return withUntrusted(t.Decl.Untrusted, refuseTxt)
 	}
 	if !confirmed {
 		token = ""
 	}
-	project := projectscope.Canonical(firstNonEmptyStr(callProject(ctx), rec.ProjectID, eng.Config.ProjectID))
-	fresh, authorized := r.retryDecision(project, makerFingerprint(eng), t.Name, "", spec.idArg+"="+targetID, r.canonArgs(t.Name, args), []string{rec.ID}, token)
+	project := projectscope.Canonical(firstNonEmptyStr(callProject(ctx), rec.ProjectID, snap.projectID, eng.Config.ProjectID))
+	retrySources := []string{
+		rec.ID,
+		"session=" + consentSession(ctx),
+		"from=" + snap.currentVersion,
+		"cluster=" + projectscope.Canonical(snap.clusterID),
+		"cluster_version=" + snap.clusterVersion,
+	}
+	fresh, authorized := r.retryDecision(project, makerFingerprint(eng), t.Name, "", spec.idArg+"="+targetID, r.canonArgs(t.Name, args), retrySources, token)
 	if authorized {
-		return ""
+		_, binding := k8sUpgradePreviewBinding(ctx, spec, eng, snap, requestedVersion)
+		if r.hasPreviewBinding(binding) {
+			if res := k8sUpgradeReservationOf(ctx); res != nil {
+				res.retryAuthorized = true
+			}
+			return ""
+		}
+		// Transition changed since the preview was shown: require a fresh
+		// preview and fresh retry_confirmation without sending anything.
+		fresh, _ = r.retryDecision(project, makerFingerprint(eng), t.Name, "", spec.idArg+"="+targetID, r.canonArgs(t.Name, args), retrySources, "")
 	}
 	out := map[string]any{"status": "confirmation_required"}
 	if text, _ := preview(ctx, withoutConsent(args)); answerStatus(text) == "confirmation_required" {
@@ -644,26 +1003,35 @@ func (s *Registry) planK8sResourceUpgrade(ctx context.Context, args map[string]a
 	if err != nil {
 		return nil, err
 	}
-	// Check active upgrade / rollback before checking availableVersions.
-	if snap.status == k8sStatusUpgrading {
-		if isUpgradeRollbackOrCancelled(snap.phase) {
-			txt, isErr := k8sUpgradeRefusePhase(spec, snap, "")
-			return answered(txt, isErr), nil
-		}
-		var savedOpID string
-		if root, ok := s.stateDir(); ok {
-			if rec, found, rerr := loadK8sUpgradeReceipt(root, spec.tool, id); rerr == nil && found && rec.OperationID != "" && rec.TargetVersion == version {
+	var savedOpID string
+	var savedRec *k8sUpgradeReceipt
+	if root, ok := s.stateDir(); ok {
+		if rec, found, rerr := loadK8sUpgradeReceipt(root, spec.tool, id); rerr == nil && found {
+			savedRec = rec
+			if rec.OperationID != "" && rec.TargetVersion == version {
 				savedOpID = rec.OperationID
 			}
 		}
+	}
+	// Terminal error phase always takes precedence over upgrading/already_upgraded.
+	if isUpgradeTerminalErrorPhase(snap.phase) {
+		opID := savedOpID
+		if opID == "" && savedRec != nil {
+			opID = savedRec.OperationID
+		}
+		txt, isErr := k8sUpgradeRefusePhase(spec, snap, opID)
+		return answered(txt, isErr), nil
+	}
+	// Check active upgrade before checking availableVersions.
+	if snap.status == k8sStatusUpgrading {
 		if snap.desiredVersion == version || (snap.desiredVersion == "" && savedOpID != "") {
 			ans := k8sUpgradeAnswer(spec, snap, "upgrading", version)
 			if savedOpID != "" {
 				ans["operation_id"] = savedOpID
-				ans["next"] = fmt.Sprintf("k8s_operation operation_id=%s shows when the upgrade ends", quoteCloud(savedOpID))
+				ans["next"] = k8sUpgradeOpNext(savedOpID)
 				nextStep(ans, "k8s_operation", map[string]any{"operation_id": savedOpID, "wait_seconds": opWaitMaxSeconds})
 			} else {
-				ans["next"] = fmt.Sprintf("%s %s=%s shows the upgrade progress (%s).", spec.readTool, spec.idArg, id, quoteCloud(snap.status))
+				ans["next"] = k8sUpgradeProgressNext(spec, id, snap.status)
 				nextStep(ans, spec.readTool, map[string]any{spec.idArg: id})
 			}
 			return answered(toJSON(ans), false), nil
@@ -683,20 +1051,14 @@ func (s *Registry) planK8sResourceUpgrade(ctx context.Context, args map[string]a
 	}
 	// Accepted receipt whose operation is still running while resource status
 	// has not switched to UPGRADING yet: return progress with 0 POST.
-	if root, ok := s.stateDir(); ok {
-		if rec, found, rerr := loadK8sUpgradeReceipt(root, spec.tool, id); rerr == nil && found && rec.OperationID != "" && rec.TargetVersion == version {
-			if op, opErr := readK8sUpgradeOp(ctx, cli, rec.OperationID); opErr == nil && op != nil && !op.Done {
-				ans := k8sUpgradeAnswer(spec, snap, "upgrading", version)
-				ans["operation_id"] = rec.OperationID
-				ans["next"] = fmt.Sprintf("k8s_operation operation_id=%s shows when the upgrade ends", quoteCloud(rec.OperationID))
-				nextStep(ans, "k8s_operation", map[string]any{"operation_id": rec.OperationID, "wait_seconds": opWaitMaxSeconds})
-				return answered(toJSON(ans), false), nil
-			}
+	if savedOpID != "" {
+		if op, opErr := readK8sUpgradeOp(ctx, cli, savedOpID); opErr == nil && op != nil && !op.Done && k8sUpgradeOpMatchesTarget(op, id) {
+			ans := k8sUpgradeAnswer(spec, snap, "upgrading", version)
+			ans["operation_id"] = savedOpID
+			ans["next"] = k8sUpgradeOpNext(savedOpID)
+			nextStep(ans, "k8s_operation", map[string]any{"operation_id": savedOpID, "wait_seconds": opWaitMaxSeconds})
+			return answered(toJSON(ans), false), nil
 		}
-	}
-	if isUpgradeRollbackOrCancelled(snap.phase) {
-		txt, isErr := k8sUpgradeRefusePhase(spec, snap, "")
-		return answered(txt, isErr), nil
 	}
 	switch {
 	case poolGoing[snap.status]:
@@ -711,7 +1073,7 @@ func (s *Registry) planK8sResourceUpgrade(ctx context.Context, args map[string]a
 				"%s %s в переходном состоянии %s: дождитесь OBJECT_STATUS_RUNNING перед обновлением; ничего не отправлено",
 				i18n.T(spec.whatEN, spec.whatRU), id, quoteCloud(snap.status)),
 			k8sUpgradeReadHint(spec))
-	case snap.status == poolRunning && snap.currentVersion != "" && snap.currentVersion == version:
+	case snap.status == poolRunning && sameK8sVersion(snap.currentVersion, version):
 		return answered(toJSON(k8sUpgradeAnswer(spec, snap, "already_upgraded", version)), false), nil
 	case snap.status != poolRunning:
 		return nil, clierrors.New(clierrors.CodeUsage,
@@ -720,10 +1082,20 @@ func (s *Registry) planK8sResourceUpgrade(ctx context.Context, args map[string]a
 				i18n.T(spec.whatEN, spec.whatRU), id, quoteCloud(snap.status)),
 			k8sUpgradeReadHint(spec))
 	}
-	if !slices.Contains(snap.availableVersions, version) {
-		txt, isErr := k8sUpgradeRefuseVersionNotAvailable(spec, snap, version)
-		return answered(txt, isErr), nil
+	if refuseTxt, isErr, transErr := validateK8sUpgradeTransition(spec, snap, version); transErr != nil {
+		return nil, transErr
+	} else if refuseTxt != "" {
+		return answered(refuseTxt, isErr), nil
 	}
+
+	eng, engErr := s.engineOfProjectCall(ctx, args)
+	if engErr != nil || eng == nil {
+		if engErr == nil {
+			engErr = clierrors.ProjectRequired()
+		}
+		return nil, engErr
+	}
+	previewSession, previewBinding := k8sUpgradePreviewBinding(ctx, spec, eng, snap, version)
 
 	label := fmt.Sprintf("%s (%s)", quoteCloud(snap.name), id)
 	will := map[string]any{
@@ -766,7 +1138,7 @@ func (s *Registry) planK8sResourceUpgrade(ctx context.Context, args map[string]a
 		i18n.T("upgrade is irreversible: the API has no rollback or cancel request",
 			"обновление необратимо: запроса отката или отмены в API нет"),
 	}
-	if spec.isPool && snap.clusterVersion != "" && snap.clusterVersion != version {
+	if spec.isPool && snap.clusterVersion != "" && !sameK8sVersion(snap.clusterVersion, version) {
 		warnings = append(warnings, i18n.Tf(
 			"cluster control plane is on %s while node pool target is %s: verify cluster/node pool version compatibility",
 			"плоскость управления кластера на версии %s, а целевая версия группы — %s: проверьте совместимость версий кластера и группы",
@@ -783,143 +1155,213 @@ func (s *Registry) planK8sResourceUpgrade(ctx context.Context, args map[string]a
 		"preview": will,
 	}
 
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
-		root, rooted := s.stateDir()
-		if !rooted {
-			return errResult(errNoStateDir()), true
-		}
-		eng, engErr := s.engineOfProjectCall(ctx, args)
-		if engErr != nil || eng == nil {
-			if engErr == nil {
-				engErr = clierrors.ProjectRequired()
+	return &Plan{
+		Preview:        preview,
+		PreviewBinding: previewBinding,
+		PreviewSession: previewSession,
+		Execute: func(ctx context.Context) (string, bool) {
+			res := k8sUpgradeReservationOf(ctx)
+			root, rooted := s.stateDir()
+			if !rooted {
+				return errResult(errNoStateDir()), true
 			}
-			return errResult(engErr), true
-		}
-		now := clock.Now()
-		rec := k8sUpgradeReceipt{
-			ID:             newK8sUpgradeReceiptID(),
-			Tool:           spec.tool,
-			ResourceID:     id,
-			ProjectID:      firstNonEmptyStr(callProject(ctx), snap.projectID, eng.Config.ProjectID),
-			FromVersion:    snap.currentVersion,
-			TargetVersion:  version,
-			Key:            eng.Maker(),
-			KeyFingerprint: makerFingerprint(eng),
-			State:          k8sUpgradeReceiptPending,
-			StartedAt:      now,
-			UpdatedAt:      now,
-		}
-		if err := saveK8sUpgradeReceipt(root, rec); err != nil {
-			return errResult(s.intentWriteError(spec.tool, err)), true
-		}
+			now := clock.Now()
+			rec := k8sUpgradeReceipt{
+				ID:             newK8sUpgradeReceiptID(),
+				Tool:           spec.tool,
+				ResourceID:     id,
+				ProjectID:      firstNonEmptyStr(callProject(ctx), snap.projectID, eng.Config.ProjectID),
+				FromVersion:    snap.currentVersion,
+				TargetVersion:  version,
+				Key:            eng.Maker(),
+				KeyFingerprint: makerFingerprint(eng),
+				State:          k8sUpgradeReceiptPending,
+				StartedAt:      now,
+				UpdatedAt:      now,
+			}
+			var writeErr error
+			if res != nil && res.retryAuthorized {
+				writeErr = saveK8sUpgradeReceipt(root, rec)
+			} else {
+				writeErr = createK8sUpgradeReceiptExclusive(root, rec)
+			}
+			if writeErr != nil {
+				if errors.Is(writeErr, os.ErrExist) {
+					return errResult(clierrors.New(clierrors.CodeUsage,
+						i18n.Tf("%s %s already has an upgrade request in progress; nothing was sent",
+							"для %s %s уже выполняется запрос на обновление; ничего не отправлено",
+							i18n.T(spec.whatEN, spec.whatRU), id),
+						k8sUpgradeReadHint(spec))), true
+				}
+				return errResult(s.intentWriteError(spec.tool, writeErr)), true
+			}
 
-		var op *mk8s.Operation
-		var callErr error
-		if spec.isPool {
-			op, callErr = cli.UpgradeNodePool(ctx, id, version)
-		} else {
-			op, callErr = cli.UpgradeCluster(ctx, id, version)
-		}
-		if callErr != nil || op == nil || op.ID == "" {
-			if callErr != nil && definiteRefusal(callErr) {
-				removeK8sUpgradeReceipt(root, spec.tool, id)
-				return errResult(callErr), true
+			var op *mk8s.Operation
+			var callErr error
+			if spec.isPool {
+				op, callErr = cli.UpgradeNodePool(ctx, id, version)
+			} else {
+				op, callErr = cli.UpgradeCluster(ctx, id, version)
 			}
-			cause := callErr
-			if cause == nil {
-				cause = noID("operation")
-			}
-			return s.k8sUpgradeAmbiguous(ctx, cli, root, spec, id, version, rec, cause)
-		}
-
-		rec.State = k8sUpgradeReceiptAccepted
-		rec.OperationID = op.ID
-		rec.UpdatedAt = clock.Now()
-		_ = saveK8sUpgradeReceipt(root, rec)
-
-		ans := k8sUpgradeAnswer(spec, snap, "upgrading", version)
-		ans["operation_id"] = op.ID
-		m, werr := waitForOpJSON(ctx, upgradeWait, func(ctx context.Context) (map[string]any, error) {
-			o, err := cli.GetOperation(ctx, op.ID)
-			if err != nil {
-				return nil, err
-			}
-			return opToMap(o), nil
-		})
-		if errors.Is(werr, context.Canceled) {
-			return errAnswer(werr, ans), true
-		}
-		if werr == nil && m != nil {
-			if msg, code, failed := opFailure(m["error"]); failed {
-				removeK8sUpgradeReceipt(root, spec.tool, id)
-				return k8sUpgradeRefuseOperationFailed(spec, id, op.ID, snap.status, msg, code)
-			}
-			if done, _ := m["done"].(bool); done {
-				after, aerr := readK8sUpgradeSnapshotFresh(ctx, cli, spec, id)
-				if aerr == nil {
-					if after.status == poolRunning && after.currentVersion == version {
-						removeK8sUpgradeReceipt(root, spec.tool, id)
-						doneAns := k8sUpgradeAnswer(spec, after, "upgraded", version)
-						doneAns["operation_id"] = op.ID
-						return toJSON(doneAns), false
-					}
-					if isUpgradeRollbackOrCancelled(after.phase) || after.status == poolError || (after.status == poolRunning && after.currentVersion != "" && after.currentVersion != version) {
-						removeK8sUpgradeReceipt(root, spec.tool, id)
-						if isUpgradeRollbackOrCancelled(after.phase) {
-							return k8sUpgradeRefusePhase(spec, after, op.ID)
-						}
-						afterLabel := id
-						if after.name != "" {
-							afterLabel = fmt.Sprintf("%s (%s)", quoteCloud(after.name), id)
-						}
-						return errAnswer(clierrors.New(clierrors.CodeAPIError,
-							i18n.Tf("upgrade operation %s finished, but %s %s is in status %s at version %s instead of %s",
-								"операция обновления %s завершилась, но %s %s в состоянии %s на версии %s вместо %s",
-								quoteCloud(op.ID), i18n.T(spec.whatEN, spec.whatRU), afterLabel, quoteCloud(after.status), quoteCloud(after.currentVersion), quoteCloud(version)),
-							k8sUpgradeReadHint(spec)), map[string]any{
-							spec.idArg:     id,
-							"operation_id": op.ID,
-							"state":        after.status,
-							"version":      after.currentVersion,
-						}), true
+			if callErr != nil || op == nil || op.ID == "" || !k8sUpgradeOpMatchesTarget(op, id) {
+				if callErr != nil && definiteRefusal(callErr) {
+					removeK8sUpgradeReceipt(root, spec.tool, id)
+					res.release()
+					return errResult(callErr), true
+				}
+				cause := callErr
+				if cause == nil {
+					if op != nil && op.ID != "" && !k8sUpgradeOpMatchesTarget(op, id) {
+						cause = clierrors.New(clierrors.CodeAPIError,
+							i18n.Tf("upgrade operation %s references resource %s instead of %s",
+								"операция обновления %s относится к ресурсу %s вместо %s",
+								quoteCloud(op.ID), quoteCloud(op.ResourceID), id),
+							k8sUpgradeReadHint(spec))
+					} else {
+						cause = noID("operation")
 					}
 				}
-				ans["next"] = fmt.Sprintf("Upgrade operation %s reported done; confirm version with %s %s=%s.", quoteCloud(op.ID), spec.readTool, spec.idArg, id)
-				nextStep(ans, spec.readTool, map[string]any{spec.idArg: id})
-				return toJSON(ans), false
+				text, isErr := s.k8sUpgradeAmbiguous(ctx, cli, root, spec, id, version, rec, cause)
+				res.release()
+				return text, isErr
 			}
-		}
-		ans["next"] = fmt.Sprintf("k8s_operation operation_id=%s shows when the upgrade ends", quoteCloud(op.ID))
-		nextStep(ans, "k8s_operation", map[string]any{"operation_id": op.ID, "wait_seconds": opWaitMaxSeconds})
-		return toJSON(ans), false
-	}}, nil
+
+			rec.State = k8sUpgradeReceiptAccepted
+			rec.OperationID = op.ID
+			rec.UpdatedAt = clock.Now()
+			saveErr := saveK8sUpgradeReceipt(root, rec)
+			// Release the per-target lock once the POST has been accepted and
+			// the durable receipt is persisted so concurrent callers read op.ID
+			// instead of blocking for the whole wait window.
+			res.release()
+
+			ans := k8sUpgradeAnswer(spec, snap, "upgrading", version)
+			ans["operation_id"] = op.ID
+			if saveErr != nil {
+				ans["next"] = k8sUpgradeOpNext(op.ID)
+				nextStep(ans, "k8s_operation", map[string]any{"operation_id": op.ID, "wait_seconds": opWaitMaxSeconds})
+				ans["receipt_save_error"] = saveErr.Error()
+				return errAnswer(clierrors.Wrap(clierrors.CodeConfigInvalid,
+					i18n.Tf("upgrade request %s was accepted by the cloud, but saving its local receipt did not succeed: track it with k8s_operation and do not retry blindly",
+						"запрос на обновление %s принят облаком, но сохранить локальную квитанцию не удалось: отслеживайте его через evo k8s operation и не повторяйте запуск вслепую",
+						quoteCloud(op.ID)),
+					i18n.T("Check write access to the state directory and monitor the operation with k8s_operation.",
+						"Проверьте права записи в каталог состояния и отслеживайте операцию командой evo k8s operation."),
+					saveErr), ans), true
+			}
+
+			m, werr := waitForOpJSON(ctx, upgradeWait, func(ctx context.Context) (map[string]any, error) {
+				o, err := cli.GetOperation(ctx, op.ID)
+				if err != nil {
+					return nil, err
+				}
+				return opToMap(o), nil
+			})
+			if errors.Is(werr, context.Canceled) {
+				return errAnswer(werr, ans), true
+			}
+			if werr == nil && m != nil {
+				if resID := stringArg(m, "resourceId"); resID != "" && projectscope.Canonical(resID) != projectscope.Canonical(id) {
+					return errAnswer(clierrors.New(clierrors.CodeAPIError,
+						i18n.Tf("upgrade operation %s belongs to resource %s, not %s",
+							"операция обновления %s относится к ресурсу %s, а не %s",
+							quoteCloud(op.ID), quoteCloud(resID), id),
+						k8sUpgradeReadHint(spec)), ans), true
+				}
+				if msg, code, failed := opFailure(m["error"]); failed {
+					removeK8sUpgradeReceipt(root, spec.tool, id)
+					return k8sUpgradeRefuseOperationFailed(spec, id, op.ID, snap.status, msg, code)
+				}
+				if done, _ := m["done"].(bool); done {
+					after, aerr := readK8sUpgradeSnapshotFresh(ctx, cli, spec, id)
+					if aerr == nil {
+						// Terminal error phase takes priority over version checks,
+						// and keeps the receipt & operation_id on contradictory reads.
+						if isUpgradeTerminalErrorPhase(after.phase) {
+							return k8sUpgradeRefusePhase(spec, after, op.ID)
+						}
+						if after.status == poolRunning && sameK8sVersion(after.currentVersion, version) && (after.desiredVersion == "" || sameK8sVersion(after.desiredVersion, version)) {
+							removeK8sUpgradeReceipt(root, spec.tool, id)
+							doneAns := k8sUpgradeAnswer(spec, after, "upgraded", version)
+							doneAns["operation_id"] = op.ID
+							return toJSON(doneAns), false
+						}
+						if after.status == poolError || (after.status == poolRunning && after.currentVersion != "" && !sameK8sVersion(after.currentVersion, version)) {
+							// Keep the receipt & operation_id: a single read after done
+							// showing error or the old version must not erase the known
+							// operation handle or unlock a blind resend.
+							afterLabel := id
+							if after.name != "" {
+								afterLabel = fmt.Sprintf("%s (%s)", quoteCloud(after.name), id)
+							}
+							fields := map[string]any{
+								spec.idArg:     id,
+								"operation_id": op.ID,
+								"state":        after.status,
+								"version":      after.currentVersion,
+							}
+							if spec.isPool && after.clusterID != "" {
+								fields["cluster_id"] = after.clusterID
+							}
+							return errAnswer(clierrors.New(clierrors.CodeAPIError,
+								i18n.Tf("upgrade operation %s finished, but %s %s is in status %s at version %s instead of %s",
+									"операция обновления %s завершилась, но %s %s в состоянии %s на версии %s вместо %s",
+									quoteCloud(op.ID), i18n.T(spec.whatEN, spec.whatRU), afterLabel, quoteCloud(after.status), quoteCloud(after.currentVersion), quoteCloud(version)),
+								k8sUpgradeReadHint(spec)), fields), true
+						}
+					}
+					ans["next"] = k8sUpgradeDoneConfirmNext(spec, op.ID, id)
+					nextStep(ans, spec.readTool, map[string]any{spec.idArg: id})
+					return toJSON(ans), false
+				}
+			}
+			ans["next"] = k8sUpgradeOpNext(op.ID)
+			nextStep(ans, "k8s_operation", map[string]any{"operation_id": op.ID, "wait_seconds": opWaitMaxSeconds})
+			return toJSON(ans), false
+		},
+	}, nil
 }
 
 func (s *Registry) k8sUpgradeAmbiguous(ctx context.Context, cli *mk8s.Client, root string, spec k8sUpgradeTarget, id, version string, rec k8sUpgradeReceipt, cause error) (string, bool) {
 	if ctx.Err() == nil {
 		if nowSnap, err := readK8sUpgradeSnapshotFresh(ctx, cli, spec, id); err == nil {
-			if nowSnap.status == poolRunning && nowSnap.currentVersion == version {
+			if isUpgradeTerminalErrorPhase(nowSnap.phase) {
+				rec.State = k8sUpgradeReceiptUnknown
+				rec.UpdatedAt = clock.Now()
+				rec.LastHTTPStatus = apiStatus(cause)
+				rec.LastError = cause.Error()
+				if saveErr := saveK8sUpgradeReceipt(root, rec); saveErr != nil {
+					txt, _ := k8sUpgradeRefusePhase(spec, nowSnap, rec.OperationID)
+					var m map[string]any
+					if json.Unmarshal([]byte(txt), &m) == nil {
+						m["receipt_save_error"] = saveErr.Error()
+						return toJSON(m), true
+					}
+					return txt, true
+				}
+				return k8sUpgradeRefusePhase(spec, nowSnap, rec.OperationID)
+			}
+			if nowSnap.status == poolRunning && sameK8sVersion(nowSnap.currentVersion, version) && (nowSnap.desiredVersion == "" || sameK8sVersion(nowSnap.desiredVersion, version)) {
 				removeK8sUpgradeReceipt(root, spec.tool, id)
 				return toJSON(k8sUpgradeAnswer(spec, nowSnap, "upgraded", version)), false
 			}
 			if nowSnap.status == k8sStatusUpgrading {
-				if isUpgradeRollbackOrCancelled(nowSnap.phase) {
-					removeK8sUpgradeReceipt(root, spec.tool, id)
-					return k8sUpgradeRefusePhase(spec, nowSnap, "")
-				}
-				if nowSnap.desiredVersion == "" || nowSnap.desiredVersion == version {
+				if nowSnap.desiredVersion == "" || sameK8sVersion(nowSnap.desiredVersion, version) {
 					rec.State = k8sUpgradeReceiptAccepted
 					rec.UpdatedAt = clock.Now()
-					_ = saveK8sUpgradeReceipt(root, rec)
+					saveErr := saveK8sUpgradeReceipt(root, rec)
 					ans := k8sUpgradeAnswer(spec, nowSnap, "upgrading", version)
-					ans["next"] = fmt.Sprintf("%s %s=%s shows the upgrade progress (%s).", spec.readTool, spec.idArg, id, quoteCloud(nowSnap.status))
+					ans["next"] = k8sUpgradeProgressNext(spec, id, nowSnap.status)
 					nextStep(ans, spec.readTool, map[string]any{spec.idArg: id})
+					if saveErr != nil {
+						ans["receipt_save_error"] = saveErr.Error()
+						return errAnswer(clierrors.Wrap(clierrors.CodeConfigInvalid,
+							i18n.T("upgrade is in progress in the cloud, but updating the local receipt failed",
+								"обновление идёт в облаке, но обновить локальную квитанцию не удалось"),
+							k8sUpgradeReadHint(spec), saveErr), ans), true
+					}
 					return toJSON(ans), false
 				}
-			}
-			if isUpgradeRollbackOrCancelled(nowSnap.phase) {
-				removeK8sUpgradeReceipt(root, spec.tool, id)
-				return k8sUpgradeRefusePhase(spec, nowSnap, "")
 			}
 		}
 	}
@@ -927,11 +1369,18 @@ func (s *Registry) k8sUpgradeAmbiguous(ctx context.Context, cli *mk8s.Client, ro
 	rec.UpdatedAt = clock.Now()
 	rec.LastHTTPStatus = apiStatus(cause)
 	rec.LastError = cause.Error()
-	_ = saveK8sUpgradeReceipt(root, rec)
-	return errAnswer(cause, map[string]any{
+	fields := map[string]any{
 		spec.idArg:  id,
 		"version":   version,
 		"outcome":   "unknown",
 		"read_tool": spec.readTool,
-	}), true
+	}
+	if saveErr := saveK8sUpgradeReceipt(root, rec); saveErr != nil {
+		fields["receipt_save_error"] = saveErr.Error()
+		fields["warning"] = i18n.T(
+			"local upgrade receipt could not be updated after the ambiguous response; check the cloud resource before retrying",
+			"не удалось обновить локальную квитанцию обновления после неоднозначного ответа; проверьте ресурс в облаке перед повтором",
+		)
+	}
+	return errAnswer(cause, fields), true
 }

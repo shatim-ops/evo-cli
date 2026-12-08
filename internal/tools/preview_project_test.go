@@ -94,7 +94,7 @@ var previewCalls = map[string]map[string]any{
 	// the status of the pool.
 	"k8s_nodepool_scale":   {"count": 1},
 	"k8s_upgrade":          {"version": "v1.32.1"},
-	"k8s_nodepool_upgrade": {"version": "v1.32.1"},
+	"k8s_nodepool_upgrade": {"version": "v1.31.4"},
 	"pg_db_delete":         {"name": ownerChild},
 	"pg_user_delete":       {"name": ownerChild},
 	"vpc_route_delete":     {"route_id": ownerRoute},

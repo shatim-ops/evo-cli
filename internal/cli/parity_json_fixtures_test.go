@@ -347,7 +347,9 @@ func (f *jsonFake) answer(r *http.Request) *http.Response {
 			f.mu.Lock()
 			f.k8sClusterUpgraded = true
 			f.mu.Unlock()
-			return write(jsonOp)
+			return write(`{"id":"` + addonClusterID + `","resourceId":"` + addonClusterID + `","done":true}`)
+		case p == "/v3/operations/"+addonClusterID && get:
+			return write(`{"id":"` + addonClusterID + `","resourceId":"` + addonClusterID + `","done":true}`)
 		case p == "/v3/nodePools/"+parityVM && get:
 			f.mu.Lock()
 			upgraded := f.k8sPoolUpgraded

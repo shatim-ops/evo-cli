@@ -356,6 +356,12 @@ func runJSONCase(t *testing.T, c jsonCase, w parityWorld, fake *jsonFake) jsonRu
 	flagJSON, flagDryRun, flagYes = false, false, false
 	tl, _ := newRegistry().Lookup(c.tool.Name)
 	r.text, r.isErr = tl.Handler(context.Background(), args)
+	if (c.tool.Name == "k8s_upgrade" || c.tool.Name == "k8s_nodepool_upgrade") && parseObject(r.text)["status"] == "confirmation_required" {
+		if len(takeWrites()) != 0 {
+			t.Fatalf("%s: first confirmed=true without preview wrote to the cloud", c.tool.Name)
+		}
+		r.text, r.isErr = tl.Handler(context.Background(), args)
+	}
 	r.toolWrites = takeWrites()
 	done()
 	// What the command or the tool recorded (deploy writes the state) is
