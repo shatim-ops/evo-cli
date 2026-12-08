@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/output"
@@ -210,5 +211,147 @@ func TestAssignFloatingIP_AfterAYesAnotherName(t *testing.T) {
 	}
 	if len(sf.LostFloatingIPs) != 1 {
 		t.Fatalf("marks %+v; want the first address's kept", sf.LostFloatingIPs)
+	}
+}
+
+func previewParamString(t *testing.T, p *CreatePreview, key string) string {
+	t.Helper()
+	if p == nil {
+		t.Fatal("nil CreatePreview")
+	}
+	for _, param := range p.Params {
+		if param.Key == key {
+			s, _ := param.Value.(string)
+			return s
+		}
+	}
+	t.Fatalf("preview missing param %q: %+v", key, p.Params)
+	return ""
+}
+
+// With a lost-FIP mark on the base name, DeployPreview at second t and Deploy
+// at second t+1 use the exact same floating IP name, and IsBootFIPOf/IsEvoFIPOf
+// recognize it.
+func TestDeploy_PreviewAndCreateMatchWithLostMarkAcrossSeconds(t *testing.T) {
+	origNow := clock.Now
+	t.Cleanup(func() { clock.Now = origNow })
+
+	var calls fipCalls
+	cloud := &mockCloudAPI{createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+		calls.record(req)
+		return &provision.FloatingIP{ID: "fip-2", Name: req.Name, IPAddress: "203.0.113.10", State: "available"}, nil
+	}}
+	eng, dir := newTestEngine(t, cloud, newMockDeployer())
+	opts := newDeployOpts(t, dir)
+	eng.Config.ComposeFile = opts.ComposeFile
+	eng.Config.ProjectName = "demo"
+	vmName := vmNameFor("demo")
+	base := provision.DefaultBootFIPName(vmName)
+
+	sf := &state.File{}
+	floatingip.Note(sf, state.LostFloatingIP{
+		Name:      base,
+		Attempt:   "evo-fip-lost",
+		ProjectID: eng.Config.ProjectID,
+		VMName:    vmName,
+		Answered:  true,
+	})
+	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+		t.Fatal(err)
+	}
+
+	t1 := time.Unix(1792000100, 0)
+	clock.Now = func() time.Time { return t1 }
+	preview, err := eng.DeployPreview(context.Background(), "")
+	if err != nil {
+		t.Fatalf("DeployPreview: %v", err)
+	}
+	previewName := previewParamString(t, preview, "floating_ip_name")
+	if previewName == "" || previewName == base {
+		t.Fatalf("preview floating_ip_name = %q, want a distinct fallback from %q", previewName, base)
+	}
+
+	clock.Now = func() time.Time { return t1.Add(time.Second) }
+	if err := eng.Deploy(context.Background(), opts); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	if len(calls.reqs) != 1 {
+		t.Fatalf("CreateFloatingIP called %d times, want 1", len(calls.reqs))
+	}
+	got := calls.reqs[0].Name
+	if got != previewName {
+		t.Fatalf("CreateFloatingIP Name = %q, want preview floating_ip_name %q", got, previewName)
+	}
+	if !provision.IsBootFIPOf(got, vmName) || !provision.IsEvoFIPOf(got, "", vmName) {
+		t.Fatalf("created name %q not recognized for VM %q", got, vmName)
+	}
+}
+
+// When the upfront boot FIP reserve is refused and deploy falls back to
+// giveFloatingIP after VM boot, the after-boot CreateFloatingIP still uses
+// the floating_ip_name announced in DeployPreview (and passes IsBootFIPOf /
+// IsEvoFIPOf), both with and without an existing lost-FIP mark.
+func TestDeploy_BootFIPRefused_FallbackUsesPreviewName(t *testing.T) {
+	origNow := clock.Now
+	t.Cleanup(func() { clock.Now = origNow })
+
+	for _, withMark := range []bool{false, true} {
+		name := "clean"
+		if withMark {
+			name = "with_lost_mark"
+		}
+		t.Run(name, func(t *testing.T) {
+			var calls fipCalls
+			cloud := &mockCloudAPI{createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+				if calls.record(req) == 1 {
+					return nil, clerrors.Wrap(clerrors.CodeAPIError, "bad request", "", &provision.StatusError{Status: 400, Body: "bad"})
+				}
+				return &provision.FloatingIP{ID: "fip-late", Name: req.Name, IPAddress: "203.0.113.11", State: "in_use"}, nil
+			}}
+			eng, dir := newTestEngine(t, cloud, newMockDeployer())
+			opts := newDeployOpts(t, dir)
+			eng.Config.ComposeFile = opts.ComposeFile
+			eng.Config.ProjectName = "demo"
+			vmName := vmNameFor("demo")
+			base := provision.DefaultBootFIPName(vmName)
+
+			if withMark {
+				sf := &state.File{}
+				floatingip.Note(sf, state.LostFloatingIP{
+					Name:      base,
+					Attempt:   "evo-fip-lost",
+					ProjectID: eng.Config.ProjectID,
+					VMName:    vmName,
+					Answered:  true,
+				})
+				if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			t1 := time.Unix(1792000200, 0)
+			clock.Now = func() time.Time { return t1 }
+			preview, err := eng.DeployPreview(context.Background(), "")
+			if err != nil {
+				t.Fatalf("DeployPreview: %v", err)
+			}
+			previewName := previewParamString(t, preview, "floating_ip_name")
+
+			clock.Now = func() time.Time { return t1.Add(time.Second) }
+			if err := eng.Deploy(context.Background(), opts); err != nil {
+				t.Fatalf("Deploy: %v", err)
+			}
+			if len(calls.reqs) != 2 {
+				t.Fatalf("CreateFloatingIP called %d times, want 2 (refused upfront + after-boot)", len(calls.reqs))
+			}
+			for i, req := range calls.reqs {
+				if req.Name != previewName {
+					t.Fatalf("CreateFloatingIP[%d].Name = %q, want preview floating_ip_name %q", i, req.Name, previewName)
+				}
+				if !provision.IsBootFIPOf(req.Name, vmName) || !provision.IsEvoFIPOf(req.Name, "", vmName) {
+					t.Fatalf("CreateFloatingIP[%d].Name = %q not recognized for VM %q", i, req.Name, vmName)
+				}
+			}
+		})
 	}
 }

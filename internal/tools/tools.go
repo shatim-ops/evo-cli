@@ -2863,8 +2863,12 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					// The FIP made after boot is recorded too, so destroy
 					// releases it even when attaching it failed.
 					var ip, id string
+					fipBase := ""
+					if adopted == nil {
+						fipBase = provision.DefaultBootFIPName(vmName)
+					}
 					err, werr := withProvisionAddressMarks(readCtx, statePath, func(sf *state.File) (err error) {
-						ip, id, err = eng.AssignFloatingIP(readCtx, vm.ID, vmName, projectID, region, sf)
+						ip, id, err = eng.AssignFloatingIPNamed(readCtx, vm.ID, vmName, fipBase, projectID, region, sf)
 						return err
 					})
 					if _, lost := floatingip.AsLost(err); lost {

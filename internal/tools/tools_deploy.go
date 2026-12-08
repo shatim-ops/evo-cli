@@ -669,7 +669,7 @@ func populatePlanState(eng *engine.Engine, plan *deployplan.Plan) {
 	if sf := eng.DeploymentView; sf != nil {
 		plan.Owned = folderVMs(eng)
 		plan.LostFIPs = floatingip.Of(sf, plan.ProjectID, plan.VM.Name, "")
-		plan.FloatingIPName = floatingip.NameFor(sf, plan.ProjectID, provision.FitName(plan.VM.Name, "-fip"), clock.Now())
+		plan.FloatingIPName = floatingip.NameFor(sf, plan.ProjectID, provision.FitName(plan.VM.Name, "-fip"))
 		return
 	}
 	// Only the folder's own VM is adopted (D73).
@@ -678,7 +678,7 @@ func populatePlanState(eng *engine.Engine, plan *deployplan.Plan) {
 	// the new one bears another name («Риск», conclusion 205).
 	if sf, err := state.Read(state.DefaultPath(eng.StateDir)); err == nil {
 		plan.LostFIPs = floatingip.Of(sf, plan.ProjectID, plan.VM.Name, "")
-		plan.FloatingIPName = floatingip.NameFor(sf, plan.ProjectID, provision.FitName(plan.VM.Name, "-fip"), clock.Now())
+		plan.FloatingIPName = floatingip.NameFor(sf, plan.ProjectID, provision.FitName(plan.VM.Name, "-fip"))
 	}
 }
 

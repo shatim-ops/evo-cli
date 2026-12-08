@@ -11,7 +11,6 @@ import (
 	"io"
 	"path/filepath"
 
-	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/compose"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -152,7 +151,7 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 	if e.DeploymentView != nil {
 		receiptProject = projectscope.Canonical(cfg.ProjectID)
 	}
-	p.Add("floating_ip_name", floatingip.NameFor(sf, receiptProject, provision.DefaultBootFIPName(p.Name), clock.Now()))
+	p.Add("floating_ip_name", floatingip.NameFor(sf, receiptProject, provision.DefaultBootFIPName(p.Name)))
 	// The flavor deploy takes (resolveFlavor): the one given, else the
 	// smallest that fits the compose file's services.
 	pick := func(flavors []*provision.Flavor) (string, error) {

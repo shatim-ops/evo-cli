@@ -19,7 +19,6 @@ import (
 	"crypto/rand"
 	stderrors "errors"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -447,14 +446,15 @@ func releaseVerified(ctx context.Context, cloud provision.CloudAPI, m state.Lost
 	return nil
 }
 
-// NameFor is the name a create of an address for a VM gives it: base, or —
-// when a mark of the project already holds base (a person said yes to one
-// more while the first may still come) — base with the time after it, so
-// two addresses never bear one name and each mark finds only its own
-// («Риск», conclusion 205).
-func NameFor(sf *state.File, projectID, base string, now time.Time) string {
+// NameFor is the deterministic name a create of an address for a VM gives
+// it: base, or — when a mark of the project already holds base (a person
+// said yes to one more while the first may still come) — the first free
+// numbered variant of base (provision.NextFIPName), so two addresses never
+// bear one name, each mark finds only its own («Риск», conclusion 205),
+// and preview and confirmed create agree across clock ticks.
+func NameFor(sf *state.File, projectID, base string) string {
 	name := base
-	for n := 0; sf != nil; n++ {
+	for n := 1; sf != nil; n++ {
 		used := false
 		for _, m := range sf.LostFloatingIPs {
 			if m.ProjectID == projectID && m.Name == name {
@@ -465,11 +465,7 @@ func NameFor(sf *state.File, projectID, base string, now time.Time) string {
 		if !used {
 			break
 		}
-		suffix := "-" + strconv.FormatInt(now.Unix(), 36)
-		if n > 0 {
-			suffix += "-" + strconv.Itoa(n)
-		}
-		name = provision.FitName(base, suffix)
+		name = provision.NextFIPName(base, n)
 	}
 	return name
 }

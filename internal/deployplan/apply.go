@@ -789,7 +789,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			*lostMark = state.LostFloatingIP{Name: x.Name, Attempt: x.Description, ID: x.ID}
 		}
 	} else {
-		x = floatingip.Find(ctx, cloud, plan.ProjectID, provision.FitName(plan.VM.Name, "-fip"), func(f provision.FloatingIP) bool {
+		x = floatingip.Find(ctx, cloud, plan.ProjectID, name, func(f provision.FloatingIP) bool {
 			return f.BoundTo(vmID) || f.BoundTo(ifaceID)
 		})
 	}

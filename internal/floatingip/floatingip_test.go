@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -269,12 +270,80 @@ func TestRelease_KeepsUnlistedAttemptThroughRepeatedDestroy(t *testing.T) {
 // the mark, so each mark finds only its own.
 func TestNameFor_AnotherNameAfterAYes(t *testing.T) {
 	sf := &state.File{}
-	if got := NameFor(sf, "p", "fip-vm-1", time.Unix(100, 0)); got != "fip-vm-1" {
+	if got := NameFor(sf, "p", "fip-vm-1"); got != "fip-vm-1" {
 		t.Fatalf("no mark: %s", got)
 	}
 	Note(sf, state.LostFloatingIP{Name: "fip-vm-1", ProjectID: "p", Answered: true})
-	if got := NameFor(sf, "p", "fip-vm-1", time.Unix(100, 0)); got == "fip-vm-1" || !strings.HasPrefix(got, "fip-vm-1-") {
+	if got := NameFor(sf, "p", "fip-vm-1"); got == "fip-vm-1" || !strings.HasPrefix(got, "fip-vm-1-") {
 		t.Fatalf("with the mark: %s, want another name", got)
+	}
+}
+
+// With a lost-FIP mark on the base name, NameFor is a pure function of the
+// mark set: adjacent seconds yield the exact same name, and IsBootFIPOf /
+// IsEvoFIPOf still recognize it.
+func TestNameFor_DeterministicAcrossSecondsAndRecognized(t *testing.T) {
+	origNow := clock.Now
+	t.Cleanup(func() { clock.Now = origNow })
+
+	long := "evo-" + strings.Repeat("a", 59)
+	t1 := time.Unix(1792000000, 0)
+	t2 := t1.Add(time.Second)
+
+	for _, tc := range []struct {
+		name     string
+		vm       string
+		base     string
+		wantBoot bool
+	}{
+		{"boot-short", "web", provision.DefaultBootFIPName("web"), true},
+		{"boot-long", long, provision.DefaultBootFIPName(long), true},
+		{"plan-short", "web", provision.FitName("web", "-fip"), false},
+		{"plan-long", long, provision.FitName(long, "-fip"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sf := &state.File{}
+			Note(sf, state.LostFloatingIP{Name: tc.base, ProjectID: "p", VMName: tc.vm, Answered: true})
+
+			clock.Now = func() time.Time { return t1 }
+			first := NameFor(sf, "p", tc.base)
+			clock.Now = func() time.Time { return t2 }
+			second := NameFor(sf, "p", tc.base)
+
+			if first != second {
+				t.Fatalf("NameFor drifted across seconds: %q vs %q", first, second)
+			}
+			if first == tc.base {
+				t.Fatalf("NameFor reused marked base %q", tc.base)
+			}
+			if tc.wantBoot && !provision.IsBootFIPOf(first, tc.vm) {
+				t.Fatalf("IsBootFIPOf(%q, %q) = false, want true", first, tc.vm)
+			}
+			if !provision.IsEvoFIPOf(first, "", tc.vm) {
+				t.Fatalf("IsEvoFIPOf(%q, %q, %q) = false, want true", first, "", tc.vm)
+			}
+
+			// A second mark advances deterministically regardless of slice order.
+			sfForward := &state.File{LostFloatingIPs: []state.LostFloatingIP{
+				{Name: tc.base, ProjectID: "p", VMName: tc.vm, Answered: true},
+				{Name: first, ProjectID: "p", VMName: tc.vm, Answered: true},
+			}}
+			sfReverse := &state.File{LostFloatingIPs: []state.LostFloatingIP{
+				{Name: first, ProjectID: "p", VMName: tc.vm, Answered: true},
+				{Name: tc.base, ProjectID: "p", VMName: tc.vm, Answered: true},
+			}}
+			nextFwd := NameFor(sfForward, "p", tc.base)
+			nextRev := NameFor(sfReverse, "p", tc.base)
+			if nextFwd != nextRev || nextFwd == tc.base || nextFwd == first {
+				t.Fatalf("second fallback: fwd=%q rev=%q (base=%q first=%q)", nextFwd, nextRev, tc.base, first)
+			}
+			if tc.wantBoot && !provision.IsBootFIPOf(nextFwd, tc.vm) {
+				t.Fatalf("IsBootFIPOf(%q, %q) = false, want true", nextFwd, tc.vm)
+			}
+			if !provision.IsEvoFIPOf(nextFwd, "", tc.vm) {
+				t.Fatalf("IsEvoFIPOf(%q, %q, %q) = false, want true", nextFwd, "", tc.vm)
+			}
+		})
 	}
 }
 

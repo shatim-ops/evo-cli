@@ -7,9 +7,14 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -102,4 +107,113 @@ func firstWrite(t *testing.T, c faultMatrixCase, call string) int {
 	}
 	t.Fatalf("a clean %s makes no %s", c.tool, call)
 	return 0
+}
+
+// With a lost-FIP mark on the base name, preview at second t and confirmed
+// create at second t+1 must agree on the exact floating IP name, and
+// IsBootFIPOf (for provision) / IsEvoFIPOf (for provision and deploy_apply)
+// must recognize that name.
+func TestPreviewFloatingIPName_MatchesConfirmedCreateAcrossSeconds(t *testing.T) {
+	origNow := clock.Now
+	t.Cleanup(func() { clock.Now = origNow })
+
+	cases := []struct {
+		tool     string
+		vmName   string
+		base     string
+		wantBoot bool
+	}{
+		{"provision", "web", provision.DefaultBootFIPName("web"), true},
+		{"deploy_apply", "web", provision.FitName("web", "-fip"), false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.tool, func(t *testing.T) {
+			var c faultMatrixCase
+			for _, m := range faultMatrixCases {
+				if m.tool == tc.tool {
+					c = m
+					break
+				}
+			}
+			if c.tool == "" {
+				t.Fatalf("no faultMatrixCase for %s", tc.tool)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			w, r, dir := c.world(t, cancel)
+			cloud, ok := w.(computeWorld)
+			if !ok {
+				t.Fatalf("world is %T, want computeWorld", w)
+			}
+
+			sf := &state.File{}
+			floatingip.Note(sf, state.LostFloatingIP{
+				Name:        tc.base,
+				Attempt:     "evo-fip-lost",
+				ProjectID:   faultProject,
+				VMName:      tc.vmName,
+				RequestedAt: time.Unix(1792000000, 0),
+				Answered:    true,
+			})
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			previewArgs := maps.Clone(c.args)
+			delete(previewArgs, "confirmed")
+
+			t1 := time.Unix(1792000300, 0)
+			clock.Now = func() time.Time { return t1 }
+			prevText, _ := r.handlers[tc.tool](ctx, previewArgs)
+			var prev struct {
+				Status  string `json:"status"`
+				Preview struct {
+					Params []struct {
+						Key   string `json:"key"`
+						Value any    `json:"value"`
+					} `json:"params"`
+				} `json:"preview"`
+			}
+			if err := json.Unmarshal([]byte(prevText), &prev); err != nil {
+				t.Fatalf("unmarshal preview: %v (%s)", err, prevText)
+			}
+			if prev.Status != "confirmation_required" {
+				t.Fatalf("preview status = %q, want confirmation_required: %s", prev.Status, prevText)
+			}
+			previewName := ""
+			for _, p := range prev.Preview.Params {
+				if p.Key == "floating_ip_name" {
+					previewName, _ = p.Value.(string)
+					break
+				}
+			}
+			if previewName == "" || previewName == tc.base {
+				t.Fatalf("preview floating_ip_name = %q, want distinct fallback from %q (preview: %s)", previewName, tc.base, prevText)
+			}
+
+			clock.Now = func() time.Time { return t1.Add(time.Second) }
+			doneText, isErr := r.handlers[tc.tool](ctx, c.args)
+			if isErr {
+				t.Fatalf("confirmed call error: %s", doneText)
+			}
+			cloud.mu.Lock()
+			fips := append([]faultFIP(nil), cloud.fips...)
+			cloud.mu.Unlock()
+			if len(fips) != 1 {
+				t.Fatalf("created %d floating IPs (%+v), want 1", len(fips), fips)
+			}
+			createdName := fips[0].Name
+			if createdName != previewName {
+				t.Fatalf("CreateFloatingIP.Name = %q, want preview floating_ip_name %q", createdName, previewName)
+			}
+			if tc.wantBoot && !provision.IsBootFIPOf(createdName, tc.vmName) {
+				t.Fatalf("IsBootFIPOf(%q, %q) = false, want true", createdName, tc.vmName)
+			}
+			if !provision.IsEvoFIPOf(createdName, "", tc.vmName) {
+				t.Fatalf("IsEvoFIPOf(%q, %q, %q) = false, want true", createdName, "", tc.vmName)
+			}
+		})
+	}
 }

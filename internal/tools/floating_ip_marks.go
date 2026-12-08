@@ -12,7 +12,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -107,7 +106,7 @@ func plannedFloatingIPName(ctx context.Context, eng *engine.Engine, projectID, b
 			sf = addressProjectView(sf, project)
 		}
 	}
-	return floatingip.NameFor(sf, projectID, base, clock.Now())
+	return floatingip.NameFor(sf, projectID, base)
 }
 
 // addressAsked is the question a call that would reserve a floating IP

@@ -110,6 +110,63 @@ func DefaultBootFIPName(vmName string) string {
 	return BootFIPPrefix(vmName) + "boot"
 }
 
+// NextFIPName returns the deterministic n-th fallback name (n >= 1) when
+// base is already held by a lost-address receipt.
+//
+// For a DefaultBootFIPName ("fip-<vm>-boot"), the index is appended in
+// base-36 without a hyphen within bootFIPStampLen so IsBootFIPOf and
+// IsEvoFIPOf still recognize the address. For any other base ("<vm>-fip",
+// "fip-<vm id>"), "-<n>" is fitted within MaxNameLen and recognized by
+// IsEvoFIPOf.
+func NextFIPName(base string, n int) string {
+	if n <= 0 {
+		return base
+	}
+	if prefix, ok := bootFIPBasePrefix(base); ok {
+		tag := strconv.FormatInt(int64(n), 36)
+		if len("boot")+len(tag) <= bootFIPStampLen {
+			return prefix + "boot" + tag
+		}
+		if len(tag) <= bootFIPStampLen {
+			return prefix + tag
+		}
+	}
+	return FitName(base, "-"+strconv.Itoa(n))
+}
+
+func bootFIPBasePrefix(base string) (string, bool) {
+	if !strings.HasPrefix(base, "fip-") || !strings.HasSuffix(base, "-boot") || len(base) <= len("fip-")+len("-boot") {
+		return "", false
+	}
+	prefix := strings.TrimSuffix(base, "boot")
+	if len(prefix)+bootFIPStampLen > MaxNameLen {
+		return "", false
+	}
+	return prefix, true
+}
+
+// isNumberedVariant reports whether fipName is base or FitName(base, "-<n>")
+// for a positive decimal integer n (no leading zero).
+func isNumberedVariant(fipName, base string) bool {
+	if fipName == base {
+		return true
+	}
+	i := strings.LastIndexByte(fipName, '-')
+	if i <= 0 || i == len(fipName)-1 {
+		return false
+	}
+	n := fipName[i+1:]
+	if len(n) > bootFIPStampLen || n[0] < '1' || n[0] > '9' {
+		return false
+	}
+	for _, c := range n[1:] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return fipName == FitName(base, "-"+n)
+}
+
 // BootFIPPrefix is what every BootFIPName of vmName starts with: destroy
 // finds the VM's floating IP by it.
 func BootFIPPrefix(vmName string) string {
@@ -135,15 +192,16 @@ func IsBootFIPOf(name, vmName string) bool {
 
 // IsEvoFIPOf reports a floating IP evo made for the VM: deploy's
 // "fip-<vm id>" after boot, provision's and deploy's BootFIPName, and
-// deploy_apply's "<vm name>-fip". destroy releases an address it finds only
-// on the VM when it is one of these: another address on the VM may be one
-// the user reserved (release QA, B-lifecycle 5).
+// deploy_apply's "<vm name>-fip" (including their numbered NextFIPName
+// fallbacks). destroy releases an address it finds only on the VM when it
+// is one of these: another address on the VM may be one the user reserved
+// (release QA, B-lifecycle 5).
 func IsEvoFIPOf(fipName, vmID, vmName string) bool {
 	if fipName == "" {
 		return false
 	}
-	if vmID != "" && fipName == "fip-"+vmID {
+	if vmID != "" && isNumberedVariant(fipName, "fip-"+vmID) {
 		return true
 	}
-	return vmName != "" && (IsBootFIPOf(fipName, vmName) || fipName == FitName(vmName, "-fip"))
+	return vmName != "" && (IsBootFIPOf(fipName, vmName) || isNumberedVariant(fipName, FitName(vmName, "-fip")))
 }
