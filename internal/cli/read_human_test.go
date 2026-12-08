@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
@@ -267,28 +268,35 @@ func shownInHumanForm(key, value, human, out string, answer any) bool {
 		}
 		return strings.Contains(human, "—")
 	case "k8s_addon_versions releases.latest":
+		if value != "true" && value != "false" {
+			return false
+		}
 		m, _ := answer.(map[string]any)
 		releases, _ := m["releases"].([]any)
 		if len(releases) == 0 {
 			return false
 		}
 		wantLatest := value == "true"
+		rows := parseReleaseRows(human)
 		matched := false
 		for _, item := range releases {
 			rel, _ := item.(map[string]any)
-			ver, _ := rel["version"].(string)
-			addonVer, _ := rel["addon_version"].(string)
-			isLatest, _ := rel["latest"].(bool)
-			if ver == "" || isLatest != wantLatest {
+			isLatest, ok := rel["latest"].(bool)
+			if !ok || isLatest != wantLatest {
 				continue
 			}
+			ver, _ := rel["version"].(string)
+			if ver == "" {
+				return false
+			}
+			addonVer, _ := rel["addon_version"].(string)
 			matched = true
 			if wantLatest {
-				if !hasReleaseRow(human, ver, addonVer, true) {
+				if !hasParsedReleaseRow(rows, ver, addonVer, true) || hasParsedReleaseRow(rows, ver, addonVer, false) {
 					return false
 				}
 			} else {
-				if hasReleaseRow(human, ver, addonVer, true) || !hasReleaseRow(human, ver, addonVer, false) {
+				if hasParsedReleaseRow(rows, ver, addonVer, true) || !hasParsedReleaseRow(rows, ver, addonVer, false) {
 					return false
 				}
 			}
@@ -351,30 +359,177 @@ func answerHasItems(answer any, field string) bool {
 	return len(items) > 0
 }
 
-// hasReleaseRow checks whether text contains a release table row for the
-// specific (version, addonVersion) pair, with or without the "*" latest marker.
-func hasReleaseRow(text, ver, addonVer string, starred bool) bool {
-	for line := range strings.SplitSeq(text, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 || fields[0] != ver {
-			continue
-		}
-		isStar := len(fields) >= 2 && fields[1] == "*"
-		if isStar != starred {
-			continue
-		}
-		if addonVer == "" {
-			return true
-		}
-		idx := 1
-		if isStar {
-			idx = 2
-		}
-		if len(fields) > idx && fields[idx] == addonVer {
+type releaseTableRow struct {
+	version      string
+	addonVersion string
+	starred      bool
+}
+
+var ansiCSI = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+func splitVersionCell(cell string) (ver string, starred bool) {
+	cell = strings.TrimSpace(cell)
+	if strings.HasSuffix(cell, " *") {
+		return strings.TrimSpace(strings.TrimSuffix(cell, " *")), true
+	}
+	return cell, false
+}
+
+func startsWithSupportMode(rest []string) bool {
+	if len(rest) == 0 {
+		return true
+	}
+	joined := strings.Join(rest, " ")
+	for _, mode := range []string{
+		"active", "experimental", "end of support", "end of life", "inactive", "—",
+		"активная", "экспериментальная", "поддержка завершается", "снята с поддержки", "неактивная",
+	} {
+		if joined == mode || strings.HasPrefix(joined, mode+" ") {
 			return true
 		}
 	}
 	return false
+}
+
+// parseReleaseTableRows extracts rows from a renderAddonVersions table using
+// the aligned header column offsets (VERSION / ADDON VERSION / SUPPORT, or
+// Russian equivalents), so an empty ADDON VERSION cell is distinguished from
+// a non-empty build on another row of the same version.
+func parseReleaseTableRows(text string) ([]releaseTableRow, bool) {
+	lines := strings.Split(text, "\n")
+	headerIdx, addonCol, supportCol := -1, -1, -1
+	for i, raw := range lines {
+		line := ansiCSI.ReplaceAllString(raw, "")
+		for _, hdr := range []struct{ ver, addon, support string }{
+			{"VERSION", "ADDON VERSION", "SUPPORT"},
+			{"ВЕРСИЯ", "ВЕРСИЯ ПЛАГИНА", "ПОДДЕРЖКА"},
+		} {
+			if !strings.HasPrefix(line, hdr.ver+" ") {
+				continue
+			}
+			ab := strings.Index(line, hdr.addon)
+			sb := strings.Index(line, hdr.support)
+			if ab <= len(hdr.ver) || sb <= ab+len(hdr.addon) {
+				continue
+			}
+			if strings.TrimSpace(line[len(hdr.ver):ab]) != "" || strings.TrimSpace(line[ab+len(hdr.addon):sb]) != "" {
+				continue
+			}
+			headerIdx = i
+			addonCol = utf8.RuneCountInString(line[:ab])
+			supportCol = utf8.RuneCountInString(line[:sb])
+			break
+		}
+		if headerIdx >= 0 {
+			break
+		}
+	}
+	if headerIdx < 0 {
+		return nil, false
+	}
+	var rows []releaseTableRow
+	for _, raw := range lines[headerIdx+1:] {
+		line := ansiCSI.ReplaceAllString(raw, "")
+		if strings.TrimSpace(line) == "" ||
+			strings.HasPrefix(line, "* ") ||
+			strings.HasPrefix(line, "No version to install") ||
+			strings.HasPrefix(line, "Устанавливать нечего") ||
+			strings.HasPrefix(line, "KUBERNETES") {
+			break
+		}
+		runes := []rune(line)
+		if len(runes) <= supportCol {
+			break
+		}
+		ver, starred := splitVersionCell(string(runes[:addonCol]))
+		addonVer := strings.TrimSpace(string(runes[addonCol:supportCol]))
+		if ver == "" {
+			continue
+		}
+		rows = append(rows, releaseTableRow{
+			version:      ver,
+			addonVersion: addonVer,
+			starred:      starred,
+		})
+	}
+	return rows, true
+}
+
+// parseReleaseRows parses release rows from either a full renderAddonVersions
+// table or compact headerless lines used in unit tests.
+func parseReleaseRows(text string) []releaseTableRow {
+	if rows, ok := parseReleaseTableRows(text); ok {
+		return rows
+	}
+	var rows []releaseTableRow
+	for line := range strings.SplitSeq(text, "\n") {
+		fields := strings.Fields(ansiCSI.ReplaceAllString(line, ""))
+		if len(fields) == 0 {
+			continue
+		}
+		ver := fields[0]
+		starred := len(fields) >= 2 && fields[1] == "*"
+		idx := 1
+		if starred {
+			idx = 2
+		}
+		addonVer := ""
+		if !startsWithSupportMode(fields[idx:]) {
+			addonVer = fields[idx]
+		}
+		rows = append(rows, releaseTableRow{
+			version:      ver,
+			addonVersion: addonVer,
+			starred:      starred,
+		})
+	}
+	return rows
+}
+
+// hasParsedReleaseRow checks whether rows contain a release table row for the
+// exact (version, addonVersion) pair, with or without the "*" latest marker.
+func hasParsedReleaseRow(rows []releaseTableRow, ver, addonVer string, starred bool) bool {
+	wantVer := strings.TrimSpace(output.SanitizeCell(ver))
+	wantAddonVer := strings.TrimSpace(output.SanitizeCell(addonVer))
+	for _, r := range rows {
+		if r.version == wantVer && r.addonVersion == wantAddonVer && r.starred == starred {
+			return true
+		}
+	}
+	return false
+}
+
+// releaseLatestLeaves collects every distinct releases[].latest boolean value
+// of k8s_addon_versions without going through valueMisses's substring check on
+// the word "latest", so words like "Latest" in the addon display name or
+// elsewhere in the card cannot bypass per-row star verification.
+func releaseLatestLeaves(answer any) []humanMiss {
+	m, ok := answer.(map[string]any)
+	if !ok {
+		return nil
+	}
+	releases, ok := m["releases"].([]any)
+	if !ok {
+		return nil
+	}
+	var out []humanMiss
+	seen := map[string]bool{}
+	for _, item := range releases {
+		rel, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		isLatest, ok := rel["latest"].(bool)
+		if !ok {
+			continue
+		}
+		v := strconv.FormatBool(isLatest)
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, humanMiss{path: "releases.latest", value: v})
+		}
+	}
+	return out
 }
 
 // vatLeaves collects every scalar leaf under answer["vat"] (as "vat.<key>"),
@@ -418,12 +573,15 @@ func vatLeaves(answer any) []humanMiss {
 }
 
 // readUnrendered returns the JSON values of a read tool answer that are not
-// shown in its human output. VAT metadata leaves (vat.*) bypass substring
-// matching and are accepted only when shownInHumanForm verifies their exact
-// key and scope in the human output.
+// shown in its human output. VAT metadata leaves (vat.*) and k8s_addon_versions
+// releases.latest flags bypass substring matching and are accepted only when
+// shownInHumanForm verifies their exact key and row/section in the human output.
 func readUnrendered(tool string, answer any, human, out string) (misses []humanMiss, named []string) {
 	for _, miss := range valueMisses(answer, human, readForm) {
 		if strings.HasPrefix(miss.path, "vat.") {
+			continue
+		}
+		if tool == "k8s_addon_versions" && miss.path == "releases.latest" {
 			continue
 		}
 		key := tool + " " + miss.path
@@ -445,6 +603,15 @@ func readUnrendered(tool string, answer any, human, out string) (misses []humanM
 			continue
 		}
 		misses = append(misses, leaf)
+	}
+	if tool == "k8s_addon_versions" {
+		for _, leaf := range releaseLatestLeaves(answer) {
+			key := tool + " " + leaf.path
+			if shownInHumanForm(key, leaf.value, human, out, answer) {
+				continue
+			}
+			misses = append(misses, leaf)
+		}
 	}
 	return misses, named
 }
@@ -562,6 +729,13 @@ func TestShownInHumanForm(t *testing.T) {
 			map[string]any{"version": "v1.9.0", "addon_version": "1", "latest": false},
 		},
 	}
+	twoBuildsEmptyAnswer := map[string]any{
+		"latest": "v1.9.0",
+		"releases": []any{
+			map[string]any{"version": "v1.9.0", "addon_version": "2", "latest": true},
+			map[string]any{"version": "v1.9.0", "addon_version": "", "latest": false},
+		},
+	}
 	byServicePresent := map[string]any{"by_service": []any{map[string]any{"service": "one"}}}
 	anomaliesPresent := map[string]any{"anomalies": []any{map[string]any{"service": "Compute"}}}
 	for _, c := range []struct {
@@ -602,6 +776,10 @@ func TestShownInHumanForm(t *testing.T) {
 		{"releases latest two builds star on wrong build true", "k8s_addon_versions releases.latest", "true", "v1.9.0    2  active\nv1.9.0 *  1  active", "", twoBuildsAnswer, false},
 		{"releases latest two builds star on wrong build false", "k8s_addon_versions releases.latest", "false", "v1.9.0    2  active\nv1.9.0 *  1  active", "", twoBuildsAnswer, false},
 		{"releases latest two builds star on both false", "k8s_addon_versions releases.latest", "false", "v1.9.0 *  2  active\nv1.9.0 *  1  active", "", twoBuildsAnswer, false},
+		{"releases latest two builds empty addon_version true", "k8s_addon_versions releases.latest", "true", "v1.9.0 *  2  active\nv1.9.0       active", "", twoBuildsEmptyAnswer, true},
+		{"releases latest two builds empty addon_version false", "k8s_addon_versions releases.latest", "false", "v1.9.0 *  2  active\nv1.9.0       active", "", twoBuildsEmptyAnswer, true},
+		{"releases latest two builds empty addon_version star on empty true", "k8s_addon_versions releases.latest", "true", "v1.9.0    2  active\nv1.9.0 *     active", "", twoBuildsEmptyAnswer, false},
+		{"releases latest two builds empty addon_version star on empty false", "k8s_addon_versions releases.latest", "false", "v1.9.0    2  active\nv1.9.0 *     active", "", twoBuildsEmptyAnswer, false},
 		{"status cloud_checked true", "status cloud_checked", "true", "In the cloud  running", "", nil, true},
 		{"status cloud_checked false", "status cloud_checked", "false", "In the cloud  not checked: timeout", "", nil, true},
 		{"status cloud_checked mismatch", "status cloud_checked", "true", "In the cloud  not checked: timeout", "", nil, false},
@@ -705,36 +883,115 @@ func TestRead_HumanShowsEveryValue_UnrenderedVATKeyFails(t *testing.T) {
 }
 
 // Regression test: renderAddonVersions with two builds of the same version
-// (e.g. v1.9.0 build 2 latest=true, build 1 latest=false) marks only build 2
-// with "*" and passes both releases.latest=true and releases.latest=false checks.
+// verifies per-row "*" star binding regardless of display_name (including the
+// word "Latest") and handles an empty addon_version cell on one of the builds.
 func TestRead_HumanShowsEveryValue_AddonVersionsSameVersionTwoBuilds(t *testing.T) {
 	lang := i18n.Lang()
 	i18n.SetLang(i18n.EN)
 	defer i18n.SetLang(lang)
 
-	raw := `{"addon":"cert-manager","display_name":"Cert Manager","billable":false,"latest":"v1.9.0","releases":[` +
-		`{"version":"v1.9.0","addon_version":"2","mode":"ACTIVE","kube_versions":">=1.28","ready_workers":1,"namespace":"cert-manager","has_schema":true,"schema_bytes":62,"latest":true},` +
-		`{"version":"v1.9.0","addon_version":"1","mode":"ACTIVE","kube_versions":">=1.28","ready_workers":1,"namespace":"cert-manager","has_schema":false,"schema_bytes":0,"latest":false}` +
-		`]}`
-	var ans map[string]any
-	if err := json.Unmarshal([]byte(raw), &ans); err != nil {
-		t.Fatal(err)
+	makeJSON := func(displayName, ver, firstAddonVer, secondAddonVer string, firstLatest, secondLatest bool) (string, map[string]any) {
+		t.Helper()
+		raw := fmt.Sprintf(
+			`{"addon":"cert-manager","display_name":%q,"billable":false,"latest":%q,"releases":[`+
+				`{"version":%q,"addon_version":%q,"mode":"ACTIVE","kube_versions":">=1.28","ready_workers":1,"namespace":"cert-manager","has_schema":true,"schema_bytes":62,"latest":%t},`+
+				`{"version":%q,"addon_version":%q,"mode":"ACTIVE","kube_versions":">=1.28","ready_workers":1,"namespace":"cert-manager","has_schema":false,"schema_bytes":0,"latest":%t}`+
+				`]}`,
+			displayName, ver,
+			ver, firstAddonVer, firstLatest,
+			ver, secondAddonVer, secondLatest,
+		)
+		var ans map[string]any
+		if err := json.Unmarshal([]byte(raw), &ans); err != nil {
+			t.Fatal(err)
+		}
+		return raw, ans
 	}
-	var buf strings.Builder
-	p := output.NewWithWriter(&buf, output.ModePlain, false)
-	if err := renderAddonVersions(p, &buf, raw); err != nil {
-		t.Fatal(err)
+	render := func(raw string) string {
+		t.Helper()
+		var buf strings.Builder
+		p := output.NewWithWriter(&buf, output.ModePlain, false)
+		if err := renderAddonVersions(p, &buf, raw); err != nil {
+			t.Fatal(err)
+		}
+		return buf.String()
 	}
-	human := buf.String()
-	if !shownInHumanForm("k8s_addon_versions releases.latest", "true", human, human, ans) {
-		t.Fatalf("releases.latest=true failed on valid two-build output:\n%s", human)
+	assertOnlyReleasesLatestMisses := func(t *testing.T, misses []humanMiss, human string) {
+		t.Helper()
+		got := map[string]bool{}
+		for _, m := range misses {
+			if m.path != "releases.latest" {
+				t.Fatalf("unexpected non-releases.latest miss: %v\n%s", m, human)
+			}
+			got[m.value] = true
+		}
+		if !got["true"] || !got["false"] {
+			t.Fatalf("expected releases.latest=true and releases.latest=false misses, got %v\n%s", misses, human)
+		}
 	}
-	if !shownInHumanForm("k8s_addon_versions releases.latest", "false", human, human, ans) {
-		t.Fatalf("releases.latest=false failed on valid two-build output:\n%s", human)
-	}
-	if misses, _ := readUnrendered("k8s_addon_versions", ans, human, human); len(misses) != 0 {
-		t.Fatalf("unexpected misses on two-build addon versions: %v\n%s", misses, human)
-	}
+
+	t.Run("two builds same version 2 and 1", func(t *testing.T) {
+		raw, ans := makeJSON("Cert Manager", "v1.9.0", "2", "1", true, false)
+		human := render(raw)
+		if !shownInHumanForm("k8s_addon_versions releases.latest", "true", human, human, ans) {
+			t.Fatalf("releases.latest=true failed on valid two-build output:\n%s", human)
+		}
+		if !shownInHumanForm("k8s_addon_versions releases.latest", "false", human, human, ans) {
+			t.Fatalf("releases.latest=false failed on valid two-build output:\n%s", human)
+		}
+		if misses, _ := readUnrendered("k8s_addon_versions", ans, human, human); len(misses) != 0 {
+			t.Fatalf("unexpected misses on two-build addon versions: %v\n%s", misses, human)
+		}
+	})
+
+	t.Run("A Cert Manager star on right build 1.1.0 passes", func(t *testing.T) {
+		raw, ans := makeJSON("Cert Manager", "v1.14.0", "1.1.0", "1.0.0", true, false)
+		human := render(raw)
+		if misses, _ := readUnrendered("k8s_addon_versions", ans, human, human); len(misses) != 0 {
+			t.Fatalf("unexpected misses on valid two-build output: %v\n%s", misses, human)
+		}
+	})
+
+	t.Run("B Cert Manager star on wrong build 1.0.0 fails on releases.latest", func(t *testing.T) {
+		_, ans := makeJSON("Cert Manager", "v1.14.0", "1.1.0", "1.0.0", true, false)
+		wrongRaw, _ := makeJSON("Cert Manager", "v1.14.0", "1.1.0", "1.0.0", false, true)
+		human := render(wrongRaw)
+		misses, _ := readUnrendered("k8s_addon_versions", ans, human, human)
+		assertOnlyReleasesLatestMisses(t, misses, human)
+	})
+
+	t.Run("C Latest Cert Manager star on wrong build 1.0.0 fails on releases.latest", func(t *testing.T) {
+		raw, ans := makeJSON("Latest Cert Manager", "v1.14.0", "1.1.0", "1.0.0", true, false)
+		validHuman := render(raw)
+		if !strings.Contains(validHuman, "Latest Cert Manager") {
+			t.Fatalf("expected display_name with Latest in human output:\n%s", validHuman)
+		}
+		if misses, _ := readUnrendered("k8s_addon_versions", ans, validHuman, validHuman); len(misses) != 0 {
+			t.Fatalf("unexpected misses on valid Latest Cert Manager output: %v", misses)
+		}
+		wrongRaw, _ := makeJSON("Latest Cert Manager", "v1.14.0", "1.1.0", "1.0.0", false, true)
+		human := render(wrongRaw)
+		misses, _ := readUnrendered("k8s_addon_versions", ans, human, human)
+		assertOnlyReleasesLatestMisses(t, misses, human)
+	})
+
+	t.Run("D two builds with empty addon_version on non-latest passes and wrong star fails", func(t *testing.T) {
+		raw, ans := makeJSON("Cert Manager", "v1.9.0", "2", "", true, false)
+		human := render(raw)
+		if !shownInHumanForm("k8s_addon_versions releases.latest", "true", human, human, ans) {
+			t.Fatalf("releases.latest=true failed on valid empty addon_version output:\n%s", human)
+		}
+		if !shownInHumanForm("k8s_addon_versions releases.latest", "false", human, human, ans) {
+			t.Fatalf("releases.latest=false failed on valid empty addon_version output:\n%s", human)
+		}
+		if misses, _ := readUnrendered("k8s_addon_versions", ans, human, human); len(misses) != 0 {
+			t.Fatalf("unexpected misses on valid empty addon_version output: %v\n%s", misses, human)
+		}
+		wrongRaw, _ := makeJSON("Cert Manager", "v1.9.0", "2", "", false, true)
+		wrongHuman := render(wrongRaw)
+		misses, _ := readUnrendered("k8s_addon_versions", ans, wrongHuman, wrongHuman)
+		assertOnlyReleasesLatestMisses(t, misses, wrongHuman)
+	})
 }
 
 func TestShownAsWritten_Forms(t *testing.T) {
