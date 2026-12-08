@@ -336,7 +336,7 @@
 | `evo redis operation` | `redis_operation` | operation_id | — | — | — | — |
 | `evo redis specs` | `redis_specs` | — | — | — | — | — |
 | `evo redis versions` | `redis_versions` | — | — | — | — | — |
-| `evo s3 bucket-create` | `s3_bucket_create` | bucket | region→--s3-region | — | confirmed | — |
+| `evo s3 bucket-create` | `s3_bucket_create` | bucket | — | — | confirmed | — |
 | `evo s3 bucket-delete` | `s3_bucket_delete` | bucket | — | — | confirmed | — |
 | `evo s3 buckets` | `s3_buckets` | — | — | — | — | — |
 | `evo s3 get` | `s3_get` | bucket key | — | — | — | — |
