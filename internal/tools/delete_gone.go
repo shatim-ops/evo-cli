@@ -90,12 +90,14 @@ func (s *Registry) alreadyDeleted(tool, key, ref string, err error) (out string,
 		note = i18n.Tf("no subnet named %s: it was deleted earlier, or the name is wrong. Check the name in list_subnets.",
 			"Подсеть с именем %s отсутствует. Возможно, её уже удалили. Проверьте имя в evo vpc subnets.", ref)
 	}
-	return toJSON(map[string]any{
+	ans := map[string]any{
 		"status":  "already_deleted",
 		"existed": false,
 		key:       ref,
 		"note":    note,
-	}), false, true
+	}
+	cloudText(ans, key)
+	return toJSON(ans), false, true
 }
 
 func boundDeleteNotFound(tool, ref string) error {

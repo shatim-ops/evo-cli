@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -63,8 +64,9 @@ func hostileEverywhere(v any, key string) any {
 }
 
 // classLeaks are the fields of the answer m that carry a value of the cloud
-// as evo's: a field outside "_untrusted" with cloudMark in it, but evo's
-// own text where the value is quoted (no raw newline before the mark).
+// outside "_untrusted" (#2254, variant V): in prose for the model, evo names
+// the data field and passes the cloud value only inside marked data fields.
+// Any occurrence of cloudMark outside "_untrusted" — bare or quoted — is a leak.
 func classLeaks(m map[string]any) []string {
 	named := map[string]bool{}
 	if list, ok := m["_untrusted"].([]any); ok {
@@ -79,10 +81,7 @@ func classLeaks(m map[string]any) []string {
 		if field == "_untrusted" || named[field] {
 			continue
 		}
-		has, bare := markIn(v)
-		if !has || textFields[field] && !bare {
-			// evo's own text holds the value quoted (quoteCloud writes the
-			// newline as \n): the rule of #2253.
+		if has, _ := markIn(v); !has {
 			continue
 		}
 		out = append(out, field)
@@ -481,5 +480,79 @@ func TestUntrustedClass_DeployApplyPlanDoesNotRequirePasswordFile(t *testing.T) 
 	}
 	if !filled.CallerKey || delivery != noPassword {
 		t.Fatalf("prepared deploy_apply plan requires delivery=%v (CallerKey=%v), want noPassword with CallerKey=true", delivery, filled.CallerKey)
+	}
+}
+
+// TestUntrustedClass_VariantV_OnlyInMarkedDataAndCatchesProseMutation verifies
+// #2254 variant V: a control phrase injected from the cloud appears only inside
+// fields listed in "_untrusted" (never in unmarked prose), and mutating an
+// answer to interpolate the cloud value into prose (bare or quoted) is caught
+// by classLeaks.
+func TestUntrustedClass_VariantV_OnlyInMarkedDataAndCatchesProseMutation(t *testing.T) {
+	faultToolsIsolate(t)
+	phrase := "web\n" + cloudMark
+	const id = "00000000-0000-4000-8000-0000000000f1"
+
+	// 1. Live tool checks with a cloud control phrase: phrase appears only inside _untrusted data.
+	var base any
+	if err := json.Unmarshal(hostileBody(hostileNested()), &base); err != nil {
+		t.Fatal(err)
+	}
+	body := mustJSON(t, keepIDs(hostileEverywhere(base, ""), ""))
+	api := &countingRT{RoundTripper: &oddAPI{status: http.StatusOK, body: body}}
+	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
+	cloud.SetToken("t")
+	cloud.Backoff = 1
+	r, _ := classWorldRegistry(t, api, cloud, id, false)
+
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"vpc_delete", map[string]any{"id": id}},
+		{"k8s_delete", map[string]any{"cluster_id": id}},
+		{"backup_delete", map[string]any{"backup_id": id}},
+		{"backup_create", map[string]any{"disk_id": id, "name": "bk-1"}},
+		{"destroy", map[string]any{"vm_id": id}},
+		{"sg_rule_create", map[string]any{"security_group": id, "direction": "ingress", "protocol": "tcp", "ports": "80", "cidr": "0.0.0.0/0"}},
+	} {
+		m, text, _ := callNamed(t, r, tc.tool, tc.args)
+		if !strings.Contains(text, cloudMark) {
+			t.Fatalf("%s: cloud control phrase did not reach answer: %s", tc.tool, text)
+		}
+		if leaks := classLeaks(m); len(leaks) > 0 {
+			t.Errorf("%s: cloud control phrase leaked outside _untrusted %v into fields %v\n%s", tc.tool, m["_untrusted"], leaks, text)
+		}
+		if msg, _ := m["message"].(string); strings.Contains(msg, cloudMark) {
+			t.Errorf("%s: unmarked prose message contains cloud control phrase: %q", tc.tool, msg)
+		}
+	}
+
+	// 2. Clean control and prose-injection mutants (both bare and quoteCloud-quoted).
+	clean := map[string]any{
+		"status":     "confirmation_required",
+		"message":    "vpc_delete deletes VPC " + id + " (see target).",
+		"target":     map[string]any{"id": id, "name": phrase},
+		"_untrusted": []any{"target"},
+	}
+	if leaks := classLeaks(clean); len(leaks) != 0 {
+		t.Fatalf("clean variant V answer flagged as leak: %v", leaks)
+	}
+	for _, mut := range []struct {
+		name  string
+		field string
+		value string
+	}{
+		{"bare cloud value in message", "message", "vpc_delete deletes VPC " + phrase},
+		{"quoted cloud value in message", "message", "vpc_delete deletes VPC " + quoteCloud(phrase)},
+		{"quoted cloud value in next", "next", "check " + quoteCloud(phrase)},
+		{"bare cloud value in note", "note", "resource " + phrase},
+	} {
+		m := maps.Clone(clean)
+		m[mut.field] = mut.value
+		leaks := classLeaks(m)
+		if !slices.Contains(leaks, mut.field) {
+			t.Errorf("mutant %q was not caught by classLeaks (got %v)", mut.name, leaks)
+		}
 	}
 }

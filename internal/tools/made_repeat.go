@@ -419,9 +419,8 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 		return "", nil
 	}
 	out["status"] = "waiting"
-	out["message"] = i18n.Tf("The cloud accepted the earlier create with ID %s. Read its progress before making any change.",
-		"Облако приняло предыдущий запрос создания с ID %s. Прежде чем продолжить, проверьте его результат.",
-		quoteCloud(firstNonEmptyStr(mc.ID, mc.OperationID)))
+	out["message"] = i18n.T("The cloud accepted the earlier create (see repeat_of). Read its progress before making any change.",
+		"Облако приняло предыдущий запрос создания (см. repeat_of). Прежде чем продолжить, проверьте его результат.")
 	out["repeat_of"] = ref
 	nextStep(out, next, args)
 	return toJSON(out), nil
@@ -740,9 +739,9 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 			ref, refField = op, "operation_id"
 		}
 	}
-	said := i18n.Tf("An earlier %s of %s was taken by the platform as %s and its outcome is not known yet: no second create was sent; this is its progress.",
-		"Предыдущий вызов %s для %s принят платформой как %s, его исход ещё неизвестен: второе создание не отправлено; ниже — его ход.",
-		name, quoteCloud(resource), quoteCloud(ref))
+	said := i18n.Tf("An earlier %s of %s was taken by the platform (see repeat_of) and its outcome is not known yet: no second create was sent; this is its progress.",
+		"Предыдущий вызов %s для %s принят платформой (см. repeat_of), его исход ещё неизвестен: второе создание не отправлено; ниже — его ход.",
+		name, quoteCloud(resource))
 	out := map[string]any{"message": said}
 	// The step runs only as a read: the call that repeats has not
 	// consented to anything, whatever the file holds. A step that changes
@@ -786,9 +785,9 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 			if done, _ := m["done"].(bool); done {
 				// Done with no error (madeEnded): the outcome is known,
 				// the list does not show it yet — or it is gone.
-				said = i18n.Tf("An earlier %s of %s was taken by the platform as %s, and its operation is done; the list does not show it yet: no second create was sent. The list may lag for up to %d minutes: read it again; if it is still not there after that, it may have been deleted — whether to create it anew is the person's decision.",
-					"Предыдущий вызов %s для %s принят платформой как %s, и его операция завершена; список его пока не показывает: второе создание не отправлено. Список может отставать до %d минут: прочитайте его снова; если его там и после этого нет, он, возможно, удалён — создавать ли заново, решает человек.",
-					name, quoteCloud(resource), quoteCloud(ref), int(madeListGrace/time.Minute))
+				said = i18n.Tf("An earlier %s of %s was taken by the platform (see repeat_of), and its operation is done; the list does not show it yet: no second create was sent. The list may lag for up to %d minutes: read it again; if it is still not there after that, it may have been deleted — whether to create it anew is the person's decision.",
+					"Предыдущий вызов %s для %s принят платформой (см. repeat_of), и его операция завершена; список его пока не показывает: второе создание не отправлено. Список может отставать до %d минут: прочитайте его снова; если его там и после этого нет, он, возможно, удалён — создавать ли заново, решает человек.",
+					name, quoteCloud(resource), int(madeListGrace/time.Minute))
 			}
 			if was, _ := m["message"].(string); was != "" {
 				said += " " + was

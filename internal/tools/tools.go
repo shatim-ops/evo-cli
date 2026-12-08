@@ -4139,24 +4139,18 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	if !target.CreatedAt.IsZero() {
 		tgt["created_at"] = target.CreatedAt
 	}
-	// The name and the zone are the cloud's: quoted on one line in evo's
-	// words, as the target beside them is marked (#2427, #2463).
-	label := target.ID
-	if target.Name != "" {
-		label = quoteCloud(target.Name) + " (" + target.ID + ")"
-	}
-	if z := vmZone(target); z != "" {
-		label += i18n.T(" in zone ", " в зоне ") + quoteCloud(z)
-	}
-	msg := i18n.Tf("destroy permanently deletes VM %s and all data on its disks (irreversible). "+
-		"Get the user's approval, then call again with confirmed=true.",
-		"destroy безвозвратно удаляет ВМ %s и все данные на её дисках. "+
-			"Получите согласие пользователя, затем вызовите снова с confirmed=true.", label)
+	// Variant V: prose names the data field (target), while the cloud's VM
+	// id, name and zone stay in target under "_untrusted". No confirmed=true
+	// in preview prose.
+	msg := i18n.T("destroy permanently deletes the VM in target and all data on its disks (irreversible). "+
+		"Get the user's approval before proceeding.",
+		"destroy безвозвратно удаляет ВМ из поля target и все данные на её дисках. "+
+			"Получите согласие пользователя перед продолжением.")
 	if alreadyGone {
-		msg = i18n.Tf("VM %s is recorded here but is no longer in the cloud: destroy cleans up its local record and releases what is listed below. "+
-			"Get the user's approval, then call again with confirmed=true.",
-			"ВМ %s записана здесь, но в облаке её уже нет: destroy удаляет её локальную запись и освобождает перечисленное ниже. "+
-				"Получите согласие пользователя, затем вызовите снова с confirmed=true.", target.ID)
+		msg = i18n.T("The VM in target is recorded here but is no longer in the cloud: destroy cleans up its local record and releases what is listed below. "+
+			"Get the user's approval before proceeding.",
+			"ВМ из поля target записана здесь, но в облаке её уже нет: destroy удаляет её локальную запись и освобождает перечисленное ниже. "+
+				"Получите согласие пользователя перед продолжением.")
 	}
 	fip := i18n.T("none: no floating IP of this VM is known", "нет: floating IP этой ВМ не известен")
 	switch {
@@ -4979,8 +4973,8 @@ func errAnswer(err error, fields map[string]any) string {
 	if serviceText(err) {
 		untrusted = append([]string{"error"}, untrusted...)
 	}
-	if untrusted != nil {
-		res["_untrusted"] = untrusted
+	if len(untrusted) > 0 {
+		cloudText(res, untrusted...)
 	}
 	// A refusal of rights reads as such in fields of its own, whatever the
 	// service and its reason (decision 21.10): "no role" told apart from

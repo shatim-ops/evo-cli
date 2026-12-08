@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -640,8 +641,9 @@ func TestDeletePreviews_NameTheResource(t *testing.T) {
 
 	f := &raAPI{targetVMs: `{"id":"vm-1"}`}
 	rr := raRegistry(t, f, raCloud{subnets: raSubnets()}, nil)
-	if _, text, _ := callNamed(t, rr, "tg_delete", map[string]any{"id": raTargetGroup}); !strings.Contains(text, `\"tg\" (`+raTargetGroup+`)`) {
-		t.Errorf("tg_delete preview does not name the group: %s", text)
+	if tgPreview, text, _ := callNamed(t, rr, "tg_delete", map[string]any{"id": raTargetGroup}); !strings.Contains(fmt.Sprint(tgPreview["message"]), raTargetGroup+" (see target)") ||
+		fmt.Sprint(tgPreview["target"].(map[string]any)["name"]) != "tg" || !slices.Contains(stringList(tgPreview["_untrusted"]), "target") {
+		t.Errorf("tg_delete preview does not name the group in target: %s", text)
 	}
 	// A missing balancer is already deleted (D26; it was NOT_FOUND): no
 	// confirmation question for nothing to delete.

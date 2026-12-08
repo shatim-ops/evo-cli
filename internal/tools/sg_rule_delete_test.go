@@ -7,6 +7,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -157,10 +158,13 @@ func TestSGRuleDelete_AsksWithAPreviewAndDeletesOnce(t *testing.T) {
 	if rule["id"] != sgRuleWeb || rule["direction"] != "ingress" || rule["protocol"] != "tcp" || rule["port_range"] != "443:443" || rule["source"] != "0.0.0.0/0" {
 		t.Errorf("the preview does not name the rule whole: %s", text)
 	}
-	// The rule's fields are the cloud's: evo's message names them in
-	// quotes, on one line (A19-30, #2435).
-	if msg, _ := m["message"].(string); !strings.Contains(msg, `("ingress tcp 443:443 0.0.0.0/0")`) {
-		t.Errorf("the message names the rule's fields bare: %s", msg)
+	// Variant V: evo's prose names the marked data fields (rule, security_group)
+	// rather than interpolating cloud values into message.
+	if msg, _ := m["message"].(string); !strings.Contains(msg, sgRuleWeb) || !strings.Contains(msg, "rule") || !strings.Contains(msg, "security_group") {
+		t.Errorf("the message does not name rule and security_group: %s", msg)
+	}
+	if u := stringList(m["_untrusted"]); !slices.Contains(u, "rule") || !slices.Contains(u, "security_group") || !slices.Contains(u, "cuts_access") {
+		t.Errorf("rule, security_group and cuts_access must be in _untrusted: %v", u)
 	}
 	group, _ := m["security_group"].(map[string]any)
 	if group["id"] != sgZoneGroup || group["name"] != "SSH-access_ru.AZ-1" || m["shared"] != true {

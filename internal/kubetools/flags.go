@@ -107,8 +107,8 @@ func CheckConnectionFlags(fields []string) error {
 			label := fl.Label()
 			if evoGlobalFlags[fl.Name] {
 				return errors.New(i18n.Tf(
-					"evo flag %s (word %d) is not a kubectl flag; omit %s from args (for consent in MCP, pass confirmed=true)",
-					"флаг evo %s (аргумент %d) — не флаг kubectl; уберите %s из args (для подтверждения в MCP передайте confirmed=true)",
+					"evo flag %s (word %d) is not a kubectl flag; omit %s from args",
+					"флаг evo %s (аргумент %d) — не флаг kubectl; уберите %s из args",
 					label, i+1, label))
 			}
 			if fl.Name == "kuberc" {

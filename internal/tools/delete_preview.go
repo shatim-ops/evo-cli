@@ -36,9 +36,11 @@ func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]an
 	if status == "" {
 		status, _ = m["state"].(string)
 	}
+	// Variant V (#2254): prose names the data field (target), while the
+	// cloud-provided name and status stay in target under "_untrusted".
 	label := id
 	if name != "" {
-		label = fmt.Sprintf("%s (%s)", quoteCloud(name), id)
+		label = i18n.Tf("%s (see target)", "%s (см. target)", id)
 	}
 	// Deleted earlier: Cloud.ru keeps a DBaaS cluster readable in ERASED
 	// for a while, and a second DELETE of it is a 500 FailedPrecondition
@@ -63,7 +65,7 @@ func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]an
 	if refused := passingRefusal(label, id, state, target); refused != nil {
 		return refused
 	}
-	if deleting := alreadyDeleting(label, state, target); deleting != nil {
+	if deleting := alreadyDeleting(id, state, target); deleting != nil {
 		return deleting
 	}
 	out := map[string]any{
@@ -162,7 +164,7 @@ func passingRefusal(label, id, status string, target map[string]any) *Plan {
 // already deleting (engine.DeletingState): nothing to send and nothing to
 // ask — status deleting, exit code 0, as a repeated delete is answered
 // (D61, D26); nil in any other status.
-func alreadyDeleting(label, status string, target map[string]any) *Plan {
+func alreadyDeleting(id, status string, target map[string]any) *Plan {
 	if !engine.DeletingState(status) {
 		return nil
 	}
@@ -171,8 +173,8 @@ func alreadyDeleting(label, status string, target map[string]any) *Plan {
 		"already_deleting": true,
 		"resource_status":  target["status"],
 		"target":           target,
-		"message": i18n.Tf("%s is already being deleted by Cloud.ru (%s); nothing was sent — check later that it is gone",
-			"%s уже удаляется Cloud.ru (%s); ничего не отправлено — позже проверьте, что его нет", label, status),
+		"message": i18n.Tf("%s is already being deleted by Cloud.ru (see target and resource_status); nothing was sent — check later that it is gone",
+			"%s уже удаляется Cloud.ru (см. target и resource_status); ничего не отправлено — позже проверьте, что его нет", id),
 	}), false)
 }
 

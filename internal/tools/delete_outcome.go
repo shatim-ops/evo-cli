@@ -59,6 +59,11 @@ func deleteOutcome(ctx context.Context, args map[string]any, w deleteWatch) (str
 		fields["operation_id"] = w.opID
 	}
 	maps.Copy(fields, w.ident)
+	for _, k := range slices.Sorted(maps.Keys(w.ident)) {
+		if k != "visibility" {
+			cloudText(fields, k)
+		}
+	}
 	if waitOff(args) {
 		return deleting(fields, w)
 	}
