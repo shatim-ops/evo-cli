@@ -31,7 +31,7 @@ func TestDeployGateWarnsAboutSSHWhenPreviewTokenFails(t *testing.T) {
 	}}
 	ctx := context.WithValue(t.Context(), deployNetworkKey{}, network)
 	p := &CreatePreview{ProjectID: "p", VM: &deployplan.VMSpec{}}
-	if err := e.previewNetwork(ctx, p, nil, nil, ""); err != nil || strings.Count(out.String(), groupNoSSHWarning("web")) != 1 {
+	if err := e.previewNetwork(ctx, p, nil, nil, ""); err != nil || strings.Count(out.String(), provision.GroupNoSSHWarning("web")) != 1 {
 		t.Fatalf("missing SSH warning from the selected group: %q, %v", out.String(), err)
 	}
 }
