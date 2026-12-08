@@ -451,7 +451,7 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 		"kafka_create создаёт ПЛАТНЫЙ кластер Managed Kafka (асинхронно, несколько минут)."),
 		"will_create": willCreate,
 		"preview": willPreview(engine.ResourceKafka, name, zone, willCreate,
-			[]string{"version_id", "cpu", "memory_gb", "storage_gib", "brokers", "subnet_id", "subnet_name", "ui_enabled",
+			[]string{"version_id", "specification_id", "cpu", "memory_gb", "storage_gib", "brokers", "subnet_id", "subnet_name", "ui_enabled",
 				"cruise_control_enabled", "cruise_control_rebalance_auto_enabled", "controllers"}, brokersNote)}
 	if brokersNote != "" {
 		out["warning"] = brokersNote
