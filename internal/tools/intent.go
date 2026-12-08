@@ -1202,9 +1202,26 @@ type pendingRecordID struct{ dir, id string }
 
 func (r *Registry) selectPending(root string, own []string, call callResource, shown, kept map[pendingRecordID]bool) (notes []string, leftOut bool, delivered []pendingRecordID) {
 	var named []intent.Intent
+	engines := map[string]*engine.Engine{}
+	engineFor := func(in intent.Intent) *engine.Engine {
+		project := ""
+		if r.projectBound {
+			project = projectscope.Canonical(in.ProjectID)
+		}
+		eng, found := engines[project]
+		if !found {
+			eng = r.noticeEngine(project)
+			engines[project] = eng
+		}
+		return eng
+	}
+	hasDecisions := intent.HasManualDecisions()
 	for _, in := range r.pendingIntents(root) {
 		if (r.projectBound && in.OpenedHere()) || slices.Contains(own, in.ID) {
 			leftOut = true
+			continue
+		}
+		if hasDecisions && manualReviewClosed(root, in, engineFor(in)) {
 			continue
 		}
 		k := pendingRecordID{in.Dir, in.ID}
@@ -1233,23 +1250,13 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 	}
 	fold := max(others-foldPendingAfter, 0)
 	folded := 0
-	engines := map[string]*engine.Engine{}
 
 	for _, in := range named {
 		if folded < fold && !matches(in) {
 			folded++
 			continue
 		}
-		project := ""
-		if r.projectBound {
-			project = projectscope.Canonical(in.ProjectID)
-		}
-		eng, found := engines[project]
-		if !found {
-			eng = r.noticeEngine(project)
-			engines[project] = eng
-		}
-		notes = append(notes, r.pendingNote(in, eng))
+		notes = append(notes, r.pendingNote(in, engineFor(in)))
 	}
 	if folded > 0 {
 		// One text on both surfaces; over HTTP the server has no doctor

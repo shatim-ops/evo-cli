@@ -509,6 +509,9 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 				continue
 			}
 		}
+		if manualReviewClosed(root, in, eng) {
+			continue
+		}
 		recordedID, recorded := vmIDs[pendingRecordID{in.Dir, in.ID}]
 		if recorded && recordedID == "" {
 			checks = append(checks, pendingCheck(CheckWarn, s.pendingNote(in, eng)+"; "+i18n.T(
