@@ -54,14 +54,11 @@ var exactDocumentedEvoCommands = sync.OnceValue(func() map[string]bool {
 	return cmds
 })
 
-// englishWraps is a closed list of packages permanently exempt from Russian
-// %w wraps under D6, not a list of misses (owner's decision #2 of
-// 07.12.2026): internal/mcp speaks English by design. No other package may
-// join: any English %w wrap elsewhere fails the test, and a line whose
-// package has no English %w wrap left still fails.
-var englishWraps = map[string]string{
-	"internal/mcp": "stays: the MCP server speaks English (internal/cli/mcp.go sets i18n.EN; D6)",
-}
+// englishWraps are the packages whose %w wraps are still English only, each
+// with why it stays. The list only shrinks: a wrap elsewhere fails the test,
+// and so does a line whose package has no English %w wrap left.
+// Closes by 1.10.
+var englishWraps = map[string]string{}
 
 // englishOnlyErrorTexts lists the exact documented error texts outside
 // internal/mcp that never reach the Russian CLI surface (D6):
