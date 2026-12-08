@@ -520,7 +520,7 @@ func TestInit_NamelessImageByUniqueDisplayNameWritesUUID(t *testing.T) {
 		return []*provision.Image{nameless}, nil
 	}
 	cloud.listImagesInProjFn = func(context.Context, string) ([]*provision.Image, error) {
-		return nil, nil
+		return []*provision.Image{nameless}, nil
 	}
 	eng, _ := newTestEngine(t, cloud, newMockDeployer())
 	path := filepath.Join(t.TempDir(), ".evo.yaml")

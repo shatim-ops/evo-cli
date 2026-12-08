@@ -262,10 +262,14 @@ func ProjectImagesForSelection(ctx context.Context, cloud ProjectImageLister, pr
 	}
 	seen := make(map[string]bool, len(items))
 	for _, img := range items {
-		if img == nil || img.ID == "" || img.Name == "" || seen[img.ID] {
+		if img == nil {
 			return nil, invalidListPage("/api/v1/images")
 		}
-		seen[img.ID] = true
+		id := strings.TrimSpace(img.ID)
+		if id == "" || seen[id] {
+			return nil, invalidListPage("/api/v1/images")
+		}
+		seen[id] = true
 	}
 	return items, nil
 }

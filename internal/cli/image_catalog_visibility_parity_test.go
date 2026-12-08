@@ -126,6 +126,7 @@ type visibilityParityCloud struct {
 	ownPageIdx           int
 	sharedPage           *parityOwnPage
 	projViewPage         *parityOwnPage
+	extraImages          []provision.Image
 	hiddenIDs            map[string]bool
 	ownReads             int
 	projViewReads        int
@@ -186,6 +187,7 @@ func (c *visibilityParityCloud) RoundTrip(r *http.Request) (*http.Response, erro
 	ownPages := c.ownPages
 	sharedPage := c.sharedPage
 	projViewPage := c.projViewPage
+	extraImages := append([]provision.Image(nil), c.extraImages...)
 	hidden := make(map[string]bool, len(c.hiddenIDs))
 	for k, v := range c.hiddenIDs {
 		hidden[k] = v
@@ -297,6 +299,7 @@ func (c *visibilityParityCloud) RoundTrip(r *http.Request) (*http.Response, erro
 				AvailZones:  []provision.ImageAvailZone{{AvailabilityZoneID: pvZone, AvailabilityZoneName: "ru.AZ-2", State: "created"}},
 			},
 		}
+		all = append(all, extraImages...)
 		var items []provision.Image
 		for _, img := range all {
 			if proj != "" && hidden[img.ID] {
@@ -1389,4 +1392,74 @@ func TestProjectBound_ConfiguredPrivateNoProjectID_MCPStdioAndHTTP(t *testing.T)
 			}
 		}
 	})
+}
+
+func TestInit_NamelessVisibleImageInFullProjectList(t *testing.T) {
+	nameless := provision.Image{
+		ID:          parityVisNamelessID,
+		Name:        "",
+		DisplayName: "Ubuntu Display Only",
+		OS:          "ubuntu",
+		Type:        provision.ImageTypePublic,
+		AvailZones:  []provision.ImageAvailZone{{AvailabilityZoneID: pvZone, AvailabilityZoneName: "ru.AZ-2", State: "created"}},
+	}
+	namelessListJSON, err := json.Marshal(map[string]any{
+		"items": []provision.Image{nameless},
+		"total": 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("by_unique_display_name_writes_uuid", func(t *testing.T) {
+		cloud := newVisibilityParityCloud()
+		cloud.extraImages = []provision.Image{nameless}
+		cloud.ownPages = []parityOwnPage{{
+			status: http.StatusOK,
+			body:   string(namelessListJSON),
+		}}
+		dir := setupVisibilityParityEnv(t, cloud, "", false)
+
+		newProcess()
+		code, stdout, stderr := runCLI(t, "", "--json", "init", "--non-interactive", "--image", "Ubuntu Display Only")
+		if code != 0 {
+			t.Fatalf("evo --json init --non-interactive --image %q failed: exit=%d stdout=%s stderr=%s", "Ubuntu Display Only", code, stdout, stderr)
+		}
+		if cloud.ownReads == 0 {
+			t.Fatalf("expected full project list to be read via CloudRuAdapter, got ownReads=0")
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, ".evo.yaml"))
+		if err != nil {
+			t.Fatalf("expected .evo.yaml to be written: %v", err)
+		}
+		if !strings.Contains(string(raw), "image_id: "+parityVisNamelessID) {
+			t.Errorf("expected image_id: %s in .evo.yaml, got:\n%s", parityVisNamelessID, raw)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"row_without_id_fails_closed", `{"items":[{"name":"broken-without-id","display_name":"Broken"}],"total":1}`},
+		{"row_with_blank_id_fails_closed", `{"items":[{"id":"   ","name":"broken-blank-id","display_name":"Broken"}],"total":1}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := newVisibilityParityCloud()
+			cloud.extraImages = []provision.Image{nameless}
+			cloud.ownPages = []parityOwnPage{{
+				status: http.StatusOK,
+				body:   tc.body,
+			}}
+			dir := setupVisibilityParityEnv(t, cloud, "", false)
+
+			code, fields, _ := runCLIJSONFailure(t, "init", "--non-interactive", "--image", "Ubuntu Display Only")
+			if code != clerrors.ExitAPI || fields["reason"] != clerrors.CodeAPIError {
+				t.Fatalf("CLI init(%s): exit=%d fields=%v, want API_ERROR/%d", tc.name, code, fields, clerrors.ExitAPI)
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, ".evo.yaml")); statErr == nil {
+				t.Errorf("CLI init(%s) wrote .evo.yaml despite invalid project image row", tc.name)
+			}
+		})
+	}
 }
