@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -255,11 +256,12 @@ type Interface struct {
 
 // UnmarshalJSON decodes an interface item. Nested references must be null or
 // valid objects (except subnet, which older fixtures may encode as a CIDR
-// string); a non-null vm object must carry a non-empty id, security_groups
-// must be an explicit JSON array of objects with non-empty ids, and any
-// allowed_address_pairs entries must be valid objects with an ip_address so
-// incomplete API responses are never mistaken for free interfaces, empty
-// groups, or empty address pairs.
+// string); id and non-null vm.id must be valid UUIDs, security_groups must be
+// an explicit JSON array of complete objects (UUID id, non-empty name and
+// state), and any allowed_address_pairs entries must be valid objects with a
+// valid IP/CIDR ip_address and non-empty mac_address so incomplete or corrupt
+// API responses are never mistaken for free interfaces, empty groups, or
+// incomplete address pairs.
 func (in *Interface) UnmarshalJSON(b []byte) error {
 	type plain Interface
 	var raw struct {
@@ -275,6 +277,9 @@ func (in *Interface) UnmarshalJSON(b []byte) error {
 	}
 	*in = Interface(raw.plain)
 	in.ID = strings.TrimSpace(in.ID)
+	if !isUUID(in.ID) {
+		return fmt.Errorf("%s", i18n.T("interface has invalid id", "у интерфейса некорректный id"))
+	}
 	var err error
 	if in.Subnet, err = decodeNestedObject[InterfaceSubnet](raw.Subnet, true); err != nil {
 		return err
@@ -284,8 +289,8 @@ func (in *Interface) UnmarshalJSON(b []byte) error {
 	}
 	if in.VM != nil {
 		in.VM.ID = strings.TrimSpace(in.VM.ID)
-		if in.VM.ID == "" {
-			return fmt.Errorf("%s", i18n.T("interface vm missing id", "в объекте ВМ интерфейса отсутствует id"))
+		if !isUUID(in.VM.ID) {
+			return fmt.Errorf("%s", i18n.T("interface vm has invalid id", "в объекте ВМ интерфейса некорректный id"))
 		}
 	}
 	if in.FloatingIP, err = decodeNestedObject[IfaceFloatingIP](raw.FloatingIP, false); err != nil {
@@ -296,8 +301,11 @@ func (in *Interface) UnmarshalJSON(b []byte) error {
 	}
 	for i := range in.SecurityGroups {
 		in.SecurityGroups[i].ID = strings.TrimSpace(in.SecurityGroups[i].ID)
-		if in.SecurityGroups[i].ID == "" {
-			return fmt.Errorf("%s", i18n.T("interface security_groups entry missing id", "в элементе security_groups интерфейса отсутствует id"))
+		if !isUUID(in.SecurityGroups[i].ID) {
+			return fmt.Errorf("%s", i18n.T("interface security_groups entry has invalid id", "в элементе security_groups интерфейса некорректный id"))
+		}
+		if strings.TrimSpace(in.SecurityGroups[i].Name) == "" || strings.TrimSpace(in.SecurityGroups[i].State) == "" {
+			return fmt.Errorf("%s", i18n.T("interface security_groups entry missing name or state", "в элементе security_groups интерфейса отсутствует name или state"))
 		}
 	}
 	if in.AllowedAddressPairs, err = decodeOptionalObjectArray[AddressPair](raw.AllowedAddressPairs, "allowed_address_pairs"); err != nil {
@@ -306,11 +314,44 @@ func (in *Interface) UnmarshalJSON(b []byte) error {
 	for i := range in.AllowedAddressPairs {
 		in.AllowedAddressPairs[i].IPAddress = strings.TrimSpace(in.AllowedAddressPairs[i].IPAddress)
 		in.AllowedAddressPairs[i].MACAddress = strings.TrimSpace(in.AllowedAddressPairs[i].MACAddress)
-		if in.AllowedAddressPairs[i].IPAddress == "" {
-			return fmt.Errorf("%s", i18n.T("interface allowed_address_pairs entry missing ip_address", "в элементе allowed_address_pairs интерфейса отсутствует ip_address"))
+		if !validIPOrCIDR(in.AllowedAddressPairs[i].IPAddress) {
+			return fmt.Errorf("%s", i18n.T("interface allowed_address_pairs entry has invalid ip_address", "в элементе allowed_address_pairs интерфейса некорректный ip_address"))
+		}
+		if in.AllowedAddressPairs[i].MACAddress == "" {
+			return fmt.Errorf("%s", i18n.T("interface allowed_address_pairs entry missing mac_address", "в элементе allowed_address_pairs интерфейса отсутствует mac_address"))
 		}
 	}
 	return nil
+}
+
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch i {
+		case 8, 13, 18, 23:
+			if s[i] != '-' {
+				return false
+			}
+		default:
+			c := s[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validIPOrCIDR(s string) bool {
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return addr.Zone() == ""
+	}
+	if _, err := netip.ParsePrefix(s); err == nil {
+		return true
+	}
+	return false
 }
 
 func decodeRequiredObjectArray[T any](raw json.RawMessage, field string) ([]T, error) {

@@ -59,8 +59,10 @@ type OpenLeftRule struct {
 // vmID: the active ingress rules of its groups whose source is the
 // internet (sgrules.Internet — the threshold, not two literals) and that
 // this delete does not close (closing: the ids of the rules it deletes).
-// groupIDs are the groups the records of the VM name; with none, the
-// groups of the VM's interfaces. nil when nothing stays and all was read.
+// groupIDs are the groups the records of the VM name; they are merged with
+// the groups of the VM's live interfaces (deduplicated case-insensitively)
+// so extra groups attached to the VM are never missed. nil when nothing
+// stays and all was read.
 func (e *Engine) OpenLeft(ctx context.Context, projectID, vmID string, groupIDs []string, closing map[string]bool) *OpenLeft {
 	if e.Cloud == nil {
 		return nil
@@ -68,18 +70,40 @@ func (e *Engine) OpenLeft(ctx context.Context, projectID, vmID string, groupIDs 
 	ctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
 	defer cancel()
 	interfaces, ifErr := e.Cloud.ListInterfaces(ctx, projectID)
-	if len(groupIDs) == 0 {
-		if ifErr != nil {
+	seen := map[string]bool{}
+	var merged []string
+	addGroup := func(raw string) {
+		gid := strings.TrimSpace(raw)
+		if gid == "" {
+			return
+		}
+		gKey := strings.ToLower(gid)
+		if !seen[gKey] {
+			seen[gKey] = true
+			merged = append(merged, gid)
+		}
+	}
+	for _, gid := range groupIDs {
+		addGroup(gid)
+	}
+	out := &OpenLeft{}
+	if ifErr != nil {
+		if len(merged) == 0 {
 			return &OpenLeft{Unread: clerrors.Reason(ifErr)}
 		}
-		seen := map[string]bool{}
+		out.Unread = clerrors.Reason(ifErr)
+	} else {
 		vmKey := strings.TrimSpace(vmID)
 		for _, in := range interfaces {
 			if in == nil {
 				continue
 			}
-			if in.VM != nil && strings.TrimSpace(in.VM.ID) == "" {
-				return &OpenLeft{Unread: clerrors.CodeAPIError}
+			if in.VM != nil {
+				inVMID := strings.TrimSpace(in.VM.ID)
+				if inVMID == "" || (isUUID(vmKey) && !isUUID(inVMID)) {
+					out.Unread = clerrors.CodeAPIError
+					break
+				}
 			}
 			if in.VM == nil || !strings.EqualFold(strings.TrimSpace(in.VM.ID), vmKey) {
 				continue
@@ -87,17 +111,20 @@ func (e *Engine) OpenLeft(ctx context.Context, projectID, vmID string, groupIDs 
 			for _, g := range in.SecurityGroups {
 				gid := strings.TrimSpace(g.ID)
 				if gid == "" {
-					return &OpenLeft{Unread: clerrors.CodeAPIError}
+					out.Unread = clerrors.CodeAPIError
+					break
 				}
-				gKey := strings.ToLower(gid)
-				if !seen[gKey] {
-					seen[gKey] = true
-					groupIDs = append(groupIDs, gid)
-				}
+				addGroup(gid)
+			}
+			if out.Unread != "" {
+				break
 			}
 		}
 	}
-	if len(groupIDs) == 0 {
+	if len(merged) == 0 {
+		if out.Unread != "" {
+			return out
+		}
 		return nil
 	}
 	groups, err := e.Cloud.ListSecurityGroups(ctx, projectID)
@@ -110,8 +137,7 @@ func (e *Engine) OpenLeft(ctx context.Context, projectID, vmID string, groupIDs 
 			byID[strings.ToLower(strings.TrimSpace(g.ID))] = g
 		}
 	}
-	out := &OpenLeft{}
-	for _, id := range groupIDs {
+	for _, id := range merged {
 		group := byID[strings.ToLower(strings.TrimSpace(id))]
 		if group == nil {
 			// Not a group of this project any more: nothing of it to say.

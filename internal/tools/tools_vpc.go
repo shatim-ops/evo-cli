@@ -343,6 +343,16 @@ func interfaceAttached(in *provision.Interface) bool {
 	return in != nil && in.VM != nil && strings.TrimSpace(in.VM.ID) != ""
 }
 
+func validIPOrCIDR(s string) bool {
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return addr.Zone() == ""
+	}
+	if _, err := netip.ParsePrefix(s); err == nil {
+		return true
+	}
+	return false
+}
+
 func validateInterface(in *provision.Interface) error {
 	if in == nil {
 		return clierrors.New(clierrors.CodeAPIError,
@@ -355,24 +365,24 @@ func validateInterface(in *provision.Interface) error {
 			i18n.T("Retry the read; every project interface must have a valid UUID.",
 				"Повторите чтение: у каждого интерфейса проекта должен быть корректный UUID."))
 	}
-	if in.VM != nil && strings.TrimSpace(in.VM.ID) == "" {
+	if in.VM != nil && !isUUID(strings.TrimSpace(in.VM.ID)) {
 		return clierrors.New(clierrors.CodeAPIError,
-			i18n.T("interface response has incomplete vm object without id", "ответ об интерфейсе содержит неполный объект ВМ без id"),
-			i18n.T("Retry the read; evo does not treat an interface with an incomplete owner as free.",
-				"Повторите чтение: evo не считает интерфейс с неполными сведениями о владельце свободным."))
+			i18n.T("interface response has invalid vm id", "ответ об интерфейсе содержит некорректный id ВМ"),
+			i18n.T("Retry the read; evo does not treat an interface with an incomplete or invalid owner as free.",
+				"Повторите чтение: evo не считает интерфейс с неполными или некорректными сведениями о владельце свободным."))
 	}
 	for _, g := range in.SecurityGroups {
-		if strings.TrimSpace(g.ID) == "" {
+		if !isUUID(strings.TrimSpace(g.ID)) || strings.TrimSpace(g.Name) == "" || strings.TrimSpace(g.State) == "" {
 			return clierrors.New(clierrors.CodeAPIError,
-				i18n.T("interface response has security group without id", "ответ об интерфейсе содержит группу безопасности без id"),
+				i18n.T("interface response has incomplete security group entry", "ответ об интерфейсе содержит неполную запись группы безопасности"),
 				i18n.T("Retry the read; evo does not hide incomplete security group bindings.",
 					"Повторите чтение: evo не скрывает неполные привязки групп безопасности."))
 		}
 	}
 	for _, p := range in.AllowedAddressPairs {
-		if strings.TrimSpace(p.IPAddress) == "" {
+		if !validIPOrCIDR(strings.TrimSpace(p.IPAddress)) || strings.TrimSpace(p.MACAddress) == "" {
 			return clierrors.New(clierrors.CodeAPIError,
-				i18n.T("interface response has incomplete allowed_address_pairs entry", "ответ об интерфейсе содержит неполную запись allowed_address_pairs"),
+				i18n.T("interface response has invalid or incomplete allowed_address_pairs entry", "ответ об интерфейсе содержит некорректную или неполную запись allowed_address_pairs"),
 				i18n.T("Retry the read.", "Повторите чтение."))
 		}
 	}

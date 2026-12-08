@@ -8,10 +8,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -247,6 +249,78 @@ func TestCLI_InterfaceCompletionSanitizesNoteAndSkipsTgCreate(t *testing.T) {
 	}
 	if why := unclean(strings.ReplaceAll(subOut, "\t", " ")); why != "" {
 		t.Fatalf("subnet completion output contained unsafe characters (%s): %q", why, subOut)
+	}
+}
+
+type collidingSubnetCompletionCloud struct{ previewCloud }
+
+func (collidingSubnetCompletionCloud) ListSubnets(context.Context, string) ([]*provision.Subnet, error) {
+	return []*provision.Subnet{
+		{ID: paritySubnet, Name: "00000000-0000-0000-0000-0000000000b2", SubnetAddress: "192.0.2.0/24", State: "created"},
+		{ID: "00000000-0000-0000-0000-0000000000b2", Name: "db-sub", SubnetAddress: "192.0.3.0/24", State: "created"},
+	}, nil
+}
+
+func TestCLI_InterfaceCompletionCollisionAndLeadingSpace(t *testing.T) {
+	withCloud(t, collidingSubnetCompletionCloud{})
+	t.Setenv("CLOUDRU_CONFIG_DIR", t.TempDir())
+	t.Setenv("CLOUDRU_KEY_ID", "00000000000000000000000000000000")
+	t.Setenv("CLOUDRU_SECRET", "00000000000000000000000000000000")
+
+	runComplete := func(verb string, args ...string) string {
+		t.Helper()
+		root := newRootCmd()
+		root.SetArgs(append([]string{verb}, args...))
+		var out bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&bytes.Buffer{})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("%s %v: %v", verb, args, err)
+		}
+		return out.String()
+	}
+
+	const secondSubnet = "00000000-0000-0000-0000-0000000000b2"
+	subOut := runComplete("__complete", "vpc", "interfaces", "--subnet", "")
+	if count := strings.Count(subOut, secondSubnet+"\t"); count != 1 {
+		t.Fatalf("expected exactly one candidate for %s, got %d:\n%q", secondSubnet, count, subOut)
+	}
+	if !strings.Contains(subOut, secondSubnet+"\tdb-sub") {
+		t.Fatalf("expected %s to point to db-sub:\n%q", secondSubnet, subOut)
+	}
+	if strings.Contains(subOut, secondSubnet+"\t"+paritySubnet) {
+		t.Fatalf("ambiguous name-vs-UUID candidate leaked:\n%q", subOut)
+	}
+	if !strings.Contains(subOut, paritySubnet+"\t"+secondSubnet) {
+		t.Fatalf("first subnet UUID candidate missing:\n%q", subOut)
+	}
+
+	// Cobra strips leading whitespace on completion values, so a leading-space
+	// candidate must never be emitted by __complete or __completeNoDesc.
+	var secretListCalls int
+	origBase := httpretry.DefaultBase
+	t.Cleanup(func() { httpretry.DefaultBase = origBase })
+	httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "secretmanager.api.cloud.ru" && r.URL.Path == "/v2/secret" {
+			secretListCalls++
+			body := `{"secrets":[{"id":"00000000-0000-4000-8000-00000000c001","name":"leading","path":" team/db"},{"id":"00000000-0000-4000-8000-00000000c002","name":"plain","path":"team/db"}]}`
+			return contractRT{status: http.StatusOK, body: body}.RoundTrip(r)
+		}
+		return origBase.RoundTrip(r)
+	})
+	// Positive control: empty prefix offers the safe "team/db" candidate only.
+	allSecretsOut := runComplete("__complete", "secret", "get", "")
+	if secretListCalls == 0 {
+		t.Fatal("secret completion did not query /v2/secret")
+	}
+	if !strings.Contains(allSecretsOut, "team/db\tplain") || strings.Contains(allSecretsOut, "leading") {
+		t.Fatalf("__complete secret get \"\" = %q, want only team/db\\tplain", allSecretsOut)
+	}
+	for _, verb := range []string{"__complete", "__completeNoDesc"} {
+		out := runComplete(verb, "secret", "get", " ")
+		if strings.Contains(out, "team/db") {
+			t.Fatalf("%s secret get \" \" leaked trimmed team/db candidate:\n%q", verb, out)
+		}
 	}
 }
 

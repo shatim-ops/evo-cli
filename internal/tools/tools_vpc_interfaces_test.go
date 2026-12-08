@@ -20,6 +20,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 const (
@@ -962,11 +963,19 @@ func TestInterfaceRead_StrictFieldsCompletionAndOpenLeft(t *testing.T) {
 			t.Fatalf("interface_get canonical UUID after padded list failed: isErr=%v out=%v", isErr, cardOut)
 		}
 
-		// Direct stub with un-trimmed UUID must also match between list and card.
+		// Direct stub with un-trimmed UUID must also normalize ID in BOTH list and card.
 		stubPadded := &ifaceTestCloud{interfaces: []*provision.Interface{{
 			ID: " " + ifaceAttachedID + " ", Name: "web-nic", SecurityGroups: []provision.InterfaceGroup{},
 		}}}
 		rStubPadded := newIfaceTestRegistry(stubPadded)
+		listStub, isErr := callIfaceTool(t, rStubPadded, "list_interfaces", map[string]any{})
+		if isErr {
+			t.Fatalf("stub list_interfaces padded UUID failed: %v", listStub)
+		}
+		stubRows, _ := listStub["interfaces"].([]any)
+		if len(stubRows) != 1 || stubRows[0].(map[string]any)["id"] != ifaceAttachedID {
+			t.Fatalf("stub list_interfaces padded UUID returned %v, want trimmed %s", stubRows, ifaceAttachedID)
+		}
 		cardStub, isErr := callIfaceTool(t, rStubPadded, "interface_get", map[string]any{"interface_id": ifaceAttachedID})
 		if isErr || cardStub["id"] != ifaceAttachedID {
 			t.Fatalf("stub interface_get padded UUID: isErr=%v out=%v", isErr, cardStub)
@@ -1032,6 +1041,275 @@ func TestInterfaceRead_StrictFieldsCompletionAndOpenLeft(t *testing.T) {
 		}
 		if out, isErr := callIfaceTool(t, rNullPair, "interface_get", map[string]any{"interface_id": ifaceAttachedID}); !isErr || out["reason"] != clierrors.CodeAPIError {
 			t.Fatalf("interface_get allowed_address_pairs:[null]: isErr=%v out=%v, want API_ERROR", isErr, out)
+		}
+	})
+
+	// Malformed non-empty vm.id and security_groups[].id must fail with API_ERROR
+	// and surface Unread=API_ERROR in OpenLeft (never decode as free:false or nil).
+	t.Run("malformed_vm_and_sg_ids_fail_and_warn_OpenLeft", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+			stub *provision.Interface
+		}{
+			{
+				name: "malformed vm.id",
+				body: `{"items":[{"id":"` + ifaceAttachedID + `","name":"web-nic","ip_address":"10.0.1.10","state":"created","type":"regular","primary":true,"vm":{"id":"malformed-id","name":"web-01","state":"running"},"security_groups":[{"id":"` + ifaceSGWebID + `","name":"sg-web","state":"created"}]}],"total":1}`,
+				stub: &provision.Interface{
+					ID:             ifaceAttachedID,
+					Name:           "web-nic",
+					VM:             &provision.InterfaceVM{ID: "malformed-id", Name: "web-01", State: "running"},
+					SecurityGroups: []provision.InterfaceGroup{{ID: ifaceSGWebID, Name: "sg-web", State: "created"}},
+				},
+			},
+			{
+				name: "malformed security_groups[0].id",
+				body: `{"items":[{"id":"` + ifaceAttachedID + `","name":"web-nic","ip_address":"10.0.1.10","state":"created","type":"regular","primary":true,"vm":{"id":"` + ifaceVMID + `","name":"web-01","state":"running"},"security_groups":[{"id":"malformed-id","name":"sg-web","state":"created"}]}],"total":1}`,
+				stub: &provision.Interface{
+					ID:             ifaceAttachedID,
+					Name:           "web-nic",
+					VM:             &provision.InterfaceVM{ID: ifaceVMID, Name: "web-01", State: "running"},
+					SecurityGroups: []provision.InterfaceGroup{{ID: "malformed-id", Name: "sg-web", State: "created"}},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var reads int
+				adapter := newHTTPWorld(tc.body, &reads)
+				r := newIfaceTestRegistry(adapter)
+				if out, isErr := callIfaceTool(t, r, "list_interfaces", map[string]any{}); !isErr || out["reason"] != clierrors.CodeAPIError {
+					t.Fatalf("HTTP list_interfaces (%s): isErr=%v out=%v, want API_ERROR", tc.name, isErr, out)
+				}
+				if out, isErr := callIfaceTool(t, r, "interface_get", map[string]any{"interface_id": ifaceAttachedID}); !isErr || out["reason"] != clierrors.CodeAPIError {
+					t.Fatalf("HTTP interface_get (%s): isErr=%v out=%v, want API_ERROR", tc.name, isErr, out)
+				}
+				eng := &engine.Engine{Cloud: adapter}
+				if left := eng.OpenLeft(context.Background(), ifaceTestProject, ifaceVMID, nil, nil); left == nil || left.Unread != clierrors.CodeAPIError || reads != 0 {
+					t.Fatalf("HTTP OpenLeft (%s) = %+v (reads=%d), want Unread=%s and 0 reads", tc.name, left, reads, clierrors.CodeAPIError)
+				}
+
+				rStub := newIfaceTestRegistry(&ifaceTestCloud{interfaces: []*provision.Interface{tc.stub}})
+				if out, isErr := callIfaceTool(t, rStub, "list_interfaces", map[string]any{}); !isErr || out["reason"] != clierrors.CodeAPIError {
+					t.Fatalf("stub list_interfaces (%s): isErr=%v out=%v, want API_ERROR", tc.name, isErr, out)
+				}
+				if out, isErr := callIfaceTool(t, rStub, "interface_get", map[string]any{"interface_id": ifaceAttachedID}); !isErr || out["reason"] != clierrors.CodeAPIError {
+					t.Fatalf("stub interface_get (%s): isErr=%v out=%v, want API_ERROR", tc.name, isErr, out)
+				}
+			})
+		}
+	})
+
+	// Incomplete allowed_address_pairs and incomplete security_groups entries
+	// must fail with API_ERROR rather than emitting empty strings.
+	t.Run("strict_address_pairs_and_sg_completeness", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+			stub *provision.Interface
+		}{
+			{
+				name: "pair missing mac_address",
+				body: `{"items":[{"id":"` + ifaceAttachedID + `","name":"web-nic","ip_address":"10.0.1.10","state":"created","type":"regular","vm":null,"security_groups":[],"allowed_address_pairs":[{"ip_address":"10.0.1.30"}]}],"total":1}`,
+				stub: &provision.Interface{ID: ifaceAttachedID, Name: "web-nic", SecurityGroups: []provision.InterfaceGroup{}, AllowedAddressPairs: []provision.AddressPair{{IPAddress: "10.0.1.30"}}},
+			},
+			{
+				name: "pair null mac_address",
+				body: `{"items":[{"id":"` + ifaceAttachedID + `","name":"web-nic","ip_address":"10.0.1.10","state":"created","type":"regular","vm":null,"security_groups":[],"allowed_address_pairs":[{"ip_address":"10.0.1.30","mac_address":null}]}],"total":1}`,
+			},
+			{
+				name: "pair invalid ip_address",
+				body: `{"items":[{"id":"` + ifaceAttachedID + `","name":"web-nic","ip_address":"10.0.1.10","state":"created","type":"regular","vm":null,"security_groups":[],"allowed_address_pairs":[{"ip_address":"not-an-ip","mac_address":"02:00:00:00:00:01"}]}],"total":1}`,
+				stub: &provision.Interface{ID: ifaceAttachedID, Name: "web-nic", SecurityGroups: []provision.InterfaceGroup{}, AllowedAddressPairs: []provision.AddressPair{{IPAddress: "not-an-ip", MACAddress: "02:00:00:00:00:01"}}},
+			},
+			{
+				name: "direct stub empty pair",
+				stub: &provision.Interface{ID: ifaceAttachedID, Name: "web-nic", SecurityGroups: []provision.InterfaceGroup{}, AllowedAddressPairs: []provision.AddressPair{{}}},
+			},
+			{
+				name: "security group missing name",
+				body: `{"items":[{"id":"` + ifaceAttachedID + `","name":"web-nic","ip_address":"10.0.1.10","state":"created","type":"regular","vm":null,"security_groups":[{"id":"` + ifaceSGWebID + `","state":"created"}]}],"total":1}`,
+				stub: &provision.Interface{ID: ifaceAttachedID, Name: "web-nic", SecurityGroups: []provision.InterfaceGroup{{ID: ifaceSGWebID, State: "created"}}},
+			},
+			{
+				name: "security group missing state",
+				body: `{"items":[{"id":"` + ifaceAttachedID + `","name":"web-nic","ip_address":"10.0.1.10","state":"created","type":"regular","vm":null,"security_groups":[{"id":"` + ifaceSGWebID + `","name":"sg-web"}]}],"total":1}`,
+				stub: &provision.Interface{ID: ifaceAttachedID, Name: "web-nic", SecurityGroups: []provision.InterfaceGroup{{ID: ifaceSGWebID, Name: "sg-web"}}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.body != "" {
+					r := newIfaceTestRegistry(newHTTPWorld(tc.body, nil))
+					if out, isErr := callIfaceTool(t, r, "list_interfaces", map[string]any{}); !isErr || out["reason"] != clierrors.CodeAPIError {
+						t.Fatalf("HTTP list_interfaces (%s): isErr=%v out=%v, want API_ERROR", tc.name, isErr, out)
+					}
+					if out, isErr := callIfaceTool(t, r, "interface_get", map[string]any{"interface_id": ifaceAttachedID}); !isErr || out["reason"] != clierrors.CodeAPIError {
+						t.Fatalf("HTTP interface_get (%s): isErr=%v out=%v, want API_ERROR", tc.name, isErr, out)
+					}
+				}
+				if tc.stub != nil {
+					rStub := newIfaceTestRegistry(&ifaceTestCloud{interfaces: []*provision.Interface{tc.stub}})
+					if out, isErr := callIfaceTool(t, rStub, "list_interfaces", map[string]any{}); !isErr || out["reason"] != clierrors.CodeAPIError {
+						t.Fatalf("stub list_interfaces (%s): isErr=%v out=%v, want API_ERROR", tc.name, isErr, out)
+					}
+					if out, isErr := callIfaceTool(t, rStub, "interface_get", map[string]any{"interface_id": ifaceAttachedID}); !isErr || out["reason"] != clierrors.CodeAPIError {
+						t.Fatalf("stub interface_get (%s): isErr=%v out=%v, want API_ERROR", tc.name, isErr, out)
+					}
+				}
+			})
+		}
+
+		// Positive control: CIDR ip_address + valid mac_address succeeds.
+		cidrBody := `{"items":[{"id":"` + ifaceAttachedID + `","name":"web-nic","ip_address":"10.0.1.10","state":"created","type":"regular","vm":null,"security_groups":[{"id":"` + ifaceSGWebID + `","name":"sg-web","state":"created"}],"allowed_address_pairs":[{"ip_address":"10.0.1.0/24","mac_address":"02:00:00:00:00:01"}]}],"total":1}`
+		rOK := newIfaceTestRegistry(newHTTPWorld(cidrBody, nil))
+		card, isErr := callIfaceTool(t, rOK, "interface_get", map[string]any{"interface_id": ifaceAttachedID})
+		if isErr {
+			t.Fatalf("interface_get valid CIDR pair failed: %v", card)
+		}
+		pairs, _ := card["allowed_address_pairs"].([]any)
+		if len(pairs) != 1 || pairs[0].(map[string]any)["ip_address"] != "10.0.1.0/24" {
+			t.Fatalf("unexpected allowed_address_pairs: %v", card["allowed_address_pairs"])
+		}
+	})
+
+	// Completion must avoid duplicate/ambiguous candidates when one subnet's
+	// name equals another subnet's UUID, and must drop leading-space candidates.
+	t.Run("completion_subnet_name_uuid_collision_and_leading_space", func(t *testing.T) {
+		cloud := newIfaceTestCloud()
+		cloud.subnets = []*provision.Subnet{
+			{ID: ifaceSubnetID, Name: ifaceOtherSubnetID, SubnetAddress: "10.0.1.0/24", State: "created", AvailabilityZoneID: ifaceZoneID},
+			{ID: ifaceOtherSubnetID, Name: "db-sub", SubnetAddress: "10.0.2.0/24", State: "created", AvailabilityZoneID: ifaceZoneID},
+		}
+		r := completionRegistry(t, cloud, completionCfg)
+
+		cands := r.Complete(context.Background(), "list_interfaces", "subnet", "")
+		var otherIDNotes []string
+		var firstIDCount int
+		for _, c := range cands {
+			if c.Value == ifaceOtherSubnetID {
+				otherIDNotes = append(otherIDNotes, c.Note)
+			}
+			if c.Value == ifaceSubnetID {
+				firstIDCount++
+			}
+		}
+		if firstIDCount != 1 {
+			t.Fatalf("expected 1 candidate for first subnet UUID %s, got %d in %+v", ifaceSubnetID, firstIDCount, cands)
+		}
+		if !slices.Equal(otherIDNotes, []string{"db-sub"}) {
+			t.Fatalf("candidates for %s had notes %v, want only [db-sub] (no duplicate pointing to first subnet): %+v", ifaceOtherSubnetID, otherIDNotes, cands)
+		}
+
+		// Selecting every offered candidate resolves unambiguously to its own subnet.
+		for ref, wantNIC := range map[string]string{
+			ifaceSubnetID:      ifaceAttachedID,
+			ifaceOtherSubnetID: ifaceFreeID,
+			"db-sub":           ifaceFreeID,
+		} {
+			out, isErr := callIfaceTool(t, r, "list_interfaces", map[string]any{"subnet": ref})
+			if isErr {
+				t.Fatalf("list_interfaces subnet=%s failed: %v", ref, out)
+			}
+			rows, _ := out["interfaces"].([]any)
+			if len(rows) != 1 || rows[0].(map[string]any)["id"] != wantNIC {
+				t.Fatalf("list_interfaces subnet=%s returned %v, want only %s", ref, rows, wantNIC)
+			}
+		}
+
+		// Leading-space candidate must never be offered (Cobra strips leading spaces).
+		rSecret := completionRegistry(t, cloud, completionCfg)
+		rSecret.unchecked["secret_list"] = func(context.Context, map[string]any) (string, bool) {
+			return toJSON(map[string]any{"secrets": []map[string]any{
+				{"id": "00000000-0000-4000-8000-00000000a211", "name": "leading-space", "path": " team/db"},
+				{"id": "00000000-0000-4000-8000-00000000a212", "name": "plain", "path": "team/db"},
+			}}), false
+		}
+		if got := rSecret.Complete(context.Background(), "secret_get", "path", " "); len(got) != 0 {
+			t.Fatalf("Complete(secret_get, path, \" \") = %+v, want empty", got)
+		}
+		gotAll := rSecret.Complete(context.Background(), "secret_get", "path", "")
+		if len(gotAll) != 1 || gotAll[0].Value != "team/db" || gotAll[0].Note != "plain" {
+			t.Fatalf("Complete(secret_get, path, \"\") = %+v, want only team/db", gotAll)
+		}
+	})
+
+	// End-to-end destroy preview regression: local record knows group A (no
+	// open rules) with uppercase VM UUID, while live interface has A and B
+	// (open TCP/22 from 0.0.0.0/0); destroy preview must report B's rule.
+	t.Run("destroy_preview_merges_recorded_group_A_with_live_group_B", func(t *testing.T) {
+		ruleCalls := map[string]int{}
+		adapter := provision.NewCloudRuAdapter(&http.Client{Transport: ifaceToolsRTFunc(func(req *http.Request) (*http.Response, error) {
+			var body string
+			switch req.URL.Path {
+			case "/api/v1/vms":
+				body = `{"items":[{"id":"` + ifaceVMID + `","name":"web-01","state":"running"}],"total":1}`
+			case "/api/v1/vms/" + ifaceVMID:
+				body = `{"id":"` + ifaceVMID + `","name":"web-01","state":"running","interfaces":[]}`
+			case "/api/v1/interfaces":
+				body = `{"items":[{"id":"` + ifaceAttachedID + `","name":"web-nic","ip_address":"10.0.1.10","state":"created","type":"regular","primary":true,"vm":{"id":"` + ifaceVMID + `","name":"web-01","state":"running"},"security_groups":[{"id":"` + ifaceSGWebID + `","name":"sg-a","state":"created"},{"id":"` + ifaceSGDBID + `","name":"sg-b","state":"created"}]}],"total":1}`
+			case "/api/v1/security-groups":
+				body = `{"items":[{"id":"` + ifaceSGWebID + `","name":"sg-a","state":"created"},{"id":"` + ifaceSGDBID + `","name":"sg-b","state":"created"}],"total":2}`
+			case "/api/v1/security-groups/" + ifaceSGWebID + "/rules":
+				ruleCalls[ifaceSGWebID]++
+				body = `{"items":[],"total":0}`
+			case "/api/v1/security-groups/" + ifaceSGDBID + "/rules":
+				ruleCalls[ifaceSGDBID]++
+				body = `{"items":[{"id":"00000000-0000-4000-8000-00000000a172","direction":"ingress","ip_protocol":"tcp","port_range":"22:22","remote_ip_prefix":"0.0.0.0/0","state":"created"}],"total":1}`
+			case "/api/v1/floating-ips":
+				body = `{"items":[],"total":0}`
+			default:
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"message":"not found"}`)),
+					Request:    req,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    req,
+			}, nil
+		})}, "https://compute.api.cloud.ru")
+		adapter.SetToken("tok")
+		adapter.Backoff = time.Millisecond
+
+		dir := t.TempDir()
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID:                strings.ToUpper(ifaceVMID),
+			VMID:              strings.ToUpper(ifaceVMID),
+			VMName:            "web-01",
+			ProjectID:         ifaceTestProject,
+			Status:            "running",
+			SecurityGroupID:   strings.ToUpper(ifaceSGWebID),
+			SecurityGroupName: "sg-a",
+		})
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config:   config.Config{ProjectID: ifaceTestProject},
+				Auth:     staticToken{},
+				Cloud:    adapter,
+				StateDir: dir,
+			}, nil
+		})
+		r.SetStateDir(dir)
+
+		out, _ := callIfaceTool(t, r, "destroy", map[string]any{"vm_id": ifaceVMID})
+		if out["status"] != "confirmation_required" {
+			t.Fatalf("destroy preview failed: out=%v", out)
+		}
+		rawLeft, _ := json.Marshal(out["open_to_internet_left"])
+		if out["open_to_internet_left"] == nil || !strings.Contains(string(rawLeft), ifaceSGDBID) || !strings.Contains(string(rawLeft), "22:22") {
+			t.Fatalf("destroy preview lost open rule in live group B: open_to_internet_left=%s out=%v", rawLeft, out)
+		}
+		// Both groups are read once by LabeledRules and once by OpenLeft (never twice in OpenLeft for deduplicated group A).
+		if ruleCalls[ifaceSGWebID] != 2 || ruleCalls[ifaceSGDBID] != 2 {
+			t.Fatalf("ruleCalls = %v, want 2 calls per deduplicated group (1 LabeledRules + 1 OpenLeft)", ruleCalls)
 		}
 	})
 }

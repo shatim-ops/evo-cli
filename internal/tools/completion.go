@@ -149,15 +149,34 @@ func (r *Registry) Complete(ctx context.Context, tool, arg, prefix string) []Can
 		items = completionItems(text, c.field)
 		writeCompletionCache(path, items)
 	}
+	primaryVals := make(map[string]bool, len(items))
+	var nameCounts map[string]int
+	if c.byName && c.field != "name" {
+		nameCounts = make(map[string]int, len(items))
+	}
+	for _, it := range items {
+		if v := it[c.field]; v != "" {
+			primaryVals[strings.ToLower(v)] = true
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				primaryVals[strings.ToLower(trimmed)] = true
+			}
+		}
+		if nameCounts != nil {
+			if name := it["name"]; name != "" {
+				nameCounts[strings.ToLower(name)]++
+			}
+		}
+	}
 	var out []Candidate
 	low := strings.ToLower(prefix)
 	add := func(v, note string) {
 		// Never mutate Candidate.Value: rewriting control/tab/separator
-		// characters would change the inserted shell argument and could
-		// collide with or select a different resource. Skip unsafe values
-		// (ID-backed resources remain completable by their safe ID) and
-		// sanitize only the human-readable Note.
-		if v == "" || output.SanitizeCell(v) != v {
+		// characters or letting Cobra trim leading/trailing whitespace
+		// would change the inserted shell argument and could collide with
+		// or select a different resource. Skip unsafe values (ID-backed
+		// resources remain completable by their safe ID) and sanitize only
+		// the human-readable Note.
+		if v == "" || strings.TrimSpace(v) != v || output.SanitizeCell(v) != v {
 			return
 		}
 		note = strings.TrimSpace(output.SanitizeCell(note))
@@ -173,7 +192,15 @@ func (r *Registry) Complete(ctx context.Context, tool, arg, prefix string) []Can
 		}
 		add(v, note)
 		if c.byName && c.field != "name" {
-			add(it["name"], v)
+			name := it["name"]
+			nameKey := strings.ToLower(name)
+			// Omit secondary name candidates that collide with any item's
+			// primary value (where ID matching wins) or are shared by
+			// multiple items; each item stays unambiguously selectable by
+			// its primary value.
+			if name != "" && !primaryVals[nameKey] && nameCounts[nameKey] == 1 {
+				add(name, v)
+			}
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Value < out[j].Value })

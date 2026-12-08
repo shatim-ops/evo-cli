@@ -36,7 +36,7 @@ func completeValues(tool, arg string) cobra.CompletionFunc {
 		}
 		var out []cobra.Completion
 		for _, c := range registryOf(cmd).Complete(ctx, tool, arg, toComplete) {
-			if c.Value == "" || output.SanitizeCell(c.Value) != c.Value {
+			if c.Value == "" || strings.TrimSpace(c.Value) != c.Value || output.SanitizeCell(c.Value) != c.Value {
 				continue
 			}
 			note := strings.TrimSpace(output.SanitizeCell(c.Note))

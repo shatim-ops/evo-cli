@@ -119,7 +119,7 @@ func notChecked(check string, err error) map[string]any {
 func interfaceGroups(in *provision.Interface) []map[string]any {
 	groups := make([]map[string]any, 0, len(in.SecurityGroups))
 	for _, g := range in.SecurityGroups {
-		groups = append(groups, map[string]any{"id": g.ID, "name": g.Name, "state": g.State})
+		groups = append(groups, map[string]any{"id": strings.TrimSpace(g.ID), "name": g.Name, "state": g.State})
 	}
 	return groups
 }
@@ -130,7 +130,7 @@ func interfaceGroups(in *provision.Interface) []map[string]any {
 func interfacePairs(in *provision.Interface) []map[string]any {
 	pairs := make([]map[string]any, 0, len(in.AllowedAddressPairs))
 	for _, p := range in.AllowedAddressPairs {
-		pairs = append(pairs, map[string]any{"ip_address": p.IPAddress, "mac_address": p.MACAddress})
+		pairs = append(pairs, map[string]any{"ip_address": strings.TrimSpace(p.IPAddress), "mac_address": strings.TrimSpace(p.MACAddress)})
 	}
 	return pairs
 }

@@ -34,7 +34,7 @@ func TestInterfaceUnmarshal_AttachedFreeAndNonObjectSubnet(t *testing.T) {
 			"subnet": {"id": "00000000-0000-4000-8000-000000000031", "name": "app-sub", "subnet_address": "10.0.0.0/24", "state": "created", "routed_network": true},
 			"floating_ip": {"id": "00000000-0000-4000-8000-000000000041", "name": "app-fip", "ip_address": "198.51.100.10", "state": "in_use"},
 			"security_groups": [{"id": "00000000-0000-4000-8000-000000000051", "name": "app-sg", "state": "created"}],
-			"allowed_address_pairs": [{"ip_address": "10.0.0.50", "mac_address": "02:00:00:00:00:01"}]
+			"allowed_address_pairs": [{"ip_address": "10.0.0.50", "mac_address": "02:00:00:00:00:01"}, {"ip_address": "10.0.1.0/24", "mac_address": "02:00:00:00:00:02"}]
 		},
 		{
 			"id": "00000000-0000-4000-8000-000000000012",
@@ -75,7 +75,8 @@ func TestInterfaceUnmarshal_AttachedFreeAndNonObjectSubnet(t *testing.T) {
 	if len(attached.SecurityGroups) != 1 || attached.SecurityGroups[0].Name != "app-sg" {
 		t.Fatalf("attached security_groups mismatch: %+v", attached.SecurityGroups)
 	}
-	if len(attached.AllowedAddressPairs) != 1 || attached.AllowedAddressPairs[0].IPAddress != "10.0.0.50" || attached.AllowedAddressPairs[0].MACAddress != "02:00:00:00:00:01" {
+	if len(attached.AllowedAddressPairs) != 2 || attached.AllowedAddressPairs[0].IPAddress != "10.0.0.50" || attached.AllowedAddressPairs[0].MACAddress != "02:00:00:00:00:01" ||
+		attached.AllowedAddressPairs[1].IPAddress != "10.0.1.0/24" || attached.AllowedAddressPairs[1].MACAddress != "02:00:00:00:00:02" {
 		t.Fatalf("attached allowed_address_pairs mismatch: %+v", attached.AllowedAddressPairs)
 	}
 
@@ -205,6 +206,42 @@ func TestInterfaceUnmarshal_CorruptVMDoesNotDecodeAsFree(t *testing.T) {
 			name: "malformed floating_ip object",
 			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","floating_ip":{"id":42},"security_groups":[]}`,
 		},
+		{
+			name: "malformed interface id",
+			raw:  `{"id":"malformed-id","name":"app-nic","vm":null,"security_groups":[]}`,
+		},
+		{
+			name: "malformed vm id",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":{"id":"malformed-id","name":"web","state":"running"},"security_groups":[]}`,
+		},
+		{
+			name: "malformed security_groups entry id",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":{"id":"00000000-0000-4000-8000-000000000021"},"security_groups":[{"id":"malformed-id","name":"web","state":"created"}]}`,
+		},
+		{
+			name: "security_groups entry missing name",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":{"id":"00000000-0000-4000-8000-000000000021"},"security_groups":[{"id":"00000000-0000-4000-8000-000000000051","state":"created"}]}`,
+		},
+		{
+			name: "security_groups entry missing state",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":{"id":"00000000-0000-4000-8000-000000000021"},"security_groups":[{"id":"00000000-0000-4000-8000-000000000051","name":"web"}]}`,
+		},
+		{
+			name: "security_groups entry with null name",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":{"id":"00000000-0000-4000-8000-000000000021"},"security_groups":[{"id":"00000000-0000-4000-8000-000000000051","name":null,"state":"created"}]}`,
+		},
+		{
+			name: "allowed_address_pairs missing mac_address",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":null,"security_groups":[],"allowed_address_pairs":[{"ip_address":"10.0.1.30"}]}`,
+		},
+		{
+			name: "allowed_address_pairs null mac_address",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":null,"security_groups":[],"allowed_address_pairs":[{"ip_address":"10.0.1.30","mac_address":null}]}`,
+		},
+		{
+			name: "allowed_address_pairs invalid ip_address",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":null,"security_groups":[],"allowed_address_pairs":[{"ip_address":"not-an-ip","mac_address":"02:00:00:00:00:01"}]}`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -280,6 +317,26 @@ func TestListInterfaces_MissingTotalOrIDReturnsAPIError(t *testing.T) {
 		{
 			name: "whitespace-padded duplicate UUID",
 			body: `{"items":[{"id":" 00000000-0000-4000-8000-0000000000ab ","name":"nic-1","security_groups":[]},{"id":"00000000-0000-4000-8000-0000000000ab","name":"nic-2","security_groups":[]}],"total":2}`,
+		},
+		{
+			name: "malformed vm.id",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","vm":{"id":"malformed-id","name":"web","state":"running"},"security_groups":[]}],"total":1}`,
+		},
+		{
+			name: "malformed security_groups[0].id",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","vm":{"id":"00000000-0000-4000-8000-000000000021"},"security_groups":[{"id":"malformed-id","name":"web","state":"created"}]}],"total":1}`,
+		},
+		{
+			name: "security_groups entry missing name and state",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","vm":null,"security_groups":[{"id":"00000000-0000-4000-8000-000000000051"}]}],"total":1}`,
+		},
+		{
+			name: "allowed_address_pairs missing mac_address",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","security_groups":[],"allowed_address_pairs":[{"ip_address":"10.0.1.30"}]}],"total":1}`,
+		},
+		{
+			name: "allowed_address_pairs invalid ip_address",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","security_groups":[],"allowed_address_pairs":[{"ip_address":"not-an-ip","mac_address":"02:00:00:00:00:01"}]}],"total":1}`,
 		},
 	}
 	for _, tc := range cases {

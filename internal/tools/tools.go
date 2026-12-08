@@ -3692,10 +3692,17 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// (engine.OpenLeft): the groups its records here name, else those of
 	// its interfaces.
 	var groupIDs []string
+	seenGroups := map[string]bool{}
 	if readErr == nil {
 		for _, d := range sf.Deployments {
-			if strings.EqualFold(strings.TrimSpace(d.VMID), strings.TrimSpace(target.ID)) && d.SecurityGroupID != "" && !slices.Contains(groupIDs, d.SecurityGroupID) {
-				groupIDs = append(groupIDs, d.SecurityGroupID)
+			if strings.EqualFold(strings.TrimSpace(d.VMID), strings.TrimSpace(target.ID)) {
+				if gid := strings.TrimSpace(d.SecurityGroupID); gid != "" {
+					key := strings.ToLower(gid)
+					if !seenGroups[key] {
+						seenGroups[key] = true
+						groupIDs = append(groupIDs, gid)
+					}
+				}
 			}
 		}
 	}
