@@ -64,9 +64,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	eng, noEngine := r.engineOfProjectCall(ctx, args)
 	if eng != nil {
 		in.Zone, in.Key = eng.Config.Region, eng.Maker()
-		if r.projectBound || networkCreate(name) || cardOf(name) == kindDisk {
-			in.KeyFingerprint = makerFingerprint(eng)
-		}
+		in.KeyFingerprint = makerFingerprint(eng)
 	}
 	// The surface as the journal (D46) has it: a call of the CLI carries
 	// its Caller, a call over MCP none.
@@ -182,7 +180,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			}
 			intent.Hold(rec, out)
 			rec.Held = true
-			intent.Settle(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
+			r.settleCall(dir, rec, settledOf(out))
 			return
 		}
 		// A create the platform took whose operation goes on: the same
@@ -198,9 +196,37 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		if networkCreate(name) {
 			return // Earlier sends are closed only by observed evidence or a redeemed decision.
 		}
-		intent.Settle(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
-		r.settleCreatedByDelete(dir, rec, args, out, eng)
+		r.settleCall(dir, rec, settledOf(out))
+		if !answerRulesOnlyDestroy(answer) {
+			r.settleCreatedByDelete(dir, rec, args, out, eng)
+		}
 	}, nil
+}
+
+func (r *Registry) settleCall(dir string, done intent.Intent, out history.Outcome) {
+	sameProject := r.sameRecordProject(done.ProjectID)
+	if done.Name != "" || done.Target != "" || done.AcceptedID == "" || out.Reason != "" ||
+		(out.Result != history.Found && out.Result != history.Changed && out.Result != history.Created) {
+		intent.Settle(dir, done, out, sameProject)
+		return
+	}
+	var loaded bool
+	var journalIDs map[string]string
+	intent.SettleWithIDs(dir, done, out, sameProject, func(in intent.Intent) string {
+		if !loaded {
+			loaded = true
+			var legacy []intent.Intent
+			for _, cand := range intent.PendingFor(dir, sameProject) {
+				if cand.ID != done.ID && cand.Tool == done.Tool && cand.AcceptedID == "" {
+					legacy = append(legacy, cand)
+				}
+			}
+			if len(legacy) > 0 {
+				journalIDs = r.recordedCreateIDs(dir, legacy)
+			}
+		}
+		return journalIDs[in.ID]
+	})
 }
 
 // settleCreatedByDelete closes earlier cut create intents of the same target
@@ -220,6 +246,10 @@ func (r *Registry) settleCreatedByDelete(dir string, done intent.Intent, args ma
 	if deleteProject == "" && eng != nil {
 		deleteProject = eng.Config.ProjectID
 	}
+	deleteProject = projectscope.Canonical(deleteProject)
+	if deleteProject == "" {
+		return
+	}
 	sameProject := r.sameRecordProject(deleteProject)
 	var eligible []intent.Intent
 	var needJournal []intent.Intent
@@ -233,16 +263,20 @@ func (r *Registry) settleCreatedByDelete(dir string, done intent.Intent, args ma
 		}
 		if sameProject == nil {
 			if in.ProjectID != "" {
-				if projectscope.Canonical(in.ProjectID) != projectscope.Canonical(deleteProject) {
+				if projectscope.Canonical(in.ProjectID) != deleteProject {
 					continue
 				}
-			} else if done.ProjectID != "" {
-				continue
+			} else {
+				// A projectless create is admitted only when the tool itself is
+				// addressed by a parent resource ID (so projectOfCall omits
+				// ProjectID on both the create and its delete).
+				_, _, inByID := intentTarget(in)
+				if !inByID || d.parent == "" || done.ProjectID != "" {
+					continue
+				}
 			}
 		}
-		if (in.Key != nil && done.Key == nil) || (in.Print != "" && in.Key == nil) ||
-			in.Key.Other(done.Key) || in.DifferentMaker(done.Key, done.KeyFingerprint) ||
-			(sameProject != nil && !in.SameMaker(done.Key, done.KeyFingerprint)) {
+		if in.Key.Other(done.Key) || !in.SameMaker(done.Key, done.KeyFingerprint) || in.DifferentMaker(done.Key, done.KeyFingerprint) {
 			continue
 		}
 		eligible = append(eligible, in)
@@ -431,7 +465,7 @@ func (r *Registry) matchesRecord(ctx context.Context, in intent.Intent, eng *eng
 		cur = eng.Maker()
 	}
 	if !r.projectBound {
-		return !in.Key.Other(cur)
+		return !in.Key.Other(cur) && !in.DifferentMaker(cur, makerFingerprint(eng))
 	}
 	if target, ok := targetOfCall(ctx, in.Tool); ok && !target.matches(in.Target) {
 		return false
@@ -1052,9 +1086,19 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 	}
 	eng, _ := r.engineOfProjectCall(ctx, args)
 	out := historyOutcome(name, args, answer)
+	dir := intent.Dir(root)
 	for _, in := range held {
 		if r.matchesRecord(ctx, in, eng) {
 			intent.Close(in, out)
+			done := in
+			done.ProjectID = firstNonEmptyStr(in.ProjectID, callProject(ctx))
+			if eng != nil {
+				done.Key = eng.Maker()
+				done.KeyFingerprint = makerFingerprint(eng)
+			}
+			if !answerRulesOnlyDestroy(answer) {
+				r.settleCreatedByDelete(dir, done, args, out, eng)
+			}
 			forgetPending(ctx)
 		}
 	}
@@ -1227,6 +1271,11 @@ func intentResource(tool string, args map[string]any) (name, target string) {
 			return name, a.name + "=" + v
 		}
 	}
+	if parent := resourceParent(tool); parent != "" {
+		if v, _ := args[parent].(string); v != "" {
+			return name, parent + "=" + v
+		}
+	}
 	return name, ""
 }
 
@@ -1252,6 +1301,18 @@ func intentTarget(in intent.Intent) (a idArg, id string, ok bool) {
 const apiStatusField = "_api_status"
 
 const apiRefusedField = "_api_refused"
+
+const rulesOnlyDestroyField = "_rules_only_destroy"
+
+func answerRulesOnlyDestroy(answer string) bool {
+	if !strings.Contains(answer, `"`+rulesOnlyDestroyField+`"`) {
+		return false
+	}
+	var result struct {
+		RulesOnly bool `json:"_rules_only_destroy"`
+	}
+	return json.Unmarshal([]byte(answer), &result) == nil && result.RulesOnly
+}
 
 func answerOutcomeUnknown(answer string) bool {
 	if strings.Contains(answer, `"`+apiRefusedField+`"`) {
@@ -1282,7 +1343,7 @@ func answerHTTPStatus(answer string) int {
 // record's, not the caller's — the answer stays the same whichever 4xx
 // the platform gave (CMP-7).
 func withoutAPIStatus(answer string) string {
-	if !strings.Contains(answer, `"`+apiStatusField+`"`) && !strings.Contains(answer, `"`+apiRefusedField+`"`) {
+	if !strings.Contains(answer, `"`+apiStatusField+`"`) && !strings.Contains(answer, `"`+apiRefusedField+`"`) && !strings.Contains(answer, `"`+rulesOnlyDestroyField+`"`) {
 		return answer
 	}
 	var m map[string]any
@@ -1291,6 +1352,7 @@ func withoutAPIStatus(answer string) string {
 	}
 	delete(m, apiStatusField)
 	delete(m, apiRefusedField)
+	delete(m, rulesOnlyDestroyField)
 	return toJSON(m)
 }
 

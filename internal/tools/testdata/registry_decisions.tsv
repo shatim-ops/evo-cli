@@ -135,8 +135,8 @@ s3_bucket_delete	-	always	before-handler	-	-	-
 s3_buckets	-	none	none	name	-	-
 s3_get	-	none	none	-	-	-
 s3_ls	-	none	none	-	-	-
-s3_put	-	always	before-handler	key	-	-
-s3_rm	-	always	before-handler	-	-	-
+s3_put	-	always	before-handler	key	bucket=bucket	-
+s3_rm	-	always	before-handler	-	bucket=bucket	-
 secret_add_version	secret_get	always	before-handler	-	-	resolver
 secret_create	-	always	before-handler	path	kms_key_id=kms_key_id	-
 secret_delete	-	always	before-handler	-	-	-

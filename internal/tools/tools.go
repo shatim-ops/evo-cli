@@ -3301,6 +3301,11 @@ func destroyResultFields(result engine.DestroyResult) map[string]any {
 	out := map[string]any{"status": "ok", "deleted_vm": result.VMID, "cleanup_pending": result.CleanupPending}
 	if result.CleanupPending {
 		out["status"] = result.Status
+	} else if result.VMAlreadyDeleted {
+		out["status"] = "already_deleted"
+	}
+	if result.RulesOnly {
+		out[rulesOnlyDestroyField] = true
 	}
 	if !result.SecurityGroupRules.Empty() {
 		out["security_group_rules"] = result.SecurityGroupRules

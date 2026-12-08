@@ -655,14 +655,35 @@ func (in Intent) snapshotOwner(file string) (Intent, error) {
 // When sameProject is set, cleanup requires an admitted project and a known
 // matching key. A nil predicate preserves unrestricted settlement.
 func Settle(dir string, done Intent, out history.Outcome, sameProject func(string) bool) (kept []Intent) {
-	if out.CleanupPending || (done.Name == "" && done.Target == "" && done.AcceptedID == "") {
+	return SettleWithIDs(dir, done, out, sameProject, nil)
+}
+
+// SettleWithIDs behaves like Settle and may resolve a legacy nameless record's
+// resource ID via acceptedID when AcceptedID was not stored on the intent file.
+func SettleWithIDs(dir string, done Intent, out history.Outcome, sameProject func(string) bool, acceptedID func(Intent) string) (kept []Intent) {
+	namelessByID := done.Name == "" && done.Target == ""
+	if out.CleanupPending || (namelessByID && done.AcceptedID == "") {
+		return nil
+	}
+	// A nameless create (such as deploy) may settle an earlier record only on a
+	// confirmed non-error outcome, never on a failure that still echoed vm_id
+	// (e.g. COMPOSE_FAILED classified as Unknown).
+	if namelessByID && (out.Reason != "" || (out.Result != history.Found && out.Result != history.Changed && out.Result != history.Created)) {
 		return nil
 	}
 	for _, in := range PendingFor(dir, sameProject) {
 		if in.ID == done.ID || in.Tool != done.Tool || (sameProject == nil && in.ProjectID != done.ProjectID) {
 			continue
 		}
-		if in.AcceptedID != "" && done.AcceptedID != "" && in.AcceptedID != done.AcceptedID {
+		if namelessByID {
+			inID := in.AcceptedID
+			if inID == "" && acceptedID != nil {
+				inID = acceptedID(in)
+			}
+			if inID == "" || inID != done.AcceptedID {
+				continue
+			}
+		} else if in.AcceptedID != "" && done.AcceptedID != "" && in.AcceptedID != done.AcceptedID {
 			continue
 		}
 		if in.Print != "" {
@@ -677,13 +698,13 @@ func Settle(dir string, done Intent, out history.Outcome, sameProject func(strin
 			}
 			// A tool that names no resource in its arguments (such as deploy)
 			// settles only an earlier identical call without a distinct target.
-			if done.Name == "" && done.Target == "" && (in.Name != "" || in.Target != "") {
+			if namelessByID && (in.Name != "" || in.Target != "") {
 				continue
 			}
-		} else if (done.Name == "" && done.Target == "") || in.Name != done.Name || in.Target != done.Target {
+		} else if namelessByID || in.Name != done.Name || in.Target != done.Target {
 			continue
 		}
-		if in.Key.Other(done.Key) || (sameProject != nil && !in.SameMaker(done.Key, done.KeyFingerprint)) {
+		if in.Key.Other(done.Key) || in.DifferentMaker(done.Key, done.KeyFingerprint) || (sameProject != nil && !in.SameMaker(done.Key, done.KeyFingerprint)) {
 			kept = append(kept, in)
 			continue
 		}

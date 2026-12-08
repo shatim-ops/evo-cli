@@ -208,7 +208,24 @@ func TestSettle_AcceptedIDDistinguishesNamelessCreates(t *testing.T) {
 	if len(Pending(dir)) != 2 {
 		t.Fatalf("refusal without resource ID settled nameless creates: %+v", Pending(dir))
 	}
-	// A successful retry for vm-1 closes only vm-1 and leaves vm-2 open.
+	// A failed deploy that still echoes vm_id (e.g. COMPOSE_FAILED -> Unknown)
+	// must NOT settle an earlier open deploy of that VM.
+	composeFailed, err := Open(dir, Intent{Tool: "deploy", ProjectID: "p", Key: key, PID: os.Getpid(), StartedAt: t0.Add(90 * time.Second), Canon: canon, AcceptedID: "vm-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	Close(composeFailed, history.Outcome{Result: history.Unknown, Reason: "COMPOSE_FAILED", ResourceID: "vm-1"})
+	Settle(dir, composeFailed, history.Outcome{Result: history.Unknown, Reason: "COMPOSE_FAILED", ResourceID: "vm-1"}, nil)
+	if len(Pending(dir)) != 2 {
+		t.Fatalf("COMPOSE_FAILED with vm_id settled nameless creates: %+v", Pending(dir))
+	}
+	// A legacy nameless create with empty AcceptedID is never closed by a retry
+	// unless its resource ID is proven to match.
+	legacy, err := Open(dir, Intent{Tool: "deploy", ProjectID: "p", Key: key, PID: gone, StartedAt: t0, Canon: canon})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A successful retry for vm-1 closes only vm-1 and leaves vm-2 and legacy open.
 	done, err := Open(dir, Intent{Tool: "deploy", ProjectID: "p", Key: key, PID: os.Getpid(), StartedAt: t0.Add(2 * time.Minute), Canon: canon, AcceptedID: "vm-1"})
 	if err != nil {
 		t.Fatal(err)
@@ -216,7 +233,12 @@ func TestSettle_AcceptedIDDistinguishesNamelessCreates(t *testing.T) {
 	Close(done, history.Outcome{Result: history.Found, ResourceID: "vm-1"})
 	Settle(dir, done, history.Outcome{Result: history.Found, ResourceID: "vm-1"}, nil)
 	left := Pending(dir)
-	if len(left) != 1 || left[0].ID != other.ID || left[0].ID == mine.ID {
-		t.Fatalf("pending = %+v, want only %s (vm-2)", left, other.ID)
+	if len(left) != 2 {
+		t.Fatalf("pending = %+v, want %s (vm-2) and %s (legacy)", left, other.ID, legacy.ID)
+	}
+	for _, p := range left {
+		if p.ID == mine.ID {
+			t.Fatalf("pending still contains settled %s: %+v", mine.ID, left)
+		}
 	}
 }
