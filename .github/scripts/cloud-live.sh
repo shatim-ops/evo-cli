@@ -3646,7 +3646,7 @@ area_dbchange() {
 	[ -n "$id" ] || { bad dbchange "нет DB_CLUSTER_ID"; return 1; }
 	mask "$id"
 	iam_fresh || { gap "$g" "нет токена IAM (KEY_ID, SECRET)"; return 0; }
-	url="https://$host.api.cloud.ru/v1/clusters/$id"
+	url="https://${host}.api.cloud.ru/v1/clusters/$id"
 	# card ВЫРАЖЕНИЕ — поле карточки кластера (ответ бывает обёрнут в cluster).
 	card() { jq -r "(.cluster? // .) | $1" "$tmp/api.json" 2>/dev/null || true; }
 	api GET "$url"

@@ -10,10 +10,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,6 +25,7 @@ import (
 	"github.com/spf13/cobra"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
@@ -47,7 +51,7 @@ var listSizeClaims = map[string][]*regexp.Regexp{
 		regexp.MustCompile(`` + "`--read-only`" + ` — около \d+, ~(\d+) КБ схем`),
 	},
 	"--toolsets deploy,vm,vpc":                 {regexp.MustCompile(`# около \d+ инструментов, ~(\d+) КБ`)},
-	"--read-only --toolsets vm,vpc,disk,image": {regexp.MustCompile(`\d+ инструментов на чтение, ~(\d+) КБ`)},
+	"--read-only --toolsets vm,vpc,disk,image": {regexp.MustCompile(`\d+ инструмент(?:а|ов)? на чтение, ~(\d+) КБ`)},
 }
 
 // listSizeTolerance is how far a size in the docs may be from the size
@@ -81,8 +85,8 @@ func TestDocsExamples_Counts(t *testing.T) {
 			continue
 		}
 		readOnly++
-		switch tl.Group {
-		case "vm", "vpc", "disk", "image":
+		switch {
+		case tl.Group == "vm" || tl.Group == "vpc" || tl.Group == "disk" || tl.Group == "image" || tools.AlwaysListed(tl):
 			readOnlySlice++
 		}
 	}
@@ -97,7 +101,7 @@ func TestDocsExamples_Counts(t *testing.T) {
 		strconv.Itoa(nearest10(readOnly)): true,
 		strconv.Itoa(nearest10(subset)):   true,
 	}
-	exactSlice := fmt.Sprintf("%d инструментов на чтение", readOnlySlice)
+	exactSlice := fmt.Sprintf("%d %s на чтение", readOnlySlice, i18n.Plural(readOnlySlice, "инструмент", "инструмента", "инструментов"))
 
 	flat := func(rel string) string {
 		return strings.Join(strings.Fields(string(mustReadRepo(t, rel))), " ")
@@ -186,6 +190,62 @@ func TestDocsExamples_Counts(t *testing.T) {
 				t.Errorf("docs/mcp.md says %q; tools/list of %q is %.1f KB — state it within %.0f%%", m[0], mode, got, listSizeTolerance*100)
 			}
 		}
+	}
+
+	// Verify the documented read-only slice count against live tools/list on
+	// both evo mcp transports (stdio and Streamable HTTP).
+	newSliceServer := func() *mcp.Server {
+		s := mcp.New(nil, "test")
+		s.SetReadOnly()
+		if err := s.SetToolsets([]string{"vm", "vpc", "disk", "image"}); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	stdioAns, stdioNames := roDecode(t, runStdio(t, newSliceServer(), roRequest("tools/list", map[string]any{})))
+	if stdioAns.rpcErr != "" {
+		t.Fatalf("stdio tools/list error: %s", stdioAns.rpcErr)
+	}
+	if len(stdioNames) != readOnlySlice {
+		t.Errorf("stdio tools/list returned %d tools (%v), want %d", len(stdioNames), stdioNames, readOnlySlice)
+	}
+	for _, always := range []string{"agent_skill", "history"} {
+		if !slices.Contains(stdioNames, always) {
+			t.Errorf("stdio tools/list missing AlwaysListed tool %q: %v", always, stdioNames)
+		}
+	}
+
+	h := mcp.NewHTTPHandler(newSliceServer(), mcp.HTTPOptions{BearerToken: "docs-token"})
+	ts := httptest.NewServer(h)
+	t.Cleanup(func() {
+		h.Close()
+		ts.Close()
+	})
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(roRequest("tools/list", map[string]any{})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer docs-token")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawHTTP, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HTTP tools/list status %d: %s", resp.StatusCode, string(rawHTTP))
+	}
+	httpAns, httpNames := roDecode(t, rawHTTP)
+	if httpAns.rpcErr != "" {
+		t.Fatalf("HTTP tools/list error: %s", httpAns.rpcErr)
+	}
+	if len(httpNames) != readOnlySlice || !slices.Equal(stdioNames, httpNames) {
+		t.Errorf("HTTP tools/list returned %d tools (%v), want %d matching stdio (%v)", len(httpNames), httpNames, readOnlySlice, stdioNames)
 	}
 }
 
