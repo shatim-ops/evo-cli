@@ -5,18 +5,26 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/secretsent"
 	"github.com/shatim-ops/evo-cli/internal/stack"
@@ -103,17 +111,32 @@ func TestAccessFileHint_TellsAgentNotToReadContents(t *testing.T) {
 				t.Errorf("provisionAccess.note() = %q, want %q and %q", note, tc.wantGive, tc.wantNoRead)
 			}
 
-			// 2. errAnswer with accessFileError (e.g., appliedPlan repeat).
-			rawErr := errAnswer(&accessFileError{err: errors.New("plan already applied"), path: fakePath}, nil)
-			var errObj map[string]any
-			if err := json.Unmarshal([]byte(rawErr), &errObj); err != nil {
-				t.Fatal(err)
-			}
-			if errObj["access_file"] != fakePath {
-				t.Errorf("errAnswer access_file = %v, want %q", errObj["access_file"], fakePath)
-			}
-			if n, _ := errObj["note"].(string); !strings.Contains(n, tc.wantGive) || !strings.Contains(n, tc.wantNoRead) {
-				t.Errorf("errAnswer note = %q, want %q and %q", n, tc.wantGive, tc.wantNoRead)
+			// 2. errAnswer with accessFileError (e.g., appliedPlan repeat) AND
+			// errAnswer with access.fields (plain CLIError, e.g., deploy_apply
+			// VM error/stopped or provision interrupted/receipt write failed).
+			for _, sub := range []struct {
+				label string
+				raw   string
+			}{
+				{
+					label: "accessFileError",
+					raw:   errAnswer(&accessFileError{err: errors.New("plan already applied"), path: fakePath}, nil),
+				},
+				{
+					label: "access_fields_CLIError",
+					raw:   errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed, "VM is in error state", ""), (provisionAccess{fileID: fakeID}).fields(map[string]any{"vm_id": "vm-1"})),
+				},
+			} {
+				var errObj map[string]any
+				if err := json.Unmarshal([]byte(sub.raw), &errObj); err != nil {
+					t.Fatal(err)
+				}
+				if errObj["access_file"] != fakePath {
+					t.Errorf("%s access_file = %v, want %q", sub.label, errObj["access_file"], fakePath)
+				}
+				if n, _ := errObj["note"].(string); !strings.Contains(n, tc.wantGive) || !strings.Contains(n, tc.wantNoRead) {
+					t.Errorf("%s note = %q, want %q and %q", sub.label, n, tc.wantGive, tc.wantNoRead)
+				}
 			}
 
 			// 3. fipLeftAnswer with access_file.
@@ -129,14 +152,18 @@ func TestAccessFileHint_TellsAgentNotToReadContents(t *testing.T) {
 				t.Errorf("fipLeftAnswer note = %q, want %q and %q", n, tc.wantGive, tc.wantNoRead)
 			}
 
-			// 4. provisionNoPublicIP with access_file.
-			rawPartial := provisionNoPublicIP(map[string]any{"access_file": fakePath}, "vm-1", "", errors.New("attach failed"))
+			// 4. provisionNoPublicIP with access_file separates pure static
+			// instruction into note (outside cloud-interpolated message).
+			rawPartial := provisionNoPublicIP(map[string]any{"access_file": fakePath}, "vm-1", "fip-1", errors.New("attach failed"))
 			var partialObj map[string]any
 			if err := json.Unmarshal([]byte(rawPartial), &partialObj); err != nil {
 				t.Fatal(err)
 			}
-			if msg, _ := partialObj["message"].(string); !strings.Contains(msg, tc.wantGive) || !strings.Contains(msg, tc.wantNoRead) {
-				t.Errorf("provisionNoPublicIP message = %q, want %q and %q", msg, tc.wantGive, tc.wantNoRead)
+			if n, _ := partialObj["note"].(string); !strings.Contains(n, tc.wantGive) || !strings.Contains(n, tc.wantNoRead) {
+				t.Errorf("provisionNoPublicIP note = %q, want %q and %q", n, tc.wantGive, tc.wantNoRead)
+			}
+			if msg, _ := partialObj["message"].(string); strings.Contains(msg, tc.wantNoRead) {
+				t.Errorf("provisionNoPublicIP message should not mix static access_file note into cloud-interpolated prose: %q", msg)
 			}
 
 			// 5. doctor / pendingAccessHint note (unbound and bound).
@@ -322,6 +349,323 @@ func TestDeploy422_HiddenDetailsHintConsistentInJSONAndText(t *testing.T) {
 			if !untrustedError(m) {
 				t.Errorf("non-secret 422 error must be marked _untrusted: %s", got)
 			}
+		})
+	}
+}
+
+type deployAccessStatusCloud struct {
+	progressCloud
+	vmState string
+}
+
+func (c *deployAccessStatusCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return nil, nil
+}
+
+func (c *deployAccessStatusCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	return &provision.VM{ID: id, Name: "web", Status: c.vmState}, nil
+}
+
+func (c *deployAccessStatusCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	c.createReq = req
+	return &provision.VM{ID: c.id, Name: req.Name, Status: c.vmState}, nil
+}
+
+func TestAccessFileExits_AlwaysCarryNote(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("local password files require Unix permissions")
+	}
+
+	assertAccessFileNote := func(t *testing.T, label, text string, m map[string]any) {
+		t.Helper()
+		af, _ := m["access_file"].(string)
+		if !strings.HasPrefix(af, "vm-access/") {
+			t.Fatalf("%s missing access_file: %s", label, text)
+		}
+		note, _ := m["note"].(string)
+		if !strings.Contains(note, "give this path to the person") || !strings.Contains(note, "do not read") {
+			t.Errorf("%s returned access_file without handling instruction in note (%q): %s", label, note, text)
+		}
+	}
+
+	// 1. deploy_apply: VM transitions to error AND stopped (default branch).
+	for _, vmState := range []string{"error", "stopped"} {
+		t.Run("deploy_apply_"+vmState, func(t *testing.T) {
+			t.Setenv(config.EnvConfigDir, filepath.Join(t.TempDir(), "evo"))
+			dir := t.TempDir()
+			cloud := &deployAccessStatusCloud{
+				progressCloud: progressCloud{id: faultID(0x51), fields: keyImageFields[2:3]},
+				vmState:       vmState,
+			}
+			r := New(func(map[string]any) (*engine.Engine, error) {
+				return &engine.Engine{
+					Config:   config.Config{ProjectID: "p", KeyID: "k", Secret: "s"},
+					Auth:     staticToken{},
+					Cloud:    cloud,
+					Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+					StateDir: dir,
+					Timings:  engine.Timings{VMPollTimeout: time.Second, VMPollInterval: time.Millisecond},
+				}, nil
+			})
+			r.SetStateDir(dir)
+			plan := &deployplan.Plan{
+				PlanID:     "plan-0123456789ab",
+				ExpiresAt:  time.Now().Add(time.Hour),
+				ProjectID:  "p",
+				VM:         deployplan.VMSpec{Name: "web"},
+				MetaFields: []string{"linux_password"},
+			}
+			if err := deployplan.Save(dir, plan); err != nil {
+				t.Fatal(err)
+			}
+			text, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+			if !isErr {
+				t.Fatalf("deploy_apply(%s) succeeded, want error: %s", vmState, text)
+			}
+			m := decode(t, text)
+			if pw := cloud.createReq.ImageMetadata["linux_password"]; pw == "" || strings.Contains(text, pw) {
+				t.Fatalf("deploy_apply(%s) leaked or skipped password", vmState)
+			}
+			assertAccessFileNote(t, "deploy_apply/"+vmState, text, m)
+		})
+	}
+
+	// 2. provision: interrupted after VM creation (cancel during poll).
+	t.Run("provision_interrupted", func(t *testing.T) {
+		privateVMConfig(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cloud := &progressCloud{
+			id:     faultID(0x52),
+			states: []string{"creating"},
+			fields: keyImageFields[2:3],
+			onPoll: func(int) { cancel() },
+		}
+		r, _ := fastRegistry(t, cloud, provisionCfg)
+		text, isErr := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true, "no_public_ip": true})
+		if !isErr {
+			t.Fatalf("provision cancel succeeded, want error: %s", text)
+		}
+		m := decode(t, text)
+		if m["reason"] != clierrors.ReasonInterrupted {
+			t.Fatalf("provision cancel reason = %v, want INTERRUPTED: %s", m["reason"], text)
+		}
+		if pw := cloud.createReq.ImageMetadata["linux_password"]; pw == "" || strings.Contains(text, pw) {
+			t.Fatalf("provision cancel leaked or skipped password")
+		}
+		assertAccessFileNote(t, "provision/interrupted", text, m)
+	})
+}
+
+type fipAttachFailCloud struct {
+	progressCloud
+	fipID string
+}
+
+func (c *fipAttachFailCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	return &provision.FloatingIP{ID: c.fipID, IPAddress: "203.0.113.77", State: "available"}, nil
+}
+
+func (c *fipAttachFailCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
+	return &provision.FloatingIP{ID: c.fipID, IPAddress: "203.0.113.77", State: "error"}, nil
+}
+
+func (c *fipAttachFailCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	return nil, errors.New("attach failed")
+}
+
+func (c *fipAttachFailCloud) AttachFloatingIP(context.Context, string, string, string, string) (*provision.FloatingIP, error) {
+	return nil, errors.New("attach failed")
+}
+
+func TestUntrusted_ProvisionNoPublicIPAndDestroyResources(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("local password files require Unix permissions")
+	}
+
+	// 1. provisionNoPublicIP marks message and floating_ip_id in _untrusted,
+	// while keeping the pure static access_file instruction in note outside
+	// _untrusted.
+	t.Run("provision_no_public_ip", func(t *testing.T) {
+		privateVMConfig(t)
+		cloud := &fipAttachFailCloud{
+			progressCloud: progressCloud{
+				id:     faultID(0x61),
+				states: []string{"active"},
+				fields: keyImageFields[2:3],
+			},
+			fipID: "fip-cloud-id-01",
+		}
+		r, _ := fastRegistry(t, cloud, provisionCfg)
+		text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+		if !isErr {
+			t.Fatalf("expected partial error when floating IP attach fails: %s", text)
+		}
+		m := decode(t, text)
+		if m["status"] != "partial" {
+			t.Fatalf("status = %v, want partial: %s", m["status"], text)
+		}
+		if af, _ := m["access_file"].(string); !strings.HasPrefix(af, "vm-access/") {
+			t.Fatalf("missing access_file: %s", text)
+		}
+		note, _ := m["note"].(string)
+		if !strings.Contains(note, "give this path to the person") || !strings.Contains(note, "do not read") {
+			t.Errorf("provision partial note = %q, want access_file instruction", note)
+		}
+		marked := stringList(m["_untrusted"])
+		for _, want := range []string{"message", "floating_ip_id", "vm_id", "error", "hint"} {
+			if !slices.Contains(marked, want) {
+				t.Errorf("provision partial _untrusted = %v, missing %q: %s", marked, want, text)
+			}
+		}
+		if slices.Contains(marked, "note") {
+			t.Errorf("provision partial _untrusted must not taint static note field: %v", marked)
+		}
+	})
+
+	// 2. destroy({}) untargeted preview marks resources in _untrusted.
+	t.Run("destroy_untargeted_preview", func(t *testing.T) {
+		dir := t.TempDir()
+		sf := &state.File{
+			Deployments: []state.DeploymentRecord{{
+				ID:        faultID(0x62),
+				VMID:      faultID(0x62),
+				VMName:    "cloud-vm-name",
+				ProjectID: "00000000-0000-4000-8000-000000000001",
+				Status:    "running",
+				CreatedAt: time.Now().Add(-time.Hour),
+				UpdatedAt: time.Now(),
+			}},
+		}
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config:   config.Config{ProjectID: "00000000-0000-4000-8000-000000000001"},
+				Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+				StateDir: dir,
+			}, nil
+		})
+		r.SetStateDir(dir)
+		text, isErr := r.handlers["destroy"](context.Background(), map[string]any{})
+		if !isErr {
+			t.Fatalf("destroy({}) expected confirmation_required error: %s", text)
+		}
+		m := decode(t, text)
+		if m["status"] != "confirmation_required" {
+			t.Fatalf("status = %v, want confirmation_required: %s", m["status"], text)
+		}
+		marked := stringList(m["_untrusted"])
+		if !slices.Contains(marked, "resources") {
+			t.Errorf("destroy({}) preview _untrusted = %v, want resources marked: %s", marked, text)
+		}
+		if slices.Contains(marked, "message") {
+			t.Errorf("destroy({}) preview _untrusted must not taint static message: %v", marked)
+		}
+	})
+}
+
+func TestSecretWriteAnswer_StatusBoundaries(t *testing.T) {
+	const canary = "S3cr3t-Boundary-Canary"
+
+	for _, tc := range []struct {
+		lang          string
+		wantNoRep     string
+		wantHidden    string
+		wantRejected  string
+		wantCheckParm string
+	}{
+		{
+			lang:          i18n.EN,
+			wantNoRep:     "Do not repeat the same call unchanged",
+			wantHidden:    "the service's details are hidden",
+			wantRejected:  "Cloud.ru rejected the request",
+			wantCheckParm: "check the request parameters",
+		},
+		{
+			lang:          i18n.RU,
+			wantNoRep:     "Не повторяйте тот же вызов без изменений",
+			wantHidden:    "детали ответа сервиса скрыты",
+			wantRejected:  "Cloud.ru отклонил запрос",
+			wantCheckParm: "проверьте параметры запроса",
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			prev := i18n.Lang()
+			i18n.SetLang(tc.lang)
+			t.Cleanup(func() { i18n.SetLang(prev) })
+
+			// 1. 408 Request Timeout (unknown outcome) in secret_add_version:
+			// must hide canary secret and NOT claim rejection or advise changing parameters.
+			t.Run("408_unknown_outcome", func(t *testing.T) {
+				err408 := &clierrors.CloudError{Status: http.StatusRequestTimeout, Body: "timed out: " + canary}
+				raw := errAnswer(err408, nil)
+				got := withoutAPIStatus(secretWriteAnswer(context.Background(), "secret_add_version", map[string]any{"confirmed": true}, raw, true))
+				if strings.Contains(got, canary) {
+					t.Fatalf("408 leaked canary secret: %s", got)
+				}
+				m := decode(t, got)
+				hint, _ := m["hint"].(string)
+				for _, bad := range []string{tc.wantNoRep, tc.wantRejected, tc.wantCheckParm} {
+					if strings.Contains(hint, bad) {
+						t.Errorf("408 secret write must not emit parameter-rejection hint %q, got %q", bad, hint)
+					}
+				}
+			})
+
+			// 2. 429 Too Many Requests (temporary rate limit) in secret_add_version:
+			// must keep API_RATE_LIMITED, hide canary secret, and NOT advise changing parameters.
+			t.Run("429_rate_limited", func(t *testing.T) {
+				err429 := &clierrors.CloudError{Status: http.StatusTooManyRequests, Body: "slow down: " + canary}
+				raw := errAnswer(err429, nil)
+				got := withoutAPIStatus(secretWriteAnswer(context.Background(), "secret_add_version", map[string]any{"confirmed": true}, raw, true))
+				if strings.Contains(got, canary) {
+					t.Fatalf("429 leaked canary secret: %s", got)
+				}
+				m := decode(t, got)
+				if m["reason"] != clierrors.CodeAPIRateLimited {
+					t.Errorf("429 reason = %v, want %s", m["reason"], clierrors.CodeAPIRateLimited)
+				}
+				hint, _ := m["hint"].(string)
+				for _, bad := range []string{tc.wantNoRep, tc.wantRejected, tc.wantCheckParm} {
+					if strings.Contains(hint, bad) {
+						t.Errorf("429 secret write must not emit parameter-rejection hint %q, got %q", bad, hint)
+					}
+				}
+			})
+
+			// 3. 429 from Compute adapter preserves its own rate-limit hint.
+			t.Run("429_compute_preserves_rate_limit_hint", func(t *testing.T) {
+				rateHint := "Wait a moment and retry."
+				err429 := clierrors.Wrap(clierrors.CodeAPIRateLimited, "API rate limit exceeded", rateHint, &provision.StatusError{Status: http.StatusTooManyRequests})
+				ctx := secretsent.Watch(context.Background())
+				secretsent.Mark(ctx)
+				raw := errAnswer(err429, nil)
+				got := withoutAPIStatus(secretWriteAnswer(ctx, "deploy", map[string]any{"confirmed": true}, raw, true))
+				m := decode(t, got)
+				if m["hint"] != rateHint {
+					t.Errorf("429 compute hint = %q, want preserved %q", m["hint"], rateHint)
+				}
+			})
+
+			// 4. 422 Unprocessable Entity in secret_add_version (empty upstream hint):
+			// must hide canary secret and emit hiddenRefusalHint(422).
+			t.Run("422_secret_add_version", func(t *testing.T) {
+				err422 := &clierrors.CloudError{Status: http.StatusUnprocessableEntity, Body: "bad payload: " + canary}
+				raw := errAnswer(err422, nil)
+				got := withoutAPIStatus(secretWriteAnswer(context.Background(), "secret_add_version", map[string]any{"confirmed": true}, raw, true))
+				if strings.Contains(got, canary) {
+					t.Fatalf("422 leaked canary secret: %s", got)
+				}
+				m := decode(t, got)
+				hint, _ := m["hint"].(string)
+				for _, want := range []string{tc.wantRejected, tc.wantHidden, tc.wantNoRep} {
+					if !strings.Contains(hint, want) {
+						t.Errorf("422 secret_add_version hint = %q, want %q", hint, want)
+					}
+				}
+			})
 		})
 	}
 }

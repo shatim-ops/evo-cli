@@ -159,16 +159,47 @@ func TestDestroy_UntargetedPreviewWarnsAboutH15OverStdioAndHTTP(t *testing.T) {
 
 			s := provisionServerAt(dir, cloud)
 
-			// 1. Untargeted preview destroy({}) warns about H15 before confirmation.
+			// 1. Untargeted preview destroy({}) warns about H15 before confirmation,
+			// requires explicit user approval, and binds confirmation to the shown
+			// vm_id (UUID) via a targeted preview rather than confirming by name.
 			preview, isErr := callToolOverTransport(t, s, transport, "destroy", map[string]any{})
 			if !isErr || preview["status"] != "confirmation_required" {
 				t.Fatalf("destroy({}) preview = %v (isErr=%v), want confirmation_required", preview, isErr)
 			}
 			approval, _ := preview["approval"].(string)
-			for _, want := range []string{"H15", "USAGE", "confirmed=true", "vm_id", "name"} {
+			for _, want := range []string{
+				"Stop here.",
+				"Show this preview to the user and ask for explicit approval.",
+				"targeted preview",
+				"Never decide it yourself.",
+				"H15",
+				"USAGE",
+				"confirmed=true",
+				"vm_id",
+				"UUID",
+				"Do not confirm by name",
+			} {
 				if !strings.Contains(approval, want) {
 					t.Errorf("destroy({}) approval %q does not mention %q", approval, want)
 				}
+			}
+			for _, forbidden := range []string{"vm_id or", "unambiguous name"} {
+				if strings.Contains(approval, forbidden) {
+					t.Errorf("destroy({}) approval %q must not advise confirming by name (%q)", approval, forbidden)
+				}
+			}
+			untrusted, _ := preview["_untrusted"].([]any)
+			hasResources := false
+			for _, f := range untrusted {
+				if f == "resources" {
+					hasResources = true
+				}
+				if f == "approval" || f == "message" {
+					t.Errorf("destroy({}) _untrusted must not mark static instruction field %q: %v", f, untrusted)
+				}
+			}
+			if !hasResources {
+				t.Errorf("destroy({}) preview _untrusted = %v, want resources marked", untrusted)
 			}
 			if cloud.deleteCount() != 0 {
 				t.Fatalf("preview deleted %d VMs", cloud.deleteCount())

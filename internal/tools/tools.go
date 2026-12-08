@@ -2951,7 +2951,14 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					msg += i18n.T(" Ports: ", " Порты: ") + portsNote + "."
 				}
 				access.fields(res)
-				res["message"] = msg + access.note()
+				if access.password != "" {
+					res["message"] = msg + access.note()
+				} else {
+					res["message"] = msg
+					if note := strings.TrimSpace(access.note()); note != "" {
+						res["note"] = note
+					}
+				}
 				if diskNote != "" {
 					res["warning"] = diskNote
 				}
@@ -4358,17 +4365,17 @@ func provisionNoPublicIP(res map[string]any, vmID, fipID string, fipErr error) s
 	fipNote := ""
 	if fipID != "" {
 		fipNote = i18n.Tf(" Its floating IP %s is recorded in the state: a destroy of the VM releases it — ask the person before deleting.",
-			" Плавающий IP %s записан в состоянии развёртывания. При удалении ВМ evo освобождает этот адрес. Сначала подтвердите удаление у пользователя.", fipID)
+			" Плавающий IP %s записан в состоянии развёртывания. При удалении ВМ evo освобождает этот адрес. Сначала подтвердите удаление у пользователя.", quoteCloud(fipID))
 	}
 	res["status"] = "partial"
 	res["vm_ip"] = ""
 	res["floating_ip_id"] = fipID
 	res["message"] = i18n.Tf("VM %s is active and billed, but it has no public IP: attaching one failed, so it cannot be reached by SSH from outside.%s",
-		"ВМ %s работает и тарифицируется. Подключить публичный IP не удалось, поэтому подключение по SSH извне недоступно.%s", vmID, fipNote)
+		"ВМ %s работает и тарифицируется. Подключить публичный IP не удалось, поэтому подключение по SSH извне недоступно.%s", quoteCloud(vmID), fipNote)
 	if pw, _ := res["password"].(string); pw != "" {
-		res["message"] = res["message"].(string) + (provisionAccess{password: pw}).note()
+		res["note"] = strings.TrimSpace((provisionAccess{password: pw}).note())
 	} else if af, _ := res["access_file"].(string); af != "" {
-		res["message"] = res["message"].(string) + accessFileNote()
+		res["note"] = strings.TrimSpace(accessFileNote())
 	}
 	return errAnswer(clierrors.Wrap(code,
 		i18n.Tf("VM %s is active, but its public IP was not attached (%v)", "ВМ %s работает, но публичный IP не привязан: %v", vmID, fipErr),
@@ -4924,8 +4931,13 @@ func errAnswer(err error, fields map[string]any) string {
 		if _, ok := res["access_file"]; !ok {
 			res["access_file"] = afe.path
 		}
-		if _, ok := res["note"]; !ok {
-			res["note"] = strings.TrimSpace(accessFileNote())
+	}
+	if af, _ := res["access_file"].(string); af != "" {
+		noteText := strings.TrimSpace(accessFileNote())
+		if existing, _ := res["note"].(string); existing == "" {
+			res["note"] = noteText
+		} else if !strings.Contains(existing, noteText) {
+			res["note"] = existing + " " + noteText
 		}
 	}
 	// A refusal of the platform for a quota carries one machine field for

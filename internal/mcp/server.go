@@ -789,12 +789,16 @@ const approvalNote = "Stop here. Show this preview to the user and ask for expli
 
 // approvalNoteDestroyTarget goes into an untargeted destroy preview over MCP
 // when a deployment VM is recorded in the server's folder: H15 rejects
-// confirmed=true without vm_id or name with USAGE, so the preview states
-// before approval that confirmation must name an explicit target from it.
+// confirmed=true without an explicit target with USAGE, so the preview directs
+// the caller to run a targeted preview by the shown vm_id (UUID) and confirm
+// only by that vm_id after explicit user approval (matching destroyRetry in
+// internal/tools/tools.go). Never advise confirming by name from an untargeted
+// preview, as a renamed VM could resolve to a different UUID.
 const approvalNoteDestroyTarget = "Stop here. Show this preview to the user and ask for explicit approval. " +
-	"Confirming destroy with confirmed=true without vm_id or name is refused with USAGE (H15): " +
-	"after the user approves, call destroy with confirmed=true and an explicit target from this preview (vm_id or an unambiguous name). " +
-	"Never decide it yourself."
+	"Confirming destroy with confirmed=true without an explicit target is refused with USAGE (H15): " +
+	"first call destroy with the shown vm_id (UUID) from this preview for a targeted preview, " +
+	"show that targeted preview to the user for explicit approval, and then call destroy with that same vm_id and confirmed=true. " +
+	"Do not confirm by name from this preview. Never decide it yourself."
 
 // withApprovalNoteFor adds approvalNote (or approvalNoteDestroyTarget for an
 // untargeted destroy preview with a recorded VM) to a confirmation_required

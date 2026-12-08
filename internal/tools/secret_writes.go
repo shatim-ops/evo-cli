@@ -7,9 +7,11 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
@@ -139,7 +141,17 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 		out["details"] = map[string]any{"cause": d["cause"]}
 	}
 	hint, _ := out["hint"].(string)
-	if provision.IsRejectedSeeMessageHint(hint) || (hint == "" && status >= 400 && status < 500) {
+	switch {
+	case status == http.StatusRequestTimeout || status == http.StatusTooManyRequests:
+		// 408 has an unknown outcome (intent.DefiniteRefusal(408) == false)
+		// and 429 is a temporary rate limit: never apply the "rejected,
+		// do not repeat without changing parameters" hint. Drop a
+		// "see message above" hint if an upstream adapter attached one
+		// because the service message is hidden.
+		if provision.IsRejectedSeeMessageHint(hint) {
+			delete(out, "hint")
+		}
+	case provision.IsRejectedSeeMessageHint(hint) || (hint == "" && isHiddenClientRejection(status)):
 		out["hint"] = hiddenRefusalHint(status)
 	}
 	if c := callerOf(ctx); c != nil && c.Err != nil {
@@ -149,8 +161,16 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 	return toJSON(out)
 }
 
+// isHiddenClientRejection reports an HTTP 4xx status that is a definite
+// rejection of request parameters or resource state rather than an unknown
+// outcome (408 Request Timeout) or a temporary rate limit (429 Too Many
+// Requests).
+func isHiddenClientRejection(status int) bool {
+	return intent.DefiniteRefusal(status) && status != http.StatusTooManyRequests
+}
+
 func hiddenRefusalHint(status int) string {
-	if status >= 400 && status < 500 {
+	if isHiddenClientRejection(status) {
 		return i18n.T(
 			"Cloud.ru rejected the request; the service's details are hidden because the call carried a secret. Do not repeat the same call unchanged: check the request parameters and resource state, or inspect the error in the Cloud.ru console.",
 			"Cloud.ru отклонил запрос; детали ответа сервиса скрыты, так как вызов нёс секрет. Не повторяйте тот же вызов без изменений: проверьте параметры запроса и состояние ресурсов или посмотрите ошибку в консоли Cloud.ru.")
