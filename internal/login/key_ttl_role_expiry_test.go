@@ -1167,9 +1167,11 @@ func TestLogin_HelpAndRoleHint_IncludeUnparseableExpiry(t *testing.T) {
 		lang         string
 		wantLong     []string
 		forbidLong   string
-		wantRoleNote []string
-		forbidNote   string
-		wantPlanRow  string
+		wantRoleNote  []string
+		forbidNote    string
+		wantAgentWarn []string
+		forbidWarn    string
+		wantPlanRow   string
 	}{
 		{
 			lang: i18n.RU,
@@ -1182,7 +1184,11 @@ func TestLogin_HelpAndRoleHint_IncludeUnparseableExpiry(t *testing.T) {
 				"на дольше, бессрочно или ее срок не удалось прочитать",
 				"прежнее назначение останется без изменений",
 			},
-			forbidNote:  "на дольше или бессрочно",
+			forbidNote: "на дольше или бессрочно",
+			wantAgentWarn: []string{
+				"более длительная или бессрочная роль либо активное назначение с неразбираемым сроком действия",
+			},
+			forbidWarn:  "более длительная или бессрочная роль —",
 			wantPlanRow: "прежний срок без изменений (дату окончания не удалось прочитать)",
 		},
 		{
@@ -1196,7 +1202,11 @@ func TestLogin_HelpAndRoleHint_IncludeUnparseableExpiry(t *testing.T) {
 				"for longer, with no end date, or with an expiry date that could not be read",
 				"the existing assignment stays unchanged",
 			},
-			forbidNote:  "for longer or with no end date",
+			forbidNote: "for longer or with no end date",
+			wantAgentWarn: []string{
+				"a longer role, a role with no end date, or an active assignment whose expiry date could not be read",
+			},
+			forbidWarn:  "a longer or unbounded role",
 			wantPlanRow: "existing term will be kept unchanged (expiry date could not be read)",
 		},
 	} {
@@ -1221,6 +1231,16 @@ func TestLogin_HelpAndRoleHint_IncludeUnparseableExpiry(t *testing.T) {
 			}
 			if strings.Contains(note, tc.forbidNote) {
 				t.Errorf("tRoleNote() still contains outdated two-case wording %q:\n%s", tc.forbidNote, note)
+			}
+
+			warn := tAgentWarnLine("17.11.2026")
+			for _, want := range tc.wantAgentWarn {
+				if !strings.Contains(warn, want) {
+					t.Errorf("tAgentWarnLine() lacks %q:\n%s", want, warn)
+				}
+			}
+			if strings.Contains(warn, tc.forbidWarn) {
+				t.Errorf("tAgentWarnLine() still contains outdated two-case wording %q:\n%s", tc.forbidWarn, warn)
 			}
 
 			// Verify rendered consent page with unparseable role expiry keeps #h-role

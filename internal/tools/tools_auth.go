@@ -134,6 +134,9 @@ func (s *Registry) handleWhoami(ctx context.Context, _ map[string]any) (string, 
 		"token_ttl_seconds": int(tok.TTL().Seconds()),
 		"token_source":      source,
 	}
+	if account := whoamiServiceAccount(cfg); account != "" {
+		out["service_account"] = account
+	}
 	k := s.readKey(ctx, eng.Auth, tok, cfg)
 	if k.refused != nil {
 		return failed(ctx, s.diagnosticError(k.refused), nil), true
@@ -165,6 +168,21 @@ func (s *Registry) handleWhoami(ctx context.Context, _ map[string]any) (string, 
 		out["key_term_note"] = termNote
 	}
 	return toJSON(out), false
+}
+
+// whoamiServiceAccount returns the service account name for an active key
+// loaded from an evo login profile; empty for configure keys, env keys,
+// missing/mismatched profiles, or profiles without a known account name.
+func whoamiServiceAccount(cfg config.Config) string {
+	if cfg.KeyOrigin != config.OriginProfile || cfg.Profile == "" {
+		return ""
+	}
+	_, creds, found, err := config.LoadProfile(cfg.Profile)
+	if err != nil || !found || creds.Login == nil || creds.KeyID == "" ||
+		config.MaskKeyID(creds.KeyID) != config.MaskKeyID(cfg.KeyID) {
+		return ""
+	}
+	return creds.Login.AccountName()
 }
 
 // keyTermWarning is how long before its term a key is said to expire.

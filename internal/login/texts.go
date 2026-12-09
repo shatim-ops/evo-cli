@@ -381,8 +381,8 @@ func tAgentWarnLine(until string) string {
 		return i18n.T("The agent will get project administrator rights: it can delete any resources of the project, including those not created through evo CMCP, and issue new keys",
 			"Агент получит права администратора проекта: любые ресурсы проекта, в том числе созданные не через evo CMCP, он может удалять, а также выпускать новые ключи")
 	}
-	return i18n.Tf("The agent will get project administrator rights: it can delete any resources of the project, including those not created through evo CMCP, and issue new keys. The key will be valid until %s (the role term may differ if the account already holds a longer or unbounded role — see the consent page)",
-		"Агент получит права администратора проекта: любые ресурсы проекта, в том числе созданные не через evo CMCP, он может удалять, а также выпускать новые ключи. Ключ будет действовать до %s (срок роли может отличаться, если у аккаунта уже есть более длительная или бессрочная роль — подробнее на странице согласия)", until)
+	return i18n.Tf("The agent will get project administrator rights: it can delete any resources of the project, including those not created through evo CMCP, and issue new keys. The key will be valid until %s (the role term may differ if the account already holds a longer role, a role with no end date, or an active assignment whose expiry date could not be read — see the consent page)",
+		"Агент получит права администратора проекта: любые ресурсы проекта, в том числе созданные не через evo CMCP, он может удалять, а также выпускать новые ключи. Ключ будет действовать до %s (срок роли может отличаться, если у аккаунта уже есть более длительная или бессрочная роль либо активное назначение с неразбираемым сроком действия — подробнее на странице согласия)", until)
 }
 func tAgentRevokeLine() string {
 	return i18n.T("To revoke earlier: evo logout deletes the key; the role is removed in the Cloud.ru console",

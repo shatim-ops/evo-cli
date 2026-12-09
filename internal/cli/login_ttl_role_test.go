@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/login"
 	"github.com/shatim-ops/evo-cli/internal/loginworld"
@@ -466,88 +468,159 @@ func TestWhoami_ShowsServiceAccountName(t *testing.T) {
 		{lang: i18n.RU, wantLabel: "Аккаунт:     "},
 	} {
 		t.Run(tc.lang, func(t *testing.T) {
+			t.Setenv("EVO_LANG", tc.lang)
 			i18n.SetLang(tc.lang)
-			setupCLI(t)
+			fc := setupCLI(t)
+			stoppedClock(t)
+			fc.sub = "sa-1"
+			base := httpretry.DefaultBase
+			t.Cleanup(func() { httpretry.DefaultBase = base })
+			httpretry.DefaultBase = iamAdminDenied{base}
 
-			// Two login profiles (personal + temporary) for the same service account "evo".
-			personal := config.Credentials{
-				KeyID: "pers0000key0001", Secret: "sec-1",
-				Login: &config.LoginKey{ServiceAccountID: "sa-1", ServiceAccountName: "evo", AccessKeyID: "ak-1", Audience: "me"},
+			// Two login profiles (personal + temporary) for the same service account "evo",
+			// an explicit "agent" profile, legacy profiles without service_account_name,
+			// and a manual configure profile without Login metadata.
+			profiles := map[string]config.Credentials{
+				"default": {
+					KeyID: "pers0000key0001", Secret: "sec-1",
+					Login: &config.LoginKey{ServiceAccountID: "sa-1", ServiceAccountName: "evo", AccessKeyID: "ak-1", Audience: "me"},
+				},
+				"temp": {
+					KeyID: "temp0000key0002", Secret: "sec-2",
+					Login: &config.LoginKey{ServiceAccountID: "sa-1", ServiceAccountName: "evo", AccessKeyID: "ak-2", Audience: "me"},
+				},
+				"agent": {
+					KeyID: "agnt0000key0003", Secret: "sec-3",
+					Login: &config.LoginKey{ServiceAccountID: "sa-2", ServiceAccountName: "evo-agent", AccessKeyID: "ak-3", Audience: "agent"},
+				},
+				"legacy-me": {
+					KeyID: "legm0000key0004", Secret: "sec-4",
+					Login: &config.LoginKey{ServiceAccountID: "sa-1", AccessKeyID: "ak-4", Audience: "me"},
+				},
+				"legacy-agent": {
+					KeyID: "lega0000key0005", Secret: "sec-5",
+					Login: &config.LoginKey{ServiceAccountID: "sa-2", AccessKeyID: "ak-5", Audience: "agent"},
+				},
+				"manual": {
+					KeyID: "manu0000key0006", Secret: "sec-6",
+				},
 			}
-			temp := config.Credentials{
-				KeyID: "temp0000key0002", Secret: "sec-2",
-				Login: &config.LoginKey{ServiceAccountID: "sa-1", ServiceAccountName: "evo", AccessKeyID: "ak-2", Audience: "me"},
-			}
-			// Legacy login profile saved before service_account_name existed (fallback from audience).
-			legacyAgent := config.Credentials{
-				KeyID: "agnt0000key0003", Secret: "sec-3",
-				Login: &config.LoginKey{ServiceAccountID: "sa-2", AccessKeyID: "ak-3", Audience: "agent"},
-			}
-			// Manual console/configure profile without Login metadata.
-			manual := config.Credentials{KeyID: "manu0000key0004", Secret: "sec-4"}
-
-			for name, creds := range map[string]config.Credentials{
-				"default": personal, "temp": temp, "agent": legacyAgent, "manual": manual,
-			} {
+			for name, creds := range profiles {
 				if err := config.SaveProfile(name, config.Profile{ProjectID: "p-1"}, creds); err != nil {
 					t.Fatal(err)
 				}
 			}
 
 			for _, check := range []struct {
-				name    string
-				payload string
-				want    string
-				absent  bool
+				name        string
+				profile     string
+				envKey      bool
+				wantAccount string
 			}{
-				{
-					name:    "personal key shows evo",
-					payload: `{"profile":"default","key_id":"pers****0001","credentials_from":"profile","project_id":"p-1","project_from":"profile"}`,
-					want:    tc.wantLabel + "evo\n",
-				},
-				{
-					name:    "temporary key shows same evo account",
-					payload: `{"profile":"temp","key_id":"temp****0002","credentials_from":"profile","project_id":"p-1","project_from":"profile"}`,
-					want:    tc.wantLabel + "evo\n",
-				},
-				{
-					name:    "legacy agent profile falls back from audience",
-					payload: `{"profile":"agent","key_id":"agnt****0003","credentials_from":"profile","project_id":"p-1","project_from":"profile"}`,
-					want:    tc.wantLabel + "evo-agent\n",
-				},
-				{
-					name:    "manual configure key omits account",
-					payload: `{"profile":"manual","key_id":"manu****0004","credentials_from":"profile","project_id":"p-1","project_from":"profile"}`,
-					absent:  true,
-				},
-				{
-					name:    "env credentials do not leak profile account",
-					payload: `{"profile":"default","key_id":"envk****9999","credentials_from":"env (CLOUDRU_KEY_ID)","project_id":"p-1","project_from":"profile"}`,
-					absent:  true,
-				},
-				{
-					name:    "untrusted account name is quoted",
-					payload: `{"profile":"manual","key_id":"manu****0004","credentials_from":"profile","service_account":"bad\nname"}`,
-					want:    tc.wantLabel + `"bad\nname"` + "\n",
-				},
+				{name: "me personal profile", profile: "default", wantAccount: "evo"},
+				{name: "me temporary profile shares same evo account", profile: "temp", wantAccount: "evo"},
+				{name: "agent profile", profile: "agent", wantAccount: "evo-agent"},
+				{name: "legacy me profile without service_account_name", profile: "legacy-me", wantAccount: "evo"},
+				{name: "legacy agent profile without service_account_name", profile: "legacy-agent", wantAccount: "evo-agent"},
+				{name: "configure profile omits service_account", profile: "manual"},
+				{name: "env key overriding login profile omits service_account", profile: "default", envKey: true},
 			} {
 				t.Run(check.name, func(t *testing.T) {
-					var buf bytes.Buffer
-					if err := showWhoami(output.NewWithWriter(&buf, output.ModePlain, false), check.payload); err != nil {
-						t.Fatal(err)
+					if check.envKey {
+						t.Setenv("CLOUDRU_KEY_ID", "envk0000key9999")
+						t.Setenv("CLOUDRU_SECRET", "env-secret-9999")
 					}
-					got := buf.String()
-					if check.absent {
-						if strings.Contains(got, tc.wantLabel) {
-							t.Errorf("did not expect account line:\n%s", got)
+					t.Setenv("CLOUDRU_PROFILE", check.profile)
+
+					// 1. CLI text output (`evo whoami`).
+					newProcess()
+					code, textOut, textErr := runCLI(t, "", "whoami")
+					if code != 0 {
+						t.Fatalf("evo whoami exit %d: %s", code, textErr)
+					}
+					if check.wantAccount == "" {
+						if strings.Contains(textOut, tc.wantLabel) {
+							t.Errorf("did not expect account line in evo whoami:\n%s", textOut)
 						}
-						return
+					} else if want := tc.wantLabel + check.wantAccount + "\n"; !strings.Contains(textOut, want) {
+						t.Errorf("expected %q in evo whoami output:\n%s", want, textOut)
 					}
-					if !strings.Contains(got, check.want) {
-						t.Errorf("expected %q in whoami output:\n%s", check.want, got)
+
+					// 2. CLI JSON output (`evo whoami --json`).
+					newProcess()
+					code, jsonOut, jsonErr := runCLI(t, "", "whoami", "--json")
+					if code != 0 {
+						t.Fatalf("evo whoami --json exit %d: %s", code, jsonErr)
 					}
+					var cliJSON map[string]any
+					if err := json.Unmarshal([]byte(jsonOut), &cliJSON); err != nil {
+						t.Fatalf("evo whoami --json invalid JSON: %v\n%s", err, jsonOut)
+					}
+					gotAcct, hasAcct := cliJSON["service_account"]
+					if check.wantAccount == "" {
+						if hasAcct {
+							t.Errorf("evo whoami --json must omit service_account, got %v", gotAcct)
+						}
+					} else if !hasAcct || gotAcct != check.wantAccount {
+						t.Errorf("evo whoami --json service_account = %v (present=%v), want %q", gotAcct, hasAcct, check.wantAccount)
+					}
+
+					// 3. MCP `whoami` (stdio + HTTP) matches `evo whoami --json`
+					// (in production `evo mcp` switches i18n to EN, matching `--json`).
+					i18n.SetLang(i18n.EN)
+					calls := mcpTransports(t, nil)
+					for tr, call := range calls {
+						a := call("whoami", map[string]any{})
+						if a.isErr {
+							t.Fatalf("MCP %s whoami failed: %+v", tr, a)
+						}
+						var mcpJSON map[string]any
+						if err := json.Unmarshal([]byte(a.text), &mcpJSON); err != nil {
+							t.Fatalf("MCP %s whoami invalid JSON: %v\n%s", tr, err, a.text)
+						}
+						// Normalize token_source (env keys are not cached on disk across calls).
+						cliCmp, mcpCmp := mapsClone(cliJSON), mapsClone(mcpJSON)
+						delete(cliCmp, "token_source")
+						delete(mcpCmp, "token_source")
+						if !reflect.DeepEqual(cliCmp, mcpCmp) {
+							t.Errorf("MCP %s whoami differs from evo whoami --json:\ncli=%v\nmcp=%v", tr, cliCmp, mcpCmp)
+						}
+					}
+					i18n.SetLang(tc.lang)
 				})
 			}
+
+			// Direct unit checks of showWhoami: quotes untrusted names and does not
+			// duplicate profile lookup when tool output omits service_account.
+			t.Run("showWhoami quotes untrusted account name", func(t *testing.T) {
+				var buf bytes.Buffer
+				payload := `{"profile":"manual","key_id":"manu****0006","credentials_from":"profile","service_account":"bad\nname"}`
+				if err := showWhoami(output.NewWithWriter(&buf, output.ModePlain, false), payload); err != nil {
+					t.Fatal(err)
+				}
+				want := tc.wantLabel + `"bad\nname"` + "\n"
+				if !strings.Contains(buf.String(), want) {
+					t.Errorf("expected %q in showWhoami output:\n%s", want, buf.String())
+				}
+			})
+			t.Run("showWhoami relies solely on tool service_account", func(t *testing.T) {
+				var buf bytes.Buffer
+				payload := `{"profile":"default","key_id":"pers****0001","credentials_from":"profile","project_id":"p-1","project_from":"profile"}`
+				if err := showWhoami(output.NewWithWriter(&buf, output.ModePlain, false), payload); err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(buf.String(), tc.wantLabel) {
+					t.Errorf("showWhoami must not look up profile when service_account is absent:\n%s", buf.String())
+				}
+			})
 		})
 	}
+}
+
+func mapsClone(m map[string]any) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }

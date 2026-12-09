@@ -13,7 +13,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/shatim-ops/evo-cli/internal/config"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
@@ -89,18 +88,11 @@ func showWhoami(p *output.Printer, text string) error {
 	} else {
 		project += i18n.T(" (from ", " (источник: ") + a.ProjectFrom + ")"
 	}
-	account := a.ServiceAccount
-	if account == "" && a.CredentialsFrom == config.OriginProfile && a.Profile != "" {
-		if _, creds, found, err := config.LoadProfile(a.Profile); err == nil && found &&
-			creds.Login != nil && creds.KeyID != "" && config.MaskKeyID(creds.KeyID) == a.KeyID {
-			account = creds.Login.AccountName()
-		}
-	}
 	w := p.Writer()
 	fmt.Fprintf(w, i18n.T("Profile:     %s\n", "Профиль:     %s\n"), a.Profile)
 	fmt.Fprintf(w, i18n.T("Key ID:      %s (from %s)\n", "Key ID:      %s (источник: %s)\n"), a.KeyID, a.CredentialsFrom)
-	if account != "" {
-		fmt.Fprintf(w, i18n.T("Account:     %s\n", "Аккаунт:     %s\n"), formatAccountName(account))
+	if a.ServiceAccount != "" {
+		fmt.Fprintf(w, i18n.T("Account:     %s\n", "Аккаунт:     %s\n"), formatAccountName(a.ServiceAccount))
 	}
 	fmt.Fprintf(w, i18n.T("Project ID:  %s\n", "Проект:      %s\n"), project)
 	fmt.Fprintf(w, i18n.T("Projects:    %s\n", "Проекты:     %s\n"), scope)
