@@ -460,15 +460,23 @@ func CheckWritable(dir string) error {
 	if err != nil {
 		return notWritten(dir, err)
 	}
-	closeErr := f.Close()
-	removeErr := root.Remove(name)
-	if closeErr != nil {
-		return notWritten(dir, closeErr)
-	}
-	if removeErr != nil {
-		return notWritten(dir, removeErr)
+	if err := finishProbe(f.Close, func() error { return root.Remove(name) }); err != nil {
+		return notWritten(dir, err)
 	}
 	return nil
+}
+
+func finishProbe(closeFile, removeFile func() error) error {
+	closeErr := closeFile()
+	removeErr := removeFile()
+	if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		if retryErr := removeFile(); retryErr == nil {
+			removeErr = nil
+		} else {
+			removeErr = retryErr
+		}
+	}
+	return errors.Join(closeErr, removeErr)
 }
 
 func existingParentDir(dir string) (string, error) {

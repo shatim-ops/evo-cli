@@ -874,8 +874,11 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 
 // createRefused reports a step create the cloud refused on purpose: its
 // answer's reason is USAGE, NOT_FOUND or CONFIG_INVALID, or the error
-// carries a 4xx status other than 429 (lostCreate draws the same line,
-// D42). A lost answer — no status, a 5xx, 429 — is not one.
+// carries a 4xx status other than 408 and 429. Unlike lostCreate (which
+// via intent.DefiniteRefusal treats 429 as a definite refusal and 408 as
+// an unknown outcome, D42), a stack step excludes 429 as well so
+// rate-limited creates can be retried. No status, 408, 429, or 5xx is
+// not a refusal here.
 func createRefused(res map[string]any, err error) bool {
 	switch reason, _ := res["reason"].(string); reason {
 	case clierrors.CodeUsage, clierrors.CodeNotFound, clierrors.CodeConfigInvalid:
