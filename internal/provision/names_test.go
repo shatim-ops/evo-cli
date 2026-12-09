@@ -6,15 +6,20 @@ package provision
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
+func legacyBootFIP(vmName string, t time.Time) string {
+	return BootFIPPrefix(vmName) + strconv.FormatInt(t.Unix(), 36)
+}
+
 // Имена диска и floating IP — не длиннее 64 (maxLength в спецификации
-// compute): имя ВМ до 63 символов плюс «-boot» или «fip-…-<время>» давали
+// compute): имя ВМ до 63 символов плюс «-boot» или «fip-…-<штамп>» давали
 // 422 при создании.
-func TestFitNameAndBootFIPName(t *testing.T) {
+func TestFitNameAndDefaultBootFIPName(t *testing.T) {
 	valid := regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9.\-_]*$`)
 	long := "evo-" + strings.Repeat("a", 59)
 	other := "evo-" + strings.Repeat("a", 58) + "b"
@@ -30,22 +35,14 @@ func TestFitNameAndBootFIPName(t *testing.T) {
 	if d1 == d2 {
 		t.Errorf("two VMs, one disk name: %q", d1)
 	}
-	now := time.Unix(1792000000, 0)
-	if got := BootFIPName("web", now); !strings.HasPrefix(got, "fip-web-") {
-		t.Errorf("short FIP name: %q", got)
-	}
-	f := BootFIPName(long, now)
-	if len(f) > MaxNameLen || !strings.HasPrefix(f, BootFIPPrefix(long)) || !valid.MatchString(f) {
-		t.Errorf("FIP name %q (%d), prefix %q", f, len(f), BootFIPPrefix(long))
-	}
-	if far := BootFIPName(long, time.Unix(1<<35, 0)); len(far) > MaxNameLen {
-		t.Errorf("FIP name of a far date: %q (%d)", far, len(far))
-	}
 	if got := DefaultBootFIPName("web"); got != "fip-web-boot" {
 		t.Errorf("DefaultBootFIPName(web) = %q, want fip-web-boot", got)
 	}
 	if dl := DefaultBootFIPName(long); len(dl) > MaxNameLen || !strings.HasPrefix(dl, BootFIPPrefix(long)) || !valid.MatchString(dl) {
 		t.Errorf("DefaultBootFIPName(long) = %q (%d)", dl, len(dl))
+	}
+	if far := legacyBootFIP(long, time.Unix(1<<35, 0)); len(far) > MaxNameLen || !valid.MatchString(far) {
+		t.Errorf("legacy FIP name of a far date: %q (%d)", far, len(far))
 	}
 }
 
@@ -57,7 +54,7 @@ func TestIsBootFIPOf(t *testing.T) {
 		name, vm string
 		want     bool
 	}{
-		{BootFIPName("web", now), "web", true},
+		{legacyBootFIP("web", now), "web", true},
 		{DefaultBootFIPName("web"), "web", true},
 		{NextFIPName(DefaultBootFIPName("web"), 1), "web", true},
 		{NextFIPName(DefaultBootFIPName("web"), 2), "web", true},
@@ -67,10 +64,10 @@ func TestIsBootFIPOf(t *testing.T) {
 		{DefaultBootFIPName("web-2"), "web", false},
 		{DefaultBootFIPName("web"), "web-2", false},
 		{DefaultBootFIPName(long), long, true},
-		{BootFIPName("web-2", now), "web", false},
-		{BootFIPName("web", now), "web-2", false},
-		{BootFIPName(long, now), long, true},
-		{BootFIPName(long, time.Unix(1<<35, 0)), long, true},
+		{legacyBootFIP("web-2", now), "web", false},
+		{legacyBootFIP("web", now), "web-2", false},
+		{legacyBootFIP(long, now), long, true},
+		{legacyBootFIP(long, time.Unix(1<<35, 0)), long, true},
 		{"fip-web-", "web", false},
 		{"fip-web-ABC", "web", false},
 		{"fip-web-12345678", "web", false},
@@ -87,7 +84,17 @@ func TestNextFIPNameAndIsEvoFIPOf(t *testing.T) {
 	long := "evo-" + strings.Repeat("a", 59)
 	otherLong := "evo-" + strings.Repeat("a", 58) + "b"
 
-	for _, vm := range []string{"web", "web-2", "my-boot", "web-fip", long} {
+	if got := NextFIPName(DefaultBootFIPName("web"), 1); got != "fip-web-boot1" {
+		t.Errorf("NextFIPName(fip-web-boot, 1) = %q, want fip-web-boot1", got)
+	}
+	if got := NextFIPName(FitName("web", "-fip"), 1); got != "web-fip-r1" {
+		t.Errorf("NextFIPName(web-fip, 1) = %q, want web-fip-r1", got)
+	}
+	if got := NextFIPName(FitName("web", "-fip"), 2); got != "web-fip-r2" {
+		t.Errorf("NextFIPName(web-fip, 2) = %q, want web-fip-r2", got)
+	}
+
+	for _, vm := range []string{"web", "web-2", "my-boot", "web-fip", "app-r", long} {
 		bootBase := DefaultBootFIPName(vm)
 		boot1 := NextFIPName(bootBase, 1)
 		boot2 := NextFIPName(bootBase, 2)
@@ -121,7 +128,10 @@ func TestNextFIPNameAndIsEvoFIPOf(t *testing.T) {
 
 	vmID := "0000a1a1-0000-4000-8000-000000000001"
 	id1 := NextFIPName("fip-"+vmID, 1)
-	if id1 == "fip-"+vmID || !IsEvoFIPOf(id1, vmID, "") {
+	if id1 != "fip-"+vmID+"-r1" {
+		t.Errorf("NextFIPName(fip-%s, 1) = %q, want fip-%s-r1", vmID, id1, vmID)
+	}
+	if !IsEvoFIPOf(id1, vmID, "") {
 		t.Errorf("vmID variant %q not recognized by IsEvoFIPOf", id1)
 	}
 
@@ -129,11 +139,29 @@ func TestNextFIPNameAndIsEvoFIPOf(t *testing.T) {
 		fip, vmID, vmName string
 		want              bool
 	}{
+		{NextFIPName(FitName("web", "-fip"), 1), "", "web", true},
+		{NextFIPName(FitName("web", "-fip"), 2), "", "web", true},
+		{NextFIPName(FitName("web", "-fip"), 9999999), "", "web", true},
+		{NextFIPName(FitName(long, "-fip"), 1), "", long, true},
+		{NextFIPName(FitName(long, "-fip"), 2), "", long, true},
 		{NextFIPName(FitName("web-2", "-fip"), 1), "", "web", false},
 		{NextFIPName(FitName("web", "-fip"), 1), "", "web-2", false},
 		{FitName("web-fip", "-fip"), "", "web", false},
 		{NextFIPName(FitName(otherLong, "-fip"), 1), "", long, false},
 		{NextFIPName(DefaultBootFIPName(otherLong), 1), "", long, false},
+		// Пользовательские адреса с десятичным суффиксом не принадлежат evo.
+		{"web-fip-1", "", "web", false},
+		{"web-fip-443", "", "web", false},
+		{"web-fip-2026", "", "web", false},
+		{"fip-" + vmID + "-1", vmID, "", false},
+		{"app-r-fip-1", "", "app-r", false},
+		// Неверные форматы -r<n>.
+		{"web-fip-r", "", "web", false},
+		{"web-fip-r0", "", "web", false},
+		{"web-fip-r01", "", "web", false},
+		{"web-fip-r12345678", "", "web", false},
+		{"web-fip-r1a", "", "web", false},
+		{"web-fip-R1", "", "web", false},
 		{"web-fip-0", "", "web", false},
 		{"web-fip-01", "", "web", false},
 		{"web-fip-prod", "", "web", false},

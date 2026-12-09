@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -93,15 +92,10 @@ func fitBase(base string, reserve int) string {
 	return strings.TrimRight(base[:cut], "-._") + "-" + h
 }
 
-// bootFIPStampLen bounds the base-36 Unix time of BootFIPName (7 digits
-// last until the year 4400).
+// bootFIPStampLen bounds the base-36 stamp of a boot floating IP name
+// (7 digits fit legacy Unix-time stamps until the year 4400, "boot", and
+// NextFIPName fallbacks).
 const bootFIPStampLen = 7
-
-// BootFIPName is the name of the floating IP made for VM vmName at t:
-// BootFIPPrefix(vmName) and the base-36 Unix time, within MaxNameLen.
-func BootFIPName(vmName string, t time.Time) string {
-	return BootFIPPrefix(vmName) + strconv.FormatInt(t.Unix(), 36)
-}
 
 // DefaultBootFIPName is the deterministic name of a boot floating IP made
 // for VM vmName: BootFIPPrefix(vmName) + "boot", within MaxNameLen and
@@ -116,7 +110,7 @@ func DefaultBootFIPName(vmName string) string {
 // For a DefaultBootFIPName ("fip-<vm>-boot"), the index is appended in
 // base-36 without a hyphen within bootFIPStampLen so IsBootFIPOf and
 // IsEvoFIPOf still recognize the address. For any other base ("<vm>-fip",
-// "fip-<vm id>"), "-<n>" is fitted within MaxNameLen and recognized by
+// "fip-<vm id>"), "-r<n>" is fitted within MaxNameLen and recognized by
 // IsEvoFIPOf.
 func NextFIPName(base string, n int) string {
 	if n <= 0 {
@@ -131,7 +125,7 @@ func NextFIPName(base string, n int) string {
 			return prefix + tag
 		}
 	}
-	return FitName(base, "-"+strconv.Itoa(n))
+	return FitName(base, "-r"+strconv.Itoa(n))
 }
 
 func bootFIPBasePrefix(base string) (string, bool) {
@@ -145,17 +139,18 @@ func bootFIPBasePrefix(base string) (string, bool) {
 	return prefix, true
 }
 
-// isNumberedVariant reports whether fipName is base or FitName(base, "-<n>")
-// for a positive decimal integer n (no leading zero).
+// isNumberedVariant reports whether fipName is base or FitName(base, "-r<n>")
+// for a positive decimal integer n (no leading zero, up to bootFIPStampLen
+// digits).
 func isNumberedVariant(fipName, base string) bool {
 	if fipName == base {
 		return true
 	}
-	i := strings.LastIndexByte(fipName, '-')
-	if i <= 0 || i == len(fipName)-1 {
+	i := strings.LastIndex(fipName, "-r")
+	if i <= 0 || i+2 >= len(fipName) {
 		return false
 	}
-	n := fipName[i+1:]
+	n := fipName[i+2:]
 	if len(n) > bootFIPStampLen || n[0] < '1' || n[0] > '9' {
 		return false
 	}
@@ -164,19 +159,20 @@ func isNumberedVariant(fipName, base string) bool {
 			return false
 		}
 	}
-	return fipName == FitName(base, "-"+n)
+	return fipName == FitName(base, "-r"+n)
 }
 
-// BootFIPPrefix is what every BootFIPName of vmName starts with: destroy
-// finds the VM's floating IP by it.
+// BootFIPPrefix is what every boot floating IP name of vmName starts with:
+// destroy finds the VM's floating IP by it.
 func BootFIPPrefix(vmName string) string {
 	return fitBase("fip-"+vmName, bootFIPStampLen+1) + "-"
 }
 
-// IsBootFIPOf reports whether name is a BootFIPName of vmName: the prefix
-// and only the base-36 time after it. A prefix alone also matches the FIP
-// of VM "<vmName>-2" ("fip-web-" starts "fip-web-2-…"), which left the FIP
-// of "web" unfound and billed when both existed (ревью Fable, A6).
+// IsBootFIPOf reports whether name is a boot floating IP name of vmName:
+// the prefix and only the base-36 stamp ("boot", fallback index, or legacy
+// base-36 Unix time) after it. A prefix alone also matches the FIP of VM
+// "<vmName>-2" ("fip-web-" starts "fip-web-2-…"), which left the FIP of
+// "web" unfound and billed when both existed (ревью Fable, A6).
 func IsBootFIPOf(name, vmName string) bool {
 	rest, ok := strings.CutPrefix(name, BootFIPPrefix(vmName))
 	if !ok || rest == "" || len(rest) > bootFIPStampLen {
@@ -191,8 +187,9 @@ func IsBootFIPOf(name, vmName string) bool {
 }
 
 // IsEvoFIPOf reports a floating IP evo made for the VM: deploy's
-// "fip-<vm id>" after boot, provision's and deploy's BootFIPName, and
-// deploy_apply's "<vm name>-fip" (including their numbered NextFIPName
+// "fip-<vm id>" after boot, provision's and deploy's boot floating IP
+// (DefaultBootFIPName, its fallbacks, and legacy time-stamped names), and
+// deploy_apply's "<vm name>-fip" (including their "-r<n>" NextFIPName
 // fallbacks). destroy releases an address it finds only on the VM when it
 // is one of these: another address on the VM may be one the user reserved
 // (release QA, B-lifecycle 5).

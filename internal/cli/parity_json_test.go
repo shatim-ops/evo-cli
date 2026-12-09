@@ -367,7 +367,7 @@ func runJSONCase(t *testing.T, c jsonCase, w parityWorld, fake *jsonFake) jsonRu
 
 // planID is the id deploy_plan gives each plan: two calls make two plans;
 // stamp is a time of the call (expires_at of a plan); fipName is a name of
-// a floating IP, which provision.BootFIPName ends with the time of the call;
+// a floating IP (DefaultBootFIPName and legacy time-stamped boot FIP names);
 // planName is the minute deployplan.Resolve names a VM by when the plan
 // names none; latency is how long a probe of doctor took; failedReads is
 // how many reads a wait at its limit made; deployKey is the
