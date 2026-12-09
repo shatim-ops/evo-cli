@@ -2832,8 +2832,11 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			if serr == nil {
 				saved = i18n.T(", and it is recorded in the state", ". Запись о ВМ сохранена в файле состояния")
 			}
-			msg := i18n.Tf("VM %[1]s created but did not become active within %[2]s; it is still being created and is billed%[3]s — check it with vm_get; whether to delete it (destroy vm_id %[1]s) — ask the person; to wait longer, set CLOUDRU_TIMEOUT (seconds).%[4]s",
-				"ВМ %[1]s не стала активной за %[2]s. Создание продолжается, ВМ оплачивается%[3]s. Проверьте её через evo vm get. Спросите человека, нужно ли удалить ВМ (evo vm delete %[1]s). Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%[4]s", quoteCloud(vm.ID), pollTimeout, saved, notInState(vm.ID, serr))
+			msg := i18n.T(
+				fmt.Sprintf("VM %[1]s created but did not become active within %[2]s; it is still being created and is billed%[3]s — check it with vm_get; whether to delete it (destroy vm_id %[1]s) — ask the person; to wait longer, set CLOUDRU_TIMEOUT (seconds).%[4]s",
+					quoteCloud(vm.ID), pollTimeout, saved, notInState(vm.ID, serr)),
+				fmt.Sprintf("ВМ %s не стала активной за %s. Создание продолжается, ВМ оплачивается%s. Проверьте её через evo vm get. Спросите человека, нужно ли удалить ВМ (evo vm delete %s). Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%s",
+					quoteCloud(vm.ID), pollTimeout, saved, shellQuoteCLI(vm.ID), notInState(vm.ID, serr)))
 			return errAnswer(stderrors.New(msg), leftFields(map[string]any{"status": "timeout"})), true
 		case <-wait.C():
 			wait.Show()
@@ -2999,9 +3002,11 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					fipNote = i18n.Tf(" Its floating IP %s is attached and billed too; a destroy of the VM releases it — ask the person before deleting.",
 						" Плавающий IP %s тоже привязан и оплачивается. При удалении ВМ адрес освобождается. Подтвердите удаление у пользователя.", ip)
 				}
-				return errAnswer(stderrors.New(i18n.Tf("VM %[1]s entered state %[2]s. Check it and ask the person whether to delete it (destroy vm_id %[1]s).%[3]s%[4]s",
-					"ВМ %[1]s перешла в состояние %[2]s. Проверьте её и спросите человека, удалять ли ВМ (evo vm delete %[1]s).%[3]s%[4]s",
-					quoteCloud(vm.ID), quoteCloud(vmStatus), fipNote, notInState(vm.ID, serr))),
+				return errAnswer(stderrors.New(i18n.T(
+					fmt.Sprintf("VM %[1]s entered state %[2]s. Check it and ask the person whether to delete it (destroy vm_id %[1]s).%[3]s%[4]s",
+						quoteCloud(vm.ID), quoteCloud(vmStatus), fipNote, notInState(vm.ID, serr)),
+					fmt.Sprintf("ВМ %s перешла в состояние %s. Проверьте её и спросите человека, удалять ли ВМ (evo vm delete %s).%s%s",
+						quoteCloud(vm.ID), quoteCloud(vmStatus), shellQuoteCLI(vm.ID), fipNote, notInState(vm.ID, serr)))),
 					leftFields(map[string]any{"floating_ip_id": fipID})), true
 			}
 		case <-ctx.Done():

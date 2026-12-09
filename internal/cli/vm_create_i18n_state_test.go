@@ -324,7 +324,7 @@ func TestVMCreate_StateSaveFailure_NoContradiction(t *testing.T) {
 				"не стала активной",
 				"ВМ оплачивается",
 				"evo vm get",
-				`evo vm delete "` + vcVM + `"`,
+				`evo vm delete '` + vcVM + `'`,
 				"Не удалось сохранить файл состояния",
 				"Запись о ВМ " + vcVM + " отсутствует",
 			},
@@ -383,7 +383,7 @@ func TestVMCreate_StateSaveFailure_NoContradiction(t *testing.T) {
 				"не стала активной",
 				"Запись о ВМ сохранена в файле состояния",
 				"evo vm get",
-				`evo vm delete "` + vcVM + `"`,
+				`evo vm delete '` + vcVM + `'`,
 			},
 			forbidRU: []string{
 				"Не удалось сохранить файл состояния",

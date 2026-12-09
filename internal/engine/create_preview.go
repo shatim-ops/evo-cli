@@ -671,6 +671,27 @@ func isUUID(s string) bool {
 	return true
 }
 
+// shellQuoteCLI single-quotes s for safe copy-paste into a POSIX shell command,
+// escaping non-printable runes so untrusted cloud values stay on one line.
+func shellQuoteCLI(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('\'')
+	for _, r := range s {
+		switch {
+		case r == '\'':
+			b.WriteString(`'\''`)
+		case !strconv.IsPrint(r):
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
 func contains(list []string, s string) bool {
 	for _, x := range list {
 		if x == s {

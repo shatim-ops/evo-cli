@@ -960,8 +960,8 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 			created := i18n.T("nothing was created", "ничего не создано")
 			if relErr != nil {
 				// Not "nothing": the address stays billed (break r3a R3A-2).
-				created = i18n.Tf("the VM was not created, but floating IP %s (%s) is left and billed: release it with 'evo vpc fip-release %s'; a later deploy of this directory reuses it",
-					"ВМ не создана, но floating IP %s (%s) остался и тарифицируется: освободите его ('evo vpc fip-release %s'); следующий deploy этого каталога использует его", bootFIP.IPAddress, strconv.Quote(bootFIP.ID), strconv.Quote(bootFIP.ID))
+				created = i18n.Tf("the VM was not created, but floating IP %s (%s) is left and billed: release it with evo vpc fip-release %s; a later deploy of this directory reuses it",
+					"ВМ не создана, но floating IP %s (%s) остался и тарифицируется: освободите его (evo vpc fip-release %s); следующий deploy этого каталога использует его", bootFIP.IPAddress, strconv.Quote(bootFIP.ID), shellQuoteCLI(bootFIP.ID))
 			}
 			return state.DeploymentRecord{}, clerrors.Wrap(clerrors.CodeConfigInvalid,
 				i18n.Tf("a VM named %s already exists in the project (Cloud.ru answered 409); %s",
@@ -1105,8 +1105,8 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		case <-pollDeadline:
 			return rec, clerrors.New(clerrors.CodeVMProvisionFailed,
 				i18n.Tf("VM %s did not become active within %s; it is still being created and is billed", "ВМ %s не стала активной за %s; она продолжает создаваться и оплачивается", strconv.Quote(vm.ID), t.VMPollTimeout),
-				i18n.Tf("Check the VM with 'evo vm get %s' or in the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
-					"Проверьте ВМ: 'evo vm get %s' или консоль Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", strconv.Quote(vm.ID)))
+				i18n.Tf("Check the VM with evo vm get %s or in the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
+					"Проверьте ВМ: evo vm get %s или консоль Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", shellQuoteCLI(vm.ID)))
 		case <-wait.C():
 			wait.Show()
 		case <-pollTick:
@@ -1776,8 +1776,8 @@ func (e *Engine) awaitCreated(ctx context.Context, rec *state.DeploymentRecord, 
 		case <-timeout:
 			return clerrors.New(clerrors.CodeVMProvisionFailed,
 				i18n.Tf("VM %s did not become active within %s; it is still being created and is billed", "ВМ %s не стала активной за %s; она продолжает создаваться и оплачивается", strconv.Quote(rec.VMID), t.VMPollTimeout),
-				i18n.Tf("Check the VM with 'evo vm get %s' or in the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
-					"Проверьте ВМ: 'evo vm get %s' или консоль Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", strconv.Quote(rec.VMID)))
+				i18n.Tf("Check the VM with evo vm get %s or in the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
+					"Проверьте ВМ: evo vm get %s или консоль Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", shellQuoteCLI(rec.VMID)))
 		case <-tick:
 			vm, err := e.Cloud.GetVM(ctx, rec.VMID)
 			// One refused token is the sleep's; two, the key's (refusals).

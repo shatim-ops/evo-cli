@@ -390,7 +390,7 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 			"operation_id": op.ID,
 			"name":         req.Name,
 			"note": i18n.T("Cluster is provisioning (async, about 10 min). Poll k8s_get with this cluster_id until status is running, then k8s_kubeconfig.",
-				fmt.Sprintf("Кластер создаётся (асинхронно, около 10 мин). Проверяйте evo k8s get %[1]s, пока статус не станет running, затем — evo k8s kubeconfig %[1]s.", quoteCloud(op.ResourceID))),
+				fmt.Sprintf("Кластер создаётся (асинхронно, около 10 мин). Проверяйте evo k8s get %[1]s, пока статус не станет running, затем — evo k8s kubeconfig %[1]s.", shellQuoteCLI(op.ResourceID))),
 		}
 		s.goingOn(ctx, out, "k8s_operation", op.ID, op.ResourceID, nil)
 		return toJSON(out), false

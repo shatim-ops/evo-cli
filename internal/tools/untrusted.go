@@ -22,6 +22,27 @@ import (
 // 1.2.1, П9; TestUntrustedNames_OneLineInText).
 func quoteCloud(s string) string { return strconv.Quote(s) }
 
+// shellQuoteCLI single-quotes s for safe copy-paste into a POSIX shell command,
+// escaping non-printable runes so untrusted cloud values stay on one line.
+func shellQuoteCLI(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('\'')
+	for _, r := range s {
+		switch {
+		case r == '\'':
+			b.WriteString(`'\''`)
+		case !strconv.IsPrint(r):
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
 // untrustedAnswer declares what of a tool's answer evo did not write.
 // Fields are the answer fields with that text: the answer lists those it
 // has in "_untrusted" — a marker for a client that reads it: the text is
