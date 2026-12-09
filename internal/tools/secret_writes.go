@@ -142,21 +142,23 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 	}
 	// The cause evo names by the code of the refusal (a quota, a state) is
 	// evo's word: it stays, what the platform wrote beside it does not
-	// («Риск» to #2419).
-	if d, _ := m["details"].(map[string]any); d != nil && d["cause"] != nil {
-		out["details"] = map[string]any{"cause": d["cause"]}
+	// («Риск» to #2419). On HTTP 408 the outcome is unknown, so never carry
+	// a definite-refusal cause such as quota.
+	if status != http.StatusRequestTimeout {
+		if d, _ := m["details"].(map[string]any); d != nil && d["cause"] != nil {
+			out["details"] = map[string]any{"cause": d["cause"]}
+		}
 	}
 	hint, _ := out["hint"].(string)
 	switch {
 	case status == http.StatusRequestTimeout:
 		// 408 has an unknown outcome (intent.OutcomeUnknown == true): the
 		// service may have applied the write (for example, added a secret
-		// version or created a VM). Never leave an empty hint or a
-		// "see message above" hint; always advise verifying the actual
+		// version or created a VM). Give HTTP 408 unconditional priority so
+		// no refusal hint (such as a quota or "see message above" hint) can
+		// contradict unknown outcome; always advise verifying the actual
 		// result before retrying.
-		if hint == "" || provision.IsRejectedSeeMessageHint(hint) {
-			out["hint"] = hiddenTimeoutHint()
-		}
+		out["hint"] = hiddenTimeoutHint()
 	case status == http.StatusTooManyRequests:
 		// 429 is a temporary rate limit: never apply the "rejected,
 		// do not repeat without changing parameters" hint. Drop a

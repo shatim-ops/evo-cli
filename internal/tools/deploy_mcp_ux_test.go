@@ -1033,3 +1033,370 @@ func TestSecretWriteAnswer_StatusBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestClientError408_QuotaCodeKeepsUnknownOutcome(t *testing.T) {
+	const canary = "S3cr3t-408-Quota-Canary"
+
+	for _, tc := range []struct {
+		lang            string
+		wantUnknownErr  string
+		wantUnknownHint string
+		wantCheckResult string
+		wantBeforeRetry string
+		wantQuotaFail   string
+		wantRefused     string
+	}{
+		{
+			lang:            i18n.EN,
+			wantUnknownErr:  "outcome is unknown",
+			wantUnknownHint: "outcome is unknown",
+			wantCheckResult: "Check the actual result",
+			wantBeforeRetry: "before retrying",
+			wantQuotaFail:   "will fail the same way",
+			wantRefused:     "refused",
+		},
+		{
+			lang:            i18n.RU,
+			wantUnknownErr:  "неизвестен",
+			wantUnknownHint: "исход операции неизвестен",
+			wantCheckResult: "Проверьте фактический результат",
+			wantBeforeRetry: "перед повтором",
+			wantQuotaFail:   "откажет так же",
+			wantRefused:     "Отказ",
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			prev := i18n.Lang()
+			i18n.SetLang(tc.lang)
+			t.Cleanup(func() { i18n.SetLang(prev) })
+
+			// 1. HTTP 408 with organization_quota_exceeded on Compute CreateVM
+			// (with secret metadata): HTTP 408 takes unconditional priority over
+			// quota classification in both JSON and CLI Caller.Err.
+			t.Run("408_with_quota_code_secret", func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusRequestTimeout)
+					_, _ = w.Write([]byte(`[{"code":"organization_quota_exceeded","message":"timed out checking quota: ` + canary + `"}]`))
+				}))
+				defer srv.Close()
+
+				adapter := provision.NewCloudRuAdapter(srv.Client(), srv.URL)
+				ctx := secretsent.Watch(context.Background())
+				caller := &Caller{}
+				ctx = WithCaller(ctx, caller)
+
+				_, createErr := adapter.CreateVM(ctx, provision.CreateVMRequest{
+					ProjectID:      "p1",
+					Name:           "evo-demo",
+					SecretMetadata: true,
+					ImageMetadata:  map[string]string{"linux_password": canary},
+				})
+				if createErr == nil {
+					t.Fatal("CreateVM succeeded, want 408 error")
+				}
+				raw := failed(ctx, createErr, nil)
+				got := withoutAPIStatus(secretWriteAnswer(ctx, "deploy", map[string]any{"confirmed": true}, raw, true))
+				if strings.Contains(got, canary) {
+					t.Fatalf("408+quota leaked canary secret: %s", got)
+				}
+				m := decode(t, got)
+				if m["reason"] != clierrors.CodeAPIError {
+					t.Errorf("408+quota reason = %v, want %s", m["reason"], clierrors.CodeAPIError)
+				}
+				if d, _ := m["details"].(map[string]any); d != nil && d["cause"] == "quota" {
+					t.Errorf("408+quota must not classify unknown outcome as definite quota refusal: details=%v", d)
+				}
+				errMsg, _ := m["error"].(string)
+				if strings.Contains(errMsg, tc.wantRefused) || !strings.Contains(errMsg, tc.wantUnknownErr) {
+					t.Errorf("408+quota error = %q, want %q and no %q", errMsg, tc.wantUnknownErr, tc.wantRefused)
+				}
+				hint, _ := m["hint"].(string)
+				for _, want := range []string{tc.wantUnknownHint, tc.wantCheckResult, tc.wantBeforeRetry} {
+					if !strings.Contains(hint, want) {
+						t.Errorf("408+quota hint = %q, missing %q", hint, want)
+					}
+				}
+				if strings.Contains(hint, tc.wantQuotaFail) {
+					t.Errorf("408+quota hint %q must not give contradictory quota retry advice %q", hint, tc.wantQuotaFail)
+				}
+
+				var ce *clierrors.CLIError
+				if !errors.As(caller.Err, &ce) {
+					t.Fatalf("Caller.Err = %T (%v), want *CLIError", caller.Err, caller.Err)
+				}
+				if strings.Contains(ce.Error()+ce.Hint, canary) {
+					t.Fatalf("Caller.Err leaked canary secret: msg=%q hint=%q", ce.Message, ce.Hint)
+				}
+				if ce.Message != errMsg || ce.Hint != hint {
+					t.Errorf("Caller.Err (msg=%q hint=%q) != JSON (msg=%q hint=%q)", ce.Message, ce.Hint, errMsg, hint)
+				}
+			})
+
+			// 2. Non-secret HTTP 408 with organization_quota_exceeded in errAnswer:
+			// still keeps unknown-outcome hint and omits quota details.
+			t.Run("408_with_quota_code_plain", func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusRequestTimeout)
+					_, _ = w.Write([]byte(`[{"code":"organization_quota_exceeded","message":"timed out"}]`))
+				}))
+				defer srv.Close()
+
+				adapter := provision.NewCloudRuAdapter(srv.Client(), srv.URL)
+				caller := &Caller{}
+				ctx := WithCaller(context.Background(), caller)
+				_, createErr := adapter.CreateVM(ctx, provision.CreateVMRequest{
+					ProjectID: "p1",
+					Name:      "evo-demo",
+				})
+				if createErr == nil {
+					t.Fatal("CreateVM succeeded, want 408 error")
+				}
+				got := withoutAPIStatus(failed(ctx, createErr, nil))
+				m := decode(t, got)
+				if d, _ := m["details"].(map[string]any); d != nil && d["cause"] == "quota" {
+					t.Errorf("plain 408+quota must not set details.cause=quota: %v", d)
+				}
+				hint, _ := m["hint"].(string)
+				for _, want := range []string{tc.wantUnknownHint, tc.wantCheckResult, tc.wantBeforeRetry} {
+					if !strings.Contains(hint, want) {
+						t.Errorf("plain 408+quota hint = %q, missing %q", hint, want)
+					}
+				}
+				if strings.Contains(hint, tc.wantQuotaFail) {
+					t.Errorf("plain 408+quota hint %q must not contain %q", hint, tc.wantQuotaFail)
+				}
+				var ce *clierrors.CLIError
+				if !errors.As(caller.Err, &ce) {
+					t.Fatalf("Caller.Err = %T (%v), want *CLIError", caller.Err, caller.Err)
+				}
+				if ce.Hint != hint {
+					t.Errorf("plain 408+quota Caller.Err hint %q != JSON hint %q", ce.Hint, hint)
+				}
+			})
+
+			// 3. Regular HTTP 422 with organization_quota_exceeded still preserves
+			// quota classification and quotaHint.
+			t.Run("422_with_quota_code_preserved", func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					_, _ = w.Write([]byte(`[{"code":"organization_quota_exceeded","message":"quota exceeded: ` + canary + `"}]`))
+				}))
+				defer srv.Close()
+
+				adapter := provision.NewCloudRuAdapter(srv.Client(), srv.URL)
+				ctx := secretsent.Watch(context.Background())
+				caller := &Caller{}
+				ctx = WithCaller(ctx, caller)
+				_, createErr := adapter.CreateVM(ctx, provision.CreateVMRequest{
+					ProjectID:      "p1",
+					Name:           "evo-demo",
+					SecretMetadata: true,
+					ImageMetadata:  map[string]string{"linux_password": canary},
+				})
+				raw := failed(ctx, createErr, nil)
+				got := withoutAPIStatus(secretWriteAnswer(ctx, "deploy", map[string]any{"confirmed": true}, raw, true))
+				if strings.Contains(got, canary) {
+					t.Fatalf("422+quota leaked canary secret: %s", got)
+				}
+				m := decode(t, got)
+				d, _ := m["details"].(map[string]any)
+				if d["cause"] != "quota" {
+					t.Errorf("422+quota details.cause = %v, want quota", d["cause"])
+				}
+				if m["hint"] != quotaHint(false) {
+					t.Errorf("422+quota hint = %q, want %q", m["hint"], quotaHint(false))
+				}
+				var ce *clierrors.CLIError
+				if !errors.As(caller.Err, &ce) || ce.Hint != quotaHint(false) {
+					t.Errorf("422+quota Caller.Err = %v, want hint %q", caller.Err, quotaHint(false))
+				}
+			})
+		})
+	}
+}
+
+func TestDoctor_PendingReceiptSingleReadMatchesAccessFileNote(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("local password files require Unix permissions")
+	}
+	const (
+		receipt   = "f0000000000000000000000000000009"
+		operation = "0000000000000009"
+	)
+	wantPath := config.VMAccessPath(receipt)
+
+	setup := func(t *testing.T, failAt int32) (*Registry, string, *atomic.Int32) {
+		t.Helper()
+		faultToolsIsolate(t)
+		setDiagnosticProbe(t, reachableProbe())
+		r := ownerRegistry(t, &ownerFake{}, true, ownProject, ownOther)
+		r.SetProjectPolicy(projectscope.New([]string{ownProject, ownOther}))
+		factory := r.newEngine
+		var otherCalls atomic.Int32
+		r.newEngine = func(over map[string]any) (*engine.Engine, error) {
+			if over["ProjectID"] == nil {
+				return nil, ErrProjectNotAllowed
+			}
+			if over["ProjectID"] == ownOther {
+				if n := otherCalls.Add(1); failAt > 0 && n == failAt {
+					return nil, errors.New("transient config read failure")
+				}
+			}
+			eng, err := factory(over)
+			if err == nil {
+				eng.Config.KeyID = "key-" + eng.Config.ProjectID
+			}
+			return eng, err
+		}
+
+		root, _ := r.stateDir()
+		eng, err := factory(map[string]any{"ProjectID": ownOther})
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng.Config.KeyID = "key-" + eng.Config.ProjectID
+		// Unsettled pending operation (name not listed in ownOther).
+		in := intent.Intent{
+			ID:             operation,
+			Tool:           "provision",
+			ProjectID:      strings.ToUpper(ownOther),
+			Name:           "unsettled-vm-not-listed",
+			Ended:          true,
+			Key:            eng.Maker(),
+			KeyFingerprint: makerFingerprint(eng),
+		}
+		writeDiagnosticIntent(t, intent.Dir(root), in)
+		sf := &state.File{}
+		sf.NoteVMAccess(receipt, strings.ToUpper(ownOther), "unsettled-vm-not-listed", operation, eng.Maker())
+		if err := state.Write(state.DefaultPath(root), sf); err != nil {
+			t.Fatal(err)
+		}
+		return r, root, &otherCalls
+	}
+
+	// 1. Direct doctorRecords check: establish baseline call count (with the
+	// single receipt lookup inside pendingNote being the last engineForRecord
+	// call), then inject a one-shot failure at EVERY call 1..baseline. On the
+	// old double-read code, failing the first receipt read left hasAccess=false
+	// while the second read still wrote the password file path into checks.
+	var baselineCalls int32
+	t.Run("doctorRecords_single_read_ok", func(t *testing.T) {
+		r, root, otherCalls := setup(t, 0)
+		checks, hasAccess := r.doctorRecords(context.Background(), root, nil, "")
+		checksRaw, _ := json.Marshal(checks)
+		hasPath := strings.Contains(string(checksRaw), wantPath)
+		if !hasPath || !hasAccess {
+			t.Fatalf("doctorRecords baseline: hasPath=%v hasAccess=%v, want both true: %s", hasPath, hasAccess, checksRaw)
+		}
+		baselineCalls = otherCalls.Load()
+	})
+	t.Run("doctorRecords_fail_each_read_once_stays_consistent", func(t *testing.T) {
+		var sawOmission bool
+		for failAt := int32(1); failAt <= baselineCalls; failAt++ {
+			r, root, otherCalls := setup(t, failAt)
+			checks, hasAccess := r.doctorRecords(context.Background(), root, nil, "")
+			checksRaw, _ := json.Marshal(checks)
+			hasPath := strings.Contains(string(checksRaw), wantPath)
+			if hasPath != hasAccess {
+				t.Fatalf("failAt=%d: doctorRecords mismatch: hasPath=%v hasAccess=%v checks=%s", failAt, hasPath, hasAccess, checksRaw)
+			}
+			if failAt == baselineCalls {
+				if hasPath || hasAccess {
+					t.Errorf("failAt=%d (receipt read): expected both false, got hasPath=%v hasAccess=%v", failAt, hasPath, hasAccess)
+				}
+				if got := otherCalls.Load(); got != baselineCalls {
+					t.Errorf("failAt=%d: engineForRecord calls = %d, want %d (must not re-read receipt)", failAt, got, baselineCalls)
+				}
+			}
+			if !hasPath {
+				sawOmission = true
+			}
+		}
+		if !sawOmission {
+			t.Error("expected at least one one-shot failure to omit the receipt consistently")
+		}
+	})
+
+	// 2. Live doctor handler sweep: for every possible one-shot failure point,
+	// checks and access_file_note must stay strictly consistent.
+	var sawConsistentOmission, sawConsistentBoth bool
+	for failAt := int32(0); failAt <= baselineCalls+2; failAt++ {
+		r, _, _ := setup(t, failAt)
+		text, _ := r.handlers["doctor"](context.Background(), nil)
+		m := decode(t, text)
+		checksRaw, _ := json.Marshal(m["checks"])
+		hasPathInChecks := strings.Contains(string(checksRaw), wantPath)
+		_, hasAccessNote := m["access_file_note"]
+		if hasPathInChecks != hasAccessNote {
+			t.Fatalf("failAt=%d: doctor checks/access_file_note mismatch: pathInChecks=%v hasAccessFileNote=%v\n%s", failAt, hasPathInChecks, hasAccessNote, text)
+		}
+		if hasPathInChecks {
+			sawConsistentBoth = true
+			assertTrustedAccessFileNote(t, "doctor/unsettled_pending", text, m, "give this path to the person", "do not read")
+		} else {
+			sawConsistentOmission = true
+		}
+	}
+	if !sawConsistentBoth || !sawConsistentOmission {
+		t.Errorf("sweep did not exercise both consistent outcomes: sawBoth=%v sawOmission=%v", sawConsistentBoth, sawConsistentOmission)
+	}
+}
+
+type fipLeftCreateFailCloud struct {
+	progressCloud
+	fip *provision.FloatingIP
+}
+
+func (c *fipLeftCreateFailCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	return c.fip, nil
+}
+
+func (c *fipLeftCreateFailCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
+	return c.fip, nil
+}
+
+func (c *fipLeftCreateFailCloud) DeleteFloatingIP(context.Context, string, string) error {
+	return errors.New("floating ip delete timed out")
+}
+
+func (c *fipLeftCreateFailCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	c.createReq = req
+	return nil, errors.New("connection reset while creating VM")
+}
+
+func (c *fipLeftCreateFailCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return nil, nil
+}
+
+func TestProvision_FipLeftAnswerMarksFloatingIPUntrusted(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("local password files require Unix permissions")
+	}
+	privateVMConfig(t)
+	cloud := &fipLeftCreateFailCloud{
+		progressCloud: progressCloud{
+			id:     faultID(0x71),
+			fields: keyImageFields[2:3],
+		},
+		fip: &provision.FloatingIP{ID: "fip-left-cloud-id", IPAddress: "203.0.113.88", State: "available"},
+	}
+	r, _ := fastRegistry(t, cloud, provisionCfg)
+	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	if !isErr {
+		t.Fatalf("expected error from provision when CreateVM outcome is unknown: %s", text)
+	}
+	m := decode(t, text)
+	if m["floating_ip_id"] != cloud.fip.ID || m["floating_ip"] != cloud.fip.IPAddress {
+		t.Fatalf("fipLeftAnswer missing floating IP fields: floating_ip_id=%v floating_ip=%v\n%s", m["floating_ip_id"], m["floating_ip"], text)
+	}
+	if af, _ := m["access_file"].(string); !strings.HasPrefix(af, "vm-access/") {
+		t.Fatalf("fipLeftAnswer missing access_file: %s", text)
+	}
+	marked := stringList(m["_untrusted"])
+	for _, want := range []string{"floating_ip_id", "floating_ip", "error"} {
+		if !slices.Contains(marked, want) {
+			t.Errorf("provision fipLeftAnswer _untrusted = %v, missing %q: %s", marked, want, text)
+		}
+	}
+	assertTrustedAccessFileNote(t, "provision/fip_left", text, m, "give this path to the person", "do not read")
+}

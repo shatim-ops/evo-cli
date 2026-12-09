@@ -30,8 +30,9 @@ func TestDNSRecordNameInNotices(t *testing.T) {
 	if err := json.Unmarshal([]byte(goingOnAnswer(in.Tool, mine)), &going); err != nil {
 		t.Fatal(err)
 	}
+	pendingNote, _ := r.pendingNote(in, nil)
 	for surface, text := range map[string]string{
-		"pending and doctor": r.pendingNote(in, nil),
+		"pending and doctor": pendingNote,
 		"cut call":           cut,
 		"in flight":          going.Message,
 		"history":            r.historyLineOf(history.Line{Tool: in.Tool, Name: in.Name}).Name,

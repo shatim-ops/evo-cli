@@ -12,6 +12,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -3695,13 +3696,26 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	}
 	if left := eng.OpenLeft(ctx, projectID, target.ID, groupIDs, engine.ClosingRules(rulesPlanned)); left != nil {
 		preview["open_to_internet_left"] = left
-		// Before the call for approval: a part of what is approved.
-		fact := upperFirst(strings.Join(left.Lines(), "; ")) + ". "
-		msg, ask := fmt.Sprint(preview["message"]), i18n.T("Get the user's approval", "Получите согласие")
-		if at := strings.Index(msg, ask); at >= 0 {
-			preview["message"] = msg[:at] + fact + msg[at:]
-		} else {
-			preview["message"] = fact + msg
+		// Before the call for approval: a part of what is approved. Cloud
+		// security group names and rule details stay in open_to_internet_left
+		// (_untrusted), keeping message static.
+		var parts []string
+		if len(left.Groups) > 0 {
+			parts = append(parts, i18n.T("Some rules in the VM's security groups stay open to the internet after the delete (see open_to_internet_left)",
+				"Некоторые правила в группах безопасности ВМ останутся открыты в интернет после удаления (см. open_to_internet_left)"))
+		}
+		if left.Unread != "" {
+			parts = append(parts, i18n.Tf("Evo could not read what stays open to the internet in the VM's security group (%s)",
+				"Что останется открытым в интернет в группе безопасности ВМ, evo не узнал (%s)", left.Unread))
+		}
+		if len(parts) > 0 {
+			fact := strings.Join(parts, "; ") + ". "
+			msg, ask := fmt.Sprint(preview["message"]), i18n.T("Get the user's approval", "Получите согласие")
+			if at := strings.Index(msg, ask); at >= 0 {
+				preview["message"] = msg[:at] + fact + msg[at:]
+			} else {
+				preview["message"] = fact + msg
+			}
 		}
 	}
 	preview["provenance"] = engine.ProvenanceOf(engine.ProvenanceVM, target.ID, target.CreatedAt, nil, sf, readErr)
@@ -4145,24 +4159,17 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	if !target.CreatedAt.IsZero() {
 		tgt["created_at"] = target.CreatedAt
 	}
-	// The name and the zone are the cloud's: quoted on one line in evo's
-	// words, as the target beside them is marked (#2427, #2463).
-	label := quoteCloud(target.ID)
-	if target.Name != "" {
-		label = quoteCloud(target.Name) + " (" + quoteCloud(target.ID) + ")"
-	}
-	if z := vmZone(target); z != "" {
-		label += i18n.T(" in zone ", " в зоне ") + quoteCloud(z)
-	}
-	msg := i18n.Tf("destroy permanently deletes VM %s and all data on its disks (irreversible). "+
+	// Cloud VM name, ID and zone stay in target (_untrusted), keeping message
+	// static so it never mixes untrusted cloud text with approval instructions.
+	msg := i18n.T("destroy permanently deletes the target VM and all data on its disks (irreversible). "+
 		"Get the user's approval, then call again with confirmed=true.",
-		"destroy безвозвратно удаляет ВМ %s и все данные на её дисках. "+
-			"Получите согласие пользователя, затем вызовите снова с confirmed=true.", label)
+		"destroy безвозвратно удаляет выбранную ВМ и все данные на её дисках. "+
+			"Получите согласие пользователя, затем вызовите снова с confirmed=true.")
 	if alreadyGone {
-		msg = i18n.Tf("VM %s is recorded here but is no longer in the cloud: destroy cleans up its local record and releases what is listed below. "+
+		msg = i18n.T("The target VM is recorded here but is no longer in the cloud: destroy cleans up its local record and releases what is listed below. "+
 			"Get the user's approval, then call again with confirmed=true.",
-			"ВМ %s записана здесь, но в облаке её уже нет: destroy удаляет её локальную запись и освобождает перечисленное ниже. "+
-				"Получите согласие пользователя, затем вызовите снова с confirmed=true.", quoteCloud(target.ID))
+			"Выбранная ВМ записана здесь, но в облаке её уже нет: destroy удаляет её локальную запись и освобождает перечисленное ниже. "+
+				"Получите согласие пользователя, затем вызовите снова с confirmed=true.")
 	}
 	fip := i18n.T("none: no floating IP of this VM is known", "нет: floating IP этой ВМ не известен")
 	switch {
@@ -4864,6 +4871,9 @@ func errResult(err error) string { return errAnswer(err, nil) }
 // later (release plan 1.9, Вп-8). A service whose refusal for a quota has
 // another form is not told apart here until a run shows the form.
 func quotaRefusal(err error) string {
+	if apiStatus(err) == http.StatusRequestTimeout {
+		return ""
+	}
 	if code := platformCode(err); quotaCode.MatchString(code) {
 		return code
 	}
@@ -4938,13 +4948,18 @@ func errAnswer(err error, fields map[string]any) string {
 	}
 	// A refusal of the platform for a quota carries one machine field for
 	// it, whatever the tool and with the reason it had (quotaRefusal).
-	if code := quotaRefusal(err); code != "" {
-		details := map[string]any{}
-		if was, _ := res["details"].(map[string]any); was != nil {
-			details = maps.Clone(was)
+	// HTTP 408 (unknown outcome) takes unconditional priority over quota
+	// classification so we never claim the request definitely failed.
+	st := apiStatus(err)
+	if st != http.StatusRequestTimeout {
+		if code := quotaRefusal(err); code != "" {
+			details := map[string]any{}
+			if was, _ := res["details"].(map[string]any); was != nil {
+				details = maps.Clone(was)
+			}
+			details["cause"], details["platform_code"] = "quota", code
+			res["details"] = details
 		}
-		details["cause"], details["platform_code"] = "quota", code
-		res["details"] = details
 	}
 	if _, ok := res["status"]; !ok {
 		res["status"] = "error"
@@ -4978,7 +4993,7 @@ func errAnswer(err error, fields map[string]any) string {
 		// service's state (D63).
 		hint = clierrors.RouteNotFoundHint()
 	}
-	if quotaRefusal(err) != "" {
+	if st != http.StatusRequestTimeout && quotaRefusal(err) != "" {
 		// The same call again fails the same way: say what to read, and
 		// what changes the answer («Риск», conclusion 147, Р1). What to
 		// free is the person's to decide: the hint does not tell the
@@ -4999,7 +5014,6 @@ func errAnswer(err error, fields map[string]any) string {
 	// A refusal of rights reads as such in fields of its own, whatever the
 	// service and its reason (decision 21.10): "no role" told apart from
 	// the other errors not by the text only.
-	st := apiStatus(err)
 	if st == 403 {
 		res["access_denied"] = true
 		res["http_status"] = st

@@ -512,16 +512,18 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			var err error
 			eng, err = s.engineForRecord(in.ProjectID)
 			if err != nil {
-				checks = append(checks, pendingCheck(CheckWarn, s.pendingNote(in, nil)))
+				note, _ := s.pendingNote(in, nil)
+				checks = append(checks, pendingCheck(CheckWarn, note))
 				continue
 			}
 		}
 		recordedID, recorded := vmIDs[pendingRecordID{in.Dir, in.ID}]
 		if recorded && recordedID == "" {
-			if s.pendingAccessHint(in, eng) != "" {
+			note, access := s.pendingNote(in, eng)
+			if access {
 				hasAccessFile = true
 			}
-			checks = append(checks, pendingCheck(CheckWarn, s.pendingNote(in, eng)+"; "+i18n.T(
+			checks = append(checks, pendingCheck(CheckWarn, note+"; "+i18n.T(
 				"the journal could not establish a VM ID; the record remains open",
 				"не удалось проверить ID ВМ по журналу; запись остаётся открытой")))
 			continue
@@ -536,10 +538,10 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			checks = append(checks, pendingCheck(CheckOK, found))
 			continue
 		}
-		if s.pendingAccessHint(in, eng) != "" {
+		detail, access := s.pendingNote(in, eng)
+		if access {
 			hasAccessFile = true
 		}
-		detail := s.pendingNote(in, eng)
 		if found != "" {
 			detail += "; " + found
 		}

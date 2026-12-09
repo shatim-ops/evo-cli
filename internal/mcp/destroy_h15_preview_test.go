@@ -272,3 +272,100 @@ func TestWithApprovalNoteFor_PendingRulesOnlyKeepsStandardNote(t *testing.T) {
 		t.Errorf("pending-rules-only preview got approval %q, want standard approvalNote", m["approval"])
 	}
 }
+
+type destroyOpenLeftPreviewCloud struct {
+	destroyPreviewCloud
+	groupName string
+	ruleID    string
+}
+
+func (c *destroyOpenLeftPreviewCloud) ListInterfaces(context.Context, string) ([]*provision.Interface, error) {
+	groups := []provision.InterfaceGroup{{ID: "sg-open-1", Name: c.groupName}}
+	return []*provision.Interface{
+		{ID: "if-1", VM: &provision.InterfaceVM{ID: c.vm.ID, Name: c.vm.Name}, SecurityGroups: groups},
+	}, nil
+}
+
+func (c *destroyOpenLeftPreviewCloud) ListSecurityGroups(context.Context, string) ([]*provision.SecurityGroup, error) {
+	return []*provision.SecurityGroup{{ID: "sg-open-1", Name: c.groupName}}, nil
+}
+
+func (c *destroyOpenLeftPreviewCloud) ListSecurityGroupRules(context.Context, string) ([]*provision.SGRule, error) {
+	return []*provision.SGRule{{
+		ID:             c.ruleID,
+		Direction:      "ingress",
+		IPProtocol:     "tcp",
+		PortRange:      "2222:2222",
+		RemoteIPPrefix: "0.0.0.0/0",
+		State:          "created",
+	}}, nil
+}
+
+func TestDestroy_TargetedPreviewOpenLeftUntrustedAndCleanApproval(t *testing.T) {
+	const (
+		projectID = "00000000-0000-4000-8000-000000000001"
+		vmID      = "00000000-0000-4000-8000-0000000000e2"
+		vmName    = "vm-canary-untrusted"
+		groupName = "sg-canary-untrusted"
+		ruleID    = "rule-canary-2222"
+	)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+	t.Setenv(config.EnvConfigDir, filepath.Join(home, "config", "evo"))
+
+	dir := t.TempDir()
+	cloud := &destroyOpenLeftPreviewCloud{
+		destroyPreviewCloud: destroyPreviewCloud{
+			vm: &provision.VM{ID: vmID, Name: vmName, Status: "active", FloatingIP: "203.0.113.99", CreatedAt: time.Now().Add(-time.Hour)},
+		},
+		groupName: groupName,
+		ruleID:    ruleID,
+	}
+	s := provisionServerAt(dir, cloud)
+	targeted, isErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID})
+	if !isErr || targeted["status"] != "confirmation_required" {
+		t.Fatalf("targeted destroy preview = %v (isErr=%v), want confirmation_required", targeted, isErr)
+	}
+	if targeted["approval"] != approvalNote {
+		t.Errorf("targeted destroy preview approval = %q, want standard static approvalNote", targeted["approval"])
+	}
+	msg, _ := targeted["message"].(string)
+	for _, leak := range []string{vmName, vmID, groupName, ruleID, "2222:2222", "203.0.113.99"} {
+		if strings.Contains(msg, leak) {
+			t.Errorf("targeted destroy preview message leaked cloud value %q: %q", leak, msg)
+		}
+		if approval, _ := targeted["approval"].(string); strings.Contains(approval, leak) {
+			t.Errorf("targeted destroy preview approval leaked cloud value %q: %q", leak, approval)
+		}
+	}
+	untrusted := map[string]bool{}
+	for _, f := range asSlice(targeted["_untrusted"]) {
+		if name, ok := f.(string); ok {
+			untrusted[name] = true
+		}
+	}
+	for _, want := range []string{"project_id", "target", "open_to_internet_left", "floating_ip"} {
+		if !untrusted[want] {
+			t.Errorf("targeted destroy preview _untrusted missing %q: %v", want, targeted["_untrusted"])
+		}
+	}
+	for _, clean := range []string{"approval", "message"} {
+		if untrusted[clean] {
+			t.Errorf("targeted destroy preview _untrusted must not include static field %q: %v", clean, targeted["_untrusted"])
+		}
+	}
+	for k, v := range targeted {
+		if k == "_untrusted" || untrusted[k] {
+			continue
+		}
+		raw, _ := json.Marshal(v)
+		for _, leak := range []string{vmName, vmID, groupName, ruleID, "2222:2222", "203.0.113.99"} {
+			if strings.Contains(string(raw), leak) {
+				t.Errorf("trusted field %q contains cloud value %q outside _untrusted: %s", k, leak, raw)
+			}
+		}
+	}
+}
