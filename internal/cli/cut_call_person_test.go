@@ -52,6 +52,8 @@ func TestCutCall_OnlyAPersonAnswersTheQuestion(t *testing.T) {
 	}
 	oldTTY, oldIn := confirm.StdinIsTTY, confirm.Stdin
 	t.Cleanup(func() { confirm.StdinIsTTY, confirm.Stdin = oldTTY, oldIn })
+	oldNow := clock.Now
+	t.Cleanup(func() { clock.Now = oldNow })
 	asked, probed := 0, 0
 	ran, declaredTool := map[string]bool{}, map[string]bool{}
 	for _, name := range declared {

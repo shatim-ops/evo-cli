@@ -141,8 +141,11 @@ func (r *Registry) observeNetwork(ctx context.Context, in intent.Intent, active 
 }
 
 func networkVisibilityWait(started time.Time) int {
-	if started.IsZero() || networkVisibilityWindow <= 0 {
+	if networkVisibilityWindow <= 0 {
 		return 0
+	}
+	if started.IsZero() {
+		return int((networkVisibilityWindow + time.Second - 1) / time.Second)
 	}
 	elapsed := clock.Since(started)
 	if elapsed < 0 {
@@ -271,7 +274,7 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 	proven, byID := targetOfCall(ctx, g.tool)
 	var ids []string
 	var observed, exactID string
-	var latestInterrupted time.Time
+	var waitSeconds int
 	var unverified bool
 	for _, dir := range g.dirs {
 		// Projectless receipts are consulted locally only for the parent ID
@@ -313,9 +316,7 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 			}
 			ids = append(ids, in.Dir+"\x00"+in.ID)
 			if legacy {
-				if !in.StartedAt.IsZero() && (latestInterrupted.IsZero() || in.StartedAt.After(latestInterrupted)) {
-					latestInterrupted = in.StartedAt
-				}
+				waitSeconds = max(waitSeconds, networkVisibilityWait(in.StartedAt))
 				continue
 			}
 			if !full {
@@ -339,9 +340,7 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 					if !complete {
 						unverified = true
 					}
-					if !in.StartedAt.IsZero() && (latestInterrupted.IsZero() || in.StartedAt.After(latestInterrupted)) {
-						latestInterrupted = in.StartedAt
-					}
+					waitSeconds = max(waitSeconds, networkVisibilityWait(in.StartedAt))
 				}
 			}
 			if id != "" {
@@ -371,8 +370,8 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 		return ""
 	}
 	read := everySendIsAChange[g.tool].read
-	if wait := networkVisibilityWait(latestInterrupted); wait > 0 {
-		return networkVisibilityWaitAnswer(read, wait)
+	if waitSeconds > 0 {
+		return networkVisibilityWaitAnswer(read, waitSeconds)
 	}
 	if unverified {
 		return networkListUnverifiedAnswer(read)

@@ -523,7 +523,8 @@ func TestNetworkRetryChecksHistoricalRecordsAfterParentAdmission(t *testing.T) {
 				root, _ := r.stateDir()
 				args := map[string]any{"zone_id": receiptZone, "type": "public", "name": "WWW.EAST.EXAMPLE.", "record_type": "a", "value": "192.0.2.1", "confirmed": true}
 				old := intent.Intent{Tool: tool, Name: "WWW.EAST.EXAMPLE.", Target: "zone_id=" + strings.ToUpper(receiptZone),
-					Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng), Sent: true, Ended: true, Surface: "historical-private-surface"}
+					Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng), Sent: true, Ended: true, Surface: "historical-private-surface",
+					StartedAt: clock.Now().Add(-time.Hour)}
 				if tool == "vpc_route_create" {
 					args = map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine, "confirmed": true}
 					old.Name, old.Target = "", "vpc_id="+strings.ToUpper(faultVPC)
@@ -893,5 +894,11 @@ func TestNetworkRetryVisibilityWindowAndListVerification(t *testing.T) {
 				t.Fatalf("replayed retry_confirmation caused another POST, posts=%d: %s", posts.Load(), text)
 			}
 		})
+	}
+}
+
+func TestNetworkVisibilityWaitZeroStartedAt(t *testing.T) {
+	if got := networkVisibilityWait(time.Time{}); got != 60 {
+		t.Fatalf("networkVisibilityWait(time.Time{}) = %d, want 60", got)
 	}
 }
