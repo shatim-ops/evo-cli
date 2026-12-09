@@ -48,9 +48,10 @@ func (c *imageShelfCloud) GetImage(_ context.Context, id string) (*provision.Ima
 	return nil, clierrors.New(clierrors.CodeNotFound, "HTTP 404: image not found", "")
 }
 
-// The reads of the preview cancelCloud has not (as productCloud).
+// No project-owned images in this shelf fake; a failing project-images read
+// would be propagated instead of turned into NOT_FOUND.
 func (*imageShelfCloud) ListImagesInProject(context.Context, string) ([]*provision.Image, error) {
-	return nil, errNoPriceAPI
+	return nil, nil
 }
 func (*imageShelfCloud) ListDiskTypes(context.Context, string) ([]*provision.DiskType, error) {
 	return nil, errNoPriceAPI
@@ -197,7 +198,7 @@ func (c *shelfZoneCloud) GetImage(_ context.Context, id string) (*provision.Imag
 	return nil, clierrors.New(clierrors.CodeNotFound, "HTTP 404: image not found", "")
 }
 func (*shelfZoneCloud) ListImagesInProject(context.Context, string) ([]*provision.Image, error) {
-	return nil, errNoPriceAPI
+	return nil, nil
 }
 
 // deploy reads the image in the same preview (engine.completePreview): an
