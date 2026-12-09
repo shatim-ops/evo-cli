@@ -608,3 +608,109 @@ func TestSGRuleCreate_AlreadyExistsMarksIDsAndKeepsProseClean(t *testing.T) {
 		}
 	}
 }
+
+// TestSGRuleCreate_RemoteGroupPreviewKeepsCloudNameInPreview verifies that
+// sg_rule_create with remote_group keeps the resolved cloud group name inside
+// the marked preview field and never leaks it into unmarked prose ("message").
+func TestSGRuleCreate_RemoteGroupPreviewKeepsCloudNameInPreview(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	hostileName := "web\n" + cloudMark
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			w := newSGMakeWorld()
+			p := &renamedSG{
+				sgMakeWorld: w,
+				groups: []*provision.SecurityGroup{
+					{ID: sgZoneGroup, Name: "SSH-access_ru.AZ-1", AvailabilityZoneID: faultZone, Default: true},
+					{ID: sgOtherGroup, Name: hostileName, AvailabilityZoneID: faultZone},
+				},
+			}
+			r, _ := sgRegistryOver(t, p)
+			args := map[string]any{
+				"security_group": sgZoneGroup,
+				"direction":      "ingress",
+				"protocol":       "tcp",
+				"ports":          "5432",
+				"remote_group":   sgOtherGroup,
+			}
+			m, text, _ := callNamed(t, r, "sg_rule_create", args)
+			if m["status"] != "confirmation_required" || w.added() != 0 {
+				t.Fatalf("want confirmation_required with no writes, got writes=%d: %s", w.added(), text)
+			}
+			if !strings.Contains(text, cloudMark) {
+				t.Fatalf("hostile remote_group name did not reach preview: %s", text)
+			}
+			untrusted := stringList(m["_untrusted"])
+			if !slices.Contains(untrusted, "preview") {
+				t.Errorf("_untrusted %v lacks %q\n%s", untrusted, "preview", text)
+			}
+			if slices.Contains(untrusted, "message") {
+				t.Errorf("_untrusted %v must not mark evo field %q\n%s", untrusted, "message", text)
+			}
+			if leaks := classLeaks(m); len(leaks) > 0 {
+				t.Errorf("cloud value leaked outside _untrusted %v into %v\n%s", untrusted, leaks, text)
+			}
+			msg, _ := m["message"].(string)
+			if !strings.Contains(msg, "preview") {
+				t.Errorf("message %q must refer to preview", msg)
+			}
+			for _, forbidden := range []string{cloudMark, hostileName, quoteCloud(hostileName)} {
+				if strings.Contains(msg, forbidden) {
+					t.Errorf("message %q must not contain %q", msg, forbidden)
+				}
+			}
+		})
+	}
+}
+
+// TestSGRuleCreate_CreatingNextKeepsRuleIDOutOfProse verifies that when a
+// rule stays in "creating", sg_rule_create refers to rule_id in "next" without
+// interpolating the cloud rule ID into unmarked prose.
+func TestSGRuleCreate_CreatingNextKeepsRuleIDOutOfProse(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	hostileRuleID := sgRuleWeb + "\n" + cloudMark
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			w := newSGMakeWorld()
+			w.slow = true
+			w.setRule(sgZoneGroup, sgRuleWeb, func(r *provision.SGRule) {
+				r.ID = hostileRuleID
+				r.State = "creating"
+			})
+			r := sgMakeRegistry(t, w)
+			args := map[string]any{
+				"security_group": sgZoneGroup,
+				"direction":      "ingress",
+				"protocol":       "tcp",
+				"ports":          "443:443",
+				"cidr":           "0.0.0.0/0",
+				allowInternetArg: true,
+				"confirmed":      true,
+			}
+			m, text, isErr := callNamed(t, r, "sg_rule_create", args)
+			if isErr || m["status"] != "creating" || m["rule_id"] != hostileRuleID || w.added() != 0 {
+				t.Fatalf("want creating with hostile rule_id and no writes, got err=%v writes=%d: %s", isErr, w.added(), text)
+			}
+			untrusted := stringList(m["_untrusted"])
+			if !slices.Contains(untrusted, "rule_id") {
+				t.Errorf("_untrusted %v lacks %q\n%s", untrusted, "rule_id", text)
+			}
+			if leaks := classLeaks(m); len(leaks) > 0 {
+				t.Errorf("cloud value leaked outside _untrusted %v into %v\n%s", untrusted, leaks, text)
+			}
+			next, _ := m["next"].(string)
+			if !strings.Contains(next, "rule_id") {
+				t.Errorf("next %q must refer to rule_id", next)
+			}
+			if strings.Contains(next, cloudMark) || strings.Contains(next, hostileRuleID) {
+				t.Errorf("next %q must not interpolate cloud rule_id", next)
+			}
+		})
+	}
+}

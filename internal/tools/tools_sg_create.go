@@ -224,8 +224,8 @@ func (s *Registry) planSGRuleCreate(ctx context.Context, args map[string]any) (*
 	if len(going) > 0 {
 		will["deleting_rules"] = going
 	}
-	message := i18n.Tf("sg_rule_create adds the rule %s %s %s %s to the security group in preview.", "sg_rule_create добавляет правило %s %s %s %s в группу безопасности из поля preview.",
-		direction, proto, ports, wanted["source"])
+	message := i18n.Tf("sg_rule_create adds the rule %s %s %s to the security group (see preview).", "sg_rule_create добавляет правило %s %s %s в группу безопасности (см. preview).",
+		direction, proto, ports)
 	return &Plan{Preview: map[string]any{"message": message, "preview": will}, Execute: func(ctx context.Context) (string, bool) {
 		made, err := eng.Cloud.AddSecurityGroupRule(ctx, group.ID, eng.Config.ProjectID, want)
 		id := ""
@@ -368,7 +368,8 @@ func (s *Registry) sgRuleCreated(ctx context.Context, eng *engine.Engine, group 
 	case atLimit || timedOut > 0:
 		ans["status"], ans["state"] = "creating", last
 		reads.put(ans)
-		ans["next"] = fmt.Sprintf("Rule %s is still being created. list_security_groups with rules=true shows its state.", id)
+		ans["next"] = i18n.T("The rule (see rule_id) is still being created. list_security_groups with rules=true shows its state.",
+			"Правило (см. rule_id) ещё создаётся. Его состояние показывает list_security_groups с rules=true.")
 		nextStep(ans, "list_security_groups", map[string]any{"rules": true})
 		return toJSON(ans), false
 	}

@@ -130,7 +130,7 @@ var untrustedMarkerOnly = map[string]string{
 	"metrics_scrape":       "exposition: the names and labels of the metrics as the service exports them, not the output of a workload",
 	"secret_list":          "secrets: the paths and names of the project's secrets, not their values, not the output of a workload",
 	"secret_get":           "the whole answer: the secret's metadata as its service has it, not the output of a workload",
-	"sg_rule_delete":       "security_group, resource_status, rule, still_allowed_by, still_allowed_from_groups, vms: the name of the group, the state of the rule from the cloud, the descriptions of its rules and the names of the VMs under it in the preview and the answer, not the output of a workload",
+	"sg_rule_delete":       "security_group, target, resource_status, rule, still_allowed_by, still_allowed_from_groups, vms: the name of the group, the target with the state of the rule from the cloud, the descriptions of its rules and the names of the VMs under it in the preview and the answer, not the output of a workload",
 	"release_floating_ip":  "resource_status: the state of the floating IP in a refusal, as its service writes it, not the output of a workload",
 	"disk_get":             "id, name, state, disk_type, zone, serial_id, vms: disk metadata and attached VMs from Compute",
 	"disk_list":            "disks: the project's disks as Compute has them, names included, not the output of a workload",

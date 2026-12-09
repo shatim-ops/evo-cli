@@ -16,6 +16,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -397,5 +398,44 @@ func TestSGRuleDelete_AFailedLookForTheRuleElsewhereIsNotAlreadyDeleted(t *testi
 	r, _ := sgRuleRegistry(t, w)
 	if m, text, isErr := callNamed(t, r, "sg_rule_delete", map[string]any{"security_group": sgZoneGroup, "rule_id": sgRuleNone, "confirmed": true}); isErr || m["status"] != "already_deleted" {
 		t.Errorf("a rule no group has: %s", text)
+	}
+}
+
+// TestSGRuleDelete_TargetStatusIsMarkedUntrusted verifies that sg_rule_delete
+// marks target in "_untrusted" so a cloud rule state in target.status does not
+// leak outside "_untrusted".
+func TestSGRuleDelete_TargetStatusIsMarkedUntrusted(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	hostileState := "created\n" + cloudMark
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			w := newSGWorld()
+			w.setRule(sgZoneGroup, sgRuleWeb, func(r *provision.SGRule) { r.State = hostileState })
+			r, _ := sgRuleRegistry(t, w)
+			m, text, _ := callNamed(t, r, "sg_rule_delete", map[string]any{
+				"security_group": sgZoneGroup,
+				"rule_id":        sgRuleWeb,
+			})
+			if m["status"] != "confirmation_required" || w.deleted() != 0 {
+				t.Fatalf("want confirmation_required with no deletes, got deletes=%d: %s", w.deleted(), text)
+			}
+			target, _ := m["target"].(map[string]any)
+			if target["status"] != hostileState {
+				t.Fatalf("target.status = %v, want %q: %s", target["status"], hostileState, text)
+			}
+			if !strings.Contains(text, cloudMark) {
+				t.Fatalf("hostile rule state did not reach answer: %s", text)
+			}
+			untrusted := stringList(m["_untrusted"])
+			if !slices.Contains(untrusted, "target") {
+				t.Errorf("_untrusted %v lacks %q\n%s", untrusted, "target", text)
+			}
+			if leaks := classLeaks(m); len(leaks) > 0 {
+				t.Errorf("cloud state leaked outside _untrusted %v into %v\n%s", untrusted, leaks, text)
+			}
+		})
 	}
 }
