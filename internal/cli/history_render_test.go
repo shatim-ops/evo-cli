@@ -67,7 +67,7 @@ func TestVMHistoryRender(t *testing.T) {
 			var firstJSON string
 			for _, loc := range []struct{ lang, fields, no, columns, invalid string }{
 				{"en", "FIELD VALUE", "false", "ID STATE ACTION CREATED_TIME MODIFIED_TIME", "Error: Compute Tasks returned an incomplete, unrelated or repeated task."},
-				{"ru", "ПОЛЕ ЗНАЧЕНИЕ", "нет", "ID Состояние ACTION Создана MODIFIED_TIME", "Ошибка: Compute вернул неполную, постороннюю или повторную запись задачи."},
+				{"ru", "ПОЛЕ ЗНАЧЕНИЕ", "нет", "ID Состояние Действие Создана Изменена", "Ошибка: Compute вернул неполную, постороннюю или повторную запись задачи."},
 			} {
 				t.Run(loc.lang, func(t *testing.T) {
 					defer i18n.SetLang(i18n.Lang())

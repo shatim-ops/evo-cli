@@ -234,9 +234,6 @@ func TestContract_VMHistory(t *testing.T) {
 				if hasSecond {
 					checkVMTaskProjection(t, answer, ids[1], "Delete Vm")
 				}
-				if scenario != "unauthorized" && len(wantReads) == 2 && len(offsets) == 3 && offsets[2] == 2 {
-					wantReads = append(wantReads, 2)
-				}
 				if !reflect.DeepEqual(offsets, wantReads) {
 					t.Fatalf("%s offsets %v, want %v", surface, offsets, wantReads)
 				}
