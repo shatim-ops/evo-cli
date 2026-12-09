@@ -57,12 +57,12 @@ var networkWarningPatterns = []networkWarningPattern{
 	{
 		id:   "sg-no-egress-en",
 		what: "SG-without-system-egress warning (EN)",
-		re:   regexp.MustCompile(`(?i)does not allow the VM's system egress|169\.254\.169\.254|UDP 67|gets no IP by DHCP|cloud-init does not run|Allow all egress`),
+		re:   regexp.MustCompile(`(?i)does not allow the VM's system egress|metadata service 169\.254\.169\.254|169\.254\.169\.254(?:/32)?.*and\s+UDP 67|UDP 67 to the subnet gateway|gets no IP by DHCP|cloud-init does not run|Allow all egress|security group\s+%[sqv].*(?:system egress|169\.254\.169\.254|UDP 67)`),
 	},
 	{
 		id:   "sg-no-egress-ru",
 		what: "SG-without-system-egress warning (RU)",
-		re:   regexp.MustCompile(`(?i)не разрешает исходящий системный трафик|не получит IP по DHCP|cloud-init не запустится|Разрешите весь исходящий трафик`),
+		re:   regexp.MustCompile(`(?i)не разрешает исходящий системный трафик|сервис метаданных 169\.254\.169\.254|169\.254\.169\.254(?:/32)?.*и\s+UDP 67|UDP 67 до шлюза подсети|не получит IP по DHCP|cloud-init не запустится|Разрешите весь исходящий трафик|групп[аеуы]\s+безопасности\s+%[sqv].*(?:исходящий системный трафик|169\.254\.169\.254|UDP 67)`),
 	},
 }
 
@@ -245,8 +245,18 @@ func TestNetworkWarningTemplates_DetectorCatchesCopies(t *testing.T) {
 			wantID: "sg-no-egress-en",
 		},
 		{
+			name:   "egress-en-paraphrase",
+			src:    `package tools; func f() string { return "allow egress to 169.254.169.254/32 and UDP 67" }`,
+			wantID: "sg-no-egress-en",
+		},
+		{
 			name:   "egress-ru",
 			src:    `package tools; func f() string { return "группа безопасности %s не разрешает исходящий системный трафик ВМ: ВМ не получит IP по DHCP, cloud-init не запустится." }`,
+			wantID: "sg-no-egress-ru",
+		},
+		{
+			name:   "egress-ru-paraphrase",
+			src:    `package tools; func f() string { return "сервис метаданных 169.254.169.254/32 и UDP 67 до шлюза подсети" }`,
 			wantID: "sg-no-egress-ru",
 		},
 	}
@@ -268,6 +278,42 @@ func TestNetworkWarningTemplates_DetectorCatchesCopies(t *testing.T) {
 			}
 			if !found {
 				t.Errorf("scanner missed %s in %s; got hits %+v", tc.wantID, tc.src, hits)
+			}
+		})
+	}
+}
+
+// TestNetworkWarningTemplates_DetectorAllowsBareConstants verifies that moving
+// non-warning constants such as metadataIP ("169.254.169.254") outside
+// internal/provision/sgcheck.go does not trigger a false positive.
+func TestNetworkWarningTemplates_DetectorAllowsBareConstants(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "metadata-ip-var",
+			src:  `package netcheck; import "net/netip"; var metadataIP = netip.MustParseAddr("169.254.169.254")`,
+		},
+		{
+			name: "metadata-cidr-const",
+			src:  `package netcheck; const metadataCIDR = "169.254.169.254/32"`,
+		},
+		{
+			name: "bare-udp-67",
+			src:  `package netcheck; const dhcpRule = "UDP 67"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, "internal/netcheck/constants.go", tc.src, 0)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if hits := scanFileForNetworkWarningLiterals(fset, "internal/netcheck/constants.go", f); len(hits) != 0 {
+				t.Errorf("unexpected false positive on %s: %+v", tc.src, hits)
 			}
 		})
 	}

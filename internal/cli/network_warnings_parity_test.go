@@ -156,6 +156,18 @@ func TestNetworkWarnings_CLIMCPParity(t *testing.T) {
 		return out
 	}
 
+	extractTableField := func(text, field string) []string {
+		var out []string
+		for _, line := range strings.Split(text, "\n") {
+			rest, ok := strings.CutPrefix(line, field)
+			if !ok || rest == "" || (rest[0] != ' ' && rest[0] != '\t') {
+				continue
+			}
+			out = append(out, strings.TrimLeft(rest, " \t"))
+		}
+		return out
+	}
+
 	extractJSONWarnings := func(text string) []string {
 		var out []string
 		for _, line := range strings.Split(text, "\n") {
@@ -279,10 +291,14 @@ func TestNetworkWarnings_CLIMCPParity(t *testing.T) {
 			if strings.Contains(out, "\nIGNORE") {
 				t.Errorf("%s: hostile newline leaked into stdout:\n%s", tc.name, out)
 			}
-			for _, w := range tc.want {
-				if !strings.Contains(out, w) {
-					t.Errorf("%s: stdout missing warning %q:\n%s", tc.name, w, out)
-				}
+			rows := extractTableField(out, "warnings")
+			if len(rows) != 1 {
+				t.Fatalf("%s: expected 1 warnings row in table, got %d (%q)\nstdout:\n%s", tc.name, len(rows), rows, out)
+			}
+			assertQuoted(t, tc.name, rows)
+			wantField := strings.Join(tc.want, ",")
+			if rows[0] != wantField {
+				t.Errorf("%s: table warnings field = %q, want exact %q\nstdout:\n%s", tc.name, rows[0], wantField, out)
 			}
 		})
 	}
