@@ -82,7 +82,7 @@ func vmInterfaces(ctx context.Context, eng *engine.Engine, id string, once bool)
 	}
 	out := map[string]*provision.Interface{}
 	for _, in := range list {
-		if in != nil && in.VM != nil && in.VM.ID == id {
+		if in != nil && in.VM != nil && strings.EqualFold(strings.TrimSpace(in.VM.ID), strings.TrimSpace(id)) {
 			out[in.ID] = in
 		}
 	}

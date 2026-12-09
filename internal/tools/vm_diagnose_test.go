@@ -371,3 +371,31 @@ func TestVMGet_DiagnoseInterfacesListFailedMarksPortsNotChecked(t *testing.T) {
 		t.Errorf("partial rules failure: want safe incomplete exposure, got %s", rtext)
 	}
 }
+
+func TestVMDiagnose_VMInterfacesMatchesUUIDCaseInsensitively(t *testing.T) {
+	w := newDiagWorld(t)
+	hexVMID := "00000000-0000-4000-8000-0000000000ab"
+	w.vmID = hexVMID
+	w.vms[0].ID = hexVMID
+	w.ifaces[0].VM.ID = "  " + strings.ToUpper(hexVMID) + "  "
+
+	m, text := diagCall(t, w, map[string]any{"vm_id": hexVMID})
+	row := firstRow(t, m)
+	groups, _ := row["security_groups"].([]any)
+	sub, _ := row["subnet"].(map[string]any)
+	if len(groups) != 1 || groups[0].(map[string]any)["name"] != "SSH-access_ru.AZ-1" || sub["cidr"] != "10.0.0.0/24" {
+		t.Fatalf("vm_get with uppercase hex VM UUID in interface list: %s", text)
+	}
+	if m["not_checked"] != nil || strings.Contains(text, "other-group") {
+		t.Fatalf("unexpected not_checked or foreign group for uppercase hex VM UUID: %s", text)
+	}
+
+	dm, dtext := diagnosis(t, w)
+	if dm["result"] != "ok" || dm["not_checked"] != nil {
+		t.Fatalf("vm_get diagnose with uppercase hex VM UUID: %s", dtext)
+	}
+	diagGroups, _ := dm["security_groups"].([]any)
+	if len(diagGroups) != 1 || diagGroups[0].(map[string]any)["name"] != "SSH-access_ru.AZ-1" {
+		t.Fatalf("vm_get diagnose security_groups with uppercase hex VM UUID: %s", dtext)
+	}
+}

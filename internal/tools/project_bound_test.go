@@ -75,6 +75,11 @@ func TestProjectBound_IDArgsDeclared(t *testing.T) {
 					t.Errorf("%s.%s: the list tool %q of %s is not a tool", tl.Name, a.name, a.kind.listTool, a.kind.what)
 				}
 			}
+			if a.listTool != "" {
+				if _, ok := r.Lookup(a.listTool); !ok {
+					t.Errorf("%s.%s: the list tool %q is not a tool", tl.Name, a.name, a.listTool)
+				}
+			}
 		}
 		for p := range props {
 			if idLike(p) && !declared[p] {

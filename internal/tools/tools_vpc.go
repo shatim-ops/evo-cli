@@ -371,6 +371,16 @@ func validateInterface(in *provision.Interface) error {
 			i18n.T("Retry the read; evo does not treat an interface with an incomplete or invalid owner as free.",
 				"Повторите чтение: evo не считает интерфейс с неполными или некорректными сведениями о владельце свободным."))
 	}
+	if in.Subnet != nil && !isUUID(strings.TrimSpace(in.Subnet.ID)) {
+		return clierrors.New(clierrors.CodeAPIError,
+			i18n.T("interface response has invalid subnet id", "ответ об интерфейсе содержит некорректный id подсети"),
+			i18n.T("Retry the read.", "Повторите чтение."))
+	}
+	if in.FloatingIP != nil && !isUUID(strings.TrimSpace(in.FloatingIP.ID)) {
+		return clierrors.New(clierrors.CodeAPIError,
+			i18n.T("interface response has invalid floating_ip id", "ответ об интерфейсе содержит некорректный id floating_ip"),
+			i18n.T("Retry the read.", "Повторите чтение."))
+	}
 	for _, g := range in.SecurityGroups {
 		if !isUUID(strings.TrimSpace(g.ID)) || strings.TrimSpace(g.Name) == "" || strings.TrimSpace(g.State) == "" {
 			return clierrors.New(clierrors.CodeAPIError,

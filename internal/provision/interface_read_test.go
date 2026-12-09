@@ -203,8 +203,32 @@ func TestInterfaceUnmarshal_CorruptVMDoesNotDecodeAsFree(t *testing.T) {
 			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","subnet":{"id":"00000000-0000-4000-8000-000000000031","routed_network":"yes"},"security_groups":[]}`,
 		},
 		{
+			name: "empty subnet object without id",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","subnet":{},"security_groups":[]}`,
+		},
+		{
+			name: "subnet object with name only and no id",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","subnet":{"name":"app-sub"},"security_groups":[]}`,
+		},
+		{
+			name: "subnet object with malformed id",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","subnet":{"id":"malformed-id","name":"app-sub"},"security_groups":[]}`,
+		},
+		{
 			name: "malformed floating_ip object",
 			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","floating_ip":{"id":42},"security_groups":[]}`,
+		},
+		{
+			name: "empty floating_ip object without id",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","floating_ip":{},"security_groups":[]}`,
+		},
+		{
+			name: "floating_ip object with ip only and no id",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","floating_ip":{"ip_address":"198.51.100.10"},"security_groups":[]}`,
+		},
+		{
+			name: "floating_ip object with malformed id",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","floating_ip":{"id":"malformed-id","ip_address":"198.51.100.10"},"security_groups":[]}`,
 		},
 		{
 			name: "malformed interface id",
@@ -333,6 +357,14 @@ func TestListInterfaces_MissingTotalOrIDReturnsAPIError(t *testing.T) {
 		{
 			name: "allowed_address_pairs missing mac_address",
 			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","security_groups":[],"allowed_address_pairs":[{"ip_address":"10.0.1.30"}]}],"total":1}`,
+		},
+		{
+			name: "empty subnet object without id",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","subnet":{},"security_groups":[]}],"total":1}`,
+		},
+		{
+			name: "empty floating_ip object without id",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","floating_ip":{},"security_groups":[]}],"total":1}`,
 		},
 		{
 			name: "allowed_address_pairs invalid ip_address",

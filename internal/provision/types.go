@@ -256,11 +256,12 @@ type Interface struct {
 
 // UnmarshalJSON decodes an interface item. Nested references must be null or
 // valid objects (except subnet, which older fixtures may encode as a CIDR
-// string); id and non-null vm.id must be valid UUIDs, security_groups must be
-// an explicit JSON array of complete objects (UUID id, non-empty name and
-// state), and any allowed_address_pairs entries must be valid objects with a
-// valid IP/CIDR ip_address and non-empty mac_address so incomplete or corrupt
-// API responses are never mistaken for free interfaces, empty groups, or
+// string); id and non-null vm.id, subnet.id and floating_ip.id must be valid
+// UUIDs, security_groups must be an explicit JSON array of complete objects
+// (UUID id, non-empty name and state), and any allowed_address_pairs entries
+// must be valid objects with a valid IP/CIDR ip_address and non-empty
+// mac_address so incomplete or corrupt API responses are never mistaken for
+// free interfaces, absent subnet/floating_ip references, empty groups, or
 // incomplete address pairs.
 func (in *Interface) UnmarshalJSON(b []byte) error {
 	type plain Interface
@@ -284,6 +285,12 @@ func (in *Interface) UnmarshalJSON(b []byte) error {
 	if in.Subnet, err = decodeNestedObject[InterfaceSubnet](raw.Subnet, true); err != nil {
 		return err
 	}
+	if in.Subnet != nil {
+		in.Subnet.ID = strings.TrimSpace(in.Subnet.ID)
+		if !isUUID(in.Subnet.ID) {
+			return fmt.Errorf("%s", i18n.T("interface subnet has invalid id", "в объекте подсети интерфейса некорректный id"))
+		}
+	}
 	if in.VM, err = decodeNestedObject[InterfaceVM](raw.VM, false); err != nil {
 		return err
 	}
@@ -295,6 +302,12 @@ func (in *Interface) UnmarshalJSON(b []byte) error {
 	}
 	if in.FloatingIP, err = decodeNestedObject[IfaceFloatingIP](raw.FloatingIP, false); err != nil {
 		return err
+	}
+	if in.FloatingIP != nil {
+		in.FloatingIP.ID = strings.TrimSpace(in.FloatingIP.ID)
+		if !isUUID(in.FloatingIP.ID) {
+			return fmt.Errorf("%s", i18n.T("interface floating_ip has invalid id", "в объекте floating_ip интерфейса некорректный id"))
+		}
 	}
 	if in.SecurityGroups, err = decodeRequiredObjectArray[InterfaceGroup](raw.SecurityGroups, "security_groups"); err != nil {
 		return err

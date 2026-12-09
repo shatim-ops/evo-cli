@@ -72,7 +72,7 @@ var answerBudget = map[string]listBudget{
 	"list_flavors flavors":                  {3, 190}, // 147
 	"list_floating_ips floating_ips":        {1, 180}, // 140
 	"list_images images":                    {1, 110}, // 87
-	"list_interfaces interfaces":            {2, 380}, // 301
+	"list_interfaces interfaces":            {2, 380}, // 354
 	"list_security_groups security_groups":  {2, 210}, // 163
 	"list_subnets subnets":                  {1, 210}, // 167
 	"list_zones zones":                      {1, 80},  // 62

@@ -13,7 +13,7 @@
 | `list_security_groups` | `evo vpc security-groups` | reads |  |
 | `list_floating_ips` | `evo vpc fips` | reads |  |
 | `list_interfaces` | `evo vpc interfaces` | reads |  |
-| `interface_get` | `evo vpc interface-get` | reads |  |
+| `interface_get` | `evo vpc interface-get` | reads | `interface_id` ← `list_interfaces` |
 | `sg_rule_create` | `evo vpc sg-rule-create` | creates: id in `rule_id`; deleted with `sg_rule_delete` |  |
 | `sg_rule_delete` | `evo vpc sg-rule-delete` | deletes; a repeat answers `already_deleted` |  |
 | `release_floating_ip` | `evo vpc fip-release` | deletes; a repeat answers `already_deleted` | `id` ← `list_floating_ips` |
