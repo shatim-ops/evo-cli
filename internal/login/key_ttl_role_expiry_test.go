@@ -1164,9 +1164,9 @@ func TestLogin_HelpAndRoleHint_IncludeUnparseableExpiry(t *testing.T) {
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
 
 	for _, tc := range []struct {
-		lang         string
-		wantLong     []string
-		forbidLong   string
+		lang          string
+		wantLong      []string
+		forbidLong    string
 		wantRoleNote  []string
 		forbidNote    string
 		wantAgentWarn []string
