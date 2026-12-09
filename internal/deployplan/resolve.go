@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
@@ -17,7 +16,6 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
-	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
@@ -368,31 +366,62 @@ func selectImage(ctx context.Context, cloud provision.CloudAPI, projectID, want 
 	}
 	// A shared image the project cannot use: the create call would answer
 	// 422 wrong_image after the plan is approved — refuse the plan.
-	if !own && (images.Catalog{Cloud: cloud, ProjectID: projectID}).MissingFromProject(ctx, img.ID, img.Name) {
-		return provision.Image{}, images.NotInProjectError(img.Name)
+	// If reading the project-scoped catalogue fails, fail closed instead of
+	// assuming the image is available to the project.
+	if !own {
+		missing, err := (images.Catalog{Cloud: cloud, ProjectID: projectID}).MissingFromProject(ctx, img.ID, img.Name)
+		if err != nil {
+			return provision.Image{}, err
+		}
+		if missing {
+			label := img.Name
+			if label == "" {
+				label = img.ID
+			}
+			return provision.Image{}, images.NotInProjectError(label)
+		}
 	}
 	return img, nil
+}
+
+func invalidImageListError() error {
+	return clierrors.New(clierrors.CodeAPIError,
+		i18n.T("incomplete or invalid list response for /api/v1/images", "неполный или некорректный список /api/v1/images"),
+		i18n.T("Retry reading the catalogue.", "Повторите чтение каталога."))
 }
 
 // pickImage is the image of the plan: by exact name or UUID in the shared
 // catalogue, then among the project's own (the bool is true for those); by
 // default Ubuntu 24.04.
 func pickImage(ctx context.Context, cloud provision.CloudAPI, projectID, want string) (provision.Image, bool, error) {
-	images, err := cloud.ListImages(ctx)
+	list, err := cloud.ListImages(provision.WithImageSelection(ctx))
 	if err != nil {
 		return provision.Image{}, false, fmt.Errorf(i18n.T("list images: %w", "список образов: %w"), err)
 	}
 	if want != "" {
-		for _, img := range images {
+		for _, img := range list {
+			if img == nil || strings.TrimSpace(img.ID) == "" {
+				return provision.Image{}, false, invalidImageListError()
+			}
+		}
+		for _, img := range list {
 			if img.Name == want || img.ID == want {
 				return *img, false, nil
 			}
 		}
 		own, err := provision.ProjectImagesForSelection(ctx, cloud, projectID)
-		if err != nil && !maskedImageList(err) {
+		if err != nil && !images.MaskedImageList(err) {
 			return provision.Image{}, false, err
 		}
 		if err == nil {
+			// deployplan matches project rows strictly by Name or ID (never
+			// DisplayName), so every row in the project list must carry a
+			// non-blank Name before a lookup can trust the list.
+			for _, img := range own {
+				if img == nil || strings.TrimSpace(img.Name) == "" {
+					return provision.Image{}, false, invalidImageListError()
+				}
+			}
 			for _, img := range own {
 				if img.Name == want || img.ID == want {
 					return *img, true, nil
@@ -406,29 +435,16 @@ func pickImage(ctx context.Context, cloud provision.CloudAPI, projectID, want st
 			i18n.T("Check the image name or ID in the list of available images.", "Проверьте имя или ID в списке доступных образов."))
 	}
 	// Default: prefer ubuntu 24.04 non-gpu.
-	for _, img := range images {
+	for _, img := range list {
 		n := strings.ToLower(img.Name)
 		if strings.Contains(n, "ubuntu") && strings.Contains(n, "24.04") && !strings.Contains(n, "gpu") {
 			return *img, false, nil
 		}
 	}
-	if len(images) > 0 {
-		return *images[0], false, nil
+	if len(list) > 0 {
+		return *list[0], false, nil
 	}
 	return provision.Image{}, false, fmt.Errorf("no images available")
-}
-
-// Only a service 404 can conceal an image. A routing failure is produced
-// by the HTTP transport and retains its API_ERROR and routing hint.
-func maskedImageList(err error) bool {
-	if httpretry.RouteNotFound(err) {
-		return false
-	}
-	var coded *clierrors.CLIError
-	if errors.As(err, &coded) {
-		return coded.Code == clierrors.CodeNotFound
-	}
-	return provision.HTTPStatus(err) == http.StatusNotFound
 }
 
 // ParseOwnerPublicKey validates a caller-supplied OpenSSH public key without

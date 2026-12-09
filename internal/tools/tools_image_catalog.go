@@ -214,10 +214,11 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 		return errResult(err), true
 	}
 	cat := images.Catalog{Cloud: eng.Cloud, ProjectID: eng.Config.ProjectID}
-	img, err := cat.Get(ctx, ref)
+	res, err := cat.Inspect(ctx, ref)
 	if err != nil {
 		return errResult(err), true
 	}
+	img := res.Image
 
 	var card map[string]any
 	b, _ := json.Marshal(img)
@@ -236,6 +237,10 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 	if needs == nil {
 		needs = []string{}
 	}
+	createRef := img.Name
+	if strings.TrimSpace(createRef) == "" {
+		createRef = img.ID
+	}
 	out := map[string]any{
 		"image":           card,
 		"ready":           img.Ready(),
@@ -244,7 +249,7 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 		"fields":          fields,
 		"fields_required": needs,
 		"create": map[string]any{
-			"cli":  "evo vm create <vm-name> --image " + images.ShellQuote(img.Name) + images.MetaFlags(needs, "<value>"),
+			"cli":  "evo vm create <vm-name> --image " + images.ShellQuote(createRef) + images.MetaFlags(needs, "<value>"),
 			"tool": "provision",
 			"args": map[string]any{"image_id": img.ID},
 		},
@@ -253,11 +258,22 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 		out["note"] = "The image has mandatory fields evo cannot fill (" + strings.Join(needs, ", ") +
 			"): pass them to provision in image_metadata (CLI: --meta field=value), or the call is refused before anything is created."
 	}
-	if img.NotInProject {
+	switch {
+	case img.NotInProject:
 		// No "create": provision would refuse it.
 		delete(out, "create")
 		out["available_in_project"] = false
 		out["note"] = notInProjectNote + " Pick another image: image_list (it hides such images by default)."
+	case res.VisibilityErr != nil:
+		// Project visibility was not verified: do not claim availability or
+		// offer "create" as if the check had succeeded.
+		delete(out, "create")
+		reason, msg, _ := errReason(res.VisibilityErr, nil)
+		out["project_visibility_checked"] = false
+		out["project_visibility_reason"] = reason
+		out["warning"] = i18n.Tf("project availability was not verified: %s",
+			"доступность образа в проекте не проверена: %s", msg)
+		out["note"] = "Could not verify whether this image is available to the project (reading the project-scoped catalogue failed). Retry before creating a VM from it."
 	}
 	return toJSON(out), false
 }
