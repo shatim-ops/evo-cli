@@ -594,7 +594,7 @@ func TestProjectDoctorSharedFileDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := r.doctorRecords(t.Context(), root, eng, ownProject)
+	before, _ := r.doctorRecords(t.Context(), root, eng, ownProject)
 	if len(before) != 1 || before[0].Detail == "" {
 		t.Fatalf("expected operator guidance about local files, got %+v", before)
 	}
@@ -612,7 +612,7 @@ func TestProjectDoctorSharedFileDiagnostics(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	after := r.doctorRecords(t.Context(), root, eng, ownProject)
+	after, _ := r.doctorRecords(t.Context(), root, eng, ownProject)
 	if toJSON(before) != toJSON(after) {
 		t.Fatalf("unattributed files changed doctor checks: %+v", after)
 	}

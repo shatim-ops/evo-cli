@@ -95,7 +95,8 @@ func TestDoctor_KeyTerm(t *testing.T) {
 	at(t, "2026-11-05T12:00:00Z")
 	check := func(keys string) (DoctorCheck, bool) {
 		r := rolesRegistry(t, &rolesWorld{perms: `[]`, keys: keys}, rolesProject, subToken{"sa-1"})
-		for _, c := range r.doctorChecks(t.Context(), false) {
+		checks, _ := r.doctorChecks(t.Context(), false)
+		for _, c := range checks {
 			if c.Name == "key term" {
 				return c, doctorVerdict([]DoctorCheck{c}) == nil
 			}

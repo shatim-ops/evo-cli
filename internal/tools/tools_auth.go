@@ -387,7 +387,7 @@ func keyRolesCheck(k keyFacts, projectID string) DoctorCheck {
 
 func (s *Registry) handleDoctor(ctx context.Context, _ map[string]any) (string, bool) {
 	c := callerOf(ctx)
-	checks, hasAccessFile := s.doctorChecksWithAccess(ctx, c != nil && c.Verbose)
+	checks, hasAccessFile := s.doctorChecks(ctx, c != nil && c.Verbose)
 	if c != nil && c.Doctor != nil {
 		checks = c.Doctor(checks)
 	}
@@ -404,12 +404,7 @@ func (s *Registry) handleDoctor(ctx context.Context, _ map[string]any) (string, 
 
 // doctorChecks are doctor's own checks: the configuration the next call
 // uses, the reachability of IAM and Compute, the key and what it sees.
-func (s *Registry) doctorChecks(ctx context.Context, verbose bool) []DoctorCheck {
-	checks, _ := s.doctorChecksWithAccess(ctx, verbose)
-	return checks
-}
-
-func (s *Registry) doctorChecksWithAccess(ctx context.Context, verbose bool) ([]DoctorCheck, bool) {
+func (s *Registry) doctorChecks(ctx context.Context, verbose bool) ([]DoctorCheck, bool) {
 	// The configuration's warnings are checks here: the factory does not
 	// print them as well.
 	eng, active, err := s.diagnosticEngine(map[string]any{WarningsShown: true})
@@ -426,7 +421,7 @@ func (s *Registry) doctorChecksWithAccess(ctx context.Context, verbose bool) ([]
 	}
 	root, declared := s.stateDir()
 	if declared && (s.projectBound || err == nil) {
-		recChecks, recAccess := s.doctorRecordsWithAccess(ctx, root, eng, active)
+		recChecks, recAccess := s.doctorRecords(ctx, root, eng, active)
 		checks = append(checks, recChecks...)
 		hasAccessFile = hasAccessFile || recAccess
 	}
@@ -499,12 +494,7 @@ func (s *Registry) diagnosticError(err error) error {
 	return clierrors.New(reason, msg, hint)
 }
 
-func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine *engine.Engine, activeProject string) []DoctorCheck {
-	checks, _ := s.doctorRecordsWithAccess(ctx, root, defaultEngine, activeProject)
-	return checks
-}
-
-func (s *Registry) doctorRecordsWithAccess(ctx context.Context, root string, defaultEngine *engine.Engine, activeProject string) ([]DoctorCheck, bool) {
+func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine *engine.Engine, activeProject string) ([]DoctorCheck, bool) {
 	var checks []DoctorCheck
 	hasAccessFile := false
 	pending := s.pendingIntents(root)
