@@ -153,7 +153,7 @@ func TestCheckManualIntentScope_TargetValidation(t *testing.T) {
 
 func TestPendingNotes_ManualReviewSummaryCount(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		return
+		t.Skip("manual intent close decisions are not published on Windows")
 	}
 	t.Setenv(config.EnvConfigDir, t.TempDir())
 	root := t.TempDir()

@@ -502,3 +502,112 @@ func TestManualUnsafeReceiptPermissions(t *testing.T) {
 		}
 	})
 }
+
+func TestManualActiveOwnerLockRefused(t *testing.T) {
+	key := &state.Maker{ServiceAccountID: "account", KeyID: "1234****5678"}
+	for _, tc := range []struct {
+		name           string
+		symlink        bool
+		wantOpenedHere bool
+	}{
+		{"direct directory", false, true},
+		{"symlinked directory", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			realRoot, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := realRoot
+			if tc.symlink {
+				linkParent, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				root = filepath.Join(linkParent, "workspace")
+				if err := os.Symlink(realRoot, root); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("CLOUDRU_CONFIG_DIR", t.TempDir())
+
+			rec, err := Open(Dir(root), Intent{
+				Tool:      "redis_create",
+				Name:      "active-owner-target",
+				Surface:   "cli",
+				PID:       os.Getpid(),
+				StartedAt: time.Now(),
+				Counts:    true,
+				Sent:      true,
+				Key:       key,
+				ProjectID: "project",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { releaseOwner(rec) })
+			if !rec.OwnerLock || rec.Ended {
+				t.Fatalf("expected unfinished owner-locked receipt: %+v", rec)
+			}
+
+			load := func() (*ManualSnapshot, error) {
+				snap, err := PreviewManual(root, rec.ID, "default")
+				if err != nil {
+					return nil, err
+				}
+				if err := snap.Eligible(key, "project"); err != nil {
+					snap.Close()
+					return nil, err
+				}
+				return snap, nil
+			}
+
+			s, err := PreviewManual(root, rec.ID, "default")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+
+			if got := s.Record.OpenedHere(); got != tc.wantOpenedHere {
+				t.Fatalf("OpenedHere() = %v, want %v (open dir=%q, preview dir=%q)", got, tc.wantOpenedHere, rec.Dir, s.Record.Dir)
+			}
+			if !s.Record.InFlight() {
+				t.Fatal("expected unfinished receipt with held owner lock to be InFlight")
+			}
+			if err := s.Eligible(key, "project"); err == nil {
+				t.Fatal("Eligible accepted unfinished receipt with held owner lock")
+			}
+			if snap, err := load(); err == nil {
+				snap.Close()
+				t.Fatal("CLI load/eligibility check accepted unfinished receipt with held owner lock")
+			}
+			if err := s.Apply(load); err == nil {
+				t.Fatal("Apply accepted unfinished receipt with held owner lock")
+			}
+			if files, err := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*", "decision.json")); err != nil || len(files) != 0 {
+				t.Fatalf("decision files published for active owner-locked receipt: %v (err=%v)", files, err)
+			}
+			if dirs, err := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*")); err != nil || len(dirs) != 0 {
+				t.Fatalf("decision directories published for active owner-locked receipt: %v (err=%v)", dirs, err)
+			}
+			if marked, err := s.Marked(); err != nil || marked {
+				t.Fatalf("Marked() = (%v, %v), want (false, nil)", marked, err)
+			}
+
+			// Once the owner lock is released, the abandoned receipt becomes eligible and closable.
+			releaseOwner(rec)
+			if s.Record.InFlight() {
+				t.Fatal("expected receipt to stop being InFlight after owner lock release")
+			}
+			if err := s.Eligible(key, "project"); err != nil {
+				t.Fatalf("Eligible refused receipt after owner lock release: %v", err)
+			}
+			if err := s.Apply(load); err != nil {
+				t.Fatalf("Apply refused receipt after owner lock release: %v", err)
+			}
+			if files, err := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*", "decision.json")); err != nil || len(files) != 1 {
+				t.Fatalf("expected 1 decision file after owner lock release, got %v (err=%v)", files, err)
+			}
+		})
+	}
+}

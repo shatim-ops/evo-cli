@@ -402,7 +402,7 @@ func TestDoctor_ManualReviewSummaryCount(t *testing.T) {
 	assertNoManualSummary(t, "one-open-zero-closed")
 
 	if runtime.GOOS == "windows" {
-		return
+		t.Skip("manual intent close decisions are not published on Windows")
 	}
 
 	load := func() (*intent.ManualSnapshot, error) { return intent.PreviewManual(w.dir, rec.ID, cfg.Profile) }
