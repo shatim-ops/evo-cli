@@ -490,7 +490,7 @@ func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *
 			VMID: vm.ID, Status: "interrupted", PublicIP: ip, FloatingIPID: fipID,
 			ElapsedSec: int(clock.Since(start).Seconds()),
 		}
-		if uuidRe.MatchString(vm.ID) {
+		if projectscope.IsUUID(vm.ID) {
 			return res, fmt.Errorf(i18n.T(
 				"VM %s was created, but deploy_apply was interrupted; it is still running — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), check it with vm_get; whether to delete it instead (destroy) — ask the person: %w",
 				"ВМ %[1]s создана, но выполнение evo deploy apply было прервано; ВМ продолжает работать — повторите evo deploy apply с тем же plan_id для завершения (ВМ будет подхвачена, а не создана заново), проверьте её командой evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека: %[2]w"),
