@@ -50,13 +50,79 @@ func CheckArgs(t Tool, args map[string]any) error {
 	return checkArgs(t.Name, t.InputSchema, args)
 }
 
+// legacyArgAliases maps tool -> legacy argument name -> canonical schema argument name.
+// Legacy names stay outside InputSchema.properties (keeping CLI flags collision-free)
+// and are admitted via patternProperties with the canonical scalar rules so both
+// strict JSON Schema validators and CheckArgs accept them for backward compatibility.
+var legacyArgAliases = map[string]map[string]string{
+	"s3_bucket_create": {"region": "s3_region"},
+}
+
+// declareLegacyAliases publishes compatibility aliases in patternProperties
+// (outside properties, keeping CLI flag collision checks clean) and forbids
+// passing the alias alongside its canonical argument via dependentSchemas so
+// strict JSON Schema validators on tools/list match CheckArgs without using
+// top-level composition keywords.
+func declareLegacyAliases(t *Tool) {
+	aliases := legacyArgAliases[t.Name]
+	if len(aliases) == 0 {
+		return
+	}
+	props, _ := t.InputSchema["properties"].(map[string]any)
+	patterns, _ := t.InputSchema["patternProperties"].(map[string]any)
+	if patterns == nil {
+		patterns = map[string]any{}
+		t.InputSchema["patternProperties"] = patterns
+	}
+	deps, _ := t.InputSchema["dependentSchemas"].(map[string]any)
+	for alias, canon := range aliases {
+		p, ok := props[canon].(map[string]any)
+		if !ok {
+			continue
+		}
+		rule := map[string]any{}
+		for _, k := range []string{"type", "minLength", "format", "enum", "minimum", "maximum", "minItems", "items"} {
+			if v, ok := p[k]; ok {
+				rule[k] = v
+			}
+		}
+		patterns["^"+regexp.QuoteMeta(alias)+"$"] = rule
+		if deps == nil {
+			deps = map[string]any{}
+			t.InputSchema["dependentSchemas"] = deps
+		}
+		deps[alias] = map[string]any{
+			"properties": map[string]any{
+				canon: false,
+			},
+		}
+	}
+}
+
+// LegacyArgTarget returns the canonical schema argument name for a compatibility
+// alias of tool, or "" when arg is not a compatibility alias.
+func LegacyArgTarget(tool, arg string) string {
+	return legacyArgAliases[tool][arg]
+}
+
 func checkArgs(name string, schema map[string]any, args map[string]any) error {
 	props, _ := schema["properties"].(map[string]any)
+	propOf := func(k string) (map[string]any, bool) {
+		if p, ok := props[k].(map[string]any); ok {
+			return p, true
+		}
+		if canon := legacyArgAliases[name][k]; canon != "" {
+			if p, ok := props[canon].(map[string]any); ok {
+				return p, true
+			}
+		}
+		return nil, false
+	}
 	unknown := 0
 	for k := range args {
 		// confirmed on a read-only tool is harmless: agents send it
 		// after an approval they got for another call.
-		if _, ok := props[k]; !ok && k != "confirmed" {
+		if _, ok := propOf(k); !ok && k != "confirmed" {
 			unknown++
 		}
 	}
@@ -77,8 +143,15 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 			i18n.Tf("%d unknown argument(s)", "неизвестных аргументов: %d", unknown),
 			hint)
 	}
+	for alias, canon := range legacyArgAliases[name] {
+		if args[alias] != nil && args[canon] != nil {
+			return clierrors.New(clierrors.CodeUsage,
+				i18n.Tf("pass either %s or %s, not both", "укажите либо %s, либо %s, не оба сразу", canon, alias),
+				i18n.Tf("Use %s (%s is a compatibility alias).", "Используйте %s (%s — алиас совместимости).", canon, alias))
+		}
+	}
 	for k, v := range args {
-		p, _ := props[k].(map[string]any)
+		p, _ := propOf(k)
 		typ, _ := p["type"].(string)
 		if v != nil && !scalarOfType(typ, v) {
 			return clierrors.New(clierrors.CodeUsage,
@@ -88,13 +161,13 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 		}
 	}
 	for k, v := range args {
-		p, _ := props[k].(map[string]any)
+		p, _ := propOf(k)
 		if err := ruleArg(k, p, v); err != nil {
 			return err
 		}
 	}
 	for k, v := range args {
-		p, _ := props[k].(map[string]any)
+		p, _ := propOf(k)
 		if _, ruled := p["minItems"]; ruled {
 			list, err := ruledList(k, p, v)
 			if err != nil {
@@ -318,7 +391,7 @@ func (r *Registry) argRefused(tool, arg string, v any) bool {
 // An empty one moved the call to the project or the zone of the profile;
 // it is USAGE by the schema of every tool that takes one (D100), as the
 // flags of the CLI are since D89 (cli.scopeFlags).
-var scopeArgs = []string{"project_id", "region", "zone", "availability_zone_id"}
+var scopeArgs = []string{"project_id", "region", "s3_region", "zone", "availability_zone_id"}
 
 // noEmptyValue declares that the string arguments of t named take no empty
 // value (minLength, D36): the one place a scope argument and a handler's

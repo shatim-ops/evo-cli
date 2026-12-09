@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -35,46 +36,65 @@ type listBudget struct{ n, perObject int }
 // fields or rows without a word («Риск», conclusion 49, Р3).
 var answerBudget = map[string]listBudget{
 	// "tool key": {n, budget}, // measured bytes per object
-	"audit_events events":                  {1, 110}, // 87
-	"backup_list backups":                  {2, 330}, // 263
-	"disk_get not_checked":                 {1, 160}, // 127
-	"disk_get vms":                         {1, 120}, // 92
-	"disk_list disks":                      {1, 140}, // 112
-	"dns_zones zones":                      {2, 220}, // 172
-	"doctor checks":                        {7, 120}, // 94
-	"history lines":                        {3, 330}, // 264
-	"history live":                         {1, 360}, // 284
-	"image_get fields":                     {2, 170}, // 131
-	"image_list images":                    {1, 110}, // 84
-	"k8s_addon_versions releases":          {2, 240}, // 190
-	"k8s_addons addons":                    {1, 230}, // 182
-	"k8s_nodepools node_pools":             {1, 190}, // 145
-	"k8s_options flavors":                  {1, 110}, // 85
-	"kafka_specs specifications":           {1, 170}, // 132
-	"kafka_versions versions":              {1, 70},  // 56
-	"list_disk_types disk_types":           {1, 80},  // 58
-	"list_flavors flavors":                 {3, 190}, // 147
-	"list_floating_ips floating_ips":       {1, 180}, // 140
-	"list_images images":                   {1, 110}, // 87
-	"list_security_groups security_groups": {2, 210}, // 163
-	"list_subnets subnets":                 {1, 210}, // 167
-	"list_zones zones":                     {1, 80},  // 62
-	"marketplace_list items":               {4, 260}, // 208
-	"metrics_history series":               {1, 120}, // 89
-	"pg_databases databases":               {1, 20},  // 14
-	"pg_specs specifications":              {1, 180}, // 137
-	"pg_users users":                       {1, 20},  // 14
-	"pg_versions versions":                 {1, 30},  // 24
-	"redis_specs specifications":           {1, 170}, // 132
-	"redis_versions versions":              {1, 70},  // 56
-	"s3_buckets buckets":                   {2, 60},  // 41
-	"s3_ls objects":                        {1, 70},  // 49
-	"snat_list nat_gateways":               {1, 190}, // 145
-	"vm_get interfaces":                    {1, 170}, // 134
-	"vm_get not_checked":                   {1, 200}, // 160
-	"vm_list vms":                          {1, 110}, // 86
-	"vpc_list vpcs":                        {1, 120}, // 89
-	"vpc_routes routes":                    {1, 140}, // 107
+	"ar_list registries":                    {1, 170}, // 131
+	"audit_events events":                   {1, 110}, // 87
+	"backup_list backups":                   {2, 330}, // 263
+	"billing_consumption by_service":        {1, 70},  // 55
+	"billing_finops by_service":             {1, 70},  // 55
+	"ca_list containers":                    {1, 110}, // 81
+	"ca_logs logs":                          {1, 50},  // 40
+	"cert_usage usage":                      {1, 120}, // 93
+	"cert_versions versions":                {1, 70},  // 49
+	"disk_get not_checked":                  {1, 160}, // 127
+	"disk_get vms":                          {1, 120}, // 92
+	"disk_list disks":                       {1, 140}, // 112
+	"dns_records records":                   {1, 130}, // 103
+	"dns_zones zones":                       {2, 220}, // 172
+	"doctor checks":                         {7, 120}, // 94
+	"history lines":                         {3, 330}, // 264
+	"history live":                          {1, 360}, // 284
+	"iam_service_accounts service_accounts": {1, 170}, // 130
+	"image_get fields":                      {3, 160}, // 122
+	"image_list images":                     {1, 110}, // 84
+	"k8s_addon_versions releases":           {2, 240}, // 190
+	"k8s_addons addons":                     {1, 230}, // 182
+	"k8s_list clusters":                     {1, 100}, // 74
+	"k8s_nodepools node_pools":              {1, 190}, // 145
+	"k8s_options flavors":                   {1, 110}, // 85
+	"kafka_list clusters":                   {1, 210}, // 168
+	"kafka_specs specifications":            {1, 170}, // 132
+	"kafka_versions versions":               {1, 70},  // 56
+	"lb_list load_balancers":                {1, 200}, // 156
+	"list deployments":                      {1, 310}, // 247
+	"list_disk_types disk_types":            {1, 80},  // 58
+	"list_flavors flavors":                  {3, 190}, // 147
+	"list_floating_ips floating_ips":        {1, 180}, // 140
+	"list_images images":                    {1, 110}, // 87
+	"list_security_groups security_groups":  {2, 210}, // 163
+	"list_subnets subnets":                  {1, 210}, // 167
+	"list_zones zones":                      {1, 80},  // 62
+	"marketplace_list items":                {4, 260}, // 208
+	"metrics_history series":                {1, 120}, // 89
+	"org_projects projects":                 {1, 140}, // 105
+	"org_quotas quota_usages":               {1, 60},  // 44
+	"pg_databases databases":                {1, 20},  // 14
+	"pg_list clusters":                      {1, 140}, // 109
+	"pg_specs specifications":               {1, 180}, // 137
+	"pg_users users":                        {1, 20},  // 14
+	"pg_versions versions":                  {1, 30},  // 24
+	"redis_list clusters":                   {1, 180}, // 139
+	"redis_specs specifications":            {1, 170}, // 132
+	"redis_versions versions":               {1, 70},  // 56
+	"s3_buckets buckets":                    {2, 60},  // 41
+	"s3_ls objects":                         {1, 70},  // 49
+	"secret_list secrets":                   {1, 140}, // 106
+	"snat_list nat_gateways":                {1, 190}, // 145
+	"tg_list target_groups":                 {1, 160}, // 127
+	"vm_get interfaces":                     {1, 170}, // 134
+	"vm_get not_checked":                    {1, 200}, // 160
+	"vm_list vms":                           {1, 110}, // 86
+	"vpc_list vpcs":                         {1, 120}, // 89
+	"vpc_routes routes":                     {1, 140}, // 107
 }
 
 // answerUnmeasured are the lists of read answers the world answers empty:
@@ -83,29 +103,7 @@ var answerBudget = map[string]listBudget{
 // parityEmptyLists), the line goes and a line of answerBudget comes. A line
 // whose list the world answers with objects, or answers no more, fails the
 // test. Closes by 1.10.
-var answerUnmeasured = map[string]string{
-	"ar_list registries":                    "в проекте мира нет реестра",
-	"billing_consumption by_service":        "в периоде мира нет расхода",
-	"billing_finops by_service":             "в периоде мира нет расхода",
-	"ca_list containers":                    "в проекте мира нет контейнерного приложения",
-	"ca_logs logs":                          "у приложения мира нет строк журнала",
-	"cert_usage usage":                      "сертификат мира нигде не используется",
-	"cert_versions versions":                "у сертификата мира нет версий",
-	"dns_records records":                   "в зоне мира нет записей",
-	"iam_service_accounts service_accounts": "в проекте мира нет сервисного аккаунта",
-	"image_get fields_required":             "у образа мира нет полей без значения (список строк, не объектов)",
-	"image_get zones_ready":                 "образ мира не готов ни в одной зоне (список строк, не объектов)",
-	"k8s_list clusters":                     "в проекте мира нет кластера Kubernetes",
-	"kafka_list clusters":                   "в проекте мира нет кластера Kafka",
-	"lb_list load_balancers":                "в проекте мира нет балансировщика",
-	"list deployments":                      "в каталоге мира нет записанного развёртывания",
-	"org_projects projects":                 "ключ мира не видит других проектов",
-	"org_quotas quota_usages":               "у проекта мира нет строк квот",
-	"pg_list clusters":                      "в проекте мира нет кластера PostgreSQL",
-	"redis_list clusters":                   "в проекте мира нет кластера Redis",
-	"secret_list secrets":                   "в проекте мира нет секрета",
-	"tg_list target_groups":                 "в проекте мира нет целевой группы",
-}
+var answerUnmeasured = map[string]string{}
 
 // Release plan 1.9, phase 0, И9 (бюджет ответа; «Риск», conclusion 49, Р3):
 // an agent calls lists in a loop, and every byte of an object is paid in its
@@ -135,6 +133,23 @@ func TestRead_AnswerWithinBudget(t *testing.T) {
 				args[k] = v
 			}
 			done = d
+		}
+		if tl.Name == "image_get" {
+			// Populate zones_ready and fields_required (string slices) without
+			// blocking provision/deploy_plan on the shared world's default image.
+			prev := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := prev(o)
+				if err == nil {
+					e.Cloud = imageGetCloud{e.Cloud}
+				}
+				return e, err
+			}
+			origDone := done
+			done = func() {
+				toolEngine = prev
+				origDone()
+			}
 		}
 		// A read that asks first (secret_value) answers what it read.
 		args["confirmed"] = true

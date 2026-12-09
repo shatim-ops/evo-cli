@@ -20,16 +20,24 @@ import (
 
 const redisHost = "https://redis.api.cloud.ru"
 
+func redisClientForEngine(ctx context.Context, eng *engine.Engine) (*dbaas.Client, error) {
+	tok, err := eng.Auth.Token(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return dbaas.New(tok.Value, eng.Config.ProjectID, redisHost), nil
+}
+
 func (s *Registry) redisClientEng(ctx context.Context) (*dbaas.Client, *engine.Engine, error) {
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	tok, err := eng.Auth.Token(ctx)
+	cli, err := redisClientForEngine(ctx, eng)
 	if err != nil {
 		return nil, nil, err
 	}
-	return dbaas.New(tok.Value, eng.Config.ProjectID, redisHost), eng, nil
+	return cli, eng, nil
 }
 
 func (s *Registry) handleRedisList(ctx context.Context, args map[string]any) (string, bool) {

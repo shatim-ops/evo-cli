@@ -616,8 +616,8 @@ func diskOwnerKind() *ownerKind {
 	return k
 }
 
-var (
-	kindVM = byName(inProjectList("VM", "vm_list", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
+func vmOwnerKind() *ownerKind {
+	k := byName(inProjectList("VM", "vm_list", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
 		vms, err := eng.Cloud.ListVMsInProject(ctx, eng.Config.ProjectID)
 		ids := make([]string, 0, len(vms))
 		for _, v := range vms {
@@ -625,6 +625,106 @@ var (
 		}
 		return ids, err
 	})))
+	k.card = func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
+		eng, err := c.engine(ctx)
+		if err != nil {
+			return nil, err
+		}
+		vm, err := eng.Cloud.GetVM(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if vm == nil {
+			return nil, nil
+		}
+		return map[string]any{"id": vm.ID, "name": vm.Name, "state": vm.Status}, nil
+	}
+	return k
+}
+
+func kafkaOwnerKind() *ownerKind {
+	k := inProjectList("Kafka cluster", "kafka_list", func(ctx context.Context, c *ownerCall) ([]string, error) {
+		cli, _, err := c.r.kafkaClientEng(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return clusterIDs(cli.ListClusters(ctx, kafkaQuery()))
+	})
+	k.card = func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
+		eng, err := c.engine(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cli, err := kafkaClientForEngine(ctx, eng)
+		if err != nil {
+			return nil, err
+		}
+		return cli.GetCluster(ctx, id)
+	}
+	return k
+}
+
+func redisOwnerKind() *ownerKind {
+	k := inProjectList("Redis cluster", "redis_list", func(ctx context.Context, c *ownerCall) ([]string, error) {
+		cli, _, err := c.r.redisClientEng(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return clusterIDs(cli.ListClusters(ctx, url.Values{}))
+	})
+	k.card = func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
+		eng, err := c.engine(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cli, err := redisClientForEngine(ctx, eng)
+		if err != nil {
+			return nil, err
+		}
+		return cli.GetCluster(ctx, id)
+	}
+	return k
+}
+
+func dnsZoneOwnerKind() *ownerKind {
+	k := inProjectList("DNS zone", "dns_zones", dnsZoneIDs)
+	k.card = func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
+		eng, err := c.engine(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cli, err := dnsClientForEngine(ctx, eng)
+		if err != nil {
+			return nil, err
+		}
+		var forbidden error
+		for _, vis := range []string{"public", "private"} {
+			m, err := cli.GetZone(ctx, vis, id)
+			if err == nil {
+				return m, nil
+			}
+			if apiStatus(err) == http.StatusForbidden {
+				if forbidden == nil {
+					forbidden = err
+				}
+				continue
+			}
+			if !notThere(err) {
+				return nil, err
+			}
+		}
+		if forbidden != nil {
+			return nil, forbidden
+		}
+		return nil, clierrors.New(clierrors.CodeNotFound,
+			i18n.Tf("DNS zone %s is in neither the public nor the private API", "DNS-зоны %s нет ни в публичном, ни в приватном API", quoteCloud(id)),
+			i18n.T("See dns_zones for the zone ids.", "ID зон — в выводе dns_zones."))
+	}
+	return k
+}
+
+var (
+	kindVM = vmOwnerKind()
 	// A backup's card names its project (project_id): the preview of its
 	// change names the project of a backup of another one, and evo doctor
 	// reads a cut delete by id (FB19I-20).
@@ -671,28 +771,48 @@ var (
 
 	// Kafka and Redis answer a cluster without its project
 	// (openapi-kafka.yaml, openapi-redis.yaml): the list of the project.
-	kindKafka = inProjectList("Kafka cluster", "kafka_list", func(ctx context.Context, c *ownerCall) ([]string, error) {
-		cli, _, err := c.r.kafkaClientEng(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return clusterIDs(cli.ListClusters(ctx, kafkaQuery()))
-	})
-	kindRedis = inProjectList("Redis cluster", "redis_list", func(ctx context.Context, c *ownerCall) ([]string, error) {
-		cli, _, err := c.r.redisClientEng(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return clusterIDs(cli.ListClusters(ctx, url.Values{}))
-	})
+	kindKafka = kafkaOwnerKind()
+	kindRedis = redisOwnerKind()
 
 	// A DNS zone: the project's public and private zones, as
 	// dnsZoneVisibility looks a zone up.
-	kindDNSZone = inProjectList("DNS zone", "dns_zones", dnsZoneIDs)
+	kindDNSZone = dnsZoneOwnerKind()
 	// A DNS record names its zone (publicZoneId, privateZoneId in
 	// dns/openapi.yaml), not its project: the zone must be the project's.
 	// The refusal names the record, not the zone of another project.
 	kindDNSRecord = &ownerKind{what: "DNS record", listTool: "dns_records",
+		card: func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
+			eng, err := c.engine(ctx)
+			if err != nil {
+				return nil, err
+			}
+			cli, err := dnsClientForEngine(ctx, eng)
+			if err != nil {
+				return nil, err
+			}
+			var forbidden error
+			for _, vis := range []string{"public", "private"} {
+				m, err := dnsGetRecord(ctx, cli, vis, id)
+				if err == nil {
+					return m, nil
+				}
+				if apiStatus(err) == http.StatusForbidden {
+					if forbidden == nil {
+						forbidden = err
+					}
+					continue
+				}
+				if !notThere(err) {
+					return nil, err
+				}
+			}
+			if forbidden != nil {
+				return nil, forbidden
+			}
+			return nil, clierrors.New(clierrors.CodeNotFound,
+				i18n.Tf("DNS record %s is found in neither the public nor the private API", "DNS-запись %s не найдена ни в публичном, ни в приватном API", quoteCloud(id)),
+				i18n.T("See dns_records (zone_id) for the record ids.", "ID записей — в выводе dns_records (zone_id)."))
+		},
 		check: func(ctx context.Context, c *ownerCall, k *ownerKind, id string) error {
 			// Visibility and parent discovery can share their GET here.
 			// The admitted get or delete must then read the current record.
