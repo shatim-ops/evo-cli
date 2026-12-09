@@ -289,13 +289,22 @@ func ReceiptIDs(marks []state.LostFloatingIP) []string {
 // receipt. Without this evidence the mark stays for a person to reconcile.
 func Settle(ctx context.Context, cloud provision.CloudAPI, sf *state.File, projectID, vmName, vmID string,
 	own func(provision.FloatingIP) bool) (*provision.FloatingIP, error) {
-	marks := Of(sf, projectID, vmName, vmID)
-	if len(marks) == 0 {
+	if len(Of(sf, projectID, vmName, vmID)) == 0 {
 		return nil, nil
 	}
 	fips, err := cloud.ListFloatingIPs(ctx, projectID)
 	if err != nil {
 		fips = nil // not read: a mark not found asks, as one not listed
+	}
+	return SettleIn(fips, sf, projectID, vmName, vmID, own)
+}
+
+// SettleIn is Settle over an already-fetched floating IP list.
+func SettleIn(fips []*provision.FloatingIP, sf *state.File, projectID, vmName, vmID string,
+	own func(provision.FloatingIP) bool) (*provision.FloatingIP, error) {
+	marks := Of(sf, projectID, vmName, vmID)
+	if len(marks) == 0 {
+		return nil, nil
 	}
 	var ask *state.LostFloatingIP
 	for _, m := range marks {
@@ -304,6 +313,32 @@ func Settle(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proje
 			return f, nil
 		}
 		if !m.Answered && ask == nil {
+			m := m
+			ask = &m
+		}
+	}
+	if ask != nil {
+		return nil, &AskError{Mark: *ask}
+	}
+	return nil, nil
+}
+
+// PeekSettle inspects an already-fetched floating IP list against the local
+// receipts of (projectID, vmName, vmID) without mutating sf: it returns the
+// address Settle would recover, or the AskError Settle would raise.
+func PeekSettle(fips []*provision.FloatingIP, sf *state.File, projectID, vmName, vmID string,
+	own func(provision.FloatingIP) bool) (*provision.FloatingIP, *AskError) {
+	marks := Of(sf, projectID, vmName, vmID)
+	if len(marks) == 0 {
+		return nil, nil
+	}
+	var ask *state.LostFloatingIP
+	for _, m := range marks {
+		if f := addressOfMark(fips, m, own); f != nil {
+			return f, nil
+		}
+		if !m.Answered && ask == nil {
+			m := m
 			ask = &m
 		}
 	}
@@ -450,16 +485,33 @@ func releaseVerified(ctx context.Context, cloud provision.CloudAPI, m state.Lost
 // it: base, or — when a mark of the project already holds base (a person
 // said yes to one more while the first may still come) — the first free
 // numbered variant of base (provision.NextFIPName), so two addresses never
-// bear one name, each mark finds only its own («Риск», conclusion 205),
+// bear one name, each mark finds only its own (conclusion 205),
 // and preview and confirmed create agree across clock ticks.
 func NameFor(sf *state.File, projectID, base string) string {
+	return FreeName(sf, nil, projectID, base)
+}
+
+// FreeName is NameFor that also skips names already used by existing floating
+// IPs in fips, so preview and confirmed create agree on the next free
+// numbered variant when base is occupied by an address that cannot be reused.
+func FreeName(sf *state.File, fips []*provision.FloatingIP, projectID, base string) string {
 	name := base
-	for n := 1; sf != nil; n++ {
+	for n := 1; ; n++ {
 		used := false
-		for _, m := range sf.LostFloatingIPs {
-			if m.ProjectID == projectID && m.Name == name {
-				used = true
-				break
+		if sf != nil {
+			for _, m := range sf.LostFloatingIPs {
+				if m.ProjectID == projectID && m.Name == name {
+					used = true
+					break
+				}
+			}
+		}
+		if !used {
+			for _, f := range fips {
+				if f != nil && f.Name == name {
+					used = true
+					break
+				}
 			}
 		}
 		if !used {

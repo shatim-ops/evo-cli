@@ -151,7 +151,8 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 	if e.DeploymentView != nil {
 		receiptProject = projectscope.Canonical(cfg.ProjectID)
 	}
-	p.Add("floating_ip_name", floatingip.NameFor(sf, receiptProject, provision.DefaultBootFIPName(p.Name)))
+	fipName, _ := e.InspectBootFIP(ctx, cfg.ProjectID, receiptProject, p.Name, sf)
+	p.Add("floating_ip_name", fipName)
 	// The flavor deploy takes (resolveFlavor): the one given, else the
 	// smallest that fits the compose file's services.
 	pick := func(flavors []*provision.Flavor) (string, error) {
@@ -175,6 +176,40 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 		p.PortsGroup(firstNonEmpty(p.SecurityGroup.Name, p.SecurityGroup.ID))
 	}
 	return p, nil
+}
+
+// InspectBootFIP previews the boot floating IP step for vmName without
+// mutating sf or the cloud: it returns the real name of an existing address
+// that Settle or leftBootFIP will reuse, or the next free deterministic name
+// (floatingip.FreeName), together with any unresolved-receipt AskError.
+func (e *Engine) InspectBootFIP(ctx context.Context, projectID, receiptProject, vmName string, sf *state.File) (string, *floatingip.AskError) {
+	base := provision.DefaultBootFIPName(vmName)
+	var fips []*provision.FloatingIP
+	if projectID != "" && e.Cloud != nil {
+		lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+		authed := e.Auth == nil
+		if e.Auth != nil {
+			if tok, err := e.Auth.Token(lctx); err == nil {
+				e.Cloud.SetToken(tok.Value)
+				authed = true
+			}
+		}
+		if authed {
+			if list, err := e.Cloud.ListFloatingIPs(lctx, projectID); err == nil {
+				fips = list
+			}
+		}
+		cancel()
+	}
+	if f, ask := floatingip.PeekSettle(fips, sf, receiptProject, vmName, "", floatingip.Free); f != nil {
+		return f.Name, nil
+	} else if ask != nil {
+		return floatingip.FreeName(sf, fips, receiptProject, base), ask
+	}
+	if f := leftBootFIPIn(fips, receiptProject, vmName, sf); f != nil {
+		return f.Name, nil
+	}
+	return floatingip.FreeName(sf, fips, receiptProject, base), nil
 }
 
 // zoneOfPreview is the zone ref names (ResolveZoneRef), read within the

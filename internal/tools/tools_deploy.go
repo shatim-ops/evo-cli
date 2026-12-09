@@ -575,8 +575,11 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		}
 	}
 	preview := engine.PlanPreview(plan)
+	var deployApplyAsk *floatingip.AskError
 	if plan.Network.FloatingIP {
-		preview.Add("floating_ip_name", plannedFloatingIPName(ctx, eng, plan.ProjectID, provision.FitName(plan.VM.Name, "-fip")))
+		fipName, ask := plannedDeployApplyFloatingIP(ctx, eng, plan.ProjectID, plan.VM.Name)
+		preview.Add("floating_ip_name", fipName)
+		deployApplyAsk = ask
 	}
 	preview.Add("ssh_public_key", describeVMKey(plan.PublicKey, !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey))
 	if len(approvedKeys) > 0 {
@@ -590,12 +593,9 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		"preview":    preview,
 	}
 	// The address an earlier apply asked for with no answer, not listed
-	// now: the question, with or without consent (D107; «Риск»,
-	// conclusion 180, У2).
-	if plan.Network.FloatingIP {
-		if ask := addressAsked(ctx, eng, plan.ProjectID, plan.VM.Name); ask != nil {
-			return answered(s.addressQuestion(ctx, "deploy_apply", eng, ask, answer), false), nil
-		}
+	// now: the question, with or without consent (D107; conclusion 180, У2).
+	if deployApplyAsk != nil {
+		return answered(s.addressQuestion(ctx, "deploy_apply", eng, deployApplyAsk, answer), false), nil
 	}
 	return &Plan{
 		Preview: answer,

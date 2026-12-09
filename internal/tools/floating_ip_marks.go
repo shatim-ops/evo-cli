@@ -5,6 +5,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -93,43 +95,99 @@ func releaseTargetAddresses(ctx context.Context, eng *engine.Engine, rec state.D
 	return released, missing, floatingip.ReceiptIDs(remaining), errors.Join(err, saveErr)
 }
 
-// plannedFloatingIPName returns the floating IP name a create for projectID
-// will reserve given the current lost-address marks of eng.
-func plannedFloatingIPName(ctx context.Context, eng *engine.Engine, projectID, base string) string {
+// plannedBootFloatingIP previews the boot floating IP step for provision:
+// it returns the floating IP name that CreateBootFIP will reuse or reserve
+// (matching Settle, leftBootFIP, or FreeName), and any AskError from an
+// unresolved receipt. It reads only; marks are not mutated.
+func plannedBootFloatingIP(ctx context.Context, eng *engine.Engine, projectID, vmName string) (string, *floatingip.AskError) {
 	sf, err := eng.ReadDeploymentView()
 	if err != nil {
 		sf = nil
 	}
+	receiptProject := projectID
 	if project := callProject(ctx); project != "" {
-		projectID = project
+		receiptProject = project
 		if sf != nil {
 			sf = addressProjectView(sf, project)
 		}
 	}
-	return floatingip.NameFor(sf, projectID, base)
+	return eng.InspectBootFIP(ctx, projectID, receiptProject, vmName, sf)
 }
 
-// addressAsked is the question a call that would reserve a floating IP
-// for VM vmName asks while the address an earlier call asked for with no
-// answer is not listed (floatingip.Settle): nil when there is none. It
-// reads only; the marks stay as they are.
-func addressAsked(ctx context.Context, eng *engine.Engine, projectID, vmName string) *floatingip.AskError {
+// plannedDeployApplyFloatingIP previews the floating IP step for deploy_apply:
+// when no receipts exist for vmName, no cloud request is made; when receipts
+// exist, it inspects the cloud list to return either the real name Settle will
+// recover or the NameFor fallback together with any AskError.
+func plannedDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, projectID, vmName string) (string, *floatingip.AskError) {
+	base := provision.FitName(vmName, "-fip")
 	sf, err := eng.ReadDeploymentView()
 	if err != nil {
-		return nil
+		sf = nil
 	}
+	receiptProject := projectID
 	if project := callProject(ctx); project != "" {
-		projectID = project
-		sf = addressProjectView(sf, project)
+		receiptProject = project
+		if sf != nil {
+			sf = addressProjectView(sf, project)
+		}
 	}
-	if len(floatingip.Of(sf, projectID, vmName, "")) == 0 {
-		return nil
+	marks := floatingip.Of(sf, receiptProject, vmName, "")
+	if len(marks) == 0 {
+		return floatingip.NameFor(sf, receiptProject, base), nil
 	}
-	lctx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
-	defer cancel()
-	_, err = floatingip.Settle(lctx, eng.Cloud, sf, projectID, vmName, "", nil)
-	ask, _ := floatingip.AsAsk(err)
-	return ask
+	var fips []*provision.FloatingIP
+	if eng.Cloud != nil {
+		lctx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
+		if eng.Auth != nil {
+			if tok, terr := eng.Auth.Token(lctx); terr == nil {
+				eng.Cloud.SetToken(tok.Value)
+			}
+		}
+		if list, lerr := eng.Cloud.ListFloatingIPs(lctx, projectID); lerr == nil {
+			fips = list
+		}
+		cancel()
+	}
+	if f, ask := floatingip.PeekSettle(fips, sf, receiptProject, vmName, "", deployApplyOwn(marks)); f != nil {
+		return f.Name, nil
+	} else if ask != nil {
+		return floatingip.NameFor(sf, receiptProject, base), ask
+	}
+	return floatingip.NameFor(sf, receiptProject, base), nil
+}
+
+// deployApplyOwn matches the ownership check of deployplan.attachFloatingIP:
+// a pending address or one bound to the VM / its interface (never an unrelated
+// free orphan or NAT gateway address).
+func deployApplyOwn(marks []state.LostFloatingIP) func(provision.FloatingIP) bool {
+	hasVMID := false
+	for _, m := range marks {
+		if m.VMID != "" {
+			hasVMID = true
+			break
+		}
+	}
+	return func(f provision.FloatingIP) bool {
+		if f.OnNATGateway() {
+			return false
+		}
+		if f.Pending() {
+			return true
+		}
+		if !f.Bound() {
+			return false
+		}
+		if !hasVMID {
+			return true
+		}
+		for _, m := range marks {
+			if m.VMID != "" && f.BoundTo(m.VMID) {
+				return true
+			}
+		}
+		vmRaw := bytes.TrimSpace(f.VM)
+		return len(vmRaw) == 0 || string(vmRaw) == "null" || string(vmRaw) == `""` || string(vmRaw) == "{}" || string(vmRaw) == "[]"
+	}
 }
 
 // addressQuestion is the answer of a call of tool that would reserve a

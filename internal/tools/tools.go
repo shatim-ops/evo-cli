@@ -2239,7 +2239,12 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	if err != nil {
 		return nil, err
 	}
-	preview := provisionPreview(eng.Config, zone, args)
+	vmName := stringArg(args, "name")
+	if vmName == "" {
+		project := firstNonEmptyStr(stringArg(args, "project_id"), eng.Config.ProjectID)
+		vmName = defaultProvisionVMName(ctx, eng, project)
+	}
+	preview := provisionPreview(eng.Config, zone, args, vmName)
 	if preview, err = s.completePreview(ctx, eng, preview); err != nil {
 		if engine.IsNoSubnet(err) {
 			return answered(errAnswer(err, map[string]any{"missing": []string{"subnet_id"}}), true), nil
@@ -2248,6 +2253,9 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	}
 	will := withProject(previewArgs(args, "name", "flavor", "region", "image_id", "disk_size", "subnet_id"),
 		firstNonEmptyStr(stringArg(args, "project_id"), preview.ProjectID))
+	if will["name"] == nil {
+		will["name"] = vmName
+	}
 	if v := stringArg(args, "image"); v != "" {
 		will["image"] = v
 	}
@@ -2268,7 +2276,7 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	// The repeat of a call its budget cut (D69) finishes that VM: the
 	// question names it, as the call adopts it (creatingVM).
 	actx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
-	rec, vm, err := creatingVM(actx, eng, stringArg(args, "name"), false)
+	rec, vm, err := creatingVM(actx, eng, vmName, false)
 	cancel()
 	if err != nil {
 		return nil, err
@@ -2277,7 +2285,7 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	// went out after consent and Cloud.ru answered 409.
 	if vm == nil {
 		lctx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
-		ans, refused := vmNameFree(lctx, eng, stringArg(args, "name"), func(string) bool { return false })
+		ans, refused := vmNameFree(lctx, eng, vmName, func(string) bool { return false })
 		cancel()
 		if refused {
 			return answered(ans, true), nil
@@ -2291,14 +2299,13 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	}
 	// The address an earlier call of this name asked for with no answer,
 	// not listed now: the question, with or without consent — a person
-	// says whether to reserve another (D107; «Риск», conclusion 180, У2).
+	// says whether to reserve another (D107; conclusion 180, У2).
 	if vm == nil && !noPublicIP {
 		project := firstNonEmptyStr(stringArg(args, "project_id"), preview.ProjectID, eng.Config.ProjectID)
-		if vmName := stringArg(args, "name"); vmName != "" {
-			preview.Add("floating_ip_name", plannedFloatingIPName(ctx, eng, project, provision.DefaultBootFIPName(vmName)))
-			answer["preview"] = preview
-		}
-		if ask := addressAsked(ctx, eng, project, stringArg(args, "name")); ask != nil {
+		fipName, ask := plannedBootFloatingIP(ctx, eng, project, vmName)
+		preview.Add("floating_ip_name", fipName)
+		answer["preview"] = preview
+		if ask != nil {
 			return answered(s.addressQuestion(ctx, "provision", eng, ask, answer), false), nil
 		}
 	}
@@ -2324,17 +2331,65 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	return &Plan{
 		Preview: answer,
 		Execute: func(ctx context.Context) (string, bool) {
-			return s.provisionVM(ctx, eng, args, metaValues, tcpPorts, udpPorts, mode)
+			return s.provisionVM(ctx, eng, args, vmName, metaValues, tcpPorts, udpPorts, mode)
 		},
 	}, nil
 }
 
+// defaultProvisionVMName picks a deterministic default VM name when provision
+// is called without a name argument, skipping names already taken by other VMs
+// in the project so preview and confirmed create agree across clock ticks.
+func defaultProvisionVMName(ctx context.Context, eng *engine.Engine, projectID string) string {
+	const base = "evo-vm"
+	if projectID == "" || eng == nil || eng.Cloud == nil {
+		return base
+	}
+	lctx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
+	defer cancel()
+	if eng.Auth != nil {
+		tok, err := eng.Auth.Token(lctx)
+		if err != nil {
+			return base
+		}
+		eng.Cloud.SetToken(tok.Value)
+	}
+	vms, err := eng.Cloud.ListVMsInProject(lctx, projectID)
+	if err != nil {
+		return base
+	}
+	sf, _ := eng.ReadDeploymentView()
+	creatingInFolder := func(v *provision.VM) bool {
+		if sf == nil || v == nil {
+			return false
+		}
+		rec := sf.FindDeployment(v.ID)
+		return rec != nil && rec.Source == state.SourceProvision && rec.Status == "creating"
+	}
+	used := make(map[string]bool, len(vms))
+	for _, v := range vms {
+		if v != nil && v.Name != "" && !creatingInFolder(v) {
+			used[v.Name] = true
+		}
+	}
+	if !used[base] {
+		return base
+	}
+	for n := 2; ; n++ {
+		cand := fmt.Sprintf("%s-%d", base, n)
+		if !used[cand] {
+			return cand
+		}
+	}
+}
+
 // provisionVM is the execution of a provision planned by planProvision.
-func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map[string]any,
+func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map[string]any, vmName string,
 	metaValues map[string]string, tcpPorts, udpPorts []int, mode VMAccessMode) (answer string, failed bool) {
-	vmName := stringArg(args, "name")
 	if vmName == "" {
-		vmName = "evo-" + fmt.Sprintf("%d", clock.Now().Unix())
+		vmName = stringArg(args, "name")
+	}
+	if vmName == "" {
+		vmName = "evo-vm"
 	}
 	// The person at the CLI sees the stages as they go (Caller.Progress),
 	// the engine's own lines among them, on stderr: a VM takes minutes.
@@ -2390,7 +2445,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	diskSize, diskNote := provision.BootDiskGB(eng.Config.DiskSize, imgDetail.MinDisk)
 
 	// Continue the recorded VM with the access methods installed at its creation.
-	adoptRec, adopted, err := creatingVM(ctx, eng, stringArg(args, "name"), true)
+	adoptRec, adopted, err := creatingVM(ctx, eng, vmName, true)
 	if err != nil {
 		return errResult(err), true
 	}
@@ -5087,10 +5142,10 @@ func flavorNameOf(flavors []*provision.Flavor, id string) string {
 // when not listed), image and flavor as configured (the image name, the
 // flavor auto picks and the price need the cloud: completePreview adds
 // them).
-func provisionPreview(cfg config.Config, zone *provision.AvailabilityZone, args map[string]any) engine.CreatePreview {
+func provisionPreview(cfg config.Config, zone *provision.AvailabilityZone, args map[string]any, vmName string) engine.CreatePreview {
 	noPublicIP, _ := args["no_public_ip"].(bool)
 	public := !noPublicIP
-	p := engine.CreatePreview{Resource: engine.ResourceVM, Name: stringArg(args, "name"),
+	p := engine.CreatePreview{Resource: engine.ResourceVM, Name: vmName,
 		PublicIP: &public, SubnetID: stringArg(args, "subnet_id")}
 	p.ProjectID, p.ProjectFrom = cfg.ProjectID, cfg.ProjectOrigin
 	if v := stringArg(args, "project_id"); v != "" {

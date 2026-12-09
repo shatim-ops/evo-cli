@@ -355,3 +355,180 @@ func TestDeploy_BootFIPRefused_FallbackUsesPreviewName(t *testing.T) {
 		})
 	}
 }
+
+// A free legacy boot FIP (fip-<vm>-<old stamp>) with no lost-address receipts
+// is reused by Deploy via leftBootFIP, so DeployPreview must announce that
+// exact existing name rather than DefaultBootFIPName.
+func TestDeploy_PreviewAndCreateReuseLeftBootFIP(t *testing.T) {
+	var calls fipCalls
+	eng, dir := newTestEngine(t, nil, newMockDeployer())
+	opts := newDeployOpts(t, dir)
+	eng.Config.ComposeFile = opts.ComposeFile
+	eng.Config.ProjectName = "demo"
+	vmName := vmNameFor("demo")
+	legacyName := provision.BootFIPPrefix(vmName) + "1a2b3c"
+
+	cloud := &mockCloudAPI{
+		listFloatingIPsFn: func(context.Context, string) ([]*provision.FloatingIP, error) {
+			return []*provision.FloatingIP{
+				{ID: "fip-legacy", Name: legacyName, IPAddress: "203.0.113.21", State: "available"},
+			}, nil
+		},
+		createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+			calls.record(req)
+			return nil, stderrors.New("must not reserve a second floating IP")
+		},
+	}
+	eng.Cloud = cloud
+
+	preview, err := eng.DeployPreview(context.Background(), "")
+	if err != nil {
+		t.Fatalf("DeployPreview: %v", err)
+	}
+	if got := previewParamString(t, preview, "floating_ip_name"); got != legacyName {
+		t.Fatalf("preview floating_ip_name = %q, want reused legacy name %q", got, legacyName)
+	}
+
+	if err := eng.Deploy(context.Background(), opts); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	if len(calls.reqs) != 0 {
+		t.Fatalf("CreateFloatingIP called %d times (%+v), want 0 (reused)", len(calls.reqs), calls.reqs)
+	}
+	if got := cloud.createReq.Interfaces[0].AttachExternalIPID; got != "fip-legacy" {
+		t.Fatalf("CreateVM attached %q, want fip-legacy", got)
+	}
+}
+
+// When a lost-address receipt's FIP is already listed in the cloud, Deploy
+// recovers it through Settle, so DeployPreview must show its real name rather
+// than advancing to NextFIPName.
+func TestDeploy_PreviewAndCreateReuseSettledReceiptFIP(t *testing.T) {
+	var calls fipCalls
+	eng, dir := newTestEngine(t, nil, newMockDeployer())
+	opts := newDeployOpts(t, dir)
+	eng.Config.ComposeFile = opts.ComposeFile
+	eng.Config.ProjectName = "demo"
+	vmName := vmNameFor("demo")
+	receiptName := provision.DefaultBootFIPName(vmName)
+	attempt := "evo-fip-receipt-match"
+
+	sf := &state.File{}
+	floatingip.Note(sf, state.LostFloatingIP{
+		Name:      receiptName,
+		Attempt:   attempt,
+		ProjectID: eng.Config.ProjectID,
+		VMName:    vmName,
+	})
+	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+		t.Fatal(err)
+	}
+
+	cloud := &mockCloudAPI{
+		listFloatingIPsFn: func(context.Context, string) ([]*provision.FloatingIP, error) {
+			return []*provision.FloatingIP{
+				{ID: "fip-settled", Name: receiptName, Description: attempt, IPAddress: "203.0.113.22", State: "available"},
+			}, nil
+		},
+		createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+			calls.record(req)
+			return nil, stderrors.New("must not reserve a second floating IP")
+		},
+	}
+	eng.Cloud = cloud
+
+	preview, err := eng.DeployPreview(context.Background(), "")
+	if err != nil {
+		t.Fatalf("DeployPreview: %v", err)
+	}
+	if got := previewParamString(t, preview, "floating_ip_name"); got != receiptName {
+		t.Fatalf("preview floating_ip_name = %q, want settled receipt name %q", got, receiptName)
+	}
+
+	if err := eng.Deploy(context.Background(), opts); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	if len(calls.reqs) != 0 {
+		t.Fatalf("CreateFloatingIP called %d times (%+v), want 0 (settled)", len(calls.reqs), calls.reqs)
+	}
+	if got := cloud.createReq.Interfaces[0].AttachExternalIPID; got != "fip-settled" {
+		t.Fatalf("CreateVM attached %q, want fip-settled", got)
+	}
+}
+
+// When DefaultBootFIPName is occupied by a non-Available address in the cloud
+// (so leftBootFIP cannot reuse it and CreateFloatingIP would reject that name
+// with 409), DeployPreview and Deploy both pick NextFIPName and the VM boots
+// with a public IP.
+func TestDeploy_OccupiedBootFIPName_PicksNextFreeName(t *testing.T) {
+	var calls fipCalls
+	eng, dir := newTestEngine(t, nil, newMockDeployer())
+	opts := newDeployOpts(t, dir)
+	eng.Config.ComposeFile = opts.ComposeFile
+	eng.Config.ProjectName = "demo"
+	vmName := vmNameFor("demo")
+	base := provision.DefaultBootFIPName(vmName)
+	wantNext := provision.NextFIPName(base, 1)
+
+	cloud := &mockCloudAPI{
+		listFloatingIPsFn: func(context.Context, string) ([]*provision.FloatingIP, error) {
+			return []*provision.FloatingIP{
+				{ID: "fip-busy", Name: base, IPAddress: "203.0.113.23", State: "in_use"},
+			}, nil
+		},
+		createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+			calls.record(req)
+			if req.Name == base {
+				return nil, clerrors.Wrap(clerrors.CodeAPIError, "conflict", "", &provision.StatusError{Status: 409, Body: "already exists"})
+			}
+			return &provision.FloatingIP{ID: "fip-next", Name: req.Name, IPAddress: "203.0.113.24", State: "available"}, nil
+		},
+	}
+	eng.Cloud = cloud
+
+	preview, err := eng.DeployPreview(context.Background(), "")
+	if err != nil {
+		t.Fatalf("DeployPreview: %v", err)
+	}
+	if got := previewParamString(t, preview, "floating_ip_name"); got != wantNext {
+		t.Fatalf("preview floating_ip_name = %q, want %q", got, wantNext)
+	}
+
+	if err := eng.Deploy(context.Background(), opts); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	if len(calls.reqs) != 1 || calls.reqs[0].Name != wantNext {
+		t.Fatalf("CreateFloatingIP reqs = %+v, want single create with %q", calls.reqs, wantNext)
+	}
+	if got := cloud.createReq.Interfaces[0].AttachExternalIPID; got != "fip-next" {
+		t.Fatalf("CreateVM attached %q, want fip-next", got)
+	}
+	if a := readActive(t, dir); a == nil || a.FloatingIPID != "fip-next" || a.VMIP == "" {
+		t.Fatalf("state = %+v, want active deployment with fip-next", a)
+	}
+}
+
+// If Reserve still returns 409 on a taken FIP name (for example, a race or
+// lagging list), Deploy stops before creating any billable VM instead of
+// creating a VM and retrying the same taken name 5 times after boot.
+func TestDeploy_BootFIPConflict409_StopsBeforeVM(t *testing.T) {
+	var calls fipCalls
+	cloud := &mockCloudAPI{
+		createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+			calls.record(req)
+			return nil, clerrors.Wrap(clerrors.CodeAPIError, "conflict", "", &provision.StatusError{Status: 409, Body: "already exists"})
+		},
+	}
+	eng, dir := newTestEngine(t, cloud, newMockDeployer())
+
+	err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+	if err == nil || !strings.Contains(err.Error(), "409") {
+		t.Fatalf("Deploy error = %v, want explicit 409 conflict refusal", err)
+	}
+	if cloud.createCalled {
+		t.Fatal("CreateVM was called after 409 floating IP name conflict")
+	}
+	if len(calls.reqs) != 1 {
+		t.Fatalf("CreateFloatingIP called %d times, want 1", len(calls.reqs))
+	}
+}

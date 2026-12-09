@@ -368,3 +368,46 @@ func TestApply_PreservesNewerReconciliation(t *testing.T) {
 		}
 	}
 }
+
+func TestPeekSettle_ReadOnlyAndFreeName_SkipsCloudNames(t *testing.T) {
+	mark := state.LostFloatingIP{
+		Name:      "fip-web-old1",
+		Attempt:   "evo-fip-attempt-1",
+		ProjectID: "p",
+		VMName:    "web",
+	}
+	sf := &state.File{LostFloatingIPs: []state.LostFloatingIP{mark}}
+
+	// Missing from list -> AskError, sf untouched.
+	if f, ask := PeekSettle(nil, sf, "p", "web", "", Free); f != nil || ask == nil || ask.Mark.Name != mark.Name {
+		t.Fatalf("PeekSettle(empty) = (%+v, %+v), want AskError for %s", f, ask, mark.Name)
+	}
+	if len(sf.LostFloatingIPs) != 1 {
+		t.Fatalf("PeekSettle mutated sf: %+v", sf.LostFloatingIPs)
+	}
+
+	// Present and free -> returns address, sf still untouched.
+	listed := []*provision.FloatingIP{
+		{ID: "fip-1", Name: mark.Name, Description: mark.Attempt, IPAddress: "203.0.113.10", State: "available"},
+	}
+	if f, ask := PeekSettle(listed, sf, "p", "web", "", Free); ask != nil || f == nil || f.ID != "fip-1" {
+		t.Fatalf("PeekSettle(listed) = (%+v, %+v), want fip-1", f, ask)
+	}
+	if len(sf.LostFloatingIPs) != 1 {
+		t.Fatalf("PeekSettle mutated sf on match: %+v", sf.LostFloatingIPs)
+	}
+
+	// FreeName skips both receipts in sf and existing names in fips.
+	base := provision.DefaultBootFIPName("web")
+	first := provision.NextFIPName(base, 1)
+	second := provision.NextFIPName(base, 2)
+	existing := []*provision.FloatingIP{
+		{ID: "fip-busy", Name: base, State: "in_use"},
+	}
+	sf2 := &state.File{LostFloatingIPs: []state.LostFloatingIP{
+		{Name: first, ProjectID: "p", VMName: "web", Answered: true},
+	}}
+	if got := FreeName(sf2, existing, "p", base); got != second {
+		t.Fatalf("FreeName = %q, want %q", got, second)
+	}
+}

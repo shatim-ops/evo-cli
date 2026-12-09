@@ -41,12 +41,12 @@ const (
 var bodyUnnamed = map[string]struct{ class, why string }{}
 
 // bodySecrets is a closed list of permanent security exceptions, not a list
-// of misses (D132; accepted by «Риск», conclusion 294): secret values must
+// of misses (D132; conclusion 294): secret values must
 // never appear in a preview, either in base64 or decoded. Every entry must
 // be reached by a write and verified absent from the preview.
 var bodySecrets = map[string]string{
-	"secret_add_version payload": "значение секрета не может попадать в превью (D132; принято «Риском», 294)",
-	"secret_create payload":      "значение секрета не может попадать в превью (D132; принято «Риском», 294)",
+	"secret_add_version payload": "значение секрета не может попадать в превью (D132, заключение 294)",
+	"secret_create payload":      "значение секрета не может попадать в превью (D132, заключение 294)",
 }
 
 // bodyRuntimeGenerated is a closed list of permanent exceptions for values
