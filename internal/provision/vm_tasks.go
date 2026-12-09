@@ -52,25 +52,7 @@ func (a *CloudRuAdapter) VMTasks(ctx context.Context, project, vm string, offset
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		// Compute error bodies can include identities from the task records.
-		msg := i18n.T("Could not read the Compute Tasks page.", "Не удалось прочитать страницу задач Compute.")
-		reason := clierrors.Reason(err)
-		hint := ""
-		if reason == clierrors.CodeAPIRateLimited {
-			hint = hintRateLimited()
-		}
-		if status := HTTPStatus(err); status != 0 {
-			switch status {
-			case http.StatusForbidden:
-				hint = i18n.T("Check the selected project and the service account role for reading Compute Tasks.", "Проверьте выбранный проект и роль сервисного аккаунта для чтения задач Compute.")
-			case http.StatusUnauthorized:
-				hint = clierrors.TokenRejectedHint()
-			case http.StatusTooManyRequests:
-				hint = hintRateLimited()
-			}
-			return nil, clierrors.Wrap(reason, msg, hint, &StatusError{Status: status})
-		}
-		return nil, clierrors.New(reason, msg, hint)
+		return nil, vmTasksError(err)
 	}
 	defer resp.Body.Close()
 	var page VMTaskPage
@@ -80,4 +62,26 @@ func (a *CloudRuAdapter) VMTasks(ctx context.Context, project, vm string, offset
 		return nil, clierrors.New(clierrors.CodeAPIError, hintUnexpectedFormat(), "")
 	}
 	return &page, nil
+}
+
+func vmTasksError(err error) error {
+	// Compute error bodies can include identities from the task records.
+	msg := i18n.T("Could not read the Compute Tasks page.", "Не удалось прочитать страницу задач Compute.")
+	reason := clierrors.Reason(err)
+	hint := ""
+	if reason == clierrors.CodeAPIRateLimited {
+		hint = hintRateLimited()
+	}
+	if status := HTTPStatus(err); status != 0 {
+		switch status {
+		case http.StatusForbidden:
+			hint = i18n.T("Check the selected project and the service account role for reading Compute Tasks.", "Проверьте выбранный проект и роль сервисного аккаунта для чтения задач Compute.")
+		case http.StatusUnauthorized:
+			hint = clierrors.TokenRejectedHint()
+		case http.StatusTooManyRequests:
+			hint = hintRateLimited()
+		}
+		return clierrors.Wrap(reason, msg, hint, &StatusError{Status: status})
+	}
+	return clierrors.New(reason, msg, hint)
 }
