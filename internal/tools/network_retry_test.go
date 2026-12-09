@@ -26,6 +26,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
@@ -61,6 +62,10 @@ func gatewayServer(t *testing.T, post http.HandlerFunc) *httptest.Server {
 func TestGatewayRetryBoundToAllInterruptedSends(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv(config.EnvConfigDir, t.TempDir())
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	restoreNow := clock.Now
+	clock.Now = func() time.Time { return now }
+	t.Cleanup(func() { clock.Now = restoreNow })
 	var writes atomic.Int32
 	s := gatewayServer(t, func(w http.ResponseWriter, req *http.Request) {
 		writes.Add(1)
@@ -90,6 +95,12 @@ func TestGatewayRetryBoundToAllInterruptedSends(t *testing.T) {
 	if got := call(args); got["reason"] == nil || writes.Load() != 1 {
 		t.Fatalf("first create: %v, %d writes", got, writes.Load())
 	}
+	early := call(args)
+	earlyCut, _ := early["interrupted"].(map[string]any)
+	if early["status"] != "confirmation_required" || early["reason"] != "CONFIRMATION_REQUIRED" || earlyCut["wait_seconds"] == nil || stringArg(earlyCut, "retry_confirmation") != "" || writes.Load() != 1 {
+		t.Fatalf("expected visibility window wait: %v", early)
+	}
+	now = now.Add(networkVisibilityWindow)
 	first := ask(args, 1)
 	r = gatewayRegistry(root, s.URL)
 	fresh := ask(args, 1)
@@ -141,6 +152,7 @@ func TestGatewayRetryBoundToAllInterruptedSends(t *testing.T) {
 	if got := call(retry); got["reason"] == nil || writes.Load() != 2 {
 		t.Fatalf("new human decision: %v, %d writes", got, writes.Load())
 	}
+	now = now.Add(networkVisibilityWindow)
 	ask(retry, 2)
 	if kept := intent.Pending(dir); len(kept) != 1 || kept[0].ID == pending[0].ID || !kept[0].Sent {
 		t.Fatalf("remaining records: %+v", kept)
@@ -557,5 +569,329 @@ func TestNetworkRetryChecksHistoricalRecordsAfterParentAdmission(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestSNATLegacyEmptyZoneReceiptIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		curName   string
+		curTarget string
+		oldName   string
+		oldTarget string
+		want      bool
+	}{
+		{"legacy empty zone different name", "new-gw", "availability_zone_id=" + zoneAZ1, "old-gw", "", false},
+		{"legacy empty zone same name", "old-gw", "availability_zone_id=" + zoneAZ1, "old-gw", "", true},
+		{"new empty zone different name", "new-gw", "", "old-gw", "availability_zone_id=" + zoneAZ1, false},
+		{"rename in same zone", "new-gw", "availability_zone_id=" + zoneAZ1, "old-gw", "availability_zone_id=" + zoneAZ1, true},
+		{"same name different zone", "old-gw", "availability_zone_id=" + zoneAZ2, "old-gw", "availability_zone_id=" + zoneAZ1, true},
+		{"different name and zone", "new-gw", "availability_zone_id=" + zoneAZ2, "old-gw", "availability_zone_id=" + zoneAZ1, false},
+		{"both empty", "", "", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := networkTargetsOverlap("snat_create", tc.curName, tc.curTarget, tc.oldName, tc.oldTarget); got != tc.want {
+				t.Fatalf("networkTargetsOverlap(%q, %q, %q, %q) = %v, want %v", tc.curName, tc.curTarget, tc.oldName, tc.oldTarget, got, tc.want)
+			}
+		})
+	}
+
+	root := t.TempDir()
+	t.Setenv(config.EnvConfigDir, t.TempDir())
+	var posts atomic.Int32
+	s := gatewayServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"id":"00000000-0000-4000-8000-%012d","status":"CREATED"}`, posts.Add(1))
+	})
+	r := gatewayRegistry(root, s.URL)
+	eng, err := r.newEngine(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := intent.Dir(root)
+	if _, err := intent.Open(dir, intent.Intent{
+		Tool:           "snat_create",
+		Name:           "legacy-gw",
+		Target:         "",
+		ProjectID:      dbaasProject,
+		Key:            eng.Maker(),
+		KeyFingerprint: makerFingerprint(eng),
+		Sent:           true,
+		Ended:          true,
+		StartedAt:      clock.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unrelated name in an explicit zone must not be blocked by an old receipt without a zone.
+	m, text, failed := callNamed(t, r, "snat_create", map[string]any{"name": "fresh-gw", "availability_zone_id": zoneAZ1, "confirmed": true})
+	if failed || m["status"] != "created" || posts.Load() != 1 {
+		t.Fatalf("independent gateway blocked by empty-zone receipt, posts=%d: %s", posts.Load(), text)
+	}
+
+	// Same name must still be blocked by the old receipt without a zone.
+	m, text, failed = callNamed(t, r, "snat_create", map[string]any{"name": "legacy-gw", "availability_zone_id": zoneAZ2, "confirmed": true})
+	if !failed || m["status"] != "confirmation_required" || posts.Load() != 1 {
+		t.Fatalf("same-name gateway was not blocked by empty-zone receipt, posts=%d: %s", posts.Load(), text)
+	}
+}
+
+func TestNetworkRetryVisibilityWindowAndListVerification(t *testing.T) {
+	type scenario struct {
+		tool     string
+		readTool string
+		billed   bool
+		setup    func(t *testing.T) (r *Registry, args map[string]any, posts *atomic.Int32, setFailPost func(bool), setListMode func(string))
+	}
+	scenarios := []scenario{
+		{
+			tool:     "snat_create",
+			readTool: "snat_list",
+			billed:   true,
+			setup: func(t *testing.T) (*Registry, map[string]any, *atomic.Int32, func(bool), func(string)) {
+				var posts atomic.Int32
+				var failPost atomic.Bool
+				failPost.Store(true)
+				var listMode atomic.Value
+				listMode.Store("empty")
+				mux := http.NewServeMux()
+				mux.HandleFunc("GET /api/v1/availability-zones", func(w http.ResponseWriter, _ *http.Request) {
+					fmt.Fprintf(w, `{"items":[{"id":%q,"name":"ru.AZ-1"},{"id":%q,"name":"ru.AZ-2"}],"total":2}`, zoneAZ1, zoneAZ2)
+				})
+				mux.HandleFunc("GET /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
+					switch listMode.Load().(string) {
+					case "error":
+						w.Header().Set("Retry-After", "0")
+						http.Error(w, `{"message":"list unavailable"}`, http.StatusServiceUnavailable)
+					case "incomplete":
+						fmt.Fprintf(w, `{"items":[{"name":"egress","nat_type":%q,"availability_zone_id":%q}],"total":1}`, provision.NATTypePublicSNAT, zoneAZ1)
+					default:
+						io.WriteString(w, `{"items":[],"total":0}`)
+					}
+				})
+				mux.HandleFunc("POST /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
+					n := posts.Add(1)
+					if failPost.Load() {
+						http.Error(w, `{"message":"gateway timeout"}`, http.StatusGatewayTimeout)
+						return
+					}
+					fmt.Fprintf(w, `{"id":"00000000-0000-4000-8000-%012d","status":"CREATED"}`, n)
+				})
+				s := httptest.NewServer(mux)
+				t.Cleanup(s.Close)
+				r := gatewayRegistry(t.TempDir(), s.URL)
+				base := r.newEngine
+				r.newEngine = func(over map[string]any) (*engine.Engine, error) {
+					eng, err := base(over)
+					if eng != nil {
+						cloud := provision.NewCloudRuAdapter(nil, s.URL)
+						cloud.Backoff = time.Millisecond
+						eng.Cloud = cloud
+					}
+					return eng, err
+				}
+				args := map[string]any{"name": "egress", "availability_zone_id": zoneAZ1, "confirmed": true}
+				return r, args, &posts, failPost.Store, func(mode string) { listMode.Store(mode) }
+			},
+		},
+		{
+			tool:     "vpc_route_create",
+			readTool: "vpc_routes",
+			billed:   true,
+			setup: func(t *testing.T) (*Registry, map[string]any, *atomic.Int32, func(bool), func(string)) {
+				var posts atomic.Int32
+				var failPost atomic.Bool
+				failPost.Store(true)
+				var listMode atomic.Value
+				listMode.Store("empty")
+				f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					switch req.URL.Path {
+					case "/v1/vpcs/" + faultVPC:
+						fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+					case "/v1/vpcs/" + faultVPC + "/routes/static":
+						if req.Method == http.MethodPost {
+							posts.Add(1)
+							if failPost.Load() {
+								http.Error(w, `{"message":"upstream timeout"}`, http.StatusGatewayTimeout)
+								return true
+							}
+							fmt.Fprintf(w, `{"id":%q,"done":false}`, receiptOperationID)
+							return true
+						}
+						switch listMode.Load().(string) {
+						case "error":
+							w.Header().Set("Retry-After", "0")
+							http.Error(w, `{"message":"routes unavailable"}`, http.StatusServiceUnavailable)
+						case "incomplete":
+							io.WriteString(w, `{"routes":[{"subnet":"broken"}]}`)
+						default:
+							io.WriteString(w, `{"routes":[]}`)
+						}
+					default:
+						http.NotFound(w, req)
+					}
+					return true
+				}}
+				r := waitingRegistry(t, f)
+				args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine, "confirmed": true}
+				return r, args, &posts, failPost.Store, func(mode string) { listMode.Store(mode) }
+			},
+		},
+		{
+			tool:     "dns_record_create",
+			readTool: "dns_records",
+			billed:   false,
+			setup: func(t *testing.T) (*Registry, map[string]any, *atomic.Int32, func(bool), func(string)) {
+				var posts atomic.Int32
+				var failPost atomic.Bool
+				failPost.Store(true)
+				var listMode atomic.Value
+				listMode.Store("empty")
+				f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					switch req.URL.Path {
+					case "/v1/publicZones":
+						fmt.Fprintf(w, `{"zones":[{"id":%q,"domain":"east.example.","projectId":%q}]}`, receiptZone, raProject)
+					case "/v1/privateZones":
+						io.WriteString(w, `{"zones":[]}`)
+					case "/v1/publicRecordsSole":
+						if req.Method == http.MethodPost {
+							posts.Add(1)
+							if failPost.Load() {
+								http.Error(w, `{"message":"upstream timeout"}`, http.StatusGatewayTimeout)
+								return true
+							}
+							fmt.Fprintf(w, `{"id":%q,"done":false}`, receiptOperationID)
+							return true
+						}
+						switch listMode.Load().(string) {
+						case "error":
+							w.Header().Set("Retry-After", "0")
+							http.Error(w, `{"message":"records unavailable"}`, http.StatusServiceUnavailable)
+						case "incomplete":
+							io.WriteString(w, `{"records":[{"name":"www","type":"A"}]}`)
+						default:
+							io.WriteString(w, `{"records":[]}`)
+						}
+					default:
+						http.NotFound(w, req)
+					}
+					return true
+				}}
+				r := waitingRegistry(t, f)
+				args := map[string]any{"zone_id": receiptZone, "type": "public", "name": "www", "record_type": "A", "value": "192.0.2.1", "confirmed": true}
+				return r, args, &posts, failPost.Store, func(mode string) { listMode.Store(mode) }
+			},
+		},
+	}
+
+	for _, sc := range scenarios {
+		t.Run(sc.tool, func(t *testing.T) {
+			t.Setenv(config.EnvConfigDir, t.TempDir())
+			now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+			restoreNow := clock.Now
+			clock.Now = func() time.Time { return now }
+			t.Cleanup(func() { clock.Now = restoreNow })
+			origLang := i18n.Lang()
+			t.Cleanup(func() { i18n.SetLang(origLang) })
+
+			r, args, posts, setFailPost, setListMode := sc.setup(t)
+			// 1. Interrupted first create.
+			first, text, failed := callNamed(t, r, sc.tool, args)
+			if !failed || first["reason"] == nil || posts.Load() != 1 {
+				t.Fatalf("first create, posts=%d: %s", posts.Load(), text)
+			}
+			setFailPost(false)
+
+			// 2. Before visibility window elapses: no retry_confirmation issued, wait_seconds returned, passing a token does nothing.
+			now = now.Add(networkVisibilityWindow - 15*time.Second)
+			for _, lang := range []string{i18n.EN, i18n.RU} {
+				i18n.SetLang(lang)
+				attempt := maps.Clone(args)
+				attempt["retry_confirmation"] = "arbitrary-token"
+				out, text, failed := callNamed(t, r, sc.tool, attempt)
+				cut, _ := out["interrupted"].(map[string]any)
+				wait, _ := cut["wait_seconds"].(float64)
+				if !failed || out["status"] != "confirmation_required" || out["reason"] != "CONFIRMATION_REQUIRED" ||
+					cut["read_tool"] != sc.readTool || int(wait) != 15 || stringArg(cut, "retry_confirmation") != "" || posts.Load() != 1 {
+					t.Fatalf("lang=%s within window, posts=%d: %s", lang, posts.Load(), text)
+				}
+				msg := stringArg(out, "message")
+				if !strings.Contains(msg, sc.readTool) || (lang == i18n.RU && !strings.Contains(msg, "Окно видимости")) || (lang == i18n.EN && !strings.Contains(msg, "visibility window")) {
+					t.Fatalf("lang=%s unexpected message: %s", lang, msg)
+				}
+			}
+			i18n.SetLang(i18n.EN)
+
+			// 3. After visibility window elapses, list failure or incomplete response must NOT prove absence or issue retry_confirmation.
+			now = now.Add(15 * time.Second)
+			for _, badList := range []string{"error", "incomplete"} {
+				setListMode(badList)
+				out, text, failed := callNamed(t, r, sc.tool, args)
+				cut, _ := out["interrupted"].(map[string]any)
+				if !failed || out["status"] != "confirmation_required" || out["reason"] != "CONFIRMATION_REQUIRED" ||
+					cut["read_tool"] != sc.readTool || stringArg(cut, "retry_confirmation") != "" || posts.Load() != 1 {
+					t.Fatalf("list=%s should not authorize retry, posts=%d: %s", badList, posts.Load(), text)
+				}
+			}
+
+			// 4. Complete empty list after visibility window issues one-use retry_confirmation + preview.
+			setListMode("empty")
+			out, text, failed := callNamed(t, r, sc.tool, args)
+			cut, _ := out["interrupted"].(map[string]any)
+			token := stringArg(cut, "retry_confirmation")
+			if !failed || out["status"] != "confirmation_required" || out["reason"] != "CONFIRMATION_REQUIRED" ||
+				cut["read_tool"] != sc.readTool || token == "" || posts.Load() != 1 {
+				t.Fatalf("expected retry_confirmation after window + complete empty read, posts=%d: %s", posts.Load(), text)
+			}
+			if out["preview"] == nil && out["will_create"] == nil {
+				t.Fatalf("expected preview alongside retry_confirmation: %s", text)
+			}
+			if sc.billed && !strings.Contains(stringArg(out, "message"), "billed") {
+				t.Fatalf("expected billing warning for %s: %s", sc.tool, text)
+			}
+
+			// 5. If list read fails when the caller submits the valid token, the token must NOT be spent and no POST is sent.
+			setListMode("error")
+			withToken := maps.Clone(args)
+			withToken["retry_confirmation"] = token
+			out, text, failed = callNamed(t, r, sc.tool, withToken)
+			if !failed || out["status"] != "confirmation_required" || posts.Load() != 1 {
+				t.Fatalf("list error with valid token sent or failed wrong, posts=%d: %s", posts.Load(), text)
+			}
+
+			// 6. If a newer overlapping interrupted receipt appears before retry, the earlier token is neither accepted nor spent during the new window.
+			root, _ := r.stateDir()
+			open := intent.Pending(intent.Dir(root))
+			if len(open) != 1 {
+				t.Fatalf("expected 1 open intent, got %+v", open)
+			}
+			newer := open[0]
+			newer.StartedAt = now
+			newerRec, err := intent.Open(intent.Dir(root), newer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			setListMode("empty")
+			out, text, failed = callNamed(t, r, sc.tool, withToken)
+			cut, _ = out["interrupted"].(map[string]any)
+			if !failed || out["status"] != "confirmation_required" || cut["wait_seconds"] == nil || stringArg(cut, "retry_confirmation") != "" || posts.Load() != 1 {
+				t.Fatalf("newer receipt did not re-open visibility window, posts=%d: %s", posts.Load(), text)
+			}
+			// Remove the synthetic newer receipt so the original token's binding matches again and verify it was NOT spent!
+			if err := os.Remove(filepath.Join(newerRec.Dir, newerRec.ID+".json")); err != nil {
+				t.Fatal(err)
+			}
+
+			// 7. With complete empty list after window, the unspent token allows exactly ONE new send.
+			_, text, failed = callNamed(t, r, sc.tool, withToken)
+			if failed || posts.Load() != 2 {
+				t.Fatalf("approved retry with unspent token failed, posts=%d: %s", posts.Load(), text)
+			}
+
+			// 8. Replaying the same token is rejected (0 extra POSTs).
+			_, text, _ = callNamed(t, r, sc.tool, withToken)
+			if posts.Load() != 2 {
+				t.Fatalf("replayed retry_confirmation caused another POST, posts=%d: %s", posts.Load(), text)
+			}
+		})
 	}
 }
