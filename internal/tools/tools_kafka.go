@@ -353,11 +353,13 @@ func (s *Registry) handleKafkaSpecs(ctx context.Context, args map[string]any) (s
 	}
 	versionID := stringArg(args, "version_id")
 	versionName := ""
-	if versionID == "" {
-		if vers, e := cli.ListVersions(ctx, kafkaQuery()); e == nil && len(vers) > 0 {
+	if vers, e := cli.ListVersions(ctx, kafkaQuery()); e == nil && len(vers) > 0 {
+		if versionID == "" {
 			last := vers[len(vers)-1]
 			versionID, _ = last["id"].(string)
 			versionName, _ = last["name"].(string)
+		} else {
+			versionName = dbaasVersionName(vers, versionID)
 		}
 	}
 	zoneID, zone, err := dbaasZone(ctx, eng, stringArg(args, "zone"))

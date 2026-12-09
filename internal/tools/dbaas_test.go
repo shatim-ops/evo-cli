@@ -215,6 +215,24 @@ func TestDbaasSpecs_UnknownZoneIsUsage(t *testing.T) {
 	}
 }
 
+// Explicit version_id still resolves its display name in kafka_specs and redis_specs.
+func TestDbaasSpecs_ExplicitVersionIDResolvesName(t *testing.T) {
+	for _, tool := range []string{"kafka_specs", "redis_specs"} {
+		f := &fakeDbaas{}
+		r := dbaasRegistry(t, f, "")
+		m, text, isErr := callNamed(t, r, tool, map[string]any{"version_id": dbaasVer1})
+		if isErr {
+			t.Fatalf("%s: unexpected error: %s", tool, text)
+		}
+		if m["resolved_version_id"] != dbaasVer1 {
+			t.Errorf("%s: resolved_version_id = %v, want %s", tool, m["resolved_version_id"], dbaasVer1)
+		}
+		if m["resolved_version_name"] != "1" {
+			t.Errorf("%s: resolved_version_name = %v, want 1", tool, m["resolved_version_name"])
+		}
+	}
+}
+
 // kafka_create и redis_create: сначала подсеть, зона — её. Подсеть есть
 // только в ru.AZ-1, поэтому спецификации — для ru.AZ-1 (раньше: регион
 // профиля или пусто, а подсеть — первая в любой зоне). В регионе без

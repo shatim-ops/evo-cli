@@ -282,8 +282,9 @@ func ruledList(k string, p map[string]any, v any) ([]any, error) {
 // the API takes only as a UUID; another form was a 400 that read as
 // API_ERROR, release audit L-15, or "already deleted" of a repeated delete,
 // D26) and cidr. The handlers checked these themselves, each in its own
-// words (minIntArg, portArg, uuidArg, checkedDelete); a value of only
-// spaces stays the handler's "which argument" error.
+// words (minIntArg, portArg, uuidArg, checkedDelete); an empty string
+// stays the handler's "which argument" error, while a non-empty whitespace
+// string is checked against the format so blank IDs never reach the cloud.
 func ruleArg(k string, p map[string]any, v any) error {
 	if n, ok := numberValue(v); ok {
 		// The refusals name the argument and the bound, not the number: a
@@ -325,7 +326,7 @@ func ruleArg(k string, p map[string]any, v any) error {
 			i18n.Tf("Give %s a value or drop the argument: an empty value is not read as «not set».",
 				"Задайте %s значение или уберите аргумент: пустое значение не читается как «не задано».", k))
 	}
-	if strings.TrimSpace(s) == "" {
+	if s == "" {
 		return nil
 	}
 	// The refusals name the argument and the rule, not the value (#2437).
@@ -344,7 +345,7 @@ func ruleArg(k string, p map[string]any, v any) error {
 		}
 	case "stack-job-id":
 		if !isStackJobID(s) {
-			return ruleErr(k, p, i18n.Tf("invalid %s: want stk-<10 hex digits>", "неверный %s: нужен stk-<10 шестнадцатеричных цифр>", k))
+			return ruleErr(k, p, i18n.Tf("%s: the value is not a job id: a job_id looks like stk-0123456789", "%s: значение — не id задачи: job_id выглядит как stk-0123456789", k))
 		}
 	}
 	return nil

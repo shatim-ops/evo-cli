@@ -40,21 +40,9 @@ import (
 // reason and HTTP count; output cases name the leaf by its JSON pointer.
 // The list only shrinks. Closes by 1.10.
 var legacyReadCardGaps = map[string]string{
-	"ar_get/arguments/id/blank":                    "NOT_FOUND, HTTP calls=1",
-	"backup_get/arguments/backup_id/blank":         "NOT_FOUND, HTTP calls=1",
-	"ca_get/arguments/name/blank":                  "NOT_FOUND, HTTP calls=1",
-	"cert_get/arguments/id/blank":                  "NOT_FOUND, HTTP calls=1",
-	"dns_record_get/arguments/record_id/blank":     "NOT_FOUND, HTTP calls=2",
-	"dns_zone_get/arguments/id/blank":              "NOT_FOUND, HTTP calls=1",
-	"k8s_get/arguments/cluster_id/blank":           "NOT_FOUND, HTTP calls=1",
-	"k8s_nodepool_get/arguments/nodepool_id/blank": "NOT_FOUND, HTTP calls=1",
-	"kafka_get/arguments/cluster_id/blank":         "NOT_FOUND, HTTP calls=1",
-	"lb_get/arguments/id/blank":                    "NOT_FOUND, HTTP calls=1",
-	"redis_get/arguments/cluster_id/blank":         "NOT_FOUND, HTTP calls=1",
-	"secret_get/arguments/path/blank":              "NOT_FOUND, HTTP calls=1",
-	"tg_get/arguments/id/blank":                    "NOT_FOUND, HTTP calls=1",
-	"vm_get/arguments/vm_id/malformed":             "VM_NOT_FOUND, HTTP calls=1",
-	"vpc_get/arguments/id/blank":                   "NOT_FOUND, HTTP calls=1",
+	"ca_get/arguments/name/blank":      "NOT_FOUND, HTTP calls=1",
+	"secret_get/arguments/path/blank":  "NOT_FOUND, HTTP calls=1",
+	"vm_get/arguments/vm_id/malformed": "VM_NOT_FOUND, HTTP calls=1",
 
 	"backup_get/output/untrusted/last_restore_time":        "unmarked cloud text",
 	"backup_get/output/untrusted/resource_id":              "unmarked cloud text",

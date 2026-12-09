@@ -121,10 +121,10 @@ func TestArgs_SchemaConstraintsEnforced(t *testing.T) {
 		"stack-job-id": "stk-0123456789",
 	}
 	bad := map[string][]any{
-		"uuid":         {"bad", "vm-1", "00000000-0000-4000-8000-00000000000g"},
-		"cidr":         {"bad", "10.0.0.0", "10.0.0.0/33"},
-		"plan-id":      {"bad", "plan-1", "../x", "plan-0123456789ag"},
-		"stack-job-id": {"bad", "stk-1", "../../etc/passwd", "stk-012345678g"},
+		"uuid":         {"bad", "vm-1", "   ", "00000000-0000-4000-8000-00000000000g"},
+		"cidr":         {"bad", "   ", "10.0.0.0", "10.0.0.0/33"},
+		"plan-id":      {"bad", "   ", "plan-1", "../x", "plan-0123456789ag"},
+		"stack-job-id": {"bad", "   ", "stk-1", "../../etc/passwd", "stk-012345678g"},
 	}
 	refused := func(t *testing.T, tl Tool, arg string, v any) {
 		t.Helper()
@@ -233,6 +233,35 @@ func TestArgs_IDsDeclareTheirFormat(t *testing.T) {
 	for key := range idWithoutFormat {
 		if !seen[key] {
 			t.Errorf("idWithoutFormat names %s, which declares a format now or is gone: remove the line", key)
+		}
+	}
+}
+
+// A whitespace-only identifier is refused USAGE by CheckArgs before the
+// handler runs, with zero HTTP calls (D132).
+func TestArgs_BlankIDRefusedWithoutHTTP(t *testing.T) {
+	cases := []struct {
+		tool string
+		args map[string]any
+		arg  string
+	}{
+		{"dns_zone_delete", map[string]any{"id": "   "}, "id"},
+		{"dns_zone_delete", map[string]any{"id": "   ", "confirmed": true}, "id"},
+		{"dns_zone_get", map[string]any{"id": "   "}, "id"},
+		{"kafka_get", map[string]any{"cluster_id": "   "}, "cluster_id"},
+		{"redis_get", map[string]any{"cluster_id": "   "}, "cluster_id"},
+		{"vpc_get", map[string]any{"id": "   "}, "id"},
+		{"k8s_get", map[string]any{"cluster_id": "   "}, "cluster_id"},
+	}
+	for _, tc := range cases {
+		f := &apiFake{}
+		r := apiFakeRegistry(t, f)
+		m, text, isErr := callNamed(t, r, tc.tool, tc.args)
+		if !isErr || m["reason"] != clierrors.CodeUsage || m["argument"] != tc.arg {
+			t.Errorf("%s %v: isErr=%v reason=%v argument=%v (%s)", tc.tool, tc.args, isErr, m["reason"], m["argument"], text)
+		}
+		if n := f.count(); n != 0 {
+			t.Errorf("%s %v: made %d HTTP calls, want 0", tc.tool, tc.args, n)
 		}
 	}
 }
