@@ -944,6 +944,39 @@ func TestK8sUpgrade_Definite400ClearsReceipt(t *testing.T) {
 	}
 }
 
+func TestK8sUpgrade_429NotRetriedAndClearsReceipt(t *testing.T) {
+	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
+		t.Run(tool, func(t *testing.T) {
+			spec, _ := k8sUpgradeTargetOf(tool)
+			targetID := upgradeClusterID
+			if spec.isPool {
+				targetID = upgradePoolID
+			}
+			root := t.TempDir()
+			w := defaultUpgradeWorldFor(tool)
+			w.postStatus = http.StatusTooManyRequests
+			r := upgradeRegistryWithDir(t, w, root, "k8s-upgrade-key")
+
+			m, text, isErr := previewThenConfirm(t, r, w, tool, map[string]any{spec.idArg: targetID, "version": "v1.32.1"})
+			if !isErr || m["reason"] != clerrors.CodeAPIRateLimited || w.postCount() != 1 {
+				t.Fatalf("429 refusal: want API_RATE_LIMITED and 1 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
+			}
+			if _, found, err := loadK8sUpgradeReceipt(root, tool, targetID); err != nil || found {
+				t.Fatalf("receipt should be removed after single 429 POST: found=%v err=%v", found, err)
+			}
+
+			// Definite 429 cleared the receipt: a subsequent preview + confirm succeeds cleanly with 1 more POST.
+			w.mu.Lock()
+			w.postStatus = 0
+			w.mu.Unlock()
+			m, text, isErr = previewThenConfirm(t, r, w, tool, map[string]any{spec.idArg: targetID, "version": "v1.32.1"})
+			if isErr || m["status"] != "upgraded" || w.postCount() != 2 {
+				t.Fatalf("after 429 cleared receipt: want upgraded and 2 POSTs, got err=%v posts=%d %s", isErr, w.postCount(), text)
+			}
+		})
+	}
+}
+
 // TestK8sUpgrade_UnknownOutcomeExit_503 verifies recovery after an HTTP 503
 // upgrade response: 0 extra POST while outcome is unproven, clean exit when
 // cloud reads confirm upgrading or completed, and clean exit past the

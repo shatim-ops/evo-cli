@@ -292,10 +292,11 @@ type upgradeClusterReq struct {
 
 // UpgradeCluster upgrades the control plane of a cluster to an explicit version
 // (ClusterService_Upgrade, POST /v3/clusters/{clusterId}:upgrade) and returns
-// the async operation.
+// the async operation. Sent once so transport retry never repeats an
+// irreversible upgrade on HTTP 429.
 func (c *Client) UpgradeCluster(ctx context.Context, id, version string) (*Operation, error) {
 	req := upgradeClusterReq{ClusterID: id, Version: version}
-	data, st, err := c.do(ctx, http.MethodPost, "/v3/clusters/"+seg(id)+":upgrade", nil, req)
+	data, st, err := c.do(httpretry.Once(ctx), http.MethodPost, "/v3/clusters/"+seg(id)+":upgrade", nil, req)
 	if err != nil {
 		return nil, err
 	}

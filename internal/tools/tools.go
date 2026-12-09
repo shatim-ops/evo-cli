@@ -457,7 +457,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "k8s_upgrade",
-			Description: "Irreversibly upgrade the control plane of a billable Managed Kubernetes cluster to an explicit version from versionUpgrade.availableVersions ('latest' is refused). Already on version answers already_upgraded; upgrading to same version returns progress. Async — returns operation_id: wait with k8s_operation.",
+			Description: "Irreversibly upgrade a billable Managed Kubernetes cluster control plane to an explicit version from versionUpgrade.availableVersions ('latest' is refused). Already on version answers already_upgraded; upgrading to same version returns progress. Async — returns operation_id: wait with k8s_operation.",
 			InputSchema: objSchema(map[string]any{
 				"cluster_id": uuidProp("Cluster UUID (from k8s_list)."),
 				"version":    withMinLength(strProp("Explicit target Kubernetes version (from k8s_get versionUpgrade.availableVersions; 'latest' is refused).")),
