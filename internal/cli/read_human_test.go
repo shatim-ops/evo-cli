@@ -260,13 +260,46 @@ func shownInHumanForm(key, value, human, out string, answer any) bool {
 			return strings.Contains(human, "evo: a random password")
 		}
 	case "k8s_addon_versions releases.has_schema":
-		if !strings.Contains(human, "SETTINGS SCHEMA") {
+		if value != "true" && value != "false" {
 			return false
 		}
-		if value == "true" {
-			return strings.Contains(human, " B") || strings.Contains(human, " KB")
+		m, _ := answer.(map[string]any)
+		releases, _ := m["releases"].([]any)
+		if len(releases) == 0 {
+			return false
 		}
-		return strings.Contains(human, "—")
+		rows, ok := parseReleaseTableRows(human)
+		if !ok || len(rows) == 0 {
+			return false
+		}
+		wantHasSchema := value == "true"
+		matched := false
+		for _, item := range releases {
+			rel, _ := item.(map[string]any)
+			hasSchema, ok := rel["has_schema"].(bool)
+			if !ok || hasSchema != wantHasSchema {
+				continue
+			}
+			ver, _ := rel["version"].(string)
+			if ver == "" {
+				return false
+			}
+			addonVer, _ := rel["addon_version"].(string)
+			var schemaBytes int
+			rawBytes, hasBytes := rel["schema_bytes"]
+			if wantHasSchema && hasBytes {
+				n, ok := num(rawBytes)
+				if !ok || n < 0 || n != float64(int(n)) {
+					return false
+				}
+				schemaBytes = int(n)
+			}
+			matched = true
+			if !hasParsedReleaseSchemaRow(rows, ver, addonVer, wantHasSchema, schemaBytes, hasBytes) {
+				return false
+			}
+		}
+		return matched
 	case "k8s_addon_versions releases.latest":
 		if value != "true" && value != "false" {
 			return false
@@ -363,9 +396,14 @@ type releaseTableRow struct {
 	version      string
 	addonVersion string
 	starred      bool
+	schema       string
+	hasSchemaCol bool
 }
 
-var ansiCSI = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+var (
+	ansiCSI        = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	schemaSizeCell = regexp.MustCompile(`^\d+ (?:B|KB|Б|КБ)$`)
+)
 
 func splitVersionCell(cell string) (ver string, starred bool) {
 	cell = strings.TrimSpace(cell)
@@ -392,17 +430,18 @@ func startsWithSupportMode(rest []string) bool {
 }
 
 // parseReleaseTableRows extracts rows from a renderAddonVersions table using
-// the aligned header column offsets (VERSION / ADDON VERSION / SUPPORT, or
-// Russian equivalents), so an empty ADDON VERSION cell is distinguished from
-// a non-empty build on another row of the same version.
+// the aligned header column offsets (VERSION / ADDON VERSION / SUPPORT and
+// SETTINGS SCHEMA, or Russian equivalents), so an empty ADDON VERSION cell is
+// distinguished from a non-empty build on another row of the same version and
+// each row's SETTINGS SCHEMA cell is bound to its own row.
 func parseReleaseTableRows(text string) ([]releaseTableRow, bool) {
 	lines := strings.Split(text, "\n")
-	headerIdx, addonCol, supportCol := -1, -1, -1
+	headerIdx, addonCol, supportCol, schemaCol := -1, -1, -1, -1
 	for i, raw := range lines {
 		line := ansiCSI.ReplaceAllString(raw, "")
-		for _, hdr := range []struct{ ver, addon, support string }{
-			{"VERSION", "ADDON VERSION", "SUPPORT"},
-			{"ВЕРСИЯ", "ВЕРСИЯ ПЛАГИНА", "ПОДДЕРЖКА"},
+		for _, hdr := range []struct{ ver, addon, support, schema string }{
+			{"VERSION", "ADDON VERSION", "SUPPORT", "SETTINGS SCHEMA"},
+			{"ВЕРСИЯ", "ВЕРСИЯ ПЛАГИНА", "ПОДДЕРЖКА", "СХЕМА НАСТРОЕК"},
 		} {
 			if !strings.HasPrefix(line, hdr.ver+" ") {
 				continue
@@ -418,6 +457,13 @@ func parseReleaseTableRows(text string) ([]releaseTableRow, bool) {
 			headerIdx = i
 			addonCol = utf8.RuneCountInString(line[:ab])
 			supportCol = utf8.RuneCountInString(line[:sb])
+			rest := line[sb+len(hdr.support):]
+			if shb := strings.Index(rest, hdr.schema); shb > 0 {
+				shStart := sb + len(hdr.support) + shb
+				if line[shStart-1] == ' ' && strings.TrimSpace(line[shStart+len(hdr.schema):]) == "" {
+					schemaCol = utf8.RuneCountInString(line[:shStart])
+				}
+			}
 			break
 		}
 		if headerIdx >= 0 {
@@ -446,10 +492,16 @@ func parseReleaseTableRows(text string) ([]releaseTableRow, bool) {
 		if ver == "" {
 			continue
 		}
+		schema := ""
+		if schemaCol >= 0 && len(runes) > schemaCol && runes[schemaCol-1] == ' ' {
+			schema = strings.TrimSpace(string(runes[schemaCol:]))
+		}
 		rows = append(rows, releaseTableRow{
 			version:      ver,
 			addonVersion: addonVer,
 			starred:      starred,
+			schema:       schema,
+			hasSchemaCol: schemaCol >= 0,
 		})
 	}
 	return rows, true
@@ -499,11 +551,47 @@ func hasParsedReleaseRow(rows []releaseTableRow, ver, addonVer string, starred b
 	return false
 }
 
-// releaseLatestLeaves collects every distinct releases[].latest boolean value
-// of k8s_addon_versions without going through valueMisses's substring check on
-// the word "latest", so words like "Latest" in the addon display name or
-// elsewhere in the card cannot bypass per-row star verification.
-func releaseLatestLeaves(answer any) []humanMiss {
+// matchesReleaseSchemaCell verifies that a release table row's SETTINGS SCHEMA
+// cell matches hasSchema (and schemaBytes when provided in the JSON release).
+func matchesReleaseSchemaCell(cell string, hasSchema bool, schemaBytes int, hasBytes bool) bool {
+	if !hasSchema {
+		return cell == "—"
+	}
+	if hasBytes {
+		if schemaBytes < 1024 {
+			return cell == fmt.Sprintf("%d B", schemaBytes) || cell == fmt.Sprintf("%d Б", schemaBytes)
+		}
+		kb := float64(schemaBytes) / 1024
+		return cell == fmt.Sprintf("%.0f KB", kb) || cell == fmt.Sprintf("%.0f КБ", kb)
+	}
+	return schemaSizeCell.MatchString(cell)
+}
+
+// hasParsedReleaseSchemaRow checks whether every parsed release table row for
+// the exact (version, addonVersion) pair has a SETTINGS SCHEMA column whose
+// cell matches hasSchema (and schemaBytes when present), with at least one
+// matching row found.
+func hasParsedReleaseSchemaRow(rows []releaseTableRow, ver, addonVer string, hasSchema bool, schemaBytes int, hasBytes bool) bool {
+	wantVer := strings.TrimSpace(output.SanitizeCell(ver))
+	wantAddonVer := strings.TrimSpace(output.SanitizeCell(addonVer))
+	found := false
+	for _, r := range rows {
+		if r.version != wantVer || r.addonVersion != wantAddonVer {
+			continue
+		}
+		if !r.hasSchemaCol || !matchesReleaseSchemaCell(r.schema, hasSchema, schemaBytes, hasBytes) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+// releaseBoolLeaves collects every distinct releases[].<field> boolean value
+// of k8s_addon_versions without going through valueMisses's substring check or
+// shownAsWritten, so words like "Latest", "Has Schema", "true", or "false"
+// elsewhere in the card cannot bypass per-row column verification.
+func releaseBoolLeaves(answer any, field string) []humanMiss {
 	m, ok := answer.(map[string]any)
 	if !ok {
 		return nil
@@ -519,14 +607,14 @@ func releaseLatestLeaves(answer any) []humanMiss {
 		if !ok {
 			continue
 		}
-		isLatest, ok := rel["latest"].(bool)
+		flag, ok := rel[field].(bool)
 		if !ok {
 			continue
 		}
-		v := strconv.FormatBool(isLatest)
+		v := strconv.FormatBool(flag)
 		if !seen[v] {
 			seen[v] = true
-			out = append(out, humanMiss{path: "releases.latest", value: v})
+			out = append(out, humanMiss{path: "releases." + field, value: v})
 		}
 	}
 	return out
@@ -574,14 +662,15 @@ func vatLeaves(answer any) []humanMiss {
 
 // readUnrendered returns the JSON values of a read tool answer that are not
 // shown in its human output. VAT metadata leaves (vat.*) and k8s_addon_versions
-// releases.latest flags bypass substring matching and are accepted only when
-// shownInHumanForm verifies their exact key and row/section in the human output.
+// releases.latest / releases.has_schema flags bypass substring matching and are
+// accepted only when shownInHumanForm verifies their exact key and row/section
+// in the human output.
 func readUnrendered(tool string, answer any, human, out string) (misses []humanMiss, named []string) {
 	for _, miss := range valueMisses(answer, human, readForm) {
 		if strings.HasPrefix(miss.path, "vat.") {
 			continue
 		}
-		if tool == "k8s_addon_versions" && miss.path == "releases.latest" {
+		if tool == "k8s_addon_versions" && (miss.path == "releases.latest" || miss.path == "releases.has_schema") {
 			continue
 		}
 		key := tool + " " + miss.path
@@ -605,12 +694,14 @@ func readUnrendered(tool string, answer any, human, out string) (misses []humanM
 		misses = append(misses, leaf)
 	}
 	if tool == "k8s_addon_versions" {
-		for _, leaf := range releaseLatestLeaves(answer) {
-			key := tool + " " + leaf.path
-			if shownInHumanForm(key, leaf.value, human, out, answer) {
-				continue
+		for _, field := range []string{"latest", "has_schema"} {
+			for _, leaf := range releaseBoolLeaves(answer, field) {
+				key := tool + " " + leaf.path
+				if shownInHumanForm(key, leaf.value, human, out, answer) {
+					continue
+				}
+				misses = append(misses, leaf)
 			}
-			misses = append(misses, leaf)
 		}
 	}
 	return misses, named
@@ -736,6 +827,60 @@ func TestShownInHumanForm(t *testing.T) {
 			map[string]any{"version": "v1.9.0", "addon_version": "", "latest": false},
 		},
 	}
+	schemaReleasesAnswer := map[string]any{
+		"releases": []any{
+			map[string]any{"version": "v1.14.0", "addon_version": "1.1.0", "has_schema": true, "schema_bytes": float64(62)},
+			map[string]any{"version": "v1.13.0", "addon_version": "1.0.0", "has_schema": false, "schema_bytes": float64(0)},
+		},
+	}
+	schemaKBReleasesAnswer := map[string]any{
+		"releases": []any{
+			map[string]any{"version": "v1.14.0", "addon_version": "1.1.0", "has_schema": true, "schema_bytes": float64(2048)},
+			map[string]any{"version": "v1.13.0", "addon_version": "1.0.0", "has_schema": false, "schema_bytes": float64(0)},
+		},
+	}
+	schemaNoBytesAnswer := map[string]any{
+		"releases": []any{
+			map[string]any{"version": "v1.14.0", "addon_version": "1.1.0", "has_schema": true},
+			map[string]any{"version": "v1.13.0", "addon_version": "1.0.0", "has_schema": false},
+		},
+	}
+	schemaTable := strings.Join([]string{
+		"VERSION    ADDON VERSION  SUPPORT         KUBERNETES  NODES  NAMESPACE     SETTINGS SCHEMA",
+		"v1.14.0 *  1.1.0          active          >=1.26.0-0  1      cert-manager  62 B",
+		"v1.13.0    1.0.0          end of support  >=1.25.0-0  —      cert-manager  —",
+	}, "\n")
+	schemaTableKB := strings.Join([]string{
+		"VERSION    ADDON VERSION  SUPPORT         KUBERNETES  NODES  NAMESPACE     SETTINGS SCHEMA",
+		"v1.14.0 *  1.1.0          active          >=1.26.0-0  1      cert-manager  2 KB",
+		"v1.13.0    1.0.0          end of support  >=1.25.0-0  —      cert-manager  —",
+	}, "\n")
+	schemaTableRU := strings.Join([]string{
+		"ВЕРСИЯ     ВЕРСИЯ ПЛАГИНА  ПОДДЕРЖКА              KUBERNETES  УЗЛОВ  NAMESPACE     СХЕМА НАСТРОЕК",
+		"v1.14.0 *  1.1.0           активная               >=1.26.0-0  1      cert-manager  62 Б",
+		"v1.13.0    1.0.0           поддержка завершается  >=1.25.0-0  —      cert-manager  —",
+	}, "\n")
+	schemaTableSwapped := strings.Join([]string{
+		"VERSION    ADDON VERSION  SUPPORT         KUBERNETES  NODES  NAMESPACE     SETTINGS SCHEMA",
+		"v1.14.0 *  1.1.0          active          >=1.26.0-0  1      cert-manager  —",
+		"v1.13.0    1.0.0          end of support  >=1.25.0-0  —      cert-manager  62 B",
+	}, "\n")
+	schemaTableWrongBytes := strings.Join([]string{
+		"VERSION    ADDON VERSION  SUPPORT         KUBERNETES  NODES  NAMESPACE     SETTINGS SCHEMA",
+		"v1.14.0 *  1.1.0          active          >=1.26.0-0  1      cert-manager  99 B",
+		"v1.13.0    1.0.0          end of support  >=1.25.0-0  —      cert-manager  —",
+	}, "\n")
+	schemaTableOutsideColumn := strings.Join([]string{
+		"cert-manager — Addon 62 B / 2 KB",
+		"VERSION    ADDON VERSION  SUPPORT         KUBERNETES  NODES  NAMESPACE     SETTINGS SCHEMA",
+		"v1.14.0 *  1.1.0          active          >=1.26.0-0  1      cert-manager  —",
+		"v1.13.0    1.0.0          end of support  >=1.25.0-0  —      cert-manager  —",
+	}, "\n")
+	schemaTableNonSizeText := strings.Join([]string{
+		"VERSION    ADDON VERSION  SUPPORT         KUBERNETES  NODES  NAMESPACE     SETTINGS SCHEMA",
+		"v1.14.0 *  1.1.0          active          >=1.26.0-0  1      cert-manager  plan B",
+		"v1.13.0    1.0.0          end of support  >=1.25.0-0  —      cert-manager  —",
+	}, "\n")
 	byServicePresent := map[string]any{"by_service": []any{map[string]any{"service": "one"}}}
 	anomaliesPresent := map[string]any{"anomalies": []any{map[string]any{"service": "Compute"}}}
 	for _, c := range []struct {
@@ -765,8 +910,19 @@ func TestShownInHumanForm(t *testing.T) {
 		{"tool to cli wrong cmd", "k8s_addons addons.deploy_with.tool", "k8s_add_addon", "evo vm create", "", nil, false},
 		{"image role", "image_get fields.role", images.RoleKey, "evo: the SSH key", "", nil, true},
 		{"image role mismatch", "image_get fields.role", images.RoleKey, "evo: the login", "", nil, false},
-		{"has_schema true", "k8s_addon_versions releases.has_schema", "true", "SETTINGS SCHEMA\n62 B", "", nil, true},
-		{"has_schema false", "k8s_addon_versions releases.has_schema", "false", "SETTINGS SCHEMA\n—", "", nil, true},
+		{"has_schema true", "k8s_addon_versions releases.has_schema", "true", schemaTable, "", schemaReleasesAnswer, true},
+		{"has_schema false", "k8s_addon_versions releases.has_schema", "false", schemaTable, "", schemaReleasesAnswer, true},
+		{"has_schema true kb", "k8s_addon_versions releases.has_schema", "true", schemaTableKB, "", schemaKBReleasesAnswer, true},
+		{"has_schema true ru", "k8s_addon_versions releases.has_schema", "true", schemaTableRU, "", schemaReleasesAnswer, true},
+		{"has_schema false ru", "k8s_addon_versions releases.has_schema", "false", schemaTableRU, "", schemaReleasesAnswer, true},
+		{"has_schema true without schema_bytes", "k8s_addon_versions releases.has_schema", "true", schemaTable, "", schemaNoBytesAnswer, true},
+		{"has_schema true without schema_bytes rejects non-size text", "k8s_addon_versions releases.has_schema", "true", schemaTableNonSizeText, "", schemaNoBytesAnswer, false},
+		{"has_schema true rejects floating text without table", "k8s_addon_versions releases.has_schema", "true", "SETTINGS SCHEMA\n62 B", "", schemaReleasesAnswer, false},
+		{"has_schema false rejects floating text without table", "k8s_addon_versions releases.has_schema", "false", "SETTINGS SCHEMA\n—", "", schemaReleasesAnswer, false},
+		{"has_schema true rejects size outside SETTINGS SCHEMA column", "k8s_addon_versions releases.has_schema", "true", schemaTableOutsideColumn, "", schemaReleasesAnswer, false},
+		{"has_schema true rejects swapped row", "k8s_addon_versions releases.has_schema", "true", schemaTableSwapped, "", schemaReleasesAnswer, false},
+		{"has_schema false rejects swapped row despite dash in NODES", "k8s_addon_versions releases.has_schema", "false", schemaTableSwapped, "", schemaReleasesAnswer, false},
+		{"has_schema true rejects wrong schema_bytes", "k8s_addon_versions releases.has_schema", "true", schemaTableWrongBytes, "", schemaReleasesAnswer, false},
 		{"releases latest true", "k8s_addon_versions releases.latest", "true", "v1.14.0 *\nv1.13.0", "", releasesAnswer, true},
 		{"releases latest false", "k8s_addon_versions releases.latest", "false", "v1.14.0 *\nv1.13.0", "", releasesAnswer, true},
 		{"releases latest wrong star", "k8s_addon_versions releases.latest", "false", "v1.14.0 *\nv1.13.0 *", "", releasesAnswer, false},
@@ -991,6 +1147,88 @@ func TestRead_HumanShowsEveryValue_AddonVersionsSameVersionTwoBuilds(t *testing.
 		wrongHuman := render(wrongRaw)
 		misses, _ := readUnrendered("k8s_addon_versions", ans, wrongHuman, wrongHuman)
 		assertOnlyReleasesLatestMisses(t, misses, wrongHuman)
+	})
+}
+
+// Regression test: renderAddonVersions binds releases.has_schema to the
+// SETTINGS SCHEMA column of each specific (version, addon_version) row, so
+// stray " B" / " KB" / "—" text in display_name or other columns/rows cannot
+// mask a missing or swapped schema size.
+func TestRead_HumanShowsEveryValue_AddonVersionsHasSchemaPerRow(t *testing.T) {
+	lang := i18n.Lang()
+	i18n.SetLang(i18n.EN)
+	defer i18n.SetLang(lang)
+
+	makeJSON := func(displayName, ver, firstAddonVer, secondAddonVer string, firstHasSchema bool, firstBytes int, secondHasSchema bool, secondBytes int) (string, map[string]any) {
+		t.Helper()
+		raw := fmt.Sprintf(
+			`{"addon":"cert-manager","display_name":%q,"billable":false,"latest":%q,"releases":[`+
+				`{"version":%q,"addon_version":%q,"mode":"ACTIVE","kube_versions":">=1.28","ready_workers":1,"namespace":"cert-manager","has_schema":%t,"schema_bytes":%d,"latest":true},`+
+				`{"version":%q,"addon_version":%q,"mode":"ACTIVE","kube_versions":">=1.28","ready_workers":0,"namespace":"cert-manager","has_schema":%t,"schema_bytes":%d,"latest":false}`+
+				`]}`,
+			displayName, ver,
+			ver, firstAddonVer, firstHasSchema, firstBytes,
+			ver, secondAddonVer, secondHasSchema, secondBytes,
+		)
+		var ans map[string]any
+		if err := json.Unmarshal([]byte(raw), &ans); err != nil {
+			t.Fatal(err)
+		}
+		return raw, ans
+	}
+	render := func(raw string) string {
+		t.Helper()
+		var buf strings.Builder
+		p := output.NewWithWriter(&buf, output.ModePlain, false)
+		if err := renderAddonVersions(p, &buf, raw); err != nil {
+			t.Fatal(err)
+		}
+		return buf.String()
+	}
+	assertOnlyHasSchemaMisses := func(t *testing.T, misses []humanMiss, human string, wantValues ...string) {
+		t.Helper()
+		got := map[string]bool{}
+		for _, m := range misses {
+			if m.path != "releases.has_schema" {
+				t.Fatalf("unexpected non-releases.has_schema miss: %v\n%s", m, human)
+			}
+			got[m.value] = true
+		}
+		for _, w := range wantValues {
+			if !got[w] {
+				t.Fatalf("expected releases.has_schema=%s miss, got %v\n%s", w, misses, human)
+			}
+		}
+	}
+
+	t.Run("swapped has_schema across two builds with empty addon_version and misleading display_name fails", func(t *testing.T) {
+		displayName := "Has Schema Addon 62 B true false"
+		raw, ans := makeJSON(displayName, "v1.9.0", "2", "", true, 62, false, 0)
+		validHuman := render(raw)
+		if misses, _ := readUnrendered("k8s_addon_versions", ans, validHuman, validHuman); len(misses) != 0 {
+			t.Fatalf("unexpected misses on valid output: %v\n%s", misses, validHuman)
+		}
+		swappedRaw, _ := makeJSON(displayName, "v1.9.0", "2", "", false, 0, true, 62)
+		swappedHuman := render(swappedRaw)
+		misses, _ := readUnrendered("k8s_addon_versions", ans, swappedHuman, swappedHuman)
+		assertOnlyHasSchemaMisses(t, misses, swappedHuman, "true", "false")
+	})
+
+	t.Run("KB size in SETTINGS SCHEMA passes on right row and fails when only in display_name", func(t *testing.T) {
+		displayName := "Addon 2 KB"
+		raw, ans := makeJSON(displayName, "v1.14.0", "1.1.0", "1.0.0", true, 2048, false, 0)
+		validHuman := render(raw)
+		if !shownInHumanForm("k8s_addon_versions releases.has_schema", "true", validHuman, validHuman, ans) {
+			t.Fatalf("releases.has_schema=true failed on valid KB table:\n%s", validHuman)
+		}
+		if !shownInHumanForm("k8s_addon_versions releases.has_schema", "false", validHuman, validHuman, ans) {
+			t.Fatalf("releases.has_schema=false failed on valid KB table:\n%s", validHuman)
+		}
+		noSchemaRaw, _ := makeJSON(displayName, "v1.14.0", "1.1.0", "1.0.0", false, 0, false, 0)
+		noSchemaHuman := render(noSchemaRaw)
+		if shownInHumanForm("k8s_addon_versions releases.has_schema", "true", noSchemaHuman, noSchemaHuman, ans) {
+			t.Fatalf("releases.has_schema=true falsely accepted '2 KB' from display_name:\n%s", noSchemaHuman)
+		}
 	})
 }
 
