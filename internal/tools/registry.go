@@ -475,6 +475,7 @@ func New(factory EngineFactory) *Registry {
 		noEmptyValue(t, t.Decl.Place...)
 		noEmptyValue(t, t.Decl.Source...)
 		noEmptyValue(t, spec.own...)
+		declareLegacyAliases(t)
 		if h := r.handlers[t.Name]; h != nil {
 			// Innermost: every policy of the call stands over the list
 			// the selection is made from.

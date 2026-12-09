@@ -217,7 +217,11 @@ func vmCostLines(cost pricing.Estimate, sizeKnown bool) []string {
 	if cost.Source == pricing.SourceAPI {
 		lines = append(lines, apiCostLine(cost))
 	} else {
-		parts := i18n.Tf("compute %.2f + disk %.2f", "вычисления %.2f + диск %.2f", cost.ComputeMonthlyRub, cost.DiskMonthlyRub)
+		computePart := i18n.Tf("compute %.2f", "вычисления %.2f", cost.ComputeMonthlyRub)
+		if cost.HourlyRub > 0 {
+			computePart = i18n.Tf("compute %.2f, %g/hour", "вычисления %.2f, %g в час", cost.ComputeMonthlyRub, cost.HourlyRub)
+		}
+		parts := computePart + i18n.Tf(" + disk %.2f", " + диск %.2f", cost.DiskMonthlyRub)
 		if cost.FloatingIPMonthlyRub > 0 {
 			parts += i18n.Tf(" + floating IP %.2f", " + floating IP %.2f", cost.FloatingIPMonthlyRub)
 		}
@@ -245,7 +249,11 @@ func apiCostLine(cost pricing.Estimate) string {
 	line := previewLabel("cost", "цена") + i18n.Tf("~%.2f %s/month, %.2f/hour", "~%.2f %s в месяц, %.2f в час",
 		cost.TotalMonthlyRub, cost.Currency, cost.TotalHourlyRub)
 	if b := cost.Breakdown; b != nil && b.Period != "unknown" {
-		parts := []string{i18n.Tf("VM %.2f", "ВМ %.2f", cost.ComputeMonthlyRub), i18n.Tf("disk %.2f", "диск %.2f", cost.DiskMonthlyRub)}
+		vmPart := i18n.Tf("VM %.2f", "ВМ %.2f", cost.ComputeMonthlyRub)
+		if cost.HourlyRub > 0 {
+			vmPart = i18n.Tf("VM %.2f, %g/hour", "ВМ %.2f, %g в час", cost.ComputeMonthlyRub, cost.HourlyRub)
+		}
+		parts := []string{vmPart, i18n.Tf("disk %.2f", "диск %.2f", cost.DiskMonthlyRub)}
 		if cost.FloatingIPMonthlyRub > 0 {
 			parts = append(parts, i18n.Tf("floating IP %.2f", "floating IP %.2f", cost.FloatingIPMonthlyRub))
 		}
@@ -253,6 +261,8 @@ func apiCostLine(cost pricing.Estimate) string {
 			parts = append(parts, i18n.Tf("other %.2f", "прочее %.2f", rest))
 		}
 		line += " (" + strings.Join(parts, " + ") + ")"
+	} else if cost.HourlyRub > 0 {
+		line += i18n.Tf(", compute %g/hour", ", вычисления %g в час", cost.HourlyRub)
 	}
 	return line + ", " + costNoteFor(cost)
 }

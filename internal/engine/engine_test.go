@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -60,10 +61,13 @@ type mockCloudAPI struct {
 	listAvailabilityZonesFn func(ctx context.Context) ([]*provision.AvailabilityZone, error)
 	listImagesFn            func(ctx context.Context) ([]*provision.Image, error)
 	// projectViewFn answers GET /images?project_id= (the catalogue as the
-	// project sees it); nil: that call fails, so nothing is marked as
-	// unavailable to the project.
+	// project sees it); nil: returns the shared catalogue filtered by name or
+	// display name (plus any image returned by GetImage in tests that only stub
+	// getImageFn).
 	projectViewFn        func(ctx context.Context, f provision.ImageFilter) ([]*provision.Image, error)
+	listImagesInProjFn   func(ctx context.Context, projectID string) ([]*provision.Image, error)
 	getImageFn           func(ctx context.Context, id string) (*provision.ImageDetail, error)
+	seenImages           []*provision.Image
 	getVMDetailFn        func(ctx context.Context, id string) (*provision.VMDetail, error)
 	createFloatingIPFn   func(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error)
 	getFloatingIPFn      func(ctx context.Context, id string) (*provision.FloatingIP, error)
@@ -160,7 +164,45 @@ func (m *mockCloudAPI) ListImages(ctx context.Context, filter ...provision.Image
 		if m.projectViewFn != nil {
 			return m.projectViewFn(ctx, filter[0])
 		}
-		return nil, fmt.Errorf("mock: no project view of the catalogue")
+		var base []*provision.Image
+		if m.listImagesFn != nil {
+			var err error
+			base, err = m.listImagesFn(ctx)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			base = []*provision.Image{
+				{ID: "img-1", Name: "Ubuntu 22.04", OS: "linux", Status: "active"},
+			}
+		}
+		m.mu.Lock()
+		extra := append([]*provision.Image(nil), m.seenImages...)
+		m.mu.Unlock()
+		if len(extra) > 0 {
+			seen := make(map[string]bool, len(base))
+			for _, img := range base {
+				seen[img.ID] = true
+			}
+			for _, img := range extra {
+				if !seen[img.ID] {
+					base = append(base, img)
+					seen[img.ID] = true
+				}
+			}
+		}
+		f := filter[0]
+		var out []*provision.Image
+		for _, img := range base {
+			if f.Name != "" && !strings.Contains(strings.ToLower(img.Name), strings.ToLower(f.Name)) {
+				continue
+			}
+			if f.DisplayName != "" && !strings.Contains(strings.ToLower(img.DisplayName), strings.ToLower(f.DisplayName)) {
+				continue
+			}
+			out = append(out, img)
+		}
+		return out, nil
 	}
 	if m.listImagesFn != nil {
 		return m.listImagesFn(ctx)
@@ -171,23 +213,35 @@ func (m *mockCloudAPI) ListImages(ctx context.Context, filter ...provision.Image
 }
 
 func (m *mockCloudAPI) ListImagesInProject(ctx context.Context, projectID string) ([]*provision.Image, error) {
+	if m.listImagesInProjFn != nil {
+		return m.listImagesInProjFn(ctx, projectID)
+	}
 	return m.ListImages(ctx)
 }
 
 func (m *mockCloudAPI) GetImage(ctx context.Context, id string) (*provision.ImageDetail, error) {
+	var d *provision.ImageDetail
+	var err error
 	if m.getImageFn != nil {
-		return m.getImageFn(ctx, id)
+		d, err = m.getImageFn(ctx, id)
+	} else {
+		d = &provision.ImageDetail{
+			ID:   id,
+			Name: "Ubuntu 22.04",
+			OS:   "linux",
+			MetadataFields: []provision.ImageMetadataField{
+				{ID: "mf-1", Name: "ssh_key", MandatoryGroup: "ssh"},
+				{ID: "mf-2", Name: "hostname"},
+				{ID: "mf-3", Name: "name", MandatoryGroup: "name", DefaultValue: "user1"},
+			},
+		}
 	}
-	return &provision.ImageDetail{
-		ID:   id,
-		Name: "Ubuntu 22.04",
-		OS:   "linux",
-		MetadataFields: []provision.ImageMetadataField{
-			{ID: "mf-1", Name: "ssh_key", MandatoryGroup: "ssh"},
-			{ID: "mf-2", Name: "hostname"},
-			{ID: "mf-3", Name: "name", MandatoryGroup: "name", DefaultValue: "user1"},
-		},
-	}, nil
+	if err == nil && d != nil && d.ID != "" {
+		m.mu.Lock()
+		m.seenImages = append(m.seenImages, &provision.Image{ID: d.ID, Name: d.Name, DisplayName: d.DisplayName, Type: d.Type})
+		m.mu.Unlock()
+	}
+	return d, err
 }
 
 func (m *mockCloudAPI) CreateImage(ctx context.Context, req provision.CreateImageReq) (map[string]any, error) {

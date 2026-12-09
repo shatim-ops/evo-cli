@@ -212,6 +212,11 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 		resolvedParams.SSHKey = eng.SSHPubKey
 	}
 
+	if resolvedParams.Image == "" {
+		if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+			return errResult(err), true
+		}
+	}
 	resolved, err := planDefaults(ctx, eng, resolvedParams)
 	if err != nil {
 		return errResult(err), true
@@ -1332,6 +1337,14 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 	openOnlyToGroups(preview, groupOnly, target, proto, cidr, false)
 	sgUseFields(preview, use)
 	if len(willOpen) > 0 {
+		ranges := make([]string, len(willOpen))
+		for i, p := range willOpen {
+			ranges[i] = p + ":" + p
+		}
+		preview["direction"] = "ingress"
+		preview["ether_type"] = "IPv4"
+		preview["port_range"] = ranges
+		preview["description"] = "opened via open_ports"
 		sgRulePrice(preview)
 		if sgrules.Internet(cidr) {
 			preview["open_to_internet"] = true

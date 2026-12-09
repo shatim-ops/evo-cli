@@ -440,48 +440,58 @@ func (e *Engine) completePreview(ctx context.Context, p *CreatePreview, pick fun
 		checked := false
 		if vm.Image.ID == "" && vm.Image.Name != "" {
 			// image by name: the call resolves it the same way. The
-			// catalogue without the image, or with several, refuses the
-			// preview as the call would refuse after the question
-			// (G130-02, D39).
+			// catalogue without the image, with several, or with an
+			// unreadable project catalogue/visibility view refuses the
+			// preview before consent.
 			img, err := cat.Resolve(ctx, vm.Image.Name)
-			if imageDecided(err) {
+			if err != nil {
 				return err
 			}
-			if err == nil {
-				if img.NotInProject {
-					return images.NotInProjectError(img.Name)
-				}
-				vm.Image.ID, vm.Image.Name, checked = img.ID, img.Name, true
-				marketplace = img.Type == provision.ImageTypeMarketplace
+			if img.NotInProject {
+				return images.NotInProjectError(img.Name)
 			}
+			vm.Image.ID, vm.Image.Name, checked = img.ID, img.Name, true
+			marketplace = img.Type == provision.ImageTypeMarketplace
 		}
 		if vm.Image.ID != "" {
 			img, err := e.Cloud.GetImage(ctx, vm.Image.ID)
 			if imageDecided(err) {
 				return images.NotFoundError(vm.Image.ID)
 			}
-			if err == nil {
+			if err != nil {
 				if !checked {
-					cat.MarkInProject(ctx, img)
-					if img.NotInProject {
-						return images.NotInProjectError(img.Name)
-					}
+					return clerrors.Prefix(i18n.T("get image details: ", "сведения об образе: "), err)
 				}
-				if img.Name != "" {
-					vm.Image.Name = img.Name
-				}
-				if img.Type != "" {
-					marketplace = img.Type == provision.ImageTypeMarketplace
-				}
-				// Raised to the image's minimum: said before the question,
-				// as the create says it (agent run of 1.7.0, №15).
-				var raised string
-				vm.Disk.SizeGB, raised = provision.BootDiskGB(vm.Disk.SizeGB, img.MinDisk)
-				if raised != "" {
-					p.Warnings = append(p.Warnings, raised)
-				}
-				image = img
+				return nil
 			}
+			if img == nil || img.ID == "" {
+				if !checked {
+					return images.NotFoundError(vm.Image.ID)
+				}
+				return nil
+			}
+			if !checked {
+				if err := cat.MarkInProject(ctx, img); err != nil {
+					return err
+				}
+				if img.NotInProject {
+					return images.NotInProjectError(firstNonEmpty(img.Name, img.ID))
+				}
+			}
+			if img.Name != "" {
+				vm.Image.Name = img.Name
+			}
+			if img.Type != "" {
+				marketplace = img.Type == provision.ImageTypeMarketplace
+			}
+			// Raised to the image's minimum: said before the question,
+			// as the create says it (agent run of 1.7.0, №15).
+			var raised string
+			vm.Disk.SizeGB, raised = provision.BootDiskGB(vm.Disk.SizeGB, img.MinDisk)
+			if raised != "" {
+				p.Warnings = append(p.Warnings, raised)
+			}
+			image = img
 		}
 		return nil
 	}()
@@ -738,9 +748,9 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 		case p.SubnetID != "":
 			// deploy_apply: the subnet of the plan, by name when the plan
 			// kept it (Линия CLI).
-			subnet := p.SubnetID
+			subnet := strconv.Quote(p.SubnetID)
 			if p.SubnetName != "" && p.SubnetName != p.SubnetID {
-				subnet = p.SubnetName + " (" + p.SubnetID + ")"
+				subnet = PreviewText(p.SubnetName) + " (" + strconv.Quote(p.SubnetID) + ")"
 			}
 			lines = append(lines, previewLabel("network", "сеть")+i18n.Tf("subnet %s", "подсеть %s", subnet))
 		}
@@ -983,9 +993,9 @@ func createCostLines(p CreatePreview) []string {
 		}
 		if p.Resource == ResourcePGCluster {
 			c := p.Cost
-			return []string{previewLabel("cost", "цена") + i18n.Tf("~%.2f %s/month: nodes %.2f, storage %.2f (~%.4f %s/hour); estimate by the tariff of %s, not a bill: %s",
-				"~%.2f %s в месяц: узлы %.2f, хранилище %.2f (~%.4f %s в час); оценка по тарифу от %s, не счёт: %s",
-				c.TotalMonthlyRub, c.Currency, c.ComputeMonthlyRub, c.DiskMonthlyRub, c.TotalHourlyRub, c.Currency, pricing.PGTariffDate, p.TariffURL)}
+			return []string{previewLabel("cost", "цена") + i18n.Tf("~%.2f %s/month: nodes %.2f (%g/hour), storage %.2f (~%.4f %s/hour); estimate by the tariff of %s, not a bill: %s",
+				"~%.2f %s в месяц: узлы %.2f (%g в час), хранилище %.2f (~%.4f %s в час); оценка по тарифу от %s, не счёт: %s",
+				c.TotalMonthlyRub, c.Currency, c.ComputeMonthlyRub, c.HourlyRub, c.DiskMonthlyRub, c.TotalHourlyRub, c.Currency, pricing.PGTariffDate, p.TariffURL)}
 		}
 		if p.Resource == ResourceDNSZone {
 			c := p.Cost
@@ -1042,7 +1052,8 @@ func missingText(m string) string {
 }
 
 var redisParamLabels = map[string]struct{ en, ru string }{
-	"cpu": {"vCPU", "виртуальных ядер"}, "memory_gb": {"RAM", "память"},
+	"specification_id": {"specification", "конфигурация"},
+	"cpu":              {"vCPU", "виртуальных ядер"}, "memory_gb": {"RAM", "память"},
 	"version_id": {"version ID", "версия Redis"}, "type": {"type", "тип кластера"},
 	"shards": {"shards", "шардов"}, "hosts_per_shard": {"hosts per shard", "узлов на шард"},
 }
@@ -1054,6 +1065,16 @@ var paramLabels = map[string]struct {
 	gb     bool
 }{
 	"name":              {"name", "имя", false},
+	"action":            {"action", "действие", false},
+	"direction":         {"direction", "направление", false},
+	"ether_type":        {"ether type", "тип сети", false},
+	"flavor_id":         {"flavor", "flavor", false},
+	"ip_protocol":       {"protocol", "протокол", false},
+	"listener_name":     {"listener name", "имя слушателя", false},
+	"port_range":        {"port range", "диапазон портов", false},
+	"rule_name":         {"rule name", "имя правила", false},
+	"specification_id":  {"specification", "конфигурация", false},
+	"update":            {"update", "обновление", false},
 	"visibility":        {"visibility", "видимость", false},
 	"version":           {"version", "версия", false},
 	"access":            {"access", "доступ", false},
