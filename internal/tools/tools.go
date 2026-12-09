@@ -67,25 +67,23 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name: "provision",
-			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public floating IP unless no_public_ip. " +
-				"evo fills SSH key, VM name, login and password. Supply other required image_metadata from image_get.fields_required. " +
-				"Refuses missing image or region (see 'missing'), inaccessible image or missing field. " +
-				"Returns ssh or access_file for the owner, and state_dir (key, state). For HTTP SSH, provide your public key.",
+			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public IP. " +
+				"Returns ssh/access_file for the owner, state_dir (key, state).",
 			InputSchema: objSchema(map[string]any{
-				"name":       strProp("VM name."),
-				"flavor":     strProp("Flavor name/UUID. Default: smallest lowcost, not free-tier."),
-				"region":     strProp("Zone name/UUID (default: CLOUDRU_REGION)."),
-				"project_id": strProp("Project UUID."),
-				"image":      strProp("Boot image name/UUID, e.g. 'Ubuntu-24.04'. Not with image_id."),
-				"image_id":   strProp("Image UUID."),
+				"name":       strProp("Name"),
+				"flavor":     strProp("smallest lowcost, not free-tier"),
+				"region":     strProp("Zone"),
+				"project_id": strProp("ID"),
+				"image":      strProp("Image"),
+				"image_id":   strProp("UUID"),
 				"image_metadata": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"},
-					"description": "Image metadata fields by name; they override evo's. An undeclared field is refused."},
+					"description": "Fields"},
 				"ports": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
-					"description": "Inbound ports to open from cidr, e.g. [\"80\", \"53/udp\"] (tcp by default), in the zone's shared security group; destroy deletes the rules evo created."},
-				"cidr":         cidrProp(portsCidrDesc),
-				"disk_size":    atLeast(0, intProp("Boot disk, GB (default 10 or the image's min_disk).")),
-				"subnet_id":    strProp("Subnet UUID or name (default: zone's)."),
-				"no_public_ip": boolProp("Private VM, no floating IP."),
+					"description": "Ports"},
+				"cidr":         cidrProp("Default 0.0.0.0/0 (internet, SG)"),
+				"disk_size":    atLeast(0, intProp("GB")),
+				"subnet_id":    strProp("UUID or name"),
+				"no_public_ip": boolProp("Private VM (no IP)."),
 				"confirmed":    confirmedProp(),
 				"wait":         boolProp(waitDesc),
 				continuedVMArg: uuidProp(continuedVMDesc),
@@ -254,27 +252,27 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "deploy_plan",
-			Description: "Read-only VM plan: flavor, image, zone, disk, network, SSH, monthly cost and plan_id (cost.source: the Cloud.ru price API, else a rate-card estimate; an image license is never included). auto mode: pass the product's cpu/ram_gb/disk_gb, defaults fill the rest; manual: flavor, zone, image, disk_type. Show the plan and its cost to the person, then deploy_apply with the plan_id.",
+			Description: "Read-only VM plan: size, image, zone, disk, cost (no license), plan_id. Show the person, then deploy_apply.",
 			InputSchema: objSchema(map[string]any{
-				"base_plan_id": strProp("Patch a prior plan_id with these fields, yielding a new plan_id."),
-				"product":      strProp("Product (names the VM)."),
-				"mode":         strProp("'auto' (default) or 'manual'."),
-				"cpu":          intProp("vCPUs. Auto picks the smallest fitting flavor."),
-				"ram_gb":       intProp("RAM needed, GB."),
-				"disk_gb":      intProp("Boot disk, GB (default 10)."),
-				"ports":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Ports deploy_apply opens from cidr in the zone's shared security group, e.g. [80,443]; destroy deletes the rules it created."},
-				"cidr":         cidrProp(portsCidrDesc),
-				"name":         strProp("VM name (default: <product>-<timestamp>)."),
-				"compose_file": strProp("docker-compose.yml of a compose deploy (sets compose_required); with it an Astra Linux, Alt or RED OS image is refused: no Docker for them."),
-				"external_ip":  boolProp("Public floating IP (default true)."),
-				"flavor":       strProp("manual: flavor name (default: configured flavor, or auto-sized)."),
-				"zone":         strProp("manual: zone name/UUID (default: configured region, else ru.AZ-2)."),
-				"image":        strProp("manual: image name or UUID. Default: the configured image, else Ubuntu 24.04."),
-				"disk_type":    strProp("manual: disk type name, e.g. 'SSD'."),
-				"login":        strProp("VM login (default user1)."),
-				"ssh_key":      strProp("SSH public key. Omitted: evo's deploy key of the directory (.evo/id_ed25519.pub), so the agent can SSH in; add the person's key afterwards."),
+				"base_plan_id": strProp("Patch plan_id."),
+				"product":      strProp("Product."),
+				"mode":         strProp("auto or manual."),
+				"cpu":          intProp("vCPUs."),
+				"ram_gb":       intProp("RAM GB."),
+				"disk_gb":      intProp("Disk GB (10)."),
+				"ports":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Ports."},
+				"cidr":         cidrProp("Default 0.0.0.0/0 (internet, shared SG)."),
+				"name":         strProp("VM name."),
+				"compose_file": strProp("Compose (Ubuntu/Deb)."),
+				"external_ip":  boolProp("Public IP."),
+				"flavor":       strProp("Flavor (manual)."),
+				"zone":         strProp("Zone."),
+				"image":        strProp("Image."),
+				"disk_type":    strProp("Disk type."),
+				"login":        strProp("Login."),
+				"ssh_key":      strProp("SSH public key."),
 				"image_metadata": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"},
-					"description": "The image's mandatory metadata fields evo cannot fill (image_get: fields_required), by name; without them the plan is refused. Kept in the local plan file."},
+					"description": "Image fields."},
 			}),
 		},
 		{
@@ -824,21 +822,21 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "pg_create",
-			Description: "Create a Managed PostgreSQL cluster. Refuses a taken name. Private only. No subnet_id: prefer the main subnet of the profile's zone or, if unset, of an open zone with a project subnet (ru.AZ-2 first).",
+			Description: "Create a Managed PostgreSQL cluster. Refuses a taken name. Private. No subnet_id: prefer the main subnet of the profile's zone or, if unset, of an open zone with a project subnet (ru.AZ-2 first).",
 			InputSchema: objSchema(map[string]any{
-				"name":                  strProp("Cluster name."),
-				"version":               strProp("Version (default: latest)."),
-				"specification_id":      strProp("Spec UUID, or cpu+ram."),
-				"cpu":                   intProp("vCPU with ram: picks spec."),
-				"ram":                   intProp("RAM GB, with cpu."),
-				"storage_gb":            atLeast(1, intProp("Disk GB (default: spec min).")),
-				"instances":             atLeast(1, intProp("Nodes: 1-2 standard, 1-3 business (default 1).")),
-				"subnet_id":             strProp("Subnet UUID or name; sets zone."),
-				"initial_database":      strProp("Ownerless DB (default 'defaultdb'). Owned DB: pg_db_create."),
-				"description":           strProp("Description."),
-				"no_backup":             boolProp("No auto backups (default false). CANNOT be changed after creation."),
-				"backup_schedule":       strProp("CRON (default '0 3 * * 0', >=6h gap)."),
-				"backup_retention_days": inRange(1, 30, intProp("Retention days (default 14).")),
+				"name":                  strProp("Name."),
+				"version":               strProp("PG version."),
+				"specification_id":      strProp("Spec UUID (or cpu+ram)."),
+				"cpu":                   intProp("vCPU."),
+				"ram":                   intProp("RAM GB."),
+				"storage_gb":            atLeast(1, intProp("Disk GB.")),
+				"instances":             atLeast(1, intProp("Nodes: 1-2 std, 1-3 bus.")),
+				"subnet_id":             strProp("Subnet UUID or name."),
+				"initial_database":      strProp("DB (owned: pg_db_create)."),
+				"description":           strProp("Note."),
+				"no_backup":             boolProp("No backups; CANNOT be changed after creation."),
+				"backup_schedule":       strProp("CRON (>=6h)."),
+				"backup_retention_days": inRange(1, 30, intProp("Days (14).")),
 				"confirmed":             confirmedProp(),
 			}, "name"),
 		},
@@ -1508,7 +1506,7 @@ func (s *Registry) registerTools() {
 			Description: "Create an Object Storage (S3) bucket. Use this when a bucket doesn't exist yet (s3_put needs an existing bucket). A bucket you already own answers already_exists with no question: this call did not create it.",
 			InputSchema: objSchema(map[string]any{
 				"bucket":    strProp("New bucket name: 3-63 lowercase letters, digits, dots and hyphens, unique within the tenant. Required."),
-				"region":    strProp("Region: only ru-central-1 is accepted (the API answers 'unexpected region' otherwise). Optional; default: the configured S3 region."),
+				"s3_region": strProp("S3 region: only ru-central-1 is accepted (the API answers 'unexpected region' otherwise). Optional; default: the configured S3 region."),
 				"confirmed": confirmedProp(),
 			}, "bucket"),
 		},
@@ -2481,7 +2479,11 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	if subnet != nil {
 		gateway = subnet.DefaultGateway
 		if subnet.NoDNS() {
-			netWarnings = append(netWarnings, "subnet "+quoteCloud(subnet.Name)+" has no DNS servers: the VM will not resolve names — Docker and images will not download; add a DNS server to the subnet in the Cloud.ru console")
+			netWarnings = append(netWarnings, i18n.Tf(
+				"subnet %s has no DNS servers: the VM will not resolve names — Docker and images will not download; add a DNS server to the subnet in the Cloud.ru console",
+				"в подсети %s не указаны DNS-серверы: ВМ не будет разрешать имена — Docker и образы не скачаются; добавьте DNS-сервер в настройках подсети в консоли Cloud.ru",
+				quoteCloud(subnet.Name),
+			))
 		}
 	}
 	// The zone's default group (provision.PickSecurityGroup, as deploy).
@@ -2681,6 +2683,10 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			return i18n.Tf(" The state file could not be saved. Check VM %s by ID with vm_get and ask the operator to recover its state before retrying.",
 				" Не удалось сохранить состояние. Проверьте ВМ %s по ID через vm_get и попросите оператора восстановить запись перед повтором.", vmID)
 		}
+		if recorded, _ := recordedVM(statePath, vmID); recorded {
+			return i18n.Tf(" WARNING: the state file could not be updated (%v); an earlier record for VM %s remains in the state and may lack its final status, IP or opened ports; whether and when to delete it (by its id, or in the Cloud.ru console) — ask the person.",
+				" Не удалось обновить файл состояния (%v). В файле состояния осталась прежняя запись о ВМ %s без итогового статуса, IP или открытых портов. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, quoteCloud(vmID))
+		}
 		return i18n.Tf(" WARNING: the state file could not be saved (%v), so VM %s is NOT in the state and destroy will not find it by this folder; whether and when to delete it (by its id, or in the Cloud.ru console) — ask the person.",
 			" Не удалось сохранить файл состояния (%v). Запись о ВМ %s отсутствует, поэтому destroy из этой папки её не найдёт. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, vmID)
 	}
@@ -2825,7 +2831,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				saved = i18n.T(", and it is recorded in the state", ". Запись о ВМ сохранена в файле состояния")
 			}
 			msg := i18n.Tf("VM %[1]s created but did not become active within %[2]s; it is still being created and is billed%[3]s — check it with vm_get; whether to delete it (destroy vm_id %[1]s) — ask the person; to wait longer, set CLOUDRU_TIMEOUT (seconds).%[4]s",
-				"ВМ %[1]s не стала активной за %[2]s. Создание продолжается, ВМ оплачивается%[3]s. Проверьте её через vm_get. Спросите человека, нужно ли удалить ВМ (destroy vm_id %[1]s). Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%[4]s", vm.ID, pollTimeout, saved, notInState(vm.ID, serr))
+				"ВМ %[1]s не стала активной за %[2]s. Создание продолжается, ВМ оплачивается%[3]s. Проверьте её через evo vm get. Спросите человека, нужно ли удалить ВМ (evo vm delete %[1]s). Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%[4]s", vm.ID, pollTimeout, saved, notInState(vm.ID, serr))
 			return errAnswer(stderrors.New(msg), leftFields(map[string]any{"status": "timeout"})), true
 		case <-wait.C():
 			wait.Show()
@@ -4141,9 +4147,9 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	}
 	// The name and the zone are the cloud's: quoted on one line in evo's
 	// words, as the target beside them is marked (#2427, #2463).
-	label := target.ID
+	label := quoteCloud(target.ID)
 	if target.Name != "" {
-		label = quoteCloud(target.Name) + " (" + target.ID + ")"
+		label = quoteCloud(target.Name) + " (" + quoteCloud(target.ID) + ")"
 	}
 	if z := vmZone(target); z != "" {
 		label += i18n.T(" in zone ", " в зоне ") + quoteCloud(z)
@@ -4156,7 +4162,7 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 		msg = i18n.Tf("VM %s is recorded here but is no longer in the cloud: destroy cleans up its local record and releases what is listed below. "+
 			"Get the user's approval, then call again with confirmed=true.",
 			"ВМ %s записана здесь, но в облаке её уже нет: destroy удаляет её локальную запись и освобождает перечисленное ниже. "+
-				"Получите согласие пользователя, затем вызовите снова с confirmed=true.", target.ID)
+				"Получите согласие пользователя, затем вызовите снова с confirmed=true.", quoteCloud(target.ID))
 	}
 	fip := i18n.T("none: no floating IP of this VM is known", "нет: floating IP этой ВМ не известен")
 	switch {
@@ -4630,7 +4636,7 @@ const deleteWaitDesc = "false: answer deleting at once. Default: wait up to ~45 
 // waitDesc is the wait argument of a tool that waits for what it creates
 // (D69): over MCP the call answers within MCPCallBudget, in the CLI it
 // waits until the work ends.
-const waitDesc = "Omitted: MCP answers within ~45 s (status creating), the CLI waits for the VM. false: answer once the cloud took the create. true: wait until it runs (raise the client's tool timeout)."
+const waitDesc = "Omitted: MCP ~45s (creating), CLI waits; false: creating; true: wait for start (may time out)."
 
 const confirmedDesc = "Omit for the preview; true only after the person approved it."
 

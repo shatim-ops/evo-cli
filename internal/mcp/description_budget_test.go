@@ -27,11 +27,7 @@ const toolBudget = 1500
 // 1.7: P13, the shortening of the long descriptions inside D68, with a
 // budget of bytes per description; what P13 does not reach in 1.7 goes on
 // in 1.8).
-var toolsOverBudget = map[string]int{
-	"deploy_plan": 2687,
-	"pg_create":   1667,
-	"provision":   2319,
-}
+var toolsOverBudget = map[string]int{}
 
 // P13 and D68 (release plan 1.7; agent runs of Grok on 1.6.0): D68 moves
 // what the scenario skills knew into the registry, P13 shortens the long

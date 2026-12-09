@@ -20,16 +20,24 @@ import (
 
 const redisHost = "https://redis.api.cloud.ru"
 
+func redisClientForEngine(ctx context.Context, eng *engine.Engine) (*dbaas.Client, error) {
+	tok, err := eng.Auth.Token(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return dbaas.New(tok.Value, eng.Config.ProjectID, redisHost), nil
+}
+
 func (s *Registry) redisClientEng(ctx context.Context) (*dbaas.Client, *engine.Engine, error) {
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	tok, err := eng.Auth.Token(ctx)
+	cli, err := redisClientForEngine(ctx, eng)
 	if err != nil {
 		return nil, nil, err
 	}
-	return dbaas.New(tok.Value, eng.Config.ProjectID, redisHost), eng, nil
+	return cli, eng, nil
 }
 
 func (s *Registry) handleRedisList(ctx context.Context, args map[string]any) (string, bool) {
@@ -191,7 +199,7 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 			"MASTER_REPLICA — это мастер и две реплики. С одной подсетью все узлы будут в зоне %s. Для размещения в нескольких зонах нужна подсеть в каждой зоне, через evo это недоступно. Если кластер перейдёт в состояние FAILED, удалить его можно только в консоли Cloud.ru.", quoteCloud(zone))
 	}
 	preview := willPreview(engine.ResourceRedis, name, zone, willCreate,
-		[]string{"version_id", "type", "cpu", "memory_gb", "storage_gb", "shards", "hosts_per_shard", "subnet_id", "subnet_name"}, warn)
+		[]string{"version_id", "type", "specification_id", "cpu", "memory_gb", "storage_gb", "shards", "hosts_per_shard", "subnet_id", "subnet_name"}, warn)
 	if preview.Cost == nil {
 		preview.CostNote = i18n.T("This cluster is billable. A cost estimate is unavailable. See tariff_url for the Managed Redis rates.",
 			"Кластер платный. Оценка стоимости недоступна. Тариф Managed Redis указан в tariff_url.")

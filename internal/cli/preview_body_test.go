@@ -38,55 +38,20 @@ const (
 // (c); release plan 1.9, «Просроченные убывающие списки»): what stays is an
 // exception declared with a reason «Риск · 1.9» accepted.
 var bodyUnnamed = map[string]struct{ class, why string }{
+	"deploy interface_id": {unnamedNoise, "интерфейс созданной ВМ"},
+	"deploy name":         {unnamedNoise, "имя floating IP, которое evo даёт само"},
+	"deploy description":  {unnamedNoise, "подпись правила «evo: port N»"},
 
-	"deploy availability_zone_id": {unnamedNoise, "id зоны, которую превью называет по имени"},
-	"backup_restore action":       {unnamedNoise, "постоянное действие запроса (restore), не значение ресурса; принято «Риском», 203"},
-	"deploy interface_id":         {unnamedNoise, "интерфейс созданной ВМ"},
-	"deploy name":                 {unnamedNoise, "имя floating IP, которое evo даёт само"},
-	"deploy description":          {unnamedNoise, "подпись правила «evo: port N»"},
-	"deploy direction":            {unnamedNoise, "правило входящее"},
-	"deploy ether_type":           {unnamedNoise, "IPv4"},
-	"deploy ip_protocol":          {unnamedWork, "порты compose открываются только как TCP"},
-	"deploy port_range":           {unnamedNoise, "порты compose в форме API"},
-
-	"deploy_apply availability_zone_id": {unnamedNoise, "id зоны плана"},
-	"deploy_apply interface_id":         {unnamedNoise, "интерфейс созданной ВМ"},
-	"deploy_apply name":                 {unnamedNoise, "имя floating IP, которое evo даёт само"},
-
-	"disk_create availability_zone_id": {unnamedNoise, "id зоны, которую превью называет по имени"},
-	"disk_create size":                 {unnamedNoise, "size_gb в форме API"},
-	"disk_resize size":                 {unnamedNoise, "size_gb в форме API"},
-
-	"fip_attach interface_id": {unnamedNoise, "интерфейс ВМ, которую превью называет по имени"},
-	"fip_attach name":         {unnamedNoise, "имя адреса при привязке"},
-
-	"image_create availability_zones.availability_zone_id": {unnamedNoise, "id зоны, которую превью называет по имени"},
+	"deploy_apply interface_id": {unnamedNoise, "интерфейс созданной ВМ"},
+	"deploy_apply name":         {unnamedNoise, "имя floating IP, которое evo даёт само"},
 
 	"k8s_add_addon resolveMode": {unnamedNoise, "превью называет то же значение resolve_mode без префикса RESOLVE_CONFLICTS_MODE_; принято «Риском», 203"},
 
-	"k8s_add_nodepool machineConfiguration.flavorId": {unnamedNoise, "id flavor, который превью называет по имени, vCPU и RAM; принято «Риском», 203"},
-
-	"k8s_create controlPlaneConfiguration.sizingConfiguration.flavorId": {unnamedNoise, "id flavor мастеров, который превью называет по имени, vCPU и RAM; принято «Риском», 203"},
-	"k8s_create controlPlaneConfiguration.zones":                        {unnamedNoise, "id зоны, которую превью называет по имени; принято «Риском», 203"},
-
-	"lb_create rules.listeners.name":        {unnamedNoise, "имя listener, которое evo даёт само (lst-<порт>) из названного превью порта; принято «Риском», 294"},
-	"lb_create rules.listeners.target_port": {unnamedWork, "превью называет порт цели в listener («443→8443») и строкой target_port, по умолчанию он равен порту listener; принято «Риском», 294"},
-	"lb_create rules.name":                  {unnamedNoise, "имя правила, которое evo даёт само (rule-<имя>) из названного превью имени; принято «Риском», 294"},
-
-	"open_ports description": {unnamedNoise, "подпись правила"},
-	"open_ports direction":   {unnamedNoise, "правило входящее"},
-	"open_ports ether_type":  {unnamedNoise, "IPv4"},
-	"open_ports port_range":  {unnamedNoise, "порты в форме API"},
-
-	"provision availability_zone_id": {unnamedNoise, "id зоны, которую превью называет по имени"},
-	"provision interface_id":         {unnamedNoise, "интерфейс созданной ВМ"},
-	"provision name":                 {unnamedNoise, "имя floating IP, которое evo даёт само"},
+	"provision interface_id": {unnamedNoise, "интерфейс созданной ВМ"},
+	"provision name":         {unnamedNoise, "имя floating IP, которое evo даёт само"},
 
 	"secret_add_version payload": {unnamedSecret, "значение секрета; принято «Риском», 294"},
 	"secret_create payload":      {unnamedSecret, "значение секрета; принято «Риском», 294"},
-
-	"vpc_route_create nextHop.virtualMachine.interface.id":      {unnamedNoise, "интерфейс ВМ, которую превью называет по имени"},
-	"vpc_route_create nextHop.virtualMachine.virtualMachine.id": {unnamedNoise, "id ВМ, которую превью называет по имени"},
 }
 
 // bodyNamedAs are the values the preview names under the argument of the
@@ -122,6 +87,19 @@ var bodyNamedAs = map[string]string{
 	"open_ports remote_ip_prefix": "cidr",
 	"open_ports ip_protocol":      "protocol",
 	"deploy remote_ip_prefix":     "ports_source",
+
+	"deploy availability_zone_id":                               "id",
+	"deploy_apply availability_zone_id":                         "id",
+	"provision availability_zone_id":                            "id",
+	"disk_create availability_zone_id":                          "id",
+	"disk_create size":                                          "size_gb",
+	"disk_resize size":                                          "size_gb",
+	"image_create availability_zones.availability_zone_id":      "id",
+	"k8s_create controlPlaneConfiguration.zones":                "id",
+	"lb_create rules.listeners.name":                            "listener_name",
+	"lb_create rules.name":                                      "rule_name",
+	"vpc_route_create nextHop.virtualMachine.interface.id":      "next_hop_interface_id",
+	"vpc_route_create nextHop.virtualMachine.virtualMachine.id": "next_hop_vm_id",
 }
 
 // bodyUnnamedEverywhere are fields no preview names, one line for every

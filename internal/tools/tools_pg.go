@@ -1078,7 +1078,7 @@ func pgCreatePreview(cfg config.Config, will map[string]any) engine.CreatePrevie
 	name, _ := will["name"].(string)
 	p := engine.CreatePreview{Resource: engine.ResourcePGCluster, Name: name,
 		ProjectID: cfg.ProjectID, ProjectFrom: cfg.ProjectOrigin}
-	for _, k := range []string{"version", "cpu", "memory_gb", "storage_gb", "instances", "deployment_mode",
+	for _, k := range []string{"version", "specification_id", "cpu", "memory_gb", "storage_gb", "instances", "deployment_mode",
 		"subnet_id", "subnet_name", "initial_database", "backup_enabled", "backup_schedule", "backup_retention_days"} {
 		p.Add(k, will[k])
 	}
