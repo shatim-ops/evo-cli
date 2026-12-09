@@ -62,10 +62,11 @@ func (c noSubnetCloud) ListSubnets(context.Context, string) ([]*provision.Subnet
 	return c.subnets, nil
 }
 
-// Missing subnet in the target zone must carry a typed CodeNotFound CLIError
-// in every language so reason (NOT_FOUND) and CLI exit code (4) never diverge
-// between RU and EN.
-func TestResolve_NoSubnetInZone_TypedNotFoundInBothLanguages(t *testing.T) {
+// Missing subnet in the target zone must carry a typed CodeUsage CLIError
+// in every language so reason (USAGE) and CLI exit code (1) stay backward-
+// compatible with 1.9.2 and never diverge between RU and EN due to the
+// Russian "не найден" substring heuristic.
+func TestResolve_NoSubnetInZone_TypedUsageInBothLanguages(t *testing.T) {
 	prev := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prev) })
 
@@ -99,17 +100,20 @@ func TestResolve_NoSubnetInZone_TypedNotFoundInBothLanguages(t *testing.T) {
 					if !errors.As(err, &ce) {
 						t.Fatalf("Resolve(%s): expected *CLIError, got %T: %v", lang, err, err)
 					}
-					if ce.Code != clierrors.CodeNotFound {
-						t.Errorf("Resolve(%s): Code = %q, want %q", lang, ce.Code, clierrors.CodeNotFound)
+					if ce.Code != clierrors.CodeUsage {
+						t.Errorf("Resolve(%s): Code = %q, want %q", lang, ce.Code, clierrors.CodeUsage)
 					}
-					if got := clierrors.Reason(err); got != clierrors.CodeNotFound {
-						t.Errorf("Resolve(%s): Reason = %q, want %q", lang, got, clierrors.CodeNotFound)
+					if got := clierrors.Reason(err); got != clierrors.CodeUsage {
+						t.Errorf("Resolve(%s): Reason = %q, want %q", lang, got, clierrors.CodeUsage)
 					}
-					if got := clierrors.ExitCode(err); got != clierrors.ExitNotFound {
-						t.Errorf("Resolve(%s): ExitCode = %d, want %d", lang, got, clierrors.ExitNotFound)
+					if got := clierrors.ExitCode(err); got != clierrors.ExitGeneral {
+						t.Errorf("Resolve(%s): ExitCode = %d, want %d", lang, got, clierrors.ExitGeneral)
 					}
 					if !strings.Contains(ce.Message, "ru.AZ-1") {
 						t.Errorf("Resolve(%s): Message %q does not name zone ru.AZ-1", lang, ce.Message)
+					}
+					if lang == i18n.RU && !strings.Contains(ce.Message, "не найден") {
+						t.Errorf("Resolve(%s): Message %q expected to contain Russian substring %q", lang, ce.Message, "не найден")
 					}
 					if strings.TrimSpace(ce.Hint) == "" {
 						t.Errorf("Resolve(%s): empty Hint", lang)

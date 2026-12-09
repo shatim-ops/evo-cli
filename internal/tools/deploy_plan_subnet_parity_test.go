@@ -7,6 +7,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
@@ -23,16 +24,22 @@ func (noSubnetPlanCloud) ListSubnets(context.Context, string) ([]*provision.Subn
 	return nil, nil
 }
 
-// deploy_plan without a subnet in the target zone must report reason=NOT_FOUND
-// identically in Russian and English tool calls (previously EN fell back to
-// USAGE because "no subnet found" did not match "not found").
+// deploy_plan without a subnet in the target zone must report reason=USAGE
+// identically in Russian and English tool calls (preserving 1.9.2 contract and
+// ensuring the Russian "не найден" substring never flips reason to NOT_FOUND).
 func TestDeployPlan_NoSubnetInZone_ReasonParityRUEN(t *testing.T) {
 	prev := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prev) })
 
-	for _, lang := range []string{i18n.RU, i18n.EN} {
-		t.Run(lang, func(t *testing.T) {
-			i18n.SetLang(lang)
+	for _, tc := range []struct {
+		lang     string
+		wantText string
+	}{
+		{lang: i18n.RU, wantText: "не найдена подсеть"},
+		{lang: i18n.EN, wantText: "no subnet found"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
 			dir := t.TempDir()
 			cfg := config.Config{ProjectID: "proj-1", KeyID: "k", Secret: "s", Region: planZoneAZ1}
 			r := New(func(map[string]any) (*engine.Engine, error) {
@@ -56,19 +63,20 @@ func TestDeployPlan_NoSubnetInZone_ReasonParityRUEN(t *testing.T) {
 				"image":  "Ubuntu-24.04",
 			})
 			if !isErr {
-				t.Fatalf("deploy_plan(%s): expected error, got %s", lang, text)
+				t.Fatalf("deploy_plan(%s): expected error, got %s", tc.lang, text)
 			}
 			if m["status"] != "error" {
-				t.Errorf("deploy_plan(%s): status = %v, want error (%s)", lang, m["status"], text)
+				t.Errorf("deploy_plan(%s): status = %v, want error (%s)", tc.lang, m["status"], text)
 			}
-			if m["reason"] != clierrors.CodeNotFound {
-				t.Errorf("deploy_plan(%s): reason = %v, want %s (%s)", lang, m["reason"], clierrors.CodeNotFound, text)
+			if m["reason"] != clierrors.CodeUsage {
+				t.Errorf("deploy_plan(%s): reason = %v, want %s (%s)", tc.lang, m["reason"], clierrors.CodeUsage, text)
 			}
-			if msg, _ := m["error"].(string); msg == "" {
-				t.Errorf("deploy_plan(%s): empty error field (%s)", lang, text)
+			msg, _ := m["error"].(string)
+			if !strings.Contains(msg, tc.wantText) {
+				t.Errorf("deploy_plan(%s): error = %q, want substring %q (%s)", tc.lang, msg, tc.wantText, text)
 			}
 			if hint, _ := m["hint"].(string); hint == "" {
-				t.Errorf("deploy_plan(%s): empty hint field (%s)", lang, text)
+				t.Errorf("deploy_plan(%s): empty hint field (%s)", tc.lang, text)
 			}
 		})
 	}
