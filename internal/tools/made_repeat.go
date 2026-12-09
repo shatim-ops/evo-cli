@@ -412,6 +412,35 @@ func (r *Registry) savedNetworkOperation(ctx context.Context, group, id string) 
 			verify(mc)
 		}
 	}
+	if group == "vpc" {
+		delDir := networkDeleteDir(root)
+		delEntries, _ := os.ReadDir(delDir)
+		for _, entry := range delEntries {
+			if !madeName.MatchString(entry.Name()) || !entry.Type().IsRegular() {
+				continue
+			}
+			data, err := config.ReadFileNoFollow(filepath.Join(delDir, entry.Name()))
+			var mc madeCall
+			if err != nil || json.Unmarshal(data, &mc) != nil ||
+				mc.Tool != "vpc_route_create" || mc.DeleteOperation != id ||
+				mc.ID == "" || mc.Target == "" || mc.ProjectID == "" ||
+				entry.Name() != standaloneDeleteKey(mc.Tool, mc.ProjectID, mc.Target, mc.ID) ||
+				!r.admitRecordProject(mc.ProjectID) {
+				continue
+			}
+			candidate := mc.operationOwner()
+			eng, err := r.engineFor(withCallProject(ctx, candidate.project), nil)
+			if err != nil || eng == nil || projectscope.Canonical(eng.Config.ProjectID) != candidate.project ||
+				candidate.fingerprint == "" || !mc.sameNetworkMaker(eng) || !mc.deleting(eng) {
+				continue
+			}
+			if owner.project != "" && owner != candidate {
+				owner.conflict = true
+				continue
+			}
+			owner = candidate
+		}
+	}
 	for _, dir := range intent.Dirs(root) {
 		for _, in := range intent.Records(dir, r.admitRecordProject) {
 			if in.AcceptedOperation == id {

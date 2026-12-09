@@ -2058,3 +2058,312 @@ func TestNextStep_LostCreatePrivateDNSZoneKeepsPrivateTypeInNextArgs(t *testing.
 		t.Fatalf("private dns_zone_create lostCreate next_args missing type=private: %v\n%s", nextArgs, text)
 	}
 }
+
+// TestVpcRouteDelete_StandaloneOperationReceiptLifecycle verifies that a
+// standalone vpc_route_delete (no creation receipt in made/) which receives an
+// unfinished operation_id persists a signed receipt in intents/deleting/ so:
+//   - a repeat vpc_route_delete does not send a second DELETE and returns
+//     deleting -> vpc_operation with the original operation_id;
+//   - vpc_operation with done=true (success) retires the standalone receipt;
+//   - vpc_operation with done=true and error (deleteRefused) retires the
+//     standalone receipt so a subsequent vpc_route_delete can send a new DELETE;
+//   - already_deleted while the standalone operation is still done=false returns
+//     deleting with operation_id and keeps the receipt intact until completion.
+func TestVpcRouteDelete_StandaloneOperationReceiptLifecycle(t *testing.T) {
+	routeList := "/v1/vpcs/" + faultVPC + "/routes/static"
+
+	t.Run("repeat_pending_sends_one_delete_and_succeeds_via_vpc_operation", func(t *testing.T) {
+		const opID = "00000000-0000-4000-8000-00000000e101"
+		var mu sync.Mutex
+		deletes := 0
+		opGets := 0
+		opDone := false
+		api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+				fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+			case req.Method == http.MethodGet && req.URL.Path == routeList:
+				fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24"}]}`, resMine)
+			case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
+				deletes++
+				fmt.Fprintf(rec, `{"id":%q,"done":false,"resourceId":%q}`, opID, resMine)
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/operations/"+opID:
+				opGets++
+				fmt.Fprintf(rec, `{"id":%q,"done":%t,"resourceId":%q}`, opID, opDone, resMine)
+			default:
+				http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+			}
+			return rec.Result(), nil
+		})
+
+		r := waitingRegistry(t, api)
+		root, _ := r.stateDir()
+		delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
+
+		// First call: sends 1 DELETE and persists standalone receipt in deleting/.
+		m, text, isErr := callNamed(t, r, "vpc_route_delete", delArgs)
+		if isErr || deletes != 1 {
+			t.Fatalf("first vpc_route_delete: isErr=%v deletes=%d\n%s", isErr, deletes, text)
+		}
+		if madeFiles(t, r) != 0 {
+			t.Fatalf("standalone delete polluted made/: %d files", madeFiles(t, r))
+		}
+		if m["operation_id"] != opID {
+			t.Fatalf("first call operation_id = %v, want %q\n%s", m["operation_id"], opID, text)
+		}
+		assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", opID, true)
+		files, _ := filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json"))
+		if len(files) != 1 {
+			t.Fatalf("expected 1 standalone delete receipt in deleting/, got %v", files)
+		}
+
+		// Repeat call while operation is still done=false: MUST NOT send a second DELETE.
+		m, text, isErr = callNamed(t, r, "vpc_route_delete", delArgs)
+		if isErr {
+			t.Fatalf("repeat vpc_route_delete returned error: %s", text)
+		}
+		if deletes != 1 {
+			t.Fatalf("repeat vpc_route_delete sent %d DELETEs, want strictly 1\n%s", deletes, text)
+		}
+		if opGets == 0 {
+			t.Fatalf("repeat vpc_route_delete did not check operation %q before answering", opID)
+		}
+		if m["operation_id"] != opID {
+			t.Fatalf("repeat call operation_id = %v, want %q\n%s", m["operation_id"], opID, text)
+		}
+		assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", opID, true)
+		files, _ = filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json"))
+		if len(files) != 1 {
+			t.Fatalf("standalone delete receipt disappeared while operation still pending: %v", files)
+		}
+
+		// Once vpc_operation reports done=true (success), standalone receipt is deleted.
+		mu.Lock()
+		opDone = true
+		mu.Unlock()
+		if _, text, isErr := callNamed(t, r, "vpc_operation", map[string]any{"operation_id": opID}); isErr {
+			t.Fatalf("vpc_operation failed: %s", text)
+		}
+		files, _ = filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json"))
+		if len(files) != 0 {
+			t.Fatalf("standalone delete receipt stayed after vpc_operation done=true: %v", files)
+		}
+	})
+
+	t.Run("refused_via_vpc_operation_and_repeat_allows_new_delete", func(t *testing.T) {
+		const (
+			op1 = "00000000-0000-4000-8000-00000000e201"
+			op2 = "00000000-0000-4000-8000-00000000e202"
+			op3 = "00000000-0000-4000-8000-00000000e203"
+		)
+		var mu sync.Mutex
+		deletes := 0
+		op1Refused := false
+		op2Refused := false
+		api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+				fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+			case req.Method == http.MethodGet && req.URL.Path == routeList:
+				fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24"}]}`, resMine)
+			case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
+				deletes++
+				op := op1
+				if deletes == 2 {
+					op = op2
+				} else if deletes >= 3 {
+					op = op3
+				}
+				fmt.Fprintf(rec, `{"id":%q,"done":false,"resourceId":%q}`, op, resMine)
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/operations/"+op1:
+				if op1Refused {
+					fmt.Fprintf(rec, `{"id":%q,"done":true,"resourceId":%q,"error":{"code":9,"message":"route in use"}}`, op1, resMine)
+				} else {
+					fmt.Fprintf(rec, `{"id":%q,"done":false,"resourceId":%q}`, op1, resMine)
+				}
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/operations/"+op2:
+				if op2Refused {
+					fmt.Fprintf(rec, `{"id":%q,"done":true,"resourceId":%q,"error":{"code":9,"message":"route still busy"}}`, op2, resMine)
+				} else {
+					fmt.Fprintf(rec, `{"id":%q,"done":false,"resourceId":%q}`, op2, resMine)
+				}
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/operations/"+op3:
+				fmt.Fprintf(rec, `{"id":%q,"done":false,"resourceId":%q}`, op3, resMine)
+			default:
+				http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+			}
+			return rec.Result(), nil
+		})
+
+		r := waitingRegistry(t, api)
+		root, _ := r.stateDir()
+		delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
+
+		if _, text, isErr := callNamed(t, r, "vpc_route_delete", delArgs); isErr || deletes != 1 {
+			t.Fatalf("first vpc_route_delete: isErr=%v deletes=%d\n%s", isErr, deletes, text)
+		}
+		files, _ := filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json"))
+		if len(files) != 1 {
+			t.Fatalf("expected 1 standalone receipt after first DELETE, got %v", files)
+		}
+
+		// Operation 1 fails -> vpc_operation deletes the standalone receipt.
+		mu.Lock()
+		op1Refused = true
+		mu.Unlock()
+		if _, text, isErr := callNamed(t, r, "vpc_operation", map[string]any{"operation_id": op1}); isErr {
+			t.Fatalf("vpc_operation refused call failed: %s", text)
+		}
+		files, _ = filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json"))
+		if len(files) != 0 {
+			t.Fatalf("standalone receipt stayed after vpc_operation refused: %v", files)
+		}
+
+		// Retry after vpc_operation refusal sends a new DELETE (op2).
+		m, text, isErr := callNamed(t, r, "vpc_route_delete", delArgs)
+		if isErr || deletes != 2 || m["operation_id"] != op2 {
+			t.Fatalf("retry after vpc_operation refusal: isErr=%v deletes=%d op=%v\n%s", isErr, deletes, m["operation_id"], text)
+		}
+		assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", op2, true)
+
+		// Operation 2 fails -> direct repeat vpc_route_delete detects refusal,
+		// retires the old receipt, and sends a fresh DELETE (op3).
+		mu.Lock()
+		op2Refused = true
+		mu.Unlock()
+		m, text, isErr = callNamed(t, r, "vpc_route_delete", delArgs)
+		if isErr || deletes != 3 || m["operation_id"] != op3 {
+			t.Fatalf("direct retry after op2 refusal: isErr=%v deletes=%d op=%v\n%s", isErr, deletes, m["operation_id"], text)
+		}
+		assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", op3, true)
+	})
+
+	t.Run("already_deleted_while_operation_pending_keeps_receipt_and_returns_deleting", func(t *testing.T) {
+		const opID = "00000000-0000-4000-8000-00000000e301"
+		var mu sync.Mutex
+		deletes := 0
+		visible := true
+		opDone := false
+		api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+				fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+			case req.Method == http.MethodGet && req.URL.Path == routeList:
+				if visible {
+					fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24"}]}`, resMine)
+				} else {
+					io.WriteString(rec, `{"routes":[]}`)
+				}
+			case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
+				deletes++
+				fmt.Fprintf(rec, `{"id":%q,"done":false,"resourceId":%q}`, opID, resMine)
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/operations/"+opID:
+				fmt.Fprintf(rec, `{"id":%q,"done":%t,"resourceId":%q}`, opID, opDone, resMine)
+			default:
+				http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+			}
+			return rec.Result(), nil
+		})
+
+		r := waitingRegistry(t, api)
+		root, _ := r.stateDir()
+		delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
+
+		if _, text, isErr := callNamed(t, r, "vpc_route_delete", delArgs); isErr || deletes != 1 {
+			t.Fatalf("first vpc_route_delete: isErr=%v deletes=%d\n%s", isErr, deletes, text)
+		}
+
+		// Route disappears from list while operation is still in progress.
+		mu.Lock()
+		visible = false
+		mu.Unlock()
+
+		// vpc_routes reconciliation must NOT remove an operation-tracked standalone receipt.
+		if _, text, isErr := callNamed(t, r, "vpc_routes", map[string]any{"vpc_id": faultVPC}); isErr {
+			t.Fatalf("vpc_routes failed: %s", text)
+		}
+		files, _ := filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json"))
+		if len(files) != 1 {
+			t.Fatalf("vpc_routes prematurely removed operation-tracked standalone receipt: %v", files)
+		}
+
+		// already_deleted path checks the operation: still done=false -> returns deleting
+		// with operation_id and keeps the receipt intact.
+		m, text, isErr := callNamed(t, r, "vpc_route_delete", delArgs)
+		if isErr || deletes != 1 {
+			t.Fatalf("already_deleted while op pending: isErr=%v deletes=%d\n%s", isErr, deletes, text)
+		}
+		if m["operation_id"] != opID {
+			t.Fatalf("already_deleted while op pending operation_id = %v, want %q\n%s", m["operation_id"], opID, text)
+		}
+		assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", opID, true)
+		files, _ = filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json"))
+		if len(files) != 1 {
+			t.Fatalf("already_deleted prematurely removed standalone receipt while op pending: %v", files)
+		}
+
+		// Once operation finishes (done=true), already_deleted cleans up the receipt.
+		mu.Lock()
+		opDone = true
+		mu.Unlock()
+		m, text, isErr = callNamed(t, r, "vpc_route_delete", delArgs)
+		if isErr || m["status"] != "already_deleted" || deletes != 1 {
+			t.Fatalf("already_deleted after op done: isErr=%v status=%v deletes=%d\n%s", isErr, m["status"], deletes, text)
+		}
+		files, _ = filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json"))
+		if len(files) != 0 {
+			t.Fatalf("standalone receipt stayed after already_deleted with op done=true: %v", files)
+		}
+	})
+
+	t.Run("receipt_write_failure_with_operation_id_reports_vpc_operation_next_step", func(t *testing.T) {
+		const opID = "00000000-0000-4000-8000-00000000e401"
+		var deletes atomic.Int32
+		var root string
+		api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+				fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+			case req.Method == http.MethodGet && req.URL.Path == routeList:
+				fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24"}]}`, resMine)
+			case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
+				deletes.Add(1)
+				_ = os.RemoveAll(networkDeleteDir(root))
+				_ = os.WriteFile(networkDeleteDir(root), []byte("blocker"), 0o600)
+				fmt.Fprintf(rec, `{"id":%q,"done":false,"resourceId":%q}`, opID, resMine)
+			default:
+				http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+			}
+			return rec.Result(), nil
+		})
+
+		r := waitingRegistry(t, api)
+		root, _ = r.stateDir()
+		delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
+		m, text, isErr := callNamed(t, r, "vpc_route_delete", delArgs)
+		if !isErr || deletes.Load() != 1 {
+			t.Fatalf("expected explicit error after receipt write failure (isErr=%v deletes=%d)\n%s", isErr, deletes.Load(), text)
+		}
+		if m["status"] != "deleting" || m["route_id"] != resMine || m["operation_id"] != opID || m["warning"] == nil || m["next_tool"] != "vpc_operation" {
+			t.Fatalf("unexpected error payload after op_id receipt write failure: %s", text)
+		}
+		nextArgs, _ := m["next_args"].(map[string]any)
+		if nextArgs["operation_id"] != opID {
+			t.Fatalf("next_args missing operation_id %q: %v\n%s", opID, nextArgs, text)
+		}
+	})
+}
