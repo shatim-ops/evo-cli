@@ -270,16 +270,24 @@ func pickDBaaSSubnet(ctx context.Context, eng *engine.Engine, subnetArg string, 
 	return picked.ID, picked.Name, picked.AvailabilityZoneID, zoneName(picked.AvailabilityZoneID), nil
 }
 
+func kafkaClientForEngine(ctx context.Context, eng *engine.Engine) (*dbaas.Client, error) {
+	tok, err := eng.Auth.Token(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return dbaas.New(tok.Value, eng.Config.ProjectID, kafkaHost), nil
+}
+
 func (s *Registry) kafkaClientEng(ctx context.Context) (*dbaas.Client, *engine.Engine, error) {
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	tok, err := eng.Auth.Token(ctx)
+	cli, err := kafkaClientForEngine(ctx, eng)
 	if err != nil {
 		return nil, nil, err
 	}
-	return dbaas.New(tok.Value, eng.Config.ProjectID, kafkaHost), eng, nil
+	return cli, eng, nil
 }
 
 func kafkaQuery() url.Values {
@@ -451,7 +459,7 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 		"kafka_create создаёт ПЛАТНЫЙ кластер Managed Kafka (асинхронно, несколько минут)."),
 		"will_create": willCreate,
 		"preview": willPreview(engine.ResourceKafka, name, zone, willCreate,
-			[]string{"version_id", "cpu", "memory_gb", "storage_gib", "brokers", "subnet_id", "subnet_name", "ui_enabled",
+			[]string{"version_id", "specification_id", "cpu", "memory_gb", "storage_gib", "brokers", "subnet_id", "subnet_name", "ui_enabled",
 				"cruise_control_enabled", "cruise_control_rebalance_auto_enabled", "controllers"}, brokersNote)}
 	if brokersNote != "" {
 		out["warning"] = brokersNote

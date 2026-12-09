@@ -57,7 +57,7 @@ func TestVMCreatePreview_PriceFromAPI(t *testing.T) {
 	}
 	t.Logf("\n%s", errOut)
 	assertHas(t, errOut, []string{
-		"  цена:       ~1308.16 RUB в месяц, 1.79 в час (ВМ 1022.00 + диск 140.16 + floating IP 146.00), " +
+		"  цена:       ~1308.16 RUB в месяц, 1.79 в час (ВМ 1022.00, 1.4 в час + диск 140.16 + floating IP 146.00), " +
 			"по API расчёта цены Cloud.ru, а не счёт; без лицензии образа\n",
 		"  лицензия:   образ маркетплейса: лицензии в цене нет (API расчёта цены отвечает за образ 0)\n",
 	})
@@ -111,7 +111,7 @@ func TestVMCreatePreview_Price422FallsBack(t *testing.T) {
 		t.Fatalf("exit %d", code)
 	}
 	assertHas(t, out, []string{
-		"  cost:      ~1090.65 RUB/month (compute 712.92 + disk 228.40 + floating IP 149.33), evo rate-card estimate, not a bill\n",
+		"  cost:      ~1090.65 RUB/month (compute 712.92, 0.98/hour + disk 228.40 + floating IP 149.33), evo rate-card estimate, not a bill\n",
 		"  API price: none (HTTP 422: sku_list[1]: (sku_identifier: cannot be blank.).), the estimate is shown\n",
 	})
 }

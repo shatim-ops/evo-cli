@@ -22,6 +22,6 @@
 - `deploy` reaches the VM over SSH: outbound port 22 must be open from the machine evo runs on.
 - `deploy` refuses the compose file of another deployment of its directory; the VM is `evo-<project_name>`: the project name of evo's configuration, else the directory's name.
 - One `deploy` at a time in a directory: another answers `STATE_LOCKED`; wait for the first.
-- The defaults of `deploy_plan` (flavor, zone, image) come from evo's configuration; the plan names what it picked.
-- For `deploy_apply`, give the owner the relative `access_file` path when present. Over HTTP, supply the owner’s public SSH key in `deploy_plan` (`ssh_key` or an image public-key metadata field).
+- The defaults of `deploy_plan` (flavor, zone, image) come from evo's configuration; the plan names what it picked (`auto` sizes by `cpu`/`ram_gb`/`disk_gb`, `manual` takes `flavor`/`zone`/`image`/`disk_type`). With `compose_file`, Astra, Alt and RED OS are refused; required `image_metadata` from `image_get` must be supplied. Opening `ports` without `cidr` opens them to the whole internet in the zone's shared security group.
+- For `deploy_apply`, give the owner the relative `access_file` path when present. Over HTTP, supply the owner’s public SSH key in `deploy_plan` (`ssh_key` or an image public-key metadata field). `wait=false` returns `creating` at once; `wait=true` waits for VM start (may exceed the client's tool timeout).
 - `destroy` answers status `partial` (an error) when Cloud.ru accepted the deletion but did not confirm it, and over MCP `deleting` with `next_tool` when it still runs at ~45 s.
