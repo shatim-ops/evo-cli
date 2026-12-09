@@ -148,7 +148,7 @@ func (e *Engine) selectNetwork(ctx context.Context, projectID, zoneRef string) (
 		if others := zoneGroups(sgs, zoneID, n.ZoneName); len(others) > 1 && !provision.IsDefaultGroup(sgs[g], n.ZoneName) {
 			e.Printer.Warning(i18n.Tf("several security groups in zone %s (%s), none is the zone's default group: took %s; deploy opens the compose ports in it. Set security_group in .evo.yaml to choose",
 				"в зоне %s несколько групп безопасности (%s), группы по умолчанию среди них нет: взята %s, в ней deploy откроет порты compose. Выбрать другую — security_group в .evo.yaml",
-				zoneText(n.ZoneName, zoneID), strings.Join(others, ", "), sgs[g].Name))
+				zoneText(n.ZoneName, zoneID), quoted(others), strconv.Quote(sgs[g].Name)))
 		}
 		n.group, n.gateway = sgs[g], gateway
 	} else {
@@ -267,8 +267,9 @@ func (n *vmNetwork) warnGroupRules(ctx context.Context, e *Engine) {
 	}
 	gaps := provision.CheckVMGroupRules(rules, n.gateway)
 	if gaps.NoSSH {
-		e.Printer.Warning(provision.GroupNoSSHWarning(g.Name) + i18n.T(" (security_group in .evo.yaml); without SSH deploy cannot install Docker",
-			" (security_group в .evo.yaml); без SSH deploy не установит Docker"))
+		e.Printer.Warning(provision.GroupNoSSHWarning(g.Name))
+		e.Printer.Hint(i18n.T("Choose another group with security_group in .evo.yaml; without SSH deploy cannot install Docker.",
+			"Выбрать другую группу — security_group в .evo.yaml; без SSH deploy не установит Docker."))
 	}
 	if gaps.NoSystemEgress {
 		e.Printer.Warning(provision.GroupNoEgressWarning(g.Name))

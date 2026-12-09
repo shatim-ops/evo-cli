@@ -50,6 +50,33 @@ func (*hostileNetParityCloud) ListSecurityGroupRules(context.Context, string) ([
 	return nil, nil
 }
 
+type hostileDeployParityCloud struct{ provision.CloudAPI }
+
+func (hostileDeployParityCloud) ListSubnets(context.Context, string) ([]*provision.Subnet, error) {
+	empty := []any{}
+	return []*provision.Subnet{{
+		ID:                 "00000000-0000-0000-0000-0000000000d1",
+		Name:               hostileSubnetName,
+		AvailabilityZoneID: pvZone,
+		Default:            true,
+		DefaultGateway:     "10.0.0.1",
+		DNSServers:         &empty,
+	}}, nil
+}
+
+func (hostileDeployParityCloud) ListSecurityGroups(context.Context, string) ([]*provision.SecurityGroup, error) {
+	return []*provision.SecurityGroup{{
+		ID:                 "00000000-0000-0000-0000-0000000000c1",
+		Name:               hostileGroupName,
+		AvailabilityZoneID: pvZone,
+		Default:            true,
+	}}, nil
+}
+
+func (hostileDeployParityCloud) ListSecurityGroupRules(context.Context, string) ([]*provision.SGRule, error) {
+	return nil, nil
+}
+
 // TestNetworkWarnings_CLIMCPParity compares CLI and MCP warnings on a fake
 // cloud for all three network gaps (subnet without DNS, security group without
 // TCP 22 ingress, security group without system egress). Every surface must
@@ -114,6 +141,55 @@ func TestNetworkWarnings_CLIMCPParity(t *testing.T) {
 		return out
 	}
 
+	extractPrinterWarnings := func(text string) []string {
+		var out []string
+		for _, line := range strings.Split(text, "\n") {
+			for _, prefix := range []string{"Warning: ", "Предупреждение: "} {
+				if rest, ok := strings.CutPrefix(line, prefix); ok {
+					if strings.Contains(rest, "IGNORE") {
+						out = append(out, rest)
+					}
+					break
+				}
+			}
+		}
+		return out
+	}
+
+	extractJSONWarnings := func(text string) []string {
+		var out []string
+		for _, line := range strings.Split(text, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			var obj map[string]string
+			if err := json.Unmarshal([]byte(line), &obj); err == nil {
+				if w := obj["warning"]; strings.Contains(w, "IGNORE") {
+					out = append(out, w)
+				}
+			}
+		}
+		return out
+	}
+
+	withHostileDeployWorld := func(t *testing.T, lang string) {
+		t.Helper()
+		w, _ := withJSONWorld(t)
+		t.Setenv("EVO_LANG", lang)
+		i18n.SetLang(lang)
+		_, done := paritySetup["deploy"](t, w)
+		t.Cleanup(done)
+		baseFactory := toolEngine
+		toolEngine = func(opts map[string]any) (*engine.Engine, error) {
+			e, err := baseFactory(opts)
+			if err == nil {
+				e.Cloud = hostileDeployParityCloud{CloudAPI: e.Cloud}
+			}
+			return e, err
+		}
+	}
+
 	withHostileNet := func(t *testing.T) {
 		t.Helper()
 		setupCLI(t)
@@ -129,6 +205,7 @@ func TestNetworkWarnings_CLIMCPParity(t *testing.T) {
 	}
 
 	// 1. CLI vm create preview (EN and RU) — uses engine.NetworkCheck.lines().
+	var cliPreviewRU []string
 	for _, tc := range []struct {
 		name string
 		lang string
@@ -152,6 +229,9 @@ func TestNetworkWarnings_CLIMCPParity(t *testing.T) {
 			assertQuoted(t, tc.name, got)
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("%s: preview warnings = %q, want %q\nfull output:\n%s", tc.name, got, tc.want, errOut)
+			}
+			if tc.lang == i18n.RU {
+				cliPreviewRU = got
 			}
 		})
 	}
@@ -208,6 +288,7 @@ func TestNetworkWarnings_CLIMCPParity(t *testing.T) {
 	}
 
 	// 3. MCP provision and deploy_plan (stdio and HTTP) — exact parity with CLI.
+	var mcpProvWarnings []string
 	for _, transport := range []string{"stdio", "http"} {
 		t.Run("mcp-"+transport, func(t *testing.T) {
 			withHostileNet(t)
@@ -238,6 +319,7 @@ func TestNetworkWarnings_CLIMCPParity(t *testing.T) {
 			if len(cliJSONWarnings) > 0 && !slices.Equal(provWarnings, cliJSONWarnings) {
 				t.Errorf("mcp-%s provision warnings %q != CLI --json warnings %q", transport, provWarnings, cliJSONWarnings)
 			}
+			mcpProvWarnings = provWarnings
 
 			planReply := call("deploy_plan", map[string]any{
 				"name":           "web",
@@ -254,6 +336,76 @@ func TestNetworkWarnings_CLIMCPParity(t *testing.T) {
 			}
 			if !slices.Equal(planWarnings, provWarnings) {
 				t.Errorf("mcp-%s deploy_plan warnings %q != provision warnings %q", transport, planWarnings, provWarnings)
+			}
+		})
+	}
+
+	// 4. CLI evo deploy (EN text, RU text, --json) and MCP deploy — exact full-string
+	// parity of all three warnings (including SSH without appended suffix) in EN and RU.
+	for _, tc := range []struct {
+		name string
+		lang string
+		json bool
+		want []string
+	}{
+		{"cli-deploy-en", i18n.EN, false, wantEN},
+		{"cli-deploy-ru", i18n.RU, false, wantRU},
+		{"cli-deploy-json", i18n.RU, true, wantEN},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withHostileDeployWorld(t, tc.lang)
+			args := []string{"deploy", "--yes"}
+			if tc.json {
+				args = append([]string{"--json"}, args...)
+			}
+			code, out, errOut := runCLI(t, "", args...)
+			if code != 0 {
+				t.Fatalf("exit %d:\nstdout:\n%s\nstderr:\n%s", code, out, errOut)
+			}
+			var got []string
+			if tc.json {
+				got = extractJSONWarnings(errOut)
+			} else {
+				got = extractPrinterWarnings(errOut)
+			}
+			assertQuoted(t, tc.name, got)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("%s: deploy warnings = %q, want exact %q\nstderr:\n%s", tc.name, got, tc.want, errOut)
+			}
+			if tc.name == "cli-deploy-ru" && len(cliPreviewRU) > 0 && !slices.Equal(got, cliPreviewRU) {
+				t.Errorf("%s: deploy RU warnings %q != vm create preview RU warnings %q", tc.name, got, cliPreviewRU)
+			}
+			if tc.name == "cli-deploy-en" && len(mcpProvWarnings) > 0 && !slices.Equal(got, mcpProvWarnings) {
+				t.Errorf("%s: deploy EN warnings %q != MCP provision warnings %q", tc.name, got, mcpProvWarnings)
+			}
+			if tc.json && len(cliJSONWarnings) > 0 && !slices.Equal(got, cliJSONWarnings) {
+				t.Errorf("%s: deploy --json warnings %q != vm create --json warnings %q", tc.name, got, cliJSONWarnings)
+			}
+		})
+	}
+
+	for _, transport := range []string{"stdio", "http"} {
+		t.Run("mcp-deploy-"+transport, func(t *testing.T) {
+			withHostileDeployWorld(t, i18n.EN)
+			servers := parityServers(t)
+			call := func(tool string, args map[string]any) map[string]any {
+				if transport == "stdio" {
+					return stdioDetails(t, servers.stdio, tool, args)
+				}
+				return httpDetails(t, servers.http, tool, args)
+			}
+			reply := call("deploy", map[string]any{"confirmed": true})
+			if reply["status"] != "ok" {
+				t.Fatalf("mcp-%s deploy failed: %v", transport, reply)
+			}
+			logText, _ := reply["log"].(string)
+			got := extractPrinterWarnings(logText)
+			assertQuoted(t, "mcp-"+transport+"/deploy", got)
+			if !slices.Equal(got, wantEN) {
+				t.Errorf("mcp-%s deploy warnings = %q, want exact %q\nlog:\n%s", transport, got, wantEN, logText)
+			}
+			if len(mcpProvWarnings) > 0 && !slices.Equal(got, mcpProvWarnings) {
+				t.Errorf("mcp-%s deploy warnings %q != MCP provision warnings %q", transport, got, mcpProvWarnings)
 			}
 		})
 	}
