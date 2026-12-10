@@ -60,13 +60,18 @@ func TestDeployGateWarnsAboutSSHWhenPreviewTokenFails(t *testing.T) {
 			if err := e.previewNetwork(ctx, p, nil, nil, ""); err != nil {
 				t.Fatalf("previewNetwork: %v", err)
 			}
-			got := extractEngineWarnings(out.String())
-			want := []string{provision.GroupNoSSHWarning("web")}
+			fullOut := out.String()
+			wantMsg := provision.GroupNoSSHWarning("web")
+			got := extractEngineWarnings(fullOut)
+			want := []string{wantMsg}
 			if !slices.Equal(got, want) {
-				t.Fatalf("SSH warnings = %q, want exact %q\nfull output:\n%s", got, want, out.String())
+				t.Fatalf("SSH warnings = %q, want exact %q\nfull output:\n%s", got, want, fullOut)
 			}
-			if !strings.Contains(out.String(), "security_group") {
-				t.Errorf("missing separate deploy hint for security_group:\n%s", out.String())
+			if n := strings.Count(fullOut, wantMsg); n != 1 {
+				t.Fatalf("SSH warning count in full output = %d, want 1\nfull output:\n%s", n, fullOut)
+			}
+			if !strings.Contains(fullOut, "security_group") {
+				t.Errorf("missing separate deploy hint for security_group:\n%s", fullOut)
 			}
 		})
 	}
@@ -294,6 +299,11 @@ func TestResolveNetwork_GroupRulesWarning(t *testing.T) {
 				}
 				if !slices.Equal(got, want) {
 					t.Errorf("warnings = %q, want exact %q\nfull output:\n%s", got, want, out)
+				}
+				for _, lit := range []string{"TCP 22", "169.254.169.254/32"} {
+					if !strings.Contains(out, lit) {
+						t.Errorf("no %q in output:\n%s", lit, out)
+					}
 				}
 			})
 		}
