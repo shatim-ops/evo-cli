@@ -25,7 +25,7 @@ const SSHKeyAlgoDSA = "ssh-dss"
 // ssh.ParseAuthorizedKey) are skipped before inspecting the key type and blob.
 func IsUnsupportedDSAKey(line string, allowOptions bool) bool {
 	s := strings.TrimSpace(line)
-	if s == "" || strings.ContainsAny(s, "\r\n\x00") {
+	if s == "" || strings.HasPrefix(s, "#") || strings.ContainsAny(s, "\r\n\x00") {
 		return false
 	}
 	if isDSATypeAndBlob(s) {
@@ -41,13 +41,31 @@ func IsUnsupportedDSAKey(line string, allowOptions bool) bool {
 	return isDSATypeAndBlob(rest)
 }
 
-// LooksLikeSSHPublicKey reports whether s (or any non-empty line within it)
-// looks like an OpenSSH public key entry, including legacy ssh-dss (DSA) or
-// malformed/non-canonical keys, with or without leading authorized_keys options.
+// ContainsUnsupportedDSAKey reports whether s contains any non-empty,
+// non-comment line that is a well-formed OpenSSH public key using the removed
+// legacy DSA algorithm ("ssh-dss"). When allowOptions is true, leading
+// authorized_keys options are skipped on each line before checking the key.
+func ContainsUnsupportedDSAKey(s string, allowOptions bool) bool {
+	for _, line := range strings.Split(s, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if IsUnsupportedDSAKey(trimmed, allowOptions) {
+			return true
+		}
+	}
+	return false
+}
+
+// LooksLikeSSHPublicKey reports whether s (or any non-empty, non-comment line
+// within it) looks like an OpenSSH public key entry, including legacy ssh-dss
+// (DSA) or malformed/non-canonical keys, with or without leading
+// authorized_keys options.
 func LooksLikeSSHPublicKey(s string) bool {
 	for _, line := range strings.Split(s, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
 		if hasSSHKeyAlgoPrefix(trimmed) {
@@ -82,7 +100,7 @@ func RejectUnsupportedDSAValues(values map[string]string) error {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if IsUnsupportedDSAKey(values[k], true) {
+		if ContainsUnsupportedDSAKey(values[k], true) {
 			return ErrUnsupportedDSAMetadataField(k)
 		}
 	}

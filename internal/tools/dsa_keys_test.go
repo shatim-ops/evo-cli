@@ -5,8 +5,10 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +24,9 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // real1024DSAPubBlobB64 is a genuine 1024/160-bit RFC 4253 ssh-dss public key
@@ -452,17 +457,445 @@ func TestDeployPlanDelivery_LegacyDSAPlanRefusedAllModes(t *testing.T) {
 	}
 }
 
-// D134: keyName must never quote raw unparseable key blobs or canary comments.
+// D134: keyName must never quote raw unparseable key blobs or canary comments,
+// and must emit a safe localized label for unparseable and unsupported DSA keys.
 func TestKeyName_UnparseableNeverLeaksRawText(t *testing.T) {
 	const canary = "CANARY-KEYNAME-SECRET@example.test"
-	for _, bad := range []string{
-		images.SSHKeyAlgoDSA + " AAAABROKEN " + canary,
-		"ssh-ed25519 AAAABROKEN " + canary,
-		"garbage-line " + canary,
+	validDSA := testValidDSAKey(canary)
+
+	for _, lang := range []struct {
+		code        string
+		wantUnrecog string
+		wantDSA     string
+	}{
+		{code: i18n.EN, wantUnrecog: "unrecognized SSH public key", wantDSA: "unsupported ssh-dss (DSA) key"},
+		{code: i18n.RU, wantUnrecog: "нераспознанный публичный SSH-ключ", wantDSA: "неподдерживаемый ключ ssh-dss (DSA)"},
 	} {
-		got := keyName(bad)
-		if strings.Contains(got, canary) || strings.Contains(got, "AAAABROKEN") {
-			t.Errorf("keyName(%q) leaked raw text: %q", bad, got)
+		t.Run(lang.code, func(t *testing.T) {
+			prev := i18n.Lang()
+			i18n.SetLang(lang.code)
+			t.Cleanup(func() { i18n.SetLang(prev) })
+
+			for _, bad := range []string{
+				images.SSHKeyAlgoDSA + " AAAABROKEN " + canary,
+				"ssh-ed25519 AAAABROKEN " + canary,
+				"garbage-line " + canary,
+			} {
+				got := keyName(bad)
+				if got != lang.wantUnrecog {
+					t.Errorf("keyName(%q) = %q, want %q", bad, got, lang.wantUnrecog)
+				}
+				if strings.Contains(got, canary) || strings.Contains(got, "AAAABROKEN") {
+					t.Errorf("keyName(%q) leaked raw text: %q", bad, got)
+				}
+			}
+
+			gotDSA := keyName(validDSA)
+			if gotDSA != lang.wantDSA {
+				t.Errorf("keyName(validDSA) = %q, want %q", gotDSA, lang.wantDSA)
+			}
+			if strings.Contains(gotDSA, canary) || strings.Contains(gotDSA, real1024DSAPubBlobB64[:24]) {
+				t.Errorf("keyName(validDSA) leaked raw key or comment: %q", gotDSA)
+			}
+		})
+	}
+}
+
+type unavailableDetailsFaultCloud struct {
+	*faultCloud
+}
+
+func (c *unavailableDetailsFaultCloud) GetImage(context.Context, string) (*provision.ImageDetail, error) {
+	return nil, errors.New("image details temporarily unavailable")
+}
+
+type ubuntuMetaFaultCloud struct {
+	*faultCloud
+}
+
+func (c *ubuntuMetaFaultCloud) GetImage(context.Context, string) (*provision.ImageDetail, error) {
+	return &provision.ImageDetail{
+		ID:          faultImage,
+		Name:        "ubuntu-22.04",
+		DisplayName: "Ubuntu 22.04",
+		OS:          "linux",
+		MetadataFields: []provision.ImageMetadataField{
+			{Name: "name", FieldType: images.TypeLinuxLogin, DefaultValue: "user1", MandatoryGroup: "name"},
+			{Name: "public_key", FieldType: images.TypePublicKey, MandatoryGroup: "authentication"},
+			{Name: "linux_password", FieldType: images.TypeLinuxPassword, MandatoryGroup: "authentication", Sensitive: true},
+			{Name: "hostname", FieldType: images.TypeHostname, MandatoryGroup: "hostname"},
+		},
+	}, nil
+}
+
+type passwordDescriptionFaultCloud struct {
+	*faultCloud
+	lastCreateReq provision.CreateVMRequest
+}
+
+func (c *passwordDescriptionFaultCloud) GetImage(context.Context, string) (*provision.ImageDetail, error) {
+	return &provision.ImageDetail{
+		ID:          faultImage,
+		Name:        "ubuntu-22.04",
+		DisplayName: "Ubuntu 22.04",
+		OS:          "linux",
+		MetadataFields: []provision.ImageMetadataField{
+			{Name: "name", FieldType: images.TypeLinuxLogin, DefaultValue: "user1", MandatoryGroup: "name"},
+			{Name: "linux_password", FieldType: images.TypeLinuxPassword, MandatoryGroup: "authentication", Sensitive: true},
+			{Name: "hostname", FieldType: images.TypeHostname, MandatoryGroup: "hostname"},
+			{Name: "description", FieldType: images.TypeText},
+		},
+	}, nil
+}
+
+func (c *passwordDescriptionFaultCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	c.lastCreateReq = req
+	return c.faultCloud.CreateVM(ctx, req)
+}
+
+func countCallPrefix(calls []string, prefix string) int {
+	n := 0
+	for _, call := range calls {
+		if strings.HasPrefix(call, prefix) {
+			n++
 		}
 	}
+	return n
+}
+
+func newNamedImageRegistry(t *testing.T, cloud provision.CloudAPI, imageID, imageName string) (*Registry, string) {
+	t.Helper()
+	faultToolsIsolate(t)
+	dir := t.TempDir()
+	deployKey := testPubKey(t, "agent@evo")
+	r := New(func(map[string]any) (*engine.Engine, error) {
+		var buf bytes.Buffer
+		return &engine.Engine{
+			Config: config.Config{
+				ProjectID: faultProject,
+				Region:    faultZone,
+				ImageID:   imageID,
+				Image:     imageName,
+				Flavor:    "low-1-1",
+				DiskSize:  10,
+				KeyID:     "k",
+				Secret:    "s",
+			},
+			Auth:      staticToken{},
+			Cloud:     cloud,
+			Printer:   output.NewWithWriter(&buf, output.ModeText, false),
+			StateDir:  dir,
+			SSHKeyPEM: []byte("fake-key"),
+			SSHPubKey: deployKey,
+			Timings:   faultToolsTimings(),
+		}, nil
+	})
+	r.SetStateDir(dir)
+	return r, dir
+}
+
+// D134: provision must refuse explicit DSA keys BEFORE both consent branches:
+//  1. when the image is resolved by name but GetImage temporarily fails (BootImage == nil);
+//  2. when an unanswered lost floating IP receipt exists (must NOT return
+//     confirmation_required / read_tool=list_floating_ips and must NOT flip
+//     Answered from false to true).
+func TestProvision_DSA_BeforeConsent_UnavailableCatalogAndLostFIP(t *testing.T) {
+	dsaKey := testValidDSAKey("legacy@host")
+	dsaMultiline := "# legacy comment\n" + dsaKey
+	dsaNoPty := "no-pty " + dsaKey
+	edKey := testPubKey(t, "owner@host")
+
+	t.Run("boot_image_nil_dsa_refused_before_consent", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			key  string
+		}{
+			{"plain_dsa", dsaKey},
+			{"multiline_dsa", dsaMultiline},
+			{"no_pty_dsa", dsaNoPty},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := &faultCloud{}
+				cloud := &unavailableDetailsFaultCloud{faultCloud: base}
+				r, _ := newNamedImageRegistry(t, cloud, "", "ubuntu-22.04")
+
+				text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+					"name":           "web",
+					"image_metadata": map[string]any{"public_key": tc.key},
+				})
+				if !isErr {
+					t.Fatalf("expected error for DSA with BootImage==nil, got: %s", text)
+				}
+				resp := faultJSON(t, text)
+				if got, _ := resp["reason"].(string); got != clierrors.CodeConfigInvalid {
+					t.Fatalf("reason = %q, want %q (body: %s)", got, clierrors.CodeConfigInvalid, text)
+				}
+				if status, _ := resp["status"].(string); status == "confirmation_required" {
+					t.Fatalf("got confirmation_required for DSA with BootImage==nil: %s", text)
+				}
+				if errText, _ := resp["error"].(string); !strings.Contains(errText, "ssh-dss") || !strings.Contains(errText, "DSA") {
+					t.Errorf("error = %q, want ssh-dss (DSA)", errText)
+				}
+				calls := base.callLog()
+				if vms, fips := countCallPrefix(calls, "CreateVM"), countCallPrefix(calls, "CreateFloatingIP"); vms != 0 || fips != 0 {
+					t.Errorf("cloud writes on refused DSA: VM=%d FIP=%d (%v)", vms, fips, calls)
+				}
+			})
+		}
+
+		t.Run("positive_control_ed25519_reaches_confirmation", func(t *testing.T) {
+			base := &faultCloud{}
+			cloud := &unavailableDetailsFaultCloud{faultCloud: base}
+			r, _ := newNamedImageRegistry(t, cloud, "", "ubuntu-22.04")
+
+			text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+				"name":           "web",
+				"image_metadata": map[string]any{"public_key": edKey},
+			})
+			if !isErr {
+				t.Fatalf("expected confirmation_required (isErr=true), got: %s", text)
+			}
+			resp := faultJSON(t, text)
+			if status, _ := resp["status"].(string); status != "confirmation_required" {
+				t.Fatalf("status = %q, want confirmation_required (body: %s)", status, text)
+			}
+			calls := base.callLog()
+			if vms, fips := countCallPrefix(calls, "CreateVM"), countCallPrefix(calls, "CreateFloatingIP"); vms != 0 || fips != 0 {
+				t.Errorf("cloud writes on preview: VM=%d FIP=%d (%v)", vms, fips, calls)
+			}
+		})
+	})
+
+	for _, mode := range []struct {
+		name      string
+		bootImage bool
+	}{
+		{"lost_fip_receipt_with_boot_image", true},
+		{"lost_fip_receipt_with_boot_image_nil", false},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				key  string
+			}{
+				{"plain_dsa", dsaKey},
+				{"multiline_dsa", dsaMultiline},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					base := &faultCloud{}
+					var r *Registry
+					var dir string
+					if mode.bootImage {
+						r, dir = newNamedImageRegistry(t, &ubuntuMetaFaultCloud{faultCloud: base}, faultImage, "")
+					} else {
+						r, dir = newNamedImageRegistry(t, &unavailableDetailsFaultCloud{faultCloud: base}, "", "ubuntu-22.04")
+					}
+					mark := state.LostFloatingIP{
+						RequestedAt: time.Now().UTC(),
+						ProjectID:   faultProject,
+						VMName:      "web",
+						Name:        "web-fip",
+						Answered:    false,
+					}
+					if err := state.Write(state.DefaultPath(dir), &state.File{
+						Version:         1,
+						LostFloatingIPs: []state.LostFloatingIP{mark},
+					}); err != nil {
+						t.Fatal(err)
+					}
+
+					fipBefore := countCallPrefix(base.callLog(), "CreateFloatingIP")
+					text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+						"name":           "web",
+						"image_metadata": map[string]any{"public_key": tc.key},
+					})
+					if !isErr {
+						t.Fatalf("expected error for DSA with lost FIP receipt, got: %s", text)
+					}
+					resp := faultJSON(t, text)
+					if got, _ := resp["reason"].(string); got != clierrors.CodeConfigInvalid {
+						t.Fatalf("reason = %q, want %q (body: %s)", got, clierrors.CodeConfigInvalid, text)
+					}
+					if status, _ := resp["status"].(string); status == "confirmation_required" {
+						t.Fatalf("returned confirmation_required instead of CONFIG_INVALID: %s", text)
+					}
+					if _, hasInterrupted := resp["interrupted"]; hasInterrupted {
+						t.Fatalf("returned lost-FIP interrupted prompt on DSA refusal: %s", text)
+					}
+					sf, err := state.Read(state.DefaultPath(dir))
+					if err != nil {
+						t.Fatalf("state.Read: %v", err)
+					}
+					if len(sf.LostFloatingIPs) != 1 || sf.LostFloatingIPs[0].Answered {
+						t.Fatalf("lost FIP receipt mutated on DSA refusal: %+v (want Answered=false)", sf.LostFloatingIPs)
+					}
+					calls := base.callLog()
+					if vms := countCallPrefix(calls, "CreateVM"); vms != 0 {
+						t.Errorf("VM creates = %d, want 0 (%v)", vms, calls)
+					}
+					if fipDelta := countCallPrefix(calls, "CreateFloatingIP") - fipBefore; fipDelta != 0 {
+						t.Errorf("FIP creates delta = %d, want 0 (%v)", fipDelta, calls)
+					}
+				})
+			}
+
+			t.Run("positive_control_ed25519_still_asks_lost_fip", func(t *testing.T) {
+				base := &faultCloud{}
+				var r *Registry
+				var dir string
+				if mode.bootImage {
+					r, dir = newNamedImageRegistry(t, &ubuntuMetaFaultCloud{faultCloud: base}, faultImage, "")
+				} else {
+					r, dir = newNamedImageRegistry(t, &unavailableDetailsFaultCloud{faultCloud: base}, "", "ubuntu-22.04")
+				}
+				mark := state.LostFloatingIP{
+					RequestedAt: time.Now().UTC(),
+					ProjectID:   faultProject,
+					VMName:      "web",
+					Name:        "web-fip",
+					Answered:    false,
+				}
+				if err := state.Write(state.DefaultPath(dir), &state.File{
+					Version:         1,
+					LostFloatingIPs: []state.LostFloatingIP{mark},
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				text, _ := r.handlers["provision"](context.Background(), map[string]any{
+					"name":           "web",
+					"image_metadata": map[string]any{"public_key": edKey},
+				})
+				resp := faultJSON(t, text)
+				interrupted, _ := resp["interrupted"].(map[string]any)
+				if resp["status"] != "confirmation_required" || interrupted["read_tool"] != "list_floating_ips" {
+					t.Fatalf("expected lost-FIP confirmation_required for Ed25519, got: %s", text)
+				}
+			})
+		})
+	}
+}
+
+// D134: verified vs unverified image metadata schemas in deploy_plan / deploy_apply:
+//
+//	(a) When the image schema is verified (MetaSchemaVerified == true) with 0
+//	    public_key fields and a text field like "description", password-access
+//	    plans carrying "ssh-rsa migration guide" and "Migration guide for ssh-rsa"
+//	    must pass both deploy_plan and deploy_apply without false-positive
+//	    key-prefix heuristic rejection.
+//	(b) When the schema is unverified (MetaSchemaVerified == false), an explicit
+//	    DSA key (or corrupt ssh-dss line) in a non-standard field must still be
+//	    refused with CONFIG_INVALID before consent and with 0 cloud writes.
+func TestDeployPlanAndApply_VerifiedSchemaTextFieldWithSSHPrefix(t *testing.T) {
+	for _, desc := range []string{
+		"ssh-rsa migration guide",
+		"Migration guide for ssh-rsa",
+	} {
+		for _, mode := range []struct {
+			name     string
+			ctx      context.Context
+			withPass bool
+		}{
+			{"personal_generated_password", WithVMAccessMode(context.Background(), VMAccessPersonal), false},
+			{"local_caller_password", context.Background(), true},
+		} {
+			t.Run(mode.name+"/"+desc, func(t *testing.T) {
+				base := &faultCloud{imagePassword: true, noDial: true}
+				cloud := &passwordDescriptionFaultCloud{faultCloud: base}
+				r, dir := newNamedImageRegistry(t, cloud, faultImage, "")
+
+				metaArg := map[string]any{"description": desc}
+				if mode.withPass {
+					metaArg["linux_password"] = "Pass-1234567890!"
+				}
+				planText, isErr := r.handlers["deploy_plan"](mode.ctx, map[string]any{
+					"name":           "web",
+					"image_metadata": metaArg,
+				})
+				if isErr {
+					t.Fatalf("deploy_plan refused verified text description %q: %s", desc, planText)
+				}
+				planResp := faultJSON(t, planText)
+				planID, _ := planResp["plan_id"].(string)
+				if planID == "" {
+					t.Fatalf("missing plan_id: %s", planText)
+				}
+				saved, err := deployplan.Load(dir, planID)
+				if err != nil {
+					t.Fatalf("deployplan.Load: %v", err)
+				}
+				if !saved.MetaSchemaVerified {
+					t.Fatalf("expected MetaSchemaVerified=true, got false")
+				}
+				if len(saved.SSHKeyFields) != 0 {
+					t.Fatalf("expected 0 SSHKeyFields for password-only image, got %v", saved.SSHKeyFields)
+				}
+				if saved.MetaStatic["description"] != desc {
+					t.Fatalf("saved MetaStatic[description] = %q, want %q", saved.MetaStatic["description"], desc)
+				}
+
+				// Unconfirmed deploy_apply reaches confirmation_required (not CONFIG_INVALID).
+				previewText, isErr := r.handlers["deploy_apply"](mode.ctx, map[string]any{"plan_id": planID})
+				if !isErr {
+					t.Fatalf("expected confirmation_required, got: %s", previewText)
+				}
+				previewResp := faultJSON(t, previewText)
+				if status, _ := previewResp["status"].(string); status != "confirmation_required" {
+					t.Fatalf("unconfirmed deploy_apply status = %q (reason=%v), want confirmation_required (%s)", status, previewResp["reason"], previewText)
+				}
+
+				// Confirmed deploy_apply succeeds and sends description verbatim.
+				applyText, isErr := r.handlers["deploy_apply"](mode.ctx, map[string]any{"plan_id": planID, "confirmed": true})
+				if isErr {
+					t.Fatalf("confirmed deploy_apply failed for description %q: %s", desc, applyText)
+				}
+				if got := cloud.lastCreateReq.ImageMetadata["description"]; got != desc {
+					t.Errorf("CreateVM ImageMetadata[description] = %q, want %q", got, desc)
+				}
+			})
+		}
+	}
+
+	t.Run("unverified_schema_nonstandard_dsa_still_refused", func(t *testing.T) {
+		dsaKey := testValidDSAKey("legacy@host")
+		corruptDSA := images.SSHKeyAlgoDSA + " AAAABROKEN canary@host"
+		for _, tc := range []struct {
+			name   string
+			planID string
+			val    string
+		}{
+			{"valid_dsa", "plan-000000000901", dsaKey},
+			{"corrupt_dsa", "plan-000000000902", corruptDSA},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := &faultCloud{}
+				r, dir := newNamedImageRegistry(t, base, faultImage, "")
+				plan := faultPlan()
+				plan.PlanID = tc.planID
+				plan.MetaSchemaVerified = false
+				plan.SSHKeyFields = nil
+				plan.MetaStatic = map[string]string{
+					"name":             "user1",
+					"hostname":         "web",
+					"custom_admin_key": tc.val,
+				}
+				if err := deployplan.Save(dir, plan); err != nil {
+					t.Fatal(err)
+				}
+
+				text, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID})
+				if !isErr {
+					t.Fatalf("expected CONFIG_INVALID for unverified plan with %s, got: %s", tc.name, text)
+				}
+				resp := faultJSON(t, text)
+				if got, _ := resp["reason"].(string); got != clierrors.CodeConfigInvalid {
+					t.Fatalf("reason = %q, want %q (body: %s)", got, clierrors.CodeConfigInvalid, text)
+				}
+				calls := base.callLog()
+				if vms, fips := countCallPrefix(calls, "CreateVM"), countCallPrefix(calls, "CreateFloatingIP"); vms != 0 || fips != 0 {
+					t.Errorf("cloud writes on refused unverified plan: VM=%d FIP=%d (%v)", vms, fips, calls)
+				}
+			})
+		}
+	})
 }

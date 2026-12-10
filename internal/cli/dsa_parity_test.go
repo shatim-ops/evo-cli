@@ -424,8 +424,12 @@ func TestMCPDeploy_ComposeDSAInEvoYAML_RefusedBeforeConfirmationBothTransports(t
 	}{
 		{"dsa_plain", dsaKey, true},
 		{"dsa_no_pty", dsaNoPty, true},
+		{"dsa_multiline_comment", "# legacy key\n" + dsaKey, true},
+		{"dsa_multiline_mixed", edKey + "\n" + dsaKey, true},
+		{"dsa_multiline_no_pty", "# restricted legacy key\n" + dsaNoPty, true},
 		{"ed25519_plain", edKey, false},
 		{"ed25519_no_pty", edNoPty, false},
+		{"ed25519_multiline_no_pty", "# team keys\n" + edKey + "\n" + edNoPty, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w, fake := withJSONWorld(t)

@@ -522,10 +522,10 @@ func validateUnverifiedMetaKeys(meta map[string]string) error {
 			continue
 		}
 		isWellKnownKey := k == "public_key" || k == "ssh_key" || k == "ssh_public_key"
-		if !isWellKnownKey && !images.IsUnsupportedDSAKey(v, true) && !images.LooksLikeSSHPublicKey(v) {
+		if !isWellKnownKey && !images.ContainsUnsupportedDSAKey(v, true) && !images.LooksLikeSSHPublicKey(v) {
 			continue
 		}
-		if images.IsUnsupportedDSAKey(v, true) {
+		if images.ContainsUnsupportedDSAKey(v, true) {
 			return images.ErrUnsupportedDSAMetadataField(k)
 		}
 		if _, err := ParseOwnerPublicKey(v); err != nil {

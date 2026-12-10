@@ -2298,6 +2298,29 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		answer["message"] = i18n.Tf("provision finishes VM %s (%s), which an earlier call of this name left creating in this folder: no second VM is created; it waits for the VM, then gives it its public IP and ports. preview has the VM and its monthly cost.",
 			"provision доделывает ВМ %s (%s), которую прошлый вызов с этим именем оставил создаваться в этом каталоге: второй ВМ не будет; он дождётся ВМ и даст ей внешний IP и порты. В preview — ВМ и её цена в месяц.", quoteCloud(rec.VMID), status)
 	}
+	mode := vmAccessModeForConfig(ctx, eng.Config)
+	if vm == nil {
+		if img := preview.BootImage; img != nil {
+			_, filled, err := images.FillMetadata(img.MetadataFields, images.Inputs{KeyLater: true, ValidateOwnerKey: true, Hostname: "vm", Login: "user1", Values: metaValues})
+			if err != nil {
+				return nil, err
+			}
+			if err := requiredVMMetadata(filled); err != nil {
+				return nil, err
+			}
+			delivery, err := deliveryFor(mode, filled, len(filled.KeyFields) > 0, noPublicIP)
+			if err != nil {
+				return nil, err
+			}
+			if delivery == passwordFile {
+				if err := config.CheckVMAccess(); err != nil {
+					return nil, err
+				}
+			}
+		} else if err := images.RejectUnsupportedDSAValues(metaValues); err != nil {
+			return nil, err
+		}
+	}
 	// The address an earlier call of this name asked for with no answer,
 	// not listed now: the question, with or without consent — a person
 	// says whether to reserve another (D107; «Риск», conclusion 180, У2).
@@ -2305,25 +2328,6 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		project := firstNonEmptyStr(stringArg(args, "project_id"), eng.Config.ProjectID)
 		if ask := addressAsked(ctx, eng, project, stringArg(args, "name")); ask != nil {
 			return answered(s.addressQuestion(ctx, "provision", eng, ask, answer), false), nil
-		}
-	}
-	mode := vmAccessModeForConfig(ctx, eng.Config)
-	if img := preview.BootImage; vm == nil && img != nil {
-		_, filled, err := images.FillMetadata(img.MetadataFields, images.Inputs{KeyLater: true, ValidateOwnerKey: true, Hostname: "vm", Login: "user1", Values: metaValues})
-		if err != nil {
-			return nil, err
-		}
-		if err := requiredVMMetadata(filled); err != nil {
-			return nil, err
-		}
-		delivery, err := deliveryFor(mode, filled, len(filled.KeyFields) > 0, noPublicIP)
-		if err != nil {
-			return nil, err
-		}
-		if delivery == passwordFile {
-			if err := config.CheckVMAccess(); err != nil {
-				return nil, err
-			}
 		}
 	}
 	return &Plan{

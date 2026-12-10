@@ -275,7 +275,7 @@ func FillMetadata(fields []provision.ImageMetadataField, in Inputs) (map[string]
 					pub, _, options, _, err := ssh.ParseAuthorizedKey([]byte(key))
 					_, cert := pub.(*ssh.Certificate)
 					if err != nil || len(options) != 0 || cert || strings.ContainsAny(key, "\r\n\x00") {
-						if IsUnsupportedDSAKey(key, false) {
+						if ContainsUnsupportedDSAKey(v, true) {
 							return nil, res, ErrUnsupportedDSAMetadataField(f.Name)
 						}
 						return nil, res, clierrors.New(clierrors.CodeConfigInvalid,
@@ -284,7 +284,7 @@ func FillMetadata(fields []provision.ImageMetadataField, in Inputs) (map[string]
 								"Передайте в image_metadata.%[1]s (evo vm create: --meta %[1]s=…) один публичный ключ OpenSSH из файла .pub без опций authorized_keys (Ed25519, RSA или ECDSA; DSA/ssh-dss не поддерживается).", f.Name))
 					}
 					meta[f.Name] = key
-				} else if IsUnsupportedDSAKey(v, true) {
+				} else if ContainsUnsupportedDSAKey(v, true) {
 					return nil, res, ErrUnsupportedDSAMetadataField(f.Name)
 				}
 				res.CallerKey = true

@@ -286,6 +286,10 @@ func TestDeploy_ComposeImageMetadata_DSAKeyRefusedBeforeConsent(t *testing.T) {
 	_, clientPub := testEngineClientKey(t)
 	edKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(clientPub))) + " owner@host"
 	edWithNoPty := "no-pty " + edKey
+	dsaMultilineComment := "# legacy key\n" + dsaKey
+	dsaMultilineMixed := edKey + "\n" + dsaKey
+	dsaMultilineNoPty := "# restricted legacy key\n" + dsaWithNoPty
+	edMultiline := "# team keys\n" + edKey + "\n" + edWithNoPty
 
 	for _, tc := range []struct {
 		name string
@@ -293,6 +297,9 @@ func TestDeploy_ComposeImageMetadata_DSAKeyRefusedBeforeConsent(t *testing.T) {
 	}{
 		{"explicit DSA key in .evo.yaml refused before consent with 0 FIP and VM calls", dsaKey},
 		{"explicit DSA key with no-pty option in .evo.yaml refused before consent with 0 FIP and VM calls", dsaWithNoPty},
+		{"multiline comment plus DSA key in .evo.yaml refused before consent with 0 FIP and VM calls", dsaMultilineComment},
+		{"multiline Ed25519 plus DSA key in .evo.yaml refused before consent with 0 FIP and VM calls", dsaMultilineMixed},
+		{"multiline comment plus no-pty DSA key in .evo.yaml refused before consent with 0 FIP and VM calls", dsaMultilineNoPty},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cloud := catalogForDeploy()
@@ -346,6 +353,7 @@ func TestDeploy_ComposeImageMetadata_DSAKeyRefusedBeforeConsent(t *testing.T) {
 	}{
 		{"explicit Ed25519 key in .evo.yaml succeeds and stays in request metadata", edKey},
 		{"explicit Ed25519 key with no-pty in .evo.yaml succeeds and stays verbatim in CreateVM", edWithNoPty},
+		{"multiline Ed25519 keys with comment and no-pty stay verbatim byte-for-byte in CreateVM", edMultiline},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cloud := catalogForDeploy()
@@ -370,6 +378,81 @@ func TestDeploy_ComposeImageMetadata_DSAKeyRefusedBeforeConsent(t *testing.T) {
 			}
 		})
 	}
+}
+
+// D134: when image metadata details are temporarily unavailable in DeployPreview
+// (BootImage == nil after resolving the image by name), an explicit DSA key
+// (plain, with authorized_keys options, or multiline) in ImageMetadata must
+// still be refused with CONFIG_INVALID and got_preview=false (nil preview).
+func TestDeployPreview_UnavailableCatalog_DSARefusedBeforePreview(t *testing.T) {
+	dsaKey := images.SSHKeyAlgoDSA + " " + real1024DSAPubBlobB64 + " legacy@host"
+	dsaWithNoPty := "no-pty " + dsaKey
+	_, clientPub := testEngineClientKey(t)
+	edKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(clientPub))) + " owner@host"
+	edMultiline := "# team keys\n" + edKey + "\nno-pty " + edKey
+
+	newUnavailableCatalogEngine := func(t *testing.T, meta map[string]string) *Engine {
+		t.Helper()
+		cloud := catalogForDeploy()
+		cloud.getImageFn = func(context.Context, string) (*provision.ImageDetail, error) {
+			return nil, stderrors.New("image details temporarily unavailable")
+		}
+		eng, dir := newTestEngine(t, cloud, newMockDeployer())
+		opts := newDeployOpts(t, dir)
+		eng.Config.ComposeFile = opts.ComposeFile
+		eng.Config.ImageID = ""
+		eng.Config.Image = "Ubuntu-24.04"
+		eng.Config.ImageMetadata = meta
+		return eng
+	}
+
+	for _, tc := range []struct {
+		name string
+		key  string
+	}{
+		{"plain_dsa", dsaKey},
+		{"no_pty_dsa", dsaWithNoPty},
+		{"multiline_comment_dsa", "# legacy\n" + dsaKey},
+		{"multiline_ed25519_plus_no_pty_dsa", edKey + "\n" + dsaWithNoPty},
+	} {
+		t.Run("refuse_"+tc.name, func(t *testing.T) {
+			eng := newUnavailableCatalogEngine(t, map[string]string{"public_key": tc.key})
+			p, err := eng.DeployPreview(context.Background(), "")
+			if p != nil {
+				t.Fatalf("DeployPreview returned non-nil preview (got_preview=true) for DSA with BootImage==nil: %+v", p)
+			}
+			if err == nil {
+				t.Fatal("DeployPreview accepted DSA key when BootImage==nil")
+			}
+			if got := clerrors.Reason(err); got != clerrors.CodeConfigInvalid {
+				t.Fatalf("reason = %q, want %q (err: %v)", got, clerrors.CodeConfigInvalid, err)
+			}
+			var ce *clerrors.CLIError
+			if !stderrors.As(err, &ce) {
+				t.Fatalf("expected *CLIError, got %T", err)
+			}
+			if !strings.Contains(ce.Message, "ssh-dss") || !strings.Contains(ce.Message, "DSA") {
+				t.Errorf("message = %q, want ssh-dss (DSA)", ce.Message)
+			}
+			if !strings.Contains(ce.Hint, "ssh-keygen -t ed25519") {
+				t.Errorf("hint = %q, want Ed25519 guidance", ce.Hint)
+			}
+		})
+	}
+
+	t.Run("positive_control_ed25519_when_catalog_unavailable", func(t *testing.T) {
+		eng := newUnavailableCatalogEngine(t, map[string]string{"public_key": edMultiline})
+		p, err := eng.DeployPreview(context.Background(), "")
+		if err != nil {
+			t.Fatalf("DeployPreview unexpectedly refused Ed25519 with BootImage==nil: %v", err)
+		}
+		if p == nil {
+			t.Fatal("DeployPreview returned nil preview for Ed25519")
+		}
+		if p.BootImage != nil {
+			t.Fatalf("test setup error: expected BootImage==nil, got %+v", p.BootImage)
+		}
+	})
 }
 
 // LOW 3: Logs on a VM in transitional states ("starting", "rebooting") must NOT

@@ -1036,7 +1036,7 @@ func userKeyNames(keys []string) []any {
 // not parse is never quoted raw, to avoid leaking unparsed key material or
 // comments.
 func keyName(entry string) string {
-	if images.IsUnsupportedDSAKey(entry, true) {
+	if images.ContainsUnsupportedDSAKey(entry, true) {
 		return i18n.T("unsupported ssh-dss (DSA) key", "неподдерживаемый ключ ssh-dss (DSA)")
 	}
 	pub, comment, options, _, err := ssh.ParseAuthorizedKey([]byte(entry))
@@ -1064,7 +1064,7 @@ func validateSavedPlanKeys(eng *engine.Engine, plan *deployplan.Plan) error {
 		if val == "" {
 			return nil
 		}
-		if images.IsUnsupportedDSAKey(val, true) {
+		if images.ContainsUnsupportedDSAKey(val, true) {
 			return errPlanUnsupportedDSAKey(plan.PlanID)
 		}
 		if isEngineDeployKey(val) {
@@ -1104,13 +1104,13 @@ func validateSavedPlanKeys(eng *engine.Engine, plan *deployplan.Plan) error {
 		}
 	}
 	slices.Sort(keys)
-	scanAllKeyLike := !plan.MetaSchemaVerified || len(plan.SSHKeyFields) == 0
+	scanAllKeyLike := !plan.MetaSchemaVerified
 	for _, k := range keys {
 		v := plan.MetaStatic[k]
 		if v == "" {
 			continue
 		}
-		if images.IsUnsupportedDSAKey(v, true) {
+		if images.ContainsUnsupportedDSAKey(v, true) {
 			return errPlanUnsupportedDSAKey(plan.PlanID)
 		}
 		if scanAllKeyLike && images.LooksLikeSSHPublicKey(v) {

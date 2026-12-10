@@ -258,28 +258,45 @@ func TestFillMetadata_ValidateOwnerKey_DSAAndCorruptedAndEd25519(t *testing.T) {
 func TestFillMetadata_ComposeOptionsAndLooksLikeSSHPublicKey(t *testing.T) {
 	dsaKey := validDSAPublicKey("legacy@host")
 	dsaWithNoPty := "no-pty " + dsaKey
+	dsaMultilineComment := "# comment\n" + dsaKey
+	dsaMultilineMixed := validEd25519PublicKey(t, "first@host") + "\n" + dsaKey
+	dsaMultilineNoPtyCRLF := "# comment\r\n" + dsaWithNoPty + "\r\n"
+	dsaCommentedOut := "# comment\n# " + dsaKey
 	edKey := validEd25519PublicKey(t, "user@host")
 	edWithNoPty := "no-pty " + edKey
+	edMultiline := "# team keys\n" + edKey + "\n" + edWithNoPty
 
-	// Compose mode (ValidateOwnerKey=false): no-pty + Ed25519 stays verbatim;
-	// DSA (plain or with no-pty) is refused with CONFIG_INVALID.
-	inEd := inputs()
-	inEd.Values = map[string]string{"public_key": edWithNoPty}
-	meta, res, err := FillMetadata(ubuntu(), inEd)
-	if err != nil {
-		t.Fatalf("Compose no-pty Ed25519 rejected: %v", err)
-	}
-	if meta["public_key"] != edWithNoPty || !res.CallerKey {
-		t.Errorf("meta[public_key] = %q, want %q; CallerKey=%v", meta["public_key"], edWithNoPty, res.CallerKey)
+	// Compose mode (ValidateOwnerKey=false): single-line and multiline Ed25519
+	// (including comments and no-pty) stay verbatim byte-for-byte; any active
+	// DSA line (plain, with options, or multiline) is refused with CONFIG_INVALID.
+	for _, allowed := range []string{edWithNoPty, edMultiline, dsaCommentedOut} {
+		inEd := inputs()
+		inEd.Values = map[string]string{"public_key": allowed}
+		meta, res, err := FillMetadata(ubuntu(), inEd)
+		if err != nil {
+			t.Fatalf("Compose supported value (%q) rejected: %v", allowed, err)
+		}
+		if meta["public_key"] != allowed || !res.CallerKey {
+			t.Errorf("meta[public_key] = %q, want verbatim %q; CallerKey=%v", meta["public_key"], allowed, res.CallerKey)
+		}
 	}
 
-	for _, key := range []string{dsaKey, dsaWithNoPty} {
+	for _, key := range []string{dsaKey, dsaWithNoPty, dsaMultilineComment, dsaMultilineMixed, dsaMultilineNoPtyCRLF} {
 		inDSA := inputs()
 		inDSA.Values = map[string]string{"public_key": key}
 		_, _, err := FillMetadata(ubuntu(), inDSA)
 		if got := clierrors.Reason(err); got != clierrors.CodeConfigInvalid {
 			t.Fatalf("Compose DSA (%q) reason = %q, want %q (err: %v)", key, got, clierrors.CodeConfigInvalid, err)
 		}
+		if err := RejectUnsupportedDSAValues(map[string]string{"public_key": key}); clierrors.Reason(err) != clierrors.CodeConfigInvalid {
+			t.Fatalf("RejectUnsupportedDSAValues(%q) reason = %q, want %q", key, clierrors.Reason(err), clierrors.CodeConfigInvalid)
+		}
+	}
+	if err := RejectUnsupportedDSAValues(map[string]string{"public_key": edMultiline}); err != nil {
+		t.Fatalf("RejectUnsupportedDSAValues(edMultiline) = %v, want nil", err)
+	}
+	if IsUnsupportedDSAKey("# "+dsaKey, true) {
+		t.Errorf("IsUnsupportedDSAKey treated comment line as DSA key")
 	}
 
 	for _, tc := range []struct {
@@ -288,6 +305,9 @@ func TestFillMetadata_ComposeOptionsAndLooksLikeSSHPublicKey(t *testing.T) {
 	}{
 		{dsaKey, true},
 		{dsaWithNoPty, true},
+		{dsaMultilineComment, true},
+		{dsaMultilineMixed, true},
+		{dsaCommentedOut, false},
 		{"ssh-dss AAAA broken@canary", true},
 		{`no-pty,command="echo hi" ssh-dss AAAA broken@canary`, true},
 		{edKey, true},
@@ -296,6 +316,7 @@ func TestFillMetadata_ComposeOptionsAndLooksLikeSSHPublicKey(t *testing.T) {
 		{"ssh-rsa AAAA broken", true},
 		{"ecdsa-sha2-nistp256 AAAA broken", true},
 		{"ssh-ed25519-cert-v01@openssh.com AAAA", true},
+		{"Migration guide for ssh-rsa", false},
 		{"user1", false},
 		{"web-server-01", false},
 		{"ops@example.test", false},
