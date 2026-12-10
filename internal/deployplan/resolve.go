@@ -489,20 +489,6 @@ type accessResolution struct {
 	sensitiveFields    []string
 }
 
-func isKeyMetadataField(f provision.ImageMetadataField) bool {
-	if f.FieldType == images.TypePublicKey {
-		return true
-	}
-	if f.FieldType != "" && f.FieldType != images.TypeText {
-		return false
-	}
-	switch f.Name {
-	case "ssh_key", "public_key", "ssh_public_key":
-		return true
-	}
-	return false
-}
-
 // validateUnverifiedMetaKeys checks explicit image_metadata values when the
 // image schema could not be read: well-known key fields and any key-like value
 // (including legacy ssh-dss/DSA in non-standard field names) must be valid,
@@ -521,7 +507,7 @@ func validateUnverifiedMetaKeys(meta map[string]string) error {
 		if v == "" {
 			continue
 		}
-		isWellKnownKey := k == "public_key" || k == "ssh_key" || k == "ssh_public_key"
+		isWellKnownKey := images.IsKeyMetadataFieldName(k)
 		if !isWellKnownKey && !images.ContainsUnsupportedDSAKey(v, true) && !images.LooksLikeSSHPublicKey(v) {
 			continue
 		}
@@ -590,7 +576,7 @@ func resolveAccess(ctx context.Context, cloud provision.CloudAPI, imageID, hostn
 	res.sensitiveFields = filled.Sensitive
 	if filled.CallerKey {
 		for _, f := range detail.MetadataFields {
-			if isKeyMetadataField(f) {
+			if images.IsKeyMetadataField(f) {
 				if val, ok := static[f.Name]; ok && val != "" {
 					res.keyFields = append(res.keyFields, f.Name)
 					if res.keyFingerprint == "" {

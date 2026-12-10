@@ -1071,3 +1071,151 @@ func TestDeployPlanAndApply_VerifiedSchemaTextFieldWithDSAExample(t *testing.T) 
 		}
 	})
 }
+
+type publicKeyFieldTypeFaultCloud struct {
+	*faultCloud
+	fieldType string
+}
+
+func (c *publicKeyFieldTypeFaultCloud) GetImage(context.Context, string) (*provision.ImageDetail, error) {
+	return &provision.ImageDetail{
+		ID:          faultImage,
+		Name:        "ubuntu-22.04",
+		DisplayName: "Ubuntu 22.04",
+		OS:          "linux",
+		MetadataFields: []provision.ImageMetadataField{
+			{Name: "name", FieldType: images.TypeLinuxLogin, DefaultValue: "user1", MandatoryGroup: "name"},
+			{Name: "hostname", FieldType: images.TypeHostname, MandatoryGroup: "hostname"},
+			{Name: "linux_password", FieldType: images.TypeLinuxPassword, MandatoryGroup: "authentication", Sensitive: true},
+			{Name: "public_key", FieldType: c.fieldType, MandatoryGroup: "authentication"},
+		},
+	}, nil
+}
+
+// D134: cross-version saved plan compatibility and unified key-field classifier.
+//
+// An older planner version classified public_key under field_type "string" and
+// "email" as CallerMetaKey=true (via images.classify) while leaving
+// SSHKeyFields empty. All four legacy saved plan files (field_type = public_key,
+// text, string, email) carrying a DSA key in MetaStatic["public_key"] must fail
+// with CONFIG_INVALID before consent and with zero VM/FIP creations, and the
+// current planner must populate SSHKeyFields consistently across all four types.
+func TestDeployApply_LegacyPlannerVersionTransition_PublicKeyFieldTypes(t *testing.T) {
+	dsaExample := testValidDSAKey("legacy-transition@example.test")
+	edKey := testPubKey(t, "owner-transition@example.test")
+
+	cases := []struct {
+		fieldType          string
+		planID             string
+		legacySSHKeyFields []string
+	}{
+		{fieldType: images.TypePublicKey, planID: "plan-000000000921", legacySSHKeyFields: []string{"public_key"}},
+		{fieldType: images.TypeText, planID: "plan-000000000922", legacySSHKeyFields: []string{"public_key"}},
+		{fieldType: "string", planID: "plan-000000000923", legacySSHKeyFields: nil},
+		{fieldType: "email", planID: "plan-000000000924", legacySSHKeyFields: nil},
+	}
+
+	for _, tc := range cases {
+		t.Run("legacy_saved_plan_field_type_"+tc.fieldType, func(t *testing.T) {
+			for _, confirmed := range []bool{false, true} {
+				sub := "unconfirmed"
+				if confirmed {
+					sub = "confirmed"
+				}
+				t.Run(sub, func(t *testing.T) {
+					base := &faultCloud{}
+					cloud := &publicKeyFieldTypeFaultCloud{faultCloud: base, fieldType: tc.fieldType}
+					r, dir := newNamedImageRegistry(t, cloud, faultImage, "")
+
+					plan := faultPlan()
+					plan.PlanID = tc.planID
+					plan.MetaSchemaVerified = true
+					plan.CallerMetaKey = true
+					plan.CallerSSHKey = false
+					plan.PublicKey = ""
+					plan.SSHKeyFields = tc.legacySSHKeyFields
+					if len(tc.legacySSHKeyFields) > 0 {
+						plan.SSHKeyFingerprint = "SHA256:legacyDSAFingerprintPlaceholder"
+					} else {
+						plan.SSHKeyFingerprint = ""
+					}
+					plan.MetaFields = []string{"linux_password"}
+					plan.MetaStatic = map[string]string{
+						"name":       "user1",
+						"hostname":   "web",
+						"public_key": dsaExample,
+					}
+					if err := deployplan.Save(dir, plan); err != nil {
+						t.Fatal(err)
+					}
+
+					args := map[string]any{"plan_id": plan.PlanID}
+					if confirmed {
+						args["confirmed"] = true
+					}
+					text, isErr := r.handlers["deploy_apply"](context.Background(), args)
+					if !isErr {
+						t.Fatalf("field_type=%q confirmed=%v: expected CONFIG_INVALID, got: %s", tc.fieldType, confirmed, text)
+					}
+					resp := faultJSON(t, text)
+					if got, _ := resp["reason"].(string); got != clierrors.CodeConfigInvalid {
+						t.Fatalf("field_type=%q confirmed=%v: reason = %q, want %q (body: %s)", tc.fieldType, confirmed, got, clierrors.CodeConfigInvalid, text)
+					}
+					if status, _ := resp["status"].(string); status == "confirmation_required" {
+						t.Fatalf("field_type=%q confirmed=%v: got confirmation_required instead of CONFIG_INVALID (%s)", tc.fieldType, confirmed, text)
+					}
+					if errText, _ := resp["error"].(string); !strings.Contains(errText, "ssh-dss") {
+						t.Errorf("field_type=%q confirmed=%v: error = %q, want ssh-dss diagnostic", tc.fieldType, confirmed, errText)
+					}
+					calls := base.callLog()
+					if vms, fips := countCallPrefix(calls, "CreateVM"), countCallPrefix(calls, "CreateFloatingIP"); vms != 0 || fips != 0 {
+						t.Errorf("field_type=%q confirmed=%v: cloud writes on refused plan: VM=%d FIP=%d (%v)", tc.fieldType, confirmed, vms, fips, calls)
+					}
+				})
+			}
+		})
+
+		t.Run("current_planner_field_type_"+tc.fieldType, func(t *testing.T) {
+			base := &faultCloud{}
+			cloud := &publicKeyFieldTypeFaultCloud{faultCloud: base, fieldType: tc.fieldType}
+			r, dir := newNamedImageRegistry(t, cloud, faultImage, "")
+
+			// DSA key refused at deploy_plan with zero cloud writes.
+			dsaText, dsaErr := r.handlers["deploy_plan"](context.Background(), map[string]any{
+				"name":           "web",
+				"image_metadata": map[string]any{"public_key": dsaExample},
+			})
+			if !dsaErr {
+				t.Fatalf("field_type=%q: expected CONFIG_INVALID for DSA public_key, got: %s", tc.fieldType, dsaText)
+			}
+			dsaResp := faultJSON(t, dsaText)
+			if got, _ := dsaResp["reason"].(string); got != clierrors.CodeConfigInvalid {
+				t.Fatalf("field_type=%q: reason = %q, want %q (%s)", tc.fieldType, got, clierrors.CodeConfigInvalid, dsaText)
+			}
+
+			// Valid Ed25519 key populates SSHKeyFields=["public_key"] consistently across all 4 field types.
+			edText, edErr := r.handlers["deploy_plan"](context.Background(), map[string]any{
+				"name":           "web",
+				"image_metadata": map[string]any{"public_key": edKey},
+			})
+			if edErr {
+				t.Fatalf("field_type=%q: valid Ed25519 deploy_plan failed: %s", tc.fieldType, edText)
+			}
+			edResp := faultJSON(t, edText)
+			planID, _ := edResp["plan_id"].(string)
+			saved, err := deployplan.Load(dir, planID)
+			if err != nil {
+				t.Fatalf("deployplan.Load: %v", err)
+			}
+			if !saved.MetaSchemaVerified || !saved.CallerMetaKey {
+				t.Fatalf("field_type=%q: MetaSchemaVerified=%v CallerMetaKey=%v, want true/true", tc.fieldType, saved.MetaSchemaVerified, saved.CallerMetaKey)
+			}
+			if len(saved.SSHKeyFields) != 1 || saved.SSHKeyFields[0] != "public_key" {
+				t.Fatalf("field_type=%q: SSHKeyFields=%v, want [public_key]", tc.fieldType, saved.SSHKeyFields)
+			}
+			if saved.SSHKeyFingerprint != deployplan.KeyFingerprint(edKey) {
+				t.Fatalf("field_type=%q: SSHKeyFingerprint=%q, want %q", tc.fieldType, saved.SSHKeyFingerprint, deployplan.KeyFingerprint(edKey))
+			}
+		})
+	}
+}

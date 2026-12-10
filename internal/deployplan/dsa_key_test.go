@@ -5,10 +5,12 @@
 package deployplan
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"math/big"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -17,6 +19,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // real1024DSAPubBlobB64 is a genuine 1024/160-bit RFC 4253 ssh-dss public key
@@ -169,6 +172,61 @@ func TestValidateUnverifiedMetaKeys(t *testing.T) {
 				}
 			} else if err != nil {
 				t.Fatalf("unexpected error for %v: %v", tc.meta, err)
+			}
+		})
+	}
+}
+
+type keyFieldTypeCloud struct {
+	provision.CloudAPI
+	fieldType string
+}
+
+func (c *keyFieldTypeCloud) GetImage(context.Context, string) (*provision.ImageDetail, error) {
+	return &provision.ImageDetail{
+		ID:   "img-1",
+		Name: "ubuntu-22.04",
+		OS:   "linux",
+		MetadataFields: []provision.ImageMetadataField{
+			{Name: "name", FieldType: images.TypeLinuxLogin, DefaultValue: "user1", MandatoryGroup: "name"},
+			{Name: "hostname", FieldType: images.TypeHostname, MandatoryGroup: "hostname"},
+			{Name: "linux_password", FieldType: images.TypeLinuxPassword, MandatoryGroup: "authentication", Sensitive: true},
+			{Name: "public_key", FieldType: c.fieldType, MandatoryGroup: "authentication"},
+		},
+	}, nil
+}
+
+func TestResolveAccess_KeyFieldTypesPopulatesSSHKeyFieldsConsistently(t *testing.T) {
+	edKey := testValidEd25519Key(t, "owner@example.test")
+	dsaKey := testValidDSAKey("legacy@example.test")
+
+	for _, ft := range []string{images.TypePublicKey, images.TypeText, "string", "email"} {
+		t.Run("ed25519_"+ft, func(t *testing.T) {
+			cloud := &keyFieldTypeCloud{fieldType: ft}
+			res, readErr, refuse := resolveAccess(context.Background(), cloud, "img-1", "web", Params{
+				Meta: map[string]string{"public_key": edKey},
+			})
+			if readErr != nil || refuse != nil {
+				t.Fatalf("field_type=%q: readErr=%v refuse=%v", ft, readErr, refuse)
+			}
+			if !res.schemaVerified || !res.callerMetaKey {
+				t.Fatalf("field_type=%q: schemaVerified=%v callerMetaKey=%v, want true/true", ft, res.schemaVerified, res.callerMetaKey)
+			}
+			if !reflect.DeepEqual(res.keyFields, []string{"public_key"}) {
+				t.Fatalf("field_type=%q: keyFields=%v, want [public_key]", ft, res.keyFields)
+			}
+			if res.keyFingerprint != KeyFingerprint(edKey) {
+				t.Fatalf("field_type=%q: keyFingerprint=%q, want %q", ft, res.keyFingerprint, KeyFingerprint(edKey))
+			}
+		})
+
+		t.Run("dsa_"+ft, func(t *testing.T) {
+			cloud := &keyFieldTypeCloud{fieldType: ft}
+			_, _, refuse := resolveAccess(context.Background(), cloud, "img-1", "web", Params{
+				Meta: map[string]string{"public_key": dsaKey},
+			})
+			if got := clierrors.Reason(refuse); got != clierrors.CodeConfigInvalid {
+				t.Fatalf("field_type=%q: reason=%q, want %q (err=%v)", ft, got, clierrors.CodeConfigInvalid, refuse)
 			}
 		})
 	}

@@ -156,24 +156,40 @@ var loginPreference = []string{"name", "user", "username", "default_user"}
 // " authentication" with a leading space and mixed case.
 func NormGroup(g string) string { return strings.ToLower(strings.TrimSpace(g)) }
 
+func classifyField(f provision.ImageMetadataField) kind {
+	switch {
+	case statusFields[f.Name]:
+		return kindStatus
+	case f.FieldType == TypePlainPassword, f.FieldType == TypeFlag, f.FieldType == TypeInfo:
+		// plain_password is decided in classify; flags and info are only
+		// ever sent with their default or an explicit value.
+		return kindOther
+	default:
+		if k, ok := typedKinds[f.FieldType]; ok {
+			return k
+		}
+		return nameKinds[f.Name]
+	}
+}
+
+// IsKeyMetadataField reports whether f is classified as a public SSH key field
+// by FillMetadata (by field_type or, for non-special field types, by name).
+func IsKeyMetadataField(f provision.ImageMetadataField) bool {
+	return classifyField(f) == kindKey
+}
+
+// IsKeyMetadataFieldName reports whether name is a well-known public SSH key
+// metadata field name used by FillMetadata when field_type is not a dedicated
+// role type.
+func IsKeyMetadataFieldName(name string) bool {
+	return nameKinds[name] == kindKey
+}
+
 func classify(fields []provision.ImageMetadataField) []kind {
 	kinds := make([]kind, len(fields))
 	hasAccess := false
 	for i, f := range fields {
-		switch {
-		case statusFields[f.Name]:
-			kinds[i] = kindStatus
-			continue
-		case f.FieldType == TypePlainPassword, f.FieldType == TypeFlag, f.FieldType == TypeInfo:
-			// plain_password is decided below; flags and info are only
-			// ever sent with their default or an explicit value.
-		default:
-			if k, ok := typedKinds[f.FieldType]; ok {
-				kinds[i] = k
-			} else {
-				kinds[i] = nameKinds[f.Name]
-			}
-		}
+		kinds[i] = classifyField(f)
 		if kinds[i] == kindKey || kinds[i] == kindPassword {
 			hasAccess = true
 		}

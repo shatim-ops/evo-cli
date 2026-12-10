@@ -1081,9 +1081,36 @@ func validateSavedPlanKeys(eng *engine.Engine, plan *deployplan.Plan) error {
 	}
 
 	if plan.MetaSchemaVerified {
+		checked := make(map[string]bool, len(plan.SSHKeyFields))
 		for _, kf := range plan.SSHKeyFields {
+			checked[kf] = true
 			if err := checkKey(plan.MetaStatic[kf]); err != nil {
 				return err
+			}
+		}
+		// Earlier planner versions could set MetaSchemaVerified and CallerMetaKey
+		// while leaving SSHKeyFields empty for key-named fields declared with
+		// non-"text" field types (such as "string" or "email"). Always check
+		// well-known key field names (never plain text fields like description).
+		keyNames := make([]string, 0, len(plan.MetaStatic))
+		for k := range plan.MetaStatic {
+			if !checked[k] && images.IsKeyMetadataFieldName(k) {
+				keyNames = append(keyNames, k)
+			}
+		}
+		slices.Sort(keyNames)
+		for _, k := range keyNames {
+			v := plan.MetaStatic[k]
+			if v == "" {
+				continue
+			}
+			if images.ContainsUnsupportedDSAKey(v, true) {
+				return errPlanUnsupportedDSAKey(plan.PlanID)
+			}
+			if plan.CallerMetaKey {
+				if err := checkKey(v); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -1091,15 +1118,6 @@ func validateSavedPlanKeys(eng *engine.Engine, plan *deployplan.Plan) error {
 
 	checked := make(map[string]bool, len(plan.SSHKeyFields)+3)
 	for _, kf := range plan.SSHKeyFields {
-		checked[kf] = true
-		if err := checkKey(plan.MetaStatic[kf]); err != nil {
-			return err
-		}
-	}
-	for _, kf := range []string{"public_key", "ssh_key", "ssh_public_key"} {
-		if checked[kf] {
-			continue
-		}
 		checked[kf] = true
 		if err := checkKey(plan.MetaStatic[kf]); err != nil {
 			return err
@@ -1114,6 +1132,18 @@ func validateSavedPlanKeys(eng *engine.Engine, plan *deployplan.Plan) error {
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
+		if !images.IsKeyMetadataFieldName(k) {
+			continue
+		}
+		checked[k] = true
+		if err := checkKey(plan.MetaStatic[k]); err != nil {
+			return err
+		}
+	}
+	for _, k := range keys {
+		if checked[k] {
+			continue
+		}
 		v := plan.MetaStatic[k]
 		if v == "" {
 			continue

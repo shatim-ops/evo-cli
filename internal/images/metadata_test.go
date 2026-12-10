@@ -380,3 +380,50 @@ func TestFillMetadata_OnePasswordForAllPasswordFields(t *testing.T) {
 		t.Fatalf("passwords differ or empty: %q vs %q", meta["linux_password"], meta["root_password"])
 	}
 }
+
+func TestIsKeyMetadataField_MatchesClassify(t *testing.T) {
+	cases := []struct {
+		field provision.ImageMetadataField
+		want  bool
+	}{
+		{provision.ImageMetadataField{Name: "public_key", FieldType: TypePublicKey}, true},
+		{provision.ImageMetadataField{Name: "custom_key", FieldType: TypePublicKey}, true},
+		{provision.ImageMetadataField{Name: "public_key", FieldType: TypeText}, true},
+		{provision.ImageMetadataField{Name: "public_key", FieldType: "string"}, true},
+		{provision.ImageMetadataField{Name: "public_key", FieldType: "email"}, true},
+		{provision.ImageMetadataField{Name: "public_key", FieldType: ""}, true},
+		{provision.ImageMetadataField{Name: "ssh_key", FieldType: "string"}, true},
+		{provision.ImageMetadataField{Name: "ssh_public_key", FieldType: "email"}, true},
+		{provision.ImageMetadataField{Name: "public_key", FieldType: TypeFlag}, false},
+		{provision.ImageMetadataField{Name: "public_key", FieldType: TypeInfo}, false},
+		{provision.ImageMetadataField{Name: "public_key", FieldType: TypePlainPassword}, false},
+		{provision.ImageMetadataField{Name: "public_key", FieldType: TypeLinuxPassword}, false},
+		{provision.ImageMetadataField{Name: "public_key", FieldType: TypeHostname}, false},
+		{provision.ImageMetadataField{Name: "public_key", FieldType: TypeLinuxLogin}, false},
+		{provision.ImageMetadataField{Name: "description", FieldType: TypeText}, false},
+		{provision.ImageMetadataField{Name: "description", FieldType: "string"}, false},
+		{provision.ImageMetadataField{Name: "vmm_enabled", FieldType: TypePublicKey}, false},
+	}
+
+	for _, tc := range cases {
+		got := IsKeyMetadataField(tc.field)
+		if got != tc.want {
+			t.Errorf("IsKeyMetadataField(%+v) = %v, want %v", tc.field, got, tc.want)
+		}
+		kinds := classify([]provision.ImageMetadataField{tc.field})
+		if (kinds[0] == kindKey) != got {
+			t.Errorf("IsKeyMetadataField(%+v) = %v, classify kind = %v", tc.field, got, kinds[0])
+		}
+	}
+
+	for _, name := range []string{"public_key", "ssh_key", "ssh_public_key"} {
+		if !IsKeyMetadataFieldName(name) {
+			t.Errorf("IsKeyMetadataFieldName(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"description", "hostname", "linux_password", "name", ""} {
+		if IsKeyMetadataFieldName(name) {
+			t.Errorf("IsKeyMetadataFieldName(%q) = true, want false", name)
+		}
+	}
+}
