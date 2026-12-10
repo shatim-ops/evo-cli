@@ -44,15 +44,16 @@ var retroOutcomes = []string{"правило", "проверка", "бэклог
 var retroKnown = map[string]string{}
 
 var (
-	retroHeading    = regexp.MustCompile(`^### Ретро «([^»·]+?) · ([^»]+)» \(`)
-	retroRef        = regexp.MustCompile(`#\d+|\brun \d+|\bTest[A-Z]\w*`)
-	retroTest       = regexp.MustCompile(`\bTest[A-Z]\w*`)
-	retroOutcome    = regexp.MustCompile(`(?:Закрепить|Результат):\s*` + "`?" + `([\p{L}]+)`)
-	retroExample    = regexp.MustCompile(`пример, до (\d+\.\d+(?:\.\d+)?)`)
-	retroCount      = regexp.MustCompile("Ретро \\(`handoff/[^`]+-journal\\.md`\\): пунктов (\\d+) — правил (\\d+)[^,]*, проверок (\\d+), бэклог (\\d+), примеров (\\d+), повторов (\\d+), текстом (\\d+)")
-	retroNumber     = regexp.MustCompile(`\d`)
-	retroVersionPRs = regexp.MustCompile(`объём версии:\s*(\d+)\s*PR\b`)
-	handoffRangePRs = regexp.MustCompile("PR в диапазоне `[^`]+`:\\s*(\\d+)\\.")
+	retroHeading      = regexp.MustCompile(`^### Ретро «([^»·]+?) · ([^»]+)» \(`)
+	retroRef          = regexp.MustCompile(`#\d+|\brun \d+|\bTest[A-Z]\w*`)
+	retroTest         = regexp.MustCompile(`\bTest[A-Z]\w*`)
+	retroOutcome      = regexp.MustCompile(`(?:Закрепить|Результат):\s*` + "`?" + `([\p{L}]+)`)
+	retroExample      = regexp.MustCompile(`пример, до (\d+\.\d+(?:\.\d+)?)`)
+	retroCount        = regexp.MustCompile("Ретро \\(`handoff/[^`]+-journal\\.md`\\): пунктов (\\d+) — правил (\\d+)[^,]*, проверок (\\d+), бэклог (\\d+), примеров (\\d+), повторов (\\d+), текстом (\\d+)")
+	retroNumber       = regexp.MustCompile(`\d`)
+	retroVersionPRs   = regexp.MustCompile(`объём версии:\s*(\d+)\s*PR\b`)
+	retroCostEstimate = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:историческая\s+)?оценка:[^;.\n]*[^\p{L}](?:единиц\p{L}*|десятк\p{L}+|сот(?:ен|ни|ня|ням\p{L}*)|тысяч\p{L}*|миллион\p{L}*)\s+\p{L}+`)
+	handoffRangePRs   = regexp.MustCompile("PR в диапазоне `[^`]+`:\\s*(\\d+)\\.")
 )
 
 type retroItem struct {
@@ -155,12 +156,8 @@ func TestRetro_Rules(t *testing.T) {
 					flag(who+": R2 an outcome not in the list", fmt.Sprintf("%q in %q, want one of %v", o, it.text, retroOutcomes))
 				}
 				if strings.HasPrefix(it.kind, "Дороже") {
-					costText := it.text
-					if loc := retroOutcome.FindStringIndex(it.text); loc != nil {
-						costText = it.text[:loc[0]]
-					}
-					if !retroNumber.MatchString(costText) {
-						flag(who+": R2 a cost without a number", it.text)
+					if violation := retroCostViolation(it.text); violation != "" {
+						flag(who+": "+violation, it.text)
 					}
 				} else if !retroRef.MatchString(it.text) {
 					flag(who+": R2 an item without a reference", it.text)
@@ -255,6 +252,86 @@ func TestRetro_Rules(t *testing.T) {
 		if !found[k] {
 			t.Errorf("retroKnown names %q, which the journals no longer give: remove the line", k)
 		}
+	}
+}
+
+// retroCostViolation checks the R2 cost-metric requirement for a «Дороже …»
+// retro item (the part before «Закрепить:» / «Результат:»). A cost item needs
+// a number in its cost body; when it cites the release PR volume
+// («объём версии: N PR»), that volume alone does not satisfy R2 — the item
+// must also state an independent numeric cost or an explicit qualitative cost
+// estimate (e.g. «оценка: сотни тысяч токенов …»).
+func retroCostViolation(text string) string {
+	costText := text
+	if loc := retroOutcome.FindStringIndex(text); loc != nil {
+		costText = text[:loc[0]]
+	}
+	if !retroNumber.MatchString(costText) {
+		return "R2 a cost without a number"
+	}
+	if retroVersionPRs.MatchString(costText) {
+		costWithoutVolume := retroVersionPRs.ReplaceAllString(costText, "")
+		if !retroNumber.MatchString(costWithoutVolume) && !retroCostEstimate.MatchString(costWithoutVolume) {
+			return "R2 a cost cites only version PR volume without a cost metric or estimate"
+		}
+	}
+	return ""
+}
+
+func TestRetro_CostRule(t *testing.T) {
+	cases := []struct {
+		name    string
+		text    string
+		wantErr string
+	}{
+		{
+			name: "numeric cost",
+			text: "Дороже всего: время владельца — 3 вопроса из-за противоречий каналов. Результат: правило (#368).",
+		},
+		{
+			name: "historical estimate with 1.3.1 volume",
+			text: "Дороже всего: события PR — оценка: сотни тысяч токенов на сессию; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+		},
+		{
+			name: "historical estimate with 1.4.0 volume",
+			text: "Дороже всего: события PR и ожидание CI — историческая оценка: десятки пробуждений на PR; объём версии: 26 PR (метрики передачи). Результат: бэклог 1.5.",
+		},
+		{
+			name: "numeric cost plus version volume",
+			text: "Дороже всего: события PR — 9 PR за день; объём версии: 26 PR. Результат: бэклог 1.5.",
+		},
+		{
+			name:    "only version volume without estimate (1.3.1 mutant)",
+			text:    "Дороже всего: события PR — объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "only version volume without estimate (1.4.0 mutant)",
+			text:    "Дороже всего: события PR и ожидание CI — объём версии: 26 PR (метрики передачи). Результат: бэклог 1.5.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "vague non-quantitative estimate with version volume",
+			text:    "Дороже всего: события PR — оценка: дорого; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "estimate without any number",
+			text:    "Дороже всего: события PR — оценка: сотни тысяч токенов на сессию (передача). Результат: бэклог 1.4.0.",
+			wantErr: "R2 a cost without a number",
+		},
+		{
+			name:    "number only in outcome",
+			text:    "Дороже всего: время владельца — несколько вопросов. Результат: бэклог 1.4.0.",
+			wantErr: "R2 a cost without a number",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := retroCostViolation(tc.text); got != tc.wantErr {
+				t.Errorf("retroCostViolation(%q) = %q, want %q", tc.text, got, tc.wantErr)
+			}
+		})
 	}
 }
 
