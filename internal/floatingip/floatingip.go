@@ -104,6 +104,10 @@ func Reserve(ctx context.Context, cloud provision.CloudAPI, req provision.Create
 	}); ok {
 		err = checker.CheckFloatingIPResult(fip, err)
 	}
+	// Return the created floating IP as soon as its resource ID is known so
+	// callers record the ID and never send a second POST; callers that require
+	// an assigned public IP and attachment must verify IPAddress and binding
+	// before treating the network step as complete.
 	if err == nil && fip != nil && fip.ID != "" {
 		return fip, nil
 	}
@@ -349,19 +353,48 @@ func PeekSettle(fips []*provision.FloatingIP, sf *state.File, projectID, vmName,
 }
 
 // A cloud name can belong to someone else, including for a legacy mark.
+// When a receipt already records an ID, only that exact ID may match (never
+// falling back to name+Description). When no ID is recorded, the create
+// attempt marker must identify a single unique address of that name in fips
+// before checking own.
 func addressOfMark(fips []*provision.FloatingIP, m state.LostFloatingIP, own func(provision.FloatingIP) bool) *provision.FloatingIP {
 	if m.Attempt == "" && m.ID == "" {
 		return nil
 	}
-	return uniqueAddress(fips, m.Name, func(f provision.FloatingIP) bool {
-		if own != nil && !own(f) {
-			return false
-		}
-		if m.ID != "" {
-			return f.ID == m.ID
-		}
+	if m.ID != "" {
+		return uniqueAddress(fips, m.Name, func(f provision.FloatingIP) bool {
+			return f.ID == m.ID && (own == nil || own(f))
+		})
+	}
+	found := uniqueAddress(fips, m.Name, func(f provision.FloatingIP) bool {
 		return f.Description == m.Attempt
 	})
+	if found == nil || (own != nil && !own(*found)) {
+		return nil
+	}
+	return found
+}
+
+// ConfirmedByReceipt reports whether target is uniquely proved to have been
+// created by evo by one of receipts in projectID using the same strict
+// provenance rule as Settle and Release (addressOfMark):
+//   - A receipt with a known ID matches only that exact ID (a conflicting ID
+//     never falls back to name+Description).
+//   - A receipt without an ID requires a non-empty Attempt and a unique match
+//     in fips within projectID (an ambiguous marker confirms nothing).
+func ConfirmedByReceipt(fips []*provision.FloatingIP, target *provision.FloatingIP, receipts []state.LostFloatingIP, projectID string, own func(provision.FloatingIP) bool) bool {
+	if target == nil || target.ID == "" {
+		return false
+	}
+	for _, m := range receipts {
+		if projectID != "" && m.ProjectID != projectID {
+			continue
+		}
+		if matched := addressOfMark(fips, m, own); matched != nil && matched.ID == target.ID {
+			return true
+		}
+	}
+	return false
 }
 
 // Apply makes in f the change of the marks from before to after: a mark
@@ -422,8 +455,16 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 	marks := Of(sf, projectID, vmName, vmID)
 	var fips []*provision.FloatingIP
 	var listErr error
+	listed := false
+	ensureList := func() ([]*provision.FloatingIP, error) {
+		if !listed {
+			fips, listErr = cloud.ListFloatingIPs(ctx, projectID)
+			listed = true
+		}
+		return fips, listErr
+	}
 	if slices.ContainsFunc(marks, func(m state.LostFloatingIP) bool { return m.ID == "" }) {
-		fips, listErr = cloud.ListFloatingIPs(ctx, projectID)
+		ensureList()
 	}
 	err = listErr
 	for _, m := range marks {
@@ -441,6 +482,18 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 			}
 			m.ID = f.ID
 			Note(sf, m)
+		} else if m.Attempt != "" {
+			// If another address in the project carries this receipt's exact name
+			// and create attempt marker under a conflicting ID, keep both the
+			// address and the receipt without issuing DELETE.
+			if list, lerr := ensureList(); lerr == nil {
+				if slices.ContainsFunc(list, func(f *provision.FloatingIP) bool {
+					return f != nil && f.ID != "" && f.ID != m.ID && f.Name == m.Name && f.Description == m.Attempt
+				}) {
+					err = stderrors.Join(err, stderrors.New(i18n.Tf("floating IP %q: cloud address ID conflicts with receipt ID %q; address and receipt were kept", "floating IP %q: ID адреса в облаке расходится с ID %q в квитанции; адрес и квитанция сохранены", m.Name, m.ID)))
+					continue
+				}
+			}
 		}
 		if releaseErr := releaseVerified(ctx, cloud, m, vmID, keep); releaseErr != nil {
 			err = stderrors.Join(err, releaseErr)

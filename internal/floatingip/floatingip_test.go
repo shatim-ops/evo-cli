@@ -448,3 +448,47 @@ func TestFreeName_LongSequenceAndOrderIndependent(t *testing.T) {
 		t.Fatalf("FreeName(fwd=%q, rev=%q), want %q", gotFwd, gotRev, want)
 	}
 }
+
+func TestConfirmedByReceipt_StrictIDAndUniqueAttempt(t *testing.T) {
+	bound := json.RawMessage(`{"id":"vm-1"}`)
+	otherBound := json.RawMessage(`{"id":"vm-other"}`)
+
+	// 1. Conflicting known ID: receipt has ID "fip-known", target has ID "fip-other"
+	// with matching Name and Description -> must NOT confirm, and Release must do 0 DELETE and keep receipt.
+	targetOther := &provision.FloatingIP{ID: "fip-other", Name: "web-fip-r1", Description: "evo-fip-att", IPAddress: "203.0.113.10", State: "in_use", VM: bound}
+	receiptKnown := state.LostFloatingIP{ID: "fip-known", Name: "web-fip-r1", Attempt: "evo-fip-att", ProjectID: "p", VMName: "web", VMID: "vm-1"}
+	if ConfirmedByReceipt([]*provision.FloatingIP{targetOther}, targetOther, []state.LostFloatingIP{receiptKnown}, "p", FreeOrOf("vm-1")) {
+		t.Fatal("ConfirmedByReceipt matched target with conflicting known receipt ID")
+	}
+	sfConflict := &state.File{LostFloatingIPs: []state.LostFloatingIP{receiptKnown}}
+	cloudConflict := &fakeCloud{fips: []*provision.FloatingIP{targetOther}}
+	rel, _, err := Release(context.Background(), cloudConflict, sfConflict, "p", "web", "vm-1", "")
+	if err == nil || len(rel) != 0 || len(cloudConflict.deleted) != 0 || len(sfConflict.LostFloatingIPs) != 1 {
+		t.Fatalf("conflicting ID Release: rel=%v deleted=%v marks=%v err=%v; want 0 deleted and receipt kept", rel, cloudConflict.deleted, sfConflict.LostFloatingIPs, err)
+	}
+
+	// 2. Empty receipt ID with ambiguous marker (two distinct IDs with same Name and Attempt) -> 0 DELETE, not confirmed.
+	dupA := &provision.FloatingIP{ID: "fip-dup-a", Name: "web-fip-r1", Description: "evo-fip-dup", IPAddress: "203.0.113.11", State: "in_use", VM: bound}
+	dupB := &provision.FloatingIP{ID: "fip-dup-b", Name: "web-fip-r1", Description: "evo-fip-dup", IPAddress: "203.0.113.12", State: "in_use", VM: otherBound}
+	receiptNoID := state.LostFloatingIP{Name: "web-fip-r1", Attempt: "evo-fip-dup", ProjectID: "p", VMName: "web", VMID: "vm-1"}
+	if ConfirmedByReceipt([]*provision.FloatingIP{dupA, dupB}, dupA, []state.LostFloatingIP{receiptNoID}, "p", FreeOrOf("vm-1")) {
+		t.Fatal("ConfirmedByReceipt confirmed an ambiguous marker shared by two IDs")
+	}
+	sfAmb := &state.File{LostFloatingIPs: []state.LostFloatingIP{receiptNoID}}
+	cloudAmb := &fakeCloud{fips: []*provision.FloatingIP{dupA, dupB}}
+	rel, _, err = Release(context.Background(), cloudAmb, sfAmb, "p", "web", "vm-1", "")
+	if err == nil || len(rel) != 0 || len(cloudAmb.deleted) != 0 || len(sfAmb.LostFloatingIPs) != 1 {
+		t.Fatalf("ambiguous marker Release: rel=%v deleted=%v marks=%v err=%v; want 0 deleted and receipt kept", rel, cloudAmb.deleted, sfAmb.LostFloatingIPs, err)
+	}
+
+	// 3. Receipt from another project must not confirm target.
+	receiptOtherProj := state.LostFloatingIP{Name: "web-fip-r1", Attempt: "evo-fip-dup", ProjectID: "p-other", VMName: "web", VMID: "vm-1"}
+	if ConfirmedByReceipt([]*provision.FloatingIP{dupA}, dupA, []state.LostFloatingIP{receiptOtherProj}, "p", FreeOrOf("vm-1")) {
+		t.Fatal("ConfirmedByReceipt matched receipt from another project")
+	}
+
+	// 4. Unique match in allowed project confirms target.
+	if !ConfirmedByReceipt([]*provision.FloatingIP{dupA}, dupA, []state.LostFloatingIP{receiptNoID}, "p", FreeOrOf("vm-1")) {
+		t.Fatal("ConfirmedByReceipt rejected unique matching address in allowed project")
+	}
+}

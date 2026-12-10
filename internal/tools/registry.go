@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -106,9 +107,14 @@ type Registry struct {
 	jobLocks map[string]*sync.Mutex
 
 	// previewSigs binds a confirmed call to the dynamic names (generated VM
-	// or floating IP names) shown in the last preview for the same scope.
+	// or floating IP names) shown in the last preview for the same client/session
+	// and scope, bounded by TTL and max entries.
 	previewMu   sync.Mutex
-	previewSigs map[string]string
+	previewSigs map[string]previewSigEntry
+	// previewTTL overrides defaultPreviewSigTTL when positive (used in tests).
+	previewTTL time.Duration
+	// previewMax overrides defaultPreviewSigMax when positive (used in tests).
+	previewMax int
 
 	// readOnly: SetReadOnly was called; stack_status advances no stack,
 	// deploy_plan writes no deploy key and no plan.
@@ -159,34 +165,139 @@ func confirmedPreviewSig(ctx context.Context) (string, bool) {
 	return sig, ok && sig != ""
 }
 
-func (r *Registry) rememberPreviewSig(key, sig string) {
-	if key == "" || sig == "" {
-		return
-	}
-	r.previewMu.Lock()
-	if r.previewSigs == nil {
-		r.previewSigs = map[string]string{}
-	}
-	r.previewSigs[key] = sig
-	r.previewMu.Unlock()
+type clientScopeKey struct{}
+
+// WithClientScope tags ctx with a transport/session client identifier (such as
+// an HTTP MCP session ID or "stdio") so preview signatures stay isolated per
+// client/session in a shared Registry.
+func WithClientScope(ctx context.Context, scope string) context.Context {
+	return context.WithValue(ctx, clientScopeKey{}, scope)
 }
 
-func (r *Registry) lastPreviewSig(key string) (string, bool) {
+func clientScope(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if scope, ok := ctx.Value(clientScopeKey{}).(string); ok && scope != "" {
+		return scope
+	}
+	if callerOf(ctx) != nil {
+		return "cli"
+	}
+	return ""
+}
+
+const (
+	defaultPreviewSigTTL = 15 * time.Minute
+	defaultPreviewSigMax = 256
+)
+
+type previewSigEntry struct {
+	sig       string
+	expiresAt time.Time
+	lastUsed  time.Time
+}
+
+func (r *Registry) previewSigTTL() time.Duration {
+	if r.previewTTL > 0 {
+		return r.previewTTL
+	}
+	return defaultPreviewSigTTL
+}
+
+func (r *Registry) previewSigMax() int {
+	if r.previewMax > 0 {
+		return r.previewMax
+	}
+	return defaultPreviewSigMax
+}
+
+func scopedPreviewKey(ctx context.Context, key string) string {
 	if key == "" {
+		return ""
+	}
+	return clientScope(ctx) + "\x00" + key
+}
+
+func (r *Registry) rememberPreviewSig(ctx context.Context, key, sig string) {
+	fullKey := scopedPreviewKey(ctx, key)
+	if fullKey == "" || sig == "" {
+		return
+	}
+	now := clock.Now()
+	ttl := r.previewSigTTL()
+	limit := r.previewSigMax()
+	r.previewMu.Lock()
+	defer r.previewMu.Unlock()
+	if r.previewSigs == nil {
+		r.previewSigs = map[string]previewSigEntry{}
+	}
+	for k, e := range r.previewSigs {
+		if !now.Before(e.expiresAt) {
+			delete(r.previewSigs, k)
+		}
+	}
+	if _, exists := r.previewSigs[fullKey]; !exists && len(r.previewSigs) >= limit {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, e := range r.previewSigs {
+			if oldestKey == "" || e.lastUsed.Before(oldestTime) {
+				oldestKey, oldestTime = k, e.lastUsed
+			}
+		}
+		if oldestKey != "" {
+			delete(r.previewSigs, oldestKey)
+		}
+	}
+	r.previewSigs[fullKey] = previewSigEntry{
+		sig:       sig,
+		expiresAt: now.Add(ttl),
+		lastUsed:  now,
+	}
+}
+
+func (r *Registry) lastPreviewSig(ctx context.Context, key string) (string, bool) {
+	fullKey := scopedPreviewKey(ctx, key)
+	if fullKey == "" {
 		return "", false
 	}
+	now := clock.Now()
 	r.previewMu.Lock()
-	sig, ok := r.previewSigs[key]
-	r.previewMu.Unlock()
-	return sig, ok
+	defer r.previewMu.Unlock()
+	e, ok := r.previewSigs[fullKey]
+	if !ok {
+		return "", false
+	}
+	if !now.Before(e.expiresAt) {
+		delete(r.previewSigs, fullKey)
+		return "", false
+	}
+	return e.sig, true
 }
 
-func (r *Registry) forgetPreviewSig(key string) {
-	if key == "" {
+func (r *Registry) forgetPreviewSig(ctx context.Context, key string) {
+	fullKey := scopedPreviewKey(ctx, key)
+	if fullKey == "" {
 		return
 	}
 	r.previewMu.Lock()
-	delete(r.previewSigs, key)
+	delete(r.previewSigs, fullKey)
+	r.previewMu.Unlock()
+}
+
+// ForgetClientPreviewSigs drops all preview signatures owned by scope (for
+// example when an HTTP MCP session is explicitly deleted).
+func (r *Registry) ForgetClientPreviewSigs(scope string) {
+	if scope == "" {
+		return
+	}
+	prefix := scope + "\x00"
+	r.previewMu.Lock()
+	for k := range r.previewSigs {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.previewSigs, k)
+		}
+	}
 	r.previewMu.Unlock()
 }
 

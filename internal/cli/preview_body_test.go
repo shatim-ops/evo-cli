@@ -41,16 +41,16 @@ const (
 var bodyUnnamed = map[string]struct{ class, why string }{}
 
 // bodySecrets is a closed list of permanent security exceptions, not a list
-// of misses (D132): secret values must never appear in a preview, either in
+// of misses (D135): secret values must never appear in a preview, either in
 // base64 or decoded. Every entry must be reached by a write and verified
 // absent from the preview.
 var bodySecrets = map[string]string{
-	"secret_add_version payload": "значение секрета не может попадать в превью (D132)",
-	"secret_create payload":      "значение секрета не может попадать в превью (D132)",
+	"secret_add_version payload": "значение секрета не может попадать в превью (D135)",
+	"secret_create payload":      "значение секрета не может попадать в превью (D135)",
 }
 
 // bodyRuntimeGenerated is a closed list of permanent exceptions for values
-// that do not exist yet at preview time, not a list of misses (D132):
+// that do not exist yet at preview time, not a list of misses (D135):
 // post-create cloud IDs only — the new VM's primary interface_id and the
 // VM ID embedded in P6 SG rule labels, both issued by Cloud.ru only after
 // POST /vms. Each entry is restricted by match to its exact API write and
@@ -61,19 +61,19 @@ var bodyRuntimeGenerated = map[string]struct {
 	match func(write, value string) bool
 }{
 	"deploy interface_id": {
-		why:   "UUID основного интерфейса новой ВМ выдаётся облаком только после POST /vms (D132)",
+		why:   "UUID основного интерфейса новой ВМ выдаётся облаком только после POST /vms (D135)",
 		match: isFloatingIPWrite,
 	},
 	"deploy description": {
-		why:   "метка правила SG «evo: port <N> (vm <vmID>)» (P6) включает ID ВМ, которого нет до POST /vms (D132)",
+		why:   "метка правила SG «evo: port <N> (vm <vmID>)» (P6) включает ID ВМ, которого нет до POST /vms (D135)",
 		match: isDeploySGRuleLabel,
 	},
 	"deploy_apply interface_id": {
-		why:   "UUID основного интерфейса новой ВМ выдаётся облаком только после POST /vms (D132)",
+		why:   "UUID основного интерфейса новой ВМ выдаётся облаком только после POST /vms (D135)",
 		match: isFloatingIPWrite,
 	},
 	"provision interface_id": {
-		why:   "UUID основного интерфейса новой ВМ выдаётся облаком только после POST /vms (D132)",
+		why:   "UUID основного интерфейса новой ВМ выдаётся облаком только после POST /vms (D135)",
 		match: isFloatingIPWrite,
 	},
 }
@@ -270,19 +270,19 @@ func TestPreview_NamesWhatTheWriteSends(t *testing.T) {
 	for key, why := range bodySecrets {
 		switch {
 		case !seen[key]:
-			bad = append(bad, key+": in bodySecrets, but not sent: remove the line")
+			bad = append(bad, key+": in bodySecrets (D135), but not sent: remove the line")
 		case why == "":
-			bad = append(bad, key+": in bodySecrets without why")
+			bad = append(bad, key+": in bodySecrets (D135) without why")
 		}
 	}
 	for key, d := range bodyRuntimeGenerated {
 		switch {
 		case !seen[key]:
-			bad = append(bad, key+": in bodyRuntimeGenerated, but sent named or not sent: remove the line")
+			bad = append(bad, key+": in bodyRuntimeGenerated (D135), but sent named or not sent: remove the line")
 		case d.why == "":
-			bad = append(bad, key+": in bodyRuntimeGenerated without why")
+			bad = append(bad, key+": in bodyRuntimeGenerated (D135) without why")
 		case d.match == nil:
-			bad = append(bad, key+": in bodyRuntimeGenerated without match")
+			bad = append(bad, key+": in bodyRuntimeGenerated (D135) without match")
 		}
 	}
 	for key := range bodyNamedAs {
@@ -442,41 +442,41 @@ func isDeploySGRuleLabel(write, value string) bool {
 	return hasSuffix && sgID != "" && !strings.Contains(sgID, "/")
 }
 
-func TestPreviewBody_RuntimeMatch(t *testing.T) {
+func TestPreviewBody_D135RuntimeMatch(t *testing.T) {
 	if !isFloatingIPWrite(fipCreateWrite+"project_id=p {}", parityNIC) {
-		t.Fatal("expected floating IP create write with fixture primary NIC to match")
+		t.Fatal("D135: expected floating IP create write with fixture primary NIC to match")
 	}
 	if !isFloatingIPWrite("PUT compute.api.cloud.ru/api/v1/floating-ips/"+parityVM+"? {}", parityNIC) {
-		t.Fatal("expected floating IP attach write with fixture FIP and primary NIC to match")
+		t.Fatal("D135: expected floating IP attach write with fixture FIP and primary NIC to match")
 	}
 	if isFloatingIPWrite(fipCreateWrite+"project_id=p {}", "00000000-0000-4000-8000-000000000999") {
-		t.Fatal("unrelated NIC must not match floating IP interface_id exception")
+		t.Fatal("D135: unrelated NIC must not match floating IP interface_id exception")
 	}
 	if isFloatingIPWrite("PUT compute.api.cloud.ru/api/v1/floating-ips/"+parityVM+"/extra? {}", parityNIC) {
-		t.Fatal("PUT with extra path segment must not match floating IP interface_id exception")
+		t.Fatal("D135: PUT with extra path segment must not match floating IP interface_id exception")
 	}
 	if isFloatingIPWrite("PUT compute.api.cloud.ru/api/v1/floating-ips/00000000-0000-4000-8000-000000000999? {}", parityNIC) {
-		t.Fatal("PUT to unrelated FIP ID must not match floating IP interface_id exception")
+		t.Fatal("D135: PUT to unrelated FIP ID must not match floating IP interface_id exception")
 	}
 	if isFloatingIPWrite("POST compute.api.cloud.ru/api/v1.1/vms? {}", parityNIC) {
-		t.Fatal("VM create write must not match floating IP interface_id exception")
+		t.Fatal("D135: VM create write must not match floating IP interface_id exception")
 	}
 
 	sgWrite := "POST compute.api.cloud.ru/api/v1/security-groups/sg-1/rules?project_id=p {}"
 	if !isDeploySGRuleLabel(sgWrite, sgrules.RuleLabel("80", parityVM)) {
-		t.Fatal("expected P6 SG rule label for fixture VM and port 80 to match")
+		t.Fatal("D135: expected P6 SG rule label for fixture VM and port 80 to match")
 	}
 	if isDeploySGRuleLabel(sgWrite, sgrules.RuleLabel("80", "00000000-0000-4000-8000-000000000999")) {
-		t.Fatal("SG rule label with unrelated VM ID must not match")
+		t.Fatal("D135: SG rule label with unrelated VM ID must not match")
 	}
 	if isDeploySGRuleLabel(sgWrite, sgrules.RuleLabel("443", parityVM)) {
-		t.Fatal("SG rule label with unexpected port must not match")
+		t.Fatal("D135: SG rule label with unexpected port must not match")
 	}
 	if isDeploySGRuleLabel("POST compute.api.cloud.ru/api/v1/security-groups/sg-1/extra/rules?project_id=p {}", sgrules.RuleLabel("80", parityVM)) {
-		t.Fatal("SG write with extra path segment must not match")
+		t.Fatal("D135: SG write with extra path segment must not match")
 	}
 	if isDeploySGRuleLabel(sgWrite, "opened via open_ports") ||
 		isDeploySGRuleLabel(fipCreateWrite+"project_id=p {}", sgrules.RuleLabel("80", parityVM)) {
-		t.Fatal("non-label description or non-SG write must not match")
+		t.Fatal("D135: non-label description or non-SG write must not match")
 	}
 }

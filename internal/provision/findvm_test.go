@@ -111,3 +111,32 @@ func TestVMCreationDescriptionIsUsedOnlyForRecovery(t *testing.T) {
 		t.Fatal("VM output exported its cloud description")
 	}
 }
+
+func TestIsNameConflictBody(t *testing.T) {
+	conflict := func(status int, body string) error {
+		return clierrors.Wrap(clierrors.CodeAPIError, "conflict", "", &StatusError{Status: status, Body: body})
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"explicit_name_already_exists", conflict(409, "floating_ip_with_this_name_already_exists"), true},
+		{"explicit_name_taken", conflict(409, `{"code":"name_taken","message":"name already in use"}`), true},
+		{"explicit_duplicate_name", conflict(409, "duplicate_name"), true},
+		{"explicit_russian_name_taken", conflict(409, "Ресурс с таким именем уже существует"), true},
+		{"duplicate_address_not_name", conflict(409, "duplicate address"), false},
+		{"duplicate_quota_not_name", conflict(409, "duplicate quota"), false},
+		{"duplicate_port_not_name", conflict(409, "duplicate port"), false},
+		{"bare_already_exists_not_name", conflict(409, "already exists"), false},
+		{"quota_already_exists_not_name", conflict(409, "quota already exists"), false},
+		{"state_conflict_not_name", conflict(409, "resource_state_conflict"), false},
+		{"non_409_status", conflict(422, "name_taken"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsNameConflictBody(tc.err); got != tc.want {
+				t.Errorf("IsNameConflictBody(%q) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}

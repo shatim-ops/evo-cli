@@ -95,24 +95,6 @@ func releaseTargetAddresses(ctx context.Context, eng *engine.Engine, rec state.D
 	return released, missing, floatingip.ReceiptIDs(remaining), errors.Join(err, saveErr)
 }
 
-// confirmedReceiptFIP reports whether f is proved to have been created by evo
-// via a local creation receipt (matching its recorded ID or its unique create
-// attempt marker in Description).
-func confirmedReceiptFIP(f *provision.FloatingIP, receipts []state.LostFloatingIP) bool {
-	if f == nil || f.ID == "" {
-		return false
-	}
-	for _, m := range receipts {
-		if m.ID != "" && f.ID == m.ID {
-			return true
-		}
-		if m.Attempt != "" && f.Name == m.Name && f.Description == m.Attempt {
-			return true
-		}
-	}
-	return false
-}
-
 // plannedBootFloatingIP previews the boot floating IP step for provision:
 // it returns the floating IP name that CreateBootFIP will reuse or reserve
 // (matching Settle, leftBootFIP, or FreeName), whether the cloud list was
@@ -152,6 +134,8 @@ func receiptSnapshot(ctx context.Context, eng *engine.Engine, projectID string) 
 // receipts, and occupied cloud floating IP names.
 type deployApplyFIPPlan struct {
 	Name           string
+	ID             string
+	Reused         bool
 	OmitPreviewKey bool
 	Ask            *floatingip.AskError
 	Checked        bool
@@ -160,9 +144,13 @@ type deployApplyFIPPlan struct {
 
 func (p deployApplyFIPPlan) sig() string {
 	if p.OmitPreviewKey {
-		return "reused"
+		return fmt.Sprintf("reused|id=%q", p.ID)
 	}
-	return "fip=" + p.Name
+	action := "create"
+	if p.Reused {
+		action = "reuse"
+	}
+	return fmt.Sprintf("action=%s|id=%q|fip=%q", action, p.ID, p.Name)
 }
 
 // settleStateForTarget returns the state view whose receipts apply to
@@ -195,25 +183,29 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 	sf, receiptProject := receiptSnapshot(ctx, eng, plan.ProjectID)
 	owned := folderVMs(eng)
 	hasLocalCandidate := continuedID != ""
-	if !hasLocalCandidate && sf != nil {
-		if len(sf.PendingDeployAttempts(plan.ProjectID, plan.PlanID)) > 0 {
+	var pendingAttempts []state.DeployAccessAttempt
+	var recordedFIPID string
+	if sf != nil {
+		pendingAttempts = sf.PendingDeployAttempts(plan.ProjectID, plan.PlanID)
+		if len(pendingAttempts) > 0 {
 			hasLocalCandidate = true
-		} else {
-			for _, d := range sf.ActiveDeployments() {
-				if d.VMName == plan.VM.Name && sameCallProject(ctx, d.ProjectID, plan.ProjectID) {
-					hasLocalCandidate = true
-					break
+		}
+		for _, d := range sf.ActiveDeployments() {
+			if (continuedID != "" && d.VMID == continuedID) || (d.VMName == plan.VM.Name && sameCallProject(ctx, d.ProjectID, plan.ProjectID)) {
+				hasLocalCandidate = true
+				if d.FloatingIPID != "" && recordedFIPID == "" {
+					recordedFIPID = d.FloatingIPID
 				}
 			}
 		}
 	}
 	allMarks := floatingip.Of(sf, receiptProject, plan.VM.Name, "")
-	if len(allMarks) == 0 && plan.Network.AttachFIPID == "" && !hasLocalCandidate {
+	if !forExecute && len(allMarks) == 0 && plan.Network.AttachFIPID == "" && !hasLocalCandidate {
 		return deployApplyFIPPlan{Name: floatingip.NameFor(sf, receiptProject, base)}
 	}
 	if eng.Cloud == nil {
 		if plan.Network.AttachFIPID != "" {
-			return deployApplyFIPPlan{OmitPreviewKey: true}
+			return deployApplyFIPPlan{ID: plan.Network.AttachFIPID, Reused: true, OmitPreviewKey: true}
 		}
 		return deployApplyFIPPlan{Name: floatingip.NameFor(sf, receiptProject, base)}
 	}
@@ -235,31 +227,47 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 
 	targetVMID := continuedID
 	targetIfaceID := ""
-	if targetVMID == "" && sf != nil {
-		for _, a := range sf.PendingDeployAttempts(plan.ProjectID, plan.PlanID) {
-			found := provision.FindCreatedVM(eng.Cloud, plan.ProjectID, plan.VM.Name, plan.CreatedAt, a.Description)
-			if found != nil && deployplan.ValidCreatedVMID(found.ID, plan) {
-				targetVMID = found.ID
-				break
-			}
-		}
-	}
-	if targetVMID == "" && (forExecute || hasLocalCandidate || len(allMarks) > 0) {
-		if vms, verr := eng.Cloud.ListVMsInProject(lctx, plan.ProjectID); verr == nil {
-			planCheck := *plan
-			planCheck.Owned = owned
-			for _, v := range vms {
-				if v != nil && v.Name == plan.VM.Name && deployplan.AdoptableVM(&planCheck, v) {
-					targetVMID = v.ID
+	if targetVMID == "" && (len(pendingAttempts) > 0 || forExecute || hasLocalCandidate || len(allMarks) > 0) {
+		// Read the project's VM list at most once under the caller-bounded
+		// context, then match pending deploy attempts and adoptable VMs in memory.
+		vms, verr := eng.Cloud.ListVMsInProject(lctx, plan.ProjectID)
+		if verr == nil {
+			for _, a := range pendingAttempts {
+				found := provision.MatchCreatedVM(vms, plan.VM.Name, plan.CreatedAt, a.Description)
+				if found != nil && deployplan.ValidCreatedVMID(found.ID, plan) {
+					targetVMID = found.ID
 					break
 				}
 			}
+			if targetVMID == "" && len(pendingAttempts) == 0 {
+				planCheck := *plan
+				planCheck.Owned = owned
+				for _, v := range vms {
+					if v != nil && v.Name == plan.VM.Name && deployplan.AdoptableVM(&planCheck, v) {
+						targetVMID = v.ID
+						break
+					}
+				}
+			}
+		} else if lctx.Err() != nil {
+			settleSF := settleStateForTarget(sf, receiptProject, plan.VM.Name, "")
+			_, ask := floatingip.PeekSettle(nil, settleSF, receiptProject, plan.VM.Name, "", deployplan.FloatingIPMatch("", ""))
+			return deployApplyFIPPlan{
+				Name: floatingip.NameFor(sf, receiptProject, base),
+				Ask:  ask,
+				Err:  verr,
+			}
+		}
+	}
+	if targetVMID != "" && sf != nil {
+		if d := sf.FindDeployment(targetVMID); d != nil && d.FloatingIPID != "" {
+			recordedFIPID = d.FloatingIPID
 		}
 	}
 	if targetVMID != "" {
 		if detail, derr := eng.Cloud.GetVMDetail(lctx, targetVMID); derr == nil && detail != nil {
-			if ip, _ := detail.AttachedFloatingIP(); ip != "" {
-				return deployApplyFIPPlan{OmitPreviewKey: true, Checked: true}
+			if ip, id := detail.AttachedFloatingIP(); ip != "" {
+				return deployApplyFIPPlan{ID: id, Reused: true, OmitPreviewKey: true, Checked: true}
 			}
 			if len(detail.Interfaces) > 0 {
 				targetIfaceID = detail.Interfaces[0].ID
@@ -274,7 +282,14 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 	}
 	if plan.Network.AttachFIPID != "" {
 		if f, gerr := eng.Cloud.GetFloatingIP(lctx, plan.Network.AttachFIPID); gerr == nil && f != nil && f.IPAddress != "" {
-			return deployApplyFIPPlan{OmitPreviewKey: true, Checked: true}
+			return deployApplyFIPPlan{ID: f.ID, Name: f.Name, Reused: true, OmitPreviewKey: true, Checked: true}
+		}
+	}
+	if recordedFIPID != "" {
+		if f, gerr := eng.Cloud.GetFloatingIP(lctx, recordedFIPID); gerr == nil && f != nil && f.ID == recordedFIPID && !f.OnNATGateway() {
+			return deployApplyFIPPlan{ID: f.ID, Name: f.Name, Reused: true, OmitPreviewKey: true, Checked: true}
+		} else if !floatingip.ServiceNotFound(gerr) {
+			return deployApplyFIPPlan{ID: recordedFIPID, Reused: true, OmitPreviewKey: true, Checked: false, Err: gerr}
 		}
 	}
 
@@ -287,7 +302,7 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 	settleSF := settleStateForTarget(sf, receiptProject, plan.VM.Name, targetVMID)
 	own := deployplan.FloatingIPMatch(targetVMID, targetIfaceID)
 	if f, ask := floatingip.PeekSettle(fips, settleSF, receiptProject, plan.VM.Name, targetVMID, own); f != nil {
-		return deployApplyFIPPlan{Name: f.Name, Checked: checked, Err: lerr}
+		return deployApplyFIPPlan{Name: f.Name, ID: f.ID, Reused: true, Checked: checked, Err: lerr}
 	} else if ask != nil {
 		return deployApplyFIPPlan{
 			Name:    floatingip.FreeName(sf, fips, receiptProject, base),

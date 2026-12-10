@@ -15,6 +15,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
@@ -152,6 +153,7 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 		receiptProject = projectscope.Canonical(cfg.ProjectID)
 	}
 	fip := e.InspectBootFIP(ctx, cfg.ProjectID, receiptProject, p.Name, sf)
+	p.BootFIP = fip
 	p.Add("floating_ip_name", fip.Name)
 	if !fip.Checked && fip.Err != nil {
 		p.Add("floating_ip_name_checked", false)
@@ -181,16 +183,86 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 	return p, nil
 }
 
+// FIPChoice is the floating IP selection confirmed by the caller before a
+// write: whether an existing address is reused or a new one is created, its
+// name, and (for reuse) its cloud ID.
+type FIPChoice struct {
+	Name   string
+	ID     string
+	Reused bool
+}
+
+// Sig returns a stable comparison key for this floating IP selection.
+func (c FIPChoice) Sig() string {
+	action := "create"
+	if c.Reused {
+		action = "reuse"
+	}
+	return fmt.Sprintf("action=%s|id=%q|name=%q", action, c.ID, c.Name)
+}
+
+type expectedFIPKey struct{}
+
+// WithExpectedFIP binds ctx to the floating IP choice confirmed at the gate so
+// createBootFIP / giveFloatingIP refuse to send POST if the cloud state drifted
+// between consent and the write.
+func WithExpectedFIP(ctx context.Context, choice FIPChoice) context.Context {
+	return context.WithValue(ctx, expectedFIPKey{}, choice)
+}
+
+// WithoutExpectedFIP clears any expected floating IP bound on ctx (used once a
+// new VM has already been created in this call).
+func WithoutExpectedFIP(ctx context.Context) context.Context {
+	return context.WithValue(ctx, expectedFIPKey{}, nil)
+}
+
+// ExpectedFIP returns the floating IP choice confirmed at the gate, if any.
+func ExpectedFIP(ctx context.Context) (FIPChoice, bool) {
+	c, ok := ctx.Value(expectedFIPKey{}).(FIPChoice)
+	return c, ok
+}
+
+// FIPChoiceChangedError reports that the resolved floating IP name, ID, or
+// action (reuse vs create) changed between consent and the write, so no POST
+// was sent and the caller should show an updated preview.
+type FIPChoiceChangedError struct {
+	Expected FIPChoice
+	Actual   FIPChoice
+}
+
+func (e *FIPChoiceChangedError) Error() string {
+	return i18n.Tf("floating IP selection changed after consent (%s -> %s)",
+		"выбор floating IP изменился после согласия (%s -> %s)", e.Expected.Sig(), e.Actual.Sig())
+}
+
+// AsFIPChoiceChanged unwraps FIPChoiceChangedError from err.
+func AsFIPChoiceChanged(err error) (*FIPChoiceChangedError, bool) {
+	var e *FIPChoiceChangedError
+	return e, errors.As(err, &e)
+}
+
 // BootFIPPreview is the read-only preview of the floating IP step for a VM:
-// the floating IP name that execution will reuse or reserve, whether the cloud
-// floating IP list could be verified, whether an existing address is reused,
-// and any unresolved-receipt AskError or lookup error.
+// the floating IP name that execution will reuse or reserve, its cloud ID when
+// reusing an existing address, whether the cloud floating IP list could be
+// verified, whether an existing address is reused, and any unresolved-receipt
+// AskError or lookup error.
 type BootFIPPreview struct {
 	Name    string
+	ID      string
 	Checked bool
 	Reused  bool
 	Ask     *floatingip.AskError
 	Err     error
+}
+
+// Choice returns the FIPChoice corresponding to this preview.
+func (p BootFIPPreview) Choice() FIPChoice {
+	return FIPChoice{Name: p.Name, ID: p.ID, Reused: p.Reused}
+}
+
+// Sig returns the comparison signature for this floating IP preview.
+func (p BootFIPPreview) Sig() string {
+	return p.Choice().Sig()
 }
 
 // InspectBootFIP previews the boot floating IP step for vmName without
@@ -227,13 +299,13 @@ func (e *Engine) InspectBootFIP(ctx context.Context, projectID, receiptProject, 
 		cancel()
 	}
 	if f, ask := floatingip.PeekSettle(fips, sf, receiptProject, vmName, "", floatingip.Free); f != nil {
-		return BootFIPPreview{Name: f.Name, Checked: checked, Reused: true}
+		return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: checked, Reused: true}
 	} else if ask != nil {
 		return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Ask: ask, Err: lookupErr}
 	}
 	if checked {
 		if f := leftBootFIPIn(fips, receiptProject, vmName, sf); f != nil {
-			return BootFIPPreview{Name: f.Name, Checked: true, Reused: true}
+			return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: true, Reused: true}
 		}
 	}
 	return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Err: lookupErr}
@@ -259,12 +331,12 @@ func (e *Engine) InspectVMFloatingIP(ctx context.Context, projectID, receiptProj
 			if authed {
 				if f, err := e.Cloud.GetFloatingIP(lctx, recordedFIPID); err == nil && f != nil {
 					cancel()
-					return BootFIPPreview{Name: f.Name, Checked: true, Reused: true}
+					return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: true, Reused: true}
 				}
 			}
 			cancel()
 		}
-		return BootFIPPreview{Checked: true, Reused: true}
+		return BootFIPPreview{ID: recordedFIPID, Checked: true, Reused: true}
 	}
 	var fips []*provision.FloatingIP
 	checked := false
@@ -293,14 +365,14 @@ func (e *Engine) InspectVMFloatingIP(ctx context.Context, projectID, receiptProj
 		cancel()
 	}
 	if f, ask := floatingip.PeekSettle(fips, sf, receiptProject, vmName, vmID, floatingip.FreeOrOf(vmID)); f != nil {
-		return BootFIPPreview{Name: f.Name, Checked: checked, Reused: true}
+		return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: checked, Reused: true}
 	} else if ask != nil {
 		return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Ask: ask, Err: lookupErr}
 	}
 	if vmID != "" {
 		for _, f := range fips {
 			if f != nil && f.BoundTo(vmID) && !f.OnNATGateway() {
-				return BootFIPPreview{Name: f.Name, Checked: checked, Reused: true}
+				return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: checked, Reused: true}
 			}
 		}
 	}

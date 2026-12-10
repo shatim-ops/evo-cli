@@ -29,6 +29,7 @@ func TestMain(m *testing.M) {
 	// The looks for a floating IP whose create was cut go at the world's
 	// pace, not a production second each (deployplan.FIPLookupInterval).
 	deployplan.FIPLookupInterval = time.Millisecond
+	deployplan.SSHPortWait = 10 * time.Millisecond
 	// The tests run in a home of their own: a test that does not set HOME
 	// (stackHome) writes the stack jobs and the files of evo there, not
 	// in the home of whoever runs them (Астра; «Процесс», #1797). The home

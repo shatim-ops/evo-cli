@@ -334,11 +334,21 @@ func redeployPreview(rec *state.DeploymentRecord, project, from string, composeC
 	}
 }
 
+// RedeployFloatingIPLine renders the floating IP name line for a deploy update
+// preview, passing the cloud/planned name through PreviewText so control
+// characters and line breaks are escaped consistently across all surfaces.
+func RedeployFloatingIPLine(name string) string {
+	if name == "" {
+		return ""
+	}
+	return previewLabel("floating IP name", "имя floating IP") + PreviewText(name)
+}
+
 func addRedeployFloatingIPPreview(preview *confirm.Preview, fip BootFIPPreview) {
 	if preview == nil || fip.Name == "" {
 		return
 	}
-	preview.Lines = append(preview.Lines, previewLabel("floating IP name", "имя floating IP")+fip.Name)
+	preview.Lines = append(preview.Lines, RedeployFloatingIPLine(fip.Name))
 	if details, ok := preview.Details.(map[string]any); ok {
 		details["floating_ip_name"] = fip.Name
 		if !fip.Checked && fip.Err != nil {
@@ -442,7 +452,13 @@ func destroyPreview(rec *state.DeploymentRecord, sf *state.File, pending []strin
 	// boundary.
 	prov := ProvenanceOf(ProvenanceVM, rec.VMID, made, madeErr, sf, nil)
 	lines = append(lines, ProvenanceLine(prov))
-	if rec.VMIP != "" || rec.FloatingIPID != "" {
+	if rec.FloatingIPExternal && rec.FloatingIPID == "" {
+		if rec.VMIP != "" {
+			note := i18n.T("evo did not make it", "его создал не evo")
+			res = append(res, destroyResource{Type: "floating_ip", Address: rec.VMIP, Action: "keep", Note: note})
+			lines = append(lines, i18n.Tf("keep floating IP %s (%s)", "оставить floating IP %s (%s)", PreviewText(rec.VMIP), note))
+		}
+	} else if rec.VMIP != "" || rec.FloatingIPID != "" {
 		// The public address of a deployed VM is a floating IP; destroy
 		// releases it after the VM (by floating_ip_id, else by address).
 		res = append(res, destroyResource{Type: "floating_ip", ID: rec.FloatingIPID, Address: rec.VMIP, Action: "release"})

@@ -67,6 +67,8 @@ const (
 type CreatePreview struct {
 	// BootImage is the catalogue entry already read for this preview.
 	BootImage *provision.ImageDetail `json:"-"`
+	// BootFIP is the floating IP preview resolved alongside this create preview.
+	BootFIP BootFIPPreview `json:"-"`
 	// PortRules is returned alongside the new-VM preview by compose deploy.
 	PortRules *sgrules.PortPreview `json:"-"`
 	// Resource is what is created: vm, disk, disk_resize, pg_cluster,

@@ -51,6 +51,11 @@ type Plan struct {
 	PreviewKey            string
 	PreviewSig            string
 	PreviewChangedWarning string
+	// PreviewDeferCheck, when true, tells the gate to keep remembering
+	// PreviewSig on unconfirmed previews, but defer comparing priorSig to
+	// Execute (used by deploy_apply when preview stays offline and Execute
+	// checks cloud floating IP occupancy before CreateVM).
+	PreviewDeferCheck bool
 	// deleteDone records a successful terminal operation returned by DELETE.
 	// An asynchronous command can still return its usual operation handle.
 	deleteDone bool
@@ -87,8 +92,8 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		var hasPriorSig bool
 		previewChanged := false
 		if confirmed && NeedsConsent(t, args) && p.PreviewKey != "" && p.PreviewSig != "" {
-			priorSig, hasPriorSig = r.lastPreviewSig(p.PreviewKey)
-			if hasPriorSig && priorSig != p.PreviewSig {
+			priorSig, hasPriorSig = r.lastPreviewSig(ctx, p.PreviewKey)
+			if hasPriorSig && !p.PreviewDeferCheck && priorSig != p.PreviewSig {
 				previewChanged = true
 			}
 		}
@@ -107,12 +112,12 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 				out["warning"] = p.PreviewChangedWarning
 			}
 			if p.PreviewKey != "" && p.PreviewSig != "" {
-				r.rememberPreviewSig(p.PreviewKey, p.PreviewSig)
+				r.rememberPreviewSig(ctx, p.PreviewKey, p.PreviewSig)
 			}
 			return toJSON(out), true
 		}
 		if p.PreviewKey != "" {
-			r.forgetPreviewSig(p.PreviewKey)
+			r.forgetPreviewSig(ctx, p.PreviewKey)
 			if hasPriorSig {
 				ctx = withConfirmedPreviewSig(ctx, priorSig)
 			}

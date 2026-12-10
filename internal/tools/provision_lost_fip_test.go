@@ -579,8 +579,8 @@ func TestDeployApply_OccupiedFallbackName_PicksNextFreeAndKeepsPlanOnLater409(t 
 		}
 		var done map[string]any
 		_ = json.Unmarshal([]byte(doneText), &done)
-		if done["status"] != "running" || done["floating_ip_id"] == "" || done["floating_ip_id"] == nil {
-			t.Fatalf("confirmed deploy_apply = %s, want running with floating_ip_id", doneText)
+		if done["status"] != "running" || done["floating_ip_id"] == "" || done["floating_ip_id"] == nil || done["public_ip"] == "" || done["public_ip"] == nil {
+			t.Fatalf("confirmed deploy_apply = %s, want running with floating_ip_id and public_ip", doneText)
 		}
 		cloud.mu.Lock()
 		fips := append([]faultFIP(nil), cloud.fips...)
@@ -622,8 +622,8 @@ func TestDeployApply_OccupiedFallbackName_PicksNextFreeAndKeepsPlanOnLater409(t 
 		}
 		var retry map[string]any
 		_ = json.Unmarshal([]byte(retryText), &retry)
-		if retry["status"] != "running" || retry["floating_ip_id"] == "" || retry["floating_ip_id"] == nil {
-			t.Fatalf("retry deploy_apply = %s, want running with floating_ip_id", retryText)
+		if retry["status"] != "running" || retry["floating_ip_id"] == "" || retry["floating_ip_id"] == nil || retry["public_ip"] == "" || retry["public_ip"] == nil {
+			t.Fatalf("retry deploy_apply = %s, want running with floating_ip_id and public_ip", retryText)
 		}
 		if len(cloud.liveVMs()) != 1 {
 			t.Fatalf("live VMs = %d, want 1 (adopted without duplicate)", len(cloud.liveVMs()))

@@ -190,6 +190,7 @@ func (h *HTTPHandler) serveMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		// The client is done with the session: nobody awaits its calls.
 		h.srv.inflight.cancelScope(id, errSessionDeleted)
+		h.srv.reg.ForgetClientPreviewSigs("http:" + id)
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.Header().Set("Allow", "GET, POST, DELETE")
@@ -325,6 +326,11 @@ func (h *HTTPHandler) post(w http.ResponseWriter, r *http.Request) {
 	// without resumable streams it could not get it later anyway.
 	ctx, release := mergeCancel(h.base, r.Context(), errClientGone)
 	defer release()
+	if scope != "" {
+		ctx = tools.WithClientScope(ctx, "http:"+scope)
+	} else {
+		ctx = tools.WithClientScope(ctx, "http:stateless")
+	}
 	if h.srv.reg.ProjectBound() {
 		if session == nil {
 			session = &httpSession{}

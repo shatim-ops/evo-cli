@@ -250,6 +250,13 @@ func engineGate(cmd *cobra.Command, tool string, yes, noPrompt bool) func(contex
 		if human != nil {
 			p = *human
 			p.Lines = append(p.Lines, deployPortRuleLines(tool, resp["port_rules"])...)
+			if tool == "deploy" {
+				if fipName, _ := resp["floating_ip_name"].(string); fipName != "" {
+					if line := engine.RedeployFloatingIPLine(fipName); line != "" {
+						p.Lines = append(p.Lines, line)
+					}
+				}
+			}
 		} else {
 			p = toolPreview(tool, resp)
 			if cp, ok := createPreview(tool, resp); ok {

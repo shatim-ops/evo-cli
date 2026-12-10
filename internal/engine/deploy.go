@@ -317,6 +317,9 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			// The floating IP failed on an earlier run: try again instead
 			// of failing on "no public IP" on every re-run.
 			ferr := e.recoverFloatingIP(ctx, &rec, stateFile)
+			if _, changed := AsFIPChoiceChanged(ferr); changed {
+				return ferr
+			}
 			stateFile.UpsertDeployment(rec)
 			_ = state.Write(statePath, stateFile)
 			if ferr != nil {
@@ -1153,10 +1156,13 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 				ctx, cancel := e.bounded(ctx)
 				defer cancel()
 				var publicIP, fipID string
+				var fipExternal bool
 				if bootFIP != nil {
 					publicIP, fipID, err = e.waitBootFIP(ctx, bootFIP, vm.ID, projectID)
 				} else {
-					publicIP, fipID, err = e.assignFloatingIP(ctx, vm.ID, rec.VMName, provision.DefaultBootFIPName(rec.VMName), projectID, region, stateFile)
+					var assigned AssignedFIP
+					assigned, err = e.assignFloatingIP(WithoutExpectedFIP(ctx), vm.ID, rec.VMName, provision.DefaultBootFIPName(rec.VMName), projectID, region, stateFile)
+					publicIP, fipID, fipExternal = assigned.IP, assigned.ID, assigned.External
 				}
 				if _, lost := floatingip.AsLost(err); lost {
 					// The VM is recorded with the mark of its address, and
@@ -1168,9 +1174,16 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 					return rec, err
 				}
 
-				// Record the FIP even if it is not confirmed: destroy releases it.
+				// Record an evo-owned FIP ID so destroy releases it; mark an
+				// external user-owned address so destroy keeps it by default.
 				rec.VMIP = publicIP
-				rec.FloatingIPID = fipID
+				if fipExternal {
+					rec.FloatingIPID = ""
+					rec.FloatingIPExternal = true
+				} else {
+					rec.FloatingIPID = fipID
+					rec.FloatingIPExternal = false
+				}
 				rec.Status = "provisioned" // VM up; "running" once compose up succeeds
 				rec.UpdatedAt = time.Now()
 				stateFile.UpsertDeployment(rec)
@@ -1230,6 +1243,17 @@ func statusText(s string) string {
 	return s
 }
 
+// AssignedFIP is the result of assigning or discovering a floating IP for a VM.
+// External is true when an already-attached floating IP on the VM was not
+// proved to have been created by evo: callers keep IP for connectivity, leave
+// FloatingIPID empty, and mark DeploymentRecord.FloatingIPExternal so destroy
+// keeps the user's address by default unless release_ip=true is explicit.
+type AssignedFIP struct {
+	IP       string
+	ID       string
+	External bool
+}
+
 // AssignFloatingIP creates a floating IP and attaches it to the VM's primary interface.
 // It polls until the floating IP is in_use or times out. The FIP ID is set
 // as soon as the FIP exists, even with an error: the caller records it, so
@@ -1242,17 +1266,20 @@ func statusText(s string) string {
 // another. A create of this call with no answer leaves its mark in sf and
 // answers LostAddressError. sf is changed in memory; the caller writes it.
 func (e *Engine) AssignFloatingIP(ctx context.Context, vmID, vmName, projectID, azID string, sf *state.File) (ip, fipID string, err error) {
-	return e.giveFloatingIP(ctx, nil, vmID, vmName, "", projectID, azID, sf)
+	a, err := e.giveFloatingIP(ctx, nil, vmID, vmName, "", projectID, azID, sf)
+	return a.IP, a.ID, err
 }
 
 // AssignFloatingIPNamed is AssignFloatingIP using fipBase (when non-empty,
-// e.g. the boot FIP base announced in preview) instead of fip-<vmID>.
-func (e *Engine) AssignFloatingIPNamed(ctx context.Context, vmID, vmName, fipBase, projectID, azID string, sf *state.File) (ip, fipID string, err error) {
+// e.g. the boot FIP base announced in preview) instead of fip-<vmID>, and
+// returning ownership metadata so external user-owned addresses are never
+// promoted to evo-owned FloatingIPIDs.
+func (e *Engine) AssignFloatingIPNamed(ctx context.Context, vmID, vmName, fipBase, projectID, azID string, sf *state.File) (AssignedFIP, error) {
 	return e.giveFloatingIP(ctx, nil, vmID, vmName, fipBase, projectID, azID, sf)
 }
 
 // assignFloatingIP prints its progress: the waits add up to minutes.
-func (e *Engine) assignFloatingIP(ctx context.Context, vmID, vmName, fipBase, projectID, azID string, sf *state.File) (ip, fipID string, err error) {
+func (e *Engine) assignFloatingIP(ctx context.Context, vmID, vmName, fipBase, projectID, azID string, sf *state.File) (AssignedFIP, error) {
 	sf, projectID, checkpoint := e.deployAddressState(sf, projectID)
 	defer checkpoint()
 	return e.giveFloatingIP(ctx, e.Printer.StepDone, vmID, vmName, fipBase, projectID, azID, sf)
@@ -1270,25 +1297,44 @@ func (e *Engine) deployAddressState(full *state.File, project string) (*state.Fi
 }
 
 // giveFloatingIP is AssignFloatingIP with its progress.
-func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID, vmName, fipBase, projectID, azID string, sf *state.File) (string, string, error) {
+func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID, vmName, fipBase, projectID, azID string, sf *state.File) (AssignedFIP, error) {
+	expected, hasExpected := ExpectedFIP(ctx)
 	fips, listErr := e.Cloud.ListFloatingIPs(ctx, projectID)
 	if listErr != nil {
 		fips = nil
 	}
-	f, err := floatingip.SettleIn(fips, sf, projectID, vmName, vmID, floatingip.FreeOrOf(vmID))
-	if err != nil {
-		return "", "", askAddress(err)
-	}
-	if f != nil {
-		if f.BoundTo(vmID) {
-			return f.IPAddress, f.ID, nil
+	if f, ask := floatingip.PeekSettle(fips, sf, projectID, vmName, vmID, floatingip.FreeOrOf(vmID)); f != nil {
+		actual := FIPChoice{Name: f.Name, ID: f.ID, Reused: true}
+		if hasExpected && actual != expected {
+			return AssignedFIP{}, &FIPChoiceChangedError{Expected: expected, Actual: actual}
 		}
-		return e.attachToPrimary(ctx, f, vmID, projectID)
+		f, err := floatingip.SettleIn(fips, sf, projectID, vmName, vmID, floatingip.FreeOrOf(vmID))
+		if err != nil {
+			return AssignedFIP{}, askAddress(err)
+		}
+		if f != nil {
+			if f.BoundTo(vmID) {
+				return AssignedFIP{IP: f.IPAddress, ID: f.ID}, nil
+			}
+			ip, id, err := e.attachToPrimary(ctx, f, vmID, projectID)
+			return AssignedFIP{IP: ip, ID: id}, err
+		}
+	} else if ask != nil {
+		return AssignedFIP{}, askAddress(ask)
 	}
 	if vmID != "" {
 		for _, bound := range fips {
 			if bound != nil && bound.BoundTo(vmID) && !bound.OnNATGateway() && bound.IPAddress != "" {
-				return bound.IPAddress, bound.ID, nil
+				actual := FIPChoice{Name: bound.Name, ID: bound.ID, Reused: true}
+				if hasExpected && actual != expected {
+					return AssignedFIP{}, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+				}
+				if provision.IsEvoFIPOf(bound.Name, vmID, vmName) {
+					return AssignedFIP{IP: bound.IPAddress, ID: bound.ID}, nil
+				}
+				// User-owned floating IP already attached to the VM: use its IP
+				// without promoting its ID to an evo-owned FloatingIPID.
+				return AssignedFIP{IP: bound.IPAddress, External: true}, nil
 			}
 		}
 	}
@@ -1302,13 +1348,17 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 		base = fipName(vmID)
 	}
 	name := floatingip.FreeName(sf, fips, projectID, base)
+	actual := FIPChoice{Name: name, Reused: false}
+	if hasExpected && actual != expected {
+		return AssignedFIP{}, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+	}
 	ip, id, err := assignFloatingIP(ctx, e.Cloud, e.timings(), progress, vmID, name, projectID, azID)
 	if lost, ok := floatingip.AsLost(err); ok {
 		floatingip.Note(sf, state.LostFloatingIP{Name: lost.Name, Attempt: lost.Attempt, ProjectID: projectID, VMName: vmName, VMID: vmID,
 			RequestedAt: clock.Now(), CreatedBy: e.Maker()})
-		return "", "", LostAddressError(lost, vmID, "")
+		return AssignedFIP{}, LostAddressError(lost, vmID, "")
 	}
-	return ip, id, err
+	return AssignedFIP{IP: ip, ID: id}, err
 }
 
 // fipProgressEvery is how many polls pass between progress lines.
@@ -1454,26 +1504,45 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 // caller writes), and no VM is billed beside an address nothing finds
 // (D107; «Риск», conclusion 180, (а)). sf is changed in memory only.
 func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName string, sf *state.File) (*provision.FloatingIP, error) {
+	expected, hasExpected := ExpectedFIP(ctx)
 	fips, fipErr := e.Cloud.ListFloatingIPs(ctx, projectID)
 	if fipErr != nil {
 		fips = nil
 	}
-	if f, err := floatingip.SettleIn(fips, sf, projectID, vmName, "", floatingip.Free); err != nil {
-		return nil, askAddress(err)
-	} else if f != nil {
-		e.Printer.StepDone(i18n.Tf("Taking floating IP %s, which an earlier call reserved with no answer",
-			"Беру floating IP %s, который прошлый вызов зарезервировал без ответа облака", f.IPAddress))
-		return e.settledBootFIP(ctx, f, projectID), nil
+	if f, ask := floatingip.PeekSettle(fips, sf, projectID, vmName, "", floatingip.Free); f != nil {
+		actual := FIPChoice{Name: f.Name, ID: f.ID, Reused: true}
+		if hasExpected && actual != expected {
+			return nil, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+		}
+		f, err := floatingip.SettleIn(fips, sf, projectID, vmName, "", floatingip.Free)
+		if err != nil {
+			return nil, askAddress(err)
+		}
+		if f != nil {
+			e.Printer.StepDone(i18n.Tf("Taking floating IP %s, which an earlier call reserved with no answer",
+				"Беру floating IP %s, который прошлый вызов зарезервировал без ответа облака", f.IPAddress))
+			return e.settledBootFIP(ctx, f, projectID), nil
+		}
+	} else if ask != nil {
+		return nil, askAddress(ask)
 	}
 	// A free boot FIP of this VM name left by an earlier run (its release
 	// failed after a 409, break r3a R3A-2) is taken instead of a second
 	// billed address. An unresolved create is reconciled only by its receipt.
 	if f := leftBootFIPIn(fips, projectID, vmName, sf); f != nil {
+		actual := FIPChoice{Name: f.Name, ID: f.ID, Reused: true}
+		if hasExpected && actual != expected {
+			return nil, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+		}
 		e.Printer.StepDone(i18n.Tf("Reusing floating IP %s left by an earlier run",
 			"Использую floating IP %s, оставшийся от прошлого запуска", f.IPAddress))
 		return f, nil
 	}
 	name := floatingip.FreeName(sf, fips, projectID, provision.DefaultBootFIPName(vmName))
+	actual := FIPChoice{Name: name, Reused: false}
+	if hasExpected && actual != expected {
+		return nil, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+	}
 	fip, err := floatingip.Reserve(ctx, e.Cloud, provision.CreateFloatingIPRequest{
 		Name:               name,
 		ProjectID:          projectID,
@@ -1795,11 +1864,18 @@ func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRec
 		rec.VMIP = f.IPAddress
 		return nil
 	}
-	ip, fipID, err := e.assignFloatingIP(ctx, rec.VMID, rec.VMName, "", e.projectOf(rec), rec.Region, sf)
-	if fipID != "" {
-		rec.FloatingIPID = fipID
+	assigned, err := e.assignFloatingIP(ctx, rec.VMID, rec.VMName, "", e.projectOf(rec), rec.Region, sf)
+	if _, changed := AsFIPChoiceChanged(err); changed {
+		return err
 	}
-	rec.VMIP = ip
+	if assigned.External {
+		rec.FloatingIPID = ""
+		rec.FloatingIPExternal = true
+	} else if assigned.ID != "" {
+		rec.FloatingIPID = assigned.ID
+		rec.FloatingIPExternal = false
+	}
+	rec.VMIP = assigned.IP
 	if _, lost := floatingip.AsLost(err); lost {
 		return err
 	}

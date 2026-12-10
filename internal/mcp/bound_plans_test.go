@@ -233,6 +233,9 @@ func TestSavedPlanProjectOnBothTransports(t *testing.T) {
 			if preview["status"] != "confirmation_required" || !strings.Contains(raw, second) {
 				t.Fatalf("second project's preview: %s", raw)
 			}
+			if clouds[primary].addressReads.Load() != 0 || clouds[second].addressReads.Load() != 0 {
+				t.Fatalf("preview triggered unexpected floating IP lookup: primary=%d second=%d", clouds[primary].addressReads.Load(), clouds[second].addressReads.Load())
+			}
 			applied, raw := call(cases[2].tool, cases[2].args)
 			if applied["status"] != "running" || applied["public_ip"] != "203.0.113.21" || strings.Contains(raw, dir) {
 				t.Fatalf("second project's apply: %s", raw)
@@ -251,8 +254,8 @@ func TestSavedPlanProjectOnBothTransports(t *testing.T) {
 				}
 			}
 			sf, err := state.Read(state.DefaultPath(dir))
-			if err != nil || !reflect.DeepEqual(sf.LostFloatingIPs, marksBefore) || clouds[second].addressReads.Load() != 0 {
-				t.Fatal("unrelated address receipts changed or triggered a cloud lookup")
+			if err != nil || !reflect.DeepEqual(sf.LostFloatingIPs, marksBefore) || clouds[primary].addressReads.Load() != 0 || clouds[second].addressReads.Load() != 1 {
+				t.Fatalf("unrelated address receipts changed or unexpected cloud lookup (primary=%d second=%d)", clouds[primary].addressReads.Load(), clouds[second].addressReads.Load())
 			}
 			if clouds[primary].tokenUses.Load() != 0 || clouds[second].req.ProjectID != second || ssh.Load() == 0 {
 				t.Fatal("plan did not execute entirely in its project")

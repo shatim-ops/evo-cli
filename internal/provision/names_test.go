@@ -72,6 +72,13 @@ func TestIsBootFIPOf(t *testing.T) {
 		{"fip-web-ABC", "web", false},
 		{"fip-web-12345678", "web", false},
 		{"fip-web", "web", false},
+		// Short user suffixes must not be treated as boot FIPs.
+		{"fip-web-r1", "web", false},
+		{"fip-web-1", "web", false},
+		{"fip-web-prod", "web", false},
+		{"fip-web-test", "web", false},
+		{"fip-web-012345", "web", false},
+		{"fip-web-boot0", "web", false},
 	} {
 		if got := IsBootFIPOf(tc.name, tc.vm); got != tc.want {
 			t.Errorf("IsBootFIPOf(%q, %q) = %v", tc.name, tc.vm, got)
@@ -180,6 +187,8 @@ func TestNextFIPNameAndIsEvoFIPOf(t *testing.T) {
 		{"web-fip-01", "", "web", false},
 		{"web-fip-prod", "", "web", false},
 		{"my-static-ip", vmID, "web", false},
+		{"fip-web-r1", vmID, "web", false},
+		{"fip-web-prod", vmID, "web", false},
 		{id1, "0000a1a1-0000-4000-8000-000000000002", "", false},
 	} {
 		if got := IsEvoFIPOf(tc.fip, tc.vmID, tc.vmName); got != tc.want {

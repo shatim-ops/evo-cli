@@ -123,6 +123,11 @@ type Plan struct {
 	// one — a person said yes to one more while the first may still come
 	// (floatingip.NameFor). Not saved: the folder's state tells it.
 	FloatingIPName string `json:"-"`
+	// RecordedFIPID, when set, is the floating IP resource ID already recorded
+	// in local state for this plan's VM from an earlier apply whose address or
+	// attachment was still pending: Apply checks and finishes this resource
+	// instead of sending a second POST /floating-ips.
+	RecordedFIPID string `json:"-"`
 	// LostFIPs are the unresolved create receipts of this VM in the folder.
 	LostFIPs []state.LostFloatingIP `json:"-"`
 

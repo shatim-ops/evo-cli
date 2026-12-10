@@ -545,8 +545,26 @@ func TestDeploy_BootFIPConflict409_DistinguishesNameAndOperationConflict(t *test
 	}{
 		{
 			name:    "name_collision",
-			body:    "floating_ip_already_exists",
+			body:    "floating_ip_with_this_name_already_exists",
 			wantSub: "already taken",
+		},
+		{
+			name:      "duplicate_address_conflict",
+			body:      "duplicate address",
+			wantSub:   "operation conflict",
+			forbidSub: "already taken",
+		},
+		{
+			name:      "duplicate_quota_conflict",
+			body:      "duplicate quota",
+			wantSub:   "operation conflict",
+			forbidSub: "already taken",
+		},
+		{
+			name:      "duplicate_port_conflict",
+			body:      "duplicate port",
+			wantSub:   "operation conflict",
+			forbidSub: "already taken",
 		},
 		{
 			name:      "unrecognized_operation_conflict",

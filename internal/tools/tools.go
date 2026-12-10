@@ -34,6 +34,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/mk8s"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -1806,8 +1807,13 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 					return s.deployRefusal(eng, err, nil), true
 				}
 			}
-			if answer, changed := s.deployFloatingIPChangedSincePreview(ctx, args, eng, force); changed {
+			expectedFIP, answer, changed := s.deployFloatingIPChangedSincePreview(ctx, args, eng, force)
+			if changed {
 				return answer, true
+			}
+			deployCtx := ctx
+			if expectedFIP != nil {
+				deployCtx = engine.WithExpectedFIP(deployCtx, *expectedFIP)
 			}
 			var deployment engine.DeployResult
 			opts := engine.DeployOptions{Result: &deployment,
@@ -1825,7 +1831,10 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 				opts.Until = time.Now().Add(left)
 			}
 
-			deployErr := eng.Deploy(ctx, opts)
+			deployErr := eng.Deploy(deployCtx, opts)
+			if _, changed := engine.AsFIPChoiceChanged(deployErr); changed {
+				return s.deployFloatingIPChangedAnswer(ctx, args, eng)
+			}
 			if ask, ok := floatingip.AsAsk(deployErr); ok {
 				return s.addressQuestion(ctx, "deploy", eng, ask, map[string]any{"log": buf.String()}), false
 			}
@@ -2037,12 +2046,12 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 			}
 			updateFIPAsk = fip.Ask
 			if updateFIPAsk == nil {
-				s.rememberPreviewSig(deployPreviewKey(eng), "update|fip="+fip.Name)
+				s.rememberPreviewSig(ctx, deployPreviewKey(ctx, eng), "update|"+fip.Sig())
 			} else {
-				s.forgetPreviewSig(deployPreviewKey(eng))
+				s.forgetPreviewSig(ctx, deployPreviewKey(ctx, eng))
 			}
 		} else {
-			s.forgetPreviewSig(deployPreviewKey(eng))
+			s.forgetPreviewSig(ctx, deployPreviewKey(ctx, eng))
 		}
 		// What the update needs of this host's network, and port 22 of
 		// the VM probed from here before the question (M2). A warning,
@@ -2098,13 +2107,8 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 	if p != nil {
 		answer["port_rules"] = p.PortRules
 		answer["preview"] = p
-		for _, param := range p.Params {
-			if param.Key == "floating_ip_name" {
-				if fipName, _ := param.Value.(string); fipName != "" {
-					s.rememberPreviewSig(deployPreviewKey(eng), "create|fip="+fipName)
-				}
-				break
-			}
+		if p.BootFIP.Name != "" || p.BootFIP.ID != "" {
+			s.rememberPreviewSig(ctx, deployPreviewKey(ctx, eng), "create|"+p.BootFIP.Sig())
 		}
 		// The keys the details of 'evo deploy --dry-run --json' had in
 		// v1.1 (cost, vm, subnet_id, security_group, open_ports, …): kept
@@ -2129,35 +2133,12 @@ func (s *Registry) deployAddressAnswer(ctx context.Context, eng *engine.Engine, 
 	return toJSON(answer)
 }
 
-func deployPreviewKey(eng *engine.Engine) string {
-	return "deploy|" + eng.StateDir + "|" + eng.Config.ProjectID
+func deployPreviewKey(ctx context.Context, eng *engine.Engine) string {
+	proj := projectscope.Canonical(firstNonEmptyStr(callProject(ctx), eng.Config.ProjectID))
+	return "deploy|" + eng.StateDir + "|" + proj
 }
 
-// deployFloatingIPChangedSincePreview checks whether the floating IP choice
-// for a confirmed deploy drifted from the last preview shown (for example,
-// when the preview's ListFloatingIPs timed out and the confirmed call now sees
-// an occupied base name or a reusable address). On drift it returns an updated
-// confirmation_required preview without creating anything.
-func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args map[string]any, eng *engine.Engine, force bool) (string, bool) {
-	key := deployPreviewKey(eng)
-	priorSig, ok := s.lastPreviewSig(key)
-	if !ok {
-		return "", false
-	}
-	var currentSig string
-	if u := eng.DeployUpdateOf(force); u != nil {
-		if slices.Contains(u.Creates, "floating_ip") {
-			fip := plannedAdoptedFloatingIP(ctx, eng, u.ProjectID, u.Deployment.VMID, u.Deployment.VMName, u.Deployment.FloatingIPID)
-			currentSig = "update|fip=" + fip.Name
-		}
-	} else {
-		fip := plannedBootFloatingIP(ctx, eng, eng.Config.ProjectID, eng.DeployVMName())
-		currentSig = "create|fip=" + fip.Name
-	}
-	if currentSig == "" || currentSig == priorSig {
-		s.forgetPreviewSig(key)
-		return "", false
-	}
+func (s *Registry) deployFloatingIPChangedAnswer(ctx context.Context, args map[string]any, eng *engine.Engine) (string, bool) {
 	answer, err := s.deployAnswer(ctx, args, eng)
 	if err != nil {
 		return s.deployRefusal(eng, err, nil), true
@@ -2169,6 +2150,44 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 	m["warning"] = i18n.T("The floating IP selection changed since the previous preview. Review the updated preview and confirm again.",
 		"Выбор floating IP изменился после предыдущего превью. Проверьте обновлённое превью и подтвердите снова.")
 	return toJSON(m), true
+}
+
+// deployFloatingIPChangedSincePreview checks whether the floating IP choice
+// for a confirmed deploy drifted from the last preview shown (for example,
+// when the preview's ListFloatingIPs timed out and the confirmed call now sees
+// an occupied base name or a reusable address). On drift it returns an updated
+// confirmation_required preview without creating anything. When unchanged and a
+// prior preview existed, it returns the confirmed FIPChoice so createBootFIP /
+// giveFloatingIP also verify it right before sending POST.
+func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args map[string]any, eng *engine.Engine, force bool) (*engine.FIPChoice, string, bool) {
+	key := deployPreviewKey(ctx, eng)
+	priorSig, ok := s.lastPreviewSig(ctx, key)
+	if !ok {
+		return nil, "", false
+	}
+	var currentSig string
+	var currentChoice engine.FIPChoice
+	if u := eng.DeployUpdateOf(force); u != nil {
+		if slices.Contains(u.Creates, "floating_ip") {
+			fip := plannedAdoptedFloatingIP(ctx, eng, u.ProjectID, u.Deployment.VMID, u.Deployment.VMName, u.Deployment.FloatingIPID)
+			currentChoice = fip.Choice()
+			currentSig = "update|" + fip.Sig()
+		}
+	} else {
+		fip := plannedBootFloatingIP(ctx, eng, eng.Config.ProjectID, eng.DeployVMName())
+		currentChoice = fip.Choice()
+		currentSig = "create|" + fip.Sig()
+	}
+	if currentSig == "" {
+		s.forgetPreviewSig(ctx, key)
+		return nil, "", false
+	}
+	if currentSig != priorSig {
+		ans, _ := s.deployFloatingIPChangedAnswer(ctx, args, eng)
+		return nil, ans, true
+	}
+	s.forgetPreviewSig(ctx, key)
+	return &currentChoice, "", false
 }
 
 // deployLive is 'evo deploy': the engine shows its steps, its prompts and
@@ -2428,8 +2447,8 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	if explicit := stringArg(args, "name"); explicit != "" {
 		nameScope = "name=" + explicit
 	}
-	previewKey := fmt.Sprintf("provision|%s|%s|%s|%s", eng.StateDir, project, eng.Config.Region, nameScope)
-	previewSig := fmt.Sprintf("vm=%s|fip=%s|no_ip=%t", vmName, plannedFIP.Name, noPublicIP)
+	previewKey := fmt.Sprintf("provision|%s|%s|%s|%s", eng.StateDir, projectscope.Canonical(project), eng.Config.Region, nameScope)
+	previewSig := fmt.Sprintf("vm=%s|fip=%s|no_ip=%t", vmName, plannedFIP.Sig(), noPublicIP)
 	return &Plan{
 		Preview:    answer,
 		PreviewKey: previewKey,
@@ -2437,7 +2456,7 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		PreviewChangedWarning: i18n.T("The chosen VM or floating IP name changed since the previous preview. Review the updated preview and confirm again.",
 			"Выбранное имя ВМ или floating IP изменилось после предыдущего превью. Проверьте обновлённое превью и подтвердите снова."),
 		Execute: func(ctx context.Context) (string, bool) {
-			return s.provisionVM(ctx, eng, args, vmName, metaValues, tcpPorts, udpPorts, mode)
+			return s.provisionVM(ctx, eng, args, vmName, plannedFIP, metaValues, tcpPorts, udpPorts, mode)
 		},
 	}, nil
 }
@@ -2493,7 +2512,7 @@ func defaultProvisionVMName(ctx context.Context, eng *engine.Engine, projectID s
 }
 
 // provisionVM is the execution of a provision planned by planProvision.
-func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map[string]any, vmName string,
+func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map[string]any, vmName string, plannedFIP engine.BootFIPPreview,
 	metaValues map[string]string, tcpPorts, udpPorts []int, mode VMAccessMode) (answer string, failed bool) {
 	if vmName == "" {
 		vmName = stringArg(args, "name")
@@ -2776,6 +2795,27 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			return errResult(err), true
 		}
 	}
+	_, hasConfirmedPreview := confirmedPreviewSig(ctx)
+	fipChangedAnswer := func() (string, bool) {
+		p, perr := s.planProvision(ctx, args)
+		if perr != nil {
+			return errResult(perr), true
+		}
+		if p.Execute == nil {
+			return p.answer, p.answerErr
+		}
+		out := map[string]any{"status": "confirmation_required"}
+		for k, v := range p.Preview {
+			out[k] = v
+		}
+		if p.PreviewChangedWarning != "" {
+			out["warning"] = p.PreviewChangedWarning
+		}
+		if p.PreviewKey != "" && p.PreviewSig != "" {
+			s.rememberPreviewSig(ctx, p.PreviewKey, p.PreviewSig)
+		}
+		return toJSON(out), true
+	}
 	var bootFIP *provision.FloatingIP
 	if adopted != nil && adoptRec.FloatingIPID != "" {
 		// The boot FIP the first call made: waited for below, not made again.
@@ -2784,10 +2824,17 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		// The marks of addresses lost by earlier calls are read first and
 		// this call's own is left (floatingip): no VM is created beside an
 		// address nothing finds.
+		fipCtx := ctx
+		if hasConfirmedPreview {
+			fipCtx = engine.WithExpectedFIP(ctx, plannedFIP.Choice())
+		}
 		err, werr := withProvisionAddressMarks(ctx, statePath, func(sf *state.File) (err error) {
-			bootFIP, err = eng.CreateBootFIP(ctx, projectID, region, vmName, sf)
+			bootFIP, err = eng.CreateBootFIP(fipCtx, projectID, region, vmName, sf)
 			return err
 		})
+		if _, changed := engine.AsFIPChoiceChanged(err); changed {
+			return fipChangedAnswer()
+		}
 		if ask, ok := floatingip.AsAsk(err); ok {
 			return s.addressQuestion(ctx, "provision", eng, ask, nil), false
 		}
@@ -2800,8 +2847,10 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		}
 	}
 	fipID := ""
+	fipExternal := adoptRec != nil && adoptRec.FloatingIPExternal
 	if bootFIP != nil {
 		fipID = bootFIP.ID
+		fipExternal = false
 	}
 
 	// saveState records the VM in the local state, so status and destroy
@@ -2833,6 +2882,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				SSHKeyFingerprint:  localKeyFingerprint,
 				Status:             status,
 				FloatingIPID:       fipID,
+				FloatingIPExternal: fipExternal,
 				SecurityGroupID:    ports.SecurityGroupID,
 				SecurityGroupPorts: ports.SecurityGroupPorts,
 				OpenedRules:        ports.OpenedRules,
@@ -3025,16 +3075,23 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					publicIP, fipID, fipErr = ip, firstNonEmptyStr(id, fipID), err
 				case !noPublicIP:
 					// The FIP made after boot is recorded too, so destroy
-					// releases it even when attaching it failed.
-					var ip, id string
+					// releases it even when attaching it failed; an already-
+					// attached user-owned FIP is marked external instead.
+					var assigned engine.AssignedFIP
 					fipBase := ""
+					assignCtx := engine.WithoutExpectedFIP(readCtx)
 					if adopted == nil {
 						fipBase = provision.DefaultBootFIPName(vmName)
+					} else if hasConfirmedPreview {
+						assignCtx = engine.WithExpectedFIP(readCtx, plannedFIP.Choice())
 					}
 					err, werr := withProvisionAddressMarks(readCtx, statePath, func(sf *state.File) (err error) {
-						ip, id, err = eng.AssignFloatingIPNamed(readCtx, vm.ID, vmName, fipBase, projectID, region, sf)
+						assigned, err = eng.AssignFloatingIPNamed(assignCtx, vm.ID, vmName, fipBase, projectID, region, sf)
 						return err
 					})
+					if _, changed := engine.AsFIPChoiceChanged(err); changed {
+						return fipChangedAnswer()
+					}
 					if _, lost := floatingip.AsLost(err); lost {
 						// No second address: the VM is recorded, the call
 						// stops with what may be billed (D107).
@@ -3045,7 +3102,11 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 						reason, _, _ := errReason(err, fields)
 						return errAnswer(clierrors.New(reason, msg, ""), fields), true
 					}
-					publicIP, fipID, fipErr = ip, id, err
+					if assigned.External {
+						publicIP, fipID, fipExternal, fipErr = assigned.IP, "", true, err
+					} else {
+						publicIP, fipID, fipExternal, fipErr = assigned.IP, assigned.ID, false, err
+					}
 				}
 				if ctx.Err() != nil {
 					return interrupted(publicIP)
@@ -3770,6 +3831,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				ids = append(ids, d.ID)
 				if d.FloatingIPID != "" {
 					fipRec.FloatingIPID = d.FloatingIPID
+					fipRec.FloatingIPExternal = false
+				} else if d.FloatingIPExternal && fipRec.FloatingIPID == "" {
+					fipRec.FloatingIPExternal = true
 				}
 				fipRec.ProjectID = d.ProjectID
 				if d.VMIP != "" {
@@ -3813,8 +3877,22 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	explicitRelease := releaseAsked && releaseIP
 	keptFIP, keptWhy := "", i18n.T("evo did not make it", "его создал не evo")
 	hasPriorIPDecision := eng.HasLegacyFloatingIPResolution(&fipRec)
+	// An external (user-owned) floating IP observed when resuming a VM is kept
+	// by default on destroy unless release_ip=true was explicitly passed.
+	if fipRec.FloatingIPExternal && fipRec.FloatingIPID == "" && !hasPriorIPDecision {
+		addr := firstNonEmptyStr(fipRec.VMIP, target.FloatingIP, target.PublicIP)
+		if explicitRelease {
+			fipRec.FloatingIPExternal = false
+			if fipRec.VMIP == "" {
+				fipRec.VMIP = addr
+			}
+		} else if releaseIP && addr != "" {
+			keptFIP = addr
+			fipRec.VMIP = ""
+		}
+	}
 	// The saved address, including its absence, is part of the receipt ID.
-	if fipRec.VMIP == "" && !hasPriorIPDecision {
+	if fipRec.VMIP == "" && keptFIP == "" && !hasPriorIPDecision {
 		addr := firstNonEmptyStr(target.FloatingIP, target.PublicIP)
 		// An address found only on a VM this directory did not record is
 		// released when evo made it; one the user reserved stays unless
@@ -3823,7 +3901,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			evoMade := false
 			fips, e := eng.Cloud.ListFloatingIPs(ctx, projectID)
 			for _, f := range fips {
-				if f != nil && f.IPAddress == addr && (provision.IsEvoFIPOf(f.Name, target.ID, target.Name) || confirmedReceiptFIP(f, trackedRequests)) {
+				if f != nil && f.IPAddress == addr && (provision.IsEvoFIPOf(f.Name, target.ID, target.Name) || floatingip.ConfirmedByReceipt(fips, f, trackedRequests, projectID, floatingip.FreeOrOf(target.ID))) {
 					evoMade = true
 				}
 			}

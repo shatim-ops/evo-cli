@@ -122,9 +122,6 @@ func NextFIPName(base string, n int) string {
 		if len("boot")+len(tag) <= bootFIPStampLen {
 			return prefix + "boot" + tag
 		}
-		if len(tag) <= bootFIPStampLen {
-			return prefix + tag
-		}
 	}
 	return FitName(base, "-r"+strconv.Itoa(n))
 }
@@ -147,8 +144,10 @@ func BootFIPPrefix(vmName string) string {
 }
 
 // IsBootFIPOf reports whether name is a boot floating IP name of vmName:
-// the prefix and only the base-36 stamp ("boot", fallback index, or legacy
-// base-36 Unix time) after it. A prefix alone also matches the FIP of VM
+// the prefix followed by "boot", "boot<base36 n>" (deterministic NextFIPName
+// fallback), or a legacy 6-7 char base-36 Unix-time stamp. Short user suffixes
+// like "fip-web-r1" or "fip-web-prod" are rejected so user-owned addresses are
+// not treated as evo boot FIPs. A prefix alone also matches the FIP of VM
 // "<vmName>-2" ("fip-web-" starts "fip-web-2-…"), which left the FIP of
 // "web" unfound and billed when both existed.
 func IsBootFIPOf(name, vmName string) bool {
@@ -161,7 +160,15 @@ func IsBootFIPOf(name, vmName string) bool {
 			return false
 		}
 	}
-	return true
+	if rest == "boot" {
+		return true
+	}
+	if tag, ok := strings.CutPrefix(rest, "boot"); ok {
+		return tag != "" && tag[0] != '0'
+	}
+	// Legacy base-36 Unix timestamps (years 2020..4400) are 6-7 chars without a
+	// leading zero.
+	return len(rest) >= 6 && rest[0] != '0'
 }
 
 // IsEvoFIPOf reports a floating IP evo made for the VM by its canonical name:

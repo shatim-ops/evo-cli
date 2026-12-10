@@ -31,12 +31,26 @@ const createdVMClockSkew = 5 * time.Minute
 // context and returns nil when nothing matches or the lookup fails.
 // A nonempty description additionally requires the marker of this request.
 func FindCreatedVM(cloud CloudAPI, projectID, name string, since time.Time, description ...string) *VM {
-	ctx, cancel := context.WithTimeout(context.Background(), createdVMLookupTimeout)
+	return FindCreatedVMContext(context.Background(), cloud, projectID, name, since, description...)
+}
+
+// FindCreatedVMContext is FindCreatedVM bounded by ctx (and at most
+// createdVMLookupTimeout): it respects caller cancellation and shorter
+// deadlines.
+func FindCreatedVMContext(ctx context.Context, cloud CloudAPI, projectID, name string, since time.Time, description ...string) *VM {
+	lctx, cancel := context.WithTimeout(ctx, createdVMLookupTimeout)
 	defer cancel()
-	vms, err := cloud.ListVMsInProject(ctx, projectID)
+	vms, err := cloud.ListVMsInProject(lctx, projectID)
 	if err != nil {
 		return nil
 	}
+	return MatchCreatedVM(vms, name, since, description...)
+}
+
+// MatchCreatedVM matches a created VM in an already-fetched VM list using the
+// same rules as FindCreatedVM (name, creation time since, and optional unique
+// creation description).
+func MatchCreatedVM(vms []*VM, name string, since time.Time, description ...string) *VM {
 	var found *VM
 	for _, vm := range vms {
 		if vm == nil || vm.ID == "" || vm.Name != name || !MadeSince(vm, since) {
@@ -98,7 +112,8 @@ func CreateRejected(err error) bool {
 func IsNameTaken(err error) bool { return HTTPStatus(err) == http.StatusConflict }
 
 // IsNameConflictBody reports whether an HTTP 409 error explicitly identifies a
-// name collision (as opposed to an unrecognized 409 operation/state conflict).
+// name collision (as opposed to an unrecognized 409 conflict on another
+// property such as duplicate address, quota, port, or resource state).
 func IsNameConflictBody(err error) bool {
 	if !IsNameTaken(err) {
 		return false
@@ -112,16 +127,22 @@ func IsNameConflictBody(err error) bool {
 		text = strings.ToLower(err.Error())
 	}
 	for _, needle := range []string{
-		"already_exists",
-		"already exists",
-		"already_exist",
-		"already exist",
 		"name_taken",
 		"name taken",
 		"name_already",
-		"duplicate",
-		"уже существует",
-		"уже занято",
+		"name already",
+		"name_exists",
+		"name exists",
+		"name_conflict",
+		"name conflict",
+		"duplicate_name",
+		"duplicate name",
+		"with this name",
+		"with_this_name",
+		"same name",
+		"имя уже занято",
+		"имя занято",
+		"с таким именем уже существует",
 	} {
 		if strings.Contains(text, needle) {
 			return true

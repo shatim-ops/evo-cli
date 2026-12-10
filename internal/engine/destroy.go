@@ -707,7 +707,7 @@ const fipReleaseAttempts = 5
 // VM binding proves which ID can be released. An empty list cannot retire
 // a receipt for a previously recorded external address or ambiguous candidate.
 func (e *Engine) RecordLegacyFloatingIP(ctx context.Context, rec *state.DeploymentRecord, vm *provision.VM, lost ...state.LostFloatingIP) error {
-	if rec.FloatingIPID != "" || rec.VMID == "" && rec.VMIP == "" && !rec.LegacyFloatingIPPending {
+	if rec.FloatingIPID != "" || rec.FloatingIPExternal || rec.VMID == "" && rec.VMIP == "" && !rec.LegacyFloatingIPPending {
 		return nil
 	}
 	fips, err := e.Cloud.ListFloatingIPs(ctx, e.projectOf(rec))
