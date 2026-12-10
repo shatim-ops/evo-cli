@@ -174,6 +174,11 @@ func renderHistory(p *output.Printer, w io.Writer, reg *tools.Registry, text str
 // without skipping the real Windows implementation on Windows.
 var manualCloseSupported = intent.ManualCloseSupported
 
+// manualPromptWriter returns the writer for the mandatory preview, warning, and
+// confirmation prompt. Overridden in tests to inject write errors while keeping
+// the real terminal checks in place.
+var manualPromptWriter = func() io.Writer { return os.Stderr }
+
 func newIntentCmd() *cobra.Command {
 	group := &cobra.Command{
 		Use:   "intent",
@@ -246,13 +251,26 @@ func newIntentCmd() *cobra.Command {
 				return nil
 			}
 			in := s.Record
-			fmt.Fprintf(os.Stderr, i18n.T("Receipt %q in %q\nTool %q, name %q, target %q, project %q, owner %q (key %q), started %s, write sent.\n", "Квитанция %q в %q\nИнструмент %q, имя %q, цель %q, проект %q, владелец %q (ключ %q), начало %s, запись отправлена.\n"), in.ID, in.Dir, in.Tool, in.Name, in.Target, in.ProjectID, in.Key.ServiceAccountID, config.MaskKeyID(in.Key.KeyID), in.StartedAt.Format(time.RFC3339))
-			fmt.Fprint(os.Stderr, i18n.T("This closes local review only. The cloud outcome is unknown. The resource may exist and incur charges. This does not authorize a retry. ", "Закрывается только локальный разбор. Облачный исход неизвестен. Ресурс может существовать и тарифицироваться. Повтор не разрешается. "))
+			out := manualPromptWriter()
+			promptFail := func() error {
+				if cmd.Context().Err() != nil {
+					return context.Canceled
+				}
+				return refused()
+			}
+			if _, err := fmt.Fprintf(out, i18n.T("Receipt %q in %q\nTool %q, name %q, target %q, project %q, owner %q (key %q), started %s, write sent.\n", "Квитанция %q в %q\nИнструмент %q, имя %q, цель %q, проект %q, владелец %q (ключ %q), начало %s, запись отправлена.\n"), in.ID, in.Dir, in.Tool, in.Name, in.Target, in.ProjectID, in.Key.ServiceAccountID, config.MaskKeyID(in.Key.KeyID), in.StartedAt.Format(time.RFC3339)); err != nil {
+				return promptFail()
+			}
+			if _, err := fmt.Fprint(out, i18n.T("This closes local review only. The cloud outcome is unknown. The resource may exist and incur charges. This does not authorize a retry. ", "Закрывается только локальный разбор. Облачный исход неизвестен. Ресурс может существовать и тарифицироваться. Повтор не разрешается. ")); err != nil {
+				return promptFail()
+			}
 			if err := prepareManualTerminalInput(os.Stdin); err != nil {
 				return refused()
 			}
-			fmt.Fprintln(os.Stderr, i18n.T("Enter the full receipt ID:", "Введите полный ID квитанции:"))
-			line, err := readManualLine(cmd.Context(), os.Stdin, os.Stderr)
+			if _, err := fmt.Fprintln(out, i18n.T("Enter the full receipt ID:", "Введите полный ID квитанции:")); err != nil {
+				return promptFail()
+			}
+			line, err := readManualLine(cmd.Context(), os.Stdin, out)
 			if err != nil {
 				if stderrors.Is(err, context.Canceled) || cmd.Context().Err() != nil {
 					return context.Canceled

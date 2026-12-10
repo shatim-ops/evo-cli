@@ -578,3 +578,137 @@ func TestIntentCloseUnixMissingReceiptLocalized(t *testing.T) {
 		})
 	}
 }
+
+type failingManualPromptWriter struct {
+	failAt int
+	writes int
+	onCall func(call int)
+}
+
+func (w *failingManualPromptWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.onCall != nil {
+		w.onCall(w.writes)
+	}
+	if w.writes == w.failAt {
+		return 0, errors.New("simulated terminal write failure")
+	}
+	return len(p), nil
+}
+
+func TestIntentCloseUnixPromptWriteError(t *testing.T) {
+	setupCLI(t)
+	root, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer i18n.SetLang(i18n.Lang())
+	i18n.SetLang(i18n.EN)
+	clearCIEnv(t)
+	if err := config.SaveProfile("default", config.Profile{ProjectID: pvProject}, config.Credentials{KeyID: fakeKeyID, Secret: fakeSecret, Login: &config.LoginKey{ServiceAccountID: "receipt-account"}}); err != nil {
+		t.Fatal(err)
+	}
+	key := &state.Maker{ServiceAccountID: "receipt-account", KeyID: config.MaskKeyID(fakeKeyID)}
+	rec, err := intent.Open(intent.Dir(root), intent.Intent{
+		Tool: "redis_create", Name: "write-fail-target", StartedAt: time.Now(),
+		Surface: "cli", Counts: true, Ended: true, Sent: true, Key: key, ProjectID: pvProject,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(rec.Dir, rec.ID+".json")
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name        string
+		failAt      int
+		prebuffered bool
+	}{
+		{"preview write fails", 1, false},
+		{"preview write fails with prebuffered valid ID", 1, true},
+		{"warning write fails", 2, false},
+		{"prompt write fails with valid ID ready on stdin", 3, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			master, slave := openIntentPTY(t)
+			if tc.prebuffered {
+				if _, err := io.WriteString(master, rec.ID+"\n"); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				chunk := make([]byte, 4096)
+				for {
+					_, rerr := master.Read(chunk)
+					if rerr != nil {
+						if errors.Is(rerr, io.EOF) || errors.Is(rerr, unix.EIO) {
+							done <- nil
+							return
+						}
+						done <- rerr
+						return
+					}
+				}
+			}()
+
+			fw := &failingManualPromptWriter{
+				failAt: tc.failAt,
+				onCall: func(call int) {
+					// Put the valid full receipt ID onto stdin at the prompt write
+					// (after prepareManualTerminalInput has passed), so ignoring any
+					// write error in preview, warning, or prompt would read the valid
+					// ID and publish decision.json.
+					if call == 3 {
+						_, _ = io.WriteString(master, rec.ID+"\n")
+					}
+				},
+			}
+			oldWriter := manualPromptWriter
+			manualPromptWriter = func() io.Writer { return fw }
+			t.Cleanup(func() { manualPromptWriter = oldWriter })
+
+			code := func() int {
+				oldIn, oldOut, oldErr := os.Stdin, os.Stdout, os.Stderr
+				defer func() { os.Stdin, os.Stdout, os.Stderr = oldIn, oldOut, oldErr }()
+				os.Stdin, os.Stdout, os.Stderr = slave, slave, slave
+				return run([]string{"intent", "close", rec.ID})
+			}()
+
+			drainIntentPTY(slave)
+			if err := slave.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if rerr := <-done; rerr != nil {
+				t.Fatal(rerr)
+			}
+
+			if code != clerrors.ExitConfirmationRequired {
+				t.Fatalf("D121: exit = %d, want %d", code, clerrors.ExitConfirmationRequired)
+			}
+			if fw.writes != tc.failAt {
+				t.Fatalf("D121: writer calls = %d, want %d (must abort immediately on write error)", fw.writes, tc.failAt)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(after, original) {
+				t.Fatalf("D121: original receipt changed after write failure: %v", err)
+			}
+			if files, err := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*", "decision.json")); err != nil || len(files) != 0 {
+				t.Fatalf("D121: decision.json published after write failure: %v (err=%v)", files, err)
+			}
+			s, err := intent.PreviewManual(root, rec.ID, "default")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if marked, err := s.Marked(); err != nil || marked {
+				t.Fatalf("D121: receipt unexpectedly marked closed after write failure: marked=%v err=%v", marked, err)
+			}
+		})
+	}
+}
