@@ -468,6 +468,30 @@ func TestD119_ListNATGatewaysRequiresEnvelopeAndCompletePagination(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
+		secondItem := map[string]any{
+			"id":       fmt.Sprintf("gw-%03d", listPageSize),
+			"name":     fmt.Sprintf("other-%03d", listPageSize),
+			"nat_type": NATTypePublicSNAT,
+		}
+		secondItemJSON, err := json.Marshal(secondItem)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Run("valid_two_pages_without_error", func(t *testing.T) {
+			secondValidBody := fmt.Sprintf(`{"items":[%s],"total":%d}`, secondItemJSON, listPageSize+1)
+			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("offset") == "" {
+					w.Write(firstPageBody)
+					return
+				}
+				io.WriteString(w, secondValidBody)
+			})
+			defer srv.Close()
+			rows, err := adapter.ListNATGateways(t.Context(), "p")
+			if err != nil || len(rows) != listPageSize+1 {
+				t.Fatalf("D119: ListNATGateways rejected valid 2-page response: rows=%d err=%v", len(rows), err)
+			}
+		})
 		for _, tc := range []struct {
 			name string
 			body string
@@ -490,7 +514,10 @@ func TestD119_ListNATGatewaysRequiresEnvelopeAndCompletePagination(t *testing.T)
 				}
 			})
 			t.Run("second_page/"+tc.name, func(t *testing.T) {
-				secondBody := strings.Replace(tc.body, `"total":0`, fmt.Sprintf(`"total":%d`, listPageSize+1), 1)
+				// Return the complete 101st unique item alongside the error field so
+				// completeness checks pass and only page-error rejection catches it.
+				secondBody := strings.Replace(tc.body, `"items":[]`, fmt.Sprintf(`"items":[%s]`, secondItemJSON), 1)
+				secondBody = strings.Replace(secondBody, `"total":0`, fmt.Sprintf(`"total":%d`, listPageSize+1), 1)
 				srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Query().Get("offset") == "" {
 						w.Write(firstPageBody)

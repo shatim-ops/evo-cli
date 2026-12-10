@@ -298,22 +298,80 @@ func MarkSent(in Intent) error {
 	return nil
 }
 
-// receiptCloseWait bounds how long a non-owner close waits for a short
-// concurrent MarkObserved write to release <id>.lock.
-const receiptCloseWait = 5 * time.Second
+const maxReceiptLockAttempts = 16
 
-// acquireReceiptLock locks <dir>/<id>.lock exclusively and verifies that the
-// locked handle still refers to the directory entry at <id>.lock (handling
-// Unix unlink races and Windows transient sharing violations). When wait > 0,
-// it retries ErrLocked up to wait and stops early if <id>.json disappears.
-func acquireReceiptLock(dir, id string, wait time.Duration) (*os.File, error) {
+type lockIdentityError struct{}
+
+func (lockIdentityError) Error() string {
+	return i18n.T("receipt lock file identity could not be verified", "не удалось подтвердить подлинность файла блокировки квитанции")
+}
+
+// ErrLockIdentity is returned when a receipt metadata lock cannot be verified
+// to refer to the current directory entry after bounded retries.
+var ErrLockIdentity error = lockIdentityError{}
+
+var (
+	// receiptCloseWait bounds how long a non-owner close waits for a short
+	// concurrent MarkObserved write to release <id>.meta.lock.
+	receiptCloseWait = 5 * time.Second
+	// sameLockFile compares lock file identities; tests override it to exercise
+	// bounded identity verification failure deterministically.
+	sameLockFile = os.SameFile
+)
+
+type blockingLockResult struct {
+	f   *os.File
+	err error
+}
+
+// lockFileBlockingUntil transfers ownership of f to a blocking OS lock call
+// bounded by the closed-on-deadline channel done. On timeout the helper cancels
+// delivery so the goroutine closes f once the OS lock call returns.
+func lockFileBlockingUntil(done <-chan struct{}, f *os.File) (*os.File, error) {
+	select {
+	case <-done:
+		_ = f.Close()
+		return nil, config.ErrLocked
+	default:
+	}
+	ch := make(chan blockingLockResult)
+	cancel := make(chan struct{})
+	go func() {
+		err := config.LockFileBlocking(f)
+		select {
+		case ch <- blockingLockResult{f: f, err: err}:
+		case <-cancel:
+			_ = f.Close()
+		}
+	}()
+	select {
+	case res := <-ch:
+		return res.f, res.err
+	case <-done:
+		close(cancel)
+		return nil, config.ErrLocked
+	}
+}
+
+// acquireReceiptMetaLock locks <dir>/<id>.meta.lock exclusively — kept separate
+// from the owner lock <id>.lock so maintenance and cleanup never look like a
+// live owning call to concurrent readers. It verifies that the locked handle
+// still refers to the directory entry at <id>.meta.lock. When wait > 0, it
+// uses a blocking OS lock bounded by wait and stops early if <id>.json is gone.
+func acquireReceiptMetaLock(dir, id string, wait time.Duration) (*os.File, error) {
 	path := recordPath(dir, id)
 	if dir == "" || path == "" {
 		return nil, os.ErrInvalid
 	}
-	lockPath := filepath.Join(dir, id+".lock")
-	deadline := time.Now().Add(wait)
-	for attempts := 0; ; attempts++ {
+	lockPath := filepath.Join(dir, id+".meta.lock")
+	var done <-chan struct{}
+	if wait > 0 {
+		ch := make(chan struct{})
+		timer := time.AfterFunc(wait, func() { close(ch) })
+		defer timer.Stop()
+		done = ch
+	}
+	for range maxReceiptLockAttempts {
 		if wait > 0 {
 			if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 				return nil, os.ErrNotExist
@@ -329,24 +387,33 @@ func acquireReceiptLock(dir, id string, wait time.Duration) (*os.File, error) {
 			return nil, err
 		}
 		err = config.LockFile(lockFile)
-		if err == nil {
-			openedInfo, statErr := lockFile.Stat()
-			pathInfo, lstatErr := os.Lstat(lockPath)
-			if statErr == nil && lstatErr == nil && os.SameFile(openedInfo, pathInfo) {
-				return lockFile, nil
-			}
-			lockFile.Close()
-			if attempts >= 16 {
-				return nil, os.ErrNotExist
-			}
-			continue
+		if errors.Is(err, config.ErrLocked) && wait > 0 {
+			lockFile, err = lockFileBlockingUntil(done, lockFile)
 		}
-		lockFile.Close()
-		if !errors.Is(err, config.ErrLocked) || wait <= 0 || !time.Now().Before(deadline) {
+		if err != nil {
+			if lockFile != nil {
+				_ = lockFile.Close()
+			}
+			if errors.Is(err, config.ErrLocked) && wait > 0 {
+				if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+					return nil, os.ErrNotExist
+				}
+			}
 			return nil, err
 		}
-		<-time.After(10 * time.Millisecond)
+		openedInfo, statErr := lockFile.Stat()
+		pathInfo, lstatErr := os.Lstat(lockPath)
+		if statErr == nil && lstatErr == nil && sameLockFile(openedInfo, pathInfo) {
+			return lockFile, nil
+		}
+		_ = lockFile.Close()
+		if wait > 0 {
+			if _, jErr := os.Lstat(path); errors.Is(jErr, os.ErrNotExist) {
+				return nil, os.ErrNotExist
+			}
+		}
 	}
+	return nil, ErrLockIdentity
 }
 
 // markObservedWrite writes the updated receipt in MarkObserved; tests override
@@ -354,10 +421,10 @@ func acquireReceiptLock(dir, id string, wait time.Duration) (*os.File, error) {
 var markObservedWrite = write
 
 // MarkObserved records the first time a terminated receipt without a known
-// outcome timestamp was observed under the receipt lock, giving its visibility
-// window a durable conservative start across process restarts. Re-reading the
-// current receipt from disk under lock ensures a stale snapshot never
-// overwrites a newer outcome or resurrects a closed receipt.
+// outcome timestamp was observed under the receipt metadata lock, giving its
+// visibility window a durable conservative start across process restarts.
+// Re-reading the current receipt from disk under lock ensures a stale snapshot
+// never overwrites a newer outcome or resurrects a closed receipt.
 func MarkObserved(in Intent, at time.Time) (Intent, error) {
 	path := recordPath(in.Dir, in.ID)
 	if path == "" {
@@ -369,22 +436,31 @@ func MarkObserved(in Intent, at time.Time) (Intent, error) {
 	if _, err := readReceipt(path, in.ID); err != nil {
 		return Intent{}, err
 	}
-	lockFile, err := acquireReceiptLock(in.Dir, in.ID, 0)
+	lockFile, err := acquireReceiptMetaLock(in.Dir, in.ID, 0)
 	if err != nil {
 		return in, err
 	}
 	cur, err := readReceipt(path, in.ID)
 	if err != nil {
-		lockFile.Close()
+		_ = lockFile.Close()
 		if errors.Is(err, os.ErrNotExist) {
+			remove(in.Dir, in.ID, ".meta.lock")
 			remove(in.Dir, in.ID, ".lock")
 		}
 		return Intent{}, err
 	}
 	defer lockFile.Close()
 	cur.Dir = in.Dir
-	if !cur.Ended && !cur.Held && !cur.OwnerLock && cur.PID != os.Getpid() && cur.legacyInFlight() {
+	if openedHereLive(in.Dir, in.ID) {
 		return cur, config.ErrLocked
+	}
+	if !cur.Ended && !cur.Held {
+		if cur.OwnerLock && ownerBusy(in.Dir, in.ID) {
+			return cur, config.ErrLocked
+		}
+		if !cur.OwnerLock && cur.PID != os.Getpid() && cur.legacyInFlight() {
+			return cur, config.ErrLocked
+		}
 	}
 	if cur.Held || (cur.Ended && !cur.EndedAt.IsZero()) || !cur.ObservedAt.IsZero() {
 		return cur, nil
@@ -589,7 +665,7 @@ func PendingFor(dir string, admit func(string) bool) []Intent {
 	var out []Intent
 	for _, in := range all {
 		if in.Counts && !in.Sent && !in.Ended && !in.Held && in.Machine != "" && in.Machine == thisMachine() && !in.InFlight() {
-			in.removeFiles()
+			_ = in.removeFiles()
 			continue
 		}
 		out = append(out, in)
@@ -799,24 +875,52 @@ func Settle(dir string, done Intent, out history.Outcome, sameProject func(strin
 		if in.StartedAt.After(done.StartedAt) || in.Held || in.InFlight() || (in.Print != "" && in.Key == nil) {
 			continue
 		}
-		journal(in, out)
-		in.removeFiles()
+		_ = Close(in, out)
 	}
 	return kept
 }
 
 // Close removes the intent in: what the call did is now known, and out
-// says it — the line of the journal is written first.
-func Close(in Intent, out history.Outcome) {
+// says it — the line of the journal is written first, once removal ownership
+// is established. Returns an error without writing a completion journal line
+// or removing the receipt if the metadata lock cannot be acquired or verified.
+func Close(in Intent, out history.Outcome) error {
 	defer releaseOwner(in)
-	journal(in, out)
 	if openedHereLive(in.Dir, in.ID) {
+		journal(in, out)
 		remove(in.Dir, in.ID, ".json")
 		releaseOwner(in)
 		remove(in.Dir, in.ID, ".lock")
-		return
+		remove(in.Dir, in.ID, ".meta.lock")
+		return nil
 	}
-	in.removeFiles()
+	path := recordPath(in.Dir, in.ID)
+	if path == "" || in.Dir == "" {
+		return nil
+	}
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		remove(in.Dir, in.ID, ".lock")
+		remove(in.Dir, in.ID, ".meta.lock")
+		return nil
+	}
+	lockFile, err := acquireReceiptMetaLock(in.Dir, in.ID, receiptCloseWait)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			remove(in.Dir, in.ID, ".lock")
+			remove(in.Dir, in.ID, ".meta.lock")
+			return nil
+		}
+		return err
+	}
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		_ = lockFile.Close()
+		remove(in.Dir, in.ID, ".meta.lock")
+		remove(in.Dir, in.ID, ".lock")
+		return nil
+	}
+	journal(in, out)
+	removeReceiptFiles(in.Dir, in.ID, lockFile)
+	return nil
 }
 
 // journal writes the line of what is known now of the record in, before
@@ -860,41 +964,51 @@ func stateDirOf(dir string) string {
 	return filepath.Dir(data)
 }
 
-// removeReceiptFiles deletes <id>.json while holding <id>.lock, releases the
-// lock handle (required on Windows before unlinking .lock), and removes .lock.
+// removeReceiptFiles deletes <id>.json while holding <id>.meta.lock, releases
+// the lock handle (required on Windows before unlinking .meta.lock), and
+// removes both .meta.lock and .lock.
 // Tests override it to synchronize inter-process race ordering deterministically.
 var removeReceiptFiles = defaultRemoveReceiptFiles
+
+// beforeRemoveReceipt runs immediately before unlinking a receipt file; tests
+// override it to assert lock ordering deterministically.
+var beforeRemoveReceipt = func(dir, id, suffix string) {}
 
 func defaultRemoveReceiptFiles(dir, id string, lockFile *os.File) {
 	remove(dir, id, ".json")
 	_ = lockFile.Close()
+	remove(dir, id, ".meta.lock")
 	remove(dir, id, ".lock")
 }
 
-func (in Intent) removeFiles() {
+func (in Intent) removeFiles() error {
 	path := recordPath(in.Dir, in.ID)
-	if path == "" {
-		return
+	if path == "" || in.Dir == "" {
+		return nil
 	}
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		remove(in.Dir, in.ID, ".lock")
-		return
+		remove(in.Dir, in.ID, ".meta.lock")
+		return nil
 	}
-	lockFile, err := acquireReceiptLock(in.Dir, in.ID, receiptCloseWait)
+	lockFile, err := acquireReceiptMetaLock(in.Dir, in.ID, receiptCloseWait)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			remove(in.Dir, in.ID, ".json")
 			remove(in.Dir, in.ID, ".lock")
+			remove(in.Dir, in.ID, ".meta.lock")
+			return nil
 		}
-		return
+		return err
 	}
 	removeReceiptFiles(in.Dir, in.ID, lockFile)
+	return nil
 }
 
 // remove accepts only an ID of evo's form. The suffix is supplied by the
 // caller, never read from a receipt.
 func remove(dir, id, suffix string) {
 	if validID(id) {
+		beforeRemoveReceipt(dir, id, suffix)
 		path := filepath.Join(dir, id+suffix)
 		// A concurrent read of the record by another call blocks the
 		// removal on Windows: it is retried (config.YieldingToReaders).

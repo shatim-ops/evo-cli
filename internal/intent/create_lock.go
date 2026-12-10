@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -16,18 +17,101 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 )
 
+// restrictDirToOwner applies owner-only permissions on newly created state
+// directories (notably protected DACLs on Windows); tests override it to verify
+// that errors are never silently ignored.
+var restrictDirToOwner = config.RestrictToOwner
+
+// OpenPrivateSubdir opens or creates child directory name strictly inside
+// parent without following symlinks or reparse points, enforcing owner-only
+// permissions on newly created directories.
+func OpenPrivateSubdir(parent *os.Root, fullPath, name string) (*os.Root, error) {
+	info, err := parent.Lstat(name)
+	created := false
+	if errors.Is(err, os.ErrNotExist) {
+		if mkErr := parent.Mkdir(name, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return nil, mkErr
+		}
+		created = true
+		info, err = parent.Lstat(name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode().Type() != fs.ModeDir {
+		return nil, &os.PathError{Op: "open", Path: fullPath, Err: os.ErrInvalid}
+	}
+	sub, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	if created {
+		if err := restrictDirToOwner(fullPath, true); err != nil {
+			_ = sub.Close()
+			return nil, err
+		}
+	}
+	return sub, nil
+}
+
+// OpenIntentsRoot verifies and opens the dataDir and intents directory
+// components through nested *os.Root handles before any file creation or ACL
+// change, rejecting symlinks and Windows reparse points on dataDir or intents.
+func OpenIntentsRoot(intentsDir string) (*os.Root, error) {
+	intentsDir = filepath.Clean(intentsDir)
+	dataDir := filepath.Dir(intentsDir)
+	intentsBase := filepath.Base(intentsDir)
+	if intentsDir == "" || intentsDir == "." || dataDir == intentsDir || intentsBase == "." || intentsBase == ".." {
+		return nil, os.ErrInvalid
+	}
+	parentDir := filepath.Dir(dataDir)
+	dataBase := filepath.Base(dataDir)
+	var dataRoot *os.Root
+	var err error
+	if parentDir != dataDir && dataBase != "." && dataBase != ".." {
+		parentRoot, openErr := os.OpenRoot(parentDir)
+		if errors.Is(openErr, os.ErrNotExist) {
+			if mkErr := config.MkdirPrivate(parentDir); mkErr != nil {
+				return nil, mkErr
+			}
+			parentRoot, openErr = os.OpenRoot(parentDir)
+		}
+		if openErr != nil {
+			return nil, openErr
+		}
+		defer parentRoot.Close()
+		dataRoot, err = OpenPrivateSubdir(parentRoot, dataDir, dataBase)
+	} else {
+		dataRoot, err = os.OpenRoot(dataDir)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer dataRoot.Close()
+	return OpenPrivateSubdir(dataRoot, intentsDir, intentsBase)
+}
+
 // LockCreate serializes inspection and reservation of a create target across
 // processes using this directory. Keep the inode after releasing it so that
-// waiters and new callers always lock the same file. OpenNoFollow uses Go's
-// close-on-exec file descriptors and checks the opened regular file.
+// waiters and new callers always lock the same file. Both dataDir and intents
+// are verified through *os.Root before creating or opening the lock file.
 func LockCreate(ctx context.Context, dir, scope string) (*os.File, error) {
-	if err := config.MkdirPrivate(dir); err != nil {
-		return nil, notWritten(dir, err)
-	}
-	file := filepath.Join(dir, fmt.Sprintf("create-%x.lock", sha256.Sum256([]byte(scope))))
-	f, err := config.OpenNoFollow(file, os.O_CREATE|os.O_RDWR, 0600)
+	intentsRoot, err := OpenIntentsRoot(dir)
 	if err != nil {
 		return nil, notWritten(dir, err)
+	}
+	defer intentsRoot.Close()
+	name := fmt.Sprintf("create-%x.lock", sha256.Sum256([]byte(scope)))
+	f, err := intentsRoot.OpenFile(name, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, notWritten(dir, err)
+	}
+	if info, statErr := f.Stat(); statErr != nil || !info.Mode().IsRegular() {
+		f.Close()
+		if statErr == nil {
+			statErr = os.ErrInvalid
+		}
+		return nil, notWritten(dir, statErr)
 	}
 	for {
 		err = config.LockFile(f)

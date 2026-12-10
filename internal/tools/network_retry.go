@@ -11,7 +11,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -123,6 +122,31 @@ func networkTargetsOverlap(tool, name, target, oldName, oldTarget string) bool {
 	return name == oldName || oldName == ""
 }
 
+// settleObservedIntent persists durable gateway readiness evidence before
+// closing an observed intent. Used by both direct retry reconciliation and
+// doctor diagnostics so a closed SNAT intent never loses paid-retry protection.
+func (r *Registry) settleObservedIntent(in intent.Intent, id string, row map[string]any, eng *engine.Engine) bool {
+	if in.Tool == "snat_create" {
+		mc := networkReceipt(in)
+		if mc.ProjectID == "" && eng != nil {
+			mc.ProjectID = projectscope.Canonical(eng.Config.ProjectID)
+		}
+		if mc.Key == nil && eng != nil {
+			mc.Key = eng.Maker()
+		}
+		if mc.KeyFingerprint == "" && eng != nil {
+			mc.KeyFingerprint = makerFingerprint(eng)
+		}
+		if mc.StartedAt.IsZero() {
+			mc.StartedAt = clock.Now()
+		}
+		if !r.recordGatewayReady(mc, row, eng) {
+			return false
+		}
+	}
+	return intent.Close(in, settledOutcome(in, id)) == nil
+}
+
 func (r *Registry) observeNetwork(ctx context.Context, in intent.Intent, active string) (id string, row map[string]any, complete bool) {
 	if in.ProjectID != "" && active != "" && projectscope.Canonical(in.ProjectID) != projectscope.Canonical(active) {
 		return "", nil, false
@@ -181,61 +205,13 @@ type legacyVisibilityObservation struct {
 // directory and rejects symlinks or reparse points on the data, intents, or
 // visibility directory components (R-67).
 func openVisibilityDir(intentsDir string) (*os.Root, error) {
-	intentsDir = filepath.Clean(intentsDir)
-	dataDir := filepath.Dir(intentsDir)
-	intentsBase := filepath.Base(intentsDir)
-	info, err := os.Lstat(dataDir)
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode().Type() != fs.ModeDir {
-		return nil, &os.PathError{Op: "open", Path: dataDir, Err: os.ErrInvalid}
-	}
-	dataRoot, err := os.OpenRoot(dataDir)
-	if err != nil {
-		return nil, err
-	}
-	defer dataRoot.Close()
-	info, err = dataRoot.Lstat(intentsBase)
-	if errors.Is(err, os.ErrNotExist) {
-		if mkErr := dataRoot.Mkdir(intentsBase, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-			return nil, mkErr
-		}
-		info, err = dataRoot.Lstat(intentsBase)
-		if err == nil && info.Mode().Type() == fs.ModeDir {
-			_ = config.RestrictToOwner(intentsDir, true)
-		}
-	}
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode().Type() != fs.ModeDir {
-		return nil, &os.PathError{Op: "open", Path: intentsDir, Err: os.ErrInvalid}
-	}
-	intentsRoot, err := dataRoot.OpenRoot(intentsBase)
+	intentsRoot, err := intent.OpenIntentsRoot(intentsDir)
 	if err != nil {
 		return nil, err
 	}
 	defer intentsRoot.Close()
 	const visName = "visibility"
-	visPath := filepath.Join(intentsDir, visName)
-	info, err = intentsRoot.Lstat(visName)
-	if errors.Is(err, os.ErrNotExist) {
-		if mkErr := intentsRoot.Mkdir(visName, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-			return nil, mkErr
-		}
-		info, err = intentsRoot.Lstat(visName)
-		if err == nil && info.Mode().Type() == fs.ModeDir {
-			_ = config.RestrictToOwner(visPath, true)
-		}
-	}
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode().Type() != fs.ModeDir {
-		return nil, &os.PathError{Op: "open", Path: visPath, Err: os.ErrInvalid}
-	}
-	return intentsRoot.OpenRoot(visName)
+	return intent.OpenPrivateSubdir(intentsRoot, filepath.Join(filepath.Clean(intentsDir), visName), visName)
 }
 
 func writeFileAtomicInRoot(dir *os.Root, name string, data []byte) error {
@@ -590,16 +566,9 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 				}
 			}
 			if id != "" {
-				if in.Tool == "snat_create" {
-					mc := networkReceipt(in)
-					if mc.StartedAt.IsZero() {
-						mc.StartedAt = clock.Now()
-					}
-					if !r.recordGatewayReady(mc, row, g.engine) {
-						return g.observedAnswer(id, in.Name == g.name && in.Target == g.target)
-					}
+				if !r.settleObservedIntent(in, id, row, g.engine) {
+					return g.observedAnswer(id, in.Name == g.name && in.Target == g.target)
 				}
-				intent.Close(in, settledOutcome(in, id))
 				forgetPending(ctx)
 				observed = id
 				if in.Name == g.name && in.Target == g.target {

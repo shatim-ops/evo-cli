@@ -516,10 +516,17 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 				"не удалось проверить ID ВМ по журналу; запись остаётся открытой")))
 			continue
 		}
-		found, settled, id := s.checkPending(ctx, in, eng, recordedID)
+		found, settled, id, row := s.checkPending(ctx, in, eng, recordedID)
 		if settled {
+			if !s.settleObservedIntent(in, id, row, eng) {
+				detail := s.pendingNote(in, eng)
+				if found != "" {
+					detail += "; " + found
+				}
+				checks = append(checks, pendingCheck(CheckWarn, detail))
+				continue
+			}
 			found += s.pendingAccessHint(in, eng)
-			intent.Close(in, settledOutcome(in, id))
 			checks = append(checks, pendingCheck(CheckOK, found))
 			continue
 		}

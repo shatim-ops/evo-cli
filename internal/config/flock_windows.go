@@ -27,6 +27,13 @@ func LockFileShared(f *os.File) error {
 	return lockFile(f, 0)
 }
 
+// LockFileBlocking takes an exclusive OS lock of f, waiting until the lock is granted.
+func LockFileBlocking(f *os.File) error {
+	ol := new(windows.Overlapped)
+	return windows.LockFileEx(windows.Handle(f.Fd()),
+		windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, ol)
+}
+
 func lockFile(f *os.File, mode uint32) error {
 	ol := new(windows.Overlapped)
 	err := windows.LockFileEx(windows.Handle(f.Fd()),

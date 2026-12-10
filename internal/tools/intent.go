@@ -660,10 +660,11 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 		// What the cut call made is listed: its outcome is read, the
 		// record closes, and nobody is asked about it.
 		if everySendIsAChange[name].made {
-			if _, listed, id := r.checkByList(ctx, in, in.ProjectID); listed {
-				intent.Close(in, settledOutcome(in, id))
-				forgetPending(ctx)
-				continue
+			if _, listed, id, row := r.checkListedResourceObserved(ctx, in, in.ProjectID, ""); listed {
+				if r.settleObservedIntent(in, id, row, eng) {
+					forgetPending(ctx)
+					continue
+				}
 			}
 		}
 		// The resource tells the outcome (settledBy): made — the record
@@ -1423,19 +1424,20 @@ func deleteByID(in intent.Intent) (a idArg, k *ownerKind, id string, ok bool) {
 // its outcome is now known (the record closes): a delete of a resource
 // addressed by id is checked by a read of that id (checkByID), any other
 // by the list of what it names (checkByList).
-func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engine.Engine, recordedVMID string) (found string, settled bool, listedID string) {
+func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engine.Engine, recordedVMID string) (found string, settled bool, listedID string, row map[string]any) {
 	_, k, id, byID := deleteByID(in)
 	if r.projectBound {
 		// Disk cards verify the key for both diagnostics in readSkipOf.
 		if in.InFlight() || (k != kindDisk && !in.SameMaker(eng.Maker(), makerFingerprint(eng))) {
-			return "", false, ""
+			return "", false, "", nil
 		}
 		ctx = withCallProject(ctx, in.ProjectID)
 	}
 	if byID {
-		return r.checkByID(ctx, in, k, id, eng)
+		found, settled, listedID = r.checkByID(ctx, in, k, id, eng)
+		return found, settled, listedID, nil
 	}
-	return r.checkListedResource(ctx, in, eng.Config.ProjectID, recordedVMID)
+	return r.checkListedResourceObserved(ctx, in, eng.Config.ProjectID, recordedVMID)
 }
 
 // checkByID checks a cut delete of the resource id by reading it by id
@@ -1552,24 +1554,34 @@ func (r *Registry) checkByList(ctx context.Context, in intent.Intent, active str
 }
 
 func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID string) {
+	found, settled, listedID, _ = r.checkListedResourceObserved(ctx, in, active, recordedVMID)
+	return found, settled, listedID
+}
+
+func (r *Registry) checkListedResourceObserved(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID string, row map[string]any) {
 	// The list is the active project's: an intent of another one is not
 	// read in it — a target of a delete there is «not listed» here
 	// whatever happened to it («Риск», conclusion 47; the lesson of L3).
 	if in.ProjectID != "" && active != "" && in.ProjectID != active {
-		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, ""
+		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, "", nil
 	}
 	if observe := everySendIsAChange[in.Tool].observe; observe != nil {
 		if active != "" {
 			ctx = withCallProject(ctx, active)
 		}
-		row, _ := observe(ctx, r, in)
+		row, _ = observe(ctx, r, in)
 		id := stringArg(row, "id")
 		if id == "" || in.AcceptedID != "" && id != in.AcceptedID || recordedVMID != "" && id != recordedVMID {
-			return "", false, ""
+			return "", false, "", nil
 		}
 		list := decls[in.Tool].Created.list
-		return i18n.Tf("%s lists the resource with ID %s.", "%s показывает ресурс с ID %s.", list, quoteCloud(id)), true, id
+		return i18n.Tf("%s lists the resource with ID %s.", "%s показывает ресурс с ID %s.", list, quoteCloud(id)), true, id, row
 	}
+	found, settled, listedID = r.checkListedResourceFallback(ctx, in, recordedVMID)
+	return found, settled, listedID, nil
+}
+
+func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.Intent, recordedVMID string) (found string, settled bool, listedID string) {
 	c, isCreate := createdOf(in.Tool)
 	if isCreate && c.list == "" && listsCreatedVM(in.Tool) {
 		c.list = r.listToolOf(in.Tool)

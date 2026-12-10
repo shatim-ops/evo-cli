@@ -55,7 +55,10 @@ func TestD119_CloseAndMarkObservedCrossProcessLockOrder(t *testing.T) {
 				os.Exit(3)
 			}
 		case "close_foreign":
-			Close(rec, history.Outcome{Result: history.Found})
+			if err := Close(rec, history.Outcome{Result: history.Found}); err != nil {
+				fmt.Fprintf(os.Stderr, "Close: %v\n", err)
+				os.Exit(5)
+			}
 		case "close_hold":
 			origRemove := removeReceiptFiles
 			removeReceiptFiles = func(d, recID string, lockFile *os.File) {
@@ -64,7 +67,39 @@ func TestD119_CloseAndMarkObservedCrossProcessLockOrder(t *testing.T) {
 				origRemove(d, recID, lockFile)
 			}
 			defer func() { removeReceiptFiles = origRemove }()
-			Close(rec, history.Outcome{Result: history.Found})
+			if err := Close(rec, history.Outcome{Result: history.Found}); err != nil {
+				fmt.Fprintf(os.Stderr, "Close: %v\n", err)
+				os.Exit(6)
+			}
+		case "close_before_json_remove":
+			origBefore := beforeRemoveReceipt
+			beforeRemoveReceipt = func(d, recID, suffix string) {
+				if suffix == ".json" {
+					fmt.Println("BEFORE_REMOVE_JSON")
+					_, _ = io.Copy(io.Discard, os.Stdin)
+				}
+				origBefore(d, recID, suffix)
+			}
+			defer func() { beforeRemoveReceipt = origBefore }()
+			if err := Close(rec, history.Outcome{Result: history.Found}); err != nil {
+				fmt.Fprintf(os.Stderr, "Close: %v\n", err)
+				os.Exit(7)
+			}
+		case "hold_meta_lock":
+			lockPath := filepath.Join(dir, id+".meta.lock")
+			f, err := config.OpenNoFollow(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "open meta lock: %v\n", err)
+				os.Exit(8)
+			}
+			if err := config.LockFile(f); err != nil {
+				_ = f.Close()
+				fmt.Fprintf(os.Stderr, "lock meta lock: %v\n", err)
+				os.Exit(9)
+			}
+			fmt.Println("META_LOCKED")
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			_ = f.Close()
 		default:
 			os.Exit(4)
 		}
@@ -161,6 +196,9 @@ func TestD119_CloseAndMarkObservedCrossProcessLockOrder(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(dir, rec.ID+".lock")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("lock file left behind after Close/MarkObserved race: stat err=%v", err)
 		}
+		if _, err := os.Lstat(filepath.Join(dir, rec.ID+".meta.lock")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("meta lock file left behind after Close/MarkObserved race: stat err=%v", err)
+		}
 		if pending := Pending(dir); len(pending) != 0 {
 			t.Fatalf("expected 0 pending intents after Close/MarkObserved race, got %+v", pending)
 		}
@@ -205,5 +243,170 @@ func TestD119_CloseAndMarkObservedCrossProcessLockOrder(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(dir, rec.ID+".lock")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("lock file left behind after Close: stat err=%v", err)
 		}
+		if _, err := os.Lstat(filepath.Join(dir, rec.ID+".meta.lock")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("meta lock file left behind after Close: stat err=%v", err)
+		}
 	})
+
+	t.Run("close_holds_lock_until_after_json_removed", func(t *testing.T) {
+		dir := Dir(t.TempDir())
+		rec := writeTerminatedReceipt(t, dir)
+
+		// Child runs Close and pauses immediately before unlinking <id>.json.
+		// If Close released its lock before removing <id>.json, MarkObserved from
+		// this process would acquire the lock and succeed instead of ErrLocked.
+		closeCmd, closeIn, closeOut, closeErr := startChild(t, "close_before_json_remove", dir, rec.ID)
+		line, err := closeOut.ReadString('\n')
+		if err != nil || strings.TrimSpace(line) != "BEFORE_REMOVE_JSON" {
+			_ = closeIn.Close()
+			_ = closeCmd.Wait()
+			t.Fatalf("close child failed to reach BEFORE_REMOVE_JSON: line=%q err=%v stderr=%s", line, err, closeErr.String())
+		}
+
+		obsTime := time.Date(2026, 2, 1, 10, 5, 0, 0, time.UTC)
+		if _, err := MarkObserved(rec, obsTime); !errors.Is(err, config.ErrLocked) {
+			_ = closeIn.Close()
+			_ = closeCmd.Wait()
+			t.Fatalf("MarkObserved right before JSON unlink = %v, want config.ErrLocked (lock must be held until after JSON removal)", err)
+		}
+
+		if err := closeIn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := closeCmd.Wait(); err != nil {
+			t.Fatalf("close child failed: %v (stderr=%s)", err, closeErr.String())
+		}
+
+		for _, suffix := range []string{".json", ".lock", ".meta.lock"} {
+			if _, err := os.Lstat(filepath.Join(dir, rec.ID+suffix)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("file %s left behind after Close: stat err=%v", suffix, err)
+			}
+		}
+	})
+
+	t.Run("close_timeout_returns_error_and_preserves_receipt_and_journal", func(t *testing.T) {
+		dir := Dir(t.TempDir())
+		rec := writeTerminatedReceipt(t, dir)
+		before, err := os.ReadFile(recordPath(dir, rec.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		origWait := receiptCloseWait
+		receiptCloseWait = 40 * time.Millisecond
+		t.Cleanup(func() { receiptCloseWait = origWait })
+
+		holdCmd, holdIn, holdOut, holdErr := startChild(t, "hold_meta_lock", dir, rec.ID)
+		line, err := holdOut.ReadString('\n')
+		if err != nil || strings.TrimSpace(line) != "META_LOCKED" {
+			_ = holdIn.Close()
+			_ = holdCmd.Wait()
+			t.Fatalf("hold child failed to reach META_LOCKED: line=%q err=%v stderr=%s", line, err, holdErr.String())
+		}
+		t.Cleanup(func() {
+			_ = holdIn.Close()
+			_ = holdCmd.Wait()
+		})
+
+		err = Close(rec, history.Outcome{Result: history.Found})
+		if !errors.Is(err, config.ErrLocked) {
+			t.Fatalf("Close while meta lock held past timeout = %v, want config.ErrLocked", err)
+		}
+		after, err := os.ReadFile(recordPath(dir, rec.ID))
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("receipt must remain intact when Close times out: err=%v", err)
+		}
+		if lines := journalLines(t, dir); len(lines) != 0 {
+			t.Fatalf("Close timeout must not write a completion journal line, got %+v", lines)
+		}
+	})
+
+	t.Run("close_and_mark_observed_identity_failure_preserves_receipt", func(t *testing.T) {
+		dir := Dir(t.TempDir())
+		rec := writeTerminatedReceipt(t, dir)
+		before, err := os.ReadFile(recordPath(dir, rec.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		origSame := sameLockFile
+		sameLockFile = func(os.FileInfo, os.FileInfo) bool { return false }
+		t.Cleanup(func() { sameLockFile = origSame })
+
+		err = Close(rec, history.Outcome{Result: history.Found})
+		if !errors.Is(err, ErrLockIdentity) || errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Close on unverified lock identity = %v, want ErrLockIdentity (not ErrNotExist)", err)
+		}
+		after, err := os.ReadFile(recordPath(dir, rec.ID))
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("receipt must remain intact on lock identity failure: err=%v", err)
+		}
+		if lines := journalLines(t, dir); len(lines) != 0 {
+			t.Fatalf("Close identity failure must not write a completion journal line, got %+v", lines)
+		}
+
+		obsTime := time.Date(2026, 2, 1, 10, 5, 0, 0, time.UTC)
+		if _, err := MarkObserved(rec, obsTime); !errors.Is(err, ErrLockIdentity) {
+			t.Fatalf("MarkObserved on unverified lock identity = %v, want ErrLockIdentity", err)
+		}
+		after, err = os.ReadFile(recordPath(dir, rec.ID))
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("receipt must remain intact after MarkObserved identity failure: err=%v", err)
+		}
+	})
+}
+
+func TestOpenIntentsRoot_PropagatesRestrictToOwnerError(t *testing.T) {
+	wantErr := errors.New("restrict ACL failed")
+	for _, target := range []string{"dataDir", "intents", "visibility"} {
+		t.Run(target, func(t *testing.T) {
+			root := t.TempDir()
+			intentsDir := Dir(root)
+			dataDir := filepath.Dir(intentsDir)
+			visDir := filepath.Join(intentsDir, "visibility")
+
+			var failPath string
+			switch target {
+			case "dataDir":
+				failPath = filepath.Clean(dataDir)
+			case "intents":
+				failPath = filepath.Clean(intentsDir)
+			case "visibility":
+				failPath = filepath.Clean(visDir)
+			}
+
+			origRestrict := restrictDirToOwner
+			restrictDirToOwner = func(path string, dir bool) error {
+				if filepath.Clean(path) == failPath && dir {
+					return wantErr
+				}
+				return origRestrict(path, dir)
+			}
+			t.Cleanup(func() { restrictDirToOwner = origRestrict })
+
+			if target == "visibility" {
+				intentsRoot, err := OpenIntentsRoot(intentsDir)
+				if err != nil {
+					t.Fatalf("OpenIntentsRoot unexpected error: %v", err)
+				}
+				defer intentsRoot.Close()
+				visRoot, err := OpenPrivateSubdir(intentsRoot, visDir, "visibility")
+				if visRoot != nil {
+					_ = visRoot.Close()
+				}
+				if !errors.Is(err, wantErr) {
+					t.Fatalf("OpenPrivateSubdir(visibility) = %v, want %v", err, wantErr)
+				}
+				return
+			}
+
+			r, err := OpenIntentsRoot(intentsDir)
+			if r != nil {
+				_ = r.Close()
+			}
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("OpenIntentsRoot(%s) = %v, want %v", target, err, wantErr)
+			}
+		})
+	}
 }

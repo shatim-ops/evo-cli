@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2184,6 +2185,11 @@ func TestD119_SNATObservedFromListSaveFailureKeepsIntent(t *testing.T) {
 	if len(beforePending) != 1 {
 		t.Fatalf("D119 expected 1 pending intent, got %+v", beforePending)
 	}
+	receiptPath := filepath.Join(beforePending[0].Dir, beforePending[0].ID+".json")
+	beforeBytes, err := os.ReadFile(receiptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Block observed/ with a regular file so saving the observed gateway fails.
 	if err := os.WriteFile(readyGatewayDir(root), []byte("blocked"), 0o600); err != nil {
@@ -2197,6 +2203,307 @@ func TestD119_SNATObservedFromListSaveFailureKeepsIntent(t *testing.T) {
 	afterPending := intent.Pending(intent.Dir(root))
 	if len(afterPending) != 1 || afterPending[0].ID != beforePending[0].ID {
 		t.Fatalf("D119 original intent must remain untouched when observed/ save fails: before=%+v after=%+v", beforePending, afterPending)
+	}
+	afterBytes, err := os.ReadFile(receiptPath)
+	if err != nil || !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf("D119 original intent bytes changed when observed/ save failed: err=%v", err)
+	}
+}
+
+func TestD119_DoctorObservedSNATPreservesPaidRetryProtection(t *testing.T) {
+	t.Run("doctor_saves_observed_before_close_and_blocks_old_consent_after_restart", func(t *testing.T) {
+		t.Setenv(config.EnvConfigDir, t.TempDir())
+		now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+		restore := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = restore })
+
+		var posts atomic.Int32
+		var listed atomic.Bool
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /api/v1/availability-zones", func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintf(w, `{"items":[{"id":%q,"name":"ru.AZ-1"}],"total":1}`, zoneAZ1)
+		})
+		mux.HandleFunc("GET /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
+			if listed.Load() {
+				fmt.Fprintf(w, `{"items":[{"id":"00000000-0000-4000-8000-000000000091","name":"egress","nat_type":%q,"availability_zone_id":%q,"state":"created","status":"RUNNING"}],"total":1}`, provision.NATTypePublicSNAT, zoneAZ1)
+				return
+			}
+			io.WriteString(w, `{"items":[],"total":0}`)
+		})
+		mux.HandleFunc("POST /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			http.Error(w, `{"message":"gateway timeout"}`, http.StatusGatewayTimeout)
+		})
+		s := httptest.NewServer(mux)
+		t.Cleanup(s.Close)
+
+		root := t.TempDir()
+		r := gatewayRegistry(root, s.URL)
+		args := map[string]any{"name": "egress", "availability_zone_id": zoneAZ1, "confirmed": true}
+		if _, text, failed := callNamed(t, r, "snat_create", args); !failed || posts.Load() != 1 {
+			t.Fatalf("D119 initial create: posts=%d %s", posts.Load(), text)
+		}
+		beforePending := intent.Pending(intent.Dir(root))
+		if len(beforePending) != 1 || beforePending[0].AcceptedID != "" {
+			t.Fatalf("D119 expected 1 pending intent without AcceptedID, got %+v", beforePending)
+		}
+
+		// Doctor is the first caller to observe the created gateway.
+		listed.Store(true)
+		eng, err := r.newEngine(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checks := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
+		var pendingCheck *DoctorCheck
+		for i := range checks {
+			if checks[i].Name == "pending operation" {
+				pendingCheck = &checks[i]
+				break
+			}
+		}
+		if pendingCheck == nil || pendingCheck.Status != CheckOK {
+			t.Fatalf("D119 doctor must settle observed SNAT with CheckOK, got %+v", checks)
+		}
+		if left := intent.Pending(intent.Dir(root)); len(left) != 0 {
+			t.Fatalf("D119 doctor should close intent after saving observed/, got %+v", left)
+		}
+		obsEntries, err := os.ReadDir(readyGatewayDir(root))
+		if err != nil || len(obsEntries) != 1 {
+			t.Fatalf("D119 doctor must record gateway in observed/ before Close: err=%v entries=%v", err, obsEntries)
+		}
+
+		// Simulate process restart and subsequent empty list (e.g. out-of-band delete).
+		// Even after the grace window, the old confirmed=true must NOT send a second POST.
+		listed.Store(false)
+		now = now.Add(madeListGrace + time.Minute)
+		restarted := gatewayRegistry(root, s.URL)
+		out, text, failed := callNamed(t, restarted, "snat_create", args)
+		if !failed || posts.Load() != 1 || out["status"] != "confirmation_required" {
+			t.Fatalf("D119 old consent after doctor + restart + empty list must not send second POST (posts=%d): %s", posts.Load(), text)
+		}
+	})
+
+	t.Run("doctor_keeps_intent_when_observed_save_fails", func(t *testing.T) {
+		t.Setenv(config.EnvConfigDir, t.TempDir())
+		now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+		restore := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = restore })
+
+		var posts atomic.Int32
+		var listed atomic.Bool
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /api/v1/availability-zones", func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintf(w, `{"items":[{"id":%q,"name":"ru.AZ-1"}],"total":1}`, zoneAZ1)
+		})
+		mux.HandleFunc("GET /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
+			if listed.Load() {
+				fmt.Fprintf(w, `{"items":[{"id":"00000000-0000-4000-8000-000000000092","name":"egress","nat_type":%q,"availability_zone_id":%q,"state":"created","status":"RUNNING"}],"total":1}`, provision.NATTypePublicSNAT, zoneAZ1)
+				return
+			}
+			io.WriteString(w, `{"items":[],"total":0}`)
+		})
+		mux.HandleFunc("POST /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			http.Error(w, `{"message":"gateway timeout"}`, http.StatusGatewayTimeout)
+		})
+		s := httptest.NewServer(mux)
+		t.Cleanup(s.Close)
+
+		root := t.TempDir()
+		r := gatewayRegistry(root, s.URL)
+		args := map[string]any{"name": "egress", "availability_zone_id": zoneAZ1, "confirmed": true}
+		if _, text, failed := callNamed(t, r, "snat_create", args); !failed || posts.Load() != 1 {
+			t.Fatalf("D119 initial create: posts=%d %s", posts.Load(), text)
+		}
+		beforePending := intent.Pending(intent.Dir(root))
+		if len(beforePending) != 1 {
+			t.Fatalf("D119 expected 1 pending intent, got %+v", beforePending)
+		}
+		receiptPath := filepath.Join(beforePending[0].Dir, beforePending[0].ID+".json")
+		beforeBytes, err := os.ReadFile(receiptPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Block observed/ so saving the observed gateway fails in doctor.
+		if err := os.WriteFile(readyGatewayDir(root), []byte("blocked"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		listed.Store(true)
+		eng, err := r.newEngine(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checks := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
+		var pendingCheck *DoctorCheck
+		for i := range checks {
+			if checks[i].Name == "pending operation" {
+				pendingCheck = &checks[i]
+				break
+			}
+		}
+		if pendingCheck == nil || pendingCheck.Status != CheckWarn {
+			t.Fatalf("D119 doctor must report CheckWarn when observed/ save fails, got %+v", checks)
+		}
+		afterPending := intent.Pending(intent.Dir(root))
+		if len(afterPending) != 1 || afterPending[0].ID != beforePending[0].ID {
+			t.Fatalf("D119 doctor must keep original intent untouched when observed/ save fails: before=%+v after=%+v", beforePending, afterPending)
+		}
+		afterBytes, err := os.ReadFile(receiptPath)
+		if err != nil || !bytes.Equal(beforeBytes, afterBytes) {
+			t.Fatalf("D119 original intent bytes changed in doctor on observed/ failure: err=%v", err)
+		}
+	})
+
+	t.Run("doctor_reports_warn_and_keeps_intent_when_close_fails", func(t *testing.T) {
+		t.Setenv(config.EnvConfigDir, t.TempDir())
+		now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+		restore := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = restore })
+
+		var posts atomic.Int32
+		var listed atomic.Bool
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /api/v1/availability-zones", func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintf(w, `{"items":[{"id":%q,"name":"ru.AZ-1"}],"total":1}`, zoneAZ1)
+		})
+		mux.HandleFunc("GET /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
+			if listed.Load() {
+				fmt.Fprintf(w, `{"items":[{"id":"00000000-0000-4000-8000-000000000093","name":"egress","nat_type":%q,"availability_zone_id":%q,"state":"created","status":"RUNNING"}],"total":1}`, provision.NATTypePublicSNAT, zoneAZ1)
+				return
+			}
+			io.WriteString(w, `{"items":[],"total":0}`)
+		})
+		mux.HandleFunc("POST /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			http.Error(w, `{"message":"gateway timeout"}`, http.StatusGatewayTimeout)
+		})
+		s := httptest.NewServer(mux)
+		t.Cleanup(s.Close)
+
+		root := t.TempDir()
+		r := gatewayRegistry(root, s.URL)
+		args := map[string]any{"name": "egress", "availability_zone_id": zoneAZ1, "confirmed": true}
+		if _, text, failed := callNamed(t, r, "snat_create", args); !failed || posts.Load() != 1 {
+			t.Fatalf("D119 initial create: posts=%d %s", posts.Load(), text)
+		}
+		beforePending := intent.Pending(intent.Dir(root))
+		if len(beforePending) != 1 {
+			t.Fatalf("D119 expected 1 pending intent, got %+v", beforePending)
+		}
+		receiptPath := filepath.Join(beforePending[0].Dir, beforePending[0].ID+".json")
+		beforeBytes, err := os.ReadFile(receiptPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Plant a directory at <id>.meta.lock so intent.Close fails with a storage error.
+		metaLockDir := filepath.Join(beforePending[0].Dir, beforePending[0].ID+".meta.lock")
+		if err := os.Mkdir(metaLockDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		listed.Store(true)
+		eng, err := r.newEngine(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checks := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
+		var pendingCheck *DoctorCheck
+		for i := range checks {
+			if checks[i].Name == "pending operation" {
+				pendingCheck = &checks[i]
+				break
+			}
+		}
+		if pendingCheck == nil || pendingCheck.Status != CheckWarn {
+			t.Fatalf("D119 doctor must report CheckWarn when Close fails, got %+v", checks)
+		}
+		afterPending := intent.Pending(intent.Dir(root))
+		if len(afterPending) != 1 || afterPending[0].ID != beforePending[0].ID {
+			t.Fatalf("D119 doctor must keep original intent when Close fails: before=%+v after=%+v", beforePending, afterPending)
+		}
+		afterBytes, err := os.ReadFile(receiptPath)
+		if err != nil || !bytes.Equal(beforeBytes, afterBytes) {
+			t.Fatalf("D119 original intent bytes changed when Close failed: err=%v", err)
+		}
+	})
+}
+
+func TestD119_SNATReadyStateAndStatusForms(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		fields      string
+		expectReady bool
+	}{
+		{"state_created_only", `"state":"created"`, true},
+		{"state_updating_only", `"state":"updating"`, true},
+		{"status_running_only", `"status":"RUNNING"`, true},
+		{"state_created_and_status_running", `"state":"created","status":"RUNNING"`, true},
+		{"state_updating_and_status_running", `"state":"updating","status":"RUNNING"`, true},
+		{"state_creating_and_status_running_not_ready", `"state":"creating","status":"RUNNING"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(config.EnvConfigDir, t.TempDir())
+			now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+			restore := clock.Now
+			clock.Now = func() time.Time { return now }
+			t.Cleanup(func() { clock.Now = restore })
+
+			var posts atomic.Int32
+			var listed atomic.Bool
+			const gwID = "00000000-0000-4000-8000-000000000095"
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/v1/availability-zones", func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprintf(w, `{"items":[{"id":%q,"name":"ru.AZ-1"}],"total":1}`, zoneAZ1)
+			})
+			mux.HandleFunc("GET /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
+				if listed.Load() {
+					fmt.Fprintf(w, `{"items":[{"id":%q,"name":"egress","nat_type":%q,"availability_zone_id":%q,%s}],"total":1}`, gwID, provision.NATTypePublicSNAT, zoneAZ1, tc.fields)
+					return
+				}
+				io.WriteString(w, `{"items":[],"total":0}`)
+			})
+			mux.HandleFunc("POST /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
+				posts.Add(1)
+				http.Error(w, `{"message":"gateway timeout"}`, http.StatusGatewayTimeout)
+			})
+			s := httptest.NewServer(mux)
+			t.Cleanup(s.Close)
+
+			root := t.TempDir()
+			r := gatewayRegistry(root, s.URL)
+			args := map[string]any{"name": "egress", "availability_zone_id": zoneAZ1, "confirmed": true}
+			if _, text, failed := callNamed(t, r, "snat_create", args); !failed || posts.Load() != 1 {
+				t.Fatalf("D119 initial create: posts=%d %s", posts.Load(), text)
+			}
+
+			listed.Store(true)
+			out, text, failed := callNamed(t, r, "snat_create", args)
+			if !failed || out["existing_id"] != gwID || posts.Load() != 1 {
+				t.Fatalf("D119 repeat with %s: posts=%d %s", tc.name, posts.Load(), text)
+			}
+			left := intent.Pending(intent.Dir(root))
+			obsEntries, obsErr := os.ReadDir(readyGatewayDir(root))
+			if tc.expectReady {
+				if len(left) != 0 {
+					t.Fatalf("D119 ready SNAT (%s) must close pending intent, left=%+v", tc.name, left)
+				}
+				if obsErr != nil || len(obsEntries) != 1 {
+					t.Fatalf("D119 ready SNAT (%s) must record gateway in observed/: err=%v entries=%v", tc.name, obsErr, obsEntries)
+				}
+			} else {
+				if len(left) != 1 {
+					t.Fatalf("D119 non-ready SNAT (%s) must keep pending intent open, left=%+v", tc.name, left)
+				}
+				if obsErr == nil && len(obsEntries) != 0 {
+					t.Fatalf("D119 non-ready SNAT (%s) must not write observed/: entries=%v", tc.name, obsEntries)
+				}
+			}
+		})
 	}
 }
 
@@ -2305,8 +2612,8 @@ func TestD119_VisibilityStorageErrorAndRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Plant a directory at <id>.lock so OpenNoFollow in MarkObserved fails with a local storage error (not ErrLocked/ErrNotExist).
-		lockPath := filepath.Join(opened.Dir, opened.ID+".lock")
+		// Plant a directory at <id>.meta.lock so OpenNoFollow in MarkObserved fails with a local storage error (not ErrLocked/ErrNotExist).
+		lockPath := filepath.Join(opened.Dir, opened.ID+".meta.lock")
 		if err := os.Mkdir(lockPath, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -2337,8 +2644,68 @@ func TestD119_VisibilityStorageErrorAndRecovery(t *testing.T) {
 	})
 }
 
-func TestD119_VisibilitySymlinkRejected(t *testing.T) {
-	t.Run("visibility_symlink_outside_state", func(t *testing.T) {
+func snapshotDirInventory(t *testing.T, dir string) map[string][]byte {
+	t.Helper()
+	inv := map[string][]byte{}
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			inv[rel+"/"] = nil
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		inv[rel] = data
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("snapshotDirInventory(%s): %v", dir, err)
+	}
+	return inv
+}
+
+func assertDirInventoryEqual(t *testing.T, label string, before, after map[string][]byte) {
+	t.Helper()
+	if len(before) != len(after) {
+		t.Fatalf("%s directory inventory changed: before=%v after=%v", label, inventoryKeys(before), inventoryKeys(after))
+	}
+	for k, want := range before {
+		got, ok := after[k]
+		if !ok || !bytes.Equal(want, got) {
+			t.Fatalf("%s entry %q changed: present=%v", label, k, ok)
+		}
+	}
+}
+
+func inventoryKeys(inv map[string][]byte) []string {
+	keys := make([]string, 0, len(inv))
+	for k := range inv {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// verifyStateBoundaryLinkRejected verifies that links/reparse points on dataDir,
+// intents, or visibility are rejected before any file write or ACL mutation,
+// leaving the full external directory inventory, original receipt bytes, and
+// cloud POST count (0) completely untouched.
+func verifyStateBoundaryLinkRejected(t *testing.T, makeLink func(t *testing.T, target, link string)) {
+	t.Helper()
+
+	t.Run("dataDir_link_outside_state", func(t *testing.T) {
 		t.Setenv(config.EnvConfigDir, t.TempDir())
 		now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
 		restore := clock.Now
@@ -2355,7 +2722,10 @@ func TestD119_VisibilitySymlinkRejected(t *testing.T) {
 		}
 		root, _ := r.stateDir()
 		args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine, "confirmed": true}
-		opened, err := intent.Open(intent.Dir(root), intent.Intent{
+
+		outsideData := t.TempDir()
+		outsideIntents := filepath.Join(outsideData, "intents")
+		opened, err := intent.Open(outsideIntents, intent.Intent{
 			Tool:           "vpc_route_create",
 			Target:         "vpc_id=" + strings.ToUpper(faultVPC),
 			Key:            eng.Maker(),
@@ -2369,33 +2739,28 @@ func TestD119_VisibilitySymlinkRejected(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		receiptPath := filepath.Join(opened.Dir, opened.ID+".json")
-		before, err := os.ReadFile(receiptPath)
+		receiptPath := filepath.Join(outsideIntents, opened.ID+".json")
+		beforeReceipt, err := os.ReadFile(receiptPath)
 		if err != nil {
 			t.Fatal(err)
 		}
+		beforeInv := snapshotDirInventory(t, outsideData)
 
-		outside := t.TempDir()
-		visLink := filepath.Join(intent.Dir(root), "visibility")
-		if err := os.Symlink(outside, visLink); err != nil {
-			t.Skipf("symlinks unavailable: %v", err)
-		}
+		dataDir := filepath.Dir(intent.Dir(root))
+		makeLink(t, outsideData, dataDir)
 
 		out, text, failed := callNamed(t, r, "vpc_route_create", args)
 		if !failed || out["status"] != "error" || out["reason"] != clierrors.CodeConfigInvalid || out["interrupted"] != nil || api.posts != 0 {
-			t.Fatalf("D119 symlink on visibility must fail with CONFIG_INVALID and 0 POSTs, posts=%d: %s", api.posts, text)
+			t.Fatalf("D119 link on dataDir must fail with CONFIG_INVALID and 0 POSTs, posts=%d: %s", api.posts, text)
 		}
-		entries, err := os.ReadDir(outside)
-		if err != nil || len(entries) != 0 {
-			t.Fatalf("D119 external directory must remain untouched: err=%v entries=%v", err, entries)
-		}
-		after, err := os.ReadFile(receiptPath)
-		if err != nil || !bytes.Equal(before, after) {
+		assertDirInventoryEqual(t, "D119 outsideData", beforeInv, snapshotDirInventory(t, outsideData))
+		afterReceipt, err := os.ReadFile(receiptPath)
+		if err != nil || !bytes.Equal(beforeReceipt, afterReceipt) {
 			t.Fatalf("D119 historical receipt must remain unchanged: err=%v", err)
 		}
 	})
 
-	t.Run("intents_symlink_outside_state", func(t *testing.T) {
+	t.Run("intents_link_outside_state", func(t *testing.T) {
 		t.Setenv(config.EnvConfigDir, t.TempDir())
 		now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
 		restore := clock.Now
@@ -2429,28 +2794,78 @@ func TestD119_VisibilitySymlinkRejected(t *testing.T) {
 			t.Fatal(err)
 		}
 		receiptPath := filepath.Join(outsideIntents, opened.ID+".json")
-		before, err := os.ReadFile(receiptPath)
+		beforeReceipt, err := os.ReadFile(receiptPath)
 		if err != nil {
 			t.Fatal(err)
 		}
+		beforeInv := snapshotDirInventory(t, outsideIntents)
 
 		dataDir := filepath.Dir(intent.Dir(root))
 		if err := config.MkdirPrivate(dataDir); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(outsideIntents, intent.Dir(root)); err != nil {
-			t.Skipf("symlinks unavailable: %v", err)
-		}
+		makeLink(t, outsideIntents, intent.Dir(root))
 
 		out, text, failed := callNamed(t, r, "vpc_route_create", args)
 		if !failed || out["status"] != "error" || out["reason"] != clierrors.CodeConfigInvalid || out["interrupted"] != nil || api.posts != 0 {
-			t.Fatalf("D119 symlink on intents must fail with CONFIG_INVALID and 0 POSTs, posts=%d: %s", api.posts, text)
+			t.Fatalf("D119 link on intents must fail with CONFIG_INVALID and 0 POSTs, posts=%d: %s", api.posts, text)
 		}
-		if _, err := os.Lstat(filepath.Join(outsideIntents, "visibility")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("D119 visibility directory must not be created through intents symlink: stat err=%v", err)
+		assertDirInventoryEqual(t, "D119 outsideIntents", beforeInv, snapshotDirInventory(t, outsideIntents))
+		afterReceipt, err := os.ReadFile(receiptPath)
+		if err != nil || !bytes.Equal(beforeReceipt, afterReceipt) {
+			t.Fatalf("D119 historical receipt must remain unchanged: err=%v", err)
 		}
-		after, err := os.ReadFile(receiptPath)
-		if err != nil || !bytes.Equal(before, after) {
+	})
+
+	t.Run("visibility_link_outside_state", func(t *testing.T) {
+		t.Setenv(config.EnvConfigDir, t.TempDir())
+		now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+		restore := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = restore })
+
+		api := new(networkOperationAPI)
+		policy := projectscope.New([]string{raProject})
+		r := waitingRegistry(t, api)
+		r.SetProjectPolicy(policy)
+		eng, err := r.newEngine(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, _ := r.stateDir()
+		args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine, "confirmed": true}
+		opened, err := intent.Open(intent.Dir(root), intent.Intent{
+			Tool:           "vpc_route_create",
+			Target:         "vpc_id=" + strings.ToUpper(faultVPC),
+			Key:            eng.Maker(),
+			KeyFingerprint: makerFingerprint(eng),
+			PID:            99999999,
+			Sent:           true,
+			Ended:          true,
+			Surface:        "cli",
+			Canon:          r.canonArgs("vpc_route_create", args),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		receiptPath := filepath.Join(opened.Dir, opened.ID+".json")
+		beforeReceipt, err := os.ReadFile(receiptPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		outsideVis := t.TempDir()
+		beforeInv := snapshotDirInventory(t, outsideVis)
+		visLink := filepath.Join(intent.Dir(root), "visibility")
+		makeLink(t, outsideVis, visLink)
+
+		out, text, failed := callNamed(t, r, "vpc_route_create", args)
+		if !failed || out["status"] != "error" || out["reason"] != clierrors.CodeConfigInvalid || out["interrupted"] != nil || api.posts != 0 {
+			t.Fatalf("D119 link on visibility must fail with CONFIG_INVALID and 0 POSTs, posts=%d: %s", api.posts, text)
+		}
+		assertDirInventoryEqual(t, "D119 outsideVis", beforeInv, snapshotDirInventory(t, outsideVis))
+		afterReceipt, err := os.ReadFile(receiptPath)
+		if err != nil || !bytes.Equal(beforeReceipt, afterReceipt) {
 			t.Fatalf("D119 historical receipt must remain unchanged: err=%v", err)
 		}
 	})

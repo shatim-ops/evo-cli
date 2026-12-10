@@ -556,9 +556,14 @@ func (r *Registry) findMade(dir, key, project string, eng *engine.Engine, entrie
 // must not turn a delayed, previously confirmed call into a new purchase.
 func readyGatewayDir(root string) string { return filepath.Join(intent.Dir(root), "observed") }
 
+func gatewayReady(row map[string]any) bool {
+	st := madeState(row)
+	return madeKind(st) == stateMade || strings.EqualFold(st, "running")
+}
+
 func (r *Registry) recordGatewayReady(mc madeCall, row map[string]any, eng *engine.Engine) bool {
 	root, ok := r.stateDir()
-	if !ok || madeKind(madeState(row)) != stateMade {
+	if !ok || !gatewayReady(row) {
 		return false
 	}
 	mc.Next = "snat_list"

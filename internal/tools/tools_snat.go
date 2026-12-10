@@ -84,7 +84,7 @@ func (s *Registry) handleSnatList(ctx context.Context, args map[string]any) (str
 			"id":                   g["id"],
 			"name":                 g["name"],
 			"nat_type":             g["nat_type"],
-			"status":               firstNonNil(g["status"], g["state"]),
+			"status":               gatewayStatus(g),
 			"availability_zone_id": gatewayZoneID(g),
 			"availability_zone":    firstNonNil(g["availability_zone_name"], nested(g, "availability_zone", "name")),
 		})
@@ -233,6 +233,15 @@ func firstNonNil(vals ...any) any {
 		}
 	}
 	return nil
+}
+
+// gatewayStatus reads a gateway's state consistently with madeState (preferring
+// state over status) while preserving the public snat_list status field.
+func gatewayStatus(g map[string]any) any {
+	if st := madeState(g); st != "" {
+		return st
+	}
+	return firstNonNil(g["state"], g["status"])
 }
 
 // nested is m[key][field] of an API answer kept as a map (the compute
