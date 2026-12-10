@@ -9,10 +9,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -31,17 +31,13 @@ type dsaTestPubKey struct {
 	wire []byte
 }
 
+const real1024DSAPubBlobB64 = "AAAAB3NzaC1kc3MAAACBAOprjCryDU1XbBmuqBbAURK8RG23hefVgxbGNMnMDZPrRDPW5eqWbfd7Z7xAkn5NIZkj8JnXI0/4wKcCdxx5QoxdeF3kpB4++UU8dAQ5PGMgMMCNYSxONMZpq5jUe8It6QN8D+nZivkMjFklV/qWhnlQ9+miNXljlGoRvtZ2uWwFAAAAFQDS/P2V6R+h/TajKFpCi96nB7+huwAAAIAIl1BaF70n8/u1h0k08emoEphbRxMSBPixohFuhp/CmTtBKXmN7VY9XsLeoG6YBX+5etfF5pA0hGikDQuTrEJULVpopWSoITK+rZDpnjouyjfPAXzrKJLm/SrNC2w8YW6qCV8U7cm79gzSw6CBHkoM/ganoq5kvujeIWJKCf8nBQAAAIEAtvehVirsTqBrToDv+8e+lnJ0FF22b8HOJKcZgRRv/FOoIWB4l1o1KXi9SlBo/9Ov0drc4s2SlgKoNuWxX0WkQRjfYBsUG+NnWkBJ4d1AjCRPQWLUhmKH1w8+KXTIGvsTrVCB+sh7jyXFkGHOc28bF4xELtKEkYwgh8+lePcXzrw="
+
 func newDSATestSigner() ssh.Signer {
-	wire := ssh.Marshal(struct {
-		Type       string
-		P, Q, G, Y *big.Int
-	}{
-		Type: ssh.InsecureKeyAlgoDSA,
-		P:    big.NewInt(0x7fffffff),
-		Q:    big.NewInt(0x7fff),
-		G:    big.NewInt(2),
-		Y:    big.NewInt(0x1234567),
-	})
+	wire, err := base64.StdEncoding.DecodeString(real1024DSAPubBlobB64)
+	if err != nil {
+		panic(err)
+	}
 	return dsaTestSigner{pub: dsaTestPubKey{wire: wire}}
 }
 
@@ -228,9 +224,9 @@ func TestClassifyDialError_HostKeyAlgorithmNegotiation(t *testing.T) {
 		t.Errorf("AlgorithmNegotiationError(host key): code = %q, want %q", got, clerrors.CodeSSHHostKeyUnsupported)
 	}
 
-	plainHostKey := errors.New(`ssh: handshake failed: ssh: no common algorithm for host key; we offered: ["ssh-ed25519"], peer offered: ["ssh-dss"]`)
-	if got := codeOf(classifyDialError(plainHostKey)); got != clerrors.CodeSSHHostKeyUnsupported {
-		t.Errorf("string host key error: code = %q, want %q", got, clerrors.CodeSSHHostKeyUnsupported)
+	plainHostKey := errors.New(`ssh: disconnect, reason 11: no common algorithm for host key; we offered: ["ssh-ed25519"], peer offered: ["ssh-dss"]`)
+	if got := codeOf(classifyDialError(plainHostKey)); got != clerrors.CodeSSHTimeout {
+		t.Errorf("untyped error with matching substring: code = %q, want %q (must not spoof SSH_HOST_KEY_UNSUPPORTED)", got, clerrors.CodeSSHTimeout)
 	}
 
 	algCipher := fmt.Errorf("ssh: handshake failed: %w", &ssh.AlgorithmNegotiationError{

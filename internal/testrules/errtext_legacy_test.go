@@ -142,12 +142,6 @@ var inheritedErrorText = map[string]int{
 	"internal/tools/tools_stack.go\tRegistry.callTool\tmessage\t%s: unparseable result: %s": 1,
 	"internal/tools/tools_stack.go\tRegistry.callTool\tmessage\tunknown tool %q":            1,
 
-	"internal/tools/userkeys.go\tdescribeUserKeys\terror\t; not sent to the VM":                             1,
-	"internal/tools/userkeys.go\tdescribeUserKeys\terror\tline %d":                                          1,
-	"internal/tools/userkeys.go\tdescribeUserKeys\terror\tlines %d-%d":                                      1,
-	"internal/tools/userkeys.go\tdescribeUserKeys\terror\tnot an authorized_keys entry; not sent to the VM": 1,
-	"internal/tools/userkeys.go\tdescribeUserKeys\terror\tthe file":                                         1,
-
 	"internal/updatecheck/updatecheck.go\tfetchLatestTag\tmessage\tunexpected status %d":                                           1,
 	"internal/updatecheck/updatecheck.go\tparseReleaseLocation\tmessage\tdisallowed character in location":                         1,
 	"internal/updatecheck/updatecheck.go\tparseReleaseLocation\tmessage\tdisallowed location components":                           1,

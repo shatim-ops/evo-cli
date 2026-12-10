@@ -821,12 +821,13 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	// leaves "creating" (seen live 2026-10-14). Login is by SSH key: the
 	// password is random and not kept.
 	imgMeta, filled, err := images.FillMetadata(imgDetail.MetadataFields, images.Inputs{
-		PublicKey:   e.SSHPubKey,
-		KeyLater:    true,
-		Hostname:    vmName,
-		Login:       "ubuntu",
-		GenPassword: func() string { return randomPassword(16) },
-		Values:      e.Config.ImageMetadata,
+		PublicKey:        e.SSHPubKey,
+		KeyLater:         true,
+		ValidateOwnerKey: true,
+		Hostname:         vmName,
+		Login:            "ubuntu",
+		GenPassword:      func() string { return randomPassword(16) },
+		Values:           e.Config.ImageMetadata,
 	})
 	if err != nil {
 		return state.DeploymentRecord{}, inProjectFile(err)
@@ -2219,11 +2220,7 @@ func (e *Engine) reconnect(ctx context.Context, ip, user, hostKey string) error 
 
 // isFatalSSHError reports errors that retrying cannot fix.
 func isFatalSSHError(err error) bool {
-	var cliErr *clerrors.CLIError
-	return stderrors.As(err, &cliErr) &&
-		(cliErr.Code == clerrors.CodeSSHAuthFailed ||
-			cliErr.Code == clerrors.CodeSSHHostKeyChanged ||
-			cliErr.Code == clerrors.CodeSSHHostKeyUnsupported)
+	return clerrors.IsFatalSSHError(err)
 }
 
 // lastLines returns up to n trailing lines of s.

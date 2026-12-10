@@ -9,19 +9,23 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/pem"
 	stderrors "errors"
 	"io"
-	"math/big"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/deploy"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -40,17 +44,13 @@ func (s testEngineDSASigner) Sign(io.Reader, []byte) (*ssh.Signature, error) {
 	return &ssh.Signature{Format: ssh.InsecureKeyAlgoDSA, Blob: make([]byte, 40)}, nil
 }
 
+const real1024DSAPubBlobB64 = "AAAAB3NzaC1kc3MAAACBAOprjCryDU1XbBmuqBbAURK8RG23hefVgxbGNMnMDZPrRDPW5eqWbfd7Z7xAkn5NIZkj8JnXI0/4wKcCdxx5QoxdeF3kpB4++UU8dAQ5PGMgMMCNYSxONMZpq5jUe8It6QN8D+nZivkMjFklV/qWhnlQ9+miNXljlGoRvtZ2uWwFAAAAFQDS/P2V6R+h/TajKFpCi96nB7+huwAAAIAIl1BaF70n8/u1h0k08emoEphbRxMSBPixohFuhp/CmTtBKXmN7VY9XsLeoG6YBX+5etfF5pA0hGikDQuTrEJULVpopWSoITK+rZDpnjouyjfPAXzrKJLm/SrNC2w8YW6qCV8U7cm79gzSw6CBHkoM/ganoq5kvujeIWJKCf8nBQAAAIEAtvehVirsTqBrToDv+8e+lnJ0FF22b8HOJKcZgRRv/FOoIWB4l1o1KXi9SlBo/9Ov0drc4s2SlgKoNuWxX0WkQRjfYBsUG+NnWkBJ4d1AjCRPQWLUhmKH1w8+KXTIGvsTrVCB+sh7jyXFkGHOc28bF4xELtKEkYwgh8+lePcXzrw="
+
 func newTestEngineDSASigner() ssh.Signer {
-	wire := ssh.Marshal(struct {
-		Type       string
-		P, Q, G, Y *big.Int
-	}{
-		Type: ssh.InsecureKeyAlgoDSA,
-		P:    big.NewInt(0x7fffffff),
-		Q:    big.NewInt(0x7fff),
-		G:    big.NewInt(2),
-		Y:    big.NewInt(0x1234567),
-	})
+	wire, err := base64.StdEncoding.DecodeString(real1024DSAPubBlobB64)
+	if err != nil {
+		panic(err)
+	}
 	return testEngineDSASigner{pub: testEngineDSAPubKey{wire: wire}}
 }
 
@@ -272,4 +272,165 @@ func TestDeployAndLogs_DSAOnlyHostKey_RecordsPermanentStatus(t *testing.T) {
 			t.Fatalf("Logs reason = %q, want %q (err: %v)", got, clerrors.CodeSSHHostKeyUnsupported, err)
 		}
 	})
+}
+
+// MEDIUM 1: compose deploy with an explicit DSA key in .evo.yaml image_metadata
+// must fail with CONFIG_INVALID before consent (0 Gate/FIP/VM calls), while a
+// supported Ed25519 key preserves its explicit metadata behavior.
+func TestDeploy_ComposeImageMetadata_DSAKeyRefusedBeforeConsent(t *testing.T) {
+	dsaKey := ssh.InsecureKeyAlgoDSA + " " + real1024DSAPubBlobB64 + " legacy@host"
+	_, clientPub := testEngineClientKey(t)
+	edKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(clientPub))) + " owner@host"
+
+	t.Run("explicit DSA key in .evo.yaml refused before consent with 0 FIP and VM calls", func(t *testing.T) {
+		cloud := catalogForDeploy()
+		var fipCalls, vmCalls, gateCalls int
+		cloud.createFloatingIPFn = func(_ context.Context, _ provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+			fipCalls++
+			return &provision.FloatingIP{ID: "fip-1", IPAddress: "127.0.0.1"}, nil
+		}
+		cloud.createVMFn = func(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+			vmCalls++
+			return &provision.VM{ID: "vm-1", Name: req.Name, Status: "active"}, nil
+		}
+		eng, dir := newTestEngine(t, cloud, newMockDeployer())
+		eng.Config.ImageID = imgUbuntu
+		eng.Config.ImageMetadata = map[string]string{"public_key": dsaKey}
+
+		opts := newDeployOpts(t, dir)
+		opts.Gate = func(_ context.Context, _ *confirm.Preview) (bool, error) {
+			gateCalls++
+			return true, nil
+		}
+		err := eng.Deploy(context.Background(), opts)
+		if err == nil {
+			t.Fatal("Deploy accepted explicit DSA key in .evo.yaml")
+		}
+		if got := clerrors.Reason(err); got != clerrors.CodeConfigInvalid {
+			t.Fatalf("reason = %q, want %q (err: %v)", got, clerrors.CodeConfigInvalid, err)
+		}
+		if got := clerrors.ExitCode(err); got != clerrors.ExitAuth {
+			t.Fatalf("exit code = %d, want %d", got, clerrors.ExitAuth)
+		}
+		var ce *clerrors.CLIError
+		if !stderrors.As(err, &ce) {
+			t.Fatalf("expected *CLIError, got %T", err)
+		}
+		if !strings.Contains(ce.Message, "ssh-dss") || !strings.Contains(ce.Message, "DSA") {
+			t.Errorf("message = %q, want ssh-dss (DSA)", ce.Message)
+		}
+		if !strings.Contains(ce.Hint, "ssh-keygen -t ed25519") {
+			t.Errorf("hint = %q, want Ed25519 guidance", ce.Hint)
+		}
+		if gateCalls != 0 || fipCalls != 0 || vmCalls != 0 || cloud.createCalled {
+			t.Errorf("side effects before refusal: gate=%d fip=%d vm=%d createCalled=%v", gateCalls, fipCalls, vmCalls, cloud.createCalled)
+		}
+	})
+
+	t.Run("explicit Ed25519 key in .evo.yaml succeeds and stays in request metadata", func(t *testing.T) {
+		cloud := catalogForDeploy()
+		eng, dir := newTestEngine(t, cloud, newMockDeployer())
+		eng.Config.ImageID = imgUbuntu
+		eng.Config.ImageMetadata = map[string]string{"public_key": edKey}
+
+		if err := eng.Deploy(context.Background(), newDeployOpts(t, dir)); err != nil {
+			t.Fatalf("Deploy with valid Ed25519 in .evo.yaml failed: %v", err)
+		}
+		if got := cloud.createReq.ImageMetadata["public_key"]; got != edKey {
+			t.Errorf("CreateVM ImageMetadata[public_key] = %q, want %q", got, edKey)
+		}
+	})
+}
+
+// LOW 3: Logs on a VM in transitional states ("starting", "rebooting") must NOT
+// overwrite permanent host-key failure hints (SSH_HOST_KEY_UNSUPPORTED,
+// SSH_HOST_KEY_CHANGED) with a "wait until running / vm_get" suggestion.
+func TestLogs_TransitionalVMStates_PreserveHostKeyHints(t *testing.T) {
+	keyPEM, clientPub := testEngineClientKey(t)
+	dsaSigner := newTestEngineDSASigner()
+	dsaFP := ssh.FingerprintSHA256(dsaSigner.PublicKey())
+
+	_, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edSigner, err := ssh.NewSignerFromKey(edPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dsaHost, dsaPort, _ := startLoopbackSSHServer(t, clientPub, []ssh.Signer{dsaSigner})
+	mixedHost, mixedPort, _ := startLoopbackSSHServer(t, clientPub, []ssh.Signer{dsaSigner, edSigner})
+
+	for _, lang := range []struct {
+		code       string
+		wantVerify string
+		wantAlgo   string
+	}{
+		{code: i18n.EN, wantVerify: "independent channel", wantAlgo: "Ed25519"},
+		{code: i18n.RU, wantVerify: "независимому каналу", wantAlgo: "Ed25519"},
+	} {
+		for _, vmStatus := range []string{"starting", "rebooting"} {
+			for _, tc := range []struct {
+				name       string
+				host       string
+				port       int
+				wantReason string
+				checkAlgo  bool
+			}{
+				{name: "SSH_HOST_KEY_UNSUPPORTED", host: dsaHost, port: dsaPort, wantReason: clerrors.CodeSSHHostKeyUnsupported, checkAlgo: true},
+				{name: "SSH_HOST_KEY_CHANGED", host: mixedHost, port: mixedPort, wantReason: clerrors.CodeSSHHostKeyChanged, checkAlgo: false},
+			} {
+				t.Run(lang.code+"/"+vmStatus+"/"+tc.name, func(t *testing.T) {
+					prev := i18n.Lang()
+					i18n.SetLang(lang.code)
+					t.Cleanup(func() { i18n.SetLang(prev) })
+
+					cloud := &mockCloudAPI{
+						getVMFn: func(_ context.Context, id string) (*provision.VM, error) {
+							return &provision.VM{ID: id, Name: "web", Status: vmStatus}, nil
+						},
+					}
+					dep := &loopbackSSHDeployer{SSHDeployer: deploy.NewSSHDeployer(), port: tc.port}
+					eng, dir := newTestEngine(t, cloud, newMockDeployer())
+					eng.Deployer = dep
+					eng.SSHKeyPEM = keyPEM
+
+					sf := &state.File{Version: 1}
+					sf.UpsertDeployment(state.DeploymentRecord{
+						ID: "dep-1", VMID: "vm-1", VMIP: tc.host, SSHUser: "user1", Status: "running",
+						SSHHostKeyFingerprint: dsaFP,
+					})
+					if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+						t.Fatal(err)
+					}
+
+					err := eng.Logs(context.Background(), LogsOptions{Tail: 10})
+					if err == nil {
+						t.Fatalf("Logs unexpectedly succeeded")
+					}
+					if got := clerrors.Reason(err); got != tc.wantReason {
+						t.Fatalf("reason = %q, want %q (err: %v)", got, tc.wantReason, err)
+					}
+					var transitErr *VMInTransitError
+					if stderrors.As(err, &transitErr) {
+						t.Errorf("permanent host-key error was wrapped in VMInTransitError: %v", err)
+					}
+					var ce *clerrors.CLIError
+					if !stderrors.As(err, &ce) {
+						t.Fatalf("expected *CLIError, got %T", err)
+					}
+					if ce.Details["next_tool"] == "vm_get" || ce.Details["cause"] == "vm_in_transition" {
+						t.Errorf("Details overwritten with transit metadata: %v", ce.Details)
+					}
+					if !strings.Contains(ce.Hint, lang.wantVerify) {
+						t.Errorf("Hint lost independent-channel verification guidance: %q", ce.Hint)
+					}
+					if tc.checkAlgo && !strings.Contains(ce.Hint, lang.wantAlgo) {
+						t.Errorf("Hint lost host-key algorithm guidance: %q", ce.Hint)
+					}
+				})
+			}
+		}
+	}
 }

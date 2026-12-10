@@ -369,13 +369,11 @@ func classifyDialError(err error) *clerrors.CLIError {
 
 // isHostKeyAlgorithmError reports a permanent SSH handshake failure where the
 // server offers no host key algorithm supported by the client (for example,
-// only legacy ssh-dss/DSA).
+// only legacy ssh-dss/DSA). Only the typed ssh.AlgorithmNegotiationError is
+// trusted so remote disconnect/banner text cannot spoof the classification.
 func isHostKeyAlgorithmError(err error) bool {
 	var algErr *ssh.AlgorithmNegotiationError
-	if errors.As(err, &algErr) {
-		return algErr.What == "host key"
-	}
-	return strings.Contains(err.Error(), "no common algorithm for host key")
+	return errors.As(err, &algErr) && algErr.What == "host key"
 }
 
 // isTimeoutError checks whether err is a network timeout.

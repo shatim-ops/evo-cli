@@ -6,33 +6,29 @@ package tools
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
-	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
+// real1024DSAPubBlobB64 is a genuine 1024/160-bit RFC 4253 ssh-dss public key
+// blob accepted by golang.org/x/crypto/ssh <= v0.58.0.
+const real1024DSAPubBlobB64 = "AAAAB3NzaC1kc3MAAACBAOprjCryDU1XbBmuqBbAURK8RG23hefVgxbGNMnMDZPrRDPW5eqWbfd7Z7xAkn5NIZkj8JnXI0/4wKcCdxx5QoxdeF3kpB4++UU8dAQ5PGMgMMCNYSxONMZpq5jUe8It6QN8D+nZivkMjFklV/qWhnlQ9+miNXljlGoRvtZ2uWwFAAAAFQDS/P2V6R+h/TajKFpCi96nB7+huwAAAIAIl1BaF70n8/u1h0k08emoEphbRxMSBPixohFuhp/CmTtBKXmN7VY9XsLeoG6YBX+5etfF5pA0hGikDQuTrEJULVpopWSoITK+rZDpnjouyjfPAXzrKJLm/SrNC2w8YW6qCV8U7cm79gzSw6CBHkoM/ganoq5kvujeIWJKCf8nBQAAAIEAtvehVirsTqBrToDv+8e+lnJ0FF22b8HOJKcZgRRv/FOoIWB4l1o1KXi9SlBo/9Ov0drc4s2SlgKoNuWxX0WkQRjfYBsUG+NnWkBJ4d1AjCRPQWLUhmKH1w8+KXTIGvsTrVCB+sh7jyXFkGHOc28bF4xELtKEkYwgh8+lePcXzrw="
+
 func testValidDSAKey(comment string) string {
-	blob := ssh.Marshal(struct {
-		Type       string
-		P, Q, G, Y *big.Int
-	}{
-		Type: ssh.InsecureKeyAlgoDSA,
-		P:    big.NewInt(0x7fffffff),
-		Q:    big.NewInt(0x7fff),
-		G:    big.NewInt(2),
-		Y:    big.NewInt(0x1234567),
-	})
-	line := ssh.InsecureKeyAlgoDSA + " " + base64.StdEncoding.EncodeToString(blob)
+	line := ssh.InsecureKeyAlgoDSA + " " + real1024DSAPubBlobB64
 	if comment != "" {
 		line += " " + comment
 	}
@@ -207,19 +203,31 @@ func TestUserAuthorizedKeys_DSAAndCorruptedAndEd25519(t *testing.T) {
 	edFP := ssh.FingerprintSHA256(edPub)
 
 	for _, lang := range []struct {
-		code      string
-		wantDSA   string
-		notBroken string
+		code       string
+		wantPrefix string
+		wantDSA    string
+		wantSuffix string
+		wantBroken string
+		wantBad    string
+		forbidSub  string
 	}{
 		{
-			code:      i18n.EN,
-			wantDSA:   "unsupported ssh-dss (DSA) public key",
-			notBroken: "not a valid ssh-dss",
+			code:       i18n.EN,
+			wantPrefix: "line ",
+			wantDSA:    "unsupported ssh-dss (DSA) public key",
+			wantSuffix: "; not sent to the VM",
+			wantBroken: "not a valid ssh-dss public key",
+			wantBad:    "not an authorized_keys entry",
+			forbidSub:  "not a valid ssh-dss",
 		},
 		{
-			code:      i18n.RU,
-			wantDSA:   "неподдерживаемый публичный ключ ssh-dss (DSA)",
-			notBroken: "not a valid ssh-dss",
+			code:       i18n.RU,
+			wantPrefix: "строка ",
+			wantDSA:    "неподдерживаемый публичный ключ ssh-dss (DSA)",
+			wantSuffix: "; на ВМ не отправляется",
+			wantBroken: "некорректный публичный ключ ssh-dss",
+			wantBad:    "не запись authorized_keys",
+			forbidSub:  "not sent to the VM",
 		},
 	} {
 		t.Run("unit_"+lang.code, func(t *testing.T) {
@@ -256,18 +264,18 @@ func TestUserAuthorizedKeys_DSAAndCorruptedAndEd25519(t *testing.T) {
 			}
 			for _, idx := range []int{1, 2} {
 				msg, _ := shown[idx]["error"].(string)
-				if !strings.Contains(msg, lang.wantDSA) || !strings.Contains(msg, "not sent to the VM") {
-					t.Errorf("shown[%d] = %q, want %q and 'not sent to the VM'", idx, msg, lang.wantDSA)
+				if !strings.HasPrefix(msg, lang.wantPrefix) || !strings.Contains(msg, lang.wantDSA) || !strings.HasSuffix(msg, lang.wantSuffix) {
+					t.Errorf("shown[%d] = %q, want prefix %q, %q, suffix %q", idx, msg, lang.wantPrefix, lang.wantDSA, lang.wantSuffix)
 				}
-				if strings.Contains(msg, lang.notBroken) {
-					t.Errorf("shown[%d] falsely calls valid DSA broken: %q", idx, msg)
+				if strings.Contains(msg, lang.forbidSub) {
+					t.Errorf("shown[%d] contains forbidden %q: %q", idx, lang.forbidSub, msg)
 				}
 			}
-			if msg, _ := shown[3]["error"].(string); !strings.Contains(msg, "not a valid ssh-dss public key") {
-				t.Errorf("shown[3] (broken ssh-dss) = %q, want 'not a valid ssh-dss public key'", msg)
+			if msg, _ := shown[3]["error"].(string); !strings.Contains(msg, lang.wantBroken) || !strings.HasSuffix(msg, lang.wantSuffix) {
+				t.Errorf("shown[3] (broken ssh-dss) = %q, want %q + %q", msg, lang.wantBroken, lang.wantSuffix)
 			}
-			if msg, _ := shown[4]["error"].(string); !strings.Contains(msg, "not an authorized_keys entry") {
-				t.Errorf("shown[4] (garbage) = %q, want 'not an authorized_keys entry'", msg)
+			if msg, _ := shown[4]["error"].(string); !strings.Contains(msg, lang.wantBad) || !strings.HasSuffix(msg, lang.wantSuffix) {
+				t.Errorf("shown[4] (garbage) = %q, want %q + %q", msg, lang.wantBad, lang.wantSuffix)
 			}
 		})
 	}
@@ -299,4 +307,146 @@ func TestUserAuthorizedKeys_DSAAndCorruptedAndEd25519(t *testing.T) {
 			t.Errorf("user_ssh_keys[0].error = %q", msg)
 		}
 	})
+}
+
+type fakeUserKeysSSH struct {
+	connectFn func(attempt int) error
+	attempts  *atomic.Int32
+}
+
+func (f *fakeUserKeysSSH) Connect(_ context.Context, _ string, _ int, _ string, _ []byte, _ string) error {
+	n := int(f.attempts.Add(1))
+	return f.connectFn(n)
+}
+func (f *fakeUserKeysSSH) Exec(_ context.Context, _ string) (string, error) { return "", nil }
+func (f *fakeUserKeysSSH) Close() error                                     { return nil }
+func (f *fakeUserKeysSSH) HostKeyLine() string                              { return "127.0.0.1 ssh-ed25519 AAAA" }
+
+// LOW 2: appendUserKeys stops immediately on permanent SSH host-key errors
+// (SSH_HOST_KEY_UNSUPPORTED, SSH_HOST_KEY_CHANGED) while still retrying
+// transient SSH_AUTH_FAILED on a freshly booted VM.
+func TestAppendUserKeys_PermanentHostKeyStopsImmediatelyButAuthFailedRetries(t *testing.T) {
+	origNew := newUserKeysSSH
+	origWait := userKeysRetryWait
+	userKeysRetryWait = time.Millisecond
+	t.Cleanup(func() {
+		newUserKeysSSH = origNew
+		userKeysRetryWait = origWait
+	})
+
+	for _, code := range []string{clierrors.CodeSSHHostKeyUnsupported, clierrors.CodeSSHHostKeyChanged} {
+		t.Run("permanent_"+code+"_no_retry", func(t *testing.T) {
+			var attempts atomic.Int32
+			newUserKeysSSH = func() userKeysSSHClient {
+				return &fakeUserKeysSSH{
+					attempts: &attempts,
+					connectFn: func(int) error {
+						return clierrors.New(code, "permanent host key failure", "hint")
+					},
+				}
+			}
+			_, err := appendUserKeys(context.Background(), "127.0.0.1", "user1", nil, []string{"ssh-ed25519 AAAA test@host"})
+			if got := clierrors.Reason(err); got != code {
+				t.Fatalf("reason = %q, want %q", got, code)
+			}
+			if got := attempts.Load(); got != 1 {
+				t.Errorf("Connect attempts = %d, want 1 (must stop on permanent host key error)", got)
+			}
+		})
+	}
+
+	t.Run("transient_SSH_AUTH_FAILED_retries_and_succeeds", func(t *testing.T) {
+		var attempts atomic.Int32
+		newUserKeysSSH = func() userKeysSSHClient {
+			return &fakeUserKeysSSH{
+				attempts: &attempts,
+				connectFn: func(n int) error {
+					if n == 1 {
+						return clierrors.New(clierrors.CodeSSHAuthFailed, "key not yet installed by cloud-init", "hint")
+					}
+					return nil
+				},
+			}
+		}
+		hk, err := appendUserKeys(context.Background(), "127.0.0.1", "user1", nil, []string{"ssh-ed25519 AAAA test@host"})
+		if err != nil {
+			t.Fatalf("appendUserKeys failed after transient SSH_AUTH_FAILED: %v", err)
+		}
+		if hk == "" {
+			t.Error("expected host key line after successful retry")
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Errorf("Connect attempts = %d, want 2", got)
+		}
+	})
+}
+
+// MEDIUM 2 (unit): deployPlanDelivery rejects a saved plan with an explicit DSA
+// key uniformly across personal CLI, stdio MCP, and HTTP MCP even when the
+// image also generates a password, while accepting an Ed25519 legacy plan.
+func TestDeployPlanDelivery_LegacyDSAPlanRefusedAllModes(t *testing.T) {
+	const sentinelComment = "SENTINEL-LEGACY-DSA-COMMENT@example.test"
+	dsaKey := testValidDSAKey(sentinelComment)
+	edKey := testPubKey(t, "owner@example.test")
+
+	eng := &engine.Engine{
+		Config:    config.Config{},
+		SSHPubKey: testPubKey(t, "agent@evo"),
+	}
+
+	dsaPlan := &deployplan.Plan{
+		PlanID:             "plan-legacy-dsa",
+		MetaSchemaVerified: true,
+		CallerSSHKey:       true,
+		SSHKeyFields:       []string{"public_key"},
+		PublicKey:          dsaKey,
+		MetaStatic:         map[string]string{"public_key": dsaKey, "name": "user1", "hostname": "web"},
+		MetaFields:         []string{"linux_password"},
+	}
+	edPlan := &deployplan.Plan{
+		PlanID:             "plan-legacy-ed",
+		MetaSchemaVerified: true,
+		CallerSSHKey:       true,
+		SSHKeyFields:       []string{"public_key"},
+		SSHKeyFingerprint:  deployplan.KeyFingerprint(edKey),
+		PublicKey:          edKey,
+		MetaStatic:         map[string]string{"public_key": edKey, "name": "user1", "hostname": "web"},
+		MetaFields:         []string{"linux_password"},
+	}
+
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"cli_personal", WithVMAccessMode(context.Background(), VMAccessPersonal)},
+		{"mcp_stdio", WithVMAccessMode(context.Background(), VMAccessLocal)},
+		{"mcp_http", WithVMAccessMode(context.Background(), VMAccessHTTP)},
+	} {
+		t.Run(tc.name+"_dsa_refused", func(t *testing.T) {
+			_, _, _, err := deployPlanDelivery(tc.ctx, eng, dsaPlan)
+			if err == nil {
+				t.Fatalf("%s: expected CONFIG_INVALID for legacy DSA plan", tc.name)
+			}
+			if got := clierrors.Reason(err); got != clierrors.CodeConfigInvalid {
+				t.Fatalf("%s: reason = %q, want %q (err: %v)", tc.name, got, clierrors.CodeConfigInvalid, err)
+			}
+			ce := err.(*clierrors.CLIError)
+			if !strings.Contains(ce.Message, "ssh-dss") || !strings.Contains(ce.Hint, "deploy_plan") {
+				t.Errorf("%s: message=%q hint=%q", tc.name, ce.Message, ce.Hint)
+			}
+			if strings.Contains(ce.Message+ce.Hint, sentinelComment) || strings.Contains(ce.Message+ce.Hint, real1024DSAPubBlobB64[:24]) {
+				t.Errorf("%s: raw DSA key or comment leaked into error: %s / %s", tc.name, ce.Message, ce.Hint)
+			}
+		})
+
+		t.Run(tc.name+"_ed25519_allowed", func(t *testing.T) {
+			_, filled, _, err := deployPlanDelivery(tc.ctx, eng, edPlan)
+			if err != nil {
+				t.Fatalf("%s: legacy Ed25519 plan unexpectedly refused: %v", tc.name, err)
+			}
+			if !filled.CallerKey {
+				t.Errorf("%s: expected CallerKey=true for valid Ed25519 plan", tc.name)
+			}
+		})
+	}
 }

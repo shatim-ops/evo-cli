@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"math/big"
 	"strings"
 	"testing"
@@ -18,24 +19,66 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
-// validDSAPublicKey builds a syntactically valid RFC 4253 ssh-dss public key
-// line (algorithm "ssh-dss" + four positive mpints p, q, g, y).
+// real1024DSAPubBlobB64 is a genuine FIPS 186-2 / RFC 4253 1024/160-bit ssh-dss
+// public key blob generated with crypto/dsa (P=1024 bits with MSB=1 requiring a
+// leading 0x00 mpint byte, Q=160 bits, 0 < G < P, 0 < Y < P), accepted by
+// golang.org/x/crypto/ssh v0.58.0.
+const real1024DSAPubBlobB64 = "AAAAB3NzaC1kc3MAAACBAOprjCryDU1XbBmuqBbAURK8RG23hefVgxbGNMnMDZPrRDPW5eqWbfd7Z7xAkn5NIZkj8JnXI0/4wKcCdxx5QoxdeF3kpB4++UU8dAQ5PGMgMMCNYSxONMZpq5jUe8It6QN8D+nZivkMjFklV/qWhnlQ9+miNXljlGoRvtZ2uWwFAAAAFQDS/P2V6R+h/TajKFpCi96nB7+huwAAAIAIl1BaF70n8/u1h0k08emoEphbRxMSBPixohFuhp/CmTtBKXmN7VY9XsLeoG6YBX+5etfF5pA0hGikDQuTrEJULVpopWSoITK+rZDpnjouyjfPAXzrKJLm/SrNC2w8YW6qCV8U7cm79gzSw6CBHkoM/ganoq5kvujeIWJKCf8nBQAAAIEAtvehVirsTqBrToDv+8e+lnJ0FF22b8HOJKcZgRRv/FOoIWB4l1o1KXi9SlBo/9Ov0drc4s2SlgKoNuWxX0WkQRjfYBsUG+NnWkBJ4d1AjCRPQWLUhmKH1w8+KXTIGvsTrVCB+sh7jyXFkGHOc28bF4xELtKEkYwgh8+lePcXzrw="
+
+// validDSAPublicKey returns a genuine 1024/160-bit RFC 4253 ssh-dss public key
+// line accepted by golang.org/x/crypto/ssh <= v0.58.0.
 func validDSAPublicKey(comment string) string {
-	blob := ssh.Marshal(struct {
-		Type       string
-		P, Q, G, Y *big.Int
-	}{
-		Type: ssh.InsecureKeyAlgoDSA,
-		P:    big.NewInt(0x7fffffff),
-		Q:    big.NewInt(0x7fff),
-		G:    big.NewInt(2),
-		Y:    big.NewInt(0x1234567),
-	})
-	line := ssh.InsecureKeyAlgoDSA + " " + base64.StdEncoding.EncodeToString(blob)
+	line := ssh.InsecureKeyAlgoDSA + " " + real1024DSAPubBlobB64
 	if comment != "" {
 		line += " " + comment
 	}
 	return line
+}
+
+func encodeSSHString(b []byte) []byte {
+	out := make([]byte, 4+len(b))
+	binary.BigEndian.PutUint32(out[:4], uint32(len(b)))
+	copy(out[4:], b)
+	return out
+}
+
+func makeRawDSABlob(p, q, g, y []byte) string {
+	var blob []byte
+	blob = append(blob, encodeSSHString([]byte(ssh.InsecureKeyAlgoDSA))...)
+	blob = append(blob, encodeSSHString(p)...)
+	blob = append(blob, encodeSSHString(q)...)
+	blob = append(blob, encodeSSHString(g)...)
+	blob = append(blob, encodeSSHString(y)...)
+	return ssh.InsecureKeyAlgoDSA + " " + base64.StdEncoding.EncodeToString(blob)
+}
+
+func validDSAComponents(t *testing.T) (p, q, g, y []byte) {
+	t.Helper()
+	raw, err := base64.StdEncoding.DecodeString(real1024DSAPubBlobB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	algo, tail, ok := readSSHString(raw)
+	if !ok || string(algo) != ssh.InsecureKeyAlgoDSA {
+		t.Fatalf("unexpected algo %q", algo)
+	}
+	p, tail, ok = readSSHString(tail)
+	if !ok {
+		t.Fatal("missing P")
+	}
+	q, tail, ok = readSSHString(tail)
+	if !ok {
+		t.Fatal("missing Q")
+	}
+	g, tail, ok = readSSHString(tail)
+	if !ok {
+		t.Fatal("missing G")
+	}
+	y, tail, ok = readSSHString(tail)
+	if !ok || len(tail) != 0 {
+		t.Fatal("missing Y or trailing bytes")
+	}
+	return p, q, g, y
 }
 
 func validEd25519PublicKey(t *testing.T, comment string) string {
@@ -61,16 +104,49 @@ func TestIsUnsupportedDSAKey(t *testing.T) {
 	dsaWithOpts := `no-pty,command="echo hi" ` + dsaWithComment
 	edKey := validEd25519PublicKey(t, "user@host")
 
+	pBytes, qBytes, gBytes, yBytes := validDSAComponents(t)
+	// Sanity-check that our real fixture exercises required leading 0x00 on MSB=1.
+	if len(pBytes) != 129 || pBytes[0] != 0x00 || pBytes[1]&0x80 == 0 {
+		t.Fatalf("expected 1024-bit P with required leading 0x00, got len=%d first=%x", len(pBytes), pBytes[:2])
+	}
+
+	tinyDSA := ssh.InsecureKeyAlgoDSA + " " + base64.StdEncoding.EncodeToString(ssh.Marshal(struct {
+		Type       string
+		P, Q, G, Y *big.Int
+	}{
+		Type: ssh.InsecureKeyAlgoDSA,
+		P:    big.NewInt(0x7fffffff),
+		Q:    big.NewInt(0x7fff),
+		G:    big.NewInt(2),
+		Y:    big.NewInt(0x1234567),
+	}))
+	wrongQ := makeRawDSABlob(pBytes, []byte{0x01, 0x02, 0x03}, gBytes, yBytes)
+	zeroNonEmpty := makeRawDSABlob(pBytes, qBytes, []byte{0x00}, yBytes)
+	unnecessaryLeadingZero := makeRawDSABlob(pBytes, qBytes, []byte{0x00, 0x02}, yBytes)
+	negativeMPInt := makeRawDSABlob(pBytes, qBytes, []byte{0x80, 0x01}, yBytes)
+	gEqualP := makeRawDSABlob(pBytes, qBytes, pBytes, yBytes)
+	yEqualP := makeRawDSABlob(pBytes, qBytes, gBytes, pBytes)
+	rawValid, _ := base64.StdEncoding.DecodeString(real1024DSAPubBlobB64)
+	trailingBytes := ssh.InsecureKeyAlgoDSA + " " + base64.StdEncoding.EncodeToString(append(append([]byte(nil), rawValid...), 0x00))
+
 	cases := []struct {
 		name         string
 		line         string
 		allowOptions bool
 		want         bool
 	}{
-		{"valid DSA without comment", dsaNoComment, false, true},
-		{"valid DSA with comment", dsaWithComment, false, true},
-		{"valid DSA with options allowed", dsaWithOpts, true, true},
-		{"valid DSA with options disallowed", dsaWithOpts, false, false},
+		{"valid 1024/160 DSA without comment", dsaNoComment, false, true},
+		{"valid 1024/160 DSA with comment", dsaWithComment, false, true},
+		{"valid 1024/160 DSA with options allowed", dsaWithOpts, true, true},
+		{"valid 1024/160 DSA with options disallowed", dsaWithOpts, false, false},
+		{"tiny 31-bit P rejected by v0.58.0", tinyDSA, true, false},
+		{"wrong Q bit length", wrongQ, true, false},
+		{"zero_nonempty mpint", zeroNonEmpty, true, false},
+		{"unnecessary_leading_zero mpint", unnecessaryLeadingZero, true, false},
+		{"negative mpint", negativeMPInt, true, false},
+		{"G >= P out of range", gEqualP, true, false},
+		{"Y >= P out of range", yEqualP, true, false},
+		{"trailing bytes in blob", trailingBytes, true, false},
 		{"broken DSA base64", "ssh-dss not-valid-base64!!!", true, false},
 		{"truncated DSA blob", "ssh-dss AAAAB3NzaC1kc3M=", true, false},
 		{"empty", "", true, false},

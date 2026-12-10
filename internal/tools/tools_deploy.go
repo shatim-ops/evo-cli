@@ -448,6 +448,13 @@ func deployPlanDelivery(ctx context.Context, eng *engine.Engine, plan *deploypla
 		}
 	}
 
+	// Reject a saved plan carrying an explicit legacy DSA (ssh-dss) key before
+	// consent uniformly across CLI, stdio MCP, and HTTP MCP, even if the image
+	// also has a generated password field (D134).
+	if planHasUnsupportedDSAKey(plan) {
+		return noPassword, filled, false, errPlanUnsupportedDSAKey(plan.PlanID)
+	}
+
 	// Verified owner SSH key: requires verified image schema, explicit origin,
 	// concrete key field in final metadata, valid OpenSSH key and matching fingerprint.
 	if plan.MetaSchemaVerified && (plan.CallerSSHKey || plan.CallerMetaKey) && len(plan.SSHKeyFields) > 0 && plan.SSHKeyFingerprint != "" {
@@ -1028,6 +1035,9 @@ func userKeyNames(keys []string) []any {
 // from the cloud is (quoteCloud; «Риск», conclusion 92). An entry that does
 // not parse is quoted whole.
 func keyName(entry string) string {
+	if images.IsUnsupportedDSAKey(entry, true) {
+		return i18n.T("unsupported ssh-dss (DSA) key", "неподдерживаемый ключ ssh-dss (DSA)")
+	}
 	pub, comment, options, _, err := ssh.ParseAuthorizedKey([]byte(entry))
 	if err != nil {
 		return quoteCloud(entry)
@@ -1040,6 +1050,34 @@ func keyName(entry string) string {
 		parts = append(parts, "options "+quoteCloud(strings.Join(options, ",")))
 	}
 	return strings.Join(parts, " ")
+}
+
+func planHasUnsupportedDSAKey(plan *deployplan.Plan) bool {
+	if plan == nil {
+		return false
+	}
+	if plan.PublicKey != "" && images.IsUnsupportedDSAKey(plan.PublicKey, false) {
+		return true
+	}
+	for _, kf := range plan.SSHKeyFields {
+		if v := plan.MetaStatic[kf]; v != "" && images.IsUnsupportedDSAKey(v, false) {
+			return true
+		}
+	}
+	for _, kf := range []string{"public_key", "ssh_key", "ssh_public_key"} {
+		if v := plan.MetaStatic[kf]; v != "" && images.IsUnsupportedDSAKey(v, false) {
+			return true
+		}
+	}
+	return false
+}
+
+func errPlanUnsupportedDSAKey(planID string) error {
+	return clierrors.New(clierrors.CodeConfigInvalid,
+		i18n.Tf("plan %s uses unsupported SSH key algorithm ssh-dss (DSA)",
+			"план %s использует неподдерживаемый алгоритм SSH-ключа ssh-dss (DSA)", planID),
+		i18n.T("DSA (ssh-dss) keys are no longer supported. Generate an Ed25519 key (ssh-keygen -t ed25519) or use an RSA/ECDSA OpenSSH .pub key, then run deploy_plan (evo deploy plan) again and apply the new plan.",
+			"Ключи DSA (ssh-dss) больше не поддерживаются. Создайте ключ Ed25519 (ssh-keygen -t ed25519) или используйте публичный ключ RSA или ECDSA из файла .pub, затем заново выполните deploy_plan (evo deploy plan) и примените новый план."))
 }
 
 func mergeStrings(a, b []string) []string {

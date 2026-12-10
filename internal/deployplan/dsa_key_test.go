@@ -18,7 +18,19 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
+// real1024DSAPubBlobB64 is a genuine 1024/160-bit RFC 4253 ssh-dss public key
+// blob accepted by golang.org/x/crypto/ssh <= v0.58.0.
+const real1024DSAPubBlobB64 = "AAAAB3NzaC1kc3MAAACBAOprjCryDU1XbBmuqBbAURK8RG23hefVgxbGNMnMDZPrRDPW5eqWbfd7Z7xAkn5NIZkj8JnXI0/4wKcCdxx5QoxdeF3kpB4++UU8dAQ5PGMgMMCNYSxONMZpq5jUe8It6QN8D+nZivkMjFklV/qWhnlQ9+miNXljlGoRvtZ2uWwFAAAAFQDS/P2V6R+h/TajKFpCi96nB7+huwAAAIAIl1BaF70n8/u1h0k08emoEphbRxMSBPixohFuhp/CmTtBKXmN7VY9XsLeoG6YBX+5etfF5pA0hGikDQuTrEJULVpopWSoITK+rZDpnjouyjfPAXzrKJLm/SrNC2w8YW6qCV8U7cm79gzSw6CBHkoM/ganoq5kvujeIWJKCf8nBQAAAIEAtvehVirsTqBrToDv+8e+lnJ0FF22b8HOJKcZgRRv/FOoIWB4l1o1KXi9SlBo/9Ov0drc4s2SlgKoNuWxX0WkQRjfYBsUG+NnWkBJ4d1AjCRPQWLUhmKH1w8+KXTIGvsTrVCB+sh7jyXFkGHOc28bF4xELtKEkYwgh8+lePcXzrw="
+
 func testValidDSAKey(comment string) string {
+	line := ssh.InsecureKeyAlgoDSA + " " + real1024DSAPubBlobB64
+	if comment != "" {
+		line += " " + comment
+	}
+	return line
+}
+
+func testTinyInvalidDSAKey() string {
 	blob := ssh.Marshal(struct {
 		Type       string
 		P, Q, G, Y *big.Int
@@ -29,11 +41,7 @@ func testValidDSAKey(comment string) string {
 		G:    big.NewInt(2),
 		Y:    big.NewInt(0x1234567),
 	})
-	line := ssh.InsecureKeyAlgoDSA + " " + base64.StdEncoding.EncodeToString(blob)
-	if comment != "" {
-		line += " " + comment
-	}
-	return line
+	return ssh.InsecureKeyAlgoDSA + " " + base64.StdEncoding.EncodeToString(blob)
 }
 
 func testValidEd25519Key(t *testing.T, comment string) string {
@@ -99,8 +107,8 @@ func TestParseOwnerPublicKey_DSAAndCorruptedAndEd25519(t *testing.T) {
 				t.Errorf("DSA hint = %q, want %q", ce.Hint, lang.wantDSAHint)
 			}
 
-			// 2. Corrupted strings -> invalid key message, not unsupported DSA.
-			for _, bad := range []string{"garbage-not-a-key", "ssh-dss AAAA broken@key"} {
+			// 2. Corrupted strings (including undersized 31-bit DSA rejected by v0.58.0) -> invalid key message, not unsupported DSA.
+			for _, bad := range []string{"garbage-not-a-key", "ssh-dss AAAA broken@key", testTinyInvalidDSAKey()} {
 				_, err := ParseOwnerPublicKey(bad)
 				if err == nil {
 					t.Fatalf("bad key %q unexpectedly accepted", bad)

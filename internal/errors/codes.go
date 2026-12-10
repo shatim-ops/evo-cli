@@ -4,6 +4,8 @@
 
 package errors
 
+import stderrors "errors"
+
 // Error code constants defined in ADR-007.
 const (
 	CodeAuthRequired          = "AUTH_REQUIRED"
@@ -63,3 +65,26 @@ var knownCodes = map[string]bool{
 // A tool answer carries its error as text ("API_UNREACHABLE: …"); this tells
 // a code prefix from any other upper-case word.
 func IsCode(s string) bool { return knownCodes[s] }
+
+// IsPermanentSSHHostKeyError reports a permanent SSH host-key failure
+// (changed pinned fingerprint or unsupported host-key algorithm) that
+// retrying or waiting for the VM to reach running cannot fix.
+func IsPermanentSSHHostKeyError(err error) bool {
+	var cliErr *CLIError
+	if !stderrors.As(err, &cliErr) {
+		return false
+	}
+	return cliErr.Code == CodeSSHHostKeyChanged || cliErr.Code == CodeSSHHostKeyUnsupported
+}
+
+// IsFatalSSHError reports an SSH failure that deploy retry loops cannot fix
+// (authentication failure, host-key mismatch, or unsupported host-key algorithm).
+func IsFatalSSHError(err error) bool {
+	var cliErr *CLIError
+	if !stderrors.As(err, &cliErr) {
+		return false
+	}
+	return cliErr.Code == CodeSSHAuthFailed ||
+		cliErr.Code == CodeSSHHostKeyChanged ||
+		cliErr.Code == CodeSSHHostKeyUnsupported
+}

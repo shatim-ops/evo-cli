@@ -1259,26 +1259,37 @@ func renderList(p *output.Printer, w io.Writer, rows []any, view tableView) {
 		m, _ := r.(map[string]any)
 		line := make([]string, len(columns))
 		for i, c := range columns {
-			line[i] = view.cell(refValue(m, c), 40)
+			limit := 40
+			if c == "error" || c == "fingerprint" {
+				limit = 0
+			}
+			line[i] = view.cell(refValue(m, c), limit)
 		}
 		out = append(out, line)
 	}
 	p.Table(headers, out)
 }
 
-// autoColumns picks up to maxAutoColumns keys with scalar values from the
-// first row: the preferred ones first, then the rest by name.
+// autoColumns picks up to maxAutoColumns keys with scalar values across all
+// rows: the preferred ones first, then the rest by name. Scanning every row
+// ensures heterogeneous lists (e.g. accepted keys followed by rejected rows
+// with an "error" field) keep their diagnostic column.
 func autoColumns(rows []any) []string {
-	first, _ := rows[0].(map[string]any)
 	scalar := map[string]bool{}
-	for k, v := range first {
-		switch v.(type) {
-		case map[string]any, []any:
-			if named, ok := v.(map[string]any); ok && named["name"] != nil {
-				scalar[k] = true // shown by its name
+	for _, r := range rows {
+		m, ok := r.(map[string]any)
+		if !ok {
+			continue
+		}
+		for k, v := range m {
+			switch v.(type) {
+			case map[string]any, []any:
+				if named, ok := v.(map[string]any); ok && named["name"] != nil {
+					scalar[k] = true // shown by its name
+				}
+			default:
+				scalar[k] = true
 			}
-		default:
-			scalar[k] = true
 		}
 	}
 	var cols []string
@@ -1295,6 +1306,21 @@ func autoColumns(rows []any) []string {
 	sort.Strings(rest)
 	cols = append(cols, rest...)
 	if len(cols) > maxAutoColumns {
+		hasError := false
+		for _, c := range cols[:maxAutoColumns] {
+			if c == "error" {
+				hasError = true
+				break
+			}
+		}
+		if !hasError {
+			for _, c := range cols[maxAutoColumns:] {
+				if c == "error" {
+					cols[maxAutoColumns-1] = "error"
+					break
+				}
+			}
+		}
 		cols = cols[:maxAutoColumns]
 	}
 	return cols

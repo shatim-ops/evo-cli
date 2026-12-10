@@ -7,6 +7,7 @@ package images
 import (
 	"encoding/base64"
 	"encoding/binary"
+	"math/big"
 	"strings"
 
 	"golang.org/x/crypto/ssh"
@@ -59,19 +60,48 @@ func isDSATypeAndBlob(s string) bool {
 	if err != nil {
 		return false
 	}
-	// RFC 4253 §6.6: string "ssh-dss" followed by 4 positive mpints (p, q, g, y).
+	// RFC 4253 §6.6 + FIPS 186-2 (matching golang.org/x/crypto/ssh <= v0.58.0):
+	// string "ssh-dss" followed by 4 canonical positive mpints (p, q, g, y)
+	// with 1024-bit P, 160-bit Q, and 0 < G, Y < P.
 	algo, tail, ok := readSSHString(raw)
 	if !ok || string(algo) != ssh.InsecureKeyAlgoDSA {
 		return false
 	}
-	for range 4 {
-		val, next, ok := readSSHString(tail)
-		if !ok || len(val) == 0 || val[0]&0x80 != 0 {
-			return false
-		}
-		tail = next
+	p, tail, ok := readPositiveMPInt(tail)
+	if !ok || p.BitLen() != 1024 {
+		return false
+	}
+	q, tail, ok := readPositiveMPInt(tail)
+	if !ok || q.BitLen() != 160 {
+		return false
+	}
+	g, tail, ok := readPositiveMPInt(tail)
+	if !ok || g.Cmp(p) >= 0 {
+		return false
+	}
+	y, tail, ok := readPositiveMPInt(tail)
+	if !ok || y.Cmp(p) >= 0 {
+		return false
 	}
 	return len(tail) == 0
+}
+
+// readPositiveMPInt reads a canonical positive SSH mpint (RFC 4251 §5).
+// It rejects empty (zero), negative (MSB set), non-canonical zero ([0x00]),
+// and unnecessary leading zero bytes ([0x00, b] where b&0x80 == 0).
+func readPositiveMPInt(in []byte) (*big.Int, []byte, bool) {
+	val, rest, ok := readSSHString(in)
+	if !ok || len(val) == 0 || val[0]&0x80 != 0 {
+		return nil, nil, false
+	}
+	if val[0] == 0 && (len(val) == 1 || val[1]&0x80 == 0) {
+		return nil, nil, false
+	}
+	n := new(big.Int).SetBytes(val)
+	if n.Sign() <= 0 {
+		return nil, nil, false
+	}
+	return n, rest, true
 }
 
 func cutASCIIWhitespace(s string) (head, tail string, ok bool) {
