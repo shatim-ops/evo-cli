@@ -378,7 +378,13 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			}
 		}
 		if rec.FloatingIPID != "" && (reconciledMatch != nil || rec.FloatingIPUnconfirmed || existing.Status == "creating") {
-			publicIP, fipID, ferr := e.confirmHeldFIP(ctx, &provision.FloatingIP{ID: rec.FloatingIPID, IPAddress: rec.VMIP}, rec.VMID, e.projectOf(&rec))
+			var publicIP, fipID string
+			var ferr error
+			if reconciledMatch != nil || rec.FloatingIPUnconfirmed {
+				publicIP, fipID, ferr = e.confirmHeldFIP(ctx, &provision.FloatingIP{ID: rec.FloatingIPID, IPAddress: rec.VMIP}, rec.VMID, e.projectOf(&rec))
+			} else {
+				publicIP, fipID, ferr = e.waitBootFIP(ctx, &provision.FloatingIP{ID: rec.FloatingIPID, IPAddress: rec.VMIP}, rec.VMID, e.projectOf(&rec))
+			}
 			if publicIP != "" {
 				rec.VMIP = publicIP
 			}
@@ -1366,7 +1372,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		// Recorded at once: destroy releases it even if deploy stops here.
 		rec.FloatingIPID = bootFIP.ID
 		rec.VMIP = bootFIP.IPAddress
-		rec.FloatingIPUnconfirmed = true
+		rec.FloatingIPUnconfirmed = createErr != nil
 	}
 	if err := e.checkDeployRecordConflict(stateFile, rec, projectID); err != nil {
 		return rec, err

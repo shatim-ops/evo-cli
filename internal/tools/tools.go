@@ -173,7 +173,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "destroy",
-			Description: "Permanently delete a VM and all data on it. No arguments: the current local deployment; else vm_id or name (a name several VMs share is refused: pass vm_id). In MCP, confirm an existing VM by vm_id from the preview (confirmed=true with name alone returns USAGE; a missing target returns already_deleted or NOT_FOUND with no DELETE). The preview names the VM, its floating IP and the port rules evo opened for it (from any folder); they go too, unless a local deployment still needs the port: a VM of another folder relying on one loses it. A rule not deleted is reported and retried by the next destroy. Status partial or deleting: the IP, the rules and the record stay until destroy is called again.",
+			Description: "Permanently delete a VM and all data on it. No arguments: the current local deployment; else vm_id or name (a name several VMs share is refused: pass vm_id). In MCP, confirm an existing VM by vm_id from the preview (confirmed=true with name alone returns USAGE; a missing target returns already_deleted, or NOT_FOUND on a server with --allow-project, with no DELETE). The preview names the VM, its floating IP and the port rules evo opened for it (from any folder); they go too, unless a local deployment still needs the port: a VM of another folder relying on one loses it. A rule not deleted is reported and retried by the next destroy. Status partial or deleting: the IP, the rules and the record stay until destroy is called again.",
 			InputSchema: objSchema(map[string]any{
 				"vm_id":      uuidProp("VM UUID."),
 				"name":       strProp("VM name (instead of vm_id)."),
