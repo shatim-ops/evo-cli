@@ -257,8 +257,9 @@ func TestArgs_BlankIDRefusedWithoutHTTP(t *testing.T) {
 		f := &apiFake{}
 		r := apiFakeRegistry(t, f)
 		m, text, isErr := callNamed(t, r, tc.tool, tc.args)
-		if !isErr || m["reason"] != clierrors.CodeUsage || m["argument"] != tc.arg {
-			t.Errorf("%s %v: isErr=%v reason=%v argument=%v (%s)", tc.tool, tc.args, isErr, m["reason"], m["argument"], text)
+		errMsg, _ := m["error"].(string)
+		if !isErr || m["reason"] != clierrors.CodeUsage || m["argument"] != tc.arg || !strings.Contains(errMsg, "empty value of "+tc.arg) {
+			t.Errorf("%s %v: isErr=%v reason=%v argument=%v error=%q (%s)", tc.tool, tc.args, isErr, m["reason"], m["argument"], errMsg, text)
 		}
 		if n := f.count(); n != 0 {
 			t.Errorf("%s %v: made %d HTTP calls, want 0", tc.tool, tc.args, n)

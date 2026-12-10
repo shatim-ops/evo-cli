@@ -99,6 +99,51 @@ func declareLegacyAliases(t *Tool) {
 	}
 }
 
+// oneOfBlankDeferred lists mutually exclusive argument groups whose handler
+// (oneOfArgs / planBackupCreate) reports "not both" when two non-empty strings
+// are passed, even if one is whitespace-only (break r4, R4-11). Aliases
+// (pg_get / pg_delete id+cluster_id, REL-10) and tg_create (vm_id+targets,
+// REL-11) stay outside so CheckArgs reports "empty value of <arg>" first.
+var oneOfBlankDeferred = map[string][][]string{
+	"backup_create":       {{"vm_id", "disk_id"}},
+	"deploy":              {{"image", "image_id"}},
+	"destroy":             {{"vm_id", "name"}},
+	"image_get":           {{"image", "image_id"}},
+	"provision":           {{"image", "image_id"}},
+	"release_floating_ip": {{"id", "ip_address"}},
+	"vm_console":          {{"vm_id", "name"}},
+	"vm_get":              {{"vm_id", "name"}},
+	"vm_reboot":           {{"vm_id", "name"}},
+	"vm_resize":           {{"vm_id", "name"}},
+	"vm_start":            {{"vm_id", "name"}},
+	"vm_stop":             {{"vm_id", "name"}},
+	"vpc_route_create":    {{"next_hop_vm_id", "next_hop_vip_id", "next_hop_magic_router_id"}},
+}
+
+// deferredBlankToOneOf reports whether k is a whitespace-only string in a
+// mutually exclusive oneOf group where another argument in the same group is
+// also given as a non-empty string, so the handler's "not both" refusal wins.
+func deferredBlankToOneOf(tool string, args map[string]any, k string, v any) bool {
+	s, ok := v.(string)
+	if !ok || s == "" || strings.TrimSpace(s) != "" {
+		return false
+	}
+	for _, group := range oneOfBlankDeferred[tool] {
+		if !slices.Contains(group, k) {
+			continue
+		}
+		for _, other := range group {
+			if other == k {
+				continue
+			}
+			if os, ok := args[other].(string); ok && os != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // LegacyArgTarget returns the canonical schema argument name for a compatibility
 // alias of tool, or "" when arg is not a compatibility alias.
 func LegacyArgTarget(tool, arg string) string {
@@ -162,6 +207,9 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 	}
 	for k, v := range args {
 		p, _ := propOf(k)
+		if _, hasMin := p["minLength"]; !hasMin && deferredBlankToOneOf(name, args, k, v) {
+			continue
+		}
 		if err := ruleArg(k, p, v); err != nil {
 			return err
 		}
@@ -284,7 +332,8 @@ func ruledList(k string, p map[string]any, v any) ([]any, error) {
 // D26) and cidr. The handlers checked these themselves, each in its own
 // words (minIntArg, portArg, uuidArg, checkedDelete); an empty string
 // stays the handler's "which argument" error, while a non-empty whitespace
-// string is checked against the format so blank IDs never reach the cloud.
+// string for a formatted argument is refused as "empty value of <arg>" so
+// blank IDs never reach the cloud.
 func ruleArg(k string, p map[string]any, v any) error {
 	if n, ok := numberValue(v); ok {
 		// The refusals name the argument and the bound, not the number: a
@@ -329,8 +378,17 @@ func ruleArg(k string, p map[string]any, v any) error {
 	if s == "" {
 		return nil
 	}
+	format, _ := p["format"].(string)
+	switch format {
+	case "uuid", "cidr", "plan-id", "stack-job-id":
+		if strings.TrimSpace(s) == "" {
+			return ruleErr(k, p,
+				i18n.Tf("empty value of %s: it is only spaces", "пустое значение %s: в нём только пробелы", k),
+				i18n.Tf("Pass a value or leave %s out.", "Передайте значение или не передавайте %s вовсе.", k))
+		}
+	}
 	// The refusals name the argument and the rule, not the value (#2437).
-	switch p["format"] {
+	switch format {
 	case "uuid":
 		if !isUUID(s) {
 			return ruleErr(k, p, i18n.Tf("%s: the value is not an id: it is a UUID", "%s: значение — не id: он задаётся UUID", k))
@@ -345,7 +403,7 @@ func ruleArg(k string, p map[string]any, v any) error {
 		}
 	case "stack-job-id":
 		if !isStackJobID(s) {
-			return ruleErr(k, p, i18n.Tf("%s: the value is not a job id: a job_id looks like stk-0123456789", "%s: значение — не id задачи: job_id выглядит как stk-0123456789", k))
+			return ruleErr(k, p, i18n.Tf("invalid %s: the value is not a job id: a job_id looks like stk-0123456789", "неверный %s: значение — не id задачи: job_id выглядит как stk-0123456789", k))
 		}
 	}
 	return nil
