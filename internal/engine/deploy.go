@@ -394,6 +394,8 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 				rec.Status = "ssh_auth_failed"
 			case clerrors.CodeSSHHostKeyChanged:
 				rec.Status = "ssh_host_key_changed"
+			case clerrors.CodeSSHHostKeyUnsupported:
+				rec.Status = "ssh_host_key_unsupported"
 			}
 		}
 		rec.UpdatedAt = time.Now()
@@ -1889,11 +1891,9 @@ func (e *Engine) waitForSSH(ctx context.Context, ip, user, knownHostKey string, 
 			noted = true
 		}
 
-		// Don't retry on auth failures or host key mismatches.
-		if cliErr, ok := err.(*clerrors.CLIError); ok {
-			if cliErr.Code == clerrors.CodeSSHAuthFailed || cliErr.Code == clerrors.CodeSSHHostKeyChanged {
-				return err
-			}
+		// Don't retry on auth failures, host key mismatches, or unsupported host key algorithms.
+		if isFatalSSHError(err) {
+			return err
 		}
 		// The bound of the deploy (D69): the next deploy waits on.
 		if e.past() {
@@ -2221,7 +2221,9 @@ func (e *Engine) reconnect(ctx context.Context, ip, user, hostKey string) error 
 func isFatalSSHError(err error) bool {
 	var cliErr *clerrors.CLIError
 	return stderrors.As(err, &cliErr) &&
-		(cliErr.Code == clerrors.CodeSSHAuthFailed || cliErr.Code == clerrors.CodeSSHHostKeyChanged)
+		(cliErr.Code == clerrors.CodeSSHAuthFailed ||
+			cliErr.Code == clerrors.CodeSSHHostKeyChanged ||
+			cliErr.Code == clerrors.CodeSSHHostKeyUnsupported)
 }
 
 // lastLines returns up to n trailing lines of s.

@@ -454,10 +454,16 @@ func ParseOwnerPublicKey(raw string) (string, error) {
 	pub, _, options, _, err := ssh.ParseAuthorizedKey([]byte(key))
 	_, cert := pub.(*ssh.Certificate)
 	if err != nil || len(options) != 0 || cert || strings.ContainsAny(key, "\r\n\x00") {
+		if images.IsUnsupportedDSAKey(key, false) {
+			return "", clierrors.New(clierrors.CodeConfigInvalid,
+				i18n.T("ssh_key uses unsupported SSH key algorithm ssh-dss (DSA)", "аргумент ssh_key использует неподдерживаемый алгоритм SSH-ключа ssh-dss (DSA)"),
+				i18n.T("DSA (ssh-dss) keys are no longer supported. Generate an Ed25519 key (ssh-keygen -t ed25519) or pass an RSA/ECDSA OpenSSH .pub key in ssh_key or image_metadata.",
+					"Ключи DSA (ssh-dss) больше не поддерживаются. Создайте ключ Ed25519 (ssh-keygen -t ed25519) или передайте в ssh_key или image_metadata публичный ключ RSA или ECDSA из файла .pub."))
+		}
 		return "", clierrors.New(clierrors.CodeConfigInvalid,
 			i18n.T("ssh_key requires a valid public SSH key", "аргументу ssh_key нужен корректный публичный SSH-ключ"),
-			i18n.T("Pass one OpenSSH .pub key without authorized_keys options in ssh_key or image_metadata.",
-				"Передайте в ssh_key или image_metadata один публичный ключ OpenSSH из файла .pub без опций authorized_keys."))
+			i18n.T("Pass one OpenSSH .pub key without authorized_keys options in ssh_key or image_metadata (Ed25519, RSA, or ECDSA; DSA/ssh-dss is not supported).",
+				"Передайте в ssh_key или image_metadata один публичный ключ OpenSSH из файла .pub без опций authorized_keys (Ed25519, RSA или ECDSA; DSA/ssh-dss не поддерживается)."))
 	}
 	return key, nil
 }

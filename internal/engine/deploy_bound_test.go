@@ -408,7 +408,7 @@ func TestDeploy_RepeatWaitsForTheCreatingVMBeforeTheFloatingIP(t *testing.T) {
 // comes once the bound has come is the refusal, not a deploy going on: a
 // repeat answers the same («1.7 — релиз», check of #769, B3).
 func TestDeploy_BoundDoesNotHideAPermanentSSHRefusal(t *testing.T) {
-	for _, code := range []string{clerrors.CodeSSHAuthFailed, clerrors.CodeSSHHostKeyChanged} {
+	for _, code := range []string{clerrors.CodeSSHAuthFailed, clerrors.CodeSSHHostKeyChanged, clerrors.CodeSSHHostKeyUnsupported} {
 		t.Run(code, func(t *testing.T) {
 			err := boundedUntilHeld(t, func(bound time.Duration, held *atomic.Bool) error {
 				dep := newMockDeployer()

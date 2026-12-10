@@ -21,6 +21,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deploy"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -100,7 +101,12 @@ func loadUserKeyLines(stateDir string) (keys []string, rejected []rejectedKeyLin
 		}
 		if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line)); err != nil {
 			why := "not an authorized_keys entry"
-			if t := strings.Fields(line)[0]; knownKeyType(t) {
+			if images.IsUnsupportedDSAKey(line, true) {
+				why = i18n.T(
+					"unsupported ssh-dss (DSA) public key; replace with Ed25519, RSA, or ECDSA (ssh-keygen -t ed25519)",
+					"неподдерживаемый публичный ключ ssh-dss (DSA); замените на Ed25519, RSA или ECDSA (ssh-keygen -t ed25519)",
+				)
+			} else if t := strings.Fields(line)[0]; knownKeyType(t) {
 				why = "not a valid " + t + " public key"
 			}
 			rejected = append(rejected, rejectedKeyLine{first: i + 1, last: i + 1, why: why})
@@ -211,6 +217,11 @@ func appendUserKeys(ctx context.Context, host, login string, agentKeyPEM []byte,
 		d := deploy.NewSSHDeployer()
 		if err := d.Connect(ctx, host, 22, login, agentKeyPEM, ""); err != nil {
 			lastErr = err
+			if reason := clierrors.Reason(err); reason == clierrors.CodeSSHAuthFailed ||
+				reason == clierrors.CodeSSHHostKeyChanged ||
+				reason == clierrors.CodeSSHHostKeyUnsupported {
+				return "", err
+			}
 			continue
 		}
 		_, err := d.Exec(ctx, script)

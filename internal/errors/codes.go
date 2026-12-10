@@ -6,19 +6,20 @@ package errors
 
 // Error code constants defined in ADR-007.
 const (
-	CodeAuthRequired      = "AUTH_REQUIRED"
-	CodeAuthExpired       = "AUTH_EXPIRED"
-	CodeAuthFailed        = "AUTH_FAILED"
-	CodeAPIUnreachable    = "API_UNREACHABLE"
-	CodeAPIRateLimited    = "API_RATE_LIMITED"
-	CodeAPIError          = "API_ERROR"
-	CodeVMNotFound        = "VM_NOT_FOUND"
-	CodeVMProvisionFailed = "VM_PROVISION_FAILED"
-	CodeSSHTimeout        = "SSH_TIMEOUT"
-	CodeSSHAuthFailed     = "SSH_AUTH_FAILED"
-	CodeSSHHostKeyChanged = "SSH_HOST_KEY_CHANGED"
-	CodeComposeInvalid    = "COMPOSE_INVALID"
-	CodeComposeNotFound   = "COMPOSE_NOT_FOUND"
+	CodeAuthRequired          = "AUTH_REQUIRED"
+	CodeAuthExpired           = "AUTH_EXPIRED"
+	CodeAuthFailed            = "AUTH_FAILED"
+	CodeAPIUnreachable        = "API_UNREACHABLE"
+	CodeAPIRateLimited        = "API_RATE_LIMITED"
+	CodeAPIError              = "API_ERROR"
+	CodeVMNotFound            = "VM_NOT_FOUND"
+	CodeVMProvisionFailed     = "VM_PROVISION_FAILED"
+	CodeSSHTimeout            = "SSH_TIMEOUT"
+	CodeSSHAuthFailed         = "SSH_AUTH_FAILED"
+	CodeSSHHostKeyChanged     = "SSH_HOST_KEY_CHANGED"
+	CodeSSHHostKeyUnsupported = "SSH_HOST_KEY_UNSUPPORTED"
+	CodeComposeInvalid        = "COMPOSE_INVALID"
+	CodeComposeNotFound       = "COMPOSE_NOT_FOUND"
 	// CodeUploadFailed, CodeComposeFailed: deploy ended at the upload of
 	// the compose file or at docker compose up on the VM (D87); exit 1.
 	CodeUploadFailed   = "UPLOAD_FAILED"
@@ -51,7 +52,7 @@ var knownCodes = map[string]bool{
 	CodeAuthRequired: true, CodeAuthExpired: true, CodeAuthFailed: true,
 	CodeAPIUnreachable: true, CodeAPIRateLimited: true, CodeAPIError: true,
 	CodeVMNotFound: true, CodeVMProvisionFailed: true,
-	CodeSSHTimeout: true, CodeSSHAuthFailed: true, CodeSSHHostKeyChanged: true,
+	CodeSSHTimeout: true, CodeSSHAuthFailed: true, CodeSSHHostKeyChanged: true, CodeSSHHostKeyUnsupported: true,
 	CodeComposeInvalid: true, CodeComposeNotFound: true, CodeUploadFailed: true, CodeComposeFailed: true,
 	CodeConfigInvalid: true, CodeStateCorrupted: true, CodeStateLocked: true,
 	CodeUnhealthy: true, CodeDeployInProgress: true, CodeConfirmationRequired: true, CodeUsage: true,
