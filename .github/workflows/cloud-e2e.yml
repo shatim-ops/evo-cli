@@ -108,7 +108,7 @@ on:
         description: "Which DBaaS jobs dbaas_smoke runs: pg, kafka, redis, separated by spaces"
         default: "pg kafka redis"
       probes:
-        description: "Billable probes of the platform, separated by spaces (plan cloud-e2e rc.1 1.6): access — dbaas-pg VMs in the cluster's subnet and in another subnet of the VPC probe TCP 5432 (DB-5, ~30 min more); nodes — the dbaas-pg cluster with 2 nodes and 100 GB, its storage per node read later from billing_consumption (cleanup_only prints it); p36 — disk: raw VM create with a flavor below the image's min_cpu; p41 — net: tg_create with a direct_ip VM target; p44 — secrets: a secret in a folder that does not exist; pgrepeat — dbaas-pg: after the user and the database are created, a raw repeat of both creations with the same names, the answer of the platform written (nothing new is created); p45 — dbaas-pg: pg_create with backup_schedule @daily and */5 (a cluster the platform accepts is deleted); dnslink — dns: before the zone delete, DELETE with links and its operation, PATCH linkedVpcIds [] and links read before and after (owner decision #597 p. 27); shared — disk (needs disk_smoke): a second VM without a public IP, a shared and a plain 10 GB disk (raw POST /disks), each attached by evo to both VMs, the VMs of the disk read back (D81, CMP-27; owner decision 05.11); cmp7 — disk (needs disk_smoke): a raw VM create, then DELETE while it is creating, the HTTP code (409 or 422) written (CMP-7; owner decision 10.11); r3f1 — disk (needs disk_smoke): evo disk_create HDD 1 GB killed (SIGKILL) 3 s after its confirmation, the trace in the evo journal and the disk in the cloud written, the disk deleted (R-59; owner decision 10.11); probes of the plan 1.9 run in an area of their own, ops, and need no other input: g10 — a VM with a public IP (evo), then raw set-power and PUT: stop, start, reboot, each repeated, and the flavor one step up and back; g20 (with g10) — that VM is left stopped for a day for its consumption: no sweep deletes it until cleanup_only runs with g20 here, which prints the Compute consumption and deletes it; g11 — a security group of its own without interfaces, its rules (TCP, UDP, ICMP, ingress and egress, a CIDR and 0.0.0.0/0) by raw requests, the repeat of a rule and of the deletes, the group deleted; g16 — a 10 GB disk and a VM without a public IP (evo), a backup of each, the list, a restore of each into a new disk and a new VM, the backup delete and its repeat, a protection plan of the disk with a disabled schedule created and deleted (up to ~1.5 h); g17 — a tag created in Resource Manager (resource-manager.api.cloud.ru) by raw requests, read and changed; a 10 GB disk and a VM without a public IP created by raw requests with that tag, the tag read back in their cards and lists, one more disk created with the name of the tag, the tag unassigned from and assigned to the disk, the VM deleted, then the assigned tag deleted and the disks deleted; g17nonames (with g17) — the same without the disk created with the name of the tag: for a second run when the first left a tag Resource Manager does not list; g18 — a VM with a public IP and a subnet 10.255.252.0/24 in the default VPC (evo), a second interface of the VM in that subnet created, repeated and deleted, then the VM rebuilt from another image of the same family: the image, the public IP and the boot disk read after it; console — a VM (evo), then raw POST remote-console (vnc twice, serial; vnc on the stopped VM): when the link shows in the card and the list, whether a repeat changes it, the card after a wait — the link itself never logged (D110, brief vm-console.md section 6; owner decision 14.11); g12 — in the job k8s-smoke (needs k8s_smoke, not with k8s_pod_chart): the cluster at the newest version of the previous minor, then raw requests of mk8s: the node pool scaled 1→2 with the same request repeated at once, 2→1, the cluster and then the pool upgraded to the newest version, a second pool deleted while it is creating and again after it is gone, the pool scaled to 0 and deleted; the first read of the card after each accepted request and the error field of its operation written (up to 90 min more); g13, g14, g15 — in the jobs dbaas-pg, dbaas-kafka, dbaas-redis (need dbaas_smoke and the service): the ready cluster changed by raw PATCH — the class one step up and back, a bigger disk, for PostgreSQL one more node, for Redis one try of a smaller disk; the cluster state read after each step (up to 25 min a step); opsevo — an area of its own, opsevo (not with e2e_core, os_smoke, the words of the area ops or k8sevo): the day-two operations by evo itself, each through the CLI and through MCP, the repeat safe and a read after each step — a VM without a public IP (provision): vm_stop, vm_start, vm_reboot twice each, vm_resize one step up and back with the flavor of its card, vm_console with the link never written; a security group of its own: sg_rule_create and sg_rule_delete with their repeats (already_exists, already_deleted); a second VM with a public IP and a 10 GB disk with a file written over SSH: backup_create, backup_list, backup_restore into a new disk and the sha256 of the file compared on it, backup_delete and its repeat (up to ~2 h with the sweep); k8sevo — in the job k8s-smoke (needs k8s_smoke, not with g12 or opsevo): the node pool scaled 1→2→1 and deleted by evo, through the CLI and MCP, each repeat safe (up to 85 min more)"
+        description: "Billable probes of the platform, separated by spaces (plan cloud-e2e rc.1 1.6): access — dbaas-pg VMs in the cluster's subnet and in another subnet of the VPC probe TCP 5432 (DB-5, ~30 min more); nodes — the dbaas-pg cluster with 2 nodes and 100 GB, its storage per node read later from billing_consumption (cleanup_only prints it); p36 — disk: raw VM create with a flavor below the image's min_cpu; p41 — net: tg_create with a direct_ip VM target; p44 — secrets: a secret in a folder that does not exist; pgrepeat — dbaas-pg: after the user and the database are created, a raw repeat of both creations with the same names, the answer of the platform written (nothing new is created); p45 — dbaas-pg: pg_create with backup_schedule @daily and */5 (a cluster the platform accepts is deleted); dnslink — dns: before the zone delete, DELETE with links and its operation, links read before and after the product removes the selected VPC link (owner decision #597 p. 27); shared — disk (needs disk_smoke): a second VM without a public IP, a shared and a plain 10 GB disk (raw POST /disks), each attached by evo to both VMs, the VMs of the disk read back (D81, CMP-27; owner decision 05.11); cmp7 — disk (needs disk_smoke): a raw VM create, then DELETE while it is creating, the HTTP code (409 or 422) written (CMP-7; owner decision 10.11); r3f1 — disk (needs disk_smoke): evo disk_create HDD 1 GB killed (SIGKILL) 3 s after its confirmation, the trace in the evo journal and the disk in the cloud written, the disk deleted (R-59; owner decision 10.11); probes of the plan 1.9 run in an area of their own, ops, and need no other input: g10 — a VM with a public IP (evo), then raw set-power and PUT: stop, start, reboot, each repeated, and the flavor one step up and back; g20 (with g10) — that VM is left stopped for a day for its consumption: no sweep deletes it until cleanup_only runs with g20 here, which prints the Compute consumption and deletes it; g11 — a security group of its own without interfaces, its rules (TCP, UDP, ICMP, ingress and egress, a CIDR and 0.0.0.0/0) by raw requests, the repeat of a rule and of the deletes, the group deleted; g16 — a 10 GB disk and a VM without a public IP (evo), a backup of each, the list, a restore of each into a new disk and a new VM, the backup delete and its repeat, a protection plan of the disk with a disabled schedule created and deleted (up to ~1.5 h); g17 — a tag created in Resource Manager (resource-manager.api.cloud.ru) by raw requests, read and changed; a 10 GB disk and a VM without a public IP created by raw requests with that tag, the tag read back in their cards and lists, one more disk created with the name of the tag, the tag unassigned from and assigned to the disk, the VM deleted, then the assigned tag deleted and the disks deleted; g17nonames (with g17) — the same without the disk created with the name of the tag: for a second run when the first left a tag Resource Manager does not list; g18 — a VM with a public IP and a subnet 10.255.252.0/24 in the default VPC (evo), a second interface of the VM in that subnet created, repeated and deleted, then the VM rebuilt from another image of the same family: the image, the public IP and the boot disk read after it; console — a VM (evo), then raw POST remote-console (vnc twice, serial; vnc on the stopped VM): when the link shows in the card and the list, whether a repeat changes it, the card after a wait — the link itself never logged (D110, brief vm-console.md section 6; owner decision 14.11); g12 — in the job k8s-smoke (needs k8s_smoke, not with k8s_pod_chart): the cluster at the newest version of the previous minor, then raw requests of mk8s: the node pool scaled 1→2 with the same request repeated at once, 2→1, the cluster and then the pool upgraded to the newest version, a second pool deleted while it is creating and again after it is gone, the pool scaled to 0 and deleted; the first read of the card after each accepted request and the error field of its operation written (up to 90 min more); g13, g14, g15 — in the jobs dbaas-pg, dbaas-kafka, dbaas-redis (need dbaas_smoke and the service): the ready cluster changed by raw PATCH — the class one step up and back, a bigger disk, for PostgreSQL one more node, for Redis one try of a smaller disk; the cluster state read after each step (up to 25 min a step); opsevo — an area of its own, opsevo (not with e2e_core, os_smoke, the words of the area ops or k8sevo): the day-two operations by evo itself, each through the CLI and through MCP, the repeat safe and a read after each step — a VM without a public IP (provision): vm_stop, vm_start, vm_reboot twice each, vm_resize one step up and back with the flavor of its card, vm_console with the link never written; a security group of its own: sg_rule_create and sg_rule_delete with their repeats (already_exists, already_deleted); a second VM with a public IP and a 10 GB disk with a file written over SSH: backup_create, backup_list, backup_restore into a new disk and the sha256 of the file compared on it, backup_delete and its repeat (up to ~2 h with the sweep); k8sevo — in the job k8s-smoke (needs k8s_smoke, not with g12 or opsevo): the node pool scaled 1→2→1 and deleted by evo, through the CLI and MCP, each repeat safe (up to 85 min more); k8supgrade — in k8s_smoke, upgrade the existing control plane and its pool to one version (up to 90 min, incompatible with g12, k8sevo and k8s_pod_chart)"
         default: ""
       redis_standalone_probe:
         description: "Probe G140-6 (billable, up to ~2.5 h): raw POST of a Redis STANDALONE cluster evo-e2e-redis-sa-<run> with replicas 0, without the field, 1 — the first accepted is created, read and deleted"
@@ -178,11 +178,10 @@ jobs:
   # группа безопасности, имена прогона свободны, квоты ресурсов прогона не
   # исчерпаны; остатки прошлых прогонов — списком в отчёт. Провал — один
   # отчёт со всеми причинами (.github/scripts/e2e-preflight.sh), и джобы с
-  # ресурсами не стартуют (needs: preflight). С main — ключ только на
-  # чтение без одобрения (cloud-readonly открыт только для main), с другой
-  # ветки — окружение cloud-e2e.
+  # ресурсами не стартуют (needs: preflight). Для main и release/1.10-integration
+  # используется ключ чтения, для остальных веток требуется одобрение cloud-e2e.
   preflight:
-    environment: ${{ github.ref == 'refs/heads/main' && 'cloud-readonly' || 'cloud-e2e' }}
+    environment: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.10-integration') && 'cloud-readonly' || 'cloud-e2e' }}
     if: ${{ github.event_name != 'schedule' && !inputs.cleanup_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -211,7 +210,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       - name: Можно ли запускать
         env:
@@ -244,10 +243,9 @@ jobs:
   readonly:
     # Только чтение: ключ сервисного аккаунта с правами наблюдателя из окружения
     # cloud-readonly, без одобрения — job идёт и в автономной работе.
-    # Окружение cloud-readonly открыто только для main: с другой ветки job
-    # не запускается (иначе прогон красный без единого шага).
+    # Релизная ветка допускается только при ручном запуске.
     environment: cloud-readonly
-    if: ${{ !inputs.cleanup_only && github.ref == 'refs/heads/main' }}
+    if: ${{ !inputs.cleanup_only && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.10-integration') && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -272,7 +270,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       # Журнал сессии (D46) — включён на весь прогон: до тега 1.4.0
       # diag-check.py --public проверяет настоящий журнал (решение
@@ -397,7 +395,7 @@ jobs:
           SECRET: ${{ secrets.CLOUDRU_SECRET }}
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" | sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed"
+          .github/scripts/configure_safe.sh
           evo whoami | sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed"
 
       # Порт приложения — свой у прогона (20000–29999): на 80 в общих группах
@@ -454,8 +452,6 @@ jobs:
           ip=$(jq -r '.deployments[0].vm_ip // empty' .evo/state.json)
           sg=$(jq -r '.deployments[0].security_group_id // empty' .evo/state.json)
           [ -n "$vid" ] && [ -n "$ip" ] || { echo "в state нет ВМ — SSH не диагностируется"; exit 0; }
-          echo "::add-mask::$vid"
-          echo "::add-mask::$ip"
           "$GITHUB_WORKSPACE/.github/scripts/ssh_diag.sh" "$vid" "$ip" "$sg"
 
       # Те же факты у ВМ с рабочим SSH — для сравнения с провалом (строка
@@ -468,8 +464,6 @@ jobs:
           ip=$(jq -r '.deployments[0].vm_ip // empty' .evo/state.json)
           sg=$(jq -r '.deployments[0].security_group_id // empty' .evo/state.json)
           [ -n "$vid" ] && [ -n "$ip" ] || exit 0
-          echo "::add-mask::$vid"
-          echo "::add-mask::$ip"
           "$GITHUB_WORKSPACE/.github/scripts/ssh_diag.sh" "$vid" "$ip" "$sg"
 
       - name: Группа и правила deploy в state
@@ -477,12 +471,18 @@ jobs:
         # их удаления ниже опирается на SG_ID
         if: always() && hashFiles('e2e-app/.evo/state.json') != ''
         working-directory: e2e-app
+        env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
+          "$GITHUB_WORKSPACE/.github/scripts/e2e_rules_sweep.sh" record <.evo/state.json
           sg=$(jq -r '.deployments[0].security_group_id // empty' .evo/state.json)
           printf '%s' "$sg" | grep -Eq '^[A-Za-z0-9-]{1,64}$' || { echo "::error::нет security_group_id в state"; exit 1; }
           echo "::add-mask::$sg"
           ip=$(jq -r '.deployments[0].vm_ip // empty' .evo/state.json)
-          [ -z "$ip" ] || echo "::add-mask::$ip"
+          if [ -n "$ip" ]; then
+            python3 "$GITHUB_WORKSPACE/.github/scripts/cloud_endpoint.py" ipv4 "$ip"
+            echo "::add-mask::$ip"
+          fi
           echo "SG_ID=$sg" >> "$GITHUB_ENV"
           echo "OPENED=$(jq '.deployments[0].opened_rules // [] | length' .evo/state.json)" >> "$GITHUB_ENV"
           jq '.deployments[0] | {security_group_ports, opened_rules: (.opened_rules | length)}' .evo/state.json
@@ -492,7 +492,8 @@ jobs:
         run: |
           evo verify 2>&1 | sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed"
           ip=$(jq -r '.deployments[0].vm_ip' .evo/state.json)
-          curl -fsS --max-time 15 "http://$ip:$PORT/" | grep -qi nginx
+          python3 "$GITHUB_WORKSPACE/.github/scripts/cloud_endpoint.py" ipv4 "$ip"
+          curl --disable --noproxy '*' --proto '=http' -fs --max-time 15 -- "http://$ip:$PORT/" | grep -qi nginx
 
       - name: logs -f дольше 120 с, Ctrl-C → 130
         working-directory: e2e-app
@@ -512,58 +513,44 @@ jobs:
           for _ in 1 2; do evo destroy --yes 2>&1 | sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed" && break; sleep 30; done
           jq -e '.deployments | length == 0' .evo/state.json
 
-      # Страховка: ВМ evo-e2e-app-$RUN и её floating IP («fip-evo-e2e-app-$RUN-…») не
-      # должны пережить прогон, даже если state потерян (15.10.2026 ВМ
-      # зависла в creating, destroy сдался, раннер унёс state — ВМ и FIP
-      # остались платными). Ищет по имени в проекте, удаляет, при остатке —
-      # ошибка с ID, чтобы удалить вручную.
       - name: Сирот evo-e2e-app-<прогон> нет (всегда)
         if: always()
+        env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
-          cd e2e-app 2>/dev/null || { echo "проект не создан"; exit 0; }
-          vms() { evo tools call vm_list --json | jq -r --arg n "evo-e2e-app-$RUN" '[.vms[]? | select(.name==$n) | .id] | join(" ")'; }
-          for i in 1 2 3 4 5 6; do
-            ids=$(vms)
-            [ -z "$ids" ] && break
-            for id in $ids; do echo "::add-mask::$id"; done
-            echo "осталась ВМ evo-e2e-app-$RUN — удаляю (попытка $i)"
-            for id in $ids; do
-              evo --yes tools call destroy --arg vm_id="$id" --json 2>&1 | jq -c "{status, error: ((.error // null) | tostring)}" 2>/dev/null | sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed" | cut -c1-260 || true
-            done
-            sleep 60
-          done
-          for id in $(evo tools call list_floating_ips --json |
-            jq -r --arg p "fip-evo-e2e-app-$RUN-" '.floating_ips[]? | select(((.name // "") | startswith($p)) and .available) | .id'); do
-            echo "::add-mask::$id"
-            echo "освобождаю floating IP"
-            evo --yes tools call release_floating_ip --arg id="$id" --json 2>&1 | jq -c "{status, error: ((.error // null) | tostring)}" 2>/dev/null | sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed" | cut -c1-260 || true
-          done
-          left=$(vms)
-          [ -z "$left" ] || { echo "::error::после прогона осталась ВМ evo-e2e-app-$RUN ($left) — удалите её в консоли Cloud.ru"; exit 1; }
+          if [ -d e2e-app ]; then cd e2e-app; fi
+          "$GITHUB_WORKSPACE"/.github/scripts/cloud-live.sh sweep "evo-e2e-app-$RUN" cleanupcore
 
-      # Загрузочный диск ВМ (evo-e2e-app-$RUN-boot) после destroy: DELETE ВМ идёт
-      # без delete_attachments, а документация говорит, что диски можно
-      # оставить и они оплачиваются (реестр CMP-11). Только чтение: диск не
-      # удаляется. Диск в deleting ждём до 3 мин; ошибка API — предупреждение,
-      # не провал; провал — если после destroy остался диск без ВМ.
+      # disk_list читает все страницы Compute и требует HTTP 200 на каждой.
+      # Проверяем границу номера попытки и повторяем пустой список независимо.
       - name: Дисков evo-e2e-app-<прогон> без ВМ нет (всегда)
         if: always()
+        env:
+          CLOUDRU_PROJECT_ID: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
-          [ -d e2e-app ] || { echo "проект не создан"; exit 0; }
-          cd e2e-app
+          disks() {
+            evo tools call disk_list --json 2>/dev/null |
+              jq -sce --arg p "evo-e2e-app-$RUN" '
+                if length != 1 then error("response") else .[0] end |
+                if (has("partial") and .partial != false) or (has("total") and .total != (.disks | length)) or
+                  ((.next_page_token // .nextPageToken // "") != "")
+                then error("partial") else .disks end |
+                if type != "array" or any(.[];
+                  (.name | type != "string") or (.id | type != "string" or length == 0) or
+                  (.state | type != "string")) or length != (unique_by(.id) | length)
+                then error("disks") else [.[] | select(.name == $p or (.name | startswith($p + "-")))] end' 2>/dev/null
+          }
+          unknown() { echo "::error::disk cleanup=unknown: полный список дисков не подтверждён"; exit 2; }
           for i in 1 2 3 4 5 6 7; do
-            if ! out=$(evo tools call disk_list --json 2>/dev/null); then
-              echo "::warning::disk_list не прочитан — проверка дисков пропущена"; exit 0
+            left=$(disks) || unknown
+            if [ "$left" = "[]" ]; then
+              left=$(disks) || unknown
+              [ "$left" != "[]" ] || { echo "disk cleanup=clean"; exit 0; }
             fi
-            left=$(jq -c --arg p "evo-e2e-app-$RUN" '[.disks[]? | select(((.name // "") | startswith($p)) and (((.attached_to // []) | length) == 0)) | {name, state, size_gb}]' <<<"$out") ||
-              { echo "::warning::ответ disk_list не разобран — проверка дисков пропущена"; exit 0; }
-            [ "$left" = "[]" ] && { echo "дисков evo-e2e-app-$RUN без ВМ нет"; exit 0; }
-            [ "$(jq '[.[] | select(.state != "deleting")] | length' <<<"$left")" = 0 ] || break
-            echo "диск ещё удаляется (попытка $i): $left"
-            sleep 30
+            jq -e 'all(.[]; .state == "deleting")' <<<"$left" >/dev/null || break
+            [ "$i" = 7 ] || sleep 30
           done
-          echo "диски без ВМ: $left"
-          echo "::error::после destroy остался диск evo-e2e-app-$RUN без ВМ — он оплачивается (CMP-11); удалите его в консоли Cloud.ru или 'evo disk delete'"
+          echo "::error::disk cleanup=remaining: после destroy остались диски прогона ($(jq length <<<"$left"))"
           exit 1
 
       # deploy открыл правило «evo:» для порта приложения — после destroy его
@@ -576,6 +563,13 @@ jobs:
           BEFORE: ${{ runner.temp }}/sg-before.json
         run: |
           "$GITHUB_WORKSPACE/.github/scripts/e2e_port_rule.sh"
+      - name: Уборка записанных правил deploy
+        if: always() && env.SG_ID != ''
+        env:
+          KEY_ID: ${{ secrets.CLOUDRU_KEY_ID }}
+          SECRET: ${{ secrets.CLOUDRU_SECRET }}
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
+        run: .github/scripts/e2e_rules_sweep.sh own
       - name: каталог ответов (без сырого файла)
         if: always()
         uses: ./.github/actions/answers
@@ -692,7 +686,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       # Журнал сессии (D46) — включён на весь прогон: до тега 1.4.0
       # diag-check.py --public проверяет настоящий журнал (решение
@@ -819,7 +813,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       - name: image get по имени, init --image (ничего не создаёт)
         run: |
@@ -866,8 +860,15 @@ jobs:
           sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed" "$RUNNER_TEMP/vm.err" | cut -c1-400
           id=$(jq -r '.vm_id // empty' "$RUNNER_TEMP/vm.json")
           ip=$(jq -r '.vm_ip // empty' "$RUNNER_TEMP/vm.json")
-          if [ -n "$id" ]; then echo "::add-mask::$id"; echo "VM_ID=$id" >> "$GITHUB_ENV"; fi
-          if [ -n "$ip" ]; then echo "::add-mask::$ip"; fi
+          if [ -n "$id" ]; then
+            [[ $id =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$ ]] || exit 1
+            echo "::add-mask::$id"
+            echo "VM_ID=$id" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$ip" ]; then
+            python3 "$GITHUB_WORKSPACE/.github/scripts/cloud_endpoint.py" ipv4 "$ip"
+            echo "::add-mask::$ip"
+          fi
           jq '{status, ssh_user, disk_gb, ports: (.ports.opened // null), warning, error}' "$RUNNER_TEMP/vm.json"
           if [ "$AVAILABLE" != true ]; then
             # отказ до создания: код 4, ВМ нет
@@ -877,7 +878,9 @@ jobs:
           fi
           if [ "$rc" != 0 ] || [ -z "$ip" ]; then echo "::error::vm create: код $rc"; exit 1; fi
           echo "VM_IP=$ip" >> "$GITHUB_ENV"
-          echo "SSH_USER=$(jq -r .ssh_user "$RUNNER_TEMP/vm.json")" >> "$GITHUB_ENV"
+          user=$(jq -er '.ssh_user | strings' "$RUNNER_TEMP/vm.json")
+          [[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || exit 1
+          echo "SSH_USER=$user" >> "$GITHUB_ENV"
           jq -e '.ports.opened | length == 1' "$RUNNER_TEMP/vm.json" >/dev/null ||
             jq -e '.ports.already_open | length == 1' "$RUNNER_TEMP/vm.json" >/dev/null ||
             { echo "::error::порт $PORT не открыт"; exit 1; }
@@ -913,7 +916,7 @@ jobs:
           for _ in $(seq 1 40); do
             if ssh -i .evo/id_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
                 -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" -o ConnectTimeout=10 \
-                "$SSH_USER@$VM_IP" 'cat /etc/os-release' > "$RUNNER_TEMP/os-release" 2> "$RUNNER_TEMP/ssh.err"; then
+                -- "$SSH_USER@$VM_IP" 'cat /etc/os-release' > "$RUNNER_TEMP/os-release" 2> "$RUNNER_TEMP/ssh.err"; then
               grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' "$RUNNER_TEMP/os-release"
               grep -Eiq "^ID=\"?$OS_ID" "$RUNNER_TEMP/os-release" ||
                 { echo "::error::в os-release не $OS_ID"; exit 1; }
@@ -988,9 +991,8 @@ jobs:
   # и ни одно, пока идёт прогон
   # (есть ВМ evo-e2e-*): описание «evo: …» ставит любой evo deploy/vm create,
   # и правило ВМ пользователя иначе не отличить (e2e_rules_sweep.sh).
-  # Кластеры — по префиксу evo-e2e-: имена всех прогонов (с суффиксом RUN) и
-  # старые без него (evo-e2e-pg2, evo-e2e-kafka…); проект общий: у внешнего
-  # аудитора — audit-*. ID и IP маскируются.
+  # Метка прогона и попытки отличает свой кластер от постороннего.
+  # При недоказанной принадлежности остаток требует проверки владельца.
   cleanup:
     environment: cloud-e2e
     if: ${{ inputs.cleanup_only }}
@@ -1030,7 +1032,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       # Квоты проекта перед прогонами live: код ресурса, лимит, использование
       # (только числа). Ключу без области организации — status unavailable.
@@ -1062,7 +1064,7 @@ jobs:
       # обычный остаток.
       - name: ВМ пробы цены Г-20
         run: |
-          kept=$(evo tools call vm_list --json | jq -c '[.vms[]? | select((.name // "") | test("^evo-e2e-.*-g20$")) | {name, state: (.state // .status)}]')
+          kept=$(evo tools call vm_list --json | jq -es 'select(length == 1) | .[0].vms | arrays | map(select(.name | test("^evo-e2e-.*-g20$"))) | length')
           echo "ВМ пробы цены: $kept"
           case " ${PROBES:-} " in
           *" g20 "*)
@@ -1072,59 +1074,29 @@ jobs:
               sed -E -f .github/scripts/redact.sed | head -40
             ;;
           *)
-            [ "$(jq length <<<"$kept")" = 0 ] ||
+            [ "$kept" = 0 ] ||
               echo "::warning::ВМ пробы цены ждёт чтения потребления: её, её диск и адрес уборка не трогает. Удалить — cleanup_only со словом g20 во входе probes"
             ;;
           esac
 
       - name: ВМ evo-e2e-*
-        run: |
-          redact() { sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed"; }
-          # Только ВМ завершённых запусков (e2e_live_runs.sh): список живых
-          # читается перед каждым списком ВМ; не прочитан — шаг падает.
-          vms() { evo tools call vm_list --json | jq -c --arg live "$live" '[.vms[]? | select((.name // "") | (startswith("evo-e2e-") and (test($live) | not))) | {id, name, state: (.state // .status)}]'; }
-          for i in $(seq 1 15); do
-            live=$(.github/scripts/e2e_live_runs.sh)
-            list=$(vms)
-            for id in $(jq -r '.[].id' <<<"$list"); do echo "::add-mask::$id"; done
-            jq -c '[.[] | {name, state}]' <<<"$list"
-            [ "$(jq length <<<"$list")" = 0 ] && { echo "ВМ evo-e2e-* нет"; exit 0; }
-            for id in $(jq -r '.[].id' <<<"$list"); do
-              evo --yes tools call destroy --arg vm_id="$id" --json 2>&1 |
-                jq -c '{status, error: ((.error // null) | if . == null then null else tostring end), message: ((.message // null) | if . == null then null else tostring end)}' 2>/dev/null | redact | cut -c1-560 || true
-            done
-            echo "попытка $i: жду 60 с"
-            sleep 60
-          done
-          echo "::error::ВМ evo-e2e-* не удалились за 15 минут"
-          exit 1
+        env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
+        run: .github/scripts/cloud-live.sh sweep evo-e2e- cleanupvm
 
       - name: Кластеры Kubernetes evo-e2e-*
         if: always()
-        run: |
-          # Только кластеры завершённых запусков (e2e_live_runs.sh).
-          done_ids() { jq -r --arg live "$live" '.clusters[]? | select((.name // "") | (startswith("evo-e2e-") and (test($live) | not))) | .id'; }
-          live=$(.github/scripts/e2e_live_runs.sh)
-          ids=$(evo tools call k8s_list --json | done_ids)
-          [ -n "$ids" ] || { echo "кластеров evo-e2e-* завершённых запусков нет"; exit 0; }
-          for id in $ids; do
-            echo "::add-mask::$id"
-            evo --json --yes k8s delete "$id" | jq -c '{status}' || true
-          done
-          for _ in $(seq 1 30); do
-            live=$(.github/scripts/e2e_live_runs.sh)
-            left=$(evo tools call k8s_list --json | done_ids)
-            [ -z "$left" ] && { echo "кластеры удалены"; exit 0; }
-            sleep 60
-          done
-          echo "::error::кластеры Kubernetes evo-e2e-* не удалились за 30 минут"
-          exit 1
+        env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
+        run: .github/scripts/k8s-delete.sh 'evo-e2e-*'
 
       # Три вида параллельно: подряд отказы «ещё создаётся» (до 120 мин на
       # каждый) не уложились бы в таймаут job. Строки лога с префиксом вида,
       # ::add-mask:: и ::error:: — без него.
       - name: Кластеры DBaaS evo-e2e-*
         if: always()
+        env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           pids=()
           for k in pg kafka redis; do
@@ -1137,23 +1109,9 @@ jobs:
 
       - name: Floating IP fip-evo-e2e-*
         if: always()
-        run: |
-          # Только адреса завершённых запусков (e2e_live_runs.sh).
-          live=$(.github/scripts/e2e_live_runs.sh)
-          for id in $(evo tools call list_floating_ips --json |
-            jq -r --arg live "$live" '.floating_ips[]? | select(((.name // "") | (startswith("fip-evo-e2e-") and (test($live) | not))) and .available) | .id'); do
-            echo "::add-mask::$id"
-            echo "освобождаю floating IP"
-            evo --yes tools call release_floating_ip --arg id="$id" --json | jq -c '{status}' || true
-          done
-          live=$(.github/scripts/e2e_live_runs.sh)
-          fips=$(evo tools call list_floating_ips --json | jq -c --arg live "$live" '[.floating_ips[]? | select((.name // "") | (startswith("fip-evo-e2e-") and (test($live) | not)))]')
-          left=$(jq '[.[] | select(.state != "error_deleting")] | length' <<<"$fips")
-          stuck=$(jq '[.[] | select(.state == "error_deleting")] | length' <<<"$fips")
-          echo "FIP fip-evo-e2e-* осталось: $left, в error_deleting: $stuck"
-          # error_deleting через API не снять: повторное удаление — 422 (реестр NET-7).
-          [ "$stuck" = 0 ] || echo "::warning::FIP fip-evo-e2e-* в error_deleting ($stuck): через API не удаляется — уберите в консоли Cloud.ru или через поддержку"
-          [ "$left" = 0 ] || { echo "::error::остались FIP fip-evo-e2e-*"; exit 1; }
+        env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
+        run: .github/scripts/cloud-live.sh sweep evo-e2e- cleanupfip
 
       # Именованные ресурсы завершённых запусков, включая диски и образы.
       # Сетевые маршруты и тестовую группу с правилами убирает сам net
@@ -1175,14 +1133,15 @@ jobs:
       - name: Диски evo-* без ВМ (только отчёт)
         if: always()
         run: |
-          if ! out=$(evo tools call disk_list --json 2>/dev/null); then
-            echo "::warning::disk_list не прочитан"; exit 0
+          if ! left=$(evo tools call disk_list --json 2>/dev/null | jq -es '
+            select(length == 1) | .[0].disks | arrays
+            | select(all(.[]; (.name | type) == "string" and ((has("attached_to") | not) or (.attached_to | type == "array"))))
+            | map(select((.name | startswith("evo-")) and ((.attached_to | length) == 0))) | length'); then
+            echo "::error::Диски без ВМ: unknown"
+            exit 1
           fi
-          left=$(jq -c '[.disks[]? | select(((.name // "") | startswith("evo-")) and (((.attached_to // []) | length) == 0)) | {name, state, size_gb}]' <<<"$out" 2>/dev/null) ||
-            { echo "::warning::ответ disk_list не разобран"; exit 0; }
-          if [ "$left" = "[]" ]; then echo "дисков evo-* без ВМ нет"; exit 0; fi
-          echo "диски evo-* без ВМ: $left"
-          echo "::warning::в проекте есть диски evo-* без ВМ — они оплачиваются; удалите ненужные ('evo disk delete' или консоль Cloud.ru)"
+          echo "Дисков evo-* без ВМ: $left"
+          [ "$left" = 0 ] || echo "::warning::Принадлежность дисков требует сверки владельцем"
 
       # Правило «evo:» снимается, только если в его группе нет интерфейсов
       # (e2e_rules_sweep.sh).
@@ -1255,7 +1214,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       - name: Кластера evo-e2e-k8s-<прогон> нет до прогона
         run: |
@@ -1277,21 +1236,26 @@ jobs:
       # (допустимые версии); K8S_UPGRADE_TO — новейшая версия каталога, только
       # для сравнения в отчёте (прогон 215: каталог дал версию, которую
       # кластер не принял). Нет предыдущего минора — кластер по умолчанию.
-      - name: Версии кластера для Г-12 (только чтение)
-        if: contains(format(' {0} ', inputs.probes), ' g12 ')
+      - name: Начальная версия для обновления кластера (только чтение)
+        if: (contains(format(' {0} ', inputs.probes), ' g12 ') || contains(format(' {0} ', inputs.probes), ' k8supgrade '))
+        env:
+          CHECK_UPGRADE: ${{ contains(format(' {0} ', inputs.probes), ' k8supgrade ') }}
         run: |
+          if [ "$CHECK_UPGRADE" = true ]; then
+            evo tools describe k8s_upgrade --json >/dev/null
+            evo tools describe k8s_nodepool_upgrade --json >/dev/null
+          fi
           evo k8s options --json > "$RUNNER_TEMP/options.json"
           # Пара «база → цель» — в канале STABLE (обычный путь обновления);
           # в нём нет двух миноров — по всем каналам.
-          pick=$(jq -c 'def pair: unique | map({v: ., n: (ltrimstr("v") | split(".") | map(tonumber? // 0))}) | sort_by(.n)
-              | if length == 0 then {} else (.[-1]) as $new
-                | {to: $new.v, base: ([.[] | select(.n[0] == $new.n[0] and .n[1] == $new.n[1] - 1)] | last | .v)} end;
-            ([.versions_by_channel // {} | to_entries[]? | select(.key | test("STABLE")) | .value[]?] | pair) as $s
-            | if $s.base then $s else [.versions_by_channel[]?[]?] | pair end' "$RUNNER_TEMP/options.json")
-          echo "Г-12: версии каталога $(jq -c '[.versions_by_channel[]?[]?] | unique' "$RUNNER_TEMP/options.json"); выбрано $pick"
+          go build -o "$RUNNER_TEMP/k8s-versions" ./.github/scripts/k8sversion
+          pick=$("$RUNNER_TEMP/k8s-versions" catalog < "$RUNNER_TEMP/options.json")
           base=$(jq -r '.base // empty' <<<"$pick")
           if [ -n "$base" ]; then
             { echo "K8S_VERSION=$base"; echo "K8S_UPGRADE_TO=$(jq -r .to <<<"$pick")"; } >> "$GITHUB_ENV"
+          elif [ "$CHECK_UPGRADE" = true ]; then
+            echo "::error::нет подходящей базовой версии для обновления"
+            exit 1
           else
             echo "::warning::Г-12: в каталоге нет версии предыдущего минора — кластер по умолчанию, обновление версии не проверяется"
           fi
@@ -1300,7 +1264,7 @@ jobs:
       # которые заводит сам сервис, сторож по имени кластера не видит —
       # снимок проекта до кластера, сверка после его удаления.
       - name: Ресурсы проекта до кластера (Г-12, только чтение)
-        if: contains(format(' {0} ', inputs.probes), ' g12 ')
+        if: (contains(format(' {0} ', inputs.probes), ' g12 ') || contains(format(' {0} ', inputs.probes), ' k8supgrade '))
         run: .github/scripts/k8s-footprint.sh save "$RUNNER_TEMP/footprint"
 
       - name: k8s plan, затем create (1 мастер)
@@ -1311,7 +1275,7 @@ jobs:
             sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed" || true
           evo --json --yes k8s create --name "$CLUSTER" --zone "$ZONE" --master-count 1 ${K8S_VERSION:+--version "$K8S_VERSION"} > "$RUNNER_TEMP/create.json"
           id=$(jq -r '.cluster_id // empty' "$RUNNER_TEMP/create.json")
-          [ -n "$id" ] || { jq -c '{status, error}' "$RUNNER_TEMP/create.json" | sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed"; echo "::error::k8s create без cluster_id"; exit 1; }
+          [[ $id =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$ ]] || { echo "::error::k8s create без корректного cluster_id"; exit 1; }
           echo "::add-mask::$id"
           echo "CLUSTER_ID=$id" >> "$GITHUB_ENV"
           jq '{status}' "$RUNNER_TEMP/create.json"
@@ -1342,7 +1306,8 @@ jobs:
 
       - name: Пул из одного узла, готов (до 30 мин)
         run: |
-          evo --json --yes k8s add-nodepool "$CLUSTER_ID" --name np-e2e --count 1 | jq -c '{status, count}'
+          evo --json --yes k8s add-nodepool "$CLUSTER_ID" --name np-e2e --count 1 >"$RUNNER_TEMP/pool-create.json"
+          jq -c '{status, count}' "$RUNNER_TEMP/pool-create.json"
           start=$(date +%s)
           while :; do
             st=$(evo k8s nodepools "$CLUSTER_ID" --json | jq -r '[.node_pools[]?.status] | first // "?"')
@@ -1537,7 +1502,7 @@ jobs:
       # на неизменённом кластере. Новый шаг не шлётся после 90 мин и поверх
       # незавершённого; всё, что проба оставила в кластере, удаляет шаг ниже.
       - name: Масштаб, версия и удаление групп (Г-12, проба)
-        if: contains(format(' {0} ', inputs.probes), ' g12 ')
+        if: contains(format(' {0} ', inputs.probes), ' g12 ') && !contains(format(' {0} ', inputs.probes), ' k8supgrade ')
         env:
           KEY_ID: ${{ secrets.CLOUDRU_KEY_ID }}
           SECRET: ${{ secrets.CLOUDRU_SECRET }}
@@ -1558,6 +1523,16 @@ jobs:
           EV_BUDGET: 3600
         run: K8S_CLUSTER_ID="$CLUSTER_ID" .github/scripts/cloud-live.sh k8sevo
 
+      - name: Обновление версии кластера и его пула
+        if: contains(format(' {0} ', inputs.probes), ' k8supgrade ') && !contains(format(' {0} ', inputs.probes), ' g12 ')
+        timeout-minutes: 90
+        env:
+          K8S_BUDGET: 5100
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
+        run: |
+          pool=$(jq -er --arg c "$CLUSTER_ID" 'select(.cluster_id == $c and .node_pool == "np-e2e") | .nodepool_id | strings' "$RUNNER_TEMP/pool-create.json")
+          K8S_POOL_ID="$pool" K8S_CLUSTER_ID="$CLUSTER_ID" .github/scripts/cloud-live.sh k8supgrade
+
       # Отказ удаления (кластер в обновлении, группа в переходе) — повтор,
       # когда состояние сменилось; остаток — ::error:: поимённо
       # (k8s-delete.sh). С пробой Г-12 ожидание длиннее — на обновление
@@ -1565,13 +1540,14 @@ jobs:
       - name: Удаление кластера (всегда)
         if: always()
         env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
           # Отмена прогона — одна попытка удаления, без ожидания.
           K8S_DEL_ONCE: ${{ job.status == 'cancelled' }}
-          K8S_DEL_WAIT: ${{ contains(format(' {0} ', inputs.probes), ' g12 ') && '4200' || '1800' }}
+          K8S_DEL_WAIT: ${{ (contains(format(' {0} ', inputs.probes), ' g12 ') || contains(format(' {0} ', inputs.probes), ' k8supgrade ')) && '4200' || '1800' }}
         run: .github/scripts/k8s-delete.sh "$CLUSTER"
 
       - name: След кластера в проекте после удаления (Г-12)
-        if: always() && contains(format(' {0} ', inputs.probes), ' g12 ')
+        if: always() && (contains(format(' {0} ', inputs.probes), ' g12 ') || contains(format(' {0} ', inputs.probes), ' k8supgrade '))
         continue-on-error: true
         run: .github/scripts/k8s-footprint.sh check "$RUNNER_TEMP/footprint"
       - name: каталог ответов (без сырого файла)
@@ -1631,7 +1607,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       # Зона с enabled=false не принимает создание и удаление (17.10 Cloud.ru
       # закрыл ru.AZ-1 на срочные работы, реестр OPS-10): кластер завис бы.
@@ -1677,7 +1653,7 @@ jobs:
           read -ra words <<<"${PROBES:-}"
           for w in ${words[@]+"${words[@]}"}; do
             case "$w" in
-              access | pgrepeat | p36 | p41 | p44 | p45 | dnslink | shared | cmp7 | r3f1 | g10 | g11 | g12 | g13 | g14 | g15 | g16 | g17 | g17nonames | g18 | g20 | console | opsevo | k8sevo) ;;
+              access | pgrepeat | p36 | p41 | p44 | p45 | dnslink | shared | cmp7 | r3f1 | g10 | g11 | g12 | g13 | g14 | g15 | g16 | g17 | g17nonames | g18 | g20 | console | opsevo | k8sevo | k8supgrade) ;;
               nodes) extra=(--arg instances=2 --arg storage_gb="$(jq -r '[(.min_storage_gb // 0), 100] | max' <<<"$spec")") ;;
               *) echo "::error::probes: «$w» — неизвестное слово (preflight их проверяет)"; exit 1 ;;
             esac
@@ -1757,12 +1733,15 @@ jobs:
       - name: Откуда доступен кластер (DB-5)
         if: contains(format(' {0} ', inputs.probes), ' access ')
         env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
           IMAGE: ${{ inputs.image || 'ubuntu-22.04' }}
           FLAVOR: ${{ inputs.flavor || 'lowcost10-2-4' }}
         run: PG_CLUSTER_ID="$CLUSTER_ID" PG_SUBNET_ID="$SUBNET_ID" .github/scripts/cloud-live.sh pgnet
 
       - name: Уборка pgnet (страховка)
         if: always() && contains(format(' {0} ', inputs.probes), ' access ')
+        env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: .github/scripts/cloud-live.sh sweep "evo-e2e-pgnet-$(printf '%s' "$RUN" | tr -cd 'a-z0-9' | cut -c1-16)" pgnet
 
       # Пароль — из букв и цифр с заглавной, строчной, цифрой и спецсимволом
@@ -1920,6 +1899,7 @@ jobs:
       - name: Удаление кластера (всегда)
         if: always()
         env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
           # Отмена прогона — одна попытка удаления (dbaas-delete.sh).
           DBAAS_ONCE: ${{ job.status == 'cancelled' }}
         run: .github/scripts/dbaas-delete.sh "$KIND" "$CLUSTER"
@@ -1944,6 +1924,8 @@ jobs:
       # остаток кластера.
       - name: Расписание копий @daily и */5 (P45, проба)
         if: ${{ !cancelled() && contains(format(' {0} ', inputs.probes), ' p45 ') }}
+        env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: .github/scripts/pg-schedule-probe.sh
       - name: каталог ответов (без сырого файла)
         if: always()
@@ -1992,7 +1974,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       - name: Зона открыта, кластера evo-e2e-kafka-<прогон> нет до прогона
         run: |
@@ -2118,6 +2100,7 @@ jobs:
       - name: Удаление кластера (всегда)
         if: always()
         env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
           # Отмена прогона — одна попытка удаления (dbaas-delete.sh).
           DBAAS_ONCE: ${{ job.status == 'cancelled' }}
         run: .github/scripts/dbaas-delete.sh "$KIND" "$CLUSTER"
@@ -2168,7 +2151,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       - name: Зона открыта, кластера evo-e2e-redis-<прогон> нет до прогона
         run: |
@@ -2292,6 +2275,7 @@ jobs:
       - name: Удаление кластера (всегда)
         if: always()
         env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
           # Отмена прогона — одна попытка удаления (dbaas-delete.sh).
           DBAAS_ONCE: ${{ job.status == 'cancelled' }}
         run: .github/scripts/dbaas-delete.sh "$KIND" "$CLUSTER"
@@ -2346,7 +2330,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       - name: Зона открыта, кластера evo-e2e-redis-sa-<прогон> нет до прогона
         run: |
@@ -2397,6 +2381,7 @@ jobs:
       - name: Удаление кластера (всегда)
         if: always()
         env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
           # Отмена прогона — одна попытка удаления (dbaas-delete.sh).
           DBAAS_ONCE: ${{ job.status == 'cancelled' }}
         run: .github/scripts/dbaas-delete.sh redis "$CLUSTER"
