@@ -7,12 +7,15 @@ package workflows
 import (
 	"bytes"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
-	"github.com/shatim-ops/evo-cli/internal/cli"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -69,11 +72,45 @@ func TestWorkflows_LiveCoverage(t *testing.T) {
 	}
 	checkLiveCoverageRows(t, commands, inventory.Tools, false)
 
-	local := map[string]string{}
-	for _, path := range cli.LocalCommandPaths() {
-		local[path] = ""
+	checkLiveCoverageRows(t, registeredLocalCommands(t), inventory.LocalCommands, true)
+}
+
+// Read the same table that TestParity_CommandsAndTools checks against Cobra.
+func registeredLocalCommands(t *testing.T) map[string]string {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), "../cli/local_commands.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
 	}
-	checkLiveCoverageRows(t, local, inventory.LocalCommands, true)
+	for node := range ast.Preorder(file) {
+		spec, ok := node.(*ast.ValueSpec)
+		if !ok || len(spec.Names) != 1 || spec.Names[0].Name != "localCommands" || len(spec.Values) != 1 {
+			continue
+		}
+		table, ok := spec.Values[0].(*ast.CompositeLit)
+		if !ok || len(table.Elts) == 0 {
+			t.Fatal("expected a nonempty localCommands table")
+		}
+		paths := make(map[string]string, len(table.Elts))
+		for i, element := range table.Elts {
+			row, ok := element.(*ast.CompositeLit)
+			if !ok || len(row.Elts) == 0 {
+				t.Fatalf("localCommands[%d]: expected a command entry", i)
+			}
+			literal, ok := row.Elts[0].(*ast.BasicLit)
+			if !ok || literal.Kind != token.STRING {
+				t.Fatalf("localCommands[%d]: expected a literal command path", i)
+			}
+			path, err := strconv.Unquote(literal.Value)
+			if _, duplicate := paths[path]; err != nil || path == "" || duplicate {
+				t.Fatalf("localCommands[%d]: invalid or duplicate path %q", i, path)
+			}
+			paths[path] = ""
+		}
+		return paths
+	}
+	t.Fatal("localCommands declaration missing")
+	return nil
 }
 
 func checkLiveCoverageRows(t *testing.T, registered map[string]string, rows []liveCoverageRow, local bool) {

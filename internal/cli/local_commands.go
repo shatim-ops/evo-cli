@@ -50,12 +50,3 @@ var localCommands = []localCommand{
 	{"evo crew", "титры"},
 	{"evo help", "справка cobra"},
 }
-
-// LocalCommandPaths returns the registered CLI paths that call no tool.
-func LocalCommandPaths() []string {
-	paths := make([]string, len(localCommands))
-	for i, command := range localCommands {
-		paths[i] = command.Path
-	}
-	return paths
-}
