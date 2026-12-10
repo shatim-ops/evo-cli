@@ -1207,8 +1207,8 @@ func TestDeployApply_LegacyPlannerVersionTransition_PublicKeyFieldTypes(t *testi
 			if err != nil {
 				t.Fatalf("deployplan.Load: %v", err)
 			}
-			if !saved.MetaSchemaVerified || !saved.CallerMetaKey {
-				t.Fatalf("field_type=%q: MetaSchemaVerified=%v CallerMetaKey=%v, want true/true", tc.fieldType, saved.MetaSchemaVerified, saved.CallerMetaKey)
+			if !saved.MetaSchemaVerified || !saved.SSHKeyFieldsComplete || !saved.CallerMetaKey {
+				t.Fatalf("field_type=%q: MetaSchemaVerified=%v SSHKeyFieldsComplete=%v CallerMetaKey=%v, want true/true/true", tc.fieldType, saved.MetaSchemaVerified, saved.SSHKeyFieldsComplete, saved.CallerMetaKey)
 			}
 			if len(saved.SSHKeyFields) != 1 || saved.SSHKeyFields[0] != "public_key" {
 				t.Fatalf("field_type=%q: SSHKeyFields=%v, want [public_key]", tc.fieldType, saved.SSHKeyFields)
@@ -1218,4 +1218,164 @@ func TestDeployApply_LegacyPlannerVersionTransition_PublicKeyFieldTypes(t *testi
 			}
 		})
 	}
+}
+
+type customKeyNonKeyPublicKeyFaultCloud struct {
+	*faultCloud
+	publicKeyFieldType string
+	lastCreateReq      provision.CreateVMRequest
+}
+
+func (c *customKeyNonKeyPublicKeyFaultCloud) GetImage(context.Context, string) (*provision.ImageDetail, error) {
+	return &provision.ImageDetail{
+		ID:          faultImage,
+		Name:        "ubuntu-22.04",
+		DisplayName: "Ubuntu 22.04",
+		OS:          "linux",
+		MetadataFields: []provision.ImageMetadataField{
+			{Name: "name", FieldType: images.TypeLinuxLogin, DefaultValue: "user1", MandatoryGroup: "name"},
+			{Name: "hostname", FieldType: images.TypeHostname, MandatoryGroup: "hostname"},
+			{Name: "linux_password", FieldType: images.TypeLinuxPassword, MandatoryGroup: "authentication", Sensitive: true},
+			{Name: "custom_key", FieldType: images.TypePublicKey, MandatoryGroup: "authentication"},
+			{Name: "public_key", FieldType: c.publicKeyFieldType},
+		},
+	}, nil
+}
+
+func (c *customKeyNonKeyPublicKeyFaultCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	c.lastCreateReq = req
+	return c.faultCloud.CreateVM(ctx, req)
+}
+
+// D134: end-to-end deploy_plan -> deploy_apply when an image declares
+// custom_key (type public_key) alongside a non-key public_key field (type info
+// or flag), plus legacy saved plan protection when SSHKeyFieldsComplete is false
+// and SSHKeyFields is only partially populated.
+func TestDeployPlanAndApply_D134_CustomKeyWithNonKeyPublicKeyField(t *testing.T) {
+	edKey := testPubKey(t, "owner-custom-key@example.test")
+	dsaExample := testValidDSAKey("legacy-partial@example.test")
+
+	for _, ft := range []string{images.TypeInfo, images.TypeFlag} {
+		t.Run("public_key_field_type_"+ft, func(t *testing.T) {
+			base := &faultCloud{noDial: true}
+			cloud := &customKeyNonKeyPublicKeyFaultCloud{faultCloud: base, publicKeyFieldType: ft}
+			r, dir := newNamedImageRegistry(t, cloud, faultImage, "")
+
+			planText, isErr := r.handlers["deploy_plan"](context.Background(), map[string]any{
+				"name": "web",
+				"image_metadata": map[string]any{
+					"custom_key": edKey,
+					"public_key": "true",
+				},
+			})
+			if isErr {
+				t.Fatalf("D134 field_type=%q: deploy_plan failed: %s", ft, planText)
+			}
+			planResp := faultJSON(t, planText)
+			planID, _ := planResp["plan_id"].(string)
+			if planID == "" {
+				t.Fatalf("D134 field_type=%q: missing plan_id: %s", ft, planText)
+			}
+			saved, err := deployplan.Load(dir, planID)
+			if err != nil {
+				t.Fatalf("D134 field_type=%q: deployplan.Load: %v", ft, err)
+			}
+			if !saved.MetaSchemaVerified || !saved.SSHKeyFieldsComplete || !saved.CallerMetaKey {
+				t.Fatalf("D134 field_type=%q: MetaSchemaVerified=%v SSHKeyFieldsComplete=%v CallerMetaKey=%v, want true/true/true",
+					ft, saved.MetaSchemaVerified, saved.SSHKeyFieldsComplete, saved.CallerMetaKey)
+			}
+			if len(saved.SSHKeyFields) != 1 || saved.SSHKeyFields[0] != "custom_key" {
+				t.Fatalf("D134 field_type=%q: SSHKeyFields=%v, want [custom_key]", ft, saved.SSHKeyFields)
+			}
+			if saved.MetaStatic["public_key"] != "true" {
+				t.Fatalf("D134 field_type=%q: saved MetaStatic[public_key]=%q, want %q", ft, saved.MetaStatic["public_key"], "true")
+			}
+			if saved.MetaStatic["custom_key"] != edKey {
+				t.Fatalf("D134 field_type=%q: saved MetaStatic[custom_key]=%q, want %q", ft, saved.MetaStatic["custom_key"], edKey)
+			}
+
+			// Unconfirmed deploy_apply reaches confirmation_required with zero cloud writes.
+			previewText, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": planID})
+			if !isErr {
+				t.Fatalf("D134 field_type=%q: expected confirmation_required, got: %s", ft, previewText)
+			}
+			previewResp := faultJSON(t, previewText)
+			if status, _ := previewResp["status"].(string); status != "confirmation_required" {
+				t.Fatalf("D134 field_type=%q: unconfirmed deploy_apply status=%q (reason=%v), want confirmation_required (%s)",
+					ft, status, previewResp["reason"], previewText)
+			}
+			previewCalls := base.callLog()
+			if vms, fips := countCallPrefix(previewCalls, "CreateVM"), countCallPrefix(previewCalls, "CreateFloatingIP"); vms != 0 || fips != 0 {
+				t.Fatalf("D134 field_type=%q: cloud writes before confirmation: VM=%d FIP=%d (%v)", ft, vms, fips, previewCalls)
+			}
+
+			// Confirmed deploy_apply succeeds and forwards both public_key="true" and custom_key=edKey verbatim.
+			applyText, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": planID, "confirmed": true})
+			if isErr {
+				t.Fatalf("D134 field_type=%q: confirmed deploy_apply failed: %s", ft, applyText)
+			}
+			if got := cloud.lastCreateReq.ImageMetadata["public_key"]; got != "true" {
+				t.Errorf("D134 field_type=%q: CreateVM ImageMetadata[public_key]=%q, want %q", ft, got, "true")
+			}
+			if got := cloud.lastCreateReq.ImageMetadata["custom_key"]; got != edKey {
+				t.Errorf("D134 field_type=%q: CreateVM ImageMetadata[custom_key]=%q, want %q", ft, got, edKey)
+			}
+		})
+	}
+
+	t.Run("legacy_partial_ssh_key_fields_with_dsa_in_public_key_refused", func(t *testing.T) {
+		for _, confirmed := range []bool{false, true} {
+			sub := "unconfirmed"
+			if confirmed {
+				sub = "confirmed"
+			}
+			t.Run(sub, func(t *testing.T) {
+				base := &faultCloud{}
+				r, dir := newNamedImageRegistry(t, base, faultImage, "")
+
+				plan := faultPlan()
+				plan.PlanID = "plan-000000000931"
+				plan.MetaSchemaVerified = true
+				plan.SSHKeyFieldsComplete = false
+				plan.CallerMetaKey = true
+				plan.CallerSSHKey = false
+				plan.PublicKey = ""
+				plan.SSHKeyFields = []string{"other_key"}
+				plan.SSHKeyFingerprint = deployplan.KeyFingerprint(edKey)
+				plan.MetaFields = []string{"linux_password"}
+				plan.MetaStatic = map[string]string{
+					"name":       "user1",
+					"hostname":   "web",
+					"other_key":  edKey,
+					"public_key": dsaExample,
+				}
+				if err := deployplan.Save(dir, plan); err != nil {
+					t.Fatal(err)
+				}
+
+				args := map[string]any{"plan_id": plan.PlanID}
+				if confirmed {
+					args["confirmed"] = true
+				}
+				text, isErr := r.handlers["deploy_apply"](context.Background(), args)
+				if !isErr {
+					t.Fatalf("D134 legacy partial SSHKeyFields confirmed=%v: expected CONFIG_INVALID, got: %s", confirmed, text)
+				}
+				resp := faultJSON(t, text)
+				if got, _ := resp["reason"].(string); got != clierrors.CodeConfigInvalid {
+					t.Fatalf("D134 legacy partial SSHKeyFields confirmed=%v: reason=%q, want %q (body: %s)", confirmed, got, clierrors.CodeConfigInvalid, text)
+				}
+				if status, _ := resp["status"].(string); status == "confirmation_required" {
+					t.Fatalf("D134 legacy partial SSHKeyFields confirmed=%v: got confirmation_required instead of CONFIG_INVALID (%s)", confirmed, text)
+				}
+				if errText, _ := resp["error"].(string); !strings.Contains(errText, "ssh-dss") {
+					t.Errorf("D134 legacy partial SSHKeyFields confirmed=%v: error=%q, want ssh-dss diagnostic", confirmed, errText)
+				}
+				calls := base.callLog()
+				if vms, fips := countCallPrefix(calls, "CreateVM"), countCallPrefix(calls, "CreateFloatingIP"); vms != 0 || fips != 0 {
+					t.Errorf("D134 legacy partial SSHKeyFields confirmed=%v: cloud writes on refused plan: VM=%d FIP=%d (%v)", confirmed, vms, fips, calls)
+				}
+			})
+		}
+	})
 }

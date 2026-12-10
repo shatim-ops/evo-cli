@@ -249,24 +249,25 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 			FloatingIP:        wantFIP,
 			AttachFIPID:       attachFIPID,
 		},
-		Ports:              p.Ports,
-		PortsSource:        sgrules.Source(p.Cidr),
-		SSH:                SSHSpec{Login: access.login, KeyName: access.keyName},
-		Cost:               PriceVM(ctx, cloud, PriceInput{ProjectID: projectID, VM: vm, PublicIP: wantFIP, Marketplace: image.Type == provision.ImageTypeMarketplace}),
-		Warnings:           warnings,
-		ComposeRequired:    p.ComposeFile != "",
-		ComposeFile:        p.ComposeFile,
-		MetaFields:         access.fields,
-		MetaStatic:         access.static,
-		PublicKey:          p.SSHKey,
-		CallerSSHKey:       p.CallerSSHKey,
-		SSHKeyFingerprint:  access.keyFingerprint,
-		SSHKeyFields:       access.keyFields,
-		MetaSchemaVerified: access.schemaVerified,
-		CallerMetaKey:      access.callerMetaKey,
-		CallerMetaPassword: access.callerMetaPassword,
-		SensitiveFields:    access.sensitiveFields,
-		SourceParams:       p,
+		Ports:                p.Ports,
+		PortsSource:          sgrules.Source(p.Cidr),
+		SSH:                  SSHSpec{Login: access.login, KeyName: access.keyName},
+		Cost:                 PriceVM(ctx, cloud, PriceInput{ProjectID: projectID, VM: vm, PublicIP: wantFIP, Marketplace: image.Type == provision.ImageTypeMarketplace}),
+		Warnings:             warnings,
+		ComposeRequired:      p.ComposeFile != "",
+		ComposeFile:          p.ComposeFile,
+		MetaFields:           access.fields,
+		MetaStatic:           access.static,
+		PublicKey:            p.SSHKey,
+		CallerSSHKey:         p.CallerSSHKey,
+		SSHKeyFingerprint:    access.keyFingerprint,
+		SSHKeyFields:         access.keyFields,
+		SSHKeyFieldsComplete: access.keyFieldsComplete,
+		MetaSchemaVerified:   access.schemaVerified,
+		CallerMetaKey:        access.callerMetaKey,
+		CallerMetaPassword:   access.callerMetaPassword,
+		SensitiveFields:      access.sensitiveFields,
+		SourceParams:         p,
 	}
 	return plan, nil
 }
@@ -482,6 +483,7 @@ type accessResolution struct {
 	login              string
 	keyName            string
 	keyFields          []string
+	keyFieldsComplete  bool
 	keyFingerprint     string
 	schemaVerified     bool
 	callerMetaKey      bool
@@ -571,6 +573,7 @@ func resolveAccess(ctx context.Context, cloud provision.CloudAPI, imageID, hostn
 	res.fields = filled.PasswordFields
 	res.static = static
 	res.schemaVerified = true
+	res.keyFieldsComplete = true
 	res.callerMetaKey = filled.CallerKey
 	res.callerMetaPassword = filled.CallerPassword
 	res.sensitiveFields = filled.Sensitive

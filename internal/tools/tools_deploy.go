@@ -1088,10 +1088,14 @@ func validateSavedPlanKeys(eng *engine.Engine, plan *deployplan.Plan) error {
 				return err
 			}
 		}
+		if plan.SSHKeyFieldsComplete {
+			return nil
+		}
 		// Earlier planner versions could set MetaSchemaVerified and CallerMetaKey
-		// while leaving SSHKeyFields empty for key-named fields declared with
-		// non-"text" field types (such as "string" or "email"). Always check
-		// well-known key field names (never plain text fields like description).
+		// while leaving SSHKeyFields empty or incomplete for key-named fields
+		// declared with non-"text" field types (such as "string" or "email").
+		// When SSHKeyFieldsComplete is false, also check well-known key field
+		// names (never plain text fields like description).
 		keyNames := make([]string, 0, len(plan.MetaStatic))
 		for k := range plan.MetaStatic {
 			if !checked[k] && images.IsKeyMetadataFieldName(k) {

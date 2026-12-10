@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"math/big"
 	"reflect"
 	"strings"
@@ -209,8 +210,8 @@ func TestResolveAccess_KeyFieldTypesPopulatesSSHKeyFieldsConsistently(t *testing
 			if readErr != nil || refuse != nil {
 				t.Fatalf("field_type=%q: readErr=%v refuse=%v", ft, readErr, refuse)
 			}
-			if !res.schemaVerified || !res.callerMetaKey {
-				t.Fatalf("field_type=%q: schemaVerified=%v callerMetaKey=%v, want true/true", ft, res.schemaVerified, res.callerMetaKey)
+			if !res.schemaVerified || !res.keyFieldsComplete || !res.callerMetaKey {
+				t.Fatalf("field_type=%q: schemaVerified=%v keyFieldsComplete=%v callerMetaKey=%v, want true/true/true", ft, res.schemaVerified, res.keyFieldsComplete, res.callerMetaKey)
 			}
 			if !reflect.DeepEqual(res.keyFields, []string{"public_key"}) {
 				t.Fatalf("field_type=%q: keyFields=%v, want [public_key]", ft, res.keyFields)
@@ -230,4 +231,98 @@ func TestResolveAccess_KeyFieldTypesPopulatesSSHKeyFieldsConsistently(t *testing
 			}
 		})
 	}
+}
+
+type customKeyAndNonKeyPublicKeyCloud struct {
+	provision.CloudAPI
+	publicKeyFieldType string
+}
+
+func (c *customKeyAndNonKeyPublicKeyCloud) GetImage(context.Context, string) (*provision.ImageDetail, error) {
+	return &provision.ImageDetail{
+		ID:   "img-custom-key",
+		Name: "ubuntu-22.04",
+		OS:   "linux",
+		MetadataFields: []provision.ImageMetadataField{
+			{Name: "name", FieldType: images.TypeLinuxLogin, DefaultValue: "user1", MandatoryGroup: "name"},
+			{Name: "hostname", FieldType: images.TypeHostname, MandatoryGroup: "hostname"},
+			{Name: "linux_password", FieldType: images.TypeLinuxPassword, MandatoryGroup: "authentication", Sensitive: true},
+			{Name: "custom_key", FieldType: images.TypePublicKey, MandatoryGroup: "authentication"},
+			{Name: "public_key", FieldType: c.publicKeyFieldType},
+		},
+	}, nil
+}
+
+type unavailableImageCloud struct {
+	provision.CloudAPI
+}
+
+func (c *unavailableImageCloud) GetImage(context.Context, string) (*provision.ImageDetail, error) {
+	return nil, errors.New("image details unavailable")
+}
+
+// D134: when an image declares custom_key (type public_key) alongside a
+// non-key public_key field (type info or flag), resolveAccess marks the
+// classification complete (keyFieldsComplete=true) and records only custom_key
+// in keyFields while preserving the non-key public_key value verbatim.
+func TestResolveAccess_D134_CustomKeyWithNonKeyPublicKeyField(t *testing.T) {
+	edKey := testValidEd25519Key(t, "owner@example.test")
+	dsaKey := testValidDSAKey("legacy@example.test")
+
+	for _, ft := range []string{images.TypeInfo, images.TypeFlag} {
+		t.Run("ed25519_public_key_as_"+ft, func(t *testing.T) {
+			cloud := &customKeyAndNonKeyPublicKeyCloud{publicKeyFieldType: ft}
+			res, readErr, refuse := resolveAccess(context.Background(), cloud, "img-custom-key", "web", Params{
+				Meta: map[string]string{
+					"custom_key": edKey,
+					"public_key": "true",
+				},
+			})
+			if readErr != nil || refuse != nil {
+				t.Fatalf("D134 public_key field_type=%q: readErr=%v refuse=%v", ft, readErr, refuse)
+			}
+			if !res.schemaVerified || !res.keyFieldsComplete || !res.callerMetaKey {
+				t.Fatalf("D134 public_key field_type=%q: schemaVerified=%v keyFieldsComplete=%v callerMetaKey=%v, want true/true/true",
+					ft, res.schemaVerified, res.keyFieldsComplete, res.callerMetaKey)
+			}
+			if !reflect.DeepEqual(res.keyFields, []string{"custom_key"}) {
+				t.Fatalf("D134 public_key field_type=%q: keyFields=%v, want [custom_key]", ft, res.keyFields)
+			}
+			if res.static["custom_key"] != edKey {
+				t.Errorf("D134 public_key field_type=%q: static[custom_key]=%q, want %q", ft, res.static["custom_key"], edKey)
+			}
+			if res.static["public_key"] != "true" {
+				t.Errorf("D134 public_key field_type=%q: static[public_key]=%q, want %q", ft, res.static["public_key"], "true")
+			}
+			if res.keyFingerprint != KeyFingerprint(edKey) {
+				t.Errorf("D134 public_key field_type=%q: keyFingerprint=%q, want %q", ft, res.keyFingerprint, KeyFingerprint(edKey))
+			}
+		})
+
+		t.Run("dsa_in_custom_key_with_public_key_as_"+ft, func(t *testing.T) {
+			cloud := &customKeyAndNonKeyPublicKeyCloud{publicKeyFieldType: ft}
+			_, _, refuse := resolveAccess(context.Background(), cloud, "img-custom-key", "web", Params{
+				Meta: map[string]string{
+					"custom_key": dsaKey,
+					"public_key": "true",
+				},
+			})
+			if got := clierrors.Reason(refuse); got != clierrors.CodeConfigInvalid {
+				t.Fatalf("D134 public_key field_type=%q: reason=%q, want %q (err=%v)", ft, got, clierrors.CodeConfigInvalid, refuse)
+			}
+		})
+	}
+
+	t.Run("unverified_schema_leaves_keyFieldsComplete_false", func(t *testing.T) {
+		cloud := &unavailableImageCloud{}
+		res, readErr, refuse := resolveAccess(context.Background(), cloud, "img-missing", "web", Params{
+			Meta: map[string]string{"hostname": "web"},
+		})
+		if readErr == nil || refuse != nil {
+			t.Fatalf("D134 unverified schema: readErr=%v refuse=%v, want non-nil readErr and nil refuse", readErr, refuse)
+		}
+		if res.schemaVerified || res.keyFieldsComplete {
+			t.Fatalf("D134 unverified schema: schemaVerified=%v keyFieldsComplete=%v, want false/false", res.schemaVerified, res.keyFieldsComplete)
+		}
+	})
 }
