@@ -899,3 +899,175 @@ func TestDeployPlanAndApply_VerifiedSchemaTextFieldWithSSHPrefix(t *testing.T) {
 		}
 	})
 }
+
+// D134: validateSavedPlanKeys must distinguish verified text metadata fields
+// from key fields and unverified legacy plans using the same public DSA key
+// example:
+//
+//  1. In a declared text field ("description") of a verified image schema
+//     (MetaSchemaVerified == true, len(SSHKeyFields) == 0), deploy_plan saves
+//     the plan, unconfirmed deploy_apply reaches confirmation_required, and
+//     confirmed deploy_apply passes description to CreateVM byte-for-byte.
+//  2. In a key field (public_key / SSHKeyFields, or plan.PublicKey) and in a
+//     non-standard field of an unverified legacy plan (MetaSchemaVerified == false),
+//     the same DSA key example fails with CONFIG_INVALID before consent and
+//     with zero CreateVM / CreateFloatingIP calls.
+func TestDeployPlanAndApply_VerifiedSchemaTextFieldWithDSAExample(t *testing.T) {
+	dsaExample := testValidDSAKey("migration-example@example.test")
+	if !images.ContainsUnsupportedDSAKey(dsaExample, true) {
+		t.Fatalf("test fixture is not recognized as an unsupported DSA key")
+	}
+
+	t.Run("verified_text_description_preserves_dsa_example", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			desc string
+		}{
+			{"single_line", dsaExample},
+			{"multiline_guide", "Legacy key migration example:\n" + dsaExample},
+		} {
+			for _, mode := range []struct {
+				name     string
+				ctx      context.Context
+				withPass bool
+			}{
+				{"personal_generated_password", WithVMAccessMode(context.Background(), VMAccessPersonal), false},
+				{"local_caller_password", context.Background(), true},
+			} {
+				t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
+					base := &faultCloud{imagePassword: true, noDial: true}
+					cloud := &passwordDescriptionFaultCloud{faultCloud: base}
+					r, dir := newNamedImageRegistry(t, cloud, faultImage, "")
+
+					metaArg := map[string]any{"description": tc.desc}
+					if mode.withPass {
+						metaArg["linux_password"] = "Pass-1234567890!"
+					}
+					planText, isErr := r.handlers["deploy_plan"](mode.ctx, map[string]any{
+						"name":           "web",
+						"image_metadata": metaArg,
+					})
+					if isErr {
+						t.Fatalf("deploy_plan refused verified text description: %s", planText)
+					}
+					planResp := faultJSON(t, planText)
+					planID, _ := planResp["plan_id"].(string)
+					if planID == "" {
+						t.Fatalf("missing plan_id: %s", planText)
+					}
+					saved, err := deployplan.Load(dir, planID)
+					if err != nil {
+						t.Fatalf("deployplan.Load: %v", err)
+					}
+					if !saved.MetaSchemaVerified {
+						t.Fatalf("expected MetaSchemaVerified=true, got false")
+					}
+					if len(saved.SSHKeyFields) != 0 {
+						t.Fatalf("expected 0 SSHKeyFields for password-only image, got %v", saved.SSHKeyFields)
+					}
+					if saved.MetaStatic["description"] != tc.desc {
+						t.Fatalf("saved MetaStatic[description] = %q, want %q", saved.MetaStatic["description"], tc.desc)
+					}
+
+					previewText, isErr := r.handlers["deploy_apply"](mode.ctx, map[string]any{"plan_id": planID})
+					if !isErr {
+						t.Fatalf("expected confirmation_required, got: %s", previewText)
+					}
+					previewResp := faultJSON(t, previewText)
+					if status, _ := previewResp["status"].(string); status != "confirmation_required" {
+						t.Fatalf("unconfirmed deploy_apply status = %q (reason=%v), want confirmation_required (%s)", status, previewResp["reason"], previewText)
+					}
+					previewCalls := base.callLog()
+					if vms, fips := countCallPrefix(previewCalls, "CreateVM"), countCallPrefix(previewCalls, "CreateFloatingIP"); vms != 0 || fips != 0 {
+						t.Fatalf("cloud writes before confirmation: VM=%d FIP=%d (%v)", vms, fips, previewCalls)
+					}
+
+					applyText, isErr := r.handlers["deploy_apply"](mode.ctx, map[string]any{"plan_id": planID, "confirmed": true})
+					if isErr {
+						t.Fatalf("confirmed deploy_apply failed for verified text description: %s", applyText)
+					}
+					if got := cloud.lastCreateReq.ImageMetadata["description"]; got != tc.desc {
+						t.Errorf("CreateVM ImageMetadata[description] = %q, want %q", got, tc.desc)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("dsa_example_refused_in_key_and_unverified_fields", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			planID string
+			mutate func(*deployplan.Plan)
+		}{
+			{
+				name:   "verified_ssh_key_field",
+				planID: "plan-000000000911",
+				mutate: func(p *deployplan.Plan) {
+					p.MetaSchemaVerified = true
+					p.PublicKey = ""
+					p.SSHKeyFields = []string{"public_key"}
+					p.MetaStatic = map[string]string{
+						"name":       "user1",
+						"hostname":   "web",
+						"public_key": dsaExample,
+					}
+				},
+			},
+			{
+				name:   "verified_plan_public_key",
+				planID: "plan-000000000912",
+				mutate: func(p *deployplan.Plan) {
+					p.MetaSchemaVerified = true
+					p.PublicKey = dsaExample
+					p.SSHKeyFields = nil
+					p.MetaStatic = map[string]string{
+						"name":     "user1",
+						"hostname": "web",
+					}
+				},
+			},
+			{
+				name:   "unverified_nonstandard_field",
+				planID: "plan-000000000913",
+				mutate: func(p *deployplan.Plan) {
+					p.MetaSchemaVerified = false
+					p.PublicKey = ""
+					p.SSHKeyFields = nil
+					p.MetaStatic = map[string]string{
+						"name":             "user1",
+						"hostname":         "web",
+						"custom_admin_key": dsaExample,
+					}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := &faultCloud{}
+				r, dir := newNamedImageRegistry(t, base, faultImage, "")
+				plan := faultPlan()
+				plan.PlanID = tc.planID
+				tc.mutate(plan)
+				if err := deployplan.Save(dir, plan); err != nil {
+					t.Fatal(err)
+				}
+
+				text, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID})
+				if !isErr {
+					t.Fatalf("expected CONFIG_INVALID for %s, got: %s", tc.name, text)
+				}
+				resp := faultJSON(t, text)
+				if got, _ := resp["reason"].(string); got != clierrors.CodeConfigInvalid {
+					t.Fatalf("reason = %q, want %q (body: %s)", got, clierrors.CodeConfigInvalid, text)
+				}
+				if status, _ := resp["status"].(string); status == "confirmation_required" {
+					t.Fatalf("returned confirmation_required instead of CONFIG_INVALID: %s", text)
+				}
+				calls := base.callLog()
+				if vms, fips := countCallPrefix(calls, "CreateVM"), countCallPrefix(calls, "CreateFloatingIP"); vms != 0 || fips != 0 {
+					t.Errorf("cloud writes on refused plan: VM=%d FIP=%d (%v)", vms, fips, calls)
+				}
+			})
+		}
+	})
+}

@@ -1080,6 +1080,15 @@ func validateSavedPlanKeys(eng *engine.Engine, plan *deployplan.Plan) error {
 		return err
 	}
 
+	if plan.MetaSchemaVerified {
+		for _, kf := range plan.SSHKeyFields {
+			if err := checkKey(plan.MetaStatic[kf]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	checked := make(map[string]bool, len(plan.SSHKeyFields)+3)
 	for _, kf := range plan.SSHKeyFields {
 		checked[kf] = true
@@ -1104,7 +1113,6 @@ func validateSavedPlanKeys(eng *engine.Engine, plan *deployplan.Plan) error {
 		}
 	}
 	slices.Sort(keys)
-	scanAllKeyLike := !plan.MetaSchemaVerified
 	for _, k := range keys {
 		v := plan.MetaStatic[k]
 		if v == "" {
@@ -1113,7 +1121,7 @@ func validateSavedPlanKeys(eng *engine.Engine, plan *deployplan.Plan) error {
 		if images.ContainsUnsupportedDSAKey(v, true) {
 			return errPlanUnsupportedDSAKey(plan.PlanID)
 		}
-		if scanAllKeyLike && images.LooksLikeSSHPublicKey(v) {
+		if images.LooksLikeSSHPublicKey(v) {
 			if err := checkKey(v); err != nil {
 				return err
 			}
