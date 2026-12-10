@@ -2063,9 +2063,12 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 			if w != "" {
 				answer["warning"] = w
 			}
-		}
-		if rec.Status == "error" {
-			return "", engine.DeployErrorStateError(&rec, u.AttemptDescription != "")
+			// A late-discovered error_creating VM from a pending deploy attempt
+			// is not recorded as an active deployment yet; refuse on preview
+			// with addressed cleanup guidance instead of offering an update.
+			if rec.Status == "error" {
+				return "", engine.DeployErrorStateError(&rec, true)
+			}
 		}
 		answer["message"] = i18n.Tf("deploy updates VM %s of this directory's deployment: it uploads the compose file and runs 'docker compose up -d' there (no new VM; a floating IP only for a VM without a public IP, see creates).",
 			"deploy обновляет ВМ %s развёртывания этого каталога: загружает на неё compose-файл и выполняет 'docker compose up -d' (новой ВМ нет; floating IP — только для ВМ без внешнего IP, см. creates).",
