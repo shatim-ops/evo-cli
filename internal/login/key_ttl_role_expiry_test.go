@@ -1894,19 +1894,19 @@ func TestLogin_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension(t *
 				cfg:   Config{Now: func() time.Time { return fixedNow }},
 				admin: iamadmin.New(humanToken("tok-b"), h.srv.URL),
 			}
-			clientBResult, _, _, clientBErr = clientB.role(context.Background(), proj, "sa-1", term30d)
+			clientBResult, _, _, clientBErr = clientB.roleFor(context.Background(), plan{p: proj, aud: ForMe, term: term30d}, "sa-1")
 		}, nil)
 
 		clientA := &session{
 			cfg:   Config{Now: func() time.Time { return fixedNow }},
 			admin: iamadmin.New(humanToken("tok-a"), h.srv.URL),
 		}
-		gotExp, unbounded, kept, err := clientA.role(context.Background(), proj, "sa-1", term7d)
+		gotExp, unbounded, kept, err := clientA.roleFor(context.Background(), plan{p: proj, aud: ForMe, term: term7d}, "sa-1")
 		if err != nil || unbounded || kept || !gotExp.Equal(term7d) {
-			t.Fatalf("clientA.role = (%s, unbounded=%v, kept=%v, err=%v)", gotExp, unbounded, kept, err)
+			t.Fatalf("clientA.roleFor = (%s, unbounded=%v, kept=%v, err=%v)", gotExp, unbounded, kept, err)
 		}
 		if clientBErr != nil || !clientBResult.Equal(term30d) {
-			t.Fatalf("clientB.role = (%s, err=%v), want %s", clientBResult, clientBErr, term30d)
+			t.Fatalf("clientB.roleFor = (%s, err=%v), want %s", clientBResult, clientBErr, term30d)
 		}
 		if cur := h.currentExp(); cur != term30d.Format(time.RFC3339) {
 			t.Fatalf("before rollback expiry = %s, want %s", cur, term30d.Format(time.RFC3339))
@@ -1940,7 +1940,7 @@ func TestLogin_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension(t *
 				cfg:   Config{Now: func() time.Time { return fixedNow }},
 				admin: iamadmin.New(humanToken("tok-b"), h.srv.URL),
 			}
-			clientBExp, _, clientBKept, clientBErr = clientB.role(context.Background(), proj, "sa-1", term7d)
+			clientBExp, _, clientBKept, clientBErr = clientB.roleFor(context.Background(), plan{p: proj, aud: ForMe, term: term7d}, "sa-1")
 			h.addKey("key-b", "keyid-b", term7d.Format(time.RFC3339))
 		}, nil)
 
@@ -1948,12 +1948,12 @@ func TestLogin_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension(t *
 			cfg:   Config{Now: func() time.Time { return fixedNow }},
 			admin: iamadmin.New(humanToken("tok-a"), h.srv.URL),
 		}
-		gotExp, unbounded, kept, err := clientA.role(context.Background(), proj, "sa-1", term30d)
+		gotExp, unbounded, kept, err := clientA.roleFor(context.Background(), plan{p: proj, aud: ForMe, term: term30d}, "sa-1")
 		if err != nil || unbounded || kept || !gotExp.Equal(term30d) {
-			t.Fatalf("clientA.role = (%s, unbounded=%v, kept=%v, err=%v)", gotExp, unbounded, kept, err)
+			t.Fatalf("clientA.roleFor = (%s, unbounded=%v, kept=%v, err=%v)", gotExp, unbounded, kept, err)
 		}
 		if clientBErr != nil || !clientBKept || !clientBExp.Equal(term30d) {
-			t.Fatalf("clientB.role = (%s, kept=%v, err=%v), want kept 30d", clientBExp, clientBKept, clientBErr)
+			t.Fatalf("clientB.roleFor = (%s, kept=%v, err=%v), want kept 30d", clientBExp, clientBKept, clientBErr)
 		}
 
 		// Client A fails at StepKey and rolls back: must see key-b and keep 30d role intact.
@@ -1976,8 +1976,8 @@ func TestLogin_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension(t *
 			cfg:   Config{Now: func() time.Time { return fixedNow }},
 			admin: iamadmin.New(humanToken("tok-a"), h.srv.URL),
 		}
-		if _, _, _, err := clientA.role(context.Background(), proj, "sa-1", term7d); err != nil {
-			t.Fatalf("clientA.role failed: %v", err)
+		if _, _, _, err := clientA.roleFor(context.Background(), plan{p: proj, aud: ForMe, term: term7d}, "sa-1"); err != nil {
+			t.Fatalf("clientA.roleFor failed: %v", err)
 		}
 		rbErr := clientA.rollback(context.Background(), fmt.Errorf("key creation failed"))
 		if cur := h.currentExp(); cur != "" {
@@ -2003,8 +2003,8 @@ func TestLogin_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension(t *
 			cfg:   Config{Now: func() time.Time { return fixedNow }},
 			admin: iamadmin.New(humanToken("tok-a"), h.srv.URL),
 		}
-		if _, _, _, err := clientA.role(context.Background(), proj, "sa-1", term7d); err != nil {
-			t.Fatalf("clientA.role failed: %v", err)
+		if _, _, _, err := clientA.roleFor(context.Background(), plan{p: proj, aud: ForMe, term: term7d}, "sa-1"); err != nil {
+			t.Fatalf("clientA.roleFor failed: %v", err)
 		}
 		if hist := h.puts(); len(hist) != 1 || hist[0] != term7d.Format(time.RFC3339) {
 			t.Fatalf("D55 expected unconditional PUT recorded in history, got %v", hist)
@@ -2017,8 +2017,8 @@ func TestLogin_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension(t *
 			cfg:   Config{Now: func() time.Time { return fixedNow }},
 			admin: iamadmin.New(humanToken("tok-a"), h.srv.URL),
 		}
-		if _, _, _, err := clientA.role(context.Background(), proj, "sa-1", term7d); err != nil {
-			t.Fatalf("clientA.role failed: %v", err)
+		if _, _, _, err := clientA.roleFor(context.Background(), plan{p: proj, aud: ForMe, term: term7d}, "sa-1"); err != nil {
+			t.Fatalf("clientA.roleFor failed: %v", err)
 		}
 		rbErr := clientA.rollback(context.Background(), fmt.Errorf("key creation failed"))
 		if cur := h.currentExp(); cur != initialExp.Format(time.RFC3339) {

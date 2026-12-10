@@ -1126,11 +1126,6 @@ type undoSkippedError struct {
 
 func (e undoSkippedError) Error() string { return e.what }
 
-// role grants the account the login role until term using a minimal plan.
-func (s *session) role(ctx context.Context, p project, sa string, term time.Time) (time.Time, bool, bool, error) {
-	return s.roleFor(ctx, plan{p: p, aud: ForMe, term: term}, sa)
-}
-
 // roleFor grants the account the login role until pl.term: a shorter active
 // permission is moved forward only when no other active access keys share the
 // account, while a longer, unbounded, or unparseable active permission is left
