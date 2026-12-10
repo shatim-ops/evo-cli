@@ -19,7 +19,7 @@ set -euo pipefail
 
 name=${1:?нужно имя кластера}
 case "$name" in evo-e2e-*) ;; *)
-	echo "::error::имя $name не evo-e2e-*: такие кластеры этот скрипт не трогает"
+	echo "::error::cleanup=unknown: имя кластера вне области e2e"
 	exit 2
 	;;
 esac
@@ -31,14 +31,15 @@ wait=${K8S_DEL_WAIT:-1800}
 err="${RUNNER_TEMP:-/tmp}/k8s-del.err"
 unknown() { echo "::error::k8s cleanup=unknown: список или принадлежность кластера не подтверждены"; exit 2; }
 [ -n "${PROJECT:-}" ] || unknown
+pattern=$(cluster_pattern k8s "$name") || unknown
 export CLOUDRU_PROJECT_ID=$PROJECT
 
 rows() {
 	local live='^$'
-	if [ "$name" = 'evo-e2e-*' ]; then
+	if [[ $name == *'*' ]]; then
 		live=$(E2E_LIVE_TTL=0 "$here/e2e_live_runs.sh") || return 1
 	fi
-	cluster_list k8s "$name" "$live" | jq -r '.[] | [.id, .status, .name] | @tsv' 2>/dev/null
+	cluster_list k8s "$name" "$live" "$pattern" | jq -r '.[] | [.id, .status, .name] | @tsv' 2>/dev/null
 }
 del() {
 	local rc=0 why

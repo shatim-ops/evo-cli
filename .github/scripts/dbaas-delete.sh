@@ -43,19 +43,19 @@ set -euo pipefail
 kind=${1:?нужен вид: pg, kafka или redis}
 name=${2:?нужно имя кластера}
 case "$kind" in pg | kafka | redis) ;; *)
-	echo "::error::неизвестный вид кластера: $kind"
+	echo "::error::cleanup=unknown: неизвестный вид кластера"
 	exit 2
 	;;
 esac
 case "$name" in evo-e2e-*) ;; *)
-	echo "::error::имя $name не evo-e2e-*: такие кластеры этот скрипт не трогает"
+	echo "::error::cleanup=unknown: имя кластера вне области e2e"
 	exit 2
 	;;
 esac
 prefix=
 case "$name" in
 *\*) case "${name%\*}" in *\*)
-	echo "::error::в имени $name «*» не только в конце"
+	echo "::error::cleanup=unknown: недопустимый префикс кластера"
 	exit 2
 	;;
 esac
@@ -67,6 +67,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/e2e_cluster_list.sh"
 unknown() { echo "::error::${kind} cleanup=unknown: список или принадлежность кластера не подтверждены"; exit 2; }
 [ -n "${PROJECT:-}" ] || unknown
+pattern=$(cluster_pattern "$kind" "$name") || unknown
 export CLOUDRU_PROJECT_ID=$PROJECT
 say() { printf '%s%s\n' "${LOG_PREFIX:-}" "$*"; }
 command -v evo >/dev/null || {
@@ -125,7 +126,7 @@ repeat_deleted() {
 clusters() {
 	local live='^$'
 	if [ -n "$prefix" ]; then live=$(E2E_LIVE_TTL=0 "$here/e2e_live_runs.sh") || return 1; fi
-	cluster_list "$kind" "$name" "$live" | jq -ce 'map({id, name, status: (.status | ascii_upcase)})'
+	cluster_list "$kind" "$name" "$live" "$pattern" | jq -ce 'map({id, name, status: (.status | ascii_upcase)})'
 }
 
 # Уборка по префиксу без списка живых запусков не начинается: код 1 сразу, а

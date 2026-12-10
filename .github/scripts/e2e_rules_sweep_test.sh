@@ -171,5 +171,20 @@ fake_evo_answer list_security_groups 2 0 '{"security_groups":[{"id":"sg-free","r
 "$here/e2e_rules_sweep.sh" own >"$dir/out"
 want "страховочная уборка deploy" "$(grep -c '^DELETE' "$dir/calls")" 1
 grep -q 'cleanup=clean' "$dir/out" || { echo "FAIL: нет clean страховочной уборки"; fail=1; }
+# Правила из своей квитанции остаются остатком, когда занята группа
+# или живёт ВМ из метки. DELETE в обоих случаях не допускается.
+record '[["sg-used","r","80"]]'
+for label in 'evo: deploy' 'evo: port 80 (vm vm-gone)'; do
+	fake_evo_answer vm_list 0 0 '{"vms":[{"id":"vm-gone","name":"test-vm"}]}'
+	current=$(jq --arg label "$label" '.security_groups[0] |= (.id="sg-used" | .rules[0].description=$label)' <<<"$one_rule")
+	fake_evo_answer list_security_groups 2 0 "$current"
+	echo 2 >"$dir/.n.list_security_groups"
+	: >"$dir/calls"
+	rc=0
+	"$here/e2e_rules_sweep.sh" own >"$dir/out" || rc=$?
+	want "своё занятое правило" "$rc" 1
+	want "занятое правило оставлено" "$(grep -c '^DELETE' "$dir/calls")" 0
+	grep -q 'cleanup=remaining' "$dir/out" || { echo "FAIL: нет remaining для своего правила"; fail=1; }
+done
 [ "$fail" = 0 ] && echo "e2e_rules_sweep: ok"
 exit "$fail"

@@ -98,6 +98,167 @@ SW="$SW1$SW1"
 want() { if [ "$2" != "$3" ]; then printf 'FAIL %s\n  got:  %s\n  want: %s\n' "$1" "$2" "$3"; fail=1; fi; }
 calls() { tr '\n' ';' <"$FAKE_DIR/calls"; }
 
+world
+(
+	# shellcheck source=/dev/null
+	. <(sed -n '/^disk_card() {/,/^}/p' "$here/cloud-live.sh")
+	export data=d1 prefix=evo-e2e-disk-r7a1 vid=vm1 vm=evo-e2e-disk-r7a1-vm
+	markers='["id","name","state","zone","disk_type","vms"]'
+	base=$(jq -nc --arg name "$prefix-data" --arg z "$ZONE" --argjson labels "$markers" '{
+		id:"d1",name:$name,disk_type:"SSD",zone:$z,size_gb:10,state:"available",
+		bootable:false,vms:[],_untrusted:$labels}')
+	fake_evo_answer disk_get 0 0 "$base"
+	disk_card created 10 || exit 1
+	for bad in '.id="other"' '.zone="other"' '.size_gb=20' 'del(.vms)' '._untrusted=[]'; do
+		fake_evo_answer disk_get 0 0 "$(jq "$bad" <<<"$base")"
+		if disk_card created 10; then exit 1; fi
+	done
+	attached=$(jq --arg vm "$vm" '.state="in_use" | .vms=[{id:"vm1",name:$vm}]' <<<"$base")
+	fake_evo_answer disk_get 0 0 "$attached"
+	disk_card attached 10 || exit 1
+	fake_evo_answer disk_get 0 0 "$(jq '.vms[0].id="other"' <<<"$attached")"
+	if disk_card attached 10; then exit 1; fi
+	fake_evo_answer disk_get 0 0 "$(jq '.size_gb=20' <<<"$attached")"
+	disk_card attached 20 || exit 1
+	fake_evo_answer disk_get 0 0 "$(jq '.size_gb=20' <<<"$base")"
+	disk_card detached 20
+) >"$FAKE_DIR/card-output" 2>&1 || { echo "FAIL: предикаты disk_get"; fail=1; }
+
+world
+(
+	# shellcheck source=/dev/null
+	. <(sed -n '/^registry_card() {/,/^}/p' "$here/cloud-live.sh")
+	base='{"id":"reg1","name":"fixture","registryType":"DOCKER","status":"ACTIVE","isPublic":false,"projectId":"p","_untrusted":["id","name","registryType","status","isPublic","projectId"]}'
+	fake_evo_answer ar_get 0 0 "$base"
+	registry_card reg1 fixture || exit 1
+	for bad in '.id="other"' '.projectId="other"' '.isPublic=true' 'del(.registryType)' '.status="CREATING"' '._untrusted=[]'; do
+		fake_evo_answer ar_get 0 0 "$(jq "$bad" <<<"$base")"
+		if registry_card reg1 fixture; then exit 1; fi
+	done
+) >"$FAKE_DIR/card-output" 2>&1 || { echo "FAIL: предикаты ar_get"; fail=1; }
+
+world
+(
+	# shellcheck source=/dev/null
+	. <(sed -n '/^s3_removed() {/,/^}/p' "$here/cloud-live.sh")
+	bucket=fixture-bucket
+	fake_evo_answer s3_get 0 4 '{"error":{"reason":"NOT_FOUND"}}'
+	empty='{"bucket":"fixture-bucket","count":0,"objects":null}'
+	fake_evo_answer s3_ls 0 0 "$empty"
+	s3_removed "$bucket" || exit 1
+	for bad in '{}' '{"bucket":"fixture-bucket","objects":[]}' '{"bucket":"fixture-bucket","count":"0","objects":[]}' '{"bucket":"other","count":0,"objects":null}'; do
+		fake_evo_answer s3_ls 0 0 "$bad"
+		if s3_removed "$bucket"; then exit 1; fi
+	done
+	fake_evo_answer s3_ls 0 0 "$empty"
+	fake_evo_answer s3_get 0 0 '{"content":"still here"}'
+	if s3_removed "$bucket"; then exit 1; fi
+) >"$FAKE_DIR/check-output" 2>&1 || { echo "FAIL: подтверждение s3_rm"; fail=1; }
+
+world
+for tool in secret_create secret_add_version secret_get secret_delete cert_get cert_versions cert_usage cert_delete; do
+	fake_evo_answer "$tool" 0 0 '{}'
+done
+fake_evo_answer secret_value 0 4 '{"error":{"reason":"NOT_FOUND"}}'
+fake_evo_answer secret_list 0 0 '{"secrets":[]}'
+fake_evo_answer cert_list 0 0 '{"certificates":[]}'
+fake_evo_answer cert_import 0 0 '{"status":"imported","certificate":{"id":"fixture-cert"}}'
+fake_evo_answer cert_private_key 0 5 '{"error":{"reason":"API_ERROR"}}'
+for tool in cert_renew cert_issue_le; do
+	fake_evo_answer "$tool" 0 5 '{"error":{"reason":"API_ERROR","message":"certmanager API 400: fixture refused"}}'
+done
+PROJECT='' "$here/cloud-live.sh" secrets >"$FAKE_DIR/out" 2>&1 || true
+want "выведена сводка покрытия" "$(grep -c '^прошли изменяющие инструменты' "$FAKE_DIR/out")" 1
+for tool in cert_renew cert_issue_le; do
+	want "виден ожидаемый отказ $tool" "$(grep -c "^$tool .*не покрыто" "$FAKE_DIR/out")" 1
+	want "проверен отказ $tool" "$(grep -c "^$tool yes=1" "$FAKE_DIR/evo-calls")" 1
+	want "отказ $tool не даёт покрытия" "$(grep '^прошли изменяющие инструменты' "$FAKE_DIR/out" | grep -cw "$tool" || true)" 0
+done
+
+# Успешный повтор стека обязан сохранить единственную ВМ первоначального задания.
+for case_vm in same duplicate replaced; do
+	world
+	fake_evo_answer stack_plan 0 1 '{"error":{"reason":"USAGE"}}'
+	fake_evo_answer stack_plan 1 0 '{"job_id":"test-stack","steps":[1],"cost":{}}'
+	fake_evo_answer stack_apply 0 0 '{"job_id":"test-stack","status":"done"}'
+	fake_evo_answer stack_apply 1 0 '{"job_id":"test-stack","status":"done","unchanged":true}'
+	fake_evo_answer stack_destroy 0 0 '{"status":"destroyed","deleted":[1],"deleting":[]}'
+	fake_evo_answer stack_status 0 0 '{"status":"destroyed"}'
+	fake_evo_answer secret_list 0 0 '{"secrets":[{"path":"evo-e2e-stack-r7a1/token"}]}'
+	fake_evo_answer secret_list 1 0 '{"secrets":[]}'
+	fake_evo_answer lb_list 0 0 '{"load_balancers":[]}'
+	fake_evo_answer tg_list 0 0 '{"target_groups":[]}'
+	one='{"vms":[{"name":"evo-e2e-stack-r7a1-vm","id":"vm-before"}]}'
+	after=$one expected=0
+	case "$case_vm" in
+	duplicate) after=$(jq '.vms += [.vms[0] | .id="vm-extra"]' <<<"$one"); expected=1 ;;
+	replaced) after=$(jq '.vms[0].id="vm-after"' <<<"$one"); expected=1 ;;
+	esac
+	fake_evo_answer vm_list 0 0 "$one"
+	fake_evo_answer vm_list 1 0 "$after"
+	fake_evo_answer vm_list 2 0 '{"vms":[]}'
+	rc=0
+	"$here/cloud-live.sh" stack >"$FAKE_DIR/out" 2>&1 || rc=$?
+	want "stack_apply $case_vm: код" "$rc" "$expected"
+	want "stack_apply $case_vm: повтор исполнен" "$(grep -c '^stack_apply yes=1' "$FAKE_DIR/evo-calls")" 2
+	want "stack_apply $case_vm: покрытие" "$(grep '^прошли изменяющие инструменты' "$FAKE_DIR/out" | grep -cw stack_apply || true)" "$((1-expected))"
+done
+
+# Превью и подтверждение работают на одной собственной зоне. Вторая связь
+# нужна только фикстуре: доказать, что случайное снятие всех связей заметно.
+dns_check() (
+	local scenario=$1
+	local zone=zone1 vpc=vpc1 domain=evo-e2e-dns-r7a1.test.
+	local calls="$FAKE_DIR/unlink.calls"
+	# shellcheck source-path=SCRIPTDIR source=cloud_live_dns.sh
+	. "$here/cloud_live_dns.sh"
+	safe_id() { [[ $1 =~ ^[a-zA-Z0-9-]+$ ]]; }
+	poll() { shift 2; "$@"; }
+	opwait() { [[ $1 == dns && $2 == op1 ]]; }
+	fake_evo_answer dns_zone_get 0 0 '{"id":"zone1","domain":"evo-e2e-dns-r7a1.test.","projectId":"p","linkedVpcIds":["vpc2","vpc1"]}'
+	local remaining='["vpc2"]'
+	[ "$scenario" != lost ] || remaining='[]'
+	fake_evo_answer dns_zone_get 1 0 "$(jq -nc --argjson links "$remaining" '{id:"zone1",domain:"evo-e2e-dns-r7a1.test.",projectId:"p",linkedVpcIds:$links}')"
+	export DNS_FIXTURE=$scenario
+	fake_evo_run dns <<'DNSCLI'
+#!/usr/bin/env bash
+case "$*" in
+"--dry-run --json dns zone-unlink zone1 --vpc-id vpc1")
+	remaining='["vpc2"]'
+	[ "$DNS_FIXTURE" != wrong ] || remaining='[]'
+	jq -nc --argjson left "$remaining" '{status:"dry_run",preview:{details:{status:"confirmation_required",project_id:"p",target:{zone_id:"zone1",vpc_id:"vpc1",remaining_vpc_ids:$left}}}}'
+	;;
+"--yes --json dns zone-unlink zone1 --vpc-id vpc1")
+	echo write >>"$FAKE_DIR/unlink.calls"
+	echo '{"status":"unlinking","zone_id":"zone1","vpc_id":"vpc1","operation_id":"op1"}'
+	;;
+*) exit 1 ;;
+esac
+DNSCLI
+	mcp_call() {
+		[ "$1" = dns_zone_unlink ] &&
+			jq -e '.zone_id=="zone1" and .vpc_id=="vpc1" and (has("confirmed")|not)' <<<"$2" >/dev/null || return 1
+		echo repeat >>"$calls"
+		local status=already_unlinked
+		[ "$scenario" != repeat ] || status=confirmation_required
+		jq -nc --arg s "$status" '{status:$s,zone_id:"zone1",vpc_id:"vpc1"}' >"$tmp/r.json"
+		MCP_ISERR=false
+	}
+	dns_check_unlink "$zone" "$domain" "$vpc"
+)
+for scenario in wrong lost repeat pass; do
+	world
+	rc=0
+	dns_check "$scenario" >"$tmp/out" 2>&1 || rc=$?
+	case "$scenario" in
+	wrong) want "DNS: чужое превью" "$rc" 1; want "DNS: записей" "$(cat "$FAKE_DIR/unlink.calls" 2>/dev/null || true)" "" ;;
+	lost) want "DNS: потеря второй связи" "$rc" 1; want "DNS: остановка после GET" "$(cat "$FAKE_DIR/unlink.calls")" write ;;
+	repeat) want "DNS: повтор не подтвердил идемпотентность" "$rc" 1; want "DNS: записей при повторе" "$(grep -c '^write$' "$FAKE_DIR/unlink.calls")" 1 ;;
+	pass) want "DNS: независимое подтверждение" "$rc" 0; want "DNS: одна запись и повтор" "$(tr '\n' ' ' <"$FAKE_DIR/unlink.calls")" 'write repeat ' ;;
+	esac
+	if grep -Eq 'zone1|vpc[12]|evo-e2e-dns-' "$tmp/out"; then echo "FAIL: DNS опубликовал параметры"; fail=1; fi
+done
+
 # Значение маски остаётся данными одной команды раннера.
 (
 	# shellcheck source=/dev/null
@@ -431,7 +592,7 @@ GET /vms/vm1 200 {$V,"state":"stopped"}
 POST /vms/vm1/set-power 204
 H
 fake_evo_answer vm_list 0 0 '{"vms":[{"id":"vm1","name":"evo-e2e-ops-r7a1-g20"}]}'
-fake_evo_answer list_floating_ips 0 0 '{"floating_ips":[{"id":"f1","name":"fip-evo-e2e-ops-r7a1-g20","state":"active"}]}'
+fake_evo_answer list_floating_ips 0 0 '{"floating_ips":[{"id":"f1","name":"fip-evo-e2e-ops-r7a1-g20","state":"in_use","available":false,"nat_gateway":false}]}'
 rc=0
 PROBES="g10 g20" "$here/cloud-live.sh" ops >"$tmp/out" 2>&1 || rc=$?
 want "Г-20: код" "$rc" 0
@@ -465,6 +626,7 @@ want "Г-20, flavor не исходный: ВМ удалена, адрес ос�
 world
 : >"$FAKE_DIR/http"
 printf '#!/bin/sh\nexit 0\n' >"$tmp/bin/gh"
+chmod +x "$tmp/bin/gh"
 fake_evo_answer list_security_groups 0 0 '{"security_groups":[]}'
 fake_evo_answer vm_list 0 0 '{"vms":[{"id":"vm1","name":"evo-e2e-ops-r5a1-g20"}]}'
 rc=0
@@ -498,7 +660,7 @@ g18_world() {
 	fake_evo_answer list_security_groups 0 0 '{"security_groups":[]}'
 	fake_evo_answer image_list 0 0 '{"images":[{"id":"img-d","name":"debian-12","min_cpu":1},{"id":"img-22","name":"ubuntu-22.04","min_cpu":1},{"id":"img-24","name":"ubuntu-24.04","min_disk_gb":10},{"id":"img-g","name":"ubuntu-gpu","min_disk_gb":100}]}'
 	fake_evo_answer image_get 0 0 '{"fields":[{"name":"hostname","filled_by":"evo","role":"vm_name"},{"name":"password","filled_by":"evo","role":"password"}]}'
-	fake_evo_answer disk_list 0 0 '{"disks":[{"id":"boot1","name":"evo-e2e-ops-r7a1-g18-boot","bootable":true,"size_gb":10,"attached_to":["evo-e2e-ops-r7a1-g18"]}]}'
+	fake_evo_answer disk_list 0 0 '{"disks":[{"id":"boot1","name":"evo-e2e-ops-r7a1-g18-boot","bootable":true,"size_gb":10,"state":"in_use","attached_to":["evo-e2e-ops-r7a1-g18"]}]}'
 	# После удаления ВМ загрузочный диск исчезает из повторного списка.
 	for i in 1 2; do cp "$FAKE_DIR/disk_list.0.json" "$FAKE_DIR/disk_list.$i.json"; done
 	fake_evo_answer disk_list 3 0 '{"disks":[]}'
@@ -623,7 +785,7 @@ g18_world
 fake_evo_answer subnet_create 0 1 '{"error":{"reason":"USAGE","message":"cidr занят"}}'
 # disk_list до пересоздания читают дважды: размер диска и id.
 cp "$FAKE_DIR/disk_list.0.json" "$FAKE_DIR/disk_list.1.json"
-fake_evo_answer disk_list 2 0 '{"disks":[{"id":"boot2","name":"auto","bootable":true,"size_gb":10,"attached_to":["evo-e2e-ops-r7a1-g18"]},{"id":"boot1","name":"old-boot","bootable":true,"attached_to":[]}]}'
+fake_evo_answer disk_list 2 0 '{"disks":[{"id":"boot2","name":"auto","bootable":true,"size_gb":10,"state":"in_use","attached_to":["evo-e2e-ops-r7a1-g18"]},{"id":"boot1","name":"old-boot","bootable":true,"state":"available","attached_to":[]}]}'
 cp "$FAKE_DIR/disk_list.2.json" "$FAKE_DIR/disk_list.3.json"
 fake_evo_answer disk_list 4 0 '{"disks":[]}'
 fake_evo_answer disk_delete 0 0 '{"status":"deleted"}'
@@ -679,7 +841,7 @@ g16_world() {
 	fake_evo_answer list_security_groups 0 0 '{"security_groups":[]}'
 }
 g16_world
-fake_evo_answer disk_list 0 0 '{"disks":[{"id":"boot1","name":"evo-e2e-ops-r7a1-g16-boot","bootable":true,"disk_type":"SSD-NVMe","attached_to":["evo-e2e-ops-r7a1-g16"]},{"id":"rd1","name":"evo-e2e-ops-r7a1-g16-rd","attached_to":[]},{"id":"rb1","name":"evo-e2e-ops-r7a1-g16-rv-boot","bootable":true,"attached_to":["evo-e2e-ops-r7a1-g16-rv"]}]}'
+fake_evo_answer disk_list 0 0 '{"disks":[{"id":"boot1","name":"evo-e2e-ops-r7a1-g16-boot","bootable":true,"disk_type":"SSD-NVMe","state":"in_use","attached_to":["evo-e2e-ops-r7a1-g16"]},{"id":"rd1","name":"evo-e2e-ops-r7a1-g16-rd","state":"available","attached_to":[]},{"id":"rb1","name":"evo-e2e-ops-r7a1-g16-rv-boot","bootable":true,"state":"in_use","attached_to":["evo-e2e-ops-r7a1-g16-rv"]}]}'
 # disk_list читают: появление восстановленного диска, счёт дисков после
 # второго восстановления, загрузочный диск ВМ,
 # диски восстановленной ВМ, диск после удаления копии; дальше — уборка.
@@ -759,7 +921,7 @@ grep -q 'Г-16: ВМ.*QUOTA_EXCEEDED' "$tmp/out" || { echo "FAIL: Г-16: отк�
 # удаление, пока запрет не снят, и записывает, сколько он держался.
 g16_world
 fake_evo_answer provision 0 1 '{"error":{"reason":"API_ERROR","message":"boom"}}'
-fake_evo_answer disk_list 0 0 '{"disks":[{"id":"rd1","name":"evo-e2e-ops-r7a1-g16-rd","attached_to":[]}]}'
+fake_evo_answer disk_list 0 0 '{"disks":[{"id":"rd1","name":"evo-e2e-ops-r7a1-g16-rd","state":"available","attached_to":[]}]}'
 # disk_list читают: появление восстановленного диска и диск после удаления
 # копии; дальше — уборка.
 cp "$FAKE_DIR/disk_list.0.json" "$FAKE_DIR/disk_list.1.json"
@@ -797,7 +959,7 @@ grep -q 'удаление копии диска.*запрет «идёт вос�
 # восстановление ВМ (прогон 202), проба его не шлёт и говорит почему.
 g16_world
 fake_evo_answer disk_create 0 1 '{"error":{"reason":"API_ERROR","message":"boom"}}'
-fake_evo_answer disk_list 0 0 '{"disks":[{"id":"boot1","name":"evo-e2e-ops-r7a1-g16-boot","bootable":true,"attached_to":["evo-e2e-ops-r7a1-g16"]}]}'
+fake_evo_answer disk_list 0 0 '{"disks":[{"id":"boot1","name":"evo-e2e-ops-r7a1-g16-boot","bootable":true,"state":"in_use","attached_to":["evo-e2e-ops-r7a1-g16"]}]}'
 fake_evo_answer disk_list 1 0 '{"disks":[]}'
 cat >"$FAKE_DIR/http" <<'H'
 POST /backups 201 {"id":"bv","state":"created"}
@@ -873,7 +1035,7 @@ grep -q 'не UUID: отбор по ним выключен' "$tmp/out" || { ech
 # удаляет ВМ и освобождает адрес по id (заключение 133, К2).
 g16_world
 fake_evo_answer disk_create 0 1 '{"error":{"reason":"API_ERROR","message":"boom"}}'
-fake_evo_answer disk_list 0 0 '{"disks":[{"id":"boot1","name":"evo-e2e-ops-r7a1-g16-boot","bootable":true,"disk_type":"SSD-NVMe","attached_to":["evo-e2e-ops-r7a1-g16"]}]}'
+fake_evo_answer disk_list 0 0 '{"disks":[{"id":"boot1","name":"evo-e2e-ops-r7a1-g16-boot","bootable":true,"disk_type":"SSD-NVMe","state":"in_use","attached_to":["evo-e2e-ops-r7a1-g16"]}]}'
 fake_evo_answer vm_list 0 0 '{"vms":[{"id":"rvid","name":"evo-e2e-ops-r7a1-g16-rv"}]}'
 fake_evo_answer vm_list 1 0 '{"vms":[]}'
 fake_evo_answer release_floating_ip 0 0 '{"status":"released"}'
@@ -896,7 +1058,7 @@ if grep -v '::add-mask::' "$tmp/out" | grep -qw 'fipx\|rvid'; then echo "FAIL: �
 # которые уборка по имени не найдёт.
 g16_world
 fake_evo_answer disk_create 0 1 '{"error":{"reason":"API_ERROR","message":"boom"}}'
-fake_evo_answer disk_list 0 0 '{"disks":[{"id":"boot1","name":"evo-e2e-ops-r7a1-g16-boot","bootable":true,"disk_type":"SSD-NVMe","attached_to":["evo-e2e-ops-r7a1-g16"]}]}'
+fake_evo_answer disk_list 0 0 '{"disks":[{"id":"boot1","name":"evo-e2e-ops-r7a1-g16-boot","bootable":true,"disk_type":"SSD-NVMe","state":"in_use","attached_to":["evo-e2e-ops-r7a1-g16"]}]}'
 fake_evo_answer vm_get 0 1 '{"error":{"reason":"NOT_FOUND","message":"нет"}}'
 cat >"$FAKE_DIR/http" <<'H'
 POST /backups 201 {"id":"bv","state":"created"}
@@ -934,8 +1096,8 @@ printf '#!/bin/sh\nexit 0\n' >"$tmp/bin/gh"
 chmod +x "$tmp/bin/gh"
 S=$STAND_PREFIX
 fake_evo_answer vm_list 0 0 '{"vms":[{"id":"svm","name":"'"$S"'-vm"}]}'
-fake_evo_answer list_floating_ips 0 0 '{"floating_ips":[{"id":"sfip","name":"fip-'"$S"'-vm-abc123","available":true}]}'
-fake_evo_answer disk_list 0 0 '{"disks":[{"id":"sdisk","name":"'"$S"'-data","attached_to":[]}]}'
+fake_evo_answer list_floating_ips 0 0 '{"floating_ips":[{"id":"sfip","name":"fip-'"$S"'-vm-abc123","state":"available","available":true}]}'
+fake_evo_answer disk_list 0 0 '{"disks":[{"id":"sdisk","name":"'"$S"'-data","state":"available","attached_to":[]}]}'
 fake_evo_answer list_subnets 0 0 '{"subnets":[{"id":"ssn","name":"'"$S"'-sn"}]}'
 fake_evo_answer list_security_groups 0 0 '{"security_groups":[{"id":"ssg","name":"'"$S"'-sg"}]}'
 printf '%s\n' 'GET /backups[?]* 200 {"items":[{"id":"sbk","name":"'"$S"'-bk"}],"total":1}' 'GET /protection-plans[?]* 200 {"items":[{"id":"spp","name":"'"$S"'-pp"}],"total":1}' \
@@ -1555,7 +1717,7 @@ yes=() w=() flags=()
 while [ $# -gt 0 ]; do
 	case $1 in
 	--yes) yes=(--yes) ;;
-	--json) ;;
+	--json | --dry-run) ;;
 	--*) flags+=("$1" "$2"); shift ;;
 	*) w+=("$1") ;;
 	esac
@@ -1565,6 +1727,7 @@ case "${w[0]} ${w[1]}" in
 "vm "*) tool=vm_${w[1]} ;;
 "vpc sg-rule-"*) tool=${w[1]//-/_} ;;
 "backup "*) tool=backup_${w[1]} ;;
+"k8s upgrade") tool=k8s_upgrade ;;
 "k8s nodepool-"*) tool=k8s_nodepool_${w[1]#nodepool-} ;;
 *) echo "{\"error\":{\"reason\":\"USAGE\",\"message\":\"fake: ${w[*]}\"}}" >&2; exit 2 ;;
 esac
@@ -1602,15 +1765,42 @@ chmod +x "$tmp/bin/ssh"
 SHA_A=$(printf a | sha256sum | cut -c1-64)
 SHA_B=$(printf b | sha256sum | cut -c1-64)
 export EV_WAIT=1 EV_PAUSE=0 EV_PAUSE_DEL=0 MCP_FOLLOW_SLEEP=0
-vmget() { printf '{"id":"vmid1","name":"evo-e2e-opsevo-r7a1-vm","state":"%s","public_ip":""}' "$1"; }
+# Небольшие синтетические данные для перекрёстной проверки карточек.
+nic_row='{"id":"nic1","name":"main","state":"created","type":"regular","primary":true,"ip_address":"10.12.0.4","security_groups":[{"id":"sg1","name":"default"}]}'
+vm_iface=$(jq -c '. + {subnet:{id:"sub1"},allowed_address_pairs:[]}' <<<"$nic_row")
+list_iface=$(jq -c '. + {free:false,vm_id:"vmid1",subnet_id:"sub1"}' <<<"$nic_row")
+card_iface=$(jq -c '. + {free:false,vm:{id:"vmid1"},subnet:{id:"sub1"},allowed_address_pairs:[],_untrusted:["name","vm","subnet","security_groups","allowed_address_pairs"]}' <<<"$nic_row")
+backup_row='{"id":"bkid1","state":"created","resource_id":"diskid1","resource_type":"disk","size_mb":32}'
+fake_tasks() {
+	jq -nc --argjson n "$1" '[range(0;$n) | {id:("00000000-0000-4000-8000-00000000000"+tostring),
+		action:"Set VM power",state:"complete",created_time:"2026-01-01T10:00:00Z"}] |
+		{source:"Compute Tasks",partial:false,tasks:.,count:length,_untrusted:["tasks"]}'
+}
+vmget() { jq -nc --arg state "$1" --argjson n "$vm_iface" '{id:"vmid1",name:"evo-e2e-opsevo-r7a1-vm",state:$state,public_ip:"",interfaces:[$n]}'; }
 answers() { # ИНСТРУМЕНТ ОТВЕТ… — ответы вызовов по порядку
 	local t=$1 i=0 a
 	shift
 	for a in "$@"; do fake_evo_answer "$t" "$i" 0 "$a"; i=$((i + 1)); done
 }
+opsevo_cards() {
+	answers list_interfaces "$(jq -nc --argjson n "$list_iface" '{interfaces:[$n],_untrusted:["interfaces"]}')"
+	answers interface_get "$card_iface"
+	answers vm_history "$(fake_tasks 1)" "$(fake_tasks 2)" "$(fake_tasks 3)" "$(fake_tasks 4)" "$(fake_tasks 5)"
+	answers destroy '{"status":"ok","deleted_vm":"vmid1"}'
+	fake_evo_run history <<-'JOURNAL'
+	#!/usr/bin/env bash
+	case " $* " in
+	*" --check "*)
+		grep -q '^destroy yes=1' "$FAKE_DIR/evo-calls" || exit 1
+		printf '%s\n' '{"lines":[{"project_id":"p","intent_id":"new","tool":"provision","resource_id":"vmid1","outcome":"created"},{"intent_id":"gone","tool":"destroy","resource_id":"vmid1","outcome":"deleted"}],"live":[],"checked":{"read":0,"would_close":0},"would_close":[],"_untrusted":["lines","live","would_close"]}' ;;
+	*) printf '%s\n' '{"lines":[],"live":[],"_untrusted":["lines","live"]}' ;;
+	esac
+	JOURNAL
+}
 opsevo_world() {
 	world
 	evo_cli_mcp
+	opsevo_cards
 	echo "$SHA_A" >"$FAKE_DIR/sha.write"
 	echo "$SHA_A" >"$FAKE_DIR/sha.read"
 	answers provision '{"vm_id":"vmid1","status":"ok"}' '{"vm_id":"vmid2","vm_ip":"203.0.113.9","ssh_user":"user1","status":"ok"}'
@@ -1634,7 +1824,8 @@ opsevo_world() {
 	answers disk_detach '{"status":"ok"}'
 	answers disk_attach '{"status":"ok"}'
 	answers backup_create '{"status":"created","backup_id":"bkid1"}' '{"status":"already_exists","backup_id":"bkid1"}'
-	answers backup_list '{"backups":[{"id":"bkid1","state":"created"}]}' '{"backups":[{"id":"bkid1","state":"created"}]}' '{"backups":[]}'
+	answers backup_list "{\"backups\":[$backup_row]}" "{\"backups\":[$backup_row]}" '{"backups":[]}'
+	answers backup_get "$(jq -c '. + {resource_exists:true,source:{size_gb:10,disk_type:"SSD"}}' <<<"$backup_row")"
 	answers backup_restore '{"status":"created","disk_id":"diskid2"}'
 	answers backup_delete '{"status":"deleted"}' '{"status":"already_deleted"}'
 	cat >"$FAKE_DIR/http" <<-'H'
@@ -1671,6 +1862,11 @@ grep -q '^provision yes=1' "$FAKE_DIR/evo-calls" || { echo "FAIL: opsevo: provis
 # id — только под маской.
 if grep -v '::add-mask::' "$tmp/out" | grep -qE 'vmid1|sgid1|ruleid1|bkid1|diskid[12]'; then echo "FAIL: opsevo: id в строке лога"; grep -v '::add-mask::' "$tmp/out" | grep -E 'vmid1|sgid1|ruleid1|bkid1|diskid[12]' | sed 's/^/  | /'; fail=1; fi
 
+# Строгие чтения на собственной ВМ, затем история по ID после destroy.
+for card in 'list_interfaces, interface_get' 'vm_history до изменения' 'vm_history после vm_stop' \
+	'vm_history после vm_start' 'vm_history после удаления' 'evo history' 'backup_get'; do
+	grep -q "^$card *ok" "$tmp/out" || { echo "FAIL: нет успешной проверки $card"; fail=1; }
+done
 # vm_start по MCP дольше предела evo (прогон 228): повторы по next_tool
 # отвечают starting, у предела evo передаёт шаг vm_get, ВМ ещё starting —
 # честный ход, не провал. Строка называет передачу и состояние при ней;
@@ -1755,6 +1951,7 @@ if grep -q 'SECRETCON1\|console.example.test' "$tmp/out"; then echo "FAIL: opsev
 # уборка области (trap EXIT).
 world
 evo_cli_mcp
+opsevo_cards
 answers provision '{"vm_id":"vmid1","status":"ok"}' '{"error":{"reason":"API_ERROR","message":"quota"}}'
 fake_evo_answer provision 1 1 '{"error":{"reason":"API_ERROR","message":"quota"}}'
 answers vm_get "$(vmget running)"
@@ -1771,6 +1968,42 @@ grep -q 'vm_stop (cli) *FAIL *код 1, API_ERROR' "$tmp/out" || { echo "FAIL: o
 grep -q 'vm_resize, vm_console *не покрыто' "$tmp/out" || { echo "FAIL: opsevo: после провала питания ВМ менялась дальше"; fail=1; }
 grep -q '^destroy yes=1' "$FAKE_DIR/evo-calls" || { echo "FAIL: opsevo: уборка не удалила ВМ"; fail=1; }
 grep -q 'остатков evo-e2e-opsevo-r7a1\* нет' "$tmp/out" || { echo "FAIL: opsevo: остатки после уборки"; sed 's/^/  | /' "$tmp/out"; fail=1; }
+
+# Некорректные ответы бесплатных чтений проверяем без повторного сценария VM.
+world
+opsevo_cards
+jq -nc --argjson n "$vm_iface" '{id:"vmid1",interfaces:[$n]}' >"$FAKE_DIR/vm.json"
+answers backup_get "$(jq -c '. + {resource_exists:true,source:{size_gb:10,disk_type:"SSD"}}' <<<"$backup_row")"
+jq -nc --argjson row "$backup_row" '{backups:[$row]}' >"$FAKE_DIR/backup-list"
+if bash -c 'source /dev/stdin' "$here/cloud-live.sh" opsevo <<'CARD_TEST'
+set -eu
+source <(sed '/^case "\$area" in$/,$d' "$0")
+trap 'rm -rf "$tmp"' EXIT
+backup_card_matches bkid1 diskid1 "$FAKE_DIR/backup-list"
+if backup_card_matches bkid1 other "$FAKE_DIR/backup-list"; then exit 1; fi
+journal_before_vm
+if journal_after_vm vmid1; then exit 1; fi
+check_vm_interface vmid1 "$FAKE_DIR/vm.json"
+# Привязка публичного адреса видна во всех трёх ответах.
+jq -c '.interfaces[0].floating_ip = "203.0.113.8"' "$FAKE_DIR/vm.json" >"$tmp/vm-with-ip"
+jq -c '.interfaces[0].floating_ip = "203.0.113.8"' "$FAKE_DIR/list_interfaces.0.json" >"$tmp/list-with-ip"
+cp "$tmp/list-with-ip" "$FAKE_DIR/list_interfaces.0.json"
+jq -c '.floating_ip = {ip_address:"203.0.113.8"}' "$FAKE_DIR/interface_get.0.json" >"$tmp/nic-with-ip"
+cp "$tmp/nic-with-ip" "$FAKE_DIR/interface_get.0.json"
+check_vm_interface vmid1 "$tmp/vm-with-ip"
+if check_vm_interface vmid1 "$FAKE_DIR/vm.json"; then exit 1; fi
+jq -c '.vm.id = "other"' "$FAKE_DIR/interface_get.0.json" >"$tmp/foreign"
+cp "$tmp/foreign" "$FAKE_DIR/interface_get.0.json"
+if check_vm_interface vmid1 "$tmp/vm-with-ip"; then exit 1; fi
+vm_tasks_match vmid1 before
+jq -c '.partial = true' "$FAKE_DIR/vm_history.1.json" >"$tmp/partial"
+cp "$tmp/partial" "$FAKE_DIR/vm_history.1.json"
+if vm_tasks_match vmid1 changed; then exit 1; fi
+echo '{"source":"Compute Tasks","partial":false,"count":0,"tasks":[],"_untrusted":["tasks"]}' >"$FAKE_DIR/vm_history.2.json"
+if vm_tasks_match vmid1 deleted; then exit 1; fi
+CARD_TEST
+then :
+else echo 'FAIL: карточки VM приняли чужой интерфейс или потерю истории'; fail=1; fi
 
 # Область k8sevo (job k8s-smoke): масштаб 1→2 через CLI и повтор через MCP,
 # 2→1 через MCP и повтор через CLI, удаление через CLI и повтор через MCP
@@ -1812,9 +2045,105 @@ answers k8s_operation '{"status":"pending","next_tool":"k8s_operation","next_arg
 rc=0
 EV_BUDGET=3 MCP_FOLLOW_SLEEP=2 K8S_CLUSTER_ID=c1 "$here/cloud-live.sh" k8sevo >"$tmp/out" 2>&1 || rc=$?
 want "k8sevo, срок в повторах MCP: код" "$rc" 1
-n=$(grep -c '^mcp k8s_operation$' "$FAKE_DIR/surface" || true)
-[ "$n" -le 2 ] || { echo "FAIL: k8sevo: повторы MCP после срока ($n)"; fail=1; }
+operation_calls=$(grep -c '^mcp k8s_operation$' "$FAKE_DIR/surface" || true)
+[ "$operation_calls" -le 2 ] || { echo "FAIL: k8sevo: повторы MCP после срока ($operation_calls)"; fail=1; }
 grep -q 'повторы по next_tool остановлены' "$tmp/out" || { echo "FAIL: k8sevo: остановка повторов по сроку не названа"; sed 's/^/  | /' "$tmp/out"; fail=1; }
+
+# Один кластер, его единственный пул и две разные операции. Сначала
+# подтверждается версия control plane, затем возможен запрос для пула.
+# В изолированной копии скриптов можно передать собранный в checkout бинарник.
+if [[ -z ${K8S_VERSION_PICKER:-} ]]; then
+	export K8S_VERSION_PICKER=$tmp/k8s-versions
+	go -C "$here" build -o "$K8S_VERSION_PICKER" ./k8sversion
+fi
+pick=$("$K8S_VERSION_PICKER" catalog <<'JSON'
+{"versions_by_channel":{"STABLE":["v1.30.5-rc.2+base","v1.30.5-rc.10+base","v1.31.2+build.2","v1.31.2-rc.9","v9.99.01"],"FAST":["v1.40.1"]}}
+JSON
+)
+want "k8supgrade: исходная версия STABLE" "$pick" '{"base":"v1.30.5-rc.10+base","to":"v1.31.2+build.2"}'
+want "k8supgrade: допустим переход между сборками одинакового приоритета" \
+	"$("$K8S_VERSION_PICKER" target v1.31.2+build.1 "" <<< '["v1.31.2+build.2","1.31.2+build.1"]')" 'v1.31.2+build.2'
+
+upgrade_world() {
+	world
+	evo_cli_mcp
+	fake_evo_answer k8s_nodepools 0 0 '{"node_pools":[{"id":"test-pool","name":"np-e2e"}]}'
+	fake_evo_answer k8s_get 0 0 '{"id":"test-cluster","name":"test-name","projectId":"p","status":"OBJECT_STATUS_RUNNING","controlPlane":{"version":"v1.31.2-rc.2+build.2"},"versionUpgrade":{"availableVersions":["v1.31.2-rc.10+build.2","v1.31.2-rc.9+build.99"]}}'
+	fake_evo_answer k8s_get 1 0 '{"id":"test-cluster","name":"test-name","projectId":"p","status":"OBJECT_STATUS_RUNNING","controlPlane":{"version":"v1.31.2-rc.10+build.2"}}'
+	fake_evo_answer k8s_nodepool_get 0 0 '{"id":"test-pool","cluster_id":"test-cluster","status":"OBJECT_STATUS_RUNNING","version":"v1.31.2-rc.2+build.2","upgrade_versions":["v1.31.2-rc.10+build.2","v1.31.2-rc.10+build.99"]}'
+	fake_evo_answer k8s_nodepool_get 1 0 '{"id":"test-pool","cluster_id":"test-cluster","status":"OBJECT_STATUS_RUNNING","version":"v1.31.2-rc.10+build.2"}'
+	local tool card op
+	for tool in k8s_upgrade k8s_nodepool_upgrade; do
+		op=test-op1
+		card='{"cluster_id":"test-cluster","version":"v1.31.2-rc.10+build.2"}'
+		if [[ $tool == k8s_nodepool_upgrade ]]; then
+			op=test-op2
+			card=$(jq -c '.nodepool_id="test-pool"' <<<"$card")
+		fi
+		fake_evo_answer "$tool" 0 0 "$(jq -c '{status:"dry_run",preview:{details:{preview:(. + {irreversible:true,from_version:"v1.31.2-rc.2+build.2"})}}}' <<<"$card")"
+		fake_evo_answer "$tool.yes" 0 0 "$(jq -c --arg op "$op" '. + {status:"upgrading", operation_id:$op}' <<<"$card")"
+		fake_evo_answer "$tool" 1 0 "$(jq -c '. + {status:"already_upgraded"}' <<<"$card")"
+	done
+	fake_evo_answer k8s_operation 0 0 '{"id":"test-op1","resourceId":"test-cluster","done":false}'
+	fake_evo_answer k8s_operation 1 0 '{"id":"test-op1","resourceId":"test-cluster","done":true}'
+	fake_evo_answer k8s_operation 2 0 '{"id":"test-op2","resourceId":"test-pool","done":true}'
+}
+run_upgrade() {
+	rc=0
+	K8S_CLUSTER_ID=test-cluster K8S_POOL_ID=test-pool CLUSTER=test-name PROBES=k8supgrade K8S_BUDGET=120 \
+		"$here/cloud-live.sh" k8supgrade >"$tmp/out" 2>&1 || rc=$?
+}
+upgrade_world
+# Операция уже завершилась, RUNNING и установленная версия уже видны, но
+# фаза ещё активна. Подтверждение по MCP допустимо после следующего чтения.
+for reader in k8s_get k8s_nodepool_get; do
+	if [[ $reader == k8s_get ]]; then info='["controlPlane","upgradeInfo"]'; else info='["upgrade_info"]'; fi
+	terminal=$(jq -c --argjson info "$info" 'setpath($info; {phase:"UPGRADE_PHASE_COMPLETED", desiredVersion:"1.31.2-rc.10+build.2"})' "$FAKE_DIR/$reader.1.json")
+	fake_evo_answer "$reader" 1 0 "$(jq -c --argjson info "$info" 'setpath($info+["phase"]; "UPGRADE_PHASE_IN_PROGRESS")' <<<"$terminal")"
+	fake_evo_answer "$reader" 2 0 "$terminal"
+done
+run_upgrade
+want "k8supgrade: код" "$rc" 0
+want "k8supgrade: порядок" "$(awk '/^k8s_(upgrade|nodepool_upgrade|operation|nodepool_get|get) /{print}' "$FAKE_DIR/evo-calls" | tr '\n' ';')" \
+	'k8s_get yes=0;k8s_upgrade yes=0;k8s_upgrade yes=1;k8s_operation yes=0;k8s_operation yes=0;k8s_get yes=0;k8s_get yes=0;k8s_upgrade yes=0;k8s_nodepool_get yes=0;k8s_nodepool_upgrade yes=0;k8s_nodepool_upgrade yes=1;k8s_operation yes=0;k8s_nodepool_get yes=0;k8s_nodepool_get yes=0;k8s_nodepool_upgrade yes=0;'
+want "k8supgrade: поверхности" "$(surface)" "cli k8s_upgrade;cli k8s_upgrade;mcp k8s_upgrade;cli k8s_nodepool_upgrade;cli k8s_nodepool_upgrade;mcp k8s_nodepool_upgrade;"
+for tool in k8s_upgrade k8s_nodepool_upgrade; do
+	awk -v t="$tool" '$1=="mcp" && $2==t {print $3}' "$FAKE_DIR/surface.args" | jq -e '.confirmed != true and .version=="v1.31.2-rc.10+build.2"' >/dev/null ||
+		{ echo "FAIL: k8supgrade: повтор по MCP должен проверять ту же версию без согласия на новую запись"; fail=1; }
+done
+grep -q 'прошли изменяющие инструменты (2): k8s_upgrade k8s_nodepool_upgrade' "$tmp/out" || { echo "FAIL: k8supgrade: нет покрытия двух переходов"; fail=1; }
+if grep -Eq 'test-(cluster|name|pool|op)' "$tmp/out"; then echo "FAIL: k8supgrade: имена или ID в выводе"; fail=1; fi
+upgrade_world
+fake_evo_answer k8s_operation 1 0 '{"id":"test-op1","resourceId":"foreign","done":true}'
+run_upgrade
+want "k8supgrade: чужая операция" "$rc" 1
+if grep -q '^k8s_nodepool_upgrade ' "$FAKE_DIR/evo-calls"; then echo "FAIL: k8supgrade: пул после чужой операции"; fail=1; fi
+upgrade_world
+fake_evo_answer k8s_upgrade 0 0 '{"status":"dry_run","preview":{"details":{"preview":{"irreversible":true,"cluster_id":"foreign","from_version":"v1.31.2-rc.2+build.2","version":"v1.31.2-rc.10+build.2"}}}}'
+run_upgrade
+want "k8supgrade: чужая цель превью" "$rc" 1
+if grep -q '^k8s_upgrade yes=1' "$FAKE_DIR/evo-calls"; then echo "FAIL: k8supgrade: отправка после чужого превью"; fail=1; fi
+upgrade_world
+fake_evo_answer k8s_nodepool_get 1 0 '{"id":"test-pool","cluster_id":"test-cluster","status":"OBJECT_STATUS_RUNNING","version":"v1.31.2-rc.2+build.2"}'
+K8S_UPGRADE_WAIT=1 run_upgrade
+want "k8supgrade: версия не сменилась" "$rc" 1
+if grep -q 'прошли изменяющие инструменты (2)' "$tmp/out"; then echo "FAIL: k8supgrade: охват без версии"; fail=1; fi
+
+upgrade_world
+fake_evo_answer k8s_nodepool_get 1 0 '{"id":"test-pool","cluster_id":"test-cluster","status":"OBJECT_STATUS_RUNNING","version":"v1.31.2-rc.10+build.2","upgrade_info":{"phase":"UPGRADE_PHASE_ROLLBACK"}}'
+run_upgrade
+want "k8supgrade: откат завершённой операции пула" "$rc" 1
+if grep -q '^mcp k8s_nodepool_upgrade ' "$FAKE_DIR/surface.args"; then echo "FAIL: k8supgrade: повтор после отката"; fail=1; fi
+upgrade_world
+fake_evo_answer k8s_nodepool_get 1 0 '{"id":"test-pool","cluster_id":"test-cluster","status":"OBJECT_STATUS_RUNNING","version":"v1.31.2-rc.10+build.2","upgrade_info":{"phase":"COMPLETED","desiredVersion":"v1.31.2-rc.10+build.99"}}'
+K8S_UPGRADE_WAIT=1 run_upgrade
+want "k8supgrade: несовпадающая желаемая сборка" "$rc" 1
+if grep -q '^mcp k8s_nodepool_upgrade ' "$FAKE_DIR/surface.args"; then echo "FAIL: k8supgrade: повтор при несовпадении сборки"; fail=1; fi
+upgrade_world
+fake_evo_answer k8s_nodepool_get 0 0 '{"id":"test-pool","cluster_id":"test-cluster","status":"OBJECT_STATUS_RUNNING","version":"v1.31.2-rc.2+build.2","upgrade_versions":["v1.31.2-rc.10+build.99"]}'
+run_upgrade
+want "k8supgrade: пулу доступна только другая сборка" "$rc" 1
+if grep -q '^k8s_nodepool_upgrade yes=1' "$FAKE_DIR/evo-calls"; then echo "FAIL: k8supgrade: выбрана чужая сборка"; fail=1; fi
 
 [ "$fail" = 0 ] && echo "cloud-live ops: ok"
 exit "$fail"

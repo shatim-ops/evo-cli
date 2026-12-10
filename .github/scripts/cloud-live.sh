@@ -33,7 +33,7 @@
 # shellcheck disable=SC2015,SC2016,SC2329
 set -euo pipefail
 
-area=${1:?нужна область: disk, net, dns, s3, secrets, ca, stack, mcp, pgnet, ops, opsevo, dbchange, k8schange, k8sevo или sweep ПРЕФИКС}
+area=${1:?нужна область: disk, net, dns, s3, secrets, ca, stack, mcp, pgnet, ops, opsevo, dbchange, k8schange, k8sevo, k8supgrade или sweep ПРЕФИКС}
 here=$(cd "$(dirname "$0")" && pwd)
 ZONE=${ZONE:-ru.AZ-2}
 IMAGE=${IMAGE:-ubuntu-22.04}
@@ -73,6 +73,8 @@ MCP_FOLLOW_MAX=${MCP_FOLLOW_MAX:-60}
 redact() { sed -E -f "$here/redact.sed"; }
 # shellcheck source-path=SCRIPTDIR source=mcp_stdio.sh
 . "$here/mcp_stdio.sh"
+# shellcheck source-path=SCRIPTDIR source=cloud_live_dns.sh
+. "$here/cloud_live_dns.sh"
 mask() {
 	local v
 	for v in "$@"; do
@@ -334,9 +336,21 @@ lst() {
 	snat) out=$(evo tools call snat_list --json 2>"$tmp/lst.err") &&
 		list_rows nat_gateways "$p" 'select((.name // "") | startswith($p)) | [.id,.name]' <<<"$out" ;;
 	fip) out=$(evo tools call list_floating_ips --json 2>"$tmp/lst.err") &&
-		list_rows floating_ips "fip-$p" 'select(((.name // "") | startswith($p)) and ($mode == "all" or (.available == true and .state != "error_deleting"))) | [.id,.name]' <<<"$out" ;;
+		list_rows floating_ips "fip-$p" 'select(.name | startswith($p)) |
+			if (.available | type != "boolean") or
+				(.state | IN("", "available", "in_use", "error", "error_creating", "error_deleting", "creating", "deleting", "updating", "attaching", "detaching") | not) or
+				(has("nat_gateway") and (.nat_gateway | type != "boolean")) or
+				(.available and ((.state != "" and .state != "available") or .nat_gateway == true)) or
+				(.state == "available" and .available == false and .nat_gateway != true)
+			then error("invalid floating IP availability")
+			else select($mode == "all" or .available) | [.id,.name] end' <<<"$out" ;;
 	disk) out=$(evo tools call disk_list --json 2>"$tmp/lst.err") &&
-		list_rows disks "$p" 'select(((.name // "") | startswith($p)) and ($mode == "all" or ((.attached_to // []) | length) == 0)) | [.id,.name]' <<<"$out" ;;
+		list_rows disks "$p" 'select(.name | startswith($p)) |
+			if (has("attached_to") and (.attached_to | type != "array" or any(.[]; type != "string" or length == 0))) or
+				(.state | IN("available", "in_use", "in-use", "reserved", "error", "error_creating", "error_deleting", "creating", "updating", "deleting", "attaching", "detaching") | not) or
+				(.state == "available" and (.attached_to | length) != 0)
+			then error("invalid disk availability")
+			else select($mode == "all" or (.state == "available" and (.attached_to | length) == 0)) | [.id,.name] end' <<<"$out" ;;
 	image) out=$(evo tools call image_list --arg type=private --json 2>"$tmp/lst.err") &&
 		list_rows images "$p" 'select((.name // "") | startswith($p)) | [.id,.name]' <<<"$out" ;;
 	route) lst_run_route "$p" ;;
@@ -431,13 +445,19 @@ del() {
 	subnet) tc subnet_delete --arg subnet_id="$id" ;;
 	vpc) tc vpc_delete --arg id="$id" ;;
 	dns)
-		# Связь с VPC (D66) — отвязка и повтор, а не тот же USAGE 20 мин.
-		tc dns_zone_delete --arg type="${id%% *}" --arg id="${id#* }"
-		if dns_linked && [ "${id%% *}" = private ]; then
-			if dns_unlink "${id#* }"; then
-				tc dns_zone_delete --arg type="${id%% *}" --arg id="${id#* }"
-			else echo "отвязка зоны от VPC: $why"; fi
-		fi ;;
+		local zone=${id#* } domain=${3:-} links vpc
+		if [[ ${id%% *} == private ]]; then
+			if [[ -z $domain ]] || ! links=$(dns_links "$zone" "$domain"); then
+				rc=1; cleanup_error=unknown; return
+			fi
+			if [[ $links != '[]' ]]; then
+				if ! vpc=$(dns_default_vpc) || [[ $links != "$(jq -nc --arg v "$vpc" '[$v]')" ]] ||
+					! dns_check_unlink "$zone" "$domain" "$vpc" last || ! dns_links_match "$zone" "$domain" '[]'; then
+					rc=1; cleanup_error=unknown; return
+				fi
+			fi
+		fi
+		tc dns_zone_delete --arg type="${id%% *}" --arg id="$zone" ;;
 	s3)
 		local k
 		if ! evo tools call s3_ls --arg bucket="$id" --json 2>/dev/null |
@@ -503,7 +523,7 @@ area_kinds() {
 	pgnet) echo "vm fip subnet" ;;
 	ops) echo "pplan backup vm fip disk subnet sg tag" ;;
 	opsevo) echo "backup vm fip disk sg" ;;
-	dbchange | k8schange | k8sevo) echo "" ;; # ресурсов вне кластера не создают: кластер — у job
+	dbchange | k8schange | k8sevo | k8supgrade) echo "" ;; # ресурсов вне кластера не создают: кластер — у job
 	*) echo "${KINDS/route /}" ;;
 	esac
 }
@@ -579,21 +599,24 @@ sweep() {
 					# Перечитываем пару ID/имя в проекте и проверяем живые
 					# запуски без кэша непосредственно перед изменением.
 					if ! E2E_LIVE_TTL=0 lst_done "$kind" "$p" >"$tmp/recheck"; then
-						scope_errors[$kind]=unknown; continue
+						scope_errors[$kind]=unknown; break
 					fi
 					if ! grep -Fxq -- "$id"$'\t'"$name" "$tmp/recheck"; then
 						# Та же пара исчезла только из-за фильтра живых запусков
 						# или была заменена при повторном чтении самого ресурса.
-						grep -Fxq -- "$id"$'\t'"$name" "$tmp/l.scoped" || scope_errors[$kind]=unknown
+						if ! grep -Fxq -- "$id"$'\t'"$name" "$tmp/l.scoped"; then
+							scope_errors[$kind]=unknown; break
+						fi
 						continue
 					fi
 				fi
 				left=$((left + 1))
 				cleanup_error=remaining
-				del "$kind" "$id"
+				del "$kind" "$id" "$name"
 				echo "удаление $kind: код $rc"
 				if [ "$rc" != 0 ]; then
 					scope_errors[$kind]=$cleanup_error
+					[[ $cleanup_error != unknown ]] || break
 				fi
 			done <"$tmp/l"
 		done
@@ -963,18 +986,11 @@ api_why() {
 # (D6, уточнение 14.11, #1965); русское слово здесь не находило отказа, и
 # зона оставалась после прогона (run 234).
 dns_linked() { [ "$rc" = 1 ] && [ "${reason%%,*}" = USAGE ] && printf '%s' "$why" | grep -q 'is linked to VPC'; }
-# dns_unlink ID — снять связи приватной зоны с VPC (PATCH linkedVpcIds: []
-# в API DNS) и дождаться операции: evo этого не делает (D66 отказывает с
-# путём; отвязка самим dns_zone_delete — бэклог 1.8), а без отвязки зону
-# не удалить ни сценарию, ни уборке (rc.1 и rc.2 1.7: зона осталась, уборка
-# 20 мин повторяла тот же USAGE). Код 1 — не отвязана, причина в $why.
-dns_unlink() {
-	local op
-	iam_token || { why="нет токена IAM (KEY_ID, SECRET)"; return 1; }
-	api PATCH "https://dns.api.cloud.ru/v1/privateZones/$1" '{"linkedVpcIds":[]}'
-	[ "${code#2}" != "$code" ] || { why="PATCH linkedVpcIds: HTTP $code: $(api_why)"; return 1; }
-	op=$(jq -r '.id // empty' "$tmp/api.json")
-	[ -z "$op" ] || { mask "$op"; opwait dns "$op" 300; }
+# D66 проверяется на превью: если связь уже исчезла, DELETE не нужен.
+dns_delete_preview() {
+	rc=0
+	evo --dry-run --json tools call dns_zone_delete --arg id="$1" --arg type=private >"$tmp/r.json" 2>"$tmp/err" || rc=$?
+	tc_why
 }
 
 # VM_TAG_IDS — JSON-массив id тегов для tag_ids тела (проба Г-17); пусто —
@@ -1290,8 +1306,22 @@ probe_shared() {
 # --- Области ----------------------------------------------------------------
 
 # ВМ, диски, образ из загрузочного диска.
+disk_card() {
+	local stage=$1 size=$2
+	evo tools call disk_get --arg disk_id="$data" --json 2>/dev/null |
+		jq -es --arg id "$data" --arg name "$prefix-data" --arg zone "$ZONE" --arg vm "$vm" --arg vid "$vid" \
+			--arg stage "$stage" --argjson size "$size" 'length == 1 and (.[0] |
+			.id == $id and .name == $name and .zone == $zone and .size_gb == $size and .bootable == false and
+			(.disk_type | type == "string" and length > 0) and
+			(._untrusted | type == "array") and (["id","name","state","zone","disk_type","vms"] - ._untrusted | length == 0) and
+			(if $stage == "attached" then .state == "in_use" and (.vms | type == "array" and length == 1) and
+				.vms[0].id == $vid and .vms[0].name == $vm
+			elif $stage == "detached" then .state == "available" and .vms == []
+			else $stage == "created" and (.state == "available" or .state == "creating") and .vms == [] end))' >/dev/null 2>&1
+}
+
 area_disk() {
-	local zid vm vm_ip vid user data boot img st='' early warn
+	local zid vm vm_ip vid user data boot img st='' early warn disk_size=10
 	zid=$(zone_id)
 	[ -n "$zid" ] || { bad "зона $ZONE" "не найдена"; return 1; }
 	mkdir -p "$tmp/disk" && cd "$tmp/disk"
@@ -1357,9 +1387,8 @@ area_disk() {
 	safe_id "$data" || { bad disk_create "нет id диска"; return 1; }
 	ok disk_create "$(j -r .status)"
 	cov disk_create
-	# Диск по id читать нечем (disk_get нет), а disk_* по id — изменяющие:
-	# проект диска сверяется по списку проекта, как у ВМ (vm_get, область mcp).
-	row "allow-project: диск" skip "нет чтения диска по id; проверка по списку — как у vm_get (область mcp)"
+	if disk_card created 10; then ok "disk_get до attach" "диск 10 ГБ в выбранной зоне, подключений нет"
+	else bad "disk_get до attach" "карточка созданного диска не совпала"; return 1; fi
 
 	# N3 (1.3.1): disk_attach сразу после disk_create сам ждёт готовности
 	# диска; живой диск 27.10 был готов через 149 с, а attach ждал 2 мин и
@@ -1368,6 +1397,8 @@ area_disk() {
 	must disk_attach disk_attach --arg disk_id="$data" --arg vm="$vm" || return 1
 	# disk_has ФИЛЬТР — jq -e по disk_list, $id — диск данных, $vm — имя ВМ.
 	disk_has() { evo tools call disk_list --json | jq -e --arg id "$data" --arg vm "$vm" "$1" >/dev/null; }
+	if poll 180 10 disk_card attached 10; then ok "disk_get после attach" "диск подключён к своей ВМ"
+	else bad "disk_get после attach" "карточка не подтвердила подключение"; return 1; fi
 	if poll 180 10 disk_has '.disks[] | select(.id == $id) | (.attached_to // []) | length > 0'; then
 		ok disk_attach "диск в attached_to ВМ, $((SECONDS - t0)) с от ответа disk_create, без 422"
 		cov disk_attach
@@ -1378,10 +1409,10 @@ area_disk() {
 
 	# Состояние после подключения: resize в переходном состоянии — 422
 	# disk_can_not_be_changed_from_current_state (run 39152048559).
-	dstate() { evo tools call disk_list --json | jq -r --arg id "$data" '.disks[] | select(.id == $id) | .state'; }
-	settled() { st=$(dstate); case "$st" in attaching | detaching | extending | creating | "") return 1 ;; *) return 0 ;; esac; }
-	poll 300 10 settled || true
-	ok "состояние подключённого диска" "$st"
+	# Перед изменением карточка должна снова показывать подключённый диск.
+	settled() { disk_card attached "$disk_size"; }
+	poll 300 10 settled || { bad "состояние подключённого диска" "стабильное подключение не подтверждено"; return 1; }
+	ok "состояние подключённого диска" "in_use"
 	# D59 (1.6): удаление подключённого диска — отказ до вопроса (USAGE), и
 	# с --yes; диск на месте и подключён.
 	tc disk_delete --arg disk_id="$data"
@@ -1391,30 +1422,37 @@ area_disk() {
 	tc disk_resize --arg disk_id="$data" --arg size_gb=20
 	if [ "$rc" = 0 ]; then
 		if poll 180 10 disk_has '.disks[] | select(.id == $id) | .size_gb == 20'; then
-			ok "disk_resize подключённого" "10 → 20 ГБ (state $st)"
+			if poll 180 10 disk_card attached 20; then ok "disk_get после resize" "размер 20 ГБ, подключение соответствует фазе"
+			else bad "disk_get после resize" "карточка не подтвердила размер и подключение"; return 1; fi
+			disk_size=20
+			ok "disk_resize подключённого" "10 → 20 ГБ"
 			cov disk_resize
-		else bad "disk_resize подключённого" "размер не 20 ГБ за 3 мин"; fi
+		else bad "disk_resize подключённого" "размер не 20 ГБ за 3 мин"; return 1; fi
 	else
-		row "disk_resize подключённого" отказ "state $st: код $rc, $reason: $(printf '%s' "$why" | grep -oE '"code":"[a-z_]+"' | head -1)"
+		row "disk_resize подключённого" отказ "код $rc"
 	fi
 
 	# После resize диск снова в переходном состоянии (extending): detach в
 	# нём — 422 disk_can_not_be_detached_from_current_state (cloud-e2e
 	# кандидата 1.5, run 142, #521). Ждём то же, что перед resize.
-	poll 300 10 settled || true
-	ok "состояние перед disk_detach" "$st"
+	poll 300 10 settled || { bad "состояние перед disk_detach" "стабильное подключение не подтверждено"; return 1; }
+	ok "состояние перед disk_detach" "in_use"
 	must disk_detach disk_detach --arg disk_id="$data" --arg vm="$vm" || return 1
 	if poll 180 10 disk_has '.disks[] | select(.id == $id) | ((.attached_to // []) | length) == 0 and .state == "available"'; then
-		ok disk_detach "available (до detach: $st)"
+		if poll 180 10 disk_card detached "$disk_size"; then ok "disk_get после detach" "available, подключений нет"
+		else bad "disk_get после detach" "карточка не подтвердила отключение"; return 1; fi
+		ok disk_detach "available"
 		cov disk_detach
-	else bad disk_detach "за 3 мин не available"; fi
+	else bad disk_detach "за 3 мин не available"; return 1; fi
 
 	if ! printf '%s\n' "${covered[@]}" | grep -qx disk_resize; then
 		must "disk_resize отключённого" disk_resize --arg disk_id="$data" --arg size_gb=20 || return 1
 		if poll 180 10 disk_has '.disks[] | select(.id == $id) | .size_gb == 20'; then
+			if poll 180 10 disk_card detached 20; then ok "disk_get после resize" "размер 20 ГБ, подключение соответствует фазе"
+			else bad "disk_get после resize" "карточка не подтвердила размер и подключение"; return 1; fi
 			ok "disk_resize отключённого" "10 → 20 ГБ"
 			cov disk_resize
-		else bad "disk_resize отключённого" "размер не 20 ГБ за 3 мин"; fi
+		else bad "disk_resize отключённого" "размер не 20 ГБ за 3 мин"; return 1; fi
 	fi
 
 	must disk_delete disk_delete --arg disk_id="$data" || return 1
@@ -1642,6 +1680,38 @@ net_ports() {
 	fi
 }
 
+# Первичный интерфейс ВМ связывает три независимых чтения тестовой сети.
+check_vm_interface() {
+	local vm=$1 vmcard=$2 nic
+	safe_id "$vm" || return 1
+	nic=$(jq -er --arg vm "$vm" 'select(.id == $vm) | [.interfaces[] | select(.primary == true)] |
+		select(length == 1) | .[0].id' "$vmcard" 2>/dev/null) && safe_id "$nic" || return 1
+	evo tools call list_interfaces --arg vm="$vm" --arg free=false --json >"$tmp/nics.json" 2>/dev/null || return 1
+	evo tools call interface_get --arg interface_id="$nic" --json >"$tmp/nic.json" 2>/dev/null || return 1
+	jq -e --arg vm "$vm" --slurpfile vmcard "$vmcard" --slurpfile rows "$tmp/nics.json" '
+		def text: type == "string" and length > 0;
+		def ipv4: text and (split(".") | length == 4 and all(.[]; test("^(0|[1-9][0-9]{0,2})$") and tonumber <= 255));
+		def ids: select(type == "array" and all(.[]; .id | text)) | map(.id) | sort | select(length == (unique | length));
+		($vmcard[0].interfaces | map(select(.primary == true))) as $primary |
+		$primary[0] as $n | $rows[0].interfaces as $all |
+		[$all[] | select(.id == $n.id)] as $found | $found[0] as $r |
+		$vmcard[0].id == $vm and ($primary | length) == 1 and ($found | length) == 1 and
+		($all | type == "array" and all(.[]; (.id | text) and .vm_id == $vm and .free == false) and length == (unique_by(.id) | length)) and
+		($rows[0]._untrusted | index("interfaces") != null) and
+		(._untrusted | type == "array" and index("vm") != null and index("security_groups") != null) and
+		.id == $n.id and .vm.id == $vm and .free == false and $r.primary == true and .primary == true and
+		.type == "regular" and $r.type == .type and $n.type == .type and
+		.state == "created" and $r.state == .state and $n.state == .state and
+		(.ip_address | ipv4) and .ip_address == $r.ip_address and .ip_address == $n.ip_address and
+		(.subnet.id | type == "string" and length > 0) and .subnet.id == $r.subnet_id and .subnet.id == $n.subnet.id and
+		($n.security_groups | ids) == (.security_groups | ids) and
+		($r.security_groups | ids) == (.security_groups | ids) and
+		(.allowed_address_pairs | type == "array") and .allowed_address_pairs == $n.allowed_address_pairs and
+		if $n.floating_ip == null then .floating_ip == null and $r.floating_ip == null
+		else ($n.floating_ip | ipv4) and .floating_ip.ip_address == $n.floating_ip and $r.floating_ip == $n.floating_ip end
+	' "$tmp/nic.json" >/dev/null 2>&1
+}
+
 area_net() {
 	local zid a b fip fip_ip tg lb vpc dvpc ifc op n
 	zid=$(zone_id)
@@ -1712,7 +1782,12 @@ area_net() {
 		ok "provision no_public_ip" "private"
 	else bad "provision no_public_ip" "private=$(j -r .private)"; fi
 
-	must tg_create tg_create --arg name="$prefix-tg" --arg vm_id="$(evo tools call vm_get --arg name="$b" --json | jq -r .id)" || return 1
+	local b_id
+	b_id=$(j -r '.vm_id // empty')
+	if safe_id "$b_id" && evo tools call vm_get --arg vm_id="$b_id" --json >"$tmp/net-vm.json" 2>/dev/null &&
+		check_vm_interface "$b_id" "$tmp/net-vm.json"; then ok "list_interfaces, interface_get" "интерфейс и его связи совпадают"
+	else bad "list_interfaces, interface_get" "первичный интерфейс ВМ не подтверждён"; return 1; fi
+	must tg_create tg_create --arg name="$prefix-tg" --arg vm_id="$b_id" || return 1
 	if opwait lb "$(j -r .operation_id)" 900; then
 		tg=$(lst tg "$prefix-tg" | cut -f1 | head -1)
 		mask "$tg"
@@ -1757,11 +1832,17 @@ area_net() {
 	route_steps "$dvpc" "$(evo tools call vm_get --arg name="$b" --json | jq -r '.id // empty')" "$ifc" || return 1
 
 	# FIP ВМ A → ВМ B.
+	# После привязки три чтения должны видеть один и тот же публичный адрес.
+	attached_interface() {
+		evo tools call vm_get --arg vm_id="$b_id" --json >"$tmp/net-vm.json" 2>/dev/null &&
+			jq -e --arg ip "$fip_ip" '.public_ip == $ip and any(.interfaces[]; .primary and .floating_ip == $ip)' "$tmp/net-vm.json" >/dev/null 2>&1 &&
+			check_vm_interface "$b_id" "$tmp/net-vm.json"
+	}
 	if must fip_attach fip_attach --arg fip="$fip" --arg vm="$b"; then
-		if poll 180 10 read_matches "$fip_ip" '.public_ip == $value' vm_get --arg name="$b"; then
-			ok fip_attach "vm_get: public_ip — этот адрес"
+		if poll 180 10 attached_interface; then
+			ok fip_attach "привязанный адрес совпал в трёх чтениях"
 			cov fip_attach
-		else bad fip_attach "public_ip ВМ не тот за 3 мин"; fi
+		else bad fip_attach "привязанный адрес не подтверждён за 3 мин"; fi
 	fi
 
 	net_ports "$zid" || return 1
@@ -1810,12 +1891,11 @@ area_net() {
 
 # dnslink_state КОГДА ЗОНА — связи приватной зоны и DNS-сервера evo-e2e-dns
 # (п. 27): state и число linkedVpcIds зоны, usedIn сервера и упоминает ли
-# usedIn эту зону; код HTTP чтения зоны — в $zcode. Печатаются количества
+# usedIn эту зону. Печатаются количества
 # и признаки, ID — никогда.
 dnslink_state() {
 	local zs ss
 	api GET "https://dns.api.cloud.ru/v1/privateZones/$2"
-	zcode=$code
 	if [ "$code" = 200 ]; then
 		zs="зона: state $(jq -r '.state // "?"' "$tmp/api.json"), linkedVpcIds $(jq '.linkedVpcIds // [] | length' "$tmp/api.json")"
 	else zs="зона: HTTP $code"; fi
@@ -1826,30 +1906,20 @@ dnslink_state() {
 	row "п. 27: связи $1" чтение "$zs; $ss"
 }
 
-# Проба п. 27 (решение владельца 30.10, #597, п. 27; run 151): приватная
-# зона, привязанная к VPC с DNS-сервером, — DELETE принят, зона остаётся
-# «ok»; консоль требует снять связи. Перед обычным удалением зоны области:
-# D66 — dns_zone_delete со связями отказывает до вопроса (USAGE, без записи;
-# до слияния D66 evo шлёт DELETE — строка это и скажет); H3 — прямой DELETE
-# со связями и итог его операции (evo с D66 его не шлёт); H1 — снимает ли
-# PATCH linkedVpcIds: [] связь с VPC; H2 — снимается ли при этом связь с
-# DNS-сервером (usedIn). У evo PATCH зоны нет — прямой запрос. Проба, не
-# проверка: строки, а не FAIL. Зона дальше удаляется обычным шагом области;
-# связи не снялись — он отказывает (D66): FAIL и остаток, путь — консоль
-# (снять связи и удалить).
+# Проба п. 27 читает связи до и после прямого DELETE собственной зоны.
+# Снятие выбранной связи и проверку остальных выполняет общий сценарий DNS.
 probe_dnslink() {
 	local zid=$1
 	iam_token && [ -n "${PROJECT:-}" ] || { gap "п. 27" "нет токена IAM или PROJECT"; return 0; }
+	if ! dns_links_match "$zid" "$2" "$(jq -nc --arg v "$3" '[$v]')"; then
+		bad dnslink "зона и ожидаемая связь не подтверждены"; return 1
+	fi
 	dnslink_state "до" "$zid"
-	tc dns_zone_delete --arg id="$zid" --arg type=private
+	dns_delete_preview "$zid"
 	row "п. 27 D66: dns_zone_delete со связями" "$([ "$rc" = 1 ] && [ "${reason%%,*}" = USAGE ] && echo отказ || echo "код $rc")" "$reason: $(printf '%s' "$why" | cut -c1-160)"
 	api DELETE "https://dns.api.cloud.ru/v1/privateZones/$zid"
 	dnslink_op "п. 27 H3: DELETE со связями"
 	dnslink_state "после DELETE" "$zid"
-	[ "$zcode" != 404 ] || return 0
-	api PATCH "https://dns.api.cloud.ru/v1/privateZones/$zid" '{"linkedVpcIds":[]}'
-	dnslink_op "п. 27 H1: PATCH linkedVpcIds: []"
-	dnslink_state "после PATCH" "$zid"
 }
 
 # dnslink_op СТРОКА — итог прямого запроса api пробы п. 27: код HTTP и
@@ -1880,7 +1950,8 @@ dns_delete_op() {
 }
 
 area_dns() {
-	local domain="$prefix.test." zid rid op nv
+	local domain="$prefix.test." zid rid op nv dns_vpc created_id listed_id
+	local sweep_view=all
 	# D65 (1.6, #676; решение владельца #597, п. 25): приватная зона к VPC
 	# без DNS-сервера — отказ до вопроса (USAGE), зоны нет. Пустой VPC
 	# прогона DNS-сервера не имеет; он удаляется сразу после проверки.
@@ -1897,20 +1968,30 @@ area_dns() {
 			opwait vpc "$(j -r .operation_id)" 600 || bad "vpc_delete (без DNS-сервера)" "$why"
 		fi
 	else bad "vpc_create (без DNS-сервера)" "$why"; fi
-	must dns_zone_create dns_zone_create --arg domain="$domain" --arg type=private --arg description="evo e2e live run" || return 1
+	dns_vpc=$(dns_default_vpc) || { bad dns_zone_create "не удалось определить VPC проекта"; return 1; }
+	must dns_zone_create dns_zone_create --arg domain="$domain" --arg type=private --arg vpc_id="$dns_vpc" --arg description="evo e2e live run" || return 1
 	op=$(j -r .operation_id)
-	cov dns_zone_create
+	created_id=$(j -r '.zone_id // empty')
 	# 18.10 (run 39152048559) операция создания приватной зоны не стала
 	# done за 10 мин, хотя зона появилась в списке: ждём зону в списке
 	if opwait dns "$op" 300; then ok "dns_operation создания" "done"; else
 		row "dns_operation создания" "не done" "за 5 мин: $why"
 		probe_dns_op "$op"
 	fi
-	poll 300 15 read_matches "$domain" 'any(.zones[]; (.domain // .name) == $value)' dns_zones || true
-	zid=$(lst dns "$prefix" | cut -f1 | head -1)
-	zid=${zid#* }
+	# Имя домена сравниваем целиком: соседняя зона может иметь тот же префикс.
+	dns_created_zone() {
+		local rows
+		rows=$(lst dns "$domain") || return 1
+		listed_id=$(awk -F '\t' -v d="$domain" '$2 == d && $1 ~ /^private / {sub(/^private /,"",$1); id=$1; n++} END {if(n==1) print id; else exit 1}' <<<"$rows")
+	}
+	if ! poll 300 15 dns_created_zone || ! safe_id "$listed_id" ||
+		[[ -n $created_id && $listed_id != "$created_id" ]] ||
+		! dns_links_match "$listed_id" "$domain" "$(jq -nc --arg v "$dns_vpc" '[$v]')"; then
+		bad dns_zone_create "список, карточка или связь не подтвердили созданную зону"; return 1
+	fi
+	zid=$listed_id
 	mask "$zid"
-	[ -n "$zid" ] || { bad dns_zone_create "зоны нет в dns_zones"; return 1; }
+	cov dns_zone_create
 	ok dns_zone_create "зона в dns_zones: $(evo tools call dns_zones --json | jq -c --arg id "$zid" '.zones[] | select(.id == $id) | {visibility, valid, delegated}')"
 	must dns_zone_get dns_zone_get --arg id="$zid" --arg type=private && ok dns_zone_get "$(j -r '.visibility // .type // "прочитана"')"
 	bound_check dns_zone_get "$(jq -cn --arg i "$zid" '{id: $i, type: "private"}')" "allow-project: dns_zone_get" own
@@ -1938,31 +2019,39 @@ area_dns() {
 	dns_delete_op записи
 	norec() { evo tools call dns_records --arg zone_id="$zid" --arg type=private --json 2>/dev/null | jq -e --arg id "$rid" 'any(.records[]; .id == $id) | not' >/dev/null; }
 	if poll 300 15 norec; then ok dns_record_delete "записи нет"; cov dns_record_delete; else bad dns_record_delete "запись осталась через 5 мин"; fi
-	! probe_on dnslink || probe_dnslink "$zid"
-	# Зона без vpc_id связана с VPC по умолчанию (D65), её удаление — отказ
-	# до вопроса (D66): это проверка, а не провал; затем отвязка и удаление.
-	tc dns_zone_delete --arg id="$zid" --arg type=private
-	if dns_linked; then
-		ok "dns_zone_delete со связью с VPC" "USAGE до вопроса (D66)"
-		if dns_unlink "$zid"; then ok "отвязка зоны от VPC (API, PATCH linkedVpcIds)" "done"; else
-			bad "отвязка зоны от VPC (API, PATCH linkedVpcIds)" "$why"
-			return 1
-		fi
-		must dns_zone_delete dns_zone_delete --arg id="$zid" --arg type=private || return 1
-	elif [ "$rc" != 0 ]; then
-		bad dns_zone_delete "код $rc, $reason: $why"
-		return 1
+	if probe_on dnslink; then probe_dnslink "$zid" "$domain" "$dns_vpc" || return 1; fi
+	dns_delete_preview "$zid"
+	if ! dns_linked; then
+		bad dns_zone_delete "ожидался отказ при существующей связи"; return 1
 	fi
+	ok "dns_zone_delete со связью с VPC" "USAGE до вопроса (D66)"
+	if ! dns_check_unlink "$zid" "$domain" "$dns_vpc"; then
+		bad dns_zone_unlink "превью, операция, состав связей или безопасный повтор не подтверждены"; return 1
+	fi
+	ok dns_zone_unlink "снята выбранная связь, повтор вернул already_unlinked"
+	! probe_on dnslink || dnslink_state "после отвязки" "$zid"
+	if ! dns_links_match "$zid" "$domain" '[]'; then
+		bad dns_zone_delete "все связи должны быть проверены перед удалением зоны"; return 1
+	fi
+	must dns_zone_delete dns_zone_delete --arg id="$zid" --arg type=private || return 1
 	dns_delete_op зоны
 	# приватная зона 18.10 удалялась ~11,5 мин (run 39160570296)
 	local t0=$SECONDS
 	if poll 1500 20 gone dns "$prefix"; then
 		ok dns_zone_delete "зоны нет через $(((SECONDS - t0) / 60)) мин"
-		cov dns_zone_delete
+		cov dns_zone_delete dns_zone_unlink
 	else bad dns_zone_delete "зона в списке через 25 мин: $(evo tools call dns_zones --json | jq -c --arg d "$domain" '[.zones[] | select((.domain // .name) == $d) | {state, visibility}]')"; fi
 }
 
 # Object Storage: бакет, объект, удаление.
+s3_removed() {
+	local bucket=$1 status=0
+	evo tools call s3_ls --arg bucket="$bucket" --json 2>/dev/null |
+		jq -es --arg b "$bucket" 'length == 1 and (.[0] |
+			.bucket == $b and .count == 0 and has("objects") and (.objects == null or .objects == []))' >/dev/null 2>&1 || return 1
+	evo tools call s3_get --arg bucket="$bucket" --arg key=live/hello.txt --json >/dev/null 2>"$tmp/s3-get-error.json" || status=$?
+	[ "$status" = 4 ] && jq -es 'length == 1 and .[0].error.reason == "NOT_FOUND"' "$tmp/s3-get-error.json" >/dev/null 2>&1
+}
 area_s3() {
 	local bucket content got
 	bucket="$prefix-$(openssl rand -hex 3)"
@@ -1981,8 +2070,11 @@ area_s3() {
 	tc s3_bucket_delete --arg bucket="$bucket"
 	if [ "$rc" != 0 ]; then ok "s3_bucket_delete непустого" "отказ: код $rc, $reason"; else bad "s3_bucket_delete непустого" "удалил бакет с объектом"; return 1; fi
 	must s3_rm s3_rm --arg bucket="$bucket" --arg key=live/hello.txt || return 1
-	tc s3_ls --arg bucket="$bucket"
-	[ "$(j -r '.count // 0')" = 0 ] && ok s3_rm "объектов 0" && cov s3_rm || bad s3_rm "count $(j -r .count)"
+	if jq -es --arg b "$bucket" 'length == 1 and (.[0] | .status == "deleted" and .bucket == $b and .key == "live/hello.txt")' "$tmp/r.json" >/dev/null 2>&1 &&
+		s3_removed "$bucket"; then
+		ok s3_rm "объектов 0, чтение своего ключа вернуло NOT_FOUND"
+		cov s3_rm
+	else bad s3_rm "удаление своего ключа не подтверждено"; return 1; fi
 	must s3_bucket_delete s3_bucket_delete --arg bucket="$bucket" || return 1
 	if poll 120 10 gone s3 "$bucket"; then ok s3_bucket_delete "бакета нет"; cov s3_bucket_delete; else bad s3_bucket_delete "бакет в списке"; fi
 }
@@ -2067,23 +2159,40 @@ area_secrets() {
 	rm -f "$tmp/key.pem"
 	# cert_renew на импортированном: ждём отказ (перевыпуск — только Let's Encrypt)
 	tc cert_renew --arg certificate_id="$cid"
-	row "cert_renew импортированного" "$([ "$rc" = 0 ] && echo принят || echo отказ)" "код $rc, $reason: $(printf '%s' "$why" | cut -c1-160)"
-	cov cert_renew
+	if [ "$rc" != 0 ] && [[ $reason == *,\ HTTP\ 400 || $reason == *,\ HTTP\ 422 ]]; then
+		gap cert_renew "платформа отклонила перевыпуск импортированного сертификата"
+	else bad cert_renew "не подтверждён ожидаемый отказ платформы"; fi
 	must cert_delete cert_delete --arg id="$cid" || return 1
 	if poll 120 10 gone cert "$prefix-cert"; then ok cert_delete "сертификата нет"; cov cert_delete; else bad cert_delete "сертификат в списке"; fi
 	# Let's Encrypt без делегированной зоны: ждём отказ 400 (реестр CRT-3)
 	tc cert_issue_le --arg name="$prefix-le" --arg dns_names="[\"$prefix.example.com\"]"
-	row "cert_issue_le без делегированной зоны" "$([ "$rc" = 0 ] && echo принят || echo отказ)" "код $rc, $reason: $(printf '%s' "$why" | cut -c1-160)"
-	cov cert_issue_le
+	if [ "$rc" != 0 ] && [[ $reason == *,\ HTTP\ 400 || $reason == *,\ HTTP\ 422 ]]; then
+		gap cert_issue_le "платформа отклонила выпуск без делегированной зоны"
+	else bad cert_issue_le "не подтверждён ожидаемый отказ платформы"; fi
 }
 
 # Artifact Registry и Container Apps: реестр, push образа, приложение.
+registry_card() {
+	evo tools call ar_get --arg id="$1" --json 2>/dev/null |
+		jq -es --arg id "$1" --arg name "$2" --arg project "${PROJECT:-}" 'length == 1 and (.[0] |
+			.id == $id and .name == $name and .registryType == "DOCKER" and .isPublic == false and .status == "ACTIVE" and
+			(has("projectId") == false or .projectId == $project) and
+			(._untrusted | type == "array") and (["id","name","registryType","isPublic","status"] - ._untrusted | length == 0))' >/dev/null 2>&1
+}
 area_ca() {
-	local reg="evo-e2e-ca-$RUN" rid host app="$prefix-app" url code img n
+	local reg="evo-e2e-ca-$RUN" rid host app="$prefix-app" url code img n created
 	probe_ar_pages
 	must ar_create ar_create --arg name="$reg" --arg registry_type=DOCKER || return 1
-	if opwait ar "$(j -r .operation_id)" 600; then ok ar_create "операция done"; cov ar_create; else bad ar_create "$why"; return 1; fi
-	rid=$(lst ar "$reg" | cut -f1 | head -1)
+	created=$(j -r '.registry_id // empty')
+	opwait ar "$(j -r .operation_id)" 600 || { bad ar_create "операция создания не завершилась успешно"; return 1; }
+	rid=$(lst ar "$reg" | awk -F '\t' -v name="$reg" '$2 == name {id=$1; n++} END {if(n!=1) exit 1; print id}') &&
+		safe_id "$rid" && [[ -z $created || $rid == "$created" ]] && [[ -z $res_id || $rid == "$res_id" ]] ||
+		{ bad ar_get "точный реестр из операции не подтверждён списком"; return 1; }
+	if registry_card "$rid" "$reg"; then
+		ok ar_get "имя, ID, тип DOCKER, закрытый доступ и статус ACTIVE совпали"
+		ok ar_create "операция завершилась, реестр виден"
+		cov ar_create
+	else bad ar_get "карточка реестра не совпала"; return 1; fi
 	mask "$rid"
 	host="$reg.cr.cloud.ru"
 	mask "$host"
@@ -2118,7 +2227,8 @@ area_ca() {
 		code=$(python3 "$here/cloud_endpoint.py" container "$url" "$tmp/page") || return 1
 		[ "$code" = 200 ] && grep -qi nginx "$tmp/page"
 	}
-	if poll 900 20 app_up; then ok "ca_get URL и HTTP" "200, nginx"; else bad "ca_get URL и HTTP" "за 15 мин нет ответа 200 (код ${code:-нет URL}); ca_get: $(ca_shape)"; fi
+	if poll 900 20 app_up; then ok "ca_get URL и HTTP" "200, nginx"
+	else bad "ca_get URL и HTTP" "за 15 мин нет ответа 200 (код ${code:-нет URL}); ca_get: $(ca_shape)"; return 1; fi
 	# 18.10: 0 строк сразу после обслуженных запросов; задержка поставки
 	# логов не описана — пустой ответ повторяем через минуту
 	must ca_logs ca_logs --arg name="$app" && {
@@ -2129,11 +2239,18 @@ area_ca() {
 		fi
 		ok ca_logs "строк $n$(j -r 'if .truncated then ", truncated" else "" end')"
 	}
-	must ca_stop ca_stop --arg name="$app" && { ok ca_stop "$(j -r .status)"; cov ca_stop; }
-	sleep 30
+	tc ca_stop --arg name="$app"
+	[ "$rc" = 0 ] && jq -es --arg name "$app" 'length == 1 and (.[0] | .name == $name and .action == "stop" and
+		(.status == "ok" or .status == "stopping"))' "$tmp/r.json" >/dev/null 2>&1 ||
+		{ bad ca_stop "нет подтверждения команды остановки своего приложения"; return 1; }
+	ca_stopped() {
+		evo tools call ca_get --arg name="$app" --json 2>/dev/null |
+			jq -es --arg name "$app" 'length == 1 and (.[0] | .name == $name and (.status | ascii_downcase) == "stopped")' >/dev/null 2>&1
+	}
+	if poll 600 15 ca_stopped; then ok ca_stop "ca_get подтвердил остановку"; cov ca_stop
+	else bad ca_stop "ca_get не подтвердил остановку за 10 мин"; return 1; fi
 	must ca_start ca_start --arg name="$app" && {
-		cov ca_start
-		if poll 600 20 app_up; then ok ca_start "снова 200"; else bad ca_start "после start нет 200 за 10 мин (код ${code:-?})"; fi
+		if poll 600 20 app_up; then ok ca_start "снова 200"; cov ca_start; else bad ca_start "после start нет 200 за 10 мин (код ${code:-?})"; fi
 	}
 	must ca_delete ca_delete --arg name="$app" || return 1
 	if poll 600 20 gone ca "$app"; then ok ca_delete "приложения нет"; cov ca_delete; else bad ca_delete "приложение в списке через 10 мин"; fi
@@ -2166,24 +2283,35 @@ area_stack() {
 	else bad "stack_plan: DNS на внутренний балансировщик" "код $rc, $reason, job_id: $(j -r 'if .job_id then "есть" else "нет" end')"; fi
 	must stack_plan stack_plan --args-file "$tmp/m.json" || return 1
 	rm -f "$tmp/m.json"
-	job=$(j -r .job_id)
+	job=$(j -r '.job_id // empty')
+	safe_id "$job" || { bad stack_plan "нет корректной квитанции задания"; return 1; }
 	ok stack_plan "шагов $(j -r '.steps | length'), стоимость $(j -c '.cost.monthly_rub // .cost.total_monthly_rub // .cost' | cut -c1-60)"
 	must stack_apply stack_apply --arg job_id="$job" || return 1
-	cov stack_apply
 	st=$(j -r .status)
 	local until=$(($(date +%s) + 2700))
 	while [ "$st" != "done" ] && [ "$st" != error ] && [ "$(date +%s)" -lt "$until" ]; do
 		# wait_seconds — не больше 20 (maximum схемы stack_status, D69)
 		tc stack_status --arg job_id="$job" --arg wait_seconds=20
 		st=$(j -r '.status // "?"')
-		echo "stack_status: $st, готово $(j -r '.done | length'), идёт $(j -r '.running | length'), ждёт $(j -r '.pending | length')" | redact
+		[ "$rc" = 0 ] || break
+		jq -r '"stack_status: готово \(.done|length), идёт \(.running|length), ждёт \(.pending|length)"' "$tmp/r.json" 2>/dev/null
 	done
-	if [ "$st" = "done" ]; then ok "stack_apply → done" "шаги: $(j -r '.done | join(",")')"; else bad "stack_apply → done" "status $st: $(j -r '.error // empty' | redact | cut -c1-200)"; fi
-	# повторный apply готового стека ничего не создаёт
-	tc stack_apply --arg job_id="$job"
-	local nvm
-	nvm=$(lst vm "$prefix" | wc -l)
-	[ "$nvm" -le 1 ] && ok "stack_apply повтор" "ВМ стека: $nvm" || bad "stack_apply повтор" "ВМ стека: $nvm"
+	stack_vm_id() {
+		lst vm "$prefix-" | awk -F '\t' -v name="$prefix-vm" 'NR == 1 && NF == 2 && $2 == name {id=$1}
+			END {if (NR != 1 || id == "") exit 1; print id}'
+	}
+	local before after
+	if [ "$rc" = 0 ] && [ "$st" = "done" ] && [ "$(j -r '.job_id // empty')" = "$job" ] &&
+		before=$(stack_vm_id) && safe_id "$before"; then
+		ok "stack_apply → done" "одна ВМ задания"
+		tc stack_apply --arg job_id="$job"
+		if [ "$rc" = 0 ] && jq -es --arg job "$job" 'length == 1 and (.[0] |
+			.job_id == $job and .status == "done" and .unchanged == true)' "$tmp/r.json" >/dev/null 2>&1 &&
+			after=$(stack_vm_id) && [ "$after" = "$before" ]; then
+			ok "stack_apply повтор" "unchanged, одна ВМ с прежним ID"
+			cov stack_apply
+		else bad "stack_apply повтор" "повтор не подтвердил неизменность задания и его ВМ"; fi
+	else bad "stack_apply → done" "задание и ровно одна своя ВМ не подтверждены"; fi
 	[ -n "$(lst secret "$prefix/token")" ] && ok "секрет стека" "в secret_list" || bad "секрет стека" "нет в secret_list"
 	must stack_destroy stack_destroy --arg job_id="$job" || return 1
 	cov stack_destroy
@@ -4187,6 +4315,51 @@ area_opsevo() {
 	ev_backup "$zid" || true
 }
 
+# Снимок хранит только ID задач внутри раннера. После изменения ждём
+# новую задачу и сохранение прежних. После destroy прежние задачи остаются.
+vm_tasks_match() {
+	local vm=$1 transition=$2
+	evo tools call vm_history --arg vm_id="$vm" --json 2>/dev/null |
+		jq -ce '
+			def text: type == "string" and test("[^[:space:]]");
+			select(.source == "Compute Tasks" and .partial == false and (.tasks | type == "array") and
+				(.tasks | length) == .count and (._untrusted | index("tasks") != null) and
+				all(.tasks[]; (.action | text) and (.state | text) and (.id | text and test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"; "i")) and
+					(.created_time | text and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$")))) |
+			[.tasks[].id | ascii_downcase] | sort | select(length == (unique | length))
+		' >"$tmp/task-ids.new" 2>/dev/null || return 1
+	case "$transition" in
+	before) ;;
+	changed|deleted)
+		jq -e --slurpfile old "$tmp/task-ids" --arg how "$transition" '
+			($old[0] - . | length) == 0 and length > 0 and
+			($how == "deleted" or length > ($old[0] | length))' "$tmp/task-ids.new" >/dev/null || return 1 ;;
+	*) return 1 ;;
+	esac
+	mv "$tmp/task-ids.new" "$tmp/task-ids"
+}
+journal_before_vm() {
+	evo history --json >"$tmp/history-before.json" 2>/dev/null &&
+		jq -e '(.lines | type == "array") and (.live | type == "array") and
+		(._untrusted | type == "array" and index("lines") != null and index("live") != null) and
+			(.truncated != true and .live_truncated != true) and (.skipped // 0) == 0' "$tmp/history-before.json" >/dev/null 2>&1
+}
+# У операции destroy по ID журнал может опускать project_id. Её связывают
+# ID создания в этом проекте и проверенное выше исчезновение ресурса.
+journal_after_vm() {
+	evo history --json --check 2>/dev/null |
+		jq -e --arg id "$1" --arg project "$PROJECT" --slurpfile before "$tmp/history-before.json" '
+		(.lines | type == "array") and (.live | type == "array") and
+		(._untrusted | type == "array" and index("lines") != null and index("live") != null) and
+		(.checked.read | type == "number") and (.would_close | type == "array") and
+		(.truncated != true and .live_truncated != true) and (.skipped // 0) == 0 and
+		([.lines[] | select(.resource_id == $id and (.intent_id | type == "string" and length > 0)) |
+			select(.intent_id as $i | all($before[0].lines[]; .intent_id != $i))] |
+			(map(select(.tool == "provision" and .outcome == "created" and .project_id == $project)) | first) as $created |
+			$created != null and any(.[]; .tool == "destroy" and .outcome == "deleted" and .intent_id != $created.intent_id and
+				((has("project_id") | not) or .project_id == $project))) and
+		all(.live[]; .resource_id != $id)' >/dev/null 2>&1
+}
 # ev_vm — ВМ без публичного адреса (provision), питание, flavor и консоль.
 # Питание: каждая команда — дважды подряд, первая меняет состояние, повтор
 # через другую поверхность отвечает already_* (перезагрузка — каждый раз
@@ -4194,16 +4367,21 @@ area_opsevo() {
 # меняет, и повторяет.
 ev_vm() {
 	local zid=$1 vm f0=$FLAVOR up s how tool want state t0 st power=1
+	journal_before_vm || { bad "evo history" "журнал перед созданием не прочитан"; return 1; }
 	must provision provision --arg name="$prefix-vm" --arg region="$zid" --arg image="$IMAGE" --arg flavor="$FLAVOR" --arg no_public_ip=true || return 1
 	vm=$(j -r '.vm_id // empty')
 	mask "$vm" "$(j -r '.vm_ip // empty')"
-	[ -n "$vm" ] || { bad provision "нет vm_id: $(j -r '.status // "-"')"; return 1; }
+	safe_id "$vm" || { bad provision "не подтверждён ID созданной ВМ"; return 1; }
 	cov1 provision
 	# vm_in СОСТОЯНИЕ — vm_get видит ВМ в СОСТОЯНИИ (в $vst — что видит).
 	vm_in() { tc vm_get --arg vm_id="$vm"; vst=$(j -r '.state // "?"'); [ "$vst" = "$1" ]; }
 	if ! poll "$EV_WAIT" "$EV_PAUSE" vm_in running; then bad "provision без публичного адреса" "vm_get: $vst через $EV_WAIT с"; return 1; fi
 	if [ -z "$(j -r '.public_ip // empty')" ]; then ok "provision без публичного адреса" "vm_get: running, public_ip пуст"
 	else bad "provision без публичного адреса" "vm_get называет public_ip"; fi
+	if check_vm_interface "$vm" "$tmp/r.json"; then ok "list_interfaces, interface_get" "интерфейс и его связи совпадают"
+	else bad "list_interfaces, interface_get" "первичный интерфейс ВМ не подтверждён"; return 1; fi
+	if vm_tasks_match "$vm" before; then ok "vm_history до изменения" "полная история"
+	else bad vm_history "снимок до изменения не подтверждён"; return 1; fi
 	# vm_step ПОВЕРХНОСТЬ ИНСТРУМЕНТ STATUS СОСТОЯНИЕ [ключ=значение…] — шаг
 	# и чтение vm_get после него, пока ВМ не в СОСТОЯНИИ (ответ по MCP мог
 	# прийти до конца перехода).
@@ -4252,6 +4430,11 @@ ev_vm() {
 		"cli vm_reboot rebooted|reboot_accepted running" "mcp vm_reboot rebooted|reboot_accepted|rebooting running"; do
 		read -r how tool want state <<<"$s"
 		vm_step "$how" "$tool" "$want" "$state" || { power=0; break; }
+		case "$want" in
+		started|stopped)
+			if poll "$EV_WAIT" "$EV_PAUSE" vm_tasks_match "$vm" changed; then ok "vm_history после $tool" "новая задача, прежние сохранены"
+			else bad vm_history "история после изменения питания не подтверждена"; return 1; fi ;;
+		esac
 	done
 	# После провала ВМ не в том состоянии, которого ждут следующие шаги.
 	[ "$power" = 1 ] || { gap "vm_resize, vm_console" "шаг питания не прошёл — ВМ в неизвестном состоянии, дальше не меняю"; return 1; }
@@ -4292,6 +4475,18 @@ ev_vm() {
 			ok "vm_console ($how)" "running, console_available, адреса со схемой в ответе нет"
 		else bad "vm_console ($how)" "код $rc, $reason; state $(j -r '.state // "-"'), console_available $(j -r '.console_available // "-"')"; fi
 	done
+	# После удаления имя больше не разрешается. Историю читаем по ID создания.
+	tc destroy --arg vm_id="$vm"
+	if [ "$rc" != 0 ] || ! jq -e --arg id "$vm" '.status == "ok" and .deleted_vm == $id and .cleanup_pending != true' "$tmp/r.json" >/dev/null 2>&1; then
+		bad vm_history "удаление своей ВМ не принято"; return 1
+	fi
+	if ! poll "$EV_WAIT" "$EV_PAUSE" read_matches "$vm" '(.vms | type == "array") and all(.vms[]; (.id | type == "string" and length > 0) and .id != $value)' vm_list 2>/dev/null; then
+		bad vm_history "удаление ВМ не подтверждено"; return 1
+	fi
+	if vm_tasks_match "$vm" deleted; then ok "vm_history после удаления" "задачи сохранены"
+	else bad vm_history "прежние задачи после удаления не найдены"; return 1; fi
+	if journal_after_vm "$vm"; then ok "evo history" "создание и удаление ВМ подтверждены журналом"
+	else bad "evo history" "журнал не подтвердил обе операции"; return 1; fi
 }
 
 # ev_sg — своя группа безопасности (у evo нет её создания: прямой POST, как
@@ -4336,6 +4531,18 @@ ev_sg() {
 	op cli sg_rule_delete "$sg" rule_id="$rule"
 	want_st "sg_rule_delete (cli)" already_deleted || return 1
 	ok "sg_rule_delete (cli)" "повтор — already_deleted (D26)"
+}
+
+backup_card_matches() {
+	safe_id "$1" && safe_id "$2" || return 1
+	evo tools call backup_get --arg backup_id="$1" --json >"$tmp/backup.json" 2>/dev/null &&
+		jq -e --arg b "$1" --arg d "$2" --slurpfile list "$3" '
+			[$list[0].backups[] | select(.id == $b)] as $rows |
+			($rows | length) == 1 and .id == $b and .resource_id == $d and .resource_type == "disk" and
+			.resource_exists == true and .source.size_gb == 10 and
+			(.source.disk_type | type == "string" and length > 0) and .state == "created" and (.size_mb | type == "number" and . > 0) and
+			([.state,.resource_id,.resource_type,.size_mb] == ($rows[0] | [.state,.resource_id,.resource_type,.size_mb]))
+			' "$tmp/backup.json" >/dev/null 2>&1
 }
 
 # ev_backup — диск с файлом и его sha256, копия, восстановление в новый
@@ -4428,6 +4635,9 @@ ev_backup() {
 		if bk_list "$how" 'any(.backups[]?; .id == $id and .state == "created")'; then ok "backup_list ($how)" "копия в списке, created"
 		else bad "backup_list ($how)" "код $rc, $reason: копии нет в списке или не created"; fi
 	done
+	# Последний backup_list прочитан по MCP. Сравниваем с карточкой CLI.
+	if backup_card_matches "$bk" "$data" "$tmp/r.json"; then ok backup_get "источник, размер и состояние совпадают со списком"
+	else bad backup_get "карточка копии не подтвердила диск и результат создания"; return 1; fi
 	op mcp backup_restore "$bk" name="$prefix-rst"
 	want_st "backup_restore (mcp)" created || return 1
 	rst=$(j -r '.disk_id // empty')
@@ -4506,8 +4716,99 @@ area_k8sevo() {
 	ok "k8s_nodepool_delete (mcp)" "повтор — already_deleted (D26)"
 }
 
+# Один переход на кластере и его единственном пуле. До согласия сверяем
+# превью, после операции — свежую карточку, затем безопасный повтор по MCP.
+area_k8supgrade() {
+	local cluster=${K8S_CLUSTER_ID:-} pool target='' tool verb key id from op card reader stage
+	local deadline=$((SECONDS + ${K8S_BUDGET:-5100})) until
+	local picker=${K8S_VERSION_PICKER:-${RUNNER_TEMP:-$tmp}/k8s-versions}
+	local MCP_WORK=$tmp MCP_TOOLSETS='' MCP_SESSION_LIMIT=75
+	safe_id "$cluster" && safe_id "${K8S_POOL_ID:-}" && [[ -n ${CLUSTER:-} && -n ${PROJECT:-} ]] || { bad k8supgrade "нет идентификаторов кластера прогона"; return 1; }
+	if [[ ! -x $picker ]]; then
+		picker=$tmp/k8s-versions
+		go -C "$here" build -o "$picker" ./k8sversion || { bad k8supgrade "не удалось собрать помощник выбора версии"; return 1; }
+	fi
+	pool=$(evo tools call k8s_nodepools --arg cluster_id="$cluster" --json 2>/dev/null |
+		jq -ser --arg np "$K8S_POOL_ID" 'select(length == 1) | .[0] | select(.partial != true) | .node_pools |
+			select(type == "array" and length == 1) | .[0] | select(.name == "np-e2e" and .id == $np) | .id' 2>/dev/null) &&
+		safe_id "$pool" || { bad k8supgrade "не подтверждён единственный пул"; return 1; }
+
+	# Приводим две документированные формы карточки к одним полям после
+	# проверки собственного объекта, проекта или родителя и состояния.
+	upgrade_card() {
+		evo tools call "$reader" --arg "$key=$id" --json 2>/dev/null |
+			jq -sce --arg id "$id" --arg c "$cluster" --arg p "$PROJECT" --arg n "$CLUSTER" --arg key "$key" '
+				select(length == 1) | .[0] | select(.id == $id and (.status | IN("OBJECT_STATUS_RUNNING","OBJECT_STATUS_UPGRADING"))) |
+				if $key == "cluster_id" then select(.name == $n and (.projectId // .project_id) == $p) |
+					{status, version:.controlPlane.version, available:.versionUpgrade.availableVersions, info:.controlPlane.upgradeInfo}
+				else select(.cluster_id == $c) | {status, version, available:.upgrade_versions, info:.upgrade_info} end |
+				select((.version | type == "string" and length > 0) and (.info == null or (.info | type == "object"))) |
+				select((.info.phase | type == "string" or . == null) and (.info.desiredVersion | type == "string" or . == null)) |
+				((.info.phase // "") | ascii_upcase | gsub("^\\s+|\\s+$";"")) as $phase |
+				select($phase | test("ROLLBACK|CANCELLED|CANCELED|ERROR|FAILED") | not) |
+				.settled = (.status == "OBJECT_STATUS_RUNNING" and
+					($phase == "" or ($phase | test("(^|_)(UNSPECIFIED|COMPLETED|COMPLETE|DONE|SUCCEEDED|SUCCESS|FINISHED)$"))) and
+					((.info.desiredVersion // "") == "" or
+						((.info.desiredVersion | ltrimstr("v")) == (.version | ltrimstr("v")))))' 2>/dev/null
+	}
+	upgrade_transition() {
+		stage="исходная карточка и допустимая версия"
+		card=$(upgrade_card) || return 1
+		from=$(jq -er 'select(.settled and (.available | type == "array" and all(.[]; type == "string"))) | .version' <<<"$card" 2>/dev/null) || return 1
+		target=$(jq -c '.available' <<<"$card" | "$picker" target "$from" "$target") || return 1
+		((SECONDS < deadline)) || return 1
+		stage="превью"
+		evo --dry-run --json k8s "$verb" "$id" --version "$target" >"$tmp/r.json" 2>/dev/null &&
+			jq -es --arg k "$key" --arg id "$id" --arg c "$cluster" --arg v "$target" --arg f "$from" '
+				length == 1 and (.[0] | .status == "dry_run" and (.preview.details.preview |
+				.[$k] == $id and .irreversible == true and .version == $v and .from_version == $f and
+				($k == "cluster_id" or .cluster_id == $c)))' "$tmp/r.json" >/dev/null 2>&1 || return 1
+		((SECONDS < deadline)) || return 1
+		stage="принятие обновления"
+		cl k8s "$verb" "$id" --version "$target"
+		[ "$rc" = 0 ] || return 1
+		op=$(jq -ser --arg k "$key" --arg id "$id" --arg v "$target" 'select(length == 1) | .[0] |
+			select((.status == "upgrading" or .status == "upgraded") and .[$k] == $id and .version == $v) |
+			.operation_id | strings' "$tmp/r.json" 2>/dev/null) && safe_id "$op" || return 1
+		until=$((SECONDS + ${K8S_UPGRADE_WAIT:-2400}))
+		((until <= deadline)) || until=$deadline
+		stage="операция обновления"
+		local operation finished
+		while :; do
+			operation=$(evo tools call k8s_operation --arg operation_id="$op" --arg wait_seconds=45 --json 2>/dev/null) || return 1
+			finished=$(jq -ser --arg op "$op" --arg id "$id" 'select(length == 1) | .[0] |
+				select(.id == $op and ((.resourceId // $id) == $id) and (.error == null or .error == {})) |
+				.done | booleans | tostring' <<<"$operation" 2>/dev/null) || return 1
+			[ "$finished" != true ] || break
+			((SECONDS < until)) || return 1
+			sleep "$PROBE_PAUSE"
+		done
+		stage="конечная версия и состояние"
+		while :; do
+			card=$(upgrade_card) || return 1
+			if jq -e --arg v "$target" '.settled and ((.version | ltrimstr("v")) == ($v | ltrimstr("v")))' <<<"$card" >/dev/null; then break; fi
+			((SECONDS < until)) || return 1
+			sleep "$PROBE_PAUSE"
+		done
+		# Даже если карточка успела измениться, этот повтор не разрешает
+		# второй POST. Сам продукт отвечает already_upgraded для той же версии.
+		stage="повтор по MCP"
+		mcp_call "$tool" "$(jq -nc --arg k "$key" --arg id "$id" --arg v "$target" '{($k):$id, version:$v, confirmed:false}')"
+		[ "$MCP_ISERR" = false ] && jq -e --arg k "$key" --arg id "$id" --arg v "$target" '
+			.status == "already_upgraded" and .[$k] == $id and .version == $v' "$tmp/r.json" >/dev/null 2>&1
+	}
+
+	tool=k8s_upgrade reader=k8s_get verb=upgrade key=cluster_id id=$cluster
+	upgrade_transition || { bad "$tool" "проверка не пройдена: $stage"; return 1; }
+	ok "$tool" "версия плоскости управления подтверждена, повтор already_upgraded"
+	tool=k8s_nodepool_upgrade reader=k8s_nodepool_get verb=nodepool-upgrade key=nodepool_id id=$pool
+	upgrade_transition || { bad "$tool" "проверка не пройдена: $stage"; return 1; }
+	ok "$tool" "версия пула подтверждена, повтор already_upgraded"
+	cov k8s_upgrade k8s_nodepool_upgrade
+}
+
 case "$area" in
-disk | net | dns | s3 | secrets | ca | stack | mcp | pgnet | ops | opsevo | dbchange | k8schange | k8sevo)
+disk | net | dns | s3 | secrets | ca | stack | mcp | pgnet | ops | opsevo | dbchange | k8schange | k8sevo | k8supgrade)
 	echo "== $area: префикс $prefix"
 	{
 		echo

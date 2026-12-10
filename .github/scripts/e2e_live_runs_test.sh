@@ -228,6 +228,21 @@ unset -f evo
 want "повтор запущен между списком и удалением: код" "$rc" 0
 if grep -q 's3_bucket_delete' "$FAKE_DIR/evo-calls"; then echo 'FAIL: живая попытка удалена'; fail=1; fi
 
+# У вида два кандидата. Ошибка повторного чтения первого останавливает
+# удаления этого вида, даже если следующий ответ снова выглядит исправным.
+world
+buckets='{"buckets":[{"name":"evo-e2e-s3-r184a1-aa"},{"name":"evo-e2e-s3-r184a1-bb"}]}'
+fake_evo_answer s3_buckets 0 0 "$buckets"
+fake_evo_answer s3_buckets 1 0 '{}'
+fake_evo_answer s3_buckets 2 0 "$buckets"
+fake_evo_answer s3_ls 0 0 '{"objects":[]}'
+fake_evo_answer s3_bucket_delete 0 5 '{"error":{"reason":"API_ERROR"}}'
+rc=0
+SWEEP_WAIT=0 "$here/cloud-live.sh" sweep evo-e2e- s3 >"$tmp/out" 2>&1 || rc=$?
+want 'утерян повторный список' "$rc" 1
+grep -Fxq 's3: unknown' "$tmp/out" || { echo 'FAIL: потерян первый unknown'; fail=1; }
+if grep -q '^s3_bucket_delete ' "$FAKE_DIR/evo-calls"; then echo 'FAIL: после неизвестного списка отправлен DELETE'; fail=1; fi
+
 # Префикс сам по себе не доказывает попытку, совпадение имён в другом
 # проекте исключает удаление. Ошибка схемы также не означает пустой список.
 for payload in '{}' 'null' '{"buckets":[{}]}' '{"buckets":[{"name":"evo-e2e-unowned"}]}' \
@@ -240,6 +255,48 @@ for payload in '{}' 'null' '{"buckets":[{}]}' '{"buckets":[{"name":"evo-e2e-unow
 	grep -q 's3: unknown' "$tmp/out" || { echo 'FAIL: нет unknown'; fail=1; }
 	if grep -q 's3_bucket_delete' "$FAKE_DIR/evo-calls"; then echo 'FAIL: удалён неизвестный бакет'; fail=1; fi
 done
+
+# Известный переход остаётся видим в итоговом списке. Двусмысленные
+# поля не дают отправить удаление ни при первом чтении, ни при проверке.
+availability() {
+	local kind=$1 expected=$2 fields=$3 name list field change rc=0
+	world
+	for pair in vm_list:vms list_floating_ips:floating_ips disk_list:disks image_list:images; do
+		fake_evo_answer "${pair%:*}" 0 0 "$(jq -nc --arg k "${pair#*:}" '{($k):[]}')"
+	done
+	case $kind in
+	fip) name=fip-evo-e2e-disk-r7a1-ip list=list_floating_ips field=floating_ips change=release_floating_ip ;;
+	disk) name=evo-e2e-disk-r7a1-data list=disk_list field=disks change=disk_delete ;;
+	esac
+	fake_evo_answer "$list" 0 0 "$(jq -nc --arg k "$field" --arg n "$name" --argjson row "$fields" '{($k):[($row + {id:"resource",name:$n})]}')"
+	if [[ $expected == clean ]]; then
+		fake_evo_answer "$list" 1 0 "$(jq -nc --arg k "$field" '{($k):[]}')"
+		fake_evo_answer "$change" 0 0 '{"status":"deleted"}'
+	fi
+	RUN=r7a1 SWEEP_WAIT=0 "$here/cloud-live.sh" sweep evo-e2e-disk-r7a1 disk >"$tmp/out" 2>&1 || rc=$?
+	if [[ $expected == clean ]]; then
+		want "удаление свободного ресурса $kind" "$rc" 0
+		want "запрошено одно удаление $kind" "$(grep -c "^$change yes=1" "$FAKE_DIR/evo-calls" || true)" 1
+	else
+		want "неподтверждённое удаление $kind" "$rc" 1
+		if grep -q "^$change " "$FAKE_DIR/evo-calls"; then echo "FAIL: отправлено удаление $kind"; fail=1; fi
+	fi
+	grep -Fxq "$kind: $expected" "$tmp/out" || { echo "FAIL: уборка $kind не дала $expected"; fail=1; }
+}
+availability fip unknown '{"available":true,"state":"error_deleting"}'
+availability fip unknown '{"available":true,"state":"available","nat_gateway":true}'
+availability fip unknown '{"available":false,"state":"?"}'
+availability fip remaining '{"available":false,"state":"detaching"}'
+# Старый API возвращает пустое состояние, свободный адрес уже определил evo.
+availability fip clean '{"available":true,"state":"","nat_gateway":false}'
+availability disk unknown '{"state":"available","attached_to":["vm"]}'
+availability disk unknown '{"state":"available","attached_to":false}'
+availability disk unknown '{"attached_to":[]}'
+availability disk unknown '{"state":"unrecognized"}'
+availability disk remaining '{"state":"detaching","attached_to":[]}'
+availability disk remaining '{"state":"in_use","attached_to":["vm"]}'
+# При пустом vms инструмент опускает attached_to.
+availability disk clean '{"state":"available"}'
 
 # Пропажа объекта после отказа DELETE не доказывает принятие нашего запроса.
 world

@@ -139,6 +139,29 @@ rc=0
 want "список опустел после отказа" "$rc" 1
 want "список опустел: попыток" "$(dels)" 1
 
+# Квитанция не даёт запуску права на старый кластер, другое семейство
+# или кластер другой попытки, даже если его ID совпал.
+for foreign in evo-e2e-k8s evo-e2e-kafka-r7a1 evo-e2e-k8s-r7a2; do
+	fresh
+	: >"$FAKE_DIR/evo-calls"
+	fake_evo_answer k8s_list 0 0 "$(cl OBJECT_STATUS_RUNNING | jq --arg n "$foreign" '.clusters[0].name=$n')"
+	rc=0
+	CLUSTER_ID=c1 K8S_DEL_ONCE=true "$here/k8s-delete.sh" "$foreign" >"$work/out" 2>&1 || rc=$?
+	want "кластер вне своего запуска с квитанцией" "$rc" 2
+	want "чужой кластер с квитанцией: удалений" "$(dels)" 0
+done
+
+# Отдельный вызов для прежних имён требует точного ID и повторного чтения.
+fresh
+fake_evo_answer k8s_list 0 0 "$(cl OBJECT_STATUS_RUNNING | jq '.clusters[0].name="evo-e2e-k8s"')"
+fake_evo_answer k8s_list 1 0 "$none"
+fake_evo_answer k8s_delete 0 0 '{"status":"deleting"}'
+rc=0
+env -u GITHUB_ACTIONS -u GITHUB_RUN_NUMBER -u GITHUB_RUN_ATTEMPT CLUSTER_ID=c1 K8S_DEL_ONCE=true \
+	"$here/k8s-delete.sh" evo-e2e-k8s >"$work/out" 2>&1 || rc=$?
+want "имя и квитанция вне раннера" "$rc" 0
+want "вне раннера: удалений" "$(dels)" 1
+
 # Список живых запусков меняется между выбором кластера и подтверждением.
 cat >"$work/bin/gh" <<'FAKE'
 #!/bin/sh
@@ -149,12 +172,14 @@ case "$*" in *status=queued*)
 esac
 FAKE
 chmod +x "$work/bin/gh"
-fresh
-fake_evo_answer k8s_list 0 0 "$(cl OBJECT_STATUS_RUNNING)"
-rc=0
-GITHUB_REPOSITORY=o/r K8S_DEL_ONCE=true "$here/k8s-delete.sh" 'evo-e2e-*' >"$work/out" 2>&1 || rc=$?
-want "запуск стал живым" "$rc" 2
-want "живой запуск: удалений" "$(dels)" 0
+for selector in 'evo-e2e-*' 'evo-e2e-k8s-*'; do
+	fresh
+	fake_evo_answer k8s_list 0 0 "$(cl OBJECT_STATUS_RUNNING)"
+	rc=0
+	GITHUB_REPOSITORY=o/r K8S_DEL_ONCE=true "$here/k8s-delete.sh" "$selector" >"$work/out" 2>&1 || rc=$?
+	want "запуск стал живым" "$rc" 2
+	want "живой запуск: удалений" "$(dels)" 0
+done
 
 [ "$fail" = 0 ] && echo "k8s-delete: ok"
 exit "$fail"

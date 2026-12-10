@@ -168,6 +168,20 @@ has opsevoos "probes: «opsevo» — область opsevo в одном зап�
 fresh opsevoops
 run opsevoops 1 PROBES='opsevo g11'
 has opsevoops "probes: «opsevo» и «g11» — области opsevo и ops в одном запуске складывают пик ВМ"
+fresh upgradeok
+run upgradeok 0 K8S_SMOKE=true PROBES=k8supgrade
+fresh upgradenok8s
+run upgradenok8s 1 PROBES=k8supgrade
+has upgradenok8s "k8s_smoke"
+for other in g12 k8sevo; do
+	fresh "upgrade-$other"
+	run "upgrade-$other" 1 K8S_SMOKE=true PROBES="k8supgrade $other"
+	has "upgrade-$other" "пробы меняют один кластер"
+done
+fresh upgradepod
+run upgradepod 1 K8S_SMOKE=true K8S_POD_CHART=true PROBES=k8supgrade
+has upgradepod "k8s_pod_chart"
+
 fresh k8sevo
 run k8sevo 0 K8S_SMOKE=true PROBES=k8sevo
 fresh k8sevonok8s

@@ -79,6 +79,13 @@ check_runs() {
 	fi
 }
 
+keep_busy_rule() {
+	echo "правило $port: $1 — оставлено"
+	if [ "$mode" = own ]; then
+		echo "::error::правило cleanup=remaining: правило своей квитанции ещё используется"
+		[ "$result" = 2 ] || result=1
+	fi
+}
 vms=$(read_vms) || unknown "vm_list не прочитан"
 check_runs
 groups=$(read_groups) || unknown "группы и правила не прочитаны"
@@ -89,12 +96,12 @@ else
 fi
 rules=$(jq -c --argjson proof "$proof" '
 	def eligible: .direction == "ingress" and
-		(.port_range | test("^(80|8080|8081|8082|8086|2[0-9]{4}):\\1$")) and
+		(.port_range | test("\\A(80|8080|8081|8082|8086|2[0-9]{4}):\\1\\z")) and
 		((.description // "") | startswith("evo:"));
 	.[] | .id as $g | .rules[] | . as $r |
 	if $proof == null then select(eligible)
 	else select(any($proof.rules[]; .id == $r.id)) |
-		if eligible and any($proof.rules[]; .id == $r.id and .group == $g) then .
+		if eligible and any($proof.rules[]; .id == $r.id and .group == $g and (.port + ":" + .port) == $r.port_range) then .
 		else error("identity") end end | {g:$g, rule:.}' <<<"$groups") || unknown "правила не разобраны"
 [ -n "$rules" ] || { echo "правила cleanup=clean"; exit 0; }
 
@@ -110,6 +117,9 @@ while IFS= read -r candidate; do
 	if [ "$vm" = - ] && jq -e '.rule.description | contains(" (vm ")' <<<"$candidate" >/dev/null; then
 		unknown "некорректная метка ВМ"
 	fi
+	if [[ $mode == own && $vm != - ]] && ! jq -e --arg vm "$vm" '.vm == $vm' <<<"$proof" >/dev/null; then
+		unknown "владелец метки отличается от квитанции"
+	fi
 	groups=$(read_groups) || unknown "группы перед удалением не прочитаны"
 	jq -e --argjson c "$candidate" 'any(.[]; .id == $c.g and any(.rules[]; . == $c.rule))' <<<"$groups" >/dev/null ||
 		unknown "владение правилом изменилось"
@@ -123,7 +133,7 @@ while IFS= read -r candidate; do
 	fi
 	if [ "$vm" != - ]; then
 		if jq -e --arg id "$vm" 'any(.[]; .id == $id)' <<<"$vms" >/dev/null; then
-			echo "правило $port: ВМ метки есть — оставлено"
+			keep_busy_rule "ВМ метки есть"
 			continue
 		fi
 	else
@@ -136,7 +146,7 @@ while IFS= read -r candidate; do
 			result=2
 			continue
 		fi
-		if [ "$busy" = true ]; then echo "правило $port: в группе есть интерфейсы — оставлено"; continue; fi
+		if [ "$busy" = true ]; then keep_busy_rule "в группе есть интерфейсы"; continue; fi
 	fi
 	proof=$(read_receipt) || unknown "нет квитанции этого правила"
 	if ! jq -e --arg g "$g" --arg r "$r" --arg port "${port%%:*}" --arg vm "$vm" '
