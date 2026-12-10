@@ -23,20 +23,29 @@ case "$name" in evo-e2e-*) ;; *)
 	exit 2
 	;;
 esac
-redact() { sed -E -f "$(dirname "$0")/redact.sed"; }
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source-path=SCRIPTDIR source=e2e_cluster_list.sh
+. "$here/e2e_cluster_list.sh"
 poll=${K8S_DEL_POLL:-60}
 wait=${K8S_DEL_WAIT:-1800}
 err="${RUNNER_TEMP:-/tmp}/k8s-del.err"
+unknown() { echo "::error::k8s cleanup=unknown: список или принадлежность кластера не подтверждены"; exit 2; }
+[ -n "${PROJECT:-}" ] || unknown
+export CLOUDRU_PROJECT_ID=$PROJECT
 
-# rows — «id состояние» кластеров с именем $name.
-rows() { evo tools call k8s_list --json | jq -r --arg n "$name" '.clusters[]? | select(.name == $n) | "\(.id) \(.status // "?")"'; }
-# del ID — удаление; принято — код 0, отказ — строка с reason и код 1.
+rows() {
+	local live='^$'
+	if [ "$name" = 'evo-e2e-*' ]; then
+		live=$(E2E_LIVE_TTL=0 "$here/e2e_live_runs.sh") || return 1
+	fi
+	cluster_list k8s "$name" "$live" | jq -r '.[] | [.id, .status, .name] | @tsv' 2>/dev/null
+}
 del() {
 	local rc=0 why
 	evo --json --yes tools call k8s_delete --arg cluster_id="$1" >/dev/null 2>"$err" || rc=$?
 	[ "$rc" = 0 ] && { echo "удаление принято"; return 0; }
-	why=$(jq -rR 'fromjson? | .error | "\(.reason // "?"): \(.message // "" | .[0:160])"' "$err" 2>/dev/null | head -1)
-	echo "удаление отвергнуто (код $rc, ${why:-ответа нет}): повтор — когда состояние кластера сменится" | redact
+	why=$(jq -rRs 'fromjson? | if .error.reason == "API_ERROR" then "API_ERROR" else "отказ" end' "$err" 2>/dev/null) || why=
+	echo "удаление отвергнуто (код $rc, ${why:-отказ}): повтор — когда состояние кластера сменится"
 	return 1
 }
 
@@ -44,29 +53,40 @@ declare -A tried=() refused=()
 start=$(date +%s)
 first=1
 while :; do
-	list=$(rows)
+	list=$(rows) || unknown
 	[ -n "$list" ] || {
-		if [ "$first" = 1 ]; then echo "кластера $name нет"; else echo "кластер удалён"; fi
+		[ "${#refused[@]}" = 0 ] || { echo "::error::k8s cleanup=remaining: удаление не принято"; exit 1; }
+		if [ "$first" = 1 ]; then echo "кластера нет"; else echo "кластер удалён"; fi
+		echo "k8s cleanup=clean"
 		exit 0
 	}
-	while read -r id st; do
-		echo "::add-mask::$id"
+	while IFS=$'\t' read -r id st owner; do
 		# Первая попытка — сразу; после отказа — только при смене состояния.
 		if [ -z "${tried[$id]:-}" ] || { [ -n "${refused[$id]:-}" ] && [ "${tried[$id]}" != "$st" ]; }; then
+			if [[ $name == *'*' ]]; then
+				current=$(rows) || unknown
+				awk -F '\t' -v id="$id" -v n="$owner" '$1 == id && $3 == n { found=1 } END { exit !found }' <<<"$current" || unknown
+			fi
 			tried[$id]=$st
 			if del "$id"; then unset "refused[$id]"; else refused[$id]=1; fi
 		fi
 	done <<<"$list"
 	first=0
 	if [ "${K8S_DEL_ONCE:-}" = true ]; then
-		echo "::warning::прогон отменён: одна попытка удаления $name — остаток уберёт cleanup_only"
-		exit 0
+		left=$(rows) || unknown
+		if [ -z "$left" ] && [ "${#refused[@]}" = 0 ]; then
+			echo "k8s cleanup=clean: кластер удалён"
+			exit 0
+		fi
+		echo "::error::k8s cleanup=remaining: одна попытка, остаток проверит cleanup_only"
+		exit 1
 	fi
-	echo "$(( ($(date +%s) - start) / 60 )) мин: $(awk '{print $2}' <<<"$list" | sort | uniq -c | awk '{printf "%s%s×%s", s, $2, $1; s=", "}')"
+	echo "$(( ($(date +%s) - start) / 60 )) мин: ожидается удаление"
 	if [ $(( $(date +%s) - start )) -ge "$wait" ]; then
-		while read -r id st; do
+		while IFS=$'\t' read -r id st owner; do
 			pools=$(evo tools call k8s_nodepools --arg cluster_id="$id" --json 2>/dev/null | jq '[.node_pools[]?] | length' 2>/dev/null || echo '?')
-			echo "::error::кластер $name не удалился за $((wait / 60)) мин: состояние $st, групп узлов: $pools — платный остаток; удалите его в консоли Cloud.ru или cleanup_only, строка владельцу"
+			case "$st" in OBJECT_STATUS_UPGRADING|OBJECT_STATUS_RUNNING|OBJECT_STATUS_ERROR|OBJECT_STATUS_DELETING) ;; *) st=other ;; esac
+			echo "::error::k8s cleanup=remaining: кластер $name не удалился за $((wait / 60)) мин: состояние $st, групп узлов: $pools — платный остаток; удалите его в консоли Cloud.ru или cleanup_only, строка владельцу"
 		done <<<"$list"
 		exit 1
 	fi

@@ -23,8 +23,7 @@
 # повторяется без согласия (без --yes: записи нет): ждём already_deleted и
 # existed false (D44, D26) — и для ERASED, и для пропавшего из списка.
 #
-# Лог публичный: ID только маскируются (::add-mask::), печатаются статусы,
-# счётчики и reason; текст ошибок API — через redact.sed и обрезанным.
+# Лог публичный: печатаются счётчики и известные исходы операций.
 #
 # LOG_PREFIX (необязательно) — префикс строк лога, когда несколько вызовов
 # идут параллельно (job cleanup); команды ::add-mask:: и ::error:: идут без
@@ -35,10 +34,10 @@
 #
 # DBAAS_ONCE=true — прогон отменён: одна попытка удаления каждого кластера,
 # без повторов и ожидания (run 147 с повторами до 120 мин не отменялся без
-# force cancel); остаток уберёт cleanup_only. Код 0 — все удаления приняты.
+# force cancel); остаток уберёт cleanup_only. Код 0 — повторное чтение подтвердило исчезновение.
 #
-# Код выхода: 0 — кластеров с этим именем нет; 1 — остались; 3 — не
-# осталось, но повтор удаления ответил не already_deleted.
+# Код выхода: 0 — clean, 1 — remaining, 2 — unknown или неверный вызов,
+# 3 — повтор удаления не подтвердил already_deleted.
 set -euo pipefail
 
 kind=${1:?нужен вид: pg, kafka или redis}
@@ -63,8 +62,12 @@ esac
 	prefix=${name%\*}
 	;;
 esac
-redact_sed="$(dirname "$0")/redact.sed"
-redact() { sed -E -f "$redact_sed"; }
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source-path=SCRIPTDIR source=e2e_cluster_list.sh
+. "$here/e2e_cluster_list.sh"
+unknown() { echo "::error::${kind} cleanup=unknown: список или принадлежность кластера не подтверждены"; exit 2; }
+[ -n "${PROJECT:-}" ] || unknown
+export CLOUDRU_PROJECT_ID=$PROJECT
 say() { printf '%s%s\n' "${LOG_PREFIX:-}" "$*"; }
 command -v evo >/dev/null || {
 	echo "::error::нет evo в PATH — кластеры $name не проверены"
@@ -107,7 +110,7 @@ repeat_deleted() {
 		if [ "$rc" = 0 ] && [ "$st" = already_deleted ] && [ "$ex" = false ]; then
 			say "повтор удаления: already_deleted, existed false"
 		else
-			say "повтор удаления: код $rc, status $st, existed $ex, reason $reason"
+			say "повтор удаления: неверный статус, код $rc"
 			echo "::error::повтор ${kind}_delete удалённого кластера $name — не already_deleted (D44, D26)"
 			bad=1
 		fi
@@ -121,23 +124,22 @@ repeat_deleted() {
 # запуски живы, неизвестно — список считается непрочитанным, удалений нет.
 clusters() {
 	local live='^$'
-	if [ -n "$prefix" ]; then live=$("$(dirname "$0")/e2e_live_runs.sh") || return 1; fi
-	evo tools call "${kind}_list" --json 2>/dev/null |
-		jq -ce --arg n "$name" --arg p "$prefix" --arg live "$live" 'if (.clusters | type) == "array" then [.clusters[] | select(if $p == "" then .name == $n else ((.name // "") | (startswith($p) and (test($live) | not))) end) | {id, status: ((.status // "?") | tostring | ascii_upcase)}] else error("нет clusters") end' 2>/dev/null
+	if [ -n "$prefix" ]; then live=$(E2E_LIVE_TTL=0 "$here/e2e_live_runs.sh") || return 1; fi
+	cluster_list "$kind" "$name" "$live" | jq -ce 'map({id, name, status: (.status | ascii_upcase)})'
 }
 
 # Уборка по префиксу без списка живых запусков не начинается: код 1 сразу, а
 # не 10 мин «список не прочитан» (сбой посреди уборки — как непрочитанный
 # список: повтор).
 if [ -n "$prefix" ]; then
-	"$(dirname "$0")/e2e_live_runs.sh" >/dev/null || exit 1
+	"$here/e2e_live_runs.sh" >/dev/null || unknown
 fi
 
 start=$(date +%s)
 retry_until=$((start + 7200)) # отказы «ещё создаётся» — до 120 мин
 wait_until=0                  # после того как все удаления приняты — 30 мин
 read_ok=0                     # список хоть раз прочитан
-declare -A accepted=()
+declare -A accepted=() refused=()
 declare -A seen=()  # id всех кластеров с этим именем, виденных в списке
 declare -A stuck=() # id кластеров в FAILED: Cloud.ru их не удаляет (DB-21)
 while :; do
@@ -145,18 +147,17 @@ while :; do
 	min=$(((now - start) / 60))
 	if ! list=$(clusters); then
 		say "$min мин: ${kind}_list не прочитан"
+		[ "${DBAAS_ONCE:-}" != true ] || unknown
 		# Ни разу за 10 мин: не сбой API, а нет доступа — ждать 120 мин незачем.
 		[ "$read_ok" = 1 ] || [ "$((now - start))" -lt 600 ] || {
-			echo "::error::${kind}_list не читается 10 мин — кластеры $name не проверены"
-			exit 1
+			unknown
 		}
 	else
 		read_ok=1
 		for id in $(jq -r '.[].id' <<<"$list"); do
-			echo "::add-mask::$id"
 			seen[$id]=1
 		done
-		say "$min мин: кластеров $name: $(jq length <<<"$list"), статусы $(jq -c '[.[].status]' <<<"$list")"
+		say "$min мин: кластеров $name: $(jq length <<<"$list"), активных $(jq '[.[] | select(.status != "ERASED" and .status != "DELETED")] | length' <<<"$list")"
 		list=$(jq -c '[.[] | select(.status != "ERASED" and .status != "DELETED")]' <<<"$list")
 		live=$list
 		for id in "${!stuck[@]}"; do
@@ -165,31 +166,45 @@ while :; do
 		if [ "$(jq length <<<"$live")" = 0 ]; then
 			for id in "${!stuck[@]}"; do unset "seen[$id]"; done
 			if [ "${#stuck[@]}" != 0 ]; then
-				say "кластеров $name нет, кроме FAILED: ${#stuck[@]}"
+				say "cleanup=remaining: кластеров $name нет, кроме FAILED: ${#stuck[@]}"
 				repeat_deleted || true
 				exit 1
 			fi
+			if [ "${#refused[@]}" != 0 ]; then
+				echo "::error::cleanup=remaining: удаление не принято"
+				exit 1
+			fi
 			say "кластеров $name нет (в списке — только ERASED или DELETED, если есть)"
-			repeat_deleted || exit 3
+			repeat_deleted || { say "cleanup=unknown"; exit 3; }
+			say "cleanup=clean"
 			exit 0
 		fi
 		pending=0
-		while read -r id st; do
+		while IFS=$'\t' read -r id st owner; do
 			[ -n "$id" ] || continue
 			case "$st" in DELET*) accepted[$id]=1 ;; esac
 			if [ -n "${accepted[$id]:-}" ] || [ -n "${stuck[$id]:-}" ]; then
 				continue
 			fi
+			if [ -n "$prefix" ]; then
+				current=$(clusters) || unknown
+				jq -e --arg id "$id" --arg n "$owner" 'any(.[]; .id == $id and .name == $n and
+					(.status != "ERASED" and .status != "DELETED"))' <<<"$current" >/dev/null || unknown
+			fi
 			delete_call --yes
 			dst=$(jq -r '.status // "-"' <<<"$ans" 2>/dev/null || echo -)
-			if [ "$rc" = 0 ] && [ "$dst" = deleting ]; then
-				say "удаление ($st): принято"
+			refused[$id]=1
+			if [ "$rc" = 0 ] && { [ "$dst" = deleting ] ||
+				jq -e '.status == "already_deleted" and .existed == false' <<<"$ans" >/dev/null 2>&1; }; then
+				say "удаление: принято"
+				unset "refused[$id]"
 				accepted[$id]=1
 			elif [ "$reason" = NOT_FOUND ]; then
-				say "удаление ($st): кластера уже нет"
+				say "удаление: кластера уже нет"
+				unset "refused[$id]"
 				accepted[$id]=1
 			elif [ "$st" = FAILED ]; then
-				say "удаление ($st): код $rc, reason $reason: $(redact <<<"$text" | cut -c1-300)"
+				say "удаление: код $rc, удаление отклонено"
 				if grep -Eqi 'консол|console|поддержк|support' <<<"$text"; then
 					echo "::error::кластер $name FAILED: Cloud.ru его не удаляет; путь — в ответе evo (D44, реестр DB-21)"
 				else
@@ -197,23 +212,26 @@ while :; do
 				fi
 				stuck[$id]=1
 			elif grep -qi 'force flag' <<<"$text"; then
-				say "удаление ($st): код $rc, reason $reason: $(redact <<<"$text" | cut -c1-300)"
+				say "удаление: код $rc, удаление отклонено"
 				echo "::error::кластер $name FAILED: удалите в консоли Cloud.ru (реестр DB-21)"
 				stuck[$id]=1
 			elif grep -Eqi 'FailedPrecondition|failed to get delete meta|DEPLOYING|still being created' <<<"$text"; then
-				say "удаление ($st): Cloud.ru отказал — кластер ещё создаётся (DB-17, DB-19), повтор через 60 с"
+				say "удаление: Cloud.ru отказал — кластер ещё создаётся (DB-17, DB-19), повтор через 60 с"
 				pending=$((pending + 1))
 			else
-				say "удаление ($st): код $rc, reason $reason: $(redact <<<"$text" | cut -c1-300)"
+				say "удаление: код $rc, удаление отклонено"
 				pending=$((pending + 1))
 			fi
-		done < <(jq -r '.[] | "\(.id) \(.status)"' <<<"$live")
+		done < <(jq -r '.[] | [.id, .status, .name] | @tsv' <<<"$live")
 		if [ "${DBAAS_ONCE:-}" = true ]; then
-			if [ "$pending" = 0 ] && [ "${#stuck[@]}" = 0 ]; then
-				say "прогон отменён: одна попытка — удаление принято, ожидания нет"
+			current=$(clusters) || unknown
+			if [ "$pending" = 0 ] && [ "${#stuck[@]}" = 0 ] && [ "${#refused[@]}" = 0 ] &&
+				jq -e 'all(.[]; .status == "ERASED" or .status == "DELETED")' <<<"$current" >/dev/null; then
+				repeat_deleted || { say "cleanup=unknown"; exit 3; }
+				say "cleanup=clean: одна попытка, исчезновение подтверждено"
 				exit 0
 			fi
-			echo "::error::прогон отменён: одна попытка удаления $name, не принято: $pending, FAILED: ${#stuck[@]} — остаток уберёт cleanup_only"
+			echo "::error::cleanup=remaining: одна попытка удаления, остаток проверит cleanup_only"
 			exit 1
 		fi
 		if [ "$pending" = 0 ] && [ "$wait_until" = 0 ]; then
@@ -223,12 +241,14 @@ while :; do
 	now=$(date +%s)
 	if [ "$wait_until" != 0 ]; then
 		[ "$now" -lt "$wait_until" ] || {
-			echo "::error::кластер $name не удалился за 30 мин после принятого удаления — удалите его в консоли Cloud.ru"
+			[ -n "${list:-}" ] || unknown
+			echo "::error::cleanup=remaining: кластер $name не удалился за 30 мин после принятого удаления — удалите его в консоли Cloud.ru"
 			exit 1
 		}
 	else
 		[ "$now" -lt "$retry_until" ] || {
-			echo "::error::Cloud.ru 120 мин не принимал удаление кластера $name — удалите его в консоли Cloud.ru"
+			[ -n "${list:-}" ] || unknown
+			echo "::error::cleanup=remaining: Cloud.ru 120 мин не принимал удаление кластера $name — удалите его в консоли Cloud.ru"
 			exit 1
 		}
 	fi

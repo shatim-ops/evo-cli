@@ -73,7 +73,7 @@ cat >"$tmp/bin/ssh-keygen" <<'FAKE'
 while [ $# -gt 0 ]; do case $1 in -f) : >"$2"; echo "ssh-ed25519 AAAA evo-probe" >"$2.pub"; shift ;; esac; shift; done
 FAKE
 chmod +x "$tmp/bin/ssh-keygen"
-export PATH="$tmp/bin:$PATH" KEY_ID=k SECRET=s PROJECT=p RUN=r7a1 ZONE=ru.AZ-2 GITHUB_STEP_SUMMARY=/dev/null PROBE_PAUSE=0 PROBE_WAIT_TWICE=1 SWEEP_PAUSE=1 API_RETRY_PAUSE=0
+export PATH="$tmp/bin:$PATH" KEY_ID=k SECRET=s PROJECT=p RUN=r7a1 GITHUB_RUN_NUMBER=7 GITHUB_RUN_ATTEMPT=1 ZONE=ru.AZ-2 GITHUB_STEP_SUMMARY=/dev/null PROBE_PAUSE=0 PROBE_WAIT_TWICE=1 SWEEP_PAUSE=1 API_RETRY_PAUSE=0
 fail=0
 n=0
 RM=https://resource-manager.api.cloud.ru/v1
@@ -97,6 +97,76 @@ SW1="GET /protection-plans?project_id=p&limit=1000;GET /backups?project_id=p&lim
 SW="$SW1$SW1"
 want() { if [ "$2" != "$3" ]; then printf 'FAIL %s\n  got:  %s\n  want: %s\n' "$1" "$2" "$3"; fail=1; fi; }
 calls() { tr '\n' ';' <"$FAKE_DIR/calls"; }
+
+# Значение маски остаётся данными одной команды раннера.
+(
+	# shellcheck source=/dev/null
+	. <(sed -n '/^mask() {/,/^}/p' "$here/cloud-live.sh")
+	mask $'a%\r\nb'
+) >"$tmp/mask"
+want "маска состоит из одной строки" "$(cat "$tmp/mask")" '::add-mask::a%25%0D%0Ab'
+
+# Недопустимый адрес или ID не должен доходить даже до диагностики.
+world
+mkdir "$tmp/transport"
+cat >"$tmp/transport/timeout" <<'STUB'
+#!/usr/bin/env bash
+echo called >>"$FAKE_DIR/connect"
+exit 124
+STUB
+chmod +x "$tmp/transport/timeout"
+for addr in "bad'host" 169.254.169.254 127.0.0.1 2130706433 ::1; do
+	PATH="$tmp/transport:$PATH" "$here/ssh_diag.sh" vm1 "$addr" >/dev/null 2>&1 || true
+done
+PATH="$tmp/transport:$PATH" "$here/ssh_diag.sh" "bad'id" 203.0.113.1 >/dev/null 2>&1 || true
+if [[ -f $FAKE_DIR/connect || -f $FAKE_DIR/evo-calls ]]; then
+	echo "FAIL: диагностика использовала недопустимый адрес или ID"
+	exit 1
+fi
+
+# У ingress только HTTPS и проверенный числовой адрес. DNS, curl и TCP
+# подменены: даже сломанная проверка не выйдет из локального теста.
+python3 - "$here/cloud_endpoint.py" <<'PYTEST'
+import runpy
+import sys
+from unittest.mock import patch
+
+probe = runpy.run_path(sys.argv[1])
+url = "https://app.containers.cloud.ru"
+with patch("socket.getaddrinfo") as lookup, patch("subprocess.run") as request:
+    for invalid in ("http://app.containers.cloud.ru", url + "/tail", url + ":8443",
+                    "https://169.254.169.254", url + "@other.example", "bad'host"):
+        try:
+            probe["container_status"](invalid, "page")
+        except ValueError:
+            continue
+        raise AssertionError("invalid ingress accepted")
+    lookup.assert_not_called()
+    for ip in ("127.0.0.1", "169.254.169.254", "10.0.0.1"):
+        lookup.return_value = [(None, None, None, "", (ip, 443))]
+        try:
+            probe["container_status"](url, "page")
+        except ValueError:
+            continue
+        raise AssertionError("unsafe DNS answer accepted")
+    request.assert_not_called()
+    lookup.return_value = [(None, None, None, "", ("203.0.113.1", 443))]
+    probe["container_status"](url, "page")
+    args = request.call_args.args[0]
+    assert args[1] == "--disable" and args[args.index("--noproxy") + 1] == "*"
+    assert args[args.index("--resolve") + 1] == "app.containers.cloud.ru:443:203.0.113.1"
+    assert args[args.index("--max-redirs") + 1] == "0" and args[-1] == url + "/"
+
+for value in ("postgres://me@169.254.169.254/db", "host=127.0.0.1", "host=bad'quote",
+              "postgres://me@bad'host/db", "2130706433", "host=::1"):
+    try:
+        probe["pg_host"](value)
+    except ValueError:
+        continue
+    raise AssertionError("invalid database host accepted")
+assert probe["pg_host"]("postgresql://me:password@pg.example/db") == "pg.example"
+assert probe["pg_host"]("host=10.10.0.1 port=5432") == "10.10.0.1"
+PYTEST
 
 # Г-11: группа → пять правил и правило с группой-источником → чтение правил
 # списком группы (в карточке группы правил нет — только счётчики, прогон
@@ -228,7 +298,8 @@ printf '#!/bin/sh\ncase "$*" in *status=in_progress*) echo 185 ;; esac\n' >"$tmp
 chmod +x "$tmp/bin/gh"
 echo 'DELETE /security-groups/* 204' >"$FAKE_DIR/http"
 fake_evo_answer list_security_groups 0 0 '{"security_groups":[{"id":"sglive","name":"evo-e2e-ops-r185a1-sg"},{"id":"sgdone","name":"evo-e2e-ops-r184a1-sg"}]}'
-fake_evo_answer list_security_groups 1 0 '{"security_groups":[{"id":"sglive","name":"evo-e2e-ops-r185a1-sg"}]}'
+fake_evo_answer list_security_groups 1 0 '{"security_groups":[{"id":"sglive","name":"evo-e2e-ops-r185a1-sg"},{"id":"sgdone","name":"evo-e2e-ops-r184a1-sg"}]}'
+fake_evo_answer list_security_groups 2 0 '{"security_groups":[{"id":"sglive","name":"evo-e2e-ops-r185a1-sg"}]}'
 rc=0
 GITHUB_REPOSITORY=o/r GH_TOKEN=t E2E_LIVE_TTL=0 "$here/cloud-live.sh" sweep evo-e2e- ops >"$tmp/out" 2>&1 || rc=$?
 want "общая уборка рядом с живым запуском: код" "$rc" 0
@@ -379,7 +450,7 @@ GET /vms/vm1 200 {"id":"vm1","state":"stopped","flavor":{"name":"lowcost10-4-8"}
 POST /vms/vm1/set-power 204
 H
 fake_evo_answer vm_list 0 0 '{"vms":[]}'
-fake_evo_answer list_floating_ips 0 0 '{"floating_ips":[{"id":"f1","name":"fip-evo-e2e-ops-r7a1-g20","state":"active"}]}'
+fake_evo_answer list_floating_ips 0 0 '{"floating_ips":[{"id":"f1","name":"fip-evo-e2e-ops-r7a1-g20","state":"available","available":true}]}'
 fake_evo_answer list_floating_ips 1 0 '{"floating_ips":[]}'
 fake_evo_answer destroy 0 0 '{"status":"deleted"}'
 fake_evo_answer release_floating_ip 0 0 '{"status":"released"}'
@@ -404,7 +475,8 @@ world
 : >"$FAKE_DIR/http"
 fake_evo_answer list_security_groups 0 0 '{"security_groups":[]}'
 fake_evo_answer vm_list 0 0 '{"vms":[{"id":"vm1","name":"evo-e2e-ops-r5a1-g20"}]}'
-fake_evo_answer vm_list 1 0 '{"vms":[]}'
+fake_evo_answer vm_list 1 0 '{"vms":[{"id":"vm1","name":"evo-e2e-ops-r5a1-g20"}]}'
+fake_evo_answer vm_list 2 0 '{"vms":[]}'
 fake_evo_answer destroy 0 0 '{"status":"deleted"}'
 rc=0
 PROBES=g20 GITHUB_REPOSITORY=o/r GH_TOKEN=t E2E_LIVE_TTL=0 "$here/cloud-live.sh" sweep evo-e2e- ops >"$tmp/out" 2>&1 || rc=$?
@@ -427,6 +499,10 @@ g18_world() {
 	fake_evo_answer image_list 0 0 '{"images":[{"id":"img-d","name":"debian-12","min_cpu":1},{"id":"img-22","name":"ubuntu-22.04","min_cpu":1},{"id":"img-24","name":"ubuntu-24.04","min_disk_gb":10},{"id":"img-g","name":"ubuntu-gpu","min_disk_gb":100}]}'
 	fake_evo_answer image_get 0 0 '{"fields":[{"name":"hostname","filled_by":"evo","role":"vm_name"},{"name":"password","filled_by":"evo","role":"password"}]}'
 	fake_evo_answer disk_list 0 0 '{"disks":[{"id":"boot1","name":"evo-e2e-ops-r7a1-g18-boot","bootable":true,"size_gb":10,"attached_to":["evo-e2e-ops-r7a1-g18"]}]}'
+	# После удаления ВМ загрузочный диск исчезает из повторного списка.
+	for i in 1 2; do cp "$FAKE_DIR/disk_list.0.json" "$FAKE_DIR/disk_list.$i.json"; done
+	fake_evo_answer disk_list 3 0 '{"disks":[]}'
+	fake_evo_answer subnet_delete 0 0 '{"status":"deleted"}'
 }
 g18_world
 cat >"$FAKE_DIR/http" <<H
@@ -548,6 +624,8 @@ fake_evo_answer subnet_create 0 1 '{"error":{"reason":"USAGE","message":"cidr з
 # disk_list до пересоздания читают дважды: размер диска и id.
 cp "$FAKE_DIR/disk_list.0.json" "$FAKE_DIR/disk_list.1.json"
 fake_evo_answer disk_list 2 0 '{"disks":[{"id":"boot2","name":"auto","bootable":true,"size_gb":10,"attached_to":["evo-e2e-ops-r7a1-g18"]},{"id":"boot1","name":"old-boot","bootable":true,"attached_to":[]}]}'
+cp "$FAKE_DIR/disk_list.2.json" "$FAKE_DIR/disk_list.3.json"
+fake_evo_answer disk_list 4 0 '{"disks":[]}'
 fake_evo_answer disk_delete 0 0 '{"status":"deleted"}'
 cat >"$FAKE_DIR/http" <<H
 POST /vms/vm1/rebuild 200 {"id":"vm1"}
@@ -576,6 +654,7 @@ grep -q 'Г-18: подсеть.*USAGE' "$tmp/out" || { echo "FAIL: Г-18: отк
 # Подсеть пробы — вид уборки области: остаток находится и удаляется.
 g18_world
 fake_evo_answer provision 0 1 '{"error":{"reason":"API_ERROR","message":"boom"}}'
+for i in 0 1 2; do fake_evo_answer disk_list "$i" 0 '{"disks":[]}'; done
 fake_evo_answer list_subnets 0 0 '{"subnets":[{"id":"snleft","name":"evo-e2e-ops-r7a1-g18-sn"},{"id":"snother","name":"default"}]}'
 fake_evo_answer list_subnets 1 0 '{"subnets":[{"id":"snother","name":"default"}]}'
 fake_evo_answer subnet_delete 0 0 '{"status":"deleted"}'
@@ -1188,7 +1267,7 @@ rc=0
 K8S_CLUSTER_ID=c1 K8S_UPGRADE_TO=v1.36.3 K8S_SETTLE=0 "$here/cloud-live.sh" k8schange >"$tmp/out" 2>&1 || rc=$?
 want "Г-12, версий в карточке нет: код" "$rc" 0
 want "Г-12, версий в карточке нет: обновлений не слали" "$(grep -c ':upgrade$' "$FAKE_DIR/calls" || true)" 0
-want "Г-12, версий в карточке нет: масштаб до 0 и удаление последней группы" "$(grep -c "^PATCH $P\$\|^DELETE $P\$" "$FAKE_DIR/calls" | tr -d ' ')" 5
+want "Г-12, версий в карточке нет: масштаб до 0 и удаление последней группы" "$(grep -Ec "^(PATCH|DELETE) $P\$" "$FAKE_DIR/calls" | tr -d ' ')" 5
 for s in 'Г-12: обновление версии кластера.*не покрыто.*карточка не называет версий обновления: \[\], upgradeAvailable=false; каталог: v1.36.3' \
 	'Г-12: обновление версии группы.*не покрыто.*версия кластера не обновлена' \
 	'повтор сразу: отказ HTTP 400, машинный код: 9 (FAILED_PRECONDITION)' \
@@ -1346,7 +1425,8 @@ DELETE $RM/tags/t1[?]* 200 {}
 H
 rc=0
 PROBE_WAIT=1 PROBES="g17 g17nonames" "$here/cloud-live.sh" ops >"$tmp/out" 2>&1 || rc=$?
-want "Г-17, список слеп: код" "$rc" 0
+want "Г-17, список слеп: код" "$rc" 1
+grep -q 'tag: unknown' "$tmp/out" || { echo "FAIL: потеря списка тегов не обнаружена"; fail=1; }
 for s in '::warning::Г-17: список тегов не показывает созданный тег: уборка по списку слепа' 'Г-17: чтение тега.*список уборки показывает созданный тег: нет' 'Г-17: удаление тега, назначенного диску.*тегов с ключом пробы в «Менеджере»: не установлено'; do
 	grep -q "$s" "$tmp/out" || { echo "FAIL: Г-17, список слеп: нет строки «$s»"; grep 'Г-17' "$tmp/out" | sed 's/^/  | /'; fail=1; }
 done
@@ -1365,14 +1445,14 @@ rc=0
 PROBES="" "$here/cloud-live.sh" ops >"$tmp/out" 2>&1 || rc=$?
 want "уборка тега: код" "$rc" 0
 want "уборка тега: удалён только тег пробы" "$(grep '^DELETE' "$FAKE_DIR/calls" | tr '\n' ';')" "DELETE $RM/tags/tleft?projectId=p;"
-# Проект без тегов отвечает объектом без поля tags — это пустой список, а
-# не «не прочитан»: уборка зелёная. Ответ не объект — не прочитан.
+# Без массива tags отсутствие тегов не подтверждено.
 world
 echo "GET $RM/tags[?]* 200 {}" >"$FAKE_DIR/http"
 fake_evo_answer list_security_groups 0 0 '{"security_groups":[]}'
 rc=0
 PROBES="" "$here/cloud-live.sh" ops >"$tmp/out" 2>&1 || rc=$?
-want "уборка тега, ответ без tags: код" "$rc" 0
+want "уборка тега, ответ без tags: код" "$rc" 1
+grep -q 'tag: unknown' "$tmp/out" || { echo "FAIL: отсутствие tags не обнаружено"; fail=1; }
 world
 echo "GET $RM/tags[?]* 200 []" >"$FAKE_DIR/http"
 fake_evo_answer list_security_groups 0 0 '{"security_groups":[]}'

@@ -452,8 +452,6 @@ jobs:
           ip=$(jq -r '.deployments[0].vm_ip // empty' .evo/state.json)
           sg=$(jq -r '.deployments[0].security_group_id // empty' .evo/state.json)
           [ -n "$vid" ] && [ -n "$ip" ] || { echo "в state нет ВМ — SSH не диагностируется"; exit 0; }
-          echo "::add-mask::$vid"
-          echo "::add-mask::$ip"
           "$GITHUB_WORKSPACE/.github/scripts/ssh_diag.sh" "$vid" "$ip" "$sg"
 
       # Те же факты у ВМ с рабочим SSH — для сравнения с провалом (строка
@@ -466,8 +464,6 @@ jobs:
           ip=$(jq -r '.deployments[0].vm_ip // empty' .evo/state.json)
           sg=$(jq -r '.deployments[0].security_group_id // empty' .evo/state.json)
           [ -n "$vid" ] && [ -n "$ip" ] || exit 0
-          echo "::add-mask::$vid"
-          echo "::add-mask::$ip"
           "$GITHUB_WORKSPACE/.github/scripts/ssh_diag.sh" "$vid" "$ip" "$sg"
 
       - name: Группа и правила deploy в state
@@ -475,12 +471,18 @@ jobs:
         # их удаления ниже опирается на SG_ID
         if: always() && hashFiles('e2e-app/.evo/state.json') != ''
         working-directory: e2e-app
+        env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
+          "$GITHUB_WORKSPACE/.github/scripts/e2e_rules_sweep.sh" record <.evo/state.json
           sg=$(jq -r '.deployments[0].security_group_id // empty' .evo/state.json)
           printf '%s' "$sg" | grep -Eq '^[A-Za-z0-9-]{1,64}$' || { echo "::error::нет security_group_id в state"; exit 1; }
           echo "::add-mask::$sg"
           ip=$(jq -r '.deployments[0].vm_ip // empty' .evo/state.json)
-          [ -z "$ip" ] || echo "::add-mask::$ip"
+          if [ -n "$ip" ]; then
+            python3 "$GITHUB_WORKSPACE/.github/scripts/cloud_endpoint.py" ipv4 "$ip"
+            echo "::add-mask::$ip"
+          fi
           echo "SG_ID=$sg" >> "$GITHUB_ENV"
           echo "OPENED=$(jq '.deployments[0].opened_rules // [] | length' .evo/state.json)" >> "$GITHUB_ENV"
           jq '.deployments[0] | {security_group_ports, opened_rules: (.opened_rules | length)}' .evo/state.json
@@ -490,7 +492,8 @@ jobs:
         run: |
           evo verify 2>&1 | sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed"
           ip=$(jq -r '.deployments[0].vm_ip' .evo/state.json)
-          curl -fsS --max-time 15 "http://$ip:$PORT/" | grep -qi nginx
+          python3 "$GITHUB_WORKSPACE/.github/scripts/cloud_endpoint.py" ipv4 "$ip"
+          curl --disable --noproxy '*' --proto '=http' -fs --max-time 15 -- "http://$ip:$PORT/" | grep -qi nginx
 
       - name: logs -f дольше 120 с, Ctrl-C → 130
         working-directory: e2e-app
@@ -510,58 +513,44 @@ jobs:
           for _ in 1 2; do evo destroy --yes 2>&1 | sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed" && break; sleep 30; done
           jq -e '.deployments | length == 0' .evo/state.json
 
-      # Страховка: ВМ evo-e2e-app-$RUN и её floating IP («fip-evo-e2e-app-$RUN-…») не
-      # должны пережить прогон, даже если state потерян (15.10.2026 ВМ
-      # зависла в creating, destroy сдался, раннер унёс state — ВМ и FIP
-      # остались платными). Ищет по имени в проекте, удаляет, при остатке —
-      # ошибка с ID, чтобы удалить вручную.
       - name: Сирот evo-e2e-app-<прогон> нет (всегда)
         if: always()
+        env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
-          cd e2e-app 2>/dev/null || { echo "проект не создан"; exit 0; }
-          vms() { evo tools call vm_list --json | jq -r --arg n "evo-e2e-app-$RUN" '[.vms[]? | select(.name==$n) | .id] | join(" ")'; }
-          for i in 1 2 3 4 5 6; do
-            ids=$(vms)
-            [ -z "$ids" ] && break
-            for id in $ids; do echo "::add-mask::$id"; done
-            echo "осталась ВМ evo-e2e-app-$RUN — удаляю (попытка $i)"
-            for id in $ids; do
-              evo --yes tools call destroy --arg vm_id="$id" --json 2>&1 | jq -c "{status, error: ((.error // null) | tostring)}" 2>/dev/null | sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed" | cut -c1-260 || true
-            done
-            sleep 60
-          done
-          for id in $(evo tools call list_floating_ips --json |
-            jq -r --arg p "fip-evo-e2e-app-$RUN-" '.floating_ips[]? | select(((.name // "") | startswith($p)) and .available) | .id'); do
-            echo "::add-mask::$id"
-            echo "освобождаю floating IP"
-            evo --yes tools call release_floating_ip --arg id="$id" --json 2>&1 | jq -c "{status, error: ((.error // null) | tostring)}" 2>/dev/null | sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed" | cut -c1-260 || true
-          done
-          left=$(vms)
-          [ -z "$left" ] || { echo "::error::после прогона осталась ВМ evo-e2e-app-$RUN ($left) — удалите её в консоли Cloud.ru"; exit 1; }
+          if [ -d e2e-app ]; then cd e2e-app; fi
+          "$GITHUB_WORKSPACE"/.github/scripts/cloud-live.sh sweep "evo-e2e-app-$RUN" cleanupcore
 
-      # Загрузочный диск ВМ (evo-e2e-app-$RUN-boot) после destroy: DELETE ВМ идёт
-      # без delete_attachments, а документация говорит, что диски можно
-      # оставить и они оплачиваются (реестр CMP-11). Только чтение: диск не
-      # удаляется. Диск в deleting ждём до 3 мин; ошибка API — предупреждение,
-      # не провал; провал — если после destroy остался диск без ВМ.
+      # disk_list читает все страницы Compute и требует HTTP 200 на каждой.
+      # Проверяем границу номера попытки и повторяем пустой список независимо.
       - name: Дисков evo-e2e-app-<прогон> без ВМ нет (всегда)
         if: always()
+        env:
+          CLOUDRU_PROJECT_ID: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
-          [ -d e2e-app ] || { echo "проект не создан"; exit 0; }
-          cd e2e-app
+          disks() {
+            evo tools call disk_list --json 2>/dev/null |
+              jq -sce --arg p "evo-e2e-app-$RUN" '
+                if length != 1 then error("response") else .[0] end |
+                if (has("partial") and .partial != false) or (has("total") and .total != (.disks | length)) or
+                  ((.next_page_token // .nextPageToken // "") != "")
+                then error("partial") else .disks end |
+                if type != "array" or any(.[];
+                  (.name | type != "string") or (.id | type != "string" or length == 0) or
+                  (.state | type != "string")) or length != (unique_by(.id) | length)
+                then error("disks") else [.[] | select(.name == $p or (.name | startswith($p + "-")))] end' 2>/dev/null
+          }
+          unknown() { echo "::error::disk cleanup=unknown: полный список дисков не подтверждён"; exit 2; }
           for i in 1 2 3 4 5 6 7; do
-            if ! out=$(evo tools call disk_list --json 2>/dev/null); then
-              echo "::warning::disk_list не прочитан — проверка дисков пропущена"; exit 0
+            left=$(disks) || unknown
+            if [ "$left" = "[]" ]; then
+              left=$(disks) || unknown
+              [ "$left" != "[]" ] || { echo "disk cleanup=clean"; exit 0; }
             fi
-            left=$(jq -c --arg p "evo-e2e-app-$RUN" '[.disks[]? | select(((.name // "") | startswith($p)) and (((.attached_to // []) | length) == 0)) | {name, state, size_gb}]' <<<"$out") ||
-              { echo "::warning::ответ disk_list не разобран — проверка дисков пропущена"; exit 0; }
-            [ "$left" = "[]" ] && { echo "дисков evo-e2e-app-$RUN без ВМ нет"; exit 0; }
-            [ "$(jq '[.[] | select(.state != "deleting")] | length' <<<"$left")" = 0 ] || break
-            echo "диск ещё удаляется (попытка $i): $left"
-            sleep 30
+            jq -e 'all(.[]; .state == "deleting")' <<<"$left" >/dev/null || break
+            [ "$i" = 7 ] || sleep 30
           done
-          echo "диски без ВМ: $left"
-          echo "::error::после destroy остался диск evo-e2e-app-$RUN без ВМ — он оплачивается (CMP-11); удалите его в консоли Cloud.ru или 'evo disk delete'"
+          echo "::error::disk cleanup=remaining: после destroy остались диски прогона ($(jq length <<<"$left"))"
           exit 1
 
       # deploy открыл правило «evo:» для порта приложения — после destroy его
@@ -574,6 +563,13 @@ jobs:
           BEFORE: ${{ runner.temp }}/sg-before.json
         run: |
           "$GITHUB_WORKSPACE/.github/scripts/e2e_port_rule.sh"
+      - name: Уборка записанных правил deploy
+        if: always() && env.SG_ID != ''
+        env:
+          KEY_ID: ${{ secrets.CLOUDRU_KEY_ID }}
+          SECRET: ${{ secrets.CLOUDRU_SECRET }}
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
+        run: .github/scripts/e2e_rules_sweep.sh own
       - name: каталог ответов (без сырого файла)
         if: always()
         uses: ./.github/actions/answers
@@ -864,8 +860,15 @@ jobs:
           sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed" "$RUNNER_TEMP/vm.err" | cut -c1-400
           id=$(jq -r '.vm_id // empty' "$RUNNER_TEMP/vm.json")
           ip=$(jq -r '.vm_ip // empty' "$RUNNER_TEMP/vm.json")
-          if [ -n "$id" ]; then echo "::add-mask::$id"; echo "VM_ID=$id" >> "$GITHUB_ENV"; fi
-          if [ -n "$ip" ]; then echo "::add-mask::$ip"; fi
+          if [ -n "$id" ]; then
+            [[ $id =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$ ]] || exit 1
+            echo "::add-mask::$id"
+            echo "VM_ID=$id" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$ip" ]; then
+            python3 "$GITHUB_WORKSPACE/.github/scripts/cloud_endpoint.py" ipv4 "$ip"
+            echo "::add-mask::$ip"
+          fi
           jq '{status, ssh_user, disk_gb, ports: (.ports.opened // null), warning, error}' "$RUNNER_TEMP/vm.json"
           if [ "$AVAILABLE" != true ]; then
             # отказ до создания: код 4, ВМ нет
@@ -875,7 +878,9 @@ jobs:
           fi
           if [ "$rc" != 0 ] || [ -z "$ip" ]; then echo "::error::vm create: код $rc"; exit 1; fi
           echo "VM_IP=$ip" >> "$GITHUB_ENV"
-          echo "SSH_USER=$(jq -r .ssh_user "$RUNNER_TEMP/vm.json")" >> "$GITHUB_ENV"
+          user=$(jq -er '.ssh_user | strings' "$RUNNER_TEMP/vm.json")
+          [[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || exit 1
+          echo "SSH_USER=$user" >> "$GITHUB_ENV"
           jq -e '.ports.opened | length == 1' "$RUNNER_TEMP/vm.json" >/dev/null ||
             jq -e '.ports.already_open | length == 1' "$RUNNER_TEMP/vm.json" >/dev/null ||
             { echo "::error::порт $PORT не открыт"; exit 1; }
@@ -911,7 +916,7 @@ jobs:
           for _ in $(seq 1 40); do
             if ssh -i .evo/id_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
                 -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" -o ConnectTimeout=10 \
-                "$SSH_USER@$VM_IP" 'cat /etc/os-release' > "$RUNNER_TEMP/os-release" 2> "$RUNNER_TEMP/ssh.err"; then
+                -- "$SSH_USER@$VM_IP" 'cat /etc/os-release' > "$RUNNER_TEMP/os-release" 2> "$RUNNER_TEMP/ssh.err"; then
               grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' "$RUNNER_TEMP/os-release"
               grep -Eiq "^ID=\"?$OS_ID" "$RUNNER_TEMP/os-release" ||
                 { echo "::error::в os-release не $OS_ID"; exit 1; }
@@ -986,9 +991,8 @@ jobs:
   # и ни одно, пока идёт прогон
   # (есть ВМ evo-e2e-*): описание «evo: …» ставит любой evo deploy/vm create,
   # и правило ВМ пользователя иначе не отличить (e2e_rules_sweep.sh).
-  # Кластеры — по префиксу evo-e2e-: имена всех прогонов (с суффиксом RUN) и
-  # старые без него (evo-e2e-pg2, evo-e2e-kafka…); проект общий: у внешнего
-  # аудитора — audit-*. ID и IP маскируются.
+  # Метка прогона и попытки отличает свой кластер от постороннего.
+  # При недоказанной принадлежности остаток требует проверки владельца.
   cleanup:
     environment: cloud-e2e
     if: ${{ inputs.cleanup_only }}
@@ -1060,7 +1064,7 @@ jobs:
       # обычный остаток.
       - name: ВМ пробы цены Г-20
         run: |
-          kept=$(evo tools call vm_list --json | jq -c '[.vms[]? | select((.name // "") | test("^evo-e2e-.*-g20$")) | {name, state: (.state // .status)}]')
+          kept=$(evo tools call vm_list --json | jq -es 'select(length == 1) | .[0].vms | arrays | map(select(.name | test("^evo-e2e-.*-g20$"))) | length')
           echo "ВМ пробы цены: $kept"
           case " ${PROBES:-} " in
           *" g20 "*)
@@ -1070,59 +1074,29 @@ jobs:
               sed -E -f .github/scripts/redact.sed | head -40
             ;;
           *)
-            [ "$(jq length <<<"$kept")" = 0 ] ||
+            [ "$kept" = 0 ] ||
               echo "::warning::ВМ пробы цены ждёт чтения потребления: её, её диск и адрес уборка не трогает. Удалить — cleanup_only со словом g20 во входе probes"
             ;;
           esac
 
       - name: ВМ evo-e2e-*
-        run: |
-          redact() { sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed"; }
-          # Только ВМ завершённых запусков (e2e_live_runs.sh): список живых
-          # читается перед каждым списком ВМ; не прочитан — шаг падает.
-          vms() { evo tools call vm_list --json | jq -c --arg live "$live" '[.vms[]? | select((.name // "") | (startswith("evo-e2e-") and (test($live) | not))) | {id, name, state: (.state // .status)}]'; }
-          for i in $(seq 1 15); do
-            live=$(.github/scripts/e2e_live_runs.sh)
-            list=$(vms)
-            for id in $(jq -r '.[].id' <<<"$list"); do echo "::add-mask::$id"; done
-            jq -c '[.[] | {name, state}]' <<<"$list"
-            [ "$(jq length <<<"$list")" = 0 ] && { echo "ВМ evo-e2e-* нет"; exit 0; }
-            for id in $(jq -r '.[].id' <<<"$list"); do
-              evo --yes tools call destroy --arg vm_id="$id" --json 2>&1 |
-                jq -c '{status, error: ((.error // null) | if . == null then null else tostring end), message: ((.message // null) | if . == null then null else tostring end)}' 2>/dev/null | redact | cut -c1-560 || true
-            done
-            echo "попытка $i: жду 60 с"
-            sleep 60
-          done
-          echo "::error::ВМ evo-e2e-* не удалились за 15 минут"
-          exit 1
+        env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
+        run: .github/scripts/cloud-live.sh sweep evo-e2e- cleanupvm
 
       - name: Кластеры Kubernetes evo-e2e-*
         if: always()
-        run: |
-          # Только кластеры завершённых запусков (e2e_live_runs.sh).
-          done_ids() { jq -r --arg live "$live" '.clusters[]? | select((.name // "") | (startswith("evo-e2e-") and (test($live) | not))) | .id'; }
-          live=$(.github/scripts/e2e_live_runs.sh)
-          ids=$(evo tools call k8s_list --json | done_ids)
-          [ -n "$ids" ] || { echo "кластеров evo-e2e-* завершённых запусков нет"; exit 0; }
-          for id in $ids; do
-            echo "::add-mask::$id"
-            evo --json --yes k8s delete "$id" | jq -c '{status}' || true
-          done
-          for _ in $(seq 1 30); do
-            live=$(.github/scripts/e2e_live_runs.sh)
-            left=$(evo tools call k8s_list --json | done_ids)
-            [ -z "$left" ] && { echo "кластеры удалены"; exit 0; }
-            sleep 60
-          done
-          echo "::error::кластеры Kubernetes evo-e2e-* не удалились за 30 минут"
-          exit 1
+        env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
+        run: .github/scripts/k8s-delete.sh 'evo-e2e-*'
 
       # Три вида параллельно: подряд отказы «ещё создаётся» (до 120 мин на
       # каждый) не уложились бы в таймаут job. Строки лога с префиксом вида,
       # ::add-mask:: и ::error:: — без него.
       - name: Кластеры DBaaS evo-e2e-*
         if: always()
+        env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           pids=()
           for k in pg kafka redis; do
@@ -1135,23 +1109,9 @@ jobs:
 
       - name: Floating IP fip-evo-e2e-*
         if: always()
-        run: |
-          # Только адреса завершённых запусков (e2e_live_runs.sh).
-          live=$(.github/scripts/e2e_live_runs.sh)
-          for id in $(evo tools call list_floating_ips --json |
-            jq -r --arg live "$live" '.floating_ips[]? | select(((.name // "") | (startswith("fip-evo-e2e-") and (test($live) | not))) and .available) | .id'); do
-            echo "::add-mask::$id"
-            echo "освобождаю floating IP"
-            evo --yes tools call release_floating_ip --arg id="$id" --json | jq -c '{status}' || true
-          done
-          live=$(.github/scripts/e2e_live_runs.sh)
-          fips=$(evo tools call list_floating_ips --json | jq -c --arg live "$live" '[.floating_ips[]? | select((.name // "") | (startswith("fip-evo-e2e-") and (test($live) | not)))]')
-          left=$(jq '[.[] | select(.state != "error_deleting")] | length' <<<"$fips")
-          stuck=$(jq '[.[] | select(.state == "error_deleting")] | length' <<<"$fips")
-          echo "FIP fip-evo-e2e-* осталось: $left, в error_deleting: $stuck"
-          # error_deleting через API не снять: повторное удаление — 422 (реестр NET-7).
-          [ "$stuck" = 0 ] || echo "::warning::FIP fip-evo-e2e-* в error_deleting ($stuck): через API не удаляется — уберите в консоли Cloud.ru или через поддержку"
-          [ "$left" = 0 ] || { echo "::error::остались FIP fip-evo-e2e-*"; exit 1; }
+        env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
+        run: .github/scripts/cloud-live.sh sweep evo-e2e- cleanupfip
 
       # Именованные ресурсы завершённых запусков, включая диски и образы.
       # Сетевые маршруты и тестовую группу с правилами убирает сам net
@@ -1173,14 +1133,15 @@ jobs:
       - name: Диски evo-* без ВМ (только отчёт)
         if: always()
         run: |
-          if ! out=$(evo tools call disk_list --json 2>/dev/null); then
-            echo "::warning::disk_list не прочитан"; exit 0
+          if ! left=$(evo tools call disk_list --json 2>/dev/null | jq -es '
+            select(length == 1) | .[0].disks | arrays
+            | select(all(.[]; (.name | type) == "string" and ((has("attached_to") | not) or (.attached_to | type == "array"))))
+            | map(select((.name | startswith("evo-")) and ((.attached_to | length) == 0))) | length'); then
+            echo "::error::Диски без ВМ: unknown"
+            exit 1
           fi
-          left=$(jq -c '[.disks[]? | select(((.name // "") | startswith("evo-")) and (((.attached_to // []) | length) == 0)) | {name, state, size_gb}]' <<<"$out" 2>/dev/null) ||
-            { echo "::warning::ответ disk_list не разобран"; exit 0; }
-          if [ "$left" = "[]" ]; then echo "дисков evo-* без ВМ нет"; exit 0; fi
-          echo "диски evo-* без ВМ: $left"
-          echo "::warning::в проекте есть диски evo-* без ВМ — они оплачиваются; удалите ненужные ('evo disk delete' или консоль Cloud.ru)"
+          echo "Дисков evo-* без ВМ: $left"
+          [ "$left" = 0 ] || echo "::warning::Принадлежность дисков требует сверки владельцем"
 
       # Правило «evo:» снимается, только если в его группе нет интерфейсов
       # (e2e_rules_sweep.sh).
@@ -1563,6 +1524,7 @@ jobs:
       - name: Удаление кластера (всегда)
         if: always()
         env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
           # Отмена прогона — одна попытка удаления, без ожидания.
           K8S_DEL_ONCE: ${{ job.status == 'cancelled' }}
           K8S_DEL_WAIT: ${{ contains(format(' {0} ', inputs.probes), ' g12 ') && '4200' || '1800' }}
@@ -1755,12 +1717,15 @@ jobs:
       - name: Откуда доступен кластер (DB-5)
         if: contains(format(' {0} ', inputs.probes), ' access ')
         env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
           IMAGE: ${{ inputs.image || 'ubuntu-22.04' }}
           FLAVOR: ${{ inputs.flavor || 'lowcost10-2-4' }}
         run: PG_CLUSTER_ID="$CLUSTER_ID" PG_SUBNET_ID="$SUBNET_ID" .github/scripts/cloud-live.sh pgnet
 
       - name: Уборка pgnet (страховка)
         if: always() && contains(format(' {0} ', inputs.probes), ' access ')
+        env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: .github/scripts/cloud-live.sh sweep "evo-e2e-pgnet-$(printf '%s' "$RUN" | tr -cd 'a-z0-9' | cut -c1-16)" pgnet
 
       # Пароль — из букв и цифр с заглавной, строчной, цифрой и спецсимволом
@@ -1918,6 +1883,7 @@ jobs:
       - name: Удаление кластера (всегда)
         if: always()
         env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
           # Отмена прогона — одна попытка удаления (dbaas-delete.sh).
           DBAAS_ONCE: ${{ job.status == 'cancelled' }}
         run: .github/scripts/dbaas-delete.sh "$KIND" "$CLUSTER"
@@ -1942,6 +1908,8 @@ jobs:
       # остаток кластера.
       - name: Расписание копий @daily и */5 (P45, проба)
         if: ${{ !cancelled() && contains(format(' {0} ', inputs.probes), ' p45 ') }}
+        env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: .github/scripts/pg-schedule-probe.sh
       - name: каталог ответов (без сырого файла)
         if: always()
@@ -2116,6 +2084,7 @@ jobs:
       - name: Удаление кластера (всегда)
         if: always()
         env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
           # Отмена прогона — одна попытка удаления (dbaas-delete.sh).
           DBAAS_ONCE: ${{ job.status == 'cancelled' }}
         run: .github/scripts/dbaas-delete.sh "$KIND" "$CLUSTER"
@@ -2290,6 +2259,7 @@ jobs:
       - name: Удаление кластера (всегда)
         if: always()
         env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
           # Отмена прогона — одна попытка удаления (dbaas-delete.sh).
           DBAAS_ONCE: ${{ job.status == 'cancelled' }}
         run: .github/scripts/dbaas-delete.sh "$KIND" "$CLUSTER"
@@ -2395,6 +2365,7 @@ jobs:
       - name: Удаление кластера (всегда)
         if: always()
         env:
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
           # Отмена прогона — одна попытка удаления (dbaas-delete.sh).
           DBAAS_ONCE: ${{ job.status == 'cancelled' }}
         run: .github/scripts/dbaas-delete.sh redis "$CLUSTER"

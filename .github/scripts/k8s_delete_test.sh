@@ -12,7 +12,7 @@ trap 'rm -rf "$work"' EXIT
 # shellcheck source-path=SCRIPTDIR source=fake_evo.sh
 . "$here/fake_evo.sh"
 fake_evo_install "$work/bin"
-export PATH="$work/bin:$PATH" K8S_DEL_POLL=0 RUNNER_TEMP="$work"
+export PATH="$work/bin:$PATH" K8S_DEL_POLL=0 RUNNER_TEMP="$work" PROJECT=p GITHUB_RUN_NUMBER=7 GITHUB_RUN_ATTEMPT=1
 fail=0
 n=0
 N=evo-e2e-k8s-r7a1
@@ -72,8 +72,38 @@ fake_evo_answer k8s_list 0 0 "$(cl OBJECT_STATUS_RUNNING)"
 fake_evo_answer k8s_delete 0 0 '{"status":"deleting"}'
 rc=0
 K8S_DEL_ONCE=true "$here/k8s-delete.sh" "$N" >"$work/out" 2>&1 || rc=$?
-want "отмена: код" "$rc" 0
-want "отмена: чтений списка" "$(grep -c '^k8s_list' "$FAKE_DIR/evo-calls")" 1
+want "отмена: видимый кластер — код" "$rc" 1
+grep -q remaining "$work/out" || { echo "FAIL: нет remaining"; fail=1; }
+want "отмена: чтений списка" "$(grep -c '^k8s_list' "$FAKE_DIR/evo-calls")" 2
+
+fresh
+fake_evo_answer k8s_list 0 0 "$(cl OBJECT_STATUS_UPGRADING)"
+fake_evo_answer k8s_list 1 0 "$(cl OBJECT_STATUS_UPGRADING)"
+fake_evo_answer k8s_delete 0 5 '{"error":{"reason":"API_ERROR"}}'
+rc=0
+K8S_DEL_ONCE=true "$here/k8s-delete.sh" "$N" >"$work/out" 2>&1 || rc=$?
+want "обновление при отмене" "$rc" 1
+want "один отказ" "$(dels)" 1
+grep -q remaining "$work/out" || { echo "FAIL: обновление не отмечено remaining"; fail=1; }
+
+fresh
+fake_evo_answer k8s_list 0 0 "$(cl OBJECT_STATUS_RUNNING)"
+fake_evo_answer k8s_list 1 0 "$none"
+fake_evo_answer k8s_delete 0 0 '{"status":"deleting"}'
+rc=0
+K8S_DEL_ONCE=true "$here/k8s-delete.sh" "$N" >"$work/out" 2>&1 || rc=$?
+want "отмена: исчезновение доказано" "$rc" 0
+grep -q clean "$work/out" || { echo "FAIL: нет clean"; fail=1; }
+
+for bad in '{}' 'null' '{"clusters":[],"partial":true}' '{"clusters":[],"total":2}' '{"clusters":[{}]}' '{"clusters":null}'; do
+	fresh
+	fake_evo_answer k8s_list 0 0 "$bad"
+	rc=0
+	K8S_DEL_ONCE=true "$here/k8s-delete.sh" "$N" >"$work/out" 2>&1 || rc=$?
+	want "список не проверен" "$rc" 2
+	want "неизвестный список: удалений" "$(dels)" 0
+	grep -q unknown "$work/out" || { echo "FAIL: нет unknown"; fail=1; }
+done
 
 # Кластера нет — код 0, удалений нет; чужое имя — отказ.
 fresh
@@ -85,6 +115,46 @@ want "кластера нет: попыток" "$(dels)" 0
 rc=0
 "$here/k8s-delete.sh" prod-cluster >"$work/out" 2>&1 || rc=$?
 want "чужое имя: код" "$rc" 2
+
+fresh
+fake_evo_answer k8s_list 0 0 "$(cl OBJECT_STATUS_RUNNING)"
+rc=0
+CLUSTER_ID=another K8S_DEL_ONCE=true "$here/k8s-delete.sh" "$N" >"$work/out" 2>&1 || rc=$?
+want "имя у другого ID" "$rc" 2
+want "чужой ID: удалений" "$(dels)" 0
+
+fresh
+fake_evo_answer k8s_list 0 0 "$(cl OBJECT_STATUS_RUNNING | jq '.clusters[0].project_id="other"')"
+rc=0
+K8S_DEL_ONCE=true "$here/k8s-delete.sh" "$N" >"$work/out" 2>&1 || rc=$?
+want "чужой проект" "$rc" 2
+want "чужой проект: удалений" "$(dels)" 0
+
+fresh
+fake_evo_answer k8s_list 0 0 "$(cl OBJECT_STATUS_UPGRADING)"
+fake_evo_answer k8s_list 1 0 "$none"
+fake_evo_answer k8s_delete 0 5 '{"error":{"reason":"API_ERROR"}}'
+rc=0
+"$here/k8s-delete.sh" "$N" >"$work/out" 2>&1 || rc=$?
+want "список опустел после отказа" "$rc" 1
+want "список опустел: попыток" "$(dels)" 1
+
+# Список живых запусков меняется между выбором кластера и подтверждением.
+cat >"$work/bin/gh" <<'FAKE'
+#!/bin/sh
+case "$*" in *status=queued*)
+	[ ! -f "$FAKE_DIR/listed" ] || echo 7
+	touch "$FAKE_DIR/listed"
+	;;
+esac
+FAKE
+chmod +x "$work/bin/gh"
+fresh
+fake_evo_answer k8s_list 0 0 "$(cl OBJECT_STATUS_RUNNING)"
+rc=0
+GITHUB_REPOSITORY=o/r K8S_DEL_ONCE=true "$here/k8s-delete.sh" 'evo-e2e-*' >"$work/out" 2>&1 || rc=$?
+want "запуск стал живым" "$rc" 2
+want "живой запуск: удалений" "$(dels)" 0
 
 [ "$fail" = 0 ] && echo "k8s-delete: ok"
 exit "$fail"

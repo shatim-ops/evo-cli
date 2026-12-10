@@ -27,7 +27,15 @@ while [ $# -gt 0 ]; do case $1 in -o) out=$2; shift ;; -X) method=$2; shift ;; @
 echo "$method $url" >> "$FAKE_DIR/calls"
 case "$url" in
   */auth/token) printf '{"access_token":"tok"}' ;;
-  */rules/*) printf 204 ;;
+  */rules/*)
+    printf '%s' "${DELETE_CODE:-204}"
+    if [[ ${DELETE_CODE:-204} == 2?? && ${KEEP_RULE:-} != true ]]; then
+      list="$FAKE_DIR/list_security_groups.0.json"
+      if [ -n "${AFTER_DELETE_JSON:-}" ]; then printf '%s\n' "$AFTER_DELETE_JSON" >"$list"; else
+        jq --arg id "${url##*/}" '.security_groups[].rules |= map(select(.id != $id))' "$list" >"$list.new" && mv "$list.new" "$list"
+      fi
+    fi
+    ;;
   */security-groups/sg-free) printf '{"id":"sg-free","has_interfaces":false}' > "$out"; printf 200 ;;
   */security-groups/sg-used) printf '{"id":"sg-used","has_interfaces":true}' > "$out"; printf 200 ;;
   */security-groups/sg-err) printf '{"message":"boom"}' > "$out"; printf 500 ;;
@@ -37,6 +45,15 @@ esac
 FAKE
 chmod +x "$dir/bin/curl"
 export FAKE_DIR=$dir PATH="$dir/bin:$PATH" KEY_ID=k SECRET=s PROJECT=p RUNNER_TEMP=$dir
+export GITHUB_RUN_NUMBER=7 GITHUB_RUN_ATTEMPT=1
+# Локальная запись deploy для одной ВМ. Пара group/rule берётся из
+# opened_rules состояния, до чтения списка групп для sweep.
+record() {
+	jq -n --argjson rules "$1" '{deployments:[{project_id:"p",vm_name:"evo-e2e-app-r7a1",
+		vm_id:"vm-gone",opened_rules:[$rules[] | {security_group_id:.[0],id:.[1],port:(.[2]+"/tcp")}]}]}' |
+		"$here/e2e_rules_sweep.sh" record
+}
+record '[["sg-free","r-free","80"],["sg-used","r-orphan","80"],["sg-err","r-app","21741"],["sg-free","r","80"]]'
 # Ответ vm_list — в каждом случае ниже.
 # Группы с правилом «evo:» порта e2e: sg-free (без интерфейсов), sg-used
 # (с интерфейсами), sg-err (группа не читается), sg-renamed (ответ без
@@ -52,13 +69,15 @@ fake_evo_answer list_security_groups 0 0 '{"security_groups":[
 fail=0
 want() { if [ "$2" != "$3" ]; then printf 'FAIL %s\n  got:  %s\n  want: %s\n' "$1" "$2" "$3"; fail=1; fi; }
 
-fake_evo_answer vm_list 0 0 '{"vms":[{"name":"my-app"}]}'
+fake_evo_answer vm_list 0 0 '{"vms":[{"name":"my-app","id":"my-vm"}]}'
 : > "$dir/calls"
-"$here/e2e_rules_sweep.sh" > "$dir/out"
+rc=0
+"$here/e2e_rules_sweep.sh" > "$dir/out" || rc=$?
+want "непроверенные группы" "$rc" 2
 want "снято только правило группы без ВМ" "$(grep '^DELETE' "$dir/calls" | sed 's|.*/security-groups/||')" "sg-free/rules/r-free"
 want "оставлено правил" "$(grep -c 'оставлено' "$dir/out")" 4
 
-fake_evo_answer vm_list 0 0 '{"vms":[{"name":"evo-e2e-app"}]}'
+fake_evo_answer vm_list 0 0 '{"vms":[{"name":"evo-e2e-app","id":"my-vm"}]}'
 : > "$dir/calls"
 set +e
 "$here/e2e_rules_sweep.sh" > "$dir/out" 2>&1; rc=$?
@@ -104,5 +123,53 @@ for bad in 'vm_list 1 {"error":{"reason":"API_ERROR","message":"boom"}}' 'vm_lis
 	want "список ВМ не прочитан ($code) — ни одного DELETE" "$(grep -c '^DELETE' "$dir/calls")" 0
 done
 
+fake_evo_answer vm_list 0 0 '{"vms":[]}'
+one_rule='{"security_groups":[{"id":"sg-free","rules":[{"id":"r","direction":"ingress","port_range":"80:80","description":"evo: deploy"}]}]}'
+fake_evo_answer list_security_groups 0 0 "$one_rule"
+rc=0
+GITHUB_RUN_ATTEMPT=2 "$here/e2e_rules_sweep.sh" >"$dir/out" || rc=$?
+want "новый раннер без квитанции" "$rc" 2
+want "новый раннер: удалений" "$(grep -c '^DELETE' "$dir/calls")" 0
+rc=0
+PROJECT=other "$here/e2e_rules_sweep.sh" >"$dir/out" || rc=$?
+want "квитанция из другого проекта" "$rc" 2
+want "чужой проект: удалений" "$(grep -c '^DELETE' "$dir/calls")" 0
+for code in 403 409 500; do
+	rc=0
+	DELETE_CODE=$code "$here/e2e_rules_sweep.sh" > "$dir/out" || rc=$?
+	want "отказ DELETE $code" "$rc" 1
+	grep -q remaining "$dir/out" || { echo "FAIL: нет remaining при отказе"; fail=1; }
+done
+rc=0
+KEEP_RULE=true "$here/e2e_rules_sweep.sh" > "$dir/out" || rc=$?
+want "видимое правило после 204" "$rc" 1
+for bad in '{}' 'null' '{"security_groups":[],"total":2}' '{"security_groups":[],"partial":true}' '{"security_groups":[{"id":"sg-free","rules":null}]}'; do
+	rc=0
+	fake_evo_answer list_security_groups 0 0 "$one_rule"
+	AFTER_DELETE_JSON=$bad "$here/e2e_rules_sweep.sh" > "$dir/out" || rc=$?
+	want "нет списка после DELETE" "$rc" 2
+	grep -q unknown "$dir/out" || { echo "FAIL: нет unknown после DELETE"; fail=1; }
+done
+
+# У выбранного правила сменилось описание, пока перечитывали группу.
+# Списки успешны, но право на снятие этого правила более не подтверждено.
+: > "$dir/calls"
+fake_evo_answer list_security_groups 0 0 "$one_rule"
+fake_evo_answer list_security_groups 1 0 "$(jq '.security_groups[0].rules[0].description="web"' <<<"$one_rule")"
+echo 0 > "$dir/.n.list_security_groups"
+rc=0
+"$here/e2e_rules_sweep.sh" >"$dir/out" || rc=$?
+want "изменилась принадлежность" "$rc" 2
+want "изменившееся правило" "$(grep -c '^DELETE' "$dir/calls")" 0
+
+# Страховочный шаг своего deploy видит только точные ID квитанции.
+echo 0 > "$dir/.n.list_security_groups"
+: > "$dir/calls"
+fake_evo_answer list_security_groups 0 0 "$one_rule"
+fake_evo_answer list_security_groups 1 0 "$one_rule"
+fake_evo_answer list_security_groups 2 0 '{"security_groups":[{"id":"sg-free","rules":[]}]}'
+"$here/e2e_rules_sweep.sh" own >"$dir/out"
+want "страховочная уборка deploy" "$(grep -c '^DELETE' "$dir/calls")" 1
+grep -q 'cleanup=clean' "$dir/out" || { echo "FAIL: нет clean страховочной уборки"; fail=1; }
 [ "$fail" = 0 ] && echo "e2e_rules_sweep: ok"
 exit "$fail"
