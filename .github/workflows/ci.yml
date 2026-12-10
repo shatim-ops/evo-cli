@@ -193,6 +193,13 @@ jobs:
         if: runner.os == 'Linux'
         run: .github/scripts/list_filter_probe_test.sh
 
+      - name: Контракты чтения API и MCP на локальных ответах
+        if: runner.os == 'Linux'
+        run: |
+          .github/scripts/api_probe_test.sh
+          .github/scripts/cloud_readonly_test.sh
+
+
       # Форматирование от ОС не зависит — проверяем один раз. gofmt молча
       # ничего не возвращает, поэтому непустой вывод и есть провал.
       - name: gofmt
@@ -450,14 +457,18 @@ jobs:
         if: runner.os == 'Linux'
         run: .github/scripts/evo_wrapper_test.sh
 
+      - name: Проверка публичного результата configure
+        if: runner.os == 'Linux'
+        run: .github/scripts/configure_safe_test.sh
+
       # Форма ответа сервиса в публичном логе cloud-readonly (E5): JSON — ok,
-      # иное — warn, тело через redact.sed, без URL.
+      # иное — warn с классом ответа.
       - name: response_shape.sh на локальном сервере
         if: runner.os == 'Linux'
         run: .github/scripts/response_shape_test.sh
 
       # Форма ответа калькулятора в публичном логе api-probe (P50): ключи и
-      # единицы без цен, тело не JSON — одной строкой.
+      # типы полей, тело не JSON — одной строкой.
       - name: json_shape.sh на образцах
         if: runner.os == 'Linux'
         run: .github/scripts/json_shape_test.sh
