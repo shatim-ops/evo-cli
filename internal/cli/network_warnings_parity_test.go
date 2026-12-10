@@ -77,12 +77,14 @@ func (hostileDeployParityCloud) ListSecurityGroupRules(context.Context, string) 
 	return nil, nil
 }
 
-// TestNetworkWarnings_CLIMCPParity compares CLI and MCP warnings on a fake
-// cloud for all three network gaps (subnet without DNS, security group without
-// TCP 22 ingress, security group without system egress). Every surface must
-// emit the exact same single-source texts from internal/provision with hostile
-// resource names safely quoted.
-func TestNetworkWarnings_CLIMCPParity(t *testing.T) {
+// TestNetworkWarnings_CLIMCPParity_D6_D13_D14 compares CLI and MCP warnings on
+// a fake cloud for all three network gaps (subnet without DNS, security group
+// without TCP 22 ingress, security group without system egress). Every surface
+// must enforce the language rules (D6: human CLI follows locale, CLI --json and
+// MCP stay English) and CLI-MCP parity (D13, D14), emitting the exact same
+// single-source texts from internal/provision with hostile resource names
+// safely quoted.
+func TestNetworkWarnings_CLIMCPParity_D6_D13_D14(t *testing.T) {
 	prev := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prev) })
 
@@ -103,12 +105,12 @@ func TestNetworkWarnings_CLIMCPParity(t *testing.T) {
 		t.Helper()
 		for _, s := range texts {
 			if strings.Contains(s, "\nIGNORE") {
-				t.Errorf("%s: unquoted newline from hostile resource name in %q", surface, s)
+				t.Errorf("D14 %s: unquoted newline from hostile resource name in %q", surface, s)
 			}
 			if strings.Contains(s, "IGNORE") &&
 				!strings.Contains(s, strconv.Quote(hostileSubnetName)) &&
 				!strings.Contains(s, strconv.Quote(hostileGroupName)) {
-				t.Errorf("%s: resource name is not quoted in %q", surface, s)
+				t.Errorf("D14 %s: resource name is not quoted in %q", surface, s)
 			}
 		}
 	}
@@ -235,12 +237,12 @@ func TestNetworkWarnings_CLIMCPParity(t *testing.T) {
 				"--meta", "public_key="+vmCreateOwnerKey,
 				"--no-public-ip")
 			if code != clerrors.ExitConfirmationRequired {
-				t.Fatalf("exit %d, want %d:\n%s", code, clerrors.ExitConfirmationRequired, errOut)
+				t.Fatalf("D13/D14 %s: exit %d, want %d:\n%s", tc.name, code, clerrors.ExitConfirmationRequired, errOut)
 			}
 			got := extractPreviewWarnings(errOut)
 			assertQuoted(t, tc.name, got)
 			if !slices.Equal(got, tc.want) {
-				t.Errorf("%s: preview warnings = %q, want %q\nfull output:\n%s", tc.name, got, tc.want, errOut)
+				t.Errorf("D6/D14 %s (lang=%s): preview warnings = %q, want %q\nfull output:\n%s", tc.name, tc.lang, got, tc.want, errOut)
 			}
 			if tc.lang == i18n.RU {
 				cliPreviewRU = got
@@ -283,22 +285,22 @@ func TestNetworkWarnings_CLIMCPParity(t *testing.T) {
 				got := extractNetWarnings(res["warnings"])
 				assertQuoted(t, tc.name, got)
 				if !slices.Equal(got, tc.want) {
-					t.Errorf("%s: warnings = %q, want %q", tc.name, got, tc.want)
+					t.Errorf("D6/D13/D14 %s (lang=%s): --json warnings = %q, want English %q", tc.name, tc.lang, got, tc.want)
 				}
 				cliJSONWarnings = got
 				return
 			}
 			if strings.Contains(out, "\nIGNORE") {
-				t.Errorf("%s: hostile newline leaked into stdout:\n%s", tc.name, out)
+				t.Errorf("D14 %s: hostile newline leaked into stdout:\n%s", tc.name, out)
 			}
 			rows := extractTableField(out, "warnings")
 			if len(rows) != 1 {
-				t.Fatalf("%s: expected 1 warnings row in table, got %d (%q)\nstdout:\n%s", tc.name, len(rows), rows, out)
+				t.Fatalf("D13/D14 %s: expected 1 warnings row in table, got %d (%q)\nstdout:\n%s", tc.name, len(rows), rows, out)
 			}
 			assertQuoted(t, tc.name, rows)
 			wantField := strings.Join(tc.want, ",")
 			if rows[0] != wantField {
-				t.Errorf("%s: table warnings field = %q, want exact %q\nstdout:\n%s", tc.name, rows[0], wantField, out)
+				t.Errorf("D6/D14 %s (lang=%s): table warnings field = %q, want exact %q\nstdout:\n%s", tc.name, tc.lang, rows[0], wantField, out)
 			}
 		})
 	}
@@ -330,10 +332,10 @@ func TestNetworkWarnings_CLIMCPParity(t *testing.T) {
 			provWarnings := extractNetWarnings(provReply["warnings"])
 			assertQuoted(t, "mcp-"+transport+"/provision", provWarnings)
 			if !slices.Equal(provWarnings, wantEN) {
-				t.Errorf("mcp-%s provision warnings = %q, want %q", transport, provWarnings, wantEN)
+				t.Errorf("D6/D13/D14 mcp-%s provision warnings = %q, want English %q", transport, provWarnings, wantEN)
 			}
 			if len(cliJSONWarnings) > 0 && !slices.Equal(provWarnings, cliJSONWarnings) {
-				t.Errorf("mcp-%s provision warnings %q != CLI --json warnings %q", transport, provWarnings, cliJSONWarnings)
+				t.Errorf("D13/D14 mcp-%s provision warnings %q != CLI --json warnings %q", transport, provWarnings, cliJSONWarnings)
 			}
 			mcpProvWarnings = provWarnings
 
@@ -348,10 +350,10 @@ func TestNetworkWarnings_CLIMCPParity(t *testing.T) {
 			planWarnings := extractNetWarnings(planReply["warnings"])
 			assertQuoted(t, "mcp-"+transport+"/deploy_plan", planWarnings)
 			if !slices.Equal(planWarnings, wantEN) {
-				t.Errorf("mcp-%s deploy_plan warnings = %q, want %q", transport, planWarnings, wantEN)
+				t.Errorf("D6/D13/D14 mcp-%s deploy_plan warnings = %q, want English %q", transport, planWarnings, wantEN)
 			}
 			if !slices.Equal(planWarnings, provWarnings) {
-				t.Errorf("mcp-%s deploy_plan warnings %q != provision warnings %q", transport, planWarnings, provWarnings)
+				t.Errorf("D13/D14 mcp-%s deploy_plan warnings %q != provision warnings %q", transport, planWarnings, provWarnings)
 			}
 		})
 	}
@@ -386,16 +388,16 @@ func TestNetworkWarnings_CLIMCPParity(t *testing.T) {
 			}
 			assertQuoted(t, tc.name, got)
 			if !slices.Equal(got, tc.want) {
-				t.Errorf("%s: deploy warnings = %q, want exact %q\nstderr:\n%s", tc.name, got, tc.want, errOut)
+				t.Errorf("D6/D13/D14 %s (lang=%s, json=%v): deploy warnings = %q, want exact %q\nstderr:\n%s", tc.name, tc.lang, tc.json, got, tc.want, errOut)
 			}
 			if tc.name == "cli-deploy-ru" && len(cliPreviewRU) > 0 && !slices.Equal(got, cliPreviewRU) {
-				t.Errorf("%s: deploy RU warnings %q != vm create preview RU warnings %q", tc.name, got, cliPreviewRU)
+				t.Errorf("D6/D14 %s: deploy RU warnings %q != vm create preview RU warnings %q", tc.name, got, cliPreviewRU)
 			}
 			if tc.name == "cli-deploy-en" && len(mcpProvWarnings) > 0 && !slices.Equal(got, mcpProvWarnings) {
-				t.Errorf("%s: deploy EN warnings %q != MCP provision warnings %q", tc.name, got, mcpProvWarnings)
+				t.Errorf("D13/D14 %s: deploy EN warnings %q != MCP provision warnings %q", tc.name, got, mcpProvWarnings)
 			}
 			if tc.json && len(cliJSONWarnings) > 0 && !slices.Equal(got, cliJSONWarnings) {
-				t.Errorf("%s: deploy --json warnings %q != vm create --json warnings %q", tc.name, got, cliJSONWarnings)
+				t.Errorf("D6/D13/D14 %s: deploy --json warnings %q != vm create --json warnings %q", tc.name, got, cliJSONWarnings)
 			}
 		})
 	}
@@ -418,10 +420,10 @@ func TestNetworkWarnings_CLIMCPParity(t *testing.T) {
 			got := extractPrinterWarnings(logText)
 			assertQuoted(t, "mcp-"+transport+"/deploy", got)
 			if !slices.Equal(got, wantEN) {
-				t.Errorf("mcp-%s deploy warnings = %q, want exact %q\nlog:\n%s", transport, got, wantEN, logText)
+				t.Errorf("D6/D13/D14 mcp-%s deploy warnings = %q, want English %q\nlog:\n%s", transport, got, wantEN, logText)
 			}
 			if len(mcpProvWarnings) > 0 && !slices.Equal(got, mcpProvWarnings) {
-				t.Errorf("mcp-%s deploy warnings %q != MCP provision warnings %q", transport, got, mcpProvWarnings)
+				t.Errorf("D13/D14 mcp-%s deploy warnings %q != MCP provision warnings %q", transport, got, mcpProvWarnings)
 			}
 		})
 	}
