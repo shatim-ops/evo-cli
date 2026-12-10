@@ -60,10 +60,16 @@ func (c *interruptCloud) DeleteFloatingIP(_ context.Context, id, _ string) error
 	return nil
 }
 
-func (c *interruptCloud) GetImage(context.Context, string) (*provision.ImageDetail, error) {
-	return &provision.ImageDetail{MetadataFields: []provision.ImageMetadataField{
-		{Name: "name", DefaultValue: "user1"},
-	}}, nil
+func (c *interruptCloud) GetImage(_ context.Context, id string) (*provision.ImageDetail, error) {
+	return &provision.ImageDetail{
+		ID:        id,
+		Name:      "ubuntu",
+		Type:      provision.ImageTypePrivate,
+		ProjectID: "p",
+		MetadataFields: []provision.ImageMetadataField{
+			{Name: "name", DefaultValue: "user1"},
+		},
+	}, nil
 }
 
 func (c *interruptCloud) ListSubnets(context.Context, string) ([]*provision.Subnet, error) {
