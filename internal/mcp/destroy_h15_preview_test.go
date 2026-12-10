@@ -656,3 +656,43 @@ func TestDestroy_ByNameUUIDRequirementSurvivesRestartTwoClientsAndFailedDelete(t
 		})
 	}
 }
+
+// MEDIUM 6: Direct confirmed destroy by name for a missing/disappeared VM
+// returns already_deleted (or NOT_FOUND when project-bound) with 0 DELETEs,
+// matching docs/mcp.md H15, tools/list, and changelog.d/mcp-deploy-ux.md.
+func TestDestroy_ByNameMissingTarget_AlreadyDeletedWithZeroDeletes(t *testing.T) {
+	for _, transport := range []string{"stdio", "http"} {
+		t.Run(transport, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+			t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+			t.Setenv(config.EnvConfigDir, filepath.Join(home, "config", "evo"))
+
+			dir := t.TempDir()
+			cloud := &multiVMPreviewCloud{vms: nil}
+
+			// Unrestricted server: missing VM by name -> already_deleted, 0 DELETEs.
+			s := provisionServerAt(dir, cloud)
+			ans, isErr := callToolOverTransport(t, s, transport, "destroy", map[string]any{"name": "gone-vm", "confirmed": true})
+			if isErr || ans["status"] != "already_deleted" {
+				t.Fatalf("unrestricted missing destroy(name=gone-vm, confirmed=true) = %v (isErr=%v), want status=already_deleted", ans, isErr)
+			}
+			if len(cloud.deletedIDs) != 0 {
+				t.Fatalf("deletedIDs = %v, want 0 deletes", cloud.deletedIDs)
+			}
+
+			// Project-bound (--allow-project) server: missing VM by name -> NOT_FOUND, 0 DELETEs.
+			sBound := provisionServerAt(dir, cloud)
+			sBound.SetProjectBound()
+			ansBound, isErrBound := callToolOverTransport(t, sBound, transport, "destroy", map[string]any{"name": "gone-vm", "confirmed": true})
+			if !isErrBound || ansBound["reason"] != "NOT_FOUND" {
+				t.Fatalf("project-bound missing destroy(name=gone-vm, confirmed=true) = %v (isErr=%v), want reason=NOT_FOUND", ansBound, isErrBound)
+			}
+			if len(cloud.deletedIDs) != 0 {
+				t.Fatalf("project-bound deletedIDs = %v, want 0 deletes", cloud.deletedIDs)
+			}
+		})
+	}
+}

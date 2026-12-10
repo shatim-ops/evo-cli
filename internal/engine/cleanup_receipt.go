@@ -306,17 +306,27 @@ func makeDeployAttemptReceipt(a state.EngineDeployAttempt) FloatingIPReceipt {
 	return r
 }
 
-func (e *Engine) checkDeployAttemptOwner(a state.EngineDeployAttempt) error {
+// CheckDeployAttemptOwner verifies that the active project and principal own
+// the pending Engine.Deploy attempt receipt. When an exact Owner digest is
+// recorded, it is always preferred over masked Maker.KeyID comparison.
+func (e *Engine) CheckDeployAttemptOwner(a state.EngineDeployAttempt) error {
 	if e.Config.ProjectID == "" || a.ProjectID != e.Config.ProjectID {
 		return clerrors.New(clerrors.CodeConfigInvalid, i18n.T("Select the project and profile that own this receipt.", "Выберите проект и профиль этой квитанции."), "")
+	}
+	if a.Owner != "" {
+		if e.Maker().VMAccessOwner() != a.Owner {
+			return clerrors.New(clerrors.CodeConfigInvalid, i18n.T("Select the project and profile that own this receipt.", "Выберите проект и профиль этой квитанции."), "")
+		}
+		return nil
 	}
 	if a.CreatedBy != nil && a.CreatedBy.Other(e.Maker()) {
 		return clerrors.New(clerrors.CodeConfigInvalid, i18n.T("Select the project and profile that own this receipt.", "Выберите проект и профиль этой квитанции."), "")
 	}
-	if a.CreatedBy == nil && a.Owner != "" && a.Owner != e.Maker().VMAccessOwner() {
-		return clerrors.New(clerrors.CodeConfigInvalid, i18n.T("Select the project and profile that own this receipt.", "Выберите проект и профиль этой квитанции."), "")
-	}
 	return nil
+}
+
+func (e *Engine) checkDeployAttemptOwner(a state.EngineDeployAttempt) error {
+	return e.CheckDeployAttemptOwner(a)
 }
 
 // PendingFloatingIPReceipts is local. A CLI or MCP preview cannot clear a
@@ -518,6 +528,20 @@ type ipReceiptSelection struct {
 	attempt    *state.EngineDeployAttempt
 }
 
+// deployAttemptFIPUnsafe reports whether a still-existing held floating IP
+// contradicts closing a deploy_attempt receipt as not_created: bound to a VM
+// or interface, attached to a NAT gateway, in a transitional state (such as
+// attaching or creating), or otherwise not confirmed available/free.
+func deployAttemptFIPUnsafe(f *provision.FloatingIP) bool {
+	if f == nil {
+		return false
+	}
+	if f.Bound() || f.OnNATGateway() || f.Pending() {
+		return true
+	}
+	return !f.Available()
+}
+
 func (e *Engine) checkDeployAttemptProof(ctx context.Context, a state.EngineDeployAttempt, req FloatingIPReconciliation) error {
 	if req.Outcome == "released" && (a.FloatingIPID == "" || req.AddressID != a.FloatingIPID) {
 		return contradictoryIPProof()
@@ -557,7 +581,7 @@ func (e *Engine) checkDeployAttemptProof(ctx context.Context, a state.EngineDepl
 					i18n.T("A project address entry has no ID. The address inventory is incomplete.", "В списке адресов проекта есть запись без ID. Сверка адресов неполна."), retryHint)
 			}
 			if f.ID == a.FloatingIPID {
-				if req.Outcome == "released" || f.Bound() {
+				if req.Outcome == "released" || deployAttemptFIPUnsafe(f) {
 					return contradictoryIPProof()
 				}
 			}
@@ -577,7 +601,7 @@ func (e *Engine) checkDeployAttemptProof(ctx context.Context, a state.EngineDepl
 			if err != nil && !floatingip.ServiceNotFound(err) {
 				return clerrors.Suffix(err, " "+retryHint)
 			}
-			if err == nil && f != nil && f.Bound() {
+			if err == nil && f != nil && deployAttemptFIPUnsafe(f) {
 				return contradictoryIPProof()
 			}
 		}
@@ -713,6 +737,16 @@ func (e *Engine) ReconcileFloatingIP(ctx context.Context, req FloatingIPReconcil
 		if err := e.checkDeployAttemptProof(ctx, *sel.attempt, req); err != nil {
 			return err
 		}
+		sf.DeployAttemptResolutions = append(sf.DeployAttemptResolutions, state.FloatingIPResolution{
+			ReceiptID: sel.receipt.ReceiptID,
+			ProjectID: sel.receipt.ProjectID,
+			Kind:      sel.receipt.Kind,
+			Name:      sel.attempt.Description,
+			Outcome:   req.Outcome,
+			AddressID: req.AddressID,
+			Evidence:  req.Evidence,
+			At:        clock.Now(),
+		})
 		sf.ForgetDeployAttempt(sel.attempt.Description)
 		return state.Write(path, sf)
 	}

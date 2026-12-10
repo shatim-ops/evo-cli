@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -130,6 +131,42 @@ type Registry struct {
 	// refused with USAGE and required to pass vm_id instead.
 	destroyPinMu sync.Mutex
 	destroyPins  map[destroyPinKey]string
+
+	// deployPins remembers the approved project, action (create/update) and
+	// target VM/attempt identity shown in a deploy preview (or deploying
+	// continuation) per state directory so confirmed deploy re-verifies it
+	// under state.Lock before any cloud write, SSH connect or upload.
+	deployPinMu sync.Mutex
+	deployPins  map[string]engine.DeployTarget
+}
+
+func (r *Registry) pinDeployTarget(stateDir string, target engine.DeployTarget) {
+	key := filepath.Clean(stateDir)
+	r.deployPinMu.Lock()
+	defer r.deployPinMu.Unlock()
+	if r.deployPins == nil {
+		r.deployPins = make(map[string]engine.DeployTarget)
+	}
+	r.deployPins[key] = target
+}
+
+func (r *Registry) pinnedDeployTarget(stateDir string) *engine.DeployTarget {
+	key := filepath.Clean(stateDir)
+	r.deployPinMu.Lock()
+	defer r.deployPinMu.Unlock()
+	t, ok := r.deployPins[key]
+	if !ok {
+		return nil
+	}
+	cp := t
+	return &cp
+}
+
+func (r *Registry) clearDeployTarget(stateDir string) {
+	key := filepath.Clean(stateDir)
+	r.deployPinMu.Lock()
+	defer r.deployPinMu.Unlock()
+	delete(r.deployPins, key)
 }
 
 type destroyPinKey struct {

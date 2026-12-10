@@ -50,22 +50,28 @@ func findCreatedVM(ctx context.Context, cloud CloudAPI, projectID, name string, 
 	if err != nil {
 		return nil, err
 	}
+	return MatchCreatedVM(vms, name, since, description...), nil
+}
+
+// MatchCreatedVM finds the unique VM in vms matching name, creation time
+// (>= since minus clock skew), and optional exact creation description marker.
+func MatchCreatedVM(vms []*VM, name string, since time.Time, description ...string) *VM {
 	var found *VM
 	for _, vm := range vms {
 		if vm == nil || vm.ID == "" || vm.Name != name || !MadeSince(vm, since) {
 			continue
 		}
 		if len(description) == 0 || description[0] == "" {
-			return vm, nil
+			return vm
 		}
 		if vm.CreationDescription == description[0] {
 			if found != nil && found.ID != vm.ID {
-				return nil, nil
+				return nil
 			}
 			found = vm
 		}
 	}
-	return found, nil
+	return found
 }
 
 // MadeSince reports whether vm was made after since, by its created_time,
@@ -108,10 +114,10 @@ func CreateRejected(err error) bool {
 		return ce.Code == clierrors.CodeAPIRateLimited || ce.Code == clierrors.CodeVMNotFound || ce.Code == clierrors.CodeNotFound ||
 			ce.Code == clierrors.CodeAuthFailed || ce.Code == clierrors.CodeAuthExpired || ce.Code == clierrors.CodeAuthRequired
 	}
-	// Plain untyped quota refusal errors with no HTTP status or CLIError
-	// wrapper are definite refusals; network/timeout/cancel errors and HTTP
-	// 408/5xx are unknown outcomes.
-	return IsQuotaError(err) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+	// Only proven HTTP 4xx (except 408) or structured rejection codes prove
+	// no VM was created. Arbitrary untyped errors (even if their message
+	// contains "quota") are unknown outcomes so boot FIPs stay retained.
+	return false
 }
 
 // IsNameTaken reports the 409 of a create whose name is already used in

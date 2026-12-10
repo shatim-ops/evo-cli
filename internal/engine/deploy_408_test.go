@@ -122,6 +122,14 @@ func TestDeploy_CreateVM408_NotYetVisible_SavesReceiptAndReconcilesOnRetry(t *te
 			CreatedAt: time.Now(),
 		}, nil
 	}
+	cloud.getFloatingIPFn = func(_ context.Context, id string) (*provision.FloatingIP, error) {
+		return &provision.FloatingIP{
+			ID:        id,
+			IPAddress: "203.0.113.48",
+			State:     "in_use",
+			VM:        json.RawMessage(`{"id":"vm-408-late"}`),
+		}, nil
+	}
 	if err := eng.Deploy(context.Background(), newDeployOpts(t, dir)); err != nil {
 		t.Fatalf("reconcile retry err = %v, want nil (adopted vm-408-late)", err)
 	}
@@ -313,7 +321,12 @@ func TestDeploy_CreateVM408_LateVisible_RunsStandardStagesBeforeSSH(t *testing.T
 	}
 	cloud.getFloatingIPFn = func(_ context.Context, id string) (*provision.FloatingIP, error) {
 		events = append(events, "fip_checked")
-		return &provision.FloatingIP{ID: id, IPAddress: "203.0.113.66", State: "in_use"}, nil
+		return &provision.FloatingIP{
+			ID:        id,
+			IPAddress: "203.0.113.66",
+			State:     "in_use",
+			VM:        json.RawMessage(`{"id":"vm-408-stage"}`),
+		}, nil
 	}
 	cloud.addRuleFn = func(_ context.Context, _ string, r provision.SGRule) (*provision.SGRule, error) {
 		events = append(events, "port_opened")
@@ -373,6 +386,14 @@ func TestDeploy_CreateVM408_LateRecoveryPreservesCreatedAtForProvenanceAndDestro
 			Status:    "active",
 			PublicIP:  "203.0.113.70",
 			CreatedAt: vmMadeAt,
+		}, nil
+	}
+	cloud.getFloatingIPFn = func(_ context.Context, id string) (*provision.FloatingIP, error) {
+		return &provision.FloatingIP{
+			ID:        id,
+			IPAddress: "203.0.113.70",
+			State:     "in_use",
+			VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
 		}, nil
 	}
 	eng, dir := newTestEngine(t, cloud, newMockDeployer())
@@ -457,6 +478,14 @@ func TestDeploy_CreateVM408_TwoAccountsSameProject_PreservesCreatorAndProtects40
 	}
 	cloud.getVMFn = func(_ context.Context, id string) (*provision.VM, error) {
 		return &provision.VM{ID: id, Name: "evo-app", Status: "active", PublicIP: "203.0.113.71", CreatedAt: time.Now().Add(-2 * time.Minute)}, nil
+	}
+	cloud.getFloatingIPFn = func(_ context.Context, id string) (*provision.FloatingIP, error) {
+		return &provision.FloatingIP{
+			ID:        id,
+			IPAddress: "203.0.113.71",
+			State:     "in_use",
+			VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+		}, nil
 	}
 
 	engB, dir := newTestEngine(t, cloud, newMockDeployer())

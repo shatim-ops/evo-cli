@@ -65,7 +65,7 @@ func TestDeploy_FIPAttachedAtCreation(t *testing.T) {
 // A VM that was not created leaves no billed FIP behind.
 func TestDeploy_CreateVMFails_ReleasesBootFIP(t *testing.T) {
 	cloud := &mockCloudAPI{createVMFn: func(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
-		return nil, stderrors.New("422 quota")
+		return nil, &provision.StatusError{Status: 422, Body: "quota"}
 	}}
 	eng, dir := newTestEngine(t, cloud, newMockDeployer())
 

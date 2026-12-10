@@ -80,7 +80,6 @@ var unquotedCloudFlows = map[string]int{
 	"internal/cli/project.go|resolveProjectArg":                   1,
 	"internal/deployplan/apply.go|finishApply":                    1,
 	"internal/engine/create_preview.go|flavorNotFound":            1,
-	"internal/engine/deploy.go|Engine.Deploy":                     1,
 	"internal/engine/deploy.go|Engine.awaitCreated":               5,
 	"internal/engine/deploy.go|Engine.provisionVM":                12,
 	"internal/engine/deploy.go|Engine.settledBootFIP":             1,

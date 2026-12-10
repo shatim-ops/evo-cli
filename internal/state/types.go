@@ -14,10 +14,11 @@ import (
 
 // DeploymentRecord is the persisted form of a deployment.
 type DeploymentRecord struct {
-	ID           string `json:"id"`
-	VMID         string `json:"vm_id"`
-	VMIP         string `json:"vm_ip"`
-	FloatingIPID string `json:"floating_ip_id,omitempty"` // released by destroy
+	ID                    string `json:"id"`
+	VMID                  string `json:"vm_id"`
+	VMIP                  string `json:"vm_ip"`
+	FloatingIPID          string `json:"floating_ip_id,omitempty"`          // released by destroy
+	FloatingIPUnconfirmed bool   `json:"floating_ip_unconfirmed,omitempty"` // held/boot FIP binding not yet verified on this VM
 	// A legacy receipt that was ambiguous stays pending across empty lists.
 	LegacyFloatingIPPending bool `json:"legacy_floating_ip_pending,omitempty"`
 	// Each entry records the human's independent evidence for one exact receipt.
@@ -176,6 +177,9 @@ type File struct {
 	// Keep the receipt until its own address is identified and adopted or
 	// confirmed gone.
 	LostFloatingIPs []LostFloatingIP `json:"lost_floating_ips,omitempty"`
+	// DeployAttemptResolutions preserves operator-verified closure outcomes and
+	// evidence references for unresolved Engine.Deploy attempt receipts.
+	DeployAttemptResolutions []FloatingIPResolution `json:"deploy_attempt_resolutions,omitempty"`
 
 	pendingAccess map[string]accessAttempt
 	pendingDeploy map[string]deployAttempt

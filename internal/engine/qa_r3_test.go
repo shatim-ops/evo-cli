@@ -38,7 +38,7 @@ func (c *lostBootFIPCloud) ListVMsInProject(context.Context, string) ([]*provisi
 	return nil, nil
 }
 func (c *lostBootFIPCloud) CreateVM(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
-	return nil, errors.New("API returned status 422: quota")
+	return nil, &provision.StatusError{Status: 422, Body: "quota"}
 }
 func (c *lostBootFIPCloud) DeleteFloatingIP(_ context.Context, id, _ string) error {
 	c.released = append(c.released, id)

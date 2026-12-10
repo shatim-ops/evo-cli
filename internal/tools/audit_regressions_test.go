@@ -985,7 +985,7 @@ func TestMCPDeploy_LateVisible408_PreviewAndExecutionShareSameUUID(t *testing.T)
 			CreatedAt:           time.Now().Add(-time.Minute),
 			CreationDescription: marker,
 		},
-		fip: &provision.FloatingIP{ID: "fip-mcp-408", IPAddress: "203.0.113.148", State: "in_use"},
+		fip: &provision.FloatingIP{ID: "fip-mcp-408", IPAddress: "203.0.113.148", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
 	}
 	dep := &noopToolsDeployer{}
 	newEng := func(map[string]any) (*engine.Engine, error) {

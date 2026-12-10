@@ -66,8 +66,12 @@ func TestCreateRejected(t *testing.T) {
 		{clierrors.Wrap(clierrors.CodeAuthFailed, "403", "", &StatusError{Status: 403}), true},
 		{clierrors.New(clierrors.CodeAPIRateLimited, "429", ""), true},
 		{clierrors.Wrap(clierrors.CodeAPIError, "408", "", &StatusError{Status: 408}), false},
+		{clierrors.Wrap(clierrors.CodeAPIError, "408 quota", "", &StatusError{Status: 408, Body: "quota"}), false},
+		{clierrors.Wrap(clierrors.CodeAPIError, "422 quota", "", &StatusError{Status: 422, Body: "quota"}), true},
 		{clierrors.Wrap(clierrors.CodeAPIError, "500", "", &StatusError{Status: 500}), false},
 		{clierrors.Wrap(clierrors.CodeAPIUnreachable, "reset", "", errors.New("connection reset")), false},
+		{errors.New("quota exceeded"), false},
+		{errors.New("connection reset while checking quota"), false},
 		{context.DeadlineExceeded, false},
 	} {
 		if got := CreateRejected(tc.err); got != tc.want {

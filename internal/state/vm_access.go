@@ -49,6 +49,8 @@ type deployAttempt struct {
 	FlavorName        string    `json:"flavor_name,omitempty"`
 	SecurityGroupID   string    `json:"security_group_id,omitempty"`
 	SecurityGroupName string    `json:"security_group_name,omitempty"`
+	ComposePath       string    `json:"compose_path,omitempty"`
+	ComposeHash       string    `json:"compose_hash,omitempty"`
 	StartedAt         time.Time `json:"started_at,omitempty"`
 }
 
@@ -69,6 +71,8 @@ type EngineDeployAttempt struct {
 	FlavorName        string
 	SecurityGroupID   string
 	SecurityGroupName string
+	ComposePath       string
+	ComposeHash       string
 	StartedAt         time.Time
 }
 
@@ -188,6 +192,8 @@ func (f *File) NoteEngineDeployAttempt(a EngineDeployAttempt, maker *Maker) {
 		FlavorName:        a.FlavorName,
 		SecurityGroupID:   a.SecurityGroupID,
 		SecurityGroupName: a.SecurityGroupName,
+		ComposePath:       a.ComposePath,
+		ComposeHash:       a.ComposeHash,
 		StartedAt:         a.StartedAt,
 	}
 }
@@ -208,6 +214,8 @@ func engineDeployAttemptFrom(d deployAttempt) EngineDeployAttempt {
 		FlavorName:        d.FlavorName,
 		SecurityGroupID:   d.SecurityGroupID,
 		SecurityGroupName: d.SecurityGroupName,
+		ComposePath:       d.ComposePath,
+		ComposeHash:       d.ComposeHash,
 		StartedAt:         d.StartedAt,
 	}
 }

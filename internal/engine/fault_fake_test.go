@@ -790,7 +790,11 @@ func (c *faultCloud) GetFloatingIP(_ context.Context, id string) (*provision.Flo
 			if c.fipDown {
 				st = "down"
 			}
-			return &provision.FloatingIP{ID: f.ID, Name: f.Name, Description: f.Description, IPAddress: f.IP, State: st}, nil
+			fip := &provision.FloatingIP{ID: f.ID, Name: f.Name, Description: f.Description, IPAddress: f.IP, State: st}
+			if f.VMID != "" {
+				fip.VM = json.RawMessage(`{"id":` + strconv.Quote(f.VMID) + `}`)
+			}
+			return fip, nil
 		}
 	}
 	return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")

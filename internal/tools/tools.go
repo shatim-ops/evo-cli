@@ -35,6 +35,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/mk8s"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -172,7 +173,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "destroy",
-			Description: "Permanently delete a VM and all data on it. No arguments: the current local deployment; else vm_id or name (a name several VMs share is refused: pass vm_id). The preview names the VM, its floating IP and the port rules evo opened for it (from any folder); they go too, unless a local deployment still needs the port: a VM of another folder relying on one loses it. A rule not deleted is reported and retried by the next destroy. Status partial or deleting: the IP, the rules and the record stay until destroy is called again.",
+			Description: "Permanently delete a VM and all data on it. No arguments: the current local deployment; else vm_id or name (a name several VMs share is refused: pass vm_id). In MCP, confirm an existing VM by vm_id from the preview (confirmed=true with name alone returns USAGE; a missing target returns already_deleted or NOT_FOUND with no DELETE). The preview names the VM, its floating IP and the port rules evo opened for it (from any folder); they go too, unless a local deployment still needs the port: a VM of another folder relying on one loses it. A rule not deleted is reported and retried by the next destroy. Status partial or deleting: the IP, the rules and the record stay until destroy is called again.",
 			InputSchema: objSchema(map[string]any{
 				"vm_id":      uuidProp("VM UUID."),
 				"name":       strProp("VM name (instead of vm_id)."),
@@ -1802,13 +1803,16 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			eng.Printer = logAndProgress(ctx, &buf)
 
 			force, _ := args["force"].(bool)
-			if eng.DeployUpdateOf(force) == nil && !eng.HasPendingDeployAttempts() {
+			expectedTarget := s.pinnedDeployTarget(eng.StateDir)
+			if (expectedTarget == nil || expectedTarget.Action == "create") && eng.DeployUpdateOf(force) == nil && !eng.HasPendingDeployAttempts() {
 				if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
 					return s.deployRefusal(eng, err, nil), true
 				}
 			}
 			var deployment engine.DeployResult
-			opts := engine.DeployOptions{Result: &deployment,
+			opts := engine.DeployOptions{
+				Result:         &deployment,
+				ExpectedTarget: expectedTarget,
 				ComposeFile:    eng.Config.ComposeFile,
 				Flavor:         eng.Config.Flavor,
 				Region:         eng.Config.Region,
@@ -1824,6 +1828,9 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			}
 
 			deployErr := eng.Deploy(ctx, opts)
+			if stderrors.Is(deployErr, engine.ErrDeployTargetChanged) {
+				return s.deployTargetChangedPreview(ctx, args, eng)
+			}
 			if ask, ok := floatingip.AsAsk(deployErr); ok {
 				return s.addressQuestion(ctx, "deploy", eng, ask, map[string]any{"log": buf.String()}), false
 			}
@@ -1839,8 +1846,16 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			deployPortsOnlyFromGroups(result, eng.PortsOnlyFromGroups())
 			var going *engine.InProgress
 			if stderrors.As(deployErr, &going) {
+				if deployment.Record.VMID != "" {
+					s.pinDeployTarget(eng.StateDir, engine.DeployTarget{
+						ProjectID: projectscope.Canonical(firstNonEmptyStr(deployment.Record.ProjectID, eng.Config.ProjectID)),
+						Action:    "update",
+						VMID:      deployment.Record.VMID,
+					})
+				}
 				return toJSON(deployInProgress(result, going, args, s.projectBound)), false
 			}
+			s.clearDeployTarget(eng.StateDir)
 			if deployErr != nil {
 				return s.deployRefusal(eng, deployErr, result), true
 			}
@@ -1925,6 +1940,29 @@ func (s *Registry) composeChangedSinceConsent(ctx context.Context, args map[stri
 	m["compose_changed_since_consent"] = true
 	m["warning"] = i18n.T("The compose file changed since the consent this call carries (compose_hash): its services or ports may differ. Show the person this preview and ask again; on yes, call deploy with confirmed=true and without compose_hash.",
 		"Compose-файл изменился после согласия, с которым пришёл этот вызов (compose_hash): сервисы или порты могут отличаться. Покажите человеку это превью и спросите снова; при «да» вызовите deploy с confirmed=true без compose_hash.")
+	return toJSON(m), true
+}
+
+// deployTargetChangedPreview returns a fresh confirmation_required preview when
+// the approved project, deploy action (create vs update), or target VM/attempt
+// changed between preview and confirmed execution under state.Lock.
+func (s *Registry) deployTargetChangedPreview(ctx context.Context, args map[string]any, eng *engine.Engine) (string, bool) {
+	answer, err := s.deployAnswer(ctx, args, eng)
+	if err != nil {
+		return s.deployRefusal(eng, err, nil), true
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(answer), &m) != nil {
+		return answer, true
+	}
+	m["target_changed_since_consent"] = true
+	note := i18n.T("The deployment target changed since the consent this call carries (different VM, action, or project). Show the person this updated preview and ask again before calling deploy with confirmed=true.",
+		"Цель развёртывания изменилась после согласия (другая ВМ, действие или проект). Покажите человеку обновлённое превью и спросите снова перед вызовом deploy с confirmed=true.")
+	if prev, _ := m["warning"].(string); prev != "" {
+		m["warning"] = note + " " + prev
+	} else {
+		m["warning"] = note
+	}
 	return toJSON(m), true
 }
 
@@ -2017,6 +2055,18 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 	}
 	if u != nil {
 		rec := u.Deployment
+		if u.AttemptDescription != "" {
+			w, cerr := eng.ComposeCheckFor(&rec, true)
+			if cerr != nil {
+				return "", cerr
+			}
+			if w != "" {
+				answer["warning"] = w
+			}
+		}
+		if rec.Status == "error" {
+			return "", engine.DeployErrorStateError(&rec, u.AttemptDescription != "")
+		}
 		answer["message"] = i18n.Tf("deploy updates VM %s of this directory's deployment: it uploads the compose file and runs 'docker compose up -d' there (no new VM; a floating IP only for a VM without a public IP, see creates).",
 			"deploy обновляет ВМ %s развёртывания этого каталога: загружает на неё compose-файл и выполняет 'docker compose up -d' (новой ВМ нет; floating IP — только для ВМ без внешнего IP, см. creates).",
 			quoteCloud(firstNonEmptyStr(rec.VMName, rec.VMID)))
@@ -2061,6 +2111,12 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 				"На ВМ %s уже работает тот же compose-файл: deploy делать нечего, вызов с confirmed=true ничего не изменит. force=true — развернуть заново.",
 				quoteCloud(firstNonEmptyStr(rec.VMName, rec.VMID)))
 		}
+		s.pinDeployTarget(eng.StateDir, engine.DeployTarget{
+			ProjectID: projectscope.Canonical(u.ProjectID),
+			Action:    "update",
+			VMID:      rec.VMID,
+			Attempt:   u.AttemptDescription,
+		})
 		return s.deployAddressAnswer(ctx, eng, answer), nil
 	}
 	// The VM deploy would create, with the reads of provision's preview
@@ -2086,6 +2142,14 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 	} else {
 		answer["port_rules"] = sgrules.UncheckedPorts(stringArg(args, "cidr"))
 	}
+	createProject := firstNonEmptyStr(eng.Config.ProjectID, s.projectID(ctx))
+	if p != nil && p.ProjectID != "" {
+		createProject = p.ProjectID
+	}
+	s.pinDeployTarget(eng.StateDir, engine.DeployTarget{
+		ProjectID: projectscope.Canonical(createProject),
+		Action:    "create",
+	})
 	return s.deployAddressAnswer(ctx, eng, answer), nil
 }
 
@@ -2752,16 +2816,10 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			}
 			noteUnknownStackVM(ctx)
 			createErr := vmCreateError(err, req.SecretMetadata)
-			var fipErr error
-			if bootFIP != nil {
-				fipErr = stderrors.New(i18n.T(
-					"floating IP was kept because the VM creation outcome is unknown",
-					"floating IP сохранён, так как исход создания ВМ неизвестен"))
-			}
 			if access.fileID != "" {
 				createErr = unknownVMCreateError(err)
 			}
-			return fipLeftAnswer(createErr, bootFIP, fipErr, access.fileID), true
+			return fipRetainedAnswer(createErr, bootFIP, access.fileID), true
 		}
 		// Recorded at once, as the CLI deploy does: a hard stop during the wait
 		// below (kill, OOM) must not leave the VM and its boot FIP billed with no
@@ -3644,6 +3702,35 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		rulesPlanned = sgrules.Plan(sf, ids...)
 	}
+	var matchedAttempt *state.EngineDeployAttempt
+	if target.CreationDescription != "" {
+		for _, a := range sf.AllPendingEngineDeployAttempts() {
+			if a.ProjectID == projectID && a.Description == target.CreationDescription {
+				if err := eng.CheckDeployAttemptOwner(a); err != nil {
+					if s.projectBound {
+						return nil, boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
+					}
+					return nil, err
+				}
+				cp := a
+				matchedAttempt = &cp
+				recordedHere = true
+				if fipRec.FloatingIPID == "" && a.FloatingIPID != "" {
+					fipRec.FloatingIPID = a.FloatingIPID
+				}
+				if fipRec.VMIP == "" && a.FloatingIP != "" {
+					fipRec.VMIP = a.FloatingIP
+				}
+				if fipRec.VMName == "" && a.VMName != "" {
+					fipRec.VMName = a.VMName
+				}
+				if fipRec.Status == "" {
+					fipRec.Status = "destroying"
+				}
+				break
+			}
+		}
+	}
 	if err := eng.CheckDestroyReceipt(sf, &fipRec, projectID); err != nil {
 		if s.projectBound {
 			return nil, boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
@@ -3985,8 +4072,14 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			for _, id := range ids {
 				rules.Add(sgrules.Close(ctx, eng.Cloud, sf, id, projectID, eng.Maker()))
 			}
+			if matchedAttempt != nil {
+				sf.ForgetDeployAttempt(matchedAttempt.Description)
+			}
 			if fipLeft || extraPending || receiptPending {
 				rec := state.DeploymentRecord{ID: target.ID, VMID: target.ID, VMName: target.Name, ProjectID: projectID, CreatedAt: time.Now()}
+				if matchedAttempt != nil && matchedAttempt.CreatedBy != nil {
+					rec.CreatedBy = matchedAttempt.CreatedBy
+				}
 				for _, d := range sf.Deployments {
 					if d.VMID == target.ID {
 						rec = d
@@ -4287,7 +4380,8 @@ func (s *Registry) addressFields(err, werr error) map[string]any {
 	return fields
 }
 
-// fipLeftAnswer reports the resources retained after a failed VM request.
+// fipLeftAnswer reports a boot floating IP whose release DELETE was attempted
+// after a definite VM create rejection and failed or remained unconfirmed.
 func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error, fileID string) string {
 	fields := map[string]any{}
 	if path := config.VMAccessPath(fileID); path != "" {
@@ -4296,6 +4390,7 @@ func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error, fileID st
 	}
 	if fipErr != nil && fip != nil {
 		fields["floating_ip_release_unconfirmed"] = true
+		fields["floating_ip_status"] = "release_unconfirmed"
 		if safeFIPID(fip.ID) {
 			fields["floating_ip_id"] = fip.ID
 		}
@@ -4305,6 +4400,37 @@ func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error, fileID st
 		fields["warning"] = i18n.T(
 			"The floating IP created for this VM could not be released and may still be billed; check floating_ip_id / floating_ip and ask the person whether to release it (release_floating_ip).",
 			"Floating IP, созданный для этой ВМ, не удалось освободить, и он может тарифицироваться; проверьте floating_ip_id / floating_ip и спросите человека, освободить ли его (release_floating_ip).")
+	}
+	return errAnswer(err, fields)
+}
+
+// fipRetainedAnswer reports a boot floating IP that was intentionally kept
+// (no DELETE was sent) because the VM creation outcome is unknown (e.g. HTTP
+// 500, 408, or dropped connection with an empty or unreadable VM list).
+func fipRetainedAnswer(err error, fip *provision.FloatingIP, fileID string) string {
+	fields := map[string]any{}
+	if path := config.VMAccessPath(fileID); path != "" {
+		fields["access_file"] = path
+		fields["access_file_note"] = accessFileNote()
+	}
+	if fip != nil {
+		fields["floating_ip_retained"] = true
+		fields["floating_ip_status"] = "retained"
+		if safeFIPID(fip.ID) {
+			fields["floating_ip_id"] = fip.ID
+		}
+		if safeFIPAddr(fip.IPAddress) {
+			fields["floating_ip"] = fip.IPAddress
+		}
+		fields["warning"] = i18n.T(
+			"The floating IP was kept (not released) because the VM creation outcome is unknown and the VM may still be created with this address; it may still be billed. Check vm_list and list_floating_ips and ask the person whether to delete the VM or release the address (release_floating_ip).",
+			"Floating IP намеренно удержан (удаление не вызывалось), так как исход создания ВМ неизвестен и ВМ может создаться с этим адресом; адрес может тарифицироваться. Проверьте vm_list и list_floating_ips и спросите человека, удалять ли ВМ или освобождать адрес (release_floating_ip).")
+		var ce *clierrors.CLIError
+		if !stderrors.As(err, &ce) || ce.Hint == "" {
+			fields["hint"] = i18n.T(
+				"Check vm_list and list_floating_ips to verify whether the VM was created before retrying or releasing floating_ip_id.",
+				"Проверьте vm_list и list_floating_ips, чтобы выяснить, создалась ли ВМ, прежде чем повторять вызов или освобождать floating_ip_id.")
+		}
 	}
 	return errAnswer(err, fields)
 }

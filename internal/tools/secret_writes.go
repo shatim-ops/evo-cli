@@ -76,7 +76,8 @@ var (
 var refusalKeys = map[string]bool{
 	"status": true, "reason": true, "hint": true, "warning": true, "argument": true, "format": true,
 	"access_denied": true, "http_status": true, apiStatusField: true,
-	"access_file": true, "access_file_note": true, "floating_ip_release_unconfirmed": true,
+	"access_file": true, "access_file_note": true,
+	"floating_ip_release_unconfirmed": true, "floating_ip_retained": true, "floating_ip_status": true,
 }
 
 // untrustedError reports an error answer whose text is a service's: its
@@ -146,9 +147,12 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 			out[k] = v
 		}
 	}
-	// Preserve validated floating IP identifiers when a boot FIP could not be
-	// released after a failed VM create, and keep them marked _untrusted.
-	if unconfirmed, _ := m["floating_ip_release_unconfirmed"].(bool); unconfirmed {
+	// Preserve validated floating IP identifiers when a boot FIP was either
+	// retained due to an unknown VM create outcome or could not be released,
+	// and keep them marked _untrusted.
+	unconfirmed, _ := m["floating_ip_release_unconfirmed"].(bool)
+	retained, _ := m["floating_ip_retained"].(bool)
+	if unconfirmed || retained {
 		var untrustedOut []string
 		if id, _ := m["floating_ip_id"].(string); safeFIPID(id) {
 			out["floating_ip_id"] = id

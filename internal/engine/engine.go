@@ -81,6 +81,16 @@ type Engine struct {
 	decided bool
 }
 
+// DeployTarget pins the approved deploy action, project and target identity
+// shown in the preview so Deploy can re-verify them under state.Lock before
+// any cloud write, SSH connect, or upload.
+type DeployTarget struct {
+	ProjectID string
+	Action    string // "create" or "update"
+	VMID      string // approved VM UUID when Action == "update"
+	Attempt   string // pending deployAttempt description when Action == "update" from a receipt
+}
+
 // DeployResult identifies the VM this call created, updated or found unchanged.
 type DeployResult struct {
 	Record state.DeploymentRecord
@@ -90,7 +100,11 @@ type DeployResult struct {
 // DeployOptions holds parameters for the deploy command.
 type DeployOptions struct {
 	// Result receives the outcome selected under the state lock.
-	Result         *DeployResult
+	Result *DeployResult
+	// ExpectedTarget, when non-nil, is verified under state.Lock against the
+	// effective project, action (create/update) and target VM/attempt identity
+	// before any cloud write, SSH connect or upload.
+	ExpectedTarget *DeployTarget
 	ComposeFile    string
 	Flavor         string // "auto" or explicit flavor name
 	Region         string
