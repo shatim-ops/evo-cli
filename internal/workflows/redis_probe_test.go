@@ -42,7 +42,18 @@ func TestWorkflows_CleanupKnowsEveryCluster(t *testing.T) {
 			kinds[k] = true
 		}
 	}
-	kinds["k8s"] = strings.Contains(cleanup, `k8s_list`) && strings.Contains(cleanup, `startswith("evo-e2e-")`)
+	helper, err := os.ReadFile(filepath.Join("..", "..", ".github", "scripts", "k8s-delete.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := os.ReadFile(filepath.Join("..", "..", ".github", "scripts", "e2e_cluster_list.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds["k8s"] = strings.Contains(cleanup, `k8s-delete.sh 'evo-e2e-*'`) &&
+		strings.Contains(string(helper), "cluster_list k8s") && strings.Contains(string(list), `evo tools call "${kind}_list"`) &&
+		strings.Contains(string(helper), "k8s_delete") &&
+		strings.Contains(string(helper), "e2e_live_runs.sh")
 	found := 0
 	for name, j := range jobs {
 		c := j.Env["CLUSTER"]

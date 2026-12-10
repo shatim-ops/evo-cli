@@ -29,23 +29,46 @@
 MCP_ISERR='' MCP_TOOK=0 MCP_CALLS=0 MCP_MAXTOOK=0 MCP_FOLLOW=''
 mcp_id=10
 
+# Один ответ на конкретный запрос в потоке stdio или HTTP.
+mcp_result() {
+	jq -ces --argjson id "$1" '
+		map(select(.id == $id)) | select(length == 1) | .[0] |
+		select(.jsonrpc == "2.0" and (has("error") | not)) |
+		.result | objects' 2>/dev/null
+}
+
+# Сервер evo возвращает один текстовый блок с документом JSON.
+mcp_tool_result() {
+	mcp_result "$1" | jq -ce '
+		select((.isError | type) == "boolean" and (.content | type == "array" and length == 1)
+			and .content[0].type == "text") |
+		{isError, body: (.content[0].text | fromjson)} |
+		select(.body | type == "object" or type == "array")' 2>/dev/null
+}
+
 mcp_call() {
-	local t0=$SECONDS rc ts=()
+	local t0=$SECONDS rc=0 ts=()
 	[ -z "${MCP_TOOLSETS:-}" ] || ts=(--toolsets "$MCP_TOOLSETS")
 	mcp_id=$((mcp_id + 1))
 	printf '%s\n' \
 		'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cloud-e2e","version":"1"}}}' \
 		'{"jsonrpc":"2.0","method":"notifications/initialized"}' \
 		"$(jq -cn --arg n "$1" --argjson a "$2" --argjson i "$mcp_id" '{jsonrpc:"2.0", id:$i, method:"tools/call", params:{name:$n, arguments:$a}}')" |
-		timeout "${MCP_SESSION_LIMIT:-105}" evo mcp "${ts[@]}" >"${MCP_WORK:?}/out" 2>/dev/null
-	rc=$?
+		timeout "${MCP_SESSION_LIMIT:-105}" evo mcp "${ts[@]}" >"${MCP_WORK:?}/out" 2>/dev/null || rc=$?
 	MCP_TOOK=$((SECONDS - t0))
-	jq -c --argjson i "$mcp_id" 'select(.id == $i) | .result' "$MCP_WORK/out" >"$MCP_WORK/res" 2>/dev/null
-	MCP_ISERR=$(jq -r '.isError // false' "$MCP_WORK/res" 2>/dev/null)
-	[ -n "$MCP_ISERR" ] || MCP_ISERR="нет ответа"
-	# 124 — сеанс оборвал timeout: не ответ сервера, а его отсутствие.
-	[ "$rc" != 124 ] || MCP_ISERR="тайм-аут сеанса"
-	jq -r '.content[0].text // empty' "$MCP_WORK/res" >"$MCP_WORK/r.json" 2>/dev/null || : >"$MCP_WORK/r.json"
+	: >"$MCP_WORK/r.json"
+	case "$rc" in
+	124) MCP_ISERR="тайм-аут сеанса" ;;
+	0)
+		if mcp_result 1 <"$MCP_WORK/out" >/dev/null &&
+			mcp_tool_result "$mcp_id" <"$MCP_WORK/out" >"$MCP_WORK/res"; then
+			MCP_ISERR=$(jq -r '.isError' "$MCP_WORK/res")
+			jq -c '.body' "$MCP_WORK/res" >"$MCP_WORK/r.json"
+		else
+			MCP_ISERR="нет ответа"
+		fi ;;
+	*) MCP_ISERR="нет ответа" ;;
+	esac
 }
 
 mcp_follow() {
