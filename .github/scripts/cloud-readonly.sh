@@ -157,7 +157,7 @@ run market evo marketplace list --json
 if [ "$rc" = 0 ] && j -e '(.items | type == "array") and (.items | length) == .shown and (.counts["vm-os"] | numbers > 0) and (.counts["k8s-addon"] | numbers > 0) and ((.warnings // []) | length) == 0' "$tmp/out" >/dev/null; then
 	ok "marketplace list --json" "элементов: $(j '.items | length' "$tmp/out")"
 else
-	bad "marketplace list --json" "код $rc, reason $reason, предупреждений: $(j -r '(.warnings // []) | length' "$tmp/out")"
+	bad "marketplace list --json" "код $rc, reason $reason, предупреждений: $(j -er '(.warnings // []) | length' "$tmp/out" || echo '?')"
 fi
 
 echo "== Инструменты только для чтения"
@@ -222,7 +222,7 @@ h=$(openssl rand -hex 16)
 nf="${h:0:8}-${h:8:4}-4${h:13:3}-8${h:17:3}-${h:20:12}"
 for t in lb_delete tg_delete vpc_delete snat_delete; do
 	run "$t" timeout 120 evo tools call "$t" --arg id="$nf" --json
-	gone=$(j -r 'select(.status == "already_deleted" and .existed == false) | .status' "$tmp/out")
+	gone=$(j -r 'select(type == "object" and .status == "already_deleted" and .existed == false) | .status' "$tmp/out") || gone=
 	# Итог — delete_absent_verdict.sh (проверен на образцах): FAIL — только
 	# дефект evo; отказ платформы — warn «не покрыто», 5xx — и ::warning.
 	v=$("$here/delete_absent_verdict.sh" "$rc" "$reason" "$gone")
@@ -406,7 +406,7 @@ if listed image_list '{"type":"private"}' images || listed image_list '{}' image
 fi
 if listed dns_zones '{}' zones; then
 	zone=$rid
-	vis=$(firstid zones visibility <"$tmp/tool-body")
+	vis=$(firstid zones visibility <"$tmp/tool-body") || vis=
 	case $vis in
 	public | private)
 		owned dns_zone_get "$(jq -cn --arg id "$zone" --arg type "$vis" '{id:$id,type:$type}')"
@@ -454,9 +454,14 @@ iam=
 if [ -n "${KEY_ID:-}" ] && [ -n "${SECRET:-}" ]; then
 	iam=$(jq -n --arg k "$KEY_ID" --arg s "$SECRET" '{keyId:$k, secret:$s}' |
 		curl -fsS --connect-timeout 10 --max-time 30 -X POST https://iam.api.cloud.ru/api/v1/auth/token -H 'Content-Type: application/json' --data-binary @- 2>/dev/null |
-		j -r '.access_token // .accessToken // empty')
+		j -ers 'select(length == 1) | .[0] | (.access_token // .accessToken) | strings |
+			select(length > 0 and (test("[^!-~]") | not))') || iam=
 fi
 if [ -n "$iam" ]; then
+	if [ "${GITHUB_ACTIONS:-}" = true ]; then
+		# Токен однострочный. Экранируем % для команды раннера.
+		printf '::add-mask::%s\n' "${iam//%/%25}"
+	fi
 	for svc in monitoring audit; do
 		case "$svc" in
 		monitoring) url="https://monitoring.api.cloud.ru/v1/$PROJECT/export_metrics" ;;
