@@ -392,7 +392,7 @@ func validateInterface(in *provision.Interface) error {
 	} {
 		if strings.TrimSpace(req.val) == "" {
 			return clierrors.New(clierrors.CodeAPIError,
-				i18n.Tf("interface response missing %s", "в ответе об интерфейсе отсутствует обязательное поле %s", req.field),
+				i18n.Tf("interface response missing %q", "в ответе об интерфейсе отсутствует обязательное поле %q", req.field),
 				i18n.T("Retry the read; evo does not accept an incomplete interface record.",
 					"Повторите чтение: evo не принимает неполную запись об интерфейсе."))
 		}
