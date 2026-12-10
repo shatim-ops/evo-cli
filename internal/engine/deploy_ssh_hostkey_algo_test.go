@@ -25,13 +25,14 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deploy"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 type testEngineDSAPubKey struct{ wire []byte }
 
-func (k testEngineDSAPubKey) Type() string    { return ssh.InsecureKeyAlgoDSA }
+func (k testEngineDSAPubKey) Type() string    { return images.SSHKeyAlgoDSA }
 func (k testEngineDSAPubKey) Marshal() []byte { return k.wire }
 func (k testEngineDSAPubKey) Verify([]byte, *ssh.Signature) error {
 	return stderrors.New("unsupported")
@@ -41,7 +42,7 @@ type testEngineDSASigner struct{ pub testEngineDSAPubKey }
 
 func (s testEngineDSASigner) PublicKey() ssh.PublicKey { return s.pub }
 func (s testEngineDSASigner) Sign(io.Reader, []byte) (*ssh.Signature, error) {
-	return &ssh.Signature{Format: ssh.InsecureKeyAlgoDSA, Blob: make([]byte, 40)}, nil
+	return &ssh.Signature{Format: images.SSHKeyAlgoDSA, Blob: make([]byte, 40)}, nil
 }
 
 const real1024DSAPubBlobB64 = "AAAAB3NzaC1kc3MAAACBAOprjCryDU1XbBmuqBbAURK8RG23hefVgxbGNMnMDZPrRDPW5eqWbfd7Z7xAkn5NIZkj8JnXI0/4wKcCdxx5QoxdeF3kpB4++UU8dAQ5PGMgMMCNYSxONMZpq5jUe8It6QN8D+nZivkMjFklV/qWhnlQ9+miNXljlGoRvtZ2uWwFAAAAFQDS/P2V6R+h/TajKFpCi96nB7+huwAAAIAIl1BaF70n8/u1h0k08emoEphbRxMSBPixohFuhp/CmTtBKXmN7VY9XsLeoG6YBX+5etfF5pA0hGikDQuTrEJULVpopWSoITK+rZDpnjouyjfPAXzrKJLm/SrNC2w8YW6qCV8U7cm79gzSw6CBHkoM/ganoq5kvujeIWJKCf8nBQAAAIEAtvehVirsTqBrToDv+8e+lnJ0FF22b8HOJKcZgRRv/FOoIWB4l1o1KXi9SlBo/9Ov0drc4s2SlgKoNuWxX0WkQRjfYBsUG+NnWkBJ4d1AjCRPQWLUhmKH1w8+KXTIGvsTrVCB+sh7jyXFkGHOc28bF4xELtKEkYwgh8+lePcXzrw="
@@ -274,72 +275,101 @@ func TestDeployAndLogs_DSAOnlyHostKey_RecordsPermanentStatus(t *testing.T) {
 	})
 }
 
-// MEDIUM 1: compose deploy with an explicit DSA key in .evo.yaml image_metadata
-// must fail with CONFIG_INVALID before consent (0 Gate/FIP/VM calls), while a
-// supported Ed25519 key preserves its explicit metadata behavior.
+// D134: compose deploy with an explicit DSA key (with or without
+// authorized_keys options such as no-pty) in .evo.yaml image_metadata must fail
+// with CONFIG_INVALID before consent (0 Gate/FIP/VM calls), while supported
+// Ed25519 keys — including with standard authorized_keys options like no-pty —
+// succeed and preserve their exact metadata value in CreateVM.
 func TestDeploy_ComposeImageMetadata_DSAKeyRefusedBeforeConsent(t *testing.T) {
-	dsaKey := ssh.InsecureKeyAlgoDSA + " " + real1024DSAPubBlobB64 + " legacy@host"
+	dsaKey := images.SSHKeyAlgoDSA + " " + real1024DSAPubBlobB64 + " legacy@host"
+	dsaWithNoPty := "no-pty " + dsaKey
 	_, clientPub := testEngineClientKey(t)
 	edKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(clientPub))) + " owner@host"
+	edWithNoPty := "no-pty " + edKey
 
-	t.Run("explicit DSA key in .evo.yaml refused before consent with 0 FIP and VM calls", func(t *testing.T) {
-		cloud := catalogForDeploy()
-		var fipCalls, vmCalls, gateCalls int
-		cloud.createFloatingIPFn = func(_ context.Context, _ provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
-			fipCalls++
-			return &provision.FloatingIP{ID: "fip-1", IPAddress: "127.0.0.1"}, nil
-		}
-		cloud.createVMFn = func(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
-			vmCalls++
-			return &provision.VM{ID: "vm-1", Name: req.Name, Status: "active"}, nil
-		}
-		eng, dir := newTestEngine(t, cloud, newMockDeployer())
-		eng.Config.ImageID = imgUbuntu
-		eng.Config.ImageMetadata = map[string]string{"public_key": dsaKey}
+	for _, tc := range []struct {
+		name string
+		key  string
+	}{
+		{"explicit DSA key in .evo.yaml refused before consent with 0 FIP and VM calls", dsaKey},
+		{"explicit DSA key with no-pty option in .evo.yaml refused before consent with 0 FIP and VM calls", dsaWithNoPty},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := catalogForDeploy()
+			var fipCalls, vmCalls, gateCalls int
+			cloud.createFloatingIPFn = func(_ context.Context, _ provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+				fipCalls++
+				return &provision.FloatingIP{ID: "fip-1", IPAddress: "127.0.0.1"}, nil
+			}
+			cloud.createVMFn = func(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+				vmCalls++
+				return &provision.VM{ID: "vm-1", Name: req.Name, Status: "active"}, nil
+			}
+			eng, dir := newTestEngine(t, cloud, newMockDeployer())
+			eng.Config.ImageID = imgUbuntu
+			eng.Config.ImageMetadata = map[string]string{"public_key": tc.key}
 
-		opts := newDeployOpts(t, dir)
-		opts.Gate = func(_ context.Context, _ *confirm.Preview) (bool, error) {
-			gateCalls++
-			return true, nil
-		}
-		err := eng.Deploy(context.Background(), opts)
-		if err == nil {
-			t.Fatal("Deploy accepted explicit DSA key in .evo.yaml")
-		}
-		if got := clerrors.Reason(err); got != clerrors.CodeConfigInvalid {
-			t.Fatalf("reason = %q, want %q (err: %v)", got, clerrors.CodeConfigInvalid, err)
-		}
-		if got := clerrors.ExitCode(err); got != clerrors.ExitAuth {
-			t.Fatalf("exit code = %d, want %d", got, clerrors.ExitAuth)
-		}
-		var ce *clerrors.CLIError
-		if !stderrors.As(err, &ce) {
-			t.Fatalf("expected *CLIError, got %T", err)
-		}
-		if !strings.Contains(ce.Message, "ssh-dss") || !strings.Contains(ce.Message, "DSA") {
-			t.Errorf("message = %q, want ssh-dss (DSA)", ce.Message)
-		}
-		if !strings.Contains(ce.Hint, "ssh-keygen -t ed25519") {
-			t.Errorf("hint = %q, want Ed25519 guidance", ce.Hint)
-		}
-		if gateCalls != 0 || fipCalls != 0 || vmCalls != 0 || cloud.createCalled {
-			t.Errorf("side effects before refusal: gate=%d fip=%d vm=%d createCalled=%v", gateCalls, fipCalls, vmCalls, cloud.createCalled)
-		}
-	})
+			opts := newDeployOpts(t, dir)
+			opts.Gate = func(_ context.Context, _ *confirm.Preview) (bool, error) {
+				gateCalls++
+				return true, nil
+			}
+			err := eng.Deploy(context.Background(), opts)
+			if err == nil {
+				t.Fatal("Deploy accepted explicit DSA key in .evo.yaml")
+			}
+			if got := clerrors.Reason(err); got != clerrors.CodeConfigInvalid {
+				t.Fatalf("reason = %q, want %q (err: %v)", got, clerrors.CodeConfigInvalid, err)
+			}
+			if got := clerrors.ExitCode(err); got != clerrors.ExitAuth {
+				t.Fatalf("exit code = %d, want %d", got, clerrors.ExitAuth)
+			}
+			var ce *clerrors.CLIError
+			if !stderrors.As(err, &ce) {
+				t.Fatalf("expected *CLIError, got %T", err)
+			}
+			if !strings.Contains(ce.Message, "ssh-dss") || !strings.Contains(ce.Message, "DSA") {
+				t.Errorf("message = %q, want ssh-dss (DSA)", ce.Message)
+			}
+			if !strings.Contains(ce.Hint, "ssh-keygen -t ed25519") {
+				t.Errorf("hint = %q, want Ed25519 guidance", ce.Hint)
+			}
+			if gateCalls != 0 || fipCalls != 0 || vmCalls != 0 || cloud.createCalled {
+				t.Errorf("side effects before refusal: gate=%d fip=%d vm=%d createCalled=%v", gateCalls, fipCalls, vmCalls, cloud.createCalled)
+			}
+		})
+	}
 
-	t.Run("explicit Ed25519 key in .evo.yaml succeeds and stays in request metadata", func(t *testing.T) {
-		cloud := catalogForDeploy()
-		eng, dir := newTestEngine(t, cloud, newMockDeployer())
-		eng.Config.ImageID = imgUbuntu
-		eng.Config.ImageMetadata = map[string]string{"public_key": edKey}
+	for _, tc := range []struct {
+		name string
+		key  string
+	}{
+		{"explicit Ed25519 key in .evo.yaml succeeds and stays in request metadata", edKey},
+		{"explicit Ed25519 key with no-pty in .evo.yaml succeeds and stays verbatim in CreateVM", edWithNoPty},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := catalogForDeploy()
+			eng, dir := newTestEngine(t, cloud, newMockDeployer())
+			eng.Config.ImageID = imgUbuntu
+			eng.Config.ImageMetadata = map[string]string{"public_key": tc.key}
 
-		if err := eng.Deploy(context.Background(), newDeployOpts(t, dir)); err != nil {
-			t.Fatalf("Deploy with valid Ed25519 in .evo.yaml failed: %v", err)
-		}
-		if got := cloud.createReq.ImageMetadata["public_key"]; got != edKey {
-			t.Errorf("CreateVM ImageMetadata[public_key] = %q, want %q", got, edKey)
-		}
-	})
+			var res DeployResult
+			opts := newDeployOpts(t, dir)
+			opts.Result = &res
+			if err := eng.Deploy(context.Background(), opts); err != nil {
+				t.Fatalf("Deploy with %s failed: %v", tc.name, err)
+			}
+			if !cloud.createCalled {
+				t.Fatal("CreateVM was not called")
+			}
+			if res.Record.Status != "running" || res.Record.VMID == "" {
+				t.Errorf("DeployResult record = %+v, want running with non-empty VMID", res.Record)
+			}
+			if got := cloud.createReq.ImageMetadata["public_key"]; got != tc.key {
+				t.Errorf("CreateVM ImageMetadata[public_key] = %q, want verbatim %q", got, tc.key)
+			}
+		})
+	}
 }
 
 // LOW 3: Logs on a VM in transitional states ("starting", "rebooting") must NOT

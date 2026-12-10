@@ -8,10 +8,16 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"math/big"
+	"sort"
 	"strings"
 
-	"golang.org/x/crypto/ssh"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
+
+// SSHKeyAlgoDSA is the RFC 4253 / OpenSSH protocol identifier for the removed
+// legacy DSA key algorithm ("ssh-dss").
+const SSHKeyAlgoDSA = "ssh-dss"
 
 // IsUnsupportedDSAKey reports whether line is a well-formed OpenSSH public key
 // line using the removed legacy DSA algorithm ("ssh-dss"). When allowOptions is
@@ -28,7 +34,62 @@ func IsUnsupportedDSAKey(line string, allowOptions bool) bool {
 	if !allowOptions {
 		return false
 	}
-	// Skip leading authorized_keys options (quote-aware).
+	rest, ok := skipAuthorizedKeysOptions(s)
+	if !ok {
+		return false
+	}
+	return isDSATypeAndBlob(rest)
+}
+
+// LooksLikeSSHPublicKey reports whether s (or any non-empty line within it)
+// looks like an OpenSSH public key entry, including legacy ssh-dss (DSA) or
+// malformed/non-canonical keys, with or without leading authorized_keys options.
+func LooksLikeSSHPublicKey(s string) bool {
+	for _, line := range strings.Split(s, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if hasSSHKeyAlgoPrefix(trimmed) {
+			return true
+		}
+		if rest, ok := skipAuthorizedKeysOptions(trimmed); ok && hasSSHKeyAlgoPrefix(rest) {
+			return true
+		}
+	}
+	return false
+}
+
+// ErrUnsupportedDSAMetadataField builds the CONFIG_INVALID error for an image
+// metadata field carrying an unsupported ssh-dss (DSA) public key.
+func ErrUnsupportedDSAMetadataField(fieldName string) error {
+	return clierrors.New(clierrors.CodeConfigInvalid,
+		i18n.Tf("image metadata field %q uses unsupported SSH key algorithm ssh-dss (DSA)", "поле метаданных образа %q использует неподдерживаемый алгоритм SSH-ключа ssh-dss (DSA)", fieldName),
+		i18n.Tf("DSA (ssh-dss) keys are no longer supported. Generate an Ed25519 key (ssh-keygen -t ed25519) or set image_metadata.%[1]s (evo vm create: --meta %[1]s=…) to an RSA/ECDSA OpenSSH .pub key.",
+			"Ключи DSA (ssh-dss) больше не поддерживаются. Создайте ключ Ed25519 (ssh-keygen -t ed25519) или передайте в image_metadata.%[1]s (evo vm create: --meta %[1]s=…) публичный ключ RSA или ECDSA из файла .pub.", fieldName))
+}
+
+// RejectUnsupportedDSAValues checks explicit image_metadata values in sorted
+// key order and rejects any ssh-dss (DSA) key (with or without authorized_keys
+// options) with CONFIG_INVALID.
+func RejectUnsupportedDSAValues(values map[string]string) error {
+	if len(values) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if IsUnsupportedDSAKey(values[k], true) {
+			return ErrUnsupportedDSAMetadataField(k)
+		}
+	}
+	return nil
+}
+
+func skipAuthorizedKeysOptions(s string) (string, bool) {
 	inQuote := false
 	i := 0
 	for i < len(s) {
@@ -42,14 +103,41 @@ func IsUnsupportedDSAKey(line string, allowOptions bool) bool {
 		i++
 	}
 	if inQuote || i >= len(s) {
+		return "", false
+	}
+	rest := strings.TrimLeft(s[i:], " \t")
+	if rest == "" {
+		return "", false
+	}
+	return rest, true
+}
+
+func hasSSHKeyAlgoPrefix(s string) bool {
+	tok, rest, ok := cutASCIIWhitespace(s)
+	if !isKnownSSHKeyAlgo(tok) {
 		return false
 	}
-	return isDSATypeAndBlob(strings.TrimLeft(s[i:], " \t"))
+	return (ok && rest != "") || tok == SSHKeyAlgoDSA
+}
+
+func isKnownSSHKeyAlgo(tok string) bool {
+	switch tok {
+	case SSHKeyAlgoDSA,
+		"ssh-ed25519",
+		"ssh-rsa",
+		"ecdsa-sha2-nistp256",
+		"ecdsa-sha2-nistp384",
+		"ecdsa-sha2-nistp521",
+		"sk-ssh-ed25519@openssh.com",
+		"sk-ecdsa-sha2-nistp256@openssh.com":
+		return true
+	}
+	return strings.HasSuffix(tok, "-cert-v01@openssh.com")
 }
 
 func isDSATypeAndBlob(s string) bool {
 	keyType, rest, ok := cutASCIIWhitespace(s)
-	if !ok || keyType != ssh.InsecureKeyAlgoDSA {
+	if !ok || keyType != SSHKeyAlgoDSA {
 		return false
 	}
 	blobField, _, _ := cutASCIIWhitespace(rest)
@@ -64,7 +152,7 @@ func isDSATypeAndBlob(s string) bool {
 	// string "ssh-dss" followed by 4 canonical positive mpints (p, q, g, y)
 	// with 1024-bit P, 160-bit Q, and 0 < G, Y < P.
 	algo, tail, ok := readSSHString(raw)
-	if !ok || string(algo) != ssh.InsecureKeyAlgoDSA {
+	if !ok || string(algo) != SSHKeyAlgoDSA {
 		return false
 	}
 	p, tail, ok := readPositiveMPInt(tail)

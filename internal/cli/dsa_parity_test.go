@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
 )
@@ -83,7 +85,7 @@ func callStdioMCPTool(t *testing.T, s *mcp.Server, name string, args map[string]
 //
 // In English JSON CLI and MCP: stable schema and English error text are preserved.
 func TestDeployPlan_UserAuthorizedKeys_CLIHumanTableAndJSONParity(t *testing.T) {
-	dsaLine := ssh.InsecureKeyAlgoDSA + " " + real1024DSAPubBlobB64 + " legacy@example.test"
+	dsaLine := images.SSHKeyAlgoDSA + " " + real1024DSAPubBlobB64 + " legacy@example.test"
 	edPub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(fb180UserKey))
 	if err != nil {
 		t.Fatal(err)
@@ -204,7 +206,7 @@ func TestDeployPlan_UserAuthorizedKeys_CLIHumanTableAndJSONParity(t *testing.T) 
 // comment. A matching legacy Ed25519 plan continues to reach confirmation.
 func TestDeployApply_LegacySavedDSAPlanRefusedAllSurfaces(t *testing.T) {
 	const sentinelComment = "SENTINEL-LEGACY-DSA-COMMENT@example.test"
-	dsaKey := ssh.InsecureKeyAlgoDSA + " " + real1024DSAPubBlobB64 + " " + sentinelComment
+	dsaKey := images.SSHKeyAlgoDSA + " " + real1024DSAPubBlobB64 + " " + sentinelComment
 	edKey := fb180UserKey
 
 	now := time.Now().UTC()
@@ -375,6 +377,325 @@ func TestDeployApply_LegacySavedDSAPlanRefusedAllSurfaces(t *testing.T) {
 
 		if writes := fake.takeWrites(); len(writes) != 0 {
 			t.Errorf("preview-only positive control made cloud writes: %v", writes)
+		}
+	})
+}
+
+// D134: Unconfirmed MCP `deploy` over BOTH stdio and HTTP transports with a
+// Compose `.evo.yaml` carrying a DSA key (plain or with no-pty) must fail
+// immediately with CONFIG_INVALID (NOT confirmation_required) and 0 VM/FIP
+// writes, while Ed25519 (plain and with no-pty) continues to reach
+// confirmation_required.
+func TestMCPDeploy_ComposeDSAInEvoYAML_RefusedBeforeConfirmationBothTransports(t *testing.T) {
+	dsaKey := images.SSHKeyAlgoDSA + " " + real1024DSAPubBlobB64 + " legacy@host"
+	dsaNoPty := "no-pty " + dsaKey
+	edKey := fb180UserKey
+	edNoPty := "no-pty " + edKey
+
+	const composeYAML = "services:\n  web:\n    image: nginx:alpine\n    ports:\n      - \"80:80\"\n"
+
+	writeProject := func(t *testing.T, dir, pubKey string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, "docker-compose.yml"), []byte(composeYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		evoYAML := "project_id: " + pvProject + "\n" +
+			"region: " + pvZone + "\n" +
+			"image_id: " + pvImage + "\n" +
+			"image_metadata:\n" +
+			"  public_key: " + strconv.Quote(pubKey) + "\n"
+		if err := os.WriteFile(filepath.Join(dir, ".evo.yaml"), []byte(evoYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	newMCPServer := func() *mcp.Server {
+		s := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+			return toolEngine(o)
+		}, "fixture")
+		declareStateDir(s)
+		return s
+	}
+
+	for _, tc := range []struct {
+		name    string
+		pubKey  string
+		wantDSA bool
+	}{
+		{"dsa_plain", dsaKey, true},
+		{"dsa_no_pty", dsaNoPty, true},
+		{"ed25519_plain", edKey, false},
+		{"ed25519_no_pty", edNoPty, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, fake := withJSONWorld(t)
+			t.Setenv("EVO_LANG", "en")
+			i18n.SetLang(i18n.EN)
+			writeProject(t, w.dir, tc.pubKey)
+
+			for _, tr := range []struct {
+				name string
+				call func(*testing.T, *mcp.Server, string, map[string]any) (map[string]any, string, bool)
+			}{
+				{"stdio", callStdioMCPTool},
+				{"http", callHTTPMCPTool},
+			} {
+				t.Run(tr.name, func(t *testing.T) {
+					fake.reset()
+					m, raw, isErr := tr.call(t, newMCPServer(), "deploy", map[string]any{})
+					if tc.wantDSA {
+						if !isErr || m["reason"] != clerrors.CodeConfigInvalid {
+							t.Fatalf("%s deploy: isErr=%v reason=%v status=%v, want CONFIG_INVALID (%s)", tr.name, isErr, m["reason"], m["status"], raw)
+						}
+						if m["status"] == "confirmation_required" {
+							t.Fatalf("%s deploy returned confirmation_required for DSA key: %s", tr.name, raw)
+						}
+						if !strings.Contains(raw, "ssh-dss") || !strings.Contains(raw, "ssh-keygen -t ed25519") {
+							t.Errorf("%s deploy missing ssh-dss / Ed25519 hint: %s", tr.name, raw)
+						}
+					} else {
+						if !isErr || m["status"] != "confirmation_required" {
+							t.Fatalf("%s deploy: isErr=%v status=%v reason=%v, want confirmation_required (%s)", tr.name, isErr, m["status"], m["reason"], raw)
+						}
+					}
+					if writes := fake.takeWrites(); len(writes) != 0 {
+						t.Errorf("%s deploy made cloud writes on preview/refusal: %v", tr.name, writes)
+					}
+				})
+			}
+		})
+	}
+}
+
+// D134: Legacy saved plans on CLI, stdio MCP, and HTTP MCP:
+//
+//	(a) unverified schema + DSA in a non-standard image_metadata field (with and without password access);
+//	(b) non-canonical/corrupted ssh-dss key + canary comment (with and without password access);
+//	(c) positive control: valid Ed25519 plan (with and without schema verification) still reaches confirmation.
+func TestDeployApply_LegacySavedPlanEdgeCases_AllSurfaces(t *testing.T) {
+	const sentinelComment = "SENTINEL-LEGACY-PLAN-CANARY@example.test"
+	const corruptBlob = "AAAABROKENNONCANONICALBLOB"
+	dsaKey := images.SSHKeyAlgoDSA + " " + real1024DSAPubBlobB64 + " " + sentinelComment
+	corruptDSA := images.SSHKeyAlgoDSA + " " + corruptBlob + " " + sentinelComment
+	edKey := fb180UserKey
+
+	now := time.Now().UTC()
+	basePlan := func(planID string, withPassword bool) *deployplan.Plan {
+		p := &deployplan.Plan{
+			PlanID:    planID,
+			CreatedAt: now.Add(-2 * time.Minute),
+			ExpiresAt: now.Add(25 * time.Minute),
+			Product:   "bare",
+			Mode:      "manual",
+			ProjectID: pvProject,
+			VM: deployplan.VMSpec{
+				Name:   "web",
+				Flavor: deployplan.FlavorSpec{ID: pvFlavor, Name: "lowcost10-2-4", VCPUs: 2, RAMGB: 4, Share: "1:10"},
+				Image:  deployplan.RefSpec{ID: pvImage, Name: "Ubuntu-24.04"},
+				Zone:   deployplan.RefSpec{ID: pvZone, Name: "ru.AZ-1"},
+				Disk:   deployplan.DiskSpec{SizeGB: 20, Type: "SSD"},
+			},
+			Network:    deployplan.NetworkSpec{FloatingIP: true},
+			SSH:        deployplan.SSHSpec{Login: "user1", KeyName: "user-key"},
+			Cost:       pricing.Estimate{Currency: "RUB", ComputeMonthlyRub: 1000, DiskMonthlyRub: 200, TotalMonthlyRub: 1200, Source: pricing.SourceVCPURAM},
+			MetaStatic: map[string]string{"name": "user1", "hostname": "web"},
+		}
+		if withPassword {
+			p.MetaFields = []string{"linux_password"}
+		}
+		return p
+	}
+
+	newMCPServer := func() *mcp.Server {
+		s := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+			return toolEngine(o)
+		}, "fixture")
+		declareStateDir(s)
+		return s
+	}
+
+	refusalCases := []struct {
+		name  string
+		build func() *deployplan.Plan
+	}{
+		{
+			name: "empty_schema_nonstandard_dsa_field_with_password",
+			build: func() *deployplan.Plan {
+				p := basePlan("plan-000000000101", true)
+				p.MetaSchemaVerified = false
+				p.MetaStatic["custom_admin_ssh_key"] = dsaKey
+				return p
+			},
+		},
+		{
+			name: "empty_schema_nonstandard_dsa_field_without_password",
+			build: func() *deployplan.Plan {
+				p := basePlan("plan-000000000102", false)
+				p.MetaSchemaVerified = false
+				p.MetaStatic["custom_admin_ssh_key"] = dsaKey
+				return p
+			},
+		},
+		{
+			name: "corrupt_dsa_public_key_with_password",
+			build: func() *deployplan.Plan {
+				p := basePlan("plan-000000000103", true)
+				p.MetaSchemaVerified = true
+				p.CallerSSHKey = true
+				p.SSHKeyFields = []string{"public_key"}
+				p.SSHKeyFingerprint = "SHA256:legacyPlaceholder"
+				p.PublicKey = corruptDSA
+				p.MetaStatic["public_key"] = corruptDSA
+				return p
+			},
+		},
+		{
+			name: "corrupt_dsa_public_key_without_password",
+			build: func() *deployplan.Plan {
+				p := basePlan("plan-000000000104", false)
+				p.MetaSchemaVerified = true
+				p.CallerSSHKey = true
+				p.SSHKeyFields = []string{"public_key"}
+				p.SSHKeyFingerprint = "SHA256:legacyPlaceholder"
+				p.PublicKey = corruptDSA
+				p.MetaStatic["public_key"] = corruptDSA
+				return p
+			},
+		},
+		{
+			name: "empty_schema_corrupt_dsa_nonstandard_field_with_password",
+			build: func() *deployplan.Plan {
+				p := basePlan("plan-000000000105", true)
+				p.MetaSchemaVerified = false
+				p.MetaStatic["custom_admin_ssh_key"] = corruptDSA
+				return p
+			},
+		},
+	}
+
+	for _, tc := range refusalCases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, fake := withJSONWorld(t)
+			t.Setenv("EVO_LANG", "en")
+			i18n.SetLang(i18n.EN)
+
+			plan := tc.build()
+			if err := deployplan.Save(w.dir, plan); err != nil {
+				t.Fatal(err)
+			}
+
+			checkNoLeakAndNoWrites := func(surface, raw string) {
+				t.Helper()
+				for _, secret := range []string{sentinelComment, corruptBlob, real1024DSAPubBlobB64[:24]} {
+					if strings.Contains(raw, secret) {
+						t.Errorf("%s leaked key material (%q):\n%s", surface, secret, raw)
+					}
+				}
+				if writes := fake.takeWrites(); len(writes) != 0 {
+					t.Errorf("%s made unexpected cloud writes: %v", surface, writes)
+				}
+			}
+
+			// 1. CLI (with and without --yes).
+			for _, cliArgs := range [][]string{
+				{"--json", "deploy", "apply", plan.PlanID},
+				{"--json", "deploy", "apply", plan.PlanID, "--yes"},
+			} {
+				fake.reset()
+				code, stdout, stderr := runCLI(t, "", cliArgs...)
+				if code != clerrors.ExitAuth {
+					t.Errorf("CLI %v exit=%d, want %d (CONFIG_INVALID)\nstdout=%s\nstderr=%s", cliArgs, code, clerrors.ExitAuth, stdout, stderr)
+				}
+				combined := stdout + "\n" + stderr
+				if !strings.Contains(combined, clerrors.CodeConfigInvalid) || !strings.Contains(combined, "deploy plan") {
+					t.Errorf("CLI %v missing CONFIG_INVALID / replan hint:\n%s", cliArgs, combined)
+				}
+				checkNoLeakAndNoWrites("CLI "+strings.Join(cliArgs, " "), combined)
+			}
+
+			// 2. stdio MCP & HTTP MCP (with and without confirmed=true).
+			for _, tr := range []struct {
+				name string
+				call func(*testing.T, *mcp.Server, string, map[string]any) (map[string]any, string, bool)
+			}{
+				{"stdio", callStdioMCPTool},
+				{"http", callHTTPMCPTool},
+			} {
+				for _, confirmed := range []bool{false, true} {
+					fake.reset()
+					args := map[string]any{"plan_id": plan.PlanID}
+					if confirmed {
+						args["confirmed"] = true
+					}
+					m, raw, isErr := tr.call(t, newMCPServer(), "deploy_apply", args)
+					if !isErr || m["reason"] != clerrors.CodeConfigInvalid {
+						t.Errorf("%s MCP confirmed=%v: isErr=%v reason=%v status=%v, want CONFIG_INVALID (%s)", tr.name, confirmed, isErr, m["reason"], m["status"], raw)
+					}
+					if !strings.Contains(raw, "deploy_plan") {
+						t.Errorf("%s MCP confirmed=%v missing deploy_plan guidance: %s", tr.name, confirmed, raw)
+					}
+					checkNoLeakAndNoWrites(tr.name+" MCP", raw)
+				}
+			}
+		})
+	}
+
+	// (c) Positive control: valid Ed25519 plans (with verified schema AND without
+	// verified schema) continue to reach confirmation_required with 0 writes.
+	t.Run("positive_control_valid_ed25519_verified_and_unverified", func(t *testing.T) {
+		w, fake := withJSONWorld(t)
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang(i18n.EN)
+
+		// Verified schema Ed25519 plan -> confirmation_required on CLI, stdio, and HTTP.
+		verified := basePlan("plan-000000000106", true)
+		verified.MetaSchemaVerified = true
+		verified.CallerSSHKey = true
+		verified.SSHKeyFields = []string{"public_key"}
+		verified.SSHKeyFingerprint = deployplan.KeyFingerprint(edKey)
+		verified.PublicKey = edKey
+		verified.MetaStatic["public_key"] = edKey
+		if err := deployplan.Save(w.dir, verified); err != nil {
+			t.Fatal(err)
+		}
+
+		code, stdout, stderr := runCLI(t, "", "--json", "deploy", "apply", verified.PlanID)
+		if code != clerrors.ExitConfirmationRequired {
+			t.Errorf("CLI verified Ed25519 exit=%d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, stdout, stderr)
+		}
+		for _, tr := range []struct {
+			name string
+			call func(*testing.T, *mcp.Server, string, map[string]any) (map[string]any, string, bool)
+		}{
+			{"stdio", callStdioMCPTool},
+			{"http", callHTTPMCPTool},
+		} {
+			m, raw, isErr := tr.call(t, newMCPServer(), "deploy_apply", map[string]any{"plan_id": verified.PlanID})
+			if !isErr || m["status"] != "confirmation_required" {
+				t.Errorf("%s verified Ed25519: isErr=%v status=%v, want confirmation_required (%s)", tr.name, isErr, m["status"], raw)
+			}
+		}
+
+		// Unverified schema Ed25519 plan -> confirmation_required on CLI and stdio
+		// (HTTP preserves its existing schema-verification requirement).
+		unverified := basePlan("plan-000000000107", true)
+		unverified.MetaSchemaVerified = false
+		unverified.PublicKey = edKey
+		unverified.MetaStatic["public_key"] = edKey
+		if err := deployplan.Save(w.dir, unverified); err != nil {
+			t.Fatal(err)
+		}
+
+		code, stdout, stderr = runCLI(t, "", "--json", "deploy", "apply", unverified.PlanID)
+		if code != clerrors.ExitConfirmationRequired {
+			t.Errorf("CLI unverified Ed25519 exit=%d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, stdout, stderr)
+		}
+		mStdio, rawStdio, isErrStdio := callStdioMCPTool(t, newMCPServer(), "deploy_apply", map[string]any{"plan_id": unverified.PlanID})
+		if !isErrStdio || mStdio["status"] != "confirmation_required" {
+			t.Errorf("stdio unverified Ed25519: isErr=%v status=%v, want confirmation_required (%s)", isErrStdio, mStdio["status"], rawStdio)
+		}
+		if writes := fake.takeWrites(); len(writes) != 0 {
+			t.Errorf("positive control made cloud writes: %v", writes)
 		}
 	})
 }

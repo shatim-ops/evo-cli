@@ -21,6 +21,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
 )
 
 // real1024DSAPubBlobB64 is a genuine 1024/160-bit RFC 4253 ssh-dss public key
@@ -28,7 +29,7 @@ import (
 const real1024DSAPubBlobB64 = "AAAAB3NzaC1kc3MAAACBAOprjCryDU1XbBmuqBbAURK8RG23hefVgxbGNMnMDZPrRDPW5eqWbfd7Z7xAkn5NIZkj8JnXI0/4wKcCdxx5QoxdeF3kpB4++UU8dAQ5PGMgMMCNYSxONMZpq5jUe8It6QN8D+nZivkMjFklV/qWhnlQ9+miNXljlGoRvtZ2uWwFAAAAFQDS/P2V6R+h/TajKFpCi96nB7+huwAAAIAIl1BaF70n8/u1h0k08emoEphbRxMSBPixohFuhp/CmTtBKXmN7VY9XsLeoG6YBX+5etfF5pA0hGikDQuTrEJULVpopWSoITK+rZDpnjouyjfPAXzrKJLm/SrNC2w8YW6qCV8U7cm79gzSw6CBHkoM/ganoq5kvujeIWJKCf8nBQAAAIEAtvehVirsTqBrToDv+8e+lnJ0FF22b8HOJKcZgRRv/FOoIWB4l1o1KXi9SlBo/9Ov0drc4s2SlgKoNuWxX0WkQRjfYBsUG+NnWkBJ4d1AjCRPQWLUhmKH1w8+KXTIGvsTrVCB+sh7jyXFkGHOc28bF4xELtKEkYwgh8+lePcXzrw="
 
 func testValidDSAKey(comment string) string {
-	line := ssh.InsecureKeyAlgoDSA + " " + real1024DSAPubBlobB64
+	line := images.SSHKeyAlgoDSA + " " + real1024DSAPubBlobB64
 	if comment != "" {
 		line += " " + comment
 	}
@@ -448,5 +449,20 @@ func TestDeployPlanDelivery_LegacyDSAPlanRefusedAllModes(t *testing.T) {
 				t.Errorf("%s: expected CallerKey=true for valid Ed25519 plan", tc.name)
 			}
 		})
+	}
+}
+
+// D134: keyName must never quote raw unparseable key blobs or canary comments.
+func TestKeyName_UnparseableNeverLeaksRawText(t *testing.T) {
+	const canary = "CANARY-KEYNAME-SECRET@example.test"
+	for _, bad := range []string{
+		images.SSHKeyAlgoDSA + " AAAABROKEN " + canary,
+		"ssh-ed25519 AAAABROKEN " + canary,
+		"garbage-line " + canary,
+	} {
+		got := keyName(bad)
+		if strings.Contains(got, canary) || strings.Contains(got, "AAAABROKEN") {
+			t.Errorf("keyName(%q) leaked raw text: %q", bad, got)
+		}
 	}
 }

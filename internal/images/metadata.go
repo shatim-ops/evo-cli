@@ -276,10 +276,7 @@ func FillMetadata(fields []provision.ImageMetadataField, in Inputs) (map[string]
 					_, cert := pub.(*ssh.Certificate)
 					if err != nil || len(options) != 0 || cert || strings.ContainsAny(key, "\r\n\x00") {
 						if IsUnsupportedDSAKey(key, false) {
-							return nil, res, clierrors.New(clierrors.CodeConfigInvalid,
-								i18n.Tf("image metadata field %q uses unsupported SSH key algorithm ssh-dss (DSA)", "поле метаданных образа %q использует неподдерживаемый алгоритм SSH-ключа ssh-dss (DSA)", f.Name),
-								i18n.Tf("DSA (ssh-dss) keys are no longer supported. Generate an Ed25519 key (ssh-keygen -t ed25519) or set image_metadata.%[1]s (evo vm create: --meta %[1]s=…) to an RSA/ECDSA OpenSSH .pub key.",
-									"Ключи DSA (ssh-dss) больше не поддерживаются. Создайте ключ Ed25519 (ssh-keygen -t ed25519) или передайте в image_metadata.%[1]s (evo vm create: --meta %[1]s=…) публичный ключ RSA или ECDSA из файла .pub.", f.Name))
+							return nil, res, ErrUnsupportedDSAMetadataField(f.Name)
 						}
 						return nil, res, clierrors.New(clierrors.CodeConfigInvalid,
 							i18n.Tf("image metadata field %q requires a public SSH key", "полю метаданных образа %q нужен публичный SSH-ключ", f.Name),
@@ -287,6 +284,8 @@ func FillMetadata(fields []provision.ImageMetadataField, in Inputs) (map[string]
 								"Передайте в image_metadata.%[1]s (evo vm create: --meta %[1]s=…) один публичный ключ OpenSSH из файла .pub без опций authorized_keys (Ed25519, RSA или ECDSA; DSA/ssh-dss не поддерживается).", f.Name))
 					}
 					meta[f.Name] = key
+				} else if IsUnsupportedDSAKey(v, true) {
+					return nil, res, ErrUnsupportedDSAMetadataField(f.Name)
 				}
 				res.CallerKey = true
 			case kindPassword:

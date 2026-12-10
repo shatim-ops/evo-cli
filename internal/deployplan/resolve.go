@@ -503,6 +503,41 @@ func isKeyMetadataField(f provision.ImageMetadataField) bool {
 	return false
 }
 
+// validateUnverifiedMetaKeys checks explicit image_metadata values when the
+// image schema could not be read: well-known key fields and any key-like value
+// (including legacy ssh-dss/DSA in non-standard field names) must be valid,
+// supported OpenSSH public keys without echoing raw key text on failure.
+func validateUnverifiedMetaKeys(meta map[string]string) error {
+	if len(meta) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(meta))
+	for k := range meta {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		v := meta[k]
+		if v == "" {
+			continue
+		}
+		isWellKnownKey := k == "public_key" || k == "ssh_key" || k == "ssh_public_key"
+		if !isWellKnownKey && !images.IsUnsupportedDSAKey(v, true) && !images.LooksLikeSSHPublicKey(v) {
+			continue
+		}
+		if images.IsUnsupportedDSAKey(v, true) {
+			return images.ErrUnsupportedDSAMetadataField(k)
+		}
+		if _, err := ParseOwnerPublicKey(v); err != nil {
+			return clierrors.New(clierrors.CodeConfigInvalid,
+				i18n.Tf("image metadata field %q requires a public SSH key", "полю метаданных образа %q нужен публичный SSH-ключ", k),
+				i18n.Tf("Set image_metadata.%[1]s (evo vm create: --meta %[1]s=…) to one OpenSSH .pub key without authorized_keys options (Ed25519, RSA, or ECDSA; DSA/ssh-dss is not supported).",
+					"Передайте в image_metadata.%[1]s (evo vm create: --meta %[1]s=…) один публичный ключ OpenSSH из файла .pub без опций authorized_keys (Ed25519, RSA или ECDSA; DSA/ssh-dss не поддерживается).", k))
+		}
+	}
+	return nil
+}
+
 // resolveAccess fills the image's metadata by its declared fields
 // (internal/images, the same rules as the CLI deploy and MCP provision) and
 // returns the resolved access fields, provenance and any read/refusal error.
@@ -514,6 +549,9 @@ func resolveAccess(ctx context.Context, cloud provision.CloudAPI, imageID, hostn
 	if err != nil {
 		// Fallback for Ubuntu-style images if the template can't be read.
 		// MetaSchemaVerified remains false so HTTP refuses unverified key delivery.
+		if keyErr := validateUnverifiedMetaKeys(p.Meta); keyErr != nil {
+			return res, nil, keyErr
+		}
 		fields := []string{"name", "hostname", "linux_password"}
 		key := "generated-password"
 		if withKey {

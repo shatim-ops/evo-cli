@@ -16,6 +16,7 @@ import (
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
 )
 
 // real1024DSAPubBlobB64 is a genuine 1024/160-bit RFC 4253 ssh-dss public key
@@ -23,7 +24,7 @@ import (
 const real1024DSAPubBlobB64 = "AAAAB3NzaC1kc3MAAACBAOprjCryDU1XbBmuqBbAURK8RG23hefVgxbGNMnMDZPrRDPW5eqWbfd7Z7xAkn5NIZkj8JnXI0/4wKcCdxx5QoxdeF3kpB4++UU8dAQ5PGMgMMCNYSxONMZpq5jUe8It6QN8D+nZivkMjFklV/qWhnlQ9+miNXljlGoRvtZ2uWwFAAAAFQDS/P2V6R+h/TajKFpCi96nB7+huwAAAIAIl1BaF70n8/u1h0k08emoEphbRxMSBPixohFuhp/CmTtBKXmN7VY9XsLeoG6YBX+5etfF5pA0hGikDQuTrEJULVpopWSoITK+rZDpnjouyjfPAXzrKJLm/SrNC2w8YW6qCV8U7cm79gzSw6CBHkoM/ganoq5kvujeIWJKCf8nBQAAAIEAtvehVirsTqBrToDv+8e+lnJ0FF22b8HOJKcZgRRv/FOoIWB4l1o1KXi9SlBo/9Ov0drc4s2SlgKoNuWxX0WkQRjfYBsUG+NnWkBJ4d1AjCRPQWLUhmKH1w8+KXTIGvsTrVCB+sh7jyXFkGHOc28bF4xELtKEkYwgh8+lePcXzrw="
 
 func testValidDSAKey(comment string) string {
-	line := ssh.InsecureKeyAlgoDSA + " " + real1024DSAPubBlobB64
+	line := images.SSHKeyAlgoDSA + " " + real1024DSAPubBlobB64
 	if comment != "" {
 		line += " " + comment
 	}
@@ -35,13 +36,13 @@ func testTinyInvalidDSAKey() string {
 		Type       string
 		P, Q, G, Y *big.Int
 	}{
-		Type: ssh.InsecureKeyAlgoDSA,
+		Type: images.SSHKeyAlgoDSA,
 		P:    big.NewInt(0x7fffffff),
 		Q:    big.NewInt(0x7fff),
 		G:    big.NewInt(2),
 		Y:    big.NewInt(0x1234567),
 	})
-	return ssh.InsecureKeyAlgoDSA + " " + base64.StdEncoding.EncodeToString(blob)
+	return images.SSHKeyAlgoDSA + " " + base64.StdEncoding.EncodeToString(blob)
 }
 
 func testValidEd25519Key(t *testing.T, comment string) string {
@@ -132,6 +133,42 @@ func TestParseOwnerPublicKey_DSAAndCorruptedAndEd25519(t *testing.T) {
 			}
 			if got != edKey {
 				t.Errorf("got %q, want %q", got, edKey)
+			}
+		})
+	}
+}
+
+func TestValidateUnverifiedMetaKeys(t *testing.T) {
+	const canary = "CANARY-UNVERIFIED-META@example.test"
+	dsaKey := testValidDSAKey(canary)
+	corruptDSA := images.SSHKeyAlgoDSA + " AAAABROKEN " + canary
+	edKey := testValidEd25519Key(t, "user@host")
+
+	for _, tc := range []struct {
+		name    string
+		meta    map[string]string
+		wantErr bool
+	}{
+		{"dsa_in_custom_field", map[string]string{"custom_ssh_key": dsaKey}, true},
+		{"corrupt_dsa_in_custom_field", map[string]string{"custom_ssh_key": corruptDSA}, true},
+		{"corrupt_in_public_key", map[string]string{"public_key": "not-a-key " + canary}, true},
+		{"valid_ed25519_in_custom_field", map[string]string{"custom_ssh_key": edKey, "hostname": "web"}, false},
+		{"non_key_fields_only", map[string]string{"hostname": "web", "motd": "hello"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateUnverifiedMetaKeys(tc.meta)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected CONFIG_INVALID for %v", tc.meta)
+				}
+				if got := clierrors.Reason(err); got != clierrors.CodeConfigInvalid {
+					t.Fatalf("reason = %q, want %q (err: %v)", got, clierrors.CodeConfigInvalid, err)
+				}
+				if strings.Contains(err.Error(), canary) || strings.Contains(err.Error(), "AAAABROKEN") {
+					t.Errorf("error leaked raw key text: %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error for %v: %v", tc.meta, err)
 			}
 		})
 	}

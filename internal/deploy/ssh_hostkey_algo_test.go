@@ -22,6 +22,7 @@ import (
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
 )
 
 // dsaTestPubKey implements ssh.PublicKey with algorithm "ssh-dss" so tests can
@@ -41,7 +42,7 @@ func newDSATestSigner() ssh.Signer {
 	return dsaTestSigner{pub: dsaTestPubKey{wire: wire}}
 }
 
-func (k dsaTestPubKey) Type() string    { return ssh.InsecureKeyAlgoDSA }
+func (k dsaTestPubKey) Type() string    { return images.SSHKeyAlgoDSA }
 func (k dsaTestPubKey) Marshal() []byte { return k.wire }
 func (k dsaTestPubKey) Verify(_ []byte, _ *ssh.Signature) error {
 	return errors.New("unsupported DSA verify")
@@ -53,7 +54,7 @@ type dsaTestSigner struct {
 
 func (s dsaTestSigner) PublicKey() ssh.PublicKey { return s.pub }
 func (s dsaTestSigner) Sign(_ io.Reader, _ []byte) (*ssh.Signature, error) {
-	return &ssh.Signature{Format: ssh.InsecureKeyAlgoDSA, Blob: make([]byte, 40)}, nil
+	return &ssh.Signature{Format: images.SSHKeyAlgoDSA, Blob: make([]byte, 40)}, nil
 }
 
 func newCustomHostKeysSSHServer(t *testing.T, clientKey ssh.PublicKey, hostKeys []ssh.Signer) (host string, port int, accepts *atomic.Int32) {
@@ -218,7 +219,7 @@ func TestClassifyDialError_HostKeyAlgorithmNegotiation(t *testing.T) {
 	algHostKey := fmt.Errorf("ssh: handshake failed: %w", &ssh.AlgorithmNegotiationError{
 		What:                "host key",
 		SupportedAlgorithms: []string{ssh.KeyAlgoED25519},
-		RequestedAlgorithms: []string{ssh.InsecureKeyAlgoDSA},
+		RequestedAlgorithms: []string{images.SSHKeyAlgoDSA},
 	})
 	if got := codeOf(classifyDialError(algHostKey)); got != clerrors.CodeSSHHostKeyUnsupported {
 		t.Errorf("AlgorithmNegotiationError(host key): code = %q, want %q", got, clerrors.CodeSSHHostKeyUnsupported)

@@ -820,17 +820,9 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	// .evo.yaml. linux_password is set as well: without it the VM never
 	// leaves "creating" (seen live 2026-10-14). Login is by SSH key: the
 	// password is random and not kept.
-	imgMeta, filled, err := images.FillMetadata(imgDetail.MetadataFields, images.Inputs{
-		PublicKey:        e.SSHPubKey,
-		KeyLater:         true,
-		ValidateOwnerKey: true,
-		Hostname:         vmName,
-		Login:            "ubuntu",
-		GenPassword:      func() string { return randomPassword(16) },
-		Values:           e.Config.ImageMetadata,
-	})
+	imgMeta, filled, err := e.fillDeployMetadata(imgDetail.MetadataFields, vmName, func() string { return randomPassword(16) })
 	if err != nil {
-		return state.DeploymentRecord{}, inProjectFile(err)
+		return state.DeploymentRecord{}, err
 	}
 	if len(filled.Missing) > 0 {
 		return state.DeploymentRecord{}, images.MissingError(clerrors.CodeConfigInvalid, filled.Missing,

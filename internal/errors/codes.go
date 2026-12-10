@@ -80,11 +80,9 @@ func IsPermanentSSHHostKeyError(err error) bool {
 // IsFatalSSHError reports an SSH failure that deploy retry loops cannot fix
 // (authentication failure, host-key mismatch, or unsupported host-key algorithm).
 func IsFatalSSHError(err error) bool {
-	var cliErr *CLIError
-	if !stderrors.As(err, &cliErr) {
-		return false
+	if IsPermanentSSHHostKeyError(err) {
+		return true
 	}
-	return cliErr.Code == CodeSSHAuthFailed ||
-		cliErr.Code == CodeSSHHostKeyChanged ||
-		cliErr.Code == CodeSSHHostKeyUnsupported
+	var cliErr *CLIError
+	return stderrors.As(err, &cliErr) && cliErr.Code == CodeSSHAuthFailed
 }

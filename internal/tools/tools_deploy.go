@@ -448,11 +448,11 @@ func deployPlanDelivery(ctx context.Context, eng *engine.Engine, plan *deploypla
 		}
 	}
 
-	// Reject a saved plan carrying an explicit legacy DSA (ssh-dss) key before
-	// consent uniformly across CLI, stdio MCP, and HTTP MCP, even if the image
-	// also has a generated password field (D134).
-	if planHasUnsupportedDSAKey(plan) {
-		return noPassword, filled, false, errPlanUnsupportedDSAKey(plan.PlanID)
+	// Reject a saved plan carrying an explicit legacy DSA (ssh-dss) key or an
+	// invalid/non-canonical explicit public SSH key before selecting password
+	// access or asking for consent, uniformly across CLI, stdio MCP, and HTTP MCP (D134).
+	if err := validateSavedPlanKeys(eng, plan); err != nil {
+		return noPassword, filled, false, err
 	}
 
 	// Verified owner SSH key: requires verified image schema, explicit origin,
@@ -1033,14 +1033,15 @@ func userKeyNames(keys []string) []any {
 // comment and the options are text of .evo/user_authorized_keys, which may
 // have come with a repository someone else wrote: quoted as data, as text
 // from the cloud is (quoteCloud; «Риск», conclusion 92). An entry that does
-// not parse is quoted whole.
+// not parse is never quoted raw, to avoid leaking unparsed key material or
+// comments.
 func keyName(entry string) string {
 	if images.IsUnsupportedDSAKey(entry, true) {
 		return i18n.T("unsupported ssh-dss (DSA) key", "неподдерживаемый ключ ssh-dss (DSA)")
 	}
 	pub, comment, options, _, err := ssh.ParseAuthorizedKey([]byte(entry))
 	if err != nil {
-		return quoteCloud(entry)
+		return i18n.T("unrecognized SSH public key", "нераспознанный публичный SSH-ключ")
 	}
 	parts := []string{pub.Type(), ssh.FingerprintSHA256(pub)}
 	if comment != "" {
@@ -1052,24 +1053,73 @@ func keyName(entry string) string {
 	return strings.Join(parts, " ")
 }
 
-func planHasUnsupportedDSAKey(plan *deployplan.Plan) bool {
+func validateSavedPlanKeys(eng *engine.Engine, plan *deployplan.Plan) error {
 	if plan == nil {
-		return false
+		return nil
 	}
-	if plan.PublicKey != "" && images.IsUnsupportedDSAKey(plan.PublicKey, false) {
-		return true
+	isEngineDeployKey := func(val string) bool {
+		return eng != nil && eng.SSHPubKey != "" && val == eng.SSHPubKey && !plan.CallerSSHKey && !plan.CallerMetaKey
 	}
+	checkKey := func(val string) error {
+		if val == "" {
+			return nil
+		}
+		if images.IsUnsupportedDSAKey(val, true) {
+			return errPlanUnsupportedDSAKey(plan.PlanID)
+		}
+		if isEngineDeployKey(val) {
+			return nil
+		}
+		if _, err := deployplan.ParseOwnerPublicKey(val); err != nil {
+			return errPlanInvalidSSHKey(plan.PlanID)
+		}
+		return nil
+	}
+
+	if err := checkKey(plan.PublicKey); err != nil {
+		return err
+	}
+
+	checked := make(map[string]bool, len(plan.SSHKeyFields)+3)
 	for _, kf := range plan.SSHKeyFields {
-		if v := plan.MetaStatic[kf]; v != "" && images.IsUnsupportedDSAKey(v, false) {
-			return true
+		checked[kf] = true
+		if err := checkKey(plan.MetaStatic[kf]); err != nil {
+			return err
 		}
 	}
 	for _, kf := range []string{"public_key", "ssh_key", "ssh_public_key"} {
-		if v := plan.MetaStatic[kf]; v != "" && images.IsUnsupportedDSAKey(v, false) {
-			return true
+		if checked[kf] {
+			continue
+		}
+		checked[kf] = true
+		if err := checkKey(plan.MetaStatic[kf]); err != nil {
+			return err
 		}
 	}
-	return false
+
+	keys := make([]string, 0, len(plan.MetaStatic))
+	for k := range plan.MetaStatic {
+		if !checked[k] {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	scanAllKeyLike := !plan.MetaSchemaVerified || len(plan.SSHKeyFields) == 0
+	for _, k := range keys {
+		v := plan.MetaStatic[k]
+		if v == "" {
+			continue
+		}
+		if images.IsUnsupportedDSAKey(v, true) {
+			return errPlanUnsupportedDSAKey(plan.PlanID)
+		}
+		if scanAllKeyLike && images.LooksLikeSSHPublicKey(v) {
+			if err := checkKey(v); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func errPlanUnsupportedDSAKey(planID string) error {
@@ -1078,6 +1128,14 @@ func errPlanUnsupportedDSAKey(planID string) error {
 			"план %s использует неподдерживаемый алгоритм SSH-ключа ssh-dss (DSA)", planID),
 		i18n.T("DSA (ssh-dss) keys are no longer supported. Generate an Ed25519 key (ssh-keygen -t ed25519) or use an RSA/ECDSA OpenSSH .pub key, then run deploy_plan (evo deploy plan) again and apply the new plan.",
 			"Ключи DSA (ssh-dss) больше не поддерживаются. Создайте ключ Ed25519 (ssh-keygen -t ed25519) или используйте публичный ключ RSA или ECDSA из файла .pub, затем заново выполните deploy_plan (evo deploy plan) и примените новый план."))
+}
+
+func errPlanInvalidSSHKey(planID string) error {
+	return clierrors.New(clierrors.CodeConfigInvalid,
+		i18n.Tf("plan %s contains an invalid or unsupported public SSH key",
+			"план %s содержит некорректный или неподдерживаемый публичный SSH-ключ", planID),
+		i18n.T("Supply a valid Ed25519, RSA, or ECDSA OpenSSH .pub key (DSA/ssh-dss is not supported), then run deploy_plan (evo deploy plan) again and apply the new plan.",
+			"Укажите корректный публичный SSH-ключ OpenSSH формата Ed25519, RSA или ECDSA из файла .pub (DSA/ssh-dss не поддерживается), затем заново выполните deploy_plan (evo deploy plan) и примените новый план."))
 }
 
 func mergeStrings(a, b []string) []string {

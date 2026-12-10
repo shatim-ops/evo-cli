@@ -128,3 +128,22 @@ func inProjectFile(err error) error {
 	}
 	return err
 }
+
+// fillDeployMetadata applies the shared image_metadata rules for Compose deploy
+// and its pre-consent preview (DeployPreview). Standard authorized_keys options
+// (such as no-pty) remain allowed for supported key algorithms (Ed25519, RSA,
+// ECDSA), while legacy ssh-dss (DSA) keys are rejected with CONFIG_INVALID (D134).
+func (e *Engine) fillDeployMetadata(fields []provision.ImageMetadataField, vmName string, genPassword func() string) (map[string]string, images.Result, error) {
+	imgMeta, filled, err := images.FillMetadata(fields, images.Inputs{
+		PublicKey:   e.SSHPubKey,
+		KeyLater:    true,
+		Hostname:    vmName,
+		Login:       "ubuntu",
+		GenPassword: genPassword,
+		Values:      e.Config.ImageMetadata,
+	})
+	if err != nil {
+		return nil, filled, inProjectFile(err)
+	}
+	return imgMeta, filled, nil
+}

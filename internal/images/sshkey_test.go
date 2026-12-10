@@ -28,7 +28,7 @@ const real1024DSAPubBlobB64 = "AAAAB3NzaC1kc3MAAACBAOprjCryDU1XbBmuqBbAURK8RG23h
 // validDSAPublicKey returns a genuine 1024/160-bit RFC 4253 ssh-dss public key
 // line accepted by golang.org/x/crypto/ssh <= v0.58.0.
 func validDSAPublicKey(comment string) string {
-	line := ssh.InsecureKeyAlgoDSA + " " + real1024DSAPubBlobB64
+	line := SSHKeyAlgoDSA + " " + real1024DSAPubBlobB64
 	if comment != "" {
 		line += " " + comment
 	}
@@ -44,12 +44,12 @@ func encodeSSHString(b []byte) []byte {
 
 func makeRawDSABlob(p, q, g, y []byte) string {
 	var blob []byte
-	blob = append(blob, encodeSSHString([]byte(ssh.InsecureKeyAlgoDSA))...)
+	blob = append(blob, encodeSSHString([]byte(SSHKeyAlgoDSA))...)
 	blob = append(blob, encodeSSHString(p)...)
 	blob = append(blob, encodeSSHString(q)...)
 	blob = append(blob, encodeSSHString(g)...)
 	blob = append(blob, encodeSSHString(y)...)
-	return ssh.InsecureKeyAlgoDSA + " " + base64.StdEncoding.EncodeToString(blob)
+	return SSHKeyAlgoDSA + " " + base64.StdEncoding.EncodeToString(blob)
 }
 
 func validDSAComponents(t *testing.T) (p, q, g, y []byte) {
@@ -59,7 +59,7 @@ func validDSAComponents(t *testing.T) (p, q, g, y []byte) {
 		t.Fatal(err)
 	}
 	algo, tail, ok := readSSHString(raw)
-	if !ok || string(algo) != ssh.InsecureKeyAlgoDSA {
+	if !ok || string(algo) != SSHKeyAlgoDSA {
 		t.Fatalf("unexpected algo %q", algo)
 	}
 	p, tail, ok = readSSHString(tail)
@@ -110,11 +110,11 @@ func TestIsUnsupportedDSAKey(t *testing.T) {
 		t.Fatalf("expected 1024-bit P with required leading 0x00, got len=%d first=%x", len(pBytes), pBytes[:2])
 	}
 
-	tinyDSA := ssh.InsecureKeyAlgoDSA + " " + base64.StdEncoding.EncodeToString(ssh.Marshal(struct {
+	tinyDSA := SSHKeyAlgoDSA + " " + base64.StdEncoding.EncodeToString(ssh.Marshal(struct {
 		Type       string
 		P, Q, G, Y *big.Int
 	}{
-		Type: ssh.InsecureKeyAlgoDSA,
+		Type: SSHKeyAlgoDSA,
 		P:    big.NewInt(0x7fffffff),
 		Q:    big.NewInt(0x7fff),
 		G:    big.NewInt(2),
@@ -127,7 +127,7 @@ func TestIsUnsupportedDSAKey(t *testing.T) {
 	gEqualP := makeRawDSABlob(pBytes, qBytes, pBytes, yBytes)
 	yEqualP := makeRawDSABlob(pBytes, qBytes, gBytes, pBytes)
 	rawValid, _ := base64.StdEncoding.DecodeString(real1024DSAPubBlobB64)
-	trailingBytes := ssh.InsecureKeyAlgoDSA + " " + base64.StdEncoding.EncodeToString(append(append([]byte(nil), rawValid...), 0x00))
+	trailingBytes := SSHKeyAlgoDSA + " " + base64.StdEncoding.EncodeToString(append(append([]byte(nil), rawValid...), 0x00))
 
 	cases := []struct {
 		name         string
@@ -252,5 +252,57 @@ func TestFillMetadata_ValidateOwnerKey_DSAAndCorruptedAndEd25519(t *testing.T) {
 				t.Errorf("meta[public_key]=%q CallerKey=%v", meta["public_key"], res.CallerKey)
 			}
 		})
+	}
+}
+
+func TestFillMetadata_ComposeOptionsAndLooksLikeSSHPublicKey(t *testing.T) {
+	dsaKey := validDSAPublicKey("legacy@host")
+	dsaWithNoPty := "no-pty " + dsaKey
+	edKey := validEd25519PublicKey(t, "user@host")
+	edWithNoPty := "no-pty " + edKey
+
+	// Compose mode (ValidateOwnerKey=false): no-pty + Ed25519 stays verbatim;
+	// DSA (plain or with no-pty) is refused with CONFIG_INVALID.
+	inEd := inputs()
+	inEd.Values = map[string]string{"public_key": edWithNoPty}
+	meta, res, err := FillMetadata(ubuntu(), inEd)
+	if err != nil {
+		t.Fatalf("Compose no-pty Ed25519 rejected: %v", err)
+	}
+	if meta["public_key"] != edWithNoPty || !res.CallerKey {
+		t.Errorf("meta[public_key] = %q, want %q; CallerKey=%v", meta["public_key"], edWithNoPty, res.CallerKey)
+	}
+
+	for _, key := range []string{dsaKey, dsaWithNoPty} {
+		inDSA := inputs()
+		inDSA.Values = map[string]string{"public_key": key}
+		_, _, err := FillMetadata(ubuntu(), inDSA)
+		if got := clierrors.Reason(err); got != clierrors.CodeConfigInvalid {
+			t.Fatalf("Compose DSA (%q) reason = %q, want %q (err: %v)", key, got, clierrors.CodeConfigInvalid, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		s    string
+		want bool
+	}{
+		{dsaKey, true},
+		{dsaWithNoPty, true},
+		{"ssh-dss AAAA broken@canary", true},
+		{`no-pty,command="echo hi" ssh-dss AAAA broken@canary`, true},
+		{edKey, true},
+		{edWithNoPty, true},
+		{"ssh-ed25519 invalid-blob canary@host", true},
+		{"ssh-rsa AAAA broken", true},
+		{"ecdsa-sha2-nistp256 AAAA broken", true},
+		{"ssh-ed25519-cert-v01@openssh.com AAAA", true},
+		{"user1", false},
+		{"web-server-01", false},
+		{"ops@example.test", false},
+		{"", false},
+	} {
+		if got := LooksLikeSSHPublicKey(tc.s); got != tc.want {
+			t.Errorf("LooksLikeSSHPublicKey(%q) = %v, want %v", tc.s, got, tc.want)
+		}
 	}
 }
