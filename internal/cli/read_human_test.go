@@ -65,7 +65,6 @@ var readUnnamed = map[string]struct{ class, why string }{
 	"metrics_scrape format":                            {unnamedNoise, "формат выгрузки; человеку — сама выгрузка"},
 	"metrics_scrape match":                             {unnamedWork, "отбор метрик, по которому сделана выгрузка"},
 	"metrics_scrape project":                           {unnamedNoise, "проект выгрузки: тот, что в профиле"},
-	"org_projects active":                              {unnamedWork, "текущий проект ключа: строка «The key sees no projects» его не называет"},
 	"pg_specs specifications.min_storage_gb":           {unnamedPrice, "минимум диска спецификации: таблица — не больше семи колонок"},
 	"status cloud_checked":                             {unnamedNoise, "сверено ли с облаком; человеку — строка «In the cloud»"},
 	"status project_id":                                {unnamedWork, "проект развёртывания"},
