@@ -835,8 +835,9 @@ func (*destroyLiveTestCloud) ListFloatingIPs(context.Context, string) ([]*provis
 //   - when the cloud returns VM_NOT_FOUND, evo destroy reports already_deleted
 //     and does NOT close an open deploy intent;
 //   - when evo destroy only cleans up leftover security group rules
-//     (finishPendingRules), it does NOT claim deleted_vm and does NOT close an
-//     open deploy intent;
+//     (finishPendingRules), it reports status "ok" and preserves deleted_vm in
+//     the public response, does NOT close an open deploy intent, and strips the
+//     internal rules-only marker so it does not leak into the response;
 //   - when evo destroy confirms deleting the VM, the open deploy intent closes.
 func TestDestroyLive_AlreadyGoneAndRulesOnlyKeepOpenCreate(t *testing.T) {
 	const vmMine = "00000000-0000-4000-8000-000000000801"
