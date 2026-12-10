@@ -39,6 +39,14 @@ RULE_PORT=${RULE_PORT:-22}
 [[ $SSH_PORT =~ ^[0-9]{1,5}$ ]] || SSH_PORT=22
 [[ $RULE_PORT =~ ^[0-9]{1,5}$ ]] || RULE_PORT=22
 
+# Сначала проверяем входы. До этого нельзя ни читать карточку, ни открывать порт.
+id_pattern='^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$'
+if ! [[ $vm =~ $id_pattern && ( -z $sg || $sg =~ $id_pattern ) ]] ||
+	! python3 "$here/cloud_endpoint.py" ipv4 "$ip"; then
+	echo "SSH-диагностика: недопустимый ID или адрес" >&2
+	exit 1
+fi
+
 state='?' addr='?' iface='?' fip='?' rule='?' port='?'
 if v=$(evo tools call vm_get --arg vm_id="$vm" --json 2>/dev/null); then
 	state=$(jq -r '.state // "?"' <<<"$v")
@@ -76,7 +84,7 @@ fi
 
 # Отказ — с текстом ошибки соединения: «Connection refused» (RST) и
 # «No route to host» (ICMP) — разные классы, одна метка их скрыла бы.
-err=$(timeout "$TCP_WAIT" bash -c "</dev/tcp/$ip/$SSH_PORT" 2>&1 >/dev/null)
+err=$(timeout "$TCP_WAIT" nc -nvz "$ip" "$SSH_PORT" 2>&1 >/dev/null)
 case $? in
 0) port="открыт" ;;
 124) port="нет ответа за $TCP_WAIT с" ;;

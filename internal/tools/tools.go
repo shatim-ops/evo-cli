@@ -2493,11 +2493,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	if subnet != nil {
 		gateway = subnet.DefaultGateway
 		if subnet.NoDNS() {
-			netWarnings = append(netWarnings, i18n.Tf(
-				"subnet %s has no DNS servers: the VM will not resolve names — Docker and images will not download; add a DNS server to the subnet in the Cloud.ru console",
-				"в подсети %s не указаны DNS-серверы: ВМ не будет разрешать имена — Docker и образы не скачаются; добавьте DNS-сервер в настройках подсети в консоли Cloud.ru",
-				quoteCloud(subnet.Name),
-			))
+			netWarnings = append(netWarnings, provision.SubnetNoDNSWarning(subnet.Name))
 		}
 	}
 	// The zone's default group (provision.PickSecurityGroup, as deploy).
