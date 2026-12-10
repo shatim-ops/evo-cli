@@ -27,30 +27,31 @@
 # REDIS_ZONE (пусто — ZONE), OS_SMOKE, K8S_SMOKE, K8S_POD_CHART, DBAAS_SMOKE, DBAAS_SERVICES,
 # REDIS_SA (true/false), PROBES (платные пробы плана cloud-e2e rc.1 1.6);
 # RUN — суффикс прогона; PROJECT — для org_quotas.
-# Лог публичный: печатаются имена зон и ресурсов evo-e2e-*, коды квот и
-# числа; ID — никогда.
+# В публичный отчёт попадают классы ошибок и счётчики.
 set -euo pipefail
 
 reasons=()
 notes=()
 fail() { reasons+=("$1"); }
 note() { notes+=("$1"); }
+public_zone() {
+	if [[ "$1" =~ ^ru\.AZ-[0-9]{1,2}$ ]]; then printf '%s' "$1"; else printf 'зона'; fi
+}
 
-# call ПЕРЕМЕННАЯ ИНСТРУМЕНТ [АРГУМЕНТЫ] — ответ в ПЕРЕМЕННУЮ; не прочитан —
-# причина с ошибкой evo (evo_err.sh: reason и текст через redact.sed) и
-# пусто. Не $(call …): причина из подоболочки потерялась бы.
-err="${RUNNER_TEMP:-/tmp}/e2e-preflight.err"
+# call ПЕРЕМЕННАЯ ИНСТРУМЕНТ КОЛЛЕКЦИЯ — проверяем именно список этого
+# инструмента перед проверками ресурсов. Сбой чтения блокирует создание.
+err=$(mktemp)
+trap 'rm -f "$err"' EXIT
 call() {
-	local var=$1 out
-	shift
-	if out=$(evo tools call "$@" --json 2>"$err") && jq -e 'type == "object"' <<<"$out" >/dev/null 2>&1; then
+	local var=$1 tool=$2 collection=$3 out
+	if out=$(evo tools call "$tool" --json 2>"$err") &&
+		jq -es --arg k "$collection" 'length == 1 and (.[0][$k] | type == "array" and all(.[]; type == "object"))' <<<"$out" >/dev/null 2>&1; then
 		printf -v "$var" '%s' "$out"
 	else
 		printf -v "$var" ''
-		fail "$1 не прочитан — проверку не провести: $("$(dirname "$0")/evo_err.sh" "$err")"
+		fail "$tool не прочитан — проверку не провести: $("$(dirname "$0")/evo_err.sh" "$err")"
 	fi
 }
-
 # Джобы прогона и их зоны: «джоб зона».
 plan=()
 zone_of() { printf '%s' "${1:-$ZONE}"; }
@@ -67,7 +68,7 @@ if [ "${DBAAS_SMOKE:-}" = true ]; then
 		kafka) plan+=("kafka $(zone_of "${KAFKA_ZONE:-}")") ;;
 		redis) plan+=("redis $(zone_of "${REDIS_ZONE:-}")") ;;
 		*)
-			fail "dbaas_services: «$s» — не pg, kafka, redis; такой джоб не пойдёт"
+			fail "dbaas_services: неизвестное значение — не pg, kafka, redis; такой джоб не пойдёт"
 			continue
 			;;
 		esac
@@ -136,7 +137,7 @@ for w in ${probe_words[@]+"${probe_words[@]}"}; do
 	g15)
 		[[ " ${DBAAS_SERVICES:-} " == *" redis "* && "${DBAAS_SMOKE:-}" == true ]] || fail "probes: «$w» — проба джоба dbaas-redis, а он не идёт (dbaas_smoke и redis в dbaas_services)"
 		;;
-	*) fail "probes: «$w» — не access, nodes, pgrepeat, p36, p41, p44, p45, dnslink, shared, cmp7, r3f1, g10, g11, g12, g13, g14, g15, g16, g17, g17nonames, g18, g20, console, opsevo, k8sevo" ;;
+	*) fail "probes: неизвестное значение — не access, nodes, pgrepeat, p36, p41, p44, p45, dnslink, shared, cmp7, r3f1, g10, g11, g12, g13, g14, g15, g16, g17, g17nonames, g18, g20, console, opsevo, k8sevo" ;;
 	esac
 done
 
@@ -168,16 +169,16 @@ fi
 declare -A jobs_in=()
 for p in "${plan[@]}"; do
 	j=${p%% *} z=${p#* }
-	if ! printf '%s' "$z" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'; then
-		fail "зона джоба $j: «$z» — не имя зоны"
+	if ! [[ "$z" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+		fail "зона джоба $j: неверное имя зоны"
 		continue
 	fi
 	jobs_in[$z]="${jobs_in[$z]:+${jobs_in[$z]}, }$j"
 done
 
-call zones list_zones
-call subnets list_subnets
-call groups list_security_groups
+call zones list_zones zones
+call subnets list_subnets subnets
+call groups list_security_groups security_groups
 if [ -n "$zones" ] && [ -n "$subnets" ] && [ -n "$groups" ]; then
 	# has ВИД ID_ЗОНЫ ИМЯ_ЗОНЫ — есть подсеть или группа этой зоны (без
 	# availability_zone_id — по имени, как pg_create в cloud-e2e).
@@ -186,71 +187,71 @@ if [ -n "$zones" ] && [ -n "$subnets" ] && [ -n "$groups" ]; then
 		[ "$1" = subnet ] || { list=$groups field=security_groups; }
 		jq -e --arg f "$field" --arg z "$2" --arg n "$3" \
 			'[.[$f][]? | select(.availability_zone_id == $z or ((.availability_zone_id // "") == "" and ((.name // "") | contains($n))))] | length > 0' \
-			<<<"$list" >/dev/null
+			<<<"$list" >/dev/null 2>&1
 	}
 	for z in "${!jobs_in[@]}"; do
 		row=$(jq -c --arg n "$z" '[.zones[]? | select(.name == $n)][0] // empty' <<<"$zones")
 		if [ -z "$row" ]; then
-			fail "$z (${jobs_in[$z]}): зоны нет в list_zones"
+			fail "$(public_zone "$z") (${jobs_in[$z]}): зоны нет в list_zones"
 			continue
 		fi
 		if [ "$(jq -r '.enabled' <<<"$row")" != true ]; then
-			fail "$z (${jobs_in[$z]}): зона закрыта (enabled=false) — Cloud.ru в ней сейчас не создаёт; другая зона — входом"
+			fail "$(public_zone "$z") (${jobs_in[$z]}): зона закрыта (enabled=false) — Cloud.ru в ней сейчас не создаёт; другая зона — входом"
 			continue
 		fi
 		id=$(jq -r '.id' <<<"$row")
-		has subnet "$id" "$z" || fail "$z (${jobs_in[$z]}): нет подсети проекта в зоне — создайте Default_$z или возьмите другую зону"
-		has group "$id" "$z" || fail "$z (${jobs_in[$z]}): нет группы безопасности проекта в зоне — создайте SSH-access_$z или возьмите другую зону"
+		has subnet "$id" "$z" || fail "$(public_zone "$z") (${jobs_in[$z]}): нет подсети проекта в зоне — создайте подсеть или возьмите другую зону"
+		has group "$id" "$z" || fail "$(public_zone "$z") (${jobs_in[$z]}): нет группы безопасности проекта в зоне — создайте группу или возьмите другую зону"
 	done
 	while read -r id z; do
-		if [ -z "$id" ] || [ -n "${jobs_in[$z]:-}" ]; then
+		if [ -z "$id" ] || [ -z "$z" ] || [ -n "${jobs_in[$z]:-}" ]; then
 			continue
 		fi
 		miss=()
 		has subnet "$id" "$z" || miss+=("подсети")
 		has group "$id" "$z" || miss+=("группы безопасности")
-		[ "${#miss[@]}" = 0 ] || note "$z: открыта, но нет ${miss[*]} — перезапуск туда не выйдет"
-	done < <(jq -r '.zones[]? | select(.enabled == true) | "\(.id) \(.name)"' <<<"$zones")
+		[ "${#miss[@]}" = 0 ] || note "$(public_zone "$z"): открыта, но нет ${miss[*]} — перезапуск туда не выйдет"
+	done < <(jq -r '.zones[]? | select(.enabled == true and (.id | type == "string") and (.name | type == "string" and test("^[A-Za-z0-9._-]+$"))) | "\(.id) \(.name)"' <<<"$zones")
 fi
 
-# Имена: этого прогона заняты — провал; остатки прошлых — строки отчёта.
-call vms vm_list
-if [ -n "$vms" ]; then
-	while read -r n st; do
-		[ -n "$n" ] || continue
-		case "$n" in
-		*-"$RUN") fail "имя $n занято (ВМ, $st): у прогона имена с суффиксом $RUN" ;;
-		*) case "$st" in error* | *error*) note "остаток: ВМ $n: $st" ;; esac ;;
+# В jq остаются имена и состояния. Одна строка на каждую причину
+# сохраняет число совпадений, даже если в имени ресурса есть перевод строки.
+check_names() {
+	local kind=$1 field=$2 data=$3 verdicts verdict
+	if ! verdicts=$(jq -r --arg f "$field" --arg run "-$RUN" '
+		.[$f][] | select(.name | startswith("evo-e2e-")) |
+		if (.name | endswith($run)) then "taken"
+		elif ($f == "vms" and (.state // "" | contains("error"))) or
+			($f == "clusters" and (.status // "" | ascii_upcase | test("^FAILED$|^ERROR|ERROR$")))
+		then "leftover" else empty end' <<<"$data" 2>/dev/null); then
+		fail "$kind: невозможно проверить имена"
+		return
+	fi
+	while IFS= read -r verdict; do
+		case "$verdict" in
+		taken) fail "$kind: имя этого прогона занято" ;;
+		leftover) note "$kind: остаток в состоянии ошибки" ;;
 		esac
-	done < <(jq -r '.vms[]? | select((.name // "") | startswith("evo-e2e-")) | "\(.name) \(.state // "?")"' <<<"$vms")
-fi
+	done <<<"$verdicts"
+}
+call vms vm_list vms
+if [ -n "$vms" ]; then check_names ВМ vms "$vms"; fi
 for k in "${!cluster_kinds[@]}"; do
-	call list "${k}_list"
-	[ -n "$list" ] || continue
-	while read -r n st; do
-		[ -n "$n" ] || continue
-		case "$n" in
-		*-"$RUN") fail "имя $n занято (кластер $k, $st): у прогона имена с суффиксом $RUN" ;;
-		*) case "$st" in FAILED | ERROR* | *ERROR) note "остаток: $k $n: $st" ;; esac ;;
-		esac
-	done < <(jq -r '.clusters[]? | select((.name // "") | startswith("evo-e2e-")) | "\(.name) \((.status // "?") | tostring | ascii_upcase)"' <<<"$list")
+	call list "${k}_list" clusters
+	if [ -n "$list" ]; then check_names "$k" clusters "$list"; fi
 done
 
 # Квоты: ресурс прогона исчерпан — провал. Коды квот платформы не
-# документированы: ресурс прогона — по слову кода (гипотеза Процесса, 1.6).
+# документированы: ресурс прогона определяется по составным частям кода квоты.
 if q=$(evo tools call org_quotas --arg project_id="${PROJECT:-}" --json 2>/dev/null) && [ "$(jq -r '.status // "ok"' <<<"$q" 2>/dev/null)" = ok ]; then
-	while IFS=$'\t' read -r code limit usage; do
-		[ -n "$code" ] || continue
-		run_res=false
-		for w in $(tr '._-' '   ' <<<"$code"); do
-			case "$w" in vm | vms | instance | instances | cpu | vcpu | vcpus | ram | memory | fip | floating | ip | ips | disk | disks | volume | volumes) run_res=true ;; esac
-		done
-		if [ "$run_res" = true ]; then
-			fail "квота $code исчерпана: $usage из $limit"
+	while IFS=$'\t' read -r resource limit usage; do
+		if [ "$resource" = run ]; then
+			fail "квота ресурса прогона исчерпана: $usage из $limit"
 		else
-			note "квота $code исчерпана: $usage из $limit (не ресурс прогона)"
+			note "квота другого ресурса исчерпана: $usage из $limit"
 		fi
-	done < <(jq -r '.quota_usages[]? | select((.limit | type) == "number" and .limit > 0 and (.usage | type) == "number" and .usage >= .limit) | [.resource, .limit, .usage] | @tsv' <<<"$q")
+	done < <(jq -r '.quota_usages[]? | select((.limit | type) == "number" and .limit > 0 and (.usage | type) == "number" and .usage >= .limit) |
+		[(if (.resource | test("(^|[._-])(vms?|instances?|cpu|vcpus?|ram|memory|fip|floating|ips?|disks?|volumes?)([._-]|$)")) then "run" else "other" end), .limit, .usage] | @tsv' <<<"$q" 2>/dev/null)
 else
 	note "квоты не прочитаны (у ключа нет области организации или ответ не ok) — не проверены"
 fi
@@ -258,7 +259,7 @@ fi
 {
 	echo "### cloud-e2e preflight, прогон $RUN"
 	echo
-	for p in "${plan[@]}"; do echo "- джоб ${p%% *}: зона ${p#* }"; done
+	for p in "${plan[@]}"; do echo "- джоб ${p%% *}: зона $(public_zone "${p#* }")"; done
 	echo
 	if [ "${#reasons[@]}" = 0 ]; then
 		echo "preflight: можно запускать"
