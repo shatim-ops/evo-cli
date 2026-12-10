@@ -324,7 +324,7 @@ func (f *jsonFake) answer(r *http.Request) *http.Response {
 		case p == "/v1/publicZones/"+parityVM && get:
 			return write(`{"id":"` + parityVM + `","name":"example","domain":"example.com.","state":"ok"}`)
 		case strings.HasSuffix(p, "RecordsSole") && get:
-			return write(`{"records":[]}`)
+			return write(`{"records":[{"id":"` + parityVM + `","name":"api","type":"A","ttl":300,"values":["192.0.2.20"]}]}`)
 		case strings.Contains(p, "RecordsSole/") && get:
 			return write(`{"id":"` + parityVM + `","name":"www","type":"A","values":["192.0.2.10"]}`)
 		case strings.HasPrefix(p, "/v1/operations/") || !get:
@@ -333,7 +333,7 @@ func (f *jsonFake) answer(r *http.Request) *http.Response {
 	case "mk8s.api.cloud.ru":
 		switch {
 		case p == "/v3/clusters" && get:
-			return write(`{"clusters":[]}`)
+			return write(`{"clusters":[{"id":"` + addonClusterID + `","name":"k8s-old","state":"READY","kubeVersion":"v1.31.4"}]}`)
 		case strings.HasSuffix(p, ":getKubeConfig"):
 			kc := "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: https://192.0.2.1:6443\ncontexts:\n- name: c\n  context:\n    cluster: c\n    user: u\ncurrent-context: c\nusers:\n- name: u\n  user:\n    token: fake\n"
 			return write(`{"config":"` + base64.StdEncoding.EncodeToString([]byte(kc)) + `"}`)
