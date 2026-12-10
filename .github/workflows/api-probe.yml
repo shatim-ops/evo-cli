@@ -1490,6 +1490,7 @@ jobs:
           exec 2>/dev/null
           . .github/scripts/api_probe.sh
           . .github/scripts/api_probe_contracts.sh
+          mask_value "$PROJECT"
           TOKEN=$(jq -n --arg k "$KEY_ID" --arg s "$SECRET" '{keyId:$k, secret:$s}' |
             curl -q --globoff --connect-timeout 5 --max-time 25 -fsS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
               -H 'Content-Type: application/json' --data-binary @- |
