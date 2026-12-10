@@ -322,7 +322,7 @@ func TestPreviewFloatingIPName_ReusesSettledReceipt(t *testing.T) {
 		fipIP    string
 	}{
 		{"provision", provision.DefaultBootFIPName("web"), "available", "203.0.113.32"},
-		{"deploy_apply", provision.FitName("web", "-fip"), "creating", ""},
+		{"deploy_apply", provision.FitName("web", "-fip"), "in_use", "203.0.113.32"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.tool, func(t *testing.T) {
@@ -334,11 +334,37 @@ func TestPreviewFloatingIPName_ReusesSettledReceipt(t *testing.T) {
 
 			attempt := "evo-fip-settled-1"
 			sf := &state.File{}
+			var vmID string
+			if tc.tool == "deploy_apply" {
+				// deploy_apply creates the floating IP after the VM exists, so
+				// a settled lost-address receipt belongs to the adopted VM and
+				// is bound to it in the cloud list (while GetVMDetail does not
+				// yet list it on the interface).
+				vmID = faultID(0x11)
+				sf.UpsertDeployment(state.DeploymentRecord{
+					ID:        vmID,
+					VMID:      vmID,
+					VMName:    "web",
+					ProjectID: faultProject,
+					PlanID:    faultPlan().PlanID,
+					Source:    state.SourceDeployApply,
+					Status:    "creating",
+				})
+				cloud.mu.Lock()
+				cloud.vms = append(cloud.vms, faultVM{
+					ID:        vmID,
+					Name:      "web",
+					Status:    "active",
+					CreatedAt: time.Now(),
+				})
+				cloud.mu.Unlock()
+			}
 			floatingip.Note(sf, state.LostFloatingIP{
 				Name:        tc.fipName,
 				Attempt:     attempt,
 				ProjectID:   faultProject,
 				VMName:      "web",
+				VMID:        vmID,
 				RequestedAt: time.Unix(1792000000, 0),
 			})
 			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
@@ -352,6 +378,7 @@ func TestPreviewFloatingIPName_ReusesSettledReceipt(t *testing.T) {
 				Description: attempt,
 				IP:          tc.fipIP,
 				State:       tc.fipState,
+				VMID:        vmID,
 			})
 			cloud.mu.Unlock()
 
@@ -378,17 +405,21 @@ func TestPreviewFloatingIPName_ReusesSettledReceipt(t *testing.T) {
 			var done map[string]any
 			_ = json.Unmarshal([]byte(doneText), &done)
 			if tc.tool == "deploy_apply" {
-				if done["floating_ip_id"] != "fip-settled-1" {
-					t.Fatalf("confirmed floating_ip_id = %v, want fip-settled-1 (%s)", done["floating_ip_id"], doneText)
+				if done["floating_ip_id"] != "fip-settled-1" || done["public_ip"] != tc.fipIP {
+					t.Fatalf("confirmed deploy_apply = (floating_ip_id=%v, public_ip=%v), want fip-settled-1 and %s (%s)",
+						done["floating_ip_id"], done["public_ip"], tc.fipIP, doneText)
 				}
 			} else {
 				if done["vm_ip"] != tc.fipIP {
 					t.Fatalf("confirmed vm_ip = %v, want %s (%s)", done["vm_ip"], tc.fipIP, doneText)
 				}
-				gotState, err := state.Read(state.DefaultPath(dir))
-				if err != nil || len(gotState.Deployments) != 1 || gotState.Deployments[0].FloatingIPID != "fip-settled-1" {
-					t.Fatalf("state deployments = %+v (%v), want FloatingIPID fip-settled-1", gotState.Deployments, err)
-				}
+			}
+			gotState, err := state.Read(state.DefaultPath(dir))
+			if err != nil || len(gotState.Deployments) != 1 || gotState.Deployments[0].FloatingIPID != "fip-settled-1" {
+				t.Fatalf("state deployments = %+v (%v), want FloatingIPID fip-settled-1", gotState.Deployments, err)
+			}
+			if len(gotState.LostFloatingIPs) != 0 {
+				t.Fatalf("settled receipt still kept in state: %+v", gotState.LostFloatingIPs)
 			}
 		})
 	}

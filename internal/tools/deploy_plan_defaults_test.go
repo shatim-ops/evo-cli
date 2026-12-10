@@ -170,3 +170,8 @@ func TestDeployPlan_DefaultsFromConfig(t *testing.T) {
 func (planCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
 	return nil, nil
 }
+
+// ListFloatingIPs: no floating IP occupies the plan's name before CreateVM.
+func (planCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	return nil, nil
+}
