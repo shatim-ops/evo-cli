@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -31,7 +32,10 @@ type d133Transport struct {
 func (f *d133Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	f.mu.Lock()
 	if f.log != nil {
-		_, _ = io.WriteString(f.log, req.Method+" "+req.URL.Host+req.URL.Path+"\n")
+		if _, err := io.WriteString(f.log, req.Method+" "+req.URL.Host+req.URL.Path+"\n"); err != nil {
+			f.mu.Unlock()
+			return nil, fmt.Errorf("d133 http log write: %w", err)
+		}
 	}
 	f.mu.Unlock()
 
@@ -111,7 +115,10 @@ func runD133(t *testing.T, stdin string, args ...string) (exitCode int, stdout, 
 			t.Fatalf("D133: exec %v failed: %v", args, err)
 		}
 	}
-	rawLog, _ := os.ReadFile(filepath.Join(dir, "http-log.txt"))
+	rawLog, err := os.ReadFile(filepath.Join(dir, "http-log.txt"))
+	if err != nil {
+		t.Fatalf("D133: read http-log.txt: %v", err)
+	}
 	for line := range strings.SplitSeq(strings.TrimSpace(string(rawLog)), "\n") {
 		if line != "" {
 			httpCalls = append(httpCalls, line)
@@ -308,4 +315,19 @@ func TestD133_ReadSelectorsRefusedBeforeHTTP(t *testing.T) {
 func toFlatString(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+type failingWriter struct{ err error }
+
+func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestD133Transport_LogWriteErrorFails(t *testing.T) {
+	tr := &d133Transport{log: failingWriter{err: errors.New("disk full")}}
+	req, err := http.NewRequest(http.MethodGet, "https://compute.api.cloud.ru/api/v1/vms", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.RoundTrip(req); err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("d133Transport.RoundTrip ignored log write error: got %v", err)
+	}
 }

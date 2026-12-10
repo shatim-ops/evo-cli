@@ -127,7 +127,7 @@ func serviceText(err error) bool {
 // the profile's own too, by the one point (release audit rc.1, A19-31).
 var alwaysUntrusted = []string{"error", "warning", "warnings", "failures", "failed", "preview", "hint", "operation_id",
 	"registry_id", "vpc_id", "zone_id", "record_id", "route_id", "backup_id", "vm_id", "certificate_id", "tg_id", "repeat_of",
-	"node_pools", "certificate", "operation", "database", "user", "disk_id", "project_id"}
+	"node_pools", "certificate", "operation", "database", "user", "disk_id", "project_id", "cluster_id"}
 
 // markAlways adds to "_untrusted" of every answer the fields of
 // alwaysUntrusted it has. It stands outside every policy of the call

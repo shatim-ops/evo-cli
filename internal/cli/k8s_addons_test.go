@@ -11,14 +11,16 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
-	"github.com/shatim-ops/evo-cli/internal/httpretry"
-
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/output"
 )
 
 // Дерево k8s: addons, addon-versions, add-addon на поддельном mk8s (формы
@@ -54,6 +56,9 @@ func (a *addonAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 		_, _ = io.WriteString(w, `{"releases":[
 			{"addonVersion":"1.0.0","appVersion":"v1.13.0","addonNamespace":"cert-manager","mode":"SUPPORT_MODE_END_OF_SUPPORT","requirements":{"kubeVersions":">=1.25.0-0"}},
 			{"addonVersion":"1.1.0","appVersion":"v1.14.0","addonNamespace":"cert-manager","configurationSchema":"{\"type\":\"object\",\"properties\":{\"replicas\":{\"type\":\"integer\"}}}","mode":"SUPPORT_MODE_ACTIVE","requirements":{"kubeVersions":">=1.26.0-0","readyWorkers":1}}]}`)
+	case r.URL.Path == "/v3/addons/gpu-operator":
+		_, _ = io.WriteString(w, `{"releases":[
+			{"addonVersion":"2.0.0","appVersion":"v24.3.0","addonNamespace":"gpu-operator","mode":"SUPPORT_MODE_ACTIVE","requirements":{"kubeVersions":">=1.26.0-0","readyWorkers":1}}]}`)
 	case r.URL.Path == "/v3/clusters" && r.Method == http.MethodGet:
 		_, _ = io.WriteString(w, `{"clusters":[]}`)
 	case r.URL.Path == "/v3/clusters/"+addonClusterID:
@@ -125,6 +130,12 @@ func TestK8sNodePools_ListAndGetDescribeSamePool(t *testing.T) {
 			t.Errorf("%s: list=%v card=%v want=%v", field, list.Pools[0][field], card[field], want)
 		}
 	}
+	if card["cluster_id"] != addonClusterID {
+		t.Errorf("cluster_id: card=%v want=%s", card["cluster_id"], addonClusterID)
+	}
+	if untrusted, _ := card["_untrusted"].([]any); !slices.Contains(untrusted, any("cluster_id")) {
+		t.Errorf("nodepool-get --json _untrusted %v missing cluster_id", card["_untrusted"])
+	}
 }
 
 func TestK8sAddons_RussianTable(t *testing.T) {
@@ -184,6 +195,7 @@ func TestK8sAddonVersions_RussianTable(t *testing.T) {
 	t.Logf("\n%s", out)
 	assertHas(t, out, []string{
 		"cert-manager — Cert Manager\n",
+		"Платный: нет\n",
 		"ВЕРСИЯ     ВЕРСИЯ ПЛАГИНА  ПОДДЕРЖКА              KUBERNETES  УЗЛОВ  NAMESPACE     СХЕМА НАСТРОЕК\n",
 		"v1.14.0 *  1.1.0           активная               >=1.26.0-0  1      cert-manager  62 Б\n",
 		"v1.13.0    1.0.0           поддержка завершается  >=1.25.0-0  —      cert-manager  —\n",
@@ -202,6 +214,92 @@ func TestK8sAddonVersions_RussianTable(t *testing.T) {
 		t.Fatalf("unknown addon: exit %d, want 4: %s", code, errOut)
 	}
 	assertHas(t, errOut, []string{`плагин "cert-manger" не найден`, "evo k8s addons <подстрока>", `Похожие: "cert-manager".`})
+}
+
+func TestK8sAddonVersions_BillableMatchesJSON_RUAndEN(t *testing.T) {
+	withAddonAPI(t)
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	for _, lang := range []struct {
+		code  string
+		label string
+		yes   string
+		no    string
+	}{
+		{i18n.RU, "Платный", "да", "нет"},
+		{i18n.EN, "Billable", "yes", "no"},
+	} {
+		t.Run(lang.code+"/cli", func(t *testing.T) {
+			i18n.SetLang(lang.code)
+			for _, tc := range []struct {
+				addon string
+				want  bool
+			}{
+				{"gpu-operator", true},
+				{"cert-manager", false},
+			} {
+				jsonOut, errOut, code := execCLI(t, "--json", "k8s", "addon-versions", tc.addon)
+				if code != 0 {
+					t.Fatalf("%s --json exit %d: %s", tc.addon, code, errOut)
+				}
+				var ans map[string]any
+				if err := json.Unmarshal([]byte(jsonOut), &ans); err != nil {
+					t.Fatalf("%s invalid json: %v", tc.addon, err)
+				}
+				gotBillable, ok := ans["billable"].(bool)
+				if !ok || gotBillable != tc.want {
+					t.Fatalf("%s JSON billable = %v (ok=%v), want %v", tc.addon, ans["billable"], ok, tc.want)
+				}
+				human, errOut, code := execCLI(t, "k8s", "addon-versions", tc.addon)
+				if code != 0 {
+					t.Fatalf("%s human exit %d: %s", tc.addon, code, errOut)
+				}
+				wantLine := lang.label + ": " + lang.no + "\n"
+				forbidLine := lang.label + ": " + lang.yes + "\n"
+				if gotBillable {
+					wantLine, forbidLine = forbidLine, wantLine
+				}
+				if !strings.Contains(human, wantLine) {
+					t.Errorf("%s (%s): missing %q in:\n%s", tc.addon, lang.code, wantLine, human)
+				}
+				if strings.Contains(human, forbidLine) {
+					t.Errorf("%s (%s): unexpected inverted %q in:\n%s", tc.addon, lang.code, forbidLine, human)
+				}
+			}
+		})
+
+		t.Run(lang.code+"/render_all_states", func(t *testing.T) {
+			i18n.SetLang(lang.code)
+			base := `{"addon":"demo","display_name":"Demo Addon",%s"latest":"v1.0.0","releases":[{"version":"v1.0.0","addon_version":"1.0.0","mode":"ACTIVE","kube_versions":">=1.28","ready_workers":1,"namespace":"demo","has_schema":false,"schema_bytes":0,"latest":true}]}`
+			for _, tc := range []struct {
+				name   string
+				field  string
+				want   string
+				forbid []string
+			}{
+				{"true", `"billable":true,`, lang.label + ": " + lang.yes + "\n", []string{lang.label + ": " + lang.no}},
+				{"false", `"billable":false,`, lang.label + ": " + lang.no + "\n", []string{lang.label + ": " + lang.yes}},
+				{"nil_omitted", "", "", []string{"Платный:", "Billable:"}},
+			} {
+				raw := strings.Replace(base, "%s", tc.field, 1)
+				var buf strings.Builder
+				p := output.NewWithWriter(&buf, output.ModePlain, false)
+				if err := renderAddonVersions(p, &buf, raw); err != nil {
+					t.Fatalf("%s/%s: %v", lang.code, tc.name, err)
+				}
+				got := buf.String()
+				if tc.want != "" && !strings.Contains(got, tc.want) {
+					t.Errorf("%s/%s: missing %q in:\n%s", lang.code, tc.name, tc.want, got)
+				}
+				for _, bad := range tc.forbid {
+					if strings.Contains(got, bad) {
+						t.Errorf("%s/%s: unexpected %q in:\n%s", lang.code, tc.name, bad, got)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestK8sAddAddon_ConfirmationAndConfigFile(t *testing.T) {

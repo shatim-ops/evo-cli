@@ -39,8 +39,8 @@ var answerBudget = map[string]listBudget{
 	"ar_list registries":                    {1, 170}, // 131
 	"audit_events events":                   {1, 110}, // 87
 	"backup_list backups":                   {2, 330}, // 263
-	"billing_consumption by_service":        {1, 70},  // 55
-	"billing_finops by_service":             {1, 70},  // 55
+	"billing_consumption by_service":        {2, 70},  // 58
+	"billing_finops by_service":             {2, 70},  // 58
 	"ca_list containers":                    {1, 110}, // 81
 	"ca_logs logs":                          {1, 50},  // 40
 	"cert_usage usage":                      {1, 120}, // 93

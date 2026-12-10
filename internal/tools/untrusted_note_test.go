@@ -55,7 +55,7 @@ var untrustedMarkerOnly = map[string]string{
 	"backup_restore":       "preview, will_create, disk, name: the names of the backup, its disk and the new disk, not the output of a workload",
 	"backup_delete":        "preview, target, resource_status: the names of the backup, its source and the backups that depend on it, and its state in a refusal, not the output of a workload",
 	"backup_list":          "backups: the names of the backups and of their sources, not the output of a workload",
-	"k8s_nodepool_get":     "id, name, cluster_name, status, labels, taints, flavor, disk_type, nodes_subnet_id, security_group_id, version, upgrade_versions, zone: node pool metadata returned by Managed Kubernetes, not the output of a workload",
+	"k8s_nodepool_get":     "id, cluster_id, name, cluster_name, status, labels, taints, flavor, disk_type, nodes_subnet_id, security_group_id, version, upgrade_versions, zone: node pool metadata returned by Managed Kubernetes, not the output of a workload",
 	"k8s_nodepool_delete":  "preview, target, resource_status: the name of the cluster of the pool in the preview, the name of the pool in the target and its status in a refusal, not the output of a workload",
 	"k8s_delete":           "resource_status, target: the status of the cluster in a refusal, as its service writes it, and its name in the target of the preview, not the output of a workload",
 	"kafka_delete":         "target: the name of the cluster in the target of the preview, not the output of a workload",

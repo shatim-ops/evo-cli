@@ -532,7 +532,7 @@
     "id_args": [
       "nodepool_id why=\"\" target=false ids=false kind={what:\"node pool\" byName:false list:\"k8s_nodepools\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[id name cluster_name status labels taints flavor disk_type nodes_subnet_id security_group_id version upgrade_versions zone] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[id cluster_id name cluster_name status labels taints flavor disk_type nodes_subnet_id security_group_id version upgrade_versions zone] whole:false own:[] workload:false deep:false}"
   },
   "k8s_nodepool_scale": {
     "destructive": true,

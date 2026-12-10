@@ -430,6 +430,7 @@ const (
 	readOtherID       = "00000000-0000-4000-8000-000000000084"
 	readFlavorID      = "00000000-0000-4000-8000-000000000082"
 	readPartialDiskID = "00000000-0000-4000-8000-000000000088"
+	readClusterID     = "00000000-0000-4000-8000-00000000008a"
 )
 
 type readCardTransport struct{ responses io.Writer }
@@ -488,9 +489,11 @@ func (f readCardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			`"state":"created","type":"full","created_at":"2026-11-12T10:00:00Z","last_restore_time":"2026-11-13T10:00:00Z",` +
 			`"resource":{"resource_type":"disk","resource_id":"00000000-0000-4000-8000-000000000086","resource_exists":true,"resource_state":{"name":"card-probe-source","size":37}}}`
 	case p == "/v3/nodePools/"+readCardID:
-		body = `{"id":"` + readCloudID + `","name":"card-probe-name","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING",` +
+		body = `{"id":"` + readCloudID + `","clusterId":"` + readClusterID + `","name":"card-probe-name","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING",` +
 			`"networkConfiguration":{"nodesSubnetId":"00000000-0000-4000-8000-000000000087","securityGroupId":"00000000-0000-4000-8000-000000000088"},` +
 			`"versionUpgrade":{"availableVersions":["v1.32.1"]},"machineConfiguration":{"disk":{"typeName":"SSD","size":97},"flavor":{"name":"card-probe-flavor","cpu":13,"ram":37}}}`
+	case p == "/v3/clusters/"+readClusterID:
+		body = `{"id":"` + readClusterID + `","name":"card-probe-cluster"}`
 	case p == "/v2/secret/card/path":
 		body = `{"secret":` + card + `}`
 	case p == "/v2/containers/card-app":
@@ -697,6 +700,15 @@ func checkReadCardOutput(t *testing.T, tool tools.Tool, known readCardGaps) {
 	}
 
 	marked, _ := answer["_untrusted"].([]any)
+	mcpMarked, _ := mcp["_untrusted"].([]any)
+	if tool.Name == "k8s_nodepool_get" {
+		if answer["cluster_id"] != readClusterID || mcp["cluster_id"] != readClusterID {
+			t.Errorf("%s: cluster_id CLI=%v MCP=%v, want %s", tool.Name, answer["cluster_id"], mcp["cluster_id"], readClusterID)
+		}
+		if !slices.Contains(marked, any("cluster_id")) || !slices.Contains(mcpMarked, any("cluster_id")) {
+			t.Errorf("%s: cluster_id missing from _untrusted (CLI=%v MCP=%v)", tool.Name, marked, mcpMarked)
+		}
+	}
 	cloud := readCardCloudStrings(t, dir)
 	rows := map[string]string{}
 	for line := range strings.SplitSeq(human, "\n") {

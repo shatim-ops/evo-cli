@@ -7,6 +7,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -176,12 +177,17 @@ func shownInHumanForm(key, value, human, out string, answer any) bool {
 		return strings.HasPrefix(value, "excluding VAT:") && hasLineWith(human, "Total:", "without VAT")
 	case "billing_consumption vat.total_with_nds":
 		return strings.HasPrefix(value, "including VAT:") && hasLineWith(human, "Total:", "with VAT")
+	case "billing_consumption by_service.cost", "billing_finops by_service.cost":
+		return billingServiceCostsMatch(answer, human, "cost")
+	case "billing_consumption by_service.cost_with_nds", "billing_finops by_service.cost_with_nds":
+		return billingServiceCostsMatch(answer, human, "cost_with_nds")
 	case "billing_consumption vat.by_service", "billing_finops vat.by_service":
 		if !strings.HasPrefix(value, "excluding VAT:") {
 			return false
 		}
 		if answerHasItems(answer, "by_service") {
-			return hasLineWith(human, "By service, sums with VAT", "without VAT")
+			return hasLineWith(human, "By service, sums with VAT", "sorted without VAT") &&
+				(hasLineWith(human, "Service", "Without VAT") || hasLineWith(human, "Сервис", "Без НДС"))
 		}
 		return hasLineWith(human, "By service: no costs.")
 	case "billing_consumption vat.by_service.cost_with_nds", "billing_finops vat.by_service.cost_with_nds":
@@ -189,7 +195,8 @@ func shownInHumanForm(key, value, human, out string, answer any) bool {
 			return false
 		}
 		if answerHasItems(answer, "by_service") {
-			return hasLineWith(human, "By service, sums with VAT")
+			return hasLineWith(human, "By service, sums with VAT") &&
+				(hasLineWith(human, "Service", "With VAT") || hasLineWith(human, "Сервис", "С НДС"))
 		}
 		return hasLineWith(human, "By service: no costs.")
 	case "billing_finops vat.total_cost":
@@ -258,6 +265,17 @@ func shownInHumanForm(key, value, human, out string, answer any) bool {
 			return strings.Contains(human, "evo: the login")
 		case images.RolePassword:
 			return strings.Contains(human, "evo: a random password")
+		}
+	case "k8s_addon_versions billable":
+		switch value {
+		case "true":
+			return (hasExactTrimmedLine(human, "Billable: yes") || hasExactTrimmedLine(human, "Платный: да")) &&
+				!hasExactTrimmedLine(human, "Billable: no") && !hasExactTrimmedLine(human, "Платный: нет")
+		case "false":
+			return (hasExactTrimmedLine(human, "Billable: no") || hasExactTrimmedLine(human, "Платный: нет")) &&
+				!hasExactTrimmedLine(human, "Billable: yes") && !hasExactTrimmedLine(human, "Платный: да")
+		default:
+			return false
 		}
 	case "k8s_addon_versions releases.has_schema":
 		if value != "true" && value != "false" {
@@ -360,6 +378,182 @@ func shownInHumanForm(key, value, human, out string, answer any) bool {
 }
 
 var reachableWord = regexp.MustCompile(`\breachable\b`)
+
+func hasExactTrimmedLine(text, want string) bool {
+	for line := range strings.SplitSeq(text, "\n") {
+		if strings.TrimSpace(ansiCSI.ReplaceAllString(line, "")) == want {
+			return true
+		}
+	}
+	return false
+}
+
+type billingServiceTableRow struct {
+	service    string
+	withVAT    string
+	withoutVAT string
+}
+
+// parseBillingServiceTableRows extracts rows from printServices's table using
+// the aligned header column offsets (Service / With VAT / Without VAT, or
+// Russian equivalents), binding both sums to each service's own row.
+func parseBillingServiceTableRows(text string) ([]billingServiceTableRow, bool) {
+	lines := strings.Split(text, "\n")
+	headerIdx, withCol, withoutCol := -1, -1, -1
+	for i, raw := range lines {
+		line := ansiCSI.ReplaceAllString(raw, "")
+		for _, hdr := range []struct{ svc, with, without string }{
+			{"Service", "With VAT", "Without VAT"},
+			{"Сервис", "С НДС", "Без НДС"},
+		} {
+			if !strings.HasPrefix(line, hdr.svc+" ") {
+				continue
+			}
+			wb := strings.Index(line, hdr.with)
+			if wb <= len(hdr.svc) || strings.TrimSpace(line[len(hdr.svc):wb]) != "" {
+				continue
+			}
+			rest := line[wb+len(hdr.with):]
+			wob := strings.Index(rest, hdr.without)
+			if wob <= 0 {
+				continue
+			}
+			woStart := wb + len(hdr.with) + wob
+			if strings.TrimSpace(line[wb+len(hdr.with):woStart]) != "" || strings.TrimSpace(line[woStart+len(hdr.without):]) != "" {
+				continue
+			}
+			headerIdx = i
+			withCol = utf8.RuneCountInString(line[:wb])
+			withoutCol = utf8.RuneCountInString(line[:woStart])
+			break
+		}
+		if headerIdx >= 0 {
+			break
+		}
+	}
+	if headerIdx < 0 {
+		return nil, false
+	}
+	var rows []billingServiceTableRow
+	for _, raw := range lines[headerIdx+1:] {
+		line := ansiCSI.ReplaceAllString(raw, "")
+		if strings.TrimSpace(line) == "" ||
+			strings.HasPrefix(line, "Note:") ||
+			strings.HasPrefix(line, "Примечание:") ||
+			strings.HasPrefix(line, "Growth against ") ||
+			strings.HasPrefix(line, "Рост к ") {
+			break
+		}
+		runes := []rune(line)
+		if len(runes) <= withoutCol || runes[withCol-1] != ' ' || runes[withoutCol-1] != ' ' {
+			break
+		}
+		svc := strings.TrimSpace(string(runes[:withCol]))
+		if svc == "" {
+			continue
+		}
+		rows = append(rows, billingServiceTableRow{
+			service:    svc,
+			withVAT:    strings.TrimSpace(string(runes[withCol:withoutCol])),
+			withoutVAT: strings.TrimSpace(string(runes[withoutCol:])),
+		})
+	}
+	return rows, true
+}
+
+func rubWithSep(v float64, sep string) string {
+	switch {
+	case math.IsNaN(v) || math.IsInf(v, 0):
+		if sep == " " {
+			return "н/д"
+		}
+		return "n/a"
+	case v > 0 && v < 1:
+		return "< 1 ₽"
+	case v < 0 && v > -1:
+		return "> -1 ₽"
+	}
+	sign := ""
+	if v < 0 {
+		sign, v = "-", -v
+	}
+	digits := strconv.FormatFloat(math.Round(v), 'f', 0, 64)
+	var b strings.Builder
+	for i, d := range digits {
+		if i > 0 && (len(digits)-i)%3 == 0 {
+			b.WriteString(sep)
+		}
+		b.WriteRune(d)
+	}
+	return sign + b.String() + " ₽"
+}
+
+func matchesRubCell(cell string, amount float64) bool {
+	return cell == rubWithSep(amount, ",") || cell == rubWithSep(amount, " ")
+}
+
+func billingServiceCostsMatch(answer any, human, field string) bool {
+	m, ok := answer.(map[string]any)
+	if !ok {
+		return false
+	}
+	items, ok := m["by_service"].([]any)
+	if !ok || len(items) == 0 {
+		return false
+	}
+	rows, ok := parseBillingServiceTableRows(human)
+	if !ok || len(rows) != len(items) {
+		return false
+	}
+	for i, item := range items {
+		svcObj, ok := item.(map[string]any)
+		if !ok {
+			return false
+		}
+		name, _ := svcObj["service"].(string)
+		amount, ok := num(svcObj[field])
+		if name == "" || !ok {
+			return false
+		}
+		wantSvc := strings.TrimSpace(output.SanitizeCell(name))
+		if rows[i].service != wantSvc {
+			return false
+		}
+		cell := rows[i].withoutVAT
+		if field == "cost_with_nds" {
+			cell = rows[i].withVAT
+		}
+		if !matchesRubCell(cell, amount) {
+			return false
+		}
+	}
+	return true
+}
+
+func billingServiceLeaves(answer any) []humanMiss {
+	m, ok := answer.(map[string]any)
+	if !ok {
+		return nil
+	}
+	items, ok := m["by_service"].([]any)
+	if !ok || len(items) == 0 {
+		return nil
+	}
+	var out []humanMiss
+	for _, field := range []string{"cost", "cost_with_nds"} {
+		for _, item := range items {
+			svcObj, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if v, exists := svcObj[field]; exists && v != nil {
+				out = append(out, humanMiss{path: "by_service." + field, value: fmt.Sprint(v)})
+				break
+			}
+		}
+	}
+	return out
+}
 
 func hasLineWith(text string, parts ...string) bool {
 	for line := range strings.SplitSeq(text, "\n") {
@@ -661,16 +855,22 @@ func vatLeaves(answer any) []humanMiss {
 }
 
 // readUnrendered returns the JSON values of a read tool answer that are not
-// shown in its human output. VAT metadata leaves (vat.*) and k8s_addon_versions
-// releases.latest / releases.has_schema flags bypass substring matching and are
-// accepted only when shownInHumanForm verifies their exact key and row/section
-// in the human output.
+// shown in its human output. VAT metadata leaves (vat.*), billing by_service
+// sums (by_service.cost / by_service.cost_with_nds), and k8s_addon_versions
+// billable / releases.latest / releases.has_schema flags bypass substring
+// matching and are accepted only when shownInHumanForm verifies their exact
+// key and row/section in the human output.
 func readUnrendered(tool string, answer any, human, out string) (misses []humanMiss, named []string) {
 	for _, miss := range valueMisses(answer, human, readForm) {
 		if strings.HasPrefix(miss.path, "vat.") {
 			continue
 		}
-		if tool == "k8s_addon_versions" && (miss.path == "releases.latest" || miss.path == "releases.has_schema") {
+		if (tool == "billing_consumption" || tool == "billing_finops") &&
+			(miss.path == "by_service.cost" || miss.path == "by_service.cost_with_nds") {
+			continue
+		}
+		if tool == "k8s_addon_versions" &&
+			(miss.path == "billable" || miss.path == "releases.latest" || miss.path == "releases.has_schema") {
 			continue
 		}
 		key := tool + " " + miss.path
@@ -693,7 +893,24 @@ func readUnrendered(tool string, answer any, human, out string) (misses []humanM
 		}
 		misses = append(misses, leaf)
 	}
+	if tool == "billing_consumption" || tool == "billing_finops" {
+		for _, leaf := range billingServiceLeaves(answer) {
+			key := tool + " " + leaf.path
+			if shownInHumanForm(key, leaf.value, human, out, answer) {
+				continue
+			}
+			misses = append(misses, leaf)
+		}
+	}
 	if tool == "k8s_addon_versions" {
+		if m, ok := answer.(map[string]any); ok {
+			if b, ok := m["billable"].(bool); ok {
+				leaf := humanMiss{path: "billable", value: strconv.FormatBool(b)}
+				if !shownInHumanForm(tool+" "+leaf.path, leaf.value, human, out, answer) {
+					misses = append(misses, leaf)
+				}
+			}
+		}
 		for _, field := range []string{"latest", "has_schema"} {
 			for _, leaf := range releaseBoolLeaves(answer, field) {
 				key := tool + " " + leaf.path
@@ -895,8 +1112,12 @@ func TestShownInHumanForm(t *testing.T) {
 		{"vat incl on other row does not count", "billing_finops vat.daily_burn_with_nds", "including VAT: total_cost_with_nds per day", "Costs of the period: 10 ₽ with VAT\nPer day: 1 ₽", "", nil, false},
 		{"vat excl on right row", "billing_consumption vat.total", "excluding VAT: sum of amount", "Total: 10 ₽ with VAT · 8 ₽ without VAT", "", nil, true},
 		{"vat mismatch", "billing_consumption vat.total", "excluding VAT: sum of amount", "Total: 10 ₽ with VAT", "", nil, false},
-		{"vat by_service both bases", "billing_consumption vat.by_service", "excluding VAT: amount", "By service, sums with VAT, sorted without VAT:\nService  With VAT\none      990 ₽", "", byServicePresent, true},
+		{"vat by_service both bases", "billing_consumption vat.by_service", "excluding VAT: amount", "By service, sums with VAT and without VAT, sorted without VAT:\nService  With VAT  Without VAT\none      990 ₽     825 ₽", "", byServicePresent, true},
 		{"vat by_service missing without VAT basis", "billing_consumption vat.by_service", "excluding VAT: amount", "By service, sums with VAT:\nService  With VAT\none      990 ₽", "", byServicePresent, false},
+		{"addon billable true en", "k8s_addon_versions billable", "true", "gpu-operator — GPU Operator\nBillable: yes\n", "", nil, true},
+		{"addon billable true inverted en", "k8s_addon_versions billable", "true", "gpu-operator — GPU Operator\nBillable: no\n", "", nil, false},
+		{"addon billable false ru", "k8s_addon_versions billable", "false", "cert-manager — Cert Manager\nПлатный: нет\n", "", nil, true},
+		{"addon billable false inverted ru", "k8s_addon_versions billable", "false", "cert-manager — Cert Manager\nПлатный: да\n", "", nil, false},
 		{"vat anomalies both bases", "billing_finops vat.anomalies.now_with_nds", "including VAT: amount_nds; the growth is found by the sums excluding VAT", "Growth against 01.09–30.09, sums with VAT (growth without VAT):", "", anomaliesPresent, true},
 		{"vat anomalies missing growth basis", "billing_finops vat.anomalies.now_with_nds", "including VAT: amount_nds; the growth is found by the sums excluding VAT", "Growth against 01.09–30.09, sums with VAT:", "", anomaliesPresent, false},
 		{"vat unknown key refused", "billing_finops vat.credit_adjustment", "including VAT: manual adjustment 73c6da to next invoice", "Costs of the period: 10 ₽ with VAT · 8 ₽ without VAT", "", nil, false},
@@ -986,7 +1207,7 @@ func TestRead_HumanShowsEveryValue_UnrenderedVATKeyFails(t *testing.T) {
 	if !strings.Contains(human, "sums with VAT (growth without VAT)") {
 		t.Fatalf("finops anomalies header must show both VAT bases, got:\n%s", human)
 	}
-	if !strings.Contains(human, "By service, sums with VAT, sorted without VAT") {
+	if !strings.Contains(human, "By service, sums with VAT and without VAT, sorted without VAT") {
 		t.Fatalf("finops by_service header must show both VAT bases, got:\n%s", human)
 	}
 	misses, _ := readUnrendered("billing_finops", answer, human, human)
@@ -1230,6 +1451,82 @@ func TestRead_HumanShowsEveryValue_AddonVersionsHasSchemaPerRow(t *testing.T) {
 			t.Fatalf("releases.has_schema=true falsely accepted '2 KB' from display_name:\n%s", noSchemaHuman)
 		}
 	})
+}
+
+// Regression test: billing_consumption and billing_finops bind each service's
+// cost and cost_with_nds to its own row and column (accounting for whole-ruble
+// rounding), so totals cannot mask a missing cost and swapped rows/columns fail.
+func TestRead_HumanShowsEveryValue_BillingByServicePerRow(t *testing.T) {
+	lang := i18n.Lang()
+	i18n.SetLang(i18n.EN)
+	defer i18n.SetLang(lang)
+
+	const twoSvcCons = `{"period":{"start":"2026-10-01","end":"2026-10-21"},"currency":"RUB",` +
+		`"total":300,"total_with_nds":360,"records":2,"scope":"project","project_id":"p-1",` +
+		`"by_service":[` +
+		`{"service":"Compute VM","cost":197,"cost_with_nds":236.4},` +
+		`{"service":"Storage Disk","cost":103,"cost_with_nds":123.6}` +
+		`],` +
+		`"vat":{"total":"excluding VAT: sum of amount","total_with_nds":"including VAT: sum of amount_nds",` +
+		`"by_service":"excluding VAT: amount","by_service.cost_with_nds":"including VAT: amount_nds"}}`
+
+	var ans map[string]any
+	if err := json.Unmarshal([]byte(twoSvcCons), &ans); err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	p := output.NewWithWriter(&buf, output.ModePlain, false)
+	if err := renderBillingConsumption(p, &buf, twoSvcCons); err != nil {
+		t.Fatal(err)
+	}
+	validHuman := buf.String()
+	if misses, _ := readUnrendered("billing_consumption", ans, validHuman, validHuman); len(misses) != 0 {
+		t.Fatalf("unexpected misses on two-service billing consumption: %v\n%s", misses, validHuman)
+	}
+
+	// Swapped sums between the two services must fail on both cost columns.
+	swappedRows := strings.ReplaceAll(validHuman, "236 ₽     197 ₽", "124 ₽     103 ₽")
+	swappedRows = strings.Replace(swappedRows, "Storage Disk  124 ₽     103 ₽", "Storage Disk  236 ₽     197 ₽", 1)
+	if misses, _ := readUnrendered("billing_consumption", ans, swappedRows, swappedRows); len(misses) < 2 {
+		t.Fatalf("swapped service rows were not caught: misses=%v\n%s", misses, swappedRows)
+	}
+
+	// Swapped With VAT and Without VAT columns on the same row must fail.
+	swappedCols := strings.ReplaceAll(validHuman, "236 ₽     197 ₽", "197 ₽     236 ₽")
+	if misses, _ := readUnrendered("billing_consumption", ans, swappedCols, swappedCols); len(misses) < 2 {
+		t.Fatalf("swapped VAT columns were not caught: misses=%v\n%s", misses, swappedCols)
+	}
+
+	// Single service whose cost equals total (300): omitting the Without VAT
+	// column must fail even though "300 ₽" appears on the Total line.
+	const singleSvcCons = `{"period":{"start":"2026-10-01","end":"2026-10-21"},"currency":"RUB",` +
+		`"total":300,"total_with_nds":360,"records":1,"scope":"project","project_id":"p-1",` +
+		`"by_service":[{"service":"Compute VM","cost":300,"cost_with_nds":360}],` +
+		`"vat":{"total":"excluding VAT: sum of amount","total_with_nds":"including VAT: sum of amount_nds",` +
+		`"by_service":"excluding VAT: amount","by_service.cost_with_nds":"including VAT: amount_nds"}}`
+	var singleAns map[string]any
+	if err := json.Unmarshal([]byte(singleSvcCons), &singleAns); err != nil {
+		t.Fatal(err)
+	}
+	missingWithoutCol := strings.Join([]string{
+		"Consumption: project p-1 · 01.10–21.10 (21 days)",
+		"Total:             360 ₽ with VAT · 300 ₽ without VAT",
+		"Consumption rows:  1",
+		"",
+		"By service, sums with VAT, sorted without VAT:",
+		"Service     With VAT",
+		"Compute VM  360 ₽",
+	}, "\n")
+	misses, _ := readUnrendered("billing_consumption", singleAns, missingWithoutCol, missingWithoutCol)
+	foundCostMiss := false
+	for _, m := range misses {
+		if m.path == "by_service.cost" {
+			foundCostMiss = true
+		}
+	}
+	if !foundCostMiss {
+		t.Fatalf("total 300 masked missing by_service.cost column: misses=%v", misses)
+	}
 }
 
 func TestShownAsWritten_Forms(t *testing.T) {
