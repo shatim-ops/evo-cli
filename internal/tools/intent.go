@@ -74,7 +74,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		in.Surface = "cli"
 	}
 	for k := range args {
-		if k != "confirmed" {
+		if k != "confirmed" && k != "preview_id" {
 			in.Args = append(in.Args, k)
 		}
 	}
@@ -351,7 +351,7 @@ func (r *Registry) canonArgs(name string, args map[string]any) []byte {
 	t, _ := r.Lookup(name)
 	sig := make(map[string]any, len(args))
 	for k, v := range args {
-		if k != "confirmed" && !waitArgs[k] && !t.CLI.SecretFiles[k] {
+		if k != "confirmed" && k != "preview_id" && !waitArgs[k] && !t.CLI.SecretFiles[k] {
 			sig[k] = v
 		}
 	}

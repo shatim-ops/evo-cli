@@ -937,7 +937,8 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 			// lives in the building of the preview (Plan.PreviewOf) is
 			// skipped on the path of an agent that sends confirmed at
 			// once («Риск · 1.9», заключение 119).
-			if before, refused, _ := call(tl, c, false); refused && before["status"] != "confirmation_required" {
+			before, refused, _ := call(tl, c, false)
+			if refused && before["status"] != "confirmation_required" {
 				if !failed || writes > 0 || after["reason"] != before["reason"] {
 					found[key+" (refusal skipped with consent)"] = fmt.Sprintf("refused with %v before the question; with confirmed=true the answer is %s after %d write(s)",
 						before["reason"], clipLine(fmt.Sprint(after)), writes)
@@ -945,11 +946,16 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 				continue
 			}
 			// Preview-bound upgrade tools refuse a first confirmed=true without
-			// a prior preview (returning confirmation_required with 0 writes);
+			// a prior preview_id (returning confirmation_required with 0 writes);
 			// now that before above showed the preview, repeat confirmed=true
-			// to verify no late non-write refusal follows the question.
+			// with its preview_id to verify no late non-write refusal follows.
 			if (tl.Name == "k8s_upgrade" || tl.Name == "k8s_nodepool_upgrade") && failed && writes == 0 && after["status"] == "confirmation_required" {
-				after, failed, writes = call(tl, c, true)
+				cWithPreview := c
+				cWithPreview.args = copyArgs(c.args)
+				if pid, _ := before["preview_id"].(string); pid != "" {
+					cWithPreview.args["preview_id"] = pid
+				}
+				after, failed, writes = call(tl, cWithPreview, true)
 				emptyIn(key+" (after preview consent)", after)
 			}
 			if writes > 0 && !failed && jobStarts[tl.Name] == "" {
@@ -963,7 +969,7 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 				continue
 			}
 			reason, _ := after["reason"].(string)
-			before, _, _ := call(tl, c, false)
+			before, _, _ = call(tl, c, false)
 			emptyIn(key, before)
 			switch {
 			case before["status"] == "confirmation_required":

@@ -51,6 +51,9 @@ func argDescriptionsRU(t Tool, ru map[string]string) map[string]string {
 	if props["retry_confirmation"] != nil {
 		out["retry_confirmation"] = "Одноразовое подтверждение ещё одной отправки после обрыва. Требует отдельного явного согласия человека."
 	}
+	if props["preview_id"] != nil {
+		out["preview_id"] = "Одноразовый идентификатор превью из ответа confirmation_required. Передаётся при подтверждении только после явного согласия человека с этим превью."
+	}
 	return out
 }
 

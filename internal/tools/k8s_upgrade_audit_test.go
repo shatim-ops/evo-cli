@@ -80,6 +80,19 @@ func (rt *auditUpgradeRT) getsMatching(prefix string) int {
 	return n
 }
 
+func previewIDOf(t *testing.T, text string) string {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(text), &m); err != nil {
+		t.Fatalf("decode preview JSON: %v (%s)", err, text)
+	}
+	pid := stringArg(m, "preview_id")
+	if pid == "" {
+		t.Fatalf("missing preview_id in preview response: %s", text)
+	}
+	return pid
+}
+
 func jsonResp(status int, body string) *http.Response {
 	rec := httptest.NewRecorder()
 	rec.Header().Set("Content-Type", "application/json")
@@ -293,13 +306,15 @@ func TestK8sUpgrade_OldWaitCompletionDoesNotDeleteNewGenerationReceipt(t *testin
 	r2.SetStateDir(root)
 
 	ctx1 := WithConsentSession(context.Background(), "mcp:r1")
-	if text, isErr := r1.handlers["k8s_upgrade"](ctx1, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.31.8"}); !isErr || answerStatus(text) != "confirmation_required" {
-		t.Fatalf("r1 preview: err=%v %s", isErr, text)
+	prev1, isErr := r1.handlers["k8s_upgrade"](ctx1, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.31.8"})
+	if !isErr || answerStatus(prev1) != "confirmation_required" {
+		t.Fatalf("r1 preview: err=%v %s", isErr, prev1)
 	}
+	pid1 := previewIDOf(t, prev1)
 
 	r1Done := make(chan string, 1)
 	go func() {
-		text, _ := r1.handlers["k8s_upgrade"](ctx1, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.31.8", "confirmed": true})
+		text, _ := r1.handlers["k8s_upgrade"](ctx1, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.31.8", "confirmed": true, "preview_id": pid1})
 		r1Done <- text
 	}()
 
@@ -313,10 +328,12 @@ func TestK8sUpgrade_OldWaitCompletionDoesNotDeleteNewGenerationReceipt(t *testin
 
 	// Registry 2 sees generation 1 completed, clears gen-1 receipt, previews gen-2, and starts op-gen-2.
 	ctx2 := WithConsentSession(context.Background(), "mcp:r2")
-	if text, isErr := r2.handlers["k8s_upgrade"](ctx2, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"}); !isErr || answerStatus(text) != "confirmation_required" {
-		t.Fatalf("r2 preview gen-2: err=%v %s", isErr, text)
+	prev2, isErr := r2.handlers["k8s_upgrade"](ctx2, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+	if !isErr || answerStatus(prev2) != "confirmation_required" {
+		t.Fatalf("r2 preview gen-2: err=%v %s", isErr, prev2)
 	}
-	if text, isErr := r2.handlers["k8s_upgrade"](ctx2, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true}); isErr || answerStatus(text) != "upgrading" {
+	pid2 := previewIDOf(t, prev2)
+	if text, isErr := r2.handlers["k8s_upgrade"](ctx2, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": pid2}); isErr || answerStatus(text) != "upgrading" {
 		t.Fatalf("r2 start gen-2: err=%v %s", isErr, text)
 	}
 	rec2, found, err := loadK8sUpgradeReceipt(root, "k8s_upgrade", upgradeClusterID)
@@ -346,10 +363,11 @@ func TestK8sNodePoolUpgrade_ParentCluster404PreservesReceipt(t *testing.T) {
 	ctx := WithConsentSession(context.Background(), "mcp:test-h3")
 
 	// Start accepted nodepool upgrade.
-	if text, isErr := r.handlers["k8s_nodepool_upgrade"](ctx, map[string]any{"nodepool_id": upgradePoolID, "version": "v1.32.1"}); !isErr || answerStatus(text) != "confirmation_required" {
-		t.Fatalf("preview: err=%v %s", isErr, text)
+	prevText, isErr := r.handlers["k8s_nodepool_upgrade"](ctx, map[string]any{"nodepool_id": upgradePoolID, "version": "v1.32.1"})
+	if !isErr || answerStatus(prevText) != "confirmation_required" {
+		t.Fatalf("preview: err=%v %s", isErr, prevText)
 	}
-	if text, isErr := r.handlers["k8s_nodepool_upgrade"](ctx, map[string]any{"nodepool_id": upgradePoolID, "version": "v1.32.1", "confirmed": true}); isErr || answerStatus(text) != "upgrading" {
+	if text, isErr := r.handlers["k8s_nodepool_upgrade"](ctx, map[string]any{"nodepool_id": upgradePoolID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)}); isErr || answerStatus(text) != "upgrading" {
 		t.Fatalf("start: err=%v %s", isErr, text)
 	}
 
@@ -402,10 +420,11 @@ func TestK8sUpgrade_RestartOperationFailureDecodedBothCardVersions(t *testing.T)
 				if tool == "k8s_nodepool_upgrade" {
 					idKey, idVal = "nodepool_id", upgradePoolID
 				}
-				if text, isErr := r1.handlers[tool](ctx, map[string]any{idKey: idVal, "version": "v1.32.1"}); !isErr || answerStatus(text) != "confirmation_required" {
-					t.Fatalf("preview: err=%v %s", isErr, text)
+				prevText, isErr := r1.handlers[tool](ctx, map[string]any{idKey: idVal, "version": "v1.32.1"})
+				if !isErr || answerStatus(prevText) != "confirmation_required" {
+					t.Fatalf("preview: err=%v %s", isErr, prevText)
 				}
-				if text, isErr := r1.handlers[tool](ctx, map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true}); isErr || answerStatus(text) != "upgrading" {
+				if text, isErr := r1.handlers[tool](ctx, map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)}); isErr || answerStatus(text) != "upgrading" {
 					t.Fatalf("start: err=%v %s", isErr, text)
 				}
 
@@ -552,10 +571,11 @@ func TestK8sUpgrade_UnknownTargetUpgradingAndAcceptedAfterVisibilityWindow(t *te
 		r, root := newUpgradeTestRegistry(t, w)
 		ctx := WithConsentSession(context.Background(), "mcp:test-m1-a")
 
-		if text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"}); !isErr || answerStatus(text) != "confirmation_required" {
-			t.Fatalf("preview: err=%v %s", isErr, text)
+		prevText, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+		if !isErr || answerStatus(prevText) != "confirmation_required" {
+			t.Fatalf("preview: err=%v %s", isErr, prevText)
 		}
-		text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true})
+		text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
 		var m map[string]any
 		_ = json.Unmarshal([]byte(text), &m)
 		if !isErr || m["outcome"] != "unknown" {
@@ -566,8 +586,8 @@ func TestK8sUpgrade_UnknownTargetUpgradingAndAcceptedAfterVisibilityWindow(t *te
 			t.Fatalf("receipt should stay unknown, got found=%v err=%v rec=%+v", found, err, rec)
 		}
 
-		// Repeat on the exact same card before and after visibility window -> consistent blocked confirmation_required (not USAGE!), 0 retry_confirmation, 0 extra POST.
-		for _, delta := range []time.Duration{time.Minute, k8sUpgradeVisibilityWindow + time.Minute} {
+		// Repeat on the exact same card before and after 10+ minutes -> consistent blocked confirmation_required (not USAGE!), 0 retry_confirmation, 0 extra POST.
+		for _, delta := range []time.Duration{time.Minute, 20 * time.Minute} {
 			now = now.Add(delta)
 			text, isErr = r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true})
 			if !isErr || answerStatus(text) != "confirmation_required" || strings.Contains(text, "retry_confirmation") {
@@ -592,10 +612,11 @@ func TestK8sUpgrade_UnknownTargetUpgradingAndAcceptedAfterVisibilityWindow(t *te
 		r, root := newUpgradeTestRegistry(t, w)
 		ctx := WithConsentSession(context.Background(), "mcp:test-m1-b")
 
-		if text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"}); !isErr || answerStatus(text) != "confirmation_required" {
-			t.Fatalf("preview: err=%v %s", isErr, text)
+		prevText, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+		if !isErr || answerStatus(prevText) != "confirmation_required" {
+			t.Fatalf("preview: err=%v %s", isErr, prevText)
 		}
-		if text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true}); isErr || answerStatus(text) != "upgrading" {
+		if text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)}); isErr || answerStatus(text) != "upgrading" {
 			t.Fatalf("observed accepted upgrading: err=%v %s", isErr, text)
 		}
 		rec, found, err := loadK8sUpgradeReceipt(root, "k8s_upgrade", upgradeClusterID)
@@ -603,14 +624,14 @@ func TestK8sUpgrade_UnknownTargetUpgradingAndAcceptedAfterVisibilityWindow(t *te
 			t.Fatalf("receipt should be accepted, got found=%v err=%v rec=%+v", found, err, rec)
 		}
 
-		// Later, card returns to RUNNING at from_version with no upgradeInfo past visibility window.
+		// Later, card returns to RUNNING at from_version with no upgradeInfo past 10+ minutes.
 		w.mu.Lock()
 		w.clusterStatus = poolRunning
 		w.clusterVersion = "v1.31.4"
 		w.clusterDesired = ""
 		w.clusterPhase = ""
 		w.mu.Unlock()
-		now = now.Add(k8sUpgradeVisibilityWindow + 5*time.Minute)
+		now = now.Add(30 * time.Minute)
 
 		text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true})
 		if !isErr || answerStatus(text) != "confirmation_required" || strings.Contains(text, "retry_confirmation") {
@@ -644,10 +665,11 @@ func TestK8sUpgrade_PostTerminalErrorDoesNotNeedOperationGet(t *testing.T) {
 	r := newAuditRegistry(t, rt, root, cfg, false)
 	ctx := WithConsentSession(context.Background(), "mcp:test-m2")
 
-	if text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"}); !isErr || answerStatus(text) != "confirmation_required" {
-		t.Fatalf("preview: err=%v %s", isErr, text)
+	prevText, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+	if !isErr || answerStatus(prevText) != "confirmation_required" {
+		t.Fatalf("preview: err=%v %s", isErr, prevText)
 	}
-	text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true})
+	text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
 	if !isErr || answerReason(text) != clerrors.CodeAPIError {
 		t.Fatalf("POST terminal error: want API_ERROR, got err=%v reason=%s %s", isErr, answerReason(text), text)
 	}
@@ -685,10 +707,11 @@ func TestK8sUpgrade_OperationIDMismatchKeepsReceipt(t *testing.T) {
 	r := newAuditRegistry(t, rt, root, cfg, false)
 	ctx := WithConsentSession(context.Background(), "mcp:test-m3")
 
-	if text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"}); !isErr || answerStatus(text) != "confirmation_required" {
-		t.Fatalf("preview: err=%v %s", isErr, text)
+	prevText, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+	if !isErr || answerStatus(prevText) != "confirmation_required" {
+		t.Fatalf("preview: err=%v %s", isErr, prevText)
 	}
-	text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true})
+	text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
 	if !isErr || answerReason(text) != clerrors.CodeAPIError {
 		t.Fatalf("wait op ID mismatch: want API_ERROR, got err=%v reason=%s %s", isErr, answerReason(text), text)
 	}
@@ -728,7 +751,7 @@ func TestK8sUpgrade_BuildMetadataDistinctInPlannerAndReceiptClearing(t *testing.
 		t.Fatalf("build.1 -> build.2 preview: want confirmation_required, got err=%v %s", isErr, text)
 	}
 	// Confirmed POST finishes, but cloud still reports build.1 -> must NOT clear receipt or say upgraded!
-	text, isErr = r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1+build.2", "confirmed": true})
+	text, isErr = r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1+build.2", "confirmed": true, "preview_id": previewIDOf(t, text)})
 	if !isErr || answerReason(text) != clerrors.CodeAPIError {
 		t.Fatalf("after-read still on build.1: want API_ERROR, got err=%v reason=%s %s", isErr, answerReason(text), text)
 	}
@@ -884,13 +907,14 @@ func TestK8sUpgrade_MCPCallBudgetBoundsLockAndReadsNoLatePost(t *testing.T) {
 		cfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "k-1", Secret: "s-1"}
 		r := newAuditRegistry(t, rt, root, cfg, false)
 		ctx := WithConsentSession(context.Background(), "mcp:m7-read")
-		if text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"}); !isErr || answerStatus(text) != "confirmation_required" {
-			t.Fatalf("preview: err=%v %s", isErr, text)
+		prevText, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+		if !isErr || answerStatus(prevText) != "confirmation_required" {
+			t.Fatalf("preview: err=%v %s", isErr, prevText)
 		}
 
 		r.SetCallBudget(500 * time.Millisecond)
 		slowRead.Store(true)
-		text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true})
+		text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
 		if !isErr || !readCancelled.Load() {
 			t.Fatalf("expected preliminary read to be cancelled by MCP budget, got err=%v cancelled=%v %s", isErr, readCancelled.Load(), text)
 		}
@@ -933,8 +957,9 @@ func TestK8sUpgrade_AllowProjectOperationOwnerOnCancelSaveErrorAndRestart(t *tes
 		r := newAuditRegistry(t, rt, root, cfg, true, auditProjUUID1)
 
 		sessCtx := WithConsentSession(context.Background(), "mcp:m8-cancel")
-		if text, isErr := r.handlers["k8s_upgrade"](sessCtx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"}); !isErr || answerStatus(text) != "confirmation_required" {
-			t.Fatalf("preview: err=%v %s", isErr, text)
+		prevText, isErr := r.handlers["k8s_upgrade"](sessCtx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+		if !isErr || answerStatus(prevText) != "confirmation_required" {
+			t.Fatalf("preview: err=%v %s", isErr, prevText)
 		}
 
 		callCtx, cancel := context.WithCancel(sessCtx)
@@ -942,7 +967,7 @@ func TestK8sUpgrade_AllowProjectOperationOwnerOnCancelSaveErrorAndRestart(t *tes
 			<-waitStarted
 			cancel()
 		}()
-		text, isErr := r.handlers["k8s_upgrade"](callCtx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true})
+		text, isErr := r.handlers["k8s_upgrade"](callCtx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
 		if !isErr || !strings.Contains(text, "op-bound-1") || !strings.Contains(text, "k8s_operation") {
 			t.Fatalf("cancelled wait should return error with op-bound-1 and k8s_operation: err=%v %s", isErr, text)
 		}
@@ -989,8 +1014,9 @@ func TestK8sUpgrade_AllowProjectOperationOwnerOnCancelSaveErrorAndRestart(t *tes
 		r := newAuditRegistry(t, rt, root, cfg, true, auditProjUUID1)
 
 		sessCtx := WithConsentSession(context.Background(), "mcp:m8-save")
-		if text, isErr := r.handlers["k8s_upgrade"](sessCtx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"}); !isErr || answerStatus(text) != "confirmation_required" {
-			t.Fatalf("preview: err=%v %s", isErr, text)
+		prevText, isErr := r.handlers["k8s_upgrade"](sessCtx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+		if !isErr || answerStatus(prevText) != "confirmation_required" {
+			t.Fatalf("preview: err=%v %s", isErr, prevText)
 		}
 
 		// Fail the second file sync (updating pending -> accepted in saveK8sUpgradeReceipt).
@@ -1004,7 +1030,7 @@ func TestK8sUpgrade_AllowProjectOperationOwnerOnCancelSaveErrorAndRestart(t *tes
 		}
 		t.Cleanup(func() { k8sUpgradeSyncFile = prevSync })
 
-		text, isErr := r.handlers["k8s_upgrade"](sessCtx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true})
+		text, isErr := r.handlers["k8s_upgrade"](sessCtx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
 		if !isErr || !strings.Contains(text, "op-bound-saveerr") || !strings.Contains(text, "receipt_save_error") {
 			t.Fatalf("expected save error with op-bound-saveerr: err=%v %s", isErr, text)
 		}
@@ -1037,10 +1063,11 @@ func TestK8sUpgrade_ReceiptDoesNotStoreRawErrorText(t *testing.T) {
 	r := newAuditRegistry(t, rt, root, cfg, false)
 	ctx := WithConsentSession(context.Background(), "mcp:test-m10")
 
-	if text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"}); !isErr || answerStatus(text) != "confirmation_required" {
-		t.Fatalf("preview: err=%v %s", isErr, text)
+	prevText, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+	if !isErr || answerStatus(prevText) != "confirmation_required" {
+		t.Fatalf("preview: err=%v %s", isErr, prevText)
 	}
-	if _, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true}); !isErr {
+	if _, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)}); !isErr {
 		t.Fatal("expected 503 error")
 	}
 
@@ -1134,10 +1161,11 @@ func TestK8sUpgrade_SameServiceAccountKeyRotationRecoveryRequiresFreshConsent(t 
 	ctx := WithConsentSession(context.Background(), "mcp:test-m12")
 
 	// 1. Start upgrade under sa-shared-1 / key-alpha.
-	if text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.31.8"}); !isErr || answerStatus(text) != "confirmation_required" {
-		t.Fatalf("preview: err=%v %s", isErr, text)
+	prevText, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.31.8"})
+	if !isErr || answerStatus(prevText) != "confirmation_required" {
+		t.Fatalf("preview: err=%v %s", isErr, prevText)
 	}
-	if text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.31.8", "confirmed": true}); isErr || answerStatus(text) != "upgrading" {
+	if text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.31.8", "confirmed": true, "preview_id": previewIDOf(t, prevText)}); isErr || answerStatus(text) != "upgrading" {
 		t.Fatalf("start: err=%v %s", isErr, text)
 	}
 
@@ -1190,8 +1218,9 @@ func TestK8sUpgrade_ReceiptSyncFailuresPreventPostAndReportSaveError(t *testing.
 			r, root := newUpgradeTestRegistry(t, w)
 			ctx := WithConsentSession(context.Background(), "mcp:m13-"+kind)
 
-			if text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"}); !isErr || answerStatus(text) != "confirmation_required" {
-				t.Fatalf("preview: err=%v %s", isErr, text)
+			prevText, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+			if !isErr || answerStatus(prevText) != "confirmation_required" {
+				t.Fatalf("preview: err=%v %s", isErr, prevText)
 			}
 
 			if kind == "initial_file_sync" {
@@ -1204,7 +1233,7 @@ func TestK8sUpgrade_ReceiptSyncFailuresPreventPostAndReportSaveError(t *testing.
 				t.Cleanup(func() { k8sUpgradeSyncDir = prev })
 			}
 
-			text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true})
+			text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
 			if !isErr || answerReason(text) != clerrors.CodeConfigInvalid {
 				t.Fatalf("%s: want CONFIG_INVALID, got err=%v reason=%s %s", kind, isErr, answerReason(text), text)
 			}
@@ -1223,8 +1252,9 @@ func TestK8sUpgrade_ReceiptSyncFailuresPreventPostAndReportSaveError(t *testing.
 			r, _ := newUpgradeTestRegistry(t, w)
 			ctx := WithConsentSession(context.Background(), "mcp:m13-"+kind)
 
-			if text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"}); !isErr || answerStatus(text) != "confirmation_required" {
-				t.Fatalf("preview: err=%v %s", isErr, text)
+			prevText, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+			if !isErr || answerStatus(prevText) != "confirmation_required" {
+				t.Fatalf("preview: err=%v %s", isErr, prevText)
 			}
 
 			if kind == "accepted_file_sync" {
@@ -1249,7 +1279,7 @@ func TestK8sUpgrade_ReceiptSyncFailuresPreventPostAndReportSaveError(t *testing.
 				t.Cleanup(func() { k8sUpgradeSyncDir = prev })
 			}
 
-			text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true})
+			text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
 			if !isErr || answerReason(text) != clerrors.CodeConfigInvalid || !strings.Contains(text, "receipt_save_error") || !strings.Contains(text, "op-upg-1") {
 				t.Fatalf("%s: want CONFIG_INVALID + receipt_save_error + op-upg-1, got err=%v reason=%s %s", kind, isErr, answerReason(text), text)
 			}
@@ -1258,7 +1288,8 @@ func TestK8sUpgrade_ReceiptSyncFailuresPreventPostAndReportSaveError(t *testing.
 }
 
 // MEDIUM-14: Failure to remove receipt after a definite refusal (429) must be
-// reported alongside the original refusal and allow subsequent recovery.
+// reported alongside the original refusal with a safe machine reason (no raw path),
+// and keep the receipt blocked until authoritative platform outcome (no blind second POST).
 func TestK8sUpgrade_ReceiptRemoveFailureReportedAndRecoverable(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	prevClock := clock.Now
@@ -1270,57 +1301,58 @@ func TestK8sUpgrade_ReceiptRemoveFailureReportedAndRecoverable(t *testing.T) {
 	r, root := newUpgradeTestRegistry(t, w)
 	ctx := WithConsentSession(context.Background(), "mcp:test-m14")
 
-	if text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"}); !isErr || answerStatus(text) != "confirmation_required" {
-		t.Fatalf("preview: err=%v %s", isErr, text)
+	prevText, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+	if !isErr || answerStatus(prevText) != "confirmation_required" {
+		t.Fatalf("preview: err=%v %s", isErr, prevText)
 	}
 
 	failRemove := true
 	prevRemove := k8sUpgradeRemoveHook
 	k8sUpgradeRemoveHook = func(path string) error {
 		if failRemove {
-			return errors.New("injected remove failure")
+			return fmt.Errorf("remove %s: %w", path, os.ErrPermission)
 		}
 		return os.Remove(path)
 	}
 	t.Cleanup(func() { k8sUpgradeRemoveHook = prevRemove })
 
-	text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true})
+	text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
 	if !isErr || answerReason(text) != clerrors.CodeAPIRateLimited {
 		t.Fatalf("want original API_RATE_LIMITED, got err=%v reason=%s %s", isErr, answerReason(text), text)
 	}
-	if !strings.Contains(text, "receipt_remove_error") || !strings.Contains(text, "injected remove failure") {
-		t.Fatalf("must surface receipt_remove_error alongside 429 refusal: %s", text)
+	var rmResp map[string]any
+	_ = json.Unmarshal([]byte(text), &rmResp)
+	if rmResp["receipt_remove_error"] != "permission_denied" {
+		t.Fatalf("must surface safe receipt_remove_error alongside 429 refusal: %s", text)
+	}
+	if strings.Contains(text, root) {
+		t.Fatalf("receipt_remove_error must not leak absolute path %q: %s", root, text)
 	}
 	if _, found, err := loadK8sUpgradeReceipt(root, "k8s_upgrade", upgradeClusterID); err != nil || !found {
 		t.Fatalf("pending receipt remains on disk after remove failure: found=%v err=%v", found, err)
 	}
 
-	// Recovery path: restore remove capability, advance past visibility window,
-	// obtain retry_confirmation, and complete upgrade on the next attempt.
+	// Elapsed time alone must NOT unlock retry_confirmation or send a second POST.
 	failRemove = false
 	w.mu.Lock()
 	w.postStatus = 0
 	w.mu.Unlock()
-	now = now.Add(k8sUpgradeVisibilityWindow + time.Minute)
+	now = now.Add(30 * time.Minute)
+	text, isErr = r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true})
+	if !isErr || answerStatus(text) != "confirmation_required" || strings.Contains(text, "retry_confirmation") || w.postCount() != 1 {
+		t.Fatalf("must remain blocked without timer-based retry: err=%v posts=%d %s", isErr, w.postCount(), text)
+	}
 
+	// Authoritative platform completion clears the receipt cleanly with 0 extra POST.
+	w.mu.Lock()
+	w.clusterVersion = "v1.32.1"
+	w.mu.Unlock()
 	text, isErr = r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
-	if !isErr || answerStatus(text) != "confirmation_required" {
-		t.Fatalf("recovery preview: err=%v %s", isErr, text)
-	}
-	var pm map[string]any
-	_ = json.Unmarshal([]byte(text), &pm)
-	interrupted, _ := pm["interrupted"].(map[string]any)
-	retryToken, _ := interrupted["retry_confirmation"].(string)
-	if retryToken == "" {
-		t.Fatalf("expected retry_confirmation after window: %s", text)
-	}
-
-	text, isErr = r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "retry_confirmation": retryToken})
-	if isErr || answerStatus(text) != "upgraded" {
-		t.Fatalf("recovered upgrade: want upgraded, got err=%v %s", isErr, text)
+	if isErr || answerStatus(text) != "already_upgraded" || w.postCount() != 1 {
+		t.Fatalf("authoritative completion: want already_upgraded and 1 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
 	}
 	if _, found, err := loadK8sUpgradeReceipt(root, "k8s_upgrade", upgradeClusterID); err != nil || found {
-		t.Fatalf("receipt should be cleared after recovered upgrade: found=%v err=%v", found, err)
+		t.Fatalf("receipt should be cleared after authoritative completion: found=%v err=%v", found, err)
 	}
 }
 
@@ -1376,4 +1408,717 @@ func TestK8sNodePoolGet_MarksClusterIDUntrusted(t *testing.T) {
 			t.Errorf("_untrusted=%v missing %q (full response: %s)", untrusted, field, text)
 		}
 	}
+}
+
+// =============================================================================
+// Round-2 Regression Tests (HIGH-2, HIGH-3, M1, M3, M5, M6, M7, M8+M12, M14,
+// snapshot ID mismatch, and home-path disclosure).
+// =============================================================================
+
+// R2 HIGH-2: Even AFTER a valid preview was shown for an allowed project,
+// if the fresh resource card diverges to another project or loses its owner
+// before execution, confirmed=true + valid preview_id MUST refuse with 0 POST
+// for both cluster and node pool.
+func TestK8sUpgrade_R2_High2_PostPreviewOwnerDriftAndEmptyOwnerRefused(t *testing.T) {
+	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
+		for _, driftMode := range []string{"foreign_project", "empty_owner"} {
+			t.Run(tool+"_"+driftMode, func(t *testing.T) {
+				root := t.TempDir()
+				var clusterGets atomic.Int32
+				rt := &auditUpgradeRT{
+					handle: func(r *http.Request) (*http.Response, error) {
+						switch {
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+upgradeClusterID:
+							n := clusterGets.Add(1)
+							// Preview call:
+							//   GET 1 (boundToProjects) -> auditProjUUID1
+							//   GET 2 (planner snapshot) -> auditProjUUID1
+							// Confirm call:
+							//   GET 3 (boundToProjects) -> auditProjUUID1 (admits!)
+							//   GET 4+ (k8sUpgradeReview / planner) -> drifted or empty owner!
+							proj := auditProjUUID1
+							if n >= 4 {
+								if driftMode == "foreign_project" {
+									proj = auditProjUUID2
+								} else {
+									proj = ""
+								}
+							}
+							ver := "v1.31.4"
+							if tool == "k8s_nodepool_upgrade" {
+								ver = "v1.32.1"
+							}
+							return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"c1","status":"OBJECT_STATUS_RUNNING","projectId":%q,"controlPlane":{"version":%q},"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradeClusterID, proj, ver)), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
+							return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
+						case r.Method == http.MethodPost:
+							return jsonResp(200, fmt.Sprintf(`{"id":"op-should-not-run","resourceId":%q,"done":true}`, upgradeClusterID)), nil
+						default:
+							return jsonResp(404, `{"message":"unexpected"}`), nil
+						}
+					},
+				}
+				cfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "k-1", Secret: "s-1"}
+				r := newAuditRegistry(t, rt, root, cfg, true, auditProjUUID1)
+
+				idKey, idVal := "cluster_id", upgradeClusterID
+				if tool == "k8s_nodepool_upgrade" {
+					idKey, idVal = "nodepool_id", upgradePoolID
+				}
+				ctx := WithConsentSession(context.Background(), "mcp:r2-high2")
+
+				// 1. Valid preview succeeds and issues preview_id.
+				prevText, isErr := r.handlers[tool](ctx, map[string]any{idKey: idVal, "version": "v1.32.1"})
+				if !isErr || answerStatus(prevText) != "confirmation_required" {
+					t.Fatalf("valid preview: want confirmation_required, got err=%v %s", isErr, prevText)
+				}
+				pid := previewIDOf(t, prevText)
+
+				// 2. Confirm with valid preview_id, but fresh owner drifted/vanished -> refusal & 0 POST!
+				text, isErr := r.handlers[tool](ctx, map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true, "preview_id": pid})
+				wantReason := clerrors.CodeNotFound
+				if driftMode == "empty_owner" {
+					wantReason = clerrors.CodeConfigInvalid
+				}
+				if !isErr || answerReason(text) != wantReason {
+					t.Fatalf("%s/%s: want %s, got err=%v reason=%s %s", tool, driftMode, wantReason, isErr, answerReason(text), text)
+				}
+				if rt.postCount() != 0 {
+					t.Fatalf("%s/%s: sent %d POST(s), want 0", tool, driftMode, rt.postCount())
+				}
+			})
+		}
+	}
+}
+
+// R2 HIGH-3: After restart, repeating upgrade returns operation_id and must
+// populate the full verified (project, subject) in ops cache so the original
+// subject reads k8s_operation while a different subject is refused BEFORE GET.
+func TestK8sUpgrade_R2_High3_RestartRepeatUpgradePreservesOperationOwnerSubject(t *testing.T) {
+	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
+		t.Run(tool, func(t *testing.T) {
+			root := t.TempDir()
+			idKey, idVal := "cluster_id", upgradeClusterID
+			if tool == "k8s_nodepool_upgrade" {
+				idKey, idVal = "nodepool_id", upgradePoolID
+			}
+			var mu sync.Mutex
+			started := false
+			rt := &auditUpgradeRT{
+				handle: func(r *http.Request) (*http.Response, error) {
+					mu.Lock()
+					isStarted := started
+					mu.Unlock()
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+upgradeClusterID:
+						st := poolRunning
+						ver := "v1.31.4"
+						ui := ""
+						if tool == "k8s_nodepool_upgrade" {
+							ver = "v1.32.1"
+						} else if isStarted {
+							st = k8sStatusUpgrading
+							ui = `,"upgradeInfo":{"desiredVersion":"v1.32.1","phase":"CLUSTER_UPGRADE_PHASE_RUNNING"}`
+						}
+						return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"c1","status":%q,"projectId":%q,"controlPlane":{"version":%q%s},"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradeClusterID, st, auditProjUUID1, ver, ui)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
+						st := poolRunning
+						ui := ""
+						if isStarted {
+							st = k8sStatusUpgrading
+							ui = `,"upgradeInfo":{"desiredVersion":"v1.32.1","phase":"NODE_POOL_UPGRADE_PHASE_RUNNING"}`
+						}
+						return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":%q%s,"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID, st, ui)), nil
+					case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
+						mu.Lock()
+						started = true
+						mu.Unlock()
+						return jsonResp(200, fmt.Sprintf(`{"id":"op-restart-h3","resourceId":%q,"done":false}`, idVal)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-restart-h3":
+						return jsonResp(200, fmt.Sprintf(`{"id":"op-restart-h3","resourceId":%q,"done":false}`, idVal)), nil
+					default:
+						return jsonResp(404, `{"message":"not found"}`), nil
+					}
+				},
+			}
+
+			// 1. Start upgrade in Process 1 under key-owner.
+			ownerCfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "key-owner", Secret: "sec-owner", ServiceAccountID: "sa-owner"}
+			r1 := newAuditRegistry(t, rt, root, ownerCfg, true, auditProjUUID1)
+			ctx1 := WithConsentSession(context.Background(), "mcp:h3-p1")
+			prevText, isErr := r1.handlers[tool](ctx1, map[string]any{idKey: idVal, "version": "v1.32.1"})
+			if !isErr || answerStatus(prevText) != "confirmation_required" {
+				t.Fatalf("preview: err=%v %s", isErr, prevText)
+			}
+			text, isErr := r1.handlers[tool](ctx1, map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
+			if isErr || answerStatus(text) != "upgrading" || !strings.Contains(text, "op-restart-h3") {
+				t.Fatalf("start: err=%v %s", isErr, text)
+			}
+
+			// 2. Process 2 (restart): dynamic key provider (as in evo mcp HTTP/stdio).
+			var keyMu sync.Mutex
+			curCfg := ownerCfg
+			r2 := New(func(over map[string]any) (*engine.Engine, error) {
+				keyMu.Lock()
+				c := curCfg
+				keyMu.Unlock()
+				if p, _ := over["ProjectID"].(string); p != "" {
+					c.ProjectID = p
+				}
+				if projectscope.Canonical(c.ProjectID) != auditProjUUID1 {
+					return nil, clerrors.Wrap(clerrors.CodeConfigInvalid, "project not allowed", "", ErrProjectNotAllowed)
+				}
+				return &engine.Engine{
+					Config:   c,
+					Auth:     staticToken{},
+					StateDir: root,
+					Printer:  output.NewWithWriter(io.Discard, output.ModeText, false),
+				}, nil
+			})
+			r2.SetStateDir(root)
+			r2.SetProjectPolicy(projectscope.New([]string{auditProjUUID1}))
+
+			// Repeat upgrade in Process 2 returns op-restart-h3 and populates ops cache.
+			text, isErr = r2.handlers[tool](WithConsentSession(context.Background(), "mcp:h3-p2"), map[string]any{idKey: idVal, "version": "v1.32.1"})
+			if isErr || answerStatus(text) != "upgrading" || !strings.Contains(text, "op-restart-h3") {
+				t.Fatalf("restarted repeat upgrade: err=%v %s", isErr, text)
+			}
+
+			// Original subject reads k8s_operation successfully.
+			opGetsBefore := rt.getsMatching("/v3/operations/op-restart-h3")
+			opText, opErr := r2.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-restart-h3"})
+			if opErr {
+				t.Fatalf("original subject k8s_operation failed: %s", opText)
+			}
+			if rt.getsMatching("/v3/operations/op-restart-h3") != opGetsBefore+1 {
+				t.Fatalf("expected 1 GET for original subject")
+			}
+
+			// Different subject on the SAME restarted registry MUST be refused BEFORE GET /v3/operations/...
+			keyMu.Lock()
+			curCfg = config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "key-foreign", Secret: "sec-foreign", ServiceAccountID: "sa-foreign"}
+			keyMu.Unlock()
+			opGetsBeforeForeign := rt.getsMatching("/v3/operations/op-restart-h3")
+			opText, opErr = r2.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-restart-h3"})
+			if !opErr || answerReason(opText) != clerrors.CodeConfigInvalid {
+				t.Fatalf("foreign subject after repeat upgrade must be refused CONFIG_INVALID: err=%v %s", opErr, opText)
+			}
+			if rt.getsMatching("/v3/operations/op-restart-h3") != opGetsBeforeForeign {
+				t.Fatalf("foreign subject reached GET /v3/operations/! gets before=%d after=%d", opGetsBeforeForeign, rt.getsMatching("/v3/operations/op-restart-h3"))
+			}
+		})
+	}
+}
+
+// R2 M1: When cloud already shows active upgrade to the receipt's target version,
+// a reader requesting a DIFFERENT version must still persist accepted on disk
+// BEFORE returning USAGE (so the receipt never stays unknown).
+func TestK8sUpgrade_R2_M1_PersistsAcceptedBeforeDifferentReaderVersion(t *testing.T) {
+	w := defaultUpgradeWorld()
+	w.postStatus = http.StatusServiceUnavailable
+	r, root := newUpgradeTestRegistry(t, w)
+	ctx := WithConsentSession(context.Background(), "mcp:r2-m1")
+
+	prevText, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.31.8"})
+	if !isErr || answerStatus(prevText) != "confirmation_required" {
+		t.Fatalf("preview: err=%v %s", isErr, prevText)
+	}
+	text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.31.8", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
+	if !isErr || !strings.Contains(text, `"outcome": "unknown"`) {
+		t.Fatalf("503 initial send: want unknown outcome, got err=%v %s", isErr, text)
+	}
+	rec, found, err := loadK8sUpgradeReceipt(root, "k8s_upgrade", upgradeClusterID)
+	if err != nil || !found || rec.State != k8sUpgradeReceiptUnknown {
+		t.Fatalf("expected unknown receipt, got found=%v err=%v rec=%+v", found, err, rec)
+	}
+
+	// Cloud now shows UPGRADING to v1.31.8 (receipt's target), while reader asks for v1.32.1.
+	w.mu.Lock()
+	w.clusterStatus = k8sStatusUpgrading
+	w.clusterDesired = "v1.31.8"
+	w.mu.Unlock()
+
+	text, isErr = r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+	if !isErr || answerReason(text) != clerrors.CodeUsage {
+		t.Fatalf("different target while upgrading: want USAGE, got err=%v reason=%s %s", isErr, answerReason(text), text)
+	}
+	rec, found, err = loadK8sUpgradeReceipt(root, "k8s_upgrade", upgradeClusterID)
+	if err != nil || !found || rec.State != k8sUpgradeReceiptAccepted {
+		t.Fatalf("receipt must be persisted as accepted even when reader requested a different version: found=%v err=%v rec=%+v", found, err, rec)
+	}
+	if w.postCount() != 1 {
+		t.Fatalf("posts=%d, want 1", w.postCount())
+	}
+}
+
+// R2 M3: Empty resourceId in operation responses (POST and GET) must never be
+// treated as matching the target or allowed to complete/clear the receipt.
+func TestK8sUpgrade_R2_M3_EmptyResourceIDRefused(t *testing.T) {
+	t.Run("empty_resourceId_on_GET_keeps_receipt", func(t *testing.T) {
+		root := t.TempDir()
+		rt := &auditUpgradeRT{
+			handle: func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+upgradeClusterID:
+					return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"c1","status":"OBJECT_STATUS_RUNNING","projectId":%q,"controlPlane":{"version":"v1.31.4"},"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradeClusterID, auditProjUUID1)), nil
+				case r.Method == http.MethodPost && r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade":
+					return jsonResp(200, fmt.Sprintf(`{"id":"op-empty-res","resourceId":%q,"done":false}`, upgradeClusterID)), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-empty-res":
+					// Empty resourceId!
+					return jsonResp(200, `{"id":"op-empty-res","done":true}`), nil
+				default:
+					return jsonResp(404, `{"message":"not found"}`), nil
+				}
+			},
+		}
+		cfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "k-1", Secret: "s-1"}
+		r := newAuditRegistry(t, rt, root, cfg, false)
+		ctx := WithConsentSession(context.Background(), "mcp:r2-m3-get")
+
+		prevText, _ := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+		text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
+		if !isErr || answerReason(text) != clerrors.CodeAPIError {
+			t.Fatalf("empty resourceId on GET op: want API_ERROR, got err=%v reason=%s %s", isErr, answerReason(text), text)
+		}
+		if _, found, err := loadK8sUpgradeReceipt(root, "k8s_upgrade", upgradeClusterID); err != nil || !found {
+			t.Fatalf("receipt must be preserved when operation GET omits resourceId: found=%v err=%v", found, err)
+		}
+		// Recovery retry must also reject empty resourceId and keep receipt.
+		text, isErr = r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+		if !isErr || answerStatus(text) != "confirmation_required" {
+			t.Fatalf("recovery with empty resourceId: want blocked confirmation_required, got err=%v %s", isErr, text)
+		}
+		if _, found, err := loadK8sUpgradeReceipt(root, "k8s_upgrade", upgradeClusterID); err != nil || !found {
+			t.Fatalf("receipt must remain on disk after recovery empty resourceId: found=%v err=%v", found, err)
+		}
+	})
+
+	t.Run("empty_resourceId_on_POST_treated_as_ambiguous_not_accepted", func(t *testing.T) {
+		root := t.TempDir()
+		rt := &auditUpgradeRT{
+			handle: func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+upgradeClusterID:
+					return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"c1","status":"OBJECT_STATUS_RUNNING","projectId":%q,"controlPlane":{"version":"v1.31.4"},"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradeClusterID, auditProjUUID1)), nil
+				case r.Method == http.MethodPost && r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade":
+					return jsonResp(200, `{"id":"op-no-res","done":true}`), nil
+				default:
+					return jsonResp(404, `{"message":"not found"}`), nil
+				}
+			},
+		}
+		cfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "k-1", Secret: "s-1"}
+		r := newAuditRegistry(t, rt, root, cfg, false)
+		ctx := WithConsentSession(context.Background(), "mcp:r2-m3-post")
+
+		prevText, _ := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+		text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
+		if !isErr || answerReason(text) != clerrors.CodeAPIError {
+			t.Fatalf("empty resourceId on POST op: want API_ERROR, got err=%v reason=%s %s", isErr, answerReason(text), text)
+		}
+		rec, found, err := loadK8sUpgradeReceipt(root, "k8s_upgrade", upgradeClusterID)
+		if err != nil || !found || rec.State != k8sUpgradeReceiptUnknown {
+			t.Fatalf("receipt must stay unknown when POST op omits resourceId: found=%v err=%v rec=%+v", found, err, rec)
+		}
+	})
+}
+
+// R2 M5: Invalid type or JSON null in versionUpgrade.upgradeAvailable must fail
+// explicitly with API_ERROR before consent (0 POST) for both cluster and pool.
+func TestK8sUpgrade_R2_M5_InvalidOrNullUpgradeAvailableIsAPIError(t *testing.T) {
+	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
+		for _, tc := range []struct {
+			name   string
+			vuJSON string
+		}{
+			{"null", `{"upgradeAvailable":null,"availableVersions":["v1.32.1"]}`},
+			{"string_false", `{"upgradeAvailable":"false","availableVersions":["v1.32.1"]}`},
+			{"number_zero", `{"upgradeAvailable":0,"availableVersions":["v1.32.1"]}`},
+		} {
+			t.Run(tool+"_"+tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				rt := &auditUpgradeRT{
+					handle: func(r *http.Request) (*http.Response, error) {
+						switch {
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+upgradeClusterID:
+							ver := "v1.31.4"
+							vu := tc.vuJSON
+							if tool == "k8s_nodepool_upgrade" {
+								ver = "v1.32.1"
+								vu = `{"upgradeAvailable":true,"availableVersions":[]}`
+							}
+							return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"c1","status":"OBJECT_STATUS_RUNNING","projectId":%q,"controlPlane":{"version":%q},"versionUpgrade":%s}`, upgradeClusterID, auditProjUUID1, ver, vu)), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
+							return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":%s}`, upgradePoolID, upgradeClusterID, tc.vuJSON)), nil
+						default:
+							return jsonResp(500, `{"message":"unexpected"}`), nil
+						}
+					},
+				}
+				cfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "k-1", Secret: "s-1"}
+				r := newAuditRegistry(t, rt, root, cfg, false)
+				idKey, idVal := "cluster_id", upgradeClusterID
+				if tool == "k8s_nodepool_upgrade" {
+					idKey, idVal = "nodepool_id", upgradePoolID
+				}
+				text, isErr := r.handlers[tool](WithConsentSession(context.Background(), "mcp:r2-m5"), map[string]any{idKey: idVal, "version": "v1.32.1"})
+				if !isErr || answerReason(text) != clerrors.CodeAPIError || answerStatus(text) == "confirmation_required" {
+					t.Fatalf("%s/%s: want API_ERROR before consent, got err=%v reason=%s %s", tool, tc.name, isErr, answerReason(text), text)
+				}
+				if rt.postCount() != 0 {
+					t.Fatalf("posts=%d, want 0", rt.postCount())
+				}
+			})
+		}
+	}
+}
+
+// R2 M6: Missing required version AND JSON null version in bound MCP must fail
+// with USAGE BEFORE any owner GET or POST (0 GET, 0 POST) for both commands.
+func TestK8sUpgrade_R2_M6_MissingAndNullVersionRejectedBeforeOwnerLookup(t *testing.T) {
+	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
+		idKey, idVal := "cluster_id", upgradeClusterID
+		if tool == "k8s_nodepool_upgrade" {
+			idKey, idVal = "nodepool_id", upgradePoolID
+		}
+		cases := []struct {
+			name string
+			args map[string]any
+		}{
+			{"missing_version", map[string]any{idKey: idVal}},
+			{"missing_version_confirmed", map[string]any{idKey: idVal, "confirmed": true}},
+			{"null_version", map[string]any{idKey: idVal, "version": nil}},
+			{"null_version_confirmed", map[string]any{idKey: idVal, "version": nil, "confirmed": true}},
+		}
+		for _, tc := range cases {
+			t.Run(tool+"_"+tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				rt := &auditUpgradeRT{
+					handle: func(r *http.Request) (*http.Response, error) {
+						return jsonResp(500, `{"message":"must not be called"}`), nil
+					},
+				}
+				cfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "k-1", Secret: "s-1"}
+				r := newAuditRegistry(t, rt, root, cfg, true, auditProjUUID1)
+
+				text, isErr := r.handlers[tool](context.Background(), tc.args)
+				if !isErr || answerReason(text) != clerrors.CodeUsage {
+					t.Fatalf("%s/%s: want USAGE, got err=%v reason=%s %s", tool, tc.name, isErr, answerReason(text), text)
+				}
+				if rt.getCount() != 0 || rt.postCount() != 0 {
+					t.Fatalf("%s/%s: want 0 GET and 0 POST, got gets=%d posts=%d", tool, tc.name, rt.getCount(), rt.postCount())
+				}
+			})
+		}
+	}
+}
+
+// R2 M7: With an already-cancelled context, final receipt cleanup must NOT spin
+// up a 2-second WithoutCancel timeout waiting on a held lock: it must return
+// context.Canceled directly (not context.DeadlineExceeded from a 2s fallback).
+func TestK8sUpgrade_R2_M7_CancelledContextCleanupDoesNotBlockTwoSeconds(t *testing.T) {
+	root := t.TempDir()
+	lock, err := lockK8sUpgradeTarget(context.Background(), root, "k8s_upgrade", upgradeClusterID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	rmErr := removeK8sUpgradeReceiptIfMatch(cancelledCtx, root, "k8s_upgrade", upgradeClusterID, "rec-1", false)
+	if !errors.Is(rmErr, context.Canceled) || errors.Is(rmErr, context.DeadlineExceeded) {
+		t.Fatalf("want immediate context.Canceled (not 2s DeadlineExceeded), got %v", rmErr)
+	}
+}
+
+// R2 M8 + M12: After key rotation within the SAME service account AND server
+// restart in --allow-project mode, direct k8s_operation succeeds for the rotated
+// key of the same SA, while a different SA is refused BEFORE GET /v3/operations/.
+func TestK8sUpgrade_R2_M8_M12_KeyRotationSameServiceAccountAndRestartAllowsOperationRead(t *testing.T) {
+	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
+		t.Run(tool, func(t *testing.T) {
+			root := t.TempDir()
+			idKey, idVal := "cluster_id", upgradeClusterID
+			if tool == "k8s_nodepool_upgrade" {
+				idKey, idVal = "nodepool_id", upgradePoolID
+			}
+			rt := &auditUpgradeRT{
+				handle: func(r *http.Request) (*http.Response, error) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+upgradeClusterID:
+						ver := "v1.31.4"
+						if tool == "k8s_nodepool_upgrade" {
+							ver = "v1.32.1"
+						}
+						return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"c1","status":"OBJECT_STATUS_RUNNING","projectId":%q,"controlPlane":{"version":%q},"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradeClusterID, auditProjUUID1, ver)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
+						return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
+					case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
+						return jsonResp(200, fmt.Sprintf(`{"id":"op-rot-1","resourceId":%q,"done":false}`, idVal)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-rot-1":
+						return jsonResp(200, fmt.Sprintf(`{"id":"op-rot-1","resourceId":%q,"done":false}`, idVal)), nil
+					default:
+						return jsonResp(404, `{"message":"not found"}`), nil
+					}
+				},
+			}
+
+			// 1. Start upgrade in Process 1 under SA-1 / key-v1.
+			cfgV1 := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "key-v1", Secret: "secret-v1", ServiceAccountID: "sa-shared-1"}
+			r1 := newAuditRegistry(t, rt, root, cfgV1, true, auditProjUUID1)
+			ctx1 := WithConsentSession(context.Background(), "mcp:r2-m12-p1")
+			prevText, _ := r1.handlers[tool](ctx1, map[string]any{idKey: idVal, "version": "v1.32.1"})
+			text, isErr := r1.handlers[tool](ctx1, map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
+			if isErr || answerStatus(text) != "upgrading" || !strings.Contains(text, "op-rot-1") {
+				t.Fatalf("start under key-v1: err=%v %s", isErr, text)
+			}
+
+			// 2. Rotate key of SAME SA-1 to key-v2/secret-v2 AND restart server (fresh Registry).
+			cfgV2 := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "key-v2", Secret: "secret-v2", ServiceAccountID: "sa-shared-1"}
+			r2 := newAuditRegistry(t, rt, root, cfgV2, true, auditProjUUID1)
+			opText, opErr := r2.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-rot-1"})
+			if opErr {
+				t.Fatalf("k8s_operation after same-SA key rotation + restart failed: %s", opText)
+			}
+
+			// 3. Different SA after restart MUST be refused BEFORE GET /v3/operations/op-rot-1.
+			cfgOther := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "key-other", Secret: "secret-other", ServiceAccountID: "sa-other-2"}
+			rOther := newAuditRegistry(t, rt, root, cfgOther, true, auditProjUUID1)
+			getsBefore := rt.getsMatching("/v3/operations/op-rot-1")
+			opText, opErr = rOther.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-rot-1"})
+			if !opErr || answerReason(opText) != clerrors.CodeConfigInvalid {
+				t.Fatalf("different SA must be refused CONFIG_INVALID: err=%v %s", opErr, opText)
+			}
+			if rt.getsMatching("/v3/operations/op-rot-1") != getsBefore {
+				t.Fatalf("different SA reached GET /v3/operations/: before=%d after=%d", getsBefore, rt.getsMatching("/v3/operations/op-rot-1"))
+			}
+		})
+	}
+}
+
+// R2 M14: Preserve BOTH primary and cleanup failure causes (and 0 POST) on:
+// (a) cancellation after receipt creation before POST when cleanup fails;
+// (b) failed initial receipt publication (sync error) when cleanup fails.
+func TestK8sUpgrade_R2_M14_CancelBeforePostAndPublishFailurePreserveBothCauses(t *testing.T) {
+	t.Run("cancel_after_receipt_before_post_and_remove_error", func(t *testing.T) {
+		w := defaultUpgradeWorld()
+		r, _ := newUpgradeTestRegistry(t, w)
+		sessCtx := WithConsentSession(context.Background(), "mcp:r2-m14-cancel")
+		prevText, _ := r.handlers["k8s_upgrade"](sessCtx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+		pid := previewIDOf(t, prevText)
+
+		callCtx, cancel := context.WithCancel(sessCtx)
+		defer cancel()
+
+		prevDirSync := k8sUpgradeSyncDir
+		k8sUpgradeSyncDir = func(dir string) error {
+			// Receipt file has just been created and synced; cancel right before POST!
+			cancel()
+			return config.SyncDir(dir)
+		}
+		t.Cleanup(func() { k8sUpgradeSyncDir = prevDirSync })
+
+		prevRemove := k8sUpgradeRemoveHook
+		k8sUpgradeRemoveHook = func(path string) error {
+			return fmt.Errorf("remove %s: %w", path, os.ErrPermission)
+		}
+		t.Cleanup(func() { k8sUpgradeRemoveHook = prevRemove })
+
+		text, isErr := r.handlers["k8s_upgrade"](callCtx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": pid})
+		if !isErr {
+			t.Fatalf("expected error, got %s", text)
+		}
+		var m map[string]any
+		_ = json.Unmarshal([]byte(text), &m)
+		if m["receipt_remove_error"] != "permission_denied" {
+			t.Fatalf("must preserve receipt_remove_error alongside cancellation: %s", text)
+		}
+		if !strings.Contains(strings.ToLower(stringArg(m, "error")), "cancel") {
+			t.Fatalf("must preserve cancellation error cause: %s", text)
+		}
+		if w.postCount() != 0 {
+			t.Fatalf("posts=%d, want 0", w.postCount())
+		}
+	})
+
+	t.Run("initial_publish_sync_error_and_remove_error", func(t *testing.T) {
+		w := defaultUpgradeWorld()
+		r, _ := newUpgradeTestRegistry(t, w)
+		ctx := WithConsentSession(context.Background(), "mcp:r2-m14-pub")
+		prevText, _ := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+		pid := previewIDOf(t, prevText)
+
+		prevSync := k8sUpgradeSyncFile
+		k8sUpgradeSyncFile = func(*os.File) error { return errors.New("injected disk sync error") }
+		t.Cleanup(func() { k8sUpgradeSyncFile = prevSync })
+
+		prevRemove := k8sUpgradeRemoveHook
+		k8sUpgradeRemoveHook = func(path string) error { return fmt.Errorf("remove %s: %w", path, os.ErrPermission) }
+		t.Cleanup(func() { k8sUpgradeRemoveHook = prevRemove })
+
+		text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": pid})
+		if !isErr || answerReason(text) != clerrors.CodeConfigInvalid {
+			t.Fatalf("want CONFIG_INVALID, got err=%v reason=%s %s", isErr, answerReason(text), text)
+		}
+		var m map[string]any
+		_ = json.Unmarshal([]byte(text), &m)
+		if m["receipt_save_error"] != "state_io_error" || m["receipt_remove_error"] != "permission_denied" {
+			t.Fatalf("must preserve both receipt_save_error and receipt_remove_error: %s", text)
+		}
+		if w.postCount() != 0 {
+			t.Fatalf("posts=%d, want 0", w.postCount())
+		}
+	})
+}
+
+// R2 Additional Finding 1: Mismatched or missing id in cluster, node pool, or
+// parent cluster responses must be rejected before preview, POST, and success.
+func TestK8sUpgrade_R2_Add1_SnapshotIDMismatchRejected(t *testing.T) {
+	const wrongUUID = "99999999-9999-4999-8999-999999999999"
+
+	cases := []struct {
+		name      string
+		tool      string
+		clusterID string
+		poolID    string
+	}{
+		{"cluster_wrong_id", "k8s_upgrade", wrongUUID, upgradePoolID},
+		{"cluster_empty_id", "k8s_upgrade", "", upgradePoolID},
+		{"pool_wrong_id", "k8s_nodepool_upgrade", upgradeClusterID, wrongUUID},
+		{"pool_empty_id", "k8s_nodepool_upgrade", upgradeClusterID, ""},
+		{"parent_cluster_wrong_id", "k8s_nodepool_upgrade", wrongUUID, upgradePoolID},
+		{"parent_cluster_empty_id", "k8s_nodepool_upgrade", "", upgradePoolID},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+"_before_preview", func(t *testing.T) {
+			root := t.TempDir()
+			rt := &auditUpgradeRT{
+				handle: func(r *http.Request) (*http.Response, error) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+upgradeClusterID:
+						ver := "v1.31.4"
+						if tc.tool == "k8s_nodepool_upgrade" {
+							ver = "v1.32.1"
+						}
+						return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"c1","status":"OBJECT_STATUS_RUNNING","projectId":%q,"controlPlane":{"version":%q},"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, tc.clusterID, auditProjUUID1, ver)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
+						return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, tc.poolID, upgradeClusterID)), nil
+					default:
+						return jsonResp(500, `{"message":"unexpected"}`), nil
+					}
+				},
+			}
+			cfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "k-1", Secret: "s-1"}
+			r := newAuditRegistry(t, rt, root, cfg, false)
+			idKey, idVal := "cluster_id", upgradeClusterID
+			if tc.tool == "k8s_nodepool_upgrade" {
+				idKey, idVal = "nodepool_id", upgradePoolID
+			}
+			text, isErr := r.handlers[tc.tool](WithConsentSession(context.Background(), "mcp:r2-add1"), map[string]any{idKey: idVal, "version": "v1.32.1"})
+			if !isErr || answerReason(text) != clerrors.CodeAPIError || answerStatus(text) == "confirmation_required" {
+				t.Fatalf("%s: want API_ERROR before preview, got err=%v reason=%s %s", tc.name, isErr, answerReason(text), text)
+			}
+			if rt.postCount() != 0 {
+				t.Fatalf("%s: posts=%d, want 0", tc.name, rt.postCount())
+			}
+		})
+	}
+
+	// Post-completion read returning mismatched cluster id must NOT report upgraded or clear receipt.
+	t.Run("mismatch_on_post_completion_read_never_claims_upgraded", func(t *testing.T) {
+		root := t.TempDir()
+		var posted atomic.Bool
+		rt := &auditUpgradeRT{
+			handle: func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+upgradeClusterID:
+					if posted.Load() {
+						return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"wrong","status":"OBJECT_STATUS_RUNNING","projectId":%q,"controlPlane":{"version":"v1.32.1"},"versionUpgrade":{"upgradeAvailable":false,"availableVersions":[]}}`, wrongUUID, auditProjUUID1)), nil
+					}
+					return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"c1","status":"OBJECT_STATUS_RUNNING","projectId":%q,"controlPlane":{"version":"v1.31.4"},"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradeClusterID, auditProjUUID1)), nil
+				case r.Method == http.MethodPost && r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade":
+					posted.Store(true)
+					return jsonResp(200, fmt.Sprintf(`{"id":"op-add1","resourceId":%q,"done":true}`, upgradeClusterID)), nil
+				default:
+					return jsonResp(404, `{"message":"not found"}`), nil
+				}
+			},
+		}
+		cfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "k-1", Secret: "s-1"}
+		r := newAuditRegistry(t, rt, root, cfg, false)
+		ctx := WithConsentSession(context.Background(), "mcp:r2-add1-done")
+
+		prevText, _ := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+		text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
+		if isErr || answerStatus(text) == "upgraded" {
+			t.Fatalf("mismatched post-completion card must NOT report upgraded: err=%v %s", isErr, text)
+		}
+		if _, found, err := loadK8sUpgradeReceipt(root, "k8s_upgrade", upgradeClusterID); err != nil || !found {
+			t.Fatalf("receipt must remain on disk when post-completion card id mismatched: found=%v err=%v", found, err)
+		}
+	})
+}
+
+// R2 Additional Finding 2 (LOW): receipt_save_error and receipt_remove_error
+// must never leak the absolute home directory path in responses.
+func TestK8sUpgrade_R2_Add2_ReceiptErrorsDoNotLeakHomeDirPath(t *testing.T) {
+	const homeSentinel = "SECRET-HOME-DIR-MARKER-2927"
+	root := t.TempDir() + "/" + homeSentinel
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("receipt_save_error_no_path_leak", func(t *testing.T) {
+		w := defaultUpgradeWorld()
+		w.opRuns = true
+		r := upgradeRegistryWithDir(t, w, root, "k-1")
+		ctx := WithConsentSession(context.Background(), "mcp:r2-low-save")
+		prevText, _ := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+
+		var calls atomic.Int32
+		prevSync := k8sUpgradeSyncFile
+		k8sUpgradeSyncFile = func(f *os.File) error {
+			if calls.Add(1) >= 2 {
+				return fmt.Errorf("sync %s/receipt.json: %w", root, os.ErrPermission)
+			}
+			return f.Sync()
+		}
+		t.Cleanup(func() { k8sUpgradeSyncFile = prevSync })
+
+		text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
+		if !isErr || !strings.Contains(text, "receipt_save_error") {
+			t.Fatalf("want error with receipt_save_error, got err=%v %s", isErr, text)
+		}
+		if strings.Contains(text, homeSentinel) {
+			t.Fatalf("response leaked home directory marker %q: %s", homeSentinel, text)
+		}
+	})
+
+	t.Run("receipt_remove_error_no_path_leak", func(t *testing.T) {
+		w := defaultUpgradeWorld()
+		w.postStatus = http.StatusTooManyRequests
+		root2 := t.TempDir() + "/" + homeSentinel
+		if err := os.MkdirAll(root2, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		r := upgradeRegistryWithDir(t, w, root2, "k-1")
+		ctx := WithConsentSession(context.Background(), "mcp:r2-low-rm")
+		prevText, _ := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+
+		prevRemove := k8sUpgradeRemoveHook
+		k8sUpgradeRemoveHook = func(path string) error {
+			return fmt.Errorf("remove %s: %w", path, os.ErrPermission)
+		}
+		t.Cleanup(func() { k8sUpgradeRemoveHook = prevRemove })
+
+		text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
+		if !isErr || !strings.Contains(text, "receipt_remove_error") {
+			t.Fatalf("want error with receipt_remove_error, got err=%v %s", isErr, text)
+		}
+		if strings.Contains(text, homeSentinel) {
+			t.Fatalf("response leaked home directory marker %q: %s", homeSentinel, text)
+		}
+	})
 }

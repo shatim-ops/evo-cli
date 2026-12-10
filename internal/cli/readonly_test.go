@@ -352,7 +352,7 @@ func first(a roAnswer, _ []string) roAnswer { return a }
 func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[string]any, takeWrites func() []string) []string {
 	t.Helper()
 	var bad []string
-	call := func(confirmed bool, do func(params any) roAnswer) (roAnswer, []string) {
+	callWith := func(confirmed bool, extraArgs map[string]any, do func(params any) roAnswer) (roAnswer, []string) {
 		a := copyArgs(args)
 		teardown := func() {}
 		if setup := paritySetup[tl.Name]; setup != nil {
@@ -362,6 +362,9 @@ func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[
 			}
 			teardown = done
 		}
+		for k, v := range extraArgs {
+			a[k] = v
+		}
 		if confirmed {
 			a["confirmed"] = true
 		}
@@ -370,6 +373,9 @@ func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[
 		writes := takeWrites()
 		teardown()
 		return ans, writes
+	}
+	call := func(confirmed bool, do func(params any) roAnswer) (roAnswer, []string) {
+		return callWith(confirmed, nil, do)
 	}
 	plainCall := func(params any) roAnswer { return first(srv.stdio(t, srv.plain, "tools/call", params)) }
 	roStdio := func(params any) roAnswer { return first(srv.stdio(t, srv.ro, "tools/call", params)) }
@@ -436,7 +442,11 @@ func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[
 		}
 		return bad
 	}
-	if a, _ := call(true, plainCall); parseObject(a.text)["status"] == "confirmation_required" || roRefused(a) {
+	var confirmExtra map[string]any
+	if pid, _ := parseObject(plain.text)["preview_id"].(string); pid != "" {
+		confirmExtra = map[string]any{"preview_id": pid}
+	}
+	if a, _ := callWith(true, confirmExtra, plainCall); parseObject(a.text)["status"] == "confirmation_required" || roRefused(a) {
 		bad = append(bad, tl.Name+": with confirmed=true and without --read-only it does not go past its gate: the refusal below proves nothing: "+clipLine(a.text))
 	}
 	for _, confirmed := range []bool{false, true} {

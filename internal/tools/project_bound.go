@@ -343,13 +343,39 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 		}
 		text, isErr := next(ctx, args)
 		if t.Mutating && !isErr {
-			r.ops.remember(t.Group, answerOperationID(text))
+			if opID := answerOperationID(text); opID != "" {
+				if c.primary != "" {
+					if eng, err := r.engineFor(withCallProject(ctx, c.primary), nil); err == nil && eng != nil && projectscope.Canonical(eng.Config.ProjectID) == c.primary {
+						var saID string
+						if m := eng.Maker(); m != nil {
+							saID = m.ServiceAccountID
+						}
+						if fp := makerFingerprint(eng); fp != "" || saID != "" {
+							r.ops.rememberOwner(t.Group, opID, operationOwner{
+								project:     c.primary,
+								fingerprint: fp,
+								saID:        saID,
+							})
+						} else {
+							r.ops.remember(t.Group, opID)
+						}
+					} else {
+						r.ops.remember(t.Group, opID)
+					}
+				} else {
+					r.ops.remember(t.Group, opID)
+				}
+			}
 		} else if isErr && (t.Name == "dns_record_delete" || t.Name == "vpc_route_delete") {
 			// A cancelled wait can return the accepted operation even when
 			// the deleted resource was originally created outside evo.
 			own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
 			if own != nil && own.hasOpen && own.open.Tool == t.Name && own.open.KeyFingerprint != "" && own.open.ProjectID == c.primary && c.primary != "" {
-				r.ops.rememberOwner(t.Group, answerOperationID(text), operationOwner{project: c.primary, fingerprint: own.open.KeyFingerprint})
+				var saID string
+				if own.open.Key != nil {
+					saID = own.open.Key.ServiceAccountID
+				}
+				r.ops.rememberOwner(t.Group, answerOperationID(text), operationOwner{project: c.primary, fingerprint: own.open.KeyFingerprint, saID: saID})
 			}
 		}
 		return text, isErr
@@ -958,18 +984,25 @@ var (
 	// server's project did (crankJob).
 	kindOperation = &ownerKind{what: "operation", check: func(ctx context.Context, c *ownerCall, _ *ownerKind, id string) error {
 		owner, known := c.r.ops.lookup(c.group, id)
-		if !known && (c.group == "dns" || c.group == "vpc") {
-			owner, known = c.r.savedNetworkOperation(ctx, c.group, id)
+		incomplete := known && !owner.conflict && owner.project == ""
+		if (!known || incomplete) && (c.group == "dns" || c.group == "vpc") {
+			if saved, ok := c.r.savedNetworkOperation(ctx, c.group, id); ok {
+				owner, known, incomplete = saved, true, false
+			}
 		}
-		if !known && c.group == "k8s" {
-			owner, known = c.r.savedK8sUpgradeOperation(ctx, id)
+		if (!known || incomplete) && c.group == "k8s" {
+			if saved, ok := c.r.savedK8sUpgradeOperation(ctx, id); ok {
+				owner, known, incomplete = saved, true, false
+			} else if incomplete && c.r.hasK8sUpgradeOperationReceipt(id) {
+				known = false
+			}
 		}
 		if known && !owner.conflict && owner.project == "" {
 			return nil
 		}
 		if known && !owner.conflict && c.r.admitRecordProject(owner.project) {
 			eng, err := c.r.engineFor(withCallProject(ctx, owner.project), nil)
-			if err == nil && eng != nil && projectscope.Canonical(eng.Config.ProjectID) == owner.project && makerFingerprint(eng) == owner.fingerprint {
+			if err == nil && owner.matches(eng) {
 				c.primary = owner.project
 				return nil
 			}
@@ -1123,8 +1156,28 @@ type operationSet struct {
 }
 
 type operationOwner struct {
-	project, fingerprint string
-	conflict             bool
+	project, fingerprint, saID string
+	conflict                   bool
+}
+
+func (o operationOwner) matches(eng *engine.Engine) bool {
+	if eng == nil || o.project == "" || projectscope.Canonical(eng.Config.ProjectID) != o.project {
+		return false
+	}
+	if cur := eng.Maker(); o.saID != "" && cur != nil && cur.ServiceAccountID != "" {
+		return o.saID == cur.ServiceAccountID
+	}
+	return o.fingerprint != "" && makerFingerprint(eng) == o.fingerprint
+}
+
+func (o operationOwner) samePrincipal(other operationOwner) bool {
+	if o.project != other.project {
+		return false
+	}
+	if o.saID != "" && other.saID != "" {
+		return o.saID == other.saID
+	}
+	return o.fingerprint != "" && o.fingerprint == other.fingerprint
 }
 
 func (o *operationSet) remember(group, id string) {
@@ -1145,8 +1198,11 @@ func (o *operationSet) rememberOwner(group, id string, owner operationOwner) {
 	if previous.conflict || previous.project != "" && owner.project == "" {
 		return
 	}
-	if previous.project != "" && previous != owner {
+	if previous.project != "" && !previous.samePrincipal(owner) {
 		owner.conflict = true
+	}
+	if !owner.conflict && previous.saID != "" && owner.saID == "" {
+		owner.saID = previous.saID
 	}
 	o.ids[key] = owner
 }

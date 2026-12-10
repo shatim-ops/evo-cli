@@ -363,6 +363,9 @@ func (c ownerCase) args(id string) map[string]any {
 	if c.arg.name == "targets" {
 		return map[string]any{"targets": []any{map[string]any{"id": id}}}
 	}
+	if c.tool == "k8s_upgrade" || c.tool == "k8s_nodepool_upgrade" {
+		return map[string]any{c.arg.name: id, "version": "v1.33.0"}
+	}
 	return map[string]any{c.arg.name: id}
 }
 

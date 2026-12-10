@@ -89,21 +89,27 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		t, _ := r.Lookup(name)
 		confirmed, _ := args["confirmed"].(bool)
 		if p.PreviewBinding != "" {
-			if !confirmed || !r.consumePreviewBinding(p.PreviewBinding) {
-				text, isErr, ok := previewResponse(ctx, p, confirmed)
-				if ok && !isStatelessConsentSession(ctx) {
+			suppliedPreviewID, _ := args["preview_id"].(string)
+			if !confirmed || !r.consumePreviewBinding(p.PreviewBinding, suppliedPreviewID) {
+				var issuedPreviewID string
+				if !isStatelessConsentSession(ctx) {
+					issuedPreviewID = newPreviewID()
+				}
+				text, isErr, ok := previewResponse(ctx, p, confirmed, issuedPreviewID)
+				if ok && issuedPreviewID != "" {
 					if pending, hasSlot := ctx.Value(pendingPreviewBindingKey{}).(*pendingPreviewBinding); hasSlot && pending != nil {
 						pending.session = p.PreviewSession
 						pending.key = p.PreviewBinding
+						pending.previewID = issuedPreviewID
 						pending.verify = p.PreviewVerify
 					} else {
-						r.recordPreviewBinding(p.PreviewSession, p.PreviewBinding)
+						r.recordPreviewBinding(p.PreviewSession, p.PreviewBinding, issuedPreviewID)
 					}
 				}
 				return text, isErr
 			}
 		} else if !confirmed && NeedsConsent(t, args) {
-			text, isErr, _ := previewResponse(ctx, p, false)
+			text, isErr, _ := previewResponse(ctx, p, false, "")
 			return text, isErr
 		}
 		if context.Cause(ctx) == errDeleteDeadline {
@@ -329,6 +335,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 func withoutConsent(args map[string]any) map[string]any {
 	out := maps.Clone(args)
 	delete(out, "confirmed")
+	delete(out, "preview_id")
 	return out
 }
 
@@ -344,10 +351,11 @@ func withoutConsent(args map[string]any) map[string]any {
 func nextSameCall(answer map[string]any, tool string, args map[string]any) {
 	next := maps.Clone(args)
 	delete(next, "confirmed")
+	delete(next, "preview_id")
 	nextStep(answer, tool, next)
 }
 
-func previewResponse(ctx context.Context, p *Plan, confirmed bool) (string, bool, bool) {
+func previewResponse(ctx context.Context, p *Plan, confirmed bool, previewID string) (string, bool, bool) {
 	preview := p.Preview
 	if p.PreviewOf != nil {
 		var err error
@@ -358,6 +366,9 @@ func previewResponse(ctx context.Context, p *Plan, confirmed bool) (string, bool
 	out := map[string]any{"status": "confirmation_required"}
 	for k, v := range preview {
 		out[k] = v
+	}
+	if previewID != "" {
+		out["preview_id"] = previewID
 	}
 	if (confirmed || confirmAttempted(ctx)) && p.PreviewBinding != "" && isStatelessConsentSession(ctx) {
 		guidance := i18n.T(
@@ -375,33 +386,52 @@ func previewResponse(ctx context.Context, p *Plan, confirmed bool) (string, bool
 }
 
 type pendingPreviewBinding struct {
-	session string
-	key     string
-	verify  func(finalPreview map[string]any) bool
+	session   string
+	key       string
+	previewID string
+	verify    func(finalPreview map[string]any) bool
 }
 
 type pendingPreviewBindingKey struct{}
 
 // commitPreviewBinding records a preview binding only after outer preview
 // decorators (such as namedProject) finish and still return a valid
-// confirmation_required preview.
+// confirmation_required preview carrying the issued preview_id.
 func (r *Registry) commitPreviewBinding(next Handler) Handler {
 	return func(ctx context.Context, args map[string]any) (string, bool) {
 		pending := &pendingPreviewBinding{}
 		text, isErr := next(context.WithValue(ctx, pendingPreviewBindingKey{}, pending), args)
-		if pending.key == "" || isStatelessConsentSession(ctx) {
+		if pending.key == "" || pending.previewID == "" || isStatelessConsentSession(ctx) {
 			return text, isErr
 		}
 		var m map[string]any
 		if json.Unmarshal([]byte(text), &m) != nil || m["status"] != "confirmation_required" {
 			return text, isErr
 		}
+		if gotID, _ := m["preview_id"].(string); gotID != pending.previewID {
+			return text, isErr
+		}
 		if pending.verify != nil && !pending.verify(m) {
 			return text, isErr
 		}
-		r.recordPreviewBinding(pending.session, pending.key)
+		r.recordPreviewBinding(pending.session, pending.key, pending.previewID)
 		return text, isErr
 	}
+}
+
+func newPreviewID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	// Format as RFC 4122 version 4 UUID so strict format="uuid" checks accept it.
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	h := hex.EncodeToString(b[:])
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
+
+func declarePreviewID(t Tool) {
+	props := t.InputSchema["properties"].(map[string]any)
+	props["preview_id"] = uuidProp("One-use preview_id returned by confirmation_required. Supply with confirmed=true only after the person approves this preview.")
 }
 
 const (
@@ -464,37 +494,38 @@ func consentSession(ctx context.Context) string {
 
 type previewBindingEntry struct {
 	session string
+	binding string
 	expires time.Time
 }
 
 type previewBindings struct {
 	mu      sync.Mutex
-	entries map[string]previewBindingEntry
+	entries map[string]previewBindingEntry // keyed by one-use preview_id
 }
 
 func (b *previewBindings) pruneLocked(now time.Time) {
-	for k, e := range b.entries {
+	for id, e := range b.entries {
 		if !e.expires.After(now) {
-			delete(b.entries, k)
+			delete(b.entries, id)
 		}
 	}
 	if len(b.entries) < previewBindingMaxSize {
 		return
 	}
-	var oldestKey string
+	var oldestID string
 	var oldestExp time.Time
-	for k, e := range b.entries {
-		if oldestKey == "" || e.expires.Before(oldestExp) {
-			oldestKey, oldestExp = k, e.expires
+	for id, e := range b.entries {
+		if oldestID == "" || e.expires.Before(oldestExp) {
+			oldestID, oldestExp = id, e.expires
 		}
 	}
-	if oldestKey != "" {
-		delete(b.entries, oldestKey)
+	if oldestID != "" {
+		delete(b.entries, oldestID)
 	}
 }
 
-func (r *Registry) recordPreviewBinding(session, key string) {
-	if key == "" {
+func (r *Registry) recordPreviewBinding(session, key, previewID string) {
+	if key == "" || previewID == "" {
 		return
 	}
 	r.previews.mu.Lock()
@@ -503,44 +534,58 @@ func (r *Registry) recordPreviewBinding(session, key string) {
 	if r.previews.entries == nil {
 		r.previews.entries = map[string]previewBindingEntry{}
 	}
+	// Replace any older unspent preview for the same (session, transition) binding.
+	for id, e := range r.previews.entries {
+		if e.binding == key {
+			delete(r.previews.entries, id)
+		}
+	}
 	r.previews.pruneLocked(now)
-	r.previews.entries[key] = previewBindingEntry{
+	r.previews.entries[previewID] = previewBindingEntry{
 		session: session,
+		binding: key,
 		expires: now.Add(previewBindingTTL),
 	}
 }
 
-func (r *Registry) hasPreviewBinding(key string) bool {
-	if key == "" {
+func (r *Registry) hasPreviewBinding(key, previewID string) bool {
+	if key == "" || previewID == "" {
 		return false
 	}
 	r.previews.mu.Lock()
 	defer r.previews.mu.Unlock()
 	now := clock.Now()
-	e, ok := r.previews.entries[key]
+	e, ok := r.previews.entries[previewID]
 	if !ok {
 		return false
 	}
 	if !e.expires.After(now) {
-		delete(r.previews.entries, key)
+		delete(r.previews.entries, previewID)
 		return false
 	}
-	return true
+	return e.binding == key
 }
 
-func (r *Registry) consumePreviewBinding(key string) bool {
-	if key == "" {
+func (r *Registry) consumePreviewBinding(key, previewID string) bool {
+	if key == "" || previewID == "" {
 		return false
 	}
 	r.previews.mu.Lock()
 	defer r.previews.mu.Unlock()
 	now := clock.Now()
-	e, ok := r.previews.entries[key]
+	e, ok := r.previews.entries[previewID]
 	if !ok {
 		return false
 	}
-	delete(r.previews.entries, key)
-	return e.expires.After(now)
+	if !e.expires.After(now) {
+		delete(r.previews.entries, previewID)
+		return false
+	}
+	if e.binding != key {
+		return false
+	}
+	delete(r.previews.entries, previewID)
+	return true
 }
 
 // DropConsentSession drops all preview bindings recorded for session (for

@@ -363,10 +363,11 @@ var mcpWaits = map[string]budgetWait{
 		w.opRuns = true
 		r := progressed(upgradeBudgetRegistry(t, w))
 		previewArgs := map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"}
-		if text, isErr := r.handlers["k8s_upgrade"](context.Background(), previewArgs); !isErr || answerStatus(text) != "confirmation_required" {
-			t.Fatalf("k8s_upgrade preview before budget run: err=%v %s", isErr, text)
+		prevText, prevErr := r.handlers["k8s_upgrade"](context.Background(), previewArgs)
+		if !prevErr || answerStatus(prevText) != "confirmation_required" {
+			t.Fatalf("k8s_upgrade preview before budget run: err=%v %s", prevErr, prevText)
 		}
-		args := map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true}
+		args := map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)}
 		return func(ctx context.Context) (string, bool) { return r.handlers["k8s_upgrade"](ctx, args) }, nil
 	}, done: func(m map[string]any) string {
 		if m["status"] != "upgrading" || m["next_tool"] != "k8s_operation" {
@@ -380,10 +381,11 @@ var mcpWaits = map[string]budgetWait{
 		w.opRuns = true
 		r := progressed(upgradeBudgetRegistry(t, w))
 		previewArgs := map[string]any{"nodepool_id": upgradePoolID, "version": "v1.32.1"}
-		if text, isErr := r.handlers["k8s_nodepool_upgrade"](context.Background(), previewArgs); !isErr || answerStatus(text) != "confirmation_required" {
-			t.Fatalf("k8s_nodepool_upgrade preview before budget run: err=%v %s", isErr, text)
+		prevText, prevErr := r.handlers["k8s_nodepool_upgrade"](context.Background(), previewArgs)
+		if !prevErr || answerStatus(prevText) != "confirmation_required" {
+			t.Fatalf("k8s_nodepool_upgrade preview before budget run: err=%v %s", prevErr, prevText)
 		}
-		args := map[string]any{"nodepool_id": upgradePoolID, "version": "v1.32.1", "confirmed": true}
+		args := map[string]any{"nodepool_id": upgradePoolID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)}
 		return func(ctx context.Context) (string, bool) { return r.handlers["k8s_nodepool_upgrade"](ctx, args) }, nil
 	}, done: func(m map[string]any) string {
 		if m["status"] != "upgrading" || m["next_tool"] != "k8s_operation" {

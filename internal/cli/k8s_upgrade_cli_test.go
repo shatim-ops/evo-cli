@@ -12,7 +12,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -29,6 +31,7 @@ type cliK8sUpgradeRT struct {
 	poolVersion       string
 	poolDesired       string
 	mutateOnSecondGet bool
+	postStatus        int
 	clusterGets       int
 	posts             int
 }
@@ -56,9 +59,22 @@ func (rt *cliK8sUpgradeRT) RoundTrip(r *http.Request) (*http.Response, error) {
 		_, _ = io.WriteString(rec, `{"id":"`+parityVM+`","clusterId":"`+addonClusterID+`","name":"pool-1","zone":"ru.AZ-1","version":"`+rt.poolVersion+`","status":"`+rt.poolStatus+`"`+ui+`,"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1","v1.31.8"]}}`)
 	case r.Method == http.MethodPost && r.URL.Path == "/v3/clusters/"+addonClusterID+":upgrade":
 		rt.posts++
+		if rt.postStatus != 0 {
+			http.Error(rec, `{"message":"service unavailable"}`, rt.postStatus)
+			break
+		}
 		rt.clusterStatus = "OBJECT_STATUS_RUNNING"
 		rt.clusterVersion = "v1.32.1"
 		_, _ = io.WriteString(rec, `{"id":"op-cli-1","resourceId":"`+addonClusterID+`","done":true}`)
+	case r.Method == http.MethodPost && r.URL.Path == "/v3/nodePools/"+parityVM+":upgrade":
+		rt.posts++
+		if rt.postStatus != 0 {
+			http.Error(rec, `{"message":"service unavailable"}`, rt.postStatus)
+			break
+		}
+		rt.poolStatus = "OBJECT_STATUS_RUNNING"
+		rt.poolVersion = "v1.32.1"
+		_, _ = io.WriteString(rec, `{"id":"op-cli-2","resourceId":"`+parityVM+`","done":true}`)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v3/operations/"):
 		_, _ = io.WriteString(rec, `{"id":"op-cli-1","resourceId":"`+addonClusterID+`","done":true}`)
 	default:
@@ -168,5 +184,88 @@ func TestCLI_K8sUpgradeRussianLocalizationAndJSONEnglish(t *testing.T) {
 	}
 	if !strings.Contains(out, "shows the upgrade progress") {
 		t.Errorf("--json upgrade must keep English next text:\n%s", out)
+	}
+}
+
+// HIGH-4 (CLI): After a 503 unknown outcome, even well past 10 minutes,
+// repeating CLI with --yes OR interactively answering 'y' MUST stay blocked
+// with ExitConfirmationRequired and strictly 1 POST total, until the cloud
+// reflects the accepted upgrade.
+func TestCLI_K8sUpgradeLateReflectionPast10mKeepsSinglePost(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		args           []string
+		clusterVersion string
+		poolVersion    string
+		isPool         bool
+	}{
+		{"cluster", []string{"k8s", "upgrade", addonClusterID, "--version", "v1.32.1"}, "v1.31.4", "v1.31.4", false},
+		{"nodepool", []string{"k8s", "nodepool-upgrade", parityVM, "--version", "v1.32.1"}, "v1.32.1", "v1.31.4", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &cliK8sUpgradeRT{
+				clusterStatus:  "OBJECT_STATUS_RUNNING",
+				clusterVersion: tc.clusterVersion,
+				poolStatus:     "OBJECT_STATUS_RUNNING",
+				poolVersion:    tc.poolVersion,
+				postStatus:     http.StatusServiceUnavailable,
+			}
+			withCLIK8sUpgradeRT(t, rt)
+			workDir := t.TempDir()
+			t.Chdir(workDir)
+			t.Setenv("HOME", workDir)
+			t.Setenv("CLOUDRU_CONFIG_DIR", workDir)
+			t.Setenv("CLOUDRU_KEY_ID", "cli-test-key")
+			t.Setenv("CLOUDRU_SECRET", "cli-test-secret")
+
+			base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+			now := base
+			origNow := clock.Now
+			clock.Now = func() time.Time { return now }
+			t.Cleanup(func() { clock.Now = origNow })
+
+			// 1. Initial --yes sends 1 POST -> 503 -> unknown outcome receipt saved.
+			yesArgs := append([]string{"--yes", "--json"}, tc.args...)
+			code, out, errOut := runCLI(t, "", yesArgs...)
+			if code == 0 || rt.posts != 1 {
+				t.Fatalf("initial 503: want non-zero exit and 1 POST, got code=%d posts=%d out=%s err=%s", code, rt.posts, out, errOut)
+			}
+
+			// 2. Advance 45 minutes (well past 10m): CLI --yes must stay blocked with 0 new POST.
+			now = base.Add(45 * time.Minute)
+			rt.mu.Lock()
+			rt.postStatus = 0
+			rt.mu.Unlock()
+			code, out, errOut = runCLI(t, "", yesArgs...)
+			if code != clerrors.ExitConfirmationRequired || rt.posts != 1 {
+				t.Fatalf("CLI --yes at +45m: want ExitConfirmationRequired and strictly 1 POST, got code=%d posts=%d out=%s err=%s", code, rt.posts, out, errOut)
+			}
+
+			// 3. Interactive CLI answering 'y' at +45m must ALSO stay blocked with strictly 1 POST.
+			prevTTY, prevIn := confirm.StdinIsTTY, confirm.Stdin
+			confirm.StdinIsTTY = func() bool { return true }
+			confirm.Stdin = strings.NewReader("y\n")
+			t.Cleanup(func() {
+				confirm.StdinIsTTY = prevTTY
+				confirm.Stdin = prevIn
+			})
+			code, out, errOut = runCLI(t, "", tc.args...)
+			if code != clerrors.ExitConfirmationRequired || rt.posts != 1 {
+				t.Fatalf("interactive CLI at +45m: want ExitConfirmationRequired and strictly 1 POST, got code=%d posts=%d out=%s err=%s", code, rt.posts, out, errOut)
+			}
+
+			// 4. Late cloud reflection: upgrade finishes -> CLI reports already_upgraded and strictly 1 POST.
+			rt.mu.Lock()
+			if tc.isPool {
+				rt.poolVersion = "v1.32.1"
+			} else {
+				rt.clusterVersion = "v1.32.1"
+			}
+			rt.mu.Unlock()
+			code, out, errOut = runCLI(t, "", yesArgs...)
+			if code != 0 || rt.posts != 1 || !strings.Contains(out, `"already_upgraded"`) {
+				t.Fatalf("late reflection completed: want exit 0, already_upgraded, strictly 1 POST, got code=%d posts=%d out=%s err=%s", code, rt.posts, out, errOut)
+			}
+		})
 	}
 }

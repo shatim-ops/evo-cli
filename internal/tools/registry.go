@@ -451,8 +451,11 @@ func New(factory EngineFactory) *Registry {
 			// it outside properties, which declares actual consent gates.
 			t.InputSchema["patternProperties"] = map[string]any{"^confirmed$": true}
 		}
-		if networkCreate(t.Name) || t.Decl.RetryReview != nil {
+		if networkCreate(t.Name) {
 			declareRetryConfirmation(*t)
+		}
+		if t.Decl.Irreversible {
+			declarePreviewID(*t)
 		}
 		if takesConsent(*t) && t.Decl.PartialConsent == nil {
 			t.Description += " " + consentText(t.Name)
@@ -526,6 +529,9 @@ func (r *Registry) uncheckedTool(t Tool, h Handler) {
 	if fn := t.Decl.ValidateArgs; fn != nil {
 		inner := next
 		next = func(ctx context.Context, args map[string]any) (string, bool) {
+			if takesConsent(t) && r.stateDirUndeclared() {
+				return errResult(errNoStateDir()), true
+			}
 			if err := fn(args); err != nil {
 				return errResult(err), true
 			}

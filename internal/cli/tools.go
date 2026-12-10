@@ -815,9 +815,10 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		recovery, _ := interrupted.(map[string]any)
 		retryToken, _ := recovery["retry_confirmation"].(string)
 		props, _ := t.InputSchema["properties"].(map[string]any)
+		blocked, _ := recovery["blocked"].(bool)
 		// A running operation, or an interruption for which the server
 		// cannot authorize a retry, cannot proceed on a terminal answer.
-		blockedRetry := interrupted != nil && retryToken == "" && (recovery == nil || props["retry_confirmation"] != nil)
+		blockedRetry := interrupted != nil && retryToken == "" && (recovery == nil || blocked || props["retry_confirmation"] != nil)
 		if resp["going_on"] != nil || blockedRetry {
 			return text, toolError(text, hints)
 		}
@@ -867,6 +868,9 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		ok, err := confirm.Ask(ctx, preview, ask)
 		if !ok {
 			return "", err
+		}
+		if previewID, _ := resp["preview_id"].(string); previewID != "" && props["preview_id"] != nil {
+			confirmed["preview_id"] = previewID
 		}
 		confirmed["confirmed"] = true
 		text, isErr = t.Handler(ctx, confirmed)

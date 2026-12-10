@@ -59,6 +59,8 @@ type upgradeWorld struct {
 	opRuns            bool
 	opError           string
 	opResourceID      string // optional override for GET /v3/operations/{id} resourceId
+	opEmptyResourceID bool   // when true, GET /v3/operations/{id} omits resourceId
+	lastPostTarget    string
 	opGetStatus       int
 	afterOpStatus     string
 	afterOpVersion    string
@@ -241,6 +243,7 @@ func (w *upgradeWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 		resID := upgradeClusterID
 		if isPool {
 			resID = upgradePoolID
+			w.lastPostTarget = upgradePoolID
 			if w.afterOpStatus != "" {
 				w.poolStatus = w.afterOpStatus
 			} else if !w.opRuns && w.opError == "" {
@@ -258,6 +261,7 @@ func (w *upgradeWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 				w.poolPhase = w.afterOpPhase
 			}
 		} else {
+			w.lastPostTarget = upgradeClusterID
 			if w.afterOpStatus != "" {
 				w.clusterStatus = w.afterOpStatus
 			} else if !w.opRuns && w.opError == "" {
@@ -284,9 +288,16 @@ func (w *upgradeWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 			break
 		}
 		opID := strings.TrimPrefix(r.URL.Path, "/v3/operations/")
+		resID := w.opResourceID
+		if resID == "" && !w.opEmptyResourceID {
+			resID = w.lastPostTarget
+			if resID == "" {
+				resID = upgradeClusterID
+			}
+		}
 		resField := ""
-		if w.opResourceID != "" {
-			resField = fmt.Sprintf(`,"resourceId":%q`, w.opResourceID)
+		if resID != "" {
+			resField = fmt.Sprintf(`,"resourceId":%q`, resID)
 		}
 		if w.opError != "" {
 			_, _ = fmt.Fprintf(rec, `{"id":%q%s,"done":true,"error":%s}`, opID, resField, w.opError)
@@ -375,11 +386,16 @@ func previewThenConfirm(t *testing.T, r *Registry, w *upgradeWorld, tool string,
 	if !perr || pm["status"] != "confirmation_required" || w.postCount() != beforePosts {
 		t.Fatalf("%s preview before confirm: want confirmation_required with 0 new POST, got err=%v posts=%d %s", tool, perr, w.postCount()-beforePosts, ptext)
 	}
-	confArgs := make(map[string]any, len(prevArgs)+1)
+	pid := stringArg(pm, "preview_id")
+	if pid == "" {
+		t.Fatalf("%s preview before confirm missing preview_id: %s", tool, ptext)
+	}
+	confArgs := make(map[string]any, len(prevArgs)+2)
 	for k, v := range prevArgs {
 		confArgs[k] = v
 	}
 	confArgs["confirmed"] = true
+	confArgs["preview_id"] = pid
 	return callNamed(t, r, tool, confArgs)
 }
 
@@ -664,7 +680,7 @@ func TestK8sUpgrade_PreviewBinding(t *testing.T) {
 				targetID = upgradePoolID
 			}
 
-			// 1. First confirmed=true without prior preview must NOT execute (0 POST) and must return preview.
+			// 1. First confirmed=true without prior preview must NOT execute (0 POST) and must return preview + preview_id.
 			w := defaultUpgradeWorldFor(tool)
 			r := upgradeRegistry(t, w)
 			ctxA := WithConsentSession(context.Background(), "mcp:http:session-A")
@@ -673,19 +689,28 @@ func TestK8sUpgrade_PreviewBinding(t *testing.T) {
 			text, isErr := r.handlers[tool](ctxA, map[string]any{spec.idArg: targetID, "version": "v1.32.1", "confirmed": true})
 			var m map[string]any
 			_ = json.Unmarshal([]byte(text), &m)
-			if !isErr || m["status"] != "confirmation_required" || w.postCount() != 0 {
-				t.Fatalf("first confirmed=true without preview: want confirmation_required and 0 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
+			pidA1 := stringArg(m, "preview_id")
+			if !isErr || m["status"] != "confirmation_required" || pidA1 == "" || w.postCount() != 0 {
+				t.Fatalf("first confirmed=true without preview: want confirmation_required + preview_id and 0 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
 			}
 
-			// 2. Confirming in a DIFFERENT HTTP session must NOT execute (0 POST).
-			text, isErr = r.handlers[tool](ctxB, map[string]any{spec.idArg: targetID, "version": "v1.32.1", "confirmed": true})
+			// 1b. Confirming in session A WITHOUT preview_id (e.g. lost preview response) must NOT execute (0 POST).
+			text, isErr = r.handlers[tool](ctxA, map[string]any{spec.idArg: targetID, "version": "v1.32.1", "confirmed": true})
+			_ = json.Unmarshal([]byte(text), &m)
+			pidA2 := stringArg(m, "preview_id")
+			if !isErr || m["status"] != "confirmation_required" || pidA2 == "" || pidA2 == pidA1 || w.postCount() != 0 {
+				t.Fatalf("confirmed=true without preview_id: want fresh confirmation_required + new preview_id and 0 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
+			}
+
+			// 2. Confirming in a DIFFERENT HTTP session (even presenting session A's preview_id) must NOT execute (0 POST).
+			text, isErr = r.handlers[tool](ctxB, map[string]any{spec.idArg: targetID, "version": "v1.32.1", "confirmed": true, "preview_id": pidA2})
 			_ = json.Unmarshal([]byte(text), &m)
 			if !isErr || m["status"] != "confirmation_required" || w.postCount() != 0 {
-				t.Fatalf("cross-session confirmed=true: want confirmation_required and 0 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
+				t.Fatalf("cross-session confirmed=true with session A preview_id: want confirmation_required and 0 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
 			}
 
-			// 3. Changing target version after preview must require a fresh preview (0 POST).
-			text, isErr = r.handlers[tool](ctxA, map[string]any{spec.idArg: targetID, "version": "v1.31.8", "confirmed": true})
+			// 3. Changing target version after preview (even with pidA2) must require a fresh preview (0 POST).
+			text, isErr = r.handlers[tool](ctxA, map[string]any{spec.idArg: targetID, "version": "v1.31.8", "confirmed": true, "preview_id": pidA2})
 			_ = json.Unmarshal([]byte(text), &m)
 			if !isErr || m["status"] != "confirmation_required" || w.postCount() != 0 {
 				t.Fatalf("changed target version: want confirmation_required and 0 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
@@ -699,9 +724,10 @@ func TestK8sUpgrade_PreviewBinding(t *testing.T) {
 				w.clusterVersion = "v1.31.5"
 			}
 			w.mu.Unlock()
-			text, isErr = r.handlers[tool](ctxA, map[string]any{spec.idArg: targetID, "version": "v1.32.1", "confirmed": true})
+			text, isErr = r.handlers[tool](ctxA, map[string]any{spec.idArg: targetID, "version": "v1.32.1", "confirmed": true, "preview_id": pidA2})
 			_ = json.Unmarshal([]byte(text), &m)
-			if !isErr || m["status"] != "confirmation_required" || w.postCount() != 0 {
+			pidFresh := stringArg(m, "preview_id")
+			if !isErr || m["status"] != "confirmation_required" || pidFresh == "" || w.postCount() != 0 {
 				t.Fatalf("changed from_version: want confirmation_required and 0 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
 			}
 
@@ -710,15 +736,16 @@ func TestK8sUpgrade_PreviewBinding(t *testing.T) {
 				w.mu.Lock()
 				w.clusterVersion = "v1.32.2"
 				w.mu.Unlock()
-				text, isErr = r.handlers[tool](ctxA, map[string]any{spec.idArg: targetID, "version": "v1.32.1", "confirmed": true})
+				text, isErr = r.handlers[tool](ctxA, map[string]any{spec.idArg: targetID, "version": "v1.32.1", "confirmed": true, "preview_id": pidFresh})
 				_ = json.Unmarshal([]byte(text), &m)
-				if !isErr || m["status"] != "confirmation_required" || w.postCount() != 0 {
+				pidFresh = stringArg(m, "preview_id")
+				if !isErr || m["status"] != "confirmation_required" || pidFresh == "" || w.postCount() != 0 {
 					t.Fatalf("changed parent cluster version: want confirmation_required and 0 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
 				}
 			}
 
-			// 6. Matching the last shown transition in the same session succeeds with 1 POST.
-			text, isErr = r.handlers[tool](ctxA, map[string]any{spec.idArg: targetID, "version": "v1.32.1", "confirmed": true})
+			// 6. Matching the last shown transition in the same session with its preview_id succeeds with 1 POST.
+			text, isErr = r.handlers[tool](ctxA, map[string]any{spec.idArg: targetID, "version": "v1.32.1", "confirmed": true, "preview_id": pidFresh})
 			_ = json.Unmarshal([]byte(text), &m)
 			if isErr || m["status"] != "upgraded" || w.postCount() != 1 {
 				t.Fatalf("matching transition confirm: want upgraded and 1 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
@@ -762,21 +789,27 @@ func TestK8sUpgrade_PreviewBindingSubjectAndProjectChange(t *testing.T) {
 	ctx := WithConsentSession(context.Background(), "mcp:stdio")
 	// Preview under key-alpha.
 	text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
-	if !isErr || answerStatus(text) != "confirmation_required" || w.postCount() != 0 {
+	var pm map[string]any
+	_ = json.Unmarshal([]byte(text), &pm)
+	pidAlpha := stringArg(pm, "preview_id")
+	if !isErr || answerStatus(text) != "confirmation_required" || pidAlpha == "" || w.postCount() != 0 {
 		t.Fatalf("initial preview: err=%v posts=%d %s", isErr, w.postCount(), text)
 	}
 
-	// Switch subject (KeyID) -> confirmed=true must NOT execute (0 POST).
+	// Switch subject (KeyID) -> confirmed=true (even with pidAlpha) must NOT execute (0 POST).
 	mu.Lock()
 	curKey = "key-beta"
 	mu.Unlock()
-	text, isErr = r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true})
-	if !isErr || answerStatus(text) != "confirmation_required" || w.postCount() != 0 {
+	text, isErr = r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": pidAlpha})
+	pm = nil
+	_ = json.Unmarshal([]byte(text), &pm)
+	pidBeta := stringArg(pm, "preview_id")
+	if !isErr || answerStatus(text) != "confirmation_required" || pidBeta == "" || w.postCount() != 0 {
 		t.Fatalf("subject changed: want confirmation_required and 0 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
 	}
 
 	// Confirming under key-beta now matches its own fresh preview -> 1 POST.
-	text, isErr = r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true})
+	text, isErr = r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": pidBeta})
 	if isErr || answerStatus(text) != "upgraded" || w.postCount() != 1 {
 		t.Fatalf("matching key-beta confirm: want upgraded and 1 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
 	}
@@ -803,11 +836,13 @@ func TestK8sUpgrade_ConcurrentCallsSendSinglePOST(t *testing.T) {
 			r2 := upgradeRegistryWithDir(t, w, root, "k8s-upgrade-key")
 
 			baseArgs := map[string]any{spec.idArg: targetID, "version": "v1.32.1"}
+			previewIDs := make([]string, 2)
 			for i, r := range []*Registry{r1, r2} {
 				m, text, isErr := callNamed(t, r, tool, baseArgs)
-				if !isErr || m["status"] != "confirmation_required" {
-					t.Fatalf("caller %d preview: want confirmation_required, got err=%v %s", i+1, isErr, text)
+				if !isErr || m["status"] != "confirmation_required" || stringArg(m, "preview_id") == "" {
+					t.Fatalf("caller %d preview: want confirmation_required + preview_id, got err=%v %s", i+1, isErr, text)
 				}
+				previewIDs[i] = stringArg(m, "preview_id")
 			}
 
 			start := make(chan struct{})
@@ -820,18 +855,19 @@ func TestK8sUpgrade_ConcurrentCallsSendSinglePOST(t *testing.T) {
 			var wg sync.WaitGroup
 			for i, r := range []*Registry{r1, r2} {
 				wg.Add(1)
-				go func(idx int, reg *Registry) {
+				go func(idx int, reg *Registry, pid string) {
 					defer wg.Done()
 					<-start
 					text, isErr := reg.handlers[tool](context.Background(), map[string]any{
-						spec.idArg:  targetID,
-						"version":   "v1.32.1",
-						"confirmed": true,
+						spec.idArg:   targetID,
+						"version":    "v1.32.1",
+						"confirmed":  true,
+						"preview_id": pid,
 					})
 					var m map[string]any
 					_ = json.Unmarshal([]byte(text), &m)
 					results[idx] = res{m: m, text: text, isErr: isErr}
-				}(i, r)
+				}(i, r, previewIDs[i])
 			}
 			close(start)
 			wg.Wait()
@@ -897,7 +933,7 @@ func TestK8sUpgrade_PreviewIrreversibilityAndUntrusted(t *testing.T) {
 
 			// Confirmed call while operation runs -> upgrading with operation_id (and cluster_id for pool) marked in _untrusted.
 			w.opRuns = true
-			m, text, isErr = callNamed(t, r, tool, map[string]any{spec.idArg: targetID, "version": targetVer, "confirmed": true})
+			m, text, isErr = callNamed(t, r, tool, map[string]any{spec.idArg: targetID, "version": targetVer, "confirmed": true, "preview_id": stringArg(m, "preview_id")})
 			if isErr || m["status"] != "upgrading" || m["operation_id"] == "" || m["next_tool"] != "k8s_operation" {
 				t.Fatalf("confirmed running op: want upgrading with k8s_operation, got err=%v %s", isErr, text)
 			}
@@ -1060,8 +1096,9 @@ func TestK8sUpgrade_UnknownOutcomeExit_503(t *testing.T) {
 				}
 			})
 
-			// Sub-scenario B: 503 -> cloud never started -> past visibility window -> fresh preview + one-use retry_confirmation -> exactly 1 new POST.
-			t.Run("not_started_past_visibility_window", func(t *testing.T) {
+			// Sub-scenario B (HIGH-4): 503 -> late platform reflection well past 10 minutes ->
+			// elapsed time alone NEVER unlocks retry_confirmation or a second POST (strictly 1 POST).
+			t.Run("late_reflection_past_10m_keeps_single_post", func(t *testing.T) {
 				now = base
 				w := defaultUpgradeWorldFor(tool)
 				w.postStatus = http.StatusServiceUnavailable
@@ -1073,36 +1110,51 @@ func TestK8sUpgrade_UnknownOutcomeExit_503(t *testing.T) {
 					t.Fatalf("expected 1 POST after 503, got %d", w.postCount())
 				}
 
-				// Advance past visibility window: blind confirmed=true retry must send 0 POST and return fresh preview + token.
-				now = base.Add(k8sUpgradeVisibilityWindow + time.Minute)
+				// Advance well past 10 minutes (30m and 2h): resource still reads RUNNING at old version.
+				// Must remain blocked unknown with NO retry_confirmation, NO preview_id, and strictly 1 POST.
 				w.mu.Lock()
 				w.postStatus = 0
 				w.mu.Unlock()
+				for _, delay := range []time.Duration{30 * time.Minute, 2 * time.Hour} {
+					now = base.Add(delay)
+					m, text, isErr := callNamed(t, r, tool, args)
+					in, _ := m["interrupted"].(map[string]any)
+					if !isErr || m["status"] != "confirmation_required" || in == nil || stringArg(in, "retry_confirmation") != "" || stringArg(m, "preview_id") != "" || w.postCount() != 1 {
+						t.Fatalf("at +%v without authoritative outcome: want blocked unknown with 0 new POST and no retry_confirmation, got posts=%d %s", delay, w.postCount(), text)
+					}
+				}
+
+				// Late reflection of the originally accepted request beyond 10 minutes:
+				// cloud now reports UPGRADING to v1.32.1 -> observes progress with 0 extra POST (still 1 POST total).
+				w.mu.Lock()
+				if spec.isPool {
+					w.poolStatus = k8sStatusUpgrading
+					w.poolDesired = "v1.32.1"
+				} else {
+					w.clusterStatus = k8sStatusUpgrading
+					w.clusterDesired = "v1.32.1"
+				}
+				w.mu.Unlock()
 				m, text, isErr := callNamed(t, r, tool, args)
-				in, _ := m["interrupted"].(map[string]any)
-				token := stringArg(in, "retry_confirmation")
-				if !isErr || m["status"] != "confirmation_required" || token == "" || m["preview"] == nil || w.postCount() != 1 {
-					t.Fatalf("past visibility window without token: want fresh preview + retry_confirmation and 1 POST, got posts=%d %s", w.postCount(), text)
+				if isErr || m["status"] != "upgrading" || w.postCount() != 1 {
+					t.Fatalf("late reflection upgrading: want status=upgrading and strictly 1 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
 				}
 
-				// confirmed=false with token does not redeem or send POST.
-				unconfirmed := map[string]any{spec.idArg: targetID, "version": "v1.32.1", "confirmed": false, "retry_confirmation": token}
-				m, text, isErr = callNamed(t, r, tool, unconfirmed)
-				if !isErr || m["status"] != "confirmation_required" || w.postCount() != 1 {
-					t.Fatalf("unconfirmed with token: want confirmation_required and 1 POST, got posts=%d %s", w.postCount(), text)
+				// Cloud finishes upgrade -> clears receipt, answers already_upgraded, strictly 1 POST total.
+				w.mu.Lock()
+				if spec.isPool {
+					w.poolStatus = poolRunning
+					w.poolVersion = "v1.32.1"
+					w.poolDesired = ""
+				} else {
+					w.clusterStatus = poolRunning
+					w.clusterVersion = "v1.32.1"
+					w.clusterDesired = ""
 				}
-
-				// Explicit confirmed=true + one-use retry_confirmation sends exactly 1 new POST.
-				retryArgs := map[string]any{spec.idArg: targetID, "version": "v1.32.1", "confirmed": true, "retry_confirmation": token}
-				m, text, isErr = callNamed(t, r, tool, retryArgs)
-				if isErr || m["status"] != "upgraded" || w.postCount() != 2 {
-					t.Fatalf("redeemed token: want upgraded and 2 POSTs, got err=%v posts=%d %s", isErr, w.postCount(), text)
-				}
-
-				// Replaying the spent token on a new call is refused with 0 extra POST.
-				m, text, isErr = callNamed(t, r, tool, retryArgs)
-				if !isErr || m["status"] != "confirmation_required" || w.postCount() != 2 {
-					t.Fatalf("replayed token: want blocked and 2 POSTs, got err=%v posts=%d %s", isErr, w.postCount(), text)
+				w.mu.Unlock()
+				m, text, isErr = callNamed(t, r, tool, args)
+				if isErr || m["status"] != "already_upgraded" || w.postCount() != 1 {
+					t.Fatalf("late reflection completed: want already_upgraded and strictly 1 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
 				}
 			})
 		})
@@ -1110,9 +1162,8 @@ func TestK8sUpgrade_UnknownOutcomeExit_503(t *testing.T) {
 }
 
 // TestK8sUpgrade_UnknownOutcomeExit_NetworkDrop verifies recovery after a
-// transport drop (io.ErrUnexpectedEOF): 0 extra POST while outcome is unproven,
-// and clean exit via read-confirmed state or fresh preview + one-use
-// retry_confirmation past the visibility window (at most 1 extra POST).
+// transport drop (io.ErrUnexpectedEOF): 0 extra POST even past 10 minutes while
+// outcome is unproven, and clean exit once the platform reports an authoritative state.
 func TestK8sUpgrade_UnknownOutcomeExit_NetworkDrop(t *testing.T) {
 	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
 		t.Run(tool, func(t *testing.T) {
@@ -1146,22 +1197,30 @@ func TestK8sUpgrade_UnknownOutcomeExit_NetworkDrop(t *testing.T) {
 				t.Fatalf("repeat after drop: want blocked without token and 1 POST, got posts=%d %s", w.postCount(), text)
 			}
 
-			// Past visibility window -> requires fresh preview + retry_confirmation, then sends 1 POST.
-			now = base.Add(k8sUpgradeVisibilityWindow + 2*time.Minute)
+			// Well past 10 minutes -> STILL stays unknown with strictly 1 POST (no timer-based retry).
+			now = base.Add(45 * time.Minute)
 			w.mu.Lock()
 			w.postErr = nil
 			w.mu.Unlock()
 			m, text, isErr = callNamed(t, r, tool, args)
 			in, _ = m["interrupted"].(map[string]any)
-			token := stringArg(in, "retry_confirmation")
-			if !isErr || m["status"] != "confirmation_required" || token == "" || w.postCount() != 1 {
-				t.Fatalf("drop past visibility window: want token and 1 POST, got posts=%d %s", w.postCount(), text)
+			if !isErr || m["status"] != "confirmation_required" || stringArg(in, "retry_confirmation") != "" || w.postCount() != 1 {
+				t.Fatalf("drop past 10m: want blocked unknown without token and strictly 1 POST, got posts=%d %s", w.postCount(), text)
 			}
 
-			retryArgs := map[string]any{spec.idArg: targetID, "version": "v1.32.1", "confirmed": true, "retry_confirmation": token}
-			m, text, isErr = callNamed(t, r, tool, retryArgs)
-			if isErr || m["status"] != "upgraded" || w.postCount() != 2 {
-				t.Fatalf("drop recovery send: want upgraded and 2 POSTs, got err=%v posts=%d %s", isErr, w.postCount(), text)
+			// Once cloud reflects completion -> clears receipt, strictly 1 POST total.
+			w.mu.Lock()
+			if spec.isPool {
+				w.poolStatus = poolRunning
+				w.poolVersion = "v1.32.1"
+			} else {
+				w.clusterStatus = poolRunning
+				w.clusterVersion = "v1.32.1"
+			}
+			w.mu.Unlock()
+			m, text, isErr = callNamed(t, r, tool, args)
+			if isErr || m["status"] != "already_upgraded" || w.postCount() != 1 {
+				t.Fatalf("drop late completion: want already_upgraded and strictly 1 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
 			}
 		})
 	}
@@ -1169,9 +1228,7 @@ func TestK8sUpgrade_UnknownOutcomeExit_NetworkDrop(t *testing.T) {
 
 // TestK8sUpgrade_UnknownOutcomeExit_OldReceipt verifies recovery for an old
 // receipt left on disk (e.g. crashed process or prior unknown send): 0 POST
-// when GET fails or belongs to another key, 0 POST on blind confirmed=true
-// retry, and clean exit once read proves status or fresh retry_confirmation
-// is redeemed (exactly 1 POST).
+// regardless of age until the platform reports an authoritative outcome.
 func TestK8sUpgrade_UnknownOutcomeExit_OldReceipt(t *testing.T) {
 	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
 		t.Run(tool, func(t *testing.T) {
@@ -1218,7 +1275,7 @@ func TestK8sUpgrade_UnknownOutcomeExit_OldReceipt(t *testing.T) {
 				t.Fatalf("foreign key on old receipt: want blocked with 0 POST, got posts=%d %s", w.postCount(), text)
 			}
 
-			// 2. Same key, but GET fails -> outcome unproven -> strictly 0 POST.
+			// 2. Same key, GET fails -> outcome unproven -> strictly 0 POST.
 			w.mu.Lock()
 			w.getErr = errors.New("connection reset by peer")
 			w.mu.Unlock()
@@ -1228,38 +1285,36 @@ func TestK8sUpgrade_UnknownOutcomeExit_OldReceipt(t *testing.T) {
 				t.Fatalf("old receipt with GET error: want blocked without token and 0 POST, got posts=%d %s", w.postCount(), text)
 			}
 
-			// 3. Querying already-installed version v1.31.4 answers already_upgraded (0 POST)
-			// and MUST NOT delete the receipt for target v1.32.1.
+			// 3. Same key, GET shows RUNNING at from_version even 2 hours later ->
+			// STILL stays blocked unknown with 0 POST and NO retry_confirmation.
 			w.mu.Lock()
 			w.getErr = nil
 			w.mu.Unlock()
-			m, text, isErr = callNamed(t, r, tool, map[string]any{spec.idArg: targetID, "version": "v1.31.4"})
-			if isErr || m["status"] != "already_upgraded" || w.postCount() != 0 {
-				t.Fatalf("already-installed query: want already_upgraded and 0 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
-			}
-			if _, found, rerr := loadK8sUpgradeReceipt(root, tool, targetID); rerr != nil || !found {
-				t.Fatalf("receipt for v1.32.1 must remain on disk after querying v1.31.4: found=%v err=%v", found, rerr)
-			}
-
-			// 4. GET succeeds and proves RUNNING on from_version with no upgradeInfo ->
-			// blind confirmed=true sends 0 POST and returns fresh preview + one-use token.
 			m, text, isErr = callNamed(t, r, tool, args)
 			in, _ = m["interrupted"].(map[string]any)
-			token := stringArg(in, "retry_confirmation")
-			if !isErr || m["status"] != "confirmation_required" || token == "" || m["preview"] == nil || w.postCount() != 0 {
-				t.Fatalf("old receipt blind retry: want fresh preview + token and 0 POST, got posts=%d %s", w.postCount(), text)
+			if !isErr || m["status"] != "confirmation_required" || stringArg(in, "retry_confirmation") != "" || w.postCount() != 0 {
+				t.Fatalf("old receipt 2h later at old version: want blocked unknown and 0 POST, got posts=%d %s", w.postCount(), text)
+			}
+			if _, found, rerr := loadK8sUpgradeReceipt(root, tool, targetID); rerr != nil || !found {
+				t.Fatalf("receipt for v1.32.1 must remain on disk while unknown: found=%v err=%v", found, rerr)
 			}
 
-			// 5. Explicit confirmation with retry_confirmation sends exactly 1 POST and clears receipt.
-			retryArgs := map[string]any{spec.idArg: targetID, "version": "v1.32.1", "confirmed": true, "retry_confirmation": token}
-			m, text, isErr = callNamed(t, r, tool, retryArgs)
-			if isErr || m["status"] != "upgraded" || w.postCount() != 1 {
-				t.Fatalf("old receipt explicit retry: want upgraded and 1 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
+			// 4. Once cloud reflects target version reached -> clears receipt with 0 POST.
+			w.mu.Lock()
+			if spec.isPool {
+				w.poolStatus = poolRunning
+				w.poolVersion = "v1.32.1"
+			} else {
+				w.clusterStatus = poolRunning
+				w.clusterVersion = "v1.32.1"
 			}
-
-			// Verify receipt is removed after completion.
+			w.mu.Unlock()
+			m, text, isErr = callNamed(t, r, tool, args)
+			if isErr || m["status"] != "already_upgraded" || w.postCount() != 0 {
+				t.Fatalf("old receipt authoritative completion: want already_upgraded and 0 POST, got err=%v posts=%d %s", isErr, w.postCount(), text)
+			}
 			if _, found, err := loadK8sUpgradeReceipt(root, tool, targetID); err != nil || found {
-				t.Errorf("receipt should be removed after completion: found=%v err=%v", found, err)
+				t.Errorf("receipt should be removed after authoritative completion: found=%v err=%v", found, err)
 			}
 		})
 	}
@@ -1360,8 +1415,8 @@ func TestK8sUpgrade_DoneWithOldVersionAndOpReadFailuresPreserveOperationID(t *te
 		t.Fatalf("receipt must be preserved after single contradictory done read: found=%v rec=%+v err=%v", found, rec, err)
 	}
 
-	// 2. Past visibility window, GET operation fails (500) -> MUST stay blocked with op-upg-1, 0 extra POST (no retry_confirmation).
-	now = now.Add(k8sUpgradeVisibilityWindow + time.Hour)
+	// 2. Past 10 minutes, GET operation fails (500) -> MUST stay blocked with op-upg-1, 0 extra POST (no retry_confirmation).
+	now = now.Add(time.Hour)
 	w.mu.Lock()
 	w.opGetStatus = http.StatusInternalServerError
 	w.mu.Unlock()
@@ -1462,6 +1517,7 @@ func TestK8sUpgrade_CancelWhileWaitingKeepsReceipt(t *testing.T) {
 		"cluster_id": upgradeClusterID,
 		"version":    "v1.32.1",
 		"confirmed":  true,
+		"preview_id": stringArg(pm, "preview_id"),
 	})
 	var m map[string]any
 	_ = json.Unmarshal([]byte(text), &m)
@@ -1518,7 +1574,7 @@ func TestK8sUpgrade_ShortCallBudget250ms(t *testing.T) {
 			}
 			got := make(chan answer, 1)
 			go func() {
-				m, text, isErr := callNamed(t, r, tool, map[string]any{spec.idArg: targetID, "version": "v1.32.1", "confirmed": true})
+				m, text, isErr := callNamed(t, r, tool, map[string]any{spec.idArg: targetID, "version": "v1.32.1", "confirmed": true, "preview_id": stringArg(pm, "preview_id")})
 				got <- answer{m: m, text: text, isErr: isErr}
 			}()
 			select {
