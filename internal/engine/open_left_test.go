@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -378,6 +379,78 @@ func TestOpenLeft_UppercaseVMUUIDAndCorruptGroupBinding(t *testing.T) {
 			t.Fatalf("OpenLeft malformed security_groups[0].id with unreachable catalog = %+v (ruleCalls=%d), want Unread=%s and 0 ruleCalls", left, cloud.total, clerrors.CodeAPIError)
 		}
 	})
+}
+
+func TestOpenLeft_VMUnknownContinuesAcrossPermutations(t *testing.T) {
+	const (
+		vmLower      = "00000000-0000-4000-8000-00000000aa11"
+		sgTarget     = "00000000-0000-4000-8000-00000000bb22"
+		sgUnknownNIC = "00000000-0000-4000-8000-00000000bb99"
+	)
+	unknownNIC := &provision.Interface{
+		ID:             "00000000-0000-4000-8000-00000000cc01",
+		Name:           "unknown-owner-nic",
+		VMUnknown:      true,
+		SecurityGroups: []provision.InterfaceGroup{{ID: sgUnknownNIC, Name: "other-sg", State: "created"}},
+	}
+	targetNIC := &provision.Interface{
+		ID:             "00000000-0000-4000-8000-00000000cc02",
+		Name:           "target-nic",
+		VM:             &provision.InterfaceVM{ID: vmLower, Name: "web"},
+		SecurityGroups: []provision.InterfaceGroup{{ID: sgTarget, Name: "web-sg", State: "created"}},
+	}
+
+	perms := []struct {
+		name  string
+		items []*provision.Interface
+	}{
+		{name: "VMUnknown_then_targetNIC", items: []*provision.Interface{unknownNIC, targetNIC}},
+		{name: "targetNIC_then_VMUnknown", items: []*provision.Interface{targetNIC, unknownNIC}},
+	}
+
+	results := make([]*OpenLeft, len(perms))
+	for i, tc := range perms {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := &countingRulesCloud{
+				mockCloudAPI: &mockCloudAPI{
+					listSecurityGroupsFn: func(context.Context, string) ([]*provision.SecurityGroup, error) {
+						return []*provision.SecurityGroup{
+							{ID: sgTarget, Name: "web-sg", Rules: []provision.SGRule{ingress("r-ssh", "22:22", "0.0.0.0/0")}},
+							{ID: sgUnknownNIC, Name: "other-sg", Rules: []provision.SGRule{ingress("r-other", "443:443", "0.0.0.0/0")}},
+						}, nil
+					},
+					listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+						return tc.items, nil
+					},
+				},
+				calls: map[string]int{},
+			}
+			eng, _ := newTestEngine(t, cloud.mockCloudAPI, newMockDeployer())
+			eng.Cloud = cloud
+			left := eng.OpenLeft(context.Background(), "p", vmLower, nil, nil)
+			results[i] = left
+
+			if left == nil || left.Unread != clerrors.CodeAPIError {
+				t.Fatalf("OpenLeft (%s) = %+v, want Unread=%s", tc.name, left, clerrors.CodeAPIError)
+			}
+			if len(left.Groups) != 1 || left.Groups[0].ID != sgTarget || left.Groups[0].Name != "web-sg" {
+				t.Fatalf("OpenLeft (%s) groups = %+v, want single confirmed group %s", tc.name, left.Groups, sgTarget)
+			}
+			if len(left.Groups[0].Rules) != 1 {
+				t.Fatalf("OpenLeft (%s) rules = %+v, want 1 rule", tc.name, left.Groups[0].Rules)
+			}
+			r := left.Groups[0].Rules[0]
+			if r.ID != "r-ssh" || r.Protocol != "tcp" || r.PortRange != "22:22" || r.Source != "0.0.0.0/0" {
+				t.Fatalf("OpenLeft (%s) rule = %+v, want r-ssh tcp 22:22 0.0.0.0/0", tc.name, r)
+			}
+			if cloud.total != 1 || cloud.calls[sgTarget] != 1 || cloud.calls[sgUnknownNIC] != 0 {
+				t.Fatalf("OpenLeft (%s) rule calls total=%d map=%v, want total=1 and only %s=1", tc.name, cloud.total, cloud.calls, sgTarget)
+			}
+		})
+	}
+	if !reflect.DeepEqual(results[0], results[1]) {
+		t.Fatalf("OpenLeft differs across interface orderings:\n[VMUnknown, targetNIC] = %+v\n[targetNIC, VMUnknown] = %+v", results[0], results[1])
+	}
 }
 
 type countingRulesCloud struct {

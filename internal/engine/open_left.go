@@ -100,13 +100,13 @@ func (e *Engine) OpenLeft(ctx context.Context, projectID, vmID string, groupIDs 
 			}
 			if in.VMUnknown {
 				out.Unread = clerrors.CodeAPIError
-				break
+				continue
 			}
 			if in.VM != nil {
 				inVMID := strings.TrimSpace(in.VM.ID)
 				if inVMID == "" || (isUUID(vmKey) && !isUUID(inVMID)) {
 					out.Unread = clerrors.CodeAPIError
-					break
+					continue
 				}
 			}
 			if in.VM == nil || !strings.EqualFold(strings.TrimSpace(in.VM.ID), vmKey) {
@@ -114,18 +114,15 @@ func (e *Engine) OpenLeft(ctx context.Context, projectID, vmID string, groupIDs 
 			}
 			if in.SecurityGroups == nil {
 				out.Unread = clerrors.CodeAPIError
-				break
+				continue
 			}
 			for _, g := range in.SecurityGroups {
 				gid := strings.TrimSpace(g.ID)
 				if gid == "" || (isUUID(vmKey) && !isUUID(gid)) {
 					out.Unread = clerrors.CodeAPIError
-					break
+					continue
 				}
 				addGroup(gid)
-			}
-			if out.Unread != "" {
-				break
 			}
 		}
 	}

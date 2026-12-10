@@ -243,7 +243,7 @@ var listSpecs = withSets(map[string]listSpec{
 	}},
 	"list_interfaces": {rows: "interfaces", filters: []listFilter{
 		enumFilter("state", networkStates...), nameFilter(),
-		{arg: "free", kind: filterBool, knownBool: true, en: "true: only free (unattached); false: only attached to a VM.", ru: "true — только свободные (не привязанные к ВМ), false — только привязанные"},
+		{arg: "free", kind: filterBool, knownBool: true, en: "true: confirmed free only; false: confirmed attached only (excludes \"unknown\").", ru: "true — только подтверждённо свободные (free == true), false — только подтверждённо привязанные (интерфейсы с free=\"unknown\" исключаются)"},
 		{arg: "vm", kind: filterRef, ref: "vm_list", fields: []string{"vm_id"}, byID: true, en: "Only interfaces of this VM: UUID or name.", ru: "Только интерфейсы этой ВМ: UUID или имя"},
 		{arg: "subnet", kind: filterRef, ref: "list_subnets", fields: []string{"subnet_id"}, byID: true, en: "Only in this subnet: UUID or name.", ru: "Только в этой подсети: UUID или имя"},
 		{arg: "security_group", kind: filterRef, ref: "list_security_groups", fields: []string{"security_groups"}, byID: true, en: "Only with this security group: UUID or name.", ru: "Только с этой группой безопасности: UUID или имя"},
