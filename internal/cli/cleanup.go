@@ -120,6 +120,17 @@ func newCleanupResolveCmd() *cobra.Command {
 				return p.JSON(map[string]any{"status": "reconciled", "deployment_id": req.DeploymentID, "receipt_id": req.ReceiptID, "outcome": req.Outcome, "_untrusted": []string{"deployment_id"}})
 			}
 			p.Success(i18n.Tf("Recorded %s for receipt %q.", "Записан исход %s для квитанции %q.", req.Outcome, output.SanitizeCell(req.ReceiptID)))
+			if item.Kind == "deploy_attempt" {
+				if item.AddressID != "" && req.Outcome == "not_created" {
+					p.Hint(i18n.Tf("The held floating IP %s was not released automatically: check 'evo vpc fips' and release it with 'evo vpc fip-release %s' if no longer needed, or run 'evo deploy' when ready.",
+						"Удерживаемый floating IP %s не освобождался автоматически: проверьте 'evo vpc fips' и при необходимости освободите его ('evo vpc fip-release %s') или повторите 'evo deploy'.",
+						output.SanitizeCell(item.AddressID), output.SanitizeCell(item.AddressID)))
+				} else {
+					p.Hint(i18n.T("The pending deploy attempt receipt is closed. Run 'evo deploy' when ready.",
+						"Квитанция незавершённой попытки deploy закрыта. При необходимости запустите 'evo deploy'."))
+				}
+				return nil
+			}
 			p.Hint(i18n.T("Run 'evo destroy' again to finish cleanup.", "Повторите «evo destroy» для завершения уборки."))
 			return nil
 		},

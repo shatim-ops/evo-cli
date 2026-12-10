@@ -445,6 +445,7 @@ type multiVMPreviewCloud struct {
 	mu         sync.Mutex
 	vms        []*provision.VM
 	deletedIDs []string
+	deleteErr  error
 }
 
 func (c *multiVMPreviewCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
@@ -489,6 +490,9 @@ func (c *multiVMPreviewCloud) DeleteVMInProject(ctx context.Context, id, _ strin
 func (c *multiVMPreviewCloud) DeleteVM(_ context.Context, id string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.deleteErr != nil {
+		return c.deleteErr
+	}
 	c.deletedIDs = append(c.deletedIDs, id)
 	kept := c.vms[:0]
 	for _, v := range c.vms {
@@ -561,6 +565,90 @@ func TestDestroy_PreviewByNameRequiresVMIDAndBlocksNameSwapOverStdioAndHTTP(t *t
 			deleted, isErr := callToolOverTransport(t, s, transport, "destroy", map[string]any{"vm_id": vmA, "confirmed": true})
 			if isErr || deleted["status"] != "ok" {
 				t.Fatalf("destroy(vm_id=vmA, confirmed=true) = %v (isErr=%v), want ok", deleted, isErr)
+			}
+			if len(cloud.deletedIDs) != 1 || cloud.deletedIDs[0] != vmA {
+				t.Fatalf("deletedIDs = %v, want [%s]", cloud.deletedIDs, vmA)
+			}
+		})
+	}
+}
+
+// M7: Confirming destroy by name must be refused with USAGE identically after
+// server restart (new Registry/Server), across two clients, and after a failed
+// delete by vm_id (which must never clear the UUID requirement before
+// confirmed deletion).
+func TestDestroy_ByNameUUIDRequirementSurvivesRestartTwoClientsAndFailedDelete(t *testing.T) {
+	const (
+		vmA = "00000000-0000-4000-8000-0000000000c1"
+		vmB = "00000000-0000-4000-8000-0000000000c2"
+	)
+
+	for _, transport := range []string{"stdio", "http"} {
+		t.Run(transport, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+			t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+			t.Setenv(config.EnvConfigDir, filepath.Join(home, "config", "evo"))
+
+			dir := t.TempDir()
+			cloud := &multiVMPreviewCloud{
+				vms: []*provision.VM{
+					{ID: vmA, Name: "web", Status: "active", CreatedAt: time.Now().Add(-time.Hour)},
+				},
+			}
+
+			// 1. Server 1 previews by name.
+			s1 := provisionServerAt(dir, cloud)
+			preview, isErr := callToolOverTransport(t, s1, transport, "destroy", map[string]any{"name": "web"})
+			if !isErr || preview["status"] != "confirmation_required" {
+				t.Fatalf("s1 preview = %v (isErr=%v), want confirmation_required", preview, isErr)
+			}
+
+			// 2. Restart / second client instance (fresh Server + Registry):
+			// confirming by name must still be refused with USAGE, 0 deletes.
+			s2 := provisionServerAt(dir, cloud)
+			afterRestart, isErr := callToolOverTransport(t, s2, transport, "destroy", map[string]any{"name": "web", "confirmed": true})
+			if !isErr || afterRestart["reason"] != "USAGE" {
+				t.Fatalf("after restart destroy(name=web, confirmed=true) = %v (isErr=%v), want USAGE", afterRestart, isErr)
+			}
+			if len(cloud.deletedIDs) != 0 {
+				t.Fatalf("deletedIDs after restart = %v, want none", cloud.deletedIDs)
+			}
+
+			// 3. Preview on s2, then attempt delete by vm_id that FAILS (500):
+			// the pin must NOT be cleared on failure, and a subsequent confirm
+			// by name (even after swapping "web" to vmB) must still be refused.
+			_, _ = callToolOverTransport(t, s2, transport, "destroy", map[string]any{"name": "web"})
+			cloud.mu.Lock()
+			cloud.deleteErr = clerrors.New(clerrors.CodeAPIError, "backend 500", "")
+			cloud.mu.Unlock()
+			failedDel, isErr := callToolOverTransport(t, s2, transport, "destroy", map[string]any{"vm_id": vmA, "confirmed": true})
+			if !isErr {
+				t.Fatalf("expected failed delete on 500, got %v", failedDel)
+			}
+
+			cloud.mu.Lock()
+			cloud.deleteErr = nil
+			cloud.vms = []*provision.VM{
+				{ID: vmA, Name: "web-old", Status: "active", CreatedAt: time.Now().Add(-time.Hour)},
+				{ID: vmB, Name: "web", Status: "active", CreatedAt: time.Now()},
+			}
+			cloud.mu.Unlock()
+
+			afterFailByName, isErr := callToolOverTransport(t, s2, transport, "destroy", map[string]any{"name": "web", "confirmed": true})
+			if !isErr || afterFailByName["reason"] != "USAGE" {
+				t.Fatalf("after failed vm_id delete, destroy(name=web, confirmed=true) = %v (isErr=%v), want USAGE", afterFailByName, isErr)
+			}
+			if len(cloud.deletedIDs) != 0 {
+				t.Fatalf("deletedIDs after failed delete + name retry = %v, want none", cloud.deletedIDs)
+			}
+
+			// 4. Confirming with vm_id=vmA now succeeds and deletes only vmA.
+			okDel, isErr := callToolOverTransport(t, s2, transport, "destroy", map[string]any{"vm_id": vmA, "confirmed": true})
+			if isErr || okDel["status"] != "ok" {
+				t.Fatalf("destroy(vm_id=vmA, confirmed=true) = %v (isErr=%v), want ok", okDel, isErr)
 			}
 			if len(cloud.deletedIDs) != 1 || cloud.deletedIDs[0] != vmA {
 				t.Fatalf("deletedIDs = %v, want [%s]", cloud.deletedIDs, vmA)

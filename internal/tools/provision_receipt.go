@@ -96,7 +96,7 @@ func (r *Registry) pendingAccessHint(in intent.Intent, checked *engine.Engine) s
 	return r.pendingAccessHintFrom(sf, in, checked, nil)
 }
 
-func (r *Registry) pendingAccessHintFrom(sf *state.File, in intent.Intent, checked *engine.Engine, shown map[string]bool) string {
+func (r *Registry) pendingAccessHintFrom(sf *state.File, in intent.Intent, checked *engine.Engine, shown map[string]bool, skip ...map[string]bool) string {
 	if sf == nil || in.ID == "" || in.ProjectID == "" || checked == nil || (in.Tool != "provision" && in.Tool != "deploy_apply") || !r.admitRecordProject(in.ProjectID) {
 		return ""
 	}
@@ -129,8 +129,15 @@ func (r *Registry) pendingAccessHintFrom(sf *state.File, in intent.Intent, check
 	if err != nil || eng == nil || eng.Maker().VMAccessOwner() != maker.VMAccessOwner() {
 		return ""
 	}
+	var skipSet map[string]bool
+	if len(skip) > 0 {
+		skipSet = skip[0]
+	}
 	var note string
 	for _, a := range receipts {
+		if skipSet != nil && skipSet[a.Path] {
+			continue
+		}
 		note += ". " + r.provisionAccessNote(a)
 		if shown != nil && a.Path != "" {
 			shown[a.Path] = true

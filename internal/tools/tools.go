@@ -1802,7 +1802,7 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			eng.Printer = logAndProgress(ctx, &buf)
 
 			force, _ := args["force"].(bool)
-			if eng.DeployUpdateOf(force) == nil {
+			if eng.DeployUpdateOf(force) == nil && !eng.HasPendingDeployAttempts() {
 				if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
 					return s.deployRefusal(eng, err, nil), true
 				}
@@ -2011,7 +2011,11 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 		answer["warning"] = warning
 	}
 	force, _ := args["force"].(bool)
-	if u := eng.DeployUpdateOf(force); u != nil {
+	u, err := eng.ResolveDeployUpdate(ctx, force)
+	if err != nil {
+		return "", err
+	}
+	if u != nil {
 		rec := u.Deployment
 		answer["message"] = i18n.Tf("deploy updates VM %s of this directory's deployment: it uploads the compose file and runs 'docker compose up -d' there (no new VM; a floating IP only for a VM without a public IP, see creates).",
 			"deploy обновляет ВМ %s развёртывания этого каталога: загружает на неё compose-файл и выполняет 'docker compose up -d' (новой ВМ нет; floating IP — только для ВМ без внешнего IP, см. creates).",
@@ -2735,9 +2739,11 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			return fipLeftAnswer(vmCreateError(err, req.SecretMetadata), bootFIP, fipErr, ""), true
 		}
 		if err != nil {
-			// The VM can exist although the call failed (timeout, cancel, a
-			// lost answer): then it is billed and holds the FIP — record it.
-			if found := provision.FindCreatedVM(eng.Cloud, projectID, vmName, createStart, req.Description); found != nil && !echoesVMPassword(found.ID, imgMeta, filled) {
+			// The VM can exist although the call failed (HTTP 408, 5xx, timeout,
+			// cancel, a lost answer): then it is billed and holds the FIP — record it.
+			// An empty or unreadable list does not prove the VM was not created,
+			// so never release the boot FIP while the outcome is unknown.
+			if found, _ := provision.FindCreatedVMChecked(ctx, eng.Cloud, projectID, vmName, createStart, req.Description); found != nil && !echoesVMPassword(found.ID, imgMeta, filled) {
 				serr := saveState(found.ID, "creating", "")
 				pp.Hint(vmLeftNote(found.ID, ""))
 				msg := i18n.Tf("VM %[1]s was found after the create response was lost. It is billed. Check it with vm_get before deciding whether to delete it.%[2]s",
@@ -2750,12 +2756,14 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			}
 			noteUnknownStackVM(ctx)
 			createErr := vmCreateError(err, req.SecretMetadata)
-			fipErr := eng.ReleaseBootFIP(bootFIP, projectID)
+			var fipErr error
+			if bootFIP != nil {
+				fipErr = stderrors.New(i18n.T(
+					"floating IP was kept because the VM creation outcome is unknown",
+					"floating IP сохранён, так как исход создания ВМ неизвестен"))
+			}
 			if access.fileID != "" {
 				createErr = unknownVMCreateError(err)
-				if fipErr != nil {
-					fipErr = stderrors.New(i18n.T("release could not be confirmed", "освобождение адреса не подтверждено"))
-				}
 			}
 			return fipLeftAnswer(createErr, bootFIP, fipErr, access.fileID), true
 		}
@@ -3756,20 +3764,19 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	}
 	plan.Execute = func(ctx context.Context) (string, bool) {
 		if vmID == "" && name != "" {
-			if pinnedID, pinned := s.pinnedDestroyPreview(projectID, name); pinned {
-				if pinnedID != target.ID {
-					return errResult(clierrors.New(clierrors.CodeUsage,
-						i18n.Tf("VM name %s now resolves to a different ID (%s) than shown in the preview (%s); nothing was deleted",
-							"имя ВМ %s теперь указывает на другой ID (%s), чем в превью (%s); ничего не удалено", quoteCloud(name), quoteCloud(target.ID), quoteCloud(pinnedID)),
-						destroyRetry(ctx, pinnedID, args, s.projectBound))), true
-				}
+			pinnedID, pinned := s.pinnedDestroyPreview(projectID, name)
+			if pinned && pinnedID != target.ID {
+				return errResult(clierrors.New(clierrors.CodeUsage,
+					i18n.Tf("VM name %s now resolves to a different ID (%s) than shown in the preview (%s); nothing was deleted",
+						"имя ВМ %s теперь указывает на другой ID (%s), чем в превью (%s); ничего не удалено", quoteCloud(name), quoteCloud(target.ID), quoteCloud(pinnedID)),
+					destroyRetry(ctx, pinnedID, args, s.projectBound))), true
+			}
+			if pinned || requireDestroyUUID(ctx) {
 				return errResult(clierrors.New(clierrors.CodeUsage,
 					i18n.T("confirm the VM shown in the preview by vm_id (target.id), not by name; nothing was deleted",
 						"подтвердите ВМ из превью по vm_id (target.id), а не по name; ничего не удалено"),
-					destroyRetry(ctx, pinnedID, args, s.projectBound))), true
+					destroyRetry(ctx, firstNonEmptyStr(pinnedID, target.ID), args, s.projectBound))), true
 			}
-		} else if vmID != "" {
-			s.clearDestroyPinByID(projectID, target.ID)
 		}
 		// The wait for the VM to be gone (WaitVMGone) says the VM's state
 		// to whoever watches the call, as provision's wait does.
@@ -3871,6 +3878,12 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			}
 		}
 
+		// The VM is confirmed gone in the cloud: now any preview-by-name pin
+		// for this VM ID can be released. Failed, unconfirmed or in-progress
+		// deletes keep the pin intact.
+		if vmID != "" {
+			s.clearDestroyPinByID(projectID, target.ID)
+		}
 		// The floating IP first, as the CLI destroy does: it stays attached until
 		// the VM is gone. Only then the record goes — dropping it before a failed
 		// release left the FIP billed with no trace (QA r3 R1).

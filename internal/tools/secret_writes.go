@@ -72,7 +72,7 @@ var (
 // not the service's: its class, its status, what to do, which argument.
 // hint and warning are kept as texts of evo only: a hint or a warning that
 // quotes the service is a defect of the code that writes it, not of this
-// list («Риск», conclusion 266).
+// list.
 var refusalKeys = map[string]bool{
 	"status": true, "reason": true, "hint": true, "warning": true, "argument": true, "format": true,
 	"access_denied": true, "http_status": true, apiStatusField: true,

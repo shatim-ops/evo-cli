@@ -104,7 +104,14 @@ func CreateRejected(err error) bool {
 		return st >= 400 && st < 500 && st != http.StatusRequestTimeout
 	}
 	var ce *clierrors.CLIError
-	return errors.As(err, &ce) && (ce.Code == clierrors.CodeAPIRateLimited || ce.Code == clierrors.CodeVMNotFound || ce.Code == clierrors.CodeNotFound)
+	if errors.As(err, &ce) {
+		return ce.Code == clierrors.CodeAPIRateLimited || ce.Code == clierrors.CodeVMNotFound || ce.Code == clierrors.CodeNotFound ||
+			ce.Code == clierrors.CodeAuthFailed || ce.Code == clierrors.CodeAuthExpired || ce.Code == clierrors.CodeAuthRequired
+	}
+	// Plain untyped quota refusal errors with no HTTP status or CLIError
+	// wrapper are definite refusals; network/timeout/cancel errors and HTTP
+	// 408/5xx are unknown outcomes.
+	return IsQuotaError(err) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
 }
 
 // IsNameTaken reports the 409 of a create whose name is already used in

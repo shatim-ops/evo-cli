@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	clierr "github.com/shatim-ops/evo-cli/internal/errors"
@@ -89,6 +90,16 @@ func Read(path string) (*File, error) {
 
 	f.pendingAccess = disk.PendingAccess
 	f.pendingDeploy = disk.PendingDeploy
+	for k, d := range f.pendingDeploy {
+		if d.CreatedBy != nil && d.CreatedBy.ServiceAccountID == "" {
+			if digest, ok := strings.CutPrefix(d.Owner, "key:"); ok && digest != "" {
+				cp := *d.CreatedBy
+				cp.ruleKeyDigest = digest
+				d.CreatedBy = &cp
+				f.pendingDeploy[k] = d
+			}
+		}
+	}
 	for i := range f.Deployments {
 		d := &f.Deployments[i]
 		if d.ID == d.VMID {
@@ -372,6 +383,13 @@ func (f *File) ActiveDeployments() []*DeploymentRecord {
 
 // UpsertDeployment adds or updates a deployment record by ID.
 func (f *File) UpsertDeployment(rec DeploymentRecord) {
+	_ = f.TryUpsertDeployment(rec)
+}
+
+// TryUpsertDeployment adds or updates a deployment record by ID, returning
+// false without modifying state if an existing incompatible record with a VM
+// access binding forbids overwriting it.
+func (f *File) TryUpsertDeployment(rec DeploymentRecord) bool {
 	idx := -1
 	for i := range f.Deployments {
 		if f.Deployments[i].ID == rec.ID {
@@ -388,7 +406,7 @@ func (f *File) UpsertDeployment(rec DeploymentRecord) {
 				(rec.ProjectID != "" && rec.ProjectID != old.ProjectID) ||
 				(rec.Source != "" && rec.Source != old.Source) ||
 				(old.Source == SourceDeployApply && rec.PlanID != "" && rec.PlanID != old.PlanID) {
-				return
+				return false
 			}
 			if rec.VMID == "" {
 				rec.VMID = old.VMID
@@ -424,12 +442,13 @@ func (f *File) UpsertDeployment(rec DeploymentRecord) {
 			delete(f.pendingAccess, pendingID)
 		}
 		f.Deployments[idx] = rec
-		return
+		return true
 	}
 	if pendingID != "" {
 		delete(f.pendingAccess, pendingID)
 	}
 	f.Deployments = append(f.Deployments, rec)
+	return true
 }
 
 // RemoveDeployment removes a deployment by ID.

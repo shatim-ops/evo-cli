@@ -769,6 +769,7 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 	}
 
 	ctx = tools.WithVMAccessMode(ctx, s.vmAccessMode)
+	ctx = tools.WithRequireDestroyUUID(ctx)
 	text, isErr := s.callHandler(withProgress(ctx, p.Meta.ProgressToken), handler, p.Name, p.Arguments)
 	text = withApprovalNoteFor(p.Name, p.Arguments, text)
 	if s.configNote != nil {

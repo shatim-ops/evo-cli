@@ -172,6 +172,21 @@ func (r *Registry) clearDestroyPinByID(projectID, vmID string) {
 	}
 }
 
+// WithRequireDestroyUUID marks a context (such as an MCP stdio or HTTP
+// server call) so confirmed destroy requests targeting a VM by name without
+// vm_id are always refused with USAGE, regardless of process restarts,
+// multiple clients, or earlier failed attempts.
+func WithRequireDestroyUUID(ctx context.Context) context.Context {
+	return context.WithValue(ctx, requireDestroyUUIDKey{}, true)
+}
+
+type requireDestroyUUIDKey struct{}
+
+func requireDestroyUUID(ctx context.Context) bool {
+	v, _ := ctx.Value(requireDestroyUUIDKey{}).(bool)
+	return v
+}
+
 // MCPCallBudget is how long a call of evo mcp may wait for the cloud before
 // it answers with the state of what it started (D69): MCP clients often
 // break a call off at 60 s (Claude Code's default MCP_TOOL_TIMEOUT).

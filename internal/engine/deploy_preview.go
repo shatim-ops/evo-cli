@@ -72,16 +72,29 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 	// Without a key or a token nothing is read.
 	if cfg.KeyID != "" && cfg.Secret != "" && e.Auth != nil && e.Cloud != nil {
 		lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
-		tok, terr := e.Auth.Token(lctx)
-		if terr == nil {
-			e.Cloud.SetToken(tok.Value)
-			terr = e.deployNameFree(lctx, cfg.ProjectID, p.Name, sf)
-			if terr != nil && lctx.Err() == nil {
-				cancel()
-				return nil, terr
+		if len(sf.PendingEngineDeployAttempts(cfg.ProjectID, p.Name)) > 0 {
+			match, rerr := e.resolvePendingDeployAttempt(lctx, sf, cfg.ProjectID, p.Name)
+			cancel()
+			if rerr != nil {
+				return nil, rerr
 			}
+			if match != nil {
+				return nil, nil
+			}
+		} else {
+			tok, terr := e.Auth.Token(lctx)
+			if terr == nil {
+				e.Cloud.SetToken(tok.Value)
+				terr = e.deployNameFree(lctx, cfg.ProjectID, p.Name, sf)
+				if terr != nil && lctx.Err() == nil {
+					cancel()
+					return nil, terr
+				}
+			}
+			cancel()
 		}
-		cancel()
+	} else if pending := sf.PendingEngineDeployAttempts(cfg.ProjectID, p.Name); len(pending) > 0 {
+		return nil, pendingDeployUnresolvedError(p.Name, pending[0])
 	}
 	vm := deployplan.VMSpec{Name: p.Name,
 		Zone: deployplan.RefSpec{ID: cfg.Region},

@@ -11,7 +11,6 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -103,6 +102,14 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		e.DeploymentView = stateFile.ProjectView(func(id string) bool {
 			return projectscope.Canonical(id) == projectscope.Canonical(e.Config.ProjectID)
 		})
+	}
+	var reconciledMatch *pendingDeployMatch
+	if existing == nil {
+		var rerr error
+		existing, reconciledMatch, rerr = e.resolvePendingDeployTarget(ctx, e.deployReadState(stateFile), project, opts)
+		if rerr != nil {
+			return rerr
+		}
 	}
 	isNewDeploy := existing == nil
 	// Another project's compose file is never sent to this VM (D62).
@@ -197,6 +204,11 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		}
 		if !proceed {
 			return nil // --dry-run
+		}
+		if reconciledMatch != nil {
+			if err := e.commitReconciledDeploy(stateFile, statePath, *existing, reconciledMatch.attempt); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -305,6 +317,24 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		if existing.Status == "creating" {
 			if err := e.awaitCreated(ctx, &rec, stateFile, statePath); err != nil {
 				return err
+			}
+		}
+		if reconciledMatch != nil && rec.FloatingIPID != "" {
+			publicIP, fipID, ferr := e.waitBootFIP(ctx, &provision.FloatingIP{ID: rec.FloatingIPID, IPAddress: rec.VMIP}, rec.VMID, e.projectOf(&rec))
+			if publicIP != "" {
+				rec.VMIP = publicIP
+			}
+			if fipID != "" {
+				rec.FloatingIPID = fipID
+			}
+			rec.UpdatedAt = time.Now()
+			stateFile.UpsertDeployment(rec)
+			_ = state.Write(statePath, stateFile)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if ferr != nil {
+				e.Printer.Warning(i18n.Tf("floating IP: %v", "floating IP не назначен: %v", ferr))
 			}
 		}
 		if rec.VMIP == "" && rec.VMID != "" {
@@ -640,6 +670,212 @@ func (e *Engine) DeployUpdateOf(force bool) *DeployUpdate {
 	return u
 }
 
+// HasPendingDeployAttempts reports whether the folder's state holds an
+// unresolved Engine.Deploy attempt for the active project and VM name.
+func (e *Engine) HasPendingDeployAttempts() bool {
+	sf, err := e.ReadDeploymentView()
+	if err != nil || sf.ActiveComposeDeployment() != nil {
+		return false
+	}
+	return len(sf.PendingEngineDeployAttempts(e.Config.ProjectID, e.deployVMName())) > 0
+}
+
+// ResolveDeployUpdate returns what deploy would update: either the existing
+// active Compose deployment, or a VM from a pending Engine.Deploy attempt
+// that has become visible in the cloud. Strictly read-only: never writes
+// state or clears receipts.
+func (e *Engine) ResolveDeployUpdate(ctx context.Context, force bool) (*DeployUpdate, error) {
+	if u := e.DeployUpdateOf(force); u != nil {
+		return u, nil
+	}
+	sf, err := e.ReadDeploymentView()
+	if err != nil || sf.ActiveComposeDeployment() != nil {
+		return nil, nil
+	}
+	projectID := e.Config.ProjectID
+	vmName := e.deployVMName()
+	pending := sf.PendingEngineDeployAttempts(projectID, vmName)
+	if len(pending) == 0 {
+		return nil, nil
+	}
+	lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+	defer cancel()
+	match, err := e.resolvePendingDeployAttempt(lctx, sf, projectID, vmName)
+	if err != nil {
+		return nil, err
+	}
+	var project *compose.Project
+	if p, perr := compose.Parse(e.Config.ComposeFile); perr == nil {
+		project = p
+	}
+	rec := e.reconciledDeployRecord(match, project, e.Config.ComposeFile, e.Config.Region, e.Config.Flavor)
+	changed := true
+	return &DeployUpdate{
+		state:          sf,
+		compose:        project,
+		Deployment:     rec,
+		ProjectID:      e.projectOf(&rec),
+		ComposeChanged: &changed,
+		Creates:        redeployCreates(&rec),
+	}, nil
+}
+
+type pendingDeployMatch struct {
+	attempt state.EngineDeployAttempt
+	vm      *provision.VM
+}
+
+func (e *Engine) resolvePendingDeployTarget(ctx context.Context, sf *state.File, project *compose.Project, opts DeployOptions) (*state.DeploymentRecord, *pendingDeployMatch, error) {
+	projectID := e.Config.ProjectID
+	vmName := e.deployVMName()
+	if len(sf.PendingEngineDeployAttempts(projectID, vmName)) == 0 {
+		return nil, nil, nil
+	}
+	match, err := e.resolvePendingDeployAttempt(ctx, sf, projectID, vmName)
+	if err != nil {
+		return nil, nil, err
+	}
+	rec := e.reconciledDeployRecord(match, project, opts.ComposeFile, firstNonEmpty(opts.Region, e.Config.Region), firstNonEmpty(opts.Flavor, e.Config.Flavor))
+	return &rec, match, nil
+}
+
+// resolvePendingDeployAttempt reconciles pending Engine.Deploy attempts in
+// read-only mode by checking the project's VM list for the recorded marker.
+func (e *Engine) resolvePendingDeployAttempt(ctx context.Context, sf *state.File, projectID, vmName string) (*pendingDeployMatch, error) {
+	pendingAttempts := sf.PendingEngineDeployAttempts(projectID, vmName)
+	if len(pendingAttempts) == 0 {
+		return nil, nil
+	}
+	if e.Auth == nil || e.Cloud == nil {
+		return nil, pendingDeployUnresolvedError(vmName, pendingAttempts[0])
+	}
+	tok, err := e.Auth.Token(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if ts, ok := e.Cloud.(interface{ SetToken(string) }); ok {
+		ts.SetToken(tok.Value)
+	}
+	for _, a := range pendingAttempts {
+		since := a.StartedAt
+		if since.IsZero() {
+			since = time.Now().Add(-24 * time.Hour)
+		}
+		found, _ := provision.FindCreatedVMChecked(ctx, e.Cloud, projectID, vmName, since, a.Description)
+		if found != nil {
+			// If the receipt has no full CreatedBy record to preserve, refuse a
+			// different owner rather than overwriting the VM creator.
+			if a.CreatedBy == nil && a.Owner != "" && a.Owner != e.Maker().VMAccessOwner() {
+				return nil, clerrors.New(clerrors.CodeConfigInvalid,
+					i18n.T("a pending VM creation attempt in this folder belongs to another profile; the receipt was kept",
+						"незавершённая попытка создания ВМ в этой папке принадлежит другому профилю; квитанция сохранена"),
+					i18n.T("Select the original profile that started the deploy and run 'evo deploy' again.",
+						"Выберите исходный профиль, запустивший deploy, и повторите 'evo deploy'."))
+			}
+			return &pendingDeployMatch{attempt: a, vm: found}, nil
+		}
+	}
+	return nil, pendingDeployUnresolvedError(vmName, pendingAttempts[0])
+}
+
+func pendingDeployUnresolvedError(vmName string, a state.EngineDeployAttempt) error {
+	fipNoteEN, fipNoteRU := "", ""
+	if a.FloatingIPID != "" {
+		addr := firstNonEmpty(a.FloatingIP, a.FloatingIPID)
+		fipNoteEN = fmt.Sprintf(" (held floating IP %q, id %q)", addr, a.FloatingIPID)
+		fipNoteRU = fmt.Sprintf(" (удерживается floating IP %q, id %q)", addr, a.FloatingIPID)
+	}
+	return clerrors.New(clerrors.CodeVMProvisionFailed,
+		i18n.Tf("previous VM creation attempt for %s%s still has an unknown outcome; no new VM was requested",
+			"исход предыдущей попытки создания ВМ %s%s всё ещё неизвестен; новая ВМ не запрашивалась", vmName, i18n.T(fipNoteEN, fipNoteRU)),
+		i18n.T("Check the VM list ('evo vm list') and 'evo doctor' before retrying 'evo deploy'. If the VM was never created, inspect with 'evo cleanup receipts' and close the receipt explicitly with 'evo cleanup resolve'.",
+			"Проверьте список ВМ ('evo vm list') и 'evo doctor' перед повтором 'evo deploy'. Если ВМ так и не создалась, просмотрите квитанцию ('evo cleanup receipts') и закройте её явно через 'evo cleanup resolve'."))
+}
+
+func (e *Engine) reconciledDeployRecord(match *pendingDeployMatch, project *compose.Project, composeFile, region, flavor string) state.DeploymentRecord {
+	a := match.attempt
+	vm := match.vm
+	createdAt := a.StartedAt
+	if createdAt.IsZero() {
+		createdAt = vm.CreatedAt
+	}
+	if createdAt.IsZero() {
+		createdAt = time.Now()
+	}
+	creator := a.CreatedBy
+	if creator == nil {
+		creator = e.Maker()
+	}
+	status := "creating"
+	if provision.VMFailed(vm.Status) {
+		status = "error"
+	}
+	rec := state.DeploymentRecord{
+		ID:                vm.ID,
+		VMID:              vm.ID,
+		VMIP:              firstNonEmpty(vm.PublicIP, a.FloatingIP),
+		FloatingIPID:      a.FloatingIPID,
+		ProjectID:         a.ProjectID,
+		CreatedBy:         creator,
+		VMFlavor:          firstNonEmpty(a.VMFlavor, flavor),
+		Region:            firstNonEmpty(a.Region, region),
+		VMName:            firstNonEmpty(vm.Name, a.VMName),
+		ZoneName:          a.ZoneName,
+		FlavorName:        a.FlavorName,
+		SSHUser:           a.SSHUser,
+		SecurityGroupID:   a.SecurityGroupID,
+		SecurityGroupName: a.SecurityGroupName,
+		Status:            status,
+		ComposePath:       composePath(composeFile),
+		CreatedAt:         createdAt,
+		UpdatedAt:         time.Now(),
+	}
+	if project != nil {
+		rec.ComposeHash = project.Hash
+		rec.ExposedPorts = project.Ports
+	}
+	return rec
+}
+
+func (e *Engine) checkDeployRecordConflict(stateFile *state.File, rec state.DeploymentRecord, projectID string) error {
+	prior := stateFile.FindDeployment(rec.ID)
+	if prior == nil {
+		return nil
+	}
+	otherProject := prior.ProjectID != "" && projectscope.Canonical(prior.ProjectID) != projectscope.Canonical(projectID)
+	otherVM := prior.VMID != "" && prior.VMID != rec.VMID
+	protectedBinding := prior.VMAccessID(prior.ProjectID, prior.CreatedBy) != "" &&
+		(prior.ProjectID != rec.ProjectID || prior.Source != rec.Source || prior.VMID != rec.VMID)
+	if otherProject || otherVM || protectedBinding {
+		return e.deployRecordConflictError(rec.VMID)
+	}
+	return nil
+}
+
+func (e *Engine) deployRecordConflictError(vmID string) error {
+	return clerrors.New(clerrors.CodeVMProvisionFailed,
+		i18n.Tf("VM %q was created, but its deployment record could not be saved", "ВМ %q создана, но записать развёртывание не удалось", vmID),
+		i18n.T("Ask the server operator to reconcile the billed VM in the deployment state.", "Попросите оператора сервера сверить оплачиваемую ВМ с записями состояния."))
+}
+
+func (e *Engine) commitReconciledDeploy(stateFile *state.File, statePath string, rec state.DeploymentRecord, attempt state.EngineDeployAttempt) error {
+	if err := e.checkDeployRecordConflict(stateFile, rec, rec.ProjectID); err != nil {
+		return err
+	}
+	if !stateFile.TryUpsertDeployment(rec) {
+		return e.deployRecordConflictError(rec.VMID)
+	}
+	stateFile.ForgetDeployAttempt(attempt.Description)
+	if werr := state.Write(statePath, stateFile); werr != nil {
+		return clerrors.Wrap(clerrors.CodeVMProvisionFailed,
+			i18n.Tf("VM %q was created, but the state file could not be saved", "ВМ %q создана, но файл state не удалось сохранить", rec.VMID),
+			i18n.Tf("VM %q is running and billed. Delete it in the Cloud.ru console, or fix the state file problem and record it there.",
+				"ВМ %q работает и тарифицируется. Удалите её в консоли Cloud.ru или устраните проблему с файлом state и запишите ВМ туда.", rec.VMID),
+			e.deployStateError(werr))
+	}
+	return nil
+}
+
 // DeployAddressAsked is the question a deploy of this directory asks
 // before it reserves a floating IP: the address an earlier run asked for
 // with no answer is not listed now (floatingip.Settle) — nil when there is
@@ -787,69 +1023,6 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	}
 
 	vmName := e.deployVMName()
-	// Reconcile any unresolved earlier Engine.Deploy attempt for this VM before
-	// checking name collisions or sending a new create request.
-	if pendingAttempts := e.deployReadState(stateFile).PendingEngineDeployAttempts(projectID, vmName); len(pendingAttempts) > 0 {
-		var matched *provision.VM
-		var matchedAttempt state.EngineDeployAttempt
-		for _, a := range pendingAttempts {
-			since := a.StartedAt
-			if since.IsZero() {
-				since = time.Now().Add(-24 * time.Hour)
-			}
-			found, _ := provision.FindCreatedVMChecked(ctx, e.Cloud, projectID, vmName, since, a.Description)
-			if found != nil {
-				matched = found
-				matchedAttempt = a
-				break
-			}
-		}
-		if matched == nil {
-			return state.DeploymentRecord{}, clerrors.New(clerrors.CodeVMProvisionFailed,
-				i18n.Tf("previous VM creation attempt for %s still has an unknown outcome; no new VM was requested",
-					"исход предыдущей попытки создания ВМ %s всё ещё неизвестен; новая ВМ не запрашивалась", vmName),
-				i18n.T("Check the VM list ('evo vm list') before retrying 'evo deploy'.",
-					"Проверьте список ВМ ('evo vm list') перед повтором 'evo deploy'."))
-		}
-		stateFile.ForgetDeployAttempt(matchedAttempt.Description)
-		rec := state.DeploymentRecord{
-			ID:                matched.ID,
-			VMID:              matched.ID,
-			VMIP:              matched.PublicIP,
-			FloatingIPID:      matchedAttempt.FloatingIPID,
-			ProjectID:         projectID,
-			CreatedBy:         e.Maker(),
-			VMFlavor:          flavorName,
-			Region:            region,
-			VMName:            vmName,
-			ZoneName:          matchedAttempt.ZoneName,
-			FlavorName:        matchedAttempt.FlavorName,
-			SSHUser:           matchedAttempt.SSHUser,
-			SecurityGroupID:   matchedAttempt.SecurityGroupID,
-			SecurityGroupName: matchedAttempt.SecurityGroupName,
-			Status:            "creating",
-			ComposeHash:       project.Hash,
-			ComposePath:       composePath(opts.ComposeFile),
-			ExposedPorts:      project.Ports,
-			CreatedAt:         time.Now(),
-			UpdatedAt:         time.Now(),
-		}
-		if matched.Name != "" {
-			rec.VMName = matched.Name
-		}
-		if matchedAttempt.FloatingIP != "" && rec.VMIP == "" {
-			rec.VMIP = matchedAttempt.FloatingIP
-		}
-		stateFile.UpsertDeployment(rec)
-		if werr := state.Write(statePath, stateFile); werr != nil {
-			return rec, clerrors.Wrap(clerrors.CodeVMProvisionFailed,
-				i18n.Tf("VM %q was created, but the state file could not be saved", "ВМ %q создана, но файл state не удалось сохранить", matched.ID),
-				i18n.Tf("VM %q is running and billed. Delete it in the Cloud.ru console, or fix the state file problem and record it there.",
-					"ВМ %q работает и тарифицируется. Удалите её в консоли Cloud.ru или устраните проблему с файлом state и запишите ВМ туда.", matched.ID),
-				e.deployStateError(werr))
-		}
-		return rec, nil
-	}
 	// A VM of the project with this name, one this folder did not make, is
 	// refused here, before the question (FB170-2, D73): the create would
 	// get a 409 after the consent.
@@ -1037,38 +1210,34 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		return state.DeploymentRecord{}, createErr
 	}
 	if createErr != nil {
-		// The VM can exist although the call failed (HTTP 408, timeout, Ctrl-C,
-		// a lost answer). Reconcile by this attempt's marker before deciding
-		// whether to release the boot FIP or keep a recovery receipt.
-		var listErr error
-		vm, listErr = provision.FindCreatedVMChecked(ctx, e.Cloud, projectID, vmName, createStart, req.Description)
+		// The VM can exist although the call failed (HTTP 408, 5xx, timeout,
+		// Ctrl-C, a lost answer): an empty list does not prove the VM was not
+		// created. Reconcile by this attempt's marker; if not yet visible or
+		// unreadable, keep a recovery receipt and retain the boot FIP.
+		vm, _ = provision.FindCreatedVMChecked(ctx, e.Cloud, projectID, vmName, createStart, req.Description)
 		if vm == nil {
-			if provision.HTTPStatus(createErr) == http.StatusRequestTimeout || listErr != nil {
-				// Ownership of the VM and binding of the boot FIP are not
-				// established: keep a recovery receipt and do not release the IP.
-				var fipID, fipAddr string
-				if bootFIP != nil {
-					fipID, fipAddr = bootFIP.ID, bootFIP.IPAddress
-				}
-				stateFile.NoteEngineDeployAttempt(state.EngineDeployAttempt{
-					ProjectID:         projectID,
-					VMName:            vmName,
-					Description:       req.Description,
-					FloatingIPID:      fipID,
-					FloatingIP:        fipAddr,
-					SSHUser:           sshUser,
-					ZoneName:          network.ZoneName,
-					FlavorName:        flavorAPIName,
-					SecurityGroupID:   network.SecurityGroupID,
-					SecurityGroupName: network.SecurityGroup,
-					StartedAt:         createStart,
-				}, e.Maker())
-				if werr := state.Write(statePath, stateFile); werr != nil {
-					e.Printer.Warning(i18n.Tf("the state file could not be saved (%v)", "файл state не удалось сохранить (%v)", e.deployStateError(werr)))
-				}
-				return state.DeploymentRecord{}, createErr
+			var fipID, fipAddr string
+			if bootFIP != nil {
+				fipID, fipAddr = bootFIP.ID, bootFIP.IPAddress
 			}
-			_ = e.releaseBootFIP(bootFIP, projectID) // the warning is printed
+			stateFile.NoteEngineDeployAttempt(state.EngineDeployAttempt{
+				ProjectID:         projectID,
+				VMName:            vmName,
+				Description:       req.Description,
+				FloatingIPID:      fipID,
+				FloatingIP:        fipAddr,
+				SSHUser:           sshUser,
+				Region:            region,
+				VMFlavor:          flavorName,
+				ZoneName:          network.ZoneName,
+				FlavorName:        flavorAPIName,
+				SecurityGroupID:   network.SecurityGroupID,
+				SecurityGroupName: network.SecurityGroup,
+				StartedAt:         createStart,
+			}, e.Maker())
+			if werr := state.Write(statePath, stateFile); werr != nil {
+				e.Printer.Warning(i18n.Tf("the state file could not be saved (%v)", "файл state не удалось сохранить (%v)", e.deployStateError(werr)))
+			}
 			return state.DeploymentRecord{}, createErr
 		}
 	}
@@ -1109,12 +1278,12 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		rec.FloatingIPID = bootFIP.ID
 		rec.VMIP = bootFIP.IPAddress
 	}
-	if prior := stateFile.FindDeployment(rec.ID); e.DeploymentView != nil && prior != nil && projectscope.Canonical(prior.ProjectID) != projectscope.Canonical(projectID) {
-		return rec, clerrors.New(clerrors.CodeVMProvisionFailed,
-			i18n.Tf("VM %q was created, but its deployment record could not be saved", "ВМ %q создана, но записать развёртывание не удалось", vm.ID),
-			i18n.T("Ask the server operator to reconcile the billed VM in the deployment state.", "Попросите оператора сервера сверить оплачиваемую ВМ с записями состояния."))
+	if err := e.checkDeployRecordConflict(stateFile, rec, projectID); err != nil {
+		return rec, err
 	}
-	stateFile.UpsertDeployment(rec)
+	if !stateFile.TryUpsertDeployment(rec) {
+		return rec, e.deployRecordConflictError(vm.ID)
+	}
 	if err := state.Write(statePath, stateFile); err != nil {
 		// The VM exists and is billed; without its ID here nothing would
 		// point to it.

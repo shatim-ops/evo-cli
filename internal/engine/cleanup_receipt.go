@@ -287,6 +287,38 @@ func (e *Engine) receipts(sf *state.File, d *state.DeploymentRecord) ([]Floating
 	return out, nil
 }
 
+func makeDeployAttemptReceipt(a state.EngineDeployAttempt) FloatingIPReceipt {
+	r := FloatingIPReceipt{
+		Kind:         "deploy_attempt",
+		ProjectID:    a.ProjectID,
+		DeploymentID: a.Description,
+		VMName:       a.VMName,
+		Attempt:      a.Description,
+		AddressID:    a.FloatingIPID,
+		Address:      a.FloatingIP,
+		RequestedAt:  a.StartedAt,
+		index:        -1,
+	}
+	b, _ := json.Marshal([]any{r, a.Owner, a.CreatedBy})
+	sum := sha256.Sum256(b)
+	r.ReceiptID = hex.EncodeToString(sum[:])
+	r.Region = a.Region
+	return r
+}
+
+func (e *Engine) checkDeployAttemptOwner(a state.EngineDeployAttempt) error {
+	if e.Config.ProjectID == "" || a.ProjectID != e.Config.ProjectID {
+		return clerrors.New(clerrors.CodeConfigInvalid, i18n.T("Select the project and profile that own this receipt.", "Выберите проект и профиль этой квитанции."), "")
+	}
+	if a.CreatedBy != nil && a.CreatedBy.Other(e.Maker()) {
+		return clerrors.New(clerrors.CodeConfigInvalid, i18n.T("Select the project and profile that own this receipt.", "Выберите проект и профиль этой квитанции."), "")
+	}
+	if a.CreatedBy == nil && a.Owner != "" && a.Owner != e.Maker().VMAccessOwner() {
+		return clerrors.New(clerrors.CodeConfigInvalid, i18n.T("Select the project and profile that own this receipt.", "Выберите проект и профиль этой квитанции."), "")
+	}
+	return nil
+}
+
 // PendingFloatingIPReceipts is local. A CLI or MCP preview cannot clear a
 // receipt, or substitute a subsequent receipt with the same cloud name.
 func (e *Engine) PendingFloatingIPReceipts(deploymentID string) ([]FloatingIPReceipt, error) {
@@ -294,14 +326,39 @@ func (e *Engine) PendingFloatingIPReceipts(deploymentID string) ([]FloatingIPRec
 	if err != nil {
 		return nil, err
 	}
+	if deploymentID != "" {
+		for _, a := range sf.AllPendingEngineDeployAttempts() {
+			if a.Description == deploymentID {
+				if err := e.checkDeployAttemptOwner(a); err != nil {
+					return nil, err
+				}
+				return []FloatingIPReceipt{makeDeployAttemptReceipt(a)}, nil
+			}
+		}
+	}
+	var out []FloatingIPReceipt
 	rec, err := e.cleanupDeployment(sf, deploymentID)
 	if err != nil {
-		if deploymentID == "" && clerrors.Reason(err) == clerrors.CodeNotFound {
-			return []FloatingIPReceipt{}, nil
+		if deploymentID != "" || clerrors.Reason(err) != clerrors.CodeNotFound {
+			return nil, err
 		}
-		return nil, err
+	} else {
+		out, err = e.receipts(sf, rec)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return e.receipts(sf, rec)
+	if deploymentID == "" {
+		for _, a := range sf.AllPendingEngineDeployAttempts() {
+			if e.checkDeployAttemptOwner(a) == nil {
+				out = append(out, makeDeployAttemptReceipt(a))
+			}
+		}
+	}
+	if out == nil {
+		out = []FloatingIPReceipt{}
+	}
+	return out, nil
 }
 
 func invalidIPProof() error {
@@ -458,9 +515,97 @@ type ipReceiptSelection struct {
 	deployment *state.DeploymentRecord
 	receipt    *FloatingIPReceipt
 	mark       *state.LostFloatingIP
+	attempt    *state.EngineDeployAttempt
+}
+
+func (e *Engine) checkDeployAttemptProof(ctx context.Context, a state.EngineDeployAttempt, req FloatingIPReconciliation) error {
+	if req.Outcome == "released" && (a.FloatingIPID == "" || req.AddressID != a.FloatingIPID) {
+		return contradictoryIPProof()
+	}
+	if e.Auth == nil || e.Cloud == nil {
+		return clerrors.New(clerrors.CodeConfigInvalid,
+			i18n.T("Cloud credentials are needed to verify the project before closing this receipt.", "Для проверки проекта перед закрытием квитанции нужны учётные данные облака."), "")
+	}
+	tok, err := e.Auth.Token(ctx)
+	if err != nil {
+		return err
+	}
+	e.Cloud.SetToken(tok.Value)
+	retryHint := i18n.T("The receipt is still pending. Check access, the VM list and address binding, then retry 'evo cleanup resolve' with the same receipt.",
+		"Квитанция остаётся открытой. Сверьте доступ, список ВМ и привязку адреса, затем повторите 'evo cleanup resolve' с той же квитанцией.")
+	vms, err := e.Cloud.ListVMsInProject(ctx, a.ProjectID)
+	if err != nil {
+		return clerrors.Suffix(err, " "+retryHint)
+	}
+	for _, vm := range vms {
+		if vm == nil || vm.ID == "" {
+			return clerrors.New(clerrors.CodeAPIError,
+				i18n.T("A project VM entry has no ID. The VM inventory is incomplete.", "В списке ВМ проекта есть запись без ID. Сверка ВМ неполна."), retryHint)
+		}
+		if vm.CreationDescription == a.Description {
+			return contradictoryIPProof()
+		}
+	}
+	if a.FloatingIPID != "" {
+		ips, err := e.Cloud.ListFloatingIPs(ctx, a.ProjectID)
+		if err != nil {
+			return clerrors.Suffix(err, " "+retryHint)
+		}
+		for _, f := range ips {
+			if f == nil || f.ID == "" {
+				return clerrors.New(clerrors.CodeAPIError,
+					i18n.T("A project address entry has no ID. The address inventory is incomplete.", "В списке адресов проекта есть запись без ID. Сверка адресов неполна."), retryHint)
+			}
+			if f.ID == a.FloatingIPID {
+				if req.Outcome == "released" || f.Bound() {
+					return contradictoryIPProof()
+				}
+			}
+		}
+		if req.Outcome == "released" {
+			gone, err := floatingip.Gone(ctx, e.Cloud, a.FloatingIPID)
+			if err != nil {
+				return clerrors.Suffix(err, " "+retryHint)
+			}
+			if !gone {
+				return clerrors.New(clerrors.CodeAPIError,
+					i18n.T("The service still returns the address by its ID. Its release cannot be recorded.", "Сервис всё ещё возвращает адрес по его ID. Записать освобождение адреса нельзя."),
+					i18n.T("The receipt is still pending. Check the original operation.", "Квитанция остаётся незакрытой. Сверьте исходную операцию."))
+			}
+		} else {
+			f, err := e.Cloud.GetFloatingIP(ctx, a.FloatingIPID)
+			if err != nil && !floatingip.ServiceNotFound(err) {
+				return clerrors.Suffix(err, " "+retryHint)
+			}
+			if err == nil && f != nil && f.Bound() {
+				return contradictoryIPProof()
+			}
+		}
+	}
+	return ctx.Err()
 }
 
 func (e *Engine) selectIPReceipt(sf *state.File, req FloatingIPReconciliation) (*ipReceiptSelection, error) {
+	for _, a := range sf.AllPendingEngineDeployAttempts() {
+		if a.Description != req.DeploymentID {
+			continue
+		}
+		if err := e.checkDeployAttemptOwner(a); err != nil {
+			return nil, err
+		}
+		r := makeDeployAttemptReceipt(a)
+		if r.ReceiptID != req.ReceiptID {
+			return nil, noIPReceipt()
+		}
+		if err := req.CheckEvidence(&r); err != nil {
+			return nil, err
+		}
+		if req.EvidenceProjectID != "" && req.EvidenceProjectID != r.ProjectID {
+			return nil, clerrors.New(clerrors.CodeConfigInvalid, i18n.T("Confirm the exact project from the independent record and select that project.", "Подтвердите точный проект из независимой записи и выберите этот проект."), "")
+		}
+		cp := a
+		return &ipReceiptSelection{receipt: &r, attempt: &cp}, nil
+	}
 	d, err := e.cleanupDeployment(sf, req.DeploymentID)
 	if err != nil {
 		return nil, err
@@ -520,6 +665,16 @@ func (e *Engine) PreviewFloatingIPReconciliation(ctx context.Context, req Floati
 	if err != nil {
 		return nil, err
 	}
+	if sel.attempt != nil {
+		if req.Outcome == "released" && sel.receipt.AddressID != "" && sel.receipt.AddressID != req.AddressID {
+			return nil, clerrors.New(clerrors.CodeUsage, i18n.T("The supplied outcome or address ID conflicts with the receipt.",
+				"Указанный исход или ID адреса расходится с квитанцией."), i18n.T("Check the receipt and the independent evidence.", "Сверьте квитанцию и независимое свидетельство."))
+		}
+		if err := e.checkDeployAttemptProof(ctx, *sel.attempt, req); err != nil {
+			return nil, err
+		}
+		return sel.receipt, nil
+	}
 	if sel.receipt.AddressID != "" && sel.receipt.AddressID != req.AddressID {
 		return nil, clerrors.New(clerrors.CodeUsage, i18n.T("The supplied outcome or address ID conflicts with the receipt.",
 			"Указанный исход или ID адреса расходится с квитанцией."), i18n.T("Check the receipt and the independent evidence.", "Сверьте квитанцию и независимое свидетельство."))
@@ -553,6 +708,13 @@ func (e *Engine) ReconcileFloatingIP(ctx context.Context, req FloatingIPReconcil
 	sel, err := e.selectIPReceipt(sf, req)
 	if err != nil {
 		return err
+	}
+	if sel.attempt != nil {
+		if err := e.checkDeployAttemptProof(ctx, *sel.attempt, req); err != nil {
+			return err
+		}
+		sf.ForgetDeployAttempt(sel.attempt.Description)
+		return state.Write(path, sf)
 	}
 	d, selected, mark := sel.deployment, sel.receipt, sel.mark
 	if selected.ConflictsWithResolution && selected.AddressID != "" && (req.Outcome != "released" || req.AddressID != selected.AddressID) {

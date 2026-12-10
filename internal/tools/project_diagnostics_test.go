@@ -369,11 +369,14 @@ func TestDoctorVMAccessReceipts(t *testing.T) {
 					access = true
 				}
 				if c.Name == "pending operation" {
-					settled = c.Status == CheckOK && ref
+					settled = c.Status == CheckOK && ref != wantAccess
 				}
 			}
 			if failed == wantAccess || access != wantAccess || !settled {
 				t.Fatalf("unexpected VM access diagnostics: %s", raw)
+			}
+			if count := strings.Count(raw, "vm-access/"+ownerID+".txt"); count != 1 {
+				t.Fatalf("expected VM access path once, got %d in %s", count, raw)
 			}
 			if strings.Contains(raw, foreignID) || strings.Contains(raw, otherKeyID) || strings.Contains(raw, otherAllowedID) ||
 				!strings.Contains(raw, ownerID) || strings.Contains(raw, "private-receipt-name") != (mode == "unrestricted") {

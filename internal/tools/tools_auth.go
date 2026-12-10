@@ -502,8 +502,16 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 	sf, sfErr := state.Read(state.DefaultPath(root))
 	var accessSnap *pendingAccessSnap
 	shownPaths := map[string]bool{}
+	activePendingPaths := map[string]bool{}
 	if sfErr == nil {
 		accessSnap = &pendingAccessSnap{sf: sf, shown: shownPaths}
+		if activeProject != "" && defaultEngine != nil {
+			for _, a := range sf.PendingVMAccess(activeProject, defaultEngine.Maker(), "") {
+				if a.Path != "" {
+					activePendingPaths[a.Path] = true
+				}
+			}
+		}
 	}
 	pendingCheck := func(status, detail string) DoctorCheck {
 		return DoctorCheck{Name: "pending operation", Status: status, Detail: detail, Untrusted: []string{"detail"}}
@@ -543,9 +551,11 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		found, settled, id := s.checkPending(ctx, in, eng, recordedID)
 		if settled {
 			if accessSnap != nil {
-				// Settled pending operations are CheckOK (closed), while any
-				// remaining VM access receipt still deserves its own CheckWarn.
-				if ah := s.pendingAccessHintFrom(accessSnap.sf, in, eng, nil); ah != "" {
+				// Settled pending operations are CheckOK (closed). Receipts
+				// already queued for the active project's CheckWarn "VM access"
+				// check are emitted once there so the warning is preserved and
+				// the access path is never duplicated.
+				if ah := s.pendingAccessHintFrom(accessSnap.sf, in, eng, accessSnap.shown, activePendingPaths); ah != "" {
 					found += ah
 					hasAccessFile = true
 				}
@@ -588,6 +598,29 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 				Detail: i18n.Tf("floating IP %s for VM %s, requested %s, got no answer from the cloud and may be billed: check list_floating_ips for the name; the next deploy of the VM takes it if it is listed; whether to release it (release_floating_ip) — ask the person",
 					"floating IP %s для ВМ %s, запрошенный %s, не получил ответа облака и может тарифицироваться: проверьте 'evo vpc fips' по имени; следующий deploy этой ВМ возьмёт его, если он в списке; освобождать ли его ('evo vpc fip-release') — спросите человека",
 					m.Name, firstNonEmptyStr(m.VMID, m.VMName), m.RequestedAt.Local().Format("02.01.2006 15:04"))})
+		}
+		for _, a := range sf.AllPendingEngineDeployAttempts() {
+			if !s.admitRecordProject(a.ProjectID) {
+				continue
+			}
+			when := ""
+			if !a.StartedAt.IsZero() {
+				when = i18n.Tf(" (started %s)", " (запущена %s)", a.StartedAt.Local().Format("02.01.2006 15:04"))
+			}
+			fipPart := ""
+			if a.FloatingIPID != "" {
+				fipPart = i18n.Tf("; held floating IP %s (id %s) may still be billed",
+					"; удерживаемый floating IP %s (id %s) может тарифицироваться",
+					firstNonEmptyStr(a.FloatingIP, quoteCloud(a.FloatingIPID)), quoteCloud(a.FloatingIPID))
+			}
+			checks = append(checks, DoctorCheck{
+				Name:      "pending deploy attempt",
+				Status:    CheckWarn,
+				Untrusted: []string{"detail"},
+				Detail: i18n.Tf("deploy attempt %s for VM %s%s has an unknown outcome%s: check vm_list and list_floating_ips; if the VM exists, run deploy to adopt it; if the VM was never created, inspect with 'evo cleanup receipts' and close the receipt explicitly with 'evo cleanup resolve'",
+					"исход попытки deploy %s для ВМ %s%s неизвестен%s: проверьте 'evo vm list' и 'evo vpc fips'; если ВМ существует, повторите 'evo deploy', чтобы принять её; если ВМ не создалась, просмотрите квитанцию ('evo cleanup receipts') и закройте её явно через 'evo cleanup resolve'",
+					a.Description, quoteCloud(a.VMName), when, fipPart),
+			})
 		}
 	}
 	// A shared journal cannot attribute foreign files or retention statistics to a project.

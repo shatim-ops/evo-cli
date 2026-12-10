@@ -35,6 +35,7 @@ type accessAttempt struct {
 type deployAttempt struct {
 	ProjectID         string    `json:"project_id"`
 	Owner             string    `json:"owner,omitempty"`
+	CreatedBy         *Maker    `json:"created_by,omitempty"`
 	VMName            string    `json:"vm_name"`
 	PlanID            string    `json:"plan_id,omitempty"`
 	IntentID          string    `json:"intent_id,omitempty"`
@@ -42,6 +43,8 @@ type deployAttempt struct {
 	FloatingIPID      string    `json:"floating_ip_id,omitempty"`
 	FloatingIP        string    `json:"floating_ip,omitempty"`
 	SSHUser           string    `json:"ssh_user,omitempty"`
+	Region            string    `json:"region,omitempty"`
+	VMFlavor          string    `json:"vm_flavor,omitempty"`
 	ZoneName          string    `json:"zone_name,omitempty"`
 	FlavorName        string    `json:"flavor_name,omitempty"`
 	SecurityGroupID   string    `json:"security_group_id,omitempty"`
@@ -53,11 +56,15 @@ type deployAttempt struct {
 // retained for reconciliation after an unknown outcome such as HTTP 408.
 type EngineDeployAttempt struct {
 	ProjectID         string
+	Owner             string
+	CreatedBy         *Maker
 	VMName            string
 	Description       string
 	FloatingIPID      string
 	FloatingIP        string
 	SSHUser           string
+	Region            string
+	VMFlavor          string
 	ZoneName          string
 	FlavorName        string
 	SecurityGroupID   string
@@ -141,6 +148,14 @@ func (f *File) NoteDeployAttempt(project, name, planID, intentID, description st
 // ForgetDeployAttempt removes a deploy_apply attempt marker once its outcome is established.
 func (f *File) ForgetDeployAttempt(description string) { delete(f.pendingDeploy, description) }
 
+func cloneMaker(m *Maker) *Maker {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	return &cp
+}
+
 // NoteEngineDeployAttempt records an unresolved Engine.Deploy VM create attempt
 // together with any reserved boot floating IP so a later deploy reconciles by
 // attempt marker instead of creating a duplicate VM or releasing an attached IP.
@@ -151,19 +166,49 @@ func (f *File) NoteEngineDeployAttempt(a EngineDeployAttempt, maker *Maker) {
 	if f.pendingDeploy == nil {
 		f.pendingDeploy = map[string]deployAttempt{}
 	}
+	if maker == nil {
+		maker = a.CreatedBy
+	}
+	owner := a.Owner
+	if owner == "" {
+		owner = maker.VMAccessOwner()
+	}
 	f.pendingDeploy[a.Description] = deployAttempt{
 		ProjectID:         a.ProjectID,
-		Owner:             maker.VMAccessOwner(),
+		Owner:             owner,
+		CreatedBy:         cloneMaker(maker),
 		VMName:            a.VMName,
 		Description:       a.Description,
 		FloatingIPID:      a.FloatingIPID,
 		FloatingIP:        a.FloatingIP,
 		SSHUser:           a.SSHUser,
+		Region:            a.Region,
+		VMFlavor:          a.VMFlavor,
 		ZoneName:          a.ZoneName,
 		FlavorName:        a.FlavorName,
 		SecurityGroupID:   a.SecurityGroupID,
 		SecurityGroupName: a.SecurityGroupName,
 		StartedAt:         a.StartedAt,
+	}
+}
+
+func engineDeployAttemptFrom(d deployAttempt) EngineDeployAttempt {
+	return EngineDeployAttempt{
+		ProjectID:         d.ProjectID,
+		Owner:             d.Owner,
+		CreatedBy:         cloneMaker(d.CreatedBy),
+		VMName:            d.VMName,
+		Description:       d.Description,
+		FloatingIPID:      d.FloatingIPID,
+		FloatingIP:        d.FloatingIP,
+		SSHUser:           d.SSHUser,
+		Region:            d.Region,
+		VMFlavor:          d.VMFlavor,
+		ZoneName:          d.ZoneName,
+		FlavorName:        d.FlavorName,
+		SecurityGroupID:   d.SecurityGroupID,
+		SecurityGroupName: d.SecurityGroupName,
+		StartedAt:         d.StartedAt,
 	}
 }
 
@@ -178,21 +223,34 @@ func (f *File) PendingEngineDeployAttempts(project, vmName string) []EngineDeplo
 		if d.PlanID != "" || d.Description == "" || d.ProjectID != project || d.VMName != vmName {
 			continue
 		}
-		out = append(out, EngineDeployAttempt{
-			ProjectID:         d.ProjectID,
-			VMName:            d.VMName,
-			Description:       d.Description,
-			FloatingIPID:      d.FloatingIPID,
-			FloatingIP:        d.FloatingIP,
-			SSHUser:           d.SSHUser,
-			ZoneName:          d.ZoneName,
-			FlavorName:        d.FlavorName,
-			SecurityGroupID:   d.SecurityGroupID,
-			SecurityGroupName: d.SecurityGroupName,
-			StartedAt:         d.StartedAt,
-		})
+		out = append(out, engineDeployAttemptFrom(d))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Description < out[j].Description })
+	return out
+}
+
+// AllPendingEngineDeployAttempts returns all unresolved Engine.Deploy attempts
+// recorded in this state file (those without a deploy_apply plan_id).
+func (f *File) AllPendingEngineDeployAttempts() []EngineDeployAttempt {
+	if f == nil {
+		return nil
+	}
+	var out []EngineDeployAttempt
+	for _, d := range f.pendingDeploy {
+		if d.PlanID != "" || d.Description == "" {
+			continue
+		}
+		out = append(out, engineDeployAttemptFrom(d))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ProjectID != out[j].ProjectID {
+			return out[i].ProjectID < out[j].ProjectID
+		}
+		if out[i].VMName != out[j].VMName {
+			return out[i].VMName < out[j].VMName
+		}
+		return out[i].Description < out[j].Description
+	})
 	return out
 }
 
