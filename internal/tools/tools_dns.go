@@ -409,10 +409,11 @@ func (s *Registry) dnsZoneLinked(ctx context.Context, zone map[string]any) error
 	linked := make([]string, 0, len(raw))
 	for _, v := range raw {
 		vid := fmt.Sprint(v)
+		qvid := quoteCloud(vid)
 		if n := names[vid]; n != "" {
-			vid = quoteCloud(n) + " (" + vid + ")"
+			qvid = quoteCloud(n) + " (" + qvid + ")"
 		}
-		linked = append(linked, vid)
+		linked = append(linked, qvid)
 	}
 	return clierrors.New(clierrors.CodeUsage,
 		i18n.Tf("DNS zone %v is linked to VPC %s: Cloud.ru does not delete a zone with links",

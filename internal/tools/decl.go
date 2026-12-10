@@ -500,7 +500,7 @@ var decls = map[string]Decl{
 	// The names of the fields a manifest of stack_plan has and its type
 	// does not: the caller's text, which a manifest a cloned repository
 	// brings may write (D108; «Риск», 186, У8).
-	"stack_plan": {Untrusted: untrustedAnswer{fields: []string{"unknown_fields", "error", "vm", "s3"}}},
+	"stack_plan": {Untrusted: untrustedAnswer{fields: []string{"unknown_fields", "error", "vm", "s3", "existing_jobs"}}},
 	// The steps of the job in the question of stack_apply: the names and
 	// the values of a manifest, the caller's text a cloned repository may
 	// bring, as stack_plan's. The job's error and the details of its steps

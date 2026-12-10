@@ -215,6 +215,30 @@ def variants(s):
     return [s]
 
 
+def scalar_id_schema(schema):
+    """Whether schema describes a scalar id a create receipt can read (string or integer)."""
+    if not isinstance(schema, dict):
+        return False
+    t = schema.get("type")
+    if isinstance(t, list):
+        non_null = [x for x in t if x != "null"]
+        return bool(non_null) and all(x in ("string", "integer") for x in non_null)
+    if t in ("string", "integer"):
+        return True
+    if t is not None:
+        return False
+    alts = schema.get("oneOf") or schema.get("anyOf")
+    if alts:
+        return all(scalar_id_schema(a) for a in alts)
+    parts = schema.get("allOf")
+    if parts:
+        return any(scalar_id_schema(p) for p in parts) and all(
+            not isinstance(p, dict) or p.get("type") in (None, "string", "integer")
+            for p in parts
+        )
+    return False
+
+
 def walk(schema, dotted):
     """Follow `a.b[].c` through a schema; return the leaf schema or None.
 
@@ -546,10 +570,16 @@ def check_request(spec, req):
         fields = set(schema_fields(ss)) if ss else set()
         top = {f for f in fields if "." not in f and "[" not in f}
         leaf = path.rstrip("/").rsplit("/", 1)[-1]
+        leaf_id = leaf + ".id"
         named = (
             "id" in top
             or (len(top) == 1 and next(iter(top)) + ".id" in fields)
-            or (leaf in top and leaf + ".id" in fields and leaf + ".id" in (req.get("reads") or []))
+            or (
+                leaf in top
+                and leaf_id in fields
+                and leaf_id in (req.get("reads") or [])
+                and scalar_id_schema(walk(ss, leaf_id))
+            )
         )
         if re.search(r"/\{[^}]+\}/action$", path):
             add("error", "create-answer-no-id",

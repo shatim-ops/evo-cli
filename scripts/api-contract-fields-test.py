@@ -380,7 +380,8 @@ class CreateAnswer(unittest.TestCase):
 
     def test_wrapped_leaf_object_with_read_id_is_named(self):
         # A response with both parent and created objects names what it made
-        # when evo explicitly reads <leaf>.id (e.g. POST /v2/version reading version.id).
+        # when evo explicitly reads <leaf>.id (e.g. POST /v2/version reading version.id)
+        # and the schema types <leaf>.id as a scalar id (integer or string).
         self.requests = [{"method": "POST", "path": "/v1/version", "creates": ["thing_create"], "body": ["name"], "reads": ["version.id"]}]
         rc, lines = self.run_check()
         self.assertEqual(rc, 0, lines)
@@ -390,6 +391,32 @@ class CreateAnswer(unittest.TestCase):
         rc, lines = self.run_check()
         self.assertEqual(rc, 1, lines)
         self.assertEqual(len(lines), 1, lines)
+
+    def test_wrapped_leaf_object_id_schema_types(self):
+        # Only compatible scalar types (integer, string) satisfy <leaf>.id;
+        # object, boolean and array must fail with create-answer-no-id.
+        self.requests = [{"method": "POST", "path": "/v1/version", "creates": ["thing_create"], "body": ["name"], "reads": ["version.id"]}]
+        spec_path = os.path.join(self.dir, "specs", "svc", "api.yaml")
+        cases = [
+            ("{type: integer}", 0),
+            ("{type: string}", 0),
+            ("{type: object}", 1),
+            ("{type: object, properties: {value: {type: string}}}", 1),
+            ("{type: boolean}", 1),
+            ("{type: array, items: {type: integer}}", 1),
+        ]
+        for id_schema, want_rc in cases:
+            with self.subTest(id_schema=id_schema):
+                spec = CREATE_SPEC.replace("id: {type: integer}", "id: " + id_schema)
+                with open(spec_path, "w") as f:
+                    f.write(spec)
+                rc, lines = self.run_check()
+                self.assertEqual(rc, want_rc, (id_schema, lines))
+                if want_rc == 0:
+                    self.assertEqual(lines, [], id_schema)
+                else:
+                    self.assertEqual(len(lines), 1, (id_schema, lines))
+                    self.assertIn("create-answer-no-id", lines[0])
 
 
 CONSOLE_SPEC = """

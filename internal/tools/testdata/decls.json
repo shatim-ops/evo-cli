@@ -1050,7 +1050,7 @@
     "untrusted": "{fields:[resources] whole:false own:[] workload:false deep:false}"
   },
   "stack_plan": {
-    "untrusted": "{fields:[unknown_fields error vm s3] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[unknown_fields error vm s3 existing_jobs] whole:false own:[] workload:false deep:false}"
   },
   "stack_status": {
     "side_effects": "advances the running stack: its next steps create the resources approved in stack_apply; on a --read-only server only shows it",

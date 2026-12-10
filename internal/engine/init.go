@@ -147,9 +147,9 @@ func (e *Engine) Init(ctx context.Context, opts InitOptions) error {
 		_, err := confirm.Ask(ctx, confirm.Preview{Action: "init",
 			Summary: i18n.Tf("create %s", "создать %s", opts.Path),
 			Lines: []string{
-				i18n.Tf("zone: %s (%s)", "зона: %s (%s)", zone.Name, strconv.Quote(zone.ID)),
-				i18n.Tf("image: %s (%s)", "образ: %s (%s)", image.Name, strconv.Quote(image.ID)),
-				i18n.Tf("project: %s", "проект: %s", project),
+				i18n.Tf("zone: %s (%s)", "зона: %s (%s)", PreviewText(zone.Name), strconv.Quote(zone.ID)),
+				i18n.Tf("image: %s (%s)", "образ: %s (%s)", PreviewText(image.Name), strconv.Quote(image.ID)),
+				i18n.Tf("project: %s", "проект: %s", PreviewText(project)),
 			}}, e.confirmOptions(false, true, true))
 		return err
 	}
@@ -392,7 +392,7 @@ func (e *Engine) choose(ctx context.Context, interactive bool, what string, opti
 	w := e.Printer.ErrWriter()
 	fmt.Fprintf(w, "%s:\n", what)
 	for i, o := range options {
-		fmt.Fprintf(w, "  %d) %s\n", i+1, o)
+		fmt.Fprintf(w, "  %d) %s\n", i+1, PreviewText(o))
 	}
 	fmt.Fprint(w, i18n.T("Choose [1]: ", "Выберите [1]: "))
 	answer, err := confirm.ReadLine(ctx)

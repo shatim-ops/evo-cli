@@ -2691,14 +2691,14 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		}
 		if s.projectBound {
 			return i18n.Tf(" The state file could not be saved. Check VM %s by ID with vm_get and ask the operator to recover its state before retrying.",
-				" Не удалось сохранить состояние. Проверьте ВМ %s по ID через vm_get и попросите оператора восстановить запись перед повтором.", vmID)
+				" Не удалось сохранить состояние. Проверьте ВМ %s по ID через vm_get и попросите оператора восстановить запись перед повтором.", quoteCloud(vmID))
 		}
 		if recorded, _ := recordedVM(statePath, vmID); recorded {
 			return i18n.Tf(" WARNING: the state file could not be updated (%v); an earlier record for VM %s remains in the state and may lack its final status, IP or opened ports; whether and when to delete it (by its id, or in the Cloud.ru console) — ask the person.",
 				" Не удалось обновить файл состояния (%v). В файле состояния осталась прежняя запись о ВМ %s без итогового статуса, IP или открытых портов. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, quoteCloud(vmID))
 		}
 		return i18n.Tf(" WARNING: the state file could not be saved (%v), so VM %s is NOT in the state and destroy will not find it by this folder; whether and when to delete it (by its id, or in the Cloud.ru console) — ask the person.",
-			" Не удалось сохранить файл состояния (%v). Запись о ВМ %s отсутствует, поэтому destroy из этой папки её не найдёт. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, vmID)
+			" Не удалось сохранить файл состояния (%v). Запись о ВМ %s отсутствует, поэтому destroy из этой папки её не найдёт. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, quoteCloud(vmID))
 	}
 
 	vm := adopted
@@ -2843,8 +2843,8 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			msg := i18n.T(
 				fmt.Sprintf("VM %[1]s created but did not become active within %[2]s; it is still being created and is billed%[3]s — check it with vm_get; whether to delete it (destroy vm_id %[1]s) — ask the person; to wait longer, set CLOUDRU_TIMEOUT (seconds).%[4]s",
 					quoteCloud(vm.ID), pollTimeout, saved, notInState(vm.ID, serr)),
-				fmt.Sprintf("ВМ %s не стала активной за %s. Создание продолжается, ВМ оплачивается%s. Проверьте её через evo vm get. Спросите человека, нужно ли удалить ВМ (evo vm delete %s). Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%s",
-					quoteCloud(vm.ID), pollTimeout, saved, shellQuoteCLI(vm.ID), notInState(vm.ID, serr)))
+				fmt.Sprintf("ВМ %s не стала активной за %s. Создание продолжается, ВМ оплачивается%s. Проверьте её через evo vm get. Спросите человека, нужно ли %s. Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%s",
+					quoteCloud(vm.ID), pollTimeout, saved, vmDeleteHintRU(vm.ID), notInState(vm.ID, serr)))
 			return errAnswer(stderrors.New(msg), leftFields(map[string]any{"status": "timeout"})), true
 		case <-wait.C():
 			wait.Show()
@@ -3013,14 +3013,23 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				return errAnswer(stderrors.New(i18n.T(
 					fmt.Sprintf("VM %[1]s entered state %[2]s. Check it and ask the person whether to delete it (destroy vm_id %[1]s).%[3]s%[4]s",
 						quoteCloud(vm.ID), quoteCloud(vmStatus), fipNote, notInState(vm.ID, serr)),
-					fmt.Sprintf("ВМ %s перешла в состояние %s. Проверьте её и спросите человека, удалять ли ВМ (evo vm delete %s).%s%s",
-						quoteCloud(vm.ID), quoteCloud(vmStatus), shellQuoteCLI(vm.ID), fipNote, notInState(vm.ID, serr)))),
+					fmt.Sprintf("ВМ %s перешла в состояние %s. Проверьте её и спросите человека, нужно ли %s.%s%s",
+						quoteCloud(vm.ID), quoteCloud(vmStatus), vmDeleteHintRU(vm.ID), fipNote, notInState(vm.ID, serr)))),
 					leftFields(map[string]any{"floating_ip_id": fipID})), true
 			}
 		case <-ctx.Done():
 			return interrupted("")
 		}
 	}
+}
+
+// vmDeleteHintRU returns a copyable Russian CLI delete hint when id can be
+// passed verbatim in single quotes, or a safe discovery hint otherwise.
+func vmDeleteHintRU(id string) string {
+	if q, ok := shellQuoteCLI(id); ok {
+		return "удалить ВМ (evo vm delete " + q + ")"
+	}
+	return "удалить ВМ (ID содержит непечатаемые символы — найдите ВМ через evo vm list или в консоли Cloud.ru)"
 }
 
 // vmLeftNote is the next step for the person at the CLI (Caller.Progress)
@@ -3461,10 +3470,14 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		ids := make([]string, 0, len(byName))
 		for _, v := range byName {
 			cands = append(cands, map[string]any{"id": v.ID, "zone": vmZone(v), "status": v.Status})
-			ids = append(ids, fmt.Sprintf("%s (zone %s)", quoteCloud(v.ID), firstNonEmptyStr(vmZone(v), "unknown")))
+			zone := "unknown"
+			if z := vmZone(v); z != "" {
+				zone = quoteCloud(z)
+			}
+			ids = append(ids, fmt.Sprintf("%s (zone %s)", quoteCloud(v.ID), zone))
 		}
 		return answered(errAnswer(clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("%d VMs in this project are named %s: %s; nothing was deleted", "в проекте %d ВМ с именем %s: %s; ничего не удалено", len(byName), name, strings.Join(ids, ", ")),
+			i18n.Tf("%d VMs in this project are named %s: %s; nothing was deleted", "в проекте %d ВМ с именем %s: %s; ничего не удалено", len(byName), quoteCloud(name), strings.Join(ids, ", ")),
 			i18n.T("Pass the VM to delete by vm_id (evo vm delete <vm_id>).", "Укажите удаляемую ВМ по vm_id (evo vm delete <vm_id>).")),
 			map[string]any{"candidates": cands}), true), nil
 	}
@@ -3712,14 +3725,10 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	}
 	if left := eng.OpenLeft(ctx, projectID, target.ID, groupIDs, engine.ClosingRules(rulesPlanned)); left != nil {
 		preview["open_to_internet_left"] = left
-		// Before the call for approval: a part of what is approved.
-		fact := upperFirst(strings.Join(left.Lines(), "; ")) + ". "
-		ask := i18n.T("Get the user's approval", "Получите согласие")
-		if at := strings.Index(previewMsg, ask); at >= 0 {
-			previewMsg = previewMsg[:at] + fact + previewMsg[at:]
-		} else {
-			previewMsg = fact + previewMsg
-		}
+		// Before the call for approval: assembled from distinct parts so a
+		// cloud VM name matching the prompt phrase cannot split the quote.
+		fact := upperFirst(strings.Join(left.Lines(), "; ")) + "."
+		previewMsg = destroyTargetMessage(target, alreadyGone, fact)
 		preview["message"] = previewMsg
 	}
 	preview["provenance"] = engine.ProvenanceOf(engine.ProvenanceVM, target.ID, target.CreatedAt, nil, sf, readErr)
@@ -4145,19 +4154,25 @@ func vmZone(v *provision.VM) string {
 	return v.ZoneID()
 }
 
-// addrLabel is "203.0.113.5 (fip-id)", or whichever of the two is known.
+// addrLabel is "203.0.113.5 ("fip-id")", or whichever of the two is known,
+// escaping untrusted cloud values in human-readable text.
 func addrLabel(ip, id string) string {
+	if ip != "" {
+		ip = engine.PreviewText(ip)
+	}
+	if id != "" {
+		id = quoteCloud(id)
+	}
 	if ip == "" || id == "" {
 		return ip + id
 	}
 	return ip + " (" + id + ")"
 }
 
-// destroyTargetPreview is the preview of destroy vm_id=/name=:
-// the VM it deletes, the floating IP it releases or keeps and the port
-// rules evo opened for it (release audit, R-04). The person approving sees
-// which VM goes, not only an instruction.
-func destroyTargetMessage(target *provision.VM, alreadyGone bool) string {
+// destroyTargetSummary describes the VM destroy targets without the approval
+// prompt, so warnings such as open_to_internet_left can be placed between the
+// target summary and the approval prompt without searching the cloud VM name.
+func destroyTargetSummary(target *provision.VM, alreadyGone bool) string {
 	// The name and the zone are the cloud's: quoted on one line in evo's
 	// words, as the target beside them is marked (#2427, #2463).
 	label := quoteCloud(target.ID)
@@ -4168,15 +4183,30 @@ func destroyTargetMessage(target *provision.VM, alreadyGone bool) string {
 		label += i18n.T(" in zone ", " в зоне ") + quoteCloud(z)
 	}
 	if alreadyGone {
-		return i18n.Tf("VM %s is recorded here but is no longer in the cloud: destroy cleans up its local record and releases what is listed below. "+
-			"Get the user's approval, then call again with confirmed=true.",
-			"ВМ %s записана здесь, но в облаке её уже нет: destroy удаляет её локальную запись и освобождает перечисленное ниже. "+
-				"Получите согласие пользователя, затем вызовите снова с confirmed=true.", quoteCloud(target.ID))
+		return i18n.Tf("VM %s is recorded here but is no longer in the cloud: destroy cleans up its local record and releases what is listed below.",
+			"ВМ %s записана здесь, но в облаке её уже нет: destroy удаляет её локальную запись и освобождает перечисленное ниже.", quoteCloud(target.ID))
 	}
-	return i18n.Tf("destroy permanently deletes VM %s and all data on its disks (irreversible). "+
-		"Get the user's approval, then call again with confirmed=true.",
-		"destroy безвозвратно удаляет ВМ %s и все данные на её дисках. "+
-			"Получите согласие пользователя, затем вызовите снова с confirmed=true.", label)
+	return i18n.Tf("destroy permanently deletes VM %s and all data on its disks (irreversible).",
+		"destroy безвозвратно удаляет ВМ %s и все данные на её дисках.", label)
+}
+
+func destroyApprovalPrompt() string {
+	return i18n.T("Get the user's approval, then call again with confirmed=true.",
+		"Получите согласие пользователя, затем вызовите снова с confirmed=true.")
+}
+
+// destroyTargetMessage assembles the target summary, any extra warnings (such
+// as open_to_internet_left), and the approval prompt as distinct parts.
+func destroyTargetMessage(target *provision.VM, alreadyGone bool, extra ...string) string {
+	parts := make([]string, 0, len(extra)+2)
+	parts = append(parts, destroyTargetSummary(target, alreadyGone))
+	for _, e := range extra {
+		if e != "" {
+			parts = append(parts, e)
+		}
+	}
+	parts = append(parts, destroyApprovalPrompt())
+	return strings.Join(parts, " ")
 }
 
 func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID string, releaseIP, hasFIP bool,
@@ -4191,7 +4221,7 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	switch {
 	case keptFIP != "":
 		fip = i18n.Tf("will be kept: %s — %s (call with release_ip=true to release it)",
-			"будет сохранён: %s — %s (чтобы освободить, вызовите с release_ip=true, в команде — --release-ip)", keptFIP, keptWhy)
+			"будет сохранён: %s — %s (чтобы освободить, вызовите с release_ip=true, в команде — --release-ip)", engine.PreviewText(keptFIP), keptWhy)
 	case hasFIP && releaseIP:
 		// Future tense: the preview is before consent; "released:" read as
 		// already done (G130-36). The answer after confirmed=true still says

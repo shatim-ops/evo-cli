@@ -655,7 +655,7 @@ func PickVMFlavor(flavors []*provision.Flavor, want string) (string, error) {
 func flavorNotFound(ref string, flavors []*provision.Flavor) error {
 	names := make([]string, len(flavors))
 	for i, f := range flavors {
-		names[i] = f.Name + " (" + strconv.Quote(f.ID) + ")"
+		names[i] = strconv.Quote(f.Name) + " (" + strconv.Quote(f.ID) + ")"
 	}
 	return clerrors.New(clerrors.CodeNotFound,
 		i18n.Tf("flavor %q not found. Available: %s", "flavor %q не найден. Есть: %s", ref, strings.Join(names, ", ")),
@@ -681,25 +681,39 @@ func isUUID(s string) bool {
 	return true
 }
 
-// shellQuoteCLI single-quotes s for safe copy-paste into a POSIX shell command,
-// escaping non-printable runes so untrusted cloud values stay on one line.
-func shellQuoteCLI(s string) string {
+// shellQuoteCLI returns s single-quoted for safe copy-paste into a POSIX shell
+// when s is a non-empty, valid UTF-8, single-line printable value (so the shell
+// passes s verbatim without expansion or loss). Otherwise it returns ("", false),
+// signaling callers to show a diagnostic representation and a safe target
+// selection path instead of a broken copyable command.
+func shellQuoteCLI(s string) (string, bool) {
+	if s == "" || !utf8.ValidString(s) {
+		return "", false
+	}
 	var b strings.Builder
 	b.Grow(len(s) + 2)
 	b.WriteByte('\'')
 	for _, r := range s {
-		switch {
-		case r == '\'':
-			b.WriteString(`'\''`)
-		case !strconv.IsPrint(r):
-			q := strconv.QuoteRune(r)
-			b.WriteString(q[1 : len(q)-1])
-		default:
-			b.WriteRune(r)
+		if r == utf8.RuneError || !strconv.IsPrint(r) || unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return "", false
 		}
+		if r == '\'' {
+			b.WriteString(`'\''`)
+			continue
+		}
+		b.WriteRune(r)
 	}
 	b.WriteByte('\'')
-	return b.String()
+	return b.String(), true
+}
+
+func vmGetTimeoutHint(id string) string {
+	if q, ok := shellQuoteCLI(id); ok {
+		return i18n.Tf("Check the VM with evo vm get %s or in the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
+			"Проверьте ВМ: evo vm get %s или консоль Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", q)
+	}
+	return i18n.Tf("VM ID %s contains non-printable characters, so no copyable command is shown: find the VM in evo vm list or the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
+		"ID ВМ %s содержит непечатаемые символы, поэтому готовая команда не подставлена: найдите ВМ через evo vm list или в консоли Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", strconv.Quote(id))
 }
 
 func contains(list []string, s string) bool {

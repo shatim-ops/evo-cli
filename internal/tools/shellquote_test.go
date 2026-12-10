@@ -7,7 +7,6 @@ package tools
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,79 +19,105 @@ import (
 
 func TestShellQuoteCLI(t *testing.T) {
 	cases := []struct {
-		in   string
-		want string
+		in     string
+		want   string
+		wantOK bool
 	}{
-		{"cl-1", "'cl-1'"},
-		{"$(id)", "'$(id)'"},
-		{"`id`", "'`id`'"},
-		{"a'$(id)", `'a'\''$(id)'`},
-		{"cl-1\nrm -rf /", `'cl-1\nrm -rf /'`},
-		{"cl-1\x1b[31m", `'cl-1\x1b[31m'`},
+		{"00000000-0000-4000-8000-000000000001", "'00000000-0000-4000-8000-000000000001'", true},
+		{"cl-1", "'cl-1'", true},
+		{"id;seg", "'id;seg'", true},
+		{"$(token)", "'$(token)'", true},
+		{"`token`", "'`token`'", true},
+		{"a'$(token);b", `'a'\''$(token);b'`, true},
+		{"cl-1\nline-2", "", false},
+		{"cl-1\rline-2", "", false},
+		{"cl-1\x1b[31m", "", false},
+		{"cl-1\u202e", "", false},
+		{"", "", false},
+		{"cl-\xff", "", false},
 	}
 	for _, tc := range cases {
-		if got := shellQuoteCLI(tc.in); got != tc.want {
-			t.Errorf("shellQuoteCLI(%q) = %q, want %q", tc.in, got, tc.want)
+		got, ok := shellQuoteCLI(tc.in)
+		if ok != tc.wantOK || got != tc.want {
+			t.Errorf("shellQuoteCLI(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.wantOK)
 		}
 	}
 }
 
 func TestProvision_RU_CLIHintsSingleQuoteShellMetacharacters(t *testing.T) {
-	const hostileID = "$(id)"
-	const singleQuoted = "'$(id)'"
-	const doubleQuoted = `"$(id)"`
+	const (
+		validUUID  = "00000000-0000-4000-8000-000000000001"
+		specialID  = "a'$(token);b"
+		nonPrintID = "vm-1\nline-2\r\x1b[31m"
+	)
 
 	i18n.SetLang(i18n.RU)
 	t.Cleanup(func() { i18n.SetLang(i18n.EN) })
 
-	t.Run("timeout", func(t *testing.T) {
-		cloud := &progressCloud{states: []string{"creating"}, id: hostileID}
-		text, isErr, _, _ := provisionRun(t, context.Background(), cloud, false, output.ModeText, 15*time.Millisecond,
-			map[string]any{"name": "web", "confirmed": true})
-		if !isErr {
-			t.Fatalf("expected timeout error, got: %s", text)
+	for _, phase := range []struct {
+		name    string
+		state   string
+		timeout time.Duration
+	}{
+		{"timeout", "creating", 15 * time.Millisecond},
+		{"failed_state", "error", time.Second},
+	} {
+		for _, id := range []string{validUUID, specialID, nonPrintID} {
+			t.Run(phase.name+"/"+id, func(t *testing.T) {
+				cloud := &progressCloud{states: []string{phase.state}, id: id}
+				text, isErr, _, _ := provisionRun(t, context.Background(), cloud, false, output.ModeText, phase.timeout,
+					map[string]any{"name": "web", "confirmed": true})
+				if !isErr {
+					t.Fatalf("expected error, got: %s", text)
+				}
+				var m map[string]any
+				if err := json.Unmarshal([]byte(text), &m); err != nil {
+					t.Fatalf("unmarshal: %v (%s)", err, text)
+				}
+				msg, _ := m["error"].(string)
+				for _, raw := range []string{"\n", "\r", "\x1b"} {
+					if strings.Contains(msg, raw) {
+						t.Errorf("error contains raw %q: %q", raw, msg)
+					}
+				}
+				if !strings.Contains(msg, "ВМ "+quoteCloud(id)) {
+					t.Errorf("prose VM id should remain quoteCloud: %q", msg)
+				}
+				if q, ok := shellQuoteCLI(id); ok {
+					if !strings.Contains(msg, "evo vm delete "+q) {
+						t.Errorf("CLI command should single-quote id: %q", msg)
+					}
+					if strings.Contains(msg, "evo vm delete "+quoteCloud(id)) {
+						t.Errorf("CLI command must not double-quote id: %q", msg)
+					}
+				} else {
+					if strings.Contains(msg, "evo vm delete") {
+						t.Errorf("non-printable ID must not emit broken delete command: %q", msg)
+					}
+					if !strings.Contains(msg, "evo vm list") {
+						t.Errorf("non-printable ID should guide to evo vm list: %q", msg)
+					}
+				}
+			})
 		}
-		var m map[string]any
-		if err := json.Unmarshal([]byte(text), &m); err != nil {
-			t.Fatalf("unmarshal: %v (%s)", err, text)
-		}
-		msg, _ := m["error"].(string)
-		if !strings.Contains(msg, "ВМ "+doubleQuoted) {
-			t.Errorf("prose VM id should remain quoteCloud: %q", msg)
-		}
-		if !strings.Contains(msg, "evo vm delete "+singleQuoted) || strings.Contains(msg, "evo vm delete "+doubleQuoted) {
-			t.Errorf("CLI command should single-quote hostile id: %q", msg)
-		}
-	})
-
-	t.Run("failed_state", func(t *testing.T) {
-		cloud := &progressCloud{states: []string{"error"}, id: hostileID}
-		text, isErr, _, _ := provisionRun(t, context.Background(), cloud, false, output.ModeText, time.Second,
-			map[string]any{"name": "web", "confirmed": true})
-		if !isErr {
-			t.Fatalf("expected failed-state error, got: %s", text)
-		}
-		var m map[string]any
-		if err := json.Unmarshal([]byte(text), &m); err != nil {
-			t.Fatalf("unmarshal: %v (%s)", err, text)
-		}
-		msg, _ := m["error"].(string)
-		if !strings.Contains(msg, "ВМ "+doubleQuoted) {
-			t.Errorf("prose VM id should remain quoteCloud: %q", msg)
-		}
-		if !strings.Contains(msg, "evo vm delete "+singleQuoted) || strings.Contains(msg, "evo vm delete "+doubleQuoted) {
-			t.Errorf("CLI command should single-quote hostile id: %q", msg)
-		}
-	})
+	}
 }
 
-type k8sHostileIDAPI struct{ raAPI }
+type k8sCustomIDAPI struct {
+	raAPI
+	resourceID string
+}
 
-func (f *k8sHostileIDAPI) RoundTrip(r *http.Request) (*http.Response, error) {
+func (f *k8sCustomIDAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.Method == http.MethodPost && r.URL.Path == "/v3/clusters" {
+		body, _ := json.Marshal(map[string]any{
+			"id":         "op-1",
+			"resourceId": f.resourceID,
+			"done":       false,
+		})
 		rec := httptest.NewRecorder()
 		rec.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(rec, `{"id":"op-1","resourceId":"$(id)","done":false}`)
+		_, _ = rec.Write(body)
 		return rec.Result(), nil
 	}
 	return f.raAPI.RoundTrip(r)
@@ -102,21 +127,78 @@ func TestK8sCreate_RU_NoteSingleQuotesShellMetacharacters(t *testing.T) {
 	i18n.SetLang(i18n.RU)
 	t.Cleanup(func() { i18n.SetLang(i18n.EN) })
 
-	f := &k8sHostileIDAPI{}
-	r := raRegistry(t, f, raCloud{subnets: raSubnets()}, nil)
-	m, text, isErr := callNamed(t, r, "k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1", "confirmed": true})
-	if isErr {
-		t.Fatalf("k8s_create failed: %s", text)
+	for _, tc := range []struct {
+		name string
+		id   string
+	}{
+		{"uuid", "00000000-0000-4000-8000-000000000001"},
+		{"metachar", "a'$(token);b"},
+		{"non_printable", "cl-1\nline-2\r\x1b[31m"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &k8sCustomIDAPI{resourceID: tc.id}
+			r := raRegistry(t, f, raCloud{subnets: raSubnets()}, nil)
+			m, text, isErr := callNamed(t, r, "k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1", "confirmed": true})
+			if isErr {
+				t.Fatalf("k8s_create failed: %s", text)
+			}
+			note, _ := m["note"].(string)
+			for _, raw := range []string{"\n", "\r", "\x1b"} {
+				if strings.Contains(note, raw) {
+					t.Errorf("note contains raw %q: %q", raw, note)
+				}
+			}
+			if q, ok := shellQuoteCLI(tc.id); ok {
+				for _, want := range []string{"evo k8s get " + q, "evo k8s kubeconfig " + q} {
+					if !strings.Contains(note, want) {
+						t.Errorf("note = %q, want %q", note, want)
+					}
+				}
+				for _, bad := range []string{"evo k8s get " + quoteCloud(tc.id), "evo k8s kubeconfig " + quoteCloud(tc.id)} {
+					if strings.Contains(note, bad) {
+						t.Errorf("note = %q, must not contain %q", note, bad)
+					}
+				}
+			} else {
+				if strings.Contains(note, "evo k8s get ") || strings.Contains(note, "evo k8s kubeconfig ") {
+					t.Errorf("non-printable ID must not emit broken k8s commands: %q", note)
+				}
+				if !strings.Contains(note, quoteCloud(tc.id)) || !strings.Contains(note, "evo k8s list") {
+					t.Errorf("note should show diagnostic ID and evo k8s list: %q", note)
+				}
+			}
+		})
 	}
-	note, _ := m["note"].(string)
-	for _, want := range []string{"evo k8s get '$(id)'", "evo k8s kubeconfig '$(id)'"} {
-		if !strings.Contains(note, want) {
-			t.Errorf("note = %q, want %q", note, want)
+}
+
+func TestDBaaSCreate_RU_HintsSingleQuoteAndRejectNonPrintable(t *testing.T) {
+	const (
+		validUUID  = "00000000-0000-4000-8000-000000000001"
+		specialID  = "a'$(token);b"
+		nonPrintID = "op-1\nline-2\r\x1b[31m"
+	)
+	for _, svc := range []string{"kafka", "redis", "pg"} {
+		if got := cliOpHintRU(svc, validUUID); got != "Ход: evo "+svc+" operation '"+validUUID+"'" {
+			t.Errorf("cliOpHintRU(%s, uuid) = %q", svc, got)
+		}
+		if got := cliOpHintRU(svc, specialID); got != `Ход: evo `+svc+` operation 'a'\''$(token);b'` {
+			t.Errorf("cliOpHintRU(%s, special) = %q", svc, got)
+		}
+		gotNP := cliOpHintRU(svc, nonPrintID)
+		if strings.Contains(gotNP, "evo "+svc+" operation") || !strings.Contains(gotNP, quoteCloud(nonPrintID)) || !strings.Contains(gotNP, "evo "+svc+" list") {
+			t.Errorf("cliOpHintRU(%s, non-printable) = %q", svc, gotNP)
 		}
 	}
-	for _, bad := range []string{`evo k8s get "$(id)"`, `evo k8s kubeconfig "$(id)"`} {
-		if strings.Contains(note, bad) {
-			t.Errorf("note = %q, must not contain %q", note, bad)
+	for _, svc := range []string{"kafka", "redis"} {
+		if got := clusterReadRU(svc, validUUID); got != "затем evo "+svc+" get '"+validUUID+"'" {
+			t.Errorf("clusterReadRU(%s, uuid) = %q", svc, got)
+		}
+		if got := clusterReadRU(svc, specialID); got != `затем evo `+svc+` get 'a'\''$(token);b'` {
+			t.Errorf("clusterReadRU(%s, special) = %q", svc, got)
+		}
+		gotNP := clusterReadRU(svc, nonPrintID)
+		if strings.Contains(gotNP, "evo "+svc+" get") || !strings.Contains(gotNP, quoteCloud(nonPrintID)) || !strings.Contains(gotNP, "evo "+svc+" list") {
+			t.Errorf("clusterReadRU(%s, non-printable) = %q", svc, gotNP)
 		}
 	}
 }

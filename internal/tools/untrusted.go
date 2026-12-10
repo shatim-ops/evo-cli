@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // quoteCloud is a value the cloud gave — a resource's name — as evo's own
@@ -22,25 +24,30 @@ import (
 // 1.2.1, П9; TestUntrustedNames_OneLineInText).
 func quoteCloud(s string) string { return strconv.Quote(s) }
 
-// shellQuoteCLI single-quotes s for safe copy-paste into a POSIX shell command,
-// escaping non-printable runes so untrusted cloud values stay on one line.
-func shellQuoteCLI(s string) string {
+// shellQuoteCLI returns s single-quoted for safe copy-paste into a POSIX shell
+// when s is a non-empty, valid UTF-8, single-line printable value (so the shell
+// passes s verbatim without expansion or loss). Otherwise it returns ("", false),
+// signaling callers to show a diagnostic representation and a safe target
+// selection path instead of a broken copyable command.
+func shellQuoteCLI(s string) (string, bool) {
+	if s == "" || !utf8.ValidString(s) {
+		return "", false
+	}
 	var b strings.Builder
 	b.Grow(len(s) + 2)
 	b.WriteByte('\'')
 	for _, r := range s {
-		switch {
-		case r == '\'':
-			b.WriteString(`'\''`)
-		case !strconv.IsPrint(r):
-			q := strconv.QuoteRune(r)
-			b.WriteString(q[1 : len(q)-1])
-		default:
-			b.WriteRune(r)
+		if r == utf8.RuneError || !strconv.IsPrint(r) || unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return "", false
 		}
+		if r == '\'' {
+			b.WriteString(`'\''`)
+			continue
+		}
+		b.WriteRune(r)
 	}
 	b.WriteByte('\'')
-	return b.String()
+	return b.String(), true
 }
 
 // untrustedAnswer declares what of a tool's answer evo did not write.

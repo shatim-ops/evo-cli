@@ -7,6 +7,7 @@ package engine
 import (
 	"context"
 	stderrors "errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -19,49 +20,93 @@ import (
 
 func TestShellQuoteCLI(t *testing.T) {
 	cases := []struct {
-		in   string
-		want string
+		in     string
+		want   string
+		wantOK bool
 	}{
-		{"vm-1", "'vm-1'"},
-		{"$(id)", "'$(id)'"},
-		{"`id`", "'`id`'"},
-		{"a'$(id)", `'a'\''$(id)'`},
-		{"vm-1\nrm -rf /", `'vm-1\nrm -rf /'`},
-		{"vm-1\x1b[31m", `'vm-1\x1b[31m'`},
+		{"00000000-0000-4000-8000-000000000001", "'00000000-0000-4000-8000-000000000001'", true},
+		{"vm-1", "'vm-1'", true},
+		{"id;seg", "'id;seg'", true},
+		{"$(token)", "'$(token)'", true},
+		{"`token`", "'`token`'", true},
+		{"a'$(token);b", `'a'\''$(token);b'`, true},
+		{"vm-1\nline-2", "", false},
+		{"vm-1\rline-2", "", false},
+		{"vm-1\x1b[31m", "", false},
+		{"vm-1\u202e", "", false},
+		{"", "", false},
+		{"vm-\xff", "", false},
 	}
 	for _, tc := range cases {
-		if got := shellQuoteCLI(tc.in); got != tc.want {
-			t.Errorf("shellQuoteCLI(%q) = %q, want %q", tc.in, got, tc.want)
+		got, ok := shellQuoteCLI(tc.in)
+		if ok != tc.wantOK || got != tc.want {
+			t.Errorf("shellQuoteCLI(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.wantOK)
 		}
 	}
 }
 
 func TestCLIHintCommands_SingleQuoteShellMetacharacters(t *testing.T) {
-	const hostileID = "$(id)"
-	const singleQuoted = "'$(id)'"
-	const doubleQuoted = `"$(id)"`
+	const (
+		validUUID  = "00000000-0000-4000-8000-000000000001"
+		specialID  = "a'$(token);b"
+		nonPrintID = "vm-1\nline-2\r\x1b[31m"
+		singleUUID = "'00000000-0000-4000-8000-000000000001'"
+		singleSpec = `'a'\''$(token);b'`
+		doubleSpec = `"a'$(token);b"`
+	)
 
 	t.Run("AdoptedVM", func(t *testing.T) {
-		recorded := time.Now()
-		rec := state.DeploymentRecord{ID: hostileID, VMID: hostileID, CreatedAt: recorded}
-		vm := &provision.VM{ID: hostileID, CreatedAt: recorded.Add(-24 * time.Hour)}
-
 		i18n.SetLang(i18n.RU)
 		t.Cleanup(func() { i18n.SetLang(i18n.EN) })
-		err := AdoptedVM(rec, vm)
-		var ce *clerrors.CLIError
-		if !stderrors.As(err, &ce) {
-			t.Fatalf("AdoptedVM = %v, want CLIError", err)
+		recorded := time.Now()
+
+		for _, tc := range []struct {
+			name    string
+			id      string
+			wantCmd string
+			badCmd  string
+		}{
+			{"uuid", validUUID, "evo vm delete " + singleUUID, ""},
+			{"metachar", specialID, "evo vm delete " + singleSpec, "evo vm delete " + doubleSpec},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := state.DeploymentRecord{ID: tc.id, VMID: tc.id, CreatedAt: recorded}
+				vm := &provision.VM{ID: tc.id, CreatedAt: recorded.Add(-24 * time.Hour)}
+				var ce *clerrors.CLIError
+				if err := AdoptedVM(rec, vm); !stderrors.As(err, &ce) {
+					t.Fatalf("AdoptedVM = %v, want CLIError", err)
+				}
+				if !strings.Contains(ce.Message, strconv.Quote(tc.id)) {
+					t.Errorf("prose message should keep strconv.Quote: %q", ce.Message)
+				}
+				if !strings.Contains(ce.Hint, tc.wantCmd) {
+					t.Errorf("RU hint = %q, want %q", ce.Hint, tc.wantCmd)
+				}
+				if tc.badCmd != "" && strings.Contains(ce.Hint, tc.badCmd) {
+					t.Errorf("RU hint must not contain %q: %q", tc.badCmd, ce.Hint)
+				}
+			})
 		}
-		if !strings.Contains(ce.Message, doubleQuoted) {
-			t.Errorf("prose message should keep strconv.Quote: %q", ce.Message)
-		}
-		if !strings.Contains(ce.Hint, "evo vm delete "+singleQuoted) {
-			t.Errorf("RU hint should single-quote CLI arg: %q", ce.Hint)
-		}
-		if strings.Contains(ce.Hint, "evo vm delete "+doubleQuoted) {
-			t.Errorf("RU hint must not double-quote CLI arg: %q", ce.Hint)
-		}
+
+		t.Run("non_printable", func(t *testing.T) {
+			rec := state.DeploymentRecord{ID: nonPrintID, VMID: nonPrintID, CreatedAt: recorded}
+			vm := &provision.VM{ID: nonPrintID, CreatedAt: recorded.Add(-24 * time.Hour)}
+			var ce *clerrors.CLIError
+			if err := AdoptedVM(rec, vm); !stderrors.As(err, &ce) {
+				t.Fatalf("AdoptedVM = %v, want CLIError", err)
+			}
+			for _, raw := range []string{"\n", "\r", "\x1b"} {
+				if strings.Contains(ce.Hint, raw) {
+					t.Errorf("hint contains raw %q: %q", raw, ce.Hint)
+				}
+			}
+			if strings.Contains(ce.Hint, "evo vm delete") {
+				t.Errorf("non-printable ID must not emit broken delete command: %q", ce.Hint)
+			}
+			if !strings.Contains(ce.Hint, strconv.Quote(nonPrintID)) || !strings.Contains(ce.Hint, "evo vm list") {
+				t.Errorf("hint should show diagnostic ID and evo vm list: %q", ce.Hint)
+			}
+		})
 	})
 
 	t.Run("vmStopped_and_inTransit", func(t *testing.T) {
@@ -69,31 +114,68 @@ func TestCLIHintCommands_SingleQuoteShellMetacharacters(t *testing.T) {
 			i18n.SetLang(lang)
 			t.Cleanup(func() { i18n.SetLang(i18n.EN) })
 
+			for _, tc := range []struct {
+				name       string
+				id         string
+				wantQuoted string
+				badQuoted  string
+			}{
+				{"uuid", validUUID, singleUUID, ""},
+				{"metachar", specialID, singleSpec, doubleSpec},
+			} {
+				eng, _, _ := stoppedEngine(t, vmIn("stopped"))
+				rec := &state.DeploymentRecord{VMID: tc.id}
+				_, err := eng.vmStopped(context.Background(), rec, clerrors.CodeSSHTimeout)
+				var ce *clerrors.CLIError
+				if !stderrors.As(err, &ce) {
+					t.Fatalf("%s/%s vmStopped = %v, want CLIError", lang, tc.name, err)
+				}
+				if !strings.Contains(ce.Message, strconv.Quote(tc.id)) {
+					t.Errorf("%s/%s vmStopped message should keep strconv.Quote: %q", lang, tc.name, ce.Message)
+				}
+				if !strings.Contains(ce.Hint, "evo vm start "+tc.wantQuoted) {
+					t.Errorf("%s/%s vmStopped hint = %q, want evo vm start %s", lang, tc.name, ce.Hint, tc.wantQuoted)
+				}
+				if tc.badQuoted != "" && strings.Contains(ce.Hint, "evo vm start "+tc.badQuoted) {
+					t.Errorf("%s/%s vmStopped hint must not double-quote: %q", lang, tc.name, ce.Hint)
+				}
+
+				base := clerrors.New(clerrors.CodeSSHTimeout, "ssh failed", "")
+				terr := inTransit(base, rec, "starting")
+				ce = nil
+				if !stderrors.As(terr, &ce) {
+					t.Fatalf("%s/%s inTransit = %v, want CLIError", lang, tc.name, terr)
+				}
+				if !strings.Contains(ce.Message, strconv.Quote(tc.id)) {
+					t.Errorf("%s/%s inTransit message should keep strconv.Quote: %q", lang, tc.name, ce.Message)
+				}
+				if !strings.Contains(ce.Hint, "evo vm get "+tc.wantQuoted) {
+					t.Errorf("%s/%s inTransit hint = %q, want evo vm get %s", lang, tc.name, ce.Hint, tc.wantQuoted)
+				}
+				if tc.badQuoted != "" && strings.Contains(ce.Hint, "evo vm get "+tc.badQuoted) {
+					t.Errorf("%s/%s inTransit hint must not double-quote: %q", lang, tc.name, ce.Hint)
+				}
+			}
+
+			// Non-printable ID falls back to diagnostic quote + evo vm list.
 			eng, _, _ := stoppedEngine(t, vmIn("stopped"))
-			rec := &state.DeploymentRecord{VMID: hostileID}
+			rec := &state.DeploymentRecord{VMID: nonPrintID}
 			_, err := eng.vmStopped(context.Background(), rec, clerrors.CodeSSHTimeout)
 			var ce *clerrors.CLIError
 			if !stderrors.As(err, &ce) {
-				t.Fatalf("%s vmStopped = %v, want CLIError", lang, err)
+				t.Fatalf("%s non-printable vmStopped = %v, want CLIError", lang, err)
 			}
-			if !strings.Contains(ce.Message, doubleQuoted) {
-				t.Errorf("%s vmStopped message should keep strconv.Quote: %q", lang, ce.Message)
+			if strings.Contains(ce.Hint, "evo vm start") || !strings.Contains(ce.Hint, strconv.Quote(nonPrintID)) || !strings.Contains(ce.Hint, "evo vm list") {
+				t.Errorf("%s non-printable vmStopped hint = %q", lang, ce.Hint)
 			}
-			if !strings.Contains(ce.Hint, "evo vm start "+singleQuoted) || strings.Contains(ce.Hint, "evo vm start "+doubleQuoted) {
-				t.Errorf("%s vmStopped hint = %q, want single-quoted evo vm start", lang, ce.Hint)
-			}
-
 			base := clerrors.New(clerrors.CodeSSHTimeout, "ssh failed", "")
 			terr := inTransit(base, rec, "starting")
 			ce = nil
 			if !stderrors.As(terr, &ce) {
-				t.Fatalf("%s inTransit = %v, want CLIError", lang, terr)
+				t.Fatalf("%s non-printable inTransit = %v, want CLIError", lang, terr)
 			}
-			if !strings.Contains(ce.Message, doubleQuoted) {
-				t.Errorf("%s inTransit message should keep strconv.Quote: %q", lang, ce.Message)
-			}
-			if !strings.Contains(ce.Hint, "evo vm get "+singleQuoted) || strings.Contains(ce.Hint, "evo vm get "+doubleQuoted) {
-				t.Errorf("%s inTransit hint = %q, want single-quoted evo vm get", lang, ce.Hint)
+			if strings.Contains(ce.Hint, "evo vm get") || !strings.Contains(ce.Hint, strconv.Quote(nonPrintID)) || !strings.Contains(ce.Hint, "evo vm list") {
+				t.Errorf("%s non-printable inTransit hint = %q", lang, ce.Hint)
 			}
 		}
 	})
@@ -103,26 +185,37 @@ func TestCLIHintCommands_SingleQuoteShellMetacharacters(t *testing.T) {
 			i18n.SetLang(lang)
 			t.Cleanup(func() { i18n.SetLang(i18n.EN) })
 
-			cloud := &mockCloudAPI{
-				getVMFn: func(_ context.Context, id string) (*provision.VM, error) {
-					return &provision.VM{ID: id, Status: "creating"}, nil
-				},
-			}
-			eng, dir := newTestEngine(t, cloud, newMockDeployer())
-			eng.Timings.VMPollTimeout = 10 * time.Millisecond
-			eng.Timings.VMPollInterval = 2 * time.Millisecond
-			rec := &state.DeploymentRecord{ID: hostileID, VMID: hostileID, Status: "creating"}
-			sf := &state.File{Version: 1}
-			err := eng.awaitCreated(context.Background(), rec, sf, state.DefaultPath(dir))
-			var ce *clerrors.CLIError
-			if !stderrors.As(err, &ce) {
-				t.Fatalf("%s awaitCreated = %v, want CLIError", lang, err)
-			}
-			if !strings.Contains(ce.Message, doubleQuoted) {
-				t.Errorf("%s awaitCreated message should keep strconv.Quote: %q", lang, ce.Message)
-			}
-			if !strings.Contains(ce.Hint, "evo vm get "+singleQuoted) || strings.Contains(ce.Hint, "evo vm get "+doubleQuoted) {
-				t.Errorf("%s awaitCreated hint = %q, want single-quoted evo vm get", lang, ce.Hint)
+			for _, id := range []string{validUUID, specialID, nonPrintID} {
+				cloud := &mockCloudAPI{
+					getVMFn: func(_ context.Context, vmID string) (*provision.VM, error) {
+						return &provision.VM{ID: vmID, Status: "creating"}, nil
+					},
+				}
+				eng, dir := newTestEngine(t, cloud, newMockDeployer())
+				eng.Timings.VMPollTimeout = 10 * time.Millisecond
+				eng.Timings.VMPollInterval = 2 * time.Millisecond
+				rec := &state.DeploymentRecord{ID: id, VMID: id, Status: "creating"}
+				sf := &state.File{Version: 1}
+				err := eng.awaitCreated(context.Background(), rec, sf, state.DefaultPath(dir))
+				var ce *clerrors.CLIError
+				if !stderrors.As(err, &ce) {
+					t.Fatalf("%s awaitCreated(%q) = %v, want CLIError", lang, id, err)
+				}
+				if !strings.Contains(ce.Message, strconv.Quote(id)) {
+					t.Errorf("%s awaitCreated message should keep strconv.Quote: %q", lang, ce.Message)
+				}
+				if q, ok := shellQuoteCLI(id); ok {
+					if !strings.Contains(ce.Hint, "evo vm get "+q) {
+						t.Errorf("%s awaitCreated hint = %q, want evo vm get %s", lang, ce.Hint, q)
+					}
+					if strings.Contains(ce.Hint, "evo vm get "+strconv.Quote(id)) {
+						t.Errorf("%s awaitCreated hint must not double-quote: %q", lang, ce.Hint)
+					}
+				} else {
+					if strings.Contains(ce.Hint, "evo vm get") || !strings.Contains(ce.Hint, strconv.Quote(id)) || !strings.Contains(ce.Hint, "evo vm list") {
+						t.Errorf("%s non-printable awaitCreated hint = %q", lang, ce.Hint)
+					}
+				}
 			}
 		}
 	})

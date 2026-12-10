@@ -28,7 +28,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -352,7 +351,7 @@ func FindResourcefulJobs(name, excludeID string, admit ...func(string) bool) []O
 		var res []string
 		for _, st := range j.Steps {
 			if st.ResourceID != "" {
-				res = append(res, st.Key+"="+strconv.Quote(st.ResourceID))
+				res = append(res, orphanResource(st.Key, st.ResourceID))
 			}
 		}
 		if len(res) > 0 {
@@ -360,6 +359,18 @@ func FindResourcefulJobs(name, excludeID string, admit ...func(string) bool) []O
 		}
 	}
 	return out
+}
+
+// orphanResource formats a machine-readable "step=resource_id" entry for
+// OrphanRef.Resources, preserving the raw cloud resource ID for JSON
+// compatibility (marked in stack_plan's _untrusted; CLI tables sanitize cells).
+func orphanResource(stepKey, resourceID string) string {
+	var b strings.Builder
+	b.Grow(len(stepKey) + 1 + len(resourceID))
+	b.WriteString(stepKey)
+	b.WriteByte('=')
+	b.WriteString(resourceID)
+	return b.String()
 }
 
 // MayHaveCreated reports whether the step may have made its resource: it

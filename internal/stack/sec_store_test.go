@@ -5,6 +5,7 @@
 package stack
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -183,5 +184,37 @@ func TestLoadJobRejectsSymlink(t *testing.T) {
 	}
 	if got, err := LoadJob(job.ID); err == nil || got != nil {
 		t.Fatal("loaded job through a symlink")
+	}
+}
+
+func TestFindResourcefulJobs_PreservesRawResourceIDInJSON(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	const vpcID = "00000000-0000-4000-8000-000000000001"
+	j := Plan(Manifest{Name: "compat", VPC: &VPCSpec{Name: "v"}})
+	j.Status = "done"
+	j.Steps[0].Status = "done"
+	j.Steps[0].ResourceID = vpcID
+	if err := j.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	orphans := FindResourcefulJobs("compat", "")
+	if len(orphans) != 1 {
+		t.Fatalf("FindResourcefulJobs = %+v, want 1 orphan", orphans)
+	}
+	raw, err := json.Marshal(orphans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded []OrphanRef
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	want := "vpc=" + vpcID
+	if len(decoded) != 1 || len(decoded[0].Resources) != 1 || decoded[0].Resources[0] != want {
+		t.Fatalf("decoded resources = %q, want %q", decoded[0].Resources, want)
 	}
 }

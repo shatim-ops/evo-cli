@@ -556,13 +556,13 @@ func (s *Registry) planPgCreate(ctx context.Context, args map[string]any) (*Plan
 			"operation_id": op.ID,
 			"created":      willCreate,
 			"note": i18n.T("Cluster creation is async (~minutes). Poll pg_operation(operation_id) until done=true; then pg_list/pg_get for status READY.",
-				fmt.Sprintf("Кластер создаётся асинхронно (несколько минут). Ход: evo pg operation %s — до done=true; затем evo pg list или evo pg get — до статуса READY.", quoteCloud(op.ID))),
+				fmt.Sprintf("Кластер создаётся асинхронно (несколько минут). %s — до done=true; затем evo pg list или evo pg get — до статуса READY.", cliOpHintRU("pg", op.ID))),
 		}
 		if op.ResourceID != "" {
 			out["cluster_id"] = op.ResourceID // release audit re-run, N-07
 		} else {
 			out["note"] = i18n.T("Cluster creation is async (~minutes). Poll pg_operation(operation_id) until done=true; pg_list shows the cluster's id by its name, then pg_get for status READY.",
-				fmt.Sprintf("Кластер создаётся асинхронно (несколько минут). Ход: evo pg operation %s — до done=true; id кластера по имени покажет evo pg list, затем evo pg get <id> — до статуса READY.", quoteCloud(op.ID)))
+				fmt.Sprintf("Кластер создаётся асинхронно (несколько минут). %s — до done=true; id кластера по имени покажет evo pg list, затем evo pg get <id> — до статуса READY.", cliOpHintRU("pg", op.ID)))
 		}
 		s.goingOn(ctx, out, "pg_operation", op.ID, op.ResourceID, nil)
 		return toJSON(out), false
