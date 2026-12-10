@@ -204,12 +204,12 @@ func run(args []string) int {
 		flagJSON, flagVerbose, flagNoColor, flagYes, flagDryRun = false, false, false, false, false
 		flagProfile, flagProjectID, flagRegion = "", "", ""
 	}()
-	// Migrate before commands read their profiles. Skip migration when
-	// manual intent close is unsupported on this OS (Windows) so the refusal
-	// makes zero filesystem modifications even with a legacy cloudru-vm dir.
+	// Migrate before commands read their profiles. Skip migration for
+	// `evo intent close` so unsupported platforms, flag/non-interactive
+	// refusals, and cancellations before consent never modify legacy files.
 	var migration string
 	var migrationErr error
-	if !(manualCloseSupported() != nil && isIntentCloseCommand(rootCmd, args)) {
+	if !isIntentCloseCommand(rootCmd, args) {
 		migration, migrationErr = config.MigrateLegacyDir()
 	}
 	reportMigration := func(cmd *cobra.Command, parseFailed bool) {

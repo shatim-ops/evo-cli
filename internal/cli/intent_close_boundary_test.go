@@ -20,12 +20,11 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
-	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
-// R-86: even a server that can change cloud resources offers no tool
+// R-86 (D121): even a server that can change cloud resources offers no tool
 // to dismiss a local record of an interrupted operation.
-func TestContract_ManualIntentCloseIsAbsentFromMCP(t *testing.T) {
+func TestContract_ManualIntentCloseIsAbsentFromMCP_D121(t *testing.T) {
 	w, _ := withJSONWorld(t)
 	rec, err := intent.Open(intent.Dir(w.dir), intent.Intent{Tool: "redis_create", Name: "pending", Ended: true, Sent: true})
 	if err != nil {
@@ -38,7 +37,7 @@ func TestContract_ManualIntentCloseIsAbsentFromMCP(t *testing.T) {
 	}
 	prior := w.rt.extra
 	w.rt.extra = func(r *http.Request) (*http.Response, error) {
-		t.Errorf("unexpected cloud request: %s %s", r.Method, r.URL.Path)
+		t.Errorf("D121: unexpected cloud request: %s %s", r.Method, r.URL.Path)
 		return prior(r)
 	}
 	servers := parityServers(t)
@@ -53,28 +52,28 @@ func TestContract_ManualIntentCloseIsAbsentFromMCP(t *testing.T) {
 			}
 			listed, names := call("tools/list", map[string]any{})
 			if listed.rpcErr != "" || !slices.Contains(names, "redis_list") {
-				t.Fatalf("invalid inventory: %s (%d tools)", listed.rpcErr, len(names))
+				t.Fatalf("D121: invalid inventory: %s (%d tools)", listed.rpcErr, len(names))
 			}
 			for _, name := range []string{"intent_close", "doctor_close_intent"} {
 				if slices.Contains(names, name) {
-					t.Errorf("tools/list exposed %s", name)
+					t.Errorf("D121: tools/list exposed %s", name)
 				}
 				answer, _ := call("tools/call", map[string]any{"name": name, "arguments": map[string]any{"id": rec.ID, "confirmed": true}})
 				if answer.rpcErr != "Unknown tool: "+name {
-					t.Errorf("call of %s: %+v", name, answer)
+					t.Errorf("D121: call of %s: %+v", name, answer)
 				}
 			}
 			after, err := os.ReadFile(path)
 			if err != nil || !bytes.Equal(before, after) {
-				t.Errorf("intent changed over %s: %v", surface, err)
+				t.Errorf("D121: intent changed over %s: %v", surface, err)
 			}
 		})
 	}
 }
 
-// The diagnostic decision applies only in its own folder and profile. Legacy
-// readers, write guards and history still see the original unknown outcome.
-func TestContract_ManualReviewPreservesHistoryAndGuards(t *testing.T) {
+// D121: the diagnostic decision applies only in its own folder and profile.
+// Legacy readers, write guards and history still see the original unknown outcome.
+func TestContract_ManualReviewPreservesHistoryAndGuards_D121(t *testing.T) {
 	w, _ := withJSONWorld(t)
 	t.Setenv("CLOUDRU_KEY_ID", "")
 	t.Setenv("CLOUDRU_SECRET", "")
@@ -98,7 +97,7 @@ func TestContract_ManualReviewPreservesHistoryAndGuards(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		code, out, stderr := runCLI(t, "", "intent", "close", rec.ID, "--json")
 		if code != clerrors.ExitAuth {
-			t.Fatalf("Windows exit code = %d, want %d (out=%q stderr=%q)", code, clerrors.ExitAuth, out, stderr)
+			t.Fatalf("D121: Windows exit code = %d, want %d (out=%q stderr=%q)", code, clerrors.ExitAuth, out, stderr)
 		}
 		var payload struct {
 			Error struct {
@@ -107,20 +106,20 @@ func TestContract_ManualReviewPreservesHistoryAndGuards(t *testing.T) {
 			} `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(stderr), &payload); err != nil {
-			t.Fatalf("invalid JSON error: %v (%q)", err, stderr)
+			t.Fatalf("D121: invalid JSON error: %v (%q)", err, stderr)
 		}
 		if payload.Error.Reason != clerrors.CodeConfigInvalid || !strings.Contains(payload.Error.Message, "Windows") || !strings.Contains(payload.Error.Message, "1.11") {
-			t.Fatalf("unexpected Windows refusal: %+v", payload.Error)
+			t.Fatalf("D121: unexpected Windows refusal: %+v", payload.Error)
 		}
 		after, err := os.ReadFile(path)
 		if err != nil || !bytes.Equal(before, after) {
-			t.Fatalf("receipt changed on Windows refusal: %v", err)
+			t.Fatalf("D121: receipt changed on Windows refusal: %v", err)
 		}
 		if _, err := os.Stat(filepath.Join(config.Dir(), "intent-decisions")); !os.IsNotExist(err) {
-			t.Fatalf("intent-decisions directory created on Windows: %v", err)
+			t.Fatalf("D121: intent-decisions directory created on Windows: %v", err)
 		}
 		if records := intent.Pending(rec.Dir); len(records) != 1 || records[0].ID != rec.ID {
-			t.Fatal(records)
+			t.Fatalf("D121: pending records changed on Windows refusal: %+v", records)
 		}
 		return
 	}
@@ -139,20 +138,20 @@ func TestContract_ManualReviewPreservesHistoryAndGuards(t *testing.T) {
 	previous := w.rt.extra
 	w.rt.extra = func(req *http.Request) (*http.Response, error) {
 		if req.URL.Host == "redis.api.cloud.ru" {
-			t.Errorf("manually reviewed receipt triggered Redis read: %s", req.URL.Path)
+			t.Errorf("D121: manually reviewed receipt triggered Redis read: %s", req.URL.Path)
 		}
 		return previous(req)
 	}
 	code, out, stderr := runCLI(t, "", "doctor", "--json")
 	if code != 0 || strings.Contains(out+stderr, rec.Name) {
-		t.Fatal(code, out, stderr)
+		t.Fatalf("D121: doctor --json failed or leaked closed receipt: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 	code, out, stderr = runCLI(t, "", "history", "--json")
 	if code != 0 || !strings.Contains(out, rec.ID) || !strings.Contains(out, "unknown") {
-		t.Fatal(code, out, stderr)
+		t.Fatalf("D121: history --json lost receipt or unknown outcome: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 	if records := intent.Pending(rec.Dir); len(records) != 1 || records[0].ID != rec.ID {
-		t.Fatal(records)
+		t.Fatalf("D121: Pending lost original receipt: %+v", records)
 	}
 }
 
@@ -339,7 +338,7 @@ func TestIntentClose_UnsupportedSkipsLegacyMigration(t *testing.T) {
 	}
 }
 
-func TestDoctor_ManualReviewSummaryCount(t *testing.T) {
+func TestDoctor_ManualReviewSummaryCount_NoDecisions(t *testing.T) {
 	w, _ := withJSONWorld(t)
 	t.Setenv("CLOUDRU_KEY_ID", "")
 	t.Setenv("CLOUDRU_SECRET", "")
@@ -377,12 +376,12 @@ func TestDoctor_ManualReviewSummaryCount(t *testing.T) {
 			code, out, stderr := runCLI(t, "", tc.args...)
 			i18n.SetLang(origLang)
 			if code != 0 {
-				t.Fatalf("%s/%s: doctor exit=%d out=%q stderr=%q", label, tc.name, code, out, stderr)
+				t.Fatalf("D121: %s/%s: doctor exit=%d out=%q stderr=%q", label, tc.name, code, out, stderr)
 			}
 			combined := out + stderr
 			for _, forbidden := range []string{"manual intent review", "ручной разбор квитанций", "closed manually:", "закрыто вручную:"} {
 				if strings.Contains(combined, forbidden) {
-					t.Errorf("%s/%s: unexpected manual summary %q in output:\nout=%s\nstderr=%s", label, tc.name, forbidden, out, stderr)
+					t.Errorf("D121: %s/%s: unexpected manual summary %q in output:\nout=%s\nstderr=%s", label, tc.name, forbidden, out, stderr)
 				}
 			}
 		}
@@ -391,7 +390,7 @@ func TestDoctor_ManualReviewSummaryCount(t *testing.T) {
 	// With 0 manually closed receipts, no summary line is printed.
 	assertNoManualSummary(t, "zero-receipts")
 
-	rec, err := intent.Open(intent.Dir(w.dir), intent.Intent{
+	_, err = intent.Open(intent.Dir(w.dir), intent.Intent{
 		Tool: "redis_create", Name: "manual-summary-closed", StartedAt: time.Now(),
 		Surface: "cli", Counts: true, Ended: true, Sent: true, Key: eng.Maker(), ProjectID: cfg.ProjectID,
 	})
@@ -400,145 +399,4 @@ func TestDoctor_ManualReviewSummaryCount(t *testing.T) {
 	}
 	// Still 0 manually closed receipts while the receipt is open.
 	assertNoManualSummary(t, "one-open-zero-closed")
-
-	if runtime.GOOS == "windows" {
-		t.Skip("manual intent close decisions are not published on Windows")
-	}
-
-	load := func() (*intent.ManualSnapshot, error) { return intent.PreviewManual(w.dir, rec.ID, cfg.Profile) }
-	s, err := load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	if err = s.Eligible(eng.Maker(), cfg.ProjectID); err != nil {
-		t.Fatal(err)
-	}
-	if err = s.Apply(load); err != nil {
-		t.Fatal(err)
-	}
-
-	previous := w.rt.extra
-	w.rt.extra = func(req *http.Request) (*http.Response, error) {
-		if req.URL.Host == "redis.api.cloud.ru" {
-			t.Errorf("manually reviewed receipt triggered Redis read: %s", req.URL.Path)
-		}
-		return previous(req)
-	}
-
-	// JSON output: summary check present, no pending operation check, no ID or resource name.
-	resetWarnings()
-	t.Setenv("EVO_LANG", "en")
-	code, out, stderr := runCLI(t, "", "doctor", "--json")
-	if code != 0 {
-		t.Fatalf("doctor --json exit=%d out=%q stderr=%q", code, out, stderr)
-	}
-	var payload struct {
-		Checks []tools.DoctorCheck `json:"checks"`
-		OK     bool                `json:"ok"`
-	}
-	if err := json.Unmarshal([]byte(out), &payload); err != nil {
-		t.Fatalf("invalid doctor --json output: %v\n%s", err, out)
-	}
-	if !payload.OK {
-		t.Fatalf("doctor --json ok=false: %s", out)
-	}
-	manualChecks := 0
-	for _, ch := range payload.Checks {
-		if ch.Name == "pending operation" {
-			t.Errorf("manually closed receipt appeared in pending operation checks: %+v", ch)
-		}
-		if ch.Name == "manual intent review" {
-			manualChecks++
-			if ch.Status != tools.CheckWarn || ch.Detail != "closed manually: 1 (cloud outcome unknown)" {
-				t.Errorf("unexpected manual review check: %+v", ch)
-			}
-		}
-	}
-	if manualChecks != 1 {
-		t.Fatalf("manual intent review checks = %d, want 1: %+v", manualChecks, payload.Checks)
-	}
-	for _, secret := range []string{rec.Name, rec.ID} {
-		if strings.Contains(out+stderr, secret) {
-			t.Errorf("doctor --json leaked %q:\nout=%s\nstderr=%s", secret, out, stderr)
-		}
-	}
-
-	// Human output in both RU and EN shows only the summary counter, never the closed receipt's ID or name.
-	for _, tc := range []struct {
-		lang       string
-		wantLabel  string
-		wantDetail string
-		noPending  string
-	}{
-		{"ru", "ручной разбор квитанций", "закрыто вручную: 1 (облачный исход неизвестен)", "незавершённая операция"},
-		{"en", "manual intent review", "closed manually: 1 (cloud outcome unknown)", "pending operation"},
-	} {
-		resetWarnings()
-		t.Setenv("EVO_LANG", tc.lang)
-		origLang := i18n.Lang()
-		i18n.SetLang(tc.lang)
-		code, out, stderr = runCLI(t, "", "doctor")
-		i18n.SetLang(origLang)
-		if code != 0 {
-			t.Fatalf("doctor (%s) exit=%d out=%q stderr=%q", tc.lang, code, out, stderr)
-		}
-		if !strings.Contains(out, tc.wantLabel) || !strings.Contains(out, tc.wantDetail) {
-			t.Errorf("doctor (%s) missing label %q or detail %q:\n%s", tc.lang, tc.wantLabel, tc.wantDetail, out)
-		}
-		if strings.Contains(out, tc.noPending) {
-			t.Errorf("doctor (%s) still lists pending operation:\n%s", tc.lang, out)
-		}
-		for _, secret := range []string{rec.Name, rec.ID} {
-			if strings.Contains(out+stderr, secret) {
-				t.Errorf("doctor (%s) leaked %q:\nout=%s\nstderr=%s", tc.lang, secret, out, stderr)
-			}
-		}
-	}
-
-	// Opening a second receipt shows only the open one in pending operations plus the closed summary of 1.
-	w.rt.extra = previous
-	openRec, err := intent.Open(intent.Dir(w.dir), intent.Intent{
-		Tool: "redis_create", Name: "manual-summary-still-open", StartedAt: time.Now(),
-		Surface: "cli", Counts: true, Ended: true, Sent: true, Key: eng.Maker(), ProjectID: cfg.ProjectID,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	resetWarnings()
-	t.Setenv("EVO_LANG", "en")
-	code, out, stderr = runCLI(t, "", "doctor", "--json")
-	if code != 0 {
-		t.Fatalf("doctor --json with open+closed exit=%d out=%q stderr=%q", code, out, stderr)
-	}
-	payload.Checks = nil
-	if err := json.Unmarshal([]byte(out), &payload); err != nil {
-		t.Fatalf("invalid doctor --json output: %v\n%s", err, out)
-	}
-	pendingChecks, manualChecks := 0, 0
-	for _, ch := range payload.Checks {
-		switch ch.Name {
-		case "pending operation":
-			pendingChecks++
-			if !strings.Contains(ch.Detail, openRec.Name) {
-				t.Errorf("pending operation check did not name open receipt %q: %+v", openRec.Name, ch)
-			}
-		case "manual intent review":
-			manualChecks++
-			if ch.Detail != "closed manually: 1 (cloud outcome unknown)" {
-				t.Errorf("unexpected manual review check: %+v", ch)
-			}
-		}
-	}
-	if pendingChecks != 1 || manualChecks != 1 {
-		t.Fatalf("got pending=%d manual=%d, want 1 and 1: %+v", pendingChecks, manualChecks, payload.Checks)
-	}
-	for _, secret := range []string{rec.Name, rec.ID} {
-		if strings.Contains(out+stderr, secret) {
-			t.Errorf("doctor --json with open+closed leaked closed receipt %q:\nout=%s\nstderr=%s", secret, out, stderr)
-		}
-	}
-	if records := intent.Pending(rec.Dir); len(records) != 2 {
-		t.Fatalf("expected both original receipts to remain on disk, got %d", len(records))
-	}
 }

@@ -7,10 +7,9 @@
 package cli
 
 import (
-	"bytes"
+	"fmt"
 	"os"
 	"testing"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -22,21 +21,19 @@ func openIntentPTY(t *testing.T) (*os.File, *os.File) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { master.Close() })
-	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, master.Fd(), unix.TIOCPTYGRANT, 0); errno != 0 {
-		t.Fatal(errno)
+	fd := int(master.Fd())
+	if err := unix.IoctlSetInt(fd, unix.TIOCPTYGRANT, 0); err != nil {
+		t.Fatal(err)
 	}
-	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, master.Fd(), unix.TIOCPTYUNLK, 0); errno != 0 {
-		t.Fatal(errno)
+	if err := unix.IoctlSetInt(fd, unix.TIOCPTYUNLK, 0); err != nil {
+		t.Fatal(err)
 	}
-	var name [128]byte
-	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, master.Fd(), unix.TIOCPTYGNAME, uintptr(unsafe.Pointer(&name[0]))); errno != 0 {
-		t.Fatal(errno)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		t.Fatal(err)
 	}
-	i := bytes.IndexByte(name[:], 0)
-	if i <= 0 {
-		t.Fatal("unterminated PTY slave name")
-	}
-	slave, err := os.OpenFile(string(name[:i]), os.O_RDWR|unix.O_NOCTTY, 0)
+	name := fmt.Sprintf("/dev/ttys%03d", unix.Minor(uint64(uint32(st.Rdev))))
+	slave, err := os.OpenFile(name, os.O_RDWR|unix.O_NOCTTY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,5 +42,5 @@ func openIntentPTY(t *testing.T) (*os.File, *os.File) {
 }
 
 func drainIntentPTY(slave *os.File) {
-	_, _, _ = unix.Syscall(unix.SYS_IOCTL, slave.Fd(), unix.TIOCDRAIN, 0)
+	_ = unix.IoctlSetInt(int(slave.Fd()), unix.TIOCDRAIN, 0)
 }

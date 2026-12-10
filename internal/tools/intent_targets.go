@@ -219,7 +219,25 @@ func validManualIntentTarget(in intent.Intent) bool {
 		hasTarget = true
 	}
 	if _, ok := createNameOf(in.Tool); ok {
-		return hasName
+		if !hasName {
+			return false
+		}
+		for _, set := range decls[in.Tool].RequiredOneOf {
+			if !requiredOneOfInIntent(in.Tool, set) {
+				continue
+			}
+			matched := false
+			for _, arg := range set {
+				if strings.TrimSpace(stringArg(args, arg)) != "" {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+		return true
 	}
 	if del, ok := deleteOf(in.Tool); ok {
 		for _, a := range decls[in.Tool].IDArgs {
@@ -235,6 +253,28 @@ func validManualIntentTarget(in intent.Intent) bool {
 	}
 	cli := decls[in.Tool].CLI
 	return hasName && !hasTarget && len(cli.Args) == 1 && cli.Args[0] == "name" && (cli.Verb == "start" || cli.Verb == "stop")
+}
+
+// requiredOneOfInIntent reports whether every argument of a RequiredOneOf set
+// is recorded in an intent record as a single string ID target (excluding
+// project_id and multi-value slice arguments), so manual scope checks can
+// enforce the tool's declared source requirement before prompting.
+func requiredOneOfInIntent(tool string, set []string) bool {
+	if len(set) == 0 {
+		return false
+	}
+	idArgs := map[string]bool{}
+	for _, a := range decls[tool].IDArgs {
+		if a.why != whyProjectArg && a.ids == nil {
+			idArgs[a.name] = true
+		}
+	}
+	for _, arg := range set {
+		if !idArgs[arg] {
+			return false
+		}
+	}
+	return true
 }
 
 // manualReviewClosed affects diagnostic output only. A failed read always

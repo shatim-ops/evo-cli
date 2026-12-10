@@ -6,7 +6,9 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"os"
@@ -205,6 +207,9 @@ func newIntentCmd() *cobra.Command {
 				return refused()
 			}
 			load := func() (*intent.ManualSnapshot, error) {
+				if err := cmd.Context().Err(); err != nil {
+					return nil, err
+				}
 				root, err := stateDir()
 				if err != nil {
 					return nil, err
@@ -242,9 +247,22 @@ func newIntentCmd() *cobra.Command {
 			}
 			in := s.Record
 			fmt.Fprintf(os.Stderr, i18n.T("Receipt %q in %q\nTool %q, name %q, target %q, project %q, owner %q (key %q), started %s, write sent.\n", "Квитанция %q в %q\nИнструмент %q, имя %q, цель %q, проект %q, владелец %q (ключ %q), начало %s, запись отправлена.\n"), in.ID, in.Dir, in.Tool, in.Name, in.Target, in.ProjectID, in.Key.ServiceAccountID, config.MaskKeyID(in.Key.KeyID), in.StartedAt.Format(time.RFC3339))
-			fmt.Fprintln(os.Stderr, i18n.T("This closes local review only. The cloud outcome is unknown. The resource may exist and incur charges. This does not authorize a retry. Enter the full receipt ID:", "Закрывается только локальный разбор. Облачный исход неизвестен. Ресурс может существовать и тарифицироваться. Повтор не разрешается. Введите полный ID квитанции:"))
-			line, err := bufio.NewReader(os.Stdin).ReadString('\n')
-			if err != nil || strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r") != in.ID {
+			fmt.Fprint(os.Stderr, i18n.T("This closes local review only. The cloud outcome is unknown. The resource may exist and incur charges. This does not authorize a retry. ", "Закрывается только локальный разбор. Облачный исход неизвестен. Ресурс может существовать и тарифицироваться. Повтор не разрешается. "))
+			if err := prepareManualTerminalInput(os.Stdin); err != nil {
+				return refused()
+			}
+			fmt.Fprintln(os.Stderr, i18n.T("Enter the full receipt ID:", "Введите полный ID квитанции:"))
+			line, err := readManualLine(cmd.Context(), os.Stdin, os.Stderr)
+			if err != nil {
+				if stderrors.Is(err, context.Canceled) || cmd.Context().Err() != nil {
+					return context.Canceled
+				}
+				return refused()
+			}
+			if cmd.Context().Err() != nil {
+				return context.Canceled
+			}
+			if strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r") != in.ID {
 				return refused()
 			}
 			if err := s.Apply(load); err != nil {
@@ -274,4 +292,32 @@ func manualTerminal() bool {
 		}
 	}
 	return true
+}
+
+// readManualLine reads one confirmation line from the terminal, returning
+// ctx.Err() immediately on SIGINT/SIGTERM so a single Ctrl-C cancels the
+// prompt and prevents any subsequent input from publishing a decision.
+func readManualLine(ctx context.Context, in io.Reader, out io.Writer) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	type result struct {
+		line string
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		line, err := bufio.NewReader(in).ReadString('\n')
+		ch <- result{line, err}
+	}()
+	select {
+	case r := <-ch:
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		return r.line, r.err
+	case <-ctx.Done():
+		fmt.Fprintln(out)
+		return "", ctx.Err()
+	}
 }

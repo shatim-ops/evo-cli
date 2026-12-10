@@ -8,14 +8,18 @@ package intent
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -550,6 +554,9 @@ func TestManualActiveOwnerLockRefused(t *testing.T) {
 				t.Fatalf("expected unfinished owner-locked receipt: %+v", rec)
 			}
 
+			previewOnly := func() (*ManualSnapshot, error) {
+				return PreviewManual(root, rec.ID, "default")
+			}
 			load := func() (*ManualSnapshot, error) {
 				snap, err := PreviewManual(root, rec.ID, "default")
 				if err != nil {
@@ -581,6 +588,11 @@ func TestManualActiveOwnerLockRefused(t *testing.T) {
 				snap.Close()
 				t.Fatal("CLI load/eligibility check accepted unfinished receipt with held owner lock")
 			}
+			// Apply must enforce the active owner lock invariant directly even when
+			// recheck only reopens the snapshot without calling Eligible.
+			if err := s.Apply(previewOnly); err == nil {
+				t.Fatal("D121: Apply(previewOnly) published decision while owner lock was held")
+			}
 			if err := s.Apply(load); err == nil {
 				t.Fatal("Apply accepted unfinished receipt with held owner lock")
 			}
@@ -602,12 +614,105 @@ func TestManualActiveOwnerLockRefused(t *testing.T) {
 			if err := s.Eligible(key, "project"); err != nil {
 				t.Fatalf("Eligible refused receipt after owner lock release: %v", err)
 			}
-			if err := s.Apply(load); err != nil {
-				t.Fatalf("Apply refused receipt after owner lock release: %v", err)
+			if err := s.Apply(previewOnly); err != nil {
+				t.Fatalf("Apply(previewOnly) refused receipt after owner lock release: %v", err)
 			}
 			if files, err := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*", "decision.json")); err != nil || len(files) != 1 {
 				t.Fatalf("expected 1 decision file after owner lock release, got %v (err=%v)", files, err)
 			}
 		})
+	}
+}
+
+func TestD121_ManualDecisionJSONContract(t *testing.T) {
+	_, rec, load := manualFixture(t)
+	s, err := load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Eligible(rec.Key, "project"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(load); err != nil {
+		t.Fatal(err)
+	}
+	files, err := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*", "decision.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("D121: expected 1 decision.json file, got %v (err=%v)", files, err)
+	}
+	rawBytes, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatalf("D121: read decision.json: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(rawBytes, &raw); err != nil {
+		t.Fatalf("D121: invalid decision.json: %v (%s)", err, rawBytes)
+	}
+	if got, ok := raw["cloud_outcome"].(string); !ok || got != "unknown" {
+		t.Fatalf("D121: decision.json literal key \"cloud_outcome\" = %#v, want \"unknown\" (raw=%s)", raw["cloud_outcome"], rawBytes)
+	}
+	if got, ok := raw["decision"].(string); !ok || got != "closed_locally" {
+		t.Fatalf("D121: decision.json literal key \"decision\" = %#v, want \"closed_locally\"", raw["decision"])
+	}
+	if got, ok := raw["confirmation"].(string); !ok || got != "terminal_full_id" {
+		t.Fatalf("D121: decision.json literal key \"confirmation\" = %#v, want \"terminal_full_id\"", raw["confirmation"])
+	}
+	if got, ok := raw["intent_id"].(string); !ok || got != rec.ID {
+		t.Fatalf("D121: decision.json literal key \"intent_id\" = %#v, want %q", raw["intent_id"], rec.ID)
+	}
+	if got, ok := raw["format"].(float64); !ok || got != 1 {
+		t.Fatalf("D121: decision.json literal key \"format\" = %#v, want 1", raw["format"])
+	}
+}
+
+func TestManualMissingReceiptLocalized(t *testing.T) {
+	const missingID = "0123456789abcdef"
+	for _, hasDir := range []bool{false, true} {
+		dirLabel := "no-intents-dir"
+		if hasDir {
+			dirLabel = "empty-intents-dir"
+		}
+		for _, tc := range []struct {
+			lang      string
+			want      string
+			forbidden []string
+		}{
+			{i18n.RU, "не найдена", []string{"open ", "no such file", "file does not exist", "was not found"}},
+			{i18n.EN, "was not found", []string{"open ", "no such file", "file does not exist"}},
+		} {
+			t.Run(dirLabel+"/"+tc.lang, func(t *testing.T) {
+				root := t.TempDir()
+				t.Setenv("CLOUDRU_CONFIG_DIR", t.TempDir())
+				if hasDir {
+					if err := os.MkdirAll(Dir(root), 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				orig := i18n.Lang()
+				i18n.SetLang(tc.lang)
+				defer i18n.SetLang(orig)
+				s, err := PreviewManual(root, missingID, "default")
+				if err == nil {
+					s.Close()
+					t.Fatalf("D121: PreviewManual succeeded for missing receipt %s", missingID)
+				}
+				if got := clerrors.ExitCode(err); got != clerrors.ExitGeneral {
+					t.Fatalf("D121: ExitCode(%v) = %d, want %d", err, got, clerrors.ExitGeneral)
+				}
+				if got := clerrors.Reason(err); got != clerrors.ReasonGeneral {
+					t.Fatalf("D121: Reason(%v) = %q, want %q", err, got, clerrors.ReasonGeneral)
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, tc.want) || !strings.Contains(msg, missingID) {
+					t.Fatalf("D121: %s error = %q, want substring %q and ID %q", tc.lang, msg, tc.want, missingID)
+				}
+				for _, bad := range tc.forbidden {
+					if strings.Contains(strings.ToLower(msg), bad) {
+						t.Fatalf("D121: %s error %q leaked raw OS/other-language phrase %q", tc.lang, msg, bad)
+					}
+				}
+			})
+		}
 	}
 }

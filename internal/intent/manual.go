@@ -14,7 +14,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -41,6 +40,10 @@ func (s *ManualSnapshot) Close() {
 
 func manualError(en, ru string) error { return errors.New(i18n.T(en, ru)) }
 
+func manualNotFoundError(id string) error {
+	return errors.New(i18n.Tf("Receipt %q was not found.", "Квитанция %q не найдена.", id))
+}
+
 func sameObject(a, b *os.File) bool {
 	left, e := a.Stat()
 	right, f := b.Stat()
@@ -48,14 +51,10 @@ func sameObject(a, b *os.File) bool {
 }
 
 func manualDirectory(path string, private bool) error {
-	st, err := os.Lstat(path)
-	if err != nil {
+	if err := manualCheckDir(path, private); err != nil {
 		return err
 	}
-	if !st.IsDir() || runtime.GOOS != "windows" && (st.Mode().Perm()&0022 != 0 || !manualSafeOwnership(st)) {
-		return manualError("Unsafe directory for manual decisions.", "Небезопасный каталог для ручных решений.")
-	}
-	if private && (runtime.GOOS != "windows" && st.Mode().Perm()&0077 != 0 || config.PrivateDirWarning(path) != "") {
+	if private && config.PrivateDirWarning(path) != "" {
 		return manualError("Unsafe directory for manual decisions.", "Небезопасный каталог для ручных решений.")
 	}
 	return nil
@@ -65,11 +64,13 @@ func manualDirectory(path string, private bool) error {
 // replace its private decisions directory through the parent.
 func trustedConfigDirectory() error {
 	path := config.Dir()
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
+	if err := manualCheckDir(path, false); err != nil {
+		if os.IsNotExist(err) {
+			return manualError("The configuration directory was not found.", "Каталог конфигурации не найден.")
+		}
+		return manualError("The configuration directory is not safe for manual decisions.", "Каталог конфигурации не защищён от подмены ручных решений.")
 	}
-	if !info.IsDir() || runtime.GOOS != "windows" && (info.Mode().Perm()&0022 != 0 || !manualSafeOwnership(info)) || config.PrivateDirWarning(path) != "" {
+	if config.PrivateDirWarning(path) != "" {
 		return manualError("The configuration directory is not safe for manual decisions.", "Каталог конфигурации не защищён от подмены ручных решений.")
 	}
 	return nil
@@ -102,15 +103,24 @@ func PreviewManual(root, id, profile string) (*ManualSnapshot, error) {
 	}
 	for _, d := range []string{filepath.Dir(dir), dir} {
 		if err := manualDirectory(d, false); err != nil {
+			if os.IsNotExist(err) {
+				return nil, manualNotFoundError(id)
+			}
 			return nil, err
 		}
 	}
 	dir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, manualNotFoundError(id)
+		}
 		return nil, err
 	}
 	f, err := openManualReceipt(recordPath(dir, id))
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, manualNotFoundError(id)
+		}
 		return nil, err
 	}
 	data, err := io.ReadAll(f)
@@ -132,13 +142,14 @@ func PreviewManual(root, id, profile string) (*ManualSnapshot, error) {
 }
 
 // manualRecordLifecycleError enforces lifecycle invariants directly on the
-// snapshot's record without probing lock files. Legacy receipts without
-// OwnerLock are refused whenever their PID is alive, regardless of age or clock skew.
+// snapshot's record, including active owner lock checks. Legacy receipts
+// without OwnerLock are refused whenever their PID is alive, regardless of age
+// or clock skew.
 func manualRecordLifecycleError(in Intent) error {
 	if in.Held || in.OpenedHere() || in.otherActiveAtRead || !in.Sent || !in.Counts {
 		return manualError("The receipt may be active, held or of an unsupported format.", "Квитанция может быть активной, удержанной или неподдерживаемого формата.")
 	}
-	if !in.Ended && (in.Machine == "" || in.Machine != thisMachine() || in.PID <= 0 || !in.OwnerLock && processAlive(in.PID)) {
+	if !in.Ended && (in.Machine == "" || in.Machine != thisMachine() || in.PID <= 0 || in.OwnerLock && manualOwnerBusy(in.Dir, in.ID) || !in.OwnerLock && processAlive(in.PID)) {
 		return manualError("The receipt may be active, held or of an unsupported format.", "Квитанция может быть активной, удержанной или неподдерживаемого формата.")
 	}
 	return nil
