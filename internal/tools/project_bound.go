@@ -292,7 +292,7 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 		if !r.projectBound {
 			return next(ctx, args)
 		}
-		c := &ownerCall{r: r, args: args, group: t.Group}
+		c := &ownerCall{r: r, args: args, group: t.Group, pin: callAuthPinOf(ctx)}
 		for _, a := range checks {
 			ids := a.values(args)
 			if a.target && a.kind == kindVM && len(ids) == 0 && stringArg(args, "name") != "" {
@@ -341,11 +341,14 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 			// Pin a read to the same project that established membership.
 			ctx = withCallProject(ctx, c.verified)
 		}
+		if c.admittedOp != nil {
+			ctx = withAdmittedK8sOperation(ctx, *c.admittedOp)
+		}
 		text, isErr := next(ctx, args)
 		if t.Mutating && !isErr {
 			if opID := answerOperationID(text); opID != "" {
 				if c.primary != "" {
-					if eng, err := r.engineFor(withCallProject(ctx, c.primary), nil); err == nil && eng != nil && projectscope.Canonical(eng.Config.ProjectID) == c.primary {
+					if eng, err := r.pinnedEngineFor(withCallProject(ctx, c.primary)); err == nil && eng != nil && projectscope.Canonical(eng.Config.ProjectID) == c.primary {
 						var saID string
 						if m := eng.Maker(); m != nil {
 							saID = m.ServiceAccountID
@@ -404,12 +407,14 @@ func (c *ownerCall) checkArgument(ctx context.Context, tool string, a idArg, id 
 // ownerCall is one call being checked: the registry, the arguments and the
 // engine of the call's project, built once.
 type ownerCall struct {
-	r        *Registry
-	args     map[string]any
-	group    string
-	eng      *engine.Engine
-	verified string
-	primary  string
+	r          *Registry
+	args       map[string]any
+	group      string
+	eng        *engine.Engine
+	pin        *callAuthPin
+	verified   string
+	primary    string
+	admittedOp *admittedK8sOperation
 }
 
 // engine is the authenticated engine of the call's project: project_id of
@@ -464,6 +469,14 @@ func (c *ownerCall) admit(k *ownerKind, id, project string) error {
 	if c.r.projects.Bound() && !c.r.projects.Allows(project) {
 		return notInProject(k, id)
 	}
+	if c.pin != nil {
+		if pinned := c.pin.pinnedEngine(); pinned != nil {
+			if projectscope.Canonical(pinned.Config.ProjectID) == project || c.r.projects.Bound() {
+				c.verified = project
+				return nil
+			}
+		}
+	}
 	if eng, err := c.r.newEngine(map[string]any{"ProjectID": project}); err != nil {
 		if stderrors.Is(err, ErrProjectNotAllowed) {
 			return notInProject(k, id)
@@ -473,6 +486,8 @@ func (c *ownerCall) admit(k *ownerKind, id, project string) error {
 		return err
 	} else if eng == nil || projectscope.Canonical(eng.Config.ProjectID) != project {
 		return clierrors.ProjectRequired()
+	} else if c.pin != nil {
+		c.pin.setEngineIfEmpty(eng)
 	}
 	c.verified = project
 	return nil
@@ -1001,9 +1016,16 @@ var (
 			return nil
 		}
 		if known && !owner.conflict && c.r.admitRecordProject(owner.project) {
-			eng, err := c.r.engineFor(withCallProject(ctx, owner.project), nil)
+			eng, err := c.r.pinnedEngineFor(withCallProject(ctx, owner.project))
 			if err == nil && owner.matches(eng) {
 				c.primary = owner.project
+				if c.group == "k8s" && owner.resourceID != "" {
+					c.admittedOp = &admittedK8sOperation{
+						project:    owner.project,
+						resourceID: owner.resourceID,
+						tool:       owner.tool,
+					}
+				}
 				return nil
 			}
 		}
@@ -1157,6 +1179,7 @@ type operationSet struct {
 
 type operationOwner struct {
 	project, fingerprint, saID string
+	resourceID, tool           string
 	conflict                   bool
 }
 
@@ -1172,6 +1195,12 @@ func (o operationOwner) matches(eng *engine.Engine) bool {
 
 func (o operationOwner) samePrincipal(other operationOwner) bool {
 	if o.project != other.project {
+		return false
+	}
+	if o.resourceID != "" && other.resourceID != "" && o.resourceID != other.resourceID {
+		return false
+	}
+	if o.tool != "" && other.tool != "" && o.tool != other.tool {
 		return false
 	}
 	if o.saID != "" && other.saID != "" {
@@ -1203,6 +1232,12 @@ func (o *operationSet) rememberOwner(group, id string, owner operationOwner) {
 	}
 	if !owner.conflict && previous.saID != "" && owner.saID == "" {
 		owner.saID = previous.saID
+	}
+	if !owner.conflict && previous.resourceID != "" && owner.resourceID == "" {
+		owner.resourceID = previous.resourceID
+	}
+	if !owner.conflict && previous.tool != "" && owner.tool == "" {
+		owner.tool = previous.tool
 	}
 	o.ids[key] = owner
 }

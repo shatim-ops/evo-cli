@@ -21,23 +21,80 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/mk8s"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
+
+// k8sClientAndEngine returns the call's pinned mk8s client, engine, project ID
+// and IAM token subject (`sub` claim). Within one tool call the same engine,
+// credentials and token are reused across admission, reads, POST and
+// post-POST bookkeeping.
+func (s *Registry) k8sClientAndEngine(ctx context.Context) (*mk8s.Client, *engine.Engine, string, string, error) {
+	eng, err := s.pinnedEngineFor(ctx)
+	if err != nil {
+		return nil, nil, "", "", err
+	}
+	pid := eng.Config.ProjectID
+	pin := callAuthPinOf(ctx)
+	if pin != nil {
+		pin.mu.Lock()
+		hasTok := pin.hasTok
+		tok := pin.tok
+		sub := pin.sub
+		cli := pin.k8sClients[pid]
+		pin.mu.Unlock()
+		if cli != nil {
+			return cli, eng, pid, sub, nil
+		}
+		if hasTok {
+			cli = mk8s.New(tok, pid, "")
+			pin.mu.Lock()
+			if pin.k8sClients == nil {
+				pin.k8sClients = map[string]*mk8s.Client{}
+			}
+			if existing := pin.k8sClients[pid]; existing != nil {
+				cli = existing
+			} else {
+				pin.k8sClients[pid] = cli
+			}
+			pin.mu.Unlock()
+			return cli, eng, pid, sub, nil
+		}
+	}
+	tok, err := eng.Auth.Token(ctx)
+	if err != nil {
+		return nil, nil, "", "", err
+	}
+	sub := jwtSub(tok.Value)
+	cli := mk8s.New(tok.Value, pid, "")
+	if pin != nil {
+		pin.mu.Lock()
+		if !pin.hasTok {
+			pin.tok = tok.Value
+			pin.hasTok = true
+			pin.sub = sub
+		} else {
+			sub = pin.sub
+			cli = mk8s.New(pin.tok, pid, "")
+		}
+		if pin.k8sClients == nil {
+			pin.k8sClients = map[string]*mk8s.Client{}
+		}
+		if existing := pin.k8sClients[pid]; existing != nil {
+			cli = existing
+		} else {
+			pin.k8sClients[pid] = cli
+		}
+		pin.mu.Unlock()
+	}
+	return cli, eng, pid, sub, nil
+}
 
 // k8sClient builds an authenticated mk8s client and returns it together with
 // the service-account id (from the IAM token's `sub` claim) used as clusterSaId.
 func (s *Registry) k8sClient(ctx context.Context) (*mk8s.Client, string, string, error) {
-	eng, err := s.engineFor(ctx, nil)
-	if err != nil {
-		return nil, "", "", err
-	}
-	tok, err := eng.Auth.Token(ctx)
-	if err != nil {
-		return nil, "", "", err
-	}
-	pid := eng.Config.ProjectID
-	cli := mk8s.New(tok.Value, pid, "")
-	return cli, pid, jwtSub(tok.Value), nil
+	cli, _, pid, sub, err := s.k8sClientAndEngine(ctx)
+	return cli, pid, sub, err
 }
 
 // jwtSub extracts the `sub` claim (service-account id) from a JWT.
@@ -488,7 +545,25 @@ func (s *Registry) handleK8sOperation(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return errResult(err), true
 	}
-	return s.operation(ctx, "k8s_operation", args, func(ctx context.Context) (any, error) { return cli.GetOperation(ctx, id) })
+	expected, hasExpected := admittedK8sOperationOf(ctx)
+	var provErr *k8sOpProvenanceError
+	text, isErr := s.operation(ctx, "k8s_operation", args, func(ctx context.Context) (any, error) {
+		op, err := cli.GetOperation(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if hasExpected && expected.resourceID != "" {
+			if op == nil || op.ID != id || op.ResourceID == "" || projectscope.Canonical(op.ResourceID) != expected.resourceID {
+				provErr = newK8sOpProvenanceError(id, expected)
+				return nil, provErr.err
+			}
+		}
+		return op, nil
+	})
+	if provErr != nil {
+		return k8sOpProvenanceRefusal(id, provErr), true
+	}
+	return text, isErr
 }
 
 // handleK8sNodePools lists node pools of a cluster. The API has no list

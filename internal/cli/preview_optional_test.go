@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -50,8 +51,6 @@ var optionalLeftOut = map[string]string{
 	"dns_record_create retry_confirmation":          "issued only after an interrupted record creation",
 	"vpc_route_create retry_confirmation":           "issued only after an interrupted route creation",
 	"snat_create retry_confirmation":                "issued only after an interrupted gateway creation",
-	"k8s_upgrade preview_id":                        "a check of consent (one-use preview_id from confirmation_required), not a value the write takes: another id answers the preview",
-	"k8s_nodepool_upgrade preview_id":               "a check of consent (one-use preview_id from confirmation_required), not a value the write takes: another id answers the preview",
 	"deploy image":                                  "an alternative of image_id",
 	"backup_create disk_id":                         "an alternative of vm_id: one backup is of one resource",
 	"sg_rule_create remote_group":                   "an alternative of cidr",
@@ -171,6 +170,11 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 			return text, writes
 		}
 		preview, _ := call(false)
+		if slices.Contains(set, "preview_id") {
+			if pid, _ := parseObject(preview)["preview_id"].(string); pid != "" {
+				full["preview_id"] = pid
+			}
+		}
 		answer, writes := call(true)
 		if len(writes) == 0 {
 			bad = append(bad, fmt.Sprintf("%s: the call with every optional argument writes nothing — a value of optionalArgs, or a line of optionalLeftOut: %s", c.tool.Name, clipLine(answer)))

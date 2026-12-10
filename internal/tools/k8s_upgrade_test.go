@@ -1014,10 +1014,10 @@ func TestK8sUpgrade_429NotRetriedAndClearsReceipt(t *testing.T) {
 }
 
 // TestK8sUpgrade_UnknownOutcomeExit_503 verifies recovery after an HTTP 503
-// upgrade response: 0 extra POST while outcome is unproven, clean exit when
-// cloud reads confirm upgrading or completed, and clean exit past the
-// visibility window only via fresh preview + one-use retry_confirmation (at
-// most 1 extra POST after explicit redemption).
+// upgrade response: 0 extra POST while outcome is unproven (even well past
+// 10 minutes — elapsed wall-clock time never unlocks a second irreversible
+// POST), and clean exit once cloud reads report an authoritative outcome
+// (active upgrade or target version reached).
 func TestK8sUpgrade_UnknownOutcomeExit_503(t *testing.T) {
 	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
 		t.Run(tool, func(t *testing.T) {
@@ -1545,8 +1545,8 @@ func TestK8sUpgrade_ReceiptSaveErrorAfterPostIsSurfaced(t *testing.T) {
 		"cluster_id": upgradeClusterID,
 		"version":    "v1.32.1",
 	})
-	if !isErr || m["operation_id"] != "op-upg-1" || m["next_tool"] != "k8s_operation" || stringArg(m, "receipt_save_error") == "" {
-		t.Fatalf("accepted receipt save error: want error carrying op-upg-1, k8s_operation and receipt_save_error, got err=%v %s", isErr, text)
+	if !isErr || m["operation_id"] != "op-upg-1" || m["next_tool"] != "k8s_get" || m["read_tool"] != "k8s_get" || stringArg(m, "receipt_save_error") == "" {
+		t.Fatalf("accepted receipt save error: want error carrying op-upg-1, next_tool=k8s_get and receipt_save_error, got err=%v %s", isErr, text)
 	}
 }
 

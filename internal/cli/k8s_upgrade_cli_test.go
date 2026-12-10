@@ -145,7 +145,7 @@ func TestCLI_K8sUpgradeFirstYesAndInteractiveChangeRefusal(t *testing.T) {
 	}
 }
 
-func TestCLI_K8sUpgradeRussianLocalizationAndJSONEnglish(t *testing.T) {
+func TestCLI_K8sUpgradeD6RussianLocalizationAndJSONEnglish(t *testing.T) {
 	rt := &cliK8sUpgradeRT{
 		clusterStatus:  "OBJECT_STATUS_UPGRADING",
 		clusterVersion: "v1.31.4",
@@ -183,7 +183,7 @@ func TestCLI_K8sUpgradeRussianLocalizationAndJSONEnglish(t *testing.T) {
 		t.Fatalf("--json upgrade: exit=%d err=%s", code, errOut)
 	}
 	if !strings.Contains(out, "shows the upgrade progress") {
-		t.Errorf("--json upgrade must keep English next text:\n%s", out)
+		t.Errorf("D6: --json upgrade must keep English next text:\n%s", out)
 	}
 }
 

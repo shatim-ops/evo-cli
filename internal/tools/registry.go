@@ -35,6 +35,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/mk8s"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
@@ -521,6 +522,7 @@ func (r *Registry) uncheckedTool(t Tool, h Handler) {
 		r.unchecked = map[string]Handler{}
 	}
 	next := func(ctx context.Context, args map[string]any) (string, bool) {
+		ctx = withCallAuthPin(ctx)
 		if r.projectBound {
 			return bound(ctx, args)
 		}
@@ -780,6 +782,101 @@ func (r *Registry) engineFor(ctx context.Context, overrides map[string]any) (*en
 	if marked, _ := ctx.Value(needsProject{}).(bool); marked && eng.Config.ProjectID == "" {
 		if (eng.Config.KeyID == "" || eng.Config.Secret == "") && eng.Auth != nil {
 			// Without a key the IAM provider refuses at once, with no request.
+			if _, err := eng.Auth.Token(ctx); err != nil {
+				return nil, err
+			}
+		}
+		return nil, clierrors.ProjectRequired()
+	}
+	return eng, nil
+}
+
+type callAuthPinKey struct{}
+
+// callAuthPin freezes the authenticated engine (credentials, subject, token)
+// and project-scoped mk8s clients within a single tool call so a profile or
+// account change on disk between admission, reads, POST and operation-owner
+// registration cannot switch keys or lock out the original sender.
+type callAuthPin struct {
+	mu         sync.Mutex
+	eng        *engine.Engine
+	tok        string
+	hasTok     bool
+	sub        string
+	k8sClients map[string]*mk8s.Client
+}
+
+func withCallAuthPin(ctx context.Context) context.Context {
+	if callAuthPinOf(ctx) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, callAuthPinKey{}, &callAuthPin{})
+}
+
+func callAuthPinOf(ctx context.Context) *callAuthPin {
+	p, _ := ctx.Value(callAuthPinKey{}).(*callAuthPin)
+	return p
+}
+
+func (p *callAuthPin) pinnedEngine() *engine.Engine {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.eng
+}
+
+func (p *callAuthPin) setEngineIfEmpty(eng *engine.Engine) {
+	if p == nil || eng == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.eng == nil {
+		p.eng = eng
+	}
+}
+
+// pinnedEngineFor returns the single engine pinned for the current tool call,
+// adapted to callProject(ctx) when set. If no engine has been pinned yet for
+// this call, it builds one via engineFor and pins it for the rest of the call.
+func (r *Registry) pinnedEngineFor(ctx context.Context) (*engine.Engine, error) {
+	pin := callAuthPinOf(ctx)
+	if pin == nil {
+		return r.engineFor(ctx, nil)
+	}
+	wantProject := callProject(ctx)
+	pin.mu.Lock()
+	eng := pin.eng
+	pin.mu.Unlock()
+	if eng == nil {
+		var err error
+		eng, err = r.engineFor(ctx, nil)
+		if err != nil || eng == nil {
+			return eng, err
+		}
+		pin.mu.Lock()
+		if pin.eng == nil {
+			pin.eng = eng
+		} else {
+			eng = pin.eng
+		}
+		pin.mu.Unlock()
+	}
+	if wantProject != "" && projectscope.Canonical(eng.Config.ProjectID) != wantProject {
+		if r.projectBound && r.projects.Bound() && !r.projects.Allows(wantProject) {
+			return nil, clierrors.Wrap(clierrors.CodeConfigInvalid,
+				i18n.Tf("project %s is not allowed on this server", "проект %s не разрешён на этом сервере", wantProject),
+				i18n.T("Pass an allowed project_id where supported, or ask the operator to check the server configuration.", "Передайте разрешённый project_id, если инструмент его принимает, или попросите оператора проверить настройки сервера."),
+				ErrProjectNotAllowed)
+		}
+		cp := *eng
+		cp.Config.ProjectID = wantProject
+		eng = &cp
+	}
+	if marked, _ := ctx.Value(needsProject{}).(bool); marked && eng.Config.ProjectID == "" {
+		if (eng.Config.KeyID == "" || eng.Config.Secret == "") && eng.Auth != nil {
 			if _, err := eng.Auth.Token(ctx); err != nil {
 				return nil, err
 			}

@@ -32,6 +32,7 @@ type mcpK8sUpgradeRT struct {
 	mu             sync.Mutex
 	clusterVersion string
 	poolVersion    string
+	postStatus     int
 	posts          int
 	lastResID      string
 }
@@ -47,6 +48,10 @@ func (rt *mcpK8sUpgradeRT) RoundTrip(r *http.Request) (*http.Response, error) {
 		_, _ = io.WriteString(rec, `{"id":"`+mcpUpgradePoolID+`","clusterId":"`+mcpUpgradeClusterID+`","name":"pool-mcp","zone":"ru.AZ-1","version":"`+rt.poolVersion+`","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1","v1.31.8"]}}`)
 	case r.Method == http.MethodPost && r.URL.Path == "/v3/clusters/"+mcpUpgradeClusterID+":upgrade":
 		rt.posts++
+		if rt.postStatus != 0 {
+			http.Error(rec, `{"message":"bad upgrade request"}`, rt.postStatus)
+			break
+		}
 		rt.lastResID = mcpUpgradeClusterID
 		var body struct {
 			Version string `json:"version"`
@@ -56,6 +61,10 @@ func (rt *mcpK8sUpgradeRT) RoundTrip(r *http.Request) (*http.Response, error) {
 		_, _ = io.WriteString(rec, `{"id":"op-mcp-1","resourceId":"`+mcpUpgradeClusterID+`","done":true}`)
 	case r.Method == http.MethodPost && r.URL.Path == "/v3/nodePools/"+mcpUpgradePoolID+":upgrade":
 		rt.posts++
+		if rt.postStatus != 0 {
+			http.Error(rec, `{"message":"bad upgrade request"}`, rt.postStatus)
+			break
+		}
 		rt.lastResID = mcpUpgradePoolID
 		var body struct {
 			Version string `json:"version"`
@@ -432,5 +441,79 @@ func TestMCPHTTP_K8sUpgradeReceiptDiskErrorDoesNotLeakHomePath(t *testing.T) {
 	}
 	if rt.postCount() != 0 {
 		t.Fatalf("posts=%d, want 0", rt.postCount())
+	}
+}
+
+// R3 MEDIUM-4 (mutant R4 #6): preview_id MUST be strictly one-use. When the
+// first confirmed attempt receives a definite refusal (HTTP 400 leaving the
+// resource unchanged and the transition still valid), repeating the call with
+// the SAME already-spent preview_id MUST return a fresh confirmation_required
+// (new preview_id) and keep POST count at 1.
+func TestMCPHTTP_K8sUpgradePreviewIDOneUseAfterDefiniteRefusal(t *testing.T) {
+	cases := []struct {
+		tool           string
+		idKey          string
+		idVal          string
+		clusterVersion string
+		poolVersion    string
+	}{
+		{"k8s_upgrade", "cluster_id", mcpUpgradeClusterID, "v1.31.4", "v1.31.4"},
+		{"k8s_nodepool_upgrade", "nodepool_id", mcpUpgradePoolID, "v1.32.1", "v1.31.4"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.tool, func(t *testing.T) {
+			rt := &mcpK8sUpgradeRT{
+				clusterVersion: tc.clusterVersion,
+				poolVersion:    tc.poolVersion,
+				postStatus:     http.StatusBadRequest,
+			}
+			h := NewHTTPHandler(newK8sUpgradeMCPServer(t, rt), HTTPOptions{BearerToken: testToken})
+			ts := httptest.NewServer(h)
+			t.Cleanup(func() {
+				h.Close()
+				ts.Close()
+			})
+
+			initResp := post(t, ts, initBody, nil)
+			sid := initResp.Header.Get(headerSessionID)
+			if sid == "" {
+				t.Fatal("missing Mcp-Session-Id")
+			}
+			call := func(body string) (map[string]any, bool) {
+				resp := post(t, ts, body, map[string]string{headerSessionID: sid})
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("call status %d", resp.StatusCode)
+				}
+				var rpc map[string]any
+				decodeBody(t, resp, &rpc)
+				return decodeToolResult(t, rpc)
+			}
+
+			// 1. Preview -> get one-use preview_id #1.
+			m1, err1 := call(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":%q,"arguments":{%q:%q,"version":"v1.32.1"}}}`, tc.tool, tc.idKey, tc.idVal))
+			pid1, _ := m1["preview_id"].(string)
+			if !err1 || m1["status"] != "confirmation_required" || pid1 == "" || rt.postCount() != 0 {
+				t.Fatalf("step 1 preview: err=%v posts=%d %v", err1, rt.postCount(), m1)
+			}
+
+			// 2. First confirmed call with pid1 -> definite HTTP 400 refusal (1 POST, resource unchanged, receipt cleared).
+			confirm1 := fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":%q,"arguments":{%q:%q,"version":"v1.32.1","confirmed":true,"preview_id":%q}}}`, tc.tool, tc.idKey, tc.idVal, pid1)
+			m2, err2 := call(confirm1)
+			if !err2 || m2["status"] == "confirmation_required" || rt.postCount() != 1 {
+				t.Fatalf("step 2 definite refusal: want API refusal and 1 POST, got err=%v posts=%d %v", err2, rt.postCount(), m2)
+			}
+
+			// 3. Replaying the SAME spent pid1 MUST return a fresh confirmation_required with a new preview_id and STILL 1 POST!
+			rt.mu.Lock()
+			rt.postStatus = 0
+			rt.mu.Unlock()
+			m3, err3 := call(confirm1)
+			pid2, _ := m3["preview_id"].(string)
+			if !err3 || m3["status"] != "confirmation_required" || pid2 == "" || pid2 == pid1 || rt.postCount() != 1 {
+				t.Fatalf("step 3 replay of spent preview_id: want fresh confirmation_required (new preview_id) and posts=1, got err=%v posts=%d pid1=%q pid2=%q %v",
+					err3, rt.postCount(), pid1, pid2, m3)
+			}
+		})
 	}
 }
