@@ -1821,6 +1821,11 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			eng.Printer = logAndProgress(ctx, &buf)
 
 			force, _ := args["force"].(bool)
+			if eng.DeployUpdateOf(force) == nil {
+				if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+					return s.deployRefusal(eng, err, nil), true
+				}
+			}
 			var deployment engine.DeployResult
 			opts := engine.DeployOptions{Result: &deployment,
 				ComposeFile:    eng.Config.ComposeFile,
@@ -2075,6 +2080,9 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 	}
 	// The VM deploy would create, with the reads of provision's preview
 	// (spec REQ-7).
+	if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+		return "", err
+	}
 	answer["update"] = false
 	p, err := eng.DeployPreview(ctx, stringArg(args, "cidr"))
 	if err != nil {
@@ -2246,6 +2254,9 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		fields["missing"] = missing
 		return answered(errAnswer(err, fields), true), nil
 	}
+	if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+		return nil, err
+	}
 	noPublicIP, _ := args["no_public_ip"].(bool)
 	// The configuration names the project, the zone and the image; the
 	// reads of the preview (flavor, zone and image names, the subnet and
@@ -2397,6 +2408,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	// The image with its metadata fields: image_id by UUID, image by name
 	// (images.Resolve: ambiguous is USAGE with the candidates, none is
 	// NOT_FOUND).
+	if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+		return errResult(err), true
+	}
 	imgDetail, err := eng.BootImage(ctx, projectID)
 	if err != nil {
 		return errResult(err), true
