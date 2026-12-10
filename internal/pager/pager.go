@@ -21,6 +21,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -270,13 +271,6 @@ func ObjectPageCtx[T any](ctx context.Context, data []byte, field, tokenField st
 	return objectPage[T](data, field, tokenField, true, isStrictEmpty(ctx), aliases...)
 }
 
-// StrictObjectPage decodes a protobuf JSON list where an omitted items array is
-// accepted only for an empty object ({}) or an object containing solely the
-// declared pagination cursor. Any other unexpected field fails with API_ERROR.
-func StrictObjectPage[T any](data []byte, field, tokenField string, aliases ...PageFields) ([]T, string, error) {
-	return objectPage[T](data, field, tokenField, true, true, aliases...)
-}
-
 func objectPage[T any](data []byte, field, tokenField string, rejectErrorKeys, strictEmpty bool, aliases ...PageFields) ([]T, string, error) {
 	var page map[string]json.RawMessage
 	if err := json.Unmarshal(data, &page); err != nil {
@@ -292,6 +286,16 @@ func objectPage[T any](data []byte, field, tokenField string, rejectErrorKeys, s
 		}
 		if tokenField, err = pageField(page, tokenField, alias.Token); err != nil {
 			return nil, "", err
+		}
+	}
+	if rejectErrorKeys || strictEmpty {
+		for k, raw := range page {
+			if k == field || (tokenField != "" && k == tokenField) {
+				continue
+			}
+			if isPageErrorKey(k) && hasNonZeroJSONValue(raw) {
+				return nil, "", Incomplete(i18n.Tf("page response contains error field %s", "ответ страницы содержит поле ошибки %s", k))
+			}
 		}
 	}
 	var items []T
@@ -330,6 +334,29 @@ func isPageErrorKey(k string) bool {
 		return true
 	}
 	return false
+}
+
+func hasNonZeroJSONValue(raw json.RawMessage) bool {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return true
+	}
+	switch x := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return x
+	case float64:
+		return x != 0
+	case string:
+		return strings.TrimSpace(x) != ""
+	case []any:
+		return len(x) > 0
+	case map[string]any:
+		return len(x) > 0
+	default:
+		return true
+	}
 }
 
 func pageField(page map[string]json.RawMessage, primary, alias string) (string, error) {

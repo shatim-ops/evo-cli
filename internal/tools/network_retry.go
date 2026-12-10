@@ -6,13 +6,19 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
@@ -142,21 +148,19 @@ func (r *Registry) observeNetwork(ctx context.Context, in intent.Intent, active 
 }
 
 func visibilityAnchor(in intent.Intent) time.Time {
-	if !in.Ended {
-		// Process died without reaching End: we do not know when the write
-		// stopped, so only a durable post-termination observation anchors the window.
-		return in.ObservedAt
+	var anchor time.Time
+	if in.Ended && !in.EndedAt.IsZero() {
+		anchor = in.EndedAt
 	}
-	anchor := in.EndedAt
 	if in.ObservedAt.After(anchor) {
 		anchor = in.ObservedAt
 	}
 	if anchor.IsZero() {
-		anchor = in.SentAt
-		if in.StartedAt.After(anchor) {
-			anchor = in.StartedAt
-		}
-		return anchor
+		// Without a trustworthy completion timestamp (EndedAt) or a durable
+		// post-termination observation (ObservedAt), never fall back to an
+		// old StartedAt/SentAt — start a full visibility window from the first
+		// safe observation.
+		return time.Time{}
 	}
 	if in.SentAt.After(anchor) {
 		anchor = in.SentAt
@@ -167,21 +171,65 @@ func visibilityAnchor(in intent.Intent) time.Time {
 	return anchor
 }
 
-func (r *Registry) ensureVisibilityAnchor(in intent.Intent, legacy bool, now time.Time) (time.Time, intent.Intent) {
-	anchor := visibilityAnchor(in)
-	if !anchor.IsZero() {
-		return anchor, in
-	}
-	if !legacy || !r.projectBound {
-		if updated, err := intent.MarkObserved(in, now); err == nil {
-			return updated.ObservedAt, updated
-		}
-	}
-	return time.Time{}, in
+type legacyVisibilityObservation struct {
+	Scope      string    `json:"scope"`
+	ObservedAt time.Time `json:"observed_at"`
 }
 
-func networkVisibilityWait(started time.Time) int {
-	return networkVisibilityWaitAt(started, clock.Now())
+// ensureLegacyVisibilityAnchor persists the first post-termination observation
+// of a projectless historical receipt inside a scoped file under intents/visibility
+// so the original receipt remains byte-for-byte untouched while the visibility
+// window still progresses across process restarts.
+func (g *networkReservation) ensureLegacyVisibilityAnchor(in intent.Intent, fingerprint string, now time.Time) time.Time {
+	if anchor := visibilityAnchor(in); !anchor.IsZero() {
+		return anchor
+	}
+	if len(g.dirs) == 0 || g.dirs[0] == "" {
+		return time.Time{}
+	}
+	var serviceAccount string
+	if g.engine != nil && g.engine.Maker() != nil {
+		serviceAccount = g.engine.Maker().ServiceAccountID
+	}
+	scopeBytes, err := json.Marshal([]string{
+		g.project,
+		serviceAccount,
+		fingerprint,
+		g.tool,
+		canonicalNetworkTarget(g.target),
+		filepath.Clean(in.Dir),
+		in.ID,
+	})
+	if err != nil {
+		return time.Time{}
+	}
+	sum := sha256.Sum256(scopeBytes)
+	scopeHex := hex.EncodeToString(sum[:])
+	obsDir := filepath.Join(g.dirs[0], "visibility")
+	path := filepath.Join(obsDir, scopeHex[:24]+".json")
+	if f, err := config.OpenNoFollow(path, os.O_RDONLY, 0); err == nil {
+		data, readErr := io.ReadAll(f)
+		f.Close()
+		if readErr == nil {
+			var obs legacyVisibilityObservation
+			if json.Unmarshal(data, &obs) == nil && obs.Scope == scopeHex && !obs.ObservedAt.IsZero() {
+				in.ObservedAt = obs.ObservedAt
+				return visibilityAnchor(in)
+			}
+		}
+	}
+	if err := config.MkdirPrivate(obsDir); err != nil {
+		return time.Time{}
+	}
+	data, err := json.Marshal(legacyVisibilityObservation{Scope: scopeHex, ObservedAt: now})
+	if err != nil {
+		return time.Time{}
+	}
+	if err := config.WriteFileAtomic(path, data, 0o600); err != nil {
+		return time.Time{}
+	}
+	in.ObservedAt = now
+	return visibilityAnchor(in)
 }
 
 func networkVisibilityWaitAt(anchor, now time.Time) int {
@@ -366,11 +414,10 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 				!slices.Equal(in.Parties, r.partiesOf(ctx, g.tool, args))) {
 				return safeRetryStop(false)
 			}
-			ids = append(ids, in.Dir+"\x00"+in.ID)
 			if legacy {
+				ids = append(ids, in.Dir+"\x00"+in.ID)
 				readStarted := clock.Now()
-				anchor, updated := r.ensureVisibilityAnchor(in, true, readStarted)
-				in = updated
+				anchor := g.ensureLegacyVisibilityAnchor(in, fingerprint, readStarted)
 				// Read strictly using the verified scope of this call; never supply
 				// cloud read arguments from a projectless historical receipt.
 				probe := intent.Intent{Tool: g.tool, Name: g.name, Target: g.target, ProjectID: g.project}
@@ -386,6 +433,31 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 				waitSeconds = max(waitSeconds, networkVisibilityWaitAt(anchor, readStarted))
 				continue
 			}
+			var readStarted time.Time
+			var anchor time.Time
+			if in.AcceptedID == "" && in.AcceptedOperation == "" {
+				readStarted = clock.Now()
+				anchor = visibilityAnchor(in)
+				if anchor.IsZero() {
+					updated, err := intent.MarkObserved(in, readStarted)
+					if errors.Is(err, config.ErrLocked) {
+						return safeRetryStop(true)
+					}
+					if errors.Is(err, os.ErrNotExist) {
+						continue
+					}
+					if err == nil {
+						in = updated
+						in.Target = canonicalNetworkTarget(in.Target)
+						if in.Held {
+							return safeRetryStop(true)
+						}
+						full = in.Target != "" && in.Name != "" && (g.tool != "dns_record_create" || strings.Contains(in.Name, "\x00"))
+						anchor = visibilityAnchor(in)
+					}
+				}
+			}
+			ids = append(ids, in.Dir+"\x00"+in.ID)
 			if !full {
 				in.Name, in.Target = g.name, g.target
 			}
@@ -404,9 +476,6 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 					return g.observedAnswer(id, in.Name == g.name && in.Target == g.target)
 				}
 			} else {
-				readStarted := clock.Now()
-				anchor, updated := r.ensureVisibilityAnchor(in, false, readStarted)
-				in = updated
 				var complete bool
 				id, complete = r.observeNetwork(ctx, in, g.project)
 				if id == "" {

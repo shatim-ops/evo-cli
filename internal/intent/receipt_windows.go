@@ -17,16 +17,22 @@ import (
 // race with deletion. The native status distinguishes a pending deletion
 // from an access denial, which must still be reported.
 func openReceiptFile(path string) (*os.File, error) {
-	dir, err := os.Open(filepath.Dir(path))
+	dirPath, err := windows.UTF16PtrFromString(filepath.Dir(path))
 	if err != nil {
 		return nil, err
 	}
-	defer dir.Close()
+	dirHandle, err := windows.CreateFile(dirPath, windows.FILE_LIST_DIRECTORY,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: filepath.Dir(path), Err: err}
+	}
+	defer windows.CloseHandle(dirHandle)
 	name, err := windows.NewNTUnicodeString(filepath.Base(path))
 	if err != nil {
 		return nil, err
 	}
-	attrs := windows.OBJECT_ATTRIBUTES{RootDirectory: windows.Handle(dir.Fd()), ObjectName: name, Attributes: windows.OBJ_CASE_INSENSITIVE}
+	attrs := windows.OBJECT_ATTRIBUTES{RootDirectory: dirHandle, ObjectName: name, Attributes: windows.OBJ_CASE_INSENSITIVE}
 	attrs.Length = uint32(unsafe.Sizeof(attrs))
 	var handle windows.Handle
 	err = config.YieldingToReaders(func() error {

@@ -268,6 +268,12 @@ func releaseOwner(in Intent) {
 	}
 }
 
+func openedHereLive(dir, id string) bool {
+	openHere.RLock()
+	defer openHere.RUnlock()
+	return openHere.files[recordPath(dir, id)] != nil
+}
+
 // OpenedHere reports whether this process held the file open when it was
 // read or still owns the call. A reader can defer its notification until
 // the call returns, even if the call ends while the directory is scanned.
@@ -275,9 +281,7 @@ func (in Intent) OpenedHere() bool {
 	if in.activeAtRead {
 		return true
 	}
-	openHere.RLock()
-	defer openHere.RUnlock()
-	return openHere.files[recordPath(in.Dir, in.ID)] != nil
+	return openedHereLive(in.Dir, in.ID)
 }
 
 // MarkSent marks the record in as a call whose write goes out (Sent). An
@@ -295,14 +299,51 @@ func MarkSent(in Intent) error {
 }
 
 // MarkObserved records the first time a terminated receipt without a known
-// outcome timestamp was observed under the create lock, giving its visibility
-// window a durable conservative start across process restarts.
+// outcome timestamp was observed under the receipt lock, giving its visibility
+// window a durable conservative start across process restarts. Re-reading the
+// current receipt from disk under lock ensures a stale snapshot never
+// overwrites a newer outcome or resurrects a closed receipt.
 func MarkObserved(in Intent, at time.Time) (Intent, error) {
-	in.ObservedAt = at
-	if err := write(in); err != nil {
+	path := recordPath(in.Dir, in.ID)
+	if path == "" {
+		return in, os.ErrInvalid
+	}
+	if openedHereLive(in.Dir, in.ID) {
+		return in, config.ErrLocked
+	}
+	if _, err := readReceipt(path, in.ID); err != nil {
+		return Intent{}, err
+	}
+	lockPath := filepath.Join(in.Dir, in.ID+".lock")
+	lockFile, err := config.OpenNoFollow(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
 		return in, err
 	}
-	return in, nil
+	if err := config.LockFile(lockFile); err != nil {
+		lockFile.Close()
+		return in, err
+	}
+	cur, err := readReceipt(path, in.ID)
+	if err != nil {
+		lockFile.Close()
+		if errors.Is(err, os.ErrNotExist) {
+			remove(in.Dir, in.ID, ".lock")
+		}
+		return Intent{}, err
+	}
+	defer lockFile.Close()
+	cur.Dir = in.Dir
+	if !cur.Ended && !cur.Held && !cur.OwnerLock && cur.PID != os.Getpid() && cur.legacyInFlight() {
+		return cur, config.ErrLocked
+	}
+	if cur.Held || (cur.Ended && !cur.EndedAt.IsZero()) || !cur.ObservedAt.IsZero() {
+		return cur, nil
+	}
+	cur.ObservedAt = at
+	if err := write(cur); err != nil {
+		return cur, err
+	}
+	return cur, nil
 }
 
 // HoldCut keeps the record in of a cut call whose change goes on as the
@@ -637,21 +678,22 @@ func readReceipt(file, id string) (Intent, error) {
 }
 
 func (in Intent) snapshotOwner(file string) (Intent, error) {
-	if in.activeAtRead || in.Ended || in.Held || !in.Counts || in.Sent {
+	if in.activeAtRead || in.Ended || in.Held || (!in.Counts && !in.Sent) {
 		return in, nil
 	}
 	in.otherActiveAtRead = in.InFlight()
 	if in.otherActiveAtRead {
 		return in, nil
 	}
-	if !in.OwnerLock && in.PID != os.Getpid() && processAlive(in.PID) {
+	if !in.Sent && !in.OwnerLock && in.PID != os.Getpid() && processAlive(in.PID) {
 		// A PID or wall-clock comparison cannot prove that the original
 		// writer sent nothing. Keep its outcome unknown.
 		in.Counts = false
 		return in, nil
 	}
-	// The owner may have marked the write and exited after the first read.
-	// Only its final receipt can establish that nothing was sent.
+	// The owner may have updated or closed the receipt and exited after the
+	// first read. Re-read so callers observe its final state rather than a
+	// stale in-flight snapshot.
 	final, err := readReceipt(file, in.ID)
 	final.Dir = in.Dir
 	return final, err

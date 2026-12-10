@@ -516,15 +516,20 @@ func TestNetworkRetryChecksHistoricalRecordsAfterParentAdmission(t *testing.T) {
 		for _, scenario := range []string{"matching request", "missing identity", "other parties", "foreign project"} {
 			t.Run(tool+"/"+scenario, func(t *testing.T) {
 				t.Setenv(config.EnvConfigDir, t.TempDir())
+				now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+				restore := clock.Now
+				clock.Now = func() time.Time { return now }
+				t.Cleanup(func() { clock.Now = restore })
+
 				api := new(networkOperationAPI)
+				policy := projectscope.New([]string{raProject})
 				r := waitingRegistry(t, api)
-				r.SetProjectPolicy(projectscope.New([]string{raProject}))
+				r.SetProjectPolicy(policy)
 				eng, _ := r.newEngine(nil)
 				root, _ := r.stateDir()
 				args := map[string]any{"zone_id": receiptZone, "type": "public", "name": "WWW.EAST.EXAMPLE.", "record_type": "a", "value": "192.0.2.1", "confirmed": true}
 				old := intent.Intent{Tool: tool, Name: "WWW.EAST.EXAMPLE.", Target: "zone_id=" + strings.ToUpper(receiptZone),
-					Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng), Sent: true, Ended: true, Surface: "historical-private-surface",
-					StartedAt: clock.Now().Add(-time.Hour)}
+					Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng), Sent: true, Ended: true, Surface: "historical-private-surface"}
 				if tool == "vpc_route_create" {
 					args = map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine, "confirmed": true}
 					old.Name, old.Target = "", "vpc_id="+strings.ToUpper(faultVPC)
@@ -554,15 +559,40 @@ func TestNetworkRetryChecksHistoricalRecordsAfterParentAdmission(t *testing.T) {
 					if failed || api.posts != 1 || out["interrupted"] != nil {
 						t.Fatalf("independent project, posts=%d: %s", api.posts, answer)
 					}
-				} else if out["status"] != "confirmation_required" || api.posts != 0 || (token != "") != (scenario == "matching request") {
-					t.Fatalf("historical record, posts=%d: %s", api.posts, answer)
-				}
-				if token != "" {
+				} else if scenario == "matching request" {
+					wait, _ := recovery["wait_seconds"].(float64)
+					if !failed || out["status"] != "confirmation_required" || api.posts != 0 || token != "" || int(wait) != 60 {
+						t.Fatalf("historical record first observation expected wait_seconds=60 without token, posts=%d: %s", api.posts, answer)
+					}
+					// Process restart at +30s: wait drops to 30s (scoped observation persisted without mutating the historical receipt).
+					now = now.Add(30 * time.Second)
+					rMid := waitingRegistry(t, api)
+					rMid.SetStateDir(root)
+					rMid.SetProjectPolicy(policy)
+					out, answer, failed = callNamed(t, rMid, tool, args)
+					recovery, _ = out["interrupted"].(map[string]any)
+					wait, _ = recovery["wait_seconds"].(float64)
+					if !failed || out["status"] != "confirmation_required" || api.posts != 0 || stringArg(recovery, "retry_confirmation") != "" || int(wait) != 30 {
+						t.Fatalf("historical record after restart at +30s expected wait_seconds=30, posts=%d: %s", api.posts, answer)
+					}
+					// Process restart at +61s: complete empty read opens preview + retry_confirmation token.
+					now = now.Add(31 * time.Second)
+					rAfter := waitingRegistry(t, api)
+					rAfter.SetStateDir(root)
+					rAfter.SetProjectPolicy(policy)
+					out, answer, failed = callNamed(t, rAfter, tool, args)
+					recovery, _ = out["interrupted"].(map[string]any)
+					token = stringArg(recovery, "retry_confirmation")
+					if !failed || out["status"] != "confirmation_required" || api.posts != 0 || token == "" {
+						t.Fatalf("historical record after window and restart expected token, posts=%d: %s", api.posts, answer)
+					}
 					args["retry_confirmation"] = token
-					_, answer, failed = callNamed(t, r, tool, args)
+					_, answer, failed = callNamed(t, rAfter, tool, args)
 					if failed || api.posts != 1 {
 						t.Fatalf("fresh consent, posts=%d: %s", api.posts, answer)
 					}
+				} else if out["status"] != "confirmation_required" || api.posts != 0 || token != "" {
+					t.Fatalf("historical record, posts=%d: %s", api.posts, answer)
 				}
 				after, err := os.ReadFile(path)
 				if err != nil || !bytes.Equal(before, after) || strings.Contains(answer, old.Surface) || strings.Contains(answer, in.Dir) {
@@ -898,8 +928,8 @@ func TestNetworkRetryVisibilityWindowAndListVerification(t *testing.T) {
 }
 
 func TestNetworkVisibilityWaitZeroStartedAt(t *testing.T) {
-	if got := networkVisibilityWait(time.Time{}); got != 60 {
-		t.Fatalf("networkVisibilityWait(time.Time{}) = %d, want 60", got)
+	if got := networkVisibilityWaitAt(time.Time{}, clock.Now()); got != 60 {
+		t.Fatalf("networkVisibilityWaitAt(time.Time{}, now) = %d, want 60", got)
 	}
 }
 
@@ -1153,6 +1183,11 @@ func TestD119_EmptyReadStartingBeforeWindowDoesNotAuthorize(t *testing.T) {
 func TestD119_LegacyAndAcceptedReceiptsRequireCompleteList(t *testing.T) {
 	t.Run("legacy_vpc_route_incomplete_list", func(t *testing.T) {
 		t.Setenv(config.EnvConfigDir, t.TempDir())
+		now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+		restore := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = restore })
+
 		api := new(networkOperationAPI)
 		api.incompleteList = true
 		r := waitingRegistry(t, api)
@@ -1168,7 +1203,7 @@ func TestD119_LegacyAndAcceptedReceiptsRequireCompleteList(t *testing.T) {
 			KeyFingerprint: makerFingerprint(eng),
 			Sent:           true,
 			Ended:          true,
-			StartedAt:      clock.Now().Add(-time.Hour),
+			StartedAt:      now.Add(-time.Hour),
 			Canon:          r.canonArgs("vpc_route_create", args),
 		}
 		in, err := intent.Open(intent.Dir(root), old)
@@ -1180,10 +1215,18 @@ func TestD119_LegacyAndAcceptedReceiptsRequireCompleteList(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// First observation records scoped ObservedAt and waits 60s.
 		out, text, failed := callNamed(t, r, "vpc_route_create", args)
 		cut, _ := out["interrupted"].(map[string]any)
 		if !failed || out["status"] != "confirmation_required" || stringArg(cut, "retry_confirmation") != "" || api.posts != 0 {
-			t.Fatalf("D119: legacy receipt with incomplete list must not issue token, posts=%d: %s", api.posts, text)
+			t.Fatalf("D119: legacy receipt first observation must not issue token, posts=%d: %s", api.posts, text)
+		}
+		// After the 60s window elapses, an incomplete list STILL refuses a token and omits wait_seconds.
+		now = now.Add(networkVisibilityWindow + time.Second)
+		out, text, failed = callNamed(t, r, "vpc_route_create", args)
+		cut, _ = out["interrupted"].(map[string]any)
+		if !failed || out["status"] != "confirmation_required" || stringArg(cut, "retry_confirmation") != "" || cut["wait_seconds"] != nil || stringArg(cut, "read_tool") != "vpc_routes" || api.posts != 0 {
+			t.Fatalf("D119: legacy receipt past window with incomplete list must report only read_tool without token, posts=%d: %s", api.posts, text)
 		}
 		after, err := os.ReadFile(path)
 		if err != nil || !bytes.Equal(before, after) {
@@ -1699,5 +1742,322 @@ func TestD119_SNATLegacyEmptyZonePreflightCatalogue503(t *testing.T) {
 	sameOut, sameText, sameFailed := callNamed(t, r, "snat_create", map[string]any{"name": "legacy-gw", "zone": "ru.AZ-1", "confirmed": true})
 	if !sameFailed || sameOut["reason"] != "CONFIRMATION_REQUIRED" || sameOut["interrupted"] == nil {
 		t.Fatalf("D119: legacy empty-zone receipt must still guard same name on catalogue 503: %s", sameText)
+	}
+}
+
+func TestD119_LegacyEndedWithoutEndedAtRequiresFullWindowFromObservation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		legacy    bool
+		projectID string
+	}{
+		{"modern_with_ended_at", false, raProject},
+		{"legacy_ended_without_ended_at_with_project", true, raProject},
+		{"legacy_ended_without_ended_at_projectless", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(config.EnvConfigDir, t.TempDir())
+			start := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+			now := start.Add(65 * time.Second)
+			restore := clock.Now
+			clock.Now = func() time.Time { return now }
+			t.Cleanup(func() { clock.Now = restore })
+
+			api := new(networkOperationAPI)
+			policy := projectscope.New([]string{raProject})
+			r := waitingRegistry(t, api)
+			r.SetProjectPolicy(policy)
+			eng, err := r.newEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, _ := r.stateDir()
+			args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine, "confirmed": true}
+			rec := intent.Intent{
+				Tool:           "vpc_route_create",
+				Name:           "192.0.2.0/24",
+				Target:         "vpc_id=" + faultVPC,
+				ProjectID:      tc.projectID,
+				Key:            eng.Maker(),
+				KeyFingerprint: makerFingerprint(eng),
+				Sent:           true,
+				Ended:          true,
+				StartedAt:      start,
+				SentAt:         start.Add(time.Second),
+				Canon:          r.canonArgs("vpc_route_create", args),
+			}
+			if !tc.legacy {
+				rec.EndedAt = now
+			}
+			opened, err := intent.Open(intent.Dir(root), rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receiptPath := filepath.Join(opened.Dir, opened.ID+".json")
+			before, err := os.ReadFile(receiptPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// At t=0 (65s after StartedAt, 0s after simulated end): full 60s wait, no token, 0 POSTs.
+			out, text, failed := callNamed(t, r, "vpc_route_create", args)
+			cut, _ := out["interrupted"].(map[string]any)
+			wait, _ := cut["wait_seconds"].(float64)
+			if !failed || out["status"] != "confirmation_required" || int(wait) != 60 || stringArg(cut, "retry_confirmation") != "" || out["preview"] != nil || api.posts != 0 {
+				t.Fatalf("D119 %s at t=0 expected wait_seconds=60 without token/preview, posts=%d: %s", tc.name, api.posts, text)
+			}
+
+			// At +59s (across process restart): still 1s remaining, no token, 0 POSTs.
+			now = now.Add(59 * time.Second)
+			r59 := waitingRegistry(t, api)
+			r59.SetStateDir(root)
+			r59.SetProjectPolicy(policy)
+			out, text, failed = callNamed(t, r59, "vpc_route_create", args)
+			cut, _ = out["interrupted"].(map[string]any)
+			wait, _ = cut["wait_seconds"].(float64)
+			if !failed || out["status"] != "confirmation_required" || int(wait) != 1 || stringArg(cut, "retry_confirmation") != "" || out["preview"] != nil || api.posts != 0 {
+				t.Fatalf("D119 %s at +59s expected wait_seconds=1 without token/preview, posts=%d: %s", tc.name, api.posts, text)
+			}
+
+			// At +60s (across process restart): full empty list read started at +60s opens preview + token.
+			now = now.Add(time.Second)
+			r60 := waitingRegistry(t, api)
+			r60.SetStateDir(root)
+			r60.SetProjectPolicy(policy)
+			out, text, failed = callNamed(t, r60, "vpc_route_create", args)
+			cut, _ = out["interrupted"].(map[string]any)
+			token := stringArg(cut, "retry_confirmation")
+			if !failed || out["status"] != "confirmation_required" || token == "" || out["preview"] == nil || api.posts != 0 {
+				t.Fatalf("D119 %s at +60s expected preview+token, posts=%d: %s", tc.name, api.posts, text)
+			}
+
+			if tc.projectID == "" {
+				after, err := os.ReadFile(receiptPath)
+				if err != nil || !bytes.Equal(before, after) {
+					t.Fatalf("D119 %s modified projectless historical receipt: %v", tc.name, err)
+				}
+			}
+		})
+	}
+}
+
+func TestD119_MixedEmptyArrayAndErrorPayloadBlocksRetryAndPreservesToken(t *testing.T) {
+	for _, tool := range []string{"vpc_route_create", "dns_record_create"} {
+		for _, pageMode := range []string{"first_page_error", "last_page_error"} {
+			t.Run(tool+"/"+pageMode, func(t *testing.T) {
+				t.Setenv(config.EnvConfigDir, t.TempDir())
+				now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+				restore := clock.Now
+				clock.Now = func() time.Time { return now }
+				t.Cleanup(func() { clock.Now = restore })
+
+				var posts atomic.Int32
+				var failPost atomic.Bool
+				failPost.Store(true)
+				var listMode atomic.Value
+				listMode.Store("protobuf_empty")
+
+				f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					switch req.URL.Path {
+					case "/v1/vpcs/" + faultVPC:
+						fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+					case "/v1/vpcs/" + faultVPC + "/routes/static":
+						if req.Method == http.MethodPost {
+							posts.Add(1)
+							if failPost.Load() {
+								http.Error(w, `{"message":"timeout"}`, http.StatusGatewayTimeout)
+								return true
+							}
+							io.WriteString(w, `{"id":"route-created-1","subnet":"192.0.2.0/24"}`)
+							return true
+						}
+						switch listMode.Load().(string) {
+						case "protobuf_empty":
+							io.WriteString(w, `{}`)
+						case "first_page_error":
+							io.WriteString(w, `{"routes":[],"error":{"code":14,"message":"catalog unavailable"}}`)
+						case "last_page_error":
+							if req.URL.Query().Get("pageToken") == "" {
+								io.WriteString(w, `{"routes":[{"id":"other-route","subnet":"198.51.100.0/24"}],"nextPageToken":"p2"}`)
+							} else {
+								io.WriteString(w, `{"routes":[],"error":{"code":14,"message":"page 2 unavailable"}}`)
+							}
+						}
+					case "/v1/publicZones":
+						fmt.Fprintf(w, `{"zones":[{"id":%q,"domain":"east.example.","projectId":%q}]}`, receiptZone, raProject)
+					case "/v1/privateZones":
+						io.WriteString(w, `{"zones":[]}`)
+					case "/v1/publicRecordsSole":
+						if req.Method == http.MethodPost {
+							posts.Add(1)
+							if failPost.Load() {
+								http.Error(w, `{"message":"timeout"}`, http.StatusGatewayTimeout)
+								return true
+							}
+							io.WriteString(w, `{"id":"record-created-1"}`)
+							return true
+						}
+						switch listMode.Load().(string) {
+						case "protobuf_empty":
+							io.WriteString(w, `{}`)
+						case "first_page_error":
+							io.WriteString(w, `{"records":[],"error":{"code":14,"message":"catalog unavailable"}}`)
+						case "last_page_error":
+							if req.URL.Query().Get("pageToken") == "" {
+								io.WriteString(w, `{"records":[{"id":"other-rec","name":"other.east.example.","type":"A"}],"nextPageToken":"p2"}`)
+							} else {
+								io.WriteString(w, `{"records":[],"error":{"code":14,"message":"page 2 unavailable"}}`)
+							}
+						}
+					default:
+						http.NotFound(w, req)
+					}
+					return true
+				}}
+
+				r := waitingRegistry(t, f)
+				args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine, "confirmed": true}
+				if tool == "dns_record_create" {
+					args = map[string]any{"zone_id": receiptZone, "type": "public", "name": "www", "record_type": "A", "value": "192.0.2.1", "confirmed": true}
+				}
+				if _, text, failed := callNamed(t, r, tool, args); !failed || posts.Load() != 1 {
+					t.Fatalf("D119 initial %s: posts=%d %s", tool, posts.Load(), text)
+				}
+				now = now.Add(networkVisibilityWindow + time.Second)
+
+				// Mixed empty-array + non-zero error must be treated as incomplete: no token, no preview, no wait_seconds, 0 extra POSTs.
+				listMode.Store(pageMode)
+				out, text, failed := callNamed(t, r, tool, args)
+				cut, _ := out["interrupted"].(map[string]any)
+				if !failed || out["status"] != "confirmation_required" || stringArg(cut, "retry_confirmation") != "" || cut["wait_seconds"] != nil || out["preview"] != nil || posts.Load() != 1 {
+					t.Fatalf("D119 %s/%s must refuse retry on empty array + error, posts=%d: %s", tool, pageMode, posts.Load(), text)
+				}
+
+				// Valid empty protobuf page {} still works and issues preview + token.
+				listMode.Store("protobuf_empty")
+				out, text, failed = callNamed(t, r, tool, args)
+				cut, _ = out["interrupted"].(map[string]any)
+				token := stringArg(cut, "retry_confirmation")
+				if !failed || out["status"] != "confirmation_required" || token == "" || (out["preview"] == nil && out["will_create"] == nil) || posts.Load() != 1 {
+					t.Fatalf("D119 %s valid empty protobuf {} should issue token+preview, posts=%d: %s", tool, posts.Load(), text)
+				}
+
+				// Presenting the valid token while the list returns empty array + error must NOT burn the token or POST.
+				failPost.Store(false)
+				listMode.Store(pageMode)
+				withToken := maps.Clone(args)
+				withToken["retry_confirmation"] = token
+				out, text, failed = callNamed(t, r, tool, withToken)
+				cut, _ = out["interrupted"].(map[string]any)
+				if !failed || out["status"] != "confirmation_required" || stringArg(cut, "retry_confirmation") != "" || posts.Load() != 1 {
+					t.Fatalf("D119 %s/%s with valid token must block without POST, posts=%d: %s", tool, pageMode, posts.Load(), text)
+				}
+
+				// Once the list recovers to {}, the SAME preserved token authorizes exactly 1 new POST.
+				listMode.Store("protobuf_empty")
+				_, text, failed = callNamed(t, r, tool, withToken)
+				if failed || posts.Load() != 2 {
+					t.Fatalf("D119 %s/%s preserved token should authorize retry after list recovers, posts=%d: %s", tool, pageMode, posts.Load(), text)
+				}
+			})
+		}
+	}
+}
+
+func TestD119_ProjectlessHistoricalReceiptsProgressAcrossRestarts(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		ended     bool
+		startedAt time.Duration
+	}{
+		{"ended_zero_timestamps", true, 0},
+		{"crashed_old_started_at", false, -time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(config.EnvConfigDir, t.TempDir())
+			now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+			restore := clock.Now
+			clock.Now = func() time.Time { return now }
+			t.Cleanup(func() { clock.Now = restore })
+
+			api := new(networkOperationAPI)
+			policy := projectscope.New([]string{raProject})
+			r1 := waitingRegistry(t, api)
+			r1.SetProjectPolicy(policy)
+			eng, err := r1.newEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, _ := r1.stateDir()
+			args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine, "confirmed": true}
+			old := intent.Intent{
+				Tool:           "vpc_route_create",
+				Name:           "",
+				Target:         "vpc_id=" + strings.ToUpper(faultVPC),
+				Key:            eng.Maker(),
+				KeyFingerprint: makerFingerprint(eng),
+				PID:            99999999,
+				Sent:           true,
+				Ended:          tc.ended,
+				Surface:        "historical-private-surface",
+				Canon:          r1.canonArgs("vpc_route_create", args),
+			}
+			if tc.startedAt != 0 {
+				old.StartedAt = now.Add(tc.startedAt)
+			}
+			opened, err := intent.Open(intent.Dir(root), old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receiptPath := filepath.Join(opened.Dir, opened.ID+".json")
+			before, err := os.ReadFile(receiptPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// t=0: 60s wait, no token, 0 POSTs.
+			out, text, failed := callNamed(t, r1, "vpc_route_create", args)
+			cut, _ := out["interrupted"].(map[string]any)
+			wait, _ := cut["wait_seconds"].(float64)
+			if !failed || out["status"] != "confirmation_required" || int(wait) != 60 || stringArg(cut, "retry_confirmation") != "" || api.posts != 0 {
+				t.Fatalf("D119 %s t=0 expected wait_seconds=60, posts=%d: %s", tc.name, api.posts, text)
+			}
+
+			// Restart at +30s: wait drops to 30s.
+			now = now.Add(30 * time.Second)
+			r2 := waitingRegistry(t, api)
+			r2.SetStateDir(root)
+			r2.SetProjectPolicy(policy)
+			out, text, failed = callNamed(t, r2, "vpc_route_create", args)
+			cut, _ = out["interrupted"].(map[string]any)
+			wait, _ = cut["wait_seconds"].(float64)
+			if !failed || out["status"] != "confirmation_required" || int(wait) != 30 || stringArg(cut, "retry_confirmation") != "" || api.posts != 0 {
+				t.Fatalf("D119 %s +30s expected wait_seconds=30, posts=%d: %s", tc.name, api.posts, text)
+			}
+
+			// Restart at +61s: full empty list opens preview + token, and consenting executes 1 POST.
+			now = now.Add(31 * time.Second)
+			r3 := waitingRegistry(t, api)
+			r3.SetStateDir(root)
+			r3.SetProjectPolicy(policy)
+			out, text, failed = callNamed(t, r3, "vpc_route_create", args)
+			cut, _ = out["interrupted"].(map[string]any)
+			token := stringArg(cut, "retry_confirmation")
+			if !failed || out["status"] != "confirmation_required" || token == "" || out["preview"] == nil || api.posts != 0 {
+				t.Fatalf("D119 %s +61s expected token+preview, posts=%d: %s", tc.name, api.posts, text)
+			}
+			withToken := maps.Clone(args)
+			withToken["retry_confirmation"] = token
+			_, text, failed = callNamed(t, r3, "vpc_route_create", withToken)
+			if failed || api.posts != 1 {
+				t.Fatalf("D119 %s retry with token expected 1 POST, posts=%d: %s", tc.name, api.posts, text)
+			}
+
+			// Original projectless historical receipt file must remain byte-for-byte identical.
+			after, err := os.ReadFile(receiptPath)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("D119 %s historical receipt bytes changed: err=%v", tc.name, err)
+			}
+		})
 	}
 }
