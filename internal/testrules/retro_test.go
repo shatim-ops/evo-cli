@@ -44,13 +44,15 @@ var retroOutcomes = []string{"правило", "проверка", "бэклог
 var retroKnown = map[string]string{}
 
 var (
-	retroHeading = regexp.MustCompile(`^### Ретро «([^»·]+?) · ([^»]+)» \(`)
-	retroRef     = regexp.MustCompile(`#\d+|\brun \d+|\bTest[A-Z]\w*`)
-	retroTest    = regexp.MustCompile(`\bTest[A-Z]\w*`)
-	retroOutcome = regexp.MustCompile(`(?:Закрепить|Результат):\s*` + "`?" + `([\p{L}]+)`)
-	retroExample = regexp.MustCompile(`пример, до (\d+\.\d+(?:\.\d+)?)`)
-	retroCount   = regexp.MustCompile("Ретро \\(`handoff/[^`]+-journal\\.md`\\): пунктов (\\d+) — правил (\\d+)[^,]*, проверок (\\d+), бэклог (\\d+), примеров (\\d+), повторов (\\d+), текстом (\\d+)")
-	retroNumber  = regexp.MustCompile(`\d`)
+	retroHeading    = regexp.MustCompile(`^### Ретро «([^»·]+?) · ([^»]+)» \(`)
+	retroRef        = regexp.MustCompile(`#\d+|\brun \d+|\bTest[A-Z]\w*`)
+	retroTest       = regexp.MustCompile(`\bTest[A-Z]\w*`)
+	retroOutcome    = regexp.MustCompile(`(?:Закрепить|Результат):\s*` + "`?" + `([\p{L}]+)`)
+	retroExample    = regexp.MustCompile(`пример, до (\d+\.\d+(?:\.\d+)?)`)
+	retroCount      = regexp.MustCompile("Ретро \\(`handoff/[^`]+-journal\\.md`\\): пунктов (\\d+) — правил (\\d+)[^,]*, проверок (\\d+), бэклог (\\d+), примеров (\\d+), повторов (\\d+), текстом (\\d+)")
+	retroNumber     = regexp.MustCompile(`\d`)
+	retroVersionPRs = regexp.MustCompile(`объём версии:\s*(\d+)\s*PR\b`)
+	handoffRangePRs = regexp.MustCompile("PR в диапазоне `[^`]+`:\\s*(\\d+)\\.")
 )
 
 type retroItem struct {
@@ -153,7 +155,11 @@ func TestRetro_Rules(t *testing.T) {
 					flag(who+": R2 an outcome not in the list", fmt.Sprintf("%q in %q, want one of %v", o, it.text, retroOutcomes))
 				}
 				if strings.HasPrefix(it.kind, "Дороже") {
-					if !retroNumber.MatchString(it.text) {
+					costText := it.text
+					if loc := retroOutcome.FindStringIndex(it.text); loc != nil {
+						costText = it.text[:loc[0]]
+					}
+					if !retroNumber.MatchString(costText) {
 						flag(who+": R2 a cost without a number", it.text)
 					}
 				} else if !retroRef.MatchString(it.text) {
@@ -203,6 +209,32 @@ func TestRetro_Rules(t *testing.T) {
 		b, err := os.ReadFile(filepath.Join(dir, v+".md"))
 		if err != nil {
 			continue
+		}
+		// R2 version PR volume: when a cost item cites the release volume
+		// («объём версии: N PR»), it must match the exact PR count recorded in
+		// handoff/<version>.md («PR в диапазоне ...: M.»).
+		var wantVersionPRs int
+		var hasVersionPRs bool
+		if pm := handoffRangePRs.FindSubmatch(b); pm != nil {
+			wantVersionPRs, _ = strconv.Atoi(string(pm[1]))
+			hasVersionPRs = true
+		}
+		for _, r := range all[v] {
+			who := fmt.Sprintf("%s «%s»", v, roleName(r.role))
+			for _, it := range r.items {
+				if !strings.HasPrefix(it.kind, "Дороже") {
+					continue
+				}
+				for _, vm := range retroVersionPRs.FindAllStringSubmatch(it.text, -1) {
+					gotPRs, _ := strconv.Atoi(vm[1])
+					if !hasVersionPRs {
+						flag(who+": R2 version PR count has no exact metric in handoff/"+v+".md", it.text)
+					} else if gotPRs != wantVersionPRs {
+						flag(who+": R2 version PR count does not match handoff/"+v+".md",
+							fmt.Sprintf("%d PR in journal, handoff/%s.md gives %d", gotPRs, v, wantVersionPRs))
+					}
+				}
+			}
 		}
 		m := retroCount.FindStringSubmatch(string(b))
 		if m == nil {
