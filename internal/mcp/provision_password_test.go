@@ -48,7 +48,7 @@ func (*provisionCloud) ListFlavors(context.Context) ([]*provision.Flavor, error)
 	return []*provision.Flavor{{ID: "00000000-0000-4000-8000-0000000000f1", Name: "lowcost10-1-1", VCPUs: 1, RAMGB: 1, Share: "1:10", GPU: new(int), Type: &provision.FlavorType{}}}, nil
 }
 func (*provisionCloud) GetImage(context.Context, string) (*provision.ImageDetail, error) {
-	return &provision.ImageDetail{ID: "00000000-0000-4000-8000-0000000000a1", Name: "Ubuntu-24.04", MetadataFields: []provision.ImageMetadataField{
+	return &provision.ImageDetail{ID: "00000000-0000-4000-8000-0000000000a1", Name: "Ubuntu-24.04", Public: true, Type: provision.ImageTypePublic, MetadataFields: []provision.ImageMetadataField{
 		{Name: "name", FieldType: "linux_login", DefaultValue: "user1", MandatoryGroup: "name"},
 		{Name: "public_key", FieldType: "public_key", MandatoryGroup: "authentication"},
 		{Name: "linux_password", FieldType: "linux_password", MandatoryGroup: "authentication", Sensitive: true},
@@ -56,6 +56,9 @@ func (*provisionCloud) GetImage(context.Context, string) (*provision.ImageDetail
 }
 func (*provisionCloud) ListImages(context.Context, ...provision.ImageFilter) ([]*provision.Image, error) {
 	return []*provision.Image{{ID: "00000000-0000-4000-8000-0000000000a1", Name: "Ubuntu-24.04"}}, nil
+}
+func (*provisionCloud) ListImagesInProject(context.Context, string) ([]*provision.Image, error) {
+	return nil, nil
 }
 func (*provisionCloud) ListSubnets(context.Context, string) ([]*provision.Subnet, error) {
 	return []*provision.Subnet{{ID: "00000000-0000-4000-8000-0000000000b1", Name: "default"}}, nil

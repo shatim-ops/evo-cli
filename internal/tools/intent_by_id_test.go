@@ -56,8 +56,14 @@ func TestDoctor_CutDeleteByIDIsCheckedByID(t *testing.T) {
 		{name: "not there, another key", tool: "cert_delete", arg: "id", id: resGone,
 			key: &state.Maker{ServiceAccountID: "sa-other", KeyID: "ot…er"}, says: "sent with another key"},
 		{name: "a disk gone by id", tool: "disk_delete", arg: "disk_id", id: resGone, closed: true, says: "the delete took effect"},
-		{name: "a kind with no read by id", tool: "kafka_delete", arg: "cluster_id", id: resGone, says: "no read by id"},
-		{name: "a kind with no read by id, of another project", tool: "kafka_delete", arg: "cluster_id", id: resForeign, says: "no read by id"},
+		{name: "a Kafka cluster gone by id", tool: "kafka_delete", arg: "cluster_id", id: resGone, closed: true, says: "the delete took effect"},
+		{name: "a Redis cluster gone by id", tool: "redis_delete", arg: "cluster_id", id: resGone, closed: true, says: "the delete took effect"},
+		{name: "a DNS zone gone by id", tool: "dns_zone_delete", arg: "id", id: resGone, closed: true, says: "the delete took effect"},
+		{name: "a DNS record gone by id", tool: "dns_record_delete", arg: "record_id", id: resGone, closed: true, says: "the delete took effect"},
+		{name: "a DNS zone refused on read", tool: "dns_zone_delete", arg: "id", id: resGone, status: http.StatusForbidden, says: "could not read"},
+		{name: "a DNS record refused on read", tool: "dns_record_delete", arg: "record_id", id: resGone, status: http.StatusForbidden, says: "could not read"},
+		{name: "a kind with no read by id", tool: "snat_delete", arg: "id", id: resGone, says: "no read by id"},
+		{name: "a kind with no read by id, of another project", tool: "snat_delete", arg: "id", id: resForeign, says: "no read by id"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := &ownerFake{goneStatus: c.status}
