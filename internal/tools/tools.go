@@ -67,25 +67,23 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name: "provision",
-			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public floating IP unless no_public_ip. " +
-				"evo fills SSH key, VM name, login and password. Supply other required image_metadata from image_get.fields_required. " +
-				"Refuses missing image or region (see 'missing'), inaccessible image or missing field. " +
-				"Returns ssh or access_file for the owner, and state_dir (key, state). For HTTP SSH, provide your public key.",
+			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public IP. " +
+				"Returns ssh/access_file for the owner, state_dir (key, state).",
 			InputSchema: objSchema(map[string]any{
-				"name":       strProp("VM name."),
-				"flavor":     strProp("Flavor name or UUID. Default: smallest lowcost, not free-tier."),
-				"region":     strProp("Zone name or UUID. Default: the server's CLOUDRU_REGION."),
-				"project_id": strProp("Project UUID."),
-				"image":      strProp("Boot image name or UUID, e.g. 'Ubuntu-24.04'. Not with image_id."),
-				"image_id":   strProp("Image UUID."),
+				"name":       strProp("Name"),
+				"flavor":     strProp("smallest lowcost, not free-tier"),
+				"region":     strProp("Zone"),
+				"project_id": strProp("ID"),
+				"image":      strProp("Image"),
+				"image_id":   strProp("UUID"),
 				"image_metadata": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"},
-					"description": "Image metadata fields by name; they override evo's. An undeclared field is refused."},
+					"description": "Fields"},
 				"ports": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
-					"description": "Inbound ports to open from cidr, e.g. [\"80\", \"53/udp\"] (tcp by default), in the zone's shared security group; destroy deletes the rules evo created."},
-				"cidr":         cidrProp(portsCidrDesc),
-				"disk_size":    atLeast(0, intProp("Boot disk, GB (default 10 or the image's min_disk).")),
-				"subnet_id":    strProp("Subnet UUID or name (default: zone's)."),
-				"no_public_ip": boolProp("Private VM, no floating IP."),
+					"description": "Ports"},
+				"cidr":         cidrProp("Default 0.0.0.0/0 (internet, SG)"),
+				"disk_size":    atLeast(0, intProp("GB")),
+				"subnet_id":    strProp("UUID or name"),
+				"no_public_ip": boolProp("Private VM, no public IP."),
 				"confirmed":    confirmedProp(),
 				"wait":         boolProp(waitDesc),
 				continuedVMArg: uuidProp(continuedVMDesc),
@@ -254,27 +252,27 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "deploy_plan",
-			Description: "Read-only VM plan: flavor, image, zone, disk, network, SSH, monthly cost and plan_id (cost.source: the Cloud.ru price API, else a rate-card estimate; an image license is never included). auto mode: pass the product's cpu/ram_gb/disk_gb, defaults fill the rest; manual: flavor, zone, image, disk_type. Show the plan and its cost to the person, then deploy_apply with the plan_id.",
+			Description: "Read-only VM plan: size, image, zone, disk, cost (no license), plan_id. Show the person, then deploy_apply.",
 			InputSchema: objSchema(map[string]any{
-				"base_plan_id": strProp("Patch a prior plan_id with these fields, yielding a new plan_id."),
-				"product":      strProp("Product (names the VM)."),
-				"mode":         strProp("'auto' (default) or 'manual'."),
-				"cpu":          intProp("vCPUs. Auto picks the smallest fitting flavor."),
-				"ram_gb":       intProp("RAM needed, GB."),
-				"disk_gb":      intProp("Boot disk, GB (default 10)."),
-				"ports":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Ports deploy_apply opens from cidr in the zone's shared security group, e.g. [80,443]; destroy deletes the rules it created."},
-				"cidr":         cidrProp(portsCidrDesc),
-				"name":         strProp("VM name (default: <product>-<timestamp>)."),
-				"compose_file": strProp("docker-compose.yml of a compose deploy (sets compose_required); with it an Astra Linux, Alt or RED OS image is refused: no Docker for them."),
-				"external_ip":  boolProp("Public floating IP (default true)."),
-				"flavor":       strProp("manual: flavor name. Default: the configured flavor unless cpu/ram_gb are given, else auto-sized."),
-				"zone":         strProp("manual: zone name or UUID. Default: the configured region, else ru.AZ-2."),
-				"image":        strProp("manual: image name or UUID. Default: the configured image, else Ubuntu 24.04."),
-				"disk_type":    strProp("manual: disk type name, e.g. 'SSD'."),
-				"login":        strProp("VM login (default user1)."),
-				"ssh_key":      strProp("SSH public key. Omitted: evo's deploy key of the directory (.evo/id_ed25519.pub), so the agent can SSH in; add the person's key afterwards."),
+				"base_plan_id": strProp("Patch plan_id."),
+				"product":      strProp("Product."),
+				"mode":         strProp("auto or manual."),
+				"cpu":          intProp("vCPUs."),
+				"ram_gb":       intProp("RAM GB."),
+				"disk_gb":      intProp("Disk GB (10)."),
+				"ports":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Ports."},
+				"cidr":         cidrProp("Default 0.0.0.0/0 (internet, shared SG)."),
+				"name":         strProp("VM name."),
+				"compose_file": strProp("Compose (Ubuntu/Deb)."),
+				"external_ip":  boolProp("Public IP."),
+				"flavor":       strProp("Flavor (manual)."),
+				"zone":         strProp("Zone."),
+				"image":        strProp("Image."),
+				"disk_type":    strProp("Disk type."),
+				"login":        strProp("Login."),
+				"ssh_key":      strProp("SSH public key."),
 				"image_metadata": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"},
-					"description": "The image's mandatory metadata fields evo cannot fill (image_get: fields_required), by name; without them the plan is refused. Kept in the local plan file."},
+					"description": "Image fields."},
 			}),
 		},
 		{
@@ -824,21 +822,21 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "pg_create",
-			Description: "Create a Managed PostgreSQL cluster. Refuses a taken name. Private only. No subnet_id: prefer the main subnet of the profile's zone or, if unset, of an open zone with a project subnet (ru.AZ-2 first).",
+			Description: "Create a Managed PostgreSQL cluster. Refuses a taken name. Private. No subnet_id: prefer the main subnet of the profile's zone or, if unset, of an open zone with a project subnet (ru.AZ-2 first).",
 			InputSchema: objSchema(map[string]any{
-				"name":                  strProp("Cluster name."),
-				"version":               strProp("Version. Default: latest."),
-				"specification_id":      strProp("Spec UUID or cpu and ram."),
-				"cpu":                   intProp("vCPU, with ram: picks the spec."),
-				"ram":                   intProp("RAM GB, with cpu."),
-				"storage_gb":            atLeast(1, intProp("Disk GB (default: spec minimum).")),
-				"instances":             atLeast(1, intProp("Nodes: 1-2 standard, 1-3 business (default 1).")),
-				"subnet_id":             strProp("Subnet UUID or name; sets the zone."),
-				"initial_database":      strProp("Ownerless DB (default 'defaultdb'). Owned DB: pg_db_create."),
-				"description":           strProp("Description."),
-				"no_backup":             boolProp("Disable auto backups (default false). CANNOT be changed after creation."),
-				"backup_schedule":       strProp("CRON (default '0 3 * * 0', minimum 6h gap)."),
-				"backup_retention_days": inRange(1, 30, intProp("Retention days (default 14).")),
+				"name":                  strProp("Name."),
+				"version":               strProp("PG version."),
+				"specification_id":      strProp("Spec UUID (or cpu+ram)."),
+				"cpu":                   intProp("vCPU."),
+				"ram":                   intProp("RAM GB."),
+				"storage_gb":            atLeast(1, intProp("Disk GB.")),
+				"instances":             atLeast(1, intProp("Nodes: 1-2 std, 1-3 bus.")),
+				"subnet_id":             strProp("Subnet UUID or name."),
+				"initial_database":      strProp("DB (owned: pg_db_create)."),
+				"description":           strProp("Note."),
+				"no_backup":             boolProp("No backups; CANNOT be changed after creation."),
+				"backup_schedule":       strProp("CRON (>=6h)."),
+				"backup_retention_days": inRange(1, 30, intProp("Days (14).")),
 				"confirmed":             confirmedProp(),
 			}, "name"),
 		},
@@ -1508,7 +1506,7 @@ func (s *Registry) registerTools() {
 			Description: "Create an Object Storage (S3) bucket. Use this when a bucket doesn't exist yet (s3_put needs an existing bucket). A bucket you already own answers already_exists with no question: this call did not create it.",
 			InputSchema: objSchema(map[string]any{
 				"bucket":    strProp("New bucket name: 3-63 lowercase letters, digits, dots and hyphens, unique within the tenant. Required."),
-				"region":    strProp("Region: only ru-central-1 is accepted (the API answers 'unexpected region' otherwise). Optional; default: the configured S3 region."),
+				"s3_region": strProp("S3 region: only ru-central-1 is accepted (the API answers 'unexpected region' otherwise). Optional; default: the configured S3 region."),
 				"confirmed": confirmedProp(),
 			}, "bucket"),
 		},
@@ -1803,6 +1801,11 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			eng.Printer = logAndProgress(ctx, &buf)
 
 			force, _ := args["force"].(bool)
+			if eng.DeployUpdateOf(force) == nil {
+				if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+					return s.deployRefusal(eng, err, nil), true
+				}
+			}
 			var deployment engine.DeployResult
 			opts := engine.DeployOptions{Result: &deployment,
 				ComposeFile:    eng.Config.ComposeFile,
@@ -2057,6 +2060,9 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 	}
 	// The VM deploy would create, with the reads of provision's preview
 	// (spec REQ-7).
+	if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+		return "", err
+	}
 	answer["update"] = false
 	p, err := eng.DeployPreview(ctx, stringArg(args, "cidr"))
 	if err != nil {
@@ -2228,6 +2234,9 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		fields["missing"] = missing
 		return answered(errAnswer(err, fields), true), nil
 	}
+	if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+		return nil, err
+	}
 	noPublicIP, _ := args["no_public_ip"].(bool)
 	// The configuration names the project, the zone and the image; the
 	// reads of the preview (flavor, zone and image names, the subnet and
@@ -2379,6 +2388,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	// The image with its metadata fields: image_id by UUID, image by name
 	// (images.Resolve: ambiguous is USAGE with the candidates, none is
 	// NOT_FOUND).
+	if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+		return errResult(err), true
+	}
 	imgDetail, err := eng.BootImage(ctx, projectID)
 	if err != nil {
 		return errResult(err), true
@@ -2481,11 +2493,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	if subnet != nil {
 		gateway = subnet.DefaultGateway
 		if subnet.NoDNS() {
-			netWarnings = append(netWarnings, i18n.Tf(
-				"subnet %s has no DNS servers: the VM will not resolve names — Docker and images will not download; add a DNS server to the subnet in the Cloud.ru console",
-				"в подсети %s не указаны DNS-серверы: ВМ не будет разрешать имена — Docker и образы не скачаются; добавьте DNS-сервер в настройках подсети в консоли Cloud.ru",
-				quoteCloud(subnet.Name),
-			))
+			netWarnings = append(netWarnings, provision.SubnetNoDNSWarning(subnet.Name))
 		}
 	}
 	// The zone's default group (provision.PickSecurityGroup, as deploy).
@@ -4652,7 +4660,7 @@ const deleteWaitDesc = "false: answer deleting at once. Default: wait up to ~45 
 // waitDesc is the wait argument of a tool that waits for what it creates
 // (D69): over MCP the call answers within MCPCallBudget, in the CLI it
 // waits until the work ends.
-const waitDesc = "Omitted: MCP answers within ~45 s (status creating), the CLI waits for the VM. false: answer once the cloud took the create. true: wait until it runs (raise the client's tool timeout)."
+const waitDesc = "Omitted: MCP ~45s (creating), CLI waits; false: creating; true: wait for start (may time out)."
 
 const confirmedDesc = "Omit for the preview; true only after the person approved it."
 

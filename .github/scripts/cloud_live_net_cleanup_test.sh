@@ -20,6 +20,7 @@ trap finish_test EXIT
 . "$here/fake_evo.sh"
 fake_evo_install "$work/bin"
 export PATH="$work/bin:$PATH" RUN=r5a1 KEY_ID=test SECRET=test PROJECT=test
+export GITHUB_RUN_NUMBER=5 GITHUB_RUN_ATTEMPT=1
 export GITHUB_STEP_SUMMARY=/dev/null SWEEP_PAUSE=0 API_RETRY_PAUSE=0
 prefix=evo-e2e-net-$RUN
 
@@ -28,13 +29,13 @@ world() {
 	mkdir "$FAKE_DIR"
 	: >"$FAKE_DIR/actions"
 	touch "$FAKE_DIR/foreign-rule" "$FAKE_DIR/old-rule"
-	for tool in lb_list tg_list snat_list list_floating_ips disk_list list_subnets; do
-		fake_evo_answer "$tool" 0 0 '{}'
+	for pair in lb_list:load_balancers tg_list:target_groups snat_list:nat_gateways list_floating_ips:floating_ips disk_list:disks list_subnets:subnets; do
+		fake_evo_answer "${pair%:*}" 0 0 "$(jq -nc --arg k "${pair#*:}" '{($k):[]}')"
 	done
 	# r5a10 начинается так же, как r5a1, но это другая попытка запуска.
 	fake_evo_answer vm_list 0 0 '{"vms":[{"id":"other-vm","name":"evo-e2e-net-r5a10-a"}]}'
 	fake_evo_answer list_zones 0 0 '{"zones":[]}'
-	fake_evo_answer vpc_list 0 0 '{"vpcs":[{"id":"shared-vpc"},{"id":"another-vpc"}]}'
+	fake_evo_answer vpc_list 0 0 '{"vpcs":[{"id":"shared-vpc","name":"default"},{"id":"another-vpc","name":"other"}]}'
 	fake_evo_answer vpc_route_create 0 0 '{"status":"creating","operation_id":"create-op","route_id":"own-route"}'
 	fake_evo_answer vpc_operation 0 0 '{"done":true,"resourceId":"own-route"}'
 	fake_evo_answer vpc_route_delete 0 0 '{"status":"deleting","operation_id":"delete-op"}'
@@ -256,9 +257,38 @@ create_receipts() {
 }
 export -f create_sg_rule_receipt create_receipts
 
+# Страховка на новом раннере: в облаке есть ресурсы прежнего шага, но
+# квитанции утрачены. По совпадению имени или подсети их не удаляем.
+world runner_lost
+touch "$FAKE_DIR/own-route" "$FAKE_DIR/own-sg"
+if "$here/cloud-live.sh" sweep "$prefix" net >"$FAKE_DIR/out" 2>&1; then
+	echo 'ждали unknown после потери раннера'; exit 1
+fi
+grep -Fq 'route: unknown' "$FAKE_DIR/out"
+grep -Fq 'net_sg: unknown' "$FAKE_DIR/out"
+check_actions ''
+
+# Правильные id в квитанции соседнего проекта, прогона или попытки
+# также не дают права на удаление ни группы, ни маршрута.
+for key in project run attempt; do
+	world "foreign-$key"
+	net_steps interrupted create_receipts >"$FAKE_DIR/out" 2>&1
+	for receipt in "$FAKE_DIR"/evo-e2e-net-*.json; do
+		jq --arg key "$key" '.[$key] = "other"' "$receipt" >"$receipt.new"
+		mv "$receipt.new" "$receipt"
+	done
+	if "$here/cloud-live.sh" sweep "$prefix" net >>"$FAKE_DIR/out" 2>&1; then
+		echo "ждали отказ при несовпадении $key"; exit 1
+	fi
+	grep -Fq 'route: unknown' "$FAKE_DIR/out"
+	grep -Fq 'net_sg: unknown' "$FAKE_DIR/out"
+	check_actions ''
+done
+
 # Штатный сценарий проверяет обе команды на собственной группе; код выхода
 # и журнал также подтверждают, что EXIT убрал именно эту группу.
 world ports
+net_steps interrupted record_route_receipt shared-vpc create-op own-route true >"$FAKE_DIR/out" 2>&1
 net_steps normal net_ports test-zone >"$FAKE_DIR/out" 2>&1
 port_args='--arg security_group=own-sg --arg ports=[18085] --arg cidr=198.18.255.1/32 --json'
 check_actions "$(printf '%s\n' "--yes tools call open_ports $port_args" "--yes tools call open_ports $port_args" \
@@ -267,6 +297,10 @@ check_actions "$(printf '%s\n' "--yes tools call open_ports $port_args" "--yes t
 # Штатный шаг: после успешного создания в списке перед собственным стоит
 # чужой маршрут в том же VPC с той же подсетью. Проверяем точный ID удаления.
 world route
+net_steps interrupted net_create_group test-zone >"$FAKE_DIR/out" 2>&1
+net_steps interrupted cleanup_net_group >>"$FAKE_DIR/out" 2>&1
+check_actions "$own_group_delete"$'\n'
+: >"$FAKE_DIR/actions"
 net_steps normal route_steps shared-vpc vm-owned iface-owned >"$FAKE_DIR/out" 2>&1
 check_actions "$own_route_delete"$'\n'
 
