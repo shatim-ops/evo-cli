@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -61,10 +62,10 @@ func TestD119_CloseAndMarkObservedCrossProcessLockOrder(t *testing.T) {
 			}
 		case "close_hold":
 			origRemove := removeReceiptFiles
-			removeReceiptFiles = func(d, recID string, lockFile *os.File) {
+			removeReceiptFiles = func(intentsRoot *os.Root, d, recID string, lockFile *os.File) error {
 				fmt.Println("LOCKED_FOR_CLOSE")
 				_, _ = io.Copy(io.Discard, os.Stdin)
-				origRemove(d, recID, lockFile)
+				return origRemove(intentsRoot, d, recID, lockFile)
 			}
 			defer func() { removeReceiptFiles = origRemove }()
 			if err := Close(rec, history.Outcome{Result: history.Found}); err != nil {
@@ -354,6 +355,171 @@ func TestD119_CloseAndMarkObservedCrossProcessLockOrder(t *testing.T) {
 			t.Fatalf("receipt must remain intact after MarkObserved identity failure: err=%v", err)
 		}
 	})
+
+	t.Run("close_timeout_series_no_goroutine_or_fd_leak", func(t *testing.T) {
+		dir := Dir(t.TempDir())
+		rec := writeTerminatedReceipt(t, dir)
+		before, err := os.ReadFile(recordPath(dir, rec.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		origWait := receiptCloseWait
+		receiptCloseWait = 20 * time.Millisecond
+		t.Cleanup(func() { receiptCloseWait = origWait })
+
+		holdCmd, holdIn, holdOut, holdErr := startChild(t, "hold_meta_lock", dir, rec.ID)
+		line, err := holdOut.ReadString('\n')
+		if err != nil || strings.TrimSpace(line) != "META_LOCKED" {
+			_ = holdIn.Close()
+			_ = holdCmd.Wait()
+			t.Fatalf("hold child failed to reach META_LOCKED: line=%q err=%v stderr=%s", line, err, holdErr.String())
+		}
+		released := false
+		t.Cleanup(func() {
+			if !released {
+				_ = holdIn.Close()
+				_ = holdCmd.Wait()
+			}
+		})
+
+		// Warm up once before capturing baseline goroutines and descriptors.
+		if err := Close(rec, history.Outcome{Result: history.Found}); !errors.Is(err, config.ErrLocked) {
+			t.Fatalf("warm-up Close = %v, want config.ErrLocked", err)
+		}
+		beforeG := runtime.NumGoroutine()
+		beforeFDs, hasFDs := countOpenFDs(t)
+
+		const attempts = 10
+		for i := range attempts {
+			if err := Close(rec, history.Outcome{Result: history.Found}); !errors.Is(err, config.ErrLocked) {
+				t.Fatalf("attempt %d: Close = %v, want config.ErrLocked", i+1, err)
+			}
+		}
+
+		afterG := runtime.NumGoroutine()
+		if afterG > beforeG+2 {
+			t.Fatalf("timed-out Close attempts leaked goroutines: before=%d after=%d (attempts=%d)", beforeG, afterG, attempts)
+		}
+		if hasFDs {
+			afterFDs, ok := countOpenFDs(t)
+			if ok && afterFDs > beforeFDs+2 {
+				t.Fatalf("timed-out Close attempts leaked file descriptors: before=%d after=%d (attempts=%d)", beforeFDs, afterFDs, attempts)
+			}
+		}
+
+		after, err := os.ReadFile(recordPath(dir, rec.ID))
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("receipt bytes changed after timed-out Close series: err=%v", err)
+		}
+		if lines := journalLines(t, dir); len(lines) != 0 {
+			t.Fatalf("timed-out Close series must not write completion journal lines, got %+v", lines)
+		}
+
+		// Releasing the child lock must leave no stale handles blocking cleanup.
+		released = true
+		if err := holdIn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := holdCmd.Wait(); err != nil {
+			t.Fatalf("hold child failed: %v (stderr=%s)", err, holdErr.String())
+		}
+		if err := Close(rec, history.Outcome{Result: history.Found, ResourceID: "res-1"}); err != nil {
+			t.Fatalf("Close after meta lock released failed: %v", err)
+		}
+		for _, suffix := range []string{".json", ".lock", ".meta.lock"} {
+			if _, err := os.Lstat(filepath.Join(dir, rec.ID+suffix)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("file %s left behind after recovery Close: stat err=%v", suffix, err)
+			}
+		}
+	})
+}
+
+func TestD119_CloseReturnsJSONRemoveErrorAndRetriesCleanly(t *testing.T) {
+	dir := Dir(t.TempDir())
+	if err := config.MkdirPrivate(dir); err != nil {
+		t.Fatal(err)
+	}
+	rec := Intent{
+		ID:             "abcdef0123456789",
+		Tool:           "snat_create",
+		Name:           "egress",
+		Target:         "availability_zone_id=az-1",
+		ProjectID:      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		Key:            &state.Maker{ServiceAccountID: "sa-rm"},
+		KeyFingerprint: "fp-rm",
+		Surface:        "cli",
+		PID:            99999999,
+		Counts:         true,
+		Sent:           true,
+		Ended:          true,
+		OwnerLock:      true,
+		StartedAt:      time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC),
+		Dir:            dir,
+	}
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.WriteFileAtomic(recordPath(dir, rec.ID), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(recordPath(dir, rec.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	removeErr := errors.New("simulated unlink failure")
+	origRemove := removeReceiptFile
+	removeReceiptFile = func(root *os.Root, name string) error {
+		if name == rec.ID+".json" {
+			return removeErr
+		}
+		return origRemove(root, name)
+	}
+	t.Cleanup(func() { removeReceiptFile = origRemove })
+
+	err = Close(rec, history.Outcome{Result: history.Found, ResourceID: "gw-1"})
+	if !errors.Is(err, removeErr) {
+		t.Fatalf("Close on JSON remove failure = %v, want %v", err, removeErr)
+	}
+	after, err := os.ReadFile(recordPath(dir, rec.ID))
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("receipt must remain intact on JSON remove failure: err=%v", err)
+	}
+
+	// Already-removed JSON (os.ErrNotExist) must be treated as success.
+	removeReceiptFile = func(root *os.Root, name string) error {
+		if name == rec.ID+".json" {
+			return os.ErrNotExist
+		}
+		return origRemove(root, name)
+	}
+	if err := Close(rec, history.Outcome{Result: history.Found, ResourceID: "gw-1"}); err != nil {
+		t.Fatalf("Close when JSON already absent = %v, want nil", err)
+	}
+
+	// Restore real remove and verify retry cleans up receipt and keeps journal consistent.
+	removeReceiptFile = origRemove
+	if err := Close(rec, history.Outcome{Result: history.Found, ResourceID: "gw-1"}); err != nil {
+		t.Fatalf("Close retry after recovery failed: %v", err)
+	}
+	for _, suffix := range []string{".json", ".lock", ".meta.lock"} {
+		if _, err := os.Lstat(filepath.Join(dir, rec.ID+suffix)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("file %s left behind after Close retry: stat err=%v", suffix, err)
+		}
+	}
+	j, err := history.ReadAll(history.DirOf(dir), nil)
+	if err != nil {
+		t.Fatalf("history.ReadAll failed: %v", err)
+	}
+	if j.Skipped != 0 || len(j.Lines) == 0 {
+		t.Fatalf("unexpected journal state after Close retry: %+v", j)
+	}
+	last := j.Lines[len(j.Lines)-1]
+	if last.IntentID != rec.ID || last.Outcome != history.Found || last.ResourceID != "gw-1" {
+		t.Fatalf("unexpected last journal line after Close retry: %+v", last)
+	}
 }
 
 func TestOpenIntentsRoot_PropagatesRestrictToOwnerError(t *testing.T) {
@@ -384,29 +550,39 @@ func TestOpenIntentsRoot_PropagatesRestrictToOwnerError(t *testing.T) {
 			}
 			t.Cleanup(func() { restrictDirToOwner = origRestrict })
 
-			if target == "visibility" {
-				intentsRoot, err := OpenIntentsRoot(intentsDir)
-				if err != nil {
-					t.Fatalf("OpenIntentsRoot unexpected error: %v", err)
+			openTarget := func() error {
+				if target == "visibility" {
+					intentsRoot, err := OpenIntentsRoot(intentsDir)
+					if err != nil {
+						return err
+					}
+					defer intentsRoot.Close()
+					visRoot, err := OpenPrivateSubdir(intentsRoot, visDir, "visibility")
+					if visRoot != nil {
+						_ = visRoot.Close()
+					}
+					return err
 				}
-				defer intentsRoot.Close()
-				visRoot, err := OpenPrivateSubdir(intentsRoot, visDir, "visibility")
-				if visRoot != nil {
-					_ = visRoot.Close()
+				r, err := OpenIntentsRoot(intentsDir)
+				if r != nil {
+					_ = r.Close()
 				}
-				if !errors.Is(err, wantErr) {
-					t.Fatalf("OpenPrivateSubdir(visibility) = %v, want %v", err, wantErr)
-				}
-				return
+				return err
 			}
 
-			r, err := OpenIntentsRoot(intentsDir)
-			if r != nil {
-				_ = r.Close()
+			// Two consecutive calls under persistent RestrictToOwner failure must both fail.
+			for attempt := range 2 {
+				if err := openTarget(); !errors.Is(err, wantErr) {
+					t.Fatalf("attempt %d: open %s = %v, want %v", attempt+1, target, err, wantErr)
+				}
 			}
-			if !errors.Is(err, wantErr) {
-				t.Fatalf("OpenIntentsRoot(%s) = %v, want %v", target, err, wantErr)
+
+			// After recovery, opening succeeds and the directory has actual owner-only protection.
+			restrictDirToOwner = origRestrict
+			if err := openTarget(); err != nil {
+				t.Fatalf("open %s after recovery failed: %v", target, err)
 			}
+			verifyPrivateDirProtection(t, failPath)
 		})
 	}
 }

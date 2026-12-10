@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -127,10 +128,15 @@ func networkTargetsOverlap(tool, name, target, oldName, oldTarget string) bool {
 // doctor diagnostics so a closed SNAT intent never loses paid-retry protection.
 func (r *Registry) settleObservedIntent(in intent.Intent, id string, row map[string]any, eng *engine.Engine) bool {
 	if in.Tool == "snat_create" {
-		mc := networkReceipt(in)
-		if mc.ProjectID == "" && eng != nil {
-			mc.ProjectID = projectscope.Canonical(eng.Config.ProjectID)
+		project := projectscope.Canonical(in.ProjectID)
+		if project == "" {
+			return false
 		}
+		if eng != nil && eng.Config.ProjectID != "" && project != projectscope.Canonical(eng.Config.ProjectID) {
+			return false
+		}
+		mc := networkReceipt(in)
+		mc.ProjectID = project
 		if mc.Key == nil && eng != nil {
 			mc.Key = eng.Maker()
 		}
@@ -378,6 +384,36 @@ type networkReservation struct {
 	claimedToken                string
 }
 
+// verifyNetworkStateBoundary rejects symlinks, reparse points, or non-directory
+// entries on existing dataDir, intents, or visibility components before
+// LockCreate creates any create-*.lock file inside intents.
+func verifyNetworkStateBoundary(intentsDir string) error {
+	intentsRoot, err := intent.OpenExistingIntentsRoot(intentsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer intentsRoot.Close()
+	const visName = "visibility"
+	info, err := intentsRoot.Lstat(visName)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode().Type() != fs.ModeDir {
+		return &os.PathError{Op: "open", Path: filepath.Join(filepath.Clean(intentsDir), visName), Err: os.ErrInvalid}
+	}
+	visRoot, err := intentsRoot.OpenRoot(visName)
+	if err != nil {
+		return err
+	}
+	return visRoot.Close()
+}
+
 func (r *Registry) reserveNetwork(ctx context.Context, tool string, args map[string]any) (*networkReservation, error) {
 	eng, err := r.engineOfProjectCall(ctx, args)
 	if err != nil {
@@ -395,9 +431,15 @@ func (r *Registry) reserveNetwork(ctx context.Context, tool string, args map[str
 		return nil, errNoStateDir()
 	}
 	project := projectscope.Canonical(eng.Config.ProjectID)
+	intentsDir := intent.Dir(root)
+	if err := verifyNetworkStateBoundary(intentsDir); err != nil {
+		return nil, clierrors.Wrap(clierrors.CodeConfigInvalid,
+			i18n.T("Could not lock the state directory for this creation.", "Не удалось заблокировать каталог состояния для создания ресурса."),
+			i18n.T("Check access to the state directory before retrying.", "Проверьте доступ к каталогу состояния перед повтором."), err)
+	}
 	// A gateway occupies both a name and a zone. Even renamed retries
 	// share the project's lock through the durable sent mark.
-	lock, err := intent.LockCreate(ctx, intent.Dir(root), networkLockScope(tool, project, target))
+	lock, err := intent.LockCreate(ctx, intentsDir, networkLockScope(tool, project, target))
 	if err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeConfigInvalid,
 			i18n.T("Could not lock the state directory for this creation.", "Не удалось заблокировать каталог состояния для создания ресурса."),

@@ -389,6 +389,10 @@ type changeRule struct {
 	// observe reports the live ID for the full key and whether the list
 	// was complete enough to establish presence or absence.
 	observe func(context.Context, *Registry, intent.Intent) (map[string]any, bool)
+	// projectScopedObserve marks tools whose observed key (name and shared
+	// catalogue zone) is only unique within a project, so a historical receipt
+	// without project_id must not be settled from the active project's list.
+	projectScopedObserve bool
 	// notBilled: what the tool makes has no price of its own — a database
 	// or a user of a cluster, which is billed. The question after a cut
 	// call names a second billed resource only of a billed one: a price
@@ -458,7 +462,7 @@ func nameArg(args map[string]any) string { return stringArg(args, "name") }
 var everySendIsAChange = map[string]changeRule{
 	"dns_record_create": {read: "dns_records", made: true, notBilled: true, target: dnsRecordTarget, nameSeparator: "\x00", observe: observedDNSRecord},
 	"vpc_route_create":  {read: "vpc_routes", made: true, target: vpcRouteTarget, observe: observedVPCRoute},
-	"snat_create":       {read: "snat_list", made: true, target: snatTarget, observe: observedGateway},
+	"snat_create":       {read: "snat_list", made: true, projectScopedObserve: true, target: snatTarget, observe: observedGateway},
 	// A reboot has no «already»: the VM runs before it and after it
 	// (docs/internal/briefs/ops-wave-1.md §5).
 	"vm_reboot": {read: "vm_get", target: vmTarget("vm_reboot")},
@@ -1562,10 +1566,18 @@ func (r *Registry) checkListedResourceObserved(ctx context.Context, in intent.In
 	// The list is the active project's: an intent of another one is not
 	// read in it — a target of a delete there is «not listed» here
 	// whatever happened to it («Риск», conclusion 47; the lesson of L3).
-	if in.ProjectID != "" && active != "" && in.ProjectID != active {
+	if in.ProjectID != "" && active != "" && projectscope.Canonical(in.ProjectID) != projectscope.Canonical(active) {
 		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, "", nil
 	}
-	if observe := everySendIsAChange[in.Tool].observe; observe != nil {
+	rule := everySendIsAChange[in.Tool]
+	if observe := rule.observe; observe != nil {
+		// When the observed resource key is scoped to a project rather than a
+		// globally unique parent ID, a historical receipt without project_id
+		// cannot be attributed to the active project from the list alone.
+		if rule.projectScopedObserve && projectscope.Canonical(in.ProjectID) == "" {
+			return i18n.Tf("the record does not specify a project: check %s in the original project before closing it",
+				"в записи не указан проект: проверьте %s в исходном проекте перед закрытием", quoteCloud(rule.read)), false, "", nil
+		}
 		if active != "" {
 			ctx = withCallProject(ctx, active)
 		}

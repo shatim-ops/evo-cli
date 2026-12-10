@@ -26,16 +26,6 @@ func LockFileShared(f *os.File) error {
 	return lockFile(f, syscall.LOCK_SH)
 }
 
-// LockFileBlocking takes an exclusive OS lock of f, waiting until the lock is granted.
-func LockFileBlocking(f *os.File) error {
-	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-		if !errors.Is(err, syscall.EINTR) {
-			return err
-		}
-	}
-}
-
 func lockFile(f *os.File, mode int) error {
 	err := syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {

@@ -231,19 +231,31 @@ func (r *Registry) rememberMade(rec intent.Intent, answer string, eng *engine.En
 
 func (r *Registry) saveMade(dir, key string, mc madeCall, eng *engine.Engine) bool {
 	b, err := json.Marshal(mc)
-	if err != nil || os.MkdirAll(dir, 0o700) != nil {
+	if err != nil {
 		return false
 	}
-	if networkCreate(mc.Tool) {
-		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
-			return false
-		}
+	dir = filepath.Clean(dir)
+	intentsDir := filepath.Dir(dir)
+	subName := filepath.Base(dir)
+	intentsRoot, err := intent.OpenIntentsRoot(intentsDir)
+	if err != nil {
+		return false
 	}
+	defer intentsRoot.Close()
+	subRoot, err := intent.OpenPrivateSubdir(intentsRoot, dir, subName)
+	if err != nil {
+		return false
+	}
+	defer subRoot.Close()
 	if r.projectBound || networkCreate(mc.Tool) {
-		previous, err := config.ReadFileNoFollow(filepath.Join(dir, key))
+		info, err := subRoot.Lstat(key)
 		if !errors.Is(err, os.ErrNotExist) {
+			if err != nil || !info.Mode().IsRegular() {
+				return false
+			}
+			previous, readErr := subRoot.ReadFile(key)
 			var prior madeCall
-			if err != nil || json.Unmarshal(previous, &prior) != nil || projectscope.Canonical(mc.ProjectID) != projectscope.Canonical(prior.ProjectID) {
+			if readErr != nil || json.Unmarshal(previous, &prior) != nil || projectscope.Canonical(mc.ProjectID) != projectscope.Canonical(prior.ProjectID) {
 				return false
 			}
 			if networkCreate(mc.Tool) {
@@ -255,7 +267,7 @@ func (r *Registry) saveMade(dir, key string, mc madeCall, eng *engine.Engine) bo
 			}
 		}
 	}
-	return config.WriteFileAtomic(filepath.Join(dir, key), b, 0o600) == nil
+	return writeFileAtomicInRoot(subRoot, key, b) == nil
 }
 
 func (mc madeCall) sameNetworkMaker(eng *engine.Engine) bool {
@@ -870,15 +882,25 @@ func forgetDeletedMade(root, name string, args map[string]any, answer string, ow
 func forgetMadeOf(journal, file string) {
 	dir := filepath.Dir(file)
 	name := filepath.Base(file)
+	subName := filepath.Base(dir)
 	if (dir != filepath.Join(journal, "made") && dir != filepath.Join(journal, "observed")) || !madeName.MatchString(name) {
 		return
 	}
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() {
+	intentsRoot, err := intent.OpenExistingIntentsRoot(journal)
+	if err != nil {
 		return
 	}
-	file = filepath.Join(dir, name)
-	if info, err := os.Lstat(file); err == nil && info.Mode().IsRegular() {
-		_ = os.Remove(file)
+	defer intentsRoot.Close()
+	dirInfo, err := intentsRoot.Lstat(subName)
+	if err != nil || dirInfo.Mode().Type() != os.ModeDir {
+		return
+	}
+	subRoot, err := intentsRoot.OpenRoot(subName)
+	if err != nil {
+		return
+	}
+	defer subRoot.Close()
+	if info, err := subRoot.Lstat(name); err == nil && info.Mode().IsRegular() {
+		_ = os.Remove(filepath.Join(dir, name))
 	}
 }

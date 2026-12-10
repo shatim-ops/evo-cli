@@ -24,15 +24,13 @@ var restrictDirToOwner = config.RestrictToOwner
 
 // OpenPrivateSubdir opens or creates child directory name strictly inside
 // parent without following symlinks or reparse points, enforcing owner-only
-// permissions on newly created directories.
+// permissions on every open before returning the directory handle.
 func OpenPrivateSubdir(parent *os.Root, fullPath, name string) (*os.Root, error) {
 	info, err := parent.Lstat(name)
-	created := false
 	if errors.Is(err, os.ErrNotExist) {
 		if mkErr := parent.Mkdir(name, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
 			return nil, mkErr
 		}
-		created = true
 		info, err = parent.Lstat(name)
 	}
 	if err != nil {
@@ -45,13 +43,54 @@ func OpenPrivateSubdir(parent *os.Root, fullPath, name string) (*os.Root, error)
 	if err != nil {
 		return nil, err
 	}
-	if created {
-		if err := restrictDirToOwner(fullPath, true); err != nil {
-			_ = sub.Close()
-			return nil, err
-		}
+	if err := restrictDirToOwner(fullPath, true); err != nil {
+		_ = sub.Close()
+		return nil, err
 	}
 	return sub, nil
+}
+
+func openExistingSubdir(parent *os.Root, fullPath, name string) (*os.Root, error) {
+	info, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode().Type() != fs.ModeDir {
+		return nil, &os.PathError{Op: "open", Path: fullPath, Err: os.ErrInvalid}
+	}
+	return parent.OpenRoot(name)
+}
+
+// OpenExistingIntentsRoot verifies and opens an existing dataDir/intents
+// directory chain through nested *os.Root handles without creating missing
+// directories, rejecting symlinks and Windows reparse points on either
+// component.
+func OpenExistingIntentsRoot(intentsDir string) (*os.Root, error) {
+	intentsDir = filepath.Clean(intentsDir)
+	dataDir := filepath.Dir(intentsDir)
+	intentsBase := filepath.Base(intentsDir)
+	if intentsDir == "" || intentsDir == "." || dataDir == intentsDir || intentsBase == "." || intentsBase == ".." {
+		return nil, os.ErrInvalid
+	}
+	parentDir := filepath.Dir(dataDir)
+	dataBase := filepath.Base(dataDir)
+	var dataRoot *os.Root
+	var err error
+	if parentDir != dataDir && dataBase != "." && dataBase != ".." {
+		parentRoot, openErr := os.OpenRoot(parentDir)
+		if openErr != nil {
+			return nil, openErr
+		}
+		defer parentRoot.Close()
+		dataRoot, err = openExistingSubdir(parentRoot, dataDir, dataBase)
+	} else {
+		dataRoot, err = os.OpenRoot(dataDir)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer dataRoot.Close()
+	return openExistingSubdir(dataRoot, intentsDir, intentsBase)
 }
 
 // OpenIntentsRoot verifies and opens the dataDir and intents directory

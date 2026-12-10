@@ -65,3 +65,7 @@ func openReceiptFile(path string) (*os.File, error) {
 	}
 	return f, nil
 }
+
+func openReceiptInRoot(_ *os.Root, dir, name string) (*os.File, error) {
+	return openReceiptFile(filepath.Join(dir, name))
+}
