@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"maps"
 	"sync"
 	"time"
@@ -50,8 +51,11 @@ type Plan struct {
 	Execute func(ctx context.Context) (string, bool)
 	// PreviewBinding, when non-empty, requires a confirmed call to match a
 	// preview previously shown for the same transition in PreviewSession.
+	// PreviewVerify, when non-nil, validates the finalized preview (after
+	// outer decorators such as namedProject) before recording the binding.
 	PreviewBinding string
 	PreviewSession string
+	PreviewVerify  func(finalPreview map[string]any) bool
 	// deleteDone records a successful terminal operation returned by DELETE.
 	// An asynchronous command can still return its usual operation handle.
 	deleteDone bool
@@ -86,14 +90,20 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		confirmed, _ := args["confirmed"].(bool)
 		if p.PreviewBinding != "" {
 			if !confirmed || !r.consumePreviewBinding(p.PreviewBinding) {
-				text, isErr, ok := previewResponse(ctx, p)
-				if ok {
-					r.recordPreviewBinding(p.PreviewSession, p.PreviewBinding)
+				text, isErr, ok := previewResponse(ctx, p, confirmed)
+				if ok && !isStatelessConsentSession(ctx) {
+					if pending, hasSlot := ctx.Value(pendingPreviewBindingKey{}).(*pendingPreviewBinding); hasSlot && pending != nil {
+						pending.session = p.PreviewSession
+						pending.key = p.PreviewBinding
+						pending.verify = p.PreviewVerify
+					} else {
+						r.recordPreviewBinding(p.PreviewSession, p.PreviewBinding)
+					}
 				}
 				return text, isErr
 			}
 		} else if !confirmed && NeedsConsent(t, args) {
-			text, isErr, _ := previewResponse(ctx, p)
+			text, isErr, _ := previewResponse(ctx, p, false)
 			return text, isErr
 		}
 		if context.Cause(ctx) == errDeleteDeadline {
@@ -196,6 +206,9 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 			delete(args, "retry_confirmation")
 		}
 		confirmed, _ := args["confirmed"].(bool)
+		if confirmed {
+			ctx = withConfirmAttempted(ctx)
+		}
 		var decision string
 		var guarded bool
 		var reservation *networkReservation
@@ -334,7 +347,7 @@ func nextSameCall(answer map[string]any, tool string, args map[string]any) {
 	nextStep(answer, tool, next)
 }
 
-func previewResponse(ctx context.Context, p *Plan) (string, bool, bool) {
+func previewResponse(ctx context.Context, p *Plan, confirmed bool) (string, bool, bool) {
 	preview := p.Preview
 	if p.PreviewOf != nil {
 		var err error
@@ -346,7 +359,49 @@ func previewResponse(ctx context.Context, p *Plan) (string, bool, bool) {
 	for k, v := range preview {
 		out[k] = v
 	}
+	if (confirmed || confirmAttempted(ctx)) && p.PreviewBinding != "" && isStatelessConsentSession(ctx) {
+		guidance := i18n.T(
+			"Stateless HTTP mode cannot bind preview consent across requests: call initialize first and send the Mcp-Session-Id header on both preview and confirmed calls.",
+			"Режим stateless HTTP не сохраняет привязку согласия между запросами: сначала выполните initialize и передавайте заголовок Mcp-Session-Id в запросах превью и подтверждения.",
+		)
+		out["hint"] = guidance
+		if msg, _ := out["message"].(string); msg != "" {
+			out["message"] = msg + " " + guidance
+		} else {
+			out["message"] = guidance
+		}
+	}
 	return toJSON(out), true, true
+}
+
+type pendingPreviewBinding struct {
+	session string
+	key     string
+	verify  func(finalPreview map[string]any) bool
+}
+
+type pendingPreviewBindingKey struct{}
+
+// commitPreviewBinding records a preview binding only after outer preview
+// decorators (such as namedProject) finish and still return a valid
+// confirmation_required preview.
+func (r *Registry) commitPreviewBinding(next Handler) Handler {
+	return func(ctx context.Context, args map[string]any) (string, bool) {
+		pending := &pendingPreviewBinding{}
+		text, isErr := next(context.WithValue(ctx, pendingPreviewBindingKey{}, pending), args)
+		if pending.key == "" || isStatelessConsentSession(ctx) {
+			return text, isErr
+		}
+		var m map[string]any
+		if json.Unmarshal([]byte(text), &m) != nil || m["status"] != "confirmation_required" {
+			return text, isErr
+		}
+		if pending.verify != nil && !pending.verify(m) {
+			return text, isErr
+		}
+		r.recordPreviewBinding(pending.session, pending.key)
+		return text, isErr
+	}
 }
 
 const (
@@ -355,11 +410,35 @@ const (
 )
 
 type consentSessionKey struct{}
+type consentSessionStatelessKey struct{}
+type confirmAttemptedKey struct{}
+
+func withConfirmAttempted(ctx context.Context) context.Context {
+	return context.WithValue(ctx, confirmAttemptedKey{}, true)
+}
+
+func confirmAttempted(ctx context.Context) bool {
+	v, _ := ctx.Value(confirmAttemptedKey{}).(bool)
+	return v
+}
 
 // WithConsentSession binds tool calls under ctx to session so a preview-bound
 // tool only accepts confirmed=true for a preview shown in the same session.
 func WithConsentSession(ctx context.Context, session string) context.Context {
 	return context.WithValue(ctx, consentSessionKey{}, session)
+}
+
+// WithStatelessConsentSession binds ctx to a fresh ephemeral session and marks
+// it stateless so preview-bound tools keep isolation while guiding clients to
+// call initialize and send Mcp-Session-Id.
+func WithStatelessConsentSession(ctx context.Context, prefix string) context.Context {
+	ctx = WithConsentSession(ctx, NewEphemeralConsentSession(prefix))
+	return context.WithValue(ctx, consentSessionStatelessKey{}, true)
+}
+
+func isStatelessConsentSession(ctx context.Context) bool {
+	v, _ := ctx.Value(consentSessionStatelessKey{}).(bool)
+	return v
 }
 
 // HasConsentSession reports whether ctx already carries a consent session.

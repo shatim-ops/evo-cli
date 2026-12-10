@@ -961,6 +961,9 @@ var (
 		if !known && (c.group == "dns" || c.group == "vpc") {
 			owner, known = c.r.savedNetworkOperation(ctx, c.group, id)
 		}
+		if !known && c.group == "k8s" {
+			owner, known = c.r.savedK8sUpgradeOperation(ctx, id)
+		}
 		if known && !owner.conflict && owner.project == "" {
 			return nil
 		}

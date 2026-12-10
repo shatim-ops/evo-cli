@@ -5,7 +5,9 @@
 package tools
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -124,8 +126,19 @@ func deleting(fields map[string]any, w deleteWatch) (string, bool) {
 }
 
 // opFailure reads the error of an operation: an object with message and
-// code, or a text.
+// code, a text, or a json.RawMessage holding either.
 func opFailure(v any) (msg, code any, failed bool) {
+	if raw, ok := v.(json.RawMessage); ok {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return nil, nil, false
+		}
+		var decoded any
+		if err := json.Unmarshal(trimmed, &decoded); err != nil {
+			return string(trimmed), nil, true
+		}
+		v = decoded
+	}
 	switch e := v.(type) {
 	case map[string]any:
 		return e["message"], e["code"], len(e) > 0

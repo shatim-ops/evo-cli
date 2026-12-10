@@ -13,12 +13,12 @@
 | `k8s_create` | `evo k8s create` | creates: id in `cluster_id`; found with `k8s_list`; deleted with `k8s_delete` |  |
 | `k8s_kubeconfig` | `evo k8s kubeconfig` | returns a kubeconfig; mints a token of the cluster | `cluster_id` ← `k8s_list` |
 | `k8s_delete` | `evo k8s delete` | deletes; a repeat answers `already_deleted` | `cluster_id` ← `k8s_list` |
-| `k8s_upgrade` | `evo k8s upgrade` | changes | `cluster_id` ← `k8s_list` |
+| `k8s_upgrade` | `evo k8s upgrade` | changes (irreversible) | `cluster_id` ← `k8s_list` |
 | `k8s_operation` | `evo k8s operation` | reads |  |
 | `k8s_nodepools` | `evo k8s nodepools` | reads | `cluster_id` ← `k8s_list` |
 | `k8s_nodepool_get` | `evo k8s nodepool-get` | reads | `nodepool_id` ← `k8s_nodepools` |
 | `k8s_nodepool_scale` | `evo k8s nodepool-scale` | changes | `nodepool_id` ← `k8s_nodepools` |
-| `k8s_nodepool_upgrade` | `evo k8s nodepool-upgrade` | changes | `nodepool_id` ← `k8s_nodepools` |
+| `k8s_nodepool_upgrade` | `evo k8s nodepool-upgrade` | changes (irreversible) | `nodepool_id` ← `k8s_nodepools` |
 | `k8s_nodepool_delete` | `evo k8s nodepool-delete` | deletes; a repeat answers `already_deleted` | `nodepool_id` ← `k8s_nodepools` |
 | `k8s_add_nodepool` | `evo k8s add-nodepool` | creates: id in `nodepool_id`; found with `k8s_nodepools`; deleted with `k8s_nodepool_delete` | `cluster_id` ← `k8s_list`, `security_group_id` ← `list_security_groups` |
 | `k8s_addons` | `evo k8s addons` | reads |  |

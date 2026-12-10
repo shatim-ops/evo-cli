@@ -406,6 +406,7 @@ type callRecordsKey struct{}
 // answer what earlier calls left.
 func (r *Registry) budgeted(name string, next Handler) Handler {
 	_, isDelete := deleteOf(name)
+	hardBudget := isDelete || decls[name].ReserveTarget != nil
 	return func(ctx context.Context, args map[string]any) (string, bool) {
 		if r.projectBound {
 			if raw, ok := args["project_id"].(string); ok {
@@ -417,7 +418,7 @@ func (r *Registry) budgeted(name string, next Handler) Handler {
 		note := callerOf(ctx) == nil && (!r.projectBound || ctx.Value(callRecordsKey{}) == nil)
 		own := &callRecords{}
 		ctx = context.WithValue(r.withCallStart(ctx), callRecordsKey{}, own)
-		if until, bounded := ctx.Value(callUntilKey{}).(time.Time); isDelete && bounded && !hasDeleteDeadline(ctx) {
+		if until, bounded := ctx.Value(callUntilKey{}).(time.Time); hardBudget && bounded && !hasDeleteDeadline(ctx) {
 			// Start before project checks and the consent gate. A nested call
 			// inherits the same absolute deadline and caller context.
 			caller := ctx
@@ -500,7 +501,7 @@ func (r *Registry) uncheckedTool(t Tool, h Handler) {
 		if u := t.Decl.Untrusted; u.marked() {
 			h = markUntrusted(u, h)
 		}
-		return h
+		return r.commitPreviewBinding(h)
 	}
 	projectAndRefs := func(h Handler) Handler {
 		if refs := t.Decl.RefArgs; refs != nil {
@@ -516,12 +517,22 @@ func (r *Registry) uncheckedTool(t Tool, h Handler) {
 	if r.unchecked == nil {
 		r.unchecked = map[string]Handler{}
 	}
-	r.unchecked[t.Name] = checkedCreateName(t.Name, func(ctx context.Context, args map[string]any) (string, bool) {
+	next := func(ctx context.Context, args map[string]any) (string, bool) {
 		if r.projectBound {
 			return bound(ctx, args)
 		}
 		return plain(ctx, args)
-	})
+	}
+	if fn := t.Decl.ValidateArgs; fn != nil {
+		inner := next
+		next = func(ctx context.Context, args map[string]any) (string, bool) {
+			if err := fn(args); err != nil {
+				return errResult(err), true
+			}
+			return inner(ctx, args)
+		}
+	}
+	r.unchecked[t.Name] = checkedCreateName(t.Name, next)
 }
 
 // Some handlers return errResult(ctx.Err()) when the caller's deadline

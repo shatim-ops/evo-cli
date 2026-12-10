@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 
-	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
 )
@@ -186,7 +185,7 @@ type upgradeNodePoolReq struct {
 // irreversible upgrade on HTTP 429.
 func (c *Client) UpgradeNodePool(ctx context.Context, id, version string) (*Operation, error) {
 	req := upgradeNodePoolReq{NodePoolID: id, Version: version}
-	data, st, err := c.do(httpretry.Once(ctx), http.MethodPost, "/v3/nodePools/"+seg(id)+":upgrade", nil, req)
+	data, st, err := c.doOnceNoRedirect(ctx, http.MethodPost, "/v3/nodePools/"+seg(id)+":upgrade", nil, req)
 	if err != nil {
 		return nil, err
 	}

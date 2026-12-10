@@ -515,7 +515,7 @@ func (h *HTTPHandler) dispatch(ctx context.Context, scope string, req *rpcReques
 	if scope == "" {
 		// Stateless HTTP calls carry no session across requests and must not
 		// share preview consent across calls or batches.
-		ctx = tools.WithConsentSession(ctx, tools.NewEphemeralConsentSession("mcp:http-stateless"))
+		ctx = tools.WithStatelessConsentSession(ctx, "mcp:http-stateless")
 	}
 	start := time.Now()
 	resp = h.srv.handle(ctx, scope, req)

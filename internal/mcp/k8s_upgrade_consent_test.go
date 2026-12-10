@@ -219,3 +219,51 @@ func TestMCPHTTP_K8sUpgradePreviewBoundToSession(t *testing.T) {
 		t.Fatalf("session A matching confirm: want upgraded and 1 POST, got err=%v posts=%d %v", isErr, rt.postCount(), m)
 	}
 }
+
+func TestMCPHTTP_StatelessK8sUpgradeGuidesSessionHeader(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		clusterVersion string
+		body           string
+	}{
+		{
+			name:           "cluster_confirm",
+			clusterVersion: "v1.31.4",
+			body:           `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"k8s_upgrade","arguments":{"cluster_id":"` + mcpUpgradeClusterID + `","version":"v1.32.1","confirmed":true}}}`,
+		},
+		{
+			name:           "nodepool_confirm",
+			clusterVersion: "v1.32.1",
+			body:           `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"k8s_nodepool_upgrade","arguments":{"nodepool_id":"` + mcpUpgradePoolID + `","version":"v1.32.1","confirmed":true}}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &mcpK8sUpgradeRT{clusterVersion: tc.clusterVersion, poolVersion: "v1.31.4"}
+			h := NewHTTPHandler(newK8sUpgradeMCPServer(t, rt), HTTPOptions{BearerToken: testToken})
+			ts := httptest.NewServer(h)
+			t.Cleanup(func() {
+				h.Close()
+				ts.Close()
+			})
+
+			resp := post(t, ts, tc.body, nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status=%d", resp.StatusCode)
+			}
+			var rpc map[string]any
+			decodeBody(t, resp, &rpc)
+			m, isErr := decodeToolResult(t, rpc)
+			if !isErr || m["status"] != "confirmation_required" {
+				t.Fatalf("want confirmation_required, got err=%v %v", isErr, m)
+			}
+			raw, _ := json.Marshal(m)
+			s := string(raw)
+			if !strings.Contains(s, "initialize") || !strings.Contains(s, "Mcp-Session-Id") {
+				t.Fatalf("stateless response must guide client to call initialize and pass Mcp-Session-Id: %s", s)
+			}
+			if rt.postCount() != 0 {
+				t.Fatalf("stateless HTTP calls sent %d POSTs, want 0", rt.postCount())
+			}
+		})
+	}
+}

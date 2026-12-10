@@ -43,7 +43,11 @@ type declSnap struct {
 	Sensitive      bool       `json:"sensitive,omitempty"`
 	SideEffects    string     `json:"side_effects,omitempty"`
 	Destructive    bool       `json:"destructive,omitempty"`
+	Irreversible   bool       `json:"irreversible,omitempty"`
 	PartialConsent string     `json:"partial_consent,omitempty"`
+	ValidateArgs   string     `json:"validate_args,omitempty"`
+	RetryReview    string     `json:"retry_review,omitempty"`
+	ReserveTarget  string     `json:"reserve_target,omitempty"`
 	Created        string     `json:"created,omitempty"`
 	CreateName     string     `json:"create_name,omitempty"`
 	Nameless       string     `json:"nameless,omitempty"`
@@ -94,8 +98,12 @@ func declsSnapshot() map[string]declSnap {
 			Sensitive:      tl.Decl.Sensitive,
 			SideEffects:    tl.Decl.SideEffects,
 			Destructive:    tl.Decl.Destructive,
+			Irreversible:   tl.Decl.Irreversible,
 		}
 		s.PartialConsent = funcName(tl.Decl.PartialConsent)
+		s.ValidateArgs = funcName(tl.Decl.ValidateArgs)
+		s.RetryReview = funcName(tl.Decl.RetryReview)
+		s.ReserveTarget = funcName(tl.Decl.ReserveTarget)
 		if c := tl.Decl.Created; c.declared() {
 			s.Created = fmt.Sprintf("%+v", c)
 		}
@@ -159,6 +167,46 @@ func TestDecl_Snapshot(t *testing.T) {
 	old = bytes.ReplaceAll(old, []byte("\r\n"), []byte("\n"))
 	if err != nil || !bytes.Equal(old, b) {
 		t.Errorf("internal/tools/testdata/decls.json is not what the declarations say: go test ./internal/tools -run TestDecl_Snapshot -update-decls")
+	}
+}
+
+func TestDecl_SnapshotDetectsHookRemoval(t *testing.T) {
+	base := declsSnapshot()
+	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
+		snap, ok := base[tool]
+		if !ok {
+			t.Fatalf("%s missing from declsSnapshot", tool)
+		}
+		if snap.RetryReview == "" || snap.ReserveTarget == "" || snap.ValidateArgs == "" {
+			t.Fatalf("%s snapshot missing hooks: %+v", tool, snap)
+		}
+	}
+	baseBytes, err := json.MarshalIndent(base, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hook := range []string{"RetryReview", "ReserveTarget", "ValidateArgs"} {
+		t.Run(hook, func(t *testing.T) {
+			orig := decls["k8s_upgrade"]
+			t.Cleanup(func() { decls["k8s_upgrade"] = orig })
+			mut := orig
+			switch hook {
+			case "RetryReview":
+				mut.RetryReview = nil
+			case "ReserveTarget":
+				mut.ReserveTarget = nil
+			case "ValidateArgs":
+				mut.ValidateArgs = nil
+			}
+			decls["k8s_upgrade"] = mut
+			gotBytes, err := json.MarshalIndent(declsSnapshot(), "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Equal(baseBytes, gotBytes) {
+				t.Fatalf("removing %s did not change decls.json snapshot", hook)
+			}
+		})
 	}
 }
 

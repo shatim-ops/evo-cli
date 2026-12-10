@@ -78,12 +78,20 @@ type Decl struct {
 	// k8s_add_addon with resolve_mode OVERWRITE replaces objects already in
 	// the cluster.
 	Destructive bool
+	// Irreversible: a destructive mutating tool that changes a resource
+	// irreversibly without deleting it (such as Kubernetes upgrades): it keeps
+	// destructiveHint in MCP while catalogues label it as an irreversible
+	// change rather than deletion.
+	Irreversible bool
 	// PartialConsent: the tool takes confirmed but needs it only for the
 	// calls this rule of its handler's gate says: k8s_kubectl for a command
 	// that is not a read (kubectlNeedsConsent), k8s_helm for install,
 	// upgrade and uninstall (helmNeedsConsent). Every call of any other
 	// tool that takes confirmed needs it.
 	PartialConsent func(args map[string]any) bool
+	// ValidateArgs optionally checks tool-specific argument syntax inside
+	// checkArgs before project-ownership reads, locks or handlers run.
+	ValidateArgs func(args map[string]any) error
 	// RetryReview optionally intercepts a call before execution to inspect
 	// tool-owned receipts after an ambiguous or interrupted write and gate
 	// retries on a fresh preview + one-use retry_confirmation.
@@ -313,14 +321,14 @@ var decls = map[string]Decl{
 		statePrefix: "OBJECT_STATUS_", creatingUnseen: unseenBeforeProbe, failedUnseen: unseenBeforeProbe}, IDArgs: []idArg{{name: "cluster_id", kind: kindK8s, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target"}}},
 	// Irreversible control-plane version upgrade; cloud names, versions,
 	// statuses, phases and operation_id are untrusted data.
-	"k8s_upgrade": {Destructive: true, ReserveTarget: k8sUpgradeReserve, RetryReview: k8sUpgradeReview, IDArgs: []idArg{{name: "cluster_id", kind: kindK8s, target: true}}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "operation_id", "version", "from_version", "state", "phase", "details", "available_versions"}, workload: true}},
+	"k8s_upgrade": {Destructive: true, Irreversible: true, ValidateArgs: validateK8sClusterUpgradeArgs, ReserveTarget: k8sUpgradeReserve, RetryReview: k8sUpgradeReview, IDArgs: []idArg{{name: "cluster_id", kind: kindK8s, target: true}}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "operation_id", "version", "from_version", "state", "phase", "details", "available_versions"}, workload: true}},
 	// The error of an operation, as Managed Kubernetes words it: the
 	// service's text, with the names of the project's resources in it.
 	"k8s_operation": {IDArgs: []idArg{{name: "operation_id", kind: kindOperation}}, Untrusted: opReadUntrusted},
 	"k8s_nodepools": {IDArgs: []idArg{{name: "cluster_id", kind: kindK8s}}},
 	// The name of a node pool and the labels and taints of its nodes:
 	// anyone with access to the project writes them.
-	"k8s_nodepool_get": {IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool}}, Untrusted: untrustedAnswer{fields: []string{"id", "name", "cluster_name", "labels", "taints", "flavor", "version", "zone", "upgrade_info", "upgrade_versions"}}},
+	"k8s_nodepool_get": {IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool}}, Untrusted: untrustedAnswer{fields: []string{"id", "cluster_id", "name", "cluster_name", "labels", "taints", "flavor", "version", "zone", "upgrade_info", "upgrade_versions"}}},
 	// A scale down deletes nodes with the data on their disks; the hint is
 	// the tool's, not the call's, so a scale up asks too (D99; conclusion
 	// 112 of «Риск»).
@@ -329,7 +337,7 @@ var decls = map[string]Decl{
 	"k8s_nodepool_scale": {Destructive: true, IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool, target: true}}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "details"}}},
 	// Irreversible node-pool version upgrade; cloud names, versions,
 	// statuses, phases and operation_id are untrusted data.
-	"k8s_nodepool_upgrade": {Destructive: true, ReserveTarget: k8sUpgradeReserve, RetryReview: k8sUpgradeReview, IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool, target: true}}, NoCompletion: map[string]string{"nodepool_id": "node pools are listed per cluster (cluster_id), not across the project"}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "cluster_id", "cluster_name", "operation_id", "version", "from_version", "state", "phase", "details", "available_versions"}, workload: true}},
+	"k8s_nodepool_upgrade": {Destructive: true, Irreversible: true, ValidateArgs: validateK8sNodePoolUpgradeArgs, ReserveTarget: k8sUpgradeReserve, RetryReview: k8sUpgradeReview, IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool, target: true}}, NoCompletion: map[string]string{"nodepool_id": "node pools are listed per cluster (cluster_id), not across the project"}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "cluster_id", "cluster_name", "operation_id", "version", "from_version", "state", "phase", "details", "available_versions"}, workload: true}},
 	// The cluster of the pool by its name, in the preview of the delete;
 	// the name of the pool, in the target (FB19I-9); its status in a
 	// refusal.
