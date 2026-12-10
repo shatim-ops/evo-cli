@@ -30,7 +30,10 @@ import (
 // as the journal gives it (R5); one template in the two files that show it
 // (R6).
 
-const retroMaxWords = 150
+const (
+	retroMaxWords  = 150
+	retroMagnitude = `(?:единиц\p{L}*|десят(?:ок|к\p{L}+)|сот(?:ен|н\p{L}+)|тысяч\p{L}*|тыс\.?|миллион\p{L}*|млн\.?|миллиард\p{L}*|млрд\.?)`
+)
 
 // retroOutcomes are the results an item may end in.
 var retroOutcomes = []string{"правило", "проверка", "бэклог", "пример"}
@@ -44,16 +47,20 @@ var retroOutcomes = []string{"правило", "проверка", "бэклог
 var retroKnown = map[string]string{}
 
 var (
-	retroHeading      = regexp.MustCompile(`^### Ретро «([^»·]+?) · ([^»]+)» \(`)
-	retroRef          = regexp.MustCompile(`#\d+|\brun \d+|\bTest[A-Z]\w*`)
-	retroTest         = regexp.MustCompile(`\bTest[A-Z]\w*`)
-	retroOutcome      = regexp.MustCompile(`(?:Закрепить|Результат):\s*` + "`?" + `([\p{L}]+)`)
-	retroExample      = regexp.MustCompile(`пример, до (\d+\.\d+(?:\.\d+)?)`)
-	retroCount        = regexp.MustCompile("Ретро \\(`handoff/[^`]+-journal\\.md`\\): пунктов (\\d+) — правил (\\d+)[^,]*, проверок (\\d+), бэклог (\\d+), примеров (\\d+), повторов (\\d+), текстом (\\d+)")
-	retroNumber       = regexp.MustCompile(`\d`)
-	retroVersionPRs   = regexp.MustCompile(`объём версии:\s*(\d+)\s*PR\b`)
-	retroCostEstimate = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:историческая\s+)?оценка:[^;.\n]*[^\p{L}](?:единиц\p{L}*|десятк\p{L}+|сот(?:ен|ни|ня|ням\p{L}*)|тысяч\p{L}*|миллион\p{L}*)\s+\p{L}+`)
-	handoffRangePRs   = regexp.MustCompile("PR в диапазоне `[^`]+`:\\s*(\\d+)\\.")
+	retroHeading           = regexp.MustCompile(`^### Ретро «([^»·]+?) · ([^»]+)» \(`)
+	retroRef               = regexp.MustCompile(`#\d+|\brun \d+|\bTest[A-Z]\w*`)
+	retroTest              = regexp.MustCompile(`\bTest[A-Z]\w*`)
+	retroOutcome           = regexp.MustCompile(`(?:Закрепить|Результат):\s*` + "`?" + `([\p{L}]+)`)
+	retroExample           = regexp.MustCompile(`пример, до (\d+\.\d+(?:\.\d+)?)`)
+	retroCount             = regexp.MustCompile("Ретро \\(`handoff/[^`]+-journal\\.md`\\): пунктов (\\d+) — правил (\\d+)[^,]*, проверок (\\d+), бэклог (\\d+), примеров (\\d+), повторов (\\d+), текстом (\\d+)")
+	retroNumber            = regexp.MustCompile(`\d`)
+	retroVersionPRs        = regexp.MustCompile(`объём версии:\s*(\d+)\s*PR\b`)
+	retroNonCostRef        = regexp.MustCompile(`(?i)#\d+|\brun\s+\d+|\bv?\d+\.\d+(?:\.\d+)?(?:-[a-z0-9.]+)?`)
+	retroMagnitudeRe       = regexp.MustCompile(`(?i)^(?:единиц\p{L}*|десят(?:ок|к\p{L}+)|сот(?:ен|н\p{L}+)|тысяч\p{L}*|тыс|миллион\p{L}*|млн|миллиард\p{L}*|млрд)$`)
+	retroEstimateNonUnitRe = regexp.MustCompile(`(?i)^(?:на|за|по|от|до|из|для|без|при|или|как|что|под|над|про|через|но|да|не|ни|об|со|во|ко)$`)
+	retroNumericCost       = regexp.MustCompile(`(?i)(?:^|[^\p{L}\d])\d+(?:,\d+)?\+?(?:(?:[ \t]+` + retroMagnitude + `)*[ \t]+(\p{L}+)|[ \t]*([$€₽%]))`)
+	retroCostEstimate      = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:историческая\s+)?оценка:[^;.\n]*[^\p{L}]` + retroMagnitude + `(?:[ \t]+` + retroMagnitude + `)*[ \t]+(\p{L}{2,}|[$€₽%])`)
+	handoffRangePRs        = regexp.MustCompile("PR в диапазоне `[^`]+`:\\s*(\\d+)\\.")
 )
 
 type retroItem struct {
@@ -259,8 +266,10 @@ func TestRetro_Rules(t *testing.T) {
 // retro item (the part before «Закрепить:» / «Результат:»). A cost item needs
 // a number in its cost body; when it cites the release PR volume
 // («объём версии: N PR»), that volume alone does not satisfy R2 — the item
-// must also state an independent numeric cost or an explicit qualitative cost
-// estimate (e.g. «оценка: сотни тысяч токенов …»).
+// must also state an independent numeric cost with a measurable unit (ignoring
+// issue/PR refs like #405 and version numbers like 1.4.0) or an explicit
+// qualitative cost estimate with a measurable unit (e.g. «оценка: сотни тысяч
+// токенов …»).
 func retroCostViolation(text string) string {
 	costText := text
 	if loc := retroOutcome.FindStringIndex(text); loc != nil {
@@ -270,12 +279,34 @@ func retroCostViolation(text string) string {
 		return "R2 a cost without a number"
 	}
 	if retroVersionPRs.MatchString(costText) {
-		costWithoutVolume := retroVersionPRs.ReplaceAllString(costText, "")
-		if !retroNumber.MatchString(costWithoutVolume) && !retroCostEstimate.MatchString(costWithoutVolume) {
+		costWithoutVolume := retroVersionPRs.ReplaceAllString(costText, "; ")
+		if !hasIndependentNumericCost(costWithoutVolume) && !hasRetroCostEstimate(costWithoutVolume) {
 			return "R2 a cost cites only version PR volume without a cost metric or estimate"
 		}
 	}
 	return ""
+}
+
+func hasIndependentNumericCost(costWithoutVolume string) bool {
+	cleaned := retroNonCostRef.ReplaceAllString(costWithoutVolume, "; ")
+	for _, m := range retroNumericCost.FindAllStringSubmatch(cleaned, -1) {
+		if m[2] != "" {
+			return true
+		}
+		if m[1] != "" && !retroMagnitudeRe.MatchString(m[1]) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasRetroCostEstimate(costWithoutVolume string) bool {
+	for _, m := range retroCostEstimate.FindAllStringSubmatch(costWithoutVolume, -1) {
+		if m[1] != "" && !retroMagnitudeRe.MatchString(m[1]) && !retroEstimateNonUnitRe.MatchString(m[1]) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestRetro_CostRule(t *testing.T) {
@@ -301,6 +332,14 @@ func TestRetro_CostRule(t *testing.T) {
 			text: "Дороже всего: события PR — 9 PR за день; объём версии: 26 PR. Результат: бэклог 1.5.",
 		},
 		{
+			name: "decimal numeric cost plus version volume",
+			text: "Дороже всего: события PR — 2,5 ч ожидания; объём версии: 26 PR. Результат: бэклог 1.5.",
+		},
+		{
+			name: "numeric magnitude with unit plus version volume",
+			text: "Дороже всего: события PR — 500 тыс. токенов; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+		},
+		{
 			name:    "only version volume without estimate (1.3.1 mutant)",
 			text:    "Дороже всего: события PR — объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
 			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
@@ -313,6 +352,46 @@ func TestRetro_CostRule(t *testing.T) {
 		{
 			name:    "vague non-quantitative estimate with version volume",
 			text:    "Дороже всего: события PR — оценка: дорого; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "issue ref instead of cost metric with version volume",
+			text:    "Дороже всего: события PR и ожидание CI — см. #405; объём версии: 26 PR (метрики передачи). Результат: бэклог 1.5.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "version number instead of cost metric with version volume",
+			text:    "Дороже всего: события PR и ожидание CI — в 1.4.0; объём версии: 26 PR (метрики передачи). Результат: бэклог 1.5.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "version number followed by word with version volume",
+			text:    "Дороже всего: события PR и ожидание CI — в 1.4.0 релизе; объём версии: 26 PR (метрики передачи). Результат: бэклог 1.5.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "bare number without unit with version volume",
+			text:    "Дороже всего: события PR и ожидание CI — см. 405; объём версии: 26 PR (метрики передачи). Результат: бэклог 1.5.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "compound magnitude without measurable unit",
+			text:    "Дороже всего: события PR — оценка: сотни тысяч; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "compound magnitude followed by preposition instead of unit",
+			text:    "Дороже всего: события PR — оценка: сотни тысяч на сессию; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "single magnitude without measurable unit",
+			text:    "Дороже всего: события PR и ожидание CI — историческая оценка: десятки; объём версии: 26 PR (метрики передачи). Результат: бэклог 1.5.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "numeric magnitude without measurable unit",
+			text:    "Дороже всего: события PR — 500 тысяч; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
 			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
 		},
 		{
