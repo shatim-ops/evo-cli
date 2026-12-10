@@ -6,11 +6,12 @@ package tools
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -122,29 +123,29 @@ func networkTargetsOverlap(tool, name, target, oldName, oldTarget string) bool {
 	return name == oldName || oldName == ""
 }
 
-func (r *Registry) observeNetwork(ctx context.Context, in intent.Intent, active string) (id string, complete bool) {
+func (r *Registry) observeNetwork(ctx context.Context, in intent.Intent, active string) (id string, row map[string]any, complete bool) {
 	if in.ProjectID != "" && active != "" && projectscope.Canonical(in.ProjectID) != projectscope.Canonical(active) {
-		return "", false
+		return "", nil, false
 	}
 	observe := everySendIsAChange[in.Tool].observe
 	if observe == nil {
-		return "", false
+		return "", nil, false
 	}
 	if active != "" {
 		ctx = withCallProject(ctx, active)
 	}
-	row, complete := observe(pager.WithStrictEmpty(ctx), r, in)
+	row, complete = observe(pager.WithStrictEmpty(ctx), r, in)
 	if !complete {
-		return "", false
+		return "", nil, false
 	}
 	id = stringArg(row, "id")
 	if row != nil && id == "" {
-		return "", false
+		return "", nil, false
 	}
 	if in.AcceptedID != "" && id != "" && id != in.AcceptedID {
-		return "", false
+		return "", nil, false
 	}
-	return id, true
+	return id, row, true
 }
 
 func visibilityAnchor(in intent.Intent) time.Time {
@@ -176,16 +177,100 @@ type legacyVisibilityObservation struct {
 	ObservedAt time.Time `json:"observed_at"`
 }
 
+// openVisibilityDir opens <state>/intents/visibility confined to the state
+// directory and rejects symlinks or reparse points on the data, intents, or
+// visibility directory components (R-67).
+func openVisibilityDir(intentsDir string) (*os.Root, error) {
+	intentsDir = filepath.Clean(intentsDir)
+	dataDir := filepath.Dir(intentsDir)
+	intentsBase := filepath.Base(intentsDir)
+	info, err := os.Lstat(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode().Type() != fs.ModeDir {
+		return nil, &os.PathError{Op: "open", Path: dataDir, Err: os.ErrInvalid}
+	}
+	dataRoot, err := os.OpenRoot(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	defer dataRoot.Close()
+	info, err = dataRoot.Lstat(intentsBase)
+	if errors.Is(err, os.ErrNotExist) {
+		if mkErr := dataRoot.Mkdir(intentsBase, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return nil, mkErr
+		}
+		info, err = dataRoot.Lstat(intentsBase)
+		if err == nil && info.Mode().Type() == fs.ModeDir {
+			_ = config.RestrictToOwner(intentsDir, true)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode().Type() != fs.ModeDir {
+		return nil, &os.PathError{Op: "open", Path: intentsDir, Err: os.ErrInvalid}
+	}
+	intentsRoot, err := dataRoot.OpenRoot(intentsBase)
+	if err != nil {
+		return nil, err
+	}
+	defer intentsRoot.Close()
+	const visName = "visibility"
+	visPath := filepath.Join(intentsDir, visName)
+	info, err = intentsRoot.Lstat(visName)
+	if errors.Is(err, os.ErrNotExist) {
+		if mkErr := intentsRoot.Mkdir(visName, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return nil, mkErr
+		}
+		info, err = intentsRoot.Lstat(visName)
+		if err == nil && info.Mode().Type() == fs.ModeDir {
+			_ = config.RestrictToOwner(visPath, true)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode().Type() != fs.ModeDir {
+		return nil, &os.PathError{Op: "open", Path: visPath, Err: os.ErrInvalid}
+	}
+	return intentsRoot.OpenRoot(visName)
+}
+
+func writeFileAtomicInRoot(dir *os.Root, name string, data []byte) error {
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	tmpName := "." + name + "." + hex.EncodeToString(suffix[:]) + ".tmp"
+	f, err := dir.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer dir.Remove(tmpName)
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return config.YieldingToReaders(func() error {
+		return dir.Rename(tmpName, name)
+	})
+}
+
 // ensureLegacyVisibilityAnchor persists the first post-termination observation
 // of a projectless historical receipt inside a scoped file under intents/visibility
 // so the original receipt remains byte-for-byte untouched while the visibility
 // window still progresses across process restarts.
-func (g *networkReservation) ensureLegacyVisibilityAnchor(in intent.Intent, fingerprint string, now time.Time) time.Time {
+func (g *networkReservation) ensureLegacyVisibilityAnchor(in intent.Intent, fingerprint string, now time.Time) (time.Time, error) {
 	if anchor := visibilityAnchor(in); !anchor.IsZero() {
-		return anchor
+		return anchor, nil
 	}
 	if len(g.dirs) == 0 || g.dirs[0] == "" {
-		return time.Time{}
+		return time.Time{}, os.ErrInvalid
 	}
 	var serviceAccount string
 	if g.engine != nil && g.engine.Maker() != nil {
@@ -201,35 +286,50 @@ func (g *networkReservation) ensureLegacyVisibilityAnchor(in intent.Intent, fing
 		in.ID,
 	})
 	if err != nil {
-		return time.Time{}
+		return time.Time{}, err
 	}
 	sum := sha256.Sum256(scopeBytes)
 	scopeHex := hex.EncodeToString(sum[:])
-	obsDir := filepath.Join(g.dirs[0], "visibility")
-	path := filepath.Join(obsDir, scopeHex[:24]+".json")
-	if f, err := config.OpenNoFollow(path, os.O_RDONLY, 0); err == nil {
-		data, readErr := io.ReadAll(f)
-		f.Close()
-		if readErr == nil {
-			var obs legacyVisibilityObservation
-			if json.Unmarshal(data, &obs) == nil && obs.Scope == scopeHex && !obs.ObservedAt.IsZero() {
-				in.ObservedAt = obs.ObservedAt
-				return visibilityAnchor(in)
-			}
-		}
+	visRoot, err := openVisibilityDir(g.dirs[0])
+	if err != nil {
+		return time.Time{}, err
 	}
-	if err := config.MkdirPrivate(obsDir); err != nil {
-		return time.Time{}
+	defer visRoot.Close()
+	fileName := scopeHex[:24] + ".json"
+	info, err := visRoot.Lstat(fileName)
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return time.Time{}, &os.PathError{Op: "open", Path: fileName, Err: os.ErrInvalid}
+		}
+		data, readErr := visRoot.ReadFile(fileName)
+		if readErr != nil {
+			return time.Time{}, readErr
+		}
+		var obs legacyVisibilityObservation
+		if json.Unmarshal(data, &obs) == nil && obs.Scope == scopeHex && !obs.ObservedAt.IsZero() {
+			in.ObservedAt = obs.ObservedAt
+			return visibilityAnchor(in), nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return time.Time{}, err
 	}
 	data, err := json.Marshal(legacyVisibilityObservation{Scope: scopeHex, ObservedAt: now})
 	if err != nil {
-		return time.Time{}
+		return time.Time{}, err
 	}
-	if err := config.WriteFileAtomic(path, data, 0o600); err != nil {
-		return time.Time{}
+	if err := writeFileAtomicInRoot(visRoot, fileName, data); err != nil {
+		return time.Time{}, err
 	}
 	in.ObservedAt = now
-	return visibilityAnchor(in)
+	return visibilityAnchor(in), nil
+}
+
+func networkVisibilityStorageError(err error) string {
+	return errResult(clierrors.Wrap(clierrors.CodeConfigInvalid,
+		i18n.T("Could not record local state for an earlier network request.",
+			"Не удалось сохранить локальное состояние для предыдущего сетевого запроса."),
+		i18n.T("Check access to the state directory before retrying.",
+			"Проверьте доступ к каталогу состояния перед повтором."), err))
 }
 
 func networkVisibilityWaitAt(anchor, now time.Time) int {
@@ -417,11 +517,14 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 			if legacy {
 				ids = append(ids, in.Dir+"\x00"+in.ID)
 				readStarted := clock.Now()
-				anchor := g.ensureLegacyVisibilityAnchor(in, fingerprint, readStarted)
+				anchor, err := g.ensureLegacyVisibilityAnchor(in, fingerprint, readStarted)
+				if err != nil {
+					return networkVisibilityStorageError(err)
+				}
 				// Read strictly using the verified scope of this call; never supply
 				// cloud read arguments from a projectless historical receipt.
 				probe := intent.Intent{Tool: g.tool, Name: g.name, Target: g.target, ProjectID: g.project}
-				id, complete := r.observeNetwork(ctx, probe, g.project)
+				id, _, complete := r.observeNetwork(ctx, probe, g.project)
 				if id != "" {
 					observed = id
 					exactID = id
@@ -446,15 +549,16 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 					if errors.Is(err, os.ErrNotExist) {
 						continue
 					}
-					if err == nil {
-						in = updated
-						in.Target = canonicalNetworkTarget(in.Target)
-						if in.Held {
-							return safeRetryStop(true)
-						}
-						full = in.Target != "" && in.Name != "" && (g.tool != "dns_record_create" || strings.Contains(in.Name, "\x00"))
-						anchor = visibilityAnchor(in)
+					if err != nil {
+						return networkVisibilityStorageError(err)
 					}
+					in = updated
+					in.Target = canonicalNetworkTarget(in.Target)
+					if in.Held {
+						return safeRetryStop(true)
+					}
+					full = in.Target != "" && in.Name != "" && (g.tool != "dns_record_create" || strings.Contains(in.Name, "\x00"))
+					anchor = visibilityAnchor(in)
 				}
 			}
 			ids = append(ids, in.Dir+"\x00"+in.ID)
@@ -462,9 +566,12 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 				in.Name, in.Target = g.name, g.target
 			}
 			var id string
+			var row map[string]any
 			if in.AcceptedID != "" || in.AcceptedOperation != "" {
 				mc := networkReceipt(in)
-				progress, row, absent := r.acceptedNetworkStop(ctx, args, mc, g.engine, false, nil)
+				var progress string
+				var absent bool
+				progress, row, absent = r.acceptedNetworkStop(ctx, args, mc, g.engine, false, nil)
 				if progress != "" {
 					return progress
 				}
@@ -472,12 +579,9 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 				if id == "" && !absent {
 					unverified = true
 				}
-				if id != "" && in.Tool == "snat_create" && !r.recordGatewayReady(mc, row, g.engine) {
-					return g.observedAnswer(id, in.Name == g.name && in.Target == g.target)
-				}
 			} else {
 				var complete bool
-				id, complete = r.observeNetwork(ctx, in, g.project)
+				id, row, complete = r.observeNetwork(ctx, in, g.project)
 				if id == "" {
 					if !complete {
 						unverified = true
@@ -486,6 +590,15 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 				}
 			}
 			if id != "" {
+				if in.Tool == "snat_create" {
+					mc := networkReceipt(in)
+					if mc.StartedAt.IsZero() {
+						mc.StartedAt = clock.Now()
+					}
+					if !r.recordGatewayReady(mc, row, g.engine) {
+						return g.observedAnswer(id, in.Name == g.name && in.Target == g.target)
+					}
+				}
 				intent.Close(in, settledOutcome(in, id))
 				forgetPending(ctx)
 				observed = id

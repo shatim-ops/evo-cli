@@ -26,6 +26,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
@@ -1111,6 +1112,8 @@ func TestD119_EmptyReadStartingBeforeWindowDoesNotAuthorize(t *testing.T) {
 	t.Cleanup(func() { clock.Now = restoreNow })
 
 	var posts atomic.Int32
+	var failPost atomic.Bool
+	failPost.Store(true)
 	var listStage atomic.Value
 	listStage.Store("initial")
 	mux := http.NewServeMux()
@@ -1127,19 +1130,24 @@ func TestD119_EmptyReadStartingBeforeWindowDoesNotAuthorize(t *testing.T) {
 			io.WriteString(w, `{"items":[],"total":0}`)
 		case "live":
 			// Next read after boundary sees the live SNAT gateway!
-			fmt.Fprintf(w, `{"items":[{"id":"00000000-0000-4000-8000-000000000099","name":"egress","nat_type":%q,"availability_zone_id":%q,"status":"ACTIVE"}],"total":1}`, provision.NATTypePublicSNAT, zoneAZ1)
+			fmt.Fprintf(w, `{"items":[{"id":"00000000-0000-4000-8000-000000000099","name":"egress","nat_type":%q,"availability_zone_id":%q,"status":"CREATED"}],"total":1}`, provision.NATTypePublicSNAT, zoneAZ1)
 		default:
 			io.WriteString(w, `{"items":[],"total":0}`)
 		}
 	})
 	mux.HandleFunc("POST /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
-		posts.Add(1)
-		http.Error(w, `{"message":"gateway timeout"}`, http.StatusGatewayTimeout)
+		n := posts.Add(1)
+		if failPost.Load() {
+			http.Error(w, `{"message":"gateway timeout"}`, http.StatusGatewayTimeout)
+			return
+		}
+		fmt.Fprintf(w, `{"id":"00000000-0000-4000-8000-%012d","name":"egress","status":"CREATED"}`, n)
 	})
 	s := httptest.NewServer(mux)
 	t.Cleanup(s.Close)
 
-	r := gatewayRegistry(t.TempDir(), s.URL)
+	root := t.TempDir()
+	r := gatewayRegistry(root, s.URL)
 	args := map[string]any{"name": "egress", "availability_zone_id": zoneAZ1, "confirmed": true}
 	if _, text, failed := callNamed(t, r, "snat_create", args); !failed || posts.Load() != 1 {
 		t.Fatalf("D119: initial create, posts=%d: %s", posts.Load(), text)
@@ -1157,26 +1165,61 @@ func TestD119_EmptyReadStartingBeforeWindowDoesNotAuthorize(t *testing.T) {
 		t.Fatalf("D119: GET crossing 59->61s must NOT issue retry_confirmation, posts=%d: %s", posts.Load(), text)
 	}
 
-	// Subsequent retry started at 61s sees the live SNAT and refuses duplicate creation.
+	// Subsequent retry started at 61s sees the live SNAT, persists it in observed/, closes intent, and refuses duplicate creation.
 	listStage.Store("live")
 	out, text, failed = callNamed(t, r, "snat_create", args)
 	if !failed || out["existing_id"] != "00000000-0000-4000-8000-000000000099" || posts.Load() != 1 {
 		t.Fatalf("D119: post-window read should observe live SNAT, posts=%d: %s", posts.Load(), text)
 	}
+	if observed, err := os.ReadDir(readyGatewayDir(root)); err != nil || len(observed) != 1 {
+		t.Fatalf("D119: observed SNAT must be persisted in observed/ before closing intent: err=%v entries=%v", err, observed)
+	}
+	if pending := intent.Pending(intent.Dir(root)); len(pending) != 0 {
+		t.Fatalf("D119: settled SNAT intent should be closed after persisting observed/: %+v", pending)
+	}
+
+	// After restart and a subsequent full empty list (e.g. out-of-band deletion), old confirmed=true MUST NOT send a 2nd POST!
+	failPost.Store(false)
+	listStage.Store("initial")
+	fresh := gatewayRegistry(root, s.URL)
+	out, text, _ = callNamed(t, fresh, "snat_create", args)
+	if out["status"] != "waiting" || posts.Load() != 1 {
+		t.Fatalf("D119: within grace after restart, empty list must keep posts=1 and wait, posts=%d: %s", posts.Load(), text)
+	}
+	mu.Lock()
+	now = now.Add(madeListGrace + time.Minute)
+	mu.Unlock()
+	freshAfterGrace := gatewayRegistry(root, s.URL)
+	out, text, failed = callNamed(t, freshAfterGrace, "snat_create", args)
+	cut, _ = out["interrupted"].(map[string]any)
+	token := stringArg(cut, "retry_confirmation")
+	if !failed || out["status"] != "confirmation_required" || token == "" || (out["preview"] == nil && out["will_create"] == nil) || posts.Load() != 1 {
+		t.Fatalf("D119: after grace and restart, old confirmed=true must require new preview+token without POST, posts=%d: %s", posts.Load(), text)
+	}
+	withToken := maps.Clone(args)
+	withToken["retry_confirmation"] = token
+	if _, text, failed := callNamed(t, freshAfterGrace, "snat_create", withToken); failed || posts.Load() != 2 {
+		t.Fatalf("D119: second POST allowed only with new retry_confirmation, posts=%d: %s", posts.Load(), text)
+	}
 
 	// Early read before window (at +10s) that observes an already-created resource settles immediately without waiting.
+	failPost.Store(true)
 	listStage.Store("initial")
-	rEarly := gatewayRegistry(t.TempDir(), s.URL)
-	if _, text, failed := callNamed(t, rEarly, "snat_create", args); !failed || posts.Load() != 2 {
-		t.Fatalf("D119: second initial create, posts=%d: %s", posts.Load(), text)
+	earlyRoot := t.TempDir()
+	rEarly := gatewayRegistry(earlyRoot, s.URL)
+	if _, text, failed := callNamed(t, rEarly, "snat_create", args); !failed || posts.Load() != 3 {
+		t.Fatalf("D119: third initial create, posts=%d: %s", posts.Load(), text)
 	}
 	mu.Lock()
 	now = now.Add(10 * time.Second)
 	mu.Unlock()
 	listStage.Store("live")
 	out, text, failed = callNamed(t, rEarly, "snat_create", args)
-	if !failed || out["existing_id"] != "00000000-0000-4000-8000-000000000099" || posts.Load() != 2 {
+	if !failed || out["existing_id"] != "00000000-0000-4000-8000-000000000099" || posts.Load() != 3 {
 		t.Fatalf("D119: early read observing live SNAT must settle immediately, posts=%d: %s", posts.Load(), text)
+	}
+	if observed, err := os.ReadDir(readyGatewayDir(earlyRoot)); err != nil || len(observed) != 1 {
+		t.Fatalf("D119: early observed SNAT must also be persisted in observed/: err=%v entries=%v", err, observed)
 	}
 }
 
@@ -1842,7 +1885,22 @@ func TestD119_LegacyEndedWithoutEndedAtRequiresFullWindowFromObservation(t *test
 }
 
 func TestD119_MixedEmptyArrayAndErrorPayloadBlocksRetryAndPreservesToken(t *testing.T) {
-	for _, tool := range []string{"vpc_route_create", "dns_record_create"} {
+	snatPage1 := make([]map[string]any, 100)
+	for i := range snatPage1 {
+		snatPage1[i] = map[string]any{
+			"id":                   fmt.Sprintf("00000000-0000-4000-8000-%012d", i+1),
+			"name":                 fmt.Sprintf("other-%03d", i),
+			"nat_type":             provision.NATTypePublicSNAT,
+			"availability_zone_id": zoneAZ2,
+			"status":               "CREATED",
+		}
+	}
+	snatPage1Body, err := json.Marshal(map[string]any{"items": snatPage1, "total": 101})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tool := range []string{"vpc_route_create", "dns_record_create", "snat_create"} {
 		for _, pageMode := range []string{"first_page_error", "last_page_error"} {
 			t.Run(tool+"/"+pageMode, func(t *testing.T) {
 				t.Setenv(config.EnvConfigDir, t.TempDir())
@@ -1859,6 +1917,30 @@ func TestD119_MixedEmptyArrayAndErrorPayloadBlocksRetryAndPreservesToken(t *test
 
 				f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
 					switch req.URL.Path {
+					case "/api/v1/availability-zones":
+						fmt.Fprintf(w, `{"items":[{"id":%q,"name":"ru.AZ-1"}],"total":1}`, zoneAZ1)
+					case "/api/v1/nat-gateways":
+						if req.Method == http.MethodPost {
+							posts.Add(1)
+							if failPost.Load() {
+								http.Error(w, `{"message":"timeout"}`, http.StatusGatewayTimeout)
+								return true
+							}
+							io.WriteString(w, `{"id":"00000000-0000-4000-8000-0000000000aa","name":"egress","status":"CREATED"}`)
+							return true
+						}
+						switch listMode.Load().(string) {
+						case "protobuf_empty":
+							io.WriteString(w, `{"items":[],"total":0}`)
+						case "first_page_error":
+							io.WriteString(w, `{"items":[],"total":0,"error":{"code":14,"message":"catalog unavailable"}}`)
+						case "last_page_error":
+							if req.URL.Query().Get("offset") == "" {
+								w.Write(snatPage1Body)
+							} else {
+								io.WriteString(w, `{"items":[],"total":101,"message":"page 2 unavailable"}`)
+							}
+						}
 					case "/v1/vpcs/" + faultVPC:
 						fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
 					case "/v1/vpcs/" + faultVPC + "/routes/static":
@@ -1917,8 +1999,11 @@ func TestD119_MixedEmptyArrayAndErrorPayloadBlocksRetryAndPreservesToken(t *test
 
 				r := waitingRegistry(t, f)
 				args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine, "confirmed": true}
-				if tool == "dns_record_create" {
+				switch tool {
+				case "dns_record_create":
 					args = map[string]any{"zone_id": receiptZone, "type": "public", "name": "www", "record_type": "A", "value": "192.0.2.1", "confirmed": true}
+				case "snat_create":
+					args = map[string]any{"name": "egress", "availability_zone_id": zoneAZ1, "confirmed": true}
 				}
 				if _, text, failed := callNamed(t, r, tool, args); !failed || posts.Load() != 1 {
 					t.Fatalf("D119 initial %s: posts=%d %s", tool, posts.Load(), text)
@@ -2060,4 +2145,313 @@ func TestD119_ProjectlessHistoricalReceiptsProgressAcrossRestarts(t *testing.T) 
 			}
 		})
 	}
+}
+
+func TestD119_SNATObservedFromListSaveFailureKeepsIntent(t *testing.T) {
+	t.Setenv(config.EnvConfigDir, t.TempDir())
+	now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+	restore := clock.Now
+	clock.Now = func() time.Time { return now }
+	t.Cleanup(func() { clock.Now = restore })
+
+	var posts atomic.Int32
+	var listed atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/availability-zones", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"items":[{"id":%q,"name":"ru.AZ-1"}],"total":1}`, zoneAZ1)
+	})
+	mux.HandleFunc("GET /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
+		if listed.Load() {
+			fmt.Fprintf(w, `{"items":[{"id":"00000000-0000-4000-8000-000000000088","name":"egress","nat_type":%q,"availability_zone_id":%q,"status":"CREATED"}],"total":1}`, provision.NATTypePublicSNAT, zoneAZ1)
+			return
+		}
+		io.WriteString(w, `{"items":[],"total":0}`)
+	})
+	mux.HandleFunc("POST /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
+		posts.Add(1)
+		http.Error(w, `{"message":"gateway timeout"}`, http.StatusGatewayTimeout)
+	})
+	s := httptest.NewServer(mux)
+	t.Cleanup(s.Close)
+
+	root := t.TempDir()
+	r := gatewayRegistry(root, s.URL)
+	args := map[string]any{"name": "egress", "availability_zone_id": zoneAZ1, "confirmed": true}
+	if _, text, failed := callNamed(t, r, "snat_create", args); !failed || posts.Load() != 1 {
+		t.Fatalf("D119 initial create: posts=%d %s", posts.Load(), text)
+	}
+	beforePending := intent.Pending(intent.Dir(root))
+	if len(beforePending) != 1 {
+		t.Fatalf("D119 expected 1 pending intent, got %+v", beforePending)
+	}
+
+	// Block observed/ with a regular file so saving the observed gateway fails.
+	if err := os.WriteFile(readyGatewayDir(root), []byte("blocked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	listed.Store(true)
+	out, text, failed := callNamed(t, r, "snat_create", args)
+	if !failed || out["existing_id"] != "00000000-0000-4000-8000-000000000088" || posts.Load() != 1 {
+		t.Fatalf("D119 observed SNAT with blocked observed/ must return existing_id and 0 extra POSTs: %s", text)
+	}
+	afterPending := intent.Pending(intent.Dir(root))
+	if len(afterPending) != 1 || afterPending[0].ID != beforePending[0].ID {
+		t.Fatalf("D119 original intent must remain untouched when observed/ save fails: before=%+v after=%+v", beforePending, afterPending)
+	}
+}
+
+func TestD119_VisibilityStorageErrorAndRecovery(t *testing.T) {
+	t.Run("legacy_visibility_unwritable", func(t *testing.T) {
+		t.Setenv(config.EnvConfigDir, t.TempDir())
+		now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+		restore := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = restore })
+
+		api := new(networkOperationAPI)
+		policy := projectscope.New([]string{raProject})
+		r := waitingRegistry(t, api)
+		r.SetProjectPolicy(policy)
+		eng, err := r.newEngine(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, _ := r.stateDir()
+		args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine, "confirmed": true}
+		_, err = intent.Open(intent.Dir(root), intent.Intent{
+			Tool:           "vpc_route_create",
+			Target:         "vpc_id=" + strings.ToUpper(faultVPC),
+			Key:            eng.Maker(),
+			KeyFingerprint: makerFingerprint(eng),
+			PID:            99999999,
+			Sent:           true,
+			Ended:          true,
+			Surface:        "cli",
+			Canon:          r.canonArgs("vpc_route_create", args),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Block intents/visibility so the observation marker cannot be created/written.
+		visPath := filepath.Join(intent.Dir(root), "visibility")
+		if err := os.WriteFile(visPath, []byte("not-a-dir"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Two consecutive calls must report a diagnosable local state error (0 POSTs, 0 tokens, no wait_seconds).
+		for i := range 2 {
+			out, text, failed := callNamed(t, r, "vpc_route_create", args)
+			if !failed || out["status"] != "error" || out["reason"] != clierrors.CodeConfigInvalid || out["interrupted"] != nil || api.posts != 0 {
+				t.Fatalf("D119 call %d with unwritable visibility must return CONFIG_INVALID local error, posts=%d: %s", i+1, api.posts, text)
+			}
+			now = now.Add(10 * time.Second)
+		}
+
+		// Restore write access: first successful call starts the full 60s window from now.
+		if err := os.Remove(visPath); err != nil {
+			t.Fatal(err)
+		}
+		out, text, failed := callNamed(t, r, "vpc_route_create", args)
+		cut, _ := out["interrupted"].(map[string]any)
+		wait, _ := cut["wait_seconds"].(float64)
+		if !failed || out["status"] != "confirmation_required" || int(wait) != 60 || stringArg(cut, "retry_confirmation") != "" || api.posts != 0 {
+			t.Fatalf("D119 first call after recovery must start full 60s window, posts=%d: %s", api.posts, text)
+		}
+		now = now.Add(30 * time.Second)
+		out, text, failed = callNamed(t, r, "vpc_route_create", args)
+		cut, _ = out["interrupted"].(map[string]any)
+		wait, _ = cut["wait_seconds"].(float64)
+		if !failed || out["status"] != "confirmation_required" || int(wait) != 30 || stringArg(cut, "retry_confirmation") != "" || api.posts != 0 {
+			t.Fatalf("D119 +30s after recovery should drop to wait_seconds=30, posts=%d: %s", api.posts, text)
+		}
+		now = now.Add(31 * time.Second)
+		out, text, failed = callNamed(t, r, "vpc_route_create", args)
+		cut, _ = out["interrupted"].(map[string]any)
+		if !failed || out["status"] != "confirmation_required" || stringArg(cut, "retry_confirmation") == "" || api.posts != 0 {
+			t.Fatalf("D119 +61s after recovery should issue retry_confirmation, posts=%d: %s", api.posts, text)
+		}
+	})
+
+	t.Run("mark_observed_storage_error", func(t *testing.T) {
+		t.Setenv(config.EnvConfigDir, t.TempDir())
+		now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+		restore := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = restore })
+
+		api := new(networkOperationAPI)
+		r := waitingRegistry(t, api)
+		eng, err := r.newEngine(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, _ := r.stateDir()
+		args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine, "confirmed": true}
+		opened, err := intent.Open(intent.Dir(root), intent.Intent{
+			Tool:           "vpc_route_create",
+			Name:           "192.0.2.0/24",
+			Target:         "vpc_id=" + faultVPC,
+			ProjectID:      raProject,
+			Key:            eng.Maker(),
+			KeyFingerprint: makerFingerprint(eng),
+			PID:            99999999,
+			Sent:           true,
+			Ended:          true,
+			Surface:        "cli",
+			Canon:          r.canonArgs("vpc_route_create", args),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Plant a directory at <id>.lock so OpenNoFollow in MarkObserved fails with a local storage error (not ErrLocked/ErrNotExist).
+		lockPath := filepath.Join(opened.Dir, opened.ID+".lock")
+		if err := os.Mkdir(lockPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 2 {
+			out, text, failed := callNamed(t, r, "vpc_route_create", args)
+			if !failed || out["status"] != "error" || out["reason"] != clierrors.CodeConfigInvalid || out["interrupted"] != nil || api.posts != 0 {
+				t.Fatalf("D119 call %d with broken MarkObserved lock must return CONFIG_INVALID, posts=%d: %s", i+1, api.posts, text)
+			}
+			now = now.Add(10 * time.Second)
+		}
+
+		// Restore access and verify the window starts cleanly from recovery.
+		if err := os.Remove(lockPath); err != nil {
+			t.Fatal(err)
+		}
+		out, text, failed := callNamed(t, r, "vpc_route_create", args)
+		cut, _ := out["interrupted"].(map[string]any)
+		wait, _ := cut["wait_seconds"].(float64)
+		if !failed || out["status"] != "confirmation_required" || int(wait) != 60 || stringArg(cut, "retry_confirmation") != "" || api.posts != 0 {
+			t.Fatalf("D119 MarkObserved recovery must start full 60s window, posts=%d: %s", api.posts, text)
+		}
+		now = now.Add(61 * time.Second)
+		out, text, failed = callNamed(t, r, "vpc_route_create", args)
+		cut, _ = out["interrupted"].(map[string]any)
+		if !failed || out["status"] != "confirmation_required" || stringArg(cut, "retry_confirmation") == "" || api.posts != 0 {
+			t.Fatalf("D119 +61s after MarkObserved recovery should issue retry_confirmation, posts=%d: %s", api.posts, text)
+		}
+	})
+}
+
+func TestD119_VisibilitySymlinkRejected(t *testing.T) {
+	t.Run("visibility_symlink_outside_state", func(t *testing.T) {
+		t.Setenv(config.EnvConfigDir, t.TempDir())
+		now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+		restore := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = restore })
+
+		api := new(networkOperationAPI)
+		policy := projectscope.New([]string{raProject})
+		r := waitingRegistry(t, api)
+		r.SetProjectPolicy(policy)
+		eng, err := r.newEngine(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, _ := r.stateDir()
+		args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine, "confirmed": true}
+		opened, err := intent.Open(intent.Dir(root), intent.Intent{
+			Tool:           "vpc_route_create",
+			Target:         "vpc_id=" + strings.ToUpper(faultVPC),
+			Key:            eng.Maker(),
+			KeyFingerprint: makerFingerprint(eng),
+			PID:            99999999,
+			Sent:           true,
+			Ended:          true,
+			Surface:        "cli",
+			Canon:          r.canonArgs("vpc_route_create", args),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		receiptPath := filepath.Join(opened.Dir, opened.ID+".json")
+		before, err := os.ReadFile(receiptPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		outside := t.TempDir()
+		visLink := filepath.Join(intent.Dir(root), "visibility")
+		if err := os.Symlink(outside, visLink); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+
+		out, text, failed := callNamed(t, r, "vpc_route_create", args)
+		if !failed || out["status"] != "error" || out["reason"] != clierrors.CodeConfigInvalid || out["interrupted"] != nil || api.posts != 0 {
+			t.Fatalf("D119 symlink on visibility must fail with CONFIG_INVALID and 0 POSTs, posts=%d: %s", api.posts, text)
+		}
+		entries, err := os.ReadDir(outside)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("D119 external directory must remain untouched: err=%v entries=%v", err, entries)
+		}
+		after, err := os.ReadFile(receiptPath)
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("D119 historical receipt must remain unchanged: err=%v", err)
+		}
+	})
+
+	t.Run("intents_symlink_outside_state", func(t *testing.T) {
+		t.Setenv(config.EnvConfigDir, t.TempDir())
+		now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+		restore := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = restore })
+
+		api := new(networkOperationAPI)
+		policy := projectscope.New([]string{raProject})
+		r := waitingRegistry(t, api)
+		r.SetProjectPolicy(policy)
+		eng, err := r.newEngine(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, _ := r.stateDir()
+		args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine, "confirmed": true}
+
+		outsideIntents := t.TempDir()
+		opened, err := intent.Open(outsideIntents, intent.Intent{
+			Tool:           "vpc_route_create",
+			Target:         "vpc_id=" + strings.ToUpper(faultVPC),
+			Key:            eng.Maker(),
+			KeyFingerprint: makerFingerprint(eng),
+			PID:            99999999,
+			Sent:           true,
+			Ended:          true,
+			Surface:        "cli",
+			Canon:          r.canonArgs("vpc_route_create", args),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		receiptPath := filepath.Join(outsideIntents, opened.ID+".json")
+		before, err := os.ReadFile(receiptPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		dataDir := filepath.Dir(intent.Dir(root))
+		if err := config.MkdirPrivate(dataDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideIntents, intent.Dir(root)); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+
+		out, text, failed := callNamed(t, r, "vpc_route_create", args)
+		if !failed || out["status"] != "error" || out["reason"] != clierrors.CodeConfigInvalid || out["interrupted"] != nil || api.posts != 0 {
+			t.Fatalf("D119 symlink on intents must fail with CONFIG_INVALID and 0 POSTs, posts=%d: %s", api.posts, text)
+		}
+		if _, err := os.Lstat(filepath.Join(outsideIntents, "visibility")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("D119 visibility directory must not be created through intents symlink: stat err=%v", err)
+		}
+		after, err := os.ReadFile(receiptPath)
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("D119 historical receipt must remain unchanged: err=%v", err)
+		}
+	})
 }

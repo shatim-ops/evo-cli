@@ -21,6 +21,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -289,13 +290,8 @@ func objectPage[T any](data []byte, field, tokenField string, rejectErrorKeys, s
 		}
 	}
 	if rejectErrorKeys || strictEmpty {
-		for k, raw := range page {
-			if k == field || (tokenField != "" && k == tokenField) {
-				continue
-			}
-			if isPageErrorKey(k) && hasNonZeroJSONValue(raw) {
-				return nil, "", Incomplete(i18n.Tf("page response contains error field %s", "ответ страницы содержит поле ошибки %s", k))
-			}
+		if err := rejectPageErrorFields(page, field, tokenField); err != nil {
+			return nil, "", err
 		}
 	}
 	var items []T
@@ -326,6 +322,32 @@ func objectPage[T any](data []byte, field, tokenField string, rejectErrorKeys, s
 		}
 	}
 	return items, next, nil
+}
+
+// RejectPageErrorFields rejects a JSON page object carrying any non-zero
+// error-like field (error, errors, message, detail, details, code), ignoring
+// declared field names such as the items or cursor key.
+func RejectPageErrorFields(data []byte, ignore ...string) error {
+	var page map[string]json.RawMessage
+	if err := json.Unmarshal(data, &page); err != nil {
+		return Incomplete(i18n.T("expected a JSON page object", "ожидался JSON-объект страницы"))
+	}
+	if page == nil {
+		return Incomplete(i18n.T("null page", "страница равна null"))
+	}
+	return rejectPageErrorFields(page, ignore...)
+}
+
+func rejectPageErrorFields(page map[string]json.RawMessage, ignore ...string) error {
+	for k, raw := range page {
+		if k != "" && slices.Contains(ignore, k) {
+			continue
+		}
+		if isPageErrorKey(k) && hasNonZeroJSONValue(raw) {
+			return Incomplete(i18n.Tf("page response contains error field %s", "ответ страницы содержит поле ошибки %s", k))
+		}
+	}
+	return nil
 }
 
 func isPageErrorKey(k string) bool {

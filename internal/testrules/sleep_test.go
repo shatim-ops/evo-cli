@@ -37,6 +37,7 @@ const (
 // environment of the Grok run of 1.5.0-rc.1 slept in a Kafka create).
 var sleepWaits = map[string]struct{ test, why, item string }{
 	"internal/intent/create_lock.go\tLockCreate":           {why: sleepNoToken},
+	"internal/intent/intent.go\tacquireReceiptLock":        {why: sleepNoToken},
 	"internal/config/profile.go\tlockProfiles":             {why: sleepNoToken},
 	"internal/journal/journal.go\tlock":                    {why: sleepNoToken},
 	"internal/state/lock.go\tFileLock":                     {why: sleepNoToken},
