@@ -18,13 +18,14 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // networkVisibilityWindow is the conservative minimum wait after an
 // interrupted network create before an empty list read may issue a one-use
 // retry confirmation, pending live platform measurements.
-var networkVisibilityWindow = 60 * time.Second
+const networkVisibilityWindow = 60 * time.Second
 
 func networkCreate(tool string) bool {
 	return tool == "dns_record_create" || tool == "vpc_route_create" || tool == "snat_create"
@@ -126,7 +127,7 @@ func (r *Registry) observeNetwork(ctx context.Context, in intent.Intent, active 
 	if active != "" {
 		ctx = withCallProject(ctx, active)
 	}
-	row, complete := observe(ctx, r, in)
+	row, complete := observe(pager.WithStrictEmpty(ctx), r, in)
 	if !complete {
 		return "", false
 	}
@@ -140,14 +141,54 @@ func (r *Registry) observeNetwork(ctx context.Context, in intent.Intent, active 
 	return id, true
 }
 
-func networkVisibilityWait(started time.Time) int {
-	if networkVisibilityWindow <= 0 {
-		return 0
+func visibilityAnchor(in intent.Intent) time.Time {
+	if !in.Ended {
+		// Process died without reaching End: we do not know when the write
+		// stopped, so only a durable post-termination observation anchors the window.
+		return in.ObservedAt
 	}
-	if started.IsZero() {
+	anchor := in.EndedAt
+	if in.ObservedAt.After(anchor) {
+		anchor = in.ObservedAt
+	}
+	if anchor.IsZero() {
+		anchor = in.SentAt
+		if in.StartedAt.After(anchor) {
+			anchor = in.StartedAt
+		}
+		return anchor
+	}
+	if in.SentAt.After(anchor) {
+		anchor = in.SentAt
+	}
+	if in.StartedAt.After(anchor) {
+		anchor = in.StartedAt
+	}
+	return anchor
+}
+
+func (r *Registry) ensureVisibilityAnchor(in intent.Intent, legacy bool, now time.Time) (time.Time, intent.Intent) {
+	anchor := visibilityAnchor(in)
+	if !anchor.IsZero() {
+		return anchor, in
+	}
+	if !legacy || !r.projectBound {
+		if updated, err := intent.MarkObserved(in, now); err == nil {
+			return updated.ObservedAt, updated
+		}
+	}
+	return time.Time{}, in
+}
+
+func networkVisibilityWait(started time.Time) int {
+	return networkVisibilityWaitAt(started, clock.Now())
+}
+
+func networkVisibilityWaitAt(anchor, now time.Time) int {
+	if anchor.IsZero() {
 		return int((networkVisibilityWindow + time.Second - 1) / time.Second)
 	}
-	elapsed := clock.Since(started)
+	elapsed := now.Sub(anchor)
 	if elapsed < 0 {
 		elapsed = 0
 	}
@@ -208,6 +249,9 @@ type networkReservation struct {
 	engine                      *engine.Engine
 	sources                     []intent.Intent
 	receipts                    []string
+	retries                     *retryDecisions
+	claimedBinding              [32]byte
+	claimedToken                string
 }
 
 func (r *Registry) reserveNetwork(ctx context.Context, tool string, args map[string]any) (*networkReservation, error) {
@@ -248,6 +292,10 @@ func networkLockScope(tool, project, target string) string {
 }
 
 func (g *networkReservation) release() {
+	if g.retries != nil && g.claimedToken != "" {
+		g.retries.unclaim(g.claimedBinding, g.claimedToken)
+		g.claimedToken = ""
+	}
 	if g.lock != nil {
 		g.lock.Close()
 		g.lock = nil
@@ -257,6 +305,10 @@ func (g *networkReservation) release() {
 // A fresh decision replaces earlier sends only when its own durable sent
 // mark exists. A refused plan, failed mark or process exit preserves them.
 func (g *networkReservation) sent() {
+	if g.retries != nil && g.claimedToken != "" {
+		g.retries.commit(g.claimedBinding, g.claimedToken)
+		g.claimedToken = ""
+	}
 	for _, in := range g.sources {
 		intent.Close(in, history.Outcome{Result: history.Unknown})
 	}
@@ -316,7 +368,22 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 			}
 			ids = append(ids, in.Dir+"\x00"+in.ID)
 			if legacy {
-				waitSeconds = max(waitSeconds, networkVisibilityWait(in.StartedAt))
+				readStarted := clock.Now()
+				anchor, updated := r.ensureVisibilityAnchor(in, true, readStarted)
+				in = updated
+				// Read strictly using the verified scope of this call; never supply
+				// cloud read arguments from a projectless historical receipt.
+				probe := intent.Intent{Tool: g.tool, Name: g.name, Target: g.target, ProjectID: g.project}
+				id, complete := r.observeNetwork(ctx, probe, g.project)
+				if id != "" {
+					observed = id
+					exactID = id
+					continue
+				}
+				if !complete {
+					unverified = true
+				}
+				waitSeconds = max(waitSeconds, networkVisibilityWaitAt(anchor, readStarted))
 				continue
 			}
 			if !full {
@@ -325,22 +392,28 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 			var id string
 			if in.AcceptedID != "" || in.AcceptedOperation != "" {
 				mc := networkReceipt(in)
-				progress, row := r.acceptedNetworkStop(ctx, args, mc, g.engine, false, nil)
+				progress, row, absent := r.acceptedNetworkStop(ctx, args, mc, g.engine, false, nil)
 				if progress != "" {
 					return progress
 				}
 				id = stringArg(row, "id")
+				if id == "" && !absent {
+					unverified = true
+				}
 				if id != "" && in.Tool == "snat_create" && !r.recordGatewayReady(mc, row, g.engine) {
 					return g.observedAnswer(id, in.Name == g.name && in.Target == g.target)
 				}
 			} else {
+				readStarted := clock.Now()
+				anchor, updated := r.ensureVisibilityAnchor(in, false, readStarted)
+				in = updated
 				var complete bool
 				id, complete = r.observeNetwork(ctx, in, g.project)
 				if id == "" {
 					if !complete {
 						unverified = true
 					}
-					waitSeconds = max(waitSeconds, networkVisibilityWait(in.StartedAt))
+					waitSeconds = max(waitSeconds, networkVisibilityWaitAt(anchor, readStarted))
 				}
 			}
 			if id != "" {
@@ -358,9 +431,12 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 	if observed != "" {
 		return g.observedAnswer(firstNonEmptyStr(exactID, observed), exactID != "")
 	}
-	answer, receipts := g.reviewMade(ctx, r, args)
+	answer, receipts, madeUnverified := g.reviewMade(ctx, r, args)
 	if answer != "" {
 		return answer
+	}
+	if madeUnverified {
+		unverified = true
 	}
 	ids = append(ids, receipts...)
 	if len(ids) == 0 {
@@ -376,17 +452,25 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 	if unverified {
 		return networkListUnverifiedAnswer(read)
 	}
-	if !confirmed {
-		token = ""
-	}
-	fresh, authorized := r.retryDecision(g.project, fingerprint, g.tool, g.name, g.target, canon, ids, token)
-	if authorized {
+	binding := retryDecisionBinding(g.project, fingerprint, g.tool, g.name, g.target, canon, ids)
+	if confirmed && token != "" && r.retries.claim(binding, token) {
+		g.retries = &r.retries
+		g.claimedBinding = binding
+		g.claimedToken = token
 		return ""
 	}
-	out := map[string]any{"status": "confirmation_required"}
-	if text, _ := preview(ctx, withoutConsent(args)); answerStatus(text) == "confirmation_required" {
-		_ = json.Unmarshal([]byte(text), &out)
+	text, _ := preview(ctx, withoutConsent(args))
+	if answerStatus(text) != "confirmation_required" {
+		return text
 	}
+	out := map[string]any{}
+	if json.Unmarshal([]byte(text), &out) != nil || out == nil {
+		return text
+	}
+	if out["preview"] == nil && out["will_create"] == nil {
+		return text
+	}
+	fresh := r.retries.issue(binding)
 	warning := i18n.Tf("The request may have been accepted and its result may not be listed yet. An empty list immediately after an interruption does not prove that the cloud rejected the request. Check %s. Never pass retry_confirmation without the person's new explicit approval for a second send.", "Запрос мог быть принят, а ресурс мог ещё не появиться в списке. Пустой список сразу после обрыва не доказывает, что облако отклонило запрос. Проверьте %s. Передавайте retry_confirmation только с новым явным согласием человека на повторную отправку.", read)
 	if !everySendIsAChange[g.tool].notBilled {
 		warning += i18n.T(" A second resource may be billed.", " Второй ресурс может быть платным.")

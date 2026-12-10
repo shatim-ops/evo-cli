@@ -16,6 +16,7 @@
 package pager
 
 import (
+	"context"
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
@@ -241,10 +242,42 @@ type PageFields struct {
 	Token string
 }
 
+type strictEmptyKey struct{}
+
+// WithStrictEmpty marks ctx so that ObjectPageCtx accepts an omitted items
+// array only for an empty protobuf object ({}) or an object carrying solely
+// the declared pagination cursor. Any other key fails with API_ERROR.
+func WithStrictEmpty(ctx context.Context) context.Context {
+	return context.WithValue(ctx, strictEmptyKey{}, true)
+}
+
+func isStrictEmpty(ctx context.Context) bool {
+	v, _ := ctx.Value(strictEmptyKey{}).(bool)
+	return v
+}
+
 // ObjectPage decodes a protobuf JSON list with an optional array of objects
 // and optional string cursor. A field that is present must have its declared
 // type. Pass an empty tokenField for an endpoint without a cursor.
 func ObjectPage[T any](data []byte, field, tokenField string, aliases ...PageFields) ([]T, string, error) {
+	return objectPage[T](data, field, tokenField, false, false, aliases...)
+}
+
+// ObjectPageCtx decodes a protobuf JSON list for endpoints whose empty list
+// omits the items array ({}) while rejecting HTTP 200 error payloads. Under
+// WithStrictEmpty(ctx), any unrelated key when items is omitted is rejected.
+func ObjectPageCtx[T any](ctx context.Context, data []byte, field, tokenField string, aliases ...PageFields) ([]T, string, error) {
+	return objectPage[T](data, field, tokenField, true, isStrictEmpty(ctx), aliases...)
+}
+
+// StrictObjectPage decodes a protobuf JSON list where an omitted items array is
+// accepted only for an empty object ({}) or an object containing solely the
+// declared pagination cursor. Any other unexpected field fails with API_ERROR.
+func StrictObjectPage[T any](data []byte, field, tokenField string, aliases ...PageFields) ([]T, string, error) {
+	return objectPage[T](data, field, tokenField, true, true, aliases...)
+}
+
+func objectPage[T any](data []byte, field, tokenField string, rejectErrorKeys, strictEmpty bool, aliases ...PageFields) ([]T, string, error) {
 	var page map[string]json.RawMessage
 	if err := json.Unmarshal(data, &page); err != nil {
 		return nil, "", Incomplete(i18n.T("expected a JSON page object", "ожидался JSON-объект страницы"))
@@ -267,6 +300,18 @@ func ObjectPage[T any](data []byte, field, tokenField string, aliases ...PageFie
 		if items, err = ObjectRows[T](raw, field); err != nil {
 			return nil, "", err
 		}
+	} else if rejectErrorKeys || strictEmpty {
+		// An empty protobuf JSON list may omit the items array ({} or only the cursor),
+		// but an error payload (or in strict mode any unrelated key) must not pass as
+		// a proven empty list.
+		for k := range page {
+			if tokenField != "" && k == tokenField {
+				continue
+			}
+			if strictEmpty || isPageErrorKey(k) {
+				return nil, "", Incomplete(i18n.Tf("missing %s in non-empty page response", "в непустом ответе страницы отсутствует поле %s", field))
+			}
+		}
 	}
 	var next string
 	if tokenField != "" {
@@ -277,6 +322,14 @@ func ObjectPage[T any](data []byte, field, tokenField string, aliases ...PageFie
 		}
 	}
 	return items, next, nil
+}
+
+func isPageErrorKey(k string) bool {
+	switch k {
+	case "error", "errors", "message", "detail", "details", "code":
+		return true
+	}
+	return false
 }
 
 func pageField(page map[string]json.RawMessage, primary, alias string) (string, error) {

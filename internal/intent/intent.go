@@ -118,6 +118,14 @@ type Intent struct {
 	Surface   string    `json:"surface"`
 	PID       int       `json:"pid"`
 	StartedAt time.Time `json:"started_at"`
+	// SentAt records when the first write was durably marked (MarkSent).
+	SentAt time.Time `json:"sent_at,omitempty"`
+	// EndedAt records when a returned call was kept with an unknown outcome (End).
+	EndedAt time.Time `json:"ended_at,omitempty"`
+	// ObservedAt records the first post-termination observation of a crashed or
+	// timestamp-less receipt under the create lock so its visibility window has
+	// a durable conservative start across restarts.
+	ObservedAt time.Time `json:"observed_at,omitempty"`
 	// OwnerLock identifies receipts whose active writer must hold the OS
 	// lock for this ID. Reusing its PID cannot acquire that lock.
 	OwnerLock bool `json:"owner_lock,omitempty"`
@@ -277,10 +285,24 @@ func (in Intent) OpenedHere() bool {
 // record would say, after a kill, that nothing was sent.
 func MarkSent(in Intent) error {
 	in.Sent = true
+	if in.SentAt.IsZero() {
+		in.SentAt = clock.Now()
+	}
 	if err := write(in); err != nil {
 		return notWritten(in.Dir, err)
 	}
 	return nil
+}
+
+// MarkObserved records the first time a terminated receipt without a known
+// outcome timestamp was observed under the create lock, giving its visibility
+// window a durable conservative start across process restarts.
+func MarkObserved(in Intent, at time.Time) (Intent, error) {
+	in.ObservedAt = at
+	if err := write(in); err != nil {
+		return in, err
+	}
+	return in, nil
 }
 
 // HoldCut keeps the record in of a cut call whose change goes on as the
@@ -308,6 +330,9 @@ func End(in Intent, out history.Outcome) {
 	out.Result = history.Unknown
 	journal(in, out)
 	in.Ended = true
+	if in.EndedAt.IsZero() {
+		in.EndedAt = clock.Now()
+	}
 	_ = write(in)
 }
 

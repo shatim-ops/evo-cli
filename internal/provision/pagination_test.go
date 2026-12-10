@@ -431,3 +431,34 @@ func TestUnpagedComputeCatalogRequiresAllRows(t *testing.T) {
 		})
 	}
 }
+
+func TestD119_ListNATGatewaysRequiresEnvelopeAndCompletePagination(t *testing.T) {
+	bare100 := make([]map[string]any, listPageSize)
+	for i := range bare100 {
+		bare100[i] = map[string]any{"id": fmt.Sprintf("gw-%03d", i), "name": fmt.Sprintf("other-%03d", i), "nat_type": NATTypePublicSNAT}
+	}
+	bare100Body, err := json.Marshal(bare100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"bare empty array", `[]`},
+		{"bare 100-item array", string(bare100Body)},
+		{"missing total", `{"items":[]}`},
+		{"http 200 error message", `{"message":"catalog temporarily unavailable"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, tc.body)
+			})
+			defer srv.Close()
+			rows, err := adapter.ListNATGateways(t.Context(), "p")
+			if rows != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+				t.Fatalf("D119: ListNATGateways accepted unproven shape %s: rows=%d err=%v", tc.name, len(rows), err)
+			}
+		})
+	}
+}

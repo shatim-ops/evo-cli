@@ -75,8 +75,16 @@ func possiblySameNetworkTarget(in intent.Intent, args map[string]any, region str
 		// Dotted spellings and the zone apex need the missing domain.
 		return oldName == "" || name == "@" || oldName == "@" || strings.Contains(name, ".") || strings.Contains(oldName, ".") || asciiLower(oldName) == name
 	case "snat_create":
+		if name := stringArg(args, "name"); name != "" && in.Name == name {
+			return true
+		}
+		// Match networkTargetsOverlap: a legacy SNAT receipt without a zone
+		// guards only its own name and never blocks unrelated gateways.
+		if in.Target == "" {
+			return false
+		}
 		zone := projectscope.Canonical(firstNonEmptyStr(stringArg(args, "availability_zone_id"), stringArg(args, "zone"), region))
-		return in.Name == stringArg(args, "name") || !projectscope.IsUUID(zone) || in.Target == "" || in.Target == "availability_zone_id="+zone
+		return !projectscope.IsUUID(zone) || canonicalNetworkTarget(in.Target) == "availability_zone_id="+zone
 	}
 	return false
 }

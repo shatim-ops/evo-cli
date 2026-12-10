@@ -818,7 +818,16 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		// cannot authorize a retry, cannot proceed on a terminal answer.
 		blockedRetry := interrupted != nil && retryToken == "" && (recovery == nil || props["retry_confirmation"] != nil)
 		if resp["going_on"] != nil || blockedRetry {
-			return text, toolError(text, hints)
+			err := toolError(text, hints)
+			if human {
+				var ce *clerrors.CLIError
+				if stderrors.As(err, &ce) && ce.Hint == "" {
+					if hint := blockedRetryHint(cmd, resp, args); hint != "" {
+						ce.Hint = hint
+					}
+				}
+			}
+			return text, err
 		}
 		confirmed := make(map[string]any, len(args)+1)
 		maps.Copy(confirmed, args)
@@ -883,6 +892,51 @@ func toolCommandPath(t tools.Tool) string {
 		return ""
 	}
 	return strings.Join(strings.Fields("evo "+t.CLI.Group+" "+t.CLI.Verb), " ")
+}
+
+func readCommandForCLI(cmd *cobra.Command, readTool string, args map[string]any) string {
+	if readTool == "" {
+		return ""
+	}
+	rt, ok := registryOf(cmd).Lookup(readTool)
+	if !ok {
+		return ""
+	}
+	base := toolCommandPath(rt)
+	if base == "" {
+		return ""
+	}
+	for _, arg := range rt.CLI.Args {
+		if v, _ := args[arg].(string); uuidPattern.MatchString(v) {
+			base += " " + v
+		} else {
+			base += " <" + strings.ReplaceAll(arg, "_", "-") + ">"
+		}
+	}
+	return base
+}
+
+func blockedRetryHint(cmd *cobra.Command, resp, args map[string]any) string {
+	if recovery, _ := resp["interrupted"].(map[string]any); recovery != nil {
+		readName, _ := recovery["read_tool"].(string)
+		readCmd := readCommandForCLI(cmd, readName, args)
+		if readCmd != "" {
+			if wait, ok := recovery["wait_seconds"].(float64); ok && wait > 0 {
+				return i18n.Tf("Wait %d s, check the resource with '%s', then run the command again at a terminal.",
+					"Подождите %d с, проверьте ресурс командой «%s», затем повторите команду в терминале.", int(wait), readCmd)
+			}
+			return i18n.Tf("Check the resource with '%s' when it is available, then run the command again at a terminal.",
+				"Проверьте ресурс командой «%s», когда список станет доступен, затем повторите команду в терминале.", readCmd)
+		}
+	}
+	if going, _ := resp["going_on"].(map[string]any); going != nil {
+		readName, _ := going["read"].(string)
+		if readCmd := readCommandForCLI(cmd, readName, args); readCmd != "" {
+			return i18n.Tf("Wait for the earlier command to finish and check the resource with '%s'.",
+				"Дождитесь окончания предыдущей команды и проверьте ресурс командой «%s».", readCmd)
+		}
+	}
+	return ""
 }
 
 // cutCallHint is the hint of the refusal to answer a question about a cut

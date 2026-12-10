@@ -311,7 +311,14 @@ func TestDNSRecordRetryAcrossProcesses(t *testing.T) {
 				if err := json.Unmarshal(b, &rec); err != nil {
 					t.Fatal(err)
 				}
-				rec.StartedAt = rec.StartedAt.Add(-networkVisibilityWindow - time.Second)
+				shift := -networkVisibilityWindow - time.Second
+				rec.StartedAt = rec.StartedAt.Add(shift)
+				if !rec.SentAt.IsZero() {
+					rec.SentAt = rec.SentAt.Add(shift)
+				}
+				if !rec.EndedAt.IsZero() {
+					rec.EndedAt = rec.EndedAt.Add(shift)
+				}
 				updated, err := json.MarshalIndent(rec, "", "  ")
 				if err != nil {
 					t.Fatal(err)

@@ -779,18 +779,47 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 	return s.toolResult(req, text, isErr)
 }
 
-// approvalNote goes into every confirmation_required answer. The gate stops
-// a call, not an agent: a model that reads "call again with confirmed=true"
+// approvalNote goes into every actionable confirmation_required answer. The gate
+// stops a call, not an agent: a model that reads "call again with confirmed=true"
 // can do just that on its own. Each tool words its own message; this one
 // line, the same everywhere, says whose decision it is.
 const approvalNote = "Stop here. Show this preview to the user and ask for explicit approval. " +
 	"Call again with confirmed=true only after the user approved this action in the conversation; never decide it yourself. " +
 	"An empty list immediately after an interrupted request does not prove that the cloud rejected it. Never pass retry_confirmation without fresh, explicit user approval for one additional send."
 
-// withApprovalNote adds approvalNote to a confirmation_required answer and
-// leaves every other answer as it is. Re-encoding sorts the keys and
-// indents: tools already answer that way (toJSON over a map), so nothing a
-// client relies on changes.
+// waitApprovalNote goes into confirmation_required stops where no preview or
+// actionable retry confirmation has been issued yet (visibility window wait,
+// ongoing operation, or incomplete/unavailable verification list).
+const waitApprovalNote = "Stop here. Do not retry the write and do not request user approval yet: no preview or retry confirmation has been issued. " +
+	"Wait for the visibility window or ongoing operation to finish, or restore read access and re-check the listed read_tool first. " +
+	"Only after a complete check returns a preview (and retry_confirmation when required) may you present it to the user and request explicit approval."
+
+func isWaitOrUnverifiedStop(obj map[string]any) bool {
+	if obj["going_on"] != nil {
+		return true
+	}
+	interrupted, ok := obj["interrupted"]
+	if !ok || interrupted == nil {
+		return false
+	}
+	m, isMap := interrupted.(map[string]any)
+	if !isMap {
+		return true
+	}
+	if _, hasToken := m["retry_confirmation"]; hasToken {
+		return false
+	}
+	if _, hasWait := m["wait_seconds"]; hasWait {
+		return true
+	}
+	_, hasCalls := m["calls"]
+	return !hasCalls && obj["preview"] == nil && obj["will_create"] == nil
+}
+
+// withApprovalNote adds approvalNote (or waitApprovalNote for non-actionable
+// wait/unverified stops) to a confirmation_required answer and leaves every
+// other answer as it is. Re-encoding sorts the keys and indents: tools already
+// answer that way (toJSON over a map), so nothing a client relies on changes.
 func withApprovalNote(text string) string {
 	if !bytes.Contains([]byte(text), []byte(`"confirmation_required"`)) {
 		return text
@@ -804,7 +833,11 @@ func withApprovalNote(text string) string {
 	if _, ok := obj["approval"]; ok {
 		return text
 	}
-	obj["approval"] = approvalNote
+	if isWaitOrUnverifiedStop(obj) {
+		obj["approval"] = waitApprovalNote
+	} else {
+		obj["approval"] = approvalNote
+	}
 	b, err := json.MarshalIndent(obj, "", "  ")
 	if err != nil {
 		return text
