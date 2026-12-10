@@ -81,14 +81,15 @@ type Engine struct {
 	decided bool
 }
 
-// DeployTarget pins the approved deploy action, project and target identity
-// shown in the preview so Deploy can re-verify them under state.Lock before
-// any cloud write, SSH connect, or upload.
+// DeployTarget pins the approved deploy action, project, target identity and
+// compose hash shown in the preview so Deploy can re-verify them under
+// state.Lock before any cloud write, SSH connect, or upload.
 type DeployTarget struct {
-	ProjectID string
-	Action    string // "create" or "update"
-	VMID      string // approved VM UUID when Action == "update"
-	Attempt   string // pending deployAttempt description when Action == "update" from a receipt
+	ProjectID   string
+	Action      string // "create" or "update"
+	VMID        string // approved VM UUID when Action == "update"
+	Attempt     string // pending deployAttempt description when Action == "update" from a receipt
+	ComposeHash string // SHA-256 hash of the compose file shown at preview (when available)
 }
 
 // DeployResult identifies the VM this call created, updated or found unchanged.

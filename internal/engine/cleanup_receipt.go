@@ -531,7 +531,8 @@ type ipReceiptSelection struct {
 // deployAttemptFIPUnsafe reports whether a still-existing held floating IP
 // contradicts closing a deploy_attempt receipt as not_created: bound to a VM
 // or interface, attached to a NAT gateway, in a transitional state (such as
-// attaching or creating), or otherwise not confirmed available/free.
+// attaching or creating), or missing a positive "available" state (such as an
+// incomplete card with only an ID).
 func deployAttemptFIPUnsafe(f *provision.FloatingIP) bool {
 	if f == nil {
 		return false
@@ -539,7 +540,7 @@ func deployAttemptFIPUnsafe(f *provision.FloatingIP) bool {
 	if f.Bound() || f.OnNATGateway() || f.Pending() {
 		return true
 	}
-	return !f.Available()
+	return f.State != "available"
 }
 
 func (e *Engine) checkDeployAttemptProof(ctx context.Context, a state.EngineDeployAttempt, req FloatingIPReconciliation) error {
@@ -581,7 +582,15 @@ func (e *Engine) checkDeployAttemptProof(ctx context.Context, a state.EngineDepl
 					i18n.T("A project address entry has no ID. The address inventory is incomplete.", "В списке адресов проекта есть запись без ID. Сверка адресов неполна."), retryHint)
 			}
 			if f.ID == a.FloatingIPID {
-				if req.Outcome == "released" || deployAttemptFIPUnsafe(f) {
+				if req.Outcome == "released" {
+					return contradictoryIPProof()
+				}
+				if f.State == "" && !f.Bound() && !f.OnNATGateway() {
+					return clerrors.New(clerrors.CodeAPIError,
+						i18n.T("Floating IP status is missing from the cloud response; its binding cannot be confirmed.",
+							"В ответе облака отсутствует состояние floating IP; его привязку нельзя подтвердить."), retryHint)
+				}
+				if deployAttemptFIPUnsafe(f) {
 					return contradictoryIPProof()
 				}
 			}
@@ -601,8 +610,15 @@ func (e *Engine) checkDeployAttemptProof(ctx context.Context, a state.EngineDepl
 			if err != nil && !floatingip.ServiceNotFound(err) {
 				return clerrors.Suffix(err, " "+retryHint)
 			}
-			if err == nil && f != nil && deployAttemptFIPUnsafe(f) {
-				return contradictoryIPProof()
+			if err == nil && f != nil {
+				if f.State == "" && !f.Bound() && !f.OnNATGateway() {
+					return clerrors.New(clerrors.CodeAPIError,
+						i18n.T("Floating IP status is missing from the cloud response; its binding cannot be confirmed.",
+							"В ответе облака отсутствует состояние floating IP; его привязку нельзя подтвердить."), retryHint)
+				}
+				if deployAttemptFIPUnsafe(f) {
+					return contradictoryIPProof()
+				}
 			}
 		}
 	}
@@ -737,13 +753,17 @@ func (e *Engine) ReconcileFloatingIP(ctx context.Context, req FloatingIPReconcil
 		if err := e.checkDeployAttemptProof(ctx, *sel.attempt, req); err != nil {
 			return err
 		}
+		addressID := req.AddressID
+		if addressID == "" {
+			addressID = sel.attempt.FloatingIPID
+		}
 		sf.DeployAttemptResolutions = append(sf.DeployAttemptResolutions, state.FloatingIPResolution{
 			ReceiptID: sel.receipt.ReceiptID,
 			ProjectID: sel.receipt.ProjectID,
 			Kind:      sel.receipt.Kind,
 			Name:      sel.attempt.Description,
 			Outcome:   req.Outcome,
-			AddressID: req.AddressID,
+			AddressID: addressID,
 			Evidence:  req.Evidence,
 			At:        clock.Now(),
 		})

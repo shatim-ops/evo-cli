@@ -143,6 +143,14 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 				rec.Zone = res.Region
 			}
 		}
+		if answerStatus(answer) == "confirmation_required" {
+			if n, counted := httpretry.Writes(ctx); !counted || n == 0 {
+				// Stopped at a re-preview before any cloud write: discard the
+				// intent without recording a creation or settling prior calls.
+				intent.Discard(rec)
+				return
+			}
+		}
 		if callerErr(ctx) != nil || answerOutcomeUnknown(answer) {
 			// No write went out — every client of evo counts its writes,
 			// and so do kubectl, helm and ssh (httpretry.NoteWrite): the

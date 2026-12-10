@@ -94,6 +94,10 @@ func historyOutcome(name string, args map[string]any, answer string) history.Out
 	if job != "" && groupOf(name) == "stack" {
 		out.Kind, out.ResourceID, out.JobID = "stack", job, job
 		out.Reason = answerReason(answer)
+		if status == "confirmation_required" {
+			out.Result, out.ResourceID, out.Reason = history.Error, "", clierrors.CodeConfirmationRequired
+			return out
+		}
 		switch status {
 		case "running", "done":
 			out.Result = history.Created
@@ -121,6 +125,10 @@ func historyOutcome(name string, args map[string]any, answer string) history.Out
 		deleteID = firstNonEmptyStr(deleteID, stringArg(args, "cluster_id"))
 	}
 	switch reason := answerReason(answer); {
+	case status == "confirmation_required":
+		// A preview or re-preview (for example after target or compose change)
+		// made nothing in the cloud; never classify it as a created resource.
+		out.Result, out.Reason = history.Error, clierrors.CodeConfirmationRequired
 	case name == "destroy" && (status == "partial" || boolArg(res, "cleanup_pending", false)):
 		out.CleanupPending = true
 		out.Result, out.ResourceID, out.Reason = history.Unknown, deleteID, reason

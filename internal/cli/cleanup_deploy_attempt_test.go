@@ -35,9 +35,9 @@ func (c deployAttemptCleanupCloud) GetFloatingIP(context.Context, string) (*prov
 	return c.fip, nil
 }
 
-// MEDIUM 2 (CLI): cleanup resolve on a deploy_attempt receipt with a held
-// free floating IP emits the held-FIP warning in both text and JSON modes,
-// documents the behavior in --help, and persists the closure + evidence.
+// cleanup resolve on a deploy_attempt receipt with a held free floating IP
+// emits the held-FIP warning in both text and JSON modes, documents the
+// behavior in --help, and persists the closure, held AddressID and evidence.
 func TestCleanupResolve_DeployAttempt_TextAndJSONHeldFIPParity(t *testing.T) {
 	const fipID = "00000000-0000-4000-8000-00000000c111"
 
@@ -144,9 +144,68 @@ func TestCleanupResolve_DeployAttempt_TextAndJSONHeldFIPParity(t *testing.T) {
 			if len(sfAfter.AllPendingEngineDeployAttempts()) != 0 {
 				t.Fatalf("receipt still open after resolve")
 			}
-			if len(sfAfter.DeployAttemptResolutions) != 1 || sfAfter.DeployAttemptResolutions[0].Evidence != "OPS-7712" || sfAfter.DeployAttemptResolutions[0].Outcome != "not_created" {
-				t.Fatalf("DeployAttemptResolutions = %+v, want OPS-7712 not_created", sfAfter.DeployAttemptResolutions)
+			if len(sfAfter.DeployAttemptResolutions) != 1 ||
+				sfAfter.DeployAttemptResolutions[0].Evidence != "OPS-7712" ||
+				sfAfter.DeployAttemptResolutions[0].Outcome != "not_created" ||
+				sfAfter.DeployAttemptResolutions[0].AddressID != fipID {
+				t.Fatalf("DeployAttemptResolutions = %+v, want OPS-7712 not_created AddressID=%s", sfAfter.DeployAttemptResolutions, fipID)
 			}
 		})
 	}
+
+	t.Run("incomplete_fip_card_keeps_receipt_pending", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		prev := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := prev(o)
+			if err == nil {
+				e.Cloud = deployAttemptCleanupCloud{
+					CloudAPI: e.Cloud,
+					fip:      &provision.FloatingIP{ID: fipID},
+				}
+			}
+			return e, err
+		}
+		t.Cleanup(func() { toolEngine = prev })
+
+		eng, err := toolEngine(map[string]any{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sf := &state.File{Version: state.CurrentVersion}
+		sf.NoteEngineDeployAttempt(state.EngineDeployAttempt{
+			ProjectID:    eng.Config.ProjectID,
+			VMName:       "evo-web",
+			Description:  "evo-vm-cli-incomplete",
+			FloatingIPID: fipID,
+			FloatingIP:   "203.0.113.91",
+			StartedAt:    time.Now().Add(-time.Minute),
+		}, eng.Maker())
+		if err := state.Write(state.DefaultPath(w.dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		receipts, err := eng.PendingFloatingIPReceipts("evo-vm-cli-incomplete")
+		if err != nil || len(receipts) != 1 {
+			t.Fatalf("PendingFloatingIPReceipts = (%+v, %v)", receipts, err)
+		}
+		code, stdout, stderr := runCLI(t, "", "--json", "cleanup", "resolve", receipts[0].ReceiptID,
+			"--deployment-id", "evo-vm-cli-incomplete",
+			"--outcome", "not_created",
+			"--evidence", "OPS-7713",
+			"--yes",
+		)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit for incomplete FIP card: out=%s err=%s", stdout, stderr)
+		}
+		sfAfter, err := state.Read(state.DefaultPath(w.dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sfAfter.AllPendingEngineDeployAttempts()) != 1 {
+			t.Fatalf("incomplete FIP card closed receipt: %+v", sfAfter.AllPendingEngineDeployAttempts())
+		}
+		if len(sfAfter.DeployAttemptResolutions) != 0 {
+			t.Fatalf("incomplete FIP card wrote resolution: %+v", sfAfter.DeployAttemptResolutions)
+		}
+	})
 }

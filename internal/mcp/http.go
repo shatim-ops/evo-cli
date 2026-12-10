@@ -325,6 +325,9 @@ func (h *HTTPHandler) post(w http.ResponseWriter, r *http.Request) {
 	// without resumable streams it could not get it later anyway.
 	ctx, release := mergeCancel(h.base, r.Context(), errClientGone)
 	defer release()
+	if session != nil && scope != "" {
+		ctx = tools.WithDeployScope(ctx, "http:"+scope)
+	}
 	if h.srv.reg.ProjectBound() {
 		if session == nil {
 			session = &httpSession{}
@@ -584,6 +587,7 @@ func (h *HTTPHandler) newSession() string {
 		for k, seen := range h.sessions {
 			if now.Sub(seen.lastUsed) > httpSessionTTL {
 				delete(h.sessions, k)
+				h.srv.reg.ClearDeployScope("http:" + k)
 			}
 		}
 		// Still full: forget the stalest one; its client re-initializes.
@@ -596,6 +600,7 @@ func (h *HTTPHandler) newSession() string {
 				}
 			}
 			delete(h.sessions, oldest)
+			h.srv.reg.ClearDeployScope("http:" + oldest)
 		}
 	}
 	h.sessions[id] = &httpSession{lastUsed: now}
@@ -608,6 +613,7 @@ func (h *HTTPHandler) touchSession(id string) *httpSession {
 	seen, ok := h.sessions[id]
 	if !ok || time.Since(seen.lastUsed) > httpSessionTTL {
 		delete(h.sessions, id)
+		h.srv.reg.ClearDeployScope("http:" + id)
 		return nil
 	}
 	seen.lastUsed = time.Now()
@@ -619,6 +625,7 @@ func (h *HTTPHandler) dropSession(id string) bool {
 	defer h.mu.Unlock()
 	_, ok := h.sessions[id]
 	delete(h.sessions, id)
+	h.srv.reg.ClearDeployScope("http:" + id)
 	return ok
 }
 

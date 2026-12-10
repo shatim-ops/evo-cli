@@ -1803,7 +1803,11 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			eng.Printer = logAndProgress(ctx, &buf)
 
 			force, _ := args["force"].(bool)
-			expectedTarget := s.pinnedDeployTarget(eng.StateDir)
+			pinKey := s.deployPinKey(ctx, args, eng)
+			expectedTarget := s.pinnedDeployTarget(pinKey)
+			if expectedTarget == nil && (s.hasRestartedDeployPin(pinKey) || stringArg(args, "compose_hash") != "") {
+				return s.deployTargetChangedPreview(ctx, args, eng)
+			}
 			if (expectedTarget == nil || expectedTarget.Action == "create") && eng.DeployUpdateOf(force) == nil && !eng.HasPendingDeployAttempts() {
 				if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
 					return s.deployRefusal(eng, err, nil), true
@@ -1847,15 +1851,16 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			var going *engine.InProgress
 			if stderrors.As(deployErr, &going) {
 				if deployment.Record.VMID != "" {
-					s.pinDeployTarget(eng.StateDir, engine.DeployTarget{
-						ProjectID: projectscope.Canonical(firstNonEmptyStr(deployment.Record.ProjectID, eng.Config.ProjectID)),
-						Action:    "update",
-						VMID:      deployment.Record.VMID,
+					s.pinDeployTarget(pinKey, engine.DeployTarget{
+						ProjectID:   projectscope.Canonical(firstNonEmptyStr(deployment.Record.ProjectID, eng.Config.ProjectID)),
+						Action:      "update",
+						VMID:        deployment.Record.VMID,
+						ComposeHash: deployment.Record.ComposeHash,
 					})
 				}
 				return toJSON(deployInProgress(result, going, args, s.projectBound)), false
 			}
-			s.clearDeployTarget(eng.StateDir)
+			s.clearDeployTarget(pinKey)
 			if deployErr != nil {
 				return s.deployRefusal(eng, deployErr, result), true
 			}
@@ -2024,6 +2029,11 @@ func deployInProgress(result map[string]any, going *engine.InProgress, args map[
 // exit code, which waits for v2.0. eng is the engine of the call. An error
 // is a refusal the reads found, or a setting a new VM lacks
 // (engine.DeployInputError, D48).
+func (s *Registry) deployPinKey(ctx context.Context, args map[string]any, eng *engine.Engine) deployPinKey {
+	proj := firstNonEmptyStr(stringArg(args, "project_id"), eng.Config.ProjectID, s.projectID(ctx))
+	return makeDeployPinKey(ctx, eng.StateDir, proj, eng.Config.ComposeFile)
+}
+
 func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *engine.Engine) (string, error) {
 	will := withProject(previewArgs(args, "compose_file", "flavor", "region", "image_id", "disk_size", "force"),
 		firstNonEmptyStr(stringArg(args, "project_id"), s.projectID(ctx)))
@@ -2047,6 +2057,10 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 	}
 	if warning != "" {
 		answer["warning"] = warning
+	}
+	var previewComposeHash string
+	if project, perr := compose.Parse(eng.Config.ComposeFile); perr == nil {
+		previewComposeHash = project.Hash
 	}
 	force, _ := args["force"].(bool)
 	u, err := eng.ResolveDeployUpdate(ctx, force)
@@ -2114,12 +2128,15 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 				"На ВМ %s уже работает тот же compose-файл: deploy делать нечего, вызов с confirmed=true ничего не изменит. force=true — развернуть заново.",
 				quoteCloud(firstNonEmptyStr(rec.VMName, rec.VMID)))
 		}
-		s.pinDeployTarget(eng.StateDir, engine.DeployTarget{
-			ProjectID: projectscope.Canonical(u.ProjectID),
-			Action:    "update",
-			VMID:      rec.VMID,
-			Attempt:   u.AttemptDescription,
-		})
+		if callerOf(ctx) == nil {
+			s.pinDeployTarget(s.deployPinKey(ctx, args, eng), engine.DeployTarget{
+				ProjectID:   projectscope.Canonical(u.ProjectID),
+				Action:      "update",
+				VMID:        rec.VMID,
+				Attempt:     u.AttemptDescription,
+				ComposeHash: previewComposeHash,
+			})
+		}
 		return s.deployAddressAnswer(ctx, eng, answer), nil
 	}
 	// The VM deploy would create, with the reads of provision's preview
@@ -2149,10 +2166,13 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 	if p != nil && p.ProjectID != "" {
 		createProject = p.ProjectID
 	}
-	s.pinDeployTarget(eng.StateDir, engine.DeployTarget{
-		ProjectID: projectscope.Canonical(createProject),
-		Action:    "create",
-	})
+	if callerOf(ctx) == nil {
+		s.pinDeployTarget(s.deployPinKey(ctx, args, eng), engine.DeployTarget{
+			ProjectID:   projectscope.Canonical(createProject),
+			Action:      "create",
+			ComposeHash: previewComposeHash,
+		})
+	}
 	return s.deployAddressAnswer(ctx, eng, answer), nil
 }
 
@@ -3610,6 +3630,45 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			}
 		}
 	}
+	// A pending Engine.Deploy attempt whose VM deletion was checkpointed
+	// before DELETE can finish closing its receipt and held FIP even after the
+	// VM disappears from the cloud in a new process.
+	if target == nil && vmID != "" {
+		if sf, err := state.Read(statePath); err == nil {
+			if a, ok := sf.PendingEngineDeployAttemptByDestroyVM(vmID); ok {
+				if a.ProjectID != "" && a.ProjectID != projectID {
+					if s.projectBound {
+						return nil, boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
+					}
+					return nil, clierrors.New(clierrors.CodeConfigInvalid,
+						i18n.Tf("VM %s is recorded for another project than the active one; nothing was deleted and its record is kept", "ВМ %s записана для другого проекта, не для активного; ничего не удалено, запись сохранена", vmID),
+						i18n.T("Switch to the record's project ('evo project use <id>' or CLOUDRU_PROJECT_ID) and call destroy again.", "Переключитесь на проект записи ('evo project use <id>' или CLOUDRU_PROJECT_ID) и повторите destroy."))
+				}
+				if err := eng.CheckDeployAttemptOwner(a); err != nil {
+					if s.projectBound {
+						return nil, boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
+					}
+					return nil, err
+				}
+				liveVM, gerr := eng.Cloud.GetVM(ctx, vmID)
+				var ce *clierrors.CLIError
+				switch {
+				case stderrors.As(gerr, &ce) && ce.Code == clierrors.CodeVMNotFound:
+					target = &provision.VM{ID: vmID, Name: a.VMName, CreationDescription: a.Description}
+					alreadyGone = true
+				case gerr != nil:
+					return nil, fmt.Errorf(i18n.T(
+						"VM %s is not in this project's VM list, and asking for it by ID failed (%w); nothing was deleted and its local record is kept — call destroy again",
+						"ВМ %s нет в списке ВМ проекта, а запрос по ID завершился ошибкой (%w); ничего не удалено, локальная запись сохранена — повторите destroy"), vmID, gerr)
+				case liveVM != nil:
+					target = liveVM
+					if target.CreationDescription == "" {
+						target.CreationDescription = a.Description
+					}
+				}
+			}
+		}
+	}
 	if target == nil {
 		// D26: an unrestricted repeat answers already_deleted. With
 		// --allow-project, a missing member always answers NOT_FOUND.
@@ -3706,32 +3765,40 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		rulesPlanned = sgrules.Plan(sf, ids...)
 	}
 	var matchedAttempt *state.EngineDeployAttempt
-	if target.CreationDescription != "" {
-		for _, a := range sf.AllPendingEngineDeployAttempts() {
-			if a.ProjectID == projectID && a.Description == target.CreationDescription {
-				if err := eng.CheckDeployAttemptOwner(a); err != nil {
-					if s.projectBound {
-						return nil, boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
-					}
-					return nil, err
+	for _, a := range sf.AllPendingEngineDeployAttempts() {
+		matchesMarker := target.CreationDescription != "" && a.Description == target.CreationDescription
+		matchesCheckpoint := target.ID != "" && a.DestroyVMID == target.ID
+		if a.ProjectID == projectID && (matchesMarker || matchesCheckpoint) {
+			if err := eng.CheckDeployAttemptOwner(a); err != nil {
+				if s.projectBound {
+					return nil, boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
 				}
-				cp := a
-				matchedAttempt = &cp
-				recordedHere = true
-				if fipRec.FloatingIPID == "" && a.FloatingIPID != "" {
-					fipRec.FloatingIPID = a.FloatingIPID
-				}
-				if fipRec.VMIP == "" && a.FloatingIP != "" {
-					fipRec.VMIP = a.FloatingIP
-				}
-				if fipRec.VMName == "" && a.VMName != "" {
-					fipRec.VMName = a.VMName
-				}
-				if fipRec.Status == "" {
-					fipRec.Status = "destroying"
-				}
-				break
+				return nil, err
 			}
+			cp := a
+			matchedAttempt = &cp
+			recordedHere = true
+			if a.DestroyReleaseIP != nil {
+				// Preserve the release_ip decision checkpointed before the
+				// initial DELETE across retries in a new process.
+				releaseIP = *a.DestroyReleaseIP
+			}
+			if fipRec.FloatingIPID == "" && a.FloatingIPID != "" {
+				fipRec.FloatingIPID = a.FloatingIPID
+			}
+			if fipRec.VMIP == "" && a.FloatingIP != "" {
+				fipRec.VMIP = a.FloatingIP
+			}
+			if fipRec.VMName == "" && a.VMName != "" {
+				fipRec.VMName = a.VMName
+			}
+			if fipRec.CreatedBy == nil && a.CreatedBy != nil {
+				fipRec.CreatedBy = a.CreatedBy
+			}
+			if fipRec.Status == "" {
+				fipRec.Status = "destroying"
+			}
+			break
 		}
 	}
 	if err := eng.CheckDestroyReceipt(sf, &fipRec, projectID); err != nil {
@@ -3899,6 +3966,33 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				// the scope before this VM disappears. A matching name alone cannot.
 				if err := pinLegacyDestroyProject(statePath, target.ID, projectID); err != nil {
 					return err
+				}
+			}
+			if matchedAttempt != nil {
+				// Checkpoint owner, project, attempt, VM UUID, FIP and the
+				// operator's release_ip choice before sending DELETE so a
+				// retry in a new process after the VM disappears finishes
+				// closing this exact attempt and honors release_ip.
+				var liveAttempt *state.EngineDeployAttempt
+				for _, a := range current.AllPendingEngineDeployAttempts() {
+					if a.Description == matchedAttempt.Description && a.ProjectID == projectID {
+						cp := a
+						liveAttempt = &cp
+						break
+					}
+				}
+				if liveAttempt != nil {
+					if err := eng.CheckDeployAttemptOwner(*liveAttempt); err != nil {
+						if s.projectBound {
+							return boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
+						}
+						return err
+					}
+					if current.CheckpointEngineDeployAttemptDestroy(liveAttempt.Description, target.ID, releaseIP) {
+						if err := state.Write(statePath, current); err != nil {
+							return err
+						}
+					}
 				}
 			}
 			if alreadyGone || strings.EqualFold(target.Status, "deleting") {
@@ -4542,7 +4636,7 @@ func markDestroying(statePath, projectID string, target *provision.VM, fipRec *s
 			// Not recorded here, but its FIP was found: recorded now, so a
 			// re-run releases it even once the VM is out of the list.
 			sf.UpsertDeployment(state.DeploymentRecord{ID: target.ID, VMID: target.ID, Status: "destroying",
-				FloatingIPID: fipRec.FloatingIPID, VMIP: fipRec.VMIP, ProjectID: projectID, CreatedAt: now, UpdatedAt: now,
+				FloatingIPID: fipRec.FloatingIPID, VMIP: fipRec.VMIP, ProjectID: projectID, CreatedBy: fipRec.CreatedBy, CreatedAt: now, UpdatedAt: now,
 				LegacyFloatingIPPending: fipRec.LegacyFloatingIPPending})
 		}
 		recorded = marked || keepFIP

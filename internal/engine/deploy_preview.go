@@ -38,7 +38,10 @@ var errNoSize = errors.New("no compose file to size the VM by")
 // needs and none gives (DeployInputError).
 func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview, error) {
 	sf, err := e.ReadDeploymentView()
-	if err != nil || sf.ActiveComposeDeployment() != nil {
+	if err != nil {
+		return nil, e.deployStateError(err)
+	}
+	if sf.ActiveComposeDeployment() != nil {
 		return nil, nil
 	}
 	// What Deploy refuses before its question, the preview refuses in the

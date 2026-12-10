@@ -52,6 +52,8 @@ type deployAttempt struct {
 	ComposePath       string    `json:"compose_path,omitempty"`
 	ComposeHash       string    `json:"compose_hash,omitempty"`
 	StartedAt         time.Time `json:"started_at,omitempty"`
+	DestroyVMID       string    `json:"destroy_vm_id,omitempty"`
+	DestroyReleaseIP  *bool     `json:"destroy_release_ip,omitempty"`
 }
 
 // EngineDeployAttempt describes an unresolved Engine.Deploy VM create attempt
@@ -74,6 +76,8 @@ type EngineDeployAttempt struct {
 	ComposePath       string
 	ComposeHash       string
 	StartedAt         time.Time
+	DestroyVMID       string
+	DestroyReleaseIP  *bool
 }
 
 // DeployAccessAttempt describes an unresolved deploy_apply attempt for a plan.
@@ -160,6 +164,14 @@ func cloneMaker(m *Maker) *Maker {
 	return &cp
 }
 
+func cloneBoolPtr(b *bool) *bool {
+	if b == nil {
+		return nil
+	}
+	v := *b
+	return &v
+}
+
 // NoteEngineDeployAttempt records an unresolved Engine.Deploy VM create attempt
 // together with any reserved boot floating IP so a later deploy reconciles by
 // attempt marker instead of creating a duplicate VM or releasing an attached IP.
@@ -195,7 +207,46 @@ func (f *File) NoteEngineDeployAttempt(a EngineDeployAttempt, maker *Maker) {
 		ComposePath:       a.ComposePath,
 		ComposeHash:       a.ComposeHash,
 		StartedAt:         a.StartedAt,
+		DestroyVMID:       a.DestroyVMID,
+		DestroyReleaseIP:  cloneBoolPtr(a.DestroyReleaseIP),
 	}
+}
+
+// CheckpointEngineDeployAttemptDestroy binds a pending Engine.Deploy attempt
+// to the VM UUID being deleted and the operator's release_ip decision before
+// sending DELETE, so a retry in a new process after the VM disappears closes
+// this exact attempt and honors the original release_ip choice.
+func (f *File) CheckpointEngineDeployAttemptDestroy(description, vmID string, releaseIP bool) bool {
+	if f == nil || description == "" || vmID == "" {
+		return false
+	}
+	d, ok := f.pendingDeploy[description]
+	if !ok || d.PlanID != "" {
+		return false
+	}
+	if d.DestroyVMID == "" {
+		d.DestroyVMID = vmID
+	}
+	if d.DestroyReleaseIP == nil {
+		v := releaseIP
+		d.DestroyReleaseIP = &v
+	}
+	f.pendingDeploy[description] = d
+	return true
+}
+
+// PendingEngineDeployAttemptByDestroyVM returns the pending Engine.Deploy
+// attempt previously checkpointed for deletion of vmID.
+func (f *File) PendingEngineDeployAttemptByDestroyVM(vmID string) (EngineDeployAttempt, bool) {
+	if f == nil || vmID == "" {
+		return EngineDeployAttempt{}, false
+	}
+	for _, d := range f.pendingDeploy {
+		if d.PlanID == "" && d.Description != "" && d.DestroyVMID == vmID {
+			return engineDeployAttemptFrom(d), true
+		}
+	}
+	return EngineDeployAttempt{}, false
 }
 
 func engineDeployAttemptFrom(d deployAttempt) EngineDeployAttempt {
@@ -217,6 +268,8 @@ func engineDeployAttemptFrom(d deployAttempt) EngineDeployAttempt {
 		ComposePath:       d.ComposePath,
 		ComposeHash:       d.ComposeHash,
 		StartedAt:         d.StartedAt,
+		DestroyVMID:       d.DestroyVMID,
+		DestroyReleaseIP:  cloneBoolPtr(d.DestroyReleaseIP),
 	}
 }
 

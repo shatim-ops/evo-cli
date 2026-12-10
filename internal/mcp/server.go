@@ -342,6 +342,7 @@ type stdioCall struct {
 // lines read before EOF run to the end and are answered. When ctx is done RunContext returns
 // ctx.Err() after the running call returns (at most stdioShutdownGrace).
 func (s *Server) RunContext(ctx context.Context, in io.Reader, out io.Writer) error {
+	ctx = tools.WithDeployScope(ctx, "stdio")
 	if s.reg.ProjectBound() {
 		ctx = tools.WithPendingNotice(ctx, new(tools.PendingNotice))
 	}

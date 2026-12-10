@@ -20,15 +20,20 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
@@ -132,26 +137,107 @@ type Registry struct {
 	destroyPinMu sync.Mutex
 	destroyPins  map[destroyPinKey]string
 
-	// deployPins remembers the approved project, action (create/update) and
-	// target VM/attempt identity shown in a deploy preview (or deploying
-	// continuation) per state directory so confirmed deploy re-verifies it
-	// under state.Lock before any cloud write, SSH connect or upload.
+	// deployPins remembers the approved project, action (create/update),
+	// target VM/attempt identity and compose hash shown in a deploy preview
+	// (or deploying continuation) per (session scope, state directory, project,
+	// compose file) so overlapping previews do not overwrite each other and
+	// confirmed deploy re-verifies the shown state under state.Lock before any
+	// cloud write, SSH connect or upload.
 	deployPinMu sync.Mutex
-	deployPins  map[string]engine.DeployTarget
+	deployPins  map[deployPinKey]engine.DeployTarget
+	instanceID  string
 }
 
-func (r *Registry) pinDeployTarget(stateDir string, target engine.DeployTarget) {
-	key := filepath.Clean(stateDir)
+var (
+	registryInstanceSeq atomic.Uint64
+	deployPinDiskMu     sync.Mutex
+)
+
+type deployPinKey struct {
+	scope       string
+	stateDir    string
+	projectID   string
+	composeFile string
+}
+
+type persistedDeployPin struct {
+	InstanceID string              `json:"instance_id"`
+	Target     engine.DeployTarget `json:"target"`
+	At         time.Time           `json:"at"`
+}
+
+type deployScopeKey struct{}
+
+// WithDeployScope associates a transport session scope (such as an HTTP
+// session ID or stdio session) with deploy preview consent pins so overlapping
+// sessions sharing one state directory cannot overwrite each other's preview.
+func WithDeployScope(ctx context.Context, scope string) context.Context {
+	return context.WithValue(ctx, deployScopeKey{}, scope)
+}
+
+func deployScope(ctx context.Context) string {
+	v, _ := ctx.Value(deployScopeKey{}).(string)
+	return v
+}
+
+func makeDeployPinKey(ctx context.Context, stateDir, projectID, composeFile string) deployPinKey {
+	cf := composeFile
+	if cf != "" {
+		if abs, err := filepath.Abs(cf); err == nil {
+			cf = abs
+		}
+		cf = filepath.Clean(cf)
+	}
+	return deployPinKey{
+		scope:       deployScope(ctx),
+		stateDir:    filepath.Clean(stateDir),
+		projectID:   projectscope.Canonical(projectID),
+		composeFile: cf,
+	}
+}
+
+func (k deployPinKey) diskKey() string {
+	return k.stateDir + "\x00" + k.projectID + "\x00" + k.composeFile
+}
+
+func deployPinDiskPath(stateDir string) string {
+	base := os.TempDir()
+	if base == "" || stateDir == "" {
+		return ""
+	}
+	dir := filepath.Join(base, fmt.Sprintf("evo-deploy-previews-%d", os.Getuid()))
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return ""
+		}
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(stateDir)))
+	return filepath.Join(dir, hex.EncodeToString(sum[:16])+".json")
+}
+
+func (r *Registry) ensureInstanceIDLocked() string {
+	if r.instanceID == "" {
+		r.instanceID = fmt.Sprintf("%d-%d", os.Getpid(), registryInstanceSeq.Add(1))
+	}
+	return r.instanceID
+}
+
+func (r *Registry) pinDeployTarget(key deployPinKey, target engine.DeployTarget) {
 	r.deployPinMu.Lock()
-	defer r.deployPinMu.Unlock()
 	if r.deployPins == nil {
-		r.deployPins = make(map[string]engine.DeployTarget)
+		r.deployPins = make(map[deployPinKey]engine.DeployTarget)
 	}
 	r.deployPins[key] = target
+	inst := r.ensureInstanceIDLocked()
+	r.deployPinMu.Unlock()
+	savePersistedDeployPin(key.stateDir, key.diskKey(), persistedDeployPin{
+		InstanceID: inst,
+		Target:     target,
+		At:         time.Now().UTC(),
+	})
 }
 
-func (r *Registry) pinnedDeployTarget(stateDir string) *engine.DeployTarget {
-	key := filepath.Clean(stateDir)
+func (r *Registry) pinnedDeployTarget(key deployPinKey) *engine.DeployTarget {
 	r.deployPinMu.Lock()
 	defer r.deployPinMu.Unlock()
 	t, ok := r.deployPins[key]
@@ -162,11 +248,133 @@ func (r *Registry) pinnedDeployTarget(stateDir string) *engine.DeployTarget {
 	return &cp
 }
 
-func (r *Registry) clearDeployTarget(stateDir string) {
-	key := filepath.Clean(stateDir)
+// hasRestartedDeployPin reports whether a previous server/registry instance
+// showed a deploy preview for this (stateDir, project, composeFile) that was
+// never consumed before the server restarted.
+func (r *Registry) hasRestartedDeployPin(key deployPinKey) bool {
+	r.deployPinMu.Lock()
+	inst := r.ensureInstanceIDLocked()
+	r.deployPinMu.Unlock()
+	p, ok := loadPersistedDeployPin(key.stateDir, key.diskKey())
+	if !ok {
+		return false
+	}
+	return p.InstanceID != inst
+}
+
+func (r *Registry) clearDeployTarget(key deployPinKey) {
+	r.deployPinMu.Lock()
+	delete(r.deployPins, key)
+	r.deployPinMu.Unlock()
+	deletePersistedDeployPin(key.stateDir, key.diskKey())
+}
+
+// ClearDeployScope removes all deploy preview pins associated with scope
+// (called when an HTTP session is closed or expires).
+func (r *Registry) ClearDeployScope(scope string) {
+	if scope == "" {
+		return
+	}
 	r.deployPinMu.Lock()
 	defer r.deployPinMu.Unlock()
-	delete(r.deployPins, key)
+	for k := range r.deployPins {
+		if k.scope == scope {
+			delete(r.deployPins, k)
+		}
+	}
+}
+
+func readPersistedDeployPinsLocked(path string) map[string]persistedDeployPin {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return map[string]persistedDeployPin{}
+	}
+	var m map[string]persistedDeployPin
+	if json.Unmarshal(data, &m) != nil || m == nil {
+		return map[string]persistedDeployPin{}
+	}
+	return m
+}
+
+func writePersistedDeployPinsLocked(path string, m map[string]persistedDeployPin) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	// Prune entries older than 7 days to keep the cache bounded.
+	cutoff := time.Now().UTC().Add(-7 * 24 * time.Hour)
+	for k, v := range m {
+		if !v.At.IsZero() && v.At.Before(cutoff) {
+			delete(m, k)
+		}
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".deploy-preview-pins-*")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	_ = os.Rename(tmpName, path)
+}
+
+func savePersistedDeployPin(stateDir, diskKey string, pin persistedDeployPin) {
+	path := deployPinDiskPath(stateDir)
+	if path == "" {
+		return
+	}
+	deployPinDiskMu.Lock()
+	defer deployPinDiskMu.Unlock()
+	m := readPersistedDeployPinsLocked(path)
+	m[diskKey] = pin
+	writePersistedDeployPinsLocked(path, m)
+}
+
+func loadPersistedDeployPin(stateDir, diskKey string) (persistedDeployPin, bool) {
+	path := deployPinDiskPath(stateDir)
+	if path == "" {
+		return persistedDeployPin{}, false
+	}
+	deployPinDiskMu.Lock()
+	defer deployPinDiskMu.Unlock()
+	m := readPersistedDeployPinsLocked(path)
+	p, ok := m[diskKey]
+	return p, ok
+}
+
+func deletePersistedDeployPin(stateDir, diskKey string) {
+	path := deployPinDiskPath(stateDir)
+	if path == "" {
+		return
+	}
+	deployPinDiskMu.Lock()
+	defer deployPinDiskMu.Unlock()
+	m := readPersistedDeployPinsLocked(path)
+	if _, ok := m[diskKey]; !ok {
+		return
+	}
+	delete(m, diskKey)
+	if len(m) == 0 {
+		_ = os.Remove(path)
+		return
+	}
+	writePersistedDeployPinsLocked(path, m)
 }
 
 type destroyPinKey struct {
