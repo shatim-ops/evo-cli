@@ -463,9 +463,10 @@ func TestLoginCLI_RoleUnchangedFact_ClockSkew_30sMargin_And_RFC1123(t *testing.T
 	}
 }
 
-// TestWhoami_ShowsServiceAccountName verifies whoami service_account across
-// CLI text (RU/EN), CLI JSON, and MCP stdio/HTTP transports (D6, D13/D14, D55).
-func TestWhoami_ShowsServiceAccountName(t *testing.T) {
+// TestWhoami_D6_D13_D14_D55_ShowsServiceAccountName verifies whoami
+// service_account across CLI text (RU/EN), CLI JSON, and MCP stdio/HTTP
+// transports (D6, D13/D14, D55).
+func TestWhoami_D6_D13_D14_D55_ShowsServiceAccountName(t *testing.T) {
 	prevLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
 
@@ -644,12 +645,12 @@ func mapsClone(m map[string]any) map[string]any {
 	return out
 }
 
-// TestLoginCLI_JSONRoleContract_ThreeStatesOldAndNewConsumers checks all three
-// role expiry states in `evo login --json` (known finite date, unbounded role,
-// and unknown/unparseable date) against both a legacy v1.9.2 consumer and a
-// new v1.10 consumer, verifying key_expires_at is never substituted for an
-// unknown role expiry (D6, D13/D14, D55).
-func TestLoginCLI_JSONRoleContract_ThreeStatesOldAndNewConsumers(t *testing.T) {
+// TestLoginCLI_D6_D13_D14_D55_JSONRoleContract_ThreeStatesOldAndNewConsumers
+// checks all three role expiry states in `evo login --json` (known finite date,
+// unbounded role, and unknown/unparseable date) against both a legacy v1.9.2
+// consumer and a new v1.10 consumer, verifying key_expires_at is never
+// substituted for an unknown role expiry (D6, D13/D14, D55).
+func TestLoginCLI_D6_D13_D14_D55_JSONRoleContract_ThreeStatesOldAndNewConsumers(t *testing.T) {
 	prevLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
 	i18n.SetLang(i18n.EN)

@@ -313,12 +313,13 @@ func consentPage(s *session) page {
 			"#" + id + ":focus-visible ~ .cbody .seg label[for=" + id + "] { outline: 2px solid var(--primary); outline-offset: 2px; }\n")
 	}
 	type previewEntry struct {
-		domRef       string
-		aud          Audience
-		er           existingRole
-		matchDays    []int
-		overrideDays []int
-		blockedDays  []int
+		domRef          string
+		aud             Audience
+		er              existingRole
+		matchDays       []int
+		overrideDays    []int
+		blockedDays     []int
+		keysUnknownDays []int
 	}
 	var confirmedEntries []previewEntry
 	var anyUnknown, anyMatchesKey, anyOverride, anyUnbounded bool
@@ -353,12 +354,14 @@ func consentPage(s *session) page {
 					entry.overrideDays = append(entry.overrideDays, n)
 				case er.OtherActiveKeys && !er.ExpiresAt.IsZero():
 					entry.blockedDays = append(entry.blockedDays, n)
+				case er.AccessKeysUnknown && !er.ExpiresAt.IsZero():
+					entry.keysUnknownDays = append(entry.keysUnknownDays, n)
 				default:
 					entry.matchDays = append(entry.matchDays, n)
 				}
 			}
 			anyMatchesKey = anyMatchesKey || len(entry.matchDays) > 0
-			anyOverride = anyOverride || len(entry.overrideDays) > 0 || len(entry.blockedDays) > 0
+			anyOverride = anyOverride || len(entry.overrideDays) > 0 || len(entry.blockedDays) > 0 || len(entry.keysUnknownDays) > 0
 			confirmedEntries = append(confirmedEntries, entry)
 		}
 	}
@@ -432,7 +435,7 @@ func consentPage(s *session) page {
 		d.ShowPlanRole = anyMatchesKey
 		d.PlanRoleHidden = anyMatchesKey
 		for _, e := range confirmedEntries {
-			if len(e.overrideDays) == 0 && len(e.blockedDays) == 0 {
+			if len(e.overrideDays) == 0 && len(e.blockedDays) == 0 && len(e.keysUnknownDays) == 0 {
 				sel := "#a-" + string(e.aud) + ":checked ~ .cbody:has(#" + e.domRef + ":checked)"
 				hasRules.WriteString(sel + " .role-default { display: inline; }\n")
 				hasRules.WriteString(sel + " " + hideClass + " { display: none; }\n")
@@ -464,6 +467,18 @@ func consentPage(s *session) page {
 					hasRules.WriteString(sel + " " + hideClass + " { display: none; }\n")
 				}
 			}
+			if len(e.keysUnknownDays) > 0 {
+				unkID := "unk-" + e.domRef + "-" + string(e.aud)
+				d.PlanExistingRoles = append(d.PlanExistingRoles, planExistingRole{
+					ID:    unkID,
+					Parts: fill(tPlanRoleKeysUnknown(mark(0), mark(1)), bold(tQuoted(auth.LoginRoleDisplayName)), bold(day(e.er.ExpiresAt))),
+				})
+				for _, n := range e.keysUnknownDays {
+					sel := termSel(e.aud, n, e.domRef)
+					hasRules.WriteString(sel + " .s-" + unkID + " { display: inline; }\n")
+					hasRules.WriteString(sel + " " + hideClass + " { display: none; }\n")
+				}
+			}
 		}
 	}
 	if hasRules.Len() > 0 {
@@ -471,7 +486,7 @@ func consentPage(s *session) page {
 		rules.WriteString(hasRules.String())
 		rules.WriteString("}\n")
 	}
-	// Ids are evo's own (p0…, t-7…, a-me, er-p0-me, blk-p0-me): no text of the cloud in the CSS.
+	// Ids are evo's own (p0…, t-7…, a-me, er-p0-me, blk-p0-me, unk-p0-me): no text of the cloud in the CSS.
 	d.Rules = template.CSS(rules.String())
 	return page{"consent", d}
 }
@@ -596,11 +611,12 @@ func errorPage(err error) page {
 				note = tNothingLeft()
 				if len(left) > 0 {
 					kept, _ := ce.Details["kept"].([]string)
-					if len(kept) > 0 && len(kept) == len(left) {
-						note = eNotCompleteKeptHint("")
-					} else {
-						note = eNotCompleteHint(true, "")
+					unverified, _ := ce.Details["unverified"].([]string)
+					cleanup, _ := ce.Details["cleanup"].([]string)
+					if len(cleanup) == 0 && len(kept) == 0 && len(unverified) == 0 {
+						cleanup = left
 					}
+					note = rollbackHint(cleanup, unverified, kept, "")
 				}
 			}
 		}

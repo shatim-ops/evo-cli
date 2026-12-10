@@ -30,6 +30,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/iamadmin"
 	"github.com/shatim-ops/evo-cli/internal/loginworld"
+	"github.com/shatim-ops/evo-cli/internal/output"
 )
 
 // TestLogin_ShortKeyWithLongerExistingRole_PreviewAndDonePage verifies separate
@@ -722,7 +723,7 @@ func TestLogin_DisabledPermission_NotTreatedAsActiveOrUnbounded(t *testing.T) {
 	}
 }
 
-func TestLogin_TextsConsistentBeforeAndAfterConsent_RUAndEN(t *testing.T) {
+func TestLogin_D6_D55_TextsConsistentBeforeAndAfterConsent_RUAndEN(t *testing.T) {
 	prevLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
 
@@ -1753,11 +1754,12 @@ func TestLogin_MultipleActivePermissionsSameRole_PicksLatestInBothPermutations(t
 	}
 }
 
-// TestLogin_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension
-// verifies shared-role rollback safety, honest diagnostics for skipped vs
-// executed rollback, concurrent reuse without IAM write, and the documented
+// TestLogin_D6_D55_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension
+// verifies shared-role rollback safety, honest diagnostics for skipped,
+// unverified (including 404 on verification read), mixed kept+failed cleanup,
+// and executed rollback, concurrent reuse without IAM write, and the documented
 // IAM GET->PUT window (D6, D55).
-func TestLogin_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension(t *testing.T) {
+func TestLogin_D6_D55_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension(t *testing.T) {
 	prevLang := i18n.Lang()
 	i18n.SetLang(i18n.RU)
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
@@ -2037,12 +2039,267 @@ func TestLogin_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension(t *
 			t.Fatalf("D55 control rollback details: undone=%v left=%v, want [%q] and []", undone, left, tUndoRoleTerm())
 		}
 	})
+
+	t.Run("D6_D55_404_on_verification_AccessKeys_read_reports_unverified_not_undone", func(t *testing.T) {
+		for _, lang := range []string{i18n.RU, i18n.EN} {
+			t.Run(lang, func(t *testing.T) {
+				i18n.SetLang(lang)
+				var mu sync.Mutex
+				currentExp := initialExp.Format(time.RFC3339)
+				var putHistory []string
+				var keyReads atomic.Int32
+
+				srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+					rw.Header().Set("Content-Type", "application/json")
+					switch {
+					case r.URL.Path == "/api/v1/roles" && r.Method == http.MethodGet:
+						_, _ = rw.Write([]byte(`{"roles":[{"id":"role-admin","name":"` + auth.LoginRoleName + `","type":"ROLE_TYPE_PRODUCT"}]}`))
+					case r.URL.Path == "/api/v2/serviceAccounts/sa-1/accessKeys" && r.Method == http.MethodGet:
+						if keyReads.Add(1) == 1 {
+							_, _ = rw.Write([]byte(`{"accessKeys":[]}`))
+							return
+						}
+						rw.WriteHeader(http.StatusNotFound)
+						_, _ = rw.Write([]byte(`{"code":404,"message":"not found"}`))
+					case r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet:
+						mu.Lock()
+						exp := currentExp
+						mu.Unlock()
+						_ = json.NewEncoder(rw).Encode(map[string]any{"permissions": []any{map[string]any{
+							"id": "perm-shared", "roleName": auth.LoginRoleName, "primaryRoleId": "role-admin",
+							"enabled": true, "expiresAt": exp,
+						}}})
+					case r.URL.Path == "/api/v3/permissions/perm-shared" && r.Method == http.MethodPut:
+						var body struct{ ExpiresAt string }
+						_ = json.NewDecoder(r.Body).Decode(&body)
+						mu.Lock()
+						currentExp = body.ExpiresAt
+						putHistory = append(putHistory, body.ExpiresAt)
+						mu.Unlock()
+						_, _ = rw.Write([]byte(`{"id":"perm-shared","roleName":"` + auth.LoginRoleName + `","primaryRoleId":"role-admin","expiresAt":"` + body.ExpiresAt + `"}`))
+					default:
+						rw.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				t.Cleanup(srv.Close)
+
+				clientA := &session{
+					cfg:   Config{Now: func() time.Time { return fixedNow }},
+					admin: iamadmin.New(humanToken("tok-a"), srv.URL),
+				}
+				if _, _, _, err := clientA.roleFor(context.Background(), plan{p: proj, aud: ForMe, term: term7d}, "sa-1"); err != nil {
+					t.Fatalf("clientA.roleFor failed: %v", err)
+				}
+				rbErr := clientA.rollback(context.Background(), at(stepKey, clierrors.New(clierrors.CodeAPIError, "key creation failed", "")))
+				if keyReads.Load() != 2 {
+					t.Fatalf("D55 expected 2 AccessKeys reads (pre-write + rollback verification), got %d", keyReads.Load())
+				}
+				mu.Lock()
+				gotPuts := append([]string(nil), putHistory...)
+				gotExp := currentExp
+				mu.Unlock()
+				if len(gotPuts) != 1 || gotPuts[0] != term7d.Format(time.RFC3339) {
+					t.Fatalf("D55 expected 0 rollback PUTs on 404 verification read, got PUT history %v", gotPuts)
+				}
+				if gotExp != term7d.Format(time.RFC3339) {
+					t.Fatalf("D55 role expiry changed to %s despite 404 verification read", gotExp)
+				}
+				if !clientA.undoLeft {
+					t.Errorf("D55 expected undoLeft=true when rollback verification returned 404")
+				}
+				var ce *clierrors.CLIError
+				if !errors.As(rbErr, &ce) {
+					t.Fatalf("D55 rollback error is not CLIError: %T %v", rbErr, rbErr)
+				}
+				undone, _ := ce.Details["undone"].([]string)
+				left, _ := ce.Details["left"].([]string)
+				unverified, _ := ce.Details["unverified"].([]string)
+				if slices.Contains(undone, tUndoRoleTerm()) || len(undone) != 0 {
+					t.Errorf("D55 404 verification read must NOT put role term in details.undone: undone=%v", undone)
+				}
+				if !slices.Contains(left, tUndoRoleTermUnchecked()) {
+					t.Errorf("D55 404 verification read must record unverified state in details.left: left=%v want %q", left, tUndoRoleTermUnchecked())
+				}
+				if !slices.Contains(unverified, tUndoRoleTermUnchecked()) {
+					t.Errorf("D55 404 verification read must record unverified state in details.unverified: unverified=%v want %q", unverified, tUndoRoleTermUnchecked())
+				}
+				if !strings.Contains(ce.Message, tUndoRoleTermUnchecked()) {
+					t.Errorf("D6/D55 message missing unverified state %q: %q", tUndoRoleTermUnchecked(), ce.Message)
+				}
+				if strings.Contains(ce.Message, "отменено: "+tUndoRoleTerm()) || strings.Contains(ce.Message, "rolled back: "+tUndoRoleTerm()) {
+					t.Errorf("D6/D55 message falsely claims role term was rolled back: %q", ce.Message)
+				}
+				if !strings.Contains(ce.Hint, eNotCompleteUnverifiedHint("")) {
+					t.Errorf("D6/D55 hint = %q, want unverified hint %q", ce.Hint, eNotCompleteUnverifiedHint(""))
+				}
+				if strings.Contains(ce.Hint, "Удалите оставшееся") || strings.Contains(ce.Hint, "Delete what was left behind") {
+					t.Errorf("D6/D55 hint must not advise blanket deletion for unverified role: %q", ce.Hint)
+				}
+				htmlDoc := renderPage(t, errorPage(rbErr))
+				if !strings.Contains(htmlDoc, eNotCompleteUnverifiedHint("")) {
+					t.Errorf("D6/D55 HTML error page missing unverified note %q", eNotCompleteUnverifiedHint(""))
+				}
+			})
+		}
+	})
+
+	t.Run("D6_D55_mixed_kept_role_and_failed_key_cleanup_JSON_CLI_HTML", func(t *testing.T) {
+		for _, lang := range []string{i18n.RU, i18n.EN} {
+			t.Run(lang, func(t *testing.T) {
+				i18n.SetLang(lang)
+				var triggered atomic.Bool
+				h := newSharedIAM(t, func(h *sharedIAMHandle) {
+					if !triggered.CompareAndSwap(false, true) {
+						return
+					}
+					// Another client issues an active key relying on the 30d role.
+					h.addKey("key-b", "keyid-b", term7d.Format(time.RFC3339))
+				}, nil)
+
+				clientA := &session{
+					cfg:   Config{Now: func() time.Time { return fixedNow }},
+					admin: iamadmin.New(humanToken("tok-a"), h.srv.URL),
+				}
+				if _, _, _, err := clientA.roleFor(context.Background(), plan{p: proj, aud: ForMe, term: term30d}, "sa-1"); err != nil {
+					t.Fatalf("clientA.roleFor failed: %v", err)
+				}
+				// Simulate a newly issued key whose rollback deletion fails with 500.
+				clientA.made = append(clientA.made, undo{
+					what: tUndoKey(),
+					do:   func(context.Context) error { return errors.New("iam API 500: internal error") },
+				})
+
+				rbErr := clientA.rollback(context.Background(), at(stepKeyCheck, clierrors.New(clierrors.CodeAuthFailed, eKeyCheck(500), eIDTokenHint())))
+
+				if hist := h.puts(); len(hist) != 1 || hist[0] != term30d.Format(time.RFC3339) {
+					t.Fatalf("D55 expected 0 rollback PUTs, got %v", hist)
+				}
+				if !clientA.undoLeft {
+					t.Errorf("D55 expected undoLeft=true when key deletion failed")
+				}
+
+				var ce *clierrors.CLIError
+				if !errors.As(rbErr, &ce) {
+					t.Fatalf("D55 rollback error is not CLIError: %T %v", rbErr, rbErr)
+				}
+
+				// 1. CLI hint + message.
+				wantCleanup := tUndoKey()
+				wantKept := tUndoRoleTermKept()
+				if strings.Contains(ce.Hint, "Удалите оставшееся") || strings.Contains(ce.Hint, "Delete what was left behind") {
+					t.Errorf("D6/D55 CLI hint must not use blanket delete advice when role is kept: %q", ce.Hint)
+				}
+				if !strings.Contains(ce.Hint, wantCleanup) || !strings.Contains(ce.Hint, wantKept) {
+					t.Errorf("D6/D55 CLI hint must name cleanup item %q and kept role %q separately: %q", wantCleanup, wantKept, ce.Hint)
+				}
+				wantNoDelete := "Не удаляйте и не сокращайте сохраненное"
+				if lang == i18n.EN {
+					wantNoDelete = "Do not delete or shorten what was kept"
+				}
+				if !strings.Contains(ce.Hint, wantNoDelete) {
+					t.Errorf("D6/D55 CLI hint must explicitly warn not to delete kept role (%q): %q", wantNoDelete, ce.Hint)
+				}
+
+				// 2. JSON output via output.Printer.
+				var jsonBuf bytes.Buffer
+				if err := output.NewWithWriter(&jsonBuf, output.ModeJSON, false).JSONError(
+					clierrors.ExitCode(rbErr), clierrors.Reason(rbErr), ce.Message, ce.Hint, ce.Details,
+				); err != nil {
+					t.Fatalf("JSONError failed: %v", err)
+				}
+				var env struct {
+					Error struct {
+						Code    int            `json:"code"`
+						Reason  string         `json:"reason"`
+						Message string         `json:"message"`
+						Hint    string         `json:"hint"`
+						Details map[string]any `json:"details"`
+					} `json:"error"`
+				}
+				if err := json.Unmarshal(jsonBuf.Bytes(), &env); err != nil {
+					t.Fatalf("D55 invalid JSON error output: %v\n%s", err, jsonBuf.String())
+				}
+				if env.Error.Hint != ce.Hint {
+					t.Errorf("D55 JSON hint differs from CLI hint:\njson=%q\ncli =%q", env.Error.Hint, ce.Hint)
+				}
+				toStrings := func(v any) []string {
+					arr, _ := v.([]any)
+					out := make([]string, 0, len(arr))
+					for _, x := range arr {
+						if s, ok := x.(string); ok {
+							out = append(out, s)
+						}
+					}
+					return out
+				}
+				jsonUndone := toStrings(env.Error.Details["undone"])
+				jsonLeft := toStrings(env.Error.Details["left"])
+				jsonKept := toStrings(env.Error.Details["kept"])
+				jsonCleanup := toStrings(env.Error.Details["cleanup"])
+				if len(jsonUndone) != 0 {
+					t.Errorf("D55 JSON details.undone = %v, want empty", jsonUndone)
+				}
+				if !slices.Contains(jsonLeft, wantCleanup) || !slices.Contains(jsonLeft, wantKept) {
+					t.Errorf("D55 JSON details.left = %v, want both %q and %q", jsonLeft, wantCleanup, wantKept)
+				}
+				if !slices.Equal(jsonKept, []string{wantKept}) {
+					t.Errorf("D55 JSON details.kept = %v, want [%q]", jsonKept, wantKept)
+				}
+				if !slices.Equal(jsonCleanup, []string{wantCleanup}) {
+					t.Errorf("D55 JSON details.cleanup = %v, want [%q]", jsonCleanup, wantCleanup)
+				}
+
+				// 3. HTML errorPage output.
+				ep := errorPage(rbErr)
+				note := ep.data.(resultData).Note
+				htmlDoc := renderPage(t, ep)
+				if strings.Contains(htmlDoc, "Удалите оставшееся") || strings.Contains(htmlDoc, "Delete what was left behind") {
+					t.Errorf("D6/D55 HTML error page must not use blanket delete advice when role is kept: %q", note)
+				}
+				if !strings.Contains(note, wantCleanup) || !strings.Contains(note, wantKept) || !strings.Contains(note, wantNoDelete) {
+					t.Errorf("D6/D55 HTML note must separately name cleanup %q and kept role %q with %q: %q", wantCleanup, wantKept, wantNoDelete, note)
+				}
+				if !strings.Contains(htmlDoc, stdhtml.EscapeString(note)) {
+					t.Errorf("D6/D55 rendered HTML missing note %q", note)
+				}
+			})
+		}
+	})
+
+	t.Run("D55_idempotent_404_on_explicit_deletes_still_records_undone", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			rw.Header().Set("Content-Type", "application/json")
+			rw.WriteHeader(http.StatusNotFound)
+			_, _ = rw.Write([]byte(`{"code":404,"message":"already deleted"}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		admin := iamadmin.New(humanToken("tok"), srv.URL)
+		s := &session{
+			admin: admin,
+			made: []undo{
+				{tUndoAccount("evo"), func(ctx context.Context) error { return ignoreNotFound(admin.DeleteServiceAccount(ctx, "sa-1")) }},
+				{tUndoRole(), func(ctx context.Context) error { return ignoreNotFound(admin.DeletePermission(ctx, "perm-1")) }},
+				{tUndoKey(), func(ctx context.Context) error { return ignoreNotFound(admin.DeleteAccessKey(ctx, "sa-1", "ak-1")) }},
+			},
+		}
+		rbErr := s.rollback(context.Background(), at(stepProfile, errors.New("disk full")))
+		var ce *clierrors.CLIError
+		if !errors.As(rbErr, &ce) {
+			t.Fatalf("D55 rollback error is not CLIError: %v", rbErr)
+		}
+		undone, _ := ce.Details["undone"].([]string)
+		left, _ := ce.Details["left"].([]string)
+		if len(undone) != 3 || len(left) != 0 || s.undoLeft {
+			t.Fatalf("D55 idempotent delete 404 should succeed: undone=%v left=%v undoLeft=%v", undone, left, s.undoLeft)
+		}
+	})
 }
 
-// TestLogin_UnconfirmedPrimaryRoleID_RefusesBeforeWrite verifies that missing,
+// TestLogin_D6_D55_UnconfirmedPrimaryRoleID_RefusesBeforeWrite verifies that missing,
 // wrong-typed, or mixed-list missing primaryRoleId leaves preview unknown and
 // refuses grant before any PUT/POST write in both permutations (D6, D55).
-func TestLogin_UnconfirmedPrimaryRoleID_RefusesBeforeWrite(t *testing.T) {
+func TestLogin_D6_D55_UnconfirmedPrimaryRoleID_RefusesBeforeWrite(t *testing.T) {
 	prevLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
 
@@ -2159,11 +2416,11 @@ func mustMarshalPerms(t *testing.T, rows ...map[string]any) string {
 	return string(b)
 }
 
-// TestLogin_SharedAccountOtherActiveKeys_RefusesExtensionBeforeWrite verifies
+// TestLogin_D6_D55_SharedAccountOtherActiveKeys_RefusesExtensionBeforeWrite verifies
 // that extending a shorter shared role refuses before any PUT when other active
 // keys exist or AccessKeys fails, while allowing extension with only own
 // rotated or expired keys, and keeping longer roles untouched (D6, D55).
-func TestLogin_SharedAccountOtherActiveKeys_RefusesExtensionBeforeWrite(t *testing.T) {
+func TestLogin_D6_D55_SharedAccountOtherActiveKeys_RefusesExtensionBeforeWrite(t *testing.T) {
 	prevLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
 
@@ -2249,6 +2506,59 @@ func TestLogin_SharedAccountOtherActiveKeys_RefusesExtensionBeforeWrite(t *testi
 				if len(beforePerms) != 1 || len(afterPerms) != 1 || !afterPerms[0].ExpiresAt.Equal(beforePerms[0].ExpiresAt) {
 					t.Fatalf("D55 role was modified on AccessKeys failure: before=%+v after=%+v", beforePerms, afterPerms)
 				}
+
+				// Preview (RU/EN) must preserve the known role expiry date and NOT promise
+				// extending the shared role to the 30d key date, both with and without :has().
+				roleDay := day(beforePerms[0].ExpiresAt)
+				key30dDay := day(keyTermUntil(fixedNow, 30))
+				wantWithHas := tPlanKey(key30dDay) + tPlanRoleKeysUnknown(tQuoted(auth.LoginRoleDisplayName), roleDay)
+				gotWithHas := evalPlanKeyRoleRowText(t, r.b.consent, "a-me", "t-30", "p0", true)
+				if gotWithHas != wantWithHas {
+					t.Errorf("D6/D55 preview with :has() on AccessKeys 403:\ngot = %q\nwant= %q", gotWithHas, wantWithHas)
+				}
+				if strings.Count(gotWithHas, key30dDay) != 1 {
+					t.Errorf("D6/D55 preview with :has() falsely promised key date %s as role expiry: %q", key30dDay, gotWithHas)
+				}
+				gotNoHas := evalPlanKeyRoleRowText(t, r.b.consent, "a-me", "t-30", "p0", false)
+				wantNoHas := tPlanKey(key30dDay) + tPlanRoleFallback(tQuoted(auth.LoginRoleDisplayName))
+				if gotNoHas != wantNoHas {
+					t.Errorf("D6/D55 preview without :has() on AccessKeys 403:\ngot = %q\nwant= %q", gotNoHas, wantNoHas)
+				}
+				if strings.Count(gotNoHas, key30dDay) != 1 {
+					t.Errorf("D6/D55 preview without :has() falsely promised key date %s as role expiry: %q", key30dDay, gotNoHas)
+				}
+
+				// Grant refusal must preserve specialized AccessKeys-read error (not generic forbidden).
+				var ce *clierrors.CLIError
+				if !errors.As(r.err, &ce) {
+					t.Fatalf("D55 expected CLIError on AccessKeys 403, got %T %v", r.err, r.err)
+				}
+				if clierrors.Reason(r.err) != clierrors.CodeAPIError {
+					t.Errorf("D55 outer reason = %q, want %q (not AUTH_FAILED)", clierrors.Reason(r.err), clierrors.CodeAPIError)
+				}
+				if clierrors.ExitCode(r.err) != clierrors.ExitAPI {
+					t.Errorf("D55 exit code = %d, want %d (ExitAPI, not ExitAuth)", clierrors.ExitCode(r.err), clierrors.ExitAPI)
+				}
+				if gotStatus, _ := ce.Details["http_status"].(int); gotStatus != http.StatusForbidden {
+					t.Errorf("D55 details.http_status = %v, want 403", ce.Details["http_status"])
+				}
+				if ce.Details["step"] != stepPermission {
+					t.Errorf("D55 details.step = %v, want %q", ce.Details["step"], stepPermission)
+				}
+				wantReasonSub := "could not read its access keys"
+				if lang == i18n.RU {
+					wantReasonSub = "не удалось прочитать список ключей доступа"
+				}
+				if !strings.Contains(ce.Message, wantReasonSub) {
+					t.Errorf("D6/D55 error message = %q, want %q", ce.Message, wantReasonSub)
+				}
+				if strings.Contains(ce.Message, eForbidden("proj")) {
+					t.Errorf("D6/D55 error message was overwritten by generic forbidden: %q", ce.Message)
+				}
+				wantHint := eSharedRoleExtendHint(beforePerms[0].ExpiresAt)
+				if ce.Hint != wantHint {
+					t.Errorf("D6/D55 hint =\ngot = %q\nwant= %q", ce.Hint, wantHint)
+				}
 			})
 		})
 	}
@@ -2306,11 +2616,11 @@ func TestLogin_SharedAccountOtherActiveKeys_RefusesExtensionBeforeWrite(t *testi
 	})
 }
 
-// TestLogin_ConsentStateChangedBetweenPreviewAndGrant_RefusesBeforeWrite
+// TestLogin_D6_D55_ConsentStateChangedBetweenPreviewAndGrant_RefusesBeforeWrite
 // verifies that removing a promised kept role or crossing calendar midnight
 // between showing the consent page and clicking Grant refuses before any
 // POST/PUT write (D6, D55).
-func TestLogin_ConsentStateChangedBetweenPreviewAndGrant_RefusesBeforeWrite(t *testing.T) {
+func TestLogin_D6_D55_ConsentStateChangedBetweenPreviewAndGrant_RefusesBeforeWrite(t *testing.T) {
 	prevLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
 
@@ -2403,10 +2713,10 @@ func TestLogin_ConsentStateChangedBetweenPreviewAndGrant_RefusesBeforeWrite(t *t
 	}
 }
 
-// TestConsentPage_ProgressiveEnhancement_WithAndWithoutHas parses generated
-// consentPage HTML and evaluates display rules respecting hidden ancestors both
-// WITHOUT @supports selector(:has(*)) and WITH :has() (D6, D55).
-func TestConsentPage_ProgressiveEnhancement_WithAndWithoutHas(t *testing.T) {
+// TestLogin_D6_D55_ConsentPageProgressiveEnhancement_WithAndWithoutHas parses
+// generated consentPage HTML and evaluates display rules respecting hidden
+// ancestors both WITHOUT @supports selector(:has(*)) and WITH :has() (D6, D55).
+func TestLogin_D6_D55_ConsentPageProgressiveEnhancement_WithAndWithoutHas(t *testing.T) {
 	prevLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
 

@@ -17,9 +17,10 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/output"
 )
 
-// TestWhoami_ServiceAccount verifies MCP whoami service_account reporting
-// across login profiles, legacy profiles, and env overrides (D6, D13/D14, D55).
-func TestWhoami_ServiceAccount(t *testing.T) {
+// TestWhoami_D6_D13_D14_D55_ServiceAccount verifies MCP whoami service_account
+// reporting across login profiles, legacy profiles, and env overrides
+// (D6, D13/D14, D55).
+func TestWhoami_D6_D13_D14_D55_ServiceAccount(t *testing.T) {
 	t.Setenv(config.EnvConfigDir, t.TempDir())
 
 	profiles := map[string]config.Credentials{
@@ -202,10 +203,10 @@ func (h hookToken) Token(ctx context.Context) (auth.Token, error) {
 	return (subToken{sub: h.sub}).Token(ctx)
 }
 
-// TestWhoami_ServiceAccount_ProfileRotationSameMaskDoesNotMisattribute verifies
-// that concurrent profile rotation with matching key masks never misattributes
-// service_account in whoami (D13/D14, D55).
-func TestWhoami_ServiceAccount_ProfileRotationSameMaskDoesNotMisattribute(t *testing.T) {
+// TestWhoami_D13_D14_D55_ServiceAccount_ProfileRotationSameMaskDoesNotMisattribute
+// verifies that concurrent profile rotation with matching key masks never
+// misattributes service_account in whoami (D13/D14, D55).
+func TestWhoami_D13_D14_D55_ServiceAccount_ProfileRotationSameMaskDoesNotMisattribute(t *testing.T) {
 	old := httpretry.DefaultBase
 	httpretry.DefaultBase = &rolesWorld{perms: `[]`}
 	t.Cleanup(func() { httpretry.DefaultBase = old })

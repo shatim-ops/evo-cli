@@ -213,6 +213,14 @@ func tPlanRoleBlocked(role, until string) string {
 		"общая роль %s — действует до %s (автопродление недоступно, пока у аккаунта есть другие активные ключи)", role, until)
 }
 
+// tPlanRoleKeysUnknown is the shared role phrasing in the consent plan when an
+// existing shorter role's expiry is known, but the account's access keys could
+// not be read beforehand so automatic extension cannot be promised.
+func tPlanRoleKeysUnknown(role, until string) string {
+	return i18n.Tf("shared role %s — valid until %s (automatic extension availability will be checked when granting access: could not read access keys)",
+		"общая роль %s — действует до %s (возможность автопродления будет проверена при выдаче доступа: не удалось прочитать список ключей)", role, until)
+}
+
 // tPlanReplace: only when the profile holds a key of evo login, which the
 // login deletes after the new one is kept (step 18).
 func tPlanReplace(key string) string {
@@ -635,7 +643,27 @@ func listed(what []string) string {
 	}
 	return strings.Join(what, ", ")
 }
-func eNotCompleteHint(left bool, next string) string {
+func eNotCompleteHint(left bool, next string, mixed ...[]string) string {
+	if len(mixed) == 3 {
+		cleanup, unverified, kept := mixed[0], mixed[1], mixed[2]
+		var parts []string
+		if len(cleanup) > 0 {
+			parts = append(parts, i18n.Tf("Delete only what failed to clean up in the Cloud.ru console under “Service accounts”: %s.",
+				"Удалите вручную только неубранное в личном кабинете Cloud.ru в разделе «Сервисные аккаунты»: %s.", listed(cleanup)))
+		}
+		if len(kept) > 0 {
+			parts = append(parts, i18n.Tf("Do not delete or shorten what was kept: %s.",
+				"Не удаляйте и не сокращайте сохраненное: %s.", listed(kept)))
+		}
+		if len(unverified) > 0 {
+			parts = append(parts, i18n.Tf("Do not blindly change what could not be verified: %s — check the role term and active access keys of the account in the Cloud.ru console first.",
+				"Не меняйте вслепую непроверенное: %s — сначала проверьте срок роли и активные ключи аккаунта в личном кабинете Cloud.ru.", listed(unverified)))
+		}
+		if next != "" {
+			parts = append(parts, next)
+		}
+		return strings.Join(parts, " ")
+	}
 	if left {
 		return i18n.T("Delete what was left behind in the Cloud.ru console under “Service accounts” and run evo login again.",
 			"Удалите оставшееся в личном кабинете Cloud.ru в разделе «Сервисные аккаунты» и повторите evo login.")
@@ -649,6 +677,30 @@ func eNotCompleteKeptHint(next string) string {
 		return base
 	}
 	return base + " " + next
+}
+func eNotCompleteUnverifiedHint(next string) string {
+	base := i18n.T("The role term state in IAM could not be verified, so the role rollback was not performed. Check the role term and active access keys of the account in the Cloud.ru console under “Service accounts” before changing the role manually.",
+		"Состояние срока роли в IAM не удалось проверить, поэтому откат срока роли не выполнялся. Проверьте срок роли и активные ключи аккаунта в личном кабинете Cloud.ru в разделе «Сервисные аккаунты», прежде чем менять роль вручную.")
+	if next == "" {
+		return base
+	}
+	return base + " " + next
+}
+
+// rollbackHint returns an operator-safe hint for what rollback left behind,
+// shared by CLI/JSON hints and the browser error page so a kept or unverified
+// shared role is never lumped into a blanket "delete what was left behind".
+func rollbackHint(cleanup, unverified, kept []string, next string) string {
+	switch {
+	case len(cleanup) > 0 && len(kept) == 0 && len(unverified) == 0:
+		return eNotCompleteHint(true, next)
+	case len(cleanup) == 0 && len(unverified) == 0 && len(kept) > 0:
+		return eNotCompleteKeptHint(next)
+	case len(cleanup) == 0 && len(unverified) > 0 && len(kept) == 0:
+		return eNotCompleteUnverifiedHint(next)
+	default:
+		return eNotCompleteHint(true, next, cleanup, unverified, kept)
+	}
 }
 func tNothingLeft() string {
 	return i18n.T("Nothing was left behind.", "Ничего не осталось.")
@@ -679,7 +731,7 @@ func eSharedRoleOtherKeys(role, account string) string {
 }
 func eSharedRoleKeysCheckFailed(role, account string, err error) string {
 	return i18n.Tf("cannot safely extend shared role “%s” of account %s: could not read its access keys (%v); nothing was changed",
-		"нельзя безопасно продлить общую роль «%s» аккаунта %s: не удалось проверить ключи доступа (%v); роль не изменена", role, account, err)
+		"нельзя безопасно продлить общую роль «%s» аккаунта %s: не удалось прочитать список ключей доступа (%v); роль не изменена", role, account, err)
 }
 func eSharedRoleExtendHint(until time.Time) string {
 	return i18n.Tf("Extend the role manually in the Cloud.ru console (“Service accounts”) or choose a key validity no longer than the current role term (until %s), then run evo login again.",
@@ -904,6 +956,10 @@ func tUndoRoleTerm() string {
 func tUndoRoleTermKept() string {
 	return i18n.T("the term of the account's role was kept (another key or a newer change appeared)",
 		"срок роли аккаунта сохранен (появился другой ключ или более позднее изменение)")
+}
+func tUndoRoleTermUnchecked() string {
+	return i18n.T("the term of the account's role was not verified (could not check state in IAM, rollback not performed)",
+		"срок роли аккаунта не проверен (не удалось проверить состояние в IAM, откат не выполнен)")
 }
 
 // 6. evo agent setup about a key of evo login.

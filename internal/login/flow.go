@@ -195,11 +195,12 @@ func withStatus(ce *clierrors.CLIError, status int) *clierrors.CLIError {
 // role state (no account, no role, a parsed/unbounded expiry, or an active
 // permission with an unparseable non-empty expiry).
 type existingRole struct {
-	Checked         bool
-	Unbounded       bool
-	Unparseable     bool
-	OtherActiveKeys bool
-	ExpiresAt       time.Time
+	Checked           bool
+	Unbounded         bool
+	Unparseable       bool
+	OtherActiveKeys   bool
+	AccessKeysUnknown bool
+	ExpiresAt         time.Time
 }
 
 // keyTermUntil returns the key and role expiry boundary for days from now,
@@ -503,12 +504,20 @@ func (s *session) readExistingRoles(ctx context.Context) {
 				er := existingRole{Checked: true, ExpiresAt: st.Latest}
 				now := s.cfg.Now()
 				if len(Terms) > 0 && st.Latest.Before(keyTermUntil(now, Terms[len(Terms)-1])) {
-					if keys, kerr := s.admin.AccessKeys(previewCtx, sas[0].ID); kerr == nil {
+					keys, kerr := s.admin.AccessKeys(previewCtx, sas[0].ID)
+					if kerr == nil {
 						var prev *Previous
 						if s.store != nil {
 							prev = s.store.Previous(aud)
 						}
 						er.OtherActiveKeys = hasOtherActiveKeys(keys, sas[0].ID, prev, now)
+					} else {
+						er.AccessKeysUnknown = true
+						setExistingRole(p, aud, er)
+						if stopRolePreview(previewCtx, kerr) {
+							return
+						}
+						continue
 					}
 				}
 				setExistingRole(p, aud, er)
@@ -737,10 +746,25 @@ func projectNoRight(env bool) string {
 	return tProfileProjectNoRight()
 }
 
+// accessKeysReadError marks a failed AccessKeys read before extending a shared
+// role so generic write-403 translation in forbidden() preserves the specific
+// explanation and hint while keeping the underlying HTTP status for at().
+type accessKeysReadError struct {
+	err error
+}
+
+func (e accessKeysReadError) Error() string { return e.err.Error() }
+func (e accessKeysReadError) Unwrap() error { return e.err }
+
 // forbidden is a 403 of the platform at a write as what it is, «no right
 // in the project» (AUTH_FAILED, «Риск», R-49): the right evaluate did not
-// confirm is refused here. Any other error stays as it is.
+// confirm is refused here. A specialized pre-write AccessKeys read failure
+// and any other error stay as they are.
 func forbidden(err error, project string) error {
+	var keysErr accessKeysReadError
+	if errors.As(err, &keysErr) {
+		return err
+	}
 	if iamadmin.StatusOf(err) != http.StatusForbidden {
 		return err
 	}
@@ -980,7 +1004,7 @@ func (s *session) make(ctx context.Context, pl plan, say func(string)) (Result, 
 		case err == nil:
 			sa = a.ID
 			s.made = append(s.made, undo{tUndoAccount(aud.account()),
-				func(ctx context.Context) error { return s.admin.DeleteServiceAccount(ctx, a.ID) }})
+				func(ctx context.Context) error { return ignoreNotFound(s.admin.DeleteServiceAccount(ctx, a.ID)) }})
 		case iamadmin.StatusOf(err) == http.StatusConflict:
 			again, lerr := s.admin.ServiceAccounts(ctx, p.ID, aud.account())
 			if lerr != nil || len(again) == 0 {
@@ -1013,7 +1037,7 @@ func (s *session) make(ctx context.Context, pl plan, say func(string)) (Result, 
 		return res, at(stepKey, refusal)
 	}
 	s.made = append(s.made, undo{tUndoKey(),
-		func(ctx context.Context) error { return s.admin.DeleteAccessKey(ctx, sa, key.ID) }})
+		func(ctx context.Context) error { return ignoreNotFound(s.admin.DeleteAccessKey(ctx, sa, key.ID)) }})
 	res.KeyID = key.KeyID
 	res.KeyExpiresAt = pl.term
 	if t, err := time.Parse(time.RFC3339, key.ExpiredAt); err == nil {
@@ -1126,6 +1150,25 @@ type undoSkippedError struct {
 
 func (e undoSkippedError) Error() string { return e.what }
 
+// undoUncheckedError reports that rollback could not verify the current IAM
+// state before reverting a shared role extension, so no reverting write was
+// sent and the operator must check the state manually.
+type undoUncheckedError struct {
+	what string
+}
+
+func (e undoUncheckedError) Error() string { return e.what }
+
+// ignoreNotFound treats HTTP 404 as idempotent success for explicit rollback
+// delete operations (service account, permission, access key), never for
+// verification reads.
+func ignoreNotFound(err error) error {
+	if iamadmin.StatusOf(err) == http.StatusNotFound {
+		return nil
+	}
+	return err
+}
+
 // roleFor grants the account the login role until pl.term: a shorter active
 // permission is moved forward only when no other active access keys share the
 // account, while a longer, unbounded, or unparseable active permission is left
@@ -1160,7 +1203,7 @@ func (s *session) roleFor(ctx context.Context, pl plan, sa string) (time.Time, b
 			if kerr != nil {
 				return term, false, false, clierrors.Wrap(clierrors.CodeAPIError,
 					eSharedRoleKeysCheckFailed(auth.LoginRoleDisplayName, pl.aud.account(), kerr),
-					eSharedRoleExtendHint(st.Latest), kerr)
+					eSharedRoleExtendHint(st.Latest), accessKeysReadError{err: kerr})
 			}
 			if hasOtherActiveKeys(keys, sa, pl.previous, s.cfg.Now()) {
 				return term, false, false, clierrors.New(clierrors.CodeUsage,
@@ -1203,7 +1246,7 @@ func (s *session) roleFor(ctx context.Context, pl plan, sa string) (time.Time, b
 		return term, false, false, err
 	}
 	s.made = append(s.made, undo{tUndoRole(),
-		func(ctx context.Context) error { return s.admin.DeletePermission(ctx, perm.ID) }})
+		func(ctx context.Context) error { return ignoreNotFound(s.admin.DeletePermission(ctx, perm.ID)) }})
 	return term, false, false, nil
 }
 
@@ -1215,7 +1258,7 @@ func (s *session) roleFor(ctx context.Context, pl plan, sa string) (time.Time, b
 func (s *session) undoRoleExtension(ctx context.Context, p project, sa, permID string, written, previous time.Time, beforeKeys keySnapshot) error {
 	perms, err := s.admin.RolePermissions(ctx, p.ID, sa, auth.LoginRoleName)
 	if err != nil {
-		return err
+		return undoUncheckedError{what: tUndoRoleTermUnchecked()}
 	}
 	var target *iamadmin.Permission
 	for i := range perms {
@@ -1233,7 +1276,7 @@ func (s *session) undoRoleExtension(ctx context.Context, p project, sa, permID s
 	}
 	afterKeys, kerr := s.admin.AccessKeys(ctx, sa)
 	if kerr != nil {
-		return kerr
+		return undoUncheckedError{what: tUndoRoleTermUnchecked()}
 	}
 	if hasNewActiveKey(afterKeys, beforeKeys, s.cfg.Now()) {
 		return undoSkippedError{what: tUndoRoleTermKept()}
@@ -1281,20 +1324,26 @@ func (s *session) rollback(ctx context.Context, cause error) error {
 	// The rollback runs even when the login's context is done.
 	ctx = context.WithoutCancel(ctx)
 	made := make([]string, 0, len(s.made))
-	undone, left, kept := []string{}, []string{}, []string{}
+	undone, left, kept, unverified, cleanup := []string{}, []string{}, []string{}, []string{}, []string{}
 	failed := 0
 	for i := len(s.made) - 1; i >= 0; i-- {
 		made = append(made, s.made[i].what)
 		err := s.made[i].do(ctx)
 		var skip undoSkippedError
+		var uncheck undoUncheckedError
 		switch {
-		case err == nil || iamadmin.StatusOf(err) == http.StatusNotFound:
+		case err == nil:
 			undone = append(undone, s.made[i].what)
 		case errors.As(err, &skip):
 			left = append(left, skip.what)
 			kept = append(kept, skip.what)
+		case errors.As(err, &uncheck):
+			left = append(left, uncheck.what)
+			unverified = append(unverified, uncheck.what)
+			failed++
 		default:
 			left = append(left, s.made[i].what)
+			cleanup = append(cleanup, s.made[i].what)
 			failed++
 		}
 	}
@@ -1303,7 +1352,7 @@ func (s *session) rollback(ctx context.Context, cause error) error {
 	slices.Reverse(made)
 	if s.keyUnknown {
 		left = append(left, tKeyMaybeLeft())
-		failed++
+		cleanup = append(cleanup, tKeyMaybeLeft())
 	}
 	code := clierrors.Reason(cause)
 	if len(left) > 0 || !clierrors.IsCode(code) {
@@ -1314,6 +1363,12 @@ func (s *session) rollback(ctx context.Context, cause error) error {
 	details := map[string]any{"created": made, "undone": undone, "left": left}
 	if len(kept) > 0 {
 		details["kept"] = kept
+	}
+	if len(unverified) > 0 {
+		details["unverified"] = unverified
+	}
+	if len(cleanup) > 0 && (len(kept) > 0 || len(unverified) > 0) {
+		details["cleanup"] = cleanup
 	}
 	var ce *clierrors.CLIError
 	if errors.As(cause, &ce) {
@@ -1333,10 +1388,11 @@ func (s *session) rollback(ctx context.Context, cause error) error {
 		// The key is no record of this rollback: which one to check, and
 		// not another, is the cause's hint.
 		hint = next
-	case failed > 0:
-		hint = eNotCompleteHint(true, next)
-	case len(kept) > 0:
-		hint = eNotCompleteKeptHint(next)
+		if len(kept) > 0 || len(unverified) > 0 {
+			hint = next + " " + eNotCompleteHint(true, "", nil, unverified, kept)
+		}
+	case len(left) > 0:
+		hint = rollbackHint(cleanup, unverified, kept, next)
 	default:
 		hint = eNotCompleteHint(false, next)
 	}
