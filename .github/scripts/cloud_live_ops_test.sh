@@ -137,6 +137,53 @@ world
 	done
 ) >"$FAKE_DIR/card-output" 2>&1 || { echo "FAIL: предикаты ar_get"; fail=1; }
 
+# Остановка приложения проходит только после ответа команды и независимой карточки.
+world
+if ! bash -c 'source /dev/stdin' "$here/cloud-live.sh" ca <<'CA_STOP_TEST'
+source <(sed '/^case "\$area" in$/,$d' "$0")
+trap 'rm -rf "$tmp"' EXIT
+source "$here/fake_evo.sh"
+reg="evo-e2e-ca-$RUN"
+app="$prefix-app"
+fake_evo_answer ar_create 0 0 '{"operation_id":"op","registry_id":"reg"}'
+fake_evo_answer ar_operation 0 0 '{"done":true,"resourceId":"reg"}'
+fake_evo_answer ar_list 0 0 "$(jq -nc --arg n "$reg" '{registries:[{id:"reg",name:$n}]}')"
+fake_evo_answer ar_get 0 0 "$(jq -nc --arg n "$reg" '{id:"reg",name:$n,registryType:"DOCKER",isPublic:false,status:"ACTIVE",_untrusted:["id","name","registryType","isPublic","status"]}')"
+fake_evo_answer ca_logs 0 0 '{"logs":["ready"]}'
+for tool in ca_deploy ca_start ca_delete ar_delete; do fake_evo_answer "$tool" 0 0 '{}'; done
+printf '#!/bin/sh\n[ "$1" != login ] || cat >/dev/null\n' >"$tmp/docker"
+chmod +x "$tmp/docker"
+export PATH="$tmp:$PATH"
+probe_ar_pages() { :; }
+# В этом сценарии проверяем одну настоящую попытку ca_stopped, без запроса к ingress и ожидания удаления.
+poll() { case "$3" in app_up|gone) return 0 ;; *) shift 2; "$@" ;; esac; }
+
+check_stop() {
+	local stop_rc=$1 stop_status=$2 card_name=$3 card_status=$4 expected=$5 actual=0 marks=0 reads=0
+	local stop_body='{"error":{"reason":"API_ERROR"}}'
+	if [[ $stop_rc == 0 ]]; then
+		stop_body=$(jq -nc --arg n "$app" --arg s "$stop_status" '{name:$n,action:"stop",status:$s}')
+	fi
+	fake_evo_answer ca_stop 0 "$stop_rc" "$stop_body"
+	fake_evo_answer ca_get 0 0 "$(jq -nc --arg n "$card_name" --arg s "$card_status" '{name:$n,status:$s}')"
+	covered=()
+	: >"$FAKE_DIR/evo-calls"
+	area_ca >"$FAKE_DIR/out" 2>&1 || actual=$?
+	[[ $stop_rc != 0 || $stop_status == waiting ]] || reads=1
+	[[ " ${covered[*]} " != *' ca_stop '* ]] || marks=1
+	grep -qx 'ca_stop yes=1' "$FAKE_DIR/evo-calls" &&
+		[[ $(grep -cx 'ca_get yes=0' "$FAKE_DIR/evo-calls" || true) == "$reads" && $actual == "$expected" && $marks == "$((1-expected))" ]] ||
+		{ echo "FAIL ca_stop ($stop_rc/$stop_status, $card_name/$card_status): код $actual, покрытие $marks"; return 1; }
+}
+check_stop 5 ok "$app" stopped 1
+check_stop 0 waiting "$app" stopped 1
+check_stop 0 stopping "$app" running 1
+check_stop 0 ok other STOPPED 1
+check_stop 0 ok "$app" stopped 0
+check_stop 0 stopping "$app" STOPPED 0
+CA_STOP_TEST
+then fail=1; fi
+
 world
 (
 	# shellcheck source=/dev/null

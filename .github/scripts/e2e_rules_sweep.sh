@@ -107,7 +107,11 @@ rules=$(jq -c --argjson proof "$proof" '
 
 TOKEN=$(jq -n --arg k "$KEY_ID" --arg s "$SECRET" '{keyId:$k, secret:$s}' |
 	curl -fsS --connect-timeout 10 --max-time 30 -X POST https://iam.api.cloud.ru/api/v1/auth/token -H 'Content-Type: application/json' --data-binary @- |
-	jq -er '(.access_token // .accessToken) | strings | select(length > 0)') || unknown "нет токена"
+	jq -ers 'select(length == 1) | .[0] | (.access_token // .accessToken) | strings |
+		select(length > 0 and (test("[^!-~]") | not))') || unknown "нет токена"
+if [ "${GITHUB_ACTIONS:-}" = true ]; then
+	printf '::add-mask::%s\n' "${TOKEN//%/%25}"
+fi
 result=0
 while IFS= read -r candidate; do
 	g=$(jq -r '.g' <<<"$candidate")

@@ -29,11 +29,11 @@ case "$url" in
   */auth/token) printf '{"access_token":"tok"}' ;;
   */rules/*)
     printf '%s' "${DELETE_CODE:-204}"
-    if [[ ${DELETE_CODE:-204} == 2?? && ${KEEP_RULE:-} != true ]]; then
-      list="$FAKE_DIR/list_security_groups.0.json"
-      if [ -n "${AFTER_DELETE_JSON:-}" ]; then printf '%s\n' "$AFTER_DELETE_JSON" >"$list"; else
-        jq --arg id "${url##*/}" '.security_groups[].rules |= map(select(.id != $id))' "$list" >"$list.new" && mv "$list.new" "$list"
-      fi
+    list="$FAKE_DIR/list_security_groups.0.json"
+    if [ -n "${AFTER_DELETE_JSON:-}" ]; then
+      printf '%s\n' "$AFTER_DELETE_JSON" >"$list"
+    elif [[ ${DELETE_CODE:-204} == 2?? && ${KEEP_RULE:-} != true ]]; then
+      jq --arg id "${url##*/}" '.security_groups[].rules |= map(select(.id != $id))' "$list" >"$list.new" && mv "$list.new" "$list"
     fi
     ;;
   */security-groups/sg-free) printf '{"id":"sg-free","has_interfaces":false}' > "$out"; printf 200 ;;
@@ -143,6 +143,17 @@ done
 rc=0
 KEEP_RULE=true "$here/e2e_rules_sweep.sh" > "$dir/out" || rc=$?
 want "видимое правило после 204" "$rc" 1
+# Правило исчезло из группы независимо от исхода нашего DELETE.
+empty_group='{"security_groups":[{"id":"sg-free","rules":[]}]}'
+for code in 403 409 500; do
+	fake_evo_answer list_security_groups 0 0 "$one_rule"
+	rc=0
+	DELETE_CODE=$code AFTER_DELETE_JSON=$empty_group "$here/e2e_rules_sweep.sh" >"$dir/out" || rc=$?
+	want "правило исчезло после HTTP $code" "$(cat "$dir/list_security_groups.0.json")" "$empty_group"
+	want "код уборки при отказе HTTP $code и исчезнувшем правиле" "$rc" 1
+	grep -Fq "cleanup=remaining: DELETE http=$code" "$dir/out" || { echo "FAIL: потерян отказ HTTP $code"; fail=1; }
+	if grep -Fq 'cleanup=clean' "$dir/out"; then echo "FAIL: clean после HTTP $code"; fail=1; fi
+done
 for bad in '{}' 'null' '{"security_groups":[],"total":2}' '{"security_groups":[],"partial":true}' '{"security_groups":[{"id":"sg-free","rules":null}]}'; do
 	rc=0
 	fake_evo_answer list_security_groups 0 0 "$one_rule"
