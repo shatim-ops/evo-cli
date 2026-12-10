@@ -95,9 +95,9 @@ var (
 		`)$`)
 	// retroSecondsUnitNext matches the allowed context immediately after
 	// standalone «с» when it stands for seconds: end of phrase, punctuation
-	// or separator, or a closed allowlist of rate/comparison prepositions
-	// and conjunctions.
-	retroSecondsUnitNext = regexp.MustCompile(`(?i)^(?:[ \t]*(?:$|\r?\n|[.,;:()—–/\-])|[ \t]+(?:на|в|за|до|и|или|вместо|против)(?:$|[^\p{L}\d]))`)
+	// or separator, or a closed allowlist of rate/comparison prepositions,
+	// conjunctions, and duration nouns.
+	retroSecondsUnitNext = regexp.MustCompile(`(?i)^(?:[ \t]*(?:$|\r?\n|[.,;:()—–/\-])|[ \t]+(?:на|в|за|до|и|или|вместо|против|ожидания|простоя|задержки|паузы|блокировки)(?:$|[^\p{L}\d]))`)
 	retroNumericCost     = regexp.MustCompile(`(?i)(?:^|[^\p{L}\d])(\d+(?:,\d+)?\+?)((?:[ \t]+` + retroMagnitude + `)*)` + retroUnitTail)
 	retroEstimateStart   = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:историческая\s+)?оценка:`)
 	retroMagAbbrevDot    = regexp.MustCompile(`(?i)(?:^|[^\p{L}\d])(?:тыс|млн|млрд)$`)
@@ -330,7 +330,10 @@ func retroCostViolation(text string) string {
 }
 
 func hasIndependentNumericCost(costWithoutVolume string) bool {
-	cleaned := retroNonCostRef.ReplaceAllString(costWithoutVolume, "; ")
+	// Replace non-cost refs (dates, versions, issue/run refs) with a
+	// non-punctuation marker so «5 с 01.12.2026» is not rewritten into a
+	// synthetic clause break right after «с».
+	cleaned := retroNonCostRef.ReplaceAllString(costWithoutVolume, "@")
 	for offset := 0; offset < len(cleaned); {
 		loc := retroNumericCost.FindStringSubmatchIndex(cleaned[offset:])
 		if loc == nil {
@@ -348,11 +351,14 @@ func hasIndependentNumericCost(costWithoutVolume string) bool {
 		if loc[6] >= 0 {
 			unitStart, unitEnd := offset+loc[6], offset+loc[7]
 			unit := cleaned[unitStart:unitEnd]
-			if !isWordOrDigitAt(cleaned, unitEnd) && isRetroNumericCostUnit(unit, magnitude, cleaned[unitEnd:]) {
+			if !isWordOrDigitAt(cleaned, unitEnd) &&
+				!hasSentenceBreakAfterDot(cleaned[numEnd:unitEnd]) &&
+				isRetroNumericCostUnit(unit, magnitude, cleaned[unitEnd:]) {
 				return true
 			}
 		} else if loc[8] >= 0 {
-			if isRetroCostUnit(cleaned[offset+loc[8] : offset+loc[9]]) {
+			if !hasSentenceBreakAfterDot(cleaned[numEnd:offset+loc[9]]) &&
+				isRetroCostUnit(cleaned[offset+loc[8]:offset+loc[9]]) {
 				return true
 			}
 		}
@@ -392,19 +398,38 @@ func hasRetroCostEstimate(costWithoutVolume string) bool {
 
 // retroEstimateClause returns the text of an estimate clause up to its
 // terminator (';', '\n', or '.'), ignoring dots that close a known magnitude
-// abbreviation («тыс.», «млн.», «млрд.»).
+// abbreviation («тыс.», «млн.», «млрд.») unless the next word starts a new
+// sentence with an uppercase letter.
 func retroEstimateClause(rest string) string {
 	for i := 0; i < len(rest); i++ {
 		switch rest[i] {
 		case ';', '\n':
 			return rest[:i]
 		case '.':
-			if !retroMagAbbrevDot.MatchString(rest[:i]) {
+			if !retroMagAbbrevDot.MatchString(rest[:i]) || isSentenceStartAfterDot(rest[i+1:]) {
 				return rest[:i]
 			}
 		}
 	}
 	return rest
+}
+
+func isSentenceStartAfterDot(afterDot string) bool {
+	trimmed := strings.TrimLeft(afterDot, " \t")
+	if trimmed == "" {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(trimmed)
+	return unicode.IsUpper(r)
+}
+
+func hasSentenceBreakAfterDot(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '.' && isSentenceStartAfterDot(s[i+1:]) {
+			return true
+		}
+	}
+	return false
 }
 
 func isRetroCostUnit(unit string) bool {
@@ -490,8 +515,28 @@ func TestRetro_CostRule(t *testing.T) {
 			text: "Дороже всего: события PR — объём версии: 50 PR; 5 с Результат: бэклог 1.4.0.",
 		},
 		{
+			name: "bare numeric seconds abbreviation before waiting noun",
+			text: "Дороже всего: события PR — 5 с ожидания; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+		},
+		{
+			name: "bare numeric seconds abbreviation before idle noun",
+			text: "Дороже всего: события PR — 5 с простоя; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+		},
+		{
+			name: "bare numeric full seconds before waiting noun",
+			text: "Дороже всего: события PR — 5 секунд ожидания; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+		},
+		{
 			name: "numeric unit followed by preposition с понедельника",
 			text: "Дороже всего: события PR — 5 запросов с понедельника; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+		},
+		{
+			name: "numeric unit followed by preposition с date",
+			text: "Дороже всего: события PR — 5 запросов с 01.12.2026; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+		},
+		{
+			name: "numeric unit followed by preposition с version",
+			text: "Дороже всего: события PR — 5 запросов с 1.4.0; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
 		},
 		{
 			name: "qualitative estimate with dotted magnitude abbreviation",
@@ -661,6 +706,26 @@ func TestRetro_CostRule(t *testing.T) {
 			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
 		},
 		{
+			name:    "bare number followed by preposition с date",
+			text:    "Дороже всего: события PR — 5 с 01.12.2026; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "bare number followed by preposition с version",
+			text:    "Дороже всего: события PR — 5 с 1.4.0; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "bare number followed by preposition с утра",
+			text:    "Дороже всего: события PR — 5 с утра; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "bare number followed by preposition с прошлой недели",
+			text:    "Дороже всего: события PR — 5 с прошлой недели; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
 			name:    "qualitative estimate stops at sentence period",
 			text:    "Дороже всего: события PR — оценка: дорого. Сотни токенов; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
 			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
@@ -668,6 +733,31 @@ func TestRetro_CostRule(t *testing.T) {
 		{
 			name:    "qualitative estimate with dotted magnitude abbreviation without unit",
 			text:    "Дороже всего: события PR — оценка: сотни тыс.; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "qualitative estimate with dotted magnitude followed by capitalized sentence tokens",
+			text:    "Дороже всего: события PR — оценка: сотни тыс. Токены считали отдельно; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "qualitative estimate with dotted magnitude followed by capitalized sentence minutes",
+			text:    "Дороже всего: события PR — оценка: сотни тыс. Минуты учтены отдельно; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "qualitative estimate with dotted million followed by capitalized sentence",
+			text:    "Дороже всего: события PR — оценка: сотни млн. Токены считали отдельно; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "qualitative estimate with full magnitude sentence boundary before capitalized unit",
+			text:    "Дороже всего: события PR — оценка: сотни. Токены считали отдельно; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
+			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
+		},
+		{
+			name:    "numeric dotted magnitude followed by capitalized sentence",
+			text:    "Дороже всего: события PR — 500 тыс. Токены считали отдельно; объём версии: 50 PR (передача). Результат: бэклог 1.4.0.",
 			wantErr: "R2 a cost cites only version PR volume without a cost metric or estimate",
 		},
 		{
