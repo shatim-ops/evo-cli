@@ -38,8 +38,9 @@ func TestWorkflows_LiveCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 	var inventory struct {
-		Tools         []liveCoverageRow `json:"tools"`
-		LocalCommands []liveCoverageRow `json:"localCommands"`
+		Tools              []liveCoverageRow `json:"tools"`
+		LocalCommands      []liveCoverageRow `json:"localCommands"`
+		PendingIntegration []liveCoverageRow `json:"pendingIntegration"`
 	}
 	if !json.Valid(b) {
 		t.Fatal("invalid coverage inventory JSON")
@@ -53,6 +54,21 @@ func TestWorkflows_LiveCoverage(t *testing.T) {
 	commands := map[string]string{}
 	for _, tool := range tools.New(nil).Tools() {
 		commands[tool.Name] = strings.Join(strings.Fields("evo "+tool.CLI.Group+" "+tool.CLI.Verb), " ")
+	}
+	// These scenarios share resources with the release's other changes.
+	// As their tools land, also check the scenario against the real registry.
+	pending := map[string]string{
+		"interface_get":        "evo vpc interface-get",
+		"list_interfaces":      "evo vpc interfaces",
+		"vm_history":           "evo vm history",
+		"k8s_upgrade":          "evo k8s upgrade",
+		"k8s_nodepool_upgrade": "evo k8s nodepool-upgrade",
+	}
+	checkLiveCoverageRows(t, pending, inventory.PendingIntegration, false)
+	for _, row := range inventory.PendingIntegration {
+		if _, ok := commands[row.Name]; ok {
+			inventory.Tools = append(inventory.Tools, row)
+		}
 	}
 	checkLiveCoverageRows(t, commands, inventory.Tools, false)
 

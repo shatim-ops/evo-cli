@@ -131,13 +131,22 @@ for w in ${probe_words[@]+"${probe_words[@]}"}; do
 		[ "${K8S_SMOKE:-}" = true ] || fail "probes: «k8sevo» — область джоба k8s-smoke, а он не идёт (k8s_smoke)"
 		[[ " ${PROBES:-} " != *" g12 "* ]] || fail "probes: «k8sevo» и «g12» в одном запуске не идут — обе меняют и удаляют одну группу узлов"
 		;;
+	k8supgrade)
+		[ "${K8S_SMOKE:-}" = true ] || fail "probes: «k8supgrade» требует k8s_smoke"
+		[ "${K8S_POD_CHART:-}" != true ] || fail "probes: с k8s_pod_chart не останется резерва для уборки после k8supgrade"
+		for other in "${probe_words[@]}"; do
+			if [[ $other == g12 || $other == k8sevo ]]; then
+				fail "probes: «k8supgrade» и «$other» несовместимы: пробы меняют один кластер"
+			fi
+		done
+		;;
 	g14)
 		[ -n "${cluster_kinds[kafka]:-}" ] || fail "probes: «$w» — проба джоба dbaas-kafka, а он не идёт (dbaas_smoke и kafka в dbaas_services)"
 		;;
 	g15)
 		[[ " ${DBAAS_SERVICES:-} " == *" redis "* && "${DBAAS_SMOKE:-}" == true ]] || fail "probes: «$w» — проба джоба dbaas-redis, а он не идёт (dbaas_smoke и redis в dbaas_services)"
 		;;
-	*) fail "probes: неизвестное значение — не access, nodes, pgrepeat, p36, p41, p44, p45, dnslink, shared, cmp7, r3f1, g10, g11, g12, g13, g14, g15, g16, g17, g17nonames, g18, g20, console, opsevo, k8sevo" ;;
+	*) fail "probes: неизвестное значение — не access, nodes, pgrepeat, p36, p41, p44, p45, dnslink, shared, cmp7, r3f1, g10, g11, g12, g13, g14, g15, g16, g17, g17nonames, g18, g20, console, opsevo, k8sevo, k8supgrade" ;;
 	esac
 done
 
