@@ -12,18 +12,17 @@
 #
 # Итог строки: same — облако отбирает так же, как evo (параметр можно
 # передавать в облако); diff — нет (параметр остаётся у evo, пункт в реестр
-# расхождений evo-internal); ignored — облако вернуло весь список (параметр
+# расхождений); ignored — облако вернуло весь список (параметр
 # не работает); error — запрос с параметром не прошёл.
 #
 # Нужны KEY_ID, SECRET, PROJECT. Выход 1 — без секретов или без токена (как у
 # шага «Проверки» api-probe); любая проверка, упавшая в облаке, печатает
 # строку и выход не меняет.
 #
-# STRICT=1 (job readonly cloud-e2e на каждом кандидате; снижение R-76,
-# заключение «Риска» 106): параметр, который evo уже передаёт облаку
+# STRICT=1 (job readonly cloud-e2e на каждом кандидате; проверка фильтров): параметр, который evo уже передаёт облаку
 # (IN_CLOUD), с итогом не same — выход 1 и строка ::error::. Такой
 # параметр выходит из отбора в облаке (inCloud в internal/tools/list_filters.go),
-# пункт — в реестр расхождений evo-internal.
+# пункт — в реестр расхождений.
 set -euo pipefail
 if [ -z "${KEY_ID:-}" ] || [ -z "${SECRET:-}" ] || [ -z "${PROJECT:-}" ]; then
 	echo "::error::нет KEY_ID / SECRET / PROJECT"
@@ -35,15 +34,13 @@ fi
 tmp=$(mktemp -d)
 exec 2>"$tmp/stderr"
 trap 'n=$(grep -c . "$tmp/stderr" 2>/dev/null || true); [ "${n:-0}" = 0 ] || echo "stderr пробы: ${n} строк скрыто — в них мог быть ответ API"; rm -rf "$tmp"' EXIT
-echo "::add-mask::$PROJECT"
 redact() { sed -E -f "${GITHUB_WORKSPACE:-.}/.github/scripts/redact.sed"; }
 
 TOKEN=$(jq -n --arg k "$KEY_ID" --arg s "$SECRET" '{keyId:$k, secret:$s}' |
-	curl -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
+	curl -fsS --connect-timeout 10 --max-time 30 -X POST https://iam.api.cloud.ru/api/v1/auth/token \
 		-H 'Content-Type: application/json' --data-binary @- |
-	jq -r '.access_token // .accessToken // empty')
+	jq -ers 'select(length == 1) | .[0] | (.access_token // .accessToken) | strings | select(length > 0)')
 [ -n "$TOKEN" ] || { echo "::error::нет токена"; exit 1; }
-echo "::add-mask::$TOKEN"
 
 C=https://compute.api.cloud.ru/api/v1
 # PAGE — размер страницы: проба читает одну (PROBE_PAGE — для теста).
@@ -70,9 +67,21 @@ strict() {
 }
 
 # get URL FILE — тело в FILE, код HTTP на stdout.
-get() { curl -sS -H "Authorization: Bearer $TOKEN" -o "$2" -w '%{http_code}' "$1" || echo 000; }
+get() {
+	local code
+	code=$(curl -sS --connect-timeout 10 --max-time 30 -H "Authorization: Bearer $TOKEN" -o "$2" -w '%{http_code}' "$1") || code=000
+	printf '%s' "$code"
+}
 # items FILE — элементы списка (поле-массив ответа или сам массив).
-items() { jq -c 'if type == "array" then . else ([.[] | arrays] | first // []) end' "$1" 2>/dev/null || echo '[]'; }
+items() {
+	jq -ces 'select(length == 1) | .[0] | if type == "object" then
+			select((has("total") | not) or (.total | type == "number" and floor == .)) |
+			select((has("total") | not) or .total == (.items | length)) |
+			select((has("offset") | not) or .offset == 0) | .items
+		else . end |
+		arrays | select(all(.[]; .id | type == "string" and length > 0 and (test("[[:cntrl:]]") | not))) |
+		select((map(.id) | unique | length) == length)' "$1"
+}
 
 # check NAME PATH PARAM VALUES_JQ RULE_JQ [QUERY_PREFIX]
 #   VALUES_JQ — уникальные значения параметра по полному списку;
@@ -84,9 +93,14 @@ check() {
 	code=$(get "$base" "$tmp/all")
 	if [ "$code" != 200 ]; then
 		printf '%-34s полный список http=%s\n' "$name" "$code" | redact
+		strict "$name" "$2" "$param" error
 		return
 	fi
-	items "$tmp/all" >"$tmp/all.items"
+	if ! items "$tmp/all" >"$tmp/all.items"; then
+		printf '%-34s полный список: форма или повтор id — error\n' "$name"
+		strict "$name" "$2" "$param" error
+		return
+	fi
 	local total
 	total=$(jq length "$tmp/all.items")
 	# Одна страница (limit=100): полная — значит, в проекте может быть больше,
@@ -95,6 +109,7 @@ check() {
 	if [ "$total" -ge "$PAGE" ]; then
 		printf '%-34s всего=%s — страница полная, не проверено\n' "$name" "$total"
 		echo "::warning::$name: список заполнил страницу ($PAGE) — проба по первой странице не проверяет параметр"
+		strict "$name" "$2" "$param" error
 		return
 	fi
 	# Не больше 4 значений на параметр: зон 2–3, состояний 2–4 — все; у
@@ -124,8 +139,11 @@ check() {
 			strict "$name" "$2" "$param" error
 			continue
 		fi
-		# unique: повтор id в ответе облака — не повод для diff.
-		items "$tmp/cloud" | jq -r '[.[] | .id] | unique | .[]' >"$tmp/cloudids"
+		if ! items "$tmp/cloud" | jq -r 'map(.id) | sort | .[]' >"$tmp/cloudids"; then
+			printf '%-34s значение #%d: форма списка или повтор id — error\n' "$name" "$i"
+			strict "$name" "$2" "$param" error
+			continue
+		fi
 		local nc ne verdict
 		nc=$(wc -l <"$tmp/cloudids"); ne=$(wc -l <"$tmp/evo")
 		if cmp -s "$tmp/cloudids" "$tmp/evo"; then verdict=same
@@ -172,7 +190,10 @@ cards() {
 	[ "$code" = 200 ] || { printf '%-34s список ВМ http=%s — не проверено\n' vm_card_image "$code"; return; }
 	# Только id формы UUID идут в URL (#1758): чужая форма — счётом.
 	local all bad
-	all=$(items "$tmp/vms" | jq -r '.[] | .id? | strings' 2>/dev/null) || all=
+	if ! all=$(items "$tmp/vms" | jq -r '.[] | .id'); then
+		printf '%-34s форма списка или повтор id — error\n' vm_card_image
+		return
+	fi
 	mapfile -t ids < <(printf '%s\n' "$all" | grep -E '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' || true)
 	bad=$(printf '%s\n' "$all" | grep -c . || true)
 	bad=$((bad - ${#ids[@]}))

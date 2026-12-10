@@ -302,7 +302,7 @@ grep -q 'смена flavor на шаг вверх, ВМ запущенной.*с
 
 # Возврат исходного flavor после первого круга не удался: второй круг (на
 # остановленной) не шлётся — изменение не уходит в ВМ, которая не
-# вернулась в исходное (заключение «Риска» 151).
+# вернулась в исходное.
 g10_world
 cat >>"$FAKE_DIR/http" <<H
 PUT! /vms/vm1 200 {"state":"updating"}
@@ -368,8 +368,7 @@ grep -q 'Г-20: ВМ пробы цены оставлена.*state stopped' "$tm
 want "Г-20: последний запрос set-power — остановка" "$(jq -r .state "$FAKE_DIR/body.POST.vms.vm1.set-power")" power_off
 if grep -q '^destroy\|^release_floating_ip' "$FAKE_DIR/evo-calls"; then echo "FAIL: Г-20: уборка области удалила ВМ или адрес пробы цены"; fail=1; fi
 # Г-20, возврат исходного flavor не удался: ВМ на шаг дороже под
-# исключением не остаётся — проба удаляет её, её адрес и диск сразу
-# (заключение «Риска» 136, К2).
+# исключением не остаётся — проба удаляет её, её адрес и диск сразу.
 g10_world
 cat >>"$FAKE_DIR/http" <<H
 PUT! /vms/vm1 200 {"state":"updating"}
@@ -543,8 +542,7 @@ grep -q 'Г-18: пересоздание.*не покрыто.*помещает�
 if grep -q 'rebuild' "$FAKE_DIR/calls" 2>/dev/null; then echo "FAIL: Г-18: пересоздание ушло с образом больше диска"; fail=1; fi
 
 # Пересоздание выдало ВМ новый загрузочный диск, а старый оставило без ВМ:
-# под именем пробы уборка его может не найти — проба удаляет его по id
-# (заключение «Риска» 140, К1).
+# под именем пробы уборка его может не найти — проба удаляет его по id.
 g18_world
 fake_evo_answer subnet_create 0 1 '{"error":{"reason":"USAGE","message":"cidr занят"}}'
 # disk_list до пересоздания читают дважды: размер диска и id.
@@ -709,7 +707,7 @@ want "Г-16, запрет после восстановления: код" "$rc"
 grep -q 'Г-16: восстановление диска.*проект диска по карточке: не прочитан (HTTP 404)' "$tmp/out" || { echo "FAIL: Г-16: непрочитанная карточка диска не названа кодом"; grep 'восстановление диска' "$tmp/out" | sed 's/^/  | /'; fail=1; }
 # В этом мире второе восстановление принято (2xx), а второго диска за
 # предел ожидания нет: диск может появиться после уборки области — платный
-# остаток, которого никто не видел (заключение «Риска» по #1616). Проба
+# остаток, которого никто не видел. Проба
 # говорит это предупреждением и называет, что сделать после прогона.
 grep -q '::warning::Г-16: второе восстановление принято, а второго диска за .* с нет' "$tmp/out" || { echo "FAIL: Г-16: принятое второе восстановление без диска не названо предупреждением"; grep 'второе восстановление' "$tmp/out" | sed 's/^/  | /'; fail=1; }
 grep -q 'Г-16: второе восстановление.*через 30 минут — уборка области' "$tmp/out" || { echo "FAIL: Г-16: в строке нет отложенной уборки"; fail=1; }
@@ -774,7 +772,7 @@ want "Г-16, остатки: код" "$rc" 0
 want "Г-16, остатки: удалено" "$(grep '^DELETE' "$FAKE_DIR/calls" | sort | tr '\n' ';')" "DELETE /backups/auto1;DELETE /backups/bleft;DELETE /protection-plans/ppleft;"
 
 # id диска пробы — не UUID (один символ): отбор «чужих» копий по нему
-# выключен, ни одна копия не тронута (заключение «Риска» 133, К1).
+# выключен, ни одна копия не тронута.
 g16_world
 fake_evo_answer disk_create 0 0 '{"disk_id":"a","status":"ok"}'
 fake_evo_answer provision 0 1 '{"error":{"reason":"API_ERROR","message":"boom"}}'
@@ -996,7 +994,7 @@ grep -q 'Г-13: класс на шаг вверх.*машинный код: ко
 # Кластер не вернулся в исходное состояние после смены класса: в него
 # уходит только возврат класса; PATCH диска и узлов не шлётся — каждый
 # PATCH поверх незавершённого повышает шанс кластера, который API не
-# удаляет (заключение «Риска» 144, К1).
+# удаляет.
 db_world
 cat >"$FAKE_DIR/http" <<H
 GET! $S 200 {$C,"status":"RUNNING"}
@@ -1117,7 +1115,7 @@ want "Г-12: код" "$rc" 0
 # её отверг (K8S-18).
 want "Г-12: тела запросов — масштаб 2, повтор 2, 1, версия кластера и группы по карточке, 0" "$(jq -c 'select(has("keyId") | not)' "$FAKE_DIR/bodies" | tr '\n' ';')" '{"scalePolicy":{"fixedScale":{"count":2}}};{"scalePolicy":{"fixedScale":{"count":2}}};{"scalePolicy":{"fixedScale":{"count":1}}};{"version":"v1.32.0"};{"version":"v1.32.0"};{"scalePolicy":{"fixedScale":{"count":0}}};'
 # Обновление версии — долгий и необратимый шаг — идёт после второй группы:
-# зависшее обновление не съедает её (заключение «Риска» 189, У1).
+# зависшее обновление не съедает её.
 first() { grep -n "$1" "$FAKE_DIR/calls" | head -1 | cut -d: -f1; }
 [ "$(first "^DELETE $P2")" -lt "$(first ':upgrade$')" ] || { echo "FAIL: Г-12: обновление версии раньше второй группы"; sed 's/^/  | /' "$FAKE_DIR/calls"; fail=1; }
 want "Г-12: удаления — вторая группа (отказ, готовая, повтор) и последняя" "$(grep '^DELETE' "$FAKE_DIR/calls" | sed "s#$MK##" | tr '\n' ';')" "DELETE /nodePools/np2;DELETE /nodePools/np2;DELETE /nodePools/np2;DELETE /nodePools/np1;"
@@ -1228,7 +1226,7 @@ if grep -q '^DELETE' "$FAKE_DIR/calls"; then echo "FAIL: уборка без о�
 # изменение → диск и ВМ с tag_ids в запросе создания → отбор по тегу в
 # Compute и в «Менеджере» → диск с tag_names → снятие и назначение диску →
 # ВМ удалена → удаление назначенного тега и повтор → диски удалены.
-# Заключение «Риска» 183: запись — только после чтения (У2), только по id
+# Запись — только после чтения, только по id
 # своего тега и на свои ВМ и диск (У3), удаление тега — после удаления ВМ
 # (У4); все запросы к «Менеджеру» — на хост из спецификации (У1).
 G=evo-e2e-ops-r7a1-g17
@@ -1428,14 +1426,14 @@ for s in 'Консоль ВМ: карточка до POST.*url: нет; ws: не
 	'Консоль ВМ: вопросы 1, 2, 5 (ключ только на чтение), 6, 8 раздела 6 *не покрыто'; do
 	grep -q "$s" "$tmp/out" || { echo "FAIL: консоль: нет строки «$s»"; sed 's/^/  | /' "$tmp/out"; fail=1; }
 done
-# serial — после остальных шагов консоли (У5 заключения «Риска» 215): перед
+# serial — после остальных шагов консоли: перед
 # ним уже прошли оба vnc и чтение через CONSOLE_WAIT.
 grep -n 'Консоль ВМ: карточка через\|Консоль ВМ: POST serial' "$tmp/out" | head -1 | grep -q 'карточка через' || { echo "FAIL: консоль: serial раньше прочих шагов"; fail=1; }
 # По ссылке скрипт не ходит (У4): запросов на хост ссылки нет.
 if grep -q 'console.example.test' "$FAKE_DIR/calls"; then echo "FAIL: консоль: запрос на хост ссылки"; fail=1; fi
 # Значения — ещё и под маской (У1, второй барьер), и части ссылки, которые
 # отказ может привести без схемы: значение параметра от 8 знаков, сегмент
-# пути от 16 (заключение «Риска» 215, условие к отказу).
+# пути от 16.
 for m in 'https://console.example.test/vnc/abcdefghijklmnopqrst?token=SECRET1LONG' SECRET1LONG abcdefghijklmnopqrst; do
 	grep -q "^::add-mask::$m" "$tmp/out" || { echo "FAIL: консоль: не под маской: $m"; fail=1; }
 done
@@ -1497,7 +1495,11 @@ RUN
 	done
 	fake_evo_run mcp <<'RUN'
 #!/usr/bin/env bash
-req=$(sed -n 3p)
+IFS= read -r init || exit 1
+jq -ce 'select(.method == "initialize") | {jsonrpc: "2.0", id, result: {protocolVersion: .params.protocolVersion}}' <<<"$init" || exit 1
+IFS= read -r initialized || exit 1
+jq -e '.method == "notifications/initialized"' <<<"$initialized" >/dev/null || exit 1
+IFS= read -r req || exit 1
 id=$(jq -r .id <<<"$req")
 tool=$(jq -r .params.name <<<"$req")
 echo "mcp $tool" >>"$FAKE_DIR/surface"
@@ -1631,7 +1633,7 @@ grep -q 'vm_start (mcp) *FAIL *status already_running, ждали started' "$tmp
 if grep -q 'evo продолжил' "$tmp/out"; then echo "FAIL: opsevo: продолжение принято без хода"; fail=1; fi
 
 # Ход другого действия (stopping) и already_running у старта — не
-# продолжение старта: провал («Риск», 338, У1).
+# продолжение старта: провал.
 opsevo_world
 answers vm_start '{"status":"stopping","next_tool":"vm_start","next_args":{"vm_id":"vmid1"}}' \
 	'{"status":"already_running"}' '{"status":"already_running"}' '{"status":"started"}' '{"status":"already_running"}'
@@ -1641,7 +1643,7 @@ rc=0
 if grep -q 'evo продолжил' "$tmp/out"; then echo "FAIL: opsevo: продолжение принято после stopping"; fail=1; fi
 
 # Повтор (ждут already_stopped) ответил словом хода и передал vm_get: не
-# принимается — шаг провален, охвата нет («Риск», 317, У1).
+# принимается — шаг провален, охвата нет.
 opsevo_world
 answers vm_stop '{"status":"stopped"}' '{"status":"stopping","next_tool":"vm_get","next_args":{"vm_id":"vmid1"}}' \
 	'{"status":"stopped"}' '{"status":"already_stopped"}'
@@ -1720,7 +1722,7 @@ want "k8sevo, срок вышел: вызовов нет" "$(surface)" ""
 grep -q 'код 1, BUDGET: срок области (0 с) вышел' "$tmp/out" || { echo "FAIL: k8sevo: срок не назван"; sed 's/^/  | /' "$tmp/out"; fail=1; }
 
 # Срок выходит, пока MCP ведёт операцию по next_tool: повторы не идут до
-# MCP_FOLLOW_MAX — цикл останавливается по сроку (заключение «Риска» 292, У1).
+# MCP_FOLLOW_MAX — цикл останавливается по сроку.
 world
 evo_cli_mcp
 answers k8s_nodepools '{"node_pools":[{"id":"npid1"}]}'

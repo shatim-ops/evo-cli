@@ -59,7 +59,7 @@ hasnt() {
 fresh ok
 run ok 0
 has ok "preflight: можно запускать"
-has ok "compute.image.custome"
+has ok "квота другого ресурса исчерпана: 2 из 2"
 grep -q 'pg_list' "$FAKE_DIR/evo-calls" && { echo "FAIL ok: прочитан pg_list без dbaas_smoke"; fail=1; }
 [ -s "$FAKE_DIR/summary" ] || { echo "FAIL ok: отчёта в GITHUB_STEP_SUMMARY нет"; fail=1; }
 
@@ -67,7 +67,7 @@ grep -q 'pg_list' "$FAKE_DIR/evo-calls" && { echo "FAIL ok: прочитан pg_
 # dbaas_services не из pg, kafka, redis. Код 1, все три в отчёте.
 fresh many
 run many 1 DBAAS_SMOKE=true PG_ZONE=ru.AZ-3 KAFKA_ZONE=ru.AZ-9 DBAAS_SERVICES='pg kafka postgres'
-has many "dbaas_services: «postgres»"
+has many "dbaas_services: неизвестное значение"
 has many "ru.AZ-3 (pg): зона закрыта"
 has many "ru.AZ-9 (kafka): зоны нет"
 has many "причин: 3"
@@ -77,7 +77,7 @@ has many "причин: 3"
 # при dbaas-pg — можно.
 fresh probes
 run probes 1 PROBES='p36 p41 p44 nodes p99'
-has probes "probes: «p99» — не access"
+has probes "probes: неизвестное значение — не access"
 has probes "probes: «nodes» — проба джоба dbaas-pg"
 has probes "причин: 2"
 fresh probesok
@@ -204,22 +204,27 @@ fresh leftovers
 fake_evo_answer vm_list 0 0 '{"vms":[{"id":"v","name":"evo-e2e-app","state":"error"},{"id":"w","name":"audit-vm","state":"error"}]}'
 fake_evo_answer pg_list 0 0 '{"clusters":[{"id":"c","name":"evo-e2e-pg2","status":"FAILED"}]}'
 run leftovers 0 DBAAS_SMOKE=true DBAAS_SERVICES=pg
-has leftovers "ВМ evo-e2e-app: error"
-has leftovers "pg evo-e2e-pg2: FAILED"
+has leftovers "ВМ: остаток в состоянии ошибки"
+has leftovers "pg: остаток в состоянии ошибки"
 hasnt leftovers "audit-vm"
+# В отчёте скрыты имена; посторонняя ВМ также не должна попасть в счёт.
+if [ "$(grep -Fc 'ВМ: остаток в состоянии ошибки' "$FAKE_DIR/summary")" != 1 ]; then
+	echo "FAIL leftovers: ожидается ровно один остаток ВМ"
+	fail=1
+fi
 
 # Имя этого прогона занято — провал.
 fresh taken
 fake_evo_answer vm_list 0 0 '{"vms":[{"id":"v","name":"evo-e2e-app-r7a1","state":"running"}]}'
 run taken 1
-has taken "имя evo-e2e-app-r7a1 занято"
+has taken "ВМ: имя этого прогона занято"
 
 # Квота ВМ исчерпана — провал; квоты не читаются (нет области
 # организации) — строка, не провал.
 fresh quota
 fake_evo_answer org_quotas 0 0 '{"quota_usages":[{"resource":"compute.vm.count","limit":10,"usage":10}]}'
 run quota 1
-has quota "квота compute.vm.count исчерпана: 10 из 10"
+has quota "квота ресурса прогона исчерпана: 10 из 10"
 fresh noquota
 fake_evo_answer org_quotas 0 0 '{"status":"unavailable","quota_usages":[]}'
 run noquota 0
@@ -229,7 +234,23 @@ has noquota "квоты не прочитаны"
 fresh noread
 fake_evo_answer list_zones 0 5 '{"error":{"code":5,"reason":"API_ERROR","message":"boom"}}'
 run noread 1
-has noread "list_zones не прочитан — проверку не провести: API_ERROR: boom"
+has noread "list_zones не прочитан — проверку не провести: API_ERROR"
+
+# Имя, исходная ошибка и посторонний текст из тела не попадают в лог,
+# аннотацию или summary; отсутствие обязательного массива блокирует запуск.
+fresh private
+fake_evo_answer vm_list 0 0 '{"vms":[{"name":"evo-e2e-PRIVATE_MARKER-r7a1","state":"error"}]}'
+fake_evo_answer list_subnets 0 5 '{"error":{"reason":"API_ERROR","message":"::notice::PRIVATE_MARKER"}}'
+fake_evo_answer list_security_groups 0 0 '{"other":[]}'
+run private 1
+has private "ВМ: имя этого прогона занято"
+has private "list_subnets не прочитан — проверку не провести: API_ERROR"
+has private "list_security_groups не прочитан"
+has private "причин: 3"
+if grep -Fq PRIVATE_MARKER "$FAKE_DIR/out" "$FAKE_DIR/summary"; then
+	echo "FAIL private: опубликован текст ответа"
+	fail=1
+fi
 
 [ "$fail" = 0 ] && echo "e2e-preflight: ok"
 exit "$fail"

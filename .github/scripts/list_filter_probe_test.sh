@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Проверка list_filter_probe.sh без облака: curl — заглушка с ответами IAM
 # и Compute. Случаи: облако отбирает как evo (same), отдаёт весь список
-# (ignored), отбирает иначе (diff); повтор id в ответе облака — не diff;
+# (ignored), отбирает иначе (diff); повтор id — error;
 # id не попадают ни в stdout, ни в stderr. STRICT=1: параметр облака с
 # итогом не same — выход 1 и ::error:: с его именем; без STRICT — выход 0.
 # Список, заполнивший страницу, — «не проверено» и ::warning::.
@@ -24,6 +24,15 @@ while [ $# -gt 0 ]; do
 done
 if [ "$post" = 1 ]; then cat >/dev/null; echo '{"access_token":"tok-fake"}'; exit 0; fi
 all='{"items":[{"id":"00000000-0000-4000-8000-0000000000e1","state":"running","availability_zone":{"id":"za"},"flavor":{"id":"f1"},"image":{"id":"i1"}},{"id":"00000000-0000-4000-8000-0000000000e2","state":"stopped","availability_zone":{"id":"za"},"flavor":{"id":"f1"},"image":{"id":"i1"}},{"id":"00000000-0000-4000-8000-0000000000e3","state":"running","availability_zone":{"id":"zb"},"flavor":{"id":"f2"}}]}'
+case "${FAKE_INVALID:-}/$url" in
+	base_http/*vms*) printf '503'; exit 0 ;;
+	base_empty/*vms*) : >"$out"; printf '200'; exit 0 ;;
+	base_short/*vms*) printf '{"items":[],"total":1}' >"$out"; printf '200'; exit 0 ;;
+	base_shape/*vms*) printf '{"other":[]}' >"$out"; printf '200'; exit 0 ;;
+	filter_duplicate/*vms*statuses=stopped* | base_duplicate/*vms*)
+		printf '{"items":[{"id":"x"},{"id":"x"}]}' >"$out"; printf '200'; exit 0 ;;
+	filter_partial/*vms*statuses=stopped*) printf '{"items":[]}' >"$out"; printf '200'; exit 18 ;;
+esac
 if [ -n "${FAKE_BROKEN:-}" ]; then
 	case "$url" in
 	*vms/*) b='{"id":"x","state":{"leak":"SECRETCARD"},"image":"SECRETIMG2"}' ;;
@@ -51,7 +60,7 @@ case "$url" in
 *vms*statuses=running%2Cstopped*) b=$all ;;
 *vms*availability_zone_ids=za*) b='{"items":[{"id":"00000000-0000-4000-8000-0000000000e1"},{"id":"00000000-0000-4000-8000-0000000000e2"}]}' ;;
 *vms*statuses=running*) b='{"items":[{"id":"00000000-0000-4000-8000-0000000000e1"}]}' ;;
-*vms*statuses=stopped*) b='{"items":[{"id":"00000000-0000-4000-8000-0000000000e2"},{"id":"00000000-0000-4000-8000-0000000000e2"}]}' ;;
+*vms*statuses=stopped*) b='{"items":[{"id":"00000000-0000-4000-8000-0000000000e2"}]}' ;;
 *vms*) b=$all ;;
 *) b='{"items":[]}' ;;
 esac
@@ -118,5 +127,15 @@ if ! grep -qE '^vms_zone +всего=3 — страница полная, не �
 	echo "FAIL: полная страница не названа или проверена"
 	fail=1
 fi
+if PATH="$work/bin:$PATH" CARD_READS=0 STRICT=1 PROBE_PAGE=3 KEY_ID=k SECRET=s PROJECT=p GITHUB_WORKSPACE="$here/../.." bash "$here/list_filter_probe.sh" >/dev/null; then
+	echo "FAIL: полная первая страница прошла обязательный фильтр"; fail=1
+fi
+for fixture in base_http base_short base_shape base_empty base_duplicate filter_duplicate filter_partial; do
+	code=0
+	out=$(PATH="$work/bin:$PATH" CARD_READS=0 STRICT=1 FAKE_STRICT_OK=1 FAKE_INVALID="$fixture" KEY_ID=k SECRET=s PROJECT=p GITHUB_WORKSPACE="$here/../.." bash "$here/list_filter_probe.sh" 2>&1) || code=$?
+	if [ "$code" != 1 ] || ! grep -q '^::error::.*vms:statuses' <<<"$out"; then
+		echo "FAIL: $fixture пропущен строгой проверкой"; fail=1
+	fi
+done
 [ "$fail" = 0 ] && echo "list_filter_probe: ok"
 exit "$fail"
