@@ -385,14 +385,18 @@ func TestSearch_ProjectViewFailsWarnsAndMarksNothing(t *testing.T) {
 			t.Errorf("%s marked although the project's view was not read", img.Name)
 		}
 	}
-	got, err := cat.Resolve(context.Background(), "AstraLinuxSmolensk1.8.3KES")
-	if err != nil || got.NotInProject {
-		t.Errorf("resolve: %v %+v", err, got)
+	// Targeted Resolve/Get fail closed when the project view cannot be read,
+	// preserving the underlying error; Inspect returns the card with
+	// VisibilityErr so read-only callers can report unverified visibility.
+	if got, err := cat.Resolve(context.Background(), "AstraLinuxSmolensk1.8.3KES"); err == nil || !stderrors.Is(err, cloud.projErr) || got != nil {
+		t.Errorf("resolve: %v %+v, want wrapped %v", err, got, cloud.projErr)
 	}
-	// По UUID: вызов не прошёл — тоже ничего не отмечено.
-	d, err := cat.Get(context.Background(), "00000000-0000-0000-0000-000000000001")
-	if err != nil || d.NotInProject {
-		t.Errorf("get by UUID: %v %+v", err, d)
+	if d, err := cat.Get(context.Background(), "00000000-0000-0000-0000-000000000001"); err == nil || !stderrors.Is(err, cloud.projErr) || d != nil {
+		t.Errorf("get by UUID: %v %+v, want wrapped %v", err, d, cloud.projErr)
+	}
+	insp, err := cat.Inspect(context.Background(), "00000000-0000-0000-0000-000000000001")
+	if err != nil || insp == nil || insp.Image == nil || insp.Image.NotInProject || !stderrors.Is(insp.VisibilityErr, cloud.projErr) {
+		t.Errorf("inspect by UUID: %v %+v, want card with wrapped VisibilityErr %v", err, insp, cloud.projErr)
 	}
 }
 

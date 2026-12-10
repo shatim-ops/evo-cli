@@ -63,6 +63,11 @@ check "POST https://compute.api.cloud.ru/api/v1/vms и https://foundation-models
 check "токен https://iam.api.cloud.ru/api/v1/auth/token, https://id.cloud.ru/auth, https://auth.iam.cloud.ru/auth/system/openid/token" \
       "токен https://iam.api.cloud.ru/api/v1/auth/token, https://id.cloud.ru/auth, https://auth.iam.cloud.ru/auth/system/openid/token"
 check "ключ — https://console.cloud.ru, документация https://cloud.ru/docs" "ключ — https://console.cloud.ru, документация https://cloud.ru/docs"
+check 'https://Console.cloud.ru:443/account/private?key=PRIVATE_QUERY#PRIVATE_FRAGMENT' 'https://Console.cloud.ru'
+check '{"url":"https://console.cloud.ru?token=PRIVATE_QUERY"}' '{"url":"https://console.cloud.ru"}'
+check 'next https://console.cloud.ru#PRIVATE_FRAGMENT done' 'next https://console.cloud.ru done'
+check 'https://console.cloud.ru./path?token=PRIVATE_QUERY' 'https://console.cloud.ru'
+check '{"url":"https:\/\/console.cloud.ru\/path?token=PRIVATE_QUERY"}' '{"url":"https:\/\/console.cloud.ru"}'
 check "хост x.compute.api.${brand}" "хост <host>.cloud.ru"
 # Break r4 (R4-13): полная форма IPv6 без букв, хосты в другом регистре,
 # «_» в имени бакета, hex-токены длиннее 32 цифр.
@@ -87,9 +92,9 @@ check "via S3.cloud.ru ok" "via S3.cloud.ru ok"
 check "via IAM.API.cloud.ru ok" "via IAM.API.cloud.ru ok"
 check "via Auth.IAM.cloud.ru ok, https://ID.Cloud.RU/auth" "via Auth.IAM.cloud.ru ok, https://ID.Cloud.RU/auth"
 # Имя в конце значения JSON: маска съедает и кавычку со скобкой, поэтому в
-# cloud-e2e сначала jq, потом redact.sed и обрезка (ревью Grok по #88).
+# cloud-e2e сначала jq, потом redact.sed и обрезка (ревью #88).
 check '{"status":"error","error":"не найдена подсеть evo-e2e-net"}' '{"status":"error","error":"не найдена подсеть <name>'
-# FB122-1 (дельта-аудит Fable 1.2.2): пароль ВМ в конверте ошибки --json
+# FB122-1 (дельта-аудит 1.2.2): пароль ВМ в конверте ошибки --json
 # (details.password, с 1.2.2) и строкой «Пароль ВМ: …» после ошибки — в
 # публичный лог не попадает; соседние поля и текст остаются.
 check '    "password": "aB3#x-Yz9!kq",' '    "password":"<password>",'
