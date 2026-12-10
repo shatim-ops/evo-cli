@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -154,11 +155,12 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 	case status == http.StatusRequestTimeout:
 		// 408 has an unknown outcome (intent.OutcomeUnknown == true): the
 		// service may have applied the write (for example, added a secret
-		// version or created a VM). Give HTTP 408 unconditional priority so
-		// no refusal hint (such as a quota or "see message above" hint) can
-		// contradict unknown outcome; always advise verifying the actual
-		// result before retrying.
-		out["hint"] = hiddenTimeoutHint()
+		// version or created a VM). Never leave an empty hint, a
+		// "see message above" hint, or a definite-refusal quota hint; keep
+		// specific unknown-outcome hints (such as pgCreateOfExisting).
+		if hint == "" || provision.IsRejectedSeeMessageHint(hint) || isQuotaHint(hint) {
+			out["hint"] = hiddenTimeoutHint()
+		}
 	case status == http.StatusTooManyRequests:
 		// 429 is a temporary rate limit: never apply the "rejected,
 		// do not repeat without changing parameters" hint. Drop a
@@ -183,6 +185,14 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 // Requests).
 func isHiddenClientRejection(status int) bool {
 	return intent.DefiniteRefusal(status) && status != http.StatusTooManyRequests
+}
+
+// isQuotaHint reports a quota-refusal hint (quotaHint) claiming that repeating
+// the call will fail the same way. On HTTP 408 the outcome is unknown, so a
+// quota hint must never contradict it.
+func isQuotaHint(hint string) bool {
+	return strings.Contains(hint, "will fail the same way") ||
+		strings.Contains(hint, "откажет так же")
 }
 
 func hiddenTimeoutHint() string {

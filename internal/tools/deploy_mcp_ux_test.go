@@ -1211,6 +1211,44 @@ func TestClientError408_QuotaCodeKeepsUnknownOutcome(t *testing.T) {
 					t.Errorf("422+quota Caller.Err = %v, want hint %q", caller.Err, quotaHint(false))
 				}
 			})
+
+			// 4. Direct secretWriteAnswer on HTTP 408 carrying a quota hint and
+			// details.cause=quota still drops the quota cause and replaces the
+			// quota hint with hiddenTimeoutHint (both JSON and Caller.Err).
+			t.Run("408_secret_write_strips_quota_hint", func(t *testing.T) {
+				for _, ofOp := range []bool{false, true} {
+					caller := &Caller{Err: clierrors.New(clierrors.CodeAPIError, "raw "+canary, quotaHint(ofOp))}
+					ctx := WithCaller(context.Background(), caller)
+					raw := toJSON(map[string]any{
+						"status":       "error",
+						"reason":       clierrors.CodeAPIError,
+						"error":        "upstream 408: " + canary,
+						"hint":         quotaHint(ofOp),
+						"details":      map[string]any{"cause": "quota", "platform_code": "organization_quota_exceeded"},
+						apiStatusField: http.StatusRequestTimeout,
+						"_untrusted":   []string{"error"},
+					})
+					got := withoutAPIStatus(secretWriteAnswer(ctx, "pg_user_create", map[string]any{"confirmed": true}, raw, true))
+					if strings.Contains(got, canary) {
+						t.Fatalf("ofOp=%v leaked canary secret: %s", ofOp, got)
+					}
+					m := decode(t, got)
+					if d, _ := m["details"].(map[string]any); d != nil && d["cause"] == "quota" {
+						t.Errorf("ofOp=%v must drop details.cause=quota on 408: %v", ofOp, d)
+					}
+					hint, _ := m["hint"].(string)
+					if hint != hiddenTimeoutHint() {
+						t.Errorf("ofOp=%v hint = %q, want hiddenTimeoutHint %q", ofOp, hint, hiddenTimeoutHint())
+					}
+					if strings.Contains(hint, tc.wantQuotaFail) {
+						t.Errorf("ofOp=%v hint %q must not contain %q", ofOp, hint, tc.wantQuotaFail)
+					}
+					var ce *clierrors.CLIError
+					if !errors.As(caller.Err, &ce) || ce.Hint != hiddenTimeoutHint() {
+						t.Errorf("ofOp=%v Caller.Err = %v, want hint %q", ofOp, caller.Err, hiddenTimeoutHint())
+					}
+				}
+			})
 		})
 	}
 }
