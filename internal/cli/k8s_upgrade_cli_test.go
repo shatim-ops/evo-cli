@@ -187,7 +187,7 @@ func TestCLI_K8sUpgradeD6RussianLocalizationAndJSONEnglish(t *testing.T) {
 	}
 }
 
-// HIGH-4 (CLI): After a 503 unknown outcome, even well past 10 minutes,
+// CLI recovery: After a 503 unknown outcome, even well past 10 minutes,
 // repeating CLI with --yes OR interactively answering 'y' MUST stay blocked
 // with ExitConfirmationRequired and strictly 1 POST total, until the cloud
 // reflects the accepted upgrade.

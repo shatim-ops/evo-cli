@@ -61,6 +61,7 @@ type upgradeWorld struct {
 	opResourceID      string // optional override for GET /v3/operations/{id} resourceId
 	opEmptyResourceID bool   // when true, GET /v3/operations/{id} omits resourceId
 	lastPostTarget    string
+	opCreatedAt       map[string]string
 	opGetStatus       int
 	afterOpStatus     string
 	afterOpVersion    string
@@ -280,7 +281,12 @@ func (w *upgradeWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 			}
 		}
 		opID := fmt.Sprintf("op-upg-%d", len(w.posts))
-		_, _ = fmt.Fprintf(rec, `{"id":%q,"resourceId":%q,"done":false}`, opID, resID)
+		if w.opCreatedAt == nil {
+			w.opCreatedAt = map[string]string{}
+		}
+		created := clock.Now().UTC().Format(time.RFC3339)
+		w.opCreatedAt[opID] = created
+		_, _ = fmt.Fprintf(rec, `{"id":%q,"resourceId":%q,"done":false,"createdAt":%q}`, opID, resID, created)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v3/operations/"):
 		hook = w.onOpGet
 		if w.opGetStatus != 0 {
@@ -299,11 +305,15 @@ func (w *upgradeWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 		if resID != "" {
 			resField = fmt.Sprintf(`,"resourceId":%q`, resID)
 		}
+		createdField := ""
+		if ts := w.opCreatedAt[opID]; ts != "" {
+			createdField = fmt.Sprintf(`,"createdAt":%q`, ts)
+		}
 		if w.opError != "" {
-			_, _ = fmt.Fprintf(rec, `{"id":%q%s,"done":true,"error":%s}`, opID, resField, w.opError)
+			_, _ = fmt.Fprintf(rec, `{"id":%q%s%s,"done":true,"error":%s}`, opID, resField, createdField, w.opError)
 			break
 		}
-		_, _ = fmt.Fprintf(rec, `{"id":%q%s,"done":%v}`, opID, resField, !w.opRuns)
+		_, _ = fmt.Fprintf(rec, `{"id":%q%s%s,"done":%v}`, opID, resField, createdField, !w.opRuns)
 	default:
 		http.Error(rec, `{"message":"unexpected: `+r.Method+` `+r.URL.Path+`"}`, http.StatusNotFound)
 	}
@@ -1096,7 +1106,7 @@ func TestK8sUpgrade_UnknownOutcomeExit_503(t *testing.T) {
 				}
 			})
 
-			// Sub-scenario B (HIGH-4): 503 -> late platform reflection well past 10 minutes ->
+			// Sub-scenario B: 503 -> late platform reflection well past 10 minutes ->
 			// elapsed time alone NEVER unlocks retry_confirmation or a second POST (strictly 1 POST).
 			t.Run("late_reflection_past_10m_keeps_single_post", func(t *testing.T) {
 				now = base

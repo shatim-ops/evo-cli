@@ -43,9 +43,15 @@ func (s *Registry) k8sClientAndEngine(ctx context.Context) (*mk8s.Client, *engin
 		cli := pin.k8sClients[pid]
 		pin.mu.Unlock()
 		if cli != nil {
+			if err := verifyProfileSubject(eng, sub); err != nil {
+				return nil, nil, "", "", err
+			}
 			return cli, eng, pid, sub, nil
 		}
 		if hasTok {
+			if err := verifyProfileSubject(eng, sub); err != nil {
+				return nil, nil, "", "", err
+			}
 			cli = mk8s.New(tok, pid, "")
 			pin.mu.Lock()
 			if pin.k8sClients == nil {
@@ -64,7 +70,10 @@ func (s *Registry) k8sClientAndEngine(ctx context.Context) (*mk8s.Client, *engin
 	if err != nil {
 		return nil, nil, "", "", err
 	}
-	sub := jwtSub(tok.Value)
+	sub := strings.TrimSpace(jwtSub(tok.Value))
+	if err := verifyProfileSubject(eng, sub); err != nil {
+		return nil, nil, "", "", err
+	}
 	cli := mk8s.New(tok.Value, pid, "")
 	if pin != nil {
 		pin.mu.Lock()
@@ -545,6 +554,13 @@ func (s *Registry) handleK8sOperation(ctx context.Context, args map[string]any) 
 		return errResult(err), true
 	}
 	expected, hasExpected := admittedK8sOperationOf(ctx)
+	if !hasExpected {
+		var refusal string
+		expected, hasExpected, refusal = s.resolveUnboundK8sUpgradeOp(ctx, id)
+		if refusal != "" {
+			return refusal, true
+		}
+	}
 	var provErr *k8sOpProvenanceError
 	text, isErr := s.operation(ctx, "k8s_operation", args, func(ctx context.Context) (any, error) {
 		op, err := cli.GetOperation(ctx, id)

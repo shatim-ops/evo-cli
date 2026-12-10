@@ -178,7 +178,7 @@ func newUpgradeTestRegistry(t *testing.T, w *upgradeWorld) (*Registry, string) {
 	return upgradeRegistryWithDir(t, w, root, "k8s-upgrade-key"), root
 }
 
-// HIGH-1: Rejected preview (namedProject mismatch/error) must not record
+// Rejected preview (namedProject mismatch/error) must not record
 // preview binding, must propagate the error outward, and must send 0 POST.
 func TestK8sUpgrade_RejectedPreviewDoesNotBindOrPost(t *testing.T) {
 	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
@@ -274,7 +274,7 @@ func TestK8sUpgrade_RejectedPreviewDoesNotBindOrPost(t *testing.T) {
 	}
 }
 
-// HIGH-2: A delayed wait finisher from an older upgrade generation must not
+// A delayed wait finisher from an older upgrade generation must not
 // delete the receipt of a subsequent upgrade generation created by another registry.
 func TestK8sUpgrade_OldWaitCompletionDoesNotDeleteNewGenerationReceipt(t *testing.T) {
 	root := t.TempDir()
@@ -385,7 +385,7 @@ func TestK8sUpgrade_OldWaitCompletionDoesNotDeleteNewGenerationReceipt(t *testin
 	}
 }
 
-// HIGH-3: Parent cluster 404 when reading a node pool must NOT delete the node
+// Parent cluster 404 when reading a node pool must NOT delete the node
 // pool's receipt or lose its known operation_id.
 func TestK8sNodePoolUpgrade_ParentCluster404PreservesReceipt(t *testing.T) {
 	w := defaultUpgradeWorldFor("k8s_nodepool_upgrade")
@@ -435,7 +435,7 @@ func TestK8sNodePoolUpgrade_ParentCluster404PreservesReceipt(t *testing.T) {
 	}
 }
 
-// HIGH-4: After restart, a completed operation with error (json.RawMessage)
+// After restart, a completed operation with error (json.RawMessage)
 // must return API_ERROR with operation_id, platform_code and 0 extra POST
 // regardless of whether the resource card shows the old or target version.
 func TestK8sUpgrade_RestartOperationFailureDecodedBothCardVersions(t *testing.T) {
@@ -505,7 +505,7 @@ func TestK8sUpgrade_RestartOperationFailureDecodedBothCardVersions(t *testing.T)
 	}
 }
 
-// HIGH-5: Active upgradeInfo.phase/desiredVersion with lagging top-level
+// Active upgradeInfo.phase/desiredVersion with lagging top-level
 // OBJECT_STATUS_RUNNING must block preview for third version and block
 // already_upgraded for current version, while reporting upgrading for active target.
 func TestK8sUpgrade_ActivePhaseWithLaggingRunningBlocksOtherTargets(t *testing.T) {
@@ -586,7 +586,7 @@ func TestK8sUpgrade_ActivePhaseWithLaggingRunningBlocksOtherTargets(t *testing.T
 	}
 }
 
-// MEDIUM-1: Consistent handling of UPGRADING without desiredVersion/operation_id,
+// Consistent handling of UPGRADING without desiredVersion/operation_id,
 // and never unlocking retry_confirmation after visibility window once accepted was observed.
 func TestK8sUpgrade_UnknownTargetUpgradingAndAcceptedAfterVisibilityWindow(t *testing.T) {
 	t.Run("upgrading_without_desiredVersion_stays_unknown_and_consistent", func(t *testing.T) {
@@ -674,7 +674,7 @@ func TestK8sUpgrade_UnknownTargetUpgradingAndAcceptedAfterVisibilityWindow(t *te
 	})
 }
 
-// MEDIUM-2: Terminal error returned directly by POST must be handled without
+// Terminal error returned directly by POST must be handled without
 // calling GET /v3/operations/{id}, even if operation GET is unavailable (503).
 func TestK8sUpgrade_PostTerminalErrorDoesNotNeedOperationGet(t *testing.T) {
 	root := t.TempDir()
@@ -715,7 +715,7 @@ func TestK8sUpgrade_PostTerminalErrorDoesNotNeedOperationGet(t *testing.T) {
 	}
 }
 
-// MEDIUM-3: Mismatched operation ID in GET /v3/operations/{id} response must
+// Mismatched operation ID in GET /v3/operations/{id} response must
 // preserve the receipt both during initial wait and during recovery.
 func TestK8sUpgrade_OperationIDMismatchKeepsReceipt(t *testing.T) {
 	root := t.TempDir()
@@ -765,7 +765,7 @@ func TestK8sUpgrade_OperationIDMismatchKeepsReceipt(t *testing.T) {
 	}
 }
 
-// MEDIUM-4: Build metadata (+build.1 vs +build.2) must be treated as distinct
+// Build metadata (+build.1 vs +build.2) must be treated as distinct
 // installed builds in planner and when clearing receipts.
 func TestK8sUpgrade_BuildMetadataDistinctInPlannerAndReceiptClearing(t *testing.T) {
 	w := defaultUpgradeWorld()
@@ -803,7 +803,7 @@ func TestK8sUpgrade_BuildMetadataDistinctInPlannerAndReceiptClearing(t *testing.
 	}
 }
 
-// MEDIUM-5: Explicit versionUpgrade.upgradeAvailable=false must refuse upgrade
+// Explicit versionUpgrade.upgradeAvailable=false must refuse upgrade
 // even with non-empty availableVersions, whereas absent upgradeAvailable still allows it.
 func TestK8sUpgrade_UpgradeAvailableFalseRefusedWhileAbsentAllowed(t *testing.T) {
 	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
@@ -860,7 +860,7 @@ func TestK8sUpgrade_UpgradeAvailableFalseRefusedWhileAbsentAllowed(t *testing.T)
 	}
 }
 
-// MEDIUM-6: In MCP --allow-project mode, invalid version or 'latest' must fail
+// In MCP --allow-project mode, invalid version or 'latest' must fail
 // with USAGE BEFORE any ownership GET or POST.
 func TestK8sUpgrade_AllowProjectValidatesVersionBeforeOwnerLookup(t *testing.T) {
 	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
@@ -890,7 +890,7 @@ func TestK8sUpgrade_AllowProjectValidatesVersionBeforeOwnerLookup(t *testing.T) 
 	}
 }
 
-// MEDIUM-7: Absolute MCP call budget bounds lock acquisition, preliminary GETs
+// Absolute MCP call budget bounds lock acquisition, preliminary GETs
 // and prevents any late POST after budget expiry.
 func TestK8sUpgrade_MCPCallBudgetBoundsLockAndReadsNoLatePost(t *testing.T) {
 	t.Run("held_lock_returns_within_budget_zero_post", func(t *testing.T) {
@@ -955,7 +955,7 @@ func TestK8sUpgrade_MCPCallBudgetBoundsLockAndReadsNoLatePost(t *testing.T) {
 	})
 }
 
-// MEDIUM-8: In --allow-project mode, k8s_operation must accept the operation_id
+// In --allow-project mode, k8s_operation must accept the operation_id
 // returned after wait cancellation, after receipt save failure, and after restart.
 func TestK8sUpgrade_AllowProjectOperationOwnerOnCancelSaveErrorAndRestart(t *testing.T) {
 	t.Run("cancelled_wait_and_restart", func(t *testing.T) {
@@ -1073,7 +1073,7 @@ func TestK8sUpgrade_AllowProjectOperationOwnerOnCancelSaveErrorAndRestart(t *tes
 	})
 }
 
-// MEDIUM-10: Receipt file on disk must never persist raw error text from 503
+// Receipt file on disk must never persist raw error text from 503
 // responses; it should only store structured error code and HTTP status.
 func TestK8sUpgrade_ReceiptDoesNotStoreRawErrorText(t *testing.T) {
 	const sentinel = "CONTROL-MARKER-503-NO-PERSIST"
@@ -1118,7 +1118,7 @@ func TestK8sUpgrade_ReceiptDoesNotStoreRawErrorText(t *testing.T) {
 	}
 }
 
-// MEDIUM-11: Lock file count stays bounded across many distinct missing targets.
+// Lock file count stays bounded across many distinct missing targets.
 func TestK8sUpgrade_LockFileCountBoundedAcrossMissingTargets(t *testing.T) {
 	root := t.TempDir()
 	rt := &auditUpgradeRT{
@@ -1149,7 +1149,7 @@ func TestK8sUpgrade_LockFileCountBoundedAcrossMissingTargets(t *testing.T) {
 	}
 }
 
-// MEDIUM-12: Key rotation within the same service account allows receipt
+// Key rotation within the same service account allows receipt
 // recovery while requiring fresh consent for a new write; a different service
 // account is refused.
 func TestK8sUpgrade_SameServiceAccountKeyRotationRecoveryRequiresFreshConsent(t *testing.T) {
@@ -1177,9 +1177,10 @@ func TestK8sUpgrade_SameServiceAccountKeyRotationRecoveryRequiresFreshConsent(t 
 			mu.Lock()
 			k, sa := curKey, curSA
 			mu.Unlock()
+			cfg := config.Config{ProjectID: "proj-1", Region: "ru.AZ-1", KeyID: k, Secret: "secret-" + k, ServiceAccountID: sa}
 			return &engine.Engine{
-				Config:   config.Config{ProjectID: "proj-1", Region: "ru.AZ-1", KeyID: k, Secret: "secret-" + k, ServiceAccountID: sa},
-				Auth:     staticToken{},
+				Config:   cfg,
+				Auth:     auditTokenForConfig(cfg),
 				StateDir: root,
 				Printer:  output.NewWithWriter(io.Discard, output.ModeText, false),
 			}, nil
@@ -1240,7 +1241,7 @@ func TestK8sUpgrade_SameServiceAccountKeyRotationRecoveryRequiresFreshConsent(t 
 	}
 }
 
-// MEDIUM-13: File/dir sync errors on initial receipt publication must abort
+// File/dir sync errors on initial receipt publication must abort
 // with 0 POST; sync errors on updating receipt to accepted must report save error.
 func TestK8sUpgrade_ReceiptSyncFailuresPreventPostAndReportSaveError(t *testing.T) {
 	for _, kind := range []string{"initial_file_sync", "initial_dir_sync"} {
@@ -1318,7 +1319,7 @@ func TestK8sUpgrade_ReceiptSyncFailuresPreventPostAndReportSaveError(t *testing.
 	}
 }
 
-// MEDIUM-14: Failure to remove receipt after a definite refusal (429) must be
+// Failure to remove receipt after a definite refusal (429) must be
 // reported alongside the original refusal with a safe machine reason (no raw path),
 // and keep the receipt blocked until authoritative platform outcome (no blind second POST).
 func TestK8sUpgrade_ReceiptRemoveFailureReportedAndRecoverable(t *testing.T) {
@@ -1387,7 +1388,7 @@ func TestK8sUpgrade_ReceiptRemoveFailureReportedAndRecoverable(t *testing.T) {
 	}
 }
 
-// LOW-1: SemVer grammar rejects leading zeroes (v01.32.1, v1.32.1-01) before
+// SemVer grammar rejects leading zeroes (v01.32.1, v1.32.1-01) before
 // any HTTP request while accepting prerelease identifiers with hyphens (v1.32.1-rc-1).
 func TestK8sUpgrade_VersionGrammarExamplesBeforeHTTP(t *testing.T) {
 	for _, bad := range []string{"v01.32.1", "v1.32.1-01"} {
@@ -1417,7 +1418,7 @@ func TestK8sUpgrade_VersionGrammarExamplesBeforeHTTP(t *testing.T) {
 	})
 }
 
-// LOW-4: k8s_nodepool_get must mark cluster_id, upgrade_info and upgrade_versions
+// k8s_nodepool_get must mark cluster_id, upgrade_info and upgrade_versions
 // inside _untrusted in the actual response.
 func TestK8sNodePoolGet_MarksClusterIDUntrusted(t *testing.T) {
 	w := defaultUpgradeWorldFor("k8s_nodepool_upgrade")
@@ -1442,15 +1443,14 @@ func TestK8sNodePoolGet_MarksClusterIDUntrusted(t *testing.T) {
 }
 
 // =============================================================================
-// Round-2 Regression Tests (HIGH-2, HIGH-3, M1, M3, M5, M6, M7, M8+M12, M14,
-// snapshot ID mismatch, and home-path disclosure).
+// Additional Kubernetes Upgrade Safety & Recovery Regression Tests.
 // =============================================================================
 
 // Post-preview owner drift: even AFTER a valid preview was shown for an allowed
 // project, if the fresh resource card diverges to another project or loses its
 // owner before execution, confirmed=true + valid preview_id MUST refuse with 0
 // POST for both cluster and node pool.
-func TestK8sUpgrade_R2_High2_PostPreviewOwnerDriftAndEmptyOwnerRefused(t *testing.T) {
+func TestK8sUpgrade_PostPreviewOwnerDriftAndEmptyOwnerRefused(t *testing.T) {
 	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
 		for _, driftMode := range []string{"foreign_project", "empty_owner"} {
 			t.Run(tool+"_"+driftMode, func(t *testing.T) {
@@ -1496,7 +1496,7 @@ func TestK8sUpgrade_R2_High2_PostPreviewOwnerDriftAndEmptyOwnerRefused(t *testin
 				if tool == "k8s_nodepool_upgrade" {
 					idKey, idVal = "nodepool_id", upgradePoolID
 				}
-				ctx := WithConsentSession(context.Background(), "mcp:r2-high2")
+				ctx := WithConsentSession(context.Background(), "mcp:owner-drift")
 
 				// 1. Valid preview succeeds and issues preview_id.
 				prevText, isErr := r.handlers[tool](ctx, map[string]any{idKey: idVal, "version": "v1.32.1"})
@@ -1525,7 +1525,7 @@ func TestK8sUpgrade_R2_High2_PostPreviewOwnerDriftAndEmptyOwnerRefused(t *testin
 // After restart, repeating upgrade returns operation_id and must populate the
 // full verified (project, subject) in ops cache so the original subject reads
 // k8s_operation while a different subject is refused BEFORE GET.
-func TestK8sUpgrade_R2_High3_RestartRepeatUpgradePreservesOperationOwnerSubject(t *testing.T) {
+func TestK8sUpgrade_RestartRepeatUpgradePreservesOperationOwnerSubject(t *testing.T) {
 	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
 		t.Run(tool, func(t *testing.T) {
 			root := t.TempDir()
@@ -1601,7 +1601,7 @@ func TestK8sUpgrade_R2_High3_RestartRepeatUpgradePreservesOperationOwnerSubject(
 				}
 				return &engine.Engine{
 					Config:   c,
-					Auth:     staticToken{},
+					Auth:     auditTokenForConfig(c),
 					StateDir: root,
 					Printer:  output.NewWithWriter(io.Discard, output.ModeText, false),
 				}, nil
@@ -1641,14 +1641,14 @@ func TestK8sUpgrade_R2_High3_RestartRepeatUpgradePreservesOperationOwnerSubject(
 	}
 }
 
-// R2 M1: When cloud already shows active upgrade to the receipt's target version,
+// When cloud already shows active upgrade to the receipt's target version,
 // a reader requesting a DIFFERENT version must still persist accepted on disk
 // BEFORE returning USAGE (so the receipt never stays unknown).
-func TestK8sUpgrade_R2_M1_PersistsAcceptedBeforeDifferentReaderVersion(t *testing.T) {
+func TestK8sUpgrade_PersistsAcceptedBeforeDifferentReaderVersion(t *testing.T) {
 	w := defaultUpgradeWorld()
 	w.postStatus = http.StatusServiceUnavailable
 	r, root := newUpgradeTestRegistry(t, w)
-	ctx := WithConsentSession(context.Background(), "mcp:r2-m1")
+	ctx := WithConsentSession(context.Background(), "mcp:persist-accepted")
 
 	prevText, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.31.8"})
 	if !isErr || answerStatus(prevText) != "confirmation_required" {
@@ -1682,9 +1682,9 @@ func TestK8sUpgrade_R2_M1_PersistsAcceptedBeforeDifferentReaderVersion(t *testin
 	}
 }
 
-// R2 M3: Empty resourceId in operation responses (POST and GET) must never be
+// Empty resourceId in operation responses (POST and GET) must never be
 // treated as matching the target or allowed to complete/clear the receipt.
-func TestK8sUpgrade_R2_M3_EmptyResourceIDRefused(t *testing.T) {
+func TestK8sUpgrade_EmptyResourceIDRefused(t *testing.T) {
 	t.Run("empty_resourceId_on_GET_keeps_receipt", func(t *testing.T) {
 		root := t.TempDir()
 		rt := &auditUpgradeRT{
@@ -1704,7 +1704,7 @@ func TestK8sUpgrade_R2_M3_EmptyResourceIDRefused(t *testing.T) {
 		}
 		cfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "k-1", Secret: "s-1"}
 		r := newAuditRegistry(t, rt, root, cfg, false)
-		ctx := WithConsentSession(context.Background(), "mcp:r2-m3-get")
+		ctx := WithConsentSession(context.Background(), "mcp:empty-res-get")
 
 		prevText, _ := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
 		text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
@@ -1740,7 +1740,7 @@ func TestK8sUpgrade_R2_M3_EmptyResourceIDRefused(t *testing.T) {
 		}
 		cfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "k-1", Secret: "s-1"}
 		r := newAuditRegistry(t, rt, root, cfg, false)
-		ctx := WithConsentSession(context.Background(), "mcp:r2-m3-post")
+		ctx := WithConsentSession(context.Background(), "mcp:empty-res-post")
 
 		prevText, _ := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
 		text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
@@ -1754,9 +1754,9 @@ func TestK8sUpgrade_R2_M3_EmptyResourceIDRefused(t *testing.T) {
 	})
 }
 
-// R2 M5: Invalid type or JSON null in versionUpgrade.upgradeAvailable must fail
+// Invalid type or JSON null in versionUpgrade.upgradeAvailable must fail
 // explicitly with API_ERROR before consent (0 POST) for both cluster and pool.
-func TestK8sUpgrade_R2_M5_InvalidOrNullUpgradeAvailableIsAPIError(t *testing.T) {
+func TestK8sUpgrade_InvalidOrNullUpgradeAvailableIsAPIError(t *testing.T) {
 	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
 		for _, tc := range []struct {
 			name   string
@@ -1792,7 +1792,7 @@ func TestK8sUpgrade_R2_M5_InvalidOrNullUpgradeAvailableIsAPIError(t *testing.T) 
 				if tool == "k8s_nodepool_upgrade" {
 					idKey, idVal = "nodepool_id", upgradePoolID
 				}
-				text, isErr := r.handlers[tool](WithConsentSession(context.Background(), "mcp:r2-m5"), map[string]any{idKey: idVal, "version": "v1.32.1"})
+				text, isErr := r.handlers[tool](WithConsentSession(context.Background(), "mcp:upgrade-avail-check"), map[string]any{idKey: idVal, "version": "v1.32.1"})
 				if !isErr || answerReason(text) != clerrors.CodeAPIError || answerStatus(text) == "confirmation_required" {
 					t.Fatalf("%s/%s: want API_ERROR before consent, got err=%v reason=%s %s", tool, tc.name, isErr, answerReason(text), text)
 				}
@@ -1804,9 +1804,9 @@ func TestK8sUpgrade_R2_M5_InvalidOrNullUpgradeAvailableIsAPIError(t *testing.T) 
 	}
 }
 
-// R2 M6: Missing required version AND JSON null version in bound MCP must fail
+// Missing required version AND JSON null version in bound MCP must fail
 // with USAGE BEFORE any owner GET or POST (0 GET, 0 POST) for both commands.
-func TestK8sUpgrade_R2_M6_MissingAndNullVersionRejectedBeforeOwnerLookup(t *testing.T) {
+func TestK8sUpgrade_MissingAndNullVersionRejectedBeforeOwnerLookup(t *testing.T) {
 	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
 		idKey, idVal := "cluster_id", upgradeClusterID
 		if tool == "k8s_nodepool_upgrade" {
@@ -1844,10 +1844,10 @@ func TestK8sUpgrade_R2_M6_MissingAndNullVersionRejectedBeforeOwnerLookup(t *test
 	}
 }
 
-// R2 M7: With an already-cancelled context, final receipt cleanup must NOT spin
+// With an already-cancelled context, final receipt cleanup must NOT spin
 // up a 2-second WithoutCancel timeout waiting on a held lock: it must return
 // context.Canceled directly (not context.DeadlineExceeded from a 2s fallback).
-func TestK8sUpgrade_R2_M7_CancelledContextCleanupDoesNotBlockTwoSeconds(t *testing.T) {
+func TestK8sUpgrade_CancelledContextCleanupDoesNotBlockTwoSeconds(t *testing.T) {
 	root := t.TempDir()
 	lock, err := lockK8sUpgradeTarget(context.Background(), root, "k8s_upgrade", upgradeClusterID)
 	if err != nil {
@@ -1864,10 +1864,10 @@ func TestK8sUpgrade_R2_M7_CancelledContextCleanupDoesNotBlockTwoSeconds(t *testi
 	}
 }
 
-// R2 M8 + M12: After key rotation within the SAME service account AND server
+// After key rotation within the SAME service account AND server
 // restart in --allow-project mode, direct k8s_operation succeeds for the rotated
 // key of the same SA, while a different SA is refused BEFORE GET /v3/operations/.
-func TestK8sUpgrade_R2_M8_M12_KeyRotationSameServiceAccountAndRestartAllowsOperationRead(t *testing.T) {
+func TestK8sUpgrade_KeyRotationSameServiceAccountAndRestartAllowsOperationRead(t *testing.T) {
 	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
 		t.Run(tool, func(t *testing.T) {
 			root := t.TempDir()
@@ -1875,6 +1875,7 @@ func TestK8sUpgrade_R2_M8_M12_KeyRotationSameServiceAccountAndRestartAllowsOpera
 			if tool == "k8s_nodepool_upgrade" {
 				idKey, idVal = "nodepool_id", upgradePoolID
 			}
+			opCreatedAt := clock.Now().UTC().Format(time.RFC3339)
 			rt := &auditUpgradeRT{
 				handle: func(r *http.Request) (*http.Response, error) {
 					switch {
@@ -1887,9 +1888,9 @@ func TestK8sUpgrade_R2_M8_M12_KeyRotationSameServiceAccountAndRestartAllowsOpera
 					case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
 						return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
 					case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-rot-1","resourceId":%q,"done":false}`, idVal)), nil
+						return jsonResp(200, fmt.Sprintf(`{"id":"op-rot-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
 					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-rot-1":
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-rot-1","resourceId":%q,"done":false}`, idVal)), nil
+						return jsonResp(200, fmt.Sprintf(`{"id":"op-rot-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
 					default:
 						return jsonResp(404, `{"message":"not found"}`), nil
 					}
@@ -1899,7 +1900,7 @@ func TestK8sUpgrade_R2_M8_M12_KeyRotationSameServiceAccountAndRestartAllowsOpera
 			// 1. Start upgrade in Process 1 under SA-1 / key-v1.
 			cfgV1 := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "key-v1", Secret: "secret-v1", ServiceAccountID: "sa-shared-1"}
 			r1 := newAuditRegistry(t, rt, root, cfgV1, true, auditProjUUID1)
-			ctx1 := WithConsentSession(context.Background(), "mcp:r2-m12-p1")
+			ctx1 := WithConsentSession(context.Background(), "mcp:rot-restart-p1")
 			prevText, _ := r1.handlers[tool](ctx1, map[string]any{idKey: idVal, "version": "v1.32.1"})
 			text, isErr := r1.handlers[tool](ctx1, map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
 			if isErr || answerStatus(text) != "upgrading" || !strings.Contains(text, "op-rot-1") {
@@ -1929,14 +1930,14 @@ func TestK8sUpgrade_R2_M8_M12_KeyRotationSameServiceAccountAndRestartAllowsOpera
 	}
 }
 
-// R2 M14: Preserve BOTH primary and cleanup failure causes (and 0 POST) on:
+// Preserve BOTH primary and cleanup failure causes (and 0 POST) on:
 // (a) cancellation after receipt creation before POST when cleanup fails;
 // (b) failed initial receipt publication (sync error) when cleanup fails.
-func TestK8sUpgrade_R2_M14_CancelBeforePostAndPublishFailurePreserveBothCauses(t *testing.T) {
+func TestK8sUpgrade_CancelBeforePostAndPublishFailurePreserveBothCauses(t *testing.T) {
 	t.Run("cancel_after_receipt_before_post_and_remove_error", func(t *testing.T) {
 		w := defaultUpgradeWorld()
 		r, _ := newUpgradeTestRegistry(t, w)
-		sessCtx := WithConsentSession(context.Background(), "mcp:r2-m14-cancel")
+		sessCtx := WithConsentSession(context.Background(), "mcp:cancel-before-post")
 		prevText, _ := r.handlers["k8s_upgrade"](sessCtx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
 		pid := previewIDOf(t, prevText)
 
@@ -1977,7 +1978,7 @@ func TestK8sUpgrade_R2_M14_CancelBeforePostAndPublishFailurePreserveBothCauses(t
 	t.Run("initial_publish_sync_error_and_remove_error", func(t *testing.T) {
 		w := defaultUpgradeWorld()
 		r, _ := newUpgradeTestRegistry(t, w)
-		ctx := WithConsentSession(context.Background(), "mcp:r2-m14-pub")
+		ctx := WithConsentSession(context.Background(), "mcp:publish-fail")
 		prevText, _ := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
 		pid := previewIDOf(t, prevText)
 
@@ -2004,9 +2005,9 @@ func TestK8sUpgrade_R2_M14_CancelBeforePostAndPublishFailurePreserveBothCauses(t
 	})
 }
 
-// R2 Additional Finding 1: Mismatched or missing id in cluster, node pool, or
+// Mismatched or missing id in cluster, node pool, or
 // parent cluster responses must be rejected before preview, POST, and success.
-func TestK8sUpgrade_R2_Add1_SnapshotIDMismatchRejected(t *testing.T) {
+func TestK8sUpgrade_SnapshotIDMismatchRejected(t *testing.T) {
 	const wrongUUID = "99999999-9999-4999-8999-999999999999"
 
 	cases := []struct {
@@ -2047,7 +2048,7 @@ func TestK8sUpgrade_R2_Add1_SnapshotIDMismatchRejected(t *testing.T) {
 			if tc.tool == "k8s_nodepool_upgrade" {
 				idKey, idVal = "nodepool_id", upgradePoolID
 			}
-			text, isErr := r.handlers[tc.tool](WithConsentSession(context.Background(), "mcp:r2-add1"), map[string]any{idKey: idVal, "version": "v1.32.1"})
+			text, isErr := r.handlers[tc.tool](WithConsentSession(context.Background(), "mcp:snap-id-check"), map[string]any{idKey: idVal, "version": "v1.32.1"})
 			if !isErr || answerReason(text) != clerrors.CodeAPIError || answerStatus(text) == "confirmation_required" {
 				t.Fatalf("%s: want API_ERROR before preview, got err=%v reason=%s %s", tc.name, isErr, answerReason(text), text)
 			}
@@ -2079,7 +2080,7 @@ func TestK8sUpgrade_R2_Add1_SnapshotIDMismatchRejected(t *testing.T) {
 		}
 		cfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "k-1", Secret: "s-1"}
 		r := newAuditRegistry(t, rt, root, cfg, false)
-		ctx := WithConsentSession(context.Background(), "mcp:r2-add1-done")
+		ctx := WithConsentSession(context.Background(), "mcp:snap-id-done")
 
 		prevText, _ := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
 		text, isErr := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
@@ -2092,9 +2093,9 @@ func TestK8sUpgrade_R2_Add1_SnapshotIDMismatchRejected(t *testing.T) {
 	})
 }
 
-// R2 Additional Finding 2 (LOW): receipt_save_error and receipt_remove_error
+// receipt_save_error and receipt_remove_error
 // must never leak the absolute home directory path in responses.
-func TestK8sUpgrade_R2_Add2_ReceiptErrorsDoNotLeakHomeDirPath(t *testing.T) {
+func TestK8sUpgrade_ReceiptErrorsDoNotLeakHomeDirPath(t *testing.T) {
 	const homeSentinel = "SECRET-HOME-DIR-MARKER-2927"
 	root := t.TempDir() + "/" + homeSentinel
 	if err := os.MkdirAll(root, 0o700); err != nil {
@@ -2105,7 +2106,7 @@ func TestK8sUpgrade_R2_Add2_ReceiptErrorsDoNotLeakHomeDirPath(t *testing.T) {
 		w := defaultUpgradeWorld()
 		w.opRuns = true
 		r := upgradeRegistryWithDir(t, w, root, "k-1")
-		ctx := WithConsentSession(context.Background(), "mcp:r2-low-save")
+		ctx := WithConsentSession(context.Background(), "mcp:receipt-save-err")
 		prevText, _ := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
 
 		var calls atomic.Int32
@@ -2135,7 +2136,7 @@ func TestK8sUpgrade_R2_Add2_ReceiptErrorsDoNotLeakHomeDirPath(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := upgradeRegistryWithDir(t, w, root2, "k-1")
-		ctx := WithConsentSession(context.Background(), "mcp:r2-low-rm")
+		ctx := WithConsentSession(context.Background(), "mcp:receipt-rm-err")
 		prevText, _ := r.handlers["k8s_upgrade"](ctx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
 
 		prevRemove := k8sUpgradeRemoveHook
@@ -2165,7 +2166,7 @@ func (s namedStaticToken) Token(context.Context) (auth.Token, error) {
 // strictly 1 POST total (both cluster and nodepool, CLI and --allow-project).
 // Also checks that outside --allow-project, a mismatched or empty projectId on
 // recovery never mutates/deletes the receipt and leaks no foreign card fields.
-func TestK8sUpgrade_R3_High1_Transient404AndProjectCheckPreserveUnknownSinglePost(t *testing.T) {
+func TestK8sUpgrade_Transient404AndProjectCheckPreserveUnknownSinglePost(t *testing.T) {
 	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
 		for _, bound := range []bool{false, true} {
 			mode := "cli"
@@ -2225,7 +2226,7 @@ func TestK8sUpgrade_R3_High1_Transient404AndProjectCheckPreserveUnknownSinglePos
 					allowed = []string{auditProjUUID1}
 				}
 				r1 := newAuditRegistry(t, rt, root, cfg, bound, allowed...)
-				ctx1 := WithConsentSession(context.Background(), "mcp:r3-h1-1")
+				ctx1 := WithConsentSession(context.Background(), "mcp:transient-404-1")
 
 				// 1. Preview + confirmed POST -> 503 ambiguous -> unknown receipt created (1 POST).
 				prevText, isErr := r1.handlers[tool](ctx1, map[string]any{idKey: idVal, "version": "v1.32.1"})
@@ -2291,7 +2292,7 @@ func TestK8sUpgrade_R3_High1_Transient404AndProjectCheckPreserveUnknownSinglePos
 				target404 = false
 				mu.Unlock()
 				r2 := newAuditRegistry(t, rt, root, cfg, bound, allowed...)
-				ctx2 := WithConsentSession(context.Background(), "mcp:r3-h1-2")
+				ctx2 := WithConsentSession(context.Background(), "mcp:transient-404-2")
 				prev2, isErr := r2.handlers[tool](ctx2, map[string]any{idKey: idVal, "version": "v1.32.1"})
 				if !isErr || answerStatus(prev2) != "confirmation_required" || rt.postCount() != 1 {
 					t.Fatalf("after restart preview: want blocked confirmation_required and 1 POST, got err=%v posts=%d %s", isErr, rt.postCount(), prev2)
@@ -2317,7 +2318,7 @@ func TestK8sUpgrade_R3_High1_Transient404AndProjectCheckPreserveUnknownSinglePos
 //
 //	refused BEFORE returning any operation data, and recommends reading the
 //	verified resource card instead.
-func TestK8sUpgrade_R3_High2_KeyRotationOperationProvenanceVerification(t *testing.T) {
+func TestK8sUpgrade_KeyRotationOperationProvenanceVerification(t *testing.T) {
 	const foreignClusterID = "99999999-9999-4999-8999-999999999999"
 	const foreignSecretErr = "SECRET-FOREIGN-OP-ERROR-2927"
 
@@ -2329,6 +2330,7 @@ func TestK8sUpgrade_R3_High2_KeyRotationOperationProvenanceVerification(t *testi
 			if spec.isPool {
 				idVal = upgradePoolID
 			}
+			opCreatedAt := clock.Now().UTC().Format(time.RFC3339)
 			rt := &auditUpgradeRT{
 				handle: func(r *http.Request) (*http.Response, error) {
 					switch {
@@ -2341,9 +2343,9 @@ func TestK8sUpgrade_R3_High2_KeyRotationOperationProvenanceVerification(t *testi
 					case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
 						return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
 					case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-legit-1","resourceId":%q,"done":false}`, idVal)), nil
+						return jsonResp(200, fmt.Sprintf(`{"id":"op-legit-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
 					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-legit-1":
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-legit-1","resourceId":%q,"done":false}`, idVal)), nil
+						return jsonResp(200, fmt.Sprintf(`{"id":"op-legit-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
 					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-foreign-1":
 						return jsonResp(200, fmt.Sprintf(`{"id":"op-foreign-1","resourceId":%q,"done":true,"error":{"code":13,"message":%q}}`, foreignClusterID, foreignSecretErr)), nil
 					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-empty-res":
@@ -2357,7 +2359,7 @@ func TestK8sUpgrade_R3_High2_KeyRotationOperationProvenanceVerification(t *testi
 			// (a) Normal start under key-v1 + key rotation to key-v2 of same SA + restart -> passes.
 			cfgV1 := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "key-v1", Secret: "secret-v1", ServiceAccountID: "sa-rot-1"}
 			r1 := newAuditRegistry(t, rt, root, cfgV1, true, auditProjUUID1)
-			ctx1 := WithConsentSession(context.Background(), "mcp:r3-h2-p1")
+			ctx1 := WithConsentSession(context.Background(), "mcp:rot-prov-p1")
 			prevText, _ := r1.handlers[tool](ctx1, map[string]any{idKey: idVal, "version": "v1.32.1"})
 			text, isErr := r1.handlers[tool](ctx1, map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
 			if isErr || answerStatus(text) != "upgrading" {
@@ -2409,7 +2411,7 @@ func TestK8sUpgrade_R3_High2_KeyRotationOperationProvenanceVerification(t *testi
 // in BOTH post-POST branches (completed operation and ambiguous POST) for BOTH
 // k8s_upgrade and k8s_nodepool_upgrade MUST preserve the receipt, return a
 // neutral diagnostic, and leak ZERO fields of the foreign card.
-func TestK8sUpgrade_R3_Medium1_PostPOSTOwnerDriftPreservesReceiptWithoutLeak(t *testing.T) {
+func TestK8sUpgrade_PostPOSTOwnerDriftPreservesReceiptWithoutLeak(t *testing.T) {
 	const (
 		foreignName        = "FOREIGN-CARD-NAME-SENTINEL"
 		foreignClusterName = "FOREIGN-PARENT-CLUSTER-SENTINEL"
@@ -2486,7 +2488,7 @@ func TestK8sUpgrade_R3_Medium1_PostPOSTOwnerDriftPreservesReceiptWithoutLeak(t *
 
 					cfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "key-m1", Secret: "sec-m1", ServiceAccountID: "sa-m1"}
 					r := newAuditRegistry(t, rt, root, cfg, false)
-					ctx := WithConsentSession(context.Background(), "mcp:r3-m1")
+					ctx := WithConsentSession(context.Background(), "mcp:post-owner-drift")
 
 					prevText, isErr := r.handlers[tool](ctx, map[string]any{idKey: idVal, "version": "v1.32.1"})
 					if !isErr || answerStatus(prevText) != "confirmation_required" {
@@ -2520,7 +2522,7 @@ func TestK8sUpgrade_R3_Medium1_PostPOSTOwnerDriftPreservesReceiptWithoutLeak(t *
 // (b) original sender is never locked out of k8s_operation by a post-POST conflict;
 // (c) k8s_operation sends GET /v3/operations/ with the admitted key's token;
 // (d) general intent and change journal record the pinned sender sa-A.
-func TestK8sUpgrade_R3_Medium2_ProfileSwitchWithinSingleCallPinsClientAndSender(t *testing.T) {
+func TestK8sUpgrade_ProfileSwitchWithinSingleCallPinsClientAndSender(t *testing.T) {
 	const (
 		tokA = "tok-A.eyJzdWIiOiJzYS1hIn0.sig"
 		tokB = "tok-B.eyJzdWIiOiJzYS1iIn0.sig"
@@ -2628,7 +2630,7 @@ func TestK8sUpgrade_R3_Medium2_ProfileSwitchWithinSingleCallPinsClientAndSender(
 			r.SetProjectPolicy(projectscope.New([]string{auditProjUUID1}))
 
 			// 1. Preview under Key A.
-			ctx := WithConsentSession(context.Background(), "mcp:r3-m2")
+			ctx := WithConsentSession(context.Background(), "mcp:profile-switch")
 			prevText, isErr := r.handlers[tool](ctx, map[string]any{idKey: idVal, "version": "v1.32.1"})
 			if !isErr || answerStatus(prevText) != "confirmation_required" {
 				t.Fatalf("preview: err=%v %s", isErr, prevText)
@@ -2652,15 +2654,19 @@ func TestK8sUpgrade_R3_Medium2_ProfileSwitchWithinSingleCallPinsClientAndSender(
 			if len(gotPostAuths) != 1 || gotPostAuths[0] != "Bearer "+tokA {
 				t.Fatalf("POST must use pinned admission token A, got %v", gotPostAuths)
 			}
+			sentSub := jwtSub(strings.TrimPrefix(gotPostAuths[0], "Bearer "))
+			if sentSub != "sa-a" {
+				t.Fatalf("expected sent bearer token sub=sa-a, got %q", sentSub)
+			}
 			rec, found, err := loadK8sUpgradeReceipt(root, tool, idVal)
-			if err != nil || !found || rec.Key == nil || rec.Key.ServiceAccountID != "sa-A" {
-				t.Fatalf("receipt must record pinned sender sa-A: found=%v rec=%+v err=%v", found, rec, err)
+			if err != nil || !found || rec.Key == nil || rec.Key.ServiceAccountID != sentSub {
+				t.Fatalf("receipt must record verified sent token sub %q: found=%v rec=%+v err=%v", sentSub, found, rec, err)
 			}
 			mu.Lock()
 			gotIntentSenders := slices.Clone(intentSendersAtPost)
 			mu.Unlock()
-			if len(gotIntentSenders) == 0 || !slices.Contains(gotIntentSenders, "sa-A") || slices.Contains(gotIntentSenders, "sa-B") {
-				t.Fatalf("general intent during POST must record pinned sender sa-A, got %v", gotIntentSenders)
+			if len(gotIntentSenders) == 0 || !slices.Contains(gotIntentSenders, sentSub) || slices.Contains(gotIntentSenders, "sa-B") || slices.Contains(gotIntentSenders, "sa-b") {
+				t.Fatalf("general intent during POST must record verified sent token sub %q, got %v", sentSub, gotIntentSenders)
 			}
 			journalLines, jErr := history.ReadAll(history.DirOf(intent.Dir(root)), nil)
 			if jErr != nil || len(journalLines.Lines) == 0 {
@@ -2672,8 +2678,8 @@ func TestK8sUpgrade_R3_Medium2_ProfileSwitchWithinSingleCallPinsClientAndSender(
 					continue
 				}
 				matched++
-				if ln.Key == nil || ln.Key.ServiceAccountID != "sa-A" {
-					t.Fatalf("journal must attribute %s to pinned sender sa-A (not sa-B), got %+v", tool, ln.Key)
+				if ln.Key == nil || ln.Key.ServiceAccountID != sentSub {
+					t.Fatalf("journal must attribute %s to verified sent token sub %q (not sa-B), got %+v", tool, sentSub, ln.Key)
 				}
 			}
 			if matched == 0 {
@@ -2713,7 +2719,7 @@ func TestK8sUpgrade_R3_Medium2_ProfileSwitchWithinSingleCallPinsClientAndSender(
 // created parent directory bottom-up up to the existing ancestor, and a sync
 // failure on any newly created ancestor aborts BEFORE POST (including on retry
 // while the failure persists).
-func TestK8sUpgrade_R3_Medium3_FirstReceiptSyncsNewlyCreatedParentsToExistingAncestor(t *testing.T) {
+func TestK8sUpgrade_FirstReceiptSyncsNewlyCreatedParentsToExistingAncestor(t *testing.T) {
 	t.Run("syncs_all_new_parents_and_existing_ancestor", func(t *testing.T) {
 		root := t.TempDir()
 		var synced []string
@@ -2807,7 +2813,7 @@ func TestK8sUpgrade_R3_Medium3_FirstReceiptSyncsNewlyCreatedParentsToExistingAnc
 // k8sUpgradeReview must distinguish "no new request sent, earlier upgrade
 // accepted" from "nothing was sent to the cloud", and include next_tool to the
 // verified resource card.
-func TestK8sUpgrade_R3_Low_ObservedAcceptanceReceiptWriteErrorDistinguishesAndGuidesCard(t *testing.T) {
+func TestK8sUpgrade_ObservedAcceptanceReceiptWriteErrorDistinguishesAndGuidesCard(t *testing.T) {
 	root := t.TempDir()
 	w := defaultUpgradeWorld()
 	w.postStatus = http.StatusServiceUnavailable
@@ -3236,6 +3242,7 @@ func TestK8sUpgrade_EnvKeyRotationResolvesIAMSubject(t *testing.T) {
 			if spec.isPool {
 				idVal = upgradePoolID
 			}
+			opCreatedAt := clock.Now().UTC().Format(time.RFC3339)
 			rt := &auditUpgradeRT{
 				handle: func(r *http.Request) (*http.Response, error) {
 					switch {
@@ -3248,9 +3255,9 @@ func TestK8sUpgrade_EnvKeyRotationResolvesIAMSubject(t *testing.T) {
 					case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
 						return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
 					case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-env-rot-1","resourceId":%q,"done":false}`, idVal)), nil
+						return jsonResp(200, fmt.Sprintf(`{"id":"op-env-rot-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
 					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-env-rot-1":
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-env-rot-1","resourceId":%q,"done":false}`, idVal)), nil
+						return jsonResp(200, fmt.Sprintf(`{"id":"op-env-rot-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
 					default:
 						return jsonResp(404, `{"message":"not found"}`), nil
 					}
@@ -3327,6 +3334,534 @@ func TestK8sUpgrade_EnvKeyRotationResolvesIAMSubject(t *testing.T) {
 			_ = json.Unmarshal([]byte(opaqueUpg), &qm)
 			if qm["read_tool"] != spec.readTool || qm["next_tool"] != spec.readTool {
 				t.Fatalf("unprovable rotated env key refusal must guide verified card %s: %s", spec.readTool, opaqueUpg)
+			}
+		})
+	}
+}
+
+// Unified operation-attempt provenance verification across all four paths:
+// (1) primary POST, (2) primary GET/wait, (3) recovery after restart, and
+// (4) k8s_operation (both bound and unbound).
+// Contradictory timestamps before and after restart, as well as two operations
+// of the same resource with missing or close timestamps (both in-progress and
+// terminal), must preserve the receipt, send 0 extra POSTs, leak no foreign
+// operation fields, and guide the operator to the verified resource card.
+func TestK8sUpgrade_UnifiedOperationProvenanceAllFourPaths(t *testing.T) {
+	const (
+		postStaleSecret = "STALE-POST-OP-SECRET-ERR"
+		getStaleSecret  = "STALE-GET-OP-SECRET-ERR"
+		noTsRunSecret   = "TIMESTAMPLESS-RUNNING-OP"
+		noTsFailSecret  = "TIMESTAMPLESS-FAILED-OP-SECRET"
+		closeTsSecret   = "CLOSE-TIMESTAMP-OP-SECRET"
+	)
+
+	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
+		t.Run(tool, func(t *testing.T) {
+			spec, _ := k8sUpgradeTargetOf(tool)
+			idKey, idVal := spec.idArg, upgradeClusterID
+			if spec.isPool {
+				idVal = upgradePoolID
+			}
+			baseNow := time.Date(2026, 12, 10, 18, 0, 0, 0, time.UTC)
+			prevClock := clock.Now
+			clock.Now = func() time.Time { return baseNow }
+			t.Cleanup(func() { clock.Now = prevClock })
+
+			curCreated := baseNow.Format(time.RFC3339)
+			oldCreated := baseNow.Add(-10 * time.Minute).Format(time.RFC3339)
+			closeCreated := baseNow.Add(5 * time.Second).Format(time.RFC3339)
+
+			// (A) Primary POST returning a predating operation (both terminal error
+			//     and in-progress) must NOT delete the receipt or store the stale
+			//     operation ID; it must preserve an unknown receipt, leak no error
+			//     text, direct to the verified card, and keep 0 extra POSTs on retry.
+			for _, postDone := range []bool{true, false} {
+				name := "primary_post_predating_running"
+				if postDone {
+					name = "primary_post_predating_terminal_error"
+				}
+				t.Run(name, func(t *testing.T) {
+					root := t.TempDir()
+					rt := &auditUpgradeRT{
+						handle: func(r *http.Request) (*http.Response, error) {
+							switch {
+							case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+upgradeClusterID:
+								ver := "v1.31.4"
+								if spec.isPool {
+									ver = "v1.32.1"
+								}
+								return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"c1","status":"OBJECT_STATUS_RUNNING","projectId":%q,"controlPlane":{"version":%q},"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradeClusterID, auditProjUUID1, ver)), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
+								return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
+							case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
+								if postDone {
+									return jsonResp(200, fmt.Sprintf(`{"id":"op-stale-post","resourceId":%q,"done":true,"createdAt":%q,"updatedAt":%q,"error":{"code":13,"message":%q}}`, idVal, oldCreated, oldCreated, postStaleSecret)), nil
+								}
+								return jsonResp(200, fmt.Sprintf(`{"id":"op-stale-post","resourceId":%q,"done":false,"createdAt":%q}`, idVal, oldCreated)), nil
+							default:
+								return jsonResp(404, `{"message":"not found"}`), nil
+							}
+						},
+					}
+					cfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "k-post", Secret: "s-post", ServiceAccountID: "sa-post"}
+					r := newAuditRegistry(t, rt, root, cfg, true, auditProjUUID1)
+					ctx := WithConsentSession(context.Background(), "mcp:prov-post")
+					prevText, _ := r.handlers[tool](ctx, map[string]any{idKey: idVal, "version": "v1.32.1"})
+					out, isErr := r.handlers[tool](ctx, map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
+					if !isErr || rt.postCount() != 1 {
+						t.Fatalf("predating POST must fail with 1 POST: err=%v posts=%d %s", isErr, rt.postCount(), out)
+					}
+					if strings.Contains(out, postStaleSecret) {
+						t.Fatalf("predating POST leaked foreign error %q: %s", postStaleSecret, out)
+					}
+					var m map[string]any
+					_ = json.Unmarshal([]byte(out), &m)
+					if m["read_tool"] != spec.readTool || m["next_tool"] != spec.readTool {
+						t.Fatalf("predating POST must guide verified card %s: %s", spec.readTool, out)
+					}
+					rec, found, err := loadK8sUpgradeReceipt(root, tool, idVal)
+					if err != nil || !found || rec.State != k8sUpgradeReceiptUnknown || rec.OperationID != "" {
+						t.Fatalf("predating POST must preserve unknown receipt without op ID: found=%v rec=%+v err=%v", found, rec, err)
+					}
+					// Follow-up retry after restart sends 0 extra POSTs.
+					r2 := newAuditRegistry(t, rt, root, cfg, true, auditProjUUID1)
+					retryOut, retryErr := r2.handlers[tool](WithConsentSession(context.Background(), "mcp:prov-post-retry"), map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true})
+					if !retryErr || answerStatus(retryOut) != "confirmation_required" || rt.postCount() != 1 {
+						t.Fatalf("retry after predating POST must stay blocked with 0 extra POSTs: err=%v posts=%d %s", retryErr, rt.postCount(), retryOut)
+					}
+				})
+			}
+
+			// (B) Contradictory timestamp on primary GET (before restart), recovery
+			//     after restart, and k8s_operation (bound & unbound) MUST all refuse
+			//     identically, preserve the receipt, leak nothing, and guide to card.
+			for _, tc := range []struct {
+				name      string
+				getOpJSON string
+			}{
+				{
+					"predating_terminal_error",
+					fmt.Sprintf(`{"id":"op-cur-get","resourceId":%q,"done":true,"createdAt":%q,"updatedAt":%q,"error":{"code":13,"message":%q}}`, idVal, oldCreated, oldCreated, getStaleSecret),
+				},
+				{
+					"close_shifted_createdAt_terminal_error",
+					fmt.Sprintf(`{"id":"op-cur-get","resourceId":%q,"done":true,"createdAt":%q,"updatedAt":%q,"error":{"code":13,"message":%q}}`, idVal, closeCreated, closeCreated, getStaleSecret),
+				},
+				{
+					"missing_createdAt_terminal_error",
+					fmt.Sprintf(`{"id":"op-cur-get","resourceId":%q,"done":true,"error":{"code":13,"message":%q}}`, idVal, getStaleSecret),
+				},
+				{
+					"close_shifted_createdAt_running",
+					fmt.Sprintf(`{"id":"op-cur-get","resourceId":%q,"done":false,"createdAt":%q}`, idVal, closeCreated),
+				},
+			} {
+				t.Run("same_attempt_get_vs_restart/"+tc.name, func(t *testing.T) {
+					root := t.TempDir()
+					rt := &auditUpgradeRT{
+						handle: func(r *http.Request) (*http.Response, error) {
+							switch {
+							case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+upgradeClusterID:
+								ver := "v1.31.4"
+								if spec.isPool {
+									ver = "v1.32.1"
+								}
+								return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"c1","status":"OBJECT_STATUS_RUNNING","projectId":%q,"controlPlane":{"version":%q},"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradeClusterID, auditProjUUID1, ver)), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
+								return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
+							case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
+								return jsonResp(200, fmt.Sprintf(`{"id":"op-cur-get","resourceId":%q,"done":false,"createdAt":%q}`, idVal, curCreated)), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-cur-get":
+								return jsonResp(200, tc.getOpJSON), nil
+							default:
+								return jsonResp(404, `{"message":"not found"}`), nil
+							}
+						},
+					}
+					cfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "k-get", Secret: "s-get", ServiceAccountID: "sa-get"}
+					r1 := newAuditRegistry(t, rt, root, cfg, true, auditProjUUID1)
+					ctx1 := WithConsentSession(context.Background(), "mcp:prov-get-1")
+					prevText, _ := r1.handlers[tool](ctx1, map[string]any{idKey: idVal, "version": "v1.32.1"})
+
+					// 1. Primary GET inside the same call (before restart).
+					out1, err1 := r1.handlers[tool](ctx1, map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
+					if !err1 || answerReason(out1) != clerrors.CodeConfigInvalid || rt.postCount() != 1 {
+						t.Fatalf("primary GET %s: want CONFIG_INVALID and 1 POST, got err=%v posts=%d %s", tc.name, err1, rt.postCount(), out1)
+					}
+					if strings.Contains(out1, getStaleSecret) {
+						t.Fatalf("primary GET %s leaked foreign error: %s", tc.name, out1)
+					}
+					var m1 map[string]any
+					_ = json.Unmarshal([]byte(out1), &m1)
+					if m1["read_tool"] != spec.readTool || m1["next_tool"] != spec.readTool {
+						t.Fatalf("primary GET %s must guide verified card %s: %s", tc.name, spec.readTool, out1)
+					}
+					if _, found, err := loadK8sUpgradeReceipt(root, tool, idVal); err != nil || !found {
+						t.Fatalf("primary GET %s must preserve receipt: found=%v err=%v", tc.name, found, err)
+					}
+
+					// 2. Recovery after restart produces the same refusal, receipt preserved, 0 extra POSTs.
+					r2 := newAuditRegistry(t, rt, root, cfg, true, auditProjUUID1)
+					out2, err2 := r2.handlers[tool](WithConsentSession(context.Background(), "mcp:prov-get-2"), map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true})
+					if !err2 || answerStatus(out2) != "confirmation_required" || rt.postCount() != 1 {
+						t.Fatalf("restart recovery %s: want blocked confirmation_required and 0 extra POSTs, got err=%v posts=%d %s", tc.name, err2, rt.postCount(), out2)
+					}
+					if strings.Contains(out2, getStaleSecret) {
+						t.Fatalf("restart recovery %s leaked foreign error: %s", tc.name, out2)
+					}
+					var m2 map[string]any
+					_ = json.Unmarshal([]byte(out2), &m2)
+					if m2["read_tool"] != spec.readTool || m2["next_tool"] != spec.readTool {
+						t.Fatalf("restart recovery %s must guide verified card %s: %s", tc.name, spec.readTool, out2)
+					}
+					if _, found, err := loadK8sUpgradeReceipt(root, tool, idVal); err != nil || !found {
+						t.Fatalf("restart recovery %s must preserve receipt: found=%v err=%v", tc.name, found, err)
+					}
+
+					// 3. Direct k8s_operation (both bound and unbound) refuses identically without leaking fields.
+					for _, bound := range []bool{true, false} {
+						var allowed []string
+						if bound {
+							allowed = []string{auditProjUUID1}
+						}
+						rOp := newAuditRegistry(t, rt, root, cfg, bound, allowed...)
+						opOut, opErr := rOp.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-cur-get"})
+						if !opErr || answerReason(opOut) != clerrors.CodeConfigInvalid {
+							t.Fatalf("k8s_operation (bound=%v) %s: want CONFIG_INVALID, got err=%v %s", bound, tc.name, opErr, opOut)
+						}
+						if strings.Contains(opOut, getStaleSecret) || strings.Contains(opOut, closeCreated) || strings.Contains(opOut, oldCreated) {
+							t.Fatalf("k8s_operation (bound=%v) %s leaked foreign op fields: %s", bound, tc.name, opOut)
+						}
+						var om map[string]any
+						_ = json.Unmarshal([]byte(opOut), &om)
+						if om["read_tool"] != spec.readTool || om["next_tool"] != spec.readTool {
+							t.Fatalf("k8s_operation (bound=%v) %s must guide verified card %s: %s", bound, tc.name, spec.readTool, opOut)
+						}
+					}
+				})
+			}
+
+			// (C) Two operations of the SAME resource after key rotation + restart:
+			//     missing timestamps (BOTH in-progress done=false AND terminal done=true)
+			//     and close timestamps (+5s inside clock skew, BOTH done=false AND done=true)
+			//     MUST be refused in BOTH upgrade recovery AND k8s_operation, preserving
+			//     the receipt, sending 0 extra POSTs, and leaking no foreign op fields.
+			t.Run("rotated_two_ops_same_resource_missing_or_close_timestamps", func(t *testing.T) {
+				root := t.TempDir()
+				rt := &auditUpgradeRT{
+					handle: func(r *http.Request) (*http.Response, error) {
+						switch {
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+upgradeClusterID:
+							ver := "v1.31.4"
+							if spec.isPool {
+								ver = "v1.32.1"
+							}
+							return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"c1","status":"OBJECT_STATUS_RUNNING","projectId":%q,"controlPlane":{"version":%q},"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradeClusterID, auditProjUUID1, ver)), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
+							return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
+						case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
+							return jsonResp(200, fmt.Sprintf(`{"id":"op-primary-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, curCreated)), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-primary-1":
+							return jsonResp(200, fmt.Sprintf(`{"id":"op-primary-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, curCreated)), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-nots-running":
+							return jsonResp(200, fmt.Sprintf(`{"id":"op-nots-running","resourceId":%q,"done":false,"updatedAt":%q}`, idVal, curCreated)), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-nots-failed":
+							return jsonResp(200, fmt.Sprintf(`{"id":"op-nots-failed","resourceId":%q,"done":true,"error":{"code":13,"message":%q}}`, idVal, noTsFailSecret)), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-close-running":
+							return jsonResp(200, fmt.Sprintf(`{"id":"op-close-running","resourceId":%q,"done":false,"createdAt":%q}`, idVal, closeCreated)), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-close-failed":
+							return jsonResp(200, fmt.Sprintf(`{"id":"op-close-failed","resourceId":%q,"done":true,"createdAt":%q,"updatedAt":%q,"error":{"code":13,"message":%q}}`, idVal, closeCreated, closeCreated, closeTsSecret)), nil
+						default:
+							return jsonResp(404, `{"message":"not found"}`), nil
+						}
+					},
+				}
+
+				cfgV1 := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "key-rot-v1", Secret: "sec-rot-v1", ServiceAccountID: "sa-rot-shared"}
+				r1 := newAuditRegistry(t, rt, root, cfgV1, true, auditProjUUID1)
+				ctx1 := WithConsentSession(context.Background(), "mcp:rot-two-ops")
+				prevText, _ := r1.handlers[tool](ctx1, map[string]any{idKey: idVal, "version": "v1.32.1"})
+				startOut, startErr := r1.handlers[tool](ctx1, map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
+				if startErr || answerStatus(startOut) != "upgrading" || rt.postCount() != 1 {
+					t.Fatalf("start under v1: err=%v posts=%d %s", startErr, rt.postCount(), startOut)
+				}
+				origRec, found, err := loadK8sUpgradeReceipt(root, tool, idVal)
+				if err != nil || !found {
+					t.Fatalf("load receipt: found=%v err=%v", found, err)
+				}
+
+				cfgV2 := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "key-rot-v2", Secret: "sec-rot-v2", ServiceAccountID: "sa-rot-shared"}
+				for _, tc := range []struct {
+					name            string
+					opID            string
+					clearOpCreated  bool
+					forbiddenMarker string
+				}{
+					{"missing_ts_in_progress", "op-nots-running", true, noTsRunSecret},
+					{"missing_ts_terminal_failure", "op-nots-failed", true, noTsFailSecret},
+					{"close_ts_in_progress", "op-close-running", false, closeCreated},
+					{"close_ts_terminal_failure", "op-close-failed", false, closeTsSecret},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						recCopy := *origRec
+						recCopy.OperationID = tc.opID
+						if tc.clearOpCreated {
+							recCopy.OperationCreatedAt = ""
+						}
+						if err := saveK8sUpgradeReceipt(root, recCopy); err != nil {
+							t.Fatal(err)
+						}
+						r2 := newAuditRegistry(t, rt, root, cfgV2, true, auditProjUUID1)
+
+						// Upgrade recovery refuses, preserves receipt, 0 extra POSTs, guides card.
+						upgOut, upgErr := r2.handlers[tool](WithConsentSession(context.Background(), "mcp:rot-"+tc.name), map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true})
+						if !upgErr || answerStatus(upgOut) != "confirmation_required" || rt.postCount() != 1 {
+							t.Fatalf("%s recovery: want blocked confirmation_required and 1 POST, got err=%v posts=%d %s", tc.name, upgErr, rt.postCount(), upgOut)
+						}
+						if strings.Contains(upgOut, tc.forbiddenMarker) {
+							t.Fatalf("%s recovery leaked foreign op marker %q: %s", tc.name, tc.forbiddenMarker, upgOut)
+						}
+						var um map[string]any
+						_ = json.Unmarshal([]byte(upgOut), &um)
+						if um["read_tool"] != spec.readTool || um["next_tool"] != spec.readTool {
+							t.Fatalf("%s recovery must guide verified card %s: %s", tc.name, spec.readTool, upgOut)
+						}
+						if _, found, err := loadK8sUpgradeReceipt(root, tool, idVal); err != nil || !found {
+							t.Fatalf("%s recovery must preserve receipt: found=%v err=%v", tc.name, found, err)
+						}
+
+						// k8s_operation (both bound and unbound) ALSO refuses, even for in-progress done=false!
+						for _, bound := range []bool{true, false} {
+							var allowed []string
+							if bound {
+								allowed = []string{auditProjUUID1}
+							}
+							rOp := newAuditRegistry(t, rt, root, cfgV2, bound, allowed...)
+							opOut, opErr := rOp.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": tc.opID})
+							if !opErr || answerReason(opOut) != clerrors.CodeConfigInvalid {
+								t.Fatalf("%s k8s_operation (bound=%v): want CONFIG_INVALID, got err=%v %s", tc.name, bound, opErr, opOut)
+							}
+							if strings.Contains(opOut, tc.forbiddenMarker) || strings.Contains(opOut, `"done"`) {
+								t.Fatalf("%s k8s_operation (bound=%v) leaked foreign op fields: %s", tc.name, bound, opOut)
+							}
+							var om map[string]any
+							_ = json.Unmarshal([]byte(opOut), &om)
+							if om["read_tool"] != spec.readTool || om["next_tool"] != spec.readTool {
+								t.Fatalf("%s k8s_operation (bound=%v) must guide verified card %s: %s", tc.name, bound, spec.readTool, opOut)
+							}
+						}
+					})
+				}
+
+				// Restoring genuine receipt with matching timestamp passes under rotated key.
+				if err := saveK8sUpgradeReceipt(root, *origRec); err != nil {
+					t.Fatal(err)
+				}
+				rGood := newAuditRegistry(t, rt, root, cfgV2, true, auditProjUUID1)
+				okOp, okErr := rGood.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-primary-1"})
+				if okErr || !strings.Contains(okOp, "op-primary-1") {
+					t.Fatalf("genuine op-primary-1 after key rotation must succeed: err=%v %s", okErr, okOp)
+				}
+			})
+		})
+	}
+}
+
+// Profile ServiceAccountID vs actual IAM token `sub` consistency:
+// (a) Positive: when Config.ServiceAccountID agrees with the token's `sub`
+//
+//	(exact or differing only by case), the sent bearer token's `sub`, the
+//	dedicated upgrade receipt, the general intent, and the change journal all
+//	record the exact same verified subject;
+//
+// (b) Negative: when Config.ServiceAccountID contradicts the token's `sub`,
+//
+//	both preview and confirmed upgrade calls (bound and unbound) are refused
+//	with CONFIG_INVALID BEFORE POST (0 POSTs, 0 receipts), and k8s_operation
+//	is refused before GET /v3/operations/.
+func TestK8sUpgrade_ProfileSubjectConsistencyWithTokenSub(t *testing.T) {
+	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
+		t.Run(tool, func(t *testing.T) {
+			spec, _ := k8sUpgradeTargetOf(tool)
+			idKey, idVal := spec.idArg, upgradeClusterID
+			if spec.isPool {
+				idVal = upgradePoolID
+			}
+			opCreatedAt := clock.Now().UTC().Format(time.RFC3339)
+
+			// (a) Positive: exact and case-normalized profile SA vs token sub, bound & unbound.
+			for _, tc := range []struct {
+				name      string
+				profileSA string
+				tokenSub  string
+				bound     bool
+			}{
+				{"exact_bound", "sa-verified-1", "sa-verified-1", true},
+				{"case_normalized_bound", "SA-Verified-1", "sa-verified-1", true},
+				{"case_normalized_unbound", "SA-Verified-1", "sa-verified-1", false},
+			} {
+				t.Run("positive_"+tc.name, func(t *testing.T) {
+					root := t.TempDir()
+					var mu sync.Mutex
+					var postAuths []string
+					var intentSendersAtPost []string
+					rt := &auditUpgradeRT{
+						handle: func(r *http.Request) (*http.Response, error) {
+							if r.Method == http.MethodPost {
+								mu.Lock()
+								postAuths = append(postAuths, r.Header.Get("Authorization"))
+								for _, in := range intent.Pending(intent.Dir(root)) {
+									if in.Tool == tool && in.Key != nil {
+										intentSendersAtPost = append(intentSendersAtPost, in.Key.ServiceAccountID)
+									}
+								}
+								mu.Unlock()
+							}
+							switch {
+							case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+upgradeClusterID:
+								ver := "v1.31.4"
+								if spec.isPool {
+									ver = "v1.32.1"
+								}
+								return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"c1","status":"OBJECT_STATUS_RUNNING","projectId":%q,"controlPlane":{"version":%q},"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradeClusterID, auditProjUUID1, ver)), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
+								return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
+							case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
+								return jsonResp(200, fmt.Sprintf(`{"id":"op-sub-ok","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-sub-ok":
+								return jsonResp(200, fmt.Sprintf(`{"id":"op-sub-ok","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
+							default:
+								return jsonResp(404, `{"message":"not found"}`), nil
+							}
+						},
+					}
+					cfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "key-sub-1", Secret: "sec-sub-1", ServiceAccountID: tc.profileSA}
+					var allowed []string
+					if tc.bound {
+						allowed = []string{auditProjUUID1}
+					}
+					r := newAuditRegistryWithAuth(t, rt, root, cfg, auditTokenForSub(tc.tokenSub), tc.bound, allowed...)
+					ctx := WithConsentSession(context.Background(), "mcp:sub-ok-"+tc.name)
+					prevText, prevErr := r.handlers[tool](ctx, map[string]any{idKey: idVal, "version": "v1.32.1"})
+					if !prevErr || answerStatus(prevText) != "confirmation_required" {
+						t.Fatalf("preview: err=%v %s", prevErr, prevText)
+					}
+					out, isErr := r.handlers[tool](ctx, map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
+					if isErr || answerStatus(out) != "upgrading" {
+						t.Fatalf("upgrade: err=%v %s", isErr, out)
+					}
+
+					mu.Lock()
+					gotAuths := slices.Clone(postAuths)
+					gotIntents := slices.Clone(intentSendersAtPost)
+					mu.Unlock()
+					if len(gotAuths) != 1 {
+						t.Fatalf("expected 1 POST Authorization header, got %v", gotAuths)
+					}
+					sentSub := jwtSub(strings.TrimPrefix(gotAuths[0], "Bearer "))
+					if sentSub != tc.tokenSub {
+						t.Fatalf("sent bearer sub=%q, want %q", sentSub, tc.tokenSub)
+					}
+					// 1. Dedicated receipt matches sentSub literally.
+					rec, found, err := loadK8sUpgradeReceipt(root, tool, idVal)
+					if err != nil || !found || rec.Key == nil || rec.Key.ServiceAccountID != sentSub {
+						t.Fatalf("dedicated receipt SA mismatch: want %q, found=%v rec=%+v err=%v", sentSub, found, rec, err)
+					}
+					// 2. General intent matches sentSub literally.
+					if len(gotIntents) == 0 || !slices.Contains(gotIntents, sentSub) {
+						t.Fatalf("general intent SA mismatch: want %q, got %v", sentSub, gotIntents)
+					}
+					for _, s := range gotIntents {
+						if s != sentSub {
+							t.Fatalf("general intent recorded mismatched SA %q, want %q", s, sentSub)
+						}
+					}
+					// 3. Change journal matches sentSub literally.
+					jLines, jErr := history.ReadAll(history.DirOf(intent.Dir(root)), nil)
+					if jErr != nil {
+						t.Fatalf("read journal: %v", jErr)
+					}
+					matched := 0
+					for _, ln := range jLines.Lines {
+						if ln.Tool != tool {
+							continue
+						}
+						matched++
+						if ln.Key == nil || ln.Key.ServiceAccountID != sentSub {
+							t.Fatalf("journal SA mismatch: want %q, got %+v", sentSub, ln.Key)
+						}
+					}
+					if matched == 0 {
+						t.Fatalf("no journal line recorded for %s", tool)
+					}
+				})
+			}
+
+			// (b) Negative: contradictory profile (Config.ServiceAccountID != token sub)
+			//     MUST refuse BEFORE POST (0 POSTs, 0 receipts) in both bound and unbound
+			//     modes, and refuse k8s_operation BEFORE GET /v3/operations/.
+			for _, bound := range []bool{true, false} {
+				name := "negative_contradictory_unbound"
+				if bound {
+					name = "negative_contradictory_bound"
+				}
+				t.Run(name, func(t *testing.T) {
+					root := t.TempDir()
+					rt := &auditUpgradeRT{
+						handle: func(r *http.Request) (*http.Response, error) {
+							switch {
+							case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+upgradeClusterID:
+								ver := "v1.31.4"
+								if spec.isPool {
+									ver = "v1.32.1"
+								}
+								return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"c1","status":"OBJECT_STATUS_RUNNING","projectId":%q,"controlPlane":{"version":%q},"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradeClusterID, auditProjUUID1, ver)), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
+								return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
+							case r.Method == http.MethodPost:
+								t.Fatalf("contradictory profile must NEVER send POST (%s)", r.URL.Path)
+								return jsonResp(500, `{}`), nil
+							case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v3/operations/"):
+								t.Fatalf("contradictory profile must NEVER send GET %s", r.URL.Path)
+								return jsonResp(500, `{}`), nil
+							default:
+								return jsonResp(404, `{"message":"not found"}`), nil
+							}
+						},
+					}
+					cfgBad := config.Config{
+						ProjectID:        auditProjUUID1,
+						Region:           "ru.AZ-1",
+						KeyID:            "key-bad-profile",
+						Secret:           "sec-bad-profile",
+						ServiceAccountID: "sa-stale-profile",
+					}
+					var allowed []string
+					if bound {
+						allowed = []string{auditProjUUID1}
+					}
+					rBad := newAuditRegistryWithAuth(t, rt, root, cfgBad, auditTokenForSub("sa-actual-token"), bound, allowed...)
+					ctx := WithConsentSession(context.Background(), "mcp:bad-profile")
+
+					// Preview refused before POST.
+					prevOut, prevErr := rBad.handlers[tool](ctx, map[string]any{idKey: idVal, "version": "v1.32.1"})
+					if !prevErr || answerReason(prevOut) != clerrors.CodeConfigInvalid || rt.postCount() != 0 {
+						t.Fatalf("contradictory profile preview: want CONFIG_INVALID and 0 POST, got err=%v posts=%d %s", prevErr, rt.postCount(), prevOut)
+					}
+					// Confirmed call refused before POST and writes no receipt.
+					confOut, confErr := rBad.handlers[tool](ctx, map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true})
+					if !confErr || answerReason(confOut) != clerrors.CodeConfigInvalid || rt.postCount() != 0 {
+						t.Fatalf("contradictory profile confirmed: want CONFIG_INVALID and 0 POST, got err=%v posts=%d %s", confErr, rt.postCount(), confOut)
+					}
+					if _, found, err := loadK8sUpgradeReceipt(root, tool, idVal); err != nil || found {
+						t.Fatalf("contradictory profile must not write receipt: found=%v err=%v", found, err)
+					}
+					// k8s_operation also refused before GET /v3/operations/.
+					opOut, opErr := rBad.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-any"})
+					if !opErr || answerReason(opOut) != clerrors.CodeConfigInvalid {
+						t.Fatalf("contradictory profile k8s_operation: want CONFIG_INVALID, got err=%v %s", opErr, opOut)
+					}
+				})
 			}
 		})
 	}

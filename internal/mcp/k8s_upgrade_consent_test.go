@@ -129,7 +129,7 @@ func decodeToolResult(t *testing.T, resp map[string]any) (map[string]any, bool) 
 	return m, isErr
 }
 
-// HIGH-1 (stdio): Both k8s_upgrade and k8s_nodepool_upgrade require the exact
+// Stdio MCP consent: Both k8s_upgrade and k8s_nodepool_upgrade require the exact
 // one-use preview_id returned to the client. Lost preview response (missing
 // preview_id), bogus preview_id, or mismatched target version must all send 0 POST.
 // Only confirming with the received preview_id sends exactly 1 POST.
@@ -231,7 +231,7 @@ func TestMCPStdio_K8sUpgradeRequiresDeliveredPreviewID(t *testing.T) {
 	}
 }
 
-// HIGH-1 (HTTP): Both k8s_upgrade and k8s_nodepool_upgrade require a session AND
+// HTTP MCP consent: Both k8s_upgrade and k8s_nodepool_upgrade require a session AND
 // the exact one-use preview_id returned to that session. Stateless calls, lost
 // responses (missing preview_id), forged preview_id, and Session A's preview_id
 // presented by Session B must all send 0 POST. Only Session A presenting its own

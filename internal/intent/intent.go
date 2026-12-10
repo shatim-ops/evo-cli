@@ -209,7 +209,7 @@ func (in Intent) SameMaker(cur *state.Maker, fingerprint string) bool {
 		return false
 	}
 	if in.Key.ServiceAccountID != "" && cur.ServiceAccountID != "" {
-		return in.Key.ServiceAccountID == cur.ServiceAccountID
+		return strings.EqualFold(strings.TrimSpace(in.Key.ServiceAccountID), strings.TrimSpace(cur.ServiceAccountID))
 	}
 	return fingerprint != "" && in.KeyFingerprint == fingerprint
 }
@@ -219,7 +219,7 @@ func (in Intent) SameMaker(cur *state.Maker, fingerprint string) bool {
 // account information available at the time.
 func (in Intent) DifferentMaker(cur *state.Maker, fingerprint string) bool {
 	if in.Key != nil && cur != nil && in.Key.ServiceAccountID != "" && cur.ServiceAccountID != "" {
-		return in.Key.ServiceAccountID != cur.ServiceAccountID
+		return !strings.EqualFold(strings.TrimSpace(in.Key.ServiceAccountID), strings.TrimSpace(cur.ServiceAccountID))
 	}
 	if in.KeyFingerprint != "" && fingerprint != "" {
 		return in.KeyFingerprint != fingerprint

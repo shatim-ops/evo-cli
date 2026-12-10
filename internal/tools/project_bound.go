@@ -1028,7 +1028,7 @@ var (
 						tool:               owner.tool,
 						attemptStartedAt:   owner.attemptStartedAt,
 						operationCreatedAt: owner.operationCreatedAt,
-						rotatedKey:         owner.rotatedKey,
+						rotatedKey:         owner.rotatedKey || (owner.fingerprint != "" && makerFingerprint(eng) != owner.fingerprint),
 					}
 				}
 				return nil
@@ -1196,11 +1196,14 @@ func (o operationOwner) matchesContext(ctx context.Context, eng *engine.Engine, 
 		return false
 	}
 	cur := pinnedMaker(ctx, eng)
-	if resolveIAM && o.saID != "" && (cur == nil || cur.ServiceAccountID == "") {
+	if resolveIAM && o.saID != "" {
+		if _, err := resolveIAMSubjectChecked(ctx, eng); stderrors.Is(err, errProfileSubjectMismatch) {
+			return false
+		}
 		cur, _ = effectiveMaker(ctx, eng)
 	}
 	if o.saID != "" && cur != nil && cur.ServiceAccountID != "" {
-		return o.saID == cur.ServiceAccountID
+		return sameServiceAccountID(o.saID, cur.ServiceAccountID)
 	}
 	return o.fingerprint != "" && makerFingerprint(eng) == o.fingerprint
 }
@@ -1216,7 +1219,7 @@ func (o operationOwner) samePrincipal(other operationOwner) bool {
 		return false
 	}
 	if o.saID != "" && other.saID != "" {
-		return o.saID == other.saID
+		return sameServiceAccountID(o.saID, other.saID)
 	}
 	return o.fingerprint != "" && o.fingerprint == other.fingerprint
 }

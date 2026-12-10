@@ -848,42 +848,84 @@ func (p *callAuthPin) pinnedSub() (string, bool) {
 	return p.sub, p.hasTok
 }
 
-// pinnedMaker returns eng.Maker() enriched with the already-pinned IAM token
-// subject (`sub` claim) when Config.ServiceAccountID is empty. It performs no
-// network I/O.
+type profileSubjectMismatchError struct{}
+
+func (profileSubjectMismatchError) Error() string {
+	return i18n.T("profile service account does not match IAM token subject",
+		"сервисный аккаунт профиля не совпадает с субъектом IAM-токена")
+}
+
+var errProfileSubjectMismatch error = profileSubjectMismatchError{}
+
+func sameServiceAccountID(a, b string) bool {
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+	return a != "" && b != "" && strings.EqualFold(a, b)
+}
+
+// verifyProfileSubject verifies that a profile's configured ServiceAccountID
+// agrees with the actual IAM token `sub` claim whenever both are present.
+// A mismatch fails closed before any cloud request is sent.
+func verifyProfileSubject(eng *engine.Engine, tokSub string) error {
+	if eng == nil {
+		return nil
+	}
+	cfgSA := strings.TrimSpace(eng.Config.ServiceAccountID)
+	tokSub = strings.TrimSpace(tokSub)
+	if cfgSA != "" && tokSub != "" && !sameServiceAccountID(cfgSA, tokSub) {
+		return clierrors.Wrap(clierrors.CodeConfigInvalid,
+			i18n.Tf("profile service account %s does not match the IAM token subject %s; nothing was sent",
+				"сервисный аккаунт профиля %s не совпадает с субъектом IAM-токена %s; ничего не отправлено",
+				quoteCloud(cfgSA), quoteCloud(tokSub)),
+			i18n.T("Re-authenticate with evo login or fix the profile configuration so the key and service account match.",
+				"Повторите вход через evo login или исправьте конфигурацию профиля, чтобы ключ и сервисный аккаунт совпадали."),
+			errProfileSubjectMismatch)
+	}
+	return nil
+}
+
+// pinnedMaker returns the call's verified state.Maker without network I/O.
+// Whenever a token with a decodable `sub` claim has already been pinned for
+// this call and agrees with Config.ServiceAccountID, the token's verified `sub`
+// is used so the sent bearer token, dedicated receipt, general intent, and
+// change journal all record the exact same authenticated principal.
 func pinnedMaker(ctx context.Context, eng *engine.Engine) *state.Maker {
 	if eng == nil {
 		return nil
 	}
-	m := eng.Maker()
-	if m != nil && m.ServiceAccountID != "" {
-		return m
-	}
 	if sub, ok := callAuthPinOf(ctx).pinnedSub(); ok && sub != "" {
+		if verifyProfileSubject(eng, sub) != nil {
+			return nil
+		}
 		return state.NewMaker(sub, eng.Config.KeyID)
 	}
-	return m
+	return eng.Maker()
 }
 
-// resolveIAMSubject returns the verified IAM service-account subject (`sub`
-// claim) from the pinned token or by fetching a token from eng.Auth and
-// pinning it for the rest of the call.
-func resolveIAMSubject(ctx context.Context, eng *engine.Engine) string {
+// resolveIAMSubjectChecked returns the verified IAM service-account subject
+// (`sub` claim) from the pinned token or by fetching a token from eng.Auth,
+// checking consistency with Config.ServiceAccountID before pinning.
+func resolveIAMSubjectChecked(ctx context.Context, eng *engine.Engine) (string, error) {
 	if eng == nil {
-		return ""
+		return "", nil
 	}
 	pin := callAuthPinOf(ctx)
 	if sub, ok := pin.pinnedSub(); ok {
-		return sub
+		if err := verifyProfileSubject(eng, sub); err != nil {
+			return "", err
+		}
+		return sub, nil
 	}
 	if eng.Auth == nil {
-		return ""
+		return "", nil
 	}
 	tok, err := eng.Auth.Token(ctx)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	sub := strings.TrimSpace(jwtSub(tok.Value))
+	if err := verifyProfileSubject(eng, sub); err != nil {
+		return "", err
+	}
 	if pin != nil {
 		pin.mu.Lock()
 		if !pin.hasTok {
@@ -895,25 +937,29 @@ func resolveIAMSubject(ctx context.Context, eng *engine.Engine) string {
 		}
 		pin.mu.Unlock()
 	}
-	return sub
+	return sub, nil
 }
 
-// effectiveMaker returns the caller's state.Maker and verified service-account
-// ID. When Config.ServiceAccountID is empty (for example, credentials loaded
-// from environment variables), it resolves the verified IAM token `sub` claim.
+// effectiveMaker returns the caller's verified state.Maker and service-account
+// ID. When the IAM token provides a decodable `sub` claim, it verifies
+// consistency with Config.ServiceAccountID and uses the token's verified `sub`
+// so sending and attribution always name the same principal.
 func effectiveMaker(ctx context.Context, eng *engine.Engine) (*state.Maker, string) {
 	if eng == nil {
 		return nil, ""
+	}
+	sub, err := resolveIAMSubjectChecked(ctx, eng)
+	if errors.Is(err, errProfileSubjectMismatch) {
+		return nil, ""
+	}
+	if sub != "" {
+		return state.NewMaker(sub, eng.Config.KeyID), sub
 	}
 	m := eng.Maker()
 	if m != nil && m.ServiceAccountID != "" {
 		return m, m.ServiceAccountID
 	}
-	sub := resolveIAMSubject(ctx, eng)
-	if sub == "" {
-		return m, ""
-	}
-	return state.NewMaker(sub, eng.Config.KeyID), sub
+	return m, ""
 }
 
 // pinnedEngineFor returns the single engine pinned for the current tool call,

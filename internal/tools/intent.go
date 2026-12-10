@@ -127,6 +127,11 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			rec.Parties = own.open.Parties
 			rec.Target = own.open.Target
 		}
+		if eng != nil {
+			if pm := pinnedMaker(ctx, eng); pm != nil && pm.ServiceAccountID != "" {
+				rec.Key = pm
+			}
+		}
 		if rec.Parties == nil {
 			rec.Parties = r.partiesOf(ctx, name, args)
 		}

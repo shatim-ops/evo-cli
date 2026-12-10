@@ -94,7 +94,7 @@ func deleteOutcome(ctx context.Context, args map[string]any, w deleteWatch) (str
 		if msg, code, failed := opFailure(m["error"]); failed {
 			return deleteOperationRefused(w, msg, code)
 		}
-		if done, _ := m["done"].(bool); done {
+		if done, _ := m["done"].(bool); done && isOpOKError(m["error"]) {
 			fields["status"] = "deleted"
 			return toJSON(fields), false
 		}
@@ -153,6 +153,37 @@ func opFailure(v any) (msg, code any, failed bool) {
 		return e, nil, strings.TrimSpace(e) != ""
 	}
 	return nil, nil, false
+}
+
+// isOpOKError reports whether an operation error field explicitly represents
+// no error: absent/nil, JSON null, empty string/object, or a zero gRPC OK
+// status (such as {"code":0,"message":""}). Non-OK or malformed payloads
+// return false.
+func isOpOKError(v any) bool {
+	if v == nil {
+		return true
+	}
+	if raw, ok := v.(json.RawMessage); ok {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return true
+		}
+		var decoded any
+		if err := json.Unmarshal(trimmed, &decoded); err != nil {
+			return false
+		}
+		v = decoded
+	}
+	switch e := v.(type) {
+	case nil:
+		return true
+	case map[string]any:
+		return len(e) == 0 || isZeroStatusErrorMap(e)
+	case string:
+		return strings.TrimSpace(e) == ""
+	default:
+		return false
+	}
 }
 
 func isZeroStatusErrorMap(e map[string]any) bool {

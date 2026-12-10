@@ -483,7 +483,7 @@ func (r *Registry) verifyK8sUpgradeReceiptOpProof(ctx context.Context, rec k8sUp
 	if rec.Key != nil {
 		recSA = rec.Key.ServiceAccountID
 	}
-	if recSA == "" || curSA == "" || recSA != curSA {
+	if !sameServiceAccountID(recSA, curSA) {
 		return true, false
 	}
 	if verifiedCard != nil {
@@ -514,17 +514,15 @@ func sameK8sOpTimestamp(a, b string) bool {
 	}
 	ta, erra := time.Parse(time.RFC3339Nano, a)
 	tb, errb := time.Parse(time.RFC3339Nano, b)
-	if erra == nil && errb == nil {
-		return ta.Equal(tb)
-	}
-	return a == b
+	return erra == nil && errb == nil && ta.Equal(tb)
 }
 
-// verifyK8sUpgradeOpForAttempt is the shared provenance check for both
-// k8s_upgrade/k8s_nodepool_upgrade recovery and k8s_operation. It binds a live
-// cloud operation to the expected operation ID, resource ID, attempt timing,
-// and (after key rotation) refuses unverified terminal failures or historical
-// operations of the same resource.
+// verifyK8sUpgradeOpForAttempt is the unified provenance check shared by all
+// four operation paths: primary POST, primary GET/wait, recovery after restart,
+// and k8s_operation. It binds a cloud operation to the expected operation ID,
+// resource ID, and attempt timing, and after key rotation requires matching
+// operation creation timestamps regardless of whether the operation is still
+// running or terminal.
 func verifyK8sUpgradeOpForAttempt(op *mk8s.Operation, wantOpID, wantResourceID string, attemptStartedAt time.Time, wantOpCreatedAt string, rotatedKey bool) error {
 	if op == nil {
 		return clierrors.New(clierrors.CodeAPIError,
@@ -536,8 +534,45 @@ func verifyK8sUpgradeOpForAttempt(op *mk8s.Operation, wantOpID, wantResourceID s
 	}
 	opCreatedStr := strings.TrimSpace(op.CreatedAt)
 	opUpdatedStr := strings.TrimSpace(op.UpdatedAt)
-	if wantOpCreatedAt != "" {
-		if !sameK8sOpTimestamp(opCreatedStr, wantOpCreatedAt) {
+	wantCreatedStr := strings.TrimSpace(wantOpCreatedAt)
+
+	var opCreated time.Time
+	var hasOpCreated bool
+	if opCreatedStr != "" {
+		t, err := time.Parse(time.RFC3339Nano, opCreatedStr)
+		if err != nil {
+			return clierrors.New(clierrors.CodeConfigInvalid,
+				i18n.Tf("operation %s has an invalid creation timestamp",
+					"у операции %s некорректная метка времени создания",
+					quoteCloud(wantOpID)),
+				i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
+		}
+		opCreated = t
+		hasOpCreated = true
+	}
+	var opUpdated time.Time
+	var hasOpUpdated bool
+	if opUpdatedStr != "" {
+		t, err := time.Parse(time.RFC3339Nano, opUpdatedStr)
+		if err != nil {
+			return clierrors.New(clierrors.CodeConfigInvalid,
+				i18n.Tf("operation %s has an invalid update timestamp",
+					"у операции %s некорректная метка времени обновления",
+					quoteCloud(wantOpID)),
+				i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
+		}
+		opUpdated = t
+		hasOpUpdated = true
+	}
+	if hasOpCreated && hasOpUpdated && opUpdated.Before(opCreated) {
+		return clierrors.New(clierrors.CodeConfigInvalid,
+			i18n.Tf("operation %s has contradictory timestamps",
+				"у операции %s противоречивые метки времени",
+				quoteCloud(wantOpID)),
+			i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
+	}
+	if wantCreatedStr != "" {
+		if !hasOpCreated || !sameK8sOpTimestamp(opCreatedStr, wantCreatedStr) {
 			return clierrors.New(clierrors.CodeConfigInvalid,
 				i18n.Tf("operation %s creation time does not match the recorded upgrade attempt",
 					"время создания операции %s не совпадает с записанной попыткой обновления",
@@ -547,39 +582,73 @@ func verifyK8sUpgradeOpForAttempt(op *mk8s.Operation, wantOpID, wantResourceID s
 	}
 	if !attemptStartedAt.IsZero() {
 		lowerBound := attemptStartedAt.Add(-k8sUpgradeOpClockSkew)
-		if opCreatedStr != "" {
-			opCreated, err := time.Parse(time.RFC3339Nano, opCreatedStr)
-			if err != nil || opCreated.Before(lowerBound) {
-				return clierrors.New(clierrors.CodeConfigInvalid,
-					i18n.Tf("operation %s predates the current upgrade attempt",
-						"операция %s создана раньше текущей попытки обновления",
-						quoteCloud(wantOpID)),
-					i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
-			}
+		if hasOpCreated && opCreated.Before(lowerBound) {
+			return clierrors.New(clierrors.CodeConfigInvalid,
+				i18n.Tf("operation %s predates the current upgrade attempt",
+					"операция %s создана раньше текущей попытки обновления",
+					quoteCloud(wantOpID)),
+				i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
 		}
-		if opUpdatedStr != "" {
-			opUpdated, err := time.Parse(time.RFC3339Nano, opUpdatedStr)
-			if err != nil || opUpdated.Before(lowerBound) {
-				return clierrors.New(clierrors.CodeConfigInvalid,
-					i18n.Tf("operation %s ended before the current upgrade attempt",
-						"операция %s завершилась раньше текущей попытки обновления",
-						quoteCloud(wantOpID)),
-					i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
-			}
+		if hasOpUpdated && opUpdated.Before(lowerBound) {
+			return clierrors.New(clierrors.CodeConfigInvalid,
+				i18n.Tf("operation %s ended before the current upgrade attempt",
+					"операция %s завершилась раньше текущей попытки обновления",
+					quoteCloud(wantOpID)),
+				i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
 		}
 	}
 	if rotatedKey {
-		if _, _, failed := k8sUpgradeOpTerminalFailure(op.Done, op.Error); failed {
-			if wantOpCreatedAt == "" || opCreatedStr == "" {
-				return clierrors.New(clierrors.CodeConfigInvalid,
-					i18n.Tf("operation %s cannot be proven to belong to this upgrade attempt after key rotation",
-						"после ротации ключа нельзя подтвердить принадлежность операции %s текущей попытке обновления",
-						quoteCloud(wantOpID)),
-					i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
-			}
+		if wantCreatedStr == "" || !hasOpCreated {
+			return clierrors.New(clierrors.CodeConfigInvalid,
+				i18n.Tf("operation %s cannot be proven to belong to this upgrade attempt after key rotation",
+					"после ротации ключа нельзя подтвердить принадлежность операции %s текущей попытке обновления",
+					quoteCloud(wantOpID)),
+				i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
 		}
 	}
 	return nil
+}
+
+// resolveUnboundK8sUpgradeOp looks up upgrade operation provenance for
+// k8s_operation calls on unbound registries (CLI / unbound MCP) so the same
+// verifyK8sUpgradeOpForAttempt check applies identically with or without
+// --allow-project.
+func (r *Registry) resolveUnboundK8sUpgradeOp(ctx context.Context, id string) (expected admittedK8sOperation, hasExpected bool, refusal string) {
+	if owner, known := r.ops.lookup("k8s", id); known && owner.resourceID != "" {
+		if _, isUpg := k8sUpgradeTargetOf(owner.tool); isUpg {
+			if owner.conflict {
+				return admittedK8sOperation{}, false, k8sOpProvenanceRefusal(id, newK8sOpProvenanceError(id, admittedK8sOperation{}))
+			}
+			eng, err := r.pinnedEngineFor(ctx)
+			if err != nil || eng == nil || !owner.matchesContext(ctx, eng, true) {
+				return admittedK8sOperation{}, false, k8sOpProvenanceRefusal(id, newK8sOpProvenanceError(id, admittedK8sOperation{}))
+			}
+			rotated := owner.rotatedKey || (owner.fingerprint != "" && makerFingerprint(eng) != owner.fingerprint)
+			return admittedK8sOperation{
+				project:            owner.project,
+				resourceID:         owner.resourceID,
+				tool:               owner.tool,
+				attemptStartedAt:   owner.attemptStartedAt,
+				operationCreatedAt: owner.operationCreatedAt,
+				rotatedKey:         rotated,
+			}, true, ""
+		}
+	}
+	if !r.hasK8sUpgradeOperationReceipt(id) {
+		return admittedK8sOperation{}, false, ""
+	}
+	saved, ok := r.savedK8sUpgradeOperation(ctx, id)
+	if !ok || saved.conflict || saved.resourceID == "" {
+		return admittedK8sOperation{}, false, k8sOpProvenanceRefusal(id, newK8sOpProvenanceError(id, admittedK8sOperation{}))
+	}
+	return admittedK8sOperation{
+		project:            saved.project,
+		resourceID:         saved.resourceID,
+		tool:               saved.tool,
+		attemptStartedAt:   saved.attemptStartedAt,
+		operationCreatedAt: saved.operationCreatedAt,
+		rotatedKey:         saved.rotatedKey,
+	}, true, ""
 }
 
 // savedK8sUpgradeOperation recovers the verified owner of an accepted K8s
@@ -993,13 +1062,6 @@ func k8sUpgradeOpMatches(gotOpID, wantOpID, gotResID, wantResID string) error {
 			i18n.T("Check the operation with k8s_operation.", "Проверьте операцию командой evo k8s operation <ID операции>."))
 	}
 	return nil
-}
-
-func k8sUpgradeOpMatchesTarget(op *mk8s.Operation, targetID string) bool {
-	if op == nil || op.ResourceID == "" {
-		return false
-	}
-	return projectscope.Canonical(op.ResourceID) == projectscope.Canonical(targetID)
 }
 
 func isValidK8sVersion(v string) bool {
@@ -1704,7 +1766,13 @@ func k8sUpgradeReview(ctx context.Context, r *Registry, t Tool, args map[string]
 			return ""
 		}
 		cli, eng, _, _, cliErr := r.k8sClientAndEngine(ctx)
-		if cliErr != nil || eng == nil {
+		if cliErr != nil {
+			if errors.Is(cliErr, errProfileSubjectMismatch) {
+				return errResult(cliErr)
+			}
+			return ""
+		}
+		if eng == nil {
 			return ""
 		}
 		snap, snapErr := readK8sUpgradeSnapshot(ctx, cli, spec, targetID)
@@ -1717,7 +1785,13 @@ func k8sUpgradeReview(ctx context.Context, r *Registry, t Tool, args map[string]
 		return r.requireK8sUpgradePreview(ctx, spec, args, eng, snap, requestedVersion, preview)
 	}
 	eng, err := r.pinnedEngineFor(ctx)
-	if err != nil || eng == nil || !rec.sameMaker(ctx, eng) {
+	if err != nil || eng == nil {
+		return k8sUpgradeUnattributedStop(spec, targetID)
+	}
+	if _, subErr := resolveIAMSubjectChecked(ctx, eng); errors.Is(subErr, errProfileSubjectMismatch) {
+		return errResult(subErr)
+	}
+	if !rec.sameMaker(ctx, eng) {
 		return k8sUpgradeUnattributedStop(spec, targetID)
 	}
 	if rec.ProjectID != "" && callProject(ctx) != "" && projectscope.Canonical(rec.ProjectID) != callProject(ctx) {
@@ -2168,7 +2242,11 @@ func (s *Registry) planK8sResourceUpgrade(ctx context.Context, args map[string]a
 			} else {
 				op, callErr = cli.UpgradeCluster(ctx, id, version)
 			}
-			if callErr != nil || op == nil || op.ID == "" || !k8sUpgradeOpMatchesTarget(op, id) {
+			var postProvErr error
+			if callErr == nil && op != nil && op.ID != "" {
+				postProvErr = verifyK8sUpgradeOpForAttempt(op, op.ID, id, rec.StartedAt, "", false)
+			}
+			if callErr != nil || op == nil || op.ID == "" || postProvErr != nil {
 				if callErr != nil && definiteRefusal(callErr) {
 					rmErr := removeK8sUpgradeReceiptIfMatch(ctx, root, spec.tool, id, rec.ID, true)
 					res.release()
@@ -2186,12 +2264,8 @@ func (s *Registry) planK8sResourceUpgrade(ctx context.Context, args map[string]a
 				}
 				cause := callErr
 				if cause == nil {
-					if op != nil && op.ID != "" && !k8sUpgradeOpMatchesTarget(op, id) {
-						cause = clierrors.New(clierrors.CodeAPIError,
-							i18n.Tf("upgrade operation %s references resource %s instead of %s",
-								"операция обновления %s относится к ресурсу %s вместо %s",
-								quoteCloud(op.ID), quoteCloud(firstNonEmptyStr(op.ResourceID, "empty")), id),
-							k8sUpgradeReadHint(spec))
+					if postProvErr != nil {
+						cause = postProvErr
 					} else {
 						cause = noID("operation")
 					}
@@ -2248,16 +2322,22 @@ func (s *Registry) planK8sResourceUpgrade(ctx context.Context, args map[string]a
 					saveErr), ans), true
 			}
 
-			var m map[string]any
+			var polledOp *mk8s.Operation
+			var pollProvErr error
 			var werr error
 			if op.Done {
-				m = opToMap(op)
+				polledOp = op
 			} else {
-				m, werr = waitForOpJSON(ctx, upgradeWait, func(ctx context.Context) (map[string]any, error) {
+				_, werr = waitForOpJSON(ctx, upgradeWait, func(ctx context.Context) (map[string]any, error) {
 					o, err := cli.GetOperation(ctx, op.ID)
 					if err != nil {
 						return nil, err
 					}
+					if perr := verifyK8sUpgradeOpForAttempt(o, op.ID, id, rec.StartedAt, rec.OperationCreatedAt, false); perr != nil {
+						pollProvErr = perr
+						return nil, perr
+					}
+					polledOp = o
 					om := opToMap(o)
 					if !o.Done {
 						delete(om, "error")
@@ -2265,11 +2345,21 @@ func (s *Registry) planK8sResourceUpgrade(ctx context.Context, args map[string]a
 					return om, nil
 				})
 			}
+			if pollProvErr != nil {
+				fields := map[string]any{
+					spec.idArg:     id,
+					"operation_id": op.ID,
+					"version":      version,
+					"read_tool":    spec.readTool,
+				}
+				nextStep(fields, spec.readTool, map[string]any{spec.idArg: id})
+				return errAnswer(pollProvErr, fields), true
+			}
 			if errors.Is(werr, context.Canceled) {
 				return errAnswer(werr, ans), true
 			}
-			if werr == nil && m != nil {
-				return s.k8sUpgradeHandleOpOutcome(ctx, cli, root, spec, id, version, rec, snap, op.ID, m, ans)
+			if werr == nil && polledOp != nil {
+				return s.k8sUpgradeHandleOpOutcome(ctx, cli, root, spec, id, version, rec, snap, op.ID, polledOp, ans)
 			}
 			return toJSON(ans), false
 		},
@@ -2285,17 +2375,23 @@ func (s *Registry) k8sUpgradeHandleOpOutcome(
 	rec k8sUpgradeReceipt,
 	snap k8sUpgradeSnapshot,
 	opID string,
-	m map[string]any,
+	polledOp *mk8s.Operation,
 	ans map[string]any,
 ) (string, bool) {
-	if matchErr := k8sUpgradeOpMatches(stringArg(m, "id"), opID, stringArg(m, "resourceId"), id); matchErr != nil {
-		return errAnswer(matchErr, ans), true
+	if provErr := verifyK8sUpgradeOpForAttempt(polledOp, opID, id, rec.StartedAt, rec.OperationCreatedAt, false); provErr != nil {
+		fields := map[string]any{
+			spec.idArg:     id,
+			"operation_id": opID,
+			"version":      version,
+			"read_tool":    spec.readTool,
+		}
+		nextStep(fields, spec.readTool, map[string]any{spec.idArg: id})
+		return errAnswer(provErr, fields), true
 	}
-	done, _ := m["done"].(bool)
-	if !done {
+	if !polledOp.Done {
 		return toJSON(ans), false
 	}
-	if msg, code, failed := k8sUpgradeOpTerminalFailure(done, m["error"]); failed {
+	if msg, code, failed := k8sUpgradeOpTerminalFailure(polledOp.Done, polledOp.Error); failed {
 		rmErr := removeK8sUpgradeReceiptIfMatch(ctx, root, spec.tool, id, rec.ID, false)
 		return k8sUpgradeRefuseOperationFailed(spec, id, opID, snap.status, msg, code, rmErr)
 	}
@@ -2418,6 +2514,7 @@ func (s *Registry) k8sUpgradeAmbiguous(ctx context.Context, cli *mk8s.Client, ro
 		"outcome":   "unknown",
 		"read_tool": spec.readTool,
 	}
+	nextStep(fields, spec.readTool, map[string]any{spec.idArg: id})
 	if saveErr := saveK8sUpgradeReceipt(root, rec); saveErr != nil {
 		fields["receipt_save_error"] = k8sUpgradeReceiptErrorReason(saveErr)
 		fields["warning"] = i18n.T(
