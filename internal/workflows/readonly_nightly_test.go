@@ -6,7 +6,11 @@ package workflows
 
 import (
 	"fmt"
+	"go/constant"
+	"go/token"
+	"go/types"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -32,6 +36,45 @@ func TestWorkflows_NightlyCloudIsReadOnly(t *testing.T) {
 	ro, ok := w.Jobs["readonly"]
 	if !ok || ro.Environment != "cloud-readonly" || strings.Contains(ro.If, "schedule") {
 		t.Errorf("cloud-e2e: job readonly (environment %q, if %q) does not run on schedule with the read-only key", ro.Environment, ro.If)
+	}
+	// Pin the entire expression around the ref comparison as well. A valid
+	// pair buried inside a wider OR must not grant the key to another ref.
+	const pair = "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.10-integration')"
+	if ro.If != "${{ !inputs.cleanup_only && "+pair+" && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') }}" {
+		t.Errorf("readonly: unexpected event, ref or cleanup gate %q", ro.If)
+	}
+	pf := w.Jobs["preflight"]
+	if pf.Environment != "${{ "+pair+" && 'cloud-readonly' || 'cloud-e2e' }}" || pf.If != "${{ github.event_name != 'schedule' && !inputs.cleanup_only }}" {
+		t.Errorf("preflight: unexpected environment or trigger: %q, %q", pf.Environment, pf.If)
+	}
+	// Comparisons and boolean operators used by this gate have the same
+	// truth table in Go. Substitute the event context into the YAML itself.
+	for _, tc := range []struct {
+		ref, event    string
+		cleanup, want bool
+	}{
+		{"refs/heads/main", "workflow_dispatch", false, true},
+		{"refs/heads/release/1.10-integration", "workflow_dispatch", false, true},
+		{"refs/heads/release/other", "workflow_dispatch", false, false},
+		{"refs/pull/1/merge", "workflow_dispatch", false, false},
+		{"refs/heads/main", "schedule", false, true},
+		{"refs/heads/release/1.10-integration", "schedule", false, false},
+		{"refs/heads/main", "workflow_dispatch", true, false},
+		{"refs/heads/release/1.10-integration", "workflow_dispatch", true, false},
+	} {
+		expr := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(ro.If, "${{"), "}}"))
+		expr = strings.NewReplacer("github.ref", strconv.Quote(tc.ref), "github.event_name", strconv.Quote(tc.event),
+			"inputs.cleanup_only", strconv.FormatBool(tc.cleanup), "'", `"`).Replace(expr)
+		value, err := types.Eval(token.NewFileSet(), nil, token.NoPos, expr)
+		if err != nil || value.Value.Kind() != constant.Bool || constant.BoolVal(value.Value) != tc.want {
+			t.Errorf("readonly(ref=%s, event=%s, cleanup=%t): %v, %v; want %t", tc.ref, tc.event, tc.cleanup, value.Value, err, tc.want)
+		}
+	}
+	if osJob := ws["cloud-readonly-os.yml"].Jobs["readonly"]; osJob.If != "${{ github.ref == 'refs/heads/main' }}" || osJob.Environment != "cloud-readonly" {
+		t.Errorf("cloud-readonly-os: unexpected environment or ref: %q, %q", osJob.Environment, osJob.If)
+	}
+	if cleanup := w.Jobs["cleanup"]; len(needsOf(cleanup.Needs)) != 0 || cleanup.If != "${{ inputs.cleanup_only }}" {
+		t.Errorf("cleanup must run independently: needs %v, if %q", cleanup.Needs, cleanup.If)
 	}
 	// off: the job does not run on schedule — its if says so, or it asks
 	// for an input set to true (inputs are empty on schedule), or it needs

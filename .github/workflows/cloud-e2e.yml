@@ -178,11 +178,10 @@ jobs:
   # группа безопасности, имена прогона свободны, квоты ресурсов прогона не
   # исчерпаны; остатки прошлых прогонов — списком в отчёт. Провал — один
   # отчёт со всеми причинами (.github/scripts/e2e-preflight.sh), и джобы с
-  # ресурсами не стартуют (needs: preflight). С main — ключ только на
-  # чтение без одобрения (cloud-readonly открыт только для main), с другой
-  # ветки — окружение cloud-e2e.
+  # ресурсами не стартуют (needs: preflight). Для main и release/1.10-integration
+  # используется ключ чтения, для остальных веток требуется одобрение cloud-e2e.
   preflight:
-    environment: ${{ github.ref == 'refs/heads/main' && 'cloud-readonly' || 'cloud-e2e' }}
+    environment: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.10-integration') && 'cloud-readonly' || 'cloud-e2e' }}
     if: ${{ github.event_name != 'schedule' && !inputs.cleanup_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -211,7 +210,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       - name: Можно ли запускать
         env:
@@ -244,10 +243,9 @@ jobs:
   readonly:
     # Только чтение: ключ сервисного аккаунта с правами наблюдателя из окружения
     # cloud-readonly, без одобрения — job идёт и в автономной работе.
-    # Окружение cloud-readonly открыто только для main: с другой ветки job
-    # не запускается (иначе прогон красный без единого шага).
+    # Релизная ветка допускается только при ручном запуске.
     environment: cloud-readonly
-    if: ${{ !inputs.cleanup_only && github.ref == 'refs/heads/main' }}
+    if: ${{ !inputs.cleanup_only && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.10-integration') && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -272,7 +270,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       # Журнал сессии (D46) — включён на весь прогон: до тега 1.4.0
       # diag-check.py --public проверяет настоящий журнал (решение
@@ -397,7 +395,7 @@ jobs:
           SECRET: ${{ secrets.CLOUDRU_SECRET }}
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" | sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed"
+          .github/scripts/configure_safe.sh
           evo whoami | sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed"
 
       # Порт приложения — свой у прогона (20000–29999): на 80 в общих группах
@@ -692,7 +690,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       # Журнал сессии (D46) — включён на весь прогон: до тега 1.4.0
       # diag-check.py --public проверяет настоящий журнал (решение
@@ -819,7 +817,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       - name: image get по имени, init --image (ничего не создаёт)
         run: |
@@ -1030,7 +1028,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       # Квоты проекта перед прогонами live: код ресурса, лимит, использование
       # (только числа). Ключу без области организации — status unavailable.
@@ -1255,7 +1253,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       - name: Кластера evo-e2e-k8s-<прогон> нет до прогона
         run: |
@@ -1631,7 +1629,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       # Зона с enabled=false не принимает создание и удаление (17.10 Cloud.ru
       # закрыл ru.AZ-1 на срочные работы, реестр OPS-10): кластер завис бы.
@@ -1992,7 +1990,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       - name: Зона открыта, кластера evo-e2e-kafka-<прогон> нет до прогона
         run: |
@@ -2168,7 +2166,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       - name: Зона открыта, кластера evo-e2e-redis-<прогон> нет до прогона
         run: |
@@ -2346,7 +2344,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] || { echo "::error::нет секретов CLOUDRU_*"; exit 1; }
-          printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null
+          .github/scripts/configure_safe.sh
 
       - name: Зона открыта, кластера evo-e2e-redis-sa-<прогон> нет до прогона
         run: |
