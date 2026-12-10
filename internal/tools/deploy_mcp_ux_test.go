@@ -447,10 +447,6 @@ func assertTrustedAccessFileNote(t *testing.T, label, text string, m map[string]
 }
 
 func TestAccessFileExits_AlwaysCarryNote(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("local password files require Unix permissions")
-	}
-
 	prevWait := deployplan.SSHPortWait
 	deployplan.SSHPortWait = time.Millisecond
 	t.Cleanup(func() { deployplan.SSHPortWait = prevWait })
@@ -481,6 +477,9 @@ func TestAccessFileExits_AlwaysCarryNote(t *testing.T) {
 				{name: "stopped", vmState: "stopped", externalIP: false, wantErr: true, wantNote: false},
 			} {
 				t.Run("deploy_apply_"+tc.name, func(t *testing.T) {
+					if runtime.GOOS == "windows" {
+						t.Skip("local password files require Unix permissions")
+					}
 					t.Setenv(config.EnvConfigDir, filepath.Join(t.TempDir(), "evo"))
 					dir := t.TempDir()
 					cloud := &deployAccessStatusCloud{
@@ -628,6 +627,9 @@ func TestAccessFileExits_AlwaysCarryNote(t *testing.T) {
 
 			// 3. provision: interrupted after VM creation (cancel during poll).
 			t.Run("provision_interrupted", func(t *testing.T) {
+				if runtime.GOOS == "windows" {
+					t.Skip("local password files require Unix permissions")
+				}
 				privateVMConfig(t)
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
@@ -680,14 +682,13 @@ func (c *fipAttachFailCloud) AttachFloatingIP(context.Context, string, string, s
 }
 
 func TestUntrusted_ProvisionNoPublicIPAndDestroyResources(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("local password files require Unix permissions")
-	}
-
 	// 1. provisionNoPublicIP marks message and floating_ip_id in _untrusted,
 	// while keeping the pure static access_file instruction in note outside
 	// _untrusted.
 	t.Run("provision_no_public_ip", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("local password files require Unix permissions")
+		}
 		privateVMConfig(t)
 		cloud := &fipAttachFailCloud{
 			progressCloud: progressCloud{
@@ -1254,9 +1255,6 @@ func TestClientError408_QuotaCodeKeepsUnknownOutcome(t *testing.T) {
 }
 
 func TestDoctor_PendingReceiptSingleReadMatchesAccessFileNote(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("local password files require Unix permissions")
-	}
 	const (
 		receipt   = "f0000000000000000000000000000009"
 		operation = "0000000000000009"
@@ -1317,8 +1315,8 @@ func TestDoctor_PendingReceiptSingleReadMatchesAccessFileNote(t *testing.T) {
 	// call), then inject a one-shot failure at EVERY call 1..baseline. On the
 	// old double-read code, failing the first receipt read left hasAccess=false
 	// while the second read still wrote the password file path into checks.
-	var baselineCalls int32
-	t.Run("doctorRecords_single_read_ok", func(t *testing.T) {
+	measureBaseline := func(t *testing.T) int32 {
+		t.Helper()
 		r, root, otherCalls := setup(t, 0)
 		checks, hasAccess := r.doctorRecords(context.Background(), root, nil, "")
 		checksRaw, _ := json.Marshal(checks)
@@ -1326,7 +1324,13 @@ func TestDoctor_PendingReceiptSingleReadMatchesAccessFileNote(t *testing.T) {
 		if !hasPath || !hasAccess {
 			t.Fatalf("doctorRecords baseline: hasPath=%v hasAccess=%v, want both true: %s", hasPath, hasAccess, checksRaw)
 		}
-		baselineCalls = otherCalls.Load()
+		return otherCalls.Load()
+	}
+	baselineCalls := measureBaseline(t)
+	t.Run("doctorRecords_single_read_ok", func(t *testing.T) {
+		if got := measureBaseline(t); got != baselineCalls {
+			t.Fatalf("doctorRecords baseline calls = %d, want %d", got, baselineCalls)
+		}
 	})
 	t.Run("doctorRecords_fail_each_read_once_stays_consistent", func(t *testing.T) {
 		var sawOmission bool

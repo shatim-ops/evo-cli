@@ -8,6 +8,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -166,9 +167,9 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 	}
 	statusCode := apiStatus(createErr)
 	network := networkCreate(tool)
-	declined := statusCode >= 400 && statusCode < 500
+	declined := intent.DefiniteRefusal(statusCode)
 	if network {
-		declined = intent.DefiniteRefusal(statusCode) || clierrors.Reason(createErr) == clierrors.CodeNotFound
+		declined = declined || clierrors.Reason(createErr) == clierrors.CodeNotFound
 	}
 	if declined {
 		return errResult(createErr), true
@@ -207,6 +208,15 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 			"the create request was sent and got no answer: the %s %q may have been made though %s does not show it now — check %s again before any repeat",
 			"запрос на создание отправлен, ответ не получен: %s %q мог быть создан, хотя %s сейчас его не показывает — до любого повтора проверьте %s ещё раз",
 			kind, name, listTool, listTool)}), true
+	}
+	if !network && statusCode == http.StatusRequestTimeout {
+		// On HTTP 408 the create outcome is unknown: finding an entry with the
+		// same name does not prove this attempt created it. Report the timeout
+		// error with a read-only check hint instead of attributing creation.
+		return errAnswer(createErr, map[string]any{"warning": i18n.Tf(
+			"The create request timed out (HTTP 408). %s now lists %s %q, but a matching name alone does not confirm this attempt created it — inspect it with %s before retrying.",
+			"Запрос на создание завершился по таймауту (HTTP 408). В %s теперь есть %s %q, но совпадение имени само по себе не подтверждает, что ресурс создала эта попытка — проверьте его через %s перед повтором.",
+			listTool, kind, name, getHint)}), true
 	}
 	answer := "creating"
 	if resourceFailed(status) {

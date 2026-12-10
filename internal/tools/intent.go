@@ -1296,12 +1296,18 @@ func (r *Registry) pendingIntents(root string) []intent.Intent {
 // directory, which comes with git clone as well as evo wrote it: each of
 // its strings goes into evo's sentence on one line and in quotes, as a
 // name from the cloud does (quoteCloud; FB180-2, R-67).
-func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note string, hasAccess bool) {
+func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pendingAccessSnap) (note string, hasAccess bool) {
 	var cur *state.Maker
 	if eng != nil {
 		cur = eng.Maker()
 		defer func() {
-			if ah := r.pendingAccessHint(in, eng); ah != "" {
+			var ah string
+			if len(snap) > 0 && snap[0] != nil {
+				ah = r.pendingAccessHintFrom(snap[0].sf, in, eng, snap[0].shown)
+			} else {
+				ah = r.pendingAccessHint(in, eng)
+			}
+			if ah != "" {
 				note += ah
 				hasAccess = true
 			}

@@ -120,7 +120,7 @@ func TestDeploy_CreateVMFailsButVMExists_Recorded(t *testing.T) {
 		},
 	}
 	cloud.listVMsInProjectFn = func(context.Context, string) ([]*provision.VM, error) {
-		return []*provision.VM{{ID: "vm-lost", Name: cloud.createReq.Name, CreatedAt: time.Now()}}, nil
+		return []*provision.VM{{ID: "vm-lost", Name: cloud.createReq.Name, CreatedAt: time.Now(), CreationDescription: cloud.createReq.Description}}, nil
 	}
 	eng, dir := newTestEngine(t, cloud, newMockDeployer())
 

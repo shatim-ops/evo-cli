@@ -3238,7 +3238,14 @@ func (s *Registry) handleDestroy(ctx context.Context, args map[string]any) (stri
 			eng.Printer = bufferPrinter(&buf)
 
 			var result engine.DestroyResult
-			if err := eng.Destroy(ctx, engine.DestroyOptions{Force: true, Result: &result}); err != nil {
+			if err := eng.Destroy(ctx, engine.DestroyOptions{Force: true, PendingRulesOnly: true, Result: &result}); err != nil {
+				var activeErr *engine.UntargetedDestroyActiveError
+				if stderrors.As(err, &activeErr) {
+					return errResult(clierrors.New(clierrors.CodeUsage,
+						i18n.T("destroy without vm_id or name deletes nothing when confirmed without a terminal: name the target from the preview",
+							"destroy без vm_id или name с подтверждением без терминала ничего не удаляет: назовите цель из превью"),
+						destroyRetry(ctx, activeErr.VMID, nil, false))), true
+				}
 				fields := destroyErrorFields(err, result)
 				if buf.Len() != 0 {
 					fields["log"] = buf.String()
@@ -3737,7 +3744,33 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		preview["labelled_rules_unchecked"] = clierrors.Reason(uncheckedErr)
 		preview["message"] = fmt.Sprint(preview["message"]) + "; " + engine.UncheckedRules(uncheckedErr)
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	plan := &Plan{Preview: preview}
+	if vmID == "" && name != "" {
+		// Pin the target UUID on preview so confirming a name-previewed destroy
+		// must pass vm_id (protecting against rename/recreate swaps).
+		plan.Preview = nil
+		plan.PreviewOf = func(context.Context) (map[string]any, error) {
+			s.pinDestroyPreview(projectID, name, target.ID)
+			return preview, nil
+		}
+	}
+	plan.Execute = func(ctx context.Context) (string, bool) {
+		if vmID == "" && name != "" {
+			if pinnedID, pinned := s.pinnedDestroyPreview(projectID, name); pinned {
+				if pinnedID != target.ID {
+					return errResult(clierrors.New(clierrors.CodeUsage,
+						i18n.Tf("VM name %s now resolves to a different ID (%s) than shown in the preview (%s); nothing was deleted",
+							"имя ВМ %s теперь указывает на другой ID (%s), чем в превью (%s); ничего не удалено", quoteCloud(name), quoteCloud(target.ID), quoteCloud(pinnedID)),
+						destroyRetry(ctx, pinnedID, args, s.projectBound))), true
+				}
+				return errResult(clierrors.New(clierrors.CodeUsage,
+					i18n.T("confirm the VM shown in the preview by vm_id (target.id), not by name; nothing was deleted",
+						"подтвердите ВМ из превью по vm_id (target.id), а не по name; ничего не удалено"),
+					destroyRetry(ctx, pinnedID, args, s.projectBound))), true
+			}
+		} else if vmID != "" {
+			s.clearDestroyPinByID(projectID, target.ID)
+		}
 		// The wait for the VM to be gone (WaitVMGone) says the VM's state
 		// to whoever watches the call, as provision's wait does.
 		if pp, watched := progressOf(ctx); watched {
@@ -4028,7 +4061,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		out["message"] = msg
 		return toJSON(out), false
-	}}, nil
+	}
+	return plan, nil
 }
 
 // Called under the state lock after membership and approval. Read again
@@ -4252,9 +4286,16 @@ func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error, fileID st
 		fields["access_file_note"] = accessFileNote()
 	}
 	if fipErr != nil && fip != nil {
-		fields["floating_ip_id"], fields["floating_ip"] = fip.ID, fip.IPAddress
-		err = fmt.Errorf(i18n.T("%w; the floating IP %s (%s) made for this VM was NOT released (%v) and is billed — ask the person whether to release it (release_floating_ip)", "%w; floating IP %s (%s), созданный для этой ВМ, НЕ освобождён (%v) и тарифицируется — спросите человека, освободить ли его (release_floating_ip)"),
-			err, fip.IPAddress, fip.ID, fipErr)
+		fields["floating_ip_release_unconfirmed"] = true
+		if safeFIPID(fip.ID) {
+			fields["floating_ip_id"] = fip.ID
+		}
+		if safeFIPAddr(fip.IPAddress) {
+			fields["floating_ip"] = fip.IPAddress
+		}
+		fields["warning"] = i18n.T(
+			"The floating IP created for this VM could not be released and may still be billed; check floating_ip_id / floating_ip and ask the person whether to release it (release_floating_ip).",
+			"Floating IP, созданный для этой ВМ, не удалось освободить, и он может тарифицироваться; проверьте floating_ip_id / floating_ip и спросите человека, освободить ли его (release_floating_ip).")
 	}
 	return errAnswer(err, fields)
 }
@@ -4898,13 +4939,22 @@ func quotaRefusal(err error) string {
 // of an operation that ended in it (quotaFailure): one text, whose subject
 // is what fails again — the call, or the request the operation is of (a
 // call of *_operation again only reads it: «Риск», #1522, Р2).
-func quotaHint(ofOperation bool) string {
+func quotaHintEN(ofOperation bool) string {
 	if ofOperation {
-		return i18n.T("The quota is used up, so the request of this operation (the create) again will fail the same way. org_quotas shows the limits and the use, with a key that may read them; the quota is raised through Cloud.ru support; what to free instead is the person's decision — ask them.",
-			"Квота исчерпана, поэтому запрос этой операции (создание) ещё раз откажет так же. Лимиты и использование показывает org_quotas — ключом, которому их можно читать; квоту увеличивает поддержка Cloud.ru; что освободить вместо этого — решает человек, спросите его.")
+		return "The quota is used up, so the request of this operation (the create) again will fail the same way. org_quotas shows the limits and the use, with a key that may read them; the quota is raised through Cloud.ru support; what to free instead is the person's decision — ask them."
 	}
-	return i18n.T("The quota is used up, so the same call again will fail the same way. org_quotas shows the limits and the use, with a key that may read them; the quota is raised through Cloud.ru support; what to free instead is the person's decision — ask them.",
-		"Квота исчерпана, поэтому тот же вызов ещё раз откажет так же. Лимиты и использование показывает org_quotas — ключом, которому их можно читать; квоту увеличивает поддержка Cloud.ru; что освободить вместо этого — решает человек, спросите его.")
+	return "The quota is used up, so the same call again will fail the same way. org_quotas shows the limits and the use, with a key that may read them; the quota is raised through Cloud.ru support; what to free instead is the person's decision — ask them."
+}
+
+func quotaHintRU(ofOperation bool) string {
+	if ofOperation {
+		return "Квота исчерпана, поэтому запрос этой операции (создание) ещё раз откажет так же. Лимиты и использование показывает org_quotas — ключом, которому их можно читать; квоту увеличивает поддержка Cloud.ru; что освободить вместо этого — решает человек, спросите его."
+	}
+	return "Квота исчерпана, поэтому тот же вызов ещё раз откажет так же. Лимиты и использование показывает org_quotas — ключом, которому их можно читать; квоту увеличивает поддержка Cloud.ru; что освободить вместо этого — решает человек, спросите его."
+}
+
+func quotaHint(ofOperation bool) string {
+	return i18n.T(quotaHintEN(ofOperation), quotaHintRU(ofOperation))
 }
 
 // quotaCode is the form of a code of the platform that goes into the
@@ -4960,21 +5010,6 @@ func errAnswer(err error, fields map[string]any) string {
 			res["access_file_note"] = accessFileNote()
 		}
 	}
-	// A refusal of the platform for a quota carries one machine field for
-	// it, whatever the tool and with the reason it had (quotaRefusal).
-	// HTTP 408 (unknown outcome) takes unconditional priority over quota
-	// classification so we never claim the request definitely failed.
-	st := apiStatus(err)
-	if st != http.StatusRequestTimeout {
-		if code := quotaRefusal(err); code != "" {
-			details := map[string]any{}
-			if was, _ := res["details"].(map[string]any); was != nil {
-				details = maps.Clone(was)
-			}
-			details["cause"], details["platform_code"] = "quota", code
-			res["details"] = details
-		}
-	}
 	if _, ok := res["status"]; !ok {
 		res["status"] = "error"
 	}
@@ -5001,17 +5036,43 @@ func errAnswer(err error, fields map[string]any) string {
 		}
 		err = all[0]
 	}
+	// Classify HTTP status and quota strictly from the primary refusal
+	// (after all[0] selection) so a secondary refusal never leaks
+	// http_status, access_denied, or details.cause onto the top-level error.
+	// HTTP 408 (unknown outcome) takes unconditional priority over quota
+	// classification so we never claim the request definitely failed.
+	st := apiStatus(err)
+	isQuota := false
+	if st != http.StatusRequestTimeout {
+		if code := quotaRefusal(err); code != "" {
+			details := map[string]any{}
+			if was, _ := res["details"].(map[string]any); was != nil {
+				details = maps.Clone(was)
+			}
+			details["cause"], details["platform_code"] = "quota", code
+			res["details"] = details
+			isQuota = true
+		} else if provision.QuotaCategory(err) {
+			details := map[string]any{}
+			if was, _ := res["details"].(map[string]any); was != nil {
+				details = maps.Clone(was)
+			}
+			details["cause"] = "quota"
+			res["details"] = details
+			isQuota = true
+		}
+	}
 	reason, msg, hint := errReason(err, res)
 	if httpretry.RouteNotFound(err) {
 		// Whatever the client says of a 5xx: the address, not the
 		// service's state (D63).
 		hint = clierrors.RouteNotFoundHint()
 	}
-	if st != http.StatusRequestTimeout && quotaRefusal(err) != "" {
+	if isQuota {
 		// The same call again fails the same way: say what to read, and
-		// what changes the answer («Риск», conclusion 147, Р1). What to
-		// free is the person's to decide: the hint does not tell the
-		// model to choose what is «not needed» and delete it.
+		// what changes the answer. What to free is the person's to decide:
+		// the hint does not tell the model to choose what is not needed
+		// and delete it.
 		hint = quotaHint(false)
 	}
 	if hint != "" {

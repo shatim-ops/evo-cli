@@ -7,9 +7,11 @@ package engine
 import (
 	"bytes"
 	"context"
+	crand "crypto/rand"
 	stderrors "errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -785,6 +787,69 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	}
 
 	vmName := e.deployVMName()
+	// Reconcile any unresolved earlier Engine.Deploy attempt for this VM before
+	// checking name collisions or sending a new create request.
+	if pendingAttempts := e.deployReadState(stateFile).PendingEngineDeployAttempts(projectID, vmName); len(pendingAttempts) > 0 {
+		var matched *provision.VM
+		var matchedAttempt state.EngineDeployAttempt
+		for _, a := range pendingAttempts {
+			since := a.StartedAt
+			if since.IsZero() {
+				since = time.Now().Add(-24 * time.Hour)
+			}
+			found, _ := provision.FindCreatedVMChecked(ctx, e.Cloud, projectID, vmName, since, a.Description)
+			if found != nil {
+				matched = found
+				matchedAttempt = a
+				break
+			}
+		}
+		if matched == nil {
+			return state.DeploymentRecord{}, clerrors.New(clerrors.CodeVMProvisionFailed,
+				i18n.Tf("previous VM creation attempt for %s still has an unknown outcome; no new VM was requested",
+					"исход предыдущей попытки создания ВМ %s всё ещё неизвестен; новая ВМ не запрашивалась", vmName),
+				i18n.T("Check the VM list ('evo vm list') before retrying 'evo deploy'.",
+					"Проверьте список ВМ ('evo vm list') перед повтором 'evo deploy'."))
+		}
+		stateFile.ForgetDeployAttempt(matchedAttempt.Description)
+		rec := state.DeploymentRecord{
+			ID:                matched.ID,
+			VMID:              matched.ID,
+			VMIP:              matched.PublicIP,
+			FloatingIPID:      matchedAttempt.FloatingIPID,
+			ProjectID:         projectID,
+			CreatedBy:         e.Maker(),
+			VMFlavor:          flavorName,
+			Region:            region,
+			VMName:            vmName,
+			ZoneName:          matchedAttempt.ZoneName,
+			FlavorName:        matchedAttempt.FlavorName,
+			SSHUser:           matchedAttempt.SSHUser,
+			SecurityGroupID:   matchedAttempt.SecurityGroupID,
+			SecurityGroupName: matchedAttempt.SecurityGroupName,
+			Status:            "creating",
+			ComposeHash:       project.Hash,
+			ComposePath:       composePath(opts.ComposeFile),
+			ExposedPorts:      project.Ports,
+			CreatedAt:         time.Now(),
+			UpdatedAt:         time.Now(),
+		}
+		if matched.Name != "" {
+			rec.VMName = matched.Name
+		}
+		if matchedAttempt.FloatingIP != "" && rec.VMIP == "" {
+			rec.VMIP = matchedAttempt.FloatingIP
+		}
+		stateFile.UpsertDeployment(rec)
+		if werr := state.Write(statePath, stateFile); werr != nil {
+			return rec, clerrors.Wrap(clerrors.CodeVMProvisionFailed,
+				i18n.Tf("VM %q was created, but the state file could not be saved", "ВМ %q создана, но файл state не удалось сохранить", matched.ID),
+				i18n.Tf("VM %q is running and billed. Delete it in the Cloud.ru console, or fix the state file problem and record it there.",
+					"ВМ %q работает и тарифицируется. Удалите её в консоли Cloud.ru или устраните проблему с файлом state и запишите ВМ туда.", matched.ID),
+				e.deployStateError(werr))
+		}
+		return rec, nil
+	}
 	// A VM of the project with this name, one this folder did not make, is
 	// refused here, before the question (FB170-2, D73): the create would
 	// get a 409 after the consent.
@@ -874,6 +939,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	req := provision.CreateVMRequest{
 		ProjectID:          projectID,
 		Name:               vmName,
+		Description:        "evo-vm-" + crand.Text(),
 		FlavorName:         flavorAPIName,
 		AvailabilityZoneID: region,
 		ImageName:          imgDetail.Name,
@@ -971,11 +1037,37 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		return state.DeploymentRecord{}, createErr
 	}
 	if createErr != nil {
-		// The VM can exist although the call failed (timeout, Ctrl-C, a
-		// lost answer). Then it is billed and its FIP is attached: record
-		// both below instead of releasing the FIP and forgetting the VM.
-		vm = provision.FindCreatedVM(e.Cloud, projectID, vmName, createStart)
+		// The VM can exist although the call failed (HTTP 408, timeout, Ctrl-C,
+		// a lost answer). Reconcile by this attempt's marker before deciding
+		// whether to release the boot FIP or keep a recovery receipt.
+		var listErr error
+		vm, listErr = provision.FindCreatedVMChecked(ctx, e.Cloud, projectID, vmName, createStart, req.Description)
 		if vm == nil {
+			if provision.HTTPStatus(createErr) == http.StatusRequestTimeout || listErr != nil {
+				// Ownership of the VM and binding of the boot FIP are not
+				// established: keep a recovery receipt and do not release the IP.
+				var fipID, fipAddr string
+				if bootFIP != nil {
+					fipID, fipAddr = bootFIP.ID, bootFIP.IPAddress
+				}
+				stateFile.NoteEngineDeployAttempt(state.EngineDeployAttempt{
+					ProjectID:         projectID,
+					VMName:            vmName,
+					Description:       req.Description,
+					FloatingIPID:      fipID,
+					FloatingIP:        fipAddr,
+					SSHUser:           sshUser,
+					ZoneName:          network.ZoneName,
+					FlavorName:        flavorAPIName,
+					SecurityGroupID:   network.SecurityGroupID,
+					SecurityGroupName: network.SecurityGroup,
+					StartedAt:         createStart,
+				}, e.Maker())
+				if werr := state.Write(statePath, stateFile); werr != nil {
+					e.Printer.Warning(i18n.Tf("the state file could not be saved (%v)", "файл state не удалось сохранить (%v)", e.deployStateError(werr)))
+				}
+				return state.DeploymentRecord{}, createErr
+			}
 			_ = e.releaseBootFIP(bootFIP, projectID) // the warning is printed
 			return state.DeploymentRecord{}, createErr
 		}

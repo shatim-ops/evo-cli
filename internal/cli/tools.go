@@ -834,6 +834,18 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			delete(confirmed, "name")
 			confirmed["subnet_id"] = id
 		}
+		if t.Name == "destroy" && args["name"] != nil && args["vm_id"] == nil {
+			// A VM name can move while the prompt is open. The confirmation
+			// and the journal must use the UUID shown here.
+			target, _ := resp["target"].(map[string]any)
+			id, _ := target["id"].(string)
+			if !uuidPattern.MatchString(id) {
+				return "", clerrors.New(clerrors.CodeUsage, i18n.T("the VM preview has no target UUID", "в превью ВМ отсутствует UUID цели"),
+					i18n.T("Select the VM by UUID from 'evo vm list'.", "Выберите ВМ по UUID в «evo vm list»."))
+			}
+			delete(confirmed, "name")
+			confirmed["vm_id"] = id
+		}
 		var preview confirm.Preview
 		if !human {
 			preview = toolPreview(t.Name, resp)

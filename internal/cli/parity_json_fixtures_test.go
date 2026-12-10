@@ -115,7 +115,7 @@ type provisionMarkers map[string]bool
 
 func (seen provisionMarkers) comparableWrite(t *testing.T, tool, write string) string {
 	t.Helper()
-	if (tool != "provision" && tool != "deploy_apply") || !strings.HasPrefix(write, vmCreateWrite) {
+	if (tool != "provision" && tool != "deploy_apply" && tool != "deploy") || !strings.HasPrefix(write, vmCreateWrite) {
 		return sameFIPReceipt(write)
 	}
 	query, body, _ := strings.Cut(strings.TrimPrefix(write, vmCreateWrite), " ")

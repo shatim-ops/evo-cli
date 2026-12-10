@@ -78,17 +78,29 @@ func doctorAccessFileNote() string {
 		"Для любого файла с паролем ВМ из checks (относительно каталога настроек evo): передайте этот путь человеку и не читайте содержимое файла.")
 }
 
+type pendingAccessSnap struct {
+	sf    *state.File
+	shown map[string]bool
+}
+
 // Return only receipts for this intent and the principal checking its project.
 func (r *Registry) pendingAccessHint(in intent.Intent, checked *engine.Engine) string {
-	if in.ID == "" || in.ProjectID == "" || checked == nil || (in.Tool != "provision" && in.Tool != "deploy_apply") || !r.admitRecordProject(in.ProjectID) {
-		return ""
-	}
 	root, ok := r.stateDir()
-	if !ok || r.newEngine == nil {
+	if !ok {
 		return ""
 	}
 	sf, err := state.Read(state.DefaultPath(root))
 	if err != nil {
+		return ""
+	}
+	return r.pendingAccessHintFrom(sf, in, checked, nil)
+}
+
+func (r *Registry) pendingAccessHintFrom(sf *state.File, in intent.Intent, checked *engine.Engine, shown map[string]bool) string {
+	if sf == nil || in.ID == "" || in.ProjectID == "" || checked == nil || (in.Tool != "provision" && in.Tool != "deploy_apply") || !r.admitRecordProject(in.ProjectID) {
+		return ""
+	}
+	if r.newEngine == nil {
 		return ""
 	}
 	project := in.ProjectID
@@ -105,6 +117,7 @@ func (r *Registry) pendingAccessHint(in intent.Intent, checked *engine.Engine) s
 		return ""
 	}
 	var eng *engine.Engine
+	var err error
 	if r.projectBound {
 		eng, err = r.engineForRecord(project)
 	} else {
@@ -119,6 +132,9 @@ func (r *Registry) pendingAccessHint(in intent.Intent, checked *engine.Engine) s
 	var note string
 	for _, a := range receipts {
 		note += ". " + r.provisionAccessNote(a)
+		if shown != nil && a.Path != "" {
+			shown[a.Path] = true
+		}
 	}
 	return note
 }

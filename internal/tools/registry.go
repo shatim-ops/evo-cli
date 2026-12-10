@@ -124,6 +124,52 @@ type Registry struct {
 	stateDirOf string
 
 	pending PendingNotice
+
+	// destroyPins remembers the VM UUID shown in a destroy-by-name preview
+	// for (projectID, name) so a subsequent confirmed destroy by name is
+	// refused with USAGE and required to pass vm_id instead.
+	destroyPinMu sync.Mutex
+	destroyPins  map[destroyPinKey]string
+}
+
+type destroyPinKey struct {
+	project string
+	name    string
+}
+
+func (r *Registry) pinDestroyPreview(projectID, name, vmID string) {
+	if name == "" || vmID == "" {
+		return
+	}
+	r.destroyPinMu.Lock()
+	defer r.destroyPinMu.Unlock()
+	if r.destroyPins == nil {
+		r.destroyPins = make(map[destroyPinKey]string)
+	}
+	r.destroyPins[destroyPinKey{project: projectID, name: name}] = vmID
+}
+
+func (r *Registry) pinnedDestroyPreview(projectID, name string) (string, bool) {
+	if name == "" {
+		return "", false
+	}
+	r.destroyPinMu.Lock()
+	defer r.destroyPinMu.Unlock()
+	id, ok := r.destroyPins[destroyPinKey{project: projectID, name: name}]
+	return id, ok
+}
+
+func (r *Registry) clearDestroyPinByID(projectID, vmID string) {
+	if vmID == "" {
+		return
+	}
+	r.destroyPinMu.Lock()
+	defer r.destroyPinMu.Unlock()
+	for k, id := range r.destroyPins {
+		if k.project == projectID && id == vmID {
+			delete(r.destroyPins, k)
+		}
+	}
 }
 
 // MCPCallBudget is how long a call of evo mcp may wait for the cloud before

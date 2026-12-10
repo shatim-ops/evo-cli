@@ -800,11 +800,19 @@ const approvalNoteDestroyTarget = "Stop here. Show this preview to the user and 
 	"show that targeted preview to the user for explicit approval, and then call destroy with that same vm_id and confirmed=true. " +
 	"Do not confirm by name from this preview. Never decide it yourself."
 
-// withApprovalNoteFor adds approvalNote (or approvalNoteDestroyTarget for an
-// untargeted destroy preview with a recorded VM) to a confirmation_required
-// answer and leaves every other answer as it is. Re-encoding sorts the keys
-// and indents: tools already answer that way (toJSON over a map), so nothing a
-// client relies on changes.
+// approvalNoteDestroyByName is attached when destroy was previewed by name
+// (without vm_id): confirming by name is unsafe if a VM is renamed or
+// recreated between preview and confirmation, so confirmation must pin the
+// UUID from target.id.
+const approvalNoteDestroyByName = "Stop here. Show this preview to the user and ask for explicit approval. " +
+	"Confirming destroy by name after a preview is refused with USAGE because a VM name can move to another VM: " +
+	"after the user approves, call destroy with vm_id set to target.id from this preview and confirmed=true, not by name. " +
+	"Never decide it yourself."
+
+// withApprovalNoteFor adds approvalNote (or a destroy-specific approval note)
+// to a confirmation_required answer and leaves every other answer as it is.
+// Re-encoding sorts the keys and indents: tools already answer that way
+// (toJSON over a map), so nothing a client relies on changes.
 func withApprovalNoteFor(tool string, args map[string]any, text string) string {
 	if !bytes.Contains([]byte(text), []byte(`"confirmation_required"`)) {
 		return text
@@ -819,8 +827,11 @@ func withApprovalNoteFor(tool string, args map[string]any, text string) string {
 		return text
 	}
 	note := approvalNote
-	if isUntargetedDestroy(tool, args) && hasPreviewVMTarget(obj) {
+	switch {
+	case isUntargetedDestroy(tool, args) && hasPreviewVMTarget(obj):
 		note = approvalNoteDestroyTarget
+	case isNamedDestroy(tool, args) && hasPreviewTargetID(obj):
+		note = approvalNoteDestroyByName
 	}
 	obj["approval"] = note
 	b, err := json.MarshalIndent(obj, "", "  ")
@@ -837,6 +848,24 @@ func isUntargetedDestroy(tool string, args map[string]any) bool {
 	vmID, _ := args["vm_id"].(string)
 	name, _ := args["name"].(string)
 	return strings.TrimSpace(vmID) == "" && strings.TrimSpace(name) == ""
+}
+
+func isNamedDestroy(tool string, args map[string]any) bool {
+	if tool != "destroy" {
+		return false
+	}
+	vmID, _ := args["vm_id"].(string)
+	name, _ := args["name"].(string)
+	return strings.TrimSpace(vmID) == "" && strings.TrimSpace(name) != ""
+}
+
+func hasPreviewTargetID(obj map[string]any) bool {
+	target, _ := obj["target"].(map[string]any)
+	if target == nil {
+		return false
+	}
+	id, _ := target["id"].(string)
+	return strings.TrimSpace(id) != ""
 }
 
 func hasPreviewVMTarget(obj map[string]any) bool {

@@ -436,7 +436,7 @@ func safeCreateError(err error, secret bool) error {
 	}
 	msg := i18n.T("the VM creation request failed", "не удалось выполнить запрос на создание ВМ")
 	if st := provision.HTTPStatus(err); st != 0 {
-		return clierrors.Wrap(code, fmt.Sprintf("%s (HTTP %d)", msg, st), "", &provision.StatusError{Status: st})
+		return clierrors.Wrap(code, fmt.Sprintf("%s (HTTP %d)", msg, st), "", &provision.StatusError{Status: st, Quota: provision.QuotaCategory(err)})
 	}
 	return clierrors.New(code, msg, "")
 }

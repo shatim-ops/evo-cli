@@ -97,7 +97,7 @@ var HTTPRestrictions = []Restriction{
 		Summary: "by default the MCP cloud wait budget is ~45 s (MCPCallBudget). Continue with next_tool and next_args. wait_seconds takes at most 45. For async deletes (including dns_zone_delete and k8s_nodepool_delete), wait=false skips the outcome read and wait=true waits at most 45 s. On deleting, follow the read tool in next_tool with next_args. For ca_delete, use ca_get for the same app. An interrupted wait keeps the started operation ID. The CLI has no MCP budget; evo ca delete --wait waits up to 2 minutes"},
 	{ID: "H15", StdioToo: true,
 		Where: "internal/tools/tools.go", Symbol: "recordedTarget(eng.StateDir)",
-		Summary: "destroy confirmed without vm_id or name, with a deployment recorded in the server's folder, deletes nothing: USAGE with the recorded vm_id; the preview names the target as before; evo destroy in a terminal is as before"},
+		Summary: "destroy confirmed without vm_id or name, with a deployment recorded in the server's folder, deletes nothing: USAGE with the recorded vm_id; untargeted preview advises fetching a targeted preview by vm_id (UUID) for explicit approval and confirming by that same vm_id, never by name; evo destroy in a terminal is as before"},
 	{ID: "H16", StdioToo: true,
 		Where: "internal/cli/mcp.go", Symbol: "targets.keep(&eng.Config, named)",
 		Summary: "the project and the zone are the server's from its start (or from the first call with a key, when it started without one): a config edited later does not move the session (a call's own project_id or zone does), every answer then carries config_changed, and the key is read anew on each call; a CLI call reads the config it runs with"},

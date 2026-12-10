@@ -33,10 +33,30 @@ type DestroyOptions struct {
 	Result *DestroyResult
 	Force  bool // skip confirmation prompt (--force / --yes)
 	DryRun bool // show what would be deleted and stop
+	// PendingRulesOnly limits an untargeted destroy (H15) to leftover rule
+	// cleanup: under the state lock, any active deployment is refused with
+	// UntargetedDestroyActiveError before touching the VM.
+	PendingRulesOnly bool
 	// Gate, when set, asks for consent to the preview instead of
 	// confirm.Ask: the destroy tool sets it for 'evo destroy', which shows
 	// the preview with the tool's answer as its details (spec REQ-4).
 	Gate func(ctx context.Context, p confirm.Preview) (bool, error)
+}
+
+// UntargetedDestroyActiveError reports that an untargeted non-terminal destroy
+// restricted to leftover rule cleanup encountered an active deployment under
+// the state lock (H15).
+type UntargetedDestroyActiveError struct {
+	VMID string
+}
+
+func (e *UntargetedDestroyActiveError) Error() string {
+	return i18n.T("destroy without vm_id or name deletes nothing when confirmed without a terminal: name the target from the preview",
+		"destroy без vm_id или name с подтверждением без терминала ничего не удаляет: назовите цель из превью")
+}
+
+func (e *UntargetedDestroyActiveError) Unwrap() error {
+	return clerrors.New(clerrors.CodeUsage, e.Error(), "")
 }
 
 type DestroyResult struct {
@@ -121,6 +141,9 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	pending := sgrules.Pending(stateFile)
 	if err := e.checkDestroyScope(ctx, stateFile, active, pending); err != nil {
 		return err
+	}
+	if opts.PendingRulesOnly && active != nil {
+		return &UntargetedDestroyActiveError{VMID: active.VMID}
 	}
 	if active == nil {
 		if len(pending) > 0 {

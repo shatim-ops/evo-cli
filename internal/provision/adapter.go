@@ -477,6 +477,7 @@ func hintRequestTimeout() string {
 type StatusError struct {
 	Status int
 	Body   string
+	Quota  bool
 }
 
 func (e *StatusError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.Status, e.Body) }

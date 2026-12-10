@@ -56,8 +56,36 @@ func TestDestroyTargeted_SaysWhatStaysOpenToTheInternet(t *testing.T) {
 	if m["status"] != "confirmation_required" || !strings.Contains(string(raw), `"r-ssh"`) || strings.Contains(string(raw), "r-private") {
 		t.Fatalf("destroy by vm_id: open_to_internet_left = %s in %s", raw, text)
 	}
-	if !strings.Contains(string(raw), `"SSH-access_ru.AZ-1"`) || !strings.Contains(string(raw), `"shared":true`) || !strings.Contains(string(raw), `"interfaces":2`) || !strings.Contains(string(raw), `"port_range":"22:22"`) {
-		t.Errorf("open_to_internet_left missing group/shared/rule details: %s", raw)
+	var decoded struct {
+		Groups []struct {
+			ID         string `json:"id"`
+			Name       string `json:"name"`
+			Shared     bool   `json:"shared"`
+			Interfaces int    `json:"interfaces"`
+			Rules      []struct {
+				ID        string `json:"id"`
+				Protocol  string `json:"protocol"`
+				PortRange string `json:"port_range"`
+			} `json:"rules"`
+		} `json:"groups"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal open_to_internet_left: %v (%s)", err, raw)
+	}
+	if len(decoded.Groups) != 1 || decoded.Groups[0].Name != "SSH-access_ru.AZ-1" || !decoded.Groups[0].Shared || decoded.Groups[0].Interfaces != 2 {
+		t.Fatalf("open_to_internet_left groups = %+v, want SSH-access_ru.AZ-1 shared=true interfaces=2", decoded.Groups)
+	}
+	foundSSH := false
+	for _, rule := range decoded.Groups[0].Rules {
+		if rule.ID == "r-ssh" {
+			foundSSH = true
+			if rule.Protocol != "tcp" || rule.PortRange != "22:22" {
+				t.Errorf("r-ssh rule = %+v, want protocol=tcp port_range=22:22", rule)
+			}
+		}
+	}
+	if !foundSSH {
+		t.Fatalf("open_to_internet_left missing r-ssh rule: %s", raw)
 	}
 	msg, _ := m["message"].(string)
 	// Said before the call for approval: a part of what is approved, without

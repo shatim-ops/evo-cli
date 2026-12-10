@@ -499,6 +499,12 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 	hasAccessFile := false
 	pending := s.pendingIntents(root)
 	vmIDs := s.doctorVMIDs(pending)
+	sf, sfErr := state.Read(state.DefaultPath(root))
+	var accessSnap *pendingAccessSnap
+	shownPaths := map[string]bool{}
+	if sfErr == nil {
+		accessSnap = &pendingAccessSnap{sf: sf, shown: shownPaths}
+	}
 	pendingCheck := func(status, detail string) DoctorCheck {
 		return DoctorCheck{Name: "pending operation", Status: status, Detail: detail, Untrusted: []string{"detail"}}
 	}
@@ -519,7 +525,13 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		}
 		recordedID, recorded := vmIDs[pendingRecordID{in.Dir, in.ID}]
 		if recorded && recordedID == "" {
-			note, access := s.pendingNote(in, eng)
+			var note string
+			var access bool
+			if accessSnap != nil {
+				note, access = s.pendingNote(in, eng, accessSnap)
+			} else {
+				note, _ = s.pendingNote(in, nil)
+			}
 			if access {
 				hasAccessFile = true
 			}
@@ -530,15 +542,25 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		}
 		found, settled, id := s.checkPending(ctx, in, eng, recordedID)
 		if settled {
-			if ah := s.pendingAccessHint(in, eng); ah != "" {
-				found += ah
-				hasAccessFile = true
+			if accessSnap != nil {
+				// Settled pending operations are CheckOK (closed), while any
+				// remaining VM access receipt still deserves its own CheckWarn.
+				if ah := s.pendingAccessHintFrom(accessSnap.sf, in, eng, nil); ah != "" {
+					found += ah
+					hasAccessFile = true
+				}
 			}
 			intent.Close(in, settledOutcome(in, id))
 			checks = append(checks, pendingCheck(CheckOK, found))
 			continue
 		}
-		detail, access := s.pendingNote(in, eng)
+		var detail string
+		var access bool
+		if accessSnap != nil {
+			detail, access = s.pendingNote(in, eng, accessSnap)
+		} else {
+			detail, _ = s.pendingNote(in, nil)
+		}
 		if access {
 			hasAccessFile = true
 		}
@@ -548,9 +570,12 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		checks = append(checks, pendingCheck(CheckWarn, detail))
 	}
 	// A floating IP with an unanswered create may still be billed.
-	if sf, err := state.Read(state.DefaultPath(root)); err == nil {
-		if activeProject != "" {
+	if sfErr == nil {
+		if activeProject != "" && defaultEngine != nil {
 			for _, a := range sf.PendingVMAccess(activeProject, defaultEngine.Maker(), "") {
+				if shownPaths[a.Path] {
+					continue
+				}
 				checks = append(checks, DoctorCheck{Name: "VM access", Status: CheckWarn, Detail: s.provisionAccessNote(a)})
 				hasAccessFile = true
 			}

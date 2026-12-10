@@ -155,7 +155,7 @@ func vmCreateError(err error, secret bool) error {
 	reason, _, _ := errReason(err, nil)
 	msg := i18n.T("the VM creation request failed", "не удалось выполнить запрос на создание ВМ")
 	if st := apiStatus(err); st != 0 {
-		status := &provision.StatusError{Status: st}
+		status := &provision.StatusError{Status: st, Quota: provision.QuotaCategory(err)}
 		return clierrors.Wrap(reason, fmt.Sprintf("%s (HTTP %d)", msg, st), uncodedHint(status, clierrors.CodeAPIError), status)
 	}
 	return clierrors.New(reason, msg, "")

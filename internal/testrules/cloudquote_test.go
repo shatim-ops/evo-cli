@@ -105,7 +105,6 @@ var unquotedCloudFlows = map[string]int{
 	"internal/tools/tools.go|Registry.provisionVM":                9,
 	"internal/tools/tools.go|destroyDeleting":                     1,
 	"internal/tools/tools.go|destroyTargetPreview":                3,
-	"internal/tools/tools.go|fipLeftAnswer":                       1,
 	"internal/tools/tools_backup.go|Registry.planBackupCreate":    2,
 	"internal/tools/tools_backup.go|Registry.planBackupRestore":   1,
 	"internal/tools/tools_ca.go|Registry.planCaStartStop":         1,

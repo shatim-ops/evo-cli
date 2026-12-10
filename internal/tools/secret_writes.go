@@ -8,7 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"strings"
+	"net/netip"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -76,6 +76,7 @@ var (
 var refusalKeys = map[string]bool{
 	"status": true, "reason": true, "hint": true, "warning": true, "argument": true, "format": true,
 	"access_denied": true, "http_status": true, apiStatusField: true,
+	"access_file": true, "access_file_note": true, "floating_ip_release_unconfirmed": true,
 }
 
 // untrustedError reports an error answer whose text is a service's: its
@@ -123,11 +124,15 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 	if st, ok := m[apiStatusField].(float64); ok {
 		status = int(st)
 	}
+	unknown := intent.OutcomeUnknown(reason, status)
 	var msg string
 	switch {
-	case status == http.StatusRequestTimeout:
+	case unknown && status != 0:
 		msg = i18n.Tf("%s outcome is unknown (%s, HTTP %d): the service's text is not shown, the call carried a secret",
 			"Исход %s неизвестен (%s, HTTP %d): текст сервиса не показан — вызов нёс секрет", tool, reason, status)
+	case unknown:
+		msg = i18n.Tf("%s outcome is unknown (%s): the service's text is not shown, the call carried a secret",
+			"Исход %s неизвестен (%s): текст сервиса не показан — вызов нёс секрет", tool, reason)
 	case status != 0:
 		msg = i18n.Tf("%s refused (%s, HTTP %d): the service's text is not shown, the call carried a secret",
 			"Отказ %s (%s, HTTP %d): текст сервиса не показан — вызов нёс секрет", tool, reason, status)
@@ -141,11 +146,26 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 			out[k] = v
 		}
 	}
-	// The cause evo names by the code of the refusal (a quota, a state) is
-	// evo's word: it stays, what the platform wrote beside it does not
-	// («Риск» to #2419). On HTTP 408 the outcome is unknown, so never carry
-	// a definite-refusal cause such as quota.
-	if status != http.StatusRequestTimeout {
+	// Preserve validated floating IP identifiers when a boot FIP could not be
+	// released after a failed VM create, and keep them marked _untrusted.
+	if unconfirmed, _ := m["floating_ip_release_unconfirmed"].(bool); unconfirmed {
+		var untrustedOut []string
+		if id, _ := m["floating_ip_id"].(string); safeFIPID(id) {
+			out["floating_ip_id"] = id
+			untrustedOut = append(untrustedOut, "floating_ip_id")
+		}
+		if ip, _ := m["floating_ip"].(string); safeFIPAddr(ip) {
+			out["floating_ip"] = ip
+			untrustedOut = append(untrustedOut, "floating_ip")
+		}
+		if len(untrustedOut) > 0 {
+			out["_untrusted"] = untrustedOut
+		}
+	}
+	// Keep evo's structured refusal cause (e.g. quota) while dropping platform
+	// free-text. On an unknown outcome (such as HTTP 408 or 5xx), never carry
+	// a definite-refusal cause.
+	if !unknown {
 		if d, _ := m["details"].(map[string]any); d != nil && d["cause"] != nil {
 			out["details"] = map[string]any{"cause": d["cause"]}
 		}
@@ -160,6 +180,13 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 		// specific unknown-outcome hints (such as pgCreateOfExisting).
 		if hint == "" || provision.IsRejectedSeeMessageHint(hint) || isQuotaHint(hint) {
 			out["hint"] = hiddenTimeoutHint()
+		}
+	case unknown:
+		// 5xx or a lost answer also has an unknown outcome: keep specific
+		// domain hints (such as pgCreateOfExisting), replace empty or
+		// definite-refusal hints with a generic unknown-outcome hint.
+		if hint == "" || provision.IsRejectedSeeMessageHint(hint) || isQuotaHint(hint) {
+			out["hint"] = hiddenUnknownHint()
 		}
 	case status == http.StatusTooManyRequests:
 		// 429 is a temporary rate limit: never apply the "rejected,
@@ -187,18 +214,46 @@ func isHiddenClientRejection(status int) bool {
 	return intent.DefiniteRefusal(status) && status != http.StatusTooManyRequests
 }
 
-// isQuotaHint reports a quota-refusal hint (quotaHint) claiming that repeating
-// the call will fail the same way. On HTTP 408 the outcome is unknown, so a
-// quota hint must never contradict it.
+// isQuotaHint reports an exact quota-refusal hint (quotaHint) claiming that
+// repeating the call will fail the same way. Exact matching ensures a cloud
+// resource name embedded in another hint (e.g. pgCreateOfExisting) is never
+// misclassified as a quota hint.
 func isQuotaHint(hint string) bool {
-	return strings.Contains(hint, "will fail the same way") ||
-		strings.Contains(hint, "откажет так же")
+	return hint == quotaHintEN(false) || hint == quotaHintRU(false) ||
+		hint == quotaHintEN(true) || hint == quotaHintRU(true)
 }
 
 func hiddenTimeoutHint() string {
 	return i18n.T(
 		"Request timed out (HTTP 408) and the outcome is unknown; the service's details are hidden because the call carried a secret. Check the actual result before retrying to avoid duplicates.",
 		"Истекло время ожидания запроса (HTTP 408), исход операции неизвестен; детали ответа сервиса скрыты, так как вызов нёс секрет. Проверьте фактический результат перед повтором, чтобы избежать дублей.")
+}
+
+func hiddenUnknownHint() string {
+	return i18n.T(
+		"The outcome is unknown; the service's details are hidden because the call carried a secret. Check the actual result before retrying to avoid duplicates.",
+		"Исход операции неизвестен; детали ответа сервиса скрыты, так как вызов нёс секрет. Проверьте фактический результат перед повтором, чтобы избежать дублей.")
+}
+
+func safeFIPID(id string) bool {
+	if len(id) == 0 || len(id) > 128 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func safeFIPAddr(ip string) bool {
+	if ip == "" {
+		return false
+	}
+	_, err := netip.ParseAddr(ip)
+	return err == nil
 }
 
 func hiddenRefusalHint(status int) string {
