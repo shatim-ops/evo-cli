@@ -1491,11 +1491,11 @@ func TestK8sUpgrade_OperationIDPersistsAcrossRestart(t *testing.T) {
 func TestK8sUpgrade_CancelWhileWaitingKeepsReceipt(t *testing.T) {
 	eng := &engine.Engine{Config: config.Config{KeyID: "a"}}
 	rec := k8sUpgradeReceipt{Key: eng.Maker()}
-	if rec.sameMaker(nil) {
+	if rec.sameMaker(context.Background(), nil) {
 		t.Error("sameMaker(nil) must be false")
 	}
 	var empty k8sUpgradeReceipt
-	if empty.sameMaker(eng) {
+	if empty.sameMaker(context.Background(), eng) {
 		t.Error("empty receipt must not match any maker")
 	}
 

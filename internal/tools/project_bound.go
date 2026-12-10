@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -258,6 +259,7 @@ func (r *Registry) admitCall(t Tool, next Handler) Handler {
 			if eng == nil || !r.admitRecordProject(eng.Config.ProjectID) || (id != "" && projectscope.Canonical(eng.Config.ProjectID) != id) {
 				return errResult(clierrors.ProjectRequired()), true
 			}
+			callAuthPinOf(ctx).setEngineIfEmpty(eng)
 			ctx = withCallProject(ctx, eng.Config.ProjectID)
 			if t.Name == "deploy" {
 				// Check the local target before resolving image IDs or opening an intent.
@@ -350,7 +352,7 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 				if c.primary != "" {
 					if eng, err := r.pinnedEngineFor(withCallProject(ctx, c.primary)); err == nil && eng != nil && projectscope.Canonical(eng.Config.ProjectID) == c.primary {
 						var saID string
-						if m := eng.Maker(); m != nil {
+						if m := pinnedMaker(ctx, eng); m != nil {
 							saID = m.ServiceAccountID
 						}
 						if fp := makerFingerprint(eng); fp != "" || saID != "" {
@@ -1017,13 +1019,16 @@ var (
 		}
 		if known && !owner.conflict && c.r.admitRecordProject(owner.project) {
 			eng, err := c.r.pinnedEngineFor(withCallProject(ctx, owner.project))
-			if err == nil && owner.matches(eng) {
+			if err == nil && owner.matchesContext(ctx, eng, c.group == "k8s") {
 				c.primary = owner.project
 				if c.group == "k8s" && owner.resourceID != "" {
 					c.admittedOp = &admittedK8sOperation{
-						project:    owner.project,
-						resourceID: owner.resourceID,
-						tool:       owner.tool,
+						project:            owner.project,
+						resourceID:         owner.resourceID,
+						tool:               owner.tool,
+						attemptStartedAt:   owner.attemptStartedAt,
+						operationCreatedAt: owner.operationCreatedAt,
+						rotatedKey:         owner.rotatedKey,
 					}
 				}
 				return nil
@@ -1180,14 +1185,21 @@ type operationSet struct {
 type operationOwner struct {
 	project, fingerprint, saID string
 	resourceID, tool           string
+	attemptStartedAt           time.Time
+	operationCreatedAt         string
+	rotatedKey                 bool
 	conflict                   bool
 }
 
-func (o operationOwner) matches(eng *engine.Engine) bool {
+func (o operationOwner) matchesContext(ctx context.Context, eng *engine.Engine, resolveIAM bool) bool {
 	if eng == nil || o.project == "" || projectscope.Canonical(eng.Config.ProjectID) != o.project {
 		return false
 	}
-	if cur := eng.Maker(); o.saID != "" && cur != nil && cur.ServiceAccountID != "" {
+	cur := pinnedMaker(ctx, eng)
+	if resolveIAM && o.saID != "" && (cur == nil || cur.ServiceAccountID == "") {
+		cur, _ = effectiveMaker(ctx, eng)
+	}
+	if o.saID != "" && cur != nil && cur.ServiceAccountID != "" {
 		return o.saID == cur.ServiceAccountID
 	}
 	return o.fingerprint != "" && makerFingerprint(eng) == o.fingerprint
@@ -1238,6 +1250,12 @@ func (o *operationSet) rememberOwner(group, id string, owner operationOwner) {
 	}
 	if !owner.conflict && previous.tool != "" && owner.tool == "" {
 		owner.tool = previous.tool
+	}
+	if !owner.conflict && !previous.attemptStartedAt.IsZero() && owner.attemptStartedAt.IsZero() {
+		owner.attemptStartedAt = previous.attemptStartedAt
+	}
+	if !owner.conflict && previous.operationCreatedAt != "" && owner.operationCreatedAt == "" {
+		owner.operationCreatedAt = previous.operationCreatedAt
 	}
 	o.ids[key] = owner
 }

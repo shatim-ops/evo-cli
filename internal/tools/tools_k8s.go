@@ -21,7 +21,6 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/mk8s"
-	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -553,7 +552,7 @@ func (s *Registry) handleK8sOperation(ctx context.Context, args map[string]any) 
 			return nil, err
 		}
 		if hasExpected && expected.resourceID != "" {
-			if op == nil || op.ID != id || op.ResourceID == "" || projectscope.Canonical(op.ResourceID) != expected.resourceID {
+			if err := verifyK8sUpgradeOpForAttempt(op, id, expected.resourceID, expected.attemptStartedAt, expected.operationCreatedAt, expected.rotatedKey); err != nil {
 				provErr = newK8sOpProvenanceError(id, expected)
 				return nil, provErr.err
 			}

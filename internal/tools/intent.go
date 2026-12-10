@@ -63,7 +63,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	// «Риск», conclusion 177, У9).
 	eng, noEngine := r.engineOfProjectCall(ctx, args)
 	if eng != nil {
-		in.Zone, in.Key = eng.Config.Region, eng.Maker()
+		in.Zone, in.Key = eng.Config.Region, pinnedMaker(ctx, eng)
 		if r.projectBound || networkCreate(name) || cardOf(name) == kindDisk {
 			in.KeyFingerprint = makerFingerprint(eng)
 		}
@@ -277,6 +277,15 @@ func (r *Registry) engineOfCall(args map[string]any) (*engine.Engine, error) {
 func (r *Registry) engineOfProjectCall(ctx context.Context, args map[string]any) (*engine.Engine, error) {
 	if r.newEngine == nil {
 		return nil, clierrors.ProjectRequired()
+	}
+	if pin := callAuthPinOf(ctx); pin != nil && pin.pinnedEngine() != nil {
+		callCtx := ctx
+		if callProject(ctx) == "" {
+			if p := stringArg(args, "project_id"); p != "" {
+				callCtx = withCallProject(ctx, p)
+			}
+		}
+		return r.pinnedEngineFor(callCtx)
 	}
 	if id := callProject(ctx); id != "" {
 		return r.newEngine(map[string]any{"ProjectID": id})

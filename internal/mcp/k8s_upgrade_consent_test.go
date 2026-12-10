@@ -444,11 +444,11 @@ func TestMCPHTTP_K8sUpgradeReceiptDiskErrorDoesNotLeakHomePath(t *testing.T) {
 	}
 }
 
-// R3 MEDIUM-4 (mutant R4 #6): preview_id MUST be strictly one-use. When the
-// first confirmed attempt receives a definite refusal (HTTP 400 leaving the
-// resource unchanged and the transition still valid), repeating the call with
-// the SAME already-spent preview_id MUST return a fresh confirmation_required
-// (new preview_id) and keep POST count at 1.
+// preview_id MUST be strictly one-use. When the first confirmed attempt
+// receives a definite refusal (HTTP 400 leaving the resource unchanged and the
+// transition still valid), repeating the call with the SAME already-spent
+// preview_id MUST return a fresh confirmation_required (new preview_id) and
+// keep POST count at 1.
 func TestMCPHTTP_K8sUpgradePreviewIDOneUseAfterDefiniteRefusal(t *testing.T) {
 	cases := []struct {
 		tool           string

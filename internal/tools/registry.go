@@ -37,6 +37,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/mk8s"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // EngineFactory builds an *engine.Engine from a set of config overrides.
@@ -836,6 +837,83 @@ func (p *callAuthPin) setEngineIfEmpty(eng *engine.Engine) {
 	if p.eng == nil {
 		p.eng = eng
 	}
+}
+
+func (p *callAuthPin) pinnedSub() (string, bool) {
+	if p == nil {
+		return "", false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.sub, p.hasTok
+}
+
+// pinnedMaker returns eng.Maker() enriched with the already-pinned IAM token
+// subject (`sub` claim) when Config.ServiceAccountID is empty. It performs no
+// network I/O.
+func pinnedMaker(ctx context.Context, eng *engine.Engine) *state.Maker {
+	if eng == nil {
+		return nil
+	}
+	m := eng.Maker()
+	if m != nil && m.ServiceAccountID != "" {
+		return m
+	}
+	if sub, ok := callAuthPinOf(ctx).pinnedSub(); ok && sub != "" {
+		return state.NewMaker(sub, eng.Config.KeyID)
+	}
+	return m
+}
+
+// resolveIAMSubject returns the verified IAM service-account subject (`sub`
+// claim) from the pinned token or by fetching a token from eng.Auth and
+// pinning it for the rest of the call.
+func resolveIAMSubject(ctx context.Context, eng *engine.Engine) string {
+	if eng == nil {
+		return ""
+	}
+	pin := callAuthPinOf(ctx)
+	if sub, ok := pin.pinnedSub(); ok {
+		return sub
+	}
+	if eng.Auth == nil {
+		return ""
+	}
+	tok, err := eng.Auth.Token(ctx)
+	if err != nil {
+		return ""
+	}
+	sub := strings.TrimSpace(jwtSub(tok.Value))
+	if pin != nil {
+		pin.mu.Lock()
+		if !pin.hasTok {
+			pin.tok = tok.Value
+			pin.hasTok = true
+			pin.sub = sub
+		} else {
+			sub = pin.sub
+		}
+		pin.mu.Unlock()
+	}
+	return sub
+}
+
+// effectiveMaker returns the caller's state.Maker and verified service-account
+// ID. When Config.ServiceAccountID is empty (for example, credentials loaded
+// from environment variables), it resolves the verified IAM token `sub` claim.
+func effectiveMaker(ctx context.Context, eng *engine.Engine) (*state.Maker, string) {
+	if eng == nil {
+		return nil, ""
+	}
+	m := eng.Maker()
+	if m != nil && m.ServiceAccountID != "" {
+		return m, m.ServiceAccountID
+	}
+	sub := resolveIAMSubject(ctx, eng)
+	if sub == "" {
+		return m, ""
+	}
+	return state.NewMaker(sub, eng.Config.KeyID), sub
 }
 
 // pinnedEngineFor returns the single engine pinned for the current tool call,

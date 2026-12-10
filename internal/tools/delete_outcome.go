@@ -126,7 +126,8 @@ func deleting(fields map[string]any, w deleteWatch) (string, bool) {
 }
 
 // opFailure reads the error of an operation: an object with message and
-// code, a text, or a json.RawMessage holding either.
+// code, a text, or a json.RawMessage holding either. A gRPC OK status object
+// with zero code and empty message/details (e.g. {"code":0}) is not a failure.
 func opFailure(v any) (msg, code any, failed bool) {
 	if raw, ok := v.(json.RawMessage); ok {
 		trimmed := bytes.TrimSpace(raw)
@@ -141,11 +142,71 @@ func opFailure(v any) (msg, code any, failed bool) {
 	}
 	switch e := v.(type) {
 	case map[string]any:
-		return e["message"], e["code"], len(e) > 0
+		if len(e) == 0 {
+			return nil, nil, false
+		}
+		if isZeroStatusErrorMap(e) {
+			return nil, nil, false
+		}
+		return e["message"], e["code"], true
 	case string:
 		return e, nil, strings.TrimSpace(e) != ""
 	}
 	return nil, nil, false
+}
+
+func isZeroStatusErrorMap(e map[string]any) bool {
+	if !isEmptyOpErrorVal(e["message"]) || !isEmptyOpErrorVal(e["details"]) {
+		return false
+	}
+	if code, hasCode := e["code"]; hasCode && !isZeroOpErrorCode(code) {
+		return false
+	}
+	for k, val := range e {
+		if k == "code" || k == "message" || k == "details" {
+			continue
+		}
+		if !isEmptyOpErrorVal(val) {
+			return false
+		}
+	}
+	return true
+}
+
+func isZeroOpErrorCode(v any) bool {
+	switch c := v.(type) {
+	case nil:
+		return true
+	case float64:
+		return c == 0
+	case int:
+		return c == 0
+	case int64:
+		return c == 0
+	case json.Number:
+		n, err := c.Int64()
+		return err == nil && n == 0
+	case string:
+		s := strings.TrimSpace(c)
+		return s == "" || s == "0" || strings.EqualFold(s, "OK")
+	default:
+		return false
+	}
+}
+
+func isEmptyOpErrorVal(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return true
+	case string:
+		return strings.TrimSpace(x) == ""
+	case []any:
+		return len(x) == 0
+	case map[string]any:
+		return len(x) == 0
+	default:
+		return false
+	}
 }
 
 // deleteRefusal is the error of a delete Cloud.ru's operation ended with.
