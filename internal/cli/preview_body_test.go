@@ -41,12 +41,12 @@ const (
 var bodyUnnamed = map[string]struct{ class, why string }{}
 
 // bodySecrets is a closed list of permanent security exceptions, not a list
-// of misses (D132; conclusion 294): secret values must
-// never appear in a preview, either in base64 or decoded. Every entry must
-// be reached by a write and verified absent from the preview.
+// of misses (D132): secret values must never appear in a preview, either in
+// base64 or decoded. Every entry must be reached by a write and verified
+// absent from the preview.
 var bodySecrets = map[string]string{
-	"secret_add_version payload": "значение секрета не может попадать в превью (D132, заключение 294)",
-	"secret_create payload":      "значение секрета не может попадать в превью (D132, заключение 294)",
+	"secret_add_version payload": "значение секрета не может попадать в превью (D132)",
+	"secret_create payload":      "значение секрета не может попадать в превью (D132)",
 }
 
 // bodyRuntimeGenerated is a closed list of permanent exceptions for values
@@ -404,34 +404,79 @@ func normKey(k string) string {
 }
 
 func isFloatingIPWrite(write, value string) bool {
-	return value != "" && (strings.HasPrefix(write, fipCreateWrite) ||
-		strings.HasPrefix(write, "PUT compute.api.cloud.ru/api/v1/floating-ips/"))
+	if value != parityNIC {
+		return false
+	}
+	method, rest, ok := strings.Cut(write, " ")
+	if !ok {
+		return false
+	}
+	target, _, _ := strings.Cut(rest, " ")
+	path, _, _ := strings.Cut(target, "?")
+	switch method {
+	case "POST":
+		return path == "compute.api.cloud.ru/api/v1/floating-ips"
+	case "PUT":
+		fipID, matched := strings.CutPrefix(path, "compute.api.cloud.ru/api/v1/floating-ips/")
+		return matched && fipID == parityVM && !strings.Contains(fipID, "/")
+	default:
+		return false
+	}
 }
 
 func isDeploySGRuleLabel(write, value string) bool {
-	target, _, _ := strings.Cut(strings.TrimPrefix(write, "POST "), " ")
+	if value != sgrules.RuleLabel("80", parityVM) {
+		return false
+	}
+	method, rest, ok := strings.Cut(write, " ")
+	if !ok || method != "POST" {
+		return false
+	}
+	target, _, _ := strings.Cut(rest, " ")
 	path, _, _ := strings.Cut(target, "?")
-	return strings.HasPrefix(write, "POST compute.api.cloud.ru/api/v1/security-groups/") &&
-		strings.HasSuffix(path, "/rules") && sgrules.IsRuleLabel(value)
+	mid, matched := strings.CutPrefix(path, "compute.api.cloud.ru/api/v1/security-groups/")
+	if !matched {
+		return false
+	}
+	sgID, hasSuffix := strings.CutSuffix(mid, "/rules")
+	return hasSuffix && sgID != "" && !strings.Contains(sgID, "/")
 }
 
 func TestPreviewBody_RuntimeMatch(t *testing.T) {
-	if !isFloatingIPWrite(fipCreateWrite+"project_id=p {}", "nic-1") {
-		t.Fatal("expected floating IP create write to match")
+	if !isFloatingIPWrite(fipCreateWrite+"project_id=p {}", parityNIC) {
+		t.Fatal("expected floating IP create write with fixture primary NIC to match")
 	}
-	if !isFloatingIPWrite("PUT compute.api.cloud.ru/api/v1/floating-ips/fip-1? {}", "nic-1") {
-		t.Fatal("expected floating IP attach write to match")
+	if !isFloatingIPWrite("PUT compute.api.cloud.ru/api/v1/floating-ips/"+parityVM+"? {}", parityNIC) {
+		t.Fatal("expected floating IP attach write with fixture FIP and primary NIC to match")
 	}
-	if isFloatingIPWrite("POST compute.api.cloud.ru/api/v1.1/vms? {}", "nic-1") {
+	if isFloatingIPWrite(fipCreateWrite+"project_id=p {}", "00000000-0000-4000-8000-000000000999") {
+		t.Fatal("unrelated NIC must not match floating IP interface_id exception")
+	}
+	if isFloatingIPWrite("PUT compute.api.cloud.ru/api/v1/floating-ips/"+parityVM+"/extra? {}", parityNIC) {
+		t.Fatal("PUT with extra path segment must not match floating IP interface_id exception")
+	}
+	if isFloatingIPWrite("PUT compute.api.cloud.ru/api/v1/floating-ips/00000000-0000-4000-8000-000000000999? {}", parityNIC) {
+		t.Fatal("PUT to unrelated FIP ID must not match floating IP interface_id exception")
+	}
+	if isFloatingIPWrite("POST compute.api.cloud.ru/api/v1.1/vms? {}", parityNIC) {
 		t.Fatal("VM create write must not match floating IP interface_id exception")
 	}
 
 	sgWrite := "POST compute.api.cloud.ru/api/v1/security-groups/sg-1/rules?project_id=p {}"
-	if !isDeploySGRuleLabel(sgWrite, sgrules.RuleLabel("80", "00000000-0000-0000-0000-000000000001")) {
-		t.Fatal("expected P6 SG rule label to match on SG rule create")
+	if !isDeploySGRuleLabel(sgWrite, sgrules.RuleLabel("80", parityVM)) {
+		t.Fatal("expected P6 SG rule label for fixture VM and port 80 to match")
+	}
+	if isDeploySGRuleLabel(sgWrite, sgrules.RuleLabel("80", "00000000-0000-4000-8000-000000000999")) {
+		t.Fatal("SG rule label with unrelated VM ID must not match")
+	}
+	if isDeploySGRuleLabel(sgWrite, sgrules.RuleLabel("443", parityVM)) {
+		t.Fatal("SG rule label with unexpected port must not match")
+	}
+	if isDeploySGRuleLabel("POST compute.api.cloud.ru/api/v1/security-groups/sg-1/extra/rules?project_id=p {}", sgrules.RuleLabel("80", parityVM)) {
+		t.Fatal("SG write with extra path segment must not match")
 	}
 	if isDeploySGRuleLabel(sgWrite, "opened via open_ports") ||
-		isDeploySGRuleLabel(fipCreateWrite+"project_id=p {}", sgrules.RuleLabel("80", "vm-1")) {
+		isDeploySGRuleLabel(fipCreateWrite+"project_id=p {}", sgrules.RuleLabel("80", parityVM)) {
 		t.Fatal("non-label description or non-SG write must not match")
 	}
 }

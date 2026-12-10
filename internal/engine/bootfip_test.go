@@ -532,3 +532,105 @@ func TestDeploy_BootFIPConflict409_StopsBeforeVM(t *testing.T) {
 		t.Fatalf("CreateFloatingIP called %d times, want 1", len(calls.reqs))
 	}
 }
+
+// LOW 2: HTTP 409 on boot FIP reserve always stops before CreateVM; a body
+// naming a name collision reports the taken name, while an unrecognized 409
+// reports an operation conflict without claiming the name is taken.
+func TestDeploy_BootFIPConflict409_DistinguishesNameAndOperationConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		body      string
+		wantSub   string
+		forbidSub string
+	}{
+		{
+			name:    "name_collision",
+			body:    "floating_ip_already_exists",
+			wantSub: "already taken",
+		},
+		{
+			name:      "unrecognized_operation_conflict",
+			body:      "resource_state_conflict",
+			wantSub:   "operation conflict",
+			forbidSub: "already taken",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls fipCalls
+			cloud := &mockCloudAPI{
+				createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+					calls.record(req)
+					return nil, clerrors.Wrap(clerrors.CodeAPIError, "conflict", "", &provision.StatusError{Status: 409, Body: tc.body})
+				},
+			}
+			eng, dir := newTestEngine(t, cloud, newMockDeployer())
+
+			err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+			if err == nil || !strings.Contains(err.Error(), "409") || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("Deploy error = %v, want 409 containing %q", err, tc.wantSub)
+			}
+			if tc.forbidSub != "" && strings.Contains(err.Error(), tc.forbidSub) {
+				t.Fatalf("Deploy error = %v, must not contain %q", err, tc.forbidSub)
+			}
+			if cloud.createCalled {
+				t.Fatal("CreateVM was called after 409 conflict")
+			}
+			if len(calls.reqs) != 1 {
+				t.Fatalf("CreateFloatingIP called %d times, want 1", len(calls.reqs))
+			}
+		})
+	}
+}
+
+// Post-boot AssignFloatingIP stops after a single CreateFloatingIP call on
+// HTTP 409 conflict instead of retrying 5 times.
+func TestAssignFloatingIP_PostBootConflict409_SingleCreateCall(t *testing.T) {
+	var calls fipCalls
+	cloud := &mockCloudAPI{
+		createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+			calls.record(req)
+			return nil, clerrors.Wrap(clerrors.CodeAPIError, "conflict", "", &provision.StatusError{Status: 409, Body: "already exists"})
+		},
+	}
+	eng, _ := newTestEngine(t, cloud, newMockDeployer())
+	sf := &state.File{}
+
+	_, _, err := eng.AssignFloatingIP(context.Background(), "vm-post-409", "web", "p", "az", sf)
+	if err == nil {
+		t.Fatal("AssignFloatingIP succeeded on 409, want error")
+	}
+	if len(calls.reqs) != 1 {
+		t.Fatalf("post-boot CreateFloatingIP calls = %d, want 1", len(calls.reqs))
+	}
+}
+
+// MEDIUM 5: when ListFloatingIPs fails during DeployPreview, the preview marks
+// floating_ip_name_checked=false instead of presenting an unchecked promise.
+func TestDeployPreview_ListFloatingIPsTimeoutMarksUnchecked(t *testing.T) {
+	cloud := &mockCloudAPI{
+		listFloatingIPsFn: func(context.Context, string) ([]*provision.FloatingIP, error) {
+			return nil, context.DeadlineExceeded
+		},
+	}
+	eng, dir := newTestEngine(t, cloud, newMockDeployer())
+	opts := newDeployOpts(t, dir)
+	eng.Config.ComposeFile = opts.ComposeFile
+	eng.Config.ProjectName = "demo"
+
+	preview, err := eng.DeployPreview(context.Background(), "")
+	if err != nil {
+		t.Fatalf("DeployPreview: %v", err)
+	}
+	foundChecked := false
+	for _, param := range preview.Params {
+		if param.Key == "floating_ip_name_checked" {
+			foundChecked = true
+			if b, ok := param.Value.(bool); !ok || b {
+				t.Fatalf("floating_ip_name_checked = %v, want false", param.Value)
+			}
+		}
+	}
+	if !foundChecked {
+		t.Fatalf("preview missing floating_ip_name_checked=false on ListFloatingIPs timeout: %+v", preview.Params)
+	}
+}

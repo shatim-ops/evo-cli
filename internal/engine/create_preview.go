@@ -1151,6 +1151,7 @@ var paramLabels = map[string]struct {
 	"image_min_cpu":            {"image minimum, vCPU", "минимум образа, vCPU", false},
 	"image_min_ram_gb":         {"image minimum, RAM", "минимум образа, RAM", true},
 	"floating_ip_name":         {"floating IP name", "имя floating IP", false},
+	"floating_ip_name_checked": {"floating IP list checked", "список floating IP проверен", false},
 	"interface_types":          {"target interface types", "типы интерфейсов целей", false},
 }
 

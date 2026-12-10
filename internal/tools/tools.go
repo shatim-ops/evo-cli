@@ -1806,6 +1806,9 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 					return s.deployRefusal(eng, err, nil), true
 				}
 			}
+			if answer, changed := s.deployFloatingIPChangedSincePreview(ctx, args, eng, force); changed {
+				return answer, true
+			}
 			var deployment engine.DeployResult
 			opts := engine.DeployOptions{Result: &deployment,
 				ComposeFile:    eng.Config.ComposeFile,
@@ -2023,6 +2026,24 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 		}
 		answer["project_id"] = u.ProjectID
 		answer["creates"] = u.Creates
+		var updateFIPAsk *floatingip.AskError
+		if slices.Contains(u.Creates, "floating_ip") {
+			fip := plannedAdoptedFloatingIP(ctx, eng, u.ProjectID, rec.VMID, rec.VMName, rec.FloatingIPID)
+			if fip.Name != "" {
+				answer["floating_ip_name"] = fip.Name
+			}
+			if !fip.Checked && fip.Err != nil {
+				answer["floating_ip_name_checked"] = false
+			}
+			updateFIPAsk = fip.Ask
+			if updateFIPAsk == nil {
+				s.rememberPreviewSig(deployPreviewKey(eng), "update|fip="+fip.Name)
+			} else {
+				s.forgetPreviewSig(deployPreviewKey(eng))
+			}
+		} else {
+			s.forgetPreviewSig(deployPreviewKey(eng))
+		}
 		// What the update needs of this host's network, and port 22 of
 		// the VM probed from here before the question (M2). A warning,
 		// not a refusal: the VM may be booting, the person decides.
@@ -2056,6 +2077,12 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 				"На ВМ %s уже работает тот же compose-файл: deploy делать нечего, вызов с confirmed=true ничего не изменит. force=true — развернуть заново.",
 				quoteCloud(firstNonEmptyStr(rec.VMName, rec.VMID)))
 		}
+		if updateFIPAsk != nil {
+			return s.addressQuestion(ctx, "deploy", eng, updateFIPAsk, answer), nil
+		}
+		if slices.Contains(u.Creates, "floating_ip") {
+			return toJSON(answer), nil
+		}
 		return s.deployAddressAnswer(ctx, eng, answer), nil
 	}
 	// The VM deploy would create, with the reads of provision's preview
@@ -2071,6 +2098,14 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 	if p != nil {
 		answer["port_rules"] = p.PortRules
 		answer["preview"] = p
+		for _, param := range p.Params {
+			if param.Key == "floating_ip_name" {
+				if fipName, _ := param.Value.(string); fipName != "" {
+					s.rememberPreviewSig(deployPreviewKey(eng), "create|fip="+fipName)
+				}
+				break
+			}
+		}
 		// The keys the details of 'evo deploy --dry-run --json' had in
 		// v1.1 (cost, vm, subnet_id, security_group, open_ports, …): kept
 		// beside preview, so the command still finds them (its details
@@ -2092,6 +2127,48 @@ func (s *Registry) deployAddressAnswer(ctx context.Context, eng *engine.Engine, 
 		return s.addressQuestion(ctx, "deploy", eng, ask, answer)
 	}
 	return toJSON(answer)
+}
+
+func deployPreviewKey(eng *engine.Engine) string {
+	return "deploy|" + eng.StateDir + "|" + eng.Config.ProjectID
+}
+
+// deployFloatingIPChangedSincePreview checks whether the floating IP choice
+// for a confirmed deploy drifted from the last preview shown (for example,
+// when the preview's ListFloatingIPs timed out and the confirmed call now sees
+// an occupied base name or a reusable address). On drift it returns an updated
+// confirmation_required preview without creating anything.
+func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args map[string]any, eng *engine.Engine, force bool) (string, bool) {
+	key := deployPreviewKey(eng)
+	priorSig, ok := s.lastPreviewSig(key)
+	if !ok {
+		return "", false
+	}
+	var currentSig string
+	if u := eng.DeployUpdateOf(force); u != nil {
+		if slices.Contains(u.Creates, "floating_ip") {
+			fip := plannedAdoptedFloatingIP(ctx, eng, u.ProjectID, u.Deployment.VMID, u.Deployment.VMName, u.Deployment.FloatingIPID)
+			currentSig = "update|fip=" + fip.Name
+		}
+	} else {
+		fip := plannedBootFloatingIP(ctx, eng, eng.Config.ProjectID, eng.DeployVMName())
+		currentSig = "create|fip=" + fip.Name
+	}
+	if currentSig == "" || currentSig == priorSig {
+		s.forgetPreviewSig(key)
+		return "", false
+	}
+	answer, err := s.deployAnswer(ctx, args, eng)
+	if err != nil {
+		return s.deployRefusal(eng, err, nil), true
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(answer), &m) != nil {
+		return answer, true
+	}
+	m["warning"] = i18n.T("The floating IP selection changed since the previous preview. Review the updated preview and confirm again.",
+		"Выбор floating IP изменился после предыдущего превью. Проверьте обновлённое превью и подтвердите снова.")
+	return toJSON(m), true
 }
 
 // deployLive is 'evo deploy': the engine shows its steps, its prompts and
@@ -2308,14 +2385,24 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	}
 	// The address an earlier call of this name asked for with no answer,
 	// not listed now: the question, with or without consent — a person
-	// says whether to reserve another (D107; conclusion 180, У2).
-	if vm == nil && !noPublicIP {
-		project := firstNonEmptyStr(stringArg(args, "project_id"), preview.ProjectID, eng.Config.ProjectID)
-		fipName, ask := plannedBootFloatingIP(ctx, eng, project, vmName)
-		preview.Add("floating_ip_name", fipName)
+	// says whether to reserve another (D107).
+	project := firstNonEmptyStr(stringArg(args, "project_id"), preview.ProjectID, eng.Config.ProjectID)
+	var plannedFIP engine.BootFIPPreview
+	if !noPublicIP {
+		if vm == nil {
+			plannedFIP = plannedBootFloatingIP(ctx, eng, project, vmName)
+		} else {
+			plannedFIP = plannedAdoptedFloatingIP(ctx, eng, project, rec.VMID, vmName, rec.FloatingIPID)
+		}
+		if plannedFIP.Name != "" {
+			preview.Add("floating_ip_name", plannedFIP.Name)
+		}
+		if !plannedFIP.Checked && plannedFIP.Err != nil {
+			preview.Add("floating_ip_name_checked", false)
+		}
 		answer["preview"] = preview
-		if ask != nil {
-			return answered(s.addressQuestion(ctx, "provision", eng, ask, answer), false), nil
+		if plannedFIP.Ask != nil {
+			return answered(s.addressQuestion(ctx, "provision", eng, plannedFIP.Ask, answer), false), nil
 		}
 	}
 	mode := vmAccessModeForConfig(ctx, eng.Config)
@@ -2337,8 +2424,18 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 			}
 		}
 	}
+	nameScope := "unnamed"
+	if explicit := stringArg(args, "name"); explicit != "" {
+		nameScope = "name=" + explicit
+	}
+	previewKey := fmt.Sprintf("provision|%s|%s|%s|%s", eng.StateDir, project, eng.Config.Region, nameScope)
+	previewSig := fmt.Sprintf("vm=%s|fip=%s|no_ip=%t", vmName, plannedFIP.Name, noPublicIP)
 	return &Plan{
-		Preview: answer,
+		Preview:    answer,
+		PreviewKey: previewKey,
+		PreviewSig: previewSig,
+		PreviewChangedWarning: i18n.T("The chosen VM or floating IP name changed since the previous preview. Review the updated preview and confirm again.",
+			"Выбранное имя ВМ или floating IP изменилось после предыдущего превью. Проверьте обновлённое превью и подтвердите снова."),
 		Execute: func(ctx context.Context) (string, bool) {
 			return s.provisionVM(ctx, eng, args, vmName, metaValues, tcpPorts, udpPorts, mode)
 		},
@@ -2371,8 +2468,12 @@ func defaultProvisionVMName(ctx context.Context, eng *engine.Engine, projectID s
 		if sf == nil || v == nil {
 			return false
 		}
-		rec := sf.FindDeployment(v.ID)
-		return rec != nil && rec.Source == state.SourceProvision && rec.Status == "creating"
+		for _, d := range sf.ActiveDeployments() {
+			if d.VMID == v.ID && isAdoptableCreatingRecord(ctx, eng, d, v.Name) {
+				return true
+			}
+		}
+		return false
 	}
 	used := make(map[string]bool, len(vms))
 	for _, v := range vms {
@@ -3726,7 +3827,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			evoMade := false
 			fips, e := eng.Cloud.ListFloatingIPs(ctx, projectID)
 			for _, f := range fips {
-				if f.IPAddress == addr && provision.IsEvoFIPOf(f.Name, target.ID, target.Name) {
+				if f != nil && f.IPAddress == addr && (provision.IsEvoFIPOf(f.Name, target.ID, target.Name) || confirmedReceiptFIP(f, trackedRequests)) {
 					evoMade = true
 				}
 			}

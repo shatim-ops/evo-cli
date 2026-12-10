@@ -188,6 +188,14 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 				return err
 			}
 			addPortPreview(&preview, ports)
+			if needsFloatingIP(existing) {
+				receiptProject := e.projectOf(existing)
+				if e.DeploymentView != nil {
+					receiptProject = projectscope.Canonical(receiptProject)
+				}
+				fip := e.InspectVMFloatingIP(ctx, e.projectOf(existing), receiptProject, existing.VMID, existing.VMName, existing.FloatingIPID, stateFile)
+				addRedeployFloatingIPPreview(&preview, fip)
+			}
 		}
 		proceed, err := e.redeployGate(ctx, opts, preview)
 		if err != nil {
@@ -661,6 +669,9 @@ func (e *Engine) DeployAddressAsked(ctx context.Context) *floatingip.AskError {
 	ask, _ := floatingip.AsAsk(err)
 	return ask
 }
+
+// DeployVMName is the name deploy gives the VM of this directory.
+func (e *Engine) DeployVMName() string { return e.deployVMName() }
 
 // deployVMName is the name deploy gives the VM of this directory.
 func (e *Engine) deployVMName() string {
@@ -1260,7 +1271,11 @@ func (e *Engine) deployAddressState(full *state.File, project string) (*state.Fi
 
 // giveFloatingIP is AssignFloatingIP with its progress.
 func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID, vmName, fipBase, projectID, azID string, sf *state.File) (string, string, error) {
-	f, err := floatingip.Settle(ctx, e.Cloud, sf, projectID, vmName, vmID, floatingip.FreeOrOf(vmID))
+	fips, listErr := e.Cloud.ListFloatingIPs(ctx, projectID)
+	if listErr != nil {
+		fips = nil
+	}
+	f, err := floatingip.SettleIn(fips, sf, projectID, vmName, vmID, floatingip.FreeOrOf(vmID))
 	if err != nil {
 		return "", "", askAddress(err)
 	}
@@ -1270,6 +1285,13 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 		}
 		return e.attachToPrimary(ctx, f, vmID, projectID)
 	}
+	if vmID != "" {
+		for _, bound := range fips {
+			if bound != nil && bound.BoundTo(vmID) && !bound.OnNATGateway() && bound.IPAddress != "" {
+				return bound.IPAddress, bound.ID, nil
+			}
+		}
+	}
 	// After a person's yes the address of the lost create may still come:
 	// the new one bears another name (floatingip.FreeName). When a planned
 	// base name was shown in preview (e.g. after a refused upfront boot FIP
@@ -1278,12 +1300,6 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 	base := fipBase
 	if base == "" {
 		base = fipName(vmID)
-	}
-	var fips []*provision.FloatingIP
-	if fipBase != "" {
-		if list, listErr := e.Cloud.ListFloatingIPs(ctx, projectID); listErr == nil {
-			fips = list
-		}
 	}
 	name := floatingip.FreeName(sf, fips, projectID, base)
 	ip, id, err := assignFloatingIP(ctx, e.Cloud, e.timings(), progress, vmID, name, projectID, azID)
@@ -1478,9 +1494,17 @@ func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName stri
 				err)
 		}
 		if provision.IsNameTaken(err) {
+			if provision.IsNameConflictBody(err) {
+				return nil, clerrors.Wrap(clerrors.CodeVMProvisionFailed,
+					i18n.Tf("floating IP name %s is already taken (Cloud.ru answered 409); no VM was created",
+						"имя floating IP %s уже занято (Cloud.ru ответил 409); ВМ не создана", name),
+					i18n.T("Nothing was created. Check existing floating IPs (list_floating_ips) and retry.",
+						"Ничего не создано. Проверьте существующие floating IP ('evo vpc fips') и повторите."),
+					err)
+			}
 			return nil, clerrors.Wrap(clerrors.CodeVMProvisionFailed,
-				i18n.Tf("floating IP name %s is already taken (Cloud.ru answered 409); no VM was created",
-					"имя floating IP %s уже занято (Cloud.ru ответил 409); ВМ не создана", name),
+				i18n.Tf("could not reserve floating IP %s due to an operation conflict (Cloud.ru answered 409); no VM was created",
+					"не удалось зарезервировать floating IP %s из-за конфликта операции (Cloud.ru ответил 409); ВМ не создана", name),
 				i18n.T("Nothing was created. Check existing floating IPs (list_floating_ips) and retry.",
 					"Ничего не создано. Проверьте существующие floating IP ('evo vpc fips') и повторите."),
 				err)

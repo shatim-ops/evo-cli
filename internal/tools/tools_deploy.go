@@ -581,10 +581,18 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	}
 	preview := engine.PlanPreview(plan)
 	var deployApplyAsk *floatingip.AskError
+	var previewKey, previewSig string
 	if plan.Network.FloatingIP {
-		fipName, ask := plannedDeployApplyFloatingIP(ctx, eng, plan.ProjectID, plan.VM.Name)
-		preview.Add("floating_ip_name", fipName)
-		deployApplyAsk = ask
+		fip := resolveDeployApplyFloatingIP(ctx, eng, plan, stringArg(args, continuedVMArg), false)
+		if !fip.OmitPreviewKey && fip.Name != "" {
+			preview.Add("floating_ip_name", fip.Name)
+		}
+		if !fip.Checked && fip.Err != nil {
+			preview.Add("floating_ip_name_checked", false)
+		}
+		deployApplyAsk = fip.Ask
+		previewKey = "deploy_apply|" + plan.PlanID
+		previewSig = fip.sig()
 	}
 	preview.Add("ssh_public_key", describeVMKey(plan.PublicKey, !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey))
 	if len(approvedKeys) > 0 {
@@ -598,12 +606,16 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		"preview":    preview,
 	}
 	// The address an earlier apply asked for with no answer, not listed
-	// now: the question, with or without consent (D107; conclusion 180, У2).
+	// now: the question, with or without consent (D107).
 	if deployApplyAsk != nil {
 		return answered(s.addressQuestion(ctx, "deploy_apply", eng, deployApplyAsk, answer), false), nil
 	}
 	return &Plan{
-		Preview: answer,
+		Preview:    answer,
+		PreviewKey: previewKey,
+		PreviewSig: previewSig,
+		PreviewChangedWarning: i18n.T("The floating IP selection changed since the previous preview. Review the updated preview and confirm again.",
+			"Выбор floating IP изменился после предыдущего превью. Проверьте обновлённое превью и подтвердите снова."),
 		Execute: func(ctx context.Context) (string, bool) {
 			return s.applyWithPlanLock(ctx, args, eng, plan, approvedKeys, approvedFile)
 		},
@@ -665,25 +677,72 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 		// wall-clock: the end of the call's wait, D69.
 		until = time.Now().Add(left)
 	}
-	populatePlanState(eng, plan)
+	if plan.Network.FloatingIP {
+		fip := resolveDeployApplyFloatingIP(ctx, eng, plan, stringArg(args, continuedVMArg), true)
+		if fip.Ask != nil {
+			return s.addressQuestion(ctx, "deploy_apply", eng, fip.Ask, nil), false
+		}
+		if priorSig, ok := confirmedPreviewSig(ctx); ok && priorSig != fip.sig() {
+			updated := engine.PlanPreview(plan)
+			if !fip.OmitPreviewKey && fip.Name != "" {
+				updated.Add("floating_ip_name", fip.Name)
+			}
+			if !fip.Checked && fip.Err != nil {
+				updated.Add("floating_ip_name_checked", false)
+			}
+			updated.Add("ssh_public_key", describeVMKey(plan.PublicKey, !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey))
+			if len(approvedKeys) > 0 {
+				updated.Add("user_ssh_public_keys", userKeyNames(approvedKeys))
+			}
+			out := map[string]any{
+				"status": "confirmation_required",
+				"message": i18n.Tf("deploy_apply executes plan %s: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost deploy_plan quoted for it.",
+					"deploy_apply выполнит план %s: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал deploy_plan.", plan.PlanID, plan.VM.Name),
+				"warning": i18n.T("The floating IP selection changed since the previous preview. Review the updated preview and confirm again.",
+					"Выбор floating IP изменился после предыдущего превью. Проверьте обновлённое превью и подтвердите снова."),
+				"plan_id":    plan.PlanID,
+				"expires_at": plan.ExpiresAt,
+				"preview":    updated,
+			}
+			s.rememberPreviewSig("deploy_apply|"+plan.PlanID, fip.sig())
+			return toJSON(out), true
+		}
+		populatePlanStateWithFIP(eng, plan, fip)
+	} else {
+		populatePlanState(eng, plan)
+	}
 	return s.applyDeployPlan(ctx, eng, plan, approvedKeys, approvedFile, until, show, localKey)
 }
 
 // populatePlanState binds adoption and floating IP recovery to the same snapshot.
 func populatePlanState(eng *engine.Engine, plan *deployplan.Plan) {
+	populatePlanStateWithFIP(eng, plan, deployApplyFIPPlan{})
+}
+
+func populatePlanStateWithFIP(eng *engine.Engine, plan *deployplan.Plan, fip deployApplyFIPPlan) {
 	if sf := eng.DeploymentView; sf != nil {
 		plan.Owned = folderVMs(eng)
 		plan.LostFIPs = floatingip.Of(sf, plan.ProjectID, plan.VM.Name, "")
-		plan.FloatingIPName = floatingip.NameFor(sf, plan.ProjectID, provision.FitName(plan.VM.Name, "-fip"))
+		if fip.Name != "" {
+			plan.FloatingIPName = fip.Name
+		} else {
+			plan.FloatingIPName = floatingip.NameFor(sf, plan.ProjectID, provision.FitName(plan.VM.Name, "-fip"))
+		}
 		return
 	}
 	// Only the folder's own VM is adopted (D73).
 	plan.Owned = folderVMs(eng)
 	// After a person's yes the address of a lost create may still come:
-	// the new one bears another name («Риск», conclusion 205).
+	// the new one bears another name.
 	if sf, err := state.Read(state.DefaultPath(eng.StateDir)); err == nil {
 		plan.LostFIPs = floatingip.Of(sf, plan.ProjectID, plan.VM.Name, "")
-		plan.FloatingIPName = floatingip.NameFor(sf, plan.ProjectID, provision.FitName(plan.VM.Name, "-fip"))
+		if fip.Name != "" {
+			plan.FloatingIPName = fip.Name
+		} else {
+			plan.FloatingIPName = floatingip.NameFor(sf, plan.ProjectID, provision.FitName(plan.VM.Name, "-fip"))
+		}
+	} else if fip.Name != "" {
+		plan.FloatingIPName = fip.Name
 	}
 }
 
@@ -908,6 +967,21 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	// and its binding remain as long as the failed VM exists in the cloud.
 	switch res.Status {
 	case "running":
+		if plan.Network.FloatingIP && (res.LostFloatingIP != "" || (res.PublicIP == "" && res.FloatingIPID == "")) {
+			fields := access.fields(map[string]any{"vm_id": res.VMID, "vm_status": res.Status, "plan_id": planID})
+			if res.LostFloatingIP != "" {
+				fields["lost_floating_ip"] = res.LostFloatingIP
+			}
+			if res.Note != "" {
+				fields["note"] = res.Note
+			}
+			return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
+				i18n.Tf("VM %s is running, but its public floating IP could not be attached: %s",
+					"ВМ %s запущена, но публичный floating IP не удалось привязать: %s", quoteCloud(res.VMID), res.Note),
+				i18n.Tf("The plan %s was kept: check existing floating IPs (list_floating_ips) and call deploy_apply again with the same plan_id to finish the network step.",
+					"План %s сохранён: проверьте существующие floating IP ('evo vpc fips') и повторите deploy_apply с тем же plan_id, чтобы завершить сетевой шаг.", planID)),
+				fields), true
+		}
 		deployplan.Delete(eng.StateDir, planID)
 	case "creating":
 		// Cut by the call's budget or wait=false: not an error, the state

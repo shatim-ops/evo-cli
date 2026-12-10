@@ -151,8 +151,11 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 	if e.DeploymentView != nil {
 		receiptProject = projectscope.Canonical(cfg.ProjectID)
 	}
-	fipName, _ := e.InspectBootFIP(ctx, cfg.ProjectID, receiptProject, p.Name, sf)
-	p.Add("floating_ip_name", fipName)
+	fip := e.InspectBootFIP(ctx, cfg.ProjectID, receiptProject, p.Name, sf)
+	p.Add("floating_ip_name", fip.Name)
+	if !fip.Checked && fip.Err != nil {
+		p.Add("floating_ip_name_checked", false)
+	}
 	// The flavor deploy takes (resolveFlavor): the one given, else the
 	// smallest that fits the compose file's services.
 	pick := func(flavors []*provision.Flavor) (string, error) {
@@ -178,38 +181,130 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 	return p, nil
 }
 
+// BootFIPPreview is the read-only preview of the floating IP step for a VM:
+// the floating IP name that execution will reuse or reserve, whether the cloud
+// floating IP list could be verified, whether an existing address is reused,
+// and any unresolved-receipt AskError or lookup error.
+type BootFIPPreview struct {
+	Name    string
+	Checked bool
+	Reused  bool
+	Ask     *floatingip.AskError
+	Err     error
+}
+
 // InspectBootFIP previews the boot floating IP step for vmName without
 // mutating sf or the cloud: it returns the real name of an existing address
 // that Settle or leftBootFIP will reuse, or the next free deterministic name
-// (floatingip.FreeName), together with any unresolved-receipt AskError.
-func (e *Engine) InspectBootFIP(ctx context.Context, projectID, receiptProject, vmName string, sf *state.File) (string, *floatingip.AskError) {
+// (floatingip.FreeName), together with whether the cloud list was checked and
+// any unresolved-receipt AskError.
+func (e *Engine) InspectBootFIP(ctx context.Context, projectID, receiptProject, vmName string, sf *state.File) BootFIPPreview {
 	base := provision.DefaultBootFIPName(vmName)
 	var fips []*provision.FloatingIP
+	checked := false
+	var lookupErr error
 	if projectID != "" && e.Cloud != nil {
 		lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
 		authed := e.Auth == nil
 		if e.Auth != nil {
-			if tok, err := e.Auth.Token(lctx); err == nil {
+			tok, err := e.Auth.Token(lctx)
+			if err != nil {
+				lookupErr = err
+			} else {
 				e.Cloud.SetToken(tok.Value)
 				authed = true
 			}
 		}
 		if authed {
-			if list, err := e.Cloud.ListFloatingIPs(lctx, projectID); err == nil {
+			list, err := e.Cloud.ListFloatingIPs(lctx, projectID)
+			if err != nil {
+				lookupErr = err
+			} else {
 				fips = list
+				checked = true
 			}
 		}
 		cancel()
 	}
 	if f, ask := floatingip.PeekSettle(fips, sf, receiptProject, vmName, "", floatingip.Free); f != nil {
-		return f.Name, nil
+		return BootFIPPreview{Name: f.Name, Checked: checked, Reused: true}
 	} else if ask != nil {
-		return floatingip.FreeName(sf, fips, receiptProject, base), ask
+		return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Ask: ask, Err: lookupErr}
 	}
-	if f := leftBootFIPIn(fips, receiptProject, vmName, sf); f != nil {
-		return f.Name, nil
+	if checked {
+		if f := leftBootFIPIn(fips, receiptProject, vmName, sf); f != nil {
+			return BootFIPPreview{Name: f.Name, Checked: true, Reused: true}
+		}
 	}
-	return floatingip.FreeName(sf, fips, receiptProject, base), nil
+	return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Err: lookupErr}
+}
+
+// InspectVMFloatingIP previews the post-boot floating IP step for an already
+// recorded VM (continuing a creating VM in provision or updating a VM without
+// a public IP in deploy): it checks the recorded FIP ID, any already-attached
+// floating IP on the VM, local receipts, and the project's floating IP list
+// using the same rule as giveFloatingIP.
+func (e *Engine) InspectVMFloatingIP(ctx context.Context, projectID, receiptProject, vmID, vmName, recordedFIPID string, sf *state.File) BootFIPPreview {
+	base := fipName(vmID)
+	if recordedFIPID != "" {
+		if projectID != "" && e.Cloud != nil {
+			lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+			authed := e.Auth == nil
+			if e.Auth != nil {
+				if tok, err := e.Auth.Token(lctx); err == nil {
+					e.Cloud.SetToken(tok.Value)
+					authed = true
+				}
+			}
+			if authed {
+				if f, err := e.Cloud.GetFloatingIP(lctx, recordedFIPID); err == nil && f != nil {
+					cancel()
+					return BootFIPPreview{Name: f.Name, Checked: true, Reused: true}
+				}
+			}
+			cancel()
+		}
+		return BootFIPPreview{Checked: true, Reused: true}
+	}
+	var fips []*provision.FloatingIP
+	checked := false
+	var lookupErr error
+	if projectID != "" && e.Cloud != nil {
+		lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+		authed := e.Auth == nil
+		if e.Auth != nil {
+			tok, err := e.Auth.Token(lctx)
+			if err != nil {
+				lookupErr = err
+			} else {
+				e.Cloud.SetToken(tok.Value)
+				authed = true
+			}
+		}
+		if authed {
+			list, err := e.Cloud.ListFloatingIPs(lctx, projectID)
+			if err != nil {
+				lookupErr = err
+			} else {
+				fips = list
+				checked = true
+			}
+		}
+		cancel()
+	}
+	if f, ask := floatingip.PeekSettle(fips, sf, receiptProject, vmName, vmID, floatingip.FreeOrOf(vmID)); f != nil {
+		return BootFIPPreview{Name: f.Name, Checked: checked, Reused: true}
+	} else if ask != nil {
+		return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Ask: ask, Err: lookupErr}
+	}
+	if vmID != "" {
+		for _, f := range fips {
+			if f != nil && f.BoundTo(vmID) && !f.OnNATGateway() {
+				return BootFIPPreview{Name: f.Name, Checked: checked, Reused: true}
+			}
+		}
+	}
+	return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Err: lookupErr}
 }
 
 // zoneOfPreview is the zone ref names (ResolveZoneRef), read within the

@@ -120,30 +120,44 @@ func TestNextFIPNameAndIsEvoFIPOf(t *testing.T) {
 			if len(n) > MaxNameLen || !valid.MatchString(n) {
 				t.Errorf("invalid plan variant %q (len %d)", n, len(n))
 			}
-			if !IsEvoFIPOf(n, "", vm) {
-				t.Errorf("plan variant %q not recognized by IsEvoFIPOf for VM %q", n, vm)
+			// Numbered -r<n> fallbacks must not be matched by name alone so
+			// user-reserved IPs with that suffix are kept by default.
+			if IsEvoFIPOf(n, "", vm) {
+				t.Errorf("plan variant %q must not be matched by IsEvoFIPOf by name alone for VM %q", n, vm)
 			}
+		}
+		if !IsEvoFIPOf(planBase, "", vm) {
+			t.Errorf("canonical plan base %q not recognized by IsEvoFIPOf for VM %q", planBase, vm)
 		}
 	}
 
 	vmID := "0000a1a1-0000-4000-8000-000000000001"
+	if !IsEvoFIPOf("fip-"+vmID, vmID, "") {
+		t.Errorf("canonical vmID base fip-%s not recognized by IsEvoFIPOf", vmID)
+	}
 	id1 := NextFIPName("fip-"+vmID, 1)
 	if id1 != "fip-"+vmID+"-r1" {
 		t.Errorf("NextFIPName(fip-%s, 1) = %q, want fip-%s-r1", vmID, id1, vmID)
 	}
-	if !IsEvoFIPOf(id1, vmID, "") {
-		t.Errorf("vmID variant %q not recognized by IsEvoFIPOf", id1)
+	if IsEvoFIPOf(id1, vmID, "") {
+		t.Errorf("vmID -r1 variant %q must not be matched by IsEvoFIPOf by name alone", id1)
 	}
 
 	for _, tc := range []struct {
 		fip, vmID, vmName string
 		want              bool
 	}{
-		{NextFIPName(FitName("web", "-fip"), 1), "", "web", true},
-		{NextFIPName(FitName("web", "-fip"), 2), "", "web", true},
-		{NextFIPName(FitName("web", "-fip"), 9999999), "", "web", true},
-		{NextFIPName(FitName(long, "-fip"), 1), "", long, true},
-		{NextFIPName(FitName(long, "-fip"), 2), "", long, true},
+		{FitName("web", "-fip"), "", "web", true},
+		{FitName(long, "-fip"), "", long, true},
+		{"fip-" + vmID, vmID, "", true},
+		{DefaultBootFIPName("web"), "", "web", true},
+		{NextFIPName(DefaultBootFIPName("web"), 1), "", "web", true},
+		// Новые -r<n> имена не признаются адресами evo по одному совпадению имени.
+		{NextFIPName(FitName("web", "-fip"), 1), "", "web", false},
+		{NextFIPName(FitName("web", "-fip"), 2), "", "web", false},
+		{NextFIPName(FitName("web", "-fip"), 9999999), "", "web", false},
+		{NextFIPName(FitName(long, "-fip"), 1), "", long, false},
+		{NextFIPName(FitName(long, "-fip"), 2), "", long, false},
 		{NextFIPName(FitName("web-2", "-fip"), 1), "", "web", false},
 		{NextFIPName(FitName("web", "-fip"), 1), "", "web-2", false},
 		{FitName("web-fip", "-fip"), "", "web", false},

@@ -316,11 +316,12 @@ func TestNameFor_DeterministicAcrossSecondsAndRecognized(t *testing.T) {
 			if first == tc.base {
 				t.Fatalf("NameFor reused marked base %q", tc.base)
 			}
-			if tc.wantBoot && !provision.IsBootFIPOf(first, tc.vm) {
-				t.Fatalf("IsBootFIPOf(%q, %q) = false, want true", first, tc.vm)
-			}
-			if !provision.IsEvoFIPOf(first, "", tc.vm) {
-				t.Fatalf("IsEvoFIPOf(%q, %q, %q) = false, want true", first, "", tc.vm)
+			if tc.wantBoot {
+				if !provision.IsBootFIPOf(first, tc.vm) || !provision.IsEvoFIPOf(first, "", tc.vm) {
+					t.Fatalf("boot fallback %q not recognized for VM %q", first, tc.vm)
+				}
+			} else if provision.IsEvoFIPOf(first, "", tc.vm) {
+				t.Fatalf("IsEvoFIPOf(%q, %q, %q) = true, want false for -r<n> fallback", first, "", tc.vm)
 			}
 
 			// A second mark advances deterministically regardless of slice order.
@@ -337,11 +338,12 @@ func TestNameFor_DeterministicAcrossSecondsAndRecognized(t *testing.T) {
 			if nextFwd != nextRev || nextFwd == tc.base || nextFwd == first {
 				t.Fatalf("second fallback: fwd=%q rev=%q (base=%q first=%q)", nextFwd, nextRev, tc.base, first)
 			}
-			if tc.wantBoot && !provision.IsBootFIPOf(nextFwd, tc.vm) {
-				t.Fatalf("IsBootFIPOf(%q, %q) = false, want true", nextFwd, tc.vm)
-			}
-			if !provision.IsEvoFIPOf(nextFwd, "", tc.vm) {
-				t.Fatalf("IsEvoFIPOf(%q, %q, %q) = false, want true", nextFwd, "", tc.vm)
+			if tc.wantBoot {
+				if !provision.IsBootFIPOf(nextFwd, tc.vm) || !provision.IsEvoFIPOf(nextFwd, "", tc.vm) {
+					t.Fatalf("second boot fallback %q not recognized for VM %q", nextFwd, tc.vm)
+				}
+			} else if provision.IsEvoFIPOf(nextFwd, "", tc.vm) {
+				t.Fatalf("IsEvoFIPOf(%q, %q, %q) = true, want false for -r<n> fallback", nextFwd, "", tc.vm)
 			}
 		})
 	}
@@ -409,5 +411,40 @@ func TestPeekSettle_ReadOnlyAndFreeName_SkipsCloudNames(t *testing.T) {
 	}}
 	if got := FreeName(sf2, existing, "p", base); got != second {
 		t.Fatalf("FreeName = %q, want %q", got, second)
+	}
+}
+
+func TestFreeName_LongSequenceAndOrderIndependent(t *testing.T) {
+	const count = 500
+	base := provision.FitName("web", "-fip")
+	want := provision.NextFIPName(base, count)
+
+	fipsFwd := make([]*provision.FloatingIP, 0, count)
+	sfFwd := &state.File{}
+	fipsFwd = append(fipsFwd, &provision.FloatingIP{ID: "f-0", Name: base, State: "in_use"})
+	for i := 1; i < count; i++ {
+		n := provision.NextFIPName(base, i)
+		if i%2 == 0 {
+			fipsFwd = append(fipsFwd, &provision.FloatingIP{ID: "f", Name: n, State: "in_use"})
+		} else {
+			sfFwd.LostFloatingIPs = append(sfFwd.LostFloatingIPs, state.LostFloatingIP{Name: n, ProjectID: "p", Answered: true})
+		}
+	}
+	// A receipt in another project must not occupy this project's name space.
+	sfFwd.LostFloatingIPs = append(sfFwd.LostFloatingIPs, state.LostFloatingIP{Name: want, ProjectID: "other-project", Answered: true})
+
+	fipsRev := make([]*provision.FloatingIP, len(fipsFwd))
+	for i := range fipsFwd {
+		fipsRev[len(fipsFwd)-1-i] = fipsFwd[i]
+	}
+	sfRev := &state.File{LostFloatingIPs: make([]state.LostFloatingIP, len(sfFwd.LostFloatingIPs))}
+	for i := range sfFwd.LostFloatingIPs {
+		sfRev.LostFloatingIPs[len(sfFwd.LostFloatingIPs)-1-i] = sfFwd.LostFloatingIPs[i]
+	}
+
+	gotFwd := FreeName(sfFwd, fipsFwd, "p", base)
+	gotRev := FreeName(sfRev, fipsRev, "p", base)
+	if gotFwd != want || gotRev != want {
+		t.Fatalf("FreeName(fwd=%q, rev=%q), want %q", gotFwd, gotRev, want)
 	}
 }

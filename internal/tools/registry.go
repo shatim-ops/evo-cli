@@ -105,6 +105,11 @@ type Registry struct {
 	jobMu    sync.Mutex
 	jobLocks map[string]*sync.Mutex
 
+	// previewSigs binds a confirmed call to the dynamic names (generated VM
+	// or floating IP names) shown in the last preview for the same scope.
+	previewMu   sync.Mutex
+	previewSigs map[string]string
+
 	// readOnly: SetReadOnly was called; stack_status advances no stack,
 	// deploy_plan writes no deploy key and no plan.
 	readOnly bool
@@ -142,6 +147,48 @@ func (r *Registry) SetCallBudget(d time.Duration) { r.callBudget = d }
 func (r *Registry) CallBudget() time.Duration { return r.callBudget }
 
 type callUntilKey struct{}
+
+type confirmedPreviewSigKey struct{}
+
+func withConfirmedPreviewSig(ctx context.Context, sig string) context.Context {
+	return context.WithValue(ctx, confirmedPreviewSigKey{}, sig)
+}
+
+func confirmedPreviewSig(ctx context.Context) (string, bool) {
+	sig, ok := ctx.Value(confirmedPreviewSigKey{}).(string)
+	return sig, ok && sig != ""
+}
+
+func (r *Registry) rememberPreviewSig(key, sig string) {
+	if key == "" || sig == "" {
+		return
+	}
+	r.previewMu.Lock()
+	if r.previewSigs == nil {
+		r.previewSigs = map[string]string{}
+	}
+	r.previewSigs[key] = sig
+	r.previewMu.Unlock()
+}
+
+func (r *Registry) lastPreviewSig(key string) (string, bool) {
+	if key == "" {
+		return "", false
+	}
+	r.previewMu.Lock()
+	sig, ok := r.previewSigs[key]
+	r.previewMu.Unlock()
+	return sig, ok
+}
+
+func (r *Registry) forgetPreviewSig(key string) {
+	if key == "" {
+		return
+	}
+	r.previewMu.Lock()
+	delete(r.previewSigs, key)
+	r.previewMu.Unlock()
+}
 
 // deleteDeadlineKey holds the caller's context before budgeted applies
 // errDeleteDeadline, so handlers and intent tracking can distinguish the

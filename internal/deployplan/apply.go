@@ -775,7 +775,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	// name only one), or still being created or attached — the create named
 	// the interface. A free one of the name is an orphan of an earlier VM,
 	// not this VM's public IP (Cursor 1.2.3, A3).
-	own := func(x provision.FloatingIP) bool { return x.BoundTo(vmID) || x.BoundTo(ifaceID) || x.Pending() }
+	own := FloatingIPMatch(vmID, ifaceID)
 	// One an earlier apply asked for with no answer, listed now, is taken:
 	// not a second create (D107; «Риск», conclusion 180, У2).
 	var x *provision.FloatingIP
@@ -846,6 +846,31 @@ func joinNotes(notes ...string) string {
 		}
 	}
 	return strings.Join(parts, "; ")
+}
+
+// FloatingIPMatch reports whether a floating IP can belong to the target VM
+// of deploy_apply: not on a NAT gateway, and either bound to the target VM or
+// its primary interface, or still pending creation/attachment. When vmID is
+// empty (a new VM not yet created), only a pending address can match.
+func FloatingIPMatch(vmID, ifaceID string) func(provision.FloatingIP) bool {
+	return func(x provision.FloatingIP) bool {
+		if x.OnNATGateway() {
+			return false
+		}
+		if x.Pending() {
+			return true
+		}
+		if vmID != "" && x.BoundTo(vmID) {
+			return true
+		}
+		return ifaceID != "" && x.BoundTo(ifaceID)
+	}
+}
+
+// AdoptableVM reports whether vm is the plan's own VM to adopt (same rule as
+// ApplyWithOptions).
+func AdoptableVM(plan *Plan, vm *provision.VM) bool {
+	return ownVM(plan, vm)
 }
 
 // ownVM reports whether vm, which has the plan's name, is the plan's to

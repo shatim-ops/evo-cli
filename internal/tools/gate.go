@@ -43,6 +43,14 @@ type Plan struct {
 	PreviewOf func(ctx context.Context) (map[string]any, error)
 	// Execute makes the call; the gate runs it only with consent.
 	Execute func(ctx context.Context) (string, bool)
+	// PreviewKey and PreviewSig bind a confirmed call to the dynamic names
+	// (such as generated VM or floating IP names) shown in the last preview
+	// for the same scope. When the current PreviewSig differs from the last
+	// preview shown for PreviewKey, the gate returns an updated
+	// confirmation_required preview instead of executing on changed names.
+	PreviewKey            string
+	PreviewSig            string
+	PreviewChangedWarning string
 	// deleteDone records a successful terminal operation returned by DELETE.
 	// An asynchronous command can still return its usual operation handle.
 	deleteDone bool
@@ -74,7 +82,17 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			return p.answer, p.answerErr
 		}
 		t, _ := r.Lookup(name)
-		if confirmed, _ := args["confirmed"].(bool); !confirmed && NeedsConsent(t, args) {
+		confirmed, _ := args["confirmed"].(bool)
+		var priorSig string
+		var hasPriorSig bool
+		previewChanged := false
+		if confirmed && NeedsConsent(t, args) && p.PreviewKey != "" && p.PreviewSig != "" {
+			priorSig, hasPriorSig = r.lastPreviewSig(p.PreviewKey)
+			if hasPriorSig && priorSig != p.PreviewSig {
+				previewChanged = true
+			}
+		}
+		if (!confirmed || previewChanged) && NeedsConsent(t, args) {
 			preview := p.Preview
 			if p.PreviewOf != nil {
 				if preview, err = p.PreviewOf(ctx); err != nil {
@@ -85,7 +103,19 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			for k, v := range preview {
 				out[k] = v
 			}
+			if previewChanged && p.PreviewChangedWarning != "" {
+				out["warning"] = p.PreviewChangedWarning
+			}
+			if p.PreviewKey != "" && p.PreviewSig != "" {
+				r.rememberPreviewSig(p.PreviewKey, p.PreviewSig)
+			}
 			return toJSON(out), true
+		}
+		if p.PreviewKey != "" {
+			r.forgetPreviewSig(p.PreviewKey)
+			if hasPriorSig {
+				ctx = withConfirmedPreviewSig(ctx, priorSig)
+			}
 		}
 		if context.Cause(ctx) == errDeleteDeadline {
 			return errResult(errDeleteDeadline), true

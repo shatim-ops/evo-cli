@@ -485,8 +485,8 @@ func releaseVerified(ctx context.Context, cloud provision.CloudAPI, m state.Lost
 // it: base, or — when a mark of the project already holds base (a person
 // said yes to one more while the first may still come) — the first free
 // numbered variant of base (provision.NextFIPName), so two addresses never
-// bear one name, each mark finds only its own (conclusion 205),
-// and preview and confirmed create agree across clock ticks.
+// bear one name, each mark finds only its own, and preview and confirmed
+// create agree across clock ticks.
 func NameFor(sf *state.File, projectID, base string) string {
 	return FreeName(sf, nil, projectID, base)
 }
@@ -495,29 +495,28 @@ func NameFor(sf *state.File, projectID, base string) string {
 // IPs in fips, so preview and confirmed create agree on the next free
 // numbered variant when base is occupied by an address that cannot be reused.
 func FreeName(sf *state.File, fips []*provision.FloatingIP, projectID, base string) string {
+	nMarks := 0
+	if sf != nil {
+		nMarks = len(sf.LostFloatingIPs)
+	}
+	used := make(map[string]struct{}, nMarks+len(fips))
+	if sf != nil {
+		for _, m := range sf.LostFloatingIPs {
+			if m.ProjectID == projectID && m.Name != "" {
+				used[m.Name] = struct{}{}
+			}
+		}
+	}
+	for _, f := range fips {
+		if f != nil && f.Name != "" {
+			used[f.Name] = struct{}{}
+		}
+	}
 	name := base
 	for n := 1; ; n++ {
-		used := false
-		if sf != nil {
-			for _, m := range sf.LostFloatingIPs {
-				if m.ProjectID == projectID && m.Name == name {
-					used = true
-					break
-				}
-			}
-		}
-		if !used {
-			for _, f := range fips {
-				if f != nil && f.Name == name {
-					used = true
-					break
-				}
-			}
-		}
-		if !used {
-			break
+		if _, taken := used[name]; !taken {
+			return name
 		}
 		name = provision.NextFIPName(base, n)
 	}
-	return name
 }

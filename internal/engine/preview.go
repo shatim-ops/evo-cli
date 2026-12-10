@@ -334,6 +334,19 @@ func redeployPreview(rec *state.DeploymentRecord, project, from string, composeC
 	}
 }
 
+func addRedeployFloatingIPPreview(preview *confirm.Preview, fip BootFIPPreview) {
+	if preview == nil || fip.Name == "" {
+		return
+	}
+	preview.Lines = append(preview.Lines, previewLabel("floating IP name", "имя floating IP")+fip.Name)
+	if details, ok := preview.Details.(map[string]any); ok {
+		details["floating_ip_name"] = fip.Name
+		if !fip.Checked && fip.Err != nil {
+			details["floating_ip_name_checked"] = false
+		}
+	}
+}
+
 // groupText is the security group of a deployment: its name and ID.
 func groupText(rec *state.DeploymentRecord) string {
 	return named(rec.SecurityGroupName, rec.SecurityGroupID)

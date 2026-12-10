@@ -19,6 +19,27 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
+// isAdoptableCreatingRecord reports whether deployment record d belongs to a
+// creating provision VM that this call (project, owner, region, and optional
+// name) is allowed to adopt and continue. Shared by creatingVM and
+// defaultProvisionVMName so unnamed provision skips names held by creating VMs
+// in other zones, projects, or profiles.
+func isAdoptableCreatingRecord(ctx context.Context, eng *engine.Engine, d *state.DeploymentRecord, name string) bool {
+	if d == nil || d.Source != state.SourceProvision || d.Status != "creating" {
+		return false
+	}
+	if !sameCallProject(ctx, d.ProjectID, eng.Config.ProjectID) {
+		return false
+	}
+	if same, known := d.CreatedBy.MatchRuleOwner(eng.Maker()); known && !same {
+		return false
+	}
+	if d.Region != eng.Config.Region {
+		return false
+	}
+	return name == "" || d.VMName == name
+}
+
 // creatingVM is the VM an earlier provision of name left creating in this
 // folder — cut by the budget of its MCP call or by wait=false (D69) — with
 // its record: the repeat of the call adopts it and finishes it instead of
@@ -37,14 +58,7 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name string, drop bool)
 	}
 	var rec *state.DeploymentRecord
 	for _, d := range sf.ActiveDeployments() {
-		if !sameCallProject(ctx, d.ProjectID, eng.Config.ProjectID) {
-			continue
-		}
-		if same, known := d.CreatedBy.MatchRuleOwner(eng.Maker()); known && !same {
-			continue
-		}
-		if d.Source == state.SourceProvision && d.Status == "creating" && d.VMName == name &&
-			d.Region == eng.Config.Region {
+		if isAdoptableCreatingRecord(ctx, eng, d, name) {
 			rec = d
 		}
 	}

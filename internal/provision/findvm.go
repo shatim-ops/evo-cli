@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -93,6 +94,38 @@ func CreateRejected(err error) bool {
 	return errors.As(err, &ce) && (ce.Code == clierrors.CodeAPIRateLimited || ce.Code == clierrors.CodeVMNotFound || ce.Code == clierrors.CodeNotFound)
 }
 
-// IsNameTaken reports the 409 of a create whose name is already used in
-// the project (vm_with_this_data_already_exists).
+// IsNameTaken reports an HTTP 409 conflict from a create call.
 func IsNameTaken(err error) bool { return HTTPStatus(err) == http.StatusConflict }
+
+// IsNameConflictBody reports whether an HTTP 409 error explicitly identifies a
+// name collision (as opposed to an unrecognized 409 operation/state conflict).
+func IsNameConflictBody(err error) bool {
+	if !IsNameTaken(err) {
+		return false
+	}
+	var se *StatusError
+	text := ""
+	if errors.As(err, &se) {
+		text = strings.ToLower(se.Body)
+	}
+	if text == "" {
+		text = strings.ToLower(err.Error())
+	}
+	for _, needle := range []string{
+		"already_exists",
+		"already exists",
+		"already_exist",
+		"already exist",
+		"name_taken",
+		"name taken",
+		"name_already",
+		"duplicate",
+		"уже существует",
+		"уже занято",
+	} {
+		if strings.Contains(text, needle) {
+			return true
+		}
+	}
+	return false
+}
