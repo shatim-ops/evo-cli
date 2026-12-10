@@ -80,9 +80,8 @@ func tForAgentNote() string {
 
 // tRoleNote is the hint of the role in the plan: what it allows, a longer,
 // unbounded, or unparseable term kept unchanged, and the way to revoke.
-// «Any resources of the project» stays the agent's warning, once on the page
-// (conclusion 26.3). For «Мне» the right and the way back are in this hint by
-// the owner's decision of 11.11 («Риск», conclusion 100, R-75).
+// «Any resources of the project» stays in the agent's warning once on the
+// page; for «Мне» the right and revocation path live in this hint.
 func tRoleNote() string {
 	return i18n.Tf("The role allows deleting project resources and managing service accounts and access keys. If the account already holds it for longer, with no end date, or with an expiry date that could not be read, the existing assignment stays unchanged. To revoke access earlier, sign out of %s on this computer — the key will be deleted. The role is removed in the Cloud.ru console",
 		"Роль дает право удалять ресурсы проекта и управлять сервисными аккаунтами и ключами доступа. Если у аккаунта она уже выдана на дольше, бессрочно или ее срок не удалось прочитать, прежнее назначение останется без изменений. Чтобы отозвать доступ раньше, выйдите из %s на этом компьютере — ключ будет удален. Роль снимается в личном кабинете Cloud.ru",
@@ -186,8 +185,8 @@ func tPlanExistingRole(role, until string, unbounded bool) string {
 // when the existing role could not be checked beforehand (403, timeout, read
 // error, or project beyond the preview cap).
 func tPlanRoleUnknown(role string) string {
-	return i18n.Tf("shared role %s — at least for the key term; a longer one will not be shortened",
-		"общая роль %s — не короче срока ключа; более длительную этот вход не сократит", role)
+	return i18n.Tf("shared role %s — term is unknown now and will be checked when granting access",
+		"общая роль %s — срок пока неизвестен и будет проверен при выдаче доступа", role)
 }
 
 // tPlanRoleUnparseable is the shared role phrasing in the consent plan when an
@@ -638,6 +637,9 @@ func eNotCreatedAccount() string {
 }
 func eNotGrantedRole() string {
 	return i18n.Tf("Cloud.ru did not grant the role “%s”", "Cloud.ru не выдал роль «%s»", auth.LoginRoleDisplayName)
+}
+func eCustomerIDRequired(role string) string {
+	return i18n.Tf("organization ID is required to match product role %s", "для проверки продуктовой роли %s нужен идентификатор организации", role)
 }
 func eNotIssuedKey() string {
 	return i18n.T("Cloud.ru did not issue the access key", "Cloud.ru не выдал ключ доступа")

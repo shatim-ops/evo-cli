@@ -809,6 +809,9 @@ func (w *World) listPermissions(rw http.ResponseWriter, r *http.Request) {
 		if f["subject_id"] == p.Subject && f["resource_id"] == Project && (f["role_name"] == "" || f["role_name"] == p.RoleName) {
 			item := map[string]any{"id": p.ID, "roleName": p.RoleName, "subjectId": p.Subject,
 				"resourceId": Project, "enabled": true}
+			if p.RoleID != "" {
+				item["primaryRoleId"] = p.RoleID
+			}
 			// An unbounded role has no expiresAt.
 			if !p.ExpiresAt.IsZero() {
 				item["expiresAt"] = p.ExpiresAt.UTC().Format(time.RFC3339)
@@ -887,7 +890,7 @@ func (w *World) createPermission(rw http.ResponseWriter, r *http.Request) {
 	}
 	id := w.next("perm")
 	w.perms[id] = &Permission{ID: id, Subject: body.SubjectID, RoleName: RoleName, RoleID: "role-admin", ExpiresAt: body.ExpiresAt}
-	writeJSON(rw, 200, map[string]any{"id": id, "roleName": RoleName, "expiresAt": body.ExpiresAt, "enabled": true})
+	writeJSON(rw, 200, map[string]any{"id": id, "roleName": RoleName, "primaryRoleId": "role-admin", "expiresAt": body.ExpiresAt, "enabled": true})
 }
 
 func (w *World) updatePermission(rw http.ResponseWriter, r *http.Request, id string) {
@@ -901,7 +904,11 @@ func (w *World) updatePermission(rw http.ResponseWriter, r *http.Request, id str
 		fail(rw, 404, "permission not found")
 	default:
 		p.ExpiresAt = body.ExpiresAt
-		writeJSON(rw, 200, map[string]any{"id": id, "roleName": p.RoleName, "expiresAt": p.ExpiresAt})
+		item := map[string]any{"id": id, "roleName": p.RoleName, "expiresAt": p.ExpiresAt}
+		if p.RoleID != "" {
+			item["primaryRoleId"] = p.RoleID
+		}
+		writeJSON(rw, 200, item)
 	}
 }
 

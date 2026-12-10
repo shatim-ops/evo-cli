@@ -7,6 +7,7 @@ package login
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -60,7 +61,9 @@ func TestLogin_ShortKeyWithLongerExistingRole_PreviewAndDonePage(t *testing.T) {
 			i18n.SetLang(tc.lang)
 
 			t.Run("short 7d key with existing 30d role", func(t *testing.T) {
-				w := newWorld(t, loginworld.Variant{PermExpiresIn: 30 * 24 * time.Hour})
+				// Seed an earlier 30d role (created 1h ago: strictly >7d and <30d)
+				// so whole-second rounding never ties with the 30d key option.
+				w := newWorld(t, loginworld.Variant{PermExpiresIn: 30*24*time.Hour - time.Hour})
 				r := login(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, nil, nil)
 				if r.err != nil {
 					t.Fatalf("login failed: %v", r.err)
@@ -201,10 +204,15 @@ func TestLogin_ShortKeyWithLongerExistingRole_PreviewAndDonePage(t *testing.T) {
 func loginWithConfig(t *testing.T, w *loginworld.World, b *browser, ch Choice, tweak func(*Config)) run {
 	t.Helper()
 	b.t, b.w, b.ended = t, w, make(chan struct{})
+	var opened atomic.Bool
+	open := func(authURL string) error {
+		opened.Store(true)
+		return b.open(authURL)
+	}
 	var out bytes.Buffer
 	r := run{b: b}
 	st := &memStore{}
-	cfg := worldConfig(w, &out, b.open)
+	cfg := worldConfig(w, &out, open)
 	cfg.Tell = func(line string) { fmt.Fprintln(&out, line) }
 	cfg.IntentDir = filepath.Join(t.TempDir(), "intents")
 	if tweak != nil {
@@ -213,7 +221,9 @@ func loginWithConfig(t *testing.T, w *loginworld.World, b *browser, ch Choice, t
 	res, err := Login(context.Background(), cfg, ch, st)
 	r.saved, r.auds = st.saved, st.auds
 	r.res, r.err, r.out = res, err, out.String()
-	<-b.ended
+	if opened.Load() {
+		<-b.ended
+	}
 	return r
 }
 
@@ -222,22 +232,25 @@ func TestLogin_RolePreview403_HonestNeutralTextAndLoginSucceeds(t *testing.T) {
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
 
 	for _, tc := range []struct {
-		lang        string
-		wantKey     string
-		wantNeutral string
-		forbidRole  string
+		lang          string
+		wantKey       string
+		wantNeutral   string
+		forbidRole    string
+		forbidPromise string
 	}{
 		{
-			lang:        i18n.RU,
-			wantKey:     "Новый ключ — до ",
-			wantNeutral: "не короче срока ключа; более длительную этот вход не сократит",
-			forbidRole:  "общая роль «" + auth.LoginRoleDisplayName + "» — до ",
+			lang:          i18n.RU,
+			wantKey:       "Новый ключ — до ",
+			wantNeutral:   "срок пока неизвестен и будет проверен при выдаче доступа",
+			forbidRole:    "общая роль «" + auth.LoginRoleDisplayName + "» — до ",
+			forbidPromise: "не короче срока ключа",
 		},
 		{
-			lang:        i18n.EN,
-			wantKey:     "New key — until ",
-			wantNeutral: "at least for the key term; a longer one will not be shortened",
-			forbidRole:  "shared role “" + auth.LoginRoleDisplayName + "” — until ",
+			lang:          i18n.EN,
+			wantKey:       "New key — until ",
+			wantNeutral:   "term is unknown now and will be checked when granting access",
+			forbidRole:    "shared role “" + auth.LoginRoleDisplayName + "” — until ",
+			forbidPromise: "at least for the key term",
 		},
 	} {
 		t.Run(tc.lang, func(t *testing.T) {
@@ -289,8 +302,8 @@ func TestLogin_RolePreview403_HonestNeutralTextAndLoginSucceeds(t *testing.T) {
 					if !strings.Contains(planText, tc.wantNeutral) {
 						t.Errorf("consent preview lacks neutral role wording %q:\n%s", tc.wantNeutral, planText)
 					}
-					if strings.Contains(planText, tc.forbidRole) || strings.Contains(r.b.consent, "role-default") {
-						t.Errorf("consent preview must not claim role ends with key on 403:\n%s", planText)
+					if strings.Contains(planText, tc.forbidRole) || strings.Contains(planText, tc.forbidPromise) || strings.Contains(r.b.consent, "role-default") {
+						t.Errorf("consent preview must not claim role ends with key or promise minimum term on 403:\n%s", planText)
 					}
 				})
 			}
@@ -303,22 +316,25 @@ func TestLogin_RolePreviewTimeout_ShortBudgetHonestNeutralTextAndLoginSucceeds(t
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
 
 	for _, tc := range []struct {
-		lang        string
-		wantKey     string
-		wantNeutral string
-		forbidRole  string
+		lang          string
+		wantKey       string
+		wantNeutral   string
+		forbidRole    string
+		forbidPromise string
 	}{
 		{
-			lang:        i18n.RU,
-			wantKey:     "Новый ключ — до ",
-			wantNeutral: "не короче срока ключа; более длительную этот вход не сократит",
-			forbidRole:  "общая роль «" + auth.LoginRoleDisplayName + "» — до ",
+			lang:          i18n.RU,
+			wantKey:       "Новый ключ — до ",
+			wantNeutral:   "срок пока неизвестен и будет проверен при выдаче доступа",
+			forbidRole:    "общая роль «" + auth.LoginRoleDisplayName + "» — до ",
+			forbidPromise: "не короче срока ключа",
 		},
 		{
-			lang:        i18n.EN,
-			wantKey:     "New key — until ",
-			wantNeutral: "at least for the key term; a longer one will not be shortened",
-			forbidRole:  "shared role “" + auth.LoginRoleDisplayName + "” — until ",
+			lang:          i18n.EN,
+			wantKey:       "New key — until ",
+			wantNeutral:   "term is unknown now and will be checked when granting access",
+			forbidRole:    "shared role “" + auth.LoginRoleDisplayName + "” — until ",
+			forbidPromise: "at least for the key term",
 		},
 	} {
 		t.Run(tc.lang, func(t *testing.T) {
@@ -382,8 +398,8 @@ func TestLogin_RolePreviewTimeout_ShortBudgetHonestNeutralTextAndLoginSucceeds(t
 			if !strings.Contains(planText, tc.wantNeutral) {
 				t.Errorf("consent preview lacks neutral role wording %q:\n%s", tc.wantNeutral, planText)
 			}
-			if strings.Contains(planText, tc.forbidRole) || strings.Contains(r.b.consent, "role-default") {
-				t.Errorf("consent preview must not claim role ends with key on timeout:\n%s", planText)
+			if strings.Contains(planText, tc.forbidRole) || strings.Contains(planText, tc.forbidPromise) || strings.Contains(r.b.consent, "role-default") {
+				t.Errorf("consent preview must not claim role ends with key or promise minimum term on timeout:\n%s", planText)
 			}
 		})
 	}
@@ -425,8 +441,11 @@ func TestLogin_RolePreview503_NoRetryAndHonestNeutralText(t *testing.T) {
 		t.Errorf("expected exactly 1 preview call (httpretry.Once, no retries on 503), got %d", got)
 	}
 	planText := visibleText(regexp.MustCompile(`(?s)<div class="plan".*?</div>`).FindString(r.b.consent))
-	if !strings.Contains(planText, "at least for the key term; a longer one will not be shortened") {
+	if !strings.Contains(planText, "term is unknown now and will be checked when granting access") {
 		t.Errorf("consent preview lacks neutral wording on 503:\n%s", planText)
+	}
+	if strings.Contains(planText, "at least for the key term") {
+		t.Errorf("consent preview must not promise minimum key term on 503:\n%s", planText)
 	}
 	if strings.Contains(r.b.consent, "role-default") {
 		t.Errorf("consent preview must not emit role-default when all preview calls failed")
@@ -1277,4 +1296,588 @@ func TestLogin_HelpAndRoleHint_IncludeUnparseableExpiry(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoginWithConfig_StartErrorBeforeBrowserDoesNotHang(t *testing.T) {
+	w := newWorld(t, loginworld.Variant{})
+	done := make(chan run, 1)
+	go func() {
+		done <- loginWithConfig(t, w, &browser{}, Choice{For: ForMe, Days: 7}, func(cfg *Config) {
+			cfg.Ports = nil // fail at stepListen before opening the browser
+		})
+	}()
+	select {
+	case r := <-done:
+		if r.err == nil {
+			t.Fatal("expected start error with empty listen port list, got nil")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("loginWithConfig hung waiting for browser that never started")
+	}
+}
+
+func TestLogin_UncheckedPreviewFollowedByShortUnparseableGrant_HonestWording(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	fixedNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	// Short RFC1123 expiry (1 day later, shorter than the 7d key) that IAM returns after consent.
+	const shortRFC1123 = "Tue, 08 Dec 2026 12:00:00 GMT"
+
+	for _, tc := range []struct {
+		lang            string
+		wantNeutral     string
+		forbidPromise   string
+		wantDoneUnknown string
+	}{
+		{
+			lang:            i18n.RU,
+			wantNeutral:     "срок пока неизвестен и будет проверен при выдаче доступа",
+			forbidPromise:   "не короче срока ключа",
+			wantDoneUnknown: "прежний срок сохранен (дату окончания не удалось прочитать)",
+		},
+		{
+			lang:            i18n.EN,
+			wantNeutral:     "term is unknown now and will be checked when granting access",
+			forbidPromise:   "at least for the key term",
+			wantDoneUnknown: "previous term kept (expiry date could not be read)",
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			var inPreview atomic.Bool
+			inPreview.Store(true)
+			var permWrites atomic.Int32
+
+			w := newWorld(t, loginworld.Variant{
+				AccountExists: true,
+				Now:           func() time.Time { return fixedNow },
+				BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+					if r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet {
+						rw.Header().Set("Content-Type", "application/json")
+						if inPreview.Load() {
+							rw.WriteHeader(http.StatusForbidden)
+							_, _ = rw.Write([]byte(`{"code":403,"message":"forbidden"}`))
+							return true
+						}
+						rw.WriteHeader(http.StatusOK)
+						_, _ = rw.Write([]byte(`{"permissions":[{"id":"perm-short-rfc1123","roleName":"` + auth.LoginRoleName + `","primaryRoleId":"role-admin","expiresAt":"` + shortRFC1123 + `","enabled":true}]}`))
+						return true
+					}
+					if strings.HasPrefix(r.URL.Path, "/api/v3/permissions") && (r.Method == http.MethodPut || r.Method == http.MethodPost) {
+						permWrites.Add(1)
+					}
+					return false
+				},
+			})
+
+			r := loginWithConfig(t, w, &browser{form: func(f url.Values) {
+				inPreview.Store(false)
+				f.Set("ttl", "7")
+			}}, Choice{For: ForMe, Days: 7}, func(cfg *Config) {
+				cfg.Now = func() time.Time { return fixedNow }
+			})
+			if r.err != nil {
+				t.Fatalf("login failed: %v", r.err)
+			}
+			if permWrites.Load() != 0 {
+				t.Fatalf("expected 0 permission writes on unparseable expiry, got %d", permWrites.Load())
+			}
+			if !r.res.RoleKept || r.res.RoleUnbounded || !r.res.RoleExpiresAt.IsZero() {
+				t.Fatalf("unexpected result flags: %+v", r.res)
+			}
+			planText := visibleText(regexp.MustCompile(`(?s)<div class="plan".*?</div>`).FindString(r.b.consent))
+			if !strings.Contains(planText, tc.wantNeutral) {
+				t.Errorf("preview lacks honest unknown-term wording %q:\n%s", tc.wantNeutral, planText)
+			}
+			if strings.Contains(planText, tc.forbidPromise) {
+				t.Errorf("preview falsely promised minimum key term %q:\n%s", tc.forbidPromise, planText)
+			}
+			doneText := visibleText(r.b.page)
+			if !strings.Contains(doneText, tc.wantDoneUnknown) {
+				t.Errorf("done page lacks unparseable kept wording %q:\n%s", tc.wantDoneUnknown, doneText)
+			}
+		})
+	}
+}
+
+func TestLogin_SameRoleNameDifferentPrimaryRoleID_BothPermutations(t *testing.T) {
+	prevLang := i18n.Lang()
+	i18n.SetLang(i18n.RU)
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	fixedNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	shortExp := fixedNow.Add(24 * time.Hour).Format(time.RFC3339)
+	longExpTime := fixedNow.Add(120 * 24 * time.Hour)
+	longExp := longExpTime.Format(time.RFC3339)
+	want7d := keyTermUntil(fixedNow, 7)
+
+	t.Run("custom role longer vs product role shorter: extends only product permission in both orders", func(t *testing.T) {
+		customPerm := map[string]any{
+			"id": "perm-custom", "roleName": auth.LoginRoleName, "primaryRoleId": "role-custom",
+			"expiresAt": longExp, "enabled": true,
+		}
+		productPerm := map[string]any{
+			"id": "perm-product", "roleName": auth.LoginRoleName, "primaryRoleId": "role-admin",
+			"expiresAt": shortExp, "enabled": true,
+		}
+		for name, order := range map[string][]map[string]any{
+			"custom first then product": {customPerm, productPerm},
+			"product first then custom": {productPerm, customPerm},
+		} {
+			t.Run(name, func(t *testing.T) {
+				payload, err := json.Marshal(map[string]any{"permissions": order})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var mu sync.Mutex
+				var putIDs []string
+				var putExpiry time.Time
+
+				w := newWorld(t, loginworld.Variant{
+					AccountExists: true,
+					Now:           func() time.Time { return fixedNow },
+					BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+						if r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet {
+							rw.Header().Set("Content-Type", "application/json")
+							rw.WriteHeader(http.StatusOK)
+							_, _ = rw.Write(payload)
+							return true
+						}
+						if strings.HasPrefix(r.URL.Path, "/api/v3/permissions/") && r.Method == http.MethodPut {
+							id := strings.TrimPrefix(r.URL.Path, "/api/v3/permissions/")
+							var body struct{ ExpiresAt time.Time }
+							_ = json.NewDecoder(r.Body).Decode(&body)
+							mu.Lock()
+							putIDs = append(putIDs, id)
+							putExpiry = body.ExpiresAt
+							mu.Unlock()
+							rw.Header().Set("Content-Type", "application/json")
+							rw.WriteHeader(http.StatusOK)
+							_, _ = rw.Write([]byte(`{"id":"` + id + `","roleName":"` + auth.LoginRoleName + `","primaryRoleId":"role-admin","expiresAt":"` + body.ExpiresAt.UTC().Format(time.RFC3339) + `"}`))
+							return true
+						}
+						return false
+					},
+				})
+
+				r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, func(cfg *Config) {
+					cfg.Now = func() time.Time { return fixedNow }
+				})
+				if r.err != nil {
+					t.Fatalf("login failed: %v", r.err)
+				}
+				if r.res.RoleKept || r.res.RoleUnbounded {
+					t.Fatalf("product role was shorter (1d < 7d), expected RoleKept=false RoleUnbounded=false, got %+v", r.res)
+				}
+				if !r.res.RoleExpiresAt.Equal(want7d) {
+					t.Fatalf("RoleExpiresAt = %s, want %s (must not adopt custom role's 90d expiry)", r.res.RoleExpiresAt, want7d)
+				}
+				mu.Lock()
+				gotIDs := append([]string(nil), putIDs...)
+				gotExp := putExpiry
+				mu.Unlock()
+				if len(gotIDs) != 1 || gotIDs[0] != "perm-product" {
+					t.Fatalf("PUT targets = %v, want [perm-product] (must never PUT custom role permission)", gotIDs)
+				}
+				if !gotExp.Equal(want7d) {
+					t.Fatalf("PUT expiresAt = %s, want %s", gotExp, want7d)
+				}
+				if strings.Contains(r.b.consent, "s-er-p0-me") || strings.Contains(r.b.consent, day(longExpTime)) {
+					t.Errorf("consent preview misattributed custom role's 120d expiry to product role")
+				}
+			})
+		}
+	})
+
+	t.Run("custom role unbounded and no product role: creates product role by roleId", func(t *testing.T) {
+		customOnly, _ := json.Marshal(map[string]any{"permissions": []map[string]any{{
+			"id": "perm-custom-forever", "roleName": auth.LoginRoleName, "primaryRoleId": "role-custom",
+			"expiresAt": "", "enabled": true,
+		}}})
+		var mu sync.Mutex
+		var createdRoleID, createdRoleName string
+		var sawPut bool
+
+		w := newWorld(t, loginworld.Variant{
+			AccountExists: true,
+			RoleCollision: true,
+			Now:           func() time.Time { return fixedNow },
+			BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet {
+					rw.Header().Set("Content-Type", "application/json")
+					rw.WriteHeader(http.StatusOK)
+					_, _ = rw.Write(customOnly)
+					return true
+				}
+				if strings.HasPrefix(r.URL.Path, "/api/v3/permissions/") && r.Method == http.MethodPut {
+					mu.Lock()
+					sawPut = true
+					mu.Unlock()
+				}
+				if r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodPost {
+					bodyBytes, _ := io.ReadAll(r.Body)
+					var body struct {
+						RoleIdentifier struct{ RoleID, RoleName string }
+					}
+					_ = json.Unmarshal(bodyBytes, &body)
+					mu.Lock()
+					createdRoleID = body.RoleIdentifier.RoleID
+					createdRoleName = body.RoleIdentifier.RoleName
+					mu.Unlock()
+					r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+				}
+				return false
+			},
+		})
+
+		r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, func(cfg *Config) {
+			cfg.Now = func() time.Time { return fixedNow }
+		})
+		if r.err != nil {
+			t.Fatalf("login failed: %v", r.err)
+		}
+		if r.res.RoleKept || r.res.RoleUnbounded || !r.res.RoleExpiresAt.Equal(want7d) {
+			t.Fatalf("expected newly created 7d product role, got %+v", r.res)
+		}
+		mu.Lock()
+		gotRoleID, gotRoleName, gotPut := createdRoleID, createdRoleName, sawPut
+		mu.Unlock()
+		if gotPut {
+			t.Fatal("must not PUT custom role permission")
+		}
+		if gotRoleID != "role-admin" || gotRoleName != "" {
+			t.Fatalf("POST /api/v3/permissions roleIdentifier = (id=%q, name=%q), want (id=%q, name=%q)", gotRoleID, gotRoleName, "role-admin", "")
+		}
+		if strings.Contains(r.b.consent, "s-er-p0-me") || strings.Contains(visibleText(regexp.MustCompile(`(?s)<div class="plan".*?</div>`).FindString(r.b.consent)), "бессрочно") {
+			t.Errorf("preview falsely showed custom unbounded role as product role")
+		}
+	})
+
+	t.Run("custom role shorter vs product role longer: keeps product role in both orders", func(t *testing.T) {
+		customPerm := map[string]any{
+			"id": "perm-custom-short", "roleName": auth.LoginRoleName, "primaryRoleId": "role-custom",
+			"expiresAt": shortExp, "enabled": true,
+		}
+		productPerm := map[string]any{
+			"id": "perm-product-long", "roleName": auth.LoginRoleName, "primaryRoleId": "role-admin",
+			"expiresAt": longExp, "enabled": true,
+		}
+		for name, order := range map[string][]map[string]any{
+			"custom first then product": {customPerm, productPerm},
+			"product first then custom": {productPerm, customPerm},
+		} {
+			t.Run(name, func(t *testing.T) {
+				payload, _ := json.Marshal(map[string]any{"permissions": order})
+				var writes atomic.Int32
+				w := newWorld(t, loginworld.Variant{
+					AccountExists: true,
+					Now:           func() time.Time { return fixedNow },
+					BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+						if r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet {
+							rw.Header().Set("Content-Type", "application/json")
+							rw.WriteHeader(http.StatusOK)
+							_, _ = rw.Write(payload)
+							return true
+						}
+						if strings.HasPrefix(r.URL.Path, "/api/v3/permissions") && (r.Method == http.MethodPut || r.Method == http.MethodPost) {
+							writes.Add(1)
+						}
+						return false
+					},
+				})
+
+				r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, func(cfg *Config) {
+					cfg.Now = func() time.Time { return fixedNow }
+				})
+				if r.err != nil {
+					t.Fatalf("login failed: %v", r.err)
+				}
+				if writes.Load() != 0 {
+					t.Fatalf("expected 0 writes when product role is already 90d, got %d", writes.Load())
+				}
+				if !r.res.RoleKept || !r.res.RoleExpiresAt.Equal(longExpTime) {
+					t.Fatalf("expected kept 120d product role, got %+v", r.res)
+				}
+				if !strings.Contains(r.b.consent, "#a-me:checked ~ #t-7:checked ~ .cbody:has(#p0:checked) .s-er-p0-me { display: inline; }") {
+					t.Errorf("preview missing kept override for 90d product role")
+				}
+			})
+		}
+	})
+}
+
+func TestLogin_SubsecondNowBoundary_PreviewMatchesGrant(t *testing.T) {
+	prevLang := i18n.Lang()
+	i18n.SetLang(i18n.EN)
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	fixedNow := time.Date(2026, 12, 7, 12, 0, 0, 500_000_000, time.UTC)
+	exactWholeSecondGrant := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	w := newWorld(t, loginworld.Variant{
+		AccountExists: true,
+		Now:           func() time.Time { return fixedNow },
+		BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet {
+				rw.Header().Set("Content-Type", "application/json")
+				rw.WriteHeader(http.StatusOK)
+				_, _ = rw.Write([]byte(`{"permissions":[{"id":"perm-eq","roleName":"` + auth.LoginRoleName + `","primaryRoleId":"role-admin","expiresAt":"` + exactWholeSecondGrant.Format(time.RFC3339) + `","enabled":true}]}`))
+				return true
+			}
+			return false
+		},
+	})
+
+	r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, func(cfg *Config) {
+		cfg.Now = func() time.Time { return fixedNow }
+	})
+	if r.err != nil {
+		t.Fatalf("login failed: %v", r.err)
+	}
+	if !r.res.RoleKept || !r.res.RoleExpiresAt.Equal(exactWholeSecondGrant) {
+		t.Fatalf("grant should keep equal whole-second role unchanged, got %+v", r.res)
+	}
+	for _, call := range w.Calls() {
+		if call == "POST /api/v3/permissions" || strings.HasPrefix(call, "PUT /api/v3/permissions/") {
+			t.Fatalf("expected 0 writes at equal whole-second boundary, saw %q", call)
+		}
+	}
+	wantShow := "#a-me:checked ~ #t-7:checked ~ .cbody:has(#p0:checked) .s-er-p0-me { display: inline; }"
+	if !strings.Contains(r.b.consent, wantShow) {
+		t.Errorf("preview treats the role as shorter at equal whole-second grant expiry: missing %q", wantShow)
+	}
+}
+
+func TestLogin_MultipleActivePermissionsSameRole_PicksLatestInBothPermutations(t *testing.T) {
+	prevLang := i18n.Lang()
+	i18n.SetLang(i18n.RU)
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	fixedNow := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	early := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
+	late := time.Date(2027, 1, 30, 0, 0, 0, 0, time.UTC)
+
+	earlyPerm := map[string]any{
+		"id": "perm-early", "roleName": auth.LoginRoleName, "primaryRoleId": "role-admin",
+		"expiresAt": early.Format(time.RFC3339), "enabled": true,
+	}
+	latePerm := map[string]any{
+		"id": "perm-late", "roleName": auth.LoginRoleName, "primaryRoleId": "role-admin",
+		"expiresAt": late.Format(time.RFC3339), "enabled": true,
+	}
+
+	for name, order := range map[string][]map[string]any{
+		"early then late": {earlyPerm, latePerm},
+		"late then early": {latePerm, earlyPerm},
+	} {
+		t.Run(name, func(t *testing.T) {
+			payload, _ := json.Marshal(map[string]any{"permissions": order})
+
+			// 1. Direct preview check via readExistingRoles.
+			srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				rw.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/v2/serviceAccounts":
+					if strings.Contains(r.URL.RawQuery, "evo-agent") {
+						_, _ = rw.Write([]byte(`{"serviceAccounts":[]}`))
+					} else {
+						_, _ = rw.Write([]byte(`{"serviceAccounts":[{"id":"sa-1","name":"evo"}]}`))
+					}
+				case "/api/v3/permissions":
+					_, _ = rw.Write(payload)
+				case "/api/v1/roles":
+					_, _ = rw.Write([]byte(`{"roles":[{"id":"role-admin","name":"` + auth.LoginRoleName + `","type":"ROLE_TYPE_PRODUCT"}]}`))
+				default:
+					rw.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			s := &session{
+				cfg:   Config{Now: func() time.Time { return fixedNow }, PreviewRoleTimeout: 5 * time.Second},
+				admin: iamadmin.New(humanToken("tok"), srv.URL),
+				projects: []project{{
+					ID: "prj-1", Name: "alpha", Customer: "c1", CustomerName: "Org", Allowed: true,
+				}},
+			}
+			s.readExistingRoles(context.Background())
+			gotPreview := s.projects[0].ExistingRoles[ForMe]
+			if !gotPreview.Checked || !gotPreview.ExpiresAt.Equal(late) {
+				t.Fatalf("effective preview expiry = %s (checked=%v), want %s", gotPreview.ExpiresAt.Format(time.RFC3339), gotPreview.Checked, late.Format(time.RFC3339))
+			}
+
+			// 2. Full login flow: both preview and result must carry the latest date (30.01.2027).
+			var writes atomic.Int32
+			w := newWorld(t, loginworld.Variant{
+				AccountExists: true,
+				Now:           func() time.Time { return fixedNow },
+				BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+					if r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet {
+						rw.Header().Set("Content-Type", "application/json")
+						rw.WriteHeader(http.StatusOK)
+						_, _ = rw.Write(payload)
+						return true
+					}
+					if strings.HasPrefix(r.URL.Path, "/api/v3/permissions") && (r.Method == http.MethodPut || r.Method == http.MethodPost) {
+						writes.Add(1)
+					}
+					return false
+				},
+			})
+
+			r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, func(cfg *Config) {
+				cfg.Now = func() time.Time { return fixedNow }
+			})
+			if r.err != nil {
+				t.Fatalf("login failed: %v", r.err)
+			}
+			if writes.Load() != 0 {
+				t.Fatalf("expected 0 writes when latest active permission is %s, got %d", late.Format(time.RFC3339), writes.Load())
+			}
+			if !r.res.RoleKept || !r.res.RoleExpiresAt.Equal(late) {
+				t.Fatalf("result role expiry = %s (kept=%v), want %s", r.res.RoleExpiresAt, r.res.RoleKept, late)
+			}
+			planText := visibleText(regexp.MustCompile(`(?s)<div class="plan".*?</div>`).FindString(r.b.consent))
+			if !strings.Contains(planText, day(late)) {
+				t.Errorf("consent preview must display latest role date %s:\n%s", day(late), planText)
+			}
+		})
+	}
+}
+
+func TestLogin_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	initialExp := fixedNow.Add(24 * time.Hour)
+	term7d := keyTermUntil(fixedNow, 7)
+	term30d := keyTermUntil(fixedNow, 30)
+
+	newSharedIAM := func(t *testing.T, onClientAPut func(setExpiry func(string))) (*httptest.Server, func() string, func() []string) {
+		t.Helper()
+		var mu sync.Mutex
+		currentExp := initialExp.Format(time.RFC3339)
+		var putHistory []string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			rw.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/api/v1/roles" && r.Method == http.MethodGet:
+				_, _ = rw.Write([]byte(`{"roles":[{"id":"role-admin","name":"` + auth.LoginRoleName + `","type":"ROLE_TYPE_PRODUCT"}]}`))
+			case r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet:
+				mu.Lock()
+				exp := currentExp
+				mu.Unlock()
+				item := map[string]any{
+					"id": "perm-shared", "roleName": auth.LoginRoleName, "primaryRoleId": "role-admin",
+					"enabled": true,
+				}
+				if exp != "" {
+					item["expiresAt"] = exp
+				}
+				_ = json.NewEncoder(rw).Encode(map[string]any{"permissions": []any{item}})
+			case r.URL.Path == "/api/v3/permissions/perm-shared" && r.Method == http.MethodPut:
+				var body struct{ ExpiresAt string }
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				currentExp = body.ExpiresAt
+				putHistory = append(putHistory, body.ExpiresAt)
+				mu.Unlock()
+				if body.ExpiresAt == term7d.Format(time.RFC3339) && onClientAPut != nil {
+					onClientAPut(func(next string) {
+						mu.Lock()
+						currentExp = next
+						mu.Unlock()
+					})
+				}
+				_, _ = rw.Write([]byte(`{"id":"perm-shared","roleName":"` + auth.LoginRoleName + `","primaryRoleId":"role-admin","expiresAt":"` + body.ExpiresAt + `"}`))
+			default:
+				rw.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv,
+			func() string { mu.Lock(); defer mu.Unlock(); return currentExp },
+			func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), putHistory...) }
+	}
+
+	proj := project{ID: loginworld.Project, Name: "proj", Customer: loginworld.Customer, Allowed: true}
+
+	t.Run("client B extends 7d to 30d before client A rolls back: rollback leaves 30d intact", func(t *testing.T) {
+		var clientBResult time.Time
+		var clientBErr error
+		var srvURL string
+
+		srv, currentExp, puts := newSharedIAM(t, func(func(string)) {
+			// Simulate Client B (30d) extending the same shared permission while Client A is at StepKey.
+			clientB := &session{
+				cfg:   Config{Now: func() time.Time { return fixedNow }},
+				admin: iamadmin.New(humanToken("tok-b"), srvURL),
+			}
+			clientBResult, _, _, clientBErr = clientB.role(context.Background(), proj, "sa-1", term30d)
+		})
+		srvURL = srv.URL
+
+		clientA := &session{
+			cfg:   Config{Now: func() time.Time { return fixedNow }},
+			admin: iamadmin.New(humanToken("tok-a"), srv.URL),
+		}
+		gotExp, unbounded, kept, err := clientA.role(context.Background(), proj, "sa-1", term7d)
+		if err != nil || unbounded || kept || !gotExp.Equal(term7d) {
+			t.Fatalf("clientA.role = (%s, unbounded=%v, kept=%v, err=%v)", gotExp, unbounded, kept, err)
+		}
+		if clientBErr != nil || !clientBResult.Equal(term30d) {
+			t.Fatalf("clientB.role = (%s, err=%v), want %s", clientBResult, clientBErr, term30d)
+		}
+		if cur := currentExp(); cur != term30d.Format(time.RFC3339) {
+			t.Fatalf("before rollback expiry = %s, want %s", cur, term30d.Format(time.RFC3339))
+		}
+
+		// Client A now fails at key issuance and runs rollback.
+		_ = clientA.rollback(context.Background(), fmt.Errorf("key creation failed"))
+
+		if cur := currentExp(); cur != term30d.Format(time.RFC3339) {
+			t.Fatalf("delayed rollback shortened shared role to %s, want %s preserved", cur, term30d.Format(time.RFC3339))
+		}
+		if hist := puts(); len(hist) != 2 || hist[0] != term7d.Format(time.RFC3339) || hist[1] != term30d.Format(time.RFC3339) {
+			t.Fatalf("unexpected PUT history %v: rollback must not send a downgrading PUT", hist)
+		}
+	})
+
+	t.Run("shared role becomes unbounded before client A rolls back: rollback leaves unbounded intact", func(t *testing.T) {
+		srv, currentExp, puts := newSharedIAM(t, func(setExpiry func(string)) {
+			setExpiry("")
+		})
+		clientA := &session{
+			cfg:   Config{Now: func() time.Time { return fixedNow }},
+			admin: iamadmin.New(humanToken("tok-a"), srv.URL),
+		}
+		if _, _, _, err := clientA.role(context.Background(), proj, "sa-1", term7d); err != nil {
+			t.Fatalf("clientA.role failed: %v", err)
+		}
+		_ = clientA.rollback(context.Background(), fmt.Errorf("key creation failed"))
+		if cur := currentExp(); cur != "" {
+			t.Fatalf("delayed rollback overwrote unbounded role with %q", cur)
+		}
+		if hist := puts(); len(hist) != 1 {
+			t.Fatalf("expected only initial 7d PUT (no rollback PUT), got %v", hist)
+		}
+	})
+
+	t.Run("control: without concurrent change rollback reverts 7d back to 1d", func(t *testing.T) {
+		srv, currentExp, puts := newSharedIAM(t, nil)
+		clientA := &session{
+			cfg:   Config{Now: func() time.Time { return fixedNow }},
+			admin: iamadmin.New(humanToken("tok-a"), srv.URL),
+		}
+		if _, _, _, err := clientA.role(context.Background(), proj, "sa-1", term7d); err != nil {
+			t.Fatalf("clientA.role failed: %v", err)
+		}
+		_ = clientA.rollback(context.Background(), fmt.Errorf("key creation failed"))
+		if cur := currentExp(); cur != initialExp.Format(time.RFC3339) {
+			t.Fatalf("control rollback expiry = %s, want reverted %s", cur, initialExp.Format(time.RFC3339))
+		}
+		if hist := puts(); len(hist) != 2 || hist[1] != initialExp.Format(time.RFC3339) {
+			t.Fatalf("control rollback PUT history = %v, want second PUT to %s", hist, initialExp.Format(time.RFC3339))
+		}
+	})
 }

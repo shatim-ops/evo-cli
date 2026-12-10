@@ -501,6 +501,14 @@ func TestWhoami_ShowsServiceAccountName(t *testing.T) {
 					KeyID: "lega0000key0005", Secret: "sec-5",
 					Login: &config.LoginKey{ServiceAccountID: "sa-2", AccessKeyID: "ak-5", Audience: "agent"},
 				},
+				"recorded-custom": {
+					KeyID: "recc0000key0007", Secret: "sec-7",
+					Login: &config.LoginKey{ServiceAccountID: "sa-7", ServiceAccountName: "recorded-name", AccessKeyID: "ak-7", Audience: "me"},
+				},
+				"v192-legacy": {
+					KeyID: "v1920000key0008", Secret: "sec-8",
+					Login: &config.LoginKey{ServiceAccountID: "sa-192", AccessKeyID: "ak-192", Role: "project_admin", LoggedInAs: "user@example.com"},
+				},
 				"manual": {
 					KeyID: "manu0000key0006", Secret: "sec-6",
 				},
@@ -522,6 +530,8 @@ func TestWhoami_ShowsServiceAccountName(t *testing.T) {
 				{name: "agent profile", profile: "agent", wantAccount: "evo-agent"},
 				{name: "legacy me profile without service_account_name", profile: "legacy-me", wantAccount: "evo"},
 				{name: "legacy agent profile without service_account_name", profile: "legacy-agent", wantAccount: "evo-agent"},
+				{name: "recorded service_account_name wins over audience", profile: "recorded-custom", wantAccount: "recorded-name"},
+				{name: "v1.9.2 profile without name or audience omits service_account", profile: "v192-legacy"},
 				{name: "configure profile omits service_account", profile: "manual"},
 				{name: "env key overriding login profile omits service_account", profile: "default", envKey: true},
 			} {

@@ -676,8 +676,10 @@ evo mcp --http 127.0.0.1:8080 --auth bearer --read-only --toolsets vm,vpc,disk,i
   CLOUDRU_KEY_SECRET)`; `env (EVOLUTION_SERVICE_ACCOUNT_KEY_ID,
   EVOLUTION_SERVICE_ACCOUNT_KEY_SECRET)` — ключ сервисного аккаунта AI
   Agents), имя сервисного аккаунта (`service_account` — только когда активный
-  ключ взят из профиля входа `evo login`, для ключей из `evo configure` и
-  переменных окружения поля нет) и откуда взят проект (`project_from`:
+  ключ взят из профиля входа `evo login` с сохранённым именем аккаунта или
+  назначением; для ключей из `evo configure`, переменных окружения и старых
+  профилей без этих полей, например `v1.9.2`, поля нет до следующего
+  `evo login`) и откуда взят проект (`project_from`:
   `profile`, `env`, `project`, `flag`, `default`), проект (`project_id`),
   срок токена IAM (`token_expires_at`,
   `token_ttl_seconds`), из кэша он или выдан сейчас (`token_source`: `cache`

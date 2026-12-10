@@ -201,6 +201,12 @@ type existingRole struct {
 	ExpiresAt   time.Time
 }
 
+// keyTermUntil returns the key and role expiry boundary for days from now,
+// truncated to whole seconds in UTC to match RFC3339 timestamps sent to IAM.
+func keyTermUntil(now time.Time, days int) time.Time {
+	return now.Add(time.Duration(days) * 24 * time.Hour).UTC().Truncate(time.Second)
+}
+
 // roleLongerThanKey reports whether an existing shared role will be kept
 // unchanged by role() for a key expiring at keyUntil (unbounded, or expiring
 // at or after keyUntil). No grace margin is applied so the preview matches
@@ -264,6 +270,7 @@ type session struct {
 	unchecked                                 string          // why the right is not confirmed (U-9, R-49)
 	catalog                                   map[string]bool // the IAM catalog of actions, read after a false
 	catalogUnread                             string          // why the catalog could not be read, once
+	roleIDs                                   map[string]string
 	admin                                     *iamadmin.Client
 
 	made []undo // what this login created, oldest first
@@ -466,39 +473,116 @@ func (s *session) readExistingRoles(ctx context.Context) {
 				}
 				continue
 			}
-			active := activePermissions(perms)
-			if len(active) == 0 {
-				setExistingRole(p, aud, existingRole{Checked: true})
-				continue
-			}
-			var best time.Time
-			unbounded := false
-			unparseable := false
-			for _, perm := range active {
-				if perm.ExpiresAt == "" {
-					unbounded = true
+			matched, _, err := s.matchingRolePermissions(previewCtx, *p, perms)
+			if err != nil {
+				if stopRolePreview(previewCtx, err) {
+					return
+				}
+				if iamadmin.StatusOf(err) == http.StatusForbidden {
 					break
 				}
-				t, perr := time.Parse(time.RFC3339, perm.ExpiresAt)
-				if perr != nil {
-					unparseable = true
-					continue
-				}
-				if t.After(best) {
-					best = t
-				}
+				continue
 			}
-			if unbounded {
+			st := inspectRolePermissions(matched)
+			switch {
+			case !st.Found:
+				setExistingRole(p, aud, existingRole{Checked: true})
+			case st.Unbounded:
 				setExistingRole(p, aud, existingRole{Checked: true, Unbounded: true})
-				continue
-			}
-			if unparseable {
+			case st.Unparseable:
 				setExistingRole(p, aud, existingRole{Checked: true, Unparseable: true})
-				continue
+			default:
+				setExistingRole(p, aud, existingRole{Checked: true, ExpiresAt: st.Latest})
 			}
-			setExistingRole(p, aud, existingRole{Checked: true, ExpiresAt: best})
 		}
 	}
+}
+
+type rolePermState struct {
+	Found       bool
+	Unbounded   bool
+	Unparseable bool
+	Latest      time.Time
+	LatestPerm  iamadmin.Permission
+}
+
+func (s *session) productRoleID(ctx context.Context, customerID string) (string, error) {
+	if customerID == "" {
+		return "", nil
+	}
+	if id, ok := s.roleIDs[customerID]; ok {
+		return id, nil
+	}
+	id, err := s.admin.RoleID(ctx, customerID, auth.LoginRoleName)
+	if err != nil {
+		return "", err
+	}
+	if s.roleIDs == nil {
+		s.roleIDs = map[string]string{}
+	}
+	s.roleIDs[customerID] = id
+	return id, nil
+}
+
+func hasRoleID(perms []iamadmin.Permission) bool {
+	for _, perm := range perms {
+		if perm.RoleID != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// matchingRolePermissions filters perms to enabled assignments of the product
+// login role. When IAM returns primaryRoleId on active permissions, it resolves
+// the organization's product role ID so a same-named custom role is never
+// mistaken for the product role in either preview or grant.
+func (s *session) matchingRolePermissions(ctx context.Context, p project, perms []iamadmin.Permission) ([]iamadmin.Permission, string, error) {
+	active := activePermissions(perms)
+	if len(active) == 0 {
+		return nil, "", nil
+	}
+	if !hasRoleID(active) {
+		return active, "", nil
+	}
+	if p.Customer == "" {
+		return nil, "", errors.New(eCustomerIDRequired(auth.LoginRoleName))
+	}
+	productID, err := s.productRoleID(ctx, p.Customer)
+	if err != nil {
+		return nil, "", err
+	}
+	matched := make([]iamadmin.Permission, 0, len(active))
+	for _, perm := range active {
+		if perm.RoleID == productID {
+			matched = append(matched, perm)
+		}
+	}
+	return matched, productID, nil
+}
+
+// inspectRolePermissions summarizes active assignments of the product login
+// role with one shared precedence rule for both preview and grant:
+// unbounded > unparseable > latest valid RFC3339 expiry.
+func inspectRolePermissions(active []iamadmin.Permission) rolePermState {
+	var st rolePermState
+	for _, perm := range active {
+		st.Found = true
+		if perm.ExpiresAt == "" {
+			st.Unbounded = true
+			return st
+		}
+		have, perr := time.Parse(time.RFC3339, perm.ExpiresAt)
+		if perr != nil {
+			st.Unparseable = true
+			continue
+		}
+		if st.Latest.IsZero() || have.After(st.Latest) {
+			st.Latest = have
+			st.LatestPerm = perm
+		}
+	}
+	return st
 }
 
 // activePermissions keeps only enabled role permissions, matching whoami:
@@ -758,7 +842,7 @@ type plan struct {
 // undone (R-44).
 func (s *session) planFor(ctx context.Context, p project, aud Audience, days int) (plan, error) {
 	pl := plan{p: p, aud: aud, days: days, profile: s.store.Profile(aud), previous: s.store.Previous(aud),
-		term: s.cfg.Now().Add(time.Duration(days) * 24 * time.Hour).UTC().Truncate(time.Second)}
+		term: keyTermUntil(s.cfg.Now(), days)}
 	// 12. Asked again for the chosen project, before any write.
 	for _, a := range []string{auth.LoginActionCreateAccount, auth.LoginActionGrantRole} {
 		ok, err := s.admin.Evaluate(ctx, iamadmin.Check{Action: a, ResourceID: p.ID})
@@ -928,47 +1012,43 @@ func (s *session) role(ctx context.Context, p project, sa string, term time.Time
 	if err != nil {
 		return term, false, false, err
 	}
-	active := activePermissions(perms)
-	if len(active) > 0 {
-		var latestPerm iamadmin.Permission
-		var latest time.Time
-		hasLatest := false
-		hasUnparseable := false
-		for _, perm := range active {
-			if perm.ExpiresAt == "" {
-				// Unbounded: kept, and named so, not by the key's term (A18-26).
-				return time.Time{}, true, true, nil
-			}
-			have, perr := time.Parse(time.RFC3339, perm.ExpiresAt)
-			if perr != nil {
-				hasUnparseable = true
-				continue
-			}
-			if !hasLatest || have.After(latest) {
-				latestPerm, latest, hasLatest = perm, have, true
-			}
+	matched, productID, err := s.matchingRolePermissions(ctx, p, perms)
+	if err != nil {
+		return term, false, false, err
+	}
+	if st := inspectRolePermissions(matched); st.Found {
+		if st.Unbounded {
+			// Unbounded: kept, and named so, not by the key's term.
+			return time.Time{}, true, true, nil
 		}
-		if hasUnparseable {
+		if st.Unparseable {
 			// An active permission with a non-empty unparseable expiry could
 			// outlast term (e.g., RFC1123 date); never overwrite or shorten it.
 			return time.Time{}, false, true, nil
 		}
-		if hasLatest && latest.Before(term) {
-			if err := s.admin.ExtendPermission(ctx, latestPerm.ID, term); err != nil {
+		if !st.Latest.IsZero() && st.Latest.Before(term) {
+			if err := s.admin.ExtendPermission(ctx, st.LatestPerm.ID, term); err != nil {
 				return term, false, false, err
 			}
-			// A later refusal moves the term back (R-55).
+			// A later refusal moves the term back only when IAM still holds
+			// the expiry written by this sign-in.
+			permID, previous := st.LatestPerm.ID, st.Latest
 			s.made = append(s.made, undo{tUndoRoleTerm(),
-				func(ctx context.Context) error { return s.admin.ExtendPermission(ctx, latestPerm.ID, latest) }})
+				func(ctx context.Context) error {
+					return s.undoRoleExtension(ctx, p, sa, permID, term, previous)
+				}})
 			return term, false, false, nil
 		}
-		return latest, false, true, nil
+		return st.Latest, false, true, nil
 	}
 	g := iamadmin.Grant{SubjectID: sa, ResourceID: p.ID, RoleName: auth.LoginRoleName, ExpiresAt: term}
+	if productID != "" {
+		g.RoleName, g.RoleID = "", productID
+	}
 	perm, err := s.admin.CreatePermission(ctx, g)
-	if iamadmin.StatusOf(err) == http.StatusBadRequest {
+	if g.RoleID == "" && iamadmin.StatusOf(err) == http.StatusBadRequest {
 		// A custom role of the same name: the product role by its id.
-		id, rerr := s.admin.RoleID(ctx, p.Customer, auth.LoginRoleName)
+		id, rerr := s.productRoleID(ctx, p.Customer)
 		if rerr != nil {
 			return term, false, false, err
 		}
@@ -981,6 +1061,31 @@ func (s *session) role(ctx context.Context, p project, sa string, term time.Time
 	s.made = append(s.made, undo{tUndoRole(),
 		func(ctx context.Context) error { return s.admin.DeletePermission(ctx, perm.ID) }})
 	return term, false, false, nil
+}
+
+// undoRoleExtension reverts a permission extension back to previous only when
+// IAM still holds the exact expiry written by this sign-in. If another sign-in
+// extended or changed the shared role in the meantime, rollback leaves the
+// newer term intact instead of shortening it.
+func (s *session) undoRoleExtension(ctx context.Context, p project, sa, permID string, written, previous time.Time) error {
+	perms, err := s.admin.RolePermissions(ctx, p.ID, sa, auth.LoginRoleName)
+	if err != nil {
+		return err
+	}
+	for _, perm := range perms {
+		if perm.ID != permID {
+			continue
+		}
+		if !perm.Enabled || perm.ExpiresAt == "" {
+			return nil
+		}
+		cur, perr := time.Parse(time.RFC3339, perm.ExpiresAt)
+		if perr != nil || !cur.Equal(written) {
+			return nil
+		}
+		return s.admin.ExtendPermission(ctx, permID, previous)
+	}
+	return nil
 }
 
 // checkKey exchanges the new key for a token as every later command will.

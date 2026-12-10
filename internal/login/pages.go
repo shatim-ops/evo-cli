@@ -302,7 +302,7 @@ func consentPage(s *session) page {
 	now := s.cfg.Now()
 	for _, n := range Terms {
 		d.Terms = append(d.Terms, consentTerm{Days: n, Label: tDays(n),
-			Until: day(now.Add(time.Duration(n) * 24 * time.Hour)), Checked: n == days})
+			Until: day(keyTermUntil(now, n)), Checked: n == days})
 		id := fmt.Sprintf("t-%d", n)
 		rules.WriteString("#" + id + ":checked ~ .cbody .s-" + id + " { display: inline; }\n" +
 			"#" + id + ":checked ~ .cbody .seg label[for=" + id + "] { background: var(--bg2); color: var(--text); }\n" +
@@ -342,7 +342,7 @@ func consentPage(s *session) page {
 			}
 			entry := previewEntry{domRef: domRef, aud: aud, er: er}
 			for _, n := range Terms {
-				keyUntil := now.Add(time.Duration(n) * 24 * time.Hour)
+				keyUntil := keyTermUntil(now, n)
 				if er.Unparseable || roleLongerThanKey(er.ExpiresAt, er.Unbounded, keyUntil) {
 					entry.overrideDays = append(entry.overrideDays, n)
 				} else {

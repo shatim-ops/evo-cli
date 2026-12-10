@@ -129,7 +129,7 @@ func newLoginCmd() *cobra.Command {
 				"key_expires_at": res.KeyExpiresAt.UTC().Format(time.RFC3339), "reused_account": res.AccountReused,
 				"revoked_key_id": revoked, "role_unbounded": res.RoleUnbounded, "role_unchanged": res.RoleKept,
 			}
-			// An unbounded role (A18-26) or an unchanged role with an unparseable
+			// An unbounded role or an unchanged role with an unparseable
 			// expiry has no RFC3339 term to emit.
 			if !res.RoleUnbounded && !res.RoleExpiresAt.IsZero() {
 				out["role_expires_at"] = res.RoleExpiresAt.UTC().Format(time.RFC3339)

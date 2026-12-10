@@ -78,7 +78,9 @@ type LoginKey struct {
 
 // AccountName returns the service account name recorded for this login key,
 // falling back to the standard evo login account for the recorded audience
-// on profiles written before service_account_name was persisted.
+// on profiles written before service_account_name was persisted. Profiles
+// written by earlier releases without either field (such as v1.9.2) return
+// empty until the next evo login.
 func (k *LoginKey) AccountName() string {
 	if k == nil {
 		return ""
