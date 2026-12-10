@@ -195,10 +195,11 @@ func withStatus(ce *clierrors.CLIError, status int) *clierrors.CLIError {
 // role state (no account, no role, a parsed/unbounded expiry, or an active
 // permission with an unparseable non-empty expiry).
 type existingRole struct {
-	Checked     bool
-	Unbounded   bool
-	Unparseable bool
-	ExpiresAt   time.Time
+	Checked         bool
+	Unbounded       bool
+	Unparseable     bool
+	OtherActiveKeys bool
+	ExpiresAt       time.Time
 }
 
 // keyTermUntil returns the key and role expiry boundary for days from now,
@@ -257,6 +258,9 @@ type session struct {
 	store      Store
 	// until is the end of the wait, which the consent page names.
 	until time.Time
+	// previewNow is the clock reading used when rendering the consent page so
+	// grant can detect calendar-day rollovers or role state changes since preview.
+	previewNow time.Time
 	// lock is the one login of this computer, while this one runs.
 	lock *loginLock
 
@@ -475,6 +479,10 @@ func (s *session) readExistingRoles(ctx context.Context) {
 			}
 			matched, _, err := s.matchingRolePermissions(previewCtx, *p, perms)
 			if err != nil {
+				var unconf roleIdentityUnconfirmedError
+				if errors.As(err, &unconf) {
+					continue
+				}
 				if stopRolePreview(previewCtx, err) {
 					return
 				}
@@ -492,7 +500,18 @@ func (s *session) readExistingRoles(ctx context.Context) {
 			case st.Unparseable:
 				setExistingRole(p, aud, existingRole{Checked: true, Unparseable: true})
 			default:
-				setExistingRole(p, aud, existingRole{Checked: true, ExpiresAt: st.Latest})
+				er := existingRole{Checked: true, ExpiresAt: st.Latest}
+				now := s.cfg.Now()
+				if len(Terms) > 0 && st.Latest.Before(keyTermUntil(now, Terms[len(Terms)-1])) {
+					if keys, kerr := s.admin.AccessKeys(previewCtx, sas[0].ID); kerr == nil {
+						var prev *Previous
+						if s.store != nil {
+							prev = s.store.Previous(aud)
+						}
+						er.OtherActiveKeys = hasOtherActiveKeys(keys, sas[0].ID, prev, now)
+					}
+				}
+				setExistingRole(p, aud, er)
 			}
 		}
 	}
@@ -524,26 +543,29 @@ func (s *session) productRoleID(ctx context.Context, customerID string) (string,
 	return id, nil
 }
 
-func hasRoleID(perms []iamadmin.Permission) bool {
-	for _, perm := range perms {
-		if perm.RoleID != "" {
-			return true
-		}
-	}
-	return false
+type roleIdentityUnconfirmedError struct{}
+
+func (roleIdentityUnconfirmedError) Error() string {
+	return eRoleIdentityUnconfirmed(auth.LoginRoleDisplayName)
 }
 
 // matchingRolePermissions filters perms to enabled assignments of the product
-// login role. When IAM returns primaryRoleId on active permissions, it resolves
-// the organization's product role ID so a same-named custom role is never
-// mistaken for the product role in either preview or grant.
+// login role. Every active assignment must carry a non-empty primaryRoleId so
+// a same-named custom role can never be mistaken for the product role in either
+// preview or grant; when any active row lacks primaryRoleId, it refuses before
+// any write.
 func (s *session) matchingRolePermissions(ctx context.Context, p project, perms []iamadmin.Permission) ([]iamadmin.Permission, string, error) {
 	active := activePermissions(perms)
 	if len(active) == 0 {
 		return nil, "", nil
 	}
-	if !hasRoleID(active) {
-		return active, "", nil
+	for _, perm := range active {
+		if strings.TrimSpace(perm.RoleID) == "" {
+			return nil, "", clierrors.Wrap(clierrors.CodeAPIError,
+				eRoleIdentityUnconfirmed(auth.LoginRoleDisplayName),
+				eRoleIdentityUnconfirmedHint(),
+				roleIdentityUnconfirmedError{})
+		}
 	}
 	if p.Customer == "" {
 		return nil, "", errors.New(eCustomerIDRequired(auth.LoginRoleName))
@@ -551,6 +573,12 @@ func (s *session) matchingRolePermissions(ctx context.Context, p project, perms 
 	productID, err := s.productRoleID(ctx, p.Customer)
 	if err != nil {
 		return nil, "", err
+	}
+	if strings.TrimSpace(productID) == "" {
+		return nil, "", clierrors.Wrap(clierrors.CodeAPIError,
+			eRoleIdentityUnconfirmed(auth.LoginRoleDisplayName),
+			eRoleIdentityUnconfirmedHint(),
+			roleIdentityUnconfirmedError{})
 	}
 	matched := make([]iamadmin.Permission, 0, len(active))
 	for _, perm := range active {
@@ -825,13 +853,16 @@ func str(m map[string]any, k string) string {
 // plan is the access the person chose, with what is known of it before
 // any write: the account there and its keys, the profile and its key.
 type plan struct {
-	p        project
-	aud      Audience
-	days     int
-	term     time.Time
-	saID     string // the account of that name, when there is one
-	profile  string
-	previous *Previous
+	p                   project
+	aud                 Audience
+	days                int
+	term                time.Time
+	saID                string // the account of that name, when there is one
+	profile             string
+	previous            *Previous
+	previewChecked      bool
+	previewPromisedKeep bool
+	previewKeyUntil     time.Time
 }
 
 // planFor checks the chosen access before the question (axis 1 of the
@@ -843,6 +874,16 @@ type plan struct {
 func (s *session) planFor(ctx context.Context, p project, aud Audience, days int) (plan, error) {
 	pl := plan{p: p, aud: aud, days: days, profile: s.store.Profile(aud), previous: s.store.Previous(aud),
 		term: keyTermUntil(s.cfg.Now(), days)}
+	if !s.previewNow.IsZero() {
+		pl.previewKeyUntil = keyTermUntil(s.previewNow, days)
+		if er, ok := p.ExistingRoles[aud]; ok && er.Checked {
+			pl.previewChecked = true
+			pl.previewPromisedKeep = er.Unbounded || er.Unparseable || roleLongerThanKey(er.ExpiresAt, false, pl.previewKeyUntil)
+		}
+		if day(pl.term) != day(pl.previewKeyUntil) {
+			return pl, at(stepChoice, clierrors.New(clierrors.CodeUsage, eConsentPlanChanged(), eConsentPlanChangedHint()))
+		}
+	}
 	// 12. Asked again for the chosen project, before any write.
 	for _, a := range []string{auth.LoginActionCreateAccount, auth.LoginActionGrantRole} {
 		ok, err := s.admin.Evaluate(ctx, iamadmin.Check{Action: a, ResourceID: p.ID})
@@ -863,6 +904,8 @@ func (s *session) planFor(ctx context.Context, p project, aud Audience, days int
 	}
 	if len(sas) > 0 {
 		pl.saID = sas[0].ID
+	} else if pl.previewPromisedKeep {
+		return pl, at(stepPermission, clierrors.New(clierrors.CodeUsage, eConsentPlanChanged(), eConsentPlanChangedHint()))
 	}
 	return pl, nil
 }
@@ -952,7 +995,7 @@ func (s *session) make(ctx context.Context, pl plan, say func(string)) (Result, 
 
 	// 15. The role until the key's term: a shorter one is moved forward,
 	// a longer one kept, none created.
-	roleTerm, roleUnbounded, roleKept, err := s.role(ctx, p, sa, pl.term)
+	roleTerm, roleUnbounded, roleKept, err := s.roleFor(ctx, pl, sa)
 	if err != nil {
 		return res, at(stepPermission, refused(forbidden(err, p.Name), eNotGrantedRole(), eRoleRefusedHint()))
 	}
@@ -1001,13 +1044,101 @@ func (s *session) make(ctx context.Context, pl plan, say func(string)) (Result, 
 	return res, nil
 }
 
-// role grants the account the login role until term: a shorter active
-// permission is moved forward, while a longer, unbounded, or unparseable
-// active permission is left unchanged so existing access is never shortened.
-// It returns the role's actual term (zero when unbounded or unparseable),
-// whether it is unbounded, and whether the existing permission was left
-// unchanged (no write request sent to IAM).
+type keySnapshot struct {
+	ids    map[string]bool
+	keyIDs map[string]bool
+}
+
+func snapshotKeys(keys []iamadmin.AccessKey) keySnapshot {
+	snap := keySnapshot{
+		ids:    make(map[string]bool, len(keys)),
+		keyIDs: make(map[string]bool, len(keys)),
+	}
+	for _, k := range keys {
+		if k.ID != "" {
+			snap.ids[k.ID] = true
+		}
+		if k.KeyID != "" {
+			snap.keyIDs[k.KeyID] = true
+		}
+	}
+	return snap
+}
+
+func isKeyActive(k iamadmin.AccessKey, now time.Time) bool {
+	if strings.TrimSpace(k.ExpiredAt) == "" {
+		return true
+	}
+	exp, err := time.Parse(time.RFC3339, k.ExpiredAt)
+	if err != nil {
+		return true
+	}
+	return exp.After(now)
+}
+
+func isOwnPreviousKey(k iamadmin.AccessKey, sa string, prev *Previous) bool {
+	if prev == nil {
+		return false
+	}
+	if prev.ServiceAccountID != "" && sa != "" && prev.ServiceAccountID != sa {
+		return false
+	}
+	if prev.AccessKeyID != "" && k.ID != "" && k.ID == prev.AccessKeyID {
+		return true
+	}
+	if prev.KeyID != "" && k.KeyID != "" && k.KeyID == prev.KeyID {
+		return true
+	}
+	return false
+}
+
+func hasOtherActiveKeys(keys []iamadmin.AccessKey, sa string, prev *Previous, now time.Time) bool {
+	for _, k := range keys {
+		if isOwnPreviousKey(k, sa, prev) {
+			continue
+		}
+		if isKeyActive(k, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNewActiveKey(after []iamadmin.AccessKey, before keySnapshot, now time.Time) bool {
+	for _, k := range after {
+		if !isKeyActive(k, now) {
+			continue
+		}
+		known := (k.ID != "" && before.ids[k.ID]) || (k.KeyID != "" && before.keyIDs[k.KeyID])
+		if !known {
+			return true
+		}
+	}
+	return false
+}
+
+// undoSkippedError reports that rollback intentionally kept a change in place
+// (for example, another active key or newer role update appeared) instead of
+// reverting it, so rollback diagnostics never claim it was undone.
+type undoSkippedError struct {
+	what string
+}
+
+func (e undoSkippedError) Error() string { return e.what }
+
+// role grants the account the login role until term using a minimal plan.
 func (s *session) role(ctx context.Context, p project, sa string, term time.Time) (time.Time, bool, bool, error) {
+	return s.roleFor(ctx, plan{p: p, aud: ForMe, term: term}, sa)
+}
+
+// roleFor grants the account the login role until pl.term: a shorter active
+// permission is moved forward only when no other active access keys share the
+// account, while a longer, unbounded, or unparseable active permission is left
+// unchanged so existing access is never shortened. It returns the role's actual
+// term (zero when unbounded or unparseable), whether it is unbounded, and
+// whether the existing permission was left unchanged (no write sent to IAM).
+func (s *session) roleFor(ctx context.Context, pl plan, sa string) (time.Time, bool, bool, error) {
+	p, term := pl.p, pl.term
 	perms, err := s.admin.RolePermissions(ctx, p.ID, sa, auth.LoginRoleName)
 	if err != nil {
 		return term, false, false, err
@@ -1027,19 +1158,37 @@ func (s *session) role(ctx context.Context, p project, sa string, term time.Time
 			return time.Time{}, false, true, nil
 		}
 		if !st.Latest.IsZero() && st.Latest.Before(term) {
+			if pl.previewPromisedKeep {
+				return term, false, false, clierrors.New(clierrors.CodeUsage, eConsentPlanChanged(), eConsentPlanChangedHint())
+			}
+			keys, kerr := s.admin.AccessKeys(ctx, sa)
+			if kerr != nil {
+				return term, false, false, clierrors.Wrap(clierrors.CodeAPIError,
+					eSharedRoleKeysCheckFailed(auth.LoginRoleDisplayName, pl.aud.account(), kerr),
+					eSharedRoleExtendHint(st.Latest), kerr)
+			}
+			if hasOtherActiveKeys(keys, sa, pl.previous, s.cfg.Now()) {
+				return term, false, false, clierrors.New(clierrors.CodeUsage,
+					eSharedRoleOtherKeys(auth.LoginRoleDisplayName, pl.aud.account()),
+					eSharedRoleExtendHint(st.Latest))
+			}
+			beforeKeys := snapshotKeys(keys)
 			if err := s.admin.ExtendPermission(ctx, st.LatestPerm.ID, term); err != nil {
 				return term, false, false, err
 			}
 			// A later refusal moves the term back only when IAM still holds
-			// the expiry written by this sign-in.
+			// the expiry written by this sign-in and no new active key appeared.
 			permID, previous := st.LatestPerm.ID, st.Latest
 			s.made = append(s.made, undo{tUndoRoleTerm(),
 				func(ctx context.Context) error {
-					return s.undoRoleExtension(ctx, p, sa, permID, term, previous)
+					return s.undoRoleExtension(ctx, p, sa, permID, term, previous, beforeKeys)
 				}})
 			return term, false, false, nil
 		}
 		return st.Latest, false, true, nil
+	}
+	if pl.previewPromisedKeep {
+		return term, false, false, clierrors.New(clierrors.CodeUsage, eConsentPlanChanged(), eConsentPlanChangedHint())
 	}
 	g := iamadmin.Grant{SubjectID: sa, ResourceID: p.ID, RoleName: auth.LoginRoleName, ExpiresAt: term}
 	if productID != "" {
@@ -1064,28 +1213,37 @@ func (s *session) role(ctx context.Context, p project, sa string, term time.Time
 }
 
 // undoRoleExtension reverts a permission extension back to previous only when
-// IAM still holds the exact expiry written by this sign-in. If another sign-in
-// extended or changed the shared role in the meantime, rollback leaves the
-// newer term intact instead of shortening it.
-func (s *session) undoRoleExtension(ctx context.Context, p project, sa, permID string, written, previous time.Time) error {
+// IAM still holds the exact expiry written by this sign-in and no new active
+// access key appeared on the service account after the extension. If another
+// sign-in updated the role or issued a key reusing the extended role, rollback
+// leaves the role intact and reports it as kept rather than undone.
+func (s *session) undoRoleExtension(ctx context.Context, p project, sa, permID string, written, previous time.Time, beforeKeys keySnapshot) error {
 	perms, err := s.admin.RolePermissions(ctx, p.ID, sa, auth.LoginRoleName)
 	if err != nil {
 		return err
 	}
-	for _, perm := range perms {
-		if perm.ID != permID {
-			continue
+	var target *iamadmin.Permission
+	for i := range perms {
+		if perms[i].ID == permID {
+			target = &perms[i]
+			break
 		}
-		if !perm.Enabled || perm.ExpiresAt == "" {
-			return nil
-		}
-		cur, perr := time.Parse(time.RFC3339, perm.ExpiresAt)
-		if perr != nil || !cur.Equal(written) {
-			return nil
-		}
-		return s.admin.ExtendPermission(ctx, permID, previous)
 	}
-	return nil
+	if target == nil || !target.Enabled || target.ExpiresAt == "" {
+		return undoSkippedError{what: tUndoRoleTermKept()}
+	}
+	cur, perr := time.Parse(time.RFC3339, target.ExpiresAt)
+	if perr != nil || !cur.Equal(written) {
+		return undoSkippedError{what: tUndoRoleTermKept()}
+	}
+	afterKeys, kerr := s.admin.AccessKeys(ctx, sa)
+	if kerr != nil {
+		return kerr
+	}
+	if hasNewActiveKey(afterKeys, beforeKeys, s.cfg.Now()) {
+		return undoSkippedError{what: tUndoRoleTermKept()}
+	}
+	return s.admin.ExtendPermission(ctx, permID, previous)
 }
 
 // checkKey exchanges the new key for a token as every later command will.
@@ -1128,20 +1286,29 @@ func (s *session) rollback(ctx context.Context, cause error) error {
 	// The rollback runs even when the login's context is done.
 	ctx = context.WithoutCancel(ctx)
 	made := make([]string, 0, len(s.made))
-	undone, left := []string{}, []string{}
+	undone, left, kept := []string{}, []string{}, []string{}
+	failed := 0
 	for i := len(s.made) - 1; i >= 0; i-- {
 		made = append(made, s.made[i].what)
-		if err := s.made[i].do(ctx); err != nil && iamadmin.StatusOf(err) != http.StatusNotFound {
-			left = append(left, s.made[i].what)
-		} else {
+		err := s.made[i].do(ctx)
+		var skip undoSkippedError
+		switch {
+		case err == nil || iamadmin.StatusOf(err) == http.StatusNotFound:
 			undone = append(undone, s.made[i].what)
+		case errors.As(err, &skip):
+			left = append(left, skip.what)
+			kept = append(kept, skip.what)
+		default:
+			left = append(left, s.made[i].what)
+			failed++
 		}
 	}
 	s.made = nil
-	s.undoLeft = len(left) > 0
+	s.undoLeft = failed > 0
 	slices.Reverse(made)
 	if s.keyUnknown {
 		left = append(left, tKeyMaybeLeft())
+		failed++
 	}
 	code := clierrors.Reason(cause)
 	if len(left) > 0 || !clierrors.IsCode(code) {
@@ -1150,6 +1317,9 @@ func (s *session) rollback(ctx context.Context, cause error) error {
 	var why string
 	next := eRetry()
 	details := map[string]any{"created": made, "undone": undone, "left": left}
+	if len(kept) > 0 {
+		details["kept"] = kept
+	}
 	var ce *clierrors.CLIError
 	if errors.As(cause, &ce) {
 		why = ce.Message
@@ -1162,11 +1332,18 @@ func (s *session) rollback(ctx context.Context, cause error) error {
 	} else {
 		why = cause.Error()
 	}
-	hint := eNotCompleteHint(len(left) > 0, next)
-	if s.keyUnknown {
+	var hint string
+	switch {
+	case s.keyUnknown:
 		// The key is no record of this rollback: which one to check, and
-		// not another, is the cause's hint (R-56, FB180-3).
+		// not another, is the cause's hint.
 		hint = next
+	case failed > 0:
+		hint = eNotCompleteHint(true, next)
+	case len(kept) > 0:
+		hint = eNotCompleteKeptHint(next)
+	default:
+		hint = eNotCompleteHint(false, next)
 	}
 	out := clierrors.Wrap(code, eNotComplete(why, made, undone, left), hint, cause)
 	out.Details = details

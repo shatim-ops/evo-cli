@@ -199,9 +199,11 @@ type consentData struct {
 	PlanAnyProject, RoleName  string
 	PlanRole                  [3]string
 	PlanRoleUnknown           []part
+	PlanRoleFallback          []part
 	ShowPlanRole              bool
 	PlanRoleHidden            bool
 	ShowPlanRoleUnknown       bool
+	ShowPlanRoleFallback      bool
 	PlanExistingRoles         []planExistingRole
 	AccountHint, RoleHint     hint
 	Replace, Other            []planRow
@@ -245,6 +247,7 @@ func consentPage(s *session) page {
 		d.FieldWarning = tUnchecked()
 	}
 	var rules strings.Builder
+	var hasRules strings.Builder
 	pre := s.preselected()
 	if pre < 0 && s.choice.Preselect != "" && s.preselectDenied() {
 		d.FieldError = projectNoRight(s.choice.PreselectEnv)
@@ -276,7 +279,7 @@ func consentPage(s *session) page {
 		d.Projects = append(d.Projects, cp)
 		o := &d.Orgs[len(d.Orgs)-1]
 		o.Projects = append(o.Projects, cp)
-		rules.WriteString(shown(cp.HTMLID))
+		hasRules.WriteString(shown(cp.HTMLID))
 	}
 	d.Picked = checked
 	if line, id := s.otherProfile(pre); line != "" {
@@ -300,6 +303,7 @@ func consentPage(s *session) page {
 		days = DefaultTerm
 	}
 	now := s.cfg.Now()
+	s.previewNow = now
 	for _, n := range Terms {
 		d.Terms = append(d.Terms, consentTerm{Days: n, Label: tDays(n),
 			Until: day(keyTermUntil(now, n)), Checked: n == days})
@@ -314,6 +318,7 @@ func consentPage(s *session) page {
 		er           existingRole
 		matchDays    []int
 		overrideDays []int
+		blockedDays  []int
 	}
 	var confirmedEntries []previewEntry
 	var anyUnknown, anyMatchesKey, anyOverride, anyUnbounded bool
@@ -343,14 +348,17 @@ func consentPage(s *session) page {
 			entry := previewEntry{domRef: domRef, aud: aud, er: er}
 			for _, n := range Terms {
 				keyUntil := keyTermUntil(now, n)
-				if er.Unparseable || roleLongerThanKey(er.ExpiresAt, er.Unbounded, keyUntil) {
+				switch {
+				case er.Unparseable || roleLongerThanKey(er.ExpiresAt, er.Unbounded, keyUntil):
 					entry.overrideDays = append(entry.overrideDays, n)
-				} else {
+				case er.OtherActiveKeys && !er.ExpiresAt.IsZero():
+					entry.blockedDays = append(entry.blockedDays, n)
+				default:
 					entry.matchDays = append(entry.matchDays, n)
 				}
 			}
 			anyMatchesKey = anyMatchesKey || len(entry.matchDays) > 0
-			anyOverride = anyOverride || len(entry.overrideDays) > 0
+			anyOverride = anyOverride || len(entry.overrideDays) > 0 || len(entry.blockedDays) > 0
 			confirmedEntries = append(confirmedEntries, entry)
 		}
 	}
@@ -364,8 +372,8 @@ func consentPage(s *session) page {
 					continue
 				}
 				sel := "#a-" + string(e.aud) + ":checked ~ .cbody:has(#" + e.domRef + ":checked)"
-				rules.WriteString(sel + " .h-account-alt { display: inline; }\n")
-				rules.WriteString(sel + " .h-account-def { display: none; }\n")
+				hasRules.WriteString(sel + " .h-account-alt { display: inline; }\n")
+				hasRules.WriteString(sel + " .h-account-def { display: none; }\n")
 			}
 		}
 	}
@@ -387,7 +395,8 @@ func consentPage(s *session) page {
 	switch {
 	case !anyMatchesKey && !anyOverride:
 		// Preview unavailable for all allowed choices (403, timeout, read
-		// error, or beyond the preview cap): render only the honest neutral text.
+		// error, unconfirmed role ID, or beyond the preview cap): render only
+		// the honest neutral text.
 		d.ShowPlanRoleUnknown = true
 		d.PlanRoleUnknown = fill(tPlanRoleUnknown(mark(0)), bold(tQuoted(auth.LoginRoleDisplayName)))
 	case !anyUnknown && !anyMatchesKey && allUnparseable && len(confirmedEntries) > 0:
@@ -395,57 +404,74 @@ func consentPage(s *session) page {
 		// expiry that this sign-in will leave unchanged.
 		d.ShowPlanRoleUnknown = true
 		d.PlanRoleUnknown = fill(tPlanRoleUnparseable(mark(0)), bold(tQuoted(auth.LoginRoleDisplayName)))
-	case !anyUnknown && (d.Picked || !anyOverride):
-		// Every allowed choice was confirmed and either a project is picked or
-		// no choice has an override: confirmed term is the default, overridden
-		// for (project, audience, term) combinations kept unchanged.
-		d.ShowPlanRole = anyMatchesKey
-		for _, e := range confirmedEntries {
-			if len(e.overrideDays) == 0 {
-				continue
-			}
-			erID := "er-" + e.domRef + "-" + string(e.aud)
-			d.PlanExistingRoles = append(d.PlanExistingRoles, planExistingRole{ID: erID, Parts: roleParts(e.er)})
-			for _, n := range e.overrideDays {
-				sel := termSel(e.aud, n, e.domRef)
-				rules.WriteString(sel + " .s-" + erID + " { display: inline; }\n")
-				if d.ShowPlanRole {
-					rules.WriteString(sel + " .role-default { display: none; }\n")
-				}
-			}
-		}
-	default:
-		// Mixed preview (some choices confirmed, others unchecked — e.g. beyond
-		// the 20-project cap, 403 on one project, or partial timeout) or no
-		// project selected yet while at least one project holds a longer,
-		// unbounded, or unparseable role: neutral wording is the safe default,
-		// overridden per confirmed choice.
+	case !anyUnknown && !anyMatchesKey && allUnbounded && len(confirmedEntries) > 0:
+		// Every allowed choice already holds an unbounded role: render it
+		// directly without relying on :has().
 		d.ShowPlanRoleUnknown = true
-		d.PlanRoleUnknown = fill(tPlanRoleUnknown(mark(0)), bold(tQuoted(auth.LoginRoleDisplayName)))
+		d.PlanRoleUnknown = fill(tPlanExistingRole(mark(0), mark(1), true), bold(tQuoted(auth.LoginRoleDisplayName)), bold(tUnbounded()))
+	case !anyUnknown && !anyOverride && anyMatchesKey:
+		// Every allowed choice follows the selected key term with no overrides
+		// or blocked extensions: .role-default works with sibling selectors
+		// alone (no :has() needed).
+		d.ShowPlanRole = true
+	default:
+		// Progressive enhancement: without :has(), render a complete, truthful
+		// neutral fallback line (.role-unknown when any choice is unchecked,
+		// .role-fallback when choices vary by project/audience/term). Under
+		// @supports selector(:has(*)), hide the fallback and show the exact
+		// per-choice span (.role-default, kept override, or blocked extension).
+		hideClass := ".role-fallback"
+		if anyUnknown {
+			d.ShowPlanRoleUnknown = true
+			d.PlanRoleUnknown = fill(tPlanRoleUnknown(mark(0)), bold(tQuoted(auth.LoginRoleDisplayName)))
+			hideClass = ".role-unknown"
+		} else {
+			d.ShowPlanRoleFallback = true
+			d.PlanRoleFallback = fill(tPlanRoleFallback(mark(0)), bold(tQuoted(auth.LoginRoleDisplayName)))
+		}
 		d.ShowPlanRole = anyMatchesKey
 		d.PlanRoleHidden = anyMatchesKey
 		for _, e := range confirmedEntries {
-			if len(e.overrideDays) == 0 {
+			if len(e.overrideDays) == 0 && len(e.blockedDays) == 0 {
 				sel := "#a-" + string(e.aud) + ":checked ~ .cbody:has(#" + e.domRef + ":checked)"
-				rules.WriteString(sel + " .role-default { display: inline; }\n")
-				rules.WriteString(sel + " .role-unknown { display: none; }\n")
+				hasRules.WriteString(sel + " .role-default { display: inline; }\n")
+				hasRules.WriteString(sel + " " + hideClass + " { display: none; }\n")
 				continue
 			}
 			for _, n := range e.matchDays {
 				sel := termSel(e.aud, n, e.domRef)
-				rules.WriteString(sel + " .role-default { display: inline; }\n")
-				rules.WriteString(sel + " .role-unknown { display: none; }\n")
+				hasRules.WriteString(sel + " .role-default { display: inline; }\n")
+				hasRules.WriteString(sel + " " + hideClass + " { display: none; }\n")
 			}
-			erID := "er-" + e.domRef + "-" + string(e.aud)
-			d.PlanExistingRoles = append(d.PlanExistingRoles, planExistingRole{ID: erID, Parts: roleParts(e.er)})
-			for _, n := range e.overrideDays {
-				sel := termSel(e.aud, n, e.domRef)
-				rules.WriteString(sel + " .s-" + erID + " { display: inline; }\n")
-				rules.WriteString(sel + " .role-unknown { display: none; }\n")
+			if len(e.overrideDays) > 0 {
+				erID := "er-" + e.domRef + "-" + string(e.aud)
+				d.PlanExistingRoles = append(d.PlanExistingRoles, planExistingRole{ID: erID, Parts: roleParts(e.er)})
+				for _, n := range e.overrideDays {
+					sel := termSel(e.aud, n, e.domRef)
+					hasRules.WriteString(sel + " .s-" + erID + " { display: inline; }\n")
+					hasRules.WriteString(sel + " " + hideClass + " { display: none; }\n")
+				}
+			}
+			if len(e.blockedDays) > 0 {
+				blkID := "blk-" + e.domRef + "-" + string(e.aud)
+				d.PlanExistingRoles = append(d.PlanExistingRoles, planExistingRole{
+					ID:    blkID,
+					Parts: fill(tPlanRoleBlocked(mark(0), mark(1)), bold(tQuoted(auth.LoginRoleDisplayName)), bold(day(e.er.ExpiresAt))),
+				})
+				for _, n := range e.blockedDays {
+					sel := termSel(e.aud, n, e.domRef)
+					hasRules.WriteString(sel + " .s-" + blkID + " { display: inline; }\n")
+					hasRules.WriteString(sel + " " + hideClass + " { display: none; }\n")
+				}
 			}
 		}
 	}
-	// Ids are evo's own (p0…, t-7…, a-me, er-p0-me): no text of the cloud in the CSS.
+	if hasRules.Len() > 0 {
+		rules.WriteString("@supports selector(:has(*)) {\n")
+		rules.WriteString(hasRules.String())
+		rules.WriteString("}\n")
+	}
+	// Ids are evo's own (p0…, t-7…, a-me, er-p0-me, blk-p0-me): no text of the cloud in the CSS.
 	d.Rules = template.CSS(rules.String())
 	return page{"consent", d}
 }
@@ -569,7 +595,12 @@ func errorPage(err error) page {
 			if left, ok := ce.Details["left"].([]string); ok {
 				note = tNothingLeft()
 				if len(left) > 0 {
-					note = eNotCompleteHint(true, "")
+					kept, _ := ce.Details["kept"].([]string)
+					if len(kept) > 0 && len(kept) == len(left) {
+						note = eNotCompleteKeptHint("")
+					} else {
+						note = eNotCompleteHint(true, "")
+					}
 				}
 			}
 		}

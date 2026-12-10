@@ -197,6 +197,22 @@ func tPlanRoleUnparseable(role string) string {
 		"общая роль %s — прежний срок без изменений (дату окончания не удалось прочитать)", role)
 }
 
+// tPlanRoleFallback is the complete, neutral shared role phrasing shown by
+// default when the browser does not support CSS :has() to specialize the line
+// for the selected project and key term.
+func tPlanRoleFallback(role string) string {
+	return i18n.Tf("shared role %s — current term is checked when granting access (a longer or unbounded role is not shortened)",
+		"общая роль %s — действующий срок проверяется при выдаче доступа (более длинная или бессрочная роль не сокращается)", role)
+}
+
+// tPlanRoleBlocked is the shared role phrasing in the consent plan when an
+// existing shorter role cannot be extended automatically because the shared
+// service account already has other active access keys.
+func tPlanRoleBlocked(role, until string) string {
+	return i18n.Tf("shared role %s — valid until %s (cannot be extended automatically while other active keys exist)",
+		"общая роль %s — действует до %s (автопродление недоступно, пока у аккаунта есть другие активные ключи)", role, until)
+}
+
 // tPlanReplace: only when the profile holds a key of evo login, which the
 // login deletes after the new one is kept (step 18).
 func tPlanReplace(key string) string {
@@ -626,6 +642,14 @@ func eNotCompleteHint(left bool, next string) string {
 	}
 	return tNothingLeft() + " " + next
 }
+func eNotCompleteKeptHint(next string) string {
+	base := i18n.T("The role term was kept so another key or a newer change is not disrupted. Review the account in the Cloud.ru console under “Service accounts” if needed.",
+		"Срок роли сохранен, чтобы не нарушить работу другого ключа или более позднего изменения. При необходимости проверьте аккаунт в личном кабинете Cloud.ru в разделе «Сервисные аккаунты».")
+	if next == "" {
+		return base
+	}
+	return base + " " + next
+}
 func tNothingLeft() string {
 	return i18n.T("Nothing was left behind.", "Ничего не осталось.")
 }
@@ -640,6 +664,34 @@ func eNotGrantedRole() string {
 }
 func eCustomerIDRequired(role string) string {
 	return i18n.Tf("organization ID is required to match product role %s", "для проверки продуктовой роли %s нужен идентификатор организации", role)
+}
+func eRoleIdentityUnconfirmed(role string) string {
+	return i18n.Tf("IAM did not confirm the product role ID for “%s”; nothing was changed",
+		"IAM не подтвердил идентификатор продуктовой роли «%s»; роль не изменена", role)
+}
+func eRoleIdentityUnconfirmedHint() string {
+	return i18n.T("Check the service account's roles manually in the Cloud.ru console (“Service accounts”) so a custom role with the same name is not mistaken for the product role, then run evo login again.",
+		"Проверьте роли сервисного аккаунта вручную в личном кабинете Cloud.ru («Сервисные аккаунты»), чтобы не перепутать пользовательскую роль с продуктовой, затем повторите evo login.")
+}
+func eSharedRoleOtherKeys(role, account string) string {
+	return i18n.Tf("cannot automatically extend shared role “%s” of account %s: the account already has other active access keys, so a safe rollback is not possible; nothing was changed",
+		"нельзя автоматически продлить общую роль «%s» аккаунта %s: у аккаунта уже есть другие активные ключи доступа, поэтому безопасный откат невозможен; роль не изменена", role, account)
+}
+func eSharedRoleKeysCheckFailed(role, account string, err error) string {
+	return i18n.Tf("cannot safely extend shared role “%s” of account %s: could not read its access keys (%v); nothing was changed",
+		"нельзя безопасно продлить общую роль «%s» аккаунта %s: не удалось проверить ключи доступа (%v); роль не изменена", role, account, err)
+}
+func eSharedRoleExtendHint(until time.Time) string {
+	return i18n.Tf("Extend the role manually in the Cloud.ru console (“Service accounts”) or choose a key validity no longer than the current role term (until %s), then run evo login again.",
+		"Продлите роль вручную в личном кабинете Cloud.ru («Сервисные аккаунты») или выберите срок ключа не больше текущего срока роли (до %s), затем повторите evo login.", day(until))
+}
+func eConsentPlanChanged() string {
+	return i18n.T("the access plan changed after the consent page was shown (the role state or key expiry date changed); nothing was changed",
+		"план доступа изменился после показа страницы согласия (изменилось состояние роли или дата окончания ключа); ничего не изменено")
+}
+func eConsentPlanChangedHint() string {
+	return i18n.T("Run evo login again to review the updated access plan before granting access.",
+		"Повторите evo login, чтобы увидеть обновленный план доступа перед выдачей.")
 }
 func eNotIssuedKey() string {
 	return i18n.T("Cloud.ru did not issue the access key", "Cloud.ru не выдал ключ доступа")
@@ -848,6 +900,10 @@ func eKeyOutcomeUnknownHint(account string, at time.Time) string {
 func tUndoRole() string { return i18n.T("the account's role", "роль аккаунта") }
 func tUndoRoleTerm() string {
 	return i18n.T("the term of the account's role", "срок роли аккаунта")
+}
+func tUndoRoleTermKept() string {
+	return i18n.T("the term of the account's role was kept (another key or a newer change appeared)",
+		"срок роли аккаунта сохранен (появился другой ключ или более позднее изменение)")
 }
 
 // 6. evo agent setup about a key of evo login.

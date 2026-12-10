@@ -65,6 +65,9 @@ func TestPersonalLoginMatchesEffectiveCredentials(t *testing.T) {
 	}
 }
 
+// TestLoginKey_AccountName_RecordedLegacyAndV192 verifies login metadata account
+// attribution (D55, D13/D14): recorded service_account_name takes precedence
+// over audience fallback, and v1.9.2 profiles without either omit the name.
 func TestLoginKey_AccountName_RecordedLegacyAndV192(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -115,12 +118,15 @@ func TestLoginKey_AccountName_RecordedLegacyAndV192(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.key.AccountName(); got != tc.want {
-				t.Errorf("AccountName() = %q, want %q", got, tc.want)
+				t.Errorf("D55 AccountName() = %q, want %q", got, tc.want)
 			}
 		})
 	}
 }
 
+// TestResolve_ServiceAccountName_LoadedWithProfileAndClearedByEnv verifies that
+// profile resolution binds service_account_name atomically with profile keys
+// and clears it on any environment key override (D55, D13/D14).
 func TestResolve_ServiceAccountName_LoadedWithProfileAndClearedByEnv(t *testing.T) {
 	isolate(t)
 	if err := SaveProfile(DefaultProfile, Profile{ProjectID: "00000000-0000-4000-8000-000000000001"}, Credentials{
@@ -142,7 +148,7 @@ func TestResolve_ServiceAccountName_LoadedWithProfileAndClearedByEnv(t *testing.
 			t.Fatal(err)
 		}
 		if cfg.ServiceAccountName != "recorded-name" {
-			t.Errorf("ServiceAccountName = %q, want %q", cfg.ServiceAccountName, "recorded-name")
+			t.Errorf("D55/D13 ServiceAccountName = %q, want %q", cfg.ServiceAccountName, "recorded-name")
 		}
 	})
 
@@ -161,7 +167,7 @@ func TestResolve_ServiceAccountName_LoadedWithProfileAndClearedByEnv(t *testing.
 				t.Fatal(err)
 			}
 			if cfg.ServiceAccountName != "" {
-				t.Errorf("ServiceAccountName = %q, want empty on env override", cfg.ServiceAccountName)
+				t.Errorf("D55/D13 ServiceAccountName = %q, want empty on env override", cfg.ServiceAccountName)
 			}
 		})
 	}

@@ -130,9 +130,15 @@ func newLoginCmd() *cobra.Command {
 				"revoked_key_id": revoked, "role_unbounded": res.RoleUnbounded, "role_unchanged": res.RoleKept,
 			}
 			// An unbounded role or an unchanged role with an unparseable
-			// expiry has no RFC3339 term to emit.
-			if !res.RoleUnbounded && !res.RoleExpiresAt.IsZero() {
-				out["role_expires_at"] = res.RoleExpiresAt.UTC().Format(time.RFC3339)
+			// expiry has no RFC3339 term to emit; in the unparseable case
+			// role_expiry_unknown marks the state explicitly instead of
+			// substituting key_expires_at.
+			if !res.RoleUnbounded {
+				if !res.RoleExpiresAt.IsZero() {
+					out["role_expires_at"] = res.RoleExpiresAt.UTC().Format(time.RFC3339)
+				} else if res.RoleKept {
+					out["role_expiry_unknown"] = true
+				}
 			}
 			if res.PreviousNote != "" {
 				out["warning"] = res.PreviousNote

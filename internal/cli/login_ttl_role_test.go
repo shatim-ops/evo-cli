@@ -112,6 +112,8 @@ func grantingWorldWithPages(t *testing.T, v loginworld.Variant, aud login.Audien
 	}
 }
 
+// TestLoginCLI_ShortKeyWithLongerExistingRole_TextAndJSON verifies separate key
+// and shared role terms across RU/EN text and JSON outputs (D6, D13/D14, D55).
 func TestLoginCLI_ShortKeyWithLongerExistingRole_TextAndJSON(t *testing.T) {
 	prevLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
@@ -208,7 +210,10 @@ func TestLoginCLI_ShortKeyWithLongerExistingRole_TextAndJSON(t *testing.T) {
 					t.Fatalf("invalid JSON %q: %v", stdout, err)
 				}
 				if got["service_account"] != "evo" || got["reused_account"] != true || got["role_unbounded"] != false || got["role_unchanged"] != true {
-					t.Errorf("unexpected JSON flags: %s", stdout)
+					t.Errorf("D6/D55 unexpected JSON flags: %s", stdout)
+				}
+				if _, hasUnknown := got["role_expiry_unknown"]; hasUnknown {
+					t.Errorf("D55 role_expiry_unknown must be omitted for known finite expiry: %s", stdout)
 				}
 				keyExp, err1 := time.Parse(time.RFC3339, got["key_expires_at"].(string))
 				roleExp, err2 := time.Parse(time.RFC3339, got["role_expires_at"].(string))
@@ -267,6 +272,8 @@ func TestLoginCLI_ShortKeyWithLongerExistingRole_TextAndJSON(t *testing.T) {
 	}
 }
 
+// TestLoginCLI_RoleUnchangedFact_ClockSkew_30sMargin_And_RFC1123 verifies
+// factual role_unchanged reporting across RU/EN text, JSON, and HTML (D6, D55).
 func TestLoginCLI_RoleUnchangedFact_ClockSkew_30sMargin_And_RFC1123(t *testing.T) {
 	prevLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
@@ -421,7 +428,7 @@ func TestLoginCLI_RoleUnchangedFact_ClockSkew_30sMargin_And_RFC1123(t *testing.T
 						if r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet {
 							rw.Header().Set("Content-Type", "application/json")
 							rw.WriteHeader(http.StatusOK)
-							_, _ = rw.Write([]byte(`{"permissions":[{"id":"perm-rfc1123","roleName":"` + auth.LoginRoleName + `","expiresAt":"Thu, 07 Jan 2027 00:00:00 GMT","enabled":true}]}`))
+							_, _ = rw.Write([]byte(`{"permissions":[{"id":"perm-rfc1123","roleName":"` + auth.LoginRoleName + `","primaryRoleId":"role-admin","expiresAt":"Thu, 07 Jan 2027 00:00:00 GMT","enabled":true}]}`))
 							return true
 						}
 						if strings.HasPrefix(r.URL.Path, "/api/v3/permissions") && (r.Method == http.MethodPut || r.Method == http.MethodPost) {
@@ -442,11 +449,11 @@ func TestLoginCLI_RoleUnchangedFact_ClockSkew_30sMargin_And_RFC1123(t *testing.T
 				if err := json.Unmarshal([]byte(stdout), &got); err != nil {
 					t.Fatalf("invalid JSON %q: %v", stdout, err)
 				}
-				if got["role_unchanged"] != true || got["role_unbounded"] != false {
-					t.Errorf("RFC1123 JSON unexpected role flags: %s", stdout)
+				if got["role_unchanged"] != true || got["role_unbounded"] != false || got["role_expiry_unknown"] != true {
+					t.Errorf("D6/D55 RFC1123 JSON unexpected role flags: %s", stdout)
 				}
 				if _, hasExp := got["role_expires_at"]; hasExp {
-					t.Errorf("RFC1123 JSON must omit unparseable role_expires_at: %s", stdout)
+					t.Errorf("D55 RFC1123 JSON must omit unparseable role_expires_at: %s", stdout)
 				}
 				if strings.Contains(doneHTML, "01.01.0001") || !strings.Contains(doneHTML, "unchanged by this sign-in") {
 					t.Errorf("RFC1123 done HTML unexpected:\n%s", doneHTML)
@@ -456,6 +463,8 @@ func TestLoginCLI_RoleUnchangedFact_ClockSkew_30sMargin_And_RFC1123(t *testing.T
 	}
 }
 
+// TestWhoami_ShowsServiceAccountName verifies whoami service_account across
+// CLI text (RU/EN), CLI JSON, and MCP stdio/HTTP transports (D6, D13/D14, D55).
 func TestWhoami_ShowsServiceAccountName(t *testing.T) {
 	prevLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
@@ -593,7 +602,7 @@ func TestWhoami_ShowsServiceAccountName(t *testing.T) {
 						delete(cliCmp, "token_source")
 						delete(mcpCmp, "token_source")
 						if !reflect.DeepEqual(cliCmp, mcpCmp) {
-							t.Errorf("MCP %s whoami differs from evo whoami --json:\ncli=%v\nmcp=%v", tr, cliCmp, mcpCmp)
+							t.Errorf("D6/D13/D14 MCP %s whoami differs from evo whoami --json:\ncli=%v\nmcp=%v", tr, cliCmp, mcpCmp)
 						}
 					}
 					i18n.SetLang(tc.lang)
@@ -633,4 +642,138 @@ func mapsClone(m map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+// TestLoginCLI_JSONRoleContract_ThreeStatesOldAndNewConsumers checks all three
+// role expiry states in `evo login --json` (known finite date, unbounded role,
+// and unknown/unparseable date) against both a legacy v1.9.2 consumer and a
+// new v1.10 consumer, verifying key_expires_at is never substituted for an
+// unknown role expiry (D6, D13/D14, D55).
+func TestLoginCLI_JSONRoleContract_ThreeStatesOldAndNewConsumers(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+	i18n.SetLang(i18n.EN)
+
+	// Legacy v1.9.2 consumer: only knows key_expires_at, role_expires_at, role_unbounded.
+	type legacyConsumer struct {
+		KeyExpiresAt  string `json:"key_expires_at"`
+		RoleExpiresAt string `json:"role_expires_at"`
+		RoleUnbounded bool   `json:"role_unbounded"`
+	}
+	// New v1.10 consumer: also reads role_unchanged and role_expiry_unknown.
+	type currentConsumer struct {
+		KeyExpiresAt      string `json:"key_expires_at"`
+		RoleExpiresAt     string `json:"role_expires_at"`
+		RoleUnbounded     bool   `json:"role_unbounded"`
+		RoleUnchanged     bool   `json:"role_unchanged"`
+		RoleExpiryUnknown bool   `json:"role_expiry_unknown"`
+	}
+
+	fixedNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name              string
+		variant           loginworld.Variant
+		wantRoleUnbounded bool
+		wantRoleUnchanged bool
+		wantRoleUnknown   bool
+		wantRoleDate      bool
+	}{
+		{
+			name:              "known finite role expiry",
+			variant:           loginworld.Variant{PermExpiresIn: 30 * 24 * time.Hour, Now: func() time.Time { return fixedNow }},
+			wantRoleUnbounded: false,
+			wantRoleUnchanged: true,
+			wantRoleUnknown:   false,
+			wantRoleDate:      true,
+		},
+		{
+			name:              "unbounded role",
+			variant:           loginworld.Variant{Perm: loginworld.PermForever, Now: func() time.Time { return fixedNow }},
+			wantRoleUnbounded: true,
+			wantRoleUnchanged: true,
+			wantRoleUnknown:   false,
+			wantRoleDate:      false,
+		},
+		{
+			name: "unknown unparseable role expiry",
+			variant: loginworld.Variant{
+				PermExpiresIn: 30 * 24 * time.Hour,
+				Now:           func() time.Time { return fixedNow },
+				BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+					if r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet {
+						rw.Header().Set("Content-Type", "application/json")
+						rw.WriteHeader(http.StatusOK)
+						_, _ = rw.Write([]byte(`{"permissions":[{"id":"perm-rfc1123","roleName":"` + auth.LoginRoleName + `","primaryRoleId":"role-admin","expiresAt":"Thu, 07 Jan 2027 00:00:00 GMT","enabled":true}]}`))
+						return true
+					}
+					return false
+				},
+			},
+			wantRoleUnbounded: false,
+			wantRoleUnchanged: true,
+			wantRoleUnknown:   true,
+			wantRoleDate:      false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupCLI(t)
+			_, pages := grantingWorldWithPages(t, tc.variant, login.ForMe, "7")
+			baseCfg := loginConfig
+			loginConfig = func(say func(string, string), open func(string) error) login.Config {
+				c := baseCfg(say, open)
+				c.Now = func() time.Time { return fixedNow }
+				return c
+			}
+			code, stdout, stderr := runCLI(t, "", "--json", "login", "--for", "me", "--key-ttl", "7d")
+			_, _ = pages()
+			if code != 0 {
+				t.Fatalf("D6/D55 login --json (%s) exit %d\n%s\n%s", tc.name, code, stdout, stderr)
+			}
+
+			var raw map[string]any
+			if err := json.Unmarshal([]byte(stdout), &raw); err != nil {
+				t.Fatalf("D6/D55 invalid JSON %q: %v", stdout, err)
+			}
+			var oldC legacyConsumer
+			if err := json.Unmarshal([]byte(stdout), &oldC); err != nil {
+				t.Fatalf("D55 legacy consumer decode failed: %v", err)
+			}
+			var newC currentConsumer
+			if err := json.Unmarshal([]byte(stdout), &newC); err != nil {
+				t.Fatalf("D55 current consumer decode failed: %v", err)
+			}
+
+			if oldC.KeyExpiresAt == "" || newC.KeyExpiresAt != oldC.KeyExpiresAt {
+				t.Fatalf("D55 key_expires_at missing or mismatched: old=%q new=%q", oldC.KeyExpiresAt, newC.KeyExpiresAt)
+			}
+			if oldC.RoleUnbounded != tc.wantRoleUnbounded || newC.RoleUnbounded != tc.wantRoleUnbounded {
+				t.Errorf("D55 role_unbounded: old=%v new=%v, want %v", oldC.RoleUnbounded, newC.RoleUnbounded, tc.wantRoleUnbounded)
+			}
+			if newC.RoleUnchanged != tc.wantRoleUnchanged {
+				t.Errorf("D55 role_unchanged = %v, want %v", newC.RoleUnchanged, tc.wantRoleUnchanged)
+			}
+			if newC.RoleExpiryUnknown != tc.wantRoleUnknown {
+				t.Errorf("D55 role_expiry_unknown = %v, want %v (raw=%s)", newC.RoleExpiryUnknown, tc.wantRoleUnknown, stdout)
+			}
+			_, hasUnknownKey := raw["role_expiry_unknown"]
+			if hasUnknownKey != tc.wantRoleUnknown {
+				t.Errorf("D55 role_expiry_unknown key presence = %v, want %v (omitempty)", hasUnknownKey, tc.wantRoleUnknown)
+			}
+			_, hasRoleDateKey := raw["role_expires_at"]
+			if hasRoleDateKey != tc.wantRoleDate {
+				t.Errorf("D55 role_expires_at key presence = %v, want %v (raw=%s)", hasRoleDateKey, tc.wantRoleDate, stdout)
+			}
+			if tc.wantRoleDate {
+				if oldC.RoleExpiresAt == "" || oldC.RoleExpiresAt == oldC.KeyExpiresAt {
+					t.Errorf("D55 known longer role must emit distinct role_expires_at=%q vs key_expires_at=%q", oldC.RoleExpiresAt, oldC.KeyExpiresAt)
+				}
+			} else {
+				// Neither consumer may ever receive key_expires_at substituted into role_expires_at.
+				if oldC.RoleExpiresAt != "" || newC.RoleExpiresAt != "" {
+					t.Errorf("D55 role_expires_at must be empty when unbounded/unknown, got old=%q new=%q (key=%q)", oldC.RoleExpiresAt, newC.RoleExpiresAt, oldC.KeyExpiresAt)
+				}
+			}
+		})
+	}
 }

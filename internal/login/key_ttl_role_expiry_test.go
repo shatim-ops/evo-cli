@@ -8,13 +8,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	stdhtml "html"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,12 +25,15 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/iamadmin"
 	"github.com/shatim-ops/evo-cli/internal/loginworld"
 )
 
+// TestLogin_ShortKeyWithLongerExistingRole_PreviewAndDonePage verifies separate
+// key and shared role dates in RU/EN preview and done pages (D6, D55).
 func TestLogin_ShortKeyWithLongerExistingRole_PreviewAndDonePage(t *testing.T) {
 	prevLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
@@ -102,12 +108,13 @@ func TestLogin_ShortKeyWithLongerExistingRole_PreviewAndDonePage(t *testing.T) {
 						t.Errorf("consent preview lacks %q:\n%s", want, planText)
 					}
 				}
-				// CSS activates the override for (a-me, t-7, p0) only — not for 30d, 90d, or agent.
+				// CSS activates the override for (a-me, t-7, p0) inside @supports selector(:has(*))
+				// while hiding the neutral non-:has() fallback (D6, D55).
 				wantShow7 := "#a-me:checked ~ #t-7:checked ~ .cbody:has(#p0:checked) .s-er-p0-me { display: inline; }"
-				wantHide7 := "#a-me:checked ~ #t-7:checked ~ .cbody:has(#p0:checked) .role-default { display: none; }"
-				for _, rule := range []string{wantShow7, wantHide7} {
+				wantHide7 := "#a-me:checked ~ #t-7:checked ~ .cbody:has(#p0:checked) .role-fallback { display: none; }"
+				for _, rule := range []string{"@supports selector(:has(*))", wantShow7, wantHide7, `<span class="x role-default">`} {
 					if !strings.Contains(r.b.consent, rule) {
-						t.Errorf("consent CSS missing rule %q", rule)
+						t.Errorf("D55 consent CSS/HTML missing progressive rule %q", rule)
 					}
 				}
 				for _, unwanted := range []string{
@@ -466,7 +473,7 @@ func TestLogin_RolePreview_UnparseableDateAndOverCapProjects(t *testing.T) {
 				if inPreview.Load() && r.Method == http.MethodGet && r.URL.Path == "/api/v3/permissions" {
 					rw.Header().Set("Content-Type", "application/json")
 					rw.WriteHeader(http.StatusOK)
-					_, _ = rw.Write([]byte(`{"permissions":[{"id":"perm-1","roleName":"` + auth.LoginRoleName + `","expiresAt":"not-a-date","enabled":true}]}`))
+					_, _ = rw.Write([]byte(`{"permissions":[{"id":"perm-1","roleName":"` + auth.LoginRoleName + `","primaryRoleId":"role-admin","expiresAt":"not-a-date","enabled":true}]}`))
 					return true
 				}
 				return false
@@ -490,9 +497,9 @@ func TestLogin_RolePreview_UnparseableDateAndOverCapProjects(t *testing.T) {
 		}
 		for _, days := range Terms {
 			wantShow := fmt.Sprintf("#a-me:checked ~ #t-%d:checked ~ .cbody:has(#p0:checked) .s-er-p0-me { display: inline; }", days)
-			wantHide := fmt.Sprintf("#a-me:checked ~ #t-%d:checked ~ .cbody:has(#p0:checked) .role-default { display: none; }", days)
+			wantHide := fmt.Sprintf("#a-me:checked ~ #t-%d:checked ~ .cbody:has(#p0:checked) .role-fallback { display: none; }", days)
 			if !strings.Contains(r.b.consent, wantShow) || !strings.Contains(r.b.consent, wantHide) {
-				t.Errorf("missing CSS override for unparseable ForMe at %dd", days)
+				t.Errorf("D55 missing CSS override for unparseable ForMe at %dd", days)
 			}
 		}
 		if strings.Contains(r.b.consent, "s-er-p0-agent") {
@@ -578,7 +585,7 @@ func TestLogin_UnparseableRoleExpiryRFC1123_NeverShortensExistingRole(t *testing
 						permReads.Add(1)
 						rw.Header().Set("Content-Type", "application/json")
 						rw.WriteHeader(http.StatusOK)
-						_, _ = rw.Write([]byte(`{"permissions":[{"id":"perm-rfc1123","roleName":"` + auth.LoginRoleName + `","expiresAt":"` + rfc1123Date + `","enabled":true}]}`))
+						_, _ = rw.Write([]byte(`{"permissions":[{"id":"perm-rfc1123","roleName":"` + auth.LoginRoleName + `","primaryRoleId":"role-admin","expiresAt":"` + rfc1123Date + `","enabled":true}]}`))
 						return true
 					}
 					if strings.HasPrefix(r.URL.Path, "/api/v3/permissions") && (r.Method == http.MethodPut || r.Method == http.MethodPost) {
@@ -615,8 +622,8 @@ func TestLogin_UnparseableRoleExpiryRFC1123_NeverShortensExistingRole(t *testing
 				t.Errorf("preview must not promise minimum key term %q on unparseable existing role:\n%s", tc.forbidPreview, planText)
 			}
 			if !strings.Contains(r.b.consent, `#a-me:checked ~ #t-7:checked ~ .cbody:has(#p0:checked) .s-er-p0-me { display: inline; }`) ||
-				!strings.Contains(r.b.consent, `#a-me:checked ~ #t-7:checked ~ .cbody:has(#p0:checked) .role-default { display: none; }`) {
-				t.Errorf("preview CSS missing unparseable override rules for ForMe 7d")
+				!strings.Contains(r.b.consent, `#a-me:checked ~ #t-7:checked ~ .cbody:has(#p0:checked) .role-fallback { display: none; }`) {
+				t.Errorf("D55 preview CSS missing unparseable override rules for ForMe 7d")
 			}
 			if strings.Contains(r.out, tc.forbidStepGranted) {
 				t.Errorf("terminal step falsely claimed role was granted:\n%s", r.out)
@@ -760,7 +767,7 @@ func TestLogin_TextsConsistentBeforeAndAfterConsent_RUAndEN(t *testing.T) {
 						if makeUnbounded.Load() && r.Method == http.MethodGet && r.URL.Path == "/api/v3/permissions" {
 							rw.Header().Set("Content-Type", "application/json")
 							rw.WriteHeader(http.StatusOK)
-							_, _ = rw.Write([]byte(`{"permissions":[{"id":"perm-agent-forever","roleName":"` + auth.LoginRoleName + `","expiresAt":"","enabled":true}]}`))
+							_, _ = rw.Write([]byte(`{"permissions":[{"id":"perm-agent-forever","roleName":"` + auth.LoginRoleName + `","primaryRoleId":"role-admin","expiresAt":"","enabled":true}]}`))
 							return true
 						}
 						return false
@@ -1116,9 +1123,9 @@ func TestLogin_ShortMargin30s_MidnightCrossingAndSameDayWording(t *testing.T) {
 					t.Errorf("consent preview must show actual kept role date 15.12.2026:\n%s", planText)
 				}
 				wantShow := "#a-me:checked ~ #t-7:checked ~ .cbody:has(#p0:checked) .s-er-p0-me { display: inline; }"
-				wantHide := "#a-me:checked ~ #t-7:checked ~ .cbody:has(#p0:checked) .role-default { display: none; }"
+				wantHide := "#a-me:checked ~ #t-7:checked ~ .cbody:has(#p0:checked) .role-fallback { display: none; }"
 				if !strings.Contains(r.b.consent, wantShow) || !strings.Contains(r.b.consent, wantHide) {
-					t.Errorf("consent preview CSS missing midnight override rules for 7d")
+					t.Errorf("D55 consent preview CSS missing midnight override rules for 7d")
 				}
 
 				// Done page and CLI both show 15.12.2026 and "longer than the new key".
@@ -1746,25 +1753,66 @@ func TestLogin_MultipleActivePermissionsSameRole_PicksLatestInBothPermutations(t
 	}
 }
 
+// TestLogin_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension
+// verifies shared-role rollback safety, honest diagnostics for skipped vs
+// executed rollback, concurrent reuse without IAM write, and the documented
+// IAM GET->PUT window (D6, D55).
 func TestLogin_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension(t *testing.T) {
+	prevLang := i18n.Lang()
+	i18n.SetLang(i18n.RU)
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
 	fixedNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	initialExp := fixedNow.Add(24 * time.Hour)
 	term7d := keyTermUntil(fixedNow, 7)
 	term30d := keyTermUntil(fixedNow, 30)
 
-	newSharedIAM := func(t *testing.T, onClientAPut func(setExpiry func(string))) (*httptest.Server, func() string, func() []string) {
+	type sharedIAMHandle struct {
+		srv        *httptest.Server
+		currentExp func() string
+		puts       func() []string
+		addKey     func(id, keyID, expiredAt string)
+		setExpiry  func(string)
+	}
+
+	newSharedIAM := func(t *testing.T, onClientAPut func(h *sharedIAMHandle), onGetPerms func(h *sharedIAMHandle, readNum int)) *sharedIAMHandle {
 		t.Helper()
 		var mu sync.Mutex
 		currentExp := initialExp.Format(time.RFC3339)
 		var putHistory []string
+		keys := []map[string]any{}
+		var permReads int
+
+		h := &sharedIAMHandle{
+			currentExp: func() string { mu.Lock(); defer mu.Unlock(); return currentExp },
+			puts:       func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), putHistory...) },
+			addKey: func(id, keyID, expiredAt string) {
+				mu.Lock()
+				keys = append(keys, map[string]any{"id": id, "keyId": keyID, "expiredAt": expiredAt})
+				mu.Unlock()
+			},
+			setExpiry: func(next string) {
+				mu.Lock()
+				currentExp = next
+				mu.Unlock()
+			},
+		}
 
 		srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 			rw.Header().Set("Content-Type", "application/json")
 			switch {
 			case r.URL.Path == "/api/v1/roles" && r.Method == http.MethodGet:
 				_, _ = rw.Write([]byte(`{"roles":[{"id":"role-admin","name":"` + auth.LoginRoleName + `","type":"ROLE_TYPE_PRODUCT"}]}`))
+			case r.URL.Path == "/api/v2/serviceAccounts/sa-1/accessKeys" && r.Method == http.MethodGet:
+				mu.Lock()
+				snapshot := make([]map[string]any, len(keys))
+				copy(snapshot, keys)
+				mu.Unlock()
+				_ = json.NewEncoder(rw).Encode(map[string]any{"accessKeys": snapshot})
 			case r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet:
 				mu.Lock()
+				permReads++
+				readNum := permReads
 				exp := currentExp
 				mu.Unlock()
 				item := map[string]any{
@@ -1775,6 +1823,9 @@ func TestLogin_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension(t *
 					item["expiresAt"] = exp
 				}
 				_ = json.NewEncoder(rw).Encode(map[string]any{"permissions": []any{item}})
+				if onGetPerms != nil {
+					onGetPerms(h, readNum)
+				}
 			case r.URL.Path == "/api/v3/permissions/perm-shared" && r.Method == http.MethodPut:
 				var body struct{ ExpiresAt string }
 				_ = json.NewDecoder(r.Body).Decode(&body)
@@ -1782,44 +1833,73 @@ func TestLogin_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension(t *
 				currentExp = body.ExpiresAt
 				putHistory = append(putHistory, body.ExpiresAt)
 				mu.Unlock()
-				if body.ExpiresAt == term7d.Format(time.RFC3339) && onClientAPut != nil {
-					onClientAPut(func(next string) {
-						mu.Lock()
-						currentExp = next
-						mu.Unlock()
-					})
+				if (body.ExpiresAt == term7d.Format(time.RFC3339) || body.ExpiresAt == term30d.Format(time.RFC3339)) && onClientAPut != nil {
+					onClientAPut(h)
 				}
 				_, _ = rw.Write([]byte(`{"id":"perm-shared","roleName":"` + auth.LoginRoleName + `","primaryRoleId":"role-admin","expiresAt":"` + body.ExpiresAt + `"}`))
 			default:
 				rw.WriteHeader(http.StatusNotFound)
 			}
 		}))
+		h.srv = srv
 		t.Cleanup(srv.Close)
-		return srv,
-			func() string { mu.Lock(); defer mu.Unlock(); return currentExp },
-			func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), putHistory...) }
+		return h
+	}
+
+	assertSkippedDiagnostics := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("D55 rollback returned nil error")
+		}
+		var ce *clierrors.CLIError
+		if !errors.As(err, &ce) {
+			t.Fatalf("D55 rollback error is not CLIError: %T %v", err, err)
+		}
+		undone, _ := ce.Details["undone"].([]string)
+		left, _ := ce.Details["left"].([]string)
+		kept, _ := ce.Details["kept"].([]string)
+		if slices.Contains(undone, tUndoRoleTerm()) {
+			t.Errorf("D55 skipped rollback must NOT appear in details.undone: undone=%v", undone)
+		}
+		if !slices.Contains(left, tUndoRoleTermKept()) {
+			t.Errorf("D55 skipped rollback must appear in details.left: left=%v want %q", left, tUndoRoleTermKept())
+		}
+		if !slices.Contains(kept, tUndoRoleTermKept()) {
+			t.Errorf("D55 skipped rollback must appear in details.kept: kept=%v want %q", kept, tUndoRoleTermKept())
+		}
+		if strings.Contains(ce.Message, "отменено: "+tUndoRoleTerm()) || strings.Contains(ce.Message, "rolled back: "+tUndoRoleTerm()) {
+			t.Errorf("D6/D55 user error falsely claims role term was rolled back: %q", ce.Message)
+		}
+		if !strings.Contains(ce.Message, tUndoRoleTermKept()) {
+			t.Errorf("D6/D55 user error missing honest kept role message %q: %q", tUndoRoleTermKept(), ce.Message)
+		}
+		if strings.Contains(ce.Hint, "Удалите оставшееся") || strings.Contains(ce.Hint, "Delete what was left behind") {
+			t.Errorf("D6/D55 hint must not advise deleting an intentionally kept shared role: %q", ce.Hint)
+		}
 	}
 
 	proj := project{ID: loginworld.Project, Name: "proj", Customer: loginworld.Customer, Allowed: true}
 
-	t.Run("client B extends 7d to 30d before client A rolls back: rollback leaves 30d intact", func(t *testing.T) {
+	t.Run("client B extends 7d to 30d before client A rolls back: rollback leaves 30d intact and reports kept", func(t *testing.T) {
 		var clientBResult time.Time
 		var clientBErr error
-		var srvURL string
+		var triggered atomic.Bool
 
-		srv, currentExp, puts := newSharedIAM(t, func(func(string)) {
+		h := newSharedIAM(t, func(h *sharedIAMHandle) {
+			if !triggered.CompareAndSwap(false, true) {
+				return
+			}
 			// Simulate Client B (30d) extending the same shared permission while Client A is at StepKey.
 			clientB := &session{
 				cfg:   Config{Now: func() time.Time { return fixedNow }},
-				admin: iamadmin.New(humanToken("tok-b"), srvURL),
+				admin: iamadmin.New(humanToken("tok-b"), h.srv.URL),
 			}
 			clientBResult, _, _, clientBErr = clientB.role(context.Background(), proj, "sa-1", term30d)
-		})
-		srvURL = srv.URL
+		}, nil)
 
 		clientA := &session{
 			cfg:   Config{Now: func() time.Time { return fixedNow }},
-			admin: iamadmin.New(humanToken("tok-a"), srv.URL),
+			admin: iamadmin.New(humanToken("tok-a"), h.srv.URL),
 		}
 		gotExp, unbounded, kept, err := clientA.role(context.Background(), proj, "sa-1", term7d)
 		if err != nil || unbounded || kept || !gotExp.Equal(term7d) {
@@ -1828,56 +1908,768 @@ func TestLogin_ConcurrentClients_DelayedRollbackNeverShortensLongerExtension(t *
 		if clientBErr != nil || !clientBResult.Equal(term30d) {
 			t.Fatalf("clientB.role = (%s, err=%v), want %s", clientBResult, clientBErr, term30d)
 		}
-		if cur := currentExp(); cur != term30d.Format(time.RFC3339) {
+		if cur := h.currentExp(); cur != term30d.Format(time.RFC3339) {
 			t.Fatalf("before rollback expiry = %s, want %s", cur, term30d.Format(time.RFC3339))
 		}
 
 		// Client A now fails at key issuance and runs rollback.
-		_ = clientA.rollback(context.Background(), fmt.Errorf("key creation failed"))
+		rbErr := clientA.rollback(context.Background(), fmt.Errorf("key creation failed"))
 
-		if cur := currentExp(); cur != term30d.Format(time.RFC3339) {
-			t.Fatalf("delayed rollback shortened shared role to %s, want %s preserved", cur, term30d.Format(time.RFC3339))
+		if cur := h.currentExp(); cur != term30d.Format(time.RFC3339) {
+			t.Fatalf("D55 delayed rollback shortened shared role to %s, want %s preserved", cur, term30d.Format(time.RFC3339))
 		}
-		if hist := puts(); len(hist) != 2 || hist[0] != term7d.Format(time.RFC3339) || hist[1] != term30d.Format(time.RFC3339) {
-			t.Fatalf("unexpected PUT history %v: rollback must not send a downgrading PUT", hist)
+		if hist := h.puts(); len(hist) != 2 || hist[0] != term7d.Format(time.RFC3339) || hist[1] != term30d.Format(time.RFC3339) {
+			t.Fatalf("D55 unexpected PUT history %v: rollback must not send a downgrading PUT", hist)
 		}
+		assertSkippedDiagnostics(t, rbErr)
 	})
 
-	t.Run("shared role becomes unbounded before client A rolls back: rollback leaves unbounded intact", func(t *testing.T) {
-		srv, currentExp, puts := newSharedIAM(t, func(setExpiry func(string)) {
-			setExpiry("")
+	t.Run("client B reuses 30d role without IAM write and creates key: client A rollback preserves 30d and reports kept", func(t *testing.T) {
+		var clientBKept bool
+		var clientBExp time.Time
+		var clientBErr error
+		var triggered atomic.Bool
+
+		h := newSharedIAM(t, func(h *sharedIAMHandle) {
+			if !triggered.CompareAndSwap(false, true) {
+				return
+			}
+			// Client B asks for 7d key: sees the 30d role already extended by Client A,
+			// keeps it with 0 IAM role writes, and issues its own active access key.
+			clientB := &session{
+				cfg:   Config{Now: func() time.Time { return fixedNow }},
+				admin: iamadmin.New(humanToken("tok-b"), h.srv.URL),
+			}
+			clientBExp, _, clientBKept, clientBErr = clientB.role(context.Background(), proj, "sa-1", term7d)
+			h.addKey("key-b", "keyid-b", term7d.Format(time.RFC3339))
+		}, nil)
+
+		clientA := &session{
+			cfg:   Config{Now: func() time.Time { return fixedNow }},
+			admin: iamadmin.New(humanToken("tok-a"), h.srv.URL),
+		}
+		gotExp, unbounded, kept, err := clientA.role(context.Background(), proj, "sa-1", term30d)
+		if err != nil || unbounded || kept || !gotExp.Equal(term30d) {
+			t.Fatalf("clientA.role = (%s, unbounded=%v, kept=%v, err=%v)", gotExp, unbounded, kept, err)
+		}
+		if clientBErr != nil || !clientBKept || !clientBExp.Equal(term30d) {
+			t.Fatalf("clientB.role = (%s, kept=%v, err=%v), want kept 30d", clientBExp, clientBKept, clientBErr)
+		}
+
+		// Client A fails at StepKey and rolls back: must see key-b and keep 30d role intact.
+		rbErr := clientA.rollback(context.Background(), fmt.Errorf("key creation failed"))
+
+		if cur := h.currentExp(); cur != term30d.Format(time.RFC3339) {
+			t.Fatalf("D55 rollback shortened shared role to %s while client B key holds it; want %s", cur, term30d.Format(time.RFC3339))
+		}
+		if hist := h.puts(); len(hist) != 1 || hist[0] != term30d.Format(time.RFC3339) {
+			t.Fatalf("D55 PUT history = %v, want single initial 30d PUT (0 rollback PUTs)", hist)
+		}
+		assertSkippedDiagnostics(t, rbErr)
+	})
+
+	t.Run("shared role becomes unbounded before client A rolls back: rollback leaves unbounded intact and reports kept", func(t *testing.T) {
+		h := newSharedIAM(t, func(h *sharedIAMHandle) {
+			h.setExpiry("")
+		}, nil)
+		clientA := &session{
+			cfg:   Config{Now: func() time.Time { return fixedNow }},
+			admin: iamadmin.New(humanToken("tok-a"), h.srv.URL),
+		}
+		if _, _, _, err := clientA.role(context.Background(), proj, "sa-1", term7d); err != nil {
+			t.Fatalf("clientA.role failed: %v", err)
+		}
+		rbErr := clientA.rollback(context.Background(), fmt.Errorf("key creation failed"))
+		if cur := h.currentExp(); cur != "" {
+			t.Fatalf("D55 delayed rollback overwrote unbounded role with %q", cur)
+		}
+		if hist := h.puts(); len(hist) != 1 {
+			t.Fatalf("D55 expected only initial 7d PUT (no rollback PUT), got %v", hist)
+		}
+		assertSkippedDiagnostics(t, rbErr)
+	})
+
+	t.Run("documented IAM GET-to-PUT window without ETag/CAS", func(t *testing.T) {
+		// Records the documented IAM API boundary (docs/auth.md): PUT /api/v3/permissions/{id}
+		// has no conditional version/ETag header, so a concurrent change landing strictly
+		// between GET and PUT is overwritten by the in-flight PUT.
+		h := newSharedIAM(t, nil, func(h *sharedIAMHandle, readNum int) {
+			if readNum == 1 {
+				// Another machine changes the role strictly after Client A's GET and before its PUT.
+				h.setExpiry(term30d.Format(time.RFC3339))
+			}
 		})
 		clientA := &session{
 			cfg:   Config{Now: func() time.Time { return fixedNow }},
-			admin: iamadmin.New(humanToken("tok-a"), srv.URL),
+			admin: iamadmin.New(humanToken("tok-a"), h.srv.URL),
 		}
 		if _, _, _, err := clientA.role(context.Background(), proj, "sa-1", term7d); err != nil {
 			t.Fatalf("clientA.role failed: %v", err)
 		}
-		_ = clientA.rollback(context.Background(), fmt.Errorf("key creation failed"))
-		if cur := currentExp(); cur != "" {
-			t.Fatalf("delayed rollback overwrote unbounded role with %q", cur)
-		}
-		if hist := puts(); len(hist) != 1 {
-			t.Fatalf("expected only initial 7d PUT (no rollback PUT), got %v", hist)
+		if hist := h.puts(); len(hist) != 1 || hist[0] != term7d.Format(time.RFC3339) {
+			t.Fatalf("D55 expected unconditional PUT recorded in history, got %v", hist)
 		}
 	})
 
-	t.Run("control: without concurrent change rollback reverts 7d back to 1d", func(t *testing.T) {
-		srv, currentExp, puts := newSharedIAM(t, nil)
+	t.Run("control: without concurrent change rollback reverts 7d back to 1d and records undone", func(t *testing.T) {
+		h := newSharedIAM(t, nil, nil)
 		clientA := &session{
 			cfg:   Config{Now: func() time.Time { return fixedNow }},
-			admin: iamadmin.New(humanToken("tok-a"), srv.URL),
+			admin: iamadmin.New(humanToken("tok-a"), h.srv.URL),
 		}
 		if _, _, _, err := clientA.role(context.Background(), proj, "sa-1", term7d); err != nil {
 			t.Fatalf("clientA.role failed: %v", err)
 		}
-		_ = clientA.rollback(context.Background(), fmt.Errorf("key creation failed"))
-		if cur := currentExp(); cur != initialExp.Format(time.RFC3339) {
-			t.Fatalf("control rollback expiry = %s, want reverted %s", cur, initialExp.Format(time.RFC3339))
+		rbErr := clientA.rollback(context.Background(), fmt.Errorf("key creation failed"))
+		if cur := h.currentExp(); cur != initialExp.Format(time.RFC3339) {
+			t.Fatalf("D55 control rollback expiry = %s, want reverted %s", cur, initialExp.Format(time.RFC3339))
 		}
-		if hist := puts(); len(hist) != 2 || hist[1] != initialExp.Format(time.RFC3339) {
-			t.Fatalf("control rollback PUT history = %v, want second PUT to %s", hist, initialExp.Format(time.RFC3339))
+		if hist := h.puts(); len(hist) != 2 || hist[1] != initialExp.Format(time.RFC3339) {
+			t.Fatalf("D55 control rollback PUT history = %v, want second PUT to %s", hist, initialExp.Format(time.RFC3339))
+		}
+		var ce *clierrors.CLIError
+		if !errors.As(rbErr, &ce) {
+			t.Fatalf("D55 control rollback error is not CLIError: %v", rbErr)
+		}
+		undone, _ := ce.Details["undone"].([]string)
+		left, _ := ce.Details["left"].([]string)
+		if !slices.Contains(undone, tUndoRoleTerm()) || len(left) != 0 {
+			t.Fatalf("D55 control rollback details: undone=%v left=%v, want [%q] and []", undone, left, tUndoRoleTerm())
 		}
 	})
+}
+
+// TestLogin_UnconfirmedPrimaryRoleID_RefusesBeforeWrite verifies that missing,
+// wrong-typed, or mixed-list missing primaryRoleId leaves preview unknown and
+// refuses grant before any PUT/POST write in both permutations (D6, D55).
+func TestLogin_UnconfirmedPrimaryRoleID_RefusesBeforeWrite(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	fixedNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	shortExp := fixedNow.Add(24 * time.Hour).Format(time.RFC3339)
+	longExpTime := fixedNow.Add(120 * 24 * time.Hour)
+	longExp := longExpTime.Format(time.RFC3339)
+
+	noIDRow := map[string]any{"id": "perm-noid", "roleName": auth.LoginRoleName, "expiresAt": longExp, "enabled": true}
+	productRow := map[string]any{"id": "perm-prod", "roleName": auth.LoginRoleName, "primaryRoleId": "role-admin", "expiresAt": shortExp, "enabled": true}
+	customRow := map[string]any{"id": "perm-cust", "roleName": auth.LoginRoleName, "primaryRoleId": "role-custom", "expiresAt": longExp, "enabled": true}
+
+	cases := []struct {
+		name           string
+		rawJSON        string
+		wantUnconfText bool
+	}{
+		{
+			name:           "missing primaryRoleId",
+			rawJSON:        `{"permissions":[{"id":"perm-noid","roleName":"` + auth.LoginRoleName + `","expiresAt":"` + longExp + `","enabled":true}]}`,
+			wantUnconfText: true,
+		},
+		{
+			name:    "wrong type primaryRoleId number",
+			rawJSON: `{"permissions":[{"id":"perm-bad","roleName":"` + auth.LoginRoleName + `","primaryRoleId":123,"expiresAt":"` + longExp + `","enabled":true}]}`,
+		},
+		{
+			name:    "wrong type primaryRoleId bool",
+			rawJSON: `{"permissions":[{"id":"perm-bad","roleName":"` + auth.LoginRoleName + `","primaryRoleId":true,"expiresAt":"` + longExp + `","enabled":true}]}`,
+		},
+		{
+			name:    "wrong type primaryRoleId object",
+			rawJSON: `{"permissions":[{"id":"perm-bad","roleName":"` + auth.LoginRoleName + `","primaryRoleId":{"id":"role-admin"},"expiresAt":"` + longExp + `","enabled":true}]}`,
+		},
+		{
+			name:           "mixed product then missing primaryRoleId",
+			rawJSON:        mustMarshalPerms(t, productRow, noIDRow),
+			wantUnconfText: true,
+		},
+		{
+			name:           "mixed missing primaryRoleId then product",
+			rawJSON:        mustMarshalPerms(t, noIDRow, productRow),
+			wantUnconfText: true,
+		},
+		{
+			name:           "mixed custom then missing primaryRoleId",
+			rawJSON:        mustMarshalPerms(t, customRow, noIDRow),
+			wantUnconfText: true,
+		},
+		{
+			name:           "mixed missing primaryRoleId then custom",
+			rawJSON:        mustMarshalPerms(t, noIDRow, customRow),
+			wantUnconfText: true,
+		},
+	}
+
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			wantUnknown := tPlanRoleUnknown(tQuoted(auth.LoginRoleDisplayName))
+			wantErrSub := eRoleIdentityUnconfirmed(auth.LoginRoleDisplayName)
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					var writes atomic.Int32
+					w := newWorld(t, loginworld.Variant{
+						AccountExists: true,
+						Now:           func() time.Time { return fixedNow },
+						BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+							if r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet {
+								rw.Header().Set("Content-Type", "application/json")
+								rw.WriteHeader(http.StatusOK)
+								_, _ = rw.Write([]byte(tc.rawJSON))
+								return true
+							}
+							if strings.HasPrefix(r.URL.Path, "/api/v3/permissions") && (r.Method == http.MethodPut || r.Method == http.MethodPost) {
+								writes.Add(1)
+							}
+							return false
+						},
+					})
+
+					r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "7") }}, Choice{For: ForMe, Days: 7}, func(cfg *Config) {
+						cfg.Now = func() time.Time { return fixedNow }
+					})
+					if r.err == nil {
+						t.Fatalf("D55 expected refusal before write on %s, got success %+v", tc.name, r.res)
+					}
+					if writes.Load() != 0 {
+						t.Fatalf("D55 expected 0 PUT/POST writes on %s, got %d; calls=%v", tc.name, writes.Load(), w.Calls())
+					}
+					if tc.wantUnconfText && !strings.Contains(r.err.Error(), wantErrSub) {
+						t.Errorf("D6/D55 error = %q, want %q", r.err.Error(), wantErrSub)
+					}
+					planText := visibleText(regexp.MustCompile(`(?s)<div class="plan".*?</div>`).FindString(r.b.consent))
+					if !strings.Contains(planText, wantUnknown) {
+						t.Errorf("D6/D55 preview must show unknown role state %q:\n%s", wantUnknown, planText)
+					}
+					if strings.Contains(planText, day(longExpTime)) || strings.Contains(r.b.consent, "s-er-p0-me") {
+						t.Errorf("D55 preview must not promise kept role or display unconfirmed date %s:\n%s", day(longExpTime), planText)
+					}
+				})
+			}
+		})
+	}
+}
+
+func mustMarshalPerms(t *testing.T, rows ...map[string]any) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{"permissions": rows})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// TestLogin_SharedAccountOtherActiveKeys_RefusesExtensionBeforeWrite verifies
+// that extending a shorter shared role refuses before any PUT when other active
+// keys exist or AccessKeys fails, while allowing extension with only own
+// rotated or expired keys, and keeping longer roles untouched (D6, D55).
+func TestLogin_SharedAccountOtherActiveKeys_RefusesExtensionBeforeWrite(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	fixedNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	futureKeyExp := fixedNow.Add(15 * 24 * time.Hour).Format(time.RFC3339)
+	pastKeyExp := fixedNow.Add(-1 * time.Hour).Format(time.RFC3339)
+
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+
+			t.Run("other active key + shorter role refuses before PUT", func(t *testing.T) {
+				var putCount atomic.Int32
+				w := newWorld(t, loginworld.Variant{
+					Perm: loginworld.PermShorter,
+					Now:  func() time.Time { return fixedNow },
+					BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+						if strings.HasSuffix(r.URL.Path, "/accessKeys") && r.Method == http.MethodGet {
+							rw.Header().Set("Content-Type", "application/json")
+							rw.WriteHeader(http.StatusOK)
+							_, _ = rw.Write([]byte(`{"accessKeys":[{"id":"ak-other","keyId":"otherkey","expiredAt":"` + futureKeyExp + `"}]}`))
+							return true
+						}
+						if strings.HasPrefix(r.URL.Path, "/api/v3/permissions") && r.Method == http.MethodPut {
+							putCount.Add(1)
+						}
+						return false
+					},
+				})
+				beforePerms := w.Permissions()
+				r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "30") }}, Choice{For: ForMe, Days: 30}, func(cfg *Config) {
+					cfg.Now = func() time.Time { return fixedNow }
+				})
+				if r.err == nil {
+					t.Fatalf("D55 expected refusal before PUT when other active key exists")
+				}
+				if putCount.Load() != 0 {
+					t.Fatalf("D55 expected 0 PUT calls, got %d", putCount.Load())
+				}
+				afterPerms := w.Permissions()
+				if len(beforePerms) != 1 || len(afterPerms) != 1 || !afterPerms[0].ExpiresAt.Equal(beforePerms[0].ExpiresAt) {
+					t.Fatalf("D55 role was modified: before=%+v after=%+v", beforePerms, afterPerms)
+				}
+				wantMsg := eSharedRoleOtherKeys(auth.LoginRoleDisplayName, ForMe.account())
+				if !strings.Contains(r.err.Error(), wantMsg) {
+					t.Errorf("D6/D55 error = %q, want %q", r.err.Error(), wantMsg)
+				}
+				// Preview also warns about blocked extension for the 30d choice under :has().
+				if !strings.Contains(r.b.consent, "s-blk-p0-me") {
+					t.Errorf("D55 preview should include blocked-extension override span s-blk-p0-me")
+				}
+			})
+
+			t.Run("AccessKeys failure + shorter role refuses before PUT", func(t *testing.T) {
+				var putCount atomic.Int32
+				w := newWorld(t, loginworld.Variant{
+					Perm: loginworld.PermShorter,
+					Now:  func() time.Time { return fixedNow },
+					BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+						if strings.HasSuffix(r.URL.Path, "/accessKeys") && r.Method == http.MethodGet {
+							rw.Header().Set("Content-Type", "application/json")
+							rw.WriteHeader(http.StatusForbidden)
+							_, _ = rw.Write([]byte(`{"code":403,"message":"forbidden"}`))
+							return true
+						}
+						if strings.HasPrefix(r.URL.Path, "/api/v3/permissions") && r.Method == http.MethodPut {
+							putCount.Add(1)
+						}
+						return false
+					},
+				})
+				beforePerms := w.Permissions()
+				r := loginWithConfig(t, w, &browser{form: func(f url.Values) { f.Set("ttl", "30") }}, Choice{For: ForMe, Days: 30}, func(cfg *Config) {
+					cfg.Now = func() time.Time { return fixedNow }
+				})
+				if r.err == nil {
+					t.Fatalf("D55 expected refusal before PUT when AccessKeys fails")
+				}
+				if putCount.Load() != 0 {
+					t.Fatalf("D55 expected 0 PUT calls on AccessKeys failure, got %d", putCount.Load())
+				}
+				afterPerms := w.Permissions()
+				if len(beforePerms) != 1 || len(afterPerms) != 1 || !afterPerms[0].ExpiresAt.Equal(beforePerms[0].ExpiresAt) {
+					t.Fatalf("D55 role was modified on AccessKeys failure: before=%+v after=%+v", beforePerms, afterPerms)
+				}
+			})
+		})
+	}
+
+	t.Run("only expired other key or own rotated key allows extension", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			keys string
+			prev *Previous
+		}{
+			{
+				name: "expired other key",
+				keys: `{"accessKeys":[{"id":"ak-exp","keyId":"expkey","expiredAt":"` + pastKeyExp + `"}]}`,
+			},
+			{
+				name: "own rotated key",
+				keys: `{"accessKeys":[{"id":"ak-own","keyId":"ownkey","expiredAt":"` + futureKeyExp + `"}]}`,
+				prev: &Previous{AccessKeyID: "ak-own", KeyID: "ownkey"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				w := newWorld(t, loginworld.Variant{
+					Perm: loginworld.PermShorter,
+					Now:  func() time.Time { return fixedNow },
+					BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+						if strings.HasSuffix(r.URL.Path, "/accessKeys") && r.Method == http.MethodGet {
+							rw.Header().Set("Content-Type", "application/json")
+							rw.WriteHeader(http.StatusOK)
+							_, _ = rw.Write([]byte(tc.keys))
+							return true
+						}
+						return false
+					},
+				})
+				if tc.prev != nil {
+					accs := w.Accounts()
+					tc.prev.ServiceAccountID = accs[0].ID
+				}
+				b := &browser{t: t, w: w, ended: make(chan struct{}), form: func(f url.Values) { f.Set("ttl", "30") }}
+				var out bytes.Buffer
+				st := &memStore{prev: tc.prev}
+				cfg := worldConfig(w, &out, b.open)
+				cfg.Now = func() time.Time { return fixedNow }
+				cfg.IntentDir = filepath.Join(t.TempDir(), "intents")
+				res, err := Login(context.Background(), cfg, Choice{For: ForMe, Days: 30}, st)
+				<-b.ended
+				if err != nil {
+					t.Fatalf("D55 expected extension to succeed with %s, got: %v", tc.name, err)
+				}
+				if res.RoleKept || !res.RoleExpiresAt.Equal(keyTermUntil(fixedNow, 30)) {
+					t.Fatalf("D55 expected extended 30d role, got %+v", res)
+				}
+			})
+		}
+	})
+}
+
+// TestLogin_ConsentStateChangedBetweenPreviewAndGrant_RefusesBeforeWrite
+// verifies that removing a promised kept role or crossing calendar midnight
+// between showing the consent page and clicking Grant refuses before any
+// POST/PUT write (D6, D55).
+func TestLogin_ConsentStateChangedBetweenPreviewAndGrant_RefusesBeforeWrite(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+
+			t.Run("unbounded role removed between preview and grant: 0 writes and honest refusal", func(t *testing.T) {
+				fixedNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+				var roleRemoved atomic.Bool
+				var writes atomic.Int32
+
+				w := newWorld(t, loginworld.Variant{
+					Perm: loginworld.PermForever,
+					Now:  func() time.Time { return fixedNow },
+					BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+						if r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet && roleRemoved.Load() {
+							rw.Header().Set("Content-Type", "application/json")
+							rw.WriteHeader(http.StatusOK)
+							_, _ = rw.Write([]byte(`{"permissions":[]}`))
+							return true
+						}
+						if strings.HasPrefix(r.URL.Path, "/api/v3/permissions") && (r.Method == http.MethodPost || r.Method == http.MethodPut) {
+							writes.Add(1)
+						}
+						return false
+					},
+				})
+
+				r := loginWithConfig(t, w, &browser{form: func(f url.Values) {
+					roleRemoved.Store(true)
+					f.Set("ttl", "7")
+				}}, Choice{For: ForMe, Days: 7}, func(cfg *Config) {
+					cfg.Now = func() time.Time { return fixedNow }
+				})
+				if r.err == nil {
+					t.Fatalf("D55 expected refusal when unbounded role disappeared before grant")
+				}
+				if writes.Load() != 0 {
+					t.Fatalf("D55 expected 0 POST/PUT writes, got %d; calls=%v", writes.Load(), w.Calls())
+				}
+				if !strings.Contains(r.err.Error(), eConsentPlanChanged()) {
+					t.Errorf("D6/D55 error = %q, want %q", r.err.Error(), eConsentPlanChanged())
+				}
+			})
+
+			t.Run("delay across midnight boundary between preview and grant: 0 writes and honest refusal", func(t *testing.T) {
+				beforeMidnight := time.Date(2026, 12, 7, 23, 59, 50, 0, time.Local)
+				afterMidnight := time.Date(2026, 12, 8, 0, 0, 10, 0, time.Local)
+				var mu sync.Mutex
+				curNow := beforeMidnight
+				nowFn := func() time.Time {
+					mu.Lock()
+					defer mu.Unlock()
+					return curNow
+				}
+				var writes atomic.Int32
+
+				w := newWorld(t, loginworld.Variant{
+					// Existing role expires 7d+5s after beforeMidnight (kept in preview, shorter after midnight!).
+					PermExpiresIn: 7*24*time.Hour + 5*time.Second,
+					Now:           nowFn,
+					BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+						if strings.HasPrefix(r.URL.Path, "/api/v3/permissions") && (r.Method == http.MethodPost || r.Method == http.MethodPut) {
+							writes.Add(1)
+						}
+						return false
+					},
+				})
+
+				r := loginWithConfig(t, w, &browser{form: func(f url.Values) {
+					mu.Lock()
+					curNow = afterMidnight
+					mu.Unlock()
+					f.Set("ttl", "7")
+				}}, Choice{For: ForMe, Days: 7}, func(cfg *Config) {
+					cfg.Now = nowFn
+				})
+				if r.err == nil {
+					t.Fatalf("D55 expected refusal across calendar midnight boundary")
+				}
+				if writes.Load() != 0 {
+					t.Fatalf("D55 expected 0 POST/PUT writes across midnight boundary, got %d; calls=%v", writes.Load(), w.Calls())
+				}
+				if !strings.Contains(r.err.Error(), eConsentPlanChanged()) {
+					t.Errorf("D6/D55 error = %q, want %q", r.err.Error(), eConsentPlanChanged())
+				}
+			})
+		})
+	}
+}
+
+// TestConsentPage_ProgressiveEnhancement_WithAndWithoutHas parses generated
+// consentPage HTML and evaluates display rules respecting hidden ancestors both
+// WITHOUT @supports selector(:has(*)) and WITH :has() (D6, D55).
+func TestConsentPage_ProgressiveEnhancement_WithAndWithoutHas(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	fixedNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	role30d := time.Date(2027, 1, 9, 12, 0, 0, 0, time.UTC)
+	key7dDay := day(keyTermUntil(fixedNow, 7))
+	role30dDay := day(role30d)
+
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+
+			for _, sc := range []struct {
+				name            string
+				meRole          existingRole
+				wantWithHasRole string
+			}{
+				{
+					name:            "finite longer role (7d key vs 30d role)",
+					meRole:          existingRole{Checked: true, ExpiresAt: role30d},
+					wantWithHasRole: tPlanExistingRole(tQuoted(auth.LoginRoleDisplayName), role30dDay, false),
+				},
+				{
+					name:            "unbounded role (7d key vs unbounded role)",
+					meRole:          existingRole{Checked: true, Unbounded: true},
+					wantWithHasRole: tPlanExistingRole(tQuoted(auth.LoginRoleDisplayName), tUnbounded(), true),
+				},
+			} {
+				t.Run(sc.name, func(t *testing.T) {
+					s := &session{
+						cfg:    Config{Now: func() time.Time { return fixedNow }},
+						choice: Choice{For: ForMe, Days: 7},
+						projects: []project{{
+							ID: "p-0", Name: "alpha", Customer: "c1", CustomerName: "Org", Allowed: true,
+							ExistingRoles: map[Audience]existingRole{
+								ForMe:    sc.meRole,
+								ForAgent: {Checked: true},
+							},
+						}},
+					}
+					doc := renderPage(t, consentPage(s))
+
+					// 1. WITHOUT :has() (rules inside @supports selector(:has(*)) disabled).
+					noHas := evalPlanKeyRoleRowText(t, doc, "a-me", "t-7", "p0", false)
+					wantKeyPrefix := tPlanKey(key7dDay)
+					wantFallback := tPlanRoleFallback(tQuoted(auth.LoginRoleDisplayName))
+					if !strings.HasPrefix(noHas, wantKeyPrefix) {
+						t.Errorf("D6/D55 without :has(): row %q does not start with %q", noHas, wantKeyPrefix)
+					}
+					if strings.HasSuffix(strings.TrimSpace(noHas), ";") {
+						t.Errorf("D6/D55 without :has(): row is truncated at semicolon: %q", noHas)
+					}
+					if !strings.Contains(noHas, wantFallback) {
+						t.Errorf("D6/D55 without :has(): row %q lacks neutral fallback %q", noHas, wantFallback)
+					}
+					// Must NEVER display the 7d key date as the role's date!
+					if strings.Count(noHas, key7dDay) != 1 {
+						t.Errorf("D6/D55 without :has(): key date %q appeared %d times in %q (false role date)", key7dDay, strings.Count(noHas, key7dDay), noHas)
+					}
+
+					// 2. WITH :has() (@supports selector(:has(*)) active).
+					withHas := evalPlanKeyRoleRowText(t, doc, "a-me", "t-7", "p0", true)
+					if !strings.HasPrefix(withHas, wantKeyPrefix) {
+						t.Errorf("D6/D55 with :has(): row %q does not start with %q", withHas, wantKeyPrefix)
+					}
+					if !strings.Contains(withHas, sc.wantWithHasRole) {
+						t.Errorf("D6/D55 with :has(): row %q lacks specialized role text %q", withHas, sc.wantWithHasRole)
+					}
+					if strings.Contains(withHas, wantFallback) {
+						t.Errorf("D6/D55 with :has(): row %q still shows fallback %q", withHas, wantFallback)
+					}
+				})
+			}
+		})
+	}
+}
+
+// evalPlanKeyRoleRowText evaluates CSS display rules on the second .plan .row
+// (the key + shared role line), respecting hidden ancestors, both with and
+// without @supports selector(:has(*)) rules enabled.
+func evalPlanKeyRoleRowText(t *testing.T, doc, checkedAud, checkedTTL, selectedProj string, supportHas bool) string {
+	t.Helper()
+	styleStart := strings.Index(doc, "<style>")
+	styleEnd := strings.Index(doc, "</style>")
+	if styleStart < 0 || styleEnd < styleStart {
+		t.Fatalf("consent HTML missing <style> block")
+	}
+	cssText := doc[styleStart+len("<style>") : styleEnd]
+
+	type displayRule struct {
+		selector string
+		display  string
+	}
+	var activeRules []displayRule
+	parseRules := func(block string) {
+		for _, m := range regexp.MustCompile(`(?s)([^{}]+)\{([^{}]*)\}`).FindAllStringSubmatch(block, -1) {
+			dm := regexp.MustCompile(`(?:^|;)\s*display\s*:\s*([a-z-]+)`).FindStringSubmatch(m[2])
+			if dm == nil {
+				continue
+			}
+			for _, sel := range strings.Split(m[1], ",") {
+				sel = strings.TrimSpace(sel)
+				if j := strings.LastIndex(sel, "*/"); j >= 0 {
+					sel = strings.TrimSpace(sel[j+2:])
+				}
+				if sel == "" {
+					continue
+				}
+				if !supportHas && strings.Contains(sel, ":has(") {
+					continue
+				}
+				activeRules = append(activeRules, displayRule{selector: sel, display: dm[1]})
+			}
+		}
+	}
+
+	// Split out @supports selector(:has(*)) { ... } blocks so !supportHas drops them cleanly.
+	rem := cssText
+	const supPrefix = "@supports selector(:has(*))"
+	for {
+		idx := strings.Index(rem, supPrefix)
+		if idx < 0 {
+			parseRules(rem)
+			break
+		}
+		parseRules(rem[:idx])
+		open := strings.IndexByte(rem[idx:], '{')
+		if open < 0 {
+			break
+		}
+		open += idx
+		depth, end := 0, -1
+		for i := open; i < len(rem); i++ {
+			if rem[i] == '{' {
+				depth++
+			} else if rem[i] == '}' {
+				depth--
+				if depth == 0 {
+					end = i
+					break
+				}
+			}
+		}
+		if end < 0 {
+			break
+		}
+		if supportHas {
+			parseRules(rem[open+1 : end])
+		}
+		rem = rem[end+1:]
+	}
+
+	// Compute display for an element with the given class list inside .cbody.
+	matchesState := func(sel string, classes map[string]bool) bool {
+		// Split last space-separated token as the target element's class selector.
+		fields := strings.Fields(sel)
+		if len(fields) == 0 {
+			return false
+		}
+		target := fields[len(fields)-1]
+		if !strings.HasPrefix(target, ".") {
+			return false
+		}
+		for _, c := range strings.Split(target[1:], ".") {
+			if !classes[c] {
+				return false
+			}
+		}
+		prefix := strings.Join(fields[:len(fields)-1], " ")
+		if prefix == "" {
+			return true
+		}
+		for _, m := range regexp.MustCompile(`#(a-[a-z]+):checked`).FindAllStringSubmatch(prefix, -1) {
+			if m[1] != checkedAud {
+				return false
+			}
+		}
+		for _, m := range regexp.MustCompile(`#(t-\d+):checked`).FindAllStringSubmatch(prefix, -1) {
+			if m[1] != checkedTTL {
+				return false
+			}
+		}
+		for _, m := range regexp.MustCompile(`:has\(#(p\d+):checked\)`).FindAllStringSubmatch(prefix, -1) {
+			if m[1] != selectedProj {
+				return false
+			}
+		}
+		if strings.Contains(prefix, "select option:not") && selectedProj == "" {
+			return false
+		}
+		return true
+	}
+
+	isHidden := func(classes map[string]bool) bool {
+		disp := "inline"
+		for _, r := range activeRules {
+			if matchesState(r.selector, classes) {
+				disp = r.display
+			}
+		}
+		return disp == "none"
+	}
+
+	// Locate the .plan block and extract the second .rt span (key + role row).
+	planIdx := strings.Index(doc, `<div class="plan"`)
+	if planIdx < 0 {
+		t.Fatalf("consent HTML missing .plan")
+	}
+	planHTML := doc[planIdx:]
+	if end := strings.Index(planHTML, `</div>`); end > 0 {
+		planHTML = planHTML[:end]
+	}
+	rtMatches := regexp.MustCompile(`(?s)<span class="rt">(.*?)</span><span class="q"`).FindAllStringSubmatch(planHTML, -1)
+	if len(rtMatches) < 2 {
+		t.Fatalf("expected at least 2 .rt spans in .plan, got %d:\n%s", len(rtMatches), planHTML)
+	}
+	rowHTML := rtMatches[1][1]
+
+	// Walk tags and text inside rowHTML with an ancestor visibility stack.
+	var out strings.Builder
+	type frame struct{ hidden bool }
+	stack := []frame{{hidden: false}}
+	classRe := regexp.MustCompile(`class="([^"]*)"`)
+	for i := 0; i < len(rowHTML); {
+		lt := strings.IndexByte(rowHTML[i:], '<')
+		if lt < 0 {
+			if !stack[len(stack)-1].hidden {
+				out.WriteString(stdhtml.UnescapeString(rowHTML[i:]))
+			}
+			break
+		}
+		if lt > 0 && !stack[len(stack)-1].hidden {
+			out.WriteString(stdhtml.UnescapeString(rowHTML[i : i+lt]))
+		}
+		gt := strings.IndexByte(rowHTML[i+lt:], '>')
+		if gt < 0 {
+			break
+		}
+		tag := rowHTML[i+lt+1 : i+lt+gt]
+		i += lt + gt + 1
+		if strings.HasPrefix(tag, "/") {
+			if len(stack) > 1 {
+				stack = stack[:len(stack)-1]
+			}
+			continue
+		}
+		if strings.HasSuffix(tag, "/") {
+			continue
+		}
+		parentHidden := stack[len(stack)-1].hidden
+		elemHidden := parentHidden
+		if !elemHidden {
+			classes := map[string]bool{}
+			if cm := classRe.FindStringSubmatch(tag); cm != nil {
+				for _, c := range strings.Fields(cm[1]) {
+					classes[c] = true
+				}
+			}
+			if len(classes) > 0 && isHidden(classes) {
+				elemHidden = true
+			}
+		}
+		stack = append(stack, frame{hidden: elemHidden})
+	}
+	return strings.Join(strings.Fields(out.String()), " ")
 }

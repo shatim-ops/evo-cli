@@ -202,9 +202,24 @@ func TestPages_FitTheScreenAndButtonsStayOnOneLine(t *testing.T) {
 					if got := br.eval(t, wrappedButtons); got != "" {
 						t.Errorf("%s: buttons not on one line: %s", label, got)
 					}
+					if name == "consent09long" {
+						roleRow := br.eval(t, `(()=>{const row=document.querySelectorAll('.plan .row .rt')[1];return row?row.innerText.trim():''})()`)
+						want := tPlanExistingRole(tQuoted(auth.LoginRoleDisplayName), "10.12.2026", false)
+						forbid := tPlanRoleFallback(tQuoted(auth.LoginRoleDisplayName))
+						if !strings.Contains(roleRow, "17.11.2026") || !strings.Contains(roleRow, want) || strings.Contains(roleRow, forbid) {
+							t.Errorf("%s: visible role row = %q, want key 17.11.2026 and %q without fallback %q", label, roleRow, want, forbid)
+						}
+					}
 					if name == "consent09forever" {
 						// Verify in real Chromium CSS that the account tooltip for an
-						// unbounded role shows the unbounded wording and never claims expiry.
+						// unbounded role shows the unbounded wording and never claims expiry,
+						// and the visible role row shows unbounded wording without fallback.
+						roleRow := br.eval(t, `(()=>{const row=document.querySelectorAll('.plan .row .rt')[1];return row?row.innerText.trim():''})()`)
+						want := tPlanExistingRole(tQuoted(auth.LoginRoleDisplayName), tUnbounded(), true)
+						forbid := tPlanRoleFallback(tQuoted(auth.LoginRoleDisplayName))
+						if !strings.Contains(roleRow, "17.11.2026") || !strings.Contains(roleRow, want) || strings.Contains(roleRow, forbid) {
+							t.Errorf("%s: visible role row = %q, want key 17.11.2026 and %q without fallback %q", label, roleRow, want, forbid)
+						}
 						tip := br.eval(t, `(()=>{const el=document.getElementById('h-account');const parts=[...el.childNodes].filter(n=>n.nodeType===3||getComputedStyle(n).display!=='none').map(n=>n.textContent);return parts.join('').trim()})()`)
 						if tip != tAccountHintUnbounded() {
 							t.Errorf("%s: #h-account visible tooltip = %q, want %q", label, tip, tAccountHintUnbounded())

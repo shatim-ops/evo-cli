@@ -369,6 +369,9 @@ func (w *World) Keys() []Key {
 
 func (w *World) seedPermission(account string, exp time.Time) {
 	id := w.next("perm")
+	if !exp.IsZero() {
+		exp = exp.Truncate(time.Second)
+	}
 	w.perms[id] = &Permission{ID: id, Subject: account, RoleName: RoleName, RoleID: "role-admin", ExpiresAt: exp}
 }
 
@@ -927,7 +930,7 @@ func (w *World) accessKeys(rw http.ResponseWriter, r *http.Request) {
 			n = 50
 		}
 		for i := 0; i < n; i++ {
-			list = append(list, map[string]any{"id": fmt.Sprintf("other-key-%d", i)})
+			list = append(list, map[string]any{"id": fmt.Sprintf("other-key-%d", i), "keyId": fmt.Sprintf("other-keyid-%d", i)})
 		}
 		for _, k := range w.keys {
 			if k.Account == account {

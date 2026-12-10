@@ -17,6 +17,8 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/output"
 )
 
+// TestWhoami_ServiceAccount verifies MCP whoami service_account reporting
+// across login profiles, legacy profiles, and env overrides (D6, D13/D14, D55).
 func TestWhoami_ServiceAccount(t *testing.T) {
 	t.Setenv(config.EnvConfigDir, t.TempDir())
 
@@ -177,12 +179,12 @@ func TestWhoami_ServiceAccount(t *testing.T) {
 			got, has := m["service_account"]
 			if tc.wantAccount == "" {
 				if has {
-					t.Errorf("service_account = %v, want field omitted", got)
+					t.Errorf("D13/D14/D55 service_account = %v, want field omitted", got)
 				}
 				return
 			}
 			if !has || got != tc.wantAccount {
-				t.Errorf("service_account = %v (present=%v), want %q", got, has, tc.wantAccount)
+				t.Errorf("D13/D14/D55 service_account = %v (present=%v), want %q", got, has, tc.wantAccount)
 			}
 		})
 	}
@@ -200,6 +202,9 @@ func (h hookToken) Token(ctx context.Context) (auth.Token, error) {
 	return (subToken{sub: h.sub}).Token(ctx)
 }
 
+// TestWhoami_ServiceAccount_ProfileRotationSameMaskDoesNotMisattribute verifies
+// that concurrent profile rotation with matching key masks never misattributes
+// service_account in whoami (D13/D14, D55).
 func TestWhoami_ServiceAccount_ProfileRotationSameMaskDoesNotMisattribute(t *testing.T) {
 	old := httpretry.DefaultBase
 	httpretry.DefaultBase = &rolesWorld{perms: `[]`}
@@ -290,12 +295,12 @@ func TestWhoami_ServiceAccount_ProfileRotationSameMaskDoesNotMisattribute(t *tes
 			got, has := m["service_account"]
 			if tc.wantAccount == "" {
 				if has {
-					t.Errorf("service_account = %v, want omitted after same-mask rotation", got)
+					t.Errorf("D13/D14/D55 service_account = %v, want omitted after same-mask rotation", got)
 				}
 				return
 			}
 			if !has || got != tc.wantAccount {
-				t.Errorf("service_account = %v (present=%v), want %q (must not misattribute rotated profile)", got, has, tc.wantAccount)
+				t.Errorf("D13/D14/D55 service_account = %v (present=%v), want %q (must not misattribute rotated profile)", got, has, tc.wantAccount)
 			}
 		})
 	}
