@@ -238,16 +238,20 @@ type SecurityGroup struct {
 // (GET /api/v1/interfaces): attached to a VM or free, with its addressing,
 // subnet, floating IP, security groups, and allowed address pairs.
 type Interface struct {
-	ID                  string           `json:"id"`
-	Name                string           `json:"name,omitempty"`
-	Description         string           `json:"description,omitempty"`
-	IPAddress           string           `json:"ip_address,omitempty"`
-	State               string           `json:"state,omitempty"`
-	Type                string           `json:"type,omitempty"`
-	Primary             *bool            `json:"primary,omitempty"`
-	CreatedTime         string           `json:"created_time,omitempty"`
-	ModifiedTime        string           `json:"modified_time,omitempty"`
-	VM                  *InterfaceVM     `json:"vm,omitempty"`
+	ID           string       `json:"id"`
+	Name         string       `json:"name,omitempty"`
+	Description  string       `json:"description,omitempty"`
+	IPAddress    string       `json:"ip_address,omitempty"`
+	State        string       `json:"state,omitempty"`
+	Type         string       `json:"type,omitempty"`
+	Primary      *bool        `json:"primary,omitempty"`
+	CreatedTime  string       `json:"created_time,omitempty"`
+	ModifiedTime string       `json:"modified_time,omitempty"`
+	VM           *InterfaceVM `json:"vm,omitempty"`
+	// VMUnknown is true when the JSON payload omitted the "vm" field entirely,
+	// distinct from an explicit "vm": null which confirms an unattached (free)
+	// interface.
+	VMUnknown           bool             `json:"-"`
 	FloatingIP          *IfaceFloatingIP `json:"floating_ip,omitempty"`
 	SecurityGroups      []InterfaceGroup `json:"security_groups,omitempty"`
 	Subnet              *InterfaceSubnet `json:"subnet,omitempty"`
@@ -255,14 +259,15 @@ type Interface struct {
 }
 
 // UnmarshalJSON decodes an interface item. Nested references must be null or
-// valid objects (except subnet, which older fixtures may encode as a CIDR
+// valid objects (except subnet, which older fixtures may encode as a valid CIDR
 // string); id and non-null vm.id, subnet.id and floating_ip.id must be valid
-// UUIDs, security_groups must be an explicit JSON array of complete objects
-// (UUID id, non-empty name and state), and any allowed_address_pairs entries
-// must be valid objects with a valid IP/CIDR ip_address and non-empty
-// mac_address so incomplete or corrupt API responses are never mistaken for
-// free interfaces, absent subnet/floating_ip references, empty groups, or
-// incomplete address pairs.
+// UUIDs, omitted vm is tracked as VMUnknown (distinct from explicit vm: null),
+// security_groups must be an explicit JSON array of complete objects (UUID id,
+// non-empty name and state), and any allowed_address_pairs entries must be
+// valid objects with a valid IP/CIDR ip_address and non-empty mac_address so
+// incomplete or corrupt API responses are never mistaken for free interfaces,
+// absent subnet/floating_ip references, empty groups, or incomplete address
+// pairs.
 func (in *Interface) UnmarshalJSON(b []byte) error {
 	type plain Interface
 	var raw struct {
@@ -282,25 +287,26 @@ func (in *Interface) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("%s", i18n.T("interface has invalid id", "у интерфейса некорректный id"))
 	}
 	var err error
-	if in.Subnet, err = decodeNestedObject[InterfaceSubnet](raw.Subnet, true); err != nil {
+	if in.Subnet, err = decodeInterfaceSubnet(raw.Subnet); err != nil {
 		return err
 	}
-	if in.Subnet != nil {
-		in.Subnet.ID = strings.TrimSpace(in.Subnet.ID)
-		if !isUUID(in.Subnet.ID) {
-			return fmt.Errorf("%s", i18n.T("interface subnet has invalid id", "в объекте подсети интерфейса некорректный id"))
+	trimmedVM := bytes.TrimSpace(raw.VM)
+	if len(trimmedVM) == 0 {
+		in.VM = nil
+		in.VMUnknown = true
+	} else {
+		in.VMUnknown = false
+		if in.VM, err = decodeNestedObject[InterfaceVM](trimmedVM); err != nil {
+			return err
+		}
+		if in.VM != nil {
+			in.VM.ID = strings.TrimSpace(in.VM.ID)
+			if !isUUID(in.VM.ID) {
+				return fmt.Errorf("%s", i18n.T("interface vm has invalid id", "в объекте ВМ интерфейса некорректный id"))
+			}
 		}
 	}
-	if in.VM, err = decodeNestedObject[InterfaceVM](raw.VM, false); err != nil {
-		return err
-	}
-	if in.VM != nil {
-		in.VM.ID = strings.TrimSpace(in.VM.ID)
-		if !isUUID(in.VM.ID) {
-			return fmt.Errorf("%s", i18n.T("interface vm has invalid id", "в объекте ВМ интерфейса некорректный id"))
-		}
-	}
-	if in.FloatingIP, err = decodeNestedObject[IfaceFloatingIP](raw.FloatingIP, false); err != nil {
+	if in.FloatingIP, err = decodeNestedObject[IfaceFloatingIP](raw.FloatingIP); err != nil {
 		return err
 	}
 	if in.FloatingIP != nil {
@@ -406,12 +412,37 @@ func decodeObjectArray[T any](trimmed []byte, field string) ([]T, error) {
 	return out, nil
 }
 
-func decodeNestedObject[T any](raw json.RawMessage, allowString bool) (*T, error) {
+func decodeInterfaceSubnet(raw json.RawMessage) (*InterfaceSubnet, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
 	}
-	if allowString && trimmed[0] == '"' {
+	if trimmed[0] == '"' {
+		var cidr string
+		if err := json.Unmarshal(trimmed, &cidr); err != nil {
+			return nil, err
+		}
+		if _, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err != nil {
+			return nil, fmt.Errorf("%s", i18n.T("interface subnet string is not a valid CIDR", "строковое поле subnet интерфейса не является корректным CIDR"))
+		}
+		return nil, nil
+	}
+	sub, err := decodeNestedObject[InterfaceSubnet](trimmed)
+	if err != nil {
+		return nil, err
+	}
+	if sub != nil {
+		sub.ID = strings.TrimSpace(sub.ID)
+		if !isUUID(sub.ID) {
+			return nil, fmt.Errorf("%s", i18n.T("interface subnet has invalid id", "в объекте подсети интерфейса некорректный id"))
+		}
+	}
+	return sub, nil
+}
+
+func decodeNestedObject[T any](raw json.RawMessage) (*T, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
 	}
 	var out T

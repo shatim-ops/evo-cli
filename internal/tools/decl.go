@@ -158,6 +158,21 @@ type Decl struct {
 	RU  toolRU
 }
 
+// ProjectScopedIDs reports whether the tool scopes its resource lookup to the
+// profile's project directly (Project is true and every declared ID argument
+// relies on that project scope rather than an external owner lookup).
+func (d Decl) ProjectScopedIDs() bool {
+	if !d.Project || len(d.IDArgs) == 0 {
+		return false
+	}
+	for _, a := range d.IDArgs {
+		if a.kind != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func init() { declareTexts() }
 
 // declareTexts puts the command and the Russian description of each tool

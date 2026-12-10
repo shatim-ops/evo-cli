@@ -147,6 +147,9 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 	offset := 0
 	expectedTotal := -1
 	for range listMaxPages {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		pq := url.Values{}
 		for k, v := range q {
 			pq[k] = v

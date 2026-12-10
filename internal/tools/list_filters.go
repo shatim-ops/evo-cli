@@ -81,6 +81,10 @@ type listFilter struct {
 	// the reference to its id, matching compares strictly against that id so
 	// two resources sharing a name never collide when filtered by UUID.
 	byID bool
+	// knownBool: a filterBool whose item field must be an explicit boolean
+	// (true or false); omitted, null or "unknown" values match neither true nor
+	// false.
+	knownBool bool
 	// en and ru describe the argument, in one line: the schema and the
 	// flag of the command.
 	en, ru string
@@ -239,7 +243,7 @@ var listSpecs = withSets(map[string]listSpec{
 	}},
 	"list_interfaces": {rows: "interfaces", filters: []listFilter{
 		enumFilter("state", networkStates...), nameFilter(),
-		boolFilter("free", "true: only free (unattached); false: only attached to a VM.", "true — только свободные (не привязанные к ВМ), false — только привязанные"),
+		{arg: "free", kind: filterBool, knownBool: true, en: "true: only free (unattached); false: only attached to a VM.", ru: "true — только свободные (не привязанные к ВМ), false — только привязанные"},
 		{arg: "vm", kind: filterRef, ref: "vm_list", fields: []string{"vm_id"}, byID: true, en: "Only interfaces of this VM: UUID or name.", ru: "Только интерфейсы этой ВМ: UUID или имя"},
 		{arg: "subnet", kind: filterRef, ref: "list_subnets", fields: []string{"subnet_id"}, byID: true, en: "Only in this subnet: UUID or name.", ru: "Только в этой подсети: UUID или имя"},
 		{arg: "security_group", kind: filterRef, ref: "list_security_groups", fields: []string{"security_groups"}, byID: true, en: "Only with this security group: UUID or name.", ru: "Только с этой группой безопасности: UUID или имя"},
@@ -479,6 +483,12 @@ func (c condition) matches(row map[string]any) bool {
 		v := row[k]
 		switch c.f.kind {
 		case filterBool:
+			if c.f.knownBool {
+				if b, ok := v.(bool); ok && b == c.on {
+					return true
+				}
+				continue
+			}
 			if isSet(v) == c.on {
 				return true
 			}

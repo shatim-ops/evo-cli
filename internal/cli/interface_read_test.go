@@ -15,41 +15,87 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
-func TestCLI_VPCInterfacesReadOnlyENAndRU(t *testing.T) {
+func callIfaceMCP(t *testing.T, tool string, args map[string]any) (string, bool) {
+	t.Helper()
+	s := mcp.New(toolEngine, "test")
+	declareStateDir(s)
+	raw := stdioRaw(t, s, tool, args)
+	ans, _ := roDecode(t, raw)
+	if ans.rpcErr != "" {
+		t.Fatalf("MCP %s RPC error: %s", tool, ans.rpcErr)
+	}
+	return ans.text, ans.isErr
+}
+
+// TestVPCInterfacesReadOnly_D6_D13_D14 checks bilingual CLI rendering (D6),
+// CLI-MCP parity (D13), and machine-readable contract / error / untrusted
+// parity (D14) for list_interfaces and interface_get.
+func TestVPCInterfacesReadOnly_D6_D13_D14(t *testing.T) {
 	_, fake := withJSONWorld(t)
 	defer i18n.SetLang(i18n.Lang())
 
-	// EN list: shows both attached and free interfaces.
+	// D6 EN list: shows both attached and free interfaces.
 	i18n.SetLang(i18n.EN)
 	fake.reset()
 	newProcess()
 	code, out, errOut := runCLI(t, "", "vpc", "interfaces")
 	if code != 0 {
-		t.Fatalf("evo vpc interfaces failed: code=%d stderr=%s", code, errOut)
+		t.Fatalf("D6/D13 evo vpc interfaces failed: code=%d stderr=%s", code, errOut)
 	}
 	for _, want := range []string{parityRunningNIC, "api-nic", "192.0.2.7", "203.0.113.10", "api", parityFreeNIC, "spare-nic", "192.0.2.9", "true", "false"} {
 		if !strings.Contains(out, want) {
-			t.Errorf("EN list missing %q:\n%s", want, out)
+			t.Errorf("D6 EN list missing %q:\n%s", want, out)
 		}
 	}
 
-	// RU list: Russian headers and да/нет for free/primary.
+	// D6 RU list: Russian headers and да/нет for free/primary.
 	i18n.SetLang(i18n.RU)
 	fake.reset()
 	newProcess()
 	code, out, errOut = runCLI(t, "", "vpc", "interfaces")
 	if code != 0 {
-		t.Fatalf("RU evo vpc interfaces failed: code=%d stderr=%s", code, errOut)
+		t.Fatalf("D6 RU evo vpc interfaces failed: code=%d stderr=%s", code, errOut)
 	}
 	for _, want := range []string{"Свободен", "ВМ", "Подсеть", "Группы безопасности", "да", "нет", "spare-nic", "api-nic"} {
 		if !strings.Contains(out, want) {
-			t.Errorf("RU list missing %q:\n%s", want, out)
+			t.Errorf("D6 RU list missing %q:\n%s", want, out)
 		}
+	}
+
+	// D13/D14 CLI --json vs MCP parity for list_interfaces and interface_get.
+	i18n.SetLang(i18n.EN)
+	fake.reset()
+	newProcess()
+	code, cliListJSON, errOut := runCLI(t, "", "--json", "vpc", "interfaces")
+	if code != 0 {
+		t.Fatalf("D13/D14 evo vpc interfaces --json failed: code=%d stderr=%s", code, errOut)
+	}
+	mcpList, mcpListErr := callIfaceMCP(t, "list_interfaces", map[string]any{})
+	if mcpListErr {
+		t.Fatalf("D13/D14 MCP list_interfaces failed: %s", mcpList)
+	}
+	if strings.TrimSpace(cliListJSON) != strings.TrimSpace(mcpList) {
+		t.Errorf("D13/D14 CLI --json list_interfaces != MCP:\nCLI: %s\nMCP: %s", cliListJSON, mcpList)
+	}
+
+	fake.reset()
+	newProcess()
+	code, cliCardJSON, errOut := runCLI(t, "", "--json", "vpc", "interface-get", parityRunningNIC)
+	if code != 0 {
+		t.Fatalf("D13/D14 evo vpc interface-get --json failed: code=%d stderr=%s", code, errOut)
+	}
+	mcpCard, mcpCardErr := callIfaceMCP(t, "interface_get", map[string]any{"interface_id": parityRunningNIC})
+	if mcpCardErr {
+		t.Fatalf("D13/D14 MCP interface_get failed: %s", mcpCard)
+	}
+	if strings.TrimSpace(cliCardJSON) != strings.TrimSpace(mcpCard) {
+		t.Errorf("D13/D14 CLI --json interface_get != MCP:\nCLI: %s\nMCP: %s", cliCardJSON, mcpCard)
 	}
 
 	// Filter --free returns only the free interface.
@@ -58,15 +104,15 @@ func TestCLI_VPCInterfacesReadOnlyENAndRU(t *testing.T) {
 	newProcess()
 	code, out, errOut = runCLI(t, "", "--json", "vpc", "interfaces", "--free")
 	if code != 0 {
-		t.Fatalf("evo vpc interfaces --free failed: code=%d stderr=%s", code, errOut)
+		t.Fatalf("D13/D14 evo vpc interfaces --free failed: code=%d stderr=%s", code, errOut)
 	}
 	var filtered map[string]any
 	if err := json.Unmarshal([]byte(out), &filtered); err != nil {
-		t.Fatalf("invalid JSON: %v\n%s", err, out)
+		t.Fatalf("D14 invalid JSON: %v\n%s", err, out)
 	}
 	rows, _ := filtered["interfaces"].([]any)
 	if len(rows) != 1 || rows[0].(map[string]any)["id"] != parityFreeNIC {
-		t.Fatalf("--free returned %v, want only %s", rows, parityFreeNIC)
+		t.Fatalf("D13/D14 --free returned %v, want only %s", rows, parityFreeNIC)
 	}
 
 	// Card for free interface: no panic, shows free=true and empty pairs.
@@ -74,14 +120,14 @@ func TestCLI_VPCInterfacesReadOnlyENAndRU(t *testing.T) {
 	newProcess()
 	code, out, errOut = runCLI(t, "", "--json", "vpc", "interface-get", parityFreeNIC)
 	if code != 0 {
-		t.Fatalf("evo vpc interface-get free failed: code=%d stderr=%s", code, errOut)
+		t.Fatalf("D13/D14 evo vpc interface-get free failed: code=%d stderr=%s", code, errOut)
 	}
 	var freeCard map[string]any
 	if err := json.Unmarshal([]byte(out), &freeCard); err != nil {
-		t.Fatalf("invalid JSON: %v\n%s", err, out)
+		t.Fatalf("D14 invalid JSON: %v\n%s", err, out)
 	}
 	if freeCard["free"] != true || freeCard["vm"] != nil {
-		t.Fatalf("free card mismatch: %v", freeCard)
+		t.Fatalf("D14 free card mismatch: %v", freeCard)
 	}
 
 	// Missing UUID -> exit 4 (NOT_FOUND).
@@ -89,7 +135,7 @@ func TestCLI_VPCInterfacesReadOnlyENAndRU(t *testing.T) {
 	newProcess()
 	code, _, errOut = runCLI(t, "", "vpc", "interface-get", "00000000-0000-4000-8000-000000000999")
 	if code != 4 {
-		t.Fatalf("missing interface exit=%d, want 4; stderr=%s", code, errOut)
+		t.Fatalf("D14 missing interface exit=%d, want 4; stderr=%s", code, errOut)
 	}
 
 	// Malformed UUID -> exit 1 (USAGE).
@@ -97,7 +143,7 @@ func TestCLI_VPCInterfacesReadOnlyENAndRU(t *testing.T) {
 	newProcess()
 	code, _, errOut = runCLI(t, "", "vpc", "interface-get", "not-a-uuid")
 	if code != 1 {
-		t.Fatalf("malformed interface exit=%d, want 1; stderr=%s", code, errOut)
+		t.Fatalf("D14 malformed interface exit=%d, want 1; stderr=%s", code, errOut)
 	}
 
 	// Uppercase UUID -> matches existing interface.
@@ -105,14 +151,14 @@ func TestCLI_VPCInterfacesReadOnlyENAndRU(t *testing.T) {
 	newProcess()
 	code, out, errOut = runCLI(t, "", "--json", "vpc", "interface-get", strings.ToUpper(parityFreeNIC))
 	if code != 0 {
-		t.Fatalf("uppercase interface-get failed: code=%d stderr=%s", code, errOut)
+		t.Fatalf("D13/D14 uppercase interface-get failed: code=%d stderr=%s", code, errOut)
 	}
 	var upperCard map[string]any
 	if err := json.Unmarshal([]byte(out), &upperCard); err != nil {
-		t.Fatalf("invalid JSON: %v\n%s", err, out)
+		t.Fatalf("D14 invalid JSON: %v\n%s", err, out)
 	}
 	if upperCard["id"] != parityFreeNIC {
-		t.Fatalf("uppercase interface-get id = %v, want %s", upperCard["id"], parityFreeNIC)
+		t.Fatalf("D14 uppercase interface-get id = %v, want %s", upperCard["id"], parityFreeNIC)
 	}
 
 	// Filtered JSON includes "filters" in "_untrusted".
@@ -120,15 +166,117 @@ func TestCLI_VPCInterfacesReadOnlyENAndRU(t *testing.T) {
 	newProcess()
 	code, out, errOut = runCLI(t, "", "--json", "vpc", "interfaces", "--security-group", "00000000-0000-0000-0000-0000000000c1")
 	if code != 0 {
-		t.Fatalf("evo vpc interfaces --security-group failed: code=%d stderr=%s", code, errOut)
+		t.Fatalf("D13/D14 evo vpc interfaces --security-group failed: code=%d stderr=%s", code, errOut)
 	}
 	var sgFiltered map[string]any
 	if err := json.Unmarshal([]byte(out), &sgFiltered); err != nil {
-		t.Fatalf("invalid JSON: %v\n%s", err, out)
+		t.Fatalf("D14 invalid JSON: %v\n%s", err, out)
 	}
 	untrusted, _ := sgFiltered["_untrusted"].([]any)
 	if !slices.Contains(untrusted, any("filters")) || !slices.Contains(untrusted, any("interfaces")) {
-		t.Fatalf("filtered interfaces _untrusted = %v, want filters and interfaces", untrusted)
+		t.Fatalf("D14 filtered interfaces _untrusted = %v, want filters and interfaces", untrusted)
+	}
+}
+
+func TestCLIAndMCP_OmittedVMReportedUnknownNotFree(t *testing.T) {
+	w, _ := withJSONWorld(t)
+	defer i18n.SetLang(i18n.Lang())
+
+	const omittedVMNIC = "00000000-0000-4000-8000-0000000000fa"
+	origExtra := w.rt.extra
+	w.rt.extra = func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "compute.api.cloud.ru" && r.URL.Path == "/api/v1/interfaces" && r.Method == http.MethodGet {
+			body := `{"items":[` +
+				`{"id":"` + parityRunningNIC + `","name":"api-nic","ip_address":"192.0.2.7","state":"created","type":"regular","vm":{"id":"` + parityRunningVM + `","name":"api","state":"running"},"security_groups":[]},` +
+				`{"id":"` + parityFreeNIC + `","name":"spare-nic","ip_address":"192.0.2.9","state":"created","type":"regular","vm":null,"security_groups":[]},` +
+				`{"id":"` + omittedVMNIC + `","name":"omitted-vm-nic","ip_address":"192.0.2.11","state":"created","type":"regular","security_groups":[]}` +
+				`],"total":3}`
+			return contractRT{status: http.StatusOK, body: body}.RoundTrip(r)
+		}
+		if origExtra != nil {
+			return origExtra(r)
+		}
+		return nil, nil
+	}
+
+	// EN CLI table shows "unknown" for omitted vm row.
+	i18n.SetLang(i18n.EN)
+	newProcess()
+	code, enOut, errOut := runCLI(t, "", "vpc", "interfaces")
+	if code != 0 {
+		t.Fatalf("D6 EN vpc interfaces failed: code=%d stderr=%s", code, errOut)
+	}
+	if !strings.Contains(enOut, "omitted-vm-nic") || !strings.Contains(enOut, "unknown") {
+		t.Fatalf("D6 EN vpc interfaces missing unknown status for omitted vm:\n%s", enOut)
+	}
+
+	// RU CLI table shows "неизвестно" for omitted vm row.
+	i18n.SetLang(i18n.RU)
+	newProcess()
+	code, ruOut, errOut := runCLI(t, "", "vpc", "interfaces")
+	if code != 0 {
+		t.Fatalf("D6 RU vpc interfaces failed: code=%d stderr=%s", code, errOut)
+	}
+	if !strings.Contains(ruOut, "omitted-vm-nic") || !strings.Contains(ruOut, "неизвестно") {
+		t.Fatalf("D6 RU vpc interfaces missing неизвестно status for omitted vm:\n%s", ruOut)
+	}
+
+	// CLI --free --json selects ONLY explicit vm:null, never omitted vm.
+	i18n.SetLang(i18n.EN)
+	newProcess()
+	code, freeOut, errOut := runCLI(t, "", "--json", "vpc", "interfaces", "--free")
+	if code != 0 {
+		t.Fatalf("D13/D14 vpc interfaces --free failed: code=%d stderr=%s", code, errOut)
+	}
+	var freePayload map[string]any
+	if err := json.Unmarshal([]byte(freeOut), &freePayload); err != nil {
+		t.Fatalf("D14 invalid JSON: %v\n%s", err, freeOut)
+	}
+	freeRows, _ := freePayload["interfaces"].([]any)
+	if len(freeRows) != 1 || freeRows[0].(map[string]any)["id"] != parityFreeNIC {
+		t.Fatalf("D13/D14 CLI --free returned %v, want only %s", freeRows, parityFreeNIC)
+	}
+
+	// CLI --free=false --json selects ONLY attached vm, never omitted vm.
+	newProcess()
+	code, attachedOut, errOut := runCLI(t, "", "--json", "vpc", "interfaces", "--free=false")
+	if code != 0 {
+		t.Fatalf("D13/D14 vpc interfaces --free=false failed: code=%d stderr=%s", code, errOut)
+	}
+	var attachedPayload map[string]any
+	if err := json.Unmarshal([]byte(attachedOut), &attachedPayload); err != nil {
+		t.Fatalf("D14 invalid JSON: %v\n%s", err, attachedOut)
+	}
+	attachedRows, _ := attachedPayload["interfaces"].([]any)
+	if len(attachedRows) != 1 || attachedRows[0].(map[string]any)["id"] != parityRunningNIC {
+		t.Fatalf("D13/D14 CLI --free=false returned %v, want only %s", attachedRows, parityRunningNIC)
+	}
+
+	// CLI card (--json, EN, RU) and MCP card for omitted vm match and show unknown + not_checked.
+	newProcess()
+	code, cardJSON, errOut := runCLI(t, "", "--json", "vpc", "interface-get", omittedVMNIC)
+	if code != 0 {
+		t.Fatalf("D13/D14 vpc interface-get omitted vm failed: code=%d stderr=%s", code, errOut)
+	}
+	var card map[string]any
+	if err := json.Unmarshal([]byte(cardJSON), &card); err != nil {
+		t.Fatalf("D14 invalid JSON: %v\n%s", err, cardJSON)
+	}
+	if card["free"] != "unknown" || card["vm"] != nil || card["not_checked"] == nil {
+		t.Fatalf("D14 CLI card for omitted vm = %v, want free=unknown and not_checked", card)
+	}
+	mcpCard, mcpErr := callIfaceMCP(t, "interface_get", map[string]any{"interface_id": omittedVMNIC})
+	if mcpErr || strings.TrimSpace(mcpCard) != strings.TrimSpace(cardJSON) {
+		t.Fatalf("D13/D14 MCP card != CLI --json card (err=%v):\nCLI: %s\nMCP: %s", mcpErr, cardJSON, mcpCard)
+	}
+	i18n.SetLang(i18n.RU)
+	newProcess()
+	code, ruCardOut, errOut := runCLI(t, "", "vpc", "interface-get", omittedVMNIC)
+	if code != 0 {
+		t.Fatalf("D6 RU vpc interface-get omitted vm failed: code=%d stderr=%s", code, errOut)
+	}
+	if !strings.Contains(ruCardOut, "неизвестно") || !strings.Contains(ruCardOut, "not_checked") {
+		t.Fatalf("D6 RU card for omitted vm missing неизвестно/not_checked:\n%s", ruCardOut)
 	}
 }
 

@@ -22,6 +22,7 @@ type diagWorld struct {
 	*faultCloud
 	vmID      string
 	vmState   string
+	vmIfaces  []provision.VMInterface
 	ifaceErr  error
 	ifaces    []*provision.Interface
 	rules     map[string][]*provision.SGRule
@@ -57,6 +58,9 @@ func (w *diagWorld) GetVMDetail(ctx context.Context, id string) (*provision.VMDe
 	det, err := w.faultCloud.GetVMDetail(ctx, id)
 	if det != nil {
 		det.State = w.vmState
+		if len(w.vmIfaces) > 0 {
+			det.Interfaces = append([]provision.VMInterface(nil), w.vmIfaces...)
+		}
 	}
 	return det, err
 }
@@ -397,5 +401,84 @@ func TestVMDiagnose_VMInterfacesMatchesUUIDCaseInsensitively(t *testing.T) {
 	diagGroups, _ := dm["security_groups"].([]any)
 	if len(diagGroups) != 1 || diagGroups[0].(map[string]any)["name"] != "SSH-access_ru.AZ-1" {
 		t.Fatalf("vm_get diagnose security_groups with uppercase hex VM UUID: %s", dtext)
+	}
+}
+
+func TestVMDiagnose_NICUUIDCaseInsensitiveAndMissingNotListed(t *testing.T) {
+	const (
+		nicLower   = "00000000-0000-4000-8000-0000000000ab"
+		missingNIC = "00000000-0000-4000-8000-0000000000cd"
+	)
+	if strings.ToUpper(nicLower) == nicLower {
+		t.Fatalf("nicLower %q must contain hex letters", nicLower)
+	}
+
+	run := func(cardNIC, listNIC string) (plain map[string]any, diag map[string]any) {
+		t.Helper()
+		w := newDiagWorld(t)
+		w.vmIfaces = []provision.VMInterface{
+			{ID: cardNIC, Name: "eth0", Primary: true, State: "created", Type: "regular", IPAddress: "10.0.0.8"},
+		}
+		w.ifaces[0].ID = listNIC
+		plain, ptext := diagCall(t, w, map[string]any{"vm_id": w.vmID})
+		if plain["not_checked"] != nil {
+			t.Fatalf("plain vm_get(%s/%s) unexpected not_checked: %s", cardNIC, listNIC, ptext)
+		}
+		row := firstRow(t, plain)
+		groups, _ := row["security_groups"].([]any)
+		sub, _ := row["subnet"].(map[string]any)
+		if len(groups) != 1 || groups[0].(map[string]any)["name"] != "SSH-access_ru.AZ-1" || sub["cidr"] != "10.0.0.0/24" {
+			t.Fatalf("plain vm_get(%s/%s) lost groups or subnet: %s", cardNIC, listNIC, ptext)
+		}
+
+		diag, dtext := diagnosis(t, w)
+		if diag["result"] != "ok" || diag["not_checked"] != nil {
+			t.Fatalf("diagnose(%s/%s) want result=ok and nil not_checked: %s", cardNIC, listNIC, dtext)
+		}
+		dGroups, _ := diag["security_groups"].([]any)
+		if len(dGroups) != 1 || dGroups[0].(map[string]any)["name"] != "SSH-access_ru.AZ-1" {
+			t.Fatalf("diagnose(%s/%s) lost security_groups: %s", cardNIC, listNIC, dtext)
+		}
+		exp, _ := diag["exposure"].(map[string]any)
+		if open, _ := exp["open_to_internet"].([]any); len(open) != 1 {
+			t.Fatalf("diagnose(%s/%s) lost open_to_internet exposure: %s", cardNIC, listNIC, dtext)
+		}
+		return plain, diag
+	}
+
+	basePlain, baseDiag := run(nicLower, nicLower)
+	upperListPlain, upperListDiag := run(nicLower, "  "+strings.ToUpper(nicLower)+"  ")
+	upperCardPlain, upperCardDiag := run(strings.ToUpper(nicLower), nicLower)
+
+	for name, pair := range map[string][2]map[string]any{
+		"list uppercase": {upperListPlain, upperListDiag},
+		"card uppercase": {upperCardPlain, upperCardDiag},
+	} {
+		if fmt.Sprint(firstRow(t, pair[0])["security_groups"]) != fmt.Sprint(firstRow(t, basePlain)["security_groups"]) ||
+			fmt.Sprint(firstRow(t, pair[0])["subnet"]) != fmt.Sprint(firstRow(t, basePlain)["subnet"]) {
+			t.Errorf("%s: plain vm_get groups/subnet differed from baseline", name)
+		}
+		if fmt.Sprint(pair[1]["security_groups"]) != fmt.Sprint(baseDiag["security_groups"]) ||
+			fmt.Sprint(pair[1]["exposure"]) != fmt.Sprint(baseDiag["exposure"]) ||
+			pair[1]["result"] != baseDiag["result"] {
+			t.Errorf("%s: diagnose differed from baseline", name)
+		}
+	}
+
+	// A genuinely absent interface still reports not_listed in not_checked.
+	wMissing := newDiagWorld(t)
+	wMissing.vmIfaces = []provision.VMInterface{
+		{ID: nicLower, Name: "eth0", Primary: true, State: "created", Type: "regular", IPAddress: "10.0.0.8"},
+		{ID: missingNIC, Name: "eth1", Primary: false, State: "created", Type: "regular", IPAddress: "10.0.0.9"},
+	}
+	wMissing.ifaces[0].ID = strings.ToUpper(nicLower)
+	m, text := diagCall(t, wMissing, map[string]any{"vm_id": wMissing.vmID})
+	nc, _ := m["not_checked"].([]any)
+	if len(nc) != 1 {
+		t.Fatalf("missing second NIC: want 1 not_checked entry, got %s", text)
+	}
+	entry, _ := nc[0].(map[string]any)
+	if entry["check"] != "security_groups:"+missingNIC || entry["reason"] != "not_listed" {
+		t.Fatalf("missing second NIC: want not_listed for %s, got %v", missingNIC, entry)
 	}
 }

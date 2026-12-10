@@ -193,11 +193,17 @@ func valuesRU(v any) {
 	switch x := v.(type) {
 	case map[string]any:
 		for k, e := range x {
-			if s, ok := e.(string); ok && k == "source" {
-				if ru, known := pricing.SourceRU(s); known {
-					x[k] = ru
+			if s, ok := e.(string); ok {
+				if k == "source" {
+					if ru, known := pricing.SourceRU(s); known {
+						x[k] = ru
+					}
+					continue
 				}
-				continue
+				if k == "free" && s == "unknown" {
+					x[k] = "неизвестно"
+					continue
+				}
 			}
 			valuesRU(e)
 		}

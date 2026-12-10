@@ -178,8 +178,8 @@ func ownerObject(id string) map[string]any {
 	return map[string]any{
 		"id": id, "name": "res-" + id[len(id)-2:], "status": "READY", "state": "available",
 		"project_id": p, "projectId": p, "type": provision.ImageTypePrivate,
-		"security_groups": []any{},
-		"publicZoneId":    zoneOf[id], "privateZoneId": zoneOf[id],
+		"ip_address": "10.0.0.10", "security_groups": []any{},
+		"publicZoneId": zoneOf[id], "privateZoneId": zoneOf[id],
 		// A node pool names its cluster: the cluster of the same id, of
 		// the same project.
 		"clusterId": id,

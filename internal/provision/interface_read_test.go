@@ -81,8 +81,22 @@ func TestInterfaceUnmarshal_AttachedFreeAndNonObjectSubnet(t *testing.T) {
 	}
 
 	free := list[1]
-	if free.VM != nil || free.FloatingIP != nil || free.Subnet != nil || free.Primary == nil || *free.Primary {
-		t.Fatalf("free interface fields mismatch: vm=%+v fip=%+v subnet=%+v primary=%v", free.VM, free.FloatingIP, free.Subnet, free.Primary)
+	if free.VM != nil || free.VMUnknown || free.FloatingIP != nil || free.Subnet != nil || free.Primary == nil || *free.Primary {
+		t.Fatalf("free interface fields mismatch: vm=%+v vmUnknown=%v fip=%+v subnet=%+v primary=%v", free.VM, free.VMUnknown, free.FloatingIP, free.Subnet, free.Primary)
+	}
+	if attached.VMUnknown {
+		t.Fatalf("attached interface should have VMUnknown=false")
+	}
+
+	// Omitted vm field must set VMUnknown=true (distinct from explicit vm:null),
+	// while a valid IPv6 CIDR string subnet is accepted and an invalid string
+	// subnet is rejected.
+	var omittedVM Interface
+	if err := json.Unmarshal([]byte(`{"id":"00000000-0000-4000-8000-000000000013","name":"no-vm-nic","ip_address":"10.0.0.10","state":"created","type":"regular","subnet":"2001:db8::/64","security_groups":[]}`), &omittedVM); err != nil {
+		t.Fatalf("unmarshal omitted vm + valid IPv6 CIDR subnet: %v", err)
+	}
+	if omittedVM.VM != nil || !omittedVM.VMUnknown || omittedVM.Subnet != nil {
+		t.Fatalf("omitted vm mismatch: vm=%+v vmUnknown=%v subnet=%+v, want vm=nil vmUnknown=true subnet=nil", omittedVM.VM, omittedVM.VMUnknown, omittedVM.Subnet)
 	}
 }
 
@@ -266,6 +280,18 @@ func TestInterfaceUnmarshal_CorruptVMDoesNotDecodeAsFree(t *testing.T) {
 			name: "allowed_address_pairs invalid ip_address",
 			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":null,"security_groups":[],"allowed_address_pairs":[{"ip_address":"not-an-ip","mac_address":"02:00:00:00:00:01"}]}`,
 		},
+		{
+			name: "arbitrary non-CIDR string subnet",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":null,"subnet":"not-a-cidr","security_groups":[]}`,
+		},
+		{
+			name: "empty string subnet",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":null,"subnet":"","security_groups":[]}`,
+		},
+		{
+			name: "plain IP without prefix string subnet",
+			raw:  `{"id":"00000000-0000-4000-8000-000000000011","name":"app-nic","vm":null,"subnet":"10.0.0.1","security_groups":[]}`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -369,6 +395,10 @@ func TestListInterfaces_MissingTotalOrIDReturnsAPIError(t *testing.T) {
 		{
 			name: "allowed_address_pairs invalid ip_address",
 			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","security_groups":[],"allowed_address_pairs":[{"ip_address":"not-an-ip","mac_address":"02:00:00:00:00:01"}]}],"total":1}`,
+		},
+		{
+			name: "arbitrary non-CIDR string subnet",
+			body: `{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"nic-1","vm":null,"subnet":"garbage-subnet","security_groups":[]}],"total":1}`,
 		},
 	}
 	for _, tc := range cases {
@@ -505,6 +535,40 @@ func TestListInterfaces_PaginationCompleteAndTruncatedError(t *testing.T) {
 		}
 		if len(got) != 1 || got[0].ID != "00000000-0000-4000-8000-0000000000ab" {
 			t.Fatalf("got %+v, want trimmed ID", got)
+		}
+	})
+
+	t.Run("context canceled between pages returns canceled error without partial list", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var calls int
+		a := NewCloudRuAdapter(&http.Client{Transport: ifaceRTFunc(func(req *http.Request) (*http.Response, error) {
+			calls++
+			if err := req.Context().Err(); err != nil {
+				return nil, err
+			}
+			offset := req.URL.Query().Get("offset")
+			if offset != "" && offset != "0" {
+				t.Fatalf("unexpected second page request with offset %q after cancel", offset)
+			}
+			var items []string
+			for i := range 100 {
+				items = append(items, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-%012d","name":"nic-%d","ip_address":"10.0.0.%d","state":"created","type":"regular","vm":null,"security_groups":[]}`, i+1, i+1, (i%200)+1))
+			}
+			cancel()
+			body := fmt.Sprintf(`{"items":[%s],"total":105}`, strings.Join(items, ","))
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+		})}, "https://compute.api.cloud.ru")
+		a.SetToken("tok")
+
+		got, err := a.ListInterfaces(ctx, "00000000-0000-4000-8000-000000000001")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ListInterfaces canceled between pages: err=%v, want context.Canceled", err)
+		}
+		if got != nil {
+			t.Fatalf("ListInterfaces canceled between pages returned partial list len=%d", len(got))
+		}
+		if calls != 1 {
+			t.Fatalf("ListInterfaces canceled between pages made %d calls, want 1", calls)
 		}
 	})
 }

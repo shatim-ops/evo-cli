@@ -411,10 +411,10 @@ func checkReadCardProject(t *testing.T, tool tools.Tool, known readCardGaps) {
 	}
 	got := readCardGaps{}
 	defer known.verify(t, got)
-	// Artifact Registry and network interfaces scope their single ID lookup in
-	// the request itself.
-	projectScopedID := (tool.Name == "ar_get" && len(selectors) == 1 && slices.Equal(selectors[0], []string{"id"})) ||
-		(tool.Name == "interface_get" && len(selectors) == 1 && slices.Equal(selectors[0], []string{"interface_id"}))
+	// Tools with Decl.ProjectScopedIDs() scope their single ID lookup to the
+	// profile's project directly (either via projectId in the request or by
+	// reading the project's list) rather than performing a separate owner lookup.
+	projectScopedID := tool.Decl.ProjectScopedIDs()
 	if len(selectors) != 0 && !projectScopedID {
 		dir := t.TempDir()
 		for _, group := range selectors {
@@ -457,6 +457,21 @@ func checkReadCardProject(t *testing.T, tool tools.Tool, known readCardGaps) {
 	}
 	if answer, failed := callReadCardMCP(t, dir, tool, args, "--allow-project", readCardProjectID); failed {
 		t.Errorf("--allow-project refused the scoped read in the admitted project: %v", answer)
+	}
+	if projectScopedID {
+		for _, group := range selectors {
+			for _, selector := range group {
+				_, foreignArgs := readCardArguments(tool)
+				for _, alias := range group {
+					delete(foreignArgs, alias)
+				}
+				foreignArgs[selector] = readOtherID
+				denied, failed := callReadCardMCP(t, dir, tool, foreignArgs, "--allow-project", readCardProjectID)
+				if !failed || denied["reason"] != "NOT_FOUND" || strings.Contains(fmt.Sprint(denied), "foreign-card-name") || strings.Contains(fmt.Sprint(denied), readOtherProject) {
+					t.Errorf("--allow-project: foreign %s was not concealed on project-scoped read: %v", selector, denied)
+				}
+			}
+		}
 	}
 }
 
@@ -501,6 +516,8 @@ func (f readCardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		}
 	case req.Method != http.MethodGet:
 		return nil, fmt.Errorf("unexpected card request: %s %s", req.Method, p)
+	case req.URL.Host == "ar.api.cloud.ru" && strings.HasSuffix(p, "/"+readOtherID) && req.URL.Query().Get("projectId") == readCardProjectID:
+		return &http.Response{StatusCode: http.StatusNotFound, Header: headers, Body: io.NopCloser(strings.NewReader(`{"message":"not found"}`)), Request: req}, nil
 	case strings.HasSuffix(p, "/"+readOtherID):
 		// A foreign card is readable by ID, but absent from the project's
 		// lists. Node pools and DNS records inherit their parent's project.
@@ -520,7 +537,7 @@ func (f readCardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	case p == "/api/v1/images":
 		body = "[" + card + "]"
 	case p == "/api/v1/interfaces":
-		body = `[{"id":"00000000-0000-4000-8000-000000000085","vm":{"id":"` + readCloudID + `"},"subnet":{"id":"00000000-0000-4000-8000-000000000087","name":"card-probe-subnet"},"security_groups":[{"id":"00000000-0000-4000-8000-000000000088","name":"card-probe-group","state":"created"}]},` +
+		body = `[{"id":"00000000-0000-4000-8000-000000000085","name":"card-probe-nic","ip_address":"192.0.2.41","state":"created","type":"regular","vm":{"id":"` + readCloudID + `"},"subnet":{"id":"00000000-0000-4000-8000-000000000087","name":"card-probe-subnet"},"security_groups":[{"id":"00000000-0000-4000-8000-000000000088","name":"card-probe-group","state":"created"}]},` +
 			`{"id":"` + readInterfaceID + `","name":"card-probe-name","description":"card-probe-description","ip_address":"192.0.2.42","state":"created","type":"regular","primary":true,` +
 			`"created_time":"2026-01-21T11:23:52Z","modified_time":"2026-01-22T12:00:00Z",` +
 			`"vm":{"id":"00000000-0000-4000-8000-000000000083","name":"card-probe-vm","state":"running"},` +

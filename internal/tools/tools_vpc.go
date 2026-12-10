@@ -340,7 +340,20 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 // --- Network interfaces: read ---
 
 func interfaceAttached(in *provision.Interface) bool {
-	return in != nil && in.VM != nil && strings.TrimSpace(in.VM.ID) != ""
+	return in != nil && !in.VMUnknown && in.VM != nil && strings.TrimSpace(in.VM.ID) != ""
+}
+
+// interfaceFreeState reports whether an interface is known to be free or
+// attached. When the API omitted the vm field (VMUnknown), ownership is
+// unknown (known=false) and evo never treats the interface as free.
+func interfaceFreeState(in *provision.Interface) (free bool, known bool) {
+	if in == nil || in.VMUnknown {
+		return false, false
+	}
+	if interfaceAttached(in) {
+		return false, true
+	}
+	return true, true
 }
 
 func validIPOrCIDR(s string) bool {
@@ -353,6 +366,9 @@ func validIPOrCIDR(s string) bool {
 	return false
 }
 
+// validateInterface applies the unified semantic format checks for both
+// list_interfaces and interface_get across both HTTP-decoded and typed
+// CloudAPI responses.
 func validateInterface(in *provision.Interface) error {
 	if in == nil {
 		return clierrors.New(clierrors.CodeAPIError,
@@ -364,6 +380,27 @@ func validateInterface(in *provision.Interface) error {
 			i18n.T("interface response has invalid id", "ответ об интерфейсе содержит некорректный id"),
 			i18n.T("Retry the read; every project interface must have a valid UUID.",
 				"Повторите чтение: у каждого интерфейса проекта должен быть корректный UUID."))
+	}
+	for _, req := range []struct {
+		field string
+		val   string
+	}{
+		{"name", in.Name},
+		{"ip_address", in.IPAddress},
+		{"state", in.State},
+		{"type", in.Type},
+	} {
+		if strings.TrimSpace(req.val) == "" {
+			return clierrors.New(clierrors.CodeAPIError,
+				i18n.Tf("interface response missing %s", "в ответе об интерфейсе отсутствует обязательное поле %s", req.field),
+				i18n.T("Retry the read; evo does not accept an incomplete interface record.",
+					"Повторите чтение: evo не принимает неполную запись об интерфейсе."))
+		}
+	}
+	if in.VMUnknown && in.VM != nil {
+		return clierrors.New(clierrors.CodeAPIError,
+			i18n.T("interface response has conflicting vm owner state", "ответ об интерфейсе содержит противоречивые сведения о владельце ВМ"),
+			i18n.T("Retry the read.", "Повторите чтение."))
 	}
 	if in.VM != nil && !isUUID(strings.TrimSpace(in.VM.ID)) {
 		return clierrors.New(clierrors.CodeAPIError,
@@ -380,6 +417,12 @@ func validateInterface(in *provision.Interface) error {
 		return clierrors.New(clierrors.CodeAPIError,
 			i18n.T("interface response has invalid floating_ip id", "ответ об интерфейсе содержит некорректный id floating_ip"),
 			i18n.T("Retry the read.", "Повторите чтение."))
+	}
+	if in.SecurityGroups == nil {
+		return clierrors.New(clierrors.CodeAPIError,
+			i18n.T("interface response is missing security_groups", "в ответе об интерфейсе отсутствует поле security_groups"),
+			i18n.T("Retry the read; evo does not treat missing security_groups as an empty list.",
+				"Повторите чтение: evo не считает отсутствующее поле security_groups пустым списком."))
 	}
 	for _, g := range in.SecurityGroups {
 		if !isUUID(strings.TrimSpace(g.ID)) || strings.TrimSpace(g.Name) == "" || strings.TrimSpace(g.State) == "" {
@@ -467,15 +510,21 @@ func interfaceCardFloatingIP(in *provision.Interface) map[string]any {
 
 func projectInterfaceCard(in *provision.Interface) map[string]any {
 	attached := interfaceAttached(in)
+	free, freeKnown := interfaceFreeState(in)
 	out := map[string]any{
 		"id":                    strings.TrimSpace(in.ID),
 		"name":                  in.Name,
 		"state":                 in.State,
 		"type":                  in.Type,
 		"ip_address":            in.IPAddress,
-		"free":                  !attached,
 		"security_groups":       interfaceGroups(in),
 		"allowed_address_pairs": interfacePairs(in),
+	}
+	if freeKnown {
+		out["free"] = free
+	} else {
+		out["free"] = "unknown"
+		out["not_checked"] = []map[string]any{fieldNotReported("vm")}
 	}
 	if in.Primary != nil {
 		out["primary"] = *in.Primary
@@ -527,14 +576,20 @@ func (s *Registry) handleListInterfaces(ctx context.Context, args map[string]any
 			return errResult(err), true
 		}
 		attached := interfaceAttached(in)
+		free, freeKnown := interfaceFreeState(in)
 		row := map[string]any{
 			"id":              strings.TrimSpace(in.ID),
 			"name":            in.Name,
 			"ip_address":      in.IPAddress,
 			"state":           in.State,
 			"type":            in.Type,
-			"free":            !attached,
 			"security_groups": interfaceListGroups(in),
+		}
+		if freeKnown {
+			row["free"] = free
+		} else {
+			row["free"] = "unknown"
+			row["not_checked"] = []map[string]any{fieldNotReported("vm")}
 		}
 		if in.Primary != nil {
 			row["primary"] = *in.Primary

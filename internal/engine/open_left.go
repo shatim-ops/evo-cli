@@ -98,6 +98,10 @@ func (e *Engine) OpenLeft(ctx context.Context, projectID, vmID string, groupIDs 
 			if in == nil {
 				continue
 			}
+			if in.VMUnknown {
+				out.Unread = clerrors.CodeAPIError
+				break
+			}
 			if in.VM != nil {
 				inVMID := strings.TrimSpace(in.VM.ID)
 				if inVMID == "" || (isUUID(vmKey) && !isUUID(inVMID)) {
@@ -107,6 +111,10 @@ func (e *Engine) OpenLeft(ctx context.Context, projectID, vmID string, groupIDs 
 			}
 			if in.VM == nil || !strings.EqualFold(strings.TrimSpace(in.VM.ID), vmKey) {
 				continue
+			}
+			if in.SecurityGroups == nil {
+				out.Unread = clerrors.CodeAPIError
+				break
 			}
 			for _, g := range in.SecurityGroups {
 				gid := strings.TrimSpace(g.ID)

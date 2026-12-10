@@ -66,6 +66,10 @@ func stateCheck(check, what, name, state string) map[string]any {
 	return map[string]any{"check": check, "result": verdict, "fact": fact}
 }
 
+func normUUIDKey(id string) string {
+	return strings.ToLower(strings.TrimSpace(id))
+}
+
 // vmInterfaces reads the interfaces of VM id from the list of the
 // project's, by id of the interface. once: the read beside the card of a
 // plain vm_get — one attempt within the limit of a preview's read, its
@@ -83,7 +87,9 @@ func vmInterfaces(ctx context.Context, eng *engine.Engine, id string, once bool)
 	out := map[string]*provision.Interface{}
 	for _, in := range list {
 		if in != nil && in.VM != nil && strings.EqualFold(strings.TrimSpace(in.VM.ID), strings.TrimSpace(id)) {
-			out[in.ID] = in
+			if key := normUUIDKey(in.ID); key != "" {
+				out[key] = in
+			}
 		}
 	}
 	return out, nil
@@ -149,7 +155,7 @@ func interfaceSubnet(in *provision.Interface) map[string]any {
 // name is said in not_checked rather than shown with no groups.
 func vmGroupsOnRows(rows []map[string]any, det *provision.VMDetail, listed map[string]*provision.Interface) (missing []map[string]any) {
 	for i, in := range det.Interfaces {
-		li := listed[in.ID]
+		li := listed[normUUIDKey(in.ID)]
 		if li == nil {
 			missing = append(missing, map[string]any{"check": "security_groups:" + in.ID, "reason": "not_listed",
 				"why": i18n.T("the list of the project's interfaces does not name this interface",
@@ -182,7 +188,7 @@ func vmDiagnosis(ctx context.Context, eng *engine.Engine, det *provision.VMDetai
 			checks = append(checks, stateCheck("public_address_state:"+in.FloatingIP.ID, "floating_ip",
 				i18n.Tf("public address %s", "публичный адрес %s", in.FloatingIP.IPAddress), in.FloatingIP.State))
 		}
-		if li := listed[in.ID]; li != nil && li.Subnet != nil && li.Subnet.ID != "" {
+		if li := listed[normUUIDKey(in.ID)]; li != nil && li.Subnet != nil && li.Subnet.ID != "" {
 			checks = append(checks, stateCheck("subnet_state:"+li.Subnet.ID, "subnet",
 				i18n.Tf("subnet %s", "подсеть %s", quoteCloud(cmpName(li.Subnet.Name, li.Subnet.ID))), li.Subnet.State))
 		}
@@ -201,10 +207,11 @@ func vmDiagnosis(ctx context.Context, eng *engine.Engine, det *provision.VMDetai
 	var order []provision.InterfaceGroup
 	seen := map[string]bool{}
 	for _, in := range det.Interfaces {
-		if li := listed[in.ID]; li != nil {
+		if li := listed[normUUIDKey(in.ID)]; li != nil {
 			for _, g := range li.SecurityGroups {
-				if !seen[g.ID] {
-					seen[g.ID] = true
+				gKey := normUUIDKey(g.ID)
+				if !seen[gKey] {
+					seen[gKey] = true
 					order = append(order, g)
 				}
 			}
