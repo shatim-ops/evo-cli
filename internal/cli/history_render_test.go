@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
@@ -72,14 +73,14 @@ func TestVMHistoryRender(t *testing.T) {
 				{
 					lang: "en", fields: "FIELD VALUE", countLbl: "Count", partialLbl: "Partial", sourceLbl: "Source",
 					tasksRow: "Tasks none", tasksHead: "TASKS:", no: "false", yes: "true",
-					warn:    "Warning: partial result — showing verified tasks only (1); later pages could not be verified.",
+					warn:    "Warning: partial result — showing verified tasks only (1); the full history could not be verified.",
 					columns: "ID STATE ACTION CREATED_TIME MODIFIED_TIME",
 					invalid: "Error: Compute Tasks returned an incomplete, unrelated or repeated task.",
 				},
 				{
 					lang: "ru", fields: "ПОЛЕ ЗНАЧЕНИЕ", countLbl: "Записей", partialLbl: "Неполная выборка", sourceLbl: "Источник",
 					tasksRow: "Задачи нет", tasksHead: "ЗАДАЧИ:", no: "нет", yes: "да",
-					warn:    "Предупреждение: неполная выборка — показаны только проверенные записи (1); последующие страницы не удалось проверить.",
+					warn:    "Предупреждение: неполная выборка — показаны только проверенные записи (1); полную историю не удалось проверить.",
 					columns: "ID Состояние Действие Создана Изменена",
 					invalid: "Ошибка: Compute вернул неполную, постороннюю или повторную запись задачи.",
 				},
@@ -324,7 +325,7 @@ func TestD6_D13_D14_VMHistoryPartialAndCanaries(t *testing.T) {
 			}{
 				{
 					lang:        "en",
-					warn:        "Warning: partial result — showing verified tasks only (1); later pages could not be verified.",
+					warn:        "Warning: partial result — showing verified tasks only (1); the full history could not be verified.",
 					tasksHead:   "TASKS:",
 					countLine:   "Count 1",
 					partialLine: "Partial true",
@@ -335,7 +336,7 @@ func TestD6_D13_D14_VMHistoryPartialAndCanaries(t *testing.T) {
 				},
 				{
 					lang:        "ru",
-					warn:        "Предупреждение: неполная выборка — показаны только проверенные записи (1); последующие страницы не удалось проверить.",
+					warn:        "Предупреждение: неполная выборка — показаны только проверенные записи (1); полную историю не удалось проверить.",
 					tasksHead:   "ЗАДАЧИ:",
 					countLine:   "Записей 1",
 					partialLine: "Неполная выборка да",
@@ -360,6 +361,9 @@ func TestD6_D13_D14_VMHistoryPartialAndCanaries(t *testing.T) {
 						if !strings.Contains(norm, must) {
 							t.Fatalf("D6/D13/D14 human %s/%s missing %q in stdout:\n%s", scenario, loc.lang, must, out)
 						}
+					}
+					if strings.Contains(out, "later pages") || strings.Contains(out, "последующие страницы") {
+						t.Fatalf("D6 human %s/%s unexpectedly claimed later pages:\n%s", scenario, loc.lang, out)
 					}
 					if strings.Contains(out, "\x1b") || strings.Contains(stderr, "\x1b") {
 						t.Fatalf("D6/D14 human %s/%s kept raw ANSI escape: stdout=%q stderr=%q", scenario, loc.lang, out, stderr)
@@ -474,5 +478,149 @@ func TestD6_VMHistoryModifiedTimeOrder(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("autoColumns dropped modified_time present only in row 2: %v", cols)
+	}
+}
+
+// D6/D14: long cloud cells (>40 runes) in vm history must truncate to 40 runes
+// in human CLI tables (both complete and partial) while preserving ANSI/control
+// sanitization and full untruncated values in CLI --json and MCP.
+func TestD6_VMHistoryCellWidthTruncation(t *testing.T) {
+	const (
+		first   = "00000000-0000-4000-8000-000000000031"
+		second  = "00000000-0000-4000-8000-000000000032"
+		started = "2026-09-20T10:00:00Z"
+	)
+	longState := "state_" + strings.Repeat("s", 42)         // 48 runes
+	longAction := "\x1b[31m" + strings.Repeat("A", 43)      // 48 runes with ANSI escape
+	wantState := output.SanitizeCell(cell(longState, 40))   // 40 runes ending with "…"
+	wantAction := output.SanitizeCell(cell(longAction, 40)) // 40 runes ending with "…"
+	if utf8.RuneCountInString(wantState) != 40 || !strings.HasSuffix(wantState, "…") {
+		t.Fatalf("unexpected truncated state %q", wantState)
+	}
+	if utf8.RuneCountInString(wantAction) != 40 || !strings.HasSuffix(wantAction, "…") {
+		t.Fatalf("unexpected truncated action %q", wantAction)
+	}
+	fullSanitizedAction := output.SanitizeCell(longAction)
+
+	for _, tc := range []struct {
+		name     string
+		partial  bool
+		wantCode int
+	}{
+		{"complete", false, 0},
+		{"partial", true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			world, _ := withJSONWorld(t)
+			world.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodGet || r.URL.Host != "compute.api.cloud.ru" || r.URL.Path != "/api/v1/tasks" {
+					t.Fatalf("unexpected request %s %s", r.Method, r.URL)
+				}
+				switch r.URL.Query().Get("offset") {
+				case "", "0":
+					total := 2
+					if tc.partial {
+						total = 3
+					}
+					b, err := json.Marshal(map[string]any{
+						"items": []map[string]any{
+							{
+								"entity_type":  "vm",
+								"entity_id":    parityVM,
+								"id":           first,
+								"name":         longAction,
+								"status":       longState,
+								"created_time": started,
+							},
+							{
+								"entity_type":  "vm",
+								"entity_id":    parityVM,
+								"id":           second,
+								"name":         "Stop VM",
+								"status":       "complete",
+								"created_time": started,
+							},
+						},
+						"total":  total,
+						"offset": 0,
+						"limit":  2,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					return contractRT{status: 200, body: string(b)}.RoundTrip(r)
+				case "2":
+					if !tc.partial {
+						t.Fatalf("unexpected second page for complete scenario")
+					}
+					return contractRT{status: 403, body: `{"message":"denied"}`}.RoundTrip(r)
+				default:
+					t.Fatalf("unexpected offset %q", r.URL.Query().Get("offset"))
+					return nil, nil
+				}
+			}
+
+			wantTasks := []any{
+				map[string]any{"id": first, "action": longAction, "state": longState, "created_time": started},
+				map[string]any{"id": second, "action": "Stop VM", "state": "complete", "created_time": started},
+			}
+
+			mcpReply := callStdioTool(t, "vm_history", map[string]any{"vm_id": parityVM})
+			mcpObj := parseObject(mcpReply.text)
+			if mcpReply.rpcErr != "" || mcpReply.isErr != tc.partial || mcpObj["partial"] != tc.partial || !reflect.DeepEqual(mcpObj["tasks"], wantTasks) {
+				t.Fatalf("MCP %s: rpc=%q isErr=%t body=%s", tc.name, mcpReply.rpcErr, mcpReply.isErr, mcpReply.text)
+			}
+
+			for _, loc := range []struct{ lang, warn string }{
+				{"en", "Warning: partial result — showing verified tasks only (2); the full history could not be verified."},
+				{"ru", "Предупреждение: неполная выборка — показаны только проверенные записи (2); полную историю не удалось проверить."},
+			} {
+				t.Run(loc.lang, func(t *testing.T) {
+					defer i18n.SetLang(i18n.Lang())
+					t.Setenv("EVO_LANG", loc.lang)
+					i18n.SetLang(loc.lang)
+
+					newProcess()
+					code, out, stderr := runCLI(t, "", "vm", "history", parityVM)
+					if code != tc.wantCode {
+						t.Fatalf("human %s/%s: exit=%d want=%d stdout=%q stderr=%q", tc.name, loc.lang, code, tc.wantCode, out, stderr)
+					}
+					if strings.Contains(out, "\x1b") || strings.Contains(stderr, "\x1b") {
+						t.Fatalf("human %s/%s kept raw ANSI escape: stdout=%q stderr=%q", tc.name, loc.lang, out, stderr)
+					}
+					if strings.Contains(out, longState) || strings.Contains(out, fullSanitizedAction) {
+						t.Fatalf("human %s/%s failed to truncate >40-rune cell:\n%s", tc.name, loc.lang, out)
+					}
+					norm := historyTableText(out)
+					wantLongRow := first + " " + wantState + " " + wantAction + " " + started
+					wantShortRow := second + " complete Stop VM " + started
+					if !strings.Contains(norm, wantLongRow) || !strings.Contains(norm, wantShortRow) {
+						t.Fatalf("human %s/%s missing expected rows:\nwant long:  %q\nwant short: %q\ngot:\n%s", tc.name, loc.lang, wantLongRow, wantShortRow, out)
+					}
+					if tc.partial && !strings.Contains(norm, loc.warn) {
+						t.Fatalf("human %s/%s missing partial warning %q:\n%s", tc.name, loc.lang, loc.warn, out)
+					}
+
+					newProcess()
+					jCode, jOut, jErr := runCLI(t, "", "vm", "history", parityVM, "--json")
+					var answer map[string]any
+					if tc.partial {
+						env, ok := errorEnvelope(jErr)
+						if jCode != tc.wantCode || jOut != "" || !ok || env.Code != tc.wantCode {
+							t.Fatalf("json %s/%s: exit=%d stdout=%q stderr=%q", tc.name, loc.lang, jCode, jOut, jErr)
+						}
+						answer = env.Details
+					} else {
+						if jCode != 0 || jErr != "" {
+							t.Fatalf("json %s/%s: exit=%d stdout=%q stderr=%q", tc.name, loc.lang, jCode, jOut, jErr)
+						}
+						answer = parseObject(jOut)
+					}
+					if !reflect.DeepEqual(answer["tasks"], wantTasks) {
+						t.Fatalf("json %s/%s truncated or altered tasks:\ngot:  %#v\nwant: %#v", tc.name, loc.lang, answer["tasks"], wantTasks)
+					}
+				})
+			}
+		})
 	}
 }

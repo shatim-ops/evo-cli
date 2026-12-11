@@ -54,8 +54,8 @@ func renderVMHistory(p *output.Printer, w io.Writer, text string) error {
 	if a.Partial {
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, i18n.Tf(
-			"Warning: partial result — showing verified tasks only (%d); later pages could not be verified.",
-			"Предупреждение: неполная выборка — показаны только проверенные записи (%d); последующие страницы не удалось проверить.",
+			"Warning: partial result — showing verified tasks only (%d); the full history could not be verified.",
+			"Предупреждение: неполная выборка — показаны только проверенные записи (%d); полную историю не удалось проверить.",
 			len(a.Tasks),
 		))
 	}
@@ -79,9 +79,14 @@ func renderVMHistory(p *output.Printer, w io.Writer, text string) error {
 	}
 	rows := make([][]string, len(a.Tasks))
 	for i, task := range a.Tasks {
-		row := []string{task.ID, task.State, task.Action, task.CreatedTime}
+		row := []string{
+			view.cell(task.ID, 40),
+			view.cell(task.State, 40),
+			view.cell(task.Action, 40),
+			view.cell(task.CreatedTime, 40),
+		}
 		if hasModified {
-			row = append(row, task.ModifiedTime)
+			row = append(row, view.cell(task.ModifiedTime, 40))
 		}
 		rows[i] = row
 	}

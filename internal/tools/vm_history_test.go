@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -280,6 +281,103 @@ func TestVMHistoryCancelAfterHeaders(t *testing.T) {
 			} else {
 				if m["partial"] != true || m["count"] != float64(1) || !strings.Contains(body, first) {
 					t.Fatalf("page 2 cancel lost verified prefix: %s", body)
+				}
+			}
+		})
+	}
+}
+
+type manualDeadlineCtx struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func newManualDeadlineCtx(parent context.Context) *manualDeadlineCtx {
+	return &manualDeadlineCtx{Context: parent, done: make(chan struct{})}
+}
+
+func (c *manualDeadlineCtx) Done() <-chan struct{} { return c.done }
+
+func (c *manualDeadlineCtx) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *manualDeadlineCtx) expire() { c.once.Do(func() { close(c.done) }) }
+
+// D69: an external caller context.DeadlineExceeded after HTTP 200 headers must
+// report API_UNREACHABLE (not INTERRUPTED or malformed JSON) and preserve
+// verified rows from earlier pages.
+func TestD69_VMHistoryExternalDeadlineAfterHeaders(t *testing.T) {
+	vm, first := faultID(45), faultID(46)
+	const canary = "deadline-body-canary"
+
+	for _, pageToExpire := range []int{1, 2} {
+		t.Run(fmt.Sprintf("page_%d", pageToExpire), func(t *testing.T) {
+			ctx := newManualDeadlineCtx(t.Context())
+			defer ctx.expire()
+			started := make(chan struct{})
+			var gets atomic.Int32
+			client := &http.Client{Transport: vmHistoryRTFunc(func(r *http.Request) (*http.Response, error) {
+				n := int(gets.Add(1))
+				if n < pageToExpire {
+					body := fmt.Sprintf(`{"items":[{"id":%q,"entity_id":%q,"entity_type":"vm","name":"Create VM","status":"complete","created_time":"2026-11-21T05:53:30Z","user_email":%q}],"total":2,"offset":0,"limit":1}`, first, vm, canary)
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+				}
+				pr, pw := io.Pipe()
+				go func() {
+					defer pw.Close()
+					_, _ = io.WriteString(pw, `{"items":[{"user_email":"`+canary+`",`)
+					close(started)
+					<-r.Context().Done()
+					_ = pw.CloseWithError(r.Context().Err())
+				}()
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: pr, Request: r}, nil
+			})}
+			dir := t.TempDir()
+			reg := New(func(map[string]any) (*engine.Engine, error) {
+				adapter := provision.NewCloudRuAdapter(client, "https://compute.example.invalid")
+				return &engine.Engine{
+					StateDir: dir,
+					Config:   config.Config{ProjectID: faultProject},
+					Auth:     staticToken{},
+					Cloud:    adapter,
+					Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeJSON, false),
+				}, nil
+			})
+			reg.SetStateDir(dir)
+
+			go func() {
+				<-started
+				ctx.expire()
+			}()
+
+			body, isErr := reg.handlers["vm_history"](ctx, map[string]any{"vm_id": vm})
+			var m map[string]any
+			if err := json.Unmarshal([]byte(body), &m); err != nil {
+				t.Fatalf("invalid JSON %q: %v", body, err)
+			}
+			if !isErr || m["reason"] != clierrors.CodeAPIUnreachable {
+				t.Fatalf("isErr=%v reason=%v body=%s, want %s", isErr, m["reason"], body, clierrors.CodeAPIUnreachable)
+			}
+			if strings.Contains(body, "unexpected format") || strings.Contains(body, canary) {
+				t.Fatalf("wrong classification or leaked body: %s", body)
+			}
+			if got := int(gets.Load()); got != pageToExpire {
+				t.Fatalf("GET count=%d, want %d", got, pageToExpire)
+			}
+			if pageToExpire == 1 {
+				if m["partial"] == true || strings.Contains(body, first) {
+					t.Fatalf("page 1 deadline should not carry rows: %s", body)
+				}
+			} else {
+				if m["partial"] != true || m["count"] != float64(1) || !strings.Contains(body, first) {
+					t.Fatalf("page 2 deadline lost verified prefix: %s", body)
 				}
 			}
 		})
