@@ -166,7 +166,7 @@ func (r twinRT) RoundTrip(req *http.Request) (*http.Response, error) {
 func dropNil(v any) any {
 	switch x := v.(type) {
 	case []any:
-		out := x[:0]
+		out := make([]any, 0, len(x))
 		for _, e := range x {
 			if e != nil {
 				out = append(out, dropNil(e))

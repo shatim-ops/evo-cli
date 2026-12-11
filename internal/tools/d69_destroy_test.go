@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -54,8 +55,16 @@ func deleteCalls(cloud *faultCloud) int {
 }
 
 func TestD69_DestroyAnswersDeletingWithTheNextStep(t *testing.T) {
+	synctest.Test(t, checkDestroyAnswersDeletingWithTheNextStep)
+}
+
+func checkDestroyAnswersDeletingWithTheNextStep(t *testing.T) {
 	cloud, dir, r, vmID := destroyWorld(t)
+	start := time.Now()
 	text, isErr := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+	if time.Now().After(start.Add(worldBudget)) {
+		t.Fatalf("destroy took %s, budget %s", time.Since(start), worldBudget)
+	}
 	m := decode(t, text)
 	if isErr || m["status"] != "deleting" || m["vm_id"] != vmID || m["vm_status"] != "deleting" {
 		t.Fatalf("want deleting with the VM and its state, not an error: %s", text)

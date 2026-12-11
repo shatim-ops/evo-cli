@@ -94,9 +94,9 @@ func TestResolve_ImageNotInProjectRefused(t *testing.T) {
 	}
 }
 
-// Доступный образ, образ проекта и непрочитанный каталог проекта — без
-// отказа.
-func TestSelectImage_AvailableOwnAndUnknown(t *testing.T) {
+// An available shared image and a project-owned image are accepted; a failing
+// project-view read fails closed and preserves the underlying error.
+func TestSelectImage_AvailableOwnAndProjectViewFailure(t *testing.T) {
 	ctx := context.Background()
 	cloud := newProjectViewCloud()
 	for _, ref := range []string{"Ubuntu-24.04", "", "golden-astra"} {
@@ -108,9 +108,10 @@ func TestSelectImage_AvailableOwnAndUnknown(t *testing.T) {
 	if _, err := selectImage(ctx, cloud, "proj-1", "golden-astra"); err != nil || len(cloud.projected) != 0 {
 		t.Errorf("own image checked against the project view: %v %+v", err, cloud.projected)
 	}
-	cloud.viewErr = errors.New("503")
-	if img, err := selectImage(ctx, cloud, "proj-1", "astra_1.8.1"); err != nil || img.ID != pvAstra {
-		t.Errorf("project view failing: %v %+v", err, img)
+	viewErr := clierrors.Wrap(clierrors.CodeAPIError, "API returned status 503", "", &provision.StatusError{Status: 503, Body: "unavailable"})
+	cloud.viewErr = viewErr
+	if img, err := selectImage(ctx, cloud, "proj-1", "astra_1.8.1"); err == nil || !errors.Is(err, viewErr) || clierrors.Reason(err) != clierrors.CodeAPIError || img.ID != "" {
+		t.Errorf("project view failing: %v %+v, want wrapped %v", err, img, viewErr)
 	}
 }
 

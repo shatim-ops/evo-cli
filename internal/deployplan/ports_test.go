@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -38,6 +39,10 @@ func (c *portsCloud) AddSecurityGroupRule(_ context.Context, _, _ string, r prov
 // back the rules it created, for the caller to keep in state: destroy deletes
 // them. A port already open is needed, not owned.
 func TestApply_ReturnsCreatedRules(t *testing.T) {
+	lang := i18n.Lang()
+	i18n.SetLang(i18n.EN)
+	t.Cleanup(func() { i18n.SetLang(lang) })
+
 	old := pollInterval
 	pollInterval = time.Millisecond
 	t.Cleanup(func() { pollInterval = old })

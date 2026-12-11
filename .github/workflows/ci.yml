@@ -137,13 +137,15 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
+          # Go 1.26.12 закрывает в net/http GO-2026-7052, GO-2026-7051,
+          # GO-2026-7049 и GO-2026-7037. Для первых двух нужен также x/net v0.64.0.
           # 1.26.11 закрывает GO-2026-6859 (net/http: MaxBytesReader, сбой
           # HTTP/1-сервера — сервер MCP по HTTP и loopback входа); 1.26.10 —
           # GO-2026-6809 (crypto/x509); 1.26.9 закрывал
           # GO-2026-6603/6605/6607/6608/6610 (net/http, crypto/tls,
           # net/textproto), 1.26.5 — GO-2026-5856 и GO-2026-4970. Ниже не
           # опускать без проверки govulncheck.
-          go-version: "1.26.11"
+          go-version: "1.26.12"
           cache-dependency-path: go.sum
 
       - run: go build ./...
@@ -192,6 +194,13 @@ jobs:
       - name: проба фильтров списков в api-probe
         if: runner.os == 'Linux'
         run: .github/scripts/list_filter_probe_test.sh
+
+      - name: Контракты чтения API и MCP на локальных ответах
+        if: runner.os == 'Linux'
+        run: |
+          .github/scripts/api_probe_test.sh
+          .github/scripts/cloud_readonly_test.sh
+
 
       # Форматирование от ОС не зависит — проверяем один раз. gofmt молча
       # ничего не возвращает, поэтому непустой вывод и есть провал.
@@ -450,14 +459,18 @@ jobs:
         if: runner.os == 'Linux'
         run: .github/scripts/evo_wrapper_test.sh
 
+      - name: Проверка публичного результата configure
+        if: runner.os == 'Linux'
+        run: .github/scripts/configure_safe_test.sh
+
       # Форма ответа сервиса в публичном логе cloud-readonly (E5): JSON — ok,
-      # иное — warn, тело через redact.sed, без URL.
+      # иное — warn с классом ответа.
       - name: response_shape.sh на локальном сервере
         if: runner.os == 'Linux'
         run: .github/scripts/response_shape_test.sh
 
       # Форма ответа калькулятора в публичном логе api-probe (P50): ключи и
-      # единицы без цен, тело не JSON — одной строкой.
+      # типы полей, тело не JSON — одной строкой.
       - name: json_shape.sh на образцах
         if: runner.os == 'Linux'
         run: .github/scripts/json_shape_test.sh
@@ -669,7 +682,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
           cache-dependency-path: go.sum
       # Modules and strace before the trace: their downloads are no test's.
       - run: go mod download && go build ./... && go vet ./...
@@ -705,7 +718,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
           cache-dependency-path: go.sum
       - name: goreleaser snapshot
         id: build
@@ -775,7 +788,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
           cache-dependency-path: go.sum
 
       # Точнее путей — то, что видит агент: tools/list сервера evo mcp на

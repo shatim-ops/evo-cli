@@ -49,7 +49,7 @@ func (*productCloud) ListImages(context.Context, ...provision.ImageFilter) ([]*p
 // The reads of the preview (spec REQ-7) that cancelCloud has not: the
 // project's own images and the disk types are not in this fake.
 func (*productCloud) ListImagesInProject(context.Context, string) ([]*provision.Image, error) {
-	return nil, errNoPriceAPI
+	return nil, nil
 }
 func (*productCloud) ListDiskTypes(context.Context, string) ([]*provision.DiskType, error) {
 	return nil, errNoPriceAPI

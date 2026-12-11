@@ -501,6 +501,17 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[stri
 	for _, p := range schemaParams(t) {
 		params[p.Name] = p
 	}
+	paramOf := func(name string) (param, bool) {
+		if p, ok := params[name]; ok {
+			return p, true
+		}
+		if canon := tools.LegacyArgTarget(t.Name, name); canon != "" {
+			if p, ok := params[canon]; ok {
+				return p, true
+			}
+		}
+		return param{}, false
+	}
 	// A misspelt name in JSON is refused as one of --arg is; its types are
 	// checked below, by the tool's own check.
 	unknown := 0
@@ -512,7 +523,7 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[stri
 			delete(args, name) // null: as if not given
 			continue
 		}
-		if _, known := params[name]; !known {
+		if _, known := paramOf(name); !known {
 			unknown++
 		}
 	}
@@ -528,7 +539,7 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[stri
 			// a value, and a value may be a secret (Астра, #2256).
 			return nil, clerrors.New(clerrors.CodeUsage, i18n.Tf("--arg number %d: want name=value", "--arg номер %d: нужно имя=значение", i+1), "")
 		}
-		p, known := params[name]
+		p, known := paramOf(name)
 		if !known {
 			// What stands before the first "=" is a name only when the
 			// tool takes it: else it may be part of a value (a secret in
@@ -564,7 +575,8 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[stri
 	}
 	for name, v := range args {
 		if items, ok := v.([]any); ok {
-			if err := checkItems(params[name], items); err != nil {
+			p, _ := paramOf(name)
+			if err := checkItems(p, items); err != nil {
 				return nil, clerrors.New(clerrors.CodeUsage, i18n.Tf("argument %s: %v", "аргумент %s: %v", name, err), describeHint(t.Name))
 			}
 		}
@@ -971,6 +983,24 @@ func createPreview(name string, resp map[string]any) (confirm.Preview, bool) {
 		return confirm.Preview{}, false
 	}
 	p := engine.ShowCreatePreview(name, cp)
+	if name == "deploy" {
+		if upd, ok := resp["update"].(bool); ok {
+			val := i18n.T("no (creates a new VM)", "нет (создаст новую ВМ)")
+			if upd {
+				val = i18n.T("yes (existing VM)", "да (существующая ВМ)")
+			}
+			p.Lines = append(p.Lines, engine.ParamLabel("update")+": "+val)
+		}
+	}
+	if name == "deploy_apply" {
+		if planID, _ := resp["plan_id"].(string); planID != "" {
+			line := i18n.Tf("plan: %s", "план: %s", engine.PreviewText(planID))
+			if exp, _ := resp["expires_at"].(string); exp != "" {
+				line += i18n.Tf(" (expires %s)", " (действует до %s)", engine.PreviewText(exp))
+			}
+			p.Lines = append(p.Lines, line)
+		}
+	}
 	p.Lines = append(p.Lines, deployPortRuleLines(name, resp["port_rules"])...)
 	details := make(map[string]any, len(resp))
 	for k, v := range resp {

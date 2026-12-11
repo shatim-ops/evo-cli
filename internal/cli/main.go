@@ -863,6 +863,24 @@ func handleError(p *output.Printer, err error) {
 	}
 
 	if p.IsJSON() {
+		if st := provision.HTTPStatus(err); st != 0 && code != clerrors.ExitInterrupted {
+			enriched := make(map[string]any, len(details)+3)
+			for k, v := range details {
+				enriched[k] = v
+			}
+			if st == http.StatusForbidden {
+				if _, ok := enriched["access_denied"]; !ok {
+					enriched["access_denied"] = true
+				}
+				if _, ok := enriched["http_status"]; !ok {
+					enriched["http_status"] = st
+				}
+			}
+			if _, ok := enriched["_untrusted"]; !ok {
+				enriched["_untrusted"] = []string{"error"}
+			}
+			details = enriched
+		}
 		_ = p.JSONError(code, clerrors.Reason(err), message, hint, details)
 		return
 	}
@@ -1013,7 +1031,7 @@ RED OS images are refused (create a plain VM from them: evo vm create).`, `Со�
 deploy нужен Ubuntu или Debian: образы Astra Linux, Альт и РЕД ОС
 отклоняются (ВМ из них создаёт evo vm create).`),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			eng, err := buildEngine(map[string]any{})
+			eng, err := toolEngine(map[string]any{})
 			if err != nil {
 				return err
 			}

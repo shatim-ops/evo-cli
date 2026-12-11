@@ -187,6 +187,13 @@ func (s *Registry) planS3BucketCreate(ctx context.Context, args map[string]any) 
 	if err := bucketName(bucket); err != nil {
 		return nil, err
 	}
+	region, _, err := oneOfArgs(args, clierrors.New(clierrors.CodeUsage,
+		i18n.T("pass either s3_region or region, not both", "укажите либо s3_region, либо region, не оба сразу"),
+		i18n.T("Use s3_region (region is a compatibility alias).", "Используйте s3_region (region — алиас совместимости).")),
+		"s3_region", "region")
+	if err != nil {
+		return nil, err
+	}
 	cli, err := s.s3Client(ctx)
 	if err != nil {
 		return nil, err
@@ -203,7 +210,6 @@ func (s *Registry) planS3BucketCreate(ctx context.Context, args map[string]any) 
 	if slices.ContainsFunc(own, func(b s3.Bucket) bool { return b.Name == bucket }) {
 		return answered(s3BucketExists(bucket), false), nil
 	}
-	region := stringArg(args, "region")
 	preview, err := s.completePreview(ctx, nil, s3BucketPreview(bucket, region))
 	if err != nil {
 		return nil, err
