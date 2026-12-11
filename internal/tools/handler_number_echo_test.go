@@ -54,30 +54,34 @@ func checkHandlerNumberRefusals(t *testing.T) {
 	// 1-3: ca_deploy (port, min_instances, max_instances) — refused before any cloud call.
 	rNoCloud := New(nil)
 	for _, tc := range []struct {
-		label string
-		args  map[string]any
-		bad   []string
+		label   string
+		args    map[string]any
+		bad     []string
+		wantArg string
 	}{
-		{"ca_deploy.port out of range", map[string]any{"name": "app", "image": "nginx:1", "port": float64(canary)}, []string{canaryStr, canarySci}},
-		{"ca_deploy.port reserved", map[string]any{"name": "app", "image": "nginx:1", "port": float64(9091)}, []string{"port 9091", "порт 9091"}},
-		{"ca_deploy.min_instances", map[string]any{"name": "app", "image": "nginx:1", "min_instances": float64(canary), "max_instances": float64(1)}, []string{canaryStr, canarySci}},
-		{"ca_deploy.max_instances", map[string]any{"name": "app", "image": "nginx:1", "min_instances": float64(canary2), "max_instances": float64(canary)}, []string{canaryStr, canarySci, canary2S}},
+		{"ca_deploy.port out of range", map[string]any{"name": "app", "image": "nginx:1", "port": float64(canary)}, []string{canaryStr, canarySci}, ""},
+		{"ca_deploy.port reserved", map[string]any{"name": "app", "image": "nginx:1", "port": float64(9091)}, []string{"port 9091", "порт 9091"}, ""},
+		{"ca_deploy.min_instances", map[string]any{"name": "app", "image": "nginx:1", "min_instances": float64(canary), "max_instances": float64(1)}, []string{canaryStr, canarySci}, ""},
+		{"ca_deploy.max_instances", map[string]any{"name": "app", "image": "nginx:1", "min_instances": float64(canary2), "max_instances": float64(canary)}, []string{canaryStr, canarySci, canary2S}, ""},
 		// 4: deploy_plan.disk_gb
-		{"deploy_plan.disk_gb", map[string]any{"product": "app", "disk_gb": float64(-canary)}, []string{canaryStr, canarySci}},
+		{"deploy_plan.disk_gb", map[string]any{"product": "app", "disk_gb": float64(-canary)}, []string{canaryStr, canarySci}, "disk_gb"},
 		// 5: disk_create.size_gb
-		{"disk_create.size_gb over max", map[string]any{"name": "data", "size_gb": float64(canary)}, []string{canaryStr, canarySci}},
+		{"disk_create.size_gb over max", map[string]any{"name": "data", "size_gb": float64(canary)}, []string{canaryStr, canarySci}, ""},
 		// 6: disk_resize.size_gb (over max)
-		{"disk_resize.size_gb over max", map[string]any{"disk_id": "00000000-0000-4000-8000-000000000001", "size_gb": float64(canary)}, []string{canaryStr, canarySci}},
+		{"disk_resize.size_gb over max", map[string]any{"disk_id": "00000000-0000-4000-8000-000000000001", "size_gb": float64(canary)}, []string{canaryStr, canarySci}, ""},
 		// 13a: kafka_create.brokers negative
-		{"kafka_create.brokers negative", map[string]any{"name": "events", "brokers": float64(-canary)}, []string{canaryStr, canarySci}},
+		{"kafka_create.brokers negative", map[string]any{"name": "events", "brokers": float64(-canary)}, []string{canaryStr, canarySci}, ""},
 		// 21-22: redis_create.replicas, redis_create.shards
-		{"redis_create.replicas", map[string]any{"name": "cache", "replicas": float64(canary)}, []string{canaryStr, canarySci}},
-		{"redis_create.shards", map[string]any{"name": "cache", "shards": float64(canary)}, []string{canaryStr, canarySci}},
+		{"redis_create.replicas", map[string]any{"name": "cache", "replicas": float64(canary)}, []string{canaryStr, canarySci}, ""},
+		{"redis_create.shards", map[string]any{"name": "cache", "shards": float64(canary)}, []string{canaryStr, canarySci}, ""},
 		// stack_plan manifest.kafka.brokers
-		{"stack_plan.kafka.brokers", map[string]any{"manifest": map[string]any{"name": "app", "kafka": map[string]any{"brokers": float64(-canary)}}}, []string{canaryStr, canarySci}},
+		{"stack_plan.kafka.brokers", map[string]any{"manifest": map[string]any{"name": "app", "kafka": map[string]any{"brokers": float64(-canary)}}}, []string{canaryStr, canarySci}, "manifest.kafka.brokers"},
 	} {
 		m, text, isErr := callNamed(t, rNoCloud, strings.Split(tc.label, ".")[0], tc.args)
 		assertNoNumberEcho(t, tc.label, m, text, isErr, tc.bad...)
+		if tc.wantArg != "" && !strings.Contains(text, tc.wantArg) {
+			t.Errorf("%s: refusal must name %q: %s", tc.label, tc.wantArg, text)
+		}
 	}
 
 	// 16: logs.tail negative — refused in Engine.Logs before reading state or SSH.
@@ -87,7 +91,11 @@ func checkHandlerNumberRefusals(t *testing.T) {
 
 	// 6b: disk_resize.size_gb smaller than or equal to current disk size.
 	diskID := "00000000-0000-4000-8000-0000000000d1"
+	var diskMutating []string
 	fDisk := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			diskMutating = append(diskMutating, r.Method+" "+r.URL.Path)
+		}
 		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/disks/"+diskID) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(fmt.Sprintf(`{"id":%q,"name":"data","size":500,"state":"available"}`, diskID)))
@@ -103,8 +111,8 @@ func checkHandlerNumberRefusals(t *testing.T) {
 	if !strings.Contains(text, "size_gb") {
 		t.Errorf("disk_resize.size_gb equal: refusal must name size_gb: %s", text)
 	}
-	if _, posted := fDisk.posted(""); posted {
-		t.Errorf("disk_resize sent POST on USAGE refusal")
+	if len(diskMutating) != 0 {
+		t.Errorf("disk_resize sent mutating HTTP requests on USAGE refusal: %v", diskMutating)
 	}
 
 	// 7-12: k8s_plan, k8s_create, k8s_add_nodepool (cpu, ram_gb) + master_count.

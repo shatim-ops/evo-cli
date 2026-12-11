@@ -110,3 +110,150 @@ func TestCLI_DryRunWorksWhenIntentDirUnwritable(t *testing.T) {
 		})
 	}
 }
+
+// Network creates (dns record-create, vpc route-create, snat create) with
+// --dry-run must be pure read-only previews: zero files created on an empty
+// state directory (no create-*.lock), exit 0 with preview even when the intent
+// directory is unwritable, and zero cloud writes.
+func TestCLI_NetworkDryRunNoFilesAndWorksWhenIntentDirUnwritable(t *testing.T) {
+	cmds := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "dns record-create",
+			args: []string{"dns", "record-create", parityVM, "www", "--type", "public", "--record-type", "a", "--value", "192.0.2.10"},
+		},
+		{
+			name: "vpc route-create",
+			args: []string{"vpc", "route-create", parityVM, "--subnet", "192.0.2.0/24", "--next-hop-vm-id", parityVM, "--next-hop-interface-id", parityNIC},
+		},
+		{
+			name: "snat create",
+			args: []string{"snat", "create", "nat-dryrun", "--zone", pvZone},
+		},
+	}
+
+	dirSnapshot := func(t *testing.T, root string) []string {
+		t.Helper()
+		var files []string
+		err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if path == root {
+				return nil
+			}
+			rel, _ := filepath.Rel(root, path)
+			files = append(files, rel)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return files
+	}
+
+	for _, cmd := range cmds {
+		t.Run(cmd.name+"/empty_state_dir", func(t *testing.T) {
+			w, fake := withJSONWorld(t)
+			// Remove intents dir if fixture created one, record exact snapshot before --dry-run.
+			_ = os.RemoveAll(intent.Dir(w.dir))
+			before := dirSnapshot(t, w.dir)
+
+			fake.reset()
+			newProcess()
+			dryArgs := append([]string{"--json", "--dry-run"}, cmd.args...)
+			code, stdout, stderr := runCLI(t, "", dryArgs...)
+			if code != 0 {
+				t.Fatalf("--dry-run exit code = %d, want 0 (stdout=%s stderr=%s)", code, stdout, stderr)
+			}
+			var preview map[string]any
+			if err := json.Unmarshal([]byte(stdout), &preview); err != nil {
+				t.Fatalf("--dry-run stdout is not valid JSON: %v (stdout=%s)", err, stdout)
+			}
+			if preview["status"] != "dry_run" || preview["preview"] == nil {
+				t.Errorf("--dry-run expected status=dry_run with preview, got: %s", stdout)
+			}
+			if writes := fake.takeWrites(); len(writes) != 0 {
+				t.Errorf("--dry-run sent %d cloud writes, want 0 (%v)", len(writes), writes)
+			}
+			after := dirSnapshot(t, w.dir)
+			if len(after) != len(before) {
+				t.Errorf("--dry-run created files on disk: before=%v after=%v", before, after)
+			}
+		})
+
+		for _, unwritable := range []struct {
+			name  string
+			setup func(t *testing.T, root string)
+		}{
+			{
+				name: "intents_is_file",
+				setup: func(t *testing.T, root string) {
+					t.Helper()
+					dir := intent.Dir(root)
+					_ = os.RemoveAll(dir)
+					if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(dir, []byte("block"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "intents_readonly",
+				setup: func(t *testing.T, root string) {
+					t.Helper()
+					if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+						t.Skip("POSIX read-only dir check")
+					}
+					dir := intent.Dir(root)
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(dir, 0o500); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+				},
+			},
+		} {
+			t.Run(cmd.name+"/"+unwritable.name, func(t *testing.T) {
+				w, fake := withJSONWorld(t)
+				unwritable.setup(t, w.dir)
+
+				fake.reset()
+				newProcess()
+				dryArgs := append([]string{"--json", "--dry-run"}, cmd.args...)
+				code, stdout, stderr := runCLI(t, "", dryArgs...)
+				if code != 0 {
+					t.Fatalf("--dry-run exit code = %d, want 0 (stdout=%s stderr=%s)", code, stdout, stderr)
+				}
+				var preview map[string]any
+				if err := json.Unmarshal([]byte(stdout), &preview); err != nil {
+					t.Fatalf("--dry-run stdout is not valid JSON: %v (stdout=%s)", err, stdout)
+				}
+				if preview["status"] != "dry_run" || preview["preview"] == nil {
+					t.Errorf("--dry-run expected status=dry_run with preview, got: %s", stdout)
+				}
+				if writes := fake.takeWrites(); len(writes) != 0 {
+					t.Errorf("--dry-run sent %d cloud writes, want 0 (%v)", len(writes), writes)
+				}
+
+				// Without --dry-run, network create still refuses with CONFIG_INVALID (exit 2) and 0 cloud writes.
+				fake.reset()
+				newProcess()
+				realArgs := append([]string{"--json"}, cmd.args...)
+				code, stdout, stderr = runCLI(t, "", realArgs...)
+				if code != 2 {
+					t.Fatalf("without --dry-run exit code = %d, want 2 (stdout=%s stderr=%s)", code, stdout, stderr)
+				}
+				if writes := fake.takeWrites(); len(writes) != 0 {
+					t.Errorf("without --dry-run sent %d cloud writes, want 0 (%v)", len(writes), writes)
+				}
+			})
+		}
+	}
+}

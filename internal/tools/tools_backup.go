@@ -7,6 +7,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -18,7 +19,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
-
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -467,7 +468,7 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 	if err != nil {
 		return nil, err
 	}
-	// The backups of the source, read once: the repeat and the preview.
+	// The backups of the source, read once for preview and pre-create check.
 	ofSource := func(ctx context.Context) ([]map[string]any, error) {
 		all, err := api.ListBackups(ctx, eng.Config.ProjectID)
 		if err != nil {
@@ -475,12 +476,42 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 		}
 		out := make([]map[string]any, 0, len(all))
 		for _, b := range all {
-			if row := backupRow(b); row["resource_id"] == src.id {
+			if row := backupRow(b); classifyBackupSource(row, src.kind, src.id) == backupSourceExact {
 				out = append(out, map[string]any{"id": row["id"], "name": row["name"], "status": row["state"],
 					"created_at": row["created_at"], "size_mb": row["size_mb"]})
 			}
 		}
 		return out, nil
+	}
+	// Strict post-send reconciliation shared with doctor: requires exact source
+	// (canonical resource_id + resource_type), uniqueness (no duplicate or
+	// unknown-source same-name rows), and a usable non-blank backup id.
+	recoverSource := func(ctx context.Context) ([]map[string]any, error) {
+		all, err := api.ListBackups(ctx, eng.Config.ProjectID)
+		if err != nil {
+			return nil, err
+		}
+		rows := make([]map[string]any, 0, len(all))
+		for _, b := range all {
+			rows = append(rows, backupRow(b))
+		}
+		match := matchBackupCreateRows(rows, name, src.kind, src.id)
+		if match.total() == 0 {
+			return nil, nil
+		}
+		if match.total() > 1 {
+			return nil, errors.New(i18n.T("multiple matching backups", "найдено несколько подходящих копий"))
+		}
+		if len(match.exact) != 1 || len(match.unknown) > 0 {
+			return nil, errors.New(i18n.T("backup source details are incomplete", "данные источника резервной копии неполные"))
+		}
+		row := match.exact[0]
+		rid := strings.TrimSpace(stringArg(row, "id"))
+		if rid == "" {
+			return nil, errors.New(i18n.T("backup has no usable id", "у резервной копии нет пригодного id"))
+		}
+		return []map[string]any{{"id": rid, "name": row["name"], "status": row["state"],
+			"created_at": row["created_at"], "size_mb": row["size_mb"]}}, nil
 	}
 	kept, err := ofSource(ctx)
 	if err != nil {
@@ -515,12 +546,12 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 	}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		b, err := api.CreateBackup(ctx, req)
-		id, _ := b["id"].(string)
+		id := strings.TrimSpace(stringArg(b, "id"))
 		if err != nil || id == "" {
 			if err == nil {
 				err = noID("backup")
 			}
-			text, isErr := lostCreate(ctx, "backup_create", ofSource, i18n.T("backup", "резервная копия"), name,
+			text, isErr := lostCreate(ctx, "backup_create", recoverSource, i18n.T("backup", "резервная копия"), name,
 				map[string]any{"name": name, "resource_id": src.id}, "backup_get backup_id",
 				fmt.Errorf(i18n.T("create backup: %w", "создание копии: %w"), err))
 			return backupFoundNext(text), isErr
@@ -538,6 +569,68 @@ func backupKindWord(kind string) string {
 		return i18n.T("disk", "диска")
 	}
 	return i18n.T("VM", "ВМ")
+}
+
+type backupSourceMatch int
+
+const (
+	backupSourceDifferent backupSourceMatch = iota
+	backupSourceUnknown
+	backupSourceExact
+)
+
+// classifyBackupSource checks whether a backup_list row belongs to the source
+// (wantType + canonical wantID). Missing resource_id or resource_type is
+// classified as unknown rather than different so ambiguous rows are never
+// silently discarded.
+func classifyBackupSource(row map[string]any, wantType, wantID string) backupSourceMatch {
+	wantID = projectscope.Canonical(wantID)
+	wantType = strings.TrimSpace(wantType)
+	if wantType == "" || wantID == "" {
+		return backupSourceUnknown
+	}
+	gotID := projectscope.Canonical(stringArg(row, "resource_id"))
+	gotType := strings.TrimSpace(stringArg(row, "resource_type"))
+	if (gotID != "" && gotID != wantID) || (gotType != "" && gotType != wantType) {
+		return backupSourceDifferent
+	}
+	if gotID == "" || gotType == "" {
+		return backupSourceUnknown
+	}
+	return backupSourceExact
+}
+
+type backupCreateMatch struct {
+	exact   []map[string]any
+	unknown []map[string]any
+	ids     []string
+}
+
+func (m backupCreateMatch) total() int { return len(m.exact) + len(m.unknown) }
+
+// matchBackupCreateRows evaluates live backup rows for name against the
+// expected source (wantType, wantID). Shared by direct backup_create recovery
+// and doctor (#2517).
+func matchBackupCreateRows(rows []map[string]any, name, wantType, wantID string) backupCreateMatch {
+	var out backupCreateMatch
+	for _, row := range rows {
+		rowState := firstNonEmptyStr(stringArg(row, "status"), stringArg(row, "state"))
+		if statusGone(rowState) || stringArg(row, "name") != name {
+			continue
+		}
+		switch classifyBackupSource(row, wantType, wantID) {
+		case backupSourceDifferent:
+			continue
+		case backupSourceExact:
+			out.exact = append(out.exact, row)
+		case backupSourceUnknown:
+			out.unknown = append(out.unknown, row)
+		}
+		if id := strings.TrimSpace(stringArg(row, "id")); id != "" {
+			out.ids = append(out.ids, quoteCloud(id))
+		}
+	}
+	return out
 }
 
 // backupOfTheName is the answer when a backup of the source has the name
@@ -945,6 +1038,12 @@ func (s *Registry) backupRestored(ctx context.Context, eng *engine.Engine, args 
 		ids := make([]any, 0, len(found))
 		for _, d := range found {
 			ids = append(ids, d["id"])
+		}
+		if sent != nil {
+			ans["disk_ids"] = ids
+			ans["warning"] = i18n.Tf("Two or more disks are named %s: evo does not choose which the restore made. Ask the person which one is theirs. The same call again sends no second restore: it asks the person first.",
+				"Дисков с именем %s два или больше: какой из них сделало восстановление, evo не выбирает. Спросите человека, какой из них его. Тот же вызов ещё раз второе восстановление не отправит: сначала спросит человека.", quoteCloud(name))
+			return errAnswer(sent, ans), true
 		}
 		ans["status"], ans["disk_ids"] = "restoring", ids
 		ans["note"] = i18n.Tf("Two or more disks are named %s: evo does not choose which the restore made. Ask the person which one is theirs.",

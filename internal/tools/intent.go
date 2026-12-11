@@ -1664,7 +1664,7 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 			continue
 		}
 		if !isCreate || wantedID != "" {
-			if id == wantedID {
+			if projectscope.Canonical(id) == projectscope.Canonical(wantedID) {
 				matches, listed, listedName = 1, id, name
 				break
 			}
@@ -1726,42 +1726,44 @@ func checkBackupCreateList(ctx context.Context, r *Registry, in intent.Intent) (
 		return "", false, ""
 	}
 	items, _ := m["backups"].([]any)
-	matches := 0
-	listed := ""
-	listedState := ""
-	var ids []string
+	wantType := backupSourceTypeForArg(targetArg)
+	if wantType == "" || projectscope.Canonical(targetID) == "" {
+		return "", false, ""
+	}
+	rows := make([]map[string]any, 0, len(items))
 	for _, it := range items {
-		o, _ := it.(map[string]any)
-		rowState := firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))
-		if statusGone(rowState) || !backupRowMatchesTarget(o, targetArg, targetID) {
-			continue
-		}
-		if stringArg(o, "name") != in.Name {
-			continue
-		}
-		matches++
-		listed = stringArg(o, "id")
-		listedState = rowState
-		if listed != "" {
-			ids = append(ids, quoteCloud(listed))
+		if o, ok := it.(map[string]any); ok {
+			rows = append(rows, o)
 		}
 	}
-	idPart := ""
-	if listed != "" {
-		idPart = i18n.Tf(" (id %s)", " (id %s)", quoteCloud(listed))
-	}
+	match := matchBackupCreateRows(rows, in.Name, wantType, targetID)
 	switch {
-	case matches > 1:
+	case match.total() > 1:
 		detail := i18n.Tf("the name %s is ambiguous (%d matches). The record remains open.",
-			"имя %s неоднозначно (совпадений: %d). Запись остаётся открытой.", quoteCloud(in.Name), matches)
-		if len(ids) != 0 {
-			detail += i18n.T(" Matching IDs: ", " ID совпадений: ") + strings.Join(ids, ", ")
+			"имя %s неоднозначно (совпадений: %d). Запись остаётся открытой.", quoteCloud(in.Name), match.total())
+		if len(match.ids) != 0 {
+			detail += i18n.T(" Matching IDs: ", " ID совпадений: ") + strings.Join(match.ids, ", ")
 		}
 		return detail, false, ""
-	case matches == 1 && strings.ToLower(strings.TrimSpace(listedState)) == "created" && listed != "":
-		return i18n.Tf("backup_list lists %s%s: the create took effect; the record is closed",
-			"backup_list показывает %s%s: создание прошло; запись закрыта", quoteCloud(in.Name), idPart), true, listed
-	case matches == 1:
+	case len(match.exact) == 0 && len(match.unknown) > 0:
+		return i18n.Tf("backup_list lists %s without complete source details (resource_id/resource_type). The record remains open.",
+			"backup_list показывает %s без полных данных источника (resource_id/resource_type). Запись остаётся открытой.", quoteCloud(in.Name)), false, ""
+	case len(match.exact) == 1:
+		row := match.exact[0]
+		listed := strings.TrimSpace(stringArg(row, "id"))
+		listedState := firstNonEmptyStr(stringArg(row, "status"), stringArg(row, "state"))
+		idPart := ""
+		if listed != "" {
+			idPart = i18n.Tf(" (id %s)", " (id %s)", quoteCloud(listed))
+		}
+		if listed == "" {
+			return i18n.Tf("backup_list lists %s without a usable backup ID. The record remains open.",
+				"backup_list показывает %s без пригодного ID резервной копии. Запись остаётся открытой.", quoteCloud(in.Name)), false, ""
+		}
+		if strings.ToLower(strings.TrimSpace(listedState)) == "created" {
+			return i18n.Tf("backup_list lists %s%s: the create took effect; the record is closed",
+				"backup_list показывает %s%s: создание прошло; запись закрыта", quoteCloud(in.Name), idPart), true, listed
+		}
 		st := strings.TrimSpace(listedState)
 		switch strings.ToLower(st) {
 		case "creating", "updating":
@@ -1780,26 +1782,15 @@ func checkBackupCreateList(ctx context.Context, r *Registry, in intent.Intent) (
 		"в backup_list пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", quoteCloud(in.Name), quoteCloud(in.Tool)), false, ""
 }
 
-// backupRowMatchesTarget reports whether a backup_list row belongs to the
-// source resource recorded on a backup_create intent (vm_id or disk_id).
-// Both resource_id and resource_type must match (#2517).
-func backupRowMatchesTarget(row map[string]any, targetArg, targetID string) bool {
-	if targetID == "" {
-		return false
-	}
-	wantType := ""
+func backupSourceTypeForArg(targetArg string) string {
 	switch targetArg {
 	case "disk_id":
-		wantType = "disk"
+		return "disk"
 	case "vm_id":
-		wantType = "virtual_machine"
+		return "virtual_machine"
 	default:
-		return false
+		return ""
 	}
-	if stringArg(row, "resource_id") != targetID {
-		return false
-	}
-	return stringArg(row, "resource_type") == wantType
 }
 
 // listToolOf is the read that names what tool may have made: <service>_list

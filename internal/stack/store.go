@@ -189,6 +189,14 @@ type Step struct {
 	// VMRequest identifies the VM create whose reply may have been lost.
 	VMRequest string `json:"vm_request,omitempty"`
 	Attempts  int    `json:"attempts,omitempty"` // create retries used (transient-error tolerance)
+	// ReadAttempts counts retries of pre-write read failures before any write
+	// left the client, kept separate from Attempts so MayHaveCreated stays false.
+	ReadAttempts int `json:"read_attempts,omitempty"`
+	// WriteSent marks that at least one write request left the client for this step.
+	WriteSent bool `json:"write_sent,omitempty"`
+	// UnknownOutcome marks a sent write whose outcome is unknown (e.g. 408, 5xx,
+	// dropped connection); subsequent polls only read/reconcile without re-POSTing.
+	UnknownOutcome bool `json:"unknown_outcome,omitempty"`
 	// Missing counts the cranks that did not find the step's resource by
 	// its id while the step waits, since MissingSince, the first of them; a
 	// read that finds it resets both. A read right after a create may lag,
@@ -362,9 +370,9 @@ func FindResourcefulJobs(name, excludeID string, admit ...func(string) bool) []O
 }
 
 // MayHaveCreated reports whether the step may have made its resource: it
-// started, was interrupted mid-create, or used an attempt.
+// started a write, was interrupted mid-create, or used a write attempt.
 func (st *Step) MayHaveCreated() bool {
-	if st.Interrupted || st.Attempts > 0 || st.OpID != "" {
+	if st.Interrupted || st.WriteSent || st.UnknownOutcome || st.Attempts > 0 || st.OpID != "" {
 		return true
 	}
 	switch st.Status {

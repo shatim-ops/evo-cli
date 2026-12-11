@@ -6,6 +6,7 @@ package output
 
 import (
 	"bytes"
+	"encoding/json"
 	"testing"
 )
 
@@ -36,5 +37,62 @@ func TestJSONError_NoHintOmitted(t *testing.T) {
 	want := `{"error":{"code":4,"reason":"NOT_FOUND","message":"dns_zones: not found"}}` + "\n"
 	if stderr.String() != want {
 		t.Errorf("got %q, want %q", stderr.String(), want)
+	}
+}
+
+func TestJSONError_UntrustedMapsErrorToMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		details  map[string]any
+		wantList []string
+	}{
+		{
+			name:     "[]any with error and hint adds message",
+			details:  map[string]any{"_untrusted": []any{"error", "hint"}},
+			wantList: []string{"error", "message", "hint"},
+		},
+		{
+			name:     "[]string with error adds message",
+			details:  map[string]any{"_untrusted": []string{"error"}},
+			wantList: []string{"error", "message"},
+		},
+		{
+			name:     "already containing message does not duplicate",
+			details:  map[string]any{"_untrusted": []string{"error", "message", "hint"}},
+			wantList: []string{"error", "message", "hint"},
+		},
+		{
+			name:     "without error leaves _untrusted unchanged",
+			details:  map[string]any{"_untrusted": []any{"log", "output"}},
+			wantList: []string{"log", "output"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			p := NewWithWriters(&bytes.Buffer{}, &stderr, ModeJSON, false)
+			if err := p.JSONError(5, "API_ERROR", "cloud text", "cloud hint", tc.details); err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				Error struct {
+					Message string `json:"message"`
+					Hint    string `json:"hint"`
+					Details struct {
+						Untrusted []string `json:"_untrusted"`
+					} `json:"details"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(stderr.Bytes(), &got); err != nil {
+				t.Fatalf("decode: %v (%s)", err, stderr.String())
+			}
+			if len(got.Error.Details.Untrusted) != len(tc.wantList) {
+				t.Fatalf("_untrusted = %v, want %v", got.Error.Details.Untrusted, tc.wantList)
+			}
+			for i := range tc.wantList {
+				if got.Error.Details.Untrusted[i] != tc.wantList[i] {
+					t.Errorf("_untrusted[%d] = %q, want %q (%v)", i, got.Error.Details.Untrusted[i], tc.wantList[i], got.Error.Details.Untrusted)
+				}
+			}
+		})
 	}
 }

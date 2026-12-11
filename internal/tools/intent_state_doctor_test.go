@@ -721,14 +721,16 @@ func TestIntentState_ContainerSamePIDReceiptNotStuckInFlight(t *testing.T) {
 				return
 			}
 
-			reboots := 0
+			var mutating []string
 			rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				rec := httptest.NewRecorder()
+				if req.Method != http.MethodGet && req.Method != http.MethodHead && req.Method != http.MethodOptions {
+					mutating = append(mutating, req.Method+" "+req.URL.Path)
+				}
 				switch {
 				case req.Method == http.MethodGet && req.URL.Path == "/api/v1/vms/"+vmID:
 					_, _ = rec.WriteString(`{"id":"` + vmID + `","name":"web","state":"running","project_id":"` + raProject + `"}`)
 				case req.Method == http.MethodPost && strings.Contains(req.URL.Path, "/vms/"+vmID):
-					reboots++
 					rec.WriteHeader(http.StatusOK)
 					_, _ = rec.WriteString(`{}`)
 				default:
@@ -755,10 +757,16 @@ func TestIntentState_ContainerSamePIDReceiptNotStuckInFlight(t *testing.T) {
 
 			m, text, _ := callNamed(t, r, "vm_reboot", map[string]any{"vm_id": vmID, "confirmed": true})
 			if m["status"] != "confirmation_required" {
-				t.Fatalf("want confirmation_required (not going_on), got: %s", text)
+				t.Fatalf("want confirmation_required, got: %s", text)
 			}
-			if reboots != 0 {
-				t.Errorf("retry sent %d reboot writes, want 0", reboots)
+			if m["going_on"] != nil {
+				t.Errorf("reused PID must NOT be treated as going_on, got: %s", text)
+			}
+			if m["interrupted"] == nil {
+				t.Errorf("reused PID must report interrupted call details, got: %s", text)
+			}
+			if len(mutating) != 0 {
+				t.Errorf("retry sent mutating writes %v, want 0", mutating)
 			}
 		})
 	}

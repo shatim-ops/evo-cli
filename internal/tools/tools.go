@@ -83,7 +83,7 @@ func (s *Registry) registerTools() {
 				"cidr":         cidrProp("Default 0.0.0.0/0 (internet, SG)"),
 				"disk_size":    atLeast(0, intProp("GB")),
 				"subnet_id":    strProp("UUID or name"),
-				"no_public_ip": boolProp("Private VM (no IP)."),
+				"no_public_ip": boolProp("No public IP."),
 				"confirmed":    confirmedProp(),
 				"wait":         boolProp(waitDesc),
 				continuedVMArg: uuidProp(continuedVMDesc),

@@ -40,6 +40,52 @@ func TestEngineError_CarriesTheAnswersUntrustedFields(t *testing.T) {
 	}
 }
 
+func TestCLI_JSONError_UntrustedMatchesErrorMessageField(t *testing.T) {
+	// MCP tool error JSON uses "error" and "hint" and marks both in _untrusted.
+	// CLI JSON error envelopes name the field error.message, so
+	// error.details._untrusted must include "message" (and keep "error" for
+	// 1.x compatibility) on both toolError and withAnswerDetails paths.
+	mcpAnswer := `{"status":"error","reason":"API_ERROR","error":"cloud says fail","hint":"check quota","_untrusted":["error","hint"]}`
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"toolError path", toolError(mcpAnswer, callHints("pg_create"))},
+		{"withAnswerDetails path", withAnswerDetails(clerrors.New(clerrors.CodeAPIError, "cloud says fail", "check quota"), mcpAnswer, "deploy")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var errBuf bytes.Buffer
+			handleError(output.NewWithWriter(&errBuf, output.ModeJSON, false), tc.err)
+			got, ok := errorEnvelope(errBuf.String())
+			if !ok {
+				t.Fatalf("not a JSON error envelope: %s", errBuf.String())
+			}
+			if !strings.Contains(got.Message, "cloud says fail") || got.Hint != "check quota" {
+				t.Fatalf("unexpected envelope fields: %+v", got)
+			}
+			marked, _ := got.Details["_untrusted"].([]any)
+			has := func(field string) bool {
+				for _, v := range marked {
+					if s, _ := v.(string); s == field {
+						return true
+					}
+				}
+				return false
+			}
+			if !has("message") || !has("error") || !has("hint") {
+				t.Errorf("_untrusted = %v, want message, error, and hint (raw=%s)", marked, errBuf.String())
+			}
+			if _, dup := got.Details["error"]; dup {
+				t.Errorf("details must not duplicate top-level error field: %v", got.Details)
+			}
+			if _, dup := got.Details["hint"]; dup {
+				t.Errorf("details must not duplicate top-level hint field: %v", got.Details)
+			}
+		})
+	}
+}
+
 func TestPartialVMDetailsPreserveUncodedError(t *testing.T) {
 	for _, tool := range []string{"deploy", "destroy"} {
 		t.Run(tool, func(t *testing.T) {

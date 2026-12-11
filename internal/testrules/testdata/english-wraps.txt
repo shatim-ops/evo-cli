@@ -175,7 +175,6 @@ internal/tools	image_metadata must be an array of field objects: %w
 internal/tools	import certificate: %w
 internal/tools	invalid content_base64: %w
 internal/tools	invalid manifest: %w
-internal/tools	invalid manifest: %w
 internal/tools	issue certificate: %w
 internal/tools	kube token exchange: %w
 internal/tools	list S3 buckets: %w

@@ -437,12 +437,16 @@ func notWritten(dir string, err error) error {
 			"Сделайте каталог %s доступным для записи (evo хранит там, что мог оставить в облаке прерванный вызов) и повторите вызов.", filepath.Dir(dir)), err)
 }
 
-// CheckWritable verifies that dir (or its nearest existing ancestor when dir
-// does not exist yet) is a writable directory, without creating dir or leaving
-// files behind. Used before asking for consent so a call that cannot record
-// its intent is refused before the question (#2517).
+// CheckWritable verifies that dir can accept intent records without creating
+// dir or leaving files behind. When dir already exists, it probes creating and
+// removing a file inside dir. When dir does not exist yet, it probes creating
+// a temporary subdirectory in the nearest existing ancestor and a file inside
+// that subdirectory — matching both subdirectory-creation and file-creation
+// rights (distinct on Windows: FILE_ADD_SUBDIRECTORY vs FILE_ADD_FILE). Used
+// before asking for consent so a call that cannot record its intent is refused
+// before the question (#2517).
 func CheckWritable(dir string) error {
-	probeDir, err := existingParentDir(dir)
+	probeDir, exists, err := existingParentDir(dir)
 	if err != nil {
 		return notWritten(dir, err)
 	}
@@ -456,14 +460,67 @@ func CheckWritable(dir string) error {
 		return notWritten(dir, err)
 	}
 	defer root.Close()
-	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return notWritten(dir, err)
-	}
-	if err := finishProbe(f.Close, func() error { return root.Remove(name) }); err != nil {
+	if err := probeWritable(exists, name, rootProbeOps(root)); err != nil {
 		return notWritten(dir, err)
 	}
 	return nil
+}
+
+type probeOps struct {
+	createFile  func(name string) (func() error, error)
+	removeEntry func(name string) error
+	mkdir       func(name string) error
+	openSubdir  func(name string) (probeOps, func() error, error)
+}
+
+func rootProbeOps(root *os.Root) probeOps {
+	return probeOps{
+		createFile: func(name string) (func() error, error) {
+			f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err != nil {
+				return nil, err
+			}
+			return f.Close, nil
+		},
+		removeEntry: root.Remove,
+		mkdir: func(name string) error {
+			return root.Mkdir(name, 0o700)
+		},
+		openSubdir: func(name string) (probeOps, func() error, error) {
+			sub, err := root.OpenRoot(name)
+			if err != nil {
+				return probeOps{}, nil, err
+			}
+			return rootProbeOps(sub), sub.Close, nil
+		},
+	}
+}
+
+func probeWritable(exists bool, name string, ops probeOps) error {
+	if exists {
+		closeFile, err := ops.createFile(name)
+		if err != nil {
+			return err
+		}
+		return finishProbe(closeFile, func() error { return ops.removeEntry(name) })
+	}
+	if err := ops.mkdir(name); err != nil {
+		return err
+	}
+	subOps, closeSub, err := ops.openSubdir(name)
+	if err != nil {
+		cleanupErr := finishProbe(func() error { return nil }, func() error { return ops.removeEntry(name) })
+		return errors.Join(err, cleanupErr)
+	}
+	fileName := name + "-file"
+	var fileErr error
+	if closeFile, cerr := subOps.createFile(fileName); cerr != nil {
+		fileErr = cerr
+	} else {
+		fileErr = finishProbe(closeFile, func() error { return subOps.removeEntry(fileName) })
+	}
+	dirErr := finishProbe(closeSub, func() error { return ops.removeEntry(name) })
+	return errors.Join(fileErr, dirErr)
 }
 
 func finishProbe(closeFile, removeFile func() error) error {
@@ -473,33 +530,34 @@ func finishProbe(closeFile, removeFile func() error) error {
 		if retryErr := removeFile(); retryErr == nil {
 			removeErr = nil
 		} else {
-			removeErr = retryErr
+			removeErr = errors.Join(removeErr, retryErr)
 		}
 	}
 	return errors.Join(closeErr, removeErr)
 }
 
-func existingParentDir(dir string) (string, error) {
-	cur := filepath.Clean(dir)
+func existingParentDir(dir string) (string, bool, error) {
+	clean := filepath.Clean(dir)
+	cur := clean
 	for {
 		info, err := os.Lstat(cur)
 		if err == nil {
 			if info.IsDir() {
-				return cur, nil
+				return cur, cur == clean, nil
 			}
 			if info.Mode()&os.ModeSymlink != 0 {
 				if target, serr := os.Stat(cur); serr == nil && target.IsDir() {
-					return cur, nil
+					return cur, cur == clean, nil
 				}
 			}
-			return "", errors.New(i18n.T("not a directory", "не каталог"))
+			return "", false, errors.New(i18n.T("not a directory", "не каталог"))
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return "", err
+			return "", false, err
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return "", err
+			return "", false, err
 		}
 		cur = parent
 	}

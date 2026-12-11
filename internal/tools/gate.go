@@ -61,11 +61,24 @@ func answered(text string, isErr bool) *Plan {
 // the question.
 type Planner func(ctx context.Context, args map[string]any) (*Plan, error)
 
+type stepExecKey struct{}
+
+// stepExecTracker lets stack advance tell a failure inside a tool's read-only
+// planner apart from a failure after Execute was entered.
+type stepExecTracker struct {
+	usedGate bool
+	executed bool
+}
+
 // gated is the handler of tool name on its planner: the plan first, then
 // the question when this call needs consent (NeedsConsent), then the
 // execution.
 func (r *Registry) gated(name string, plan Planner) Handler {
 	return func(ctx context.Context, args map[string]any) (string, bool) {
+		tr, _ := ctx.Value(stepExecKey{}).(*stepExecTracker)
+		if tr != nil {
+			tr.usedGate = true
+		}
 		p, err := plan(ctx, args)
 		if err != nil {
 			return errResult(err), true
@@ -89,6 +102,9 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		}
 		if context.Cause(ctx) == errDeleteDeadline {
 			return errResult(errDeleteDeadline), true
+		}
+		if tr != nil {
+			tr.executed = true
 		}
 		text, isErr := p.Execute(ctx)
 		if isErr && context.Cause(ctx) == errDeleteDeadline && callSent(ctx) {
@@ -153,6 +169,12 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 	return execute()
 }
 
+// isDryRun reports whether ctx belongs to a CLI --dry-run preview call.
+func isDryRun(ctx context.Context) bool {
+	c := callerOf(ctx)
+	return c != nil && c.DryRun
+}
+
 // intended is the handler of a tool that takes consent, under its intent:
 // a call with confirmed=true that needs consent writes it before the
 // handler runs — whether the handler gates on a planner (gated) or reads
@@ -197,10 +219,11 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 			delete(args, "retry_confirmation")
 		}
 		confirmed, _ := args["confirmed"].(bool)
+		dryRun := !confirmed && isDryRun(ctx)
 		var decision string
 		var guarded bool
 		var reservation *networkReservation
-		if networkCreate(t.Name) && r.newEngine != nil {
+		if networkCreate(t.Name) && r.newEngine != nil && !dryRun {
 			var err error
 			reservation, err = r.reserveNetwork(ctx, t.Name, args)
 			if err != nil {
@@ -209,7 +232,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 			defer reservation.release()
 			decision = reservation.review(ctx, r, args, token, confirmed, next)
 			guarded = true
-		} else {
+		} else if !dryRun {
 			decision, guarded = r.retryByID(ctx, t, args, token, confirmed, next)
 		}
 		if decision != "" {
@@ -217,7 +240,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		}
 		// The same create before was taken and goes on: its progress is
 		// read, with or without consent, and no second create is sent.
-		if reservation == nil {
+		if reservation == nil && !dryRun {
 			if text, isErr, ok := r.repeatOfMade(ctx, t.Name, args); ok {
 				return text, isErr
 			}
@@ -229,7 +252,9 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 					return errResult(err), true
 				}
 			}
-			r.settleHeld(ctx, t.Name, args, text)
+			if !dryRun {
+				r.settleHeld(ctx, t.Name, args, text)
+			}
 			if !guarded {
 				text = r.questionNamesTheCut(ctx, t.Name, args, text)
 			}
