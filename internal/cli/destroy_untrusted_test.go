@@ -954,3 +954,249 @@ func TestVMDeleteUntrusted_ReleaseIPClosedPortsCLIMCPAndHuman(t *testing.T) {
 		})
 	}
 }
+
+// TestDestroyPreview_JSONSummaryOmitsCloudValuesAndHumanKeepsThem verifies that
+// `evo destroy --json` (both confirmation_required without --yes and --dry-run)
+// does not place cloud VM name, UUID, or zone in unmarked preview.summary while
+// keeping them in marked preview.details.resources, and that human RU/EN output
+// still shows VM name, UUID, and zone before the confirmation prompt.
+func TestDestroyPreview_JSONSummaryOmitsCloudValuesAndHumanKeepsThem(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	const (
+		vmID     = "22222222-2222-4222-8222-222222222222"
+		vmName   = "qa-vm-web-2925"
+		zoneName = "ru.AZ-2"
+	)
+
+	installCloud := func(t *testing.T, cloud *cliDestroyUntrustedCloud) parityWorld {
+		t.Helper()
+		w := withParityWorld(t)
+		base := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := base(o)
+			if err != nil {
+				return nil, err
+			}
+			e.Cloud = cloud
+			return e, nil
+		}
+		t.Cleanup(func() { toolEngine = base })
+		return w
+	}
+
+	writeState := func(t *testing.T, dir string) {
+		t.Helper()
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID:        "deployment",
+			VMID:      vmID,
+			VMName:    vmName,
+			Region:    "az-2",
+			ZoneName:  zoneName,
+			ProjectID: pvProject,
+			Status:    "running",
+		})
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantCode int
+		wantStat string
+	}{
+		{
+			name:     "confirm_json_no_yes",
+			args:     []string{"destroy", "--json"},
+			wantCode: clerrors.ExitConfirmationRequired,
+			wantStat: "confirmation_required",
+		},
+		{
+			name:     "dry_run_json",
+			args:     []string{"destroy", "--dry-run", "--json"},
+			wantCode: 0,
+			wantStat: "dry_run",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := &cliDestroyUntrustedCloud{
+				vm: &provision.VM{ID: vmID, Name: vmName, Status: "running"},
+			}
+			w := installCloud(t, cloud)
+			writeState(t, w.dir)
+
+			code, out, errOut := runCLI(t, "", tc.args...)
+			if code != tc.wantCode {
+				t.Fatalf("evo %s exit=%d want=%d out=%s err=%s", strings.Join(tc.args, " "), code, tc.wantCode, out, errOut)
+			}
+			if cloud.vmDel != 0 || cloud.fipDel != 0 || cloud.ruleDel != 0 {
+				t.Fatalf("preview performed writes: vm=%d fip=%d rule=%d", cloud.vmDel, cloud.fipDel, cloud.ruleDel)
+			}
+			env := decodeObject(t, out)
+			if env["status"] != tc.wantStat {
+				t.Fatalf("status=%v want=%q out=%s", env["status"], tc.wantStat, out)
+			}
+			preview, ok := env["preview"].(map[string]any)
+			if !ok {
+				t.Fatalf("missing preview object: %s", out)
+			}
+			summary, _ := preview["summary"].(string)
+			if summary != "destroy VM" {
+				t.Errorf("preview.summary = %q, want %q", summary, "destroy VM")
+			}
+			for _, bad := range []string{vmName, vmID, zoneName} {
+				if strings.Contains(summary, bad) {
+					t.Errorf("unmarked preview.summary %q leaked cloud value %q", summary, bad)
+				}
+			}
+			details, ok := preview["details"].(map[string]any)
+			if !ok {
+				t.Fatalf("missing preview.details: %s", out)
+			}
+			u := untrustedList(details["_untrusted"])
+			for _, want := range []string{"resources", "project_id"} {
+				if !slices.Contains(u, want) {
+					t.Errorf("preview.details._untrusted %v lacks %q\n%s", u, want, out)
+				}
+			}
+			for _, evoField := range []string{"status", "message"} {
+				if slices.Contains(u, evoField) {
+					t.Errorf("preview.details._untrusted %v must not mark %q\n%s", u, evoField, out)
+				}
+			}
+			assertNoValuesOutsideUntrusted(t, tc.name+"/details", details, vmName, vmID, zoneName)
+			resRaw, _ := json.Marshal(details["resources"])
+			if !strings.Contains(string(resRaw), vmID) || !strings.Contains(string(resRaw), vmName) {
+				t.Errorf("preview.details.resources missing VM identity: %s", resRaw)
+			}
+		})
+	}
+
+	// Human RU/EN preview before confirmation prompt keeps VM name, UUID, and zone.
+	for _, tc := range []struct {
+		lang        string
+		wantHeading string
+	}{
+		{i18n.EN, "destroy VM " + vmName + " (" + vmID + ") in " + zoneName},
+		{i18n.RU, "удалить ВМ " + vmName + " (" + vmID + ") в зоне " + zoneName},
+	} {
+		t.Run("human_"+tc.lang, func(t *testing.T) {
+			t.Setenv("EVO_LANG", tc.lang)
+			i18n.SetLang(tc.lang)
+
+			cloud := &cliDestroyUntrustedCloud{
+				vm: &provision.VM{ID: vmID, Name: vmName, Status: "running"},
+			}
+			w := installCloud(t, cloud)
+			writeState(t, w.dir)
+
+			oldTTY, oldIn := confirm.StdinIsTTY, confirm.Stdin
+			confirm.StdinIsTTY, confirm.Stdin = func() bool { return true }, strings.NewReader("n\n")
+			t.Cleanup(func() { confirm.StdinIsTTY, confirm.Stdin = oldTTY, oldIn })
+
+			code, _, errOut := runCLI(t, "", "destroy")
+			if code != clerrors.ExitConfirmationRequired {
+				t.Fatalf("human destroy (%s) exit=%d want=%d err=%s", tc.lang, code, clerrors.ExitConfirmationRequired, errOut)
+			}
+			promptIdx := strings.LastIndex(errOut, strings.TrimSpace(confirm.Prompt()))
+			if promptIdx < 0 {
+				t.Fatalf("human destroy (%s) missing prompt in:\n%s", tc.lang, errOut)
+			}
+			beforePrompt := errOut[:promptIdx]
+			if !strings.Contains(beforePrompt, tc.wantHeading) {
+				t.Errorf("human destroy (%s) preview before prompt missing %q:\n%s", tc.lang, tc.wantHeading, beforePrompt)
+			}
+		})
+	}
+}
+
+// TestVMCreate_RepeatEmptyAndNonEmptyStatus verifies that `evo vm create` when
+// a VM of the same name already exists with empty status does not fabricate
+// "status unknown", keeps existing_id in _untrusted, and sends 0 POSTs.
+func TestVMCreate_RepeatEmptyAndNonEmptyStatus(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	const (
+		vmID   = "22222222-2222-4222-8222-222222222222"
+		vmName = "qa-vm-taken"
+	)
+
+	for _, tc := range []struct {
+		name      string
+		status    string
+		wantEmpty bool
+	}{
+		{name: "empty_status", status: "", wantEmpty: true},
+		{name: "running_status", status: "running", wantEmpty: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := withParityWorld(t)
+			base := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := base(o)
+				if err != nil {
+					return nil, err
+				}
+				e.Cloud = repeatVMCloud{
+					parityCloud: parityCloud{},
+					vm:          &provision.VM{ID: vmID, Name: vmName, Status: tc.status},
+				}
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = base })
+
+			w.rt.takeWrites()
+			code, out, errOut := runCLI(t, "", "vm", "create", vmName, "--no-public-ip", "--json")
+			if writes := w.rt.takeWrites(); len(writes) > 0 {
+				t.Fatalf("vm create repeat performed writes: %v", writes)
+			}
+			if code != clerrors.ExitGeneral || out != "" {
+				t.Fatalf("exit=%d out=%q err=%s", code, out, errOut)
+			}
+			env := decodeObject(t, strings.TrimSpace(errOut))
+			errObj, ok := env["error"].(map[string]any)
+			if !ok {
+				t.Fatalf("missing top-level error object: %s", errOut)
+			}
+			if errObj["reason"] != clerrors.CodeUsage {
+				t.Fatalf("reason=%v err=%s", errObj["reason"], errOut)
+			}
+			details, _ := errObj["details"].(map[string]any)
+			if details["existing_id"] != vmID {
+				t.Fatalf("details.existing_id=%v want %q (%s)", details["existing_id"], vmID, errOut)
+			}
+			u := untrustedList(details["_untrusted"])
+			if !slices.Contains(u, "existing_id") {
+				t.Errorf("details._untrusted %v lacks existing_id (%s)", u, errOut)
+			}
+			if slices.Contains(u, "status") {
+				t.Errorf("details._untrusted %v must not mark status (%s)", u, errOut)
+			}
+			msg, _ := errObj["message"].(string)
+			if !strings.Contains(msg, "already exists") {
+				t.Errorf("message %q missing already exists", msg)
+			}
+			if tc.wantEmpty {
+				if !strings.Contains(msg, `(id "`+vmID+`")`) || strings.Contains(strings.ToLower(msg), "unknown") {
+					t.Errorf("empty-status vm create message %q must show (id %q) without unknown", msg, vmID)
+				}
+			} else if !strings.Contains(msg, `status "running"`) {
+				t.Errorf("non-empty-status vm create message %q missing status \"running\"", msg)
+			}
+		})
+	}
+}
+
+type repeatVMCloud struct {
+	parityCloud
+	vm *provision.VM
+}
+
+func (c repeatVMCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return []*provision.VM{c.vm}, nil
+}

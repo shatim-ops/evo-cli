@@ -441,3 +441,149 @@ func TestVPCCreate_RepeatEmptyAndNonEmptyStatus(t *testing.T) {
 		}
 	}
 }
+
+// TestProvision_RepeatEmptyAndNonEmptyStatus verifies that a repeat provision
+// refusal when the VM list returns empty status (and no state) reports the
+// existing VM without fabricating "status unknown", keeps existing_id in
+// _untrusted and status outside _untrusted, and sends 0 POST requests, in both
+// EN and RU.
+func TestProvision_RepeatEmptyAndNonEmptyStatus(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	const (
+		vmID   = "22222222-2222-4222-8222-222222222222"
+		projID = "00000000-0000-4000-8000-000000000305"
+		vmName = "qa-vm-taken"
+	)
+
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		for _, tc := range []struct {
+			name      string
+			item      map[string]any
+			wantEmpty bool
+			wantSubEN string
+			wantSubRU string
+		}{
+			{
+				name:      "empty_status_no_state",
+				item:      map[string]any{"id": vmID, "name": vmName, "status": ""},
+				wantEmpty: true,
+			},
+			{
+				name:      "running_state",
+				item:      map[string]any{"id": vmID, "name": vmName, "state": "running"},
+				wantSubEN: `status "running"`,
+				wantSubRU: `статус "running"`,
+			},
+			{
+				name:      "literal_unknown_state",
+				item:      map[string]any{"id": vmID, "name": vmName, "state": "unknown"},
+				wantSubEN: `status "unknown"`,
+				wantSubRU: `статус "unknown"`,
+			},
+		} {
+			t.Run(lang+"/"+tc.name, func(t *testing.T) {
+				i18n.SetLang(lang)
+				var writeCalls []string
+				fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+					if r.Method == http.MethodPost && !strings.Contains(r.URL.Host, "price") && !strings.Contains(r.URL.Path, "price") && !strings.Contains(r.URL.Host, "calculators") {
+						writeCalls = append(writeCalls, r.Method+" "+r.URL.Host+r.URL.Path)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					if strings.Contains(r.URL.Host, "price") || strings.Contains(r.URL.Path, "price") || strings.Contains(r.URL.Host, "calculators") {
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = w.Write([]byte(`{"message":"no price calculator in test"}`))
+						return true
+					}
+					if r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms" {
+						b, _ := json.Marshal(map[string]any{"items": []any{tc.item}, "total": 1})
+						_, _ = w.Write(b)
+						return true
+					}
+					if r.Method == http.MethodGet && r.URL.Path == "/api/v1/availability-zones" {
+						_, _ = w.Write([]byte(`{"items":[{"id":"az-1","name":"ru.AZ-1","enabled":true}],"total":1}`))
+						return true
+					}
+					if r.Method == http.MethodGet && r.URL.Path == "/api/v1/flavors" {
+						_, _ = w.Write([]byte(`{"items":[{"id":"fl-1","name":"lowcost10-2-4","cpu":2,"ram":4,"availability_zone_id":"az-1"}],"total":1}`))
+						return true
+					}
+					if r.Method == http.MethodGet && r.URL.Path == "/api/v1/images" {
+						_, _ = w.Write([]byte(`{"items":[{"id":"img-1","name":"Ubuntu-24.04","public":true,"min_disk":10,"availability_zones":[{"availability_zone_id":"az-1","state":"created","enabled":true}]}],"total":1}`))
+						return true
+					}
+					if r.Method == http.MethodGet && r.URL.Path == "/api/v1/images/img-1" {
+						_, _ = w.Write([]byte(`{"id":"img-1","name":"Ubuntu-24.04","public":true,"min_disk":10,"image_metadata":[{"name":"name","field_type":"linux_login","default_value":"user1","mandatory_group":"name"},{"name":"public_key","field_type":"public_key","mandatory_group":"authentication"}]}`))
+						return true
+					}
+					if r.Method == http.MethodGet && r.URL.Path == "/api/v1/disk-types" {
+						_, _ = w.Write([]byte(`{"items":[{"id":"dt-1","name":"SSD","availability_zone_id":"az-1"}],"total":1}`))
+						return true
+					}
+					if r.Method == http.MethodGet && r.URL.Path == "/api/v1/subnets" {
+						_, _ = w.Write([]byte(`{"items":[{"id":"sub-1","name":"default","availability_zone_id":"az-1"}],"total":1}`))
+						return true
+					}
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"message":"not mocked"}`))
+					return true
+				}}
+
+				old := httpretry.DefaultBase
+				httpretry.DefaultBase = fake
+				t.Cleanup(func() { httpretry.DefaultBase = old })
+
+				dir := t.TempDir()
+				r := New(func(map[string]any) (*engine.Engine, error) {
+					var buf bytes.Buffer
+					return &engine.Engine{
+						Config:   config.Config{ProjectID: projID, Region: "az-1", ImageID: "img-1", KeyID: "k", Secret: "s"},
+						Auth:     staticToken{},
+						Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: fake}, ""),
+						Printer:  output.NewWithWriter(&buf, output.ModeText, false),
+						StateDir: dir,
+					}, nil
+				})
+				r.SetStateDir(dir)
+
+				m, text, isErr := callNamed(t, r, "provision", map[string]any{"name": vmName, "no_public_ip": true})
+				if len(writeCalls) != 0 {
+					t.Fatalf("provision sent write requests on existing VM: %v", writeCalls)
+				}
+				if !isErr || m["status"] != "error" || m["reason"] != "USAGE" || m["existing_id"] != vmID {
+					t.Fatalf("provision repeat (%s): %s", tc.name, text)
+				}
+				u := stringList(m["_untrusted"])
+				if !slices.Contains(u, "existing_id") {
+					t.Errorf("_untrusted %v lacks existing_id\n%s", u, text)
+				}
+				if slices.Contains(u, "status") {
+					t.Errorf("_untrusted %v must not mark evo field \"status\"\n%s", u, text)
+				}
+				errMsg, _ := m["error"].(string)
+				wantExist := "already exists"
+				wantSub := tc.wantSubEN
+				forbidEmpty := "unknown"
+				if lang == i18n.RU {
+					wantExist = "уже есть"
+					wantSub = tc.wantSubRU
+					forbidEmpty = "неизвестен"
+				}
+				if !strings.Contains(errMsg, wantExist) {
+					t.Errorf("error %q missing %q", errMsg, wantExist)
+				}
+				if tc.wantEmpty {
+					if !strings.Contains(errMsg, `(id "`+vmID+`")`) {
+						t.Errorf("empty-status error %q missing (id %q)", errMsg, vmID)
+					}
+					if strings.Contains(strings.ToLower(errMsg), "unknown") || strings.Contains(strings.ToLower(errMsg), forbidEmpty) {
+						t.Errorf("empty-status repeat error %q must not fabricate status unknown", errMsg)
+					}
+				} else if !strings.Contains(errMsg, wantSub) {
+					t.Errorf("non-empty-status repeat error %q missing %q", errMsg, wantSub)
+				}
+			})
+		}
+	}
+}

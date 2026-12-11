@@ -195,3 +195,54 @@ func TestAsk_PersonOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestAsk_JSONSummaryReplacesOnlyJSONEnvelopes(t *testing.T) {
+	p := Preview{
+		Action:      "destroy",
+		Summary:     "destroy VM qa-vm (22222222-2222-4222-8222-222222222222)",
+		JSONSummary: "destroy VM",
+		Lines:       []string{"delete VM qa-vm"},
+		Details:     map[string]any{"ok": true},
+	}
+	for _, tc := range []struct {
+		name string
+		opts Options
+	}{
+		{"confirmation_required", Options{JSON: true}},
+		{"dry_run", Options{DryRun: true, JSON: true}},
+		{"confirmed", Options{Yes: true, JSON: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			tc.opts.Out, tc.opts.Err = &out, &errOut
+			tc.opts.In = strings.NewReader("")
+			tc.opts.IsTTY = func() bool { return false }
+			_, _ = Ask(context.Background(), p, tc.opts)
+			raw := out.String()
+			if tc.opts.Yes {
+				raw = errOut.String()
+			}
+			var env struct {
+				Preview struct {
+					Summary string `json:"summary"`
+				} `json:"preview"`
+			}
+			if err := json.Unmarshal([]byte(raw), &env); err != nil {
+				t.Fatalf("invalid JSON %q: %v", raw, err)
+			}
+			if env.Preview.Summary != "destroy VM" {
+				t.Errorf("json preview.summary = %q, want %q", env.Preview.Summary, "destroy VM")
+			}
+			if strings.Contains(raw, "qa-vm") || strings.Contains(raw, "22222222-2222-4222-8222-222222222222") {
+				t.Errorf("json envelope leaked cloud summary values: %s", raw)
+			}
+		})
+	}
+
+	// Human output keeps the full Summary.
+	var out, errOut bytes.Buffer
+	_, _ = Ask(context.Background(), p, Options{Out: &out, Err: &errOut, In: strings.NewReader("n\n"), IsTTY: func() bool { return true }})
+	if !strings.Contains(errOut.String(), p.Summary) {
+		t.Errorf("human preview lost full summary %q:\n%s", p.Summary, errOut.String())
+	}
+}

@@ -467,11 +467,12 @@ func destroyPreview(rec *state.DeploymentRecord, sf *state.File, pending []strin
 		summary += i18n.T(" in ", " в зоне ") + z
 	}
 	return confirm.Preview{
-		TargetArgs: destroyTargetArgs(rec.VMID, project),
-		Action:     "destroy",
-		Summary:    summary,
-		Lines:      lines,
-		Details:    destroyDetails(project, from, res, prov, left),
+		TargetArgs:  destroyTargetArgs(rec.VMID, project),
+		Action:      "destroy",
+		Summary:     summary,
+		JSONSummary: i18n.T("destroy VM", "удалить ВМ"),
+		Lines:       lines,
+		Details:     destroyDetails(project, from, res, prov, left),
 	}
 }
 
