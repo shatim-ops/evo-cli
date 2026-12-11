@@ -344,6 +344,16 @@ func (s *Registry) registerTools() {
 			InputSchema: objSchema(nil),
 		},
 		{
+			Name:        "list_interfaces",
+			Description: "List project interfaces: IP (private for regular, public for direct_ip), floating IP, state, type, primary, vm, subnet, security groups. free is true/false/\"unknown\" (not_checked if vm omitted); check free==true in JSON. Read-only.",
+			InputSchema: objSchema(nil),
+		},
+		{
+			Name:        "interface_get",
+			Description: "Read one project network interface by UUID: owner VM, free (true/false/\"unknown\"; not_checked when vm is omitted; check free==true in JSON for confirmed free), subnet, IP (private for regular, public for direct_ip), floating IP, type, primary, state, security groups, allowed address pairs. Read-only.",
+			InputSchema: objSchema(map[string]any{"interface_id": withMinLength(uuidProp("Interface UUID (from list_interfaces)."))}, "interface_id"),
+		},
+		{
 			Name:        "open_ports",
 			Description: "Open inbound ports on a Cloud.ru security group (add ingress rules, tcp, from 0.0.0.0/0 by default). For web access, use e.g. 80,443. Pass the group name or UUID in 'security_group'. Skips ports already open. NOTE: security groups are shared per availability zone — opening a port affects every VM in that group; the preview says how many. A source that is the whole internet (shorter than /8) on a shared group is refused without allow_internet_on_shared_group. Each rule added is billable, price unknown.",
 			InputSchema: objSchema(map[string]any{
@@ -1580,6 +1590,8 @@ func (s *Registry) registerTools() {
 		"list_subnets":         s.handleListSubnets,
 		"list_security_groups": s.handleListSecurityGroups,
 		"list_floating_ips":    s.handleListFloatingIPs,
+		"list_interfaces":      s.handleListInterfaces,
+		"interface_get":        s.handleInterfaceGet,
 		"release_floating_ip":  s.gated("release_floating_ip", s.planReleaseFloatingIP),
 		"open_ports":           s.gated("open_ports", s.planOpenPorts),
 		"close_ports":          s.gated("close_ports", s.planClosePorts),
@@ -1801,6 +1813,11 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			eng.Printer = logAndProgress(ctx, &buf)
 
 			force, _ := args["force"].(bool)
+			if eng.DeployUpdateOf(force) == nil {
+				if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+					return s.deployRefusal(eng, err, nil), true
+				}
+			}
 			var deployment engine.DeployResult
 			opts := engine.DeployOptions{Result: &deployment,
 				ComposeFile:    eng.Config.ComposeFile,
@@ -2055,6 +2072,9 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 	}
 	// The VM deploy would create, with the reads of provision's preview
 	// (spec REQ-7).
+	if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+		return "", err
+	}
 	answer["update"] = false
 	p, err := eng.DeployPreview(ctx, stringArg(args, "cidr"))
 	if err != nil {
@@ -2226,6 +2246,9 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		fields["missing"] = missing
 		return answered(errAnswer(err, fields), true), nil
 	}
+	if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+		return nil, err
+	}
 	noPublicIP, _ := args["no_public_ip"].(bool)
 	// The configuration names the project, the zone and the image; the
 	// reads of the preview (flavor, zone and image names, the subnet and
@@ -2377,6 +2400,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	// The image with its metadata fields: image_id by UUID, image by name
 	// (images.Resolve: ambiguous is USAGE with the candidates, none is
 	// NOT_FOUND).
+	if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+		return errResult(err), true
+	}
 	imgDetail, err := eng.BootImage(ctx, projectID)
 	if err != nil {
 		return errResult(err), true
@@ -2479,11 +2505,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	if subnet != nil {
 		gateway = subnet.DefaultGateway
 		if subnet.NoDNS() {
-			netWarnings = append(netWarnings, i18n.Tf(
-				"subnet %s has no DNS servers: the VM will not resolve names — Docker and images will not download; add a DNS server to the subnet in the Cloud.ru console",
-				"в подсети %s не указаны DNS-серверы: ВМ не будет разрешать имена — Docker и образы не скачаются; добавьте DNS-сервер в настройках подсети в консоли Cloud.ru",
-				quoteCloud(subnet.Name),
-			))
+			netWarnings = append(netWarnings, provision.SubnetNoDNSWarning(subnet.Name))
 		}
 	}
 	// The zone's default group (provision.PickSecurityGroup, as deploy).
@@ -3686,10 +3708,17 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// (engine.OpenLeft): the groups its records here name, else those of
 	// its interfaces.
 	var groupIDs []string
+	seenGroups := map[string]bool{}
 	if readErr == nil {
 		for _, d := range sf.Deployments {
-			if d.VMID == target.ID && d.SecurityGroupID != "" && !slices.Contains(groupIDs, d.SecurityGroupID) {
-				groupIDs = append(groupIDs, d.SecurityGroupID)
+			if strings.EqualFold(strings.TrimSpace(d.VMID), strings.TrimSpace(target.ID)) {
+				if gid := strings.TrimSpace(d.SecurityGroupID); gid != "" {
+					key := strings.ToLower(gid)
+					if !seenGroups[key] {
+						seenGroups[key] = true
+						groupIDs = append(groupIDs, gid)
+					}
+				}
 			}
 		}
 	}
@@ -3795,11 +3824,11 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				waitCtx, cancel = context.WithTimeout(ctx, left)
 				defer cancel()
 			}
-			if waitCtx.Err() != nil || !eng.WaitVMGone(waitCtx, target.ID) {
+			if gone, lastStatus := eng.WaitVMGone(waitCtx, target.ID); !gone {
 				if callerErr(ctx) == nil && waitCtx.Err() != nil {
 					// The budget ended the wait, not the cloud: the VM is
 					// being deleted, the repeat waits for it again.
-					return destroyDeleting(ctx, eng, statePath, projectID, target, &fipRec, releaseIP && hasFIP, args), false
+					return destroyDeleting(ctx, eng, statePath, projectID, target, lastStatus, &fipRec, releaseIP && hasFIP, args), false
 				}
 				// The delete was accepted, but the VM is still listed: its
 				// floating IP stays attached and its ports may still serve.
@@ -4277,19 +4306,22 @@ func (s *Registry) destroyUnconfirmed(ctx context.Context, statePath, projectID 
 // is being deleted, its floating IP and record stay (markDestroying), and
 // the next step is the same call, which waits for it and then releases the
 // rest.
-func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP bool, args map[string]any) string {
+func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, projectID string, target *provision.VM, vmStatus string, fipRec *state.DeploymentRecord, keepFIP bool, args map[string]any) string {
 	_, stateErr := markDestroying(statePath, projectID, target, fipRec, keepFIP)
-	vmStatus := firstNonEmptyStr(target.Status, "deleting")
-	if ctx.Err() == nil {
+	// The preview predates DELETE. Prefer a state observed since acceptance.
+	if vmStatus == "" && ctx.Err() == nil {
 		readCtx, cancel := callCtx(ctx)
 		defer cancel()
 		if readCtx.Err() == nil {
-			if vm, err := eng.Cloud.GetVM(readCtx, target.ID); err == nil && vm.Status != "" {
+			if vm, err := eng.Cloud.GetVM(readCtx, target.ID); err == nil && vm != nil {
 				vmStatus = vm.Status
 			}
 		}
 	}
-	out := map[string]any{"status": "deleting", "vm_id": target.ID, "name": target.Name, "vm_status": vmStatus, "cleanup_pending": true,
+	if vmStatus != "" {
+		vmStatus = provision.SafeVMStatus(vmStatus)
+	}
+	out := map[string]any{"status": "deleting", "vm_id": target.ID, "name": target.Name, "vm_status": firstNonEmptyStr(vmStatus, "deleting"), "cleanup_pending": true,
 		"next": i18n.Tf("Cloud.ru is deleting VM %q. The VM is billed until it is gone.", "Cloud.ru удаляет ВМ %q. Пока ВМ существует, она оплачивается.", target.ID) + " " + i18n.T("Use the same destroy call in next_args to continue waiting.", "Продолжите ожидание тем же вызовом destroy с параметрами из next_args.")}
 
 	if fipRec.FloatingIPID != "" {

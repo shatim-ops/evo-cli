@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -73,6 +74,11 @@ func TestProjectBound_IDArgsDeclared(t *testing.T) {
 			if a.kind != nil && a.kind != kindOperation {
 				if _, ok := r.Lookup(a.kind.listTool); !ok {
 					t.Errorf("%s.%s: the list tool %q of %s is not a tool", tl.Name, a.name, a.kind.listTool, a.kind.what)
+				}
+			}
+			if a.listTool != "" {
+				if _, ok := r.Lookup(a.listTool); !ok {
+					t.Errorf("%s.%s: the list tool %q is not a tool", tl.Name, a.name, a.listTool)
 				}
 			}
 		}
@@ -172,6 +178,7 @@ func ownerObject(id string) map[string]any {
 	return map[string]any{
 		"id": id, "name": "res-" + id[len(id)-2:], "status": "READY", "state": "available",
 		"project_id": p, "projectId": p, "type": provision.ImageTypePrivate,
+		"ip_address": "10.0.0.10", "security_groups": []any{},
 		"publicZoneId": zoneOf[id], "privateZoneId": zoneOf[id],
 		// A node pool names its cluster: the cluster of the same id, of
 		// the same project.
@@ -640,6 +647,7 @@ func listedCases(id string) map[string]map[string]any {
 		"k8s_plan.subnet_id":               {"name": "cl-1", "subnet_id": id},
 		"k8s_create.subnet_id":             {"name": "cl-1", "subnet_id": id},
 		"lb_create.subnet_id":              {"name": "lb", "target_group_id": resMine, "port": float64(80), "vpc_id": resMine, "subnet_id": id},
+		"interface_get.interface_id":       {"interface_id": id},
 	}
 }
 
@@ -759,4 +767,156 @@ func TestProjectBound_IncompleteClusterListRefusesConfirmedDelete(t *testing.T) 
 			})
 		}
 	}
+}
+
+type sharedImgProjCloud struct {
+	provision.CloudAPI
+	detail *provision.ImageDetail
+}
+
+func (c sharedImgProjCloud) GetImage(_ context.Context, _ string) (*provision.ImageDetail, error) {
+	return c.detail, nil
+}
+
+// A public or Marketplace image that also carries a publisher project_id is
+// treated as shared (not owned by that project) by both kindImage.check and
+// imageProject.
+func TestProjectBound_SharedImageWithProjectIDIsShared(t *testing.T) {
+	const imgID = "00000000-0000-4000-8000-000000000444"
+	for _, tc := range []struct {
+		name   string
+		detail *provision.ImageDetail
+	}{
+		{"public_with_project_id", &provision.ImageDetail{ID: imgID, Name: "ubuntu", Type: provision.ImageTypePublic, Public: true, ProjectID: ownForeign}},
+		{"marketplace_with_project_id", &provision.ImageDetail{ID: imgID, Name: "astra", Type: provision.ImageTypeMarketplace, ProjectID: ownForeign}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := &engine.Engine{Config: config.Config{ProjectID: ownProject}, Cloud: sharedImgProjCloud{detail: tc.detail}}
+			r := New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
+			r.SetProjectBound()
+			oc := &ownerCall{r: r, eng: eng}
+			if err := kindImage.check(context.Background(), oc, kindImage, imgID); err != nil {
+				t.Errorf("kindImage.check refused shared image: %v", err)
+			}
+			if proj, err := imageProject(context.Background(), oc, imgID); err != nil || proj != "" {
+				t.Errorf("imageProject = (%q, %v), want (\"\", nil)", proj, err)
+			}
+		})
+	}
+}
+
+type boundImageAdapterCloud struct {
+	provision.CloudAPI
+	adapter *provision.CloudRuAdapter
+}
+
+func (c boundImageAdapterCloud) GetImage(ctx context.Context, id string) (*provision.ImageDetail, error) {
+	return c.adapter.GetImage(ctx, id)
+}
+
+func (c boundImageAdapterCloud) ListImagesInProject(ctx context.Context, projectID string) ([]*provision.Image, error) {
+	return c.adapter.ListImagesInProject(ctx, projectID)
+}
+
+func TestProjectBound_PrivateImageWithoutProjectIDStrictListAndMasked404(t *testing.T) {
+	const imgID = "00000000-0000-4000-8000-000000000555"
+
+	makeEnv := func(ownHandler func(r *http.Request) (int, string)) (*Registry, *engine.Engine) {
+		client := &http.Client{Transport: httpretry.UserAgent(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			status, body := http.StatusNotFound, `{"message":"not found"}`
+			if r.URL.Path == "/api/v1/images/"+imgID {
+				status, body = http.StatusOK, `{"id":"`+imgID+`","type":"private"}`
+			} else if r.URL.Path == "/api/v1/images" && r.URL.Query().Get("project_id") == ownProject {
+				status, body = ownHandler(r)
+			}
+			return &http.Response{
+				StatusCode: status,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    r,
+			}, nil
+		}))}
+		adapter := provision.NewCloudRuAdapter(client, "https://compute.invalid")
+		adapter.SetToken("tok")
+		eng := &engine.Engine{
+			Config: config.Config{ProjectID: ownProject, ImageID: imgID},
+			Cloud:  boundImageAdapterCloud{adapter: adapter},
+		}
+		r := New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
+		r.SetProjectBound()
+		return r, eng
+	}
+
+	// 1. Incomplete own-images page (missing total, null total, or row without ID) -> API_ERROR, not NOT_FOUND.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"missing_total", `{"items":[]}`},
+		{"null_total", `{"items":[],"total":null}`},
+		{"row_without_id", `{"items":[{"name":"mine"}],"total":1}`},
+	} {
+		t.Run("incomplete_"+tc.name, func(t *testing.T) {
+			r, eng := makeEnv(func(*http.Request) (int, string) { return http.StatusOK, tc.body })
+			err := r.checkConfiguredImage(context.Background(), eng, nil)
+			if clierrors.Reason(err) != clierrors.CodeAPIError {
+				t.Fatalf("checkConfiguredImage(%s) = %v (reason=%q), want API_ERROR", tc.name, err, clierrors.Reason(err))
+			}
+			oc := &ownerCall{r: r, eng: eng}
+			if _, perr := imageProject(context.Background(), oc, imgID); clierrors.Reason(perr) != clierrors.CodeAPIError {
+				t.Fatalf("imageProject(%s) = %v (reason=%q), want API_ERROR", tc.name, perr, clierrors.Reason(perr))
+			}
+		})
+	}
+
+	// 2. First-page service 404 matches complete empty (total:0) with identical neutral message and no leak.
+	t.Run("masked_first_page_404_matches_empty_complete", func(t *testing.T) {
+		run := func(status int, body string) (string, string) {
+			r, eng := makeEnv(func(*http.Request) (int, string) { return status, body })
+			err := r.checkConfiguredImage(context.Background(), eng, nil)
+			if clierrors.Reason(err) != clierrors.CodeNotFound {
+				t.Fatalf("checkConfiguredImage(%d) = %v (reason=%q), want NOT_FOUND", status, err, clierrors.Reason(err))
+			}
+			var ce *clierrors.CLIError
+			if !stderrors.As(err, &ce) {
+				t.Fatalf("expected *CLIError, got %T", err)
+			}
+			oc := &ownerCall{r: r, eng: eng}
+			if proj, perr := imageProject(context.Background(), oc, imgID); perr != nil || proj != "" {
+				t.Fatalf("imageProject(%d) = (%q, %v), want (\"\", nil)", status, proj, perr)
+			}
+			return ce.Message, ce.Hint
+		}
+		emptyMsg, emptyHint := run(http.StatusOK, `{"items":[],"total":0}`)
+		maskMsg, maskHint := run(http.StatusNotFound, `{"message":"private-service-message"}`)
+		if emptyMsg != maskMsg || emptyHint != maskHint {
+			t.Fatalf("first-page 404 diverged from empty complete:\nempty:  %q / %q\nmasked: %q / %q", emptyMsg, emptyHint, maskMsg, maskHint)
+		}
+		for _, leak := range []string{ownProject, "/api/v1/images", "private-service-message", "404"} {
+			if strings.Contains(maskMsg+maskHint, leak) {
+				t.Errorf("masked 404 leaked %q in %q / %q", leak, maskMsg, maskHint)
+			}
+		}
+	})
+
+	// 3. Promised continuation 404 and gateway route 404 remain API_ERROR.
+	t.Run("continuation_404_and_route_404_stay_api_error", func(t *testing.T) {
+		const otherID = "00000000-0000-4000-8000-000000000599"
+		rCont, engCont := makeEnv(func(r *http.Request) (int, string) {
+			if r.URL.Query().Get("offset") == "" {
+				return http.StatusOK, `{"items":[{"id":"` + otherID + `","name":"other"}],"total":2}`
+			}
+			return http.StatusNotFound, `{"message":"page gone"}`
+		})
+		if err := rCont.checkConfiguredImage(context.Background(), engCont, nil); clierrors.Reason(err) != clierrors.CodeAPIError {
+			t.Fatalf("continuation 404 = %v (reason=%q), want API_ERROR", err, clierrors.Reason(err))
+		}
+
+		rRoute, engRoute := makeEnv(func(*http.Request) (int, string) {
+			return http.StatusNotFound, `404 page not found`
+		})
+		if err := rRoute.checkConfiguredImage(context.Background(), engRoute, nil); clierrors.Reason(err) != clierrors.CodeAPIError {
+			t.Fatalf("route 404 = %v (reason=%q), want API_ERROR", err, clierrors.Reason(err))
+		}
+	})
 }

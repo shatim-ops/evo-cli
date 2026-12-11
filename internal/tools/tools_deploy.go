@@ -212,6 +212,11 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 		resolvedParams.SSHKey = eng.SSHPubKey
 	}
 
+	if resolvedParams.Image == "" {
+		if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+			return errResult(err), true
+		}
+	}
 	resolved, err := planDefaults(ctx, eng, resolvedParams)
 	if err != nil {
 		return errResult(err), true

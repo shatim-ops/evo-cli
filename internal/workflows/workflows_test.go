@@ -592,7 +592,7 @@ func TestWorkflows_WindowsProfileACLChecked(t *testing.T) {
 	steps := readWorkflows(t)["cloud-readonly-os.yml"].Jobs["readonly"].Steps
 	configure, acl := -1, -1
 	for i, s := range steps {
-		if strings.Contains(s.Run, "evo configure") {
+		if strings.Contains(s.Run, ".github/scripts/configure_safe.sh") {
 			configure = i
 		}
 		if strings.Contains(s.Run, "icacls") {
@@ -602,7 +602,7 @@ func TestWorkflows_WindowsProfileACLChecked(t *testing.T) {
 			}
 		}
 	}
-	if acl < 0 || acl < configure {
+	if configure < 0 || acl <= configure {
 		t.Errorf("cloud-readonly-os: no icacls step after configure (configure %d, icacls %d)", configure, acl)
 	}
 }
@@ -619,7 +619,7 @@ func TestWorkflows_CloudE2EJournalChecked(t *testing.T) {
 		on, configure, check := -1, -1, -1
 		for i, s := range steps {
 			switch {
-			case strings.Contains(s.Run, "evo configure"):
+			case strings.Contains(s.Run, ".github/scripts/configure_safe.sh"):
 				configure = i
 			case strings.Contains(s.Run, "evo diag on"):
 				on = i
@@ -746,7 +746,7 @@ func TestWorkflows_WindowsGCProbe(t *testing.T) {
 		t.Errorf("weekly-race: gc-probe permissions %v, want contents: read only", j.Permissions)
 	}
 	axes := map[string][]string{
-		"go": {"1.26.11", "1.27.x", "tip"},
+		"go": {"1.26.12", "1.27.x", "tip"},
 		"gc": {"greenteagc", "nogreenteagc"},
 	}
 	for axis, want := range axes {
@@ -1135,6 +1135,34 @@ func TestWorkflows_CloudE2EStderrRedacted(t *testing.T) {
 	}
 }
 
+// Credentials and cloud error text may appear on either stream of configure.
+// Each workflow that configures a profile uses the same fixed result publisher.
+func TestWorkflows_ConfigurePublishedSafely(t *testing.T) {
+	ws := readWorkflows(t)
+	for _, file := range []string{"cloud-e2e.yml", "cloud-readonly-os.yml", "api-probe.yml"} {
+		configures := 0
+		for job, j := range ws[file].Jobs {
+			for _, step := range j.Steps {
+				for _, line := range strings.Split(step.Run, "\n") {
+					line = strings.TrimSpace(line)
+					if strings.HasPrefix(line, "#") {
+						continue
+					}
+					if strings.Contains(line, "evo configure ") {
+						t.Errorf("%s/%s invokes configure directly", file, job)
+					}
+					if strings.TrimSuffix(line, " 2>&1") == ".github/scripts/configure_safe.sh" {
+						configures++
+					}
+				}
+			}
+		}
+		if configures == 0 {
+			t.Errorf("%s has no safe configure step", file)
+		}
+	}
+}
+
 // evoOutput is a command whose output carries IDs of the cloud: evo itself
 // (also by its path, "$RUNNER_TEMP/evo" of cloud-readonly-os),
 // or lines of its config and state (.evo.yaml, .evo/) printed as they are.
@@ -1477,8 +1505,7 @@ func TestWorkflows_CloudE2EReasonFromStderr(t *testing.T) {
 	}
 }
 
-// evo_err.sh prints the reason and the message of the error evo wrote on
-// stderr, redacted and cut, and the start of a stderr that is no error JSON.
+// evo_err.sh publishes only a known error class, even with mixed CLI stderr.
 func TestWorkflows_EvoErrPrintsTheRedactedReason(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("bash script: CI runs it on Linux")
@@ -1496,13 +1523,16 @@ func TestWorkflows_EvoErrPrintsTheRedactedReason(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	id := "00000000-0000-4000-8000-0000000000aa"
-	if got := run("==> [1/2] Reading...\n{\"error\":{\"code\":4,\"reason\":\"NOT_FOUND\",\"message\":\"subnet " + id + " not found\"}}\n"); got != "NOT_FOUND: subnet <id> not found" {
+	if got := run("==> [1/2] Reading...\n{\"error\":{\"code\":4,\"reason\":\"NOT_FOUND\",\"message\":\"subnet " + id + " not found\"}}\n"); got != "NOT_FOUND" {
 		t.Errorf("error JSON on stderr: %q", got)
 	}
-	if got := run("panic: boom near " + id + "\n"); got != "panic: boom near <id>" {
+	if got := run("panic: boom near " + id + "\n"); got != "-" {
 		t.Errorf("stderr that is no error JSON: %q", got)
 	}
-	if got := run(strings.Repeat("x", 500)); len(got) > 300 {
+	if got := run(`{"error":{"reason":"PRIVATE","message":"secret"}}`); got != "UNKNOWN" {
+		t.Errorf("unexpected public error class: %q", got)
+	}
+	if got := run(strings.Repeat("x", 500)); got != "-" {
 		t.Errorf("not cut to 300: %d", len(got))
 	}
 }
