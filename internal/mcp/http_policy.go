@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/kubetools"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
@@ -211,7 +212,7 @@ func (s *Server) restrictForHTTP(allowSecretExport bool) {
 					if s.reg.ProjectBound() {
 						return refused(fmt.Errorf("compose_file must resolve inside the server's working directory")), true
 					}
-					return refused(fmt.Errorf("compose_file over HTTP: %w", err)), true
+					return refused(fmt.Errorf(i18n.T("compose_file over HTTP: %w", "compose_file по HTTP: %w"), err)), true
 				}
 			}
 			return next(ctx, args)
