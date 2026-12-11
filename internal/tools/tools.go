@@ -2288,8 +2288,9 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	}
 	// The repeat of a call its budget cut (D69) finishes that VM: the
 	// question names it, as the call adopts it (creatingVM).
+	continuedID := stringArg(args, continuedVMArg)
 	actx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
-	rec, vm, err := creatingVM(actx, eng, stringArg(args, "name"), false)
+	rec, vm, err := creatingVM(actx, eng, stringArg(args, "name"), continuedID, false)
 	cancel()
 	if err != nil {
 		return nil, err
@@ -2410,9 +2411,13 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	diskSize, diskNote := provision.BootDiskGB(eng.Config.DiskSize, imgDetail.MinDisk)
 
 	// Continue the recorded VM with the access methods installed at its creation.
-	adoptRec, adopted, err := creatingVM(ctx, eng, stringArg(args, "name"), true)
+	continuedID := stringArg(args, continuedVMArg)
+	adoptRec, adopted, err := creatingVM(ctx, eng, stringArg(args, "name"), continuedID, true)
 	if err != nil {
 		return errResult(err), true
+	}
+	if continuedID != "" && (adopted == nil || adoptRec == nil || adopted.ID != continuedID) {
+		return errResult(continuedVMGoneError("provision", continuedID)), true
 	}
 	// image_metadata by the image's declared fields (internal/images, the
 	// same rules as the CLI deploy and deploy_apply). An EMPTY public_key
@@ -3043,27 +3048,27 @@ func provisionLostOrInterruptedMsg(vmID, notInState string, lostCreate bool) str
 	if lostCreate {
 		if isUUID(vmID) {
 			return i18n.Tf(
-				"VM %[1]s was found after the create response was lost. It is billed. Check it with vm_get before deciding whether to delete it.%[2]s",
+				"VM %[1]s was found after the create response was lost. It is billed. Check it with vm_get and ask the person whether to delete it (destroy vm_id %[1]s).%[2]s",
 				"После потери ответа на создание найдена ВМ %[1]s. Она оплачивается. Проверьте её командой evo vm get %[1]s и спросите человека, нужно ли удалить ВМ (evo vm delete %[1]s).%[2]s",
 				vmID, notInState,
 			)
 		}
 		return i18n.Tf(
-			"VM %[1]s was found after the create response was lost. It is billed. Find it with vm_list (or evo vm list) before deciding whether to delete it.%[2]s",
-			"После потери ответа на создание найдена ВМ %[1]s. Она оплачивается. Найдите её через evo vm list и спросите человека, нужно ли удалить ВМ.%[2]s",
+			"VM %[1]s was found after the create response was lost. It is billed. Check the VM list in this project with vm_list (or evo vm list) and ask the person whether to delete it.%[2]s",
+			"После потери ответа на создание найдена ВМ %[1]s. Она оплачивается. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека, нужно ли удалить ВМ.%[2]s",
 			quoteCloud(vmID), notInState,
 		)
 	}
 	if isUUID(vmID) {
 		return i18n.Tf(
-			"VM %[1]s was created, but provision was interrupted. It is billed. Check it with vm_get before deciding whether to delete it.%[2]s",
+			"VM %[1]s was created, but provision was interrupted. It is billed. Check it with vm_get and ask the person whether to delete it (destroy vm_id %[1]s).%[2]s",
 			"Создание ВМ %[1]s прервано после отправки запроса. ВМ оплачивается. Проверьте её командой evo vm get %[1]s и спросите человека, нужно ли удалить ВМ (evo vm delete %[1]s).%[2]s",
 			vmID, notInState,
 		)
 	}
 	return i18n.Tf(
-		"VM %[1]s was created, but provision was interrupted. It is billed. Find it with vm_list (or evo vm list) before deciding whether to delete it.%[2]s",
-		"Создание ВМ %[1]s прервано после отправки запроса. ВМ оплачивается. Найдите её через evo vm list и спросите человека, нужно ли удалить ВМ.%[2]s",
+		"VM %[1]s was created, but provision was interrupted. It is billed. Check the VM list in this project with vm_list (or evo vm list) and ask the person whether to delete it.%[2]s",
+		"Создание ВМ %[1]s прервано после отправки запроса. ВМ оплачивается. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека, нужно ли удалить ВМ.%[2]s",
 		quoteCloud(vmID), notInState,
 	)
 }
@@ -3448,7 +3453,7 @@ func receiptHint(ctx context.Context) string {
 }
 
 func (s *Registry) checkVMHint(ctx context.Context, vmID string) string {
-	if callerOf(ctx) != nil {
+	if humanCLICaller(ctx) {
 		return i18n.Tf("Check the VM with evo vm get %s.", "Проверьте ВМ командой evo vm get %s.", shellQuoteMCP(vmID))
 	}
 	if s.served != nil && !s.served("vm_get") {
@@ -3463,12 +3468,12 @@ func destroyRetry(ctx context.Context, vmID string, args map[string]any, boundGo
 	if vmID == "" {
 		return i18n.T("Preview destroy again in the same state directory and ask the person before continuing.", "Повторите предпросмотр destroy в том же каталоге состояния и запросите согласие человека.")
 	}
-	if boundGone || callerOf(ctx) != nil {
+	if boundGone || humanCLICaller(ctx) {
 		cmd := "evo vm delete " + shellQuoteMCP(vmID)
 		if release, ok := args["release_ip"].(bool); ok {
 			cmd += fmt.Sprintf(" --release-ip=%t", release)
 		}
-		if boundGone && callerOf(ctx) == nil {
+		if boundGone && !humanCLICaller(ctx) {
 			return i18n.Tf("The VM is gone from this server's allowed project list. Ask the person to review the preview in a terminal on the MCP host, in the same state directory and project, using %s.",
 				"ВМ больше нет в списке разрешённого проекта. Попросите человека открыть терминал на машине MCP в том же каталоге состояния и проекте и посмотреть предпросмотр командой %s.", cmd)
 		}
@@ -3882,7 +3887,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				releaseTool := "release_floating_ip"
 				if !releaseIP {
 					releaseTool = "" // the caller explicitly chose to keep the address
-				} else if callerOf(ctx) != nil {
+				} else if humanCLICaller(ctx) {
 					releaseTool = "evo vpc fip-release"
 				} else if s.served != nil && !s.served(releaseTool) {
 					releaseTool = i18n.T("the Cloud.ru console", "консоль Cloud.ru")

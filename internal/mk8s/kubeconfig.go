@@ -95,7 +95,14 @@ func fetchOIDCTokenOnce(ctx context.Context, tokenURL, keyID, secret string) (to
 		return "", false, err
 	}
 	if resp.StatusCode != 200 {
-		return "", resp.StatusCode >= 500, fmt.Errorf(i18n.T("OIDC token HTTP %d: %s", "токен OIDC HTTP %d: %s"), resp.StatusCode, string(data[:min(len(data), 200)]))
+		// Never copy the IAM error response body into user-facing diagnostics:
+		// a failed exchange could reflect sensitive fields from the request or
+		// token payload. Keep the HTTP status (for reason classification) and a
+		// fixed localized explanation.
+		return "", resp.StatusCode >= 500, fmt.Errorf(
+			i18n.T("OIDC token HTTP %d: token exchange failed", "токен OIDC HTTP %d: не удалось обменять токен"),
+			resp.StatusCode,
+		)
 	}
 	var r struct {
 		IDToken     string `json:"id_token"`

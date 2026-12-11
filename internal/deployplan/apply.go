@@ -85,6 +85,10 @@ type ApplyOptions struct {
 	Adopted *provision.VM
 	// AdoptNote overrides the note on an Adopted VM.
 	AdoptNote string
+	// ContinuedVMID, when non-empty, binds Apply to continuing that exact VM
+	// UUID: Apply never sends a new CreateVM request and refuses if the target
+	// VM is absent, mismatched, or not owned by this plan.
+	ContinuedVMID string
 	// BeforeCreate runs only when Apply decides to create a new VM and before
 	// CreateVMChecked. Returning an error stops before any cloud write.
 	BeforeCreate func() (password, description string, err error)
@@ -186,7 +190,7 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		// zone is someone else's (QA r3 R8).
 		if z := existing.ZoneID(); z != "" && plan.VM.Zone.ID != "" && z != plan.VM.Zone.ID {
 			return nil, fmt.Errorf(i18n.T("a VM named %q already exists in another availability zone (%q); nothing was created — choose another name in deploy_plan",
-				"ВМ с именем %q уже есть в другой зоне доступности (%q); ничего не создано — выберите другое имя в deploy_plan"), plan.VM.Name, z)
+				"ВМ с именем %q уже есть в другой зоне доступности (%q); ничего не создано — выберите другое имя в evo deploy plan"), plan.VM.Name, z)
 		}
 		// The adopted VM goes the way of a new one: waited for while it is
 		// still being made, then its floating IP, SSH and the plan's ports.
@@ -218,8 +222,28 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	}
 
 	if opts.Adopted != nil {
+		if opts.ContinuedVMID != "" && opts.Adopted.ID != opts.ContinuedVMID {
+			return nil, &ContinuedVMGoneError{ID: opts.ContinuedVMID}
+		}
 		note := firstNonEmpty(opts.AdoptNote, i18n.T("VM already existed — adopted (idempotent), nothing recreated", "ВМ уже существовала — подхвачена без повторного создания"))
 		return adoptVM(opts.Adopted, note)
+	}
+
+	if opts.ContinuedVMID != "" {
+		existing, lookErr := findVMByID(ctx, cloud, plan.ProjectID, opts.ContinuedVMID)
+		if lookErr != nil {
+			return nil, fmt.Errorf(i18n.T("cannot check whether VM %q already exists (%w); nothing was created — retry deploy_apply", "не удалось проверить, есть ли уже ВМ %q (%w); ничего не создано — повторите evo deploy apply"), plan.VM.Name, lookErr)
+		}
+		if existing == nil {
+			return nil, &ContinuedVMGoneError{ID: opts.ContinuedVMID}
+		}
+		if plan.VM.Name != "" && existing.Name != "" && existing.Name != plan.VM.Name {
+			return nil, &ContinuedVMNameMismatchError{ID: opts.ContinuedVMID, ActualName: existing.Name, WantName: plan.VM.Name}
+		}
+		if !ownVM(plan, existing) {
+			return nil, &ForeignVMError{ID: existing.ID, Name: existing.Name, Status: existing.Status}
+		}
+		return adoptVM(existing, i18n.T("VM already existed — adopted (idempotent), nothing recreated", "ВМ уже существовала — подхвачена без повторного создания"))
 	}
 
 	// --- Idempotency: adopt an existing VM with the same name ---
@@ -227,7 +251,7 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	if lookErr != nil {
 		// Unknown is not "absent": creating now could make a second
 		// billed VM next to one a lost answer already created (QA H5).
-		return nil, fmt.Errorf(i18n.T("cannot check whether VM %q already exists (%w); nothing was created — retry deploy_apply", "не удалось проверить, есть ли уже ВМ %q (%w); ничего не создано — повторите deploy_apply"), plan.VM.Name, lookErr)
+		return nil, fmt.Errorf(i18n.T("cannot check whether VM %q already exists (%w); nothing was created — retry deploy_apply", "не удалось проверить, есть ли уже ВМ %q (%w); ничего не создано — повторите evo deploy apply"), plan.VM.Name, lookErr)
 	}
 	if existing != nil && !ownVM(plan, existing) {
 		// Someone else's VM with the plan's name: never adopted (D73) — it
@@ -461,15 +485,33 @@ func safeUnknownCreateError(err error, secret bool) error {
 
 func lostCreateFoundError(vmID string, err error, secret bool) error {
 	if !secret {
-		return fmt.Errorf(i18n.T("VM %q was created, but the create call failed; it is billed — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), whether to delete it instead (destroy) — ask the person: %w",
-			"ВМ %q создана, но запрос создания завершился ошибкой; она оплачивается — повторите deploy_apply с тем же plan_id, чтобы завершить (ВМ будет подхвачена, а не создана заново); удалять ли её (destroy) — спросите человека: %w"), vmID, err)
+		if projectscope.IsUUID(vmID) {
+			return fmt.Errorf(i18n.T(
+				"VM %q was created, but the create call failed; it is billed — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), check it with vm_get; whether to delete it instead (destroy vm_id %[1]s) — ask the person: %[2]w",
+				"ВМ %[1]s создана, но запрос создания завершился ошибкой; она оплачивается — повторите evo deploy apply с тем же plan_id, чтобы завершить (ВМ будет подхвачена, а не создана заново), проверьте её командой evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека: %[2]w"),
+				vmID, err)
+		}
+		return fmt.Errorf(i18n.T(
+			"VM %q was created, but the create call failed; it is billed, and its ID is not a valid UUID — check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM: %w",
+			"ВМ %q создана, но запрос создания завершился ошибкой; она оплачивается, но её ID не имеет формата UUID — сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ: %w"),
+			vmID, err)
 	}
 	code := clierrors.CodeAPIError
 	if errors.Is(err, context.Canceled) {
 		code = clierrors.ReasonInterrupted
 	}
-	msg := i18n.Tf("VM %q was created, but the create response was lost; it is billed — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), whether to delete it instead (destroy) — ask the person",
-		"ВМ %q создана, но ответ создания потерян; она оплачивается — повторите deploy_apply с тем же plan_id, чтобы завершить (ВМ будет подхвачена, а не создана заново); удалять ли её (destroy) — спросите человека", vmID)
+	var msg string
+	if projectscope.IsUUID(vmID) {
+		msg = i18n.Tf(
+			"VM %q was created, but the create response was lost; it is billed — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), check it with vm_get; whether to delete it instead (destroy vm_id %[1]s) — ask the person",
+			"ВМ %[1]s создана, но ответ создания потерян; она оплачивается — повторите evo deploy apply с тем же plan_id, чтобы завершить (ВМ будет подхвачена, а не создана заново), проверьте её командой evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека",
+			vmID)
+	} else {
+		msg = i18n.Tf(
+			"VM %q was created, but the create response was lost; it is billed, and its ID is not a valid UUID — check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM",
+			"ВМ %q создана, но ответ создания потерян; она оплачивается, но её ID не имеет формата UUID — сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ",
+			vmID)
+	}
 	hint := ""
 	if st := provision.HTTPStatus(err); st != 0 {
 		hint = fmt.Sprintf("HTTP %d", st)
@@ -497,8 +539,8 @@ func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *
 				vm.ID, ctx.Err())
 		}
 		return res, fmt.Errorf(i18n.T(
-			"VM %s was created, but deploy_apply was interrupted; it is still running — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), find it with vm_list (or evo vm list); whether to delete it instead (destroy) — ask the person: %w",
-			"ВМ %s создана, но выполнение evo deploy apply было прервано; ВМ продолжает работать — повторите evo deploy apply с тем же plan_id для завершения (ВМ будет подхвачена, а не создана заново), найдите её через evo vm list; удалять ли её — спросите человека: %w"),
+			"VM %s was created, but deploy_apply was interrupted; it is still billed, and its ID is not a valid UUID — check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM: %w",
+			"ВМ %s создана, но выполнение evo deploy apply было прервано; ВМ оплачивается, но её ID не имеет формата UUID — сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ: %w"),
 			strconv.Quote(vm.ID), ctx.Err())
 	}
 
@@ -872,6 +914,42 @@ type ForeignVMError struct {
 func (e *ForeignVMError) Error() string {
 	return i18n.Tf("a VM named %q already exists (id %q, %s), and this folder's evo did not create it (its state does not record it); nothing was created",
 		"ВМ с именем %q уже есть (id %q, %s), и её создал не evo этой папки (в её state её нет); ничего не создано", e.Name, e.ID, provision.VMStatusPhrase(e.Status))
+}
+
+// ContinuedVMGoneError refuses a targeted continuation whose expected VM UUID
+// is no longer present in the plan's project: nothing new is created.
+type ContinuedVMGoneError struct {
+	ID string
+}
+
+func (e *ContinuedVMGoneError) Error() string {
+	return i18n.Tf("the VM this call went on with (%q) is no longer there; no new VM was created",
+		"ВМ, которую продолжал вызов (%q), больше нет; новая не создана", e.ID)
+}
+
+// ContinuedVMNameMismatchError refuses a targeted continuation when the VM
+// under the expected UUID no longer matches the plan's VM name.
+type ContinuedVMNameMismatchError struct {
+	ID, ActualName, WantName string
+}
+
+func (e *ContinuedVMNameMismatchError) Error() string {
+	return i18n.Tf("vm_id %q is VM %q, and the call names %q: the step goes on with the VM it was given, under its name",
+		"vm_id %q — это ВМ %q, а вызов называет %q: шаг продолжает ту ВМ, что ему дана, под её именем", e.ID, e.ActualName, e.WantName)
+}
+
+// findVMByID looks up the exact VM UUID in the plan's project.
+func findVMByID(ctx context.Context, cloud provision.CloudAPI, projectID, vmID string) (*provision.VM, error) {
+	vms, err := cloud.ListVMsInProject(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range vms {
+		if v.ID == vmID {
+			return v, nil
+		}
+	}
+	return nil, nil
 }
 
 // findVMByName looks the plan's VM up in its project. GET /vms without a

@@ -26,13 +26,23 @@ import (
 // own: a VM of the name the state does not hold is not adopted (D73). A
 // record whose VM the cloud no longer has is dropped when drop is set (the
 // call, not the preview, which writes nothing). nil, nil: nothing to adopt.
-func creatingVM(ctx context.Context, eng *engine.Engine, name string, drop bool) (*state.DeploymentRecord, *provision.VM, error) {
-	if name == "" {
+// creatingVM resolves the creating VM for name, or — when continuedID is set —
+// binds strictly to that UUID so a targeted continuation never falls through to
+// creating a second VM if the target vanishes or changes identity between
+// pre-check and execution.
+func creatingVM(ctx context.Context, eng *engine.Engine, name, continuedID string, drop bool) (*state.DeploymentRecord, *provision.VM, error) {
+	if continuedID != "" && !isUUID(continuedID) {
+		return nil, nil, continuedVMInvalidIDError(continuedID)
+	}
+	if name == "" && continuedID == "" {
 		return nil, nil, nil
 	}
 	path := state.DefaultPath(eng.StateDir)
 	sf, err := state.Read(path)
 	if err != nil {
+		if continuedID != "" {
+			return nil, nil, continuedVMRecordMissingError(continuedID)
+		}
 		return nil, nil, nil
 	}
 	var rec *state.DeploymentRecord
@@ -43,10 +53,39 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name string, drop bool)
 		if same, known := d.CreatedBy.MatchRuleOwner(eng.Maker()); known && !same {
 			continue
 		}
-		if d.Source == state.SourceProvision && d.Status == "creating" && d.VMName == name &&
-			d.Region == eng.Config.Region {
+		if d.Source != state.SourceProvision || d.Status != "creating" || d.Region != eng.Config.Region {
+			continue
+		}
+		if continuedID != "" {
+			if d.VMID == continuedID && (name == "" || d.VMName == name) {
+				rec = d
+			}
+			continue
+		}
+		if d.VMName == name {
 			rec = d
 		}
+	}
+	if continuedID != "" {
+		// Always verify the exact continued UUID against the cloud first so a
+		// deleted VM reports the standard VM-gone refusal (and never falls
+		// through to creating a second VM or dropping the record silently).
+		vm, err := eng.Cloud.GetVM(ctx, continuedID)
+		var ce *clierrors.CLIError
+		switch {
+		case stderrors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound:
+			return nil, nil, continuedVMGoneError("provision", continuedID)
+		case err != nil:
+			return nil, nil, provisionVMReadError(continuedID, err)
+		case vm == nil || vm.ID != continuedID:
+			return nil, nil, clierrors.New(clierrors.CodeAPIError, i18n.T("the VM response does not match the recorded ID",
+				"ID в ответе облака не совпадает с сохранённым ID ВМ"), "")
+		case name != "" && vm.Name != "" && vm.Name != name:
+			return nil, nil, continuedVMNameMismatchError("provision", continuedID, vm.Name, name)
+		case rec == nil:
+			return nil, nil, continuedVMRecordMissingError(continuedID)
+		}
+		return rec, vm, nil
 	}
 	if rec == nil {
 		return nil, nil, nil
@@ -153,16 +192,51 @@ const continuedVMDesc = "next_args: its VM"
 // VM of another name is not the one the call would adopt, and is refused
 // too. nil when the call names no VM (a call of its own, not a step) or
 // the VM is there under that name.
+func continuedVMInvalidIDError(id string) error {
+	return clierrors.New(clierrors.CodeUsage,
+		i18n.Tf("%s %s is not a valid UUID; no new VM was created", "%s %s не имеет формата UUID; новая ВМ не создана", continuedVMArg, quoteCloud(id)),
+		i18n.T("Check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM.",
+			"Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ."))
+}
+
+func continuedVMGoneError(tool, id string) error {
+	// The hint names no way round the question: a call without the
+	// argument and with the consent of the step would make the new VM
+	// unasked («Риск», conclusion 129, У1). And what the cut call left
+	// — a floating IP, the folder's record — is named with its way
+	// out (axis 3, У2), for the person to decide.
+	return clierrors.New(clierrors.CodeVMNotFound,
+		i18n.Tf("the VM this call went on with (%s) is no longer there; no new VM was created", "ВМ, которую продолжал вызов (%s), больше нет; новая не создана", id),
+		i18n.Tf("A new VM needs a new consent: ask the person; a call of %[1]s without %[2]s and without confirmed shows its preview. The call that was cut may have left a floating IP and the folder's record of that VM: whether to remove them (destroy vm_id=%[3]s from the same folder) — ask the person.",
+			"Новой ВМ нужно новое согласие: спросите человека; вызов %[1]s без %[2]s и без confirmed покажет превью. Оборванный вызов мог оставить floating IP и запись этой ВМ в папке: убирать ли их (destroy vm_id=%[3]s из той же папки) — спросите человека.",
+			tool, continuedVMArg, id))
+}
+
+func continuedVMRecordMissingError(id string) error {
+	return clierrors.New(clierrors.CodeVMNotFound,
+		i18n.Tf("the local creating record for VM %s is no longer present in this folder; no new VM was created",
+			"локальная запись о создании ВМ %s больше не найдена в этой папке; новая ВМ не создана", id),
+		i18n.Tf("Check VM %[1]s with vm_get (or evo vm get %[1]s) and ask the person before creating or deleting a VM.",
+			"Проверьте ВМ %[1]s командой evo vm get %[1]s и спросите человека перед созданием или удалением ВМ.", id))
+}
+
+func continuedVMNameMismatchError(tool, id, actualName, wantName string) error {
+	if tool == "provision" {
+		return clierrors.New(clierrors.CodeUsage, i18n.Tf("VM %s does not match the requested name", "имя ВМ %s не совпадает с запрошенным", quoteCloud(id)),
+			i18n.T("Call the step with next_args as the answer gave them.", "Вызовите шаг с next_args, как их дал ответ."))
+	}
+	return clierrors.New(clierrors.CodeUsage,
+		i18n.Tf("%s %s is VM %q, and the call names %q: the step goes on with the VM it was given, under its name", "%s %s — это ВМ %q, а вызов называет %q: шаг продолжает ту ВМ, что ему дана, под её именем", continuedVMArg, id, actualName, wantName),
+		i18n.T("Call the step with next_args as the answer gave them.", "Вызовите шаг с next_args, как их дал ответ."))
+}
+
 func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string]any, name string) error {
 	id := stringArg(args, continuedVMArg)
 	if id == "" {
 		return nil
 	}
 	if !isUUID(id) {
-		return clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("%s %s is not a valid UUID; no new VM was created", "%s %s не имеет формата UUID; новая ВМ не создана", continuedVMArg, quoteCloud(id)),
-			i18n.T("Check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM.",
-				"Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ."))
+		return continuedVMInvalidIDError(id)
 	}
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
@@ -171,16 +245,7 @@ func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string
 	vm, err := eng.Cloud.GetVM(ctx, id)
 	var ce *clierrors.CLIError
 	if stderrors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound {
-		// The hint names no way round the question: a call without the
-		// argument and with the consent of the step would make the new VM
-		// unasked («Риск», conclusion 129, У1). And what the cut call left
-		// — a floating IP, the folder's record — is named with its way
-		// out (axis 3, У2), for the person to decide.
-		return clierrors.New(clierrors.CodeVMNotFound,
-			i18n.Tf("the VM this call went on with (%s) is no longer there; no new VM was created", "ВМ, которую продолжал вызов (%s), больше нет; новая не создана", id),
-			i18n.Tf("A new VM needs a new consent: ask the person; a call of %[1]s without %[2]s and without confirmed shows its preview. The call that was cut may have left a floating IP and the folder's record of that VM: whether to remove them (destroy vm_id=%[3]s from the same folder) — ask the person.",
-				"Новой ВМ нужно новое согласие: спросите человека; вызов %[1]s без %[2]s и без confirmed покажет превью. Оборванный вызов мог оставить floating IP и запись этой ВМ в папке: убирать ли их (destroy vm_id=%[3]s из той же папки) — спросите человека.",
-				tool, continuedVMArg, id))
+		return continuedVMGoneError(tool, id)
 	}
 	if err != nil {
 		if tool == "provision" {
@@ -196,13 +261,7 @@ func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string
 		return clierrors.New(clierrors.CodeAPIError, i18n.T("the VM response does not match the requested ID", "ID в ответе облака не совпадает с запрошенным ID ВМ"), "")
 	}
 	if name != "" && vm.Name != "" && vm.Name != name {
-		if tool == "provision" {
-			return clierrors.New(clierrors.CodeUsage, i18n.Tf("VM %s does not match the requested name", "имя ВМ %s не совпадает с запрошенным", quoteCloud(id)),
-				i18n.T("Call the step with next_args as the answer gave them.", "Вызовите шаг с next_args, как их дал ответ."))
-		}
-		return clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("%s %s is VM %q, and the call names %q: the step goes on with the VM it was given, under its name", "%s %s — это ВМ %q, а вызов называет %q: шаг продолжает ту ВМ, что ему дана, под её именем", continuedVMArg, id, vm.Name, name),
-			i18n.T("Call the step with next_args as the answer gave them.", "Вызовите шаг с next_args, как их дал ответ."))
+		return continuedVMNameMismatchError(tool, id, vm.Name, name)
 	}
 	return nil
 }

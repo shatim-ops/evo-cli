@@ -663,7 +663,7 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 		until = time.Now().Add(left)
 	}
 	populatePlanState(eng, plan)
-	return s.applyDeployPlan(ctx, eng, plan, approvedKeys, approvedFile, until, show, localKey)
+	return s.applyDeployPlan(ctx, eng, plan, stringArg(args, continuedVMArg), approvedKeys, approvedFile, until, show, localKey)
 }
 
 // populatePlanState binds adoption and floating IP recovery to the same snapshot.
@@ -684,7 +684,7 @@ func populatePlanState(eng *engine.Engine, plan *deployplan.Plan) {
 	}
 }
 
-func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, approvedKeys []string, approvedFile string, until time.Time, show *deployplan.Progress, localKey bool) (answer string, failed bool) {
+func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, continuedID string, approvedKeys []string, approvedFile string, until time.Time, show *deployplan.Progress, localKey bool) (answer string, failed bool) {
 	planID := plan.PlanID
 	var access provisionAccess
 	var accessFile *config.VMAccess
@@ -762,6 +762,9 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 				i18n.T("Check the VM list before retrying deploy_apply with this plan_id. No new VM was requested.", "Проверьте список ВМ через evo vm list перед повторным evo deploy apply с этим plan_id. Новый запрос создания не отправлялся."))
 			return errAnswer(unk, access.fields(map[string]any{"plan_id": planID})), true
 		}
+		if continuedID != "" && matched.ID != continuedID {
+			return errResult(continuedVMGoneError("deploy_apply", continuedID)), true
+		}
 		if matchedAttempt.ID != "" && matchedAttempt.Owner != "" && matchedAttempt.Owner == makerOwner {
 			access.fileID = matchedAttempt.ID
 		}
@@ -770,12 +773,14 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			return errAnswer(accErr, access.fields(map[string]any{"vm_id": matched.ID, "plan_id": planID})), true
 		}
 		res, err = deployplan.ApplyWithOptions(ctx, eng.Cloud, plan, eng.VMPollTimeout(), until, show, deployplan.ApplyOptions{
-			Adopted:      matched,
-			AdoptNote:    i18n.T("VM of the earlier apply attempt was found — finishing it (idempotent), nothing recreated", "Найдена ВМ от предыдущей попытки применения — завершаем её настройку без повторного создания"),
-			PollInterval: eng.Timings.VMPollInterval,
+			Adopted:       matched,
+			AdoptNote:     i18n.T("VM of the earlier apply attempt was found — finishing it (idempotent), nothing recreated", "Найдена ВМ от предыдущей попытки применения — завершаем её настройку без повторного создания"),
+			ContinuedVMID: continuedID,
+			PollInterval:  eng.Timings.VMPollInterval,
 		})
 	} else {
 		res, err = deployplan.ApplyWithOptions(ctx, eng.Cloud, plan, eng.VMPollTimeout(), until, show, deployplan.ApplyOptions{
+			ContinuedVMID: continuedID,
 			BeforeCreate: func() (string, string, error) {
 				delivery, filled, _, derr := deployPlanDelivery(ctx, eng, plan)
 				if derr != nil {
@@ -833,6 +838,14 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	var foreign *deployplan.ForeignVMError
 	if stderrors.As(err, &foreign) {
 		return foreignVMResult(foreign.Name, foreign.ID, foreign.Status)
+	}
+	var gone *deployplan.ContinuedVMGoneError
+	if stderrors.As(err, &gone) {
+		return errResult(continuedVMGoneError("deploy_apply", gone.ID)), true
+	}
+	var mismatch *deployplan.ContinuedVMNameMismatchError
+	if stderrors.As(err, &mismatch) {
+		return errResult(continuedVMNameMismatchError("deploy_apply", mismatch.ID, mismatch.ActualName, mismatch.WantName)), true
 	}
 
 	// On adopt (no new password generated), recover the proven access_file link
@@ -1905,9 +1918,9 @@ func deployApplyTimeoutHint(planID, vmID string) string {
 			planID, vmID)
 	}
 	return i18n.Tf(
-		"Call deploy_apply again with the same plan_id %s in a few minutes: it adopts the VM and finishes it (IP, SSH, ports); it is billed meanwhile; find VM %s with vm_list (or evo vm list); whether to delete it instead (destroy) — ask the person.",
-		"Повторите evo deploy apply %s через несколько минут: команда подхватит ВМ и завершит настройку (IP, SSH, порты); пока она оплачивается; найти ВМ %s: evo vm list; удалять ли её — спросите человека.",
-		planID, quoteCloud(vmID))
+		"VM %s is billed, but its ID is not a valid UUID, so automatic continuation is unavailable. Check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM.",
+		"ВМ %s оплачивается, но её ID не имеет формата UUID, поэтому автоматическое продолжение недоступно. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ.",
+		quoteCloud(vmID))
 }
 
 func deployApplyStoppedHint(planID, vmID string) string {
@@ -1918,9 +1931,9 @@ func deployApplyStoppedHint(planID, vmID string) string {
 			planID, vmID)
 	}
 	return i18n.Tf(
-		"Ask the user to start VM %s in the Cloud.ru console (or find it with vm_list or evo vm list), then call deploy_apply again with the same plan_id %s; whether to delete it instead (destroy) — ask the person. Retrying before it runs answers the same.",
-		"Попросите человека запустить ВМ %s в консоли Cloud.ru (найти: evo vm list), затем повторите evo deploy apply %s; удалять ли её — спросите человека. Повтор до запуска вернёт тот же ответ.",
-		quoteCloud(vmID), planID)
+		"VM %s is stopped, but its ID is not a valid UUID, so automatic continuation is unavailable. Check the VM list in this project with vm_list (or evo vm list) and ask the person whether to start or delete it in the Cloud.ru console.",
+		"ВМ %s остановлена, но её ID не имеет формата UUID, поэтому автоматическое продолжение недоступно. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека, запускать ли её или удалять в консоли Cloud.ru.",
+		quoteCloud(vmID))
 }
 
 func appliedPlanRunningHint(vmID string) string {

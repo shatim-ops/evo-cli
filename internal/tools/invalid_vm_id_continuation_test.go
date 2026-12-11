@@ -85,9 +85,15 @@ func TestInvalidVMID_NoCarriedConsentContinuation(t *testing.T) {
 				if !strings.Contains(nextText, "evo vm list") || !strings.Contains(strings.ToLower(nextText), "спросите человека") {
 					t.Errorf("RU invalid ID next must name evo vm list and ask the person: %q", nextText)
 				}
+				if !strings.Contains(nextText, "в текущем проекте") || strings.Contains(strings.ToLower(nextText), "в другом проекте") {
+					t.Errorf("RU invalid ID next must scope vm list to current project: %q", nextText)
+				}
 			} else {
 				if !strings.Contains(nextText, "vm_list") || !strings.Contains(strings.ToLower(nextText), "ask the person") {
 					t.Errorf("EN invalid ID next must name vm_list and ask the person: %q", nextText)
+				}
+				if !strings.Contains(nextText, "in this project") || strings.Contains(strings.ToLower(nextText), "in another project") {
+					t.Errorf("EN invalid ID next must scope vm list to current project: %q", nextText)
 				}
 			}
 
@@ -186,9 +192,15 @@ func TestInvalidVMID_NoCarriedConsentContinuation(t *testing.T) {
 				if !strings.Contains(nextText, "evo vm list") || !strings.Contains(strings.ToLower(nextText), "спросите человека") {
 					t.Errorf("RU invalid ID deploy_apply next must name evo vm list and ask the person: %q", nextText)
 				}
+				if !strings.Contains(nextText, "в текущем проекте") || strings.Contains(strings.ToLower(nextText), "в другом проекте") {
+					t.Errorf("RU invalid ID deploy_apply next must scope vm list to current project: %q", nextText)
+				}
 			} else {
 				if !strings.Contains(nextText, "vm_list") || !strings.Contains(strings.ToLower(nextText), "ask the person") {
 					t.Errorf("EN invalid ID deploy_apply next must name vm_list and ask the person: %q", nextText)
+				}
+				if !strings.Contains(nextText, "in this project") || strings.Contains(strings.ToLower(nextText), "in another project") {
+					t.Errorf("EN invalid ID deploy_apply next must scope vm list to current project: %q", nextText)
 				}
 			}
 		})
@@ -203,6 +215,25 @@ func TestInvalidVMID_NoCarriedConsentContinuation(t *testing.T) {
 			}
 			if clerrors.Reason(err) != clerrors.CodeUsage {
 				t.Errorf("reason = %q, want %s (%v)", clerrors.Reason(err), clerrors.CodeUsage, err)
+			}
+			var ce *clerrors.CLIError
+			if !strings.Contains(err.Error(), invalidID) {
+				t.Errorf("continuedVM error missing invalid ID %q: %v", invalidID, err)
+			}
+			if ceErr, ok := err.(*clerrors.CLIError); ok {
+				ce = ceErr
+			}
+			if ce == nil {
+				t.Fatalf("continuedVM error is not *CLIError: %T %v", err, err)
+			}
+			if lang == i18n.RU {
+				if !strings.Contains(ce.Hint, "в текущем проекте") || strings.Contains(strings.ToLower(ce.Hint), "в другом проекте") {
+					t.Errorf("RU continuedVM hint must scope vm list to current project: %q", ce.Hint)
+				}
+			} else {
+				if !strings.Contains(ce.Hint, "in this project") || strings.Contains(strings.ToLower(ce.Hint), "in another project") {
+					t.Errorf("EN continuedVM hint must scope vm list to current project: %q", ce.Hint)
+				}
 			}
 			if cloud.getCalls != 0 {
 				t.Errorf("continuedVM called GetVM %d times for non-UUID, want 0", cloud.getCalls)

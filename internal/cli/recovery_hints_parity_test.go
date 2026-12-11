@@ -6,6 +6,7 @@ package cli
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -91,6 +93,7 @@ func TestDestroyTargeted_CLIAndMCP_TwoVMs_GetVMFailure(t *testing.T) {
 
 	for _, releaseIP := range []bool{false, true} {
 		flag := fmt.Sprintf("--release-ip=%t", releaseIP)
+		var cliJSONHints = map[string]string{}
 		for _, lang := range []string{i18n.RU, i18n.EN} {
 			t.Run(fmt.Sprintf("CLI_%s_%s", lang, flag), func(t *testing.T) {
 				t.Setenv("EVO_LANG", lang)
@@ -108,8 +111,32 @@ func TestDestroyTargeted_CLIAndMCP_TwoVMs_GetVMFailure(t *testing.T) {
 					t.Errorf("CLI stderr must not recommend untargeted evo destroy:\n%s", stderr)
 				}
 			})
+
+			t.Run(fmt.Sprintf("CLI_JSON_%s_%s", lang, flag), func(t *testing.T) {
+				t.Setenv("EVO_LANG", lang)
+				i18n.SetLang(lang)
+				newProcess()
+				code, stdout, stderr := runCLI(t, "", "vm", "delete", targetVMID, flag, "--yes", "--json")
+				if code == 0 || stdout != "" {
+					t.Fatalf("CLI --json: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+				}
+				var envelope struct {
+					Error output.ErrorBody `json:"error"`
+				}
+				if err := json.Unmarshal([]byte(stderr), &envelope); err != nil {
+					t.Fatalf("CLI --json decode stderr %q: %v", stderr, err)
+				}
+				if envelope.Error.Reason != clerrors.CodeAPIError {
+					t.Errorf("CLI --json reason = %q, want %s", envelope.Error.Reason, clerrors.CodeAPIError)
+				}
+				if strings.Contains(envelope.Error.Hint, "evo ") {
+					t.Errorf("CLI --json hint must not emit human CLI command: %q", envelope.Error.Hint)
+				}
+				cliJSONHints[lang] = envelope.Error.Hint
+			})
 		}
 
+		var mcpHint string
 		t.Run(fmt.Sprintf("RealMCP_releaseIP_%t", releaseIP), func(t *testing.T) {
 			prevBase := httpretry.DefaultBase
 			httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -176,14 +203,24 @@ func TestDestroyTargeted_CLIAndMCP_TwoVMs_GetVMFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			hint, _ := fields["hint"].(string)
+			mcpHint = hint
 			wantTarget := fmt.Sprintf("vm_id=%q, release_ip=%t", targetVMID, releaseIP)
 			if !strings.Contains(hint, wantTarget) {
 				t.Errorf("MCP hint = %q, want %q", hint, wantTarget)
+			}
+			if !strings.Contains(hint, "Get the person's approval before confirming it.") {
+				t.Errorf("MCP hint missing approval caveat: %q", hint)
 			}
 			if strings.Contains(hint, "evo destroy") || strings.Contains(fmt.Sprint(fields["error"]), "evo destroy") {
 				t.Errorf("MCP response must not suggest evo destroy: %s", ans.text)
 			}
 		})
+
+		for lang, jsonHint := range cliJSONHints {
+			if jsonHint != mcpHint {
+				t.Errorf("release_ip=%t (%s): CLI --json hint %q != MCP hint %q", releaseIP, lang, jsonHint, mcpHint)
+			}
+		}
 	}
 }
 
@@ -245,6 +282,9 @@ func TestCreatingInvalidVMID_CLIAndMCP_NoCarriedConsent(t *testing.T) {
 		combined := stdout + "\n" + stderr
 		if !strings.Contains(combined, "evo vm list") || !strings.Contains(strings.ToLower(combined), "спросите человека") {
 			t.Errorf("CLI RU vm create must direct to evo vm list and ask the person:\n%s", combined)
+		}
+		if !strings.Contains(combined, "в текущем проекте") || strings.Contains(strings.ToLower(combined), "в другом проекте") {
+			t.Errorf("CLI RU vm create must scope vm list to current project:\n%s", combined)
 		}
 		for _, forbidden := range []string{"команда продолжит эту ВМ", "не создаст вторую", "вторую не создаст"} {
 			if strings.Contains(combined, forbidden) {
@@ -356,6 +396,12 @@ func TestCreatingInvalidVMID_CLIAndMCP_NoCarriedConsent(t *testing.T) {
 		if !strings.Contains(nextText, "vm_list") || strings.Contains(nextText, "confirmed=true") {
 			t.Errorf("MCP provision next = %q, want vm_list and no confirmed=true", nextText)
 		}
+		if !strings.Contains(nextText, "in this project") || strings.Contains(strings.ToLower(nextText), "in another project") {
+			t.Errorf("MCP provision next must scope vm_list to current project: %q", nextText)
+		}
+		if !strings.Contains(strings.ToLower(nextText), "ask the person") {
+			t.Errorf("MCP provision next missing human consent caveat: %q", nextText)
+		}
 	})
 
 	// 3. CLI `evo deploy apply` and real `evo mcp` `deploy_apply` with wait=false.
@@ -411,6 +457,9 @@ func TestCreatingInvalidVMID_CLIAndMCP_NoCarriedConsent(t *testing.T) {
 		combined := stdout + "\n" + stderr
 		if !strings.Contains(combined, "evo vm list") || !strings.Contains(strings.ToLower(combined), "спросите человека") {
 			t.Errorf("CLI RU deploy apply must direct to evo vm list and ask the person:\n%s", combined)
+		}
+		if !strings.Contains(combined, "в текущем проекте") || strings.Contains(strings.ToLower(combined), "в другом проекте") {
+			t.Errorf("CLI RU deploy apply must scope vm list to current project:\n%s", combined)
 		}
 		for _, forbidden := range []string{"команда продолжит эту ВМ", "не создаст вторую", "вторую не создаст"} {
 			if strings.Contains(combined, forbidden) {
@@ -474,6 +523,136 @@ func TestCreatingInvalidVMID_CLIAndMCP_NoCarriedConsent(t *testing.T) {
 		nextText, _ := fields["next"].(string)
 		if !strings.Contains(nextText, "vm_list") || strings.Contains(nextText, "confirmed=true") {
 			t.Errorf("MCP deploy_apply next = %q, want vm_list and no confirmed=true", nextText)
+		}
+		if !strings.Contains(nextText, "in this project") || strings.Contains(strings.ToLower(nextText), "in another project") {
+			t.Errorf("MCP deploy_apply next must scope vm_list to current project: %q", nextText)
+		}
+		if !strings.Contains(strings.ToLower(nextText), "ask the person") {
+			t.Errorf("MCP deploy_apply next missing human consent caveat: %q", nextText)
+		}
+	})
+}
+
+// End-to-end OIDC error body canary check: when the OIDC token exchange fails
+// with an HTTP error body containing a sensitive canary, neither CLI
+// diagnostics, CLI --json, nor real `evo mcp` (`k8s_kubeconfig`) may echo that
+// canary.
+func TestK8sKubeconfig_OIDCErrorBodyCanaryNotLeaked_CLIAndMCP(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		clusterID = "0000c1c1-0000-4000-8000-000000000033"
+		canary    = "CANARY-OIDC-BODY-LEAK-774129"
+		rawKC     = "apiVersion: v1\nkind: Config\nusers:\n- name: c\n  user:\n    exec:\n      args:\n      - --iam-url=https://id.cloud.ru/auth/system/openid/token\n"
+	)
+	encodedKC := base64.StdEncoding.EncodeToString([]byte(rawKC))
+
+	dir := t.TempDir()
+	t.Chdir(dir)
+	isolateHome(t)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("CLOUDRU_KEY_ID", fakeKeyID)
+	t.Setenv("CLOUDRU_SECRET", fakeSecret)
+	t.Setenv("CLOUDRU_PROJECT_ID", pvProject)
+
+	prevBase := httpretry.DefaultBase
+	httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonResp := func(status int, body string) *http.Response {
+			return &http.Response{
+				StatusCode: status,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    r,
+			}
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/auth/token"):
+			return jsonResp(http.StatusOK, `{"access_token":"tok","expires_in":3600}`), nil
+		case strings.Contains(r.URL.Path, ":getKubeConfig"):
+			return jsonResp(http.StatusOK, `{"config":"`+encodedKC+`"}`), nil
+		case strings.HasSuffix(r.URL.Path, "/openid/token"):
+			return jsonResp(http.StatusUnauthorized, `{"error":"invalid_client","echo":"`+canary+`"}`), nil
+		default:
+			return jsonResp(http.StatusNotFound, `{"message":"unexpected `+r.URL.Path+`"}`), nil
+		}
+	})
+	t.Cleanup(func() { httpretry.DefaultBase = prevBase })
+
+	t.Run("CLI_RU", func(t *testing.T) {
+		t.Setenv("EVO_LANG", i18n.RU)
+		i18n.SetLang(i18n.RU)
+		newProcess()
+		code, stdout, stderr := runCLI(t, "", "k8s", "kubeconfig", clusterID)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit, got 0 (stdout=%q stderr=%q)", stdout, stderr)
+		}
+		if strings.Contains(stdout+stderr, canary) {
+			t.Errorf("CLI RU leaked OIDC error body canary:\nstdout=%q\nstderr=%q", stdout, stderr)
+		}
+		if !strings.Contains(stderr, "HTTP 401") {
+			t.Errorf("CLI RU missing HTTP 401 status:\n%s", stderr)
+		}
+	})
+
+	t.Run("CLI_JSON", func(t *testing.T) {
+		t.Setenv("EVO_LANG", i18n.RU)
+		i18n.SetLang(i18n.RU)
+		newProcess()
+		code, stdout, stderr := runCLI(t, "", "k8s", "kubeconfig", clusterID, "--json")
+		if code == 0 || stdout != "" {
+			t.Fatalf("CLI --json: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if strings.Contains(stderr, canary) {
+			t.Errorf("CLI --json leaked OIDC error body canary:\n%s", stderr)
+		}
+		if !strings.Contains(stderr, "HTTP 401") {
+			t.Errorf("CLI --json missing HTTP 401 status:\n%s", stderr)
+		}
+	})
+
+	t.Run("RealMCP_k8s_kubeconfig", func(t *testing.T) {
+		t.Setenv("EVO_LANG", i18n.RU)
+		i18n.SetLang(i18n.RU)
+		newProcess()
+		reqBytes, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "k8s_kubeconfig",
+				"arguments": map[string]any{
+					"cluster_id":  clusterID,
+					"embed_token": true,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, stderr := runCLI(t, stdioInit+string(reqBytes)+"\n", "mcp")
+		if code != 0 {
+			t.Fatalf("evo mcp exit=%d stderr=%q", code, stderr)
+		}
+		if strings.Contains(stdout+stderr, canary) {
+			t.Errorf("MCP k8s_kubeconfig leaked OIDC error body canary:\nstdout=%q\nstderr=%q", stdout, stderr)
+		}
+		var raw string
+		for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+			if strings.Contains(line, `"id":1`) {
+				raw = line
+				break
+			}
+		}
+		if raw == "" {
+			t.Fatalf("missing id:1 in stdout=%q stderr=%q", stdout, stderr)
+		}
+		ans, _ := roDecode(t, []byte(raw))
+		if !ans.isErr {
+			t.Fatalf("expected error from k8s_kubeconfig, got %s", raw)
+		}
+		if !strings.Contains(ans.text, "HTTP 401") {
+			t.Errorf("MCP k8s_kubeconfig error missing HTTP 401: %s", ans.text)
 		}
 	})
 }

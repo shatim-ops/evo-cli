@@ -342,6 +342,9 @@ func TestProvisionProgress_ConsentCaveatInStderrAndFinalAnswer(t *testing.T) {
 					if !strings.Contains(strings.ToLower(stderr), "ask the person") {
 						t.Errorf("EN/%s stderr progress line missing human-consent caveat: %q", mode, stderr)
 					}
+					if !strings.Contains(strings.ToLower(answer), "ask the person") {
+						t.Errorf("EN/%s final answer missing human-consent caveat: %q", mode, answer)
+					}
 				}
 			})
 		}

@@ -74,6 +74,11 @@ func TestFinishApply_InterruptedRequiresStrictUUID(t *testing.T) {
 				if strings.Contains(got, "evo vm get") || strings.Contains(got, "evo vm delete") {
 					t.Errorf("%s bad ID %q interpolated into command: %s", lang, bad, got)
 				}
+				for _, deny := range []string{"повторите evo deploy apply", "call deploy_apply again", "подхвачена", "adopted"} {
+					if strings.Contains(got, deny) {
+						t.Errorf("%s bad ID %q must not promise plan adoption (%q): %s", lang, bad, deny, got)
+					}
+				}
 				if !strings.Contains(got, strconv.Quote(bad)) {
 					t.Errorf("%s bad ID %q is not quoted in error: %s", lang, bad, got)
 				}
@@ -84,8 +89,16 @@ func TestFinishApply_InterruptedRequiresStrictUUID(t *testing.T) {
 					if !strings.Contains(strings.ToLower(got), "спросите человека") {
 						t.Errorf("RU bad ID %q missing human consent caveat: %s", bad, got)
 					}
-				} else if !strings.Contains(strings.ToLower(got), "ask the person") {
-					t.Errorf("EN bad ID %q missing human consent caveat: %s", bad, got)
+					if !strings.Contains(got, "в текущем проекте") || strings.Contains(strings.ToLower(got), "в другом проекте") {
+						t.Errorf("RU bad ID %q must scope vm list to current project: %s", bad, got)
+					}
+				} else {
+					if !strings.Contains(strings.ToLower(got), "ask the person") {
+						t.Errorf("EN bad ID %q missing human consent caveat: %s", bad, got)
+					}
+					if !strings.Contains(got, "in this project") || strings.Contains(strings.ToLower(got), "in another project") {
+						t.Errorf("EN bad ID %q must scope vm list to current project: %s", bad, got)
+					}
 				}
 			}
 		})
