@@ -396,11 +396,12 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			rec.CreatedAt = old.CreatedAt
 			// A retry of the same plan/VM/project that could not read the VM's
 			// interface returns no floating IP: carry over the prior record only
-			// when project, plan_id, and VM ID all match so a new plan adopting
-			// a stopped VM never inherits an earlier plan's floating IP.
-			samePlanVM := old.VMID != "" && old.VMID == rec.VMID &&
-				projectscope.Canonical(old.ProjectID) == projectscope.Canonical(rec.ProjectID) &&
-				old.PlanID != "" && old.PlanID == rec.PlanID
+			// when VM ID, project (when both are recorded), and plan_id match so
+			// a foreign project or a new plan adopting a stopped VM never
+			// inherits an earlier plan's floating IP.
+			sameProject := old.ProjectID == "" || rec.ProjectID == "" ||
+				projectscope.Canonical(old.ProjectID) == projectscope.Canonical(rec.ProjectID)
+			samePlanVM := old.VMID != "" && old.VMID == rec.VMID && sameProject && old.PlanID == rec.PlanID
 			if rec.FloatingIPExternal {
 				rec.FloatingIPID = ""
 				rec.FloatingIPOwned = false

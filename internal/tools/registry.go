@@ -20,7 +20,8 @@ package tools
 
 import (
 	"context"
-	crand "crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -218,12 +219,21 @@ type previewSigEntry struct {
 }
 
 type previewTokenEntry struct {
-	key       string
-	sig       string
-	scope     string
-	stateless bool
-	expiresAt time.Time
-	lastUsed  time.Time
+	key            string
+	sig            string
+	statelessUntil time.Time
+	scopes         map[string]time.Time
+	expiresAt      time.Time
+	lastUsed       time.Time
+}
+
+func previewTokenFor(sig string) string {
+	sum := sha256.Sum256([]byte(sig))
+	return "pt-" + hex.EncodeToString(sum[:12])
+}
+
+func previewTokenMapKey(key, token string) string {
+	return key + "\x00" + token
 }
 
 func supportsPreviewToken(name string) bool {
@@ -297,8 +307,18 @@ func (r *Registry) sweepExpiredPreviewSigsLocked(now time.Time) {
 		}
 	}
 	for tok, e := range r.previewTokens {
-		if !now.Before(e.expiresAt) {
+		if !e.statelessUntil.IsZero() && !now.Before(e.statelessUntil) {
+			e.statelessUntil = time.Time{}
+		}
+		for sc, exp := range e.scopes {
+			if !now.Before(exp) {
+				delete(e.scopes, sc)
+			}
+		}
+		if e.statelessUntil.IsZero() && len(e.scopes) == 0 {
 			delete(r.previewTokens, tok)
+		} else {
+			r.previewTokens[tok] = e
 		}
 	}
 }
@@ -321,7 +341,9 @@ func (r *Registry) storePreviewSig(ctx context.Context, key, sig string, resetSt
 	now := clock.Now()
 	ttl := r.previewSigTTL()
 	limit := r.previewSigMax()
-	token := "pt-" + crand.Text()
+	token := previewTokenFor(sig)
+	tokKey := previewTokenMapKey(key, token)
+	exp := now.Add(ttl)
 	r.previewMu.Lock()
 	defer r.previewMu.Unlock()
 	if r.previewSigs == nil {
@@ -362,33 +384,44 @@ func (r *Registry) storePreviewSig(ctx context.Context, key, sig string, resetSt
 		key:       key,
 		sig:       sig,
 		stateless: stateless,
-		expiresAt: now.Add(ttl),
+		expiresAt: exp,
 		lastUsed:  now,
 	}
 	if !stateless {
 		delete(r.previewStale, fullKey)
-		return ""
 	}
-	if len(r.previewTokens) >= limit {
+	e, exists := r.previewTokens[tokKey]
+	if !exists && len(r.previewTokens) >= limit {
 		var oldestTok string
 		var oldestTime time.Time
-		for tok, e := range r.previewTokens {
-			if oldestTok == "" || e.lastUsed.Before(oldestTime) {
-				oldestTok, oldestTime = tok, e.lastUsed
+		for tok, cur := range r.previewTokens {
+			if oldestTok == "" || cur.lastUsed.Before(oldestTime) {
+				oldestTok, oldestTime = tok, cur.lastUsed
 			}
 		}
 		if oldestTok != "" {
 			delete(r.previewTokens, oldestTok)
 		}
 	}
-	r.previewTokens[token] = previewTokenEntry{
-		key:       key,
-		sig:       sig,
-		scope:     scope,
-		stateless: stateless,
-		expiresAt: now.Add(ttl),
-		lastUsed:  now,
+	if !exists || e.key != key || e.sig != sig {
+		e = previewTokenEntry{
+			key: key,
+			sig: sig,
+		}
 	}
+	if stateless {
+		e.statelessUntil = exp
+	} else {
+		if e.scopes == nil {
+			e.scopes = map[string]time.Time{}
+		}
+		e.scopes[scope] = exp
+	}
+	if exp.After(e.expiresAt) {
+		e.expiresAt = exp
+	}
+	e.lastUsed = now
+	r.previewTokens[tokKey] = e
 	return token
 }
 
@@ -398,18 +431,35 @@ func (r *Registry) checkPreviewSigWithToken(ctx context.Context, key, token stri
 	}
 	if token != "" {
 		scope := clientScope(ctx)
+		stateless := isStatelessScope(scope)
+		tokKey := previewTokenMapKey(key, token)
 		now := clock.Now()
 		r.previewMu.Lock()
 		defer r.previewMu.Unlock()
-		e, ok := r.previewTokens[token]
-		if !ok {
+		e, ok := r.previewTokens[tokKey]
+		if !ok || e.key != key {
 			return "", previewSigStale
 		}
-		if !now.Before(e.expiresAt) {
-			delete(r.previewTokens, token)
-			return "", previewSigStale
+		if stateless {
+			if e.statelessUntil.IsZero() || !now.Before(e.statelessUntil) {
+				e.statelessUntil = time.Time{}
+				if len(e.scopes) == 0 {
+					delete(r.previewTokens, tokKey)
+				} else {
+					r.previewTokens[tokKey] = e
+				}
+				return "", previewSigStale
+			}
+			return e.sig, previewSigValid
 		}
-		if e.key != key || (!e.stateless && e.scope != scope) {
+		exp, ok := e.scopes[scope]
+		if !ok || !now.Before(exp) {
+			delete(e.scopes, scope)
+			if e.statelessUntil.IsZero() && len(e.scopes) == 0 {
+				delete(r.previewTokens, tokKey)
+			} else {
+				r.previewTokens[tokKey] = e
+			}
 			return "", previewSigStale
 		}
 		return e.sig, previewSigValid
@@ -484,9 +534,22 @@ func (r *Registry) forgetPreviewToken(ctx context.Context, key, token string) {
 	}
 	if token != "" {
 		scope := clientScope(ctx)
+		stateless := isStatelessScope(scope)
+		tokKey := previewTokenMapKey(key, token)
 		r.previewMu.Lock()
-		delete(r.previewTokens, token)
-		if !isStatelessScope(scope) {
+		if e, ok := r.previewTokens[tokKey]; ok {
+			if stateless {
+				e.statelessUntil = time.Time{}
+			} else {
+				delete(e.scopes, scope)
+			}
+			if e.statelessUntil.IsZero() && len(e.scopes) == 0 {
+				delete(r.previewTokens, tokKey)
+			} else {
+				r.previewTokens[tokKey] = e
+			}
+		}
+		if !stateless {
 			fullKey := scopedPreviewKey(ctx, key)
 			delete(r.previewSigs, fullKey)
 			delete(r.previewStale, fullKey)
@@ -514,6 +577,16 @@ func (r *Registry) forgetPreviewSig(ctx context.Context, key string) {
 		fullKey := scopedPreviewKey(ctx, key)
 		delete(r.previewSigs, fullKey)
 		delete(r.previewStale, fullKey)
+		for tok, e := range r.previewTokens {
+			if e.key == key {
+				delete(e.scopes, scope)
+				if e.statelessUntil.IsZero() && len(e.scopes) == 0 {
+					delete(r.previewTokens, tok)
+				} else {
+					r.previewTokens[tok] = e
+				}
+			}
+		}
 	}
 	r.previewMu.Unlock()
 }
@@ -537,8 +610,13 @@ func (r *Registry) ForgetClientPreviewSigs(scope string) {
 		}
 	}
 	for tok, e := range r.previewTokens {
-		if !e.stateless && e.scope == scope {
-			delete(r.previewTokens, tok)
+		if _, ok := e.scopes[scope]; ok {
+			delete(e.scopes, scope)
+			if e.statelessUntil.IsZero() && len(e.scopes) == 0 {
+				delete(r.previewTokens, tok)
+			} else {
+				r.previewTokens[tok] = e
+			}
 		}
 	}
 	r.previewMu.Unlock()

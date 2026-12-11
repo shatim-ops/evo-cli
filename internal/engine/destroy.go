@@ -753,7 +753,7 @@ func (e *Engine) CheckRecordedFIPProvenance(ctx context.Context, rec *state.Depl
 	if card.OnNATGateway() {
 		return true, i18n.T("it belongs to a NAT gateway", "он принадлежит NAT-шлюзу"), nil
 	}
-	if provision.IsEvoFIPOf(card.Name, rec.VMID, rec.VMName) {
+	if provision.IsRecordedEvoFIPOf(card.Name, rec.VMID, rec.VMName) {
 		return false, "", nil
 	}
 	if len(lost) > 0 {
