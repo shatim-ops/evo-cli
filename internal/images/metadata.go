@@ -291,10 +291,7 @@ func FillMetadata(fields []provision.ImageMetadataField, in Inputs) (map[string]
 						if ContainsUnsupportedDSAKey(v, true) {
 							return nil, res, ErrUnsupportedDSAMetadataField(f.Name)
 						}
-						return nil, res, clierrors.New(clierrors.CodeConfigInvalid,
-							i18n.Tf("image metadata field %q requires a public SSH key", "полю метаданных образа %q нужен публичный SSH-ключ", f.Name),
-							i18n.Tf("Set image_metadata.%[1]s (evo vm create: --meta %[1]s=…) to one OpenSSH .pub key (standard authorized_keys options are allowed; Ed25519, RSA, or ECDSA; DSA/ssh-dss is not supported).",
-								"Передайте в image_metadata.%[1]s (evo vm create: --meta %[1]s=…) один публичный ключ OpenSSH из файла .pub (допустимы стандартные опции authorized_keys; поддерживаются Ed25519, RSA или ECDSA; DSA/ssh-dss не поддерживается).", f.Name))
+						return nil, res, ErrInvalidMetadataPublicKey(f.Name)
 					}
 					meta[f.Name] = key
 				} else if ContainsUnsupportedDSAKey(v, true) {

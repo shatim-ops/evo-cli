@@ -403,11 +403,30 @@ func TestParseOwnerPublicKey_AuthorizedKeysOptionsAndDSAOptions(t *testing.T) {
 				}
 			}
 
-			// Invalid non-DSA hint must not forbid authorized_keys options.
-			_, err := ParseOwnerPublicKey("garbage-key")
-			ce := err.(*clierrors.CLIError)
-			if strings.Contains(ce.Hint, "without authorized_keys options") || strings.Contains(ce.Hint, "без опций authorized_keys") {
-				t.Errorf("lang=%s ParseOwnerPublicKey hint still forbids options: %q", lang.code, ce.Hint)
+			// Invalid non-DSA hint must mention FIDO/SK and not forbid authorized_keys options.
+			for _, bad := range []string{
+				"garbage-key",
+				"unknown-opt " + edKey,
+				`no-pty="x" ` + edKey,
+				"command " + edKey,
+			} {
+				_, err := ParseOwnerPublicKey(bad)
+				if got := clierrors.Reason(err); got != clierrors.CodeConfigInvalid {
+					t.Fatalf("lang=%s ParseOwnerPublicKey(%q) reason=%q, want CONFIG_INVALID", lang.code, bad, got)
+				}
+				ce := err.(*clierrors.CLIError)
+				if !strings.Contains(ce.Hint, "FIDO/SK") {
+					t.Errorf("lang=%s ParseOwnerPublicKey(%q) hint missing FIDO/SK: %q", lang.code, bad, ce.Hint)
+				}
+				if strings.Contains(ce.Hint, "without authorized_keys options") || strings.Contains(ce.Hint, "без опций authorized_keys") {
+					t.Errorf("lang=%s ParseOwnerPublicKey hint still forbids options: %q", lang.code, ce.Hint)
+				}
+			}
+
+			// DSA hint must also mention FIDO/SK.
+			_, dsaErr := ParseOwnerPublicKey(dsaKey)
+			if ce := dsaErr.(*clierrors.CLIError); !strings.Contains(ce.Hint, "FIDO/SK") {
+				t.Errorf("lang=%s DSA hint missing FIDO/SK: %q", lang.code, ce.Hint)
 			}
 		})
 	}

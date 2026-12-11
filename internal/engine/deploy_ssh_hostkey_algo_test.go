@@ -25,6 +25,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/deploy"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -545,7 +546,7 @@ func TestDeployPreview_UserAuthorizedKeys_DSARefusedZeroCallsAndModernOptionsAcc
 		}
 	})
 
-	t.Run("zero_auth_calls_on_dsa_in_image_metadata_public_key", func(t *testing.T) {
+	t.Run("legacy_data_dir_reports_actual_path", func(t *testing.T) {
 		cloud := catalogForDeploy()
 		eng, dir := newTestEngine(t, cloud, newMockDeployer())
 		authCount := &countingAuth{}
@@ -553,14 +554,62 @@ func TestDeployPreview_UserAuthorizedKeys_DSARefusedZeroCallsAndModernOptionsAcc
 		opts := newDeployOpts(t, dir)
 		eng.Config.ComposeFile = opts.ComposeFile
 		eng.Config.ImageID = imgUbuntu
-		eng.Config.ImageMetadata = map[string]string{"public_key": "no-pty " + dsaKey}
+
+		// Use legacy data directory (.cloudru-vm) and legacy filename without .evo
+		// so config.DataDir resolves .cloudru-vm and reports the actual read path.
+		_ = os.RemoveAll(filepath.Join(dir, config.DataDirName))
+		keyPath := filepath.Join(dir, config.LegacyDataDirName, "captain_authorized_keys")
+		if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(keyPath, []byte(dsaKey+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 
 		p, err := eng.DeployPreview(context.Background(), "")
 		if p != nil || clerrors.Reason(err) != clerrors.CodeConfigInvalid {
 			t.Fatalf("DeployPreview = (%v, %v), want nil + CONFIG_INVALID", p, err)
 		}
+		wantPath := config.LegacyDataDirName + "/captain_authorized_keys"
+		if !strings.Contains(err.Error(), wantPath) {
+			t.Errorf("error = %q, want actual path %s", err.Error(), wantPath)
+		}
 		if authCount.calls != 0 {
-			t.Errorf("DeployPreview made %d auth calls for DSA public_key, want 0", authCount.calls)
+			t.Errorf("DeployPreview made %d auth calls, want 0", authCount.calls)
+		}
+	})
+
+	t.Run("compose_multiline_validates_every_line_for_garbage_options_and_cr", func(t *testing.T) {
+		for _, bad := range []struct {
+			name string
+			val  string
+		}{
+			{"garbage_second_line", edKey + "\nnot-a-valid-key"},
+			{"unknown_option", "unknown-opt " + edKey},
+			{"flag_with_value", `no-pty="x" ` + edKey},
+			{"internal_cr_in_comment", edKey + "\rinjected"},
+		} {
+			t.Run(bad.name, func(t *testing.T) {
+				cloud := catalogForDeploy()
+				eng, dir := newTestEngine(t, cloud, newMockDeployer())
+				opts := newDeployOpts(t, dir)
+				eng.Config.ComposeFile = opts.ComposeFile
+				eng.Config.ImageID = imgUbuntu
+				eng.Config.ImageMetadata = map[string]string{"public_key": bad.val}
+
+				p, err := eng.DeployPreview(context.Background(), "")
+				if p != nil || clerrors.Reason(err) != clerrors.CodeConfigInvalid {
+					t.Fatalf("DeployPreview(%s) = (%v, %v), want nil + CONFIG_INVALID", bad.name, p, err)
+				}
+				var gateCalls int
+				opts.Gate = func(_ context.Context, _ *confirm.Preview) (bool, error) {
+					gateCalls++
+					return true, nil
+				}
+				if err := eng.Deploy(context.Background(), opts); clerrors.Reason(err) != clerrors.CodeConfigInvalid || gateCalls != 0 || cloud.createCalled {
+					t.Fatalf("Deploy(%s): err=%v gateCalls=%d createCalled=%v", bad.name, err, gateCalls, cloud.createCalled)
+				}
+			})
 		}
 	})
 }

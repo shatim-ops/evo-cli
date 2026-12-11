@@ -85,14 +85,53 @@ func LooksLikeSSHPublicKey(s string) bool {
 func ErrUnsupportedDSAMetadataField(fieldName string) error {
 	return clierrors.New(clierrors.CodeConfigInvalid,
 		i18n.Tf("image metadata field %q uses unsupported SSH key algorithm ssh-dss (DSA)", "поле метаданных образа %q использует неподдерживаемый алгоритм SSH-ключа ssh-dss (DSA)", fieldName),
-		i18n.Tf("DSA (ssh-dss) keys are no longer supported. Generate an Ed25519 key (ssh-keygen -t ed25519) or set image_metadata.%[1]s (evo vm create: --meta %[1]s=…) to an RSA/ECDSA OpenSSH .pub key.",
-			"Ключи DSA (ssh-dss) больше не поддерживаются. Создайте ключ Ed25519 (ssh-keygen -t ed25519) или передайте в image_metadata.%[1]s (evo vm create: --meta %[1]s=…) публичный ключ RSA или ECDSA из файла .pub.", fieldName))
+		i18n.Tf("DSA (ssh-dss) keys are no longer supported. Generate an Ed25519 key (ssh-keygen -t ed25519) or set image_metadata.%[1]s (evo vm create: --meta %[1]s=…) to an RSA, ECDSA, or FIDO/SK OpenSSH .pub key.",
+			"Ключи DSA (ssh-dss) больше не поддерживаются. Создайте ключ Ed25519 (ssh-keygen -t ed25519) или передайте в image_metadata.%[1]s (evo vm create: --meta %[1]s=…) публичный ключ RSA, ECDSA или FIDO/SK из файла .pub.", fieldName))
 }
 
+// ErrInvalidMetadataPublicKey builds the CONFIG_INVALID error for an image
+// metadata key field carrying an invalid or malformed public SSH key value.
+func ErrInvalidMetadataPublicKey(fieldName string) error {
+	return clierrors.New(clierrors.CodeConfigInvalid,
+		i18n.Tf("image metadata field %q requires a public SSH key", "полю метаданных образа %q нужен публичный SSH-ключ", fieldName),
+		i18n.Tf("Set image_metadata.%[1]s (evo vm create: --meta %[1]s=…) to one OpenSSH .pub key (standard authorized_keys options are allowed; Ed25519, RSA, ECDSA, or FIDO/SK; DSA/ssh-dss is not supported).",
+			"Передайте в image_metadata.%[1]s (evo vm create: --meta %[1]s=…) один публичный ключ OpenSSH из файла .pub (допустимы стандартные опции authorized_keys; поддерживаются Ed25519, RSA, ECDSA или FIDO/SK; DSA/ssh-dss не поддерживается).", fieldName))
+}
+
+// Standard OpenSSH authorized_keys options per sshd(8) (case-insensitive names).
+var (
+	authorizedKeysFlagOptions = map[string]struct{}{
+		"agent-forwarding":    {},
+		"cert-authority":      {},
+		"no-agent-forwarding": {},
+		"no-port-forwarding":  {},
+		"no-pty":              {},
+		"no-touch-required":   {},
+		"no-user-rc":          {},
+		"no-x11-forwarding":   {},
+		"port-forwarding":     {},
+		"pty":                 {},
+		"restrict":            {},
+		"user-rc":             {},
+		"verify-required":     {},
+		"x11-forwarding":      {},
+	}
+	authorizedKeysValueOptions = map[string]struct{}{
+		"command":      {},
+		"environment":  {},
+		"expiry-time":  {},
+		"from":         {},
+		"permitlisten": {},
+		"permitopen":   {},
+		"principals":   {},
+		"tunnel":       {},
+	}
+)
+
 // ParseOwnerPublicKeyLine validates a single-line OpenSSH public key entry
-// (plain or with standard authorized_keys options as accepted by
-// ssh.ParseAuthorizedKey), rejecting empty values, multiline input, NUL bytes,
-// OpenSSH certificates, and unsupported/invalid keys (including legacy ssh-dss).
+// (plain or with standard OpenSSH sshd(8) authorized_keys options), rejecting
+// empty values, multiline input, CR/NUL bytes, OpenSSH certificates, unknown or
+// malformed options, and unsupported/invalid keys (including legacy ssh-dss).
 // On success it returns the trimmed entry verbatim (preserving any
 // authorized_keys options and trailing comment) and true.
 func ParseOwnerPublicKeyLine(raw string) (string, bool) {
@@ -107,7 +146,53 @@ func ParseOwnerPublicKeyLine(raw string) (string, bool) {
 	if _, cert := pub.(*ssh.Certificate); cert {
 		return "", false
 	}
+	// If the leading token is not the key type itself, ssh.ParseAuthorizedKey
+	// parsed a leading options field; validate every option name and syntax
+	// against OpenSSH sshd(8) rules.
+	if tok, _, _ := cutASCIIWhitespace(key); tok != pub.Type() {
+		rawOpts, ok := splitAuthorizedKeysOptionsField(key)
+		if !ok || len(rawOpts) == 0 {
+			return "", false
+		}
+		for _, opt := range rawOpts {
+			if !validAuthorizedKeysOption(opt) {
+				return "", false
+			}
+		}
+	}
 	return key, true
+}
+
+// ValidateAuthorizedKeysMetadataField validates a single-line or multiline
+// OpenSSH authorized_keys value for Compose image_metadata key fields.
+// Standard CRLF line endings, blank lines, and '#' comment lines are allowed;
+// every active line is validated with ParseOwnerPublicKeyLine (rejecting
+// ssh-dss/DSA, malformed lines, internal CR/NUL bytes, certificates, and
+// unknown or malformed authorized_keys options). At least one active valid key
+// line must be present. Callers preserve the original value verbatim on success.
+func ValidateAuthorizedKeysMetadataField(fieldName, raw string) error {
+	if ContainsUnsupportedDSAKey(raw, true) {
+		return ErrUnsupportedDSAMetadataField(fieldName)
+	}
+	active := 0
+	for _, line := range strings.Split(raw, "\n") {
+		rawLine := strings.TrimSuffix(line, "\r")
+		if strings.ContainsAny(rawLine, "\r\x00") {
+			return ErrInvalidMetadataPublicKey(fieldName)
+		}
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if _, ok := ParseOwnerPublicKeyLine(trimmed); !ok {
+			return ErrInvalidMetadataPublicKey(fieldName)
+		}
+		active++
+	}
+	if active == 0 {
+		return ErrInvalidMetadataPublicKey(fieldName)
+	}
+	return nil
 }
 
 // FirstUnsupportedDSAKeyLine scans content line by line (1-based) and returns
@@ -116,7 +201,8 @@ func ParseOwnerPublicKeyLine(raw string) (string, bool) {
 // options), or 0 if none is found.
 func FirstUnsupportedDSAKeyLine(content string) int {
 	for i, line := range strings.Split(content, "\n") {
-		trimmed := strings.TrimSpace(line)
+		rawLine := strings.TrimSuffix(line, "\r")
+		trimmed := strings.TrimSpace(rawLine)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
@@ -133,32 +219,8 @@ func ErrUnsupportedDSAUserKeysFile(relPath string, line int) error {
 	return clierrors.New(clierrors.CodeConfigInvalid,
 		i18n.Tf("%s line %d uses unsupported SSH key algorithm ssh-dss (DSA)",
 			"файл %s (строка %d) содержит неподдерживаемый алгоритм SSH-ключа ssh-dss (DSA)", relPath, line),
-		i18n.Tf("DSA (ssh-dss) keys are no longer supported. Replace the ssh-dss entry in %s with an Ed25519 (ssh-keygen -t ed25519), RSA, or ECDSA OpenSSH .pub key.",
-			"Ключи DSA (ssh-dss) больше не поддерживаются. Замените строку ssh-dss в %s на публичный ключ Ed25519 (ssh-keygen -t ed25519), RSA или ECDSA из файла .pub.", relPath))
-}
-
-// RejectUnsupportedDSAKeyFields checks explicit image_metadata values for
-// well-known public SSH key field names (public_key, ssh_key, ssh_public_key)
-// in sorted key order and rejects any active ssh-dss (DSA) key before network
-// calls. Non-key fields (such as text descriptions) are left to schema-aware
-// FillMetadata validation.
-func RejectUnsupportedDSAKeyFields(values map[string]string) error {
-	if len(values) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(values))
-	for k := range values {
-		if IsKeyMetadataFieldName(k) {
-			keys = append(keys, k)
-		}
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		if ContainsUnsupportedDSAKey(values[k], true) {
-			return ErrUnsupportedDSAMetadataField(k)
-		}
-	}
-	return nil
+		i18n.Tf("DSA (ssh-dss) keys are no longer supported. Replace the ssh-dss entry in %s with an Ed25519 (ssh-keygen -t ed25519), RSA, ECDSA, or FIDO/SK OpenSSH .pub key.",
+			"Ключи DSA (ssh-dss) больше не поддерживаются. Замените строку ssh-dss в %s на публичный ключ Ed25519 (ssh-keygen -t ed25519), RSA, ECDSA или FIDO/SK из файла .pub.", relPath))
 }
 
 // RejectUnsupportedDSAValues checks explicit image_metadata values in sorted
@@ -202,6 +264,82 @@ func skipAuthorizedKeysOptions(s string) (string, bool) {
 		return "", false
 	}
 	return rest, true
+}
+
+func splitAuthorizedKeysOptionsField(s string) ([]string, bool) {
+	var opts []string
+	inQuote := false
+	escaped := false
+	start := 0
+	i := 0
+	for i < len(s) {
+		b := s[i]
+		if inQuote {
+			if escaped {
+				escaped = false
+			} else if b == '\\' {
+				escaped = true
+			} else if b == '"' {
+				inQuote = false
+			}
+			i++
+			continue
+		}
+		if b == ' ' || b == '\t' {
+			break
+		}
+		if b == '"' {
+			inQuote = true
+			i++
+			continue
+		}
+		if b == ',' {
+			if i == start {
+				return nil, false
+			}
+			opts = append(opts, s[start:i])
+			start = i + 1
+		}
+		i++
+	}
+	if inQuote || i == start || i >= len(s) {
+		return nil, false
+	}
+	opts = append(opts, s[start:i])
+	return opts, true
+}
+
+func validAuthorizedKeysOption(opt string) bool {
+	if opt == "" {
+		return false
+	}
+	eq := strings.IndexByte(opt, '=')
+	if eq < 0 {
+		_, ok := authorizedKeysFlagOptions[strings.ToLower(opt)]
+		return ok
+	}
+	name := strings.ToLower(opt[:eq])
+	if _, ok := authorizedKeysValueOptions[name]; !ok {
+		return false
+	}
+	val := opt[eq+1:]
+	if len(val) < 2 || val[0] != '"' || val[len(val)-1] != '"' {
+		return false
+	}
+	escaped := false
+	for i := 1; i < len(val)-1; i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch val[i] {
+		case '\\':
+			escaped = true
+		case '"':
+			return false
+		}
+	}
+	return !escaped
 }
 
 func hasSSHKeyAlgoPrefix(s string) bool {

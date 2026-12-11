@@ -1586,8 +1586,8 @@ func TestAuthorizedKeysOptions_ModernAcceptedAndDSARejectedZeroCalls(t *testing.
 			}
 		})
 
-		t.Run("zero_calls_deploy_plan_meta_public_key_"+tc.name, func(t *testing.T) {
-			r, tok, base, _ := newZeroCallRegistry(t)
+		t.Run("deploy_plan_meta_public_key_schema_refused_"+tc.name, func(t *testing.T) {
+			r, _, base, _ := newZeroCallRegistry(t)
 			text, isErr := r.handlers["deploy_plan"](context.Background(), map[string]any{
 				"name":           "web",
 				"image_metadata": map[string]any{"public_key": tc.key},
@@ -1595,13 +1595,14 @@ func TestAuthorizedKeysOptions_ModernAcceptedAndDSARejectedZeroCalls(t *testing.
 			if !isErr || faultJSON(t, text)["reason"] != clierrors.CodeConfigInvalid {
 				t.Fatalf("expected CONFIG_INVALID, got isErr=%v body=%s", isErr, text)
 			}
-			if tok.calls.Load() != 0 || len(base.callLog()) != 0 {
-				t.Errorf("expected 0 auth and 0 cloud calls, got auth=%d cloud=%v", tok.calls.Load(), base.callLog())
+			calls := base.callLog()
+			if vms, fips := countCallPrefix(calls, "CreateVM"), countCallPrefix(calls, "CreateFloatingIP"); vms != 0 || fips != 0 {
+				t.Errorf("expected 0 cloud writes, got VM=%d FIP=%d (%v)", vms, fips, calls)
 			}
 		})
 
-		t.Run("zero_calls_provision_meta_public_key_"+tc.name, func(t *testing.T) {
-			r, tok, base, _ := newZeroCallRegistry(t)
+		t.Run("provision_meta_public_key_schema_refused_"+tc.name, func(t *testing.T) {
+			r, _, base, _ := newZeroCallRegistry(t)
 			text, isErr := r.handlers["provision"](context.Background(), map[string]any{
 				"name":           "web",
 				"image_metadata": map[string]any{"public_key": tc.key},
@@ -1616,35 +1617,141 @@ func TestAuthorizedKeysOptions_ModernAcceptedAndDSARejectedZeroCalls(t *testing.
 			if errText, _ := resp["error"].(string); !strings.Contains(errText, "ssh-dss") {
 				t.Errorf("error = %q, want ssh-dss diagnostic", errText)
 			}
-			if tok.calls.Load() != 0 || len(base.callLog()) != 0 {
-				t.Errorf("expected 0 auth and 0 cloud calls, got auth=%d cloud=%v", tok.calls.Load(), base.callLog())
+			calls := base.callLog()
+			if vms, fips := countCallPrefix(calls, "CreateVM"), countCallPrefix(calls, "CreateFloatingIP"); vms != 0 || fips != 0 {
+				t.Errorf("expected 0 cloud writes, got VM=%d FIP=%d (%v)", vms, fips, calls)
 			}
 		})
 
-		t.Run("zero_calls_provision_user_authorized_keys_"+tc.name, func(t *testing.T) {
+		t.Run("zero_calls_deploy_plan_base_plan_id_inherited_dsa_"+tc.name, func(t *testing.T) {
 			r, tok, base, dir := newZeroCallRegistry(t)
-			keyDir := config.DataDir(dir)
-			if err := os.MkdirAll(keyDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(keyDir, userKeysFile), []byte(tc.key+"\n"), 0o600); err != nil {
+			bp := faultPlan()
+			bp.PlanID = "plan-000000000951"
+			bp.CallerSSHKey = true
+			bp.PublicKey = tc.key
+			bp.SourceParams.CallerSSHKey = true
+			bp.SourceParams.SSHKey = tc.key
+			if err := deployplan.Save(dir, bp); err != nil {
 				t.Fatal(err)
 			}
 
-			text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web"})
-			if !isErr {
-				t.Fatalf("expected CONFIG_INVALID for DSA user_authorized_keys, got: %s", text)
-			}
-			resp := faultJSON(t, text)
-			if resp["reason"] != clierrors.CodeConfigInvalid {
-				t.Fatalf("reason = %v, want CONFIG_INVALID (%s)", resp["reason"], text)
-			}
-			if errText, _ := resp["error"].(string); !strings.Contains(errText, "ssh-dss") || !strings.Contains(errText, "user_authorized_keys") {
-				t.Errorf("error = %q, want ssh-dss and user_authorized_keys", errText)
+			text, isErr := r.handlers["deploy_plan"](context.Background(), map[string]any{
+				"base_plan_id": bp.PlanID,
+				"disk_gb":      20,
+			})
+			if !isErr || faultJSON(t, text)["reason"] != clierrors.CodeConfigInvalid {
+				t.Fatalf("expected CONFIG_INVALID for inherited DSA key, got isErr=%v body=%s", isErr, text)
 			}
 			if tok.calls.Load() != 0 || len(base.callLog()) != 0 {
-				t.Errorf("expected 0 auth and 0 cloud calls, got auth=%d cloud=%v", tok.calls.Load(), base.callLog())
+				t.Errorf("expected 0 auth and 0 cloud calls for base_plan_id DSA, got auth=%d cloud=%v", tok.calls.Load(), base.callLog())
+			}
+		})
+
+		t.Run("zero_calls_provision_user_authorized_keys_with_and_without_vm_id_"+tc.name, func(t *testing.T) {
+			for _, withVMID := range []bool{false, true} {
+				r, tok, base, dir := newZeroCallRegistry(t)
+				keyDir := config.DataDir(dir)
+				if err := os.MkdirAll(keyDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(keyDir, userKeysFile), []byte(tc.key+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				args := map[string]any{"name": "web"}
+				if withVMID {
+					args["vm_id"] = "00000000-0000-4000-8000-000000000099"
+				}
+				text, isErr := r.handlers["provision"](context.Background(), args)
+				if !isErr {
+					t.Fatalf("withVMID=%v: expected CONFIG_INVALID for DSA user_authorized_keys, got: %s", withVMID, text)
+				}
+				resp := faultJSON(t, text)
+				if resp["reason"] != clierrors.CodeConfigInvalid {
+					t.Fatalf("withVMID=%v: reason = %v, want CONFIG_INVALID (%s)", withVMID, resp["reason"], text)
+				}
+				if errText, _ := resp["error"].(string); !strings.Contains(errText, "ssh-dss") || !strings.Contains(errText, "user_authorized_keys") {
+					t.Errorf("withVMID=%v: error = %q, want ssh-dss and user_authorized_keys", withVMID, errText)
+				}
+				if tok.calls.Load() != 0 || len(base.callLog()) != 0 {
+					t.Errorf("withVMID=%v: expected 0 auth and 0 cloud calls (incl. GetVM), got auth=%d cloud=%v", withVMID, tok.calls.Load(), base.callLog())
+				}
 			}
 		})
 	}
+
+	// D134: schema-aware classification — when an image declares custom_key
+	// (FieldType=public_key) alongside a non-key public_key field (FieldType=info),
+	// a fresh deploy_plan and provision carrying a DSA migration example inside
+	// public_key must NOT be pre-rejected before reading the schema.
+	t.Run("fresh_plan_and_provision_custom_key_with_info_public_key_carrying_dsa_example", func(t *testing.T) {
+		base := &faultCloud{noDial: true}
+		cloud := &customKeyNonKeyPublicKeyFaultCloud{faultCloud: base, publicKeyFieldType: images.TypeInfo}
+		r, dir := newNamedImageRegistry(t, cloud, faultImage, "")
+
+		planText, isErr := r.handlers["deploy_plan"](context.Background(), map[string]any{
+			"name": "web",
+			"image_metadata": map[string]any{
+				"custom_key": "no-pty " + edKey,
+				"public_key": dsaKey,
+			},
+		})
+		if isErr {
+			t.Fatalf("fresh deploy_plan rejected info-typed public_key: %s", planText)
+		}
+		planID, _ := faultJSON(t, planText)["plan_id"].(string)
+		saved, err := deployplan.Load(dir, planID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.MetaStatic["public_key"] != dsaKey || saved.MetaStatic["custom_key"] != "no-pty "+edKey {
+			t.Errorf("saved MetaStatic = %v", saved.MetaStatic)
+		}
+
+		provText, isErr := r.handlers["provision"](context.Background(), map[string]any{
+			"name": "web2",
+			"image_metadata": map[string]any{
+				"custom_key": "no-pty " + edKey,
+				"public_key": dsaKey,
+			},
+		})
+		if !isErr || faultJSON(t, provText)["status"] != "confirmation_required" {
+			t.Fatalf("provision with info-typed public_key = %s, want confirmation_required", provText)
+		}
+
+		// Negative control on the same image: DSA in the declared public_key-typed custom_key IS rejected.
+		badText, isErr := r.handlers["deploy_plan"](context.Background(), map[string]any{
+			"name": "web3",
+			"image_metadata": map[string]any{
+				"custom_key": dsaKey,
+				"public_key": "info-text",
+			},
+		})
+		if !isErr || faultJSON(t, badText)["reason"] != clierrors.CodeConfigInvalid {
+			t.Fatalf("expected CONFIG_INVALID for DSA in custom_key, got isErr=%v body=%s", isErr, badText)
+		}
+	})
+
+	// Internal CR in a user_authorized_keys entry must be rejected while normal
+	// CRLF line endings continue to be accepted cleanly.
+	t.Run("user_authorized_keys_crlf_accepted_but_internal_cr_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		keyDir := config.DataDir(dir)
+		if err := os.MkdirAll(keyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		goodCRLF := "no-pty " + edKey
+		badCR := edKey + "\rinjected"
+		content := goodCRLF + "\r\n" + badCR + "\r\n"
+		if err := os.WriteFile(filepath.Join(keyDir, userKeysFile), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		keys, rejected, _ := loadUserKeyLines(dir)
+		if len(keys) != 1 || keys[0] != goodCRLF {
+			t.Fatalf("keys = %q, want [%q]", keys, goodCRLF)
+		}
+		if len(rejected) != 1 || rejected[0].first != 2 {
+			t.Fatalf("rejected = %+v, want line 2 rejected for internal CR", rejected)
+		}
+	})
 }

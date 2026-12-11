@@ -446,25 +446,80 @@ func TestFillMetadata_ValidateOwnerKey_AuthorizedKeysOptionsAllowedForModernKeys
 		}
 	})
 
-	t.Run("reject_unsupported_dsa_key_fields_and_user_keys_line", func(t *testing.T) {
-		if err := RejectUnsupportedDSAKeyFields(map[string]string{"description": dsaKey}); err != nil {
-			t.Errorf("non-key field description unexpectedly rejected: %v", err)
+	t.Run("openssh_options_grammar_and_multiline_compose_validation", func(t *testing.T) {
+		validOptionLines := []string{
+			"restrict " + edKey,
+			"no-pty " + edKey,
+			"no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc " + edKey,
+			"cert-authority,no-touch-required,verify-required " + edKey,
+			`command="echo \"hi\"",environment="FOO=1",from="10.0.0.0/8" ` + edKey,
+			`permitopen="127.0.0.1:8080",permitlisten="8080",principals="ops",tunnel="0",expiry-time="20990101" ` + rsaKey,
+			"restrict,pty " + ecdsaKey,
 		}
-		if err := RejectUnsupportedDSAKeyFields(map[string]string{"public_key": "no-pty " + edKey}); err != nil {
-			t.Errorf("modern key with options unexpectedly rejected: %v", err)
-		}
-		for _, field := range []string{"public_key", "ssh_key", "ssh_public_key"} {
-			for _, bad := range []string{dsaKey, "no-pty " + dsaKey, `command="x",no-pty ` + dsaKey, edKey + "\n" + dsaKey} {
-				err := RejectUnsupportedDSAKeyFields(map[string]string{field: bad})
-				if got := clierrors.Reason(err); got != clierrors.CodeConfigInvalid {
-					t.Errorf("RejectUnsupportedDSAKeyFields(%s=%q) reason=%q, want CONFIG_INVALID", field, bad, got)
-				}
+		for _, line := range validOptionLines {
+			got, ok := ParseOwnerPublicKeyLine(line)
+			if !ok || got != line {
+				t.Errorf("ParseOwnerPublicKeyLine(%q) = (%q, %v), want verbatim + true", line, got, ok)
 			}
 		}
-		if got := FirstUnsupportedDSAKeyLine("# comment\nno-pty " + edKey + "\n"); got != 0 {
+
+		invalidOptionLines := []struct {
+			name string
+			line string
+		}{
+			{"unknown_flag", "unknown-opt " + edKey},
+			{"unknown_value_opt", `unknown="x" ` + edKey},
+			{"flag_with_value", `no-pty="x" ` + edKey},
+			{"restrict_with_value", `restrict="1" ` + edKey},
+			{"command_without_value", "command " + edKey},
+			{"from_without_value", "from " + edKey},
+			{"unquoted_command_value", "command=echo " + edKey},
+			{"unclosed_quote", `command="echo ` + edKey},
+			{"trailing_chars_after_quote", `command="a"b"c" ` + edKey},
+			{"trailing_comma", "no-pty, " + edKey},
+			{"leading_comma", ",no-pty " + edKey},
+			{"empty_comma_segment", "no-pty,,restrict " + edKey},
+			{"only_comma_prefix", ", " + edKey},
+			{"internal_cr_in_comment", edKey + "\rinjected"},
+		}
+		for _, tc := range invalidOptionLines {
+			if got, ok := ParseOwnerPublicKeyLine(tc.line); ok {
+				t.Errorf("ParseOwnerPublicKeyLine(%s: %q) unexpectedly accepted as %q", tc.name, tc.line, got)
+			}
+		}
+
+		// Compose multiline authorized_keys validator: valid CRLF + comments + options pass;
+		// DSA, garbage, unknown/malformed options, internal CR, and comment-only blocks fail.
+		validBlock := "# team keys\r\n" + edKey + "\r\nrestrict,no-pty " + rsaKey + "\r\n"
+		if err := ValidateAuthorizedKeysMetadataField("public_key", validBlock); err != nil {
+			t.Errorf("ValidateAuthorizedKeysMetadataField(validBlock) failed: %v", err)
+		}
+		for _, bad := range []struct {
+			name    string
+			val     string
+			wantDSA bool
+		}{
+			{"dsa_line", "# comment\n" + edKey + "\nno-pty " + dsaKey, true},
+			{"garbage_line", edKey + "\nnot-a-key", false},
+			{"unknown_option", "unknown-opt " + edKey, false},
+			{"flag_with_value", `no-pty="x" ` + edKey, false},
+			{"internal_cr", edKey + "\rinjected\n" + rsaKey, false},
+			{"comment_only", "# only comment\n", false},
+		} {
+			err := ValidateAuthorizedKeysMetadataField("public_key", bad.val)
+			if got := clierrors.Reason(err); got != clierrors.CodeConfigInvalid {
+				t.Errorf("ValidateAuthorizedKeysMetadataField(%s) reason=%q, want CONFIG_INVALID (err=%v)", bad.name, got, err)
+				continue
+			}
+			if bad.wantDSA && !strings.Contains(err.Error(), "ssh-dss") {
+				t.Errorf("ValidateAuthorizedKeysMetadataField(%s) error=%q, want ssh-dss", bad.name, err.Error())
+			}
+		}
+
+		if got := FirstUnsupportedDSAKeyLine("# comment\r\nno-pty " + edKey + "\r\n"); got != 0 {
 			t.Errorf("FirstUnsupportedDSAKeyLine(modern) = %d, want 0", got)
 		}
-		if got := FirstUnsupportedDSAKeyLine("# comment\nno-pty " + edKey + "\nno-pty " + dsaKey + "\n"); got != 3 {
+		if got := FirstUnsupportedDSAKeyLine("# comment\r\nno-pty " + edKey + "\r\nno-pty " + dsaKey + "\r\n"); got != 3 {
 			t.Errorf("FirstUnsupportedDSAKeyLine(mixed) = %d, want 3", got)
 		}
 	})

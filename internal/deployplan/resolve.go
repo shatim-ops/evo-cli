@@ -455,13 +455,13 @@ func ParseOwnerPublicKey(raw string) (string, error) {
 		if images.ContainsUnsupportedDSAKey(raw, true) {
 			return "", clierrors.New(clierrors.CodeConfigInvalid,
 				i18n.T("ssh_key uses unsupported SSH key algorithm ssh-dss (DSA)", "аргумент ssh_key использует неподдерживаемый алгоритм SSH-ключа ssh-dss (DSA)"),
-				i18n.T("DSA (ssh-dss) keys are no longer supported. Generate an Ed25519 key (ssh-keygen -t ed25519) or pass an RSA/ECDSA OpenSSH .pub key in ssh_key or image_metadata.",
-					"Ключи DSA (ssh-dss) больше не поддерживаются. Создайте ключ Ed25519 (ssh-keygen -t ed25519) или передайте в ssh_key или image_metadata публичный ключ RSA или ECDSA из файла .pub."))
+				i18n.T("DSA (ssh-dss) keys are no longer supported. Generate an Ed25519 key (ssh-keygen -t ed25519) or pass an RSA, ECDSA, or FIDO/SK OpenSSH .pub key in ssh_key or image_metadata.",
+					"Ключи DSA (ssh-dss) больше не поддерживаются. Создайте ключ Ed25519 (ssh-keygen -t ed25519) или передайте в ssh_key или image_metadata публичный ключ RSA, ECDSA или FIDO/SK из файла .pub."))
 		}
 		return "", clierrors.New(clierrors.CodeConfigInvalid,
 			i18n.T("ssh_key requires a valid public SSH key", "аргументу ssh_key нужен корректный публичный SSH-ключ"),
-			i18n.T("Pass one OpenSSH .pub key (standard authorized_keys options are allowed) in ssh_key or image_metadata (Ed25519, RSA, or ECDSA; DSA/ssh-dss is not supported).",
-				"Передайте в ssh_key или image_metadata один публичный ключ OpenSSH из файла .pub (допустимы стандартные опции authorized_keys; поддерживаются Ed25519, RSA или ECDSA; DSA/ssh-dss не поддерживается)."))
+			i18n.T("Pass one OpenSSH .pub key (standard authorized_keys options are allowed) in ssh_key or image_metadata (Ed25519, RSA, ECDSA, or FIDO/SK; DSA/ssh-dss is not supported).",
+				"Передайте в ssh_key или image_metadata один публичный ключ OpenSSH из файла .pub (допустимы стандартные опции authorized_keys; поддерживаются Ed25519, RSA, ECDSA или FIDO/SK; DSA/ssh-dss не поддерживается)."))
 	}
 	return key, nil
 }
@@ -515,10 +515,7 @@ func validateUnverifiedMetaKeys(meta map[string]string) error {
 			return images.ErrUnsupportedDSAMetadataField(k)
 		}
 		if _, err := ParseOwnerPublicKey(v); err != nil {
-			return clierrors.New(clierrors.CodeConfigInvalid,
-				i18n.Tf("image metadata field %q requires a public SSH key", "полю метаданных образа %q нужен публичный SSH-ключ", k),
-				i18n.Tf("Set image_metadata.%[1]s (evo vm create: --meta %[1]s=…) to one OpenSSH .pub key (standard authorized_keys options are allowed; Ed25519, RSA, or ECDSA; DSA/ssh-dss is not supported).",
-					"Передайте в image_metadata.%[1]s (evo vm create: --meta %[1]s=…) один публичный ключ OpenSSH из файла .pub (допустимы стандартные опции authorized_keys; поддерживаются Ed25519, RSA или ECDSA; DSA/ssh-dss не поддерживается).", k))
+			return images.ErrInvalidMetadataPublicKey(k)
 		}
 	}
 	return nil

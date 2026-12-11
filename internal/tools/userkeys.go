@@ -83,7 +83,12 @@ func loadUserKeyLines(stateDir string) (keys []string, rejected []rejectedKeyLin
 	}
 	lines := strings.Split(string(raw), "\n")
 	for i := 0; i < len(lines); i++ {
-		line := strings.TrimSpace(lines[i])
+		rawLine := strings.TrimSuffix(lines[i], "\r")
+		if strings.ContainsAny(rawLine, "\r\x00") {
+			rejected = append(rejected, rejectedKeyLine{first: i + 1, last: i + 1, why: i18n.T("not an authorized_keys entry", "не запись authorized_keys")})
+			continue
+		}
+		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}

@@ -865,17 +865,19 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 			}
 		})
 
-		t.Run("zero_http_vm_create_meta_public_key_"+tc.name, func(t *testing.T) {
-			_, rec := setupZeroHTTPDir(t)
-			code, out, errOut := runCLI(t, "", "--json", "vm", "create", "web", "--dry-run", "--meta", "public_key="+tc.key)
+		t.Run("schema_refused_vm_create_meta_public_key_"+tc.name, func(t *testing.T) {
+			_, fake := withJSONWorld(t)
+			t.Setenv("EVO_LANG", "en")
+			i18n.SetLang(i18n.EN)
+			code, out, errOut := runCLI(t, "", "--json", "vm", "create", "web-dsa", "--dry-run", "--meta", "public_key="+tc.key)
 			if code != clerrors.ExitAuth {
 				t.Fatalf("exit=%d, want %d (CONFIG_INVALID)\nstdout=%s\nstderr=%s", code, clerrors.ExitAuth, out, errOut)
 			}
 			if !strings.Contains(out+errOut, clerrors.CodeConfigInvalid) || !strings.Contains(out+errOut, "ssh-dss") {
 				t.Errorf("missing CONFIG_INVALID/ssh-dss diagnostic:\nstdout=%s\nstderr=%s", out, errOut)
 			}
-			if calls := rec.snapshot(); len(calls) != 0 {
-				t.Errorf("expected 0 HTTP calls, got %v", calls)
+			if writes := fake.takeWrites(); len(writes) != 0 {
+				t.Errorf("expected 0 cloud writes, got %v", writes)
 			}
 		})
 

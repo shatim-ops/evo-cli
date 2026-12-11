@@ -2219,21 +2219,12 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	if _, _, err := oneOfArgs(args, imageRefNotBoth(), "image", "image_id"); err != nil {
 		return nil, err
 	}
-	// A step that goes on with a VM that is gone makes no new one (D102).
-	if err := s.continuedVM(ctx, "provision", args, stringArg(args, "name")); err != nil {
-		return nil, err
-	}
 	metaValues, err := metadataArg(args, "image_metadata")
 	if err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeUsage, err.Error(), "", err)
 	}
 	tcpPorts, udpPorts, err := sgrules.ParsePorts(portSpecs(args["ports"]))
 	if err != nil {
-		return nil, err
-	}
-	// Reject legacy ssh-dss (DSA) keys in well-known key metadata fields
-	// locally before acquiring an IAM token or reading the cloud catalogue (D134).
-	if err := images.RejectUnsupportedDSAKeyFields(metaValues); err != nil {
 		return nil, err
 	}
 	// The engine of the preview and of the call alike: a configuration
@@ -2248,6 +2239,10 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		return nil, err
 	}
 	if err := engine.CheckUserAuthorizedKeys(eng.StateDir); err != nil {
+		return nil, err
+	}
+	// A step that goes on with a VM that is gone makes no new one (D102).
+	if err := s.continuedVM(ctx, "provision", args, stringArg(args, "name")); err != nil {
 		return nil, err
 	}
 	if missing, fields, err := provisionInputError(ctx, eng); err != nil {

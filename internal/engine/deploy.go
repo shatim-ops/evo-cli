@@ -235,9 +235,6 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		if err := e.DeployInputError(); err != nil {
 			return err
 		}
-		if err := images.RejectUnsupportedDSAKeyFields(e.Config.ImageMetadata); err != nil {
-			return err
-		}
 		if err := CheckUserAuthorizedKeys(e.StateDir); err != nil {
 			return err
 		}
