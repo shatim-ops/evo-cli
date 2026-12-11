@@ -509,6 +509,35 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 	if slices.ContainsFunc(marks, func(m state.LostFloatingIP) bool { return m.ID == "" }) {
 		ensureList()
 	}
+	var keepCard *provision.FloatingIP
+	var keepErr error
+	keepChecked := false
+	ensureKeepCard := func() (*provision.FloatingIP, error) {
+		if keep == "" || keepChecked {
+			return keepCard, keepErr
+		}
+		keepChecked = true
+		list, lerr := ensureList()
+		if lerr != nil {
+			keepErr = lerr
+			return nil, keepErr
+		}
+		for _, f := range list {
+			if f != nil && f.ID == keep {
+				keepCard = f
+				return keepCard, nil
+			}
+		}
+		card, gerr := cloud.GetFloatingIP(ctx, keep)
+		if gerr != nil && !ServiceNotFound(gerr) {
+			keepErr = gerr
+			return nil, keepErr
+		}
+		if card != nil && card.ID == keep {
+			keepCard = card
+		}
+		return keepCard, nil
+	}
 	err = listErr
 	for _, m := range marks {
 		if m.ID == "" {
@@ -527,13 +556,24 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 			Note(sf, m)
 		} else {
 			// If another address in the project carries this receipt's name
-			// together with either its create attempt marker or binding to this
-			// VM under a conflicting ID, keep both the address and the receipt
-			// without issuing DELETE.
+			// together with either its create attempt marker, binding to this
+			// VM, or the deployment's recorded FIP ID under a conflicting ID,
+			// keep both the address and the receipt without issuing DELETE.
 			list, lerr := ensureList()
 			if lerr != nil {
 				err = stderrors.Join(err, lerr)
 				continue
+			}
+			if keep != "" && keep != m.ID {
+				kc, kerr := ensureKeepCard()
+				if kerr != nil {
+					err = stderrors.Join(err, kerr)
+					continue
+				}
+				if kc != nil && ReceiptConflict(list, kc, []state.LostFloatingIP{m}, projectID) {
+					err = stderrors.Join(err, stderrors.New(i18n.Tf("floating IP %q: cloud address ID %q conflicts with receipt ID %q; address and receipt were kept", "floating IP %q: ID адреса %q в облаке расходится с ID %q в квитанции; адрес и квитанция сохранены", m.Name, keep, m.ID)))
+					continue
+				}
 			}
 			if slices.ContainsFunc(list, func(f *provision.FloatingIP) bool {
 				if f == nil || f.ID == "" || f.ID == m.ID {
@@ -542,7 +582,7 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 				if m.Attempt != "" && f.Description == m.Attempt {
 					return true
 				}
-				return f.Name == m.Name && vmID != "" && f.BoundTo(vmID)
+				return f.Name == m.Name && ((vmID != "" && f.BoundTo(vmID)) || (keep != "" && f.ID == keep))
 			}) {
 				err = stderrors.Join(err, stderrors.New(i18n.Tf("floating IP %q: cloud address ID conflicts with receipt ID %q; address and receipt were kept", "floating IP %q: ID адреса в облаке расходится с ID %q в квитанции; адрес и квитанция сохранены", m.Name, m.ID)))
 				continue

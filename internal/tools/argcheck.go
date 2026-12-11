@@ -116,6 +116,11 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 				return p, true
 			}
 		}
+		if patterns, ok := schema["patternProperties"].(map[string]any); ok {
+			if p, ok := patterns["^"+k+"$"].(map[string]any); ok {
+				return p, true
+			}
+		}
 		return nil, false
 	}
 	unknown := 0

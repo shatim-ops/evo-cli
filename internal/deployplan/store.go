@@ -123,13 +123,26 @@ type Plan struct {
 	// one — a person said yes to one more while the first may still come
 	// (floatingip.NameFor). Not saved: the folder's state tells it.
 	FloatingIPName string `json:"-"`
-	// RecordedFIPID, when set, is the floating IP resource ID already recorded
-	// in local state for this plan's VM from an earlier apply whose address or
-	// attachment was still pending: Apply checks and finishes this resource
-	// instead of sending a second POST /floating-ips. RecordedFIPVMID binds
-	// that ID to the VM recorded under this plan so another VM cannot inherit it.
-	RecordedFIPID   string `json:"-"`
-	RecordedFIPVMID string `json:"-"`
+	// RecordedFIPID, when set, is the evo-owned floating IP resource ID already
+	// recorded in local state for this plan's VM from an earlier apply whose
+	// address or attachment was still pending: Apply checks and finishes this
+	// resource instead of sending a second POST /floating-ips. RecordedFIPVMID
+	// binds that ID to the VM recorded under this plan so another VM cannot
+	// inherit it. RecordedFIPOwned records whether local state carries explicit
+	// evo provenance proof for RecordedFIPID.
+	RecordedFIPID    string `json:"-"`
+	RecordedFIPVMID  string `json:"-"`
+	RecordedFIPOwned bool   `json:"-"`
+	// PendingFIPID tracks a floating IP ID for resuming an unfinished apply
+	// without granting automatic evo release provenance (e.g. an older plan's
+	// attach_fip_id or an attaching external address).
+	PendingFIPID   string `json:"-"`
+	PendingFIPVMID string `json:"-"`
+	// ExpectedFIPAction ("reuse" or "create") and ExpectedFIPID carry the
+	// floating IP action confirmed at preview/preflight all the way to the
+	// reserve point so reuse never silently turns into a paid POST.
+	ExpectedFIPAction string `json:"-"`
+	ExpectedFIPID     string `json:"-"`
 	// LostFIPs are the unresolved create receipts of this VM in the folder.
 	LostFIPs []state.LostFloatingIP `json:"-"`
 

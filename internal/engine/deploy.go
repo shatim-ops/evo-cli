@@ -181,6 +181,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		probed, reach := e.ReachSSH(ctx, existing.VMIP)
 		preview := redeployPreview(existing, e.projectOf(existing), e.projectFrom(existing),
 			existing.ComposeHash != project.Hash, opts.Force, probed, reach)
+		var shownRedeployFIP *FIPChoice
 		if opts.Gate == nil && (opts.DryRun || !opts.Yes) {
 			u := DeployUpdate{Deployment: *existing, state: stateFile, compose: project}
 			ports, err := e.UpdatePortPreview(ctx, &u, opts.Cidr, false)
@@ -195,6 +196,10 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 				}
 				fip := e.InspectVMFloatingIP(ctx, e.projectOf(existing), receiptProject, existing.VMID, existing.VMName, existing.FloatingIPID, stateFile)
 				addRedeployFloatingIPPreview(&preview, fip)
+				if fip.Name != "" || fip.ID != "" {
+					ch := fip.Choice()
+					shownRedeployFIP = &ch
+				}
 			}
 		}
 		proceed, err := e.redeployGate(ctx, opts, preview)
@@ -203,6 +208,11 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		}
 		if !proceed {
 			return nil // --dry-run
+		}
+		if opts.GateExpectedFIP != nil && (opts.GateExpectedFIP.Name != "" || opts.GateExpectedFIP.ID != "") {
+			ctx = WithExpectedFIP(ctx, *opts.GateExpectedFIP)
+		} else if shownRedeployFIP != nil {
+			ctx = WithExpectedFIP(ctx, *shownRedeployFIP)
 		}
 	}
 
@@ -935,6 +945,9 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	if !proceed {
 		return state.DeploymentRecord{}, errDryRun
 	}
+	if opts.GateExpectedFIP != nil && (opts.GateExpectedFIP.Name != "" || opts.GateExpectedFIP.ID != "") {
+		ctx = WithExpectedFIP(ctx, *opts.GateExpectedFIP)
+	}
 	if err := e.EnsureSSHKey(); err != nil {
 		return state.DeploymentRecord{}, err
 	}
@@ -1029,6 +1042,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	if bootFIP != nil {
 		// Recorded at once: destroy releases it even if deploy stops here.
 		rec.FloatingIPID = bootFIP.ID
+		rec.FloatingIPOwned = true
 		rec.VMIP = bootFIP.IPAddress
 	}
 	if prior := stateFile.FindDeployment(rec.ID); e.DeploymentView != nil && prior != nil && projectscope.Canonical(prior.ProjectID) != projectscope.Canonical(projectID) {
@@ -1186,9 +1200,11 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 				rec.VMIP = publicIP
 				if fipExternal {
 					rec.FloatingIPID = ""
+					rec.FloatingIPOwned = false
 					rec.FloatingIPExternal = true
 				} else {
 					rec.FloatingIPID = fipID
+					rec.FloatingIPOwned = fipID != ""
 					rec.FloatingIPExternal = false
 				}
 				rec.Status = "provisioned" // VM up; "running" once compose up succeeds
@@ -1308,7 +1324,20 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 	expected, hasExpected := ExpectedFIP(ctx)
 	fips, listErr := e.Cloud.ListFloatingIPs(ctx, projectID)
 	if listErr != nil {
-		fips = nil
+		if _, ask := floatingip.PeekSettle(nil, sf, projectID, vmName, vmID, floatingip.FreeOrOf(vmID)); ask != nil {
+			return AssignedFIP{}, askAddress(ask)
+		}
+		code := clerrors.Reason(listErr)
+		if code == "" || code == clerrors.ReasonGeneral {
+			code = clerrors.CodeAPIError
+		}
+		return AssignedFIP{}, clerrors.Wrap(code,
+			i18n.Tf("could not verify floating IP availability for VM %s (%s); no floating IP was created",
+				"не удалось проверить доступность floating IP для ВМ %s (%s); новый floating IP не создан",
+				strconv.Quote(firstNonEmpty(vmName, vmID)), code),
+			i18n.T("Retry once the cloud API is reachable.",
+				"Повторите вызов, когда API облака будет доступен."),
+			listErr)
 	}
 	if f, ask := floatingip.PeekSettle(fips, sf, projectID, vmName, vmID, floatingip.FreeOrOf(vmID)); f != nil {
 		actual := FIPChoice{Name: f.Name, ID: f.ID, Reused: true}
@@ -1514,7 +1543,20 @@ func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName stri
 	expected, hasExpected := ExpectedFIP(ctx)
 	fips, fipErr := e.Cloud.ListFloatingIPs(ctx, projectID)
 	if fipErr != nil {
-		fips = nil
+		if _, ask := floatingip.PeekSettle(nil, sf, projectID, vmName, "", floatingip.Free); ask != nil {
+			return nil, askAddress(ask)
+		}
+		code := clerrors.Reason(fipErr)
+		if code == "" || code == clerrors.ReasonGeneral {
+			code = clerrors.CodeAPIError
+		}
+		return nil, clerrors.Wrap(code,
+			i18n.Tf("could not verify floating IP availability before creating VM %s (%s); nothing was created",
+				"не удалось проверить доступность floating IP до создания ВМ %s (%s); ничего не создано",
+				strconv.Quote(vmName), code),
+			i18n.T("Nothing was created. Retry once the cloud API is reachable.",
+				"Ничего не создано. Повторите вызов, когда API облака будет доступен."),
+			fipErr)
 	}
 	if f, ask := floatingip.PeekSettle(fips, sf, projectID, vmName, "", floatingip.Free); f != nil {
 		actual := FIPChoice{Name: f.Name, ID: f.ID, Reused: true}
@@ -1877,9 +1919,11 @@ func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRec
 	}
 	if assigned.External {
 		rec.FloatingIPID = ""
+		rec.FloatingIPOwned = false
 		rec.FloatingIPExternal = true
 	} else if assigned.ID != "" {
 		rec.FloatingIPID = assigned.ID
+		rec.FloatingIPOwned = true
 		rec.FloatingIPExternal = false
 	}
 	rec.VMIP = assigned.IP

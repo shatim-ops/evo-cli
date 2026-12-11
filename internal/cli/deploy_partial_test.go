@@ -5,13 +5,19 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/confirm"
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -123,4 +129,107 @@ func TestDeployFailureIdentity(t *testing.T) {
 			})
 		}
 	}
+}
+
+type mutateOnReadReader struct {
+	once   bool
+	onRead func()
+	r      *strings.Reader
+}
+
+func (m *mutateOnReadReader) Read(p []byte) (int, error) {
+	if !m.once {
+		m.once = true
+		if m.onRead != nil {
+			m.onRead()
+		}
+	}
+	return m.r.Read(p)
+}
+
+type driftListFIPCloud struct {
+	provision.CloudAPI
+	occupied *atomic.Bool
+	baseFIP  string
+}
+
+func (c driftListFIPCloud) ListFloatingIPs(ctx context.Context, projectID string) ([]*provision.FloatingIP, error) {
+	if c.occupied.Load() {
+		return []*provision.FloatingIP{{
+			ID:        "fip-occupied",
+			Name:      c.baseFIP,
+			IPAddress: "203.0.113.55",
+			State:     "in_use",
+			VM:        json.RawMessage(`{"id":"vm-other"}`),
+		}}, nil
+	}
+	return nil, nil
+}
+
+// Interactive 'evo deploy' must pass the floating IP shown at the prompt into
+// eng.Deploy as ExpectedFIP: when the cloud FIP list changes while the user is
+// answering the prompt, deploy must stop before sending any CreateFloatingIP or
+// CreateVM POST.
+func TestDeployInteractive_FIPDriftBetweenPromptAndPOST_StopsBeforePOST(t *testing.T) {
+	w, _ := withJSONWorld(t)
+	t.Setenv("CLOUDRU_REGION", "ru.AZ-1")
+	writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n")
+
+	vmName := "evo-" + filepathBase(w.dir)
+	baseFIP := provision.DefaultBootFIPName(vmName)
+
+	var occupied atomic.Bool
+	var fipPosts, vmPosts atomic.Int32
+	world := w.rt.extra
+	w.rt.extra = func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "compute.api.cloud.ru" {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
+				fipPosts.Add(1)
+				return consentJSON(http.StatusCreated, `{"id":"fip-bad","name":"unexpected","ip_address":"203.0.113.56","state":"available"}`), nil
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
+				vmPosts.Add(1)
+				return consentJSON(http.StatusCreated, `[{"id":"vm-bad","availability_zone_id":"`+pvZone+`","state":"creating"}]`), nil
+			}
+		}
+		return world(r)
+	}
+	prevEngine := toolEngine
+	toolEngine = func(o map[string]any) (*engine.Engine, error) {
+		e, err := prevEngine(o)
+		if err != nil {
+			return nil, err
+		}
+		e.Cloud = driftListFIPCloud{CloudAPI: e.Cloud, occupied: &occupied, baseFIP: baseFIP}
+		return e, nil
+	}
+	t.Cleanup(func() { toolEngine = prevEngine })
+
+	oldTTY, oldIn := confirm.StdinIsTTY, confirm.Stdin
+	confirm.StdinIsTTY = func() bool { return true }
+	confirm.Stdin = &mutateOnReadReader{
+		onRead: func() { occupied.Store(true) },
+		r:      strings.NewReader("y\n"),
+	}
+	t.Cleanup(func() { confirm.StdinIsTTY, confirm.Stdin = oldTTY, oldIn })
+
+	newProcess()
+	code, _, stderr := runCLI(t, "", "deploy")
+	if code != 3 {
+		t.Fatalf("interactive evo deploy after FIP drift: exit %d, want 3\nstderr:\n%s", code, stderr)
+	}
+	if !strings.Contains(stderr, baseFIP) {
+		t.Fatalf("interactive prompt did not show initial floating IP %q:\n%s", baseFIP, stderr)
+	}
+	if fipPosts.Load() != 0 || vmPosts.Load() != 0 {
+		t.Fatalf("paid writes after interactive FIP drift: fipPosts=%d vmPosts=%d, want 0/0", fipPosts.Load(), vmPosts.Load())
+	}
+}
+
+func filepathBase(dir string) string {
+	dir = strings.TrimRight(dir, "/\\")
+	if idx := strings.LastIndexAny(dir, "/\\"); idx >= 0 {
+		dir = dir[idx+1:]
+	}
+	return strings.ToLower(dir)
 }

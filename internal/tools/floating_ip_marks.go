@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
@@ -184,7 +185,6 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 	owned := folderVMs(eng)
 	hasLocalCandidate := continuedID != ""
 	var pendingAttempts []state.DeployAccessAttempt
-	var recordedFIPID string
 	if sf != nil {
 		pendingAttempts = sf.PendingDeployAttempts(plan.ProjectID, plan.PlanID)
 		if len(pendingAttempts) > 0 {
@@ -195,7 +195,6 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 				hasLocalCandidate = true
 			}
 		}
-		recordedFIPID = recordedPlanFIPID(sf, plan, continuedID)
 	}
 	allMarks := floatingip.Of(sf, receiptProject, plan.VM.Name, "")
 	if !forExecute && len(allMarks) == 0 && plan.Network.AttachFIPID == "" && !hasLocalCandidate {
@@ -257,14 +256,27 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 			}
 		}
 	}
+	var recordedFIPID, pendingFIPID string
 	if targetVMID != "" && sf != nil {
-		recordedFIPID = recordedPlanFIPID(sf, plan, targetVMID)
+		recordedFIPID, _, _, pendingFIPID, _ = recordedPlanFIP(sf, plan, targetVMID)
 	}
 	if targetVMID != "" {
 		if detail, derr := eng.Cloud.GetVMDetail(lctx, targetVMID); derr == nil && detail != nil {
 			if ip, id := detail.AttachedFloatingIP(); ip != "" {
-				if (recordedFIPID == "" || id == recordedFIPID) && (plan.Network.AttachFIPID == "" || id == plan.Network.AttachFIPID) {
+				if (recordedFIPID == "" || id == recordedFIPID) && (plan.Network.AttachFIPID == "" || id == plan.Network.AttachFIPID) && (pendingFIPID == "" || id == pendingFIPID) {
 					return deployApplyFIPPlan{ID: id, Reused: true, OmitPreviewKey: true, Checked: true}
+				}
+			}
+			for _, in := range detail.Interfaces {
+				if in.FloatingIP == nil || in.FloatingIP.ID == "" {
+					continue
+				}
+				st := in.FloatingIP.State
+				if st == "deleting" || st == "detaching" || strings.HasPrefix(st, "error") {
+					continue
+				}
+				if (recordedFIPID == "" || in.FloatingIP.ID == recordedFIPID) && (plan.Network.AttachFIPID == "" || in.FloatingIP.ID == plan.Network.AttachFIPID) && (pendingFIPID == "" || in.FloatingIP.ID == pendingFIPID) {
+					return deployApplyFIPPlan{ID: in.FloatingIP.ID, Name: in.FloatingIP.Name, Reused: true, OmitPreviewKey: true, Checked: true}
 				}
 			}
 			if len(detail.Interfaces) > 0 {
@@ -279,8 +291,10 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 		}
 	}
 	if plan.Network.AttachFIPID != "" {
-		if f, gerr := eng.Cloud.GetFloatingIP(lctx, plan.Network.AttachFIPID); gerr == nil && f != nil && f.IPAddress != "" {
+		if f, gerr := eng.Cloud.GetFloatingIP(lctx, plan.Network.AttachFIPID); gerr == nil && f != nil && f.ID == plan.Network.AttachFIPID && !f.OnNATGateway() {
 			return deployApplyFIPPlan{ID: f.ID, Name: f.Name, Reused: true, OmitPreviewKey: true, Checked: true}
+		} else if gerr != nil && !floatingip.ServiceNotFound(gerr) {
+			return deployApplyFIPPlan{ID: plan.Network.AttachFIPID, Reused: true, OmitPreviewKey: true, Checked: false, Err: gerr}
 		}
 	}
 	if recordedFIPID != "" {
@@ -288,6 +302,13 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 			return deployApplyFIPPlan{ID: f.ID, Name: f.Name, Reused: true, OmitPreviewKey: true, Checked: true}
 		} else if !floatingip.ServiceNotFound(gerr) {
 			return deployApplyFIPPlan{ID: recordedFIPID, Reused: true, OmitPreviewKey: true, Checked: false, Err: gerr}
+		}
+	}
+	if pendingFIPID != "" && pendingFIPID != plan.Network.AttachFIPID && pendingFIPID != recordedFIPID {
+		if f, gerr := eng.Cloud.GetFloatingIP(lctx, pendingFIPID); gerr == nil && f != nil && f.ID == pendingFIPID && !f.OnNATGateway() {
+			return deployApplyFIPPlan{ID: f.ID, Name: f.Name, Reused: true, OmitPreviewKey: true, Checked: true}
+		} else if gerr != nil && !floatingip.ServiceNotFound(gerr) {
+			return deployApplyFIPPlan{ID: pendingFIPID, Reused: true, OmitPreviewKey: true, Checked: false, Err: gerr}
 		}
 	}
 
@@ -307,6 +328,20 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 			Ask:     ask,
 			Checked: checked,
 			Err:     lerr,
+		}
+	}
+	if checked && targetVMID != "" {
+		for _, f := range fips {
+			if f == nil || f.ID == "" || f.OnNATGateway() {
+				continue
+			}
+			st := f.State
+			if st == "deleting" || st == "detaching" || strings.HasPrefix(st, "error") {
+				continue
+			}
+			if f.BoundTo(targetVMID) || (targetIfaceID != "" && f.BoundTo(targetIfaceID)) {
+				return deployApplyFIPPlan{ID: f.ID, Name: f.Name, Reused: true, OmitPreviewKey: true, Checked: true}
+			}
 		}
 	}
 	return deployApplyFIPPlan{

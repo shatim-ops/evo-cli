@@ -88,6 +88,7 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		}
 		t, _ := r.Lookup(name)
 		confirmed, _ := args["confirmed"].(bool)
+		previewToken, _ := args["preview_token"].(string)
 		var priorSig string
 		var hasPriorSig bool
 		previewChanged := false
@@ -97,7 +98,7 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			directCLIYes = true
 		}
 		if confirmed && NeedsConsent(t, args) && p.PreviewKey != "" && p.PreviewSig != "" {
-			sig, status := r.checkPreviewSig(ctx, p.PreviewKey)
+			sig, status := r.checkPreviewSigWithToken(ctx, p.PreviewKey, previewToken)
 			switch status {
 			case previewSigValid:
 				priorSig, hasPriorSig = sig, true
@@ -135,16 +136,20 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 				out["warning"] = p.PreviewChangedWarning
 			}
 			if p.PreviewKey != "" && p.PreviewSig != "" {
+				var tok string
 				if previewChanged {
-					r.resetPreviewSig(ctx, p.PreviewKey, p.PreviewSig)
+					tok = r.resetPreviewSig(ctx, p.PreviewKey, p.PreviewSig)
 				} else {
-					r.rememberPreviewSig(ctx, p.PreviewKey, p.PreviewSig)
+					tok = r.rememberPreviewSig(ctx, p.PreviewKey, p.PreviewSig)
+				}
+				if tok != "" {
+					out["preview_token"] = tok
 				}
 			}
 			return toJSON(out), true
 		}
 		if p.PreviewKey != "" {
-			r.forgetPreviewSig(ctx, p.PreviewKey)
+			r.forgetPreviewToken(ctx, p.PreviewKey, previewToken)
 			if hasPriorSig {
 				ctx = withConfirmedPreviewSig(ctx, priorSig)
 			}

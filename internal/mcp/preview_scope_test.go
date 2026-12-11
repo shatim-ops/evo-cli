@@ -304,4 +304,95 @@ func TestHTTP_StatelessClientsIsolatedAndExpiredPreviewReconfirms(t *testing.T) 
 			t.Fatalf("created FIPs = %v, want [%s]", created, nextName)
 		}
 	})
+
+	t.Run("stateless_client_b_refresh_does_not_authorize_client_a_and_restart_rejects_token", func(t *testing.T) {
+		cloud := &interleavingFIPCloud{}
+		srv := provisionServer(t, cloud)
+		h := NewHTTPHandler(srv, HTTPOptions{BearerToken: testToken})
+		ts := httptest.NewServer(h)
+		t.Cleanup(func() {
+			h.Close()
+			ts.Close()
+		})
+
+		baseName := provision.DefaultBootFIPName("web")
+		nextName := provision.NextFIPName(baseName, 1)
+		ownerMeta := map[string]any{"public_key": provisionOwnerKey}
+
+		// Client A (stateless) previews -> sees baseName and receives preview_token.
+		prevA, rawA := callTool(t, ts, nil, 1, map[string]any{"name": "web", "image_metadata": ownerMeta})
+		tokA, _ := prevA["preview_token"].(string)
+		if prevA["status"] != "confirmation_required" || !strings.Contains(rawA, baseName) || tokA == "" {
+			t.Fatalf("stateless client A preview = %s, want confirmation_required with %q and preview_token", rawA, baseName)
+		}
+
+		// Cloud state changes: baseName is now occupied by another VM.
+		cloud.fipMu.Lock()
+		cloud.fips = []*provision.FloatingIP{{ID: "fip-busy", Name: baseName, IPAddress: "203.0.113.46", State: "in_use", VM: json.RawMessage(`{"id":"vm-other"}`)}}
+		cloud.fipMu.Unlock()
+
+		// Client B (stateless) previews -> sees nextName and gets its own preview_token.
+		prevB, rawB := callTool(t, ts, nil, 2, map[string]any{"name": "web", "image_metadata": ownerMeta})
+		tokB, _ := prevB["preview_token"].(string)
+		if prevB["status"] != "confirmation_required" || !strings.Contains(rawB, nextName) || tokB == "" || tokB == tokA {
+			t.Fatalf("stateless client B preview = %s, want confirmation_required with %q and distinct preview_token", rawB, nextName)
+		}
+
+		// Client B refreshes without token (gets conflict/updated preview) — must NOT erase Client A's entry.
+		refreshB, rawRefreshB := callTool(t, ts, nil, 3, map[string]any{"name": "web", "image_metadata": ownerMeta, "confirmed": true})
+		if refreshB["status"] != "confirmation_required" {
+			t.Fatalf("stateless client B untokenized confirm = %s, want confirmation_required", rawRefreshB)
+		}
+
+		// Client A confirms with its stale tokenA -> must be rejected, 0 writes.
+		driftATok, rawDriftATok := callTool(t, ts, nil, 4, map[string]any{"name": "web", "image_metadata": ownerMeta, "confirmed": true, "preview_token": tokA})
+		if driftATok["status"] != "confirmation_required" || !strings.Contains(rawDriftATok, nextName) {
+			t.Fatalf("stateless client A confirm with stale tokenA = %s, want confirmation_required with %q", rawDriftATok, nextName)
+		}
+
+		// Client A confirms WITHOUT token -> still sees conflict, 0 writes.
+		driftANoTok, rawDriftANoTok := callTool(t, ts, nil, 5, map[string]any{"name": "web", "image_metadata": ownerMeta, "confirmed": true})
+		if driftANoTok["status"] != "confirmation_required" || !strings.Contains(rawDriftANoTok, nextName) {
+			t.Fatalf("stateless client A untokenized confirm after B refresh = %s, want confirmation_required with %q", rawDriftANoTok, nextName)
+		}
+
+		cloud.mu.Lock()
+		writesBeforeB := cloud.vmCreates + cloud.fipCreates
+		cloud.mu.Unlock()
+		if writesBeforeB != 0 {
+			t.Fatalf("stale stateless confirms caused %d writes, want 0", writesBeforeB)
+		}
+
+		// Simulate server restart (brand-new Server / Registry) with tokB from before restart:
+		// must reject tokB as stale with 0 writes.
+		srvRestarted := provisionServer(t, cloud)
+		hRestarted := NewHTTPHandler(srvRestarted, HTTPOptions{BearerToken: testToken})
+		tsRestarted := httptest.NewServer(hRestarted)
+		t.Cleanup(func() {
+			hRestarted.Close()
+			tsRestarted.Close()
+		})
+		afterRestart, rawAfterRestart := callTool(t, tsRestarted, nil, 6, map[string]any{"name": "web", "image_metadata": ownerMeta, "confirmed": true, "preview_token": tokB})
+		if afterRestart["status"] != "confirmation_required" {
+			t.Fatalf("confirm with pre-restart preview_token = %s, want confirmation_required", rawAfterRestart)
+		}
+		cloud.mu.Lock()
+		writesAfterRestart := cloud.vmCreates + cloud.fipCreates
+		cloud.mu.Unlock()
+		if writesAfterRestart != 0 {
+			t.Fatalf("pre-restart preview_token caused %d writes, want 0", writesAfterRestart)
+		}
+
+		// Client B confirming with its valid tokenB on the live server succeeds with nextName.
+		doneB, rawDoneB := callTool(t, ts, nil, 7, map[string]any{"name": "web", "image_metadata": ownerMeta, "confirmed": true, "preview_token": tokB})
+		if doneB["status"] == "confirmation_required" || doneB["status"] == "error" {
+			t.Fatalf("stateless client B confirm with valid tokenB failed: %s", rawDoneB)
+		}
+		cloud.fipMu.Lock()
+		created := append([]string(nil), cloud.created...)
+		cloud.fipMu.Unlock()
+		if len(created) != 1 || created[0] != nextName {
+			t.Fatalf("created FIPs = %v, want [%s]", created, nextName)
+		}
+	})
 }

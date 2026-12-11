@@ -135,11 +135,76 @@ func TestIsNameConflictBody(t *testing.T) {
 		{"bare_already_exists_not_name", conflict(409, "already exists"), false},
 		{"quota_already_exists_not_name", conflict(409, "quota already exists"), false},
 		{"state_conflict_not_name", conflict(409, "resource_state_conflict"), false},
+		{"structured_duplicate_address_with_duplicate_name_context", conflict(409, `{"code":"duplicate_address","message":"address already assigned","context":"duplicate name"}`), false},
+		{"structured_duplicate_address_with_duplicate_name_message", conflict(409, `{"code":"duplicate_address","message":"duplicate name"}`), false},
+		{"structured_nested_duplicate_address_with_context", conflict(409, `{"error":{"code":"duplicate_address","message":"conflict"},"context":"duplicate name"}`), false},
+		{"structured_context_only_duplicate_name", conflict(409, `{"message":"operation failed","context":"duplicate name"}`), false},
+		{"structured_duplicate_name_code", conflict(409, `{"code":"duplicate_name","message":"floating IP with this name already exists"}`), true},
+		{"plain_duplicate_address_and_duplicate_name", conflict(409, "duplicate_address: duplicate name"), false},
 		{"non_409_status", conflict(422, "name_taken"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := IsNameConflictBody(tc.err); got != tc.want {
 				t.Errorf("IsNameConflictBody(%q) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFloatingIPBoundTo_ParsesStructuredIDs(t *testing.T) {
+	cases := []struct {
+		name   string
+		fip    FloatingIP
+		target string
+		want   bool
+	}{
+		{
+			name:   "vm_object_id_match",
+			fip:    FloatingIP{VM: json.RawMessage(`{"id":"vm-1","name":"other"}`)},
+			target: "vm-1",
+			want:   true,
+		},
+		{
+			name:   "vm_display_name_collision_with_other_id",
+			fip:    FloatingIP{VM: json.RawMessage(`{"id":"vm-other","name":"vm-1","display_name":"vm-1"}`)},
+			target: "vm-1",
+			want:   false,
+		},
+		{
+			name:   "interface_name_collision_with_other_id",
+			fip:    FloatingIP{Interface: json.RawMessage(`{"id":"iface-other","name":"iface-1","vm":{"id":"vm-other","name":"vm-1"}}`)},
+			target: "vm-1",
+			want:   false,
+		},
+		{
+			name:   "interface_name_collision_for_iface_target",
+			fip:    FloatingIP{Interface: json.RawMessage(`{"id":"iface-other","name":"iface-1"}`)},
+			target: "iface-1",
+			want:   false,
+		},
+		{
+			name:   "bare_vm_string_id",
+			fip:    FloatingIP{VM: json.RawMessage(`"vm-1"`)},
+			target: "vm-1",
+			want:   true,
+		},
+		{
+			name:   "bare_interface_string_id",
+			fip:    FloatingIP{Interface: json.RawMessage(`"iface-1"`)},
+			target: "iface-1",
+			want:   true,
+		},
+		{
+			name:   "nested_interface_vm_id",
+			fip:    FloatingIP{Interface: json.RawMessage(`{"id":"iface-1","vm":{"id":"vm-1"}}`)},
+			target: "vm-1",
+			want:   true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.fip.BoundTo(tc.target); got != tc.want {
+				t.Errorf("BoundTo(%q) = %v, want %v (vm=%s iface=%s)", tc.target, got, tc.want, tc.fip.VM, tc.fip.Interface)
 			}
 		})
 	}

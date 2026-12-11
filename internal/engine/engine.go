@@ -108,6 +108,9 @@ type DeployOptions struct {
 	// is the engine's words for an update of the existing VM, nil for a new
 	// VM, whose preview the tool makes itself.
 	Gate func(ctx context.Context, redeploy *confirm.Preview) (bool, error)
+	// GateExpectedFIP, when non-nil, carries the floating IP choice displayed
+	// by Gate so createBootFIP / recoverFloatingIP verify it right before POST.
+	GateExpectedFIP *FIPChoice
 	// Until bounds the waits of deploy for the cloud and the VM (D69: the
 	// budget of an MCP call); zero, the CLI: none. Past it, Deploy returns
 	// *InProgress with what goes on, and the stages on the VM go on.

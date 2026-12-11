@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -674,14 +675,14 @@ func TestDeployApply_DifferentPlanID_DoesNotInheritOldFIPID(t *testing.T) {
 		}},
 	}
 
-	if got := recordedPlanFIPID(sf, plan2); got != "" {
-		t.Fatalf("recordedPlanFIPID(plan2) = %q, want empty string", got)
+	if got, _, _, _, _ := recordedPlanFIP(sf, plan2, ""); got != "" {
+		t.Fatalf("recordedPlanFIP(plan2) = %q, want empty string", got)
 	}
-	if got := recordedPlanFIPID(sf, plan1, faultID(0x82)); got != "" {
-		t.Fatalf("recordedPlanFIPID(plan1, otherVM) = %q, want empty string", got)
+	if got, _, _, _, _ := recordedPlanFIP(sf, plan1, faultID(0x82)); got != "" {
+		t.Fatalf("recordedPlanFIP(plan1, otherVM) = %q, want empty string", got)
 	}
-	if got := recordedPlanFIPID(sf, plan1, oldVMID); got != oldFIPID {
-		t.Fatalf("recordedPlanFIPID(plan1, oldVMID) = %q, want %q", got, oldFIPID)
+	if got, _, _, _, _ := recordedPlanFIP(sf, plan1, oldVMID); got != oldFIPID {
+		t.Fatalf("recordedPlanFIP(plan1, oldVMID) = %q, want %q", got, oldFIPID)
 	}
 
 	// End-to-end: old plan's FIP is available in the cloud; applying plan2
@@ -909,5 +910,685 @@ func TestPreviewSig_EvictedEntryReconfirmsWhileDirectCLIYesProceeds(t *testing.T
 	cliAns, cliErr := r.handlers["provision"](cliCtx, map[string]any{"name": "web", "confirmed": true})
 	if cliErr || strings.Contains(cliAns, "confirmation_required") {
 		t.Fatalf("direct CLI --yes failed: (err=%v, %s)", cliErr, cliAns)
+	}
+}
+
+func shortenDeployApplyWaits(t *testing.T) {
+	t.Helper()
+	prevWait := deployplan.SSHPortWait
+	prevDial := deployplan.DialSSH
+	deployplan.SSHPortWait = time.Millisecond
+	deployplan.DialSSH = func(context.Context, string, time.Duration) error { return errors.New("test no dial") }
+	t.Cleanup(func() {
+		deployplan.SSHPortWait = prevWait
+		deployplan.DialSSH = prevDial
+	})
+}
+
+func makeNamedPlan(name string) *deployplan.Plan {
+	p := withOwnerSSHKey(faultPlan())
+	p.VM.Name = name
+	return p
+}
+
+// An older plan carrying attach_fip_id whose attachment is still pending
+// must store the continuation ID separately from release provenance
+// (FloatingIPExternal=true, FloatingIPID=""). After retry and restart, default
+// destroy must send 0 DeleteFloatingIP calls. Likewise, an older state record
+// lacking FloatingIPOwned provenance must give 0 DELETE on default destroy.
+func TestDeployApply_LegacyAttachFIPID_PendingToReadyAndRestartDestroyZeroDelete(t *testing.T) {
+	shortenDeployApplyWaits(t)
+
+	const userFIPID = "fip-user-attach-1"
+	const userFIPName = "corp-prod-ip"
+	const userFIPAddr = "203.0.113.88"
+
+	var fipReady atomic.Bool
+	var deleteFIPCalls atomic.Int32
+	base := &faultCloud{}
+	cloud := &legacyAttachFIPCloud{
+		faultCloud:     base,
+		fipID:          userFIPID,
+		fipName:        userFIPName,
+		fipAddr:        userFIPAddr,
+		ready:          &fipReady,
+		deleteFIPCalls: &deleteFIPCalls,
+	}
+	r, dir := faultToolsRegistryOver(t, cloud)
+
+	plan := makeNamedPlan("legacy-attach")
+	plan.Network.AttachFIPID = userFIPID
+	if err := deployplan.Save(dir, plan); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1: FIP is still attaching -> plan kept, PendingFloatingIPID saved,
+	// FloatingIPID stays empty and FloatingIPExternal=true.
+	_, isErr1 := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+	if !isErr1 {
+		t.Fatalf("step 1 (attaching attach_fip_id): expected pending error")
+	}
+	sf1, err := state.Read(state.DefaultPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec1 := sf1.ActiveDeployment()
+	if rec1 == nil || rec1.FloatingIPID != "" || !rec1.FloatingIPExternal || rec1.FloatingIPOwned || rec1.PendingFloatingIPID != userFIPID {
+		t.Fatalf("step 1 state = %+v, want FloatingIPID=\"\" FloatingIPExternal=true FloatingIPOwned=false PendingFloatingIPID=%q", rec1, userFIPID)
+	}
+	if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+		t.Fatalf("plan not preserved while attach_fip_id pending: %v", err)
+	}
+
+	// Step 2 (restart Registry): FIP is now in_use on the VM -> completes with
+	// FloatingIPID="", FloatingIPExternal=true, FloatingIPOwned=false, 0 CreateFloatingIP.
+	fipReady.Store(true)
+	r2 := faultToolsRegistryAt(t, cloud, dir)
+	doneText, doneErr := r2.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+	if doneErr {
+		t.Fatalf("step 2 (ready attach_fip_id) failed: %s", doneText)
+	}
+	sf2, err := state.Read(state.DefaultPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec2 := sf2.ActiveDeployment()
+	if rec2 == nil || rec2.VMIP != userFIPAddr || rec2.FloatingIPID != "" || !rec2.FloatingIPExternal || rec2.FloatingIPOwned || rec2.PendingFloatingIPID != "" {
+		t.Fatalf("step 2 state = %+v, want VMIP=%q FloatingIPID=\"\" FloatingIPExternal=true FloatingIPOwned=false PendingFloatingIPID=\"\"", rec2, userFIPAddr)
+	}
+	for _, call := range base.callLog() {
+		if call == "CreateFloatingIP" {
+			t.Fatalf("unexpected CreateFloatingIP for attach_fip_id plan: %v", base.callLog())
+		}
+	}
+
+	// Step 3 (restart Registry): default addressed destroy must send 0 DeleteFloatingIP.
+	r3 := faultToolsRegistryAt(t, cloud, dir)
+	destroyText, destroyErr := r3.handlers["destroy"](context.Background(), map[string]any{"vm_id": rec2.VMID, "confirmed": true})
+	if destroyErr {
+		t.Fatalf("default destroy failed: %s", destroyText)
+	}
+	if deleteFIPCalls.Load() != 0 {
+		t.Fatalf("DeleteFloatingIP calls = %d, want 0 for external attach_fip_id", deleteFIPCalls.Load())
+	}
+
+	// Also verify an older state file that erroneously recorded a user FIP ID
+	// without FloatingIPOwned provenance gives 0 DELETE on addressed destroy.
+	legacyVMID := faultID(0x77)
+	legacyBase := &faultCloud{
+		vms: []faultVM{{ID: legacyVMID, Name: "legacy-app", Status: "running", CreatedAt: time.Now()}},
+	}
+	legacyCloud := &legacyAttachFIPCloud{
+		faultCloud:     legacyBase,
+		fipID:          userFIPID,
+		fipName:        userFIPName,
+		fipAddr:        userFIPAddr,
+		ready:          &fipReady,
+		deleteFIPCalls: &deleteFIPCalls,
+	}
+	_, legacyDir := faultToolsRegistryOver(t, legacyCloud)
+	sfLegacy := &state.File{Version: 1}
+	sfLegacy.UpsertDeployment(state.DeploymentRecord{
+		ID: legacyVMID, VMID: legacyVMID, VMName: "legacy-app", VMIP: userFIPAddr,
+		FloatingIPID: userFIPID, Source: state.SourceDeployApply, PlanID: "plan-old-1",
+		ProjectID: faultProject, Region: faultZone, Status: "running", CreatedAt: time.Now(),
+	})
+	if err := state.Write(state.DefaultPath(legacyDir), sfLegacy); err != nil {
+		t.Fatal(err)
+	}
+	rLegacyRestart := faultToolsRegistryAt(t, legacyCloud, legacyDir)
+	dText, dErr := rLegacyRestart.handlers["destroy"](context.Background(), map[string]any{"vm_id": legacyVMID, "confirmed": true})
+	if dErr {
+		t.Fatalf("legacy state addressed destroy failed: %s", dText)
+	}
+	if deleteFIPCalls.Load() != 0 {
+		t.Fatalf("DeleteFloatingIP calls on legacy unknown-provenance state = %d, want 0", deleteFIPCalls.Load())
+	}
+}
+
+type legacyAttachFIPCloud struct {
+	*faultCloud
+	fipID          string
+	fipName        string
+	fipAddr        string
+	ready          *atomic.Bool
+	deleteFIPCalls *atomic.Int32
+}
+
+func (c *legacyAttachFIPCloud) GetVMDetail(ctx context.Context, vmID string) (*provision.VMDetail, error) {
+	detail, err := c.faultCloud.GetVMDetail(ctx, vmID)
+	if err != nil || detail == nil {
+		return detail, err
+	}
+	if len(detail.Interfaces) > 0 {
+		if c.ready.Load() {
+			detail.Interfaces[0].FloatingIP = &provision.IfaceFloatingIP{ID: c.fipID, Name: c.fipName, IPAddress: c.fipAddr, State: "in_use"}
+		} else {
+			detail.Interfaces[0].FloatingIP = &provision.IfaceFloatingIP{ID: c.fipID, Name: c.fipName, State: "attaching"}
+		}
+	}
+	return detail, nil
+}
+
+func (c *legacyAttachFIPCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	if id == c.fipID {
+		vmID := ""
+		c.mu.Lock()
+		if len(c.vms) > 0 {
+			vmID = c.vms[0].ID
+		}
+		c.mu.Unlock()
+		if c.ready.Load() {
+			return &provision.FloatingIP{ID: c.fipID, Name: c.fipName, IPAddress: c.fipAddr, State: "in_use", VM: json.RawMessage(fmt.Sprintf(`{"id":%q}`, vmID))}, nil
+		}
+		return &provision.FloatingIP{ID: c.fipID, Name: c.fipName, State: "attaching"}, nil
+	}
+	return c.faultCloud.GetFloatingIP(ctx, id)
+}
+
+func (c *legacyAttachFIPCloud) ListFloatingIPs(ctx context.Context, projectID string) ([]*provision.FloatingIP, error) {
+	f, _ := c.GetFloatingIP(ctx, c.fipID)
+	return []*provision.FloatingIP{f}, nil
+}
+
+func (c *legacyAttachFIPCloud) DeleteFloatingIP(ctx context.Context, id, projectID string) error {
+	c.deleteFIPCalls.Add(1)
+	return c.faultCloud.DeleteFloatingIP(ctx, id, projectID)
+}
+
+func faultToolsRegistryAt(t *testing.T, cloud provision.CloudAPI, dir string) *Registry {
+	t.Helper()
+	r := New(func(map[string]any) (*engine.Engine, error) {
+		var buf bytes.Buffer
+		return &engine.Engine{
+			Config:   config.Config{ProjectID: faultProject, Region: faultZone, KeyID: "k", Secret: "s", Flavor: "lowcost10-1-1", Image: faultImage},
+			Auth:     staticToken{},
+			Cloud:    cloud,
+			Printer:  output.NewWithWriter(&buf, output.ModeText, false),
+			StateDir: dir,
+			Timings: engine.Timings{
+				VMPollInterval:      time.Millisecond,
+				VMPollTimeout:       time.Minute,
+				FIPPollInterval:     time.Millisecond,
+				IfacePollInterval:   time.Millisecond,
+				FIPRetryInterval:    time.Millisecond,
+				FIPLookupInterval:   time.Millisecond,
+				DestroyPollInterval: time.Millisecond,
+				DestroyPollTimeout:  time.Second,
+			},
+		}, nil
+	})
+	r.SetStateDir(dir)
+	return r
+}
+
+// In addressed destroy, a conflicting receipt must remain on disk after VM
+// deletion and FIP detachment, so a second addressed destroy after re-reading
+// state still sends 0 DELETE for the disputed address.
+func TestDestroyAddressed_ConflictingReceiptSurvivesDetachmentAcrossRetries(t *testing.T) {
+	const vmID = "00000000-0000-4000-8000-000000000091"
+	const disputedID = "fip-disputed-addr"
+	const receiptID = "fip-receipt-other"
+	const fipName = "web-fip"
+
+	var vmDeleted atomic.Bool
+	var disputedDeletes atomic.Int32
+	base := &faultCloud{
+		vms: []faultVM{{ID: vmID, Name: "web", Status: "running", CreatedAt: time.Now()}},
+	}
+	cloud := &detachingConflictCloud{
+		faultCloud:      base,
+		vmID:            vmID,
+		disputedID:      disputedID,
+		fipName:         fipName,
+		vmDeleted:       &vmDeleted,
+		disputedDeletes: &disputedDeletes,
+	}
+	r, dir := faultToolsRegistryOver(t, cloud)
+
+	sf := &state.File{Version: 1}
+	sf.UpsertDeployment(state.DeploymentRecord{
+		ID: vmID, VMID: vmID, VMName: "web", VMIP: "203.0.113.78",
+		FloatingIPID: disputedID, FloatingIPOwned: true,
+		ProjectID: faultProject, Region: faultZone, Status: "running", CreatedAt: time.Now(),
+	})
+	sf.LostFloatingIPs = append(sf.LostFloatingIPs, state.LostFloatingIP{
+		Name: fipName, ID: receiptID, ProjectID: faultProject, VMName: "web", VMID: vmID, RequestedAt: time.Now(),
+	})
+	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+		t.Fatal(err)
+	}
+
+	// First addressed destroy: VM deleted, FIP detached -> 0 DELETE, receipt kept.
+	_, _ = r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+	if disputedDeletes.Load() != 0 {
+		t.Fatalf("after first destroy: DELETE count = %d, want 0", disputedDeletes.Load())
+	}
+	sf1, err := state.Read(state.DefaultPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sf1.LostFloatingIPs) != 1 || sf1.LostFloatingIPs[0].ID != receiptID {
+		t.Fatalf("after first destroy: receipts = %+v, want %q preserved", sf1.LostFloatingIPs, receiptID)
+	}
+
+	// Second addressed destroy (fresh Registry re-reading state from disk):
+	// still 0 DELETE and receipt still preserved.
+	r2 := faultToolsRegistryAt(t, cloud, dir)
+	_, _ = r2.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+	if disputedDeletes.Load() != 0 {
+		t.Fatalf("after second destroy: DELETE count = %d, want 0", disputedDeletes.Load())
+	}
+	sf2, err := state.Read(state.DefaultPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sf2.LostFloatingIPs) != 1 || sf2.LostFloatingIPs[0].ID != receiptID {
+		t.Fatalf("after second destroy: receipts = %+v, want %q preserved", sf2.LostFloatingIPs, receiptID)
+	}
+}
+
+type detachingConflictCloud struct {
+	*faultCloud
+	vmID            string
+	disputedID      string
+	fipName         string
+	vmDeleted       *atomic.Bool
+	disputedDeletes *atomic.Int32
+}
+
+func (c *detachingConflictCloud) DeleteVMInProject(ctx context.Context, vmID, projectID string) error {
+	if c.vmDeleted.Load() {
+		return clierrors.New(clierrors.CodeVMNotFound, "gone", "")
+	}
+	c.vmDeleted.Store(true)
+	c.mu.Lock()
+	c.vms = nil
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *detachingConflictCloud) GetVM(ctx context.Context, vmID string) (*provision.VM, error) {
+	if c.vmDeleted.Load() {
+		return nil, clierrors.New(clierrors.CodeVMNotFound, "gone", "")
+	}
+	return c.faultCloud.GetVM(ctx, vmID)
+}
+
+func (c *detachingConflictCloud) ListFloatingIPs(ctx context.Context, projectID string) ([]*provision.FloatingIP, error) {
+	f := &provision.FloatingIP{ID: c.disputedID, Name: c.fipName, IPAddress: "203.0.113.78", State: "in_use", VM: json.RawMessage(fmt.Sprintf(`{"id":%q}`, c.vmID))}
+	if c.vmDeleted.Load() {
+		f.State = "available"
+		f.VM = nil
+	}
+	return []*provision.FloatingIP{f}, nil
+}
+
+func (c *detachingConflictCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	if id == c.disputedID {
+		list, _ := c.ListFloatingIPs(ctx, faultProject)
+		return list[0], nil
+	}
+	return nil, clierrors.New(clierrors.CodeNotFound, "gone", "")
+}
+
+func (c *detachingConflictCloud) DeleteFloatingIP(ctx context.Context, id, projectID string) error {
+	if id == c.disputedID {
+		c.disputedDeletes.Add(1)
+	}
+	return nil
+}
+
+// When a second plan adopts the SAME stopped VM originally created by a
+// first plan, saving state for plan2 must NOT carry over plan1's FloatingIPID;
+// after restart, plan1's free FIP stays free with 0 AttachFloatingIP calls.
+func TestDeployApply_StoppedVMAdoptedBySecondPlan_DoesNotInheritOldFIPAfterRestart(t *testing.T) {
+	shortenDeployApplyWaits(t)
+
+	const vmID = "00000000-0000-4000-8000-000000000083"
+	const oldFIPID = "fip-plan1-free"
+
+	base := &faultCloud{
+		vms: []faultVM{{ID: vmID, Name: "same-vm", Status: "stopped", CreatedAt: time.Now()}},
+		fips: []faultFIP{{
+			ID:    oldFIPID,
+			Name:  "same-vm-fip",
+			IP:    "203.0.113.65",
+			State: "available",
+		}},
+	}
+	cloud := &attachTrackingCloud{faultCloud: base}
+	r, dir := faultToolsRegistryOver(t, cloud)
+
+	plan1 := makeNamedPlan("same-vm")
+	plan1.PlanID = "plan-111111111111"
+	plan2 := makeNamedPlan("same-vm")
+	plan2.PlanID = "plan-222222222222"
+	if err := deployplan.Save(dir, plan2); err != nil {
+		t.Fatal(err)
+	}
+
+	sf := &state.File{Version: 1}
+	sf.UpsertDeployment(state.DeploymentRecord{
+		ID: vmID, VMID: vmID, VMName: "same-vm", PlanID: plan1.PlanID,
+		ProjectID: faultProject, Region: faultZone,
+		FloatingIPID: oldFIPID, FloatingIPOwned: true,
+		Status: "running", Source: state.SourceDeployApply, CreatedAt: time.Now(),
+	})
+	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1: plan2 adopts the stopped VM -> returns stopped status, keeps plan2,
+	// and must NOT carry over oldFIPID into plan2's record.
+	adoptText, adoptErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan2.PlanID, "confirmed": true})
+	if !adoptErr || !strings.Contains(adoptText, `"vm_status": "stopped"`) {
+		t.Fatalf("stopped VM adopt by plan2 = (err=%v, %s), want stopped error", adoptErr, adoptText)
+	}
+	sfAfterAdopt, err := state.Read(state.DefaultPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := sfAfterAdopt.FindDeployment(vmID)
+	if rec == nil || rec.PlanID != plan2.PlanID || rec.FloatingIPID != "" {
+		t.Fatalf("after stopped adopt by plan2: record = %+v, want PlanID=%q FloatingIPID=\"\"", rec, plan2.PlanID)
+	}
+
+	// Step 2 (restart): VM is now running; apply plan2 again -> must NOT attach oldFIPID.
+	base.mu.Lock()
+	base.vms[0].Status = "running"
+	base.mu.Unlock()
+	rRestart := faultToolsRegistryAt(t, cloud, dir)
+	doneText, doneErr := rRestart.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan2.PlanID, "confirmed": true})
+	if doneErr {
+		t.Fatalf("plan2 apply after restart failed: %s", doneText)
+	}
+	for _, id := range cloud.attachCalls {
+		if id == oldFIPID {
+			t.Fatalf("plan2 attached plan1's free FIP %q: %v", oldFIPID, cloud.attachCalls)
+		}
+	}
+}
+
+// When ListFloatingIPs fails, both provision and deploy must stop
+// before the first paid CreateFloatingIP or CreateVM POST (0/0).
+func TestProvisionAndDeploy_ListFloatingIPsFailure_StopsBeforePaidPOST(t *testing.T) {
+	t.Run("provision", func(t *testing.T) {
+		base := &faultCloud{}
+		cloud := &failingFIPListCloud{faultCloud: base}
+		cloud.failList.Store(true)
+		r, _ := faultToolsRegistryOver(t, cloud)
+
+		prevText, _ := r.handlers["provision"](context.Background(), map[string]any{"name": "web"})
+		if !strings.Contains(prevText, "confirmation_required") {
+			t.Fatalf("provision preview = %s, want confirmation_required", prevText)
+		}
+		errText, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+		if !isErr {
+			t.Fatalf("confirmed provision with failing ListFloatingIPs unexpectedly succeeded: %s", errText)
+		}
+		for _, call := range base.callLog() {
+			if call == "CreateFloatingIP" || call == "CreateVM" {
+				t.Fatalf("provision sent paid write %q after ListFloatingIPs failure: %v", call, base.callLog())
+			}
+		}
+	})
+
+	t.Run("deploy", func(t *testing.T) {
+		deployDir := t.TempDir()
+		composePath := filepath.Join(deployDir, "docker-compose.yml")
+		if err := os.WriteFile(composePath, []byte("services:\n  app:\n    image: nginx:alpine\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		base := &faultCloud{}
+		cloud := &failingFIPListCloud{faultCloud: base}
+		cloud.failList.Store(true)
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config: config.Config{
+					ProjectID:   faultProject,
+					Region:      faultZone,
+					KeyID:       "k",
+					Secret:      "s",
+					Flavor:      "low-1-1",
+					Image:       faultImage,
+					ComposeFile: composePath,
+				},
+				Auth:     staticToken{},
+				Cloud:    cloud,
+				Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+				StateDir: deployDir,
+				Timings: engine.Timings{
+					VMPollInterval:    time.Millisecond,
+					VMPollTimeout:     time.Minute,
+					FIPPollInterval:   time.Millisecond,
+					IfacePollInterval: time.Millisecond,
+					FIPRetryInterval:  time.Millisecond,
+					FIPLookupInterval: time.Millisecond,
+				},
+			}, nil
+		})
+		r.SetStateDir(deployDir)
+
+		prevText, _ := r.handlers["deploy"](context.Background(), map[string]any{"compose_file": composePath})
+		if !strings.Contains(prevText, "confirmation_required") {
+			t.Fatalf("deploy preview = %s, want confirmation_required", prevText)
+		}
+		errText, isErr := r.handlers["deploy"](context.Background(), map[string]any{"compose_file": composePath, "confirmed": true})
+		if !isErr {
+			t.Fatalf("confirmed deploy with failing ListFloatingIPs unexpectedly succeeded: %s", errText)
+		}
+		for _, call := range base.callLog() {
+			if call == "CreateFloatingIP" || call == "CreateVM" {
+				t.Fatalf("deploy sent paid write %q after ListFloatingIPs failure: %v", call, base.callLog())
+			}
+		}
+	})
+}
+
+// deploy_apply must carry the chosen reuse action/ID to the
+// reserve point so an attaching user FIP stays pending (plan preserved, 0
+// CreateFloatingIP), a missing previous VM with a free FIP shows a create
+// floating_ip_name in preview, and a disappearing reuse target triggers a fresh
+// confirmation_required instead of a silent paid POST.
+func TestDeployApply_ReuseActionEnforcedAtReservePoint(t *testing.T) {
+	shortenDeployApplyWaits(t)
+
+	t.Run("attaching_user_fip_keeps_plan_zero_create_post", func(t *testing.T) {
+		const vmID = "00000000-0000-4000-8000-000000000095"
+		const userFIPID = "fip-user-attaching"
+		var ready atomic.Bool
+		var deletes atomic.Int32
+		base := &faultCloud{
+			vms: []faultVM{{ID: vmID, Name: "attach-app", Status: "running", CreatedAt: time.Now()}},
+		}
+		cloud := &legacyAttachFIPCloud{
+			faultCloud:     base,
+			fipID:          userFIPID,
+			fipName:        "user-attaching-fip",
+			fipAddr:        "203.0.113.95",
+			ready:          &ready,
+			deleteFIPCalls: &deletes,
+		}
+		r, dir := faultToolsRegistryOver(t, cloud)
+		plan := makeNamedPlan("attach-app")
+		if err := deployplan.Save(dir, plan); err != nil {
+			t.Fatal(err)
+		}
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID: vmID, VMID: vmID, VMName: "attach-app", PlanID: plan.PlanID,
+			ProjectID: faultProject, Region: faultZone, Status: "running",
+			Source: state.SourceDeployApply, CreatedAt: time.Now(),
+		})
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+
+		// Preview selects reuse of the attaching FIP (omits floating_ip_name).
+		prevText, _ := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID})
+		st, _, prevFIP := previewFloatingIPName(t, prevText)
+		if st != "confirmation_required" || prevFIP != "" {
+			t.Fatalf("preview = (status=%q, fip=%q), want confirmation_required with omitted floating_ip_name", st, prevFIP)
+		}
+
+		// Confirmed apply with unchanged attaching state must NOT issue CreateFloatingIP and must keep the plan.
+		_, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+		if !isErr {
+			t.Fatalf("expected pending error while user FIP is still attaching")
+		}
+		for _, call := range base.callLog() {
+			if call == "CreateFloatingIP" {
+				t.Fatalf("unexpected CreateFloatingIP while user FIP was attaching: %v", base.callLog())
+			}
+		}
+		if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+			t.Fatalf("plan was deleted while user FIP was still attaching: %v", err)
+		}
+	})
+
+	t.Run("missing_previous_vm_with_free_fip_names_create_in_preview", func(t *testing.T) {
+		const oldVMID = "00000000-0000-4000-8000-000000000096"
+		const oldFIPID = "fip-old-free"
+		base := &faultCloud{
+			// Old VM is already gone from the cloud; its old FIP is free.
+			fips: []faultFIP{{ID: oldFIPID, Name: "recreate-app-fip", IP: "203.0.113.96", State: "available"}},
+		}
+		r, dir := faultToolsRegistryOver(t, base)
+		plan := makeNamedPlan("recreate-app")
+		if err := deployplan.Save(dir, plan); err != nil {
+			t.Fatal(err)
+		}
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID: oldVMID, VMID: oldVMID, VMName: "recreate-app", PlanID: plan.PlanID,
+			ProjectID: faultProject, Region: faultZone, FloatingIPID: oldFIPID, FloatingIPOwned: true,
+			Status: "running", Source: state.SourceDeployApply, CreatedAt: time.Now(),
+		})
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+
+		// Preview must show the next free floating_ip_name (create action), NOT omit it!
+		prevText, _ := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID})
+		st, _, prevFIP := previewFloatingIPName(t, prevText)
+		wantName := provision.NextFIPName("recreate-app-fip", 1)
+		if st != "confirmation_required" || prevFIP != wantName {
+			t.Fatalf("preview when old VM is gone = (status=%q, fip=%q), want (confirmation_required, %q)", st, prevFIP, wantName)
+		}
+	})
+
+	t.Run("reuse_target_disappears_before_reserve_reconfirms_without_post", func(t *testing.T) {
+		const vmID = "00000000-0000-4000-8000-000000000097"
+		const goneFIPID = "fip-disappears"
+		base := &faultCloud{
+			vms: []faultVM{{ID: vmID, Name: "vanish-app", Status: "running", CreatedAt: time.Now()}},
+		}
+		cloud := &disappearingReuseCloud{faultCloud: base, fipID: goneFIPID}
+		r, dir := faultToolsRegistryOver(t, cloud)
+		plan := makeNamedPlan("vanish-app")
+		if err := deployplan.Save(dir, plan); err != nil {
+			t.Fatal(err)
+		}
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID: vmID, VMID: vmID, VMName: "vanish-app", PlanID: plan.PlanID,
+			ProjectID: faultProject, Region: faultZone, FloatingIPID: goneFIPID, FloatingIPOwned: true,
+			Status: "running", Source: state.SourceDeployApply, CreatedAt: time.Now(),
+		})
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+
+		// Preview sees goneFIPID as reusable.
+		prevText, _ := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID})
+		st, _, prevFIP := previewFloatingIPName(t, prevText)
+		if st != "confirmation_required" || prevFIP != "" {
+			t.Fatalf("preview = (%q, %q), want confirmation_required with omitted floating_ip_name", st, prevFIP)
+		}
+
+		// Confirmed apply: preflight still sees goneFIPID, then GetFloatingIP
+		// returns 404 inside ensureFloatingIP -> must NOT call CreateFloatingIP,
+		// must keep the plan and return confirmation_required with floating_ip_name.
+		ansText, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+		if !isErr {
+			t.Fatalf("expected confirmation_required when reuse target disappeared, got success: %s", ansText)
+		}
+		st2, _, newFIP := previewFloatingIPName(t, ansText)
+		if st2 != "confirmation_required" || newFIP != "vanish-app-fip" {
+			t.Fatalf("answer after disappeared reuse = (%q, %q), want (confirmation_required, vanish-app-fip): %s", st2, newFIP, ansText)
+		}
+		for _, call := range base.callLog() {
+			if call == "CreateFloatingIP" {
+				t.Fatalf("unexpected CreateFloatingIP when reuse target disappeared: %v", base.callLog())
+			}
+		}
+		if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+			t.Fatalf("plan was deleted after reuse->create change: %v", err)
+		}
+	})
+}
+
+type disappearingReuseCloud struct {
+	*faultCloud
+	fipID string
+	gets  atomic.Int32
+}
+
+func (c *disappearingReuseCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	if id == c.fipID {
+		// Calls 1 (preview) and 2 (apply preflight) see the FIP; call 3 (ensureFloatingIP) gets 404.
+		if c.gets.Add(1) <= 2 {
+			return &provision.FloatingIP{ID: c.fipID, Name: "vanish-app-fip", IPAddress: "203.0.113.97", State: "available"}, nil
+		}
+		return nil, clierrors.New(clierrors.CodeNotFound, "not found", "")
+	}
+	return c.faultCloud.GetFloatingIP(ctx, id)
+}
+
+// After >1024 stale markers set previewStaleAll, a stateless (and named)
+// client must still be able to confirm its own freshly obtained preview, while
+// an evicted/unknown key still fails closed.
+func TestPreviewSig_StaleAllDoesNotBlockFreshStatelessConfirm(t *testing.T) {
+	r := New(nil)
+	r.previewMax = 2
+
+	// Trigger > maxPreviewStaleKeys stale markers so previewStaleAll becomes true.
+	for i := 0; i < maxPreviewStaleKeys+10; i++ {
+		sCtx := WithClientScope(context.Background(), fmt.Sprintf("http:stateless:old-%d", i))
+		r.rememberPreviewSig(sCtx, fmt.Sprintf("old-key-%d", i), fmt.Sprintf("sig-%d", i))
+	}
+	r.previewMu.Lock()
+	staleAll := r.previewStaleAll
+	r.previewMu.Unlock()
+	if !staleAll {
+		t.Fatalf("expected previewStaleAll to be true after >%d evictions", maxPreviewStaleKeys)
+	}
+
+	// Evicted key must still be reported stale.
+	checkOldCtx := WithClientScope(context.Background(), "http:stateless:check-old")
+	if _, st := r.checkPreviewSig(checkOldCtx, "old-key-0"); st != previewSigStale {
+		t.Fatalf("evicted key status = %v, want previewSigStale", st)
+	}
+
+	// Fresh stateless preview must confirm cleanly both with its preview_token
+	// and without a token (when unambiguous).
+	freshCtx1 := WithClientScope(context.Background(), "http:stateless:fresh-1")
+	tok := r.rememberPreviewSig(freshCtx1, "fresh-key", "fresh-sig")
+	if tok == "" {
+		t.Fatalf("expected non-empty preview_token for stateless scope")
+	}
+	freshCtx2 := WithClientScope(context.Background(), "http:stateless:fresh-2")
+	if got, st := r.checkPreviewSigWithToken(freshCtx2, "fresh-key", tok); st != previewSigValid || got != "fresh-sig" {
+		t.Fatalf("fresh stateless token confirm = (%q, %v), want (fresh-sig, previewSigValid)", got, st)
+	}
+	if got, st := r.checkPreviewSig(freshCtx2, "fresh-key"); st != previewSigValid || got != "fresh-sig" {
+		t.Fatalf("fresh stateless confirm after previewStaleAll = (%q, %v), want (fresh-sig, previewSigValid)", got, st)
+	}
+
+	// Fresh Registry (server restart) must reject the pre-restart token.
+	rRestart := New(nil)
+	if _, st := rRestart.checkPreviewSigWithToken(freshCtx2, "fresh-key", tok); st != previewSigStale {
+		t.Fatalf("pre-restart token on fresh Registry = %v, want previewSigStale", st)
 	}
 }

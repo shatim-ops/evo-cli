@@ -886,16 +886,83 @@ type FloatingIP struct {
 	Zone *ZoneRef `json:"availability_zone,omitempty"`
 }
 
-// BoundTo reports whether the answer names vmID — a VM, or its interface —
-// as the address's: in vm, or in the interface it is attached to. The
-// shapes (VmMiniResponse, InterfaceMiniResponse) are read loosely, so the
-// ID is looked for as a JSON string in either.
-func (f FloatingIP) BoundTo(vmID string) bool {
-	if vmID == "" {
+// boundIDFromRaw extracts the identifier field from a JSON reference that may
+// be encoded either as a bare string ("<id>") or as an object ({"id":"<id>",...},
+// or with fallback field names). Display names and descriptions are ignored so a
+// name collision cannot spoof an ID match.
+func boundIDFromRaw(raw json.RawMessage, altKeys ...string) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &obj) != nil {
+		return ""
+	}
+	keys := make([]string, 0, 1+len(altKeys))
+	keys = append(keys, "id")
+	keys = append(keys, altKeys...)
+	for _, k := range keys {
+		if v, ok := obj[k]; ok {
+			var id string
+			if json.Unmarshal(v, &id) == nil && strings.TrimSpace(id) != "" {
+				return strings.TrimSpace(id)
+			}
+		}
+	}
+	return ""
+}
+
+// BoundVMID returns the VM ID explicitly referenced by f.VM (or nested
+// f.Interface.vm / f.Interface.vm_id), or "" when none is present.
+func (f FloatingIP) BoundVMID() string {
+	if id := boundIDFromRaw(f.VM, "vm_id"); id != "" {
+		return id
+	}
+	trimmed := bytes.TrimSpace(f.Interface)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &obj) != nil {
+		return ""
+	}
+	if vmRaw, ok := obj["vm"]; ok {
+		if id := boundIDFromRaw(vmRaw, "vm_id"); id != "" {
+			return id
+		}
+	}
+	if vmIDRaw, ok := obj["vm_id"]; ok {
+		if id := boundIDFromRaw(vmIDRaw); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+// BoundInterfaceID returns the interface ID explicitly referenced by
+// f.Interface, or "" when none is present.
+func (f FloatingIP) BoundInterfaceID() string {
+	return boundIDFromRaw(f.Interface, "interface_id")
+}
+
+// BoundTo reports whether f explicitly references targetID as its bound VM ID
+// or interface ID in supported JSON shapes (bare string or object id field).
+func (f FloatingIP) BoundTo(targetID string) bool {
+	if targetID == "" {
 		return false
 	}
-	q := []byte(strconv.Quote(vmID))
-	return bytes.Contains(f.VM, q) || bytes.Contains(f.Interface, q)
+	if vmID := f.BoundVMID(); vmID != "" && vmID == targetID {
+		return true
+	}
+	if ifaceID := f.BoundInterfaceID(); ifaceID != "" && ifaceID == targetID {
+		return true
+	}
+	return false
 }
 
 // Bound reports an address the answer binds to a VM or its interface.

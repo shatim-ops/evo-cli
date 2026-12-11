@@ -296,8 +296,15 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		// tells the release whether an earlier attempt may have sent its DELETE.
 		receipt := *active
 		receipt.Status = prevStatus
-		fipErr = e.CheckRecordedFIPReceiptConflict(ctx, &receipt, floatingip.Of(stateFile, e.projectOf(active), active.VMName, active.VMID)...)
-		if fipErr == nil {
+		keepExternal, keptWhy, provErr := e.CheckRecordedFIPProvenance(ctx, &receipt, false, floatingip.Of(stateFile, e.projectOf(active), active.VMName, active.VMID)...)
+		if provErr != nil {
+			fipErr = provErr
+		} else if keepExternal {
+			if keptWhy != "" {
+				e.Printer.Warning(i18n.Tf("Floating IP %s kept: %s — release it explicitly if you want to remove it.",
+					"Floating IP %s сохранён: %s — освободите его явно, если нужно удалить.", fipLabel(active.VMIP, active.FloatingIPID), keptWhy))
+			}
+		} else {
 			fipErr = e.releaseFloatingIP(ctx, &receipt)
 		}
 	}
@@ -705,6 +712,64 @@ func (e *Engine) printDestroyJSON(out map[string]any) error {
 // deleted the platform may still report the FIP as attached.
 const fipReleaseAttempts = 5
 
+// CheckRecordedFIPProvenance verifies both receipt consistency and evo
+// ownership provenance for rec.FloatingIPID before an automatic DELETE.
+// When explicitRelease is false and rec.FloatingIPOwned is not set (older
+// state written before provenance tracking), it reads the floating IP card
+// and refuses default DELETE when provenance cannot be confirmed as evo-owned.
+func (e *Engine) CheckRecordedFIPProvenance(ctx context.Context, rec *state.DeploymentRecord, explicitRelease bool, lost ...state.LostFloatingIP) (keepExternal bool, keptWhy string, err error) {
+	if rec == nil || rec.FloatingIPID == "" {
+		return false, "", nil
+	}
+	if err := e.CheckRecordedFIPReceiptConflict(ctx, rec, lost...); err != nil {
+		return false, "", err
+	}
+	if explicitRelease || rec.FloatingIPOwned {
+		return false, "", nil
+	}
+	requireProvenance := rec.Source == state.SourceDeployApply || rec.VMName != ""
+	card, gerr := e.Cloud.GetFloatingIP(ctx, rec.FloatingIPID)
+	if gerr != nil {
+		if floatingip.ServiceNotFound(gerr) {
+			return true, "", nil
+		}
+		if !requireProvenance {
+			return false, "", nil
+		}
+		return false, "", clerrors.Wrap(clerrors.CodeAPIError,
+			i18n.T("Could not verify floating IP ownership before release. The address was kept.",
+				"Не удалось подтвердить принадлежность floating IP перед освобождением. Адрес сохранён."),
+			"", errFloatingIPReleaseUnconfirmed)
+	}
+	if card == nil || card.ID != rec.FloatingIPID {
+		if !requireProvenance {
+			return false, "", nil
+		}
+		return false, "", clerrors.Wrap(clerrors.CodeAPIError,
+			i18n.T("Could not verify floating IP ownership before release. The address was kept.",
+				"Не удалось подтвердить принадлежность floating IP перед освобождением. Адрес сохранён."),
+			"", errFloatingIPReleaseUnconfirmed)
+	}
+	if card.OnNATGateway() {
+		return true, i18n.T("it belongs to a NAT gateway", "он принадлежит NAT-шлюзу"), nil
+	}
+	if provision.IsEvoFIPOf(card.Name, rec.VMID, rec.VMName) {
+		return false, "", nil
+	}
+	if len(lost) > 0 {
+		projectID := e.projectOf(rec)
+		if fips, lerr := e.Cloud.ListFloatingIPs(ctx, projectID); lerr == nil {
+			if floatingip.ConfirmedByReceipt(fips, card, lost, projectID, floatingip.FreeOrOf(rec.VMID)) {
+				return false, "", nil
+			}
+		}
+	}
+	if card.Name != "" || requireProvenance {
+		return true, i18n.T("evo ownership is not confirmed", "принадлежность evo не подтверждена"), nil
+	}
+	return false, "", nil
+}
+
 // CheckRecordedFIPReceiptConflict verifies that no local lost-create receipt
 // for rec contradicts or leaves rec.FloatingIPID ambiguous. When receipts
 // exist for the VM and the cloud list or address card cannot be verified, it
@@ -805,6 +870,7 @@ func (e *Engine) RecordLegacyFloatingIP(ctx context.Context, rec *state.Deployme
 	if proved != nil {
 		rec.LegacyFloatingIPPending = false
 		rec.FloatingIPID, rec.VMIP = proved.ID, proved.IPAddress
+		rec.FloatingIPOwned = true
 		return nil
 	}
 	if resolution != nil {

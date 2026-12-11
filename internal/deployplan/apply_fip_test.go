@@ -69,7 +69,8 @@ func TestEnsureFloatingIP_EscapesControlCharsIn409AndLostNotes(t *testing.T) {
 				Network:        NetworkSpec{FloatingIP: true},
 				FloatingIPName: cloudName,
 			}
-			_, _, _, note, localized := ensureFloatingIP(context.Background(), cloud, plan, "vm-old", new(state.LostFloatingIP), nil)
+			res := ensureFloatingIP(context.Background(), cloud, plan, "vm-old", new(state.LostFloatingIP), nil)
+			note, localized := res.note, res.localizedErr
 			for _, label := range []struct {
 				field string
 				text  string
@@ -85,5 +86,39 @@ func TestEnsureFloatingIP_EscapesControlCharsIn409AndLostNotes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestFIPReadyForApply_RejectsDisplayNameMatchWithDifferentVMID(t *testing.T) {
+	card := &provision.FloatingIP{
+		ID:        "fip-1",
+		IPAddress: "203.0.113.50",
+		State:     "in_use",
+		VM:        []byte(`{"id":"vm-other","name":"vm-1","display_name":"vm-1"}`),
+		Interface: []byte(`{"id":"iface-other","name":"iface-1"}`),
+	}
+	if fipReadyForApply(card, "fip-1", "vm-1", "iface-1") {
+		t.Fatalf("fipReadyForApply returned true when vm.id belonged to another VM")
+	}
+	// Explicit vm.id mismatch must also fail even if interface matches.
+	mismatch := &provision.FloatingIP{
+		ID:        "fip-1",
+		IPAddress: "203.0.113.50",
+		State:     "in_use",
+		VM:        []byte(`{"id":"vm-other"}`),
+		Interface: []byte(`{"id":"iface-1"}`),
+	}
+	if fipReadyForApply(mismatch, "fip-1", "vm-1", "iface-1") {
+		t.Fatalf("fipReadyForApply returned true when vm.id mismatched target VM")
+	}
+	// Real vm.id match succeeds.
+	matching := &provision.FloatingIP{
+		ID:        "fip-1",
+		IPAddress: "203.0.113.50",
+		State:     "in_use",
+		VM:        []byte(`{"id":"vm-1","name":"web"}`),
+	}
+	if !fipReadyForApply(matching, "fip-1", "vm-1", "iface-1") {
+		t.Fatalf("fipReadyForApply returned false for matching vm.id")
 	}
 }
