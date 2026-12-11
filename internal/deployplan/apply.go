@@ -179,7 +179,7 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 				VMID:    existing.ID,
 				Status:  "error",
 				Adopted: true,
-				Note:    "a VM with this name already exists in error state; whether to delete it (destroy) before a retry — ask the person",
+				Note:    i18n.T("a VM with this name already exists in error state; whether to delete it (destroy) before a retry — ask the person", "ВМ с этим именем уже существует в состоянии ошибки; удалять ли её перед повтором — спросите человека"),
 			}, nil
 		}
 		// Adopt only the plan's own VM: one with the same name in another
@@ -213,12 +213,12 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			SSH:          sshString(plan.SSH.Login, ip),
 			ElapsedSec:   int(clock.Since(start).Seconds()),
 			Adopted:      true,
-			Note:         note + "; it is " + strconv.Quote(safeStatus) + ": start it in the Cloud.ru console, then call deploy_apply again; whether to delete it instead (destroy) — ask the person",
+			Note:         i18n.Tf("%s; it is %s: start it in the Cloud.ru console, then call deploy_apply again; whether to delete it instead (destroy) — ask the person", "%s; её состояние — %s: запустите её в консоли Cloud.ru, затем повторите evo deploy apply; удалять ли её вместо этого — спросите человека", note, strconv.Quote(safeStatus)),
 		}, nil
 	}
 
 	if opts.Adopted != nil {
-		note := firstNonEmpty(opts.AdoptNote, "VM already existed — adopted (idempotent), nothing recreated")
+		note := firstNonEmpty(opts.AdoptNote, i18n.T("VM already existed — adopted (idempotent), nothing recreated", "ВМ уже существовала — подхвачена без повторного создания"))
 		return adoptVM(opts.Adopted, note)
 	}
 
@@ -236,7 +236,7 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		return nil, &ForeignVMError{ID: existing.ID, Name: existing.Name, Status: existing.Status}
 	}
 	if existing != nil {
-		return adoptVM(existing, "VM already existed — adopted (idempotent), nothing recreated")
+		return adoptVM(existing, i18n.T("VM already existed — adopted (idempotent), nothing recreated", "ВМ уже существовала — подхвачена без повторного создания"))
 	}
 
 	// --- Build image_metadata (password generated here or supplied by caller, never persisted) ---
@@ -542,7 +542,7 @@ poll:
 			return &ApplyResult{
 				VMID: vm.ID, Status: "timeout",
 				ElapsedSec: int(clock.Since(start).Seconds()),
-				Note:       fmt.Sprintf("VM did not reach running within %s; check status later with the status tool", pollTimeout),
+				Note:       i18n.Tf("VM did not reach running within %s; check status later with the status tool", "ВМ не перешла в состояние running за %s; проверьте состояние позже командой evo status", pollTimeout),
 			}, nil
 		case <-ticker.C:
 			cur, e := cloud.GetVM(ctx, vm.ID)
@@ -563,7 +563,7 @@ poll:
 				return &ApplyResult{
 					VMID: vm.ID, Status: "error",
 					ElapsedSec: int(clock.Since(start).Seconds()),
-					Note:       "VM entered state " + strconv.Quote(safeStatus) + "; whether to delete it (destroy) and retry — ask the person",
+					Note:       i18n.Tf("VM entered state %s; whether to delete it (destroy) and retry — ask the person", "ВМ перешла в состояние %s; удалять ли её и повторять ли попытку — спросите человека", strconv.Quote(safeStatus)),
 				}, nil
 			}
 		}

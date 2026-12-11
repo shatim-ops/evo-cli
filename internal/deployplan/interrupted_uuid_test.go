@@ -21,9 +21,10 @@ func TestFinishApply_InterruptedRequiresStrictUUID(t *testing.T) {
 
 	const validID = "00000000-0000-4000-8000-0000000000a1"
 	badIDs := []string{
-		"aaaaaaaa-bbbb-$(id)",
-		"aaaaaaaa-bbbb-\necho pwned",
-		validID + "\necho pwned",
+		"aaaaaaaa-bbbb; marker",
+		"aaaaaaaa-bbbb-\nnext-line",
+		validID + "\nnext-line",
+		validID + "-suffix",
 		"aaaaaaaa-bbbb-cccc",
 	}
 
@@ -48,9 +49,15 @@ func TestFinishApply_InterruptedRequiresStrictUUID(t *testing.T) {
 				if !strings.Contains(msg, "evo vm get "+validID) || !strings.Contains(msg, "evo vm delete "+validID) {
 					t.Errorf("RU valid UUID missing CLI commands: %s", msg)
 				}
+				if !strings.Contains(strings.ToLower(msg), "спросите человека") {
+					t.Errorf("RU valid UUID missing human consent caveat: %s", msg)
+				}
 			} else {
 				if !strings.Contains(msg, validID) || !strings.Contains(msg, "vm_get") {
 					t.Errorf("EN valid UUID missing expected hint: %s", msg)
+				}
+				if !strings.Contains(strings.ToLower(msg), "ask the person") {
+					t.Errorf("EN valid UUID missing human consent caveat: %s", msg)
 				}
 			}
 
@@ -72,6 +79,13 @@ func TestFinishApply_InterruptedRequiresStrictUUID(t *testing.T) {
 				}
 				if !strings.Contains(got, "evo vm list") {
 					t.Errorf("%s bad ID %q missing evo vm list hint: %s", lang, bad, got)
+				}
+				if lang == i18n.RU {
+					if !strings.Contains(strings.ToLower(got), "спросите человека") {
+						t.Errorf("RU bad ID %q missing human consent caveat: %s", bad, got)
+					}
+				} else if !strings.Contains(strings.ToLower(got), "ask the person") {
+					t.Errorf("EN bad ID %q missing human consent caveat: %s", bad, got)
 				}
 			}
 		})

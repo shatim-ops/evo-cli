@@ -103,32 +103,30 @@ func provisionVMReadError(id string, err error) error {
 // answer this again) and image_metadata (its values may be passwords; the
 // repeat does not use them).
 func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, access provisionAccess, elapsedSec int, warning string) map[string]any {
-	repeat := maps.Clone(args)
-	delete(repeat, "wait")
-	delete(repeat, "image_metadata")
-	repeat["name"] = vmName
-	repeat["confirmed"] = true
-	// The consent goes on for this VM and no other (continuedVM, D102).
-	repeat[continuedVMArg] = vmID
-	var next string
-	if isUUID(vmID) {
-		next = i18n.Tf("The VM is still being created. Call provision again with next_args (name %s, confirmed=true, vm_id) from the same folder: it adopts this VM (no second one), waits and finishes it (public IP, ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.%s",
-			"ВМ ещё создаётся. Повторите evo vm create %s с --vm-id %[2]s из той же папки: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.%[3]s",
-			vmName, vmID, warning)
-	} else {
-		next = i18n.Tf("The VM %s is still being created. Call provision again with next_args (name %s, confirmed=true, vm_id) from the same folder: it adopts this VM (no second one), waits and finishes it (public IP, ports); if the VM is gone by then, it refuses and creates nothing. Find it with vm_list (or evo vm list).%s",
-			"ВМ %s ещё создаётся. Повторите evo vm create %s из той же папки (команда продолжит эту ВМ и не создаст вторую); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Найти ВМ: evo vm list.%s",
-			quoteCloud(vmID), vmName, warning)
-	}
 	out := map[string]any{
 		"status":      "creating",
 		"vm_id":       vmID,
 		"vm_status":   vmStatus,
 		"name":        vmName,
 		"elapsed_sec": elapsedSec,
-		"next":        next,
 	}
-	nextStep(out, "provision", repeat)
+	if isUUID(vmID) {
+		repeat := maps.Clone(args)
+		delete(repeat, "wait")
+		delete(repeat, "image_metadata")
+		repeat["name"] = vmName
+		repeat["confirmed"] = true
+		// The consent goes on for this VM and no other (continuedVM, D102).
+		repeat[continuedVMArg] = vmID
+		out["next"] = i18n.Tf("The VM is still being created. Call provision again with next_args (name %s, confirmed=true, vm_id) from the same folder: it adopts this VM (no second one), waits and finishes it (public IP, ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.%s",
+			"ВМ ещё создаётся. Повторите evo vm create %s с --vm-id %[2]s из той же папки: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.%[3]s",
+			vmName, vmID, warning)
+		nextStep(out, "provision", repeat)
+	} else {
+		out["next"] = i18n.Tf("The VM %s is still being created, but its ID is not a valid UUID, so automatic continuation with carried consent is unavailable. Check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM.%s",
+			"ВМ %s ещё создаётся, но её ID не имеет формата UUID, поэтому продолжение с перенесённым согласием недоступно. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ.%s",
+			quoteCloud(vmID), warning)
+	}
 	out["next"] = out["next"].(string) + access.note()
 	return access.fields(out)
 }
@@ -159,6 +157,12 @@ func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string
 	id := stringArg(args, continuedVMArg)
 	if id == "" {
 		return nil
+	}
+	if !isUUID(id) {
+		return clierrors.New(clierrors.CodeUsage,
+			i18n.Tf("%s %s is not a valid UUID; no new VM was created", "%s %s не имеет формата UUID; новая ВМ не создана", continuedVMArg, quoteCloud(id)),
+			i18n.T("Check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM.",
+				"Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ."))
 	}
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {

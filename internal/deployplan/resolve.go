@@ -167,9 +167,9 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 	subnet := pickSubnet(subnets, zone.ID, zone.Name)
 	if subnet == nil {
 		return nil, clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("no subnet found for project/zone %s", "не найдена подсеть для проекта и зоны %s", zone.Name),
-			i18n.T("Create a network+subnet in the Cloud.ru console first, or plan in another zone.",
-				"Сначала создайте сеть и подсеть в консоли Cloud.ru или спланируйте в другой зоне."))
+			i18n.Tf("no subnet found for project/zone %s — create a network+subnet in the Cloud.ru console first",
+				"не найдена подсеть для проекта и зоны %s — сначала создайте сеть и подсеть в консоли Cloud.ru", zone.Name),
+			"")
 	}
 	subnetID := subnet.ID
 	if subnet.NoDNS() {

@@ -46,7 +46,14 @@ func TestVMLeftHints_CLICommandsAndNonUUIDGuard(t *testing.T) {
 		validID = "00000000-0000-4000-8000-0000000000a1"
 		planID  = "plan-0123456789ab"
 	)
-	badIDs := []string{"x; rm -rf ~", "a b", "$(id)", "vm-1\nDROP"}
+	badIDs := []string{
+		"vm-1; marker",
+		"a b",
+		"aaaaaaaa-bbbb-cccc",
+		"vm-1\nnext-line",
+		validID + "-extra",
+		validID + "\nnext-line",
+	}
 	cause := errors.New("disk full")
 
 	cases := []struct {
@@ -55,114 +62,162 @@ func TestVMLeftHints_CLICommandsAndNonUUIDGuard(t *testing.T) {
 		ruWant    []string
 		enWant    []string
 		ruDeny    []string
+		badRuWant []string
+		badEnWant []string
 		badPrefix []string
 	}{
 		{
-			name:   "provisionTimeoutMsg",
-			render: func(id string) string { return provisionTimeoutMsg(id, 5*time.Minute, "", "") },
-			ruWant: []string{"evo vm get " + validID, "evo vm delete " + validID, "Спросите человека"},
-			enWant: []string{"vm_get", "destroy vm_id " + validID, "ask the person"},
-			ruDeny: []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
+			name:      "vmLeftNoteCreating",
+			render:    func(id string) string { return vmLeftNote(id, "") },
+			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
+			enWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "ask the person"},
+			ruDeny:    []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"ask the person"},
 			badPrefix: []string{
 				"evo vm get ", "evo vm delete ", "destroy vm_id ",
 			},
 		},
 		{
-			name:   "provisionFailedMsg",
-			render: func(id string) string { return provisionFailedMsg(id, "error_creating", "", "") },
-			ruWant: []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
-			enWant: []string{"destroy vm_id " + validID, "ask the person"},
-			ruDeny: []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
+			name:      "vmLeftNoteFailed",
+			render:    func(id string) string { return vmLeftNote(id, "error_creating") },
+			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
+			enWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "ask the person"},
+			ruDeny:    []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"ask the person"},
 			badPrefix: []string{
 				"evo vm get ", "evo vm delete ", "destroy vm_id ",
 			},
 		},
 		{
-			name:   "provisionLostCreateMsg",
-			render: func(id string) string { return provisionLostOrInterruptedMsg(id, "", true) },
-			ruWant: []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
-			enWant: []string{"vm_get", validID},
-			ruDeny: []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
+			name:      "provisionTimeoutMsg",
+			render:    func(id string) string { return provisionTimeoutMsg(id, 5*time.Minute, "", "") },
+			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "Спросите человека"},
+			enWant:    []string{"vm_get", "destroy vm_id " + validID, "ask the person"},
+			ruDeny:    []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"ask the person"},
 			badPrefix: []string{
 				"evo vm get ", "evo vm delete ", "destroy vm_id ",
 			},
 		},
 		{
-			name:   "provisionInterruptedMsg",
-			render: func(id string) string { return provisionLostOrInterruptedMsg(id, "", false) },
-			ruWant: []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
-			enWant: []string{"vm_get", validID},
-			ruDeny: []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
+			name:      "provisionFailedMsg",
+			render:    func(id string) string { return provisionFailedMsg(id, "error_creating", "", "") },
+			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
+			enWant:    []string{"destroy vm_id " + validID, "ask the person"},
+			ruDeny:    []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"ask the person"},
 			badPrefix: []string{
 				"evo vm get ", "evo vm delete ", "destroy vm_id ",
 			},
 		},
 		{
-			name:   "deployApplyEarlySaveErr",
-			render: func(id string) string { return deployApplyEarlySaveErr(id, cause).Error() },
-			ruWant: []string{"evo deploy apply", "evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
-			enWant: []string{"deploy_apply", "destroy vm_id " + validID, "ask the person"},
-			ruDeny: []string{"vm_get", "destroy vm_id", "deploy_apply", "%!(EXTRA"},
+			name:      "provisionLostCreateMsg",
+			render:    func(id string) string { return provisionLostOrInterruptedMsg(id, "", true) },
+			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
+			enWant:    []string{"vm_get", validID, "before deciding whether to delete it"},
+			ruDeny:    []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"before deciding whether to delete it"},
 			badPrefix: []string{
 				"evo vm get ", "evo vm delete ", "destroy vm_id ",
 			},
 		},
 		{
-			name:   "deployApplyStateSaveErr",
-			render: func(id string) string { return deployApplyStateSaveErr(id, cause).Error() },
-			ruWant: []string{"evo deploy apply", "evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
-			enWant: []string{"deploy_apply", "destroy vm_id " + validID, "ask the person"},
-			ruDeny: []string{"vm_get", "destroy vm_id", "deploy_apply", "%!(EXTRA"},
+			name:      "provisionInterruptedMsg",
+			render:    func(id string) string { return provisionLostOrInterruptedMsg(id, "", false) },
+			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
+			enWant:    []string{"vm_get", validID, "before deciding whether to delete it"},
+			ruDeny:    []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"before deciding whether to delete it"},
 			badPrefix: []string{
 				"evo vm get ", "evo vm delete ", "destroy vm_id ",
 			},
 		},
 		{
-			name:   "deployApplyErrorHint",
-			render: func(id string) string { return deployApplyErrorHint(id) },
-			ruWant: []string{"evo vm get " + validID, "evo vm delete " + validID, "evo deploy plan", "спросите человека"},
-			enWant: []string{"destroy vm_id " + validID, "deploy_plan", "ask the person"},
-			ruDeny: []string{"vm_get", "destroy vm_id", "deploy_plan", "%!(EXTRA"},
+			name:      "deployApplyEarlySaveErr",
+			render:    func(id string) string { return deployApplyEarlySaveErr(id, cause).Error() },
+			ruWant:    []string{"evo deploy apply", "evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
+			enWant:    []string{"deploy_apply", "destroy vm_id " + validID, "ask the person"},
+			ruDeny:    []string{"vm_get", "destroy vm_id", "deploy_apply", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"ask the person"},
 			badPrefix: []string{
 				"evo vm get ", "evo vm delete ", "destroy vm_id ",
 			},
 		},
 		{
-			name:   "deployApplyTimeoutHint",
-			render: func(id string) string { return deployApplyTimeoutHint(planID, id) },
-			ruWant: []string{"evo deploy apply " + planID, "evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
-			enWant: []string{"deploy_apply", planID, "destroy vm_id " + validID, "ask the person"},
-			ruDeny: []string{"vm_get", "destroy vm_id", "deploy_apply", "%!(EXTRA"},
+			name:      "deployApplyStateSaveErr",
+			render:    func(id string) string { return deployApplyStateSaveErr(id, cause).Error() },
+			ruWant:    []string{"evo deploy apply", "evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
+			enWant:    []string{"deploy_apply", "destroy vm_id " + validID, "ask the person"},
+			ruDeny:    []string{"vm_get", "destroy vm_id", "deploy_apply", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"ask the person"},
 			badPrefix: []string{
 				"evo vm get ", "evo vm delete ", "destroy vm_id ",
 			},
 		},
 		{
-			name:   "deployApplyStoppedHint",
-			render: func(id string) string { return deployApplyStoppedHint(planID, id) },
-			ruWant: []string{"evo deploy apply " + planID, "evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
-			enWant: []string{"deploy_apply", planID, "destroy vm_id " + validID, "ask the person"},
-			ruDeny: []string{"vm_get", "destroy vm_id", "deploy_apply", "%!(EXTRA"},
+			name:      "deployApplyErrorHint",
+			render:    func(id string) string { return deployApplyErrorHint(id) },
+			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "evo deploy plan", "спросите человека"},
+			enWant:    []string{"destroy vm_id " + validID, "deploy_plan", "ask the person"},
+			ruDeny:    []string{"vm_get", "destroy vm_id", "deploy_plan", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"ask the person"},
 			badPrefix: []string{
 				"evo vm get ", "evo vm delete ", "destroy vm_id ",
 			},
 		},
 		{
-			name:   "appliedPlanErrorHint",
-			render: func(id string) string { return appliedPlanErrorHint(id) },
-			ruWant: []string{"evo vm get " + validID, "evo vm delete " + validID, "evo deploy plan", "спросите человека"},
-			enWant: []string{"destroy vm_id " + validID, "deploy_plan", "ask the person"},
-			ruDeny: []string{"vm_get", "destroy vm_id", "deploy_plan", "%!(EXTRA"},
+			name:      "deployApplyTimeoutHint",
+			render:    func(id string) string { return deployApplyTimeoutHint(planID, id) },
+			ruWant:    []string{"evo deploy apply " + planID, "evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
+			enWant:    []string{"deploy_apply", planID, "destroy vm_id " + validID, "ask the person"},
+			ruDeny:    []string{"vm_get", "destroy vm_id", "deploy_apply", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"ask the person"},
 			badPrefix: []string{
 				"evo vm get ", "evo vm delete ", "destroy vm_id ",
 			},
 		},
 		{
-			name:   "appliedPlanUnfinishedHint",
-			render: func(id string) string { return appliedPlanUnfinishedHint(id) },
-			ruWant: []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
-			enWant: []string{"vm_get", "destroy vm_id " + validID, "ask the person"},
-			ruDeny: []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
+			name:      "deployApplyStoppedHint",
+			render:    func(id string) string { return deployApplyStoppedHint(planID, id) },
+			ruWant:    []string{"evo deploy apply " + planID, "evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
+			enWant:    []string{"deploy_apply", planID, "destroy vm_id " + validID, "ask the person"},
+			ruDeny:    []string{"vm_get", "destroy vm_id", "deploy_apply", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"ask the person"},
+			badPrefix: []string{
+				"evo vm get ", "evo vm delete ", "destroy vm_id ",
+			},
+		},
+		{
+			name:      "appliedPlanErrorHint",
+			render:    func(id string) string { return appliedPlanErrorHint(id) },
+			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "evo deploy plan", "спросите человека"},
+			enWant:    []string{"destroy vm_id " + validID, "deploy_plan", "ask the person"},
+			ruDeny:    []string{"vm_get", "destroy vm_id", "deploy_plan", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"ask the person"},
+			badPrefix: []string{
+				"evo vm get ", "evo vm delete ", "destroy vm_id ",
+			},
+		},
+		{
+			name:      "appliedPlanUnfinishedHint",
+			render:    func(id string) string { return appliedPlanUnfinishedHint(id) },
+			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
+			enWant:    []string{"vm_get", "destroy vm_id " + validID, "ask the person"},
+			ruDeny:    []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"ask the person"},
 			badPrefix: []string{
 				"evo vm get ", "evo vm delete ", "destroy vm_id ",
 			},
@@ -215,6 +270,28 @@ func TestVMLeftHints_CLICommandsAndNonUUIDGuard(t *testing.T) {
 					for _, pref := range tc.badPrefix {
 						if strings.Contains(out, pref) {
 							t.Errorf("%s non-UUID %q must not emit command %q: %s", lang, bad, pref, out)
+						}
+					}
+					lower := strings.ToLower(out)
+					if lang == i18n.RU {
+						for _, w := range tc.badRuWant {
+							if !strings.Contains(lower, strings.ToLower(w)) {
+								t.Errorf("RU non-UUID %q missing %q: %s", bad, w, out)
+							}
+						}
+						for _, d := range tc.ruDeny {
+							if strings.Contains(out, d) {
+								t.Errorf("RU non-UUID %q must not contain %q: %s", bad, d, out)
+							}
+						}
+					} else {
+						for _, w := range tc.badEnWant {
+							if !strings.Contains(lower, strings.ToLower(w)) {
+								t.Errorf("EN non-UUID %q missing %q: %s", bad, w, out)
+							}
+						}
+						if strings.Contains(out, "%!(EXTRA") {
+							t.Errorf("EN non-UUID %q has extra format arg: %s", bad, out)
 						}
 					}
 				}

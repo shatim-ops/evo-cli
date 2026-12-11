@@ -771,7 +771,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		}
 		res, err = deployplan.ApplyWithOptions(ctx, eng.Cloud, plan, eng.VMPollTimeout(), until, show, deployplan.ApplyOptions{
 			Adopted:      matched,
-			AdoptNote:    "VM of the earlier apply attempt was found — finishing it (idempotent), nothing recreated",
+			AdoptNote:    i18n.T("VM of the earlier apply attempt was found — finishing it (idempotent), nothing recreated", "Найдена ВМ от предыдущей попытки применения — завершаем её настройку без повторного создания"),
 			PollInterval: eng.Timings.VMPollInterval,
 		})
 	} else {
@@ -910,7 +910,9 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			"elapsed_sec": res.ElapsedSec,
 			"next":        deployApplyCreatingNext(planID, res.VMID)})
 		// The consent goes on for this VM and no other (continuedVM, D102).
-		nextStep(out, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true, continuedVMArg: res.VMID})
+		if isUUID(res.VMID) {
+			nextStep(out, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true, continuedVMArg: res.VMID})
+		}
 		out["next"] = out["next"].(string) + access.note()
 		return toJSON(out), false
 	case "error":
@@ -1675,9 +1677,9 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 	// whatever the person answers (A6, D31).
 	if onNAT {
 		msg := i18n.Tf("floating IP %s (%s) belongs to a SNAT gateway and is released with it (snat_delete) — whether to delete the gateway, ask the person; not released",
-			"плавающий IP %s (%s) принадлежит SNAT-шлюзу и освобождается вместе с ним (snat_delete) — удалять ли шлюз, спросите человека; адрес не освобождён", quoteCloud(fipIP), quoteCloud(fipID))
+			"плавающий IP %s (%s) принадлежит SNAT-шлюзу и освобождается вместе с ним (evo snat delete <id>) — удалять ли шлюз, спросите человека; адрес не освобождён", quoteCloud(fipIP), quoteCloud(fipID))
 		return answered(errAnswer(clierrors.New(clierrors.CodeUsage, msg,
-			i18n.T("It goes with its SNAT gateway: whether to delete the gateway (snat_delete) — ask the person.", "Он освободится вместе с SNAT-шлюзом: удалять ли шлюз (snat_delete) — спросите человека.")),
+			i18n.T("It goes with its SNAT gateway: whether to delete the gateway (snat_delete) — ask the person.", "Он освободится вместе с SNAT-шлюзом: удалять ли шлюз (evo snat delete <id>) — спросите человека.")),
 			map[string]any{"status": "refused", "message": msg, "id": fipID, "ip_address": fipIP}), true), nil
 	}
 
@@ -1877,9 +1879,9 @@ func deployApplyCreatingNext(planID, vmID string) string {
 			planID, vmID)
 	}
 	return i18n.Tf(
-		"The VM %s is still being created. Call deploy_apply again with next_args (plan_id %s, confirmed=true, vm_id): it adopts this VM (no second one), waits and finishes it (public IP, SSH, ports); if the VM is gone by then, it refuses and creates nothing. Find it with vm_list (or evo vm list).",
-		"ВМ %s ещё создаётся. Повторите evo deploy apply %s (команда продолжит эту ВМ и не создаст вторую); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Найти ВМ: evo vm list.",
-		quoteCloud(vmID), planID)
+		"The VM %s is still being created, but its ID is not a valid UUID, so automatic continuation with carried consent is unavailable. Check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM.",
+		"ВМ %s ещё создаётся, но её ID не имеет формата UUID, поэтому продолжение с перенесённым согласием недоступно. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ.",
+		quoteCloud(vmID))
 }
 
 func deployApplyErrorHint(vmID string) string {

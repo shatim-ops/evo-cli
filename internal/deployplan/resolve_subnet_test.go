@@ -7,7 +7,6 @@ package deployplan
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -109,14 +108,19 @@ func TestResolve_NoSubnetInZone_TypedUsageInBothLanguages(t *testing.T) {
 					if got := clierrors.ExitCode(err); got != clierrors.ExitGeneral {
 						t.Errorf("Resolve(%s): ExitCode = %d, want %d", lang, got, clierrors.ExitGeneral)
 					}
-					if !strings.Contains(ce.Message, "ru.AZ-1") {
-						t.Errorf("Resolve(%s): Message %q does not name zone ru.AZ-1", lang, ce.Message)
+					if lang == i18n.RU {
+						wantMsg := "не найдена подсеть для проекта и зоны ru.AZ-1 — сначала создайте сеть и подсеть в консоли Cloud.ru"
+						if ce.Message != wantMsg {
+							t.Errorf("Resolve(%s): Message = %q, want %q", lang, ce.Message, wantMsg)
+						}
+					} else {
+						wantMsg := "no subnet found for project/zone ru.AZ-1 — create a network+subnet in the Cloud.ru console first"
+						if ce.Message != wantMsg {
+							t.Errorf("Resolve(%s): Message = %q, want %q", lang, ce.Message, wantMsg)
+						}
 					}
-					if lang == i18n.RU && !strings.Contains(ce.Message, "не найден") {
-						t.Errorf("Resolve(%s): Message %q expected to contain Russian substring %q", lang, ce.Message, "не найден")
-					}
-					if strings.TrimSpace(ce.Hint) == "" {
-						t.Errorf("Resolve(%s): empty Hint", lang)
+					if ce.Hint != "" {
+						t.Errorf("Resolve(%s): Hint = %q, want empty for 1.9.2 parity", lang, ce.Hint)
 					}
 				})
 			}

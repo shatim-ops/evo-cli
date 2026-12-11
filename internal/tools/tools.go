@@ -3100,15 +3100,15 @@ func provisionFailedMsg(vmID, vmStatus, fipNote, notInState string) string {
 // (quoteCloud), never a part of a command («Риск», conclusion 291-2).
 func vmLeftNote(vmID, failed string) string {
 	if !isUUID(vmID) {
-		return i18n.Tf("VM %s is billed; its id is not of the form of an id, so no command is named with it; find the VM: evo vm list",
-			"ВМ %s оплачивается; её id не той формы, поэтому команда с ним не названа; найти ВМ: evo vm list", quoteCloud(vmID))
+		return i18n.Tf("VM %s is billed; its id is not of the form of an id, so no command is named with it; find the VM: evo vm list; ask the person before deleting it",
+			"ВМ %s оплачивается; её id не той формы, поэтому команда с ним не названа; найти ВМ: evo vm list; удалять ли её — спросите человека", quoteCloud(vmID))
 	}
 	if failed != "" {
-		return i18n.Tf("VM %[1]s is in state %[2]s and is billed; check it: evo vm get %[1]s; delete it: evo vm delete %[1]s",
-			"ВМ %[1]s в состоянии %[2]s и оплачивается; проверить: evo vm get %[1]s; удалить: evo vm delete %[1]s", vmID, quoteCloud(failed))
+		return i18n.Tf("VM %[1]s is in state %[2]s and is billed; check it: evo vm get %[1]s; whether to delete it (evo vm delete %[1]s) — ask the person",
+			"ВМ %[1]s в состоянии %[2]s и оплачивается; проверить: evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека", vmID, quoteCloud(failed))
 	}
-	return i18n.Tf("VM %[1]s is still being created and is billed; check it: evo vm get %[1]s; delete it: evo vm delete %[1]s",
-		"ВМ %[1]s продолжает создаваться и оплачивается; проверить: evo vm get %[1]s; удалить: evo vm delete %[1]s", vmID)
+	return i18n.Tf("VM %[1]s is still being created and is billed; check it: evo vm get %[1]s; whether to delete it (evo vm delete %[1]s) — ask the person",
+		"ВМ %[1]s продолжает создаваться и оплачивается; проверить: evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека", vmID)
 }
 
 // vmReadyText is the last line of evo vm create: the VM, its zone, its
@@ -3589,9 +3589,14 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				target, alreadyGone = &provision.VM{ID: vmID}, true
 			case gerr != nil:
 				// Not "no VM matching": the cloud did not say the VM is gone.
-				return nil, fmt.Errorf(i18n.T(
-					"VM %s is not in this project's VM list, and asking for it by ID failed (%w); nothing was deleted and its local record is kept — call destroy again",
-					"ВМ %s нет в списке ВМ этого проекта, а запрос по ID завершился ошибкой (%w); ничего не удалено, локальная запись сохранена — повторите evo destroy"), vmID, gerr)
+				retry := destroyRetry(ctx, vmID, args, false)
+				reason, _, _ := errReason(gerr, nil)
+				return nil, clierrors.Wrap(reason,
+					i18n.Tf(
+						"VM %s is not in this project's VM list, and asking for it by ID failed (%v); nothing was deleted and its local record is kept",
+						"ВМ %s нет в списке ВМ этого проекта, а запрос по ID завершился ошибкой (%v); ничего не удалено, локальная запись сохранена",
+						vmID, gerr),
+					retry, gerr)
 			}
 		}
 		if target == nil && vmID != "" {

@@ -75,7 +75,9 @@ func loadUserKeyLines(stateDir string) (keys []string, rejected []rejectedKeyLin
 	if err != nil {
 		// A link or another non-regular file is not read, and said: the
 		// person sees why no key of the file goes to the VM (Qwen on #1179).
-		return nil, []rejectedKeyLine{{why: "the file is not a regular file (a symlink?): no key of it is read; delete it and put the keys in a file of its own"}}, name
+		return nil, []rejectedKeyLine{{why: i18n.T(
+			"the file is not a regular file (a symlink?): no key of it is read; delete it and put the keys in a file of its own",
+			"файл не является обычным файлом (символическая ссылка?): ключи из него не прочитаны; удалите его и поместите ключи в отдельный файл")}}, name
 	}
 	lines := strings.Split(string(raw), "\n")
 	for i := 0; i < len(lines); i++ {
@@ -85,9 +87,9 @@ func loadUserKeyLines(stateDir string) (keys []string, rejected []rejectedKeyLin
 		}
 		if strings.HasPrefix(line, "-----BEGIN") {
 			// A PEM block: one entry for the whole block, up to its END line.
-			r := rejectedKeyLine{first: i + 1, last: i + 1, why: "not a public key"}
+			r := rejectedKeyLine{first: i + 1, last: i + 1, why: i18n.T("not a public key", "не является открытым ключом")}
 			if strings.Contains(line, "PRIVATE KEY") {
-				r.why = "a PRIVATE key: remove it from the file and keep it secret"
+				r.why = i18n.T("a PRIVATE key: remove it from the file and keep it secret", "это ЗАКРЫТЫЙ ключ: удалите его из файла и храните в секрете")
 			}
 			for j := i + 1; j < len(lines); j++ {
 				if strings.HasPrefix(strings.TrimSpace(lines[j]), "-----END") {
@@ -99,9 +101,9 @@ func loadUserKeyLines(stateDir string) (keys []string, rejected []rejectedKeyLin
 			continue
 		}
 		if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line)); err != nil {
-			why := "not an authorized_keys entry"
+			why := i18n.T("not an authorized_keys entry", "не является записью authorized_keys")
 			if t := strings.Fields(line)[0]; knownKeyType(t) {
-				why = "not a valid " + t + " public key"
+				why = i18n.Tf("not a valid %s public key", "некорректный открытый ключ %s", t)
 			}
 			rejected = append(rejected, rejectedKeyLine{first: i + 1, last: i + 1, why: why})
 			continue

@@ -7,7 +7,6 @@ package tools
 import (
 	"bytes"
 	"context"
-	"strings"
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
@@ -32,11 +31,11 @@ func TestDeployPlan_NoSubnetInZone_ReasonParityRUEN(t *testing.T) {
 	t.Cleanup(func() { i18n.SetLang(prev) })
 
 	for _, tc := range []struct {
-		lang     string
-		wantText string
+		lang    string
+		wantMsg string
 	}{
-		{lang: i18n.RU, wantText: "не найдена подсеть"},
-		{lang: i18n.EN, wantText: "no subnet found"},
+		{lang: i18n.RU, wantMsg: "не найдена подсеть для проекта и зоны ru.AZ-1 — сначала создайте сеть и подсеть в консоли Cloud.ru"},
+		{lang: i18n.EN, wantMsg: "no subnet found for project/zone ru.AZ-1 — create a network+subnet in the Cloud.ru console first"},
 	} {
 		t.Run(tc.lang, func(t *testing.T) {
 			i18n.SetLang(tc.lang)
@@ -72,11 +71,11 @@ func TestDeployPlan_NoSubnetInZone_ReasonParityRUEN(t *testing.T) {
 				t.Errorf("deploy_plan(%s): reason = %v, want %s (%s)", tc.lang, m["reason"], clierrors.CodeUsage, text)
 			}
 			msg, _ := m["error"].(string)
-			if !strings.Contains(msg, tc.wantText) {
-				t.Errorf("deploy_plan(%s): error = %q, want substring %q (%s)", tc.lang, msg, tc.wantText, text)
+			if msg != tc.wantMsg {
+				t.Errorf("deploy_plan(%s): error = %q, want %q (%s)", tc.lang, msg, tc.wantMsg, text)
 			}
-			if hint, _ := m["hint"].(string); hint == "" {
-				t.Errorf("deploy_plan(%s): empty hint field (%s)", tc.lang, text)
+			if _, hasHint := m["hint"]; hasHint {
+				t.Errorf("deploy_plan(%s): unexpected hint field for 1.9.2 parity (%s)", tc.lang, text)
 			}
 		})
 	}

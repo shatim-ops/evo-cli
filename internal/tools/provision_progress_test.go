@@ -198,12 +198,12 @@ func TestProvisionProgress_LiveLineClosedOnEveryExit(t *testing.T) {
 		next    string // the next step said, "" for none
 	}{
 		"success":        {states: []string{"creating", "active"}, timeout: time.Minute},
-		"error":          {states: []string{"creating", "error"}, timeout: time.Minute, isErr: true, next: "VM 00000000-0000-4000-8000-0000000000b7 is in state \"error\" and is billed; check it: evo vm get 00000000-0000-4000-8000-0000000000b7; delete it: evo vm delete 00000000-0000-4000-8000-0000000000b7\n"},
-		"error_creating": {states: []string{"creating", "error_creating"}, timeout: time.Minute, isErr: true, next: "VM 00000000-0000-4000-8000-0000000000b7 is in state \"error_creating\" and is billed; check it: evo vm get 00000000-0000-4000-8000-0000000000b7; delete it: evo vm delete 00000000-0000-4000-8000-0000000000b7\n"},
+		"error":          {states: []string{"creating", "error"}, timeout: time.Minute, isErr: true, next: "VM 00000000-0000-4000-8000-0000000000b7 is in state \"error\" and is billed; check it: evo vm get 00000000-0000-4000-8000-0000000000b7; whether to delete it (evo vm delete 00000000-0000-4000-8000-0000000000b7) — ask the person\n"},
+		"error_creating": {states: []string{"creating", "error_creating"}, timeout: time.Minute, isErr: true, next: "VM 00000000-0000-4000-8000-0000000000b7 is in state \"error_creating\" and is billed; check it: evo vm get 00000000-0000-4000-8000-0000000000b7; whether to delete it (evo vm delete 00000000-0000-4000-8000-0000000000b7) — ask the person\n"},
 		"timeout": {states: []string{"creating"}, timeout: 40 * time.Millisecond, isErr: true,
-			next: "VM 00000000-0000-4000-8000-0000000000b7 is still being created and is billed; check it: evo vm get 00000000-0000-4000-8000-0000000000b7; delete it: evo vm delete 00000000-0000-4000-8000-0000000000b7; to wait longer next time: CLOUDRU_TIMEOUT (seconds)\n"},
+			next: "VM 00000000-0000-4000-8000-0000000000b7 is still being created and is billed; check it: evo vm get 00000000-0000-4000-8000-0000000000b7; whether to delete it (evo vm delete 00000000-0000-4000-8000-0000000000b7) — ask the person; to wait longer next time: CLOUDRU_TIMEOUT (seconds)\n"},
 		"ctrl-c": {states: []string{"creating"}, timeout: time.Minute, cancel: true, isErr: true,
-			next: "VM 00000000-0000-4000-8000-0000000000b7 is still being created and is billed; check it: evo vm get 00000000-0000-4000-8000-0000000000b7; delete it: evo vm delete 00000000-0000-4000-8000-0000000000b7\n"},
+			next: "VM 00000000-0000-4000-8000-0000000000b7 is still being created and is billed; check it: evo vm get 00000000-0000-4000-8000-0000000000b7; whether to delete it (evo vm delete 00000000-0000-4000-8000-0000000000b7) — ask the person\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			run := func(watched bool) (string, bool, string, string) {

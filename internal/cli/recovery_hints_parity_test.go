@@ -1,0 +1,479 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
+)
+
+type cliTwoVMGetErrCloud struct {
+	previewCloud
+	listedVM *provision.VM
+	getErr   error
+}
+
+func (c cliTwoVMGetErrCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	if c.listedVM == nil {
+		return nil, nil
+	}
+	return []*provision.VM{c.listedVM}, nil
+}
+
+func (c cliTwoVMGetErrCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	if c.listedVM != nil && id == c.listedVM.ID {
+		return c.listedVM, nil
+	}
+	return nil, c.getErr
+}
+
+// End-to-end CLI and real `evo mcp` regression test for targeted destroy when
+// GetVM fails with a non-404 error in a project with two recorded VMs.
+func TestDestroyTargeted_CLIAndMCP_TwoVMs_GetVMFailure(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		dirVMID    = "0000a1a1-0000-4000-8000-000000000011"
+		targetVMID = "0000a1a1-0000-4000-8000-000000000022"
+	)
+
+	dir := t.TempDir()
+	t.Chdir(dir)
+	isolateHome(t)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("CLOUDRU_KEY_ID", fakeKeyID)
+	t.Setenv("CLOUDRU_SECRET", fakeSecret)
+	t.Setenv("CLOUDRU_PROJECT_ID", pvProject)
+
+	sf := &state.File{Version: 1}
+	sf.UpsertDeployment(state.DeploymentRecord{
+		ID:           "dep-dir",
+		ProjectID:    pvProject,
+		VMID:         dirVMID,
+		VMName:       "dir-vm",
+		VMIP:         "203.0.113.11",
+		FloatingIPID: "fip-11",
+		Status:       "running",
+	})
+	sf.UpsertDeployment(state.DeploymentRecord{
+		ID:           "dep-target",
+		ProjectID:    pvProject,
+		VMID:         targetVMID,
+		VMName:       "target-vm",
+		VMIP:         "203.0.113.22",
+		FloatingIPID: "fip-22",
+		Status:       "running",
+	})
+	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+		t.Fatal(err)
+	}
+
+	withCloud(t, cliTwoVMGetErrCloud{
+		listedVM: &provision.VM{ID: dirVMID, Name: "dir-vm", Status: "running"},
+		getErr:   clerrors.New(clerrors.CodeAPIError, "compute API 500: temporary outage", ""),
+	})
+
+	for _, releaseIP := range []bool{false, true} {
+		flag := fmt.Sprintf("--release-ip=%t", releaseIP)
+		for _, lang := range []string{i18n.RU, i18n.EN} {
+			t.Run(fmt.Sprintf("CLI_%s_%s", lang, flag), func(t *testing.T) {
+				t.Setenv("EVO_LANG", lang)
+				i18n.SetLang(lang)
+				newProcess()
+				code, _, stderr := runCLI(t, "", "vm", "delete", targetVMID, flag, "--yes")
+				if code == 0 {
+					t.Fatalf("expected non-zero exit, got 0 (stderr=%q)", stderr)
+				}
+				wantCmd := fmt.Sprintf("evo vm delete '%s' %s", targetVMID, flag)
+				if !strings.Contains(stderr, wantCmd) {
+					t.Errorf("CLI stderr missing %q:\n%s", wantCmd, stderr)
+				}
+				if strings.Contains(stderr, "evo destroy") {
+					t.Errorf("CLI stderr must not recommend untargeted evo destroy:\n%s", stderr)
+				}
+			})
+		}
+
+		t.Run(fmt.Sprintf("RealMCP_releaseIP_%t", releaseIP), func(t *testing.T) {
+			prevBase := httpretry.DefaultBase
+			httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				jsonResp := func(status int, body string) *http.Response {
+					return &http.Response{
+						StatusCode: status,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+						Request:    r,
+					}
+				}
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/auth/token"):
+					return jsonResp(http.StatusOK, `{"access_token":"tok","expires_in":3600}`), nil
+				case r.URL.Path == "/api/v1/vms":
+					return jsonResp(http.StatusOK, `{"items":[{"id":"`+dirVMID+`","name":"dir-vm","state":"running"}]}`), nil
+				case r.URL.Path == "/api/v1/vms/"+targetVMID:
+					return jsonResp(http.StatusInternalServerError, `{"message":"temporary outage"}`), nil
+				default:
+					return jsonResp(http.StatusNotFound, `{"message":"unexpected `+r.URL.Path+`"}`), nil
+				}
+			})
+			t.Cleanup(func() { httpretry.DefaultBase = prevBase })
+
+			t.Setenv("EVO_LANG", i18n.RU)
+			i18n.SetLang(i18n.RU)
+			newProcess()
+			reqBytes, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name": "destroy",
+					"arguments": map[string]any{
+						"vm_id":      targetVMID,
+						"release_ip": releaseIP,
+						"confirmed":  true,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, stdout, stderr := runCLI(t, stdioInit+string(reqBytes)+"\n", "mcp")
+			if code != 0 {
+				t.Fatalf("evo mcp exit=%d stderr=%q", code, stderr)
+			}
+			var raw string
+			for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+				if strings.Contains(line, `"id":1`) {
+					raw = line
+					break
+				}
+			}
+			if raw == "" {
+				t.Fatalf("missing id:1 in stdout=%q stderr=%q", stdout, stderr)
+			}
+			ans, _ := roDecode(t, []byte(raw))
+			if !ans.isErr {
+				t.Fatalf("expected tool error, got %s", raw)
+			}
+			var fields map[string]any
+			if err := json.Unmarshal([]byte(ans.text), &fields); err != nil {
+				t.Fatal(err)
+			}
+			hint, _ := fields["hint"].(string)
+			wantTarget := fmt.Sprintf("vm_id=%q, release_ip=%t", targetVMID, releaseIP)
+			if !strings.Contains(hint, wantTarget) {
+				t.Errorf("MCP hint = %q, want %q", hint, wantTarget)
+			}
+			if strings.Contains(hint, "evo destroy") || strings.Contains(fmt.Sprint(fields["error"]), "evo destroy") {
+				t.Errorf("MCP response must not suggest evo destroy: %s", ans.text)
+			}
+		})
+	}
+}
+
+type invalidCreatingIDCloud struct {
+	previewCloud
+	vmID   string
+	listed []*provision.VM
+}
+
+func (c invalidCreatingIDCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return c.listed, nil
+}
+
+func (c invalidCreatingIDCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	return &provision.VM{ID: c.vmID, Name: req.Name, Status: "creating"}, nil
+}
+
+func (c invalidCreatingIDCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	return &provision.VM{ID: id, Name: "web", Status: "creating"}, nil
+}
+
+func (c invalidCreatingIDCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	return nil, nil
+}
+
+func (c invalidCreatingIDCloud) ListImagesInProject(context.Context, string) ([]*provision.Image, error) {
+	return nil, nil
+}
+
+// End-to-end CLI and real `evo mcp` regression test for non-UUID VM IDs
+// returned during `provision` and `deploy_apply` (wait=false / status=creating).
+func TestCreatingInvalidVMID_CLIAndMCP_NoCarriedConsent(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		invalidID = "invalid-id"
+		planID    = "plan-0123456789ab"
+	)
+
+	dir := t.TempDir()
+	t.Chdir(dir)
+	isolateHome(t)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("CLOUDRU_KEY_ID", fakeKeyID)
+	t.Setenv("CLOUDRU_SECRET", fakeSecret)
+	t.Setenv("CLOUDRU_PROJECT_ID", pvProject)
+	withCloud(t, invalidCreatingIDCloud{vmID: invalidID})
+
+	// 1. CLI `evo vm create` with --wait=false in RU.
+	t.Run("CLI_RU_vm_create", func(t *testing.T) {
+		t.Setenv("EVO_LANG", i18n.RU)
+		i18n.SetLang(i18n.RU)
+		newProcess()
+		code, stdout, stderr := runCLI(t, "", "vm", "create", "web", "--no-public-ip", "--wait=false", "--yes", "--image", "Ubuntu 22.04", "--region", pvZone, "--flavor", "lowcost10-2-4", "--meta", "public_key="+vmCreateOwnerKey)
+		if code != 0 {
+			t.Fatalf("evo vm create exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		combined := stdout + "\n" + stderr
+		if !strings.Contains(combined, "evo vm list") || !strings.Contains(strings.ToLower(combined), "спросите человека") {
+			t.Errorf("CLI RU vm create must direct to evo vm list and ask the person:\n%s", combined)
+		}
+		for _, forbidden := range []string{"команда продолжит эту ВМ", "не создаст вторую", "вторую не создаст"} {
+			if strings.Contains(combined, forbidden) {
+				t.Errorf("CLI RU vm create must not contain %q:\n%s", forbidden, combined)
+			}
+		}
+	})
+
+	installInvalidVMHTTP := func(t *testing.T, listedJSON string) {
+		t.Helper()
+		prevBase := httpretry.DefaultBase
+		httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			jsonResp := func(status int, body string) *http.Response {
+				return &http.Response{
+					StatusCode: status,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+					Request:    r,
+				}
+			}
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/auth/token"):
+				return jsonResp(http.StatusOK, `{"access_token":"tok","expires_in":3600}`), nil
+			case r.URL.Path == "/api/v1/availability-zones":
+				return jsonResp(http.StatusOK, `{"items":[{"id":"`+pvZone+`","name":"ru.AZ-1"}]}`), nil
+			case r.URL.Path == "/api/v1/flavors":
+				return jsonResp(http.StatusOK, `{"total":1,"items":[{"id":"`+pvFlavor+`","name":"lowcost10-2-4","cpu":2,"ram":4,"availability_zones":[{"availability_zone_id":"`+pvZone+`","availability_zone_name":"ru.AZ-1","enabled":true}]}]}`), nil
+			case r.URL.Path == "/api/v1/images":
+				return jsonResp(http.StatusOK, `{"total":1,"items":[{"id":"`+pvImage+`","name":"Ubuntu 22.04"}]}`), nil
+			case r.URL.Path == "/api/v1/images/"+pvImage:
+				return jsonResp(http.StatusOK, `{"id":"`+pvImage+`","name":"Ubuntu 22.04","min_disk":20,"image_metadata":[{"name":"public_key","field_type":"public_key","mandatory_group":"authentication"}]}`), nil
+			case r.URL.Path == "/api/v1/disk-types":
+				return jsonResp(http.StatusOK, `{"items":[{"id":"00000000-0000-0000-0000-0000000000e6","name":"SSD"}]}`), nil
+			case r.URL.Path == "/api/v1/subnets":
+				return jsonResp(http.StatusOK, `{"items":[{"id":"00000000-0000-0000-0000-0000000000d1","name":"Default_ru.AZ-1","availability_zone_id":"`+pvZone+`","default":true}]}`), nil
+			case r.URL.Path == "/api/v1/security-groups":
+				return jsonResp(http.StatusOK, `{"items":[{"id":"00000000-0000-0000-0000-0000000000c1","name":"SSH-access_ru.AZ-1","availability_zone_id":"`+pvZone+`","default":true}]}`), nil
+			case r.URL.Path == "/api/v1/floating-ips":
+				return jsonResp(http.StatusOK, `{"items":[]}`), nil
+			case r.URL.Path == "/api/v1/vms" && r.Method == http.MethodGet:
+				return jsonResp(http.StatusOK, `{"items":[`+listedJSON+`]}`), nil
+			case (r.URL.Path == "/api/v1/vms" || r.URL.Path == "/api/v1.1/vms") && r.Method == http.MethodPost:
+				return jsonResp(http.StatusCreated, `[{"id":"`+invalidID+`","name":"web-mcp","state":"creating"}]`), nil
+			case r.URL.Path == "/api/v1/vms/"+invalidID:
+				return jsonResp(http.StatusOK, `{"id":"`+invalidID+`","name":"web-mcp","state":"creating"}`), nil
+			default:
+				return jsonResp(http.StatusNotFound, `{"message":"unexpected `+r.Method+` `+r.URL.Path+`"}`), nil
+			}
+		})
+		t.Cleanup(func() { httpretry.DefaultBase = prevBase })
+	}
+
+	// 2. Real `evo mcp` `provision` with wait=false.
+	t.Run("RealMCP_provision", func(t *testing.T) {
+		installInvalidVMHTTP(t, "")
+		t.Setenv("EVO_LANG", i18n.RU)
+		i18n.SetLang(i18n.RU)
+		newProcess()
+		reqBytes, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "provision",
+				"arguments": map[string]any{
+					"name":           "web-mcp",
+					"no_public_ip":   true,
+					"wait":           false,
+					"confirmed":      true,
+					"image":          "Ubuntu 22.04",
+					"region":         pvZone,
+					"flavor":         "lowcost10-2-4",
+					"image_metadata": map[string]any{"public_key": vmCreateOwnerKey},
+				},
+			},
+		})
+		code, stdout, stderr := runCLI(t, stdioInit+string(reqBytes)+"\n", "mcp")
+		if code != 0 {
+			t.Fatalf("evo mcp exit=%d stderr=%q", code, stderr)
+		}
+		var raw string
+		for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+			if strings.Contains(line, `"id":1`) {
+				raw = line
+				break
+			}
+		}
+		if raw == "" {
+			t.Fatalf("missing id:1 in stdout=%q stderr=%q", stdout, stderr)
+		}
+		ans, _ := roDecode(t, []byte(raw))
+		if ans.isErr {
+			t.Fatalf("unexpected error: %s", raw)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal([]byte(ans.text), &fields); err != nil {
+			t.Fatal(err)
+		}
+		if fields["status"] != "creating" || fields["vm_id"] != invalidID {
+			t.Fatalf("unexpected provision result: %s", ans.text)
+		}
+		if _, ok := fields["next_tool"]; ok {
+			t.Errorf("MCP provision with invalid ID must not emit next_tool: %s", ans.text)
+		}
+		if _, ok := fields["next_args"]; ok {
+			t.Errorf("MCP provision with invalid ID must not emit next_args: %s", ans.text)
+		}
+		nextText, _ := fields["next"].(string)
+		if !strings.Contains(nextText, "vm_list") || strings.Contains(nextText, "confirmed=true") {
+			t.Errorf("MCP provision next = %q, want vm_list and no confirmed=true", nextText)
+		}
+	})
+
+	// 3. CLI `evo deploy apply` and real `evo mcp` `deploy_apply` with wait=false.
+	savePlan := func(t *testing.T, id string) {
+		t.Helper()
+		p := &deployplan.Plan{
+			PlanID:    id,
+			ProjectID: pvProject,
+			CreatedAt: time.Now(),
+			ExpiresAt: time.Now().Add(time.Hour),
+			VM: deployplan.VMSpec{
+				Name:   "web-plan",
+				Zone:   deployplan.RefSpec{ID: pvZone, Name: "ru.AZ-1"},
+				Flavor: deployplan.FlavorSpec{ID: pvFlavor, Name: "lowcost10-2-4", VCPUs: 2, RAMGB: 4},
+				Image:  deployplan.RefSpec{ID: pvImage, Name: "Ubuntu 22.04"},
+				Disk:   deployplan.DiskSpec{SizeGB: 20, Type: "SSD"},
+			},
+			Network: deployplan.NetworkSpec{
+				SubnetID:        "00000000-0000-0000-0000-0000000000d1",
+				SecurityGroupID: "00000000-0000-0000-0000-0000000000c1",
+			},
+			SSH:                deployplan.SSHSpec{Login: "user1", KeyName: "user-key"},
+			PublicKey:          vmCreateOwnerKey,
+			CallerSSHKey:       true,
+			SSHKeyFingerprint:  deployplan.KeyFingerprint(vmCreateOwnerKey),
+			MetaSchemaVerified: true,
+			SSHKeyFields:       []string{"public_key"},
+			MetaStatic:         map[string]string{"public_key": vmCreateOwnerKey},
+		}
+		if err := deployplan.Save(dir, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("CLI_RU_deploy_apply", func(t *testing.T) {
+		withCloud(t, invalidCreatingIDCloud{
+			vmID: invalidID,
+			listed: []*provision.VM{{
+				ID:        invalidID,
+				Name:      "web-plan",
+				Status:    "creating",
+				CreatedAt: time.Now().Add(time.Second),
+			}},
+		})
+		savePlan(t, planID)
+		t.Setenv("EVO_LANG", i18n.RU)
+		i18n.SetLang(i18n.RU)
+		newProcess()
+		code, stdout, stderr := runCLI(t, "", "deploy", "apply", planID, "--wait=false", "--yes")
+		if code != 0 {
+			t.Fatalf("evo deploy apply exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		combined := stdout + "\n" + stderr
+		if !strings.Contains(combined, "evo vm list") || !strings.Contains(strings.ToLower(combined), "спросите человека") {
+			t.Errorf("CLI RU deploy apply must direct to evo vm list and ask the person:\n%s", combined)
+		}
+		for _, forbidden := range []string{"команда продолжит эту ВМ", "не создаст вторую", "вторую не создаст"} {
+			if strings.Contains(combined, forbidden) {
+				t.Errorf("CLI RU deploy apply must not contain %q:\n%s", forbidden, combined)
+			}
+		}
+	})
+
+	t.Run("RealMCP_deploy_apply", func(t *testing.T) {
+		created := time.Now().Add(time.Minute).UTC().Format(time.RFC3339)
+		installInvalidVMHTTP(t, `{"id":"`+invalidID+`","name":"web-plan","state":"creating","created_time":"`+created+`"}`)
+		const mcpPlanID = "plan-0123456789ac"
+		savePlan(t, mcpPlanID)
+		t.Setenv("EVO_LANG", i18n.RU)
+		i18n.SetLang(i18n.RU)
+		newProcess()
+		reqBytes, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "deploy_apply",
+				"arguments": map[string]any{
+					"plan_id":   mcpPlanID,
+					"wait":      false,
+					"confirmed": true,
+				},
+			},
+		})
+		code, stdout, stderr := runCLI(t, stdioInit+string(reqBytes)+"\n", "mcp")
+		if code != 0 {
+			t.Fatalf("evo mcp exit=%d stderr=%q", code, stderr)
+		}
+		var raw string
+		for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+			if strings.Contains(line, `"id":1`) {
+				raw = line
+				break
+			}
+		}
+		if raw == "" {
+			t.Fatalf("missing id:1 in stdout=%q stderr=%q", stdout, stderr)
+		}
+		ans, _ := roDecode(t, []byte(raw))
+		if ans.isErr {
+			t.Fatalf("unexpected error: %s", raw)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal([]byte(ans.text), &fields); err != nil {
+			t.Fatal(err)
+		}
+		if fields["status"] != "creating" || fields["vm_id"] != invalidID {
+			t.Fatalf("unexpected deploy_apply result: %s", ans.text)
+		}
+		if _, ok := fields["next_tool"]; ok {
+			t.Errorf("MCP deploy_apply with invalid ID must not emit next_tool: %s", ans.text)
+		}
+		if _, ok := fields["next_args"]; ok {
+			t.Errorf("MCP deploy_apply with invalid ID must not emit next_args: %s", ans.text)
+		}
+		nextText, _ := fields["next"].(string)
+		if !strings.Contains(nextText, "vm_list") || strings.Contains(nextText, "confirmed=true") {
+			t.Errorf("MCP deploy_apply next = %q, want vm_list and no confirmed=true", nextText)
+		}
+	})
+}
