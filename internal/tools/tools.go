@@ -238,7 +238,7 @@ func (s *Registry) registerTools() {
 			Description: "Get one VM image by name, display name or UUID (exact name, exact display_name, then a unique substring; several matches: USAGE with candidates[]). Returns the image, ready and zones_ready, fields[] — each image_metadata field with filled_by: evo (SSH key, VM name, login, random password), default, user (mandatory, evo cannot fill it) or none — and create{cli, tool, args}. An image the project cannot use: available_in_project=false, a note, no create. The icon and the cloud-init user_data_template only with full=true. Read-only. Also polls an image build until ready=true.",
 			InputSchema: objSchema(map[string]any{
 				"image":    strProp("Image name, display name or UUID (from image_list). image or image_id is required."),
-				"image_id": strProp("Image UUID (from image_list); 'image' takes a name as well."),
+				"image_id": uuidProp("Image UUID (from image_list); 'image' takes a name as well."),
 				"full":     boolProp("Also return the SVG icon and the cloud-init user_data_template (large)."),
 			}),
 		},
@@ -410,7 +410,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "k8s_get",
 			Description: "Get a Managed Kubernetes cluster by id (full details incl. status). Read-only.",
-			InputSchema: objSchema(map[string]any{"cluster_id": strProp("Cluster UUID (from k8s_list).")}, "cluster_id"),
+			InputSchema: objSchema(map[string]any{"cluster_id": withMinLength(uuidProp("Cluster UUID (from k8s_list)."))}, "cluster_id"),
 		},
 		{
 			Name:        "k8s_options",
@@ -481,7 +481,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "k8s_nodepool_get",
 			Description: "Read one node pool of Managed Kubernetes by its id: cluster (id and name), status, version, zone, scale (fixed: desired; auto: min_count, max_count), flavor, disk, subnet, security group, labels, taints, versions it can upgrade to. Read-only. Ids: k8s_nodepools.",
-			InputSchema: objSchema(map[string]any{"nodepool_id": uuidProp("Node pool UUID (from k8s_nodepools or k8s_add_nodepool).")}, "nodepool_id"),
+			InputSchema: objSchema(map[string]any{"nodepool_id": withMinLength(uuidProp("Node pool UUID (from k8s_nodepools or k8s_add_nodepool)."))}, "nodepool_id"),
 		},
 		{
 			Name:        "k8s_nodepool_scale",
@@ -590,7 +590,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "backup_get",
 			Description: "A backup by id (from backup_list): the fields of its row, its description and plan, whether its source still exists, and the source as the backup holds it (a disk: size, type, zone; a VM: flavor, disks, interfaces). Read-only.",
-			InputSchema: objSchema(map[string]any{"backup_id": uuidProp("Backup UUID (from backup_list).")}, "backup_id"),
+			InputSchema: objSchema(map[string]any{"backup_id": withMinLength(uuidProp("Backup UUID (from backup_list)."))}, "backup_id"),
 		},
 		{
 			Name:        "backup_create",
@@ -690,7 +690,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "ca_get",
 			Description: "Get a Container App by name — full details incl. status and public URL. Read-only.",
-			InputSchema: objSchema(map[string]any{"name": strProp("Container app name.")}, "name"),
+			InputSchema: objSchema(map[string]any{"name": withMinLength(strProp("Container app name."))}, "name"),
 		},
 		{
 			Name:        "ca_deploy",
@@ -876,7 +876,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "kafka_get",
 			Description: "Get a Managed Kafka cluster by id (status, kafka_hosts, brokers, version). Read-only.",
-			InputSchema: objSchema(map[string]any{"cluster_id": uuidProp("Cluster UUID (from kafka_list). Required.")}, "cluster_id"),
+			InputSchema: objSchema(map[string]any{"cluster_id": withMinLength(uuidProp("Cluster UUID (from kafka_list). Required."))}, "cluster_id"),
 		},
 		{
 			Name:        "kafka_versions",
@@ -930,7 +930,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "redis_get",
 			Description: "Get a Managed Redis cluster by id (status, redis_hosts, type, shards, replicas). Read-only.",
-			InputSchema: objSchema(map[string]any{"cluster_id": uuidProp("Cluster UUID (from redis_list). Required.")}, "cluster_id"),
+			InputSchema: objSchema(map[string]any{"cluster_id": withMinLength(uuidProp("Cluster UUID (from redis_list). Required."))}, "cluster_id"),
 		},
 		{
 			Name:        "redis_versions",
@@ -1055,7 +1055,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "lb_get",
 			Description: "Get full details of one load balancer by id (from lb_list): rules, listeners, addresses, AZs, status. Read-only.",
-			InputSchema: objSchema(map[string]any{"id": strProp("Load balancer UUID (from lb_list). Required.")}, "id"),
+			InputSchema: objSchema(map[string]any{"id": withMinLength(uuidProp("Load balancer UUID (from lb_list). Required."))}, "id"),
 		},
 		{
 			Name:        "lb_operation",
@@ -1070,7 +1070,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "tg_get",
 			Description: "Get details of one target group by id (from tg_list): member VMs, vpc, status. Read-only.",
-			InputSchema: objSchema(map[string]any{"id": strProp("Target group UUID (from tg_list). Required.")}, "id"),
+			InputSchema: objSchema(map[string]any{"id": withMinLength(uuidProp("Target group UUID (from tg_list). Required."))}, "id"),
 		},
 		{
 			Name:        "tg_create",
@@ -1117,7 +1117,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "vpc_get",
 			Description: "Get full details of one VPC by id (from vpc_list). Read-only.",
-			InputSchema: objSchema(map[string]any{"id": uuidProp("VPC UUID (from vpc_list). Required.")}, "id"),
+			InputSchema: objSchema(map[string]any{"id": withMinLength(uuidProp("VPC UUID (from vpc_list). Required."))}, "id"),
 		},
 		{
 			Name:        "vpc_create",
@@ -1180,7 +1180,7 @@ func (s *Registry) registerTools() {
 			Name:        "dns_zone_get",
 			Description: "Get full details of one DNS zone by id (from dns_zones). Read-only.",
 			InputSchema: objSchema(map[string]any{
-				"id":   strProp("Zone UUID (from dns_zones). Required."),
+				"id":   withMinLength(uuidProp("Zone UUID (from dns_zones). Required.")),
 				"type": enumProp("Zone visibility. Optional: evo finds it by the id.", "public", "private"),
 			}, "id"),
 		},
@@ -1232,7 +1232,7 @@ func (s *Registry) registerTools() {
 			Name:        "dns_record_get",
 			Description: "Get one DNS record by id (from dns_records). Read-only.",
 			InputSchema: objSchema(map[string]any{
-				"record_id": strProp("Record UUID (from dns_records). Required."),
+				"record_id": withMinLength(uuidProp("Record UUID (from dns_records). Required.")),
 				"type":      enumProp("Zone visibility. Optional: evo finds it by the id.", "public", "private"),
 			}, "record_id"),
 		},
@@ -1268,7 +1268,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "secret_get",
 			Description: "Get one secret's metadata by path (from secret_list): folder, labels, versions, KMS key. Read-only — does NOT return the value.",
-			InputSchema: objSchema(map[string]any{"path": strProp("Secret path (folder/name, from secret_list). Required.")}, "path"),
+			InputSchema: objSchema(map[string]any{"path": withMinLength(strProp("Secret path (folder/name, from secret_list). Required."))}, "path"),
 		},
 		{
 			Name:        "secret_value",
@@ -1316,7 +1316,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "ar_get",
 			Description: "Get full details of one Artifact Registry registry by id (from ar_list). Read-only.",
-			InputSchema: objSchema(map[string]any{"id": strProp("Registry UUID (from ar_list). Required.")}, "id"),
+			InputSchema: objSchema(map[string]any{"id": withMinLength(uuidProp("Registry UUID (from ar_list). Required."))}, "id"),
 		},
 		{
 			Name:        "ar_create",
@@ -1406,7 +1406,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "cert_get",
 			Description: "Get one certificate by id (metadata, primary version, expiry, status). Read-only.",
-			InputSchema: objSchema(map[string]any{"id": strProp("Certificate id. Required.")}, "id"),
+			InputSchema: objSchema(map[string]any{"id": withMinLength(uuidProp("Certificate id. Required."))}, "id"),
 		},
 		{
 			Name:        "cert_issue_le",
