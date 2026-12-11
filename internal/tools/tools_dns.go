@@ -899,9 +899,6 @@ func (s *Registry) planDnsRecordCreate(ctx context.Context, args map[string]any)
 	if err != nil {
 		return nil, err
 	}
-	if z.client != nil && z.client.ProjectID() != "" {
-		noteIntentProject(ctx, z.client.ProjectID())
-	}
 	name, err = relativeDNSName(name, z.domain)
 	if err != nil {
 		return nil, err
@@ -921,7 +918,12 @@ func (s *Registry) planDnsRecordCreate(ctx context.Context, args map[string]any)
 			i18n.T("Use dns_records to inspect the existing record.", "Посмотрите существующую запись через dns_records.")), map[string]any{"existing_id": row["id"]}), true), nil
 	}
 	vis := z.visibility
+	provenProject := ""
+	if z.client != nil {
+		provenProject = z.client.ProjectID()
+	}
 	return &Plan{
+		provenProject: provenProject,
 		Preview: map[string]any{
 			"project_id":   z.client.ProjectID(),
 			"project_from": engine.OriginResource,

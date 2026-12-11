@@ -733,13 +733,14 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 			i18n.T("backup_get shows its state.", "Состояние показывает evo backup get.")),
 			map[string]any{"backup_id": id, "state": st}), true), nil
 	}
+	provenProject := ""
 	if p, _ := b["project_id"].(string); p != "" {
 		if !sameCallProject(ctx, p, pid) {
 			return nil, clierrors.New(clierrors.CodeUsage,
 				i18n.Tf("backup %s is of another project than the call's (%s): the new disk would not be where the call looks; nothing was sent", "копия %s — из другого проекта, чем проект вызова (%s): новый диск оказался бы не там, где его ищет вызов; ничего не отправлено", id, pid),
 				i18n.T("Call it with the backup's project (project_id, --allow-project).", "Вызовите с проектом копии (project_id, --allow-project)."))
 		}
-		noteIntentProject(ctx, p)
+		provenProject = p
 	}
 	r, _ := b["resource"].(map[string]any)
 	if kind, _ := r["resource_type"].(string); kind != "disk" {
@@ -760,7 +761,9 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 		}
 		for _, item := range all {
 			if itemID, _ := item["id"].(string); itemID == id {
-				noteIntentProject(ctx, firstNonEmptyStr(stringArg(item, "project_id"), pid))
+				if provenProject == "" {
+					provenProject = firstNonEmptyStr(stringArg(item, "project_id"), pid)
+				}
 				res, _ := item["resource"].(map[string]any)
 				st, _ := res["resource_state"].(map[string]any)
 				zoneID = backupZone(st)
@@ -848,7 +851,7 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 			"preview": p,
 		}, nil
 	}
-	return &Plan{PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{provenProject: provenProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		asked := clock.Now()
 		_, err := api.RestoreBackup(ctx, id, cfg)
 		if err != nil && apiStatus(err) >= 400 && apiStatus(err) < 500 {

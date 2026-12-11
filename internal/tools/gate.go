@@ -46,6 +46,10 @@ type Plan struct {
 	// deleteDone records a successful terminal operation returned by DELETE.
 	// An asynchronous command can still return its usual operation handle.
 	deleteDone bool
+	// provenProject carries the canonical project ID proved from the cloud API
+	// by a by-ID planner so the gate records it on the active intent before
+	// execution without domain handlers calling into the intent layer directly.
+	provenProject string
 	// answer is the whole answer of a call with nothing to consent to.
 	answer    string
 	answerErr bool
@@ -89,6 +93,9 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		}
 		if context.Cause(ctx) == errDeleteDeadline {
 			return errResult(errDeleteDeadline), true
+		}
+		if p.provenProject != "" {
+			noteIntentProject(ctx, p.provenProject)
 		}
 		text, isErr := p.Execute(ctx)
 		if isErr && context.Cause(ctx) == errDeleteDeadline && callSent(ctx) {
