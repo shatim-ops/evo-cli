@@ -188,7 +188,9 @@
 | vm | `vm_start` | да | дерево | `evo vm start` | да/да |
 | vm | `vm_stop` | да | дерево | `evo vm stop` | да/да |
 | vpc | `fip_attach` | да | дерево | `evo vpc fip-attach` | да/да |
+| vpc | `interface_get` | нет | дерево | `evo vpc interface-get` | да/да |
 | vpc | `list_floating_ips` | нет | дерево | `evo vpc fips` | да/да |
+| vpc | `list_interfaces` | нет | дерево | `evo vpc interfaces` | да/да |
 | vpc | `list_security_groups` | нет | дерево | `evo vpc security-groups` | да/да |
 | vpc | `list_subnets` | нет | дерево | `evo vpc subnets` | да/да |
 | vpc | `release_floating_ip` | да | дерево | `evo vpc fip-release` | да/да |
@@ -334,7 +336,7 @@
 | `evo redis operation` | `redis_operation` | operation_id | — | — | — | — |
 | `evo redis specs` | `redis_specs` | — | — | — | — | — |
 | `evo redis versions` | `redis_versions` | — | — | — | — | — |
-| `evo s3 bucket-create` | `s3_bucket_create` | bucket | region→--s3-region | — | confirmed | — |
+| `evo s3 bucket-create` | `s3_bucket_create` | bucket | — | — | confirmed | — |
 | `evo s3 bucket-delete` | `s3_bucket_delete` | bucket | — | — | confirmed | — |
 | `evo s3 buckets` | `s3_buckets` | — | — | — | — | — |
 | `evo s3 get` | `s3_get` | bucket key | — | — | — | — |
@@ -376,6 +378,8 @@
 | `evo vpc fip-release` | `release_floating_ip` | id? | — | — | confirmed | — |
 | `evo vpc fips` | `list_floating_ips` | — | — | — | — | — |
 | `evo vpc get` | `vpc_get` | id | — | — | — | — |
+| `evo vpc interface-get` | `interface_get` | interface_id | — | — | — | — |
+| `evo vpc interfaces` | `list_interfaces` | — | — | — | — | — |
 | `evo vpc list` | `vpc_list` | — | — | — | — | — |
 | `evo vpc open-ports` | `open_ports` | security_group | ports→--port | — | confirmed | — |
 | `evo vpc operation` | `vpc_operation` | operation_id | — | — | — | — |

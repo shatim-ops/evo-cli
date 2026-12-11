@@ -6,9 +6,7 @@ name: api-probe
 # параметров camelCase/snake_case, вложенные поля зоны и IP, каталог образов,
 # расчёт цены, каталог плагинов mk8s, списки и спецификации Kafka/Redis,
 # группы узлов mk8s, диски evo без ВМ, признаки подсетей, SNAT-шлюзы и их
-# адреса, имена claims токена и его срок (G140-3); открытые вопросы реестра
-# (evo-internal: discrepancies/cloudru-discrepancies.md, «Что проверить пробой»: P13, P15,
-# P20, P23–P28) — потребление и договор, команда протокола догфуда
+# адреса. P13, P15, P20 и P23–P28 охватывают потребление и договор, команда протокола догфуда
 # billing_consumption, версии сертификата, брокеры Kafka, предел размера
 # диска, расписание резервных копий PostgreSQL, параметр resource у токена
 # IAM; Data Platform до кода (P29–P33, DP-1…DP-17) — путь, аутентификация,
@@ -18,12 +16,7 @@ name: api-probe
 # токен и DELETE заведомо несуществующего $NOID ключом наблюдателя
 # (TestWorkflows_APIProbeChangesNothing).
 #
-# Репозиторий публичный, лог виден всем: печатаются только коды HTTP, имена
-# полей, количества и признаки — никаких значений, ID, адресов и токенов. Исключение —
-# имена образов общего каталога Cloud.ru: они публичны (видны любому
-# клиенту); образы проекта — только счётчики. И ещё текст ошибки API
-# (message, grpc-message) — до 160 символов, ID в нём замаскированы. Всё,
-# что печатают пробы, проходит через .github/scripts/redact.sed.
+# Публичный лог содержит коды HTTP, типы, счётчики и результаты проверок.
 #
 # Ничего не создаёт: первый шаг — только GET; второй проверяет, что ключ не
 # может менять ресурсы (неполное тело, несуществующий ID). Ключ облака — секреты окружения
@@ -32,6 +25,11 @@ name: api-probe
 
 on:
   workflow_dispatch:
+    inputs:
+      require_nonempty:
+        description: Требовать непустую выдачу каждого обязательного списка
+        type: boolean
+        default: false
 
 concurrency:
   group: api-probe
@@ -54,7 +52,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
           cache-dependency-path: go.sum
       - name: Сборка evo
         # stderr evo — через redact.sed (лог публичный): build_evo.sh.
@@ -71,37 +69,30 @@ jobs:
           FOREIGN_PROJECT: ${{ secrets.CLOUDRU_FOREIGN_PROJECT_ID }}
         run: |
           set -euo pipefail
+          # Диагностика curl, jq и CLI может содержать значения из ответа.
+          exec 2>/dev/null
+          umask 077
+          . .github/scripts/api_probe.sh
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] ||
             { echo "::error::нет секретов CLOUDRU_KEY_ID / CLOUDRU_SECRET / CLOUDRU_PROJECT_ID"; exit 1; }
-          echo "::add-mask::$PROJECT"
+          mask_value "$PROJECT"
 
           # Тело запроса токена — через stdin, не в argv.
           resp=$(jq -n --arg k "$KEY_ID" --arg s "$SECRET" '{keyId:$k, secret:$s}' |
-            curl -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
+            curl -q --globoff --connect-timeout 5 --max-time 25 -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
               -H 'Content-Type: application/json' --data-binary @- -w '\n%{http_code}')
           code=${resp##*$'\n'}; body=${resp%$'\n'*}
-          echo "iam_token: http=$code keys=$(printf '%s' "$body" | jq -c 'keys')" \
-            "expires_in=$(printf '%s' "$body" | jq -c '.expires_in // .expiresIn // null | type')"
+          echo "iam_token: http=$code"
           TOKEN=$(printf '%s' "$body" | jq -r '.access_token // .accessToken // empty')
           # G140-3: срок, который называет IAM, и часы раннера в момент
           # обмена — для сверки с exp/iat ниже (только длительности).
           EXPIRES_IN=$(printf '%s' "$body" | jq -r '.expires_in // .expiresIn // empty')
           ISSUED_AT=$(date +%s)
           [ -n "$TOKEN" ] || { echo "::error::нет токена"; exit 1; }
-          echo "::add-mask::$TOKEN"
+          mask_value "$TOKEN"
           unset body resp
 
-          # probe NAME URL JQ — печатает код HTTP и результат JQ по телу
-          # (только имена полей и числа).
-          # Лог публичный: в тексте ошибок API могут быть ID и адреса —
-          # всё, что печатают пробы, проходит через redact.
-          redact() { sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed"; }
-          probe() {
-            local name=$1 url=$2 filter=$3 r c b
-            r=$(curl -sS -H "Authorization: Bearer $TOKEN" -w '\n%{http_code}' "$url" || true)
-            c=${r##*$'\n'}; b=${r%$'\n'*}
-            printf '%-28s http=%s %s\n' "$name" "$c" "$(printf '%s' "$b" | jq -c "$filter" 2>/dev/null || echo 'не JSON')" | redact
-          }
+
           shape='{top: keys, total: (.total // null), n: ([.[] | arrays | length] | first // null)}'
           item='[.[] | arrays | .[0] // empty | keys] | first // null'
           C=https://compute.api.cloud.ru/api/v1
@@ -138,12 +129,11 @@ jobs:
           # shellcheck disable=SC2016 # $r и $a — переменные jq
           covers='def covers(p): (.port_range // "") as $r | ($r == "" or $r == "any" or
             (($r | split(":") | map(tonumber? // 0)) as $a | ($a[0] <= p and p <= ($a[1] // $a[0]))));'
-          sgs=$(curl -sS -H "Authorization: Bearer $TOKEN" "$C/security-groups?$P&limit=100" || true)
+          sgs=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$C/security-groups?$P&limit=100" || true)
           for id in $(printf '%s' "$sgs" | jq -r '[.[] | arrays | .[] | .id] | .[]' 2>/dev/null); do
-            echo "::add-mask::$id"
-            name=$(printf '%s' "$sgs" | jq -r --arg id "$id" '[.[] | arrays | .[] | select(.id == $id) | ("zone " + ((.availability_zone.name // .availability_zone // "?") | tostring) + ", default=" + ((.default // false) | tostring) + ", ssh-access-name=" + (((.name // "") | ascii_downcase | startswith("ssh-access_")) | tostring))] | first')
-            rules=$(curl -sS -H "Authorization: Bearer $TOKEN" "$C/security-groups/$id/rules?limit=100" || true)
-            printf '%-40s %s\n' "$name" "$(printf '%s' "$rules" | jq -c "$covers"' [.[] | arrays | .[]] as $r | {
+            mask_value "$id"
+            rules=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$C/security-groups/$id/rules?limit=100" || true)
+            printf '%-40s %s\n' security_group_rules "$(printf '%s' "$rules" | jq -c "$covers"' [.[] | arrays | .[]] as $r | {
               rules: ($r | length),
               ssh_in_world: any($r[]; .direction == "ingress" and ((.ip_protocol // "any") | test("tcp|any")) and covers(22) and ((.remote_ip_prefix // "0.0.0.0/0") == "0.0.0.0/0")),
               ssh_in_any: any($r[]; .direction == "ingress" and ((.ip_protocol // "any") | test("tcp|any")) and covers(22)),
@@ -184,13 +174,11 @@ jobs:
           p=$(printf '%s' "$TOKEN" | cut -d. -f2 | tr '_-' '/+')
           while [ $(( ${#p} % 4 )) -ne 0 ]; do p="$p="; done
           claims=$(printf '%s' "$p" | base64 -d 2>/dev/null || true)
-          echo "token_claims: $(printf '%s' "$claims" | jq -c --arg p "$PROJECT" '{keys: keys, project_id_matches: (.project_id == $p), has_customer_id: has("customer_id"), ttl_s: (if (.exp | type) == "number" and (.iat | type) == "number" then .exp - .iat else null end)}' 2>/dev/null || echo 'не JWT')"
-          # G140-3: срок по expires_in против exp токена и сдвиг часов
-          # раннера против iat — только длительности в секундах.
-          # Знаки: iat_minus_runner_now > 0 — часы раннера отстают от IAM;
-          # exp_minus_runner_now < expires_in на десятки секунд и больше —
-          # раннер считает токен старше, чем IAM (часы раннера впереди).
-          echo "token_lifetime: $(printf '%s' "$claims" | jq -c --arg e "$EXPIRES_IN" --argjson now "$ISSUED_AT" '{expires_in: ($e | tonumber? // null), exp_minus_iat: (if (.exp | type) == "number" and (.iat | type) == "number" then .exp - .iat else null end), exp_minus_runner_now: (if (.exp | type) == "number" then .exp - $now else null end), iat_minus_runner_now: (if (.iat | type) == "number" then .iat - $now else null end), has_nbf: has("nbf")}' 2>/dev/null || echo 'не JWT')"
+          echo "token_claims: $(jq -c --arg p "$PROJECT" '{project_id_matches: (.project_id == $p), has_customer_id: has("customer_id")}' <<<"$claims" || echo invalid_jwt)"
+          # Сопоставляем сроки токена и часы раннера внутри шага.
+          # shellcheck disable=SC2016 # $e and $now are jq variables.
+          echo "token_lifetime: $(jq -c --arg e "$EXPIRES_IN" --argjson now "$ISSUED_AT" \
+            '{ttl_matches: (.exp - .iat == ($e | tonumber)), valid_now: (.iat <= $now and $now < .exp), has_nbf: has("nbf")}' <<<"$claims" || echo invalid_jwt)"
           unset p claims
 
           echo "== grpc-gateway: projectId (спецификация) против project_id (сейчас)"
@@ -205,7 +193,7 @@ jobs:
           probe audit_limit           "https://audit.api.cloud.ru/events/list/$PROJECT?start=$start&end=$end&limit=5" "$shape"
           probe audit_pagesize        "https://audit.api.cloud.ru/events/list/$PROJECT?start=$start&end=$end&pageSize=5" "$shape"
           # evo шлёт limit (по умолчанию 100) и на 401 отвечает «аудит не включён».
-          probe audit_limit100        "https://audit.api.cloud.ru/events/list/$PROJECT?start=$start&end=$end&limit=100" '{top: (if type == "object" then keys else type end), code: (.code // null), message: ((.message // null) | if . == null then null else tostring | .[0:160] end)}'
+          probe audit_limit100        "https://audit.api.cloud.ru/events/list/$PROJECT?start=$start&end=$end&limit=100" '{top: (if type == "object" then keys else type end), code: (.code // null), has_message: has("message")}'
 
           echo "== IAM и Organization"
           probe iam_service_accounts  "https://iam.api.cloud.ru/api/v2/serviceAccounts?target.projectId=$PROJECT" "$shape"
@@ -217,15 +205,15 @@ jobs:
           # первую. В лог — только коды и да/нет, без ID и токена страницы.
           echo "== IAM: параметр следующей страницы (#98)"
           IAM="https://iam.api.cloud.ru/api/v2/serviceAccounts?target.projectId=$PROJECT&pageSize=1"
-          first=$(curl -sS -H "Authorization: Bearer $TOKEN" "$IAM" || true)
+          first=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$IAM" || true)
           tok=$(printf '%s' "$first" | jq -r '.next_page_token // .nextPageToken // empty' 2>/dev/null || true)
           id1=$(printf '%s' "$first" | jq -r '(.service_accounts // .serviceAccounts // [])[0].id // empty' 2>/dev/null || true)
           if [ -z "$tok" ]; then
             echo "iam_next_page             нет токена следующей страницы (в проекте один сервисный аккаунт?) — не проверено"
           else
-            echo "::add-mask::$tok"
+            mask_value "$tok"
             for param in pageToken page_token; do
-              r=$(curl -sS -G -H "Authorization: Bearer $TOKEN" -w '\n%{http_code}' "$IAM" --data-urlencode "$param=$tok" || true)
+              r=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -G -H "Authorization: Bearer $TOKEN" -w '\n%{http_code}' "$IAM" --data-urlencode "$param=$tok" || true)
               c=${r##*$'\n'}; b=${r%$'\n'*}
               id2=$(printf '%s' "$b" | jq -r '(.service_accounts // .serviceAccounts // [])[0].id // empty' 2>/dev/null || true)
               same=no; [ -n "$id2" ] && [ "$id2" = "$id1" ] && same=yes
@@ -245,13 +233,13 @@ jobs:
           echo "== A1: роли и действия IAM"
           # id организации: из /v3/customers, иначе из проекта; в лог —
           # только имена полей (run 44: в проекте не нашлось customer_id).
-          custs=$(curl -sS -H "Authorization: Bearer $TOKEN" "https://organization.api.cloud.ru/v3/customers" || true)
-          projs=$(curl -sS -H "Authorization: Bearer $TOKEN" "https://organization.api.cloud.ru/v3/projects" || true)
+          custs=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "https://organization.api.cloud.ru/v3/customers" || true)
+          projs=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "https://organization.api.cloud.ru/v3/projects" || true)
           cust=$(printf '%s' "$custs" | jq -r '(.customers // [])[0].id // empty' 2>/dev/null || true)
           [ -n "$cust" ] || cust=$(printf '%s' "$projs" | jq -r '[(.projects // [])[] | (.customer_id // .customerId // .organization_id // .organizationId // empty)] | first // empty' 2>/dev/null || true)
-          [ -z "$cust" ] || echo "::add-mask::$cust"
-          echo "org_customers_fields       $(printf '%s' "$custs" | jq -c '{top: (if type == "object" then keys else type end), item: (((.customers // [])[0] // {}) | keys)}' 2>/dev/null || echo 'не JSON')"
-          echo "org_project_fields         $(printf '%s' "$projs" | jq -c '((.projects // [])[0] // {}) | keys' 2>/dev/null || echo 'не JSON')"
+          [ -z "$cust" ] || mask_value "$cust"
+          echo "org_customers_fields $(jq -cs '(.[0].customers | type)' <<<"$custs")"
+          echo "org_project_fields $(jq -cs '(.[0].projects | type)' <<<"$projs")"
           echo "iam_customer_known         $([ -n "$cust" ] && echo yes || echo no)"
           unset custs projs
           # shellcheck disable=SC2016 # $n — переменная jq
@@ -269,7 +257,7 @@ jobs:
           # вывод по неполному каталогу не делается).
           all="$RUNNER_TEMP/actions.json"; echo '[]' > "$all"; page=""; pages=0; complete=false
           while :; do
-            r=$(curl -sS -G -H "Authorization: Bearer $TOKEN" -w '\n%{http_code}' "https://iam.api.cloud.ru/api/v1/actions" \
+            r=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -G -H "Authorization: Bearer $TOKEN" -w '\n%{http_code}' "https://iam.api.cloud.ru/api/v1/actions" \
               --data-urlencode "pageSize=1000" ${page:+--data-urlencode "pageToken=$page"} || true)
             c=${r##*$'\n'}; b=${r%$'\n'*}; pages=$((pages + 1))
             [ "$c" = 200 ] || { echo "iam_actions_page_$pages      http=$c"; break; }
@@ -287,7 +275,7 @@ jobs:
             products: (map(.product_code // .productCode) | unique | length), iam: (map(select((.name // "") | startswith("iam."))) | length),
             login_create_account: any(.[]; .name == "iam.serviceAccounts.create"),
             login_grant_role: any(.[]; .name == "iam.permissions.create")}' "$all" | sed 's/^/iam_actions_all            /'
-          echo "iam_actions_accounts_perms $(jq -c '[.[] | .name // "" | select(test("^iam\\..*(service|account|permission|role|binding)"; "i"))] | unique' "$all")"
+          echo "iam_actions_accounts_perms $(jq -c '[.[] | .name // "" | select(test("^iam\\..*(service|account|permission|role|binding)"; "i"))] | unique | length' "$all")"
           rm -f "$all" "$all.p" "$all.n"
           unset cust page pages complete
 
@@ -300,10 +288,10 @@ jobs:
           # evo; в лог — имя, код HTTP и accessGranted, без ID.
           echo "== 6а: evaluate ключом наблюдателя"
           for a in iam.serviceaccount.edit iam.permission.add iam.serviceaccount.accesskey.edit iam.serviceAccounts.create iam.permissions.create; do
-            r=$(curl -sS -G -H "Authorization: Bearer $TOKEN" -w '\n%{http_code}' "https://iam.api.cloud.ru/api/v1/permissions/evaluate" \
+            r=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -G -H "Authorization: Bearer $TOKEN" -w '\n%{http_code}' "https://iam.api.cloud.ru/api/v1/permissions/evaluate" \
               --data-urlencode "action=$a" --data-urlencode "resourceId=$PROJECT" || true)
             c=${r##*$'\n'}; b=${r%$'\n'*}
-            printf 'evaluate_%-36s http=%s %s\n' "$a" "$c" "$(printf '%s' "$b" | jq -c '{granted: (.accessGranted // .access_granted // null)}' 2>/dev/null || echo 'не JSON')" | redact
+            printf 'evaluate_%-36s http=%s %s\n' "$a" "$c" "$(printf '%s' "$b" | jq -c '{granted: ((.accessGranted // .access_granted) == true)}' 2>/dev/null || echo 'не JSON')" | redact
           done
           unset a r c b
 
@@ -331,9 +319,9 @@ jobs:
           # дало 422 wrong_image (cloud-e2e #31): проекту, видимо, доступна
           # только часть общего каталога. Имена — публичные имена каталога.
           echo "== образы: какие из общего каталога видны проекту"
-          shared=$(curl -sS -H "Authorization: Bearer $TOKEN" "$C/images?limit=100" | jq -c '[.items[] | select(.project_id == null) | {name, type}]' || echo '[]')
-          inproj=$(curl -sS -H "Authorization: Bearer $TOKEN" "$C/images?$P&limit=100" | jq -c '[.items[] | select(.project_id == null) | .name]' || echo '[]')
-          jq -n --argjson s "$shared" --argjson p "$inproj" '{shared: ($s|length), visible_in_project: ($p|length), not_in_project: [$s[] | select(.name as $n | $p | index($n) | not) | "\(.type):\(.name)"]}'
+          shared=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$C/images?limit=100" | jq -c '[.items[] | select(.project_id == null) | {name, type}]' || echo '[]')
+          inproj=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$C/images?$P&limit=100" | jq -c '[.items[] | select(.project_id == null) | .name]' || echo '[]')
+          jq -n --argjson s "$shared" --argjson p "$inproj" '{shared: ($s|length), visible_in_project: ($p|length), missing: ([$s[] | select(.name as $n | $p | index($n) | not)] | length)}'
           for n in AstraLinuxSmolensk1.8.3KES redos_7.3_image astra_1.8.1 alt_8_sp_9 ubuntu-22.04; do
             probe "proj_name_$n" "$C/images?$P&name=$n&limit=100" '{total, names: [.items[].name]}'
           done
@@ -350,34 +338,35 @@ jobs:
           probe filter_free_tier      "$C/images?free_tier_enabled=true&limit=100" '{total}'
 
           echo "== образы: поля продуктов (marketplace и отечественные ОС)"
-          ids=$(curl -sS -H "Authorization: Bearer $TOKEN" "$C/images?limit=100" |
+          ids=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$C/images?limit=100" |
             jq -r --arg ru "$ru" '.items[] | select(.project_id == null) | select(.type == "marketplace" or (((.name // "") + " " + (.display_name // "")) | test($ru; "i"))) | .id' || true)
-          for id in $ids; do echo "::add-mask::$id"; done
+          for id in $ids; do mask_value "$id"; done
           for id in $ids; do
             probe image_fields "$C/images/$id" '{name, type, fields: [.image_metadata[]? | {name, field_type, sensitive, mandatory_group, has_default: ((.default_value // "") != "")}], template: ((.user_data_template // "") | length)}'
           done
 
           echo "== расчёт цены (POST без побочных эффектов; в лог — код, ключи и признак платы за образ)"
-          flavor=$(curl -sS -H "Authorization: Bearer $TOKEN" "$C/flavors?limit=100" | jq -r '[.items[] | select((.gpu // 0) == 0)] | sort_by(.cpu, .ram) | .[0].id // empty' || true)
+          flavor=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$C/flavors?limit=100" | jq -r '[.items[] | select((.gpu // 0) == 0)] | sort_by(.cpu, .ram) | .[0].id // empty' || true)
           # у disk-types нет limit/offset: с ними ответ не JSON (disk_types_limit200)
-          disk=$(curl -sS -H "Authorization: Bearer $TOKEN" "$C/disk-types?$P" | jq -r '(.items? // .)[0].id // empty' 2>/dev/null || true)
+          disk=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$C/disk-types?$P" | jq -r '(.items? // .)[0].id // empty' 2>/dev/null || true)
           price() {
             local name=$1 image=$2 r c b
             r=$(jq -n --arg f "$flavor" --arg i "$image" --arg d "$disk" '{total_count: 1, flavor_id: $f, disks: [{disk_type_id: $d, size: 20}], floating_ips: [{floating_ip_action: "new", count: 1}]} + (if $i == "" then {} else {image_id: $i} end)' |
-              curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary @- -w '\n%{http_code}' "$C/projects/$PROJECT/price-calculation" || true)
+              curl -q --globoff --connect-timeout 5 --max-time 25 -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary @- -w '\n%{http_code}' "$C/projects/$PROJECT/price-calculation" || true)
             c=${r##*$'\n'}; b=${r%$'\n'*}
-            printf '%-28s http=%s %s\n' "$name" "$c" "$(printf '%s' "$b" | jq -c 'if type == "object" then {keys: keys, image_charged: ((.image // 0) > 0), mkp_image_charged: ((.mkp_image // 0) > 0), custom_image_charged: ((.custom_image_size // 0) > 0), total_positive: ((.total_price_month // 0) > 0), detail: (.detail | if type == "array" then [.[] | .msg? // .] elif . == null then null else (tostring | .[0:160]) end), message: ((.message // null) | if . == null then null else tostring | .[0:160] end)} else {raw: (tostring | .[0:160])} end' 2>/dev/null || printf 'не JSON: %.160s' "$b")" | redact
+            printf '%s http=%s %s\n' "$name" "$c" "$(jq -c 'def paid: type == "number" and . > 0;
+              {image_charged:(.image|paid), mkp_image_charged:(.mkp_image|paid),
+               custom_image_charged:(.custom_image_size|paid), total_positive:(.total_price_month|paid)}' <<<"$b" | observation)" | redact
           }
-          [ -z "$flavor" ] || echo "::add-mask::$flavor"
-          [ -z "$disk" ] || echo "::add-mask::$disk"
+          [ -z "$flavor" ] || mask_value "$flavor"
+          [ -z "$disk" ] || mask_value "$disk"
           if [ -n "$flavor" ] && [ -n "$disk" ]; then
             price price_no_image ""
-            ubuntu=$(curl -sS -H "Authorization: Bearer $TOKEN" "$C/images?name=Ubuntu-24.04&limit=100" | jq -r '.items[0].id // empty' || true)
-            [ -z "$ubuntu" ] || echo "::add-mask::$ubuntu"
+            ubuntu=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$C/images?name=Ubuntu-24.04&limit=100" | jq -r '.items[0].id // empty' || true)
+            [ -z "$ubuntu" ] || mask_value "$ubuntu"
             [ -z "$ubuntu" ] || price price_ubuntu "$ubuntu"
             for id in $ids; do
-              n=$(curl -sS -H "Authorization: Bearer $TOKEN" "$C/images/$id" | jq -r '.name // "?"' || true)
-              price "price_$n" "$id"
+              price price_catalogue_image "$id"
             done
           else
             echo "price: нет флейвора или типа диска — расчёт пропущен"
@@ -395,10 +384,10 @@ jobs:
           probe addons_names          "$M/v3/addons?projectId=$PROJECT&pageSize=100" "[${list}[] | {name, displayName, billable: .isBillable, categories}]"
           probe addons_filter_bill    "$M/v3/addons?projectId=$PROJECT&filter=isBillable%3Dtrue" "{n: ($list | length)}"
           probe addons_no_project     "$M/v3/addons" "{n: ($list | length)}"
-          addons=$(curl -sS -H "Authorization: Bearer $TOKEN" "$M/v3/addons?projectId=$PROJECT&pageSize=100" | jq -r "${list}[]?.name // empty" 2>/dev/null | head -8 || true)
+          addons=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$M/v3/addons?projectId=$PROJECT&pageSize=100" | jq -r "${list}[]?.name // empty" 2>/dev/null | head -8 || true)
           rel='(.releases // .addonReleases // .items // (if type == "array" then . else [] end))'
           for a in $addons; do
-            probe "addon_$a" "$M/v3/addons/$a?projectId=$PROJECT" "{top: (if type == \"object\" then keys else type end), n: ($rel | length), rel_keys: ($rel | .[0] // null | if . == null then null else keys end), modes: ([${rel}[]?.mode] | unique), versions: [${rel}[]? | .appVersion // .addonVersion], schema_len: (($rel | .[0].configurationSchema // \"\") | length), required: (($rel | .[0].configurationSchema // \"{}\") | fromjson? | .required // null), kube: ($rel | .[0].requirements // null)}"
+            probe addon_versions "$M/v3/addons/$a?projectId=$PROJECT" "{top: (if type == \"object\" then keys else type end), n: ($rel | length), rel_keys: ($rel | .[0] // null | if . == null then null else keys end), modes: ([${rel}[]?.mode] | unique), versions: [${rel}[]? | .appVersion // .addonVersion], schema_len: (($rel | .[0].configurationSchema // \"\") | length), required: (($rel | .[0].configurationSchema // \"{}\") | fromjson? | .required // null), kube: ($rel | .[0].requirements // null)}"
           done
           # k8s-smoke 16.10: addonNamespace у cert-manager выглядел как версия
           # («1.21.1-sbc.0»). Сырые поля трёх релизов (каталог общий).
@@ -406,21 +395,7 @@ jobs:
           probe addon_raw_traefik     "$M/v3/addons/traefik?projectId=$PROJECT" "[$rel | .[0:2][] | {appVersion, addonVersion, addonNamespace, mode}]"
           probe cluster_addons        "$M/v3/clusterAddons?projectId=$PROJECT" "{top: (if type == \"object\" then keys else type end), n: ((.clusterAddons // .items // []) | length)}"
           probe clusters_count        "$M/v3/clusters?projectId=$PROJECT" '{n: ((.clusters // .items // []) | length)}'
-
-          # probeh NAME URL JQ — как probe, плюс заголовок grpc-message: у
-          # grpc-gateway (dbaas, mk8s) ответ 4xx бывает с пустым телом, а
-          # причина — только в нём. Сообщения API — до 160 символов; ID в них
-          # замаскированы (::add-mask:: выше по ходу).
-          probeh() {
-            local name=$1 url=$2 filter=$3 r c b h g
-            h=$(mktemp)
-            r=$(curl -sS -D "$h" -H "Authorization: Bearer $TOKEN" -w '\n%{http_code}' "$url" || true)
-            c=${r##*$'\n'}; b=${r%$'\n'*}
-            g=$(awk 'tolower($1) == "grpc-message:" { sub(/^[^:]*:[ ]*/, ""); sub(/\r$/, ""); print; exit }' "$h" || true)
-            rm -f "$h"
-            printf '%-28s http=%s %s grpc=%.160s\n' "$name" "$c" "$(printf '%s' "$b" | jq -c "$filter" 2>/dev/null || echo 'не JSON')" "${g:--}" | redact
-          }
-          msg='message: ((.message // null) | if . == null then null else tostring | .[0:160] end)'
+          msg='has_message: has("message")'
           dlist="if type == \"object\" then {top: keys, n: ((.clusters // null) | if . == null then null else length end), next: ((.next_page_token // \"\") != \"\"), $msg} else {type: type} end"
           dspecs="if type == \"object\" then {top: keys, n: ((.specifications // null) | if . == null then null else length end), item: ((.specifications // [])[0] // null | if . == null then null else keys end), $msg} else {type: type} end"
           dvers='{n: ((.versions // []) | length), item: ((.versions // [])[0] // null | if . == null then null else keys end)}'
@@ -431,26 +406,26 @@ jobs:
           # availability_zone_id (профиль без --region). Стало: page_size=100
           # + next_page_token, зона — регион или ru.AZ-2 (evo ≥ ветки tails).
           echo "== dbaas: Kafka и Redis — список кластеров и спецификации, как их зовёт evo"
-          az=$(curl -sS -H "Authorization: Bearer $TOKEN" "$C/availability-zones" | jq -r '[(.items? // .)[] | select(.name == "ru.AZ-2") | .id][0] // empty' 2>/dev/null || true)
-          [ -z "$az" ] || echo "::add-mask::$az"
+          az=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$C/availability-zones" | jq -r '[(.items? // .)[] | select(.name == "ru.AZ-2") | .id][0] // empty' 2>/dev/null || true)
+          [ -z "$az" ] || mask_value "$az"
           echo "zone ru.AZ-2: $([ -n "$az" ] && echo найдена || echo 'не найдена')"
           for svc in kafka redis; do
-            D="https://$svc.api.cloud.ru/v1"
+            D="https://${svc}.api.cloud.ru/v1"
             pt=""; [ "$svc" = kafka ] && pt="product_type=kafka&"
-            probeh "${svc}_versions"            "$D/versions?${pt%&}" "$dvers"
-            ver=$(curl -sS -H "Authorization: Bearer $TOKEN" "$D/versions?${pt%&}" | jq -r '(.versions // [])[-1].id // empty' 2>/dev/null || true)
-            [ -z "$ver" ] || echo "::add-mask::$ver"
-            probeh "${svc}_list_ps1000"         "$D/clusters?${pt}$P&page_size=1000" "$dlist"
-            probeh "${svc}_list_ps100"          "$D/clusters?${pt}$P&page_size=100" "$dlist"
-            probeh "${svc}_list_ps10"           "$D/clusters?${pt}$P&page_size=10" "$dlist"
-            probeh "${svc}_list_nopagesize"     "$D/clusters?${pt}$P" "$dlist"
-            probeh "${svc}_list_camel"          "$D/clusters?${pt}projectId=$PROJECT&page_size=100" "$dlist"
-            probeh "${svc}_list_item_keys"      "$D/clusters?${pt}$P&page_size=100" '[(.clusters // [])[0] // empty | keys] | first // null'
-            probeh "${svc}_specs_noaz"          "$D/specifications?version_id=$ver" "$dspecs"
-            probeh "${svc}_specs_az"            "$D/specifications?version_id=$ver&availability_zone_id=$az" "$dspecs"
-            probeh "${svc}_specs_az_nover"      "$D/specifications?availability_zone_id=$az" "$dspecs"
+            probe "${svc}_versions"            "$D/versions?${pt%&}" "$dvers"
+            ver=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$D/versions?${pt%&}" | jq -r '(.versions // [])[-1].id // empty' 2>/dev/null || true)
+            [ -z "$ver" ] || mask_value "$ver"
+            probe "${svc}_list_ps1000"         "$D/clusters?${pt}$P&page_size=1000" "$dlist"
+            probe "${svc}_list_ps100"          "$D/clusters?${pt}$P&page_size=100" "$dlist"
+            probe "${svc}_list_ps10"           "$D/clusters?${pt}$P&page_size=10" "$dlist"
+            probe "${svc}_list_nopagesize"     "$D/clusters?${pt}$P" "$dlist"
+            probe "${svc}_list_camel"          "$D/clusters?${pt}projectId=$PROJECT&page_size=100" "$dlist"
+            probe "${svc}_list_item_keys"      "$D/clusters?${pt}$P&page_size=100" '[(.clusters // [])[0] // empty | keys] | first // null'
+            probe "${svc}_specs_noaz"          "$D/specifications?version_id=$ver" "$dspecs"
+            probe "${svc}_specs_az"            "$D/specifications?version_id=$ver&availability_zone_id=$az" "$dspecs"
+            probe "${svc}_specs_az_nover"      "$D/specifications?availability_zone_id=$az" "$dspecs"
           done
-          probeh kafka_list_noproduct         "https://kafka.api.cloud.ru/v1/clusters?$P&page_size=100" "$dlist"
+          probe kafka_list_noproduct         "https://kafka.api.cloud.ru/v1/clusters?$P&page_size=100" "$dlist"
 
           # Спецификация paas-kafka 10.11 (job contract): в теле POST
           # /v1/clusters появились subnet_ids[] и controller_spec, subnet_id
@@ -461,15 +436,15 @@ jobs:
           # shellcheck disable=SC2016 # $k — переменная jq
           kfields='def has3($k): {subnet_ids: ($k | has("subnet_ids")), controller_spec: ($k | has("controller_spec")), subnet_id: ($k | has("subnet_id"))};'
           # shellcheck disable=SC2016 # $c — переменная jq
-          probeh kafka_1011_list "https://kafka.api.cloud.ru/v1/clusters?product_type=kafka&$P&page_size=100" \
+          probe kafka_1011_list "https://kafka.api.cloud.ru/v1/clusters?product_type=kafka&$P&page_size=100" \
             'if type == "object" then (.clusters // []) as $c | {n: ($c | length), with_subnet_ids: ([$c[] | select(has("subnet_ids"))] | length), with_controller_spec: ([$c[] | select(has("controller_spec"))] | length), with_subnet_id: ([$c[] | select(has("subnet_id"))] | length)} else {type: type} end'
-          kid=$(curl -sS -H "Authorization: Bearer $TOKEN" "https://kafka.api.cloud.ru/v1/clusters?product_type=kafka&$P&page_size=100" | jq -r '(.clusters // [])[0].id // empty' 2>/dev/null || true)
+          kid=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "https://kafka.api.cloud.ru/v1/clusters?product_type=kafka&$P&page_size=100" | jq -r '(.clusters // [])[0].id // empty' 2>/dev/null || true)
           if [ -z "$kid" ]; then
             echo "kafka_1011_get: кластеров нет — пропуск"
           else
-            echo "::add-mask::$kid"
+            mask_value "$kid"
             # shellcheck disable=SC2016 # $k — переменная jq
-            probeh kafka_1011_get "https://kafka.api.cloud.ru/v1/clusters/$kid" \
+            probe kafka_1011_get "https://kafka.api.cloud.ru/v1/clusters/$kid" \
               "$kfields"' if type == "object" then (.cluster // .) as $k | {top: keys} + has3($k) else {type: type} end'
           fi
           unset kfields kid
@@ -484,12 +459,12 @@ jobs:
           # shellcheck disable=SC2016 # $f — переменная jq
           filled='def filled(f): [.[] | arrays | .[] | f | select(. != null and . != "" and . != [])] | length;'
           # До 5 ВМ: у одной могут не быть заполнены диски, группы или метки.
-          VMS19=$(curl -sS -H "Authorization: Bearer $TOKEN" "$C/vms?$P&limit=5" | jq -r '[.[] | arrays | .[].id // empty] | .[]' 2>/dev/null || true)
+          VMS19=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$C/vms?$P&limit=5" | jq -r '[.[] | arrays | .[].id // empty] | .[]' 2>/dev/null || true)
           if [ -n "$VMS19" ]; then
             n19=0
             for VM19 in $VMS19; do
               n19=$((n19 + 1))
-              echo "::add-mask::$VM19"
+              mask_value "$VM19"
               # C1, C3: диски, группы безопасности интерфейсов, образ, проект в карточке.
               [ "$n19" -gt 1 ] || probe vm19_card_keys "$C/vms/$VM19" 'keys'
               probe "vm19_card_filled_$n19" "$C/vms/$VM19" '{disks: (.disks // [] | length), disk_keys: ((.disks // [])[0] // {} | keys), sg_per_iface: [.interfaces[]? | (.security_groups // []) | length], image: (.image != null), project: (.project != null), placement_group: (.placement_group != null), metadata_fields: (.metadata_fields // [] | length), tags: (.tags // [] | length)}'
@@ -525,9 +500,9 @@ jobs:
           bk19='{top: (if type == "object" then keys else type end), n: ([.[]? | arrays | .[]] | length), item: ([.[]? | arrays | .[0] // empty | keys] | first // null), states: ([.[]? | arrays | .[] | .state?] | unique), types: ([.[]? | arrays | .[] | (.type? // null)] | unique), resource_types: ([.[]? | arrays | .[] | (.resource.resource_type? // .resource_type? // null)] | unique)}'
           probe bk19_list             "$C/backups?$P&limit=100" "$bk19"
           probe pp19_list             "$C/protection-plans?$P&limit=100" "$bk19"
-          BK19=$(curl -sS -H "Authorization: Bearer $TOKEN" "$C/backups?$P&limit=1" | jq -r '[.[]? | arrays | .[].id // empty] | first // empty' 2>/dev/null || true)
+          BK19=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$C/backups?$P&limit=1" | jq -r '[.[]? | arrays | .[].id // empty] | first // empty' 2>/dev/null || true)
           if [ -n "$BK19" ]; then
-            echo "::add-mask::$BK19"
+            mask_value "$BK19"
             probe bk19_card_keys      "$C/backups/$BK19" 'if type == "object" then keys else type end'
           else
             echo "bk19_card_keys              в проекте наблюдателя нет резервных копий — карточка не покрыта"
@@ -559,10 +534,10 @@ jobs:
           rid19() {
             local name=$1 url=$2 sent h
             sent=$(cat /proc/sys/kernel/random/uuid)
-            h=$(curl -sS -o /dev/null -D - -H "Authorization: Bearer $TOKEN" -H "X-Request-Id: $sent" "$url" 2>/dev/null | tr -d '\r' || true)
-            printf '%-28s http=%s headers=%s echoed=%s\n' "rid19_$name" \
-              "$(printf '%s\n' "$h" | awk 'NR == 1 {print $2}')" \
-              "$(printf '%s\n' "$h" | grep -ioE '^[a-z0-9-]*(request|trace|correlation)[a-z0-9-]*:' | tr '[:upper:]' '[:lower:]' | tr -d ':' | sort -u | paste -sd, - || true)" \
+            h=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -o /dev/null -D - -H "Authorization: Bearer $TOKEN" -H "X-Request-Id: $sent" "$url" 2>/dev/null | tr -d '\r' || true)
+            printf '%-28s http=%s request_header=%s echoed=%s\n' "rid19_$name" \
+              "$(awk 'NR == 1 && $2 ~ /^[0-9][0-9][0-9]$/ {print $2}' <<<"$h")" \
+              "$(grep -qiE '^(x-request-id|request-id|traceparent):' <<<"$h" && echo yes || echo no)" \
               "$(printf '%s\n' "$h" | grep -qiF "$sent" && echo yes || echo no)" | redact
           }
           rid19 compute     "$C/flavors?limit=1"
@@ -589,9 +564,9 @@ jobs:
               [ "$i" = 0 ] || k=(-H "X-Request-Id: $(cat /proc/sys/kernel/random/uuid)")
               if [ "$method" = POST ]; then
                 c=$(jq -n --arg k "$KEY_ID" --arg s "$SECRET" '{keyId:$k, secret:$s}' |
-                  curl -sS -X POST -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' "${k[@]}" --data-binary @- https://iam.api.cloud.ru/api/v1/auth/token 2>/dev/null || true)
+                  curl -q --globoff --connect-timeout 5 --max-time 25 -sS -X POST -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' "${k[@]}" --data-binary @- https://iam.api.cloud.ru/api/v1/auth/token 2>/dev/null || true)
               else
-                c=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "${k[@]}" "$url" 2>/dev/null || true)
+                c=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "${k[@]}" "$url" 2>/dev/null || true)
               fi
               # On a cut, curl prints 000 through -w itself; an empty code is
               # a curl that printed nothing.
@@ -622,8 +597,8 @@ jobs:
           echo "== Г-05: TLS по адресам API"
           for h19 in compute vpc mk8s postgresql kafka redis iam dns nlb secretmanager certificatemanager billing; do
             t13=no; t12=no
-            curl -sS -o /dev/null --tlsv1.3 -m 15 "https://$h19.api.cloud.ru/" 2>/dev/null && t13=yes
-            curl -sS -o /dev/null --tlsv1.2 --tls-max 1.2 -m 15 "https://$h19.api.cloud.ru/" 2>/dev/null && t12=yes
+            curl -q --globoff --connect-timeout 5 --max-time 25 -sS -o /dev/null --tlsv1.3 -m 15 "https://${h19}.api.cloud.ru/" 2>/dev/null && t13=yes
+            curl -q --globoff --connect-timeout 5 --max-time 25 -sS -o /dev/null --tlsv1.2 --tls-max 1.2 -m 15 "https://${h19}.api.cloud.ru/" 2>/dev/null && t12=yes
             printf '%-28s tls13=%s tls12=%s\n' "tls19_$h19" "$t13" "$t12"
           done
           # Г-22: цена «до и после» расчётом. Compute — тот же расчёт со
@@ -633,9 +608,9 @@ jobs:
           echo "== Г-22: цена до и после"
           if [ -n "${flavor:-}" ] && [ -n "${disk:-}" ]; then
             flavor_was=$flavor
-            flavor=$(curl -sS -H "Authorization: Bearer $TOKEN" "$C/flavors?limit=100" | jq -r '[.items[] | select((.gpu // 0) == 0)] | sort_by(.cpu, .ram) | .[1].id // empty' || true)
+            flavor=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$C/flavors?limit=100" | jq -r '[.items[] | select((.gpu // 0) == 0)] | sort_by(.cpu, .ram) | .[1].id // empty' || true)
             if [ -n "$flavor" ]; then
-              echo "::add-mask::$flavor"
+              mask_value "$flavor"
               price price19_flavor_next ""
             else
               echo "price19_flavor_next         второго flavor нет — не покрыто"
@@ -655,11 +630,11 @@ jobs:
           # же конфигурации узла у Compute (price-calculation) — абсолютная
           # цена выводится из него и публичной ставки в закрытом отчёте
           # (Г-51: у Managed Kubernetes своей ставки нет ни в одном тарифе).
-          pc19=$(curl -sS -H "Authorization: Bearer $TOKEN" "https://mk8s.api.cloud.ru/v3/productConfiguration?projectId=$PROJECT" 2>/dev/null || true)
+          pc19=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "https://mk8s.api.cloud.ru/v3/productConfiguration?projectId=$PROJECT" 2>/dev/null || true)
           mflavor=$(printf '%s' "$pc19" | jq -r '[.flavors[]? | select((.purpose // "") | test("CONTROL"; "i"))] | sort_by(.cpu, .ram) | .[0].flavorId // empty' 2>/dev/null || true)
           nflavor=$(printf '%s' "$pc19" | jq -r '[.flavors[]? | select(((.purpose // "") | test("CONTROL"; "i")) | not) | select((.gpu // 0) == 0)] | sort_by(.cpu, .ram) | .[0].flavorId // empty' 2>/dev/null || true)
-          [ -z "$mflavor" ] || echo "::add-mask::$mflavor"
-          [ -z "$nflavor" ] || echo "::add-mask::$nflavor"
+          [ -z "$mflavor" ] || mask_value "$mflavor"
+          [ -z "$nflavor" ] || mask_value "$nflavor"
           echo "price19_k8s_flavors         мастер: $([ -n "$mflavor" ] && echo есть || echo нет), узел: $([ -n "$nflavor" ] && echo есть || echo нет)"
           # k8sbody ВИД — тело расчёта: spec (по спецификации) или catalogue
           # (flavorId каталога; поля cpu/ram/oversubscription не шлются —
@@ -676,7 +651,7 @@ jobs:
           vmmonth=''
           if [ -n "${flavor:-}" ] && [ -n "${disk:-}" ]; then
             vmmonth=$(jq -n --arg f "$flavor" --arg d "$disk" '{flavor_id: $f, disks: [{size: 50, disk_type_id: $d}], count: 1}' |
-              curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary @- "$C/projects/$PROJECT/price-calculation" 2>/dev/null |
+              curl -q --globoff --connect-timeout 5 --max-time 25 -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary @- "$C/projects/$PROJECT/price-calculation" 2>/dev/null |
               jq -r '.total_price_month // empty' 2>/dev/null || true)
           fi
           for k19 in spec catalogue; do
@@ -686,18 +661,16 @@ jobs:
             fi
             for x19 in "" -ext; do
               r=$(k8sbody "$k19" |
-                curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary @- -w '\n%{http_code}' "https://mk8s.api.cloud.ru/v2/billing/calculate-price$x19" 2>/dev/null || true)
+                curl -q --globoff --connect-timeout 5 --max-time 25 -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary @- -w '\n%{http_code}' "https://mk8s.api.cloud.ru/v2/billing/calculate-price$x19" 2>/dev/null || true)
               c19=${r##*$'\n'}
               b19=${r%$'\n'*}
-              printf '%-28s http=%s %s\n' "price19_k8s$x19 ($k19)" "$c19" "$(printf '%s' "$b19" | jq -c 'if type == "object" then {top: keys, message: ((.message // .error // "") | tostring | .[0:160])} else {type: type} end' 2>/dev/null || echo 'не JSON')" | redact
-              # Детали отказа: какие поля сервис назвал неверными (имена и
-              # причины, без значений).
-              printf '%-28s %s\n' "price19_k8s_detail ($k19$x19)" "$(printf '%s' "$b19" | jq -c '[(.details? // .detail? // []) | if type == "array" then .[] else . end | objects | {field: (.field // .fieldViolations? // .name // null), reason: ((.reason // .description // .msg // "") | tostring | .[0:120])}] | if length == 0 then "деталей нет" else . end' 2>/dev/null || echo 'не JSON')" | redact
+              echo "price19_k8s_$k19$x19 http=$c19"
+              echo "price19_k8s_detail items=$(jq -cs '[.[] | (.details? // .detail? // []) | arrays | .[]] | length' <<<"$b19" || echo 0)"
               # Отношение к цене узла той же конфигурации у Compute; сумм в
               # логе нет.
               printf '%-28s %s\n' "price19_k8s_ratio ($k19$x19)" "$(printf '%s' "$b19" | jq -c --arg vm "$vmmonth" 'def num: (. // null) | if type == "string" then (tonumber? // null) else . end;
                 ([.. | objects | (.total_price_month? // .totalPriceMonth? // .total_month? // empty)] | first | num) as $t
-                | if $t == null then "цены в ответе нет" elif ($vm | tonumber? // 0) <= 0 then "цена есть, делителя Compute нет" else {cluster_over_vm: (($t / ($vm | tonumber)) * 100 | round / 100)} end' 2>/dev/null || echo 'не JSON')" | redact
+                | if $t == null then "цены в ответе нет" elif ($vm | tonumber? // 0) <= 0 then "цена есть, делителя Compute нет" else {price_matches: ($t == ($vm | tonumber))} end' 2>/dev/null || echo 'не JSON')" | redact
             done
           done
 
@@ -712,8 +685,8 @@ jobs:
           if [ -z "${FOREIGN_VM:-}" ] || [ -z "${FOREIGN_PROJECT:-}" ]; then
             echo "l3: нет секретов CLOUDRU_FOREIGN_VM_ID и CLOUDRU_FOREIGN_PROJECT_ID — пропуск"
           else
-            echo "::add-mask::$FOREIGN_VM"
-            echo "::add-mask::$FOREIGN_PROJECT"
+            mask_value "$FOREIGN_VM"
+            mask_value "$FOREIGN_PROJECT"
             l3='{code: (if type == "object" then (.code // .error_code // null) else null end), keys: (if type == "object" then keys else type end)}'
             probe l3_vm_foreign          "https://compute.api.cloud.ru/api/v1/vms/$FOREIGN_VM" "$l3"
             probe l3_vm_absent           "https://compute.api.cloud.ru/api/v1/vms/00000000-0000-4000-8000-000000000000" "$l3"
@@ -725,16 +698,16 @@ jobs:
           # (API_ERROR в readonly #23); в спецификации clusterId — required.
           echo "== mk8s: группы узлов без кластера и с кластером"
           nlist='if type == "object" then {top: keys, n: ((.nodePools // null) | if . == null then null else length end), next: ((.nextPageToken // "") != ""), item: ((.nodePools // [])[0] // null | if . == null then null else keys end), '"$msg"'} else {type: type} end'
-          probeh nodepools_no_params          "$M/v3/nodePools" "$nlist"
-          probeh nodepools_project_only       "$M/v3/nodePools?projectId=$PROJECT" "$nlist"
-          cid=$(curl -sS -H "Authorization: Bearer $TOKEN" "$M/v3/clusters?projectId=$PROJECT" | jq -r '(.clusters // .items // [])[0].id // empty' 2>/dev/null || true)
+          probe nodepools_no_params          "$M/v3/nodePools" "$nlist"
+          probe nodepools_project_only       "$M/v3/nodePools?projectId=$PROJECT" "$nlist"
+          cid=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$M/v3/clusters?projectId=$PROJECT" | jq -r '(.clusters // .items // [])[0].id // empty' 2>/dev/null || true)
           if [ -n "$cid" ]; then
-            echo "::add-mask::$cid"
-            probeh nodepools_cluster          "$M/v3/nodePools?clusterId=$cid&pageSize=100" "$nlist"
+            mask_value "$cid"
+            probe nodepools_cluster          "$M/v3/nodePools?clusterId=$cid&pageSize=100" "$nlist"
           else
             echo "nodepools_cluster: кластеров в проекте нет — запрос с clusterId пропущен"
           fi
-          probeh nodepools_unknown_cluster    "$M/v3/nodePools?clusterId=00000000-0000-4000-8000-000000000000" "$nlist"
+          probe nodepools_unknown_cluster    "$M/v3/nodePools?clusterId=00000000-0000-4000-8000-000000000000" "$nlist"
 
       # Фильтры списков 1.8.2 (ТЗ docs/internal/briefs/list-filters.md; «да»
       # владельца 11.11 на два прогона — строка плана 1.8.2 «Фильтры списков»):
@@ -748,11 +721,7 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: .github/scripts/list_filter_probe.sh
 
-      # Открытые вопросы реестра (evo-internal: discrepancies/cloudru-discrepancies.md,
-      # «Что проверить пробой»): P13, P15, P20, P23–P28. Только чтение, кроме
-      # расчёта цены и обмена ключа на токен. В лог — коды HTTP, имена полей,
-      # счётчики, признаки «есть/нет поле»; сумм, ID и токенов нет. Упавшая
-      # проба печатает строку и не валит шаг.
+      # Дополнительные исследовательские запросы P13, P15, P20, P23–P28.
       - name: Открытые вопросы реестра (P13, P15, P20, P23–P28)
         env:
           # Конфигурация evo (ключ) — во временном каталоге раннера, не в checkout.
@@ -765,36 +734,27 @@ jobs:
           AGREEMENT: ${{ secrets.CLOUDRU_AGREEMENT_ID }}
         run: |
           set -euo pipefail
+          # Диагностика curl, jq и CLI может содержать значения из ответа.
+          exec 2>/dev/null
+          umask 077
+          . .github/scripts/api_probe.sh
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] ||
             { echo "::error::нет секретов CLOUDRU_KEY_ID / CLOUDRU_SECRET / CLOUDRU_PROJECT_ID"; exit 1; }
-          echo "::add-mask::$PROJECT"
-          redact() { sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed"; }
+          mask_value "$PROJECT"
           TOKEN=$(jq -n --arg k "$KEY_ID" --arg s "$SECRET" '{keyId:$k, secret:$s}' |
-            curl -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
+            curl -q --globoff --connect-timeout 5 --max-time 25 -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
               -H 'Content-Type: application/json' --data-binary @- |
             jq -r '.access_token // .accessToken // empty' || true)
           [ -n "$TOKEN" ] || { echo "::error::нет токена"; exit 1; }
-          echo "::add-mask::$TOKEN"
+          mask_value "$TOKEN"
           NOID=00000000-0000-4000-8000-000000000000
           C=https://compute.api.cloud.ru/api/v1
           P="project_id=$PROJECT"
           O=https://organization.api.cloud.ru
 
           # get URL — тело ответа, только для выбора ID (в лог не идёт).
-          get() { curl -sS -H "Authorization: Bearer $TOKEN" "$1" 2>/dev/null || true; }
-          # probeh NAME URL JQ — код HTTP, JQ по телу и заголовок grpc-message
-          # (до 160 символов); при обрыве (http=000) — начало ошибки curl.
-          probeh() {
-            local name=$1 url=$2 filter=$3 r c b h e g
-            h=$(mktemp); e=$(mktemp)
-            r=$(curl -sS -D "$h" -H "Authorization: Bearer $TOKEN" -w '\n%{http_code}' "$url" 2>"$e" || true)
-            c=${r##*$'\n'}; b=${r%$'\n'*}
-            g=$(awk 'tolower($1) == "grpc-message:" { sub(/^[^:]*:[ ]*/, ""); sub(/\r$/, ""); print; exit }' "$h" || true)
-            [ "$c" != 000 ] || g=$(head -c 120 "$e" | tr '\n' ' ')
-            rm -f "$h" "$e"
-            printf '%-30s http=%s %s grpc=%.160s\n' "$name" "$c" "$(printf '%s' "$b" | jq -c "$filter" 2>/dev/null || echo 'не JSON')" "${g:--}" | redact
-          }
-          em='message: ((.message // null) | if . == null then null else tostring | .[0:160] end)'
+          get() { curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$1" 2>/dev/null || true; }
+          em='has_message: has("message")'
 
           # BIL-5: спецификация «Контроль затрат» v2 — agreement_id и
           # project_ids необязательны; потребление «по проекту» — роль
@@ -810,8 +770,8 @@ jobs:
             has_amount_nds: ($c | if (. // []) == [] then null else any(.[]; has("amount_nds")) end),
             item: ($c | if (. // []) == [] then null else (.[0] | keys) end),
             next: ((.next_page_token // "") != ""), '"$em"'} else {type: type} end'
-          probeh consumption_project      "$O/v2/consumption?project_ids=$PROJECT&start_date=$cs&end_date=$ce&page_filter.page_size=10" "$cons"
-          probeh consumption_no_filter    "$O/v2/consumption?start_date=$cs&end_date=$ce&page_filter.page_size=10" "$cons"
+          probe consumption_project      "$O/v2/consumption?project_ids=$PROJECT&start_date=$cs&end_date=$ce&page_filter.page_size=10" "$cons"
+          probe consumption_no_filter    "$O/v2/consumption?start_date=$cs&end_date=$ce&page_filter.page_size=10" "$cons"
 
           # BIL-4: договор — GET /v3/agreements?customer_ids=… (FAQ
           # faq__api_id_agreement; «ID договора доступен только пользователям с
@@ -823,13 +783,13 @@ jobs:
           while [ $(( ${#p} % 4 )) -ne 0 ]; do p="$p="; done
           cust=$(printf '%s' "$p" | base64 -d 2>/dev/null | jq -r '.customer_id // empty' 2>/dev/null || true)
           unset p
-          [ -z "$cust" ] || echo "::add-mask::$cust"
+          [ -z "$cust" ] || mask_value "$cust"
           # shellcheck disable=SC2016 # $a — переменная jq
           agr='if type == "object" then (.agreements // null) as $a | {top: keys, n: ($a | if . == null then null else length end), item: ($a | if (. // []) == [] then null else (.[0] | keys) end), '"$em"'} else {type: type} end'
-          probeh agreements_v3_no_params  "$O/v3/agreements" "$agr"
+          probe agreements_v3_no_params  "$O/v3/agreements" "$agr"
           agid=""
           if [ -n "$cust" ]; then
-            probeh agreements_v3_customer "$O/v3/agreements?customer_ids=$cust" "$agr"
+            probe agreements_v3_customer "$O/v3/agreements?customer_ids=$cust" "$agr"
             agid=$(get "$O/v3/agreements?customer_ids=$cust" | jq -r '(.agreements // [])[0] | (.id // .agreement_id // empty)' 2>/dev/null || true)
           else
             echo "agreements_v3_customer: в токене нет customer_id — запрос пропущен"
@@ -842,13 +802,13 @@ jobs:
             echo "billing_agreement_own: ID договора — из секрета CLOUDRU_AGREEMENT_ID"
           fi
           B=https://billing.api.cloud.ru
-          probeh billing_root             "$B/" '{top: (if type == "object" then keys else type end)}'
-          probeh billing_agreement_noid   "$B/v1/agreement/$NOID" "if type == \"object\" then {top: keys, $em} else {type: type} end"
+          probe billing_root             "$B/" '{top: (if type == "object" then keys else type end)}'
+          probe billing_agreement_noid   "$B/v1/agreement/$NOID" "if type == \"object\" then {top: keys, $em} else {type: type} end"
           if [ -n "$agid" ]; then
-            echo "::add-mask::$agid"
+            mask_value "$agid"
             # Баланс — только имена полей, без сумм.
-            probeh billing_agreement_own  "$B/v1/agreement/$agid" "if type == \"object\" then {top: keys, has_balance: has(\"balance\"), $em} else {type: type} end"
-            probeh consumption_agreement  "$O/v2/consumption?agreement_id=$agid&start_date=$cs&end_date=$ce&page_filter.page_size=10" "$cons"
+            probe billing_agreement_own  "$B/v1/agreement/$agid" "if type == \"object\" then {top: keys, has_balance: has(\"balance\"), $em} else {type: type} end"
+            probe consumption_agreement  "$O/v2/consumption?agreement_id=$agid&start_date=$cs&end_date=$ce&page_filter.page_size=10" "$cons"
           else
             echo "billing_agreement_own: ID договора ключу не виден — баланс и потребление по договору не проверены"
           fi
@@ -859,22 +819,16 @@ jobs:
           # scope=project), 403 — API_ERROR с ролью platform.project.admin;
           # billing_balance без договора — CONFIG_INVALID до запроса к API
           # (баланса по проекту нет). Проба показывает, что получит
-          # участник: код выхода, status, reason, текст ошибки (до 160
-          # символов), число строк и имена полей ответа — без сумм.
+          # участник. Публикуем код выхода, признаки ошибки и число строк.
           echo "== P23 (BIL-5, протокол догфуда §5): evo tools call billing_* без договора"
           if command -v evo >/dev/null; then
-            printf '%s' "$SECRET" | evo configure --key-id "$KEY_ID" --secret-stdin --project-id "$PROJECT" >/dev/null 2>&1 ||
-              echo "evo configure: ошибка — P23 покажет её же"
+            .github/scripts/configure_safe.sh 2>&1
             day=$(date -u -d yesterday +%F)
             ee=$(mktemp)
             for t in billing_consumption billing_balance; do
               a=(); [ "$t" = billing_consumption ] && a=(--arg "start=$day")
               out=$(env -u CLOUDRU_AGREEMENT_ID evo tools call "$t" "${a[@]}" --json 2>"$ee") && rc=0 || rc=$?
-              res=$(printf '%s' "$out" | jq -c 'if type == "object" then {status: (.status // null), reason: (.reason // null), error: ((.error // null) | if . == null then null else tostring | .[0:160] end), records: (.records // null), keys: keys} else {type: type} end' 2>/dev/null | head -1 || true)
-              # Ошибка инструмента с --json — только в stderr (stdout пуст, QA-12).
-              [ -n "$res" ] || res=$(jq -cR 'fromjson? | select(.error) | .error | {code, reason, message: ((.message // "") | tostring | .[0:160])}' "$ee" 2>/dev/null | head -1 || true)
-              # Ответ не JSON — начало stderr evo (до 160 символов).
-              [ -n "$res" ] || res="не JSON, stderr: $(head -c 160 "$ee" | tr '\n' ' ')"
+              res=$(jq -c '{has_error: has("error"), n: (.records | if type == "array" then length else 0 end)}' <<<"$out" 2>/dev/null | observation || true)
               printf 'evo_%-26s exit=%s %s\n' "$t" "$rc" "$res" | redact
             done
             rm -f "$ee"
@@ -887,7 +841,7 @@ jobs:
           # имени образа упал, причина не попала в лог (решение владельца
           # 10.11 — узнать здесь, только чтение). Образ — как у cloud-e2e
           # (ubuntu-22.04, имя общего каталога — публично). Строки: image_get
-          # по имени — код выхода, reason, message (до 160 символов); сколько
+          # по имени — код выхода и форма ответа; сколько
           # образов с этим именем в image_list каждого типа; image_get по id
           # первого из них — различает «имя не разрешается» и «образ не
           # читается». id — под маской.
@@ -899,9 +853,7 @@ jobs:
               local name=$1 out rc res
               shift
               out=$(evo tools call image_get "$@" --json 2>"$ee") && rc=0 || rc=$?
-              res=$(printf '%s' "$out" | jq -c '{fields: ((.fields // null) | if . == null then null else length end), ready: (.ready // null)}' 2>/dev/null | head -1 || true)
-              [ -n "$res" ] || res=$(jq -cR 'fromjson? | select(.error) | .error | {code, reason, message: ((.message // "") | tostring | .[0:160])}' "$ee" 2>/dev/null | head -1 || true)
-              [ -n "$res" ] || res="не JSON, stderr: $(head -c 160 "$ee" | tr '\n' ' ')"
+              res=$(jq -c '{n: (.fields | if type == "array" then length else 0 end), ready: (.ready == true)}' <<<"$out" 2>/dev/null | observation || true)
               printf 'cmp7_%-24s exit=%s %s\n' "$name" "$rc" "$res" | redact
             }
             ig image_get_by_name --arg "image=$img"
@@ -914,7 +866,7 @@ jobs:
               [ -n "$first" ] || first=$(printf '%s\n' "$ids" | head -1)
             done
             if [ -n "$first" ]; then
-              echo "::add-mask::$first"
+              mask_value "$first"
               ig image_get_by_id --arg "image_id=$first"
             else
               echo "cmp7_image_get_by_id           образа с этим именем в image_list нет — по id не проверено"
@@ -936,13 +888,13 @@ jobs:
           echo "certificates: $(printf '%s' "$certs" | jq -c '{n: ((.certificates // null) | if . == null then null else length end)}' 2>/dev/null || echo 'не JSON')" | redact
           cid=$(printf '%s' "$certs" | jq -r '(.certificates // [])[0].id // empty' 2>/dev/null || true)
           unset certs
-          [ -z "$cid" ] || echo "::add-mask::$cid"
+          [ -z "$cid" ] || mask_value "$cid"
           vers='if type == "object" then {top: keys, n: ((.versions // null) | if . == null then null else length end), next: ((.nextPageToken // .next_page_token // "") != ""), '"$em"'} else {type: type} end'
           for kind in own noid; do
             id=$cid; [ "$kind" = noid ] && id=$NOID
             if [ -z "$id" ]; then echo "crt_own: нет сертификатов, пропуск"; continue; fi
             for q in "" pageSize=10 page.limit=10 "page.limit=10&page.offset=0" "pageSize=10&bogus=1"; do
-              probeh "crt_${kind}_${q:-no_params}" "$CM/$id/versions${q:+?$q}" "$vers"
+              probe "crt_${kind}_${q:-no_params}" "$CM/$id/versions${q:+?$q}" "$vers"
             done
           done
 
@@ -956,16 +908,16 @@ jobs:
           if [ -z "$az" ]; then
             echo "kafka_brokers: зона ru.AZ-2 не найдена — пропуск"
           else
-            echo "::add-mask::$az"
+            mask_value "$az"
             # shellcheck disable=SC2016 # $s — переменная jq
             brk='if type == "object" then (.specifications // []) as $s | {n: ($s | length), item: ($s | if . == [] then null else (.[0] | keys) end), with_min: ([$s[] | select(has("min_brokers"))] | length), with_max: ([$s[] | select(has("max_brokers"))] | length), min_brokers: ([$s[].min_brokers] | unique), max_brokers: ([$s[].max_brokers] | unique), '"$em"'} else {type: type} end'
             # Имя версии («kafka 3.9.1») — публичный каталог продукта.
             vl=$(get "$K/versions?product_type=kafka" | jq -r '(.versions // [])[:5][] | "\(.id) \((.name // "?") | tostring | gsub("[^A-Za-z0-9._-]"; "_"))"' 2>/dev/null || true)
             [ -n "$vl" ] || echo "kafka_brokers: список версий не получен — пропуск"
-            while read -r vid vname; do
+            while read -r vid _; do
               [ -n "$vid" ] || continue
-              echo "::add-mask::$vid"
-              probeh "kafka_brokers_$vname" "$K/specifications?version_id=$vid&availability_zone_id=$az" "$brk"
+              mask_value "$vid"
+              probe kafka_brokers_version "$K/specifications?version_id=$vid&availability_zone_id=$az" "$brk"
             done <<< "$vl"
           fi
 
@@ -982,23 +934,22 @@ jobs:
           jwt() {
             local x; x=$(printf '%s' "$1" | cut -d. -f2 | tr '_-' '/+')
             while [ $(( ${#x} % 4 )) -ne 0 ]; do x="$x="; done
-            printf '%s' "$x" | base64 -d 2>/dev/null | jq -c --arg k "$KEY_ID" --arg p "$PROJECT" --arg r "$RES" \
-              'def m: if . == $k then "<key_id>" elif . == $p then "<project>" else . end;
-               {aud: (.aud | if type == "array" then map(m) else m end), azp: ((.azp // null) | m), aud_has_resource: ([.aud] | flatten | any(.[]; . == $r))}' 2>/dev/null || echo 'не JWT'
+            printf '%s' "$x" | base64 -d 2>/dev/null | jq -c --arg r "$RES" \
+              '{aud_has_resource: ([.aud] | flatten | any(.[]; . == $r))}' 2>/dev/null || echo 'invalid_jwt'
           }
           # shellcheck disable=SC2016 # $g, $k, $s, $r — переменные jq
           oidc() {
             local name=$1 url=$2 grant=$3 res=$4 r c b at it
             r=$(jq -rn --arg g "$grant" --arg k "$KEY_ID" --arg s "$SECRET" --arg r "$res" \
                 '"grant_type=\($g|@uri)&client_id=\($k|@uri)&client_secret=\($s|@uri)" + (if $r == "" then "" else "&resource=\($r|@uri)" end)' |
-              curl -sS -X POST "$url" -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @- -w '\n%{http_code}' 2>/dev/null || true)
+              curl -q --globoff --connect-timeout 5 --max-time 25 -sS -X POST "$url" -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @- -w '\n%{http_code}' 2>/dev/null || true)
             c=${r##*$'\n'}; b=${r%$'\n'*}
             at=$(printf '%s' "$b" | jq -r '.access_token // empty' 2>/dev/null || true)
             it=$(printf '%s' "$b" | jq -r '.id_token // empty' 2>/dev/null || true)
-            [ -z "$at" ] || echo "::add-mask::$at"
-            [ -z "$it" ] || echo "::add-mask::$it"
-            printf '%-30s http=%s error=%s access=%s id=%s\n' "$name" "$c" \
-              "$(printf '%s' "$b" | jq -r '.error // "-"' 2>/dev/null | head -c 60 || echo 'не JSON')" \
+            [ -z "$at" ] || mask_value "$at"
+            [ -z "$it" ] || mask_value "$it"
+            printf '%-30s http=%s has_error=%s access=%s id=%s\n' "$name" "$c" \
+              "$(jq -cs '(.[0] | type == "object" and has("error"))' <<<"$b" || echo invalid_json)" \
               "$(if [ -n "$at" ]; then jwt "$at"; else echo -; fi)" "$(if [ -n "$it" ]; then jwt "$it"; else echo -; fi)" | redact
           }
           oidc oidc_cc_no_resource https://id.cloud.ru/auth/system/openid/token client_credentials ""
@@ -1012,18 +963,18 @@ jobs:
           # публичный каталог. Расчёт цены: в схеме _DisksCount у size
           # максимума нет, поэтому 200 там — не доказательство приёма диска.
           echo "== P27, P15 (CMP-12): предел размера диска"
-          probeh disk_types_sizes "$C/disk-types?$P" '[(.items? // .)[] | {name, min_size, max_size, has_max: has("max_size")}]'
+          probe disk_types_sizes "$C/disk-types?$P" '[(.items? // .)[] | {name, min_size, max_size, has_max: has("max_size")}]'
           flavor=$(get "$C/flavors?limit=100" | jq -r '[.items[] | select((.gpu // 0) == 0)] | sort_by(.cpu, .ram) | .[0].id // empty' 2>/dev/null || true)
           disk=$(get "$C/disk-types?$P" | jq -r '(.items? // .)[0].id // empty' 2>/dev/null || true)
-          [ -z "$flavor" ] || echo "::add-mask::$flavor"
-          [ -z "$disk" ] || echo "::add-mask::$disk"
+          [ -z "$flavor" ] || mask_value "$flavor"
+          [ -z "$disk" ] || mask_value "$disk"
           if [ -n "$flavor" ] && [ -n "$disk" ]; then
             echo "price_disk: тип диска — первый в списке disk_types_sizes"
             for size in 16384 16385 65536 65537; do
               r=$(jq -n --arg f "$flavor" --arg d "$disk" --argjson n "$size" '{total_count: 1, flavor_id: $f, disks: [{disk_type_id: $d, size: $n}]}' |
-                curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary @- -w '\n%{http_code}' "$C/projects/$PROJECT/price-calculation" 2>/dev/null || true)
+                curl -q --globoff --connect-timeout 5 --max-time 25 -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary @- -w '\n%{http_code}' "$C/projects/$PROJECT/price-calculation" 2>/dev/null || true)
               c=${r##*$'\n'}; b=${r%$'\n'*}
-              printf '%-30s http=%s %s\n' "price_disk_$size" "$c" "$(printf '%s' "$b" | jq -c 'if type == "array" then {errors: [.[] | {code: (.code // null), message: ((.message // .msg // null) | if . == null then null else tostring | .[0:160] end)}]} elif type == "object" then {keys: keys, total_positive: ((.total_price_month // 0) > 0), detail: (.detail | if type == "array" then [.[] | .msg? // .] elif . == null then null else (tostring | .[0:160]) end)} else {raw: (tostring | .[0:160])} end' 2>/dev/null || echo 'не JSON')" | redact
+              echo "price_disk_$size http=$c predicate=$(jq -cs 'length == 1 and (.[0].total_price_month | type == "number" and . > 0)' <<<"$b" || echo false)"
             done
           else
             echo "price_disk: нет флейвора или типа диска — расчёт пропущен"
@@ -1041,10 +992,10 @@ jobs:
           pids=$(printf '%s' "$pgl" | jq -r '(.clusters // [])[:5][] | .id // empty' 2>/dev/null || true)
           unset pgl
           [ -n "$pids" ] || echo "pg_backup_schedule: кластеров PostgreSQL в проекте нет, пропуск"
-          for id in $pids; do echo "::add-mask::$id"; done
+          for id in $pids; do mask_value "$id"; done
           # shellcheck disable=SC2016 # $s — переменная jq
           for id in $pids; do
-            probeh pg_backup_schedule "$PG/clusters/$id" 'if type == "object" then (.backup.schedule? // null) as $s | {status: (.status // null), has_backup: has("backup"), schedule: $s, fields: ($s | if . == null then null else (split(" ") | map(select(. != "")) | length) end), has_q: ($s | if . == null then null else contains("?") end), retention_days: (.backup.retention_policy_days? // null)} else {type: type} end'
+            probe pg_backup_schedule "$PG/clusters/$id" 'if type == "object" then (.backup.schedule? // null) as $s | {status: (.status // null), has_backup: has("backup"), schedule: $s, fields: ($s | if . == null then null else (split(" ") | map(select(. != "")) | length) end), has_q: ($s | if . == null then null else contains("?") end), retention_days: (.backup.retention_policy_days? // null)} else {type: type} end'
           done
 
       # Data Platform (1.3, до кода; docs/internal/briefs/data-platform.md,
@@ -1061,99 +1012,85 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           set -euo pipefail
+          # Диагностика curl, jq и CLI может содержать значения из ответа.
+          exec 2>/dev/null
+          umask 077
+          . .github/scripts/api_probe.sh
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] ||
             { echo "::error::нет секретов CLOUDRU_KEY_ID / CLOUDRU_SECRET / CLOUDRU_PROJECT_ID"; exit 1; }
-          echo "::add-mask::$PROJECT"
-          redact() { sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed"; }
+          mask_value "$PROJECT"
           TOKEN=$(jq -n --arg k "$KEY_ID" --arg s "$SECRET" '{keyId:$k, secret:$s}' |
-            curl -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
+            curl -q --globoff --connect-timeout 5 --max-time 25 -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
               -H 'Content-Type: application/json' --data-binary @- |
             jq -r '.access_token // .accessToken // empty' || true)
           [ -n "$TOKEN" ] || { echo "::error::нет токена"; exit 1; }
-          echo "::add-mask::$TOKEN"
+          mask_value "$TOKEN"
           NOID=00000000-0000-4000-8000-000000000000
           D=https://dataplatform.api.cloud.ru
           P="projectId=$PROJECT"
 
-          get() { curl -sS -H "Authorization: Bearer $TOKEN" "$1" 2>/dev/null || true; }
-          # probeh NAME URL JQ [AUTH] — код HTTP, JQ по телу, grpc-message
-          # (до 160 символов); AUTH=none — запрос без токена.
-          probeh() {
-            local name=$1 url=$2 filter=$3 auth=${4:-} r c b h e g
-            h=$(mktemp); e=$(mktemp)
-            if [ "$auth" = none ]; then
-              r=$(curl -sS -D "$h" -w '\n%{http_code}' "$url" 2>"$e" || true)
-            else
-              r=$(curl -sS -D "$h" -H "Authorization: Bearer $TOKEN" -w '\n%{http_code}' "$url" 2>"$e" || true)
-            fi
-            c=${r##*$'\n'}; b=${r%$'\n'*}
-            g=$(awk 'tolower($1) == "grpc-message:" { sub(/^[^:]*:[ ]*/, ""); sub(/\r$/, ""); print; exit }' "$h" || true)
-            [ "$c" != 000 ] || g=$(head -c 120 "$e" | tr '\n' ' ')
-            rm -f "$h" "$e"
-            printf '%-30s http=%s %s grpc=%.160s\n' "$name" "$c" "$(printf '%s' "$b" | jq -c "$filter" 2>/dev/null || echo 'не JSON')" "${g:--}" | redact
-          }
-          # Ответ списка: ключи, число элементов первого массива, есть ли
-          # следующая страница и total; ошибка — её ключи и message.
-          lst='if type == "object" then {top: keys, n: ([.[] | arrays | length] | first // null), next: ((.nextPageToken // .next_page_token // "") != ""), total: (.total // null), message: ((.message // null) | if . == null then null else tostring | .[0:160] end)} else {type: type} end'
-          err='if type == "object" then {top: keys, code: (.code // null), message: ((.message // null) | if . == null then null else tostring | .[0:160] end), details: ((.details // null) | if type == "array" then [.[] | keys? // type] else . end)} else {type: type} end'
+          get() { curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$1" 2>/dev/null || true; }
+          # Форма выдачи, счётчики и признак ошибки.
+          lst='if type == "object" then {top: keys, n: ([.[] | arrays | length] | first // null), next: ((.nextPageToken // .next_page_token // "") != ""), total: (.total // null), has_message: has("message")} else {type: type} end'
+          err='if type == "object" then {top: keys, code: (.code // null), has_message: has("message"), details: ((.details // null) | if type == "array" then [.[] | keys? // type] else . end)} else {type: type} end'
 
           echo "== P29 (DP-1, DP-2): путь и аутентификация"
           # Спецификация: GET /v1/clusters?projectId=…; документация, пример:
           # «POST /api/v1/{project_id}/clusters»; аутентификации ни в одной
           # спецификации нет, документация отсылает к токену IAM.
-          probeh dp_clusters_spec_path   "$D/v1/clusters?$P&pageSize=10" "$lst"
-          probeh dp_clusters_doc_path    "$D/api/v1/$PROJECT/clusters" "$lst"
-          probeh dp_clusters_snake_param "$D/v1/clusters?project_id=$PROJECT&pageSize=10" "$lst"
-          probeh dp_clusters_no_project  "$D/v1/clusters?pageSize=10" "$err"
-          probeh dp_clusters_no_token    "$D/v1/clusters?$P&pageSize=10" "$err" none
+          probe dp_clusters_spec_path   "$D/v1/clusters?$P&pageSize=10" "$lst"
+          probe dp_clusters_doc_path    "$D/api/v1/$PROJECT/clusters" "$lst"
+          probe dp_clusters_snake_param "$D/v1/clusters?project_id=$PROJECT&pageSize=10" "$lst"
+          probe dp_clusters_no_project  "$D/v1/clusters?pageSize=10" "$err"
+          probe dp_clusters_no_token    "$D/v1/clusters?$P&pageSize=10" "$err" none
 
           echo "== P30 (DP-14): pageSize — без максимума и значения по умолчанию в спецификации"
-          probeh dp_clusters_page1000    "$D/v1/clusters?$P&pageSize=1000" "$lst"
-          probeh dp_clusters_page100     "$D/v1/clusters?$P&pageSize=100" "$lst"
-          probeh dp_clusters_nopage      "$D/v1/clusters?$P" "$lst"
-          probeh dp_spark_flavors_p1000  "$D/v1/sparkFlavors?$P&pageSize=1000" "$lst"
-          probeh dp_clusters_filter_none "$D/v1/clusters?$P&filter=name%3Devo-e2e-dp-absent" "$lst"
+          probe dp_clusters_page1000    "$D/v1/clusters?$P&pageSize=1000" "$lst"
+          probe dp_clusters_page100     "$D/v1/clusters?$P&pageSize=100" "$lst"
+          probe dp_clusters_nopage      "$D/v1/clusters?$P" "$lst"
+          probe dp_spark_flavors_p1000  "$D/v1/sparkFlavors?$P&pageSize=1000" "$lst"
+          probe dp_clusters_filter_none "$D/v1/clusters?$P&filter=name%3Devo-e2e-dp-absent" "$lst"
 
           echo "== P31 (DP-9): справочники — вход превью и калькулятора"
           # Имена и числа элементов (без ID): что из этого — флейвор для
           # калькулятора, есть ли CPU/RAM и зоны.
           # shellcheck disable=SC2016 # $v, $k — переменные jq
-          dict='if type == "object" then ([.[] | arrays] | first // []) as $v | {n: ($v | length), keys: ($v[0] | keys? // null), items: [$v[:12][] | with_entries(select((.value | type) == "number" or (.value | type) == "boolean" or ((.key | test("^(name|version|label|title|status|type|zone.*|availabilityZone.*)$"; "i")) and (.value | type) == "string") or ((.value | type) == "array" and (.value | all(type == "string"))))) | with_entries(.value |= if type == "string" then .[0:60] else . end)]} else {type: type} end'
+          dict='if type == "object" then ([.[] | arrays] | first // []) as $v | {n: ($v | length), keys: ($v[0] | keys? // null)} else {type: type} end'
           for path in sparkFlavors sparkVersions sparkBaseImages trinoFlavors trinoVersions airflowFlavors metastoreFlavors metastoreVersions flinkFlavors; do
-            probeh "dp_$path" "$D/v1/$path?$P&pageSize=100" "$dict"
+            probe "dp_$path" "$D/v1/$path?$P&pageSize=100" "$dict"
           done
           # Flink: версии — /v1/versions без projectId (DP-5).
-          probeh dp_flink_versions "$D/v1/versions?pageSize=100" "$dict"
+          probe dp_flink_versions "$D/v1/versions?pageSize=100" "$dict"
 
           echo "== P32 (DP-11, DP-17): форма ошибок, clusterId, статусы"
-          probeh dp_cluster_noid         "$D/v1/clusters/$NOID" "$err"
-          probeh dp_sparks_noid_cluster  "$D/v1/sparks?$P&clusterId=$NOID" "$lst"
-          probeh dp_sparks_no_cluster    "$D/v1/sparks?$P" "$err"
-          probeh dp_trinos_no_cluster    "$D/v1/trinos?$P" "$lst"
-          probeh dp_spark_noid           "$D/v1/sparks/$NOID" "$err"
+          probe dp_cluster_noid         "$D/v1/clusters/$NOID" "$err"
+          probe dp_sparks_noid_cluster  "$D/v1/sparks?$P&clusterId=$NOID" "$lst"
+          probe dp_sparks_no_cluster    "$D/v1/sparks?$P" "$err"
+          probe dp_trinos_no_cluster    "$D/v1/trinos?$P" "$lst"
+          probe dp_spark_noid           "$D/v1/sparks/$NOID" "$err"
           cl=$(get "$D/v1/clusters?$P&pageSize=100")
-          echo "dp_cluster_statuses: $(printf '%s' "$cl" | jq -c '[(.clusters // [])[] | .status] | group_by(.) | map({(.[0] // "null"): length}) | add // {}' 2>/dev/null || echo 'не JSON')" | redact
+          echo "dp_cluster_statuses items=$(jq -c '[.clusters[]?.status] | unique | length' <<<"$cl" || echo 0)"
           cids=$(printf '%s' "$cl" | jq -r '(.clusters // [])[:3][] | .id // empty' 2>/dev/null || true)
           unset cl
-          for id in $cids; do echo "::add-mask::$id"; done
+          for id in $cids; do mask_value "$id"; done
           [ -n "$cids" ] || echo "dp_instances: кластеров Data Platform в проекте нет — статусы инстансов и задач пропущены"
 
           echo "== P33 (DP-4, DP-15, DP-16): операции, инстансы и задачи существующих кластеров"
           # shellcheck disable=SC2016 # $o — переменная jq
           ops='if type == "object" then ((.operations // []) as $o | {n: ($o | length), keys: ($o[0] | keys? // null), done: ([$o[] | .done] | group_by(.) | map({(.[0] | tostring): length}) | add // {}), error_keys: ([$o[] | .error | objects | keys] | first // null)}) else {type: type} end'
           for id in $cids; do
-            probeh dp_cluster_operations "$D/v1/clusters/$id/operations?pageSize=10" "$ops"
-            probeh dp_cluster_item_keys  "$D/v1/clusters/$id" 'if type == "object" then {keys: keys, status: (.status // null), net_keys: (.networkConfiguration | keys? // null)} else {type: type} end'
+            probe dp_cluster_operations "$D/v1/clusters/$id/operations?pageSize=10" "$ops"
+            probe dp_cluster_item_keys  "$D/v1/clusters/$id" 'if type == "object" then {keys: keys, status: (.status // null), net_keys: (.networkConfiguration | keys? // null)} else {type: type} end'
             for kind in sparks trinos airflows metastores flinks; do
               il=$(get "$D/v1/$kind?$P&clusterId=$id&pageSize=100")
-              echo "dp_${kind}_statuses: $(printf '%s' "$il" | jq -c '{n: ([.[] | arrays | length] | first // null), statuses: ([.[] | arrays | .[] | .status] | group_by(.) | map({(.[0] // "null"): length}) | add // {}), keys: ([.[] | arrays | .[0] | keys] | first // null)}' 2>/dev/null || echo 'не JSON')" | redact
+              echo "dp_${kind}_statuses items=$(jq -c '[.[] | arrays | .[].status] | unique | length' <<<"$il" || echo 0)"
               if [ "$kind" = sparks ]; then
                 sids=$(printf '%s' "$il" | jq -r '(.sparks // [])[:3][] | .id // empty' 2>/dev/null || true)
                 for sid in $sids; do
-                  echo "::add-mask::$sid"
-                  probeh dp_spark_jobs "$D/v1/sparks/$sid/jobs?pageSize=100" 'if type == "object" then {n: ((.jobs // []) | length), statuses: ([(.jobs // [])[] | .status] | group_by(.) | map({(.[0] // "null"): length}) | add // {}), keys: ((.jobs // [])[0] | keys? // null)} else {type: type} end'
+                  mask_value "$sid"
+                  probe dp_spark_jobs "$D/v1/sparks/$sid/jobs?pageSize=100" 'if type == "object" then {n: ((.jobs // []) | length), statuses: ([(.jobs // [])[] | .status] | group_by(.) | map({(.[0] // "null"): length}) | add // {}), keys: ((.jobs // [])[0] | keys? // null)} else {type: type} end'
                   # Пароль Spark History: отдаёт ли GET что-то, кроме имени.
-                  probeh dp_spark_user_keys "$D/v1/sparks/$sid" 'if type == "object" then {user_keys: (.user | keys? // null), keys: keys} else {type: type} end'
+                  probe dp_spark_user_keys "$D/v1/sparks/$sid" 'if type == "object" then {user_keys: (.user | keys? // null), keys: keys} else {type: type} end'
                 done
               fi
               unset il
@@ -1176,27 +1113,24 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           set -euo pipefail
+          # Диагностика curl, jq и CLI может содержать значения из ответа.
+          exec 2>/dev/null
+          umask 077
+          . .github/scripts/api_probe.sh
           [ -n "$KEY_ID" ] && [ -n "$SECRET" ] && [ -n "$PROJECT" ] ||
             { echo "::error::нет секретов CLOUDRU_KEY_ID / CLOUDRU_SECRET / CLOUDRU_PROJECT_ID"; exit 1; }
-          echo "::add-mask::$PROJECT"
-          redact() { sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed"; }
+          mask_value "$PROJECT"
           TOKEN=$(jq -n --arg k "$KEY_ID" --arg s "$SECRET" '{keyId:$k, secret:$s}' |
-            curl -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
+            curl -q --globoff --connect-timeout 5 --max-time 25 -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
               -H 'Content-Type: application/json' --data-binary @- |
             jq -r '.access_token // .accessToken // empty' || true)
           [ -n "$TOKEN" ] || { echo "::error::нет токена"; exit 1; }
-          echo "::add-mask::$TOKEN"
+          mask_value "$TOKEN"
           C=https://compute.api.cloud.ru/api/v1
           P="project_id=$PROJECT"
-          get() { curl -sS -H "Authorization: Bearer $TOKEN" "$1" 2>/dev/null || true; }
-          probe() {
-            local name=$1 url=$2 filter=$3 r c b
-            r=$(curl -sS -H "Authorization: Bearer $TOKEN" -w '\n%{http_code}' "$url" || true)
-            c=${r##*$'\n'}; b=${r%$'\n'*}
-            printf '%-28s http=%s %s\n' "$name" "$c" "$(printf '%s' "$b" | jq -c "$filter" 2>/dev/null || echo 'не JSON')" | redact
-          }
+          get() { curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$1" 2>/dev/null || true; }
           # mask — каждая непустая строка stdin маскируется в логе.
-          mask() { local id; while read -r id; do [ -z "$id" ] || echo "::add-mask::$id"; done; }
+          mask() { local id; while read -r id; do [ -z "$id" ] || mask_value "$id"; done; }
           # Пути полей ответа без значений: «a.b[].c».
           fields='[paths(scalars) | map(if type == "number" then "[]" else . end) | join(".")] | unique'
 
@@ -1213,11 +1147,11 @@ jobs:
           if [ -n "${fa:-}" ] && [ -n "${fb:-}" ] && [ -n "$disk" ]; then
             cost() {
               jq -n --arg f "$1" --arg d "$disk" '{total_count: 1, flavor_id: $f, disks: [{disk_type_id: $d, size: 10}]}' |
-                curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary @- "$C/projects/$PROJECT/price-calculation" |
+                curl -q --globoff --connect-timeout 5 --max-time 25 -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary @- "$C/projects/$PROJECT/price-calculation" |
                 jq -r '.flavor // empty' 2>/dev/null || true
             }
             a=$(cost "$fa"); b=$(cost "$fb")
-            printf '%s' "$flavors" | jq -c --arg a "$fa" --arg b "$fb" --arg pa "$a" --arg pb "$b" '([.items[] | select(.id == $a) | {name, share: .oversubscription}] | first) as $fa | ([.items[] | select(.id == $b) | {name, share: .oversubscription}] | first) as $fb | {a: $fa, b: $fb, flavor_price_a_over_b: (if ($pa | tonumber? // 0) > 0 and ($pb | tonumber? // 0) > 0 then (($pa | tonumber) / ($pb | tonumber) * 100 | round / 100) else null end)}' | sed 's/^/p34_price_ratio              /' | redact
+            echo "p34_price_ratio predicate=$(jq -n --arg a "$a" --arg b "$b" '($a|tonumber) > ($b|tonumber)' || echo false)"
           else
             echo "p34_price_ratio: нет пары flavor одного размера с разной долей или типа диска — расчёт пропущен"
           fi
@@ -1228,14 +1162,13 @@ jobs:
           all=$(printf '%s' "$flavors" | jq -c '[.items[]?.name] | sort')
           probe p35_zone_item_keys    "$C/flavors?limit=100" '[.items[]? | .availability_zones[]? | keys] | unique'
           probe p35_unavailable       "$C/flavors?limit=100" '{flavors_with_unavailable_zone: ([.items[]? | select(any(.availability_zones[]?; .available == false or .enabled == false))] | length)}'
-          for row in $(printf '%s' "$zones" | jq -r '.[] | "\(.id)|\(.name)"'); do
-            id=${row%%|*}; zn=${row#*|}
-            printf '%s' "$(get "$C/flavors?limit=100&availability_zone_id=$id")" | jq -c --argjson all "$all" --arg z "$zn" '[.items[]?.name] | sort as $in | {zone: $z, n: ($in | length), of: ($all | length), missing: ($all - $in)}' 2>/dev/null | sed 's/^/p35_zone                     /' | redact || echo "p35_zone $zn: не JSON"
+          for id in $(jq -r '.[].id' <<<"$zones"); do
+            printf '%s' "$(get "$C/flavors?limit=100&availability_zone_id=$id")" | jq -c --argjson all "$all" '[.items[]?.name] | sort as $in | {n: ($in | length), of: ($all | length), missing: ($all - $in | length)}' 2>/dev/null | sed 's/^/p35_zone                     /' | redact || echo "p35_zone: не JSON"
           done
 
           echo "== P37: квоты проекта ключом проекта"
           O=https://organization.api.cloud.ru
-          probe p37_usages_project    "$O/v3/quotas/usages?subject_type_codes=QUOTA_SUBJECT_TYPE_PROJECT&subject_ids=$PROJECT&page_size=200" '{top: (if type == "object" then keys else type end), n: ([.. | objects | select(has("resource_type_code"))] | length), codes: ([.. | objects | .resource_type_code? // empty] | unique), message: ((.message // null) | if . == null then null else tostring | .[0:160] end)}'
+          probe p37_usages_project    "$O/v3/quotas/usages?subject_type_codes=QUOTA_SUBJECT_TYPE_PROJECT&subject_ids=$PROJECT&page_size=200" '{top: (if type == "object" then keys else type end), n: ([.. | objects | select(has("resource_type_code"))] | length), codes: ([.. | objects | .resource_type_code? // empty] | unique), has_message: has("message")}'
           probe p37_resource_types    "$O/v3/quotas/resourceTypes" '{top: (if type == "object" then keys else type end), n: ([.. | objects | select(has("code"))] | length), item_keys: ([.. | objects | select(has("code")) | keys] | first // null)}'
 
           # P38: тип и состояние подсетей печатает subnet_flags выше (type,
@@ -1284,7 +1217,7 @@ jobs:
           printf '%s\n' "$k" | mask
           if [ -n "$k" ]; then probe pk1_k8s_get_fields "$M/v3/clusters/$k" "$fields"; else echo "pk1_k8s_get_fields: кластеров k8s нет — пропущено"; fi
           for svc in postgresql kafka redis; do
-            h=https://$svc.api.cloud.ru
+            h="https://${svc}.api.cloud.ru"
             d=$(get "$h/v1/clusters?project_id=$PROJECT" | jq -r '(.clusters // .items // [])[0].id // empty' 2>/dev/null || true)
             printf '%s\n' "$d" | mask
             if [ -n "$d" ]; then probe "pd1_${svc}_get_fields" "$h/v1/clusters/$d" "$fields"; else echo "pd1_${svc}_get_fields: кластеров нет — пропущено"; fi
@@ -1294,8 +1227,8 @@ jobs:
           end=$(date -u +%Y-%m-%dT%H:%M:%SZ); start=$(date -u -d '-24 hours' +%Y-%m-%dT%H:%M:%SZ)
           probe pa1_event_fields      "https://audit.api.cloud.ru/events/list/$PROJECT?start=$start&end=$end&limit=20" "{n: ([(.events // .items // [])[]?] | length), fields: ([(.events // .items // [])[]? | $fields] | add // [] | unique), name_fields: ([(.events // .items // [])[]? | $fields] | add // [] | unique | map(select(test(\"name\"; \"i\"))))}"
 
-      # Ключ cloud-readonly должен только читать: роль «Наблюдатель проекта»
-      # тянет за собой роли *.user сервисов, и что они разрешают, по
+      # Ключ cloud-readonly должен только читать. Составная роль проекта
+      # включает роли *.user сервисов. Какие операции они разрешают, по
       # документации не видно. Здесь — запросы на изменение, которые ничего
       # не могут изменить: создание с несуществующими flavor, образом и зоной
       # (у k8s — с неполным телом), удаление несуществующего ID. 403 — прав нет,
@@ -1310,7 +1243,7 @@ jobs:
       # нет (контроль: 404 шлюза или маршрутизатора). Только несуществующий
       # $NOID и ключ наблюдателя: удалять нечего и нечем. Продукт, который
       # проверяет права раньше id, отвечает 403 — форма его 404 этим ключом
-      # не видна. В лог — код, тип тела и ключи JSON; текст — через redact,
+      # не видна. В лог идут только код HTTP и класс тела,
       # до 120 символов.
       - name: 404 продуктов (D63)
         env:
@@ -1319,33 +1252,29 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           set -euo pipefail
-          echo "::add-mask::$PROJECT"
+          # Диагностика curl, jq и CLI может содержать значения из ответа.
+          exec 2>/dev/null
+          umask 077
+          . .github/scripts/api_probe.sh
+          mask_value "$PROJECT"
           TOKEN=$(jq -n --arg k "$KEY_ID" --arg s "$SECRET" '{keyId:$k, secret:$s}' |
-            curl -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
+            curl -q --globoff --connect-timeout 5 --max-time 25 -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
               -H 'Content-Type: application/json' --data-binary @- |
             jq -r '.access_token // .accessToken // empty')
           [ -n "$TOKEN" ] || { echo "::error::нет токена"; exit 1; }
-          echo "::add-mask::$TOKEN"
-          redact() { sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed"; }
+          mask_value "$TOKEN"
           NOID=00000000-0000-4000-8000-000000000000
-          h="$RUNNER_TEMP/p404.h" b="$RUNNER_TEMP/p404.b"
-          # gone NAME URL — DELETE несуществующего: код, Content-Type, тело
-          # (пусто, JSON с ключами и code/message, HTML, текст).
-          # shellcheck disable=SC2016 # $m — переменная jq
+          b="$RUNNER_TEMP/p404.b"
+          # gone NAME URL — код и класс тела ответа на DELETE заведомо отсутствующего объекта.
           gone() {
-            local name=$1 url=$2 c ct kind
-            c=$(curl -sS -o "$b" -D "$h" -w '%{http_code}' -X DELETE -H "Authorization: Bearer $TOKEN" "$url" 2>/dev/null || echo 000)
-            ct=$(grep -i '^content-type:' "$h" 2>/dev/null | tail -1 | cut -d: -f2- | tr -d ' \r' | cut -d';' -f1)
-            if [ ! -s "$b" ]; then
-              kind=empty
-            elif jq -e . "$b" >/dev/null 2>&1; then
-              kind="json $(jq -c '(if type == "object" then keys else type end) as $k | {keys: $k, code: (.code? // .error?.code? // null), m: ((.message? // .error?.message? // .detail? // "") | tostring | .[0:120])}' "$b" 2>/dev/null)"
-            elif grep -qi '<html\|<!doctype' "$b"; then
-              kind="html $(wc -c <"$b") байт"
-            else
-              kind="text $(head -c 120 "$b" | tr '\n\r' '  ')"
+            local name=$1 url=$2 c kind
+            c=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -o "$b" -w '%{http_code}' -X DELETE -H "Authorization: Bearer $TOKEN" "$url" 2>/dev/null) || c=000
+            if [ ! -s "$b" ]; then kind=empty
+            elif jq -es 'length == 1' "$b" >/dev/null 2>&1; then kind=json
+            elif grep -qi '<html\|<!doctype' "$b"; then kind=html
+            else kind=text
             fi
-            printf '%-26s http=%s type=%s %s\n' "$name" "$c" "${ct:-—}" "$kind" | redact
+            printf '%s http=%s type=%s\n' "$name" "$c" "$kind" | redact
           }
           C=https://compute.api.cloud.ru/api/v1
           Q="project_id=$PROJECT"
@@ -1390,35 +1319,33 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           set -euo pipefail
-          echo "::add-mask::$PROJECT"
+          # Диагностика curl, jq и CLI может содержать значения из ответа.
+          exec 2>/dev/null
+          umask 077
+          . .github/scripts/api_probe.sh
+          mask_value "$PROJECT"
           TOKEN=$(jq -n --arg k "$KEY_ID" --arg s "$SECRET" '{keyId:$k, secret:$s}' |
-            curl -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
+            curl -q --globoff --connect-timeout 5 --max-time 25 -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
               -H 'Content-Type: application/json' --data-binary @- |
             jq -r '.access_token // .accessToken // empty')
           [ -n "$TOKEN" ] || { echo "::error::нет токена"; exit 1; }
-          echo "::add-mask::$TOKEN"
-          redact() { sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed"; }
+          mask_value "$TOKEN"
           v="$RUNNER_TEMP/vpcs.json" d="$RUNNER_TEMP/dns.json"
-          vc=$(curl -sS -o "$v" -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "https://vpc.api.cloud.ru/v1/vpcs?project_id=$PROJECT" || echo 000)
-          dc=$(curl -sS -o "$d" -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "https://dns.api.cloud.ru/v1/dnsServers?projectId=$PROJECT&pageSize=100" || echo 000)
+          vc=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -o "$v" -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "https://vpc.api.cloud.ru/v1/vpcs?project_id=$PROJECT" || echo 000)
+          dc=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -o "$d" -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "https://dns.api.cloud.ru/v1/dnsServers?projectId=$PROJECT&pageSize=100" || echo 000)
           echo "vpcs: http $vc, всего $(jq '.vpcs | length' "$v" 2>/dev/null || echo ?), по умолчанию $(jq '[.vpcs[]? | select(.default == true)] | length' "$v" 2>/dev/null || echo ?)"
-          echo "dnsServers: http $dc, ключи $(jq -c 'keys' "$d" 2>/dev/null || echo ?), серверов $(jq '.servers | length' "$d" 2>/dev/null || echo ?)"
-          [ "$dc" = 200 ] || echo "dnsServers: $(jq -c '{code, message}' "$d" 2>/dev/null | redact | cut -c1-200)"
+          echo "dnsServers: http=$dc items=$(jq '.servers | length' "$d" || echo 0)"
           # Одна страница: список длиннее 100 — итог не «нет», а «список не полон».
           [ -z "$(jq -r '.nextPageToken // empty' "$d" 2>/dev/null)" ] || echo "dnsServers: список не полон (есть nextPageToken) — итог ниже — нижняя граница"
-          # По серверу: в VPC ли по умолчанию, состояние, используется ли.
-          jq -r --slurpfile vp "$v" '($vp[0].vpcs // [] | map(select(.default == true) | .id)) as $def
-            | .servers[]? | "сервер: в VPC по умолчанию \(.vpcId as $x | $x != null and ($def | index($x) != null)), state \(.state // "?"), usedIn \(.usedIn // [] | length)"' "$d" 2>/dev/null || true
+          # Сколько серверов используют VPC по умолчанию.
           n=$(jq -r --slurpfile vp "$v" '($vp[0].vpcs // [] | map(select(.default == true) | .id)) as $def | [.servers[]? | select(.vpcId as $x | $x != null and ($def | index($x) != null))] | length' "$d" 2>/dev/null || echo "?")
           echo "ИТОГ п. 25: DNS-серверов в VPC по умолчанию — $n"
           # Решение владельца 30.10 (#597, п. 26): приватные зоны прогонов
-          # (evo-e2e-*) — остались ли после уборки. Печатаются домен (имя
-          # прогона, не ID), state и число связанных VPC.
+          # (evo-e2e-*) — сколько осталось после уборки.
           z="$RUNNER_TEMP/zones.json"
-          zc=$(curl -sS -o "$z" -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "https://dns.api.cloud.ru/v1/privateZones?projectId=$PROJECT&pageSize=100" || echo 000)
+          zc=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -o "$z" -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "https://dns.api.cloud.ru/v1/privateZones?projectId=$PROJECT&pageSize=100" || echo 000)
           echo "privateZones: http $zc, зон $(jq '.zones | length' "$z" 2>/dev/null || echo ?)"
           [ -z "$(jq -r '.nextPageToken // empty' "$z" 2>/dev/null)" ] || echo "privateZones: список не полон (есть nextPageToken)"
-          jq -r '.zones[]? | select((.domain // .name // "") | startswith("evo-e2e-")) | "зона прогона: \(.domain // .name), state \(.state // "?"), linkedVpcIds \(.linkedVpcIds // [] | length)"' "$z" 2>/dev/null || true
           echo "ИТОГ п. 26: приватных зон evo-e2e-* — $(jq '[.zones[]? | select((.domain // .name // "") | startswith("evo-e2e-"))] | length' "$z" 2>/dev/null || echo ?)"
 
       # P49 (BIL-9, F10): цена compute price-calculation против карты evo —
@@ -1437,30 +1364,33 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           set -euo pipefail
-          echo "::add-mask::$PROJECT"
-          redact() { sed -E -f "$GITHUB_WORKSPACE/.github/scripts/redact.sed"; }
+          # Диагностика curl, jq и CLI может содержать значения из ответа.
+          exec 2>/dev/null
+          umask 077
+          . .github/scripts/api_probe.sh
+          mask_value "$PROJECT"
           TOKEN=$(jq -n --arg k "$KEY_ID" --arg s "$SECRET" '{keyId:$k, secret:$s}' |
-            curl -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
+            curl -q --globoff --connect-timeout 5 --max-time 25 -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
               -H 'Content-Type: application/json' --data-binary @- |
             jq -r '.access_token // .accessToken // empty' || true)
           [ -n "$TOKEN" ] || { echo "::error::нет токена"; exit 1; }
-          echo "::add-mask::$TOKEN"
+          mask_value "$TOKEN"
           C=https://compute.api.cloud.ru/api/v1
           P="project_id=$PROJECT"
           go build -o "$RUNNER_TEMP/pricecard" ./.github/scripts/pricecard
 
           echo "== P49 (BIL-9, F10): price-calculation / карта evo"
-          flavors=$(curl -sS -H "Authorization: Bearer $TOKEN" "$C/flavors?limit=100" || true)
-          disks=$(curl -sS -H "Authorization: Bearer $TOKEN" "$C/disk-types?$P" || true)
+          flavors=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$C/flavors?limit=100" || true)
+          disks=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -H "Authorization: Bearer $TOKEN" "$C/disk-types?$P" || true)
           ssd=$(printf '%s' "$disks" | jq -r '[(.items? // .)[] | select((.name // "") | test("ssd"; "i"))][0].id // empty' 2>/dev/null || true)
           # По доле: наименьший cpu, у которого есть flavor этой доли, и до
           # трёх размеров RAM на нём (без GPU и spot).
           picks=$(printf '%s' "$flavors" | jq -c '[.items[]? | select((.gpu // 0) == 0 and (.flavor_type.is_spot // false) == false and .oversubscription != null)] | group_by(.oversubscription)[] | (min_by(.cpu).cpu) as $c | [.[] | select(.cpu == $c)] | unique_by(.ram) | sort_by(.ram)[:3][] | {id, name, cpu, ram, share: .oversubscription}' 2>/dev/null || true)
           one=$(printf '%s' "$picks" | head -1 | jq -r '.id // empty')
-          printf '%s\n' "$ssd" "$(printf '%s' "$picks" | jq -r '.id')" | while read -r id; do [ -z "$id" ] || echo "::add-mask::$id"; done
+          printf '%s\n' "$ssd" "$(printf '%s' "$picks" | jq -r '.id')" | while read -r id; do [ -z "$id" ] || mask_value "$id"; done
           ask() { # тело запроса на stdin → «код<TAB>тело» одной строкой
             local r b
-            r=$(curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary @- -w '\n%{http_code}' "$C/projects/$PROJECT/price-calculation" 2>/dev/null || true)
+            r=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary @- -w '\n%{http_code}' "$C/projects/$PROJECT/price-calculation" 2>/dev/null || true)
             # Пустое тело или не JSON — null: --argjson ниже не должен упасть.
             b=$(printf '%s' "${r%$'\n'*}" | jq -c . 2>/dev/null | head -1 || true)
             printf '%s\t%s' "${r##*$'\n'}" "${b:-null}"
@@ -1480,7 +1410,7 @@ jobs:
                 jq -nc --arg c "$c" --argjson b "$b" '{item: "ssd_1gb", kind: "ssd_gb", http: $c, answer: $b}'
               fi
             fi
-          } | "$RUNNER_TEMP/pricecard" | sed 's/^/p49 /' | redact
+          } | "$RUNNER_TEMP/pricecard" | jq -c '{price_matches: (.api_over_card == 1), ratio_available: (.api_over_card | type == "number")}' | sed 's/^/p49 /' | redact
           [ -n "$one" ] || echo "p49: нет flavor с долей vCPU — расчёт пропущен"
           unset flavors disks picks
 
@@ -1491,7 +1421,7 @@ jobs:
           for prod in "" mk8s managed-kubernetes kubernetes k8s postgresql managed-postgresql dbaas-postgresql postgres; do
             for auth in bearer none; do
               h=(); [ "$auth" = bearer ] && h=(-H "Authorization: Bearer $TOKEN")
-              r=$(curl -sS "${h[@]}" -w '\n%{http_code}' "$K/$prod" 2>/dev/null || true)
+              r=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS "${h[@]}" -w '\n%{http_code}' "$K/$prod" 2>/dev/null || true)
               c=${r##*$'\n'}; b=${r%$'\n'*}
               printf 'p50 %-22s auth=%-6s http=%s %s\n' "${prod:-(список)}" "$auth" "$c" "$(printf '%s' "$b" | json_shape)" | redact
             done
@@ -1504,29 +1434,31 @@ jobs:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: |
           set -euo pipefail
-          echo "::add-mask::$PROJECT"
+          # Диагностика curl, jq и CLI может содержать значения из ответа.
+          exec 2>/dev/null
+          umask 077
+          . .github/scripts/api_probe.sh
+          mask_value "$PROJECT"
           TOKEN=$(jq -n --arg k "$KEY_ID" --arg s "$SECRET" '{keyId:$k, secret:$s}' |
-            curl -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
+            curl -q --globoff --connect-timeout 5 --max-time 25 -sS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
               -H 'Content-Type: application/json' --data-binary @- |
             jq -r '.access_token // .accessToken // empty')
           [ -n "$TOKEN" ] || { echo "::error::нет токена"; exit 1; }
-          echo "::add-mask::$TOKEN"
+          mask_value "$TOKEN"
           NOID=00000000-0000-4000-8000-000000000000
-          bad=0 denied=0
+          bad=0 denied=0 unknown=0
           try() {
             local name=$1 method=$2 url=$3 body=${4:-} c
             if [ -n "$body" ]; then
-              c=$(printf '%s' "$body" | curl -sS -o /dev/null -w '%{http_code}' -X "$method" \
+              c=$(printf '%s' "$body" | curl -q --globoff --connect-timeout 5 --max-time 25 -sS -o /dev/null -w '%{http_code}' -X "$method" \
                 -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary @- "$url" || echo 000)
             else
-              c=$(curl -sS -o /dev/null -w '%{http_code}' -X "$method" -H "Authorization: Bearer $TOKEN" "$url" || echo 000)
+              c=$(curl -q --globoff --connect-timeout 5 --max-time 25 -sS -o /dev/null -w '%{http_code}' -X "$method" -H "Authorization: Bearer $TOKEN" "$url" || echo 000)
             fi
             case $c in
               401|403) verdict="запрещено"; denied=$((denied+1)) ;;
               2??) verdict="РАЗРЕШЕНО"; bad=$((bad+1)) ;;
-              5??) verdict="подозрение: ошибка сервиса после проверки прав?"
-                   echo "::warning::$name: http=$c вместо 403 — права ключа, возможно, шире чтения" ;;
-              *) verdict="не определено (тело или ID проверены раньше прав)" ;;
+              *) verdict="не установлено"; unknown=$((unknown+1)) ;;
             esac
             printf '%-24s %-6s http=%s %s\n' "$name" "$method" "$c" "$verdict"
           }
@@ -1540,5 +1472,29 @@ jobs:
           try vm_delete_noid         DELETE "https://compute.api.cloud.ru/api/v1/vms/$NOID?project_id=$PROJECT"
           try dp_cluster_incomplete  POST   "https://dataplatform.api.cloud.ru/v1/clusters" "$(jq -nc --arg p "$PROJECT" '{projectId:$p, name:"evo-e2e-ro-probe"}')"
           try dp_cluster_delete_noid DELETE "https://dataplatform.api.cloud.ru/v1/clusters/$NOID"
-          echo "запрещено: $denied, разрешено: $bad"
+          echo "запрещено: $denied, разрешено: $bad, не установлено: $unknown"
           [ "$bad" -eq 0 ] || { echo "::error::ключ cloud-readonly может изменять ресурсы — сузьте роли сервисного аккаунта"; exit 1; }
+          [ "$unknown" -eq 0 ] || { echo "::error::проверка прав не завершена"; exit 1; }
+
+
+      - name: Обязательные контракты списков и каталога версий
+        if: ${{ !cancelled() }}
+        env:
+          REQUIRE_NONEMPTY: ${{ inputs.require_nonempty }}
+          KEY_ID: ${{ secrets.CLOUDRU_KEY_ID }}
+          SECRET: ${{ secrets.CLOUDRU_SECRET }}
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          exec 2>/dev/null
+          . .github/scripts/api_probe.sh
+          . .github/scripts/api_probe_contracts.sh
+          mask_value "$PROJECT"
+          TOKEN=$(jq -n --arg k "$KEY_ID" --arg s "$SECRET" '{keyId:$k, secret:$s}' |
+            curl -q --globoff --connect-timeout 5 --max-time 25 -fsS -X POST https://iam.api.cloud.ru/api/v1/auth/token \
+              -H 'Content-Type: application/json' --data-binary @- |
+            jq -ers 'select(length == 1) | .[0] | (.access_token // .accessToken) | strings | select(length > 0)') ||
+            { echo 'iam_token predicate=false'; exit 1; }
+          mask_value "$TOKEN"
+          release_contracts
