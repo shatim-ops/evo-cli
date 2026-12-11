@@ -8,10 +8,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -71,5 +73,164 @@ func TestVMTasksRateLimitedKeepsHint(t *testing.T) {
 	t.Run("without http status", func(t *testing.T) {
 		err := vmTasksError(clierrors.New(clierrors.CodeAPIRateLimited, secret, ""))
 		check(t, err, 0)
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestVMTasksBodyErrorsAndBoundaries(t *testing.T) {
+	const (
+		project = "proj-1"
+		vm      = "00000000-0000-4000-8000-000000000001"
+		maxBody = 4 << 20
+		canary  = "vm-tasks-raw-body-canary"
+	)
+
+	newAdapter := func(rt roundTripFunc) *CloudRuAdapter {
+		adapter := NewCloudRuAdapter(&http.Client{Transport: rt}, "https://compute.example.invalid")
+		adapter.SetToken("test-token")
+		return adapter
+	}
+
+	t.Run("cancel after HTTP 200 headers", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		started := make(chan struct{})
+		adapter := newAdapter(func(r *http.Request) (*http.Response, error) {
+			pr, pw := io.Pipe()
+			go func() {
+				defer pw.Close()
+				_, _ = io.WriteString(pw, `{"items":[`)
+				close(started)
+				<-r.Context().Done()
+				_ = pw.CloseWithError(r.Context().Err())
+			}()
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: pr, Request: r}, nil
+		})
+		go func() {
+			<-started
+			cancel()
+		}()
+		page, err := adapter.VMTasks(ctx, project, vm, 0, 100)
+		if page != nil || !errors.Is(err, context.Canceled) || clierrors.Reason(err) != clierrors.ReasonInterrupted {
+			t.Fatalf("page=%v err=%v reason=%q, want context.Canceled / INTERRUPTED", page, err, clierrors.Reason(err))
+		}
+		if strings.Contains(err.Error(), "unexpected format") {
+			t.Fatalf("canceled body read misclassified as format error: %v", err)
+		}
+	})
+
+	t.Run("deadline exceeded after HTTP 200 headers", func(t *testing.T) {
+		adapter := newAdapter(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(iotest.ErrReader(context.DeadlineExceeded)),
+				Request:    r,
+			}, nil
+		})
+		page, err := adapter.VMTasks(t.Context(), project, vm, 0, 100)
+		if page != nil || !errors.Is(err, context.DeadlineExceeded) || clierrors.Reason(err) != clierrors.CodeAPIUnreachable {
+			t.Fatalf("page=%v err=%v reason=%q, want DeadlineExceeded / API_UNREACHABLE", page, err, clierrors.Reason(err))
+		}
+		if strings.Contains(err.Error(), "unexpected format") {
+			t.Fatalf("deadline body read misclassified as format error: %v", err)
+		}
+	})
+
+	t.Run("transport error after HTTP 200 headers", func(t *testing.T) {
+		adapter := newAdapter(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(io.MultiReader(strings.NewReader(`{"items":[`), iotest.ErrReader(io.ErrUnexpectedEOF))),
+				Request:    r,
+			}, nil
+		})
+		page, err := adapter.VMTasks(t.Context(), project, vm, 0, 100)
+		if page != nil || clierrors.Reason(err) != clierrors.CodeAPIUnreachable || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("page=%v err=%v reason=%q, want API_UNREACHABLE wrapping ErrUnexpectedEOF", page, err, clierrors.Reason(err))
+		}
+		if strings.Contains(err.Error(), "unexpected format") {
+			t.Fatalf("transport body read misclassified as format error: %v", err)
+		}
+	})
+
+	t.Run("exact 4 MiB body succeeds", func(t *testing.T) {
+		prefix := `{"items":[],"total":0}`
+		exact := prefix + strings.Repeat(" ", maxBody-len(prefix))
+		if len(exact) != maxBody {
+			t.Fatalf("len=%d, want %d", len(exact), maxBody)
+		}
+		adapter := newAdapter(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(exact)),
+				Request:    r,
+			}, nil
+		})
+		page, err := adapter.VMTasks(t.Context(), project, vm, 0, 100)
+		if err != nil || page == nil || page.Total == nil || *page.Total != 0 || len(page.Items) != 0 {
+			t.Fatalf("page=%+v err=%v, want empty valid page", page, err)
+		}
+	})
+
+	t.Run("4 MiB + 1 byte fails without claiming complete", func(t *testing.T) {
+		prefix := `{"items":[],"total":0}`
+		oversized := prefix + strings.Repeat(" ", maxBody-len(prefix)+1)
+		if len(oversized) != maxBody+1 {
+			t.Fatalf("len=%d, want %d", len(oversized), maxBody+1)
+		}
+		adapter := newAdapter(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(oversized)),
+				Request:    r,
+			}, nil
+		})
+		page, err := adapter.VMTasks(t.Context(), project, vm, 0, 100)
+		if page != nil || err == nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+			t.Fatalf("page=%v err=%v reason=%q, want API_ERROR", page, err, clierrors.Reason(err))
+		}
+		if !strings.Contains(err.Error(), "4 MiB") && !strings.Contains(err.Error(), "4 МиБ") {
+			t.Fatalf("oversized error did not mention 4 MiB limit: %v", err)
+		}
+	})
+
+	t.Run("invalid JSON fails as unexpected format without leaking body", func(t *testing.T) {
+		adapter := newAdapter(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("<html>" + canary + "</html>")),
+				Request:    r,
+			}, nil
+		})
+		page, err := adapter.VMTasks(t.Context(), project, vm, 0, 100)
+		if page != nil || err == nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+			t.Fatalf("page=%v err=%v reason=%q, want API_ERROR", page, err, clierrors.Reason(err))
+		}
+		if strings.Contains(err.Error(), canary) {
+			t.Fatalf("invalid JSON error leaked body canary: %v", err)
+		}
+	})
+
+	t.Run("HTTP 206 partial content rejected", func(t *testing.T) {
+		adapter := newAdapter(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusPartialContent,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"items":[],"total":0}`)),
+				Request:    r,
+			}, nil
+		})
+		page, err := adapter.VMTasks(t.Context(), project, vm, 0, 100)
+		if page != nil || err == nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+			t.Fatalf("page=%v err=%v reason=%q, want API_ERROR", page, err, clierrors.Reason(err))
+		}
 	})
 }

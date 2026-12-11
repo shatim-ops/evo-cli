@@ -169,9 +169,14 @@ func (s *Registry) handleVMHistory(ctx context.Context, args map[string]any) (st
 	if !isUUID(vm) {
 		return usageT("vm_id must be a VM UUID", "vm_id должен быть UUID ВМ"), true
 	}
-	eng, err := s.authedEngine(ctx, nil)
+	readCtx, cancel := callCtx(ctx)
+	defer cancel()
+	if err := readCtx.Err(); err != nil {
+		return errResult(vmHistoryCtxErr(ctx, readCtx, err)), true
+	}
+	eng, err := s.authedEngine(readCtx, nil)
 	if err != nil {
-		return errResult(err), true
+		return errResult(vmHistoryCtxErr(ctx, readCtx, err)), true
 	}
 	api, ok := eng.Cloud.(provision.VMTaskReader)
 	if !ok {
@@ -195,10 +200,13 @@ func (s *Registry) handleVMHistory(ctx context.Context, args map[string]any) (st
 		return errAnswer(err, out), true
 	}
 	for range maxPages {
+		if err := readCtx.Err(); err != nil {
+			return failed(vmHistoryCtxErr(ctx, readCtx, err))
+		}
 		offset := len(rows)
-		p, err := api.VMTasks(ctx, eng.Config.ProjectID, vm, offset, pageSize)
+		p, err := api.VMTasks(readCtx, eng.Config.ProjectID, vm, offset, pageSize)
 		if err != nil {
-			return failed(err)
+			return failed(vmHistoryCtxErr(ctx, readCtx, err))
 		}
 		if !validTaskPage(p, offset, pageSize, total) {
 			return failed(clierrors.New(clierrors.CodeAPIError, i18n.T("Inconsistent Compute Tasks pagination.", "Нарушена последовательность страниц задач Compute."), ""))
@@ -221,6 +229,21 @@ func (s *Registry) handleVMHistory(ctx context.Context, args map[string]any) (st
 		}
 	}
 	return failed(clierrors.New(clierrors.CodeAPIError, i18n.T("Compute Tasks page limit reached.", "Достигнут предел числа страниц задач Compute."), ""))
+}
+
+func vmHistoryCtxErr(caller, read context.Context, err error) error {
+	if callerErr := caller.Err(); callerErr != nil {
+		return callerErr
+	}
+	if errors.Is(err, context.DeadlineExceeded) && errors.Is(read.Err(), context.DeadlineExceeded) {
+		return clierrors.Wrap(
+			clierrors.CodeAPIUnreachable,
+			i18n.T("Compute Tasks history exceeded the call time budget.", "Чтение истории задач Compute превысило лимит времени вызова."),
+			"",
+			context.DeadlineExceeded,
+		)
+	}
+	return err
 }
 
 func validTaskPage(p *provision.VMTaskPage, offset, requested, previousTotal int) bool {

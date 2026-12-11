@@ -7,6 +7,7 @@ package provision
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -55,10 +56,50 @@ func (a *CloudRuAdapter) VMTasks(ctx context.Context, project, vm string, offset
 		return nil, vmTasksError(err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Range") != "" {
+		return nil, clierrors.New(clierrors.CodeAPIError, hintUnexpectedFormat(), "")
+	}
 	var page VMTaskPage
 	const maxBytes = 4 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil || len(data) > maxBytes || json.Unmarshal(data, &page) != nil {
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				return nil, clierrors.Wrap(
+					clierrors.CodeAPIUnreachable,
+					i18n.T("Timed out reading the Compute Tasks page.", "Истекло время ожидания при чтении страницы задач Compute."),
+					i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите"),
+					ctxErr,
+				)
+			}
+			return nil, ctxErr
+		}
+		if errors.Is(err, context.Canceled) {
+			return nil, context.Canceled
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, clierrors.Wrap(
+				clierrors.CodeAPIUnreachable,
+				i18n.T("Timed out reading the Compute Tasks page.", "Истекло время ожидания при чтении страницы задач Compute."),
+				i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите"),
+				err,
+			)
+		}
+		return nil, clierrors.Wrap(
+			clierrors.CodeAPIUnreachable,
+			i18n.T("Could not read the Compute Tasks response body.", "Не удалось прочитать тело ответа задач Compute."),
+			clierrors.NetworkHint(err, i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите")),
+			err,
+		)
+	}
+	if len(data) > maxBytes {
+		return nil, clierrors.New(
+			clierrors.CodeAPIError,
+			i18n.T("Compute Tasks page exceeded the 4 MiB response limit.", "Страница задач Compute превысила ограничение размера ответа 4 МиБ."),
+			"",
+		)
+	}
+	if err := json.Unmarshal(data, &page); err != nil {
 		return nil, clierrors.New(clierrors.CodeAPIError, hintUnexpectedFormat(), "")
 	}
 	return &page, nil
