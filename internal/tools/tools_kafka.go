@@ -567,7 +567,7 @@ func cliOpHintRU(svc, opID string) string {
 	if q, ok := shellQuoteCLI(opID); ok {
 		return "Ход: evo " + svc + " operation " + q
 	}
-	return fmt.Sprintf("Ход: операция %s (ID содержит непечатаемые символы — найдите кластер через evo %s list или в консоли Cloud.ru)", quoteCloud(opID), svc)
+	return fmt.Sprintf("Ход: операция %s (ID содержит небезопасные для команды символы — найдите кластер через evo %s list или в консоли Cloud.ru)", quoteCloud(opID), svc)
 }
 
 // clusterReadRU is the read of a new cluster of service svc (kafka, redis)
@@ -581,5 +581,5 @@ func clusterReadRU(svc, id string) string {
 	if q, ok := shellQuoteCLI(id); ok {
 		return "затем evo " + svc + " get " + q
 	}
-	return fmt.Sprintf("ID кластера %s содержит непечатаемые символы — найдите его через evo %s list или в консоли Cloud.ru", quoteCloud(id), svc)
+	return fmt.Sprintf("ID кластера %s содержит небезопасные для команды символы — найдите его через evo %s list или в консоли Cloud.ru", quoteCloud(id), svc)
 }

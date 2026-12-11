@@ -381,7 +381,8 @@ class CreateAnswer(unittest.TestCase):
     def test_wrapped_leaf_object_with_read_id_is_named(self):
         # A response with both parent and created objects names what it made
         # when evo explicitly reads <leaf>.id (e.g. POST /v2/version reading version.id)
-        # and the schema types <leaf>.id as a scalar id (integer or string).
+        # and every branch of the schema types <leaf>.id as a non-null integer
+        # matching receipt.Number("version.id").
         self.requests = [{"method": "POST", "path": "/v1/version", "creates": ["thing_create"], "body": ["name"], "reads": ["version.id"]}]
         rc, lines = self.run_check()
         self.assertEqual(rc, 0, lines)
@@ -393,17 +394,25 @@ class CreateAnswer(unittest.TestCase):
         self.assertEqual(len(lines), 1, lines)
 
     def test_wrapped_leaf_object_id_schema_types(self):
-        # Only compatible scalar types (integer, string) satisfy <leaf>.id;
-        # object, boolean and array must fail with create-answer-no-id.
+        # Only non-null integer satisfies <leaf>.id (matching receipt.Number);
+        # string, number, object, boolean, array and nullable integer must fail.
         self.requests = [{"method": "POST", "path": "/v1/version", "creates": ["thing_create"], "body": ["name"], "reads": ["version.id"]}]
         spec_path = os.path.join(self.dir, "specs", "svc", "api.yaml")
         cases = [
             ("{type: integer}", 0),
-            ("{type: string}", 0),
+            ("{type: integer, format: int32}", 0),
+            ("{type: string}", 1),
+            ("{type: number}", 1),
             ("{type: object}", 1),
             ("{type: object, properties: {value: {type: string}}}", 1),
             ("{type: boolean}", 1),
             ("{type: array, items: {type: integer}}", 1),
+            ("{type: integer, nullable: true}", 1),
+            ('{type: [integer, "null"]}', 1),
+            ("{oneOf: [{type: integer}, {type: boolean}]}", 1),
+            ("{oneOf: [{type: boolean}, {type: integer}]}", 1),
+            ("{oneOf: [{type: integer}, {type: string}]}", 1),
+            ("{oneOf: [{type: integer, format: int32}, {type: integer, format: int64}]}", 0),
         ]
         for id_schema, want_rc in cases:
             with self.subTest(id_schema=id_schema):
@@ -416,6 +425,42 @@ class CreateAnswer(unittest.TestCase):
                     self.assertEqual(lines, [], id_schema)
                 else:
                     self.assertEqual(len(lines), 1, (id_schema, lines))
+                    self.assertIn("create-answer-no-id", lines[0])
+
+    def test_wrapped_leaf_object_composite_variants_order_independent(self):
+        # Mixed oneOf/anyOf at root or nested object must fail regardless of branch order;
+        # a nullable wrapper object or missing branch must also fail.
+        self.requests = [{"method": "POST", "path": "/v1/version", "creates": ["thing_create"], "body": ["name"], "reads": ["version.id"]}]
+        spec_path = os.path.join(self.dir, "specs", "svc", "api.yaml")
+        base_schema = "{type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer}}}}}"
+        br_int = "{type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer}}}}}"
+        br_bool = "{type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: boolean}}}}}"
+        br_str = "{type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: string}}}}}"
+        br_no_ver = "{type: object, properties: {parent: {type: object, properties: {id: {type: string}}}}}"
+        cases = [
+            ("root_oneOf_int_then_bool", f"{{oneOf: [{br_int}, {br_bool}]}}", 1),
+            ("root_oneOf_bool_then_int", f"{{oneOf: [{br_bool}, {br_int}]}}", 1),
+            ("root_oneOf_int_then_str", f"{{oneOf: [{br_int}, {br_str}]}}", 1),
+            ("root_oneOf_str_then_int", f"{{oneOf: [{br_str}, {br_int}]}}", 1),
+            ("root_oneOf_missing_version", f"{{oneOf: [{br_int}, {br_no_ver}]}}", 1),
+            ("root_anyOf_int_then_bool", f"{{anyOf: [{br_int}, {br_bool}]}}", 1),
+            ("root_oneOf_all_int", f"{{oneOf: [{br_int}, {br_int}]}}", 0),
+            ("nested_version_oneOf_int_then_bool", "{type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, version: {oneOf: [{type: object, properties: {id: {type: integer}}}, {type: object, properties: {id: {type: boolean}}}]}}}", 1),
+            ("nested_version_oneOf_bool_then_int", "{type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, version: {oneOf: [{type: object, properties: {id: {type: boolean}}}, {type: object, properties: {id: {type: integer}}}]}}}", 1),
+            ("nullable_version_object", "{type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, version: {type: object, nullable: true, properties: {id: {type: integer}}}}}", 1),
+        ]
+        for label, resp_schema, want_rc in cases:
+            with self.subTest(label=label):
+                spec = CREATE_SPEC.replace(base_schema, resp_schema)
+                self.assertNotEqual(spec, CREATE_SPEC, label)
+                with open(spec_path, "w") as f:
+                    f.write(spec)
+                rc, lines = self.run_check()
+                self.assertEqual(rc, want_rc, (label, lines))
+                if want_rc == 0:
+                    self.assertEqual(lines, [], label)
+                else:
+                    self.assertEqual(len(lines), 1, (label, lines))
                     self.assertIn("create-answer-no-id", lines[0])
 
 

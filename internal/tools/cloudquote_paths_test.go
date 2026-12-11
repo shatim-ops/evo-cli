@@ -61,7 +61,7 @@ func TestDestroy_AmbiguousNameQuotesZoneAndIDInError(t *testing.T) {
 					t.Errorf("%s error = %q, want %q", lang, errMsg, want)
 				}
 			}
-			// Structured candidates keep raw cloud values.
+			// Structured candidates keep raw cloud values and must be marked in _untrusted.
 			cands, _ := m["candidates"].([]any)
 			if len(cands) != 2 {
 				t.Fatalf("candidates = %v, want 2", m["candidates"])
@@ -70,6 +70,10 @@ func TestDestroy_AmbiguousNameQuotesZoneAndIDInError(t *testing.T) {
 			c1, _ := cands[1].(map[string]any)
 			if c0["zone"] != zoneName || c1["zone"] != zoneID {
 				t.Errorf("candidates did not preserve raw zones: %v", cands)
+			}
+			untrusted := stringList(m["_untrusted"])
+			if !slices.Contains(untrusted, "candidates") {
+				t.Errorf("%s _untrusted = %v, want \"candidates\"", lang, untrusted)
 			}
 		})
 	}
@@ -221,7 +225,7 @@ func (c *openLeftNamedCloud) ListVMsInProject(context.Context, string) ([]*provi
 }
 
 func (c *openLeftNamedCloud) ListInterfaces(context.Context, string) ([]*provision.Interface, error) {
-	groups := []provision.InterfaceGroup{{ID: "sg-1", Name: "SSH-access_ru.AZ-1"}}
+	groups := []provision.InterfaceGroup{{ID: openLeftSG, Name: "SSH-access_ru.AZ-1"}}
 	return []*provision.Interface{
 		{ID: "if-1", VM: &provision.InterfaceVM{ID: c.vm.ID, Name: c.vm.Name}, SecurityGroups: groups},
 		{ID: "if-2", VM: &provision.InterfaceVM{ID: "0000a1a1-0000-4000-8000-000000000002", Name: "db"}, SecurityGroups: groups},
@@ -340,6 +344,69 @@ func TestDestroyPreview_OpenToInternetLeftNotSplitByVMNameAndEscapesFIP(t *testi
 			}
 			if !strings.Contains(fipLine, quoteCloud(fipID)) {
 				t.Errorf("%s floating_ip = %q, want quoted FIP ID %q", tc.lang, fipLine, quoteCloud(fipID))
+			}
+		})
+	}
+}
+
+func TestDestroyPreview_TargetedQuotesKeptForDeploymentID(t *testing.T) {
+	const (
+		vmID    = "0000a1a1-0000-4000-8000-0000000000a1"
+		sgID    = "0000a1a1-0000-4000-8000-0000000000c1"
+		otherID = "dep-other\nfake-dep\r\x1b[31m\u202e"
+	)
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			t.Cleanup(func() { i18n.SetLang(i18n.EN) })
+
+			cloud := &previewCloud{vms: []*provision.VM{
+				{ID: vmID, Name: "web", Status: "active", AvailabilityZone: &provision.ZoneRef{ID: "z-1", Name: "ru.AZ-1"}},
+			}}
+			r, dir := targetRegistry(t, cloud)
+			sf := &state.File{Version: 1}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:              vmID,
+				VMID:            vmID,
+				VMName:          "web",
+				ProjectID:       "p",
+				Status:          "running",
+				SecurityGroupID: sgID,
+				OpenedRules: []state.SGRule{
+					{ID: "rule-443", SecurityGroupID: sgID, Port: "443/tcp"},
+				},
+			})
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:                 otherID,
+				VMID:               "0000a1a1-0000-4000-8000-0000000000a2",
+				ProjectID:          "p",
+				Status:             "running",
+				SecurityGroupID:    sgID,
+				SecurityGroupPorts: []string{"443/tcp"},
+			})
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			m, text, _ := callNamed(t, r, "destroy", map[string]any{"vm_id": vmID})
+			if m["status"] != "confirmation_required" {
+				t.Fatalf("%s destroy preview: want confirmation_required, got %s", lang, text)
+			}
+			if cloud.deletes != 0 {
+				t.Fatalf("DELETE called before confirmation: %d", cloud.deletes)
+			}
+			ports, _ := m["port_rules"].([]any)
+			if len(ports) == 0 {
+				t.Fatalf("%s port_rules missing: %s", lang, text)
+			}
+			line, _ := ports[0].(string)
+			for _, raw := range []string{"\n", "\r", "\x1b", "\u202e"} {
+				if strings.Contains(line, raw) {
+					t.Errorf("%s port_rules line contains raw %q: %q", lang, raw, line)
+				}
+			}
+			if !strings.Contains(line, quoteCloud(otherID)) {
+				t.Errorf("%s port_rules = %q, want quoted KeptFor ID %q", lang, line, quoteCloud(otherID))
 			}
 		})
 	}

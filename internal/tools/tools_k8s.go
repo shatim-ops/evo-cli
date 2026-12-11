@@ -384,7 +384,7 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 			}
 			return lostCreate(ctx, "k8s_create", list, i18n.T("Kubernetes cluster", "кластер Kubernetes"), name, nil, "k8s_get cluster_id", err)
 		}
-		ruNote := fmt.Sprintf("Кластер %s создаётся (асинхронно, около 10 мин). ID кластера содержит непечатаемые символы, поэтому готовая команда не подставлена — найдите его через evo k8s list или в консоли Cloud.ru, дождитесь статуса running и затем получите kubeconfig.", quoteCloud(op.ResourceID))
+		ruNote := fmt.Sprintf("Кластер %s создаётся (асинхронно, около 10 мин). ID кластера содержит небезопасные для команды символы, поэтому готовая команда не подставлена — найдите его через evo k8s list или в консоли Cloud.ru, дождитесь статуса running и затем получите kubeconfig.", quoteCloud(op.ResourceID))
 		if q, ok := shellQuoteCLI(op.ResourceID); ok {
 			ruNote = fmt.Sprintf("Кластер создаётся (асинхронно, около 10 мин). Проверяйте evo k8s get %[1]s, пока статус не станет running, затем — evo k8s kubeconfig %[1]s.", q)
 		}

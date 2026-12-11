@@ -70,9 +70,9 @@ func (e *Engine) vmStopped(ctx context.Context, rec *state.DeploymentRecord, cod
 	if vmTransitStates[vm.Status] {
 		return vm.Status, nil
 	}
-	hint := i18n.Tf("Start VM %s by finding it in evo vm list or the Cloud.ru console (MCP: vm_start with vm_id; its ID contains non-printable characters, so no copyable command is shown), then repeat. The VM, its disks and this record are intact: nothing here needs a delete.",
-		"Запустите ВМ %s, найдя её в evo vm list или консоли Cloud.ru (MCP: vm_start с vm_id; ID содержит непечатаемые символы, поэтому готовая команда не подставлена), и повторите. ВМ, её диски и эта запись целы: удалять здесь нечего.", strconv.Quote(rec.VMID))
-	if q, ok := shellQuoteCLI(rec.VMID); ok {
+	hint := i18n.Tf("Start VM %s by finding it in evo vm list or the Cloud.ru console (MCP: vm_start with vm_id; its ID contains characters unsafe for a shell command, so no copyable command is shown), then repeat. The VM, its disks and this record are intact: nothing here needs a delete.",
+		"Запустите ВМ %s, найдя её в evo vm list или консоли Cloud.ru (MCP: vm_start с vm_id; ID содержит небезопасные для команды символы, поэтому готовая команда не подставлена), и повторите. ВМ, её диски и эта запись целы: удалять здесь нечего.", strconv.Quote(rec.VMID))
+	if q, ok := ShellQuoteCLI(rec.VMID); ok {
 		hint = i18n.Tf("Start it: evo vm start %s (MCP: vm_start with vm_id; a VM that is stopping is waited for first), then repeat. The VM, its disks and this record are intact: nothing here needs a delete.",
 			"Запустите её: evo vm start %s (MCP: vm_start с vm_id; ВМ, которая останавливается, он сначала дождётся) и повторите. ВМ, её диски и эта запись целы: удалять здесь нечего.", q)
 	}
@@ -111,9 +111,9 @@ func inTransit(err error, rec *state.DeploymentRecord, transit string) error {
 		clerrors.ExitCode(err) == clerrors.ExitInterrupted {
 		return err
 	}
-	hint := i18n.Tf("Wait until VM %s shows running in evo vm list or the Cloud.ru console (MCP: vm_get with vm_id; its ID contains non-printable characters, so no copyable command is shown), then repeat. The VM, its disks and this record are intact: nothing here needs a delete.",
-		"Дождитесь, пока ВМ %s покажет running в evo vm list или консоли Cloud.ru (MCP: vm_get с vm_id; ID содержит непечатаемые символы, поэтому готовая команда не подставлена), и повторите. ВМ, её диски и эта запись целы: удалять здесь нечего.", strconv.Quote(rec.VMID))
-	if q, ok := shellQuoteCLI(rec.VMID); ok {
+	hint := i18n.Tf("Wait until VM %s shows running in evo vm list or the Cloud.ru console (MCP: vm_get with vm_id; its ID contains characters unsafe for a shell command, so no copyable command is shown), then repeat. The VM, its disks and this record are intact: nothing here needs a delete.",
+		"Дождитесь, пока ВМ %s покажет running в evo vm list или консоли Cloud.ru (MCP: vm_get с vm_id; ID содержит небезопасные для команды символы, поэтому готовая команда не подставлена), и повторите. ВМ, её диски и эта запись целы: удалять здесь нечего.", strconv.Quote(rec.VMID))
+	if q, ok := ShellQuoteCLI(rec.VMID); ok {
 		hint = i18n.Tf("Wait until evo vm get %s shows running (MCP: vm_get with vm_id), then repeat. The VM, its disks and this record are intact: nothing here needs a delete.",
 			"Дождитесь, пока evo vm get %s покажет running (MCP: vm_get с vm_id), и повторите. ВМ, её диски и эта запись целы: удалять здесь нечего.", q)
 	}

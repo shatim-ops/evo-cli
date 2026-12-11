@@ -960,12 +960,12 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 			created := i18n.T("nothing was created", "ничего не создано")
 			if relErr != nil {
 				// Not "nothing": the address stays billed (break r3a R3A-2).
-				if q, ok := shellQuoteCLI(bootFIP.ID); ok {
+				if q, ok := ShellQuoteCLI(bootFIP.ID); ok {
 					created = i18n.Tf("the VM was not created, but floating IP %s (%s) is left and billed: release it with evo vpc fip-release %s; a later deploy of this directory reuses it",
-						"ВМ не создана, но floating IP %s (%s) остался и тарифицируется: освободите его (evo vpc fip-release %s); следующий deploy этого каталога использует его", bootFIP.IPAddress, strconv.Quote(bootFIP.ID), q)
+						"ВМ не создана, но floating IP %s (%s) остался и тарифицируется: освободите его (evo vpc fip-release %s); следующий deploy этого каталога использует его", PreviewText(bootFIP.IPAddress), strconv.Quote(bootFIP.ID), q)
 				} else {
-					created = i18n.Tf("the VM was not created, but floating IP %s (%s) is left and billed: its ID contains non-printable characters, so no copyable command is shown — find it in evo vpc fip-list or the Cloud.ru console and release it; a later deploy of this directory reuses it",
-						"ВМ не создана, но floating IP %s (%s) остался и тарифицируется: ID содержит непечатаемые символы, поэтому готовая команда не подставлена — найдите адрес в evo vpc fip-list или консоли Cloud.ru и освободите его; следующий deploy этого каталога использует его", bootFIP.IPAddress, strconv.Quote(bootFIP.ID))
+					created = i18n.Tf("the VM was not created, but floating IP %s (%s) is left and billed: its ID contains characters unsafe for a shell command, so no copyable command is shown — find it in evo vpc fips or the Cloud.ru console and release it; a later deploy of this directory reuses it",
+						"ВМ не создана, но floating IP %s (%s) остался и тарифицируется: ID содержит небезопасные для команды символы, поэтому готовая команда не подставлена — найдите адрес в evo vpc fips или консоли Cloud.ru и освободите его; следующий deploy этого каталога использует его", PreviewText(bootFIP.IPAddress), strconv.Quote(bootFIP.ID))
 				}
 			}
 			return state.DeploymentRecord{}, clerrors.Wrap(clerrors.CodeConfigInvalid,

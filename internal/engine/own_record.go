@@ -105,8 +105,8 @@ func AdoptedVM(rec state.DeploymentRecord, vm *provision.VM) error {
 	if vm == nil || !madeBeforeRecord(rec, vm.CreatedAt) {
 		return nil
 	}
-	ruHint := fmt.Sprintf("Спросите человека, чья это ВМ: ID %s содержит непечатаемые символы, поэтому готовая команда не подставлена — найдите её через evo vm list или в консоли Cloud.ru и удалите по точному ID; после этого destroy уберёт запись; если нет — не трогайте её.", strconv.Quote(rec.VMID))
-	if q, ok := shellQuoteCLI(rec.VMID); ok {
+	ruHint := fmt.Sprintf("Спросите человека, чья это ВМ: ID %s содержит небезопасные для команды символы, поэтому готовая команда не подставлена — найдите её через evo vm list или в консоли Cloud.ru и удалите по точному ID; после этого destroy уберёт запись; если нет — не трогайте её.", strconv.Quote(rec.VMID))
+	if q, ok := ShellQuoteCLI(rec.VMID); ok {
 		ruHint = fmt.Sprintf("Спросите человека, чья это ВМ: если его и больше не нужна, он удаляет её по id (evo vm delete %s), после этого destroy уберёт запись; если нет — не трогайте её.", q)
 	}
 	return clerrors.New(clerrors.CodeUsage,

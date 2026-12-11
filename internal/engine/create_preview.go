@@ -681,39 +681,36 @@ func isUUID(s string) bool {
 	return true
 }
 
-// shellQuoteCLI returns s single-quoted for safe copy-paste into a POSIX shell
-// when s is a non-empty, valid UTF-8, single-line printable value (so the shell
-// passes s verbatim without expansion or loss). Otherwise it returns ("", false),
+// ShellQuoteCLI returns s wrapped in single quotes for safe copy-paste into
+// POSIX shells and PowerShell when s is a non-empty, valid UTF-8, single-line
+// printable value containing no ASCII or typographic single quotes (since POSIX
+// and PowerShell escape single quotes differently). Otherwise it returns ("", false),
 // signaling callers to show a diagnostic representation and a safe target
-// selection path instead of a broken copyable command.
-func shellQuoteCLI(s string) (string, bool) {
+// selection path instead of an unsafe or shell-specific command.
+func ShellQuoteCLI(s string) (string, bool) {
 	if s == "" || !utf8.ValidString(s) {
 		return "", false
 	}
-	var b strings.Builder
-	b.Grow(len(s) + 2)
-	b.WriteByte('\'')
 	for _, r := range s {
 		if r == utf8.RuneError || !strconv.IsPrint(r) || unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) {
 			return "", false
 		}
-		if r == '\'' {
-			b.WriteString(`'\''`)
-			continue
+		// Reject ASCII and PowerShell smart single-quote delimiters so the
+		// single-quoted argument stays verbatim in both POSIX sh/zsh and PowerShell.
+		if r == '\'' || r == '\u2018' || r == '\u2019' || r == '\u201a' || r == '\u201b' {
+			return "", false
 		}
-		b.WriteRune(r)
 	}
-	b.WriteByte('\'')
-	return b.String(), true
+	return "'" + s + "'", true
 }
 
 func vmGetTimeoutHint(id string) string {
-	if q, ok := shellQuoteCLI(id); ok {
+	if q, ok := ShellQuoteCLI(id); ok {
 		return i18n.Tf("Check the VM with evo vm get %s or in the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
 			"Проверьте ВМ: evo vm get %s или консоль Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", q)
 	}
-	return i18n.Tf("VM ID %s contains non-printable characters, so no copyable command is shown: find the VM in evo vm list or the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
-		"ID ВМ %s содержит непечатаемые символы, поэтому готовая команда не подставлена: найдите ВМ через evo vm list или в консоли Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", strconv.Quote(id))
+	return i18n.Tf("VM ID %s contains characters unsafe for a shell command, so no copyable command is shown: find the VM in evo vm list or the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
+		"ID ВМ %s содержит небезопасные для команды символы, поэтому готовая команда не подставлена: найдите ВМ через evo vm list или в консоли Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", strconv.Quote(id))
 }
 
 func contains(list []string, s string) bool {

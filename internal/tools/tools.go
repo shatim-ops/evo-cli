@@ -3041,7 +3041,7 @@ func vmDeleteHintRU(id string) string {
 	if q, ok := shellQuoteCLI(id); ok {
 		return "удалить ВМ (evo vm delete " + q + ")"
 	}
-	return "удалить ВМ (ID содержит непечатаемые символы — найдите ВМ через evo vm list или в консоли Cloud.ru)"
+	return "удалить ВМ (ID содержит небезопасные для команды символы — найдите ВМ через evo vm list или в консоли Cloud.ru)"
 }
 
 // vmLeftNote is the next step for the person at the CLI (Caller.Progress)
@@ -4263,7 +4263,7 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	for _, p := range rules {
 		if p.KeptFor != "" {
 			ports = append(ports, i18n.Tf("keep port %s in security group %s (still needed by deployment %s)",
-				"сохранить порт %s в группе безопасности %s (он ещё нужен развёртыванию %s)", sgrules.Label(p.Rule.Port), quoteCloud(p.Rule.SecurityGroupID), p.KeptFor))
+				"сохранить порт %s в группе безопасности %s (он ещё нужен развёртыванию %s)", sgrules.Label(p.Rule.Port), quoteCloud(p.Rule.SecurityGroupID), quoteCloud(p.KeptFor)))
 			continue
 		}
 		line := i18n.Tf("delete rule %s (port %s) in security group %s", "удалить правило %s (порт %s) в группе безопасности %s", quoteCloud(p.Rule.ID), sgrules.Label(p.Rule.Port), quoteCloud(p.Rule.SecurityGroupID))

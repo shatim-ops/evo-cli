@@ -53,7 +53,7 @@ func TestD13_TargetedDestroyPortRulesInHumanPreview(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{`delete rule "rule-80" (port 80) in security group "` + sg + `"`,
-		`keep port 443 in security group "` + sg + `" (still needed by deployment other)`}
+		`keep port 443 in security group "` + sg + `" (still needed by deployment "other")`}
 	server := parityServers(t).stdio
 	deploy := stdioDetails(t, server, "deploy", map[string]any{})
 	ports, ok := deploy["port_rules"].(map[string]any)

@@ -911,6 +911,12 @@ func (e *Engine) projectOf(rec *state.DeploymentRecord) string {
 }
 
 func fipLabel(ip, id string) string {
+	if ip != "" {
+		ip = PreviewText(ip)
+	}
+	if id != "" {
+		id = strconv.Quote(id)
+	}
 	if ip == "" || id == "" {
 		return ip + id
 	}

@@ -126,6 +126,29 @@ func TestWaits_TheStateTheyNameIsCleaned(t *testing.T) {
 			t.Errorf("%q goes out: %q", c, buf.String())
 		}
 	})
+	t.Run("VM gone quotes hostile multiline status", func(t *testing.T) {
+		const hostile = "stopping\ncustom-untrusted-payload-42"
+		polls := 0
+		cloud := &mockCloudAPI{getVMFn: func(_ context.Context, id string) (*provision.VM, error) {
+			polls++
+			if polls > 1 {
+				return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
+			}
+			return &provision.VM{ID: id, Status: hostile}, nil
+		}}
+		e, buf := newEngine(cloud)
+		gone, lastStatus := e.waitVMGone(context.Background(), "vm-1")
+		if !gone || lastStatus != hostile {
+			t.Fatalf("waitVMGone = (%v, %q), want (true, %q)", gone, lastStatus, hostile)
+		}
+		out := buf.String()
+		if !strings.Contains(out, `"stopping\ncustom-untrusted-payload-42"`) {
+			t.Errorf("waitVMGone progress must quote hostile status, got: %q", out)
+		}
+		if strings.Contains(out, "stopping custom-untrusted-payload-42") {
+			t.Errorf("waitVMGone leaked unquoted status: %q", out)
+		}
+	})
 	t.Run("boot FIP settles", func(t *testing.T) {
 		e, buf := newEngine(&fipStatesCloud{mockCloudAPI: &mockCloudAPI{}, states: []string{dirtyState, "available"}})
 		e.settledBootFIP(context.Background(), &provision.FloatingIP{ID: "fip-1", IPAddress: "203.0.113.7", State: dirtyState}, "p")

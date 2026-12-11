@@ -81,11 +81,11 @@ func (e *Engine) withNames(ctx context.Context, rec state.DeploymentRecord, vm *
 func named(name, id string) string {
 	switch {
 	case name == "":
-		return id
+		return PreviewText(id)
 	case id == "" || id == name:
-		return name
+		return PreviewText(name)
 	}
-	return name + " (" + id + ")"
+	return PreviewText(name) + " (" + PreviewText(id) + ")"
 }
 
 // vmText is a deployment's VM for people: «evo-web (a1b2c3d4-…)».

@@ -28,7 +28,12 @@ func TestShellQuoteCLI(t *testing.T) {
 		{"id;seg", "'id;seg'", true},
 		{"$(token)", "'$(token)'", true},
 		{"`token`", "'`token`'", true},
-		{"a'$(token);b", `'a'\''$(token);b'`, true},
+		{"кластер 1", "'кластер 1'", true},
+		{"a'$(token);b", "", false},
+		{"a\u2018b", "", false},
+		{"a\u2019b", "", false},
+		{"a\u201ab", "", false},
+		{"a\u201bb", "", false},
 		{"cl-1\nline-2", "", false},
 		{"cl-1\rline-2", "", false},
 		{"cl-1\x1b[31m", "", false},
@@ -47,7 +52,8 @@ func TestShellQuoteCLI(t *testing.T) {
 func TestProvision_RU_CLIHintsSingleQuoteShellMetacharacters(t *testing.T) {
 	const (
 		validUUID  = "00000000-0000-4000-8000-000000000001"
-		specialID  = "a'$(token);b"
+		specialID  = "id;$(token)"
+		quoteID    = "a'$(token);b"
 		nonPrintID = "vm-1\nline-2\r\x1b[31m"
 	)
 
@@ -62,7 +68,7 @@ func TestProvision_RU_CLIHintsSingleQuoteShellMetacharacters(t *testing.T) {
 		{"timeout", "creating", 15 * time.Millisecond},
 		{"failed_state", "error", time.Second},
 	} {
-		for _, id := range []string{validUUID, specialID, nonPrintID} {
+		for _, id := range []string{validUUID, specialID, quoteID, nonPrintID} {
 			t.Run(phase.name+"/"+id, func(t *testing.T) {
 				cloud := &progressCloud{states: []string{phase.state}, id: id}
 				text, isErr, _, _ := provisionRun(t, context.Background(), cloud, false, output.ModeText, phase.timeout,
@@ -132,7 +138,8 @@ func TestK8sCreate_RU_NoteSingleQuotesShellMetacharacters(t *testing.T) {
 		id   string
 	}{
 		{"uuid", "00000000-0000-4000-8000-000000000001"},
-		{"metachar", "a'$(token);b"},
+		{"metachar", "id;$(token)"},
+		{"apostrophe", "a'$(token);b"},
 		{"non_printable", "cl-1\nline-2\r\x1b[31m"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -174,31 +181,51 @@ func TestK8sCreate_RU_NoteSingleQuotesShellMetacharacters(t *testing.T) {
 func TestDBaaSCreate_RU_HintsSingleQuoteAndRejectNonPrintable(t *testing.T) {
 	const (
 		validUUID  = "00000000-0000-4000-8000-000000000001"
-		specialID  = "a'$(token);b"
+		specialID  = "id;$(token)"
+		quoteID    = "a'$(token);b"
 		nonPrintID = "op-1\nline-2\r\x1b[31m"
 	)
 	for _, svc := range []string{"kafka", "redis", "pg"} {
 		if got := cliOpHintRU(svc, validUUID); got != "Ход: evo "+svc+" operation '"+validUUID+"'" {
 			t.Errorf("cliOpHintRU(%s, uuid) = %q", svc, got)
 		}
-		if got := cliOpHintRU(svc, specialID); got != `Ход: evo `+svc+` operation 'a'\''$(token);b'` {
+		if got := cliOpHintRU(svc, specialID); got != "Ход: evo "+svc+" operation 'id;$(token)'" {
 			t.Errorf("cliOpHintRU(%s, special) = %q", svc, got)
 		}
-		gotNP := cliOpHintRU(svc, nonPrintID)
-		if strings.Contains(gotNP, "evo "+svc+" operation") || !strings.Contains(gotNP, quoteCloud(nonPrintID)) || !strings.Contains(gotNP, "evo "+svc+" list") {
-			t.Errorf("cliOpHintRU(%s, non-printable) = %q", svc, gotNP)
+		for _, badID := range []string{quoteID, nonPrintID} {
+			got := cliOpHintRU(svc, badID)
+			if strings.Contains(got, "evo "+svc+" operation") || !strings.Contains(got, quoteCloud(badID)) || !strings.Contains(got, "evo "+svc+" list") {
+				t.Errorf("cliOpHintRU(%s, %q) = %q", svc, badID, got)
+			}
 		}
 	}
 	for _, svc := range []string{"kafka", "redis"} {
 		if got := clusterReadRU(svc, validUUID); got != "затем evo "+svc+" get '"+validUUID+"'" {
 			t.Errorf("clusterReadRU(%s, uuid) = %q", svc, got)
 		}
-		if got := clusterReadRU(svc, specialID); got != `затем evo `+svc+` get 'a'\''$(token);b'` {
+		if got := clusterReadRU(svc, specialID); got != "затем evo "+svc+" get 'id;$(token)'" {
 			t.Errorf("clusterReadRU(%s, special) = %q", svc, got)
 		}
-		gotNP := clusterReadRU(svc, nonPrintID)
-		if strings.Contains(gotNP, "evo "+svc+" get") || !strings.Contains(gotNP, quoteCloud(nonPrintID)) || !strings.Contains(gotNP, "evo "+svc+" list") {
-			t.Errorf("clusterReadRU(%s, non-printable) = %q", svc, gotNP)
+		for _, badID := range []string{quoteID, nonPrintID} {
+			got := clusterReadRU(svc, badID)
+			if strings.Contains(got, "evo "+svc+" get") || !strings.Contains(got, quoteCloud(badID)) || !strings.Contains(got, "evo "+svc+" list") {
+				t.Errorf("clusterReadRU(%s, %q) = %q", svc, badID, got)
+			}
 		}
+	}
+}
+
+func TestShellQuoteCLI_RecoveryListCommandsRegistered(t *testing.T) {
+	registered := make(map[string]bool, len(cliSpecs))
+	for _, sp := range cliSpecs {
+		registered[sp.Group+" "+sp.Verb] = true
+	}
+	for _, cmd := range []string{"vm list", "vpc fips", "k8s list", "kafka list", "redis list", "pg list"} {
+		if !registered[cmd] {
+			t.Errorf("recovery fallback command %q is not registered in cliSpecs", cmd)
+		}
+	}
+	if registered["vpc fip-list"] {
+		t.Errorf("unexpected unregistered command vpc fip-list in cliSpecs")
 	}
 }

@@ -359,6 +359,7 @@ func TestVMCreate_StateSaveFailure_NoContradiction(t *testing.T) {
 			},
 			forbidRU: []string{
 				`Запись о ВМ "` + vcVM + `" отсутствует`,
+				"Запись о ВМ " + vcVM + " отсутствует",
 				"is NOT in the state",
 				"the state file could not be updated",
 			},
