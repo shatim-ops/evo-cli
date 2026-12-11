@@ -3397,12 +3397,37 @@ func TestD119_AllowProjectHoldsProjectlessSNATReceipt(t *testing.T) {
 				{"after_visibility_window", networkVisibilityWindow + time.Second},
 			} {
 				now = now.Add(step.shift)
-				out, text, failed := callNamed(t, newBoundRegistry(), "snat_create", args)
+				reg := newBoundRegistry()
+				out, text, failed := callNamed(t, reg, "snat_create", args)
 				if !failed || out["status"] != "confirmation_required" || posts.Load() != 0 {
 					t.Fatalf("%s: expected safe hold with POST=0, posts=%d %s", step.label, posts.Load(), text)
 				}
 				if strings.Contains(text, projectB) || strings.Contains(text, secretName) {
 					t.Fatalf("%s: response leaked another project's receipt details: %s", step.label, text)
+				}
+				token := stringArg(out, "retry_confirmation")
+				if cut, ok := out["interrupted"].(map[string]any); ok {
+					if nested := stringArg(cut, "retry_confirmation"); nested != "" {
+						token = nested
+					}
+				}
+				if token != "" {
+					replayArgs := maps.Clone(args)
+					replayArgs["confirmed"] = true
+					replayArgs["retry_confirmation"] = token
+					replayOut, replayText, replayFailed := callNamed(t, reg, "snat_create", replayArgs)
+					if !replayFailed || replayOut["status"] == "created" || posts.Load() != 0 {
+						t.Errorf("%s: replaying retry_confirmation must keep POST=0 and not create, posts=%d %s", step.label, posts.Load(), replayText)
+					}
+				}
+				if token != "" || strings.Contains(text, "retry_confirmation") {
+					t.Errorf("%s: safe hold must not issue retry_confirmation: %s", step.label, text)
+				}
+				if out["will_create"] != nil || out["preview"] != nil {
+					t.Errorf("%s: safe hold must not include create preview: %s", step.label, text)
+				}
+				if interrupted, ok := out["interrupted"].(bool); !ok || !interrupted {
+					t.Errorf("%s: expected interrupted=true safe hold, got %#v (%s)", step.label, out["interrupted"], text)
 				}
 			}
 
