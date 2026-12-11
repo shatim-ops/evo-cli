@@ -416,7 +416,7 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 			continue
 		}
 		eligible = append(eligible, in)
-		if c.arg == "" && c.id != "" && in.AcceptedID == "" && !targetMatchesCreateID(in.Target, c, d, out.ResourceID) {
+		if c.arg == "" && c.id != "" && in.AcceptedID == "" && !hasCreateIDTarget(in.Target, c, d) {
 			needJournal = append(needJournal, in)
 		}
 	}
@@ -424,16 +424,26 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 		return
 	}
 	var journalIDs map[string]string
+	var ambiguousJournal map[string]bool
+	journalComplete := true
 	if len(needJournal) > 0 {
-		journalIDs = r.recordedCreateIDs(ctx, dir, needJournal)
+		journalIDs, ambiguousJournal, journalComplete = r.recordedCreateIDsChecked(ctx, dir, needJournal)
 	}
+	deletedNames, deletedParent := deletedTargetOf(ctx)
 	settled := settledOf(out)
 	for _, in := range eligible {
 		c, _ := createdOf(in.Tool)
-		if createMatchesDeleted(in, c, d, out, journalIDs[in.ID]) {
+		if createMatchesDeleted(in, c, d, out, journalIDs[in.ID], ambiguousJournal[in.ID], journalComplete, deletedNames, deletedParent) {
 			intent.Close(in, settled)
 		}
 	}
+}
+
+func parentRef(arg, val string) string {
+	if arg == "" || val == "" {
+		return ""
+	}
+	return canonicalParent(arg + "=" + val)
 }
 
 func canonicalParent(parent string) string {
@@ -462,15 +472,35 @@ func parentMatchesDeleted(in intent.Intent, d deleteTarget, out history.Outcome)
 	return true
 }
 
-func targetMatchesCreateID(target string, c created, d deleteTarget, id string) bool {
+func createListParentMatches(in intent.Intent, c created, out history.Outcome, deletedParent string) bool {
+	if len(c.listArgs) == 0 {
+		return true
+	}
+	if len(c.listArgs) != 1 {
+		return false
+	}
+	inParent := canonicalParent(in.Target)
+	delParent := canonicalParent(firstNonEmptyStr(deletedParent, out.Parent))
+	return inParent != "" && delParent != "" && inParent == delParent && strings.HasPrefix(delParent, c.listArgs[0]+"=")
+}
+
+func hasCreateIDTarget(target string, c created, d deleteTarget) bool {
 	arg, got, ok := strings.Cut(target, "=")
-	if !ok || got == "" || got != id {
+	if !ok || got == "" {
 		return false
 	}
 	return arg == d.arg || (!strings.Contains(c.id, ".") && arg == c.id)
 }
 
-func createMatchesDeleted(in intent.Intent, c created, d deleteTarget, out history.Outcome, journalID string) bool {
+func targetMatchesCreateID(target string, c created, d deleteTarget, id string) bool {
+	if !hasCreateIDTarget(target, c, d) {
+		return false
+	}
+	_, got, _ := strings.Cut(target, "=")
+	return got == id
+}
+
+func createMatchesDeleted(in intent.Intent, c created, d deleteTarget, out history.Outcome, journalID string, journalAmbiguous, journalComplete bool, deletedNames []string, deletedParent string) bool {
 	if out.ResourceID == "" {
 		return false
 	}
@@ -483,13 +513,30 @@ func createMatchesDeleted(in intent.Intent, c created, d deleteTarget, out histo
 	if c.id == "" {
 		return false
 	}
+	// When the create receipt already knows its cloud resource ID (on the
+	// receipt itself, in its target, or in the journal), only deleting that
+	// exact ID may close it — never another resource with the same name.
 	if in.AcceptedID != "" {
 		return in.AcceptedID == out.ResourceID
 	}
-	if targetMatchesCreateID(in.Target, c, d, out.ResourceID) {
-		return true
+	if hasCreateIDTarget(in.Target, c, d) {
+		return targetMatchesCreateID(in.Target, c, d, out.ResourceID)
 	}
-	return journalID != "" && journalID == out.ResourceID
+	if journalID != "" {
+		return journalID == out.ResourceID
+	}
+	if journalAmbiguous || !journalComplete {
+		return false
+	}
+	// A named create cut before the cloud returned an ID (e.g. SIGKILL or
+	// transport drop mid-POST) has no AcceptedID or journal ResourceID; close
+	// it when a confirmed delete in the same project and with the same maker
+	// removed the resource whose cloud-verified name (and parent, when scoped)
+	// matches the cut create.
+	if in.Name == "" || !slices.Contains(deletedNames, in.Name) {
+		return false
+	}
+	return createListParentMatches(in, c, out, deletedParent)
 }
 
 // recordedCreateIDs looks up the unique unknown-outcome ResourceID recorded in
@@ -498,13 +545,21 @@ func createMatchesDeleted(in intent.Intent, c created, d deleteTarget, out histo
 // remaining call budget and refuses to infer an ID if the journal is incomplete
 // (err != nil or Skipped > 0).
 func (r *Registry) recordedCreateIDs(ctx context.Context, dir string, pending []intent.Intent) map[string]string {
-	if len(pending) == 0 || ctx.Err() != nil {
-		return nil
+	ids, _, _ := r.recordedCreateIDsChecked(ctx, dir, pending)
+	return ids
+}
+
+func (r *Registry) recordedCreateIDsChecked(ctx context.Context, dir string, pending []intent.Intent) (ids map[string]string, ambiguous map[string]bool, complete bool) {
+	if len(pending) == 0 {
+		return nil, nil, true
+	}
+	if ctx.Err() != nil {
+		return nil, nil, false
 	}
 	readCtx := ctx
 	if left, capped := budgetLeft(ctx); capped {
 		if left <= 0 {
-			return nil
+			return nil, nil, false
 		}
 		var cancel context.CancelFunc
 		readCtx, cancel = context.WithTimeout(ctx, left)
@@ -520,9 +575,9 @@ func (r *Registry) recordedCreateIDs(ctx context.Context, dir string, pending []
 		return projects[projectscope.Canonical(p)]
 	})
 	if err != nil || j.Skipped > 0 {
-		return nil
+		return nil, nil, false
 	}
-	ids := make(map[string]string, len(pending))
+	ids = make(map[string]string, len(pending))
 	for _, line := range j.Lines {
 		in, ok := records[line.IntentID]
 		if !ok || line.Tool != in.Tool || line.Outcome != history.Unknown || line.ResourceID == "" ||
@@ -532,11 +587,48 @@ func (r *Registry) recordedCreateIDs(ctx context.Context, dir string, pending []
 		}
 		if prev, exists := ids[in.ID]; exists && prev != line.ResourceID {
 			ids[in.ID] = ""
+			if ambiguous == nil {
+				ambiguous = make(map[string]bool)
+			}
+			ambiguous[in.ID] = true
 		} else {
 			ids[in.ID] = line.ResourceID
 		}
 	}
-	return ids
+	return ids, ambiguous, true
+}
+
+func nonEmptyStrings(vals ...string) []string {
+	var out []string
+	for _, v := range vals {
+		if v != "" && !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// noteDeletedTarget records the cloud-verified name(s) and optional parent
+// ("arg=id") of a resource being deleted on the current call's context.
+func noteDeletedTarget(ctx context.Context, names []string, parent string) {
+	own, ok := ctx.Value(callRecordsKey{}).(*callRecords)
+	if !ok || own == nil {
+		return
+	}
+	if cleaned := nonEmptyStrings(names...); len(cleaned) > 0 {
+		own.deletedNames = cleaned
+	}
+	if parent != "" {
+		own.deletedParent = parent
+	}
+}
+
+func deletedTargetOf(ctx context.Context) (names []string, parent string) {
+	own, ok := ctx.Value(callRecordsKey{}).(*callRecords)
+	if !ok || own == nil {
+		return nil, ""
+	}
+	return own.deletedNames, own.deletedParent
 }
 
 func listsCreatedVM(tool string) bool {

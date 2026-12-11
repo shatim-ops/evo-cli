@@ -205,7 +205,8 @@ func (s *Registry) planCertDelete(ctx context.Context, args map[string]any) (*Pl
 		return nil, err
 	}
 	// A certificate that is not there is already deleted (D26).
-	if _, err := cli.Get(ctx, id); err != nil {
+	cert, err := cli.Get(ctx, id)
+	if err != nil {
 		return answered(s.deleteFailed("cert_delete", id, err)), nil
 	}
 	// One value of force for the preview and the DELETE (Астра, full audit
@@ -221,12 +222,16 @@ func (s *Registry) planCertDelete(ctx context.Context, args map[string]any) (*Pl
 		preview["message"] = i18n.Tf("cert_delete permanently deletes certificate %q even if a service uses it (force=true): a load balancer or listener bound to it loses HTTPS.",
 			"cert_delete безвозвратно удаляет сертификат %q, даже если его использует сервис (force=true): привязанный балансировщик или обработчик теряет HTTPS.", id)
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
-		if err := cli.Delete(ctx, id, force); err != nil {
-			return s.deleteFailed("cert_delete", id, err)
-		}
-		return toJSON(map[string]any{"status": "deleted", "id": id, "force": force}), false
-	}}, nil
+	return &Plan{
+		provenProject: firstNonEmptyStr(stringArg(cert, "projectId"), stringArg(cert, "project_id")),
+		provenNames:   nonEmptyStrings(stringArg(cert, "name")),
+		Preview:       preview,
+		Execute: func(ctx context.Context) (string, bool) {
+			if err := cli.Delete(ctx, id, force); err != nil {
+				return s.deleteFailed("cert_delete", id, err)
+			}
+			return toJSON(map[string]any{"status": "deleted", "id": id, "force": force}), false
+		}}, nil
 }
 
 func (s *Registry) handleCertUsage(ctx context.Context, args map[string]any) (string, bool) {

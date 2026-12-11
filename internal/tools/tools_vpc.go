@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"slices"
 	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
@@ -315,13 +314,24 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return nil, err
 	}
-	if !slices.ContainsFunc(view.routes, func(m map[string]any) bool { return m["id"] == routeID }) {
+	var route map[string]any
+	for _, m := range view.routes {
+		if m["id"] == routeID {
+			route = m
+			break
+		}
+	}
+	if route == nil {
 		return answered(s.deleteFailed("vpc_route_delete", routeID, clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("no route %s in VPC %s", "маршрута %s в VPC %s нет", routeID, vpcID), ""))), nil
 	}
 	preview := map[string]any{"message": i18n.Tf("vpc_route_delete removes static route %s from VPC %s (async).",
 		"vpc_route_delete удаляет статический маршрут %s из VPC %s (асинхронно).", routeID, vpcID)}
-	p := &Plan{Preview: preview}
+	var provenNames []string
+	if prefix, err := netip.ParsePrefix(stringArg(route, "subnet")); err == nil {
+		provenNames = []string{prefix.Masked().String()}
+	}
+	p := &Plan{provenNames: provenNames, Preview: preview}
 	p.Execute = func(ctx context.Context) (string, bool) {
 		op, err := cli.DeleteRoute(ctx, vpcID, routeID)
 		if err != nil {

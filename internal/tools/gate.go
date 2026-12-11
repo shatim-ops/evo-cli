@@ -50,6 +50,11 @@ type Plan struct {
 	// by a by-ID planner so the gate records it on the active intent before
 	// execution without domain handlers calling into the intent layer directly.
 	provenProject string
+	// provenNames and provenParent carry the cloud-verified name(s) and
+	// optional parent ("arg=id") of the target read by a delete planner before
+	// deletion so the gate records them on the call context before execution.
+	provenNames  []string
+	provenParent string
 	// answer is the whole answer of a call with nothing to consent to.
 	answer    string
 	answerErr bool
@@ -96,6 +101,9 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		}
 		if p.provenProject != "" {
 			noteIntentProject(ctx, p.provenProject)
+		}
+		if len(p.provenNames) > 0 || p.provenParent != "" {
+			noteDeletedTarget(ctx, p.provenNames, p.provenParent)
 		}
 		text, isErr := p.Execute(ctx)
 		if isErr && context.Cause(ctx) == errDeleteDeadline && callSent(ctx) {

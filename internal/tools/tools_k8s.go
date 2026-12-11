@@ -940,11 +940,14 @@ func (s *Registry) planK8sNodePoolDelete(ctx context.Context, args map[string]an
 	if n, fixed := poolScale(card); fixed {
 		will["nodes"] = n
 	}
-	p.provenProject = poolClusterName(ctx, cli, card, will)
+	if proj := poolClusterName(ctx, cli, card, will); proj != "" {
+		p.provenProject = proj
+	}
 	// The other pools of the cluster: a pool that is going is not one the
 	// cluster keeps. A list that is not read refuses the call — the
 	// preview would not know what the cluster is left with.
 	cid, _ := card["cluster_id"].(string)
+	p.provenParent = parentRef("cluster_id", cid)
 	pools, err := cli.ListNodePools(ctx, cid)
 	if err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeAPIError,

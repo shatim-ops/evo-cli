@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -985,4 +986,476 @@ func TestDestroyLive_AlreadyGoneAndRulesOnlyKeepOpenCreate(t *testing.T) {
 			}
 		})
 	}
+}
+
+type namedDeleteCloud struct {
+	goneCloud
+	disks        map[string]map[string]any
+	vms          []*provision.VM
+	images       map[string]*provision.ImageDetail
+	subnets      map[string]map[string]any
+	deletedDisks []string
+	deletedVMs   []string
+}
+
+func (c *namedDeleteCloud) GetDisk(_ context.Context, id string) (map[string]any, error) {
+	if d, ok := c.disks[id]; ok {
+		return d, nil
+	}
+	return nil, clerrors.New(clerrors.CodeNotFound, "disk not found", "")
+}
+
+func (c *namedDeleteCloud) DeleteDisk(_ context.Context, id, _ string) error {
+	if _, ok := c.disks[id]; !ok {
+		return clerrors.New(clerrors.CodeNotFound, "disk not found", "")
+	}
+	delete(c.disks, id)
+	c.deletedDisks = append(c.deletedDisks, id)
+	return nil
+}
+
+func (c *namedDeleteCloud) ListVMsInProject(_ context.Context, _ string) ([]*provision.VM, error) {
+	return c.vms, nil
+}
+
+func (c *namedDeleteCloud) DeleteVMInProject(_ context.Context, id, _ string) error {
+	for i, v := range c.vms {
+		if v.ID == id {
+			c.vms = append(c.vms[:i], c.vms[i+1:]...)
+			c.deletedVMs = append(c.deletedVMs, id)
+			return nil
+		}
+	}
+	return clerrors.New(clerrors.CodeVMNotFound, "vm not found", "")
+}
+
+func (c *namedDeleteCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	for _, v := range c.vms {
+		if v.ID == id {
+			return v, nil
+		}
+	}
+	return nil, clerrors.New(clerrors.CodeVMNotFound, "vm not found", "")
+}
+
+func (c *namedDeleteCloud) GetImage(_ context.Context, id string) (*provision.ImageDetail, error) {
+	if img, ok := c.images[id]; ok {
+		return img, nil
+	}
+	return nil, clerrors.New(clerrors.CodeNotFound, "image not found", "")
+}
+
+func (c *namedDeleteCloud) DeleteImage(_ context.Context, id, _ string) error {
+	delete(c.images, id)
+	return nil
+}
+
+func (c *namedDeleteCloud) GetSubnet(_ context.Context, id string) (map[string]any, error) {
+	if s, ok := c.subnets[id]; ok {
+		return s, nil
+	}
+	return nil, clerrors.New(clerrors.CodeNotFound, "subnet not found", "")
+}
+
+func (c *namedDeleteCloud) DeleteSubnet(_ context.Context, id, _ string) error {
+	delete(c.subnets, id)
+	return nil
+}
+
+func (c *namedDeleteCloud) ListFloatingIPs(_ context.Context, _ string) ([]*provision.FloatingIP, error) {
+	return nil, nil
+}
+
+func (c *namedDeleteCloud) ListSecurityGroups(_ context.Context, _ string) ([]*provision.SecurityGroup, error) {
+	return nil, nil
+}
+
+func (c *namedDeleteCloud) ListInterfaces(_ context.Context, _ string) ([]*provision.Interface, error) {
+	return nil, nil
+}
+
+// Regression test: a named create interrupted mid-POST (SIGKILL / transport
+// drop before any cloud resource ID is returned: AcceptedID == "", no journal
+// ResourceID) must be closed when the real delete planner deletes that
+// resource by UUID, while another target's receipt stays open.
+func TestSettleCreatedByDelete_CutCreateWithoutAcceptedID_RealPlanners(t *testing.T) {
+	const (
+		projA   = "11111111-1111-4111-8111-111111111111"
+		diskID  = "77777777-7777-4777-8777-777777777701"
+		vmID    = "dddddddd-dddd-4ddd-8ddd-ddddddddd009"
+		imageID = "88888888-8888-4888-8888-888888888801"
+		subID   = "99999999-9999-4999-8999-999999999901"
+	)
+
+	for _, tc := range []struct {
+		name         string
+		createTool   string
+		createName   string
+		createTarget string
+		otherName    string
+		deleteTool   string
+		deleteArgs   map[string]any
+		wantID       string
+		setupCloud   func() *namedDeleteCloud
+	}{
+		{
+			name:       "disk_create cut mid-POST settled by disk_delete by UUID",
+			createTool: "disk_create",
+			createName: "data-del",
+			otherName:  "data-keep",
+			deleteTool: "disk_delete",
+			deleteArgs: map[string]any{"disk_id": diskID, "confirmed": true},
+			wantID:     diskID,
+			setupCloud: func() *namedDeleteCloud {
+				return &namedDeleteCloud{
+					disks: map[string]map[string]any{
+						diskID: {"id": diskID, "name": "data-del", "project_id": projA, "state": "available", "vms": []any{}},
+					},
+				}
+			},
+		},
+		{
+			name:         "backup_restore cut mid-POST settled by disk_delete by UUID",
+			createTool:   "backup_restore",
+			createName:   "restored-disk",
+			createTarget: "backup_id=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+			otherName:    "other-restored",
+			deleteTool:   "disk_delete",
+			deleteArgs:   map[string]any{"disk_id": diskID, "confirmed": true},
+			wantID:       diskID,
+			setupCloud: func() *namedDeleteCloud {
+				return &namedDeleteCloud{
+					disks: map[string]map[string]any{
+						diskID: {"id": diskID, "name": "restored-disk", "project_id": projA, "state": "available", "vms": []any{}},
+					},
+				}
+			},
+		},
+		{
+			name:         "provision cut mid-POST settled by destroy by UUID",
+			createTool:   "provision",
+			createName:   "vm-clean",
+			createTarget: "image=ubuntu-2404",
+			otherName:    "vm-keep",
+			deleteTool:   "destroy",
+			deleteArgs:   map[string]any{"vm_id": vmID, "confirmed": true},
+			wantID:       vmID,
+			setupCloud: func() *namedDeleteCloud {
+				return &namedDeleteCloud{
+					vms: []*provision.VM{{ID: vmID, Name: "vm-clean", Status: "active"}},
+				}
+			},
+		},
+		{
+			name:         "image_create cut mid-POST settled by image_delete by UUID",
+			createTool:   "image_create",
+			createName:   "img-cut",
+			createTarget: "disk_id=" + diskID,
+			otherName:    "img-keep",
+			deleteTool:   "image_delete",
+			deleteArgs:   map[string]any{"image_id": imageID, "confirmed": true},
+			wantID:       imageID,
+			setupCloud: func() *namedDeleteCloud {
+				return &namedDeleteCloud{
+					images: map[string]*provision.ImageDetail{
+						imageID: {ID: imageID, Name: "img-cut", ProjectID: projA, Status: "active"},
+					},
+				}
+			},
+		},
+		{
+			name:         "subnet_create cut mid-POST settled by subnet_delete by UUID",
+			createTool:   "subnet_create",
+			createName:   "sub-cut",
+			createTarget: "vpc_id=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+			otherName:    "sub-keep",
+			deleteTool:   "subnet_delete",
+			deleteArgs:   map[string]any{"subnet_id": subID, "confirmed": true},
+			wantID:       subID,
+			setupCloud: func() *namedDeleteCloud {
+				return &namedDeleteCloud{
+					subnets: map[string]map[string]any{
+						subID: {"id": subID, "name": "sub-cut", "project_id": projA, "state": "created", "can_delete": true},
+					},
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := tc.setupCloud()
+			cfg := config.Config{ProjectID: projA, KeyID: "key-owner-1111", Secret: "secret-1"}
+			r, root := targetRegistryWith(t, cloud, cfg)
+			dir := intent.Dir(root)
+
+			t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+			now := t0
+			oldClock := clock.Now
+			clock.Now = func() time.Time { return now }
+			t.Cleanup(func() { clock.Now = oldClock })
+
+			eng, _ := r.newEngine(nil)
+			dead := exitedPID(t)
+			recMine, err := intent.Open(dir, intent.Intent{
+				Tool: tc.createTool, Name: tc.createName, Target: tc.createTarget,
+				ProjectID: projA, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+				PID: dead, StartedAt: t0, Sent: true, Counts: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Simulate SIGKILL leaving both .json and .lock on disk.
+			if err := os.WriteFile(filepath.Join(dir, recMine.ID+".lock"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			recOther, err := intent.Open(dir, intent.Intent{
+				Tool: tc.createTool, Name: tc.otherName, Target: tc.createTarget,
+				ProjectID: projA, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+				PID: dead, StartedAt: t0.Add(time.Second), Sent: true, Counts: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			now = t0.Add(time.Minute)
+			text, failed := r.handlers[tc.deleteTool](context.Background(), tc.deleteArgs)
+			if failed {
+				t.Fatalf("%s failed: %s", tc.deleteTool, text)
+			}
+
+			// Verify both .json and .lock of the matching create receipt are gone.
+			for _, suffix := range []string{".json", ".lock"} {
+				if _, err := os.Stat(filepath.Join(dir, recMine.ID+suffix)); !os.IsNotExist(err) {
+					t.Errorf("expected %s%s to be removed, stat err = %v", recMine.ID, suffix, err)
+				}
+			}
+			left := intent.Pending(dir)
+			if len(left) != 1 || left[0].ID != recOther.ID {
+				t.Fatalf("pending = %+v, want only other receipt %s", left, recOther.ID)
+			}
+			lines, _ := historyOf(t, root)
+			closedInJournal := slices.ContainsFunc(lines, func(l history.Line) bool {
+				return l.IntentID == recMine.ID && l.Tool == tc.createTool && l.Outcome == history.Deleted && l.ResourceID == tc.wantID
+			})
+			if !closedInJournal {
+				t.Errorf("journal missing deleted line for %s (resource %s): %+v", recMine.ID, tc.wantID, lines)
+			}
+		})
+	}
+}
+
+// Verify safety invariants for name-based settlement when deleting by UUID:
+//   - a create receipt with a known different AcceptedID / Target ID / journal ID
+//     is never closed by deleting another resource that shares the same name;
+//   - a corrupted journal (Skipped > 0) refuses to fall back to name matching;
+//   - duplicate VM names in the project refuse to close an ID-less provision;
+//   - cross-project disk cards (project_id=projB) never close projA receipts;
+//   - parent-scoped creates (k8s_add_nodepool) require a matching parent cluster.
+func TestSettleCreatedByDelete_NameFallbackSafetyInvariants(t *testing.T) {
+	const (
+		projA    = "11111111-1111-4111-8111-111111111111"
+		projB    = "22222222-2222-4222-8222-222222222222"
+		diskA    = "77777777-7777-4777-8777-777777777701"
+		diskB    = "77777777-7777-4777-8777-777777777702"
+		vmA      = "dddddddd-dddd-4ddd-8ddd-ddddddddd001"
+		vmB      = "dddddddd-dddd-4ddd-8ddd-ddddddddd002"
+		clusterA = "cccccccc-cccc-4ccc-8ccc-ccccccccc001"
+		clusterB = "cccccccc-cccc-4ccc-8ccc-ccccccccc002"
+		poolID   = "eeeeeeee-eeee-4eee-8eee-eeeeeeeee001"
+	)
+
+	t.Run("disk_create with different AcceptedID stays open even when deleted disk has same name", func(t *testing.T) {
+		cloud := &namedDeleteCloud{
+			disks: map[string]map[string]any{
+				diskB: {"id": diskB, "name": "data-del", "project_id": projA, "state": "available", "vms": []any{}},
+			},
+		}
+		r, root := targetRegistryWith(t, cloud, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+		dir := intent.Dir(root)
+		eng, _ := r.newEngine(nil)
+		t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+		now := t0
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		rec, err := intent.Open(dir, intent.Intent{
+			Tool: "disk_create", Name: "data-del", AcceptedID: diskA,
+			ProjectID: projA, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0, Sent: true, Ended: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now = t0.Add(time.Minute)
+		if text, failed := r.handlers["disk_delete"](context.Background(), map[string]any{"disk_id": diskB, "confirmed": true}); failed {
+			t.Fatalf("disk_delete failed: %s", text)
+		}
+		if !slices.ContainsFunc(intent.Pending(dir), func(p intent.Intent) bool { return p.ID == rec.ID }) {
+			t.Fatalf("disk_create with AcceptedID %s was closed by deleting different disk %s", diskA, diskB)
+		}
+	})
+
+	t.Run("provision with different vm_id in Target or journal stays open even when deleted VM has same name", func(t *testing.T) {
+		for _, mode := range []string{"target_id", "journal_id", "corrupt_journal"} {
+			t.Run(mode, func(t *testing.T) {
+				cloud := &namedDeleteCloud{
+					vms: []*provision.VM{{ID: vmB, Name: "vm-same", Status: "active"}},
+				}
+				r, root := targetRegistryWith(t, cloud, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+				dir := intent.Dir(root)
+				eng, _ := r.newEngine(nil)
+				t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+				now := t0
+				oldClock := clock.Now
+				clock.Now = func() time.Time { return now }
+				t.Cleanup(func() { clock.Now = oldClock })
+
+				in := intent.Intent{
+					Tool: "provision", Name: "vm-same",
+					ProjectID: projA, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+					PID: exitedPID(t), StartedAt: t0, Sent: true, Ended: true,
+				}
+				if mode == "target_id" {
+					in.Target = "vm_id=" + vmA
+				}
+				rec, err := intent.Open(dir, in)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode == "journal_id" || mode == "corrupt_journal" {
+					if err := history.Append(history.DirOf(dir), history.Line{
+						Time: t0.Format(time.RFC3339), Tool: "provision", Name: "vm-same",
+						ProjectID: projA, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+						IntentID: rec.ID, Kind: "VM", Outcome: history.Unknown, ResourceID: vmA,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mode == "corrupt_journal" {
+					dayFile := filepath.Join(history.DirOf(dir), t0.Format(time.DateOnly)+".jsonl")
+					f, err := os.OpenFile(dayFile, os.O_APPEND|os.O_WRONLY, 0o600)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, _ = f.WriteString("{corrupt\n")
+					_ = f.Close()
+				}
+
+				now = t0.Add(time.Minute)
+				if text, failed := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmB, "confirmed": true}); failed {
+					t.Fatalf("destroy failed: %s", text)
+				}
+				if !slices.ContainsFunc(intent.Pending(dir), func(p intent.Intent) bool { return p.ID == rec.ID }) {
+					t.Fatalf("mode %s: provision receipt was closed by deleting different VM %s", mode, vmB)
+				}
+			})
+		}
+	})
+
+	t.Run("duplicate VM names in project keep ID-less provision open when deleting one", func(t *testing.T) {
+		cloud := &namedDeleteCloud{
+			vms: []*provision.VM{
+				{ID: vmA, Name: "vm-dup", Status: "active"},
+				{ID: vmB, Name: "vm-dup", Status: "active"},
+			},
+		}
+		r, root := targetRegistryWith(t, cloud, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+		dir := intent.Dir(root)
+		eng, _ := r.newEngine(nil)
+		t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+		now := t0
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		rec, err := intent.Open(dir, intent.Intent{
+			Tool: "provision", Name: "vm-dup", Target: "image=ubuntu-2404",
+			ProjectID: projA, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0, Sent: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now = t0.Add(time.Minute)
+		if text, failed := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmA, "confirmed": true}); failed {
+			t.Fatalf("destroy failed: %s", text)
+		}
+		if !slices.ContainsFunc(intent.Pending(dir), func(p intent.Intent) bool { return p.ID == rec.ID }) {
+			t.Fatalf("ID-less provision for duplicate VM name was closed while another VM with the same name remained")
+		}
+	})
+
+	t.Run("cross-project disk card with same name keeps projA receipt open even under projA profile", func(t *testing.T) {
+		cloud := &namedDeleteCloud{
+			disks: map[string]map[string]any{
+				diskB: {"id": diskB, "name": "data-del", "project_id": projB, "state": "available", "vms": []any{}},
+			},
+		}
+		r, root := targetRegistryWith(t, cloud, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+		dir := intent.Dir(root)
+		eng, _ := r.newEngine(nil)
+		t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+		now := t0
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		rec, err := intent.Open(dir, intent.Intent{
+			Tool: "disk_create", Name: "data-del",
+			ProjectID: projA, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0, Sent: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now = t0.Add(time.Minute)
+		if text, failed := r.handlers["disk_delete"](context.Background(), map[string]any{"disk_id": diskB, "confirmed": true}); failed {
+			t.Fatalf("disk_delete failed: %s", text)
+		}
+		if !slices.ContainsFunc(intent.Pending(dir), func(p intent.Intent) bool { return p.ID == rec.ID }) {
+			t.Fatalf("projA disk_create receipt was closed by deleting a projB disk with the same name")
+		}
+	})
+
+	t.Run("parent-scoped create requires matching parent on name fallback", func(t *testing.T) {
+		r, root := targetRegistryWith(t, &goneCloud{}, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+		dir := intent.Dir(root)
+		eng, _ := r.newEngine(nil)
+		t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+		now := t0
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		recA, err := intent.Open(dir, intent.Intent{
+			Tool: "k8s_add_nodepool", Name: "workers", Target: "cluster_id=" + clusterA,
+			ProjectID: projA, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0, Sent: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recB, err := intent.Open(dir, intent.Intent{
+			Tool: "k8s_add_nodepool", Name: "workers", Target: "cluster_id=" + clusterB,
+			ProjectID: projA, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0.Add(time.Second), Sent: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now = t0.Add(time.Minute)
+		delTool, _ := r.Lookup("k8s_nodepool_delete")
+		del := r.intended(delTool, func(ctx context.Context, _ map[string]any) (string, bool) {
+			noteDeletedTarget(ctx, []string{"workers"}, "cluster_id="+clusterA)
+			_ = httpretry.NoteWrite(ctx)
+			return `{"status":"deleted","nodepool_id":"` + poolID + `"}`, false
+		})
+		if text, failed := del(context.Background(), map[string]any{"nodepool_id": poolID, "confirmed": true}); failed {
+			t.Fatalf("k8s_nodepool_delete failed: %s", text)
+		}
+		left := intent.Pending(dir)
+		if len(left) != 1 || left[0].ID != recB.ID {
+			t.Fatalf("pending = %+v, want only clusterB receipt %s (closed clusterA %s)", left, recB.ID, recA.ID)
+		}
+	})
 }

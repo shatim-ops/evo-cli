@@ -3256,6 +3256,9 @@ func (s *Registry) handleDestroy(ctx context.Context, args map[string]any) (stri
 			}
 			out := destroyResultFields(result)
 			out["log"] = buf.String()
+			if result.VMName != "" && !result.VMAlreadyDeleted && !result.RulesOnly {
+				noteDeletedTarget(ctx, []string{result.VMName}, "")
+			}
 			if result.CleanupPending {
 				if pending, _ := eng.PendingFloatingIPReceipts(""); len(pending) > 0 {
 					out["hint"] = receiptHint(ctx)
@@ -3321,6 +3324,9 @@ func (s *Registry) destroyLive(ctx context.Context, c *Caller) (string, bool) {
 		return failed(ctx, err, destroyErrorFields(err, result)), true
 	}
 	out := destroyResultFields(result)
+	if result.VMName != "" && !result.VMAlreadyDeleted && !result.RulesOnly {
+		noteDeletedTarget(ctx, []string{result.VMName}, "")
+	}
 	if result.RuleCleanupPending {
 		appendCleanupHint(out, sgrules.RuleRetryHint())
 	}
@@ -3747,7 +3753,19 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		preview["labelled_rules_unchecked"] = clierrors.Reason(uncheckedErr)
 		preview["message"] = fmt.Sprint(preview["message"]) + "; " + engine.UncheckedRules(uncheckedErr)
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	var provenNames []string
+	if !alreadyGone && target.Name != "" {
+		sameName := 0
+		for _, v := range vms {
+			if v.Name == target.Name {
+				sameName++
+			}
+		}
+		if sameName == 1 {
+			provenNames = []string{target.Name}
+		}
+	}
+	return &Plan{provenProject: projectID, provenNames: provenNames, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		// The wait for the VM to be gone (WaitVMGone) says the VM's state
 		// to whoever watches the call, as provision's wait does.
 		if pp, watched := progressOf(ctx); watched {

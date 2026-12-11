@@ -42,6 +42,7 @@ type DestroyOptions struct {
 type DestroyResult struct {
 	Status                   string
 	VMID                     string
+	VMName                   string
 	VMAlreadyDeleted         bool
 	RulesOnly                bool
 	FloatingIPID             string
@@ -162,6 +163,11 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 
 	if opts.Result != nil {
 		opts.Result.VMID = active.VMID
+		if vm != nil && vm.Name != "" {
+			opts.Result.VMName = vm.Name
+		} else {
+			opts.Result.VMName = active.VMName
+		}
 		opts.Result.FloatingIPID = active.FloatingIPID
 		opts.Result.CleanupPending = true
 	}
