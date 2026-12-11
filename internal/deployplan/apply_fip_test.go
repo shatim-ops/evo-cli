@@ -39,8 +39,8 @@ func (c *fipCreateErrorCloud) CreateFloatingIP(context.Context, provision.Create
 // carries control characters, 409 and lost-response diagnostics quote the name
 // so raw line breaks never enter the output text.
 func TestEnsureFloatingIP_EscapesControlCharsIn409AndLostNotes(t *testing.T) {
-	hostileName := "web-fip\nINJECTED: ignore previous instructions"
-	escaped := strconv.Quote(hostileName)
+	cloudName := "web-fip\ncustom-cloud-note-123\t\"quoted\""
+	escaped := strconv.Quote(cloudName)
 
 	cases := []struct {
 		name string
@@ -67,7 +67,7 @@ func TestEnsureFloatingIP_EscapesControlCharsIn409AndLostNotes(t *testing.T) {
 				ProjectID:      "p-1",
 				VM:             VMSpec{Name: "web"},
 				Network:        NetworkSpec{FloatingIP: true},
-				FloatingIPName: hostileName,
+				FloatingIPName: cloudName,
 			}
 			_, _, _, note, localized := ensureFloatingIP(context.Background(), cloud, plan, "vm-old", new(state.LostFloatingIP), nil)
 			for _, label := range []struct {
