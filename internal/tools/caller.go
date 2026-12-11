@@ -61,9 +61,6 @@ type Caller struct {
 	Yes bool
 	// DryRun is the command's --dry-run: nothing is locked or changed.
 	DryRun bool
-	// JSON is the command's --json flag: machine-readable output keeps exact
-	// parity with MCP answers rather than emitting human CLI command hints.
-	JSON bool
 	// NonInteractive is deploy --non-interactive: never prompt, Ctrl-C
 	// included.
 	NonInteractive bool
@@ -125,13 +122,6 @@ func WithCaller(ctx context.Context, c *Caller) context.Context {
 func callerOf(ctx context.Context) *Caller {
 	c, _ := ctx.Value(callerKey{}).(*Caller)
 	return c
-}
-
-// humanCLICaller reports whether ctx is a human-readable CLI call (not MCP and
-// not CLI --json, which preserves byte-for-byte parity with MCP answers).
-func humanCLICaller(ctx context.Context) bool {
-	c := callerOf(ctx)
-	return c != nil && !c.JSON
 }
 
 // silent is the progress printer of a call nobody watches: it shows

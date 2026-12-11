@@ -3459,7 +3459,7 @@ func receiptHint(ctx context.Context) string {
 }
 
 func (s *Registry) checkVMHint(ctx context.Context, vmID string) string {
-	if humanCLICaller(ctx) {
+	if callerOf(ctx) != nil {
 		return i18n.Tf("Check the VM with evo vm get %s.", "Проверьте ВМ командой evo vm get %s.", shellQuoteMCP(vmID))
 	}
 	if s.served != nil && !s.served("vm_get") {
@@ -3474,12 +3474,12 @@ func destroyRetry(ctx context.Context, vmID string, args map[string]any, boundGo
 	if vmID == "" {
 		return i18n.T("Preview destroy again in the same state directory and ask the person before continuing.", "Повторите предпросмотр destroy в том же каталоге состояния и запросите согласие человека.")
 	}
-	if boundGone || humanCLICaller(ctx) {
+	if boundGone || callerOf(ctx) != nil {
 		cmd := "evo vm delete " + shellQuoteMCP(vmID)
 		if release, ok := args["release_ip"].(bool); ok {
 			cmd += fmt.Sprintf(" --release-ip=%t", release)
 		}
-		if boundGone && !humanCLICaller(ctx) {
+		if boundGone && callerOf(ctx) == nil {
 			return i18n.Tf("The VM is gone from this server's allowed project list. Ask the person to review the preview in a terminal on the MCP host, in the same state directory and project, using %s.",
 				"ВМ больше нет в списке разрешённого проекта. Попросите человека открыть терминал на машине MCP в том же каталоге состояния и проекте и посмотреть предпросмотр командой %s.", cmd)
 		}
@@ -3893,7 +3893,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				releaseTool := "release_floating_ip"
 				if !releaseIP {
 					releaseTool = "" // the caller explicitly chose to keep the address
-				} else if humanCLICaller(ctx) {
+				} else if callerOf(ctx) != nil {
 					releaseTool = "evo vpc fip-release"
 				} else if s.served != nil && !s.served(releaseTool) {
 					releaseTool = i18n.T("the Cloud.ru console", "консоль Cloud.ru")

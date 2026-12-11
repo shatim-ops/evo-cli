@@ -62,15 +62,14 @@ func TestDestroyTargeted_GetVMErrorPreservesTargetAndReleaseIP(t *testing.T) {
 
 	for _, lang := range []string{i18n.RU, i18n.EN} {
 		for _, releaseIP := range []bool{false, true} {
-			var mcpHint, cliJSONHint string
-			for _, surface := range []string{"CLI", "CLI_JSON", "MCP"} {
+			for _, isCLI := range []bool{true, false} {
+				surface := "MCP"
+				if isCLI {
+					surface = "CLI"
+				}
 				name := fmt.Sprintf("%s_%s_releaseIP_%t", lang, surface, releaseIP)
 				t.Run(name, func(t *testing.T) {
-					if surface == "CLI_JSON" {
-						i18n.SetLang(i18n.EN)
-					} else {
-						i18n.SetLang(lang)
-					}
+					i18n.SetLang(lang)
 					dir := t.TempDir()
 					sf := &state.File{Version: 1}
 					// Two different VMs recorded in the same project:
@@ -115,11 +114,8 @@ func TestDestroyTargeted_GetVMErrorPreservesTargetAndReleaseIP(t *testing.T) {
 					r.SetStateDir(dir)
 
 					ctx := context.Background()
-					switch surface {
-					case "CLI":
+					if isCLI {
 						ctx = WithCaller(ctx, &Caller{})
-					case "CLI_JSON":
-						ctx = WithCaller(ctx, &Caller{JSON: true})
 					}
 					text, isErr := r.handlers["destroy"](ctx, map[string]any{
 						"vm_id":      targetVMID,
@@ -146,28 +142,21 @@ func TestDestroyTargeted_GetVMErrorPreservesTargetAndReleaseIP(t *testing.T) {
 					if !strings.Contains(hint, targetVMID) {
 						t.Errorf("hint must keep target VM ID %s: %q", targetVMID, hint)
 					}
-					switch surface {
-					case "CLI":
+					if isCLI {
 						wantFlag := fmt.Sprintf("evo vm delete %s --release-ip=%t", shellQuoteMCP(targetVMID), releaseIP)
 						if !strings.Contains(hint, wantFlag) {
 							t.Errorf("CLI hint = %q, want %q", hint, wantFlag)
 						}
-					case "CLI_JSON":
-						cliJSONHint = hint
-						wantTarget := fmt.Sprintf("vm_id=%q, release_ip=%t", targetVMID, releaseIP)
-						if !strings.Contains(hint, wantTarget) || !strings.Contains(hint, "Get the person's approval before confirming it.") {
-							t.Errorf("CLI --json hint = %q, want %q and approval caveat", hint, wantTarget)
-						}
-						if strings.Contains(hint, "evo ") {
-							t.Errorf("CLI --json hint must not emit human CLI command: %q", hint)
-						}
-					case "MCP":
-						if lang == i18n.EN {
-							mcpHint = hint
-						}
+					} else {
 						wantTarget := fmt.Sprintf("vm_id=%q, release_ip=%t", targetVMID, releaseIP)
 						if !strings.Contains(hint, wantTarget) {
 							t.Errorf("MCP hint = %q, want %q", hint, wantTarget)
+						}
+						if lang == i18n.EN && !strings.Contains(hint, "Get the person's approval before confirming it.") {
+							t.Errorf("MCP EN hint missing approval caveat: %q", hint)
+						}
+						if lang == i18n.RU && !strings.Contains(hint, "Запросите согласие человека перед подтверждением.") {
+							t.Errorf("MCP RU hint missing approval caveat: %q", hint)
 						}
 						if strings.Contains(hint, "evo ") {
 							t.Errorf("MCP hint must not emit CLI command: %q", hint)
@@ -184,9 +173,6 @@ func TestDestroyTargeted_GetVMErrorPreservesTargetAndReleaseIP(t *testing.T) {
 						t.Errorf("expected both local deployment records kept, got %d", len(after.Deployments))
 					}
 				})
-			}
-			if lang == i18n.EN && cliJSONHint != mcpHint {
-				t.Errorf("release_ip=%t: CLI --json hint %q != MCP hint %q", releaseIP, cliJSONHint, mcpHint)
 			}
 		}
 	}

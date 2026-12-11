@@ -129,14 +129,20 @@ func TestDestroyTargeted_CLIAndMCP_TwoVMs_GetVMFailure(t *testing.T) {
 				if envelope.Error.Reason != clerrors.CodeAPIError {
 					t.Errorf("CLI --json reason = %q, want %s", envelope.Error.Reason, clerrors.CodeAPIError)
 				}
-				if strings.Contains(envelope.Error.Hint, "evo ") {
-					t.Errorf("CLI --json hint must not emit human CLI command: %q", envelope.Error.Hint)
+				wantCmd := fmt.Sprintf("evo vm delete '%s' %s", targetVMID, flag)
+				if !strings.Contains(envelope.Error.Hint, wantCmd) {
+					t.Errorf("CLI --json hint missing CLI recovery %q: %q", wantCmd, envelope.Error.Hint)
+				}
+				if strings.Contains(envelope.Error.Hint, "evo destroy") || strings.Contains(envelope.Error.Hint, "Call destroy with") {
+					t.Errorf("CLI --json hint must keep targeted CLI recovery: %q", envelope.Error.Hint)
+				}
+				if hasCyrillicText(envelope.Error.Hint) {
+					t.Errorf("CLI --json hint must stay in English: %q", envelope.Error.Hint)
 				}
 				cliJSONHints[lang] = envelope.Error.Hint
 			})
 		}
 
-		var mcpHint string
 		t.Run(fmt.Sprintf("RealMCP_releaseIP_%t", releaseIP), func(t *testing.T) {
 			prevBase := httpretry.DefaultBase
 			httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -203,7 +209,6 @@ func TestDestroyTargeted_CLIAndMCP_TwoVMs_GetVMFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			hint, _ := fields["hint"].(string)
-			mcpHint = hint
 			wantTarget := fmt.Sprintf("vm_id=%q, release_ip=%t", targetVMID, releaseIP)
 			if !strings.Contains(hint, wantTarget) {
 				t.Errorf("MCP hint = %q, want %q", hint, wantTarget)
@@ -216,10 +221,8 @@ func TestDestroyTargeted_CLIAndMCP_TwoVMs_GetVMFailure(t *testing.T) {
 			}
 		})
 
-		for lang, jsonHint := range cliJSONHints {
-			if jsonHint != mcpHint {
-				t.Errorf("release_ip=%t (%s): CLI --json hint %q != MCP hint %q", releaseIP, lang, jsonHint, mcpHint)
-			}
+		if cliJSONHints[i18n.RU] != cliJSONHints[i18n.EN] {
+			t.Errorf("release_ip=%t: CLI --json hint differs by EVO_LANG: ru=%q en=%q", releaseIP, cliJSONHints[i18n.RU], cliJSONHints[i18n.EN])
 		}
 	}
 }
