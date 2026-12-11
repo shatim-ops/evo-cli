@@ -616,7 +616,7 @@ func (g *networkReservation) reviewMade(ctx context.Context, r *Registry, args m
 		if err != nil {
 			return safeRetryStop(false), nil, false
 		}
-		files, ok := findNetworkMade(dir, entries, want, g.engine, !r.projectBound || byID && proven.matches(g.target))
+		files, ok := findNetworkMade(dir, entries, want, g.engine, !r.projectBound || g.tool == "snat_create" || byID && proven.matches(g.target))
 		if !ok {
 			return safeRetryStop(false), nil, false
 		}
@@ -901,6 +901,6 @@ func forgetMadeOf(journal, file string) {
 	}
 	defer subRoot.Close()
 	if info, err := subRoot.Lstat(name); err == nil && info.Mode().IsRegular() {
-		_ = os.Remove(filepath.Join(dir, name))
+		_ = config.YieldingToReaders(func() error { return subRoot.Remove(name) })
 	}
 }

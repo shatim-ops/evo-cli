@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -34,7 +35,7 @@ func TestD119_CloseAndMarkObservedCrossProcessLockOrder(t *testing.T) {
 	if role := os.Getenv(roleEnv); role != "" {
 		dir := os.Getenv(dirEnv)
 		id := os.Getenv(idEnv)
-		rec, err := readReceipt(recordPath(dir, id), id)
+		rec, err := readReceiptForTest(dir, id)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "readReceipt: %v\n", err)
 			os.Exit(2)
@@ -45,10 +46,10 @@ func TestD119_CloseAndMarkObservedCrossProcessLockOrder(t *testing.T) {
 		switch role {
 		case "mark_observed_hold":
 			origWrite := markObservedWrite
-			markObservedWrite = func(in Intent) error {
+			markObservedWrite = func(root *os.Root, in Intent) error {
 				fmt.Println("BEFORE_WRITE")
 				_, _ = io.Copy(io.Discard, os.Stdin)
-				return origWrite(in)
+				return origWrite(root, in)
 			}
 			defer func() { markObservedWrite = origWrite }()
 			if _, err := MarkObserved(rec, obsTime); err != nil {
@@ -389,6 +390,9 @@ func TestD119_CloseAndMarkObservedCrossProcessLockOrder(t *testing.T) {
 		}
 		beforeG := runtime.NumGoroutine()
 		beforeFDs, hasFDs := countOpenFDs(t)
+		if (runtime.GOOS == "darwin" || runtime.GOOS == "linux") && !hasFDs {
+			t.Fatalf("countOpenFDs must work on %s", runtime.GOOS)
+		}
 
 		const attempts = 10
 		for i := range attempts {
@@ -519,6 +523,133 @@ func TestD119_CloseReturnsJSONRemoveErrorAndRetriesCleanly(t *testing.T) {
 	last := j.Lines[len(j.Lines)-1]
 	if last.IntentID != rec.ID || last.Outcome != history.Found || last.ResourceID != "gw-1" {
 		t.Fatalf("unexpected last journal line after Close retry: %+v", last)
+	}
+}
+
+func TestD119_CloseRetryAfterJSONRemoveFailuresKeepsSingleLiveHistoryEntry(t *testing.T) {
+	now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+	restoreClock := clock.Now
+	clock.Now = func() time.Time { return now }
+	t.Cleanup(func() { clock.Now = restoreClock })
+
+	dir := Dir(t.TempDir())
+	if err := config.MkdirPrivate(dir); err != nil {
+		t.Fatal(err)
+	}
+	rec := Intent{
+		ID:             "abcdef0123456798",
+		Tool:           "snat_create",
+		Name:           "egress",
+		Target:         "availability_zone_id=az-1",
+		ProjectID:      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		Key:            &state.Maker{ServiceAccountID: "sa-dedup"},
+		KeyFingerprint: "fp-dedup",
+		Surface:        "cli",
+		PID:            99999999,
+		Counts:         true,
+		Sent:           true,
+		Ended:          true,
+		OwnerLock:      true,
+		StartedAt:      now.Add(-time.Minute),
+		Dir:            dir,
+	}
+	if err := write(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	removeErr := errors.New("simulated unlink failure")
+	origRemove := removeReceiptFile
+	removeReceiptFile = func(root *os.Root, name string) error {
+		if name == rec.ID+".json" {
+			return removeErr
+		}
+		return origRemove(root, name)
+	}
+	t.Cleanup(func() { removeReceiptFile = origRemove })
+
+	out := history.Outcome{Result: history.Found, Kind: "nat_gateway", ResourceID: "gw-1"}
+	for attempt := range 2 {
+		now = now.Add(5 * time.Second)
+		if err := Close(rec, out); !errors.Is(err, removeErr) {
+			t.Fatalf("attempt %d: Close = %v, want %v", attempt+1, err, removeErr)
+		}
+	}
+
+	removeReceiptFile = origRemove
+	now = now.Add(5 * time.Second)
+	if err := Close(rec, out); err != nil {
+		t.Fatalf("Close after recovery failed: %v", err)
+	}
+
+	j, err := history.ReadAll(history.DirOf(dir), nil)
+	if err != nil {
+		t.Fatalf("history.ReadAll failed: %v", err)
+	}
+	if j.Skipped != 0 || len(j.Lines) != 3 {
+		t.Fatalf("expected 3 journal lines written before removal attempts, got %+v", j)
+	}
+	if live := history.Live(j.Lines); len(live) != 1 {
+		t.Fatalf("history.Live returned %d entries after 2 failed unlinks + success, want 1: %+v", len(live), live)
+	}
+	if live := history.LiveByProject(j.Lines); len(live) != 1 {
+		t.Fatalf("history.LiveByProject returned %d entries after 2 failed unlinks + success, want 1: %+v", len(live), live)
+	}
+}
+
+func TestD119_PendingForCheckedReportsAbandonedCleanupFailure(t *testing.T) {
+	dir := Dir(t.TempDir())
+	if err := config.MkdirPrivate(dir); err != nil {
+		t.Fatal(err)
+	}
+	rec := Intent{
+		ID:             "abcdef0123456799",
+		Tool:           "snat_create",
+		Name:           "abandoned-gw",
+		Target:         "availability_zone_id=az-1",
+		ProjectID:      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		Key:            &state.Maker{ServiceAccountID: "sa-abandoned"},
+		KeyFingerprint: "fp-abandoned",
+		Surface:        "cli",
+		Machine:        thisMachine(),
+		PID:            99999999,
+		Counts:         true,
+		Sent:           false,
+		Ended:          false,
+		Held:           false,
+		OwnerLock:      true,
+		StartedAt:      time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC),
+		Dir:            dir,
+	}
+	if err := write(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	removeErr := errors.New("simulated abandoned unlink failure")
+	origRemove := removeReceiptFile
+	removeReceiptFile = func(root *os.Root, name string) error {
+		if name == rec.ID+".json" {
+			return removeErr
+		}
+		return origRemove(root, name)
+	}
+	t.Cleanup(func() { removeReceiptFile = origRemove })
+
+	recs, err := PendingForChecked(dir, nil)
+	if !errors.Is(err, ErrCleanupPending) || !errors.Is(err, removeErr) {
+		t.Fatalf("PendingForChecked on abandoned cleanup failure = (%+v, %v), want ErrCleanupPending wrapping %v", recs, err, removeErr)
+	}
+	if _, statErr := os.Lstat(recordPath(dir, rec.ID)); statErr != nil {
+		t.Fatalf("abandoned receipt should still exist on disk after failed unlink: %v", statErr)
+	}
+
+	// After recovery, PendingForChecked removes the file and returns nil.
+	removeReceiptFile = origRemove
+	recs, err = PendingForChecked(dir, nil)
+	if err != nil || len(recs) != 0 {
+		t.Fatalf("PendingForChecked after recovery = (%+v, %v), want (nil, nil)", recs, err)
+	}
+	if _, statErr := os.Lstat(recordPath(dir, rec.ID)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("abandoned receipt left behind after recovery: %v", statErr)
 	}
 }
 

@@ -48,3 +48,23 @@ func TestD119_DoctorJSONRemoveFailureReturnsWarnAndRetries(t *testing.T) {
 		}
 	})
 }
+
+func TestD119_DoctorAbandonedUnsentRemoveFailureReturnsWarnAndRetries(t *testing.T) {
+	verifyDoctorAbandonedUnsentRemoveFailureReturnsWarnAndRetries(t, func(t *testing.T, _, _, receiptPath string) func() {
+		t.Helper()
+		name, err := windows.UTF16PtrFromString(receiptPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := windows.CreateFile(name, windows.GENERIC_READ,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
+		if err != nil {
+			t.Fatalf("CreateFile(%s): %v", receiptPath, err)
+		}
+		return func() {
+			if err := windows.CloseHandle(h); err != nil {
+				t.Errorf("CloseHandle(%s): %v", receiptPath, err)
+			}
+		}
+	})
+}

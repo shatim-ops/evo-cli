@@ -498,6 +498,17 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 	for _, dir := range intent.Dirs(root) {
 		recs, err := intent.PendingForChecked(dir, s.admitRecordProject)
 		if err != nil {
+			if errors.Is(err, intent.ErrCleanupPending) {
+				detail := i18n.T("could not remove an abandoned unsent operation record; check state directory permissions and run doctor again",
+					"не удалось удалить брошенную неотправленную запись операции; проверьте права доступа к каталогу состояния и повторите doctor")
+				if !s.projectBound {
+					detail = i18n.Tf("could not remove an abandoned unsent operation record in %s (%s); check state directory permissions and run doctor again",
+						"не удалось удалить брошенную неотправленную запись операции в %s (%s); проверьте права доступа к каталогу состояния и повторите doctor", quoteCloud(dir), quoteCloud(err.Error()))
+				}
+				checks = append(checks, pendingCheck(CheckWarn, detail))
+				pending = append(pending, recs...)
+				continue
+			}
 			badDirs[dir] = true
 			detail := i18n.T("could not inspect pending operations: state directory boundary check failed",
 				"не удалось проверить незавершённые операции: каталог состояния не прошёл проверку границ")

@@ -496,9 +496,11 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 	var unverified bool
 	for _, dir := range g.dirs {
 		// Projectless receipts are consulted locally only for the parent ID
-		// supplied by this call. They never supply arguments for a cloud read.
+		// supplied by this call, and for SNAT whose availability zone is a
+		// shared catalogue rather than a project-owned target. They never
+		// supply arguments for a cloud read.
 		records, err := intent.ReadRecords(dir, func(p string) bool {
-			return projectscope.Canonical(p) == g.project || p == "" && (!r.projectBound || byID && proven.matches(g.target))
+			return projectscope.Canonical(p) == g.project || p == "" && (!r.projectBound || g.tool == "snat_create" || byID && proven.matches(g.target))
 		})
 		if err != nil {
 			return errResult(clierrors.Wrap(clierrors.CodeConfigInvalid,
@@ -522,6 +524,9 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 			}
 			if active || in.Held {
 				return safeRetryStop(true)
+			}
+			if r.projectBound && g.tool == "snat_create" && legacy {
+				return safeRetryStop(false)
 			}
 			full := in.Target != "" && in.Name != "" && (g.tool != "dns_record_create" || strings.Contains(in.Name, "\x00"))
 			if !full && !in.SameCall(canon) {

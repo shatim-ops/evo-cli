@@ -7,6 +7,7 @@ package intent
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"unsafe"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
@@ -16,19 +17,11 @@ import (
 // Use one handle to inspect and read the file. A second open by name can
 // race with deletion. The native status distinguishes a pending deletion
 // from an access denial, which must still be reported.
-func openReceiptFile(path string) (*os.File, error) {
-	dirPath, err := windows.UTF16PtrFromString(filepath.Dir(path))
-	if err != nil {
-		return nil, err
+func openReceiptAt(dirHandle windows.Handle, baseName, fullPath string) (*os.File, error) {
+	if baseName == "" || baseName == "." || baseName == ".." || strings.ContainsAny(baseName, `/\`) {
+		return nil, &os.PathError{Op: "open", Path: fullPath, Err: os.ErrInvalid}
 	}
-	dirHandle, err := windows.CreateFile(dirPath, windows.FILE_LIST_DIRECTORY,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
-	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: filepath.Dir(path), Err: err}
-	}
-	defer windows.CloseHandle(dirHandle)
-	name, err := windows.NewNTUnicodeString(filepath.Base(path))
+	name, err := windows.NewNTUnicodeString(baseName)
 	if err != nil {
 		return nil, err
 	}
@@ -51,9 +44,9 @@ func openReceiptFile(path string) (*os.File, error) {
 		if status, ok := err.(windows.NTStatus); ok {
 			err = status.Errno()
 		}
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		return nil, &os.PathError{Op: "open", Path: fullPath, Err: err}
 	}
-	f := os.NewFile(uintptr(handle), path)
+	f := os.NewFile(uintptr(handle), fullPath)
 	info, err := f.Stat()
 	if err != nil {
 		f.Close()
@@ -61,11 +54,48 @@ func openReceiptFile(path string) (*os.File, error) {
 	}
 	if !info.Mode().IsRegular() {
 		f.Close()
-		return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrInvalid}
+		return nil, &os.PathError{Op: "open", Path: fullPath, Err: os.ErrInvalid}
 	}
 	return f, nil
 }
 
-func openReceiptInRoot(_ *os.Root, dir, name string) (*os.File, error) {
-	return openReceiptFile(filepath.Join(dir, name))
+func openReceiptFile(path string) (*os.File, error) {
+	dirPath, err := windows.UTF16PtrFromString(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	dirHandle, err := windows.CreateFile(dirPath, windows.FILE_LIST_DIRECTORY,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: filepath.Dir(path), Err: err}
+	}
+	defer windows.CloseHandle(dirHandle)
+	return openReceiptAt(dirHandle, filepath.Base(path), path)
+}
+
+func openReceiptInRoot(root *os.Root, dir, name string) (*os.File, error) {
+	fullPath := filepath.Join(dir, name)
+	if root == nil {
+		return nil, &os.PathError{Op: "open", Path: fullPath, Err: os.ErrInvalid}
+	}
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dirFile.Close()
+	raw, err := dirFile.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	var (
+		f       *os.File
+		openErr error
+	)
+	if err := raw.Control(func(fd uintptr) {
+		f, openErr = openReceiptAt(windows.Handle(fd), name, fullPath)
+	}); err != nil {
+		return nil, err
+	}
+	return f, openErr
 }

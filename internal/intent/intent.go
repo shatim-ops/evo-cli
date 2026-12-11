@@ -310,6 +310,16 @@ func (lockIdentityError) Error() string {
 // to refer to the current directory entry after bounded retries.
 var ErrLockIdentity error = lockIdentityError{}
 
+type cleanupPendingError struct{}
+
+func (cleanupPendingError) Error() string {
+	return i18n.T("could not remove abandoned unsent intent receipt", "не удалось удалить брошенную неотправленную квитанцию намерения")
+}
+
+// ErrCleanupPending is returned by PendingForChecked when one or more abandoned
+// unsent receipts could not be removed from disk.
+var ErrCleanupPending error = cleanupPendingError{}
+
 var (
 	// receiptCloseWait bounds how long a non-owner close waits for a short
 	// concurrent MarkObserved write to release <id>.meta.lock.
@@ -420,7 +430,7 @@ func acquireReceiptMetaLock(intentsRoot *os.Root, dir, id string, wait time.Dura
 
 // markObservedWrite writes the updated receipt in MarkObserved; tests override
 // it to synchronize inter-process race ordering deterministically.
-var markObservedWrite = write
+var markObservedWrite = writeInRoot
 
 // MarkObserved records the first time a terminated receipt without a known
 // outcome timestamp was observed under the receipt metadata lock, giving its
@@ -473,7 +483,7 @@ func MarkObserved(in Intent, at time.Time) (Intent, error) {
 		return cur, nil
 	}
 	cur.ObservedAt = at
-	if err := markObservedWrite(cur); err != nil {
+	if err := markObservedWrite(intentsRoot, cur); err != nil {
 		return cur, err
 	}
 	return cur, nil
@@ -598,17 +608,52 @@ func openRecord(dir string, in Intent, publish func(Intent) error) (Intent, erro
 	return in, nil
 }
 
-// write writes the record in whole (temp file and rename).
+// write writes the record in whole (temp file and rename) inside the verified
+// intents root.
 func write(in Intent) error {
-	path := recordPath(in.Dir, in.ID)
-	if path == "" {
+	if in.Dir == "" || !validID(in.ID) {
+		return os.ErrInvalid
+	}
+	if err := config.MkdirPrivate(in.Dir); err != nil {
+		return err
+	}
+	intentsRoot, err := OpenExistingIntentsRoot(in.Dir)
+	if err != nil {
+		return err
+	}
+	defer intentsRoot.Close()
+	return writeInRoot(intentsRoot, in)
+}
+
+func writeInRoot(root *os.Root, in Intent) error {
+	if root == nil || !validID(in.ID) {
 		return os.ErrInvalid
 	}
 	data, err := json.MarshalIndent(in, "", "  ")
 	if err != nil {
 		return err
 	}
-	return config.WriteFileAtomic(path, data, 0o600)
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	name := in.ID + ".json"
+	tmpName := "." + name + "." + hex.EncodeToString(suffix[:]) + ".tmp"
+	f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer root.Remove(tmpName)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return config.YieldingToReaders(func() error {
+		return root.Rename(tmpName, name)
+	})
 }
 
 // Hold keeps the record in as an operation that goes on (Held), as the
@@ -691,14 +736,17 @@ func PendingForChecked(dir string, admit func(string) bool) ([]Intent, error) {
 	all, _, _ := scanEntries(journal, dir, entries, admit, nil)
 	sort.SliceStable(all, func(i, j int) bool { return all[i].StartedAt.Before(all[j].StartedAt) })
 	var out []Intent
+	var cleanupErr error
 	for _, in := range all {
 		if in.Counts && !in.Sent && !in.Ended && !in.Held && in.Machine != "" && in.Machine == thisMachine() && !in.InFlight() {
-			_ = in.removeFiles()
+			if rmErr := in.removeFiles(); rmErr != nil && cleanupErr == nil {
+				cleanupErr = errors.Join(ErrCleanupPending, rmErr)
+			}
 			continue
 		}
 		out = append(out, in)
 	}
-	return out, nil
+	return out, cleanupErr
 }
 
 // Foreign are the files of dir that look like records (*.json) but are
@@ -811,21 +859,13 @@ func scanEntries(journal *os.Root, dir string, entries []os.DirEntry, admit func
 	return out, foreign, readErr
 }
 
-func readReceipt(file, id string) (Intent, error) {
-	return decodeReceipt(func() (*os.File, error) { return openReceiptFile(file) }, id)
-}
-
 func readReceiptInRoot(root *os.Root, dir, name, id string) (Intent, error) {
-	return decodeReceipt(func() (*os.File, error) { return openReceiptInRoot(root, dir, name) }, id)
-}
-
-func decodeReceipt(open func() (*os.File, error), id string) (Intent, error) {
 	var in Intent
-	f, err := open()
+	f, err := openReceiptInRoot(root, dir, name)
 	// MarkSent publishes by rename. If it replaced a regular file during
 	// open, repeat the complete no-follow check on the new inode once.
 	if _, replaced := errors.AsType[*config.FileReplacedError](err); replaced {
-		f, err = open()
+		f, err = openReceiptInRoot(root, dir, name)
 	}
 	if err != nil {
 		return in, err
@@ -844,19 +884,7 @@ func decodeReceipt(open func() (*os.File, error), id string) (Intent, error) {
 	return in, nil
 }
 
-func (in Intent) snapshotOwner(file string) (Intent, error) {
-	return in.snapshotOwnerWith(func() (Intent, error) {
-		return readReceipt(file, in.ID)
-	})
-}
-
 func (in Intent) snapshotOwnerInRoot(root *os.Root, name string) (Intent, error) {
-	return in.snapshotOwnerWith(func() (Intent, error) {
-		return readReceiptInRoot(root, in.Dir, name, in.ID)
-	})
-}
-
-func (in Intent) snapshotOwnerWith(reread func() (Intent, error)) (Intent, error) {
 	if in.activeAtRead || in.Ended || in.Held || (!in.Counts && !in.Sent) {
 		return in, nil
 	}
@@ -873,7 +901,7 @@ func (in Intent) snapshotOwnerWith(reread func() (Intent, error)) (Intent, error
 	// The owner may have updated or closed the receipt and exited after the
 	// first read. Re-read so callers observe its final state rather than a
 	// stale in-flight snapshot.
-	final, err := reread()
+	final, err := readReceiptInRoot(root, in.Dir, name, in.ID)
 	final.Dir = in.Dir
 	return final, err
 }
@@ -1115,9 +1143,5 @@ func remove(dir, id, suffix string) {
 		return
 	}
 	defer intentsRoot.Close()
-	beforeRemoveReceipt(dir, id, suffix)
-	path := filepath.Join(dir, id+suffix)
-	// A concurrent read of the record by another call blocks the
-	// removal on Windows: it is retried (config.YieldingToReaders).
-	_ = config.YieldingToReaders(func() error { return os.Remove(path) })
+	_ = removeInRoot(intentsRoot, dir, id, suffix)
 }

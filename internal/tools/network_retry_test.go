@@ -3279,3 +3279,241 @@ func verifyDoctorJSONRemoveFailureReturnsWarnAndRetries(t *testing.T, blockRemov
 		t.Fatalf("unexpected last journal line after doctor retry: %+v", last)
 	}
 }
+
+func TestD119_AllowProjectHoldsProjectlessSNATReceipt(t *testing.T) {
+	t.Setenv(config.EnvConfigDir, t.TempDir())
+	now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+	restore := clock.Now
+	clock.Now = func() time.Time { return now }
+	t.Cleanup(func() { clock.Now = restore })
+
+	const (
+		projectA   = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+		projectB   = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+		secretName = "other-project-secret-gw"
+	)
+
+	var posts atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/availability-zones", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"items":[{"id":%q,"name":"ru.AZ-1"}],"total":1}`, zoneAZ1)
+	})
+	mux.HandleFunc("GET /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"items":[],"total":0}`)
+	})
+	mux.HandleFunc("POST /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
+		posts.Add(1)
+		fmt.Fprintf(w, `{"id":"00000000-0000-4000-8000-0000000000c1","status":"CREATED"}`)
+	})
+	s := httptest.NewServer(mux)
+	t.Cleanup(s.Close)
+
+	for _, tc := range []struct {
+		name       string
+		recName    string
+		recTarget  string
+		callName   string
+		callTarget string
+	}{
+		{"same_name_and_zone", "egress", "availability_zone_id=" + zoneAZ1, "egress", zoneAZ1},
+		{"other_name_same_zone", secretName, "availability_zone_id=" + zoneAZ1, "egress", zoneAZ1},
+		{"same_name_empty_zone", "egress", "", "egress", zoneAZ1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			posts.Store(0)
+			root := t.TempDir()
+			newBoundRegistry := func() *Registry {
+				r := New(func(over map[string]any) (*engine.Engine, error) {
+					pid := projectA
+					if v, _ := over["ProjectID"].(string); v != "" {
+						pid = v
+					}
+					if pid != projectA {
+						return nil, ErrProjectNotAllowed
+					}
+					return &engine.Engine{
+						Config:   config.Config{ProjectID: pid, Region: "ru.AZ-1", KeyID: "org-shared-key", Secret: "org-shared-secret"},
+						Auth:     staticToken{},
+						Cloud:    provision.NewCloudRuAdapter(nil, s.URL),
+						StateDir: root,
+						Printer:  output.NewWithWriter(io.Discard, output.ModeText, false),
+					}, nil
+				})
+				r.SetStateDir(root)
+				r.SetProjectPolicy(projectscope.New([]string{projectA}))
+				return r
+			}
+
+			r := newBoundRegistry()
+			eng, err := r.newEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Plant an unrelated project-scoped receipt in an unallowed project to ensure zero leakage.
+			if _, err := intent.Open(intent.Dir(root), intent.Intent{
+				Tool:           "snat_create",
+				Name:           secretName,
+				Target:         "availability_zone_id=" + zoneAZ1,
+				ProjectID:      projectB,
+				Key:            eng.Maker(),
+				KeyFingerprint: makerFingerprint(eng),
+				PID:            99999999,
+				Sent:           true,
+				Ended:          true,
+				StartedAt:      now.Add(-time.Hour),
+				EndedAt:        now.Add(-time.Hour),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// Historical projectless SNAT receipt with undetermined outcome.
+			legacy, err := intent.Open(intent.Dir(root), intent.Intent{
+				Tool:           "snat_create",
+				Name:           tc.recName,
+				Target:         tc.recTarget,
+				ProjectID:      "",
+				Key:            eng.Maker(),
+				KeyFingerprint: makerFingerprint(eng),
+				PID:            99999999,
+				Sent:           true,
+				Ended:          true,
+				StartedAt:      now.Add(-time.Hour),
+				EndedAt:        now.Add(-time.Hour),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			receiptPath := filepath.Join(legacy.Dir, legacy.ID+".json")
+			beforeBytes, err := os.ReadFile(receiptPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			args := map[string]any{"name": tc.callName, "availability_zone_id": tc.callTarget, "confirmed": true}
+			for _, step := range []struct {
+				label string
+				shift time.Duration
+			}{
+				{"immediate", 0},
+				{"after_visibility_window", networkVisibilityWindow + time.Second},
+			} {
+				now = now.Add(step.shift)
+				out, text, failed := callNamed(t, newBoundRegistry(), "snat_create", args)
+				if !failed || out["status"] != "confirmation_required" || posts.Load() != 0 {
+					t.Fatalf("%s: expected safe hold with POST=0, posts=%d %s", step.label, posts.Load(), text)
+				}
+				if strings.Contains(text, projectB) || strings.Contains(text, secretName) {
+					t.Fatalf("%s: response leaked another project's receipt details: %s", step.label, text)
+				}
+			}
+
+			afterBytes, err := os.ReadFile(receiptPath)
+			if err != nil || !bytes.Equal(beforeBytes, afterBytes) {
+				t.Fatalf("historical projectless SNAT receipt changed: err=%v", err)
+			}
+		})
+	}
+}
+
+func verifyDoctorAbandonedUnsentRemoveFailureReturnsWarnAndRetries(t *testing.T, blockRemove func(t *testing.T, intentsDir, receiptID, receiptPath string) func()) {
+	t.Helper()
+	t.Setenv(config.EnvConfigDir, t.TempDir())
+
+	const (
+		projectA   = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+		secretName = "abandoned-secret-gw"
+	)
+
+	for _, bound := range []bool{false, true} {
+		mode := "unrestricted"
+		if bound {
+			mode = "allow_project"
+		}
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			r := New(func(over map[string]any) (*engine.Engine, error) {
+				pid := projectA
+				if v, _ := over["ProjectID"].(string); v != "" {
+					pid = v
+				}
+				if bound && pid != projectA {
+					return nil, ErrProjectNotAllowed
+				}
+				return &engine.Engine{
+					Config:   config.Config{ProjectID: pid, Region: "ru.AZ-1", KeyID: "key-abandoned", Secret: "secret-abandoned"},
+					Auth:     staticToken{},
+					StateDir: root,
+					Printer:  output.NewWithWriter(io.Discard, output.ModeText, false),
+				}, nil
+			})
+			r.SetStateDir(root)
+			if bound {
+				r.SetProjectPolicy(projectscope.New([]string{projectA}))
+			}
+
+			eng, err := r.newEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := intent.Open(intent.Dir(root), intent.Intent{
+				Tool:           "snat_create",
+				Name:           secretName,
+				Target:         "availability_zone_id=" + zoneAZ1,
+				ProjectID:      projectA,
+				Key:            eng.Maker(),
+				KeyFingerprint: makerFingerprint(eng),
+				PID:            99999999,
+				Counts:         true,
+				Sent:           false,
+				Ended:          false,
+				Held:           false,
+				StartedAt:      time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			receiptPath := filepath.Join(rec.Dir, rec.ID+".json")
+
+			unblock := blockRemove(t, intent.Dir(root), rec.ID, receiptPath)
+			unblocked := false
+			t.Cleanup(func() {
+				if !unblocked {
+					unblock()
+				}
+			})
+
+			checks := r.doctorRecords(t.Context(), root, eng, projectA)
+			var warnCheck *DoctorCheck
+			for i := range checks {
+				if checks[i].Name == "pending operation" {
+					warnCheck = &checks[i]
+					break
+				}
+			}
+			if warnCheck == nil || warnCheck.Status != CheckWarn {
+				t.Fatalf("doctor must return CheckWarn when abandoned unsent receipt cleanup fails, got %+v", checks)
+			}
+			if bound {
+				for _, secret := range []string{secretName, projectA, rec.ID, root} {
+					if strings.Contains(warnCheck.Detail, secret) {
+						t.Fatalf("bound doctor CheckWarn leaked %q in detail %q", secret, warnCheck.Detail)
+					}
+				}
+			}
+			if _, statErr := os.Lstat(receiptPath); statErr != nil {
+				t.Fatalf("abandoned receipt must still exist on disk while blocked: %v", statErr)
+			}
+
+			unblocked = true
+			unblock()
+			checks = r.doctorRecords(t.Context(), root, eng, projectA)
+			for _, c := range checks {
+				if c.Name == "pending operation" {
+					t.Fatalf("unexpected pending operation check after recovery: %+v", checks)
+				}
+			}
+			if _, statErr := os.Lstat(receiptPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("abandoned receipt must be removed after recovery, stat err=%v", statErr)
+			}
+		})
+	}
+}
