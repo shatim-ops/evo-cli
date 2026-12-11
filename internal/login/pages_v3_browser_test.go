@@ -13,9 +13,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -103,13 +105,79 @@ func TestPages_FitTheScreenAndButtonsStayOnOneLine(t *testing.T) {
 	br := startChrome(t, chrome)
 	for _, lang := range []string{i18n.RU, i18n.EN} {
 		i18n.SetLang(lang)
+		longerSess := &session{cfg: Config{Now: func() time.Time { return time.Date(2026, 11, 10, 8, 40, 0, 0, time.Local) }},
+			store: &twoProfiles{}, who: person{Sub: "u", Login: "demo@example.com"},
+			until:     time.Date(2026, 11, 10, 9, 10, 0, 0, time.Local),
+			choice:    Choice{Preselect: "prj-3", PreselectFrom: TFromProfile("default"), Days: 7},
+			unchecked: "x",
+			projects: []project{
+				{ID: "prj-1", Name: "analytics-dev", Customer: "c1", CustomerName: "ООО «Пример»", Allowed: true,
+					ExistingRoles: map[Audience]existingRole{ForMe: {Checked: true}, ForAgent: {Checked: true}}},
+				{ID: "prj-2", Name: "analytics-prod", Customer: "c1", CustomerName: "ООО «Пример»"},
+				{ID: "prj-3", Name: "ml-sandbox", Customer: "c1", CustomerName: "ООО «Пример»", Allowed: true,
+					ExistingRoles: map[Audience]existingRole{
+						ForMe:    {Checked: true, ExpiresAt: time.Date(2026, 12, 10, 8, 40, 0, 0, time.Local)},
+						ForAgent: {Checked: true, ExpiresAt: time.Date(2026, 12, 10, 8, 40, 0, 0, time.Local)},
+					}},
+				{ID: "prj-4", Name: "web-staging", Customer: "c2", CustomerName: "Demo Org", Allowed: true,
+					ExistingRoles: map[Audience]existingRole{ForMe: {Checked: true}, ForAgent: {Checked: true}}},
+				{ID: "prj-5", Name: "web-prod", Customer: "c2", CustomerName: "Demo Org"},
+			}}
+		longer := consentPage(longerSess)
+		ld := longer.data.(consentData)
+		ld.For = string(ForAgent)
+		longer.data = ld
+		unboundedSess := &session{cfg: Config{Now: func() time.Time { return time.Date(2026, 11, 10, 8, 40, 0, 0, time.Local) }},
+			store: &twoProfiles{}, who: person{Sub: "u", Login: "demo@example.com"},
+			until:     time.Date(2026, 11, 10, 9, 10, 0, 0, time.Local),
+			choice:    Choice{Preselect: "prj-3", PreselectFrom: TFromProfile("default"), Days: 7},
+			unchecked: "x",
+			projects: []project{
+				{ID: "prj-1", Name: "analytics-dev", Customer: "c1", CustomerName: "ООО «Пример»", Allowed: true,
+					ExistingRoles: map[Audience]existingRole{ForMe: {Checked: true}, ForAgent: {Checked: true}}},
+				{ID: "prj-3", Name: "ml-sandbox", Customer: "c1", CustomerName: "ООО «Пример»", Allowed: true,
+					ExistingRoles: map[Audience]existingRole{
+						ForMe:    {Checked: true, Unbounded: true},
+						ForAgent: {Checked: true, Unbounded: true},
+					}},
+			}}
+		unboundedPage := consentPage(unboundedSess)
+		ud := unboundedPage.data.(consentData)
+		ud.For = string(ForAgent)
+		unboundedPage.data = ud
+		unparsedSess := &session{cfg: Config{Now: func() time.Time { return time.Date(2026, 11, 10, 8, 40, 0, 0, time.Local) }},
+			store: &twoProfiles{}, who: person{Sub: "u", Login: "demo@example.com"},
+			until:     time.Date(2026, 11, 10, 9, 10, 0, 0, time.Local),
+			choice:    Choice{Preselect: "prj-3", PreselectFrom: TFromProfile("default"), Days: 7},
+			unchecked: "x",
+			projects: []project{
+				{ID: "prj-1", Name: "analytics-dev", Customer: "c1", CustomerName: "ООО «Пример»", Allowed: true,
+					ExistingRoles: map[Audience]existingRole{ForMe: {Checked: true}, ForAgent: {Checked: true}}},
+				{ID: "prj-3", Name: "ml-sandbox", Customer: "c1", CustomerName: "ООО «Пример»", Allowed: true,
+					ExistingRoles: map[Audience]existingRole{
+						ForMe:    {Checked: true, Unparseable: true},
+						ForAgent: {Checked: true, Unparseable: true},
+					}},
+			}}
+		unparsedPage := consentPage(unparsedSess)
+		upd := unparsedPage.data.(consentData)
+		upd.For = string(ForAgent)
+		unparsedPage.data = upd
+		doneUnparseable := done
+		doneUnparseable.RoleKept = true
+		doneUnparseable.RoleUnbounded = false
+		doneUnparseable.RoleExpiresAt = time.Time{}
 		pages := map[string]page{
-			"consent08": tallestConsent(false),
-			"consent09": tallestConsent(true),
-			"done":      donePage(done).signed(user),
-			"cancelled": cancelledPage().signed(user),
-			"error":     errorPage(errors.New("the cloud did not answer")).signed(user),
-			"refused":   refusedPage(tForeignTitle(), tForeignLink()).signed(user),
+			"consent08":        tallestConsent(false),
+			"consent09":        tallestConsent(true),
+			"consent09long":    longer,
+			"consent09forever": unboundedPage,
+			"consent09unparse": unparsedPage,
+			"done":             donePage(done).signed(user),
+			"doneUnparseable":  donePage(doneUnparseable).signed(user),
+			"cancelled":        cancelledPage().signed(user),
+			"error":            errorPage(errors.New("the cloud did not answer")).signed(user),
+			"refused":          refusedPage(tForeignTitle(), tForeignLink()).signed(user),
 		}
 		for name, p := range pages {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -133,6 +201,44 @@ func TestPages_FitTheScreenAndButtonsStayOnOneLine(t *testing.T) {
 					}
 					if got := br.eval(t, wrappedButtons); got != "" {
 						t.Errorf("%s: buttons not on one line: %s", label, got)
+					}
+					if name == "consent09long" {
+						roleRow := br.eval(t, `(()=>{const row=document.querySelectorAll('.plan .row .rt')[1];return row?row.innerText.trim():''})()`)
+						want := tPlanExistingRole(tQuoted(auth.LoginRoleDisplayName), "10.12.2026", false)
+						forbid := tPlanRoleFallback(tQuoted(auth.LoginRoleDisplayName))
+						if !strings.Contains(roleRow, "17.11.2026") || !strings.Contains(roleRow, want) || strings.Contains(roleRow, forbid) {
+							t.Errorf("%s: visible role row = %q, want key 17.11.2026 and %q without fallback %q", label, roleRow, want, forbid)
+						}
+					}
+					if name == "consent09forever" {
+						// Verify in real Chromium CSS that the account tooltip for an
+						// unbounded role shows the unbounded wording and never claims expiry,
+						// and the visible role row shows unbounded wording without fallback.
+						roleRow := br.eval(t, `(()=>{const row=document.querySelectorAll('.plan .row .rt')[1];return row?row.innerText.trim():''})()`)
+						want := tPlanExistingRole(tQuoted(auth.LoginRoleDisplayName), tUnbounded(), true)
+						forbid := tPlanRoleFallback(tQuoted(auth.LoginRoleDisplayName))
+						if !strings.Contains(roleRow, "17.11.2026") || !strings.Contains(roleRow, want) || strings.Contains(roleRow, forbid) {
+							t.Errorf("%s: visible role row = %q, want key 17.11.2026 and %q without fallback %q", label, roleRow, want, forbid)
+						}
+						tip := br.eval(t, `(()=>{const el=document.getElementById('h-account');const parts=[...el.childNodes].filter(n=>n.nodeType===3||getComputedStyle(n).display!=='none').map(n=>n.textContent);return parts.join('').trim()})()`)
+						if tip != tAccountHintUnbounded() {
+							t.Errorf("%s: #h-account visible tooltip = %q, want %q", label, tip, tAccountHintUnbounded())
+						}
+					}
+					if name == "consent09unparse" {
+						// Verify in real Chromium CSS that unparseable role preview renders
+						// the kept-unchanged wording and never promises a minimum key term,
+						// and that the role tooltip agrees with it.
+						roleRow := br.eval(t, `(()=>{const row=document.querySelectorAll('.plan .row .rt')[1];return row?row.innerText.trim():''})()`)
+						want := tPlanRoleUnparseable(tQuoted(auth.LoginRoleDisplayName))
+						forbid := tPlanRoleUnknown(tQuoted(auth.LoginRoleDisplayName))
+						if !strings.Contains(roleRow, want) || strings.Contains(roleRow, forbid) {
+							t.Errorf("%s: visible role row = %q, want %q and not %q", label, roleRow, want, forbid)
+						}
+						roleTip := br.eval(t, `(()=>{const el=document.getElementById('h-role');const parts=[...el.childNodes].filter(n=>n.nodeType===3||getComputedStyle(n).display!=='none').map(n=>n.textContent);return parts.join('').trim()})()`)
+						if roleTip != tRoleNote() {
+							t.Errorf("%s: #h-role visible tooltip = %q, want %q", label, roleTip, tRoleNote())
+						}
 					}
 				}
 			}
