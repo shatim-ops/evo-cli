@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -205,6 +206,26 @@ func TestDestroy_ReportsLastObservedVMStatusWhenLaterReadsTimeOut(t *testing.T) 
 		}
 		if cloud.getCalls != 2 {
 			t.Errorf("want one successful poll and one timed out poll, got %d calls", cloud.getCalls)
+		}
+	})
+}
+
+func TestDestroy_UnknownVMStatusIsMarkedUntrusted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cloud := &destroyBudgetCloud{
+			onGet: func(context.Context) (*provision.VM, error) {
+				return &provision.VM{ID: destroyBudgetVMID, Status: "stopping\ncustom-state-text-999"}, nil
+			},
+		}
+		r, dir := destroyBudgetRegistry(t, cloud, MCPCallBudget)
+		t.Chdir(dir)
+		text, isErr := r.handlers["destroy"](t.Context(), map[string]any{"name": "web", "confirmed": true})
+		ans := parseAnswer(t, text)
+		if isErr || ans["status"] != "deleting" || ans["vm_status"] != "unknown" {
+			t.Fatalf("want deleting with unknown vm_status, got %s", text)
+		}
+		if !slices.Contains(stringList(ans["_untrusted"]), "vm_status") {
+			t.Errorf("vm_status missing from _untrusted: %s", text)
 		}
 	})
 }

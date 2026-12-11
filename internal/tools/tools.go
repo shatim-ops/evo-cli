@@ -4299,6 +4299,9 @@ func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, project
 			}
 		}
 	}
+	if vmStatus != "" {
+		vmStatus = provision.SafeVMStatus(vmStatus)
+	}
 	out := map[string]any{"status": "deleting", "vm_id": target.ID, "name": target.Name, "vm_status": firstNonEmptyStr(vmStatus, "deleting"), "cleanup_pending": true,
 		"next": i18n.Tf("Cloud.ru is deleting VM %q. The VM is billed until it is gone.", "Cloud.ru удаляет ВМ %q. Пока ВМ существует, она оплачивается.", target.ID) + " " + i18n.T("Use the same destroy call in next_args to continue waiting.", "Продолжите ожидание тем же вызовом destroy с параметрами из next_args.")}
 
