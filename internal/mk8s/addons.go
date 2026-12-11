@@ -42,8 +42,9 @@ type Addon struct {
 	// Categories are Russian words of the console ("Сети", "Мониторинг").
 	Categories []string `json:"categories,omitempty"`
 	// IsBillable is the catalogue's flag; the server-side filter on it does
-	// not match it (api-probe #5), so callers filter themselves.
-	IsBillable bool   `json:"isBillable"`
+	// not match it (api-probe #5), so callers filter themselves. Nil when
+	// omitted by the API (optional in GET /v3/addons, no default).
+	IsBillable *bool  `json:"isBillable,omitempty"`
 	CreatedAt  string `json:"createdAt,omitempty"`
 	UpdatedAt  string `json:"updatedAt,omitempty"`
 }
