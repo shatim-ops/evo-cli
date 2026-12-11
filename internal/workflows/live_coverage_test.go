@@ -58,9 +58,7 @@ func TestWorkflows_LiveCoverage(t *testing.T) {
 	// These scenarios share resources with the release's other changes.
 	// As their tools land, also check the scenario against the real registry.
 	pending := map[string]string{
-		"interface_get":   "evo vpc interface-get",
-		"list_interfaces": "evo vpc interfaces",
-		"vm_history":      "evo vm history",
+		"vm_history": "evo vm history",
 	}
 	checkLiveCoverageRows(t, pending, inventory.PendingIntegration, false)
 	for _, row := range inventory.PendingIntegration {

@@ -313,6 +313,8 @@
 | `subnet_delete` | `evo vpc subnet-delete` | удаляет | `subnet_id` или `name` | Delete a subnet. | Удалить подсеть |
 | `list_security_groups` | `evo vpc security-groups` | нет | — | List Cloud.ru security groups (UUID, name, availability zone). | Группы безопасности (с --rules — вместе с правилами) |
 | `list_floating_ips` | `evo vpc fips` | нет | — | List Cloud.ru floating IPs (address, state, whether available to attach, zone when the API names it). | Floating IP: адрес, состояние, свободен ли |
+| `list_interfaces` | `evo vpc interfaces` | нет | — | List project interfaces: IP (private for regular, public for direct_ip), floating IP, state, type, primary, vm, subnet, security groups. | Сетевые интерфейсы проекта, включая свободные |
+| `interface_get` | `evo vpc interface-get` | нет | `interface_id` | Read one project network interface by UUID: owner VM, free (true/false/"unknown"; not_checked when vm is omitted; check free==true in JSON for confirmed free) … | Карточка сетевого интерфейса по UUID |
 | `sg_rule_create` | `evo vpc sg-rule-create` | да | `security_group`, `direction`, `protocol`, `ports` | Add one rule to a Cloud.ru security group: direction, protocol, ports and source (CIDR or another group; no default — ask the person). | Добавить правило в группу безопасности |
 | `sg_rule_delete` | `evo vpc sg-rule-delete` | удаляет | `security_group`, `rule_id` | Delete one rule of a Cloud.ru security group by its id (from list_security_groups with rules=true). | Удалить правило группы безопасности по его id |
 | `release_floating_ip` | `evo vpc fip-release` | удаляет | `id` или `ip_address` | Release (delete) a floating IP, freeing it from the project. | Освободить floating IP (адрес, занятый ВМ или SNAT-шлюзом, не освобождается) |

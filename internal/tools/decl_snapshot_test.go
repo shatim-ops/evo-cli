@@ -77,6 +77,9 @@ func set(f any) bool { v := reflect.ValueOf(f); return v.IsValid() && !v.IsNil()
 
 func idArgSnap(a idArg) string {
 	s := fmt.Sprintf("%s why=%q target=%v ids=%v", a.name, a.why, a.target, set(a.ids))
+	if a.listTool != "" {
+		s += fmt.Sprintf(" list=%q", a.listTool)
+	}
 	if k := a.kind; k != nil {
 		s += fmt.Sprintf(" kind={what:%q byName:%v list:%q check:%v project:%v card:%v}",
 			k.what, k.byName, k.listTool, set(k.check), set(k.project), set(k.card))
