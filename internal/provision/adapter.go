@@ -591,7 +591,7 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		if evidence != nil {
 			cause = errors.Join(evidence, cause)
 		}
-		return nil, clierrors.Wrap(notFoundCode(path), i18n.Tf("resource not found: %s %s", "ресурс не найден: %s %s", method, path),
+		return nil, clierrors.Wrap(notFoundCode(path), i18n.Tf("resource not found: %s %s", "ресурс не найден — %s %s", method, path),
 			i18n.T("Verify the resource ID and API endpoint", "Проверьте ID ресурса и адрес API"), cause)
 
 	case resp.StatusCode >= 500 && resp.StatusCode < 600 && method == http.MethodGet && resp.Header.Get(httpretry.Replaced) == "":

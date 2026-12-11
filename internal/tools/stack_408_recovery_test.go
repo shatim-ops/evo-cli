@@ -238,6 +238,7 @@ func TestStackStatus_ARCreateRecoveredWithoutOpIDChecksReadinessByID(t *testing.
 			prevInterval := stackCrankInterval
 			stackCrankInterval = time.Millisecond
 			t.Cleanup(func() { stackCrankInterval = prevInterval })
+			const registryID = "55555555-2222-4333-8444-555555555502"
 			var posts atomic.Int32
 			var listCalls atomic.Int32
 			var getCalls atomic.Int32
@@ -254,19 +255,19 @@ func TestStackStatus_ARCreateRecoveredWithoutOpIDChecksReadinessByID(t *testing.
 					if listCalls.Add(1) <= 2 {
 						_, _ = w.Write([]byte(`{"registries":[]}`))
 					} else {
-						_, _ = w.Write([]byte(`{"registries":[{"id":"reg-408","name":"myreg","status":"ACTIVE"}]}`))
+						_, _ = w.Write([]byte(`{"registries":[{"id":"` + registryID + `","name":"myreg","status":"ACTIVE"}]}`))
 					}
 					return true
 				case req.Method == http.MethodPost && req.URL.Path == "/v1/registries":
 					posts.Add(1)
 					http.Error(w, `{"message":"request timeout"}`, http.StatusRequestTimeout)
 					return true
-				case req.Method == http.MethodGet && req.URL.Path == "/v1/registries/reg-408":
+				case req.Method == http.MethodGet && req.URL.Path == "/v1/registries/"+registryID:
 					idx := int(getCalls.Add(1)) - 1
 					if idx >= len(tc.statuses) {
 						idx = len(tc.statuses) - 1
 					}
-					_, _ = fmt.Fprintf(w, `{"id":"reg-408","name":"myreg","status":%q}`, tc.statuses[idx])
+					_, _ = fmt.Fprintf(w, `{"id":%q,"name":"myreg","status":%q}`, registryID, tc.statuses[idx])
 					return true
 				}
 				return false
@@ -287,8 +288,8 @@ func TestStackStatus_ARCreateRecoveredWithoutOpIDChecksReadinessByID(t *testing.
 				t.Errorf("POST count = %d, want 1", n)
 			}
 			outputs, _ := got["outputs"].(map[string]any)
-			if outputs["registry"] != "reg-408" {
-				t.Errorf("outputs.registry = %v, want reg-408", outputs["registry"])
+			if outputs["registry"] != registryID {
+				t.Errorf("outputs.registry = %v, want %s", outputs["registry"], registryID)
 			}
 		})
 	}

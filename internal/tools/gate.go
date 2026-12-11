@@ -254,9 +254,9 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 			}
 			if !dryRun {
 				r.settleHeld(ctx, t.Name, args, text)
-			}
-			if !guarded {
-				text = r.questionNamesTheCut(ctx, t.Name, args, text)
+				if !guarded {
+					text = r.questionNamesTheCut(ctx, t.Name, args, text)
+				}
 			}
 			return r.namedKept(ctx, t.Name, args, text), isErr
 		}
