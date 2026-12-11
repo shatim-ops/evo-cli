@@ -22,7 +22,9 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/vpc"
 )
 
 // Snapshot the receipts before looking up the object to be deleted. At the end
@@ -254,10 +256,46 @@ func (d *networkDeletion) senderActive(ctx context.Context, r *Registry, tool st
 	return false
 }
 
+type deleteMatchKind uint8
+
+const (
+	deleteMatchNone deleteMatchKind = iota
+	deleteMatchUnique
+	deleteMatchAmbiguous
+)
+
+func isPendingDeleteReceipt(d *networkDeletion) bool {
+	return d != nil && (d.made.DeleteOperation != "" || d.made.DeleteStartedAt != 0)
+}
+
 func hasPendingDelete(receipts []networkDeletion) bool {
 	for i := range receipts {
-		mc := receipts[i].made
-		if mc.DeleteOperation != "" || mc.DeleteStartedAt != 0 {
+		if isPendingDeleteReceipt(&receipts[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func pendingDeleteAmbiguousErr() error {
+	return pager.Incomplete(i18n.T(
+		"cannot verify the pending deletion because multiple live resources share this target",
+		"не удалось проверить незавершённое удаление: несколько действующих ресурсов используют эту цель",
+	))
+}
+
+func containsRowID(rows []map[string]any, id string) bool {
+	for _, row := range rows {
+		if stringArg(row, "id") == id {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLiveNamedRowID(rows []map[string]any, name, id string) bool {
+	for _, row := range rows {
+		if stringArg(row, "name") == name && !statusGone(madeState(row)) && stringArg(row, "id") == id {
 			return true
 		}
 	}
@@ -276,21 +314,37 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		tool := decls[create].Created.delete
 		id := stringArg(args, decls[tool].Delete.arg)
 		async := receiptOperation(create) != ""
-		match := func(ctx context.Context, gone bool) *networkDeletion {
+		match := func(ctx context.Context, gone bool) (*networkDeletion, bool) {
 			var found *networkDeletion
+			ambiguous := false
 			for i := range receipts {
 				d := &receipts[i]
 				if d.made.ID != "" && d.made.ID != id || gone && !d.previouslySeen(id) {
 					continue
 				}
-				if r.deleteResourceMatches(ctx, d, args, id, gone) {
+				switch r.deleteResourceMatches(ctx, d, args, id, gone) {
+				case deleteMatchUnique:
 					if found != nil {
-						return nil
+						if isPendingDeleteReceipt(found) || isPendingDeleteReceipt(d) {
+							ambiguous = true
+						}
+						found = nil
+						continue
 					}
-					found = d
+					if !ambiguous {
+						found = d
+					}
+				case deleteMatchAmbiguous:
+					if isPendingDeleteReceipt(d) {
+						ambiguous = true
+						found = nil
+					}
 				}
 			}
-			return found
+			if ambiguous {
+				return nil, true
+			}
+			return found, false
 		}
 		resolvePending := func(ctx context.Context, d *networkDeletion, priorAnswer string) (string, bool, bool) {
 			previous := d.made
@@ -336,7 +390,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			if !p.answerErr {
 				switch answerStatus(p.answer) {
 				case "already_deleted":
-					if d := match(ctx, true); d != nil {
+					if d, _ := match(ctx, true); d != nil {
 						if d.made.DeleteOperation != "" {
 							if !d.made.deleting(d.eng) {
 								return p, nil
@@ -358,7 +412,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					}
 				case "deleting":
 					if async {
-						if d := match(ctx, false); d != nil {
+						if d, _ := match(ctx, false); d != nil {
 							if ans, isErr, handled := resolvePending(ctx, d, p.answer); handled {
 								return answered(ans, isErr), nil
 							}
@@ -369,7 +423,11 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			return p, nil
 		}
 		if async && hasPendingDelete(receipts) {
-			if d := match(ctx, false); d != nil {
+			d, ambiguous := match(ctx, false)
+			if ambiguous {
+				return nil, pendingDeleteAmbiguousErr()
+			}
+			if d != nil {
 				if ans, isErr, handled := resolvePending(ctx, d, ""); handled {
 					return answered(ans, isErr), nil
 				}
@@ -377,7 +435,10 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		}
 		run := p.Execute
 		p.Execute = func(ctx context.Context) (string, bool) {
-			d := match(ctx, false)
+			d, ambiguous := match(ctx, false)
+			if ambiguous {
+				return errResult(pendingDeleteAmbiguousErr()), true
+			}
 			if d == nil {
 				return run(ctx)
 			}
@@ -428,7 +489,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 
 // Only the delete's own project is consulted. For a route or gateway the
 // complete collection establishes the parent, canonical key and resource ID.
-func (r *Registry) deleteResourceMatches(ctx context.Context, d *networkDeletion, args map[string]any, id string, gone bool) bool {
+func (r *Registry) deleteResourceMatches(ctx context.Context, d *networkDeletion, args map[string]any, id string, gone bool) deleteMatchKind {
 	mc := d.made
 	var rows []map[string]any
 	var err error
@@ -436,11 +497,11 @@ func (r *Registry) deleteResourceMatches(ctx context.Context, d *networkDeletion
 	case "dns_record_create":
 		zone, ok := strings.CutPrefix(mc.Target, "zone_id=")
 		if !ok {
-			return false
+			return deleteMatchNone
 		}
 		z, ok := r.dnsRecordZoneForDeletion(ctx, args, id, zone, gone)
 		if !ok {
-			return false
+			return deleteMatchNone
 		}
 		// Record GET is authoritative for the object by ID even when its
 		// zone's list still lags. A row without its parent needs the list.
@@ -450,23 +511,26 @@ func (r *Registry) deleteResourceMatches(ctx context.Context, d *networkDeletion
 				parent := firstNonEmptyStr(stringArg(row, z.visibility+"ZoneId"), stringArg(row, z.visibility+"_zone_id"))
 				if parent != "" {
 					if projectscope.Canonical(parent) != z.id {
-						return false
+						return deleteMatchNone
 					}
 					wantName, wantType, ok := strings.Cut(mc.Name, "\x00")
 					if !ok {
-						return false
+						return deleteMatchNone
 					}
 					raw, typ := stringArg(row, "name"), asciiLower(stringArg(row, "type"))
 					if raw != "" {
 						name, err := listedDNSName(raw, z.domain)
 						if err != nil || name != wantName {
-							return false
+							return deleteMatchNone
 						}
 					}
 					if typ != "" && typ != wantType {
-						return false
+						return deleteMatchNone
 					}
-					return raw != "" && typ != "" || mc.ID == id && mc.OperationID != ""
+					if raw != "" && typ != "" || mc.ID == id && mc.OperationID != "" {
+						return deleteMatchUnique
+					}
+					return deleteMatchNone
 				}
 			}
 		}
@@ -474,53 +538,65 @@ func (r *Registry) deleteResourceMatches(ctx context.Context, d *networkDeletion
 	case "vpc_route_create":
 		vpcID := projectscope.Canonical(stringArg(args, "vpc_id"))
 		if mc.Target != "vpc_id="+vpcID {
-			return false
+			return deleteMatchNone
 		}
 		cli, e := r.vpcClient(ctx)
 		if e != nil {
-			return false
+			return deleteMatchNone
 		}
 		view, e := routeDeletionView(ctx, cli, vpcID)
 		parent := view.parent
 		if e != nil || projectscope.Canonical(stringArg(parent, "id")) != vpcID || projectscope.Canonical(projectField(parent)) != projectscope.Canonical(mc.ProjectID) {
-			return false
+			return deleteMatchNone
 		}
 		rows = make([]map[string]any, 0, len(view.routes))
 		for _, row := range view.routes {
 			cp := maps.Clone(row)
 			cp["name"] = row["subnet"]
+			rawStatus, _, _ := vpc.RouteState(row)
+			cp["status"] = rawStatus
+			delete(cp, "state")
 			rows = append(rows, cp)
 		}
 	case "snat_create":
 		rows, err = gatewaysForDelete(ctx, d.eng)
 		if err != nil || rows == nil {
-			return false
+			return deleteMatchNone
 		}
 		zone, ok := strings.CutPrefix(mc.Target, "availability_zone_id=")
 		if !ok {
-			return false
+			return deleteMatchNone
 		}
 		matches, err := matchingSNAT(rows, mc.Name, zone)
-		if err != nil || len(matches) > 1 {
-			return false
+		if err != nil {
+			return deleteMatchNone
+		}
+		if len(matches) > 1 {
+			if !gone && (mc.ID == id || containsRowID(matches, id)) {
+				return deleteMatchAmbiguous
+			}
+			return deleteMatchNone
 		}
 		if !gone {
-			return len(matches) == 1 && stringArg(matches[0], "id") == id
+			if len(matches) == 1 && stringArg(matches[0], "id") == id {
+				return deleteMatchUnique
+			}
+			return deleteMatchNone
 		}
 	default:
-		return false
+		return deleteMatchNone
 	}
 	if err != nil {
-		return false
+		return deleteMatchNone
 	}
 	prefix := decls[decls[mc.Tool].Created.delete].Delete.statePrefix
 	if gone {
 		for _, row := range rows {
 			if !statusGoneWithPrefix(madeState(row), prefix) && (stringArg(row, "id") == id || strings.TrimSpace(stringArg(row, "id")) == "") {
-				return false
+				return deleteMatchNone
 			}
 		}
-		return true
+		return deleteMatchUnique
 	}
 	if prefix != "" {
 		live := make([]map[string]any, 0, len(rows))
@@ -532,7 +608,16 @@ func (r *Registry) deleteResourceMatches(ctx context.Context, d *networkDeletion
 		rows = live
 	}
 	row, err := uniqueLiveName(rows, mc.Name)
-	return err == nil && stringArg(row, "id") == id
+	if err != nil {
+		if mc.ID == id || hasLiveNamedRowID(rows, mc.Name, id) {
+			return deleteMatchAmbiguous
+		}
+		return deleteMatchNone
+	}
+	if stringArg(row, "id") == id {
+		return deleteMatchUnique
+	}
+	return deleteMatchNone
 }
 
 func statusWithoutPrefix(status, prefix string) string {
@@ -634,7 +719,7 @@ func (r *Registry) pendingNetworkDelete(ctx context.Context, d *networkDeletion,
 			// A list miss by name is insufficient. Verify the signed ID
 			// and parent while the create still holds the target lock.
 			read, cancel := context.WithTimeout(httpretry.Once(ctx), goingOnLimit)
-			gone = r.deleteResourceMatches(read, d, args, mc.ID, true)
+			gone = r.deleteResourceMatches(read, d, args, mc.ID, true) == deleteMatchUnique
 			cancel()
 		}
 		if gone {

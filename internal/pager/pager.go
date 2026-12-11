@@ -128,12 +128,26 @@ func UnpagedObjects[T any](data []byte, field string) ([]T, error) {
 // ItemProgress records the stable identities encountered on successive pages.
 type ItemProgress struct {
 	seen      map[string]bool
+	first     map[string]any
 	lastToken string
 }
 
 // CheckProgress rejects a nonempty page consisting entirely of identities
 // already seen. A row with no known identity cannot prove a repeat.
 func CheckProgress[T any](p *ItemProgress, items []T, next string, key func(T) string) error {
+	return checkProgress(p, items, next, key, nil)
+}
+
+// CheckProgressAllowTerminalOverlap behaves like CheckProgress, except that a
+// final page (next == "") whose items were all previously seen is accepted when
+// every repeated item satisfies same(previous, current). A continuation page
+// (next != "") with no new identities, a repeated token, or any conflicting
+// duplicate on any page is still rejected as incomplete.
+func CheckProgressAllowTerminalOverlap[T any](p *ItemProgress, items []T, next string, key func(T) string, same func(prev, cur T) bool) error {
+	return checkProgress(p, items, next, key, same)
+}
+
+func checkProgress[T any](p *ItemProgress, items []T, next string, key func(T) string, same func(prev, cur T) bool) error {
 	if next != "" && next == p.lastToken {
 		return RepeatedToken(next)
 	}
@@ -144,14 +158,35 @@ func CheckProgress[T any](p *ItemProgress, items []T, next string, key func(T) s
 	fresh := false
 	for _, item := range items {
 		id := key(item)
-		if id == "" || !p.seen[id] {
+		if id == "" {
 			fresh = true
+			continue
 		}
-		if id != "" {
+		if !p.seen[id] {
+			fresh = true
 			p.seen[id] = true
+			if same != nil {
+				if p.first == nil {
+					p.first = map[string]any{}
+				}
+				p.first[id] = item
+			}
+			continue
+		}
+		if same != nil {
+			prev, ok := p.first[id].(T)
+			if !ok || !same(prev, item) {
+				return Incomplete(i18n.T(
+					"a page repeats an item with conflicting attributes",
+					"страница повторяет объект с противоречивыми атрибутами",
+				))
+			}
 		}
 	}
 	if len(items) != 0 && !fresh {
+		if next == "" && same != nil {
+			return nil
+		}
 		return NoNewItems(len(p.seen), -1)
 	}
 	return nil

@@ -91,4 +91,65 @@ func TestVPCLists_PageShapesAndContinuation(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("routes/terminal-duplicate-and-guards", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			pages   []string
+			wantLen int // -1 means API_ERROR
+		}{
+			{
+				name: "terminal_equivalent_duplicate_only",
+				pages: []string{
+					`{"routes":[{"id":"r1","subnet":"192.0.2.0/24","status":"ROUTE_STATUS_CREATED","nextHop":{"ip":{"address":"10.0.0.1"}}}],"nextPageToken":"p2"}`,
+					`{"routes":[{"id":"r1","subnet":"192.0.2.0/24","status":"ROUTE_STATUS_CREATED","nextHop":{"ip":{"address":"10.0.0.1"}}}]}`,
+				},
+				wantLen: 2,
+			},
+			{
+				name: "terminal_conflicting_duplicate_rejected",
+				pages: []string{
+					`{"routes":[{"id":"r1","subnet":"192.0.2.0/24","status":"ROUTE_STATUS_CREATED","nextHop":{"ip":{"address":"10.0.0.1"}}}],"nextPageToken":"p2"}`,
+					`{"routes":[{"id":"r1","subnet":"192.0.2.0/24","status":"ROUTE_STATUS_CREATED","nextHop":{"ip":{"address":"10.0.0.2"}}}]}`,
+				},
+				wantLen: -1,
+			},
+			{
+				name: "non_terminal_duplicate_rejected",
+				pages: []string{
+					`{"routes":[{"id":"r1","subnet":"192.0.2.0/24","status":"ROUTE_STATUS_CREATED"}],"nextPageToken":"p2"}`,
+					`{"routes":[{"id":"r1","subnet":"192.0.2.0/24","status":"ROUTE_STATUS_CREATED"}],"nextPageToken":"p3"}`,
+				},
+				wantLen: -1,
+			},
+			{
+				name: "repeated_token_rejected",
+				pages: []string{
+					`{"routes":[{"id":"r1","subnet":"192.0.2.0/24","status":"ROUTE_STATUS_CREATED"}],"nextPageToken":"p2"}`,
+					`{"routes":[{"id":"r2","subnet":"198.51.100.0/24","status":"ROUTE_STATUS_CREATED"}],"nextPageToken":"p2"}`,
+				},
+				wantLen: -1,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reads := 0
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					reads++
+					if reads > len(tc.pages) {
+						t.Fatalf("too many page reads (%d)", reads)
+					}
+					_, _ = io.WriteString(w, tc.pages[reads-1])
+				}))
+				defer srv.Close()
+				got, err := New("tok", "proj", srv.URL).ListRoutes(context.Background(), "vpc-1")
+				if tc.wantLen < 0 {
+					if got != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+						t.Fatalf("got=%v err=%v, want nil and API_ERROR", got, err)
+					}
+				} else if err != nil || len(got) != tc.wantLen {
+					t.Fatalf("got=%v err=%v, want %d rows", got, err, tc.wantLen)
+				}
+			})
+		}
+	})
 }

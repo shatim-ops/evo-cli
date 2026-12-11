@@ -501,3 +501,260 @@ func TestVpcRouteDelete_DuplicatePagesPreserveSignedDeleteReceipt(t *testing.T) 
 		}
 	}
 }
+
+// When a route has an active signed pending delete receipt and, after a
+// restart, the route list shows two distinct live route IDs sharing the same
+// CIDR (A still in CREATED on page 1, sibling B in CREATED on page 2),
+// repeating vpc_route_delete for A must refuse before preview and write with
+// API_ERROR (never sending a second DELETE for either confirmed=false or
+// confirmed=true), and calling vpc_route_delete for sibling B must never bind
+// A's receipt operation to B.
+func TestVpcRouteDelete_LiveSiblingSameCIDRStopsBeforeSecondDelete(t *testing.T) {
+	for _, confirmed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("confirmed_%v", confirmed), func(t *testing.T) {
+			faultToolsIsolate(t)
+			postPath := "/v1/vpcs/" + faultVPC + "/routes/static"
+			operationPath := "/v1/vpcs/operations/"
+			createArgs := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.3/24", "next_hop_vip_id": resForeign, "confirmed": true}
+			firstDeleteArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
+			repeatDeleteArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": confirmed}
+			siblingPreviewArgs := map[string]any{"vpc_id": faultVPC, "route_id": resForeign, "confirmed": false}
+
+			root := t.TempDir()
+			visible := false
+			showSiblingPages := false
+			posts, deletes, polls := 0, 0, 0
+			page1Reads, page2Reads := 0, 0
+
+			api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+				switch {
+				case req.Method == http.MethodPost && req.URL.Path == postPath:
+					posts++
+					visible = true
+					fmt.Fprintf(w, `{"id":%q}`, receiptOperationID)
+				case req.Method == http.MethodDelete && req.URL.Path == postPath+"/"+resMine:
+					deletes++
+					op := resOther
+					if deletes > 1 {
+						op = zoneOther
+					}
+					fmt.Fprintf(w, `{"id":%q,"done":false}`, op)
+				case req.Method == http.MethodGet && req.URL.Path == operationPath+resOther:
+					polls++
+					fmt.Fprintf(w, `{"id":%q,"done":false,"resourceId":%q}`, resOther, resMine)
+				case req.Method == http.MethodGet && req.URL.Path == postPath:
+					if showSiblingPages {
+						if req.URL.Query().Get("pageToken") == "page-2" {
+							page2Reads++
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"routes": []map[string]any{
+									{
+										"id":     resForeign,
+										"subnet": "192.0.2.0/24",
+										"status": "ROUTE_STATUS_CREATED",
+										"vpcId":  faultVPC,
+									},
+								},
+							})
+							return true
+						}
+						page1Reads++
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"routes": []map[string]any{
+								{
+									"id":     resMine,
+									"subnet": "192.0.2.0/24",
+									"status": "ROUTE_STATUS_CREATED",
+									"vpcId":  faultVPC,
+								},
+							},
+							"nextPageToken": "page-2",
+						})
+						return true
+					}
+					routes := []map[string]any{}
+					if visible {
+						routes = append(routes, map[string]any{
+							"id":     resMine,
+							"subnet": "192.0.2.0/24",
+							"status": "ROUTE_STATUS_CREATED",
+							"vpcId":  faultVPC,
+						})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"routes": routes})
+				case req.URL.Path == "/v1/vpcs/"+faultVPC:
+					fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
+				default:
+					t.Fatalf("unexpected %s %s", req.Method, req.URL)
+				}
+				return true
+			}}
+
+			fresh := func() *Registry { r := apiFakeRegistry(t, api); r.SetStateDir(root); return r }
+			r := fresh()
+			if _, reply, bad := callNamed(t, r, "vpc_route_create", createArgs); bad || posts != 1 || madeFiles(t, r) != 1 {
+				t.Fatalf("create: %s (posts=%d receipts=%d)", reply, posts, madeFiles(t, r))
+			}
+			if m, reply, bad := callNamed(t, r, "vpc_route_delete", firstDeleteArgs); bad || deletes != 1 || m["operation_id"] != resOther {
+				t.Fatalf("first delete: %s (deletes=%d)", reply, deletes)
+			}
+
+			// Restart: route A is still CREATED on page 1 and live sibling B
+			// shares the same CIDR on page 2.
+			showSiblingPages = true
+			r = fresh()
+			m, reply, bad := callNamed(t, r, "vpc_route_delete", repeatDeleteArgs)
+			if page1Reads != 1 || page2Reads != 1 {
+				t.Fatalf("page reads = (%d, %d), want (1, 1): %s", page1Reads, page2Reads, reply)
+			}
+			if !bad || m["reason"] != "API_ERROR" || m["status"] == "confirmation_required" {
+				t.Fatalf("ambiguous live sibling with pending delete receipt must refuse with API_ERROR before preview/write: %s", reply)
+			}
+			if _, hasOp := m["operation_id"]; hasOp {
+				t.Fatalf("ambiguous live sibling must not bind operation_id: %s", reply)
+			}
+			if deletes != 1 || polls != 0 || madeFiles(t, r) != 1 {
+				t.Fatalf("total deletes=%d polls=%d receipts=%d, want 1, 0, 1: %s", deletes, polls, madeFiles(t, r), reply)
+			}
+
+			// Previewing deletion of sibling B must never bind A's receipt.
+			r = fresh()
+			mb, replyB, badB := callNamed(t, r, "vpc_route_delete", siblingPreviewArgs)
+			if !badB || mb["status"] != "confirmation_required" {
+				t.Fatalf("sibling B preview: want confirmation_required, got %s", replyB)
+			}
+			if _, hasOp := mb["operation_id"]; hasOp {
+				t.Fatalf("sibling B must not inherit A's receipt operation_id: %s", replyB)
+			}
+			if deletes != 1 || polls != 0 || madeFiles(t, r) != 1 {
+				t.Fatalf("after sibling B preview: deletes=%d polls=%d receipts=%d, want 1, 0, 1: %s", deletes, polls, madeFiles(t, r), replyB)
+			}
+		})
+	}
+}
+
+// When the final list page (no nextPageToken) contains ONLY an equivalent
+// duplicate of the route from page 1 (without any auxiliary route ID),
+// vpc_route_delete must still observe the signed pending delete receipt in both
+// CREATED and ROUTE_STATUS_DELETING for both confirmed=false and confirmed=true,
+// returning the original operation_id with 1 poll and 1 total DELETE.
+func TestVpcRouteDelete_TerminalDuplicateOnlyPagePreservesSignedDeleteReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		statusAfterRestart string
+		wantResourceStatus string
+	}{
+		{name: "created_terminal_duplicate_only", statusAfterRestart: "CREATED"},
+		{name: "deleting_terminal_duplicate_only", statusAfterRestart: "ROUTE_STATUS_DELETING", wantResourceStatus: "ROUTE_STATUS_DELETING"},
+	} {
+		for _, confirmed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/confirmed_%v", tc.name, confirmed), func(t *testing.T) {
+				faultToolsIsolate(t)
+				postPath := "/v1/vpcs/" + faultVPC + "/routes/static"
+				operationPath := "/v1/vpcs/operations/"
+				createArgs := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.3/24", "next_hop_vip_id": resForeign, "confirmed": true}
+				firstDeleteArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
+				repeatDeleteArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": confirmed}
+
+				root := t.TempDir()
+				visible := false
+				terminalDuplicateOnly := false
+				posts, deletes, polls := 0, 0, 0
+				page1Reads, page2Reads := 0, 0
+
+				routeRow := func(status string) map[string]any {
+					return map[string]any{
+						"id":          resMine,
+						"subnet":      "192.0.2.0/24",
+						"status":      status,
+						"vpcId":       faultVPC,
+						"nextHopType": "NEXT_HOP_TYPE_IP",
+						"nextHop": map[string]any{
+							"ip": map[string]any{"address": "10.0.0.1"},
+						},
+					}
+				}
+
+				api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					switch {
+					case req.Method == http.MethodPost && req.URL.Path == postPath:
+						posts++
+						visible = true
+						fmt.Fprintf(w, `{"id":%q}`, receiptOperationID)
+					case req.Method == http.MethodDelete && req.URL.Path == postPath+"/"+resMine:
+						deletes++
+						op := resOther
+						if deletes > 1 {
+							op = zoneOther
+						}
+						fmt.Fprintf(w, `{"id":%q,"done":false}`, op)
+					case req.Method == http.MethodGet && req.URL.Path == operationPath+resOther:
+						polls++
+						fmt.Fprintf(w, `{"id":%q,"done":false,"resourceId":%q}`, resOther, resMine)
+					case req.Method == http.MethodGet && req.URL.Path == postPath:
+						if terminalDuplicateOnly {
+							if req.URL.Query().Get("pageToken") == "page-2" {
+								page2Reads++
+								// Final page with NO nextPageToken and NO auxiliary route ID.
+								_ = json.NewEncoder(w).Encode(map[string]any{
+									"routes": []map[string]any{routeRow(tc.statusAfterRestart)},
+								})
+								return true
+							}
+							page1Reads++
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"routes":        []map[string]any{routeRow(tc.statusAfterRestart)},
+								"nextPageToken": "page-2",
+							})
+							return true
+						}
+						routes := []map[string]any{}
+						if visible {
+							routes = append(routes, routeRow("ROUTE_STATUS_CREATED"))
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{"routes": routes})
+					case req.URL.Path == "/v1/vpcs/"+faultVPC:
+						fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
+					default:
+						t.Fatalf("unexpected %s %s", req.Method, req.URL)
+					}
+					return true
+				}}
+
+				fresh := func() *Registry { r := apiFakeRegistry(t, api); r.SetStateDir(root); return r }
+				r := fresh()
+				if _, reply, bad := callNamed(t, r, "vpc_route_create", createArgs); bad || posts != 1 || madeFiles(t, r) != 1 {
+					t.Fatalf("create: %s (posts=%d receipts=%d)", reply, posts, madeFiles(t, r))
+				}
+				if m, reply, bad := callNamed(t, r, "vpc_route_delete", firstDeleteArgs); bad || deletes != 1 || m["operation_id"] != resOther {
+					t.Fatalf("first delete: %s (deletes=%d)", reply, deletes)
+				}
+
+				terminalDuplicateOnly = true
+				r = fresh()
+				m, reply, bad := callNamed(t, r, "vpc_route_delete", repeatDeleteArgs)
+				if page1Reads != 1 || page2Reads != 1 {
+					t.Fatalf("page reads = (%d, %d), want (1, 1): %s", page1Reads, page2Reads, reply)
+				}
+				if bad || m["status"] != "deleting" || m["already_deleting"] != true {
+					t.Fatalf("repeat delete on terminal duplicate page: want status=deleting and already_deleting=true, got %s", reply)
+				}
+				if m["operation_id"] != resOther || m["next_tool"] != "vpc_operation" || m["existing_id"] != resMine {
+					t.Fatalf("repeat delete on terminal duplicate page lost receipt operation: %s", reply)
+				}
+				if deletes != 1 || polls != 1 || madeFiles(t, r) != 1 {
+					t.Fatalf("total deletes=%d polls=%d receipts=%d, want 1, 1, 1: %s", deletes, polls, madeFiles(t, r), reply)
+				}
+				if tc.wantResourceStatus != "" {
+					if m["resource_status"] != tc.wantResourceStatus {
+						t.Fatalf("repeat delete lost resource_status %q: %s", tc.wantResourceStatus, reply)
+					}
+					untrusted, _ := m["_untrusted"].([]any)
+					if !slices.Contains(untrusted, any("resource_status")) {
+						t.Fatalf("repeat delete missing resource_status in _untrusted %v: %s", untrusted, reply)
+					}
+				}
+			})
+		}
+	}
+}

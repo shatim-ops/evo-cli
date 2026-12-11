@@ -720,3 +720,86 @@ func TestVpcRouteDelete_ConflictingRouteAttributesAcrossPages(t *testing.T) {
 		}
 	}
 }
+
+// When one page carries whitespace-only status with state="ROUTE_STATUS_DELETING"
+// and another page carries status="ROUTE_STATUS_DELETING", vpc_route_delete
+// must produce the same safe already_deleting answer with zero DELETEs in both
+// page orders and for both confirmed values.
+func TestVpcRouteDelete_WhitespaceStatusFallbackOrderIndependent(t *testing.T) {
+	rowWhitespaceStatus := map[string]any{
+		"id":     liveID,
+		"subnet": "192.0.2.0/24",
+		"status": " ",
+		"state":  "ROUTE_STATUS_DELETING",
+		"vpcId":  liveID,
+	}
+	rowDirectStatus := map[string]any{
+		"id":     liveID,
+		"subnet": "192.0.2.0/24",
+		"status": "ROUTE_STATUS_DELETING",
+		"vpcId":  liveID,
+	}
+	for _, order := range []struct {
+		name  string
+		page1 map[string]any
+		page2 map[string]any
+	}{
+		{"whitespace_first", rowWhitespaceStatus, rowDirectStatus},
+		{"direct_first", rowDirectStatus, rowWhitespaceStatus},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			for _, confirmed := range []bool{false, true} {
+				page1Reads, page2Reads, deletes := 0, 0, 0
+				f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+					w.Header().Set("Content-Type", "application/json")
+					if r.Method != http.MethodGet {
+						deletes++
+						w.WriteHeader(http.StatusConflict)
+						_, _ = io.WriteString(w, `{"message":"unexpected write"}`)
+						return true
+					}
+					if strings.HasSuffix(r.URL.Path, "/routes/static") {
+						if r.URL.Query().Get("pageToken") == "page-2" {
+							page2Reads++
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"routes": []map[string]any{order.page2},
+							})
+							return true
+						}
+						page1Reads++
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"routes":        []map[string]any{order.page1},
+							"nextPageToken": "page-2",
+						})
+						return true
+					}
+					if strings.HasSuffix(r.URL.Path, "/vpcs/"+liveID) {
+						_, _ = fmt.Fprintf(w, `{"id":%q,"name":"default","projectId":%q}`, liveID, dbaasProject)
+						return true
+					}
+					return false
+				}}
+				r := apiFakeRegistry(t, f)
+				out, text, isErr := callNamed(t, r, "vpc_route_delete", map[string]any{
+					"vpc_id":    liveID,
+					"route_id":  liveID,
+					"confirmed": confirmed,
+				})
+				if page1Reads != 1 || page2Reads != 1 {
+					t.Errorf("%s confirmed=%v: page reads = (%d, %d), want (1, 1)", order.name, confirmed, page1Reads, page2Reads)
+				}
+				target, _ := out["target"].(map[string]any)
+				if isErr || out["status"] != "deleting" || out["already_deleting"] != true || out["resource_status"] != "ROUTE_STATUS_DELETING" || target["status"] != "ROUTE_STATUS_DELETING" {
+					t.Errorf("%s confirmed=%v: want already_deleting with resource_status=ROUTE_STATUS_DELETING, got %s", order.name, confirmed, text)
+				}
+				untrusted, _ := out["_untrusted"].([]any)
+				if !slices.Contains(untrusted, any("resource_status")) {
+					t.Errorf("%s confirmed=%v: missing resource_status in _untrusted %v: %s", order.name, confirmed, untrusted, text)
+				}
+				if deletes != 0 {
+					t.Errorf("%s confirmed=%v: sent %d DELETE(s), want 0: %v", order.name, confirmed, deletes, f.calls)
+				}
+			}
+		})
+	}
+}

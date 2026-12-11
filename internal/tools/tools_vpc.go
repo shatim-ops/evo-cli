@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"reflect"
 	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
@@ -242,13 +241,14 @@ func (s *Registry) planVpcRouteCreate(ctx context.Context, args map[string]any) 
 		if err != nil {
 			return nil, err
 		}
-		routes, err = dedupeVpcRoutes(routes, decls["vpc_route_delete"].Delete.statePrefix)
+		routes, err = dedupeVpcRoutes(routes)
 		if err != nil {
 			return nil, err
 		}
 		listed := make([]map[string]any, 0, len(routes))
 		for _, r := range routes {
-			listed = append(listed, map[string]any{"id": r["id"], "name": r["subnet"], "status": r["status"]})
+			rawStatus, _, _ := vpc.RouteState(r)
+			listed = append(listed, map[string]any{"id": r["id"], "name": r["subnet"], "status": rawStatus})
 		}
 		return namedResources(listed, nil)
 	}
@@ -295,45 +295,10 @@ type routeDeleteView struct {
 	routes []map[string]any
 }
 
-// vpcRouteCanonicalState extracts the normalized route status without its
-// enum prefix, rejecting a row whose status and state fields disagree.
-func vpcRouteCanonicalState(row map[string]any, prefix string) (string, bool) {
-	st := statusWithoutPrefix(stringArg(row, "status"), prefix)
-	alt := statusWithoutPrefix(stringArg(row, "state"), prefix)
-	if st != "" && alt != "" && st != alt {
-		return "", false
-	}
-	if st != "" {
-		return st, true
-	}
-	return alt, true
-}
-
-// vpcRoutesEquivalent reports whether two list entries for the same route ID
-// agree on normalized state, destination, next hop, and all other attributes.
-func vpcRoutesEquivalent(a, b map[string]any, prefix string) bool {
-	stateA, okA := vpcRouteCanonicalState(a, prefix)
-	stateB, okB := vpcRouteCanonicalState(b, prefix)
-	if !okA || !okB || stateA != stateB {
-		return false
-	}
-	stripState := func(row map[string]any) map[string]any {
-		cp := make(map[string]any, len(row))
-		for k, v := range row {
-			if k == "status" || k == "state" {
-				continue
-			}
-			cp[k] = v
-		}
-		return cp
-	}
-	return reflect.DeepEqual(stripState(a), stripState(b))
-}
-
 // dedupeVpcRoutes collapses equivalent paginated duplicates of the same route
 // ID into one entry, while refusing any attribute conflict for the same ID and
 // preserving distinct IDs (including distinct routes sharing a destination CIDR).
-func dedupeVpcRoutes(rows []map[string]any, prefix string) ([]map[string]any, error) {
+func dedupeVpcRoutes(rows []map[string]any) ([]map[string]any, error) {
 	deduped := make([]map[string]any, 0, len(rows))
 	seen := make(map[string]int, len(rows))
 	for _, row := range rows {
@@ -341,18 +306,18 @@ func dedupeVpcRoutes(rows []map[string]any, prefix string) ([]map[string]any, er
 		if strings.TrimSpace(id) == "" {
 			return nil, pager.Incomplete(i18n.T("a static route has no ID", "у статического маршрута нет ID"))
 		}
-		if _, ok := vpcRouteCanonicalState(row, prefix); !ok {
+		if _, _, ok := vpc.RouteState(row); !ok {
 			return nil, pager.Incomplete(i18n.Tf(
-				"route %s has conflicting state fields",
-				"маршрут %s содержит противоречивые поля состояния",
+				"route %q has conflicting state fields",
+				"маршрут %q содержит противоречивые поля состояния",
 				id,
 			))
 		}
 		if idx, dup := seen[id]; dup {
-			if !vpcRoutesEquivalent(deduped[idx], row, prefix) {
+			if !vpc.RoutesEquivalent(deduped[idx], row) {
 				return nil, pager.Incomplete(i18n.Tf(
-					"route %s appeared on multiple list pages with conflicting attributes",
-					"маршрут %s встретился на страницах списка с противоречивыми атрибутами",
+					"route %q appeared on multiple list pages with conflicting attributes",
+					"маршрут %q встретился на страницах списка с противоречивыми атрибутами",
 					id,
 				))
 			}
@@ -375,7 +340,7 @@ func routeDeletionView(ctx context.Context, cli *vpc.Client, id string) (routeDe
 		if err != nil {
 			return routeDeleteView{}, err
 		}
-		rows, err = dedupeVpcRoutes(rows, decls["vpc_route_delete"].Delete.statePrefix)
+		rows, err = dedupeVpcRoutes(rows)
 		if err != nil {
 			return routeDeleteView{}, err
 		}
@@ -410,9 +375,14 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 		return answered(s.deleteFailed("vpc_route_delete", routeID, clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("no route %s in VPC %s", "маршрута %s в VPC %s нет", routeID, vpcID), ""))), nil
 	}
-	prefix := decls["vpc_route_delete"].Delete.statePrefix
-	status := firstNonEmptyStr(stringArg(route, "status"), stringArg(route, "state"))
-	state := statusWithoutPrefix(status, prefix)
+	status, state, ok := vpc.RouteState(route)
+	if !ok {
+		return nil, pager.Incomplete(i18n.Tf(
+			"route %s has conflicting state fields",
+			"маршрут %s содержит противоречивые поля состояния",
+			routeID,
+		))
+	}
 	if statusGone(state) {
 		return answered(s.deleteFailed("vpc_route_delete", routeID, clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("route %s in VPC %s is %s", "маршрут %s в VPC %s в состоянии %s", routeID, vpcID, quoteCloud(status)), ""))), nil
