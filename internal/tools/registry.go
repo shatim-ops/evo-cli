@@ -36,6 +36,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -180,6 +181,11 @@ func deployScope(ctx context.Context) string {
 	return v
 }
 
+func (r *Registry) deployPinKey(ctx context.Context, args map[string]any, eng *engine.Engine) deployPinKey {
+	proj := firstNonEmptyStr(stringArg(args, "project_id"), eng.Config.ProjectID, r.projectID(ctx))
+	return makeDeployPinKey(ctx, eng.StateDir, proj, eng.Config.ComposeFile)
+}
+
 func makeDeployPinKey(ctx context.Context, stateDir, projectID, composeFile string) deployPinKey {
 	cf := composeFile
 	if cf != "" {
@@ -200,19 +206,19 @@ func (k deployPinKey) diskKey() string {
 	return k.stateDir + "\x00" + k.projectID + "\x00" + k.composeFile
 }
 
-func deployPinDiskPath(stateDir string) string {
+func deployPinDiskLocation(stateDir string) (dir, name string) {
 	base := os.TempDir()
 	if base == "" || stateDir == "" {
-		return ""
+		return "", ""
 	}
-	dir := filepath.Join(base, fmt.Sprintf("evo-deploy-previews-%d", os.Getuid()))
+	dir = filepath.Join(base, fmt.Sprintf("evo-deploy-previews-%d", os.Getuid()))
 	if info, err := os.Lstat(dir); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return ""
+			return "", ""
 		}
 	}
 	sum := sha256.Sum256([]byte(filepath.Clean(stateDir)))
-	return filepath.Join(dir, hex.EncodeToString(sum[:16])+".json")
+	return dir, hex.EncodeToString(sum[:16]) + ".json"
 }
 
 func (r *Registry) ensureInstanceIDLocked() string {
@@ -285,7 +291,7 @@ func (r *Registry) ClearDeployScope(scope string) {
 }
 
 func readPersistedDeployPinsLocked(path string) map[string]persistedDeployPin {
-	data, err := os.ReadFile(path)
+	data, err := config.ReadFileNoFollow(path)
 	if err != nil {
 		return map[string]persistedDeployPin{}
 	}
@@ -297,10 +303,6 @@ func readPersistedDeployPinsLocked(path string) map[string]persistedDeployPin {
 }
 
 func writePersistedDeployPinsLocked(path string, m map[string]persistedDeployPin) {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return
-	}
 	// Prune entries older than 7 days to keep the cache bounded.
 	cutoff := time.Now().UTC().Add(-7 * 24 * time.Hour)
 	for k, v := range m {
@@ -312,33 +314,15 @@ func writePersistedDeployPinsLocked(path string, m map[string]persistedDeployPin
 	if err != nil {
 		return
 	}
-	tmp, err := os.CreateTemp(dir, ".deploy-preview-pins-*")
-	if err != nil {
-		return
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return
-	}
-	_ = os.Rename(tmpName, path)
+	_ = config.WriteFileAtomic(path, data, 0o600)
 }
 
 func savePersistedDeployPin(stateDir, diskKey string, pin persistedDeployPin) {
-	path := deployPinDiskPath(stateDir)
-	if path == "" {
+	dir, name := deployPinDiskLocation(stateDir)
+	if dir == "" || name == "" {
 		return
 	}
+	path := filepath.Join(dir, name)
 	deployPinDiskMu.Lock()
 	defer deployPinDiskMu.Unlock()
 	m := readPersistedDeployPinsLocked(path)
@@ -347,10 +331,11 @@ func savePersistedDeployPin(stateDir, diskKey string, pin persistedDeployPin) {
 }
 
 func loadPersistedDeployPin(stateDir, diskKey string) (persistedDeployPin, bool) {
-	path := deployPinDiskPath(stateDir)
-	if path == "" {
+	dir, name := deployPinDiskLocation(stateDir)
+	if dir == "" || name == "" {
 		return persistedDeployPin{}, false
 	}
+	path := filepath.Join(dir, name)
 	deployPinDiskMu.Lock()
 	defer deployPinDiskMu.Unlock()
 	m := readPersistedDeployPinsLocked(path)
@@ -359,10 +344,11 @@ func loadPersistedDeployPin(stateDir, diskKey string) (persistedDeployPin, bool)
 }
 
 func deletePersistedDeployPin(stateDir, diskKey string) {
-	path := deployPinDiskPath(stateDir)
-	if path == "" {
+	dir, name := deployPinDiskLocation(stateDir)
+	if dir == "" || name == "" {
 		return
 	}
+	path := filepath.Join(dir, name)
 	deployPinDiskMu.Lock()
 	defer deployPinDiskMu.Unlock()
 	m := readPersistedDeployPinsLocked(path)
@@ -371,7 +357,10 @@ func deletePersistedDeployPin(stateDir, diskKey string) {
 	}
 	delete(m, diskKey)
 	if len(m) == 0 {
-		_ = os.Remove(path)
+		if root, err := os.OpenRoot(dir); err == nil {
+			_ = root.Remove(name)
+			_ = root.Close()
+		}
 		return
 	}
 	writePersistedDeployPinsLocked(path, m)

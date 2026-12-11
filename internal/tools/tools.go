@@ -2029,11 +2029,6 @@ func deployInProgress(result map[string]any, going *engine.InProgress, args map[
 // exit code, which waits for v2.0. eng is the engine of the call. An error
 // is a refusal the reads found, or a setting a new VM lacks
 // (engine.DeployInputError, D48).
-func (s *Registry) deployPinKey(ctx context.Context, args map[string]any, eng *engine.Engine) deployPinKey {
-	proj := firstNonEmptyStr(stringArg(args, "project_id"), eng.Config.ProjectID, s.projectID(ctx))
-	return makeDeployPinKey(ctx, eng.StateDir, proj, eng.Config.ComposeFile)
-}
-
 func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *engine.Engine) (string, error) {
 	will := withProject(previewArgs(args, "compose_file", "flavor", "region", "image_id", "disk_size", "force"),
 		firstNonEmptyStr(stringArg(args, "project_id"), s.projectID(ctx)))
