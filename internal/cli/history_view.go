@@ -22,6 +22,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/state"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -228,8 +229,14 @@ func newIntentCmd() *cobra.Command {
 					return nil, err
 				}
 				eng := &engine.Engine{Config: cfg}
+				var key *state.Maker
+				fingerprint := ""
+				if cfg.KeyID != "" && cfg.Secret != "" {
+					key = eng.Maker()
+					fingerprint = intent.KeyFingerprint(cfg.KeyID)
+				}
 				if err = tools.CheckManualIntentScope(s.Record, cfg); err == nil {
-					err = s.Eligible(eng.Maker(), cfg.ProjectID)
+					err = s.Eligible(key, fingerprint, cfg.ProjectID)
 				}
 				if err != nil {
 					s.Close()
@@ -258,7 +265,11 @@ func newIntentCmd() *cobra.Command {
 				}
 				return refused()
 			}
-			if _, err := fmt.Fprintf(out, i18n.T("Receipt %q in %q\nTool %q, name %q, target %q, project %q, owner %q (key %q), started %s, write sent.\n", "Квитанция %q в %q\nИнструмент %q, имя %q, цель %q, проект %q, владелец %q (ключ %q), начало %s, запись отправлена.\n"), in.ID, in.Dir, in.Tool, in.Name, in.Target, in.ProjectID, in.Key.ServiceAccountID, config.MaskKeyID(in.Key.KeyID), in.StartedAt.Format(time.RFC3339)); err != nil {
+			owner := i18n.Tf("key %q", "ключ %q", config.MaskKeyID(in.Key.KeyID))
+			if in.Key.ServiceAccountID != "" {
+				owner = i18n.Tf("owner %q (key %q)", "владелец %q (ключ %q)", in.Key.ServiceAccountID, config.MaskKeyID(in.Key.KeyID))
+			}
+			if _, err := fmt.Fprintf(out, i18n.T("Receipt %q in %q\nTool %q, name %q, target %q, project %q, %s, started %s, write sent.\n", "Квитанция %q в %q\nИнструмент %q, имя %q, цель %q, проект %q, %s, начало %s, запись отправлена.\n"), in.ID, in.Dir, in.Tool, in.Name, in.Target, in.ProjectID, owner, in.StartedAt.Format(time.RFC3339)); err != nil {
 				return promptFail()
 			}
 			if _, err := fmt.Fprint(out, i18n.T("This closes local review only. The cloud outcome is unknown. The resource may exist and incur charges. This does not authorize a retry. ", "Закрывается только локальный разбор. Облачный исход неизвестен. Ресурс может существовать и тарифицироваться. Повтор не разрешается. ")); err != nil {

@@ -19,6 +19,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -155,11 +156,26 @@ func manualRecordLifecycleError(in Intent) error {
 	return nil
 }
 
+// manualOwnerMatches proves the current principal owns receipt in either by a
+// matching service account ID (evo login) or by the exact SHA-256 key
+// fingerprint and matching display mask (static API keys / env credentials).
+// Display masks alone never establish ownership.
+func manualOwnerMatches(in Intent, key *state.Maker, fingerprint string) bool {
+	if in.Key == nil || key == nil {
+		return false
+	}
+	if in.Key.ServiceAccountID != "" && key.ServiceAccountID != "" {
+		return in.Key.ServiceAccountID == key.ServiceAccountID
+	}
+	return fingerprint != "" && in.KeyFingerprint == fingerprint && in.Key.KeyID != "" && in.Key.KeyID == key.KeyID
+}
+
 // Eligible returns an error if the known owner, project or lifecycle does not
 // allow a human to dismiss this receipt. Tool-specific scope is checked by the caller.
-func (s *ManualSnapshot) Eligible(key *state.Maker, project string) error {
+func (s *ManualSnapshot) Eligible(key *state.Maker, fingerprint, project string) error {
 	in := s.Record
-	if in.Key == nil || key == nil || in.Key.ServiceAccountID == "" || in.Key.ServiceAccountID != key.ServiceAccountID || project == "" || in.ProjectID != project {
+	canonProject := projectscope.Canonical(project)
+	if !manualOwnerMatches(in, key, fingerprint) || canonProject == "" || projectscope.Canonical(in.ProjectID) != canonProject {
 		return manualError("Cannot verify the owner and project of this receipt.", "Не удалось подтвердить владельца и проект квитанции.")
 	}
 	if in.InFlight() {

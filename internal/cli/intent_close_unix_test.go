@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -710,5 +711,152 @@ func TestIntentCloseUnixPromptWriteError(t *testing.T) {
 				t.Fatalf("D121: receipt unexpectedly marked closed after write failure: marked=%v err=%v", marked, err)
 			}
 		})
+	}
+}
+
+func TestIntentCloseUnix_VPCCreateEnvKeyEndToEnd(t *testing.T) {
+	w, _ := withJSONWorld(t)
+	clearCIEnv(t)
+	t.Setenv("EVO_NO_UPDATE_CHECK", "1")
+	defer i18n.SetLang(i18n.Lang())
+	i18n.SetLang(i18n.EN)
+
+	const (
+		envKeyID        = "qakey1111abcd"
+		envSecret       = "qa-secret-1111"
+		sameMaskKeyID   = "qakey2222abcd" // different key ID with the exact same display mask qake****abcd
+		otherKeyID      = "other9999zzzz"
+		otherSecret     = "other-secret-9999"
+		vpcName         = "qa-net"
+		prompt          = "Enter the full receipt ID:"
+		warning         = "This closes local review only. The cloud outcome is unknown."
+		ownerVerifyFail = "Cannot verify the owner and project"
+	)
+	if config.MaskKeyID(envKeyID) != config.MaskKeyID(sameMaskKeyID) {
+		t.Fatalf("expected colliding display masks for test keys, got %q vs %q", config.MaskKeyID(envKeyID), config.MaskKeyID(sameMaskKeyID))
+	}
+
+	// Profile has project only (no evo login ServiceAccountID); credentials come from CLOUDRU_KEY_ID/CLOUDRU_SECRET.
+	if err := config.SaveProfile("default", config.Profile{ProjectID: pvProject}, config.Credentials{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLOUDRU_KEY_ID", envKeyID)
+	t.Setenv("CLOUDRU_SECRET", envSecret)
+
+	// Interrupt real `evo vpc create qa-net --yes` with SIGINT right after POST /v1/vpcs is sent with no answer.
+	prevExtra := w.rt.extra
+	postSeen := false
+	w.rt.extra = func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost && r.URL.Host == "vpc.api.cloud.ru" && r.URL.Path == "/v1/vpcs" {
+			postSeen = true
+			proc, err := os.FindProcess(os.Getpid())
+			if err != nil {
+				return nil, err
+			}
+			_ = proc.Signal(os.Interrupt)
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}
+		return prevExtra(r)
+	}
+	code, _, stderr := runCLI(t, "", "vpc", "create", vpcName, "--yes")
+	w.rt.extra = prevExtra
+	if !postSeen {
+		t.Fatalf("expected POST /v1/vpcs before interruption (code=%d stderr=%q)", code, stderr)
+	}
+	if code != clerrors.ExitInterrupted {
+		t.Fatalf("evo vpc create interrupted exit = %d, want %d (stderr=%q)", code, clerrors.ExitInterrupted, stderr)
+	}
+
+	pending := intent.Pending(intent.Dir(w.dir))
+	if len(pending) != 1 {
+		t.Fatalf("expected 1 recorded receipt, got %+v", pending)
+	}
+	rec := pending[0]
+	if rec.Tool != "vpc_create" || rec.Name != vpcName || !rec.Sent || !rec.Ended {
+		t.Fatalf("unexpected recorded receipt: %+v", rec)
+	}
+	if rec.Key == nil || rec.Key.ServiceAccountID != "" || rec.Key.KeyID != config.MaskKeyID(envKeyID) {
+		t.Fatalf("expected static env key maker without ServiceAccountID, got %+v", rec.Key)
+	}
+	if rec.KeyFingerprint != intent.KeyFingerprint(envKeyID) {
+		t.Fatalf("KeyFingerprint = %q, want %q", rec.KeyFingerprint, intent.KeyFingerprint(envKeyID))
+	}
+
+	path := filepath.Join(rec.Dir, rec.ID+".json")
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDecisions := func(t *testing.T, want int) {
+		t.Helper()
+		after, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(after, original) {
+			t.Fatalf("receipt file changed: %v", err)
+		}
+		files, err := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*", "decision.json"))
+		if err != nil || len(files) != want {
+			t.Fatalf("decision files = %v, want %d (err=%v)", files, want, err)
+		}
+	}
+
+	// Negative checks before closing: another key (including colliding mask), half key, or another project must be refused with 0 changes.
+	for _, tc := range []struct {
+		name      string
+		keyID     string
+		secret    string
+		extraArgs []string
+	}{
+		{"different key", otherKeyID, otherSecret, nil},
+		{"different key with same display mask", sameMaskKeyID, otherSecret, nil},
+		{"half env key without secret", envKeyID, "", nil},
+		{"different project", envKeyID, envSecret, []string{"--project-id", parityVM}},
+	} {
+		t.Run("refuse "+tc.name, func(t *testing.T) {
+			t.Setenv("CLOUDRU_KEY_ID", tc.keyID)
+			t.Setenv("CLOUDRU_SECRET", tc.secret)
+			args := append([]string{"intent", "close", rec.ID}, tc.extraArgs...)
+			code, transcript := runIntentClosePTY(t, args, rec.ID, "same terminal")
+			if code != 1 || !strings.Contains(transcript, ownerVerifyFail) || strings.Contains(transcript, prompt) {
+				t.Fatalf("%s: exit=%d transcript=%q", tc.name, code, transcript)
+			}
+			checkDecisions(t, 0)
+		})
+	}
+
+	// Positive path: same profile and CLOUDRU_KEY_ID/CLOUDRU_SECRET closes the receipt in a real Unix PTY.
+	args := []string{"intent", "close", rec.ID}
+	code, transcript := runIntentClosePTYWith(t, args, ptyRunOptions{
+		terminal:      "same terminal",
+		waitForPrompt: []string{"vpc_create", vpcName, config.MaskKeyID(envKeyID), warning, prompt},
+		afterPrompt:   rec.ID + "\n",
+	})
+	if code != 0 || !strings.Contains(transcript, "Local review closed. The cloud outcome is unknown.") {
+		t.Fatalf("close exit=%d transcript=%q", code, transcript)
+	}
+	if strings.Contains(transcript, `owner ""`) {
+		t.Fatalf("preview printed empty owner placeholder: %q", transcript)
+	}
+	checkDecisions(t, 1)
+
+	// Repeat close must report that this version is already closed locally without prompting again.
+	code, transcript = runIntentClosePTY(t, args, "", "same terminal")
+	if code != 0 || strings.Contains(transcript, prompt) || !strings.Contains(transcript, "This version was already closed locally. The cloud outcome is unknown.") {
+		t.Fatalf("repeat close exit=%d transcript=%q", code, transcript)
+	}
+	checkDecisions(t, 1)
+
+	// evo doctor with the same key hides the closed receipt and prints only the manual summary counter.
+	code, out, stderr := runCLI(t, "", "doctor", "--json")
+	if code != 0 || strings.Contains(out+stderr, vpcName) || !strings.Contains(out, "closed manually: 1 (cloud outcome unknown)") {
+		t.Fatalf("doctor with same key: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+
+	// evo doctor with a different key must NOT hide the receipt behind the original key's manual decision.
+	t.Setenv("CLOUDRU_KEY_ID", sameMaskKeyID)
+	t.Setenv("CLOUDRU_SECRET", otherSecret)
+	code, out, stderr = runCLI(t, "", "doctor", "--json")
+	if code != 0 || !strings.Contains(out, vpcName) || strings.Contains(out, "closed manually:") {
+		t.Fatalf("doctor with different key must still show pending receipt: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 }

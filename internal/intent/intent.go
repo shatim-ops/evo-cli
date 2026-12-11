@@ -202,6 +202,16 @@ func (in Intent) SameCall(canon []byte) bool {
 	return in.Print != "" && canon != nil && in.Print == printOf(in.ID, canon)
 }
 
+// KeyFingerprint returns the SHA-256 fingerprint of a raw access key ID for
+// local owner verification when no service account ID is available.
+func KeyFingerprint(keyID string) string {
+	if keyID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(keyID))
+	return hex.EncodeToString(sum[:])
+}
+
 // SameMaker proves the same principal from an account ID or a complete key
 // fingerprint. Display masks are insufficient to establish identity.
 func (in Intent) SameMaker(cur *state.Maker, fingerprint string) bool {

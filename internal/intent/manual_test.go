@@ -42,7 +42,7 @@ func TestManualExactVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if err = s.Eligible(rec.Key, "project"); err != nil {
+	if err = s.Eligible(rec.Key, "", "project"); err != nil {
 		t.Fatal(err)
 	}
 	path := s.source.Name()
@@ -314,21 +314,54 @@ func TestManualOwnerEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	const (
+		rawKeyA      = "1234aaaa5678"
+		rawKeySameMs = "1234bbbb5678" // different key sharing the same display mask 1234****5678
+		rawKeyOther  = "0000xxxx9999"
+	)
+	maskA := config.MaskKeyID(rawKeyA)
+	if maskA != config.MaskKeyID(rawKeySameMs) {
+		t.Fatalf("expected colliding masks for test keys, got %q vs %q", maskA, config.MaskKeyID(rawKeySameMs))
+	}
+	fpA := KeyFingerprint(rawKeyA)
+	fpSameMs := KeyFingerprint(rawKeySameMs)
+	fpOther := KeyFingerprint(rawKeyOther)
+
 	for _, tc := range []struct {
-		record, current, key string
-		allowed              bool
+		name       string
+		recSA      string
+		recKeyMask string
+		recFP      string
+		curSA      string
+		curKeyMask string
+		curFP      string
+		recProject string
+		curProject string
+		allowed    bool
 	}{
-		{"", "", "1234****5678", false},
-		{"account", "", "1234****5678", false},
-		{"", "account", "1234****5678", false},
-		{"account", "other", "1234****5678", false},
-		{"account", "account", "0000****9999", true},
+		{"mask only without sa or fp refused", "", maskA, "", "", maskA, fpA, "project", "project", false},
+		{"sa on record only without fp refused", "account", maskA, "", "", maskA, fpA, "project", "project", false},
+		{"sa on current only without fp refused", "", maskA, "", "account", maskA, fpA, "project", "project", false},
+		{"different sa refused even with matching fp", "account", maskA, fpA, "other", maskA, fpA, "project", "project", false},
+		{"same sa allows rotated key", "account", maskA, fpA, "account", config.MaskKeyID(rawKeyOther), fpOther, "project", "project", true},
+		{"static key matching fp and mask allowed", "", maskA, fpA, "", maskA, fpA, "project", "project", true},
+		{"static key different key same mask refused", "", maskA, fpA, "", maskA, fpSameMs, "project", "project", false},
+		{"static key empty caller fp refused", "", maskA, fpA, "", maskA, "", "project", "project", false},
+		{"static key tampered receipt mask refused", "", config.MaskKeyID(rawKeyOther), fpA, "", maskA, fpA, "project", "project", false},
+		{"cross-mode login receipt with exact same env key allowed", "account", maskA, fpA, "", maskA, fpA, "project", "project", true},
+		{"cross-mode login receipt with different env key refused", "account", maskA, fpA, "", maskA, fpSameMs, "project", "project", false},
+		{"uuid project case folded", "", maskA, fpA, "", maskA, fpA, "00000000-0000-4000-8000-00000000AABB", "00000000-0000-4000-8000-00000000aabb", true},
+		{"different project refused", "", maskA, fpA, "", maskA, fpA, "00000000-0000-4000-8000-00000000aabb", "00000000-0000-4000-8000-00000000ccdd", false},
 	} {
-		s.Record.Key.ServiceAccountID = tc.record
-		err := s.Eligible(&state.Maker{ServiceAccountID: tc.current, KeyID: tc.key}, "project")
-		if (err == nil) != tc.allowed {
-			t.Errorf("receipt %q/current %q/key %q: %v", tc.record, tc.current, tc.key, err)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			s.Record.Key = &state.Maker{ServiceAccountID: tc.recSA, KeyID: tc.recKeyMask}
+			s.Record.KeyFingerprint = tc.recFP
+			s.Record.ProjectID = tc.recProject
+			err := s.Eligible(&state.Maker{ServiceAccountID: tc.curSA, KeyID: tc.curKeyMask}, tc.curFP, tc.curProject)
+			if (err == nil) != tc.allowed {
+				t.Errorf("%s: Eligible = %v, want allowed=%v", tc.name, err, tc.allowed)
+			}
+		})
 	}
 }
 
@@ -376,7 +409,7 @@ func TestManualLegacyLivePIDRefused(t *testing.T) {
 			if s.Record.OwnerLock || s.Record.Ended {
 				t.Fatalf("expected unfinished legacy receipt: %+v", s.Record)
 			}
-			if err := s.Eligible(key, "project"); err == nil {
+			if err := s.Eligible(key, "", "project"); err == nil {
 				t.Fatalf("Eligible accepted unfinished legacy receipt with live PID %d", tc.pid)
 			}
 			if err := s.Apply(load); err == nil {
@@ -418,7 +451,7 @@ func TestManualLegacyLivePIDRefused(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer s.Close()
-		if err := s.Eligible(key, "project"); err != nil {
+		if err := s.Eligible(key, "", "project"); err != nil {
 			t.Fatalf("Eligible refused dead legacy PID: %v", err)
 		}
 		if err := s.Apply(load); err != nil {
@@ -562,7 +595,7 @@ func TestManualActiveOwnerLockRefused(t *testing.T) {
 				if err != nil {
 					return nil, err
 				}
-				if err := snap.Eligible(key, "project"); err != nil {
+				if err := snap.Eligible(key, "", "project"); err != nil {
 					snap.Close()
 					return nil, err
 				}
@@ -581,7 +614,7 @@ func TestManualActiveOwnerLockRefused(t *testing.T) {
 			if !s.Record.InFlight() {
 				t.Fatal("expected unfinished receipt with held owner lock to be InFlight")
 			}
-			if err := s.Eligible(key, "project"); err == nil {
+			if err := s.Eligible(key, "", "project"); err == nil {
 				t.Fatal("Eligible accepted unfinished receipt with held owner lock")
 			}
 			if snap, err := load(); err == nil {
@@ -611,7 +644,7 @@ func TestManualActiveOwnerLockRefused(t *testing.T) {
 			if s.Record.InFlight() {
 				t.Fatal("expected receipt to stop being InFlight after owner lock release")
 			}
-			if err := s.Eligible(key, "project"); err != nil {
+			if err := s.Eligible(key, "", "project"); err != nil {
 				t.Fatalf("Eligible refused receipt after owner lock release: %v", err)
 			}
 			if err := s.Apply(previewOnly); err != nil {
@@ -631,7 +664,7 @@ func TestD121_ManualDecisionJSONContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if err := s.Eligible(rec.Key, "project"); err != nil {
+	if err := s.Eligible(rec.Key, "", "project"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Apply(load); err != nil {

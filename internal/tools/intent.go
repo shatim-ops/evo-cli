@@ -6,8 +6,6 @@ package tools
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -64,9 +62,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	eng, noEngine := r.engineOfProjectCall(ctx, args)
 	if eng != nil {
 		in.Zone, in.Key = eng.Config.Region, eng.Maker()
-		if r.projectBound || networkCreate(name) || cardOf(name) == kindDisk {
-			in.KeyFingerprint = makerFingerprint(eng)
-		}
+		in.KeyFingerprint = makerFingerprint(eng)
 	}
 	// The surface as the journal (D46) has it: a call of the CLI carries
 	// its Caller, a call over MCP none.
@@ -285,11 +281,10 @@ func (r *Registry) engineOfProjectCall(ctx context.Context, args map[string]any)
 }
 
 func makerFingerprint(eng *engine.Engine) string {
-	if eng == nil || eng.Config.KeyID == "" {
+	if eng == nil {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(eng.Config.KeyID))
-	return hex.EncodeToString(sum[:])
+	return intent.KeyFingerprint(eng.Config.KeyID)
 }
 
 func (r *Registry) matchesRecord(ctx context.Context, in intent.Intent, eng *engine.Engine) bool {

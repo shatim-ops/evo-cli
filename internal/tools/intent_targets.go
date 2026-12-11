@@ -288,7 +288,7 @@ func manualReviewClosed(root string, in intent.Intent, eng *engine.Engine) bool 
 		return false
 	}
 	defer snap.Close()
-	if !sameReceiptDirectory(in.Dir, snap.Record.Dir) || snap.Eligible(eng.Maker(), eng.Config.ProjectID) != nil {
+	if !sameReceiptDirectory(in.Dir, snap.Record.Dir) || snap.Eligible(eng.Maker(), makerFingerprint(eng), eng.Config.ProjectID) != nil {
 		return false
 	}
 	closed, err := snap.Marked()
