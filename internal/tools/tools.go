@@ -755,7 +755,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "whoami",
-			Description: "Show the profile, masked access key ID, credential and project sources, project_id, IAM token expiry and cache status. Read-only. roles and key_expires_at describe project access and key expiry (roles_note or key_term_note when unknown). key_expires_soon warns within 5 days. With --allow-project, skip the organization inventory and omit visible_projects. With no permitted default, roles_project_id identifies the project checked. Otherwise visible_projects is available when the organization lists projects. Fails with AUTH_REQUIRED, AUTH_FAILED or CONFIG_INVALID. Call it first when calls fail with an authentication error or land in an unexpected project.",
+			Description: "Show the profile, masked access key ID, credential and project sources, project_id, IAM token expiry and cache status. Read-only. service_account names the service account when the active key comes from an evo login profile. roles and key_expires_at describe project access and key expiry (roles_note or key_term_note when unknown). key_expires_soon warns within 5 days. With --allow-project, skip the organization inventory and omit visible_projects. With no permitted default, roles_project_id identifies the project checked. Otherwise visible_projects is available when the organization lists projects. Fails with AUTH_REQUIRED, AUTH_FAILED or CONFIG_INVALID. Call it first when calls fail with an authentication error or land in an unexpected project.",
 			InputSchema: objSchema(nil),
 		},
 		{
