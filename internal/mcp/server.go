@@ -28,6 +28,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/product"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/tools"
@@ -387,7 +388,7 @@ func (s *Server) RunContext(ctx context.Context, in io.Reader, out io.Writer) er
 		}
 		if resp != nil {
 			if err := write(resp); err != nil && serve.Err() == nil {
-				return fmt.Errorf("write response: %w", err)
+				return fmt.Errorf(i18n.T("write response: %w", "запись ответа: %w"), err)
 			}
 		}
 		if ln.err != nil {
@@ -876,9 +877,9 @@ func (s *Server) callHandler(ctx context.Context, h toolHandler, name string, ar
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Fprintf(panicLog, "evo mcp: tool %s panicked: %v\n%s", name, r, debug.Stack())
-			err := fmt.Errorf("internal error: tool %s panicked", name)
+			err := fmt.Errorf(i18n.T("internal error: tool %s panicked", "внутренняя ошибка: инструмент %s завершился паникой"), name)
 			if !s.reg.ProjectBound() {
-				err = fmt.Errorf("%w: %v", err, r)
+				err = fmt.Errorf(i18n.T("internal error: tool %s panicked: %v", "внутренняя ошибка: инструмент %s завершился паникой: %v"), name, r)
 			}
 			text, isErr = tools.ErrResult(err), true
 		}

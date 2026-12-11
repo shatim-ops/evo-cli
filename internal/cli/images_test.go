@@ -238,11 +238,11 @@ func TestImageGet_RussianCard(t *testing.T) {
 		"Минимум:          2 vCPU, 4 ГБ RAM, диск 10 ГБ\n",
 		"Зоны:             AZ-1, AZ-2 — готов; AZ-3: creating\n",
 		"Поля при создании ВМ:\n",
-		"  name            linux_login     да            по умолчанию: user1\n",
-		"  public_key      public_key      да            evo: ключ SSH\n",
-		"  linux_password  linux_password  да            evo: случайный пароль\n",
-		"  hostname        hostname        да            evo: имя ВМ\n",
-		"  vmm_enabled     flag                          служебный флаг, не передаётся\n",
+		"  name            linux_login     да            name            по умолчанию: user1\n",
+		"  public_key      public_key      да            authentication  evo: ключ SSH\n",
+		"  linux_password  linux_password  да            authentication  evo: случайный пароль\n",
+		"  hostname        hostname        да            hostname        evo: имя ВМ\n",
+		"  vmm_enabled     flag                                          служебный флаг, не передаётся\n",
 		"Создать ВМ:\n  evo vm create <имя-вм> --image AstraLinuxSmolensk1.8.3KES\n",
 		"flavor — не меньше минимума выше",
 	})
@@ -258,8 +258,8 @@ func TestImageGet_RussianCard(t *testing.T) {
 		t.Fatalf("exit %d", code)
 	}
 	assertHas(t, out, []string{
-		"  opensearch_host      text            да            ВЫ: обязательное, evo его не заполнит\n",
-		"  opensearch_password  plain_password                значение образа по умолчанию\n",
+		"  opensearch_host      text            да            opensearch      ВЫ: обязательное, evo его не заполнит\n",
+		"  opensearch_password  plain_password                                значение образа по умолчанию\n",
 		"Нужны значения, которых evo сам не знает: opensearch_host — передайте их: --meta поле=значение.\n",
 		"  evo vm create <имя-вм> --image OpensearchDashboards --meta opensearch_host=<значение>\n",
 	})
