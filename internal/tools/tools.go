@@ -345,7 +345,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "list_interfaces",
-			Description: "List project interfaces: IP (private/regular, public/direct_ip), floating IP, state, type, primary, vm, subnet, security groups. free is true/false/\"unknown\" (not_checked if vm omitted); check free==true in JSON. Read-only.",
+			Description: "List project interfaces: IP (private for regular, public for direct_ip), floating IP, state, type, primary, vm, subnet, security groups. free is true/false/\"unknown\" (not_checked if vm omitted); check free==true in JSON. Read-only.",
 			InputSchema: objSchema(nil),
 		},
 		{
