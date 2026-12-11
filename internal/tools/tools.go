@@ -3805,11 +3805,11 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				waitCtx, cancel = context.WithTimeout(ctx, left)
 				defer cancel()
 			}
-			if waitCtx.Err() != nil || !eng.WaitVMGone(waitCtx, target.ID) {
+			if gone, lastStatus := eng.WaitVMGone(waitCtx, target.ID); !gone {
 				if callerErr(ctx) == nil && waitCtx.Err() != nil {
 					// The budget ended the wait, not the cloud: the VM is
 					// being deleted, the repeat waits for it again.
-					return destroyDeleting(ctx, eng, statePath, projectID, target, &fipRec, releaseIP && hasFIP, args), false
+					return destroyDeleting(ctx, eng, statePath, projectID, target, lastStatus, &fipRec, releaseIP && hasFIP, args), false
 				}
 				// The delete was accepted, but the VM is still listed: its
 				// floating IP stays attached and its ports may still serve.
@@ -4287,19 +4287,19 @@ func (s *Registry) destroyUnconfirmed(ctx context.Context, statePath, projectID 
 // is being deleted, its floating IP and record stay (markDestroying), and
 // the next step is the same call, which waits for it and then releases the
 // rest.
-func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP bool, args map[string]any) string {
+func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, projectID string, target *provision.VM, vmStatus string, fipRec *state.DeploymentRecord, keepFIP bool, args map[string]any) string {
 	_, stateErr := markDestroying(statePath, projectID, target, fipRec, keepFIP)
-	vmStatus := firstNonEmptyStr(target.Status, "deleting")
-	if ctx.Err() == nil {
+	// The preview predates DELETE. Prefer a state observed since acceptance.
+	if vmStatus == "" && ctx.Err() == nil {
 		readCtx, cancel := callCtx(ctx)
 		defer cancel()
 		if readCtx.Err() == nil {
-			if vm, err := eng.Cloud.GetVM(readCtx, target.ID); err == nil && vm.Status != "" {
+			if vm, err := eng.Cloud.GetVM(readCtx, target.ID); err == nil && vm != nil {
 				vmStatus = vm.Status
 			}
 		}
 	}
-	out := map[string]any{"status": "deleting", "vm_id": target.ID, "name": target.Name, "vm_status": vmStatus, "cleanup_pending": true,
+	out := map[string]any{"status": "deleting", "vm_id": target.ID, "name": target.Name, "vm_status": firstNonEmptyStr(vmStatus, "deleting"), "cleanup_pending": true,
 		"next": i18n.Tf("Cloud.ru is deleting VM %q. The VM is billed until it is gone.", "Cloud.ru удаляет ВМ %q. Пока ВМ существует, она оплачивается.", target.ID) + " " + i18n.T("Use the same destroy call in next_args to continue waiting.", "Продолжите ожидание тем же вызовом destroy с параметрами из next_args.")}
 
 	if fipRec.FloatingIPID != "" {
