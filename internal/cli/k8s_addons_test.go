@@ -20,6 +20,7 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/output"
 )
 
@@ -36,8 +37,10 @@ const addonNodePool = `{"id":"` + parityVM + `","clusterId":"` + addonClusterID 
 
 // addonAPI отвечает вместо mk8s.api.cloud.ru и запоминает тела POST.
 type addonAPI struct {
-	mu    sync.Mutex
-	posts []string
+	mu         sync.Mutex
+	posts      []string
+	addonsJSON string
+	releasesBy map[string]string
 }
 
 func (a *addonAPI) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -48,10 +51,16 @@ func (a *addonAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 	case r.URL.Host != "mk8s.api.cloud.ru" || r.URL.Query().Get("projectId") == "" && r.URL.Query().Get("project_id") == "":
 		http.Error(w, `{"message":"unexpected"}`, 400)
 	case r.URL.Path == "/v3/addons":
-		_, _ = io.WriteString(w, `{"addons":[
+		if a.addonsJSON != "" {
+			_, _ = io.WriteString(w, a.addonsJSON)
+		} else {
+			_, _ = io.WriteString(w, `{"addons":[
 			{"name":"cert-manager","displayName":"Cert Manager","description":"TLS-сертификаты","categories":["Безопасность"],"isBillable":false},
 			{"name":"traefik","displayName":"Traefik Ingress","categories":["Сети"],"isBillable":false},
 			{"name":"gpu-operator","displayName":"GPU Operator","categories":["AI","Мониторинг"],"isBillable":true}]}`)
+		}
+	case strings.HasPrefix(r.URL.Path, "/v3/addons/") && a.releasesBy != nil && a.releasesBy[strings.TrimPrefix(r.URL.Path, "/v3/addons/")] != "":
+		_, _ = io.WriteString(w, a.releasesBy[strings.TrimPrefix(r.URL.Path, "/v3/addons/")])
 	case r.URL.Path == "/v3/addons/cert-manager":
 		_, _ = io.WriteString(w, `{"releases":[
 			{"addonVersion":"1.0.0","appVersion":"v1.13.0","addonNamespace":"cert-manager","mode":"SUPPORT_MODE_END_OF_SUPPORT","requirements":{"kubeVersions":">=1.25.0-0"}},
@@ -300,6 +309,232 @@ func TestK8sAddonVersions_BillableMatchesJSON_RUAndEN(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestK8sAddonVersions_IsBillableThreeStates_EndToEnd(t *testing.T) {
+	api := withAddonAPI(t)
+	api.addonsJSON = `{"addons":[
+		{"name":"unknown-addon","displayName":"Unknown Addon","categories":["Сети"]},
+		{"name":"free-addon","displayName":"Free Addon","categories":["Сети"],"isBillable":false},
+		{"name":"paid-addon","displayName":"Paid Addon","categories":["Сети"],"isBillable":true}
+	]}`
+	relBody := `{"releases":[{"addonVersion":"1.0.0","appVersion":"v1.0.0","addonNamespace":"demo","mode":"SUPPORT_MODE_ACTIVE","requirements":{"kubeVersions":">=1.28.0-0","readyWorkers":1}}]}`
+	api.releasesBy = map[string]string{
+		"unknown-addon": relBody,
+		"free-addon":    relBody,
+		"paid-addon":    relBody,
+	}
+
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	srv := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+		if o == nil {
+			o = map[string]any{}
+		}
+		return toolEngine(o)
+	}, "test")
+	declareStateDir(srv)
+
+	cases := []struct {
+		addon      string
+		wantSet    bool
+		wantBool   bool
+		wantRU     string
+		wantEN     string
+		forbidRU   []string
+		forbidEN   []string
+		listCellRU string
+		listCellEN string
+	}{
+		{
+			addon:      "unknown-addon",
+			wantSet:    false,
+			forbidRU:   []string{"Платный:", "Billable:"},
+			forbidEN:   []string{"Платный:", "Billable:"},
+			listCellRU: "—",
+			listCellEN: "—",
+		},
+		{
+			addon:      "free-addon",
+			wantSet:    true,
+			wantBool:   false,
+			wantRU:     "Платный: нет\n",
+			wantEN:     "Billable: no\n",
+			forbidRU:   []string{"Платный: да"},
+			forbidEN:   []string{"Billable: yes"},
+			listCellRU: "нет",
+			listCellEN: "no",
+		},
+		{
+			addon:      "paid-addon",
+			wantSet:    true,
+			wantBool:   true,
+			wantRU:     "Платный: да\n",
+			wantEN:     "Billable: yes\n",
+			forbidRU:   []string{"Платный: нет"},
+			forbidEN:   []string{"Billable: no"},
+			listCellRU: "да",
+			listCellEN: "yes",
+		},
+	}
+
+	assertJSONBillable := func(t *testing.T, surface, addon string, raw string, wantSet, wantBool bool) {
+		t.Helper()
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+			t.Fatalf("%s %s invalid JSON: %v (%s)", surface, addon, err, raw)
+		}
+		got, exists := obj["billable"]
+		if exists != wantSet {
+			t.Fatalf("%s %s: billable exists=%v (%v), want %v; body=%s", surface, addon, exists, got, wantSet, raw)
+		}
+		if wantSet {
+			if b, ok := got.(bool); !ok || b != wantBool {
+				t.Fatalf("%s %s: billable=%v, want %v; body=%s", surface, addon, got, wantBool, raw)
+			}
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run("addon_versions/"+tc.addon, func(t *testing.T) {
+			// CLI --json
+			jsonOut, errOut, code := execCLI(t, "--json", "k8s", "addon-versions", tc.addon)
+			if code != 0 {
+				t.Fatalf("cli --json exit %d: %s", code, errOut)
+			}
+			assertJSONBillable(t, "cli --json", tc.addon, jsonOut, tc.wantSet, tc.wantBool)
+
+			// MCP tools/call
+			ans, _ := roDecode(t, runStdio(t, srv, roRequest("tools/call", map[string]any{
+				"name":      "k8s_addon_versions",
+				"arguments": map[string]any{"name": tc.addon},
+			})))
+			if ans.rpcErr != "" || ans.isErr {
+				t.Fatalf("mcp k8s_addon_versions %s failed: rpcErr=%q text=%s", tc.addon, ans.rpcErr, ans.text)
+			}
+			assertJSONBillable(t, "mcp tools/call", tc.addon, ans.text, tc.wantSet, tc.wantBool)
+
+			// CLI RU
+			i18n.SetLang(i18n.RU)
+			ruOut, errOut, code := execCLI(t, "k8s", "addon-versions", tc.addon)
+			if code != 0 {
+				t.Fatalf("cli RU exit %d: %s", code, errOut)
+			}
+			if tc.wantRU != "" && !strings.Contains(ruOut, tc.wantRU) {
+				t.Errorf("cli RU %s: missing %q in:\n%s", tc.addon, tc.wantRU, ruOut)
+			}
+			for _, bad := range tc.forbidRU {
+				if strings.Contains(ruOut, bad) {
+					t.Errorf("cli RU %s: unexpected %q in:\n%s", tc.addon, bad, ruOut)
+				}
+			}
+
+			// CLI EN
+			i18n.SetLang(i18n.EN)
+			enOut, errOut, code := execCLI(t, "k8s", "addon-versions", tc.addon)
+			if code != 0 {
+				t.Fatalf("cli EN exit %d: %s", code, errOut)
+			}
+			if tc.wantEN != "" && !strings.Contains(enOut, tc.wantEN) {
+				t.Errorf("cli EN %s: missing %q in:\n%s", tc.addon, tc.wantEN, enOut)
+			}
+			for _, bad := range tc.forbidEN {
+				if strings.Contains(enOut, bad) {
+					t.Errorf("cli EN %s: unexpected %q in:\n%s", tc.addon, bad, enOut)
+				}
+			}
+		})
+	}
+
+	t.Run("addons_list", func(t *testing.T) {
+		checkListJSON := func(surface, raw string) {
+			t.Helper()
+			var list struct {
+				Addons []map[string]any `json:"addons"`
+			}
+			if err := json.Unmarshal([]byte(raw), &list); err != nil {
+				t.Fatalf("%s invalid json: %v (%s)", surface, err, raw)
+			}
+			byName := map[string]map[string]any{}
+			for _, row := range list.Addons {
+				byName[row["name"].(string)] = row
+			}
+			for _, tc := range cases {
+				row, ok := byName[tc.addon]
+				if !ok {
+					t.Fatalf("%s missing addon %s", surface, tc.addon)
+				}
+				got, exists := row["billable"]
+				if exists != tc.wantSet {
+					t.Errorf("%s %s: billable exists=%v (%v), want %v", surface, tc.addon, exists, got, tc.wantSet)
+				} else if tc.wantSet && got != tc.wantBool {
+					t.Errorf("%s %s: billable=%v, want %v", surface, tc.addon, got, tc.wantBool)
+				}
+			}
+		}
+
+		// CLI --json
+		jsonOut, errOut, code := execCLI(t, "--json", "k8s", "addons")
+		if code != 0 {
+			t.Fatalf("cli --json k8s addons exit %d: %s", code, errOut)
+		}
+		checkListJSON("cli --json k8s addons", jsonOut)
+
+		// MCP tools/call
+		ans, _ := roDecode(t, runStdio(t, srv, roRequest("tools/call", map[string]any{
+			"name":      "k8s_addons",
+			"arguments": map[string]any{},
+		})))
+		if ans.rpcErr != "" || ans.isErr {
+			t.Fatalf("mcp k8s_addons failed: rpcErr=%q text=%s", ans.rpcErr, ans.text)
+		}
+		checkListJSON("mcp k8s_addons", ans.text)
+
+		// CLI RU table
+		i18n.SetLang(i18n.RU)
+		ruOut, errOut, code := execCLI(t, "k8s", "addons")
+		if code != 0 {
+			t.Fatalf("cli RU k8s addons exit %d: %s", code, errOut)
+		}
+		for _, tc := range cases {
+			found := false
+			for line := range strings.SplitSeq(ruOut, "\n") {
+				if strings.HasPrefix(line, tc.addon+" ") {
+					found = true
+					fields := strings.Fields(line)
+					if got := fields[len(fields)-1]; got != tc.listCellRU {
+						t.Errorf("cli RU k8s addons %s: billable cell %q, want %q (line: %q)", tc.addon, got, tc.listCellRU, line)
+					}
+				}
+			}
+			if !found {
+				t.Errorf("cli RU k8s addons missing row for %s:\n%s", tc.addon, ruOut)
+			}
+		}
+
+		// CLI EN table
+		i18n.SetLang(i18n.EN)
+		enOut, errOut, code := execCLI(t, "k8s", "addons")
+		if code != 0 {
+			t.Fatalf("cli EN k8s addons exit %d: %s", code, errOut)
+		}
+		for _, tc := range cases {
+			found := false
+			for line := range strings.SplitSeq(enOut, "\n") {
+				if strings.HasPrefix(line, tc.addon+" ") {
+					found = true
+					fields := strings.Fields(line)
+					if got := fields[len(fields)-1]; got != tc.listCellEN {
+						t.Errorf("cli EN k8s addons %s: billable cell %q, want %q (line: %q)", tc.addon, got, tc.listCellEN, line)
+					}
+				}
+			}
+			if !found {
+				t.Errorf("cli EN k8s addons missing row for %s:\n%s", tc.addon, enOut)
+			}
+		}
+	})
 }
 
 func TestK8sAddAddon_ConfirmationAndConfigFile(t *testing.T) {

@@ -24,15 +24,34 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 )
 
+const (
+	d133HTTPLogFile    = "http-log.txt"
+	d133HTTPLogErrFile = "http-log-err.txt"
+)
+
 type d133Transport struct {
-	mu  sync.Mutex
-	log io.Writer
+	mu       sync.Mutex
+	log      io.Writer
+	errPath  string
+	writeErr error
+}
+
+func (f *d133Transport) WriteErr() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.writeErr
 }
 
 func (f *d133Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	f.mu.Lock()
 	if f.log != nil {
 		if _, err := io.WriteString(f.log, req.Method+" "+req.URL.Host+req.URL.Path+"\n"); err != nil {
+			if f.writeErr == nil {
+				f.writeErr = err
+			}
+			if f.errPath != "" {
+				_ = os.WriteFile(f.errPath, []byte(f.writeErr.Error()+"\n"), 0o600)
+			}
 			f.mu.Unlock()
 			return nil, fmt.Errorf("d133 http log write: %w", err)
 		}
@@ -73,25 +92,63 @@ func (f *d133Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func TestD133CLIHelper(t *testing.T) {
 	if len(os.Args) >= 4 && os.Args[2] == "--" && os.Getenv("EVO_TEST_D133") == "1" {
-		logFile, err := os.Create("http-log.txt")
+		logFile, err := os.Create(d133HTTPLogFile)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer logFile.Close()
-		httpretry.DefaultBase = &d133Transport{log: logFile}
+		var logWriter io.Writer = logFile
+		if failPath := os.Getenv("EVO_TEST_D133_FAIL_LOG_PATH"); failPath != "" {
+			logWriter = &failOnSubstringWriter{
+				w:      logFile,
+				substr: failPath,
+				err:    errors.New("simulated http-log write failure"),
+			}
+		}
+		httpretry.DefaultBase = &d133Transport{
+			log:     logWriter,
+			errPath: d133HTTPLogErrFile,
+		}
 		os.Args = append([]string{"evo"}, os.Args[3:]...)
 		cli.Main("test", "", "")
 	}
 }
 
-func runD133(t *testing.T, stdin string, args ...string) (exitCode int, stdout, stderr string, httpCalls []string) {
+func readD133HTTPLog(dir string, tr *d133Transport) ([]string, error) {
+	if tr != nil {
+		if err := tr.WriteErr(); err != nil {
+			return nil, fmt.Errorf("d133 http log write: %w", err)
+		}
+	}
+	if rawErr, err := os.ReadFile(filepath.Join(dir, d133HTTPLogErrFile)); err == nil {
+		msg := strings.TrimSpace(string(rawErr))
+		if msg == "" {
+			msg = "unknown log write error"
+		}
+		return nil, fmt.Errorf("d133 http log write: %s", msg)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read %s: %w", d133HTTPLogErrFile, err)
+	}
+	rawLog, err := os.ReadFile(filepath.Join(dir, d133HTTPLogFile))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", d133HTTPLogFile, err)
+	}
+	var httpCalls []string
+	for line := range strings.SplitSeq(strings.TrimSpace(string(rawLog)), "\n") {
+		if line != "" {
+			httpCalls = append(httpCalls, line)
+		}
+	}
+	return httpCalls, nil
+}
+
+func execD133(t *testing.T, dir string, extraEnv []string, stdin string, args ...string) (exitCode int, stdout, stderr string, httpCalls []string, logErr error) {
 	t.Helper()
-	dir := t.TempDir()
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestD133CLIHelper$", "--"}, args...)...)
 	cmd.Dir = dir
-	cmd.Env = []string{
+	cmd.Env = append([]string{
 		"EVO_TEST_D133=1",
 		"EVO_LANG=en",
 		"EVO_NO_UPDATE_CHECK=1",
@@ -101,7 +158,7 @@ func runD133(t *testing.T, stdin string, args ...string) (exitCode int, stdout, 
 		"CLOUDRU_PROJECT_ID=" + readCardProjectID,
 		"CLOUDRU_KEY_ID=test",
 		"CLOUDRU_SECRET=test",
-	}
+	}, extraEnv...)
 	cmd.Stdin = strings.NewReader(stdin)
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
@@ -115,16 +172,17 @@ func runD133(t *testing.T, stdin string, args ...string) (exitCode int, stdout, 
 			t.Fatalf("D133: exec %v failed: %v", args, err)
 		}
 	}
-	rawLog, err := os.ReadFile(filepath.Join(dir, "http-log.txt"))
-	if err != nil {
-		t.Fatalf("D133: read http-log.txt: %v", err)
+	httpCalls, logErr = readD133HTTPLog(dir, nil)
+	return exitCode, outBuf.String(), errBuf.String(), httpCalls, logErr
+}
+
+func runD133(t *testing.T, stdin string, args ...string) (exitCode int, stdout, stderr string, httpCalls []string) {
+	t.Helper()
+	exitCode, stdout, stderr, httpCalls, logErr := execD133(t, t.TempDir(), nil, stdin, args...)
+	if logErr != nil {
+		t.Fatalf("D133: %v", logErr)
 	}
-	for line := range strings.SplitSeq(strings.TrimSpace(string(rawLog)), "\n") {
-		if line != "" {
-			httpCalls = append(httpCalls, line)
-		}
-	}
-	return exitCode, outBuf.String(), errBuf.String(), httpCalls
+	return exitCode, stdout, stderr, httpCalls
 }
 
 func runD133MCP(t *testing.T, toolName string, toolArgs map[string]any, mcpFlags ...string) (result map[string]any, isError bool, httpCalls []string) {
@@ -321,6 +379,34 @@ type failingWriter struct{ err error }
 
 func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
 
+type failAfterWriter struct {
+	w         io.Writer
+	failAfter int
+	writes    int
+	err       error
+}
+
+func (w *failAfterWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes > w.failAfter {
+		return 0, w.err
+	}
+	return w.w.Write(p)
+}
+
+type failOnSubstringWriter struct {
+	w      io.Writer
+	substr string
+	err    error
+}
+
+func (w *failOnSubstringWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), w.substr) {
+		return 0, w.err
+	}
+	return w.w.Write(p)
+}
+
 func TestD133Transport_LogWriteErrorFails(t *testing.T) {
 	tr := &d133Transport{log: failingWriter{err: errors.New("disk full")}}
 	req, err := http.NewRequest(http.MethodGet, "https://compute.api.cloud.ru/api/v1/vms", nil)
@@ -330,4 +416,83 @@ func TestD133Transport_LogWriteErrorFails(t *testing.T) {
 	if _, err := tr.RoundTrip(req); err == nil || !strings.Contains(err.Error(), "disk full") {
 		t.Fatalf("d133Transport.RoundTrip ignored log write error: got %v", err)
 	}
+}
+
+func TestD133HTTPLog_MissingFileFails(t *testing.T) {
+	dir := t.TempDir()
+	calls, err := readD133HTTPLog(dir, nil)
+	if err == nil || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("readD133HTTPLog on missing http-log.txt: calls=%v err=%v, want os.ErrNotExist", calls, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, d133HTTPLogFile), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls, err = readD133HTTPLog(dir, nil)
+	if err != nil || len(calls) != 0 {
+		t.Fatalf("readD133HTTPLog on empty http-log.txt: calls=%v err=%v, want empty nil", calls, err)
+	}
+}
+
+func TestD133HTTPLog_WriteErrorAfterFirstRequestFails(t *testing.T) {
+	t.Run("in_process_second_request", func(t *testing.T) {
+		dir := t.TempDir()
+		logFile, err := os.Create(filepath.Join(dir, d133HTTPLogFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer logFile.Close()
+
+		tr := &d133Transport{
+			log:     &failAfterWriter{w: logFile, failAfter: 1, err: errors.New("disk full")},
+			errPath: filepath.Join(dir, d133HTTPLogErrFile),
+		}
+		req1, err := http.NewRequest(http.MethodGet, "https://compute.api.cloud.ru/api/v1/vms/"+readCardID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tr.RoundTrip(req1); err != nil {
+			t.Fatalf("first RoundTrip failed unexpectedly: %v", err)
+		}
+		req2, err := http.NewRequest(http.MethodGet, "https://compute.api.cloud.ru/api/v1/interfaces", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tr.RoundTrip(req2); err == nil || !strings.Contains(err.Error(), "disk full") {
+			t.Fatalf("second RoundTrip did not fail with write error: %v", err)
+		}
+
+		// Confirm the first request is already in http-log.txt so a naive
+		// len(httpCalls)>0 check would have missed the second write failure.
+		rawLog, err := os.ReadFile(filepath.Join(dir, d133HTTPLogFile))
+		if err != nil || !strings.Contains(string(rawLog), "/api/v1/vms/"+readCardID) {
+			t.Fatalf("expected first request in http-log.txt, got %q (err=%v)", string(rawLog), err)
+		}
+		if _, err := readD133HTTPLog(dir, tr); err == nil || !strings.Contains(err.Error(), "disk full") {
+			t.Fatalf("readD133HTTPLog(dir, tr) ignored write error: %v", err)
+		}
+		if _, err := readD133HTTPLog(dir, nil); err == nil || !strings.Contains(err.Error(), "disk full") {
+			t.Fatalf("readD133HTTPLog(dir, nil) ignored persisted write error: %v", err)
+		}
+	})
+
+	t.Run("subprocess_auxiliary_request_partial_success", func(t *testing.T) {
+		dir := t.TempDir()
+		code, stdout, stderr, _, logErr := execD133(
+			t,
+			dir,
+			[]string{"EVO_TEST_D133_FAIL_LOG_PATH=/api/v1/interfaces"},
+			"",
+			"--json", "vm", "get", readCardID,
+		)
+		if code != 0 || !strings.Contains(stdout, readCardID) {
+			t.Fatalf("expected vm_get partial success on auxiliary /api/v1/interfaces error: exit=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		rawLog, err := os.ReadFile(filepath.Join(dir, d133HTTPLogFile))
+		if err != nil || !strings.Contains(string(rawLog), "/api/v1/vms/"+readCardID) {
+			t.Fatalf("expected earlier requests logged before failure, got %q (err=%v)", string(rawLog), err)
+		}
+		if logErr == nil || !strings.Contains(logErr.Error(), "simulated http-log write failure") {
+			t.Fatalf("expected D133 harness to report log write error despite exit 0, got %v", logErr)
+		}
+	})
 }

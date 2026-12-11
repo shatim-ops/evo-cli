@@ -24,7 +24,7 @@ type addonListAnswer struct {
 		Name        string   `json:"name"`
 		DisplayName string   `json:"display_name"`
 		Categories  []string `json:"categories"`
-		Billable    bool     `json:"billable"`
+		Billable    *bool    `json:"billable"`
 	} `json:"addons"`
 	Shown      int      `json:"shown"`
 	Total      int      `json:"total"`
@@ -56,7 +56,11 @@ func renderAddonList(p *output.Printer, w io.Writer, text string) error {
 	}
 	rows := make([][]string, 0, len(a.Addons))
 	for _, ad := range a.Addons {
-		rows = append(rows, []string{ad.Name, clip(ad.DisplayName, 40), clip(strings.Join(ad.Categories, ", "), 40), yesNo(ad.Billable)})
+		bill := "—"
+		if ad.Billable != nil {
+			bill = yesNo(*ad.Billable)
+		}
+		rows = append(rows, []string{ad.Name, clip(ad.DisplayName, 40), clip(strings.Join(ad.Categories, ", "), 40), bill})
 	}
 	p.Table([]string{
 		i18n.T("NAME", "ИМЯ"), i18n.T("DISPLAY NAME", "ОТОБРАЖАЕМОЕ ИМЯ"),
