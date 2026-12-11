@@ -70,15 +70,19 @@ func ReadAll(dir string, check Check) (Journal, error) {
 // malformed records with an identifiable owner. Anything that cannot be
 // attributed still counts as skipped, so a caller can decline to infer ownership.
 func ReadSelected(dir string, check Check, project func(string) bool) (Journal, error) {
-	return ReadSelectedContext(nil, dir, check, project)
+	return readSelected(dir, check, project, nil)
 }
 
 // ReadSelectedContext behaves like ReadSelected and stops early if ctx is
 // cancelled or its deadline expires, returning the context error so callers do
 // not mistake a partial scan for a complete journal.
 func ReadSelectedContext(ctx context.Context, dir string, check Check, project func(string) bool) (Journal, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
+	return readSelected(dir, check, project, ctx.Err)
+}
+
+func readSelected(dir string, check Check, project func(string) bool, aborted func() error) (Journal, error) {
+	if aborted != nil {
+		if err := aborted(); err != nil {
 			return Journal{}, err
 		}
 	}
@@ -107,8 +111,8 @@ func ReadSelectedContext(ctx context.Context, dir string, check Check, project f
 	j := Journal{taken: map[string]bool{}, skipped: map[string]bool{}}
 	retired := RetiredThrough(dir)
 	for _, name := range names {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
+		if aborted != nil {
+			if err := aborted(); err != nil {
 				return Journal{}, err
 			}
 		}
@@ -119,7 +123,7 @@ func ReadSelectedContext(ctx context.Context, dir string, check Check, project f
 			}
 			continue
 		}
-		if err := j.readContext(ctx, data, fileCheck(name, retired, check), project); err != nil {
+		if err := j.readLines(data, fileCheck(name, retired, check), project, aborted); err != nil {
 			return Journal{}, err
 		}
 	}
@@ -168,15 +172,11 @@ func fileCheck(name, retired string, check Check) Check {
 	}
 }
 
-// read adds the lines of the file data.
-func (j *Journal) read(data []byte, check Check, project func(string) bool) {
-	_ = j.readContext(nil, data, check, project)
-}
-
-func (j *Journal) readContext(ctx context.Context, data []byte, check Check, project func(string) bool) error {
+// readLines adds the lines of the file data, stopping early if aborted returns a non-nil error.
+func (j *Journal) readLines(data []byte, check Check, project func(string) bool, aborted func() error) error {
 	for i, raw := range lines(data) {
-		if ctx != nil && i&63 == 0 {
-			if err := ctx.Err(); err != nil {
+		if aborted != nil && i&63 == 0 {
+			if err := aborted(); err != nil {
 				return err
 			}
 		}
@@ -207,8 +207,8 @@ func (j *Journal) readContext(ctx context.Context, data []byte, check Check, pro
 		j.taken[string(raw)] = true
 		j.Lines = append(j.Lines, l)
 	}
-	if ctx != nil {
-		return ctx.Err()
+	if aborted != nil {
+		return aborted()
 	}
 	return nil
 }

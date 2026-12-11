@@ -25,6 +25,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
@@ -612,7 +613,7 @@ func TestMade_ForgetTakesOnlyTheFileOfTheDeletedResource(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			forgetDeletedMade(root, "dns_zone_delete", map[string]any{"id": gone, "confirmed": true}, c.answer, nil)
+			forgetDeletedMadeFor(root, intent.Intent{Tool: "dns_zone_delete"}, map[string]any{"id": gone, "confirmed": true}, c.answer, nil, nil)
 			var left []string
 			for k, f := range files {
 				if _, err := os.Stat(filepath.Join(dir, f)); err == nil {

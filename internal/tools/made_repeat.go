@@ -825,8 +825,8 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 	return toJSON(out), isErr, true
 }
 
-// forgetDeletedMade takes away the files of creates going on whose resource the
-// delete tool name, called with args, confirmed deleted: the repeat of such a
+// forgetDeletedMadeFor takes away the files of creates going on whose resource the
+// delete tool done.Tool, called with args, confirmed deleted: the repeat of such a
 // create would wait on what is no more (A19-8, #2428). A file names its
 // resource by the id the platform gave (madeCall.ID). «deleted» is the
 // platform's word that it took the delete: the file goes at once.
@@ -834,10 +834,6 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 // that an ongoing create operation has finished even past madeListGrace: the
 // receipt stays and repeatOfMade checks the operation or read on the next
 // repeat so no second billable create is sent while creation is still running.
-func forgetDeletedMade(root, name string, args map[string]any, answer string, owned func(string) bool) {
-	forgetDeletedMadeFor(root, intent.Intent{Tool: name}, args, answer, owned, nil)
-}
-
 func forgetDeletedMadeFor(root string, done intent.Intent, args map[string]any, answer string, owned func(string) bool, eng *engine.Engine) {
 	name := done.Tool
 	d := decls[name].Delete
