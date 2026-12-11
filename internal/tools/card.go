@@ -249,8 +249,12 @@ func cardDoes(t Tool, bound bool) string {
 func cardIDs(tool string) string {
 	var out []string
 	for _, a := range decls[tool].IDArgs {
-		if a.kind != nil && a.kind.listTool != "" {
-			out = append(out, "`"+a.name+"` ← `"+a.kind.listTool+"`")
+		listTool := a.listTool
+		if listTool == "" && a.kind != nil {
+			listTool = a.kind.listTool
+		}
+		if listTool != "" {
+			out = append(out, "`"+a.name+"` ← `"+listTool+"`")
 		}
 	}
 	return strings.Join(out, ", ")

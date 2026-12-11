@@ -67,6 +67,7 @@ var treeRenders = map[string]renderFunc{
 	"image-list":       renderImageList,
 	"image-card":       renderImageCard,
 	"vm-card":          renderVMCard,
+	"vm-history":       renderVMHistory,
 	"marketplace-list": renderMarketplaceList,
 	"addon-list":       renderAddonList,
 	"addon-versions":   renderAddonVersions,
@@ -87,7 +88,7 @@ var treeGroupShort = map[string]string{
 	"marketplace": "Showcase: VM images and Kubernetes addons, with the command that deploys each",
 	"disk":        "Disks",
 	"backup":      "Backups of VMs and disks",
-	"vpc":         "Networks: VPCs, routes, subnets, security groups, floating IPs",
+	"vpc":         "Networks: VPCs, routes, subnets, interfaces, security groups, floating IPs",
 	"k8s":         "Managed Kubernetes clusters",
 	"pg":          "Managed PostgreSQL clusters, databases, users, backups",
 	"s3":          "Object Storage: buckets and objects",
@@ -512,8 +513,14 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 		if c.Raw && printRaw(cmd.OutOrStdout(), cmd.ErrOrStderr(), text, err) {
 			return err
 		}
-		if err != nil || text == "" {
+		if err != nil {
+			if c.Render == "vm-history" && isPartialVMHistory(text) {
+				_ = c.show(cmdPrinter(cmd), cmd.OutOrStdout(), text)
+			}
 			return err
+		}
+		if text == "" {
+			return nil
 		}
 		return c.show(cmdPrinter(cmd), cmd.OutOrStdout(), text)
 	}
@@ -1138,7 +1145,7 @@ func selectionLine(v any) (line string, empty bool) {
 		if ru, ok := filterLabelRU[k]; ok && i18n.Lang() == i18n.RU {
 			label = ru
 		}
-		parts = append(parts, label+" "+cell(filters[k], 0))
+		parts = append(parts, label+" "+output.SanitizeCell(cell(filters[k], 0)))
 	}
 	count, _ := m["count"].(float64)
 	of := ""
@@ -1267,19 +1274,21 @@ func renderList(p *output.Printer, w io.Writer, rows []any, view tableView) {
 	p.Table(headers, out)
 }
 
-// autoColumns picks up to maxAutoColumns keys with scalar values from the
-// first row: the preferred ones first, then the rest by name.
+// autoColumns picks up to maxAutoColumns keys with scalar values across all
+// rows: the preferred ones first, then the rest by name.
 func autoColumns(rows []any) []string {
-	first, _ := rows[0].(map[string]any)
 	scalar := map[string]bool{}
-	for k, v := range first {
-		switch v.(type) {
-		case map[string]any, []any:
-			if named, ok := v.(map[string]any); ok && named["name"] != nil {
-				scalar[k] = true // shown by its name
+	for _, r := range rows {
+		m, _ := r.(map[string]any)
+		for k, v := range m {
+			switch v.(type) {
+			case map[string]any, []any:
+				if named, ok := v.(map[string]any); ok && named["name"] != nil {
+					scalar[k] = true // shown by its name
+				}
+			default:
+				scalar[k] = true
 			}
-		default:
-			scalar[k] = true
 		}
 	}
 	var cols []string
@@ -1323,8 +1332,20 @@ func cell(v any, max int) string {
 		parts := make([]string, 0, len(x))
 		simple := true
 		for _, e := range x {
-			switch e.(type) {
-			case map[string]any, []any:
+			switch o := e.(type) {
+			case map[string]any:
+				if max > 0 {
+					if n, ok := o["name"].(string); ok && n != "" {
+						parts = append(parts, n)
+						continue
+					}
+					if id, ok := o["id"].(string); ok && id != "" {
+						parts = append(parts, id)
+						continue
+					}
+				}
+				simple = false
+			case []any:
 				simple = false
 			}
 			parts = append(parts, cell(e, 0))

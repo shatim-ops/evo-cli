@@ -77,6 +77,11 @@ func TestProjectBound_IDArgsDeclared(t *testing.T) {
 					t.Errorf("%s.%s: the list tool %q of %s is not a tool", tl.Name, a.name, a.kind.listTool, a.kind.what)
 				}
 			}
+			if a.listTool != "" {
+				if _, ok := r.Lookup(a.listTool); !ok {
+					t.Errorf("%s.%s: the list tool %q is not a tool", tl.Name, a.name, a.listTool)
+				}
+			}
 		}
 		for p := range props {
 			if idLike(p) && !declared[p] {
@@ -174,6 +179,7 @@ func ownerObject(id string) map[string]any {
 	return map[string]any{
 		"id": id, "name": "res-" + id[len(id)-2:], "status": "READY", "state": "available",
 		"project_id": p, "projectId": p, "type": provision.ImageTypePrivate,
+		"ip_address": "10.0.0.10", "security_groups": []any{},
 		"publicZoneId": zoneOf[id], "privateZoneId": zoneOf[id],
 		// A node pool names its cluster: the cluster of the same id, of
 		// the same project.
@@ -642,6 +648,7 @@ func listedCases(id string) map[string]map[string]any {
 		"k8s_plan.subnet_id":               {"name": "cl-1", "subnet_id": id},
 		"k8s_create.subnet_id":             {"name": "cl-1", "subnet_id": id},
 		"lb_create.subnet_id":              {"name": "lb", "target_group_id": resMine, "port": float64(80), "vpc_id": resMine, "subnet_id": id},
+		"interface_get.interface_id":       {"interface_id": id},
 	}
 }
 

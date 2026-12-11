@@ -890,12 +890,12 @@ func (r *Registry) uncheckedTool(t Tool, h Handler) {
 	if r.unchecked == nil {
 		r.unchecked = map[string]Handler{}
 	}
-	r.unchecked[t.Name] = checkedCreateName(t.Name, func(ctx context.Context, args map[string]any) (string, bool) {
+	r.unchecked[t.Name] = checkedVMGetSelector(t.Name, checkedCreateName(t.Name, func(ctx context.Context, args map[string]any) (string, bool) {
 		if r.projectBound {
 			return bound(ctx, args)
 		}
 		return plain(ctx, args)
-	})
+	}))
 }
 
 // Some handlers return errResult(ctx.Err()) when the caller's deadline

@@ -204,9 +204,14 @@ func run(args []string) int {
 		flagJSON, flagVerbose, flagNoColor, flagYes, flagDryRun = false, false, false, false, false
 		flagProfile, flagProjectID, flagRegion = "", "", ""
 	}()
-	// Migrate before commands read their profiles. Emit the notice after
-	// Cobra has resolved the command and parsed its project restriction.
-	migration, migrationErr := config.MigrateLegacyDir()
+	// Migrate before commands read their profiles. Skip migration for
+	// `evo intent close` so unsupported platforms, flag/non-interactive
+	// refusals, and cancellations before consent never modify legacy files.
+	var migration string
+	var migrationErr error
+	if !isIntentCloseCommand(rootCmd, args) {
+		migration, migrationErr = config.MigrateLegacyDir()
+	}
 	reportMigration := func(cmd *cobra.Command, parseFailed bool) {
 		if migration == "" && migrationErr == nil {
 			return
@@ -282,6 +287,11 @@ func inMCPCommandTree(cmd *cobra.Command) bool {
 		}
 	}
 	return false
+}
+
+func isIntentCloseCommand(root *cobra.Command, args []string) bool {
+	c, _, err := root.Find(args)
+	return err == nil && c != nil && c.Name() == "close" && c.Parent() != nil && c.Parent().Name() == "intent" && c.Parent().Parent() == root
 }
 
 // mcpCommand reports whether args run the server, "evo mcp …", and not
@@ -496,7 +506,8 @@ func newRootCmd() *cobra.Command {
 			if mcp {
 				return nil
 			}
-			if cwd, err := stateDir(); err == nil {
+			// Manual close must not reconcile unrelated receipts during preflight.
+			if cwd, err := stateDir(); err == nil && cmd.CommandPath() != "evo intent close" {
 				printWarnings(output.New(flagJSON, flagNoColor), reg.PendingNotes(cwd))
 			}
 			return nil
@@ -538,6 +549,7 @@ func newRootCmd() *cobra.Command {
 		newProjectCmd(),
 		newWhoamiCmd(),
 		newDoctorCmd(),
+		newIntentCmd(),
 		newHistoryCmd(),
 		newToolsCmd(),
 		newAgentCmd(),
