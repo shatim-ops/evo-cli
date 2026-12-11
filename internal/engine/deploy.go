@@ -1161,8 +1161,15 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 					publicIP, fipID, err = e.waitBootFIP(ctx, bootFIP, vm.ID, projectID)
 				} else {
 					var assigned AssignedFIP
-					assigned, err = e.assignFloatingIP(WithoutExpectedFIP(ctx), vm.ID, rec.VMName, provision.DefaultBootFIPName(rec.VMName), projectID, region, stateFile)
+					assigned, err = e.assignFloatingIP(ctx, vm.ID, rec.VMName, provision.DefaultBootFIPName(rec.VMName), projectID, region, stateFile)
 					publicIP, fipID, fipExternal = assigned.IP, assigned.ID, assigned.External
+				}
+				if _, changed := AsFIPChoiceChanged(err); changed {
+					rec.Status = "provisioned"
+					rec.UpdatedAt = time.Now()
+					stateFile.UpsertDeployment(rec)
+					_ = state.Write(statePath, stateFile)
+					return rec, err
 				}
 				if _, lost := floatingip.AsLost(err); lost {
 					// The VM is recorded with the mark of its address, and

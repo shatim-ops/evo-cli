@@ -122,9 +122,13 @@ func TestIsNameConflictBody(t *testing.T) {
 		want bool
 	}{
 		{"explicit_name_already_exists", conflict(409, "floating_ip_with_this_name_already_exists"), true},
+		{"explicit_phrase_with_this_name_already_exists", conflict(409, "floating IP with this name already exists"), true},
 		{"explicit_name_taken", conflict(409, `{"code":"name_taken","message":"name already in use"}`), true},
 		{"explicit_duplicate_name", conflict(409, "duplicate_name"), true},
 		{"explicit_russian_name_taken", conflict(409, "Ресурс с таким именем уже существует"), true},
+		{"port_conflict_mentioning_with_this_name", conflict(409, "port 80 is already in use on VM with this name"), false},
+		{"port_conflict_mentioning_with_this_name_already_exists", conflict(409, "port conflict for resource with this name already exists"), false},
+		{"interface_conflict_mentioning_with_this_name", conflict(409, "interface conflict on VM with this name"), false},
 		{"duplicate_address_not_name", conflict(409, "duplicate address"), false},
 		{"duplicate_quota_not_name", conflict(409, "duplicate quota"), false},
 		{"duplicate_port_not_name", conflict(409, "duplicate port"), false},

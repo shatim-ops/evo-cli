@@ -126,8 +126,10 @@ type Plan struct {
 	// RecordedFIPID, when set, is the floating IP resource ID already recorded
 	// in local state for this plan's VM from an earlier apply whose address or
 	// attachment was still pending: Apply checks and finishes this resource
-	// instead of sending a second POST /floating-ips.
-	RecordedFIPID string `json:"-"`
+	// instead of sending a second POST /floating-ips. RecordedFIPVMID binds
+	// that ID to the VM recorded under this plan so another VM cannot inherit it.
+	RecordedFIPID   string `json:"-"`
+	RecordedFIPVMID string `json:"-"`
 	// LostFIPs are the unresolved create receipts of this VM in the folder.
 	LostFIPs []state.LostFloatingIP `json:"-"`
 

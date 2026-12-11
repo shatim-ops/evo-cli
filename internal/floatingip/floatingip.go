@@ -375,6 +375,48 @@ func addressOfMark(fips []*provision.FloatingIP, m state.LostFloatingIP, own fun
 	return found
 }
 
+// ReceiptConflict reports whether receipts for projectID contradict target or
+// leave target's provenance ambiguous:
+//   - a receipt with a known ID matching target's name or attempt marker names
+//     a different address ID; or
+//   - a receipt without a known ID matching target's name or attempt marker
+//     cannot uniquely identify target (for example, its attempt marker matches
+//     multiple addresses or no unique address confirms target).
+//
+// When ReceiptConflict returns true, automatic release must be blocked even if
+// target bears a canonical evo floating IP name.
+func ReceiptConflict(fips []*provision.FloatingIP, target *provision.FloatingIP, receipts []state.LostFloatingIP, projectID string) bool {
+	if target == nil {
+		return false
+	}
+	for _, m := range receipts {
+		if projectID != "" && m.ProjectID != projectID {
+			continue
+		}
+		matchesName := m.Name != "" && target.Name == m.Name
+		matchesAttempt := m.Attempt != "" && target.Description == m.Attempt
+		if !matchesName && !matchesAttempt {
+			continue
+		}
+		if m.ID != "" {
+			if target.ID != "" && target.ID != m.ID {
+				return true
+			}
+			continue
+		}
+		if m.Attempt == "" {
+			return true
+		}
+		matched := uniqueAddress(fips, m.Name, func(f provision.FloatingIP) bool {
+			return f.Description == m.Attempt
+		})
+		if matched == nil || (target.ID != "" && matched.ID != target.ID) {
+			return true
+		}
+	}
+	return false
+}
+
 // ConfirmedByReceipt reports whether target is uniquely proved to have been
 // created by evo by one of receipts in projectID using the same strict
 // provenance rule as Settle and Release (addressOfMark):
@@ -482,13 +524,20 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 			}
 			m.ID = f.ID
 			Note(sf, m)
-		} else if m.Attempt != "" {
-			// If another address in the project carries this receipt's exact name
-			// and create attempt marker under a conflicting ID, keep both the
-			// address and the receipt without issuing DELETE.
+		} else {
+			// If another address in the project carries this receipt's name
+			// together with either its create attempt marker or binding to this
+			// VM under a conflicting ID, keep both the address and the receipt
+			// without issuing DELETE.
 			if list, lerr := ensureList(); lerr == nil {
 				if slices.ContainsFunc(list, func(f *provision.FloatingIP) bool {
-					return f != nil && f.ID != "" && f.ID != m.ID && f.Name == m.Name && f.Description == m.Attempt
+					if f == nil || f.ID == "" || f.ID == m.ID {
+						return false
+					}
+					if m.Attempt != "" && f.Description == m.Attempt {
+						return true
+					}
+					return f.Name == m.Name && vmID != "" && f.BoundTo(vmID)
 				}) {
 					err = stderrors.Join(err, stderrors.New(i18n.Tf("floating IP %q: cloud address ID conflicts with receipt ID %q; address and receipt were kept", "floating IP %q: ID адреса в облаке расходится с ID %q в квитанции; адрес и квитанция сохранены", m.Name, m.ID)))
 					continue

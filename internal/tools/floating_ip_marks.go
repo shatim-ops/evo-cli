@@ -193,11 +193,9 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 		for _, d := range sf.ActiveDeployments() {
 			if (continuedID != "" && d.VMID == continuedID) || (d.VMName == plan.VM.Name && sameCallProject(ctx, d.ProjectID, plan.ProjectID)) {
 				hasLocalCandidate = true
-				if d.FloatingIPID != "" && recordedFIPID == "" {
-					recordedFIPID = d.FloatingIPID
-				}
 			}
 		}
+		recordedFIPID = recordedPlanFIPID(sf, plan, continuedID)
 	}
 	allMarks := floatingip.Of(sf, receiptProject, plan.VM.Name, "")
 	if !forExecute && len(allMarks) == 0 && plan.Network.AttachFIPID == "" && !hasLocalCandidate {
@@ -260,14 +258,14 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 		}
 	}
 	if targetVMID != "" && sf != nil {
-		if d := sf.FindDeployment(targetVMID); d != nil && d.FloatingIPID != "" {
-			recordedFIPID = d.FloatingIPID
-		}
+		recordedFIPID = recordedPlanFIPID(sf, plan, targetVMID)
 	}
 	if targetVMID != "" {
 		if detail, derr := eng.Cloud.GetVMDetail(lctx, targetVMID); derr == nil && detail != nil {
 			if ip, id := detail.AttachedFloatingIP(); ip != "" {
-				return deployApplyFIPPlan{ID: id, Reused: true, OmitPreviewKey: true, Checked: true}
+				if (recordedFIPID == "" || id == recordedFIPID) && (plan.Network.AttachFIPID == "" || id == plan.Network.AttachFIPID) {
+					return deployApplyFIPPlan{ID: id, Reused: true, OmitPreviewKey: true, Checked: true}
+				}
 			}
 			if len(detail.Interfaces) > 0 {
 				targetIfaceID = detail.Interfaces[0].ID

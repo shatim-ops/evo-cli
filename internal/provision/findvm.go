@@ -113,7 +113,7 @@ func IsNameTaken(err error) bool { return HTTPStatus(err) == http.StatusConflict
 
 // IsNameConflictBody reports whether an HTTP 409 error explicitly identifies a
 // name collision (as opposed to an unrecognized 409 conflict on another
-// property such as duplicate address, quota, port, or resource state).
+// property such as duplicate address, quota, port, interface, or resource state).
 func IsNameConflictBody(err error) bool {
 	if !IsNameTaken(err) {
 		return false
@@ -126,6 +126,34 @@ func IsNameConflictBody(err error) bool {
 	if text == "" {
 		text = strings.ToLower(err.Error())
 	}
+	for _, nonName := range []string{
+		"port",
+		"ports",
+		"interface",
+		"quota",
+		"subnet",
+		"state",
+		"deleting",
+		"attaching",
+		"detaching",
+		"nat_gateway",
+		"nat gateway",
+	} {
+		if containsToken(text, nonName) {
+			return false
+		}
+	}
+	for _, nonNameRU := range []string{
+		"порт",
+		"интерфейс",
+		"квот",
+		"подсет",
+		"состояни",
+	} {
+		if strings.Contains(text, nonNameRU) {
+			return false
+		}
+	}
 	for _, needle := range []string{
 		"name_taken",
 		"name taken",
@@ -137,9 +165,10 @@ func IsNameConflictBody(err error) bool {
 		"name conflict",
 		"duplicate_name",
 		"duplicate name",
-		"with this name",
-		"with_this_name",
-		"same name",
+		"with this name already exists",
+		"with_this_name_already_exists",
+		"with the same name already exists",
+		"with_the_same_name_already_exists",
 		"имя уже занято",
 		"имя занято",
 		"с таким именем уже существует",
@@ -149,4 +178,25 @@ func IsNameConflictBody(err error) bool {
 		}
 	}
 	return false
+}
+
+func containsToken(text, token string) bool {
+	isWordByte := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+	}
+	start := 0
+	for {
+		idx := strings.Index(text[start:], token)
+		if idx < 0 {
+			return false
+		}
+		abs := start + idx
+		leftOK := abs == 0 || !isWordByte(text[abs-1])
+		right := abs + len(token)
+		rightOK := right == len(text) || !isWordByte(text[right])
+		if leftOK && rightOK {
+			return true
+		}
+		start = abs + 1
+	}
 }

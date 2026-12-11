@@ -1833,7 +1833,7 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 
 			deployErr := eng.Deploy(deployCtx, opts)
 			if _, changed := engine.AsFIPChoiceChanged(deployErr); changed {
-				return s.deployFloatingIPChangedAnswer(ctx, args, eng)
+				return s.deployFloatingIPChangedAnswer(ctx, args, eng, false)
 			}
 			if ask, ok := floatingip.AsAsk(deployErr); ok {
 				return s.addressQuestion(ctx, "deploy", eng, ask, map[string]any{"log": buf.String()}), false
@@ -2138,7 +2138,8 @@ func deployPreviewKey(ctx context.Context, eng *engine.Engine) string {
 	return "deploy|" + eng.StateDir + "|" + proj
 }
 
-func (s *Registry) deployFloatingIPChangedAnswer(ctx context.Context, args map[string]any, eng *engine.Engine) (string, bool) {
+func (s *Registry) deployFloatingIPChangedAnswer(ctx context.Context, args map[string]any, eng *engine.Engine, expired bool) (string, bool) {
+	s.forgetPreviewSig(ctx, deployPreviewKey(ctx, eng))
 	answer, err := s.deployAnswer(ctx, args, eng)
 	if err != nil {
 		return s.deployRefusal(eng, err, nil), true
@@ -2147,23 +2148,46 @@ func (s *Registry) deployFloatingIPChangedAnswer(ctx context.Context, args map[s
 	if json.Unmarshal([]byte(answer), &m) != nil {
 		return answer, true
 	}
-	m["warning"] = i18n.T("The floating IP selection changed since the previous preview. Review the updated preview and confirm again.",
-		"Выбор floating IP изменился после предыдущего превью. Проверьте обновлённое превью и подтвердите снова.")
+	if expired {
+		m["warning"] = i18n.T("The previous preview expired or is no longer available. Review the updated preview and confirm again.",
+			"Предыдущее превью устарело или больше недоступно. Проверьте обновлённое превью и подтвердите снова.")
+	} else {
+		m["warning"] = i18n.T("The floating IP selection changed since the previous preview. Review the updated preview and confirm again.",
+			"Выбор floating IP изменился после предыдущего превью. Проверьте обновлённое превью и подтвердите снова.")
+	}
 	return toJSON(m), true
 }
 
 // deployFloatingIPChangedSincePreview checks whether the floating IP choice
 // for a confirmed deploy drifted from the last preview shown (for example,
 // when the preview's ListFloatingIPs timed out and the confirmed call now sees
-// an occupied base name or a reusable address). On drift it returns an updated
-// confirmation_required preview without creating anything. When unchanged and a
-// prior preview existed, it returns the confirmed FIPChoice so createBootFIP /
-// giveFloatingIP also verify it right before sending POST.
+// an occupied base name or a reusable address). On drift or an expired/evicted
+// preview it returns an updated confirmation_required preview without creating
+// anything. When unchanged and a prior preview existed, it returns the
+// confirmed FIPChoice so createBootFIP / giveFloatingIP also verify it right
+// before sending POST.
 func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args map[string]any, eng *engine.Engine, force bool) (*engine.FIPChoice, string, bool) {
 	key := deployPreviewKey(ctx, eng)
-	priorSig, ok := s.lastPreviewSig(ctx, key)
-	if !ok {
+	priorSig, status := s.checkPreviewSig(ctx, key)
+	directCLIYes := false
+	if c := callerOf(ctx); c != nil && c.Yes {
+		directCLIYes = true
+	}
+	switch status {
+	case previewSigAbsent:
 		return nil, "", false
+	case previewSigStale:
+		if directCLIYes {
+			return nil, "", false
+		}
+		ans, _ := s.deployFloatingIPChangedAnswer(ctx, args, eng, true)
+		return nil, ans, true
+	case previewSigConflict:
+		if directCLIYes {
+			return nil, "", false
+		}
+		ans, _ := s.deployFloatingIPChangedAnswer(ctx, args, eng, false)
+		return nil, ans, true
 	}
 	var currentSig string
 	var currentChoice engine.FIPChoice
@@ -2183,7 +2207,7 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 		return nil, "", false
 	}
 	if currentSig != priorSig {
-		ans, _ := s.deployFloatingIPChangedAnswer(ctx, args, eng)
+		ans, _ := s.deployFloatingIPChangedAnswer(ctx, args, eng, false)
 		return nil, ans, true
 	}
 	s.forgetPreviewSig(ctx, key)
@@ -3079,10 +3103,11 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					// attached user-owned FIP is marked external instead.
 					var assigned engine.AssignedFIP
 					fipBase := ""
-					assignCtx := engine.WithoutExpectedFIP(readCtx)
+					assignCtx := readCtx
 					if adopted == nil {
 						fipBase = provision.DefaultBootFIPName(vmName)
-					} else if hasConfirmedPreview {
+					}
+					if hasConfirmedPreview {
 						assignCtx = engine.WithExpectedFIP(readCtx, plannedFIP.Choice())
 					}
 					err, werr := withProvisionAddressMarks(readCtx, statePath, func(sf *state.File) (err error) {
@@ -3899,15 +3924,26 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		// release_ip=true was asked for (release QA, B-lifecycle 5).
 		if addr != "" && !recordedHere && !explicitRelease && releaseIP {
 			evoMade := false
+			receiptBlocked := false
 			fips, e := eng.Cloud.ListFloatingIPs(ctx, projectID)
 			for _, f := range fips {
-				if f != nil && f.IPAddress == addr && (provision.IsEvoFIPOf(f.Name, target.ID, target.Name) || floatingip.ConfirmedByReceipt(fips, f, trackedRequests, projectID, floatingip.FreeOrOf(target.ID))) {
+				if f == nil || f.IPAddress != addr {
+					continue
+				}
+				if floatingip.ReceiptConflict(fips, f, trackedRequests, projectID) {
+					receiptBlocked = true
+					evoMade = false
+					break
+				}
+				if provision.IsEvoFIPOf(f.Name, target.ID, target.Name) || floatingip.ConfirmedByReceipt(fips, f, trackedRequests, projectID, floatingip.FreeOrOf(target.ID)) {
 					evoMade = true
 				}
 			}
 			if e != nil {
 				// The error carries what the cloud answered: quoted, one line.
 				keptWhy = i18n.Tf("could not check who made it (%s)", "не удалось проверить, кто его создал (%s)", quoteCloud(e.Error()))
+			} else if receiptBlocked {
+				keptWhy = i18n.T("a receipt for this VM contradicts or cannot uniquely identify it", "квитанция для этой ВМ противоречит адресу или не позволяет однозначно его определить")
 			}
 			if !evoMade {
 				keptFIP, addr = addr, ""
@@ -4081,6 +4117,16 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		if releaseIP && hasFIP {
 			ferr := identifyErr
+			if ferr == nil && fipRec.FloatingIPID != "" && len(trackedRequests) > 0 {
+				if fips, lerr := eng.Cloud.ListFloatingIPs(ctx, projectID); lerr == nil {
+					for _, f := range fips {
+						if f != nil && f.ID == fipRec.FloatingIPID && floatingip.ReceiptConflict(fips, f, trackedRequests, projectID) {
+							ferr = stderrors.New(i18n.T("Conflicting evidence for the deployment's floating IP. The receipt was kept.", "Данные об адресе развёртывания расходятся. Квитанция сохранена."))
+							break
+						}
+					}
+				}
+			}
 			if ferr == nil {
 				ferr = eng.ReleaseFloatingIP(ctx, &fipRec)
 			}

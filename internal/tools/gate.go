@@ -91,10 +91,28 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		var priorSig string
 		var hasPriorSig bool
 		previewChanged := false
+		previewExpired := false
+		directCLIYes := false
+		if c := callerOf(ctx); c != nil && c.Yes {
+			directCLIYes = true
+		}
 		if confirmed && NeedsConsent(t, args) && p.PreviewKey != "" && p.PreviewSig != "" {
-			priorSig, hasPriorSig = r.lastPreviewSig(ctx, p.PreviewKey)
-			if hasPriorSig && !p.PreviewDeferCheck && priorSig != p.PreviewSig {
-				previewChanged = true
+			sig, status := r.checkPreviewSig(ctx, p.PreviewKey)
+			switch status {
+			case previewSigValid:
+				priorSig, hasPriorSig = sig, true
+				if !p.PreviewDeferCheck && priorSig != p.PreviewSig {
+					previewChanged = true
+				}
+			case previewSigStale:
+				if !directCLIYes {
+					previewChanged = true
+					previewExpired = true
+				}
+			case previewSigConflict:
+				if !directCLIYes {
+					previewChanged = true
+				}
 			}
 		}
 		if (!confirmed || previewChanged) && NeedsConsent(t, args) {
@@ -108,11 +126,20 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			for k, v := range preview {
 				out[k] = v
 			}
-			if previewChanged && p.PreviewChangedWarning != "" {
+			if previewExpired {
+				out["warning"] = i18n.T(
+					"The previous preview expired or is no longer available. Review the updated preview and confirm again.",
+					"Предыдущее превью устарело или больше недоступно. Проверьте обновлённое превью и подтвердите снова.",
+				)
+			} else if previewChanged && p.PreviewChangedWarning != "" {
 				out["warning"] = p.PreviewChangedWarning
 			}
 			if p.PreviewKey != "" && p.PreviewSig != "" {
-				r.rememberPreviewSig(ctx, p.PreviewKey, p.PreviewSig)
+				if previewChanged {
+					r.resetPreviewSig(ctx, p.PreviewKey, p.PreviewSig)
+				} else {
+					r.rememberPreviewSig(ctx, p.PreviewKey, p.PreviewSig)
+				}
 			}
 			return toJSON(out), true
 		}

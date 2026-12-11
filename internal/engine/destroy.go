@@ -717,7 +717,7 @@ func (e *Engine) RecordLegacyFloatingIP(ctx context.Context, rec *state.Deployme
 				"Не удалось проверить записанный floating IP. Он может оставаться платным."), "", errFloatingIPReleaseUnconfirmed)
 	}
 	resolution := legacyIPResolution(e.projectOf(rec), rec)
-	proved, matched, ambiguous := legacyBinding(rec, vm, fips, lost, resolution)
+	proved, matched, ambiguous := legacyBinding(e.projectOf(rec), rec, vm, fips, lost, resolution)
 	// A previously released ID that still exists is itself a contradiction,
 	// even after a rename or detachment. It supplies no authority to DELETE.
 	releasedStillListed := listsReleasedAddress(fips, resolution)
@@ -756,7 +756,7 @@ func (e *Engine) RecordLegacyFloatingIP(ctx context.Context, rec *state.Deployme
 	return nil
 }
 
-func legacyBinding(rec *state.DeploymentRecord, vm *provision.VM, fips []*provision.FloatingIP, lost []state.LostFloatingIP, resolution *state.FloatingIPResolution) (proved *provision.FloatingIP, matched, ambiguous bool) {
+func legacyBinding(projectID string, rec *state.DeploymentRecord, vm *provision.VM, fips []*provision.FloatingIP, lost []state.LostFloatingIP, resolution *state.FloatingIPResolution) (proved *provision.FloatingIP, matched, ambiguous bool) {
 	// The oldest records have no VM name. An actual VM card read by
 	// the recorded ID may supply the name for candidate selection only.
 	vmName := rec.VMName
@@ -789,6 +789,9 @@ func legacyBinding(rec *state.DeploymentRecord, vm *provision.VM, fips []*provis
 		}
 		if !onVM || f.ID == "" || f.OnNATGateway() {
 			continue
+		}
+		if floatingip.ReceiptConflict(fips, f, lost, projectID) {
+			return nil, true, true
 		}
 		if proved != nil && proved.ID != f.ID {
 			return nil, matched, true

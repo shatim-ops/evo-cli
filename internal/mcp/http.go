@@ -329,7 +329,7 @@ func (h *HTTPHandler) post(w http.ResponseWriter, r *http.Request) {
 	if scope != "" {
 		ctx = tools.WithClientScope(ctx, "http:"+scope)
 	} else {
-		ctx = tools.WithClientScope(ctx, "http:stateless")
+		ctx = tools.WithClientScope(ctx, "http:stateless:"+crand.Text())
 	}
 	if h.srv.reg.ProjectBound() {
 		if session == nil {

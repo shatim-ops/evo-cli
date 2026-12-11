@@ -492,3 +492,34 @@ func TestConfirmedByReceipt_StrictIDAndUniqueAttempt(t *testing.T) {
 		t.Fatal("ConfirmedByReceipt rejected unique matching address in allowed project")
 	}
 }
+
+func TestReceiptConflict_CanonicalNameAndAmbiguousMarker(t *testing.T) {
+	bound := json.RawMessage(`{"id":"vm-1"}`)
+	otherBound := json.RawMessage(`{"id":"vm-other"}`)
+
+	// Canonical name with conflicting known receipt ID must report conflict.
+	target := &provision.FloatingIP{ID: "fip-on-vm", Name: "web-fip", Description: "evo-fip-att", IPAddress: "203.0.113.10", State: "in_use", VM: bound}
+	conflictReceipt := state.LostFloatingIP{ID: "fip-known-other", Name: "web-fip", Attempt: "evo-fip-att", ProjectID: "p", VMName: "web", VMID: "vm-1"}
+	if !ReceiptConflict([]*provision.FloatingIP{target}, target, []state.LostFloatingIP{conflictReceipt}, "p") {
+		t.Fatal("ReceiptConflict did not block canonical name with conflicting receipt ID")
+	}
+
+	// Canonical name with ambiguous empty-ID receipt marker must report conflict.
+	dupA := &provision.FloatingIP{ID: "fip-dup-a", Name: "web-fip", Description: "evo-fip-dup", IPAddress: "203.0.113.11", State: "in_use", VM: bound}
+	dupB := &provision.FloatingIP{ID: "fip-dup-b", Name: "web-fip", Description: "evo-fip-dup", IPAddress: "203.0.113.12", State: "in_use", VM: otherBound}
+	ambigReceipt := state.LostFloatingIP{Name: "web-fip", Attempt: "evo-fip-dup", ProjectID: "p", VMName: "web", VMID: "vm-1"}
+	if !ReceiptConflict([]*provision.FloatingIP{dupA, dupB}, dupA, []state.LostFloatingIP{ambigReceipt}, "p") {
+		t.Fatal("ReceiptConflict did not block canonical name with ambiguous receipt marker")
+	}
+
+	// Unique match in project has no conflict.
+	if ReceiptConflict([]*provision.FloatingIP{dupA}, dupA, []state.LostFloatingIP{ambigReceipt}, "p") {
+		t.Fatal("ReceiptConflict falsely blocked uniquely confirmed receipt")
+	}
+
+	// Matching known ID has no conflict.
+	exactReceipt := state.LostFloatingIP{ID: "fip-on-vm", Name: "web-fip", Attempt: "evo-fip-att", ProjectID: "p", VMName: "web", VMID: "vm-1"}
+	if ReceiptConflict([]*provision.FloatingIP{target}, target, []state.LostFloatingIP{exactReceipt}, "p") {
+		t.Fatal("ReceiptConflict falsely blocked matching known ID")
+	}
+}
