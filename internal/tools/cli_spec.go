@@ -130,6 +130,8 @@ var cliSpecs = map[string]CLISpec{
 	"subnet_delete":        {Group: "vpc", Verb: "subnet-delete", Args: []string{"subnet_id|name"}},
 	"list_security_groups": {Group: "vpc", Verb: "security-groups"},
 	"list_floating_ips":    {Group: "vpc", Verb: "fips"},
+	"list_interfaces":      {Group: "vpc", Verb: "interfaces", Columns: []string{"id", "name", "ip_address", "floating_ip", "state", "type", "primary", "free", "vm_id", "subnet_id", "security_groups"}},
+	"interface_get":        {Group: "vpc", Verb: "interface-get", Args: []string{"interface_id"}},
 	"fip_attach":           {Group: "vpc", Verb: "fip-attach", Args: []string{"fip"}},
 	"release_floating_ip":  {Group: "vpc", Verb: "fip-release", Args: []string{"id?"}},
 

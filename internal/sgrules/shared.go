@@ -7,6 +7,7 @@ package sgrules
 import (
 	"net/netip"
 	"sort"
+	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
@@ -120,7 +121,7 @@ func Use(group *provision.SecurityGroup, interfaces []*provision.Interface, read
 			continue
 		}
 		for _, g := range in.SecurityGroups {
-			if g.ID != group.ID {
+			if !strings.EqualFold(strings.TrimSpace(g.ID), strings.TrimSpace(group.ID)) {
 				continue
 			}
 			u.Interfaces++
