@@ -22,6 +22,13 @@ var libcFgetattrlistAddr uintptr
 //go:uintptrescapes
 func vmAccessLibcCall6(fn, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err syscall.Errno)
 
+// CheckExtendedACL reports an error when the opened file or directory carries
+// any Darwin extended ACL entry that could grant access outside POSIX mode bits,
+// or when the extended security attribute cannot be verified (fail closed).
+func CheckExtendedACL(fd int) error {
+	return checkVMAccessACL(fd)
+}
+
 // Darwin extended ACLs can grant rights outside the POSIX mode. Query the
 // opened object with fgetattrlist, including every ancestor used by openat.
 // Deny entries are common (e.g. everyone deny delete on a user's home).
