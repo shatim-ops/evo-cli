@@ -238,7 +238,7 @@ func (s *Registry) registerTools() {
 			Description: "Get one VM image by name, display name or UUID (exact name, exact display_name, then a unique substring; several matches: USAGE with candidates[]). Returns the image, ready and zones_ready, fields[] — each image_metadata field with filled_by: evo (SSH key, VM name, login, random password), default, user (mandatory, evo cannot fill it) or none — and create{cli, tool, args}. An image the project cannot use: available_in_project=false, a note, no create. The icon and the cloud-init user_data_template only with full=true. Read-only. Also polls an image build until ready=true.",
 			InputSchema: objSchema(map[string]any{
 				"image":    strProp("Image name, display name or UUID (from image_list). image or image_id is required."),
-				"image_id": strProp("Image UUID (from image_list); 'image' takes a name as well."),
+				"image_id": uuidProp("Image UUID (from image_list); 'image' takes a name as well."),
 				"full":     boolProp("Also return the SVG icon and the cloud-init user_data_template (large)."),
 			}),
 		},
@@ -344,6 +344,16 @@ func (s *Registry) registerTools() {
 			InputSchema: objSchema(nil),
 		},
 		{
+			Name:        "list_interfaces",
+			Description: "List project interfaces: IP (private for regular, public for direct_ip), floating IP, state, type, primary, vm, subnet, security groups. free is true/false/\"unknown\" (not_checked if vm omitted); check free==true in JSON. Read-only.",
+			InputSchema: objSchema(nil),
+		},
+		{
+			Name:        "interface_get",
+			Description: "Read one project network interface by UUID: owner VM, free (true/false/\"unknown\"; not_checked when vm is omitted; check free==true in JSON for confirmed free), subnet, IP (private for regular, public for direct_ip), floating IP, type, primary, state, security groups, allowed address pairs. Read-only.",
+			InputSchema: objSchema(map[string]any{"interface_id": withMinLength(uuidProp("Interface UUID (from list_interfaces)."))}, "interface_id"),
+		},
+		{
 			Name:        "open_ports",
 			Description: "Open inbound ports on a Cloud.ru security group (add ingress rules, tcp, from 0.0.0.0/0 by default). For web access, use e.g. 80,443. Pass the group name or UUID in 'security_group'. Skips ports already open. NOTE: security groups are shared per availability zone — opening a port affects every VM in that group; the preview says how many. A source that is the whole internet (shorter than /8) on a shared group is refused without allow_internet_on_shared_group. Each rule added is billable, price unknown.",
 			InputSchema: objSchema(map[string]any{
@@ -400,7 +410,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "k8s_get",
 			Description: "Get a Managed Kubernetes cluster by id (full details incl. status). Read-only.",
-			InputSchema: objSchema(map[string]any{"cluster_id": strProp("Cluster UUID (from k8s_list).")}, "cluster_id"),
+			InputSchema: objSchema(map[string]any{"cluster_id": withMinLength(uuidProp("Cluster UUID (from k8s_list)."))}, "cluster_id"),
 		},
 		{
 			Name:        "k8s_options",
@@ -471,7 +481,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "k8s_nodepool_get",
 			Description: "Read one node pool of Managed Kubernetes by its id: cluster (id and name), status, version, zone, scale (fixed: desired; auto: min_count, max_count), flavor, disk, subnet, security group, labels, taints, versions it can upgrade to. Read-only. Ids: k8s_nodepools.",
-			InputSchema: objSchema(map[string]any{"nodepool_id": uuidProp("Node pool UUID (from k8s_nodepools or k8s_add_nodepool).")}, "nodepool_id"),
+			InputSchema: objSchema(map[string]any{"nodepool_id": withMinLength(uuidProp("Node pool UUID (from k8s_nodepools or k8s_add_nodepool)."))}, "nodepool_id"),
 		},
 		{
 			Name:        "k8s_nodepool_scale",
@@ -580,7 +590,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "backup_get",
 			Description: "A backup by id (from backup_list): the fields of its row, its description and plan, whether its source still exists, and the source as the backup holds it (a disk: size, type, zone; a VM: flavor, disks, interfaces). Read-only.",
-			InputSchema: objSchema(map[string]any{"backup_id": uuidProp("Backup UUID (from backup_list).")}, "backup_id"),
+			InputSchema: objSchema(map[string]any{"backup_id": withMinLength(uuidProp("Backup UUID (from backup_list)."))}, "backup_id"),
 		},
 		{
 			Name:        "backup_create",
@@ -680,7 +690,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "ca_get",
 			Description: "Get a Container App by name — full details incl. status and public URL. Read-only.",
-			InputSchema: objSchema(map[string]any{"name": strProp("Container app name.")}, "name"),
+			InputSchema: objSchema(map[string]any{"name": withMinLength(strProp("Container app name."))}, "name"),
 		},
 		{
 			Name:        "ca_deploy",
@@ -866,7 +876,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "kafka_get",
 			Description: "Get a Managed Kafka cluster by id (status, kafka_hosts, brokers, version). Read-only.",
-			InputSchema: objSchema(map[string]any{"cluster_id": uuidProp("Cluster UUID (from kafka_list). Required.")}, "cluster_id"),
+			InputSchema: objSchema(map[string]any{"cluster_id": withMinLength(uuidProp("Cluster UUID (from kafka_list). Required."))}, "cluster_id"),
 		},
 		{
 			Name:        "kafka_versions",
@@ -920,7 +930,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "redis_get",
 			Description: "Get a Managed Redis cluster by id (status, redis_hosts, type, shards, replicas). Read-only.",
-			InputSchema: objSchema(map[string]any{"cluster_id": uuidProp("Cluster UUID (from redis_list). Required.")}, "cluster_id"),
+			InputSchema: objSchema(map[string]any{"cluster_id": withMinLength(uuidProp("Cluster UUID (from redis_list). Required."))}, "cluster_id"),
 		},
 		{
 			Name:        "redis_versions",
@@ -1045,7 +1055,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "lb_get",
 			Description: "Get full details of one load balancer by id (from lb_list): rules, listeners, addresses, AZs, status. Read-only.",
-			InputSchema: objSchema(map[string]any{"id": strProp("Load balancer UUID (from lb_list). Required.")}, "id"),
+			InputSchema: objSchema(map[string]any{"id": withMinLength(uuidProp("Load balancer UUID (from lb_list). Required."))}, "id"),
 		},
 		{
 			Name:        "lb_operation",
@@ -1060,7 +1070,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "tg_get",
 			Description: "Get details of one target group by id (from tg_list): member VMs, vpc, status. Read-only.",
-			InputSchema: objSchema(map[string]any{"id": strProp("Target group UUID (from tg_list). Required.")}, "id"),
+			InputSchema: objSchema(map[string]any{"id": withMinLength(uuidProp("Target group UUID (from tg_list). Required."))}, "id"),
 		},
 		{
 			Name:        "tg_create",
@@ -1107,7 +1117,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "vpc_get",
 			Description: "Get full details of one VPC by id (from vpc_list). Read-only.",
-			InputSchema: objSchema(map[string]any{"id": uuidProp("VPC UUID (from vpc_list). Required.")}, "id"),
+			InputSchema: objSchema(map[string]any{"id": withMinLength(uuidProp("VPC UUID (from vpc_list). Required."))}, "id"),
 		},
 		{
 			Name:        "vpc_create",
@@ -1170,7 +1180,7 @@ func (s *Registry) registerTools() {
 			Name:        "dns_zone_get",
 			Description: "Get full details of one DNS zone by id (from dns_zones). Read-only.",
 			InputSchema: objSchema(map[string]any{
-				"id":   strProp("Zone UUID (from dns_zones). Required."),
+				"id":   withMinLength(uuidProp("Zone UUID (from dns_zones). Required.")),
 				"type": enumProp("Zone visibility. Optional: evo finds it by the id.", "public", "private"),
 			}, "id"),
 		},
@@ -1222,7 +1232,7 @@ func (s *Registry) registerTools() {
 			Name:        "dns_record_get",
 			Description: "Get one DNS record by id (from dns_records). Read-only.",
 			InputSchema: objSchema(map[string]any{
-				"record_id": strProp("Record UUID (from dns_records). Required."),
+				"record_id": withMinLength(uuidProp("Record UUID (from dns_records). Required.")),
 				"type":      enumProp("Zone visibility. Optional: evo finds it by the id.", "public", "private"),
 			}, "record_id"),
 		},
@@ -1258,7 +1268,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "secret_get",
 			Description: "Get one secret's metadata by path (from secret_list): folder, labels, versions, KMS key. Read-only — does NOT return the value.",
-			InputSchema: objSchema(map[string]any{"path": strProp("Secret path (folder/name, from secret_list). Required.")}, "path"),
+			InputSchema: objSchema(map[string]any{"path": withMinLength(strProp("Secret path (folder/name, from secret_list). Required."))}, "path"),
 		},
 		{
 			Name:        "secret_value",
@@ -1306,7 +1316,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "ar_get",
 			Description: "Get full details of one Artifact Registry registry by id (from ar_list). Read-only.",
-			InputSchema: objSchema(map[string]any{"id": strProp("Registry UUID (from ar_list). Required.")}, "id"),
+			InputSchema: objSchema(map[string]any{"id": withMinLength(uuidProp("Registry UUID (from ar_list). Required."))}, "id"),
 		},
 		{
 			Name:        "ar_create",
@@ -1396,7 +1406,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "cert_get",
 			Description: "Get one certificate by id (metadata, primary version, expiry, status). Read-only.",
-			InputSchema: objSchema(map[string]any{"id": strProp("Certificate id. Required.")}, "id"),
+			InputSchema: objSchema(map[string]any{"id": withMinLength(uuidProp("Certificate id. Required."))}, "id"),
 		},
 		{
 			Name:        "cert_issue_le",
@@ -1580,6 +1590,8 @@ func (s *Registry) registerTools() {
 		"list_subnets":         s.handleListSubnets,
 		"list_security_groups": s.handleListSecurityGroups,
 		"list_floating_ips":    s.handleListFloatingIPs,
+		"list_interfaces":      s.handleListInterfaces,
+		"interface_get":        s.handleInterfaceGet,
 		"release_floating_ip":  s.gated("release_floating_ip", s.planReleaseFloatingIP),
 		"open_ports":           s.gated("open_ports", s.planOpenPorts),
 		"close_ports":          s.gated("close_ports", s.planClosePorts),
@@ -3716,10 +3728,17 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// (engine.OpenLeft): the groups its records here name, else those of
 	// its interfaces.
 	var groupIDs []string
+	seenGroups := map[string]bool{}
 	if readErr == nil {
 		for _, d := range sf.Deployments {
-			if d.VMID == target.ID && d.SecurityGroupID != "" && !slices.Contains(groupIDs, d.SecurityGroupID) {
-				groupIDs = append(groupIDs, d.SecurityGroupID)
+			if strings.EqualFold(strings.TrimSpace(d.VMID), strings.TrimSpace(target.ID)) {
+				if gid := strings.TrimSpace(d.SecurityGroupID); gid != "" {
+					key := strings.ToLower(gid)
+					if !seenGroups[key] {
+						seenGroups[key] = true
+						groupIDs = append(groupIDs, gid)
+					}
+				}
 			}
 		}
 	}
@@ -3823,11 +3842,11 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				waitCtx, cancel = context.WithTimeout(ctx, left)
 				defer cancel()
 			}
-			if waitCtx.Err() != nil || !eng.WaitVMGone(waitCtx, target.ID) {
+			if gone, lastStatus := eng.WaitVMGone(waitCtx, target.ID); !gone {
 				if callerErr(ctx) == nil && waitCtx.Err() != nil {
 					// The budget ended the wait, not the cloud: the VM is
 					// being deleted, the repeat waits for it again.
-					return destroyDeleting(ctx, eng, statePath, projectID, target, &fipRec, releaseIP && hasFIP, args), false
+					return destroyDeleting(ctx, eng, statePath, projectID, target, lastStatus, &fipRec, releaseIP && hasFIP, args), false
 				}
 				// The delete was accepted, but the VM is still listed: its
 				// floating IP stays attached and its ports may still serve.
@@ -4330,20 +4349,23 @@ func (s *Registry) destroyUnconfirmed(ctx context.Context, statePath, projectID 
 // is being deleted, its floating IP and record stay (markDestroying), and
 // the next step is the same call, which waits for it and then releases the
 // rest.
-func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP bool, args map[string]any) string {
+func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, projectID string, target *provision.VM, vmStatus string, fipRec *state.DeploymentRecord, keepFIP bool, args map[string]any) string {
 	_, stateErr := markDestroying(statePath, projectID, target, fipRec, keepFIP)
-	vmStatus := firstNonEmptyStr(target.Status, "deleting")
-	if ctx.Err() == nil {
+	// The preview predates DELETE. Prefer a state observed since acceptance.
+	if vmStatus == "" && ctx.Err() == nil {
 		readCtx, cancel := callCtx(ctx)
 		defer cancel()
 		if readCtx.Err() == nil {
-			if vm, err := eng.Cloud.GetVM(readCtx, target.ID); err == nil && vm.Status != "" {
+			if vm, err := eng.Cloud.GetVM(readCtx, target.ID); err == nil && vm != nil {
 				vmStatus = vm.Status
 			}
 		}
 	}
+	if vmStatus != "" {
+		vmStatus = provision.SafeVMStatus(vmStatus)
+	}
 	next := i18n.Tf("Cloud.ru is deleting VM %q. The VM is billed until it is gone.", "Cloud.ru удаляет ВМ %q. Пока ВМ существует, она оплачивается.", target.ID) + " " + i18n.T("Use the same destroy call in next_args to continue waiting.", "Продолжите ожидание тем же вызовом destroy с параметрами из next_args.")
-	out := map[string]any{"status": "deleting", "vm_id": target.ID, "name": target.Name, "vm_status": vmStatus, "cleanup_pending": true,
+	out := map[string]any{"status": "deleting", "vm_id": target.ID, "name": target.Name, "vm_status": firstNonEmptyStr(vmStatus, "deleting"), "cleanup_pending": true,
 		"next": next}
 
 	if fipRec.FloatingIPID != "" {

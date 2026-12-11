@@ -41,6 +41,95 @@ func TestProjectBound_VMGetByNameInVMID(t *testing.T) {
 	}
 }
 
+// Under --allow-project, every tool that reads a VM card by ID must confirm
+// project membership before GET /api/v1/vms/{id}, including for UUID-like
+// strings with non-hex characters (which looksUUID treats as IDs) and for
+// tools that never resolve VM names (tg_create).
+func TestProjectBound_VMRefConfirmedBeforeReadByID(t *testing.T) {
+	const (
+		nonHexUUIDLike   = "00000000-0000-0000-0000-00000000000z"
+		validNameLikeID  = "a0000000-0000-0000-0000-00000000000z"
+		nonUUIDForeignID = "foreign-vm-id"
+	)
+
+	assertNoVMCardRead := func(t *testing.T, label string, log []string) {
+		t.Helper()
+		for _, q := range log {
+			if strings.Contains(q, "/api/v1/vms/") {
+				t.Errorf("%s: read VM card by ID without prior project confirmation: %q (log=%v)", label, q, log)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		tool     string
+		args     map[string]any
+		wantCode string
+	}{
+		{"vm_console name non-hex UUID-like", "vm_console", map[string]any{"name": nonHexUUIDLike}, "NOT_FOUND"},
+		{"vm_console vm_id non-hex UUID-like", "vm_console", map[string]any{"vm_id": nonHexUUIDLike}, "USAGE"},
+		{"vm_console name valid-name UUID-like", "vm_console", map[string]any{"name": validNameLikeID}, "NOT_FOUND"},
+		{"tg_create targets non-hex UUID-like", "tg_create", map[string]any{"name": "tg-probe", "targets": []any{map[string]any{"id": nonHexUUIDLike}}}, "NOT_FOUND"},
+		{"tg_create vm_id non-hex UUID-like", "tg_create", map[string]any{"name": "tg-probe", "vm_id": nonHexUUIDLike}, "NOT_FOUND"},
+		{"tg_create targets non-UUID", "tg_create", map[string]any{"name": "tg-probe", "targets": []any{map[string]any{"id": nonUUIDForeignID}}}, "NOT_FOUND"},
+		{"vm_start vm_id non-hex UUID-like", "vm_start", map[string]any{"vm_id": nonHexUUIDLike}, "USAGE"},
+		{"vm_start name non-hex UUID-like", "vm_start", map[string]any{"name": nonHexUUIDLike}, "NOT_FOUND"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &ownerFake{}
+			r := ownerRegistry(t, f, true, ownProject)
+			m, text, isErr := callNamed(t, r, tc.tool, tc.args)
+			if !isErr || m["reason"] != tc.wantCode {
+				t.Fatalf("%s: got isErr=%v reason=%v text=%s, want %s", tc.name, isErr, m["reason"], text, tc.wantCode)
+			}
+			assertNoVMCardRead(t, tc.name, f.log())
+		})
+	}
+
+	// vm_get accepts a valid VM name that looks like a UUID, resolves it via
+	// the project's VM list, and never calls GET /api/v1/vms/{ref} directly.
+	t.Run("vm_get valid-name UUID-like resolves via project list", func(t *testing.T) {
+		f := &ownerFake{}
+		r := ownerRegistry(t, f, true, ownProject)
+		_, _, isErr := callNamed(t, r, "vm_get", map[string]any{"name": validNameLikeID})
+		if !isErr {
+			t.Fatal("expected error for absent VM name")
+		}
+		assertNoVMCardRead(t, "vm_get", f.log())
+	})
+
+	// Allowed VM ID: project VM list must be queried strictly before reading
+	// the VM card by ID.
+	for _, tc := range []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{"vm_console allowed UUID", "vm_console", map[string]any{"vm_id": resMine}},
+		{"tg_create allowed UUID", "tg_create", map[string]any{"name": "tg-ok", "targets": []any{map[string]any{"id": resMine}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &ownerFake{}
+			r := ownerRegistry(t, f, true, ownProject)
+			_, _, _ = callNamed(t, r, tc.tool, tc.args)
+			log := f.log()
+			listIdx, cardIdx := -1, -1
+			for i, q := range log {
+				if strings.HasSuffix(q, "/api/v1/vms") && listIdx == -1 {
+					listIdx = i
+				}
+				if strings.HasSuffix(q, "/api/v1/vms/"+resMine) && cardIdx == -1 {
+					cardIdx = i
+				}
+			}
+			if listIdx == -1 || cardIdx == -1 || listIdx >= cardIdx {
+				t.Fatalf("%s: expected GET .../api/v1/vms before GET .../api/v1/vms/%s, got log=%v", tc.name, resMine, log)
+			}
+		})
+	}
+}
+
 // FB121-5: the factory refusing a resource's project is NOT_FOUND, as for
 // a resource that is gone; any other error of the factory (a broken
 // profile, no key) is that error, not "not found in the projects of this

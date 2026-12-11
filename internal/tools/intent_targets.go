@@ -6,10 +6,15 @@ package tools
 
 import (
 	"context"
+	"errors"
+	"os"
 	"sort"
 	"strings"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -174,4 +179,140 @@ func partyFloatingIP(ctx context.Context, r *Registry, ref string) (string, erro
 		return "", err
 	}
 	return fip.ID, nil
+}
+
+// CheckManualIntentScope uses the project and repeat rules of the exact tool.
+// In particular, a manual review cannot change the evidence for a network retry
+// or accept a receipt whose target form does not match the tool's rules.
+func CheckManualIntentScope(in intent.Intent, cfg config.Config) error {
+	if everySendIsAChange[in.Tool].observe != nil {
+		return errors.New(i18n.T("This receipt protects a network create from being repeated. Verify its target with the original key.", "Эта квитанция защищает от повторного создания сетевого ресурса. Проверьте цель исходным ключом."))
+	}
+	d, ok := decls[in.Tool]
+	eng := &engine.Engine{Config: cfg}
+	if !ok || !d.Project || cfg.ProjectID == "" || len(targetArgs(in.Tool)) != 0 || projectOfCall(eng, in, nil) != cfg.ProjectID || !validManualIntentTarget(in) {
+		return errors.New(i18n.T("Cannot establish the project's scope and exact target of this operation.", "Не удалось установить область проекта и точную цель этой операции."))
+	}
+	return nil
+}
+
+func validManualIntentTarget(in intent.Intent) bool {
+	args := spelledArgs(in)
+	var wantName, wantTarget string
+	if rule := everySendIsAChange[in.Tool]; rule.target != nil {
+		var err error
+		wantName, wantTarget, err = rule.target(nil, nil, args)
+		if err != nil {
+			return false
+		}
+	} else {
+		wantName, wantTarget = intentResource(in.Tool, args)
+	}
+	if wantName != in.Name || wantTarget != in.Target {
+		return false
+	}
+	hasName := strings.TrimSpace(in.Name) != ""
+	hasTarget := false
+	if in.Target != "" {
+		arg, val, ok := strings.Cut(in.Target, "=")
+		if !ok || arg == "" || strings.TrimSpace(val) == "" {
+			return false
+		}
+		hasTarget = true
+	}
+	if _, ok := createNameOf(in.Tool); ok {
+		if !hasName {
+			return false
+		}
+		for _, set := range decls[in.Tool].RequiredOneOf {
+			if !requiredOneOfInIntent(in.Tool, set) {
+				continue
+			}
+			matched := false
+			for _, arg := range set {
+				if strings.TrimSpace(stringArg(args, arg)) != "" {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+		return true
+	}
+	if del, ok := deleteOf(in.Tool); ok {
+		for _, a := range decls[in.Tool].IDArgs {
+			if a.name == del.arg && a.why != whyProjectArg {
+				arg, _, _ := strings.Cut(in.Target, "=")
+				return !hasName && hasTarget && arg == del.arg
+			}
+		}
+		return del.arg == "name" && hasName && !hasTarget
+	}
+	if everySendIsAChange[in.Tool].target != nil {
+		return hasName || hasTarget
+	}
+	cli := decls[in.Tool].CLI
+	return hasName && !hasTarget && len(cli.Args) == 1 && cli.Args[0] == "name" && (cli.Verb == "start" || cli.Verb == "stop")
+}
+
+// requiredOneOfInIntent reports whether every argument of a RequiredOneOf set
+// is recorded in an intent record as a single string ID target (excluding
+// project_id and multi-value slice arguments), so manual scope checks can
+// enforce the tool's declared source requirement before prompting.
+func requiredOneOfInIntent(tool string, set []string) bool {
+	if len(set) == 0 {
+		return false
+	}
+	idArgs := map[string]bool{}
+	for _, a := range decls[tool].IDArgs {
+		if a.why != whyProjectArg && a.ids == nil {
+			idArgs[a.name] = true
+		}
+	}
+	for _, arg := range set {
+		if !idArgs[arg] {
+			return false
+		}
+	}
+	return true
+}
+
+// manualReviewClosed affects diagnostic output only. A failed read always
+// leaves the receipt visible. Cloud operations and history use the original.
+func manualReviewClosed(root string, in intent.Intent, eng *engine.Engine) bool {
+	if eng == nil || !intent.HasManualDecisions() || CheckManualIntentScope(in, eng.Config) != nil {
+		return false
+	}
+	owner := intent.ManualOwnerFromConfig(eng.Config)
+	if owner.Key == nil {
+		return false
+	}
+	snap, err := intent.PreviewManual(root, in.ID, eng.Config.Profile)
+	if err != nil {
+		return false
+	}
+	defer snap.Close()
+	if !sameReceiptDirectory(in.Dir, snap.Record.Dir) || snap.Eligible(owner, eng.Config.ProjectID) != nil {
+		return false
+	}
+	closed, err := snap.Marked()
+	return err == nil && closed
+}
+
+// manualClosedSummary reports only the count of receipts dismissed via local
+// manual review, without revealing receipt IDs, resource names, or targets.
+func manualClosedSummary(n int) string {
+	return i18n.Tf("closed manually: %d (cloud outcome unknown)",
+		"закрыто вручную: %d (облачный исход неизвестен)", n)
+}
+
+func sameReceiptDirectory(a, b string) bool {
+	x, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	y, err := os.Stat(b)
+	return err == nil && os.SameFile(x, y)
 }

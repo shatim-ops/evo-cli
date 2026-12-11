@@ -60,8 +60,8 @@ func TestWaits_SayTheStateOfTheResource(t *testing.T) {
 			return &provision.VM{ID: id, Status: "deleting"}, nil
 		}}
 		e, buf := newEngine(cloud)
-		if !e.waitVMGone(context.Background(), "vm-1") {
-			t.Fatal("the VM is gone, the wait says it is not")
+		if gone, lastStatus := e.waitVMGone(context.Background(), "vm-1"); !gone || lastStatus != "deleting" {
+			t.Fatalf("want VM gone after deleting, got gone=%v last status=%q", gone, lastStatus)
 		}
 		once(t, buf.String(), `VM vm-1: "deleting"`)
 	})

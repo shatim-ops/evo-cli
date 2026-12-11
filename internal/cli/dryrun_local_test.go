@@ -84,6 +84,8 @@ var localDryRuns = map[string]localDryRun{
 	"evo diag off":              {args: []string{"diag", "off"}},
 	"evo diag status":           {args: []string{"diag", "status"}},
 	"evo diag export":           {args: []string{"diag", "export"}, writes: true, world: worldJournal},
+	"evo intent":                {args: []string{"intent"}},
+	"evo intent close":          {args: []string{"intent", "close", "20260101T000000Z-00000000"}},
 	"evo crew":                  {args: []string{"crew"}},
 	"evo help":                  {args: []string{"help"}},
 }

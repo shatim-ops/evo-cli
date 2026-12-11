@@ -120,6 +120,10 @@ func TestGroupCards_SayWhereAnIDComesFrom(t *testing.T) {
 	if !strings.Contains(card, "`cluster_id` ← `pg_list`") {
 		t.Errorf("pg: the card does not say cluster_id comes from pg_list:\n%s", card)
 	}
+	vpcCard, _ := GroupCard("vpc")
+	if !strings.Contains(vpcCard, "| `interface_get` | `evo vpc interface-get` | reads | `interface_id` ← `list_interfaces` |") {
+		t.Errorf("vpc: the card does not say interface_get's interface_id comes from list_interfaces:\n%s", vpcCard)
+	}
 }
 
 // D68: the notes of a group (cardNotes) — the facts of the scenario skills

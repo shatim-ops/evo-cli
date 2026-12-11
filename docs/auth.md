@@ -432,6 +432,12 @@ profiles:
 Переменные установщика (`CLOUDRU_VM_VERSION`, `INSTALL_DIR`,
 `CLOUDRU_VM_BASE_URL`) — в [install.md](install.md#linux-и-macos-installsh).
 
+Ручное закрытие квитанции командой `evo intent close` требует интерактивного
+терминала на Unix (macOS, Linux). Любое непустое значение `CI`,
+`GITHUB_ACTIONS`, `GITLAB_CI`, `JENKINS_URL`, `TF_BUILD`, `BUILDKITE`,
+`CIRCLECI` или `TEAMCITY_VERSION` блокирует эту команду. На Windows команда
+возвращает `CONFIG_INVALID` без изменения файлов (поддержка запланирована на 1.11).
+
 ## Что хранится на машине
 
 | Что | Где | Права |
