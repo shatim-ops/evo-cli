@@ -129,7 +129,13 @@ func UnpagedObjects[T any](data []byte, field string) ([]T, error) {
 type ItemProgress struct {
 	seen      map[string]bool
 	first     map[string]any
+	unnamed   int
 	lastToken string
+}
+
+// UniqueCount reports the number of distinct items observed across pages.
+func (p *ItemProgress) UniqueCount() int {
+	return len(p.seen) + p.unnamed
 }
 
 // CheckProgress rejects a nonempty page consisting entirely of identities
@@ -160,6 +166,7 @@ func checkProgress[T any](p *ItemProgress, items []T, next string, key func(T) s
 		id := key(item)
 		if id == "" {
 			fresh = true
+			p.unnamed++
 			continue
 		}
 		if !p.seen[id] {

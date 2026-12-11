@@ -32,9 +32,20 @@ import (
 type networkDeletion struct {
 	intentDir, file string
 	observed        bool
+	standalone      bool
 	before          []byte
 	made            madeCall
 	eng             *engine.Engine
+}
+
+// deleteReceiptDir stores signed delete receipts for standalone async deletes
+// (such as deleting an existing VPC route that was not created by evo), kept
+// separate from MadeDir so create-repeat accounting never confuses them with
+// creation receipts.
+func deleteReceiptDir(root string) string { return filepath.Join(intent.Dir(root), "deleting") }
+
+func standaloneDeleteKey(mc madeCall) string {
+	return projectMadeKey(madeKey(mc.Tool+":delete", nil, mc.ID, mc.Target), mc.ProjectID)
 }
 
 // An unknown return after a counted DELETE proves an attempt on a live ID.
@@ -50,9 +61,13 @@ func (r *Registry) deletionReceipts(ctx context.Context, create string) []networ
 	if create == "snat_create" {
 		dirs = append(dirs, readyGatewayDir(root))
 	}
+	if create == "vpc_route_create" {
+		dirs = append(dirs, deleteReceiptDir(root))
+	}
 	var receipts []networkDeletion
 	var eng *engine.Engine
 	for _, dir := range dirs {
+		standalone := dir == deleteReceiptDir(root)
 		entries, _ := os.ReadDir(dir)
 		for _, e := range entries {
 			if !madeName.MatchString(e.Name()) || !e.Type().IsRegular() {
@@ -60,7 +75,14 @@ func (r *Registry) deletionReceipts(ctx context.Context, create string) []networ
 			}
 			data, err := config.ReadFileNoFollow(filepath.Join(dir, e.Name()))
 			var mc madeCall
-			if err != nil || json.Unmarshal(data, &mc) != nil || mc.Tool != create || mc.ProjectID == "" || e.Name() != networkMadeKey(mc) || !r.admitRecordProject(mc.ProjectID) {
+			if err != nil || json.Unmarshal(data, &mc) != nil || mc.Tool != create || mc.ProjectID == "" || !r.admitRecordProject(mc.ProjectID) {
+				continue
+			}
+			wantKey := networkMadeKey(mc)
+			if standalone {
+				wantKey = standaloneDeleteKey(mc)
+			}
+			if e.Name() != wantKey {
 				continue
 			}
 			if eng == nil {
@@ -72,16 +94,66 @@ func (r *Registry) deletionReceipts(ctx context.Context, create string) []networ
 			if projectscope.Canonical(mc.ProjectID) != projectscope.Canonical(eng.Config.ProjectID) || mc.KeyFingerprint == "" || !mc.sameNetworkMaker(eng) {
 				continue
 			}
-			if mc.OperationID != "" && (len(mc.OperationMAC) == 0 || !hmac.Equal(mc.OperationMAC, mc.operationMAC(eng))) {
-				continue
+			if standalone {
+				if mc.ID == "" || mc.DeleteOperation == "" || !mc.deleting(eng) {
+					continue
+				}
+			} else {
+				if mc.OperationID != "" && (len(mc.OperationMAC) == 0 || !hmac.Equal(mc.OperationMAC, mc.operationMAC(eng))) {
+					continue
+				}
+				if mc.ID == "" && mc.OperationID == "" {
+					continue
+				}
 			}
-			if mc.ID == "" && mc.OperationID == "" {
-				continue
-			}
-			receipts = append(receipts, networkDeletion{intentDir: intent.Dir(root), file: filepath.Join(dir, e.Name()), observed: dir == readyGatewayDir(root), before: data, made: mc, eng: eng})
+			receipts = append(receipts, networkDeletion{intentDir: intent.Dir(root), file: filepath.Join(dir, e.Name()), observed: dir == readyGatewayDir(root), standalone: standalone, before: data, made: mc, eng: eng})
 		}
 	}
 	return receipts
+}
+
+func (r *Registry) saveStandaloneRouteDelete(ctx context.Context, args map[string]any, routeID, op string) (madeCall, bool) {
+	root, ok := r.stateDir()
+	if !ok || routeID == "" || op == "" {
+		return madeCall{}, false
+	}
+	vpcID := projectscope.Canonical(stringArg(args, "vpc_id"))
+	if vpcID == "" {
+		return madeCall{}, false
+	}
+	eng, err := r.engineFor(ctx, nil)
+	if err != nil || eng == nil || eng.Config.ProjectID == "" || !r.admitRecordProject(eng.Config.ProjectID) {
+		return madeCall{}, false
+	}
+	fp := makerFingerprint(eng)
+	if fp == "" {
+		return madeCall{}, false
+	}
+	now := clock.Now()
+	mc := madeCall{
+		Tool:            "vpc_route_create",
+		Target:          "vpc_id=" + vpcID,
+		ProjectID:       eng.Config.ProjectID,
+		Key:             eng.Maker(),
+		KeyFingerprint:  fp,
+		ID:              routeID,
+		DeleteOperation: op,
+		DeleteStartedAt: now.UnixNano(),
+		StartedAt:       now,
+	}
+	mc.DeleteMAC = mc.deleteMAC(eng)
+	if len(mc.DeleteMAC) == 0 {
+		return madeCall{}, false
+	}
+	lock, err := intent.LockCreate(ctx, intent.Dir(root), networkLockScope(mc.Tool, projectscope.Canonical(mc.ProjectID), mc.Target))
+	if err != nil {
+		return madeCall{}, false
+	}
+	defer lock.Close()
+	if !r.saveMade(deleteReceiptDir(root), standaloneDeleteKey(mc), mc, eng) {
+		return madeCall{}, false
+	}
+	return mc, true
 }
 
 // The signed delete operation records that this exact object and key were
@@ -308,7 +380,8 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 	return func(ctx context.Context, args map[string]any) (*Plan, error) {
 		receipts := r.deletionReceipts(ctx, create)
 		p, err := plan(ctx, args)
-		if err != nil || len(receipts) == 0 {
+		standaloneAsync := create == "vpc_route_create"
+		if err != nil || (len(receipts) == 0 && !standaloneAsync) {
 			return p, err
 		}
 		tool := decls[create].Created.delete
@@ -379,9 +452,15 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					}
 					return deleteProgress(previous, id, "deleting"), false, true
 				}
-				previous = previous.withoutDelete()
-				if !d.replace(ctx, &previous) && priorAnswer == "" {
-					return safeRetryStop(false), true, true
+				if d.standalone {
+					if !d.replace(ctx, nil) && priorAnswer == "" {
+						return safeRetryStop(false), true, true
+					}
+				} else {
+					previous = previous.withoutDelete()
+					if !d.replace(ctx, &previous) && priorAnswer == "" {
+						return safeRetryStop(false), true, true
+					}
 				}
 			}
 			return "", false, false
@@ -397,8 +476,12 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							}
 							switch state := r.readDeleteOperation(ctx, d.made); state {
 							case deleteRefused:
-								previous := d.made.withoutDelete()
-								d.replace(ctx, &previous)
+								if d.standalone {
+									d.replace(ctx, nil)
+								} else {
+									previous := d.made.withoutDelete()
+									d.replace(ctx, &previous)
+								}
 								return p, nil
 							case deletePending, deleteUnreadable:
 								return answered(deleteProgress(d.made, "", "deleting"), false), nil
@@ -440,7 +523,19 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				return errResult(pendingDeleteAmbiguousErr()), true
 			}
 			if d == nil {
-				return run(ctx)
+				if !standaloneAsync {
+					return run(ctx)
+				}
+				answer, failed := run(ctx)
+				st := answerStatus(answer)
+				if op := answerOperationID(answer); op != "" && (failed || st == "deleting" && !p.deleteDone) {
+					saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), engine.PreviewLookupTimeout)
+					defer cancel()
+					if rec, ok := r.saveStandaloneRouteDelete(saveCtx, args, id, op); ok && r.projectBound {
+						r.ops.rememberOwner(groupOf(tool), op, rec.operationOwner())
+					}
+				}
+				return answer, failed
 			}
 			if async {
 				if ans, isErr, handled := resolvePending(ctx, d, ""); handled {
@@ -546,7 +641,42 @@ func (r *Registry) deleteResourceMatches(ctx context.Context, d *networkDeletion
 		}
 		view, e := routeDeletionView(ctx, cli, vpcID)
 		parent := view.parent
-		if e != nil || projectscope.Canonical(stringArg(parent, "id")) != vpcID || projectscope.Canonical(projectField(parent)) != projectscope.Canonical(mc.ProjectID) {
+		if e != nil || projectscope.Canonical(stringArg(parent, "id")) != vpcID {
+			return deleteMatchNone
+		}
+		parentProj := projectscope.Canonical(projectField(parent))
+		if d.standalone {
+			if parentProj != "" && parentProj != projectscope.Canonical(mc.ProjectID) {
+				return deleteMatchNone
+			}
+			if parentProj == "" && r.projectBound {
+				return deleteMatchNone
+			}
+			if mc.ID == "" || mc.ID != id {
+				return deleteMatchNone
+			}
+			prefix := decls[decls[mc.Tool].Created.delete].Delete.statePrefix
+			if gone {
+				for _, row := range view.routes {
+					rawStatus, _, _ := vpc.RouteState(row)
+					if !statusGoneWithPrefix(rawStatus, prefix) && (stringArg(row, "id") == id || strings.TrimSpace(stringArg(row, "id")) == "") {
+						return deleteMatchNone
+					}
+				}
+				return deleteMatchUnique
+			}
+			for _, row := range view.routes {
+				if stringArg(row, "id") != id {
+					continue
+				}
+				rawStatus, _, _ := vpc.RouteState(row)
+				if !statusGoneWithPrefix(rawStatus, prefix) {
+					return deleteMatchUnique
+				}
+			}
+			return deleteMatchNone
+		}
+		if parentProj != projectscope.Canonical(mc.ProjectID) {
 			return deleteMatchNone
 		}
 		rows = make([]map[string]any, 0, len(view.routes))
@@ -833,8 +963,12 @@ func (r *Registry) networkOperation(ctx context.Context, create string, args map
 		var refusal any
 		_ = json.Unmarshal(op.Error, &refusal)
 		if _, _, denied := opFailure(refusal); denied && mc.DeleteOperation == id {
-			mc = mc.withoutDelete()
-			proof.replace(ctx, &mc)
+			if proof.standalone {
+				proof.replace(ctx, nil)
+			} else {
+				mc = mc.withoutDelete()
+				proof.replace(ctx, &mc)
+			}
 		}
 		return answer, failed
 	}

@@ -765,7 +765,7 @@ func (s *Registry) planDiskDelete(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return answered(s.deleteFailed("disk_delete", diskID, err)), nil
 	}
-	state := firstNonEmptyStr(stringArg(disk, "state"), stringArg(disk, "status"))
+	state := firstNonEmptyStr(strings.TrimSpace(stringArg(disk, "state")), strings.TrimSpace(stringArg(disk, "status")))
 	name := stringArg(disk, "name")
 	label := diskID
 	if name != "" {

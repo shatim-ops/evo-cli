@@ -130,6 +130,51 @@ func TestVPCLists_PageShapesAndContinuation(t *testing.T) {
 				},
 				wantLen: -1,
 			},
+			{
+				name: "incomplete_total_without_next_token_rejected",
+				pages: []string{
+					`{"routes":[{"id":"r1","subnet":"192.0.2.0/24","status":"ROUTE_STATUS_CREATED"}],"total":4}`,
+				},
+				wantLen: -1,
+			},
+			{
+				name: "incomplete_total_count_without_next_token_rejected",
+				pages: []string{
+					`{"routes":[{"id":"r1","subnet":"192.0.2.0/24","status":"ROUTE_STATUS_DELETING"}],"total_count":4}`,
+				},
+				wantLen: -1,
+			},
+			{
+				name: "incomplete_total_camel_without_next_token_rejected",
+				pages: []string{
+					`{"routes":[{"id":"r1","subnet":"192.0.2.0/24","status":"ROUTE_STATUS_DELETING"}],"totalCount":4}`,
+				},
+				wantLen: -1,
+			},
+			{
+				name: "duplicate_rows_below_total_rejected",
+				pages: []string{
+					`{"routes":[{"id":"r1","subnet":"192.0.2.0/24","status":"ROUTE_STATUS_CREATED"}],"total":2,"nextPageToken":"p2"}`,
+					`{"routes":[{"id":"r1","subnet":"192.0.2.0/24","status":"ROUTE_STATUS_CREATED"}],"total":2}`,
+				},
+				wantLen: -1,
+			},
+			{
+				name: "conflicting_totals_across_pages_rejected",
+				pages: []string{
+					`{"routes":[{"id":"r1","subnet":"192.0.2.0/24","status":"ROUTE_STATUS_CREATED"}],"total":2,"nextPageToken":"p2"}`,
+					`{"routes":[{"id":"r2","subnet":"198.51.100.0/24","status":"ROUTE_STATUS_CREATED"}],"total":3}`,
+				},
+				wantLen: -1,
+			},
+			{
+				name: "matching_total_across_two_pages_accepted",
+				pages: []string{
+					`{"routes":[{"id":"r1","subnet":"192.0.2.0/24","status":"ROUTE_STATUS_CREATED"}],"total":2,"nextPageToken":"p2"}`,
+					`{"routes":[{"id":"r2","subnet":"198.51.100.0/24","status":"ROUTE_STATUS_CREATED"}],"total":2}`,
+				},
+				wantLen: 2,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				reads := 0

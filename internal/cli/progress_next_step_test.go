@@ -69,11 +69,10 @@ var statusOver = map[string]bool{
 // 1.9, «Инварианты до новых изменяющих операций», Н3; R-17: next_tool and
 // next_args are additive, not breaking).
 var noNextStep = map[string]string{
-	"ca_deploy":        "deploying, operation_id",
-	"cert_issue_le":    "issuing, no operation_id",
-	"cert_renew":       "renewing, no operation_id",
-	"image_create":     "building, no operation_id",
-	"vpc_route_delete": "deleting, operation_id: next is vpc_operation",
+	"ca_deploy":     "deploying, operation_id",
+	"cert_issue_le": "issuing, no operation_id",
+	"cert_renew":    "renewing, no operation_id",
+	"image_create":  "building, no operation_id",
 }
 
 // resourceStateNamed are the creates whose answer, while the cloud makes

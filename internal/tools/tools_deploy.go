@@ -1671,6 +1671,15 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 		}
 	}
 
+	state = strings.TrimSpace(state)
+	if statusGone(state) {
+		if id != "" {
+			return answered(s.deleteFailed("release_floating_ip", id, clierrors.New(clierrors.CodeNotFound,
+				i18n.Tf("floating IP %s is %s", "floating IP %s в состоянии %s", firstNonEmptyStr(fipIP, fipID), quoteCloud(state)), ""))), nil
+		}
+		return answered(s.deleteFailedAs("release_floating_ip", "ip_address", ip, clierrors.New(clierrors.CodeNotFound,
+			i18n.Tf("floating IP %s is %s", "floating IP %s в состоянии %s", firstNonEmptyStr(fipIP, fipID), quoteCloud(state)), ""))), nil
+	}
 	target := map[string]any{"id": fipID, "ip_address": fipIP, "status": state}
 	if deleting := alreadyDeleting(firstNonEmptyStr(fipIP, fipID), state, target); deleting != nil {
 		return deleting, nil
@@ -1690,7 +1699,7 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 	}
 
 	// Safety: never release an IP that is attached to a VM.
-	if state == "in_use" {
+	if strings.EqualFold(state, "in_use") {
 		msg := fmt.Sprintf("floating IP %s (%s) is in use by a VM — detach it from the VM first; not released", fipIP, quoteCloud(fipID))
 		return answered(errAnswer(clierrors.New(clierrors.CodeUsage, msg,
 			i18n.T("Detach it from the VM, then release it.", "Отвяжите его от ВМ, затем освободите.")),

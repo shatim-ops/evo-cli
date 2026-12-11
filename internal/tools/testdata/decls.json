@@ -966,7 +966,7 @@
     "id_args": [
       "id why=\"\" target=true ids=false kind={what:\"floating IP\" byName:false list:\"list_floating_ips\" check:true project:true card:false}"
     ],
-    "untrusted": "{fields:[resource_status id ip_address target message] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[resource_status id ip_address released target message] whole:false own:[] workload:false deep:false}"
   },
   "s3_bucket_create": {
     "created": "{id: lost: arg:bucket none: list: field: listArgs:[] read: delete:s3_bucket_delete}",

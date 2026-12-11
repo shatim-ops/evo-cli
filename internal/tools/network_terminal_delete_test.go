@@ -758,3 +758,124 @@ func TestVpcRouteDelete_TerminalDuplicateOnlyPagePreservesSignedDeleteReceipt(t 
 		}
 	}
 }
+
+// Standalone vpc_route_delete (without any prior vpc_route_create receipt):
+// step 1 (confirmed=true) sends DELETE and returns status=deleting,
+// operation_id and next_tool=vpc_operation; step 2 in the same stateDir (with
+// or without confirmed) when the route is in DELETING / ROUTE_STATUS_DELETING
+// must return already_deleting=true, operation_id and next_tool=vpc_operation
+// with 0 new DELETEs, while a different route ID or an empty stateDir must
+// never inherit another route's operation_id.
+func TestVpcRouteDelete_StandaloneReceiptPreservesOperationAndNextTool(t *testing.T) {
+	for _, deletingStatus := range []string{"ROUTE_STATUS_DELETING", "DELETING"} {
+		for _, repeatConfirmed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/confirmed_%v", deletingStatus, repeatConfirmed), func(t *testing.T) {
+				faultToolsIsolate(t)
+				postPath := "/v1/vpcs/" + faultVPC + "/routes/static"
+				operationPath := "/v1/vpcs/operations/"
+				root := t.TempDir()
+				routeStatus := "ROUTE_STATUS_CREATED"
+				deletes, polls := 0, 0
+
+				api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					switch {
+					case req.Method == http.MethodDelete && req.URL.Path == postPath+"/"+resMine:
+						deletes++
+						routeStatus = deletingStatus
+						fmt.Fprintf(w, `{"id":%q,"done":false}`, resOther)
+					case req.Method == http.MethodGet && req.URL.Path == operationPath+resOther:
+						polls++
+						fmt.Fprintf(w, `{"id":%q,"done":false,"resourceId":%q}`, resOther, resMine)
+					case req.Method == http.MethodGet && req.URL.Path == postPath:
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"routes": []map[string]any{
+								{
+									"id":     resMine,
+									"subnet": "192.0.2.0/24",
+									"status": routeStatus,
+									"vpcId":  faultVPC,
+								},
+								{
+									"id":     resForeign,
+									"subnet": "192.0.2.0/24",
+									"status": deletingStatus,
+									"vpcId":  faultVPC,
+								},
+							},
+						})
+					case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+						fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
+					default:
+						t.Fatalf("unexpected %s %s", req.Method, req.URL)
+					}
+					return true
+				}}
+
+				fresh := func(dir string) *Registry { r := apiFakeRegistry(t, api); r.SetStateDir(dir); return r }
+
+				// Step 1: standalone DELETE (no prior vpc_route_create).
+				r1 := fresh(root)
+				m1, reply1, bad1 := callNamed(t, r1, "vpc_route_delete", map[string]any{
+					"vpc_id":    faultVPC,
+					"route_id":  resMine,
+					"confirmed": true,
+				})
+				next1, _ := m1["next_args"].(map[string]any)
+				if bad1 || m1["status"] != "deleting" || m1["operation_id"] != resOther || m1["next_tool"] != "vpc_operation" || next1["operation_id"] != resOther || deletes != 1 {
+					t.Fatalf("step 1 delete: deletes=%d %s", deletes, reply1)
+				}
+
+				// Step 2: repeat delete in the same stateDir while route is deleting.
+				r2 := fresh(root)
+				m2, reply2, bad2 := callNamed(t, r2, "vpc_route_delete", map[string]any{
+					"vpc_id":    faultVPC,
+					"route_id":  resMine,
+					"confirmed": repeatConfirmed,
+				})
+				next2, _ := m2["next_args"].(map[string]any)
+				if bad2 || m2["status"] != "deleting" || m2["already_deleting"] != true ||
+					m2["operation_id"] != resOther || m2["next_tool"] != "vpc_operation" ||
+					next2["operation_id"] != resOther || m2["resource_status"] != deletingStatus {
+					t.Fatalf("step 2 repeat delete lost operation_id/next_tool: %s", reply2)
+				}
+				if deletes != 1 || polls != 1 {
+					t.Fatalf("step 2: deletes=%d polls=%d, want 1, 1: %s", deletes, polls, reply2)
+				}
+
+				// Negative 1: another route in the same VPC (even same CIDR) must NOT inherit resMine's operation_id.
+				r3 := fresh(root)
+				m3, reply3, bad3 := callNamed(t, r3, "vpc_route_delete", map[string]any{
+					"vpc_id":    faultVPC,
+					"route_id":  resForeign,
+					"confirmed": false,
+				})
+				if bad3 || m3["status"] != "deleting" || m3["already_deleting"] != true {
+					t.Fatalf("other route: want already_deleting, got %s", reply3)
+				}
+				if _, hasOp := m3["operation_id"]; hasOp {
+					t.Fatalf("other route must not inherit operation_id: %s", reply3)
+				}
+				if _, hasNext := m3["next_tool"]; hasNext {
+					t.Fatalf("other route must not inherit next_tool: %s", reply3)
+				}
+
+				// Negative 2: fresh empty stateDir without a receipt must NOT fabricate operation_id.
+				r4 := fresh(t.TempDir())
+				m4, reply4, bad4 := callNamed(t, r4, "vpc_route_delete", map[string]any{
+					"vpc_id":    faultVPC,
+					"route_id":  resMine,
+					"confirmed": false,
+				})
+				if bad4 || m4["status"] != "deleting" || m4["already_deleting"] != true {
+					t.Fatalf("empty stateDir: want already_deleting, got %s", reply4)
+				}
+				if _, hasOp := m4["operation_id"]; hasOp {
+					t.Fatalf("empty stateDir must not invent operation_id: %s", reply4)
+				}
+				if deletes != 1 {
+					t.Fatalf("total deletes=%d, want 1", deletes)
+				}
+			})
+		}
+	}
+}

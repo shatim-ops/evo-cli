@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -143,6 +144,60 @@ func (c *Client) ListVPCs(ctx context.Context) ([]map[string]any, error) {
 	return c.listPages(ctx, "/v1/vpcs", q, "vpcs", nil, nil)
 }
 
+// parsePageTotal extracts an optional non-negative integer total from a VPC
+// list page (supporting total, totalCount, and total_count).
+func parsePageTotal(data []byte) (int, bool, error) {
+	var page map[string]json.RawMessage
+	if err := json.Unmarshal(data, &page); err != nil || page == nil {
+		return 0, false, nil
+	}
+	var foundField string
+	var raw json.RawMessage
+	for _, field := range []string{"total", "totalCount", "total_count"} {
+		v, ok := page[field]
+		if !ok {
+			continue
+		}
+		if foundField != "" {
+			return 0, false, pager.Incomplete(i18n.Tf(
+				"the page contains both %s and %s",
+				"страница содержит одновременно %s и %s",
+				foundField, field,
+			))
+		}
+		foundField, raw = field, v
+	}
+	if foundField == "" {
+		return 0, false, nil
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0, false, pager.Incomplete(i18n.Tf("%s must be a non-negative integer", "%s должно быть неотрицательным целым числом", foundField))
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return 0, false, pager.Incomplete(i18n.Tf("%s must be a non-negative integer", "%s должно быть неотрицательным целым числом", foundField))
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil || n < 0 {
+			return 0, false, pager.Incomplete(i18n.Tf("%s must be a non-negative integer", "%s должно быть неотрицательным целым числом", foundField))
+		}
+		return n, true, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var num json.Number
+	if err := dec.Decode(&num); err != nil {
+		return 0, false, pager.Incomplete(i18n.Tf("%s must be a non-negative integer", "%s должно быть неотрицательным целым числом", foundField))
+	}
+	n, err := strconv.Atoi(num.String())
+	if err != nil || n < 0 {
+		return 0, false, pager.Incomplete(i18n.Tf("%s must be a non-negative integer", "%s должно быть неотрицательным целым числом", foundField))
+	}
+	return n, true, nil
+}
+
 // listPages reads every page of a list whose items are in field.
 func (c *Client) listPages(
 	ctx context.Context,
@@ -154,6 +209,7 @@ func (c *Client) listPages(
 ) ([]map[string]any, error) {
 	var all []map[string]any
 	var progress pager.ItemProgress
+	expectedTotal := -1
 	err := pager.All("vpc: "+field, func(token string) (string, error) {
 		q := url.Values{}
 		for k, v := range query {
@@ -173,6 +229,20 @@ func (c *Client) listPages(
 		if err != nil {
 			return "", err
 		}
+		pageTotal, hasTotal, err := parsePageTotal(data)
+		if err != nil {
+			return "", err
+		}
+		if hasTotal {
+			if expectedTotal >= 0 && pageTotal != expectedTotal {
+				return "", pager.Incomplete(i18n.Tf(
+					"pages report conflicting totals (%d and %d)",
+					"страницы сообщают противоречивое общее число объектов (%d и %d)",
+					expectedTotal, pageTotal,
+				))
+			}
+			expectedTotal = pageTotal
+		}
 		if normalize != nil {
 			if err := normalize(page); err != nil {
 				return "", err
@@ -184,6 +254,13 @@ func (c *Client) listPages(
 			}
 		} else if err := pager.CheckProgress(&progress, page, next, pager.ObjectID); err != nil {
 			return "", err
+		}
+		if next == "" && expectedTotal >= 0 && progress.UniqueCount() < expectedTotal {
+			return "", pager.Incomplete(i18n.Tf(
+				"the list ended after %d of %d items without a next page token",
+				"список завершился после %d из %d объектов без токена следующей страницы",
+				progress.UniqueCount(), expectedTotal,
+			))
 		}
 		all = append(all, page...)
 		return next, nil

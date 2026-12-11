@@ -803,3 +803,220 @@ func TestVpcRouteDelete_WhitespaceStatusFallbackOrderIndependent(t *testing.T) {
 		})
 	}
 }
+
+// Disks in deleting/deleted states padded with spaces, tabs, or newlines must
+// settle idempotently (already_deleting / already_deleted) with zero DELETEs
+// and no confirmation prompt.
+func TestDiskDelete_DeletingWhitespace(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		state      string
+		wantStatus string
+		deleting   bool
+	}{
+		{"spaces_deleting", " deleting ", "deleting", true},
+		{"tab_newline_DELETING", "\tDELETING\n", "deleting", true},
+		{"spaces_deleted", " deleted ", "already_deleted", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, confirmed := range []bool{false, true} {
+				reads, deletes := 0, 0
+				f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+					w.Header().Set("Content-Type", "application/json")
+					if r.Method != http.MethodGet {
+						deletes++
+						w.WriteHeader(http.StatusConflict)
+						_, _ = io.WriteString(w, `{"message":"unexpected write"}`)
+						return true
+					}
+					if r.URL.Path == "/api/v1/disks/"+liveID {
+						reads++
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"id":    liveID,
+							"name":  "data-disk",
+							"state": tc.state,
+							"vms":   []any{},
+						})
+						return true
+					}
+					return false
+				}}
+				r := apiFakeRegistry(t, f)
+				out, text, isErr := callNamed(t, r, "disk_delete", map[string]any{
+					"disk_id":   liveID,
+					"confirmed": confirmed,
+				})
+				if isErr || out["status"] != tc.wantStatus {
+					t.Errorf("confirmed=%v: want status %s, got %s", confirmed, tc.wantStatus, text)
+				}
+				if tc.deleting && out["already_deleting"] != true {
+					t.Errorf("confirmed=%v: want already_deleting=true, got %s", confirmed, text)
+				}
+				if !tc.deleting && out["existed"] != false {
+					t.Errorf("confirmed=%v: want existed=false, got %s", confirmed, text)
+				}
+				if reads == 0 || deletes != 0 {
+					t.Errorf("confirmed=%v: reads=%d writes=%d, want reads>0 writes=0: %v", confirmed, reads, deletes, f.calls)
+				}
+			}
+		})
+	}
+}
+
+// Floating IPs addressed by id or ip_address with whitespace-padded deleting
+// or deleted states must settle idempotently with zero DELETEs and no
+// confirmation prompt.
+func TestReleaseFloatingIP_DeletingWhitespaceByIDAndAddress(t *testing.T) {
+	const ip = "192.0.2.42"
+	for _, state := range []string{" deleting ", "\tDELETING\n", " deleted "} {
+		deleting := strings.EqualFold(strings.TrimSpace(state), "deleting")
+		for _, tc := range []struct {
+			name string
+			args map[string]any
+			byID bool
+		}{
+			{"by_id", map[string]any{"id": liveID}, true},
+			{"by_ip_address", map[string]any{"ip_address": ip}, false},
+		} {
+			t.Run(strings.TrimSpace(state)+"/"+tc.name, func(t *testing.T) {
+				for _, confirmed := range []bool{false, true} {
+					reads, deletes := 0, 0
+					f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+						w.Header().Set("Content-Type", "application/json")
+						if r.Method != http.MethodGet {
+							deletes++
+							w.WriteHeader(http.StatusConflict)
+							_, _ = io.WriteString(w, `{"message":"unexpected write"}`)
+							return true
+						}
+						item := map[string]any{
+							"id":         liveID,
+							"ip_address": ip,
+							"state":      state,
+							"project_id": dbaasProject,
+						}
+						if tc.byID && r.URL.Path == "/api/v1/floating-ips/"+liveID {
+							reads++
+							_ = json.NewEncoder(w).Encode(item)
+							return true
+						}
+						if !tc.byID && r.URL.Path == "/api/v1/floating-ips" && r.URL.Query().Get("project_id") == dbaasProject {
+							reads++
+							_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{item}, "total": 1})
+							return true
+						}
+						return false
+					}}
+					r := apiFakeRegistry(t, f)
+					out, text, isErr := callNamed(t, r, "release_floating_ip", withConfirmed(tc.args, confirmed))
+					if deleting {
+						if isErr || out["status"] != "deleting" || out["already_deleting"] != true {
+							t.Errorf("confirmed=%v: want already_deleting, got %s", confirmed, text)
+						}
+					} else {
+						if isErr || out["status"] != "already_deleted" || out["existed"] != false {
+							t.Errorf("confirmed=%v: want already_deleted, got %s", confirmed, text)
+						}
+					}
+					if reads == 0 || deletes != 0 {
+						t.Errorf("confirmed=%v: reads=%d writes=%d, want reads>0 writes=0", confirmed, reads, deletes)
+					}
+				}
+			})
+		}
+	}
+}
+
+// When GET /v1/vpcs/<vpc>/routes/static reports total > len(routes) with an
+// empty next_page_token, vpc_route_delete must refuse with API_ERROR and zero
+// DELETE requests for both CREATED and DELETING rows and both confirmed values.
+func TestVpcRouteDelete_IncompleteTotalStopsBeforeDelete(t *testing.T) {
+	for _, status := range []string{"ROUTE_STATUS_CREATED", "ROUTE_STATUS_DELETING"} {
+		for _, totalField := range []string{"total", "total_count"} {
+			t.Run(status+"/"+totalField, func(t *testing.T) {
+				for _, confirmed := range []bool{false, true} {
+					deletes := 0
+					f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+						w.Header().Set("Content-Type", "application/json")
+						if r.Method != http.MethodGet {
+							deletes++
+							w.WriteHeader(http.StatusConflict)
+							_, _ = io.WriteString(w, `{"message":"unexpected write"}`)
+							return true
+						}
+						if strings.HasSuffix(r.URL.Path, "/routes/static") {
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"routes": []map[string]any{{
+									"id":     liveID,
+									"subnet": "192.0.2.0/24",
+									"status": status,
+									"vpcId":  liveID,
+								}},
+								totalField: 4,
+							})
+							return true
+						}
+						if strings.HasSuffix(r.URL.Path, "/vpcs/"+liveID) {
+							_, _ = fmt.Fprintf(w, `{"id":%q,"name":"default","projectId":%q}`, liveID, dbaasProject)
+							return true
+						}
+						return false
+					}}
+					r := apiFakeRegistry(t, f)
+					out, text, isErr := callNamed(t, r, "vpc_route_delete", map[string]any{
+						"vpc_id":    liveID,
+						"route_id":  liveID,
+						"confirmed": confirmed,
+					})
+					if !isErr || out["reason"] != clierrors.CodeAPIError || out["status"] == "confirmation_required" {
+						t.Errorf("confirmed=%v: want API_ERROR without confirmation, got %s", confirmed, text)
+					}
+					if deletes != 0 {
+						t.Errorf("confirmed=%v: sent %d DELETE(s), want 0", confirmed, deletes)
+					}
+				}
+			})
+		}
+	}
+}
+
+// After release_floating_ip reaches DELETE, the cloud-provided IP address in
+// "released" must be marked in "_untrusted".
+func TestReleaseFloatingIP_ReleasedFieldInUntrusted(t *testing.T) {
+	const ip = "198.51.100.77"
+	deletes := 0
+	f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/floating-ips/"+liveID {
+			if r.Method == http.MethodGet {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":         liveID,
+					"ip_address": ip,
+					"state":      "available",
+					"project_id": dbaasProject,
+				})
+				return true
+			}
+			if r.Method == http.MethodDelete {
+				deletes++
+				w.WriteHeader(http.StatusNoContent)
+				return true
+			}
+		}
+		return false
+	}}
+	r := apiFakeRegistry(t, f)
+	out, text, isErr := callNamed(t, r, "release_floating_ip", map[string]any{
+		"id":        liveID,
+		"confirmed": true,
+	})
+	if isErr || out["status"] != "ok" || out["released"] != ip || deletes != 1 {
+		t.Fatalf("want released=%s with 1 DELETE, got deletes=%d %s", ip, deletes, text)
+	}
+	untrusted, _ := out["_untrusted"].([]any)
+	for _, field := range []string{"released", "id", "message"} {
+		if !slices.Contains(untrusted, any(field)) {
+			t.Errorf("missing %q in _untrusted %v: %s", field, untrusted, text)
+		}
+	}
+}

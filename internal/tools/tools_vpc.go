@@ -407,7 +407,11 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 			return deleteOperationRefused(watch, msg, code)
 		}
 		p.deleteDone = op.ID != "" && op.Done && (op.ResourceID == "" || op.ResourceID == routeID)
-		return toJSON(map[string]any{"status": "deleting", "route_id": routeID, "operation_id": op.ID}), false
+		out := map[string]any{"status": "deleting", "route_id": routeID, "operation_id": op.ID}
+		if op.ID != "" {
+			nextStep(out, "vpc_operation", map[string]any{"operation_id": op.ID, "wait_seconds": opWaitMaxSeconds})
+		}
+		return toJSON(out), false
 	}
 	return p, nil
 }
