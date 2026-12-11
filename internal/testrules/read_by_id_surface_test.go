@@ -39,47 +39,7 @@ import (
 // Each entry identifies one observed failure. Argument cases include the
 // reason and HTTP count; output cases name the leaf by its JSON pointer.
 // The list only shrinks. Closes by 1.10.
-var legacyReadCardGaps = map[string]string{
-	"ar_get/arguments/id/blank":                    "NOT_FOUND, HTTP calls=1",
-	"ar_get/arguments/id/malformed":                "NOT_FOUND, HTTP calls=1",
-	"backup_get/arguments/backup_id/blank":         "NOT_FOUND, HTTP calls=1",
-	"ca_get/arguments/name/blank":                  "NOT_FOUND, HTTP calls=1",
-	"cert_get/arguments/id/blank":                  "NOT_FOUND, HTTP calls=1",
-	"cert_get/arguments/id/malformed":              "NOT_FOUND, HTTP calls=1",
-	"dns_record_get/arguments/record_id/blank":     "NOT_FOUND, HTTP calls=2",
-	"dns_record_get/arguments/record_id/malformed": "NOT_FOUND, HTTP calls=2",
-	"dns_zone_get/arguments/id/blank":              "NOT_FOUND, HTTP calls=1",
-	"dns_zone_get/arguments/id/malformed":          "NOT_FOUND, HTTP calls=1",
-	"image_get/arguments/image_id/malformed":       "NOT_FOUND, HTTP calls=1",
-	"k8s_get/arguments/cluster_id/blank":           "NOT_FOUND, HTTP calls=1",
-	"k8s_get/arguments/cluster_id/malformed":       "NOT_FOUND, HTTP calls=1",
-	"k8s_nodepool_get/arguments/nodepool_id/blank": "NOT_FOUND, HTTP calls=1",
-	"kafka_get/arguments/cluster_id/blank":         "NOT_FOUND, HTTP calls=1",
-	"lb_get/arguments/id/blank":                    "NOT_FOUND, HTTP calls=1",
-	"lb_get/arguments/id/malformed":                "NOT_FOUND, HTTP calls=1",
-	"redis_get/arguments/cluster_id/blank":         "NOT_FOUND, HTTP calls=1",
-	"secret_get/arguments/path/blank":              "NOT_FOUND, HTTP calls=1",
-	"tg_get/arguments/id/blank":                    "NOT_FOUND, HTTP calls=1",
-	"tg_get/arguments/id/malformed":                "NOT_FOUND, HTTP calls=1",
-	"vm_get/arguments/vm_id/malformed":             "VM_NOT_FOUND, HTTP calls=1",
-	"vpc_get/arguments/id/blank":                   "NOT_FOUND, HTTP calls=1",
-
-	"backup_get/output/untrusted/last_restore_time":        "unmarked cloud text",
-	"backup_get/output/untrusted/resource_id":              "unmarked cloud text",
-	"backup_get/output/untrusted/resource_type":            "unmarked cloud text",
-	"backup_get/output/untrusted/state":                    "unmarked cloud text",
-	"k8s_nodepool_get/output/untrusted/disk_type":          "unmarked cloud text",
-	"k8s_nodepool_get/output/untrusted/nodes_subnet_id":    "unmarked cloud text",
-	"k8s_nodepool_get/output/untrusted/status":             "unmarked cloud text",
-	"k8s_nodepool_get/output/untrusted/upgrade_versions/0": "unmarked cloud text",
-	"vm_get/output/untrusted/private_ip":                   "unmarked cloud text",
-	"vm_get/output/untrusted/public_ip":                    "unmarked cloud text",
-	"vm_get/output/untrusted/state":                        "unmarked cloud text",
-
-	"image_get/output/human/image/os":           "missing from human output",
-	"image_get/output/human/image/status":       "missing from human output",
-	"image_get/output/human/image/created_time": "missing from human output",
-}
+var legacyReadCardGaps = map[string]string{}
 
 type readCardGaps map[string]string
 
@@ -334,11 +294,16 @@ func checkReadCardArguments(t *testing.T, tool tools.Tool, known readCardGaps) {
 				args[arg] = 123
 				check("non-string")
 				// A name, path or object key can contain punctuation. A new ID
-				// selector and any declared UUID must refuse a malformed ID.
+				// selector and any declared UUID must refuse a malformed ID,
+				// including a UUID-shaped string with non-hex characters (D133).
 				id := arg == "id" || strings.HasSuffix(arg, "_id")
 				if property["format"] == "uuid" || id || (card.Name == "s3_get" && arg == "bucket") {
 					args[arg] = "not-a-valid-id!@#"
 					check("malformed")
+				}
+				if property["format"] == "uuid" || id {
+					args[arg] = "00000000-0000-0000-0000-00000000000Z"
+					check("malformed-uuid")
 				}
 				// Spaces can be the entire S3 object key.
 				if property["type"] == "string" && !(card.Name == "s3_get" && arg == "key") {
@@ -410,8 +375,10 @@ func checkReadCardProject(t *testing.T, tool tools.Tool, known readCardGaps) {
 	}
 	got := readCardGaps{}
 	defer known.verify(t, got)
-	// Artifact Registry scopes its single ID lookup in the request itself.
-	projectScopedID := tool.Name == "ar_get" && len(selectors) == 1 && slices.Equal(selectors[0], []string{"id"})
+	// Tools with Decl.ProjectScopedIDs() scope their single ID lookup to the
+	// profile's project directly (either via projectId in the request or by
+	// reading the project's list) rather than performing a separate owner lookup.
+	projectScopedID := tool.Decl.ProjectScopedIDs()
 	if len(selectors) != 0 && !projectScopedID {
 		dir := t.TempDir()
 		for _, group := range selectors {
@@ -455,6 +422,21 @@ func checkReadCardProject(t *testing.T, tool tools.Tool, known readCardGaps) {
 	if answer, failed := callReadCardMCP(t, dir, tool, args, "--allow-project", readCardProjectID); failed {
 		t.Errorf("--allow-project refused the scoped read in the admitted project: %v", answer)
 	}
+	if projectScopedID {
+		for _, group := range selectors {
+			for _, selector := range group {
+				_, foreignArgs := readCardArguments(tool)
+				for _, alias := range group {
+					delete(foreignArgs, alias)
+				}
+				foreignArgs[selector] = readOtherID
+				denied, failed := callReadCardMCP(t, dir, tool, foreignArgs, "--allow-project", readCardProjectID)
+				if !failed || denied["reason"] != "NOT_FOUND" || strings.Contains(fmt.Sprint(denied), "foreign-card-name") || strings.Contains(fmt.Sprint(denied), readOtherProject) {
+					t.Errorf("--allow-project: foreign %s was not concealed on project-scoped read: %v", selector, denied)
+				}
+			}
+		}
+	}
 }
 
 const (
@@ -465,6 +447,8 @@ const (
 	readOtherID       = "00000000-0000-4000-8000-000000000084"
 	readFlavorID      = "00000000-0000-4000-8000-000000000082"
 	readPartialDiskID = "00000000-0000-4000-8000-000000000088"
+	readInterfaceID   = "00000000-0000-4000-8000-00000000008a"
+	readClusterID     = "00000000-0000-4000-8000-00000000008b"
 )
 
 type readCardTransport struct{ responses io.Writer }
@@ -475,6 +459,9 @@ func (f readCardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	p := req.URL.Path
 	if slices.Contains([]string{"ar.api.cloud.ru", "containers.api.cloud.ru", "secretmanager.api.cloud.ru"}, req.URL.Host) && req.URL.Query().Get("projectId") != readCardProjectID {
 		return nil, fmt.Errorf("card request omitted the selected project: %s", req.URL)
+	}
+	if p == "/api/v1/interfaces" && req.URL.Query().Get("project_id") != readCardProjectID {
+		return nil, fmt.Errorf("interface request omitted the selected project: %s", req.URL)
 	}
 	// Use different IDs for the lookup and the card so a local argument
 	// echoed by a tool is distinguishable from an ID copied from the body.
@@ -494,6 +481,8 @@ func (f readCardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		}
 	case req.Method != http.MethodGet:
 		return nil, fmt.Errorf("unexpected card request: %s %s", req.Method, p)
+	case req.URL.Host == "ar.api.cloud.ru" && strings.HasSuffix(p, "/"+readOtherID) && req.URL.Query().Get("projectId") == readCardProjectID:
+		return &http.Response{StatusCode: http.StatusNotFound, Header: headers, Body: io.NopCloser(strings.NewReader(`{"message":"not found"}`)), Request: req}, nil
 	case strings.HasSuffix(p, "/"+readOtherID):
 		// A foreign card is readable by ID, but absent from the project's
 		// lists. Node pools and DNS records inherit their parent's project.
@@ -513,7 +502,14 @@ func (f readCardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	case p == "/api/v1/images":
 		body = "[" + card + "]"
 	case p == "/api/v1/interfaces":
-		body = `[{"id":"00000000-0000-4000-8000-000000000085","vm":{"id":"` + readCloudID + `"},"subnet":{"id":"00000000-0000-4000-8000-000000000087","name":"card-probe-subnet"},"security_groups":[{"name":"card-probe-group"}]}]`
+		body = `[{"id":"00000000-0000-4000-8000-000000000085","name":"card-probe-nic","ip_address":"192.0.2.41","state":"created","type":"regular","vm":{"id":"` + readCloudID + `"},"subnet":{"id":"00000000-0000-4000-8000-000000000087","name":"card-probe-subnet"},"security_groups":[{"id":"00000000-0000-4000-8000-000000000088","name":"card-probe-group","state":"created"}]},` +
+			`{"id":"` + readInterfaceID + `","name":"card-probe-name","description":"card-probe-description","ip_address":"192.0.2.42","state":"created","type":"regular","primary":true,` +
+			`"created_time":"2026-01-21T11:23:52Z","modified_time":"2026-01-22T12:00:00Z",` +
+			`"vm":{"id":"00000000-0000-4000-8000-000000000083","name":"card-probe-vm","state":"running"},` +
+			`"subnet":{"id":"00000000-0000-4000-8000-000000000087","name":"card-probe-subnet","subnet_address":"192.0.2.0/24","state":"created","routed_network":true},` +
+			`"floating_ip":{"id":"00000000-0000-4000-8000-000000000086","name":"card-probe-fip","ip_address":"198.51.100.92","state":"in_use"},` +
+			`"security_groups":[{"id":"00000000-0000-4000-8000-000000000088","name":"card-probe-group","state":"created"}],` +
+			`"allowed_address_pairs":[{"ip_address":"192.0.2.99","mac_address":"02:00:00:00:00:99"}]}]`
 	case p == "/api/v1/availability-zones":
 		body = "[]"
 	case p == "/v1/publicZones":
@@ -523,9 +519,11 @@ func (f readCardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			`"state":"created","type":"full","created_at":"2026-11-12T10:00:00Z","last_restore_time":"2026-11-13T10:00:00Z",` +
 			`"resource":{"resource_type":"disk","resource_id":"00000000-0000-4000-8000-000000000086","resource_exists":true,"resource_state":{"name":"card-probe-source","size":37}}}`
 	case p == "/v3/nodePools/"+readCardID:
-		body = `{"id":"` + readCloudID + `","name":"card-probe-name","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING",` +
+		body = `{"id":"` + readCloudID + `","clusterId":"` + readClusterID + `","name":"card-probe-name","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING",` +
 			`"networkConfiguration":{"nodesSubnetId":"00000000-0000-4000-8000-000000000087","securityGroupId":"00000000-0000-4000-8000-000000000088"},` +
 			`"versionUpgrade":{"availableVersions":["v1.32.1"]},"machineConfiguration":{"disk":{"typeName":"SSD","size":97},"flavor":{"name":"card-probe-flavor","cpu":13,"ram":37}}}`
+	case p == "/v3/clusters/"+readClusterID:
+		body = `{"id":"` + readClusterID + `","name":"card-probe-cluster"}`
 	case p == "/v2/secret/card/path":
 		body = `{"secret":` + card + `}`
 	case p == "/v2/containers/card-app":
@@ -585,6 +583,10 @@ func readCardArguments(tool tools.Tool) ([]string, map[string]any) {
 			// A disk card must confirm the requested ID. The other selector
 			// still returns this body to exercise rejection of a swapped card.
 			value = readCloudID
+		case "interface_id":
+			// Interface cards filter the project's list by exact ID, so keep
+			// its fixture ID distinct from readCardID.
+			value = readInterfaceID
 		case "bucket":
 			value = "card-bucket"
 		case "key":
@@ -732,6 +734,15 @@ func checkReadCardOutput(t *testing.T, tool tools.Tool, known readCardGaps) {
 	}
 
 	marked, _ := answer["_untrusted"].([]any)
+	mcpMarked, _ := mcp["_untrusted"].([]any)
+	if tool.Name == "k8s_nodepool_get" {
+		if answer["cluster_id"] != readClusterID || mcp["cluster_id"] != readClusterID {
+			t.Errorf("%s: cluster_id CLI=%v MCP=%v, want %s", tool.Name, answer["cluster_id"], mcp["cluster_id"], readClusterID)
+		}
+		if !slices.Contains(marked, any("cluster_id")) || !slices.Contains(mcpMarked, any("cluster_id")) {
+			t.Errorf("%s: cluster_id missing from _untrusted (CLI=%v MCP=%v)", tool.Name, marked, mcpMarked)
+		}
+	}
 	cloud := readCardCloudStrings(t, dir)
 	rows := map[string]string{}
 	for line := range strings.SplitSeq(human, "\n") {

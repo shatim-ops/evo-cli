@@ -138,6 +138,9 @@ type imageCardAnswer struct {
 		DisplayName string `json:"display_name"`
 		Description string `json:"description"`
 		Type        string `json:"type"`
+		OS          string `json:"os"`
+		Status      string `json:"status"`
+		CreatedTime string `json:"created_time"`
 		MinCPU      int    `json:"min_cpu"`
 		MinRAM      int    `json:"min_ram"`
 		MinDisk     int    `json:"min_disk"`
@@ -149,6 +152,10 @@ type imageCardAnswer struct {
 	FieldsRequired []string           `json:"fields_required"`
 	// AvailableInProject is false for an image the project cannot use.
 	AvailableInProject *bool `json:"available_in_project"`
+	// ProjectVisibilityChecked is false when verifying project visibility failed.
+	ProjectVisibilityChecked *bool  `json:"project_visibility_checked"`
+	ProjectVisibilityReason  string `json:"project_visibility_reason"`
+	Warning                  string `json:"warning"`
 }
 
 // fieldFiller says who fills a field, for the card.
@@ -185,12 +192,24 @@ func renderImageCard(p *output.Printer, w io.Writer, text string) error {
 		fmt.Fprintln(w, text)
 		return nil
 	}
+	if a.Warning != "" {
+		p.Warning(a.Warning)
+	}
 	img := a.Image
 	lines := []cardLine{
 		{i18n.T("Name", "Имя"), img.Name},
 		{i18n.T("Display name", "Отображаемое имя"), img.DisplayName},
 		{i18n.T("Type", "Тип"), img.Type},
 		{"UUID", img.ID},
+	}
+	if img.OS != "" {
+		lines = append(lines, cardLine{i18n.T("OS", "ОС"), img.OS})
+	}
+	if img.Status != "" {
+		lines = append(lines, cardLine{i18n.T("Status", "Статус"), img.Status})
+	}
+	if img.CreatedTime != "" {
+		lines = append(lines, cardLine{i18n.T("Created", "Создан"), img.CreatedTime})
 	}
 	if d := strings.TrimSpace(img.Description); d != "" {
 		lines = append(lines, cardLine{i18n.T("Description", "Описание"), clip(d, 200)})
@@ -231,8 +250,15 @@ func renderImageCard(p *output.Printer, w io.Writer, text string) error {
 	}
 	lines = append(lines, cardLine{i18n.T("Zones", "Зоны"), zones})
 	unavailable := a.AvailableInProject != nil && !*a.AvailableInProject
+	visibilityUnchecked := a.ProjectVisibilityChecked != nil && !*a.ProjectVisibilityChecked
 	if unavailable {
 		lines = append(lines, cardLine{i18n.T("Project", "Проект"), i18n.T("NOT available: a VM cannot be created from it", "НЕ доступен: ВМ из него не создать")})
+	} else if visibilityUnchecked {
+		status := i18n.T("availability NOT verified: could not read the project catalogue", "доступность НЕ проверена: не удалось прочитать каталог проекта")
+		if a.ProjectVisibilityReason != "" {
+			status += " (" + a.ProjectVisibilityReason + ")"
+		}
+		lines = append(lines, cardLine{i18n.T("Project", "Проект"), status})
 	}
 	printCard(w, lines)
 
@@ -241,15 +267,32 @@ func renderImageCard(p *output.Printer, w io.Writer, text string) error {
 		fmt.Fprintln(w, i18n.T("Fields at VM creation: none.", "Поля при создании ВМ: нет."))
 	} else {
 		fmt.Fprintln(w, i18n.T("Fields at VM creation:", "Поля при создании ВМ:"))
+		hasGroup := false
+		for _, f := range a.Fields {
+			if f.Group != "" {
+				hasGroup = true
+				break
+			}
+		}
 		rows := make([][]string, 0, len(a.Fields))
 		for _, f := range a.Fields {
 			req := ""
 			if f.Required {
 				req = i18n.T("yes", "да")
 			}
-			rows = append(rows, []string{"  " + f.Name, f.FieldType, req, fieldFiller(f)})
+			row := []string{"  " + f.Name, f.FieldType, req}
+			if hasGroup {
+				row = append(row, f.Group)
+			}
+			row = append(row, fieldFiller(f))
+			rows = append(rows, row)
 		}
-		p.Table([]string{"  " + i18n.T("FIELD", "ПОЛЕ"), i18n.T("TYPE", "ТИП"), i18n.T("REQUIRED", "ОБЯЗАТЕЛЬНОЕ"), i18n.T("FILLED BY", "КТО ЗАПОЛНЯЕТ")}, rows)
+		headers := []string{"  " + i18n.T("FIELD", "ПОЛЕ"), i18n.T("TYPE", "ТИП"), i18n.T("REQUIRED", "ОБЯЗАТЕЛЬНОЕ")}
+		if hasGroup {
+			headers = append(headers, i18n.T("GROUP", "ГРУППА"))
+		}
+		headers = append(headers, i18n.T("FILLED BY", "КТО ЗАПОЛНЯЕТ"))
+		p.Table(headers, rows)
 	}
 	meta := ""
 	if len(a.FieldsRequired) > 0 {
@@ -264,12 +307,18 @@ func renderImageCard(p *output.Printer, w io.Writer, text string) error {
 		fmt.Fprintln(w, i18n.T("Images the project can use: evo image list <query>", "Образы, доступные проекту: evo image list <запрос>"))
 		return nil
 	}
+	if visibilityUnchecked {
+		fmt.Fprintln(w, i18n.T("Project availability could not be verified: retry 'evo image get' before creating a VM from this image.",
+			"Доступность образа для проекта не удалось проверить: повторите 'evo image get' перед созданием ВМ из этого образа."))
+		return nil
+	}
 	fmt.Fprintln(w, i18n.T("Create a VM:", "Создать ВМ:"))
-	// A name the terminal would not print as it is (a separator, a format
-	// or control character: output.SanitizeCell changes it) is no command
-	// to copy: the image goes by its UUID.
+	// A name that is empty, whitespace-only, or that the terminal would not
+	// print as it is (a separator, a format or control character:
+	// output.SanitizeCell changes it) is no command to copy: the image goes
+	// by its UUID.
 	ref := img.Name
-	if output.SanitizeCell(ref) != ref {
+	if strings.TrimSpace(ref) == "" || output.SanitizeCell(ref) != ref {
 		ref = img.ID
 	}
 	fmt.Fprintf(w, "  evo vm create %s --image %s%s\n", i18n.T("<vm-name>", "<имя-вм>"), images.ShellQuote(ref), meta)

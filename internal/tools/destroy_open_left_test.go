@@ -21,7 +21,10 @@ import (
 // «Риск», conclusion 146, У4): the groups are those of the VM's
 // interfaces when no record names one.
 
-const openLeftVM = "0000a1a1-0000-4000-8000-000000000001"
+const (
+	openLeftVM = "0000a1a1-0000-4000-8000-000000000001"
+	openLeftSG = "00000000-0000-4000-8000-000000000011"
+)
 
 // openLeftCloud is targetCloud whose VM is in a group with rules.
 type openLeftCloud struct {
@@ -40,7 +43,7 @@ func (c *openLeftCloud) groupName() string {
 }
 
 func (c *openLeftCloud) ListInterfaces(context.Context, string) ([]*provision.Interface, error) {
-	groups := []provision.InterfaceGroup{{ID: "sg-1", Name: c.groupName()}}
+	groups := []provision.InterfaceGroup{{ID: openLeftSG, Name: c.groupName()}}
 	return []*provision.Interface{
 		{ID: "if-1", VM: &provision.InterfaceVM{ID: openLeftVM, Name: "web"}, SecurityGroups: groups},
 		{ID: "if-2", VM: &provision.InterfaceVM{ID: "0000a1a1-0000-4000-8000-000000000002", Name: "db"}, SecurityGroups: groups},
@@ -48,7 +51,7 @@ func (c *openLeftCloud) ListInterfaces(context.Context, string) ([]*provision.In
 }
 
 func (c *openLeftCloud) ListSecurityGroups(context.Context, string) ([]*provision.SecurityGroup, error) {
-	return []*provision.SecurityGroup{{ID: "sg-1", Name: c.groupName(), Default: true}}, nil
+	return []*provision.SecurityGroup{{ID: openLeftSG, Name: c.groupName(), Default: true}}, nil
 }
 
 func (c *openLeftCloud) ListSecurityGroupRules(context.Context, string) ([]*provision.SGRule, error) {

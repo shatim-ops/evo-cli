@@ -239,8 +239,8 @@ func TestTreeArgs(t *testing.T) {
 		t.Errorf("helm: %v", got)
 	}
 	got = parse("s3", "bucket-create", "b1", "--s3-region", "ru-central-1")
-	if got["region"] != "ru-central-1" {
-		t.Errorf("s3 region rename: %v", got)
+	if got["s3_region"] != "ru-central-1" {
+		t.Errorf("s3 region flag: %v", got)
 	}
 	if got := parse("vpc", "fip-release"); len(got) != 0 {
 		t.Errorf("optional positional: %v", got)
@@ -506,7 +506,7 @@ func TestRenderAnswer_RussianTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(buf.String(), "\n")
-	if h := strings.Join(strings.Fields(lines[0]), " "); h != "Имя vCPU Доля vCPU RAM, ГБ GPU Spot ≈ руб./мес Бесплатный уровень" {
+	if h := strings.Join(strings.Fields(lines[0]), " "); h != "Имя vCPU Доля vCPU RAM, ГБ GPU Spot ≈ руб./мес Бесплатный уровень Зоны" {
 		t.Errorf("header: %q", h)
 	}
 	if r := strings.Fields(lines[1]); strings.Join(r, " ") != "gen-1-1 1 1 512.3 нет" {

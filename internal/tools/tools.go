@@ -67,25 +67,23 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name: "provision",
-			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public floating IP unless no_public_ip. " +
-				"evo fills SSH key, VM name, login and password. Supply other required image_metadata from image_get.fields_required. " +
-				"Refuses missing image or region (see 'missing'), inaccessible image or missing field. " +
-				"Returns ssh or access_file for the owner, and state_dir (key, state). For HTTP SSH, provide your public key.",
+			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public IP. " +
+				"Returns ssh/access_file for the owner, state_dir (key, state).",
 			InputSchema: objSchema(map[string]any{
-				"name":       strProp("VM name."),
-				"flavor":     strProp("Flavor name or UUID. Default: smallest lowcost, not free-tier."),
-				"region":     strProp("Zone name or UUID. Default: the server's CLOUDRU_REGION."),
-				"project_id": strProp("Project UUID."),
-				"image":      strProp("Boot image name or UUID, e.g. 'Ubuntu-24.04'. Not with image_id."),
-				"image_id":   strProp("Image UUID."),
+				"name":       strProp("Name"),
+				"flavor":     strProp("smallest lowcost, not free-tier"),
+				"region":     strProp("Zone"),
+				"project_id": strProp("ID"),
+				"image":      strProp("Image"),
+				"image_id":   strProp("UUID"),
 				"image_metadata": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"},
-					"description": "Image metadata fields by name; they override evo's. An undeclared field is refused."},
+					"description": "Fields"},
 				"ports": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
-					"description": "Inbound ports to open from cidr, e.g. [\"80\", \"53/udp\"] (tcp by default), in the zone's shared security group; destroy deletes the rules evo created."},
-				"cidr":         cidrProp(portsCidrDesc),
-				"disk_size":    atLeast(0, intProp("Boot disk, GB (default 10 or the image's min_disk).")),
-				"subnet_id":    strProp("Subnet UUID or name (default: zone's)."),
-				"no_public_ip": boolProp("Private VM, no floating IP."),
+					"description": "Ports"},
+				"cidr":         cidrProp("Default 0.0.0.0/0 (internet, SG)"),
+				"disk_size":    atLeast(0, intProp("GB")),
+				"subnet_id":    strProp("UUID or name"),
+				"no_public_ip": boolProp("Private VM, no public IP."),
 				"confirmed":    confirmedProp(),
 				"wait":         boolProp(waitDesc),
 				continuedVMArg: uuidProp(continuedVMDesc),
@@ -240,7 +238,7 @@ func (s *Registry) registerTools() {
 			Description: "Get one VM image by name, display name or UUID (exact name, exact display_name, then a unique substring; several matches: USAGE with candidates[]). Returns the image, ready and zones_ready, fields[] — each image_metadata field with filled_by: evo (SSH key, VM name, login, random password), default, user (mandatory, evo cannot fill it) or none — and create{cli, tool, args}. An image the project cannot use: available_in_project=false, a note, no create. The icon and the cloud-init user_data_template only with full=true. Read-only. Also polls an image build until ready=true.",
 			InputSchema: objSchema(map[string]any{
 				"image":    strProp("Image name, display name or UUID (from image_list). image or image_id is required."),
-				"image_id": strProp("Image UUID (from image_list); 'image' takes a name as well."),
+				"image_id": uuidProp("Image UUID (from image_list); 'image' takes a name as well."),
 				"full":     boolProp("Also return the SVG icon and the cloud-init user_data_template (large)."),
 			}),
 		},
@@ -254,27 +252,27 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "deploy_plan",
-			Description: "Read-only VM plan: flavor, image, zone, disk, network, SSH, monthly cost and plan_id (cost.source: the Cloud.ru price API, else a rate-card estimate; an image license is never included). auto mode: pass the product's cpu/ram_gb/disk_gb, defaults fill the rest; manual: flavor, zone, image, disk_type. Show the plan and its cost to the person, then deploy_apply with the plan_id.",
+			Description: "Read-only VM plan: size, image, zone, disk, cost (no license), plan_id. Show the person, then deploy_apply.",
 			InputSchema: objSchema(map[string]any{
-				"base_plan_id": strProp("Patch a prior plan_id with these fields, yielding a new plan_id."),
-				"product":      strProp("Product (names the VM)."),
-				"mode":         strProp("'auto' (default) or 'manual'."),
-				"cpu":          intProp("vCPUs. Auto picks the smallest fitting flavor."),
-				"ram_gb":       intProp("RAM needed, GB."),
-				"disk_gb":      intProp("Boot disk, GB (default 10)."),
-				"ports":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Ports deploy_apply opens from cidr in the zone's shared security group, e.g. [80,443]; destroy deletes the rules it created."},
-				"cidr":         cidrProp(portsCidrDesc),
-				"name":         strProp("VM name (default: <product>-<timestamp>)."),
-				"compose_file": strProp("docker-compose.yml of a compose deploy (sets compose_required); with it an Astra Linux, Alt or RED OS image is refused: no Docker for them."),
-				"external_ip":  boolProp("Public floating IP (default true)."),
-				"flavor":       strProp("manual: flavor name. Default: the configured flavor unless cpu/ram_gb are given, else auto-sized."),
-				"zone":         strProp("manual: zone name or UUID. Default: the configured region, else ru.AZ-2."),
-				"image":        strProp("manual: image name or UUID. Default: the configured image, else Ubuntu 24.04."),
-				"disk_type":    strProp("manual: disk type name, e.g. 'SSD'."),
-				"login":        strProp("VM login (default user1)."),
-				"ssh_key":      strProp("SSH public key. Omitted: evo's deploy key of the directory (.evo/id_ed25519.pub), so the agent can SSH in; add the person's key afterwards."),
+				"base_plan_id": strProp("Patch plan_id."),
+				"product":      strProp("Product."),
+				"mode":         strProp("auto or manual."),
+				"cpu":          intProp("vCPUs."),
+				"ram_gb":       intProp("RAM GB."),
+				"disk_gb":      intProp("Disk GB (10)."),
+				"ports":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Ports."},
+				"cidr":         cidrProp("Default 0.0.0.0/0 (internet, shared SG)."),
+				"name":         strProp("VM name."),
+				"compose_file": strProp("Compose (Ubuntu/Deb)."),
+				"external_ip":  boolProp("Public IP."),
+				"flavor":       strProp("Flavor (manual)."),
+				"zone":         strProp("Zone."),
+				"image":        strProp("Image."),
+				"disk_type":    strProp("Disk type."),
+				"login":        strProp("Login."),
+				"ssh_key":      strProp("SSH public key."),
 				"image_metadata": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"},
-					"description": "The image's mandatory metadata fields evo cannot fill (image_get: fields_required), by name; without them the plan is refused. Kept in the local plan file."},
+					"description": "Image fields."},
 			}),
 		},
 		{
@@ -346,6 +344,16 @@ func (s *Registry) registerTools() {
 			InputSchema: objSchema(nil),
 		},
 		{
+			Name:        "list_interfaces",
+			Description: "List project interfaces: IP (private for regular, public for direct_ip), floating IP, state, type, primary, vm, subnet, security groups. free is true/false/\"unknown\" (not_checked if vm omitted); check free==true in JSON. Read-only.",
+			InputSchema: objSchema(nil),
+		},
+		{
+			Name:        "interface_get",
+			Description: "Read one project network interface by UUID: owner VM, free (true/false/\"unknown\"; not_checked when vm is omitted; check free==true in JSON for confirmed free), subnet, IP (private for regular, public for direct_ip), floating IP, type, primary, state, security groups, allowed address pairs. Read-only.",
+			InputSchema: objSchema(map[string]any{"interface_id": withMinLength(uuidProp("Interface UUID (from list_interfaces)."))}, "interface_id"),
+		},
+		{
 			Name:        "open_ports",
 			Description: "Open inbound ports on a Cloud.ru security group (add ingress rules, tcp, from 0.0.0.0/0 by default). For web access, use e.g. 80,443. Pass the group name or UUID in 'security_group'. Skips ports already open. NOTE: security groups are shared per availability zone — opening a port affects every VM in that group; the preview says how many. A source that is the whole internet (shorter than /8) on a shared group is refused without allow_internet_on_shared_group. Each rule added is billable, price unknown.",
 			InputSchema: objSchema(map[string]any{
@@ -402,7 +410,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "k8s_get",
 			Description: "Get a Managed Kubernetes cluster by id (full details incl. status). Read-only.",
-			InputSchema: objSchema(map[string]any{"cluster_id": strProp("Cluster UUID (from k8s_list).")}, "cluster_id"),
+			InputSchema: objSchema(map[string]any{"cluster_id": withMinLength(uuidProp("Cluster UUID (from k8s_list)."))}, "cluster_id"),
 		},
 		{
 			Name:        "k8s_options",
@@ -473,7 +481,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "k8s_nodepool_get",
 			Description: "Read one node pool of Managed Kubernetes by its id: cluster (id and name), status, version, zone, scale (fixed: desired; auto: min_count, max_count), flavor, disk, subnet, security group, labels, taints, versions it can upgrade to. Read-only. Ids: k8s_nodepools.",
-			InputSchema: objSchema(map[string]any{"nodepool_id": uuidProp("Node pool UUID (from k8s_nodepools or k8s_add_nodepool).")}, "nodepool_id"),
+			InputSchema: objSchema(map[string]any{"nodepool_id": withMinLength(uuidProp("Node pool UUID (from k8s_nodepools or k8s_add_nodepool)."))}, "nodepool_id"),
 		},
 		{
 			Name:        "k8s_nodepool_scale",
@@ -582,7 +590,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "backup_get",
 			Description: "A backup by id (from backup_list): the fields of its row, its description and plan, whether its source still exists, and the source as the backup holds it (a disk: size, type, zone; a VM: flavor, disks, interfaces). Read-only.",
-			InputSchema: objSchema(map[string]any{"backup_id": uuidProp("Backup UUID (from backup_list).")}, "backup_id"),
+			InputSchema: objSchema(map[string]any{"backup_id": withMinLength(uuidProp("Backup UUID (from backup_list)."))}, "backup_id"),
 		},
 		{
 			Name:        "backup_create",
@@ -682,7 +690,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "ca_get",
 			Description: "Get a Container App by name — full details incl. status and public URL. Read-only.",
-			InputSchema: objSchema(map[string]any{"name": strProp("Container app name.")}, "name"),
+			InputSchema: objSchema(map[string]any{"name": withMinLength(strProp("Container app name."))}, "name"),
 		},
 		{
 			Name:        "ca_deploy",
@@ -824,21 +832,21 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "pg_create",
-			Description: "Create a Managed PostgreSQL cluster. Refuses a taken name. Private only. No subnet_id: prefer the main subnet of the profile's zone or, if unset, of an open zone with a project subnet (ru.AZ-2 first).",
+			Description: "Create a Managed PostgreSQL cluster. Refuses a taken name. Private. No subnet_id: prefer the main subnet of the profile's zone or, if unset, of an open zone with a project subnet (ru.AZ-2 first).",
 			InputSchema: objSchema(map[string]any{
-				"name":                  strProp("Cluster name."),
-				"version":               strProp("Version. Default: latest."),
-				"specification_id":      strProp("Spec UUID or cpu and ram."),
-				"cpu":                   intProp("vCPU, with ram: picks the spec."),
-				"ram":                   intProp("RAM GB, with cpu."),
-				"storage_gb":            atLeast(1, intProp("Disk GB (default: spec minimum).")),
-				"instances":             atLeast(1, intProp("Nodes: 1-2 standard, 1-3 business (default 1).")),
-				"subnet_id":             strProp("Subnet UUID or name; sets the zone."),
-				"initial_database":      strProp("Ownerless DB (default 'defaultdb'). Owned DB: pg_db_create."),
-				"description":           strProp("Description."),
-				"no_backup":             boolProp("Disable auto backups (default false). CANNOT be changed after creation."),
-				"backup_schedule":       strProp("CRON (default '0 3 * * 0', minimum 6h gap)."),
-				"backup_retention_days": inRange(1, 30, intProp("Retention days (default 14).")),
+				"name":                  strProp("Name."),
+				"version":               strProp("PG version."),
+				"specification_id":      strProp("Spec UUID (or cpu+ram)."),
+				"cpu":                   intProp("vCPU."),
+				"ram":                   intProp("RAM GB."),
+				"storage_gb":            atLeast(1, intProp("Disk GB.")),
+				"instances":             atLeast(1, intProp("Nodes: 1-2 std, 1-3 bus.")),
+				"subnet_id":             strProp("Subnet UUID or name."),
+				"initial_database":      strProp("DB (owned: pg_db_create)."),
+				"description":           strProp("Note."),
+				"no_backup":             boolProp("No backups; CANNOT be changed after creation."),
+				"backup_schedule":       strProp("CRON (>=6h)."),
+				"backup_retention_days": inRange(1, 30, intProp("Days (14).")),
 				"confirmed":             confirmedProp(),
 			}, "name"),
 		},
@@ -868,7 +876,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "kafka_get",
 			Description: "Get a Managed Kafka cluster by id (status, kafka_hosts, brokers, version). Read-only.",
-			InputSchema: objSchema(map[string]any{"cluster_id": uuidProp("Cluster UUID (from kafka_list). Required.")}, "cluster_id"),
+			InputSchema: objSchema(map[string]any{"cluster_id": withMinLength(uuidProp("Cluster UUID (from kafka_list). Required."))}, "cluster_id"),
 		},
 		{
 			Name:        "kafka_versions",
@@ -922,7 +930,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "redis_get",
 			Description: "Get a Managed Redis cluster by id (status, redis_hosts, type, shards, replicas). Read-only.",
-			InputSchema: objSchema(map[string]any{"cluster_id": uuidProp("Cluster UUID (from redis_list). Required.")}, "cluster_id"),
+			InputSchema: objSchema(map[string]any{"cluster_id": withMinLength(uuidProp("Cluster UUID (from redis_list). Required."))}, "cluster_id"),
 		},
 		{
 			Name:        "redis_versions",
@@ -1047,7 +1055,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "lb_get",
 			Description: "Get full details of one load balancer by id (from lb_list): rules, listeners, addresses, AZs, status. Read-only.",
-			InputSchema: objSchema(map[string]any{"id": strProp("Load balancer UUID (from lb_list). Required.")}, "id"),
+			InputSchema: objSchema(map[string]any{"id": withMinLength(uuidProp("Load balancer UUID (from lb_list). Required."))}, "id"),
 		},
 		{
 			Name:        "lb_operation",
@@ -1062,7 +1070,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "tg_get",
 			Description: "Get details of one target group by id (from tg_list): member VMs, vpc, status. Read-only.",
-			InputSchema: objSchema(map[string]any{"id": strProp("Target group UUID (from tg_list). Required.")}, "id"),
+			InputSchema: objSchema(map[string]any{"id": withMinLength(uuidProp("Target group UUID (from tg_list). Required."))}, "id"),
 		},
 		{
 			Name:        "tg_create",
@@ -1109,7 +1117,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "vpc_get",
 			Description: "Get full details of one VPC by id (from vpc_list). Read-only.",
-			InputSchema: objSchema(map[string]any{"id": uuidProp("VPC UUID (from vpc_list). Required.")}, "id"),
+			InputSchema: objSchema(map[string]any{"id": withMinLength(uuidProp("VPC UUID (from vpc_list). Required."))}, "id"),
 		},
 		{
 			Name:        "vpc_create",
@@ -1172,7 +1180,7 @@ func (s *Registry) registerTools() {
 			Name:        "dns_zone_get",
 			Description: "Get full details of one DNS zone by id (from dns_zones). Read-only.",
 			InputSchema: objSchema(map[string]any{
-				"id":   strProp("Zone UUID (from dns_zones). Required."),
+				"id":   withMinLength(uuidProp("Zone UUID (from dns_zones). Required.")),
 				"type": enumProp("Zone visibility. Optional: evo finds it by the id.", "public", "private"),
 			}, "id"),
 		},
@@ -1224,7 +1232,7 @@ func (s *Registry) registerTools() {
 			Name:        "dns_record_get",
 			Description: "Get one DNS record by id (from dns_records). Read-only.",
 			InputSchema: objSchema(map[string]any{
-				"record_id": strProp("Record UUID (from dns_records). Required."),
+				"record_id": withMinLength(uuidProp("Record UUID (from dns_records). Required.")),
 				"type":      enumProp("Zone visibility. Optional: evo finds it by the id.", "public", "private"),
 			}, "record_id"),
 		},
@@ -1260,7 +1268,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "secret_get",
 			Description: "Get one secret's metadata by path (from secret_list): folder, labels, versions, KMS key. Read-only — does NOT return the value.",
-			InputSchema: objSchema(map[string]any{"path": strProp("Secret path (folder/name, from secret_list). Required.")}, "path"),
+			InputSchema: objSchema(map[string]any{"path": withMinLength(strProp("Secret path (folder/name, from secret_list). Required."))}, "path"),
 		},
 		{
 			Name:        "secret_value",
@@ -1308,7 +1316,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "ar_get",
 			Description: "Get full details of one Artifact Registry registry by id (from ar_list). Read-only.",
-			InputSchema: objSchema(map[string]any{"id": strProp("Registry UUID (from ar_list). Required.")}, "id"),
+			InputSchema: objSchema(map[string]any{"id": withMinLength(uuidProp("Registry UUID (from ar_list). Required."))}, "id"),
 		},
 		{
 			Name:        "ar_create",
@@ -1398,7 +1406,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "cert_get",
 			Description: "Get one certificate by id (metadata, primary version, expiry, status). Read-only.",
-			InputSchema: objSchema(map[string]any{"id": strProp("Certificate id. Required.")}, "id"),
+			InputSchema: objSchema(map[string]any{"id": withMinLength(uuidProp("Certificate id. Required."))}, "id"),
 		},
 		{
 			Name:        "cert_issue_le",
@@ -1508,7 +1516,7 @@ func (s *Registry) registerTools() {
 			Description: "Create an Object Storage (S3) bucket. Use this when a bucket doesn't exist yet (s3_put needs an existing bucket). A bucket you already own answers already_exists with no question: this call did not create it.",
 			InputSchema: objSchema(map[string]any{
 				"bucket":    strProp("New bucket name: 3-63 lowercase letters, digits, dots and hyphens, unique within the tenant. Required."),
-				"region":    strProp("Region: only ru-central-1 is accepted (the API answers 'unexpected region' otherwise). Optional; default: the configured S3 region."),
+				"s3_region": strProp("S3 region: only ru-central-1 is accepted (the API answers 'unexpected region' otherwise). Optional; default: the configured S3 region."),
 				"confirmed": confirmedProp(),
 			}, "bucket"),
 		},
@@ -1582,6 +1590,8 @@ func (s *Registry) registerTools() {
 		"list_subnets":         s.handleListSubnets,
 		"list_security_groups": s.handleListSecurityGroups,
 		"list_floating_ips":    s.handleListFloatingIPs,
+		"list_interfaces":      s.handleListInterfaces,
+		"interface_get":        s.handleInterfaceGet,
 		"release_floating_ip":  s.gated("release_floating_ip", s.planReleaseFloatingIP),
 		"open_ports":           s.gated("open_ports", s.planOpenPorts),
 		"close_ports":          s.gated("close_ports", s.planClosePorts),
@@ -1803,6 +1813,11 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			eng.Printer = logAndProgress(ctx, &buf)
 
 			force, _ := args["force"].(bool)
+			if eng.DeployUpdateOf(force) == nil {
+				if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+					return s.deployRefusal(eng, err, nil), true
+				}
+			}
 			var deployment engine.DeployResult
 			opts := engine.DeployOptions{Result: &deployment,
 				ComposeFile:    eng.Config.ComposeFile,
@@ -2057,6 +2072,9 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 	}
 	// The VM deploy would create, with the reads of provision's preview
 	// (spec REQ-7).
+	if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+		return "", err
+	}
 	answer["update"] = false
 	p, err := eng.DeployPreview(ctx, stringArg(args, "cidr"))
 	if err != nil {
@@ -2228,6 +2246,9 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		fields["missing"] = missing
 		return answered(errAnswer(err, fields), true), nil
 	}
+	if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+		return nil, err
+	}
 	noPublicIP, _ := args["no_public_ip"].(bool)
 	// The configuration names the project, the zone and the image; the
 	// reads of the preview (flavor, zone and image names, the subnet and
@@ -2379,6 +2400,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	// The image with its metadata fields: image_id by UUID, image by name
 	// (images.Resolve: ambiguous is USAGE with the candidates, none is
 	// NOT_FOUND).
+	if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
+		return errResult(err), true
+	}
 	imgDetail, err := eng.BootImage(ctx, projectID)
 	if err != nil {
 		return errResult(err), true
@@ -2481,11 +2505,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	if subnet != nil {
 		gateway = subnet.DefaultGateway
 		if subnet.NoDNS() {
-			netWarnings = append(netWarnings, i18n.Tf(
-				"subnet %s has no DNS servers: the VM will not resolve names — Docker and images will not download; add a DNS server to the subnet in the Cloud.ru console",
-				"в подсети %s не указаны DNS-серверы: ВМ не будет разрешать имена — Docker и образы не скачаются; добавьте DNS-сервер в настройках подсети в консоли Cloud.ru",
-				quoteCloud(subnet.Name),
-			))
+			netWarnings = append(netWarnings, provision.SubnetNoDNSWarning(subnet.Name))
 		}
 	}
 	// The zone's default group (provision.PickSecurityGroup, as deploy).
@@ -3688,10 +3708,17 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// (engine.OpenLeft): the groups its records here name, else those of
 	// its interfaces.
 	var groupIDs []string
+	seenGroups := map[string]bool{}
 	if readErr == nil {
 		for _, d := range sf.Deployments {
-			if d.VMID == target.ID && d.SecurityGroupID != "" && !slices.Contains(groupIDs, d.SecurityGroupID) {
-				groupIDs = append(groupIDs, d.SecurityGroupID)
+			if strings.EqualFold(strings.TrimSpace(d.VMID), strings.TrimSpace(target.ID)) {
+				if gid := strings.TrimSpace(d.SecurityGroupID); gid != "" {
+					key := strings.ToLower(gid)
+					if !seenGroups[key] {
+						seenGroups[key] = true
+						groupIDs = append(groupIDs, gid)
+					}
+				}
 			}
 		}
 	}
@@ -3809,11 +3836,11 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				waitCtx, cancel = context.WithTimeout(ctx, left)
 				defer cancel()
 			}
-			if waitCtx.Err() != nil || !eng.WaitVMGone(waitCtx, target.ID) {
+			if gone, lastStatus := eng.WaitVMGone(waitCtx, target.ID); !gone {
 				if callerErr(ctx) == nil && waitCtx.Err() != nil {
 					// The budget ended the wait, not the cloud: the VM is
 					// being deleted, the repeat waits for it again.
-					return destroyDeleting(ctx, eng, statePath, projectID, target, &fipRec, releaseIP && hasFIP, args), false
+					return destroyDeleting(ctx, eng, statePath, projectID, target, lastStatus, &fipRec, releaseIP && hasFIP, args), false
 				}
 				// The delete was accepted, but the VM is still listed: its
 				// floating IP stays attached and its ports may still serve.
@@ -4285,19 +4312,22 @@ func (s *Registry) destroyUnconfirmed(ctx context.Context, statePath, projectID 
 // is being deleted, its floating IP and record stay (markDestroying), and
 // the next step is the same call, which waits for it and then releases the
 // rest.
-func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP bool, args map[string]any) string {
+func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, projectID string, target *provision.VM, vmStatus string, fipRec *state.DeploymentRecord, keepFIP bool, args map[string]any) string {
 	_, stateErr := markDestroying(statePath, projectID, target, fipRec, keepFIP)
-	vmStatus := firstNonEmptyStr(target.Status, "deleting")
-	if ctx.Err() == nil {
+	// The preview predates DELETE. Prefer a state observed since acceptance.
+	if vmStatus == "" && ctx.Err() == nil {
 		readCtx, cancel := callCtx(ctx)
 		defer cancel()
 		if readCtx.Err() == nil {
-			if vm, err := eng.Cloud.GetVM(readCtx, target.ID); err == nil && vm.Status != "" {
+			if vm, err := eng.Cloud.GetVM(readCtx, target.ID); err == nil && vm != nil {
 				vmStatus = vm.Status
 			}
 		}
 	}
-	out := map[string]any{"status": "deleting", "vm_id": target.ID, "name": target.Name, "vm_status": vmStatus, "cleanup_pending": true,
+	if vmStatus != "" {
+		vmStatus = provision.SafeVMStatus(vmStatus)
+	}
+	out := map[string]any{"status": "deleting", "vm_id": target.ID, "name": target.Name, "vm_status": firstNonEmptyStr(vmStatus, "deleting"), "cleanup_pending": true,
 		"next": i18n.Tf("Cloud.ru is deleting VM %q. The VM is billed until it is gone.", "Cloud.ru удаляет ВМ %q. Пока ВМ существует, она оплачивается.", target.ID) + " " + i18n.T("Use the same destroy call in next_args to continue waiting.", "Продолжите ожидание тем же вызовом destroy с параметрами из next_args.")}
 
 	if fipRec.FloatingIPID != "" {
@@ -4644,7 +4674,7 @@ const deleteWaitDesc = "false: answer deleting at once. Default: wait up to ~45 
 // waitDesc is the wait argument of a tool that waits for what it creates
 // (D69): over MCP the call answers within MCPCallBudget, in the CLI it
 // waits until the work ends.
-const waitDesc = "Omitted: MCP answers within ~45 s (status creating), the CLI waits for the VM. false: answer once the cloud took the create. true: wait until it runs (raise the client's tool timeout)."
+const waitDesc = "Omitted: MCP ~45s (creating), CLI waits; false: creating; true: wait for start (may time out)."
 
 const confirmedDesc = "Omit for the preview; true only after the person approved it."
 

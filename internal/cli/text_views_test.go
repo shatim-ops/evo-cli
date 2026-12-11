@@ -59,22 +59,25 @@ func TestRenderExposition(t *testing.T) {
 	if _, c, _ := findLeaf(t, "metrics", "scrape"); c.render == nil {
 		t.Fatal("metrics scrape has no text view")
 	}
-	render := func(text string) string {
+	render := func(text string) (string, string) {
 		t.Helper()
-		var buf bytes.Buffer
-		if err := renderExposition(output.NewWithWriter(&buf, output.ModePlain, false), &buf, text); err != nil {
+		var buf, errBuf bytes.Buffer
+		if err := renderExposition(output.NewWithWriters(&buf, &errBuf, output.ModePlain, false), &buf, text); err != nil {
 			t.Fatal(err)
 		}
-		return buf.String()
+		return buf.String(), errBuf.String()
 	}
-	got := render(`{"project":"p","match":"{}","format":"prometheus-text","exposition":"# TYPE cpu gauge\ncpu{vm=\"a\"} 0.5\ncpu{vm=\"b\u001b\"} 1\n"}`)
+	got, errOut := render(`{"project":"p","match":"{}","format":"prometheus-text","exposition":"# TYPE cpu gauge\ncpu{vm=\"a\"} 0.5\ncpu{vm=\"b\u001b\"} 1\n"}`)
 	if want := "# TYPE cpu gauge\ncpu{vm=\"a\"} 0.5\ncpu{vm=\"b?\"} 1\n"; got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
-	if got := render(`{"exposition":""}`); got != "No metrics.\n" {
+	if wantErr := "# project p, match {}, format prometheus-text\n"; errOut != wantErr {
+		t.Errorf("stderr got %q, want %q", errOut, wantErr)
+	}
+	if got, _ := render(`{"exposition":""}`); got != "No metrics.\n" {
 		t.Errorf("empty: %q", got)
 	}
-	if got := render(`{"error":"x"}`); got != `{"error":"x"}`+"\n" {
+	if got, _ := render(`{"error":"x"}`); got != `{"error":"x"}`+"\n" {
 		t.Errorf("not an exposition: %q", got)
 	}
 }

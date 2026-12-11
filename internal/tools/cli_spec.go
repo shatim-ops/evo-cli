@@ -92,7 +92,7 @@ var cliSpecs = map[string]CLISpec{
 	"provision":    {Group: "vm", Verb: "create", Args: []string{"name"}, Rename: map[string]string{"image_metadata": "meta", "ports": "port"}, Pairs: map[string]bool{"image_metadata": true}, Render: "vm-created"},
 	"destroy":      {Group: "vm", Verb: "delete", Args: []string{"vm_id|name"}},
 	"list_zones":   {Group: "vm", Verb: "zones"},
-	"list_flavors": {Group: "vm", Verb: "flavors", Columns: []string{"name", "vcpus", "cpu_share", "ram_gb", "gpu", "spot", "est_monthly_rub", "free_tier"}},
+	"list_flavors": {Group: "vm", Verb: "flavors", Columns: []string{"name", "vcpus", "cpu_share", "ram_gb", "gpu", "spot", "est_monthly_rub", "free_tier", "zones"}},
 
 	// image
 	"image_list": {Group: "image", Verb: "list", Args: []string{"query?"}, Render: "image-list"},
@@ -130,6 +130,8 @@ var cliSpecs = map[string]CLISpec{
 	"subnet_delete":        {Group: "vpc", Verb: "subnet-delete", Args: []string{"subnet_id|name"}},
 	"list_security_groups": {Group: "vpc", Verb: "security-groups"},
 	"list_floating_ips":    {Group: "vpc", Verb: "fips"},
+	"list_interfaces":      {Group: "vpc", Verb: "interfaces", Columns: []string{"id", "name", "ip_address", "floating_ip", "state", "type", "primary", "free", "vm_id", "subnet_id", "security_groups"}},
+	"interface_get":        {Group: "vpc", Verb: "interface-get", Args: []string{"interface_id"}},
 	"fip_attach":           {Group: "vpc", Verb: "fip-attach", Args: []string{"fip"}},
 	"release_floating_ip":  {Group: "vpc", Verb: "fip-release", Args: []string{"id?"}},
 
@@ -158,7 +160,7 @@ var cliSpecs = map[string]CLISpec{
 	"pg_list":          {Group: "pg", Verb: "list"},
 	"pg_get":           {Group: "pg", Verb: "get", Args: []string{"cluster_id"}, Omit: map[string]bool{"id": true}},
 	"pg_versions":      {Group: "pg", Verb: "versions"},
-	"pg_specs":         {Group: "pg", Verb: "specs"},
+	"pg_specs":         {Group: "pg", Verb: "specs", Columns: []string{"id", "display_name", "cpu", "memory_gb", "deployment_mode", "flavor_type", "min_storage_gb", "max_hosts"}},
 	"pg_create":        {Group: "pg", Verb: "create", Args: []string{"name"}},
 	"pg_delete":        {Group: "pg", Verb: "delete", Args: []string{"cluster_id"}, Omit: map[string]bool{"id": true}},
 	"pg_operation":     {Group: "pg", Verb: "operation", Args: []string{"operation_id"}},
@@ -177,7 +179,7 @@ var cliSpecs = map[string]CLISpec{
 	"s3_get":           {Group: "s3", Verb: "get", Args: []string{"bucket", "key"}},
 	"s3_put":           {Group: "s3", Verb: "put", Args: []string{"bucket", "key"}},
 	"s3_rm":            {Group: "s3", Verb: "rm", Args: []string{"bucket", "key"}},
-	"s3_bucket_create": {Group: "s3", Verb: "bucket-create", Args: []string{"bucket"}, Rename: map[string]string{"region": "s3-region"}},
+	"s3_bucket_create": {Group: "s3", Verb: "bucket-create", Args: []string{"bucket"}},
 	"s3_bucket_delete": {Group: "s3", Verb: "bucket-delete", Args: []string{"bucket"}},
 
 	// secret
@@ -194,7 +196,7 @@ var cliSpecs = map[string]CLISpec{
 	"dns_zone_create":   {Group: "dns", Verb: "zone-create", Args: []string{"domain"}},
 	"dns_zone_delete":   {Group: "dns", Verb: "zone-delete", Args: []string{"id"}},
 	"dns_zone_unlink":   {Group: "dns", Verb: "zone-unlink", Args: []string{"zone_id"}, Render: "dns-unlink"},
-	"dns_records":       {Group: "dns", Verb: "records", Args: []string{"zone_id"}},
+	"dns_records":       {Group: "dns", Verb: "records", Args: []string{"zone_id"}, Columns: []string{"id", "name", "type", "values", "ttl", "status"}},
 	"dns_record_get":    {Group: "dns", Verb: "record-get", Args: []string{"record_id"}},
 	"dns_record_create": {Group: "dns", Verb: "record-create", Omit: map[string]bool{"retry_confirmation": true}, Args: []string{"zone_id", "name"}},
 	"dns_record_delete": {Group: "dns", Verb: "record-delete", Args: []string{"record_id"}},
