@@ -6,7 +6,9 @@ package intent
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -156,26 +158,60 @@ func manualRecordLifecycleError(in Intent) error {
 	return nil
 }
 
-// manualOwnerMatches proves the current principal owns receipt in either by a
-// matching service account ID (evo login) or by the exact SHA-256 key
-// fingerprint and matching display mask (static API keys / env credentials).
-// Display masks alone never establish ownership.
-func manualOwnerMatches(in Intent, key *state.Maker, fingerprint string) bool {
-	if in.Key == nil || key == nil {
+// ManualOwner carries local credential evidence for manual receipt review and
+// diagnostic folding. Both KeyID and Secret are required; partial credentials
+// produce an empty ManualOwner.
+type ManualOwner struct {
+	Key         *state.Maker
+	Fingerprint string
+	AuthDigest  string
+}
+
+// ManualOwnerFromConfig derives local owner evidence from cfg, requiring a
+// complete KeyID + Secret pair so partial credentials never satisfy manual
+// review eligibility in evo intent close, PendingNotes, or evo doctor.
+func ManualOwnerFromConfig(cfg config.Config) ManualOwner {
+	if cfg.KeyID == "" || cfg.Secret == "" {
+		return ManualOwner{}
+	}
+	return ManualOwner{
+		Key:         state.NewMaker(cfg.ServiceAccountID, cfg.KeyID),
+		Fingerprint: KeyFingerprint(cfg.KeyID),
+		AuthDigest:  KeyAuthDigest(cfg.KeyID, cfg.Secret),
+	}
+}
+
+// manualOwnerMatches proves the current principal owns receipt in.
+// When a receipt records ServiceAccountID, the caller must present that exact
+// non-empty ServiceAccountID (never falling back to key fingerprint matching).
+// When a receipt has no ServiceAccountID (static API keys / env credentials),
+// the caller must match the display mask, exact KeyFingerprint, and HMAC
+// KeyAuthDigest proving possession of the paired secret.
+func manualOwnerMatches(in Intent, owner ManualOwner) bool {
+	if in.Key == nil || owner.Key == nil {
 		return false
 	}
-	if in.Key.ServiceAccountID != "" && key.ServiceAccountID != "" {
-		return in.Key.ServiceAccountID == key.ServiceAccountID
+	if in.Key.ServiceAccountID != "" {
+		return owner.Key.ServiceAccountID != "" && in.Key.ServiceAccountID == owner.Key.ServiceAccountID
 	}
-	return fingerprint != "" && in.KeyFingerprint == fingerprint && in.Key.KeyID != "" && in.Key.KeyID == key.KeyID
+	if owner.Fingerprint == "" || in.KeyFingerprint == "" || owner.AuthDigest == "" || in.KeyAuthDigest == "" {
+		return false
+	}
+	if in.Key.KeyID == "" || in.Key.KeyID != owner.Key.KeyID {
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(in.KeyFingerprint), []byte(owner.Fingerprint)) != 1 {
+		return false
+	}
+	return hmac.Equal([]byte(in.KeyAuthDigest), []byte(owner.AuthDigest))
 }
 
 // Eligible returns an error if the known owner, project or lifecycle does not
 // allow a human to dismiss this receipt. Tool-specific scope is checked by the caller.
-func (s *ManualSnapshot) Eligible(key *state.Maker, fingerprint, project string) error {
+func (s *ManualSnapshot) Eligible(owner ManualOwner, project string) error {
 	in := s.Record
 	canonProject := projectscope.Canonical(project)
-	if !manualOwnerMatches(in, key, fingerprint) || canonProject == "" || projectscope.Canonical(in.ProjectID) != canonProject {
+	if !manualOwnerMatches(in, owner) || canonProject == "" || projectscope.Canonical(in.ProjectID) != canonProject {
 		return manualError("Cannot verify the owner and project of this receipt.", "Не удалось подтвердить владельца и проект квитанции.")
 	}
 	if in.InFlight() {

@@ -25,6 +25,7 @@ func TestPendingNotes_ManualReviewSummaryCount(t *testing.T) {
 		Profile:          "default",
 		ProjectID:        "11111111-1111-1111-1111-111111111111",
 		KeyID:            "test-key-id-1234",
+		Secret:           "test-secret-1234",
 		ServiceAccountID: "receipt-account",
 	}
 	eng := &engine.Engine{Config: cfg, StateDir: root}
@@ -57,7 +58,7 @@ func TestPendingNotes_ManualReviewSummaryCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer snap.Close()
-	if err := snap.Eligible(eng.Maker(), intent.KeyFingerprint(cfg.KeyID), cfg.ProjectID); err != nil {
+	if err := snap.Eligible(intent.ManualOwnerFromConfig(cfg), cfg.ProjectID); err != nil {
 		t.Fatal(err)
 	}
 	if err := snap.Apply(load); err != nil {
@@ -103,6 +104,32 @@ func TestPendingNotes_ManualReviewSummaryCount(t *testing.T) {
 	if strings.Contains(joined, closedRec.ID) || strings.Contains(joined, closedRec.Name) {
 		t.Errorf("D121: open+closed PendingNotes leaked closed receipt: %q", joined)
 	}
+
+	// Incomplete credentials (missing Secret or KeyID) must NOT collapse the closed receipt into the summary counter.
+	for _, tc := range []struct {
+		name   string
+		keyID  string
+		secret string
+	}{
+		{"key only without secret", cfg.KeyID, ""},
+		{"secret only without key", "", cfg.Secret},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			halfCfg := cfg
+			halfCfg.KeyID = tc.keyID
+			halfCfg.Secret = tc.secret
+			halfEng := &engine.Engine{Config: halfCfg, StateDir: root}
+			halfReg := New(func(map[string]any) (*engine.Engine, error) { return halfEng, nil })
+			halfReg.SetStateDir(root)
+			i18n.SetLang(i18n.EN)
+			defer i18n.SetLang(orig)
+			notes := halfReg.PendingNotes(root)
+			all := strings.Join(notes, "\n")
+			if len(notes) != 2 || !strings.Contains(all, closedRec.Name) || !strings.Contains(all, openRec.Name) || strings.Contains(all, "closed manually:") {
+				t.Fatalf("%s: PendingNotes = %q, want both receipts visible without summary", tc.name, notes)
+			}
+		})
+	}
 }
 
 func TestPendingNotes_ManualReviewSummaryCount_StaticKey(t *testing.T) {
@@ -112,6 +139,7 @@ func TestPendingNotes_ManualReviewSummaryCount_StaticKey(t *testing.T) {
 		Profile:   "default",
 		ProjectID: "11111111-1111-1111-1111-111111111111",
 		KeyID:     "abcd1111ef01",
+		Secret:    "static-secret-1111",
 	}
 	eng := &engine.Engine{Config: cfg, StateDir: root}
 	r := New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
@@ -122,6 +150,7 @@ func TestPendingNotes_ManualReviewSummaryCount_StaticKey(t *testing.T) {
 		Surface: "cli", Counts: true, Ended: true, Sent: true,
 		Key:            eng.Maker(),
 		KeyFingerprint: intent.KeyFingerprint(cfg.KeyID),
+		KeyAuthDigest:  intent.KeyAuthDigest(cfg.KeyID, cfg.Secret),
 		ProjectID:      cfg.ProjectID,
 	})
 	if err != nil {
@@ -133,7 +162,7 @@ func TestPendingNotes_ManualReviewSummaryCount_StaticKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer snap.Close()
-	if err := snap.Eligible(eng.Maker(), intent.KeyFingerprint(cfg.KeyID), cfg.ProjectID); err != nil {
+	if err := snap.Eligible(intent.ManualOwnerFromConfig(cfg), cfg.ProjectID); err != nil {
 		t.Fatalf("static-key receipt must be eligible: %v", err)
 	}
 	if err := snap.Apply(load); err != nil {
@@ -144,18 +173,33 @@ func TestPendingNotes_ManualReviewSummaryCount_StaticKey(t *testing.T) {
 	i18n.SetLang(i18n.EN)
 	defer i18n.SetLang(orig)
 
-	// Same static key sees the manual close summary instead of the closed receipt.
+	// Same static key + secret sees the manual close summary instead of the closed receipt.
 	if got := r.PendingNotes(root); len(got) != 1 || got[0] != "closed manually: 1 (cloud outcome unknown)" {
 		t.Fatalf("same static key PendingNotes = %q, want summary only", got)
 	}
 
-	// Another static key sharing the same display mask must still see the open receipt, not hide it.
-	otherCfg := cfg
-	otherCfg.KeyID = "abcd2222ef01"
-	otherEng := &engine.Engine{Config: otherCfg, StateDir: root}
-	otherReg := New(func(map[string]any) (*engine.Engine, error) { return otherEng, nil })
-	otherReg.SetStateDir(root)
-	if got := otherReg.PendingNotes(root); len(got) != 1 || !strings.Contains(got[0], rec.Name) || strings.Contains(got[0], "closed manually:") {
-		t.Fatalf("other static key PendingNotes = %q, want visible receipt %q", got, rec.Name)
+	// Another key sharing the same mask, a wrong secret for the same key ID, or an
+	// incomplete pair must keep the receipt visible rather than collapsing it.
+	for _, tc := range []struct {
+		name   string
+		keyID  string
+		secret string
+	}{
+		{"different key same mask", "abcd2222ef01", cfg.Secret},
+		{"same key wrong secret", cfg.KeyID, "wrong-secret-9999"},
+		{"key only without secret", cfg.KeyID, ""},
+		{"secret only without key", "", cfg.Secret},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			otherCfg := cfg
+			otherCfg.KeyID = tc.keyID
+			otherCfg.Secret = tc.secret
+			otherEng := &engine.Engine{Config: otherCfg, StateDir: root}
+			otherReg := New(func(map[string]any) (*engine.Engine, error) { return otherEng, nil })
+			otherReg.SetStateDir(root)
+			if got := otherReg.PendingNotes(root); len(got) != 1 || !strings.Contains(got[0], rec.Name) || strings.Contains(got[0], "closed manually:") {
+				t.Fatalf("%s: PendingNotes = %q, want visible receipt %q", tc.name, got, rec.Name)
+			}
+		})
 	}
 }

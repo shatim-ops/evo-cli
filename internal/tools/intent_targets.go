@@ -283,12 +283,16 @@ func manualReviewClosed(root string, in intent.Intent, eng *engine.Engine) bool 
 	if eng == nil || !intent.HasManualDecisions() || CheckManualIntentScope(in, eng.Config) != nil {
 		return false
 	}
+	owner := intent.ManualOwnerFromConfig(eng.Config)
+	if owner.Key == nil {
+		return false
+	}
 	snap, err := intent.PreviewManual(root, in.ID, eng.Config.Profile)
 	if err != nil {
 		return false
 	}
 	defer snap.Close()
-	if !sameReceiptDirectory(in.Dir, snap.Record.Dir) || snap.Eligible(eng.Maker(), makerFingerprint(eng), eng.Config.ProjectID) != nil {
+	if !sameReceiptDirectory(in.Dir, snap.Record.Dir) || snap.Eligible(owner, eng.Config.ProjectID) != nil {
 		return false
 	}
 	closed, err := snap.Marked()

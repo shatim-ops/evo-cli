@@ -18,6 +18,7 @@
 package intent
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -106,6 +107,9 @@ type Intent struct {
 	Key *state.Maker `json:"key,omitempty"`
 	// KeyFingerprint identifies a raw access key for local recovery when no service account ID is available.
 	KeyFingerprint string `json:"key_fingerprint,omitempty"`
+	// KeyAuthDigest proves possession of the paired access key secret for local
+	// manual receipt review without storing raw credentials on disk.
+	KeyAuthDigest string `json:"key_auth_digest,omitempty"`
 	// Evidence retained when a network create was accepted but its progress
 	// receipt could not be saved or the call was interrupted after acceptance.
 	AcceptedID        string `json:"accepted_id,omitempty"`
@@ -210,6 +214,19 @@ func KeyFingerprint(keyID string) string {
 	}
 	sum := sha256.Sum256([]byte(keyID))
 	return hex.EncodeToString(sum[:])
+}
+
+// KeyAuthDigest returns an HMAC-SHA256 digest proving possession of both keyID
+// and secret for local manual receipt review. It returns "" when either value
+// is empty.
+func KeyAuthDigest(keyID, secret string) string {
+	if keyID == "" || secret == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("evo-intent-owner-v1:"))
+	mac.Write([]byte(keyID))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 // SameMaker proves the same principal from an account ID or a complete key

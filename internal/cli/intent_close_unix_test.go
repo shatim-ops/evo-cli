@@ -173,6 +173,8 @@ func TestIntentCloseUnixTerminal(t *testing.T) {
 	const prompt = "Enter the full receipt ID:"
 	const warning = "This closes local review only. The cloud outcome is unknown."
 	const refusal = "Closing a receipt requires a new confirmation in a local terminal."
+	const mismatchEN = "The entered ID did not match the full receipt ID. Local review was not closed."
+	const mismatchRU = "Введённый ID не совпал с полным ID квитанции. Локальный разбор не закрыт."
 	checkReceipt := func(t *testing.T, want int) {
 		t.Helper()
 		after, err := os.ReadFile(path)
@@ -222,12 +224,69 @@ func TestIntentCloseUnixTerminal(t *testing.T) {
 				input = rec.ID[:8]
 			}
 			code, transcript := runIntentClosePTY(t, line, input, tc.name)
-			if code != 3 || !strings.Contains(transcript, refusal) || strings.Contains(transcript, prompt) != (tc.name == "wrong ID") {
+			wantMsg := refusal
+			if tc.name == "wrong ID" {
+				wantMsg = mismatchEN
+			}
+			if code != 3 || !strings.Contains(transcript, wantMsg) || strings.Contains(transcript, prompt) != (tc.name == "wrong ID") {
 				t.Fatalf("D121: exit %d: %q", code, transcript)
+			}
+			if tc.name == "wrong ID" && strings.Contains(transcript, refusal) {
+				t.Fatalf("D121: wrong ID in TTY must not print terminal-required refusal: %q", transcript)
 			}
 			checkReceipt(t, 0)
 		})
 	}
+	t.Run("wrong ID localized in real PTY", func(t *testing.T) {
+		for _, tc := range []struct {
+			lang       string
+			promptText string
+			want       string
+			forbidden  string
+		}{
+			{i18n.RU, "Введите полный ID квитанции:", mismatchRU, "новое подтверждение в локальном терминале"},
+			{i18n.EN, prompt, mismatchEN, refusal},
+		} {
+			t.Run(tc.lang, func(t *testing.T) {
+				t.Setenv("EVO_LANG", tc.lang)
+				orig := i18n.Lang()
+				i18n.SetLang(tc.lang)
+				defer i18n.SetLang(orig)
+				code, transcript := runIntentClosePTYWith(t, args, ptyRunOptions{
+					terminal:      "same terminal",
+					waitForPrompt: []string{tc.promptText},
+					afterPrompt:   rec.ID[:8] + "\n",
+				})
+				if code != clerrors.ExitConfirmationRequired || !strings.Contains(transcript, tc.want) || strings.Contains(transcript, tc.forbidden) {
+					t.Fatalf("D121: %s wrong ID exit=%d transcript=%q", tc.lang, code, transcript)
+				}
+				checkReceipt(t, 0)
+			})
+		}
+	})
+	t.Run("cross-mode login receipt refused with exact same env key", func(t *testing.T) {
+		loginRec, err := intent.Open(intent.Dir(root), intent.Intent{
+			Tool: "redis_create", Name: "login-only-target", StartedAt: time.Now(),
+			Surface: "cli", Counts: true, Ended: true, Sent: true,
+			Key:            key,
+			KeyFingerprint: intent.KeyFingerprint(fakeKeyID),
+			KeyAuthDigest:  intent.KeyAuthDigest(fakeKeyID, fakeSecret),
+			ProjectID:      pvProject,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(filepath.Join(loginRec.Dir, loginRec.ID+".json")) })
+		t.Setenv("CLOUDRU_KEY_ID", fakeKeyID)
+		t.Setenv("CLOUDRU_SECRET", fakeSecret)
+		code, transcript := runIntentClosePTY(t, []string{"intent", "close", loginRec.ID}, loginRec.ID, "same terminal")
+		if code != 1 || !strings.Contains(transcript, "Cannot verify the owner and project") || strings.Contains(transcript, prompt) {
+			t.Fatalf("D121: cross-mode login receipt with env key exit=%d transcript=%q", code, transcript)
+		}
+		if files, err := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*", "decision.json")); err != nil || len(files) != 0 {
+			t.Fatalf("D121: decision created for cross-mode refusal: %v (err=%v)", files, err)
+		}
+	})
 	t.Run("pre-buffered full ID before preview rejected", func(t *testing.T) {
 		code, transcript := runIntentClosePTYWith(t, args, ptyRunOptions{
 			terminal:    "same terminal",
@@ -245,7 +304,7 @@ func TestIntentCloseUnixTerminal(t *testing.T) {
 			waitForPrompt: []string{prompt},
 			afterPrompt:   "\n",
 		})
-		if code != clerrors.ExitConfirmationRequired || !strings.Contains(transcript, refusal) {
+		if code != clerrors.ExitConfirmationRequired || !strings.Contains(transcript, mismatchEN) {
 			t.Fatalf("D121: pre-buffered partial ID exit=%d, want %d: %q", code, clerrors.ExitConfirmationRequired, transcript)
 		}
 		checkReceipt(t, 0)
@@ -782,12 +841,24 @@ func TestIntentCloseUnix_VPCCreateEnvKeyEndToEnd(t *testing.T) {
 	if rec.KeyFingerprint != intent.KeyFingerprint(envKeyID) {
 		t.Fatalf("KeyFingerprint = %q, want %q", rec.KeyFingerprint, intent.KeyFingerprint(envKeyID))
 	}
+	if rec.KeyAuthDigest != intent.KeyAuthDigest(envKeyID, envSecret) {
+		t.Fatalf("KeyAuthDigest = %q, want %q", rec.KeyAuthDigest, intent.KeyAuthDigest(envKeyID, envSecret))
+	}
 
 	path := filepath.Join(rec.Dir, rec.ID+".json")
 	original, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	assertNoRawCredentials := func(t *testing.T, label, text string) {
+		t.Helper()
+		for _, raw := range []string{envKeyID, envSecret, sameMaskKeyID, otherKeyID, otherSecret} {
+			if strings.Contains(text, raw) {
+				t.Fatalf("%s leaked raw credential %q", label, raw)
+			}
+		}
+	}
+	assertNoRawCredentials(t, "receipt file", string(original))
 	checkDecisions := func(t *testing.T, want int) {
 		t.Helper()
 		after, err := os.ReadFile(path)
@@ -798,18 +869,33 @@ func TestIntentCloseUnix_VPCCreateEnvKeyEndToEnd(t *testing.T) {
 		if err != nil || len(files) != want {
 			t.Fatalf("decision files = %v, want %d (err=%v)", files, want, err)
 		}
+		for _, f := range files {
+			rawDecision, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertNoRawCredentials(t, "decision.json", string(rawDecision))
+			rawAnchor, err := os.ReadFile(filepath.Join(filepath.Dir(f), "receipt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertNoRawCredentials(t, "decision receipt anchor", string(rawAnchor))
+		}
 	}
 
-	// Negative checks before closing: another key (including colliding mask), half key, or another project must be refused with 0 changes.
+	// Negative checks before closing: another key (including colliding mask), same key ID with a
+	// different secret, half key, or another project must be refused before preview with 0 changes.
 	for _, tc := range []struct {
 		name      string
 		keyID     string
 		secret    string
 		extraArgs []string
 	}{
+		{"same key ID with different secret", envKeyID, otherSecret, nil},
 		{"different key", otherKeyID, otherSecret, nil},
 		{"different key with same display mask", sameMaskKeyID, otherSecret, nil},
 		{"half env key without secret", envKeyID, "", nil},
+		{"half env key without key ID", "", envSecret, nil},
 		{"different project", envKeyID, envSecret, []string{"--project-id", parityVM}},
 	} {
 		t.Run("refuse "+tc.name, func(t *testing.T) {
@@ -820,8 +906,14 @@ func TestIntentCloseUnix_VPCCreateEnvKeyEndToEnd(t *testing.T) {
 			if code != 1 || !strings.Contains(transcript, ownerVerifyFail) || strings.Contains(transcript, prompt) {
 				t.Fatalf("%s: exit=%d transcript=%q", tc.name, code, transcript)
 			}
+			assertNoRawCredentials(t, "refusal transcript ("+tc.name+")", transcript)
 			checkDecisions(t, 0)
 		})
+	}
+	// After the wrong-secret close refusal, evo doctor with the original credentials still keeps the receipt open.
+	code, out, stderr := runCLI(t, "", "doctor", "--json")
+	if code != 0 || !strings.Contains(out, vpcName) || strings.Contains(out, "closed manually:") {
+		t.Fatalf("doctor before close must show pending receipt: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 
 	// Positive path: same profile and CLOUDRU_KEY_ID/CLOUDRU_SECRET closes the receipt in a real Unix PTY.
@@ -837,6 +929,7 @@ func TestIntentCloseUnix_VPCCreateEnvKeyEndToEnd(t *testing.T) {
 	if strings.Contains(transcript, `owner ""`) {
 		t.Fatalf("preview printed empty owner placeholder: %q", transcript)
 	}
+	assertNoRawCredentials(t, "close transcript", transcript)
 	checkDecisions(t, 1)
 
 	// Repeat close must report that this version is already closed locally without prompting again.
@@ -846,13 +939,33 @@ func TestIntentCloseUnix_VPCCreateEnvKeyEndToEnd(t *testing.T) {
 	}
 	checkDecisions(t, 1)
 
-	// evo doctor with the same key hides the closed receipt and prints only the manual summary counter.
-	code, out, stderr := runCLI(t, "", "doctor", "--json")
+	// evo doctor with the same key and secret hides the closed receipt and prints only the manual summary counter.
+	code, out, stderr = runCLI(t, "", "doctor", "--json")
 	if code != 0 || strings.Contains(out+stderr, vpcName) || !strings.Contains(out, "closed manually: 1 (cloud outcome unknown)") {
 		t.Fatalf("doctor with same key: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 
-	// evo doctor with a different key must NOT hide the receipt behind the original key's manual decision.
+	// evo doctor with the same key ID and a different secret must NOT hide the receipt behind the original decision.
+	t.Run("doctor with wrong secret keeps receipt visible", func(t *testing.T) {
+		t.Setenv("CLOUDRU_KEY_ID", envKeyID)
+		t.Setenv("CLOUDRU_SECRET", otherSecret)
+		code, out, stderr := runCLI(t, "", "doctor", "--json")
+		if code != 0 || !strings.Contains(out, vpcName) || strings.Contains(out, "closed manually:") {
+			t.Fatalf("doctor with wrong secret must still show pending receipt: code=%d out=%q stderr=%q", code, out, stderr)
+		}
+	})
+
+	// evo doctor with an incomplete env pair (key ID without secret) must NOT hide the receipt behind the manual decision.
+	t.Run("doctor with half key keeps receipt visible", func(t *testing.T) {
+		t.Setenv("CLOUDRU_KEY_ID", envKeyID)
+		t.Setenv("CLOUDRU_SECRET", "")
+		_, out, stderr := runCLI(t, "", "doctor", "--json")
+		if !strings.Contains(out, vpcName) || strings.Contains(out, "closed manually:") {
+			t.Fatalf("doctor with half key must still show pending receipt: out=%q stderr=%q", out, stderr)
+		}
+	})
+
+	// evo doctor with a different key sharing the same mask must NOT hide the receipt behind the original key's manual decision.
 	t.Setenv("CLOUDRU_KEY_ID", sameMaskKeyID)
 	t.Setenv("CLOUDRU_SECRET", otherSecret)
 	code, out, stderr = runCLI(t, "", "doctor", "--json")

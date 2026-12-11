@@ -129,7 +129,7 @@ func TestContract_ManualReviewPreservesHistoryAndGuards_D121(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if err = s.Eligible(eng.Maker(), intent.KeyFingerprint(cfg.KeyID), cfg.ProjectID); err != nil {
+	if err = s.Eligible(intent.ManualOwnerFromConfig(cfg), cfg.ProjectID); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.Apply(load); err != nil {

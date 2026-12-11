@@ -63,6 +63,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	if eng != nil {
 		in.Zone, in.Key = eng.Config.Region, eng.Maker()
 		in.KeyFingerprint = makerFingerprint(eng)
+		in.KeyAuthDigest = intent.KeyAuthDigest(eng.Config.KeyID, eng.Config.Secret)
 	}
 	// The surface as the journal (D46) has it: a call of the CLI carries
 	// its Caller, a call over MCP none.

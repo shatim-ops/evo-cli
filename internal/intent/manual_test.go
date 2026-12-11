@@ -42,7 +42,7 @@ func TestManualExactVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if err = s.Eligible(rec.Key, "", "project"); err != nil {
+	if err = s.Eligible(ManualOwner{Key: rec.Key}, "project"); err != nil {
 		t.Fatal(err)
 	}
 	path := s.source.Name()
@@ -318,6 +318,8 @@ func TestManualOwnerEvidence(t *testing.T) {
 		rawKeyA      = "1234aaaa5678"
 		rawKeySameMs = "1234bbbb5678" // different key sharing the same display mask 1234****5678
 		rawKeyOther  = "0000xxxx9999"
+		secretA      = "secret-aaaa-1111"
+		secretOther  = "secret-bbbb-2222"
 	)
 	maskA := config.MaskKeyID(rawKeyA)
 	if maskA != config.MaskKeyID(rawKeySameMs) {
@@ -326,43 +328,89 @@ func TestManualOwnerEvidence(t *testing.T) {
 	fpA := KeyFingerprint(rawKeyA)
 	fpSameMs := KeyFingerprint(rawKeySameMs)
 	fpOther := KeyFingerprint(rawKeyOther)
+	authA := KeyAuthDigest(rawKeyA, secretA)
+	authWrongSecret := KeyAuthDigest(rawKeyA, secretOther)
+	authSameMs := KeyAuthDigest(rawKeySameMs, secretA)
+	authOther := KeyAuthDigest(rawKeyOther, secretOther)
 
 	for _, tc := range []struct {
 		name       string
 		recSA      string
 		recKeyMask string
 		recFP      string
+		recAuth    string
 		curSA      string
 		curKeyMask string
 		curFP      string
+		curAuth    string
 		recProject string
 		curProject string
 		allowed    bool
 	}{
-		{"mask only without sa or fp refused", "", maskA, "", "", maskA, fpA, "project", "project", false},
-		{"sa on record only without fp refused", "account", maskA, "", "", maskA, fpA, "project", "project", false},
-		{"sa on current only without fp refused", "", maskA, "", "account", maskA, fpA, "project", "project", false},
-		{"different sa refused even with matching fp", "account", maskA, fpA, "other", maskA, fpA, "project", "project", false},
-		{"same sa allows rotated key", "account", maskA, fpA, "account", config.MaskKeyID(rawKeyOther), fpOther, "project", "project", true},
-		{"static key matching fp and mask allowed", "", maskA, fpA, "", maskA, fpA, "project", "project", true},
-		{"static key different key same mask refused", "", maskA, fpA, "", maskA, fpSameMs, "project", "project", false},
-		{"static key empty caller fp refused", "", maskA, fpA, "", maskA, "", "project", "project", false},
-		{"static key tampered receipt mask refused", "", config.MaskKeyID(rawKeyOther), fpA, "", maskA, fpA, "project", "project", false},
-		{"cross-mode login receipt with exact same env key allowed", "account", maskA, fpA, "", maskA, fpA, "project", "project", true},
-		{"cross-mode login receipt with different env key refused", "account", maskA, fpA, "", maskA, fpSameMs, "project", "project", false},
-		{"uuid project case folded", "", maskA, fpA, "", maskA, fpA, "00000000-0000-4000-8000-00000000AABB", "00000000-0000-4000-8000-00000000aabb", true},
-		{"different project refused", "", maskA, fpA, "", maskA, fpA, "00000000-0000-4000-8000-00000000aabb", "00000000-0000-4000-8000-00000000ccdd", false},
+		{"mask only without sa or fp refused", "", maskA, "", "", "", maskA, fpA, authA, "project", "project", false},
+		{"sa on record only without fp refused", "account", maskA, "", "", "", maskA, fpA, authA, "project", "project", false},
+		{"sa on current only without fp refused", "", maskA, "", "", "account", maskA, fpA, authA, "project", "project", false},
+		{"different sa refused even with matching fp and auth", "account", maskA, fpA, authA, "other", maskA, fpA, authA, "project", "project", false},
+		{"same sa allows rotated key", "account", maskA, fpA, authA, "account", config.MaskKeyID(rawKeyOther), fpOther, authOther, "project", "project", true},
+		{"static key matching fp mask and auth allowed", "", maskA, fpA, authA, "", maskA, fpA, authA, "project", "project", true},
+		{"static key different secret refused", "", maskA, fpA, authA, "", maskA, fpA, authWrongSecret, "project", "project", false},
+		{"static key missing receipt auth digest refused", "", maskA, fpA, "", "", maskA, fpA, authA, "project", "project", false},
+		{"static key missing caller auth digest refused", "", maskA, fpA, authA, "", maskA, fpA, "", "project", "project", false},
+		{"static key different key same mask refused", "", maskA, fpA, authA, "", maskA, fpSameMs, authSameMs, "project", "project", false},
+		{"static key empty caller fp refused", "", maskA, fpA, authA, "", maskA, "", authA, "project", "project", false},
+		{"static key tampered receipt mask refused", "", config.MaskKeyID(rawKeyOther), fpA, authA, "", maskA, fpA, authA, "project", "project", false},
+		{"cross-mode login receipt with exact same env key refused", "account", maskA, fpA, authA, "", maskA, fpA, authA, "project", "project", false},
+		{"cross-mode login receipt with different env key refused", "account", maskA, fpA, authA, "", maskA, fpSameMs, authSameMs, "project", "project", false},
+		{"uuid project case folded", "", maskA, fpA, authA, "", maskA, fpA, authA, "00000000-0000-4000-8000-00000000AABB", "00000000-0000-4000-8000-00000000aabb", true},
+		{"different project refused", "", maskA, fpA, authA, "", maskA, fpA, authA, "00000000-0000-4000-8000-00000000aabb", "00000000-0000-4000-8000-00000000ccdd", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s.Record.Key = &state.Maker{ServiceAccountID: tc.recSA, KeyID: tc.recKeyMask}
 			s.Record.KeyFingerprint = tc.recFP
+			s.Record.KeyAuthDigest = tc.recAuth
 			s.Record.ProjectID = tc.recProject
-			err := s.Eligible(&state.Maker{ServiceAccountID: tc.curSA, KeyID: tc.curKeyMask}, tc.curFP, tc.curProject)
+			owner := ManualOwner{
+				Key:         &state.Maker{ServiceAccountID: tc.curSA, KeyID: tc.curKeyMask},
+				Fingerprint: tc.curFP,
+				AuthDigest:  tc.curAuth,
+			}
+			err := s.Eligible(owner, tc.curProject)
 			if (err == nil) != tc.allowed {
 				t.Errorf("%s: Eligible = %v, want allowed=%v", tc.name, err, tc.allowed)
 			}
 		})
 	}
+
+	t.Run("ManualOwnerFromConfig requires complete key and secret pair", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			cfg  config.Config
+			want bool
+		}{
+			{"empty", config.Config{}, false},
+			{"key only", config.Config{KeyID: rawKeyA, ServiceAccountID: "account"}, false},
+			{"secret only", config.Config{Secret: secretA, ServiceAccountID: "account"}, false},
+			{"complete static pair", config.Config{KeyID: rawKeyA, Secret: secretA}, true},
+			{"complete login pair", config.Config{KeyID: rawKeyA, Secret: secretA, ServiceAccountID: "account"}, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := ManualOwnerFromConfig(tc.cfg)
+				if (got.Key != nil) != tc.want {
+					t.Fatalf("ManualOwnerFromConfig(%+v) = %+v, want present=%v", tc.cfg, got, tc.want)
+				}
+				if tc.want {
+					if got.Fingerprint != fpA || got.AuthDigest != authA || got.Key.KeyID != maskA {
+						t.Fatalf("unexpected ManualOwner fields: %+v", got)
+					}
+					if strings.Contains(got.Fingerprint+got.AuthDigest+got.Key.KeyID, rawKeyA) || strings.Contains(got.Fingerprint+got.AuthDigest+got.Key.KeyID, secretA) {
+						t.Fatalf("raw credentials leaked into ManualOwner: %+v", got)
+					}
+				} else if got.Fingerprint != "" || got.AuthDigest != "" {
+					t.Fatalf("partial ManualOwner must be empty, got %+v", got)
+				}
+			})
+		}
+	})
 }
 
 func TestManualLegacyLivePIDRefused(t *testing.T) {
@@ -409,7 +457,7 @@ func TestManualLegacyLivePIDRefused(t *testing.T) {
 			if s.Record.OwnerLock || s.Record.Ended {
 				t.Fatalf("expected unfinished legacy receipt: %+v", s.Record)
 			}
-			if err := s.Eligible(key, "", "project"); err == nil {
+			if err := s.Eligible(ManualOwner{Key: key}, "project"); err == nil {
 				t.Fatalf("Eligible accepted unfinished legacy receipt with live PID %d", tc.pid)
 			}
 			if err := s.Apply(load); err == nil {
@@ -451,7 +499,7 @@ func TestManualLegacyLivePIDRefused(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer s.Close()
-		if err := s.Eligible(key, "", "project"); err != nil {
+		if err := s.Eligible(ManualOwner{Key: key}, "project"); err != nil {
 			t.Fatalf("Eligible refused dead legacy PID: %v", err)
 		}
 		if err := s.Apply(load); err != nil {
@@ -595,7 +643,7 @@ func TestManualActiveOwnerLockRefused(t *testing.T) {
 				if err != nil {
 					return nil, err
 				}
-				if err := snap.Eligible(key, "", "project"); err != nil {
+				if err := snap.Eligible(ManualOwner{Key: key}, "project"); err != nil {
 					snap.Close()
 					return nil, err
 				}
@@ -614,7 +662,7 @@ func TestManualActiveOwnerLockRefused(t *testing.T) {
 			if !s.Record.InFlight() {
 				t.Fatal("expected unfinished receipt with held owner lock to be InFlight")
 			}
-			if err := s.Eligible(key, "", "project"); err == nil {
+			if err := s.Eligible(ManualOwner{Key: key}, "project"); err == nil {
 				t.Fatal("Eligible accepted unfinished receipt with held owner lock")
 			}
 			if snap, err := load(); err == nil {
@@ -644,7 +692,7 @@ func TestManualActiveOwnerLockRefused(t *testing.T) {
 			if s.Record.InFlight() {
 				t.Fatal("expected receipt to stop being InFlight after owner lock release")
 			}
-			if err := s.Eligible(key, "", "project"); err != nil {
+			if err := s.Eligible(ManualOwner{Key: key}, "project"); err != nil {
 				t.Fatalf("Eligible refused receipt after owner lock release: %v", err)
 			}
 			if err := s.Apply(previewOnly); err != nil {
@@ -664,7 +712,7 @@ func TestD121_ManualDecisionJSONContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if err := s.Eligible(rec.Key, "", "project"); err != nil {
+	if err := s.Eligible(ManualOwner{Key: rec.Key}, "project"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Apply(load); err != nil {

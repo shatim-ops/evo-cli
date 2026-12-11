@@ -16,13 +16,11 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
-	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
-	"github.com/shatim-ops/evo-cli/internal/state"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -228,15 +226,8 @@ func newIntentCmd() *cobra.Command {
 				if err != nil {
 					return nil, err
 				}
-				eng := &engine.Engine{Config: cfg}
-				var key *state.Maker
-				fingerprint := ""
-				if cfg.KeyID != "" && cfg.Secret != "" {
-					key = eng.Maker()
-					fingerprint = intent.KeyFingerprint(cfg.KeyID)
-				}
 				if err = tools.CheckManualIntentScope(s.Record, cfg); err == nil {
-					err = s.Eligible(key, fingerprint, cfg.ProjectID)
+					err = s.Eligible(intent.ManualOwnerFromConfig(cfg), cfg.ProjectID)
 				}
 				if err != nil {
 					s.Close()
@@ -292,7 +283,14 @@ func newIntentCmd() *cobra.Command {
 				return context.Canceled
 			}
 			if strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r") != in.ID {
-				return refused()
+				return clerrors.New(
+					clerrors.CodeConfirmationRequired,
+					i18n.T(
+						"The entered ID did not match the full receipt ID. Local review was not closed.",
+						"Введённый ID не совпал с полным ID квитанции. Локальный разбор не закрыт.",
+					),
+					"",
+				)
 			}
 			if err := s.Apply(load); err != nil {
 				return err
