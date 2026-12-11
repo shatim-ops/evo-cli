@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/output"
 )
 
 // Completion of argument values by Tab (release plan 1.5, dogfood 28.10):
@@ -148,10 +149,45 @@ func (r *Registry) Complete(ctx context.Context, tool, arg, prefix string) []Can
 		items = completionItems(text, c.field)
 		writeCompletionCache(path, items)
 	}
+	primaryVals := make(map[string]bool, len(items))
+	var nameCounts map[string]int
+	foldName := completionNameFold(tool, arg)
+	nameKey := func(name string) string {
+		if foldName {
+			return strings.ToLower(name)
+		}
+		return name
+	}
+	if c.byName && c.field != "name" {
+		nameCounts = make(map[string]int, len(items))
+	}
+	for _, it := range items {
+		if v := it[c.field]; v != "" {
+			primaryVals[strings.ToLower(v)] = true
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				primaryVals[strings.ToLower(trimmed)] = true
+			}
+		}
+		if nameCounts != nil {
+			if name := it["name"]; name != "" {
+				nameCounts[nameKey(name)]++
+			}
+		}
+	}
 	var out []Candidate
 	low := strings.ToLower(prefix)
 	add := func(v, note string) {
-		if v != "" && strings.HasPrefix(strings.ToLower(v), low) {
+		// Never mutate Candidate.Value: rewriting control/tab/separator
+		// characters or letting Cobra trim leading/trailing whitespace
+		// would change the inserted shell argument and could collide with
+		// or select a different resource. Skip unsafe values (ID-backed
+		// resources remain completable by their safe ID) and sanitize only
+		// the human-readable Note.
+		if v == "" || strings.TrimSpace(v) != v || output.SanitizeCell(v) != v {
+			return
+		}
+		note = strings.TrimSpace(output.SanitizeCell(note))
+		if strings.HasPrefix(strings.ToLower(v), low) {
 			out = append(out, Candidate{Value: v, Note: note})
 		}
 	}
@@ -163,11 +199,40 @@ func (r *Registry) Complete(ctx context.Context, tool, arg, prefix string) []Can
 		}
 		add(v, note)
 		if c.byName && c.field != "name" {
-			add(it["name"], v)
+			name := it["name"]
+			// Omit secondary name candidates that collide with any item's
+			// primary value (where ID matching wins) or are shared by
+			// multiple items; each item stays unambiguously selectable by
+			// its primary value.
+			if name != "" && !primaryVals[strings.ToLower(name)] && nameCounts[nameKey(name)] == 1 {
+				add(name, v)
+			}
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Value < out[j].Value })
 	return out
+}
+
+// completionNameFold reports whether (tool, arg) resolves secondary names
+// case-insensitively: Decl.RefArgs (refByName), Decl.Completes entries with
+// byName (such as subnet_delete and list_interfaces filters) and list_filters
+// filterRef (listed) use strings.EqualFold, whereas VM name lookups from
+// valueRefs / kindVM (resolveVM / listedVM) use exact case-sensitive equality.
+func completionNameFold(tool, arg string) bool {
+	if takesName(tool, arg) {
+		return true
+	}
+	if c, ok := decls[tool].Completes[arg]; ok && c.byName {
+		return true
+	}
+	if spec, ok := listSpecs[tool]; ok {
+		for _, f := range spec.filters {
+			if f.arg == arg && f.kind == filterRef {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // completionItems are the id, name and path of each item of the list in a

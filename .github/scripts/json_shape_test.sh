@@ -16,14 +16,17 @@ check() { # имя, тело, ожидаемый вывод
     fail=1
   fi
 }
-check router-404 '404 page not found' 'не JSON: 404 page not found'
-check html '<html>gateway</html>' 'не JSON: <html>gateway</html>'
-check empty '' 'не JSON: '
+check router-404 '404 page not found' 'не JSON'
+check html '<html>gateway</html>' 'не JSON'
+check empty '' 'не JSON'
 check null 'null' '"null"'
 check number '12.5' '"число"'
-check object '{"product":"mk8s","price":1.25,"note":"цена за час"}' '{"product":"mk8s","price":"число","note":"строка"}'
-check array '{"items":[{"unit":"hour","v":3},{"unit":"x"}],"e":[]}' '{"items":[2,{"unit":"hour","v":"число"}],"e":[]}'
-check long-body "$(printf 'x%.0s' $(seq 1 200))" "не JSON: $(printf 'x%.0s' $(seq 1 80))"
-check two-docs '1 2' 'не JSON: 1 2'
+check object '{"product":"mk8s","price":1.25,"note":"цена за час"}' '{"product":"строка","price":"число","note":"строка"}'
+check array '{"items":[{"unit":"hour","v":3},{"unit":"x"}],"e":[]}' '{"items":[2,{"unit":"строка"}]}'
+check long-body "$(printf 'x%.0s' $(seq 1 200))" "не JSON"
+check two-docs '1 2' 'не JSON'
+check empty-array '{"items":[]}' '{"items":[]}'
+check private-key '{"tokenMarker":{"items":[1]},"items":["Private.Name"]}' '{"items":[1,"строка"]}'
+check malformed-at-boundary "$(printf '%63s' '')PRIVATE_MARKER" 'не JSON'
 [ "$fail" = 0 ] && echo "json_shape: ok"
 exit "$fail"

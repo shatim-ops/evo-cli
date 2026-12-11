@@ -5,7 +5,10 @@
 package workflows
 
 import (
+	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,10 +16,55 @@ import (
 )
 
 var (
-	probeMethod = regexp.MustCompile(`-X\s+"?([A-Z$a-z]+)"?`)
-	probeGone   = regexp.MustCompile(`^\s*gone\s+\S+\s+(.+)$`)
-	probeTry    = regexp.MustCompile(`^\s*try\s+\S+\s+([A-Z]+)\s+(\S+)`)
+	probeMethod = regexp.MustCompile(`(?:^|\s)(?:-X\s*|--request[=\s]+)["']?([^\s"')]+)`)
+	probeGone   = regexp.MustCompile(`^\s*gone\s+\S+\s+(\S+)`)
+	probeTry    = regexp.MustCompile(`^\s*try\s+(\S+)\s+(\S+)\s+(\S+)`)
+	probeBody   = regexp.MustCompile(`(?:^|\s)(?:--(?:data(?:-\w+)?|json|form(?:-string)?|upload-file)(?:[=\s]|$)|-[dFT])`)
+	probeUpload = regexp.MustCompile(`(?:^|\s)(?:--(?:form(?:-string)?|upload-file)(?:[=\s]|$)|-[FT])`)
+	probeCurl   = regexp.MustCompile(`\bcurl[ \t]+`)
+	probeGet    = regexp.MustCompile(`(?:^|\s)(?:-G|--get)(?:\s|$)`)
+	probeHelper = regexp.MustCompile(`(?:\.github/scripts/|\$(?:here|scripts)/)([\w.-]+\.sh)\b`)
+	probeAbsent = regexp.MustCompile(`/(?:\$NOID|evo-probe-(?:noid|\$NOID))"?$`)
 )
+
+type probeSource struct {
+	name string
+	run  string
+}
+
+// Follow script references transitively, so moving a request into a shared
+// helper subjects it to the same checks as a workflow step.
+func probeSources(t *testing.T) []probeSource {
+	t.Helper()
+	j, ok := readWorkflows(t)["api-probe.yml"].Jobs["probe"]
+	if !ok {
+		t.Fatal("api-probe: no job probe")
+	}
+	var sources []probeSource
+	for _, s := range j.Steps {
+		sources = append(sources, probeSource{s.Name, s.Run})
+	}
+	seen := map[string]bool{}
+	for i := 0; i < len(sources); i++ {
+		for _, line := range strings.Split(sources[i].run, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "#") {
+				continue
+			}
+			for _, m := range probeHelper.FindAllStringSubmatch(line, -1) {
+				if seen[m[1]] {
+					continue
+				}
+				seen[m[1]] = true
+				b, err := os.ReadFile(filepath.Join("..", "..", ".github", "scripts", m[1]))
+				if err != nil {
+					t.Fatal(err)
+				}
+				sources = append(sources, probeSource{m[1], string(b)})
+			}
+		}
+	}
+	return sources
+}
 
 // api-probe runs without the owner's approval on the observer's key: it
 // changes nothing by what it sends, not only by the key's rights. No PUT or
@@ -27,48 +75,116 @@ var (
 // exist (evo-probe-…), and a write the key's rights must refuse is only in
 // try of the rights step.
 func TestWorkflows_APIProbeChangesNothing(t *testing.T) {
-	j, ok := readWorkflows(t)["api-probe.yml"].Jobs["probe"]
-	if !ok {
-		t.Fatal("api-probe: no job probe")
-	}
 	gones := 0
-	for _, s := range j.Steps {
-		for _, l := range strings.Split(s.Run, "\n") {
-			if m := probeGone.FindStringSubmatch(l); m != nil {
-				gones++
-				if !strings.Contains(m[1], "$NOID") && !strings.Contains(m[1], "evo-probe-") {
-					t.Errorf("api-probe, %s: DELETE of an id that may exist: %s", s.Name, strings.TrimSpace(l))
-				}
-			}
-			if m := probeTry.FindStringSubmatch(l); m != nil && m[1] == "DELETE" && !strings.Contains(m[2], "$NOID") {
-				t.Errorf("api-probe, %s: DELETE of an id that may exist: %s", s.Name, strings.TrimSpace(l))
-			}
-			m := probeMethod.FindStringSubmatch(l)
-			if m == nil {
+	for _, src := range probeSources(t) {
+		fn := ""
+		for _, l := range strings.Split(strings.ReplaceAll(src.run, "\\\n", " "), "\n") {
+			l = strings.TrimSpace(l)
+			if strings.HasPrefix(l, "#") {
 				continue
 			}
-			switch m[1] {
-			case "GET":
-			case "POST":
-				if !strings.Contains(l, "auth/token") && !strings.Contains(l, "price-calculation") && !strings.Contains(l, "/billing/calculate-price") && !strings.Contains(l, "x-www-form-urlencoded") {
-					t.Errorf("api-probe, %s: a POST that is not the token or the price: %s", s.Name, strings.TrimSpace(l))
+			if name, _, ok := strings.Cut(l, "() {"); ok {
+				fn = name
+			} else if l == "}" {
+				fn = ""
+			}
+			if strings.HasPrefix(l, "NOID=") && l != "NOID=00000000-0000-4000-8000-000000000000" {
+				t.Errorf("%s: unexpected missing-resource fixture: %s", src.name, l)
+			}
+			if m := probeGone.FindStringSubmatch(l); m != nil {
+				gones++
+				path, _, _ := strings.Cut(m[1], "?")
+				if !probeAbsent.MatchString(path) {
+					t.Errorf("%s: DELETE of an id that may exist: %s", src.name, l)
 				}
-			case "DELETE":
-				if !strings.Contains(l, `"$url"`) {
-					t.Errorf("api-probe, %s: a DELETE outside gone: %s", s.Name, strings.TrimSpace(l))
+			}
+			if m := probeTry.FindStringSubmatch(l); m != nil {
+				path, _, _ := strings.Cut(m[3], "?")
+				postURL := map[string]string{
+					"vm_create_fake_refs":   "https://compute.api.cloud.ru/api/v1/vms",
+					"k8s_create_incomplete": "https://mk8s.api.cloud.ru/v3/clusters",
+					"dp_cluster_incomplete": "https://dataplatform.api.cloud.ru/v1/clusters",
 				}
-			case "$method":
-				if !strings.Contains(s.Name, "Права ключа") {
-					t.Errorf("api-probe, %s: a method from a variable outside the rights step: %s", s.Name, strings.TrimSpace(l))
+				knownPost := m[2] == "POST" && postURL[m[1]] == strings.Trim(m[3], `"`)
+				if !strings.HasPrefix(src.name, "Права ключа") || !(knownPost || m[2] == "DELETE" && probeAbsent.MatchString(path)) {
+					t.Errorf("%s: unexpected rights probe: %s", src.name, l)
 				}
-			default:
-				t.Errorf("api-probe, %s: -X %s: %s", s.Name, m[1], strings.TrimSpace(l))
+			}
+			if strings.HasPrefix(l, "oidc ") {
+				f := strings.Fields(l)
+				if len(f) < 3 || !slices.Contains([]string{"https://id.cloud.ru/auth/system/openid/token", "https://auth.iam.cloud.ru/auth/system/openid/token"}, f[2]) {
+					t.Errorf("%s: unexpected token endpoint: %s", src.name, l)
+				}
+			}
+			// Isolate each curl (including command substitutions). In
+			// particular a later pipe to base64 -d is not a request body.
+			if !probeCurl.MatchString(l) && probeMethod.MatchString(l) {
+				t.Errorf("%s: request method outside an explicit curl: %s", src.name, l)
+			}
+			for _, tail := range probeCurl.Split(l, -1)[1:] {
+				args, _, _ := strings.Cut(tail, "|")
+				args, _, _ = strings.Cut(args, ";")
+				if !strings.Contains(tail, "--connect-timeout ") || !strings.Contains(tail, "--max-time ") {
+					t.Errorf("%s: curl must set both time limits: %s", src.name, l)
+				}
+				if probeUpload.MatchString(args) {
+					t.Errorf("%s: upload in a read-only probe: %s", src.name, l)
+				}
+				methods := probeMethod.FindAllStringSubmatch(args, -1)
+				if len(methods) > 1 {
+					t.Errorf("%s: multiple request methods: %s", src.name, l)
+				}
+				if len(methods) == 0 {
+					if probeBody.MatchString(args) && !probeGet.MatchString(args) {
+						t.Errorf("%s: implicit write: %s", src.name, l)
+					}
+					continue
+				}
+				switch methods[0][1] {
+				case "GET":
+				case "POST":
+					if !strings.Contains(args, "https://iam.api.cloud.ru/api/v1/auth/token") &&
+						!strings.Contains(args, "$C/projects/$PROJECT/price-calculation") &&
+						!strings.Contains(args, "https://mk8s.api.cloud.ru/v2/billing/calculate-price") &&
+						!(fn == "oidc" && strings.Contains(args, "x-www-form-urlencoded") && strings.Contains(args, `"$url"`)) {
+						t.Errorf("%s: unexpected POST: %s", src.name, l)
+					}
+				case "DELETE":
+					if fn != "gone" || src.name != "404 продуктов (D63)" || !strings.Contains(args, `"$url"`) {
+						t.Errorf("%s: DELETE outside gone: %s", src.name, l)
+					}
+				case "$method":
+					if fn != "try" || !strings.HasPrefix(src.name, "Права ключа") {
+						t.Errorf("%s: variable method outside the rights step: %s", src.name, l)
+					}
+				default:
+					t.Errorf("%s: unexpected method: %s", src.name, l)
+				}
 			}
 		}
 	}
 	if gones == 0 {
 		t.Error("api-probe: no gone call — the 404 of the products (D63) left the workflow, update the test")
 	}
+}
+
+// A strict contract must still run when an exploratory step fails. It is
+// the last command of its step so its exit status reaches the job.
+func TestWorkflows_APIProbeRequiresContracts(t *testing.T) {
+	w := readWorkflows(t)["api-probe.yml"]
+	for _, s := range w.Jobs["probe"].Steps {
+		if !strings.HasSuffix(strings.TrimSpace(s.Run), "\nrelease_contracts") {
+			continue
+		}
+		if s.ContinueOnError || s.If != "${{ !cancelled() }}" ||
+			!strings.Contains(s.Run, ". .github/scripts/api_probe_contracts.sh") ||
+			!strings.Contains(s.Run, "set -euo pipefail") ||
+			s.Env["REQUIRE_NONEMPTY"] != "${{ inputs.require_nonempty }}" {
+			t.Errorf("release_contracts: unexpected gate or invocation in %s", s.Name)
+		}
+		return
+	}
+	t.Fatal("api-probe does not run release_contracts as a required check")
 }
 
 var (
@@ -82,15 +198,11 @@ var (
 // reading (not Mutating in the registry), named or listed in the for loop
 // it runs in, and no call carries --yes.
 func TestWorkflows_APIProbeEvoCallsOnlyRead(t *testing.T) {
-	j, ok := readWorkflows(t)["api-probe.yml"].Jobs["probe"]
-	if !ok {
-		t.Fatal("api-probe: no job probe")
-	}
 	reg := tools.New(nil)
 	calls := 0
-	for _, s := range j.Steps {
+	for _, s := range probeSources(t) {
 		loops := map[string][]string{}
-		for _, l := range strings.Split(s.Run, "\n") {
+		for _, l := range strings.Split(s.run, "\n") {
 			if m := probeForList.FindStringSubmatch(l); m != nil {
 				loops[m[1]] = strings.Fields(m[2])
 			}
@@ -99,13 +211,13 @@ func TestWorkflows_APIProbeEvoCallsOnlyRead(t *testing.T) {
 				continue
 			}
 			if strings.Contains(l, "--yes") || strings.Contains(l, " -y ") {
-				t.Errorf("api-probe, %s: evo with --yes: %s", s.Name, strings.TrimSpace(l))
+				t.Errorf("api-probe, %s: evo with --yes: %s", s.name, strings.TrimSpace(l))
 			}
 			name := strings.Trim(m[1], `"`)
 			names := []string{name}
 			if v, isVar := strings.CutPrefix(name, "$"); isVar {
 				if names = loops[v]; names == nil {
-					t.Errorf("api-probe, %s: evo tools call of $%s, which no for loop of the step lists: %s", s.Name, v, strings.TrimSpace(l))
+					t.Errorf("api-probe, %s: evo tools call of $%s, which no for loop of the step lists: %s", s.name, v, strings.TrimSpace(l))
 				}
 			}
 			for _, n := range names {
@@ -113,9 +225,9 @@ func TestWorkflows_APIProbeEvoCallsOnlyRead(t *testing.T) {
 				tool, ok := reg.Lookup(n)
 				switch {
 				case !ok:
-					t.Errorf("api-probe, %s: evo tools call %s — no such tool", s.Name, n)
-				case tool.Mutating:
-					t.Errorf("api-probe, %s: evo tools call %s — a tool that changes the cloud", s.Name, n)
+					t.Errorf("api-probe, %s: evo tools call %s — no such tool", s.name, n)
+				case tool.Mutating || tool.Decl.Sensitive || tool.Decl.SideEffects != "":
+					t.Errorf("api-probe, %s: evo tools call %s — a tool that changes the cloud", s.name, n)
 				}
 			}
 		}

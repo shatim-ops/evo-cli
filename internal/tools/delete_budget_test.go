@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -186,6 +187,49 @@ func TestDestroy_SlowGetVMAfterAcceptedDeleteKeepsHeldReceipt(t *testing.T) {
 	})
 }
 
+func TestDestroy_ReportsLastObservedVMStatusWhenLaterReadsTimeOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cloud := &destroyBudgetCloud{targetCloud: targetCloud{vmStatus: "running"}}
+		cloud.onGet = func(ctx context.Context) (*provision.VM, error) {
+			if cloud.getCalls == 1 {
+				return &provision.VM{ID: destroyBudgetVMID, Status: "stopping"}, nil
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		r, dir := destroyBudgetRegistry(t, cloud, MCPCallBudget)
+		t.Chdir(dir)
+		text, isErr := r.handlers["destroy"](t.Context(), map[string]any{"name": "web", "confirmed": true})
+		ans := parseAnswer(t, text)
+		if isErr || ans["status"] != "deleting" || ans["vm_status"] != "stopping" {
+			t.Fatalf("want the last state observed after DELETE, got %s", text)
+		}
+		if cloud.getCalls != 2 {
+			t.Errorf("want one successful poll and one timed out poll, got %d calls", cloud.getCalls)
+		}
+	})
+}
+
+func TestDestroy_UnknownVMStatusIsMarkedUntrusted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cloud := &destroyBudgetCloud{
+			onGet: func(context.Context) (*provision.VM, error) {
+				return &provision.VM{ID: destroyBudgetVMID, Status: "stopping\ncustom-state-text-999"}, nil
+			},
+		}
+		r, dir := destroyBudgetRegistry(t, cloud, MCPCallBudget)
+		t.Chdir(dir)
+		text, isErr := r.handlers["destroy"](t.Context(), map[string]any{"name": "web", "confirmed": true})
+		ans := parseAnswer(t, text)
+		if isErr || ans["status"] != "deleting" || ans["vm_status"] != "unknown" {
+			t.Fatalf("want deleting with unknown vm_status, got %s", text)
+		}
+		if !slices.Contains(stringList(ans["_untrusted"]), "vm_status") {
+			t.Errorf("vm_status missing from _untrusted: %s", text)
+		}
+	})
+}
+
 func TestDestroy_AcceptedDeleteAtBudgetBoundaryReturnsDeleting(t *testing.T) {
 	for _, selector := range []struct {
 		name string
@@ -216,7 +260,7 @@ func TestDestroy_AcceptedDeleteAtBudgetBoundaryReturnsDeleting(t *testing.T) {
 					t.Fatalf("reply took %s, call budget %s", time.Since(start), MCPCallBudget)
 				}
 				ans := parseAnswer(t, text)
-				if isErr || ans["status"] != "deleting" || ans["vm_id"] != destroyBudgetVMID {
+				if isErr || ans["status"] != "deleting" || ans["vm_status"] != "deleting" || ans["vm_id"] != destroyBudgetVMID {
 					t.Fatalf("want deleting without error at budget boundary, got isErr=%v answer=%s", isErr, text)
 				}
 				nextArgs, _ := ans["next_args"].(map[string]any)

@@ -641,7 +641,7 @@ evo mcp --http 127.0.0.1:8080 --auth bearer --read-only --toolsets vm,vpc,disk,i
 сессии. У клиентов есть и предел числа: VS Code с GitHub Copilot принимает не
 больше 128 инструментов в одном запросе чата и сверх этого отвечает ошибкой
 ([документация VS Code](https://code.visualstudio.com/docs/copilot/agents/agent-tools)).
-Группы `vm,vpc,disk,image` дают 21 инструмент на чтение, ~18 КБ схем
+Группы `vm,vpc,disk,image` дают 24 инструмента на чтение, ~20 КБ схем
 вместе с общими `agent_skill` и `history`.
 
 **Тайм-аут вызова.** Часть инструментов ждёт внутри вызова: `*_operation` с
@@ -675,8 +675,13 @@ evo mcp --http 127.0.0.1:8080 --auth bearer --read-only --toolsets vm,vpc,disk,i
   `CLOUDRU_SECRET` или `CLOUDRU_API_KEY`; `env (CLOUDRU_KEY_ID,
   CLOUDRU_KEY_SECRET)`; `env (EVOLUTION_SERVICE_ACCOUNT_KEY_ID,
   EVOLUTION_SERVICE_ACCOUNT_KEY_SECRET)` — ключ сервисного аккаунта AI
-  Agents) и проект (`project_from`: `profile`, `env`, `project`, `flag`,
-  `default`), проект (`project_id`), срок токена IAM (`token_expires_at`,
+  Agents), имя сервисного аккаунта (`service_account` — только когда активный
+  ключ взят из профиля входа `evo login` с сохранённым именем аккаунта или
+  назначением; для ключей из `evo configure`, переменных окружения и старых
+  профилей без этих полей, например `v1.9.2`, поля нет до следующего
+  `evo login`) и откуда взят проект (`project_from`:
+  `profile`, `env`, `project`, `flag`, `default`), проект (`project_id`),
+  срок токена IAM (`token_expires_at`,
   `token_ttl_seconds`), из кэша он или выдан сейчас (`token_source`: `cache`
   или `iam`) и сколько проектов видит ключ (`visible_projects`; поля нет,
   если Organization API не отдаёт ключу список — это не ошибка). Нет ключа или
@@ -745,6 +750,30 @@ evo mcp --http 127.0.0.1:8080 --auth bearer --read-only --toolsets vm,vpc,disk,i
 `light=false` сервер запрашивает сведения об интерфейсах, группах и
 подсетях по обычным правилам. Сочетание `light=true` и `diagnose=true`
 даёт `USAGE` до обращения к облаку.
+
+## Сетевые интерфейсы
+
+`list_interfaces` (`evo vpc interfaces`) и `interface_get(interface_id)`
+(`evo vpc interface-get <interface-id>`) читают сетевые интерфейсы проекта
+в режиме «только чтение», включая свободные. Статус владения в поле `free`
+принимает три значения: `true` (подтверждённо свободен — API явно вернул
+`vm: null`, поля `vm` / `vm_id` отсутствуют), `false` (подтверждённо привязан
+к ВМ — заполнено поле `vm` в карточке или `vm_id` в списке) и `"unknown"`
+(облако опустило поле `vm`, владелец не подтверждён — поля `vm` / `vm_id`
+отсутствуют, а причина указана в `not_checked`). Для отбора подтверждённо
+свободных интерфейсов в JSON проверяйте строгое равенство `free == true` (а не
+отсутствие `vm` и не истинность значения `free`). Список поддерживает фильтры
+`state`, `states`, `name`, `free`, `vm`, `subnet`, `security_group` и `ids`:
+фильтр `free=true` (`--free`) выбирает только подтверждённо свободные
+интерфейсы (`free == true`), `free=false` (`--free=false`) — только
+подтверждённо привязанные (`free == false`), записи с `free: "unknown"` не
+попадают ни в одну из этих выборок. Карточка возвращает владельца, подсеть,
+IP-адрес (приватный для `regular` или публичный для `direct_ip`), floating IP,
+тип, `primary`, `state`, группы безопасности и `allowed_address_pairs`. Оба
+инструмента читают список интерфейсов выбранного проекта: для `interface_get`
+несуществующий или чужой UUID (в том числе при `--allow-project`) даёт
+нейтральный `NOT_FOUND`, а `list_interfaces` по отсутствующему `ids` успешно
+возвращает пустой список.
 
 ## Образы ВМ
 

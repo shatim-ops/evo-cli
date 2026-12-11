@@ -134,6 +134,9 @@ func (s *Registry) handleWhoami(ctx context.Context, _ map[string]any) (string, 
 		"token_ttl_seconds": int(tok.TTL().Seconds()),
 		"token_source":      source,
 	}
+	if account := whoamiServiceAccount(cfg); account != "" {
+		out["service_account"] = account
+	}
 	k := s.readKey(ctx, eng.Auth, tok, cfg)
 	if k.refused != nil {
 		return failed(ctx, s.diagnosticError(k.refused), nil), true
@@ -165,6 +168,16 @@ func (s *Registry) handleWhoami(ctx context.Context, _ map[string]any) (string, 
 		out["key_term_note"] = termNote
 	}
 	return toJSON(out), false
+}
+
+// whoamiServiceAccount returns the service account name loaded atomically
+// with the active key from an evo login profile; empty for configure keys,
+// env overrides, or older profiles without a recorded account name or audience.
+func whoamiServiceAccount(cfg config.Config) string {
+	if cfg.KeyOrigin != config.OriginProfile || cfg.Profile == "" {
+		return ""
+	}
+	return cfg.ServiceAccountName
 }
 
 // keyTermWarning is how long before its term a key is said to expire.
@@ -495,6 +508,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 	pendingCheck := func(status, detail string) DoctorCheck {
 		return DoctorCheck{Name: "pending operation", Status: status, Detail: detail, Untrusted: []string{"detail"}}
 	}
+	manuallyClosed := 0
 	for _, in := range pending {
 		eng := defaultEngine
 		if s.projectBound {
@@ -508,6 +522,10 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 				checks = append(checks, pendingCheck(CheckWarn, s.pendingNote(in, nil)))
 				continue
 			}
+		}
+		if manualReviewClosed(root, in, eng) {
+			manuallyClosed++
+			continue
 		}
 		recordedID, recorded := vmIDs[pendingRecordID{in.Dir, in.ID}]
 		if recorded && recordedID == "" {
@@ -528,6 +546,13 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			detail += "; " + found
 		}
 		checks = append(checks, pendingCheck(CheckWarn, detail))
+	}
+	if manuallyClosed > 0 {
+		checks = append(checks, DoctorCheck{
+			Name:   "manual intent review",
+			Status: CheckWarn,
+			Detail: manualClosedSummary(manuallyClosed),
+		})
 	}
 	// A floating IP with an unanswered create may still be billed.
 	if sf, err := state.Read(state.DefaultPath(root)); err == nil {

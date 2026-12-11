@@ -39,8 +39,8 @@ var answerBudget = map[string]listBudget{
 	"ar_list registries":                    {1, 170}, // 131
 	"audit_events events":                   {1, 110}, // 87
 	"backup_list backups":                   {2, 330}, // 263
-	"billing_consumption by_service":        {1, 70},  // 55
-	"billing_finops by_service":             {1, 70},  // 55
+	"billing_consumption by_service":        {2, 70},  // 58
+	"billing_finops by_service":             {2, 70},  // 58
 	"ca_list containers":                    {1, 110}, // 81
 	"ca_logs logs":                          {1, 50},  // 40
 	"cert_usage usage":                      {1, 120}, // 93
@@ -56,6 +56,8 @@ var answerBudget = map[string]listBudget{
 	"iam_service_accounts service_accounts": {1, 170}, // 130
 	"image_get fields":                      {3, 160}, // 122
 	"image_list images":                     {1, 110}, // 84
+	"interface_get allowed_address_pairs":   {1, 80},  // 61
+	"interface_get security_groups":         {1, 100}, // 79
 	"k8s_addon_versions releases":           {2, 240}, // 190
 	"k8s_addons addons":                     {1, 230}, // 182
 	"k8s_list clusters":                     {1, 100}, // 74
@@ -70,6 +72,7 @@ var answerBudget = map[string]listBudget{
 	"list_flavors flavors":                  {3, 190}, // 147
 	"list_floating_ips floating_ips":        {1, 180}, // 140
 	"list_images images":                    {1, 110}, // 87
+	"list_interfaces interfaces":            {2, 380}, // 354
 	"list_security_groups security_groups":  {2, 210}, // 163
 	"list_subnets subnets":                  {1, 210}, // 167
 	"list_zones zones":                      {1, 80},  // 62
@@ -92,6 +95,7 @@ var answerBudget = map[string]listBudget{
 	"tg_list target_groups":                 {1, 160}, // 127
 	"vm_get interfaces":                     {1, 170}, // 134
 	"vm_get not_checked":                    {1, 200}, // 160
+	"vm_history tasks":                      {1, 140}, // 109
 	"vm_list vms":                           {1, 110}, // 86
 	"vpc_list vpcs":                         {1, 120}, // 89
 	"vpc_routes routes":                     {1, 140}, // 107
