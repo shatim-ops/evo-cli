@@ -123,15 +123,18 @@ func targetRegistryWith(t *testing.T, cloud provision.CloudAPI, cfg config.Confi
 func TestDestroyTargeted_ReleasesFIPFromState(t *testing.T) {
 	cloud := &targetCloud{}
 	r, _ := targetRegistry(t, cloud)
-	text, isErr := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": "0000a1a1-0000-4000-8000-000000000001", "confirmed": true})
+	m, text, isErr := callNamed(t, r, "destroy", map[string]any{"vm_id": "0000a1a1-0000-4000-8000-000000000001", "confirmed": true})
 	if isErr {
 		t.Fatalf("destroy: %s", text)
 	}
 	if cloud.releasedFIP != "fip-1" || cloud.fipTries < 2 {
 		t.Fatalf("released %q after %d tries, want fip-1 after a retry", cloud.releasedFIP, cloud.fipTries)
 	}
-	if !strings.Contains(text, "released floating IP 203.0.113.5") {
-		t.Errorf("answer does not name the released FIP: %s", text)
+	if m["released_floating_ip"] != "203.0.113.5" || !slices.Contains(stringList(m["_untrusted"]), "released_floating_ip") {
+		t.Errorf("answer must carry released_floating_ip=203.0.113.5 under _untrusted: %s", text)
+	}
+	if msg, _ := m["message"].(string); !strings.Contains(msg, "released floating IP") || strings.Contains(msg, "203.0.113.5") {
+		t.Errorf("message must mention floating IP release without leaking cloud IP: %s", text)
 	}
 }
 

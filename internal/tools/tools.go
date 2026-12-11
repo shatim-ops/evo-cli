@@ -3859,15 +3859,21 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			msg = i18n.T("VM already deleted (not found in the cloud)",
 				"ВМ уже удалена (в облаке не найдена)")
 		}
+		var keptFIPDetail string
 		if keptFIP != "" {
-			msg += i18n.Tf("; floating IP %q kept: %s — ask the person whether to release it",
-				"; floating IP %q сохранён: %s. Спросите человека, освобождать ли его", keptFIP, keptWhy)
+			keptFIPDetail = i18n.Tf("kept: %s — %s", "сохранён: %s — %s", keptFIP, keptWhy)
+			msg += i18n.T("; floating IP kept (see floating_ip) — ask the person whether to release it",
+				"; floating IP сохранён (см. floating_ip). Спросите человека, освобождать ли его")
 		}
 		fipLeft := false
+		var warnings []string
 		if !releaseIP && fipRec.LegacyFloatingIPPending && identifyErr != nil {
 			// Keeping an address does not settle a contradicted local decision.
-			msg += ". " + identifyErr.Error()
+			warnings = append(warnings, identifyErr.Error())
+			msg += i18n.T("; floating IP cleanup decision is unresolved (see warning)",
+				"; решение об уборке floating IP не урегулировано (см. warning)")
 		}
+		var releasedFIP string
 		if releaseIP && hasFIP {
 			ferr := identifyErr
 			if ferr == nil {
@@ -3875,10 +3881,14 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			}
 			if ferr != nil {
 				fipLeft = true
-				msg += i18n.Tf("; WARNING: release of floating IP %q is unconfirmed; if it was NOT released, charges may continue (%v)",
-					"; ВНИМАНИЕ: освобождение floating IP %q не подтверждено, начисления могут продолжаться (%v)", firstNonEmptyStr(fipRec.VMIP, fipRec.FloatingIPID), ferr)
+				warnings = append(warnings, i18n.Tf("release of floating IP %q is unconfirmed; if it was NOT released, charges may continue (%v)",
+					"освобождение floating IP %q не подтверждено, начисления могут продолжаться (%v)", firstNonEmptyStr(fipRec.VMIP, fipRec.FloatingIPID), ferr))
+				msg += i18n.T("; WARNING: floating IP release is unconfirmed; if it was NOT released, charges may continue (see warning)",
+					"; ВНИМАНИЕ: освобождение floating IP не подтверждено, начисления могут продолжаться (см. warning)")
 			} else if fipRec.FloatingIPID != "" {
-				msg += i18n.T("; released floating IP ", "; освобождён floating IP ") + firstNonEmptyStr(fipRec.VMIP, fipRec.FloatingIPID)
+				releasedFIP = firstNonEmptyStr(fipRec.VMIP, fipRec.FloatingIPID)
+				msg += i18n.T("; released floating IP (see released_floating_ip)",
+					"; освобождён floating IP (см. released_floating_ip)")
 			}
 		}
 		// An unresolved create stays on the deployment until its own address is gone.
@@ -3902,8 +3912,10 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			}
 			if lerr != nil {
 				extraPending = true
-				msg += i18n.Tf("; cleanup of the floating IPs requested with no answer is unconfirmed (%v)",
-					"; уборка floating IP, запрошенных без ответа облака, не подтверждена (%v)", lerr)
+				warnings = append(warnings, i18n.Tf("cleanup of the floating IPs requested with no answer is unconfirmed (%v)",
+					"уборка floating IP, запрошенных без ответа облака, не подтверждена (%v)", lerr))
+				msg += i18n.T("; cleanup of the floating IPs requested with no answer is unconfirmed (see warning)",
+					"; уборка floating IP, запрошенных без ответа облака, не подтверждена (см. warning)")
 			}
 		}
 
@@ -3987,6 +3999,15 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			"deleted_vm": target.ID,
 			"name":       target.Name,
 		}
+		if keptFIPDetail != "" {
+			out["floating_ip"] = keptFIPDetail
+		}
+		if releasedFIP != "" {
+			out["released_floating_ip"] = releasedFIP
+		}
+		if len(warnings) > 0 {
+			out["warning"] = strings.Join(warnings, "; ")
+		}
 		if receiptPending {
 			hint := receiptHint(ctx)
 			out["hint"] = hint
@@ -4019,12 +4040,13 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			msg += i18n.T("; closed ports ", "; закрыты порты ") + strings.Join(rules.Closed, ",")
 		}
 		if len(rules.Failed) > 0 {
-			msg += i18n.Tf("; WARNING: could not delete the rules for ports %s", "; ВНИМАНИЕ: не удалось удалить правила портов %s", strings.Join(rules.Failed, "; "))
+			msg += i18n.T("; WARNING: could not delete some port rules (see security_group_rules)",
+				"; ВНИМАНИЕ: не удалось удалить часть правил портов (см. security_group_rules)")
 		}
 		if len(rules.Failed) > 0 || uncheckedErr != nil || fipLeft || extraPending {
 			retry := destroyRetry(ctx, target.ID, args, s.projectBound)
 			appendCleanupHint(out, retry)
-			msg += ". " + retry
+			msg += i18n.T(". See hint for the next step.", ". Следующий шаг — в поле hint.")
 		}
 		if !rules.Empty() {
 			out["security_group_rules"] = rules

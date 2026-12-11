@@ -45,7 +45,7 @@ var untrustedMarkerOnly = map[string]string{
 	"vm_console":           "name, where, note: the name of the VM and the texts that quote it and its state, not the output of a workload (brief vm-console.md, §4, У3)",
 	"whoami":               "roles, roles_note, key_term_note: the names of the key's roles as IAM names them (A0-2) and the text of IAM when it does not tell them, not the output of a workload",
 	"doctor":               "checks: the detail of a check carries the text of a service that refused it (IAM), not the output of a workload",
-	"destroy":              "name, target: the VM as the cloud named it in the preview of its delete, not the output of a workload (#2427, #2463)",
+	"destroy":              "name, vm_status, target, deleted_vm, floating_ip, floating_ip_id, released_floating_ip, port_rules, resources, open_to_internet_left, lost_floating_ip_ids_unconfirmed, security_group_rules: cloud VM, address and rule data in the preview and answer of destroy, not the output of a workload (#2427, #2463)",
 	"image_create":         "image, will_create: the image as the cloud answered it and the preview that names it, not the output of a workload (#2427, #2463)",
 	"snat_create":          "nat_gateway: the gateway as the cloud answered it, not the output of a workload (#2427, #2463)",
 	"vpc_list":             "vpcs: the VPCs as the project's people named them, not the output of a workload (Астра, #2524)",
