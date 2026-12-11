@@ -1274,10 +1274,10 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 	if err != nil {
 		return nil, err
 	}
-	// The group list carries no rules: read them, as deploy does. A port
-	// is open already when a rule lets it in from cidr or wider, of the
-	// protocol (release audit, L-25) — one rule with deploy (D52).
-	rules, err := eng.Cloud.ListSecurityGroupRules(ctx, target.ID)
+	// The group list carries no rules: read them completely before planning,
+	// so overlapping or partial pages cannot hide existing rules (such as a
+	// group-only restriction) and trigger unintended CIDR writes.
+	rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, target.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -1362,6 +1362,8 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 
 		var opened, skipped, skippedWider, failed []string
 		created := []portRuleChange{}
+		var pending []pendingPortRule
+		var missingID, unconfirmedState bool
 		// Why each port failed: the answer said status ok with failed ports and
 		// no reason, exit 0, when every rule was refused (QA 20.10, QA-3).
 		failures := map[string]string{}
@@ -1388,19 +1390,69 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 				RemoteIPPrefix: cidr,
 				Description:    "opened via open_ports",
 			}
-			if made, e := eng.Cloud.AddSecurityGroupRule(ctx, target.ID, eng.Config.ProjectID, rule); e != nil {
+			made, e := eng.Cloud.AddSecurityGroupRule(ctx, target.ID, eng.Config.ProjectID, rule)
+			if e != nil {
 				failed = append(failed, strconv.Itoa(p))
 				failures[strconv.Itoa(p)] = e.Error()
 				if firstErr == nil {
 					firstErr = fmt.Errorf(i18n.T("open port %d: %w", "открытие порта %d: %w"), p, e)
 				}
-			} else {
+				continue
+			}
+			state, id := "", ""
+			if made != nil {
+				state = strings.TrimSpace(made.State)
+				if made.ID != "" && strings.TrimSpace(made.ID) == made.ID {
+					id = made.ID
+				}
+			}
+			switch {
+			case sgRuleFailed(state) || engine.DeletingState(state):
+				e := sgRuleStateError(target.Name, state)
+				failed = append(failed, strconv.Itoa(p))
+				failures[strconv.Itoa(p)] = e.Error()
+				if firstErr == nil {
+					firstErr = fmt.Errorf(i18n.T("open port %d: %w", "открытие порта %d: %w"), p, e)
+				}
+			case state == "" || state == "created":
 				opened = append(opened, strconv.Itoa(p))
-				if made != nil && made.ID != "" && strings.TrimSpace(made.ID) == made.ID {
-					created = append(created, portRuleChange{ID: made.ID, Port: p})
+				if id != "" {
+					created = append(created, portRuleChange{ID: id, Port: p})
+				} else {
+					missingID = true
 				}
 				// Open now: the port is not opened a second time (R4-19).
 				openedHere[p] = true
+			default:
+				// Non-terminal state (e.g. "creating"): confirm by reading the group.
+				openedHere[p] = true
+				if id != "" {
+					pending = append(pending, pendingPortRule{ID: id, Port: p})
+				} else {
+					opened = append(opened, strconv.Itoa(p))
+					unconfirmedState = true
+				}
+			}
+		}
+		if len(pending) > 0 {
+			confirmedPending, failedPending, unresolvedPending := s.confirmCreatedPortRules(ctx, eng, target, pending)
+			for _, c := range confirmedPending {
+				opened = append(opened, strconv.Itoa(c.Port))
+				created = append(created, c)
+			}
+			for _, p := range pending {
+				if e, ok := failedPending[p.Port]; ok {
+					portStr := strconv.Itoa(p.Port)
+					failed = append(failed, portStr)
+					failures[portStr] = e.Error()
+					if firstErr == nil {
+						firstErr = fmt.Errorf(i18n.T("open port %d: %w", "открытие порта %d: %w"), p.Port, e)
+					}
+				}
+			}
+			for _, u := range unresolvedPending {
+				opened = append(opened, strconv.Itoa(u.Port))
+				unconfirmedState = true
 			}
 		}
 		res := map[string]any{
@@ -1415,9 +1467,12 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 			"failed":            failed,
 		}
 		openOnlyToGroups(res, groupOnly, target, proto, cidr, true)
-		if len(created) < len(opened) {
-			res["warning"] = i18n.T("Cloud.ru accepted a rule without returning its ID. created_rules lists only rules with a returned ID.",
-				"Cloud.ru принял правило без ID в ответе. В created_rules перечислены только правила с полученным ID.")
+		if unconfirmedState {
+			res["warning"] = i18n.T("Some rule creations are still unconfirmed. created_rules lists only confirmed rules. list_security_groups with rules=true shows the current rules.",
+				"Создание части правил ещё не подтверждено. В created_rules перечислены только подтверждённые правила. Текущие правила показывает list_security_groups с rules=true.")
+		} else if missingID || len(created) < len(opened) {
+			res["warning"] = i18n.T("Cloud.ru accepted a rule without returning its ID. created_rules lists only confirmed rules with a returned ID.",
+				"Cloud.ru принял правило без ID в ответе. В created_rules перечислены только подтверждённые правила с полученным ID.")
 		}
 		if len(skippedWider) > 0 {
 			// As the preview said it (already_open_wider).
@@ -1502,7 +1557,7 @@ func (s *Registry) planClosePorts(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return nil, err
 	}
-	rules, err := eng.Cloud.ListSecurityGroupRules(ctx, target.ID)
+	rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, target.ID)
 	if err != nil {
 		return nil, err
 	}

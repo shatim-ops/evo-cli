@@ -50,6 +50,12 @@ func TestComputeLists_PageShapesAndNullPaginationFields(t *testing.T) {
 			`{"items":[{"id":"id-1","name":"first"}],"total":2,"offset":0}`,
 			`{"items":[{"id":"id-2","name":"second"}],"total":2,"offset":1}`,
 		}, http.StatusOK, 2},
+		{"valid two pages capitalized Total", []string{
+			`{"items":[{"id":"id-1","name":"first"}],"Total":2,"Offset":0}`,
+			`{"items":[{"id":"id-2","name":"second"}],"Total":2,"Offset":1}`,
+		}, http.StatusOK, 2},
+		{"null capitalized Total", []string{`{"items":[],"Total":null}`}, http.StatusOK, -1},
+		{"null capitalized Offset", []string{`{"items":[],"Offset":null}`}, http.StatusOK, -1},
 		{"broken second page null offset", []string{
 			`{"items":[{"id":"id-1","name":"first"}],"total":2,"offset":0}`,
 			`{"items":[{"id":"id-2","name":"second"}],"total":2,"offset":null}`,
@@ -120,6 +126,18 @@ func TestSecurityGroupRules_NullPaginationFieldsRejected(t *testing.T) {
 			first,
 			`{"items":[{"id":"r2","direction":"ingress","port_range":"443:443"}],"total":2,"offset":1}`,
 		}, 2},
+		{"valid two pages capitalized Total", []string{
+			`{"items":[{"id":"r1","direction":"ingress","port_range":"80:80"}],"Total":2,"Offset":0}`,
+			`{"items":[{"id":"r2","direction":"ingress","port_range":"443:443"}],"Total":2,"Offset":1}`,
+		}, 2},
+		{"null capitalized Total", []string{`{"items":[],"Total":null}`}, -1},
+		{"partial overlap across pages", []string{
+			`{"items":[{"id":"r1","direction":"ingress","port_range":"80:80"}],"total":3,"offset":0}`,
+			`{"items":[{"id":"r1","direction":"ingress","port_range":"80:80"},{"id":"r2","direction":"ingress","port_range":"443:443"}],"total":3,"offset":1}`,
+		}, -1},
+		{"duplicate rule within page", []string{
+			`{"items":[{"id":"r1","direction":"ingress","port_range":"80:80"},{"id":"r1","direction":"ingress","port_range":"80:80"}],"total":2,"offset":0}`,
+		}, -1},
 		{"broken second page null offset", []string{
 			first,
 			`{"items":[{"id":"r2","direction":"ingress","port_range":"443:443"}],"total":2,"offset":null}`,

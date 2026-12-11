@@ -219,10 +219,14 @@ func TestPortsRuleIDs_PartialRepeatAndForeignGroupAcrossCLIAndMCP(t *testing.T) 
 	type portsHTTPFake struct {
 		mu             sync.Mutex
 		rules          map[string][]sgRuleState
+		postAttempts   int
+		deleteAttempts int
 		createdLog     []string // "group:id:port_range"
 		deletedLog     []string // "group:id"
 		refuseOpenPort string
 		refuseDeleteID string
+		omitCreatedID  bool
+		stuckDelete    bool
 		seq            int
 	}
 
@@ -275,6 +279,7 @@ func TestPortsRuleIDs_PartialRepeatAndForeignGroupAcrossCLIAndMCP(t *testing.T) 
 				_ = json.NewEncoder(rec).Encode(map[string]any{"items": list, "total": len(list), "offset": 0})
 				return rec.Result(), nil
 			case r.Method == http.MethodPost && strings.HasPrefix(p, "/api/v1/security-groups/") && strings.HasSuffix(p, "/rules"):
+				f.postAttempts++
 				gid := strings.TrimSuffix(strings.TrimPrefix(p, "/api/v1/security-groups/"), "/rules")
 				var req sgRuleState
 				_ = json.NewDecoder(r.Body).Decode(&req)
@@ -289,9 +294,14 @@ func TestPortsRuleIDs_PartialRepeatAndForeignGroupAcrossCLIAndMCP(t *testing.T) 
 				f.rules[gid] = append(f.rules[gid], req)
 				f.createdLog = append(f.createdLog, gid+":"+req.ID+":"+req.PortRange)
 				rec.WriteHeader(http.StatusCreated)
-				_ = json.NewEncoder(rec).Encode(req)
+				respRule := req
+				if f.omitCreatedID {
+					respRule.ID = ""
+				}
+				_ = json.NewEncoder(rec).Encode(respRule)
 				return rec.Result(), nil
 			case r.Method == http.MethodDelete && strings.Contains(p, "/rules/"):
+				f.deleteAttempts++
 				rest := strings.TrimPrefix(p, "/api/v1/security-groups/")
 				gid, rid, _ := strings.Cut(rest, "/rules/")
 				if rid == f.refuseDeleteID {
@@ -304,6 +314,10 @@ func TestPortsRuleIDs_PartialRepeatAndForeignGroupAcrossCLIAndMCP(t *testing.T) 
 				for _, existing := range f.rules[gid] {
 					if existing.ID == rid {
 						found = true
+						if f.stuckDelete {
+							existing.State = "deleting"
+							kept = append(kept, existing)
+						}
 						continue
 					}
 					kept = append(kept, existing)
@@ -423,8 +437,8 @@ func TestPortsRuleIDs_PartialRepeatAndForeignGroupAcrossCLIAndMCP(t *testing.T) 
 				}
 			}
 			assertForeignIntact(t, f)
-			if !slices.Equal(f.createdLog, []string{sgTarget + ":" + wantCreatedID + ":8080:8080"}) {
-				t.Fatalf("actual POST log = %v", f.createdLog)
+			if f.postAttempts != 2 || !slices.Equal(f.createdLog, []string{sgTarget + ":" + wantCreatedID + ":8080:8080"}) {
+				t.Fatalf("postAttempts=%d createdLog=%v", f.postAttempts, f.createdLog)
 			}
 		})
 	}
@@ -457,8 +471,8 @@ func TestPortsRuleIDs_PartialRepeatAndForeignGroupAcrossCLIAndMCP(t *testing.T) 
 				t.Fatalf("%s repeat answer = %#v", name, ans)
 			}
 		}
-		if len(f.createdLog) != 0 {
-			t.Fatalf("repeat sent POSTs: %v", f.createdLog)
+		if f.postAttempts != 0 || len(f.createdLog) != 0 {
+			t.Fatalf("repeat sent POSTs: attempts=%d log=%v", f.postAttempts, f.createdLog)
 		}
 		assertForeignIntact(t, f)
 	})
@@ -515,8 +529,8 @@ func TestPortsRuleIDs_PartialRepeatAndForeignGroupAcrossCLIAndMCP(t *testing.T) 
 				}
 			}
 			assertForeignIntact(t, f)
-			if !slices.Equal(f.deletedLog, []string{sgTarget + ":" + delID}) {
-				t.Fatalf("actual DELETE log = %v", f.deletedLog)
+			if f.deleteAttempts != 2 || !slices.Equal(f.deletedLog, []string{sgTarget + ":" + delID}) {
+				t.Fatalf("deleteAttempts=%d deletedLog=%v", f.deleteAttempts, f.deletedLog)
 			}
 		})
 	}
@@ -546,9 +560,68 @@ func TestPortsRuleIDs_PartialRepeatAndForeignGroupAcrossCLIAndMCP(t *testing.T) 
 				t.Fatalf("%s repeat close = %#v", name, ans)
 			}
 		}
-		if len(f.deletedLog) != 0 {
-			t.Fatalf("repeat close sent DELETEs: %v", f.deletedLog)
+		if f.deleteAttempts != 0 || len(f.deletedLog) != 0 {
+			t.Fatalf("repeat close sent DELETEs: attempts=%d log=%v", f.deleteAttempts, f.deletedLog)
 		}
 		assertForeignIntact(t, f)
 	})
+
+	// 5. Partial human CLI output (RU & EN) when accepted changes have no confirmed ID:
+	// labels the list as confirmed IDs and prints the tool warning instead of dropping it.
+	for _, loc := range []struct {
+		lang, openLabel, openWarn, closeLabel, closeWarn string
+	}{
+		{
+			lang:       "ru",
+			openLabel:  "подтверждённые ID созданных правил: нет",
+			openWarn:   "принял правило без ID",
+			closeLabel: "подтверждённые ID удалённых правил: нет",
+			closeWarn:  "Удаление части правил ещё не подтверждено",
+		},
+		{
+			lang:       "en",
+			openLabel:  "confirmed created rule IDs: none",
+			openWarn:   "accepted a rule without returning its ID",
+			closeLabel: "confirmed deleted rule IDs: none",
+			closeWarn:  "Some deletions are still unconfirmed",
+		},
+	} {
+		t.Run("open_partial_unconfirmed_warning/"+loc.lang, func(t *testing.T) {
+			f := newFake()
+			f.omitCreatedID = true
+			mountFake(t, f)
+			t.Setenv("EVO_LANG", loc.lang)
+			i18n.SetLang(loc.lang)
+			t.Cleanup(func() { i18n.SetLang(i18n.EN) })
+			newProcess()
+			code, _, errOut := runCLI(t, "", "vpc", "open-ports", sgTarget, "--port", "8080,8081", "--cidr", "10.0.0.0/8", "--yes")
+			if code == 0 {
+				t.Fatalf("expected non-zero exit on partial open_ports (%s)", loc.lang)
+			}
+			if !strings.Contains(errOut, sgTarget) || !strings.Contains(errOut, loc.openLabel) || !strings.Contains(errOut, loc.openWarn) {
+				t.Fatalf("%s partial open_ports missing confirmed-IDs label or warning:\n%s", loc.lang, errOut)
+			}
+		})
+		t.Run("close_partial_unconfirmed_warning/"+loc.lang, func(t *testing.T) {
+			f := newFake()
+			f.stuckDelete = true
+			const delID = "00000000-0000-4000-8000-00000000d080"
+			f.rules[sgTarget] = []sgRuleState{
+				{ID: delID, Direction: "ingress", EtherType: "IPv4", IPProtocol: "tcp", PortRange: "8080:8080", RemoteIPPrefix: "10.0.0.0/8", State: "created"},
+				{ID: refusedDel, Direction: "ingress", EtherType: "IPv4", IPProtocol: "tcp", PortRange: "8082:8082", RemoteIPPrefix: "10.0.0.0/8", State: "created"},
+			}
+			mountFake(t, f)
+			t.Setenv("EVO_LANG", loc.lang)
+			i18n.SetLang(loc.lang)
+			t.Cleanup(func() { i18n.SetLang(i18n.EN) })
+			newProcess()
+			code, _, errOut := runCLI(t, "", "vpc", "close-ports", sgTarget, "--port", "8080,8082", "--cidr", "10.0.0.0/8", "--yes")
+			if code == 0 {
+				t.Fatalf("expected non-zero exit on partial close_ports (%s)", loc.lang)
+			}
+			if !strings.Contains(errOut, sgTarget) || !strings.Contains(errOut, loc.closeLabel) || !strings.Contains(errOut, loc.closeWarn) {
+				t.Fatalf("%s partial close_ports missing confirmed-IDs label or warning:\n%s", loc.lang, errOut)
+			}
+		})
+	}
 }

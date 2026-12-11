@@ -18,6 +18,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
@@ -467,6 +468,7 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 	if err != nil {
 		return nil, err
 	}
+	srcCanonical := strings.ToLower(strings.TrimSpace(src.id))
 	// The backups of the source, read once: the repeat and the preview.
 	ofSource := func(ctx context.Context) ([]map[string]any, error) {
 		all, err := api.ListBackups(ctx, eng.Config.ProjectID)
@@ -476,10 +478,11 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 		out := make([]map[string]any, 0, len(all))
 		for _, b := range all {
 			row := backupRow(b)
-			if strings.TrimSpace(stringArg(row, "resource_id")) == "" {
-				return nil, pager.Incomplete(i18n.T("a backup in the list has no source resource ID to check", "у резервной копии в списке нет ID исходного ресурса для проверки"))
+			rid, ok := row["resource_id"].(string)
+			if !ok || !images.IsUUID(rid) {
+				return nil, pager.Incomplete(i18n.T("a backup in the list has an invalid source resource ID", "у резервной копии в списке некорректный ID исходного ресурса"))
 			}
-			if row["resource_id"] == src.id {
+			if strings.EqualFold(rid, srcCanonical) {
 				if strings.TrimSpace(stringArg(row, "name")) == "" {
 					return nil, pager.Incomplete(i18n.T("a backup in the list has no name to check", "у резервной копии в списке нет имени для проверки"))
 				}

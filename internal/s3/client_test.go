@@ -12,6 +12,9 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"testing"
+
+	"github.com/minio/minio-go/v7"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 )
 
 // GetObject с пределом: объект больше предела — TooLargeError с размером,
@@ -57,6 +60,9 @@ func TestListBuckets_ShapesAndErrors(t *testing.T) {
 		{"empty list", http.StatusOK, emptyXML, "", 0},
 		{"one bucket", http.StatusOK, oneBucketXML, "", 1},
 		{"unnamed bucket", http.StatusOK, unnamedBucketXML, "", -1},
+		{"other XML root", http.StatusOK, `<OtherResult/>`, "", -1},
+		{"list objects XML root", http.StatusOK, `<ListBucketResult><Name>a</Name><IsTruncated>false</IsTruncated></ListBucketResult>`, "", -1},
+		{"missing Buckets element", http.StatusOK, `<ListAllMyBucketsResult/>`, "", -1},
 		{"null body", http.StatusOK, `null`, "", -1},
 		{"truncated xml", http.StatusOK, `<ListAllMyBucketsResult><Buckets><Bucket>`, "", -1},
 		{"partial status 206", http.StatusPartialContent, emptyXML, "", -1},
@@ -78,8 +84,8 @@ func TestListBuckets_ShapesAndErrors(t *testing.T) {
 			}
 			got, err := c.ListBuckets(context.Background())
 			if tc.want < 0 {
-				if err == nil || got != nil {
-					t.Fatalf("got=%v err=%v, want nil and error", got, err)
+				if err == nil || got != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Fatalf("got=%v err=%v (reason=%s), want nil and API_ERROR", got, err, clierrors.Reason(err))
 				}
 				return
 			}
@@ -93,28 +99,54 @@ func TestListBuckets_ShapesAndErrors(t *testing.T) {
 func TestListObjects_PaginationAndErrors(t *testing.T) {
 	const page1 = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><IsTruncated>true</IsTruncated><NextContinuationToken>p2</NextContinuationToken><Contents><Key>a.txt</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents></ListBucketResult>`
 	const page2 = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><IsTruncated>false</IsTruncated><Contents><Key>b.txt</Key><Size>2</Size><LastModified>2026-10-12T10:00:01Z</LastModified></Contents></ListBucketResult>`
+	const page2Dup = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><IsTruncated>false</IsTruncated><Contents><Key>a.txt</Key><Size>2</Size><LastModified>2026-10-12T10:00:01Z</LastModified></Contents></ListBucketResult>`
+	const page2SameTok = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><IsTruncated>true</IsTruncated><NextContinuationToken>p2</NextContinuationToken><Contents><Key>b.txt</Key><Size>2</Size><LastModified>2026-10-12T10:00:01Z</LastModified></Contents></ListBucketResult>`
+	const page2NoTok = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><IsTruncated>true</IsTruncated><Contents><Key>b.txt</Key><Size>2</Size><LastModified>2026-10-12T10:00:01Z</LastModified></Contents></ListBucketResult>`
 	const empty = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><IsTruncated>false</IsTruncated></ListBucketResult>`
 	const emptyKey = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><IsTruncated>false</IsTruncated><Contents><Key></Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents></ListBucketResult>`
+	const emptyKeyThenMore = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><IsTruncated>false</IsTruncated>` +
+		`<Contents><Key></Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents>` +
+		`<Contents><Key>a.txt</Key><Size>2</Size><LastModified>2026-10-12T10:00:01Z</LastModified></Contents>` +
+		`<Contents><Key>b.txt</Key><Size>3</Size><LastModified>2026-10-12T10:00:02Z</LastModified></Contents>` +
+		`<Contents><Key>c.txt</Key><Size>4</Size><LastModified>2026-10-12T10:00:03Z</LastModified></Contents></ListBucketResult>`
+	const threeObjects = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><IsTruncated>false</IsTruncated>` +
+		`<Contents><Key>a.txt</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents>` +
+		`<Contents><Key>b.txt</Key><Size>2</Size><LastModified>2026-10-12T10:00:01Z</LastModified></Contents>` +
+		`<Contents><Key>c.txt</Key><Size>3</Size><LastModified>2026-10-12T10:00:02Z</LastModified></Contents></ListBucketResult>`
 
 	for _, tc := range []struct {
-		name  string
-		pages []string
-		stat2 int
-		want  int // -1 means error
+		name     string
+		pages    []string
+		stat1    int
+		stat2    int
+		maxKeys  int
+		want     int // -1 means error
+		wantCode string
 	}{
-		{"empty", []string{empty}, http.StatusOK, 0},
-		{"valid two pages", []string{page1, page2}, http.StatusOK, 2},
-		{"empty key", []string{emptyKey}, http.StatusOK, -1},
-		{"null body", []string{`null`}, http.StatusOK, -1},
-		{"broken second page 206", []string{page1, page2}, http.StatusPartialContent, -1},
-		{"broken second page malformed xml", []string{page1, `<ListBucketResult><Contents>`}, http.StatusOK, -1},
-		{"broken second page 404", []string{page1, `<Error><Code>NoSuchBucket</Code><Message>gone</Message></Error>`}, http.StatusNotFound, -1},
+		{"empty", []string{empty}, http.StatusOK, http.StatusOK, 100, 0, ""},
+		{"valid two pages", []string{page1, page2}, http.StatusOK, http.StatusOK, 100, 2, ""},
+		{"early stop by maxKeys", []string{threeObjects}, http.StatusOK, http.StatusOK, 1, 1, ""},
+		{"empty key", []string{emptyKey}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
+		{"empty key before normal objects", []string{emptyKeyThenMore}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
+		{"other XML root", []string{`<OtherResult/>`}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
+		{"list buckets XML root", []string{`<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>`}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
+		{"missing required elements", []string{`<ListBucketResult/>`}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
+		{"null body", []string{`null`}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
+		{"duplicate key on second page", []string{page1, page2Dup}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
+		{"repeated continuation token", []string{page1, page2SameTok}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
+		{"truncated without continuation token", []string{page1, page2NoTok}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
+		{"broken second page 206", []string{page1, page2}, http.StatusOK, http.StatusPartialContent, 100, -1, clierrors.CodeAPIError},
+		{"broken second page malformed xml", []string{page1, `<ListBucketResult><Contents>`}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
+		{"first page 404 is NOT_FOUND", []string{`<Error><Code>NoSuchBucket</Code><Message>gone</Message></Error>`}, http.StatusNotFound, http.StatusOK, 100, -1, clierrors.CodeNotFound},
+		{"broken second page 404 is API_ERROR", []string{page1, `<Error><Code>NoSuchBucket</Code><Message>gone</Message></Error>`}, http.StatusOK, http.StatusNotFound, 100, -1, clierrors.CodeAPIError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reads := 0
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				reads++
-				if reads == 2 {
+				if reads == 1 && tc.stat1 != http.StatusOK {
+					w.WriteHeader(tc.stat1)
+				} else if reads == 2 {
 					if tok := r.URL.Query().Get("continuation-token"); tok != "p2" {
 						t.Errorf("second page continuation-token = %q, want p2", tok)
 					}
@@ -129,10 +161,10 @@ func TestListObjects_PaginationAndErrors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := c.ListObjects(context.Background(), "demo-bucket", "", 100)
+			got, err := c.ListObjects(context.Background(), "demo-bucket", "", tc.maxKeys)
 			if tc.want < 0 {
-				if err == nil || got != nil {
-					t.Fatalf("got=%v err=%v, want nil and error", got, err)
+				if err == nil || got != nil || clierrors.Reason(err) != tc.wantCode {
+					t.Fatalf("got=%v err=%v (reason=%s), want nil and %s", got, err, clierrors.Reason(err), tc.wantCode)
 				}
 				return
 			}
@@ -141,6 +173,77 @@ func TestListObjects_PaginationAndErrors(t *testing.T) {
 			}
 			if tc.want == 2 && got[1].Key != "b.txt" {
 				t.Errorf("second object = %+v, want b.txt", got[1])
+			}
+		})
+	}
+}
+
+func TestS3List_FormatViolationIsNotRetried(t *testing.T) {
+	retry, unit := minio.MaxRetry, minio.DefaultRetryUnit
+	minio.MaxRetry, minio.DefaultRetryUnit = 2, 0
+	t.Cleanup(func() { minio.MaxRetry, minio.DefaultRetryUnit = retry, unit })
+
+	const bucketsOK = `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Buckets></Buckets></ListAllMyBucketsResult>`
+	const page1 = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><IsTruncated>true</IsTruncated><NextContinuationToken>p2</NextContinuationToken><Contents><Key>a.txt</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents></ListBucketResult>`
+	const page2 = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><IsTruncated>false</IsTruncated><Contents><Key>b.txt</Key><Size>2</Size><LastModified>2026-10-12T10:00:01Z</LastModified></Contents></ListBucketResult>`
+
+	for _, tc := range []struct {
+		name         string
+		listObjects  bool
+		status       int
+		contentRange string
+		wantRequests int
+	}{
+		{"buckets 206 not retried", false, http.StatusPartialContent, "", 1},
+		{"buckets Content-Range not retried", false, http.StatusOK, "bytes 0-10/20", 1},
+		{"objects second page 206 not retried", true, http.StatusPartialContent, "", 2},
+		{"objects second page Content-Range not retried", true, http.StatusOK, "bytes 0-10/20", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if !tc.listObjects {
+					if calls == 1 {
+						if tc.contentRange != "" {
+							w.Header().Set("Content-Range", tc.contentRange)
+						}
+						w.WriteHeader(tc.status)
+					}
+					_, _ = w.Write([]byte(bucketsOK))
+					return
+				}
+				if calls == 1 {
+					_, _ = w.Write([]byte(page1))
+					return
+				}
+				if calls == 2 {
+					if tc.contentRange != "" {
+						w.Header().Set("Content-Range", tc.contentRange)
+					}
+					w.WriteHeader(tc.status)
+				}
+				_, _ = w.Write([]byte(page2))
+			}))
+			defer srv.Close()
+
+			c, err := New(Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "s"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.listObjects {
+				got, err := c.ListBuckets(context.Background())
+				if err == nil || got != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Fatalf("got=%v err=%v (reason=%s), want nil and API_ERROR", got, err, clierrors.Reason(err))
+				}
+			} else {
+				got, err := c.ListObjects(context.Background(), "demo-bucket", "", 100)
+				if err == nil || got != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Fatalf("got=%v err=%v (reason=%s), want nil and API_ERROR", got, err, clierrors.Reason(err))
+				}
+			}
+			if calls != tc.wantRequests {
+				t.Fatalf("requests = %d, want %d (must not retry format violation)", calls, tc.wantRequests)
 			}
 		})
 	}

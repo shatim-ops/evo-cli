@@ -7,6 +7,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
@@ -61,6 +62,80 @@ func portGroupPreview(message, project string, group *provision.SecurityGroup) m
 type portRuleChange struct {
 	ID   string `json:"id"`
 	Port int    `json:"port"`
+}
+
+type pendingPortRule struct {
+	ID   string
+	Port int
+}
+
+func sgRuleStateError(groupName, state string) error {
+	return clierrors.New(clierrors.CodeAPIError,
+		i18n.Tf("the new rule of security group %s is in state %s after the create",
+			"новое правило группы безопасности %s после создания в состоянии %s", quoteCloud(groupName), quoteCloud(state)),
+		i18n.T("Check the group's rules with list_security_groups (rules=true).",
+			"Проверьте правила группы через list_security_groups (rules=true)."))
+}
+
+// confirmCreatedPortRules waits for rules returned in a non-terminal state
+// (such as "creating") to reach "created" or fail, reading the same group's
+// rules completely.
+func (s *Registry) confirmCreatedPortRules(ctx context.Context, eng *engine.Engine, group *provision.SecurityGroup, pending []pendingPortRule) (confirmed []portRuleChange, failed map[int]error, unresolved []pendingPortRule) {
+	if len(pending) == 0 {
+		return nil, nil, nil
+	}
+	remaining := make(map[string]pendingPortRule, len(pending))
+	for _, p := range pending {
+		remaining[p.ID] = p
+	}
+	confirmedByID := make(map[string]portRuleChange, len(pending))
+	failedByPort := make(map[int]error)
+	const doneState, waitingState = "done", "creating"
+	_, _, _, _, _ = waitState(ctx, eng, sgRuleMadeTimeout,
+		func(ctx context.Context) (string, bool, error) {
+			rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, group.ID)
+			if err != nil {
+				return "", false, nil
+			}
+			byID := make(map[string]*provision.SGRule, len(rules))
+			for _, r := range rules {
+				if r != nil && r.ID != "" {
+					byID[r.ID] = r
+				}
+			}
+			for id, p := range remaining {
+				r, ok := byID[id]
+				if !ok {
+					continue
+				}
+				st := firstNonEmptyStr(strings.TrimSpace(r.State), "created")
+				switch {
+				case st == "created":
+					confirmedByID[id] = portRuleChange{ID: id, Port: p.Port}
+					delete(remaining, id)
+				case sgRuleFailed(st) || engine.DeletingState(st):
+					failedByPort[p.Port] = sgRuleStateError(group.Name, st)
+					delete(remaining, id)
+				}
+			}
+			if len(remaining) == 0 {
+				return doneState, true, nil
+			}
+			return waitingState, true, nil
+		},
+		func(string) string {
+			return i18n.T("waiting for new security group rules to be created…", "жду создания новых правил группы безопасности…")
+		},
+		func(st string) (bool, error) { return st == doneState, nil })
+
+	for _, p := range pending {
+		if c, ok := confirmedByID[p.ID]; ok {
+			confirmed = append(confirmed, c)
+		} else if _, isFailed := failedByPort[p.Port]; !isFailed {
+			unresolved = append(unresolved, p)
+		}
+	}
+	return confirmed, failedByPort, unresolved
 }
 
 // A successful DELETE can leave the rule in "deleting". Verify all

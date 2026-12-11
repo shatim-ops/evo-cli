@@ -315,6 +315,10 @@ func TestAlreadyDeleted_Answer(t *testing.T) {
 func liveWorld(w http.ResponseWriter, r *http.Request) bool {
 	if r.URL.Host == "s3.cloud.ru" || strings.HasSuffix(r.URL.Host, ".s3.cloud.ru") {
 		w.Header().Set("Content-Type", "application/xml")
+		if strings.Trim(r.URL.Path, "/") == "" {
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Buckets></Buckets></ListAllMyBucketsResult>`)
+			return true
+		}
 		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`+
 			`<Name>`+liveName+`</Name><KeyCount>1</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated>`+
 			`<Contents><Key>`+liveName+`</Key><Size>1</Size></Contents></ListBucketResult>`)

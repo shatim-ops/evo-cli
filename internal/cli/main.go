@@ -904,6 +904,9 @@ func handleError(p *output.Printer, err error) {
 	}
 	if line := portRulePartialLine(details); line != "" {
 		p.Errorf("%s", line)
+		if warn, _ := details["warning"].(string); warn != "" {
+			p.Errorf("%s", warn)
+		}
 	}
 	// --verbose: the underlying cause too (SSH exit status, HTTP error),
 	// which the message and hint summarise (QA r4 Q14).
@@ -928,8 +931,8 @@ func portRulePartialLine(details map[string]any) string {
 	for _, spec := range []struct {
 		key, en, ru string
 	}{
-		{"created_rules", "created rules", "созданные правила"},
-		{"deleted_rules", "deleted rules", "удалённые правила"},
+		{"created_rules", "confirmed created rule IDs", "подтверждённые ID созданных правил"},
+		{"deleted_rules", "confirmed deleted rule IDs", "подтверждённые ID удалённых правил"},
 	} {
 		raw, ok := details[spec.key].([]any)
 		if !ok {

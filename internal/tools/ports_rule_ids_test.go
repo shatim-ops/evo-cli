@@ -7,7 +7,10 @@ package tools
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"slices"
+	"strings"
 	"testing"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -22,6 +25,7 @@ type portsIDWorld struct {
 	refuseDeleteID  string
 	goneOnDeleteID  string
 	noCreateID      bool
+	overrideCreate  func(rule provision.SGRule, made *provision.SGRule) *provision.SGRule
 }
 
 func newPortsIDWorld() *portsIDWorld {
@@ -39,6 +43,9 @@ func (w *portsIDWorld) AddSecurityGroupRule(ctx context.Context, groupID, projec
 		return nil, &provision.StatusError{Status: 422, Body: "refused"}
 	}
 	made, err := w.sgMakeWorld.AddSecurityGroupRule(ctx, groupID, projectID, rule)
+	if err == nil && w.overrideCreate != nil {
+		return w.overrideCreate(rule, made), nil
+	}
 	if w.noCreateID && err == nil {
 		return &provision.SGRule{}, nil
 	}
@@ -202,14 +209,107 @@ func TestPortsRuleIDs_TotalFailure(t *testing.T) {
 }
 
 func TestPortsRuleIDs_NoIDInCreateResponse(t *testing.T) {
-	w := newPortsIDWorld()
-	w.noCreateID = true
-	reg, _ := sgRegistryOver(t, w)
-	open := callPortsForIDs(t, reg, "open_ports", "ok", 8080)
-	if len(w.groupRules(t, sgOtherGroup)) != 1 || !slices.Equal(stringList(open["opened"]), []string{"8080"}) || open["warning"] == nil {
-		t.Fatalf("accepted create without an ID: %v", open)
+	for _, tc := range []struct {
+		name  string
+		id    string
+		state string
+	}{
+		{"empty", "", ""},
+		{"whitespace_only", "   ", "created"},
+		{"padded", " 00000000-0000-4000-8000-000000000099 ", "created"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newPortsIDWorld()
+			w.overrideCreate = func(_ provision.SGRule, _ *provision.SGRule) *provision.SGRule {
+				return &provision.SGRule{ID: tc.id, State: tc.state}
+			}
+			reg, _ := sgRegistryOver(t, w)
+			open := callPortsForIDs(t, reg, "open_ports", "ok", 8080)
+			if len(w.groupRules(t, sgOtherGroup)) != 1 || !slices.Equal(stringList(open["opened"]), []string{"8080"}) || open["warning"] == nil {
+				t.Fatalf("accepted create with unusable ID %q: %v", tc.id, open)
+			}
+			assertPortsRuleIDs(t, open, "created_rules")
+		})
 	}
-	assertPortsRuleIDs(t, open, "created_rules")
+}
+
+func TestOpenPorts_CreateResponseStates(t *testing.T) {
+	t.Run("created_directly", func(t *testing.T) {
+		w := newPortsIDWorld()
+		w.overrideCreate = func(_ provision.SGRule, made *provision.SGRule) *provision.SGRule {
+			cp := *made
+			cp.State = "created"
+			return &cp
+		}
+		reg, _ := sgRegistryOver(t, w)
+		open := callPortsForIDs(t, reg, "open_ports", "ok", 8080)
+		if open["warning"] != nil || !slices.Equal(stringList(open["opened"]), []string{"8080"}) {
+			t.Fatalf("direct created should succeed without warning: %v", open)
+		}
+		assertPortsRuleIDs(t, open, "created_rules", w.groupRules(t, sgOtherGroup)...)
+	})
+
+	t.Run("error_creating_direct", func(t *testing.T) {
+		w := newPortsIDWorld()
+		w.overrideCreate = func(_ provision.SGRule, made *provision.SGRule) *provision.SGRule {
+			cp := *made
+			cp.State = "error_creating"
+			return &cp
+		}
+		reg, _ := sgRegistryOver(t, w)
+		open := callPortsForIDs(t, reg, "open_ports", "error", 8080)
+		if len(stringList(open["opened"])) != 0 || !slices.Equal(stringList(open["failed"]), []string{"8080"}) {
+			t.Fatalf("error_creating must fail, not mark port opened: %v", open)
+		}
+		assertPortsRuleIDs(t, open, "created_rules")
+	})
+
+	t.Run("error_creating_partial", func(t *testing.T) {
+		w := newPortsIDWorld()
+		w.overrideCreate = func(rule provision.SGRule, made *provision.SGRule) *provision.SGRule {
+			cp := *made
+			if rule.PortRange == "8081:8081" {
+				cp.State = "error_creating"
+			} else {
+				cp.State = "created"
+			}
+			return &cp
+		}
+		reg, _ := sgRegistryOver(t, w)
+		open := callPortsForIDs(t, reg, "open_ports", "partial", 8080, 8081)
+		if !slices.Equal(stringList(open["opened"]), []string{"8080"}) || !slices.Equal(stringList(open["failed"]), []string{"8081"}) {
+			t.Fatalf("expected 8080 opened and 8081 failed: %v", open)
+		}
+		var want []portRuleChange
+		for _, r := range w.groupRules(t, sgOtherGroup) {
+			if r.Port == 8080 {
+				want = append(want, r)
+			}
+		}
+		assertPortsRuleIDs(t, open, "created_rules", want...)
+	})
+
+	t.Run("creating_fails_on_confirm_read", func(t *testing.T) {
+		w := newPortsIDWorld()
+		w.broken = true
+		reg, _ := sgRegistryOver(t, w)
+		open := callPortsForIDs(t, reg, "open_ports", "error", 8080)
+		if len(stringList(open["opened"])) != 0 || !slices.Equal(stringList(open["failed"]), []string{"8080"}) {
+			t.Fatalf("rule turning error_creating on read must fail: %v", open)
+		}
+		assertPortsRuleIDs(t, open, "created_rules")
+	})
+
+	t.Run("creating_still_unfinished_warns_without_confirming_id", func(t *testing.T) {
+		w := newPortsIDWorld()
+		w.slow = true
+		reg, _ := sgRegistryOver(t, w)
+		open := callPortsForIDs(t, reg, "open_ports", "ok", 8080)
+		if open["warning"] == nil {
+			t.Fatalf("unfinished creating rule must emit warning: %v", open)
+		}
+		assertPortsRuleIDs(t, open, "created_rules")
+	})
 }
 
 func TestOpenPorts_IncompleteRulesListBlocksWrites(t *testing.T) {
@@ -221,6 +321,45 @@ func TestOpenPorts_IncompleteRulesListBlocksWrites(t *testing.T) {
 	})
 	if !isErr || got["reason"] != clierrors.CodeAPIError || w.added() != 0 {
 		t.Fatalf("broken rules list must fail closed with 0 POSTs: isErr=%v added=%d (%s)", isErr, w.added(), text)
+	}
+}
+
+func TestOpenAndClosePorts_OverlappingRulePagesBlockWritesOverHTTP(t *testing.T) {
+	const sgID = "00000000-0000-4000-8000-0000000000c1"
+	for _, tool := range []string{"open_ports", "close_ports"} {
+		t.Run(tool, func(t *testing.T) {
+			var pages, posts, deletes int
+			fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+				switch {
+				case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/rules"):
+					posts++
+					http.Error(w, "unexpected POST", http.StatusMethodNotAllowed)
+				case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/rules/"):
+					deletes++
+					http.Error(w, "unexpected DELETE", http.StatusMethodNotAllowed)
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/security-groups":
+					_, _ = io.WriteString(w, fmt.Sprintf(`{"items":[{"id":%q,"name":"app-sg","project_id":%q}],"total":1}`, sgID, dbaasProject))
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/security-groups/"+sgID+"/rules":
+					pages++
+					// Page 1 returns r1, page 2 repeats r1 alongside r2 with total=3:
+					// offset reaches 3 with only 2 unique rules (the 3rd rule is missing).
+					if pages == 1 {
+						_, _ = io.WriteString(w, `{"items":[{"id":"r1","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"80:80","remote_ip_prefix":"10.0.0.0/8"}],"total":3,"offset":0}`)
+					} else {
+						_, _ = io.WriteString(w, `{"items":[{"id":"r1","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"80:80","remote_ip_prefix":"10.0.0.0/8"},{"id":"r2","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"443:443","remote_ip_prefix":"10.0.0.0/8"}],"total":3,"offset":1}`)
+					}
+				default:
+					return false
+				}
+				return true
+			}}
+			got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), tool, map[string]any{
+				"security_group": sgID, "ports": []any{8080}, "cidr": "10.0.0.0/8", "confirmed": true,
+			})
+			if !failed || got["reason"] != clierrors.CodeAPIError || pages != 2 || posts != 0 || deletes != 0 {
+				t.Fatalf("%s on overlapping rule pages: failed=%v reason=%v pages=%d posts=%d deletes=%d (%s)", tool, failed, got["reason"], pages, posts, deletes, raw)
+			}
+		})
 	}
 }
 

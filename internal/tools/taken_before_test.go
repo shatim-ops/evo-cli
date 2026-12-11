@@ -157,3 +157,34 @@ func TestCreate_NeverTakesWhatWasThereBefore(t *testing.T) {
 		}
 	}
 }
+
+// TestBackupCreate_SameSourceCreatedPreventsDuplicateWrite proves that an
+// existing backup in state "created" for the same disk blocks a duplicate POST
+// with status=already_exists and the existing backup's ID, while a same-named
+// backup of a different disk does not.
+func TestBackupCreate_SameSourceCreatedPreventsDuplicateWrite(t *testing.T) {
+	foreignBackup := `{"id":"0f0f0000-0000-4000-8000-0000000000f1","name":"web","state":"created","created_at":"2020-01-01T00:00:00Z","resource":{"resource_id":"` + takenBefore + `","resource_type":"disk"}}`
+	sameDiskBackup := `{"id":"` + takenBefore + `","name":"web","state":"created","created_at":"2020-01-01T00:00:00Z","resource":{"resource_id":"` + contractID + `","resource_type":"disk"}}`
+	rt := &contractRT{
+		kind:      "200",
+		body:      `{"items":[` + foreignBackup + `,` + sameDiskBackup + `],"total":2,"id":"` + contractID + `","name":"data","size":10,"availability_zone":{"name":"ru.AZ-1"}}`,
+		writeBody: `{"truncated`,
+	}
+	reg := contractReg(t, rt)
+	tl, ok := reg.Lookup("backup_create")
+	if !ok {
+		t.Fatal("backup_create not registered")
+	}
+	text, isErr, pan := contractCall(tl, map[string]any{"name": "web", "disk_id": contractID, "confirmed": true}, contractCallLimit)
+	writes := contractWrites(rt.take())
+	if pan != "" {
+		t.Fatalf("backup_create panicked: %s", pan)
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(text), &m); err != nil {
+		t.Fatalf("decode answer: %v (%s)", err, text)
+	}
+	if isErr || m["status"] != "already_exists" || m["backup_id"] != takenBefore || writes != 0 {
+		t.Fatalf("same-source created backup must return already_exists with existing ID and 0 POSTs: isErr=%v status=%v backup_id=%v writes=%d (%s)", isErr, m["status"], m["backup_id"], writes, text)
+	}
+}
