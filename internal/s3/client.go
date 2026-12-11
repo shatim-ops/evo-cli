@@ -290,13 +290,6 @@ func notFound(err error, bucket, key string) error {
 	return err
 }
 
-// PutObject uploads bytes to bucket/key.
-func (c *Client) PutObject(ctx context.Context, bucket, key string, data []byte, contentType string) (int64, error) {
-	ctx = httpretry.Operation(ctx)
-	res, err := c.PutObjectMeta(ctx, bucket, key, data, contentType)
-	return res.Size, err
-}
-
 // PutObjectMeta uploads bytes to bucket/key and returns size and version metadata.
 func (c *Client) PutObjectMeta(ctx context.Context, bucket, key string, data []byte, contentType string) (PutResult, error) {
 	ctx = httpretry.Operation(ctx)
@@ -308,13 +301,6 @@ func (c *Client) PutObjectMeta(ctx context.Context, bucket, key string, data []b
 		return PutResult{}, fmt.Errorf(i18n.T("put object: %w", "загрузка объекта: %w"), err)
 	}
 	return PutResult{Size: info.Size, VersionID: info.VersionID}, nil
-}
-
-// RemoveObject deletes bucket/key.
-func (c *Client) RemoveObject(ctx context.Context, bucket, key string) error {
-	ctx = httpretry.Operation(ctx)
-	_, err := c.RemoveObjectMeta(ctx, bucket, key)
-	return err
 }
 
 // RemoveObjectMeta deletes bucket/key and reports whether S3 only added a
