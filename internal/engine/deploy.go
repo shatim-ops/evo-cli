@@ -1077,7 +1077,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 			// its floating_ip_id so 'evo destroy' finishes the job (QA H2).
 			rctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
-			gone := e.waitVMGone(rctx, vm.ID)
+			gone, _ := e.waitVMGone(rctx, vm.ID)
 			ferr := e.releaseFloatingIP(rctx, &rec)
 			if !gone && ferr == nil {
 				// Deletion accepted but not confirmed: keep the record, or
@@ -2528,38 +2528,37 @@ func (e *Engine) ReleaseBootFIP(fip *provision.FloatingIP, projectID string) err
 	return e.releaseBootFIP(fip, projectID)
 }
 
-// waitVMGone polls until the VM is not found, ctx ends or
-// Timings.DestroyPollTimeout passes. Best effort: the FIP release after it
-// retries on its own.
-func (e *Engine) waitVMGone(ctx context.Context, vmID string) bool {
+// waitVMGone polls until the VM is not found, ctx ends or DestroyPollTimeout
+// passes. It returns the last nonempty status observed during the wait.
+func (e *Engine) waitVMGone(ctx context.Context, vmID string) (gone bool, lastStatus string) {
 	t := e.timings()
 	deadline := time.Now().Add(t.DestroyPollTimeout)
-	last := ""
-	for time.Now().Before(deadline) {
+	for ctx.Err() == nil && time.Now().Before(deadline) {
 		vm, err := e.Cloud.GetVM(ctx, vmID)
 		if err != nil {
 			var ce *clerrors.CLIError
 			if stderrors.As(err, &ce) && ce.Code == clerrors.CodeVMNotFound {
-				return true
+				return true, lastStatus
 			}
-		} else if vm != nil && vm.Status != last {
+		} else if vm != nil && vm.Status != "" && vm.Status != lastStatus {
 			// The wait says the VM's state when it changes (CLAUDE.md §6,
 			// axis 2), not only that time passes.
-			last = vm.Status
+			lastStatus = vm.Status
 			e.Printer.Step(0, 0, i18n.Tf("VM %s: %s, waiting until it is deleted…", "ВМ %s: %s, жду, пока она удалится…", vmID, vm.Status))
 		}
 		select {
 		case <-ctx.Done():
-			return false
+			return false, lastStatus
 		case <-time.After(t.DestroyPollInterval):
 		}
 	}
-	return false
+	return false, lastStatus
 }
 
-// WaitVMGone is waitVMGone for MCP destroy by vm_id: true once the VM is
-// not found.
-func (e *Engine) WaitVMGone(ctx context.Context, vmID string) bool { return e.waitVMGone(ctx, vmID) }
+// WaitVMGone is waitVMGone for MCP destroy by vm_id.
+func (e *Engine) WaitVMGone(ctx context.Context, vmID string) (gone bool, lastStatus string) {
+	return e.waitVMGone(ctx, vmID)
+}
 
 // ReleaseFloatingIP releases the FIP with the ID stored in the receipt,
 // retrying while the platform still

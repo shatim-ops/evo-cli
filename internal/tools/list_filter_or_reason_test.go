@@ -32,7 +32,11 @@ import (
 var everyItem = map[string]any{
 	"id": "11111111-1111-4111-8111-111111111111", "name": "n", "displayName": "n",
 	"state": "running", "status": "RUNNING",
+	"type":                 "regular",
+	"ip_address":           "192.0.2.10",
+	"vm":                   nil,
 	"subnet":               "192.0.2.0/24",
+	"security_groups":      []any{},
 	"availability_zone":    map[string]any{"id": "22222222-2222-4222-8222-222222222222", "name": "ru.AZ-1"},
 	"availability_zone_id": "22222222-2222-4222-8222-222222222222", "zone": "ru.AZ-1", "zoneId": "ru.AZ-1",
 }

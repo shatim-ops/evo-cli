@@ -204,6 +204,9 @@ func ShowStatus(p *output.Printer, st DeploymentStatus, refreshed bool) {
 	active := &shown
 	headers := []string{i18n.T("Property", "Параметр"), i18n.T("Value", "Значение")}
 	rows := [][]string{{"ID", shown.ID}}
+	if shown.ProjectID != "" {
+		rows = append(rows, []string{i18n.T("Project", "Проект"), shown.ProjectID})
+	}
 	if shown.VMName != "" {
 		rows = append(rows, []string{i18n.T("VM name", "Имя ВМ"), shown.VMName})
 	}
@@ -211,6 +214,9 @@ func ShowStatus(p *output.Printer, st DeploymentStatus, refreshed bool) {
 		[]string{i18n.T("VM ID", "ID ВМ"), shown.VMID},
 		[]string{i18n.T("VM IP", "IP ВМ"), shown.VMIP},
 	)
+	if shown.SSHUser != "" {
+		rows = append(rows, []string{i18n.T("SSH user", "Пользователь SSH"), shown.SSHUser})
+	}
 	if st.AccessFile != "" {
 		rows = append(rows, []string{i18n.T("Owner’s password file (evo configuration directory)", "Файл с паролем для владельца (в каталоге настроек evo)"), st.AccessFile})
 	}
