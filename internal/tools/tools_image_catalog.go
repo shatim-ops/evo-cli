@@ -148,7 +148,7 @@ func (s *Registry) handleImageList(ctx context.Context, args map[string]any) (st
 		out["hidden_not_in_project"] = res.HiddenNotInProject
 	}
 	if res.HiddenNotInProject > 0 || hasNotInProject(res.Images) {
-		out["note"] = notInProjectNote
+		out["note"] = i18n.T(notInProjectNote, notInProjectNoteRU)
 	}
 	if res.Warning != "" {
 		out["warning"] = res.Warning

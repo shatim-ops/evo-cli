@@ -32,7 +32,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
-func auditRegistry(t *testing.T, root, defaultProj, keyID, secret string, api http.RoundTripper) *Registry {
+func asyncReceiptRegistry(t *testing.T, root, defaultProj, keyID, secret string, api http.RoundTripper) *Registry {
 	t.Helper()
 	old := httpretry.DefaultBase
 	httpretry.DefaultBase = api
@@ -57,9 +57,9 @@ func auditRegistry(t *testing.T, root, defaultProj, keyID, secret string, api ht
 	return r
 }
 
-// H1: Two concurrent confirmed ca_deploy calls must atomically reserve
+// Two concurrent confirmed ca_deploy calls must atomically reserve
 // (project, name) so only one POST is sent while the first response is held.
-func TestAudit_H1_ConcurrentCaDeploySendsOnePost(t *testing.T) {
+func TestCaDeploy_ConcurrentConfirmedSendsOnePost(t *testing.T) {
 	faultToolsIsolate(t)
 	var posts atomic.Int32
 	inPost := make(chan struct{})
@@ -117,11 +117,11 @@ func TestAudit_H1_ConcurrentCaDeploySendsOnePost(t *testing.T) {
 	}
 }
 
-// H2: Failing to write the made/ receipt must keep the sent intent and
+// Failing to write the made/ receipt must keep the sent intent and
 // repeatOfMade must distinguish ENOENT from storage errors (e.g. regular file
 // in place of made/). Even across a fresh Registry (new process) and after
 // removing the blocker file, total POSTs must stay <= 1.
-func TestAudit_H2_RememberMadeFailureAndNonDirMade(t *testing.T) {
+func TestMadeReceipt_WriteFailureAndNonDirGuardRepeats(t *testing.T) {
 	faultToolsIsolate(t)
 
 	t.Run("blocker_file_present_before_first_call", func(t *testing.T) {
@@ -208,10 +208,10 @@ func TestAudit_H2_RememberMadeFailureAndNonDirMade(t *testing.T) {
 	})
 }
 
-// H3: cert_issue_le repeat must verify operation ID matches the saved
-// operation A before retiring the receipt. A terminal error for operation B
-// (or empty ID) must keep the receipt and send only 1 POST.
-func TestAudit_H3_CertIssueLERepeatMismatchedOperationID(t *testing.T) {
+// cert_issue_le repeat must verify operation ID matches the saved operation A
+// before retiring the receipt. A terminal error for operation B (or empty ID)
+// must keep the receipt and send only 1 POST.
+func TestCertIssueLE_RepeatRejectsMismatchedOperationID(t *testing.T) {
 	faultToolsIsolate(t)
 	const (
 		opA = "00000000-0000-4000-8000-00000000a001"
@@ -265,11 +265,11 @@ func TestAudit_H3_CertIssueLERepeatMismatchedOperationID(t *testing.T) {
 	}
 }
 
-// H4: Standalone vpc_route_delete receipt must bind to the owning project from
+// Standalone vpc_route_delete receipt must bind to the owning project from
 // routeDeletionView.parent (not config default), survive default project
 // changes with a shared state directory, and refuse to send DELETE when parent
-// projectId is missing or VPC ID does not match.
-func TestAudit_H4_StandaloneRouteDeleteOwnerFromParent(t *testing.T) {
+// projectId is missing or the returned parent VPC ID does not match.
+func TestVpcRouteDelete_StandaloneOwnerFromParentVPC(t *testing.T) {
 	faultToolsIsolate(t)
 	routeList := "/v1/vpcs/" + faultVPC + "/routes/static"
 
@@ -302,7 +302,7 @@ func TestAudit_H4_StandaloneRouteDeleteOwnerFromParent(t *testing.T) {
 		root := t.TempDir()
 
 		// First delete with default project cfgProjA != ownerProject.
-		r1 := auditRegistry(t, root, cfgProjA, "key-audit", "secret-audit", api)
+		r1 := asyncReceiptRegistry(t, root, cfgProjA, "key-route", "secret-route", api)
 		delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
 		if _, text, isErr := callNamed(t, r1, "vpc_route_delete", delArgs); isErr || deletes.Load() != 1 {
 			t.Fatalf("first delete: isErr=%v deletes=%d\n%s", isErr, deletes.Load(), text)
@@ -319,7 +319,7 @@ func TestAudit_H4_StandaloneRouteDeleteOwnerFromParent(t *testing.T) {
 		}
 
 		// Switch default project to cfgProjB with same state directory: repeat must still find receipt and send 0 new DELETEs.
-		r2 := auditRegistry(t, root, cfgProjB, "key-audit", "secret-audit", api)
+		r2 := asyncReceiptRegistry(t, root, cfgProjB, "key-route", "secret-route", api)
 		m2, text2, isErr2 := callNamed(t, r2, "vpc_route_delete", delArgs)
 		if isErr2 || deletes.Load() != 1 || m2["operation_id"] != opID {
 			t.Fatalf("repeat after default project switch: isErr=%v deletes=%d op=%v\n%s", isErr2, deletes.Load(), m2["operation_id"], text2)
@@ -350,12 +350,37 @@ func TestAudit_H4_StandaloneRouteDeleteOwnerFromParent(t *testing.T) {
 			t.Fatalf("missing parent projectId should stop DELETE: isErr=%v deletes=%d\n%s", isErr, deletes.Load(), text)
 		}
 	})
+
+	t.Run("mismatched_parent_vpc_id_stops_delete", func(t *testing.T) {
+		var deletes atomic.Int32
+		api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+				fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, resOther, raProject) // wrong VPC ID
+			case req.Method == http.MethodGet && req.URL.Path == routeList:
+				fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24"}]}`, resMine)
+			case req.Method == http.MethodDelete:
+				deletes.Add(1)
+				io.WriteString(rec, `{"id":"op-bad","done":false}`)
+			default:
+				http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+			}
+			return rec.Result(), nil
+		})
+		r := waitingRegistry(t, api)
+		_, text, isErr := callNamed(t, r, "vpc_route_delete", map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true})
+		if !isErr || deletes.Load() != 0 {
+			t.Fatalf("mismatched parent VPC ID should stop DELETE: isErr=%v deletes=%d\n%s", isErr, deletes.Load(), text)
+		}
+	})
 }
 
-// H5: Lost response, dead sender after sent-mark, or receipt update failure on
-// standalone vpc_route_delete must retain protection so repeats do not send a
-// second DELETE while the route stays listed.
-func TestAudit_H5_StandaloneRouteDeleteLostResponseAndSentRestart(t *testing.T) {
+// Lost response or dead sender after sent-mark on standalone vpc_route_delete
+// must retain protection so repeats do not send a second DELETE while the route
+// stays listed.
+func TestVpcRouteDelete_StandaloneLostResponseAndRestartProtection(t *testing.T) {
 	faultToolsIsolate(t)
 	routeList := "/v1/vpcs/" + faultVPC + "/routes/static"
 
@@ -447,9 +472,9 @@ func TestAudit_H5_StandaloneRouteDeleteLostResponseAndSentRestart(t *testing.T) 
 	})
 }
 
-// M1: Direct repeat after deleteSucceeded must NOT send a second DELETE while
-// the route still appears in a lagging list.
-func TestAudit_M1_DirectRepeatAfterDeleteSucceededSendsOneDelete(t *testing.T) {
+// Direct repeat after deleteSucceeded must NOT send a second DELETE while the
+// route still appears in a lagging list.
+func TestVpcRouteDelete_RepeatAfterDeleteSucceededSendsOneDelete(t *testing.T) {
 	faultToolsIsolate(t)
 	const opID = "00000000-0000-4000-8000-00000000e501"
 	routeList := "/v1/vpcs/" + faultVPC + "/routes/static"
@@ -514,10 +539,10 @@ func TestAudit_M1_DirectRepeatAfterDeleteSucceededSendsOneDelete(t *testing.T) {
 	}
 }
 
-// M2: Empty route list while the first DELETE is still in flight must return
+// Empty route list while the first DELETE is still in flight must return
 // status=deleting (not premature already_deleted); unreadable receipt must
 // report an error (not already_deleted).
-func TestAudit_M2_NoPrematureAlreadyDeleted(t *testing.T) {
+func TestVpcRouteDelete_NoPrematureAlreadyDeletedWhileInFlightOrCorrupt(t *testing.T) {
 	faultToolsIsolate(t)
 	routeList := "/v1/vpcs/" + faultVPC + "/routes/static"
 
@@ -549,7 +574,7 @@ func TestAudit_M2_NoPrematureAlreadyDeleted(t *testing.T) {
 				mu.Unlock()
 				close(inDelete)
 				<-releaseDelete
-				io.WriteString(rec, `{"id":"op-m2","done":false}`)
+				io.WriteString(rec, `{"id":"op-inflight","done":false}`)
 			default:
 				http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
 			}
@@ -604,9 +629,9 @@ func TestAudit_M2_NoPrematureAlreadyDeleted(t *testing.T) {
 	})
 }
 
-// M3: A delayed empty vpc_routes GET started before a new no-op DELETE receipt
-// was created must NOT retire that newer receipt.
-func TestAudit_M3_StaleEmptyListDoesNotRetireNewerReceipt(t *testing.T) {
+// A delayed empty vpc_routes GET started before a new no-op DELETE receipt was
+// created must NOT retire that newer receipt.
+func TestVpcRoutes_StaleEmptyListDoesNotRetireNewerDeleteReceipt(t *testing.T) {
 	faultToolsIsolate(t)
 	routeList := "/v1/vpcs/" + faultVPC + "/routes/static"
 	inList := make(chan struct{})
@@ -668,11 +693,11 @@ func TestAudit_M3_StaleEmptyListDoesNotRetireNewerReceipt(t *testing.T) {
 	}
 }
 
-// M4: If a route appears before vpc_route_create publishes its made/ receipt,
-// the first vpc_route_delete writes a standalone receipt; once made/ is
-// published, the second vpc_route_delete must STILL see the standalone receipt
-// and send strictly 1 DELETE.
-func TestAudit_M4_DelayedCreateAndTwoDeletesSendOneDelete(t *testing.T) {
+// If a route appears before vpc_route_create publishes its made/ receipt, the
+// first vpc_route_delete writes a standalone receipt; once made/ is published,
+// the second vpc_route_delete must STILL see the standalone receipt and send
+// strictly 1 DELETE.
+func TestVpcRouteDelete_DelayedCreatePublicationAndTwoDeletesSendOne(t *testing.T) {
 	faultToolsIsolate(t)
 	const (
 		createOp = "00000000-0000-4000-8000-00000000c401"
@@ -751,9 +776,9 @@ func TestAudit_M4_DelayedCreateAndTwoDeletesSendOneDelete(t *testing.T) {
 	}
 }
 
-// M5: If acquiring the interprocess lock times out while a newer receipt
+// If acquiring the interprocess lock times out while a newer receipt
 // generation is present, the older sender must NOT delete or overwrite it.
-func TestAudit_M5_NoDeleteWithoutLockOrMatchingGeneration(t *testing.T) {
+func TestVpcRouteDelete_NoReceiptMutationWithoutLockOrMatchingGeneration(t *testing.T) {
 	faultToolsIsolate(t)
 	origTimeout := standaloneReceiptUpdateTimeout
 	standaloneReceiptUpdateTimeout = 80 * time.Millisecond
@@ -813,10 +838,10 @@ func TestAudit_M5_NoDeleteWithoutLockOrMatchingGeneration(t *testing.T) {
 	}
 }
 
-// M6: Whitespace-padded operation IDs in cert_issue_le and cert_renew must be
+// Whitespace-padded operation IDs in cert_issue_le and cert_renew must be
 // normalized so cert_operation from next_args works in project-bound MCP, and
 // cert_operation owner must be recoverable after restart in a new Registry.
-func TestAudit_M6_CertOperationProjectBoundWhitespaceAndRestart(t *testing.T) {
+func TestCertOperation_ProjectBoundWhitespaceAndRestartRecovery(t *testing.T) {
 	faultToolsIsolate(t)
 	const (
 		issueOp = "00000000-0000-4000-8000-000000006001"
@@ -847,7 +872,7 @@ func TestAudit_M6_CertOperationProjectBoundWhitespaceAndRestart(t *testing.T) {
 	})
 	root := t.TempDir()
 	mkBound := func() *Registry {
-		r := auditRegistry(t, root, raProject, "key-cert", "secret-cert", api)
+		r := asyncReceiptRegistry(t, root, raProject, "key-cert", "secret-cert", api)
 		r.SetProjectBound()
 		r.projects = projectscope.New([]string{raProject})
 		return r
@@ -898,9 +923,9 @@ func TestAudit_M6_CertOperationProjectBoundWhitespaceAndRestart(t *testing.T) {
 	}
 }
 
-// M7: ca_deploy receiving HTTP 200 with done=true and error must return an
-// error and leave zero made/ files so a valid retry is not blocked.
-func TestAudit_M7_CaDeployTerminalOperationFailure(t *testing.T) {
+// ca_deploy receiving HTTP 200 with done=true and error must return an error
+// and leave zero made/ files so a valid retry is not blocked.
+func TestCaDeploy_TerminalOperationFailureLeavesNoMadeReceipt(t *testing.T) {
 	faultToolsIsolate(t)
 	var posts atomic.Int32
 	api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -936,11 +961,11 @@ func TestAudit_M7_CaDeployTerminalOperationFailure(t *testing.T) {
 	}
 }
 
-// M8 & L4: existing_id must be marked in _untrusted across early repeat
-// responses; image_get.note must escape multiline cloud field names and mark
-// note in _untrusted in both EN and RU; image_list and image_get VisibilityErr
-// notes must be localized in RU.
-func TestAudit_M8_L4_UntrustedAndLocalizedNotes(t *testing.T) {
+// existing_id must be marked in _untrusted across early repeat responses;
+// image_get.note must escape multiline cloud field names and mark note in
+// _untrusted in both EN and RU; image_list and image_get VisibilityErr notes
+// must be localized in RU and EN.
+func TestImageNotes_UntrustedAndLocalized(t *testing.T) {
 	faultToolsIsolate(t)
 
 	t.Run("existing_id_marked_in_untrusted", func(t *testing.T) {
@@ -988,7 +1013,7 @@ func TestAudit_M8_L4_UntrustedAndLocalizedNotes(t *testing.T) {
 			}
 			return rec.Result(), nil
 		})
-		r := auditRegistry(t, t.TempDir(), raProject, "k", "s", api)
+		r := asyncReceiptRegistry(t, t.TempDir(), raProject, "k", "s", api)
 		origLang := i18n.Lang()
 		t.Cleanup(func() { i18n.SetLang(origLang) })
 
@@ -1011,12 +1036,39 @@ func TestAudit_M8_L4_UntrustedAndLocalizedNotes(t *testing.T) {
 		}
 	})
 
-	t.Run("image_get_visibility_err_localized_in_ru_and_en", func(t *testing.T) {
+	t.Run("image_list_and_image_get_visibility_err_localized_in_ru_and_en", func(t *testing.T) {
 		const imgID = "00000000-0000-4000-8000-000000008020"
 		origLang := i18n.Lang()
 		t.Cleanup(func() { i18n.SetLang(origLang) })
 
-		// image_get with VisibilityErr localized in RU and EN.
+		// 1. Real image_list call with an image hidden from project view.
+		listAPI := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			if req.Method == http.MethodGet && req.URL.Path == "/api/v1/images" {
+				if req.URL.Query().Get("project_id") != "" {
+					io.WriteString(rec, `{"items":[],"total":0}`)
+				} else {
+					fmt.Fprintf(rec, `{"items":[{"id":%q,"name":"mp-img","type":"marketplace","public":true,"availability_zones":[{"availability_zone_id":"az-1","availability_zone_name":"ru.AZ-1","state":"created","enabled":true}]}],"total":1}`, imgID)
+				}
+				return rec.Result(), nil
+			}
+			http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+			return rec.Result(), nil
+		})
+		rList := asyncReceiptRegistry(t, t.TempDir(), raProject, "k", "s", listAPI)
+		i18n.SetLang(i18n.RU)
+		mRU, textRU, isErrRU := callNamed(t, rList, "image_list", map[string]any{})
+		if isErrRU || !strings.Contains(stringArg(mRU, "note"), "Часть образов") {
+			t.Fatalf("RU image_list note not localized: isErr=%v\n%s", isErrRU, textRU)
+		}
+		i18n.SetLang(i18n.EN)
+		mEN, textEN, isErrEN := callNamed(t, rList, "image_list", map[string]any{})
+		if isErrEN || !strings.Contains(stringArg(mEN, "note"), "Some images") {
+			t.Fatalf("EN image_list note unexpected: isErr=%v\n%s", isErrEN, textEN)
+		}
+
+		// 2. Real image_get call when project-scoped catalogue fails (VisibilityErr).
 		visAPI := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			rec := httptest.NewRecorder()
 			rec.Header().Set("Content-Type", "application/json")
@@ -1030,7 +1082,7 @@ func TestAudit_M8_L4_UntrustedAndLocalizedNotes(t *testing.T) {
 			}
 			return rec.Result(), nil
 		})
-		rVis := auditRegistry(t, t.TempDir(), raProject, "k", "s", visAPI)
+		rVis := asyncReceiptRegistry(t, t.TempDir(), raProject, "k", "s", visAPI)
 		i18n.SetLang(i18n.RU)
 		mvRU, tvRU, evRU := callNamed(t, rVis, "image_get", map[string]any{"image_id": imgID})
 		if evRU || !strings.Contains(stringArg(mvRU, "note"), "Не удалось проверить") {
@@ -1044,9 +1096,9 @@ func TestAudit_M8_L4_UntrustedAndLocalizedNotes(t *testing.T) {
 	})
 }
 
-// M11: Receipt reading must bound file size (ReadFileNoFollowLimit), verify
+// Receipt reading must bound file size (ReadFileNoFollowLimit), verify
 // directory type before listing, and respect context cancellation.
-func TestAudit_M11_BoundedReceiptReadAndContextCancel(t *testing.T) {
+func TestReceiptRead_SizeLimitAndContextCancel(t *testing.T) {
 	faultToolsIsolate(t)
 
 	// 1. ReadFileNoFollowLimit rejects oversized files with ErrFileTooLarge.
@@ -1096,9 +1148,9 @@ func TestAudit_M11_BoundedReceiptReadAndContextCancel(t *testing.T) {
 	}
 }
 
-// L1: Checking absent routes on an empty journal must NOT create permanent
+// Checking absent routes on an empty journal must NOT create permanent
 // create-*.lock files.
-func TestAudit_L1_NoLockFilesForAbsentRoutes(t *testing.T) {
+func TestVpcRouteDelete_AbsentRoutesCreateNoLockFiles(t *testing.T) {
 	faultToolsIsolate(t)
 	routeList := "/v1/vpcs/" + faultVPC + "/routes/static"
 	api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -1130,10 +1182,10 @@ func TestAudit_L1_NoLockFilesForAbsentRoutes(t *testing.T) {
 	}
 }
 
-// L3: Image ID with surrounding whitespace must be normalized upon receipt so
+// Image ID with surrounding whitespace must be normalized upon receipt so
 // image.id, next_args.image_id, the made/ receipt, and repeat list matching
 // all use the same canonical ID.
-func TestAudit_L3_ImageCreateIDNormalizedEverywhere(t *testing.T) {
+func TestImageCreate_NormalizedID(t *testing.T) {
 	faultToolsIsolate(t)
 	const canonicalID = "00000000-0000-4000-8000-000000000509"
 	var mu sync.Mutex
@@ -1162,7 +1214,7 @@ func TestAudit_L3_ImageCreateIDNormalizedEverywhere(t *testing.T) {
 		return rec.Result(), nil
 	})
 	root := t.TempDir()
-	r := auditRegistry(t, root, raProject, "k-img", "s-img", api)
+	r := asyncReceiptRegistry(t, root, raProject, "k-img", "s-img", api)
 
 	args := map[string]any{"name": "app-img", "disk_id": faultDisk, "zone": "ru.AZ-1", "confirmed": true}
 	m, text, isErr := callNamed(t, r, "image_create", args)
