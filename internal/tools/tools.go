@@ -344,6 +344,16 @@ func (s *Registry) registerTools() {
 			InputSchema: objSchema(nil),
 		},
 		{
+			Name:        "list_interfaces",
+			Description: "List project interfaces: IP (private for regular, public for direct_ip), floating IP, state, type, primary, vm, subnet, security groups. free is true/false/\"unknown\" (not_checked if vm omitted); check free==true in JSON. Read-only.",
+			InputSchema: objSchema(nil),
+		},
+		{
+			Name:        "interface_get",
+			Description: "Read one project network interface by UUID: owner VM, free (true/false/\"unknown\"; not_checked when vm is omitted; check free==true in JSON for confirmed free), subnet, IP (private for regular, public for direct_ip), floating IP, type, primary, state, security groups, allowed address pairs. Read-only.",
+			InputSchema: objSchema(map[string]any{"interface_id": withMinLength(uuidProp("Interface UUID (from list_interfaces)."))}, "interface_id"),
+		},
+		{
 			Name:        "open_ports",
 			Description: "Open inbound ports on a Cloud.ru security group (add ingress rules, tcp, from 0.0.0.0/0 by default). For web access, use e.g. 80,443. Pass the group name or UUID in 'security_group'. Skips ports already open. NOTE: security groups are shared per availability zone — opening a port affects every VM in that group; the preview says how many. A source that is the whole internet (shorter than /8) on a shared group is refused without allow_internet_on_shared_group. Each rule added is billable, price unknown.",
 			InputSchema: objSchema(map[string]any{
@@ -1580,6 +1590,8 @@ func (s *Registry) registerTools() {
 		"list_subnets":         s.handleListSubnets,
 		"list_security_groups": s.handleListSecurityGroups,
 		"list_floating_ips":    s.handleListFloatingIPs,
+		"list_interfaces":      s.handleListInterfaces,
+		"interface_get":        s.handleInterfaceGet,
 		"release_floating_ip":  s.gated("release_floating_ip", s.planReleaseFloatingIP),
 		"open_ports":           s.gated("open_ports", s.planOpenPorts),
 		"close_ports":          s.gated("close_ports", s.planClosePorts),
@@ -3696,10 +3708,17 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// (engine.OpenLeft): the groups its records here name, else those of
 	// its interfaces.
 	var groupIDs []string
+	seenGroups := map[string]bool{}
 	if readErr == nil {
 		for _, d := range sf.Deployments {
-			if d.VMID == target.ID && d.SecurityGroupID != "" && !slices.Contains(groupIDs, d.SecurityGroupID) {
-				groupIDs = append(groupIDs, d.SecurityGroupID)
+			if strings.EqualFold(strings.TrimSpace(d.VMID), strings.TrimSpace(target.ID)) {
+				if gid := strings.TrimSpace(d.SecurityGroupID); gid != "" {
+					key := strings.ToLower(gid)
+					if !seenGroups[key] {
+						seenGroups[key] = true
+						groupIDs = append(groupIDs, gid)
+					}
+				}
 			}
 		}
 	}

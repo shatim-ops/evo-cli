@@ -158,6 +158,21 @@ type Decl struct {
 	RU  toolRU
 }
 
+// ProjectScopedIDs reports whether the tool scopes its resource lookup to the
+// profile's project directly (Project is true and every declared ID argument
+// relies on that project scope rather than an external owner lookup).
+func (d Decl) ProjectScopedIDs() bool {
+	if !d.Project || len(d.IDArgs) == 0 {
+		return false
+	}
+	for _, a := range d.IDArgs {
+		if a.kind != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func init() { declareTexts() }
 
 // declareTexts puts the command and the Russian description of each tool
@@ -266,6 +281,8 @@ var decls = map[string]Decl{
 	"subnet_delete":        {Group: "vpc", RequiredOneOf: [][]string{{"subnet_id", "name"}}, Delete: deleteTarget{arg: "subnet_id", what: "subnet", whRU: "подсеть"}, IDArgs: []idArg{{name: "subnet_id", kind: kindSubnet, target: true}}, Completes: map[string]completion{"subnet_id": {list: "list_subnets", field: "id", byName: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 	"list_security_groups": {Group: "vpc", Project: true, Untrusted: untrustedAnswer{fields: []string{"security_groups"}}},
 	"list_floating_ips":    {Group: "vpc", Project: true, Untrusted: untrustedAnswer{fields: []string{"floating_ips"}}},
+	"list_interfaces":      {Group: "vpc", Project: true, IDArgs: []idArg{{name: "vm", why: whyFilter}, {name: "subnet", why: whyFilter}, {name: "security_group", why: whyFilter}}, Completes: map[string]completion{"vm": {list: "vm_list", field: "id", byName: true}, "subnet": {list: "list_subnets", field: "id", byName: true}, "security_group": {list: "list_security_groups", field: "id", byName: true}}, Untrusted: untrustedAnswer{fields: []string{"interfaces"}, workload: true}},
+	"interface_get":        {Group: "vpc", Project: true, IDArgs: []idArg{{name: "interface_id", why: whyListed, listTool: "list_interfaces"}}, Completes: map[string]completion{"interface_id": {list: "list_interfaces", field: "id"}}, Untrusted: untrustedAnswer{fields: []string{"id", "name", "description", "state", "type", "ip_address", "vm", "subnet", "floating_ip", "security_groups", "allowed_address_pairs", "created_time", "modified_time"}, workload: true}},
 	// The names of the source groups of a port only groups let in, and
 	// the name of the group of the call: the caller names it by its id,
 	// the answer by the name the cloud has (A19-4, #2425).
@@ -423,7 +440,7 @@ var decls = map[string]Decl{
 	"lb_operation": {IDArgs: []idArg{{name: "operation_id", kind: kindOperation}}, Untrusted: opReadUntrusted},
 	"tg_list":      {Project: true, IDArgs: []idArg{{name: "vpc_id", why: whyFilter}}},
 	"tg_get":       {IDArgs: []idArg{{name: "id", kind: kindTG}}, Untrusted: untrustedAnswer{whole: true}},
-	"tg_create":    {Project: true, RequiredOneOf: [][]string{{"vm_id", "targets"}}, Created: created{id: "tg_id", list: "tg_list", field: "target_groups", delete: "tg_delete"}, CreateName: createName{args: []string{"name"}, what: "target group", whRU: "целевая группа"}, IDArgs: []idArg{{name: "vm_id", kind: kindVM}, {name: "targets", kind: kindVM, ids: targetIDs}, {name: "interface_id", why: whyInParent}}, Untrusted: untrustedAnswer{fields: []string{"targets"}}},
+	"tg_create":    {Project: true, RequiredOneOf: [][]string{{"vm_id", "targets"}}, Created: created{id: "tg_id", list: "tg_list", field: "target_groups", delete: "tg_delete"}, CreateName: createName{args: []string{"name"}, what: "target group", whRU: "целевая группа"}, IDArgs: []idArg{{name: "vm_id", kind: kindVM}, {name: "targets", kind: kindVM, ids: targetIDs}, {name: "interface_id", why: whyInParent}}, NoCompletion: map[string]string{"interface_id": "an interface of the target VM (vm_id), not any interface of the project"}, Untrusted: untrustedAnswer{fields: []string{"targets"}}},
 	"tg_delete": {Delete: deleteTarget{arg: "id", what: "target group", whRU: "группа целей",
 		statePrefix: "TARGET_GROUP_STATUS_", creatingUnseen: unseenBeforeProbe, failedUnseen: unseenBeforeProbe}, IDArgs: []idArg{{name: "id", kind: kindTG, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 	"lb_create": {Place: []string{"subnet_id", "vpc_id"}, Project: true, Created: created{id: "lb_id", list: "lb_list", field: "load_balancers", delete: "lb_delete"}, CreateName: createName{args: []string{"name"}, what: "load balancer", whRU: "балансировщик"}, IDArgs: []idArg{{name: "target_group_id", kind: kindTG}, {name: "vpc_id", kind: kindVPC}, {name: "subnet_id", why: whyListed}}, RefArgs: []nameRef{{"subnet_id", refSubnet}}, EchoedArgs: []echoedArg{{name: "target_port"}}},
