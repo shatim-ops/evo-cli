@@ -252,6 +252,35 @@ func previewFloatingIPName(t *testing.T, prevText string) (status, vmName, fipNa
 	return prev.Status, prev.Preview.Name, fipName
 }
 
+func previewFloatingIPNameChecked(t *testing.T, prevText string) (checked bool, present bool) {
+	t.Helper()
+	var prev struct {
+		FloatingIPNameChecked *bool `json:"floating_ip_name_checked"`
+		Preview               struct {
+			Params []struct {
+				Key   string `json:"key"`
+				Value any    `json:"value"`
+			} `json:"params"`
+		} `json:"preview"`
+	}
+	if err := json.Unmarshal([]byte(prevText), &prev); err != nil {
+		t.Fatalf("unmarshal preview: %v (%s)", err, prevText)
+	}
+	if prev.FloatingIPNameChecked != nil {
+		return *prev.FloatingIPNameChecked, true
+	}
+	for _, p := range prev.Preview.Params {
+		if p.Key == "floating_ip_name_checked" {
+			b, ok := p.Value.(bool)
+			if !ok {
+				t.Fatalf("floating_ip_name_checked value = %T(%v), want bool: %s", p.Value, p.Value, prevText)
+			}
+			return b, true
+		}
+	}
+	return false, false
+}
+
 func findFaultCase(t *testing.T, tool string) faultMatrixCase {
 	t.Helper()
 	for _, m := range faultMatrixCases {
@@ -1129,8 +1158,8 @@ func TestPreview_ListFloatingIPsTimeoutMarksUncheckedAndReconfirmsOnDrift(t *tes
 	r.SetStateDir(dir)
 
 	prevText, _ := r.handlers["provision"](context.Background(), map[string]any{"name": "web"})
-	if !strings.Contains(prevText, `"floating_ip_name_checked"`) {
-		t.Fatalf("preview missing floating_ip_name_checked=false after ListFloatingIPs timeout: %s", prevText)
+	if checked, ok := previewFloatingIPNameChecked(t, prevText); !ok || checked {
+		t.Fatalf("preview floating_ip_name_checked = (val=%v, present=%v), want (false, true): %s", checked, ok, prevText)
 	}
 	status, _, prevFIP := previewFloatingIPName(t, prevText)
 	if status != "confirmation_required" || prevFIP != fipBase {
@@ -1196,8 +1225,8 @@ func TestPreview_ListFloatingIPsTimeoutMarksUncheckedAndReconfirmsOnDrift(t *tes
 		dr.SetStateDir(deployDir)
 
 		dPrev, _ := dr.handlers["deploy"](context.Background(), map[string]any{"compose_file": composePath})
-		if !strings.Contains(dPrev, `"floating_ip_name_checked"`) {
-			t.Fatalf("deploy preview missing floating_ip_name_checked=false: %s", dPrev)
+		if checked, ok := previewFloatingIPNameChecked(t, dPrev); !ok || checked {
+			t.Fatalf("deploy preview floating_ip_name_checked = (val=%v, present=%v), want (false, true): %s", checked, ok, dPrev)
 		}
 		dStatus, _, dPrevFIP := previewFloatingIPName(t, dPrev)
 		if dStatus != "confirmation_required" || dPrevFIP != dFipBase {

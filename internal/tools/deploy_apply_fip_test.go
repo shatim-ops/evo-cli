@@ -168,20 +168,44 @@ func TestDeployApply_ExternalUserFIP_RunningAndStopped(t *testing.T) {
 	}
 }
 
+type listFailingVMWithFIPCloud struct {
+	*vmListWithFIPCloud
+	failList atomic.Bool
+}
+
+func (c *listFailingVMWithFIPCloud) ListFloatingIPs(ctx context.Context, projectID string) ([]*provision.FloatingIP, error) {
+	if c.failList.Load() {
+		return nil, clierrors.New(clierrors.CodeAPIUnreachable, "floating IP list unavailable", "")
+	}
+	return c.vmListWithFIPCloud.ListFloatingIPs(ctx, projectID)
+}
+
 // Even when a floating IP bears a canonical evo name (such as web-fip or
 // fip-web), a contradicting known receipt ID or an ambiguous empty-ID receipt
 // marker must block automatic release in targeted destroy (0 DELETEs and the
-// receipt remains saved on disk).
+// receipt remains saved on disk), including when DeploymentRecord already has
+// FloatingIPID set or when ListFloatingIPs fails.
 func TestDestroy_CanonicalFIPName_BlockedByConflictingOrAmbiguousReceipt(t *testing.T) {
 	canonicalNames := []string{
 		provision.FitName("web", "-fip"),
 		provision.DefaultBootFIPName("web"),
 	}
 
-	runCase := func(t *testing.T, recorded bool, receipt state.LostFloatingIP, fips []faultFIP) {
+	type recordMode int
+	const (
+		modeUnrecorded recordMode = iota
+		modeRecordedNoFIPID
+		modeRecordedWithFIPID
+		modeRecordedWithFIPIDListFails
+	)
+
+	runCase := func(t *testing.T, mode recordMode, receipt state.LostFloatingIP, fips []faultFIP) {
 		t.Helper()
 		base := &faultCloud{}
-		cloud := &vmListWithFIPCloud{faultCloud: base}
+		cloud := &listFailingVMWithFIPCloud{vmListWithFIPCloud: &vmListWithFIPCloud{faultCloud: base}}
+		if mode == modeRecordedWithFIPIDListFails {
+			cloud.failList.Store(true)
+		}
 		r, dir := faultToolsRegistryOver(t, cloud)
 		vmID := faultID(0x73)
 		base.mu.Lock()
@@ -196,8 +220,8 @@ func TestDestroy_CanonicalFIPName_BlockedByConflictingOrAmbiguousReceipt(t *test
 		base.mu.Unlock()
 
 		sf := &state.File{Version: state.CurrentVersion}
-		if recorded {
-			sf.UpsertDeployment(state.DeploymentRecord{
+		if mode != modeUnrecorded {
+			rec := state.DeploymentRecord{
 				ID:        vmID,
 				VMID:      vmID,
 				VMName:    "web",
@@ -206,7 +230,11 @@ func TestDestroy_CanonicalFIPName_BlockedByConflictingOrAmbiguousReceipt(t *test
 				Region:    faultZone,
 				Status:    "running",
 				CreatedAt: time.Now(),
-			})
+			}
+			if mode == modeRecordedWithFIPID || mode == modeRecordedWithFIPIDListFails {
+				rec.FloatingIPID = fips[0].ID
+			}
+			sf.UpsertDeployment(rec)
 		}
 		floatingip.Note(sf, receipt)
 		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
@@ -230,14 +258,19 @@ func TestDestroy_CanonicalFIPName_BlockedByConflictingOrAmbiguousReceipt(t *test
 	}
 
 	vmID := faultID(0x73)
+	modes := []struct {
+		name string
+		mode recordMode
+	}{
+		{"unrecorded", modeUnrecorded},
+		{"recorded", modeRecordedNoFIPID},
+		{"recorded_with_fip_id", modeRecordedWithFIPID},
+		{"recorded_with_fip_id_list_error", modeRecordedWithFIPIDListFails},
+	}
 	for _, canon := range canonicalNames {
-		for _, recorded := range []bool{false, true} {
-			mode := "unrecorded"
-			if recorded {
-				mode = "recorded"
-			}
-			t.Run(canon+"/"+mode+"/conflicting_known_id", func(t *testing.T) {
-				runCase(t, recorded,
+		for _, m := range modes {
+			t.Run(canon+"/"+m.name+"/conflicting_known_id", func(t *testing.T) {
+				runCase(t, m.mode,
 					state.LostFloatingIP{
 						ID:          "fip-known-other",
 						Name:        canon,
@@ -258,8 +291,8 @@ func TestDestroy_CanonicalFIPName_BlockedByConflictingOrAmbiguousReceipt(t *test
 				)
 			})
 
-			t.Run(canon+"/"+mode+"/ambiguous_marker", func(t *testing.T) {
-				runCase(t, recorded,
+			t.Run(canon+"/"+m.name+"/ambiguous_marker", func(t *testing.T) {
+				runCase(t, m.mode,
 					state.LostFloatingIP{
 						Name:        canon,
 						Attempt:     "evo-fip-ambig",

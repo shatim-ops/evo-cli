@@ -296,7 +296,10 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		// tells the release whether an earlier attempt may have sent its DELETE.
 		receipt := *active
 		receipt.Status = prevStatus
-		fipErr = e.releaseFloatingIP(ctx, &receipt)
+		fipErr = e.CheckRecordedFIPReceiptConflict(ctx, &receipt, floatingip.Of(stateFile, e.projectOf(active), active.VMName, active.VMID)...)
+		if fipErr == nil {
+			fipErr = e.releaseFloatingIP(ctx, &receipt)
+		}
 	}
 
 	// Port rules only now that the VM is gone: had its delete failed, the
@@ -702,12 +705,72 @@ func (e *Engine) printDestroyJSON(out map[string]any) error {
 // deleted the platform may still report the FIP as attached.
 const fipReleaseAttempts = 5
 
+// CheckRecordedFIPReceiptConflict verifies that no local lost-create receipt
+// for rec contradicts or leaves rec.FloatingIPID ambiguous. When receipts
+// exist for the VM and the cloud list or address card cannot be verified, it
+// fails closed rather than authorizing an automatic DELETE.
+func (e *Engine) CheckRecordedFIPReceiptConflict(ctx context.Context, rec *state.DeploymentRecord, lost ...state.LostFloatingIP) error {
+	if rec == nil || rec.FloatingIPID == "" || len(lost) == 0 {
+		return nil
+	}
+	projectID := e.projectOf(rec)
+	hasProjectReceipt := false
+	for _, m := range lost {
+		if projectID == "" || m.ProjectID == projectID {
+			hasProjectReceipt = true
+			break
+		}
+	}
+	if !hasProjectReceipt {
+		return nil
+	}
+	fips, err := e.Cloud.ListFloatingIPs(ctx, projectID)
+	if err != nil {
+		return clerrors.Wrap(clerrors.CodeAPIError,
+			i18n.T("Could not verify floating IP receipts before release. The address and receipt were kept.",
+				"Не удалось сверить квитанции floating IP перед освобождением. Адрес и квитанция сохранены."),
+			"", errFloatingIPReleaseUnconfirmed)
+	}
+	var target *provision.FloatingIP
+	for _, f := range fips {
+		if f != nil && f.ID == rec.FloatingIPID {
+			target = f
+			break
+		}
+	}
+	if target == nil {
+		card, gerr := e.Cloud.GetFloatingIP(ctx, rec.FloatingIPID)
+		if gerr != nil {
+			if floatingip.ServiceNotFound(gerr) {
+				return nil
+			}
+			return clerrors.Wrap(clerrors.CodeAPIError,
+				i18n.T("Could not verify floating IP receipts before release. The address and receipt were kept.",
+					"Не удалось сверить квитанции floating IP перед освобождением. Адрес и квитанция сохранены."),
+				"", errFloatingIPReleaseUnconfirmed)
+		}
+		if card != nil && card.ID == rec.FloatingIPID {
+			target = card
+		}
+	}
+	if target != nil && floatingip.ReceiptConflict(fips, target, lost, projectID) {
+		return clerrors.Wrap(clerrors.CodeAPIError,
+			i18n.T("Conflicting evidence for the deployment's floating IP. The receipt was kept.",
+				"Данные об адресе развёртывания расходятся. Квитанция сохранена."),
+			"", errFloatingIPReleaseUnconfirmed)
+	}
+	return nil
+}
+
 // RecordLegacyFloatingIP resolves an old receipt before the VM is deleted.
 // A matching name or recorded address selects candidates. Only the current
 // VM binding proves which ID can be released. An empty list cannot retire
 // a receipt for a previously recorded external address or ambiguous candidate.
 func (e *Engine) RecordLegacyFloatingIP(ctx context.Context, rec *state.DeploymentRecord, vm *provision.VM, lost ...state.LostFloatingIP) error {
-	if rec.FloatingIPID != "" || rec.FloatingIPExternal || rec.VMID == "" && rec.VMIP == "" && !rec.LegacyFloatingIPPending {
+	if rec.FloatingIPID != "" {
+		return e.CheckRecordedFIPReceiptConflict(ctx, rec, lost...)
+	}
+	if rec.FloatingIPExternal || rec.VMID == "" && rec.VMIP == "" && !rec.LegacyFloatingIPPending {
 		return nil
 	}
 	fips, err := e.Cloud.ListFloatingIPs(ctx, e.projectOf(rec))

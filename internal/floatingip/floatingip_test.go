@@ -523,3 +523,17 @@ func TestReceiptConflict_CanonicalNameAndAmbiguousMarker(t *testing.T) {
 		t.Fatal("ReceiptConflict falsely blocked matching known ID")
 	}
 }
+
+func TestLostError_QuotesControlChars(t *testing.T) {
+	e := &LostError{
+		Name: "web-fip\nINJECTED",
+		Err:  errors.New("timeout\nLINE2"),
+	}
+	got := e.Error()
+	if strings.Contains(got, "\n") {
+		t.Fatalf("LostError.Error() contains raw newline: %q", got)
+	}
+	if !strings.Contains(got, `"web-fip\nINJECTED"`) || !strings.Contains(got, `"timeout\nLINE2"`) {
+		t.Fatalf("LostError.Error() did not quote name and error: %q", got)
+	}
+}

@@ -19,6 +19,7 @@ import (
 	"crypto/rand"
 	stderrors "errors"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -40,7 +41,7 @@ type LostError struct {
 }
 
 func (e *LostError) Error() string {
-	return "floating IP " + e.Name + ": the create got no answer: " + e.Err.Error()
+	return "floating IP " + strconv.Quote(e.Name) + ": the create got no answer: " + strconv.Quote(e.Err.Error())
 }
 
 func (e *LostError) Unwrap() error { return e.Err }
@@ -529,19 +530,22 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 			// together with either its create attempt marker or binding to this
 			// VM under a conflicting ID, keep both the address and the receipt
 			// without issuing DELETE.
-			if list, lerr := ensureList(); lerr == nil {
-				if slices.ContainsFunc(list, func(f *provision.FloatingIP) bool {
-					if f == nil || f.ID == "" || f.ID == m.ID {
-						return false
-					}
-					if m.Attempt != "" && f.Description == m.Attempt {
-						return true
-					}
-					return f.Name == m.Name && vmID != "" && f.BoundTo(vmID)
-				}) {
-					err = stderrors.Join(err, stderrors.New(i18n.Tf("floating IP %q: cloud address ID conflicts with receipt ID %q; address and receipt were kept", "floating IP %q: ID адреса в облаке расходится с ID %q в квитанции; адрес и квитанция сохранены", m.Name, m.ID)))
-					continue
+			list, lerr := ensureList()
+			if lerr != nil {
+				err = stderrors.Join(err, lerr)
+				continue
+			}
+			if slices.ContainsFunc(list, func(f *provision.FloatingIP) bool {
+				if f == nil || f.ID == "" || f.ID == m.ID {
+					return false
 				}
+				if m.Attempt != "" && f.Description == m.Attempt {
+					return true
+				}
+				return f.Name == m.Name && vmID != "" && f.BoundTo(vmID)
+			}) {
+				err = stderrors.Join(err, stderrors.New(i18n.Tf("floating IP %q: cloud address ID conflicts with receipt ID %q; address and receipt were kept", "floating IP %q: ID адреса в облаке расходится с ID %q в квитанции; адрес и квитанция сохранены", m.Name, m.ID)))
+				continue
 			}
 		}
 		if releaseErr := releaseVerified(ctx, cloud, m, vmID, keep); releaseErr != nil {

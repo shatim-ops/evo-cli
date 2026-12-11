@@ -39,7 +39,7 @@ func (c *adoptFIPCloud) CreateFloatingIP(context.Context, provision.CreateFloati
 
 // R2: a retried deploy_apply uses the FIP already on the VM and returns its
 // id for the state, instead of creating a second one.
-func TestQAr3_Apply_AdoptUsesAttachedFIP(t *testing.T) {
+func TestApply_AdoptUsesAttachedFIP(t *testing.T) {
 	c := &adoptFIPCloud{}
 	res, err := ApplyWithTimeout(context.Background(), c, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, 0, time.Time{}, nil)
 	if err != nil {
@@ -71,7 +71,7 @@ func (c *lostFIPCloud) ListFloatingIPs(context.Context, string) ([]*provision.Fl
 
 // R2/R9: the lost create is found by its name and recorded; a free FIP of
 // the user is never taken.
-func TestQAr3_Apply_LostFIPCreateFoundByName(t *testing.T) {
+func TestApply_LostFIPCreateFoundByName(t *testing.T) {
 	c := &lostFIPCloud{}
 	res, err := ApplyWithTimeout(context.Background(), c, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, 0, time.Time{}, nil)
 	if err != nil {
@@ -148,7 +148,7 @@ func (c *zoneCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, e
 	return &provision.VMDetail{}, nil
 }
 
-func TestQAr3_Apply_AdoptChecksZoneAndState(t *testing.T) {
+func TestApply_AdoptChecksZoneAndState(t *testing.T) {
 	other := &zoneCloud{vm: &provision.VM{ID: "vm-old", Name: "x", Status: "running", Region: "zone-A"}}
 	if res, err := ApplyWithTimeout(context.Background(), other, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x", Zone: RefSpec{ID: "zone-B"}}}, 0, time.Time{}, nil); err == nil {
 		t.Fatalf("VM of another zone adopted: %+v", res)

@@ -357,8 +357,8 @@ func TestDeployApply_FreshStateOccupiedBaseName_ChecksBeforeCreateVM(t *testing.
 	if status != "confirmation_required" || prevFIP != base {
 		t.Fatalf("fresh preview = (%q, %q), want (confirmation_required, %q): %s", status, prevFIP, base, prevText)
 	}
-	if !strings.Contains(prevText, `"floating_ip_name_checked"`) {
-		t.Fatalf("fresh offline preview must mark floating_ip_name_checked=false: %s", prevText)
+	if checked, ok := previewFloatingIPNameChecked(t, prevText); !ok || checked {
+		t.Fatalf("fresh offline preview floating_ip_name_checked = (val=%v, present=%v), want (false, true): %s", checked, ok, prevText)
 	}
 	if calls := cloud.callLog(); len(calls) != 0 {
 		t.Fatalf("fresh preview called cloud: %v", calls)

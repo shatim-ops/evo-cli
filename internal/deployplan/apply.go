@@ -794,7 +794,9 @@ func planRecordedFIPIDForVM(plan *Plan, vmID string) string {
 func attachedFloatingIPOwnership(plan *Plan, vmID, ifaceID, ip, id string,
 	getFIP func(string) (*provision.FloatingIP, error),
 	listFIPs func() ([]*provision.FloatingIP, error)) (ownedID string, external bool) {
-	if recorded := planRecordedFIPIDForVM(plan, vmID); recorded != "" && id != "" && id == recorded {
+	recorded := planRecordedFIPIDForVM(plan, vmID)
+	matchesRecorded := recorded != "" && id != "" && id == recorded
+	if matchesRecorded && len(plan.LostFIPs) == 0 {
 		return id, false
 	}
 	var f *provision.FloatingIP
@@ -804,8 +806,11 @@ func attachedFloatingIPOwnership(plan *Plan, vmID, ifaceID, ip, id string,
 		}
 	}
 	var fips []*provision.FloatingIP
+	var listErr error
 	if listFIPs != nil && (len(plan.LostFIPs) > 0 || f == nil) {
-		if list, err := listFIPs(); err == nil {
+		var list []*provision.FloatingIP
+		list, listErr = listFIPs()
+		if listErr == nil {
 			fips = list
 		}
 	}
@@ -827,10 +832,18 @@ func attachedFloatingIPOwnership(plan *Plan, vmID, ifaceID, ip, id string,
 			}
 		}
 	}
-	if f == nil || f.ID == "" || f.OnNATGateway() {
-		return "", true
+	if len(plan.LostFIPs) > 0 {
+		if listErr != nil || f == nil {
+			return "", true
+		}
+		if floatingip.ReceiptConflict(fips, f, plan.LostFIPs, plan.ProjectID) {
+			return "", true
+		}
 	}
-	if floatingip.ReceiptConflict(fips, f, plan.LostFIPs, plan.ProjectID) {
+	if matchesRecorded {
+		return id, false
+	}
+	if f == nil || f.ID == "" || f.OnNATGateway() {
 		return "", true
 	}
 	if floatingip.ConfirmedByReceipt(fips, f, plan.LostFIPs, plan.ProjectID, FloatingIPMatch(vmID, ifaceID)) {
@@ -942,8 +955,9 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	if err == nil && detail != nil {
 		switch {
 		case recordedFIPID != "":
-			if dip, did, _ := detailAttachedFIP(detail, recordedFIPID); dip != "" {
-				return dip, did, false, i18n.T("public IP attached", "публичный IP подключён"), ""
+			if dip, did, ifaceID := detailAttachedFIP(detail, recordedFIPID); dip != "" {
+				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, dip, did, getFIP, listFIPs)
+				return dip, ownedID, ext, i18n.T("public IP attached", "публичный IP подключён"), ""
 			}
 		case plan.Network.AttachFIPID != "":
 			if dip, did, ifaceID := detailAttachedFIP(detail, plan.Network.AttachFIPID); dip != "" {
@@ -999,7 +1013,8 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		f, gerr := getFIP(recordedFIPID)
 		if gerr == nil && f != nil && f.ID == recordedFIPID && !f.OnNATGateway() {
 			if fipReadyForApply(f, recordedFIPID, vmID, ifaceID) {
-				return f.IPAddress, f.ID, false, i18n.T("public IP attached (confirmed existing floating IP)", "публичный IP подключён (подтверждён существующий floating IP)"), ""
+				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, f.IPAddress, f.ID, getFIP, listFIPs)
+				return f.IPAddress, ownedID, ext, i18n.T("public IP attached (confirmed existing floating IP)", "публичный IP подключён (подтверждён существующий floating IP)"), ""
 			}
 			if f.IPAddress != "" && f.Available() && ifaceID != "" {
 				attachName := f.Name
@@ -1156,7 +1171,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 // was requested (ApplyResult.LostFloatingIP names it).
 func lostFIPNote(name string, err error) string {
 	safeName := quoteCloud(name)
-	return "the create of floating IP " + safeName + " got no answer from the cloud (" + err.Error() + "): the request may have been accepted, and the address billed. No second address was requested. Check list_floating_ips for the name " + safeName +
+	return "the create of floating IP " + safeName + " got no answer from the cloud (" + quoteCloud(err.Error()) + "): the request may have been accepted, and the address billed. No second address was requested. Check list_floating_ips for the name " + safeName +
 		"; deploy_apply again with the same plan takes that address if the list identifies this request and its address on the VM; otherwise it asks first — whether to reserve another address is the person's to answer"
 }
 

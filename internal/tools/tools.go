@@ -4118,14 +4118,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		if releaseIP && hasFIP {
 			ferr := identifyErr
 			if ferr == nil && fipRec.FloatingIPID != "" && len(trackedRequests) > 0 {
-				if fips, lerr := eng.Cloud.ListFloatingIPs(ctx, projectID); lerr == nil {
-					for _, f := range fips {
-						if f != nil && f.ID == fipRec.FloatingIPID && floatingip.ReceiptConflict(fips, f, trackedRequests, projectID) {
-							ferr = stderrors.New(i18n.T("Conflicting evidence for the deployment's floating IP. The receipt was kept.", "Данные об адресе развёртывания расходятся. Квитанция сохранена."))
-							break
-						}
-					}
-				}
+				ferr = eng.CheckRecordedFIPReceiptConflict(ctx, &fipRec, trackedRequests...)
 			}
 			if ferr == nil {
 				ferr = eng.ReleaseFloatingIP(ctx, &fipRec)
