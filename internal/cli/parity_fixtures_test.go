@@ -19,6 +19,8 @@ import (
 	"sync"
 	"testing"
 
+	"time"
+
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/intent"
@@ -98,6 +100,8 @@ var parityArgs = map[string]map[string]any{
 	"list_subnets":         {},
 	"list_security_groups": {},
 	"list_floating_ips":    {},
+	"list_interfaces":      {},
+	"interface_get":        {"interface_id": parityRunningNIC},
 	"snat_list":            {},
 	"fip_attach":           {"fip": parityVM, "vm": "web"},
 	"release_floating_ip":  {"id": parityVM},
@@ -267,8 +271,9 @@ var paritySetup = map[string]func(t *testing.T, w parityWorld) (map[string]any, 
 	// and one made and deleted — its lines and live are lists of objects
 	// (И9 measures them, И1 reads their columns).
 	"history": recordJournal,
-	// status and logs of the deployment of the directory.
+	// status, list and logs of the deployment of the directory.
 	"status": recordDeployment,
+	"list":   recordListedDeployment,
 	"logs":   recordDeployment,
 	// A plan of deploy_plan (no compose file: a bare VM), which apply
 	// executes; a plan the fake cannot make leaves the id of parityArgs.
@@ -390,6 +395,23 @@ var paritySetup = map[string]func(t *testing.T, w parityWorld) (map[string]any, 
 
 // The address recorded in state has its own resource ID.
 const parityRecordedFIP = "00000000-0000-4000-8000-0000000000f6"
+
+// recordListedDeployment writes a deployment record whose populated fields
+// match the columns shown by 'evo deploy list'.
+func recordListedDeployment(t *testing.T, w parityWorld) (map[string]any, func()) {
+	t.Helper()
+	path := state.DefaultPath(w.dir)
+	at := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
+	f := &state.File{Deployments: []state.DeploymentRecord{{
+		ID: "dep-parity", VMID: parityVM, VMIP: "203.0.113.10",
+		VMName: "evo-web", FlavorName: "lowcost10-2-4", Status: "running",
+		CreatedAt: at, UpdatedAt: at,
+	}}}
+	if err := state.Write(path, f); err != nil {
+		t.Fatal(err)
+	}
+	return nil, func() { _ = os.Remove(path) }
+}
 
 // recordDeployment is deploy's other state: the directory has a running
 // deployment, which deploy updates (no new VM, nothing priced).
@@ -653,25 +675,37 @@ var parityAnswers = map[string]string{
 	"GET iam.api.cloud.ru/":     `{}`,
 	// One resource.
 	"GET billing.api.cloud.ru/v1/agreement/{id}":                                    `{"balance":1000,"active":true}`,
+	"GET ar.api.cloud.ru/v1/registries":                                             `{"registries":[{"id":"` + parityVM + `","name":"reg-old","registryType":"DOCKER","status":"ACTIVE","isPublic":false,"tariff":"standard"}]}`,
 	"GET ar.api.cloud.ru/v1/registries/{id}":                                        parityObject,
 	"GET certificatemanager.api.cloud.ru/v1/certificate/{id}":                       parityObject,
-	"GET certificatemanager.api.cloud.ru/v1/certificate/{id}:usage":                 `{"usage":[]}`,
+	"GET certificatemanager.api.cloud.ru/v1/certificate/{id}:usage":                 `{"usage":[{"service":"nlb","resourceId":"` + parityVM + `","resourceName":"lb-web"}]}`,
+	"GET certificatemanager.api.cloud.ru/v1/certificate/{id}/versions":              `{"versions":[{"id":"v1","state":"ACTIVE","createdAt":"2026-10-15T11:00:00Z"}]}`,
 	"GET certificatemanager.api.cloud.ru/v1/certificate/{id}/version/0:private_key": `{"private_key":"-----BEGIN PRIVATE KEY-----\nparity\n-----END PRIVATE KEY-----\n"}`,
 	"GET certificatemanager.api.cloud.ru/v1/operation/{id}":                         jsonOp,
 	"GET compute.api.cloud.ru/api/v1/backups/{id}": `{"id":"` + parityVM + `","project_id":"` + pvProject + `","name":"web-copy","state":"created","type":"full","size":20480,"created_at":"2026-11-12T10:00:00Z","tags":[],` +
 		`"resource":{"resource_id":"` + parityVM + `","resource_type":"virtual_machine","resource_exists":true,"resource_state":{"name":"web"}}}`,
-	"GET compute.api.cloud.ru/api/v1/disks/{id}":        `{"id":"` + parityVM + `","name":"old","size":20,"state":"available"}`,
-	"GET compute.api.cloud.ru/api/v1/floating-ips/{id}": `{"id":"` + parityVM + `","ip_address":"203.0.113.10","state":"available"}`,
-	"GET containers.api.cloud.ru/v2/containers/app":     `{"name":"app","status":"RUNNING"}`,
-	"GET dns.api.cloud.ru/v1/publicRecordsSole/{id}":    `{"id":"` + parityVM + `","name":"www","type":"A","values":["192.0.2.5"]}`,
-	"GET dns.api.cloud.ru/v1/publicZones/{id}":          `{"id":"` + parityVM + `","name":"example","domain":"example.com.","state":"ok"}`,
-	"GET dns.api.cloud.ru/v1/privateZones/{id}":         parityPrivateZone,
-	"GET dns.api.cloud.ru/v1/privateZones":              `{"zones":[` + parityPrivateZone + `]}`,
+	"GET compute.api.cloud.ru/api/v1/disks/{id}":         `{"id":"` + parityVM + `","name":"old","size":20,"state":"available"}`,
+	"GET compute.api.cloud.ru/api/v1/floating-ips/{id}":  `{"id":"` + parityVM + `","ip_address":"203.0.113.10","state":"available"}`,
+	"GET containers.api.cloud.ru/v2/containers":          `{"data":[{"id":"` + parityVM + `","name":"app-old","status":"RUNNING"}]}`,
+	"GET containers.api.cloud.ru/v2/containers/app":      `{"name":"app","status":"RUNNING"}`,
+	"GET containers.api.cloud.ru/v2/containers/app/logs": `{"data":[{"timestamp":"2026-10-15T11:00:00Z","message":"ready"}]}`,
+	"GET dns.api.cloud.ru/v1/publicRecordsSole":          `{"records":[{"id":"` + parityVM + `","name":"api","type":"A","ttl":300,"values":["192.0.2.20"]}]}`,
+	"GET dns.api.cloud.ru/v1/publicRecordsSole/{id}":     `{"id":"` + parityVM + `","name":"www","type":"A","values":["192.0.2.5"]}`,
+	"GET dns.api.cloud.ru/v1/publicZones/{id}":           `{"id":"` + parityVM + `","name":"example","domain":"example.com.","state":"ok"}`,
+	"GET dns.api.cloud.ru/v1/privateZones/{id}":          parityPrivateZone,
+	"GET dns.api.cloud.ru/v1/privateZones":               `{"zones":[` + parityPrivateZone + `]}`,
 	// The zone dns_record_create adds to: it looks the zone up before the
 	// question (W6).
 	"GET dns.api.cloud.ru/v1/publicZones":               `{"zones":[{"id":"` + parityVM + `","name":"example","domain":"example.com.","state":"ok"}]}`,
+	"GET iam.api.cloud.ru/api/v2/serviceAccounts":       `{"serviceAccounts":[{"id":"` + parityVM + `","name":"sa-web","email":"sa-web@example.com","type":"SERVICE_ACCOUNT","enabled":true}]}`,
+	"GET nlb.api.cloud.ru/v2/networkLoadBalancers":      `{"balancers":[{"id":"` + parityVM + `","name":"lb-old","status":"ACTIVE","vpc_id":"` + parityVM + `","external_address":{"ipv4":"203.0.113.20"}}]}`,
 	"GET nlb.api.cloud.ru/v2/networkLoadBalancers/{id}": parityObject,
+	"GET nlb.api.cloud.ru/v2/targetGroups":              `{"target_groups":[{"id":"` + parityVM + `","name":"tg-old","status":"ACTIVE","vpc_id":"` + parityVM + `"}]}`,
 	"GET nlb.api.cloud.ru/v2/targetGroups/{id}":         parityObject,
+	"GET organization.api.cloud.ru/v2/consumption":      `{"consumptions":[{"servname":"Compute","resource_name":"VM","amount":300,"amount_nds":360}]}`,
+	"GET organization.api.cloud.ru/v3/projects":         `{"projects":[{"id":"` + pvProject + `","name":"prod","status":"ACTIVE"}]}`,
+	"GET organization.api.cloud.ru/v3/quotas/usages":    `{"usages":[{"resource_type_code":"vm_count","individual_limit":10,"individual_usage":1}]}`,
+	"GET secretmanager.api.cloud.ru/v2/secret":          `{"secrets":[{"id":"` + parityVM + `","name":"old","path":"app/old","description":"service secret"}]}`,
 	"GET secretmanager.api.cloud.ru/v2/secret/app/db":   `{"secret":{"id":"` + parityVM + `","path":"app/db"}}`,
 	"GET vpc.api.cloud.ru/v1/vpcs/{id}":                 parityObject,
 	// The project's default VPC: subnet_create puts its subnet there.
@@ -712,24 +746,11 @@ var parityAnswers = map[string]string{
 // nothing in it is enough for the tool. Only lists (a GET whose last segment
 // is no {id} and no :action, TestParityWorld_EmptyListsAreLists).
 var parityEmptyLists = map[string]string{
-	"GET ar.api.cloud.ru/v1/registries":                                "the project has no registry yet: ar_create's name is free",
-	"GET certificatemanager.api.cloud.ru/v1/certificate":               "no certificate yet: cert_import and cert_issue_le names are free",
-	"GET certificatemanager.api.cloud.ru/v1/certificate/{id}/versions": "no versions: cert_get lists none",
-	"GET compute.api.cloud.ru/api/v1/images":                           "no private image: image_create's name is free, image_list empty",
-	"GET compute.api.cloud.ru/api/v1/security-groups/{id}/rules":       "a group without rules: open_ports adds them all",
-	"GET compute.api.cloud.ru/api/v1/interfaces":                       "no interface listed: the zone's group is shared as the default one, open_ports says 0 interfaces",
-	"GET containers.api.cloud.ru/v2/containers":                        "no container app yet: ca_deploy's name is free",
-	"GET containers.api.cloud.ru/v2/containers/app/logs":               "no log lines",
-	"GET dns.api.cloud.ru/v1/publicRecordsSole":                        "the zone has no records yet: dns_record_create's name is free",
-	"GET iam.api.cloud.ru/api/v2/serviceAccounts":                      "no service account: sa_list empty",
-	"GET nlb.api.cloud.ru/v2/networkLoadBalancers":                     "no balancer yet: lb_create's name is free",
-	"GET nlb.api.cloud.ru/v2/targetGroups":                             "no target group yet: tg_create's name is free",
-	"GET organization.api.cloud.ru/v2/consumption":                     "no consumption in the period",
-	"GET organization.api.cloud.ru/v3/projects":                        "no other project: org_projects empty",
-	"GET organization.api.cloud.ru/v3/quotas/usages":                   "no quota usage rows",
-	"GET organization.api.cloud.ru/v3/quotas/resourceTypes":            "no quota types: rows keep their codes",
-	"GET secretmanager.api.cloud.ru/v2/secret":                         "no secret yet: secret_create's path is free",
-	"GET secretmanager.api.cloud.ru/v2/version/app/db":                 "no version of the secret: secret_value finds none",
+	"GET certificatemanager.api.cloud.ru/v1/certificate":         "no certificate yet: cert_import and cert_issue_le names are free",
+	"GET compute.api.cloud.ru/api/v1/images":                     "no private image: image_create's name is free, image_list empty",
+	"GET compute.api.cloud.ru/api/v1/security-groups/{id}/rules": "a group without rules: open_ports adds them all",
+	"GET organization.api.cloud.ru/v3/quotas/resourceTypes":      "no quota types: rows keep their codes",
+	"GET secretmanager.api.cloud.ru/v2/version/app/db":           "no version of the secret: secret_value finds none",
 }
 
 // parityNIC is the network interface of the VM parityVM.
@@ -778,6 +799,15 @@ func runningVMJSON(state string) string {
 	return `{"id":"` + parityRunningVM + `","name":"cron","state":"` + state + `","interfaces":[{"id":"` + parityNIC +
 		`","name":"eth0","type":"regular","ip_address":"192.0.2.7","primary":true,"state":"created"}]}`
 }
+
+// parityRunningNIC is an attached interface of parityRunningVM and
+// parityFreeNIC is an unattached (free) interface in the parity world.
+const (
+	parityRunningNIC = "00000000-0000-4000-8000-0000000000f6"
+	parityFreeNIC    = "00000000-0000-4000-8000-0000000000f7"
+	parityAppSG      = "00000000-0000-4000-8000-0000000000f8"
+	paritySubnet     = "00000000-0000-4000-8000-0000000000f9"
+)
 
 // parityResizeVM is a fourth VM of the project, running on lowcost10-2-4:
 // vm_resize takes it to lowcost10-4-8 (the flavors of previewCloud).
@@ -880,6 +910,24 @@ func computeParity(r *http.Request) *httptest.ResponseRecorder {
 			break
 		}
 		_, _ = io.WriteString(w, `{"id":"`+parityVM+`","name":"sub-new","state":"creating"}`)
+	case "/api/v1/interfaces":
+		if r.Method != http.MethodGet {
+			return nil
+		}
+		_, _ = io.WriteString(w, `{"items":[`+
+			`{"id":"`+parityRunningNIC+`","name":"api-nic","description":"primary interface","ip_address":"192.0.2.7","state":"created","type":"regular","primary":true,`+
+			`"created_time":"2026-01-02T00:00:00Z","modified_time":"2026-01-02T01:00:00Z",`+
+			`"vm":{"id":"`+parityRunningVM+`","name":"api","state":"running"},`+
+			`"subnet":{"id":"`+paritySubnet+`","name":"default","subnet_address":"192.0.2.0/24","state":"created","routed_network":true},`+
+			`"floating_ip":{"id":"`+parityVM+`","name":"api-fip","ip_address":"203.0.113.10","state":"in_use"},`+
+			`"security_groups":[{"id":"`+parityAppSG+`","name":"app-sg","state":"created"}],`+
+			`"allowed_address_pairs":[{"ip_address":"192.0.2.50","mac_address":"02:00:00:00:00:01"}]},`+
+			`{"id":"`+parityFreeNIC+`","name":"spare-nic","ip_address":"192.0.2.9","state":"created","type":"regular","primary":false,`+
+			`"vm":null,`+
+			`"subnet":{"id":"`+paritySubnet+`","name":"default","subnet_address":"192.0.2.0/24","state":"created"},`+
+			`"security_groups":[{"id":"`+parityAppSG+`","name":"app-sg","state":"created"}],`+
+			`"allowed_address_pairs":[]}`+
+			`],"total":2}`)
 	case "/api/v1/nat-gateways":
 		if r.Method == http.MethodPost {
 			_, _ = io.WriteString(w, `{"id":"`+parityVM+`","name":"nat-new","status":"CREATING"}`)
@@ -898,7 +946,7 @@ func dbaasParity(r *http.Request) (*http.Response, error) {
 	w := httptest.NewRecorder()
 	switch r.URL.Path {
 	case "/v1/clusters":
-		_, _ = io.WriteString(w, `{"clusters":[]}`)
+		_, _ = io.WriteString(w, `{"clusters":[{"id":"`+parityVM+`","name":"dbaas-old","status":"RUNNING","version":"1","brokers_count":1}]}`)
 	case "/v1/clusters/" + parityVM:
 		_, _ = io.WriteString(w, `{"id":"`+parityVM+`","name":"c1","status":"RUNNING"}`)
 	case "/v1/versions":
@@ -915,7 +963,7 @@ func pgParity(r *http.Request) (*http.Response, error) {
 	w := httptest.NewRecorder()
 	switch {
 	case r.URL.Path == "/v1/clusters":
-		_, _ = io.WriteString(w, `{"clusters":[]}`)
+		_, _ = io.WriteString(w, `{"clusters":[{"id":"`+parityVM+`","name":"pg-old","status":"RUNNING","version":"17","project_id":"`+pvProject+`"}]}`)
 	case r.URL.Path == "/v1/clusters/"+parityVM:
 		_, _ = io.WriteString(w, `{"id":"`+parityVM+`","name":"web","status":"RUNNING","project_id":"`+pvProject+`"}`)
 	case r.URL.Path == "/v1/versions":
@@ -939,4 +987,24 @@ type freeFIPCloud struct{ provision.CloudAPI }
 
 func (freeFIPCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
 	return []*provision.FloatingIP{{ID: parityVM, IPAddress: "203.0.113.10", State: "available"}}, nil
+}
+
+// imageGetCloud returns an image ready in a zone with one required custom
+// metadata field for image_get.
+type imageGetCloud struct{ provision.CloudAPI }
+
+func (imageGetCloud) GetImage(_ context.Context, id string) (*provision.ImageDetail, error) {
+	return &provision.ImageDetail{
+		ID:      id,
+		Name:    "Ubuntu 22.04",
+		MinDisk: 20,
+		AvailZones: []provision.ImageAvailZone{
+			{AvailabilityZoneID: pvZone, AvailabilityZoneName: "ru.AZ-1", State: "created", Uploaded: true},
+		},
+		MetadataFields: []provision.ImageMetadataField{
+			{Name: "name", FieldType: "linux_login", DefaultValue: "user1", MandatoryGroup: "name"},
+			{Name: "public_key", FieldType: "public_key", MandatoryGroup: "authentication"},
+			{Name: "app_domain", FieldType: "string", MandatoryGroup: "app"},
+		},
+	}, nil
 }

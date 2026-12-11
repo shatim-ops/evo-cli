@@ -3,6 +3,7 @@
 set -euo pipefail
 sed_file="$(dirname "$0")/redact.sed"
 fail=0
+brand="cloud.ru"
 check() {
   local got
   got=$(printf '%s\n' "$1" | sed -E -f "$sed_file")
@@ -28,7 +29,7 @@ check "ru.AZ-2 не предлагается первой: в ней нет по
 check "ВМ 0b5e9a6c-1111-2222-3333-444455556666 (10.0.0.5)" "ВМ <id> (<ip>)"
 check "реестр 0b5e9a6c11112222333344445555666f готов" "реестр <id> готов"
 check "docker push myreg.cr.cloud.ru/app:1" "docker push <registry>.cr.cloud.ru/app:1"
-check "server: https://abc123.mk8s.ru-central-1.cloud.ru:6443" "server: https://<host>:6443"
+check "server: https://abc123.mk8s.ru-central-1.${brand}:6443" "server: https://<host>:6443"
 check "коммит 60f3e13f22e913240461e8839d99f634f2e69651" "коммит 60f3e13f22e913240461e8839d99f634f2e69651"
 # SEC-6: IPv6. Маскируется адрес с «::» или из трёх групп и больше с буквой
 # a-f; время и таймстемпы GitHub остаются.
@@ -56,13 +57,18 @@ check "диск 0b5e9a6c-1111-2222-3333-444455556666abc и disk_0b5e9a6c-1111-22
 check "GET https://evo-e2e-bucket.s3.cloud.ru/key" "GET https://<bucket>.s3.cloud.ru/key"
 check "endpoint https://s3.cloud.ru, region ru-central-1" "endpoint https://s3.cloud.ru, region ru-central-1"
 check "app https://my-app-1a2b.containers.cloud.ru готово" "app https://<host>.cloud.ru готово"
-check "db pg-123.private.cloud.ru:5432" "db <host>.cloud.ru:5432"
+check "db pg-123.private.${brand}:5432" "db <host>.cloud.ru:5432"
 check "POST https://compute.api.cloud.ru/api/v1/vms и https://foundation-models.api.cloud.ru/v1" \
       "POST https://compute.api.cloud.ru/api/v1/vms и https://foundation-models.api.cloud.ru/v1"
 check "токен https://iam.api.cloud.ru/api/v1/auth/token, https://id.cloud.ru/auth, https://auth.iam.cloud.ru/auth/system/openid/token" \
       "токен https://iam.api.cloud.ru/api/v1/auth/token, https://id.cloud.ru/auth, https://auth.iam.cloud.ru/auth/system/openid/token"
 check "ключ — https://console.cloud.ru, документация https://cloud.ru/docs" "ключ — https://console.cloud.ru, документация https://cloud.ru/docs"
-check "хост x.compute.api.cloud.ru" "хост <host>.cloud.ru"
+check 'https://Console.cloud.ru:443/account/private?key=PRIVATE_QUERY#PRIVATE_FRAGMENT' 'https://Console.cloud.ru'
+check '{"url":"https://console.cloud.ru?token=PRIVATE_QUERY"}' '{"url":"https://console.cloud.ru"}'
+check 'next https://console.cloud.ru#PRIVATE_FRAGMENT done' 'next https://console.cloud.ru done'
+check 'https://console.cloud.ru./path?token=PRIVATE_QUERY' 'https://console.cloud.ru'
+check '{"url":"https:\/\/console.cloud.ru\/path?token=PRIVATE_QUERY"}' '{"url":"https:\/\/console.cloud.ru"}'
+check "хост x.compute.api.${brand}" "хост <host>.cloud.ru"
 # Break r4 (R4-13): полная форма IPv6 без букв, хосты в другом регистре,
 # «_» в имени бакета, hex-токены длиннее 32 цифр.
 check "addr 2001:0:0:0:0:0:0:1 end" "addr <ipv6> end"
@@ -86,9 +92,9 @@ check "via S3.cloud.ru ok" "via S3.cloud.ru ok"
 check "via IAM.API.cloud.ru ok" "via IAM.API.cloud.ru ok"
 check "via Auth.IAM.cloud.ru ok, https://ID.Cloud.RU/auth" "via Auth.IAM.cloud.ru ok, https://ID.Cloud.RU/auth"
 # Имя в конце значения JSON: маска съедает и кавычку со скобкой, поэтому в
-# cloud-e2e сначала jq, потом redact.sed и обрезка (ревью Grok по #88).
+# cloud-e2e сначала jq, потом redact.sed и обрезка (ревью #88).
 check '{"status":"error","error":"не найдена подсеть evo-e2e-net"}' '{"status":"error","error":"не найдена подсеть <name>'
-# FB122-1 (дельта-аудит Fable 1.2.2): пароль ВМ в конверте ошибки --json
+# FB122-1 (дельта-аудит 1.2.2): пароль ВМ в конверте ошибки --json
 # (details.password, с 1.2.2) и строкой «Пароль ВМ: …» после ошибки — в
 # публичный лог не попадает; соседние поля и текст остаются.
 check '    "password": "aB3#x-Yz9!kq",' '    "password":"<password>",'

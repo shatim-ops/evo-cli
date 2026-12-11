@@ -239,8 +239,8 @@ func TestTreeArgs(t *testing.T) {
 		t.Errorf("helm: %v", got)
 	}
 	got = parse("s3", "bucket-create", "b1", "--s3-region", "ru-central-1")
-	if got["region"] != "ru-central-1" {
-		t.Errorf("s3 region rename: %v", got)
+	if got["s3_region"] != "ru-central-1" {
+		t.Errorf("s3 region flag: %v", got)
 	}
 	if got := parse("vpc", "fip-release"); len(got) != 0 {
 		t.Errorf("optional positional: %v", got)

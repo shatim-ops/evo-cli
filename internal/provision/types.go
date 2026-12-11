@@ -7,6 +7,8 @@ package provision
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -233,20 +235,221 @@ type SecurityGroup struct {
 }
 
 // Interface is a network interface of the project
-// (GET /api/v1/interfaces): the VM it belongs to and the security groups
-// it is in — what a rule of a group acts on.
+// (GET /api/v1/interfaces): attached to a VM or free, with its addressing,
+// subnet, floating IP, security groups, and allowed address pairs.
 type Interface struct {
-	ID             string           `json:"id"`
-	VM             *InterfaceVM     `json:"vm,omitempty"`
-	SecurityGroups []InterfaceGroup `json:"security_groups,omitempty"`
-	// Subnet is the subnet of the interface (vm_get): the card of a VM
-	// does not name it.
-	Subnet *InterfaceSubnet `json:"subnet,omitempty"`
-	// AllowedAddressPairs are the addresses besides its own the interface
-	// lets through (vm_get). evo reads them and does not set them: the
-	// write is 1.10 (release plan 1.9, «Разрешённые пары адресов
-	// интерфейса ВМ»).
-	AllowedAddressPairs []AddressPair `json:"allowed_address_pairs,omitempty"`
+	ID           string       `json:"id"`
+	Name         string       `json:"name,omitempty"`
+	Description  string       `json:"description,omitempty"`
+	IPAddress    string       `json:"ip_address,omitempty"`
+	State        string       `json:"state,omitempty"`
+	Type         string       `json:"type,omitempty"`
+	Primary      *bool        `json:"primary,omitempty"`
+	CreatedTime  string       `json:"created_time,omitempty"`
+	ModifiedTime string       `json:"modified_time,omitempty"`
+	VM           *InterfaceVM `json:"vm,omitempty"`
+	// VMUnknown is true when the JSON payload omitted the "vm" field entirely,
+	// distinct from an explicit "vm": null which confirms an unattached (free)
+	// interface.
+	VMUnknown           bool             `json:"-"`
+	FloatingIP          *IfaceFloatingIP `json:"floating_ip,omitempty"`
+	SecurityGroups      []InterfaceGroup `json:"security_groups,omitempty"`
+	Subnet              *InterfaceSubnet `json:"subnet,omitempty"`
+	AllowedAddressPairs []AddressPair    `json:"allowed_address_pairs,omitempty"`
+}
+
+// UnmarshalJSON decodes an interface item. Nested references must be null or
+// valid objects (except subnet, which older fixtures may encode as a valid CIDR
+// string); id and non-null vm.id, subnet.id and floating_ip.id must be valid
+// UUIDs, omitted vm is tracked as VMUnknown (distinct from explicit vm: null),
+// security_groups must be an explicit JSON array of complete objects (UUID id,
+// non-empty name and state), and any allowed_address_pairs entries must be
+// valid objects with a valid IP/CIDR ip_address and non-empty mac_address so
+// incomplete or corrupt API responses are never mistaken for free interfaces,
+// absent subnet/floating_ip references, empty groups, or incomplete address
+// pairs.
+func (in *Interface) UnmarshalJSON(b []byte) error {
+	type plain Interface
+	var raw struct {
+		plain
+		Subnet              json.RawMessage `json:"subnet"`
+		VM                  json.RawMessage `json:"vm"`
+		FloatingIP          json.RawMessage `json:"floating_ip"`
+		SecurityGroups      json.RawMessage `json:"security_groups"`
+		AllowedAddressPairs json.RawMessage `json:"allowed_address_pairs"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*in = Interface(raw.plain)
+	in.ID = strings.TrimSpace(in.ID)
+	if !isUUID(in.ID) {
+		return fmt.Errorf("%s", i18n.T("interface has invalid id", "у интерфейса некорректный id"))
+	}
+	var err error
+	if in.Subnet, err = decodeInterfaceSubnet(raw.Subnet); err != nil {
+		return err
+	}
+	trimmedVM := bytes.TrimSpace(raw.VM)
+	if len(trimmedVM) == 0 {
+		in.VM = nil
+		in.VMUnknown = true
+	} else {
+		in.VMUnknown = false
+		if in.VM, err = decodeNestedObject[InterfaceVM](trimmedVM); err != nil {
+			return err
+		}
+		if in.VM != nil {
+			in.VM.ID = strings.TrimSpace(in.VM.ID)
+			if !isUUID(in.VM.ID) {
+				return fmt.Errorf("%s", i18n.T("interface vm has invalid id", "в объекте ВМ интерфейса некорректный id"))
+			}
+		}
+	}
+	if in.FloatingIP, err = decodeNestedObject[IfaceFloatingIP](raw.FloatingIP); err != nil {
+		return err
+	}
+	if in.FloatingIP != nil {
+		in.FloatingIP.ID = strings.TrimSpace(in.FloatingIP.ID)
+		if !isUUID(in.FloatingIP.ID) {
+			return fmt.Errorf("%s", i18n.T("interface floating_ip has invalid id", "в объекте floating_ip интерфейса некорректный id"))
+		}
+	}
+	if in.SecurityGroups, err = decodeRequiredObjectArray[InterfaceGroup](raw.SecurityGroups, "security_groups"); err != nil {
+		return err
+	}
+	for i := range in.SecurityGroups {
+		in.SecurityGroups[i].ID = strings.TrimSpace(in.SecurityGroups[i].ID)
+		if !isUUID(in.SecurityGroups[i].ID) {
+			return fmt.Errorf("%s", i18n.T("interface security_groups entry has invalid id", "в элементе security_groups интерфейса некорректный id"))
+		}
+		if strings.TrimSpace(in.SecurityGroups[i].Name) == "" || strings.TrimSpace(in.SecurityGroups[i].State) == "" {
+			return fmt.Errorf("%s", i18n.T("interface security_groups entry missing name or state", "в элементе security_groups интерфейса отсутствует name или state"))
+		}
+	}
+	if in.AllowedAddressPairs, err = decodeOptionalObjectArray[AddressPair](raw.AllowedAddressPairs, "allowed_address_pairs"); err != nil {
+		return err
+	}
+	for i := range in.AllowedAddressPairs {
+		in.AllowedAddressPairs[i].IPAddress = strings.TrimSpace(in.AllowedAddressPairs[i].IPAddress)
+		in.AllowedAddressPairs[i].MACAddress = strings.TrimSpace(in.AllowedAddressPairs[i].MACAddress)
+		if !validIPOrCIDR(in.AllowedAddressPairs[i].IPAddress) {
+			return fmt.Errorf("%s", i18n.T("interface allowed_address_pairs entry has invalid ip_address", "в элементе allowed_address_pairs интерфейса некорректный ip_address"))
+		}
+		if in.AllowedAddressPairs[i].MACAddress == "" {
+			return fmt.Errorf("%s", i18n.T("interface allowed_address_pairs entry missing mac_address", "в элементе allowed_address_pairs интерфейса отсутствует mac_address"))
+		}
+	}
+	return nil
+}
+
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch i {
+		case 8, 13, 18, 23:
+			if s[i] != '-' {
+				return false
+			}
+		default:
+			c := s[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validIPOrCIDR(s string) bool {
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return addr.Zone() == ""
+	}
+	if _, err := netip.ParsePrefix(s); err == nil {
+		return true
+	}
+	return false
+}
+
+func decodeRequiredObjectArray[T any](raw json.RawMessage, field string) ([]T, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, fmt.Errorf("%s", i18n.Tf("interface missing %s array", "в ответе интерфейса отсутствует массив %s", field))
+	}
+	return decodeObjectArray[T](trimmed, field)
+}
+
+func decodeOptionalObjectArray[T any](raw json.RawMessage, field string) ([]T, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	return decodeObjectArray[T](trimmed, field)
+}
+
+func decodeObjectArray[T any](trimmed []byte, field string) ([]T, error) {
+	if trimmed[0] != '[' {
+		return nil, fmt.Errorf("%s", i18n.Tf("interface %s is not an array", "поле %s интерфейса не является массивом", field))
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &elems); err != nil {
+		return nil, err
+	}
+	out := make([]T, 0, len(elems))
+	for _, el := range elems {
+		item := bytes.TrimSpace(el)
+		if len(item) == 0 || item[0] != '{' {
+			return nil, fmt.Errorf("%s", i18n.Tf("interface %s entry is not an object", "элемент %s интерфейса не является объектом", field))
+		}
+		var v T
+		if err := json.Unmarshal(item, &v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+func decodeInterfaceSubnet(raw json.RawMessage) (*InterfaceSubnet, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] == '"' {
+		var cidr string
+		if err := json.Unmarshal(trimmed, &cidr); err != nil {
+			return nil, err
+		}
+		if _, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err != nil {
+			return nil, fmt.Errorf("%s", i18n.T("interface subnet string is not a valid CIDR", "строковое поле subnet интерфейса не является корректным CIDR"))
+		}
+		return nil, nil
+	}
+	sub, err := decodeNestedObject[InterfaceSubnet](trimmed)
+	if err != nil {
+		return nil, err
+	}
+	if sub != nil {
+		sub.ID = strings.TrimSpace(sub.ID)
+		if !isUUID(sub.ID) {
+			return nil, fmt.Errorf("%s", i18n.T("interface subnet has invalid id", "в объекте подсети интерфейса некорректный id"))
+		}
+	}
+	return sub, nil
+}
+
+func decodeNestedObject[T any](raw json.RawMessage) (*T, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var out T
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // AddressPair is an allowed address pair of an interface
@@ -266,16 +469,18 @@ type InterfaceGroup struct {
 // InterfaceSubnet is the subnet of an interface, as the list names it
 // (SubnetWithAddressMiniResponse).
 type InterfaceSubnet struct {
-	ID      string `json:"id"`
-	Name    string `json:"name,omitempty"`
-	State   string `json:"state,omitempty"`
-	Address string `json:"subnet_address,omitempty"`
+	ID            string `json:"id"`
+	Name          string `json:"name,omitempty"`
+	State         string `json:"state,omitempty"`
+	Address       string `json:"subnet_address,omitempty"`
+	RoutedNetwork *bool  `json:"routed_network,omitempty"`
 }
 
 // InterfaceVM is the VM of an interface, as the list names it.
 type InterfaceVM struct {
-	ID   string `json:"id"`
-	Name string `json:"name,omitempty"`
+	ID    string `json:"id"`
+	Name  string `json:"name,omitempty"`
+	State string `json:"state,omitempty"`
 }
 
 // UnmarshalJSON reads the zone from the nested availability_zone{id}, as
@@ -788,9 +993,10 @@ type VMInterface struct {
 	FloatingIP *IfaceFloatingIP `json:"floating_ip,omitempty"`
 }
 
-// IfaceFloatingIP is the public (floating) IP bound to a VM interface.
+// IfaceFloatingIP is the public (floating) IP bound to an interface.
 type IfaceFloatingIP struct {
 	ID        string `json:"id"`
+	Name      string `json:"name,omitempty"`
 	IPAddress string `json:"ip_address"`
 	State     string `json:"state"`
 }

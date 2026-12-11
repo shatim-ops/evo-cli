@@ -454,7 +454,7 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 		var m map[string]any
 		var notSeen bool
 		var err error
-		reads := 1
+		var reads int
 		switch k {
 		case kindPG:
 			m, reads, err = readPGHistoryCard(ctx, eng, l.ResourceID, remaining)
@@ -467,7 +467,7 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 				redisLists[scope] = redis
 			}
 			before := redis.pages
-			m, notSeen, err = redis.card(ctx, eng, l, remaining-1)
+			m, notSeen, reads, err = redis.card(ctx, eng, l, remaining)
 			cardBudget -= redis.pages - before
 		case kindDisk:
 			// Membership pages and retries share the same request budget as cards.
@@ -481,9 +481,22 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 				cardBudget -= max(1, spent)
 				continue
 			}
-			cardBudget -= max(0, spent-1)
+			if spent == 0 {
+				notSeen = false
+			} else if !s.projectBound {
+				reads = spent
+			} else {
+				reads = 1
+				cardBudget -= max(0, spent-1)
+			}
 		default:
-			m, notSeen, _, err = s.readByID(ctx, k, l.ResourceID, l.Key, l.KeyFingerprint, eng)
+			// Retries and public/private API probes share the same request budget.
+			budgetCtx, attempts := httpretry.LimitReadAttempts(ctx, remaining)
+			m, notSeen, _, err = s.readByID(budgetCtx, k, l.ResourceID, l.Key, l.KeyFingerprint, eng)
+			reads = attempts()
+			if reads == 0 {
+				notSeen = false
+			}
 		}
 		out.Read += reads
 		// A check that failed before its GET still used one of the slots
@@ -530,6 +543,9 @@ func readPGHistoryCard(ctx context.Context, eng *engine.Engine, id string, remai
 
 // historyCardMatches verifies the identity used to interpret a journal read.
 func historyCardMatches(k *ownerKind, l history.Line, m map[string]any, activeProject string) bool {
+	if len(m) == 0 {
+		return false
+	}
 	switch k {
 	case kindPG, kindRedis:
 		// For older deletes recorded by ID alone, the checking profile is
@@ -538,7 +554,7 @@ func historyCardMatches(k *ownerKind, l history.Line, m map[string]any, activePr
 		return expectedProject != "" && projectscope.Canonical(projectField(m)) == projectscope.Canonical(expectedProject) && stringArg(m, "id") == l.ResourceID
 	case kindDisk:
 		return diskCardMatches(m, l.ResourceID, firstNonEmptyStr(l.ProjectID, activeProject))
-	case historyVMCard:
+	case historyVMCard, kindKafka, kindDNSZone, kindDNSRecord:
 		return stringArg(m, "id") == l.ResourceID
 	default:
 		return true
@@ -610,29 +626,33 @@ type redisHistoryRead struct {
 	pages   int // project-list GETs consume budget but are not reads by ID
 }
 
-func (r *redisHistoryRead) card(ctx context.Context, eng *engine.Engine, l history.Line, remaining int) (map[string]any, bool, error) {
+func (r *redisHistoryRead) card(ctx context.Context, eng *engine.Engine, l history.Line, remaining int) (map[string]any, bool, int, error) {
 	project := eng.Config.ProjectID
 	if r.client == nil {
 		token, err := eng.Auth.Token(ctx)
 		if err != nil {
-			return nil, false, err
+			return nil, false, 0, err
 		}
 		r.client = dbaas.New(token.Value, project, redisHost)
 	}
-	m, err := r.client.GetCluster(ctx, l.ResourceID)
+	cardCtx, cardAttempts := httpretry.LimitReadAttempts(ctx, remaining)
+	m, err := r.client.GetCluster(cardCtx, l.ResourceID)
+	reads := cardAttempts()
 	if err != nil {
-		return nil, notThere(err), err
+		return nil, reads > 0 && notThere(err), reads, err
 	}
 	cardProject := projectField(m)
 	if stringArg(m, "id") != l.ResourceID || cardProject != "" || project == "" || (l.ProjectID != "" && projectscope.Canonical(l.ProjectID) != projectscope.Canonical(project)) {
-		return m, false, nil
+		return m, false, reads, nil
 	}
 	if r.members == nil {
-		items, pages, err := r.client.ListClustersWithin(ctx, nil, remaining)
-		r.pages += pages
+		listBudget := remaining - reads
+		listCtx, listAttempts := httpretry.LimitReadAttempts(ctx, listBudget)
+		items, _, err := r.client.ListClustersWithin(listCtx, nil, listBudget)
+		r.pages += listAttempts()
 		ids, err := clusterIDs(items, err)
 		if err != nil {
-			return nil, false, err
+			return nil, false, reads, err
 		}
 		r.members = make(map[string]bool, len(ids))
 		for _, id := range ids {
@@ -642,7 +662,7 @@ func (r *redisHistoryRead) card(ctx context.Context, eng *engine.Engine, l histo
 	if r.members[l.ResourceID] {
 		m["project_id"] = project
 	}
-	return m, false, nil
+	return m, false, reads, nil
 }
 
 var historyVMCard = &ownerKind{card: func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
