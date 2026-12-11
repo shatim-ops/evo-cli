@@ -1277,7 +1277,10 @@ func forgetDeletedMade(root, name string, args map[string]any, answer string, ow
 		return
 	}
 	dir := MadeDir(root)
-	entries, err := readReceiptDir(nil, dir)
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return
+	}
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
