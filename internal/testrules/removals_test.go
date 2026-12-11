@@ -33,6 +33,7 @@ var removals = map[string]directWrite{
 	"internal/config/profile.go\tWriteFileAtomic":          {1, "the temporary file os.CreateTemp made in this call"},
 	"internal/tools/made_repeat.go\tRegistry.repeatOfMade": {1, "the file madeKey names: a hash evo makes of the call, no name read"},
 	"internal/deployplan/store.go\tDelete":                 {1, "the plan id is checked by validPlanID (the form newPlanID makes) before the join"},
+	"internal/intent/manual.go\tManualSnapshot.Apply":      {1, "the private staging directory os.MkdirTemp made in this call under the verified decision directory"},
 	"internal/history/prune.go\tPrune":                     {2, "a file of a day of the journal: a name of the directory's listing that matches evo's form (fileForm, a date), never a line's content; the mark of a pruning put off (deferredName), a constant"},
 	"internal/kubetools/kubetools.go\trun":                 {1, "the temporary file os.CreateTemp made in this call"},
 	"internal/state/state.go\tWrite":                       {2, "the temporary file os.CreateTemp made in this call"},

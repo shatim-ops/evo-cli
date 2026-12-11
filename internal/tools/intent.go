@@ -6,8 +6,6 @@ package tools
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -64,9 +62,8 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	eng, noEngine := r.engineOfProjectCall(ctx, args)
 	if eng != nil {
 		in.Zone, in.Key = eng.Config.Region, eng.Maker()
-		if r.projectBound || networkCreate(name) || cardOf(name) == kindDisk {
-			in.KeyFingerprint = makerFingerprint(eng)
-		}
+		in.KeyFingerprint = makerFingerprint(eng)
+		in.KeyAuthDigest = intent.KeyAuthDigest(eng.Config.KeyID, eng.Config.Secret)
 	}
 	// The surface as the journal (D46) has it: a call of the CLI carries
 	// its Caller, a call over MCP none.
@@ -286,11 +283,10 @@ func (r *Registry) engineOfProjectCall(ctx context.Context, args map[string]any)
 }
 
 func makerFingerprint(eng *engine.Engine) string {
-	if eng == nil || eng.Config.KeyID == "" {
+	if eng == nil {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(eng.Config.KeyID))
-	return hex.EncodeToString(sum[:])
+	return intent.KeyFingerprint(eng.Config.KeyID)
 }
 
 func (r *Registry) matchesRecord(ctx context.Context, in intent.Intent, eng *engine.Engine) bool {
@@ -1208,12 +1204,34 @@ type pendingRecordID struct{ dir, id string }
 
 func (r *Registry) selectPending(root string, own []string, call callResource, shown, kept map[pendingRecordID]bool) (notes []string, leftOut bool, delivered []pendingRecordID) {
 	var named []intent.Intent
+	engines := map[string]*engine.Engine{}
+	engineFor := func(in intent.Intent) *engine.Engine {
+		project := ""
+		if r.projectBound {
+			project = projectscope.Canonical(in.ProjectID)
+		}
+		eng, found := engines[project]
+		if !found {
+			eng = r.noticeEngine(project)
+			engines[project] = eng
+		}
+		return eng
+	}
+	hasDecisions := intent.HasManualDecisions()
+	manuallyClosed := 0
 	for _, in := range r.pendingIntents(root) {
 		if (r.projectBound && in.OpenedHere()) || slices.Contains(own, in.ID) {
 			leftOut = true
 			continue
 		}
 		k := pendingRecordID{in.Dir, in.ID}
+		if hasDecisions && manualReviewClosed(root, in, engineFor(in)) {
+			if !shown[k] {
+				delivered = append(delivered, k)
+				manuallyClosed++
+			}
+			continue
+		}
 		if shown[k] && !kept[k] {
 			continue
 		}
@@ -1234,34 +1252,27 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 			others++
 		}
 	}
-	if len(named) == 0 {
+	if len(named) == 0 && manuallyClosed == 0 {
 		return nil, leftOut, nil // nothing to name: no engine is built for the key
 	}
 	fold := max(others-foldPendingAfter, 0)
 	folded := 0
-	engines := map[string]*engine.Engine{}
 
 	for _, in := range named {
 		if folded < fold && !matches(in) {
 			folded++
 			continue
 		}
-		project := ""
-		if r.projectBound {
-			project = projectscope.Canonical(in.ProjectID)
-		}
-		eng, found := engines[project]
-		if !found {
-			eng = r.noticeEngine(project)
-			engines[project] = eng
-		}
-		notes = append(notes, r.pendingNote(in, eng))
+		notes = append(notes, r.pendingNote(in, engineFor(in)))
 	}
 	if folded > 0 {
 		// One text on both surfaces; over HTTP the server has no doctor
 		// (H10), and the default says so («Риск», conclusion 187).
 		notes = append(notes, i18n.Tf("and %d more, started before these: evo doctor (over MCP on stdio — the doctor tool) shows every one",
 			"и ещё %d, начатых раньше этих: evo doctor (по MCP по stdio — инструмент doctor) показывает все", folded))
+	}
+	if manuallyClosed > 0 {
+		notes = append(notes, manualClosedSummary(manuallyClosed))
 	}
 	return notes, leftOut, delivered
 }
