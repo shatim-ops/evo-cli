@@ -281,12 +281,15 @@ type callRecords struct {
 	open    intent.Intent
 	hasOpen bool
 
-	// deletedNames and deletedParent carry the cloud-verified name(s) and
-	// optional parent ("arg=id") read by a delete planner before deletion,
-	// so settleCreatedByDelete can close an earlier cut create receipt that
-	// never received a cloud resource ID.
-	deletedNames  []string
-	deletedParent string
+	// deletedProject, deletedNames, and deletedParent carry the cloud-verified
+	// canonical project ID, name(s), and optional parent ("arg=id") read by a
+	// delete planner before deletion, so settleCreatedByDelete and
+	// forgetDeletedMadeFor can match the resource's real project and close an
+	// earlier cut create receipt without altering the delete call's own
+	// intent/journal project scope.
+	deletedProject string
+	deletedNames   []string
+	deletedParent  string
 
 	// resolved is what the call has resolved of the cloud by a read that
 	// more than one of its layers needs (onceACall).

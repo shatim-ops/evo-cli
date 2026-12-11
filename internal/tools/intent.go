@@ -209,7 +209,12 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			intent.End(rec, out)
 			return
 		}
-		forgetDeletedMadeFor(root, rec, args, answer, r.sameRecordProject(rec.ProjectID), eng)
+		deletedProject, _, _ := deletedTargetOf(ctx)
+		doneForMade := rec
+		if deletedProject != "" {
+			doneForMade.ProjectID = deletedProject
+		}
+		forgetDeletedMadeFor(root, doneForMade, args, answer, r.sameRecordProject(firstNonEmptyStr(deletedProject, rec.ProjectID)), eng)
 		intent.Close(rec, out)
 		if networkCreate(name) {
 			return // Earlier sends are closed only by observed evidence or a redeemed decision.
@@ -361,7 +366,8 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 	if isS3 && (done.S3Endpoint == "" || done.S3Principal == "") {
 		return
 	}
-	deleteProject := done.ProjectID
+	deletedProject, deletedNames, deletedParent := deletedTargetOf(ctx)
+	deleteProject := firstNonEmptyStr(deletedProject, done.ProjectID)
 	if deleteProject == "" && eng != nil {
 		deleteProject = eng.Config.ProjectID
 	}
@@ -429,7 +435,6 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 	if len(needJournal) > 0 {
 		journalIDs, ambiguousJournal, journalComplete = r.recordedCreateIDsChecked(ctx, dir, needJournal)
 	}
-	deletedNames, deletedParent := deletedTargetOf(ctx)
 	settled := settledOf(out)
 	for _, in := range eligible {
 		c, _ := createdOf(in.Tool)
@@ -608,12 +613,16 @@ func nonEmptyStrings(vals ...string) []string {
 	return out
 }
 
-// noteDeletedTarget records the cloud-verified name(s) and optional parent
-// ("arg=id") of a resource being deleted on the current call's context.
-func noteDeletedTarget(ctx context.Context, names []string, parent string) {
+// noteDeletedTarget records the cloud-verified canonical project ID, name(s),
+// and optional parent ("arg=id") of a resource being deleted on the current
+// call's context, without altering the delete call's own intent/journal project.
+func noteDeletedTarget(ctx context.Context, project string, names []string, parent string) {
 	own, ok := ctx.Value(callRecordsKey{}).(*callRecords)
 	if !ok || own == nil {
 		return
+	}
+	if p := projectscope.Canonical(project); p != "" {
+		own.deletedProject = p
 	}
 	if cleaned := nonEmptyStrings(names...); len(cleaned) > 0 {
 		own.deletedNames = cleaned
@@ -623,12 +632,12 @@ func noteDeletedTarget(ctx context.Context, names []string, parent string) {
 	}
 }
 
-func deletedTargetOf(ctx context.Context) (names []string, parent string) {
+func deletedTargetOf(ctx context.Context) (project string, names []string, parent string) {
 	own, ok := ctx.Value(callRecordsKey{}).(*callRecords)
 	if !ok || own == nil {
-		return nil, ""
+		return "", nil, ""
 	}
-	return own.deletedNames, own.deletedParent
+	return own.deletedProject, own.deletedNames, own.deletedParent
 }
 
 func listsCreatedVM(tool string) bool {
@@ -637,8 +646,9 @@ func listsCreatedVM(tool string) bool {
 }
 
 // noteIntentProject records a resource's proven canonical project on the active
-// intent receipt when a by-ID tool (such as backup_restore, k8s_add_nodepool,
-// or disk_delete) establishes project membership from the cloud API.
+// intent receipt when a by-ID non-delete tool (such as backup_restore,
+// k8s_add_nodepool, or dns_record_create) establishes project membership from
+// the cloud API.
 func noteIntentProject(ctx context.Context, projectID string) {
 	p := projectscope.Canonical(projectID)
 	if p == "" {

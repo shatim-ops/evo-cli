@@ -3257,7 +3257,7 @@ func (s *Registry) handleDestroy(ctx context.Context, args map[string]any) (stri
 			out := destroyResultFields(result)
 			out["log"] = buf.String()
 			if result.VMName != "" && !result.VMAlreadyDeleted && !result.RulesOnly {
-				noteDeletedTarget(ctx, []string{result.VMName}, "")
+				noteDeletedTarget(ctx, "", []string{result.VMName}, "")
 			}
 			if result.CleanupPending {
 				if pending, _ := eng.PendingFloatingIPReceipts(""); len(pending) > 0 {
@@ -3325,7 +3325,7 @@ func (s *Registry) destroyLive(ctx context.Context, c *Caller) (string, bool) {
 	}
 	out := destroyResultFields(result)
 	if result.VMName != "" && !result.VMAlreadyDeleted && !result.RulesOnly {
-		noteDeletedTarget(ctx, []string{result.VMName}, "")
+		noteDeletedTarget(ctx, "", []string{result.VMName}, "")
 	}
 	if result.RuleCleanupPending {
 		appendCleanupHint(out, sgrules.RuleRetryHint())

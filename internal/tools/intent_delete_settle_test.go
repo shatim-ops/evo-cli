@@ -1239,6 +1239,11 @@ func TestSettleCreatedByDelete_CutCreateWithoutAcceptedID_RealPlanners(t *testin
 			if !closedInJournal {
 				t.Errorf("journal missing deleted line for %s (resource %s): %+v", recMine.ID, tc.wantID, lines)
 			}
+			for _, l := range lines {
+				if l.Tool == tc.deleteTool && tc.deleteTool != "destroy" && l.ProjectID != "" {
+					t.Errorf("by-ID %s unexpectedly stamped ProjectID=%q on its own journal line: %+v", tc.deleteTool, l.ProjectID, l)
+				}
+			}
 		})
 	}
 }
@@ -1446,7 +1451,7 @@ func TestSettleCreatedByDelete_NameFallbackSafetyInvariants(t *testing.T) {
 		now = t0.Add(time.Minute)
 		delTool, _ := r.Lookup("k8s_nodepool_delete")
 		del := r.intended(delTool, func(ctx context.Context, _ map[string]any) (string, bool) {
-			noteDeletedTarget(ctx, []string{"workers"}, "cluster_id="+clusterA)
+			noteDeletedTarget(ctx, "", []string{"workers"}, "cluster_id="+clusterA)
 			_ = httpretry.NoteWrite(ctx)
 			return `{"status":"deleted","nodepool_id":"` + poolID + `"}`, false
 		})

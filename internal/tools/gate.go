@@ -47,8 +47,12 @@ type Plan struct {
 	// An asynchronous command can still return its usual operation handle.
 	deleteDone bool
 	// provenProject carries the canonical project ID proved from the cloud API
-	// by a by-ID planner so the gate records it on the active intent before
-	// execution without domain handlers calling into the intent layer directly.
+	// by a by-ID planner without domain handlers calling into the intent layer
+	// directly. For creates (such as backup_restore or k8s_add_nodepool), the
+	// gate records it on the active intent; for deletes, the gate records it
+	// alongside provenNames/provenParent on the call context so settlement
+	// matches the resource's real project without altering the delete's own
+	// journal project scope.
 	provenProject string
 	// provenNames and provenParent carry the cloud-verified name(s) and
 	// optional parent ("arg=id") of the target read by a delete planner before
@@ -99,11 +103,12 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		if context.Cause(ctx) == errDeleteDeadline {
 			return errResult(errDeleteDeadline), true
 		}
-		if p.provenProject != "" {
+		if _, isDelete := deleteOf(name); isDelete {
+			if p.provenProject != "" || len(p.provenNames) > 0 || p.provenParent != "" {
+				noteDeletedTarget(ctx, p.provenProject, p.provenNames, p.provenParent)
+			}
+		} else if p.provenProject != "" {
 			noteIntentProject(ctx, p.provenProject)
-		}
-		if len(p.provenNames) > 0 || p.provenParent != "" {
-			noteDeletedTarget(ctx, p.provenNames, p.provenParent)
 		}
 		text, isErr := p.Execute(ctx)
 		if isErr && context.Cause(ctx) == errDeleteDeadline && callSent(ctx) {
