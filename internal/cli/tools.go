@@ -1256,9 +1256,13 @@ func toolError(text string, h toolHints) error {
 		code, msg = prefix, rest
 	}
 	if code == "" {
-		code = clerrors.CodeAPIError
-		if low := strings.ToLower(text); strings.Contains(low, "not found") || strings.Contains(low, "не найден") {
-			code = clerrors.CodeNotFound
+		if m := parseObject(text); m != nil && m["status"] == "confirmation_required" {
+			code = clerrors.CodeConfirmationRequired
+		} else {
+			code = clerrors.CodeAPIError
+			if low := strings.ToLower(text); strings.Contains(low, "not found") || strings.Contains(low, "не найден") {
+				code = clerrors.CodeNotFound
+			}
 		}
 	}
 	if hint == "" {

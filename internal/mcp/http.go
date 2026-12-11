@@ -327,6 +327,8 @@ func (h *HTTPHandler) post(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	if session != nil && scope != "" {
 		ctx = tools.WithDeployScope(ctx, "http:"+scope)
+	} else {
+		ctx = tools.WithDeployScope(ctx, "http:stateless")
 	}
 	if h.srv.reg.ProjectBound() {
 		if session == nil {

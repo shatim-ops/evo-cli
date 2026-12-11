@@ -139,9 +139,8 @@ var unquotedCloudFlows = map[string]int{
 // unquotedCloudFlowSteps are the steps of progress of unquotedCloudFlows.
 // The list only shrinks. Closes by 1.10.
 var unquotedCloudFlowSteps = map[string]int{
-	"internal/engine/deploy.go|Engine.recoverFloatingIP": 1,
-	"internal/engine/deploy.go|Engine.releaseBootFIP":    1,
-	"internal/engine/init.go|Engine.Init":                2,
+	"internal/engine/deploy.go|Engine.releaseBootFIP": 1,
+	"internal/engine/init.go|Engine.Init":             2,
 }
 
 // evoOwnValues are the values the detector takes for the cloud's by the

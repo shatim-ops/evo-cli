@@ -23,6 +23,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 	"github.com/shatim-ops/evo-cli/internal/tools"
@@ -869,6 +870,22 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 			mu.Unlock()
 		}
 		for _, c := range consentCases(tl, base) {
+			if tl.Name == "deploy" {
+				// Each independent consent case starts without an unconsumed
+				// preview left behind by the previous case's unconfirmed check.
+				tmp := t.TempDir()
+				t.Setenv("TMPDIR", tmp)
+				t.Setenv("TMP", tmp)
+				t.Setenv("TEMP", tmp)
+				s := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+					if o == nil {
+						o = map[string]any{}
+					}
+					return toolEngine(o)
+				}, "test")
+				declareStateDir(s)
+				srv.plain = s
+			}
 			key := tl.Name + ": " + c.name
 			if slices.Contains(c.world.alreadyFor, tl.Name) {
 				// A repeat of a change the world has: the answer of the

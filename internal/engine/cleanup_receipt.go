@@ -606,11 +606,16 @@ func (e *Engine) checkDeployAttemptProof(ctx context.Context, a state.EngineDepl
 					i18n.T("The receipt is still pending. Check the original operation.", "Квитанция остаётся незакрытой. Сверьте исходную операцию."))
 			}
 		} else {
-			f, err := e.Cloud.GetFloatingIP(ctx, a.FloatingIPID)
+			f, err := provision.ReadFloatingIPForCleanup(ctx, e.Cloud, a.FloatingIPID)
 			if err != nil && !floatingip.ServiceNotFound(err) {
 				return clerrors.Suffix(err, " "+retryHint)
 			}
-			if err == nil && f != nil {
+			if err == nil {
+				if f == nil || f.ID != a.FloatingIPID {
+					return clerrors.New(clerrors.CodeAPIError,
+						i18n.T("The service did not return the requested floating IP ID. Its binding cannot be confirmed.",
+							"Сервис не вернул запрошенный ID плавающего IP. Его привязку нельзя подтвердить."), retryHint)
+				}
 				if f.State == "" && !f.Bound() && !f.OnNATGateway() {
 					return clerrors.New(clerrors.CodeAPIError,
 						i18n.T("Floating IP status is missing from the cloud response; its binding cannot be confirmed.",

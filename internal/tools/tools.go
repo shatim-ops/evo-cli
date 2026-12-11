@@ -1804,9 +1804,18 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 
 			force, _ := args["force"].(bool)
 			pinKey := s.deployPinKey(ctx, args, eng)
-			expectedTarget := s.pinnedDeployTarget(pinKey)
-			if expectedTarget == nil && (s.hasRestartedDeployPin(pinKey) || stringArg(args, "compose_hash") != "") {
+			expectedTarget, ambiguous, found := s.takeDeployTarget(pinKey)
+			if ambiguous {
 				return s.deployTargetChangedPreview(ctx, args, eng)
+			}
+			if !found && callerOf(ctx) == nil {
+				isMCPTransport := deployScope(ctx) != ""
+				hasExistingTarget := eng.DeployUpdateOf(force) != nil || eng.HasPendingDeployAttempts()
+				if s.hasRestartedOrCorruptDeployPin(pinKey) ||
+					stringArg(args, "compose_hash") != "" ||
+					(isMCPTransport && hasExistingTarget) {
+					return s.deployTargetChangedPreview(ctx, args, eng)
+				}
 			}
 			if (expectedTarget == nil || expectedTarget.Action == "create") && eng.DeployUpdateOf(force) == nil && !eng.HasPendingDeployAttempts() {
 				if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
@@ -1851,12 +1860,18 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			var going *engine.InProgress
 			if stderrors.As(deployErr, &going) {
 				if deployment.Record.VMID != "" {
+					nextForce := force
+					if going.Phase == "compose-up" || going.Phase == "verify" {
+						nextForce = false
+					}
 					s.pinDeployTarget(pinKey, engine.DeployTarget{
 						ProjectID:   projectscope.Canonical(firstNonEmptyStr(deployment.Record.ProjectID, eng.Config.ProjectID)),
 						Action:      "update",
 						VMID:        deployment.Record.VMID,
 						ComposeHash: deployment.Record.ComposeHash,
-					})
+						Cidr:        sgrules.Source(stringArg(args, "cidr")),
+						Force:       nextForce,
+					}, true)
 				}
 				return toJSON(deployInProgress(result, going, args, s.projectBound)), false
 			}
@@ -1952,6 +1967,9 @@ func (s *Registry) composeChangedSinceConsent(ctx context.Context, args map[stri
 // the approved project, deploy action (create vs update), or target VM/attempt
 // changed between preview and confirmed execution under state.Lock.
 func (s *Registry) deployTargetChangedPreview(ctx context.Context, args map[string]any, eng *engine.Engine) (string, bool) {
+	// Clear any prior stale/conflicting pin so the refreshed preview becomes
+	// the single authoritative consent target for this scope.
+	s.clearDeployTarget(s.deployPinKey(ctx, args, eng))
 	answer, err := s.deployAnswer(ctx, args, eng)
 	if err != nil {
 		return s.deployRefusal(eng, err, nil), true
@@ -2123,14 +2141,16 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 				"На ВМ %s уже работает тот же compose-файл: deploy делать нечего, вызов с confirmed=true ничего не изменит. force=true — развернуть заново.",
 				quoteCloud(firstNonEmptyStr(rec.VMName, rec.VMID)))
 		}
-		if callerOf(ctx) == nil {
+		if liveCaller(ctx) == nil {
 			s.pinDeployTarget(s.deployPinKey(ctx, args, eng), engine.DeployTarget{
 				ProjectID:   projectscope.Canonical(u.ProjectID),
 				Action:      "update",
 				VMID:        rec.VMID,
 				Attempt:     u.AttemptDescription,
 				ComposeHash: previewComposeHash,
-			})
+				Cidr:        sgrules.Source(stringArg(args, "cidr")),
+				Force:       force,
+			}, false)
 		}
 		return s.deployAddressAnswer(ctx, eng, answer), nil
 	}
@@ -2161,12 +2181,19 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 	if p != nil && p.ProjectID != "" {
 		createProject = p.ProjectID
 	}
-	if callerOf(ctx) == nil {
+	if liveCaller(ctx) == nil {
 		s.pinDeployTarget(s.deployPinKey(ctx, args, eng), engine.DeployTarget{
 			ProjectID:   projectscope.Canonical(createProject),
 			Action:      "create",
 			ComposeHash: previewComposeHash,
-		})
+			Cidr:        sgrules.Source(stringArg(args, "cidr")),
+			Flavor:      eng.Config.Flavor,
+			Region:      eng.Config.Region,
+			Image:       eng.Config.Image,
+			ImageID:     eng.Config.ImageID,
+			DiskSize:    eng.Config.DiskSize,
+			Force:       force,
+		}, false)
 	}
 	return s.deployAddressAnswer(ctx, eng, answer), nil
 }
@@ -3627,22 +3654,17 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	}
 	// A pending Engine.Deploy attempt whose VM deletion was checkpointed
 	// before DELETE can finish closing its receipt and held FIP even after the
-	// VM disappears from the cloud in a new process.
-	if target == nil && vmID != "" {
+	// VM disappears from the cloud in a new process. Under --allow-project
+	// (H9 / whyListed), never bypass the project VM list with a direct GET by UUID.
+	if target == nil && vmID != "" && !s.projectBound {
 		if sf, err := state.Read(statePath); err == nil {
 			if a, ok := sf.PendingEngineDeployAttemptByDestroyVM(vmID); ok {
 				if a.ProjectID != "" && a.ProjectID != projectID {
-					if s.projectBound {
-						return nil, boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
-					}
 					return nil, clierrors.New(clierrors.CodeConfigInvalid,
 						i18n.Tf("VM %s is recorded for another project than the active one; nothing was deleted and its record is kept", "ВМ %s записана для другого проекта, не для активного; ничего не удалено, запись сохранена", vmID),
 						i18n.T("Switch to the record's project ('evo project use <id>' or CLOUDRU_PROJECT_ID) and call destroy again.", "Переключитесь на проект записи ('evo project use <id>' или CLOUDRU_PROJECT_ID) и повторите destroy."))
 				}
 				if err := eng.CheckDeployAttemptOwner(a); err != nil {
-					if s.projectBound {
-						return nil, boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
-					}
 					return nil, err
 				}
 				liveVM, gerr := eng.Cloud.GetVM(ctx, vmID)
@@ -3944,7 +3966,10 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			if err != nil {
 				return err
 			}
-			if err := checkTargetDestroySnapshot(eng, sf, current, projectID, &fipRec); err != nil {
+			if err := checkTargetDestroySnapshot(eng, sf, current, projectID, &fipRec, matchedAttempt, releaseIP); err != nil {
+				if stderrors.Is(err, errDestroyAttemptReleaseConflict) {
+					return err
+				}
 				if s.projectBound {
 					return boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
 				}
@@ -3976,18 +4001,22 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 						break
 					}
 				}
-				if liveAttempt != nil {
-					if err := eng.CheckDeployAttemptOwner(*liveAttempt); err != nil {
-						if s.projectBound {
-							return boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
-						}
-						return err
+				if liveAttempt == nil {
+					return clierrors.New(clierrors.CodeConfigInvalid,
+						i18n.T("The recorded cleanup target changed after the preview.", "После предпросмотра изменилась запись цели уборки."),
+						i18n.T("Ask the person to review the new destroy preview.", "Покажите пользователю новый предпросмотр удаления."))
+				}
+				if err := eng.CheckDeployAttemptOwner(*liveAttempt); err != nil {
+					if s.projectBound {
+						return boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
 					}
-					if current.CheckpointEngineDeployAttemptDestroy(liveAttempt.Description, target.ID, releaseIP) {
-						if err := state.Write(statePath, current); err != nil {
-							return err
-						}
-					}
+					return err
+				}
+				if !current.CheckpointEngineDeployAttemptDestroy(liveAttempt.Description, target.ID, releaseIP) {
+					return errDestroyAttemptReleaseConflict
+				}
+				if err := state.Write(statePath, current); err != nil {
+					return err
 				}
 			}
 			if alreadyGone || strings.EqualFold(target.Status, "deleting") {
@@ -3999,6 +4028,34 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			return eng.Cloud.DeleteVMInProject(ctx, target.ID, projectID)
 		}
 		if err := deleteVM(); err != nil {
+			if stderrors.Is(err, errDestroyAttemptReleaseConflict) {
+				refreshed, rerr := s.planDestroyTargeted(ctx, args, target.ID, "")
+				if rerr != nil {
+					return errResult(rerr), true
+				}
+				if refreshed.Execute == nil {
+					return refreshed.answer, refreshed.answerErr
+				}
+				preview := refreshed.Preview
+				if refreshed.PreviewOf != nil {
+					if preview, rerr = refreshed.PreviewOf(ctx); rerr != nil {
+						return errResult(rerr), true
+					}
+				}
+				out := map[string]any{"status": "confirmation_required"}
+				for k, v := range preview {
+					out[k] = v
+				}
+				out["target_changed_since_consent"] = true
+				note := i18n.T("Another destroy already checkpointed a different floating IP decision for this VM. Review this updated preview before confirming.",
+					"Другое удаление уже зафиксировало иное решение по floating IP для этой ВМ. Проверьте обновлённое превью перед подтверждением.")
+				if prev, _ := out["message"].(string); prev != "" {
+					out["message"] = note + " " + prev
+				} else {
+					out["message"] = note
+				}
+				return toJSON(out), true
+			}
 			fields := map[string]any{"vm_id": target.ID, "cleanup_pending": true}
 			if fipRec.FloatingIPID != "" {
 				fields["floating_ip_id"] = fipRec.FloatingIPID
@@ -4280,9 +4337,18 @@ func pinLegacyDestroyProject(path, vmID, project string) error {
 	return nil
 }
 
-// Check the records and address requests of this VM only. An approval for
-// one project or owner cannot be applied to a replacement record.
-func checkTargetDestroySnapshot(eng *engine.Engine, before, now *state.File, project string, target *state.DeploymentRecord) error {
+type destroyAttemptReleaseConflictErr struct{}
+
+func (destroyAttemptReleaseConflictErr) Error() string {
+	return i18n.T("deploy attempt floating IP decision changed after preview", "решение по floating IP в квитанции deploy изменилось после превью")
+}
+
+var errDestroyAttemptReleaseConflict error = destroyAttemptReleaseConflictErr{}
+
+// Check the records, address requests, and pending deploy attempt of this VM
+// only. An approval for one project, owner, or release_ip decision cannot be
+// applied to a replacement record or conflicting checkpoint.
+func checkTargetDestroySnapshot(eng *engine.Engine, before, now *state.File, project string, target *state.DeploymentRecord, matchedAttempt *state.EngineDeployAttempt, releaseIP bool) error {
 	records := func(sf *state.File) []state.DeploymentRecord {
 		var matches []state.DeploymentRecord
 		for _, d := range sf.Deployments {
@@ -4297,6 +4363,29 @@ func checkTargetDestroySnapshot(eng *engine.Engine, before, now *state.File, pro
 		return clierrors.New(clierrors.CodeConfigInvalid,
 			i18n.T("The recorded cleanup target changed after the preview.", "После предпросмотра изменилась запись цели уборки."),
 			i18n.T("Ask the person to review the new destroy preview.", "Покажите пользователю новый предпросмотр удаления."))
+	}
+	if matchedAttempt != nil {
+		var live *state.EngineDeployAttempt
+		for _, a := range now.AllPendingEngineDeployAttempts() {
+			if a.Description == matchedAttempt.Description && a.ProjectID == project {
+				cp := a
+				live = &cp
+				break
+			}
+		}
+		if live == nil {
+			return clierrors.New(clierrors.CodeConfigInvalid,
+				i18n.T("The recorded cleanup target changed after the preview.", "После предпросмотра изменилась запись цели уборки."),
+				i18n.T("Ask the person to review the new destroy preview.", "Покажите пользователю новый предпросмотр удаления."))
+		}
+		if live.DestroyReleaseIP != nil && *live.DestroyReleaseIP != releaseIP {
+			return errDestroyAttemptReleaseConflict
+		}
+		if !reflect.DeepEqual(*matchedAttempt, *live) {
+			return clierrors.New(clierrors.CodeConfigInvalid,
+				i18n.T("The recorded cleanup target changed after the preview.", "После предпросмотра изменилась запись цели уборки."),
+				i18n.T("Ask the person to review the new destroy preview.", "Покажите пользователю новый предпросмотр удаления."))
+		}
 	}
 	return eng.CheckDestroyReceipt(now, target, project)
 }

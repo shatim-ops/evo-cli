@@ -540,6 +540,165 @@ func TestMCPDeploy_ConsentPinsTarget(t *testing.T) {
 			t.Fatalf("history.Live = %+v, want empty after re-preview", live)
 		}
 	})
+
+	t.Run("overlapping_previews_in_same_session_do_not_silently_overwrite", func(t *testing.T) {
+		r, dir, absCompose, cloud, dep, cfg := setup(t)
+		ctx := WithDeployScope(context.Background(), "http:same-session")
+
+		// 1. Preview A for vm-a in this session.
+		prevA, errA := r.handlers["deploy"](ctx, map[string]any{})
+		if !errA || decode(t, prevA)["vm_id"] != "vm-a" {
+			t.Fatalf("preview A = %s (err=%t), want confirmation_required vm-a", prevA, errA)
+		}
+
+		// 2. Target swaps to vm-b and Preview B is shown in the SAME session without consuming A.
+		cloud.vm = &provision.VM{ID: "vm-b", Name: "evo-app", Status: "active", PublicIP: "203.0.113.22"}
+		cloud.fip = &provision.FloatingIP{ID: "fip-b", IPAddress: "203.0.113.22", State: "in_use", VM: json.RawMessage(`{"id":"vm-b"}`)}
+		sfB := &state.File{
+			Version: state.CurrentVersion,
+			Deployments: []state.DeploymentRecord{{
+				ID:              "vm-b",
+				VMID:            "vm-b",
+				VMName:          "evo-app",
+				VMIP:            "203.0.113.22",
+				FloatingIPID:    "fip-b",
+				ProjectID:       cfg.ProjectID,
+				Region:          cfg.Region,
+				SSHUser:         "ubuntu",
+				SecurityGroupID: "sg-1",
+				ComposePath:     absCompose,
+				ComposeHash:     "old-hash",
+				Status:          "provisioned",
+				CreatedAt:       time.Now().Add(-2 * time.Minute),
+				UpdatedAt:       time.Now().Add(-2 * time.Minute),
+			}},
+		}
+		if err := state.Write(state.DefaultPath(dir), sfB); err != nil {
+			t.Fatal(err)
+		}
+		prevB, errB := r.handlers["deploy"](ctx, map[string]any{})
+		if !errB || decode(t, prevB)["vm_id"] != "vm-b" {
+			t.Fatalf("preview B = %s (err=%t), want confirmation_required vm-b", prevB, errB)
+		}
+
+		// 3. Confirmation (which could be for A) MUST NOT silently apply to B:
+		// must require a fresh unambiguous preview with 0 writes/SSH/uploads.
+		staleText, staleErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true})
+		if !staleErr {
+			t.Fatalf("ambiguous confirmation succeeded after overlapping same-session previews: %s", staleText)
+		}
+		stale := decode(t, staleText)
+		if stale["status"] != "confirmation_required" || stale["vm_id"] != "vm-b" || stale["target_changed_since_consent"] != true {
+			t.Fatalf("ambiguous confirm = %s, want confirmation_required vm-b target_changed_since_consent=true", staleText)
+		}
+		if cloud.createCalls != 0 || cloud.fipCreates != 0 || cloud.addedRules != 0 || dep.connects != 0 || dep.uploads != 0 {
+			t.Fatalf("ambiguous confirm mutated resources: create=%d fip=%d rules=%d connect=%d upload=%d",
+				cloud.createCalls, cloud.fipCreates, cloud.addedRules, dep.connects, dep.uploads)
+		}
+
+		// 4. Re-confirming the single refreshed preview for vm-b succeeds.
+		okText, okErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true})
+		if okErr || decode(t, okText)["status"] != "ok" {
+			t.Fatalf("re-confirmed deploy after refreshed preview failed: %s (err=%t)", okText, okErr)
+		}
+	})
+
+	t.Run("cidr_change_between_preview_and_confirm_requires_new_preview", func(t *testing.T) {
+		r, _, _, cloud, dep, _ := setup(t)
+		ctx := WithDeployScope(context.Background(), "http:cidr-check")
+
+		// 1. Preview with restricted CIDR 10.0.0.0/8.
+		prevText, prevErr := r.handlers["deploy"](ctx, map[string]any{"cidr": "10.0.0.0/8"})
+		if !prevErr || decode(t, prevText)["status"] != "confirmation_required" {
+			t.Fatalf("preview with cidr = %s (err=%t), want confirmation_required", prevText, prevErr)
+		}
+
+		// 2. Confirm with wider CIDR (0.0.0.0/0 / omitted): must require a fresh preview with 0 writes/rules/SSH.
+		staleText, staleErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "cidr": "0.0.0.0/0"})
+		if !staleErr {
+			t.Fatalf("confirmation with changed cidr succeeded: %s", staleText)
+		}
+		stale := decode(t, staleText)
+		if stale["status"] != "confirmation_required" || stale["target_changed_since_consent"] != true {
+			t.Fatalf("changed cidr answer = %s, want confirmation_required target_changed_since_consent=true", staleText)
+		}
+		if cloud.createCalls != 0 || cloud.fipCreates != 0 || cloud.addedRules != 0 || dep.connects != 0 || dep.uploads != 0 {
+			t.Fatalf("changed cidr mutated resources: create=%d fip=%d rules=%d connect=%d upload=%d",
+				cloud.createCalls, cloud.fipCreates, cloud.addedRules, dep.connects, dep.uploads)
+		}
+	})
+
+	t.Run("cache_lost_or_corrupted_after_restart_requires_new_preview", func(t *testing.T) {
+		for _, mode := range []string{"deleted_cache", "corrupted_cache"} {
+			t.Run(mode, func(t *testing.T) {
+				r1, dir, absCompose, cloud, dep, cfg := setup(t)
+				ctx := WithDeployScope(context.Background(), "stdio")
+
+				prevText, prevErr := r1.handlers["deploy"](ctx, map[string]any{})
+				if !prevErr || decode(t, prevText)["vm_id"] != "vm-a" {
+					t.Fatalf("r1 preview = %s (err=%t), want vm-a", prevText, prevErr)
+				}
+
+				cacheDir, cacheName, corrupt := deployPinDiskLocation(dir)
+				if corrupt || cacheDir == "" || cacheName == "" {
+					t.Fatalf("unexpected cache location: dir=%q name=%q corrupt=%t", cacheDir, cacheName, corrupt)
+				}
+				cachePath := filepath.Join(cacheDir, cacheName)
+				switch mode {
+				case "deleted_cache":
+					if err := os.Remove(cachePath); err != nil {
+						t.Fatal(err)
+					}
+				case "corrupted_cache":
+					if err := os.WriteFile(cachePath, []byte("{corrupted json"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = os.Remove(cachePath) })
+				}
+
+				// Swap target to vm-b and restart server.
+				cloud.vm = &provision.VM{ID: "vm-b", Name: "evo-app", Status: "active", PublicIP: "203.0.113.22"}
+				cloud.fip = &provision.FloatingIP{ID: "fip-b", IPAddress: "203.0.113.22", State: "in_use", VM: json.RawMessage(`{"id":"vm-b"}`)}
+				sfB := &state.File{
+					Version: state.CurrentVersion,
+					Deployments: []state.DeploymentRecord{{
+						ID:              "vm-b",
+						VMID:            "vm-b",
+						VMName:          "evo-app",
+						VMIP:            "203.0.113.22",
+						FloatingIPID:    "fip-b",
+						ProjectID:       cfg.ProjectID,
+						Region:          cfg.Region,
+						SSHUser:         "ubuntu",
+						SecurityGroupID: "sg-1",
+						ComposePath:     absCompose,
+						ComposeHash:     "old-hash",
+						Status:          "provisioned",
+						CreatedAt:       time.Now().Add(-2 * time.Minute),
+						UpdatedAt:       time.Now().Add(-2 * time.Minute),
+					}},
+				}
+				if err := state.Write(state.DefaultPath(dir), sfB); err != nil {
+					t.Fatal(err)
+				}
+
+				r2 := New(r1.newEngine)
+				r2.SetStateDir(dir)
+				text, isErr := r2.handlers["deploy"](ctx, map[string]any{"confirmed": true})
+				if !isErr {
+					t.Fatalf("%s: post-restart confirm succeeded, want confirmation_required: %s", mode, text)
+				}
+				ans := decode(t, text)
+				if ans["status"] != "confirmation_required" || ans["vm_id"] != "vm-b" || ans["target_changed_since_consent"] != true {
+					t.Fatalf("%s: answer = %s, want confirmation_required vm-b target_changed_since_consent=true", mode, text)
+				}
+				if cloud.createCalls != 0 || cloud.fipCreates != 0 || cloud.addedRules != 0 || dep.connects != 0 || dep.uploads != 0 {
+					t.Fatalf("%s: mutated resources after restart: create=%d fip=%d rules=%d connect=%d upload=%d",
+						mode, cloud.createCalls, cloud.fipCreates, cloud.addedRules, dep.connects, dep.uploads)
+				}
+			})
+		}
+	})
 }
 
 type lateErrorCreatingCloud struct {
@@ -987,5 +1146,104 @@ func TestProvision_UntypedQuotaError_RetainsBootFIP(t *testing.T) {
 	m := decode(t, text)
 	if m["floating_ip_retained"] != true || m["floating_ip_release_unconfirmed"] != nil {
 		t.Fatalf("untyped quota error answer = %s, want floating_ip_retained=true and no floating_ip_release_unconfirmed", text)
+	}
+}
+
+// Two competing destroy plans for the same pending deploy attempt with
+// incompatible release_ip choices (keep vs release): once the first plan
+// checkpoints release_ip=false under state.Lock, the stale competing plan with
+// release_ip=true must refuse before DELETE/FIP release, return a fresh
+// confirmation_required preview reflecting the checkpointed keep decision, and
+// make 0 FIP deletions.
+func TestDestroy_CompetingPlansIncompatibleReleaseIP_ReturnsFreshPreviewZeroFIPDeletes(t *testing.T) {
+	const (
+		vmID   = "00000000-0000-4000-8000-00000000e333"
+		fipID  = "00000000-0000-4000-8000-00000000f333"
+		marker = "evo-vm-competing-release"
+	)
+	dir := t.TempDir()
+	composeFile := filepath.Join(dir, "docker-compose.yml")
+	if err := os.WriteFile(composeFile, []byte("services:\n  web:\n    image: nginx:alpine\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	absCompose, _ := filepath.Abs(composeFile)
+	cfg := provisionCfg
+	cfg.ProjectName = "app"
+	cfg.ComposeFile = composeFile
+	cfg.Region = "az-1"
+
+	cloud := &lateErrorCreatingCloud{
+		progressCloud: progressCloud{id: vmID},
+		vm: &provision.VM{
+			ID:                  vmID,
+			Name:                "evo-app",
+			Status:              "error_creating",
+			CreatedAt:           time.Now().Add(-time.Minute),
+			CreationDescription: marker,
+		},
+		fip: &provision.FloatingIP{ID: fipID, IPAddress: "203.0.113.203", State: "available"},
+	}
+	newEng := func(map[string]any) (*engine.Engine, error) {
+		return &engine.Engine{
+			Config:   cfg,
+			Auth:     staticToken{},
+			Cloud:    cloud,
+			StateDir: dir,
+			Printer:  output.NewWithWriter(io.Discard, output.ModeText, false),
+			Timings:  engine.Timings{VMPollInterval: time.Millisecond, FIPPollInterval: time.Millisecond, DestroyPollInterval: time.Millisecond, DestroyPollTimeout: time.Second, FIPRetryInterval: time.Millisecond},
+		}, nil
+	}
+	sf := &state.File{Version: state.CurrentVersion}
+	maker := state.NewMaker("", cfg.KeyID)
+	sf.NoteEngineDeployAttempt(state.EngineDeployAttempt{
+		ProjectID:    cfg.ProjectID,
+		VMName:       "evo-app",
+		Description:  marker,
+		FloatingIPID: fipID,
+		FloatingIP:   "203.0.113.203",
+		ComposePath:  absCompose,
+		StartedAt:    time.Now().Add(-2 * time.Minute),
+	}, maker)
+	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+		t.Fatal(err)
+	}
+
+	r := New(newEng)
+	r.SetStateDir(dir)
+
+	// Both plans are created concurrently before either executes.
+	planKeep, err := r.planDestroyTargeted(context.Background(), map[string]any{"vm_id": vmID, "release_ip": false}, vmID, "")
+	if err != nil || planKeep.Execute == nil {
+		t.Fatalf("planKeep = (%+v, %v)", planKeep, err)
+	}
+	planRelease, err := r.planDestroyTargeted(context.Background(), map[string]any{"vm_id": vmID, "release_ip": true}, vmID, "")
+	if err != nil || planRelease.Execute == nil {
+		t.Fatalf("planRelease = (%+v, %v)", planRelease, err)
+	}
+
+	// Plan 1 checkpoints release_ip=false under state.Lock and stops right after
+	// DELETE (leaving the checkpointed keep decision in state.json).
+	run1Ctx, run1Cancel := context.WithCancel(context.Background())
+	defer run1Cancel()
+	cloud.onDeleteVM = func(string) { run1Cancel() }
+	_, _ = planKeep.Execute(run1Ctx)
+	cloud.onDeleteVM = nil
+
+	// Stale Plan 2 (release_ip=true) executes: must detect the incompatible
+	// checkpointed keep decision under state.Lock, return a fresh preview with
+	// release_ip=false, and perform 0 FIP deletions.
+	staleText, staleErr := planRelease.Execute(context.Background())
+	if !staleErr {
+		t.Fatalf("stale release_ip=true plan succeeded despite checkpointed keep: %s", staleText)
+	}
+	stale := decode(t, staleText)
+	if stale["status"] != "confirmation_required" || stale["target_changed_since_consent"] != true {
+		t.Fatalf("stale plan answer = %s, want confirmation_required target_changed_since_consent=true", staleText)
+	}
+	if len(cloud.deletedFIPs) != 0 {
+		t.Fatalf("stale release_ip=true plan deleted FIPs %v, want 0", cloud.deletedFIPs)
+	}
+	if len(cloud.deletedVMs) != 1 {
+		t.Fatalf("deletedVMs = %v, want only plan 1's single DELETE", cloud.deletedVMs)
 	}
 }

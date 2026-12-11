@@ -516,7 +516,7 @@ func TestDeploy_ZoneByName(t *testing.T) {
 		},
 		createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 			fipZone = req.AvailabilityZoneID
-			return &provision.FloatingIP{ID: "fip-1", Name: req.Name, IPAddress: "127.0.0.1", State: "in_use"}, nil
+			return &provision.FloatingIP{ID: "fip-1", Name: req.Name, IPAddress: "127.0.0.1", State: "available"}, nil
 		},
 	}
 	eng, dir := newTestEngine(t, cloud, newMockDeployer())

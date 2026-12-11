@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
@@ -713,6 +714,48 @@ func TestProjectBound_DestroyKeepsUnlistedVMReceipt(t *testing.T) {
 			}
 			if ok, rec := recordedVM(state.DefaultPath(r.stateDirOf), id); !ok || rec.Status != "destroying" {
 				t.Fatalf("local receipt changed: %+v", rec)
+			}
+		})
+	}
+}
+
+// Under --allow-project (H9 / whyListed), a checkpointed EngineDeployAttempt
+// for an unlisted VM UUID (even with matching project and owner) must never
+// perform a direct GET /api/v1/vms/{id}: it reads only the allowed project VM
+// list, returns NOT_FOUND, and keeps the local attempt receipt untouched.
+func TestProjectBound_DestroyDoesNotBypassListForCheckpointedDeployAttempt(t *testing.T) {
+	for _, id := range []string{resForeign, resGone} {
+		t.Run(id, func(t *testing.T) {
+			f := &ownerFake{}
+			r := ownerRegistry(t, f, true, ownProject)
+			sf := &state.File{Version: state.CurrentVersion}
+			rel := true
+			sf.NoteEngineDeployAttempt(state.EngineDeployAttempt{
+				ProjectID:        ownProject,
+				VMName:           "evo-app",
+				Description:      "evo-vm-checkpoint-h9",
+				FloatingIPID:     "00000000-0000-4000-8000-00000000f999",
+				FloatingIP:       "203.0.113.99",
+				DestroyVMID:      id,
+				DestroyReleaseIP: &rel,
+				StartedAt:        time.Now().Add(-time.Minute),
+			}, state.NewMaker("", "k"))
+			if err := state.Write(state.DefaultPath(r.stateDirOf), sf); err != nil {
+				t.Fatal(err)
+			}
+			m, answer, failed := callOwned(t, r, "destroy", map[string]any{"vm_id": id}, true)
+			if !failed || m["reason"] != clierrors.CodeNotFound {
+				t.Fatalf("unlisted VM with checkpointed deploy attempt: %s", answer)
+			}
+			if got := f.log(); !slices.Equal(got, []string{"GET compute.api.cloud.ru/api/v1/vms"}) {
+				t.Fatalf("expected only project VM list read (no direct GET by UUID): %v", got)
+			}
+			sfAfter, err := state.Read(state.DefaultPath(r.stateDirOf))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if attempts := sfAfter.AllPendingEngineDeployAttempts(); len(attempts) != 1 || attempts[0].DestroyVMID != id {
+				t.Fatalf("local deploy attempt receipt changed: %+v", attempts)
 			}
 		})
 	}

@@ -184,3 +184,72 @@ func TestMCPDeploy_ServerRestartWithSameComposeHashRequiresFreshPreview(t *testi
 		t.Fatalf("state after post-restart re-preview = (%+v, %v), want untouched vm-b", sf, err)
 	}
 }
+
+func TestHTTPDeploy_StatelessOverlappingPreviewsRequireFreshPreview(t *testing.T) {
+	w := deploymentWorld(t, false)
+	recA := localVM("vm-a", stateEast)
+	recA.ComposePath = w.file
+	w.save(recA)
+
+	h := NewHTTPHandler(w.server, HTTPOptions{BearerToken: testToken})
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+	defer h.Close()
+
+	// Stateless HTTP call 1 previews vm-a (no Mcp-Session-Id).
+	prevA, errA := httpSessionToolCall(t, ts, "", "deploy", map[string]any{"project_id": stateEast})
+	if !errA || prevA["status"] != "confirmation_required" || prevA["vm_id"] != "vm-a" {
+		t.Fatalf("stateless preview A = %v (err=%t), want confirmation_required vm-a", prevA, errA)
+	}
+
+	// Target swaps to vm-b and stateless HTTP call 2 previews vm-b.
+	recB := localVM("vm-b", stateEast)
+	recB.ComposePath = w.file
+	w.save(recB)
+	prevB, errB := httpSessionToolCall(t, ts, "", "deploy", map[string]any{"project_id": stateEast})
+	if !errB || prevB["status"] != "confirmation_required" || prevB["vm_id"] != "vm-b" {
+		t.Fatalf("stateless preview B = %v (err=%t), want confirmation_required vm-b", prevB, errB)
+	}
+
+	// Stateless confirmation (ambiguous between A and B) must NOT apply to vm-b.
+	stale, staleErr := httpSessionToolCall(t, ts, "", "deploy", map[string]any{"project_id": stateEast, "confirmed": true})
+	if !staleErr || stale["status"] != "confirmation_required" || stale["vm_id"] != "vm-b" || stale["target_changed_since_consent"] != true {
+		t.Fatalf("stateless ambiguous confirm = %v (err=%t), want confirmation_required vm-b target_changed_since_consent=true", stale, staleErr)
+	}
+	b := w.backends[stateEast]
+	if len(b.connections) != 0 || b.vmCreates != 0 || b.fipCreates != 0 {
+		t.Fatalf("stateless ambiguous confirm caused external work: connections=%d vmCreates=%d fipCreates=%d",
+			len(b.connections), b.vmCreates, b.fipCreates)
+	}
+}
+
+func TestHTTPDeploy_SameSessionOverlappingPreviewsAndCidrChange(t *testing.T) {
+	w := deploymentWorld(t, false)
+	recA := localVM("vm-a", stateEast)
+	recA.ComposePath = w.file
+	w.save(recA)
+
+	h := NewHTTPHandler(w.server, HTTPOptions{BearerToken: testToken})
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+	defer h.Close()
+
+	sid := httpInitSession(t, ts)
+
+	// Preview with restricted CIDR 10.0.0.0/8.
+	prev, errPrev := httpSessionToolCall(t, ts, sid, "deploy", map[string]any{"project_id": stateEast, "cidr": "10.0.0.0/8"})
+	if !errPrev || prev["status"] != "confirmation_required" || prev["vm_id"] != "vm-a" {
+		t.Fatalf("preview with cidr = %v (err=%t), want confirmation_required vm-a", prev, errPrev)
+	}
+
+	// Confirmed deploy with different CIDR (0.0.0.0/0) must require a new preview with 0 external work.
+	stale, staleErr := httpSessionToolCall(t, ts, sid, "deploy", map[string]any{"project_id": stateEast, "cidr": "0.0.0.0/0", "confirmed": true})
+	if !staleErr || stale["status"] != "confirmation_required" || stale["target_changed_since_consent"] != true {
+		t.Fatalf("confirm with changed cidr = %v (err=%t), want confirmation_required target_changed_since_consent=true", stale, staleErr)
+	}
+	b := w.backends[stateEast]
+	if len(b.connections) != 0 || b.vmCreates != 0 || b.fipCreates != 0 {
+		t.Fatalf("changed cidr confirm caused external work: connections=%d vmCreates=%d fipCreates=%d",
+			len(b.connections), b.vmCreates, b.fipCreates)
+	}
+}

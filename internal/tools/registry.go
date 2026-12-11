@@ -139,13 +139,13 @@ type Registry struct {
 	destroyPins  map[destroyPinKey]string
 
 	// deployPins remembers the approved project, action (create/update),
-	// target VM/attempt identity and compose hash shown in a deploy preview
-	// (or deploying continuation) per (session scope, state directory, project,
-	// compose file) so overlapping previews do not overwrite each other and
-	// confirmed deploy re-verifies the shown state under state.Lock before any
-	// cloud write, SSH connect or upload.
+	// target VM/attempt identity, compose hash and side-effect parameters
+	// shown in a deploy preview (or deploying continuation) per (session scope,
+	// state directory, project, compose file) so overlapping previews do not
+	// overwrite each other and confirmed deploy re-verifies the shown state
+	// under state.Lock before any cloud write, SSH connect or upload.
 	deployPinMu sync.Mutex
-	deployPins  map[deployPinKey]engine.DeployTarget
+	deployPins  map[deployPinKey]deployPinEntry
 	instanceID  string
 }
 
@@ -161,11 +161,25 @@ type deployPinKey struct {
 	composeFile string
 }
 
+type deployPinEntry struct {
+	target    engine.DeployTarget
+	ambiguous bool
+}
+
 type persistedDeployPin struct {
 	InstanceID string              `json:"instance_id"`
 	Target     engine.DeployTarget `json:"target"`
+	Ambiguous  bool                `json:"ambiguous,omitempty"`
 	At         time.Time           `json:"at"`
 }
+
+type deployPinDiskStatus int
+
+const (
+	deployPinDiskMissing deployPinDiskStatus = iota
+	deployPinDiskFound
+	deployPinDiskCorrupt
+)
 
 type deployScopeKey struct{}
 
@@ -177,8 +191,17 @@ func WithDeployScope(ctx context.Context, scope string) context.Context {
 }
 
 func deployScope(ctx context.Context) string {
-	v, _ := ctx.Value(deployScopeKey{}).(string)
-	return v
+	if v, _ := ctx.Value(deployScopeKey{}).(string); v != "" {
+		return v
+	}
+	if c := callerOf(ctx); c != nil {
+		return fmt.Sprintf("cli:%p", c)
+	}
+	return ""
+}
+
+func isCLIDeployScope(scope string) bool {
+	return strings.HasPrefix(scope, "cli:")
 }
 
 func (r *Registry) deployPinKey(ctx context.Context, args map[string]any, eng *engine.Engine) deployPinKey {
@@ -206,19 +229,24 @@ func (k deployPinKey) diskKey() string {
 	return k.stateDir + "\x00" + k.projectID + "\x00" + k.composeFile
 }
 
-func deployPinDiskLocation(stateDir string) (dir, name string) {
+func deployPinDiskLocation(stateDir string) (dir, name string, corrupt bool) {
+	if stateDir == "" {
+		return "", "", false
+	}
 	base := os.TempDir()
-	if base == "" || stateDir == "" {
-		return "", ""
+	if base == "" {
+		return "", "", true
 	}
 	dir = filepath.Join(base, fmt.Sprintf("evo-deploy-previews-%d", os.Getuid()))
 	if info, err := os.Lstat(dir); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return "", ""
+			return "", "", true
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", "", true
 	}
 	sum := sha256.Sum256([]byte(filepath.Clean(stateDir)))
-	return dir, hex.EncodeToString(sum[:16]) + ".json"
+	return dir, hex.EncodeToString(sum[:16]) + ".json", false
 }
 
 func (r *Registry) ensureInstanceIDLocked() string {
@@ -228,51 +256,74 @@ func (r *Registry) ensureInstanceIDLocked() string {
 	return r.instanceID
 }
 
-func (r *Registry) pinDeployTarget(key deployPinKey, target engine.DeployTarget) {
+func (r *Registry) pinDeployTarget(key deployPinKey, target engine.DeployTarget, replace bool) {
 	r.deployPinMu.Lock()
 	if r.deployPins == nil {
-		r.deployPins = make(map[deployPinKey]engine.DeployTarget)
+		r.deployPins = make(map[deployPinKey]deployPinEntry)
 	}
-	r.deployPins[key] = target
+	entry := deployPinEntry{target: target}
+	if !replace {
+		if prev, ok := r.deployPins[key]; ok && (prev.ambiguous || prev.target != target) {
+			entry.ambiguous = true
+		}
+	}
+	r.deployPins[key] = entry
 	inst := r.ensureInstanceIDLocked()
 	r.deployPinMu.Unlock()
-	savePersistedDeployPin(key.stateDir, key.diskKey(), persistedDeployPin{
-		InstanceID: inst,
-		Target:     target,
-		At:         time.Now().UTC(),
-	})
+	if !isCLIDeployScope(key.scope) {
+		savePersistedDeployPin(key.stateDir, key.diskKey(), persistedDeployPin{
+			InstanceID: inst,
+			Target:     target,
+			Ambiguous:  entry.ambiguous,
+			At:         time.Now().UTC(),
+		})
+	}
 }
 
-func (r *Registry) pinnedDeployTarget(key deployPinKey) *engine.DeployTarget {
+// takeDeployTarget atomically consumes and returns the pinned deploy target
+// for key so a preview cannot be applied twice and conflicting overlapping
+// previews in the same scope cannot silently overwrite each other.
+func (r *Registry) takeDeployTarget(key deployPinKey) (target *engine.DeployTarget, ambiguous bool, found bool) {
 	r.deployPinMu.Lock()
 	defer r.deployPinMu.Unlock()
-	t, ok := r.deployPins[key]
+	entry, ok := r.deployPins[key]
 	if !ok {
-		return nil
+		return nil, false, false
 	}
-	cp := t
-	return &cp
+	delete(r.deployPins, key)
+	cp := entry.target
+	return &cp, entry.ambiguous, true
 }
 
-// hasRestartedDeployPin reports whether a previous server/registry instance
-// showed a deploy preview for this (stateDir, project, composeFile) that was
-// never consumed before the server restarted.
-func (r *Registry) hasRestartedDeployPin(key deployPinKey) bool {
+// hasRestartedOrCorruptDeployPin reports whether a previous server/registry
+// instance showed an unconsumed deploy preview for this (stateDir, project,
+// composeFile), whether conflicting previews were recorded, or whether the
+// persisted preview cache is unreadable/corrupted (fail-closed).
+func (r *Registry) hasRestartedOrCorruptDeployPin(key deployPinKey) bool {
+	if isCLIDeployScope(key.scope) {
+		return false
+	}
 	r.deployPinMu.Lock()
 	inst := r.ensureInstanceIDLocked()
 	r.deployPinMu.Unlock()
-	p, ok := loadPersistedDeployPin(key.stateDir, key.diskKey())
-	if !ok {
+	p, status := loadPersistedDeployPin(key.stateDir, key.diskKey())
+	switch status {
+	case deployPinDiskCorrupt:
+		return true
+	case deployPinDiskFound:
+		return p.InstanceID != inst || p.Ambiguous
+	default:
 		return false
 	}
-	return p.InstanceID != inst
 }
 
 func (r *Registry) clearDeployTarget(key deployPinKey) {
 	r.deployPinMu.Lock()
 	delete(r.deployPins, key)
 	r.deployPinMu.Unlock()
-	deletePersistedDeployPin(key.stateDir, key.diskKey())
+	if !isCLIDeployScope(key.scope) {
+		deletePersistedDeployPin(key.stateDir, key.diskKey())
+	}
 }
 
 // ClearDeployScope removes all deploy preview pins associated with scope
@@ -290,16 +341,19 @@ func (r *Registry) ClearDeployScope(scope string) {
 	}
 }
 
-func readPersistedDeployPinsLocked(path string) map[string]persistedDeployPin {
+func readPersistedDeployPinsLocked(path string) (map[string]persistedDeployPin, bool) {
 	data, err := config.ReadFileNoFollow(path)
 	if err != nil {
-		return map[string]persistedDeployPin{}
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]persistedDeployPin{}, false
+		}
+		return nil, true
 	}
 	var m map[string]persistedDeployPin
 	if json.Unmarshal(data, &m) != nil || m == nil {
-		return map[string]persistedDeployPin{}
+		return nil, true
 	}
-	return m
+	return m, false
 }
 
 func writePersistedDeployPinsLocked(path string, m map[string]persistedDeployPin) {
@@ -318,40 +372,59 @@ func writePersistedDeployPinsLocked(path string, m map[string]persistedDeployPin
 }
 
 func savePersistedDeployPin(stateDir, diskKey string, pin persistedDeployPin) {
-	dir, name := deployPinDiskLocation(stateDir)
-	if dir == "" || name == "" {
+	dir, name, corrupt := deployPinDiskLocation(stateDir)
+	if corrupt || dir == "" || name == "" {
 		return
 	}
 	path := filepath.Join(dir, name)
 	deployPinDiskMu.Lock()
 	defer deployPinDiskMu.Unlock()
-	m := readPersistedDeployPinsLocked(path)
+	m, readCorrupt := readPersistedDeployPinsLocked(path)
+	if readCorrupt {
+		m = map[string]persistedDeployPin{}
+	}
 	m[diskKey] = pin
 	writePersistedDeployPinsLocked(path, m)
 }
 
-func loadPersistedDeployPin(stateDir, diskKey string) (persistedDeployPin, bool) {
-	dir, name := deployPinDiskLocation(stateDir)
+func loadPersistedDeployPin(stateDir, diskKey string) (persistedDeployPin, deployPinDiskStatus) {
+	dir, name, corrupt := deployPinDiskLocation(stateDir)
+	if corrupt {
+		return persistedDeployPin{}, deployPinDiskCorrupt
+	}
 	if dir == "" || name == "" {
-		return persistedDeployPin{}, false
+		return persistedDeployPin{}, deployPinDiskMissing
 	}
 	path := filepath.Join(dir, name)
 	deployPinDiskMu.Lock()
 	defer deployPinDiskMu.Unlock()
-	m := readPersistedDeployPinsLocked(path)
+	m, readCorrupt := readPersistedDeployPinsLocked(path)
+	if readCorrupt {
+		return persistedDeployPin{}, deployPinDiskCorrupt
+	}
 	p, ok := m[diskKey]
-	return p, ok
+	if !ok {
+		return persistedDeployPin{}, deployPinDiskMissing
+	}
+	return p, deployPinDiskFound
 }
 
 func deletePersistedDeployPin(stateDir, diskKey string) {
-	dir, name := deployPinDiskLocation(stateDir)
-	if dir == "" || name == "" {
+	dir, name, corrupt := deployPinDiskLocation(stateDir)
+	if corrupt || dir == "" || name == "" {
 		return
 	}
 	path := filepath.Join(dir, name)
 	deployPinDiskMu.Lock()
 	defer deployPinDiskMu.Unlock()
-	m := readPersistedDeployPinsLocked(path)
+	m, readCorrupt := readPersistedDeployPinsLocked(path)
+	if readCorrupt {
+		if root, err := os.OpenRoot(dir); err == nil {
+			_ = root.Remove(name)
+			_ = root.Close()
+		}
+		return
+	}
 	if _, ok := m[diskKey]; !ok {
 		return
 	}

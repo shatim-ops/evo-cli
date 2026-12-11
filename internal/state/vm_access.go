@@ -224,6 +224,12 @@ func (f *File) CheckpointEngineDeployAttemptDestroy(description, vmID string, re
 	if !ok || d.PlanID != "" {
 		return false
 	}
+	if d.DestroyVMID != "" && d.DestroyVMID != vmID {
+		return false
+	}
+	if d.DestroyReleaseIP != nil && *d.DestroyReleaseIP != releaseIP {
+		return false
+	}
 	if d.DestroyVMID == "" {
 		d.DestroyVMID = vmID
 	}
