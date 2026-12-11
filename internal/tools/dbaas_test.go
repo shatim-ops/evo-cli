@@ -33,6 +33,7 @@ const (
 
 type fakeDbaas struct {
 	nextClusterPage func(http.ResponseWriter, string)
+	versionsErr     func(http.ResponseWriter)
 	mu              sync.Mutex
 	reqs            []string // method, host, path and query
 }
@@ -90,6 +91,10 @@ func (f *fakeDbaas) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"message":"bad page_token"}`, 400)
 		}
 	case r.URL.Path == "/v1/versions":
+		if f.versionsErr != nil {
+			f.versionsErr(w)
+			return
+		}
 		_, _ = io.WriteString(w, `{"versions":[{"id":"`+dbaasVer1+`","name":"1"},{"id":"`+dbaasVer2+`","name":"2"}]}`)
 	case r.URL.Path == "/v1/specifications":
 		if q.Get("availability_zone_id") == "" {
@@ -215,7 +220,8 @@ func TestDbaasSpecs_UnknownZoneIsUsage(t *testing.T) {
 	}
 }
 
-// Explicit version_id still resolves its display name in kafka_specs and redis_specs.
+// Explicit version_id still resolves its display name in kafka_specs and redis_specs,
+// making exactly one catalogue lookup and degrading cleanly when /v1/versions fails.
 func TestDbaasSpecs_ExplicitVersionIDResolvesName(t *testing.T) {
 	for _, tool := range []string{"kafka_specs", "redis_specs"} {
 		f := &fakeDbaas{}
@@ -229,6 +235,53 @@ func TestDbaasSpecs_ExplicitVersionIDResolvesName(t *testing.T) {
 		}
 		if m["resolved_version_name"] != "1" {
 			t.Errorf("%s: resolved_version_name = %v, want 1", tool, m["resolved_version_name"])
+		}
+		verCalls, specCalls := 0, 0
+		for _, q := range f.take() {
+			if strings.Contains(q, "/v1/versions?") {
+				verCalls++
+			}
+			if strings.Contains(q, "/v1/specifications?") && strings.Contains(q, "version_id="+dbaasVer1) {
+				specCalls++
+			}
+		}
+		if verCalls != 1 || specCalls != 1 {
+			t.Errorf("%s explicit version_id: versionCalls=%d specCalls=%d, want 1 and 1", tool, verCalls, specCalls)
+		}
+
+		// When the version catalogue fails, explicit version_id still returns
+		// specifications without resolved_version_name.
+		fErr := &fakeDbaas{
+			versionsErr: func(w http.ResponseWriter) {
+				http.Error(w, `{"message":"versions unavailable"}`, http.StatusBadRequest)
+			},
+		}
+		rErr := dbaasRegistry(t, fErr, "")
+		m, text, isErr = callNamed(t, rErr, tool, map[string]any{"version_id": dbaasVer1})
+		if isErr {
+			t.Fatalf("%s with failing /v1/versions: unexpected error: %s", tool, text)
+		}
+		if m["resolved_version_id"] != dbaasVer1 {
+			t.Errorf("%s with failing /v1/versions: resolved_version_id = %v, want %s", tool, m["resolved_version_id"], dbaasVer1)
+		}
+		if _, hasName := m["resolved_version_name"]; hasName {
+			t.Errorf("%s with failing /v1/versions: unexpected resolved_version_name = %v", tool, m["resolved_version_name"])
+		}
+		specs, _ := m["specifications"].([]any)
+		if len(specs) == 0 {
+			t.Errorf("%s with failing /v1/versions: expected non-empty specifications: %s", tool, text)
+		}
+		verCalls, specCalls = 0, 0
+		for _, q := range fErr.take() {
+			if strings.Contains(q, "/v1/versions?") {
+				verCalls++
+			}
+			if strings.Contains(q, "/v1/specifications?") && strings.Contains(q, "version_id="+dbaasVer1) {
+				specCalls++
+			}
+		}
+		if verCalls != 1 || specCalls != 1 {
+			t.Errorf("%s failing /v1/versions: versionCalls=%d specCalls=%d, want 1 and 1", tool, verCalls, specCalls)
 		}
 	}
 }

@@ -6,10 +6,12 @@ package tools
 
 import (
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/journal"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -121,10 +123,10 @@ func TestArgs_SchemaConstraintsEnforced(t *testing.T) {
 		"stack-job-id": "stk-0123456789",
 	}
 	bad := map[string][]any{
-		"uuid":         {"bad", "vm-1", "   ", "00000000-0000-4000-8000-00000000000g"},
+		"uuid":         {"", "bad", "vm-1", "   ", "00000000-0000-4000-8000-00000000000g"},
 		"cidr":         {"bad", "   ", "10.0.0.0", "10.0.0.0/33"},
-		"plan-id":      {"bad", "   ", "plan-1", "../x", "plan-0123456789ag"},
-		"stack-job-id": {"bad", "   ", "stk-1", "../../etc/passwd", "stk-012345678g"},
+		"plan-id":      {"", "bad", "   ", "plan-1", "../x", "plan-0123456789ag"},
+		"stack-job-id": {"", "bad", "   ", "stk-1", "../../etc/passwd", "stk-012345678g"},
 	}
 	refused := func(t *testing.T, tl Tool, arg string, v any) {
 		t.Helper()
@@ -234,6 +236,124 @@ func TestArgs_IDsDeclareTheirFormat(t *testing.T) {
 		if !seen[key] {
 			t.Errorf("idWithoutFormat names %s, which declares a format now or is gone: remove the line", key)
 		}
+	}
+}
+
+// D132: every ID format (uuid, plan-id, stack-job-id) distinguishes an
+// omitted optional argument from an explicitly passed empty string,
+// whitespace-only string, or malformed value, and accepts valid IDs.
+func TestD132_IDFormatsEmptyBlankInvalidValidAndOmitted(t *testing.T) {
+	r := New(nil)
+	cases := []struct {
+		format   string
+		tool     string
+		arg      string
+		base     map[string]any
+		valid    string
+		invalid  string
+		optional bool
+	}{
+		{
+			format:   "uuid",
+			tool:     "secret_create",
+			arg:      "kms_key_id",
+			base:     map[string]any{"path": "app/db", "value": "example-val"},
+			valid:    "00000000-0000-4000-8000-000000000001",
+			invalid:  "not-a-uuid",
+			optional: true,
+		},
+		{
+			format:   "plan-id",
+			tool:     "deploy_plan",
+			arg:      "base_plan_id",
+			base:     map[string]any{},
+			valid:    "plan-0123456789ab",
+			invalid:  "plan-bad",
+			optional: true,
+		},
+		{
+			format:   "stack-job-id",
+			tool:     "stack_status",
+			arg:      "job_id",
+			base:     map[string]any{},
+			valid:    "stk-0123456789",
+			invalid:  "stk-bad",
+			optional: false,
+		},
+	}
+	cloneWith := func(base map[string]any, key string, val any, set bool) map[string]any {
+		out := make(map[string]any, len(base)+1)
+		for k, v := range base {
+			out[k] = v
+		}
+		if set {
+			out[key] = val
+		}
+		return out
+	}
+	for _, tc := range cases {
+		tl, ok := r.Lookup(tc.tool)
+		if !ok {
+			t.Fatalf("D132: tool %s not found", tc.tool)
+		}
+		for _, badVal := range []string{"", "   ", tc.invalid} {
+			err := CheckArgs(tl, cloneWith(tc.base, tc.arg, badVal, true))
+			var ce *clierrors.CLIError
+			if !errors.As(err, &ce) || ce.Code != clierrors.CodeUsage || !strings.Contains(ce.Message, tc.arg) {
+				t.Errorf("D132 %s %s.%s=%q: got %v, want USAGE naming %s", tc.format, tc.tool, tc.arg, badVal, err, tc.arg)
+			}
+		}
+		if err := CheckArgs(tl, cloneWith(tc.base, tc.arg, tc.valid, true)); err != nil {
+			t.Errorf("D132 %s %s.%s=%q: unexpected error for valid ID: %v", tc.format, tc.tool, tc.arg, tc.valid, err)
+		}
+		if tc.optional {
+			if err := CheckArgs(tl, cloneWith(tc.base, tc.arg, nil, false)); err != nil {
+				t.Errorf("D132 %s %s omitted optional %s: unexpected error: %v", tc.format, tc.tool, tc.arg, err)
+			}
+		}
+	}
+}
+
+// D132: explicitly passed empty optional IDs (kms_key_id="", version_id="",
+// base_plan_id="") are refused USAGE before any HTTP request, both with
+// confirmed=false and confirmed=true, and never leak secret values into the
+// response or journal.
+func TestD132_EmptyOptionalIDRefusedWithoutHTTP(t *testing.T) {
+	const secretCanary = "d132-secret-canary-49182736"
+	cases := []struct {
+		tool string
+		args map[string]any
+		arg  string
+	}{
+		{"secret_create", map[string]any{"path": "app/db", "value": secretCanary, "kms_key_id": ""}, "kms_key_id"},
+		{"secret_create", map[string]any{"path": "app/db", "value": secretCanary, "kms_key_id": "", "confirmed": true}, "kms_key_id"},
+		{"kafka_create", map[string]any{"name": "k1", "version_id": ""}, "version_id"},
+		{"kafka_create", map[string]any{"name": "k1", "version_id": "", "confirmed": true}, "version_id"},
+		{"redis_create", map[string]any{"name": "r1", "version_id": ""}, "version_id"},
+		{"redis_create", map[string]any{"name": "r1", "version_id": "", "confirmed": true}, "version_id"},
+		{"deploy_plan", map[string]any{"base_plan_id": ""}, "base_plan_id"},
+		{"deploy_plan", map[string]any{"base_plan_id": "", "confirmed": true}, "base_plan_id"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.tool+"/"+tc.arg, func(t *testing.T) {
+			journalOn(t)
+			f := &apiFake{}
+			r := apiFakeRegistry(t, f)
+			m, text, isErr := callNamed(t, r, tc.tool, tc.args)
+			errMsg, _ := m["error"].(string)
+			if !isErr || m["reason"] != clierrors.CodeUsage || m["argument"] != tc.arg || !strings.Contains(errMsg, tc.arg) {
+				t.Errorf("D132 %s %v: isErr=%v reason=%v argument=%v error=%q (%s)", tc.tool, tc.args, isErr, m["reason"], m["argument"], errMsg, text)
+			}
+			if n := f.count(); n != 0 {
+				t.Errorf("D132 %s %v: made %d HTTP calls, want 0", tc.tool, tc.args, n)
+			}
+			if strings.Contains(text, secretCanary) {
+				t.Errorf("D132 %s: secret value leaked into response: %s", tc.tool, text)
+			}
+			if data, err := os.ReadFile(journal.Path()); err == nil && strings.Contains(string(data), secretCanary) {
+				t.Errorf("D132 %s: secret value leaked into journal: %s", tc.tool, string(data))
+			}
+		})
 	}
 }
 

@@ -181,3 +181,105 @@ func TestComplete_ToolRefFromItsList(t *testing.T) {
 		t.Errorf("nodes_subnet_id+Tab: %v, want the subnet's id with its name and its name with its id", got)
 	}
 }
+
+type vmCompletionCloud struct {
+	otherZoneCloud
+	vms []*provision.VM
+}
+
+func (c *vmCompletionCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return c.vms, nil
+}
+
+// Permanent invariant: every candidate inserted by Registry.Complete for
+// every tool and every completed argument passes CheckArgs against the
+// tool's schema (so Tab never offers a resource name for a format:uuid
+// argument), while name-accepting arguments continue to offer names.
+func TestComplete_AllCandidatesPassCheckArgs(t *testing.T) {
+	const sampleID = "00000000-0000-4000-8000-000000000001"
+	const sampleName = "web"
+	const samplePath = "app/db"
+	r := completionRegistry(t, &zonesCloud{cancelCloud: cancelCloud{cancel: func() {}}}, completionCfg)
+	for name := range r.unchecked {
+		if !r.listable(name) {
+			continue
+		}
+		r.unchecked[name] = func(context.Context, map[string]any) (string, bool) {
+			return `{"items":[{"id":"` + sampleID + `","name":"` + sampleName + `","path":"` + samplePath + `"}]}`, false
+		}
+	}
+	checked := 0
+	for _, tl := range r.Tools() {
+		props, _ := tl.InputSchema["properties"].(map[string]any)
+		for arg, raw := range props {
+			if !r.Completes(tl.Name, arg) {
+				continue
+			}
+			checked++
+			cands := r.Complete(context.Background(), tl.Name, arg, "")
+			if len(cands) == 0 {
+				t.Errorf("%s.%s: Complete returned 0 candidates", tl.Name, arg)
+				continue
+			}
+			p, _ := raw.(map[string]any)
+			format, _ := p["format"].(string)
+			for _, cand := range cands {
+				if err := CheckArgs(tl, map[string]any{arg: cand.Value}); err != nil {
+					t.Errorf("%s.%s (format=%q): Tab candidate %+v rejected by CheckArgs: %v", tl.Name, arg, format, cand, err)
+				}
+				if format == "uuid" && !isUUID(cand.Value) {
+					t.Errorf("%s.%s (format:uuid): Tab inserted non-UUID value %+v", tl.Name, arg, cand)
+				}
+			}
+		}
+	}
+	if checked < 50 {
+		t.Fatalf("only %d completed arguments checked: expected full registry coverage", checked)
+	}
+}
+
+// Positive controls with real vm_list and list_subnets handlers: UUID-only
+// arguments (tg_create.vm_id, vpc_route_create.next_hop_vm_id) insert only
+// the VM UUID with the VM name as Note, whereas name-taking arguments
+// (vm_get.vm_id, k8s_add_nodepool.nodes_subnet_id) offer both UUID and name.
+func TestComplete_UUIDOnlyArgsOfferUUIDNotName(t *testing.T) {
+	const vmID = "00000000-0000-4000-8000-0000000000f1"
+	const subnetID = "00000000-0000-4000-8000-0000000000e1"
+	cloud := &vmCompletionCloud{
+		otherZoneCloud: otherZoneCloud{
+			cancelCloud: cancelCloud{cancel: func() {}},
+			subnets:     []*provision.Subnet{{ID: subnetID, Name: "nodes", AvailabilityZoneID: "z"}},
+		},
+		vms: []*provision.VM{{ID: vmID, Name: "web"}},
+	}
+	r := completionRegistry(t, cloud, completionCfg)
+
+	for _, tc := range []struct {
+		tool, arg string
+	}{
+		{"tg_create", "vm_id"},
+		{"vpc_route_create", "next_hop_vm_id"},
+	} {
+		got := r.Complete(context.Background(), tc.tool, tc.arg, "")
+		if len(got) != 1 || got[0].Value != vmID || got[0].Note != "web" {
+			t.Errorf("%s.%s+Tab: got %+v, want only UUID %s with Note \"web\"", tc.tool, tc.arg, got, vmID)
+		}
+		tl, _ := r.Lookup(tc.tool)
+		for _, cand := range got {
+			if err := CheckArgs(tl, map[string]any{tc.arg: cand.Value}); err != nil {
+				t.Errorf("%s.%s candidate %+v failed CheckArgs: %v", tc.tool, tc.arg, cand, err)
+			}
+		}
+	}
+
+	vmGetCands := r.Complete(context.Background(), "vm_get", "vm_id", "")
+	if len(vmGetCands) != 2 || vmGetCands[0].Value != vmID || vmGetCands[0].Note != "web" ||
+		vmGetCands[1].Value != "web" || vmGetCands[1].Note != vmID {
+		t.Errorf("vm_get.vm_id+Tab: got %+v, want both UUID and name \"web\"", vmGetCands)
+	}
+	subnetCands := r.Complete(context.Background(), "k8s_add_nodepool", "nodes_subnet_id", "")
+	if len(subnetCands) != 2 || subnetCands[0].Value != subnetID || subnetCands[0].Note != "nodes" ||
+		subnetCands[1].Value != "nodes" || subnetCands[1].Note != subnetID {
+		t.Errorf("k8s_add_nodepool.nodes_subnet_id+Tab: got %+v, want both UUID and name \"nodes\"", subnetCands)
+	}
+}

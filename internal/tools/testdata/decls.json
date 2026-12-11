@@ -214,6 +214,12 @@
   },
   "deploy": {
     "group": "deploy",
+    "exclusive_args": [
+      [
+        "image",
+        "image_id"
+      ]
+    ],
     "created": "{id:vm_id lost: arg: none: list: field: listArgs:[] read: delete:destroy}",
     "nameless": "the VM is named by the project (.evo.yaml, the directory), checked by provision.ValidName",
     "id_args": [
@@ -249,6 +255,12 @@
   },
   "destroy": {
     "group": "deploy",
+    "exclusive_args": [
+      [
+        "vm_id",
+        "name"
+      ]
+    ],
     "destructive": true,
     "delete": "{arg:vm_id parent: what:VM whRU:ВМ statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
@@ -845,6 +857,12 @@
         "cluster_id"
       ]
     ],
+    "arg_aliases": [
+      [
+        "id",
+        "cluster_id"
+      ]
+    ],
     "delete": "{arg:id parent: what:PostgreSQL cluster whRU:кластер PostgreSQL statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
       "id why=\"\" target=true ids=false kind={what:\"PostgreSQL cluster\" byName:false list:\"pg_list\" check:true project:true card:true}",
@@ -854,6 +872,12 @@
   },
   "pg_get": {
     "required_one_of": [
+      [
+        "id",
+        "cluster_id"
+      ]
+    ],
+    "arg_aliases": [
       [
         "id",
         "cluster_id"
@@ -906,6 +930,12 @@
   "provision": {
     "group": "vm",
     "project": true,
+    "exclusive_args": [
+      [
+        "image",
+        "image_id"
+      ]
+    ],
     "created": "{id:vm_id lost: arg: none: list:vm_list field:vms listArgs:[] read: delete:destroy}",
     "create_name": "{args:[name] rule:provision.ValidName: the compute name pattern what: whRU:}",
     "id_args": [
@@ -1159,10 +1189,7 @@
     "id_args": [
       "subnet_id why=\"\" target=true ids=false kind={what:\"subnet\" byName:false list:\"list_subnets\" check:true project:true card:false}"
     ],
-    "untrusted": "{fields:[resource_status target message] whole:false own:[] workload:false deep:false}",
-    "completes": {
-      "subnet_id": "{list:list_subnets field:id byName:true}"
-    }
+    "untrusted": "{fields:[resource_status target message] whole:false own:[] workload:false deep:false}"
   },
   "tg_create": {
     "project": true,

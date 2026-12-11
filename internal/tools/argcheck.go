@@ -99,36 +99,41 @@ func declareLegacyAliases(t *Tool) {
 	}
 }
 
-// oneOfBlankDeferred lists mutually exclusive argument groups whose handler
-// (oneOfArgs / planBackupCreate) reports "not both" when two non-empty strings
-// are passed, even if one is whitespace-only (break r4, R4-11). Aliases
-// (pg_get / pg_delete id+cluster_id, REL-10) and tg_create (vm_id+targets,
-// REL-11) stay outside so CheckArgs reports "empty value of <arg>" first.
-var oneOfBlankDeferred = map[string][][]string{
-	"backup_create":       {{"vm_id", "disk_id"}},
-	"deploy":              {{"image", "image_id"}},
-	"destroy":             {{"vm_id", "name"}},
-	"image_get":           {{"image", "image_id"}},
-	"provision":           {{"image", "image_id"}},
-	"release_floating_ip": {{"id", "ip_address"}},
-	"vm_console":          {{"vm_id", "name"}},
-	"vm_get":              {{"vm_id", "name"}},
-	"vm_reboot":           {{"vm_id", "name"}},
-	"vm_resize":           {{"vm_id", "name"}},
-	"vm_start":            {{"vm_id", "name"}},
-	"vm_stop":             {{"vm_id", "name"}},
-	"vpc_route_create":    {{"next_hop_vm_id", "next_hop_vip_id", "next_hop_magic_router_id"}},
+// exclusiveGroups returns the mutually exclusive argument groups of tool
+// derived from its declaration: RequiredOneOf (excluding ArgAliases, where
+// blank values are reported before disagreement) plus optional ExclusiveArgs.
+func exclusiveGroups(tool string) [][]string {
+	d := decls[tool]
+	var groups [][]string
+	for _, g := range d.RequiredOneOf {
+		if isAliasGroup(d.ArgAliases, g) {
+			continue
+		}
+		groups = append(groups, g)
+	}
+	groups = append(groups, d.ExclusiveArgs...)
+	return groups
+}
+
+func isAliasGroup(aliases [][]string, group []string) bool {
+	for _, a := range aliases {
+		if slices.Equal(a, group) {
+			return true
+		}
+	}
+	return false
 }
 
 // deferredBlankToOneOf reports whether k is a whitespace-only string in a
-// mutually exclusive oneOf group where another argument in the same group is
-// also given as a non-empty string, so the handler's "not both" refusal wins.
+// mutually exclusive group of tool's declaration where another string
+// argument in the same group is also given as a non-empty string, so the
+// handler's "not both" refusal wins.
 func deferredBlankToOneOf(tool string, args map[string]any, k string, v any) bool {
 	s, ok := v.(string)
 	if !ok || s == "" || strings.TrimSpace(s) != "" {
 		return false
 	}
-	for _, group := range oneOfBlankDeferred[tool] {
+	for _, group := range exclusiveGroups(tool) {
 		if !slices.Contains(group, k) {
 			continue
 		}
@@ -329,11 +334,13 @@ func ruledList(k string, p map[string]any, v any) ([]any, error) {
 // no narrower one, the format of a string — uuid (an id
 // the API takes only as a UUID; another form was a 400 that read as
 // API_ERROR, release audit L-15, or "already deleted" of a repeated delete,
-// D26) and cidr. The handlers checked these themselves, each in its own
-// words (minIntArg, portArg, uuidArg, checkedDelete); an empty string
-// stays the handler's "which argument" error, while a non-empty whitespace
-// string for a formatted argument is refused as "empty value of <arg>" so
-// blank IDs never reach the cloud.
+// D26), plan-id, stack-job-id (D132), and cidr. The handlers checked these
+// themselves, each in its own words (minIntArg, portArg, uuidArg,
+// checkedDelete). An explicitly passed empty string for an ID format
+// (uuid, plan-id, stack-job-id) is refused as "<arg> is empty" (D132), and
+// a non-empty whitespace string for a formatted argument is refused as
+// "empty value of <arg>" so empty or blank IDs never reach the cloud; an
+// omitted optional argument is absent from args and is not passed here.
 func ruleArg(k string, p map[string]any, v any) error {
 	if n, ok := numberValue(v); ok {
 		// The refusals name the argument and the bound, not the number: a
@@ -375,10 +382,17 @@ func ruleArg(k string, p map[string]any, v any) error {
 			i18n.Tf("Give %s a value or drop the argument: an empty value is not read as «not set».",
 				"Задайте %s значение или уберите аргумент: пустое значение не читается как «не задано».", k))
 	}
-	if s == "" {
-		return nil
-	}
 	format, _ := p["format"].(string)
+	if s == "" {
+		switch format {
+		case "uuid", "plan-id", "stack-job-id":
+			return ruleErr(k, p, i18n.Tf("%s is empty", "%s пустой", k),
+				i18n.Tf("Give %s a value or drop the argument: an empty value is not read as «not set».",
+					"Задайте %s значение или уберите аргумент: пустое значение не читается как «не задано».", k))
+		default:
+			return nil
+		}
+	}
 	switch format {
 	case "uuid", "cidr", "plan-id", "stack-job-id":
 		if strings.TrimSpace(s) == "" {
