@@ -573,36 +573,49 @@ func extraContractWrites(t *testing.T, w parityWorld, fake *jsonFake) []contract
 
 func isCreateBucketConfigurationXML(body string) bool {
 	dec := xml.NewDecoder(strings.NewReader(body))
+	sawRoot := false
+	depth := 0
 	for {
 		tok, err := dec.Token()
+		if err == io.EOF {
+			return sawRoot && depth == 0
+		}
 		if err != nil {
 			return false
 		}
-		if se, ok := tok.(xml.StartElement); ok {
-			return se.Name.Local == "CreateBucketConfiguration"
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if depth == 0 {
+				if sawRoot || t.Name.Local != "CreateBucketConfiguration" {
+					return false
+				}
+				sawRoot = true
+			}
+			depth++
+		case xml.EndElement:
+			depth--
+			if depth < 0 {
+				return false
+			}
+		case xml.CharData:
+			if depth == 0 && len(bytes.TrimSpace(t)) > 0 {
+				return false
+			}
 		}
 	}
 }
 
 // isS3NonJSONWrite reports whether cw is one of the known S3 object/bucket
-// non-JSON PUT calls on s3.cloud.ru (object upload or CreateBucketConfiguration
-// XML). Any JSON body or unknown method/path (e.g. POST /unknown-route) returns
-// false so it is validated against scripts/api-contract.json and fails if unlisted.
+// non-JSON PUT calls on s3.cloud.ru: PutObject (from s3_put, which may carry
+// arbitrary user bytes including application/json files like config.json) or
+// MakeBucket (from s3_bucket_create, sending full CreateBucketConfiguration XML).
+// Any unknown source, query subresource (?tagging, ?lifecycle), non-PUT method,
+// or malformed XML returns false so it is validated against scripts/api-contract.json.
 func isS3NonJSONWrite(cw contractWrite) bool {
 	if cw.host != "s3.cloud.ru" || cw.method != http.MethodPut {
 		return false
 	}
 	if cw.rawQuery != "" || strings.Contains(cw.path, "?") {
-		return false
-	}
-	trimmed := strings.TrimSpace(cw.body)
-	if trimmed == "" {
-		return false
-	}
-	if mediaType, _, err := mime.ParseMediaType(cw.contentType); err == nil && (mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")) {
-		return false
-	}
-	if json.Valid([]byte(trimmed)) {
 		return false
 	}
 	p := strings.Trim(cw.path, "/")
@@ -613,12 +626,27 @@ func isS3NonJSONWrite(cw contractWrite) bool {
 	if bucket == "" {
 		return false
 	}
-	if !hasKey {
-		// MakeBucket sends XML with root CreateBucketConfiguration to /<bucket>/.
+	switch cw.source {
+	case "s3_put":
+		// PutObject uploads raw user object bytes to /<bucket>/<key>.
+		// User objects may legitimately be JSON (e.g. config.json).
+		return hasKey && key != ""
+	case "s3_bucket_create":
+		// MakeBucket sends complete CreateBucketConfiguration XML to /<bucket>/.
+		if hasKey {
+			return false
+		}
+		if mediaType, _, err := mime.ParseMediaType(cw.contentType); err == nil && (mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")) {
+			return false
+		}
+		trimmed := strings.TrimSpace(cw.body)
+		if trimmed == "" {
+			return false
+		}
 		return isCreateBucketConfigurationXML(trimmed)
+	default:
+		return false
 	}
-	// PutObject uploads raw object bytes to /<bucket>/<key>.
-	return key != ""
 }
 
 // checkContractWrite checks a single recorded non-GET write against the API
@@ -636,19 +664,31 @@ func checkContractWrite(cw contractWrite, inventory []inventoryRequest, found ma
 		service, _, _ = strings.Cut(cw.host, ".")
 	}
 	key := cw.method + " " + service + " "
+	var matches []*inventoryRequest
+	for i := range inventory {
+		if e := &inventory[i]; e.service == service && e.method == cw.method && pathMatches(e.path, cw.path) {
+			matches = append(matches, e)
+		}
+	}
 	fields, formVals, hasBody, err := parseSentBody(cw.method, service, cw.path, cw.contentType, cw.body)
 	if err != nil {
 		found[key+cw.path+": invalid body"] = fmt.Sprintf("%s: %v", cw.source, err)
 		return false
 	}
 	if !hasBody {
-		return false // empty body
-	}
-	var matches []*inventoryRequest
-	for i := range inventory {
-		if e := &inventory[i]; e.service == service && e.method == cw.method && pathMatches(e.path, cw.path) {
-			matches = append(matches, e)
+		if len(matches) > 0 {
+			allRequireBody := true
+			for _, e := range matches {
+				if !e.hasBody {
+					allRequireBody = false
+					break
+				}
+			}
+			if allRequireBody {
+				found[key+cw.path+": empty body"] = fmt.Sprintf("%s sends no body, while the inventory declares a request body", cw.source)
+			}
 		}
+		return false // empty body
 	}
 	if len(matches) == 0 {
 		found[key+cw.path+": the request"] = fmt.Sprintf("%s sends it, and no request of the inventory is %s %s of %s", cw.source, cw.method, cw.path, service)
@@ -657,6 +697,10 @@ func checkContractWrite(cw contractWrite, inventory []inventoryRequest, found ma
 	entry, err := pickInventoryEntry(matches, cw.method, service, cw.path, formVals)
 	if err != nil {
 		found[key+cw.path+": schema match"] = fmt.Sprintf("%s: %v", cw.source, err)
+		return true
+	}
+	if entry.hasBody && len(entry.body) == 0 && !strings.HasPrefix(strings.TrimSpace(cw.body), "{") {
+		found[key+entry.path+": empty object"] = fmt.Sprintf("%s sends %q, want empty JSON object {}", cw.source, strings.TrimSpace(cw.body))
 		return true
 	}
 	seen[entry] = true
@@ -745,7 +789,7 @@ func TestContract_WorldBodiesInTheInventory(t *testing.T) {
 	}
 	unseen := map[string]bool{}
 	for i := range inventory {
-		if e := &inventory[i]; e.hasBody && len(e.body) > 0 && !seen[e] {
+		if e := &inventory[i]; e.hasBody && !seen[e] {
 			unseen[e.method+" "+e.service+" "+e.path] = true
 		}
 	}
@@ -904,12 +948,37 @@ func TestContract_S3HostDoesNotBypassUnknownOrJSONWrites(t *testing.T) {
 			body:        `<LifecycleConfiguration/>`,
 		},
 		{
-			source:      "synthetic-put-bucket-arbitrary-xml",
+			source:      "s3_bucket_create",
 			method:      http.MethodPut,
 			host:        "s3.cloud.ru",
 			path:        "/bucket-new/",
 			contentType: "application/xml",
 			body:        `<?xml version="1.0" encoding="UTF-8"?><Other/>`,
+		},
+		{
+			source:      "s3_bucket_create",
+			method:      http.MethodPut,
+			host:        "s3.cloud.ru",
+			path:        "/bucket-new/",
+			contentType: "application/xml",
+			body:        `<CreateBucketConfiguration><LocationConstraint>ru-central-1`,
+		},
+		{
+			source:      "s3_put",
+			method:      http.MethodPut,
+			host:        "s3.cloud.ru",
+			path:        "/bucket-web/k.txt",
+			rawQuery:    "tagging",
+			contentType: "application/xml",
+			body:        `<Tagging><TagSet/></Tagging>`,
+		},
+		{
+			source:      "synthetic-put-object-json",
+			method:      http.MethodPut,
+			host:        "s3.cloud.ru",
+			path:        "/bucket-web/config.json",
+			contentType: "application/json",
+			body:        `{"env":"prod"}`,
 		},
 	} {
 		found := map[string]string{}
@@ -958,6 +1027,14 @@ func TestContract_S3HostDoesNotBypassUnknownOrJSONWrites(t *testing.T) {
 			body:        "hello",
 		},
 		{
+			source:      "s3_put",
+			method:      http.MethodPut,
+			host:        "s3.cloud.ru",
+			path:        "/bucket-web/config.json",
+			contentType: "application/json",
+			body:        `{"env":"prod","debug":false}`,
+		},
+		{
 			source:      "s3_bucket_create",
 			method:      http.MethodPut,
 			host:        "s3.cloud.ru",
@@ -966,7 +1043,7 @@ func TestContract_S3HostDoesNotBypassUnknownOrJSONWrites(t *testing.T) {
 			body:        `<CreateBucketConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><LocationConstraint>ru-central-1</LocationConstraint></CreateBucketConfiguration>`,
 		},
 		{
-			source:      "s3_bucket_create_xml_decl",
+			source:      "s3_bucket_create",
 			method:      http.MethodPut,
 			host:        "s3.cloud.ru",
 			path:        "/bucket-new/",
@@ -980,5 +1057,73 @@ func TestContract_S3HostDoesNotBypassUnknownOrJSONWrites(t *testing.T) {
 		if len(found) != 0 {
 			t.Errorf("%s (%s https://%s%s) unexpectedly failed: %v", cw.source, cw.method, cw.host, cw.path, found)
 		}
+	}
+}
+
+func TestContract_EmptyJSONObjectBodyRequired(t *testing.T) {
+	inventory := inventoryWrites(t)
+
+	// Every inventory entry with body: [] (ca_start, ca_stop, cert_renew)
+	// MUST be covered by a real {} JSON object body and MUST fail if the
+	// client drops the body (empty body instead of {}).
+	cases := []struct {
+		source string
+		host   string
+		path   string
+	}{
+		{"ca_start", "containers.api.cloud.ru", "/v2/containers/app:start"},
+		{"ca_stop", "containers.api.cloud.ru", "/v2/containers/app:stop"},
+		{"cert_renew", "certificatemanager.api.cloud.ru", "/v1/certificate/00000000-0000-4000-8000-000000000001:renew"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.source, func(t *testing.T) {
+			found := map[string]string{}
+			seen := map[*inventoryRequest]bool{}
+			ok := checkContractWrite(contractWrite{
+				source:      tc.source,
+				method:      http.MethodPost,
+				host:        tc.host,
+				path:        tc.path,
+				contentType: "application/json",
+				body:        "{}",
+			}, inventory, found, seen)
+			if !ok || len(found) != 0 || len(seen) != 1 {
+				t.Fatalf("%s with {} failed: ok=%v found=%v seen=%d", tc.source, ok, found, len(seen))
+			}
+
+			// Dropping the body (empty string) MUST be flagged in found AND
+			// leave the entry unseen (failing e.hasBody && !seen[e]).
+			foundEmpty := map[string]string{}
+			seenEmpty := map[*inventoryRequest]bool{}
+			checkContractWrite(contractWrite{
+				source:      tc.source,
+				method:      http.MethodPost,
+				host:        tc.host,
+				path:        tc.path,
+				contentType: "application/json",
+				body:        "",
+			}, inventory, foundEmpty, seenEmpty)
+			if len(foundEmpty) == 0 {
+				t.Errorf("%s with empty body was not reported in found", tc.source)
+			}
+			if len(seenEmpty) != 0 {
+				t.Errorf("%s with empty body wrongly marked inventory entry as seen", tc.source)
+			}
+
+			// Non-object JSON (e.g. null) for body: [] MUST also fail.
+			foundNull := map[string]string{}
+			seenNull := map[*inventoryRequest]bool{}
+			checkContractWrite(contractWrite{
+				source:      tc.source,
+				method:      http.MethodPost,
+				host:        tc.host,
+				path:        tc.path,
+				contentType: "application/json",
+				body:        "null",
+			}, inventory, foundNull, seenNull)
+			if len(foundNull) == 0 || len(seenNull) != 0 {
+				t.Errorf("%s with null body was not rejected: found=%v seen=%d", tc.source, foundNull, len(seenNull))
+			}
+		})
 	}
 }

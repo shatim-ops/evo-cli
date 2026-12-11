@@ -184,6 +184,7 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 			}
 			return lostCreate(ctx, "image_create", list, i18n.T("image", "образ"), name, nil, "image_get id", fmt.Errorf(i18n.T("create image: %w", "создание образа: %w"), err))
 		}
+		img["id"] = id
 		// The template is the call's, a secret it may carry: the image the
 		// service answers goes out without it, as image_get shows it
 		// (secretsent).

@@ -88,6 +88,7 @@ func (s *Registry) planCertIssueLE(ctx context.Context, args map[string]any) (*P
 			}
 			return lostCreate(ctx, "cert_issue_le", list, i18n.T("certificate", "сертификат"), name, nil, "cert_get id", fmt.Errorf(i18n.T("issue certificate: %w", "выпуск сертификата: %w"), err))
 		}
+		op["id"] = opID
 		// Async: return the operation; the caller polls cert_operation until done.
 		out := map[string]any{"status": "issuing", "note": i18n.T("Let's Encrypt issuance is async — poll cert_operation with this operation id until done=true. Domains must have delegated zones in Evolution DNS.",
 			"Сертификат Let's Encrypt выпускается асинхронно — опрашивайте evo cert operation с id этой операции до done=true. Зоны доменов должны быть делегированы в Evolution DNS."), "operation": op}
@@ -195,6 +196,7 @@ func (s *Registry) planCertRenew(ctx context.Context, args map[string]any) (*Pla
 		}
 		out := map[string]any{"status": "renewing", "operation": op}
 		if opID := strings.TrimSpace(stringArg(op, "id")); opID != "" {
+			op["id"] = opID
 			nextStep(out, "cert_operation", map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
 		} else {
 			nextStep(out, "cert_get", map[string]any{"id": id})

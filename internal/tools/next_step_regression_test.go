@@ -2078,6 +2078,7 @@ func TestVpcRouteDelete_StandaloneOperationReceiptLifecycle(t *testing.T) {
 		deletes := 0
 		opGets := 0
 		opDone := false
+		visible := true
 		api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			rec := httptest.NewRecorder()
 			rec.Header().Set("Content-Type", "application/json")
@@ -2087,7 +2088,11 @@ func TestVpcRouteDelete_StandaloneOperationReceiptLifecycle(t *testing.T) {
 			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
 				fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
 			case req.Method == http.MethodGet && req.URL.Path == routeList:
-				fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24"}]}`, resMine)
+				if visible {
+					fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24"}]}`, resMine)
+				} else {
+					io.WriteString(rec, `{"routes":[]}`)
+				}
 			case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
 				deletes++
 				fmt.Fprintf(rec, `{"id":%q,"done":false,"resourceId":%q}`, opID, resMine)
@@ -2141,7 +2146,9 @@ func TestVpcRouteDelete_StandaloneOperationReceiptLifecycle(t *testing.T) {
 			t.Fatalf("standalone delete receipt disappeared while operation still pending: %v", files)
 		}
 
-		// Once vpc_operation reports done=true (success), standalone receipt is deleted.
+		// Once vpc_operation reports done=true (success) while the route still
+		// appears in a lagging list, the standalone receipt keeps succeeded
+		// evidence so a repeat vpc_route_delete sends NO second DELETE.
 		mu.Lock()
 		opDone = true
 		mu.Unlock()
@@ -2149,8 +2156,25 @@ func TestVpcRouteDelete_StandaloneOperationReceiptLifecycle(t *testing.T) {
 			t.Fatalf("vpc_operation failed: %s", text)
 		}
 		files, _ = filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json"))
+		if len(files) != 1 {
+			t.Fatalf("standalone succeeded receipt dropped before lagging route list caught up: %v", files)
+		}
+		m, text, isErr = callNamed(t, r, "vpc_route_delete", delArgs)
+		if isErr || deletes != 1 || m["status"] != "deleted" {
+			t.Fatalf("repeat after succeeded vpc_operation while list lags: isErr=%v deletes=%d status=%v\n%s", isErr, deletes, m["status"], text)
+		}
+
+		// Once a fresh complete route list confirms the route is gone,
+		// vpc_routes retires the succeeded standalone receipt.
+		mu.Lock()
+		visible = false
+		mu.Unlock()
+		if _, text, isErr := callNamed(t, r, "vpc_routes", map[string]any{"vpc_id": faultVPC}); isErr {
+			t.Fatalf("vpc_routes failed: %s", text)
+		}
+		files, _ = filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json"))
 		if len(files) != 0 {
-			t.Fatalf("standalone delete receipt stayed after vpc_operation done=true: %v", files)
+			t.Fatalf("standalone succeeded receipt stayed after fresh empty vpc_routes: %v", files)
 		}
 	})
 

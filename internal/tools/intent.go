@@ -64,7 +64,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	eng, noEngine := r.engineOfProjectCall(ctx, args)
 	if eng != nil {
 		in.Zone, in.Key = eng.Config.Region, eng.Maker()
-		if r.projectBound || networkCreate(name) || cardOf(name) == kindDisk {
+		if r.projectBound || networkCreate(name) || reservedMadeCreate(name) || cardOf(name) == kindDisk {
 			in.KeyFingerprint = makerFingerprint(eng)
 		}
 	}
@@ -184,9 +184,21 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		}
 		// A create the platform took whose operation goes on: the same
 		// call again reads it (rememberMade, repeatOfMade); a delete that
-		// answers its resource gone ends it (forgetMadeOf).
-		if !r.rememberMade(rec, args, answer, eng) && networkCreate(name) {
+		// answers its resource gone ends it (forgetMadeOf). If saving the
+		// receipt fails, keep the sent intent with the accepted identifiers so
+		// repeats never send a second create.
+		if !r.rememberMade(rec, args, answer, eng) && (networkCreate(name) || rec.Key != nil) {
 			rec.Sent = rec.Sent || callSent(ctx)
+			if id, _, nextArgs, ok := madeGoesOn(name, answer); ok {
+				rec.AcceptedID = firstNonEmptyStr(rec.AcceptedID, id, out.ResourceID)
+				rec.AcceptedOperation = firstNonEmptyStr(rec.AcceptedOperation, strings.TrimSpace(stringArg(nextArgs, "operation_id")), answerOperationID(answer), out.OperationID)
+				if rec.AcceptedOperation != "" && len(rec.OperationMAC) == 0 && eng != nil {
+					if rec.KeyFingerprint == "" {
+						rec.KeyFingerprint = makerFingerprint(eng)
+					}
+					rec.OperationMAC = networkReceipt(rec).operationMAC(eng)
+				}
+			}
 			intent.End(rec, out)
 			return
 		}

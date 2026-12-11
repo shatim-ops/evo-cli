@@ -255,13 +255,6 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 			"args": map[string]any{"image_id": img.ID},
 		},
 	}
-	if len(needs) > 0 {
-		out["note"] = i18n.Tf(
-			"The image has mandatory fields evo cannot fill (%s): pass them to provision in image_metadata (CLI: --meta field=value), or the call is refused before anything is created.",
-			"У образа есть обязательные поля, которые evo не заполняет сам (%s): передайте их в provision через image_metadata (CLI: --meta имя=значение), иначе вызов будет отклонён до создания ВМ.",
-			strings.Join(needs, ", "),
-		)
-	}
 	switch {
 	case img.NotInProject:
 		// No "create": provision would refuse it.
@@ -280,7 +273,21 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 		out["project_visibility_reason"] = reason
 		out["warning"] = i18n.Tf("project availability was not verified: %s",
 			"доступность образа в проекте не проверена: %s", msg)
-		out["note"] = "Could not verify whether this image is available to the project (reading the project-scoped catalogue failed). Retry before creating a VM from it."
+		out["note"] = i18n.T(
+			"Could not verify whether this image is available to the project (reading the project-scoped catalogue failed). Retry before creating a VM from it.",
+			"Не удалось проверить, доступен ли этот образ в проекте (ошибка чтения каталога проекта). Повторите проверку перед созданием ВМ из него.",
+		)
+	case len(needs) > 0:
+		quoted := make([]string, len(needs))
+		for i, f := range needs {
+			quoted[i] = quoteCloud(f)
+		}
+		out["note"] = i18n.Tf(
+			"The image has mandatory fields evo cannot fill (%s): pass them to provision in image_metadata (CLI: --meta field=value), or the call is refused before anything is created.",
+			"У образа есть обязательные поля, которые evo не заполняет сам (%s): передайте их в provision через image_metadata (CLI: --meta имя=значение), иначе вызов будет отклонён до создания ВМ.",
+			strings.Join(quoted, ", "),
+		)
+		cloudText(out, "note")
 	}
 	return toJSON(out), false
 }

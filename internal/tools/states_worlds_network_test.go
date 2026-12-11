@@ -243,7 +243,7 @@ func networkStateWorld(toolName, state string) *stateWorldRT {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/routes/static"):
 			return 200, `{"routes":[` + routeJSON + `]}`
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/v1/vpcs/"+contractID):
-			return 200, `{"id":"` + contractID + `","name":"main"}`
+			return 200, `{"id":"` + contractID + `","name":"main","projectId":"` + contractID + `"}`
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/v1/vpcs"):
 			return 200, `{"vpcs":[{"id":"` + contractID + `","name":"main","default":true}]}`
 		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/api/v1/floating-ips/"):

@@ -7,11 +7,14 @@ package tools
 import (
 	"context"
 	"maps"
+	"os"
 
 	"github.com/shatim-ops/evo-cli/internal/confirm"
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 )
 
 // The gate of consent is one function of the registry (owner's decision
@@ -207,7 +210,8 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		}
 		// The same create before was taken and goes on: its progress is
 		// read, with or without consent, and no second create is sent.
-		if reservation == nil {
+		reserveMade := reservation == nil && confirmed && NeedsConsent(t, args) && reservedMadeCreate(t.Name) && r.newEngine != nil
+		if reservation == nil && !reserveMade {
 			if text, isErr, ok := r.repeatOfMade(ctx, t.Name, args); ok {
 				return text, isErr
 			}
@@ -249,6 +253,21 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 				return text, true
 			}
 		}
+		var madeLock *os.File
+		var madeScope string
+		if reserveMade {
+			var earlyText string
+			var earlyErr, stop bool
+			madeLock, madeScope, earlyText, earlyErr, stop = r.reserveMadeCreate(ctx, t.Name, args)
+			if stop {
+				return earlyText, earlyErr
+			}
+			if madeLock == nil {
+				if text, isErr, ok := r.repeatOfMade(ctx, t.Name, args); ok {
+					return text, isErr
+				}
+			}
+		}
 		// The operation of this call goes on under its held record: a
 		// repeat with consent is a step of it, not a new call — a new
 		// record would take the place of the first and move the start
@@ -256,11 +275,34 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		// У7).
 		var end func(string)
 		if held, goesOn := r.goesOn(ctx, t.Name, args); goesOn {
+			if madeLock != nil {
+				_ = madeLock.Close()
+				madeLock = nil
+			}
 			end = func(answer string) { cutSendOf(ctx, held, answer) }
 		} else {
 			var err error
-			if end, err = r.beginIntent(ctx, t.Name, args); err != nil {
+			end, err = r.beginIntent(ctx, t.Name, args)
+			if madeLock != nil {
+				_ = madeLock.Close()
+				madeLock = nil
+			}
+			if err != nil {
 				return errResult(err), true
+			}
+			if madeScope != "" {
+				if root, rooted := r.stateDir(); rooted {
+					origEnd := end
+					end = func(answer string) {
+						lockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), engine.PreviewLookupTimeout)
+						l, _ := intent.LockCreate(lockCtx, intent.Dir(root), madeScope)
+						cancel()
+						if l != nil {
+							defer l.Close()
+						}
+						origEnd(answer)
+					}
+				}
 			}
 		}
 		// A handler that panics does not return: the server recovers it,

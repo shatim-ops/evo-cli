@@ -24,6 +24,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
@@ -50,11 +51,14 @@ type networkDeletion struct {
 const (
 	deleteReturnedUnknown = "returned_unknown"
 	deleteAcceptedNoOp    = "accepted_no_op"
+	deleteSucceededMarker = "succeeded"
 )
+
+var standaloneReceiptUpdateTimeout = engine.PreviewLookupTimeout
 
 func (r *Registry) deletionReceipts(ctx context.Context, create string) []networkDeletion {
 	root, ok := r.stateDir()
-	if !ok {
+	if !ok || ctx.Err() != nil {
 		return nil
 	}
 	dirs := []string{MadeDir(root)}
@@ -64,12 +68,18 @@ func (r *Registry) deletionReceipts(ctx context.Context, create string) []networ
 	var receipts []networkDeletion
 	var eng *engine.Engine
 	for _, dir := range dirs {
-		entries, _ := os.ReadDir(dir)
+		entries, err := readReceiptDir(ctx, dir)
+		if err != nil {
+			continue
+		}
 		for _, e := range entries {
+			if ctx.Err() != nil {
+				return nil
+			}
 			if !madeName.MatchString(e.Name()) || !e.Type().IsRegular() {
 				continue
 			}
-			data, err := config.ReadFileNoFollow(filepath.Join(dir, e.Name()))
+			data, err := config.ReadFileNoFollowLimit(filepath.Join(dir, e.Name()), maxReceiptFileBytes)
 			var mc madeCall
 			if err != nil || json.Unmarshal(data, &mc) != nil || mc.Tool != create || mc.ProjectID == "" || e.Name() != networkMadeKey(mc) || !r.admitRecordProject(mc.ProjectID) {
 				continue
@@ -148,7 +158,7 @@ func (d networkDeletion) previouslySeen(id string) bool {
 func (d networkDeletion) finishedDeleteSend() bool {
 	mc := d.made
 	switch mc.DeleteSender {
-	case deleteReturnedUnknown, deleteAcceptedNoOp:
+	case deleteReturnedUnknown, deleteAcceptedNoOp, deleteSucceededMarker:
 		return true
 	case "":
 		return false
@@ -193,7 +203,7 @@ func (d *networkDeletion) replace(ctx context.Context, next *madeCall) bool {
 // The create reservation already holds the same target lock. Compare the
 // snapshot on both paths so a later receipt can never be retired by this poll.
 func (d *networkDeletion) replaceLocked(next *madeCall) bool {
-	current, err := config.ReadFileNoFollow(d.file)
+	current, err := config.ReadFileNoFollowLimit(d.file, maxReceiptFileBytes)
 	if err != nil || !bytes.Equal(current, d.before) {
 		return false
 	}
@@ -242,7 +252,7 @@ func (d *networkDeletion) bindDelete(ctx context.Context, id, op string) bool {
 func (d *networkDeletion) senderActive(ctx context.Context, r *Registry, tool string, args map[string]any) bool {
 	mc := d.made
 	switch mc.DeleteSender {
-	case deleteReturnedUnknown, deleteAcceptedNoOp:
+	case deleteReturnedUnknown, deleteAcceptedNoOp, deleteSucceededMarker:
 		return false
 	case "":
 		// Check older receipts below.
@@ -296,7 +306,8 @@ func standaloneDeleteLockScope(fileKey string) string {
 }
 
 func standaloneSenderActive(intentDir, sender string) bool {
-	if sender == "" || sender == deleteReturnedUnknown {
+	switch sender {
+	case "", deleteReturnedUnknown, deleteAcceptedNoOp, deleteSucceededMarker:
 		return false
 	}
 	if strings.HasPrefix(sender, "standalone-") {
@@ -318,29 +329,52 @@ func standaloneDeleteKey(create, projectID, target, id string) string {
 	return hex.EncodeToString(h.Sum(nil)[:12]) + ".json"
 }
 
-func (r *Registry) standaloneDeleteScope(ctx context.Context, args map[string]any) (*engine.Engine, string, bool) {
-	eng, err := r.engineFor(ctx, nil)
+// standaloneDeleteScope proves the route's owning project strictly from the
+// already-read routeDeletionView.parent (verifying VPC ID and project
+// admission) rather than trusting a mutable default project in config.
+func (r *Registry) standaloneDeleteScope(ctx context.Context, args map[string]any) (*engine.Engine, string, error) {
+	vpcID := strings.TrimSpace(stringArg(args, "vpc_id"))
+	if vpcID == "" {
+		return nil, "", clierrors.New(clierrors.CodeAPIError,
+			i18n.T("cannot verify VPC owner for route deletion: missing vpc_id", "не удалось подтвердить владельца VPC для удаления маршрута: нет vpc_id"), "")
+	}
+	cli, err := r.vpcClient(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	view, err := routeDeletionView(ctx, cli, vpcID)
+	if err != nil {
+		return nil, "", err
+	}
+	if projectscope.Canonical(stringArg(view.parent, "id")) != projectscope.Canonical(vpcID) {
+		return nil, "", clierrors.New(clierrors.CodeAPIError,
+			i18n.T("VPC response ID does not match the requested vpc_id; refusing to send DELETE without verified ownership",
+				"ID в ответе VPC не совпал с запрошенным vpc_id; отправка DELETE остановлена без подтверждения владельца"), "")
+	}
+	projectID := projectscope.Canonical(strings.TrimSpace(projectField(view.parent)))
+	if projectID == "" {
+		return nil, "", clierrors.New(clierrors.CodeAPIError,
+			i18n.T("VPC response does not name its owning projectId; refusing to send DELETE without verified ownership",
+				"ответ VPC не называет проект-владелец projectId; отправка DELETE остановлена без подтверждения владельца"), "")
+	}
+	if callerProj := projectscope.Canonical(strings.TrimSpace(callProject(ctx))); callerProj != "" && callerProj != projectID {
+		return nil, "", clierrors.New(clierrors.CodeConfigInvalid,
+			i18n.T("VPC belongs to a different project than the admitted call project",
+				"VPC принадлежит другому проекту, нежели допущенный проект вызова"), "")
+	}
+	if !r.admitRecordProject(projectID) {
+		return nil, "", clierrors.New(clierrors.CodeConfigInvalid,
+			i18n.T("VPC owning project is not admitted by this server",
+				"проект-владелец VPC не допущен этим сервером"), "")
+	}
+	eng, err := r.engineFor(withCallProject(ctx, projectID), nil)
 	if err != nil || eng == nil {
-		return nil, "", false
-	}
-	projectID := strings.TrimSpace(callProject(ctx))
-	if projectID == "" {
-		projectID = strings.TrimSpace(eng.Config.ProjectID)
-	}
-	if projectID == "" {
-		if vpcID := stringArg(args, "vpc_id"); vpcID != "" {
-			if cli, err := r.vpcClient(ctx); err == nil {
-				if view, err := routeDeletionView(ctx, cli, vpcID); err == nil &&
-					projectscope.Canonical(stringArg(view.parent, "id")) == projectscope.Canonical(vpcID) {
-					projectID = strings.TrimSpace(projectField(view.parent))
-				}
-			}
+		if err == nil {
+			err = clierrors.ProjectRequired()
 		}
+		return nil, "", err
 	}
-	if projectID == "" || !r.admitRecordProject(projectID) {
-		return nil, "", false
-	}
-	return eng, projectID, true
+	return eng, projectID, nil
 }
 
 func (r *Registry) newStandaloneDeleteReceipt(eng *engine.Engine, projectID, create, target, id, sender, op string) madeCall {
@@ -360,7 +394,7 @@ func (r *Registry) newStandaloneDeleteReceipt(eng *engine.Engine, projectID, cre
 }
 
 func (r *Registry) standaloneDeletionReceipts(ctx context.Context, create string) []networkDeletion {
-	if create != "vpc_route_create" {
+	if create != "vpc_route_create" || ctx.Err() != nil {
 		return nil
 	}
 	root, ok := r.stateDir()
@@ -368,18 +402,20 @@ func (r *Registry) standaloneDeletionReceipts(ctx context.Context, create string
 		return nil
 	}
 	dir := networkDeleteDir(root)
-	entries, err := os.ReadDir(dir)
+	entries, err := readReceiptDir(ctx, dir)
 	if err != nil || len(entries) == 0 {
 		return nil
 	}
 	var receipts []networkDeletion
-	var eng *engine.Engine
 	for _, e := range entries {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if !madeName.MatchString(e.Name()) || !e.Type().IsRegular() {
 			continue
 		}
 		file := filepath.Join(dir, e.Name())
-		data, err := config.ReadFileNoFollow(file)
+		data, err := config.ReadFileNoFollowLimit(file, maxReceiptFileBytes)
 		var mc madeCall
 		if err != nil || json.Unmarshal(data, &mc) != nil ||
 			mc.Tool != create || mc.ProjectID == "" || mc.ID == "" || mc.Target == "" ||
@@ -388,14 +424,14 @@ func (r *Registry) standaloneDeletionReceipts(ctx context.Context, create string
 			!r.admitRecordProject(mc.ProjectID) {
 			continue
 		}
-		if eng == nil {
-			eng, err = r.engineFor(ctx, nil)
-			if err != nil || eng == nil {
-				return nil
+		mcProject := projectscope.Canonical(mc.ProjectID)
+		if r.projectBound {
+			if cp := projectscope.Canonical(strings.TrimSpace(callProject(ctx))); cp != "" && cp != mcProject {
+				continue
 			}
 		}
-		cfgProject := projectscope.Canonical(strings.TrimSpace(eng.Config.ProjectID))
-		if (cfgProject != "" || r.projectBound) && projectscope.Canonical(mc.ProjectID) != cfgProject {
+		eng, err := r.engineFor(withCallProject(ctx, mcProject), nil)
+		if err != nil || eng == nil {
 			continue
 		}
 		if mc.KeyFingerprint == "" || !mc.sameNetworkMaker(eng) || !mc.deleting(eng) {
@@ -427,8 +463,9 @@ func (r *Registry) loadStandaloneDeleteLocked(root string, rooted bool, eng *eng
 	} else if !info.IsDir() {
 		return madeCall{}, nil, false, fmt.Errorf(i18n.T("%s is not a directory", "%s не является каталогом"), dir)
 	}
-	file := filepath.Join(dir, standaloneDeleteKey(create, projectID, target, id))
-	data, err := config.ReadFileNoFollow(file)
+	fileKey := standaloneDeleteKey(create, projectID, target, id)
+	file := filepath.Join(dir, fileKey)
+	data, err := config.ReadFileNoFollowLimit(file, maxReceiptFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return madeCall{}, nil, false, nil
@@ -444,60 +481,115 @@ func (r *Registry) loadStandaloneDeleteLocked(root string, rooted bool, eng *eng
 		!mc.sameNetworkMaker(eng) || !mc.deleting(eng) {
 		return madeCall{}, nil, false, errors.New(i18n.T("delete receipt does not match this key or route", "квитанция удаления не соответствует этому ключу или маршруту"))
 	}
+	if mc.DeleteSender == deleteSucceededMarker {
+		if mc.deleteWaitExpired(deletePending) {
+			r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, data)
+			return madeCall{}, nil, false, nil
+		}
+		return mc, data, true, nil
+	}
 	if strings.TrimSpace(mc.DeleteOperation) != "" {
 		return mc, data, true, nil
 	}
 	switch mc.DeleteSender {
-	case deleteAcceptedNoOp:
+	case deleteAcceptedNoOp, deleteReturnedUnknown:
 		if mc.deleteWaitExpired(deletePending) {
-			forgetMadeOf(intent.Dir(root), file)
+			r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, data)
 			return madeCall{}, nil, false, nil
 		}
-	case "", deleteReturnedUnknown:
+		return mc, data, true, nil
+	case "":
 		return madeCall{}, nil, false, nil
 	default:
-		if !standaloneSenderActive(intent.Dir(root), mc.DeleteSender) {
-			forgetMadeOf(intent.Dir(root), file)
+		if standaloneSenderActive(intent.Dir(root), mc.DeleteSender) {
+			return mc, data, true, nil
+		}
+		if mc.deleteWaitExpired(deletePending) {
+			r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, data)
 			return madeCall{}, nil, false, nil
 		}
+		// Only retire an inactive sender's reservation when its intent proves
+		// that no write was sent. If the sender sent a write, died after
+		// marking sent, or failed to update this file, keep the receipt active.
+		if !strings.HasPrefix(mc.DeleteSender, "standalone-") {
+			records, readErr := intent.ReadRecords(intent.Dir(root), func(project string) bool {
+				return project == "" || projectscope.Canonical(project) == projectscope.Canonical(mc.ProjectID)
+			})
+			if readErr != nil {
+				return madeCall{}, nil, false, readErr
+			}
+			for _, in := range records {
+				if in.ID == mc.DeleteSender {
+					if in.Counts && !in.Sent && !in.InFlight() && !in.Ended {
+						r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, data)
+						return madeCall{}, nil, false, nil
+					}
+					break
+				}
+			}
+		}
+		return mc, data, true, nil
 	}
-	return mc, data, true, nil
 }
 
-func (r *Registry) writeStandaloneDeleteLocked(root string, rooted bool, fileKey string, mc madeCall) error {
+func (r *Registry) writeStandaloneDeleteLocked(root string, rooted bool, fileKey string, mc madeCall) ([]byte, error) {
 	if !rooted {
-		return nil
+		return nil, nil
 	}
 	if mc.ID == "" || mc.ProjectID == "" || mc.Key == nil || len(mc.DeleteMAC) == 0 || !r.admitRecordProject(mc.ProjectID) {
-		return errors.New(i18n.T("cannot sign delete receipt", "не удалось подписать квитанцию удаления"))
+		return nil, errors.New(i18n.T("cannot sign delete receipt", "не удалось подписать квитанцию удаления"))
 	}
 	dir := networkDeleteDir(root)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+		return nil, err
 	}
 	info, err := os.Lstat(dir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !info.IsDir() {
-		return fmt.Errorf(i18n.T("%s is not a directory", "%s не является каталогом"), dir)
+		return nil, fmt.Errorf(i18n.T("%s is not a directory", "%s не является каталогом"), dir)
 	}
 	data, err := json.Marshal(mc)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return config.WriteFileAtomic(filepath.Join(dir, fileKey), data, 0o600)
+	if err := config.WriteFileAtomic(filepath.Join(dir, fileKey), data, 0o600); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
-func (r *Registry) removeStandaloneDeleteLocked(root string, rooted bool, fileKey string) {
-	if !rooted || fileKey == "" {
-		return
+func (r *Registry) writeStandaloneDeleteIfMatchLocked(root string, rooted bool, fileKey string, expected []byte, mc madeCall) ([]byte, error) {
+	if !rooted {
+		return nil, nil
 	}
-	forgetMadeOf(intent.Dir(root), filepath.Join(networkDeleteDir(root), fileKey))
+	file := filepath.Join(networkDeleteDir(root), fileKey)
+	curData, err := config.ReadFileNoFollowLimit(file, maxReceiptFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(curData, expected) {
+		return nil, errors.New(i18n.T("delete receipt was replaced concurrently", "квитанция удаления была изменена параллельно"))
+	}
+	return r.writeStandaloneDeleteLocked(root, rooted, fileKey, mc)
 }
 
-func (r *Registry) removeStandaloneDeleteIfSnapshot(ctx context.Context, root string, rooted bool, fileKey, flightKey, file string, snapshot []byte) {
-	if !rooted || fileKey == "" {
+func (r *Registry) removeStandaloneDeleteIfMatchLocked(root string, rooted bool, fileKey string, expected []byte) bool {
+	if !rooted || fileKey == "" || len(expected) == 0 {
+		return false
+	}
+	file := filepath.Join(networkDeleteDir(root), fileKey)
+	curData, err := config.ReadFileNoFollowLimit(file, maxReceiptFileBytes)
+	if err != nil || !bytes.Equal(curData, expected) {
+		return false
+	}
+	forgetMadeOf(intent.Dir(root), file)
+	return true
+}
+
+func (r *Registry) removeStandaloneDeleteIfSnapshot(ctx context.Context, root string, rooted bool, fileKey, flightKey string, snapshot []byte) {
+	if !rooted || fileKey == "" || len(snapshot) == 0 {
 		return
 	}
 	lock, err := intent.LockCreate(ctx, intent.Dir(root), standaloneDeleteLockScope(fileKey))
@@ -510,12 +602,56 @@ func (r *Registry) removeStandaloneDeleteIfSnapshot(ctx context.Context, root st
 	if _, active := r.standaloneDeletes[flightKey]; active {
 		return
 	}
-	if curData, err := config.ReadFileNoFollow(file); err == nil && bytes.Equal(curData, snapshot) {
-		r.removeStandaloneDeleteLocked(root, rooted, fileKey)
-	}
+	r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, snapshot)
 }
 
-func (r *Registry) clearStandaloneDelete(ctx context.Context, eng *engine.Engine, projectID, create, target, id string) (*Plan, bool) {
+func deleteSucceededAnswer(mc madeCall, id string) string {
+	out := map[string]any{
+		"status":   "deleted",
+		"route_id": id,
+		"note": i18n.T(
+			"The earlier delete operation for this route already succeeded; the route list may still lag, so no second DELETE was sent.",
+			"Предыдущая операция удаления этого маршрута уже завершилась успешно; список маршрутов может ещё отставать, поэтому повторный DELETE не отправлен.",
+		),
+	}
+	if op := strings.TrimSpace(mc.DeleteOperation); op != "" {
+		out["operation_id"] = op
+	}
+	return toJSON(out)
+}
+
+func (r *Registry) snapshotStandaloneFilesBeforePlan(ctx context.Context) (map[string][]byte, error) {
+	root, rooted := r.stateDir()
+	if !rooted {
+		return nil, nil
+	}
+	dir := networkDeleteDir(root)
+	entries, err := readReceiptDir(ctx, dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	snaps := make(map[string][]byte, len(entries))
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !madeName.MatchString(e.Name()) || !e.Type().IsRegular() {
+			continue
+		}
+		if data, err := config.ReadFileNoFollowLimit(filepath.Join(dir, e.Name()), maxReceiptFileBytes); err == nil {
+			snaps[e.Name()] = data
+		}
+	}
+	return snaps, nil
+}
+
+func (r *Registry) clearStandaloneDelete(ctx context.Context, eng *engine.Engine, projectID, create, target, id string, prePlanSnapshots map[string][]byte, prePlanDirErr error) (*Plan, bool) {
 	root, rooted := r.stateDir()
 	if !rooted || id == "" || eng == nil || projectID == "" || !r.admitRecordProject(projectID) {
 		return nil, false
@@ -525,29 +661,81 @@ func (r *Registry) clearStandaloneDelete(ctx context.Context, eng *engine.Engine
 	lockScope := standaloneDeleteLockScope(fileKey)
 	file := filepath.Join(networkDeleteDir(root), fileKey)
 
+	// Fast in-memory check before touching the filesystem or creating a lock file.
+	r.standaloneDeleteMu.Lock()
+	if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.sameNetworkMaker(eng) {
+		mc := active.mc
+		r.standaloneDeleteMu.Unlock()
+		return answered(deleteProgress(mc, "", "deleting"), false), true
+	}
+	r.standaloneDeleteMu.Unlock()
+
+	if prePlanDirErr != nil {
+		return answered(errResult(fmt.Errorf(i18n.T("cannot check delete receipt directory: %w", "не удалось проверить каталог квитанций удаления: %w"), prePlanDirErr)), true), true
+	}
+
+	// Avoid creating permanent create-*.lock files when no receipt file exists.
+	if info, err := os.Lstat(networkDeleteDir(root)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false
+		}
+		return answered(errResult(fmt.Errorf(i18n.T("cannot check delete receipt directory: %w", "не удалось проверить каталог квитанций удаления: %w"), err)), true), true
+	} else if !info.IsDir() {
+		return answered(errResult(fmt.Errorf(i18n.T("%s is not a directory", "%s не является каталогом"), networkDeleteDir(root))), true), true
+	}
+	if _, err := os.Lstat(file); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false
+		}
+		return answered(errResult(fmt.Errorf(i18n.T("cannot check delete receipt: %w", "не удалось проверить квитанцию удаления: %w"), err)), true), true
+	}
+
 	lock, err := intent.LockCreate(ctx, intent.Dir(root), lockScope)
 	if err != nil {
-		return nil, false
+		return answered(errResult(fmt.Errorf(i18n.T("cannot lock route deletion receipt: %w", "не удалось заблокировать квитанцию удаления маршрута: %w"), err)), true), true
 	}
 	r.standaloneDeleteMu.Lock()
-	if _, active := r.standaloneDeletes[flightKey]; active {
+	if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.sameNetworkMaker(eng) {
+		mc := active.mc
 		r.standaloneDeleteMu.Unlock()
 		_ = lock.Close()
-		return nil, false
+		return answered(deleteProgress(mc, "", "deleting"), false), true
 	}
 	mc, snapshot, active, loadErr := r.loadStandaloneDeleteLocked(root, rooted, eng, projectID, create, target, id)
 	if loadErr != nil {
 		r.standaloneDeleteMu.Unlock()
 		_ = lock.Close()
+		return answered(errResult(fmt.Errorf(i18n.T("cannot read delete receipt: %w", "не удалось прочитать квитанцию удаления: %w"), loadErr)), true), true
+	}
+	if !active {
+		r.standaloneDeleteMu.Unlock()
+		_ = lock.Close()
 		return nil, false
 	}
-	if !active || strings.TrimSpace(mc.DeleteOperation) == "" {
-		if !active || mc.DeleteSender == deleteAcceptedNoOp {
-			r.removeStandaloneDeleteLocked(root, rooted, fileKey)
+	preSnap, existedBeforePlan := prePlanSnapshots[fileKey]
+	if mc.DeleteSender == deleteSucceededMarker {
+		if existedBeforePlan && bytes.Equal(snapshot, preSnap) {
+			r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, snapshot)
 		}
 		r.standaloneDeleteMu.Unlock()
 		_ = lock.Close()
 		return nil, false
+	}
+	if strings.TrimSpace(mc.DeleteOperation) == "" {
+		if standaloneSenderActive(intent.Dir(root), mc.DeleteSender) {
+			r.standaloneDeleteMu.Unlock()
+			_ = lock.Close()
+			return answered(deleteProgress(mc, "", "deleting"), false), true
+		}
+		if existedBeforePlan && bytes.Equal(snapshot, preSnap) {
+			r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, snapshot)
+			r.standaloneDeleteMu.Unlock()
+			_ = lock.Close()
+			return nil, false
+		}
+		r.standaloneDeleteMu.Unlock()
+		_ = lock.Close()
+		return answered(deleteProgress(mc, "", "deleting"), false), true
 	}
 	r.standaloneDeleteMu.Unlock()
 	_ = lock.Close()
@@ -562,14 +750,88 @@ func (r *Registry) clearStandaloneDelete(ctx context.Context, eng *engine.Engine
 	case deleteSucceeded, deleteRefused:
 	}
 
-	r.removeStandaloneDeleteIfSnapshot(ctx, root, rooted, fileKey, flightKey, file, snapshot)
+	r.removeStandaloneDeleteIfSnapshot(ctx, root, rooted, fileKey, flightKey, snapshot)
 	return nil, false
 }
 
-// reconcileStandaloneRouteDeletes retires accepted standalone vpc_route_delete
-// receipts once vpc_routes proves the route is no longer present in the VPC.
-func (r *Registry) reconcileStandaloneRouteDeletes(ctx context.Context, vpcID string, items []map[string]any) {
-	if r.readOnly {
+type standaloneRouteSnapshot struct {
+	fileKey string
+	data    []byte
+	mc      madeCall
+	eng     *engine.Engine
+}
+
+// snapshotStandaloneRouteDeletes captures candidate standalone vpc_route_delete
+// receipts BEFORE vpc_routes reads the list so an older empty list can never
+// retire a newer receipt written while the GET was in flight.
+func (r *Registry) snapshotStandaloneRouteDeletes(ctx context.Context, vpcID string) []standaloneRouteSnapshot {
+	if r.readOnly || ctx.Err() != nil {
+		return nil
+	}
+	root, rooted := r.stateDir()
+	if !rooted {
+		return nil
+	}
+	dir := networkDeleteDir(root)
+	entries, err := readReceiptDir(ctx, dir)
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	target := "vpc_id=" + projectscope.Canonical(vpcID)
+	callerProj := projectscope.Canonical(strings.TrimSpace(callProject(ctx)))
+	var candidates []standaloneRouteSnapshot
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if !madeName.MatchString(e.Name()) || !e.Type().IsRegular() {
+			continue
+		}
+		file := filepath.Join(dir, e.Name())
+		data, err := config.ReadFileNoFollowLimit(file, maxReceiptFileBytes)
+		var mc madeCall
+		if err != nil || json.Unmarshal(data, &mc) != nil {
+			continue
+		}
+		if mc.Tool != "vpc_route_create" || mc.Target != target || mc.ID == "" ||
+			e.Name() != standaloneDeleteKey(mc.Tool, mc.ProjectID, mc.Target, mc.ID) ||
+			!r.admitRecordProject(mc.ProjectID) {
+			continue
+		}
+		if r.projectBound && callerProj != "" && projectscope.Canonical(mc.ProjectID) != callerProj {
+			continue
+		}
+		// Never retire an active in-flight sender or an operation-tracked
+		// receipt whose operation has not succeeded yet.
+		retireable := mc.DeleteSender == deleteSucceededMarker ||
+			(strings.TrimSpace(mc.DeleteOperation) == "" &&
+				mc.DeleteSender != "" &&
+				!standaloneSenderActive(intent.Dir(root), mc.DeleteSender))
+		if !retireable {
+			continue
+		}
+		eng, err := r.engineFor(withCallProject(ctx, projectscope.Canonical(mc.ProjectID)), nil)
+		if err != nil || eng == nil {
+			continue
+		}
+		if !mc.sameNetworkMaker(eng) || !mc.deleting(eng) {
+			continue
+		}
+		candidates = append(candidates, standaloneRouteSnapshot{
+			fileKey: e.Name(),
+			data:    data,
+			mc:      mc,
+			eng:     eng,
+		})
+	}
+	return candidates
+}
+
+// reconcileStandaloneRouteDeletes retires pre-GET candidate standalone
+// vpc_route_delete receipts once vpc_routes proves the route is absent and
+// the file under lock still matches the exact pre-GET snapshot.
+func (r *Registry) reconcileStandaloneRouteDeletes(ctx context.Context, vpcID string, items []map[string]any, candidates []standaloneRouteSnapshot) {
+	if r.readOnly || len(candidates) == 0 || ctx.Err() != nil {
 		return
 	}
 	root, rooted := r.stateDir()
@@ -587,50 +849,23 @@ func (r *Registry) reconcileStandaloneRouteDeletes(ctx context.Context, vpcID st
 		}
 		live[id] = true
 	}
-	dir := networkDeleteDir(root)
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) == 0 {
-		return
-	}
-	eng, err := r.engineFor(ctx, nil)
-	if err != nil || eng == nil {
-		return
-	}
-	target := "vpc_id=" + projectscope.Canonical(vpcID)
-	cfgProject := projectscope.Canonical(strings.TrimSpace(eng.Config.ProjectID))
-	for _, e := range entries {
-		if !madeName.MatchString(e.Name()) || !e.Type().IsRegular() {
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			return
+		}
+		if live[cand.mc.ID] {
 			continue
 		}
-		file := filepath.Join(dir, e.Name())
-		data, err := config.ReadFileNoFollow(file)
-		var mc madeCall
-		if err != nil || json.Unmarshal(data, &mc) != nil {
-			continue
-		}
-		if mc.Tool != "vpc_route_create" || mc.Target != target || mc.ID == "" || strings.TrimSpace(mc.DeleteOperation) != "" || mc.DeleteSender != deleteAcceptedNoOp {
-			continue
-		}
-		if live[mc.ID] || !r.admitRecordProject(mc.ProjectID) {
-			continue
-		}
-		if cfgProject != "" && projectscope.Canonical(mc.ProjectID) != cfgProject {
-			continue
-		}
-		if !mc.sameNetworkMaker(eng) || !mc.deleting(eng) {
-			continue
-		}
-		lock, err := intent.LockCreate(ctx, intent.Dir(root), standaloneDeleteLockScope(e.Name()))
+		flightKey := cand.fileKey + "\x00" + makerFingerprint(cand.eng)
+		lock, err := intent.LockCreate(ctx, intent.Dir(root), standaloneDeleteLockScope(cand.fileKey))
 		if err != nil {
 			continue
 		}
-		// Re-check under the lock so a concurrent in-flight delete is never retired.
-		if curData, err := config.ReadFileNoFollow(file); err == nil {
-			var cur madeCall
-			if json.Unmarshal(curData, &cur) == nil && cur.ID == mc.ID && strings.TrimSpace(cur.DeleteOperation) == "" && cur.DeleteSender == deleteAcceptedNoOp && cur.deleting(eng) {
-				forgetMadeOf(intent.Dir(root), file)
-			}
+		r.standaloneDeleteMu.Lock()
+		if _, active := r.standaloneDeletes[flightKey]; !active {
+			r.removeStandaloneDeleteIfMatchLocked(root, rooted, cand.fileKey, cand.data)
 		}
+		r.standaloneDeleteMu.Unlock()
 		_ = lock.Close()
 	}
 }
@@ -640,9 +875,14 @@ func (r *Registry) reconcileStandaloneRouteDeletes(ctx context.Context, vpcID st
 func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 	return func(ctx context.Context, args map[string]any) (*Plan, error) {
 		receipts := r.deletionReceipts(ctx, create)
-		p, err := plan(ctx, args)
 		tool := decls[create].Created.delete
 		standalone := tool == "vpc_route_delete"
+		var prePlanSnapshots map[string][]byte
+		var prePlanDirErr error
+		if standalone {
+			prePlanSnapshots, prePlanDirErr = r.snapshotStandaloneFilesBeforePlan(ctx)
+		}
+		p, err := plan(ctx, args)
 		if err != nil || (len(receipts) == 0 && !standalone) {
 			return p, err
 		}
@@ -650,10 +890,10 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		standaloneTarget := ""
 		var standaloneEng *engine.Engine
 		var standaloneProject string
-		var standaloneScoped bool
+		var standaloneScopeErr error
 		if standalone {
 			standaloneTarget = "vpc_id=" + projectscope.Canonical(stringArg(args, "vpc_id"))
-			standaloneEng, standaloneProject, standaloneScoped = r.standaloneDeleteScope(ctx, args)
+			standaloneEng, standaloneProject, standaloneScopeErr = r.standaloneDeleteScope(ctx, args)
 		}
 		match := func(ctx context.Context, gone bool) *networkDeletion {
 			var found *networkDeletion
@@ -673,6 +913,12 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		}
 		if p.Execute == nil {
 			if !p.answerErr && answerStatus(p.answer) == "already_deleted" {
+				for i := range receipts {
+					d := &receipts[i]
+					if d.made.ID == id && d.made.DeleteStartedAt != 0 && d.made.deleting(d.eng) && d.senderActive(ctx, r, tool, args) {
+						return answered(deleteProgress(d.made, "", "deleting"), false), nil
+					}
+				}
 				if d := match(ctx, true); d != nil {
 					if strings.TrimSpace(d.made.DeleteOperation) != "" {
 						if !d.made.deleting(d.eng) {
@@ -693,9 +939,15 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					}
 					d.replace(ctx, nil)
 				}
-				if standalone && standaloneScoped {
-					if pending, ok := r.clearStandaloneDelete(ctx, standaloneEng, standaloneProject, create, standaloneTarget, id); ok {
-						return pending, nil
+				if standalone {
+					if standaloneScopeErr == nil {
+						if pending, ok := r.clearStandaloneDelete(ctx, standaloneEng, standaloneProject, create, standaloneTarget, id, prePlanSnapshots, prePlanDirErr); ok {
+							return pending, nil
+						}
+					} else if prePlanDirErr != nil {
+						return answered(errResult(fmt.Errorf(i18n.T("cannot check delete receipt directory: %w", "не удалось проверить каталог квитанций удаления: %w"), prePlanDirErr)), true), nil
+					} else if len(prePlanSnapshots) > 0 {
+						return answered(errResult(standaloneScopeErr), true), nil
 					}
 				}
 			}
@@ -704,9 +956,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		run := p.Execute
 		p.Execute = func(ctx context.Context) (string, bool) {
 			d := match(ctx, false)
-			if d == nil {
-				if !standalone || !standaloneScoped {
-					return run(ctx)
+			if standalone {
+				if standaloneScopeErr != nil {
+					return errResult(standaloneScopeErr), true
 				}
 				fileKey := standaloneDeleteKey(create, standaloneProject, standaloneTarget, id)
 				flightKey := fileKey + "\x00" + makerFingerprint(standaloneEng)
@@ -732,55 +984,110 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 						fileLock = nil
 					}
 				}
-				if err := lockAcquire(); err != nil {
-					return errResult(fmt.Errorf(i18n.T("cannot lock route deletion receipt: %w", "не удалось заблокировать квитанцию удаления маршрута: %w"), err)), true
-				}
-				if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.sameNetworkMaker(standaloneEng) {
-					unlockAcquire()
-					return deleteProgress(active.mc, id, "deleting"), false
-				}
-				mc, snapshot, active, loadErr := r.loadStandaloneDeleteLocked(root, rooted, standaloneEng, standaloneProject, create, standaloneTarget, id)
-				if loadErr != nil {
-					unlockAcquire()
-					return errResult(fmt.Errorf(i18n.T("cannot read delete receipt before sending DELETE: %w", "не удалось прочитать квитанцию удаления до отправки DELETE: %w"), loadErr)), true
-				}
-				if active {
-					if strings.TrimSpace(mc.DeleteOperation) == "" {
-						unlockAcquire()
-						return deleteProgress(mc, id, "deleting"), false
-					}
-					unlockAcquire()
-					state := r.readDeleteOperation(ctx, mc)
-					if state != deleteRefused && state != deleteSucceeded && !(state == deleteMissing && mc.deleteWaitExpired(state)) {
-						return deleteProgress(mc, id, "deleting"), false
-					}
+				// Unified route-delete reservation: inspect deleting/<fileKey>
+				// BEFORE consulting or falling through to made/, so delayed
+				// create publication cannot bypass an already-recorded delete.
+				for {
 					if err := lockAcquire(); err != nil {
 						return errResult(fmt.Errorf(i18n.T("cannot lock route deletion receipt: %w", "не удалось заблокировать квитанцию удаления маршрута: %w"), err)), true
 					}
 					if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.sameNetworkMaker(standaloneEng) {
+						mc := active.mc
 						unlockAcquire()
-						return deleteProgress(active.mc, id, "deleting"), false
+						return deleteProgress(mc, id, "deleting"), false
 					}
-					file := filepath.Join(networkDeleteDir(root), fileKey)
-					curData, readErr := config.ReadFileNoFollow(file)
-					switch {
-					case readErr == nil && bytes.Equal(curData, snapshot):
-						r.removeStandaloneDeleteLocked(root, rooted, fileKey)
-					case errors.Is(readErr, os.ErrNotExist):
-					case readErr != nil:
+					mc, snapshot, active, loadErr := r.loadStandaloneDeleteLocked(root, rooted, standaloneEng, standaloneProject, create, standaloneTarget, id)
+					if loadErr != nil {
 						unlockAcquire()
-						return errResult(fmt.Errorf(i18n.T("cannot read delete receipt before sending DELETE: %w", "не удалось прочитать квитанцию удаления до отправки DELETE: %w"), readErr)), true
-					default:
-						curMC, _, curActive, curErr := r.loadStandaloneDeleteLocked(root, rooted, standaloneEng, standaloneProject, create, standaloneTarget, id)
-						if curErr != nil {
+						return errResult(fmt.Errorf(i18n.T("cannot read delete receipt before sending DELETE: %w", "не удалось прочитать квитанцию удаления до отправки DELETE: %w"), loadErr)), true
+					}
+					if active {
+						if mc.DeleteSender == deleteSucceededMarker {
 							unlockAcquire()
-							return errResult(fmt.Errorf(i18n.T("cannot read delete receipt before sending DELETE: %w", "не удалось прочитать квитанцию удаления до отправки DELETE: %w"), curErr)), true
+							return deleteSucceededAnswer(mc, id), false
 						}
-						if curActive {
+						if strings.TrimSpace(mc.DeleteOperation) == "" {
 							unlockAcquire()
-							return deleteProgress(curMC, id, "deleting"), false
+							return deleteProgress(mc, id, "deleting"), false
+						}
+						unlockAcquire()
+						state := r.readDeleteOperation(ctx, mc)
+						if state == deleteSucceeded {
+							if err := lockAcquire(); err == nil {
+								doneMC := mc
+								doneMC.DeleteSender = deleteSucceededMarker
+								doneMC.DeleteMAC = doneMC.deleteMAC(standaloneEng)
+								_, _ = r.writeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, snapshot, doneMC)
+								unlockAcquire()
+							}
+							return deleteSucceededAnswer(mc, id), false
+						}
+						if state != deleteRefused && !(state == deleteMissing && mc.deleteWaitExpired(state)) {
+							return deleteProgress(mc, id, "deleting"), false
+						}
+						if err := lockAcquire(); err != nil {
+							return errResult(fmt.Errorf(i18n.T("cannot lock route deletion receipt: %w", "не удалось заблокировать квитанцию удаления маршрута: %w"), err)), true
+						}
+						if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.sameNetworkMaker(standaloneEng) {
+							mc := active.mc
+							unlockAcquire()
+							return deleteProgress(mc, id, "deleting"), false
+						}
+						file := filepath.Join(networkDeleteDir(root), fileKey)
+						curData, readErr := config.ReadFileNoFollowLimit(file, maxReceiptFileBytes)
+						switch {
+						case readErr == nil && bytes.Equal(curData, snapshot):
+							r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, snapshot)
+						case errors.Is(readErr, os.ErrNotExist):
+						case readErr != nil:
+							unlockAcquire()
+							return errResult(fmt.Errorf(i18n.T("cannot read delete receipt before sending DELETE: %w", "не удалось прочитать квитанцию удаления до отправки DELETE: %w"), readErr)), true
+						default:
+							unlockAcquire()
+							continue
 						}
 					}
+					// If a made/ creation receipt also exists, check its delete
+					// state before reserving a fresh DELETE.
+					if d != nil {
+						previous := d.made
+						if strings.TrimSpace(previous.DeleteOperation) == "" && previous.DeleteStartedAt != 0 {
+							if !previous.deleting(d.eng) {
+								unlockAcquire()
+								return safeRetryStop(false), true
+							}
+							if d.senderActive(ctx, r, tool, args) ||
+								previous.DeleteSender == deleteAcceptedNoOp && !previous.deleteWaitExpired(deletePending) {
+								unlockAcquire()
+								return deleteProgress(previous, id, "deleting"), false
+							}
+						}
+						if strings.TrimSpace(previous.DeleteOperation) != "" {
+							if !previous.deleting(d.eng) {
+								unlockAcquire()
+								return safeRetryStop(false), true
+							}
+							unlockAcquire()
+							state := r.readDeleteOperation(ctx, previous)
+							if state == deleteSucceeded {
+								if err := lockAcquire(); err == nil {
+									doneMC := r.newStandaloneDeleteReceipt(standaloneEng, standaloneProject, create, standaloneTarget, id, deleteSucceededMarker, previous.DeleteOperation)
+									_, _ = r.writeStandaloneDeleteLocked(root, rooted, fileKey, doneMC)
+									unlockAcquire()
+								}
+								return deleteSucceededAnswer(previous, id), false
+							}
+							if state != deleteRefused && !(state == deleteMissing && previous.deleteWaitExpired(state)) {
+								return deleteProgress(previous, id, "deleting"), false
+							}
+							rolledBack := previous.withoutDelete()
+							if !d.replace(ctx, &rolledBack) {
+								return safeRetryStop(false), true
+							}
+							continue
+						}
+					}
+					break
 				}
 				r.standaloneDeleteSeq++
 				token := r.standaloneDeleteSeq
@@ -797,8 +1104,11 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					standaloneSendersMu.Unlock()
 				}
 				pendingMC := r.newStandaloneDeleteReceipt(standaloneEng, standaloneProject, create, standaloneTarget, id, sender, "")
+				var pendingSnapshot []byte
 				if rooted {
-					if err := r.writeStandaloneDeleteLocked(root, rooted, fileKey, pendingMC); err != nil {
+					var err error
+					pendingSnapshot, err = r.writeStandaloneDeleteLocked(root, rooted, fileKey, pendingMC)
+					if err != nil {
 						if ownSender {
 							standaloneSendersMu.Lock()
 							delete(standaloneSenders, sender)
@@ -814,6 +1124,34 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				r.standaloneDeletes[flightKey] = standaloneInFlight{token: token, mc: pendingMC}
 				unlockAcquire()
 
+				var madePrevious madeCall
+				if d != nil {
+					madePrevious = d.made
+					if !d.bindDelete(ctx, id, "") {
+						if err := lockAcquire(); err == nil {
+							if cur, ok := r.standaloneDeletes[flightKey]; ok && cur.token == token {
+								delete(r.standaloneDeletes, flightKey)
+							}
+							if rooted {
+								r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot)
+							}
+							unlockAcquire()
+						} else {
+							r.standaloneDeleteMu.Lock()
+							if cur, ok := r.standaloneDeletes[flightKey]; ok && cur.token == token {
+								delete(r.standaloneDeletes, flightKey)
+							}
+							r.standaloneDeleteMu.Unlock()
+						}
+						if ownSender {
+							standaloneSendersMu.Lock()
+							delete(standaloneSenders, sender)
+							standaloneSendersMu.Unlock()
+						}
+						return safeRetryStop(false), true
+					}
+				}
+
 				finished := false
 				defer func() {
 					if finished {
@@ -825,17 +1163,27 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 						standaloneSendersMu.Unlock()
 					}
 					var l *os.File
+					var lockErr error
 					if rooted {
-						cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), engine.PreviewLookupTimeout)
-						l, _ = intent.LockCreate(cleanupCtx, intent.Dir(root), lockScope)
+						cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), standaloneReceiptUpdateTimeout)
+						l, lockErr = intent.LockCreate(cleanupCtx, intent.Dir(root), lockScope)
 						cancel()
 					}
 					r.standaloneDeleteMu.Lock()
 					if cur, ok := r.standaloneDeletes[flightKey]; ok && cur.token == token {
 						delete(r.standaloneDeletes, flightKey)
 					}
-					if rooted {
-						r.removeStandaloneDeleteLocked(root, rooted, fileKey)
+					// Only modify the receipt file if the interprocess lock was
+					// acquired and the file still matches our exact reservation.
+					if rooted && lockErr == nil {
+						if callSent(ctx) {
+							unknownMC := pendingMC
+							unknownMC.DeleteSender = deleteReturnedUnknown
+							unknownMC.DeleteMAC = unknownMC.deleteMAC(standaloneEng)
+							_, _ = r.writeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot, unknownMC)
+						} else {
+							r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot)
+						}
 					}
 					r.standaloneDeleteMu.Unlock()
 					if l != nil {
@@ -843,9 +1191,10 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					}
 				}()
 
+				writesBefore, _ := httpretry.Writes(ctx)
 				answer, failed := run(ctx)
 
-				updateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), engine.PreviewLookupTimeout)
+				updateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), standaloneReceiptUpdateTimeout)
 				defer cancel()
 				var updateLock *os.File
 				var updateLockErr error
@@ -863,37 +1212,70 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				}
 				st := answerStatus(answer)
 				op := strings.TrimSpace(answerOperationID(answer))
+				n, counted := httpretry.Writes(ctx)
+				definitelyUnsent := counted && n == writesBefore
 				var receiptErr error
 				var savedOp string
 				var ownerMC madeCall
-				if op != "" && (failed || st == "deleting" && !p.deleteDone) {
+				hasOpAccepted := op != "" && (failed || st == "deleting" && !p.deleteDone)
+				switch {
+				case hasOpAccepted:
 					acceptedMC := r.newStandaloneDeleteReceipt(standaloneEng, standaloneProject, create, standaloneTarget, id, "", op)
 					savedOp = op
 					ownerMC = acceptedMC
 					if rooted {
+						if d != nil {
+							// The made/ creation receipt records DeleteOperation below;
+							// retire only our temporary standalone reservation so a
+							// repeat polls the operation once, not twice.
+							if updateLockErr == nil {
+								r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot)
+							}
+						} else if updateLockErr != nil {
+							receiptErr = updateLockErr
+						} else {
+							_, receiptErr = r.writeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot, acceptedMC)
+						}
+					}
+				case !failed && (p.deleteDone || st == "deleted"):
+					// Retain succeeded evidence until reconciled with a fresh complete list.
+					if rooted && updateLockErr == nil {
+						doneMC := r.newStandaloneDeleteReceipt(standaloneEng, standaloneProject, create, standaloneTarget, id, deleteSucceededMarker, op)
+						_, _ = r.writeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot, doneMC)
+					}
+				case !failed && st == "already_deleted":
+					if rooted && updateLockErr == nil {
+						r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot)
+					}
+				case !failed && st == "deleting" && op == "":
+					if rooted {
 						if updateLockErr != nil {
 							receiptErr = updateLockErr
 						} else {
-							receiptErr = r.writeStandaloneDeleteLocked(root, rooted, fileKey, acceptedMC)
+							acceptedMC := r.newStandaloneDeleteReceipt(standaloneEng, standaloneProject, create, standaloneTarget, id, deleteAcceptedNoOp, "")
+							_, receiptErr = r.writeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot, acceptedMC)
 						}
 					}
-				} else if rooted {
-					if !failed {
-						switch {
-						case p.deleteDone || st == "deleted" || st == "already_deleted":
-							r.removeStandaloneDeleteLocked(root, rooted, fileKey)
-						case st == "deleting" && op == "":
-							if updateLockErr != nil {
-								receiptErr = updateLockErr
-							} else {
-								acceptedMC := r.newStandaloneDeleteReceipt(standaloneEng, standaloneProject, create, standaloneTarget, id, deleteAcceptedNoOp, "")
-								receiptErr = r.writeStandaloneDeleteLocked(root, rooted, fileKey, acceptedMC)
-							}
-						default:
-							r.removeStandaloneDeleteLocked(root, rooted, fileKey)
+				case failed:
+					if definitelyUnsent || !answerOutcomeUnknown(answer) || d != nil {
+						// Proven unsent, definite 4xx refusal, or a made/ receipt that
+						// tracks its own deleteReturnedUnknown state: remove only our
+						// own standalone reservation under lock.
+						if rooted && updateLockErr == nil {
+							r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot)
 						}
-					} else {
-						r.removeStandaloneDeleteLocked(root, rooted, fileKey)
+					} else if rooted && updateLockErr == nil {
+						// Standalone unknown outcome after a sent (or uncounted) DELETE:
+						// keep a signed receipt so repeats report vpc_routes instead of
+						// sending a second DELETE while the route stays listed.
+						unknownMC := pendingMC
+						unknownMC.DeleteSender = deleteReturnedUnknown
+						unknownMC.DeleteMAC = unknownMC.deleteMAC(standaloneEng)
+						_, _ = r.writeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot, unknownMC)
+					}
+				default:
+					if rooted && updateLockErr == nil {
+						r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot)
 					}
 				}
 				r.standaloneDeleteMu.Unlock()
@@ -901,6 +1283,27 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					_ = updateLock.Close()
 				}
 				finished = true
+				if d != nil {
+					switch {
+					case hasOpAccepted:
+						d.bindDelete(updateCtx, id, op)
+					case failed:
+						next := madePrevious
+						if !definitelyUnsent && answerOutcomeUnknown(answer) {
+							next = d.made
+							next.DeleteSender = deleteReturnedUnknown
+							next.DeleteMAC = next.deleteMAC(d.eng)
+						}
+						d.replace(updateCtx, &next)
+					case p.deleteDone || st == "deleted" || st == "already_deleted":
+						d.replace(updateCtx, nil)
+					case st == "deleting":
+						next := d.made
+						next.DeleteSender = deleteAcceptedNoOp
+						next.DeleteMAC = next.deleteMAC(d.eng)
+						d.replace(updateCtx, &next)
+					}
+				}
 				if savedOp != "" && r.projectBound {
 					r.ops.rememberOwner(groupOf(tool), savedOp, ownerMC.operationOwner())
 				}
@@ -929,6 +1332,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					return errAnswer(fmt.Errorf(i18n.T("save delete receipt after DELETE: %w", "сохранение квитанции удаления после DELETE: %w"), receiptErr), extra), true
 				}
 				return answer, failed
+			}
+			if d == nil {
+				return run(ctx)
 			}
 			previous := d.made
 			async := receiptOperation(create) != ""
@@ -1114,8 +1520,15 @@ func (r *Registry) readDeleteOperation(ctx context.Context, mc madeCall) deleteO
 	}
 	ctx, cancel := context.WithTimeout(httpretry.Once(withCallProject(ctx, mc.ProjectID)), goingOnLimit)
 	defer cancel()
-	proof := r.networkOperationProof(ctx, mc.Tool, mc.DeleteOperation)
-	if proof == nil || !hmac.Equal(mc.DeleteMAC, proof.made.DeleteMAC) {
+	proofs := r.networkOperationProofs(ctx, mc.Tool, mc.DeleteOperation)
+	matched := false
+	for _, proof := range proofs {
+		if hmac.Equal(mc.DeleteMAC, proof.made.DeleteMAC) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
 		return deleteUnreadable
 	}
 	op, ok := r.Lookup(receiptOperation(mc.Tool))
@@ -1218,33 +1631,42 @@ func deleteProgress(mc madeCall, listedID, status string) string {
 type createReceiptRead struct{}
 type deleteReceiptRead struct{}
 
-// A service operation may omit its resource ID. Only a single matching
-// signed receipt can then identify the creation or deletion it belongs to.
-func (r *Registry) networkOperationProof(ctx context.Context, create, id string) *networkDeletion {
-	var proof *networkDeletion
+// A service operation may omit its resource ID. Matching signed receipts in
+// made/ and deleting/ can identify the same creation or deletion when they
+// agree on project, target, and resource ID.
+func (r *Registry) networkOperationProofs(ctx context.Context, create, id string) []networkDeletion {
+	var proofs []networkDeletion
+	agree := func(a, b madeCall) bool {
+		return projectscope.Canonical(a.ProjectID) == projectscope.Canonical(b.ProjectID) &&
+			a.Target == b.Target &&
+			a.ID == b.ID &&
+			a.DeleteOperation == id &&
+			b.DeleteOperation == id
+	}
 	for _, d := range r.deletionReceipts(ctx, create) {
 		created := d.made.OperationID == id
 		deleted := d.made.DeleteOperation == id && d.made.deleting(d.eng)
 		if !created && !deleted {
 			continue
 		}
-		if proof != nil || created && deleted {
+		if created && deleted {
 			return nil
 		}
-		copyD := d
-		proof = &copyD
+		if len(proofs) > 0 {
+			return nil
+		}
+		proofs = append(proofs, d)
 	}
 	for _, d := range r.standaloneDeletionReceipts(ctx, create) {
 		if d.made.DeleteOperation != id || !d.made.deleting(d.eng) {
 			continue
 		}
-		if proof != nil {
+		if len(proofs) > 0 && !agree(proofs[0].made, d.made) {
 			return nil
 		}
-		copyD := d
-		proof = &copyD
+		proofs = append(proofs, d)
 	}
-	return proof
+	return proofs
 }
 
 func (r *Registry) networkOperation(ctx context.Context, create string, args map[string]any, get func(context.Context) (any, error)) (string, bool) {
@@ -1255,13 +1677,13 @@ func (r *Registry) networkOperation(ctx context.Context, create string, args map
 		}
 		return toJSON(op), false
 	}
-	var proof *networkDeletion
+	var proofs []networkDeletion
 	id := stringArg(args, "operation_id")
 	if ctx.Value(createReceiptRead{}) == nil {
-		proof = r.networkOperationProof(ctx, create, id)
+		proofs = r.networkOperationProofs(ctx, create, id)
 	}
 	answer, failed := r.operation(ctx, receiptOperation(create), args, get)
-	if proof == nil || failed {
+	if len(proofs) == 0 || failed {
 		return answer, failed
 	}
 	var op struct {
@@ -1274,40 +1696,63 @@ func (r *Registry) networkOperation(ctx context.Context, create string, args map
 	if json.Unmarshal([]byte(answer), &op) != nil || op.ID != id || !op.Done {
 		return answer, failed
 	}
-	mc := proof.made
 	resource := firstNonEmptyStr(op.ResourceID, op.ResourceIDCamel)
-	if mc.DeleteOperation == id && resource != "" && resource != mc.ID {
-		return answer, failed
+	for _, proof := range proofs {
+		if proof.made.DeleteOperation == id && resource != "" && resource != proof.made.ID {
+			return answer, failed
+		}
 	}
 	if len(op.Error) > 0 && string(op.Error) != "null" {
 		var refusal any
 		_ = json.Unmarshal(op.Error, &refusal)
-		if _, _, denied := opFailure(refusal); denied && mc.DeleteOperation == id {
-			if proof.standalone {
-				proof.replace(ctx, nil)
-			} else {
-				mc = mc.withoutDelete()
-				proof.replace(ctx, &mc)
+		if _, _, denied := opFailure(refusal); denied {
+			for i := range proofs {
+				proof := &proofs[i]
+				if proof.made.DeleteOperation != id {
+					continue
+				}
+				if proof.standalone {
+					proof.replace(ctx, nil)
+				} else {
+					mc := proof.made.withoutDelete()
+					proof.replace(ctx, &mc)
+				}
 			}
 		}
 		return answer, failed
 	}
-	if mc.OperationID == id && resource == "" {
-		// The create already signed this resource ID together with the
-		// operation. A successful poll may omit the optional resource ID.
-		resource = mc.ID
-	}
-	if mc.DeleteOperation == id {
-		proof.replace(ctx, nil)
-	} else if len(mc.DeleteMAC) == 0 && strings.TrimSpace(resource) != "" && (mc.ID == "" || mc.ID == resource) {
-		if len(mc.CreateDoneMAC) > 0 && hmac.Equal(mc.CreateDoneMAC, mc.createDoneMAC(proof.eng)) {
-			return answer, failed
+	for i := range proofs {
+		proof := &proofs[i]
+		mc := proof.made
+		res := resource
+		if mc.OperationID == id && res == "" {
+			// The create already signed this resource ID together with the
+			// operation. A successful poll may omit the optional resource ID.
+			res = mc.ID
 		}
-		mc.CreateDoneAt = clock.Now().UnixNano()
-		mc.ID = resource
-		mc.OperationMAC = mc.operationMAC(proof.eng)
-		mc.CreateDoneMAC = mc.createDoneMAC(proof.eng)
-		proof.replace(ctx, &mc)
+		if mc.DeleteOperation == id {
+			if proof.standalone {
+				// Keep succeeded standalone evidence until reconciled with a
+				// fresh complete route list so lagging lists cannot trigger a
+				// second DELETE.
+				if mc.DeleteSender != deleteSucceededMarker {
+					mc.DeleteSender = deleteSucceededMarker
+					mc.DeleteMAC = mc.deleteMAC(proof.eng)
+					proof.replace(ctx, &mc)
+				}
+			} else {
+				proof.replace(ctx, nil)
+			}
+		} else if len(mc.DeleteMAC) == 0 && strings.TrimSpace(res) != "" && (mc.ID == "" || mc.ID == res) {
+			if len(mc.CreateDoneMAC) > 0 && hmac.Equal(mc.CreateDoneMAC, mc.createDoneMAC(proof.eng)) {
+				continue
+			}
+			mc.CreateDoneAt = clock.Now().UnixNano()
+			mc.ID = res
+			mc.OperationMAC = mc.operationMAC(proof.eng)
+			mc.CreateDoneMAC = mc.createDoneMAC(proof.eng)
+			proof.replace(ctx, &mc)
+		}
 	}
 	return answer, failed
 }
