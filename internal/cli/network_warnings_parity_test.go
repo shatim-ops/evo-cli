@@ -412,6 +412,9 @@ func TestNetworkWarnings_CLIMCPParity_D6_D13_D14(t *testing.T) {
 				}
 				return httpDetails(t, servers.http, tool, args)
 			}
+			if prev := call("deploy", map[string]any{}); prev["status"] != "confirmation_required" {
+				t.Fatalf("mcp-%s deploy preview = %v, want confirmation_required", transport, prev)
+			}
 			reply := call("deploy", map[string]any{"confirmed": true})
 			if reply["status"] != "ok" {
 				t.Fatalf("mcp-%s deploy failed: %v", transport, reply)

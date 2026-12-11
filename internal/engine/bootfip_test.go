@@ -7,7 +7,9 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	stderrors "errors"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -87,7 +89,12 @@ func TestDeploy_BootFIPFails_AttachesAfterBoot(t *testing.T) {
 		if calls.record(req) == 1 {
 			return nil, clerrors.Wrap(clerrors.CodeAPIError, "bad request", "", &provision.StatusError{Status: 400, Body: "bad"})
 		}
-		return &provision.FloatingIP{ID: "fip-late", IPAddress: "203.0.113.8", State: "in_use"}, nil
+		return &provision.FloatingIP{
+			ID:        "fip-late",
+			IPAddress: "203.0.113.8",
+			State:     "in_use",
+			Interface: json.RawMessage(`{"id":` + strconv.Quote(req.InterfaceID) + `}`),
+		}, nil
 	}}
 	var out bytes.Buffer
 	eng, dir := newTestEngine(t, cloud, newMockDeployer())

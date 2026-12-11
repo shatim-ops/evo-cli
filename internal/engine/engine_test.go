@@ -289,12 +289,17 @@ func (m *mockCloudAPI) CreateFloatingIP(ctx context.Context, req provision.Creat
 	if m.createFloatingIPFn != nil {
 		return m.createFloatingIPFn(ctx, req)
 	}
-	return &provision.FloatingIP{
+	fip := &provision.FloatingIP{
 		ID:        "fip-1",
 		Name:      req.Name,
 		IPAddress: "127.0.0.1",
 		State:     "available", // a new address is free until a VM takes it
-	}, nil
+	}
+	if req.InterfaceID != "" {
+		fip.State = "in_use"
+		fip.Interface = json.RawMessage(`{"id":` + strconv.Quote(req.InterfaceID) + `}`)
+	}
+	return fip, nil
 }
 
 func (m *mockCloudAPI) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {

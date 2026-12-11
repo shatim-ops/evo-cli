@@ -1804,16 +1804,12 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 
 			force, _ := args["force"].(bool)
 			pinKey := s.deployPinKey(ctx, args, eng)
-			expectedTarget, ambiguous, found := s.takeDeployTarget(pinKey)
-			if ambiguous {
+			expectedTarget, needFresh, found := s.takeDeployTarget(pinKey)
+			if needFresh {
 				return s.deployTargetChangedPreview(ctx, args, eng)
 			}
 			if !found && callerOf(ctx) == nil {
-				isMCPTransport := deployScope(ctx) != ""
-				hasExistingTarget := eng.DeployUpdateOf(force) != nil || eng.HasPendingDeployAttempts()
-				if s.hasRestartedOrCorruptDeployPin(pinKey) ||
-					stringArg(args, "compose_hash") != "" ||
-					(isMCPTransport && hasExistingTarget) {
+				if deployScope(ctx) != "" || s.hasRestartedOrCorruptDeployPin(pinKey) || stringArg(args, "compose_hash") != "" {
 					return s.deployTargetChangedPreview(ctx, args, eng)
 				}
 			}
@@ -1875,7 +1871,6 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 				}
 				return toJSON(deployInProgress(result, going, args, s.projectBound)), false
 			}
-			s.clearDeployTarget(pinKey)
 			if deployErr != nil {
 				return s.deployRefusal(eng, deployErr, result), true
 			}
@@ -1949,6 +1944,7 @@ func (s *Registry) composeChangedSinceConsent(ctx context.Context, args map[stri
 	if !composeChanged(args, eng) {
 		return "", false
 	}
+	s.clearDeployTarget(s.deployPinKey(ctx, args, eng))
 	answer, err := s.deployAnswer(ctx, args, eng)
 	if err != nil {
 		return s.deployRefusal(eng, err, nil), true

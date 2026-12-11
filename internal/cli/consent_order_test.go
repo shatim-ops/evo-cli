@@ -936,12 +936,20 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 			// lives in the building of the preview (Plan.PreviewOf) is
 			// skipped on the path of an agent that sends confirmed at
 			// once («Риск · 1.9», заключение 119).
-			if before, refused, _ := call(tl, c, false); refused && before["status"] != "confirmation_required" {
+			before, refused, _ := call(tl, c, false)
+			if refused && before["status"] != "confirmation_required" {
 				if !failed || writes > 0 || after["reason"] != before["reason"] {
 					found[key+" (refusal skipped with consent)"] = fmt.Sprintf("refused with %v before the question; with confirmed=true the answer is %s after %d write(s)",
 						before["reason"], clipLine(fmt.Sprint(after)), writes)
 				}
 				continue
+			}
+			if tl.Name == "deploy" && before["status"] == "confirmation_required" && after["status"] == "confirmation_required" && writes == 0 {
+				// MCP deploy requires a prior preview in the same server instance
+				// before confirmed=true executes; now that before pinned the
+				// preview, run the confirmed call to test post-consent behavior.
+				after, failed, writes = call(tl, c, true)
+				emptyIn(key+" (after consent)", after)
 			}
 			if writes > 0 && !failed && jobStarts[tl.Name] == "" {
 				// The world refused the write: a success is a resource
@@ -954,7 +962,7 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 				continue
 			}
 			reason, _ := after["reason"].(string)
-			before, _, _ := call(tl, c, false)
+			before, _, _ = call(tl, c, false)
 			emptyIn(key, before)
 			switch {
 			case before["status"] == "confirmation_required":

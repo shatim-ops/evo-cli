@@ -1778,7 +1778,9 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 			}
 		}
 		if fip.State == "in_use" || fip.State == "active" {
-			return fip.IPAddress, fipID, nil
+			if !strict || rawRefID(fip.VM) == vmID || rawRefID(fip.Interface) == ifaceID {
+				return fip.IPAddress, fipID, nil
+			}
 		}
 		if attempt == 0 {
 			report(i18n.T("Waiting for floating IP %s to attach...", "Ожидание привязки floating IP %s..."), fip.IPAddress)

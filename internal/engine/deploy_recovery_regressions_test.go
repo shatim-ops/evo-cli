@@ -1385,6 +1385,41 @@ func TestDeploy_FreshProvision_StrictFIPBeforeFirstSSH(t *testing.T) {
 		}
 	})
 
+	t.Run("post_boot_assign_in_use_without_owner_stops_before_ssh", func(t *testing.T) {
+		const fipID = "fip-no-owner-post-boot"
+		var createCalls atomic.Int32
+		var sawPostBootIface atomic.Bool
+		cloud := &mockCloudAPI{
+			createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+				if createCalls.Add(1) == 1 {
+					return nil, clerrors.Wrap(clerrors.CodeAPIError, "bad request", "", &provision.StatusError{Status: 400, Body: "bad"})
+				}
+				if req.InterfaceID != "" {
+					sawPostBootIface.Store(true)
+				}
+				return &provision.FloatingIP{ID: fipID, Name: req.Name, IPAddress: "203.0.113.123", State: "in_use"}, nil
+			},
+			getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
+				return &provision.FloatingIP{ID: id, IPAddress: "203.0.113.123", State: "in_use"}, nil
+			},
+		}
+		dep, connects, uploads := newCountingMockDeployer()
+		eng, dir := newTestEngine(t, cloud, dep)
+		if err := eng.Deploy(context.Background(), newDeployOpts(t, dir)); err == nil {
+			t.Fatal("Deploy succeeded with post-boot in_use FIP that has no confirmed VM/interface owner")
+		}
+		if createCalls.Load() != 2 || !sawPostBootIface.Load() {
+			t.Fatalf("CreateFloatingIP calls=%d sawPostBootIface=%t, want 2 calls entering post-boot assignFloatingIP", createCalls.Load(), sawPostBootIface.Load())
+		}
+		if connects.Load() != 0 || uploads.Load() != 0 {
+			t.Fatalf("SSH activity = (connect:%d, upload:%d), want (0, 0)", connects.Load(), uploads.Load())
+		}
+		rec := readActive(t, dir)
+		if rec == nil || rec.VMID == "" || rec.Status != "provisioned" || rec.FloatingIPID != fipID || !rec.FloatingIPUnconfirmed {
+			t.Fatalf("state after post-boot ownerless in_use FIP = %+v, want resumable provisioned record with FloatingIPUnconfirmed=true", rec)
+		}
+	})
+
 	t.Run("attach_error_stops_before_ssh", func(t *testing.T) {
 		const fipID = "fip-attach-err-create"
 		baseCloud := &mockCloudAPI{

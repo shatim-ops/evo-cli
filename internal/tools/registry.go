@@ -281,18 +281,25 @@ func (r *Registry) pinDeployTarget(key deployPinKey, target engine.DeployTarget,
 }
 
 // takeDeployTarget atomically consumes and returns the pinned deploy target
-// for key so a preview cannot be applied twice and conflicting overlapping
-// previews in the same scope cannot silently overwrite each other.
+// for key (and removes any persisted disk pin) so a preview cannot be applied
+// twice and conflicting overlapping previews in the same scope cannot silently
+// overwrite each other.
 func (r *Registry) takeDeployTarget(key deployPinKey) (target *engine.DeployTarget, ambiguous bool, found bool) {
 	r.deployPinMu.Lock()
-	defer r.deployPinMu.Unlock()
 	entry, ok := r.deployPins[key]
+	delete(r.deployPins, key)
+	r.deployPinMu.Unlock()
 	if !ok {
 		return nil, false, false
 	}
-	delete(r.deployPins, key)
+	if !isCLIDeployScope(key.scope) {
+		deletePersistedDeployPin(key.stateDir, key.diskKey())
+	}
+	if entry.ambiguous {
+		return nil, true, false
+	}
 	cp := entry.target
-	return &cp, entry.ambiguous, true
+	return &cp, false, true
 }
 
 // hasRestartedOrCorruptDeployPin reports whether a previous server/registry

@@ -631,12 +631,18 @@ func TestMCPDeploy_ConsentPinsTarget(t *testing.T) {
 	t.Run("cache_lost_or_corrupted_after_restart_requires_new_preview", func(t *testing.T) {
 		for _, mode := range []string{"deleted_cache", "corrupted_cache"} {
 			t.Run(mode, func(t *testing.T) {
-				r1, dir, absCompose, cloud, dep, cfg := setup(t)
+				r1, dir, _, cloud, dep, _ := setup(t)
+				// Pure create: no existing VM in state or cloud, and no compose_hash in args.
+				cloud.vm = nil
+				cloud.fip = nil
+				if err := state.Write(state.DefaultPath(dir), &state.File{Version: state.CurrentVersion}); err != nil {
+					t.Fatal(err)
+				}
 				ctx := WithDeployScope(context.Background(), "stdio")
 
 				prevText, prevErr := r1.handlers["deploy"](ctx, map[string]any{})
-				if !prevErr || decode(t, prevText)["vm_id"] != "vm-a" {
-					t.Fatalf("r1 preview = %s (err=%t), want vm-a", prevText, prevErr)
+				if !prevErr || decode(t, prevText)["status"] != "confirmation_required" {
+					t.Fatalf("r1 create preview = %s (err=%t), want confirmation_required", prevText, prevErr)
 				}
 
 				cacheDir, cacheName, corrupt := deployPinDiskLocation(dir)
@@ -656,41 +662,16 @@ func TestMCPDeploy_ConsentPinsTarget(t *testing.T) {
 					t.Cleanup(func() { _ = os.Remove(cachePath) })
 				}
 
-				// Swap target to vm-b and restart server.
-				cloud.vm = &provision.VM{ID: "vm-b", Name: "evo-app", Status: "active", PublicIP: "203.0.113.22"}
-				cloud.fip = &provision.FloatingIP{ID: "fip-b", IPAddress: "203.0.113.22", State: "in_use", VM: json.RawMessage(`{"id":"vm-b"}`)}
-				sfB := &state.File{
-					Version: state.CurrentVersion,
-					Deployments: []state.DeploymentRecord{{
-						ID:              "vm-b",
-						VMID:            "vm-b",
-						VMName:          "evo-app",
-						VMIP:            "203.0.113.22",
-						FloatingIPID:    "fip-b",
-						ProjectID:       cfg.ProjectID,
-						Region:          cfg.Region,
-						SSHUser:         "ubuntu",
-						SecurityGroupID: "sg-1",
-						ComposePath:     absCompose,
-						ComposeHash:     "old-hash",
-						Status:          "provisioned",
-						CreatedAt:       time.Now().Add(-2 * time.Minute),
-						UpdatedAt:       time.Now().Add(-2 * time.Minute),
-					}},
-				}
-				if err := state.Write(state.DefaultPath(dir), sfB); err != nil {
-					t.Fatal(err)
-				}
-
+				// Restart server without any existing VM and confirm without compose_hash.
 				r2 := New(r1.newEngine)
 				r2.SetStateDir(dir)
 				text, isErr := r2.handlers["deploy"](ctx, map[string]any{"confirmed": true})
 				if !isErr {
-					t.Fatalf("%s: post-restart confirm succeeded, want confirmation_required: %s", mode, text)
+					t.Fatalf("%s: post-restart create confirm succeeded, want confirmation_required: %s", mode, text)
 				}
 				ans := decode(t, text)
-				if ans["status"] != "confirmation_required" || ans["vm_id"] != "vm-b" || ans["target_changed_since_consent"] != true {
-					t.Fatalf("%s: answer = %s, want confirmation_required vm-b target_changed_since_consent=true", mode, text)
+				if ans["status"] != "confirmation_required" || ans["target_changed_since_consent"] != true {
+					t.Fatalf("%s: answer = %s, want confirmation_required target_changed_since_consent=true", mode, text)
 				}
 				if cloud.createCalls != 0 || cloud.fipCreates != 0 || cloud.addedRules != 0 || dep.connects != 0 || dep.uploads != 0 {
 					t.Fatalf("%s: mutated resources after restart: create=%d fip=%d rules=%d connect=%d upload=%d",
@@ -699,6 +680,144 @@ func TestMCPDeploy_ConsentPinsTarget(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("second_confirm_of_create_after_takeDeployTarget_requires_new_preview", func(t *testing.T) {
+		dir := t.TempDir()
+		composeFile := filepath.Join(dir, "docker-compose.yml")
+		if err := os.WriteFile(composeFile, []byte("services:\n  web:\n    image: nginx:alpine\n    ports:\n      - \"8080:80\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg := provisionCfg
+		cfg.ProjectName = "app"
+		cfg.ComposeFile = composeFile
+		cfg.ImageID = "img-1"
+		cfg.Region = faultZone
+
+		cloud := &createConfirmMCPCloud{progressCloud: progressCloud{id: "vm-created", fields: keyImageFields}}
+		dep := &noopToolsDeployer{}
+		newEng := func(overrides map[string]any) (*engine.Engine, error) {
+			c := cfg
+			if p, ok := overrides["ProjectID"].(string); ok && p != "" {
+				c.ProjectID = p
+			}
+			return &engine.Engine{
+				Config:    c,
+				Auth:      staticToken{},
+				Cloud:     cloud,
+				Deployer:  dep,
+				StateDir:  dir,
+				SSHKeyPEM: []byte("fake-key"),
+				SSHPubKey: "ssh-ed25519 AAAA",
+				Printer:   output.NewWithWriter(io.Discard, output.ModeText, false),
+				Timings:   engine.Timings{VMPollInterval: time.Millisecond, FIPPollInterval: time.Millisecond, SettleDelay: time.Millisecond, VerifyTimeout: time.Millisecond},
+			}, nil
+		}
+
+		r := New(newEng)
+		r.SetStateDir(dir)
+		ctx := WithDeployScope(context.Background(), "stdio")
+
+		// 1. Preview pure create (no existing VM, no compose_hash).
+		prevText, prevErr := r.handlers["deploy"](ctx, map[string]any{})
+		if !prevErr || decode(t, prevText)["status"] != "confirmation_required" {
+			t.Fatalf("create preview = %s (err=%t), want confirmation_required", prevText, prevErr)
+		}
+		eng, err := newEng(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pinKey := r.deployPinKey(ctx, map[string]any{}, eng)
+		if _, st := loadPersistedDeployPin(pinKey.stateDir, pinKey.diskKey()); st != deployPinDiskFound {
+			t.Fatalf("disk pin status after preview = %v, want deployPinDiskFound", st)
+		}
+
+		// 2. First confirmed create consumes both in-memory pin and persisted disk entry.
+		okText, okErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true})
+		if okErr || decode(t, okText)["status"] != "ok" {
+			t.Fatalf("first confirmed create = %s (err=%t), want ok", okText, okErr)
+		}
+		if cloud.createCalls != 1 {
+			t.Fatalf("createCalls after first confirm = %d, want 1", cloud.createCalls)
+		}
+		if _, st := loadPersistedDeployPin(pinKey.stateDir, pinKey.diskKey()); st != deployPinDiskMissing {
+			t.Fatalf("disk pin status after takeDeployTarget = %v, want deployPinDiskMissing", st)
+		}
+
+		// Reset state so a second create would otherwise start another VM.
+		if err := state.Write(state.DefaultPath(dir), &state.File{Version: state.CurrentVersion}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 3. Second confirm on the same registry without a fresh preview must fail closed.
+		dupText, dupErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true})
+		if !dupErr {
+			t.Fatalf("second confirm of create succeeded without new preview: %s", dupText)
+		}
+		dupAns := decode(t, dupText)
+		if dupAns["status"] != "confirmation_required" || dupAns["target_changed_since_consent"] != true {
+			t.Fatalf("second confirm answer = %s, want confirmation_required target_changed_since_consent=true", dupText)
+		}
+		if cloud.createCalls != 1 {
+			t.Fatalf("second confirm started another VM: createCalls=%d, want 1", cloud.createCalls)
+		}
+
+		// 4. Confirm on a fresh registry without a fresh preview also fails closed.
+		r2 := New(newEng)
+		r2.SetStateDir(dir)
+		restartText, restartErr := r2.handlers["deploy"](ctx, map[string]any{"confirmed": true})
+		if !restartErr {
+			t.Fatalf("post-restart confirm succeeded without new preview: %s", restartText)
+		}
+		restartAns := decode(t, restartText)
+		if restartAns["status"] != "confirmation_required" || restartAns["target_changed_since_consent"] != true {
+			t.Fatalf("post-restart confirm answer = %s, want confirmation_required target_changed_since_consent=true", restartText)
+		}
+		if cloud.createCalls != 1 {
+			t.Fatalf("post-restart confirm started another VM: createCalls=%d, want 1", cloud.createCalls)
+		}
+	})
+}
+
+type createConfirmMCPCloud struct {
+	progressCloud
+	createCalls int
+	fipCreates  int
+}
+
+func (c *createConfirmMCPCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return nil, nil
+}
+func (*createConfirmMCPCloud) ListDiskTypes(context.Context, string) ([]*provision.DiskType, error) {
+	return []*provision.DiskType{{ID: "dt-ssd", Name: "SSD"}}, nil
+}
+func (c *createConfirmMCPCloud) CreateFloatingIP(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.fipCreates++
+	return &provision.FloatingIP{ID: "fip-created", Name: req.Name, IPAddress: "203.0.113.55", State: "available"}, nil
+}
+func (c *createConfirmMCPCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	c.createCalls++
+	return &provision.VM{ID: "vm-created", Name: req.Name, Status: "active", PublicIP: "203.0.113.55"}, nil
+}
+func (c *createConfirmMCPCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	return &provision.VM{ID: id, Name: "evo-app", Status: "active", PublicIP: "203.0.113.55"}, nil
+}
+func (c *createConfirmMCPCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
+	return &provision.FloatingIP{
+		ID:        id,
+		IPAddress: "203.0.113.55",
+		State:     "in_use",
+		VM:        json.RawMessage(`{"id":"vm-created"}`),
+	}, nil
+}
+func (c *createConfirmMCPCloud) ListSecurityGroups(context.Context, string) ([]*provision.SecurityGroup, error) {
+	return []*provision.SecurityGroup{{ID: "sg-1", Name: "default"}}, nil
+}
+func (c *createConfirmMCPCloud) GetSecurityGroup(context.Context, string) (*provision.SecurityGroup, error) {
+	return &provision.SecurityGroup{ID: "sg-1", Name: "default"}, nil
+}
+func (c *createConfirmMCPCloud) AddSecurityGroupRule(_ context.Context, _, _ string, r provision.SGRule) (*provision.SGRule, error) {
+	r.ID = "rule-1"
+	return &r, nil
 }
 
 type lateErrorCreatingCloud struct {

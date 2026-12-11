@@ -62,7 +62,13 @@ func TestDeployFailureIdentity(t *testing.T) {
 					}
 					fields = env.Details
 				} else {
-					raw := stdioRaw(t, parityServers(t).stdio, "deploy", map[string]any{"confirmed": true})
+					srv := parityServers(t).stdio
+					prevRaw := stdioRaw(t, srv, "deploy", map[string]any{})
+					prevReply, _ := roDecode(t, prevRaw)
+					if !prevReply.isErr || parseObject(prevReply.text)["status"] != "confirmation_required" {
+						t.Fatalf("unexpected MCP deploy preview: %s", prevRaw)
+					}
+					raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": true})
 					reply, _ := roDecode(t, raw)
 					fields = parseObject(reply.text)
 					if !reply.isErr || fields["reason"] != tc.reason {
