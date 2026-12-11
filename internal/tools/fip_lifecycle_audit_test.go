@@ -698,27 +698,27 @@ func TestPreviewSig_ScopedTTLMaxAndDirectCLIYes(t *testing.T) {
 		now = now.Add(time.Second)
 		r.rememberPreviewSig(ctxB, "k1", "sig-b1")
 
-		if got, ok := r.lastPreviewSig(ctxA, "k1"); !ok || got != "sig-a1" {
-			t.Fatalf("ctxA sig = (%q, %v), want (sig-a1, true)", got, ok)
+		if got, st := r.checkPreviewSig(ctxA, "k1"); st != previewSigValid || got != "sig-a1" {
+			t.Fatalf("ctxA sig = (%q, %v), want (sig-a1, previewSigValid)", got, st)
 		}
-		if got, ok := r.lastPreviewSig(ctxB, "k1"); !ok || got != "sig-b1" {
-			t.Fatalf("ctxB sig = (%q, %v), want (sig-b1, true)", got, ok)
+		if got, st := r.checkPreviewSig(ctxB, "k1"); st != previewSigValid || got != "sig-b1" {
+			t.Fatalf("ctxB sig = (%q, %v), want (sig-b1, previewSigValid)", got, st)
 		}
 
 		// Adding a 3rd entry evicts the stalest (ctxA/k1) when max=2.
 		now = now.Add(time.Second)
 		r.rememberPreviewSig(ctxB, "k2", "sig-b2")
-		if _, ok := r.lastPreviewSig(ctxA, "k1"); ok {
-			t.Fatal("stalest entry ctxA/k1 was not evicted at previewMax")
+		if _, st := r.checkPreviewSig(ctxA, "k1"); st != previewSigStale {
+			t.Fatalf("stalest entry ctxA/k1 status = %v, want previewSigStale after eviction", st)
 		}
-		if got, ok := r.lastPreviewSig(ctxB, "k2"); !ok || got != "sig-b2" {
-			t.Fatalf("ctxB k2 = (%q, %v), want (sig-b2, true)", got, ok)
+		if got, st := r.checkPreviewSig(ctxB, "k2"); st != previewSigValid || got != "sig-b2" {
+			t.Fatalf("ctxB k2 = (%q, %v), want (sig-b2, previewSigValid)", got, st)
 		}
 
 		// Advancing past TTL expires remaining entries.
 		now = now.Add(15 * time.Second)
-		if _, ok := r.lastPreviewSig(ctxB, "k2"); ok {
-			t.Fatal("expired preview sig was still returned after TTL")
+		if _, st := r.checkPreviewSig(ctxB, "k2"); st != previewSigStale {
+			t.Fatalf("expired preview sig status = %v, want previewSigStale after TTL", st)
 		}
 	})
 

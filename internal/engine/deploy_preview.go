@@ -210,12 +210,6 @@ func WithExpectedFIP(ctx context.Context, choice FIPChoice) context.Context {
 	return context.WithValue(ctx, expectedFIPKey{}, choice)
 }
 
-// WithoutExpectedFIP clears any expected floating IP bound on ctx (used once a
-// new VM has already been created in this call).
-func WithoutExpectedFIP(ctx context.Context) context.Context {
-	return context.WithValue(ctx, expectedFIPKey{}, nil)
-}
-
 // ExpectedFIP returns the floating IP choice confirmed at the gate, if any.
 func ExpectedFIP(ctx context.Context) (FIPChoice, bool) {
 	c, ok := ctx.Value(expectedFIPKey{}).(FIPChoice)

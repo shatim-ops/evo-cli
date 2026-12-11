@@ -388,11 +388,6 @@ func (r *Registry) checkPreviewSig(ctx context.Context, key string) (string, pre
 	return "", previewSigAbsent
 }
 
-func (r *Registry) lastPreviewSig(ctx context.Context, key string) (string, bool) {
-	sig, status := r.checkPreviewSig(ctx, key)
-	return sig, status == previewSigValid
-}
-
 func (r *Registry) forgetPreviewSig(ctx context.Context, key string) {
 	if key == "" {
 		return
