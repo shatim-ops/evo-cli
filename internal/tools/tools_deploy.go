@@ -1362,7 +1362,7 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 
 		var opened, skipped, skippedWider, failed []string
 		created := []portRuleChange{}
-		var pending []pendingPortRule
+		var pending []portRuleChange
 		var missingID, unconfirmedState bool
 		// Why each port failed: the answer said status ok with failed ports and
 		// no reason, exit 0, when every rule was refused (QA 20.10, QA-3).
@@ -1427,7 +1427,7 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 				// Non-terminal state (e.g. "creating"): confirm by reading the group.
 				openedHere[p] = true
 				if id != "" {
-					pending = append(pending, pendingPortRule{ID: id, Port: p})
+					pending = append(pending, portRuleChange{ID: id, Port: p})
 				} else {
 					opened = append(opened, strconv.Itoa(p))
 					unconfirmedState = true

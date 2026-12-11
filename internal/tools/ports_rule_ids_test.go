@@ -326,40 +326,62 @@ func TestOpenPorts_IncompleteRulesListBlocksWrites(t *testing.T) {
 
 func TestOpenAndClosePorts_OverlappingRulePagesBlockWritesOverHTTP(t *testing.T) {
 	const sgID = "00000000-0000-4000-8000-0000000000c1"
-	for _, tool := range []string{"open_ports", "close_ports"} {
-		t.Run(tool, func(t *testing.T) {
-			var pages, posts, deletes int
-			fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
-				switch {
-				case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/rules"):
-					posts++
-					http.Error(w, "unexpected POST", http.StatusMethodNotAllowed)
-				case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/rules/"):
-					deletes++
-					http.Error(w, "unexpected DELETE", http.StatusMethodNotAllowed)
-				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/security-groups":
-					_, _ = io.WriteString(w, fmt.Sprintf(`{"items":[{"id":%q,"name":"app-sg","project_id":%q}],"total":1}`, sgID, dbaasProject))
-				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/security-groups/"+sgID+"/rules":
-					pages++
-					// Page 1 returns r1, page 2 repeats r1 alongside r2 with total=3:
-					// offset reaches 3 with only 2 unique rules (the 3rd rule is missing).
-					if pages == 1 {
-						_, _ = io.WriteString(w, `{"items":[{"id":"r1","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"80:80","remote_ip_prefix":"10.0.0.0/8"}],"total":3,"offset":0}`)
-					} else {
-						_, _ = io.WriteString(w, `{"items":[{"id":"r1","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"80:80","remote_ip_prefix":"10.0.0.0/8"},{"id":"r2","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"443:443","remote_ip_prefix":"10.0.0.0/8"}],"total":3,"offset":1}`)
+	const ruleUUIDLower = "00000000-0000-4000-8000-0000000000ab"
+	const ruleUUIDUpper = "00000000-0000-4000-8000-0000000000AB"
+	scenarios := []struct {
+		name  string
+		pages []string
+	}{
+		{
+			name: "partial_overlap",
+			// Page 1 returns r1, page 2 repeats r1 alongside r2 with total=3:
+			// offset reaches 3 with only 2 unique rules (the 3rd rule is missing).
+			pages: []string{
+				`{"items":[{"id":"r1","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"80:80","remote_ip_prefix":"10.0.0.0/8"}],"total":3,"offset":0}`,
+				`{"items":[{"id":"r1","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"80:80","remote_ip_prefix":"10.0.0.0/8"},{"id":"r2","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"443:443","remote_ip_prefix":"10.0.0.0/8"}],"total":3,"offset":1}`,
+			},
+		},
+		{
+			name: "same_uuid_different_case",
+			// Page 1 and page 2 return the same rule UUID in different hex case with total=2:
+			// case-insensitive deduplication must reject the repeated ID as an incomplete list.
+			pages: []string{
+				`{"items":[{"id":"` + ruleUUIDLower + `","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"80:80","remote_ip_prefix":"10.0.0.0/8"}],"total":2,"offset":0}`,
+				`{"items":[{"id":"` + ruleUUIDUpper + `","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"80:80","remote_ip_prefix":"10.0.0.0/8"}],"total":2,"offset":1}`,
+			},
+		},
+	}
+	for _, sc := range scenarios {
+		for _, tool := range []string{"open_ports", "close_ports"} {
+			t.Run(sc.name+"/"+tool, func(t *testing.T) {
+				var pages, posts, deletes int
+				fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+					switch {
+					case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/rules"):
+						posts++
+						http.Error(w, "unexpected POST", http.StatusMethodNotAllowed)
+					case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/rules/"):
+						deletes++
+						http.Error(w, "unexpected DELETE", http.StatusMethodNotAllowed)
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/security-groups":
+						_, _ = io.WriteString(w, fmt.Sprintf(`{"items":[{"id":%q,"name":"app-sg","project_id":%q}],"total":1}`, sgID, dbaasProject))
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/security-groups/"+sgID+"/rules":
+						idx := min(pages, len(sc.pages)-1)
+						pages++
+						_, _ = io.WriteString(w, sc.pages[idx])
+					default:
+						return false
 					}
-				default:
-					return false
+					return true
+				}}
+				got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), tool, map[string]any{
+					"security_group": sgID, "ports": []any{8080}, "cidr": "10.0.0.0/8", "confirmed": true,
+				})
+				if !failed || got["reason"] != clierrors.CodeAPIError || pages != len(sc.pages) || posts != 0 || deletes != 0 {
+					t.Fatalf("%s/%s: failed=%v reason=%v pages=%d posts=%d deletes=%d (%s)", sc.name, tool, failed, got["reason"], pages, posts, deletes, raw)
 				}
-				return true
-			}}
-			got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), tool, map[string]any{
-				"security_group": sgID, "ports": []any{8080}, "cidr": "10.0.0.0/8", "confirmed": true,
 			})
-			if !failed || got["reason"] != clierrors.CodeAPIError || pages != 2 || posts != 0 || deletes != 0 {
-				t.Fatalf("%s on overlapping rule pages: failed=%v reason=%v pages=%d posts=%d deletes=%d (%s)", tool, failed, got["reason"], pages, posts, deletes, raw)
-			}
-		})
+		}
 	}
 }
 

@@ -64,11 +64,6 @@ type portRuleChange struct {
 	Port int    `json:"port"`
 }
 
-type pendingPortRule struct {
-	ID   string
-	Port int
-}
-
 func sgRuleStateError(groupName, state string) error {
 	return clierrors.New(clierrors.CodeAPIError,
 		i18n.Tf("the new rule of security group %s is in state %s after the create",
@@ -80,13 +75,13 @@ func sgRuleStateError(groupName, state string) error {
 // confirmCreatedPortRules waits for rules returned in a non-terminal state
 // (such as "creating") to reach "created" or fail, reading the same group's
 // rules completely.
-func (s *Registry) confirmCreatedPortRules(ctx context.Context, eng *engine.Engine, group *provision.SecurityGroup, pending []pendingPortRule) (confirmed []portRuleChange, failed map[int]error, unresolved []pendingPortRule) {
+func (s *Registry) confirmCreatedPortRules(ctx context.Context, eng *engine.Engine, group *provision.SecurityGroup, pending []portRuleChange) (confirmed []portRuleChange, failed map[int]error, unresolved []portRuleChange) {
 	if len(pending) == 0 {
 		return nil, nil, nil
 	}
-	remaining := make(map[string]pendingPortRule, len(pending))
+	remaining := make(map[string]portRuleChange, len(pending))
 	for _, p := range pending {
-		remaining[p.ID] = p
+		remaining[strings.ToLower(p.ID)] = p
 	}
 	confirmedByID := make(map[string]portRuleChange, len(pending))
 	failedByPort := make(map[int]error)
@@ -100,22 +95,22 @@ func (s *Registry) confirmCreatedPortRules(ctx context.Context, eng *engine.Engi
 			byID := make(map[string]*provision.SGRule, len(rules))
 			for _, r := range rules {
 				if r != nil && r.ID != "" {
-					byID[r.ID] = r
+					byID[strings.ToLower(r.ID)] = r
 				}
 			}
-			for id, p := range remaining {
-				r, ok := byID[id]
+			for key, p := range remaining {
+				r, ok := byID[key]
 				if !ok {
 					continue
 				}
 				st := firstNonEmptyStr(strings.TrimSpace(r.State), "created")
 				switch {
 				case st == "created":
-					confirmedByID[id] = portRuleChange{ID: id, Port: p.Port}
-					delete(remaining, id)
+					confirmedByID[key] = p
+					delete(remaining, key)
 				case sgRuleFailed(st) || engine.DeletingState(st):
 					failedByPort[p.Port] = sgRuleStateError(group.Name, st)
-					delete(remaining, id)
+					delete(remaining, key)
 				}
 			}
 			if len(remaining) == 0 {
@@ -129,7 +124,7 @@ func (s *Registry) confirmCreatedPortRules(ctx context.Context, eng *engine.Engi
 		func(st string) (bool, error) { return st == doneState, nil })
 
 	for _, p := range pending {
-		if c, ok := confirmedByID[p.ID]; ok {
+		if c, ok := confirmedByID[strings.ToLower(p.ID)]; ok {
 			confirmed = append(confirmed, c)
 		} else if _, isFailed := failedByPort[p.Port]; !isFailed {
 			unresolved = append(unresolved, p)
@@ -154,10 +149,10 @@ func deletedPortRules(ctx context.Context, eng *engine.Engine, groupID string, a
 		if rule == nil || rule.ID == "" {
 			return deleted
 		}
-		present[rule.ID] = true
+		present[strings.ToLower(rule.ID)] = true
 	}
 	for _, rule := range accepted {
-		if !present[rule.ID] {
+		if !present[strings.ToLower(rule.ID)] {
 			deleted = append(deleted, rule)
 		}
 	}

@@ -135,6 +135,10 @@ func TestSecurityGroupRules_NullPaginationFieldsRejected(t *testing.T) {
 			`{"items":[{"id":"r1","direction":"ingress","port_range":"80:80"}],"total":3,"offset":0}`,
 			`{"items":[{"id":"r1","direction":"ingress","port_range":"80:80"},{"id":"r2","direction":"ingress","port_range":"443:443"}],"total":3,"offset":1}`,
 		}, -1},
+		{"same UUID different case across pages", []string{
+			`{"items":[{"id":"00000000-0000-4000-8000-0000000000ab","direction":"ingress","port_range":"80:80"}],"total":2,"offset":0}`,
+			`{"items":[{"id":"00000000-0000-4000-8000-0000000000AB","direction":"ingress","port_range":"80:80"}],"total":2,"offset":1}`,
+		}, -1},
 		{"duplicate rule within page", []string{
 			`{"items":[{"id":"r1","direction":"ingress","port_range":"80:80"},{"id":"r1","direction":"ingress","port_range":"80:80"}],"total":2,"offset":0}`,
 		}, -1},

@@ -489,13 +489,17 @@ func (a *CloudRuAdapter) ListSecurityGroupRules(ctx context.Context, sgID string
 				return nil, invalidListPage(base)
 			}
 			id := page.Items[i].ID
-			if id == "" || strings.TrimSpace(id) != id || strict && seen[id] {
+			if id == "" || strings.TrimSpace(id) != id {
 				return nil, invalidListPage(base)
 			}
-			if seen[id] {
+			key := strings.ToLower(id)
+			if strict && seen[key] {
+				return nil, invalidListPage(base)
+			}
+			if seen[key] {
 				continue
 			}
-			seen[id] = true
+			seen[key] = true
 			fresh++
 			out = append(out, page.Items[i])
 		}
@@ -599,7 +603,7 @@ func (a *CloudRuAdapter) groupAbsentInProject(ctx context.Context, projectID, sg
 		return false, err
 	}
 	for _, group := range groups {
-		if group.ID == sgID {
+		if strings.EqualFold(group.ID, sgID) {
 			return false, nil
 		}
 	}
