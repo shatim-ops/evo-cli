@@ -1530,7 +1530,7 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 		}
 		if firstErr == nil {
 			if len(pendingPorts) > 0 {
-				res["status"] = "pending"
+				res["status"] = "creating"
 				nextStep(res, "list_security_groups", map[string]any{"rules": true})
 			}
 			return toJSON(res), false

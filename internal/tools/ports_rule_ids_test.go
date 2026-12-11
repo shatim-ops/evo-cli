@@ -304,9 +304,10 @@ func TestOpenPorts_CreateResponseStates(t *testing.T) {
 		w := newPortsIDWorld()
 		w.slow = true
 		reg, _ := sgRegistryOver(t, w)
-		open := callPortsForIDs(t, reg, "open_ports", "pending", 8080)
-		if open["warning"] == nil || len(stringList(open["opened"])) != 0 || !slices.Equal(stringList(open["pending"]), []string{"8080"}) {
-			t.Fatalf("unfinished creating rule must stay pending with warning, not opened/ok: %v", open)
+		open := callPortsForIDs(t, reg, "open_ports", "creating", 8080)
+		nextArgs, _ := open["next_args"].(map[string]any)
+		if open["warning"] == nil || open["next_tool"] != "list_security_groups" || nextArgs["rules"] != true || len(stringList(open["opened"])) != 0 || !slices.Equal(stringList(open["pending"]), []string{"8080"}) {
+			t.Fatalf("unfinished creating rule must stay creating with next_tool and warning, not opened/ok: %v", open)
 		}
 		assertPortsRuleIDs(t, open, "created_rules")
 	})
@@ -361,9 +362,10 @@ func TestOpenPorts_ConflictingUUIDAndMismatchedRead(t *testing.T) {
 				return &cp
 			}
 			reg, _ := sgRegistryOver(t, w)
-			open := callPortsForIDs(t, reg, "open_ports", "pending", 8080, 8081)
-			if open["warning"] == nil || len(stringList(open["opened"])) != 0 || !slices.Equal(stringList(open["pending"]), []string{"8080", "8081"}) {
-				t.Fatalf("duplicate UUID across ports must warn and stay pending without attributing port twice: %v", open)
+			open := callPortsForIDs(t, reg, "open_ports", "creating", 8080, 8081)
+			nextArgs, _ := open["next_args"].(map[string]any)
+			if open["warning"] == nil || open["next_tool"] != "list_security_groups" || nextArgs["rules"] != true || len(stringList(open["opened"])) != 0 || !slices.Equal(stringList(open["pending"]), []string{"8080", "8081"}) {
+				t.Fatalf("duplicate UUID across ports must warn and stay creating with next_tool without attributing port twice: %v", open)
 			}
 			assertPortsRuleIDs(t, open, "created_rules")
 		})
@@ -394,8 +396,9 @@ func TestOpenPorts_ConflictingUUIDAndMismatchedRead(t *testing.T) {
 					return &cp
 				}
 				reg, _ := sgRegistryOver(t, w)
-				open := callPortsForIDs(t, reg, "open_ports", "pending", 8080)
-				if open["warning"] == nil || len(stringList(open["opened"])) != 0 || !slices.Equal(stringList(open["pending"]), []string{"8080"}) {
+				open := callPortsForIDs(t, reg, "open_ports", "creating", 8080)
+				nextArgs, _ := open["next_args"].(map[string]any)
+				if open["warning"] == nil || open["next_tool"] != "list_security_groups" || nextArgs["rules"] != true || len(stringList(open["opened"])) != 0 || !slices.Equal(stringList(open["pending"]), []string{"8080"}) {
 					t.Fatalf("mismatched rule on confirm read (%s) must not confirm: %v", tc.name, open)
 				}
 				assertPortsRuleIDs(t, open, "created_rules")
