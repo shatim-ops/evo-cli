@@ -641,7 +641,7 @@ evo mcp --http 127.0.0.1:8080 --auth bearer --read-only --toolsets vm,vpc,disk,i
 сессии. У клиентов есть и предел числа: VS Code с GitHub Copilot принимает не
 больше 128 инструментов в одном запросе чата и сверх этого отвечает ошибкой
 ([документация VS Code](https://code.visualstudio.com/docs/copilot/agents/agent-tools)).
-Группы `vm,vpc,disk,image` дают 23 инструмента на чтение, ~20 КБ схем
+Группы `vm,vpc,disk,image` дают 24 инструмента на чтение, ~20 КБ схем
 вместе с общими `agent_skill` и `history`.
 
 **Тайм-аут вызова.** Часть инструментов ждёт внутри вызова: `*_operation` с
