@@ -723,10 +723,8 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 	}
 	// forget drops the file: nothing goes on, or nothing is known.
 	forget := func() { _ = os.Remove(file) }
-	if clock.Since(mc.StartedAt) > madeMaxAge {
-		forget()
-		return "", false, false
-	}
+	age := clock.Since(mc.StartedAt)
+	expired := age > madeMaxAge
 	listSaid, listed, _ := r.checkByList(ctx, intent.Intent{Tool: name, Name: mc.Name, Target: mc.Target, ProjectID: mc.ProjectID}, mc.ProjectID)
 	if listed {
 		forget()
@@ -762,6 +760,7 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 		out["message"] = said + " " + i18n.Tf("Its next step, %s, does not read this resource: it was not run.",
 			"Его следующий шаг, %s, не читает этот ресурс: он не выполнен.", mc.Next)
 	}
+	expiredUnknown := expired && !reads
 	if reads {
 		read, readErr := t.Handler(ctx, maps.Clone(step))
 		// The read says the resource is not there, or its operation
@@ -769,7 +768,7 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 		// as any other — a new create («Риск», conclusion 268, 1).
 		// listSaid: the list answered (checkByList says "" of a list not
 		// read).
-		if madeEnded(read, readErr, clock.Since(mc.StartedAt), strings.HasSuffix(mc.Next, "_operation"), listSaid != "") {
+		if madeEnded(read, readErr, age, strings.HasSuffix(mc.Next, "_operation"), listSaid != "") {
 			forget()
 			return "", false, false
 		}
@@ -781,6 +780,9 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 			// is waiting, the read the next step («Риск», conclusion 310).
 			out["note"] = i18n.T("The platform does not show the operation yet; read it again in a minute.",
 				"Платформа ещё не показывает операцию; прочитайте её снова через минуту.")
+			if expired {
+				expiredUnknown = true
+			}
 		case json.Unmarshal([]byte(read), &m) == nil:
 			out = m
 			if done, _ := m["done"].(bool); done {
@@ -789,17 +791,33 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 				said = i18n.Tf("An earlier %s of %s was taken by the platform as %s, and its operation is done; the list does not show it yet: no second create was sent. The list may lag for up to %d minutes: read it again; if it is still not there after that, it may have been deleted — whether to create it anew is the person's decision.",
 					"Предыдущий вызов %s для %s принят платформой как %s, и его операция завершена; список его пока не показывает: второе создание не отправлено. Список может отставать до %d минут: прочитайте его снова; если его там и после этого нет, он, возможно, удалён — создавать ли заново, решает человек.",
 					name, quoteCloud(resource), quoteCloud(ref), int(madeListGrace/time.Minute))
+				if expired {
+					expiredUnknown = true
+				}
 			}
 			if was, _ := m["message"].(string); was != "" {
 				said += " " + was
 			}
 			out["message"] = said
 			isErr = readErr
+			if expired && readErr {
+				expiredUnknown = true
+			}
 		default:
 			isErr = readErr
+			if expired && readErr {
+				expiredUnknown = true
+			}
 		}
 	}
-	if out["status"] == nil {
+	if expiredUnknown {
+		out["status"] = "confirmation_required"
+		out["reason"] = clierrors.CodeConfirmationRequired
+		out["message"] = i18n.Tf("An earlier %s of %s was taken by the platform as %s and exceeded the wait window, but its outcome is still unknown: no second create was sent. Check %s and ask the person whether to create anew.",
+			"Предыдущий вызов %s для %s принят платформой как %s и превысил окно ожидания, но его исход всё ещё неизвестен: второе создание не отправлено. Проверьте %s и спросите человека, создавать ли заново.",
+			name, quoteCloud(resource), quoteCloud(ref), mc.Next)
+		isErr = true
+	} else if out["status"] == nil {
 		out["status"] = "waiting"
 	}
 	out["repeat_of"] = map[string]any{"tool": name, refField: ref, "started_at": mc.StartedAt.UTC().Format(time.RFC3339)}
@@ -817,6 +835,11 @@ func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[strin
 // receipt stays and repeatOfMade checks the operation or read on the next
 // repeat so no second billable create is sent while creation is still running.
 func forgetDeletedMade(root, name string, args map[string]any, answer string, owned func(string) bool) {
+	forgetDeletedMadeFor(root, intent.Intent{Tool: name}, args, answer, owned, nil)
+}
+
+func forgetDeletedMadeFor(root string, done intent.Intent, args map[string]any, answer string, owned func(string) bool, eng *engine.Engine) {
+	name := done.Tool
 	d := decls[name].Delete
 	id := stringArg(args, d.arg)
 	if d.arg == "" || id == "" || answerStatus(answer) != "deleted" {
@@ -826,6 +849,21 @@ func forgetDeletedMade(root, name string, args map[string]any, answer string, ow
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
+	}
+	deleteProject := done.ProjectID
+	if deleteProject == "" && eng != nil {
+		deleteProject = eng.Config.ProjectID
+	}
+	deleteProject = projectscope.Canonical(deleteProject)
+	checkOwner := done.Key != nil || done.KeyFingerprint != "" || eng != nil
+	cur, fp := done.Key, done.KeyFingerprint
+	if eng != nil {
+		if cur == nil {
+			cur = eng.Maker()
+		}
+		if fp == "" {
+			fp = makerFingerprint(eng)
+		}
 	}
 	for _, e := range entries {
 		// Only a name of the form madeKey makes: the directory is read, and
@@ -841,6 +879,17 @@ func forgetDeletedMade(root, name string, args map[string]any, answer string, ow
 		}
 		if decls[mc.Tool].Created.delete != name {
 			continue
+		}
+		if owned == nil && mc.ProjectID != "" {
+			if (deleteProject == "" && checkOwner) || (deleteProject != "" && projectscope.Canonical(mc.ProjectID) != deleteProject) {
+				continue
+			}
+		}
+		if checkOwner {
+			identity := intent.Intent{Key: mc.Key, KeyFingerprint: mc.KeyFingerprint}
+			if !identity.SameMaker(cur, fp) || identity.DifferentMaker(cur, fp) || mc.Key.Other(cur) {
+				continue
+			}
 		}
 		forgetMadeOf(intent.Dir(root), file)
 	}

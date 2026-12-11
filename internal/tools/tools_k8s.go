@@ -608,6 +608,9 @@ func poolClusterName(ctx context.Context, cli *mk8s.Client, card, out map[string
 		return
 	}
 	if c, err := cli.GetCluster(ctx, cid); err == nil {
+		if p := firstNonEmptyStr(stringArg(c, "projectId"), stringArg(c, "project_id")); p != "" {
+			noteIntentProject(ctx, p)
+		}
 		if name, _ := c["name"].(string); name != "" {
 			out["cluster_name"] = name
 		}
@@ -1357,6 +1360,9 @@ func clusterZoneID(ctx context.Context, cli *mk8s.Client, clusterID string) (str
 	m, err := cli.GetCluster(ctx, clusterID)
 	if err != nil {
 		return "", err
+	}
+	if p := firstNonEmptyStr(stringArg(m, "projectId"), stringArg(m, "project_id")); p != "" {
+		noteIntentProject(ctx, p)
 	}
 	cp, _ := m["controlPlane"].(map[string]any)
 	zones, _ := cp["zones"].([]any)

@@ -1827,6 +1827,7 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 				NonInteractive: true,
 				Yes:            true, // confirmed above
 				Cidr:           stringArg(args, "cidr"),
+				OnVMAccepted:   recordAcceptedDeployVM,
 			}
 			// The budget of an MCP call (D69): what goes on past it is
 			// answered as it is, the stages on the VM go on (vmstage).
@@ -2130,6 +2131,7 @@ func (s *Registry) deployLive(ctx context.Context, args, overrides map[string]an
 		NonInteractive: c.NonInteractive,
 		DryRun:         c.DryRun,
 		Cidr:           stringArg(args, "cidr"),
+		OnVMAccepted:   recordAcceptedDeployVM,
 		Gate: func(ctx context.Context, redeploy *confirm.Preview) (bool, error) {
 			answer, err := s.deployAnswer(ctx, args, eng)
 			if err != nil {
@@ -3665,6 +3667,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	_, releaseAsked := args["release_ip"]
 	explicitRelease := releaseAsked && releaseIP
 	keptFIP, keptWhy := "", i18n.T("evo did not make it", "его создал не evo")
+	keptFIPUnconfirmed := false
 	hasPriorIPDecision := eng.HasLegacyFloatingIPResolution(&fipRec)
 	// The saved address, including its absence, is part of the receipt ID.
 	if fipRec.VMIP == "" && !hasPriorIPDecision {
@@ -3681,6 +3684,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				}
 			}
 			if e != nil {
+				keptFIPUnconfirmed = true
 				// The error carries what the cloud answered: quoted, one line.
 				keptWhy = i18n.Tf("could not check who made it (%s)", "не удалось проверить, кто его создал (%s)", quoteCloud(e.Error()))
 			}
@@ -3992,7 +3996,10 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					". ID этого адреса сохранён в записи развёртывания для следующей попытки уборки.")
 			}
 		}
-		if fipLeft || extraPending || receiptPending || len(rules.Failed) > 0 || stateErr != nil || uncheckedErr != nil || len(lostMissing) > 0 {
+		if keptFIP != "" {
+			out[floatingIPRetainedField] = true
+		}
+		if fipLeft || keptFIPUnconfirmed || extraPending || receiptPending || len(rules.Failed) > 0 || stateErr != nil || uncheckedErr != nil || len(lostMissing) > 0 {
 			out["cleanup_pending"] = true
 			out["vm_id"] = target.ID
 		}

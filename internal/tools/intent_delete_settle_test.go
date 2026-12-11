@@ -121,7 +121,10 @@ func TestSettleCreatedByDelete_SameAndOtherTarget(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := config.Config{ProjectID: "p", KeyID: "k-1", Secret: "s"}
+			cfg := config.Config{
+				ProjectID: "p", KeyID: "k-1", Secret: "s",
+				S3: config.S3Config{Endpoint: "https://s3.cloud.ru", AccessKey: "s3-ak-1", SecretKey: "s3-sk-1"},
+			}
 			r, root := targetRegistryWith(t, &goneCloud{}, cfg)
 			dir := intent.Dir(root)
 
@@ -198,7 +201,10 @@ func TestSettleCreatedByDelete_ProvisionRecordedVMID(t *testing.T) {
 			name = "via_journal"
 		}
 		t.Run(name, func(t *testing.T) {
-			cfg := config.Config{ProjectID: "p", KeyID: "k-1", Secret: "s"}
+			cfg := config.Config{
+				ProjectID: "p", KeyID: "k-1", Secret: "s",
+				S3: config.S3Config{Endpoint: "https://s3.cloud.ru", AccessKey: "s3-ak-1", SecretKey: "s3-sk-1"},
+			}
 			r, root := targetRegistryWith(t, &goneCloud{}, cfg)
 			dir := intent.Dir(root)
 			t0 := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
@@ -507,7 +513,10 @@ func TestDeploy_InterruptedRetryAndDestroyClearsWarning(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(config.EnvConfigDir, t.TempDir())
-			cfg := config.Config{ProjectID: "p", KeyID: "k-1", Secret: "s"}
+			cfg := config.Config{
+				ProjectID: "p", KeyID: "k-1", Secret: "s",
+				S3: config.S3Config{Endpoint: "https://s3.cloud.ru", AccessKey: "s3-ak-1", SecretKey: "s3-sk-1"},
+			}
 			r, root := targetRegistryWith(t, &goneCloud{}, cfg)
 			dir := intent.Dir(root)
 
@@ -633,8 +642,9 @@ func TestDeploy_LegacyAndFailedSettleSafety(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name        string
-		recordID    string // AcceptedID on intent file
-		journalID   string // ResourceID in journal only
+		recordID    string   // AcceptedID on intent file
+		journalID   string   // single ResourceID in journal only
+		journalIDs  []string // multiple Unknown ResourceIDs in journal order (M10)
 		retryAnswer string
 		retryErr    bool
 		wantClosed  bool
@@ -657,6 +667,12 @@ func TestDeploy_LegacyAndFailedSettleSafety(t *testing.T) {
 			wantClosed:  true,
 		},
 		{
+			name:        "conflicting journal Unknown lines B then A keep open deploy on retry of A",
+			journalIDs:  []string{vmB, vmA},
+			retryAnswer: `{"status":"ok","deploy_action":"updated","vm_id":"` + vmA + `"}`,
+			wantClosed:  false,
+		},
+		{
 			name:        "COMPOSE_FAILED with vm_id keeps open deploy of same VM",
 			recordID:    vmA,
 			retryAnswer: `{"status":"error","reason":"COMPOSE_FAILED","error":"compose failed","vm_id":"` + vmA + `"}`,
@@ -665,7 +681,10 @@ func TestDeploy_LegacyAndFailedSettleSafety(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := config.Config{ProjectID: "p", KeyID: "k-1", Secret: "s"}
+			cfg := config.Config{
+				ProjectID: "p", KeyID: "k-1", Secret: "s",
+				S3: config.S3Config{Endpoint: "https://s3.cloud.ru", AccessKey: "s3-ak-1", SecretKey: "s3-sk-1"},
+			}
 			r, root := targetRegistryWith(t, &goneCloud{}, cfg)
 			dir := intent.Dir(root)
 
@@ -691,11 +710,15 @@ func TestDeploy_LegacyAndFailedSettleSafety(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			jIDs := tc.journalIDs
 			if tc.journalID != "" {
+				jIDs = append([]string{tc.journalID}, jIDs...)
+			}
+			for i, jid := range jIDs {
 				if err := history.Append(history.DirOf(dir), history.Line{
-					Time: t0.Format(time.RFC3339), Tool: "deploy", ProjectID: "p",
+					Time: t0.Add(time.Duration(i) * time.Second).Format(time.RFC3339), Tool: "deploy", ProjectID: "p",
 					Key: eng.Maker(), IntentID: opened.ID, Kind: "VM",
-					Outcome: history.Unknown, ResourceID: tc.journalID,
+					Outcome: history.Unknown, ResourceID: jid,
 				}); err != nil {
 					t.Fatal(err)
 				}
@@ -742,7 +765,10 @@ func TestSettleCreatedByDelete_HeldDestroyContinuation(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := config.Config{ProjectID: "p", KeyID: "k-1", Secret: "s"}
+			cfg := config.Config{
+				ProjectID: "p", KeyID: "k-1", Secret: "s",
+				S3: config.S3Config{Endpoint: "https://s3.cloud.ru", AccessKey: "s3-ak-1", SecretKey: "s3-sk-1"},
+			}
 			r, root := targetRegistryWith(t, &goneCloud{}, cfg)
 			dir := intent.Dir(root)
 
@@ -895,7 +921,10 @@ func TestDestroyLive_AlreadyGoneAndRulesOnlyKeepOpenCreate(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cloud := &destroyLiveTestCloud{deleteErr: tc.deleteErr}
-			cfg := config.Config{ProjectID: "p", KeyID: "k-1", Secret: "s"}
+			cfg := config.Config{
+				ProjectID: "p", KeyID: "k-1", Secret: "s",
+				S3: config.S3Config{Endpoint: "https://s3.cloud.ru", AccessKey: "s3-ak-1", SecretKey: "s3-sk-1"},
+			}
 			r, root := targetRegistryWith(t, cloud, cfg)
 			dir := intent.Dir(root)
 

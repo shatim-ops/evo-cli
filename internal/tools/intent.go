@@ -25,6 +25,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/s3"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -33,15 +34,15 @@ import (
 // consent and the cloud's answer leaves it, and the next run names it
 // (release plan 1.8, (и); «Риск», conclusion 46). Every consented call
 // writes one — a create, a delete, a change: each can leave the cloud in a
-// state no record names. end takes the answer: an answer with an outcome
-// removes the intent and settles the earlier ones of the same tool and
-// name; a cut call (its context done, INTERRUPTED) keeps it. A record of
-// the same call another key left is not settled by this one
+// state no record names. end takes the answer (and optional typed isErr flag):
+// an answer with an outcome removes the intent and settles the earlier ones of
+// the same tool and name; a cut call (its context done, INTERRUPTED) keeps it.
+// A record of the same call another key left is not settled by this one
 // (intent.Settle), and the answer names it (namedKept). An intent that
 // cannot be written refuses the call before it goes out.
-func (r *Registry) beginIntent(ctx context.Context, name string, args map[string]any) (end func(answer string), err error) {
+func (r *Registry) beginIntent(ctx context.Context, name string, args map[string]any) (end func(answer string, errFlag ...bool), err error) {
 	if r.newEngine == nil {
-		return func(string) {}, nil
+		return func(string, ...bool) {}, nil
 	}
 	// The directory is the registry's, declared at its build: a record
 	// that cannot be placed refuses the call before it goes out.
@@ -65,6 +66,10 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	if eng != nil {
 		in.Zone, in.Key = eng.Config.Region, eng.Maker()
 		in.KeyFingerprint = makerFingerprint(eng)
+		if groupOf(name) == "s3" && eng.Config.S3.AccessKey != "" {
+			in.S3Endpoint = s3.CanonicalEndpoint(eng.Config.S3.Endpoint)
+			in.S3Principal = s3PrincipalFingerprint(eng.Config.S3.AccessKey)
+		}
 	}
 	// The surface as the journal (D46) has it: a call of the CLI carries
 	// its Caller, a call over MCP none.
@@ -106,7 +111,8 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		own.open, own.hasOpen = rec, true
 	}
 	forgetPending(ctx)
-	return func(answer string) {
+	return func(answer string, errFlag ...bool) {
+		isErr := len(errFlag) > 0 && errFlag[0]
 		// Whatever the end does to the record, the call reads the
 		// directory anew after it.
 		defer forgetPending(ctx)
@@ -124,24 +130,31 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own.hasOpen && own.open.ID == rec.ID {
 			rec.Parties = own.open.Parties
 			rec.Target = own.open.Target
+			rec.ProjectID = firstNonEmptyStr(rec.ProjectID, own.open.ProjectID)
+			rec.AcceptedID = firstNonEmptyStr(rec.AcceptedID, own.open.AcceptedID)
 		}
 		if rec.Parties == nil {
 			rec.Parties = r.partiesOf(ctx, name, args)
 		}
-		out := historyOutcome(name, args, answer)
+		out := historyOutcome(name, args, answer, isErr)
 		if c, isCreate := createdOf(name); isCreate && c.id != "" && out.ResourceID != "" {
 			rec.AcceptedID = out.ResourceID
+		}
+		if groupOf(name) == "s3" {
+			if ver := answerS3VersionID(answer); ver != "" {
+				rec.S3VersionID = ver
+			}
 		}
 		if networkCreate(name) {
 			rec.AcceptedID, rec.AcceptedOperation = out.ResourceID, out.OperationID
 			rec.OperationMAC = networkReceipt(rec).operationMAC(eng)
 		}
 		if name == "deploy" && out.ResourceID != "" {
-			var res struct {
+			var parsed struct {
 				Region string `json:"region"`
 			}
-			if json.Unmarshal([]byte(answer), &res) == nil && res.Region != "" {
-				rec.Zone = res.Region
+			if json.Unmarshal([]byte(answer), &parsed) == nil && parsed.Region != "" {
+				rec.Zone = parsed.Region
 			}
 		}
 		if callerErr(ctx) != nil || answerOutcomeUnknown(answer) {
@@ -171,7 +184,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		// the outcome of which is known (not intent.OutcomeUnknown):
 		// nothing goes on, though its next step is the same call — a
 		// delete refused while a restore runs (FB19I-22).
-		if next, goesOn := sameToolNext(name, answer); goesOn && answerReason(answer) == "" {
+		if next, goesOn := sameToolNext(name, answer); goesOn && !isErr && answerReason(answer) == "" {
 			// Named as a call of the step would be (the same rule of the
 			// project of a call addressed by id).
 			rec.Name, rec.Target = intentResource(name, next)
@@ -180,7 +193,11 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			}
 			intent.Hold(rec, out)
 			rec.Held = true
-			r.settleCall(dir, rec, settledOf(out))
+			// Only a terminal result may settle an earlier create; an
+			// intermediate in-progress step keeps earlier cut creates open.
+			if _, isCreate := createdOf(name); !isCreate {
+				r.settleCall(ctx, dir, rec, settledOf(out))
+			}
 			return
 		}
 		// A create the platform took whose operation goes on: the same
@@ -191,50 +208,147 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			intent.End(rec, out)
 			return
 		}
-		forgetDeletedMade(root, name, args, answer, r.sameRecordProject(rec.ProjectID))
+		forgetDeletedMadeFor(root, rec, args, answer, r.sameRecordProject(rec.ProjectID), eng)
 		intent.Close(rec, out)
 		if networkCreate(name) {
 			return // Earlier sends are closed only by observed evidence or a redeemed decision.
 		}
-		r.settleCall(dir, rec, settledOf(out))
+		settledOut := settledOf(out)
+		if answerRulesOnlyDestroy(answer) && !out.CleanupPending {
+			if vmID := answerDeletedVM(answer); vmID != "" {
+				// Completing a rules-only retry settles an earlier interrupted
+				// destroy intent for that VM as deleted, while this call's own
+				// journal line (written above) stays changed and never settles
+				// open create receipts.
+				settledOut = history.Outcome{Kind: out.Kind, Result: history.Deleted, ResourceID: vmID}
+			}
+		}
+		r.settleCall(ctx, dir, rec, settledOut)
 		if !answerRulesOnlyDestroy(answer) {
-			r.settleCreatedByDelete(dir, rec, args, out, eng)
+			r.settleCreatedByDelete(ctx, dir, rec, args, out, eng)
 		}
 	}, nil
 }
 
-func (r *Registry) settleCall(dir string, done intent.Intent, out history.Outcome) {
+func isNamelessCreateByID(tool string) bool {
+	d, ok := decls[tool]
+	if !ok {
+		return false
+	}
+	return d.Nameless != "" && d.Created.id != "" && d.Created.arg == "" && resourceParent(tool) == ""
+}
+
+func (r *Registry) settleCall(ctx context.Context, dir string, done intent.Intent, out history.Outcome) {
 	sameProject := r.sameRecordProject(done.ProjectID)
-	if done.Name != "" || done.Target != "" || done.AcceptedID == "" || out.Reason != "" ||
-		(out.Result != history.Found && out.Result != history.Changed && out.Result != history.Created) {
-		intent.Settle(dir, done, out, sameProject)
+	requireByID := isNamelessCreateByID(done.Tool)
+	byID := requireByID || (done.Name == "" && done.Target == "")
+	if byID {
+		if done.AcceptedID == "" || out.CleanupPending || out.Reason != "" ||
+			(out.Result != history.Found && out.Result != history.Changed && out.Result != history.Created) {
+			return
+		}
+		var legacy []intent.Intent
+		for _, cand := range intent.PendingFor(dir, sameProject) {
+			if cand.ID == done.ID || cand.Tool != done.Tool || cand.AcceptedID != "" {
+				continue
+			}
+			if sameProject == nil && cand.ProjectID != done.ProjectID {
+				continue
+			}
+			if cand.StartedAt.After(done.StartedAt) || cand.Held || cand.InFlight() {
+				continue
+			}
+			if !cand.SameCall(done.Canon) || !cand.SameMaker(done.Key, done.KeyFingerprint) {
+				continue
+			}
+			legacy = append(legacy, cand)
+		}
+		var journalIDs map[string]string
+		if len(legacy) > 0 {
+			journalIDs = r.recordedCreateIDs(ctx, dir, legacy)
+		}
+		intent.SettleWithIDs(dir, done, out, sameProject, requireByID, func(in intent.Intent) string {
+			return journalIDs[in.ID]
+		})
 		return
 	}
-	var loaded bool
-	var journalIDs map[string]string
-	intent.SettleWithIDs(dir, done, out, sameProject, func(in intent.Intent) string {
-		if !loaded {
-			loaded = true
-			var legacy []intent.Intent
-			for _, cand := range intent.PendingFor(dir, sameProject) {
-				if cand.ID != done.ID && cand.Tool == done.Tool && cand.AcceptedID == "" {
-					legacy = append(legacy, cand)
-				}
-			}
-			if len(legacy) > 0 {
-				journalIDs = r.recordedCreateIDs(dir, legacy)
-			}
-		}
-		return journalIDs[in.ID]
-	})
+	intent.Settle(dir, done, out, sameProject)
+}
+
+// settleUnchangedDeploy settles earlier interrupted records of the same VM when
+// the CLI returns early with deploy_action=unchanged before reaching the
+// consent gate. Project, owner, and VM ID are verified against local state.
+func (r *Registry) settleUnchangedDeploy(ctx context.Context, name string, args map[string]any, answer string) {
+	if !isNamelessCreateByID(name) || !isUnchangedDeploy(answer) {
+		return
+	}
+	root, ok := r.stateDir()
+	if !ok {
+		return
+	}
+	out := historyOutcome(name, args, answer, false)
+	if out.Result != history.Found || out.Reason != "" || out.ResourceID == "" {
+		return
+	}
+	eng, err := r.engineOfProjectCall(ctx, args)
+	if err != nil || eng == nil {
+		return
+	}
+	sf, err := eng.ReadDeploymentView()
+	if err != nil || sf == nil {
+		return
+	}
+	existing := sf.ActiveComposeDeployment()
+	if existing == nil || existing.VMID == "" || existing.VMID != out.ResourceID {
+		return
+	}
+	resName, resTarget, err := r.resourceOf(ctx, name, args)
+	if err != nil {
+		return
+	}
+	project := firstNonEmptyStr(callProject(ctx), projectOfCall(eng, intent.Intent{Tool: name, Name: resName, Target: resTarget}, args))
+	if existing.ProjectID != "" && project != "" && projectscope.Canonical(existing.ProjectID) != projectscope.Canonical(project) {
+		return
+	}
+	if project == "" {
+		project = existing.ProjectID
+	}
+	if r.projectBound && !r.admitRecordProject(project) {
+		return
+	}
+	done := intent.Intent{
+		Tool:           name,
+		Name:           resName,
+		Target:         resTarget,
+		ProjectID:      project,
+		Key:            eng.Maker(),
+		KeyFingerprint: makerFingerprint(eng),
+		AcceptedID:     out.ResourceID,
+		StartedAt:      clock.Now(),
+		Canon:          r.canonArgs(name, args),
+	}
+	r.settleCall(ctx, intent.Dir(root), done, settledOf(out))
+	forgetPending(ctx)
+}
+
+func isUnchangedDeploy(answer string) bool {
+	var a struct {
+		Status       string `json:"status"`
+		DeployAction string `json:"deploy_action"`
+	}
+	if json.Unmarshal([]byte(answer), &a) != nil {
+		return false
+	}
+	return a.DeployAction == "unchanged" && (a.Status == "ok" || a.Status == "unchanged")
 }
 
 // settleCreatedByDelete closes earlier cut create intents of the same target
 // once its declared delete (Decl.Created.delete) finishes deleting the resource.
-// An already_deleted answer, a partial/pending cleanup, or a delete that skips
-// releasing resources the create may have made (release_ip=false) leaves open
-// create records intact so no billed remainder is hidden.
-func (r *Registry) settleCreatedByDelete(dir string, done intent.Intent, args map[string]any, out history.Outcome, eng *engine.Engine) {
+// An already_deleted answer, a partial/pending cleanup, a delete marker in a
+// versioned S3 bucket, or a delete that skips releasing resources the create
+// may have made (release_ip=false or retained FIP) leaves open create records
+// intact so no billed remainder is hidden.
+func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done intent.Intent, args map[string]any, out history.Outcome, eng *engine.Engine) {
 	d, isDelete := deleteOf(done.Tool)
 	if !isDelete || out.Result != history.Deleted || out.CleanupPending || out.ResourceID == "" {
 		return
@@ -242,12 +356,16 @@ func (r *Registry) settleCreatedByDelete(dir string, done intent.Intent, args ma
 	if release, given := args["release_ip"].(bool); given && !release {
 		return
 	}
+	isS3 := groupOf(done.Tool) == "s3"
+	if isS3 && (done.S3Endpoint == "" || done.S3Principal == "") {
+		return
+	}
 	deleteProject := done.ProjectID
 	if deleteProject == "" && eng != nil {
 		deleteProject = eng.Config.ProjectID
 	}
 	deleteProject = projectscope.Canonical(deleteProject)
-	if deleteProject == "" {
+	if !isS3 && deleteProject == "" {
 		return
 	}
 	sameProject := r.sameRecordProject(deleteProject)
@@ -261,9 +379,23 @@ func (r *Registry) settleCreatedByDelete(dir string, done intent.Intent, args ma
 		if in.ID == done.ID || in.StartedAt.After(done.StartedAt) || in.Held || in.InFlight() {
 			continue
 		}
+		if isS3 || groupOf(in.Tool) == "s3" {
+			if in.S3Endpoint == "" || in.S3Endpoint != done.S3Endpoint || in.S3Principal == "" || in.S3Principal != done.S3Principal {
+				continue
+			}
+			// An unversioned delete cannot settle a receipt for a specific
+			// uploaded object version in a versioned bucket.
+			if in.S3VersionID != "" {
+				continue
+			}
+		}
 		if sameProject == nil {
 			if in.ProjectID != "" {
-				if projectscope.Canonical(in.ProjectID) != deleteProject {
+				if deleteProject == "" || projectscope.Canonical(in.ProjectID) != deleteProject {
+					continue
+				}
+			} else if isS3 {
+				if deleteProject != "" {
 					continue
 				}
 			} else {
@@ -279,6 +411,9 @@ func (r *Registry) settleCreatedByDelete(dir string, done intent.Intent, args ma
 		if in.Key.Other(done.Key) || !in.SameMaker(done.Key, done.KeyFingerprint) || in.DifferentMaker(done.Key, done.KeyFingerprint) {
 			continue
 		}
+		if !parentMatchesDeleted(in, d, out) {
+			continue
+		}
 		eligible = append(eligible, in)
 		if c.arg == "" && c.id != "" && in.AcceptedID == "" && !targetMatchesCreateID(in.Target, c, d, out.ResourceID) {
 			needJournal = append(needJournal, in)
@@ -289,7 +424,7 @@ func (r *Registry) settleCreatedByDelete(dir string, done intent.Intent, args ma
 	}
 	var journalIDs map[string]string
 	if len(needJournal) > 0 {
-		journalIDs = r.recordedCreateIDs(dir, needJournal)
+		journalIDs = r.recordedCreateIDs(ctx, dir, needJournal)
 	}
 	settled := settledOf(out)
 	for _, in := range eligible {
@@ -298,6 +433,32 @@ func (r *Registry) settleCreatedByDelete(dir string, done intent.Intent, args ma
 			intent.Close(in, settled)
 		}
 	}
+}
+
+func canonicalParent(parent string) string {
+	arg, val, ok := strings.Cut(parent, "=")
+	if !ok || arg == "" || val == "" {
+		return ""
+	}
+	if projectscope.IsUUID(val) {
+		val = projectscope.Canonical(val)
+	}
+	return arg + "=" + val
+}
+
+func parentMatchesDeleted(in intent.Intent, d deleteTarget, out history.Outcome) bool {
+	if d.parent == "" && out.Parent == "" {
+		return true
+	}
+	inParent := canonicalParent(in.Target)
+	outParent := canonicalParent(out.Parent)
+	if inParent == "" || outParent == "" || inParent != outParent {
+		return false
+	}
+	if d.parent != "" && !strings.HasPrefix(outParent, d.parent+"=") {
+		return false
+	}
+	return true
 }
 
 func targetMatchesCreateID(target string, c created, d deleteTarget, id string) bool {
@@ -312,14 +473,11 @@ func createMatchesDeleted(in intent.Intent, c created, d deleteTarget, out histo
 	if out.ResourceID == "" {
 		return false
 	}
+	if !parentMatchesDeleted(in, d, out) {
+		return false
+	}
 	if c.arg != "" {
-		if in.Name == "" || in.Name != out.ResourceID {
-			return false
-		}
-		if d.parent != "" || out.Parent != "" {
-			return out.Parent != "" && in.Target == out.Parent
-		}
-		return true
+		return in.Name != "" && in.Name == out.ResourceID
 	}
 	if c.id == "" {
 		return false
@@ -335,18 +493,32 @@ func createMatchesDeleted(in intent.Intent, c created, d deleteTarget, out histo
 
 // recordedCreateIDs looks up the unique unknown-outcome ResourceID recorded in
 // the journal for each open create intent whose ID was not stored on the intent
-// file itself (e.g. a call killed after recordAcceptedVM).
-func (r *Registry) recordedCreateIDs(dir string, pending []intent.Intent) map[string]string {
+// file itself (e.g. a call killed after recordAcceptedVM). It respects the
+// remaining call budget and refuses to infer an ID if the journal is incomplete
+// (err != nil or Skipped > 0).
+func (r *Registry) recordedCreateIDs(ctx context.Context, dir string, pending []intent.Intent) map[string]string {
+	if len(pending) == 0 || ctx.Err() != nil {
+		return nil
+	}
+	readCtx := ctx
+	if left, capped := budgetLeft(ctx); capped {
+		if left <= 0 {
+			return nil
+		}
+		var cancel context.CancelFunc
+		readCtx, cancel = context.WithTimeout(ctx, left)
+		defer cancel()
+	}
 	records := make(map[string]intent.Intent, len(pending))
 	projects := make(map[string]bool, len(pending))
 	for _, in := range pending {
 		records[in.ID] = in
 		projects[projectscope.Canonical(in.ProjectID)] = true
 	}
-	j, err := history.ReadSelected(history.DirOf(dir), r.historyCheck, func(p string) bool {
+	j, err := history.ReadSelectedContext(readCtx, history.DirOf(dir), r.historyCheck, func(p string) bool {
 		return projects[projectscope.Canonical(p)]
 	})
-	if err != nil {
+	if err != nil || j.Skipped > 0 {
 		return nil
 	}
 	ids := make(map[string]string, len(pending))
@@ -368,22 +540,38 @@ func (r *Registry) recordedCreateIDs(dir string, pending []intent.Intent) map[st
 
 func listsCreatedVM(tool string) bool {
 	d, ok := decls[tool]
-	if !ok || d.Created.id != continuedVMArg {
-		return false
+	return ok && d.Created.id == continuedVMArg
+}
+
+// noteIntentProject records a resource's proven canonical project on the active
+// intent receipt when a by-ID tool (such as backup_restore, k8s_add_nodepool,
+// or disk_delete) establishes project membership from the cloud API.
+func noteIntentProject(ctx context.Context, projectID string) {
+	p := projectscope.Canonical(projectID)
+	if p == "" {
+		return
 	}
-	if d.Created.list != "" {
-		return true
+	if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own.hasOpen && own.open.ProjectID == "" {
+		own.open.ProjectID = p
 	}
-	for _, a := range d.IDArgs {
-		if a.name == continuedVMArg {
-			return true
-		}
+}
+
+// recordAcceptedDeployVM persists AcceptedID atomically onto the open deploy
+// intent receipt as soon as the VM ID is known (before state.Write), without
+// duplicating a journal line on normal return.
+func recordAcceptedDeployVM(ctx context.Context, vmID string) error {
+	own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
+	if own == nil || !own.hasOpen || !listsCreatedVM(own.open.Tool) {
+		return nil
 	}
-	return false
+	own.open.AcceptedID = vmID
+	return intent.MarkSent(own.open)
 }
 
 // Record the accepted create against the original call before reporting progress.
-// Keep its input target (such as the image ID) intact for repeat matching.
+// Keep its input target (such as the image ID) intact for repeat matching, and
+// persist AcceptedID directly onto the intent receipt so even SIGKILL before
+// returning leaves a matchable link.
 func recordAcceptedVM(ctx context.Context, vmID string) error {
 	own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
 	if own == nil || !own.hasOpen || !listsCreatedVM(own.open.Tool) {
@@ -396,9 +584,10 @@ func recordAcceptedVM(ctx context.Context, vmID string) error {
 		Name: in.Name, Target: in.Target, StateDir: filepath.Dir(filepath.Dir(in.Dir)),
 		Kind: resourceKind(in.Tool), Outcome: history.Unknown, ResourceID: vmID,
 	}
+	own.open.AcceptedID = vmID
 	// Journal fields have a size limit. Only use this store for standard VM IDs.
 	if projectscope.IsUUID(vmID) && history.Append(history.DirOf(in.Dir), line) == nil {
-		return nil
+		return intent.MarkSent(own.open)
 	}
 	// Preserve the full ID in the sent intent if the journal cannot store it.
 	own.open.Target = continuedVMArg + "=" + vmID
@@ -459,13 +648,39 @@ func makerFingerprint(eng *engine.Engine) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func s3PrincipalFingerprint(accessKey string) string {
+	if accessKey == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("evo-s3-access-key\x00" + accessKey))
+	return hex.EncodeToString(sum[:])
+}
+
 func (r *Registry) matchesRecord(ctx context.Context, in intent.Intent, eng *engine.Engine) bool {
 	var cur *state.Maker
 	if eng != nil {
 		cur = eng.Maker()
 	}
 	if !r.projectBound {
-		return !in.Key.Other(cur) && !in.DifferentMaker(cur, makerFingerprint(eng))
+		if in.Key != nil {
+			if cur == nil || in.Key.Other(cur) || in.DifferentMaker(cur, makerFingerprint(eng)) {
+				return false
+			}
+			if (in.KeyFingerprint != "" || in.Key.ServiceAccountID != "") && !in.SameMaker(cur, makerFingerprint(eng)) {
+				return false
+			}
+		}
+		curProject := callProject(ctx)
+		if curProject == "" && eng != nil {
+			curProject = eng.Config.ProjectID
+		}
+		if in.ProjectID != "" {
+			return curProject != "" && projectscope.Canonical(in.ProjectID) == projectscope.Canonical(curProject)
+		}
+		if _, _, byID := intentTarget(in); !byID && curProject != "" {
+			return false
+		}
+		return true
 	}
 	if target, ok := targetOfCall(ctx, in.Tool); ok && !target.matches(in.Target) {
 		return false
@@ -784,8 +999,18 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 	project := projectOfCall(eng, intent.Intent{Tool: name, Name: resource, Target: target}, args)
 	var cut []intent.Intent
 	for _, in := range ofTool {
-		if (r.projectBound && !r.matchesRecord(ctx, in, eng)) || (!r.projectBound && in.ProjectID != project) {
-			continue
+		if r.projectBound {
+			if !r.matchesRecord(ctx, in, eng) {
+				continue
+			}
+		} else {
+			wantProject := project
+			if wantProject == "" && in.ProjectID != "" && eng != nil {
+				wantProject = eng.Config.ProjectID
+			}
+			if projectscope.Canonical(in.ProjectID) != projectscope.Canonical(wantProject) {
+				continue
+			}
 		}
 		if networkCreate(name) {
 			if !networkTargetsOverlap(name, resource, target, in.Name, in.Target) {
@@ -1056,11 +1281,28 @@ func sameToolNext(tool, answer string) (args map[string]any, ok bool) {
 // resource as the record does — or when its answer does: a held record is
 // named by id (its step's), and a call that names the VM by its name
 // answers with that id («Риск», conclusion 137, У1).
-func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]any, answer string) {
+func answerCreatedID(tool, answer string) string {
+	if _, ok := createdOf(tool); !ok {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(answer), &m) != nil {
+		return ""
+	}
+	return createdID(tool, m)
+}
+
+func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]any, answer string, errFlag ...bool) {
+	isErr := len(errFlag) > 0 && errFlag[0]
 	resource, target := r.named(ctx, name, args)
 	root, ok := r.stateDir()
 	if !ok {
 		return
+	}
+	namelessCreate := isNamelessCreateByID(name)
+	createdAnsID := ""
+	if namelessCreate {
+		createdAnsID = answerCreatedID(name, answer)
 	}
 	var held []intent.Intent
 	for _, in := range r.pendingIn(ctx, root) {
@@ -1073,34 +1315,53 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 		// the call that names the same — another disk of the same copy
 		// is another operation («Риск», conclusion 176, У4).
 		if (in.Name == resource && in.Target == target && (resource != "" || target != "")) ||
-			(in.Name == "" && answerNames(answer, in.Target)) {
+			(in.Name == "" && answerNames(answer, in.Target)) ||
+			(namelessCreate && in.Name == "" && in.Target == target && in.AcceptedID != "" && in.AcceptedID == createdAnsID) {
 			held = append(held, in)
 		}
 	}
 	if len(held) == 0 || answerOutcomeUnknown(answer) || answerStatus(answer) == "confirmation_required" ||
-		refusedTheCall[answerReason(answer)] {
+		refusedTheCall[answerReason(answer)] || (isErr && answerReason(answer) == "") {
 		return
 	}
 	if _, goesOn := sameToolNext(name, answer); goesOn {
 		return
 	}
 	eng, _ := r.engineOfProjectCall(ctx, args)
-	out := historyOutcome(name, args, answer)
+	out := historyOutcome(name, args, answer, isErr)
 	dir := intent.Dir(root)
+	var cur *state.Maker
+	if eng != nil {
+		cur = eng.Maker()
+	}
+	fp := makerFingerprint(eng)
 	for _, in := range held {
-		if r.matchesRecord(ctx, in, eng) {
-			intent.Close(in, out)
-			done := in
-			done.ProjectID = firstNonEmptyStr(in.ProjectID, callProject(ctx))
-			if eng != nil {
-				done.Key = eng.Maker()
-				done.KeyFingerprint = makerFingerprint(eng)
-			}
-			if !answerRulesOnlyDestroy(answer) {
-				r.settleCreatedByDelete(dir, done, args, out, eng)
-			}
-			forgetPending(ctx)
+		if !r.matchesRecord(ctx, in, eng) {
+			continue
 		}
+		if in.Key != nil && !in.SameMaker(cur, fp) {
+			continue
+		}
+		done := in
+		done.ProjectID = firstNonEmptyStr(in.ProjectID, callProject(ctx))
+		if done.ProjectID == "" && eng != nil {
+			done.ProjectID = eng.Config.ProjectID
+		}
+		if eng != nil {
+			done.Key = cur
+			done.KeyFingerprint = fp
+		}
+		if c, isCreate := createdOf(name); isCreate && c.id != "" && out.ResourceID != "" {
+			done.AcceptedID = out.ResourceID
+		}
+		intent.Close(in, out)
+		if !answerRulesOnlyDestroy(answer) {
+			r.settleCreatedByDelete(ctx, dir, done, args, out, eng)
+		}
+		if isNamelessCreateByID(name) {
+			r.settleCall(ctx, dir, done, settledOf(out))
+		}
+		forgetPending(ctx)
 	}
 }
 
@@ -1304,6 +1565,10 @@ const apiRefusedField = "_api_refused"
 
 const rulesOnlyDestroyField = "_rules_only_destroy"
 
+const floatingIPRetainedField = "_floating_ip_retained"
+
+const s3VersionIDField = "_s3_version_id"
+
 func answerRulesOnlyDestroy(answer string) bool {
 	if !strings.Contains(answer, `"`+rulesOnlyDestroyField+`"`) {
 		return false
@@ -1312,6 +1577,30 @@ func answerRulesOnlyDestroy(answer string) bool {
 		RulesOnly bool `json:"_rules_only_destroy"`
 	}
 	return json.Unmarshal([]byte(answer), &result) == nil && result.RulesOnly
+}
+
+func answerDeletedVM(answer string) string {
+	var result struct {
+		DeletedVM string `json:"deleted_vm"`
+		VMID      string `json:"vm_id"`
+	}
+	if json.Unmarshal([]byte(answer), &result) != nil {
+		return ""
+	}
+	return firstNonEmptyStr(result.DeletedVM, result.VMID)
+}
+
+func answerS3VersionID(answer string) string {
+	if !strings.Contains(answer, `"`+s3VersionIDField+`"`) {
+		return ""
+	}
+	var result struct {
+		VersionID string `json:"_s3_version_id"`
+	}
+	if json.Unmarshal([]byte(answer), &result) != nil {
+		return ""
+	}
+	return result.VersionID
 }
 
 func answerOutcomeUnknown(answer string) bool {
@@ -1343,7 +1632,11 @@ func answerHTTPStatus(answer string) int {
 // record's, not the caller's — the answer stays the same whichever 4xx
 // the platform gave (CMP-7).
 func withoutAPIStatus(answer string) string {
-	if !strings.Contains(answer, `"`+apiStatusField+`"`) && !strings.Contains(answer, `"`+apiRefusedField+`"`) && !strings.Contains(answer, `"`+rulesOnlyDestroyField+`"`) {
+	if !strings.Contains(answer, `"`+apiStatusField+`"`) &&
+		!strings.Contains(answer, `"`+apiRefusedField+`"`) &&
+		!strings.Contains(answer, `"`+rulesOnlyDestroyField+`"`) &&
+		!strings.Contains(answer, `"`+floatingIPRetainedField+`"`) &&
+		!strings.Contains(answer, `"`+s3VersionIDField+`"`) {
 		return answer
 	}
 	var m map[string]any
@@ -1353,6 +1646,8 @@ func withoutAPIStatus(answer string) string {
 	delete(m, apiStatusField)
 	delete(m, apiRefusedField)
 	delete(m, rulesOnlyDestroyField)
+	delete(m, floatingIPRetainedField)
+	delete(m, s3VersionIDField)
 	return toJSON(m)
 }
 

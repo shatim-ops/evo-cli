@@ -899,6 +899,9 @@ func (s *Registry) planDnsRecordCreate(ctx context.Context, args map[string]any)
 	if err != nil {
 		return nil, err
 	}
+	if z.client != nil && z.client.ProjectID() != "" {
+		noteIntentProject(ctx, z.client.ProjectID())
+	}
 	name, err = relativeDNSName(name, z.domain)
 	if err != nil {
 		return nil, err

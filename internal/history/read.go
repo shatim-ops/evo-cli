@@ -6,6 +6,7 @@ package history
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -69,6 +70,18 @@ func ReadAll(dir string, check Check) (Journal, error) {
 // malformed records with an identifiable owner. Anything that cannot be
 // attributed still counts as skipped, so a caller can decline to infer ownership.
 func ReadSelected(dir string, check Check, project func(string) bool) (Journal, error) {
+	return ReadSelectedContext(nil, dir, check, project)
+}
+
+// ReadSelectedContext behaves like ReadSelected and stops early if ctx is
+// cancelled or its deadline expires, returning the context error so callers do
+// not mistake a partial scan for a complete journal.
+func ReadSelectedContext(ctx context.Context, dir string, check Check, project func(string) bool) (Journal, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return Journal{}, err
+		}
+	}
 	info, err := os.Stat(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -94,6 +107,11 @@ func ReadSelected(dir string, check Check, project func(string) bool) (Journal, 
 	j := Journal{taken: map[string]bool{}, skipped: map[string]bool{}}
 	retired := RetiredThrough(dir)
 	for _, name := range names {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return Journal{}, err
+			}
+		}
 		data, err := config.ReadFileNoFollow(filepath.Join(dir, name))
 		if err != nil {
 			if !os.IsNotExist(err) {
@@ -101,7 +119,9 @@ func ReadSelected(dir string, check Check, project func(string) bool) (Journal, 
 			}
 			continue
 		}
-		j.read(data, fileCheck(name, retired, check), project)
+		if err := j.readContext(ctx, data, fileCheck(name, retired, check), project); err != nil {
+			return Journal{}, err
+		}
 	}
 	return j, nil
 }
@@ -150,7 +170,16 @@ func fileCheck(name, retired string, check Check) Check {
 
 // read adds the lines of the file data.
 func (j *Journal) read(data []byte, check Check, project func(string) bool) {
-	for _, raw := range lines(data) {
+	_ = j.readContext(nil, data, check, project)
+}
+
+func (j *Journal) readContext(ctx context.Context, data []byte, check Check, project func(string) bool) error {
+	for i, raw := range lines(data) {
+		if ctx != nil && i&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if j.taken[string(raw)] {
 			continue
 		}
@@ -178,6 +207,10 @@ func (j *Journal) read(data []byte, check Check, project func(string) bool) {
 		j.taken[string(raw)] = true
 		j.Lines = append(j.Lines, l)
 	}
+	if ctx != nil {
+		return ctx.Err()
+	}
+	return nil
 }
 
 // parse is the line raw as a reader takes it, and whether it is one of

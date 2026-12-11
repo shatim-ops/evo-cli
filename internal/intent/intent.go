@@ -106,6 +106,13 @@ type Intent struct {
 	Key *state.Maker `json:"key,omitempty"`
 	// KeyFingerprint identifies a raw access key for local recovery when no service account ID is available.
 	KeyFingerprint string `json:"key_fingerprint,omitempty"`
+	// S3Endpoint and S3Principal identify the canonical Object Storage endpoint
+	// and a non-secret hash of the S3 access key for S3 tool receipts.
+	S3Endpoint  string `json:"s3_endpoint,omitempty"`
+	S3Principal string `json:"s3_principal,omitempty"`
+	// S3VersionID records the object version returned by a versioned S3 upload,
+	// so an unversioned delete (or delete marker) does not settle that version.
+	S3VersionID string `json:"s3_version_id,omitempty"`
 	// Evidence retained when a network create was accepted but its progress
 	// receipt could not be saved or the call was interrupted after acceptance.
 	AcceptedID        string `json:"accepted_id,omitempty"`
@@ -655,25 +662,34 @@ func (in Intent) snapshotOwner(file string) (Intent, error) {
 // When sameProject is set, cleanup requires an admitted project and a known
 // matching key. A nil predicate preserves unrestricted settlement.
 func Settle(dir string, done Intent, out history.Outcome, sameProject func(string) bool) (kept []Intent) {
-	return SettleWithIDs(dir, done, out, sameProject, nil)
+	return SettleWithIDs(dir, done, out, sameProject, false, nil)
 }
 
-// SettleWithIDs behaves like Settle and may resolve a legacy nameless record's
+// SettleWithIDs behaves like Settle and may resolve a legacy create record's
 // resource ID via acceptedID when AcceptedID was not stored on the intent file.
-func SettleWithIDs(dir string, done Intent, out history.Outcome, sameProject func(string) bool, acceptedID func(Intent) string) (kept []Intent) {
-	namelessByID := done.Name == "" && done.Target == ""
+// When requireByID is true (e.g. a nameless create that may carry input-only
+// targets such as image_id), settlement requires a terminal non-error outcome,
+// a matching AcceptedID, and a positive SameMaker match.
+func SettleWithIDs(dir string, done Intent, out history.Outcome, sameProject func(string) bool, requireByID bool, acceptedID func(Intent) string) (kept []Intent) {
+	namelessByID := requireByID || (done.Name == "" && done.Target == "")
 	if out.CleanupPending || (namelessByID && done.AcceptedID == "") {
 		return nil
 	}
-	// A nameless create (such as deploy) may settle an earlier record only on a
-	// confirmed non-error outcome, never on a failure that still echoed vm_id
-	// (e.g. COMPOSE_FAILED classified as Unknown).
-	if namelessByID && (out.Reason != "" || (out.Result != history.Found && out.Result != history.Changed && out.Result != history.Created)) {
+	// A nameless create (such as deploy, with or without --image-id) or any
+	// create carrying an AcceptedID may settle an earlier record only on a
+	// confirmed terminal non-error outcome, never on a failure (e.g.
+	// COMPOSE_FAILED) or an in-progress update.
+	if (namelessByID || done.AcceptedID != "") && (out.Reason != "" || (out.Result != history.Found && out.Result != history.Changed && out.Result != history.Created)) {
 		return nil
 	}
 	for _, in := range PendingFor(dir, sameProject) {
 		if in.ID == done.ID || in.Tool != done.Tool || (sameProject == nil && in.ProjectID != done.ProjectID) {
 			continue
+		}
+		if in.S3Endpoint != "" || done.S3Endpoint != "" || in.S3Principal != "" || done.S3Principal != "" {
+			if in.S3Endpoint == "" || in.S3Endpoint != done.S3Endpoint || in.S3Principal == "" || in.S3Principal != done.S3Principal {
+				continue
+			}
 		}
 		if namelessByID {
 			inID := in.AcceptedID
@@ -697,14 +713,16 @@ func SettleWithIDs(dir string, done Intent, out history.Outcome, sameProject fun
 				continue
 			}
 			// A tool that names no resource in its arguments (such as deploy)
-			// settles only an earlier identical call without a distinct target.
-			if namelessByID && (in.Name != "" || in.Target != "") {
+			// settles only an earlier identical call without a distinct target
+			// (allowing the recordAcceptedVM fallback target vm_id=<AcceptedID>).
+			gotTargetID, isVMTarget := strings.CutPrefix(in.Target, "vm_id=")
+			if namelessByID && done.Target == "" && (in.Name != "" || (in.Target != "" && !(isVMTarget && gotTargetID == done.AcceptedID))) {
 				continue
 			}
 		} else if namelessByID || in.Name != done.Name || in.Target != done.Target {
 			continue
 		}
-		if in.Key.Other(done.Key) || in.DifferentMaker(done.Key, done.KeyFingerprint) || (sameProject != nil && !in.SameMaker(done.Key, done.KeyFingerprint)) {
+		if in.Key.Other(done.Key) || in.DifferentMaker(done.Key, done.KeyFingerprint) || ((sameProject != nil || namelessByID) && !in.SameMaker(done.Key, done.KeyFingerprint)) {
 			kept = append(kept, in)
 			continue
 		}

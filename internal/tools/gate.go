@@ -109,7 +109,7 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 		// The engine asks at its own gate: the intent is written on the
 		// yes, before the engine writes anything (Caller.ask); a call with
 		// confirmed has it from intended already.
-		var end func(string)
+		var end func(string, ...bool)
 		prev := c.consent
 		c.consent = func(p *confirm.Preview) error {
 			if confirmed, _ := args["confirmed"].(bool); end != nil || confirmed {
@@ -132,7 +132,9 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 		defer func() { c.consent = prev }()
 		text, isErr := live(c)
 		if end != nil {
-			end(text)
+			end(text, isErr)
+		} else if !isErr && !c.DryRun {
+			r.settleUnchangedDeploy(ctx, name, args, text)
 		}
 		return text, isErr
 	}
@@ -214,7 +216,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		}
 		if !confirmed || !NeedsConsent(t, args) {
 			text, isErr := next(ctx, args)
-			r.settleHeld(ctx, t.Name, args, text)
+			r.settleHeld(ctx, t.Name, args, text, isErr)
 			if !guarded {
 				text = r.questionNamesTheCut(ctx, t.Name, args, text)
 			}
@@ -254,9 +256,9 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		// record would take the place of the first and move the start
 		// the limit of the repeats counts from («Риск», conclusion 177,
 		// У7).
-		var end func(string)
+		var end func(string, ...bool)
 		if held, goesOn := r.goesOn(ctx, t.Name, args); goesOn {
-			end = func(answer string) { cutSendOf(ctx, held, answer) }
+			end = func(answer string, _ ...bool) { cutSendOf(ctx, held, answer) }
 		} else {
 			var err error
 			if end, err = r.beginIntent(ctx, t.Name, args); err != nil {
@@ -271,7 +273,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		defer func() {
 			if !returned {
 				end(toJSON(map[string]any{"status": "error", "reason": clierrors.ReasonInterrupted,
-					"error": i18n.T("the call stopped before it returned", "вызов остановился, не вернувшись")}))
+					"error": i18n.T("the call stopped before it returned", "вызов остановился, не вернувшись")}), true)
 			}
 		}()
 		text, isErr := next(ctx, args)
@@ -282,10 +284,10 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		if err := httpretry.WriteRefused(ctx); err != nil {
 			text, isErr = errResult(r.intentWriteError(t.Name, err)), true
 		}
-		end(text)
+		end(text, isErr)
 		// A held record the call names by another argument than its step
 		// (a name, where the record has the id).
-		r.settleHeld(ctx, t.Name, args, text)
+		r.settleHeld(ctx, t.Name, args, text, isErr)
 		return r.namedKept(ctx, t.Name, args, text), isErr
 	}
 }
