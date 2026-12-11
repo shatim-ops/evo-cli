@@ -138,6 +138,9 @@ type imageCardAnswer struct {
 		DisplayName string `json:"display_name"`
 		Description string `json:"description"`
 		Type        string `json:"type"`
+		OS          string `json:"os"`
+		Status      string `json:"status"`
+		CreatedTime string `json:"created_time"`
 		MinCPU      int    `json:"min_cpu"`
 		MinRAM      int    `json:"min_ram"`
 		MinDisk     int    `json:"min_disk"`
@@ -199,6 +202,15 @@ func renderImageCard(p *output.Printer, w io.Writer, text string) error {
 		{i18n.T("Type", "Тип"), img.Type},
 		{"UUID", img.ID},
 	}
+	if img.OS != "" {
+		lines = append(lines, cardLine{i18n.T("OS", "ОС"), img.OS})
+	}
+	if img.Status != "" {
+		lines = append(lines, cardLine{i18n.T("Status", "Статус"), img.Status})
+	}
+	if img.CreatedTime != "" {
+		lines = append(lines, cardLine{i18n.T("Created", "Создан"), img.CreatedTime})
+	}
 	if d := strings.TrimSpace(img.Description); d != "" {
 		lines = append(lines, cardLine{i18n.T("Description", "Описание"), clip(d, 200)})
 	}
@@ -255,15 +267,32 @@ func renderImageCard(p *output.Printer, w io.Writer, text string) error {
 		fmt.Fprintln(w, i18n.T("Fields at VM creation: none.", "Поля при создании ВМ: нет."))
 	} else {
 		fmt.Fprintln(w, i18n.T("Fields at VM creation:", "Поля при создании ВМ:"))
+		hasGroup := false
+		for _, f := range a.Fields {
+			if f.Group != "" {
+				hasGroup = true
+				break
+			}
+		}
 		rows := make([][]string, 0, len(a.Fields))
 		for _, f := range a.Fields {
 			req := ""
 			if f.Required {
 				req = i18n.T("yes", "да")
 			}
-			rows = append(rows, []string{"  " + f.Name, f.FieldType, req, fieldFiller(f)})
+			row := []string{"  " + f.Name, f.FieldType, req}
+			if hasGroup {
+				row = append(row, f.Group)
+			}
+			row = append(row, fieldFiller(f))
+			rows = append(rows, row)
 		}
-		p.Table([]string{"  " + i18n.T("FIELD", "ПОЛЕ"), i18n.T("TYPE", "ТИП"), i18n.T("REQUIRED", "ОБЯЗАТЕЛЬНОЕ"), i18n.T("FILLED BY", "КТО ЗАПОЛНЯЕТ")}, rows)
+		headers := []string{"  " + i18n.T("FIELD", "ПОЛЕ"), i18n.T("TYPE", "ТИП"), i18n.T("REQUIRED", "ОБЯЗАТЕЛЬНОЕ")}
+		if hasGroup {
+			headers = append(headers, i18n.T("GROUP", "ГРУППА"))
+		}
+		headers = append(headers, i18n.T("FILLED BY", "КТО ЗАПОЛНЯЕТ"))
+		p.Table(headers, rows)
 	}
 	meta := ""
 	if len(a.FieldsRequired) > 0 {

@@ -64,7 +64,7 @@
     "id_args": [
       "backup_id why=\"\" target=false ids=false kind={what:\"backup\" byName:false list:\"backup_list\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[id name description tags resource_name source protection_plan created_at type] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[id name description state tags resource_id resource_type resource_name source protection_plan created_at last_restore_time type] whole:false own:[] workload:false deep:false}"
   },
   "backup_list": {
     "project": true,
@@ -543,7 +543,7 @@
     "id_args": [
       "nodepool_id why=\"\" target=false ids=false kind={what:\"node pool\" byName:false list:\"k8s_nodepools\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[id cluster_id name cluster_name labels taints flavor version zone upgrade_info upgrade_versions] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[id cluster_id name cluster_name status labels taints flavor disk_type nodes_subnet_id security_group_id version upgrade_info upgrade_versions zone] whole:false own:[] workload:false deep:false}"
   },
   "k8s_nodepool_scale": {
     "destructive": true,
@@ -1214,7 +1214,7 @@
     "id_args": [
       "vm_id why=\"\" target=false ids=true kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[id name interfaces security_groups checks not_checked exposure image flavor_id flavor_name] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[id name state private_ip public_ip interfaces security_groups checks not_checked exposure image flavor_id flavor_name] whole:false own:[] workload:false deep:false}"
   },
   "vm_list": {
     "project": true,

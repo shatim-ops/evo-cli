@@ -318,7 +318,8 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 					}
 					id = vm.ID
 				}
-				if t.Name == "vpc_route_create" && a.name == "next_hop_vm_id" && !looksUUID(id) {
+				if ((t.Name == "vpc_route_create" && a.name == "next_hop_vm_id") ||
+					((t.Name == "tg_create" || t.Name == "backup_create") && a.kind == kindVM && strings.TrimSpace(id) != "")) && !isUUID(id) {
 					return errResult(notInProject(a.kind, id)), true
 				}
 				if err := c.checkArgument(ctx, t.Name, a, id); err != nil {
@@ -393,6 +394,11 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 // DNS has project-scoped zone lists. Check only allowed collections, and
 // propagate an incomplete read rather than treating it as proof of absence.
 func (c *ownerCall) checkArgument(ctx context.Context, tool string, a idArg, id string) error {
+	if tool == "vm_get" && a.kind == kindVM && !isUUID(id) {
+		// vm_get validated the selector in checkVMGetArgs and resolves any
+		// non-UUID as a VM name within the call's project (handleVMGet).
+		return nil
+	}
 	if tool != "dns_record_create" || a.kind != kindDNSZone || !c.r.projects.Bound() {
 		return a.kind.check(ctx, c, a.kind, id)
 	}

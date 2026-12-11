@@ -724,7 +724,7 @@ var parityAnswers = map[string]string{
 	"GET nlb.api.cloud.ru/v2/networkLoadBalancers/{id}": parityObject,
 	"GET nlb.api.cloud.ru/v2/targetGroups":              `{"target_groups":[{"id":"` + parityVM + `","name":"tg-old","status":"ACTIVE","vpc_id":"` + parityVM + `"}]}`,
 	"GET nlb.api.cloud.ru/v2/targetGroups/{id}":         parityObject,
-	"GET organization.api.cloud.ru/v2/consumption":      `{"consumptions":[{"servname":"Compute","resource_name":"VM","amount":300,"amount_nds":360}]}`,
+	"GET organization.api.cloud.ru/v2/consumption":      `{"consumptions":[{"servname":"Compute","resource_name":"VM","amount":197,"amount_nds":236.4},{"servname":"Storage","resource_name":"Disk","amount":103,"amount_nds":123.6}]}`,
 	"GET organization.api.cloud.ru/v3/projects":         `{"projects":[{"id":"` + pvProject + `","name":"prod","status":"ACTIVE"}]}`,
 	"GET organization.api.cloud.ru/v3/quotas/usages":    `{"usages":[{"resource_type_code":"vm_count","individual_limit":10,"individual_usage":1}]}`,
 	"GET secretmanager.api.cloud.ru/v2/secret":          `{"secrets":[{"id":"` + parityVM + `","name":"old","path":"app/old","description":"service secret"}]}`,

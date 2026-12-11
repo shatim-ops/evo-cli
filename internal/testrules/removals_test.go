@@ -35,6 +35,7 @@ var removals = map[string]directWrite{
 	"internal/tools/made_repeat.go\tforgetMadeOf":                  {1, "a file of made/ whose name has the form madeKey makes (madeName), not a symlink: no path read from a file"},
 	"internal/deployplan/store.go\tDelete":                         {1, "the plan id is checked by validPlanID (the form newPlanID makes) before the join"},
 	"internal/intent/intent.go\tremove":                            {1, "Close and Settle: the id is a record file's name, checked against begin's form (recordPath); never the content's"},
+	"internal/intent/manual.go\tManualSnapshot.Apply":              {1, "the private staging directory os.MkdirTemp made in this call under the verified decision directory"},
 	"internal/history/prune.go\tPrune":                             {2, "a file of a day of the journal: a name of the directory's listing that matches evo's form (fileForm, a date), never a line's content; the mark of a pruning put off (deferredName), a constant"},
 	"internal/kubetools/kubetools.go\trun":                         {1, "the temporary file os.CreateTemp made in this call"},
 	"internal/state/state.go\tWrite":                               {2, "the temporary file os.CreateTemp made in this call"},

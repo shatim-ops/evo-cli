@@ -541,7 +541,7 @@ func (r *Registry) uncheckedTool(t Tool, h Handler) {
 			return inner(ctx, args)
 		}
 	}
-	r.unchecked[t.Name] = checkedCreateName(t.Name, next)
+	r.unchecked[t.Name] = checkedVMGetSelector(t.Name, checkedCreateName(t.Name, next))
 }
 
 // Some handlers return errResult(ctx.Err()) when the caller's deadline

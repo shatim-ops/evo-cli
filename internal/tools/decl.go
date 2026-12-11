@@ -261,7 +261,7 @@ var decls = map[string]Decl{
 	// Compute.
 	// The names of the VM, its interfaces, groups, subnets and the rules
 	// of the groups, as the cloud names them («Риск», conclusion 209, У5).
-	"vm_get": {Group: "vm", RequiredOneOf: [][]string{{"vm_id", "name"}}, ExclusiveFlags: []string{"light", "diagnose"}, IDArgs: []idArg{{name: "vm_id", kind: kindVM, ids: vmReadRefs}}, Untrusted: untrustedAnswer{fields: []string{"id", "name", "interfaces", "security_groups", "checks", "not_checked", "exposure", "image", "flavor_id", "flavor_name"}}},
+	"vm_get": {Group: "vm", RequiredOneOf: [][]string{{"vm_id", "name"}}, ExclusiveFlags: []string{"light", "diagnose"}, IDArgs: []idArg{{name: "vm_id", kind: kindVM, ids: vmReadRefs}}, Untrusted: untrustedAnswer{fields: []string{"id", "name", "state", "private_ip", "public_ip", "interfaces", "security_groups", "checks", "not_checked", "exposure", "image", "flavor_id", "flavor_name"}}},
 	// A read: no consent, on --read-only too. The name of the VM is the
 	// cloud's, and where and note quote it (brief vm-console.md, §4, У3).
 	"vm_console": {Group: "vm", RequiredOneOf: [][]string{{"vm_id", "name"}}, IDArgs: []idArg{{name: "vm_id", kind: kindVM, ids: vmReadRefs}}, Untrusted: untrustedAnswer{fields: []string{"name", "where", "note"}}},
@@ -345,7 +345,7 @@ var decls = map[string]Decl{
 	"k8s_nodepools": {IDArgs: []idArg{{name: "cluster_id", kind: kindK8s}}},
 	// The name of a node pool and the labels and taints of its nodes:
 	// anyone with access to the project writes them.
-	"k8s_nodepool_get": {IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool}}, Untrusted: untrustedAnswer{fields: []string{"id", "cluster_id", "name", "cluster_name", "labels", "taints", "flavor", "version", "zone", "upgrade_info", "upgrade_versions"}}},
+	"k8s_nodepool_get": {IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool}}, Untrusted: untrustedAnswer{fields: []string{"id", "cluster_id", "name", "cluster_name", "status", "labels", "taints", "flavor", "disk_type", "nodes_subnet_id", "security_group_id", "version", "upgrade_info", "upgrade_versions", "zone"}}},
 	// A scale down deletes nodes with the data on their disks; the hint is
 	// the tool's, not the call's, so a scale up asks too (D99; conclusion
 	// 112 of «Риск»).
@@ -376,7 +376,7 @@ var decls = map[string]Decl{
 	// A backup and its source, as anyone with access to the project names
 	// them (docs/internal/briefs/backups.md).
 	// The plan of a backup by its name too (FB19I-21).
-	"backup_get": {IDArgs: []idArg{{name: "backup_id", kind: kindBackup}}, Untrusted: untrustedAnswer{fields: []string{"id", "name", "description", "tags", "resource_name", "source", "protection_plan", "created_at", "type"}}},
+	"backup_get": {IDArgs: []idArg{{name: "backup_id", kind: kindBackup}}, Untrusted: untrustedAnswer{fields: []string{"id", "name", "description", "state", "tags", "resource_id", "resource_type", "resource_name", "source", "protection_plan", "created_at", "last_restore_time", "type"}}},
 	// The names of the backup and of its source, in the preview and the
 	// answer (the audit of #1544, С1).
 	"backup_create": {Project: true, RequiredOneOf: [][]string{{"vm_id", "disk_id"}}, Created: created{id: "backup_id", list: "backup_list", field: "backups", delete: "backup_delete", read: "backup_get"}, CreateName: createName{args: []string{"name"}, rule: "provision.ValidName: the compute name pattern"}, IDArgs: []idArg{{name: "vm_id", kind: kindVM}, {name: "disk_id", kind: kindDisk}}, Untrusted: untrustedAnswer{fields: []string{"preview", "will_create", "backup", "name"}}},

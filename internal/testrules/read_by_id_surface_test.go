@@ -39,47 +39,7 @@ import (
 // Each entry identifies one observed failure. Argument cases include the
 // reason and HTTP count; output cases name the leaf by its JSON pointer.
 // The list only shrinks. Closes by 1.10.
-var legacyReadCardGaps = map[string]string{
-	"ar_get/arguments/id/blank":                    "NOT_FOUND, HTTP calls=1",
-	"ar_get/arguments/id/malformed":                "NOT_FOUND, HTTP calls=1",
-	"backup_get/arguments/backup_id/blank":         "NOT_FOUND, HTTP calls=1",
-	"ca_get/arguments/name/blank":                  "NOT_FOUND, HTTP calls=1",
-	"cert_get/arguments/id/blank":                  "NOT_FOUND, HTTP calls=1",
-	"cert_get/arguments/id/malformed":              "NOT_FOUND, HTTP calls=1",
-	"dns_record_get/arguments/record_id/blank":     "NOT_FOUND, HTTP calls=2",
-	"dns_record_get/arguments/record_id/malformed": "NOT_FOUND, HTTP calls=2",
-	"dns_zone_get/arguments/id/blank":              "NOT_FOUND, HTTP calls=1",
-	"dns_zone_get/arguments/id/malformed":          "NOT_FOUND, HTTP calls=1",
-	"image_get/arguments/image_id/malformed":       "NOT_FOUND, HTTP calls=1",
-	"k8s_get/arguments/cluster_id/blank":           "NOT_FOUND, HTTP calls=1",
-	"k8s_get/arguments/cluster_id/malformed":       "NOT_FOUND, HTTP calls=1",
-	"k8s_nodepool_get/arguments/nodepool_id/blank": "NOT_FOUND, HTTP calls=1",
-	"kafka_get/arguments/cluster_id/blank":         "NOT_FOUND, HTTP calls=1",
-	"lb_get/arguments/id/blank":                    "NOT_FOUND, HTTP calls=1",
-	"lb_get/arguments/id/malformed":                "NOT_FOUND, HTTP calls=1",
-	"redis_get/arguments/cluster_id/blank":         "NOT_FOUND, HTTP calls=1",
-	"secret_get/arguments/path/blank":              "NOT_FOUND, HTTP calls=1",
-	"tg_get/arguments/id/blank":                    "NOT_FOUND, HTTP calls=1",
-	"tg_get/arguments/id/malformed":                "NOT_FOUND, HTTP calls=1",
-	"vm_get/arguments/vm_id/malformed":             "VM_NOT_FOUND, HTTP calls=1",
-	"vpc_get/arguments/id/blank":                   "NOT_FOUND, HTTP calls=1",
-
-	"backup_get/output/untrusted/last_restore_time":       "unmarked cloud text",
-	"backup_get/output/untrusted/resource_id":             "unmarked cloud text",
-	"backup_get/output/untrusted/resource_type":           "unmarked cloud text",
-	"backup_get/output/untrusted/state":                   "unmarked cloud text",
-	"k8s_nodepool_get/output/untrusted/disk_type":         "unmarked cloud text",
-	"k8s_nodepool_get/output/untrusted/nodes_subnet_id":   "unmarked cloud text",
-	"k8s_nodepool_get/output/untrusted/security_group_id": "unmarked cloud text",
-	"k8s_nodepool_get/output/untrusted/status":            "unmarked cloud text",
-	"vm_get/output/untrusted/private_ip":                  "unmarked cloud text",
-	"vm_get/output/untrusted/public_ip":                   "unmarked cloud text",
-	"vm_get/output/untrusted/state":                       "unmarked cloud text",
-
-	"image_get/output/human/image/os":           "missing from human output",
-	"image_get/output/human/image/status":       "missing from human output",
-	"image_get/output/human/image/created_time": "missing from human output",
-}
+var legacyReadCardGaps = map[string]string{}
 
 type readCardGaps map[string]string
 
@@ -334,11 +294,16 @@ func checkReadCardArguments(t *testing.T, tool tools.Tool, known readCardGaps) {
 				args[arg] = 123
 				check("non-string")
 				// A name, path or object key can contain punctuation. A new ID
-				// selector and any declared UUID must refuse a malformed ID.
+				// selector and any declared UUID must refuse a malformed ID,
+				// including a UUID-shaped string with non-hex characters (D133).
 				id := arg == "id" || strings.HasSuffix(arg, "_id")
 				if property["format"] == "uuid" || id || (card.Name == "s3_get" && arg == "bucket") {
 					args[arg] = "not-a-valid-id!@#"
 					check("malformed")
+				}
+				if property["format"] == "uuid" || id {
+					args[arg] = "00000000-0000-0000-0000-00000000000Z"
+					check("malformed-uuid")
 				}
 				// Spaces can be the entire S3 object key.
 				if property["type"] == "string" && !(card.Name == "s3_get" && arg == "key") {
@@ -483,6 +448,7 @@ const (
 	readFlavorID      = "00000000-0000-4000-8000-000000000082"
 	readPartialDiskID = "00000000-0000-4000-8000-000000000088"
 	readInterfaceID   = "00000000-0000-4000-8000-00000000008a"
+	readClusterID     = "00000000-0000-4000-8000-00000000008b"
 )
 
 type readCardTransport struct{ responses io.Writer }
@@ -553,9 +519,11 @@ func (f readCardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			`"state":"created","type":"full","created_at":"2026-11-12T10:00:00Z","last_restore_time":"2026-11-13T10:00:00Z",` +
 			`"resource":{"resource_type":"disk","resource_id":"00000000-0000-4000-8000-000000000086","resource_exists":true,"resource_state":{"name":"card-probe-source","size":37}}}`
 	case p == "/v3/nodePools/"+readCardID:
-		body = `{"id":"` + readCloudID + `","name":"card-probe-name","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING",` +
+		body = `{"id":"` + readCloudID + `","clusterId":"` + readClusterID + `","name":"card-probe-name","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING",` +
 			`"networkConfiguration":{"nodesSubnetId":"00000000-0000-4000-8000-000000000087","securityGroupId":"00000000-0000-4000-8000-000000000088"},` +
 			`"versionUpgrade":{"availableVersions":["v1.32.1"]},"machineConfiguration":{"disk":{"typeName":"SSD","size":97},"flavor":{"name":"card-probe-flavor","cpu":13,"ram":37}}}`
+	case p == "/v3/clusters/"+readClusterID:
+		body = `{"id":"` + readClusterID + `","name":"card-probe-cluster"}`
 	case p == "/v2/secret/card/path":
 		body = `{"secret":` + card + `}`
 	case p == "/v2/containers/card-app":
@@ -766,6 +734,15 @@ func checkReadCardOutput(t *testing.T, tool tools.Tool, known readCardGaps) {
 	}
 
 	marked, _ := answer["_untrusted"].([]any)
+	mcpMarked, _ := mcp["_untrusted"].([]any)
+	if tool.Name == "k8s_nodepool_get" {
+		if answer["cluster_id"] != readClusterID || mcp["cluster_id"] != readClusterID {
+			t.Errorf("%s: cluster_id CLI=%v MCP=%v, want %s", tool.Name, answer["cluster_id"], mcp["cluster_id"], readClusterID)
+		}
+		if !slices.Contains(marked, any("cluster_id")) || !slices.Contains(mcpMarked, any("cluster_id")) {
+			t.Errorf("%s: cluster_id missing from _untrusted (CLI=%v MCP=%v)", tool.Name, marked, mcpMarked)
+		}
+	}
 	cloud := readCardCloudStrings(t, dir)
 	rows := map[string]string{}
 	for line := range strings.SplitSeq(human, "\n") {
