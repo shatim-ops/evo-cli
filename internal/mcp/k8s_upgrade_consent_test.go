@@ -387,8 +387,8 @@ func TestMCPHTTP_StatelessK8sUpgradeGuidesSessionHeader(t *testing.T) {
 	}
 }
 
-// Additional finding 2 (LOW): HTTP MCP response on local receipt disk failure
-// must NOT disclose the server's absolute home directory path.
+// Local receipt disk failure on the HTTP MCP surface must NOT disclose the
+// server's absolute home directory path.
 func TestMCPHTTP_K8sUpgradeReceiptDiskErrorDoesNotLeakHomePath(t *testing.T) {
 	const homeSentinel = "HTTP-HOME-SENTINEL-2927"
 	root := t.TempDir() + "/" + homeSentinel

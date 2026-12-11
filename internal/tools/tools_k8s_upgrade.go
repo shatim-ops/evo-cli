@@ -542,9 +542,8 @@ func verifyK8sUpgradeOpForAttempt(op *mk8s.Operation, wantOpID, wantResourceID s
 		t, err := time.Parse(time.RFC3339Nano, opCreatedStr)
 		if err != nil {
 			return clierrors.New(clierrors.CodeConfigInvalid,
-				i18n.Tf("operation %s has an invalid creation timestamp",
-					"у операции %s некорректная метка времени создания",
-					quoteCloud(wantOpID)),
+				i18n.T("operation has an invalid creation timestamp",
+					"у операции некорректная метка времени создания"),
 				i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
 		}
 		opCreated = t
@@ -556,9 +555,8 @@ func verifyK8sUpgradeOpForAttempt(op *mk8s.Operation, wantOpID, wantResourceID s
 		t, err := time.Parse(time.RFC3339Nano, opUpdatedStr)
 		if err != nil {
 			return clierrors.New(clierrors.CodeConfigInvalid,
-				i18n.Tf("operation %s has an invalid update timestamp",
-					"у операции %s некорректная метка времени обновления",
-					quoteCloud(wantOpID)),
+				i18n.T("operation has an invalid update timestamp",
+					"у операции некорректная метка времени обновления"),
 				i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
 		}
 		opUpdated = t
@@ -566,17 +564,15 @@ func verifyK8sUpgradeOpForAttempt(op *mk8s.Operation, wantOpID, wantResourceID s
 	}
 	if hasOpCreated && hasOpUpdated && opUpdated.Before(opCreated) {
 		return clierrors.New(clierrors.CodeConfigInvalid,
-			i18n.Tf("operation %s has contradictory timestamps",
-				"у операции %s противоречивые метки времени",
-				quoteCloud(wantOpID)),
+			i18n.T("operation has contradictory timestamps",
+				"у операции противоречивые метки времени"),
 			i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
 	}
 	if wantCreatedStr != "" {
 		if !hasOpCreated || !sameK8sOpTimestamp(opCreatedStr, wantCreatedStr) {
 			return clierrors.New(clierrors.CodeConfigInvalid,
-				i18n.Tf("operation %s creation time does not match the recorded upgrade attempt",
-					"время создания операции %s не совпадает с записанной попыткой обновления",
-					quoteCloud(wantOpID)),
+				i18n.T("operation creation time does not match the recorded upgrade attempt",
+					"время создания операции не совпадает с записанной попыткой обновления"),
 				i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
 		}
 	}
@@ -584,25 +580,22 @@ func verifyK8sUpgradeOpForAttempt(op *mk8s.Operation, wantOpID, wantResourceID s
 		lowerBound := attemptStartedAt.Add(-k8sUpgradeOpClockSkew)
 		if hasOpCreated && opCreated.Before(lowerBound) {
 			return clierrors.New(clierrors.CodeConfigInvalid,
-				i18n.Tf("operation %s predates the current upgrade attempt",
-					"операция %s создана раньше текущей попытки обновления",
-					quoteCloud(wantOpID)),
+				i18n.T("operation predates the current upgrade attempt",
+					"операция создана раньше текущей попытки обновления"),
 				i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
 		}
 		if hasOpUpdated && opUpdated.Before(lowerBound) {
 			return clierrors.New(clierrors.CodeConfigInvalid,
-				i18n.Tf("operation %s ended before the current upgrade attempt",
-					"операция %s завершилась раньше текущей попытки обновления",
-					quoteCloud(wantOpID)),
+				i18n.T("operation ended before the current upgrade attempt",
+					"операция завершилась раньше текущей попытки обновления"),
 				i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
 		}
 	}
 	if rotatedKey {
 		if wantCreatedStr == "" || !hasOpCreated {
 			return clierrors.New(clierrors.CodeConfigInvalid,
-				i18n.Tf("operation %s cannot be proven to belong to this upgrade attempt after key rotation",
-					"после ротации ключа нельзя подтвердить принадлежность операции %s текущей попытке обновления",
-					quoteCloud(wantOpID)),
+				i18n.T("operation cannot be proven to belong to this upgrade attempt after key rotation",
+					"после ротации ключа нельзя подтвердить принадлежность операции текущей попытке обновления"),
 				i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
 		}
 	}
@@ -1049,17 +1042,16 @@ func k8sSnapCompletedVersion(snap k8sUpgradeSnapshot, targetVersion string) bool
 func k8sUpgradeOpMatches(gotOpID, wantOpID, gotResID, wantResID string) error {
 	if gotOpID == "" || gotOpID != wantOpID {
 		return clierrors.New(clierrors.CodeAPIError,
-			i18n.Tf("operation response id %s does not match requested operation %s",
-				"идентификатор операции в ответе %s не совпадает с запрошенной операцией %s",
-				quoteCloud(firstNonEmptyStr(gotOpID, "empty")), quoteCloud(wantOpID)),
-			i18n.T("Check the operation with k8s_operation.", "Проверьте операцию командой evo k8s operation <ID операции>."))
+			i18n.T("operation response does not match the requested upgrade operation",
+				"ответ операции не совпадает с запрошенной операцией обновления"),
+			i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
 	}
 	if gotResID == "" || projectscope.Canonical(gotResID) != projectscope.Canonical(wantResID) {
 		return clierrors.New(clierrors.CodeAPIError,
-			i18n.Tf("upgrade operation %s belongs to resource %s, not %s",
-				"операция обновления %s относится к ресурсу %s, а не %s",
-				quoteCloud(wantOpID), quoteCloud(firstNonEmptyStr(gotResID, "empty")), wantResID),
-			i18n.T("Check the operation with k8s_operation.", "Проверьте операцию командой evo k8s operation <ID операции>."))
+			i18n.Tf("upgrade operation does not belong to the requested resource %s",
+				"операция обновления не относится к запрошенному ресурсу %s",
+				wantResID),
+			i18n.T("Read the verified resource card directly.", "Прочитайте проверенную карточку ресурса напрямую."))
 	}
 	return nil
 }
@@ -1853,6 +1845,13 @@ func k8sUpgradeReview(ctx context.Context, r *Registry, t Tool, args map[string]
 				i18n.T("Check the operation with k8s_operation.", "Ход операции показывает evo k8s operation <ID операции>.")))
 		}
 		if msg, code, failed := k8sUpgradeOpTerminalFailure(op.Done, op.Error); failed {
+			if rotated {
+				// After key rotation, the previous HMAC on the receipt cannot be
+				// verified with the current key, so an unverified (operation_id,
+				// createdAt) pair must not clear the receipt barrier on a
+				// terminal operation failure.
+				return k8sUpgradeProvenanceBlocked(t, spec, targetID, rec, &snap, false)
+			}
 			rmErr := removeK8sUpgradeReceiptIfMatch(ctx, root, t.Name, targetID, rec.ID, true)
 			txt, _ := k8sUpgradeRefuseOperationFailed(spec, targetID, rec.OperationID, snap.status, msg, code, rmErr)
 			return withUntrusted(t.Decl.Untrusted, txt)
@@ -1880,6 +1879,9 @@ func k8sUpgradeReview(ctx context.Context, r *Registry, t Tool, args map[string]
 					"%s %s уже обновляется до %s: дождитесь завершения, прежде чем запрашивать %s; ничего не отправлено",
 					i18n.T(spec.whatEN, spec.whatRU), targetID, quoteCloud(other), quoteCloud(requestedVersion)),
 				k8sUpgradeReadHint(spec)))
+		}
+		if rotated {
+			return k8sUpgradeProvenanceBlocked(t, spec, targetID, rec, &snap, false)
 		}
 		return k8sUpgradeBlockedUnknown(t, spec, targetID, rec, &snap, errors.New(i18n.Tf(
 			"operation %s reported done, but %s is %s at %s instead of %s",
@@ -2245,6 +2247,15 @@ func (s *Registry) planK8sResourceUpgrade(ctx context.Context, args map[string]a
 			var postProvErr error
 			if callErr == nil && op != nil && op.ID != "" {
 				postProvErr = verifyK8sUpgradeOpForAttempt(op, op.ID, id, rec.StartedAt, "", false)
+				if postProvErr == nil {
+					if _, _, failed := k8sUpgradeOpTerminalFailure(op.Done, op.Error); failed &&
+						strings.TrimSpace(op.CreatedAt) == "" && strings.TrimSpace(op.UpdatedAt) == "" {
+						postProvErr = clierrors.New(clierrors.CodeConfigInvalid,
+							i18n.T("upgrade request returned a terminal error without operation timestamps; cannot prove it belongs to this attempt",
+								"запрос на обновление вернул терминальную ошибку без временных меток операции; нельзя подтвердить, что она относится к текущей попытке"),
+							k8sUpgradeReadHint(spec))
+					}
+				}
 			}
 			if callErr != nil || op == nil || op.ID == "" || postProvErr != nil {
 				if callErr != nil && definiteRefusal(callErr) {
