@@ -2294,6 +2294,320 @@ func TestLogin_D6_D55_ConcurrentClients_DelayedRollbackNeverShortensLongerExtens
 			t.Fatalf("D55 idempotent delete 404 should succeed: undone=%v left=%v undoLeft=%v", undone, left, s.undoLeft)
 		}
 	})
+
+	t.Run("D6_D55_500_on_restoring_role_PUT_reports_unrestored_without_delete_advice_CLI_JSON_HTML", func(t *testing.T) {
+		for _, lang := range []string{i18n.RU, i18n.EN} {
+			t.Run(lang, func(t *testing.T) {
+				i18n.SetLang(lang)
+				var mu sync.Mutex
+				currentExp := initialExp.Format(time.RFC3339)
+				var putHistory []string
+				var permReads atomic.Int32
+				var keyReads atomic.Int32
+				var deleteCalls atomic.Int32
+
+				srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+					rw.Header().Set("Content-Type", "application/json")
+					switch {
+					case r.URL.Path == "/api/v1/roles" && r.Method == http.MethodGet:
+						_, _ = rw.Write([]byte(`{"roles":[{"id":"role-admin","name":"` + auth.LoginRoleName + `","type":"ROLE_TYPE_PRODUCT"}]}`))
+					case r.URL.Path == "/api/v2/serviceAccounts/sa-1/accessKeys" && r.Method == http.MethodGet:
+						keyReads.Add(1)
+						_, _ = rw.Write([]byte(`{"accessKeys":[]}`))
+					case r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet:
+						permReads.Add(1)
+						mu.Lock()
+						exp := currentExp
+						mu.Unlock()
+						_ = json.NewEncoder(rw).Encode(map[string]any{"permissions": []any{map[string]any{
+							"id": "perm-shared", "roleName": auth.LoginRoleName, "primaryRoleId": "role-admin",
+							"enabled": true, "expiresAt": exp,
+						}}})
+					case r.URL.Path == "/api/v3/permissions/perm-shared" && r.Method == http.MethodPut:
+						var body struct{ ExpiresAt string }
+						_ = json.NewDecoder(r.Body).Decode(&body)
+						mu.Lock()
+						putHistory = append(putHistory, body.ExpiresAt)
+						callNum := len(putHistory)
+						if callNum == 1 {
+							currentExp = body.ExpiresAt
+							mu.Unlock()
+							_, _ = rw.Write([]byte(`{"id":"perm-shared","roleName":"` + auth.LoginRoleName + `","primaryRoleId":"role-admin","expiresAt":"` + body.ExpiresAt + `"}`))
+							return
+						}
+						mu.Unlock()
+						rw.WriteHeader(http.StatusInternalServerError)
+						_, _ = rw.Write([]byte(`{"code":500,"message":"internal error"}`))
+					case r.Method == http.MethodDelete:
+						deleteCalls.Add(1)
+						rw.WriteHeader(http.StatusNoContent)
+					default:
+						rw.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				t.Cleanup(srv.Close)
+
+				clientA := &session{
+					cfg:   Config{Now: func() time.Time { return fixedNow }},
+					admin: iamadmin.New(humanToken("tok-a"), srv.URL),
+				}
+				if _, _, _, err := clientA.roleFor(context.Background(), plan{p: proj, aud: ForMe, term: term7d}, "sa-1"); err != nil {
+					t.Fatalf("clientA.roleFor failed: %v", err)
+				}
+				rbErr := clientA.rollback(context.Background(), at(stepKey, clierrors.New(clierrors.CodeAPIError, "key creation failed", "")))
+
+				if permReads.Load() != 2 {
+					t.Fatalf("D55 expected 2 RolePermissions reads (pre-write + rollback verification), got %d", permReads.Load())
+				}
+				if keyReads.Load() != 2 {
+					t.Fatalf("D55 expected 2 AccessKeys reads (pre-write + rollback verification), got %d", keyReads.Load())
+				}
+				if deleteCalls.Load() != 0 {
+					t.Fatalf("D55 rollback must never DELETE an existing role permission, got %d DELETE calls", deleteCalls.Load())
+				}
+				mu.Lock()
+				gotPuts := append([]string(nil), putHistory...)
+				gotExp := currentExp
+				mu.Unlock()
+				if len(gotPuts) != 2 || gotPuts[0] != term7d.Format(time.RFC3339) || gotPuts[1] != initialExp.Format(time.RFC3339) {
+					t.Fatalf("D55 PUT history = %v, want [extend %s, restore %s]", gotPuts, term7d.Format(time.RFC3339), initialExp.Format(time.RFC3339))
+				}
+				if gotExp != term7d.Format(time.RFC3339) {
+					t.Fatalf("D55 existing role in IAM = %s, want intact %s after 500", gotExp, term7d.Format(time.RFC3339))
+				}
+				if !clientA.undoLeft {
+					t.Errorf("D55 expected undoLeft=true when restoring PUT returned 500")
+				}
+
+				var ce *clierrors.CLIError
+				if !errors.As(rbErr, &ce) {
+					t.Fatalf("D55 rollback error is not CLIError: %T %v", rbErr, rbErr)
+				}
+
+				wantItem := tUndoRoleTermNotRestored()
+				wantHint := eNotCompleteUnrestoredHint("")
+				for _, bad := range []string{"Удалите", "удалите", "удалить", "Delete", "delete", "Remove", "remove"} {
+					if strings.Contains(ce.Hint, bad) {
+						t.Errorf("D6/D55 CLI hint must not advise deletion (%q) when restoring existing role term failed: %q", bad, ce.Hint)
+					}
+				}
+
+				// 1. CLI error + details.
+				undone, _ := ce.Details["undone"].([]string)
+				left, _ := ce.Details["left"].([]string)
+				unrestored, _ := ce.Details["unrestored"].([]string)
+				if slices.Contains(undone, tUndoRoleTerm()) || len(undone) != 0 {
+					t.Errorf("D55 failed restoring PUT must NOT put role term in details.undone: undone=%v", undone)
+				}
+				if !slices.Equal(left, []string{wantItem}) {
+					t.Errorf("D55 details.left = %v, want [%q]", left, wantItem)
+				}
+				if !slices.Equal(unrestored, []string{wantItem}) {
+					t.Errorf("D55 details.unrestored = %v, want [%q]", unrestored, wantItem)
+				}
+				if _, hasCleanup := ce.Details["cleanup"]; hasCleanup {
+					t.Errorf("D55 details.cleanup must be absent when only existing role restore failed: %v", ce.Details["cleanup"])
+				}
+				if !strings.Contains(ce.Message, wantItem) {
+					t.Errorf("D6/D55 CLI message missing unrestored state %q: %q", wantItem, ce.Message)
+				}
+				if strings.Contains(ce.Message, "отменено: "+tUndoRoleTerm()) || strings.Contains(ce.Message, "rolled back: "+tUndoRoleTerm()) {
+					t.Errorf("D6/D55 CLI message falsely claims role term was rolled back: %q", ce.Message)
+				}
+				if !strings.Contains(ce.Hint, wantHint) {
+					t.Errorf("D6/D55 CLI hint = %q, want unrestored hint %q", ce.Hint, wantHint)
+				}
+
+				// 2. JSON output via output.Printer.
+				var jsonBuf bytes.Buffer
+				if err := output.NewWithWriter(&jsonBuf, output.ModeJSON, false).JSONError(
+					clierrors.ExitCode(rbErr), clierrors.Reason(rbErr), ce.Message, ce.Hint, ce.Details,
+				); err != nil {
+					t.Fatalf("JSONError failed: %v", err)
+				}
+				var env struct {
+					Error struct {
+						Code    int            `json:"code"`
+						Reason  string         `json:"reason"`
+						Message string         `json:"message"`
+						Hint    string         `json:"hint"`
+						Details map[string]any `json:"details"`
+					} `json:"error"`
+				}
+				if err := json.Unmarshal(jsonBuf.Bytes(), &env); err != nil {
+					t.Fatalf("D55 invalid JSON error output: %v\n%s", err, jsonBuf.String())
+				}
+				if env.Error.Hint != ce.Hint {
+					t.Errorf("D55 JSON hint differs from CLI hint:\njson=%q\ncli =%q", env.Error.Hint, ce.Hint)
+				}
+				toStrings := func(v any) []string {
+					arr, _ := v.([]any)
+					out := make([]string, 0, len(arr))
+					for _, x := range arr {
+						if s, ok := x.(string); ok {
+							out = append(out, s)
+						}
+					}
+					return out
+				}
+				if got := toStrings(env.Error.Details["undone"]); len(got) != 0 {
+					t.Errorf("D55 JSON details.undone = %v, want empty", got)
+				}
+				if got := toStrings(env.Error.Details["left"]); !slices.Equal(got, []string{wantItem}) {
+					t.Errorf("D55 JSON details.left = %v, want [%q]", got, wantItem)
+				}
+				if got := toStrings(env.Error.Details["unrestored"]); !slices.Equal(got, []string{wantItem}) {
+					t.Errorf("D55 JSON details.unrestored = %v, want [%q]", got, wantItem)
+				}
+				if _, hasCleanup := env.Error.Details["cleanup"]; hasCleanup {
+					t.Errorf("D55 JSON details.cleanup must be absent: %v", env.Error.Details["cleanup"])
+				}
+
+				// 3. HTML errorPage output.
+				ep := errorPage(rbErr)
+				note := ep.data.(resultData).Note
+				htmlDoc := renderPage(t, ep)
+				if note != wantHint {
+					t.Errorf("D6/D55 HTML note = %q, want %q", note, wantHint)
+				}
+				for _, bad := range []string{"Удалите", "удалите", "удалить", "Delete", "delete", "Remove", "remove"} {
+					if strings.Contains(note, bad) {
+						t.Errorf("D6/D55 HTML note must not advise deletion (%q): %q", bad, note)
+					}
+				}
+				if !strings.Contains(htmlDoc, stdhtml.EscapeString(wantHint)) {
+					t.Errorf("D6/D55 rendered HTML missing unrestored note %q", wantHint)
+				}
+			})
+		}
+	})
+
+	t.Run("D6_D55_mixed_unrestored_role_and_failed_key_cleanup_CLI_JSON_HTML", func(t *testing.T) {
+		for _, lang := range []string{i18n.RU, i18n.EN} {
+			t.Run(lang, func(t *testing.T) {
+				i18n.SetLang(lang)
+				var mu sync.Mutex
+				currentExp := initialExp.Format(time.RFC3339)
+				var putCalls atomic.Int32
+
+				srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+					rw.Header().Set("Content-Type", "application/json")
+					switch {
+					case r.URL.Path == "/api/v1/roles" && r.Method == http.MethodGet:
+						_, _ = rw.Write([]byte(`{"roles":[{"id":"role-admin","name":"` + auth.LoginRoleName + `","type":"ROLE_TYPE_PRODUCT"}]}`))
+					case r.URL.Path == "/api/v2/serviceAccounts/sa-1/accessKeys" && r.Method == http.MethodGet:
+						_, _ = rw.Write([]byte(`{"accessKeys":[]}`))
+					case r.URL.Path == "/api/v3/permissions" && r.Method == http.MethodGet:
+						mu.Lock()
+						exp := currentExp
+						mu.Unlock()
+						_ = json.NewEncoder(rw).Encode(map[string]any{"permissions": []any{map[string]any{
+							"id": "perm-shared", "roleName": auth.LoginRoleName, "primaryRoleId": "role-admin",
+							"enabled": true, "expiresAt": exp,
+						}}})
+					case r.URL.Path == "/api/v3/permissions/perm-shared" && r.Method == http.MethodPut:
+						var body struct{ ExpiresAt string }
+						_ = json.NewDecoder(r.Body).Decode(&body)
+						if putCalls.Add(1) == 1 {
+							mu.Lock()
+							currentExp = body.ExpiresAt
+							mu.Unlock()
+							_, _ = rw.Write([]byte(`{"id":"perm-shared","roleName":"` + auth.LoginRoleName + `","primaryRoleId":"role-admin","expiresAt":"` + body.ExpiresAt + `"}`))
+							return
+						}
+						rw.WriteHeader(http.StatusInternalServerError)
+						_, _ = rw.Write([]byte(`{"code":500,"message":"internal error"}`))
+					default:
+						rw.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				t.Cleanup(srv.Close)
+
+				clientA := &session{
+					cfg:   Config{Now: func() time.Time { return fixedNow }},
+					admin: iamadmin.New(humanToken("tok-a"), srv.URL),
+				}
+				if _, _, _, err := clientA.roleFor(context.Background(), plan{p: proj, aud: ForMe, term: term7d}, "sa-1"); err != nil {
+					t.Fatalf("clientA.roleFor failed: %v", err)
+				}
+				clientA.made = append(clientA.made, undo{
+					what: tUndoKey(),
+					do:   func(context.Context) error { return errors.New("iam 500") },
+				})
+
+				rbErr := clientA.rollback(context.Background(), at(stepKeyCheck, clierrors.New(clierrors.CodeAuthFailed, eKeyCheck(500), eIDTokenHint())))
+
+				var ce *clierrors.CLIError
+				if !errors.As(rbErr, &ce) {
+					t.Fatalf("D55 rollback error is not CLIError: %T %v", rbErr, rbErr)
+				}
+
+				wantCleanup := tUndoKey()
+				wantUnrestored := tUndoRoleTermNotRestored()
+				wantNoDeleteRole := "Не удаляйте существующую роль"
+				if lang == i18n.EN {
+					wantNoDeleteRole = "Do not delete the existing role"
+				}
+
+				if strings.Contains(ce.Hint, "Удалите оставшееся") || strings.Contains(ce.Hint, "Delete what was left behind") {
+					t.Errorf("D6/D55 CLI hint must not use blanket delete advice when existing role restore failed: %q", ce.Hint)
+				}
+				if !strings.Contains(ce.Hint, wantCleanup) || !strings.Contains(ce.Hint, wantUnrestored) || !strings.Contains(ce.Hint, wantNoDeleteRole) {
+					t.Errorf("D6/D55 CLI hint must separate cleanup %q and unrestored %q with %q: %q", wantCleanup, wantUnrestored, wantNoDeleteRole, ce.Hint)
+				}
+
+				// JSON check.
+				var jsonBuf bytes.Buffer
+				if err := output.NewWithWriter(&jsonBuf, output.ModeJSON, false).JSONError(
+					clierrors.ExitCode(rbErr), clierrors.Reason(rbErr), ce.Message, ce.Hint, ce.Details,
+				); err != nil {
+					t.Fatalf("JSONError failed: %v", err)
+				}
+				var env struct {
+					Error struct {
+						Hint    string         `json:"hint"`
+						Details map[string]any `json:"details"`
+					} `json:"error"`
+				}
+				if err := json.Unmarshal(jsonBuf.Bytes(), &env); err != nil {
+					t.Fatalf("D55 invalid JSON error output: %v", err)
+				}
+				toStrings := func(v any) []string {
+					arr, _ := v.([]any)
+					out := make([]string, 0, len(arr))
+					for _, x := range arr {
+						if s, ok := x.(string); ok {
+							out = append(out, s)
+						}
+					}
+					return out
+				}
+				if got := toStrings(env.Error.Details["cleanup"]); !slices.Equal(got, []string{wantCleanup}) {
+					t.Errorf("D55 JSON details.cleanup = %v, want [%q]", got, wantCleanup)
+				}
+				if got := toStrings(env.Error.Details["unrestored"]); !slices.Equal(got, []string{wantUnrestored}) {
+					t.Errorf("D55 JSON details.unrestored = %v, want [%q]", got, wantUnrestored)
+				}
+				if got := toStrings(env.Error.Details["undone"]); len(got) != 0 {
+					t.Errorf("D55 JSON details.undone = %v, want empty", got)
+				}
+
+				// HTML check.
+				ep := errorPage(rbErr)
+				note := ep.data.(resultData).Note
+				htmlDoc := renderPage(t, ep)
+				if strings.Contains(htmlDoc, "Удалите оставшееся") || strings.Contains(htmlDoc, "Delete what was left behind") {
+					t.Errorf("D6/D55 HTML error page must not use blanket delete advice: %q", note)
+				}
+				if !strings.Contains(note, wantCleanup) || !strings.Contains(note, wantUnrestored) || !strings.Contains(note, wantNoDeleteRole) {
+					t.Errorf("D6/D55 HTML note must separate cleanup %q and unrestored %q with %q: %q", wantCleanup, wantUnrestored, wantNoDeleteRole, note)
+				}
+				if !strings.Contains(htmlDoc, stdhtml.EscapeString(note)) {
+					t.Errorf("D6/D55 rendered HTML missing note %q", note)
+				}
+			})
+		}
+	})
 }
 
 // TestLogin_D6_D55_UnconfirmedPrimaryRoleID_RefusesBeforeWrite verifies that missing,

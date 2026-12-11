@@ -1159,6 +1159,16 @@ type undoUncheckedError struct {
 
 func (e undoUncheckedError) Error() string { return e.what }
 
+// undoRestoreFailedError reports that rollback attempted to restore an
+// existing role's previous expiry after verification passed, but IAM did not
+// confirm the reverting write. The existing role must never be lumped into
+// manual deletion cleanup.
+type undoRestoreFailedError struct {
+	what string
+}
+
+func (e undoRestoreFailedError) Error() string { return e.what }
+
 // ignoreNotFound treats HTTP 404 as idempotent success for explicit rollback
 // delete operations (service account, permission, access key), never for
 // verification reads.
@@ -1281,7 +1291,10 @@ func (s *session) undoRoleExtension(ctx context.Context, p project, sa, permID s
 	if hasNewActiveKey(afterKeys, beforeKeys, s.cfg.Now()) {
 		return undoSkippedError{what: tUndoRoleTermKept()}
 	}
-	return s.admin.ExtendPermission(ctx, permID, previous)
+	if err := s.admin.ExtendPermission(ctx, permID, previous); err != nil {
+		return undoRestoreFailedError{what: tUndoRoleTermNotRestored()}
+	}
+	return nil
 }
 
 // checkKey exchanges the new key for a token as every later command will.
@@ -1324,13 +1337,14 @@ func (s *session) rollback(ctx context.Context, cause error) error {
 	// The rollback runs even when the login's context is done.
 	ctx = context.WithoutCancel(ctx)
 	made := make([]string, 0, len(s.made))
-	undone, left, kept, unverified, cleanup := []string{}, []string{}, []string{}, []string{}, []string{}
+	undone, left, kept, unverified, unrestored, cleanup := []string{}, []string{}, []string{}, []string{}, []string{}, []string{}
 	failed := 0
 	for i := len(s.made) - 1; i >= 0; i-- {
 		made = append(made, s.made[i].what)
 		err := s.made[i].do(ctx)
 		var skip undoSkippedError
 		var uncheck undoUncheckedError
+		var restoreErr undoRestoreFailedError
 		switch {
 		case err == nil:
 			undone = append(undone, s.made[i].what)
@@ -1340,6 +1354,10 @@ func (s *session) rollback(ctx context.Context, cause error) error {
 		case errors.As(err, &uncheck):
 			left = append(left, uncheck.what)
 			unverified = append(unverified, uncheck.what)
+			failed++
+		case errors.As(err, &restoreErr):
+			left = append(left, restoreErr.what)
+			unrestored = append(unrestored, restoreErr.what)
 			failed++
 		default:
 			left = append(left, s.made[i].what)
@@ -1367,7 +1385,10 @@ func (s *session) rollback(ctx context.Context, cause error) error {
 	if len(unverified) > 0 {
 		details["unverified"] = unverified
 	}
-	if len(cleanup) > 0 && (len(kept) > 0 || len(unverified) > 0) {
+	if len(unrestored) > 0 {
+		details["unrestored"] = unrestored
+	}
+	if len(cleanup) > 0 && (len(kept) > 0 || len(unverified) > 0 || len(unrestored) > 0) {
 		details["cleanup"] = cleanup
 	}
 	var ce *clierrors.CLIError
@@ -1388,11 +1409,11 @@ func (s *session) rollback(ctx context.Context, cause error) error {
 		// The key is no record of this rollback: which one to check, and
 		// not another, is the cause's hint.
 		hint = next
-		if len(kept) > 0 || len(unverified) > 0 {
-			hint = next + " " + eNotCompleteHint(true, "", nil, unverified, kept)
+		if len(kept) > 0 || len(unverified) > 0 || len(unrestored) > 0 {
+			hint = next + " " + eNotCompleteHint(true, "", nil, unverified, unrestored, kept)
 		}
 	case len(left) > 0:
-		hint = rollbackHint(cleanup, unverified, kept, next)
+		hint = rollbackHint(cleanup, unverified, unrestored, kept, next)
 	default:
 		hint = eNotCompleteHint(false, next)
 	}

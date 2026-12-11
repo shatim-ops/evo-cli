@@ -612,11 +612,12 @@ func errorPage(err error) page {
 				if len(left) > 0 {
 					kept, _ := ce.Details["kept"].([]string)
 					unverified, _ := ce.Details["unverified"].([]string)
+					unrestored, _ := ce.Details["unrestored"].([]string)
 					cleanup, _ := ce.Details["cleanup"].([]string)
-					if len(cleanup) == 0 && len(kept) == 0 && len(unverified) == 0 {
+					if len(cleanup) == 0 && len(kept) == 0 && len(unverified) == 0 && len(unrestored) == 0 {
 						cleanup = left
 					}
-					note = rollbackHint(cleanup, unverified, kept, "")
+					note = rollbackHint(cleanup, unverified, unrestored, kept, "")
 				}
 			}
 		}

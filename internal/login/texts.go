@@ -644,8 +644,8 @@ func listed(what []string) string {
 	return strings.Join(what, ", ")
 }
 func eNotCompleteHint(left bool, next string, mixed ...[]string) string {
-	if len(mixed) == 3 {
-		cleanup, unverified, kept := mixed[0], mixed[1], mixed[2]
+	if len(mixed) == 4 {
+		cleanup, unverified, unrestored, kept := mixed[0], mixed[1], mixed[2], mixed[3]
 		var parts []string
 		if len(cleanup) > 0 {
 			parts = append(parts, i18n.Tf("Delete only what failed to clean up in the Cloud.ru console under “Service accounts”: %s.",
@@ -658,6 +658,10 @@ func eNotCompleteHint(left bool, next string, mixed ...[]string) string {
 		if len(unverified) > 0 {
 			parts = append(parts, i18n.Tf("Do not blindly change what could not be verified: %s — check the role term and active access keys of the account in the Cloud.ru console first.",
 				"Не меняйте вслепую непроверенное: %s — сначала проверьте срок роли и активные ключи аккаунта в личном кабинете Cloud.ru.", listed(unverified)))
+		}
+		if len(unrestored) > 0 {
+			parts = append(parts, i18n.Tf("Do not delete the existing role when rollback was not confirmed: %s — check the actual role term and active access keys of the account in the Cloud.ru console, then decide whether to return the role to its previous date.",
+				"Не удаляйте существующую роль, если откат не подтвержден: %s — проверьте фактический срок роли и активные ключи аккаунта в личном кабинете Cloud.ru, затем решите, нужно ли вернуть прежнюю дату.", listed(unrestored)))
 		}
 		if next != "" {
 			parts = append(parts, next)
@@ -686,20 +690,31 @@ func eNotCompleteUnverifiedHint(next string) string {
 	}
 	return base + " " + next
 }
+func eNotCompleteUnrestoredHint(next string) string {
+	base := i18n.T("Restoring the existing role term in IAM was not confirmed. Check the actual role term and active access keys of the account in the Cloud.ru console under “Service accounts”, then decide whether to return the role to its previous date.",
+		"Восстановление срока существующей роли в IAM не подтверждено. Проверьте фактический срок роли и активные ключи аккаунта в личном кабинете Cloud.ru в разделе «Сервисные аккаунты», затем решите, нужно ли вернуть прежнюю дату.")
+	if next == "" {
+		return base
+	}
+	return base + " " + next
+}
 
 // rollbackHint returns an operator-safe hint for what rollback left behind,
-// shared by CLI/JSON hints and the browser error page so a kept or unverified
-// shared role is never lumped into a blanket "delete what was left behind".
-func rollbackHint(cleanup, unverified, kept []string, next string) string {
+// shared by CLI/JSON hints and the browser error page so a kept, unverified,
+// or unrestored existing role is never lumped into a blanket "delete what was
+// left behind".
+func rollbackHint(cleanup, unverified, unrestored, kept []string, next string) string {
 	switch {
-	case len(cleanup) > 0 && len(kept) == 0 && len(unverified) == 0:
+	case len(cleanup) > 0 && len(kept) == 0 && len(unverified) == 0 && len(unrestored) == 0:
 		return eNotCompleteHint(true, next)
-	case len(cleanup) == 0 && len(unverified) == 0 && len(kept) > 0:
+	case len(cleanup) == 0 && len(unverified) == 0 && len(unrestored) == 0 && len(kept) > 0:
 		return eNotCompleteKeptHint(next)
-	case len(cleanup) == 0 && len(unverified) > 0 && len(kept) == 0:
+	case len(cleanup) == 0 && len(unverified) > 0 && len(unrestored) == 0 && len(kept) == 0:
 		return eNotCompleteUnverifiedHint(next)
+	case len(cleanup) == 0 && len(unverified) == 0 && len(unrestored) > 0 && len(kept) == 0:
+		return eNotCompleteUnrestoredHint(next)
 	default:
-		return eNotCompleteHint(true, next, cleanup, unverified, kept)
+		return eNotCompleteHint(true, next, cleanup, unverified, unrestored, kept)
 	}
 }
 func tNothingLeft() string {
@@ -960,6 +975,10 @@ func tUndoRoleTermKept() string {
 func tUndoRoleTermUnchecked() string {
 	return i18n.T("the term of the account's role was not verified (could not check state in IAM, rollback not performed)",
 		"срок роли аккаунта не проверен (не удалось проверить состояние в IAM, откат не выполнен)")
+}
+func tUndoRoleTermNotRestored() string {
+	return i18n.T("restoring the term of the account's role was not confirmed (IAM did not confirm returning to the previous date)",
+		"восстановление срока роли аккаунта не подтверждено (IAM не подтвердил возврат к прежней дате)")
 }
 
 // 6. evo agent setup about a key of evo login.
