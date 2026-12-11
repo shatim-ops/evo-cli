@@ -7,7 +7,10 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +28,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
@@ -702,4 +707,212 @@ func TestDeployApply_LegacySavedPlanEdgeCases_AllSurfaces(t *testing.T) {
 			t.Errorf("positive control made cloud writes: %v", writes)
 		}
 	})
+}
+
+type zeroHTTPRecorder struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (z *zeroHTTPRecorder) RoundTrip(r *http.Request) (*http.Response, error) {
+	z.mu.Lock()
+	z.calls = append(z.calls, r.Method+" "+r.URL.String())
+	z.mu.Unlock()
+	return nil, fmt.Errorf("unexpected HTTP call %s %s", r.Method, r.URL.String())
+}
+
+func (z *zeroHTTPRecorder) snapshot() []string {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	out := make([]string, len(z.calls))
+	copy(out, z.calls)
+	return out
+}
+
+func testCLIRSAKey(t *testing.T, comment string) string {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp, err := ssh.NewPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sp))) + " " + comment
+}
+
+// D134: CLI end-to-end checks for authorized_keys options on modern keys,
+// 0 HTTP calls (including 0 POST /token) on ssh-dss inputs across deploy plan,
+// vm create --dry-run, and deploy --dry-run, and early .evo/user_authorized_keys
+// preview checks.
+func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
+	dsaKey := images.SSHKeyAlgoDSA + " " + real1024DSAPubBlobB64 + " legacy@example.test"
+	edKey := fb180UserKey
+	rsaKey := testCLIRSAKey(t, "rsa@example.test")
+
+	const composeYAML = "services:\n  web:\n    image: nginx:alpine\n    ports:\n      - \"80:80\"\n"
+
+	// 1. Positive CLI tests: modern keys with standard authorized_keys options succeed
+	//    and are preserved verbatim across deploy plan, vm create --dry-run, and deploy --dry-run.
+	modernKeys := []struct {
+		name string
+		key  string
+	}{
+		{"no_pty_ed25519", "no-pty " + edKey},
+		{"no_port_forwarding_no_pty_ed25519", "no-port-forwarding,no-pty " + edKey},
+		{"restrict_no_pty_rsa", "restrict,no-pty " + rsaKey},
+	}
+
+	for _, tc := range modernKeys {
+		t.Run("accept_cli_"+tc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			t.Setenv("EVO_LANG", "en")
+			i18n.SetLang(i18n.EN)
+
+			// deploy plan --ssh-key
+			code, out, errOut := runCLI(t, "", "--json", "deploy", "plan", "--ssh-key", tc.key)
+			if code != 0 {
+				t.Fatalf("deploy plan --ssh-key=%q exit=%d\nstdout=%s\nstderr=%s", tc.key, code, out, errOut)
+			}
+			var planResp map[string]any
+			if err := json.Unmarshal([]byte(out), &planResp); err != nil {
+				t.Fatalf("unmarshal deploy plan JSON: %v\n%s", err, out)
+			}
+			planID, _ := planResp["plan_id"].(string)
+			saved, err := deployplan.Load(w.dir, planID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.PublicKey != tc.key || saved.MetaStatic["public_key"] != tc.key {
+				t.Errorf("saved plan altered key: PublicKey=%q MetaStatic=%q want %q", saved.PublicKey, saved.MetaStatic["public_key"], tc.key)
+			}
+
+			// vm create --dry-run --meta public_key=...
+			code, out, errOut = runCLI(t, "", "--json", "vm", "create", "web-opt", "--dry-run", "--meta", "public_key="+tc.key)
+			if code != 0 {
+				t.Fatalf("vm create --dry-run --meta public_key=%q exit=%d\nstdout=%s\nstderr=%s", tc.key, code, out, errOut)
+			}
+
+			// .evo/user_authorized_keys with modern optioned key passes vm create --dry-run and deploy --dry-run
+			keysPath := filepath.Join(config.DataDir(w.dir), "user_authorized_keys")
+			if err := os.MkdirAll(filepath.Dir(keysPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(keysPath, []byte(tc.key+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, out, errOut = runCLI(t, "", "--json", "vm", "create", "web-uk", "--dry-run")
+			if code != 0 {
+				t.Fatalf("vm create --dry-run with modern user_authorized_keys exit=%d\nstdout=%s\nstderr=%s", code, out, errOut)
+			}
+			if err := os.WriteFile(filepath.Join(w.dir, "docker-compose.yml"), []byte(composeYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, out, errOut = runCLI(t, "", "--json", "deploy", "--dry-run")
+			if code != 0 {
+				t.Fatalf("deploy --dry-run with modern user_authorized_keys exit=%d\nstdout=%s\nstderr=%s", code, out, errOut)
+			}
+		})
+	}
+
+	// 2. Negative CLI tests with REAL engine/IAM wiring + zeroHTTPRecorder:
+	//    must fail with exit 2 (CONFIG_INVALID) and 0 HTTP calls (not even POST /token).
+	dsaKeys := []struct {
+		name string
+		key  string
+	}{
+		{"bare_dsa", dsaKey},
+		{"no_pty_dsa", "no-pty " + dsaKey},
+		{"command_no_pty_dsa", `command="echo hi",no-pty ` + dsaKey},
+		{"mixed_ed25519_and_dsa", edKey + "\n" + dsaKey},
+	}
+
+	setupZeroHTTPDir := func(t *testing.T) (string, *zeroHTTPRecorder) {
+		t.Helper()
+		dir := t.TempDir()
+		t.Setenv("HOME", dir)
+		t.Setenv("USERPROFILE", dir)
+		t.Setenv("CLOUDRU_CONFIG_DIR", dir)
+		t.Setenv("CLOUDRU_KEY_ID", "00000000000000000000000000000000")
+		t.Setenv("CLOUDRU_SECRET", "00000000000000000000000000000000")
+		t.Setenv("CLOUDRU_PROJECT_ID", pvProject)
+		t.Setenv("CLOUDRU_REGION", pvZone)
+		t.Setenv("CLOUDRU_IMAGE_ID", pvImage)
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang(i18n.EN)
+		t.Chdir(dir)
+
+		rec := &zeroHTTPRecorder{}
+		prevBase := httpretry.DefaultBase
+		httpretry.DefaultBase = rec
+		t.Cleanup(func() { httpretry.DefaultBase = prevBase })
+		return dir, rec
+	}
+
+	for _, tc := range dsaKeys {
+		t.Run("zero_http_deploy_plan_ssh_key_"+tc.name, func(t *testing.T) {
+			_, rec := setupZeroHTTPDir(t)
+			code, out, errOut := runCLI(t, "", "--json", "deploy", "plan", "--ssh-key", tc.key)
+			if code != clerrors.ExitAuth {
+				t.Fatalf("exit=%d, want %d (CONFIG_INVALID)\nstdout=%s\nstderr=%s", code, clerrors.ExitAuth, out, errOut)
+			}
+			if !strings.Contains(out+errOut, clerrors.CodeConfigInvalid) || !strings.Contains(out+errOut, "ssh-dss") {
+				t.Errorf("missing CONFIG_INVALID/ssh-dss diagnostic:\nstdout=%s\nstderr=%s", out, errOut)
+			}
+			if calls := rec.snapshot(); len(calls) != 0 {
+				t.Errorf("expected 0 HTTP calls, got %v", calls)
+			}
+		})
+
+		t.Run("zero_http_vm_create_meta_public_key_"+tc.name, func(t *testing.T) {
+			_, rec := setupZeroHTTPDir(t)
+			code, out, errOut := runCLI(t, "", "--json", "vm", "create", "web", "--dry-run", "--meta", "public_key="+tc.key)
+			if code != clerrors.ExitAuth {
+				t.Fatalf("exit=%d, want %d (CONFIG_INVALID)\nstdout=%s\nstderr=%s", code, clerrors.ExitAuth, out, errOut)
+			}
+			if !strings.Contains(out+errOut, clerrors.CodeConfigInvalid) || !strings.Contains(out+errOut, "ssh-dss") {
+				t.Errorf("missing CONFIG_INVALID/ssh-dss diagnostic:\nstdout=%s\nstderr=%s", out, errOut)
+			}
+			if calls := rec.snapshot(); len(calls) != 0 {
+				t.Errorf("expected 0 HTTP calls, got %v", calls)
+			}
+		})
+
+		t.Run("zero_http_user_authorized_keys_previews_"+tc.name, func(t *testing.T) {
+			dir, rec := setupZeroHTTPDir(t)
+			keysPath := filepath.Join(config.DataDir(dir), "user_authorized_keys")
+			if err := os.MkdirAll(filepath.Dir(keysPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(keysPath, []byte(tc.key+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "docker-compose.yml"), []byte(composeYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			// vm create --dry-run
+			code, out, errOut := runCLI(t, "", "--json", "vm", "create", "web", "--dry-run")
+			if code != clerrors.ExitAuth {
+				t.Fatalf("vm create --dry-run exit=%d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitAuth, out, errOut)
+			}
+			if !strings.Contains(out+errOut, "ssh-dss") || !strings.Contains(out+errOut, "user_authorized_keys") {
+				t.Errorf("vm create --dry-run missing ssh-dss/user_authorized_keys:\nstdout=%s\nstderr=%s", out, errOut)
+			}
+
+			// deploy --dry-run
+			code, out, errOut = runCLI(t, "", "--json", "deploy", "--dry-run")
+			if code != clerrors.ExitAuth {
+				t.Fatalf("deploy --dry-run exit=%d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitAuth, out, errOut)
+			}
+			if !strings.Contains(out+errOut, "ssh-dss") || !strings.Contains(out+errOut, "user_authorized_keys") {
+				t.Errorf("deploy --dry-run missing ssh-dss/user_authorized_keys:\nstdout=%s\nstderr=%s", out, errOut)
+			}
+
+			if calls := rec.snapshot(); len(calls) != 0 {
+				t.Errorf("expected 0 HTTP calls across vm create --dry-run and deploy --dry-run, got %v", calls)
+			}
+		})
+	}
 }

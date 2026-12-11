@@ -7,7 +7,11 @@ package engine
 import (
 	"context"
 	stderrors "errors"
+	"os"
+	"path/filepath"
+	"strings"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
@@ -127,6 +131,31 @@ func inProjectFile(err error) error {
 		return clerrors.New(clerrors.CodeConfigInvalid, "image_metadata (.evo.yaml): "+ce.Message, ce.Hint)
 	}
 	return err
+}
+
+// CheckUserAuthorizedKeys inspects <stateDir>/.evo/user_authorized_keys (or the
+// legacy captain_authorized_keys fallback) without following symlinks and
+// refuses any active legacy ssh-dss (DSA) key with CONFIG_INVALID (D134).
+// Missing files, non-regular files (symlinks), and valid modern keys (including
+// with standard authorized_keys options such as no-pty) return nil.
+func CheckUserAuthorizedKeys(stateDir string) error {
+	if strings.TrimSpace(stateDir) == "" {
+		return nil
+	}
+	dir := config.DataDir(stateDir)
+	name := "user_authorized_keys"
+	raw, err := config.ReadFileNoFollow(filepath.Join(dir, name))
+	if os.IsNotExist(err) {
+		name = "captain_authorized_keys"
+		raw, err = config.ReadFileNoFollow(filepath.Join(dir, name))
+	}
+	if err != nil {
+		return nil
+	}
+	if line := images.FirstUnsupportedDSAKeyLine(string(raw)); line > 0 {
+		return images.ErrUnsupportedDSAUserKeysFile(".evo/"+name, line)
+	}
+	return nil
 }
 
 // fillDeployMetadata applies the shared image_metadata rules for Compose deploy

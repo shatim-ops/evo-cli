@@ -60,6 +60,12 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 			return nil, err
 		}
 	}
+	if err := images.RejectUnsupportedDSAKeyFields(e.Config.ImageMetadata); err != nil {
+		return nil, err
+	}
+	if err := CheckUserAuthorizedKeys(e.StateDir); err != nil {
+		return nil, err
+	}
 	cfg := e.Config
 	projectName := cfg.ProjectName
 	if projectName == "" {

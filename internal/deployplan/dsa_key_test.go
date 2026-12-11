@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/base64"
 	"errors"
 	"math/big"
@@ -56,6 +57,19 @@ func testValidEd25519Key(t *testing.T, comment string) string {
 		t.Fatal(err)
 	}
 	sp, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sp))) + " " + comment
+}
+
+func testValidRSAKey(t *testing.T, comment string) string {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp, err := ssh.NewPublicKey(&priv.PublicKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,4 +339,76 @@ func TestResolveAccess_D134_CustomKeyWithNonKeyPublicKeyField(t *testing.T) {
 			t.Fatalf("D134 unverified schema: schemaVerified=%v keyFieldsComplete=%v, want false/false", res.schemaVerified, res.keyFieldsComplete)
 		}
 	})
+}
+
+func TestParseOwnerPublicKey_AuthorizedKeysOptionsAndDSAOptions(t *testing.T) {
+	edKey := testValidEd25519Key(t, "user@host")
+	rsaKey := testValidRSAKey(t, "rsa@host")
+	dsaKey := testValidDSAKey("legacy@host")
+
+	for _, tc := range []struct {
+		name   string
+		key    string
+		baseFP string
+	}{
+		{"ed25519_no_pty", "no-pty " + edKey, KeyFingerprint(edKey)},
+		{"ed25519_no_port_forwarding_no_pty", "no-port-forwarding,no-pty " + edKey, KeyFingerprint(edKey)},
+		{"rsa_restrict_no_pty", "restrict,no-pty " + rsaKey, KeyFingerprint(rsaKey)},
+	} {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			got, err := ParseOwnerPublicKey("  " + tc.key + "\n")
+			if err != nil {
+				t.Fatalf("ParseOwnerPublicKey(%q) failed: %v", tc.key, err)
+			}
+			if got != tc.key {
+				t.Errorf("got %q, want verbatim %q", got, tc.key)
+			}
+			if fp := KeyFingerprint(got); fp != tc.baseFP || fp == "" {
+				t.Errorf("KeyFingerprint(%q) = %q, want %q", got, fp, tc.baseFP)
+			}
+			if err := validateUnverifiedMetaKeys(map[string]string{"public_key": tc.key}); err != nil {
+				t.Errorf("validateUnverifiedMetaKeys(%q) failed: %v", tc.key, err)
+			}
+		})
+	}
+
+	for _, lang := range []struct {
+		code       string
+		wantDSAMsg string
+	}{
+		{i18n.EN, "unsupported SSH key algorithm ssh-dss (DSA)"},
+		{i18n.RU, "неподдерживаемый алгоритм SSH-ключа ssh-dss (DSA)"},
+	} {
+		t.Run("reject_dsa_"+lang.code, func(t *testing.T) {
+			prev := i18n.Lang()
+			i18n.SetLang(lang.code)
+			t.Cleanup(func() { i18n.SetLang(prev) })
+
+			for _, dsaCase := range []string{
+				dsaKey,
+				"no-pty " + dsaKey,
+				`command="echo hi",no-pty ` + dsaKey,
+				edKey + "\n" + dsaKey,
+			} {
+				_, err := ParseOwnerPublicKey(dsaCase)
+				if got := clierrors.Reason(err); got != clierrors.CodeConfigInvalid {
+					t.Fatalf("ParseOwnerPublicKey(%q) reason=%q, want CONFIG_INVALID (err=%v)", dsaCase, got, err)
+				}
+				ce := err.(*clierrors.CLIError)
+				if !strings.Contains(ce.Message, lang.wantDSAMsg) {
+					t.Errorf("ParseOwnerPublicKey(%q) message=%q, want %q", dsaCase, ce.Message, lang.wantDSAMsg)
+				}
+				if err := validateUnverifiedMetaKeys(map[string]string{"public_key": dsaCase}); clierrors.Reason(err) != clierrors.CodeConfigInvalid {
+					t.Errorf("validateUnverifiedMetaKeys(%q) reason=%q, want CONFIG_INVALID", dsaCase, clierrors.Reason(err))
+				}
+			}
+
+			// Invalid non-DSA hint must not forbid authorized_keys options.
+			_, err := ParseOwnerPublicKey("garbage-key")
+			ce := err.(*clierrors.CLIError)
+			if strings.Contains(ce.Hint, "without authorized_keys options") || strings.Contains(ce.Hint, "без опций authorized_keys") {
+				t.Errorf("lang=%s ParseOwnerPublicKey hint still forbids options: %q", lang.code, ce.Hint)
+			}
+		})
+	}
 }

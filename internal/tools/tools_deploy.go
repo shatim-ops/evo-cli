@@ -120,6 +120,33 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 			return errResult(err), true
 		}
 	}
+	// Validate caller-supplied SSH key and well-known key metadata fields
+	// locally before acquiring an IAM token or reading the cloud catalogue (D134).
+	var parsedSSHKey string
+	hasSSHKeyArg := false
+	if _, ok := args["ssh_key"]; ok {
+		hasSSHKeyArg = true
+		if rawKey := stringArg(args, "ssh_key"); rawKey != "" {
+			validKey, err := deployplan.ParseOwnerPublicKey(rawKey)
+			if err != nil {
+				return errResult(err), true
+			}
+			parsedSSHKey = validKey
+		}
+	}
+	var parsedMeta map[string]string
+	hasMetaArg := false
+	if _, ok := args["image_metadata"]; ok {
+		hasMetaArg = true
+		meta, err := metadataArg(args, "image_metadata")
+		if err != nil {
+			return usageResult(err), true
+		}
+		if err := images.RejectUnsupportedDSAKeyFields(meta); err != nil {
+			return errResult(err), true
+		}
+		parsedMeta = meta
+	}
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
 		return errResult(err), true
@@ -161,19 +188,9 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 	overlayString(args, "image", &params.Image)
 	overlayString(args, "disk_type", &params.DiskType)
 	overlayString(args, "login", &params.Login)
-	if _, ok := args["ssh_key"]; ok {
-		rawKey := stringArg(args, "ssh_key")
-		if rawKey == "" {
-			params.SSHKey = ""
-			params.CallerSSHKey = false
-		} else {
-			validKey, err := deployplan.ParseOwnerPublicKey(rawKey)
-			if err != nil {
-				return errResult(err), true
-			}
-			params.SSHKey = validKey
-			params.CallerSSHKey = true
-		}
+	if hasSSHKeyArg {
+		params.SSHKey = parsedSSHKey
+		params.CallerSSHKey = parsedSSHKey != ""
 	} else if params.CallerSSHKey {
 		validKey, err := deployplan.ParseOwnerPublicKey(params.SSHKey)
 		if err != nil {
@@ -188,12 +205,8 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 		params.Ports = ports
 	}
 	overlayString(args, "cidr", &params.Cidr)
-	if _, ok := args["image_metadata"]; ok {
-		meta, err := metadataArg(args, "image_metadata")
-		if err != nil {
-			return usageResult(err), true
-		}
-		params.Meta = meta
+	if hasMetaArg {
+		params.Meta = parsedMeta
 	}
 
 	// Keep the caller's own SourceParams separate from the server's local

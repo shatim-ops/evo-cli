@@ -14,12 +14,16 @@ import (
 	stderrors "errors"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/deploy"
@@ -451,6 +455,112 @@ func TestDeployPreview_UnavailableCatalog_DSARefusedBeforePreview(t *testing.T) 
 		}
 		if p.BootImage != nil {
 			t.Fatalf("test setup error: expected BootImage==nil, got %+v", p.BootImage)
+		}
+	})
+}
+
+type countingAuth struct {
+	calls int
+}
+
+func (a *countingAuth) Token(context.Context) (auth.Token, error) {
+	a.calls++
+	return auth.Token{Value: "test-token", ExpiresAt: time.Now().Add(time.Hour)}, nil
+}
+
+// D134: DeployPreview and Deploy refuse an active ssh-dss key in
+// .evo/user_authorized_keys (or .evo.yaml image_metadata.public_key) before
+// any IAM/cloud HTTP call, while accepting modern keys with standard
+// authorized_keys options (no-pty, no-port-forwarding, restrict).
+func TestDeployPreview_UserAuthorizedKeys_DSARefusedZeroCallsAndModernOptionsAccepted(t *testing.T) {
+	dsaKey := images.SSHKeyAlgoDSA + " " + real1024DSAPubBlobB64 + " legacy@host"
+	_, clientPub := testEngineClientKey(t)
+	edKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(clientPub))) + " owner@host"
+
+	for _, tc := range []struct {
+		name    string
+		content string
+	}{
+		{"bare_dsa", dsaKey + "\n"},
+		{"no_pty_dsa", "no-pty " + dsaKey + "\n"},
+		{"command_no_pty_dsa", `command="echo hi",no-pty ` + dsaKey + "\n"},
+		{"mixed_ed25519_and_dsa", "no-pty " + edKey + "\n" + dsaKey + "\n"},
+	} {
+		t.Run("refuse_user_authorized_keys_"+tc.name, func(t *testing.T) {
+			cloud := catalogForDeploy()
+			eng, dir := newTestEngine(t, cloud, newMockDeployer())
+			authCount := &countingAuth{}
+			eng.Auth = authCount
+			opts := newDeployOpts(t, dir)
+			eng.Config.ComposeFile = opts.ComposeFile
+			eng.Config.ImageID = imgUbuntu
+
+			keyPath := filepath.Join(dir, ".evo", "user_authorized_keys")
+			if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(keyPath, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			p, err := eng.DeployPreview(context.Background(), "")
+			if p != nil || clerrors.Reason(err) != clerrors.CodeConfigInvalid {
+				t.Fatalf("DeployPreview = (%v, %v), want nil + CONFIG_INVALID", p, err)
+			}
+			if !strings.Contains(err.Error(), "ssh-dss") || !strings.Contains(err.Error(), "user_authorized_keys") {
+				t.Errorf("DeployPreview error = %q, want ssh-dss and user_authorized_keys", err.Error())
+			}
+			if authCount.calls != 0 {
+				t.Errorf("DeployPreview made %d auth calls before refusing DSA user_authorized_keys, want 0", authCount.calls)
+			}
+
+			if err := eng.Deploy(context.Background(), opts); clerrors.Reason(err) != clerrors.CodeConfigInvalid {
+				t.Fatalf("Deploy reason = %q, want CONFIG_INVALID (err=%v)", clerrors.Reason(err), err)
+			}
+			if authCount.calls != 0 {
+				t.Errorf("Deploy made %d auth calls before refusing DSA user_authorized_keys, want 0", authCount.calls)
+			}
+		})
+	}
+
+	t.Run("accept_modern_keys_with_options_in_user_authorized_keys", func(t *testing.T) {
+		cloud := catalogForDeploy()
+		eng, dir := newTestEngine(t, cloud, newMockDeployer())
+		opts := newDeployOpts(t, dir)
+		eng.Config.ComposeFile = opts.ComposeFile
+		eng.Config.ImageID = imgUbuntu
+
+		keyPath := filepath.Join(dir, ".evo", "user_authorized_keys")
+		if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		content := "no-pty " + edKey + "\nno-port-forwarding,no-pty " + edKey + "\n"
+		if err := os.WriteFile(keyPath, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		p, err := eng.DeployPreview(context.Background(), "")
+		if err != nil || p == nil {
+			t.Fatalf("DeployPreview refused modern keys with options in user_authorized_keys: p=%v err=%v", p, err)
+		}
+	})
+
+	t.Run("zero_auth_calls_on_dsa_in_image_metadata_public_key", func(t *testing.T) {
+		cloud := catalogForDeploy()
+		eng, dir := newTestEngine(t, cloud, newMockDeployer())
+		authCount := &countingAuth{}
+		eng.Auth = authCount
+		opts := newDeployOpts(t, dir)
+		eng.Config.ComposeFile = opts.ComposeFile
+		eng.Config.ImageID = imgUbuntu
+		eng.Config.ImageMetadata = map[string]string{"public_key": "no-pty " + dsaKey}
+
+		p, err := eng.DeployPreview(context.Background(), "")
+		if p != nil || clerrors.Reason(err) != clerrors.CodeConfigInvalid {
+			t.Fatalf("DeployPreview = (%v, %v), want nil + CONFIG_INVALID", p, err)
+		}
+		if authCount.calls != 0 {
+			t.Errorf("DeployPreview made %d auth calls for DSA public_key, want 0", authCount.calls)
 		}
 	})
 }

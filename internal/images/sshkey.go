@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 
+	"golang.org/x/crypto/ssh"
+
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
@@ -85,6 +87,78 @@ func ErrUnsupportedDSAMetadataField(fieldName string) error {
 		i18n.Tf("image metadata field %q uses unsupported SSH key algorithm ssh-dss (DSA)", "поле метаданных образа %q использует неподдерживаемый алгоритм SSH-ключа ssh-dss (DSA)", fieldName),
 		i18n.Tf("DSA (ssh-dss) keys are no longer supported. Generate an Ed25519 key (ssh-keygen -t ed25519) or set image_metadata.%[1]s (evo vm create: --meta %[1]s=…) to an RSA/ECDSA OpenSSH .pub key.",
 			"Ключи DSA (ssh-dss) больше не поддерживаются. Создайте ключ Ed25519 (ssh-keygen -t ed25519) или передайте в image_metadata.%[1]s (evo vm create: --meta %[1]s=…) публичный ключ RSA или ECDSA из файла .pub.", fieldName))
+}
+
+// ParseOwnerPublicKeyLine validates a single-line OpenSSH public key entry
+// (plain or with standard authorized_keys options as accepted by
+// ssh.ParseAuthorizedKey), rejecting empty values, multiline input, NUL bytes,
+// OpenSSH certificates, and unsupported/invalid keys (including legacy ssh-dss).
+// On success it returns the trimmed entry verbatim (preserving any
+// authorized_keys options and trailing comment) and true.
+func ParseOwnerPublicKeyLine(raw string) (string, bool) {
+	key := strings.TrimSpace(raw)
+	if key == "" || strings.ContainsAny(key, "\r\n\x00") {
+		return "", false
+	}
+	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(key))
+	if err != nil {
+		return "", false
+	}
+	if _, cert := pub.(*ssh.Certificate); cert {
+		return "", false
+	}
+	return key, true
+}
+
+// FirstUnsupportedDSAKeyLine scans content line by line (1-based) and returns
+// the line number of the first non-empty, non-comment line that is a
+// well-formed legacy ssh-dss (DSA) public key (plain or with authorized_keys
+// options), or 0 if none is found.
+func FirstUnsupportedDSAKeyLine(content string) int {
+	for i, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if IsUnsupportedDSAKey(trimmed, true) {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+// ErrUnsupportedDSAUserKeysFile builds the CONFIG_INVALID error when a local
+// user authorized_keys file contains an active legacy ssh-dss (DSA) key.
+func ErrUnsupportedDSAUserKeysFile(relPath string, line int) error {
+	return clierrors.New(clierrors.CodeConfigInvalid,
+		i18n.Tf("%s line %d uses unsupported SSH key algorithm ssh-dss (DSA)",
+			"файл %s (строка %d) содержит неподдерживаемый алгоритм SSH-ключа ssh-dss (DSA)", relPath, line),
+		i18n.Tf("DSA (ssh-dss) keys are no longer supported. Replace the ssh-dss entry in %s with an Ed25519 (ssh-keygen -t ed25519), RSA, or ECDSA OpenSSH .pub key.",
+			"Ключи DSA (ssh-dss) больше не поддерживаются. Замените строку ssh-dss в %s на публичный ключ Ed25519 (ssh-keygen -t ed25519), RSA или ECDSA из файла .pub.", relPath))
+}
+
+// RejectUnsupportedDSAKeyFields checks explicit image_metadata values for
+// well-known public SSH key field names (public_key, ssh_key, ssh_public_key)
+// in sorted key order and rejects any active ssh-dss (DSA) key before network
+// calls. Non-key fields (such as text descriptions) are left to schema-aware
+// FillMetadata validation.
+func RejectUnsupportedDSAKeyFields(values map[string]string) error {
+	if len(values) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		if IsKeyMetadataFieldName(k) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if ContainsUnsupportedDSAKey(values[k], true) {
+			return ErrUnsupportedDSAMetadataField(k)
+		}
+	}
+	return nil
 }
 
 // RejectUnsupportedDSAValues checks explicit image_metadata values in sorted

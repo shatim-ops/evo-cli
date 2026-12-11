@@ -5,8 +5,11 @@
 package images
 
 import (
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/base64"
 	"encoding/binary"
 	"math/big"
@@ -88,6 +91,40 @@ func validEd25519PublicKey(t *testing.T, comment string) string {
 		t.Fatal(err)
 	}
 	sp, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sp)))
+	if comment != "" {
+		line += " " + comment
+	}
+	return line
+}
+
+func validRSAPublicKey(t *testing.T, comment string) string {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp, err := ssh.NewPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sp)))
+	if comment != "" {
+		line += " " + comment
+	}
+	return line
+}
+
+func validECDSAPublicKey(t *testing.T, comment string) string {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp, err := ssh.NewPublicKey(&priv.PublicKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,4 +363,109 @@ func TestFillMetadata_ComposeOptionsAndLooksLikeSSHPublicKey(t *testing.T) {
 			t.Errorf("LooksLikeSSHPublicKey(%q) = %v, want %v", tc.s, got, tc.want)
 		}
 	}
+}
+
+func TestFillMetadata_ValidateOwnerKey_AuthorizedKeysOptionsAllowedForModernKeys(t *testing.T) {
+	edKey := validEd25519PublicKey(t, "user@host")
+	rsaKey := validRSAPublicKey(t, "rsa@host")
+	ecdsaKey := validECDSAPublicKey(t, "ecdsa@host")
+	dsaKey := validDSAPublicKey("legacy@host")
+
+	allowedCases := []struct {
+		name string
+		key  string
+	}{
+		{"ed25519_no_pty", "no-pty " + edKey},
+		{"ed25519_no_port_forwarding_no_pty", "no-port-forwarding,no-pty " + edKey},
+		{"rsa_restrict_no_pty", "restrict,no-pty " + rsaKey},
+		{"ecdsa_no_pty", "no-pty " + ecdsaKey},
+		{"ed25519_command_option", `command="/usr/bin/true",no-pty ` + edKey},
+	}
+	for _, tc := range allowedCases {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			in := inputs()
+			in.ValidateOwnerKey = true
+			in.Values = map[string]string{"public_key": "  " + tc.key + "\n"}
+			meta, res, err := FillMetadata(ubuntu(), in)
+			if err != nil {
+				t.Fatalf("modern key with options (%q) rejected: %v", tc.key, err)
+			}
+			if meta["public_key"] != tc.key || !res.CallerKey {
+				t.Errorf("meta[public_key]=%q (want %q) CallerKey=%v", meta["public_key"], tc.key, res.CallerKey)
+			}
+		})
+	}
+
+	rejectedDSACases := []struct {
+		name string
+		key  string
+	}{
+		{"bare_dsa", dsaKey},
+		{"no_pty_dsa", "no-pty " + dsaKey},
+		{"command_no_pty_dsa", `command="echo hi",no-pty ` + dsaKey},
+		{"mixed_ed25519_and_dsa", edKey + "\n" + dsaKey},
+	}
+	for _, tc := range rejectedDSACases {
+		t.Run("reject_dsa_"+tc.name, func(t *testing.T) {
+			in := inputs()
+			in.ValidateOwnerKey = true
+			in.Values = map[string]string{"public_key": tc.key}
+			_, _, err := FillMetadata(ubuntu(), in)
+			if err == nil {
+				t.Fatalf("DSA variant %q unexpectedly accepted", tc.key)
+			}
+			if got := clierrors.Reason(err); got != clierrors.CodeConfigInvalid {
+				t.Fatalf("reason = %q, want %q (err: %v)", got, clierrors.CodeConfigInvalid, err)
+			}
+			ce := err.(*clierrors.CLIError)
+			if !strings.Contains(ce.Message, "ssh-dss") || !strings.Contains(ce.Message, "DSA") {
+				t.Errorf("message = %q, want ssh-dss (DSA)", ce.Message)
+			}
+		})
+	}
+
+	t.Run("reject_multiline_modern_keys_and_garbage_without_forbidding_options_in_hint", func(t *testing.T) {
+		for _, lang := range []string{i18n.EN, i18n.RU} {
+			prev := i18n.Lang()
+			i18n.SetLang(lang)
+			t.Cleanup(func() { i18n.SetLang(prev) })
+
+			for _, bad := range []string{edKey + "\n" + rsaKey, "garbage-line", "no-pty " + edKey + "\x00"} {
+				in := inputs()
+				in.ValidateOwnerKey = true
+				in.Values = map[string]string{"public_key": bad}
+				_, _, err := FillMetadata(ubuntu(), in)
+				if got := clierrors.Reason(err); got != clierrors.CodeConfigInvalid {
+					t.Fatalf("lang=%s bad=%q: reason=%q, want CONFIG_INVALID", lang, bad, got)
+				}
+				ce := err.(*clierrors.CLIError)
+				if strings.Contains(ce.Hint, "without authorized_keys options") || strings.Contains(ce.Hint, "без опций authorized_keys") {
+					t.Errorf("lang=%s hint still forbids authorized_keys options: %q", lang, ce.Hint)
+				}
+			}
+		}
+	})
+
+	t.Run("reject_unsupported_dsa_key_fields_and_user_keys_line", func(t *testing.T) {
+		if err := RejectUnsupportedDSAKeyFields(map[string]string{"description": dsaKey}); err != nil {
+			t.Errorf("non-key field description unexpectedly rejected: %v", err)
+		}
+		if err := RejectUnsupportedDSAKeyFields(map[string]string{"public_key": "no-pty " + edKey}); err != nil {
+			t.Errorf("modern key with options unexpectedly rejected: %v", err)
+		}
+		for _, field := range []string{"public_key", "ssh_key", "ssh_public_key"} {
+			for _, bad := range []string{dsaKey, "no-pty " + dsaKey, `command="x",no-pty ` + dsaKey, edKey + "\n" + dsaKey} {
+				err := RejectUnsupportedDSAKeyFields(map[string]string{field: bad})
+				if got := clierrors.Reason(err); got != clierrors.CodeConfigInvalid {
+					t.Errorf("RejectUnsupportedDSAKeyFields(%s=%q) reason=%q, want CONFIG_INVALID", field, bad, got)
+				}
+			}
+		}
+		if got := FirstUnsupportedDSAKeyLine("# comment\nno-pty " + edKey + "\n"); got != 0 {
+			t.Errorf("FirstUnsupportedDSAKeyLine(modern) = %d, want 0", got)
+		}
+		if got := FirstUnsupportedDSAKeyLine("# comment\nno-pty " + edKey + "\nno-pty " + dsaKey + "\n"); got != 3 {
+			t.Errorf("FirstUnsupportedDSAKeyLine(mixed) = %d, want 3", got)
+		}
+	})
 }

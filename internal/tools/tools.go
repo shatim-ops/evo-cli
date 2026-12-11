@@ -2231,6 +2231,11 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	if err != nil {
 		return nil, err
 	}
+	// Reject legacy ssh-dss (DSA) keys in well-known key metadata fields
+	// locally before acquiring an IAM token or reading the cloud catalogue (D134).
+	if err := images.RejectUnsupportedDSAKeyFields(metaValues); err != nil {
+		return nil, err
+	}
 	// The engine of the preview and of the call alike: a configuration
 	// that cannot be built, or that names no project (engineFor), no image
 	// or no zone (provisionInputError), fails the call whatever the person
@@ -2240,6 +2245,9 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		err = stderrors.New("engine unavailable")
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := engine.CheckUserAuthorizedKeys(eng.StateDir); err != nil {
 		return nil, err
 	}
 	if missing, fields, err := provisionInputError(ctx, eng); err != nil {

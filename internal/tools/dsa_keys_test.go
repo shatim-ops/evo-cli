@@ -7,6 +7,8 @@ package tools
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"os"
@@ -18,6 +20,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
@@ -1378,4 +1381,270 @@ func TestDeployPlanAndApply_D134_CustomKeyWithNonKeyPublicKeyField(t *testing.T)
 			})
 		}
 	})
+}
+
+func testRSAPubKey(t *testing.T, comment string) string {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp, err := ssh.NewPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sp))) + " " + comment
+}
+
+type countingAuthToken struct {
+	calls atomic.Int32
+}
+
+func (c *countingAuthToken) Token(context.Context) (auth.Token, error) {
+	c.calls.Add(1)
+	return auth.Token{Value: "tok", ExpiresAt: time.Now().Add(time.Hour)}, nil
+}
+
+// D134: standard authorized_keys options (no-pty, no-port-forwarding, restrict)
+// are accepted and preserved verbatim for modern keys across deploy_plan,
+// deploy_apply, provision, and .evo/user_authorized_keys; ssh-dss (bare, with
+// options, or mixed) is rejected locally with CONFIG_INVALID and 0 auth/cloud
+// calls, including .evo/user_authorized_keys on provision preview.
+func TestAuthorizedKeysOptions_ModernAcceptedAndDSARejectedZeroCalls(t *testing.T) {
+	edKey := testPubKey(t, "ed@host")
+	rsaKey := testRSAPubKey(t, "rsa@host")
+	dsaKey := testValidDSAKey("legacy@host")
+
+	modernKeys := []struct {
+		name string
+		key  string
+	}{
+		{"no_pty_ed25519", "no-pty " + edKey},
+		{"no_port_forwarding_no_pty_ed25519", "no-port-forwarding,no-pty " + edKey},
+		{"restrict_no_pty_rsa", "restrict,no-pty " + rsaKey},
+	}
+
+	dsaKeys := []struct {
+		name string
+		key  string
+	}{
+		{"bare_dsa", dsaKey},
+		{"no_pty_dsa", "no-pty " + dsaKey},
+		{"command_no_pty_dsa", `command="echo hi",no-pty ` + dsaKey},
+		{"mixed_ed25519_and_dsa", edKey + "\n" + dsaKey},
+	}
+
+	for _, tc := range modernKeys {
+		t.Run("deploy_plan_and_apply_accept_"+tc.name, func(t *testing.T) {
+			base := &faultCloud{noDial: true}
+			cloud := &ubuntuMetaFaultCloud{faultCloud: base}
+			r, dir := newNamedImageRegistry(t, cloud, faultImage, "")
+
+			// 1. deploy_plan via ssh_key
+			planText, isErr := r.handlers["deploy_plan"](context.Background(), map[string]any{
+				"name":    "web",
+				"ssh_key": tc.key,
+			})
+			if isErr {
+				t.Fatalf("deploy_plan(ssh_key=%q) failed: %s", tc.key, planText)
+			}
+			planID, _ := faultJSON(t, planText)["plan_id"].(string)
+			saved, err := deployplan.Load(dir, planID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.PublicKey != tc.key || saved.MetaStatic["public_key"] != tc.key {
+				t.Errorf("saved plan truncated/altered key: PublicKey=%q MetaStatic=%q want %q", saved.PublicKey, saved.MetaStatic["public_key"], tc.key)
+			}
+			if saved.SSHKeyFingerprint != deployplan.KeyFingerprint(tc.key) || saved.SSHKeyFingerprint == "" {
+				t.Errorf("saved plan fingerprint=%q, want %q", saved.SSHKeyFingerprint, deployplan.KeyFingerprint(tc.key))
+			}
+
+			// deploy_apply unconfirmed reaches confirmation_required
+			previewText, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": planID})
+			if !isErr || faultJSON(t, previewText)["status"] != "confirmation_required" {
+				t.Fatalf("deploy_apply preview failed for %q: %s", tc.key, previewText)
+			}
+
+			// 2. deploy_plan via image_metadata.public_key
+			metaPlanText, isErr := r.handlers["deploy_plan"](context.Background(), map[string]any{
+				"name":           "web2",
+				"image_metadata": map[string]any{"public_key": tc.key},
+			})
+			if isErr {
+				t.Fatalf("deploy_plan(image_metadata.public_key=%q) failed: %s", tc.key, metaPlanText)
+			}
+			metaPlanID, _ := faultJSON(t, metaPlanText)["plan_id"].(string)
+			metaSaved, err := deployplan.Load(dir, metaPlanID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if metaSaved.MetaStatic["public_key"] != tc.key {
+				t.Errorf("saved meta plan public_key=%q, want %q", metaSaved.MetaStatic["public_key"], tc.key)
+			}
+
+			// 3. provision via image_metadata.public_key reaches confirmation_required
+			provText, isErr := r.handlers["provision"](context.Background(), map[string]any{
+				"name":           "web3",
+				"image_metadata": map[string]any{"public_key": tc.key},
+			})
+			if !isErr || faultJSON(t, provText)["status"] != "confirmation_required" {
+				t.Fatalf("provision(%q) = %s (isErr=%v), want confirmation_required", tc.key, provText, isErr)
+			}
+		})
+	}
+
+	t.Run("user_authorized_keys_modern_options_accepted_in_deploy_plan_and_provision", func(t *testing.T) {
+		base := &faultCloud{}
+		cloud := &ubuntuMetaFaultCloud{faultCloud: base}
+		r, dir := newNamedImageRegistry(t, cloud, faultImage, "")
+		keyDir := config.DataDir(dir)
+		if err := os.MkdirAll(keyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		lines := []string{
+			"no-pty " + edKey,
+			"no-port-forwarding,no-pty " + edKey,
+			"restrict,no-pty " + rsaKey,
+		}
+		if err := os.WriteFile(filepath.Join(keyDir, userKeysFile), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		keys, rejected, _ := loadUserKeyLines(dir)
+		if len(rejected) != 0 || len(keys) != len(lines) {
+			t.Fatalf("loadUserKeyLines: keys=%v rejected=%v, want %d accepted and 0 rejected", keys, rejected, len(lines))
+		}
+		for i, want := range lines {
+			if keys[i] != want {
+				t.Errorf("keys[%d] = %q, want %q", i, keys[i], want)
+			}
+		}
+
+		planText, isErr := r.handlers["deploy_plan"](context.Background(), map[string]any{"name": "web"})
+		if isErr {
+			t.Fatalf("deploy_plan with modern optioned user_authorized_keys failed: %s", planText)
+		}
+		provText, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web"})
+		if !isErr || faultJSON(t, provText)["status"] != "confirmation_required" {
+			t.Fatalf("provision with modern optioned user_authorized_keys = %s, want confirmation_required", provText)
+		}
+	})
+
+	newZeroCallRegistry := func(t *testing.T) (*Registry, *countingAuthToken, *faultCloud, string) {
+		t.Helper()
+		faultToolsIsolate(t)
+		dir := t.TempDir()
+		base := &faultCloud{}
+		cloud := &ubuntuMetaFaultCloud{faultCloud: base}
+		tok := &countingAuthToken{}
+		deployKey := testPubKey(t, "agent@evo")
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			var buf bytes.Buffer
+			return &engine.Engine{
+				Config: config.Config{
+					ProjectID: faultProject,
+					Region:    faultZone,
+					ImageID:   faultImage,
+					Flavor:    "low-1-1",
+					DiskSize:  10,
+					KeyID:     "k",
+					Secret:    "s",
+				},
+				Auth:      tok,
+				Cloud:     cloud,
+				Printer:   output.NewWithWriter(&buf, output.ModeText, false),
+				StateDir:  dir,
+				SSHKeyPEM: []byte("fake-key"),
+				SSHPubKey: deployKey,
+				Timings:   faultToolsTimings(),
+			}, nil
+		})
+		r.SetStateDir(dir)
+		return r, tok, base, dir
+	}
+
+	for _, tc := range dsaKeys {
+		t.Run("zero_calls_deploy_plan_ssh_key_"+tc.name, func(t *testing.T) {
+			r, tok, base, _ := newZeroCallRegistry(t)
+			text, isErr := r.handlers["deploy_plan"](context.Background(), map[string]any{
+				"name":    "web",
+				"ssh_key": tc.key,
+			})
+			if !isErr {
+				t.Fatalf("expected CONFIG_INVALID, got: %s", text)
+			}
+			resp := faultJSON(t, text)
+			if resp["reason"] != clierrors.CodeConfigInvalid {
+				t.Fatalf("reason = %v, want CONFIG_INVALID (%s)", resp["reason"], text)
+			}
+			if errText, _ := resp["error"].(string); !strings.Contains(errText, "ssh-dss") {
+				t.Errorf("error = %q, want ssh-dss diagnostic", errText)
+			}
+			if tok.calls.Load() != 0 || len(base.callLog()) != 0 {
+				t.Errorf("expected 0 auth and 0 cloud calls, got auth=%d cloud=%v", tok.calls.Load(), base.callLog())
+			}
+		})
+
+		t.Run("zero_calls_deploy_plan_meta_public_key_"+tc.name, func(t *testing.T) {
+			r, tok, base, _ := newZeroCallRegistry(t)
+			text, isErr := r.handlers["deploy_plan"](context.Background(), map[string]any{
+				"name":           "web",
+				"image_metadata": map[string]any{"public_key": tc.key},
+			})
+			if !isErr || faultJSON(t, text)["reason"] != clierrors.CodeConfigInvalid {
+				t.Fatalf("expected CONFIG_INVALID, got isErr=%v body=%s", isErr, text)
+			}
+			if tok.calls.Load() != 0 || len(base.callLog()) != 0 {
+				t.Errorf("expected 0 auth and 0 cloud calls, got auth=%d cloud=%v", tok.calls.Load(), base.callLog())
+			}
+		})
+
+		t.Run("zero_calls_provision_meta_public_key_"+tc.name, func(t *testing.T) {
+			r, tok, base, _ := newZeroCallRegistry(t)
+			text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+				"name":           "web",
+				"image_metadata": map[string]any{"public_key": tc.key},
+			})
+			if !isErr {
+				t.Fatalf("expected CONFIG_INVALID, got: %s", text)
+			}
+			resp := faultJSON(t, text)
+			if resp["reason"] != clierrors.CodeConfigInvalid {
+				t.Fatalf("reason = %v, want CONFIG_INVALID (%s)", resp["reason"], text)
+			}
+			if errText, _ := resp["error"].(string); !strings.Contains(errText, "ssh-dss") {
+				t.Errorf("error = %q, want ssh-dss diagnostic", errText)
+			}
+			if tok.calls.Load() != 0 || len(base.callLog()) != 0 {
+				t.Errorf("expected 0 auth and 0 cloud calls, got auth=%d cloud=%v", tok.calls.Load(), base.callLog())
+			}
+		})
+
+		t.Run("zero_calls_provision_user_authorized_keys_"+tc.name, func(t *testing.T) {
+			r, tok, base, dir := newZeroCallRegistry(t)
+			keyDir := config.DataDir(dir)
+			if err := os.MkdirAll(keyDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(keyDir, userKeysFile), []byte(tc.key+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web"})
+			if !isErr {
+				t.Fatalf("expected CONFIG_INVALID for DSA user_authorized_keys, got: %s", text)
+			}
+			resp := faultJSON(t, text)
+			if resp["reason"] != clierrors.CodeConfigInvalid {
+				t.Fatalf("reason = %v, want CONFIG_INVALID (%s)", resp["reason"], text)
+			}
+			if errText, _ := resp["error"].(string); !strings.Contains(errText, "ssh-dss") || !strings.Contains(errText, "user_authorized_keys") {
+				t.Errorf("error = %q, want ssh-dss and user_authorized_keys", errText)
+			}
+			if tok.calls.Load() != 0 || len(base.callLog()) != 0 {
+				t.Errorf("expected 0 auth and 0 cloud calls, got auth=%d cloud=%v", tok.calls.Load(), base.callLog())
+			}
+		})
+	}
 }

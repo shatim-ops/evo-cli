@@ -15,7 +15,6 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
-	"golang.org/x/crypto/ssh"
 )
 
 // Field types of image_metadata as the catalogue declares them
@@ -287,17 +286,15 @@ func FillMetadata(fields []provision.ImageMetadataField, in Inputs) (map[string]
 				loginFrom[f.Name] = true
 			case kindKey:
 				if in.ValidateOwnerKey {
-					key := strings.TrimSpace(v)
-					pub, _, options, _, err := ssh.ParseAuthorizedKey([]byte(key))
-					_, cert := pub.(*ssh.Certificate)
-					if err != nil || len(options) != 0 || cert || strings.ContainsAny(key, "\r\n\x00") {
+					key, ok := ParseOwnerPublicKeyLine(v)
+					if !ok {
 						if ContainsUnsupportedDSAKey(v, true) {
 							return nil, res, ErrUnsupportedDSAMetadataField(f.Name)
 						}
 						return nil, res, clierrors.New(clierrors.CodeConfigInvalid,
 							i18n.Tf("image metadata field %q requires a public SSH key", "полю метаданных образа %q нужен публичный SSH-ключ", f.Name),
-							i18n.Tf("Set image_metadata.%[1]s (evo vm create: --meta %[1]s=…) to one OpenSSH .pub key without authorized_keys options (Ed25519, RSA, or ECDSA; DSA/ssh-dss is not supported).",
-								"Передайте в image_metadata.%[1]s (evo vm create: --meta %[1]s=…) один публичный ключ OpenSSH из файла .pub без опций authorized_keys (Ed25519, RSA или ECDSA; DSA/ssh-dss не поддерживается).", f.Name))
+							i18n.Tf("Set image_metadata.%[1]s (evo vm create: --meta %[1]s=…) to one OpenSSH .pub key (standard authorized_keys options are allowed; Ed25519, RSA, or ECDSA; DSA/ssh-dss is not supported).",
+								"Передайте в image_metadata.%[1]s (evo vm create: --meta %[1]s=…) один публичный ключ OpenSSH из файла .pub (допустимы стандартные опции authorized_keys; поддерживаются Ed25519, RSA или ECDSA; DSA/ssh-dss не поддерживается).", f.Name))
 					}
 					meta[f.Name] = key
 				} else if ContainsUnsupportedDSAKey(v, true) {
