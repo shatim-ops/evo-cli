@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -406,4 +407,111 @@ func TestVpcRouteDelete_DeletedAndDeletingStates(t *testing.T) {
 			}
 		})
 	}
+}
+
+// D61: if the same route ID appears across multiple list pages with conflicting
+// states (including DELETING or DELETED on either page), vpc_route_delete must
+// refuse with API_ERROR and zero DELETE requests for both page orders and both
+// confirmed values. A single active route still previews and deletes normally.
+func TestVpcRouteDelete_D61ConflictingStatesAcrossPages(t *testing.T) {
+	const otherRouteID = "22220000-0000-4000-8000-000000000002"
+	for _, tc := range []struct {
+		name        string
+		page1Status string
+		page2Status string
+	}{
+		{"created_then_deleting", "CREATED", "ROUTE_STATUS_DELETING"},
+		{"deleting_then_created", "ROUTE_STATUS_DELETING", "CREATED"},
+		{"created_then_deleted", "ROUTE_STATUS_CREATED", "ROUTE_STATUS_DELETED"},
+		{"deleted_then_created", "ROUTE_STATUS_DELETED", "ROUTE_STATUS_CREATED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, confirmed := range []bool{false, true} {
+				page1Reads, page2Reads, deletes := 0, 0, 0
+				f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+					w.Header().Set("Content-Type", "application/json")
+					if r.Method != http.MethodGet {
+						deletes++
+						w.WriteHeader(http.StatusConflict)
+						_, _ = io.WriteString(w, `{"message":"unexpected write"}`)
+						return true
+					}
+					if strings.HasSuffix(r.URL.Path, "/routes/static") {
+						if r.URL.Query().Get("pageToken") == "page-2" {
+							page2Reads++
+							_, _ = fmt.Fprintf(w, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24","status":%q,"vpcId":%q},{"id":%q,"subnet":"198.51.100.0/24","status":"ROUTE_STATUS_CREATED","vpcId":%q}]}`,
+								liveID, tc.page2Status, liveID, otherRouteID, liveID)
+							return true
+						}
+						page1Reads++
+						_, _ = fmt.Fprintf(w, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24","status":%q,"vpcId":%q}],"nextPageToken":"page-2"}`,
+							liveID, tc.page1Status, liveID)
+						return true
+					}
+					if strings.HasSuffix(r.URL.Path, "/vpcs/"+liveID) {
+						_, _ = fmt.Fprintf(w, `{"id":%q,"name":"default","projectId":%q}`, liveID, dbaasProject)
+						return true
+					}
+					return false
+				}}
+				r := apiFakeRegistry(t, f)
+				out, text, isErr := callNamed(t, r, "vpc_route_delete", map[string]any{
+					"vpc_id":    liveID,
+					"route_id":  liveID,
+					"confirmed": confirmed,
+				})
+				if page1Reads != 1 || page2Reads != 1 {
+					t.Errorf("D61 %s confirmed=%v: page reads = (%d, %d), want (1, 1)", tc.name, confirmed, page1Reads, page2Reads)
+				}
+				if !isErr || out["reason"] != clierrors.CodeAPIError || out["status"] == "confirmation_required" {
+					t.Errorf("D61 %s confirmed=%v: want API_ERROR without confirmation on conflicting route states, got %s", tc.name, confirmed, text)
+				}
+				if deletes != 0 {
+					t.Errorf("D61 %s confirmed=%v: sent %d DELETE(s), want 0: %v", tc.name, confirmed, deletes, f.calls)
+				}
+			}
+		})
+	}
+
+	t.Run("single_active_route_control", func(t *testing.T) {
+		deletes := 0
+		f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/routes/static/"+liveID) {
+				deletes++
+				_, _ = fmt.Fprintf(w, `{"id":%q,"resourceId":%q,"done":false}`, faultID(33), liveID)
+				return true
+			}
+			if r.Method != http.MethodGet {
+				t.Errorf("D61 single_active_route_control: unexpected %s %s", r.Method, r.URL)
+				return false
+			}
+			if strings.HasSuffix(r.URL.Path, "/routes/static") {
+				_, _ = fmt.Fprintf(w, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24","status":"ROUTE_STATUS_CREATED","vpcId":%q}]}`, liveID, liveID)
+				return true
+			}
+			if strings.HasSuffix(r.URL.Path, "/vpcs/"+liveID) {
+				_, _ = fmt.Fprintf(w, `{"id":%q,"name":"default","projectId":%q}`, liveID, dbaasProject)
+				return true
+			}
+			return false
+		}}
+		r := apiFakeRegistry(t, f)
+		out, text, isErr := callNamed(t, r, "vpc_route_delete", map[string]any{
+			"vpc_id":    liveID,
+			"route_id":  liveID,
+			"confirmed": false,
+		})
+		if !isErr || out["status"] != "confirmation_required" || deletes != 0 {
+			t.Fatalf("D61 single_active_route_control confirmed=false: want confirmation_required with 0 DELETEs, got deletes=%d %s", deletes, text)
+		}
+		out, text, isErr = callNamed(t, r, "vpc_route_delete", map[string]any{
+			"vpc_id":    liveID,
+			"route_id":  liveID,
+			"confirmed": true,
+		})
+		if isErr || out["status"] != "deleting" || out["operation_id"] != faultID(33) || deletes != 1 {
+			t.Fatalf("D61 single_active_route_control confirmed=true: want deleting with 1 DELETE, got deletes=%d %s", deletes, text)
+		}
+	})
 }

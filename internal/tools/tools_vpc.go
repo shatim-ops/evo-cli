@@ -9,12 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"slices"
-	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/vpc"
 )
@@ -314,14 +313,30 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return nil, err
 	}
-	idx := slices.IndexFunc(view.routes, func(m map[string]any) bool { return m["id"] == routeID })
-	if idx < 0 {
+	var matches []map[string]any
+	for _, m := range view.routes {
+		if stringArg(m, "id") == routeID {
+			matches = append(matches, m)
+		}
+	}
+	if len(matches) == 0 {
 		return answered(s.deleteFailed("vpc_route_delete", routeID, clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("no route %s in VPC %s", "маршрута %s в VPC %s нет", routeID, vpcID), ""))), nil
 	}
-	route := view.routes[idx]
+	prefix := decls["vpc_route_delete"].Delete.statePrefix
+	route := matches[0]
 	status := firstNonEmptyStr(stringArg(route, "status"), stringArg(route, "state"))
-	state := strings.TrimPrefix(status, decls["vpc_route_delete"].Delete.statePrefix)
+	state := statusWithoutPrefix(status, prefix)
+	for _, other := range matches[1:] {
+		otherStatus := firstNonEmptyStr(stringArg(other, "status"), stringArg(other, "state"))
+		if statusWithoutPrefix(otherStatus, prefix) != state || stringArg(other, "subnet") != stringArg(route, "subnet") {
+			return nil, pager.Incomplete(i18n.Tf(
+				"route %s appeared on multiple list pages with conflicting state",
+				"маршрут %s встретился на страницах списка с противоречивым состоянием",
+				routeID,
+			))
+		}
+	}
 	if statusGone(state) {
 		return answered(s.deleteFailed("vpc_route_delete", routeID, clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("route %s in VPC %s is %s", "маршрут %s в VPC %s в состоянии %s", routeID, vpcID, quoteCloud(status)), ""))), nil

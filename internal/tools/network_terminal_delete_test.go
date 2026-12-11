@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
@@ -258,6 +259,105 @@ func TestVpcRouteDelete_DeletingPreservesSignedDeleteReceipt(t *testing.T) {
 				if deletes != 1 || polls != 0 || madeFiles(t, r) != 1 {
 					t.Fatalf("deletes=%d polls=%d receipts=%d, want 1, 0, 1: %s", deletes, polls, madeFiles(t, r), reply)
 				}
+			}
+		})
+	}
+}
+
+// D61: when a single VPC route is read in ROUTE_STATUS_DELETING after a restart
+// and matches a signed delete receipt, the answer must keep resource_status and
+// its _untrusted marking alongside already_deleting, operation_id and
+// next_tool=vpc_operation, with zero additional DELETEs. When the route is
+// already absent from the list, resource_status must not be invented.
+func TestVpcRouteDelete_D61DeletingWithSignedReceiptKeepsResourceStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		confirmed          bool
+		absentAfterRestart bool
+	}{
+		{name: "deleting_confirmed_false", confirmed: false},
+		{name: "deleting_confirmed_true", confirmed: true},
+		{name: "absent_does_not_invent_resource_status", confirmed: true, absentAfterRestart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			faultToolsIsolate(t)
+			postPath := "/v1/vpcs/" + faultVPC + "/routes/static"
+			operationPath := "/v1/vpcs/operations/"
+			createArgs := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.3/24", "next_hop_vip_id": resForeign, "confirmed": true}
+			firstDeleteArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
+			repeatDeleteArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": tc.confirmed}
+
+			root := t.TempDir()
+			visible := false
+			routeStatus := "ROUTE_STATUS_CREATED"
+			posts, deletes, polls := 0, 0, 0
+			api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+				switch {
+				case req.Method == http.MethodPost && req.URL.Path == postPath:
+					posts++
+					visible = true
+					fmt.Fprintf(w, `{"id":%q}`, receiptOperationID)
+				case req.Method == http.MethodDelete && req.URL.Path == postPath+"/"+resMine:
+					deletes++
+					routeStatus = "ROUTE_STATUS_DELETING"
+					fmt.Fprintf(w, `{"id":%q,"done":false}`, resOther)
+				case req.Method == http.MethodGet && req.URL.Path == operationPath+resOther:
+					polls++
+					fmt.Fprintf(w, `{"id":%q,"done":false,"resourceId":%q}`, resOther, resMine)
+				case req.Method == http.MethodGet && req.URL.Path == postPath:
+					routes := []map[string]any{}
+					if visible {
+						routes = append(routes, map[string]any{
+							"id":     resMine,
+							"subnet": "192.0.2.0/24",
+							"status": routeStatus,
+							"vpcId":  faultVPC,
+						})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"routes": routes})
+				case req.URL.Path == "/v1/vpcs/"+faultVPC:
+					fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
+				default:
+					t.Fatalf("D61 %s: unexpected %s %s", tc.name, req.Method, req.URL)
+				}
+				return true
+			}}
+
+			fresh := func() *Registry { r := apiFakeRegistry(t, api); r.SetStateDir(root); return r }
+			r := fresh()
+			if _, reply, bad := callNamed(t, r, "vpc_route_create", createArgs); bad || posts != 1 || madeFiles(t, r) != 1 {
+				t.Fatalf("D61 %s create: %s (posts=%d receipts=%d)", tc.name, reply, posts, madeFiles(t, r))
+			}
+			if m, reply, bad := callNamed(t, r, "vpc_route_delete", firstDeleteArgs); bad || deletes != 1 || m["operation_id"] != resOther {
+				t.Fatalf("D61 %s first delete: %s (deletes=%d)", tc.name, reply, deletes)
+			}
+
+			if tc.absentAfterRestart {
+				visible = false
+			}
+			r = fresh()
+			m, reply, bad := callNamed(t, r, "vpc_route_delete", repeatDeleteArgs)
+			if bad || m["status"] != "deleting" || m["already_deleting"] != true {
+				t.Fatalf("D61 %s repeat delete: want status=deleting and already_deleting=true, got %s", tc.name, reply)
+			}
+			if m["operation_id"] != resOther || m["next_tool"] != "vpc_operation" {
+				t.Fatalf("D61 %s repeat delete: want operation_id=%s and next_tool=vpc_operation, got %s", tc.name, resOther, reply)
+			}
+			if deletes != 1 || polls != 1 || madeFiles(t, r) != 1 {
+				t.Fatalf("D61 %s repeat delete: total deletes=%d polls=%d receipts=%d, want 1, 1, 1: %s", tc.name, deletes, polls, madeFiles(t, r), reply)
+			}
+			if tc.absentAfterRestart {
+				if _, hasStatus := m["resource_status"]; hasStatus {
+					t.Fatalf("D61 %s absent route must not invent resource_status: %s", tc.name, reply)
+				}
+				return
+			}
+			if m["resource_status"] != "ROUTE_STATUS_DELETING" {
+				t.Fatalf("D61 %s repeat delete lost resource_status: %s", tc.name, reply)
+			}
+			untrusted, _ := m["_untrusted"].([]any)
+			if !slices.Contains(untrusted, any("resource_status")) {
+				t.Fatalf("D61 %s repeat delete missing resource_status in _untrusted %v: %s", tc.name, untrusted, reply)
 			}
 		})
 	}

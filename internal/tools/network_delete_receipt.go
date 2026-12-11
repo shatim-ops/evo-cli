@@ -314,14 +314,14 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 								}
 								state := r.readDeleteOperation(ctx, previous)
 								if state != deleteRefused && !(state == deleteMissing && previous.deleteWaitExpired(state)) {
-									return answered(deleteProgress(previous, id, "deleting"), false), nil
+									return answered(deleteProgressWithAnswer(previous, id, "deleting", p.answer), false), nil
 								}
 								previous = previous.withoutDelete()
 								d.replace(ctx, &previous)
 								return p, nil
 							}
 							if previous.DeleteStartedAt != 0 && previous.deleting(d.eng) && d.senderActive(ctx, r, tool, args) {
-								return answered(deleteProgress(previous, id, "deleting"), false), nil
+								return answered(deleteProgressWithAnswer(previous, id, "deleting", p.answer), false), nil
 							}
 						}
 					}
@@ -506,12 +506,16 @@ func (r *Registry) deleteResourceMatches(ctx context.Context, d *networkDeletion
 	return err == nil && stringArg(row, "id") == id
 }
 
-func statusGoneWithPrefix(status, prefix string) bool {
+func statusWithoutPrefix(status, prefix string) string {
 	s := strings.ToUpper(strings.TrimSpace(status))
 	if prefix != "" {
 		s = strings.TrimPrefix(s, strings.ToUpper(prefix))
 	}
-	return statusGone(s)
+	return s
+}
+
+func statusGoneWithPrefix(status, prefix string) bool {
+	return statusGone(statusWithoutPrefix(status, prefix))
 }
 
 // A terminal delete is trusted only for its signed operation and resource.
@@ -617,7 +621,7 @@ func (r *Registry) pendingNetworkDelete(ctx context.Context, d *networkDeletion,
 	return deleteProgress(mc, listedID, "waiting"), false
 }
 
-func deleteProgress(mc madeCall, listedID, status string) string {
+func deleteProgressBody(mc madeCall, listedID, status string) map[string]any {
 	out := map[string]any{"status": status, "message": i18n.T("The deletion is still unresolved. Check its progress before creating this resource again.", "Исход удаления ещё не известен. Проверьте его перед повторным созданием ресурса.")}
 	if status == "deleting" {
 		out["already_deleting"] = true
@@ -632,6 +636,28 @@ func deleteProgress(mc madeCall, listedID, status string) string {
 		nextStep(out, "dns_records", map[string]any{"zone_id": strings.TrimPrefix(mc.Target, "zone_id=")})
 	} else {
 		nextStep(out, "vpc_routes", map[string]any{"vpc_id": strings.TrimPrefix(mc.Target, "vpc_id=")})
+	}
+	return out
+}
+
+func deleteProgress(mc madeCall, listedID, status string) string {
+	return toJSON(deleteProgressBody(mc, listedID, status))
+}
+
+func deleteProgressWithAnswer(mc madeCall, listedID, status, priorAnswer string) string {
+	out := deleteProgressBody(mc, listedID, status)
+	if priorAnswer != "" {
+		var prior map[string]any
+		if json.Unmarshal([]byte(priorAnswer), &prior) == nil {
+			if rs := stringArg(prior, "resource_status"); rs != "" {
+				out["resource_status"] = rs
+				cloudText(out, "resource_status")
+			}
+			if target, ok := prior["target"].(map[string]any); ok && len(target) > 0 {
+				out["target"] = target
+				cloudText(out, "target")
+			}
+		}
 	}
 	return toJSON(out)
 }

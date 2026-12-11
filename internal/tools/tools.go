@@ -767,7 +767,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "release_floating_ip",
-			Description: "Release (delete) a floating IP, freeing it from the project. Identify it by 'id' or 'ip_address'. REFUSES to release an IP that is currently in use by a VM (detach or destroy the VM first) or that belongs to a SNAT gateway (it goes with the gateway: snat_delete). If the IP is already being deleted (state=deleting), returns status: deleting and already_deleting: true (exit 0, without sending DELETE) — deletion is still in progress, not yet complete.",
+			Description: "Release (delete) a floating IP, freeing it from the project. Identify by 'id' or 'ip_address'. REFUSES if in use by a VM (detach/destroy first) or SNAT gateway (snat_delete). If state=deleting, returns status: deleting and already_deleting: true (exit 0, no DELETE; deletion still in progress, not complete).",
 			InputSchema: objSchema(map[string]any{
 				"id":         uuidProp("Floating IP UUID (from list_floating_ips). Either id or ip_address is required, not both."),
 				"ip_address": strProp("Floating IP address, e.g. '203.0.113.11' (alternative to id; not with it)."),
