@@ -1188,6 +1188,8 @@ type operationSet struct {
 type operationOwner struct {
 	project, fingerprint, saID string
 	resourceID, tool           string
+	receiptID, targetVersion   string
+	verifiedTarget             bool
 	attemptStartedAt           time.Time
 	operationCreatedAt         string
 	rotatedKey                 bool
@@ -1262,6 +1264,15 @@ func (o *operationSet) rememberOwner(group, id string, owner operationOwner) {
 	}
 	if !owner.conflict && previous.operationCreatedAt != "" && owner.operationCreatedAt == "" {
 		owner.operationCreatedAt = previous.operationCreatedAt
+	}
+	if !owner.conflict && previous.verifiedTarget {
+		if !owner.verifiedTarget {
+			owner.receiptID = previous.receiptID
+			owner.targetVersion = previous.targetVersion
+			owner.verifiedTarget = true
+		} else if previous.receiptID != owner.receiptID || previous.targetVersion != owner.targetVersion {
+			owner.conflict = true
+		}
 	}
 	o.ids[key] = owner
 }

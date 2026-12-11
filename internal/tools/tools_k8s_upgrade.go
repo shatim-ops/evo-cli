@@ -713,11 +713,60 @@ func (r *Registry) savedK8sUpgradeOperation(ctx context.Context, id string) (ope
 	return owner, owner.project != ""
 }
 
-func (r *Registry) rememberK8sUpgradeOpOwner(ctx context.Context, rec *k8sUpgradeReceipt, eng *engine.Engine, snapProject, opID string) {
+// verifiedRotatedTargetVersion returns the independently confirmed target
+// version for rec after key rotation, or ("", false) when the old receipt's
+// HMAC can no longer be checked and this process has no verified in-memory
+// record of the original attempt's target version.
+func (r *Registry) verifiedRotatedTargetVersion(ctx context.Context, rec k8sUpgradeReceipt, eng *engine.Engine) (string, bool) {
+	if eng == nil || rec.ID == "" || rec.OperationID == "" {
+		return "", false
+	}
+	owner, ok := r.ops.lookup("k8s", rec.OperationID)
+	if !ok || owner.conflict || !owner.verifiedTarget || owner.targetVersion == "" {
+		return "", false
+	}
+	if owner.receiptID != rec.ID ||
+		owner.tool != rec.Tool ||
+		owner.resourceID != projectscope.Canonical(rec.ResourceID) ||
+		owner.project != projectscope.Canonical(rec.ProjectID) {
+		return "", false
+	}
+	_, curSA := effectiveMaker(ctx, eng)
+	if !sameServiceAccountID(owner.saID, curSA) {
+		return "", false
+	}
+	if !sameK8sVersion(rec.TargetVersion, owner.targetVersion) {
+		return "", false
+	}
+	return owner.targetVersion, true
+}
+
+// verifiedK8sUpgradeReceiptOpID returns rec.OperationID only when rec's
+// provenance is cryptographically verified (same key + valid OperationMAC) or
+// independently confirmed by this process's verified in-memory attempt record
+// after key rotation. Unverified or tampered operation IDs return "".
+func (r *Registry) verifiedK8sUpgradeReceiptOpID(ctx context.Context, rec k8sUpgradeReceipt, eng *engine.Engine, verifiedCard *k8sUpgradeSnapshot) string {
+	if rec.OperationID == "" {
+		return ""
+	}
+	rotated, proven := r.verifyK8sUpgradeReceiptOpProof(ctx, rec, eng, verifiedCard)
+	if !proven {
+		return ""
+	}
+	if !rotated {
+		return rec.OperationID
+	}
+	if _, ok := r.verifiedRotatedTargetVersion(ctx, rec, eng); ok {
+		return rec.OperationID
+	}
+	return ""
+}
+
+func (r *Registry) rememberK8sUpgradeOpOwner(ctx context.Context, rec *k8sUpgradeReceipt, eng *engine.Engine, snapProject, opID string, verifiedTarget bool) {
 	if opID == "" {
 		return
 	}
-	var project, fp, saID, resID, tool, opCreatedAt string
+	var project, fp, saID, resID, tool, opCreatedAt, receiptID, targetVersion string
 	var startedAt time.Time
 	if rec != nil {
 		project = projectscope.Canonical(rec.ProjectID)
@@ -726,6 +775,10 @@ func (r *Registry) rememberK8sUpgradeOpOwner(ctx context.Context, rec *k8sUpgrad
 		tool = rec.Tool
 		startedAt = rec.StartedAt
 		opCreatedAt = rec.OperationCreatedAt
+		if verifiedTarget {
+			receiptID = rec.ID
+			targetVersion = rec.TargetVersion
+		}
 		if rec.Key != nil {
 			saID = rec.Key.ServiceAccountID
 		}
@@ -751,6 +804,9 @@ func (r *Registry) rememberK8sUpgradeOpOwner(ctx context.Context, rec *k8sUpgrad
 			saID:               saID,
 			resourceID:         resID,
 			tool:               tool,
+			receiptID:          receiptID,
+			targetVersion:      targetVersion,
+			verifiedTarget:     verifiedTarget && receiptID != "" && targetVersion != "",
 			attemptStartedAt:   startedAt,
 			operationCreatedAt: opCreatedAt,
 		})
@@ -1510,9 +1566,10 @@ func k8sUpgradeRefuseVersionNotAvailable(spec k8sUpgradeTarget, snap k8sUpgradeS
 
 func k8sUpgradeRefusePhase(spec k8sUpgradeTarget, snap k8sUpgradeSnapshot, opID string) (string, bool) {
 	fields := map[string]any{
-		spec.idArg: snap.id,
-		"state":    snap.status,
-		"phase":    snap.phase,
+		spec.idArg:  snap.id,
+		"state":     snap.status,
+		"phase":     snap.phase,
+		"read_tool": spec.readTool,
 	}
 	if snap.currentVersion != "" {
 		fields["version"] = snap.currentVersion
@@ -1522,6 +1579,9 @@ func k8sUpgradeRefusePhase(spec k8sUpgradeTarget, snap k8sUpgradeSnapshot, opID 
 	}
 	if spec.isPool && snap.clusterID != "" {
 		fields["cluster_id"] = snap.clusterID
+	}
+	if snap.id != "" {
+		nextStep(fields, spec.readTool, map[string]any{spec.idArg: snap.id})
 	}
 	return errAnswer(clierrors.New(clierrors.CodeAPIError,
 		i18n.Tf("the upgrade of %s %s did not succeed (status %s, phase %s)",
@@ -1669,7 +1729,11 @@ func k8sUpgradeBlockedUnknown(t Tool, spec k8sUpgradeTarget, id string, rec *k8s
 		"status":      "confirmation_required",
 		"reason":      clierrors.CodeConfirmationRequired,
 		spec.idArg:    id,
+		"read_tool":   spec.readTool,
 		"interrupted": interrupted,
+	}
+	if id != "" {
+		nextStep(out, spec.readTool, map[string]any{spec.idArg: id})
 	}
 	if rec.OperationID != "" {
 		out["operation_id"] = rec.OperationID
@@ -1807,10 +1871,12 @@ func k8sUpgradeReview(ctx context.Context, r *Registry, t Tool, args map[string]
 		return k8sUpgradeBlockedUnknown(t, spec, targetID, rec, nil, k8sUpgradeOwnerDriftError(spec, targetID))
 	}
 	// Terminal failure phase always takes precedence over version checks, and
-	// preserves the receipt and known operation_id so contradictory reads do
-	// not turn a rollback/cancellation into a false upgraded or blind retry.
+	// preserves the receipt while only echoing an operation_id whose provenance
+	// is verified so contradictory reads never turn a rollback/cancellation
+	// into a false upgraded, blind retry, or leaked foreign operation ID.
 	if isUpgradeTerminalErrorPhase(snap.phase) {
-		txt, _ := k8sUpgradeRefusePhase(spec, snap, rec.OperationID)
+		opID := r.verifiedK8sUpgradeReceiptOpID(ctx, *rec, eng, &snap)
+		txt, _ := k8sUpgradeRefusePhase(spec, snap, opID)
 		return withUntrusted(t.Decl.Untrusted, txt)
 	}
 	// Known operation id from an accepted request: always verify receipt
@@ -1857,11 +1923,18 @@ func k8sUpgradeReview(ctx context.Context, r *Registry, t Tool, args map[string]
 			return withUntrusted(t.Decl.Untrusted, txt)
 		}
 		// Operation reported done without error: only clear the receipt once the
-		// resource card itself confirms RUNNING at the exact target build with
-		// no active or error phase.
-		if k8sSnapCompletedVersion(snap, rec.TargetVersion) {
+		// resource card itself confirms RUNNING at the verified target build
+		// with no active or error phase. After key rotation, the previous HMAC
+		// cannot authenticate rec.TargetVersion, so clearing requires an
+		// independently confirmed target of the original attempt.
+		completedTarget := rec.TargetVersion
+		canVerifyCompleted := !rotated
+		if rotated {
+			completedTarget, canVerifyCompleted = r.verifiedRotatedTargetVersion(ctx, *rec, eng)
+		}
+		if canVerifyCompleted && k8sSnapCompletedVersion(snap, completedTarget) {
 			if rmErr := removeK8sUpgradeReceiptIfMatch(ctx, root, t.Name, targetID, rec.ID, true); rmErr != nil {
-				txt, _ := k8sUpgradeReceiptRemoveFailureAnswer(spec, snap, rec.TargetVersion, rec.OperationID, rmErr)
+				txt, _ := k8sUpgradeReceiptRemoveFailureAnswer(spec, snap, completedTarget, rec.OperationID, rmErr)
 				return withUntrusted(t.Decl.Untrusted, txt)
 			}
 			if confirmed {
@@ -1870,15 +1943,20 @@ func k8sUpgradeReview(ctx context.Context, r *Registry, t Tool, args map[string]
 			return ""
 		}
 		if k8sSnapHasActiveUpgrade(snap) {
-			if sameK8sVersion(snap.desiredVersion, requestedVersion) || (snap.desiredVersion == "" && sameK8sVersion(rec.TargetVersion, requestedVersion)) {
+			if sameK8sVersion(snap.desiredVersion, requestedVersion) || (snap.desiredVersion == "" && canVerifyCompleted && sameK8sVersion(completedTarget, requestedVersion)) {
 				return ""
 			}
-			other := firstNonEmptyStr(snap.desiredVersion, rec.TargetVersion)
-			return errResult(clierrors.New(clierrors.CodeUsage,
-				i18n.Tf("%s %s is already upgrading to %s: wait until it finishes before requesting %s; nothing was sent",
-					"%s %s уже обновляется до %s: дождитесь завершения, прежде чем запрашивать %s; ничего не отправлено",
-					i18n.T(spec.whatEN, spec.whatRU), targetID, quoteCloud(other), quoteCloud(requestedVersion)),
-				k8sUpgradeReadHint(spec)))
+			other := snap.desiredVersion
+			if other == "" && canVerifyCompleted {
+				other = completedTarget
+			}
+			if other != "" {
+				return errResult(clierrors.New(clierrors.CodeUsage,
+					i18n.Tf("%s %s is already upgrading to %s: wait until it finishes before requesting %s; nothing was sent",
+						"%s %s уже обновляется до %s: дождитесь завершения, прежде чем запрашивать %s; ничего не отправлено",
+						i18n.T(spec.whatEN, spec.whatRU), targetID, quoteCloud(other), quoteCloud(requestedVersion)),
+					k8sUpgradeReadHint(spec)))
+			}
 		}
 		if rotated {
 			return k8sUpgradeProvenanceBlocked(t, spec, targetID, rec, &snap, false)
@@ -1889,7 +1967,13 @@ func k8sUpgradeReview(ctx context.Context, r *Registry, t Tool, args map[string]
 			quoteCloud(rec.OperationID), i18n.T(spec.whatEN, spec.whatRU), quoteCloud(snap.status), quoteCloud(firstNonEmptyStr(snap.currentVersion, "unknown")), quoteCloud(rec.TargetVersion))))
 	}
 	// Proven completed (no stored operation_id): resource is running on the
-	// receipt's exact target build with no active or error phase.
+	// receipt's exact target build with no active or error phase. After key
+	// rotation, an unsigned receipt's target_version cannot be trusted to clear
+	// the barrier.
+	curFP := makerFingerprint(eng)
+	if rec.KeyFingerprint != "" && curFP != "" && curFP != rec.KeyFingerprint {
+		return k8sUpgradeProvenanceBlocked(t, spec, targetID, rec, &snap, false)
+	}
 	if k8sSnapCompletedVersion(snap, rec.TargetVersion) {
 		if rmErr := removeK8sUpgradeReceiptIfMatch(ctx, root, t.Name, targetID, rec.ID, true); rmErr != nil {
 			txt, _ := k8sUpgradeReceiptRemoveFailureAnswer(spec, snap, rec.TargetVersion, "", rmErr)
@@ -1991,10 +2075,12 @@ func (s *Registry) planK8sResourceUpgrade(ctx context.Context, args map[string]a
 		}
 	}
 	// Terminal error phase always takes precedence over upgrading/already_upgraded.
+	// Only echo an operation_id whose provenance is verified; never fall back to
+	// an unverified savedRec.OperationID.
 	if isUpgradeTerminalErrorPhase(snap.phase) {
-		opID := savedOpID
-		if opID == "" && savedRec != nil {
-			opID = savedRec.OperationID
+		var opID string
+		if savedRec != nil {
+			opID = s.verifiedK8sUpgradeReceiptOpID(ctx, *savedRec, eng, &snap)
 		}
 		txt, isErr := k8sUpgradeRefusePhase(spec, snap, opID)
 		return answered(txt, isErr), nil
@@ -2006,7 +2092,7 @@ func (s *Registry) planK8sResourceUpgrade(ctx context.Context, args map[string]a
 		if sameK8sVersion(snap.desiredVersion, version) || (snap.desiredVersion == "" && savedOpID != "") {
 			ans := k8sUpgradeAnswer(spec, snap, "upgrading", version)
 			if savedOpID != "" {
-				s.rememberK8sUpgradeOpOwner(ctx, savedRec, eng, snap.projectID, savedOpID)
+				s.rememberK8sUpgradeOpOwner(ctx, savedRec, eng, snap.projectID, savedOpID, !savedRotated)
 				ans["operation_id"] = savedOpID
 				ans["next"] = k8sUpgradeOpNext(savedOpID)
 				nextStep(ans, "k8s_operation", map[string]any{"operation_id": savedOpID, "wait_seconds": opWaitMaxSeconds})
@@ -2040,7 +2126,7 @@ func (s *Registry) planK8sResourceUpgrade(ctx context.Context, args map[string]a
 	// has not switched to UPGRADING yet: return progress with 0 POST.
 	if savedOpID != "" && savedRec != nil {
 		if op, opErr := readK8sUpgradeOp(ctx, cli, savedOpID); opErr == nil && op != nil && !op.Done && verifyK8sUpgradeOpForAttempt(op, savedOpID, id, savedRec.StartedAt, savedRec.OperationCreatedAt, savedRotated) == nil {
-			s.rememberK8sUpgradeOpOwner(ctx, savedRec, eng, snap.projectID, savedOpID)
+			s.rememberK8sUpgradeOpOwner(ctx, savedRec, eng, snap.projectID, savedOpID, !savedRotated)
 			ans := k8sUpgradeAnswer(spec, snap, "upgrading", version)
 			ans["operation_id"] = savedOpID
 			ans["next"] = k8sUpgradeOpNext(savedOpID)
@@ -2291,7 +2377,7 @@ func (s *Registry) planK8sResourceUpgrade(ctx context.Context, args map[string]a
 			// Immediately remember the accepted operation owner for --allow-project
 			// so follow-up k8s_operation calls succeed even if receipt saving fails
 			// or the wait is cancelled.
-			s.rememberK8sUpgradeOpOwner(ctx, &rec, eng, snap.projectID, op.ID)
+			s.rememberK8sUpgradeOpOwner(ctx, &rec, eng, snap.projectID, op.ID, true)
 
 			// If POST already returned a consistent terminal operation failure
 			// (done=true + non-OK error), handle it identically to a polled
@@ -2477,7 +2563,7 @@ func (s *Registry) k8sUpgradeAmbiguous(ctx context.Context, cli *mk8s.Client, ro
 					rec.LastHTTPStatus = apiStatus(cause)
 					rec.LastErrorCode = k8sUpgradeCauseCode(cause)
 					if saveErr := saveK8sUpgradeReceipt(root, rec); saveErr != nil {
-						txt, _ := k8sUpgradeRefusePhase(spec, nowSnap, rec.OperationID)
+						txt, _ := k8sUpgradeRefusePhase(spec, nowSnap, "")
 						var m map[string]any
 						if json.Unmarshal([]byte(txt), &m) == nil {
 							m["receipt_save_error"] = k8sUpgradeReceiptErrorReason(saveErr)
@@ -2485,7 +2571,7 @@ func (s *Registry) k8sUpgradeAmbiguous(ctx context.Context, cli *mk8s.Client, ro
 						}
 						return txt, true
 					}
-					return k8sUpgradeRefusePhase(spec, nowSnap, rec.OperationID)
+					return k8sUpgradeRefusePhase(spec, nowSnap, "")
 				}
 				if k8sSnapCompletedVersion(nowSnap, version) {
 					if rmErr := removeK8sUpgradeReceiptIfMatch(ctx, root, spec.tool, id, rec.ID, true); rmErr != nil {
