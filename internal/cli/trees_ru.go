@@ -164,6 +164,7 @@ var columnHeaderRU = map[string]string{
 	"state":           "Состояние",
 	"status":          "Состояние",
 	"zone":            "Зона",
+	"zones":           "Зоны",
 	"action":          "Действие",
 	"created_time":    "Создана",
 	"modified_time":   "Изменена",

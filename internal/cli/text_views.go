@@ -73,14 +73,33 @@ func logLine(e map[string]any) string {
 }
 
 // renderExposition prints the "exposition" of a metrics_scrape answer: the
-// Prometheus text, line by line.
-func renderExposition(_ *output.Printer, w io.Writer, text string) error {
+// Prometheus text, line by line, with the scrape scope on stderr so stdout
+// stays raw Prometheus exposition for grep and parsers.
+func renderExposition(p *output.Printer, w io.Writer, text string) error {
 	var a struct {
+		Project    string  `json:"project"`
+		Match      string  `json:"match"`
+		Format     string  `json:"format"`
 		Exposition *string `json:"exposition"`
 	}
 	if err := json.Unmarshal([]byte(text), &a); err != nil || a.Exposition == nil {
 		fmt.Fprintln(w, text)
 		return nil
+	}
+	if p != nil {
+		var meta []string
+		if a.Project != "" {
+			meta = append(meta, i18n.Tf("project %s", "проект %s", output.SanitizeCell(a.Project)))
+		}
+		if a.Match != "" {
+			meta = append(meta, i18n.Tf("match %s", "селектор %s", output.SanitizeCell(a.Match)))
+		}
+		if a.Format != "" {
+			meta = append(meta, i18n.Tf("format %s", "формат %s", output.SanitizeCell(a.Format)))
+		}
+		if len(meta) > 0 {
+			fmt.Fprintf(p.OnStderr().Writer(), "# %s\n", strings.Join(meta, ", "))
+		}
 	}
 	if strings.TrimSpace(*a.Exposition) == "" {
 		fmt.Fprintln(w, i18n.T("No metrics.", "Метрик нет."))

@@ -40,7 +40,7 @@ type marketRow struct {
 	Name        string `json:"name"`
 	DisplayName string `json:"display_name,omitempty"`
 	ID          string `json:"id,omitempty"`
-	// Billable is the addon catalogue's flag; absent for an image (unknown).
+	// Billable is the addon catalogue's flag; absent when omitted or for an image (unknown).
 	Billable *bool `json:"billable,omitempty"`
 	// AvailableInProject is set for an image when the check was made (or
 	// the image is unavailable); absent otherwise and for an addon.
@@ -53,8 +53,10 @@ type marketRow struct {
 func marketRowOf(it marketplace.Item, checked bool) marketRow {
 	row := marketRow{Kind: it.Kind, Name: it.Name, DisplayName: it.DisplayName}
 	if a := it.Addon; a != nil {
-		billable := a.IsBillable
-		row.Billable = &billable
+		if a.IsBillable != nil {
+			billable := *a.IsBillable
+			row.Billable = &billable
+		}
 		row.Deploy = map[string]any{
 			"cli":  "evo k8s add-addon <cluster-id> " + images.ShellQuote(a.Name),
 			"tool": "k8s_add_addon",

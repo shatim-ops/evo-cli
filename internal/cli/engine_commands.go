@@ -741,14 +741,19 @@ func renderProjectList(p *output.Printer, _ io.Writer, text string) error {
 		return nil
 	}
 	rows := make([][]string, len(answer.Projects))
+	activeShown := false
 	for i, pr := range answer.Projects {
 		id := pr.ID
 		if id == answer.Active {
 			id += " *"
+			activeShown = true
 		}
 		rows[i] = []string{id, pr.Name, pr.Status}
 	}
 	p.Table([]string{"ID", i18n.T("Name", "Имя"), i18n.T("Status", "Статус")}, rows)
+	if answer.Active != "" && !activeShown {
+		p.Success(i18n.Tf("Active project: %s", "Активный проект: %s", answer.Active))
+	}
 	return nil
 }
 
