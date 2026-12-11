@@ -60,6 +60,7 @@ image_create	-	always	before-handler	name	disk_id=disk_id	-
 image_delete	-	always	before-handler	-	image_id=image_id	image_id
 image_get	-	none	none	-	image=image	-
 image_list	-	none	none	-	-	-
+interface_get	-	none	none	-	interface_id=interface_id	-
 k8s_add_addon	-	always	before-handler	name	cluster_id=cluster_id	cluster_id
 k8s_add_nodepool	k8s_nodepools:made	always	before-handler	name	cluster_id=cluster_id	cluster_id,resolver
 k8s_addon_versions	-	none	none	name	-	-
@@ -96,6 +97,7 @@ list_disk_types	-	none	none	-	-	-
 list_flavors	-	none	none	name	-	-
 list_floating_ips	-	none	none	name	-	-
 list_images	-	none	none	-	-	-
+list_interfaces	-	none	none	name	vm=vm	-
 list_security_groups	-	none	none	name	-	-
 list_subnets	-	none	none	name	vpc_id=vpc_id	-
 list_zones	-	none	none	-	-	-

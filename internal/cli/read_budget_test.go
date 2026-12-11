@@ -56,6 +56,8 @@ var answerBudget = map[string]listBudget{
 	"iam_service_accounts service_accounts": {1, 170}, // 130
 	"image_get fields":                      {3, 160}, // 122
 	"image_list images":                     {1, 110}, // 84
+	"interface_get allowed_address_pairs":   {1, 80},  // 61
+	"interface_get security_groups":         {1, 100}, // 79
 	"k8s_addon_versions releases":           {2, 240}, // 190
 	"k8s_addons addons":                     {1, 230}, // 182
 	"k8s_list clusters":                     {1, 100}, // 74
@@ -70,6 +72,7 @@ var answerBudget = map[string]listBudget{
 	"list_flavors flavors":                  {3, 190}, // 147
 	"list_floating_ips floating_ips":        {1, 180}, // 140
 	"list_images images":                    {1, 110}, // 87
+	"list_interfaces interfaces":            {2, 380}, // 354
 	"list_security_groups security_groups":  {2, 210}, // 163
 	"list_subnets subnets":                  {1, 210}, // 167
 	"list_zones zones":                      {1, 80},  // 62

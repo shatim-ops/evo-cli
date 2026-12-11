@@ -87,7 +87,7 @@ var treeGroupShort = map[string]string{
 	"marketplace": "Showcase: VM images and Kubernetes addons, with the command that deploys each",
 	"disk":        "Disks",
 	"backup":      "Backups of VMs and disks",
-	"vpc":         "Networks: VPCs, routes, subnets, security groups, floating IPs",
+	"vpc":         "Networks: VPCs, routes, subnets, interfaces, security groups, floating IPs",
 	"k8s":         "Managed Kubernetes clusters",
 	"pg":          "Managed PostgreSQL clusters, databases, users, backups",
 	"s3":          "Object Storage: buckets and objects",
@@ -1137,7 +1137,7 @@ func selectionLine(v any) (line string, empty bool) {
 		if ru, ok := filterLabelRU[k]; ok && i18n.Lang() == i18n.RU {
 			label = ru
 		}
-		parts = append(parts, label+" "+cell(filters[k], 0))
+		parts = append(parts, label+" "+output.SanitizeCell(cell(filters[k], 0)))
 	}
 	count, _ := m["count"].(float64)
 	of := ""
@@ -1348,8 +1348,20 @@ func cell(v any, max int) string {
 		parts := make([]string, 0, len(x))
 		simple := true
 		for _, e := range x {
-			switch e.(type) {
-			case map[string]any, []any:
+			switch o := e.(type) {
+			case map[string]any:
+				if max > 0 {
+					if n, ok := o["name"].(string); ok && n != "" {
+						parts = append(parts, n)
+						continue
+					}
+					if id, ok := o["id"].(string); ok && id != "" {
+						parts = append(parts, id)
+						continue
+					}
+				}
+				simple = false
+			case []any:
 				simple = false
 			}
 			parts = append(parts, cell(e, 0))
