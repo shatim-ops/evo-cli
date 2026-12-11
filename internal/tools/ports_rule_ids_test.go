@@ -304,11 +304,103 @@ func TestOpenPorts_CreateResponseStates(t *testing.T) {
 		w := newPortsIDWorld()
 		w.slow = true
 		reg, _ := sgRegistryOver(t, w)
-		open := callPortsForIDs(t, reg, "open_ports", "ok", 8080)
-		if open["warning"] == nil {
-			t.Fatalf("unfinished creating rule must emit warning: %v", open)
+		open := callPortsForIDs(t, reg, "open_ports", "pending", 8080)
+		if open["warning"] == nil || len(stringList(open["opened"])) != 0 || !slices.Equal(stringList(open["pending"]), []string{"8080"}) {
+			t.Fatalf("unfinished creating rule must stay pending with warning, not opened/ok: %v", open)
 		}
 		assertPortsRuleIDs(t, open, "created_rules")
+	})
+
+	t.Run("empty_state_with_id_fails_on_error_creating_read", func(t *testing.T) {
+		w := newPortsIDWorld()
+		w.broken = true
+		w.overrideCreate = func(_ provision.SGRule, made *provision.SGRule) *provision.SGRule {
+			cp := *made
+			cp.State = ""
+			return &cp
+		}
+		reg, _ := sgRegistryOver(t, w)
+		open := callPortsForIDs(t, reg, "open_ports", "error", 8080)
+		if len(stringList(open["opened"])) != 0 || !slices.Equal(stringList(open["failed"]), []string{"8080"}) {
+			t.Fatalf("empty state with usable ID turning error_creating on read must fail: %v", open)
+		}
+		assertPortsRuleIDs(t, open, "created_rules")
+	})
+
+	t.Run("empty_state_with_id_confirmed_on_read", func(t *testing.T) {
+		w := newPortsIDWorld()
+		w.overrideCreate = func(_ provision.SGRule, made *provision.SGRule) *provision.SGRule {
+			cp := *made
+			cp.State = ""
+			return &cp
+		}
+		reg, _ := sgRegistryOver(t, w)
+		open := callPortsForIDs(t, reg, "open_ports", "ok", 8080)
+		if open["warning"] != nil || !slices.Equal(stringList(open["opened"]), []string{"8080"}) {
+			t.Fatalf("empty state with usable ID confirmed created on read should succeed: %v", open)
+		}
+		assertPortsRuleIDs(t, open, "created_rules", w.groupRules(t, sgOtherGroup)...)
+	})
+}
+
+func TestOpenPorts_ConflictingUUIDAndMismatchedRead(t *testing.T) {
+	const dupLower = "00000000-0000-4000-8000-0000000000ab"
+	const dupUpper = "00000000-0000-4000-8000-0000000000AB"
+
+	for _, state := range []string{"creating", "created"} {
+		t.Run("duplicate_uuid_"+state+"_different_case", func(t *testing.T) {
+			w := newPortsIDWorld()
+			w.overrideCreate = func(rule provision.SGRule, made *provision.SGRule) *provision.SGRule {
+				cp := *made
+				cp.State = state
+				if rule.PortRange == "8080:8080" {
+					cp.ID = dupLower
+				} else {
+					cp.ID = dupUpper
+				}
+				return &cp
+			}
+			reg, _ := sgRegistryOver(t, w)
+			open := callPortsForIDs(t, reg, "open_ports", "pending", 8080, 8081)
+			if open["warning"] == nil || len(stringList(open["opened"])) != 0 || !slices.Equal(stringList(open["pending"]), []string{"8080", "8081"}) {
+				t.Fatalf("duplicate UUID across ports must warn and stay pending without attributing port twice: %v", open)
+			}
+			assertPortsRuleIDs(t, open, "created_rules")
+		})
+	}
+
+	t.Run("confirm_read_mismatched_rule_params", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(r *provision.SGRule)
+		}{
+			{"wrong_port", func(r *provision.SGRule) { r.PortRange = "8081:8081" }},
+			{"wrong_protocol", func(r *provision.SGRule) { r.IPProtocol = "udp" }},
+			{"wrong_cidr", func(r *provision.SGRule) { r.RemoteIPPrefix = "192.0.2.0/24" }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				w := newPortsIDWorld()
+				w.overrideCreate = func(_ provision.SGRule, made *provision.SGRule) *provision.SGRule {
+					// Mutate the stored rule in the group so the confirm read
+					// returns the same UUID with mismatched parameters.
+					for i := range w.rules[sgOtherGroup] {
+						if w.rules[sgOtherGroup][i].ID == made.ID {
+							tc.mutate(&w.rules[sgOtherGroup][i])
+							w.rules[sgOtherGroup][i].State = "created"
+						}
+					}
+					cp := *made
+					cp.State = "creating"
+					return &cp
+				}
+				reg, _ := sgRegistryOver(t, w)
+				open := callPortsForIDs(t, reg, "open_ports", "pending", 8080)
+				if open["warning"] == nil || len(stringList(open["opened"])) != 0 || !slices.Equal(stringList(open["pending"]), []string{"8080"}) {
+					t.Fatalf("mismatched rule on confirm read (%s) must not confirm: %v", tc.name, open)
+				}
+				assertPortsRuleIDs(t, open, "created_rules")
+			})
+		}
 	})
 }
 
@@ -349,6 +441,22 @@ func TestOpenAndClosePorts_OverlappingRulePagesBlockWritesOverHTTP(t *testing.T)
 				`{"items":[{"id":"` + ruleUUIDLower + `","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"80:80","remote_ip_prefix":"10.0.0.0/8"}],"total":2,"offset":0}`,
 				`{"items":[{"id":"` + ruleUUIDUpper + `","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"80:80","remote_ip_prefix":"10.0.0.0/8"}],"total":2,"offset":1}`,
 			},
+		},
+		{
+			name:  "conflicting_total_Total",
+			pages: []string{`{"items":[],"total":1,"Total":0}`},
+		},
+		{
+			name:  "conflicting_Total_total",
+			pages: []string{`{"items":[],"Total":0,"total":1}`},
+		},
+		{
+			name:  "conflicting_offset_Offset",
+			pages: []string{`{"items":[],"total":0,"offset":0,"Offset":100}`},
+		},
+		{
+			name:  "conflicting_Offset_offset",
+			pages: []string{`{"items":[],"total":0,"Offset":100,"offset":0}`},
 		},
 	}
 	for _, sc := range scenarios {

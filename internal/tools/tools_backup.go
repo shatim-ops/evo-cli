@@ -471,7 +471,7 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 	srcCanonical := strings.ToLower(strings.TrimSpace(src.id))
 	// The backups of the source, read once: the repeat and the preview.
 	ofSource := func(ctx context.Context) ([]map[string]any, error) {
-		all, err := api.ListBackups(ctx, eng.Config.ProjectID)
+		all, err := api.ListBackups(provision.WithCompleteList(ctx), eng.Config.ProjectID)
 		if err != nil {
 			return nil, err
 		}
@@ -719,7 +719,7 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 	}
 	pid := eng.Config.ProjectID
 	list := func(ctx context.Context) ([]map[string]any, error) {
-		return namedResources(eng.Cloud.ListDisks(ctx, pid))
+		return namedResources(eng.Cloud.ListDisks(provision.WithCompleteList(ctx), pid))
 	}
 	// A restore of this backup into this name that the platform took and
 	// whose disk evo still waits for (the held record of the call): the

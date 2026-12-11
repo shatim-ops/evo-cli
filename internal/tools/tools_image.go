@@ -119,7 +119,7 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 	// the name is the call's own. A catalogue image of the same name is not
 	// the project's and takes no name of it.
 	list := func(ctx context.Context) ([]map[string]any, error) {
-		imgs, err := eng.Cloud.ListImagesInProject(ctx, req.ProjectID)
+		imgs, err := eng.Cloud.ListImagesInProject(provision.WithCompleteList(ctx), req.ProjectID)
 		listed := make([]map[string]any, 0, len(imgs))
 		for _, im := range imgs {
 			if im == nil {

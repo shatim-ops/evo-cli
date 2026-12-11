@@ -5,6 +5,7 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -40,6 +41,11 @@ func TestCreateTools_IncompleteOrUnnamedListBlocksWrites(t *testing.T) {
 		{"null items", []string{`{"items":null}`}, 200},
 		{"null offset", []string{`{"items":[],"offset":null}`}, 200},
 		{"null total", []string{`{"items":[],"total":null}`}, 200},
+		{"missing total", []string{`{"items":[]}`}, 200},
+		{"conflicting total and Total", []string{`{"items":[{"id":"x1","name":"other"}],"total":2,"Total":1}`}, 200},
+		{"conflicting Total and total", []string{`{"items":[{"id":"x1","name":"other"}],"Total":1,"total":2}`}, 200},
+		{"conflicting offset and Offset", []string{`{"items":[],"total":0,"offset":0,"Offset":100}`}, 200},
+		{"conflicting Offset and offset", []string{`{"items":[],"total":0,"Offset":100,"offset":0}`}, 200},
 		{"broken second page 206", []string{
 			`{"items":[{"id":"x1","name":"other"}],"total":2,"offset":0}`,
 			`{"items":[{"id":"x2","name":"two"}],"total":2,"offset":1}`,
@@ -156,6 +162,10 @@ func TestCreateTools_IncompleteOrUnnamedListBlocksWrites(t *testing.T) {
 		}{
 			{"taken name with empty type", `{"items":[{"id":"img-1","name":"app-img","status":"active"}],"total":1}`, "USAGE"},
 			{"unnamed image with empty type", `{"items":[{"id":"img-1","name":"","status":"active"}],"total":1}`, "API_ERROR"},
+			{"conflicting total and Total", `{"items":[{"id":"img-1","name":"other","status":"active"}],"total":2,"Total":1}`, "API_ERROR"},
+			{"conflicting Total and total", `{"items":[{"id":"img-1","name":"other","status":"active"}],"Total":1,"total":2}`, "API_ERROR"},
+			{"conflicting offset and Offset", `{"items":[],"total":0,"offset":0,"Offset":100}`, "API_ERROR"},
+			{"conflicting Offset and offset", `{"items":[],"total":0,"Offset":100,"offset":0}`, "API_ERROR"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var writes int
@@ -315,6 +325,9 @@ func TestCreateTools_IncompleteOrUnnamedListBlocksWrites(t *testing.T) {
 			{"other XML root", http.StatusOK, `<OtherResult/>`},
 			{"partial status 206", http.StatusPartialContent, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Buckets></Buckets></ListAllMyBucketsResult>`},
 			{"malformed xml", http.StatusOK, `<ListAllMyBucketsResult><Buckets>`},
+			{"non-empty continuation token", http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Buckets></Buckets><ContinuationToken>page-2</ContinuationToken></ListAllMyBucketsResult>`},
+			{"explicit IsTruncated true", http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Buckets></Buckets><IsTruncated>true</IsTruncated></ListAllMyBucketsResult>`},
+			{"broken tail after closing root", http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Buckets></Buckets></ListAllMyBucketsResult><broken`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var reads, writes int
@@ -354,7 +367,16 @@ func TestCreateTools_IncompleteOrUnnamedListBlocksWrites(t *testing.T) {
 		}
 	})
 
-	t.Run("s3_other_xml_blocks_bucket_delete_and_rm", func(t *testing.T) {
+	t.Run("s3_contradictory_xml_blocks_bucket_delete_and_rm", func(t *testing.T) {
+		xmlCases := []struct {
+			name string
+			body string
+		}{
+			{"other_xml_root", `<OtherResult/>`},
+			{"foreign_bucket_name", `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>other-bucket</Name><IsTruncated>false</IsTruncated></ListBucketResult>`},
+			{"keycount_mismatch_zero_objects", `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket-123</Name><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>`},
+			{"broken_tail_after_root", `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket-123</Name><IsTruncated>false</IsTruncated></ListBucketResult><broken`},
+		}
 		for _, tc := range []struct {
 			tool string
 			args map[string]any
@@ -362,41 +384,207 @@ func TestCreateTools_IncompleteOrUnnamedListBlocksWrites(t *testing.T) {
 			{"s3_bucket_delete", map[string]any{"bucket": "demo-bucket-123", "confirmed": true}},
 			{"s3_rm", map[string]any{"bucket": "demo-bucket-123", "key": "a.txt", "confirmed": true}},
 		} {
-			t.Run(tc.tool, func(t *testing.T) {
-				var reads, writes int
-				old := httpretry.DefaultBase
-				httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-					if r.Method != http.MethodGet {
-						writes++
-						return &http.Response{StatusCode: http.StatusMethodNotAllowed, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}, Request: r}, nil
-					}
-					reads++
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Body:       io.NopCloser(strings.NewReader(`<OtherResult/>`)),
-						Header:     http.Header{"Content-Type": {"application/xml"}},
-						Request:    r,
-					}, nil
-				})
-				t.Cleanup(func() { httpretry.DefaultBase = old })
+			for _, xc := range xmlCases {
+				t.Run(tc.tool+"/"+xc.name, func(t *testing.T) {
+					var reads, writes int
+					old := httpretry.DefaultBase
+					httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						if r.Method != http.MethodGet {
+							writes++
+							return &http.Response{StatusCode: http.StatusMethodNotAllowed, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}, Request: r}, nil
+						}
+						reads++
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(strings.NewReader(xc.body)),
+							Header:     http.Header{"Content-Type": {"application/xml"}},
+							Request:    r,
+						}, nil
+					})
+					t.Cleanup(func() { httpretry.DefaultBase = old })
 
-				reg := New(func(map[string]any) (*engine.Engine, error) {
-					return &engine.Engine{
-						Config: config.Config{
-							ProjectID: projID, KeyID: "k", Secret: "s",
-							S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: "sk"},
-						},
-						Auth:    staticToken{},
-						Cloud:   provision.NewCloudRuAdapter(&http.Client{}, ""),
-						Printer: output.NewWithWriter(io.Discard, output.ModeText, false),
-					}, nil
+					reg := New(func(map[string]any) (*engine.Engine, error) {
+						return &engine.Engine{
+							Config: config.Config{
+								ProjectID: projID, KeyID: "k", Secret: "s",
+								S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: "sk"},
+							},
+							Auth:    staticToken{},
+							Cloud:   provision.NewCloudRuAdapter(&http.Client{}, ""),
+							Printer: output.NewWithWriter(io.Discard, output.ModeText, false),
+						}, nil
+					})
+					reg.SetStateDir(t.TempDir())
+					got, raw, failed := callNamed(t, reg, tc.tool, tc.args)
+					if !failed || got["reason"] != "API_ERROR" || got["status"] == "already_deleted" || reads != 1 || writes != 0 {
+						t.Fatalf("%s on %s: failed=%v reason=%v status=%v reads=%d writes=%d (%s)", tc.tool, xc.name, failed, got["reason"], got["status"], reads, writes, raw)
+					}
 				})
-				reg.SetStateDir(t.TempDir())
-				got, raw, failed := callNamed(t, reg, tc.tool, tc.args)
-				if !failed || got["reason"] != "API_ERROR" || reads != 1 || writes != 0 {
-					t.Fatalf("%s on <OtherResult/>: failed=%v reason=%v reads=%d writes=%d (%s)", tc.tool, failed, got["reason"], reads, writes, raw)
+			}
+		}
+	})
+
+	t.Run("s3_rm_canceled_context_not_already_deleted", func(t *testing.T) {
+		var writes int
+		old := httpretry.DefaultBase
+		httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodGet {
+				writes++
+			}
+			return nil, r.Context().Err()
+		})
+		t.Cleanup(func() { httpretry.DefaultBase = old })
+
+		reg := New(func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config: config.Config{
+					ProjectID: projID, KeyID: "k", Secret: "s",
+					S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: "sk"},
+				},
+				Auth:    staticToken{},
+				Cloud:   provision.NewCloudRuAdapter(&http.Client{}, ""),
+				Printer: output.NewWithWriter(io.Discard, output.ModeText, false),
+			}, nil
+		})
+		reg.SetStateDir(t.TempDir())
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		raw, failed := reg.handlers["s3_rm"](ctx, map[string]any{"bucket": "demo-bucket-123", "key": "a.txt", "confirmed": true})
+		got := decode(t, raw)
+		if !failed || got["status"] == "already_deleted" || writes != 0 {
+			t.Fatalf("s3_rm on canceled ctx must fail and not answer already_deleted: failed=%v status=%v writes=%d (%s)", failed, got["status"], writes, raw)
+		}
+	})
+}
+
+// Pre-write compute list reads that guard paid creations (image_create,
+// disk_create, backup_create, backup_restore) must reject {"items":[]} without
+// total and {"items":[],"total":null} with API_ERROR and 0 POSTs, while
+// accepting {"items":[],"total":0} as a valid empty list.
+func TestPreWriteComputeLists_RequireTotal(t *testing.T) {
+	const (
+		zoneID   = "00000000-0000-4000-8000-0000000000a1"
+		diskID   = "00000000-0000-4000-8000-0000000000d1"
+		backupID = "00000000-0000-4000-8000-0000000000b1"
+		newID    = "00000000-0000-4000-8000-000000000099"
+	)
+
+	cases := []struct {
+		name      string
+		listBody  string
+		wantError bool
+	}{
+		{"missing_total", `{"items":[]}`, true},
+		{"null_total", `{"items":[],"total":null}`, true},
+		{"zero_total", `{"items":[],"total":0}`, false},
+	}
+
+	tools := []struct {
+		name     string
+		tool     string
+		listPath string
+		postPath string
+		postBody string
+		args     map[string]any
+		extra    func(w http.ResponseWriter, r *http.Request) bool
+	}{
+		{
+			name:     "image_create",
+			tool:     "image_create",
+			listPath: "/api/v1/images",
+			postPath: "/api/v1/images",
+			postBody: fmt.Sprintf(`{"id":%q,"name":"app-img","status":"creating"}`, newID),
+			args:     map[string]any{"name": "app-img", "disk_id": diskID, "zone": zoneID, "confirmed": true},
+		},
+		{
+			name:     "disk_create",
+			tool:     "disk_create",
+			listPath: "/api/v1/disks",
+			postPath: "/api/v1/disks",
+			postBody: fmt.Sprintf(`{"id":%q,"name":"data","state":"available"}`, newID),
+			args:     map[string]any{"name": "data", "size_gb": 10, "zone": zoneID, "disk_type": "SSD", "confirmed": true},
+			extra: func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/disks/"+newID {
+					_, _ = io.WriteString(w, fmt.Sprintf(`{"id":%q,"name":"data","state":"available"}`, newID))
+					return true
+				}
+				return false
+			},
+		},
+		{
+			name:     "backup_create",
+			tool:     "backup_create",
+			listPath: "/api/v1/backups",
+			postPath: "/api/v1/backups",
+			postBody: fmt.Sprintf(`{"id":%q,"name":"nightly","state":"created"}`, newID),
+			args:     map[string]any{"disk_id": diskID, "name": "nightly", "wait": false, "confirmed": true},
+			extra: func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/disks/"+diskID {
+					_, _ = io.WriteString(w, fmt.Sprintf(`{"id":%q,"name":"data","size":10,"project_id":%q,"availability_zone":{"name":"ru.AZ-1"}}`, diskID, dbaasProject))
+					return true
+				}
+				return false
+			},
+		},
+		{
+			name:     "backup_restore",
+			tool:     "backup_restore",
+			listPath: "/api/v1/disks",
+			postPath: "/api/v1/backups/" + backupID + "/action",
+			postBody: `{"status":"accepted"}`,
+			args:     map[string]any{"backup_id": backupID, "name": "restored", "wait": false, "confirmed": true},
+			extra: func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/backups/"+backupID {
+					_, _ = io.WriteString(w, fmt.Sprintf(`{"id":%q,"state":"created","project_id":%q,"resource":{"resource_type":"disk","resource_state":{"size":10,"availability_zone":{"id":%q}}}}`, backupID, dbaasProject, zoneID))
+					return true
+				}
+				return false
+			},
+		},
+	}
+
+	for _, tool := range tools {
+		for _, tc := range cases {
+			t.Run(tool.name+"/"+tc.name, func(t *testing.T) {
+				var posts int
+				fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+					switch {
+					case r.Method == http.MethodPost && r.URL.Path == tool.postPath:
+						posts++
+						if tc.wantError {
+							http.Error(w, "unexpected POST", http.StatusMethodNotAllowed)
+							return true
+						}
+						w.WriteHeader(http.StatusCreated)
+						_, _ = io.WriteString(w, tool.postBody)
+					case r.Method != http.MethodGet:
+						posts++
+						http.Error(w, "unexpected write", http.StatusMethodNotAllowed)
+					case r.Method == http.MethodGet && r.URL.Path == tool.listPath:
+						_, _ = io.WriteString(w, tc.listBody)
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/availability-zones":
+						_, _ = io.WriteString(w, fmt.Sprintf(`{"items":[{"id":%q,"name":"ru.AZ-1","enabled":true}],"total":1}`, zoneID))
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/disk-types":
+						_, _ = io.WriteString(w, `{"items":[{"id":"dt-1","name":"SSD"}],"total":1}`)
+					default:
+						if tool.extra != nil && tool.extra(w, r) {
+							return true
+						}
+						return false
+					}
+					return true
+				}}
+				got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), tool.tool, tool.args)
+				if tc.wantError {
+					if !failed || got["reason"] != "API_ERROR" || posts != 0 {
+						t.Fatalf("failed=%v reason=%v posts=%d, want API_ERROR and 0 POSTs (%s)", failed, got["reason"], posts, raw)
+					}
+					return
+				}
+				if failed || posts != 1 {
+					t.Fatalf("failed=%v posts=%d, want success and 1 POST (%s)", failed, posts, raw)
 				}
 			})
 		}
-	})
+	}
 }

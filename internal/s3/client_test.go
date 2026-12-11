@@ -59,6 +59,12 @@ func TestListBuckets_ShapesAndErrors(t *testing.T) {
 	}{
 		{"empty list", http.StatusOK, emptyXML, "", 0},
 		{"one bucket", http.StatusOK, oneBucketXML, "", 1},
+		{"empty continuation token", http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Buckets></Buckets><ContinuationToken></ContinuationToken></ListAllMyBucketsResult>`, "", 0},
+		{"explicit IsTruncated false", http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Buckets></Buckets><IsTruncated>false</IsTruncated></ListAllMyBucketsResult>`, "", 0},
+		{"non-empty continuation token", http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Buckets></Buckets><ContinuationToken>next-page</ContinuationToken></ListAllMyBucketsResult>`, "", -1},
+		{"explicit IsTruncated true", http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Buckets></Buckets><IsTruncated>true</IsTruncated></ListAllMyBucketsResult>`, "", -1},
+		{"broken tail after closing root", http.StatusOK, emptyXML + `<broken`, "", -1},
+		{"extra element after closing root", http.StatusOK, emptyXML + `<Extra/>`, "", -1},
 		{"unnamed bucket", http.StatusOK, unnamedBucketXML, "", -1},
 		{"other XML root", http.StatusOK, `<OtherResult/>`, "", -1},
 		{"list objects XML root", http.StatusOK, `<ListBucketResult><Name>a</Name><IsTruncated>false</IsTruncated></ListBucketResult>`, "", -1},
@@ -124,6 +130,15 @@ func TestListObjects_PaginationAndErrors(t *testing.T) {
 		wantCode string
 	}{
 		{"empty", []string{empty}, http.StatusOK, http.StatusOK, 100, 0, ""},
+		{"empty without optional Name and KeyCount", []string{`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated></ListBucketResult>`}, http.StatusOK, http.StatusOK, 100, 0, ""},
+		{"empty with matching KeyCount 0", []string{`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>`}, http.StatusOK, http.StatusOK, 100, 0, ""},
+		{"matching KeyCount with Contents and CommonPrefixes", []string{`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><KeyCount>2</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>a.txt</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents><CommonPrefixes><Prefix>sub/</Prefix></CommonPrefixes></ListBucketResult>`}, http.StatusOK, http.StatusOK, 100, 2, ""},
+		{"wrong bucket Name", []string{`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>other-bucket</Name><IsTruncated>false</IsTruncated></ListBucketResult>`}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
+		{"empty bucket Name element", []string{`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name></Name><IsTruncated>false</IsTruncated></ListBucketResult>`}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
+		{"KeyCount 1 with 0 objects", []string{`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>`}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
+		{"KeyCount 0 with 1 object", []string{`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>a.txt</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents></ListBucketResult>`}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
+		{"broken tail after closing root", []string{empty + `<broken`}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
+		{"extra element after closing root", []string{empty + `<Extra/>`}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
 		{"valid two pages", []string{page1, page2}, http.StatusOK, http.StatusOK, 100, 2, ""},
 		{"early stop by maxKeys", []string{threeObjects}, http.StatusOK, http.StatusOK, 1, 1, ""},
 		{"empty key", []string{emptyKey}, http.StatusOK, http.StatusOK, 100, -1, clierrors.CodeAPIError},
@@ -171,7 +186,7 @@ func TestListObjects_PaginationAndErrors(t *testing.T) {
 			if err != nil || len(got) != tc.want {
 				t.Fatalf("got=%v err=%v, want %d", got, err, tc.want)
 			}
-			if tc.want == 2 && got[1].Key != "b.txt" {
+			if tc.name == "valid two pages" && got[1].Key != "b.txt" {
 				t.Errorf("second object = %+v, want b.txt", got[1])
 			}
 		})
@@ -247,4 +262,57 @@ func TestS3List_FormatViolationIsNotRetried(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestListObjects_ContextCanceled(t *testing.T) {
+	const page1 = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><IsTruncated>true</IsTruncated><NextContinuationToken>p2</NextContinuationToken><Contents><Key>a.txt</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents></ListBucketResult>`
+	const page2 = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>demo-bucket</Name><IsTruncated>false</IsTruncated><Contents><Key>b.txt</Key><Size>2</Size><LastModified>2026-10-12T10:00:01Z</LastModified></Contents></ListBucketResult>`
+
+	t.Run("canceled_before_first_get", func(t *testing.T) {
+		var calls int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			_, _ = w.Write([]byte(page2))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		got, err := c.ListObjects(ctx, "demo-bucket", "", 100)
+		if !errors.Is(err, context.Canceled) || got != nil {
+			t.Fatalf("got=%v err=%v, want nil and context.Canceled", got, err)
+		}
+		if calls != 0 {
+			t.Fatalf("expected 0 HTTP calls on pre-canceled ctx, got %d", calls)
+		}
+	})
+
+	t.Run("canceled_between_pages", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var calls int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if calls == 1 {
+				_, _ = w.Write([]byte(page1))
+				cancel()
+				return
+			}
+			_, _ = w.Write([]byte(page2))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.ListObjects(ctx, "demo-bucket", "", 100)
+		if !errors.Is(err, context.Canceled) || got != nil {
+			t.Fatalf("got=%v err=%v, want nil and context.Canceled (must discard partial page 1)", got, err)
+		}
+	})
 }
