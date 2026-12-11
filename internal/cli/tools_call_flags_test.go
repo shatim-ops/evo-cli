@@ -29,9 +29,7 @@ var toolsCallFlagBridges = map[string]string{
 // It only shrinks. Closes by 1.10 (release plan 1.9, «Сроки храповиков «к
 // 1.7–1.9»», #1590 question 19 (c)); release plan 1.8, «инвариант флагов
 // tools call», Process · 1.8 (2); the fix is the development's).
-var toolsCallFlagMisses = map[string]string{
-	"s3_bucket_create.region": "the argument is the S3 region (ru-central-1); --region sets the profile's zone, and the bucket is made in the default S3 region",
-}
+var toolsCallFlagMisses = map[string]string{}
 
 // FB170-4, the class (release plan 1.8): an argument of a tool's schema
 // that shares its name with a flag of 'evo tools call' either gets the

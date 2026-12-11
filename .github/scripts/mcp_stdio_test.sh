@@ -39,7 +39,19 @@ for line in sys.stdin:
         r = {"status": "deploying", "next_tool": name, "next_args": {"confirmed": True, "step": n}}
     elif mode == "other":
         r = {"status": "creating", "next_tool": "vm_get", "next_args": {"vm_id": "x"}}
-    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {"isError": err, "content": [{"type": "text", "text": json.dumps(r)}]}}), flush=True)
+    reply = {"jsonrpc": "2.0", "id": m["id"], "result": {"isError": err, "content": [{"type": "text", "text": json.dumps(r)}]}}
+    if mode == "protocol":
+        del reply["result"]
+        reply["error"] = {"code": -32602}
+    if mode == "wrongid":
+        reply["id"] += 1
+    if mode == "badtext":
+        reply["result"]["content"][0]["text"] = "{"
+    if mode == "empty":
+        continue
+    if mode == "duplicate":
+        print(json.dumps(reply), flush=True)
+    print(json.dumps(reply), flush=True)
 PY
 )
 # case ИМЯ РЕЖИМ ВЫЗОВОВ_МАКС ОЖИДАЕМОЕ — ОЖИДАЕМОЕ: «FOLLOW CALLS ISERR STATUS»
@@ -60,6 +72,9 @@ case_ "done" "done" 10 "done 3 false ok"
 case_ other other 10 "tool 1 false creating"
 case_ endless endless 4 "max 4 false deploying"
 case_ error error 10 "done 1 true -"
+for mode in protocol wrongid badtext empty duplicate; do
+	case_ "$mode" "$mode" 2 "done 1 нет ответа -"
+done
 case_ hang hang 10 "done 1 тайм-аут сеанса -"
 # Повтор — с next_args прошлого ответа, а не с первыми аргументами.
 want='deploy {"confirmed": true}

@@ -440,48 +440,58 @@ func (e *Engine) completePreview(ctx context.Context, p *CreatePreview, pick fun
 		checked := false
 		if vm.Image.ID == "" && vm.Image.Name != "" {
 			// image by name: the call resolves it the same way. The
-			// catalogue without the image, or with several, refuses the
-			// preview as the call would refuse after the question
-			// (G130-02, D39).
+			// catalogue without the image, with several, or with an
+			// unreadable project catalogue/visibility view refuses the
+			// preview before consent.
 			img, err := cat.Resolve(ctx, vm.Image.Name)
-			if imageDecided(err) {
+			if err != nil {
 				return err
 			}
-			if err == nil {
-				if img.NotInProject {
-					return images.NotInProjectError(img.Name)
-				}
-				vm.Image.ID, vm.Image.Name, checked = img.ID, img.Name, true
-				marketplace = img.Type == provision.ImageTypeMarketplace
+			if img.NotInProject {
+				return images.NotInProjectError(img.Name)
 			}
+			vm.Image.ID, vm.Image.Name, checked = img.ID, img.Name, true
+			marketplace = img.Type == provision.ImageTypeMarketplace
 		}
 		if vm.Image.ID != "" {
 			img, err := e.Cloud.GetImage(ctx, vm.Image.ID)
 			if imageDecided(err) {
 				return images.NotFoundError(vm.Image.ID)
 			}
-			if err == nil {
+			if err != nil {
 				if !checked {
-					cat.MarkInProject(ctx, img)
-					if img.NotInProject {
-						return images.NotInProjectError(img.Name)
-					}
+					return clerrors.Prefix(i18n.T("get image details: ", "сведения об образе: "), err)
 				}
-				if img.Name != "" {
-					vm.Image.Name = img.Name
-				}
-				if img.Type != "" {
-					marketplace = img.Type == provision.ImageTypeMarketplace
-				}
-				// Raised to the image's minimum: said before the question,
-				// as the create says it (agent run of 1.7.0, №15).
-				var raised string
-				vm.Disk.SizeGB, raised = provision.BootDiskGB(vm.Disk.SizeGB, img.MinDisk)
-				if raised != "" {
-					p.Warnings = append(p.Warnings, raised)
-				}
-				image = img
+				return nil
 			}
+			if img == nil || img.ID == "" {
+				if !checked {
+					return images.NotFoundError(vm.Image.ID)
+				}
+				return nil
+			}
+			if !checked {
+				if err := cat.MarkInProject(ctx, img); err != nil {
+					return err
+				}
+				if img.NotInProject {
+					return images.NotInProjectError(firstNonEmpty(img.Name, img.ID))
+				}
+			}
+			if img.Name != "" {
+				vm.Image.Name = img.Name
+			}
+			if img.Type != "" {
+				marketplace = img.Type == provision.ImageTypeMarketplace
+			}
+			// Raised to the image's minimum: said before the question,
+			// as the create says it (agent run of 1.7.0, №15).
+			var raised string
+			vm.Disk.SizeGB, raised = provision.BootDiskGB(vm.Disk.SizeGB, img.MinDisk)
+			if raised != "" {
+				p.Warnings = append(p.Warnings, raised)
+			}
+			image = img
 		}
 		return nil
 	}()

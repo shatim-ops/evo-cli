@@ -735,6 +735,9 @@ func renderProjectList(p *output.Printer, _ io.Writer, text string) error {
 	}
 	if len(answer.Projects) == 0 {
 		p.Success(i18n.T("The key sees no projects.", "Ключ не видит ни одного проекта."))
+		if answer.Active != "" {
+			p.Success(i18n.Tf("Active project: %s", "Активный проект: %s", answer.Active))
+		}
 		return nil
 	}
 	rows := make([][]string, len(answer.Projects))
