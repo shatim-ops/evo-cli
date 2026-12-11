@@ -24,7 +24,7 @@ type addonListAnswer struct {
 		Name        string   `json:"name"`
 		DisplayName string   `json:"display_name"`
 		Categories  []string `json:"categories"`
-		Billable    bool     `json:"billable"`
+		Billable    *bool    `json:"billable"`
 	} `json:"addons"`
 	Shown      int      `json:"shown"`
 	Total      int      `json:"total"`
@@ -56,7 +56,11 @@ func renderAddonList(p *output.Printer, w io.Writer, text string) error {
 	}
 	rows := make([][]string, 0, len(a.Addons))
 	for _, ad := range a.Addons {
-		rows = append(rows, []string{ad.Name, clip(ad.DisplayName, 40), clip(strings.Join(ad.Categories, ", "), 40), yesNo(ad.Billable)})
+		bill := "—"
+		if ad.Billable != nil {
+			bill = yesNo(*ad.Billable)
+		}
+		rows = append(rows, []string{ad.Name, clip(ad.DisplayName, 40), clip(strings.Join(ad.Categories, ", "), 40), bill})
 	}
 	p.Table([]string{
 		i18n.T("NAME", "ИМЯ"), i18n.T("DISPLAY NAME", "ОТОБРАЖАЕМОЕ ИМЯ"),
@@ -64,12 +68,16 @@ func renderAddonList(p *output.Printer, w io.Writer, text string) error {
 	}, rows)
 	fmt.Fprintln(w, i18n.Tf("Shown %d of %d. Versions: evo k8s addon-versions <name>; install: evo k8s add-addon <cluster-id> <name>.",
 		"Показаны %d из %d. Версии: evo k8s addon-versions <имя>; установка: evo k8s add-addon <id-кластера> <имя>.", a.Shown, a.Total))
+	if len(a.Categories) > 0 {
+		fmt.Fprintln(w, i18n.Tf("Categories (--category): %s.", "Категории (--category): %s.", output.SanitizeCell(strings.Join(a.Categories, ", "))))
+	}
 	return nil
 }
 
 type addonVersionsAnswer struct {
 	Addon       string `json:"addon"`
 	DisplayName string `json:"display_name"`
+	Billable    *bool  `json:"billable"`
 	Releases    []struct {
 		Version      string          `json:"version"`
 		AddonVersion string          `json:"addon_version"`
@@ -120,6 +128,9 @@ func renderAddonVersions(p *output.Printer, w io.Writer, text string) error {
 	}
 	if a.DisplayName != "" {
 		fmt.Fprintf(w, "%s — %s\n", a.Addon, output.SanitizeCell(a.DisplayName))
+	}
+	if a.Billable != nil {
+		fmt.Fprintf(w, "%s: %s\n", i18n.T("Billable", "Платный"), yesNo(*a.Billable))
 	}
 	if len(a.Releases) == 0 {
 		fmt.Fprintln(w, i18n.T("The addon has no releases.", "У плагина нет версий."))

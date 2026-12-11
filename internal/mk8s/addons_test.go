@@ -70,7 +70,9 @@ func TestListAddons_Paged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got[0].Name != "cert-manager" || got[0].Categories[0] != "Безопасность" || !got[1].IsBillable || got[0].IsBillable {
+	if len(got) != 2 || got[0].Name != "cert-manager" || got[0].Categories[0] != "Безопасность" ||
+		got[0].IsBillable == nil || *got[0].IsBillable ||
+		got[1].IsBillable == nil || !*got[1].IsBillable {
 		t.Fatalf("addons: %+v", got)
 	}
 	if n := len(rec.reqs); n != 2 {
@@ -93,6 +95,32 @@ func TestListAddons_RepeatedTokenIsError(t *testing.T) {
 	}
 	if n := len(rec.reqs); n != 2 {
 		t.Errorf("%d requests, want 2 (stop at the repeated token)", n)
+	}
+}
+
+func TestListAddons_IsBillableOptional(t *testing.T) {
+	cli, _ := newAddonAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"addons":[
+			{"name":"unknown-addon","displayName":"Unknown Addon"},
+			{"name":"free-addon","displayName":"Free Addon","isBillable":false},
+			{"name":"paid-addon","displayName":"Paid Addon","isBillable":true}
+		]}`)
+	})
+	got, err := cli.ListAddons(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("addons len = %d, want 3: %+v", len(got), got)
+	}
+	if got[0].Name != "unknown-addon" || got[0].IsBillable != nil {
+		t.Errorf("omitted isBillable: got %v, want nil", got[0].IsBillable)
+	}
+	if got[1].Name != "free-addon" || got[1].IsBillable == nil || *got[1].IsBillable {
+		t.Errorf("isBillable=false: got %v, want false", got[1].IsBillable)
+	}
+	if got[2].Name != "paid-addon" || got[2].IsBillable == nil || !*got[2].IsBillable {
+		t.Errorf("isBillable=true: got %v, want true", got[2].IsBillable)
 	}
 }
 
