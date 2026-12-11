@@ -68,6 +68,9 @@ type idArg struct {
 	name string
 	kind *ownerKind
 	why  string
+	// listTool names the list tool where ids for this argument come from when
+	// kind is nil (for example, whyListed resolved directly by the handler).
+	listTool string
 	// target: the call changes this resource or creates inside it, and its
 	// request names no project of its own, so the write lands in the
 	// project of this resource (namedProject).

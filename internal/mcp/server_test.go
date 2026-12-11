@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -319,5 +320,38 @@ func TestServer_HasTheCallBudget(t *testing.T) {
 	s := New(nil, "test")
 	if got := s.reg.CallBudget(); got != tools.MCPCallBudget {
 		t.Errorf("call budget %v, want %v", got, tools.MCPCallBudget)
+	}
+}
+
+type errWriter struct{ err error }
+
+func (w errWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestRunContext_WriteResponseWrapsCause(t *testing.T) {
+	sentinel := errors.New("broken stdout")
+	t.Cleanup(func() { i18n.SetLang("en") })
+
+	cases := []struct {
+		lang string
+		want string
+	}{
+		{lang: "en", want: "write response: broken stdout"},
+		{lang: "ru", want: "запись ответа: broken stdout"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			s := newTestServer(t)
+			err := s.RunContext(t.Context(), strings.NewReader(initLine+"\n"), errWriter{err: sentinel})
+			if err == nil {
+				t.Fatal("RunContext returned nil, want write error")
+			}
+			if !errors.Is(err, sentinel) {
+				t.Errorf("errors.Is(%v, sentinel) = false, want true", err)
+			}
+			if got := err.Error(); got != tc.want {
+				t.Errorf("err.Error() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
