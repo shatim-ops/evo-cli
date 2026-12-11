@@ -515,3 +515,208 @@ func TestVpcRouteDelete_D61ConflictingStatesAcrossPages(t *testing.T) {
 		}
 	})
 }
+
+// If the same route ID appears across multiple list pages in CREATED with the
+// same destination CIDR but conflicting next-hop or route attributes (such as
+// nextHop.ip.address, VIP/VM/MagicRouter targets, nextHopType, or destination
+// fields), vpc_route_delete must refuse with API_ERROR before preview and with
+// zero DELETE requests for both page orders and both confirmed values.
+func TestVpcRouteDelete_ConflictingRouteAttributesAcrossPages(t *testing.T) {
+	const otherRouteID = "22220000-0000-4000-8000-000000000002"
+	for _, tc := range []struct {
+		name  string
+		first map[string]any
+		other map[string]any
+	}{
+		{
+			name: "next_hop_ip_address",
+			first: map[string]any{
+				"id":          liveID,
+				"subnet":      "192.0.2.0/24",
+				"status":      "ROUTE_STATUS_CREATED",
+				"vpcId":       liveID,
+				"nextHopType": "NEXT_HOP_TYPE_IP",
+				"nextHop":     map[string]any{"ip": map[string]any{"address": "10.0.0.1"}},
+			},
+			other: map[string]any{
+				"id":          liveID,
+				"subnet":      "192.0.2.0/24",
+				"status":      "ROUTE_STATUS_CREATED",
+				"vpcId":       liveID,
+				"nextHopType": "NEXT_HOP_TYPE_IP",
+				"nextHop":     map[string]any{"ip": map[string]any{"address": "10.0.0.2"}},
+			},
+		},
+		{
+			name: "next_hop_vip_id",
+			first: map[string]any{
+				"id":      liveID,
+				"subnet":  "192.0.2.0/24",
+				"status":  "CREATED",
+				"vpcId":   liveID,
+				"nextHop": map[string]any{"vip": map[string]any{"vips": []any{map[string]any{"id": faultID(1)}}}},
+			},
+			other: map[string]any{
+				"id":      liveID,
+				"subnet":  "192.0.2.0/24",
+				"status":  "CREATED",
+				"vpcId":   liveID,
+				"nextHop": map[string]any{"vip": map[string]any{"vips": []any{map[string]any{"id": faultID(2)}}}},
+			},
+		},
+		{
+			name: "next_hop_vm_interface",
+			first: map[string]any{
+				"id":     liveID,
+				"subnet": "192.0.2.0/24",
+				"status": "ROUTE_STATUS_CREATED",
+				"vpcId":  liveID,
+				"nextHop": map[string]any{
+					"virtualMachine": map[string]any{
+						"virtualMachine": map[string]any{"id": faultID(3)},
+						"interface":      map[string]any{"id": faultID(4)},
+					},
+				},
+			},
+			other: map[string]any{
+				"id":     liveID,
+				"subnet": "192.0.2.0/24",
+				"status": "ROUTE_STATUS_CREATED",
+				"vpcId":  liveID,
+				"nextHop": map[string]any{
+					"virtualMachine": map[string]any{
+						"virtualMachine": map[string]any{"id": faultID(3)},
+						"interface":      map[string]any{"id": faultID(5)},
+					},
+				},
+			},
+		},
+		{
+			name: "next_hop_magic_router_az",
+			first: map[string]any{
+				"id":     liveID,
+				"subnet": "192.0.2.0/24",
+				"status": "ROUTE_STATUS_CREATED",
+				"vpcId":  liveID,
+				"nextHop": map[string]any{
+					"magicRouter": map[string]any{
+						"magicRouter": map[string]any{"id": faultID(6)},
+						"azName":      "ru.AZ-1",
+					},
+				},
+			},
+			other: map[string]any{
+				"id":     liveID,
+				"subnet": "192.0.2.0/24",
+				"status": "ROUTE_STATUS_CREATED",
+				"vpcId":  liveID,
+				"nextHop": map[string]any{
+					"magicRouter": map[string]any{
+						"magicRouter": map[string]any{"id": faultID(6)},
+						"azName":      "ru.AZ-2",
+					},
+				},
+			},
+		},
+		{
+			name: "next_hop_missing_on_one_page",
+			first: map[string]any{
+				"id":      liveID,
+				"subnet":  "192.0.2.0/24",
+				"status":  "ROUTE_STATUS_CREATED",
+				"vpcId":   liveID,
+				"nextHop": map[string]any{"ip": map[string]any{"address": "10.0.0.1"}},
+			},
+			other: map[string]any{
+				"id":     liveID,
+				"subnet": "192.0.2.0/24",
+				"status": "ROUTE_STATUS_CREATED",
+				"vpcId":  liveID,
+			},
+		},
+		{
+			name: "destination_subnet",
+			first: map[string]any{
+				"id":      liveID,
+				"subnet":  "192.0.2.0/24",
+				"status":  "ROUTE_STATUS_CREATED",
+				"vpcId":   liveID,
+				"nextHop": map[string]any{"ip": map[string]any{"address": "10.0.0.1"}},
+			},
+			other: map[string]any{
+				"id":      liveID,
+				"subnet":  "203.0.113.0/24",
+				"status":  "ROUTE_STATUS_CREATED",
+				"vpcId":   liveID,
+				"nextHop": map[string]any{"ip": map[string]any{"address": "10.0.0.1"}},
+			},
+		},
+	} {
+		for _, order := range []struct {
+			label string
+			page1 map[string]any
+			page2 map[string]any
+		}{
+			{"forward", tc.first, tc.other},
+			{"reverse", tc.other, tc.first},
+		} {
+			t.Run(tc.name+"/"+order.label, func(t *testing.T) {
+				for _, confirmed := range []bool{false, true} {
+					page1Reads, page2Reads, deletes := 0, 0, 0
+					f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+						w.Header().Set("Content-Type", "application/json")
+						if r.Method != http.MethodGet {
+							deletes++
+							w.WriteHeader(http.StatusConflict)
+							_, _ = io.WriteString(w, `{"message":"unexpected write"}`)
+							return true
+						}
+						if strings.HasSuffix(r.URL.Path, "/routes/static") {
+							if r.URL.Query().Get("pageToken") == "page-2" {
+								page2Reads++
+								_ = json.NewEncoder(w).Encode(map[string]any{
+									"routes": []map[string]any{
+										order.page2,
+										{
+											"id":     otherRouteID,
+											"subnet": "198.51.100.0/24",
+											"status": "ROUTE_STATUS_CREATED",
+											"vpcId":  liveID,
+										},
+									},
+								})
+								return true
+							}
+							page1Reads++
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"routes":        []map[string]any{order.page1},
+								"nextPageToken": "page-2",
+							})
+							return true
+						}
+						if strings.HasSuffix(r.URL.Path, "/vpcs/"+liveID) {
+							_, _ = fmt.Fprintf(w, `{"id":%q,"name":"default","projectId":%q}`, liveID, dbaasProject)
+							return true
+						}
+						return false
+					}}
+					r := apiFakeRegistry(t, f)
+					out, text, isErr := callNamed(t, r, "vpc_route_delete", map[string]any{
+						"vpc_id":    liveID,
+						"route_id":  liveID,
+						"confirmed": confirmed,
+					})
+					if page1Reads != 1 || page2Reads != 1 {
+						t.Errorf("%s/%s confirmed=%v: page reads = (%d, %d), want (1, 1)", tc.name, order.label, confirmed, page1Reads, page2Reads)
+					}
+					if !isErr || out["reason"] != clierrors.CodeAPIError || out["status"] == "confirmation_required" {
+						t.Errorf("%s/%s confirmed=%v: want API_ERROR without confirmation on conflicting route attributes, got %s", tc.name, order.label, confirmed, text)
+					}
+					if deletes != 0 {
+						t.Errorf("%s/%s confirmed=%v: sent %d DELETE(s), want 0: %v", tc.name, order.label, confirmed, deletes, f.calls)
+					}
+				}
+			})
+		}
+	}
+}

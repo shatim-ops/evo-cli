@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -253,6 +254,16 @@ func (d *networkDeletion) senderActive(ctx context.Context, r *Registry, tool st
 	return false
 }
 
+func hasPendingDelete(receipts []networkDeletion) bool {
+	for i := range receipts {
+		mc := receipts[i].made
+		if mc.DeleteOperation != "" || mc.DeleteStartedAt != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // A completed deletion can release the matching creation. An asynchronous
 // acknowledgment binds its operation to the observed ID for a later poll.
 func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
@@ -264,6 +275,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		}
 		tool := decls[create].Created.delete
 		id := stringArg(args, decls[tool].Delete.arg)
+		async := receiptOperation(create) != ""
 		match := func(ctx context.Context, gone bool) *networkDeletion {
 			var found *networkDeletion
 			for i := range receipts {
@@ -279,6 +291,46 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				}
 			}
 			return found
+		}
+		resolvePending := func(ctx context.Context, d *networkDeletion, priorAnswer string) (string, bool, bool) {
+			previous := d.made
+			if previous.DeleteOperation == "" && previous.DeleteStartedAt != 0 {
+				if !previous.deleting(d.eng) {
+					if priorAnswer != "" {
+						return "", false, false
+					}
+					return safeRetryStop(false), true, true
+				}
+				if d.senderActive(ctx, r, tool, args) {
+					if priorAnswer != "" {
+						return deleteProgressWithAnswer(previous, id, "deleting", priorAnswer), false, true
+					}
+					return deleteProgress(previous, id, "deleting"), false, true
+				}
+				return "", false, false
+			}
+			// A repeated delete keeps the original operation available across
+			// restarts, including while its first HTTP response is in flight.
+			if previous.DeleteOperation != "" {
+				if !previous.deleting(d.eng) {
+					if priorAnswer != "" {
+						return "", false, false
+					}
+					return safeRetryStop(false), true, true
+				}
+				state := r.readDeleteOperation(ctx, previous)
+				if state != deleteRefused && !(state == deleteMissing && previous.deleteWaitExpired(state)) {
+					if priorAnswer != "" {
+						return deleteProgressWithAnswer(previous, id, "deleting", priorAnswer), false, true
+					}
+					return deleteProgress(previous, id, "deleting"), false, true
+				}
+				previous = previous.withoutDelete()
+				if !d.replace(ctx, &previous) && priorAnswer == "" {
+					return safeRetryStop(false), true, true
+				}
+			}
+			return "", false, false
 		}
 		if p.Execute == nil {
 			if !p.answerErr {
@@ -305,23 +357,10 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 						d.replace(ctx, nil)
 					}
 				case "deleting":
-					if receiptOperation(create) != "" {
+					if async {
 						if d := match(ctx, false); d != nil {
-							previous := d.made
-							if previous.DeleteOperation != "" {
-								if !previous.deleting(d.eng) {
-									return p, nil
-								}
-								state := r.readDeleteOperation(ctx, previous)
-								if state != deleteRefused && !(state == deleteMissing && previous.deleteWaitExpired(state)) {
-									return answered(deleteProgressWithAnswer(previous, id, "deleting", p.answer), false), nil
-								}
-								previous = previous.withoutDelete()
-								d.replace(ctx, &previous)
-								return p, nil
-							}
-							if previous.DeleteStartedAt != 0 && previous.deleting(d.eng) && d.senderActive(ctx, r, tool, args) {
-								return answered(deleteProgressWithAnswer(previous, id, "deleting", p.answer), false), nil
+							if ans, isErr, handled := resolvePending(ctx, d, p.answer); handled {
+								return answered(ans, isErr), nil
 							}
 						}
 					}
@@ -329,37 +368,25 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			}
 			return p, nil
 		}
+		if async && hasPendingDelete(receipts) {
+			if d := match(ctx, false); d != nil {
+				if ans, isErr, handled := resolvePending(ctx, d, ""); handled {
+					return answered(ans, isErr), nil
+				}
+			}
+		}
 		run := p.Execute
 		p.Execute = func(ctx context.Context) (string, bool) {
 			d := match(ctx, false)
 			if d == nil {
 				return run(ctx)
 			}
+			if async {
+				if ans, isErr, handled := resolvePending(ctx, d, ""); handled {
+					return ans, isErr
+				}
+			}
 			previous := d.made
-			async := receiptOperation(create) != ""
-			if async && previous.DeleteOperation == "" && previous.DeleteStartedAt != 0 {
-				if !previous.deleting(d.eng) {
-					return safeRetryStop(false), true
-				}
-				if d.senderActive(ctx, r, tool, args) {
-					return deleteProgress(previous, id, "deleting"), false
-				}
-			}
-			// A repeated delete keeps the original operation available across
-			// restarts, including while its first HTTP response is in flight.
-			if async && previous.DeleteOperation != "" {
-				if !previous.deleting(d.eng) {
-					return safeRetryStop(false), true
-				}
-				state := r.readDeleteOperation(ctx, previous)
-				if state != deleteRefused && !(state == deleteMissing && previous.deleteWaitExpired(state)) {
-					return deleteProgress(previous, id, "deleting"), false
-				}
-				previous = previous.withoutDelete()
-				if !d.replace(ctx, &previous) {
-					return safeRetryStop(false), true
-				}
-			}
 			if async && !d.bindDelete(ctx, id, "") {
 				return safeRetryStop(false), true
 			}
@@ -458,9 +485,11 @@ func (r *Registry) deleteResourceMatches(ctx context.Context, d *networkDeletion
 		if e != nil || projectscope.Canonical(stringArg(parent, "id")) != vpcID || projectscope.Canonical(projectField(parent)) != projectscope.Canonical(mc.ProjectID) {
 			return false
 		}
-		rows = view.routes
-		for _, row := range rows {
-			row["name"] = row["subnet"]
+		rows = make([]map[string]any, 0, len(view.routes))
+		for _, row := range view.routes {
+			cp := maps.Clone(row)
+			cp["name"] = row["subnet"]
+			rows = append(rows, cp)
 		}
 	case "snat_create":
 		rows, err = gatewaysForDelete(ctx, d.eng)
