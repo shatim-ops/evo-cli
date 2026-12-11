@@ -52,19 +52,20 @@ func (s *Registry) registerTools() {
 	s.tools = []Tool{
 		{
 			Name:        "deploy",
-			Description: "Deploy the local compose project to a VM evo-<project_name> (billed on creation) with a public floating IP. It uploads the compose files over SSH and runs them. Ports open from cidr in the zone's shared security group. Works in evo's directory (MCP: server's). Updates ask too (compose_changed).",
+			Description: "Deploy local compose project to VM evo-<project_name> (billed on create) with public floating IP; uploads over SSH, opens ports in zone SG (server's dir). Updates ask too (compose_changed).",
 			InputSchema: objSchema(map[string]any{
-				"compose_file": strProp("Default: docker-compose.yml."),
-				"flavor":       strProp("Default: 'auto'."),
-				"region":       strProp("Zone UUID."),
-				"project_id":   strProp("Project UUID."),
-				"image_id":     strProp("Image UUID."),
-				"image":        strProp("Ubuntu or Debian; excludes Astra, Alt, RED OS."),
-				"disk_size":    atLeast(0, intProp("Boot disk GB (default 10 or min_disk).")),
-				"force":        boolProp("Redeploy unchanged files."),
-				"cidr":         cidrProp(portsCidrDesc),
-				"compose_hash": strProp("next_args: consented hash"),
-				"confirmed":    confirmedProp(),
+				"compose_file":  strProp("Default: docker-compose.yml."),
+				"flavor":        strProp("Default: 'auto'."),
+				"region":        strProp("Zone UUID."),
+				"project_id":    strProp("Project UUID."),
+				"image_id":      strProp("Image UUID."),
+				"image":         strProp("Ubuntu/Debian (not Astra/Alt/RED OS)."),
+				"disk_size":     atLeast(0, intProp("Boot disk GB (default 10 or min_disk).")),
+				"force":         boolProp("Redeploy unchanged files."),
+				"cidr":          cidrProp(portsCidrDesc),
+				"compose_hash":  strProp("next_args: consented hash"),
+				"preview_token": strProp("One-use preview token."),
+				"confirmed":     confirmedProp(),
 			}),
 		},
 		{
@@ -1822,14 +1823,15 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 
 			force, _ := args["force"].(bool)
 			pinKey := s.deployPinKey(ctx, args, eng)
-			expectedTarget, needFresh, found := s.takeDeployTarget(pinKey)
+			expectedTarget, needFresh, fsErr := s.redeemDeployPreview(pinKey, stringArg(args, "preview_token"), stringArg(args, "compose_hash") != "")
+			if fsErr != nil {
+				return s.deployRefusal(eng, clierrors.Wrap(clierrors.CodeConfigInvalid,
+					i18n.T("could not update the deploy preview cache", "не удалось обновить кэш превью deploy"),
+					i18n.T("Check permissions on the temporary directory and request a new deploy preview.", "Проверьте права на временный каталог и запросите новое превью deploy."),
+					fsErr), nil), true
+			}
 			if needFresh {
 				return s.deployTargetChangedPreview(ctx, args, eng)
-			}
-			if !found && callerOf(ctx) == nil {
-				if deployScope(ctx) != "" || s.hasRestartedOrCorruptDeployPin(pinKey) || stringArg(args, "compose_hash") != "" {
-					return s.deployTargetChangedPreview(ctx, args, eng)
-				}
 			}
 			if (expectedTarget == nil || expectedTarget.Action == "create") && eng.DeployUpdateOf(force) == nil && !eng.HasPendingDeployAttempts() {
 				if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
@@ -1838,15 +1840,16 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			}
 			var deployment engine.DeployResult
 			opts := engine.DeployOptions{
-				Result:         &deployment,
-				ExpectedTarget: expectedTarget,
-				ComposeFile:    eng.Config.ComposeFile,
-				Flavor:         eng.Config.Flavor,
-				Region:         eng.Config.Region,
-				Force:          force,
-				NonInteractive: true,
-				Yes:            true, // confirmed above
-				Cidr:           stringArg(args, "cidr"),
+				Result:              &deployment,
+				ExpectedTarget:      expectedTarget,
+				ExpectedComposeHash: stringArg(args, "compose_hash"),
+				ComposeFile:         eng.Config.ComposeFile,
+				Flavor:              eng.Config.Flavor,
+				Region:              eng.Config.Region,
+				Force:               force,
+				NonInteractive:      true,
+				Yes:                 true, // confirmed above
+				Cidr:                stringArg(args, "cidr"),
 			}
 			// The budget of an MCP call (D69): what goes on past it is
 			// answered as it is, the stages on the VM go on (vmstage).
@@ -1855,6 +1858,9 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			}
 
 			deployErr := eng.Deploy(ctx, opts)
+			if stderrors.Is(deployErr, engine.ErrComposeHashMismatch) {
+				return s.composeChangedSinceConsentPreview(ctx, args, eng)
+			}
 			if stderrors.Is(deployErr, engine.ErrDeployTargetChanged) {
 				return s.deployTargetChangedPreview(ctx, args, eng)
 			}
@@ -1873,21 +1879,24 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			deployPortsOnlyFromGroups(result, eng.PortsOnlyFromGroups())
 			var going *engine.InProgress
 			if stderrors.As(deployErr, &going) {
-				if deployment.Record.VMID != "" {
+				var nextToken string
+				if deployment.Record.VMID != "" && deployment.Record.ComposeHash != "" {
 					nextForce := force
 					if going.Phase == "compose-up" || going.Phase == "verify" {
 						nextForce = false
 					}
-					s.pinDeployTarget(pinKey, engine.DeployTarget{
+					if tok, perr := s.issueDeployPreview(pinKey, engine.DeployTarget{
 						ProjectID:   projectscope.Canonical(firstNonEmptyStr(deployment.Record.ProjectID, eng.Config.ProjectID)),
 						Action:      "update",
 						VMID:        deployment.Record.VMID,
 						ComposeHash: deployment.Record.ComposeHash,
 						Cidr:        sgrules.Source(stringArg(args, "cidr")),
 						Force:       nextForce,
-					}, true)
+					}, false); perr == nil {
+						nextToken = tok
+					}
 				}
-				return toJSON(deployInProgress(result, going, args, s.projectBound)), false
+				return toJSON(deployInProgress(result, going, args, s.projectBound, nextToken)), false
 			}
 			if deployErr != nil {
 				return s.deployRefusal(eng, deployErr, result), true
@@ -1942,17 +1951,6 @@ func composeChanged(args map[string]any, eng *engine.Engine) bool {
 	return err == nil && project.Hash != want
 }
 
-// errComposeChangedSinceConsent is the CLI's answer of composeChanged: the
-// consent given in advance (--yes) was for another file — CONFIRMATION_REQUIRED,
-// code 3, before anything is written.
-func errComposeChangedSinceConsent() error {
-	return clierrors.New(clierrors.CodeConfirmationRequired,
-		i18n.T("the compose file changed since the consent this call carries (compose_hash): its services or ports may differ; nothing was deployed",
-			"compose-файл изменился после согласия, с которым пришёл этот вызов (compose_hash): сервисы или порты могут отличаться; ничего не развёрнуто"),
-		i18n.T("Run deploy without --compose-hash: it shows the preview of this file and asks.",
-			"Запустите deploy без --compose-hash: он покажет превью этого файла и спросит."))
-}
-
 // composeChangedSinceConsent is the answer of a confirmed deploy whose
 // compose_hash — the file the consent was for, from the step that goes on
 // with a deploy (D69, D76, D82) — is not the hash of the compose file now:
@@ -1962,8 +1960,11 @@ func (s *Registry) composeChangedSinceConsent(ctx context.Context, args map[stri
 	if !composeChanged(args, eng) {
 		return "", false
 	}
-	s.clearDeployTarget(s.deployPinKey(ctx, args, eng))
-	answer, err := s.deployAnswer(ctx, args, eng)
+	return s.composeChangedSinceConsentPreview(ctx, args, eng)
+}
+
+func (s *Registry) composeChangedSinceConsentPreview(ctx context.Context, args map[string]any, eng *engine.Engine) (string, bool) {
+	answer, err := s.deployAnswerWithOptions(ctx, args, eng, true)
 	if err != nil {
 		return s.deployRefusal(eng, err, nil), true
 	}
@@ -1972,19 +1973,17 @@ func (s *Registry) composeChangedSinceConsent(ctx context.Context, args map[stri
 		return answer, true
 	}
 	m["compose_changed_since_consent"] = true
-	m["warning"] = i18n.T("The compose file changed since the consent this call carries (compose_hash): its services or ports may differ. Show the person this preview and ask again; on yes, call deploy with confirmed=true and without compose_hash.",
-		"Compose-файл изменился после согласия, с которым пришёл этот вызов (compose_hash): сервисы или порты могут отличаться. Покажите человеку это превью и спросите снова; при «да» вызовите deploy с confirmed=true без compose_hash.")
+	m["warning"] = i18n.T("The compose file changed since the consent this call carries (compose_hash): its services or ports may differ. Show the person this preview and ask again; on yes, call deploy with confirmed=true, the new preview_token, and without compose_hash.",
+		"Compose-файл изменился после согласия, с которым пришёл этот вызов (compose_hash): сервисы или порты могут отличаться. Покажите человеку это превью и спросите снова; при «да» вызовите deploy с confirmed=true, новым preview_token и без compose_hash.")
 	return toJSON(m), true
 }
 
 // deployTargetChangedPreview returns a fresh confirmation_required preview when
-// the approved project, deploy action (create vs update), or target VM/attempt
-// changed between preview and confirmed execution under state.Lock.
+// the approved project, deploy action (create vs update), planned VM name,
+// compose hash, preview_token, or target VM/attempt changed between preview
+// and confirmed execution under state.Lock.
 func (s *Registry) deployTargetChangedPreview(ctx context.Context, args map[string]any, eng *engine.Engine) (string, bool) {
-	// Clear any prior stale/conflicting pin so the refreshed preview becomes
-	// the single authoritative consent target for this scope.
-	s.clearDeployTarget(s.deployPinKey(ctx, args, eng))
-	answer, err := s.deployAnswer(ctx, args, eng)
+	answer, err := s.deployAnswerWithOptions(ctx, args, eng, true)
 	if err != nil {
 		return s.deployRefusal(eng, err, nil), true
 	}
@@ -1993,8 +1992,8 @@ func (s *Registry) deployTargetChangedPreview(ctx context.Context, args map[stri
 		return answer, true
 	}
 	m["target_changed_since_consent"] = true
-	note := i18n.T("The deployment target changed since the consent this call carries (different VM, action, or project). Show the person this updated preview and ask again before calling deploy with confirmed=true.",
-		"Цель развёртывания изменилась после согласия (другая ВМ, действие или проект). Покажите человеку обновлённое превью и спросите снова перед вызовом deploy с confirmed=true.")
+	note := i18n.T("The deployment target or preview consent changed (different VM, action, project, compose file, parameters, or expired/spent preview_token). Show the person this updated preview and ask again before calling deploy with confirmed=true and the new preview_token.",
+		"Цель развёртывания или согласие превью изменились (другая ВМ, действие, проект, compose-файл, параметры или недействительный preview_token). Покажите человеку обновлённое превью и спросите снова перед вызовом deploy с confirmed=true и новым preview_token.")
 	if prev, _ := m["warning"].(string); prev != "" {
 		m["warning"] = note + " " + prev
 	} else {
@@ -2009,7 +2008,7 @@ func (s *Registry) deployTargetChangedPreview(ctx context.Context, args map[stri
 // yet, or a stage on the VM, which goes on without the call), and the same
 // call as the next step, which goes on from there. The last line of a
 // stage's log is the workload's: in output, marked untrusted, not in next.
-func deployInProgress(result map[string]any, going *engine.InProgress, args map[string]any, projectBound bool) map[string]any {
+func deployInProgress(result map[string]any, going *engine.InProgress, args map[string]any, projectBound bool, nextPreviewToken ...string) map[string]any {
 	result["status"] = "deploying"
 	result["phase"] = going.Phase
 	result["phase_state"] = going.Detail
@@ -2025,6 +2024,10 @@ func deployInProgress(result map[string]any, going *engine.InProgress, args map[
 	}
 	repeat := maps.Clone(args)
 	repeat["confirmed"] = true
+	delete(repeat, "preview_token")
+	if len(nextPreviewToken) > 0 && nextPreviewToken[0] != "" {
+		repeat["preview_token"] = nextPreviewToken[0]
+	}
 	// The consent goes on for the compose file this call deployed: another
 	// file at the repeat is asked again («Риск», R-38).
 	if rec, ok := result["deployment"].(*state.DeploymentRecord); ok && rec.ComposeHash != "" {
@@ -2062,6 +2065,10 @@ func deployInProgress(result map[string]any, going *engine.InProgress, args map[
 // is a refusal the reads found, or a setting a new VM lacks
 // (engine.DeployInputError, D48).
 func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *engine.Engine) (string, error) {
+	return s.deployAnswerWithOptions(ctx, args, eng, false)
+}
+
+func (s *Registry) deployAnswerWithOptions(ctx context.Context, args map[string]any, eng *engine.Engine, requireToken bool) (string, error) {
 	will := withProject(previewArgs(args, "compose_file", "flavor", "region", "image_id", "disk_size", "force"),
 		firstNonEmptyStr(stringArg(args, "project_id"), s.projectID(ctx)))
 	if s.projectBound && filepath.IsAbs(stringArg(args, "compose_file")) {
@@ -2085,12 +2092,15 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 	if warning != "" {
 		answer["warning"] = warning
 	}
-	var previewComposeHash string
-	if project, perr := compose.Parse(eng.Config.ComposeFile); perr == nil {
-		previewComposeHash = project.Hash
+	// Build the entire preview and consent target from one verified Compose
+	// snapshot so an unreadable file never produces an empty-hash preview.
+	previewProject, err := eng.ParseComposeSnapshot()
+	if err != nil {
+		return "", err
 	}
+	previewComposeHash := previewProject.Hash
 	force, _ := args["force"].(bool)
-	u, err := eng.ResolveDeployUpdate(ctx, force)
+	u, err := eng.ResolveDeployUpdateWithCompose(ctx, force, previewProject)
 	if err != nil {
 		return "", err
 	}
@@ -2155,8 +2165,8 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 				"На ВМ %s уже работает тот же compose-файл: deploy делать нечего, вызов с confirmed=true ничего не изменит. force=true — развернуть заново.",
 				quoteCloud(firstNonEmptyStr(rec.VMName, rec.VMID)))
 		}
-		if liveCaller(ctx) == nil {
-			s.pinDeployTarget(s.deployPinKey(ctx, args, eng), engine.DeployTarget{
+		if c := callerOf(ctx); liveCaller(ctx) == nil && (c == nil || !c.DryRun) {
+			token, perr := s.issueDeployPreview(s.deployPinKey(ctx, args, eng), engine.DeployTarget{
 				ProjectID:   projectscope.Canonical(u.ProjectID),
 				Action:      "update",
 				VMID:        rec.VMID,
@@ -2164,7 +2174,14 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 				ComposeHash: previewComposeHash,
 				Cidr:        sgrules.Source(stringArg(args, "cidr")),
 				Force:       force,
-			}, false)
+			}, requireToken)
+			if perr != nil {
+				return "", clierrors.Wrap(clierrors.CodeConfigInvalid,
+					i18n.T("could not save the deploy preview cache", "не удалось сохранить кэш превью deploy"),
+					i18n.T("Check permissions on the temporary directory and retry.", "Проверьте права на временный каталог и повторите."),
+					perr)
+			}
+			answer["preview_token"] = token
 		}
 		return s.deployAddressAnswer(ctx, eng, answer), nil
 	}
@@ -2174,7 +2191,7 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 		return "", err
 	}
 	answer["update"] = false
-	p, err := eng.DeployPreview(ctx, stringArg(args, "cidr"))
+	p, err := eng.DeployPreviewWithCompose(ctx, stringArg(args, "cidr"), previewProject)
 	if err != nil {
 		return "", err
 	}
@@ -2185,20 +2202,27 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 		// v1.1 (cost, vm, subnet_id, security_group, open_ports, …): kept
 		// beside preview, so the command still finds them (its details
 		// are this answer). Deprecated, removed in v2.0: use preview.
-		for k, v := range eng.DeployDetailsV11(p) {
+		for k, v := range eng.DeployDetailsV11WithCompose(p, previewProject) {
 			answer[k] = v
 		}
 	} else {
 		answer["port_rules"] = sgrules.UncheckedPorts(stringArg(args, "cidr"))
 	}
 	createProject := firstNonEmptyStr(eng.Config.ProjectID, s.projectID(ctx))
-	if p != nil && p.ProjectID != "" {
-		createProject = p.ProjectID
+	plannedVMName := eng.PlannedVMName()
+	if p != nil {
+		if p.ProjectID != "" {
+			createProject = p.ProjectID
+		}
+		if p.Name != "" {
+			plannedVMName = p.Name
+		}
 	}
-	if liveCaller(ctx) == nil {
-		s.pinDeployTarget(s.deployPinKey(ctx, args, eng), engine.DeployTarget{
+	if c := callerOf(ctx); liveCaller(ctx) == nil && (c == nil || !c.DryRun) {
+		token, perr := s.issueDeployPreview(s.deployPinKey(ctx, args, eng), engine.DeployTarget{
 			ProjectID:   projectscope.Canonical(createProject),
 			Action:      "create",
+			VMName:      plannedVMName,
 			ComposeHash: previewComposeHash,
 			Cidr:        sgrules.Source(stringArg(args, "cidr")),
 			Flavor:      eng.Config.Flavor,
@@ -2207,7 +2231,14 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 			ImageID:     eng.Config.ImageID,
 			DiskSize:    eng.Config.DiskSize,
 			Force:       force,
-		}, false)
+		}, requireToken)
+		if perr != nil {
+			return "", clierrors.Wrap(clierrors.CodeConfigInvalid,
+				i18n.T("could not save the deploy preview cache", "не удалось сохранить кэш превью deploy"),
+				i18n.T("Check permissions on the temporary directory and retry.", "Проверьте права на временный каталог и повторите."),
+				perr)
+		}
+		answer["preview_token"] = token
 	}
 	return s.deployAddressAnswer(ctx, eng, answer), nil
 }
@@ -2231,21 +2262,24 @@ func (s *Registry) deployLive(ctx context.Context, args, overrides map[string]an
 		return failed(ctx, err, nil), true
 	}
 	eng.Printer = c.Printer
-	// --yes was given for the file of compose_hash (R-38): another file
-	// is not deployed under it.
-	if c.Yes && composeChanged(args, eng) {
-		return failed(ctx, errComposeChangedSinceConsent(), nil), true
+	// --yes was given for the file of compose_hash (R-38): pass it directly
+	// to eng.Deploy so it is checked against the exact single Compose snapshot
+	// parsed for upload (no TOCTOU double-read).
+	var expectedComposeHash string
+	if c.Yes {
+		expectedComposeHash = stringArg(args, "compose_hash")
 	}
 	force, _ := args["force"].(bool)
 	var deployment engine.DeployResult
 	err = eng.Deploy(ctx, engine.DeployOptions{Result: &deployment,
-		ComposeFile:    eng.Config.ComposeFile,
-		Flavor:         eng.Config.Flavor,
-		Region:         eng.Config.Region,
-		Force:          force,
-		NonInteractive: c.NonInteractive,
-		DryRun:         c.DryRun,
-		Cidr:           stringArg(args, "cidr"),
+		ExpectedComposeHash: expectedComposeHash,
+		ComposeFile:         eng.Config.ComposeFile,
+		Flavor:              eng.Config.Flavor,
+		Region:              eng.Config.Region,
+		Force:               force,
+		NonInteractive:      c.NonInteractive,
+		DryRun:              c.DryRun,
+		Cidr:                stringArg(args, "cidr"),
 		Gate: func(ctx context.Context, redeploy *confirm.Preview) (bool, error) {
 			answer, err := s.deployAnswer(ctx, args, eng)
 			if err != nil {
@@ -3675,7 +3709,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			if a, ok := sf.PendingEngineDeployAttemptByDestroyVM(vmID); ok {
 				if a.ProjectID != "" && a.ProjectID != projectID {
 					return nil, clierrors.New(clierrors.CodeConfigInvalid,
-						i18n.Tf("VM %s is recorded for another project than the active one; nothing was deleted and its record is kept", "ВМ %s записана для другого проекта, не для активного; ничего не удалено, запись сохранена", vmID),
+						i18n.Tf("VM %q is recorded for another project than the active one; nothing was deleted and its record is kept", "ВМ %q записана для другого проекта, не для активного; ничего не удалено, запись сохранена", vmID),
 						i18n.T("Switch to the record's project ('evo project use <id>' or CLOUDRU_PROJECT_ID) and call destroy again.", "Переключитесь на проект записи ('evo project use <id>' или CLOUDRU_PROJECT_ID) и повторите destroy."))
 				}
 				if err := eng.CheckDeployAttemptOwner(a); err != nil {
@@ -3690,7 +3724,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				case gerr != nil:
 					return nil, fmt.Errorf(i18n.T(
 						"VM %s is not in this project's VM list, and asking for it by ID failed (%w); nothing was deleted and its local record is kept — call destroy again",
-						"ВМ %s нет в списке ВМ проекта, а запрос по ID завершился ошибкой (%w); ничего не удалено, локальная запись сохранена — повторите destroy"), vmID, gerr)
+						"ВМ %s нет в списке ВМ проекта, а запрос по ID завершился ошибкой (%w); ничего не удалено, локальная запись сохранена — повторите destroy"), quoteCloud(vmID), gerr)
 				case liveVM != nil:
 					target = liveVM
 					if target.CreationDescription == "" {
@@ -3795,7 +3829,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		rulesPlanned = sgrules.Plan(sf, ids...)
 	}
+	_, releaseAsked := args["release_ip"]
 	var matchedAttempt *state.EngineDeployAttempt
+	var attemptReleaseConflict bool
 	for _, a := range sf.AllPendingEngineDeployAttempts() {
 		matchesMarker := target.CreationDescription != "" && a.Description == target.CreationDescription
 		matchesCheckpoint := target.ID != "" && a.DestroyVMID == target.ID
@@ -3810,12 +3846,20 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			matchedAttempt = &cp
 			recordedHere = true
 			if a.DestroyReleaseIP != nil {
-				// Preserve the release_ip decision checkpointed before the
-				// initial DELETE across retries in a new process.
-				releaseIP = *a.DestroyReleaseIP
+				if !releaseAsked {
+					// Preserve the release_ip decision checkpointed before the
+					// initial DELETE across retries when the caller omits it.
+					releaseIP = *a.DestroyReleaseIP
+				} else if releaseIP != *a.DestroyReleaseIP {
+					// Explicit caller release_ip contradicts the checkpointed
+					// decision: keep the caller's value so locked execution
+					// stops before DELETE and returns an updated preview.
+					attemptReleaseConflict = true
+				}
 			}
 			if fipRec.FloatingIPID == "" && a.FloatingIPID != "" {
 				fipRec.FloatingIPID = a.FloatingIPID
+				fipRec.FloatingIPUnconfirmed = true
 			}
 			if fipRec.VMIP == "" && a.FloatingIP != "" {
 				fipRec.VMIP = a.FloatingIP
@@ -3849,7 +3893,6 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	}
 	labeled, uncheckedErr = eng.LabeledRules(ctx, sf, projectID, target.ID, zoneID, zoneName)
 	rulesPlanned = append(rulesPlanned, labeled...)
-	_, releaseAsked := args["release_ip"]
 	explicitRelease := releaseAsked && releaseIP
 	keptFIP, keptWhy := "", i18n.T("evo did not make it", "его создал не evo")
 	hasPriorIPDecision := eng.HasLegacyFloatingIPResolution(&fipRec)
@@ -3895,7 +3938,14 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	}
 	hasFIP := !onlyRuleReceipts && (fipRec.FloatingIPID != "" || fipRec.VMIP != "" || identifyErr != nil)
 
-	preview := destroyTargetPreview(target, alreadyGone, projectID, releaseIP, hasFIP, &fipRec, keptFIP, keptWhy, rulesPlanned)
+	previewReleaseIP := releaseIP
+	if attemptReleaseConflict && matchedAttempt != nil && matchedAttempt.DestroyReleaseIP != nil {
+		previewReleaseIP = *matchedAttempt.DestroyReleaseIP
+	}
+	preview := destroyTargetPreview(target, alreadyGone, projectID, previewReleaseIP, hasFIP, &fipRec, keptFIP, keptWhy, rulesPlanned)
+	if attemptReleaseConflict {
+		markDestroyReleaseConflict(preview)
+	}
 	// What this delete leaves open to the internet in the VM's groups
 	// (engine.OpenLeft): the groups its records here name, else those of
 	// its interfaces.
@@ -4050,7 +4100,11 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		if err := deleteVM(); err != nil {
 			if stderrors.Is(err, errDestroyAttemptReleaseConflict) {
-				refreshed, rerr := s.planDestroyTargeted(ctx, args, target.ID, "")
+				refreshedArgs := map[string]any{"vm_id": target.ID}
+				if p := stringArg(args, "project_id"); p != "" {
+					refreshedArgs["project_id"] = p
+				}
+				refreshed, rerr := s.planDestroyTargeted(ctx, refreshedArgs, target.ID, "")
 				if rerr != nil {
 					return errResult(rerr), true
 				}
@@ -4067,14 +4121,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				for k, v := range preview {
 					out[k] = v
 				}
-				out["target_changed_since_consent"] = true
-				note := i18n.T("Another destroy already checkpointed a different floating IP decision for this VM. Review this updated preview before confirming.",
-					"Другое удаление уже зафиксировало иное решение по floating IP для этой ВМ. Проверьте обновлённое превью перед подтверждением.")
-				if prev, _ := out["message"].(string); prev != "" {
-					out["message"] = note + " " + prev
-				} else {
-					out["message"] = note
-				}
+				markDestroyReleaseConflict(out)
 				return toJSON(out), true
 			}
 			fields := map[string]any{"vm_id": target.ID, "cleanup_pending": true}
@@ -4365,6 +4412,17 @@ func (destroyAttemptReleaseConflictErr) Error() string {
 }
 
 var errDestroyAttemptReleaseConflict error = destroyAttemptReleaseConflictErr{}
+
+func markDestroyReleaseConflict(out map[string]any) {
+	out["target_changed_since_consent"] = true
+	note := i18n.T("Another destroy already checkpointed a different floating IP decision for this VM. Review this updated preview before confirming.",
+		"Другое удаление уже зафиксировало иное решение по floating IP для этой ВМ. Проверьте обновлённое превью перед подтверждением.")
+	if prev, _ := out["message"].(string); prev != "" {
+		out["message"] = note + " " + prev
+	} else {
+		out["message"] = note
+	}
+}
 
 // Check the records, address requests, and pending deploy attempt of this VM
 // only. An approval for one project, owner, or release_ip decision cannot be

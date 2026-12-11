@@ -198,8 +198,9 @@ func TestHTTPDeploy_StatelessOverlappingPreviewsRequireFreshPreview(t *testing.T
 
 	// Stateless HTTP call 1 previews vm-a (no Mcp-Session-Id).
 	prevA, errA := httpSessionToolCall(t, ts, "", "deploy", map[string]any{"project_id": stateEast})
-	if !errA || prevA["status"] != "confirmation_required" || prevA["vm_id"] != "vm-a" {
-		t.Fatalf("stateless preview A = %v (err=%t), want confirmation_required vm-a", prevA, errA)
+	tokA, _ := prevA["preview_token"].(string)
+	if !errA || prevA["status"] != "confirmation_required" || prevA["vm_id"] != "vm-a" || tokA == "" {
+		t.Fatalf("stateless preview A = %v (err=%t), want confirmation_required vm-a with preview_token", prevA, errA)
 	}
 
 	// Target swaps to vm-b and stateless HTTP call 2 previews vm-b.
@@ -207,19 +208,43 @@ func TestHTTPDeploy_StatelessOverlappingPreviewsRequireFreshPreview(t *testing.T
 	recB.ComposePath = w.file
 	w.save(recB)
 	prevB, errB := httpSessionToolCall(t, ts, "", "deploy", map[string]any{"project_id": stateEast})
-	if !errB || prevB["status"] != "confirmation_required" || prevB["vm_id"] != "vm-b" {
-		t.Fatalf("stateless preview B = %v (err=%t), want confirmation_required vm-b", prevB, errB)
+	tokB, _ := prevB["preview_token"].(string)
+	if !errB || prevB["status"] != "confirmation_required" || prevB["vm_id"] != "vm-b" || tokB == "" || tokB == tokA {
+		t.Fatalf("stateless preview B = %v (err=%t), want confirmation_required vm-b with distinct preview_token", prevB, errB)
 	}
 
-	// Stateless confirmation (ambiguous between A and B) must NOT apply to vm-b.
-	stale, staleErr := httpSessionToolCall(t, ts, "", "deploy", map[string]any{"project_id": stateEast, "confirmed": true})
-	if !staleErr || stale["status"] != "confirmation_required" || stale["vm_id"] != "vm-b" || stale["target_changed_since_consent"] != true {
-		t.Fatalf("stateless ambiguous confirm = %v (err=%t), want confirmation_required vm-b target_changed_since_consent=true", stale, staleErr)
+	// Client 1's stale confirmation (with tokA or without preview_token, even
+	// on repeated retries) MUST NOT execute vm-b: 0 writes/SSH.
+	for _, args := range []map[string]any{
+		{"project_id": stateEast, "confirmed": true, "preview_token": tokA},
+		{"project_id": stateEast, "confirmed": true, "preview_token": tokA},
+		{"project_id": stateEast, "confirmed": true},
+		{"project_id": stateEast, "confirmed": true},
+	} {
+		stale, staleErr := httpSessionToolCall(t, ts, "", "deploy", args)
+		if !staleErr || stale["status"] != "confirmation_required" || stale["vm_id"] != "vm-b" || stale["target_changed_since_consent"] != true || stale["preview_token"] == "" {
+			t.Fatalf("stateless stale confirm (%v) = %v (err=%t), want confirmation_required vm-b target_changed_since_consent=true", args, stale, staleErr)
+		}
+		b := w.backends[stateEast]
+		if len(b.connections) != 0 || b.vmCreates != 0 || b.fipCreates != 0 {
+			t.Fatalf("stateless stale confirm (%v) caused external work: connections=%d vmCreates=%d fipCreates=%d",
+				args, len(b.connections), b.vmCreates, b.fipCreates)
+		}
 	}
-	b := w.backends[stateEast]
-	if len(b.connections) != 0 || b.vmCreates != 0 || b.fipCreates != 0 {
-		t.Fatalf("stateless ambiguous confirm caused external work: connections=%d vmCreates=%d fipCreates=%d",
-			len(b.connections), b.vmCreates, b.fipCreates)
+
+	// Client 2 confirming with its own tokB executes vm-b once, and replaying
+	// tokB fails closed with 0 additional SSH connections.
+	okAns, okErr := httpSessionToolCall(t, ts, "", "deploy", map[string]any{"project_id": stateEast, "confirmed": true, "preview_token": tokB})
+	if okErr || okAns["status"] != "ok" {
+		t.Fatalf("stateless confirm with tokB = %v (err=%t), want ok", okAns, okErr)
+	}
+	connsAfter := len(w.backends[stateEast].connections)
+	replayAns, replayErr := httpSessionToolCall(t, ts, "", "deploy", map[string]any{"project_id": stateEast, "confirmed": true, "preview_token": tokB})
+	if !replayErr || replayAns["status"] != "confirmation_required" || replayAns["target_changed_since_consent"] != true {
+		t.Fatalf("replaying spent tokB = %v (err=%t), want confirmation_required target_changed_since_consent=true", replayAns, replayErr)
+	}
+	if len(w.backends[stateEast].connections) != connsAfter {
+		t.Fatalf("replaying spent tokB caused extra SSH connection: %d -> %d", connsAfter, len(w.backends[stateEast].connections))
 	}
 }
 

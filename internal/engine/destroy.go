@@ -871,14 +871,22 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 	t := e.timings()
 	var lastErr error
 	for attempt := 0; attempt < fipReleaseAttempts; attempt++ {
-		if rec.Status == "destroying" || attempt > 0 {
-			// A previous DELETE may have landed, or the address may now belong to another VM.
+		if rec.Status == "destroying" || rec.FloatingIPUnconfirmed || attempt > 0 {
+			// A previous DELETE may have landed, the FIP binding was never
+			// confirmed before SSH, or the address may now belong to another VM.
 			fip, err := provision.ReadFloatingIPForCleanup(ctx, e.Cloud, fipID)
 			if floatingip.ServiceNotFound(err) {
 				e.Printer.StepDone(i18n.T("Floating IP already released", "Floating IP уже освобождён"))
 				return nil
 			}
-			if err != nil || fip == nil || fip.ID != fipID || fip.State == "deleting" || fip.OnNATGateway() || !floatingip.FreeOrOf(rec.VMID)(*fip) {
+			ownedOrFree := fip != nil && floatingip.FreeOrOf(rec.VMID)(*fip)
+			if rec.FloatingIPUnconfirmed && fip != nil {
+				// An unconfirmed floating IP must be positively available/free
+				// or structurally bound to this exact VM; an opaque in_use card
+				// with no owner cannot be deleted.
+				ownedOrFree = fip.Available() || fip.BoundTo(rec.VMID)
+			}
+			if err != nil || fip == nil || fip.ID != fipID || fip.State == "deleting" || fip.OnNATGateway() || !ownedOrFree {
 				return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
 			}
 		}

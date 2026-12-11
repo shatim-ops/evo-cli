@@ -692,6 +692,7 @@ func toolTextObject(raw []byte) (map[string]any, error) {
 		return nil, fmt.Errorf("tool text is not an object: %s", clipLine(resp.Result.Content[0].Text))
 	}
 	delete(obj, "approval")
+	delete(obj, "preview_token")
 	return obj, nil
 }
 

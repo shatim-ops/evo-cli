@@ -37,6 +37,13 @@ var errNoSize = errors.New("no compose file to size the VM by")
 // the reads found, an image the project cannot use, or a setting a new VM
 // needs and none gives (DeployInputError).
 func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview, error) {
+	return e.DeployPreviewWithCompose(ctx, cidr, nil)
+}
+
+// DeployPreviewWithCompose builds the create preview using a single pre-parsed
+// Compose snapshot when provided so preview fields and consent hashes share
+// one read of the Compose file.
+func (e *Engine) DeployPreviewWithCompose(ctx context.Context, cidr string, project *compose.Project) (*CreatePreview, error) {
 	sf, err := e.ReadDeploymentView()
 	if err != nil {
 		return nil, e.deployStateError(err)
@@ -50,9 +57,11 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 	// answer — and the zone with the network (previewNetwork). Without the
 	// key the preview shows what is known and names what is missing (D31):
 	// the key is needed to create, not to look.
-	project, err := e.parseCompose(e.Config.ComposeFile)
-	if err != nil {
-		return nil, err
+	if project == nil {
+		project, err = e.parseCompose(e.Config.ComposeFile)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if e.Config.KeyID != "" && e.Config.Secret != "" {
 		if e.Config.ProjectID == "" {
@@ -341,8 +350,15 @@ func (e *Engine) UpdatePortPreview(parent context.Context, u *DeployUpdate, cidr
 // tool's answer — still have every key they had. Deprecated, removed in
 // v2.0: use preview (preview.cost, preview.vm, …).
 func (e *Engine) DeployDetailsV11(p *CreatePreview) map[string]any {
+	project, _ := e.parseCompose(e.Config.ComposeFile)
+	return e.DeployDetailsV11WithCompose(p, project)
+}
+
+// DeployDetailsV11WithCompose builds the deprecated v1.1 details from a single
+// pre-parsed Compose snapshot.
+func (e *Engine) DeployDetailsV11WithCompose(p *CreatePreview, project *compose.Project) map[string]any {
 	var tcp, udp []int
-	if project, err := e.parseCompose(e.Config.ComposeFile); err == nil {
+	if project != nil {
 		tcp, udp = project.Ports, project.UDPPorts
 	}
 	sg := map[string]string{"id": "", "name": ""}

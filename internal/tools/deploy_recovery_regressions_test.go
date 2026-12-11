@@ -25,6 +25,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -283,8 +284,23 @@ func TestMCPDeploy_ConsentPinsTarget(t *testing.T) {
 				cloud.createCalls, cloud.fipCreates, cloud.addedRules, dep.connects, dep.uploads)
 		}
 
-		// 4. Re-confirming after the updated preview for vm-b proceeds cleanly.
-		okText, okErr := r.handlers["deploy"](context.Background(), map[string]any{"confirmed": true})
+		// 3b. Replaying the exact same stale confirmation WITHOUT the new
+		// preview_token must still return confirmation_required (0 writes/SSH).
+		replayText, replayErr := r.handlers["deploy"](context.Background(), map[string]any{"confirmed": true})
+		if !replayErr {
+			t.Fatalf("replayed stale confirmation without preview_token succeeded: %s", replayText)
+		}
+		replay := decode(t, replayText)
+		if replay["status"] != "confirmation_required" || replay["vm_id"] != "vm-b" || replay["target_changed_since_consent"] != true {
+			t.Fatalf("replayed stale confirmation = %s, want confirmation_required vm-b target_changed_since_consent=true", replayText)
+		}
+		if cloud.createCalls != 0 || cloud.fipCreates != 0 || cloud.addedRules != 0 || dep.connects != 0 || dep.uploads != 0 {
+			t.Fatalf("replayed stale confirmation mutated resources: create=%d fip=%d rules=%d connect=%d upload=%d",
+				cloud.createCalls, cloud.fipCreates, cloud.addedRules, dep.connects, dep.uploads)
+		}
+
+		// 4. Re-confirming with the fresh preview_token for vm-b proceeds cleanly.
+		okText, okErr := r.handlers["deploy"](context.Background(), map[string]any{"confirmed": true, "preview_token": replay["preview_token"]})
 		if okErr {
 			t.Fatalf("re-confirmed deploy for vm-b failed: %s", okText)
 		}
@@ -547,8 +563,10 @@ func TestMCPDeploy_ConsentPinsTarget(t *testing.T) {
 
 		// 1. Preview A for vm-a in this session.
 		prevA, errA := r.handlers["deploy"](ctx, map[string]any{})
-		if !errA || decode(t, prevA)["vm_id"] != "vm-a" {
-			t.Fatalf("preview A = %s (err=%t), want confirmation_required vm-a", prevA, errA)
+		prevAObj := decode(t, prevA)
+		tokenA, _ := prevAObj["preview_token"].(string)
+		if !errA || prevAObj["vm_id"] != "vm-a" || tokenA == "" {
+			t.Fatalf("preview A = %s (err=%t), want confirmation_required vm-a with preview_token", prevA, errA)
 		}
 
 		// 2. Target swaps to vm-b and Preview B is shown in the SAME session without consuming A.
@@ -577,29 +595,49 @@ func TestMCPDeploy_ConsentPinsTarget(t *testing.T) {
 			t.Fatal(err)
 		}
 		prevB, errB := r.handlers["deploy"](ctx, map[string]any{})
-		if !errB || decode(t, prevB)["vm_id"] != "vm-b" {
-			t.Fatalf("preview B = %s (err=%t), want confirmation_required vm-b", prevB, errB)
+		prevBObj := decode(t, prevB)
+		tokenB, _ := prevBObj["preview_token"].(string)
+		if !errB || prevBObj["vm_id"] != "vm-b" || tokenB == "" || tokenB == tokenA {
+			t.Fatalf("preview B = %s (err=%t), want confirmation_required vm-b with distinct preview_token", prevB, errB)
 		}
 
-		// 3. Confirmation (which could be for A) MUST NOT silently apply to B:
-		// must require a fresh unambiguous preview with 0 writes/SSH/uploads.
-		staleText, staleErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true})
-		if !staleErr {
-			t.Fatalf("ambiguous confirmation succeeded after overlapping same-session previews: %s", staleText)
-		}
-		stale := decode(t, staleText)
-		if stale["status"] != "confirmation_required" || stale["vm_id"] != "vm-b" || stale["target_changed_since_consent"] != true {
-			t.Fatalf("ambiguous confirm = %s, want confirmation_required vm-b target_changed_since_consent=true", staleText)
-		}
-		if cloud.createCalls != 0 || cloud.fipCreates != 0 || cloud.addedRules != 0 || dep.connects != 0 || dep.uploads != 0 {
-			t.Fatalf("ambiguous confirm mutated resources: create=%d fip=%d rules=%d connect=%d upload=%d",
-				cloud.createCalls, cloud.fipCreates, cloud.addedRules, dep.connects, dep.uploads)
+		// 3. Stale confirmation carrying tokenA (or omitting preview_token) MUST
+		// NOT execute vm-b, even on repeated deliveries: 0 writes/SSH/uploads.
+		for _, staleArgs := range []map[string]any{
+			{"confirmed": true, "preview_token": tokenA},
+			{"confirmed": true, "preview_token": tokenA},
+			{"confirmed": true},
+			{"confirmed": true},
+		} {
+			staleText, staleErr := r.handlers["deploy"](ctx, staleArgs)
+			if !staleErr {
+				t.Fatalf("stale confirmation (%v) succeeded after overlapping previews: %s", staleArgs, staleText)
+			}
+			stale := decode(t, staleText)
+			if stale["status"] != "confirmation_required" || stale["vm_id"] != "vm-b" || stale["target_changed_since_consent"] != true || stale["preview_token"] == "" {
+				t.Fatalf("stale confirm (%v) = %s, want confirmation_required vm-b target_changed_since_consent=true with new preview_token", staleArgs, staleText)
+			}
+			if cloud.createCalls != 0 || cloud.fipCreates != 0 || cloud.addedRules != 0 || dep.connects != 0 || dep.uploads != 0 {
+				t.Fatalf("stale confirm (%v) mutated resources: create=%d fip=%d rules=%d connect=%d upload=%d",
+					staleArgs, cloud.createCalls, cloud.fipCreates, cloud.addedRules, dep.connects, dep.uploads)
+			}
 		}
 
-		// 4. Re-confirming the single refreshed preview for vm-b succeeds.
-		okText, okErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true})
+		// 4. Confirming with the exact unconsumed tokenB for vm-b succeeds once,
+		// and replaying tokenB a second time fails closed with 0 mutations.
+		okText, okErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tokenB})
 		if okErr || decode(t, okText)["status"] != "ok" {
-			t.Fatalf("re-confirmed deploy after refreshed preview failed: %s (err=%t)", okText, okErr)
+			t.Fatalf("confirmed deploy with tokenB failed: %s (err=%t)", okText, okErr)
+		}
+		connectsAfter := dep.connects
+		uploadsAfter := dep.uploads
+		replayText, replayErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tokenB})
+		if !replayErr || decode(t, replayText)["status"] != "confirmation_required" {
+			t.Fatalf("replaying spent tokenB = %s (err=%t), want confirmation_required", replayText, replayErr)
+		}
+		if dep.connects != connectsAfter || dep.uploads != uploadsAfter {
+			t.Fatalf("replaying spent tokenB caused extra SSH/upload: connects %d->%d uploads %d->%d",
+				connectsAfter, dep.connects, uploadsAfter, dep.uploads)
 		}
 	})
 
@@ -719,8 +757,10 @@ func TestMCPDeploy_ConsentPinsTarget(t *testing.T) {
 
 		// 1. Preview pure create (no existing VM, no compose_hash).
 		prevText, prevErr := r.handlers["deploy"](ctx, map[string]any{})
-		if !prevErr || decode(t, prevText)["status"] != "confirmation_required" {
-			t.Fatalf("create preview = %s (err=%t), want confirmation_required", prevText, prevErr)
+		prevObj := decode(t, prevText)
+		prevToken, _ := prevObj["preview_token"].(string)
+		if !prevErr || prevObj["status"] != "confirmation_required" || prevToken == "" {
+			t.Fatalf("create preview = %s (err=%t), want confirmation_required with preview_token", prevText, prevErr)
 		}
 		eng, err := newEng(nil)
 		if err != nil {
@@ -731,8 +771,8 @@ func TestMCPDeploy_ConsentPinsTarget(t *testing.T) {
 			t.Fatalf("disk pin status after preview = %v, want deployPinDiskFound", st)
 		}
 
-		// 2. First confirmed create consumes both in-memory pin and persisted disk entry.
-		okText, okErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true})
+		// 2. First confirmed create with preview_token consumes both in-memory token and disk entry.
+		okText, okErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": prevToken})
 		if okErr || decode(t, okText)["status"] != "ok" {
 			t.Fatalf("first confirmed create = %s (err=%t), want ok", okText, okErr)
 		}
@@ -740,7 +780,7 @@ func TestMCPDeploy_ConsentPinsTarget(t *testing.T) {
 			t.Fatalf("createCalls after first confirm = %d, want 1", cloud.createCalls)
 		}
 		if _, st := loadPersistedDeployPin(pinKey.stateDir, pinKey.diskKey()); st != deployPinDiskMissing {
-			t.Fatalf("disk pin status after takeDeployTarget = %v, want deployPinDiskMissing", st)
+			t.Fatalf("disk pin status after redeemDeployPreview = %v, want deployPinDiskMissing", st)
 		}
 
 		// Reset state so a second create would otherwise start another VM.
@@ -748,8 +788,8 @@ func TestMCPDeploy_ConsentPinsTarget(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// 3. Second confirm on the same registry without a fresh preview must fail closed.
-		dupText, dupErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true})
+		// 3. Second confirm (both replaying prevToken and omitting it) must fail closed.
+		dupText, dupErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": prevToken})
 		if !dupErr {
 			t.Fatalf("second confirm of create succeeded without new preview: %s", dupText)
 		}
@@ -1365,4 +1405,390 @@ func TestDestroy_CompetingPlansIncompatibleReleaseIP_ReturnsFreshPreviewZeroFIPD
 	if len(cloud.deletedVMs) != 1 {
 		t.Fatalf("deletedVMs = %v, want only plan 1's single DELETE", cloud.deletedVMs)
 	}
+}
+
+// H3 additional regressions:
+//   - unreadable Compose file on update preview must fail (never emit an empty-hash preview);
+//   - changing planned VM name (ProjectName) between create preview and confirm
+//     must return confirmation_required with 0 VM/FIP creates;
+//   - filesystem failure removing or writing the deploy preview disk cache must
+//     fail closed with 0 writes, 0 SSH, 0 uploads.
+func TestMCPDeploy_PreviewHashNameAndCacheFSErrors(t *testing.T) {
+	t.Run("unreadable_compose_on_update_preview_refuses_no_empty_hash", func(t *testing.T) {
+		dir := t.TempDir()
+		missingCompose := filepath.Join(dir, "missing-compose.yml")
+		cfg := provisionCfg
+		cfg.ProjectName = "app"
+		cfg.ComposeFile = missingCompose
+		cfg.ImageID = "img-1"
+		cfg.Region = faultZone
+		now := time.Now().Add(-time.Minute)
+		sf := &state.File{
+			Version: state.CurrentVersion,
+			Deployments: []state.DeploymentRecord{{
+				ID:           "vm-u1",
+				VMID:         "vm-u1",
+				VMName:       "evo-app",
+				VMIP:         "203.0.113.71",
+				FloatingIPID: "fip-u1",
+				ProjectID:    cfg.ProjectID,
+				Region:       cfg.Region,
+				SSHUser:      "ubuntu",
+				ComposePath:  missingCompose,
+				Status:       "running",
+				CreatedAt:    now,
+				UpdatedAt:    now,
+			}},
+		}
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		cloud := &late408MCPCloud{
+			vm:  &provision.VM{ID: "vm-u1", Name: "evo-app", Status: "active", PublicIP: "203.0.113.71"},
+			fip: &provision.FloatingIP{ID: "fip-u1", IPAddress: "203.0.113.71", State: "in_use", VM: json.RawMessage(`{"id":"vm-u1"}`)},
+		}
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config:   cfg,
+				Auth:     staticToken{},
+				Cloud:    cloud,
+				Deployer: &noopToolsDeployer{},
+				StateDir: dir,
+				Printer:  output.NewWithWriter(io.Discard, output.ModeText, false),
+			}, nil
+		})
+		r.SetStateDir(dir)
+		ctx := WithDeployScope(context.Background(), "stdio")
+
+		text, isErr := r.handlers["deploy"](ctx, map[string]any{})
+		if !isErr {
+			t.Fatalf("update preview with unreadable compose succeeded: %s", text)
+		}
+		ans := decode(t, text)
+		if ans["status"] == "confirmation_required" || ans["preview_token"] != nil {
+			t.Fatalf("unreadable compose produced confirmation preview: %s", text)
+		}
+	})
+
+	t.Run("changed_planned_vm_name_between_create_preview_and_confirm_reprompts", func(t *testing.T) {
+		dir := t.TempDir()
+		composeFile := filepath.Join(dir, "docker-compose.yml")
+		if err := os.WriteFile(composeFile, []byte("services:\n  web:\n    image: nginx:alpine\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		projectName := "app-one"
+		cfg := provisionCfg
+		cfg.ComposeFile = composeFile
+		cfg.ImageID = "img-1"
+		cfg.Region = faultZone
+		cloud := &createConfirmMCPCloud{progressCloud: progressCloud{id: "vm-name-test", fields: keyImageFields}}
+		dep := &noopToolsDeployer{}
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			c := cfg
+			c.ProjectName = projectName
+			return &engine.Engine{
+				Config:    c,
+				Auth:      staticToken{},
+				Cloud:     cloud,
+				Deployer:  dep,
+				StateDir:  dir,
+				SSHKeyPEM: []byte("fake-key"),
+				SSHPubKey: "ssh-ed25519 AAAA",
+				Printer:   output.NewWithWriter(io.Discard, output.ModeText, false),
+				Timings:   engine.Timings{VMPollInterval: time.Millisecond, FIPPollInterval: time.Millisecond, SettleDelay: time.Millisecond, VerifyTimeout: time.Millisecond},
+			}, nil
+		})
+		r.SetStateDir(dir)
+		ctx := WithDeployScope(context.Background(), "stdio")
+
+		prevText, prevErr := r.handlers["deploy"](ctx, map[string]any{})
+		prevObj := decode(t, prevText)
+		tok, _ := prevObj["preview_token"].(string)
+		if !prevErr || prevObj["status"] != "confirmation_required" || tok == "" {
+			t.Fatalf("create preview = %s (err=%t)", prevText, prevErr)
+		}
+
+		// Project name changes before confirm -> planned VM name changes evo-app-one -> evo-app-two.
+		projectName = "app-two"
+		staleText, staleErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok})
+		if !staleErr {
+			t.Fatalf("create confirm with changed planned VM name succeeded: %s", staleText)
+		}
+		stale := decode(t, staleText)
+		if stale["status"] != "confirmation_required" || stale["target_changed_since_consent"] != true {
+			t.Fatalf("changed VM name answer = %s, want confirmation_required target_changed_since_consent=true", staleText)
+		}
+		if cloud.createCalls != 0 {
+			t.Fatalf("changed planned VM name created %d VMs, want 0", cloud.createCalls)
+		}
+	})
+
+	t.Run("cache_fs_error_on_save_and_delete_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		composeFile := filepath.Join(dir, "docker-compose.yml")
+		if err := os.WriteFile(composeFile, []byte("services:\n  web:\n    image: nginx:alpine\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg := provisionCfg
+		cfg.ProjectName = "app"
+		cfg.ComposeFile = composeFile
+		cfg.ImageID = "img-1"
+		cfg.Region = faultZone
+		cloud := &createConfirmMCPCloud{progressCloud: progressCloud{id: "vm-cache-fs", fields: keyImageFields}}
+		dep := &noopToolsDeployer{}
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config:    cfg,
+				Auth:      staticToken{},
+				Cloud:     cloud,
+				Deployer:  dep,
+				StateDir:  dir,
+				SSHKeyPEM: []byte("fake-key"),
+				SSHPubKey: "ssh-ed25519 AAAA",
+				Printer:   output.NewWithWriter(io.Discard, output.ModeText, false),
+				Timings:   engine.Timings{VMPollInterval: time.Millisecond, FIPPollInterval: time.Millisecond, SettleDelay: time.Millisecond, VerifyTimeout: time.Millisecond},
+			}, nil
+		})
+		r.SetStateDir(dir)
+		ctx := WithDeployScope(context.Background(), "stdio")
+
+		// 1. Preview succeeds and creates cache file.
+		prevText, prevErr := r.handlers["deploy"](ctx, map[string]any{})
+		prevObj := decode(t, prevText)
+		tok, _ := prevObj["preview_token"].(string)
+		if !prevErr || prevObj["status"] != "confirmation_required" || tok == "" {
+			t.Fatalf("preview = %s (err=%t)", prevText, prevErr)
+		}
+
+		// Replace the cache file with a non-empty directory so both os.Remove
+		// and atomic overwrite fail deterministically on Unix and Windows.
+		cacheDir, cacheName, corrupt := deployPinDiskLocation(dir)
+		if corrupt || cacheDir == "" || cacheName == "" {
+			t.Fatalf("unexpected cache location: %q %q %t", cacheDir, cacheName, corrupt)
+		}
+		cachePath := filepath.Join(cacheDir, cacheName)
+		if err := os.Remove(cachePath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(cachePath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cachePath, "blocker"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(cachePath) })
+
+		// 2. Confirmed deploy fails closed when cache deletion fails: 0 creates.
+		errText, isErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok})
+		if !isErr || decode(t, errText)["reason"] != "CONFIG_INVALID" {
+			t.Fatalf("confirm with cache remove failure = %s (err=%t), want CONFIG_INVALID", errText, isErr)
+		}
+		if cloud.createCalls != 0 {
+			t.Fatalf("confirm created %d VMs despite cache delete FS error, want 0", cloud.createCalls)
+		}
+
+		// 3. New preview also fails closed when cache write fails.
+		saveErrText, saveErr := r.handlers["deploy"](ctx, map[string]any{})
+		if !saveErr || decode(t, saveErrText)["reason"] != "CONFIG_INVALID" {
+			t.Fatalf("preview with cache write failure = %s (err=%t), want CONFIG_INVALID", saveErrText, saveErr)
+		}
+	})
+}
+
+// MEDIUM M3: through the public destroy handler, an explicit release_ip that
+// contradicts an already-checkpointed DestroyReleaseIP (in either polarity:
+// saved=true vs explicit=false, or saved=false vs explicit=true) must NOT be
+// overwritten before the locked check; it must return a fresh preview with
+// target_changed_since_consent=true and 0 VM/FIP DELETEs, while an omitted
+// release_ip preserves the checkpointed decision on retry.
+func TestDestroy_PublicHandler_ExplicitReleaseIPConflictBothPolaritiesAndOmittedRetry(t *testing.T) {
+	const vmID = "00000000-0000-4000-8000-00000000e301"
+	const fipID = "00000000-0000-4000-8000-00000000f301"
+	const marker = "evo-vm-public-m3-conflict"
+
+	setupWorld := func(t *testing.T, savedRelease bool, vmAlreadyGone bool) (*Registry, *lateErrorCreatingCloud) {
+		t.Helper()
+		dir := t.TempDir()
+		composeFile := filepath.Join(dir, "docker-compose.yml")
+		if err := os.WriteFile(composeFile, []byte("services:\n  web:\n    image: nginx:alpine\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		absCompose, err := filepath.Abs(composeFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := provisionCfg
+		cfg.ProjectName = "app"
+		cfg.ComposeFile = composeFile
+		cfg.Region = faultZone
+		cloud := &lateErrorCreatingCloud{
+			vm: &provision.VM{
+				ID:                  vmID,
+				Name:                "evo-app",
+				Status:              "error_creating",
+				PublicIP:            "203.0.113.220",
+				CreationDescription: marker,
+			},
+			fip: &provision.FloatingIP{
+				ID:        fipID,
+				IPAddress: "203.0.113.220",
+				State:     "available",
+			},
+		}
+		if vmAlreadyGone {
+			cloud.vm = nil
+		}
+		newEng := func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config:   cfg,
+				Auth:     staticToken{},
+				Cloud:    cloud,
+				StateDir: dir,
+				Printer:  output.NewWithWriter(io.Discard, output.ModeText, false),
+				Timings:  engine.Timings{VMPollInterval: time.Millisecond, FIPPollInterval: time.Millisecond, DestroyPollInterval: time.Millisecond, DestroyPollTimeout: time.Second, FIPRetryInterval: time.Millisecond},
+			}, nil
+		}
+		sf := &state.File{Version: state.CurrentVersion}
+		maker := state.NewMaker("", cfg.KeyID)
+		sf.NoteEngineDeployAttempt(state.EngineDeployAttempt{
+			ProjectID:    cfg.ProjectID,
+			VMName:       "evo-app",
+			Description:  marker,
+			FloatingIPID: fipID,
+			FloatingIP:   "203.0.113.220",
+			ComposePath:  absCompose,
+			StartedAt:    time.Now().Add(-2 * time.Minute),
+		}, maker)
+		if !sf.CheckpointEngineDeployAttemptDestroy(marker, vmID, savedRelease) {
+			t.Fatal("failed to checkpoint DestroyReleaseIP")
+		}
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		r := New(newEng)
+		r.SetStateDir(dir)
+		return r, cloud
+	}
+
+	t.Run("saved_release_true_explicit_false_refuses_before_delete", func(t *testing.T) {
+		r, cloud := setupWorld(t, true, false)
+		text, isErr := r.handlers["destroy"](context.Background(), map[string]any{
+			"vm_id":      vmID,
+			"release_ip": false,
+			"confirmed":  true,
+		})
+		if !isErr {
+			t.Fatalf("explicit release_ip=false over saved release=true succeeded: %s", text)
+		}
+		ans := decode(t, text)
+		if ans["status"] != "confirmation_required" || ans["target_changed_since_consent"] != true {
+			t.Fatalf("answer = %s, want confirmation_required target_changed_since_consent=true", text)
+		}
+		if len(cloud.deletedVMs) != 0 || len(cloud.deletedFIPs) != 0 {
+			t.Fatalf("conflict sent DELETEs: vms=%v fips=%v, want 0/0", cloud.deletedVMs, cloud.deletedFIPs)
+		}
+	})
+
+	t.Run("saved_release_false_explicit_true_refuses_before_delete", func(t *testing.T) {
+		r, cloud := setupWorld(t, false, false)
+		text, isErr := r.handlers["destroy"](context.Background(), map[string]any{
+			"vm_id":      vmID,
+			"release_ip": true,
+			"confirmed":  true,
+		})
+		if !isErr {
+			t.Fatalf("explicit release_ip=true over saved release=false succeeded: %s", text)
+		}
+		ans := decode(t, text)
+		if ans["status"] != "confirmation_required" || ans["target_changed_since_consent"] != true {
+			t.Fatalf("answer = %s, want confirmation_required target_changed_since_consent=true", text)
+		}
+		if len(cloud.deletedVMs) != 0 || len(cloud.deletedFIPs) != 0 {
+			t.Fatalf("conflict sent DELETEs: vms=%v fips=%v, want 0/0", cloud.deletedVMs, cloud.deletedFIPs)
+		}
+	})
+
+	t.Run("omitted_release_ip_honors_saved_keep_and_saved_release", func(t *testing.T) {
+		for _, saved := range []bool{false, true} {
+			r, cloud := setupWorld(t, saved, true)
+			text, isErr := r.handlers["destroy"](context.Background(), map[string]any{
+				"vm_id":     vmID,
+				"confirmed": true,
+			})
+			if isErr {
+				t.Fatalf("saved=%t omitted release_ip retry failed: %s", saved, text)
+			}
+			wantFIPDeletes := 0
+			if saved {
+				wantFIPDeletes = 1
+			}
+			if len(cloud.deletedFIPs) != wantFIPDeletes {
+				t.Fatalf("saved=%t deletedFIPs=%v, want %d", saved, cloud.deletedFIPs, wantFIPDeletes)
+			}
+		}
+	})
+}
+
+// D132: direct MCP destroy with confirmed=true by name without vm_id must be
+// refused with USAGE for an existing VM (0 DELETEs), return already_deleted
+// for a missing VM without --allow-project, and NOT_FOUND with --allow-project.
+func TestD132_MCPDestroyConfirmedByNameWithoutVMIDRefused(t *testing.T) {
+	const vmID = "00000000-0000-4000-8000-00000000d132"
+	newWorld := func(t *testing.T, hasVM bool, projectBound bool) (*Registry, *lateErrorCreatingCloud) {
+		t.Helper()
+		dir := t.TempDir()
+		cfg := provisionCfg
+		cfg.Region = faultZone
+		cloud := &lateErrorCreatingCloud{}
+		if hasVM {
+			cloud.vm = &provision.VM{ID: vmID, Name: "web-d132", Status: "active"}
+		}
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config:   cfg,
+				Auth:     staticToken{},
+				Cloud:    cloud,
+				StateDir: dir,
+				Printer:  output.NewWithWriter(io.Discard, output.ModeText, false),
+			}, nil
+		})
+		r.SetStateDir(dir)
+		if projectBound {
+			r.SetProjectPolicy(projectscope.New([]string{cfg.ProjectID}))
+		}
+		return r, cloud
+	}
+
+	t.Run("existing_vm_by_name_refused_with_USAGE_zero_deletes", func(t *testing.T) {
+		r, cloud := newWorld(t, true, false)
+		ctx := WithRequireDestroyUUID(context.Background())
+		text, isErr := r.handlers["destroy"](ctx, map[string]any{"name": "web-d132", "confirmed": true})
+		if !isErr || decode(t, text)["reason"] != "USAGE" {
+			t.Fatalf("D132 existing VM by name = %s (err=%t), want USAGE", text, isErr)
+		}
+		if len(cloud.deletedVMs) != 0 || len(cloud.deletedFIPs) != 0 {
+			t.Fatalf("D132 sent DELETEs: vms=%v fips=%v", cloud.deletedVMs, cloud.deletedFIPs)
+		}
+	})
+
+	t.Run("missing_vm_by_name_already_deleted_or_NOT_FOUND_when_bound", func(t *testing.T) {
+		rOpen, cloudOpen := newWorld(t, false, false)
+		ctx := WithRequireDestroyUUID(context.Background())
+		openText, openErr := rOpen.handlers["destroy"](ctx, map[string]any{"name": "web-d132", "confirmed": true})
+		if openErr || decode(t, openText)["status"] != "already_deleted" {
+			t.Fatalf("D132 missing VM (unbounded) = %s (err=%t), want already_deleted", openText, openErr)
+		}
+		if len(cloudOpen.deletedVMs) != 0 {
+			t.Fatalf("D132 unbounded missing VM sent DELETE: %v", cloudOpen.deletedVMs)
+		}
+
+		rBound, cloudBound := newWorld(t, false, true)
+		boundText, boundErr := rBound.handlers["destroy"](ctx, map[string]any{"name": "web-d132", "confirmed": true})
+		if !boundErr || decode(t, boundText)["reason"] != "NOT_FOUND" {
+			t.Fatalf("D132 missing VM (bound) = %s (err=%t), want NOT_FOUND", boundText, boundErr)
+		}
+		if len(cloudBound.deletedVMs) != 0 {
+			t.Fatalf("D132 bound missing VM sent DELETE: %v", cloudBound.deletedVMs)
+		}
+	})
 }

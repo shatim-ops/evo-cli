@@ -269,4 +269,76 @@ func TestToolsCallDeployYes_IsolatedFromMCPPreviewAndDetectsUUIDSwap(t *testing.
 			t.Fatalf("UUID swap caused SSH activity: connect=%d upload=%d", dep.connects.Load(), dep.uploads.Load())
 		}
 	})
+
+	t.Run("evo_deploy_yes_compose_hash_checks_single_snapshot_uploaded", func(t *testing.T) {
+		dir, validHash, _, dep := setup(t)
+		composeFile := filepath.Join(dir, "docker-compose.yml")
+		approvedBytes, err := os.ReadFile(composeFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Mismatched --compose-hash stops before SSH/upload with exit 3.
+		code, stdout, stderr := runCLI(t, "", "deploy", "--yes", "--compose-hash", "0000000000000000000000000000000000000000000000000000000000000000")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("mismatched --compose-hash exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, stdout, stderr)
+		}
+		if dep.connects.Load() != 0 || dep.uploads.Load() != 0 {
+			t.Fatalf("mismatched --compose-hash mutated: connect=%d upload=%d", dep.connects.Load(), dep.uploads.Load())
+		}
+
+		// 2. Valid --compose-hash uploads the exact approved snapshot even if
+		// the file is mutated on disk after Deploy parses it (during Connect).
+		var uploaded []byte
+		origPrev := toolEngine
+		hookDep := &snapshotCheckingDeployer{
+			cliDeployConsentDeployer: dep,
+			onConnect: func() {
+				_ = os.WriteFile(composeFile, []byte("services:\n  web:\n    image: evil:latest\n"), 0o644)
+			},
+			onUpload: func(files []deploy.FileEntry) {
+				if len(files) > 0 {
+					uploaded = append([]byte(nil), files[0].Content...)
+				}
+			},
+		}
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := origPrev(o)
+			if err != nil {
+				return nil, err
+			}
+			e.Deployer = hookDep
+			e.Stages = hookDep
+			return e, nil
+		}
+		t.Cleanup(func() { toolEngine = origPrev })
+
+		code, stdout, stderr = runCLI(t, "", "deploy", "--yes", "--compose-hash", validHash)
+		if code != 0 {
+			t.Fatalf("valid --compose-hash exit = %d\nstdout=%s\nstderr=%s", code, stdout, stderr)
+		}
+		if string(uploaded) != string(approvedBytes) {
+			t.Fatalf("uploaded bytes differ from approved --compose-hash snapshot:\ngot:  %q\nwant: %q", string(uploaded), string(approvedBytes))
+		}
+	})
+}
+
+type snapshotCheckingDeployer struct {
+	*cliDeployConsentDeployer
+	onConnect func()
+	onUpload  func([]deploy.FileEntry)
+}
+
+func (d *snapshotCheckingDeployer) Connect(ctx context.Context, host string, port int, user string, key []byte, fp string) error {
+	if d.onConnect != nil {
+		d.onConnect()
+	}
+	return d.cliDeployConsentDeployer.Connect(ctx, host, port, user, key, fp)
+}
+
+func (d *snapshotCheckingDeployer) Upload(ctx context.Context, files []deploy.FileEntry) error {
+	if d.onUpload != nil {
+		d.onUpload(files)
+	}
+	return d.cliDeployConsentDeployer.Upload(ctx, files)
 }

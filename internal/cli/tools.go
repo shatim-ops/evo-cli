@@ -784,7 +784,7 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 	ctx = tools.WithPersonalVMAccess(ctx, binding)
 	// The stages of a long call go to stderr as it works (evo vm create:
 	// the wait for the VM); stdout gets only the tool's answer, unchanged.
-	ctx = tools.WithCaller(ctx, &tools.Caller{Progress: cmdPrinter(cmd).OnStderr()})
+	ctx = tools.WithCaller(ctx, &tools.Caller{Progress: cmdPrinter(cmd).OnStderr(), DryRun: flagDryRun})
 	opts := confirm.Options{Yes: flagYes, DryRun: flagDryRun, JSON: flagJSON,
 		Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr()}
 
@@ -833,6 +833,11 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			}
 			delete(confirmed, "name")
 			confirmed["subnet_id"] = id
+		}
+		if t.Name == "deploy" {
+			if tok, _ := resp["preview_token"].(string); tok != "" {
+				confirmed["preview_token"] = tok
+			}
 		}
 		if t.Name == "destroy" && args["name"] != nil && args["vm_id"] == nil {
 			// A VM name can move while the prompt is open. The confirmation
