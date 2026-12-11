@@ -23,8 +23,8 @@ import (
 // caller passed — and an ID that is not there is already deleted, the
 // answer of a repeated delete (D26), with no question (release audit,
 // R-04); any other error of the GET is the answer. The message, in English
-// (en) and Russian (ru) for the CLI's language, has one %s: the resource as
-// "name" (id), the name quoted on one line (quoteCloud). execute deletes
+// (en) and Russian (ru) for the CLI's language, may have one %s: the resource
+// as "name" (id), the name quoted on one line (quoteCloud). execute deletes
 // it.
 func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]any, error), execute func(context.Context) (string, bool)) *Plan {
 	m, err := get()
@@ -68,8 +68,12 @@ func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]an
 	if deleting := alreadyDeleting(id, state, target); deleting != nil {
 		return deleting
 	}
+	msg := i18n.T(en, ru)
+	if strings.Contains(msg, "%s") {
+		msg = fmt.Sprintf(msg, label)
+	}
 	out := map[string]any{
-		"message": i18n.Tf(en, ru, label),
+		"message": msg,
 		"target":  target,
 		// A kind the folder's state does not record: unknown, said by the
 		// one rule of every delete preview (P3).

@@ -33,6 +33,7 @@ type cliDestroyUntrustedCloud struct {
 	sgName      string
 	rules       []*provision.SGRule
 	delVMErr    error
+	delRuleErr  error
 	vmDel       int
 	fipDel      int
 	ruleDel     int
@@ -89,9 +90,33 @@ func (c *cliDestroyUntrustedCloud) GetFloatingIP(_ context.Context, id string) (
 	return &provision.FloatingIP{ID: id}, nil
 }
 
-func (c *cliDestroyUntrustedCloud) DeleteSecurityGroupRule(context.Context, string, string) error {
+func (c *cliDestroyUntrustedCloud) DeleteSecurityGroupRule(_ context.Context, _, ruleID string) error {
 	c.ruleDel++
+	if c.delRuleErr != nil {
+		return c.delRuleErr
+	}
+	c.rules = slices.DeleteFunc(c.rules, func(r *provision.SGRule) bool { return r != nil && r.ID == ruleID })
 	return nil
+}
+
+func assertNoValuesOutsideUntrusted(t *testing.T, surface string, obj map[string]any, forbidden ...string) {
+	t.Helper()
+	marked := untrustedList(obj["_untrusted"])
+	for k, v := range obj {
+		if k == "_untrusted" || slices.Contains(marked, k) {
+			continue
+		}
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("%s: marshal %q: %v", surface, k, err)
+		}
+		s := string(raw)
+		for _, bad := range forbidden {
+			if bad != "" && strings.Contains(s, bad) {
+				t.Errorf("%s: unmarked field %q = %s leaked %q (_untrusted=%v)", surface, k, s, bad, marked)
+			}
+		}
+	}
 }
 
 func untrustedList(v any) []string {
@@ -479,6 +504,453 @@ func TestDestroyUntrusted_CLIMCPAndHumanParity(t *testing.T) {
 					t.Errorf("cli human FIP cleanup released=%q count=%d", cloudHuman.releasedFIP, cloudHuman.fipDel)
 				}
 			})
+		})
+	}
+}
+
+// TestSGRuleDeleteUntrusted_PreviewCLIMCPAndHuman verifies that sg_rule_delete
+// preview keeps the raw rule UUID inside marked rule/target fields and out of
+// unmarked message across CLI --json, MCP, and human RU/EN preview.
+func TestSGRuleDeleteUntrusted_PreviewCLIMCPAndHuman(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	const (
+		sgID   = "00000000-0000-4000-8000-0000000000e1"
+		ruleID = "00000000-0000-4000-8000-000000000e02"
+	)
+
+	installCloud := func(t *testing.T, cloud *cliDestroyUntrustedCloud) {
+		t.Helper()
+		withParityWorld(t)
+		base := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := base(o)
+			if err != nil {
+				return nil, err
+			}
+			e.Cloud = cloud
+			return e, nil
+		}
+		t.Cleanup(func() { toolEngine = base })
+	}
+
+	for _, tc := range []struct {
+		lang       string
+		wantMCPMsg string
+	}{
+		{i18n.EN, "sg_rule_delete deletes the selected rule (see rule and security_group)."},
+		{i18n.RU, "sg_rule_delete удаляет выбранное правило (см. rule и security_group)."},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			t.Setenv("EVO_LANG", tc.lang)
+			i18n.SetLang(tc.lang)
+
+			cloud := &cliDestroyUntrustedCloud{
+				sgID:   sgID,
+				sgName: "app-sg",
+				rules: []*provision.SGRule{
+					{
+						ID:             ruleID,
+						Direction:      "ingress",
+						EtherType:      "IPv4",
+						IPProtocol:     "tcp",
+						PortRange:      "443:443",
+						RemoteIPPrefix: "0.0.0.0/0",
+						State:          "created",
+					},
+				},
+			}
+			installCloud(t, cloud)
+
+			// MCP preview without confirmed
+			i18n.SetLang(tc.lang)
+			srv := mcp.New(toolEngine, "fixture")
+			declareStateDir(srv)
+			ans, _ := roDecode(t, stdioRaw(t, srv, "sg_rule_delete", map[string]any{
+				"security_group": sgID,
+				"rule_id":        ruleID,
+			}))
+			mcpPreview := decodeObject(t, ans.text)
+
+			// CLI --json without --yes (exit 3 confirmation envelope on stdout)
+			code, out, errOut := runCLI(t, "", "vpc", "sg-rule-delete", sgID, "--rule-id", ruleID, "--json")
+			if code != clerrors.ExitConfirmationRequired {
+				t.Fatalf("cli --json without --yes exit=%d out=%s err=%s", code, out, errOut)
+			}
+			confirmEnv := decodeObject(t, out)
+			if confirmEnv["status"] != "confirmation_required" {
+				t.Fatalf("cli --json confirmation envelope status=%v, out=%s", confirmEnv["status"], out)
+			}
+			confirmPreview, _ := confirmEnv["preview"].(map[string]any)
+			cliConfirmDetails, ok := confirmPreview["details"].(map[string]any)
+			if !ok {
+				t.Fatalf("cli --json confirmation envelope missing preview.details: %s", out)
+			}
+
+			// CLI --dry-run --json preview
+			code, out, errOut = runCLI(t, "", "vpc", "sg-rule-delete", sgID, "--rule-id", ruleID, "--dry-run", "--json")
+			if code != 0 {
+				t.Fatalf("cli --dry-run --json exit=%d out=%s err=%s", code, out, errOut)
+			}
+			cliDryRun := parseDryRunPreviewDetails(t, out)
+
+			if cloud.ruleDel != 0 {
+				t.Fatalf("preview performed %d rule deletes", cloud.ruleDel)
+			}
+
+			for _, check := range []struct {
+				surface string
+				resp    map[string]any
+				wantMsg string
+			}{
+				{"mcp", mcpPreview, tc.wantMCPMsg},
+				{"cli_confirm_json", cliConfirmDetails, "sg_rule_delete deletes the selected rule (see rule and security_group)."},
+				{"cli_dry_run_json", cliDryRun, "sg_rule_delete deletes the selected rule (see rule and security_group)."},
+			} {
+				resp := check.resp
+				if resp["status"] != "confirmation_required" {
+					t.Errorf("%s: status = %v, want confirmation_required", check.surface, resp["status"])
+				}
+				if msg, _ := resp["message"].(string); msg != check.wantMsg {
+					t.Errorf("%s: message = %q, want %q", check.surface, msg, check.wantMsg)
+				}
+				u := untrustedList(resp["_untrusted"])
+				for _, want := range []string{"rule", "target", "security_group"} {
+					if !slices.Contains(u, want) {
+						t.Errorf("%s: _untrusted %v lacks %q", check.surface, u, want)
+					}
+				}
+				for _, evoField := range []string{"status", "message"} {
+					if slices.Contains(u, evoField) {
+						t.Errorf("%s: _untrusted %v must not mark %q", check.surface, u, evoField)
+					}
+				}
+				assertNoValuesOutsideUntrusted(t, check.surface, resp, ruleID, sgID, "app-sg")
+			}
+
+			// Human CLI preview before confirmation prompt in EN and RU keeps rule UUID and group visible.
+			i18n.SetLang(tc.lang)
+			var outBuf, errBuf bytes.Buffer
+			asked, err := confirm.Ask(t.Context(), toolPreview("sg_rule_delete", mcpPreview), confirm.Options{
+				Out:   &outBuf,
+				Err:   &errBuf,
+				In:    strings.NewReader("n\n"),
+				IsTTY: func() bool { return true },
+			})
+			if asked || !errors.Is(err, confirm.ErrConfirmationRequired) {
+				t.Fatalf("expected declined human preview, got ok=%v err=%v", asked, err)
+			}
+			promptOut := errBuf.String()
+			promptIdx := strings.LastIndex(promptOut, strings.TrimSpace(confirm.Prompt()))
+			if promptIdx < 0 {
+				t.Fatalf("missing confirmation prompt in %q", promptOut)
+			}
+			beforePrompt := promptOut[:promptIdx]
+			for _, want := range []string{tc.wantMCPMsg, ruleID, sgID, "app-sg"} {
+				if !strings.Contains(beforePrompt, want) {
+					t.Errorf("human preview before prompt missing %q:\n%s", want, beforePrompt)
+				}
+			}
+		})
+	}
+}
+
+// TestDestroyUntrusted_MissingVMPartialMarksVMIPAndName verifies that
+// `evo destroy --yes --json` marks vm_ip and vm_name in _untrusted (alongside
+// vm_id and security_group_rules) while leaving status outside _untrusted when
+// the VM is already gone (404) and a floating IP is recorded in state.
+func TestDestroyUntrusted_MissingVMPartialMarksVMIPAndName(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	const (
+		vmID   = "0000a1a1-0000-4000-8000-000000000055"
+		vmName = "qa-vm"
+		vmIP   = "203.0.113.5"
+		fipID  = "fip-qa-1"
+		sgID   = "sg-qa-1"
+		ruleID = "rule-qa-80"
+	)
+
+	installCloud := func(t *testing.T, cloud *cliDestroyUntrustedCloud) parityWorld {
+		t.Helper()
+		w := withParityWorld(t)
+		base := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := base(o)
+			if err != nil {
+				return nil, err
+			}
+			e.Cloud = cloud
+			e.Timings = engine.Timings{
+				FIPRetryInterval:    time.Millisecond,
+				DestroyPollInterval: time.Millisecond,
+				DestroyPollTimeout:  time.Second,
+			}
+			return e, nil
+		}
+		t.Cleanup(func() { toolEngine = base })
+		return w
+	}
+
+	writeState := func(t *testing.T, dir string) {
+		t.Helper()
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID:           "deployment",
+			VMID:         vmID,
+			VMName:       vmName,
+			VMIP:         vmIP,
+			FloatingIPID: fipID,
+			ProjectID:    pvProject,
+			Status:       "running",
+			OpenedRules: []state.SGRule{
+				{ID: ruleID, SecurityGroupID: sgID, Port: "80/tcp"},
+			},
+		})
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		delRuleErr error
+		wantStatus string
+	}{
+		{
+			name:       "partial_with_failed_rule_cleanup",
+			delRuleErr: clerrors.New(clerrors.CodeAPIError, "rule delete refused", ""),
+			wantStatus: "partial",
+		},
+		{
+			name:       "destroyed_cleanly",
+			wantStatus: "destroyed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := &cliDestroyUntrustedCloud{
+				fips:       []*provision.FloatingIP{{ID: fipID, Name: "evo-qa-vm", IPAddress: vmIP}},
+				sgID:       sgID,
+				sgName:     "qa-sg",
+				delVMErr:   clerrors.New(clerrors.CodeVMNotFound, "resource not found", ""),
+				delRuleErr: tc.delRuleErr,
+			}
+			w := installCloud(t, cloud)
+			writeState(t, w.dir)
+
+			code, out, errOut := runCLI(t, "", "destroy", "--yes", "--json")
+			if code != 0 {
+				t.Fatalf("evo destroy --yes --json exit=%d out=%s err=%s", code, out, errOut)
+			}
+			m := decodeObject(t, out)
+			if m["status"] != tc.wantStatus || m["vm_id"] != vmID || m["vm_ip"] != vmIP || m["vm_name"] != vmName {
+				t.Fatalf("unexpected destroy JSON: %s", out)
+			}
+			u := untrustedList(m["_untrusted"])
+			for _, want := range []string{"security_group_rules", "vm_id", "vm_ip", "vm_name"} {
+				if !slices.Contains(u, want) {
+					t.Errorf("_untrusted %v lacks %q\n%s", u, want, out)
+				}
+			}
+			for _, evoField := range []string{"status", "cleanup_pending"} {
+				if slices.Contains(u, evoField) {
+					t.Errorf("_untrusted %v must not mark evo field %q\n%s", u, evoField, out)
+				}
+			}
+			assertNoValuesOutsideUntrusted(t, "destroy_json/"+tc.name, m, vmID, vmIP, vmName)
+		})
+	}
+
+	// Verify human RU/EN output still works when VM is already gone (404) with FIP.
+	for _, tc := range []struct {
+		lang       string
+		wantClosed string
+	}{
+		{i18n.EN, "Closed ports 80"},
+		{i18n.RU, "Закрыты порты 80"},
+	} {
+		t.Run("human_"+tc.lang, func(t *testing.T) {
+			t.Setenv("EVO_LANG", tc.lang)
+			i18n.SetLang(tc.lang)
+
+			cloud := &cliDestroyUntrustedCloud{
+				fips:     []*provision.FloatingIP{{ID: fipID, Name: "evo-qa-vm", IPAddress: vmIP}},
+				sgID:     sgID,
+				sgName:   "qa-sg",
+				delVMErr: clerrors.New(clerrors.CodeVMNotFound, "resource not found", ""),
+			}
+			w := installCloud(t, cloud)
+			writeState(t, w.dir)
+
+			code, out, errOut := runCLI(t, "", "destroy", "--yes")
+			if code != 0 {
+				t.Fatalf("evo destroy --yes (%s) exit=%d out=%s err=%s", tc.lang, code, out, errOut)
+			}
+			combined := out + errOut
+			if !strings.Contains(combined, tc.wantClosed) {
+				t.Errorf("human destroy (%s) output missing %q:\n%s", tc.lang, tc.wantClosed, combined)
+			}
+		})
+	}
+}
+
+// TestVMDeleteUntrusted_ReleaseIPClosedPortsCLIMCPAndHuman verifies that
+// `evo vm delete --yes --release-ip --json` and MCP `destroy` omit the raw VM
+// UUID from unmarked message when closing labelled ports, keeping deleted_vm,
+// released_floating_ip and security_group_rules in _untrusted and status="ok"
+// outside _untrusted, while preserving human RU/EN output.
+func TestVMDeleteUntrusted_ReleaseIPClosedPortsCLIMCPAndHuman(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	const (
+		vmID  = "0000a1a1-0000-4000-8000-000000000077"
+		vmIP  = "203.0.113.8"
+		fipID = "fip-rel-1"
+	)
+
+	installCloud := func(t *testing.T, cloud *cliDestroyUntrustedCloud) parityWorld {
+		t.Helper()
+		w := withParityWorld(t)
+		base := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := base(o)
+			if err != nil {
+				return nil, err
+			}
+			e.Cloud = cloud
+			e.Timings = engine.Timings{
+				FIPRetryInterval:    time.Millisecond,
+				DestroyPollInterval: time.Millisecond,
+				DestroyPollTimeout:  time.Second,
+			}
+			return e, nil
+		}
+		t.Cleanup(func() { toolEngine = base })
+		return w
+	}
+
+	makeCloud := func() *cliDestroyUntrustedCloud {
+		return &cliDestroyUntrustedCloud{
+			vm:     &provision.VM{ID: vmID, Name: "qa-vm", FloatingIP: vmIP},
+			fips:   []*provision.FloatingIP{{ID: fipID, Name: "evo-qa-vm", IPAddress: vmIP}},
+			sgID:   "sg-1",
+			sgName: "app-sg",
+			rules: []*provision.SGRule{
+				{
+					ID:          "rule-80",
+					Direction:   "ingress",
+					IPProtocol:  "tcp",
+					PortRange:   "80:80",
+					Description: sgrules.RuleLabel("80", vmID),
+					State:       "created",
+				},
+			},
+		}
+	}
+
+	setupRecord := func(t *testing.T, dir string) {
+		t.Helper()
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID:           vmID,
+			VMID:         vmID,
+			VMName:       "qa-vm",
+			VMIP:         vmIP,
+			FloatingIPID: fipID,
+			ProjectID:    pvProject,
+			Status:       "running",
+		})
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		lang       string
+		wantClosed string
+		wantRel    string
+	}{
+		{i18n.EN, "closed ports 80 (see deleted_vm)", "released floating IP"},
+		{i18n.RU, "закрыты порты 80 (см. deleted_vm)", "освобождён floating IP"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			t.Setenv("EVO_LANG", tc.lang)
+			i18n.SetLang(tc.lang)
+
+			// CLI --json (--json emits English machine prose)
+			cloudJSON := makeCloud()
+			wJSON := installCloud(t, cloudJSON)
+			setupRecord(t, wJSON.dir)
+			code, out, errOut := runCLI(t, "", "vm", "delete", vmID, "--yes", "--release-ip", "--json")
+			if code != 0 {
+				t.Fatalf("vm delete --yes --release-ip --json exit=%d out=%s err=%s", code, out, errOut)
+			}
+			cliResp := decodeObject(t, out)
+
+			// MCP destroy confirmed=true release_ip=true
+			i18n.SetLang(tc.lang)
+			cloudMCP := makeCloud()
+			wMCP := installCloud(t, cloudMCP)
+			setupRecord(t, wMCP.dir)
+			srv := mcp.New(toolEngine, "fixture")
+			declareStateDir(srv)
+			ans, _ := roDecode(t, stdioRaw(t, srv, "destroy", map[string]any{
+				"vm_id":      vmID,
+				"confirmed":  true,
+				"release_ip": true,
+			}))
+			if ans.isErr {
+				t.Fatalf("mcp destroy error: %s", ans.text)
+			}
+			mcpResp := decodeObject(t, ans.text)
+
+			for _, check := range []struct {
+				surface    string
+				resp       map[string]any
+				wantClosed string
+				wantRel    string
+			}{
+				{"cli_json", cliResp, "closed ports 80 (see deleted_vm)", "released floating IP"},
+				{"mcp", mcpResp, tc.wantClosed, tc.wantRel},
+			} {
+				resp := check.resp
+				if resp["status"] != "ok" || resp["deleted_vm"] != vmID || resp["released_floating_ip"] != vmIP {
+					t.Fatalf("%s: unexpected result %v", check.surface, resp)
+				}
+				u := untrustedList(resp["_untrusted"])
+				for _, want := range []string{"deleted_vm", "released_floating_ip", "security_group_rules"} {
+					if !slices.Contains(u, want) {
+						t.Errorf("%s: _untrusted %v lacks %q", check.surface, u, want)
+					}
+				}
+				for _, evoField := range []string{"status", "message"} {
+					if slices.Contains(u, evoField) {
+						t.Errorf("%s: _untrusted %v must not mark %q", check.surface, u, evoField)
+					}
+				}
+				msg, _ := resp["message"].(string)
+				if !strings.Contains(msg, check.wantClosed) || !strings.Contains(msg, check.wantRel) {
+					t.Errorf("%s: message %q lacks %q / %q", check.surface, msg, check.wantClosed, check.wantRel)
+				}
+				assertNoValuesOutsideUntrusted(t, check.surface, resp, vmID, vmIP, "qa-vm")
+			}
+
+			// Human CLI output (respects EVO_LANG)
+			cloudHuman := makeCloud()
+			wHuman := installCloud(t, cloudHuman)
+			setupRecord(t, wHuman.dir)
+			code, out, errOut = runCLI(t, "", "vm", "delete", vmID, "--yes", "--release-ip")
+			if code != 0 {
+				t.Fatalf("vm delete --yes --release-ip (%s) exit=%d out=%s err=%s", tc.lang, code, out, errOut)
+			}
+			for _, want := range []string{tc.wantClosed, tc.wantRel, vmID, vmIP} {
+				if !strings.Contains(out, want) {
+					t.Errorf("human vm delete (%s) missing %q:\n%s", tc.lang, want, out)
+				}
+			}
 		})
 	}
 }

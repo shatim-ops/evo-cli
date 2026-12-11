@@ -73,8 +73,9 @@ func (c *destroyUntrustedCloud) DeleteFloatingIP(_ context.Context, id, _ string
 	return nil
 }
 
-func (c *destroyUntrustedCloud) DeleteSecurityGroupRule(context.Context, string, string) error {
+func (c *destroyUntrustedCloud) DeleteSecurityGroupRule(_ context.Context, _, ruleID string) error {
 	c.ruleDel++
+	c.rules = slices.DeleteFunc(c.rules, func(r *provision.SGRule) bool { return r != nil && r.ID == ruleID })
 	return nil
 }
 
@@ -311,6 +312,77 @@ func TestDestroyUntrusted_PreviewAndAlreadyDeleted(t *testing.T) {
 				}
 				if a := after.ActiveDeployment(); a != nil {
 					t.Errorf("local deployment record was not retired: %+v", a)
+				}
+			})
+
+			// 4. Successful targeted destroy with release_ip=true and a labelled
+			// port rule omits the raw VM UUID from the unmarked message while
+			// keeping deleted_vm, released_floating_ip and security_group_rules
+			// in _untrusted and status="ok" outside _untrusted.
+			t.Run("release_ip_and_closed_labelled_ports", func(t *testing.T) {
+				wantClosed := "closed ports 80 (see deleted_vm)"
+				if tc.lang == i18n.RU {
+					wantClosed = "закрыты порты 80 (см. deleted_vm)"
+				}
+				sf := &state.File{Version: 1}
+				sf.UpsertDeployment(state.DeploymentRecord{
+					ID:           vmID,
+					VMID:         vmID,
+					VMName:       "web",
+					VMIP:         "203.0.113.8",
+					FloatingIPID: "fip-1",
+					ProjectID:    "p",
+					Status:       "running",
+				})
+				cloud := &destroyUntrustedCloud{
+					vm:     &provision.VM{ID: vmID, Name: "web", FloatingIP: "203.0.113.8"},
+					fips:   []*provision.FloatingIP{{ID: "fip-1", Name: "evo-web", IPAddress: "203.0.113.8"}},
+					sgID:   "sg-1",
+					sgName: "app-sg",
+					rules: []*provision.SGRule{
+						{
+							ID:          "rule-web",
+							Direction:   "ingress",
+							IPProtocol:  "tcp",
+							PortRange:   "80:80",
+							Description: sgrules.RuleLabel("80", vmID),
+							State:       "created",
+						},
+					},
+				}
+				r, _ := newDestroyUntrustedRegistry(t, cloud, sf)
+				m, text, isErr := callNamed(t, r, "destroy", map[string]any{
+					"vm_id":      vmID,
+					"confirmed":  true,
+					"release_ip": true,
+				})
+				if isErr || m["status"] != "ok" {
+					t.Fatalf("want status=ok, got isErr=%v %s", isErr, text)
+				}
+				if m["deleted_vm"] != vmID || m["released_floating_ip"] != "203.0.113.8" {
+					t.Fatalf("unexpected deleted_vm/released_floating_ip: %s", text)
+				}
+				u := stringList(m["_untrusted"])
+				for _, want := range []string{"deleted_vm", "released_floating_ip", "security_group_rules"} {
+					if !slices.Contains(u, want) {
+						t.Errorf("_untrusted %v lacks %q\n%s", u, want, text)
+					}
+				}
+				for _, evoField := range []string{"status", "message"} {
+					if slices.Contains(u, evoField) {
+						t.Errorf("_untrusted %v must not mark evo field %q\n%s", u, evoField, text)
+					}
+				}
+				msg, _ := m["message"].(string)
+				if !strings.Contains(msg, wantClosed) || !strings.Contains(msg, tc.wantReleasedMsg) {
+					t.Errorf("message %q lacks %q / %q", msg, wantClosed, tc.wantReleasedMsg)
+				}
+				if strings.Contains(msg, vmID) || strings.Contains(msg, "203.0.113.8") {
+					t.Errorf("unmarked message %q leaked raw VM UUID or IP", msg)
+				}
+				rawRules, _ := json.Marshal(m["security_group_rules"])
+				if !strings.Contains(string(rawRules), "80 (vm "+vmID+")") {
+					t.Errorf("security_group_rules = %s, want labelled closed port entry", rawRules)
 				}
 			})
 		})

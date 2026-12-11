@@ -185,8 +185,8 @@ func (s *Registry) planSGRuleDelete(ctx context.Context, args map[string]any) (*
 		return nil, cutSSHRefusal(ruleID, group)
 	}
 	p := s.deletePlan("sg_rule_delete",
-		"sg_rule_delete deletes rule %s (see rule and security_group).",
-		"sg_rule_delete удаляет правило %s (см. rule и security_group).",
+		"sg_rule_delete deletes the selected rule (see rule and security_group).",
+		"sg_rule_delete удаляет выбранное правило (см. rule и security_group).",
 		ruleID, func() (map[string]any, error) { return map[string]any{"state": rule.State}, nil },
 		func(ctx context.Context) (string, bool) {
 			if err := eng.Cloud.DeleteSecurityGroupRule(ctx, group.ID, ruleID); err != nil {

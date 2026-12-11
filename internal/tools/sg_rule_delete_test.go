@@ -160,9 +160,9 @@ func TestSGRuleDelete_AsksWithAPreviewAndDeletesOnce(t *testing.T) {
 		t.Errorf("the preview does not name the rule whole: %s", text)
 	}
 	// Variant V: evo's prose names the marked data fields (rule, security_group)
-	// rather than interpolating cloud values into message.
-	if msg, _ := m["message"].(string); !strings.Contains(msg, sgRuleWeb) || !strings.Contains(msg, "rule") || !strings.Contains(msg, "security_group") {
-		t.Errorf("the message does not name rule and security_group: %s", msg)
+	// rather than interpolating cloud values (or raw UUIDs) into message.
+	if msg, _ := m["message"].(string); strings.Contains(msg, sgRuleWeb) || !strings.Contains(msg, "rule") || !strings.Contains(msg, "security_group") {
+		t.Errorf("the message must name rule and security_group without the raw rule UUID: %s", msg)
 	}
 	if u := stringList(m["_untrusted"]); !slices.Contains(u, "rule") || !slices.Contains(u, "security_group") || !slices.Contains(u, "cuts_access") {
 		t.Errorf("rule, security_group and cuts_access must be in _untrusted: %v", u)
@@ -435,6 +435,58 @@ func TestSGRuleDelete_TargetStatusIsMarkedUntrusted(t *testing.T) {
 			}
 			if leaks := classLeaks(m); len(leaks) > 0 {
 				t.Errorf("cloud state leaked outside _untrusted %v into %v\n%s", untrusted, leaks, text)
+			}
+		})
+	}
+}
+
+// TestSGRuleDelete_PreviewMessageOmitsRawRuleUUID verifies that the unmarked
+// preview message of sg_rule_delete does not embed the raw rule UUID, keeping
+// the rule identifier inside the marked rule/target fields.
+func TestSGRuleDelete_PreviewMessageOmitsRawRuleUUID(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	for _, tc := range []struct {
+		lang    string
+		wantMsg string
+	}{
+		{i18n.EN, "sg_rule_delete deletes the selected rule (see rule and security_group)."},
+		{i18n.RU, "sg_rule_delete удаляет выбранное правило (см. rule и security_group)."},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			w := newSGWorld()
+			r, _ := sgRuleRegistry(t, w)
+			m, text, _ := callNamed(t, r, "sg_rule_delete", map[string]any{
+				"security_group": sgZoneGroup,
+				"rule_id":        sgRuleWeb,
+			})
+			if m["status"] != "confirmation_required" || w.deleted() != 0 {
+				t.Fatalf("want confirmation_required with 0 deletes, got deletes=%d: %s", w.deleted(), text)
+			}
+			msg, _ := m["message"].(string)
+			if msg != tc.wantMsg {
+				t.Errorf("message = %q, want %q", msg, tc.wantMsg)
+			}
+			if strings.Contains(msg, sgRuleWeb) || strings.Contains(msg, sgZoneGroup) {
+				t.Errorf("unmarked message leaked raw UUID: %q", msg)
+			}
+			untrusted := stringList(m["_untrusted"])
+			for _, want := range []string{"rule", "target", "security_group"} {
+				if !slices.Contains(untrusted, want) {
+					t.Errorf("_untrusted %v lacks %q\n%s", untrusted, want, text)
+				}
+			}
+			for _, evoField := range []string{"status", "message"} {
+				if slices.Contains(untrusted, evoField) {
+					t.Errorf("_untrusted %v must not mark %q\n%s", untrusted, evoField, text)
+				}
+			}
+			ruleObj, _ := m["rule"].(map[string]any)
+			targetObj, _ := m["target"].(map[string]any)
+			if ruleObj["id"] != sgRuleWeb || targetObj["id"] != sgRuleWeb {
+				t.Errorf("marked rule/target missing rule UUID %q: rule=%v target=%v", sgRuleWeb, ruleObj, targetObj)
 			}
 		})
 	}

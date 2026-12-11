@@ -4037,7 +4037,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			out["lost_floating_ip_ids_unconfirmed"] = unconfirmedIDs
 		}
 		if len(rules.Closed) > 0 {
-			msg += i18n.T("; closed ports ", "; закрыты порты ") + strings.Join(rules.Closed, ",")
+			msg += closedPortsMessage(rules.Closed)
 		}
 		if len(rules.Failed) > 0 {
 			msg += i18n.T("; WARNING: could not delete some port rules (see security_group_rules)",
@@ -4064,6 +4064,27 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		out["message"] = msg
 		return toJSON(out), false
 	}}, nil
+}
+
+// closedPortsMessage formats closed port labels for an unmarked destroy
+// message without embedding raw VM IDs from labelled rules ("80 (vm <uuid>)"):
+// the VM ID stays in deleted_vm and security_group_rules under _untrusted.
+func closedPortsMessage(closed []string) string {
+	ports := make([]string, 0, len(closed))
+	hasVM := false
+	for _, entry := range closed {
+		if port, _, cut := strings.Cut(entry, " (vm "); cut {
+			ports = append(ports, port)
+			hasVM = true
+		} else {
+			ports = append(ports, entry)
+		}
+	}
+	msg := i18n.T("; closed ports ", "; закрыты порты ") + strings.Join(ports, ",")
+	if hasVM {
+		msg += i18n.T(" (see deleted_vm)", " (см. deleted_vm)")
+	}
+	return msg
 }
 
 // Called under the state lock after membership and approval. Read again
