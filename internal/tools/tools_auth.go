@@ -495,6 +495,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 	pendingCheck := func(status, detail string) DoctorCheck {
 		return DoctorCheck{Name: "pending operation", Status: status, Detail: detail, Untrusted: []string{"detail"}}
 	}
+	manuallyClosed := 0
 	for _, in := range pending {
 		eng := defaultEngine
 		if s.projectBound {
@@ -508,6 +509,10 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 				checks = append(checks, pendingCheck(CheckWarn, s.pendingNote(in, nil)))
 				continue
 			}
+		}
+		if manualReviewClosed(root, in, eng) {
+			manuallyClosed++
+			continue
 		}
 		recordedID, recorded := vmIDs[pendingRecordID{in.Dir, in.ID}]
 		if recorded && recordedID == "" {
@@ -528,6 +533,13 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			detail += "; " + found
 		}
 		checks = append(checks, pendingCheck(CheckWarn, detail))
+	}
+	if manuallyClosed > 0 {
+		checks = append(checks, DoctorCheck{
+			Name:   "manual intent review",
+			Status: CheckWarn,
+			Detail: manualClosedSummary(manuallyClosed),
+		})
 	}
 	// A floating IP with an unanswered create may still be billed.
 	if sf, err := state.Read(state.DefaultPath(root)); err == nil {
