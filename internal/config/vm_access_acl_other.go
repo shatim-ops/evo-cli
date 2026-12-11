@@ -6,4 +6,7 @@
 
 package config
 
+// CheckExtendedACL is a no-op on Unix systems without Darwin extended ACLs.
+func CheckExtendedACL(int) error { return nil }
+
 func checkVMAccessACL(int) error { return nil }
