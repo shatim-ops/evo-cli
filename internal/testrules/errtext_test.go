@@ -58,9 +58,7 @@ var exactDocumentedEvoCommands = sync.OnceValue(func() map[string]bool {
 // with why it stays. The list only shrinks: a wrap elsewhere fails the test,
 // and so does a line whose package has no English %w wrap left.
 // Closes by 1.10.
-var englishWraps = map[string]string{
-	"internal/mcp": "stays: the MCP server speaks English (internal/cli/mcp.go sets i18n.EN; D6)",
-}
+var englishWraps = map[string]string{}
 
 // englishOnlyErrorTexts lists the exact documented error texts outside
 // internal/mcp that never reach the Russian CLI surface (D6):

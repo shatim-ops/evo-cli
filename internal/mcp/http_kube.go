@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/kubetools"
 	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
@@ -266,7 +267,7 @@ func helmHTTPCheck(ctx context.Context, args map[string]any) error {
 	repoURL, _ := args["repo_url"].(string)
 	if repoURL != "" {
 		if err := publicURL(ctx, repoURL); err != nil {
-			return fmt.Errorf("k8s_helm over HTTP: repo_url: %w", err)
+			return fmt.Errorf(i18n.T("k8s_helm over HTTP: repo_url: %w", "k8s_helm по HTTP: repo_url: %w"), err)
 		}
 	}
 	if chart == "" {
@@ -274,7 +275,7 @@ func helmHTTPCheck(ctx context.Context, args map[string]any) error {
 	}
 	if strings.Contains(chart, "://") {
 		if err := publicURL(ctx, chart); err != nil {
-			return fmt.Errorf("k8s_helm over HTTP: chart: %w", err)
+			return fmt.Errorf(i18n.T("k8s_helm over HTTP: chart: %w", "k8s_helm по HTTP: chart: %w"), err)
 		}
 		return nil
 	}
@@ -314,7 +315,7 @@ func publicURL(ctx context.Context, raw string) error {
 	ips := []net.IP{net.ParseIP(host)}
 	if ips[0] == nil {
 		if ips, err = lookupIP(ctx, host); err != nil {
-			return fmt.Errorf("resolve %s: %w", host, err)
+			return fmt.Errorf(i18n.T("resolve %s: %w", "разрешение адреса %s: %w"), host, err)
 		}
 	}
 	for _, ip := range ips {
