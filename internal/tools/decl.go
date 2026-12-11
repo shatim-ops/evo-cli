@@ -248,7 +248,7 @@ var decls = map[string]Decl{
 	"vm_resize":            {Group: "vm", RequiredOneOf: [][]string{{"vm_id", "name"}}, Destructive: true, IDArgs: []idArg{{name: "vm_id", kind: kindVM, target: true}}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "state", "details"}}},
 	"vm_list":              {Project: true, Untrusted: untrustedAnswer{fields: []string{"vms"}}},
 	"logs":                 {Group: "deploy", Untrusted: untrustedAnswer{fields: []string{"log"}, workload: true}},
-	"destroy":              {Group: "deploy", Destructive: true, Delete: deleteTarget{arg: "vm_id", what: "VM", whRU: "ВМ"}, IDArgs: []idArg{{name: "vm_id", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"name", "target", "lost_floating_ip_ids_unconfirmed", "security_group_rules"}}},
+	"destroy":              {Group: "deploy", Destructive: true, Delete: deleteTarget{arg: "vm_id", what: "VM", whRU: "ВМ"}, IDArgs: []idArg{{name: "vm_id", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"name", "target", "deleted_vm", "open_to_internet_left", "lost_floating_ip_ids_unconfirmed", "security_group_rules"}}},
 	"list_zones":           {Group: "vm", Untrusted: untrustedAnswer{fields: []string{"zones"}}},
 	"marketplace_list":     {Group: "image", Untrusted: untrustedAnswer{fields: []string{"items"}}},
 	"list_images":          {Group: "image", Untrusted: untrustedAnswer{fields: []string{"images"}}},
@@ -274,7 +274,7 @@ var decls = map[string]Decl{
 	// The name of the group and the descriptions of its rules, in the
 	// preview and in the answer: anyone with access to the project writes
 	// them.
-	"sg_rule_create": {Source: []string{"cidr", "remote_group"}, Group: "vpc", Created: created{id: "rule_id", delete: "sg_rule_delete", read: "list_security_groups"}, Nameless: "a rule has no name: it is known by its fields, and the same rule there answers already_exists", IDArgs: []idArg{{name: "security_group", why: whyListed}, {name: "remote_group", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"security_group", "rule", "preview"}}},
+	"sg_rule_create": {Source: []string{"cidr", "remote_group"}, Group: "vpc", Created: created{id: "rule_id", delete: "sg_rule_delete", read: "list_security_groups"}, Nameless: "a rule has no name: it is known by its fields, and the same rule there answers already_exists", IDArgs: []idArg{{name: "security_group", why: whyListed}, {name: "remote_group", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"security_group", "rule", "preview", "state"}}},
 	"sg_rule_delete": {Group: "vpc", Delete: deleteTarget{arg: "rule_id", parent: "security_group", what: "security group rule", whRU: "правило группы безопасности"}, IDArgs: []idArg{{name: "security_group", why: whyListed}, {name: "rule_id", why: whyInParent}}, Untrusted: untrustedAnswer{fields: []string{"security_group", "target", "resource_status", "rule", "cuts_access", "still_allowed_by", "still_allowed_from_groups", "vms"}}},
 	// The clusters of a list by their names: anyone with access to the
 	// project names a cluster (release plan 1.9, «Просроченные убывающие

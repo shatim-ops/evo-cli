@@ -929,6 +929,12 @@ func toolPreviewForView(name string, resp map[string]any, view string) confirm.P
 		p.Lines = append(p.Lines, lines...)
 		delete(rest, "port_rules")
 	}
+	if left, ok := openLeftOf(resp); ok {
+		for _, line := range left.Lines() {
+			p.Lines = append(p.Lines, engine.PreviewText(line))
+		}
+		delete(rest, "open_to_internet_left")
+	}
 	if view == "dns-unlink" {
 		dnsUnlinkLabels(rest)
 	}
@@ -939,6 +945,21 @@ func toolPreviewForView(name string, resp map[string]any, view string) confirm.P
 	}
 	p.Lines = append(p.Lines, argLines(rest)...)
 	return p
+}
+
+// openLeftOf is the "open_to_internet_left" of a destroy preview resp, when it
+// holds recognized OpenLeft data (engine.OpenLeft).
+func openLeftOf(resp map[string]any) (*engine.OpenLeft, bool) {
+	raw, ok := resp["open_to_internet_left"]
+	if !ok || raw == nil {
+		return nil, false
+	}
+	var left engine.OpenLeft
+	b, err := json.Marshal(raw)
+	if err != nil || json.Unmarshal(b, &left) != nil || (len(left.Groups) == 0 && left.Unread == "") {
+		return nil, false
+	}
+	return &left, true
 }
 
 // provenanceOf is the "provenance" of a delete preview resp, when it has

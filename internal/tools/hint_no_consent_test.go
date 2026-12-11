@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -28,12 +29,15 @@ var readyConsentRE = regexp.MustCompile(`(?i)(\bconfirmed\s*[:=]\s*true\b|"confi
 
 // hintAndNextArgsConsentLeaks checks a tool answer for ready consent where it
 // must not appear:
-//   - any "hint" field (at any depth, including refusals[].hint);
-//   - "message" of a confirmation_required preview;
-//   - any "next_args" carrying confirmed=true on an unconfirmed call, or for
-//     any tool outside the closed list of declared continuations.
+//   - any "hint", "note", "warning", or "message" field at any depth;
+//   - any "next" field carrying ready consent outside a declared continuation
+//     of an already-approved operation (never on confirmation_required or planned);
+//   - any "next_args" carrying confirmed=true outside a declared continuation
+//     of an already-approved operation.
 func hintAndNextArgsConsentLeaks(tool string, m map[string]any, callerConfirmed, allowedContinuation bool) []string {
 	var leaks []string
+	status, _ := m["status"].(string)
+	isDeclaredContinuation := callerConfirmed && allowedContinuation && status != "confirmation_required" && status != "planned"
 	var walk func(v any, path string)
 	walk = func(v any, path string) {
 		switch x := v.(type) {
@@ -44,15 +48,19 @@ func hintAndNextArgsConsentLeaks(tool string, m map[string]any, callerConfirmed,
 					sub = path + "." + k
 				}
 				val := x[k]
-				if k == "hint" {
+				switch k {
+				case "hint", "note", "warning", "message":
 					if s, ok := val.(string); ok && readyConsentRE.MatchString(s) {
-						leaks = append(leaks, sub+": hint contains ready consent ("+s+")")
+						leaks = append(leaks, sub+": "+k+" contains ready consent ("+s+")")
 					}
-				}
-				if k == "next_args" {
+				case "next":
+					if s, ok := val.(string); ok && readyConsentRE.MatchString(s) && !isDeclaredContinuation {
+						leaks = append(leaks, sub+": next contains ready consent ("+s+")")
+					}
+				case "next_args":
 					if na, ok := val.(map[string]any); ok {
 						if c, has := na["confirmed"]; has && c != false && c != nil {
-							if !callerConfirmed || !allowedContinuation {
+							if !isDeclaredContinuation {
 								leaks = append(leaks, sub+".confirmed: next_args carries ready consent")
 							}
 						}
@@ -67,11 +75,6 @@ func hintAndNextArgsConsentLeaks(tool string, m map[string]any, callerConfirmed,
 		}
 	}
 	walk(m, "")
-	if m["status"] == "confirmation_required" {
-		if msg, ok := m["message"].(string); ok && readyConsentRE.MatchString(msg) {
-			leaks = append(leaks, "message: confirmation_required preview contains ready consent ("+msg+")")
-		}
-	}
 	sort.Strings(leaks)
 	return leaks
 }
@@ -216,6 +219,32 @@ func TestHintAndNextArgs_NoReadyConsent_CatchesMutants(t *testing.T) {
 			wantLeak: true,
 		},
 		{
+			name:     "planned stack_plan next and message with confirmed=true",
+			tool:     "stack_plan",
+			answer:   map[string]any{"status": "planned", "next": "Show steps and cost, then call stack_apply with confirmed=true.", "message": "Show steps and cost, then call stack_apply with confirmed=true."},
+			wantLeak: true,
+		},
+		{
+			name:     "deploy_plan next with confirmed=true",
+			tool:     "deploy_plan",
+			answer:   map[string]any{"cost": map[string]any{}, "next": "On explicit approval, call deploy_apply with this plan_id and confirmed=true."},
+			wantLeak: true,
+		},
+		{
+			name:     "k8s_plan note with confirmed=true",
+			tool:     "k8s_plan",
+			answer:   map[string]any{"note": "Read-only plan. Call k8s_create with confirmed=true."},
+			wantLeak: true,
+		},
+		{
+			name:            "compose_changed_since_consent warning with confirmed=true even after callerConfirmed",
+			tool:            "deploy",
+			answer:          map[string]any{"status": "confirmation_required", "warning": "Compose changed; ask again and call deploy with confirmed=true."},
+			callerConfirmed: true,
+			allowedCont:     true,
+			wantLeak:        true,
+		},
+		{
 			name:     "clean hint and read-only next_args",
 			tool:     "vpc_delete",
 			answer:   map[string]any{"status": "deleting", "hint": "Check vpc_operation for status.", "next_tool": "vpc_operation", "next_args": map[string]any{"operation_id": "op-1"}},
@@ -224,7 +253,15 @@ func TestHintAndNextArgs_NoReadyConsent_CatchesMutants(t *testing.T) {
 		{
 			name:            "declared continuation after caller confirmed",
 			tool:            "deploy",
-			answer:          map[string]any{"status": "deploying", "next_tool": "deploy", "next_args": map[string]any{"compose_hash": "abc", "confirmed": true}},
+			answer:          map[string]any{"status": "deploying", "next": "Call deploy again with next_args (confirmed=true).", "next_tool": "deploy", "next_args": map[string]any{"compose_hash": "abc", "confirmed": true}},
+			callerConfirmed: true,
+			allowedCont:     true,
+			wantLeak:        false,
+		},
+		{
+			name:            "declared continuation deploy_apply after caller confirmed",
+			tool:            "deploy_apply",
+			answer:          map[string]any{"status": "creating", "next": "Call deploy_apply again with next_args (confirmed=true, vm_id).", "next_tool": "deploy_apply", "next_args": map[string]any{"plan_id": "p-1", "vm_id": "vm-1", "confirmed": true}},
 			callerConfirmed: true,
 			allowedCont:     true,
 			wantLeak:        false,
@@ -290,6 +327,63 @@ func TestRetryByID_NoConfirmedTrueInMessage(t *testing.T) {
 			}
 			if strings.Contains(msg, tc.forbid) {
 				t.Errorf("retryByID (%s) message %q contains wrong-language text %q", tc.lang, msg, tc.forbid)
+			}
+		})
+	}
+}
+
+// TestPlanTools_NoReadyConsentBeforeApproval verifies that stack_plan (in
+// status "planned"), deploy_plan, and k8s_plan preserve plan/cost presentation
+// and explicit approval guidance while never placing confirmed=true into next,
+// note, warning, or message.
+func TestPlanTools_NoReadyConsentBeforeApproval(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+
+			// stack_plan (normal and --read-only)
+			stackHome(t)
+			mf := map[string]any{"name": "s1", "s3": []any{map[string]any{"bucket": "my-bucket", "key": "k", "content": "c"}}}
+			for _, readOnly := range []bool{false, true} {
+				r := raRegistry(t, &raAPI{}, raCloud{subnets: raSubnets()}, raS3)
+				if readOnly {
+					r.SetReadOnly()
+				}
+				m, text, isErr := callNamed(t, r, "stack_plan", map[string]any{"manifest": mf})
+				if isErr || m["status"] != "planned" || m["cost"] == nil {
+					t.Fatalf("stack_plan (readOnly=%v): %s", readOnly, text)
+				}
+				if leaks := hintAndNextArgsConsentLeaks("stack_plan", m, false, false); len(leaks) > 0 {
+					t.Errorf("stack_plan (readOnly=%v) leaks ready consent: %v\n%s", readOnly, leaks, text)
+				}
+			}
+
+			// deploy_plan (normal and --read-only)
+			for _, readOnly := range []bool{false, true} {
+				r, _ := planRegistry(t, config.Config{ImageID: "img-u"})
+				if readOnly {
+					r.SetReadOnly()
+				}
+				m, text, isErr := callNamed(t, r, "deploy_plan", map[string]any{"name": "web", "zone": "ru.az-2"})
+				if isErr || m["cost"] == nil {
+					t.Fatalf("deploy_plan (readOnly=%v): %s", readOnly, text)
+				}
+				if leaks := hintAndNextArgsConsentLeaks("deploy_plan", m, false, false); len(leaks) > 0 {
+					t.Errorf("deploy_plan (readOnly=%v) leaks ready consent: %v\n%s", readOnly, leaks, text)
+				}
+			}
+
+			// k8s_plan
+			r := raRegistry(t, &raAPI{}, raCloud{subnets: raSubnets()}, nil)
+			m, text, isErr := callNamed(t, r, "k8s_plan", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1"})
+			if isErr || m["note"] == nil {
+				t.Fatalf("k8s_plan: %s", text)
+			}
+			if leaks := hintAndNextArgsConsentLeaks("k8s_plan", m, false, false); len(leaks) > 0 {
+				t.Errorf("k8s_plan leaks ready consent: %v\n%s", leaks, text)
 			}
 		})
 	}

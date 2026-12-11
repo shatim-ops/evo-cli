@@ -346,8 +346,8 @@ func (s *Registry) sgRuleCreated(ctx context.Context, eng *engine.Engine, group 
 			// Not listed yet: the write was taken, the list is behind.
 			return "creating", true, nil
 		},
-		func(st string) string {
-			return fmt.Sprintf(i18n.T("rule %s: %s, waiting…", "правило %s: %s, жду…"), id, st)
+		func(string) string {
+			return i18n.T("waiting for the security group rule to be created…", "жду создания правила группы безопасности…")
 		},
 		func(st string) (bool, error) {
 			switch {

@@ -116,14 +116,11 @@ func deleteOperationRefused(w deleteWatch, msg, code any) (string, bool) {
 }
 
 // deleting is the answer of the delete w still under way: its fields and
-// the tool that shows its end.
+// the tool that shows its end. Cloud-originated values stay in next_args
+// (marked under "_untrusted") rather than in unmarked prose.
 func deleting(fields map[string]any, w deleteWatch) (string, bool) {
 	fields["status"] = "deleting"
-	if line, ok := argsLine(w.nextArgs); ok {
-		fields["next"] = i18n.Tf("%s %s shows when the delete ends", "%s %s покажет, когда удаление закончится", w.next, line)
-	} else {
-		fields["next"] = i18n.Tf("%s with next_args shows when the delete ends", "%s с next_args покажет, когда удаление закончится", w.next)
-	}
+	fields["next"] = i18n.Tf("%s with next_args shows when the delete ends", "%s с next_args покажет, когда удаление закончится", w.next)
 	nextStep(fields, w.next, w.nextArgs)
 	return toJSON(fields), false
 }
@@ -160,23 +157,6 @@ func deleteRefusal(w deleteWatch, msg, code any) error {
 	return clierrors.New(clierrors.CodeAPIError,
 		i18n.Tf("Cloud.ru did not delete %s %s: %s (code %s, operation %s)", "Cloud.ru не удалил %s %s: %s (код %s, операция %s)",
 			what, w.ref, quoted, quoteCloud(fmt.Sprint(code)), w.opID), hint)
-}
-
-// argsLine is args as a call's text: key=value, in the order of the keys.
-// A value is the cloud's — the id of an operation — and goes into evo's
-// text only in the form of one word (plainField); for any other, ok is
-// false and the value stays in next_args, a field "_untrusted" names
-// (#2392, risk review 362).
-func argsLine(args map[string]any) (line string, ok bool) {
-	parts := make([]string, 0, len(args))
-	for _, k := range slices.Sorted(maps.Keys(args)) {
-		v := fmt.Sprint(args[k])
-		if !plainField.MatchString(v) {
-			return "", false
-		}
-		parts = append(parts, k+"="+v)
-	}
-	return strings.Join(parts, " "), true
 }
 
 // opWatch is a deleteWatch whose operation is read by get and later by the

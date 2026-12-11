@@ -1919,8 +1919,8 @@ func (s *Registry) composeChangedSinceConsent(ctx context.Context, args map[stri
 		return answer, true
 	}
 	m["compose_changed_since_consent"] = true
-	m["warning"] = i18n.T("The compose file changed since the consent this call carries (compose_hash): its services or ports may differ. Show the person this preview and ask again; on yes, call deploy with confirmed=true and without compose_hash.",
-		"Compose-файл изменился после согласия, с которым пришёл этот вызов (compose_hash): сервисы или порты могут отличаться. Покажите человеку это превью и спросите снова; при «да» вызовите deploy с confirmed=true без compose_hash.")
+	m["warning"] = i18n.T("The compose file changed since the consent this call carries (compose_hash): its services or ports may differ. Show the person this preview and ask again; on explicit approval, call deploy again without compose_hash.",
+		"Compose-файл изменился после согласия, с которым пришёл этот вызов (compose_hash): сервисы или порты могут отличаться. Покажите человеку это превью и спросите снова; после явного согласия вызовите deploy снова без compose_hash.")
 	return toJSON(m), true
 }
 
@@ -2049,8 +2049,8 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 		}
 		if u.Unchanged {
 			answer["unchanged"] = true
-			answer["message"] = i18n.Tf("The same compose file is already running on VM %s: deploy has nothing to do, and called with confirmed=true it changes nothing. force=true redeploys anyway.",
-				"На ВМ %s уже работает тот же compose-файл: deploy делать нечего, вызов с confirmed=true ничего не изменит. force=true — развернуть заново.",
+			answer["message"] = i18n.Tf("The same compose file is already running on VM %s: deploy has nothing to do and applying it changes nothing. force=true redeploys anyway.",
+				"На ВМ %s уже работает тот же compose-файл: deploy делать нечего, повторное применение ничего не изменит. force=true — развернуть заново.",
 				quoteCloud(firstNonEmptyStr(rec.VMName, rec.VMID)))
 		}
 		return s.deployAddressAnswer(ctx, eng, answer), nil
@@ -3697,13 +3697,25 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	}
 	if left := eng.OpenLeft(ctx, projectID, target.ID, groupIDs, engine.ClosingRules(rulesPlanned)); left != nil {
 		preview["open_to_internet_left"] = left
-		// Before the call for approval: a part of what is approved.
-		fact := upperFirst(strings.Join(left.Lines(), "; ")) + ". "
-		msg, ask := fmt.Sprint(preview["message"]), i18n.T("Get the user's approval", "Получите согласие")
-		if at := strings.Index(msg, ask); at >= 0 {
-			preview["message"] = msg[:at] + fact + msg[at:]
-		} else {
-			preview["message"] = fact + msg
+		// Before the call for approval: a neutral warning from evo;
+		// cloud security group names and rule details stay in open_to_internet_left under "_untrusted".
+		var parts []string
+		if len(left.Groups) > 0 {
+			parts = append(parts, i18n.T("Security group rules in open_to_internet_left stay open to the internet after the delete",
+				"После удаления в интернет останутся открыты правила групп безопасности из поля open_to_internet_left"))
+		}
+		if left.Unread != "" {
+			parts = append(parts, i18n.Tf("Evo could not read what stays open to the internet in the VM's security group (%s; see open_to_internet_left)",
+				"Что останется открытым в интернет в группе безопасности ВМ, evo не узнал (%s; см. open_to_internet_left)", left.Unread))
+		}
+		if len(parts) > 0 {
+			fact := strings.Join(parts, "; ") + ". "
+			msg, ask := fmt.Sprint(preview["message"]), i18n.T("Get the user's approval", "Получите согласие")
+			if at := strings.Index(msg, ask); at >= 0 {
+				preview["message"] = msg[:at] + fact + msg[at:]
+			} else {
+				preview["message"] = fact + msg
+			}
 		}
 	}
 	preview["provenance"] = engine.ProvenanceOf(engine.ProvenanceVM, target.ID, target.CreatedAt, nil, sf, readErr)

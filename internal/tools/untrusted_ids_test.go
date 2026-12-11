@@ -11,11 +11,13 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
@@ -250,6 +252,192 @@ func TestAlreadyDeleted_MarksTargetIDConsistently(t *testing.T) {
 					t.Errorf("%s confirmed=%v: already_deleted _untrusted %v must not mark evo field %q\n%s", name, confirmed, u, evoField, text)
 				}
 			}
+		}
+	}
+}
+
+// TestVPCDelete_WaitFalseKeepsOperationIDOutOfNext verifies that vpc_delete
+// with wait=false keeps the cloud operation_id in marked fields (operation_id
+// and next_args) and never duplicates it into unmarked "next" prose — whether
+// the cloud returns a plain single-word UUID or a multi-line value.
+func TestVPCDelete_WaitFalseKeepsOperationIDOutOfNext(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	const (
+		vpcID   = "00000000-0000-4000-8000-000000000201"
+		projID  = "00000000-0000-4000-8000-000000000205"
+		vpcName = "net-wait-false"
+	)
+
+	opCases := []struct {
+		name         string
+		opID         string
+		forbidTokens []string
+	}{
+		{
+			name:         "single-word-uuid",
+			opID:         "00000000-0000-4000-8000-000000000204",
+			forbidTokens: []string{"00000000-0000-4000-8000-000000000204"},
+		},
+		{
+			name:         "multi-line-canary",
+			opID:         "op-canary\n" + cloudMark,
+			forbidTokens: []string{"op-canary", cloudMark},
+		},
+	}
+
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		for _, tc := range opCases {
+			t.Run(lang+"/"+tc.name, func(t *testing.T) {
+				i18n.SetLang(lang)
+				fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+					w.Header().Set("Content-Type", "application/json")
+					switch {
+					case r.URL.Host == "vpc.api.cloud.ru" && r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/"+vpcID:
+						_, _ = io.WriteString(w, `{"id":"`+vpcID+`","name":"`+vpcName+`","status":"ACTIVE","projectId":"`+projID+`"}`)
+						return true
+					case r.URL.Host == "vpc.api.cloud.ru" && r.Method == http.MethodDelete && r.URL.Path == "/v1/vpcs/"+vpcID:
+						b, _ := json.Marshal(map[string]any{"id": tc.opID, "done": false})
+						_, _ = w.Write(b)
+						return true
+					}
+					return false
+				}}
+
+				old := httpretry.DefaultBase
+				httpretry.DefaultBase = fake
+				t.Cleanup(func() { httpretry.DefaultBase = old })
+
+				dir := t.TempDir()
+				r := New(func(map[string]any) (*engine.Engine, error) {
+					var buf bytes.Buffer
+					return &engine.Engine{
+						Config:   config.Config{ProjectID: projID, KeyID: "k", Secret: "s"},
+						Auth:     staticToken{},
+						Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: fake}, ""),
+						Printer:  output.NewWithWriter(&buf, output.ModeText, false),
+						StateDir: dir,
+					}, nil
+				})
+				r.SetStateDir(dir)
+
+				m, text, isErr := callNamed(t, r, "vpc_delete", map[string]any{"id": vpcID, "confirmed": true, "wait": false})
+				if isErr || m["status"] != "deleting" || m["operation_id"] != tc.opID {
+					t.Fatalf("vpc_delete wait=false: %s", text)
+				}
+				u := stringList(m["_untrusted"])
+				for _, want := range []string{"id", "operation_id", "next_args"} {
+					if !slices.Contains(u, want) {
+						t.Errorf("_untrusted %v lacks %q\n%s", u, want, text)
+					}
+				}
+				for _, evoField := range []string{"status", "next"} {
+					if slices.Contains(u, evoField) {
+						t.Errorf("_untrusted %v must not mark evo field %q\n%s", u, evoField, text)
+					}
+				}
+				nextText, _ := m["next"].(string)
+				if !strings.Contains(nextText, "next_args") || !strings.Contains(nextText, "vpc_operation") {
+					t.Errorf("next %q must refer to vpc_operation and next_args", nextText)
+				}
+				for _, tok := range tc.forbidTokens {
+					if strings.Contains(nextText, tok) {
+						t.Errorf("unmarked next %q must not contain cloud operation_id token %q", nextText, tok)
+					}
+				}
+				nextArgs, _ := m["next_args"].(map[string]any)
+				if nextArgs["operation_id"] != tc.opID {
+					t.Errorf("next_args.operation_id = %v, want %q", nextArgs["operation_id"], tc.opID)
+				}
+				if leaks := classLeaks(m); len(leaks) > 0 {
+					t.Errorf("cloud canary leaked outside _untrusted %v into %v\n%s", u, leaks, text)
+				}
+			})
+		}
+	}
+}
+
+// TestVPCCreate_RepeatEmptyAndNonEmptyStatus verifies that a repeat vpc_create
+// refusal states the VPC already exists without fabricating status "unknown"
+// when the VPC list entry carries no status, and shows the cloud status when
+// present, in both EN and RU.
+func TestVPCCreate_RepeatEmptyAndNonEmptyStatus(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	const (
+		vpcID   = "00000000-0000-4000-8000-000000000301"
+		projID  = "00000000-0000-4000-8000-000000000305"
+		vpcName = "repeat-vpc"
+	)
+
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		for _, listStatus := range []string{"", "ACTIVE"} {
+			t.Run(lang+"/status="+listStatus, func(t *testing.T) {
+				i18n.SetLang(lang)
+				item := map[string]any{"id": vpcID, "name": vpcName}
+				if listStatus != "" {
+					item["status"] = listStatus
+				}
+				fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+					w.Header().Set("Content-Type", "application/json")
+					if r.URL.Host == "vpc.api.cloud.ru" && r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs" {
+						b, _ := json.Marshal(map[string]any{"vpcs": []any{item}})
+						_, _ = w.Write(b)
+						return true
+					}
+					return false
+				}}
+
+				old := httpretry.DefaultBase
+				httpretry.DefaultBase = fake
+				t.Cleanup(func() { httpretry.DefaultBase = old })
+
+				dir := t.TempDir()
+				r := New(func(map[string]any) (*engine.Engine, error) {
+					var buf bytes.Buffer
+					return &engine.Engine{
+						Config:   config.Config{ProjectID: projID, KeyID: "k", Secret: "s"},
+						Auth:     staticToken{},
+						Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: fake}, ""),
+						Printer:  output.NewWithWriter(&buf, output.ModeText, false),
+						StateDir: dir,
+					}, nil
+				})
+				r.SetStateDir(dir)
+
+				m, text, isErr := callNamed(t, r, "vpc_create", map[string]any{"name": vpcName})
+				if !isErr || m["status"] != "error" || m["reason"] != "USAGE" || m["existing_id"] != vpcID {
+					t.Fatalf("vpc_create repeat (status=%q): %s", listStatus, text)
+				}
+				u := stringList(m["_untrusted"])
+				if !slices.Contains(u, "existing_id") {
+					t.Errorf("_untrusted %v lacks existing_id\n%s", u, text)
+				}
+				if slices.Contains(u, "status") {
+					t.Errorf("_untrusted %v must not mark evo field \"status\"\n%s", u, text)
+				}
+				errMsg, _ := m["error"].(string)
+				wantExist := "already exists"
+				wantStatusSub := `status "ACTIVE"`
+				if lang == i18n.RU {
+					wantExist = "уже есть"
+					wantStatusSub = `статус "ACTIVE"`
+				}
+				if !strings.Contains(errMsg, wantExist) {
+					t.Errorf("error %q missing %q", errMsg, wantExist)
+				}
+				if listStatus == "" {
+					if strings.Contains(strings.ToLower(errMsg), "unknown") {
+						t.Errorf("empty-status repeat error %q must not fabricate status \"unknown\"", errMsg)
+					}
+				} else {
+					if !strings.Contains(errMsg, wantStatusSub) {
+						t.Errorf("non-empty-status repeat error %q missing %q", errMsg, wantStatusSub)
+					}
+				}
+			})
 		}
 	}
 }

@@ -803,7 +803,7 @@ func TestK8s_NotesInCLIWords(t *testing.T) {
 		en, ru []string
 	}{
 		{"k8s_plan", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1"},
-			[]string{"k8s_create", "confirmed=true", "k8s_get", "k8s_add_nodepool"},
+			[]string{"k8s_create", "approval", "k8s_get", "k8s_add_nodepool"},
 			[]string{"evo k8s create", "--yes", "evo k8s get", "evo k8s add-nodepool"}},
 		{"k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1", "confirmed": true},
 			[]string{"k8s_get", "k8s_kubeconfig"},
@@ -972,11 +972,17 @@ func TestStackPlan_ConsentInNext(t *testing.T) {
 		}
 		m, text, isErr := callNamed(t, r, "stack_plan", map[string]any{"manifest": mf})
 		next, _ := m["next"].(string)
-		if isErr || m["message"] != next || !strings.Contains(next, "stack_apply") {
+		if isErr || m["status"] != "planned" || m["cost"] == nil || m["message"] != next || !strings.Contains(next, "stack_apply") {
 			t.Errorf("read-only=%v: %s", readOnly, text)
 		}
-		if strings.Contains(next, "confirmed=true") == readOnly {
-			t.Errorf("read-only=%v: next %q", readOnly, next)
+		if strings.Contains(next, "confirmed=true") {
+			t.Errorf("read-only=%v: next must not contain confirmed=true: %q", readOnly, next)
+		}
+		if readOnly && !strings.Contains(next, "--read-only") {
+			t.Errorf("read-only=true: next %q does not mention --read-only", next)
+		}
+		if !readOnly && (!strings.Contains(next, "explicit approval") || !strings.Contains(next, "cost")) {
+			t.Errorf("read-only=false: next %q must require showing cost and explicit approval", next)
 		}
 	}
 }
