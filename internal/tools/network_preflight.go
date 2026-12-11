@@ -38,7 +38,14 @@ func (r *Registry) networkPreflightError(ctx context.Context, tool string, args 
 	project := projectscope.Canonical(eng.Config.ProjectID)
 	fingerprint := makerFingerprint(eng)
 	for _, dir := range intent.Dirs(root) {
-		for _, in := range intent.Records(dir, func(p string) bool { return projectscope.Canonical(p) == project }) {
+		if ctx.Err() != nil {
+			return errResult(cause)
+		}
+		records, err := intent.ReadRecordsContext(ctx, dir, func(p string) bool { return projectscope.Canonical(p) == project })
+		if err != nil && ctx.Err() != nil {
+			return errResult(cause)
+		}
+		for _, in := range records {
 			if in.Tool != tool || in.Counts && !in.Sent {
 				continue
 			}

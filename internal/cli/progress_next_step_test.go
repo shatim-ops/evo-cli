@@ -149,16 +149,24 @@ func nextStepArgsSchemaProblem(next string, info nextStepToolInfo, args map[stri
 	return ""
 }
 
+// operationCardFallback lists the exact tools whose platform API returns an
+// operation_id even though the service has no *_operation read endpoint, so
+// polling uses the service's card read tool instead. Every other tool that
+// returns operation_id MUST point to its own group's read-only *_operation.
+var operationCardFallback = map[string]string{
+	"ca_deploy": "ca_get",
+}
+
 // nextStepProblem reads the answer of a change that is going on: "" when
 // it names the machine's next step (D69, nextStep), else what is wrong.
-// One rule for the ways the platform reports a change: with an operation
-// when the service group has an *_operation tool — the next step is that
-// group's read-only *_operation with the id of the answer; with an operation
-// when the service has no *_operation tool (Container Apps) — the resource card
-// read (<group>_get) in the same group with the matching resource
-// identifier/name; without one (a VM's power: 204 and no id, D99) — the tool
-// itself, whose repeat reads the state and waits without a write, or a tool
-// that only reads. In every case next_args must satisfy the target tool schema.
+// One rule for the ways the platform reports a change: with an operation —
+// the next step is that group's read-only *_operation with the id of the
+// answer (except the explicitly declared operationCardFallback surface where
+// the platform has no *_operation endpoint, which must use that card read
+// tool with the matching resource identifier/name); without one (a VM's
+// power: 204 and no id, D99) — the tool itself, whose repeat reads the state
+// and waits without a write, or a tool that only reads. In every case
+// next_args must satisfy the target tool schema.
 func nextStepProblem(tool string, answer map[string]any, registry map[string]nextStepToolInfo, groupOp map[string]bool) string {
 	next, _ := answer["next_tool"].(string)
 	args, _ := answer["next_args"].(map[string]any)
@@ -177,21 +185,20 @@ func nextStepProblem(tool string, answer map[string]any, registry map[string]nex
 	}
 	if op, _ := answer["operation_id"].(string); op != "" {
 		group := registry[tool].group
-		if groupOp[group] {
-			if !strings.HasSuffix(next, "_operation") || nextInfo.group != group || nextInfo.mutating {
-				return fmt.Sprintf("has operation_id, and its next_tool is %s (group=%s, mutating=%v), not the read-only *_operation of group %s", next, nextInfo.group, nextInfo.mutating, group)
+		if wantNext, allowed := operationCardFallback[tool]; allowed && !groupOp[group] {
+			if next != wantNext || nextInfo.group != group || nextInfo.mutating {
+				return fmt.Sprintf("has operation_id and %s uses card read %s, not %s (group=%s, mutating=%v)", tool, wantNext, next, nextInfo.group, nextInfo.mutating)
 			}
-			if args["operation_id"] != op {
-				return fmt.Sprintf("next_args.operation_id is %v, the answer's operation_id is %s", args["operation_id"], op)
+			if problem := nextStepResourceMatch(group, answer, args); problem != "" {
+				return problem
 			}
 			return ""
 		}
-		wantNext := group + "_get"
-		if next != wantNext || nextInfo.group != group || nextInfo.mutating {
-			return fmt.Sprintf("has operation_id and group %s has no *_operation tool, so next_tool must be the read-only %s of group %s, not %s", group, wantNext, group, next)
+		if !strings.HasSuffix(next, "_operation") || nextInfo.group != group || nextInfo.mutating {
+			return fmt.Sprintf("has operation_id, and its next_tool is %s (group=%s, mutating=%v), not the read-only *_operation of group %s", next, nextInfo.group, nextInfo.mutating, group)
 		}
-		if problem := nextStepResourceMatch(group, answer, args); problem != "" {
-			return problem
+		if args["operation_id"] != op {
+			return fmt.Sprintf("next_args.operation_id is %v, the answer's operation_id is %s", args["operation_id"], op)
 		}
 		return ""
 	}
@@ -395,13 +402,12 @@ func TestNextStepProblem_StrictGroupModeAndSchema(t *testing.T) {
 			},
 		},
 		{
-			label: "disk_create -> disk_get with required disk_id",
+			label: "disk_create without operation_id -> disk_get with required disk_id",
 			tool:  "disk_create",
 			answer: map[string]any{
-				"operation_id": "op-disk-1",
-				"disk_id":      "00000000-0000-4000-8000-0000000000d1",
-				"next_tool":    "disk_get",
-				"next_args":    map[string]any{"disk_id": "00000000-0000-4000-8000-0000000000d1"},
+				"disk_id":   "00000000-0000-4000-8000-0000000000d1",
+				"next_tool": "disk_get",
+				"next_args": map[string]any{"disk_id": "00000000-0000-4000-8000-0000000000d1"},
 			},
 		},
 	} {
@@ -410,13 +416,24 @@ func TestNextStepProblem_StrictGroupModeAndSchema(t *testing.T) {
 		}
 	}
 
-	// Invalid cases that MUST be rejected: wrong/missing required schema args,
-	// foreign service *_operation, and mutating *_operation.
+	// Invalid cases that MUST be rejected: non-exempt operation_id falling back
+	// to *_get, wrong/missing required schema args, foreign service
+	// *_operation, and mutating *_operation.
 	for _, tc := range []struct {
 		label  string
 		tool   string
 		answer map[string]any
 	}{
+		{
+			label: "disk_create with operation_id -> disk_get(disk_id) must not bypass *_operation",
+			tool:  "disk_create",
+			answer: map[string]any{
+				"operation_id": "op-disk-1",
+				"disk_id":      "00000000-0000-4000-8000-0000000000d1",
+				"next_tool":    "disk_get",
+				"next_args":    map[string]any{"disk_id": "00000000-0000-4000-8000-0000000000d1"},
+			},
+		},
 		{
 			label: "disk_create -> disk_get(name=demo) missing required disk_id",
 			tool:  "disk_create",

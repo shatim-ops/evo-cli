@@ -112,7 +112,9 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 		return toJSON(m)
 	}
 	reason, _ := m["reason"].(string)
-	if _, answered := m[apiStatusField]; !answered && !untrustedError(m) {
+	_, answered := m[apiStatusField]
+	refused, _ := m[apiRefusedField].(bool)
+	if !answered && !refused && !untrustedError(m) {
 		return text
 	}
 	status := 0
