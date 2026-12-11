@@ -184,3 +184,28 @@ func TestMarketplaceList_PartialFailure(t *testing.T) {
 func (marketCloud) PriceCalculation(context.Context, string, provision.PriceCalculationRequest) (*provision.PriceCalculation, error) {
 	return nil, errNoPriceAPI
 }
+
+func TestMarketplaceList_AddonBillableOmitted(t *testing.T) {
+	f := &fakeMK8s{
+		addons: `{"addons":[
+			{"name":"unknown-addon","displayName":"Unknown Addon","categories":["Сети"]},
+			{"name":"free-addon","displayName":"Free Addon","categories":["Сети"],"isBillable":false},
+			{"name":"paid-addon","displayName":"Paid Addon","categories":["Сети"],"isBillable":true}
+		]}`,
+	}
+	r := marketRegistry(t, marketCloud{}, f)
+	m, text, isErr := callNamed(t, r, "marketplace_list", map[string]any{"kind": "k8s-addon"})
+	if isErr {
+		t.Fatalf("marketplace_list: %s", text)
+	}
+	items := marketItems(t, m)
+	if _, exists := items["unknown-addon"]["billable"]; exists {
+		t.Errorf("unknown-addon must omit billable, got %v", items["unknown-addon"])
+	}
+	if v, ok := items["free-addon"]["billable"].(bool); !ok || v {
+		t.Errorf("free-addon billable = %v (ok=%v), want false", items["free-addon"]["billable"], ok)
+	}
+	if v, ok := items["paid-addon"]["billable"].(bool); !ok || !v {
+		t.Errorf("paid-addon billable = %v (ok=%v), want true", items["paid-addon"]["billable"], ok)
+	}
+}
