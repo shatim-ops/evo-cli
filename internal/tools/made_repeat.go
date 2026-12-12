@@ -746,7 +746,9 @@ func madeByKey(m, cur *state.Maker) bool {
 // for the same arguments. Only the newest eligible record can settle a repeat.
 // For the expected filename(s) of this call, an unreadable file, invalid JSON,
 // or a record whose tool/timestamp/project is damaged stops the write rather
-// than falling through as if no receipt existed.
+// than falling through as if no receipt existed. Unscoped legacy files at key
+// already bind the tool through the filename hash and may omit the JSON tool
+// field when project-bound mode is off.
 func (r *Registry) findMade(ctx context.Context, dir, tool, key, project string, eng *engine.Engine, entries []os.DirEntry) (mc madeCall, file string, raw []byte, uncertain bool) {
 	names := []string{key}
 	scopedKey := ""
@@ -796,7 +798,10 @@ func (r *Registry) findMade(ctx context.Context, dir, tool, key, project string,
 		p := projectscope.Canonical(candidate.ProjectID)
 		scoped := name != key
 		if exact {
-			if candidate.Tool == "" || candidate.StartedAt.IsZero() || (tool != "" && candidate.Tool != tool) {
+			if candidate.StartedAt.IsZero() ||
+				(candidate.ID == "" && candidate.OperationID == "" && candidate.Next == "") ||
+				(tool != "" && candidate.Tool != "" && candidate.Tool != tool) ||
+				((scoped || r.projectBound) && candidate.Tool == "") {
 				return madeCall{}, "", nil, true
 			}
 			if scoped && (p == "" || name != projectMadeKey(key, p)) {

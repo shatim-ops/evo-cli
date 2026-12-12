@@ -1332,8 +1332,9 @@ func TestCADeploy_HTTP500EmptyListRestartSendsOnePost(t *testing.T) {
 func TestCADeploy_CorruptedExactMadeReceiptStopsSecondPost(t *testing.T) {
 	faultToolsIsolate(t)
 	for _, tc := range []struct {
-		name    string
-		corrupt func(t *testing.T, path string)
+		name         string
+		projectBound bool
+		corrupt      func(t *testing.T, path string)
 	}{
 		{
 			name: "invalid_json",
@@ -1347,6 +1348,44 @@ func TestCADeploy_CorruptedExactMadeReceiptStopsSecondPost(t *testing.T) {
 			name: "truncated_empty_object",
 			corrupt: func(t *testing.T, path string) {
 				if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "started_at_without_payload",
+			corrupt: func(t *testing.T, path string) {
+				if err := os.WriteFile(path, []byte(`{"started_at":"2026-12-12T00:00:00Z"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "foreign_tool",
+			corrupt: func(t *testing.T, path string) {
+				if err := os.WriteFile(path, []byte(`{"tool":"vpc_route_create","id":"x","started_at":"2026-12-12T00:00:00Z","next":"ca_list"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:         "project_bound_missing_tool",
+			projectBound: true,
+			corrupt: func(t *testing.T, path string) {
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var m map[string]any
+				if err := json.Unmarshal(raw, &m); err != nil {
+					t.Fatal(err)
+				}
+				delete(m, "tool")
+				out, err := json.Marshal(m)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, out, 0o600); err != nil {
 					t.Fatal(err)
 				}
 			},
@@ -1382,7 +1421,14 @@ func TestCADeploy_CorruptedExactMadeReceiptStopsSecondPost(t *testing.T) {
 			root := t.TempDir()
 			r := asyncReceiptRegistry(t, root, raProject, "k-ca", "s-ca", api)
 			args := map[string]any{"name": "web-app", "image": "nginx:1.27", "confirmed": true}
-			if _, text, isErr := callNamed(t, r, "ca_deploy", args); isErr || posts.Load() != 1 {
+			ctx := context.Background()
+			if tc.projectBound {
+				r.SetProjectBound()
+				r.projects = projectscope.New([]string{raProject})
+				ctx = withCallProject(ctx, raProject)
+			}
+			tl, _ := r.Lookup("ca_deploy")
+			if text, isErr := tl.Handler(ctx, args); isErr || posts.Load() != 1 {
 				t.Fatalf("first ca_deploy: isErr=%v posts=%d\n%s", isErr, posts.Load(), text)
 			}
 			files, err := filepath.Glob(filepath.Join(MadeDir(root), "*.json"))
@@ -1391,7 +1437,7 @@ func TestCADeploy_CorruptedExactMadeReceiptStopsSecondPost(t *testing.T) {
 			}
 			tc.corrupt(t, files[0])
 
-			_, text2, isErr2 := callNamed(t, r, "ca_deploy", args)
+			text2, isErr2 := tl.Handler(ctx, args)
 			if !isErr2 || posts.Load() != 1 {
 				t.Fatalf("repeat after %s corruption: isErr=%v posts=%d\n%s", tc.name, isErr2, posts.Load(), text2)
 			}
