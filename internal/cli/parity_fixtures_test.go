@@ -137,7 +137,7 @@ var parityArgs = map[string]map[string]any{
 	"k8s_apply":   {"cluster_id": addonClusterID, "manifest": "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: web\n"},
 	"k8s_helm":    {"cluster_id": addonClusterID, "action": "uninstall", "release": "web"},
 	// pg
-	"pg_create":        {"name": "web", "specification_id": "std"},
+	"pg_create":        {"name": "web", "specification_id": parityPGSpec},
 	"pg_delete":        {"cluster_id": parityVM},
 	"pg_db_create":     {"cluster_id": parityVM, "name": "app", "owner": "app"},
 	"pg_db_delete":     {"cluster_id": parityVM, "name": "old"},
@@ -952,9 +952,9 @@ func dbaasParity(r *http.Request) (*http.Response, error) {
 	case "/v1/clusters/" + parityVM:
 		_, _ = io.WriteString(w, `{"id":"`+parityVM+`","name":"c1","status":"RUNNING"}`)
 	case "/v1/versions":
-		_, _ = io.WriteString(w, `{"versions":[{"id":"v1","name":"1"}]}`)
+		_, _ = io.WriteString(w, `{"versions":[{"id":"`+parityDbaasVer+`","name":"1"}]}`)
 	case "/v1/specifications":
-		_, _ = io.WriteString(w, `{"specifications":[{"id":"s-1","name":"small","cpu":2,"memory":4}]}`)
+		_, _ = io.WriteString(w, `{"specifications":[{"id":"`+parityDbaasSpec+`","name":"small","cpu":2,"memory":4}]}`)
 	default:
 		http.Error(w, `{"message":"no such path"}`, 404)
 	}
@@ -971,7 +971,7 @@ func pgParity(r *http.Request) (*http.Response, error) {
 	case r.URL.Path == "/v1/versions":
 		_, _ = io.WriteString(w, `{"versions":[{"id":"v17","name":"17"}]}`)
 	case r.URL.Path == "/v1/specifications":
-		_, _ = io.WriteString(w, `{"specifications":[{"id":"std","display_name":"std","cpu":2,"memory":4,"deployment_mode":"STANDARD","min_storage_gb":20,"max_hosts":2}]}`)
+		_, _ = io.WriteString(w, `{"specifications":[{"id":"`+parityPGSpec+`","display_name":"std","cpu":2,"memory":4,"deployment_mode":"STANDARD","min_storage_gb":20,"max_hosts":2}]}`)
 	case strings.HasSuffix(r.URL.Path, "/databases") && r.Method == http.MethodGet:
 		_, _ = io.WriteString(w, `{"databases":[{"name":"old"}]}`) // pg_db_delete looks it up (D26)
 	case strings.HasSuffix(r.URL.Path, "/users") && r.Method == http.MethodGet:
@@ -984,7 +984,12 @@ func pgParity(r *http.Request) (*http.Response, error) {
 	return w.Result(), nil
 }
 
-// freeFIPCloud has the free floating IP fip_attach attaches.
+const (
+	parityPGSpec    = "00000000-0000-4000-8000-000000000055"
+	parityDbaasSpec = "00000000-0000-4000-8000-000000000056"
+	parityDbaasVer  = "00000000-0000-4000-8000-000000000057"
+)
+
 type freeFIPCloud struct{ provision.CloudAPI }
 
 func (freeFIPCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {

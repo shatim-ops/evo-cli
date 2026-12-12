@@ -25,7 +25,10 @@ type dnsRepeatAPI struct {
 	opGone bool   // the read of the operation answers 404
 }
 
-const dnsRepeatZone = "00000000-0000-4000-8000-0000000000f1"
+const (
+	dnsRepeatZone = "00000000-0000-4000-8000-0000000000f1"
+	dnsRepeatOp   = "00000000-0000-4000-8000-0000000000e1"
+)
 
 func (a *dnsRepeatAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 	rec := httptest.NewRecorder()
@@ -36,7 +39,7 @@ func (a *dnsRepeatAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 	case strings.HasSuffix(r.URL.Path, "Zones") && r.Method == http.MethodPost:
 		a.posts++
 		_, _ = io.ReadAll(r.Body)
-		_, _ = fmt.Fprintf(rec, `{"id":"op-1","resourceId":%q,"done":false}`, dnsRepeatZone)
+		_, _ = fmt.Fprintf(rec, `{"id":%q,"resourceId":%q,"done":false}`, dnsRepeatOp, dnsRepeatZone)
 	case strings.HasSuffix(r.URL.Path, "Zones"):
 		vis := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/"), "Zones")
 		if vis == a.listed {
@@ -48,7 +51,7 @@ func (a *dnsRepeatAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 		rec.WriteHeader(http.StatusNotFound)
 		_, _ = io.WriteString(rec, `{"message":"operation not found"}`)
 	case strings.HasPrefix(r.URL.Path, "/v1/operations/"):
-		_, _ = fmt.Fprintf(rec, `{"id":"op-1","resourceId":%q,"done":false}`, dnsRepeatZone)
+		_, _ = fmt.Fprintf(rec, `{"id":%q,"resourceId":%q,"done":false}`, dnsRepeatOp, dnsRepeatZone)
 	default:
 		a.mu.Unlock()
 		defer a.mu.Lock()
@@ -71,8 +74,8 @@ func TestDNSZoneCreate_RepeatReadsItsOperationInBothVisibilities(t *testing.T) {
 			args := map[string]any{"name": "evo-z", "domain": "corp.example.", "type": vis, "confirmed": true}
 			m, text, _ := callNamed(t, r, "dns_zone_create", args)
 			na, _ := m["next_args"].(map[string]any)
-			if api.posts != 1 || m["next_tool"] != "dns_operation" || na["operation_id"] != "op-1" {
-				t.Fatalf("the create: %d POSTs, want 1, and next_tool dns_operation with operation_id op-1: %s", api.posts, text)
+			if api.posts != 1 || m["next_tool"] != "dns_operation" || na["operation_id"] != dnsRepeatOp {
+				t.Fatalf("the create: %d POSTs, want 1, and next_tool dns_operation with operation_id %s: %s", api.posts, dnsRepeatOp, text)
 			}
 			for _, confirmed := range []bool{false, true} {
 				args["confirmed"] = confirmed

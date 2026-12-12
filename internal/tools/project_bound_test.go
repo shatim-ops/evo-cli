@@ -198,7 +198,7 @@ func (f *ownerFake) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, f.refuseWrites, http.StatusUnprocessableEntity)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": "op-new", "done": false, "resource_id": resMine})
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": opNew, "done": false, "resource_id": resMine})
 		return
 	}
 	if f.clusterList != nil && r.URL.Path == "/v1/clusters" {
@@ -379,8 +379,10 @@ func ownerCases(t *testing.T) []ownerCase {
 // The id of an operation another server (or the console) started, and of
 // one this server started.
 const (
-	opForeign = "op-foreign"
-	opMine    = "op-mine"
+	opForeign = "00000000-0000-4000-8000-000000000f01"
+	opMine    = "00000000-0000-4000-8000-000000000f02"
+	opNew     = "00000000-0000-4000-8000-000000000f03"
+	opStack   = "00000000-0000-4000-8000-000000000f04"
 )
 
 // callOwned runs a tool of r with args, confirmed when it takes consent.
@@ -533,17 +535,17 @@ func TestProjectBound_OperationsOfThisServer(t *testing.T) {
 	f := &ownerFake{}
 	r := ownerRegistry(t, f, true, ownProject)
 	m, text, isErr := callOwned(t, r, "vpc_create", map[string]any{"name": "net"}, true)
-	if isErr || m["operation_id"] != "op-new" {
+	if isErr || m["operation_id"] != opNew {
 		t.Fatalf("vpc_create: %s", text)
 	}
-	if _, text, isErr := callOwned(t, r, "vpc_operation", map[string]any{"operation_id": "op-new"}, false); isErr {
+	if _, text, isErr := callOwned(t, r, "vpc_operation", map[string]any{"operation_id": opNew}, false); isErr {
 		t.Errorf("vpc_operation of this server: %s", text)
 	}
-	if !slices.Contains(f.log(), "GET vpc.api.cloud.ru/v1/vpcs/operations/op-new") {
+	if !slices.Contains(f.log(), "GET vpc.api.cloud.ru/v1/vpcs/operations/"+opNew) {
 		t.Errorf("the operation was not read: %v", f.log())
 	}
 	n := len(f.log())
-	for _, c := range []struct{ tool, id string }{{"vpc_operation", opForeign}, {"pg_operation", "op-new"}} {
+	for _, c := range []struct{ tool, id string }{{"vpc_operation", opForeign}, {"pg_operation", opNew}} {
 		m, text, isErr := callOwned(t, r, c.tool, map[string]any{"operation_id": c.id}, false)
 		if !isErr || m["reason"] != clierrors.CodeConfigInvalid {
 			t.Errorf("%s %s: %s, want CONFIG_INVALID", c.tool, c.id, text)
@@ -567,7 +569,7 @@ func TestProjectBound_StackJobPollsItsOperations(t *testing.T) {
 	j.Status = "running"
 	for _, st := range j.Steps {
 		if st.Key == "vpc" {
-			st.Status, st.OpID = "waiting", "op-stack"
+			st.Status, st.OpID = "waiting", opStack
 		}
 	}
 	if err := j.Save(); err != nil {
@@ -578,7 +580,7 @@ func TestProjectBound_StackJobPollsItsOperations(t *testing.T) {
 	if _, err := r.crankJob(context.Background(), j.ID); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(f.log(), "GET vpc.api.cloud.ru/v1/vpcs/operations/op-stack") {
+	if !slices.Contains(f.log(), "GET vpc.api.cloud.ru/v1/vpcs/operations/"+opStack) {
 		t.Errorf("the job's operation was not polled: %v", f.log())
 	}
 }

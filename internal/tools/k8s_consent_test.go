@@ -27,7 +27,7 @@ func TestK8sCreate_PreviewResolvesThePlan(t *testing.T) {
 		{"flavorId":"fl-4-8","name":"gen-4-8","cpu":4,"ram":8},
 		{"flavorId":"fl-2-4","name":"gen-2-4","cpu":2,"ram":4}]`}
 	r := raRegistry(t, f, raCloud{subnets: raSubnets()}, nil)
-	m, text, _ := callNamed(t, r, "k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1"})
+	m, text, _ := callNamed(t, r, "k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA})
 	if m["status"] != "confirmation_required" {
 		t.Fatalf("preview: %s", text)
 	}
@@ -47,7 +47,7 @@ func TestK8sCreate_PreviewResolvesThePlan(t *testing.T) {
 		{"unknown zone", map[string]any{"zone": "ru.AZ-9"}, "USAGE"},
 		{"unknown flavor", map[string]any{"zone": "ru.AZ-1", "flavor": "gen-9-9"}, "USAGE"},
 	} {
-		args := map[string]any{"cluster_sa_id": "sa-1"}
+		args := map[string]any{"cluster_sa_id": raClusterSA}
 		for k, v := range c.args {
 			args[k] = v
 		}
@@ -77,9 +77,9 @@ func TestK8s_ExplicitFlavorRefusedForWhatItIs(t *testing.T) {
 			tool string
 			args map[string]any
 		}{
-			{"k8s_plan", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1"}},
-			{"k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1"}},
-			{"k8s_add_nodepool", map[string]any{"cluster_id": "cl-1", "security_group_id": "sg-1"}},
+			{"k8s_plan", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA}},
+			{"k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA}},
+			{"k8s_add_nodepool", map[string]any{"cluster_id": raCluster, "security_group_id": "sg-1"}},
 		} {
 			call.args["flavor"] = c.flavor
 			m, text, isErr := callNamed(t, r, call.tool, call.args)
@@ -104,7 +104,7 @@ func TestK8sAddNodePool_NetworkBeforeConsent(t *testing.T) {
 	f := &raAPI{}
 	sgs := []*provision.SecurityGroup{{ID: "sg-az1", Name: "SSH-access_ru.AZ-1", AvailabilityZoneID: raAZ1}}
 	r := raRegistry(t, f, raCloud{subnets: raSubnets(), sgs: sgs}, nil)
-	m, text, _ := callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": "cl-1"})
+	m, text, _ := callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": raCluster})
 	if m["status"] != "confirmation_required" {
 		t.Fatalf("preview: %s", text)
 	}
@@ -122,10 +122,10 @@ func TestK8sAddNodePool_NetworkBeforeConsent(t *testing.T) {
 		args   map[string]any
 		reason string
 	}{
-		{"cluster not found", r, map[string]any{"cluster_id": "cl-missing"}, "NOT_FOUND"},
-		{"cluster without a zone", r, map[string]any{"cluster_id": "cl-nozone"}, "CONFIG_INVALID"},
-		{"nodes subnet of another zone", r, map[string]any{"cluster_id": "cl-1", "nodes_subnet_id": "sn-2"}, "CONFIG_INVALID"},
-		{"no security group in the zone", noSG, map[string]any{"cluster_id": "cl-1"}, "CONFIG_INVALID"},
+		{"cluster not found", r, map[string]any{"cluster_id": raClusterMissing}, "NOT_FOUND"},
+		{"cluster without a zone", r, map[string]any{"cluster_id": raClusterNoZone}, "CONFIG_INVALID"},
+		{"nodes subnet of another zone", r, map[string]any{"cluster_id": raCluster, "nodes_subnet_id": "sn-2"}, "CONFIG_INVALID"},
+		{"no security group in the zone", noSG, map[string]any{"cluster_id": raCluster}, "CONFIG_INVALID"},
 	} {
 		m, text, isErr := callNamed(t, c.r, "k8s_add_nodepool", c.args)
 		if !isErr || m["status"] == "confirmation_required" {
@@ -189,7 +189,7 @@ func TestK8sAddNodePool_EqualFlavorsByName(t *testing.T) {
 	} {
 		f := &raAPI{flavors: flavors}
 		r := raRegistry(t, f, raCloud{subnets: raSubnets()}, nil)
-		if _, text, isErr := callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": "cl-1", "security_group_id": "sg-1", "confirmed": true}); isErr {
+		if _, text, isErr := callNamed(t, r, "k8s_add_nodepool", map[string]any{"cluster_id": raCluster, "security_group_id": "sg-1", "confirmed": true}); isErr {
 			t.Fatalf("k8s_add_nodepool: %s", text)
 		}
 		mc, _ := f.post("/v3/nodePools")["machineConfiguration"].(map[string]any)

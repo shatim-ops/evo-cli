@@ -20,7 +20,7 @@ import (
 func TestStackPlan_PGLineEqualsPgCreatePreviewTotal(t *testing.T) {
 	stackHome(t)
 	r := apiFakeRegistry(t, &apiFake{own: pgFake})
-	args := map[string]any{"name": "new", "specification_id": "std", "storage_gb": 20}
+	args := map[string]any{"name": "new", "specification_id": pgFakeStd, "storage_gb": 20}
 	pm, text, _ := callNamed(t, r, "pg_create", args)
 	if pm["status"] != "confirmation_required" {
 		t.Fatalf("pg_create preview: %s", text)
@@ -33,7 +33,7 @@ func TestStackPlan_PGLineEqualsPgCreatePreviewTotal(t *testing.T) {
 	}
 
 	var mf map[string]any
-	_ = json.Unmarshal([]byte(`{"name":"s","postgres":{"name":"new","specification_id":"std","storage_gb":20}}`), &mf)
+	_ = json.Unmarshal([]byte(`{"name":"s","postgres":{"name":"new","specification_id":"`+pgFakeStd+`","storage_gb":20}}`), &mf)
 	m, text, isErr := callNamed(t, r, "stack_plan", map[string]any{"manifest": mf})
 	if isErr {
 		t.Fatalf("stack_plan: %s", text)

@@ -25,6 +25,8 @@ import (
 // stopped. logs and deploy over MCP name the cause and vm_start as the
 // next step — with and without consent, before any write — and never a
 // delete («Риск», conclusion 132, У2).
+const stoppedProject = "00000000-0000-4000-8000-000000000070"
+
 func stoppedDeployment(t *testing.T, vmState string) (*Registry, *faultCloud, string) {
 	t.Helper()
 	c := &faultCloud{}
@@ -39,10 +41,10 @@ func stoppedDeployment(t *testing.T, vmState string) (*Registry, *faultCloud, st
 		t.Fatal(err)
 	}
 	writeRecords(t, dir, state.DeploymentRecord{ID: vm.ID, VMID: vm.ID, VMName: "web", VMIP: "203.0.113.9",
-		ProjectID: "p", SSHUser: "user1", Status: "running", ComposePath: compose, ComposeHash: "another"})
+		ProjectID: stoppedProject, SSHUser: "user1", Status: "running", ComposePath: compose, ComposeHash: "another"})
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		return &engine.Engine{
-			Config: config.Config{ProjectID: "p", Region: "z", ImageID: "img-1", KeyID: "k", Secret: "s", ComposeFile: compose},
+			Config: config.Config{ProjectID: stoppedProject, Region: "z", ImageID: "img-1", KeyID: "k", Secret: "s", ComposeFile: compose},
 			Auth:   staticToken{}, Cloud: c,
 			Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
 			StateDir: dir, SSHKeyPEM: []byte("key"), SSHPubKey: "ssh-ed25519 AAAA test",

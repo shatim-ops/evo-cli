@@ -182,6 +182,12 @@ func TestDbaasCreate_RefusesTakenName(t *testing.T) {
 	}
 }
 
+const (
+	pgFakeStd  = "00000000-0000-4000-8000-000000000051"
+	pgFakeBiz  = "00000000-0000-4000-8000-000000000052"
+	pgFakeNone = "00000000-0000-4000-8000-000000000059"
+)
+
 // pgFake — PostgreSQL API: кластер «db» уже есть, спецификации standard
 // (max_hosts 2) и business (без max_hosts: предел из режима, 3).
 func pgFake(w http.ResponseWriter, r *http.Request) bool {
@@ -197,8 +203,8 @@ func pgFake(w http.ResponseWriter, r *http.Request) bool {
 		_, _ = io.WriteString(w, `{"versions":[{"id":"v17","name":"17"}]}`)
 	case r.URL.Path == "/v1/specifications":
 		_, _ = io.WriteString(w, `{"specifications":[`+
-			`{"id":"std","display_name":"std","cpu":2,"memory":4,"deployment_mode":"STANDARD","min_storage_gb":20,"max_hosts":2},`+
-			`{"id":"biz","display_name":"biz","cpu":4,"memory":16,"deployment_mode":"BUSINESS","min_storage_gb":20}]}`)
+			`{"id":"`+pgFakeStd+`","display_name":"std","cpu":2,"memory":4,"deployment_mode":"STANDARD","min_storage_gb":20,"max_hosts":2},`+
+			`{"id":"`+pgFakeBiz+`","display_name":"biz","cpu":4,"memory":16,"deployment_mode":"BUSINESS","min_storage_gb":20}]}`)
 	default:
 		http.Error(w, `{"message":"no such path"}`, 404)
 	}
@@ -209,7 +215,7 @@ func TestPgCreate_TakenNameAndInstances(t *testing.T) {
 	f := &apiFake{own: pgFake}
 	r := apiFakeRegistry(t, f)
 	// L-32: имя занято.
-	m, text, isErr := callNamed(t, r, "pg_create", map[string]any{"name": "db", "specification_id": "std", "confirmed": true})
+	m, text, isErr := callNamed(t, r, "pg_create", map[string]any{"name": "db", "specification_id": pgFakeStd, "confirmed": true})
 	if !isErr || m["reason"] != "USAGE" || m["existing_id"] != auditUUID {
 		t.Errorf("taken name: %s", text)
 	}
@@ -219,7 +225,7 @@ func TestPgCreate_TakenNameAndInstances(t *testing.T) {
 		spec      string
 		instances int
 		ok        bool
-	}{{"std", 2, true}, {"std", 3, false}, {"std", 5, false}, {"biz", 3, true}, {"biz", 4, false}} {
+	}{{pgFakeStd, 2, true}, {pgFakeStd, 3, false}, {pgFakeStd, 5, false}, {pgFakeBiz, 3, true}, {pgFakeBiz, 4, false}} {
 		m, text, _ := callNamed(t, r, "pg_create", map[string]any{"name": "new", "specification_id": c.spec, "instances": c.instances})
 		if got := m["status"] == "confirmation_required"; got != c.ok {
 			t.Errorf("%s instances=%d: %s", c.spec, c.instances, text)
@@ -229,7 +235,7 @@ func TestPgCreate_TakenNameAndInstances(t *testing.T) {
 		}
 		// The mode of the specification is the cloud's: quoted («Риск»,
 		// conclusion 330, 330-1).
-		if c.spec == "std" && !c.ok && !strings.Contains(text, `(\"STANDARD\")`) {
+		if c.spec == pgFakeStd && !c.ok && !strings.Contains(text, `(\"STANDARD\")`) {
 			t.Errorf("%s instances=%d: the mode of the specification is not quoted: %s", c.spec, c.instances, text)
 		}
 	}
@@ -249,9 +255,9 @@ func TestCreate_NeedSpecificationIsUsageError(t *testing.T) {
 		args map[string]any
 	}{
 		{"pg_create", map[string]any{"name": "new", "confirmed": true}},
-		{"pg_create", map[string]any{"name": "new", "specification_id": "nope", "confirmed": true}},
+		{"pg_create", map[string]any{"name": "new", "specification_id": pgFakeNone, "confirmed": true}},
 		{"kafka_create", map[string]any{"name": "new", "cpu": 64, "ram": 512, "confirmed": true}},
-		{"redis_create", map[string]any{"name": "new", "specification_id": "nope", "confirmed": true}},
+		{"redis_create", map[string]any{"name": "new", "specification_id": pgFakeNone, "confirmed": true}},
 	} {
 		f := &apiFake{own: pgFake}
 		r := apiFakeRegistry(t, f)
@@ -385,30 +391,31 @@ func TestStack_TakenNameOnRetryIsNotAdopted(t *testing.T) {
 // L-16: API принимает тип записи только в нижнем регистре; record_type=A
 // уходит как «a», неизвестный тип — USAGE до облака.
 func TestDnsRecordCreate_TypeLowerCase(t *testing.T) {
+	const zoneID = "00000000-0000-4000-8000-0000000000d1"
 	// The plan reads the zone and its records before the question (W6).
 	r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Host != "dns.api.cloud.ru" {
 			return false
 		}
 		if strings.HasSuffix(r.URL.Path, "Zones") {
-			_, _ = io.WriteString(w, `{"zones":[{"id":"z","domain":"example.test."}]}`)
+			_, _ = io.WriteString(w, `{"zones":[{"id":"`+zoneID+`","domain":"example.test."}]}`)
 		} else {
 			_, _ = io.WriteString(w, `{"records":[]}`)
 		}
 		return true
 	}})
 	for _, c := range []struct{ in, want string }{{"A", "a-record"}, {"Cname", "cname-record"}} {
-		m, text, _ := callNamed(t, r, "dns_record_create", map[string]any{"zone_id": "z", "name": "www", "record_type": c.in, "value": "1.2.3.4"})
+		m, text, _ := callNamed(t, r, "dns_record_create", map[string]any{"zone_id": zoneID, "name": "www", "record_type": c.in, "value": "1.2.3.4"})
 		if m["status"] != "confirmation_required" || !strings.Contains(text, c.want) {
 			t.Errorf("%s: %s", c.in, text)
 		}
 	}
 	// Мимо схемы (вызов из стека) — тоже в нижний регистр.
-	if text, _ := r.handlers["dns_record_create"](context.Background(), map[string]any{"zone_id": "z", "name": "www", "record_type": "AAAA", "value": "::1"}); !strings.Contains(text, "aaaa-record") {
+	if text, _ := r.handlers["dns_record_create"](context.Background(), map[string]any{"zone_id": zoneID, "name": "www", "record_type": "AAAA", "value": "::1"}); !strings.Contains(text, "aaaa-record") {
 		t.Errorf("AAAA: %s", text)
 	}
 	for _, bad := range []string{"weird", "PTR"} {
-		if m, text, isErr := callNamed(t, r, "dns_record_create", map[string]any{"zone_id": "z", "name": "www", "record_type": bad, "value": "x"}); !isErr || m["reason"] != "USAGE" {
+		if m, text, isErr := callNamed(t, r, "dns_record_create", map[string]any{"zone_id": zoneID, "name": "www", "record_type": bad, "value": "x"}); !isErr || m["reason"] != "USAGE" {
 			t.Errorf("%s: %s", bad, text)
 		}
 	}

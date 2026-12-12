@@ -31,8 +31,8 @@ var optionalArgs = map[string]map[string]any{
 	"k8s_add_nodepool": {"disk_gb": float64(20), "nodes_subnet_id": optionalSubnet},
 	"k8s_create":       {"subnet_id": optionalSubnet, "master_count": float64(3), "version": "v1.31.4"},
 	"k8s_helm":         {"repo_url": "https://charts.example.invalid"},
-	"kafka_create":     {"version_id": "v1", "specification_id": "s-1", "subnet_id": optionalSubnet},
-	"redis_create":     {"type": "MASTER_REPLICA", "replicas": float64(2), "version_id": "v1", "specification_id": "s-1", "subnet_id": optionalSubnet},
+	"kafka_create":     {"version_id": parityDbaasVer, "specification_id": parityDbaasSpec, "subnet_id": optionalSubnet},
+	"redis_create":     {"type": "MASTER_REPLICA", "replicas": float64(2), "version_id": parityDbaasVer, "specification_id": parityDbaasSpec, "subnet_id": optionalSubnet},
 	"pg_create":        {"storage_gb": float64(30), "version": "17", "subnet_id": optionalSubnet, "backup_schedule": "0 3 * * *"},
 	"lb_create":        {"subnet_id": optionalSubnet},
 	"backup_restore":   {"disk_type": "SSD"},
@@ -112,8 +112,13 @@ func optionalValue(p map[string]any) (any, bool) {
 		}
 		return float64(2), true
 	case "string":
-		if p["format"] == "uuid" {
+		switch p["format"] {
+		case "uuid":
 			return parityVM, true
+		case "plan-id":
+			return "plan-0123456789ab", true
+		case "stack-job-id":
+			return "stk-0123456789", true
 		}
 		return "evo-opt", true
 	}

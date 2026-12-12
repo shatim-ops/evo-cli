@@ -22,17 +22,18 @@ import (
 )
 
 func TestDoctorRequiresUniqueCreateName(t *testing.T) {
+	const pgID = "00000000-0000-4000-8000-000000000091"
 	for _, tc := range []struct{ tool, list, field, target string }{
 		{"disk_create", "disk_list", "disks", ""},
 		{"subnet_create", "list_subnets", "subnets", "vpc_id=vpc-1"},
 		{"k8s_create", "k8s_list", "clusters", "subnet_id=net-1"},
-		{"pg_db_create", "pg_databases", "databases", "cluster_id=pg-1"},
+		{"pg_db_create", "pg_databases", "databases", "cluster_id=" + pgID},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
 			r := New(nil)
 			if !r.Wrap(tc.list, func(Handler) Handler {
 				return func(_ context.Context, args map[string]any) (string, bool) {
-					if tc.tool == "pg_db_create" && args["cluster_id"] != "pg-1" {
+					if tc.tool == "pg_db_create" && args["cluster_id"] != pgID {
 						t.Fatalf("list arguments: %v", args)
 					}
 					return toJSON(map[string]any{tc.field: []map[string]string{

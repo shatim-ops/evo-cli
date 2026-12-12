@@ -95,8 +95,8 @@ func TestDeploy_StaleHashRefusalIdentifiesOnlyOwnDeployment(t *testing.T) {
 		name, project string
 		visible       bool
 	}{
-		{"own project", "p", true},
-		{"another project", "other", false},
+		{"own project", stoppedProject, true},
+		{"another project", "00000000-0000-4000-8000-000000000071", false},
 		{"no project", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -112,7 +112,7 @@ func TestDeploy_StaleHashRefusalIdentifiesOnlyOwnDeployment(t *testing.T) {
 				t.Fatal(err)
 			}
 			writes := cloudWrites(cloud)
-			args := map[string]any{"confirmed": true, "project_id": "p", "compose_hash": strings.Repeat("0", 64)}
+			args := map[string]any{"confirmed": true, "project_id": stoppedProject, "compose_hash": strings.Repeat("0", 64)}
 			m, text, failed := callNamed(t, r, "deploy", args)
 			if !failed {
 				t.Fatalf("expected failed preview after stale consent: %s", text)

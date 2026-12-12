@@ -41,7 +41,8 @@ func checkRuleRefusals(t *testing.T) {
 				v = []any{"x", secret}
 			}
 			_, enum := rule["enum"]
-			if rule["type"] != "string" || (rule["format"] != "uuid" && rule["format"] != "cidr" && !enum) {
+			_, hasFormat := rule["format"]
+			if rule["type"] != "string" || (!hasFormat && !enum) {
 				continue
 			}
 			err := CheckArgs(tl, map[string]any{name: v})

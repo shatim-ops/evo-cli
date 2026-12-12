@@ -43,6 +43,7 @@ func TestDNSRecordNameInNotices(t *testing.T) {
 }
 
 func TestDNSRecordCreateChecksTheWholeZoneAndCanonicalOwner(t *testing.T) {
+	const zoneID = "00000000-0000-4000-8000-0000000000a1"
 	for _, visibility := range []string{"public", "private"} {
 		for _, tc := range []struct {
 			name, recordType, second, wantID string
@@ -63,18 +64,18 @@ func TestDNSRecordCreateChecksTheWholeZoneAndCanonicalOwner(t *testing.T) {
 				f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
 					switch r.URL.Path {
 					case "/v1/" + visibility + "Zones":
-						fmt.Fprint(w, `{"zones":[{"id":"z","domain":"east.example."}]}`)
+						fmt.Fprintf(w, `{"zones":[{"id":%q,"domain":"east.example."}]}`, zoneID)
 					case "/v1/" + visibility + "RecordsSole":
 						if r.Method == http.MethodPost {
 							posts++
 							var body map[string]any
-							if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["name"] != "www" || body["type"] != "aaaa" || body[visibility+"_zone_id"] != "z" {
+							if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["name"] != "www" || body["type"] != "aaaa" || body[visibility+"_zone_id"] != zoneID {
 								t.Errorf("wrong create body: %v, %v", body, err)
 							}
 							fmt.Fprint(w, `{"id":"op-1"}`)
 							return true
 						}
-						if r.URL.Query().Get(visibility+"_zone_id") != "z" {
+						if r.URL.Query().Get(visibility+"_zone_id") != zoneID {
 							t.Errorf("wrong parent: %v", r.URL)
 						}
 						if r.URL.Query().Get("pageToken") == "" {
@@ -105,7 +106,7 @@ func TestDNSRecordCreateChecksTheWholeZoneAndCanonicalOwner(t *testing.T) {
 					return true
 				}}
 				r := apiFakeRegistry(t, f)
-				out, text, failed := callNamed(t, r, "dns_record_create", map[string]any{"zone_id": "z", "type": visibility, "name": tc.name, "record_type": tc.recordType, "value": "::1", "confirmed": true})
+				out, text, failed := callNamed(t, r, "dns_record_create", map[string]any{"zone_id": zoneID, "type": visibility, "name": tc.name, "record_type": tc.recordType, "value": "::1", "confirmed": true})
 				if tc.post {
 					nextArgs, _ := out["next_args"].(map[string]any)
 					if failed || posts != 1 || out["next_tool"] != "dns_operation" || nextArgs["operation_id"] != "op-1" {
@@ -123,11 +124,12 @@ func TestDNSRecordCreateChecksTheWholeZoneAndCanonicalOwner(t *testing.T) {
 }
 
 func TestDNSRecordNestedOwnerReadback(t *testing.T) {
+	const zoneID = "00000000-0000-4000-8000-0000000000a1"
 	posts, listed := 0, ""
 	f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
 		switch req.URL.Path {
 		case "/v1/publicZones":
-			fmt.Fprint(w, `{"zones":[{"id":"z","domain":"east.example."}]}`)
+			fmt.Fprintf(w, `{"zones":[{"id":%q,"domain":"east.example."}]}`, zoneID)
 		case "/v1/publicRecordsSole":
 			if req.Method == http.MethodPost {
 				posts++
@@ -149,7 +151,7 @@ func TestDNSRecordNestedOwnerReadback(t *testing.T) {
 	r := apiFakeRegistry(t, f)
 	root := t.TempDir()
 	r.SetStateDir(root)
-	args := map[string]any{"zone_id": "z", "name": "A.B.East.example.", "type": "public", "record_type": "A", "value": "192.0.2.7", "confirmed": true}
+	args := map[string]any{"zone_id": zoneID, "name": "A.B.East.example.", "type": "public", "record_type": "A", "value": "192.0.2.7", "confirmed": true}
 	step := &stack.Step{Tool: "dns_record_create", Args: args}
 	if _, text, failed := callNamed(t, r, step.Tool, args); !failed || posts != 1 {
 		t.Fatalf("posts=%d: %s", posts, text)
@@ -331,12 +333,13 @@ func TestDNSRecordRetryAcrossProcesses(t *testing.T) {
 }
 
 func TestStackPollingNeverResendsAnInterruptedDNSCreate(t *testing.T) {
+	const eastZone = "00000000-0000-4000-8000-0000000000ea"
 	stackHome(t)
 	posts := 0
 	r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
 		switch req.URL.Path {
 		case "/v1/publicZones":
-			fmt.Fprint(w, `{"zones":[{"id":"east","domain":"east.example."}]}`)
+			fmt.Fprintf(w, `{"zones":[{"id":%q,"domain":"east.example."}]}`, eastZone)
 		case "/v1/publicRecordsSole":
 			if req.Method == http.MethodPost {
 				posts++
@@ -349,7 +352,7 @@ func TestStackPollingNeverResendsAnInterruptedDNSCreate(t *testing.T) {
 		}
 		return true
 	}})
-	j := planJob(t, `{"name":"web","dns":{"zone_id":"east","name":"www","target":"192.0.2.1"}}`)
+	j := planJob(t, `{"name":"web","dns":{"zone_id":"`+eastZone+`","name":"www","target":"192.0.2.1"}}`)
 	stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
 	for i := 0; i < 2; i++ {
 		got, _ := stackCall(t, r, "stack_status", map[string]any{"job_id": j.ID, "wait_seconds": 1})
@@ -358,7 +361,7 @@ func TestStackPollingNeverResendsAnInterruptedDNSCreate(t *testing.T) {
 			t.Fatalf("POST=%d result=%v", posts, got)
 		}
 	}
-	got, _, failed := callNamed(t, r, "dns_record_create", map[string]any{"zone_id": "east", "name": "WWW", "record_type": "A", "value": "192.0.2.2", "confirmed": true})
+	got, _, failed := callNamed(t, r, "dns_record_create", map[string]any{"zone_id": eastZone, "name": "WWW", "record_type": "A", "value": "192.0.2.2", "confirmed": true})
 	if !failed || posts != 1 || got["interrupted"] == nil {
 		t.Fatalf("direct repeat: posts=%d result=%v", posts, got)
 	}

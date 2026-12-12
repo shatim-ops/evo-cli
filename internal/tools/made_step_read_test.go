@@ -136,7 +136,7 @@ const madeStepWriters = 60
 // --dry-run and a run without --yes call the same handler without
 // consent (invokeTool), so this holds for them too.
 func TestMadeRepeat_NoCreateRunsAWriteStepWithoutConsent(t *testing.T) {
-	a := &faultAPI{made: []faultResource{{host: "dns.api.cloud.ru", path: "/v1/publicZones", ID: "z-1", Name: "example.test.", before: true}}}
+	a := &faultAPI{made: []faultResource{{host: "dns.api.cloud.ru", path: "/v1/publicZones", ID: faultDNSZone, Name: "example.test.", before: true}}}
 	r := budgetAPIRegistry(t, a)
 	root, _ := r.stateDir()
 	dir := MadeDir(root)

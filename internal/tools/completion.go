@@ -62,13 +62,35 @@ var valueRefs = map[string]completion{
 }
 
 // completionOf is how (tool, arg) is completed, if it is; an argument of
-// Decl.RefArgs takes a name (D57), so names are offered too.
+// Decl.RefArgs takes a name (D57), so names are offered too. An argument
+// whose schema declares a strict format (such as format:uuid) never inserts
+// resource names as values: only the formatted value is offered, with the
+// resource name kept in Candidate.Note.
 func (r *Registry) completionOf(tool, arg string) (completion, bool) {
 	c, ok := r.completionDeclared(tool, arg)
-	if ok && takesName(tool, arg) {
+	if !ok {
+		return completion{}, false
+	}
+	if takesName(tool, arg) {
 		c.byName = true
 	}
-	return c, ok
+	if r.argHasFormat(tool, arg) {
+		c.byName = false
+	}
+	return c, true
+}
+
+// argHasFormat reports whether (tool, arg) declares a schema format
+// enforced by CheckArgs (such as uuid, cidr, plan-id, or stack-job-id).
+func (r *Registry) argHasFormat(tool, arg string) bool {
+	t, ok := r.Lookup(tool)
+	if !ok {
+		return false
+	}
+	props, _ := t.InputSchema["properties"].(map[string]any)
+	p, _ := props[arg].(map[string]any)
+	f, _ := p["format"].(string)
+	return f != ""
 }
 
 func (r *Registry) completionDeclared(tool, arg string) (completion, bool) {
@@ -129,6 +151,38 @@ func (r *Registry) Complete(ctx context.Context, tool, arg, prefix string) []Can
 	if !ok {
 		return nil
 	}
+	return r.completeWith(ctx, tool, arg, c, prefix)
+}
+
+// CompleteAny completes a CLI positional slot that routes values across
+// multiple tool arguments (such as "vm_id|name" or "subnet_id|name"): when
+// a single argument is given it delegates to Complete; when two arguments
+// are given where the first completes IDs and the second is an unformatted
+// name argument, both IDs (with name notes) and names (with ID notes) are
+// offered.
+func (r *Registry) CompleteAny(ctx context.Context, tool string, args []string, prefix string) []Candidate {
+	if len(args) == 0 {
+		return nil
+	}
+	if len(args) == 1 {
+		return r.Complete(ctx, tool, args[0], prefix)
+	}
+	c, ok := r.completionOf(tool, args[0])
+	if !ok {
+		for _, name := range args[1:] {
+			if r.Completes(tool, name) {
+				return r.Complete(ctx, tool, name, prefix)
+			}
+		}
+		return nil
+	}
+	if c.field != "name" && !r.argHasFormat(tool, args[1]) {
+		c.byName = true
+	}
+	return r.completeWith(ctx, tool, args[0], c, prefix)
+}
+
+func (r *Registry) completeWith(ctx context.Context, tool, arg string, c completion, prefix string) []Candidate {
 	eng, err := r.newEngine(nil)
 	if err != nil || eng.Config.KeyID == "" {
 		return nil

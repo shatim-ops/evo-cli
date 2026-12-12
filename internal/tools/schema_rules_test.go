@@ -6,10 +6,12 @@ package tools
 
 import (
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/journal"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -114,8 +116,18 @@ func TestArgs_SchemaRulesDeclared(t *testing.T) {
 // handler; a value at the bound passes (D36). Every rule of every tool,
 // not only those above.
 func TestArgs_SchemaConstraintsEnforced(t *testing.T) {
-	good := map[string]any{"uuid": "00000000-0000-4000-8000-000000000001", "cidr": "10.0.0.0/16"}
-	bad := map[string][]any{"uuid": {"bad", "vm-1", "00000000-0000-4000-8000-00000000000g"}, "cidr": {"bad", "10.0.0.0", "10.0.0.0/33"}}
+	good := map[string]any{
+		"uuid":         "00000000-0000-4000-8000-000000000001",
+		"cidr":         "10.0.0.0/16",
+		"plan-id":      "plan-0123456789ab",
+		"stack-job-id": "stk-0123456789",
+	}
+	bad := map[string][]any{
+		"uuid":         {"", "bad", "vm-1", "   ", "00000000-0000-4000-8000-00000000000g"},
+		"cidr":         {"bad", "   ", "10.0.0.0", "10.0.0.0/33"},
+		"plan-id":      {"", "bad", "   ", "plan-1", "../x", "plan-0123456789ag"},
+		"stack-job-id": {"", "bad", "   ", "stk-1", "../../etc/passwd", "stk-012345678g"},
+	}
 	refused := func(t *testing.T, tl Tool, arg string, v any) {
 		t.Helper()
 		err := CheckArgs(tl, map[string]any{arg: v})
@@ -159,27 +171,6 @@ func TestArgs_SchemaConstraintsEnforced(t *testing.T) {
 	}
 }
 
-// The reasons an id argument of idWithoutFormat gives for having no
-// format of the schema.
-const (
-	// The description says UUID, the schema does not: CheckArgs lets
-	// "vm-1" or a typo through, and the cloud answers it after the call
-	// with a raw 400 or 422 — for a mutating tool, after the question of
-	// consent. The fix is uuidProp, by «разработка» (D36). It checks the
-	// form of a UUID, not its version: disk_delete declares the format and
-	// still got a raw 422 on a UUID that is not version 4 (live run 27.10);
-	// which version a service takes is for the api-probe of 1.4.
-	idUndeclared = "description says UUID, schema does not"
-	idFilter     = "a filter of a list (listSpecs): a UUID or a name, resolved through the project's list before the read"
-	// evo's own id, not the cloud's: plan-<hex> (deployplan), stk-<hex>
-	// (stack, checked by its store).
-	idOfEvo = "evo's own id, not a UUID"
-	// The description does not say what the id is, though cert_delete.id
-	// is a UUID (G13-21): which form the service takes is for the
-	// api-probe of 1.4.
-	idUnknown = "form of the id not checked"
-)
-
 // idWithoutFormat are the string arguments named id or *_id that declare
 // no format in the schema, each with its reason. The list only shrinks: a
 // new id argument with no format fails the test, and so does a line whose
@@ -187,88 +178,35 @@ const (
 // known without a write is checked before the question).
 // Closes by 1.10: moved from 1.8 by the owner's decision of 13.11 (#1590,
 // question 19; release plan 1.9, «Просроченные убывающие списки»).
-var idWithoutFormat = map[string]string{
-	"cert_operation.operation_id":               idUnknown,
-	"k8s_operation.operation_id":                idUnknown,
-	"cert_private_key.certificate_id":           idUnknown,
-	"cert_renew.certificate_id":                 idUnknown,
-	"cert_usage.id":                             idUnknown,
-	"cert_versions.certificate_id":              idUnknown,
-	"secret_create.kms_key_id":                  idUnknown,
-	"deploy_apply.plan_id":                      idOfEvo,
-	"deploy_plan.base_plan_id":                  idOfEvo,
-	"stack_apply.job_id":                        idOfEvo,
-	"stack_destroy.job_id":                      idOfEvo,
-	"stack_status.job_id":                       idOfEvo,
-	"ar_operation.operation_id":                 idUndeclared,
-	"billing_consumption.project_id":            idUndeclared,
-	"billing_finops.project_id":                 idUndeclared,
-	"deploy.image_id":                           idUndeclared,
-	"deploy.project_id":                         idUndeclared,
-	"dns_operation.operation_id":                idUndeclared,
-	"dns_record_create.zone_id":                 idUndeclared,
-	"dns_records.zone_id":                       idUndeclared,
-	"iam_service_accounts.project_id":           idUndeclared,
-	"image_create.disk_id":                      idUndeclared,
-	"k8s_add_addon.cluster_id":                  idUndeclared,
-	"k8s_add_nodepool.cluster_id":               idUndeclared,
-	"k8s_add_nodepool.nodes_subnet_id":          idUndeclared,
-	"k8s_add_nodepool.security_group_id":        idUndeclared,
-	"k8s_apply.cluster_id":                      idUndeclared,
-	"k8s_create.cluster_sa_id":                  idUndeclared,
-	"k8s_create.subnet_id":                      idUndeclared,
-	"k8s_helm.cluster_id":                       idUndeclared,
-	"k8s_kubeconfig.cluster_id":                 idUndeclared,
-	"k8s_kubectl.cluster_id":                    idUndeclared,
-	"k8s_nodepools.cluster_id":                  idUndeclared,
-	"k8s_plan.cluster_sa_id":                    idUndeclared,
-	"k8s_plan.subnet_id":                        idUndeclared,
-	"kafka_create.specification_id":             idUndeclared,
-	"kafka_create.subnet_id":                    idUndeclared,
-	"kafka_create.version_id":                   idUndeclared,
-	"kafka_operation.operation_id":              idUndeclared,
-	"kafka_specs.version_id":                    idUndeclared,
-	"lb_create.subnet_id":                       idUndeclared,
-	"lb_create.target_group_id":                 idUndeclared,
-	"lb_create.vpc_id":                          idUndeclared,
-	"lb_operation.operation_id":                 idUndeclared,
-	"org_quotas.project_id":                     idUndeclared,
-	"pg_backup_create.cluster_id":               idUndeclared,
-	"pg_backups.cluster_id":                     idUndeclared,
-	"pg_create.specification_id":                idUndeclared,
-	"pg_create.subnet_id":                       idUndeclared,
-	"pg_databases.cluster_id":                   idUndeclared,
-	"pg_db_create.cluster_id":                   idUndeclared,
-	"pg_operation.operation_id":                 idUndeclared,
-	"pg_user_create.cluster_id":                 idUndeclared,
-	"pg_users.cluster_id":                       idUndeclared,
-	"provision.image_id":                        idUndeclared,
-	"provision.project_id":                      idUndeclared,
-	"provision.subnet_id":                       idUndeclared,
-	"list_subnets.vpc_id":                       idFilter,
-	"backup_list.resource_id":                   idFilter,
-	"lb_list.vpc_id":                            idFilter,
-	"tg_list.vpc_id":                            idFilter,
-	"redis_create.specification_id":             idUndeclared,
-	"redis_create.subnet_id":                    idUndeclared,
-	"redis_create.version_id":                   idUndeclared,
-	"redis_operation.operation_id":              idUndeclared,
-	"redis_specs.version_id":                    idUndeclared,
-	"snat_create.availability_zone_id":          idUndeclared,
-	"tg_create.interface_id":                    idUndeclared,
-	"tg_create.vm_id":                           idUndeclared,
-	"vm_get.vm_id":                              idUndeclared,
-	"vpc_operation.operation_id":                idUndeclared,
-	"vpc_route_create.next_hop_interface_id":    idUndeclared,
-	"vpc_route_create.next_hop_magic_router_id": idUndeclared,
-	"vpc_route_create.next_hop_vip_id":          idUndeclared,
-	"vpc_route_create.next_hop_vm_id":           idUndeclared,
-	"vpc_route_create.vpc_id":                   idUndeclared,
+var idWithoutFormat = map[string]string{}
+
+// idAcceptsName reports whether (tool, arg) is declared to accept a
+// resource name in addition to a UUID: a name-resolved reference
+// (Decl.RefArgs), a reference filter of a list (listSpecs filterRef), or a
+// shipped VM reference that keeps taking a name in its id argument
+// (shippedVMRefCalls). Such arguments must not declare format:uuid, which
+// would refuse names before resolution.
+func idAcceptsName(tool, arg string) bool {
+	if takesName(tool, arg) {
+		return true
+	}
+	for _, f := range listSpecs[tool].filters {
+		if f.arg == arg && f.kind == filterRef {
+			return true
+		}
+	}
+	if call, ok := shippedVMRefCalls[tool]; ok {
+		if v, _ := call("name-probe")[arg].(string); v == "name-probe" {
+			return true
+		}
+	}
+	return false
 }
 
 // An id the description calls a UUID is a UUID in the schema too, so
 // CheckArgs refuses another form before the call (D36): every string
-// argument named id or *_id declares a format, outside idWithoutFormat.
+// argument named id or *_id declares a format, outside name-taking
+// references declared by idAcceptsName and idWithoutFormat.
 func TestArgs_IDsDeclareTheirFormat(t *testing.T) {
 	seen := map[string]bool{}
 	for _, tl := range New(nil).Tools() {
@@ -279,6 +217,12 @@ func TestArgs_IDsDeclareTheirFormat(t *testing.T) {
 				continue
 			}
 			key := tl.Name + "." + arg
+			if idAcceptsName(tl.Name, arg) {
+				if p["format"] == "uuid" {
+					t.Errorf("%s: declared to accept a name, must not set format:uuid", key)
+				}
+				continue
+			}
 			if p["format"] != nil {
 				continue
 			}
@@ -291,6 +235,155 @@ func TestArgs_IDsDeclareTheirFormat(t *testing.T) {
 	for key := range idWithoutFormat {
 		if !seen[key] {
 			t.Errorf("idWithoutFormat names %s, which declares a format now or is gone: remove the line", key)
+		}
+	}
+}
+
+// D132: every ID format (uuid, plan-id, stack-job-id) distinguishes an
+// omitted optional argument from an explicitly passed empty string,
+// whitespace-only string, or malformed value, and accepts valid IDs.
+func TestD132_IDFormatsEmptyBlankInvalidValidAndOmitted(t *testing.T) {
+	r := New(nil)
+	cases := []struct {
+		format   string
+		tool     string
+		arg      string
+		base     map[string]any
+		valid    string
+		invalid  string
+		optional bool
+	}{
+		{
+			format:   "uuid",
+			tool:     "secret_create",
+			arg:      "kms_key_id",
+			base:     map[string]any{"path": "app/db", "value": "example-val"},
+			valid:    "00000000-0000-4000-8000-000000000001",
+			invalid:  "not-a-uuid",
+			optional: true,
+		},
+		{
+			format:   "plan-id",
+			tool:     "deploy_plan",
+			arg:      "base_plan_id",
+			base:     map[string]any{},
+			valid:    "plan-0123456789ab",
+			invalid:  "plan-bad",
+			optional: true,
+		},
+		{
+			format:   "stack-job-id",
+			tool:     "stack_status",
+			arg:      "job_id",
+			base:     map[string]any{},
+			valid:    "stk-0123456789",
+			invalid:  "stk-bad",
+			optional: false,
+		},
+	}
+	cloneWith := func(base map[string]any, key string, val any, set bool) map[string]any {
+		out := make(map[string]any, len(base)+1)
+		for k, v := range base {
+			out[k] = v
+		}
+		if set {
+			out[key] = val
+		}
+		return out
+	}
+	for _, tc := range cases {
+		tl, ok := r.Lookup(tc.tool)
+		if !ok {
+			t.Fatalf("D132: tool %s not found", tc.tool)
+		}
+		for _, badVal := range []string{"", "   ", tc.invalid} {
+			err := CheckArgs(tl, cloneWith(tc.base, tc.arg, badVal, true))
+			var ce *clierrors.CLIError
+			if !errors.As(err, &ce) || ce.Code != clierrors.CodeUsage || !strings.Contains(ce.Message, tc.arg) {
+				t.Errorf("D132 %s %s.%s=%q: got %v, want USAGE naming %s", tc.format, tc.tool, tc.arg, badVal, err, tc.arg)
+			}
+		}
+		if err := CheckArgs(tl, cloneWith(tc.base, tc.arg, tc.valid, true)); err != nil {
+			t.Errorf("D132 %s %s.%s=%q: unexpected error for valid ID: %v", tc.format, tc.tool, tc.arg, tc.valid, err)
+		}
+		if tc.optional {
+			if err := CheckArgs(tl, cloneWith(tc.base, tc.arg, nil, false)); err != nil {
+				t.Errorf("D132 %s %s omitted optional %s: unexpected error: %v", tc.format, tc.tool, tc.arg, err)
+			}
+		}
+	}
+}
+
+// D132: explicitly passed empty optional IDs (kms_key_id="", version_id="",
+// base_plan_id="") are refused USAGE before any HTTP request, both with
+// confirmed=false and confirmed=true, and never leak secret values into the
+// response or journal.
+func TestD132_EmptyOptionalIDRefusedWithoutHTTP(t *testing.T) {
+	const secretCanary = "d132-secret-canary-49182736"
+	cases := []struct {
+		tool string
+		args map[string]any
+		arg  string
+	}{
+		{"secret_create", map[string]any{"path": "app/db", "value": secretCanary, "kms_key_id": ""}, "kms_key_id"},
+		{"secret_create", map[string]any{"path": "app/db", "value": secretCanary, "kms_key_id": "", "confirmed": true}, "kms_key_id"},
+		{"kafka_create", map[string]any{"name": "k1", "version_id": ""}, "version_id"},
+		{"kafka_create", map[string]any{"name": "k1", "version_id": "", "confirmed": true}, "version_id"},
+		{"redis_create", map[string]any{"name": "r1", "version_id": ""}, "version_id"},
+		{"redis_create", map[string]any{"name": "r1", "version_id": "", "confirmed": true}, "version_id"},
+		{"deploy_plan", map[string]any{"base_plan_id": ""}, "base_plan_id"},
+		{"deploy_plan", map[string]any{"base_plan_id": "", "confirmed": true}, "base_plan_id"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.tool+"/"+tc.arg, func(t *testing.T) {
+			journalOn(t)
+			f := &apiFake{}
+			r := apiFakeRegistry(t, f)
+			m, text, isErr := callNamed(t, r, tc.tool, tc.args)
+			errMsg, _ := m["error"].(string)
+			if !isErr || m["reason"] != clierrors.CodeUsage || m["argument"] != tc.arg || !strings.Contains(errMsg, tc.arg) {
+				t.Errorf("D132 %s %v: isErr=%v reason=%v argument=%v error=%q (%s)", tc.tool, tc.args, isErr, m["reason"], m["argument"], errMsg, text)
+			}
+			if n := f.count(); n != 0 {
+				t.Errorf("D132 %s %v: made %d HTTP calls, want 0", tc.tool, tc.args, n)
+			}
+			if strings.Contains(text, secretCanary) {
+				t.Errorf("D132 %s: secret value leaked into response: %s", tc.tool, text)
+			}
+			if data, err := os.ReadFile(journal.Path()); err == nil && strings.Contains(string(data), secretCanary) {
+				t.Errorf("D132 %s: secret value leaked into journal: %s", tc.tool, string(data))
+			}
+		})
+	}
+}
+
+// A whitespace-only identifier is refused USAGE by CheckArgs before the
+// handler runs, with zero HTTP calls (D132 / D133).
+func TestArgs_BlankIDRefusedWithoutHTTP(t *testing.T) {
+	cases := []struct {
+		tool    string
+		args    map[string]any
+		arg     string
+		wantErr string
+	}{
+		{"dns_zone_delete", map[string]any{"id": "   "}, "id", "empty value of id"},
+		{"dns_zone_delete", map[string]any{"id": "   ", "confirmed": true}, "id", "empty value of id"},
+		{"dns_zone_get", map[string]any{"id": "   "}, "id", "id is empty"},
+		{"kafka_get", map[string]any{"cluster_id": "   "}, "cluster_id", "cluster_id is empty"},
+		{"redis_get", map[string]any{"cluster_id": "   "}, "cluster_id", "cluster_id is empty"},
+		{"vpc_get", map[string]any{"id": "   "}, "id", "id is empty"},
+		{"k8s_get", map[string]any{"cluster_id": "   "}, "cluster_id", "cluster_id is empty"},
+	}
+	for _, tc := range cases {
+		f := &apiFake{}
+		r := apiFakeRegistry(t, f)
+		m, text, isErr := callNamed(t, r, tc.tool, tc.args)
+		errMsg, _ := m["error"].(string)
+		if !isErr || m["reason"] != clierrors.CodeUsage || m["argument"] != tc.arg || !strings.Contains(errMsg, tc.wantErr) {
+			t.Errorf("D132 %s %v: isErr=%v reason=%v argument=%v error=%q want %q (%s)", tc.tool, tc.args, isErr, m["reason"], m["argument"], errMsg, tc.wantErr, text)
+		}
+		if n := f.count(); n != 0 {
+			t.Errorf("D132 %s %v: made %d HTTP calls, want 0", tc.tool, tc.args, n)
 		}
 	}
 }

@@ -1200,6 +1200,10 @@ func argumentHint(argument, format string, h toolHints) string {
 		return i18n.Tf("Pass a UUID in %s; see '%s'.", "Передайте UUID в %s; см. '%s'.", how, h.help)
 	case "cidr":
 		return i18n.Tf("Pass a CIDR in %s; see '%s'.", "Передайте CIDR в %s; см. '%s'.", how, h.help)
+	case "plan-id":
+		return i18n.Tf("Pass a plan_id (plan-0123456789ab) in %s; see '%s'.", "Передайте plan_id (plan-0123456789ab) в %s; см. '%s'.", how, h.help)
+	case "stack-job-id":
+		return i18n.Tf("Pass a job_id (stk-<10 hex digits>) in %s; see '%s'.", "Передайте job_id (stk-<10 шестнадцатеричных цифр>) в %s; см. '%s'.", how, h.help)
 	default:
 		return i18n.Tf("Check %s; see '%s'.", "Проверьте %s; см. '%s'.", how, h.help)
 	}

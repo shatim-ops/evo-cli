@@ -28,14 +28,14 @@ import (
 // --project-id). The registry is the run's, read when the completion runs:
 // cobra keeps the functions of flags in a table of the process, and one
 // that held a registry would keep it for good.
-func completeValues(tool, arg string) cobra.CompletionFunc {
+func completeValues(tool string, args ...string) cobra.CompletionFunc {
 	return func(cmd *cobra.Command, _ []string, toComplete string) ([]cobra.Completion, cobra.ShellCompDirective) {
 		ctx := cmd.Context()
 		if ctx == nil {
 			ctx = context.Background()
 		}
 		var out []cobra.Completion
-		for _, c := range registryOf(cmd).Complete(ctx, tool, arg, toComplete) {
+		for _, c := range registryOf(cmd).CompleteAny(ctx, tool, args, toComplete) {
 			if c.Value == "" || strings.TrimSpace(c.Value) != c.Value || output.SanitizeCell(c.Value) != c.Value {
 				continue
 			}
@@ -70,9 +70,10 @@ func registerFlagCompletions(reg *tools.Registry, cmd *cobra.Command, tool strin
 func treeCompletion(reg *tools.Registry, t tools.Tool, pos []positional, flags map[string]string) cobra.CompletionFunc {
 	return func(cmd *cobra.Command, args []string, toComplete string) ([]cobra.Completion, cobra.ShellCompDirective) {
 		if len(args) < len(pos) && !pos[len(args)].rest {
-			for _, name := range pos[len(args)].names {
+			names := pos[len(args)].names
+			for _, name := range names {
 				if reg.Completes(t.Name, name) {
-					return completeValues(t.Name, name)(cmd, args, toComplete)
+					return completeValues(t.Name, names...)(cmd, args, toComplete)
 				}
 			}
 			for _, name := range pos[len(args)].names {

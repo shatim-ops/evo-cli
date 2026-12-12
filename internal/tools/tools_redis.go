@@ -93,9 +93,14 @@ func (s *Registry) handleRedisSpecs(ctx context.Context, args map[string]any) (s
 		return errResult(err), true
 	}
 	versionID := stringArg(args, "version_id")
-	if versionID == "" {
-		if vers, e := cli.ListVersions(ctx, url.Values{}); e == nil && len(vers) > 0 {
-			versionID, _ = vers[len(vers)-1]["id"].(string)
+	versionName := ""
+	if vers, e := cli.ListVersions(ctx, url.Values{}); e == nil && len(vers) > 0 {
+		if versionID == "" {
+			last := vers[len(vers)-1]
+			versionID, _ = last["id"].(string)
+			versionName, _ = last["name"].(string)
+		} else {
+			versionName = dbaasVersionName(vers, versionID)
 		}
 	}
 	zoneID, zone, err := dbaasZone(ctx, eng, stringArg(args, "zone"))
@@ -108,6 +113,9 @@ func (s *Registry) handleRedisSpecs(ctx context.Context, args map[string]any) (s
 	}
 	out, trunc := compactSpecs(items, specMenuCap)
 	res := map[string]any{"resolved_version_id": versionID, "availability_zone": zone, "specifications": out}
+	if versionName != "" {
+		res["resolved_version_name"] = versionName
+	}
 	if trunc > 0 {
 		res["specifications_truncated"] = trunc
 	}
@@ -177,7 +185,9 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 		}
 		return answered(needSpecResult("redis_specs", specArg, cpu, ram, out)), nil
 	}
+	versionName := dbaasVersionName(vers, versionID)
 	specID, _ := spec["id"].(string)
+	specName, _ := spec["name"].(string)
 
 	storage, err := specStorage(args, "storage_gb", spec, 40)
 	if err != nil {
@@ -187,6 +197,12 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 	willCreate := map[string]any{"name": name, "version_id": versionID, "specification_id": specID,
 		"cpu": spec["cpu"], "memory_gb": spec["memory"], "storage_gb": storage, "shards": shards, "replicas": replicas,
 		"hosts_per_shard": replicas + 1, "type": rtype, "subnet_id": subnetID, "availability_zone": zone}
+	if versionName != "" {
+		willCreate["version_name"] = versionName
+	}
+	if specName != "" {
+		willCreate["specification_name"] = specName
+	}
 	if subnetName != "" {
 		willCreate["subnet_name"] = subnetName
 	}
@@ -199,7 +215,7 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 			"MASTER_REPLICA — это мастер и две реплики. С одной подсетью все узлы будут в зоне %s. Для размещения в нескольких зонах нужна подсеть в каждой зоне, через evo это недоступно. Если кластер перейдёт в состояние FAILED, удалить его можно только в консоли Cloud.ru.", quoteCloud(zone))
 	}
 	preview := willPreview(engine.ResourceRedis, name, zone, willCreate,
-		[]string{"version_id", "type", "specification_id", "cpu", "memory_gb", "storage_gb", "shards", "hosts_per_shard", "subnet_id", "subnet_name"}, warn)
+		[]string{"version_id", "version_name", "type", "specification_id", "specification_name", "cpu", "memory_gb", "storage_gb", "shards", "hosts_per_shard", "subnet_id", "subnet_name"}, warn)
 	if preview.Cost == nil {
 		preview.CostNote = i18n.T("This cluster is billable. A cost estimate is unavailable. See tariff_url for the Managed Redis rates.",
 			"Кластер платный. Оценка стоимости недоступна. Тариф Managed Redis указан в tariff_url.")
