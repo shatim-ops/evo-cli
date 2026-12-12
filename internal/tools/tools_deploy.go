@@ -235,7 +235,7 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 	// size anew.
 	plan.SourceParams = sourceParams
 
-	apply := i18n.T("On explicit approval, call deploy_apply with this plan_id and confirmed=true.",
+	apply := i18n.T("On explicit approval, call deploy_apply with this plan_id.",
 		"После явного согласия примените план: evo deploy apply с plan_id этого плана.")
 	if plan.ComposeRequired {
 		// deploy_apply makes the VM and nothing on it (G13-7).

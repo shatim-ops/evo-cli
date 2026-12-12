@@ -357,6 +357,7 @@ func contractArgs(tl Tool) map[string]any {
 		args["chart"] = "web"
 	}
 	delete(args, "retry_confirmation") // First delivery has no recovery decision.
+	delete(args, "preview_id")         // First delivery has no issued preview_id.
 	delete(args, "confirmed")
 	return args
 }
