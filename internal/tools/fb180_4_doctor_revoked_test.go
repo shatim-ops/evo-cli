@@ -43,7 +43,7 @@ func TestDoctor_RevokedKeyFailsAsWhoami(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			tp := &forgetToken{subToken: subToken{"sa-1"}, revoked: c.revoked}
 			r := rolesRegistry(t, c.world, rolesProject, tp)
-			checks := r.doctorChecks(context.Background(), false)
+			checks, _ := r.doctorChecks(context.Background(), false)
 			var ce *clierrors.CLIError
 			if !failedAuth(checks, c.word) || !errors.As(doctorVerdict(checks), &ce) || ce.Code != clierrors.CodeAuthFailed {
 				t.Errorf("doctor: %+v, verdict %v — want a failed check of the key, AUTH_FAILED (exit 2), as whoami", checks, doctorVerdict(checks))
@@ -56,7 +56,7 @@ func TestDoctor_RevokedKeyFailsAsWhoami(t *testing.T) {
 	}
 	// A key IAM still takes (the list lags): no failure.
 	tp := &forgetToken{subToken: subToken{"sa-1"}}
-	if checks := rolesRegistry(t, &rolesWorld{perms: `[]`, keys: notListed}, rolesProject, tp).doctorChecks(context.Background(), false); failedAuth(checks, "") {
+	if checks, _ := rolesRegistry(t, &rolesWorld{perms: `[]`, keys: notListed}, rolesProject, tp).doctorChecks(context.Background(), false); failedAuth(checks, "") {
 		t.Errorf("a key IAM takes failed doctor: %+v", checks)
 	}
 }
@@ -77,7 +77,8 @@ func TestDoctor_RefusalKeepsWhoamisHint(t *testing.T) {
 	r := rolesRegistry(t, &rolesWorld{perms: `[]`}, rolesProject, refusingToken{})
 	text, _ := r.handlers["whoami"](context.Background(), map[string]any{})
 	var ce *clierrors.CLIError
-	if !errors.As(doctorVerdict(r.doctorChecks(context.Background(), false)), &ce) || ce.Hint == "" || !strings.Contains(text, ce.Hint) {
+	checks, _ := r.doctorChecks(context.Background(), false)
+	if !errors.As(doctorVerdict(checks), &ce) || ce.Hint == "" || !strings.Contains(text, ce.Hint) {
 		t.Errorf("doctor's hint %v, whoami %s — want whoami's hint", ce, text)
 	}
 }
@@ -98,7 +99,7 @@ func (exchangeRefused) Token(context.Context) (auth.Token, error) {
 func TestDoctor_RefusedExchangeHasWhoamisReason(t *testing.T) {
 	at(t, "2026-11-05T12:00:00Z")
 	world := &rolesWorld{perms: `[]`, keys: keysOf("2026-12-05T00:00:00Z")}
-	checks := rolesRegistry(t, world, rolesProject, exchangeRefused{subToken{"sa-1"}}).doctorChecks(context.Background(), false)
+	checks, _ := rolesRegistry(t, world, rolesProject, exchangeRefused{subToken{"sa-1"}}).doctorChecks(context.Background(), false)
 	var dce *clierrors.CLIError
 	if !errors.As(doctorVerdict(checks), &dce) {
 		t.Fatalf("doctor passed a key IAM refuses: %+v", checks)
@@ -145,7 +146,8 @@ func TestDoctor_CachedRevokedKeyHasTheRefusalsHint(t *testing.T) {
 		t.Errorf("whoami on a revoked key with its token cached: reason %s, hint %q — want AUTH_FAILED with the refusal's hint %q", w.Reason, w.Hint, refusalHint)
 	}
 	var ce *clierrors.CLIError
-	verdict := doctorVerdict(rolesRegistry(t, world, rolesProject, &revokedWithHint{subToken: subToken{"sa-1"}}).doctorChecks(context.Background(), false))
+	checks, _ := rolesRegistry(t, world, rolesProject, &revokedWithHint{subToken: subToken{"sa-1"}}).doctorChecks(context.Background(), false)
+	verdict := doctorVerdict(checks)
 	if !errors.As(verdict, &ce) || ce.Code != clierrors.CodeAuthFailed || ce.Hint != w.Hint {
 		var hint string
 		if ce != nil {

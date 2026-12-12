@@ -1,0 +1,698 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/config"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
+)
+
+type destroyPreviewCloud struct {
+	provisionCloud
+	mu      sync.Mutex
+	vm      *provision.VM
+	deletes int
+}
+
+func (c *destroyPreviewCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.vm == nil {
+		return nil, nil
+	}
+	v := *c.vm
+	return []*provision.VM{&v}, nil
+}
+
+func (c *destroyPreviewCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.vm == nil || c.vm.ID != id {
+		return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
+	}
+	v := *c.vm
+	return &v, nil
+}
+
+func (c *destroyPreviewCloud) GetVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
+	v, err := c.GetVM(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &provision.VMDetail{ID: v.ID, Name: v.Name, State: v.Status}, nil
+}
+
+func (*destroyPreviewCloud) ListInterfaces(context.Context, string) ([]*provision.Interface, error) {
+	return nil, nil
+}
+
+func (c *destroyPreviewCloud) DeleteVMInProject(ctx context.Context, id, _ string) error {
+	return c.DeleteVM(ctx, id)
+}
+
+func (c *destroyPreviewCloud) DeleteVM(_ context.Context, id string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.deletes++
+	if c.vm != nil && c.vm.ID == id {
+		c.vm = nil
+	}
+	return nil
+}
+
+func (c *destroyPreviewCloud) deleteCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deletes
+}
+
+func callToolOverTransport(t *testing.T, s *Server, transport, name string, args map[string]any) (map[string]any, bool) {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      7,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      name,
+			"arguments": args,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rpc map[string]any
+	if transport == "stdio" {
+		rpc = roundTrip(t, s, string(b))
+	} else {
+		h := NewHTTPHandler(s, HTTPOptions{})
+		defer h.Close()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(string(b)))
+		r.Header.Set("Content-Type", "application/json")
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &rpc) != nil {
+			t.Fatalf("HTTP %d: %s", w.Code, w.Body)
+		}
+	}
+	result, _ := rpc["result"].(map[string]any)
+	blocks, _ := result["content"].([]any)
+	if len(blocks) != 1 {
+		t.Fatalf("unexpected tools/call reply: %v", rpc)
+	}
+	block, _ := blocks[0].(map[string]any)
+	text, _ := block["text"].(string)
+	var answer map[string]any
+	if err := json.Unmarshal([]byte(text), &answer); err != nil {
+		t.Fatalf("unmarshal tool text %q: %v", text, err)
+	}
+	return answer, result["isError"] == true
+}
+
+func TestDestroy_UntargetedPreviewWarnsAboutH15OverStdioAndHTTP(t *testing.T) {
+	const (
+		projectID = "00000000-0000-4000-8000-000000000001"
+		vmID      = "00000000-0000-4000-8000-0000000000e1"
+		vmName    = "evo-demo"
+	)
+
+	for _, transport := range []string{"stdio", "http"} {
+		t.Run(transport, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+			t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+			t.Setenv(config.EnvConfigDir, filepath.Join(home, "config", "evo"))
+
+			dir := t.TempDir()
+			cloud := &destroyPreviewCloud{
+				vm: &provision.VM{ID: vmID, Name: vmName, Status: "active", CreatedAt: time.Now().Add(-time.Hour)},
+			}
+			sf := &state.File{
+				Deployments: []state.DeploymentRecord{{
+					ID:        vmID,
+					VMID:      vmID,
+					VMName:    vmName,
+					ProjectID: projectID,
+					Status:    "running",
+					CreatedAt: time.Now().Add(-time.Hour),
+					UpdatedAt: time.Now(),
+				}},
+			}
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			s := provisionServerAt(dir, cloud)
+
+			// 1. Untargeted preview destroy({}) warns about H15 before confirmation,
+			// requires explicit user approval, and binds confirmation to the shown
+			// vm_id (UUID) via a targeted preview rather than confirming by name.
+			preview, isErr := callToolOverTransport(t, s, transport, "destroy", map[string]any{})
+			if !isErr || preview["status"] != "confirmation_required" {
+				t.Fatalf("destroy({}) preview = %v (isErr=%v), want confirmation_required", preview, isErr)
+			}
+			approval, _ := preview["approval"].(string)
+			for _, want := range []string{
+				"Stop here.",
+				"Show this preview to the user and ask for explicit approval.",
+				"first call destroy with the shown vm_id (UUID) from this preview for a targeted preview",
+				"show that targeted preview to the user for explicit approval",
+				"then call destroy with that same vm_id and confirmed=true",
+				"Never decide it yourself.",
+				"H15",
+				"USAGE",
+				"confirmed=true",
+				"vm_id",
+				"UUID",
+				"Do not confirm by name",
+			} {
+				if !strings.Contains(approval, want) {
+					t.Errorf("destroy({}) approval %q does not mention %q", approval, want)
+				}
+			}
+			idxTargeted := strings.Index(approval, "for a targeted preview")
+			idxShowTargeted := strings.Index(approval, "show that targeted preview to the user for explicit approval")
+			idxConfirmSame := strings.Index(approval, "then call destroy with that same vm_id and confirmed=true")
+			if idxTargeted < 0 || idxShowTargeted < 0 || idxConfirmSame < 0 || !(idxTargeted < idxShowTargeted && idxShowTargeted < idxConfirmSame) {
+				t.Errorf("destroy({}) approval %q must require showing the targeted preview to the user for explicit approval before confirming with that same vm_id", approval)
+			}
+			for _, forbidden := range []string{"vm_id or", "unambiguous name"} {
+				if strings.Contains(approval, forbidden) {
+					t.Errorf("destroy({}) approval %q must not advise confirming by name (%q)", approval, forbidden)
+				}
+			}
+			untrusted, _ := preview["_untrusted"].([]any)
+			hasResources := false
+			for _, f := range untrusted {
+				if f == "resources" {
+					hasResources = true
+				}
+				if f == "approval" || f == "message" {
+					t.Errorf("destroy({}) _untrusted must not mark static instruction field %q: %v", f, untrusted)
+				}
+			}
+			if !hasResources {
+				t.Errorf("destroy({}) preview _untrusted = %v, want resources marked", untrusted)
+			}
+			if cloud.deleteCount() != 0 {
+				t.Fatalf("preview deleted %d VMs", cloud.deleteCount())
+			}
+
+			// 2. Confirming without vm_id or name is still refused with USAGE (H15).
+			refused, isErr := callToolOverTransport(t, s, transport, "destroy", map[string]any{"confirmed": true})
+			if !isErr || refused["reason"] != "USAGE" {
+				t.Fatalf("destroy({confirmed:true}) = %v (isErr=%v), want USAGE refusal", refused, isErr)
+			}
+			if cloud.deleteCount() != 0 {
+				t.Fatalf("untargeted confirmed destroy deleted %d VMs", cloud.deleteCount())
+			}
+			hint, _ := refused["hint"].(string)
+			if !strings.Contains(hint, vmID) {
+				t.Errorf("H15 refusal hint %q does not name target vm_id %s", hint, vmID)
+			}
+
+			// 3. Targeted preview keeps the standard approval note requiring explicit
+			// user approval on the targeted preview before confirmed=true executes.
+			targeted, isErr := callToolOverTransport(t, s, transport, "destroy", map[string]any{"vm_id": vmID})
+			if !isErr || targeted["status"] != "confirmation_required" {
+				t.Fatalf("targeted destroy preview = %v (isErr=%v), want confirmation_required", targeted, isErr)
+			}
+			targetedApproval, _ := targeted["approval"].(string)
+			if targetedApproval != approvalNote {
+				t.Errorf("targeted destroy preview approval = %q, want standard approvalNote", targetedApproval)
+			}
+			for _, want := range []string{
+				"Stop here.",
+				"Show this preview to the user and ask for explicit approval.",
+				"Call again with confirmed=true only after the user approved this action",
+			} {
+				if !strings.Contains(targetedApproval, want) {
+					t.Errorf("targeted destroy preview approval %q does not mention %q", targetedApproval, want)
+				}
+			}
+			if cloud.deleteCount() != 0 {
+				t.Fatalf("targeted preview deleted %d VMs", cloud.deleteCount())
+			}
+
+			// 4. Targeted confirmed call deletes the VM.
+			deleted, isErr := callToolOverTransport(t, s, transport, "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+			if isErr || deleted["status"] != "ok" {
+				t.Fatalf("targeted confirmed destroy = %v (isErr=%v), want ok", deleted, isErr)
+			}
+			if cloud.deleteCount() != 1 {
+				t.Fatalf("targeted confirmed destroy deleteCount = %d, want 1", cloud.deleteCount())
+			}
+		})
+	}
+}
+
+func TestWithApprovalNoteFor_PendingRulesOnlyKeepsStandardNote(t *testing.T) {
+	pendingOnly := `{"status":"confirmation_required","message":"destroy deletes the security group rules an earlier destroy left.","resources":[{"type":"security_group_rule","id":"r1","action":"delete"}]}`
+	out := withApprovalNoteFor("destroy", map[string]any{}, pendingOnly)
+	var m map[string]any
+	if err := json.Unmarshal([]byte(out), &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["approval"] != approvalNote {
+		t.Errorf("pending-rules-only preview got approval %q, want standard approvalNote", m["approval"])
+	}
+}
+
+type destroyOpenLeftPreviewCloud struct {
+	destroyPreviewCloud
+	groupName string
+	ruleID    string
+}
+
+func (c *destroyOpenLeftPreviewCloud) ListInterfaces(context.Context, string) ([]*provision.Interface, error) {
+	groups := []provision.InterfaceGroup{{ID: "sg-open-1", Name: c.groupName}}
+	return []*provision.Interface{
+		{ID: "if-1", VM: &provision.InterfaceVM{ID: c.vm.ID, Name: c.vm.Name}, SecurityGroups: groups},
+	}, nil
+}
+
+func (c *destroyOpenLeftPreviewCloud) ListSecurityGroups(context.Context, string) ([]*provision.SecurityGroup, error) {
+	return []*provision.SecurityGroup{{ID: "sg-open-1", Name: c.groupName}}, nil
+}
+
+func (c *destroyOpenLeftPreviewCloud) ListSecurityGroupRules(context.Context, string) ([]*provision.SGRule, error) {
+	return []*provision.SGRule{{
+		ID:             c.ruleID,
+		Direction:      "ingress",
+		IPProtocol:     "tcp",
+		PortRange:      "2222:2222",
+		RemoteIPPrefix: "0.0.0.0/0",
+		State:          "created",
+	}}, nil
+}
+
+func TestDestroy_TargetedPreviewOpenLeftUntrustedAndCleanApproval(t *testing.T) {
+	const (
+		projectID = "00000000-0000-4000-8000-000000000001"
+		vmID      = "00000000-0000-4000-8000-0000000000e2"
+		vmName    = "vm-canary-untrusted"
+		groupName = "sg-canary-untrusted"
+		ruleID    = "rule-canary-2222"
+	)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+	t.Setenv(config.EnvConfigDir, filepath.Join(home, "config", "evo"))
+
+	dir := t.TempDir()
+	cloud := &destroyOpenLeftPreviewCloud{
+		destroyPreviewCloud: destroyPreviewCloud{
+			vm: &provision.VM{ID: vmID, Name: vmName, Status: "active", FloatingIP: "203.0.113.99", CreatedAt: time.Now().Add(-time.Hour)},
+		},
+		groupName: groupName,
+		ruleID:    ruleID,
+	}
+	s := provisionServerAt(dir, cloud)
+	targeted, isErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID})
+	if !isErr || targeted["status"] != "confirmation_required" {
+		t.Fatalf("targeted destroy preview = %v (isErr=%v), want confirmation_required", targeted, isErr)
+	}
+	if targeted["approval"] != approvalNote {
+		t.Errorf("targeted destroy preview approval = %q, want standard static approvalNote", targeted["approval"])
+	}
+	msg, _ := targeted["message"].(string)
+	for _, leak := range []string{vmName, vmID, groupName, ruleID, "2222:2222", "203.0.113.99"} {
+		if strings.Contains(msg, leak) {
+			t.Errorf("targeted destroy preview message leaked cloud value %q: %q", leak, msg)
+		}
+		if approval, _ := targeted["approval"].(string); strings.Contains(approval, leak) {
+			t.Errorf("targeted destroy preview approval leaked cloud value %q: %q", leak, approval)
+		}
+	}
+	untrusted := map[string]bool{}
+	for _, f := range asSlice(targeted["_untrusted"]) {
+		if name, ok := f.(string); ok {
+			untrusted[name] = true
+		}
+	}
+	for _, want := range []string{"project_id", "target", "open_to_internet_left", "floating_ip"} {
+		if !untrusted[want] {
+			t.Errorf("targeted destroy preview _untrusted missing %q: %v", want, targeted["_untrusted"])
+		}
+	}
+	for _, clean := range []string{"approval", "message"} {
+		if untrusted[clean] {
+			t.Errorf("targeted destroy preview _untrusted must not include static field %q: %v", clean, targeted["_untrusted"])
+		}
+	}
+	for k, v := range targeted {
+		if k == "_untrusted" || untrusted[k] {
+			continue
+		}
+		raw, _ := json.Marshal(v)
+		for _, leak := range []string{vmName, vmID, groupName, ruleID, "2222:2222", "203.0.113.99"} {
+			if strings.Contains(string(raw), leak) {
+				t.Errorf("trusted field %q contains cloud value %q outside _untrusted: %s", k, leak, raw)
+			}
+		}
+	}
+}
+
+func TestDestroy_RecordedVMPreviewKeepsIDOutOfProvenanceOverStdioAndHTTP(t *testing.T) {
+	const (
+		projectID = "00000000-0000-4000-8000-000000000001"
+		vmID      = "00000000-0000-4000-8000-0000000000e3"
+		vmName    = "vm-recorded-canary"
+	)
+
+	// Verify destroy previews for a recorded VM (where DeploymentRecord.ID == vmID)
+	// mark provenance in _untrusted and never leak vmID or vmName into any
+	// non-_untrusted field over stdio or HTTP.
+	for _, transport := range []string{"stdio", "http"} {
+		t.Run(transport, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+			t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+			t.Setenv(config.EnvConfigDir, filepath.Join(home, "config", "evo"))
+
+			dir := t.TempDir()
+			now := time.Now()
+			sf := &state.File{
+				Deployments: []state.DeploymentRecord{{
+					ID:        vmID,
+					VMID:      vmID,
+					VMName:    vmName,
+					ProjectID: projectID,
+					Status:    "running",
+					CreatedAt: now.Add(-time.Hour),
+					UpdatedAt: now,
+				}},
+			}
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+			cloud := &destroyPreviewCloud{
+				vm: &provision.VM{ID: vmID, Name: vmName, Status: "active", CreatedAt: now.Add(-30 * time.Minute)},
+			}
+			s := provisionServerAt(dir, cloud)
+
+			for _, args := range []map[string]any{{}, {"vm_id": vmID}} {
+				preview, isErr := callToolOverTransport(t, s, transport, "destroy", args)
+				if !isErr || preview["status"] != "confirmation_required" {
+					t.Fatalf("destroy(%v) = %v (isErr=%v), want confirmation_required", args, preview, isErr)
+				}
+				untrusted := map[string]bool{}
+				for _, f := range asSlice(preview["_untrusted"]) {
+					if k, ok := f.(string); ok {
+						untrusted[k] = true
+					}
+				}
+				if _, hasProv := preview["provenance"]; hasProv && !untrusted["provenance"] {
+					t.Errorf("destroy(%v) has provenance outside _untrusted: %v", args, preview["_untrusted"])
+				}
+				for k, v := range preview {
+					if k == "_untrusted" || untrusted[k] {
+						continue
+					}
+					raw, _ := json.Marshal(v)
+					for _, leak := range []string{vmID, vmName} {
+						if strings.Contains(string(raw), leak) {
+							t.Errorf("destroy(%v) trusted field %q leaked %q outside _untrusted: %s", args, k, leak, raw)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+type multiVMPreviewCloud struct {
+	provisionCloud
+	mu         sync.Mutex
+	vms        []*provision.VM
+	deletedIDs []string
+	deleteErr  error
+}
+
+func (c *multiVMPreviewCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]*provision.VM, 0, len(c.vms))
+	for _, v := range c.vms {
+		cp := *v
+		out = append(out, &cp)
+	}
+	return out, nil
+}
+
+func (c *multiVMPreviewCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, v := range c.vms {
+		if v.ID == id {
+			cp := *v
+			return &cp, nil
+		}
+	}
+	return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
+}
+
+func (c *multiVMPreviewCloud) GetVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
+	v, err := c.GetVM(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &provision.VMDetail{ID: v.ID, Name: v.Name, State: v.Status}, nil
+}
+
+func (*multiVMPreviewCloud) ListInterfaces(context.Context, string) ([]*provision.Interface, error) {
+	return nil, nil
+}
+
+func (c *multiVMPreviewCloud) DeleteVMInProject(ctx context.Context, id, _ string) error {
+	return c.DeleteVM(ctx, id)
+}
+
+func (c *multiVMPreviewCloud) DeleteVM(_ context.Context, id string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.deleteErr != nil {
+		return c.deleteErr
+	}
+	c.deletedIDs = append(c.deletedIDs, id)
+	kept := c.vms[:0]
+	for _, v := range c.vms {
+		if v.ID != id {
+			kept = append(kept, v)
+		}
+	}
+	c.vms = kept
+	return nil
+}
+
+func TestDestroy_PreviewByNameRequiresVMIDAndBlocksNameSwapOverStdioAndHTTP(t *testing.T) {
+	const (
+		vmA = "00000000-0000-4000-8000-0000000000a1"
+		vmB = "00000000-0000-4000-8000-0000000000b2"
+	)
+
+	for _, transport := range []string{"stdio", "http"} {
+		t.Run(transport, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+			t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+			t.Setenv(config.EnvConfigDir, filepath.Join(home, "config", "evo"))
+
+			dir := t.TempDir()
+			cloud := &multiVMPreviewCloud{
+				vms: []*provision.VM{
+					{ID: vmA, Name: "web", Status: "active", CreatedAt: time.Now().Add(-time.Hour)},
+				},
+			}
+			s := provisionServerAt(dir, cloud)
+
+			// 1. Preview by name attaches approvalNoteDestroyByName and pins vmA.
+			preview, isErr := callToolOverTransport(t, s, transport, "destroy", map[string]any{"name": "web"})
+			if !isErr || preview["status"] != "confirmation_required" {
+				t.Fatalf("destroy(name=web) = %v (isErr=%v), want confirmation_required", preview, isErr)
+			}
+			if preview["approval"] != approvalNoteDestroyByName {
+				t.Errorf("destroy(name=web) approval = %q, want approvalNoteDestroyByName", preview["approval"])
+			}
+
+			// 2. Confirming by name even before any swap is refused with USAGE.
+			refusedSame, isErr := callToolOverTransport(t, s, transport, "destroy", map[string]any{"name": "web", "confirmed": true})
+			if !isErr || refusedSame["reason"] != "USAGE" {
+				t.Fatalf("destroy(name=web, confirmed=true) = %v (isErr=%v), want USAGE", refusedSame, isErr)
+			}
+			if len(cloud.deletedIDs) != 0 {
+				t.Fatalf("deletedIDs = %v, want none", cloud.deletedIDs)
+			}
+
+			// 3. Swap VM name "web" to vmB (rename vmA -> web-old, create vmB as web).
+			cloud.mu.Lock()
+			cloud.vms = []*provision.VM{
+				{ID: vmA, Name: "web-old", Status: "active", CreatedAt: time.Now().Add(-time.Hour)},
+				{ID: vmB, Name: "web", Status: "active", CreatedAt: time.Now()},
+			}
+			cloud.mu.Unlock()
+
+			refusedSwap, isErr := callToolOverTransport(t, s, transport, "destroy", map[string]any{"name": "web", "confirmed": true})
+			if !isErr || refusedSwap["reason"] != "USAGE" {
+				t.Fatalf("destroy(name=web, confirmed=true) after swap = %v (isErr=%v), want USAGE", refusedSwap, isErr)
+			}
+			if len(cloud.deletedIDs) != 0 {
+				t.Fatalf("deletedIDs after swap = %v, want none", cloud.deletedIDs)
+			}
+
+			// 4. Confirming with pinned vm_id=vmA deletes only vmA, leaving vmB intact.
+			deleted, isErr := callToolOverTransport(t, s, transport, "destroy", map[string]any{"vm_id": vmA, "confirmed": true})
+			if isErr || deleted["status"] != "ok" {
+				t.Fatalf("destroy(vm_id=vmA, confirmed=true) = %v (isErr=%v), want ok", deleted, isErr)
+			}
+			if len(cloud.deletedIDs) != 1 || cloud.deletedIDs[0] != vmA {
+				t.Fatalf("deletedIDs = %v, want [%s]", cloud.deletedIDs, vmA)
+			}
+		})
+	}
+}
+
+// M7: Confirming destroy by name must be refused with USAGE identically after
+// server restart (new Registry/Server), across two clients, and after a failed
+// delete by vm_id (which must never clear the UUID requirement before
+// confirmed deletion).
+func TestDestroy_ByNameUUIDRequirementSurvivesRestartTwoClientsAndFailedDelete(t *testing.T) {
+	const (
+		vmA = "00000000-0000-4000-8000-0000000000c1"
+		vmB = "00000000-0000-4000-8000-0000000000c2"
+	)
+
+	for _, transport := range []string{"stdio", "http"} {
+		t.Run(transport, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+			t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+			t.Setenv(config.EnvConfigDir, filepath.Join(home, "config", "evo"))
+
+			dir := t.TempDir()
+			cloud := &multiVMPreviewCloud{
+				vms: []*provision.VM{
+					{ID: vmA, Name: "web", Status: "active", CreatedAt: time.Now().Add(-time.Hour)},
+				},
+			}
+
+			// 1. Server 1 previews by name.
+			s1 := provisionServerAt(dir, cloud)
+			preview, isErr := callToolOverTransport(t, s1, transport, "destroy", map[string]any{"name": "web"})
+			if !isErr || preview["status"] != "confirmation_required" {
+				t.Fatalf("s1 preview = %v (isErr=%v), want confirmation_required", preview, isErr)
+			}
+
+			// 2. Restart / second client instance (fresh Server + Registry):
+			// confirming by name must still be refused with USAGE, 0 deletes.
+			s2 := provisionServerAt(dir, cloud)
+			afterRestart, isErr := callToolOverTransport(t, s2, transport, "destroy", map[string]any{"name": "web", "confirmed": true})
+			if !isErr || afterRestart["reason"] != "USAGE" {
+				t.Fatalf("after restart destroy(name=web, confirmed=true) = %v (isErr=%v), want USAGE", afterRestart, isErr)
+			}
+			if len(cloud.deletedIDs) != 0 {
+				t.Fatalf("deletedIDs after restart = %v, want none", cloud.deletedIDs)
+			}
+
+			// 3. Preview on s2, then attempt delete by vm_id that FAILS (500):
+			// the pin must NOT be cleared on failure, and a subsequent confirm
+			// by name (even after swapping "web" to vmB) must still be refused.
+			_, _ = callToolOverTransport(t, s2, transport, "destroy", map[string]any{"name": "web"})
+			cloud.mu.Lock()
+			cloud.deleteErr = clerrors.New(clerrors.CodeAPIError, "backend 500", "")
+			cloud.mu.Unlock()
+			failedDel, isErr := callToolOverTransport(t, s2, transport, "destroy", map[string]any{"vm_id": vmA, "confirmed": true})
+			if !isErr {
+				t.Fatalf("expected failed delete on 500, got %v", failedDel)
+			}
+
+			cloud.mu.Lock()
+			cloud.deleteErr = nil
+			cloud.vms = []*provision.VM{
+				{ID: vmA, Name: "web-old", Status: "active", CreatedAt: time.Now().Add(-time.Hour)},
+				{ID: vmB, Name: "web", Status: "active", CreatedAt: time.Now()},
+			}
+			cloud.mu.Unlock()
+
+			afterFailByName, isErr := callToolOverTransport(t, s2, transport, "destroy", map[string]any{"name": "web", "confirmed": true})
+			if !isErr || afterFailByName["reason"] != "USAGE" {
+				t.Fatalf("after failed vm_id delete, destroy(name=web, confirmed=true) = %v (isErr=%v), want USAGE", afterFailByName, isErr)
+			}
+			if len(cloud.deletedIDs) != 0 {
+				t.Fatalf("deletedIDs after failed delete + name retry = %v, want none", cloud.deletedIDs)
+			}
+
+			// 4. Confirming with vm_id=vmA now succeeds and deletes only vmA.
+			okDel, isErr := callToolOverTransport(t, s2, transport, "destroy", map[string]any{"vm_id": vmA, "confirmed": true})
+			if isErr || okDel["status"] != "ok" {
+				t.Fatalf("destroy(vm_id=vmA, confirmed=true) = %v (isErr=%v), want ok", okDel, isErr)
+			}
+			if len(cloud.deletedIDs) != 1 || cloud.deletedIDs[0] != vmA {
+				t.Fatalf("deletedIDs = %v, want [%s]", cloud.deletedIDs, vmA)
+			}
+		})
+	}
+}
+
+// MEDIUM 6: Direct confirmed destroy by name for a missing/disappeared VM
+// returns already_deleted (or NOT_FOUND when project-bound) with 0 DELETEs,
+// matching docs/mcp.md H15, tools/list, and changelog.d/mcp-deploy-ux.md.
+func TestDestroy_ByNameMissingTarget_AlreadyDeletedWithZeroDeletes(t *testing.T) {
+	for _, transport := range []string{"stdio", "http"} {
+		t.Run(transport, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+			t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+			t.Setenv(config.EnvConfigDir, filepath.Join(home, "config", "evo"))
+
+			dir := t.TempDir()
+			cloud := &multiVMPreviewCloud{vms: nil}
+
+			// Unrestricted server: missing VM by name -> already_deleted, 0 DELETEs.
+			s := provisionServerAt(dir, cloud)
+			ans, isErr := callToolOverTransport(t, s, transport, "destroy", map[string]any{"name": "gone-vm", "confirmed": true})
+			if isErr || ans["status"] != "already_deleted" {
+				t.Fatalf("unrestricted missing destroy(name=gone-vm, confirmed=true) = %v (isErr=%v), want status=already_deleted", ans, isErr)
+			}
+			if len(cloud.deletedIDs) != 0 {
+				t.Fatalf("deletedIDs = %v, want 0 deletes", cloud.deletedIDs)
+			}
+
+			// Project-bound (--allow-project) server: missing VM by name -> NOT_FOUND, 0 DELETEs.
+			sBound := provisionServerAt(dir, cloud)
+			sBound.SetProjectBound()
+			ansBound, isErrBound := callToolOverTransport(t, sBound, transport, "destroy", map[string]any{"name": "gone-vm", "confirmed": true})
+			if !isErrBound || ansBound["reason"] != "NOT_FOUND" {
+				t.Fatalf("project-bound missing destroy(name=gone-vm, confirmed=true) = %v (isErr=%v), want reason=NOT_FOUND", ansBound, isErrBound)
+			}
+			if len(cloud.deletedIDs) != 0 {
+				t.Fatalf("project-bound deletedIDs = %v, want 0 deletes", cloud.deletedIDs)
+			}
+		})
+	}
+}

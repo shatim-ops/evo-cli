@@ -23,6 +23,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 	"github.com/shatim-ops/evo-cli/internal/tools"
@@ -843,9 +844,16 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 		// world that has none of them (404), a call refused before the
 		// question must be refused with consent too, and not write.
 		plain := consentCase{name: "the preview's own reads are gone", args: copyArgs(base)}
-		call(tl, plain, false)
+		plainBefore, _, _ := call(tl, plain, false)
 		previewOnly := readsOf()
-		call(tl, plain, true)
+		plainConfirmed := plain
+		if tl.Name == "deploy" {
+			if tok, _ := plainBefore["preview_token"].(string); tok != "" {
+				plainConfirmed.args = copyArgs(plain.args)
+				plainConfirmed.args["preview_token"] = tok
+			}
+		}
+		call(tl, plainConfirmed, true)
 		for r := range readsOf() {
 			delete(previewOnly, r)
 		}
@@ -869,6 +877,22 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 			mu.Unlock()
 		}
 		for _, c := range consentCases(tl, base) {
+			if tl.Name == "deploy" {
+				// Each independent consent case starts without an unconsumed
+				// preview left behind by the previous case's unconfirmed check.
+				tmp := t.TempDir()
+				t.Setenv("TMPDIR", tmp)
+				t.Setenv("TMP", tmp)
+				t.Setenv("TEMP", tmp)
+				s := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+					if o == nil {
+						o = map[string]any{}
+					}
+					return toolEngine(o)
+				}, "test")
+				declareStateDir(s)
+				srv.plain = s
+			}
 			key := tl.Name + ": " + c.name
 			if slices.Contains(c.world.alreadyFor, tl.Name) {
 				// A repeat of a change the world has: the answer of the
@@ -919,12 +943,26 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 			// lives in the building of the preview (Plan.PreviewOf) is
 			// skipped on the path of an agent that sends confirmed at
 			// once («Риск · 1.9», заключение 119).
-			if before, refused, _ := call(tl, c, false); refused && before["status"] != "confirmation_required" {
+			before, refused, _ := call(tl, c, false)
+			if refused && before["status"] != "confirmation_required" {
 				if !failed || writes > 0 || after["reason"] != before["reason"] {
 					found[key+" (refusal skipped with consent)"] = fmt.Sprintf("refused with %v before the question; with confirmed=true the answer is %s after %d write(s)",
 						before["reason"], clipLine(fmt.Sprint(after)), writes)
 				}
 				continue
+			}
+			if tl.Name == "deploy" && before["status"] == "confirmation_required" && after["status"] == "confirmation_required" && writes == 0 {
+				// MCP deploy requires a prior preview in the same server instance
+				// and its one-use preview_token before confirmed=true executes;
+				// now that before issued one, run the confirmed call to test
+				// post-consent behavior.
+				withToken := c
+				if tok, _ := before["preview_token"].(string); tok != "" {
+					withToken.args = copyArgs(c.args)
+					withToken.args["preview_token"] = tok
+				}
+				after, failed, writes = call(tl, withToken, true)
+				emptyIn(key+" (after consent)", after)
 			}
 			if writes > 0 && !failed && jobStarts[tl.Name] == "" {
 				// The world refused the write: a success is a resource
@@ -937,7 +975,7 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 				continue
 			}
 			reason, _ := after["reason"].(string)
-			before, _, _ := call(tl, c, false)
+			before, _, _ = call(tl, c, false)
 			emptyIn(key, before)
 			switch {
 			case before["status"] == "confirmation_required":

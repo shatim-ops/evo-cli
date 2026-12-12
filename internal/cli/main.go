@@ -914,6 +914,9 @@ func handleError(p *output.Printer, err error) {
 	if path, _ := details["access_file"].(string); path != "" {
 		p.Errorf("%s", vmAccessFileLine(path))
 	}
+	for _, line := range vmAccessFilesLines(details["access_files"]) {
+		p.Errorf("%s", line)
+	}
 	// --verbose: the underlying cause too (SSH exit status, HTTP error),
 	// which the message and hint summarise (QA r4 Q14).
 	if flagVerbose && cliErr != nil && cliErr.Err != nil {

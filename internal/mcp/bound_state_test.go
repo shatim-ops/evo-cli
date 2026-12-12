@@ -280,7 +280,12 @@ func TestProjectDeploymentUpdate(t *testing.T) {
 				if !strings.Contains(preview, "confirmation_required") || !strings.Contains(preview, rec.ID) || !strings.Contains(preview, "does not record") || strings.Contains(preview, "canary") {
 					t.Fatalf("preview: %s", preview)
 				}
+				var pv map[string]any
+				if err := json.Unmarshal([]byte(preview), &pv); err != nil || pv["preview_token"] == "" {
+					t.Fatalf("preview missing preview_token: %s", preview)
+				}
 				args["confirmed"] = true
+				args["preview_token"] = pv["preview_token"]
 				text, failed, stages := w.call(transport, "deploy", args)
 				if failed || !strings.Contains(text, "updated") || strings.Contains(text, "canary") || strings.Contains(text, "compose_path") {
 					t.Fatalf("update: %s", text)
@@ -359,9 +364,14 @@ func TestProjectDeploymentAddressReceipt(t *testing.T) {
 			if !strings.Contains(text, mark.Name) || err != nil || !reflect.DeepEqual(sf.LostFloatingIPs, []state.LostFloatingIP{other, mark}) {
 				t.Fatalf("receipt after question: %s, %+v, %v", text, sf, err)
 			}
+			var pv map[string]any
+			if err := json.Unmarshal([]byte(text), &pv); err != nil || pv["preview_token"] == "" {
+				t.Fatalf("address preview missing preview_token: %s", text)
+			}
 			b := w.backends[stateWest]
 			b.addresses = []*provision.FloatingIP{{ID: mark.ID, Name: mark.Name, VM: json.RawMessage(`{"id":"existing"}`), State: "in_use", IPAddress: "192.0.2.12"}}
 			args["confirmed"] = true
+			args["preview_token"] = pv["preview_token"]
 			text, failed, _ := w.call(transport, "deploy", args)
 			sf, err = state.Read(path)
 			if failed || err != nil || !strings.Contains(text, "updated") || sf.Deployments[0].FloatingIPID != mark.ID || !reflect.DeepEqual(sf.LostFloatingIPs, []state.LostFloatingIP{other}) || b.fipCreates != 0 || !slices.Equal(b.addressProjects, []string{stateWest, stateWest}) {

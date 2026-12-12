@@ -363,7 +363,7 @@ func (s *Registry) compactJob(ctx context.Context, job *stack.Job) map[string]an
 // Keep access already issued by a VM step if saving or polling the job fails.
 func stackAccessError(err error, compact map[string]any) string {
 	fields := map[string]any{}
-	for _, k := range []string{"access_files", "passwords"} {
+	for _, k := range []string{"access_files", "access_files_note", "passwords"} {
 		if v, ok := compact[k]; ok {
 			fields[k] = v
 			fields["job_id"] = compact["job_id"]

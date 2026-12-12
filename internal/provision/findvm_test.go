@@ -65,8 +65,13 @@ func TestCreateRejected(t *testing.T) {
 		{clierrors.Wrap(clierrors.CodeAPIError, "422", "", &StatusError{Status: 422}), true},
 		{clierrors.Wrap(clierrors.CodeAuthFailed, "403", "", &StatusError{Status: 403}), true},
 		{clierrors.New(clierrors.CodeAPIRateLimited, "429", ""), true},
+		{clierrors.Wrap(clierrors.CodeAPIError, "408", "", &StatusError{Status: 408}), false},
+		{clierrors.Wrap(clierrors.CodeAPIError, "408 quota", "", &StatusError{Status: 408, Body: "quota"}), false},
+		{clierrors.Wrap(clierrors.CodeAPIError, "422 quota", "", &StatusError{Status: 422, Body: "quota"}), true},
 		{clierrors.Wrap(clierrors.CodeAPIError, "500", "", &StatusError{Status: 500}), false},
 		{clierrors.Wrap(clierrors.CodeAPIUnreachable, "reset", "", errors.New("connection reset")), false},
+		{errors.New("quota exceeded"), false},
+		{errors.New("connection reset while checking quota"), false},
 		{context.DeadlineExceeded, false},
 	} {
 		if got := CreateRejected(tc.err); got != tc.want {
@@ -75,6 +80,20 @@ func TestCreateRejected(t *testing.T) {
 	}
 	if !IsNameTaken(clierrors.Wrap(clierrors.CodeAPIError, "409", "", &StatusError{Status: 409})) {
 		t.Error("409 is not a taken name")
+	}
+}
+
+func TestFindCreatedVMChecked_ReturnsListError(t *testing.T) {
+	now := time.Now()
+	listErr := errors.New("503 service unavailable")
+	vm, err := FindCreatedVMChecked(context.Background(), &listVMsCloud{err: listErr}, "p", "web", now, "marker-1")
+	if vm != nil || !errors.Is(err, listErr) {
+		t.Fatalf("FindCreatedVMChecked = (%v, %v), want (nil, %v)", vm, err, listErr)
+	}
+	cloud := &listVMsCloud{vms: []*VM{{ID: "vm-408", Name: "web", CreatedAt: now, CreationDescription: "marker-1"}}}
+	vm, err = FindCreatedVMChecked(context.Background(), cloud, "p", "web", now, "marker-1")
+	if err != nil || vm == nil || vm.ID != "vm-408" {
+		t.Fatalf("FindCreatedVMChecked match = (%v, %v), want vm-408", vm, err)
 	}
 }
 

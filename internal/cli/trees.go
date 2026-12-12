@@ -1004,7 +1004,8 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 	}
 	accessFile, _ := m["access_file"].(string)
 	if accessFile != "" {
-		delete(m, "access_file") // shown below the table with config.Dir()
+		delete(m, "access_file")      // shown below the table with config.Dir()
+		delete(m, "access_file_note") // included in vmAccessFileLine below the table
 	}
 	// A resource (it has an id or a name) is one FIELD/VALUE table. A
 	// composite answer without one (k8s_options: versions, flavors, zones)

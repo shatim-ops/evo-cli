@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"sort"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 )
@@ -29,15 +30,54 @@ type accessAttempt struct {
 	Description string `json:"description,omitempty"`
 }
 
-// deployAttempt tracks a deploy_apply create request whose outcome is unknown
+// deployAttempt tracks a VM create request whose outcome is unknown
 // even when no local password file was needed.
 type deployAttempt struct {
-	ProjectID   string `json:"project_id"`
-	Owner       string `json:"owner,omitempty"`
-	VMName      string `json:"vm_name"`
-	PlanID      string `json:"plan_id"`
-	IntentID    string `json:"intent_id,omitempty"`
-	Description string `json:"description"`
+	ProjectID         string    `json:"project_id"`
+	Owner             string    `json:"owner,omitempty"`
+	CreatedBy         *Maker    `json:"created_by,omitempty"`
+	VMName            string    `json:"vm_name"`
+	PlanID            string    `json:"plan_id,omitempty"`
+	IntentID          string    `json:"intent_id,omitempty"`
+	Description       string    `json:"description"`
+	FloatingIPID      string    `json:"floating_ip_id,omitempty"`
+	FloatingIP        string    `json:"floating_ip,omitempty"`
+	SSHUser           string    `json:"ssh_user,omitempty"`
+	Region            string    `json:"region,omitempty"`
+	VMFlavor          string    `json:"vm_flavor,omitempty"`
+	ZoneName          string    `json:"zone_name,omitempty"`
+	FlavorName        string    `json:"flavor_name,omitempty"`
+	SecurityGroupID   string    `json:"security_group_id,omitempty"`
+	SecurityGroupName string    `json:"security_group_name,omitempty"`
+	ComposePath       string    `json:"compose_path,omitempty"`
+	ComposeHash       string    `json:"compose_hash,omitempty"`
+	StartedAt         time.Time `json:"started_at,omitempty"`
+	DestroyVMID       string    `json:"destroy_vm_id,omitempty"`
+	DestroyReleaseIP  *bool     `json:"destroy_release_ip,omitempty"`
+}
+
+// EngineDeployAttempt describes an unresolved Engine.Deploy VM create attempt
+// retained for reconciliation after an unknown outcome such as HTTP 408.
+type EngineDeployAttempt struct {
+	ProjectID         string
+	Owner             string
+	CreatedBy         *Maker
+	VMName            string
+	Description       string
+	FloatingIPID      string
+	FloatingIP        string
+	SSHUser           string
+	Region            string
+	VMFlavor          string
+	ZoneName          string
+	FlavorName        string
+	SecurityGroupID   string
+	SecurityGroupName string
+	ComposePath       string
+	ComposeHash       string
+	StartedAt         time.Time
+	DestroyVMID       string
+	DestroyReleaseIP  *bool
 }
 
 // DeployAccessAttempt describes an unresolved deploy_apply attempt for a plan.
@@ -115,6 +155,171 @@ func (f *File) NoteDeployAttempt(project, name, planID, intentID, description st
 
 // ForgetDeployAttempt removes a deploy_apply attempt marker once its outcome is established.
 func (f *File) ForgetDeployAttempt(description string) { delete(f.pendingDeploy, description) }
+
+func cloneMaker(m *Maker) *Maker {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	return &cp
+}
+
+func cloneBoolPtr(b *bool) *bool {
+	if b == nil {
+		return nil
+	}
+	v := *b
+	return &v
+}
+
+// NoteEngineDeployAttempt records an unresolved Engine.Deploy VM create attempt
+// together with any reserved boot floating IP so a later deploy reconciles by
+// attempt marker instead of creating a duplicate VM or releasing an attached IP.
+func (f *File) NoteEngineDeployAttempt(a EngineDeployAttempt, maker *Maker) {
+	if a.ProjectID == "" || a.VMName == "" || a.Description == "" {
+		return
+	}
+	if f.pendingDeploy == nil {
+		f.pendingDeploy = map[string]deployAttempt{}
+	}
+	if maker == nil {
+		maker = a.CreatedBy
+	}
+	owner := a.Owner
+	if owner == "" {
+		owner = maker.VMAccessOwner()
+	}
+	f.pendingDeploy[a.Description] = deployAttempt{
+		ProjectID:         a.ProjectID,
+		Owner:             owner,
+		CreatedBy:         cloneMaker(maker),
+		VMName:            a.VMName,
+		Description:       a.Description,
+		FloatingIPID:      a.FloatingIPID,
+		FloatingIP:        a.FloatingIP,
+		SSHUser:           a.SSHUser,
+		Region:            a.Region,
+		VMFlavor:          a.VMFlavor,
+		ZoneName:          a.ZoneName,
+		FlavorName:        a.FlavorName,
+		SecurityGroupID:   a.SecurityGroupID,
+		SecurityGroupName: a.SecurityGroupName,
+		ComposePath:       a.ComposePath,
+		ComposeHash:       a.ComposeHash,
+		StartedAt:         a.StartedAt,
+		DestroyVMID:       a.DestroyVMID,
+		DestroyReleaseIP:  cloneBoolPtr(a.DestroyReleaseIP),
+	}
+}
+
+// CheckpointEngineDeployAttemptDestroy binds a pending Engine.Deploy attempt
+// to the VM UUID being deleted and the operator's release_ip decision before
+// sending DELETE, so a retry in a new process after the VM disappears closes
+// this exact attempt and honors the original release_ip choice.
+func (f *File) CheckpointEngineDeployAttemptDestroy(description, vmID string, releaseIP bool) bool {
+	if f == nil || description == "" || vmID == "" {
+		return false
+	}
+	d, ok := f.pendingDeploy[description]
+	if !ok || d.PlanID != "" {
+		return false
+	}
+	if d.DestroyVMID != "" && d.DestroyVMID != vmID {
+		return false
+	}
+	if d.DestroyReleaseIP != nil && *d.DestroyReleaseIP != releaseIP {
+		return false
+	}
+	if d.DestroyVMID == "" {
+		d.DestroyVMID = vmID
+	}
+	if d.DestroyReleaseIP == nil {
+		v := releaseIP
+		d.DestroyReleaseIP = &v
+	}
+	f.pendingDeploy[description] = d
+	return true
+}
+
+// PendingEngineDeployAttemptByDestroyVM returns the pending Engine.Deploy
+// attempt previously checkpointed for deletion of vmID.
+func (f *File) PendingEngineDeployAttemptByDestroyVM(vmID string) (EngineDeployAttempt, bool) {
+	if f == nil || vmID == "" {
+		return EngineDeployAttempt{}, false
+	}
+	for _, d := range f.pendingDeploy {
+		if d.PlanID == "" && d.Description != "" && d.DestroyVMID == vmID {
+			return engineDeployAttemptFrom(d), true
+		}
+	}
+	return EngineDeployAttempt{}, false
+}
+
+func engineDeployAttemptFrom(d deployAttempt) EngineDeployAttempt {
+	return EngineDeployAttempt{
+		ProjectID:         d.ProjectID,
+		Owner:             d.Owner,
+		CreatedBy:         cloneMaker(d.CreatedBy),
+		VMName:            d.VMName,
+		Description:       d.Description,
+		FloatingIPID:      d.FloatingIPID,
+		FloatingIP:        d.FloatingIP,
+		SSHUser:           d.SSHUser,
+		Region:            d.Region,
+		VMFlavor:          d.VMFlavor,
+		ZoneName:          d.ZoneName,
+		FlavorName:        d.FlavorName,
+		SecurityGroupID:   d.SecurityGroupID,
+		SecurityGroupName: d.SecurityGroupName,
+		ComposePath:       d.ComposePath,
+		ComposeHash:       d.ComposeHash,
+		StartedAt:         d.StartedAt,
+		DestroyVMID:       d.DestroyVMID,
+		DestroyReleaseIP:  cloneBoolPtr(d.DestroyReleaseIP),
+	}
+}
+
+// PendingEngineDeployAttempts returns unresolved Engine.Deploy attempts for
+// project and vmName (those without a deploy_apply plan_id).
+func (f *File) PendingEngineDeployAttempts(project, vmName string) []EngineDeployAttempt {
+	if f == nil || project == "" || vmName == "" {
+		return nil
+	}
+	var out []EngineDeployAttempt
+	for _, d := range f.pendingDeploy {
+		if d.PlanID != "" || d.Description == "" || d.ProjectID != project || d.VMName != vmName {
+			continue
+		}
+		out = append(out, engineDeployAttemptFrom(d))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Description < out[j].Description })
+	return out
+}
+
+// AllPendingEngineDeployAttempts returns all unresolved Engine.Deploy attempts
+// recorded in this state file (those without a deploy_apply plan_id).
+func (f *File) AllPendingEngineDeployAttempts() []EngineDeployAttempt {
+	if f == nil {
+		return nil
+	}
+	var out []EngineDeployAttempt
+	for _, d := range f.pendingDeploy {
+		if d.PlanID != "" || d.Description == "" {
+			continue
+		}
+		out = append(out, engineDeployAttemptFrom(d))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ProjectID != out[j].ProjectID {
+			return out[i].ProjectID < out[j].ProjectID
+		}
+		if out[i].VMName != out[j].VMName {
+			return out[i].VMName < out[j].VMName
+		}
+		return out[i].Description < out[j].Description
+	})
+	return out
+}
 
 // ForgetVMAccess drops only this attempt's receipt after a definite refusal.
 func (f *File) ForgetVMAccess(id string) { delete(f.pendingAccess, id) }

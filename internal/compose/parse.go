@@ -189,6 +189,7 @@ func parseData(data []byte) (*Project, error) {
 		UDPPorts:  sortedKeys(udpSet),
 		Resources: Resources{CPUCores: totalCPU, MemoryMB: totalMem},
 		Hash:      hash,
+		Raw:       append([]byte(nil), data...),
 		Warnings:  warnings,
 	}, nil
 }

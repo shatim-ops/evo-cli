@@ -7,9 +7,13 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/netip"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
 
@@ -68,10 +72,12 @@ var (
 // not the service's: its class, its status, what to do, which argument.
 // hint and warning are kept as texts of evo only: a hint or a warning that
 // quotes the service is a defect of the code that writes it, not of this
-// list («Риск», conclusion 266).
+// list.
 var refusalKeys = map[string]bool{
 	"status": true, "reason": true, "hint": true, "warning": true, "argument": true, "format": true,
 	"access_denied": true, "http_status": true, apiStatusField: true,
+	"access_file": true, "access_file_note": true,
+	"floating_ip_release_unconfirmed": true, "floating_ip_retained": true, "floating_ip_status": true,
 }
 
 // untrustedError reports an error answer whose text is a service's: its
@@ -119,11 +125,21 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 	if st, ok := m[apiStatusField].(float64); ok {
 		status = int(st)
 	}
-	msg := i18n.Tf("%s refused (%s): the service's text is not shown, the call carried a secret",
-		"Отказ %s (%s): текст сервиса не показан — вызов нёс секрет", tool, reason)
-	if status != 0 {
+	unknown := intent.OutcomeUnknown(reason, status)
+	var msg string
+	switch {
+	case unknown && status != 0:
+		msg = i18n.Tf("%s outcome is unknown (%s, HTTP %d): the service's text is not shown, the call carried a secret",
+			"Исход %s неизвестен (%s, HTTP %d): текст сервиса не показан — вызов нёс секрет", tool, reason, status)
+	case unknown:
+		msg = i18n.Tf("%s outcome is unknown (%s): the service's text is not shown, the call carried a secret",
+			"Исход %s неизвестен (%s): текст сервиса не показан — вызов нёс секрет", tool, reason)
+	case status != 0:
 		msg = i18n.Tf("%s refused (%s, HTTP %d): the service's text is not shown, the call carried a secret",
 			"Отказ %s (%s, HTTP %d): текст сервиса не показан — вызов нёс секрет", tool, reason, status)
+	default:
+		msg = i18n.Tf("%s refused (%s): the service's text is not shown, the call carried a secret",
+			"Отказ %s (%s): текст сервиса не показан — вызов нёс секрет", tool, reason)
 	}
 	out := map[string]any{"error": msg}
 	for k, v := range m {
@@ -131,17 +147,128 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 			out[k] = v
 		}
 	}
-	// The cause evo names by the code of the refusal (a quota, a state) is
-	// evo's word: it stays, what the platform wrote beside it does not
-	// («Риск» to #2419).
-	if d, _ := m["details"].(map[string]any); d != nil && d["cause"] != nil {
-		out["details"] = map[string]any{"cause": d["cause"]}
+	// Preserve validated floating IP identifiers when a boot FIP was either
+	// retained due to an unknown VM create outcome or could not be released,
+	// and keep them marked _untrusted.
+	unconfirmed, _ := m["floating_ip_release_unconfirmed"].(bool)
+	retained, _ := m["floating_ip_retained"].(bool)
+	if unconfirmed || retained {
+		var untrustedOut []string
+		if id, _ := m["floating_ip_id"].(string); safeFIPID(id) {
+			out["floating_ip_id"] = id
+			untrustedOut = append(untrustedOut, "floating_ip_id")
+		}
+		if ip, _ := m["floating_ip"].(string); safeFIPAddr(ip) {
+			out["floating_ip"] = ip
+			untrustedOut = append(untrustedOut, "floating_ip")
+		}
+		if len(untrustedOut) > 0 {
+			out["_untrusted"] = untrustedOut
+		}
+	}
+	// Keep evo's structured refusal cause (e.g. quota) while dropping platform
+	// free-text. On an unknown outcome (such as HTTP 408 or 5xx), never carry
+	// a definite-refusal cause.
+	if !unknown {
+		if d, _ := m["details"].(map[string]any); d != nil && d["cause"] != nil {
+			out["details"] = map[string]any{"cause": d["cause"]}
+		}
+	}
+	hint, _ := out["hint"].(string)
+	switch {
+	case status == http.StatusRequestTimeout:
+		// 408 has an unknown outcome (intent.OutcomeUnknown == true): the
+		// service may have applied the write (for example, added a secret
+		// version or created a VM). Never leave an empty hint, a
+		// "see message above" hint, or a definite-refusal quota hint; keep
+		// specific unknown-outcome hints (such as pgCreateOfExisting).
+		if hint == "" || provision.IsRejectedSeeMessageHint(hint) || isQuotaHint(hint) {
+			out["hint"] = hiddenTimeoutHint()
+		}
+	case unknown:
+		// 5xx or a lost answer also has an unknown outcome: keep specific
+		// domain hints (such as pgCreateOfExisting), replace empty or
+		// definite-refusal hints with a generic unknown-outcome hint.
+		if hint == "" || provision.IsRejectedSeeMessageHint(hint) || isQuotaHint(hint) {
+			out["hint"] = hiddenUnknownHint()
+		}
+	case status == http.StatusTooManyRequests:
+		// 429 is a temporary rate limit: never apply the "rejected,
+		// do not repeat without changing parameters" hint. Drop a
+		// "see message above" hint if an upstream adapter attached one
+		// because the service message is hidden.
+		if provision.IsRejectedSeeMessageHint(hint) {
+			delete(out, "hint")
+		}
+	case provision.IsRejectedSeeMessageHint(hint) || (hint == "" && isHiddenClientRejection(status)):
+		out["hint"] = hiddenRefusalHint(status)
 	}
 	if c := callerOf(ctx); c != nil && c.Err != nil {
 		hint, _ := out["hint"].(string)
 		c.Err = clierrors.New(reason, msg, hint)
 	}
 	return toJSON(out)
+}
+
+// isHiddenClientRejection reports an HTTP 4xx status that is a definite
+// rejection of request parameters or resource state rather than an unknown
+// outcome (408 Request Timeout) or a temporary rate limit (429 Too Many
+// Requests).
+func isHiddenClientRejection(status int) bool {
+	return intent.DefiniteRefusal(status) && status != http.StatusTooManyRequests
+}
+
+// isQuotaHint reports an exact quota-refusal hint (quotaHint) claiming that
+// repeating the call will fail the same way. Exact matching ensures a cloud
+// resource name embedded in another hint (e.g. pgCreateOfExisting) is never
+// misclassified as a quota hint.
+func isQuotaHint(hint string) bool {
+	return hint == quotaHintEN(false) || hint == quotaHintRU(false) ||
+		hint == quotaHintEN(true) || hint == quotaHintRU(true)
+}
+
+func hiddenTimeoutHint() string {
+	return i18n.T(
+		"Request timed out (HTTP 408) and the outcome is unknown; the service's details are hidden because the call carried a secret. Check the actual result before retrying to avoid duplicates.",
+		"Истекло время ожидания запроса (HTTP 408), исход операции неизвестен; детали ответа сервиса скрыты, так как вызов нёс секрет. Проверьте фактический результат перед повтором, чтобы избежать дублей.")
+}
+
+func hiddenUnknownHint() string {
+	return i18n.T(
+		"The outcome is unknown; the service's details are hidden because the call carried a secret. Check the actual result before retrying to avoid duplicates.",
+		"Исход операции неизвестен; детали ответа сервиса скрыты, так как вызов нёс секрет. Проверьте фактический результат перед повтором, чтобы избежать дублей.")
+}
+
+func safeFIPID(id string) bool {
+	if len(id) == 0 || len(id) > 128 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func safeFIPAddr(ip string) bool {
+	if ip == "" {
+		return false
+	}
+	_, err := netip.ParseAddr(ip)
+	return err == nil
+}
+
+func hiddenRefusalHint(status int) string {
+	if isHiddenClientRejection(status) {
+		return i18n.T(
+			"Cloud.ru rejected the request; the service's details are hidden because the call carried a secret. Do not repeat the same call unchanged: check the request parameters and resource state, or inspect the error in the Cloud.ru console.",
+			"Cloud.ru отклонил запрос; детали ответа сервиса скрыты, так как вызов нёс секрет. Не повторяйте тот же вызов без изменений: проверьте параметры запроса и состояние ресурсов или посмотрите ошибку в консоли Cloud.ru.")
+	}
+	return i18n.T(
+		"The service's details are hidden because the call carried a secret. Do not repeat the same call unchanged: check the request parameters and resource state, or inspect the error in the Cloud.ru console.",
+		"Детали ответа сервиса скрыты, так как вызов нёс секрет. Не повторяйте тот же вызов без изменений: проверьте параметры запроса и состояние ресурсов или посмотрите ошибку в консоли Cloud.ru.")
 }
 
 // publicFields is obj with the keys of keys only: an object or a list of

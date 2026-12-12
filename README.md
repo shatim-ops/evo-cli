@@ -103,6 +103,8 @@ Artifact Registry и Container Apps. Только чтение — биллин�
   а `evo ca delete --wait` — до 2 минут. Если получен `deleting`, проверяйте
   приложение через `ca_get` с `next_args` или `evo ca get <имя>` до `NOT_FOUND`.
 
+**При переходе на 1.10.** В MCP (stdio и HTTP) прямое подтверждение `destroy` с `confirmed=true` по `name` без `vm_id` для существующей ВМ отклоняется с `USAGE`: запрашивайте превью и передавайте `vm_id` (`target.id` из превью); CLI `evo tools call destroy --yes` переносит `vm_id` автоматически. Подтверждение MCP `deploy` с `confirmed=true` (включая новый процесс, перезапуск сервера и продолжения незавершённого развёртывания из `logs`/`verify`) требует одноразовый `preview_token` из последнего превью `confirmation_required` (или из `next_args` ответа `status: deploying`); без актуального `preview_token` возвращается свежее превью без изменений в облаке.
+
 **При переходе на 1.9.1.** Если ответ API Redis или Kafka оборвался, содержит неверный токен продолжения или `null` вместо страницы, массива `clusters` либо его элемента, команды `evo redis list` и `evo kafka list` завершаются с кодом 5 (`API_ERROR`). Проверяйте код выхода, в MCP — `result.isError`. Та же ошибка останавливает `evo redis create` и `evo kafka create` при проверке имени и вызовы MCP с `--allow-project`, которым нужен список для проверки проекта кластера. Для PostgreSQL повреждённая или неполная страница также даёт `API_ERROR` в `evo pg list` и останавливает `evo pg create` до создания кластера.
 
 Если для `evo deploy plan` образ указан явно, ошибка чтения каталога проекта теперь передаётся в CLI и MCP. При тайм-ауте можно повторить чтение. При `AUTH_FAILED` с `access_denied: true` проверьте права и сохраните выбранный образ.

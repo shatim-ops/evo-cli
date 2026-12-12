@@ -790,7 +790,11 @@ func (c *faultCloud) GetFloatingIP(_ context.Context, id string) (*provision.Flo
 			if c.fipDown {
 				st = "down"
 			}
-			return &provision.FloatingIP{ID: f.ID, Name: f.Name, Description: f.Description, IPAddress: f.IP, State: st}, nil
+			fip := &provision.FloatingIP{ID: f.ID, Name: f.Name, Description: f.Description, IPAddress: f.IP, State: st}
+			if f.VMID != "" {
+				fip.VM = json.RawMessage(`{"id":` + strconv.Quote(f.VMID) + `}`)
+			}
+			return fip, nil
 		}
 	}
 	return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
@@ -850,7 +854,7 @@ func (c *faultCloud) DeleteFloatingIP(ctx context.Context, id, _ string) error {
 	return clerrors.New(clerrors.CodeVMNotFound, "gone", "")
 }
 
-func (c *faultCloud) AttachFloatingIP(ctx context.Context, fipID, _, _, _ string) (*provision.FloatingIP, error) {
+func (c *faultCloud) AttachFloatingIP(ctx context.Context, fipID, _, ifaceID, _ string) (*provision.FloatingIP, error) {
 	// The write goes out, as the client of evo counts it
 	// (httpretry.CountWrites).
 	if err := httpretry.NoteWrite(ctx); err != nil {
@@ -870,7 +874,23 @@ func (c *faultCloud) AttachFloatingIP(ctx context.Context, fipID, _, _, _ string
 				return nil, notNow("changed")
 			}
 			c.fips[i].State = "in_use"
-			return &provision.FloatingIP{ID: c.fips[i].ID, Name: c.fips[i].Name, IPAddress: c.fips[i].IP, State: "in_use"}, nil
+			res := &provision.FloatingIP{ID: c.fips[i].ID, Name: c.fips[i].Name, IPAddress: c.fips[i].IP, State: "in_use"}
+			if ifaceID != "" {
+				res.Interface = json.RawMessage(`{"id":` + strconv.Quote(ifaceID) + `}`)
+			}
+			if c.fips[i].VMID != "" {
+				res.VM = json.RawMessage(`{"id":` + strconv.Quote(c.fips[i].VMID) + `}`)
+			} else {
+				for j := range c.vms {
+					if !c.vms[j].gone && c.vms[j].FIPID == "" {
+						c.vms[j].FIPID = fipID
+						c.fips[i].VMID = c.vms[j].ID
+						res.VM = json.RawMessage(`{"id":` + strconv.Quote(c.vms[j].ID) + `}`)
+						break
+					}
+				}
+			}
+			return res, nil
 		}
 	}
 	return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")

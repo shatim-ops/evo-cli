@@ -20,16 +20,24 @@ package tools
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -124,6 +132,512 @@ type Registry struct {
 	stateDirOf string
 
 	pending PendingNotice
+
+	// destroyPins remembers the VM UUID shown in a destroy-by-name preview
+	// for (projectID, name) so a subsequent confirmed destroy by name is
+	// refused with USAGE and required to pass vm_id instead.
+	destroyPinMu sync.Mutex
+	destroyPins  map[destroyPinKey]string
+
+	// deployPins and deployTokens remember the approved project, action
+	// (create/update), target VM/attempt identity, planned VM name, compose
+	// hash and side-effect parameters shown in a deploy preview (or deploying
+	// continuation) bound to a one-use preview_token per (session scope,
+	// state directory, project, compose file) so overlapping previews, stateless
+	// HTTP clients, restarts, and stale retries cannot execute another preview.
+	deployPinMu  sync.Mutex
+	deployPins   map[deployPinKey]deployPinEntry
+	deployTokens map[string]deployPreviewTokenEntry
+	instanceID   string
+}
+
+var (
+	registryInstanceSeq atomic.Uint64
+	deployPinDiskMu     sync.Mutex
+)
+
+const deployPreviewTokenTTL = 30 * time.Minute
+
+type deployPinKey struct {
+	scope       string
+	stateDir    string
+	projectID   string
+	composeFile string
+}
+
+type deployPinEntry struct {
+	token        string
+	target       engine.DeployTarget
+	ambiguous    bool
+	requireToken bool
+}
+
+type deployPreviewTokenEntry struct {
+	key     deployPinKey
+	target  engine.DeployTarget
+	expires time.Time
+}
+
+type persistedDeployPin struct {
+	InstanceID string              `json:"instance_id"`
+	Target     engine.DeployTarget `json:"target"`
+	Ambiguous  bool                `json:"ambiguous,omitempty"`
+	At         time.Time           `json:"at"`
+}
+
+type deployPinDiskStatus int
+
+const (
+	deployPinDiskMissing deployPinDiskStatus = iota
+	deployPinDiskFound
+	deployPinDiskCorrupt
+)
+
+type deployScopeKey struct{}
+
+// WithDeployScope associates a transport session scope (such as an HTTP
+// session ID or stdio session) with deploy preview consent pins so overlapping
+// sessions sharing one state directory cannot overwrite each other's preview.
+func WithDeployScope(ctx context.Context, scope string) context.Context {
+	return context.WithValue(ctx, deployScopeKey{}, scope)
+}
+
+func deployScope(ctx context.Context) string {
+	if v, _ := ctx.Value(deployScopeKey{}).(string); v != "" {
+		return v
+	}
+	if c := callerOf(ctx); c != nil {
+		return fmt.Sprintf("cli:%p", c)
+	}
+	return ""
+}
+
+func isCLIDeployScope(scope string) bool {
+	return strings.HasPrefix(scope, "cli:")
+}
+
+func (r *Registry) deployPinKey(ctx context.Context, args map[string]any, eng *engine.Engine) deployPinKey {
+	proj := firstNonEmptyStr(stringArg(args, "project_id"), eng.Config.ProjectID, r.projectID(ctx))
+	return makeDeployPinKey(ctx, eng.StateDir, proj, eng.Config.ComposeFile)
+}
+
+func makeDeployPinKey(ctx context.Context, stateDir, projectID, composeFile string) deployPinKey {
+	cf := composeFile
+	if cf != "" {
+		if abs, err := filepath.Abs(cf); err == nil {
+			cf = abs
+		}
+		cf = filepath.Clean(cf)
+	}
+	return deployPinKey{
+		scope:       deployScope(ctx),
+		stateDir:    filepath.Clean(stateDir),
+		projectID:   projectscope.Canonical(projectID),
+		composeFile: cf,
+	}
+}
+
+func (k deployPinKey) diskKey() string {
+	return k.stateDir + "\x00" + k.projectID + "\x00" + k.composeFile
+}
+
+func deployPinDiskLocation(stateDir string) (dir, name string, corrupt bool) {
+	if stateDir == "" {
+		return "", "", false
+	}
+	base := os.TempDir()
+	if base == "" {
+		return "", "", true
+	}
+	dir = filepath.Join(base, fmt.Sprintf("evo-deploy-previews-%d", os.Getuid()))
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", "", true
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", "", true
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(stateDir)))
+	return dir, hex.EncodeToString(sum[:16]) + ".json", false
+}
+
+func (r *Registry) ensureInstanceIDLocked() string {
+	if r.instanceID == "" {
+		r.instanceID = fmt.Sprintf("%d-%d", os.Getpid(), registryInstanceSeq.Add(1))
+	}
+	return r.instanceID
+}
+
+func newDeployPreviewToken() (string, error) {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(nonce[:]), nil
+}
+
+func (r *Registry) pruneExpiredDeployTokensLocked(now time.Time) {
+	for tok, entry := range r.deployTokens {
+		if !entry.expires.After(now) {
+			delete(r.deployTokens, tok)
+		}
+	}
+}
+
+func (r *Registry) hasOtherTokensForDiskKeyLocked(diskKey string) bool {
+	for _, entry := range r.deployTokens {
+		if !isCLIDeployScope(entry.key.scope) && entry.key.diskKey() == diskKey {
+			return true
+		}
+	}
+	return false
+}
+
+// issueDeployPreview mints a cryptographically random one-use preview_token
+// bound to key and target, records it in memory, and persists a restart-marker
+// on disk (failing closed if the cache write fails).
+func (r *Registry) issueDeployPreview(key deployPinKey, target engine.DeployTarget, requireToken bool) (string, error) {
+	token, err := newDeployPreviewToken()
+	if err != nil {
+		return "", err
+	}
+	now := time.Now().UTC()
+	r.deployPinMu.Lock()
+	if r.deployPins == nil {
+		r.deployPins = make(map[deployPinKey]deployPinEntry)
+	}
+	if r.deployTokens == nil {
+		r.deployTokens = make(map[string]deployPreviewTokenEntry)
+	}
+	r.pruneExpiredDeployTokensLocked(now)
+	entry := deployPinEntry{
+		token:        token,
+		target:       target,
+		requireToken: requireToken || key.scope != "",
+	}
+	if prev, ok := r.deployPins[key]; ok {
+		entry.requireToken = true
+		if prev.ambiguous || prev.target != target {
+			entry.ambiguous = true
+		}
+	}
+	r.deployTokens[token] = deployPreviewTokenEntry{
+		key:     key,
+		target:  target,
+		expires: now.Add(deployPreviewTokenTTL),
+	}
+	r.deployPins[key] = entry
+	inst := r.ensureInstanceIDLocked()
+	r.deployPinMu.Unlock()
+
+	if !isCLIDeployScope(key.scope) {
+		if err := savePersistedDeployPin(key.stateDir, key.diskKey(), persistedDeployPin{
+			InstanceID: inst,
+			Target:     target,
+			Ambiguous:  entry.ambiguous,
+			At:         now,
+		}); err != nil {
+			r.deployPinMu.Lock()
+			delete(r.deployTokens, token)
+			if cur, ok := r.deployPins[key]; ok && cur.token == token {
+				delete(r.deployPins, key)
+			}
+			r.deployPinMu.Unlock()
+			return "", err
+		}
+	}
+	return token, nil
+}
+
+// redeemDeployPreview atomically consumes a one-use preview_token (or, only
+// for direct in-process calls without a transport scope, an unambiguous single
+// preview pin) and removes the persisted disk marker when no unconsumed
+// previews remain for that disk key. Any filesystem error fails closed.
+func (r *Registry) redeemDeployPreview(key deployPinKey, token string, hasComposeHash bool) (target *engine.DeployTarget, needFresh bool, fsErr error) {
+	now := time.Now().UTC()
+	if token != "" {
+		r.deployPinMu.Lock()
+		r.pruneExpiredDeployTokensLocked(now)
+		tokEntry, ok := r.deployTokens[token]
+		if ok {
+			delete(r.deployTokens, token)
+		}
+		if !ok || tokEntry.key != key {
+			if r.deployPins == nil {
+				r.deployPins = make(map[deployPinKey]deployPinEntry)
+			}
+			prev := r.deployPins[key]
+			prev.requireToken = true
+			r.deployPins[key] = prev
+			r.deployPinMu.Unlock()
+			return nil, true, nil
+		}
+		if cur, hasPin := r.deployPins[key]; hasPin && cur.token == token {
+			delete(r.deployPins, key)
+		}
+		keepDisk := r.hasOtherTokensForDiskKeyLocked(key.diskKey())
+		r.deployPinMu.Unlock()
+		if !isCLIDeployScope(key.scope) && !keepDisk {
+			if err := deletePersistedDeployPin(key.stateDir, key.diskKey()); err != nil {
+				return nil, false, err
+			}
+		}
+		cp := tokEntry.target
+		return &cp, false, nil
+	}
+
+	// Any transport-scoped call (MCP stdio, HTTP session, stateless HTTP, or
+	// CLI tools call) MUST present the one-use preview_token from its preview.
+	if key.scope != "" {
+		r.deployPinMu.Lock()
+		if r.deployPins == nil {
+			r.deployPins = make(map[deployPinKey]deployPinEntry)
+		}
+		prev := r.deployPins[key]
+		prev.requireToken = true
+		r.deployPins[key] = prev
+		r.deployPinMu.Unlock()
+		return nil, true, nil
+	}
+
+	// Direct unscoped in-process handler call without preview_token: fail
+	// closed if a prior preview is ambiguous, requires a token, came from a
+	// previous process, or has a corrupted disk cache or compose_hash.
+	r.deployPinMu.Lock()
+	r.pruneExpiredDeployTokensLocked(now)
+	entry, ok := r.deployPins[key]
+	if !ok {
+		r.deployPinMu.Unlock()
+		if r.hasRestartedOrCorruptDeployPin(key) || hasComposeHash {
+			return nil, true, nil
+		}
+		return nil, false, nil
+	}
+	if entry.token != "" {
+		delete(r.deployTokens, entry.token)
+	}
+	if entry.ambiguous || entry.requireToken {
+		r.deployPins[key] = deployPinEntry{ambiguous: true, requireToken: true}
+		r.deployPinMu.Unlock()
+		return nil, true, nil
+	}
+	delete(r.deployPins, key)
+	keepDisk := r.hasOtherTokensForDiskKeyLocked(key.diskKey())
+	r.deployPinMu.Unlock()
+	if !keepDisk {
+		if err := deletePersistedDeployPin(key.stateDir, key.diskKey()); err != nil {
+			return nil, false, err
+		}
+	}
+	cp := entry.target
+	return &cp, false, nil
+}
+
+// hasRestartedOrCorruptDeployPin reports whether a previous server/registry
+// instance showed an unconsumed deploy preview for this (stateDir, project,
+// composeFile), whether conflicting previews were recorded, or whether the
+// persisted preview cache is unreadable/corrupted (fail-closed).
+func (r *Registry) hasRestartedOrCorruptDeployPin(key deployPinKey) bool {
+	if isCLIDeployScope(key.scope) {
+		return false
+	}
+	r.deployPinMu.Lock()
+	inst := r.ensureInstanceIDLocked()
+	r.deployPinMu.Unlock()
+	p, status := loadPersistedDeployPin(key.stateDir, key.diskKey())
+	switch status {
+	case deployPinDiskCorrupt:
+		return true
+	case deployPinDiskFound:
+		return p.InstanceID != inst || p.Ambiguous
+	default:
+		return false
+	}
+}
+
+// ClearDeployScope removes all deploy preview pins and tokens associated with
+// scope (called when an HTTP session is closed or expires).
+func (r *Registry) ClearDeployScope(scope string) {
+	if scope == "" {
+		return
+	}
+	r.deployPinMu.Lock()
+	defer r.deployPinMu.Unlock()
+	for k := range r.deployPins {
+		if k.scope == scope {
+			delete(r.deployPins, k)
+		}
+	}
+	for tok, entry := range r.deployTokens {
+		if entry.key.scope == scope {
+			delete(r.deployTokens, tok)
+		}
+	}
+}
+
+func readPersistedDeployPinsLocked(path string) (map[string]persistedDeployPin, bool) {
+	data, err := config.ReadFileNoFollow(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]persistedDeployPin{}, false
+		}
+		return nil, true
+	}
+	var m map[string]persistedDeployPin
+	if json.Unmarshal(data, &m) != nil || m == nil {
+		return nil, true
+	}
+	return m, false
+}
+
+func writePersistedDeployPinsLocked(path string, m map[string]persistedDeployPin) error {
+	// Prune entries older than 7 days to keep the cache bounded.
+	cutoff := time.Now().UTC().Add(-7 * 24 * time.Hour)
+	for k, v := range m {
+		if !v.At.IsZero() && v.At.Before(cutoff) {
+			delete(m, k)
+		}
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	return config.WriteFileAtomic(path, data, 0o600)
+}
+
+func savePersistedDeployPin(stateDir, diskKey string, pin persistedDeployPin) error {
+	dir, name, corrupt := deployPinDiskLocation(stateDir)
+	if corrupt {
+		return errors.New(i18n.T("deploy preview cache location is invalid", "некорректное расположение кэша превью deploy"))
+	}
+	if dir == "" || name == "" {
+		return nil
+	}
+	path := filepath.Join(dir, name)
+	deployPinDiskMu.Lock()
+	defer deployPinDiskMu.Unlock()
+	m, readCorrupt := readPersistedDeployPinsLocked(path)
+	if readCorrupt {
+		m = map[string]persistedDeployPin{}
+	}
+	m[diskKey] = pin
+	return writePersistedDeployPinsLocked(path, m)
+}
+
+func loadPersistedDeployPin(stateDir, diskKey string) (persistedDeployPin, deployPinDiskStatus) {
+	dir, name, corrupt := deployPinDiskLocation(stateDir)
+	if corrupt {
+		return persistedDeployPin{}, deployPinDiskCorrupt
+	}
+	if dir == "" || name == "" {
+		return persistedDeployPin{}, deployPinDiskMissing
+	}
+	path := filepath.Join(dir, name)
+	deployPinDiskMu.Lock()
+	defer deployPinDiskMu.Unlock()
+	m, readCorrupt := readPersistedDeployPinsLocked(path)
+	if readCorrupt {
+		return persistedDeployPin{}, deployPinDiskCorrupt
+	}
+	p, ok := m[diskKey]
+	if !ok {
+		return persistedDeployPin{}, deployPinDiskMissing
+	}
+	return p, deployPinDiskFound
+}
+
+func deletePersistedDeployPin(stateDir, diskKey string) error {
+	dir, name, corrupt := deployPinDiskLocation(stateDir)
+	if corrupt {
+		return errors.New(i18n.T("deploy preview cache location is invalid", "некорректное расположение кэша превью deploy"))
+	}
+	if dir == "" || name == "" {
+		return nil
+	}
+	path := filepath.Join(dir, name)
+	deployPinDiskMu.Lock()
+	defer deployPinDiskMu.Unlock()
+	removeFile := func() error {
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		defer root.Close()
+		if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	m, readCorrupt := readPersistedDeployPinsLocked(path)
+	if readCorrupt {
+		return removeFile()
+	}
+	if _, ok := m[diskKey]; !ok {
+		return nil
+	}
+	delete(m, diskKey)
+	if len(m) == 0 {
+		return removeFile()
+	}
+	return writePersistedDeployPinsLocked(path, m)
+}
+
+type destroyPinKey struct {
+	project string
+	name    string
+}
+
+func (r *Registry) pinDestroyPreview(projectID, name, vmID string) {
+	if name == "" || vmID == "" {
+		return
+	}
+	r.destroyPinMu.Lock()
+	defer r.destroyPinMu.Unlock()
+	if r.destroyPins == nil {
+		r.destroyPins = make(map[destroyPinKey]string)
+	}
+	r.destroyPins[destroyPinKey{project: projectID, name: name}] = vmID
+}
+
+func (r *Registry) pinnedDestroyPreview(projectID, name string) (string, bool) {
+	if name == "" {
+		return "", false
+	}
+	r.destroyPinMu.Lock()
+	defer r.destroyPinMu.Unlock()
+	id, ok := r.destroyPins[destroyPinKey{project: projectID, name: name}]
+	return id, ok
+}
+
+func (r *Registry) clearDestroyPinByID(projectID, vmID string) {
+	if vmID == "" {
+		return
+	}
+	r.destroyPinMu.Lock()
+	defer r.destroyPinMu.Unlock()
+	for k, id := range r.destroyPins {
+		if k.project == projectID && id == vmID {
+			delete(r.destroyPins, k)
+		}
+	}
+}
+
+// WithRequireDestroyUUID marks a context (such as an MCP stdio or HTTP
+// server call) so confirmed destroy requests targeting a VM by name without
+// vm_id are always refused with USAGE, regardless of process restarts,
+// multiple clients, or earlier failed attempts.
+func WithRequireDestroyUUID(ctx context.Context) context.Context {
+	return context.WithValue(ctx, requireDestroyUUIDKey{}, true)
+}
+
+type requireDestroyUUIDKey struct{}
+
+func requireDestroyUUID(ctx context.Context) bool {
+	v, _ := ctx.Value(requireDestroyUUIDKey{}).(bool)
+	return v
 }
 
 // MCPCallBudget is how long a call of evo mcp may wait for the cloud before

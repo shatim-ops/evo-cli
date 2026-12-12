@@ -671,7 +671,8 @@ func (a *CloudRuAdapter) AttachFloatingIP(ctx context.Context, fipID, projectID,
 
 	var fip FloatingIP
 	if err := json.NewDecoder(resp.Body).Decode(&fip); err != nil {
-		// PUT may return 204/empty; treat decode failure as soft success.
+		// PUT may return 204/empty; return the minimal ID-only object so callers
+		// that require positive ownership verification perform a confirming GET.
 		return &FloatingIP{ID: fipID}, nil
 	}
 	return &fip, nil

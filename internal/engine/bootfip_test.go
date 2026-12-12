@@ -7,7 +7,9 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	stderrors "errors"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -65,7 +67,7 @@ func TestDeploy_FIPAttachedAtCreation(t *testing.T) {
 // A VM that was not created leaves no billed FIP behind.
 func TestDeploy_CreateVMFails_ReleasesBootFIP(t *testing.T) {
 	cloud := &mockCloudAPI{createVMFn: func(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
-		return nil, stderrors.New("422 quota")
+		return nil, &provision.StatusError{Status: 422, Body: "quota"}
 	}}
 	eng, dir := newTestEngine(t, cloud, newMockDeployer())
 
@@ -87,7 +89,12 @@ func TestDeploy_BootFIPFails_AttachesAfterBoot(t *testing.T) {
 		if calls.record(req) == 1 {
 			return nil, clerrors.Wrap(clerrors.CodeAPIError, "bad request", "", &provision.StatusError{Status: 400, Body: "bad"})
 		}
-		return &provision.FloatingIP{ID: "fip-late", IPAddress: "203.0.113.8", State: "in_use"}, nil
+		return &provision.FloatingIP{
+			ID:        "fip-late",
+			IPAddress: "203.0.113.8",
+			State:     "in_use",
+			Interface: json.RawMessage(`{"id":` + strconv.Quote(req.InterfaceID) + `}`),
+		}, nil
 	}}
 	var out bytes.Buffer
 	eng, dir := newTestEngine(t, cloud, newMockDeployer())
@@ -120,7 +127,7 @@ func TestDeploy_CreateVMFailsButVMExists_Recorded(t *testing.T) {
 		},
 	}
 	cloud.listVMsInProjectFn = func(context.Context, string) ([]*provision.VM, error) {
-		return []*provision.VM{{ID: "vm-lost", Name: cloud.createReq.Name, CreatedAt: time.Now()}}, nil
+		return []*provision.VM{{ID: "vm-lost", Name: cloud.createReq.Name, CreatedAt: time.Now(), CreationDescription: cloud.createReq.Description}}, nil
 	}
 	eng, dir := newTestEngine(t, cloud, newMockDeployer())
 

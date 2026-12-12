@@ -7,8 +7,10 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"net"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -52,7 +54,11 @@ func countFIPCreates(cloud *mockCloudAPI) *int {
 	n := 0
 	cloud.createFloatingIPFn = func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 		n++
-		return &provision.FloatingIP{ID: "fip-new", Name: req.Name, IPAddress: "203.0.113.9", State: "in_use"}, nil
+		fip := &provision.FloatingIP{ID: "fip-new", Name: req.Name, IPAddress: "203.0.113.9", State: "in_use"}
+		if req.InterfaceID != "" {
+			fip.Interface = json.RawMessage(`{"id":` + strconv.Quote(req.InterfaceID) + `}`)
+		}
+		return fip, nil
 	}
 	return &n
 }

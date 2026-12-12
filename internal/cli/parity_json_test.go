@@ -158,15 +158,20 @@ var jsonAliasCompat = map[string]jsonCompat{
 			"как с v1.0, у инструмента API_UNREACHABLE (тот же код 1): вопрос владельцу",
 		check: func(cmdOut, _, text string) string {
 			var tool struct {
-				Checks []tools.DoctorCheck `json:"checks"`
-				OK     bool                `json:"ok"`
+				Checks         []tools.DoctorCheck `json:"checks"`
+				OK             bool                `json:"ok"`
+				AccessFileNote string              `json:"access_file_note,omitempty"`
 			}
 			if err := json.Unmarshal([]byte(text), &tool); err != nil {
 				return "the tool's answer is not doctor's"
 			}
 			// The CLI's part is the same on this machine; the probes take
 			// their own time in each run.
-			want := sameVolatile(toJSONText(map[string]any{"checks": doctorLocal(tool.Checks), "ok": tool.OK}))
+			wantObj := map[string]any{"checks": doctorLocal(tool.Checks), "ok": tool.OK}
+			if tool.AccessFileNote != "" {
+				wantObj["access_file_note"] = tool.AccessFileNote
+			}
+			want := sameVolatile(toJSONText(wantObj))
 			if got := sameVolatile(cmdOut); !reflect.DeepEqual(parseObject(got), parseObject(want)) {
 				return "not the tool's checks with the CLI's around them: " + jsonDiff(got, want)
 			}
@@ -386,6 +391,8 @@ var (
 	// deployKey: the preview of deploy_apply (FB180-7); its comment is
 	// quoted, and the quotes escaped once more inside a JSON string.
 	deployKey = regexp.MustCompile(`SHA256:[A-Za-z0-9+/]+(( \\?"[^"\\]*\\?")? \((the agent's deploy key of evo|ключ развёртывания evo для агента)\))`)
+	// deployPreviewTokenRe: the one-use random token issued on each deploy preview.
+	deployPreviewTokenRe = regexp.MustCompile(`"preview_token":\s*"[0-9a-f]{32}"`)
 )
 
 // sameVolatile reads the ids and the times each call makes anew as one.
@@ -403,6 +410,7 @@ func sameVolatile(s string) string {
 	s = stamp.ReplaceAllString(s, "<time>")
 	s = planName.ReplaceAllString(s, "-<minute>")
 	s = deployKey.ReplaceAllString(s, "SHA256:<deploy key>$1")
+	s = deployPreviewTokenRe.ReplaceAllString(s, `"preview_token": "<token>"`)
 	s = failedReads.ReplaceAllString(s, `"failed_reads": "<n>"`)
 	return latency.ReplaceAllString(s, "reachable (<latency>)")
 }

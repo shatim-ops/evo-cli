@@ -68,6 +68,10 @@ func composeUnknown(rec *state.DeploymentRecord, file string) string {
 }
 
 func (e *Engine) composeCheck(rec *state.DeploymentRecord, file string) (string, error) {
+	return e.composeCheckTarget(rec, file, false)
+}
+
+func (e *Engine) composeCheckTarget(rec *state.DeploymentRecord, file string, fromPendingAttempt bool) (string, error) {
 	if err := composeRefusal(rec, file); err != nil {
 		if e.DeploymentView != nil {
 			return "", clerrors.New(clerrors.CodeUsage,
@@ -76,11 +80,29 @@ func (e *Engine) composeCheck(rec *state.DeploymentRecord, file string) (string,
 		}
 		return "", err
 	}
-	if e.DeploymentView != nil && rec != nil && rec.ComposePath == "" {
-		return i18n.T("The deployment does not record its Compose file. This deploy will send the selected file to its VM.",
-			"У развёртывания не записан Compose-файл. Deploy отправит выбранный файл на его ВМ."), nil
+	if rec != nil && rec.ComposePath == "" {
+		if fromPendingAttempt {
+			if e.DeploymentView != nil {
+				return i18n.T("The pending deploy receipt does not record its original Compose file. Confirm that the selected file is the intended project before deploying to this VM.",
+					"В квитанции незавершённого deploy не записан исходный Compose-файл. Убедитесь, что выбран нужный проект, прежде чем разворачивать его на этой ВМ."), nil
+			}
+			return i18n.Tf("pending deploy receipt for VM %q does not record its original compose file: verify that %s is the intended project before confirming",
+				"квитанция незавершённого deploy для ВМ %q не записала исходный compose-файл: убедитесь перед подтверждением, что %s — нужный проект",
+				rec.ID, composePath(file)), nil
+		}
+		if e.DeploymentView != nil {
+			return i18n.T("The deployment does not record its Compose file. This deploy will send the selected file to its VM.",
+				"У развёртывания не записан Compose-файл. Deploy отправит выбранный файл на его ВМ."), nil
+		}
+		return composeUnknown(rec, file), nil
 	}
-	return composeUnknown(rec, file), nil
+	return "", nil
+}
+
+// ComposeCheckFor runs the D62 compose-file check against a specific deployment
+// record (including one reconstructed from a pending deploy attempt receipt).
+func (e *Engine) ComposeCheckFor(rec *state.DeploymentRecord, fromPendingAttempt bool) (string, error) {
+	return e.composeCheckTarget(rec, e.Config.ComposeFile, fromPendingAttempt)
 }
 
 func (e *Engine) parseCompose(file string) (*compose.Project, error) {

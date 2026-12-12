@@ -35,7 +35,7 @@ func TestDeploy_AfterApplyCutInSSHIsNotUnchanged(t *testing.T) {
 			}
 			return nil
 		}
-		eng, dir = newTestEngine(t, &mockCloudAPI{}, dep)
+		eng, dir = newTestEngine(t, &mockCloudAPI{fipVM: map[string]string{"fip-1": "vm-1"}}, dep)
 		eng.Timings.SSHRetryInterval = time.Hour
 		opts := newDeployOpts(t, dir)
 		// The record deploy_apply leaves (tools.recordDeployment).

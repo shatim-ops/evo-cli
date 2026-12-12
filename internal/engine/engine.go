@@ -81,6 +81,25 @@ type Engine struct {
 	decided bool
 }
 
+// DeployTarget pins the approved deploy action, project, target identity,
+// compose hash, and side-effect parameters shown in the preview so Deploy can
+// re-verify them under state.Lock before any cloud write, SSH connect, or upload.
+type DeployTarget struct {
+	ProjectID   string
+	Action      string // "create" or "update"
+	VMID        string // approved VM UUID when Action == "update"
+	VMName      string // approved planned VM name when Action == "create"
+	Attempt     string // pending deployAttempt description when Action == "update" from a receipt
+	ComposeHash string // SHA-256 hash of the compose file shown at preview
+	Cidr        string // canonical port-rule source CIDR approved at preview (sgrules.Source)
+	Flavor      string // approved flavor for create
+	Region      string // approved region/zone for create
+	Image       string // approved image name for create
+	ImageID     string // approved image UUID for create
+	DiskSize    int    // approved boot disk size (GB) for create
+	Force       bool   // approved force-redeploy flag
+}
+
 // DeployResult identifies the VM this call created, updated or found unchanged.
 type DeployResult struct {
 	Record state.DeploymentRecord
@@ -90,14 +109,22 @@ type DeployResult struct {
 // DeployOptions holds parameters for the deploy command.
 type DeployOptions struct {
 	// Result receives the outcome selected under the state lock.
-	Result         *DeployResult
-	ComposeFile    string
-	Flavor         string // "auto" or explicit flavor name
-	Region         string
-	Force          bool // force redeploy even if hash unchanged
-	NonInteractive bool // never prompt; creating a VM then needs Yes
-	Yes            bool // consent to create the VM given in advance (--yes)
-	DryRun         bool // show what would be created and its cost, then stop
+	Result *DeployResult
+	// ExpectedTarget, when non-nil, is verified under state.Lock against the
+	// effective project, action (create/update), planned VM name, compose hash
+	// and target VM/attempt identity before any cloud write, SSH connect or upload.
+	ExpectedTarget *DeployTarget
+	// ExpectedComposeHash, when non-empty, is compared directly against the
+	// single Compose snapshot parsed for upload (R-38) before any cloud write,
+	// SSH connect or upload.
+	ExpectedComposeHash string
+	ComposeFile         string
+	Flavor              string // "auto" or explicit flavor name
+	Region              string
+	Force               bool // force redeploy even if hash unchanged
+	NonInteractive      bool // never prompt; creating a VM then needs Yes
+	Yes                 bool // consent to create the VM given in advance (--yes)
+	DryRun              bool // show what would be created and its cost, then stop
 	// Cidr is the source the rules of the ports deploy opens let in
 	// (sgrules.Source: 0.0.0.0/0 when empty, P5); rules already there
 	// stay as they are.

@@ -400,12 +400,15 @@ func keyRolesCheck(k keyFacts, projectID string) DoctorCheck {
 
 func (s *Registry) handleDoctor(ctx context.Context, _ map[string]any) (string, bool) {
 	c := callerOf(ctx)
-	checks := s.doctorChecks(ctx, c != nil && c.Verbose)
+	checks, hasAccessFile := s.doctorChecks(ctx, c != nil && c.Verbose)
 	if c != nil && c.Doctor != nil {
 		checks = c.Doctor(checks)
 	}
 	err := doctorVerdict(checks)
 	answer := map[string]any{"checks": checks, "ok": err == nil}
+	if hasAccessFile {
+		answer["access_file_note"] = doctorAccessFileNote()
+	}
 	if err != nil {
 		return failed(ctx, err, answer), true
 	}
@@ -414,11 +417,12 @@ func (s *Registry) handleDoctor(ctx context.Context, _ map[string]any) (string, 
 
 // doctorChecks are doctor's own checks: the configuration the next call
 // uses, the reachability of IAM and Compute, the key and what it sees.
-func (s *Registry) doctorChecks(ctx context.Context, verbose bool) []DoctorCheck {
+func (s *Registry) doctorChecks(ctx context.Context, verbose bool) ([]DoctorCheck, bool) {
 	// The configuration's warnings are checks here: the factory does not
 	// print them as well.
 	eng, active, err := s.diagnosticEngine(map[string]any{WarningsShown: true})
 	var checks []DoctorCheck
+	hasAccessFile := false
 	if err != nil || s.projectBound && active == "" {
 		detail := i18n.T("Ask the operator to check the configuration and select an allowed default project.", "Попросите оператора проверить настройки и выбрать разрешённый проект по умолчанию.")
 		if err != nil && !s.projectBound {
@@ -430,7 +434,9 @@ func (s *Registry) doctorChecks(ctx context.Context, verbose bool) []DoctorCheck
 	}
 	root, declared := s.stateDir()
 	if declared && (s.projectBound || err == nil) {
-		checks = append(checks, s.doctorRecords(ctx, root, eng, active)...)
+		recChecks, recAccess := s.doctorRecords(ctx, root, eng, active)
+		checks = append(checks, recChecks...)
+		hasAccessFile = hasAccessFile || recAccess
 	}
 	checks = append(checks,
 		s.probe(ctx, "IAM API", auth.IAMEndpoint, verbose),
@@ -479,7 +485,7 @@ func (s *Registry) doctorChecks(ctx context.Context, verbose bool) []DoctorCheck
 		}
 		checks = append(checks, keyRolesCheck(k, eng.Config.ProjectID), keyTermCheck(k))
 	}
-	return checks
+	return checks, hasAccessFile
 }
 
 // Diagnostic failures may wrap file, transport and profile errors originating
@@ -501,10 +507,25 @@ func (s *Registry) diagnosticError(err error) error {
 	return clierrors.New(reason, msg, hint)
 }
 
-func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine *engine.Engine, activeProject string) []DoctorCheck {
+func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine *engine.Engine, activeProject string) ([]DoctorCheck, bool) {
 	var checks []DoctorCheck
+	hasAccessFile := false
 	pending := s.pendingIntents(root)
 	vmIDs := s.doctorVMIDs(pending)
+	sf, sfErr := state.Read(state.DefaultPath(root))
+	var accessSnap *pendingAccessSnap
+	shownPaths := map[string]bool{}
+	activePendingPaths := map[string]bool{}
+	if sfErr == nil {
+		accessSnap = &pendingAccessSnap{sf: sf, shown: shownPaths}
+		if activeProject != "" && defaultEngine != nil {
+			for _, a := range sf.PendingVMAccess(activeProject, defaultEngine.Maker(), "") {
+				if a.Path != "" {
+					activePendingPaths[a.Path] = true
+				}
+			}
+		}
+	}
 	pendingCheck := func(status, detail string) DoctorCheck {
 		return DoctorCheck{Name: "pending operation", Status: status, Detail: detail, Untrusted: []string{"detail"}}
 	}
@@ -519,7 +540,8 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			var err error
 			eng, err = s.engineForRecord(in.ProjectID)
 			if err != nil {
-				checks = append(checks, pendingCheck(CheckWarn, s.pendingNote(in, nil)))
+				note, _ := s.pendingNote(in, nil)
+				checks = append(checks, pendingCheck(CheckWarn, note))
 				continue
 			}
 		}
@@ -529,19 +551,47 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		}
 		recordedID, recorded := vmIDs[pendingRecordID{in.Dir, in.ID}]
 		if recorded && recordedID == "" {
-			checks = append(checks, pendingCheck(CheckWarn, s.pendingNote(in, eng)+"; "+i18n.T(
+			var note string
+			var access bool
+			if accessSnap != nil {
+				note, access = s.pendingNote(in, eng, accessSnap)
+			} else {
+				note, _ = s.pendingNote(in, nil)
+			}
+			if access {
+				hasAccessFile = true
+			}
+			checks = append(checks, pendingCheck(CheckWarn, note+"; "+i18n.T(
 				"the journal could not establish a VM ID; the record remains open",
 				"не удалось проверить ID ВМ по журналу; запись остаётся открытой")))
 			continue
 		}
 		found, settled, id := s.checkPending(ctx, in, eng, recordedID)
 		if settled {
-			found += s.pendingAccessHint(in, eng)
+			if accessSnap != nil {
+				// Settled pending operations are CheckOK (closed). Receipts
+				// already queued for the active project's CheckWarn "VM access"
+				// check are emitted once there so the warning is preserved and
+				// the access path is never duplicated.
+				if ah := s.pendingAccessHintFrom(accessSnap.sf, in, eng, accessSnap.shown, activePendingPaths); ah != "" {
+					found += ah
+					hasAccessFile = true
+				}
+			}
 			intent.Close(in, settledOutcome(in, id))
 			checks = append(checks, pendingCheck(CheckOK, found))
 			continue
 		}
-		detail := s.pendingNote(in, eng)
+		var detail string
+		var access bool
+		if accessSnap != nil {
+			detail, access = s.pendingNote(in, eng, accessSnap)
+		} else {
+			detail, _ = s.pendingNote(in, nil)
+		}
+		if access {
+			hasAccessFile = true
+		}
 		if found != "" {
 			detail += "; " + found
 		}
@@ -555,10 +605,14 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		})
 	}
 	// A floating IP with an unanswered create may still be billed.
-	if sf, err := state.Read(state.DefaultPath(root)); err == nil {
-		if activeProject != "" {
+	if sfErr == nil {
+		if activeProject != "" && defaultEngine != nil {
 			for _, a := range sf.PendingVMAccess(activeProject, defaultEngine.Maker(), "") {
+				if shownPaths[a.Path] {
+					continue
+				}
 				checks = append(checks, DoctorCheck{Name: "VM access", Status: CheckWarn, Detail: s.provisionAccessNote(a)})
+				hasAccessFile = true
 			}
 		}
 		for _, m := range sf.LostFloatingIPs {
@@ -570,10 +624,33 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 					"floating IP %s для ВМ %s, запрошенный %s, не получил ответа облака и может тарифицироваться: проверьте 'evo vpc fips' по имени; следующий deploy этой ВМ возьмёт его, если он в списке; освобождать ли его ('evo vpc fip-release') — спросите человека",
 					m.Name, firstNonEmptyStr(m.VMID, m.VMName), m.RequestedAt.Local().Format("02.01.2006 15:04"))})
 		}
+		for _, a := range sf.AllPendingEngineDeployAttempts() {
+			if !s.admitRecordProject(a.ProjectID) {
+				continue
+			}
+			when := ""
+			if !a.StartedAt.IsZero() {
+				when = i18n.Tf(" (started %s)", " (запущена %s)", a.StartedAt.Local().Format("02.01.2006 15:04"))
+			}
+			fipPart := ""
+			if a.FloatingIPID != "" {
+				fipPart = i18n.Tf("; held floating IP %s (id %s) may still be billed",
+					"; удерживаемый floating IP %s (id %s) может тарифицироваться",
+					firstNonEmptyStr(a.FloatingIP, quoteCloud(a.FloatingIPID)), quoteCloud(a.FloatingIPID))
+			}
+			checks = append(checks, DoctorCheck{
+				Name:      "pending deploy attempt",
+				Status:    CheckWarn,
+				Untrusted: []string{"detail"},
+				Detail: i18n.Tf("deploy attempt %s for VM %s%s has an unknown outcome%s: check vm_list and list_floating_ips; if the VM exists, run deploy to adopt it; if the VM was never created, inspect with 'evo cleanup receipts' and close the receipt explicitly with 'evo cleanup resolve'",
+					"исход попытки deploy %s для ВМ %s%s неизвестен%s: проверьте 'evo vm list' и 'evo vpc fips'; если ВМ существует, повторите 'evo deploy', чтобы принять её; если ВМ не создалась, просмотрите квитанцию ('evo cleanup receipts') и закройте её явно через 'evo cleanup resolve'",
+					a.Description, quoteCloud(a.VMName), when, fipPart),
+			})
+		}
 	}
 	// A shared journal cannot attribute foreign files or retention statistics to a project.
 	if s.projectBound {
-		return append(checks, DoctorCheck{Name: "local journal", Status: CheckSkip, Detail: i18n.T("Ask the operator to inspect shared journal files on the server.", "Попросите оператора проверить общие файлы журнала на сервере.")})
+		return append(checks, DoctorCheck{Name: "local journal", Status: CheckSkip, Detail: i18n.T("Ask the operator to inspect shared journal files on the server.", "Попросите оператора проверить общие файлы журнала на сервере.")}), hasAccessFile
 	}
 	for _, dir := range intent.Dirs(root) {
 		for _, path := range intent.Foreign(dir) {
@@ -586,7 +663,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			checks = append(checks, c)
 		}
 	}
-	return checks
+	return checks, hasAccessFile
 }
 
 // The journal can hold the VM ID from the create response or a later

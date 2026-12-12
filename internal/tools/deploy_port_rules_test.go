@@ -275,9 +275,20 @@ func TestD82_D98_UpdatePreviewUsesCurrentSourceAndSkipsUnchanged(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	p := previewPortRules(t, r, map[string]any{"cidr": rec.Cidr})
-	if p.Status != "not_checked" || len(p.Rules) != 0 || p.Source != rec.Cidr || ruleReads(c) != before {
-		t.Fatalf("D82 unread compose: %+v", p)
+	// An unreadable compose file fails closed before any port-rule read or
+	// confirmation preview, and UpdatePortPreview still treats a nil compose as
+	// unchecked without reading rules from the cloud.
+	m, text, failed := callNamed(t, r, "deploy", map[string]any{"cidr": rec.Cidr})
+	if !failed || m["reason"] != "COMPOSE_NOT_FOUND" || m["port_rules"] != nil || m["preview_token"] != nil || ruleReads(c) != before {
+		t.Fatalf("D82 unread compose: %s reads %v", text, c.callLog())
+	}
+	eng, err := r.newEngine(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := eng.UpdatePortPreview(context.Background(), eng.DeployUpdateOf(false), rec.Cidr, false)
+	if err != nil || p == nil || p.Status != "not_checked" || len(p.Rules) != 0 || p.Source != rec.Cidr || ruleReads(c) != before {
+		t.Fatalf("D82 UpdatePortPreview unread compose: %+v err %v reads %v", p, err, c.callLog())
 	}
 }
 

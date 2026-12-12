@@ -140,6 +140,14 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 				rec.Zone = res.Region
 			}
 		}
+		if answerStatus(answer) == "confirmation_required" {
+			if n, counted := httpretry.Writes(ctx); !counted || n == 0 {
+				// Stopped at a re-preview before any cloud write: discard the
+				// intent without recording a creation or settling prior calls.
+				intent.Discard(rec)
+				return
+			}
+		}
 		if callerErr(ctx) != nil || answerOutcomeUnknown(answer) {
 			// No write went out — every client of evo counts its writes,
 			// and so do kubectl, helm and ssh (httpretry.NoteWrite): the
@@ -1047,7 +1055,8 @@ func (r *Registry) namedKept(ctx context.Context, name string, args map[string]a
 	var notes []string
 	for _, in := range same {
 		if (r.projectBound && in.DifferentMaker(eng.Maker(), makerFingerprint(eng))) || (!r.projectBound && in.Key.Other(eng.Maker())) {
-			notes = append(notes, r.pendingNote(in, eng))
+			note, _ := r.pendingNote(in, eng)
+			notes = append(notes, note)
 			if r.projectBound && own != nil {
 				if own.kept == nil {
 					own.kept = make(map[pendingRecordID]bool)
@@ -1257,7 +1266,8 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 			folded++
 			continue
 		}
-		notes = append(notes, r.pendingNote(in, engineFor(in)))
+		note, _ := r.pendingNote(in, engineFor(in))
+		notes = append(notes, note)
 	}
 	if folded > 0 {
 		// One text on both surfaces; over HTTP the server has no doctor
@@ -1305,23 +1315,34 @@ func (r *Registry) pendingIntents(root string) []intent.Intent {
 // directory, which comes with git clone as well as evo wrote it: each of
 // its strings goes into evo's sentence on one line and in quotes, as a
 // name from the cloud does (quoteCloud; FB180-2, R-67).
-func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note string) {
+func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pendingAccessSnap) (note string, hasAccess bool) {
 	var cur *state.Maker
 	if eng != nil {
 		cur = eng.Maker()
-		defer func() { note += r.pendingAccessHint(in, eng) }()
+		defer func() {
+			var ah string
+			if len(snap) > 0 && snap[0] != nil {
+				ah = r.pendingAccessHintFrom(snap[0].sf, in, eng, snap[0].shown)
+			} else {
+				ah = r.pendingAccessHint(in, eng)
+			}
+			if ah != "" {
+				note += ah
+				hasAccess = true
+			}
+		}()
 	}
 	started := in.StartedAt.Local().Format("02.01.2006 15:04")
 	if in.Note != "" {
 		if r.projectBound {
 			return i18n.Tf("An earlier call in project %s needs review. Ask the server operator to check its local record.",
-				"Прежний вызов в проекте %s требует проверки. Попросите оператора сервера проверить локальную запись.", quoteCloud(in.ProjectID))
+				"Прежний вызов в проекте %s требует проверки. Попросите оператора сервера проверить локальную запись.", quoteCloud(in.ProjectID)), false
 		}
 		// Its own words; the record stays until the person removes it:
 		// no list of a tool tells its outcome.
 		return i18n.Tf("%s, started %s (%s, pid %d); once checked, delete the record %s",
 			"%s, начат %s (%s, pid %d); после проверки удалите запись %s",
-			quoteCloud(in.Note), started, quoteCloud(in.Surface), in.PID, filepath.Join(in.Dir, in.ID+".json"))
+			quoteCloud(in.Note), started, quoteCloud(in.Surface), in.PID, filepath.Join(in.Dir, in.ID+".json")), false
 	}
 	where := ""
 	if in.ProjectID != "" {
@@ -1344,7 +1365,7 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note strin
 	if in.InFlight() {
 		return i18n.Tf("%s %s%s, started %s (%s, pid %d): the call has not returned yet, it is going on",
 			"%s %s%s, начат %s (%s, pid %d): вызов ещё не вернулся, он идёт",
-			tool, name, where, started, quoteCloud(in.Surface), in.PID)
+			tool, name, where, started, quoteCloud(in.Surface), in.PID), false
 	}
 	outcome := i18n.T("the cloud did not answer, the outcome is unknown", "облако не ответило, исход неизвестен")
 	if in.Tool == "ca_delete" {
@@ -1366,23 +1387,23 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note strin
 	if in.Held && same {
 		return i18n.Tf("%s %s%s, started %s (%s, pid %d): the call ended at its time limit and the operation was still going — the same %s on it goes on; the record stays while evo goes on with the operation, and closes when a call of %s ends it or stops waiting for it",
 			"%s %s%s, начат %s (%s, pid %d): вызов закончился на пределе времени, операция ещё шла — тот же %s на нём продолжит; запись остаётся, пока evo сам продолжает операцию, и закрывается, когда вызов %s её завершит или перестанет её ждать",
-			tool, name, where, started, quoteCloud(in.Surface), in.PID, tool, tool)
+			tool, name, where, started, quoteCloud(in.Surface), in.PID, tool, tool), false
 	}
 	// A record another key left: a call with this key does not settle it
 	// (intent.Settle), and this key may not see what that one changed.
 	if other {
 		return head + i18n.Tf(" — sent with another key (%s): a call with this key does not close the record; run evo doctor with that key",
-			" — отправлено другим ключом (%s): вызов этим ключом запись не закроет; запустите evo doctor с тем ключом", quoteCloud(in.Key.KeyID))
+			" — отправлено другим ключом (%s): вызов этим ключом запись не закроет; запустите evo doctor с тем ключом", quoteCloud(in.Key.KeyID)), false
 	}
 	if in.Tool == "ca_delete" {
 		return head + i18n.T(" — check the app by name with ca_get (evo ca get in the CLI)",
-			" — проверьте приложение по имени через ca_get (в CLI — evo ca get)")
+			" — проверьте приложение по имени через ca_get (в CLI — evo ca get)"), false
 	}
 	// Every call of the tool is one more change: the same call again does
 	// not settle the record, it changes the resource a second time.
 	if read := everySendIsAChange[in.Tool].read; read != "" {
 		return head + i18n.Tf(" — %s shows it; the same %s again is one more change, not a repeat: whether to send it is the person's decision",
-			" — его показывает %s; тот же %s ещё раз — это ещё одно изменение, а не повтор: слать ли его — решает человек", quoteCloud(read), tool)
+			" — его показывает %s; тот же %s ещё раз — это ещё одно изменение, а не повтор: слать ли его — решает человек", quoteCloud(read), tool), false
 	}
 	// A delete addressed by id is not looked up in the list of the call's
 	// project, which does not tell a deleted resource from one of another
@@ -1391,14 +1412,14 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note strin
 		if k.card == nil {
 			// No read by id closes it: doctor says the same and no more.
 			return head + i18n.Tf(" — evo has no read by id that tells a deleted %s from one of another project: check %s where it was — the same %s with the same arguments settles the record",
-				" — у evo нет чтения по id, которое отличит удалённый ресурс «%s» от ресурса другого проекта: проверьте %s там, где он был, — тот же %s с теми же аргументами закроет запись", k.what, quoteCloud(id), tool)
+				" — у evo нет чтения по id, которое отличит удалённый ресурс «%s» от ресурса другого проекта: проверьте %s там, где он был, — тот же %s с теми же аргументами закроет запись", k.what, quoteCloud(id), tool), false
 		}
-		return head + i18n.T(" — evo doctor checks it by id", " — evo doctor проверит по id")
+		return head + i18n.T(" — evo doctor checks it by id", " — evo doctor проверит по id"), false
 	}
 	// The same call is the same arguments (intent.Settle): another call
 	// of the tool on the resource leaves the record.
 	return head + i18n.Tf(" — check %s for %s; the same %s with the same arguments settles it",
-		" — проверьте %s по %s; тот же %s с теми же аргументами закроет запись", quoteCloud(r.listToolOf(in.Tool)), name, tool)
+		" — проверьте %s по %s; тот же %s с теми же аргументами закроет запись", quoteCloud(r.listToolOf(in.Tool)), name, tool), false
 }
 
 // noticeEngine uses the admitted record's project even if the default

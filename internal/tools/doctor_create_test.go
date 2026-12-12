@@ -64,7 +64,7 @@ func doctorCheckWithList(t *testing.T, r *Registry, list, reply string) DoctorCh
 	if err != nil {
 		t.Fatal(err)
 	}
-	checks := r.doctorRecords(t.Context(), eng.StateDir, eng, eng.Config.ProjectID)
+	checks, _ := r.doctorRecords(t.Context(), eng.StateDir, eng, eng.Config.ProjectID)
 	for _, check := range checks {
 		if check.Name == "pending operation" {
 			return check

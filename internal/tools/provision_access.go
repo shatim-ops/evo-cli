@@ -40,6 +40,7 @@ func (a provisionAccess) fields(out map[string]any) map[string]any {
 		out["password"] = a.password
 	} else if path := config.VMAccessPath(a.fileID); path != "" {
 		out["access_file"] = path
+		out["access_file_note"] = accessFileNote()
 	}
 	return out
 }
@@ -50,6 +51,11 @@ func (a provisionAccess) note() string {
 			" Пароль ВМ есть только в этом ответе (password): сохраните его сейчас — evo нигде его не хранит.")
 	}
 	return ""
+}
+
+func accessFileNote() string {
+	return i18n.T("The VM password is saved in the local file named in access_file (relative to the evo configuration directory): give this path to the person and do not read the file contents.",
+		"Пароль ВМ сохранён в локальном файле из поля access_file (относительно каталога настроек evo): передайте этот путь человеку и не читайте содержимое файла.")
 }
 
 type passwordDelivery int
@@ -149,7 +155,7 @@ func vmCreateError(err error, secret bool) error {
 	reason, _, _ := errReason(err, nil)
 	msg := i18n.T("the VM creation request failed", "не удалось выполнить запрос на создание ВМ")
 	if st := apiStatus(err); st != 0 {
-		status := &provision.StatusError{Status: st}
+		status := &provision.StatusError{Status: st, Quota: provision.QuotaCategory(err)}
 		return clierrors.Wrap(reason, fmt.Sprintf("%s (HTTP %d)", msg, st), uncodedHint(status, clierrors.CodeAPIError), status)
 	}
 	return clierrors.New(reason, msg, "")

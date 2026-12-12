@@ -68,7 +68,7 @@ func groupCard(group string, terminal bool, served func(string) bool, bound bool
 		// The other columns, the filters and the notes name tools of other
 		// groups (deleted with destroy, ids from image_list): a server of
 		// this group alone may lack them (FB19I-25).
-		missing = namesUnserved(r, served, append(append(rows, filters...), cardNotes[group]...))
+		missing = namesUnserved(r, served, append(append(rows, filters...), cardNotesFor(group, terminal)...))
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# evo: the `%s` group\n\n", group)
@@ -99,7 +99,7 @@ func groupCard(group string, terminal bool, served func(string) bool, bound bool
 		}
 		fmt.Fprintf(&b, "\nFilters of the lists%s: %s.\n", rule, strings.Join(filters, "; "))
 	}
-	if notes := cardNotes[group]; len(notes) > 0 {
+	if notes := cardNotesFor(group, terminal); len(notes) > 0 {
 		b.WriteString("\n## Notes\n\n- " + strings.Join(notes, "\n- ") + "\n")
 	}
 	return b.String(), true
@@ -134,7 +134,7 @@ var cardNotes = map[string][]string{
 	"vpc":  {"After an interrupted `vpc_route_create`, check the destination CIDR in `vpc_routes` for the original `vpc_id`. " + networkRetryCard},
 	"snat": {"After an interrupted `snat_create`, check the gateway name, Public sNAT type and zone ID with `snat_list`. " + networkRetryCard},
 	"vm": {
-		"Give the owner the relative `access_file` path when present. Over HTTP, supply the owner’s public SSH key in the image’s key field.",
+		"Give the owner the relative `access_file` path when present and do not read the password file. Over HTTP, supply the owner’s public SSH key in the image’s key field.",
 		"`provision` fills SSH key, VM name, login and password, refuses missing image/region or undeclared `image_metadata`, and opens `ports` in the zone's shared security group (omitted `cidr` opens to the whole internet; `destroy` deletes evo's rules).",
 		"`provision` `wait`: omitted returns `creating` after ~45 s over MCP and waits in CLI; `wait=false` returns `creating` at once; `wait=true` waits for VM start (may exceed the client's tool timeout).",
 		"`vm_get` returns the VM’s reported flavor ID and name. By UUID, light=true takes one VM read on an unrestricted server. Consult not_checked for skipped network details.",
@@ -142,7 +142,7 @@ var cardNotes = map[string][]string{
 	"disk": {
 		"`disk_get` takes a disk_id UUID. It reads one disk card, after checking project membership on a restricted server. Missing facts appear in not_checked. A reported false flag and an empty vms list are known values.",
 	},
-	"stack": {"`access_files` lists local VM access files by step. Give these paths to the owner. Poll `stack_status` with the same job ID to recover them."},
+	"stack": {"`access_files` lists local VM access files by step. Give these paths to the owner and do not read the password files. Poll `stack_status` with the same job ID to recover them."},
 	"auth": {
 		"`history` outcomes: created, deleted, already_deleted, changed, error, unknown, found, not_found. `retired_through`, when set, is the last day pruned (90 days, 64 MB): of it and before only what is live is kept.",
 		"`history` with `check` writes nothing. `would_close`: a read by id with the call's key answers «not found» — removed, or this key no longer sees it. For PostgreSQL and Redis, a matching cluster in ERASED or DELETED is omitted from `live`; `checked.gone` counts the reads that found that state. `check_result: cleanup_unconfirmed` keeps a partial destroy in `live`: a floating IP may still be billed or a port rule may still be open. Check the floating IP and rules listed in the destroy result for that VM. Follow its cleanup hint with the person's approval. If a local receipt is required, ask the person to check it in the original state directory. Other values: `there`, `read_failed` (403, 429, 5xx: not checked), `other_key` (check with that key), `no_key`, `no_read_by_id` (read it with the tool of `check`), `not_by_id` (an outcome not known: read by the name), `no_project`, `in_parent`, `too_new` (made under 10 minutes ago), `later_line`, `over_budget` (call again).",
@@ -156,7 +156,7 @@ var cardNotes = map[string][]string{
 		"`deploy` refuses the compose file of another deployment of its directory; the VM is `evo-<project_name>`: the project name of evo's configuration, else the directory's name.",
 		"One `deploy` at a time in a directory: another answers `STATE_LOCKED`; wait for the first.",
 		"The defaults of `deploy_plan` (flavor, zone, image) come from evo's configuration; the plan names what it picked (`auto` sizes by `cpu`/`ram_gb`/`disk_gb`, `manual` takes `flavor`/`zone`/`image`/`disk_type`). With `compose_file`, Astra, Alt and RED OS are refused; required `image_metadata` from `image_get` must be supplied. Opening `ports` without `cidr` opens them to the whole internet in the zone's shared security group.",
-		"For `deploy_apply`, give the owner the relative `access_file` path when present. Over HTTP, supply the owner’s public SSH key in `deploy_plan` (`ssh_key` or an image public-key metadata field). `wait=false` returns `creating` at once; `wait=true` waits for VM start (may exceed the client's tool timeout).",
+		"For `deploy_apply`, give the owner the relative `access_file` path when present and do not read the password file. Over HTTP, supply the owner’s public SSH key in `deploy_plan` (`ssh_key` or an image public-key metadata field). `wait=false` returns `creating` at once; `wait=true` waits for VM start (may exceed the client's tool timeout).",
 		"`destroy` answers status `partial` (an error) when Cloud.ru accepted the deletion but did not confirm it, and over MCP `deleting` with `next_tool` when it still runs at ~45 s.",
 	},
 	"image": {
@@ -181,6 +181,30 @@ var cardNotes = map[string][]string{
 		"A cluster in FAILED cannot be deleted through the API: the answer is an error with `resource_status` and a hint (the console, Cloud.ru support), not a success; a repeat changes nothing.",
 		"`pg_backups` of a deleted cluster answers an error.",
 	},
+}
+
+// Surface-specific notes avoid pointing MCP clients to terminal commands
+// while keeping CLI cards explicit about local-only verification commands.
+var terminalCardNotes = map[string][]string{
+	"deploy": {
+		"`status` reports only the local deployment record and live VM state, not whether the deployed Compose app answers HTTP requests. To verify HTTP/TCP responses, run the local-only `evo verify` command or probe the VM's public IP and exposed ports from the operator's machine.",
+	},
+}
+
+var mcpCardNotes = map[string][]string{
+	"deploy": {
+		"`status` reports only the local deployment record and live VM state, not whether the deployed Compose app answers HTTP requests. MCP has no HTTP probe tool (unlike the local verify command in the CLI): ask the person to verify HTTP responses from their machine against the VM's public IP and exposed ports.",
+	},
+}
+
+func cardNotesFor(group string, terminal bool) []string {
+	notes := append([]string(nil), cardNotes[group]...)
+	if terminal {
+		notes = append(notes, terminalCardNotes[group]...)
+	} else {
+		notes = append(notes, mcpCardNotes[group]...)
+	}
+	return notes
 }
 
 // cardDoes is what a tool does, as the declarations say it.

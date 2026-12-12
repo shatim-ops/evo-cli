@@ -15,7 +15,7 @@ import (
 func TestWithApprovalNote(t *testing.T) {
 	in := `{"status":"confirmation_required","message":"call again with confirmed=true","will_create":{"disk_gb":12345678901234567}}`
 	var got map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(withApprovalNote(in)), &got); err != nil {
+	if err := json.Unmarshal([]byte(withApprovalNoteFor("", nil, in)), &got); err != nil {
 		t.Fatal(err)
 	}
 	if string(got["approval"]) != mustJSON(t, approvalNote) {
@@ -31,8 +31,8 @@ func TestWithApprovalNote(t *testing.T) {
 		`not json "confirmation_required"`,
 		`{"status":"confirmation_required","approval":"own"}`,
 	} {
-		if out := withApprovalNote(keep); out != keep {
-			t.Errorf("withApprovalNote(%s) = %s, want it unchanged", keep, out)
+		if out := withApprovalNoteFor("", nil, keep); out != keep {
+			t.Errorf("withApprovalNoteFor(%s) = %s, want it unchanged", keep, out)
 		}
 	}
 }

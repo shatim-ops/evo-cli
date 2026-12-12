@@ -313,10 +313,17 @@ func TestNetworkWarnings_CLIMCPParity_D6_D13_D14(t *testing.T) {
 			i18n.SetLang(i18n.EN)
 			servers := parityServers(t)
 			call := func(tool string, args map[string]any) map[string]any {
+				var raw []byte
 				if transport == "stdio" {
-					return stdioDetails(t, servers.stdio, tool, args)
+					raw = stdioRaw(t, servers.stdio, tool, args)
+				} else {
+					raw = httpRaw(t, servers.http, tool, args)
 				}
-				return httpDetails(t, servers.http, tool, args)
+				ans, _ := roDecode(t, raw)
+				if ans.rpcErr != "" {
+					t.Fatalf("mcp-%s %s rpc error: %s", transport, tool, ans.rpcErr)
+				}
+				return parseObject(ans.text)
 			}
 
 			provReply := call("provision", map[string]any{
@@ -407,12 +414,24 @@ func TestNetworkWarnings_CLIMCPParity_D6_D13_D14(t *testing.T) {
 			withHostileDeployWorld(t, i18n.EN)
 			servers := parityServers(t)
 			call := func(tool string, args map[string]any) map[string]any {
+				var raw []byte
 				if transport == "stdio" {
-					return stdioDetails(t, servers.stdio, tool, args)
+					raw = stdioRaw(t, servers.stdio, tool, args)
+				} else {
+					raw = httpRaw(t, servers.http, tool, args)
 				}
-				return httpDetails(t, servers.http, tool, args)
+				ans, _ := roDecode(t, raw)
+				if ans.rpcErr != "" {
+					t.Fatalf("mcp-%s %s rpc error: %s", transport, tool, ans.rpcErr)
+				}
+				return parseObject(ans.text)
 			}
-			reply := call("deploy", map[string]any{"confirmed": true})
+			prev := call("deploy", map[string]any{})
+			tok, _ := prev["preview_token"].(string)
+			if prev["status"] != "confirmation_required" || tok == "" {
+				t.Fatalf("mcp-%s deploy preview = %v, want confirmation_required with preview_token", transport, prev)
+			}
+			reply := call("deploy", map[string]any{"confirmed": true, "preview_token": tok})
 			if reply["status"] != "ok" {
 				t.Fatalf("mcp-%s deploy failed: %v", transport, reply)
 			}

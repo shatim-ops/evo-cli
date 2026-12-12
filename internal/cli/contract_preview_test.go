@@ -637,6 +637,11 @@ func stdioRaw(t *testing.T, s *mcp.Server, name string, args map[string]any) []b
 
 func httpDetails(t *testing.T, ts *httptest.Server, name string, args map[string]any) map[string]any {
 	t.Helper()
+	return toolTextDetails(t, name+" http", httpRaw(t, ts, name, args))
+}
+
+func httpRaw(t *testing.T, ts *httptest.Server, name string, args map[string]any) []byte {
+	t.Helper()
 	flagJSON, flagDryRun, flagYes = false, false, false
 	body, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -655,7 +660,7 @@ func httpDetails(t *testing.T, ts *httptest.Server, name string, args map[string
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
-	return toolTextDetails(t, name+" http", raw)
+	return raw
 }
 
 func toolTextDetails(t *testing.T, name string, raw []byte) map[string]any {
@@ -692,6 +697,7 @@ func toolTextObject(raw []byte) (map[string]any, error) {
 		return nil, fmt.Errorf("tool text is not an object: %s", clipLine(resp.Result.Content[0].Text))
 	}
 	delete(obj, "approval")
+	delete(obj, "preview_token")
 	return obj, nil
 }
 

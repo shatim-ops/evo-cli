@@ -80,7 +80,6 @@ var unquotedCloudFlows = map[string]int{
 	"internal/cli/project.go|resolveProjectArg":                   1,
 	"internal/deployplan/apply.go|finishApply":                    1,
 	"internal/engine/create_preview.go|flavorNotFound":            1,
-	"internal/engine/deploy.go|Engine.Deploy":                     1,
 	"internal/engine/deploy.go|Engine.awaitCreated":               5,
 	"internal/engine/deploy.go|Engine.provisionVM":                12,
 	"internal/engine/deploy.go|Engine.settledBootFIP":             1,
@@ -105,7 +104,6 @@ var unquotedCloudFlows = map[string]int{
 	"internal/tools/tools.go|Registry.provisionVM":                9,
 	"internal/tools/tools.go|destroyDeleting":                     1,
 	"internal/tools/tools.go|destroyTargetPreview":                3,
-	"internal/tools/tools.go|fipLeftAnswer":                       1,
 	"internal/tools/tools_backup.go|Registry.planBackupCreate":    2,
 	"internal/tools/tools_backup.go|Registry.planBackupRestore":   1,
 	"internal/tools/tools_ca.go|Registry.planCaStartStop":         1,
@@ -141,9 +139,8 @@ var unquotedCloudFlows = map[string]int{
 // unquotedCloudFlowSteps are the steps of progress of unquotedCloudFlows.
 // The list only shrinks. Closes by 1.10.
 var unquotedCloudFlowSteps = map[string]int{
-	"internal/engine/deploy.go|Engine.recoverFloatingIP": 1,
-	"internal/engine/deploy.go|Engine.releaseBootFIP":    1,
-	"internal/engine/init.go|Engine.Init":                2,
+	"internal/engine/deploy.go|Engine.releaseBootFIP": 1,
+	"internal/engine/init.go|Engine.Init":             2,
 }
 
 // evoOwnValues are the values the detector takes for the cloud's by the

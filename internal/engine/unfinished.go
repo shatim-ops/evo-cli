@@ -15,6 +15,18 @@ import (
 // set up over SSH — Docker, the upload, compose up (deploying).
 var unfinishedStatuses = map[string]bool{"creating": true, "provisioned": true, "deploying": true}
 
+// preFirstSSHStatuses are statuses a deployment may hold before its first
+// confirmed SSH connection and persisted host-key fingerprint, including
+// historical ssh_timeout and ssh_auth_failed records written without
+// FloatingIPUnconfirmed.
+var preFirstSSHStatuses = map[string]bool{
+	"creating":        true,
+	"provisioned":     true,
+	"deploying":       true,
+	"ssh_timeout":     true,
+	"ssh_auth_failed": true,
+}
+
 // DeployUnfinishedError is the answer of logs and verify for a deployment
 // deploy has not finished (D76): the VM may not take the key yet, and the
 // service is not up by design, so neither SSH nor the probe says anything

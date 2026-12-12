@@ -56,6 +56,7 @@ var optionalLeftOut = map[string]string{
 	"sg_rule_create allow_internet_on_shared_group": "the word for a refusal (the internet on a shared group, D105), not a value the write takes: the preview says open_to_internet when it applies",
 	"sg_rule_delete allow_cut_ssh":                  "the word for a refusal (the last rule that lets SSH in), not a value the write takes: the preview says cuts_ssh when it applies",
 	"deploy compose_hash":                           "a check of the consent (R-38), not a value the write takes: another hash answers the preview",
+	"deploy preview_token":                          "one-use preview token from confirmation_required, not a value the write takes",
 	"deploy_apply vm_id":                            "the VM the step of a cut call goes on with (D102), not a value the write takes: a VM of another name is refused",
 	"provision vm_id":                               "the VM the step of a cut call goes on with (D102), not a value the write takes: a VM of another name is refused",
 	"provision image":                               "an alternative of image_id",
