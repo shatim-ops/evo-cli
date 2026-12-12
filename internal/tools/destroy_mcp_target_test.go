@@ -6,6 +6,7 @@ package tools
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -71,9 +72,19 @@ func TestDestroy_ConfirmedWithoutTargetOverMCPIsUsage(t *testing.T) {
 func TestDestroy_TargetGoneAtTheDeleteIsAlreadyDeleted(t *testing.T) {
 	cloud := &targetCloud{deleteErr: clerrors.New(clerrors.CodeVMNotFound, "resource not found", "")}
 	r, dir := targetRegistry(t, cloud)
-	m, text, isErr := callNamed(t, r, "destroy", map[string]any{"vm_id": "0000a1a1-0000-4000-8000-000000000001", "confirmed": true})
-	if isErr || m["status"] != "already_deleted" {
-		t.Fatalf("want already_deleted: %s", text)
+	const vmID = "0000a1a1-0000-4000-8000-000000000001"
+	m, text, isErr := callNamed(t, r, "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+	if isErr || m["status"] != "already_deleted" || m["deleted_vm"] != vmID {
+		t.Fatalf("want already_deleted with deleted_vm=%s: %s", vmID, text)
+	}
+	untrusted := stringList(m["_untrusted"])
+	for _, wantField := range []string{"deleted_vm", "name"} {
+		if !slices.Contains(untrusted, wantField) {
+			t.Errorf("_untrusted %v lacks %q\n%s", untrusted, wantField, text)
+		}
+	}
+	if slices.Contains(untrusted, "status") {
+		t.Errorf("_untrusted %v must not mark evo field \"status\"\n%s", untrusted, text)
 	}
 	if cloud.releasedFIP != "fip-1" {
 		t.Errorf("the floating IP stays billed: released %q", cloud.releasedFIP)

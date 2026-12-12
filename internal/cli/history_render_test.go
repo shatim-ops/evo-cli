@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -125,19 +126,38 @@ func TestVMHistoryRender(t *testing.T) {
 					code, out, stderr := runCLI(t, "", "vm", "history", parityVM, "--json")
 					answer := parseObject(out)
 					wire := out + stderr
+					var gotUntrusted any
 					if tc.code != 0 {
 						envelope, ok := errorEnvelope(stderr)
 						if !ok || out != "" || envelope.Code != tc.code || envelope.Reason != "API_ERROR" {
 							t.Fatal(wire)
 						}
 						answer = envelope.Details
-					} else if stderr != "" {
-						t.Fatal(stderr)
+						if !slices.Contains(envelope.Untrusted, "message") {
+							t.Fatalf("CLI JSON error._untrusted %v missing \"message\": %s", envelope.Untrusted, wire)
+						}
+						combined := make([]any, 0, len(envelope.Untrusted)+1)
+						for _, u := range envelope.Untrusted {
+							if u == "message" {
+								combined = append(combined, "error")
+							} else {
+								combined = append(combined, u)
+							}
+						}
+						if du, _ := answer["_untrusted"].([]any); len(du) > 0 {
+							combined = append(combined, du...)
+						}
+						gotUntrusted = combined
+					} else {
+						if stderr != "" {
+							t.Fatal(stderr)
+						}
+						gotUntrusted = answer["_untrusted"]
 					}
 					if code != tc.code || answer["count"] != float64(tc.count) || answer["source"] != "Compute Tasks" || answer["partial"] != (tc.code != 0) || !reflect.DeepEqual(answer["tasks"], projected[:tc.count]) {
 						t.Fatalf("exit=%d JSON=%s", code, wire)
 					}
-					if !reflect.DeepEqual(answer["_untrusted"], machine["_untrusted"]) || (tc.code == 0 && !reflect.DeepEqual(answer, machine)) {
+					if !reflect.DeepEqual(gotUntrusted, machine["_untrusted"]) || (tc.code == 0 && !reflect.DeepEqual(answer, machine)) {
 						t.Fatalf("CLI JSON %s differs from stdio %s", wire, reply.text)
 					}
 					if firstJSON != "" && wire != firstJSON {

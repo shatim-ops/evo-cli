@@ -422,6 +422,17 @@ func runCLIJSONFailure(t *testing.T, args ...string) (int, map[string]any, strin
 	for k, v := range env.Error.Details {
 		fields[k] = v
 	}
+	if len(env.Error.Untrusted) > 0 {
+		merged, _ := fields["_untrusted"].([]any)
+		for _, u := range env.Error.Untrusted {
+			if u == "message" {
+				merged = append(merged, "error")
+			} else {
+				merged = append(merged, u)
+			}
+		}
+		fields["_untrusted"] = merged
+	}
 	fields["reason"] = env.Error.Reason
 	fields["error"] = env.Error.Message
 	fields["hint"] = env.Error.Hint

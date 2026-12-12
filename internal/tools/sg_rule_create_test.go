@@ -6,12 +6,15 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
 )
@@ -523,5 +526,351 @@ func TestSGRuleCreate_ACallToAnotherGroupOfTheNameKeepsTheCutCall(t *testing.T) 
 	m, text, _ := callNamed(t, r, "sg_rule_create", args(sgOtherGroup))
 	if m["interrupted"] == nil || w.added() != 2 {
 		t.Errorf("the repeat by the id of the first group: %s (writes %d), want the question about its cut call and no third write", text, w.added())
+	}
+}
+
+// TestSGRuleCreate_AlreadyExistsMarksIDsAndKeepsProseClean verifies that the
+// already_exists answer of sg_rule_create marks rule_id and security_group_id
+// (alongside security_group and rule) in "_untrusted", and never interpolates
+// the cloud group name or raw IDs into unmarked prose ("message").
+func TestSGRuleCreate_AlreadyExistsMarksIDsAndKeepsProseClean(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	hostileName := "web\n" + cloudMark
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		for _, confirmed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/confirmed=%v", lang, confirmed), func(t *testing.T) {
+				i18n.SetLang(lang)
+				w := newSGMakeWorld()
+				p := &renamedSG{
+					sgMakeWorld: w,
+					groups: []*provision.SecurityGroup{
+						{ID: sgZoneGroup, Name: hostileName, AvailabilityZoneID: faultZone, Default: true},
+					},
+				}
+				r, _ := sgRegistryOver(t, p)
+				args := map[string]any{
+					"security_group": sgZoneGroup,
+					"direction":      "ingress",
+					"protocol":       "tcp",
+					"ports":          "443:443",
+					"cidr":           "0.0.0.0/0",
+					allowInternetArg: true,
+					"confirmed":      confirmed,
+				}
+				m, text, isErr := callNamed(t, r, "sg_rule_create", args)
+				if isErr || m["status"] != "already_exists" || w.added() != 0 {
+					t.Fatalf("want already_exists with no writes, got err=%v writes=%d: %s", isErr, w.added(), text)
+				}
+				if m["rule_id"] != sgRuleWeb || m["security_group_id"] != sgZoneGroup || m["security_group"] != hostileName {
+					t.Fatalf("unexpected data fields: %s", text)
+				}
+				if !strings.Contains(text, cloudMark) {
+					t.Fatalf("hostile group name did not reach answer: %s", text)
+				}
+				untrusted := stringList(m["_untrusted"])
+				for _, wantField := range []string{"rule_id", "security_group_id", "security_group", "rule"} {
+					if !slices.Contains(untrusted, wantField) {
+						t.Errorf("_untrusted %v lacks %q\n%s", untrusted, wantField, text)
+					}
+				}
+				for _, evoField := range []string{"status", "message"} {
+					if slices.Contains(untrusted, evoField) {
+						t.Errorf("_untrusted %v must not mark evo field %q\n%s", untrusted, evoField, text)
+					}
+				}
+				if leaks := classLeaks(m); len(leaks) > 0 {
+					t.Errorf("control phrase leaked outside _untrusted %v into %v\n%s", untrusted, leaks, text)
+				}
+				msg, _ := m["message"].(string)
+				if !strings.Contains(msg, "rule") || !strings.Contains(msg, "security_group") {
+					t.Errorf("message %q must name fields rule and security_group", msg)
+				}
+				for _, forbidden := range []string{cloudMark, hostileName, quoteCloud(hostileName), sgRuleWeb, sgZoneGroup} {
+					if strings.Contains(msg, forbidden) {
+						t.Errorf("message %q must not contain %q", msg, forbidden)
+					}
+				}
+				for k, v := range m {
+					if k == "_untrusted" || slices.Contains(untrusted, k) {
+						continue
+					}
+					raw, _ := json.Marshal(v)
+					s := string(raw)
+					for _, forbidden := range []string{cloudMark, sgRuleWeb, sgZoneGroup} {
+						if strings.Contains(s, forbidden) {
+							t.Errorf("unmarked field %q carries %q outside _untrusted %v\n%s", k, forbidden, untrusted, text)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestSGRuleCreate_RemoteGroupPreviewKeepsCloudNameInPreview verifies that
+// sg_rule_create with remote_group keeps the resolved cloud group name inside
+// the marked preview field and never leaks it into unmarked prose ("message").
+func TestSGRuleCreate_RemoteGroupPreviewKeepsCloudNameInPreview(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	hostileName := "web\n" + cloudMark
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			w := newSGMakeWorld()
+			p := &renamedSG{
+				sgMakeWorld: w,
+				groups: []*provision.SecurityGroup{
+					{ID: sgZoneGroup, Name: "SSH-access_ru.AZ-1", AvailabilityZoneID: faultZone, Default: true},
+					{ID: sgOtherGroup, Name: hostileName, AvailabilityZoneID: faultZone},
+				},
+			}
+			r, _ := sgRegistryOver(t, p)
+			args := map[string]any{
+				"security_group": sgZoneGroup,
+				"direction":      "ingress",
+				"protocol":       "tcp",
+				"ports":          "5432",
+				"remote_group":   sgOtherGroup,
+			}
+			m, text, _ := callNamed(t, r, "sg_rule_create", args)
+			if m["status"] != "confirmation_required" || w.added() != 0 {
+				t.Fatalf("want confirmation_required with no writes, got writes=%d: %s", w.added(), text)
+			}
+			if !strings.Contains(text, cloudMark) {
+				t.Fatalf("hostile remote_group name did not reach preview: %s", text)
+			}
+			untrusted := stringList(m["_untrusted"])
+			if !slices.Contains(untrusted, "preview") {
+				t.Errorf("_untrusted %v lacks %q\n%s", untrusted, "preview", text)
+			}
+			if slices.Contains(untrusted, "message") {
+				t.Errorf("_untrusted %v must not mark evo field %q\n%s", untrusted, "message", text)
+			}
+			if leaks := classLeaks(m); len(leaks) > 0 {
+				t.Errorf("cloud value leaked outside _untrusted %v into %v\n%s", untrusted, leaks, text)
+			}
+			msg, _ := m["message"].(string)
+			if !strings.Contains(msg, "preview") {
+				t.Errorf("message %q must refer to preview", msg)
+			}
+			for _, forbidden := range []string{cloudMark, hostileName, quoteCloud(hostileName)} {
+				if strings.Contains(msg, forbidden) {
+					t.Errorf("message %q must not contain %q", msg, forbidden)
+				}
+			}
+		})
+	}
+}
+
+// TestSGRuleCreate_CreatingNextKeepsRuleIDOutOfProse verifies that when a
+// rule stays in "creating", sg_rule_create refers to rule_id in "next" without
+// interpolating the cloud rule ID into unmarked prose.
+func TestSGRuleCreate_CreatingNextKeepsRuleIDOutOfProse(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	hostileRuleID := sgRuleWeb + "\n" + cloudMark
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			w := newSGMakeWorld()
+			w.slow = true
+			w.setRule(sgZoneGroup, sgRuleWeb, func(r *provision.SGRule) {
+				r.ID = hostileRuleID
+				r.State = "creating"
+			})
+			r := sgMakeRegistry(t, w)
+			args := map[string]any{
+				"security_group": sgZoneGroup,
+				"direction":      "ingress",
+				"protocol":       "tcp",
+				"ports":          "443:443",
+				"cidr":           "0.0.0.0/0",
+				allowInternetArg: true,
+				"confirmed":      true,
+			}
+			m, text, isErr := callNamed(t, r, "sg_rule_create", args)
+			if isErr || m["status"] != "creating" || m["rule_id"] != hostileRuleID || w.added() != 0 {
+				t.Fatalf("want creating with hostile rule_id and no writes, got err=%v writes=%d: %s", isErr, w.added(), text)
+			}
+			untrusted := stringList(m["_untrusted"])
+			if !slices.Contains(untrusted, "rule_id") {
+				t.Errorf("_untrusted %v lacks %q\n%s", untrusted, "rule_id", text)
+			}
+			if leaks := classLeaks(m); len(leaks) > 0 {
+				t.Errorf("cloud value leaked outside _untrusted %v into %v\n%s", untrusted, leaks, text)
+			}
+			next, _ := m["next"].(string)
+			if !strings.Contains(next, "rule_id") {
+				t.Errorf("next %q must refer to rule_id", next)
+			}
+			if strings.Contains(next, cloudMark) || strings.Contains(next, hostileRuleID) {
+				t.Errorf("next %q must not interpolate cloud rule_id", next)
+			}
+		})
+	}
+}
+
+type sgStateProgressWorld struct {
+	*sgMakeWorld
+	ruleID       string
+	initialState string
+	finalState   string
+	polls        int
+}
+
+func (w *sgStateProgressWorld) AddSecurityGroupRule(ctx context.Context, sgID, projectID string, r provision.SGRule) (*provision.SGRule, error) {
+	if err := httpretry.NoteWrite(ctx); err != nil {
+		return nil, err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.adds = append(w.adds, r)
+	r.ID = w.ruleID
+	r.State = w.initialState
+	w.rules[sgID] = append(w.rules[sgID], r)
+	return &r, nil
+}
+
+func (w *sgStateProgressWorld) ListSecurityGroupRules(ctx context.Context, sgID string) ([]*provision.SGRule, error) {
+	w.mu.Lock()
+	for i := range w.rules[sgID] {
+		r := &w.rules[sgID][i]
+		if r.ID != w.ruleID {
+			continue
+		}
+		w.polls++
+		if w.polls > 1 && w.finalState != "" {
+			r.State = w.finalState
+		}
+	}
+	w.mu.Unlock()
+	return w.sgWorld.ListSecurityGroupRules(ctx, sgID)
+}
+
+// TestSGRuleCreate_StateUntrustedAndNeutralProgress verifies that on both
+// failed-state errors and wait timeouts, sg_rule_create marks the cloud state
+// field in "_untrusted" (keeping evo's own status outside "_untrusted") and
+// emits neutral progress notifications free of cloud rule IDs or states.
+func TestSGRuleCreate_StateUntrustedAndNeutralProgress(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	cases := []struct {
+		name         string
+		ruleID       string
+		initialState string
+		finalState   string
+		wantErr      bool
+		wantStatus   string
+		wantState    string
+		forbidTokens []string
+	}{
+		{
+			name:         "error/single-line",
+			ruleID:       "rule-control-single",
+			initialState: "pending-control-single",
+			finalState:   "error-control-single",
+			wantErr:      true,
+			wantStatus:   "error",
+			wantState:    "error-control-single",
+			forbidTokens: []string{"rule-control-single", "pending-control-single", "error-control-single"},
+		},
+		{
+			name:         "error/multi-line",
+			ruleID:       "rule-control-head\nrule-control-tail",
+			initialState: "pending-head\npending-tail",
+			finalState:   "error-head\nerror-tail",
+			wantErr:      true,
+			wantStatus:   "error",
+			wantState:    "error-head\nerror-tail",
+			forbidTokens: []string{"rule-control-head", "rule-control-tail", "pending-head", "pending-tail", "error-head", "error-tail"},
+		},
+		{
+			name:         "timeout/single-line",
+			ruleID:       "rule-timeout-single",
+			initialState: "pending-timeout-single",
+			finalState:   "",
+			wantErr:      false,
+			wantStatus:   "creating",
+			wantState:    "pending-timeout-single",
+			forbidTokens: []string{"rule-timeout-single", "pending-timeout-single"},
+		},
+		{
+			name:         "timeout/multi-line",
+			ruleID:       "rule-timeout-head\nrule-timeout-tail",
+			initialState: "pending-timeout-head\npending-timeout-tail",
+			finalState:   "",
+			wantErr:      false,
+			wantStatus:   "creating",
+			wantState:    "pending-timeout-head\npending-timeout-tail",
+			forbidTokens: []string{"rule-timeout-head", "rule-timeout-tail", "pending-timeout-head", "pending-timeout-tail"},
+		},
+	}
+
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		for _, tc := range cases {
+			t.Run(lang+"/"+tc.name, func(t *testing.T) {
+				i18n.SetLang(lang)
+				w := &sgStateProgressWorld{
+					sgMakeWorld:  newSGMakeWorld(),
+					ruleID:       tc.ruleID,
+					initialState: tc.initialState,
+					finalState:   tc.finalState,
+				}
+				r, _ := sgRegistryOver(t, w)
+				tl, ok := r.Lookup("sg_rule_create")
+				if !ok {
+					t.Fatal("sg_rule_create tool not found")
+				}
+				var progress []string
+				ctx := WithProgress(context.Background(), func(line string) {
+					progress = append(progress, line)
+				})
+				args := map[string]any{
+					"security_group": sgOtherGroup,
+					"direction":      "ingress",
+					"protocol":       "tcp",
+					"ports":          "8080",
+					"cidr":           "10.0.0.0/8",
+					"confirmed":      true,
+				}
+				text, isErr := tl.Handler(ctx, args)
+				var m map[string]any
+				if err := json.Unmarshal([]byte(text), &m); err != nil {
+					t.Fatalf("not JSON: %s", text)
+				}
+				if isErr != tc.wantErr || m["status"] != tc.wantStatus || m["state"] != tc.wantState {
+					t.Fatalf("got isErr=%v status=%v state=%q, want isErr=%v status=%q state=%q\n%s",
+						isErr, m["status"], m["state"], tc.wantErr, tc.wantStatus, tc.wantState, text)
+				}
+				untrusted := stringList(m["_untrusted"])
+				for _, wantField := range []string{"state", "rule_id", "security_group_id", "security_group", "rule"} {
+					if !slices.Contains(untrusted, wantField) {
+						t.Errorf("_untrusted %v lacks %q\n%s", untrusted, wantField, text)
+					}
+				}
+				if slices.Contains(untrusted, "status") {
+					t.Errorf("_untrusted %v must not mark evo field \"status\"\n%s", untrusted, text)
+				}
+				if !tc.wantErr && slices.Contains(untrusted, "next") {
+					t.Errorf("_untrusted %v must not mark evo field \"next\"\n%s", untrusted, text)
+				}
+				if len(progress) == 0 {
+					t.Fatalf("expected at least one progress notification, got 0")
+				}
+				for _, line := range progress {
+					for _, tok := range tc.forbidTokens {
+						if strings.Contains(line, tok) {
+							t.Errorf("progress line %q leaks cloud token %q", line, tok)
+						}
+					}
+				}
+			})
+		}
 	}
 }

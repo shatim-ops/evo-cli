@@ -361,7 +361,9 @@ func (s *Registry) planImageDelete(ctx context.Context, args map[string]any) (*P
 		if err := eng.Cloud.DeleteImage(ctx, imageID, eng.Config.ProjectID); err != nil {
 			return s.deleteFailed("image_delete", imageID, fmt.Errorf(i18n.T("delete image: %w", "удаление образа: %w"), err))
 		}
-		return toJSON(map[string]any{"status": "deleted", "image_id": imageID}), false
+		out := map[string]any{"status": "deleted", "image_id": imageID}
+		cloudText(out, "image_id")
+		return toJSON(out), false
 	}}, nil
 }
 

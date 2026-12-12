@@ -637,11 +637,12 @@ func s3BadRequest(r *http.Request) (*http.Response, error) {
 
 // cliError is the error envelope of a command with --json.
 type cliError struct {
-	Code    int            `json:"code"`
-	Reason  string         `json:"reason"`
-	Message string         `json:"message"`
-	Hint    string         `json:"hint"`
-	Details map[string]any `json:"details"`
+	Code      int            `json:"code"`
+	Reason    string         `json:"reason"`
+	Message   string         `json:"message"`
+	Hint      string         `json:"hint"`
+	Details   map[string]any `json:"details"`
+	Untrusted []string       `json:"_untrusted"`
 }
 
 // errorEnvelope is the last {"error":…} line of stderr.
