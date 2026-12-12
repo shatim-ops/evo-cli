@@ -35,7 +35,9 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/mk8s"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // EngineFactory builds an *engine.Engine from a set of config overrides.
@@ -115,6 +117,7 @@ type Registry struct {
 	projectBound bool
 	projects     projectscope.Policy
 	retries      retryDecisions
+	previews     previewBindings
 	// ops are the operations this bound registry started (kindOperation).
 	ops operationSet
 	// callBudget: SetCallBudget; 0 — a call waits as long as its work
@@ -405,6 +408,7 @@ type callRecordsKey struct{}
 // answer what earlier calls left.
 func (r *Registry) budgeted(name string, next Handler) Handler {
 	_, isDelete := deleteOf(name)
+	hardBudget := isDelete || decls[name].ReserveTarget != nil
 	return func(ctx context.Context, args map[string]any) (string, bool) {
 		if r.projectBound {
 			if raw, ok := args["project_id"].(string); ok {
@@ -416,7 +420,7 @@ func (r *Registry) budgeted(name string, next Handler) Handler {
 		note := callerOf(ctx) == nil && (!r.projectBound || ctx.Value(callRecordsKey{}) == nil)
 		own := &callRecords{}
 		ctx = context.WithValue(r.withCallStart(ctx), callRecordsKey{}, own)
-		if until, bounded := ctx.Value(callUntilKey{}).(time.Time); isDelete && bounded && !hasDeleteDeadline(ctx) {
+		if until, bounded := ctx.Value(callUntilKey{}).(time.Time); hardBudget && bounded && !hasDeleteDeadline(ctx) {
 			// Start before project checks and the consent gate. A nested call
 			// inherits the same absolute deadline and caller context.
 			caller := ctx
@@ -451,6 +455,9 @@ func New(factory EngineFactory) *Registry {
 		}
 		if networkCreate(t.Name) {
 			declareRetryConfirmation(*t)
+		}
+		if t.Decl.Irreversible {
+			declarePreviewID(*t)
 		}
 		if takesConsent(*t) && t.Decl.PartialConsent == nil {
 			t.Description += " " + consentText(t.Name)
@@ -499,7 +506,7 @@ func (r *Registry) uncheckedTool(t Tool, h Handler) {
 		if u := t.Decl.Untrusted; u.marked() {
 			h = markUntrusted(u, h)
 		}
-		return h
+		return r.commitPreviewBinding(h)
 	}
 	projectAndRefs := func(h Handler) Handler {
 		if refs := t.Decl.RefArgs; refs != nil {
@@ -515,12 +522,26 @@ func (r *Registry) uncheckedTool(t Tool, h Handler) {
 	if r.unchecked == nil {
 		r.unchecked = map[string]Handler{}
 	}
-	r.unchecked[t.Name] = checkedVMGetSelector(t.Name, checkedCreateName(t.Name, func(ctx context.Context, args map[string]any) (string, bool) {
+	next := func(ctx context.Context, args map[string]any) (string, bool) {
+		ctx = withCallAuthPin(ctx)
 		if r.projectBound {
 			return bound(ctx, args)
 		}
 		return plain(ctx, args)
-	}))
+	}
+	if fn := t.Decl.ValidateArgs; fn != nil {
+		inner := next
+		next = func(ctx context.Context, args map[string]any) (string, bool) {
+			if takesConsent(t) && r.stateDirUndeclared() {
+				return errResult(errNoStateDir()), true
+			}
+			if err := fn(args); err != nil {
+				return errResult(err), true
+			}
+			return inner(ctx, args)
+		}
+	}
+	r.unchecked[t.Name] = checkedVMGetSelector(t.Name, checkedCreateName(t.Name, next))
 }
 
 // Some handlers return errResult(ctx.Err()) when the caller's deadline
@@ -762,6 +783,224 @@ func (r *Registry) engineFor(ctx context.Context, overrides map[string]any) (*en
 	if marked, _ := ctx.Value(needsProject{}).(bool); marked && eng.Config.ProjectID == "" {
 		if (eng.Config.KeyID == "" || eng.Config.Secret == "") && eng.Auth != nil {
 			// Without a key the IAM provider refuses at once, with no request.
+			if _, err := eng.Auth.Token(ctx); err != nil {
+				return nil, err
+			}
+		}
+		return nil, clierrors.ProjectRequired()
+	}
+	return eng, nil
+}
+
+type callAuthPinKey struct{}
+
+// callAuthPin freezes the authenticated engine (credentials, subject, token)
+// and project-scoped mk8s clients within a single tool call so a profile or
+// account change on disk between admission, reads, POST and operation-owner
+// registration cannot switch keys or lock out the original sender.
+type callAuthPin struct {
+	mu         sync.Mutex
+	eng        *engine.Engine
+	tok        string
+	hasTok     bool
+	sub        string
+	k8sClients map[string]*mk8s.Client
+}
+
+func withCallAuthPin(ctx context.Context) context.Context {
+	if callAuthPinOf(ctx) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, callAuthPinKey{}, &callAuthPin{})
+}
+
+func callAuthPinOf(ctx context.Context) *callAuthPin {
+	p, _ := ctx.Value(callAuthPinKey{}).(*callAuthPin)
+	return p
+}
+
+func (p *callAuthPin) pinnedEngine() *engine.Engine {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.eng
+}
+
+func (p *callAuthPin) setEngineIfEmpty(eng *engine.Engine) {
+	if p == nil || eng == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.eng == nil {
+		p.eng = eng
+	}
+}
+
+func (p *callAuthPin) pinnedSub() (string, bool) {
+	if p == nil {
+		return "", false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.sub, p.hasTok
+}
+
+type profileSubjectMismatchError struct{}
+
+func (profileSubjectMismatchError) Error() string {
+	return i18n.T("profile service account does not match IAM token subject",
+		"сервисный аккаунт профиля не совпадает с субъектом IAM-токена")
+}
+
+var errProfileSubjectMismatch error = profileSubjectMismatchError{}
+
+func sameServiceAccountID(a, b string) bool {
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+	return a != "" && b != "" && strings.EqualFold(a, b)
+}
+
+// verifyProfileSubject verifies that a profile's configured ServiceAccountID
+// agrees with the actual IAM token `sub` claim whenever both are present.
+// A mismatch fails closed before any cloud request is sent.
+func verifyProfileSubject(eng *engine.Engine, tokSub string) error {
+	if eng == nil {
+		return nil
+	}
+	cfgSA := strings.TrimSpace(eng.Config.ServiceAccountID)
+	tokSub = strings.TrimSpace(tokSub)
+	if cfgSA != "" && tokSub != "" && !sameServiceAccountID(cfgSA, tokSub) {
+		return clierrors.Wrap(clierrors.CodeConfigInvalid,
+			i18n.Tf("profile service account %s does not match the IAM token subject %s; nothing was sent",
+				"сервисный аккаунт профиля %s не совпадает с субъектом IAM-токена %s; ничего не отправлено",
+				quoteCloud(cfgSA), quoteCloud(tokSub)),
+			i18n.T("Re-authenticate with evo login or fix the profile configuration so the key and service account match.",
+				"Повторите вход через evo login или исправьте конфигурацию профиля, чтобы ключ и сервисный аккаунт совпадали."),
+			errProfileSubjectMismatch)
+	}
+	return nil
+}
+
+// pinnedMaker returns the call's verified state.Maker without network I/O.
+// Whenever a token with a decodable `sub` claim has already been pinned for
+// this call and agrees with Config.ServiceAccountID, the token's verified `sub`
+// is used so the sent bearer token, dedicated receipt, general intent, and
+// change journal all record the exact same authenticated principal.
+func pinnedMaker(ctx context.Context, eng *engine.Engine) *state.Maker {
+	if eng == nil {
+		return nil
+	}
+	if sub, ok := callAuthPinOf(ctx).pinnedSub(); ok && sub != "" {
+		if verifyProfileSubject(eng, sub) != nil {
+			return nil
+		}
+		return state.NewMaker(sub, eng.Config.KeyID)
+	}
+	return eng.Maker()
+}
+
+// resolveIAMSubjectChecked returns the verified IAM service-account subject
+// (`sub` claim) from the pinned token or by fetching a token from eng.Auth,
+// checking consistency with Config.ServiceAccountID before pinning.
+func resolveIAMSubjectChecked(ctx context.Context, eng *engine.Engine) (string, error) {
+	if eng == nil {
+		return "", nil
+	}
+	pin := callAuthPinOf(ctx)
+	if sub, ok := pin.pinnedSub(); ok {
+		if err := verifyProfileSubject(eng, sub); err != nil {
+			return "", err
+		}
+		return sub, nil
+	}
+	if eng.Auth == nil {
+		return "", nil
+	}
+	tok, err := eng.Auth.Token(ctx)
+	if err != nil {
+		return "", err
+	}
+	sub := strings.TrimSpace(jwtSub(tok.Value))
+	if err := verifyProfileSubject(eng, sub); err != nil {
+		return "", err
+	}
+	if pin != nil {
+		pin.mu.Lock()
+		if !pin.hasTok {
+			pin.tok = tok.Value
+			pin.hasTok = true
+			pin.sub = sub
+		} else {
+			sub = pin.sub
+		}
+		pin.mu.Unlock()
+	}
+	return sub, nil
+}
+
+// effectiveMaker returns the caller's verified state.Maker and service-account
+// ID. When the IAM token provides a decodable `sub` claim, it verifies
+// consistency with Config.ServiceAccountID and uses the token's verified `sub`
+// so sending and attribution always name the same principal.
+func effectiveMaker(ctx context.Context, eng *engine.Engine) (*state.Maker, string) {
+	if eng == nil {
+		return nil, ""
+	}
+	sub, err := resolveIAMSubjectChecked(ctx, eng)
+	if errors.Is(err, errProfileSubjectMismatch) {
+		return nil, ""
+	}
+	if sub != "" {
+		return state.NewMaker(sub, eng.Config.KeyID), sub
+	}
+	m := eng.Maker()
+	if m != nil && m.ServiceAccountID != "" {
+		return m, m.ServiceAccountID
+	}
+	return m, ""
+}
+
+// pinnedEngineFor returns the single engine pinned for the current tool call,
+// adapted to callProject(ctx) when set. If no engine has been pinned yet for
+// this call, it builds one via engineFor and pins it for the rest of the call.
+func (r *Registry) pinnedEngineFor(ctx context.Context) (*engine.Engine, error) {
+	pin := callAuthPinOf(ctx)
+	if pin == nil {
+		return r.engineFor(ctx, nil)
+	}
+	wantProject := callProject(ctx)
+	pin.mu.Lock()
+	eng := pin.eng
+	pin.mu.Unlock()
+	if eng == nil {
+		var err error
+		eng, err = r.engineFor(ctx, nil)
+		if err != nil || eng == nil {
+			return eng, err
+		}
+		pin.mu.Lock()
+		if pin.eng == nil {
+			pin.eng = eng
+		} else {
+			eng = pin.eng
+		}
+		pin.mu.Unlock()
+	}
+	if wantProject != "" && projectscope.Canonical(eng.Config.ProjectID) != wantProject {
+		if r.projectBound && r.projects.Bound() && !r.projects.Allows(wantProject) {
+			return nil, clierrors.Wrap(clierrors.CodeConfigInvalid,
+				i18n.Tf("project %s is not allowed on this server", "проект %s не разрешён на этом сервере", wantProject),
+				i18n.T("Pass an allowed project_id where supported, or ask the operator to check the server configuration.", "Передайте разрешённый project_id, если инструмент его принимает, или попросите оператора проверить настройки сервера."),
+				ErrProjectNotAllowed)
+		}
+		cp := *eng
+		cp.Config.ProjectID = wantProject
+		eng = &cp
+	}
+	if marked, _ := ctx.Value(needsProject{}).(bool); marked && eng.Config.ProjectID == "" {
+		if (eng.Config.KeyID == "" || eng.Config.Secret == "") && eng.Auth != nil {
 			if _, err := eng.Auth.Token(ctx); err != nil {
 				return nil, err
 			}

@@ -58,9 +58,7 @@ func TestWorkflows_LiveCoverage(t *testing.T) {
 	// These scenarios share resources with the release's other changes.
 	// As their tools land, also check the scenario against the real registry.
 	pending := map[string]string{
-		"vm_history":           "evo vm history",
-		"k8s_upgrade":          "evo k8s upgrade",
-		"k8s_nodepool_upgrade": "evo k8s nodepool-upgrade",
+		"vm_history": "evo vm history",
 	}
 	checkLiveCoverageRows(t, pending, inventory.PendingIntegration, false)
 	for _, row := range inventory.PendingIntegration {

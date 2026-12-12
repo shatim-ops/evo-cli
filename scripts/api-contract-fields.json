@@ -2987,6 +2987,10 @@
    "clusterId",
    "network"
   ],
+  "mk8s POST /v3/clusters/{clusterId}:upgrade": [
+   "clusterId",
+   "version"
+  ],
   "mk8s POST /v3/nodePools": [
    "autoRepair",
    "autoRepair.enabled",
@@ -3022,6 +3026,10 @@
    "updateConfiguration.rollingUpdatePolicy.maxSurge",
    "updateConfiguration.rollingUpdatePolicy.maxUnavailable",
    "updateConfiguration.strategy"
+  ],
+  "mk8s POST /v3/nodePools/{nodePoolId}:upgrade": [
+   "nodePoolId",
+   "version"
   ],
   "monitoring GET /v1/{project_id}/export_metrics": [],
   "monitoring GET /v2/{project_id}/scrape_metrics": [],

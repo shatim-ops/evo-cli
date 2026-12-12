@@ -238,6 +238,17 @@ func (f *ownerFake) serve(w http.ResponseWriter, r *http.Request) {
 			if f.clusterStatus != "" && (r.URL.Host == "postgresql.api.cloud.ru" || r.URL.Host == "redis.api.cloud.ru") {
 				o["status"] = f.clusterStatus
 			}
+			if r.URL.Host == "mk8s.api.cloud.ru" && strings.HasPrefix(r.URL.Path, "/v3/clusters/") {
+				o["status"] = poolRunning
+				o["version"] = "v1.31.4"
+				o["controlPlane"] = map[string]any{"version": "v1.31.4"}
+				o["versionUpgrade"] = map[string]any{"upgradeAvailable": true, "availableVersions": []string{"v1.32.1"}}
+			}
+			if r.URL.Host == "mk8s.api.cloud.ru" && strings.HasPrefix(r.URL.Path, "/v3/nodePools/") {
+				o["status"] = poolRunning
+				o["version"] = "v1.31.2"
+				o["versionUpgrade"] = map[string]any{"upgradeAvailable": true, "availableVersions": []string{"v1.31.4"}}
+			}
 			if strings.HasPrefix(r.URL.Path, "/api/v1/backups/") {
 				// A backup is a disk's, created: what a restore reads
 				// before its question.
@@ -357,6 +368,9 @@ type ownerCase struct {
 func (c ownerCase) args(id string) map[string]any {
 	if c.arg.name == "targets" {
 		return map[string]any{"targets": []any{map[string]any{"id": id}}}
+	}
+	if c.tool == "k8s_upgrade" || c.tool == "k8s_nodepool_upgrade" {
+		return map[string]any{c.arg.name: id, "version": "v1.33.0"}
 	}
 	return map[string]any{c.arg.name: id}
 }

@@ -162,6 +162,18 @@ var gatedPreviewFixtures = map[string]func(t *testing.T) string{
 		_, text, _ := scale(t, w, 3, false)
 		return text
 	},
+	"k8s_upgrade": func(t *testing.T) string {
+		r := upgradeRegistry(t, defaultUpgradeWorld())
+		_, text, _ := callNamed(t, r, "k8s_upgrade", map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+		return text
+	},
+	"k8s_nodepool_upgrade": func(t *testing.T) string {
+		w := defaultUpgradeWorld()
+		w.clusterVersion = "v1.32.1"
+		r := upgradeRegistry(t, w)
+		_, text, _ := callNamed(t, r, "k8s_nodepool_upgrade", map[string]any{"nodepool_id": upgradePoolID, "version": "v1.32.1"})
+		return text
+	},
 	// k8s_nodepool_delete reads the pool and the pools of its cluster
 	// before the question: a running pool next to another one.
 	"k8s_nodepool_delete": func(t *testing.T) string {

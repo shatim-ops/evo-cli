@@ -328,6 +328,10 @@ var faultMatrixOut = map[string]string{
 	// Its faults — a lost answer taken and not, a refusal, a failed
 	// operation — are the worlds of k8s_nodepool_scale_test.go.
 	"k8s_nodepool_scale": faultOutChanges,
+	// Their faults — 503, network drop, old receipt, rollback, 400 refusal —
+	// are the worlds of k8s_upgrade_test.go.
+	"k8s_upgrade":          faultOutChanges,
+	"k8s_nodepool_upgrade": faultOutChanges,
 	// Its faults — a lost answer taken, a refusal with its cause, a change
 	// that did not take place — are the worlds of vm_resize_test.go.
 	"vm_resize":   faultOutChanges,
