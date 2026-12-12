@@ -24,20 +24,85 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
-// k8sClient builds an authenticated mk8s client and returns it together with
-// the service-account id (from the IAM token's `sub` claim) used as clusterSaId.
-func (s *Registry) k8sClient(ctx context.Context) (*mk8s.Client, string, string, error) {
-	eng, err := s.engineFor(ctx, nil)
+// k8sClientAndEngine returns the call's pinned mk8s client, engine, project ID
+// and IAM token subject (`sub` claim). Within one tool call the same engine,
+// credentials and token are reused across admission, reads, POST and
+// post-POST bookkeeping.
+func (s *Registry) k8sClientAndEngine(ctx context.Context) (*mk8s.Client, *engine.Engine, string, string, error) {
+	eng, err := s.pinnedEngineFor(ctx)
 	if err != nil {
-		return nil, "", "", err
+		return nil, nil, "", "", err
+	}
+	pid := eng.Config.ProjectID
+	pin := callAuthPinOf(ctx)
+	if pin != nil {
+		pin.mu.Lock()
+		hasTok := pin.hasTok
+		tok := pin.tok
+		sub := pin.sub
+		cli := pin.k8sClients[pid]
+		pin.mu.Unlock()
+		if cli != nil {
+			if err := verifyProfileSubject(eng, sub); err != nil {
+				return nil, nil, "", "", err
+			}
+			return cli, eng, pid, sub, nil
+		}
+		if hasTok {
+			if err := verifyProfileSubject(eng, sub); err != nil {
+				return nil, nil, "", "", err
+			}
+			cli = mk8s.New(tok, pid, "")
+			pin.mu.Lock()
+			if pin.k8sClients == nil {
+				pin.k8sClients = map[string]*mk8s.Client{}
+			}
+			if existing := pin.k8sClients[pid]; existing != nil {
+				cli = existing
+			} else {
+				pin.k8sClients[pid] = cli
+			}
+			pin.mu.Unlock()
+			return cli, eng, pid, sub, nil
+		}
 	}
 	tok, err := eng.Auth.Token(ctx)
 	if err != nil {
-		return nil, "", "", err
+		return nil, nil, "", "", err
 	}
-	pid := eng.Config.ProjectID
+	sub := strings.TrimSpace(jwtSub(tok.Value))
+	if err := verifyProfileSubject(eng, sub); err != nil {
+		return nil, nil, "", "", err
+	}
 	cli := mk8s.New(tok.Value, pid, "")
-	return cli, pid, jwtSub(tok.Value), nil
+	if pin != nil {
+		pin.mu.Lock()
+		if !pin.hasTok {
+			pin.tok = tok.Value
+			pin.hasTok = true
+			pin.sub = sub
+		} else {
+			sub = pin.sub
+			cli = mk8s.New(pin.tok, pid, "")
+		}
+		if pin.k8sClients == nil {
+			pin.k8sClients = map[string]*mk8s.Client{}
+		}
+		if existing := pin.k8sClients[pid]; existing != nil {
+			cli = existing
+		} else {
+			pin.k8sClients[pid] = cli
+		}
+		pin.mu.Unlock()
+	}
+	return cli, eng, pid, sub, nil
+}
+
+// k8sClient builds an authenticated mk8s client and returns it together with
+// the service-account id (from the IAM token's `sub` claim) used as clusterSaId.
+func (s *Registry) k8sClient(ctx context.Context) (*mk8s.Client, string, string, error) {
+	cli, _, pid, sub, err := s.k8sClientAndEngine(ctx)
+	return cli, pid, sub, err
 }
 
 // jwtSub extracts the `sub` claim (service-account id) from a JWT.
@@ -322,7 +387,7 @@ func (s *Registry) handleK8sPlan(ctx context.Context, args map[string]any) (stri
 		"warnings":          plan.warnings,
 		// The Russian note is the CLI's (MCP speaks English, D6): the
 		// commands of evo, not the tools (dogfood №4).
-		"note": i18n.T("Read-only plan. On the user's approval call k8s_create with the same args + confirmed=true. Cluster creation is async (5-10 min per the docs, 7-12 seen live); poll k8s_get. Add workers with k8s_add_nodepool.",
+		"note": i18n.T("Read-only plan. On the user's approval call k8s_create with the same args. Cluster creation is async (5-10 min per the docs, 7-12 seen live); poll k8s_get. Add workers with k8s_add_nodepool.",
 			"План только для чтения: кластер не создан. Создать — evo k8s create с теми же флагами (без терминала — с --yes). Кластер создаётся асинхронно: 5–10 мин по документации, вживую 7–12; статус — evo k8s get <ID кластера>. Рабочие узлы — evo k8s add-nodepool <ID кластера>."),
 	}), false
 }
@@ -488,7 +553,32 @@ func (s *Registry) handleK8sOperation(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return errResult(err), true
 	}
-	return s.operation(ctx, "k8s_operation", args, func(ctx context.Context) (any, error) { return cli.GetOperation(ctx, id) })
+	expected, hasExpected := admittedK8sOperationOf(ctx)
+	if !hasExpected {
+		var refusal string
+		expected, hasExpected, refusal = s.resolveUnboundK8sUpgradeOp(ctx, id)
+		if refusal != "" {
+			return refusal, true
+		}
+	}
+	var provErr *k8sOpProvenanceError
+	text, isErr := s.operation(ctx, "k8s_operation", args, func(ctx context.Context) (any, error) {
+		op, err := cli.GetOperation(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if hasExpected && expected.resourceID != "" {
+			if err := verifyK8sUpgradeOpForAttempt(op, id, expected.resourceID, expected.attemptStartedAt, expected.operationCreatedAt, expected.rotatedKey); err != nil {
+				provErr = newK8sOpProvenanceError(id, expected)
+				return nil, provErr.err
+			}
+		}
+		return op, nil
+	})
+	if provErr != nil {
+		return k8sOpProvenanceRefusal(id, provErr), true
+	}
+	return text, isErr
 }
 
 // handleK8sNodePools lists node pools of a cluster. The API has no list
@@ -1050,6 +1140,9 @@ func nodePoolCard(np map[string]any) map[string]any {
 	put("labels", sub(np, "labels")["labels"])
 	put("taints", sub(np, "taints")["taints"])
 	put("upgrade_versions", sub(np, "versionUpgrade")["availableVersions"])
+	if ui := sub(np, "upgradeInfo"); len(ui) > 0 {
+		out["upgrade_info"] = ui
+	}
 	return out
 }
 

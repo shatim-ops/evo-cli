@@ -61,7 +61,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	// «Риск», conclusion 177, У9).
 	eng, noEngine := r.engineOfProjectCall(ctx, args)
 	if eng != nil {
-		in.Zone, in.Key = eng.Config.Region, eng.Maker()
+		in.Zone, in.Key = eng.Config.Region, pinnedMaker(ctx, eng)
 		in.KeyFingerprint = makerFingerprint(eng)
 		in.KeyAuthDigest = intent.KeyAuthDigest(eng.Config.KeyID, eng.Config.Secret)
 	}
@@ -71,7 +71,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		in.Surface = "cli"
 	}
 	for k := range args {
-		if k != "confirmed" {
+		if k != "confirmed" && k != "preview_id" {
 			in.Args = append(in.Args, k)
 		}
 	}
@@ -123,6 +123,11 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own.hasOpen && own.open.ID == rec.ID {
 			rec.Parties = own.open.Parties
 			rec.Target = own.open.Target
+		}
+		if eng != nil {
+			if pm := pinnedMaker(ctx, eng); pm != nil && pm.ServiceAccountID != "" {
+				rec.Key = pm
+			}
 		}
 		if rec.Parties == nil {
 			rec.Parties = r.partiesOf(ctx, name, args)
@@ -300,6 +305,15 @@ func (r *Registry) engineOfProjectCall(ctx context.Context, args map[string]any)
 	if r.newEngine == nil {
 		return nil, clierrors.ProjectRequired()
 	}
+	if pin := callAuthPinOf(ctx); pin != nil && pin.pinnedEngine() != nil {
+		callCtx := ctx
+		if callProject(ctx) == "" {
+			if p := stringArg(args, "project_id"); p != "" {
+				callCtx = withCallProject(ctx, p)
+			}
+		}
+		return r.pinnedEngineFor(callCtx)
+	}
 	if id := callProject(ctx); id != "" {
 		return r.newEngine(map[string]any{"ProjectID": id})
 	}
@@ -372,7 +386,7 @@ func (r *Registry) canonArgs(name string, args map[string]any) []byte {
 	t, _ := r.Lookup(name)
 	sig := make(map[string]any, len(args))
 	for k, v := range args {
-		if k != "confirmed" && !waitArgs[k] && !t.CLI.SecretFiles[k] {
+		if k != "confirmed" && k != "preview_id" && !waitArgs[k] && !t.CLI.SecretFiles[k] {
 			sig[k] = v
 		}
 	}
@@ -750,12 +764,12 @@ func cutCallWarning(name string, mine []intent.Intent) (message string, interrup
 			stake = i18n.T("A yes now sends the create of the name a second time, though the first may have made it",
 				"«Да» сейчас отправит создание с этим именем ещё раз, хотя первое могло его сделать")
 		}
-		return i18n.Tf("An earlier %s of %s, started %s, got no answer that names what it made — it was cut, or the cloud's answer did not name it: the request may have been accepted, and what it made may not be listed yet — %s does not show it now. Nothing was sent. %s: check %s again first, ask the person whether to send one more, and with their yes call %s with confirmed=true.",
-			"Предыдущий вызов %s для %s, начатый %s, не получил ответа, который называет созданное, — он оборван или ответ облака его не назвал: запрос мог быть принят, а созданное может ещё не быть в списке — %s сейчас его не показывает. Ничего не отправлено. %s: сначала проверьте %s ещё раз, спросите человека, отправлять ли ещё один, и с его «да» вызовите %s с confirmed=true.",
+		return i18n.Tf("An earlier %s of %s, started %s, got no answer that names what it made — it was cut, or the cloud's answer did not name it: the request may have been accepted, and what it made may not be listed yet — %s does not show it now. Nothing was sent. %s: check %s again first, ask the person whether to send one more %s, and proceed only with their yes.",
+			"Предыдущий вызов %s для %s, начатый %s, не получил ответа, который называет созданное, — он оборван или ответ облака его не назвал: запрос мог быть принят, а созданное может ещё не быть в списке — %s сейчас его не показывает. Ничего не отправлено. %s: сначала проверьте %s ещё раз, спросите человека, отправлять ли ещё один %s, и продолжайте только с его «да».",
 			name, quoteCloud(what), last.StartedAt.Local().Format("02.01.2006 15:04"), rule.read, stake, rule.read, name), interrupted
 	}
-	return i18n.Tf("An earlier %s of %s, started %s, was cut, or the cloud's answer did not name what was done: its outcome is unknown, and it may have taken effect. A call now is one more change, not a repeat of that one, so nothing was sent. %s shows the resource now; ask the person whether to send one more, and with their yes call %s with confirmed=true.",
-			"Предыдущий вызов %s для %s, начатый %s, оборван или ответ облака не назвал сделанное: исход неизвестен, изменение могло произойти. Вызов сейчас — ещё одно изменение, а не повтор того, поэтому ничего не отправлено. Ресурс сейчас показывает %s; спросите человека, отправлять ли ещё одно, и с его «да» вызовите %s с confirmed=true.",
+	return i18n.Tf("An earlier %s of %s, started %s, was cut, or the cloud's answer did not name what was done: its outcome is unknown, and it may have taken effect. A call now is one more change, not a repeat of that one, so nothing was sent. %s shows the resource now; ask the person whether to send one more %s, and proceed only with their yes.",
+			"Предыдущий вызов %s для %s, начатый %s, оборван или ответ облака не назвал сделанное: исход неизвестен, изменение могло произойти. Вызов сейчас — ещё одно изменение, а не повтор того, поэтому ничего не отправлено. Ресурс сейчас показывает %s; спросите человека, отправлять ли ещё одно (%s), и продолжайте только с его «да».",
 			name, quoteCloud(what), last.StartedAt.Local().Format("02.01.2006 15:04"), rule.read, name),
 		interrupted
 }

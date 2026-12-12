@@ -107,11 +107,18 @@ func nameFree(ctx context.Context, list func(context.Context) ([]map[string]any,
 // The name and the status are the cloud's words in evo's text: quoted
 // («Риск», conclusion 232).
 func nameTakenResult(kind, name, id, status, getHint string) (string, bool) {
+	status = strings.TrimSpace(status)
+	var msg string
 	if status == "" {
-		status = "unknown"
+		msg = i18n.Tf("a %s named %s already exists (id %s); a second one would be billed separately",
+			"%s с именем %s уже есть (id %s); второй оплачивался бы отдельно",
+			kind, quoteCloud(name), quoteCloud(id))
+	} else {
+		msg = i18n.Tf("a %s named %s already exists (id %s, status %s); a second one would be billed separately",
+			"%s с именем %s уже есть (id %s, статус %s); второй оплачивался бы отдельно",
+			kind, quoteCloud(name), quoteCloud(id), quoteCloud(status))
 	}
-	return errAnswer(clierrors.New(clierrors.CodeUsage,
-		i18n.Tf("a %s named %s already exists (id %s, status %s); a second one would be billed separately", "%s с именем %s уже есть (id %s, статус %s); второй оплачивался бы отдельно", kind, quoteCloud(name), quoteCloud(id), quoteCloud(status)),
+	return errAnswer(clierrors.New(clierrors.CodeUsage, msg,
 		i18n.Tf("Use the existing one (%s), or pick another name.", "Используйте существующий (%s) или выберите другое имя.", getHint)),
 		map[string]any{"existing_id": id}), true
 }

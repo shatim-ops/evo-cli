@@ -782,6 +782,7 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		}
 	}
 	ctx = tools.WithPersonalVMAccess(ctx, binding)
+	ctx = tools.WithConsentSession(ctx, tools.NewEphemeralConsentSession("cli"))
 	// The stages of a long call go to stderr as it works (evo vm create:
 	// the wait for the VM); stdout gets only the tool's answer, unchanged.
 	ctx = tools.WithCaller(ctx, &tools.Caller{Progress: cmdPrinter(cmd).OnStderr(), DryRun: flagDryRun})
@@ -814,9 +815,10 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		recovery, _ := interrupted.(map[string]any)
 		retryToken, _ := recovery["retry_confirmation"].(string)
 		props, _ := t.InputSchema["properties"].(map[string]any)
+		blocked, _ := recovery["blocked"].(bool)
 		// A running operation, or an interruption for which the server
 		// cannot authorize a retry, cannot proceed on a terminal answer.
-		blockedRetry := interrupted != nil && retryToken == "" && (recovery == nil || props["retry_confirmation"] != nil)
+		blockedRetry := interrupted != nil && retryToken == "" && (recovery == nil || blocked || props["retry_confirmation"] != nil)
 		if resp["going_on"] != nil || blockedRetry {
 			return text, toolError(text, hints)
 		}
@@ -866,6 +868,9 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		ok, err := confirm.Ask(ctx, preview, ask)
 		if !ok {
 			return "", err
+		}
+		if previewID, _ := resp["preview_id"].(string); previewID != "" && props["preview_id"] != nil {
+			confirmed["preview_id"] = previewID
 		}
 		confirmed["confirmed"] = true
 		text, isErr = t.Handler(ctx, confirmed)
@@ -941,6 +946,12 @@ func toolPreviewForView(name string, resp map[string]any, view string) confirm.P
 		p.Lines = append(p.Lines, lines...)
 		delete(rest, "port_rules")
 	}
+	if left, ok := openLeftOf(resp); ok {
+		for _, line := range left.Lines() {
+			p.Lines = append(p.Lines, engine.PreviewText(line))
+		}
+		delete(rest, "open_to_internet_left")
+	}
 	if view == "dns-unlink" {
 		dnsUnlinkLabels(rest)
 	}
@@ -951,6 +962,21 @@ func toolPreviewForView(name string, resp map[string]any, view string) confirm.P
 	}
 	p.Lines = append(p.Lines, argLines(rest)...)
 	return p
+}
+
+// openLeftOf is the "open_to_internet_left" of a destroy preview resp, when it
+// holds recognized OpenLeft data (engine.OpenLeft).
+func openLeftOf(resp map[string]any) (*engine.OpenLeft, bool) {
+	raw, ok := resp["open_to_internet_left"]
+	if !ok || raw == nil {
+		return nil, false
+	}
+	var left engine.OpenLeft
+	b, err := json.Marshal(raw)
+	if err != nil || json.Unmarshal(b, &left) != nil || (len(left.Groups) == 0 && left.Unread == "") {
+		return nil, false
+	}
+	return &left, true
 }
 
 // provenanceOf is the "provenance" of a delete preview resp, when it has

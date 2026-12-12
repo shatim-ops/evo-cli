@@ -42,9 +42,9 @@ func TestEngineError_CarriesTheAnswersUntrustedFields(t *testing.T) {
 
 func TestCLI_JSONError_UntrustedMatchesErrorMessageField(t *testing.T) {
 	// MCP tool error JSON uses "error" and "hint" and marks both in _untrusted.
-	// CLI JSON error envelopes name the field error.message, so
-	// error.details._untrusted must include "message" (and keep "error" for
-	// 1.x compatibility) on both toolError and withAnswerDetails paths.
+	// CLI JSON error envelopes hoist those fields into error.message and
+	// error.hint, so error._untrusted must mark "message" and "hint" while
+	// omitting empty details on both toolError and withAnswerDetails paths.
 	mcpAnswer := `{"status":"error","reason":"API_ERROR","error":"cloud says fail","hint":"check quota","_untrusted":["error","hint"]}`
 
 	for _, tc := range []struct {
@@ -64,17 +64,8 @@ func TestCLI_JSONError_UntrustedMatchesErrorMessageField(t *testing.T) {
 			if !strings.Contains(got.Message, "cloud says fail") || got.Hint != "check quota" {
 				t.Fatalf("unexpected envelope fields: %+v", got)
 			}
-			marked, _ := got.Details["_untrusted"].([]any)
-			has := func(field string) bool {
-				for _, v := range marked {
-					if s, _ := v.(string); s == field {
-						return true
-					}
-				}
-				return false
-			}
-			if !has("message") || !has("error") || !has("hint") {
-				t.Errorf("_untrusted = %v, want message, error, and hint (raw=%s)", marked, errBuf.String())
+			if !reflect.DeepEqual(got.Untrusted, []string{"message", "hint"}) {
+				t.Errorf("error._untrusted = %v, want [message hint] (raw=%s)", got.Untrusted, errBuf.String())
 			}
 			if _, dup := got.Details["error"]; dup {
 				t.Errorf("details must not duplicate top-level error field: %v", got.Details)

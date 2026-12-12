@@ -448,7 +448,25 @@ var consentWorlds = map[string]consentWorld{
 			return nil
 		}
 		return consentJSON(http.StatusOK, `{"id":"`+parityVM+`","clusterId":"`+addonClusterID+`","name":"pool-1","status":"OBJECT_STATUS_DELETING","scalePolicy":{"fixedScale":{"count":2}}}`)
-	}, refusedBy: []string{"k8s_nodepool_scale"}, names: "DELETING"},
+	}, refusedBy: []string{"k8s_nodepool_scale", "k8s_nodepool_upgrade"}, names: "DELETING"},
+	"k8s cluster already on target version": {answer: func(r *http.Request) *http.Response {
+		if r.Method != http.MethodGet || r.URL.Host != "mk8s.api.cloud.ru" || r.URL.Path != "/v3/clusters/"+addonClusterID {
+			return nil
+		}
+		return consentJSON(http.StatusOK, `{"id":"`+addonClusterID+`","name":"k8s-dev","status":"OBJECT_STATUS_RUNNING","projectId":"`+pvProject+`","controlPlane":{"version":"v1.32.1"},"versionUpgrade":{"upgradeAvailable":false,"availableVersions":[]}}`)
+	}, alreadyFor: []string{"k8s_upgrade"}},
+	"k8s cluster being deleted": {answer: func(r *http.Request) *http.Response {
+		if r.Method != http.MethodGet || r.URL.Host != "mk8s.api.cloud.ru" || r.URL.Path != "/v3/clusters/"+addonClusterID {
+			return nil
+		}
+		return consentJSON(http.StatusOK, `{"id":"`+addonClusterID+`","name":"k8s-dev","status":"OBJECT_STATUS_DELETING","projectId":"`+pvProject+`","controlPlane":{"version":"v1.31.4"}}`)
+	}, refusedBy: []string{"k8s_upgrade"}, names: "DELETING"},
+	"node pool already on target version": {answer: func(r *http.Request) *http.Response {
+		if r.Method != http.MethodGet || r.URL.Host != "mk8s.api.cloud.ru" || r.URL.Path != "/v3/nodePools/"+parityVM {
+			return nil
+		}
+		return consentJSON(http.StatusOK, `{"id":"`+parityVM+`","clusterId":"`+addonClusterID+`","name":"pool-1","status":"OBJECT_STATUS_RUNNING","version":"v1.32.1","versionUpgrade":{"upgradeAvailable":false,"availableVersions":[]}}`)
+	}, alreadyFor: []string{"k8s_nodepool_upgrade"}},
 	// The VM of vm_start is being deleted: the platform refuses a power
 	// command in this state (422), and a read tells it before the question.
 	"vm being deleted": {answer: func(r *http.Request) *http.Response {
@@ -919,12 +937,26 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 			// lives in the building of the preview (Plan.PreviewOf) is
 			// skipped on the path of an agent that sends confirmed at
 			// once («Риск · 1.9», заключение 119).
-			if before, refused, _ := call(tl, c, false); refused && before["status"] != "confirmation_required" {
+			before, refused, _ := call(tl, c, false)
+			if refused && before["status"] != "confirmation_required" {
 				if !failed || writes > 0 || after["reason"] != before["reason"] {
 					found[key+" (refusal skipped with consent)"] = fmt.Sprintf("refused with %v before the question; with confirmed=true the answer is %s after %d write(s)",
 						before["reason"], clipLine(fmt.Sprint(after)), writes)
 				}
 				continue
+			}
+			// Preview-bound upgrade tools refuse a first confirmed=true without
+			// a prior preview_id (returning confirmation_required with 0 writes);
+			// now that before above showed the preview, repeat confirmed=true
+			// with its preview_id to verify no late non-write refusal follows.
+			if (tl.Name == "k8s_upgrade" || tl.Name == "k8s_nodepool_upgrade") && failed && writes == 0 && after["status"] == "confirmation_required" {
+				cWithPreview := c
+				cWithPreview.args = copyArgs(c.args)
+				if pid, _ := before["preview_id"].(string); pid != "" {
+					cWithPreview.args["preview_id"] = pid
+				}
+				after, failed, writes = call(tl, cWithPreview, true)
+				emptyIn(key+" (after preview consent)", after)
 			}
 			if writes > 0 && !failed && jobStarts[tl.Name] == "" {
 				// The world refused the write: a success is a resource
@@ -937,7 +969,7 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 				continue
 			}
 			reason, _ := after["reason"].(string)
-			before, _, _ := call(tl, c, false)
+			before, _, _ = call(tl, c, false)
 			emptyIn(key, before)
 			switch {
 			case before["status"] == "confirmation_required":
