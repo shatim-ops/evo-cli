@@ -238,9 +238,6 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		if err := CheckUserAuthorizedKeys(e.StateDir); err != nil {
 			return err
 		}
-		if err := images.ValidateEarlyAuthorizedKeysMetadataFields(e.Config.ImageMetadata); err != nil {
-			return inProjectFile(err)
-		}
 	}
 
 	// Step 1: Auth (must happen before any API calls).

@@ -2244,9 +2244,6 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	if err != nil {
 		return nil, err
 	}
-	if err := images.ValidateEarlyKeyMetadataFields(metaValues); err != nil {
-		return nil, err
-	}
 	if err := engine.CheckUserAuthorizedKeys(eng.StateDir); err != nil {
 		return nil, err
 	}

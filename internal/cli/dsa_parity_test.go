@@ -866,8 +866,10 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 			}
 		})
 
-		t.Run("zero_http_vm_create_meta_public_key_"+tc.name, func(t *testing.T) {
-			_, rec := setupZeroHTTPDir(t)
+		t.Run("schema_refused_vm_create_meta_public_key_"+tc.name, func(t *testing.T) {
+			_, fake := withJSONWorld(t)
+			t.Setenv("EVO_LANG", "en")
+			i18n.SetLang(i18n.EN)
 			for _, extra := range [][]string{{}, {"--dry-run"}} {
 				args := append([]string{"--json", "vm", "create", "web-dsa"}, extra...)
 				args = append(args, "--meta", "public_key="+tc.key)
@@ -879,13 +881,15 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 					t.Errorf("vm create %v missing CONFIG_INVALID/ssh-dss diagnostic:\nstdout=%s\nstderr=%s", extra, out, errOut)
 				}
 			}
-			if calls := rec.snapshot(); len(calls) != 0 {
-				t.Errorf("expected 0 HTTP calls for vm create --meta public_key, got %v", calls)
+			if writes := fake.takeWrites(); len(writes) != 0 {
+				t.Errorf("expected 0 cloud writes for vm create --meta public_key, got %v", writes)
 			}
 		})
 
-		t.Run("zero_http_deploy_plan_meta_public_key_"+tc.name, func(t *testing.T) {
-			_, rec := setupZeroHTTPDir(t)
+		t.Run("schema_refused_deploy_plan_meta_public_key_"+tc.name, func(t *testing.T) {
+			_, fake := withJSONWorld(t)
+			t.Setenv("EVO_LANG", "en")
+			i18n.SetLang(i18n.EN)
 			code, out, errOut := runCLI(t, "", "--json", "deploy", "plan", "--meta", "public_key="+tc.key)
 			if code != clerrors.ExitAuth {
 				t.Fatalf("deploy plan --meta exit=%d, want %d (CONFIG_INVALID)\nstdout=%s\nstderr=%s", code, clerrors.ExitAuth, out, errOut)
@@ -893,13 +897,15 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 			if !strings.Contains(out+errOut, clerrors.CodeConfigInvalid) || !strings.Contains(out+errOut, "ssh-dss") {
 				t.Errorf("deploy plan --meta missing CONFIG_INVALID/ssh-dss diagnostic:\nstdout=%s\nstderr=%s", out, errOut)
 			}
-			if calls := rec.snapshot(); len(calls) != 0 {
-				t.Errorf("expected 0 HTTP calls for deploy plan --meta public_key, got %v", calls)
+			if writes := fake.takeWrites(); len(writes) != 0 {
+				t.Errorf("expected 0 cloud writes for deploy plan --meta public_key, got %v", writes)
 			}
 		})
 
-		t.Run("zero_http_mcp_provision_and_deploy_plan_meta_public_key_"+tc.name, func(t *testing.T) {
-			_, rec := setupZeroHTTPDir(t)
+		t.Run("schema_refused_mcp_provision_and_deploy_plan_meta_public_key_"+tc.name, func(t *testing.T) {
+			_, fake := withJSONWorld(t)
+			t.Setenv("EVO_LANG", "en")
+			i18n.SetLang(i18n.EN)
 			for _, tr := range []struct {
 				name string
 				call func(*testing.T, *mcp.Server, string, map[string]any) (map[string]any, string, bool)
@@ -920,18 +926,20 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 					}
 				}
 			}
-			if calls := rec.snapshot(); len(calls) != 0 {
-				t.Errorf("expected 0 HTTP calls across MCP provision & deploy_plan, got %v", calls)
+			if writes := fake.takeWrites(); len(writes) != 0 {
+				t.Errorf("expected 0 cloud writes across MCP provision & deploy_plan, got %v", writes)
 			}
 		})
 
-		t.Run("zero_http_deploy_evo_yaml_meta_public_key_"+tc.name, func(t *testing.T) {
-			dir, rec := setupZeroHTTPDir(t)
-			if err := os.WriteFile(filepath.Join(dir, "docker-compose.yml"), []byte(composeYAML), 0o600); err != nil {
+		t.Run("schema_refused_deploy_evo_yaml_meta_public_key_"+tc.name, func(t *testing.T) {
+			w, fake := withJSONWorld(t)
+			t.Setenv("EVO_LANG", "en")
+			i18n.SetLang(i18n.EN)
+			if err := os.WriteFile(filepath.Join(w.dir, "docker-compose.yml"), []byte(composeYAML), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			evoYAML := "image_id: " + pvImage + "\nimage_metadata:\n  public_key: " + strconv.Quote(tc.key) + "\n"
-			if err := os.WriteFile(filepath.Join(dir, ".evo.yaml"), []byte(evoYAML), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(w.dir, ".evo.yaml"), []byte(evoYAML), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			for _, extra := range [][]string{{"--dry-run"}, {"--yes"}} {
@@ -944,8 +952,8 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 					t.Errorf("deploy %v missing CONFIG_INVALID/ssh-dss diagnostic:\nstdout=%s\nstderr=%s", extra, out, errOut)
 				}
 			}
-			if calls := rec.snapshot(); len(calls) != 0 {
-				t.Errorf("expected 0 HTTP calls for deploy with .evo.yaml DSA public_key, got %v", calls)
+			if writes := fake.takeWrites(); len(writes) != 0 {
+				t.Errorf("expected 0 cloud writes for deploy with .evo.yaml DSA public_key, got %v", writes)
 			}
 		})
 
@@ -986,13 +994,15 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 		})
 	}
 
-	// 3. Zero-HTTP CLI + MCP tests for empty public_key (USAGE, exit 1),
+	// 3. Schema-aware CLI + MCP tests for empty public_key (USAGE, exit 1),
 	//    invalid/garbage/private public_key (CONFIG_INVALID, exit 2),
-	//    and file (@path) / stdin (-) inputs carrying ssh-dss.
-	t.Run("zero_http_meta_public_key_empty_invalid_file_and_stdin", func(t *testing.T) {
-		dir, rec := setupZeroHTTPDir(t)
+	//    and file (@path) / stdin (-) inputs carrying ssh-dss — 0 cloud writes.
+	t.Run("schema_refused_meta_public_key_empty_invalid_file_and_stdin", func(t *testing.T) {
+		w, fake := withJSONWorld(t)
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang(i18n.EN)
 
-		// Empty string --meta public_key= -> exit 1 (USAGE), 0 HTTP.
+		// Empty string --meta public_key= -> exit 1 (USAGE), 0 cloud writes.
 		for _, cmdArgs := range [][]string{
 			{"--json", "vm", "create", "web-empty", "--meta", "public_key="},
 			{"--json", "deploy", "plan", "--meta", "public_key="},
@@ -1006,7 +1016,7 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 			}
 		}
 
-		// MCP empty public_key -> USAGE, 0 HTTP.
+		// MCP empty public_key -> USAGE, 0 cloud writes.
 		for _, tool := range []string{"provision", "deploy_plan"} {
 			m, raw, isErr := callStdioMCPTool(t, newMCPServer(nil), tool, map[string]any{
 				"name":           "web-empty",
@@ -1017,7 +1027,7 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 			}
 		}
 
-		// Garbage and private key -> exit 2 (CONFIG_INVALID), 0 HTTP, zero secret echo.
+		// Garbage and private key -> exit 2 (CONFIG_INVALID), 0 cloud writes, zero secret echo.
 		privKey := "-----BEGIN OPENSSH PRIVATE KEY-----\nCLI-SECRET-BODY-NO-ECHO\n-----END OPENSSH PRIVATE KEY-----"
 		for _, badVal := range []string{"not-a-key", privKey} {
 			for _, cmdArgs := range [][]string{
@@ -1037,8 +1047,8 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 			}
 		}
 
-		// @file and stdin (-) carrying ssh-dss -> exit 2 (CONFIG_INVALID), 0 HTTP.
-		dsaPath := filepath.Join(dir, "id_dsa.pub")
+		// @file and stdin (-) carrying ssh-dss -> exit 2 (CONFIG_INVALID), 0 cloud writes.
+		dsaPath := filepath.Join(w.dir, "id_dsa.pub")
 		if err := os.WriteFile(dsaPath, []byte("no-pty "+dsaKey+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -1051,8 +1061,8 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 			t.Fatalf("vm create stdin exit=%d want %d with ssh-dss\nstdout=%s\nstderr=%s", code, clerrors.ExitAuth, out, errOut)
 		}
 
-		if calls := rec.snapshot(); len(calls) != 0 {
-			t.Errorf("expected 0 HTTP calls across all empty/invalid/file/stdin checks, got %v", calls)
+		if writes := fake.takeWrites(); len(writes) != 0 {
+			t.Errorf("expected 0 cloud writes across all empty/invalid/file/stdin checks, got %v", writes)
 		}
 	})
 }

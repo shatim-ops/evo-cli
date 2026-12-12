@@ -63,9 +63,6 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 	if err := CheckUserAuthorizedKeys(e.StateDir); err != nil {
 		return nil, err
 	}
-	if err := images.ValidateEarlyAuthorizedKeysMetadataFields(e.Config.ImageMetadata); err != nil {
-		return nil, inProjectFile(err)
-	}
 	cfg := e.Config
 	projectName := cfg.ProjectName
 	if projectName == "" {

@@ -198,9 +198,6 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 		}
 		params.Meta = meta
 	}
-	if err := images.ValidateEarlyKeyMetadataFields(params.Meta); err != nil {
-		return errResult(err), true
-	}
 
 	if err := authorize(ctx, eng); err != nil {
 		return errResult(err), true

@@ -79,9 +79,6 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 		}
 		p.SSHKey = validKey
 	}
-	if err := images.ValidateEarlyKeyMetadataFields(p.Meta); err != nil {
-		return nil, err
-	}
 	var warnings []string
 	// The SSH public key to inject (if any) is decided by the caller (the MCP
 	// handler defaults it to the agent's deploy key). p.SSHKey == "" means no
