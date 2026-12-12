@@ -156,7 +156,7 @@ func (s *Registry) planS3Rm(ctx context.Context, args map[string]any) (*Plan, er
 	// a key that is not there as done, and a bucket that is not there is
 	// the call's error (NOT_FOUND), not a repeat (D26). The first key at or
 	// after key is key itself when it is there.
-	objs, err := cli.ListObjects(ctx, bucket, key, 0)
+	objs, err := cli.ListAllObjects(ctx, bucket, key)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +277,7 @@ func (s *Registry) planS3BucketDelete(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return nil, err
 	}
-	objs, err := cli.ListObjects(ctx, bucket, "", 0)
+	objs, err := cli.ListAllObjects(ctx, bucket, "")
 	if err != nil {
 		return answered(s.deleteFailed("s3_bucket_delete", bucket, err)), nil
 	}

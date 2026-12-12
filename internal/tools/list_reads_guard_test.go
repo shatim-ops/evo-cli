@@ -786,6 +786,152 @@ func TestS3RmAndBucketDelete_RejectIncompleteOrContradictoryList(t *testing.T) {
 	}
 }
 
+// Pre-write S3 completeness reads (s3_rm and s3_bucket_delete) must continue
+// past a full 1000-key first page when IsTruncated=true:
+//   - with a valid final page 2 -> 2 GETs and normal behavior;
+//   - with HTTP 404 on page 2 -> 2 GETs, API_ERROR, and 0 DELETEs (both preview
+//     and confirmed).
+func TestS3PreWrite_FullPage1000Continuation(t *testing.T) {
+	const (
+		projID = "00000000-0000-4000-8000-000000000001"
+		bucket = "qabucket"
+		target = "item"
+	)
+
+	var p1 strings.Builder
+	p1.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>` + bucket + `</Name><KeyCount>1000</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>p2</NextContinuationToken>`)
+	p1.WriteString(`<Contents><Key>` + target + `</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents>`)
+	for i := 1; i < 1000; i++ {
+		fmt.Fprintf(&p1, `<Contents><Key>%s/%04d</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents>`, target, i)
+	}
+	p1.WriteString(`</ListBucketResult>`)
+	page1 := p1.String()
+	page2OK := `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>` + bucket + `</Name><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>` + target + `/1000</Key><Size>1</Size><LastModified>2026-10-12T10:00:01Z</LastModified></Contents></ListBucketResult>`
+	page2NotFound := `<Error><Code>NoSuchBucket</Code><Message>gone</Message></Error>`
+
+	newS3Reg := func(t *testing.T, handler func(r *http.Request) (*http.Response, error)) *Registry {
+		t.Helper()
+		old := httpretry.DefaultBase
+		httpretry.DefaultBase = roundTripFunc(handler)
+		t.Cleanup(func() { httpretry.DefaultBase = old })
+
+		reg := New(func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config: config.Config{
+					ProjectID: projID, KeyID: "k", Secret: "s",
+					S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: "sk"},
+				},
+				Auth:    staticToken{},
+				Cloud:   provision.NewCloudRuAdapter(&http.Client{}, ""),
+				Printer: output.NewWithWriter(io.Discard, output.ModeText, false),
+			}, nil
+		})
+		reg.SetStateDir(t.TempDir())
+		return reg
+	}
+
+	t.Run("s3_rm_valid_final_page2", func(t *testing.T) {
+		var reads, deletes int
+		reg := newS3Reg(t, func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodDelete {
+				deletes++
+				return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}, Request: r}, nil
+			}
+			reads++
+			body := page1
+			if reads >= 2 {
+				if tok := r.URL.Query().Get("continuation-token"); tok != "p2" {
+					t.Errorf("page 2 continuation-token = %q, want p2", tok)
+				}
+				body = page2OK
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Header:     http.Header{"Content-Type": {"application/xml"}},
+				Request:    r,
+			}, nil
+		})
+
+		prev, prevRaw, _ := callNamed(t, reg, "s3_rm", map[string]any{"bucket": bucket, "key": target})
+		if prev["status"] != "confirmation_required" || reads != 2 || deletes != 0 {
+			t.Fatalf("preview: status=%v reads=%d deletes=%d (%s)", prev["status"], reads, deletes, prevRaw)
+		}
+
+		reads = 0
+		got, raw, failed := callNamed(t, reg, "s3_rm", map[string]any{"bucket": bucket, "key": target, "confirmed": true})
+		if failed || got["status"] != "deleted" || reads != 2 || deletes != 1 {
+			t.Fatalf("confirmed: failed=%v status=%v reads=%d deletes=%d (%s)", failed, got["status"], reads, deletes, raw)
+		}
+	})
+
+	t.Run("s3_bucket_delete_valid_final_page2_reports_not_empty", func(t *testing.T) {
+		var reads, deletes int
+		reg := newS3Reg(t, func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodGet {
+				deletes++
+				return &http.Response{StatusCode: http.StatusMethodNotAllowed, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}, Request: r}, nil
+			}
+			reads++
+			body := page1
+			if reads >= 2 {
+				body = page2OK
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Header:     http.Header{"Content-Type": {"application/xml"}},
+				Request:    r,
+			}, nil
+		})
+
+		got, raw, failed := callNamed(t, reg, "s3_bucket_delete", map[string]any{"bucket": bucket, "confirmed": true})
+		if !failed || got["reason"] != "USAGE" || reads != 2 || deletes != 0 {
+			t.Fatalf("bucket_delete valid page 2: failed=%v reason=%v reads=%d deletes=%d (%s)", failed, got["reason"], reads, deletes, raw)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{"s3_rm_preview_404_page2", "s3_rm", map[string]any{"bucket": bucket, "key": target}},
+		{"s3_rm_confirmed_404_page2", "s3_rm", map[string]any{"bucket": bucket, "key": target, "confirmed": true}},
+		{"s3_bucket_delete_preview_404_page2", "s3_bucket_delete", map[string]any{"bucket": bucket}},
+		{"s3_bucket_delete_confirmed_404_page2", "s3_bucket_delete", map[string]any{"bucket": bucket, "confirmed": true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads, deletes int
+			reg := newS3Reg(t, func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodGet {
+					deletes++
+					return &http.Response{StatusCode: http.StatusMethodNotAllowed, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}, Request: r}, nil
+				}
+				reads++
+				status := http.StatusOK
+				body := page1
+				if reads >= 2 {
+					status = http.StatusNotFound
+					body = page2NotFound
+				}
+				return &http.Response{
+					StatusCode: status,
+					Body:       io.NopCloser(strings.NewReader(body)),
+					Header:     http.Header{"Content-Type": {"application/xml"}},
+					Request:    r,
+				}, nil
+			})
+
+			got, raw, failed := callNamed(t, reg, tc.tool, tc.args)
+			if !failed || got["reason"] != "API_ERROR" || got["status"] == "confirmation_required" || got["status"] == "deleted" || got["status"] == "already_deleted" || reads != 2 || deletes != 0 {
+				t.Fatalf("%s: failed=%v reason=%v status=%v reads=%d deletes=%d (%s)",
+					tc.name, failed, got["reason"], got["status"], reads, deletes, raw)
+			}
+		})
+	}
+}
+
 // Security group mutations that read GET /api/v1/interfaces for blast-radius
 // checks (open_ports, sg_rule_create, sg_rule_delete) must fail closed with
 // API_ERROR and zero POST/DELETE requests when the interface list omits total
@@ -1169,4 +1315,80 @@ func TestFipAttach_MissingInterfacesFallback(t *testing.T) {
 				failed, got["reason"], puts, ifaceReads, raw)
 		}
 	})
+}
+
+// fip_attach must validate every entry in the VM card's explicit interfaces
+// array before choosing an interface: an empty or whitespace-only ID on a
+// primary (or any other) interface must fail closed with API_ERROR and 0 PUTs
+// in both preview and confirmed calls, never falling back to a secondary NIC.
+func TestFipAttach_RejectsInterfaceWithoutID(t *testing.T) {
+	const (
+		fipID  = "11111111-1111-4111-8111-111111111111"
+		vmID   = "22222222-2222-4222-8222-222222222222"
+		nicSec = "33333333-3333-4333-8333-333333333331"
+		nicPri = "33333333-3333-4333-8333-333333333332"
+	)
+
+	fipList := fmt.Sprintf(`{"items":[{"id":%q,"name":"qa-fip","ip_address":"203.0.113.10","state":"available"}],"total":1}`, fipID)
+	vmList := fmt.Sprintf(`{"items":[{"id":%q,"name":"web","state":"running"}],"total":1}`, vmID)
+
+	validSec := fmt.Sprintf(`{"id":%q,"name":"nic-sec","ip_address":"10.0.0.2","primary":false}`, nicSec)
+	validPri := fmt.Sprintf(`{"id":%q,"name":"nic-pri","ip_address":"10.0.0.3","primary":true}`, nicPri)
+	emptyPri := `{"id":"","name":"nic-pri","ip_address":"10.0.0.3","primary":true}`
+	spacePri := `{"id":"  \t ","name":"nic-pri","ip_address":"10.0.0.3","primary":true}`
+	omittedPri := `{"name":"nic-pri","ip_address":"10.0.0.3","primary":true}`
+	spaceSec := `{"id":"   ","name":"nic-sec","ip_address":"10.0.0.2","primary":false}`
+
+	cases := []struct {
+		name   string
+		ifaces string
+	}{
+		{"primary_empty_then_valid_secondary", emptyPri + "," + validSec},
+		{"valid_secondary_then_primary_empty", validSec + "," + emptyPri},
+		{"primary_whitespace_then_valid_secondary", spacePri + "," + validSec},
+		{"valid_secondary_then_primary_whitespace", validSec + "," + spacePri},
+		{"primary_omitted_id_then_valid_secondary", omittedPri + "," + validSec},
+		{"valid_primary_then_secondary_whitespace", validPri + "," + spaceSec},
+	}
+
+	for _, tc := range cases {
+		for _, confirmed := range []bool{false, true} {
+			mode := "preview"
+			if confirmed {
+				mode = "confirmed"
+			}
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				var puts, ifaceReads int
+				vmCard := fmt.Sprintf(`{"id":%q,"name":"web","state":"running","interfaces":[%s]}`, vmID, tc.ifaces)
+				fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+					switch {
+					case r.Method != http.MethodGet:
+						puts++
+						http.Error(w, "unexpected write", http.StatusMethodNotAllowed)
+					case r.URL.Path == "/api/v1/floating-ips":
+						_, _ = io.WriteString(w, fipList)
+					case r.URL.Path == "/api/v1/vms":
+						_, _ = io.WriteString(w, vmList)
+					case r.URL.Path == "/api/v1/vms/"+vmID:
+						_, _ = io.WriteString(w, vmCard)
+					case r.URL.Path == "/api/v1/interfaces":
+						ifaceReads++
+						_, _ = io.WriteString(w, `{"items":[],"total":0}`)
+					default:
+						return false
+					}
+					return true
+				}}
+				args := map[string]any{"fip": fipID, "vm": vmID}
+				if confirmed {
+					args["confirmed"] = true
+				}
+				got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), "fip_attach", args)
+				if !failed || got["reason"] != "API_ERROR" || puts != 0 || ifaceReads != 0 {
+					t.Fatalf("%s (%s): failed=%v reason=%v puts=%d ifaceReads=%d (%s)",
+						tc.name, mode, failed, got["reason"], puts, ifaceReads, raw)
+				}
+			})
+		}
+	}
 }

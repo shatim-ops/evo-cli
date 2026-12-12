@@ -269,27 +269,24 @@ func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Pla
 			return nil, err
 		}
 	}
-	ifaceID, ifaceName := "", ""
 	for _, itf := range ifaces {
-		if id := strings.TrimSpace(itf.ID); itf.Primary && id != "" {
-			ifaceID, ifaceName = id, itf.Name
-			break
-		}
-	}
-	if ifaceID == "" {
-		for _, itf := range ifaces {
-			if id := strings.TrimSpace(itf.ID); id != "" {
-				ifaceID, ifaceName = id, itf.Name
-				break
-			}
-		}
-	}
-	if ifaceID == "" {
-		if len(ifaces) > 0 {
+		if strings.TrimSpace(itf.ID) == "" {
 			return nil, clierrors.New(clierrors.CodeAPIError,
 				i18n.T("VM interface entry is missing an id", "в описании интерфейса ВМ отсутствует id"),
 				"")
 		}
+	}
+	ifaceID, ifaceName := "", ""
+	for _, itf := range ifaces {
+		if itf.Primary {
+			ifaceID, ifaceName = strings.TrimSpace(itf.ID), itf.Name
+			break
+		}
+	}
+	if ifaceID == "" && len(ifaces) > 0 {
+		ifaceID, ifaceName = strings.TrimSpace(ifaces[0].ID), ifaces[0].Name
+	}
+	if ifaceID == "" {
 		return nil, usageErr("VM %s has no interface to attach to", "у ВМ %s нет интерфейса для привязки", vmRef)
 	}
 	// The address and the VM as they are (FB130-1): the address already

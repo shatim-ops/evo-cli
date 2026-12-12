@@ -8,9 +8,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/minio/minio-go/v7"
@@ -318,6 +320,141 @@ func TestListObjects_ContextCanceled(t *testing.T) {
 		got, err := c.ListObjects(ctx, "demo-bucket", "", 100)
 		if !errors.Is(err, context.Canceled) || got != nil {
 			t.Fatalf("got=%v err=%v, want nil and context.Canceled (must discard partial page 1)", got, err)
+		}
+	})
+}
+
+func makeListBucketPageXML(bucket string, keys []string, nextToken string) string {
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>`)
+	b.WriteString(bucket)
+	b.WriteString(`</Name><KeyCount>`)
+	b.WriteString(strconv.Itoa(len(keys)))
+	b.WriteString(`</KeyCount><IsTruncated>`)
+	if nextToken != "" {
+		b.WriteString(`true</IsTruncated><NextContinuationToken>`)
+		b.WriteString(nextToken)
+		b.WriteString(`</NextContinuationToken>`)
+	} else {
+		b.WriteString(`false</IsTruncated>`)
+	}
+	for _, k := range keys {
+		b.WriteString(`<Contents><Key>`)
+		b.WriteString(k)
+		b.WriteString(`</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents>`)
+	}
+	b.WriteString(`</ListBucketResult>`)
+	return b.String()
+}
+
+func TestListAllObjects_FullPage1000AndBounds(t *testing.T) {
+	page1Keys := make([]string, 1000)
+	page1Keys[0] = "target"
+	for i := 1; i < 1000; i++ {
+		page1Keys[i] = fmt.Sprintf("target/%04d", i)
+	}
+	page1 := makeListBucketPageXML("demo-bucket", page1Keys, "p2")
+	page2OK := makeListBucketPageXML("demo-bucket", []string{"target/1000", "target/1001"}, "")
+
+	t.Run("full_page_1000_then_valid_final_page", func(t *testing.T) {
+		var reads int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reads++
+			if reads == 1 {
+				_, _ = w.Write([]byte(page1))
+				return
+			}
+			if tok := r.URL.Query().Get("continuation-token"); tok != "p2" {
+				t.Errorf("page 2 continuation-token = %q, want p2", tok)
+			}
+			_, _ = w.Write([]byte(page2OK))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.ListAllObjects(context.Background(), "demo-bucket", "target")
+		if err != nil || len(got) != 1002 || reads != 2 {
+			t.Fatalf("ListAllObjects: len=%d reads=%d err=%v, want 1002, 2, nil", len(got), reads, err)
+		}
+
+		// User-facing bounded ListObjects still stops at the default display limit of 1000.
+		reads = 0
+		bounded, err := c.ListObjects(context.Background(), "demo-bucket", "target", 0)
+		if err != nil || len(bounded) != 1000 || reads != 1 {
+			t.Fatalf("ListObjects(0): len=%d reads=%d err=%v, want 1000, 1, nil", len(bounded), reads, err)
+		}
+	})
+
+	t.Run("full_page_1000_then_404_page2_is_api_error", func(t *testing.T) {
+		var reads int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reads++
+			if reads == 1 {
+				_, _ = w.Write([]byte(page1))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`<Error><Code>NoSuchBucket</Code><Message>gone</Message></Error>`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.ListAllObjects(context.Background(), "demo-bucket", "target")
+		if err == nil || got != nil || clierrors.Reason(err) != clierrors.CodeAPIError || reads != 2 {
+			t.Fatalf("ListAllObjects 404 on page 2: got=%v reads=%d err=%v (reason=%s), want nil, 2, API_ERROR",
+				got, reads, err, clierrors.Reason(err))
+		}
+	})
+
+	t.Run("exceeding_page_limit_fails_closed", func(t *testing.T) {
+		oldPages := maxS3ListPages
+		maxS3ListPages = 2
+		t.Cleanup(func() { maxS3ListPages = oldPages })
+
+		var reads int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reads++
+			_, _ = w.Write([]byte(makeListBucketPageXML("demo-bucket", []string{fmt.Sprintf("k-%d", reads)}, fmt.Sprintf("tok-%d", reads+1))))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.ListAllObjects(context.Background(), "demo-bucket", "")
+		if err == nil || got != nil || clierrors.Reason(err) != clierrors.CodeAPIError || reads != 2 {
+			t.Fatalf("exceeding page limit: got=%v reads=%d err=%v (reason=%s), want nil, 2, API_ERROR",
+				got, reads, err, clierrors.Reason(err))
+		}
+	})
+
+	t.Run("exceeding_key_limit_fails_closed", func(t *testing.T) {
+		oldKeys := maxS3ListKeys
+		maxS3ListKeys = 3
+		t.Cleanup(func() { maxS3ListKeys = oldKeys })
+
+		var reads int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reads++
+			_, _ = w.Write([]byte(makeListBucketPageXML("demo-bucket", []string{"a", "b", "c", "d"}, "")))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.ListAllObjects(context.Background(), "demo-bucket", "")
+		if err == nil || got != nil || clierrors.Reason(err) != clierrors.CodeAPIError || reads != 1 {
+			t.Fatalf("exceeding key limit: got=%v reads=%d err=%v (reason=%s), want nil, 1, API_ERROR",
+				got, reads, err, clierrors.Reason(err))
 		}
 	})
 }

@@ -1372,7 +1372,7 @@ func (s *Registry) normalizeManifest(ctx context.Context, m *stack.Manifest) ([]
 		}
 		// An object already at the key is not the stack's: its s3 step
 		// would overwrite it and stack_destroy delete it (G130-03, D41).
-		objs, err := cli.ListObjects(ctx, m.S3[i].Bucket, m.S3[i].Key, 0)
+		objs, err := cli.ListAllObjects(ctx, m.S3[i].Bucket, m.S3[i].Key)
 		if err != nil {
 			return nil, nil, fmt.Errorf(i18n.T("s3[%d]: list objects: %w", "s3[%d]: список объектов: %w"), i, err)
 		}

@@ -91,7 +91,13 @@ func New(cfg Config) (*Client, error) {
 
 const (
 	maxS3ListBody  = 16 << 20
+	s3ListPageSize = 1000
+)
+
+// Protective bounds on paginated object listing (overridable in package tests).
+var (
 	maxS3ListPages = 1000
+	maxS3ListKeys  = maxS3ListPages * s3ListPageSize
 )
 
 type s3OpKind int
@@ -108,24 +114,32 @@ type s3OpGuardKey struct{}
 // cancels the per-operation context so minio does not retry them as transient
 // transport failures.
 type s3OpGuard struct {
-	kind       s3OpKind
-	bucket     string
-	cancel     context.CancelFunc
-	mu         sync.Mutex
-	err        error
-	seenTokens map[string]bool
-	seenKeys   map[string]struct{}
-	pages      int
+	kind             s3OpKind
+	bucket           string
+	completeRequired bool
+	cancel           context.CancelFunc
+	mu               sync.Mutex
+	err              error
+	seenTokens       map[string]bool
+	seenKeys         map[string]struct{}
+	pages            int
+	complete         bool
 }
 
-func withS3OpGuard(ctx context.Context, kind s3OpKind, bucket string) (context.Context, *s3OpGuard, context.CancelFunc) {
+func withS3OpGuard(ctx context.Context, kind s3OpKind, bucket string, completeRequired bool) (context.Context, *s3OpGuard, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(ctx)
-	g := &s3OpGuard{kind: kind, bucket: bucket, cancel: cancel}
+	g := &s3OpGuard{kind: kind, bucket: bucket, completeRequired: completeRequired, cancel: cancel}
 	if kind == s3OpListObjects {
 		g.seenTokens = map[string]bool{}
 		g.seenKeys = map[string]struct{}{}
 	}
 	return context.WithValue(ctx, s3OpGuardKey{}, g), g, cancel
+}
+
+func (g *s3OpGuard) isComplete() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.pages > 0 && g.complete
 }
 
 func (g *s3OpGuard) fail(err error) error {
@@ -336,7 +350,9 @@ func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			guard.mu.Lock()
 			guard.pages++
-			overPages := guard.pages > maxS3ListPages
+			guard.complete = !truncated
+			overHardPages := guard.pages > maxS3ListPages
+			overCompletePages := guard.completeRequired && guard.pages == maxS3ListPages && truncated
 			var dupKey string
 			for _, k := range keys {
 				if _, dup := guard.seenKeys[k]; dup {
@@ -345,6 +361,7 @@ func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				}
 				guard.seenKeys[k] = struct{}{}
 			}
+			overKeys := guard.completeRequired && len(guard.seenKeys) > maxS3ListKeys
 			repeatedTok := false
 			if truncated {
 				if reqTok := req.URL.Query().Get("continuation-token"); reqTok != "" {
@@ -357,7 +374,7 @@ func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				}
 			}
 			guard.mu.Unlock()
-			if overPages {
+			if overHardPages {
 				return nil, guard.fail(pager.Named("s3: list objects", pager.TooManyPages(maxS3ListPages)))
 			}
 			if repeatedTok {
@@ -365,6 +382,13 @@ func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			if dupKey != "" {
 				return nil, guard.fail(pager.Incomplete(i18n.Tf("S3 list returned duplicate object key %q", "список S3 вернул повторный ключ объекта %q", dupKey)))
+			}
+			if overCompletePages {
+				return nil, guard.fail(pager.Named("s3: list objects", pager.TooManyPages(maxS3ListPages)))
+			}
+			if overKeys {
+				return nil, guard.fail(pager.Named("s3: list objects", pager.Incomplete(
+					i18n.Tf("more than %d objects", "больше %d объектов", maxS3ListKeys))))
 			}
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(body))
@@ -382,7 +406,7 @@ type Bucket struct {
 // ListBuckets lists all buckets.
 func (c *Client) ListBuckets(ctx context.Context) ([]Bucket, error) {
 	ctx = httpretry.Operation(ctx)
-	opCtx, guard, cancel := withS3OpGuard(ctx, s3OpListBuckets, "")
+	opCtx, guard, cancel := withS3OpGuard(ctx, s3OpListBuckets, "", false)
 	defer cancel()
 	bs, err := c.mc.ListBuckets(opCtx)
 	if gErr := guard.getErr(); gErr != nil {
@@ -411,18 +435,36 @@ type Object struct {
 	LastModified string `json:"last_modified,omitempty"`
 }
 
-// ListObjects lists up to maxKeys objects under prefix.
+// ListObjects lists up to maxKeys objects under prefix for user-facing display.
+// Non-positive maxKeys defaults to 1000.
 func (c *Client) ListObjects(ctx context.Context, bucket, prefix string, maxKeys int) ([]Object, error) {
 	ctx = httpretry.Operation(ctx)
 	if maxKeys <= 0 {
-		maxKeys = 1000
+		maxKeys = s3ListPageSize
 	}
-	opCtx, guard, cancel := withS3OpGuard(ctx, s3OpListObjects, bucket)
+	return listObjects(ctx, c.mc, bucket, prefix, maxKeys, false)
+}
+
+// ListAllObjects lists every object under prefix until the final page
+// (IsTruncated=false). Intended for pre-write completeness checks; fails closed
+// with API_ERROR if pagination breaks, does not reach the final page, or
+// exceeds protective bounds.
+func (c *Client) ListAllObjects(ctx context.Context, bucket, prefix string) ([]Object, error) {
+	ctx = httpretry.Operation(ctx)
+	return listObjects(ctx, c.mc, bucket, prefix, 0, true)
+}
+
+func listObjects(ctx context.Context, mc *minio.Client, bucket, prefix string, maxKeys int, complete bool) ([]Object, error) {
+	opCtx, guard, cancel := withS3OpGuard(ctx, s3OpListObjects, bucket, complete)
 	defer cancel()
-	opts := minio.ListObjectsOptions{Prefix: prefix, Recursive: true, MaxKeys: maxKeys}
+	pageSize := s3ListPageSize
+	if !complete && maxKeys > 0 && maxKeys < pageSize {
+		pageSize = maxKeys
+	}
+	opts := minio.ListObjectsOptions{Prefix: prefix, Recursive: true, MaxKeys: pageSize}
 	var out []Object
 	seenKeys := make(map[string]struct{})
-	for obj := range c.mc.ListObjectsIter(opCtx, bucket, opts) {
+	for obj := range mc.ListObjectsIter(opCtx, bucket, opts) {
 		if gErr := guard.getErr(); gErr != nil {
 			return nil, gErr
 		}
@@ -437,7 +479,7 @@ func (c *Client) ListObjects(ctx context.Context, bucket, prefix string, maxKeys
 		}
 		seenKeys[obj.Key] = struct{}{}
 		out = append(out, Object{Key: obj.Key, Size: obj.Size, LastModified: obj.LastModified.Format(time.RFC3339)})
-		if len(out) >= maxKeys {
+		if !complete && len(out) >= maxKeys {
 			break
 		}
 	}
@@ -446,6 +488,9 @@ func (c *Client) ListObjects(ctx context.Context, bucket, prefix string, maxKeys
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if complete && !guard.isComplete() {
+		return nil, pager.Incomplete(i18n.T("S3 object list did not reach the final page", "список объектов S3 не дошёл до конечной страницы"))
 	}
 	return out, nil
 }
@@ -468,7 +513,7 @@ func (e *TooLargeError) Error() string {
 // the limit: an object can be up to 5 TB (docs, Object Storage limits).
 func (c *Client) GetObject(ctx context.Context, bucket, key string, limit int64) ([]byte, error) {
 	ctx = httpretry.Operation(ctx)
-	opCtx, guard, cancel := withS3OpGuard(ctx, s3OpOther, bucket)
+	opCtx, guard, cancel := withS3OpGuard(ctx, s3OpOther, bucket, false)
 	defer cancel()
 	obj, err := c.mc.GetObject(opCtx, bucket, key, minio.GetObjectOptions{})
 	if gErr := guard.getErr(); gErr != nil {
