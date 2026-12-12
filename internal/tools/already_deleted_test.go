@@ -302,8 +302,11 @@ func TestAlreadyDeleted_Answer(t *testing.T) {
 	if m["status"] != "already_deleted" || m["existed"] != false || m["disk_id"] != goneID {
 		t.Errorf("answer: %s", text)
 	}
-	if note, _ := m["note"].(string); !strings.Contains(note, goneID) || !strings.Contains(note, "disk_id") {
-		t.Errorf("note: %q", note)
+	if note, _ := m["note"].(string); strings.Contains(note, goneID) || !strings.Contains(note, "disk_id") {
+		t.Errorf("note must reference disk_id without leaking raw id: %q", note)
+	}
+	if u := stringList(m["_untrusted"]); !slices.Contains(u, "disk_id") || slices.Contains(u, "note") || slices.Contains(u, "status") {
+		t.Errorf("_untrusted = %v, want disk_id marked and note/status unmarked", u)
 	}
 	if _, _, ok := r.alreadyDeleted("disk_delete", "", goneID, clerrors.New(clerrors.CodeAPIError, "boom", "")); ok {
 		t.Error("an API error read as gone")

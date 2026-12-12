@@ -3908,14 +3908,19 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			unconfirmedIDs = ids
 			for _, m := range rel {
 				lostReleased = append(lostReleased, m.Name)
-				msg += i18n.Tf("; released floating IP %s, requested with no answer from the cloud",
-					"; освобождён floating IP %s, запрошенный ранее без ответа облака", m.Name)
+			}
+			if len(lostReleased) == 1 {
+				msg += i18n.T("; released floating IP requested with no answer from the cloud (see lost_floating_ips_released)",
+					"; освобождён floating IP, запрошенный ранее без ответа облака (см. lost_floating_ips_released)")
+			} else if len(lostReleased) > 1 {
+				msg += i18n.T("; released floating IPs requested with no answer from the cloud (see lost_floating_ips_released)",
+					"; освобождены floating IP, запрошенные ранее без ответа облака (см. lost_floating_ips_released)")
 			}
 			for _, m := range miss {
 				lostMissing = append(lostMissing, m.Name)
-				msg += i18n.Tf("; floating IP %s, requested %s with no answer, is not listed. The receipt was kept. Check the request and address ID in the cloud before deciding whether to release it",
-					"; floating IP %s, запрошенный %s без ответа облака, в списке не найден. Квитанция сохранена. Перед решением об освобождении сверьте запрос и ID адреса в облаке",
-					m.Name, m.RequestedAt.UTC().Format(time.RFC3339))
+				msg += i18n.Tf("; floating IP requested %s with no answer is not listed (see lost_floating_ips_not_found). The receipt was kept. Check the request and address ID in the cloud before deciding whether to release it",
+					"; floating IP, запрошенный %s без ответа облака, в списке не найден (см. lost_floating_ips_not_found). Квитанция сохранена. Перед решением об освобождении сверьте запрос и ID адреса в облаке",
+					m.RequestedAt.UTC().Format(time.RFC3339))
 			}
 			if lerr != nil {
 				extraPending = true

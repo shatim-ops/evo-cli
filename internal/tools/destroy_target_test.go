@@ -255,7 +255,8 @@ func TestDestroy_RuleCleanupErrorKeepsRecordedVM(t *testing.T) {
 }
 
 // The destroy message explains how to verify a missing floating-IP receipt
-// in either language. The receipt remains available for that check.
+// in either language without embedding receipt.Name in unmarked prose. The
+// receipt remains available for that check.
 func TestDestroyTargeted_MissingAddressReceiptInBothLanguages(t *testing.T) {
 	original := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(original) })
@@ -282,22 +283,95 @@ func TestDestroyTargeted_MissingAddressReceiptInBothLanguages(t *testing.T) {
 			if err := state.Write(path, &state.File{LostFloatingIPs: marks}); err != nil {
 				t.Fatal(err)
 			}
-			text, failed := r.handlers["destroy"](t.Context(), map[string]any{"vm_id": vmID, "confirmed": true})
+			m, text, failed := callNamed(t, r, "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
 			var answer struct {
-				Message        string
+				Status         string   `json:"status"`
+				Message        string   `json:"message"`
 				CleanupPending bool     `json:"cleanup_pending"`
+				NotFound       []string `json:"lost_floating_ips_not_found"`
 				Unconfirmed    []string `json:"lost_floating_ip_ids_unconfirmed"`
+				Untrusted      []string `json:"_untrusted"`
 			}
 			if err := json.Unmarshal([]byte(text), &answer); err != nil || failed || !answer.CleanupPending || !slices.Equal(answer.Unconfirmed, ids) {
 				t.Fatalf("expected outstanding address cleanup, got %s", text)
 			}
-			if !strings.Contains(answer.Message, tc.guidance) || !strings.Contains(answer.Message, receipt.Name) ||
-				strings.Contains(text, foreign.Name) || cloud.releasedFIP != "" {
-				t.Errorf("expected verification of the missing address before release: %s", text)
+			if !slices.Equal(answer.NotFound, []string{receipt.Name}) {
+				t.Errorf("lost_floating_ips_not_found = %v, want [%s]: %s", answer.NotFound, receipt.Name, text)
+			}
+			if !slices.Contains(answer.Untrusted, "lost_floating_ips_not_found") || !slices.Contains(answer.Untrusted, "lost_floating_ip_ids_unconfirmed") {
+				t.Errorf("_untrusted = %v, must include lost_floating_ips_not_found and lost_floating_ip_ids_unconfirmed: %s", answer.Untrusted, text)
+			}
+			if slices.Contains(answer.Untrusted, "status") || slices.Contains(answer.Untrusted, "message") {
+				t.Errorf("_untrusted = %v, must not mark status or message: %s", answer.Untrusted, text)
+			}
+			if answer.Status != "ok" || m["status"] != "ok" {
+				t.Errorf("status = %q, want ok: %s", answer.Status, text)
+			}
+			if !strings.Contains(answer.Message, tc.guidance) || !strings.Contains(answer.Message, "lost_floating_ips_not_found") ||
+				strings.Contains(answer.Message, receipt.Name) || strings.Contains(text, foreign.Name) || cloud.releasedFIP != "" {
+				t.Errorf("expected verification of the missing address without leaking receipt.Name into message: %s", text)
 			}
 			sf, err := state.Read(path)
 			if err != nil || !slices.Equal(sf.LostFloatingIPs, marks) {
 				t.Errorf("receipts after destroy: %v (%v)", sf, err)
+			}
+		})
+	}
+}
+
+// A lost floating-IP receipt found in the project's floating IP list is
+// released; its name appears only in _untrusted-marked lost_floating_ips_released
+// and never in unmarked message prose in either language.
+func TestDestroyTargeted_ReleasedAddressReceiptInBothLanguages(t *testing.T) {
+	original := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(original) })
+	const vmID = "0000a1a1-0000-4000-8000-000000000001"
+	for _, tc := range []struct{ lang, outcome string }{
+		{i18n.EN, "released floating IP requested with no answer from the cloud (see lost_floating_ips_released)"},
+		{i18n.RU, "освобождён floating IP, запрошенный ранее без ответа облака (см. lost_floating_ips_released)"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			receipt := state.LostFloatingIP{ID: "fip-lost-1", Name: "lost-fip-release", ProjectID: "p", VMID: vmID, VMName: "web", RequestedAt: time.Unix(1792000000, 0).UTC()}
+			foreign := receipt
+			foreign.Name, foreign.ID, foreign.ProjectID = "foreign-address", "foreign-id", "other"
+			cloud := &fipNameCloud{
+				fips: []*provision.FloatingIP{{ID: "fip-lost-1", Name: receipt.Name}},
+			}
+			r, dir := targetRegistry(t, cloud)
+			path := state.DefaultPath(dir)
+			if err := state.Write(path, &state.File{LostFloatingIPs: []state.LostFloatingIP{receipt, foreign}}); err != nil {
+				t.Fatal(err)
+			}
+			_, text, failed := callNamed(t, r, "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+			var answer struct {
+				Status         string   `json:"status"`
+				Message        string   `json:"message"`
+				CleanupPending bool     `json:"cleanup_pending"`
+				Released       []string `json:"lost_floating_ips_released"`
+				Untrusted      []string `json:"_untrusted"`
+			}
+			if err := json.Unmarshal([]byte(text), &answer); err != nil || failed || answer.CleanupPending {
+				t.Fatalf("expected clean release of lost address receipt, got %s", text)
+			}
+			if answer.Status != "ok" || cloud.releasedFIP != "fip-lost-1" {
+				t.Errorf("status=%q releasedFIP=%q, want ok and fip-lost-1: %s", answer.Status, cloud.releasedFIP, text)
+			}
+			if !slices.Equal(answer.Released, []string{receipt.Name}) {
+				t.Errorf("lost_floating_ips_released = %v, want [%s]: %s", answer.Released, receipt.Name, text)
+			}
+			if !slices.Contains(answer.Untrusted, "lost_floating_ips_released") {
+				t.Errorf("_untrusted = %v, must include lost_floating_ips_released: %s", answer.Untrusted, text)
+			}
+			if slices.Contains(answer.Untrusted, "status") || slices.Contains(answer.Untrusted, "message") {
+				t.Errorf("_untrusted = %v, must not mark status or message: %s", answer.Untrusted, text)
+			}
+			if !strings.Contains(answer.Message, tc.outcome) || strings.Contains(answer.Message, receipt.Name) || strings.Contains(text, foreign.Name) {
+				t.Errorf("message must mention release via lost_floating_ips_released without leaking receipt.Name or foreign receipt: %s", text)
+			}
+			sf, err := state.Read(path)
+			if err != nil || !slices.Equal(sf.LostFloatingIPs, []state.LostFloatingIP{foreign}) {
+				t.Errorf("receipts after release = %+v (%v), want only foreign receipt", sf, err)
 			}
 		})
 	}

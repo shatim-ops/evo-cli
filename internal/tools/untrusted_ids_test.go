@@ -247,9 +247,14 @@ func TestAlreadyDeleted_MarksTargetIDConsistently(t *testing.T) {
 			if !slices.Contains(u, d.arg) {
 				t.Errorf("%s confirmed=%v: already_deleted _untrusted %v lacks target key %q\n%s", name, confirmed, u, d.arg, text)
 			}
-			for _, evoField := range []string{"status", "existed"} {
+			for _, evoField := range []string{"status", "existed", "note"} {
 				if slices.Contains(u, evoField) {
 					t.Errorf("%s confirmed=%v: already_deleted _untrusted %v must not mark evo field %q\n%s", name, confirmed, u, evoField, text)
+				}
+			}
+			if ref, ok := args[d.arg].(string); ok && ref != "" {
+				if note, _ := m["note"].(string); strings.Contains(note, ref) {
+					t.Errorf("%s confirmed=%v: already_deleted unmarked note %q leaked raw target %q\n%s", name, confirmed, note, ref, text)
 				}
 			}
 		}
