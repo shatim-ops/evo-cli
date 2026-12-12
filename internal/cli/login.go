@@ -127,11 +127,18 @@ func newLoginCmd() *cobra.Command {
 				"profile": res.Profile, "key_id": config.MaskKeyID(res.KeyID), "project_id": res.ProjectID,
 				"project_name": res.ProjectName, "service_account": res.Account, "role": res.Role,
 				"key_expires_at": res.KeyExpiresAt.UTC().Format(time.RFC3339), "reused_account": res.AccountReused,
-				"revoked_key_id": revoked, "role_unbounded": res.RoleUnbounded,
+				"revoked_key_id": revoked, "role_unbounded": res.RoleUnbounded, "role_unchanged": res.RoleKept,
 			}
-			// An unbounded role has no term to name (A18-26).
+			// An unbounded role or an unchanged role with an unparseable
+			// expiry has no RFC3339 term to emit; in the unparseable case
+			// role_expiry_unknown marks the state explicitly instead of
+			// substituting key_expires_at.
 			if !res.RoleUnbounded {
-				out["role_expires_at"] = res.RoleExpiresAt.UTC().Format(time.RFC3339)
+				if !res.RoleExpiresAt.IsZero() {
+					out["role_expires_at"] = res.RoleExpiresAt.UTC().Format(time.RFC3339)
+				} else if res.RoleKept {
+					out["role_expiry_unknown"] = true
+				}
 			}
 			if res.PreviousNote != "" {
 				out["warning"] = res.PreviousNote
@@ -143,7 +150,7 @@ func newLoginCmd() *cobra.Command {
 				return printer.JSON(out)
 			}
 			printer.Success(login.TSignedInCLI(config.MaskKeyID(res.KeyID), res.Account, res.ProjectName, res.Profile, res.KeyExpiresAt))
-			printer.Hint(login.TResultRole(res.RoleExpiresAt, res.RoleUnbounded))
+			printer.Hint(login.TResultRoleForKey(res.Account, res.RoleExpiresAt, res.RoleUnbounded, res.KeyExpiresAt, res.RoleKept))
 			if res.AccountReused {
 				prev, _ := revoked.(string)
 				printer.Hint(login.TResultReused(res.Account, prev))
@@ -277,9 +284,9 @@ func (s loginStore) Save(a login.Audience, k login.Saved) error {
 	}
 	prof.ProjectID = k.ProjectID
 	creds.KeyID, creds.Secret = k.KeyID, k.Secret
-	creds.Login = &config.LoginKey{ServiceAccountID: k.ServiceAccountID, AccessKeyID: k.AccessKeyID,
-		KeyExpiresAt: k.KeyExpiresAt.UTC().Format(time.RFC3339), CustomerID: k.CustomerID, Role: k.Role,
-		LoggedInAs: k.Login, LoginAt: k.LoginAt.UTC().Format(time.RFC3339)}
+	creds.Login = &config.LoginKey{ServiceAccountID: k.ServiceAccountID, ServiceAccountName: k.ServiceAccountName,
+		AccessKeyID: k.AccessKeyID, KeyExpiresAt: k.KeyExpiresAt.UTC().Format(time.RFC3339), CustomerID: k.CustomerID,
+		Role: k.Role, LoggedInAs: k.Login, LoginAt: k.LoginAt.UTC().Format(time.RFC3339)}
 	creds.BindLoginAudience(name, string(a))
 	return config.SaveProfile(name, prof, creds)
 }

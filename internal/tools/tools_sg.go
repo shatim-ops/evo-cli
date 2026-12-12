@@ -184,10 +184,9 @@ func (s *Registry) planSGRuleDelete(ctx context.Context, args map[string]any) (*
 	if cutsSSH && !boolArg(args, allowCutSSHArg, false) {
 		return nil, cutSSHRefusal(ruleID, group)
 	}
-	words := fmt.Sprintf("%s %s %s %s", rule.Direction, rule.IPProtocol, rule.PortRange, sgRuleSource(rule))
 	p := s.deletePlan("sg_rule_delete",
-		fmt.Sprintf("sg_rule_delete deletes rule %%s (%s) of security group %s.", quoteCloud(words), quoteCloud(group.Name)),
-		fmt.Sprintf("sg_rule_delete удаляет правило %%s (%s) группы безопасности %s.", quoteCloud(words), quoteCloud(group.Name)),
+		"sg_rule_delete deletes the selected rule (see rule and security_group).",
+		"sg_rule_delete удаляет выбранное правило (см. rule и security_group).",
 		ruleID, func() (map[string]any, error) { return map[string]any{"state": rule.State}, nil },
 		func(ctx context.Context) (string, bool) {
 			if err := eng.Cloud.DeleteSecurityGroupRule(ctx, group.ID, ruleID); err != nil {

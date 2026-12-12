@@ -30,10 +30,11 @@ const defaultBaseURL = "https://mk8s.api.cloud.ru"
 
 // Client talks to the mk8s v3 API with a bearer token.
 type Client struct {
-	http      *http.Client
-	base      string
-	token     string
-	projectID string
+	http       *http.Client
+	noRedirect *http.Client
+	base       string
+	token      string
+	projectID  string
 }
 
 // New builds a client. baseURL empty → default.
@@ -41,16 +42,36 @@ func New(token, projectID, baseURL string) *Client {
 	if baseURL == "" {
 		baseURL = defaultBaseURL
 	}
+	noRedir := httpretry.NewClient(60 * time.Second)
+	noRedir.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	return &Client{
-		http:      httpretry.NewClient(60 * time.Second),
-		base:      baseURL,
-		token:     token,
-		projectID: projectID,
+		http:       httpretry.NewClient(60 * time.Second),
+		noRedirect: noRedir,
+		base:       baseURL,
+		token:      token,
+		projectID:  projectID,
 	}
 }
 
 // do performs an HTTP request and returns the raw body + status code.
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body any) ([]byte, int, error) {
+	return c.doWith(ctx, c.http, method, path, query, body)
+}
+
+// doOnceNoRedirect performs a non-retried HTTP request without following 3xx
+// redirects (such as 307/308), so irreversible POST mutations are never
+// replayed automatically by net/http.Client or httpretry.Transport.
+func (c *Client) doOnceNoRedirect(ctx context.Context, method, path string, query url.Values, body any) ([]byte, int, error) {
+	cl := c.noRedirect
+	if cl == nil {
+		cl = c.http
+	}
+	return c.doWith(httpretry.Once(ctx), cl, method, path, query, body)
+}
+
+func (c *Client) doWith(ctx context.Context, cl *http.Client, method, path string, query url.Values, body any) ([]byte, int, error) {
 	if query == nil {
 		query = url.Values{}
 	}
@@ -79,7 +100,7 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.http.Do(req)
+	resp, err := cl.Do(req)
 	if err != nil {
 		return nil, 0, fmt.Errorf(i18n.T("mk8s request failed: %w", "запрос к mk8s не удался: %w"), err)
 	}
@@ -282,6 +303,31 @@ func (c *Client) DeleteCluster(ctx context.Context, id string) (*Operation, erro
 	}
 	var op Operation
 	_ = json.Unmarshal(data, &op)
+	return &op, nil
+}
+
+type upgradeClusterReq struct {
+	ClusterID string `json:"clusterId"`
+	Version   string `json:"version"`
+}
+
+// UpgradeCluster upgrades the control plane of a cluster to an explicit version
+// (ClusterService_Upgrade, POST /v3/clusters/{clusterId}:upgrade) and returns
+// the async operation. Sent once so transport retry never repeats an
+// irreversible upgrade on HTTP 429.
+func (c *Client) UpgradeCluster(ctx context.Context, id, version string) (*Operation, error) {
+	req := upgradeClusterReq{ClusterID: id, Version: version}
+	data, st, err := c.doOnceNoRedirect(ctx, http.MethodPost, "/v3/clusters/"+seg(id)+":upgrade", nil, req)
+	if err != nil {
+		return nil, err
+	}
+	if st != 200 {
+		return nil, apiError(st, data)
+	}
+	var op Operation
+	if err := json.Unmarshal(data, &op); err != nil {
+		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), err)
+	}
 	return &op, nil
 }
 

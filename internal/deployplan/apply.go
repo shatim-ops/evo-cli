@@ -862,8 +862,8 @@ type ForeignVMError struct {
 }
 
 func (e *ForeignVMError) Error() string {
-	return i18n.Tf("a VM named %q already exists (id %q, %s), and this folder's evo did not create it (its state does not record it); nothing was created",
-		"ВМ с именем %q уже есть (id %q, %s), и её создал не evo этой папки (в её state её нет); ничего не создано", e.Name, e.ID, provision.VMStatusPhrase(e.Status))
+	return i18n.Tf("a VM named %q already exists (%s), and this folder's evo did not create it (its state does not record it); nothing was created",
+		"ВМ с именем %q уже есть (%s), и её создал не evo этой папки (в её state её нет); ничего не создано", e.Name, provision.VMIDStatus(e.ID, e.Status))
 }
 
 // findVMByName looks the plan's VM up in its project. GET /vms without a

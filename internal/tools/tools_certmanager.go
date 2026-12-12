@@ -225,7 +225,9 @@ func (s *Registry) planCertDelete(ctx context.Context, args map[string]any) (*Pl
 		if err := cli.Delete(ctx, id, force); err != nil {
 			return s.deleteFailed("cert_delete", id, err)
 		}
-		return toJSON(map[string]any{"status": "deleted", "id": id, "force": force}), false
+		out := map[string]any{"status": "deleted", "id": id, "force": force}
+		cloudText(out, "id")
+		return toJSON(out), false
 	}}, nil
 }
 

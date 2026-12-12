@@ -55,6 +55,7 @@ var parityArgs = map[string]map[string]any{
 	"list":         {},
 	"logs":         {"tail": float64(100)},
 	"vm_get":       {"vm_id": parityVM},
+	"vm_history":   {"vm_id": parityVM},
 	"vm_console":   {"vm_id": parityVM},
 	"vm_start":     {"vm_id": parityStoppedVM},
 	"vm_stop":      {"vm_id": parityRunningVM},
@@ -124,13 +125,15 @@ var parityArgs = map[string]map[string]any{
 	"k8s_nodepools":    {"cluster_id": addonClusterID},
 	"k8s_nodepool_get": {"nodepool_id": parityVM},
 	// The pool of the world has two nodes: three is a scale up.
-	"k8s_nodepool_scale":  {"nodepool_id": parityVM, "count": 3},
-	"k8s_nodepool_delete": {"nodepool_id": parityVM},
-	"k8s_addons":          {"query": "cert"},
-	"k8s_addon_versions":  {"name": "cert-manager"},
-	"k8s_delete":          {"cluster_id": addonClusterID},
-	"k8s_add_nodepool":    {"cluster_id": addonClusterID, "name": "pool-2", "zone": pvZone},
-	"k8s_add_addon":       {"cluster_id": addonClusterID, "name": "cert-manager"},
+	"k8s_nodepool_scale":   {"nodepool_id": parityVM, "count": 3},
+	"k8s_nodepool_upgrade": {"nodepool_id": parityVM, "version": "v1.32.1"},
+	"k8s_nodepool_delete":  {"nodepool_id": parityVM},
+	"k8s_upgrade":          {"cluster_id": addonClusterID, "version": "v1.32.1"},
+	"k8s_addons":           {"query": "cert"},
+	"k8s_addon_versions":   {"name": "cert-manager"},
+	"k8s_delete":           {"cluster_id": addonClusterID},
+	"k8s_add_nodepool":     {"cluster_id": addonClusterID, "name": "pool-2", "zone": pvZone},
+	"k8s_add_addon":        {"cluster_id": addonClusterID, "name": "cert-manager"},
 	// A verb that changes the cluster: a read verb runs without consent.
 	"k8s_kubectl": {"cluster_id": addonClusterID, "args": "delete pod web"},
 	"k8s_apply":   {"cluster_id": addonClusterID, "manifest": "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: web\n"},
@@ -285,6 +288,26 @@ var paritySetup = map[string]func(t *testing.T, w parityWorld) (map[string]any, 
 			return nil, func() {}
 		}
 		return map[string]any{"plan_id": id}, func() {}
+	},
+	// k8s_nodepool_upgrade: a node pool can only upgrade to a version at or
+	// below its cluster control plane (upgrade control plane first), so the
+	// parity world serves the parent cluster already on v1.32.1.
+	"k8s_nodepool_upgrade": func(t *testing.T, w parityWorld) (map[string]any, func()) {
+		world := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if world != nil {
+				if resp, err := world(r); resp != nil || err != nil {
+					return resp, err
+				}
+			}
+			if r.URL.Host == "mk8s.api.cloud.ru" && r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+addonClusterID {
+				rec := httptest.NewRecorder()
+				_, _ = io.WriteString(rec, `{"id":"`+addonClusterID+`","name":"k8s-dev","status":"OBJECT_STATUS_RUNNING","version":"v1.32.1","projectId":"`+pvProject+`","controlPlane":{"version":"v1.32.1"},"versionUpgrade":{"upgradeAvailable":false,"availableVersions":[]}}`)
+				return rec.Result(), nil
+			}
+			return nil, nil
+		}
+		return nil, func() { w.rt.extra = world }
 	},
 	// fip_attach: a free floating IP (the preview world has none, so that
 	// destroy bills none); it looks the address up before the question
@@ -682,6 +705,7 @@ var parityAnswers = map[string]string{
 	"GET certificatemanager.api.cloud.ru/v1/certificate/{id}/versions":              `{"versions":[{"id":"v1","state":"ACTIVE","createdAt":"2026-10-15T11:00:00Z"}]}`,
 	"GET certificatemanager.api.cloud.ru/v1/certificate/{id}/version/0:private_key": `{"private_key":"-----BEGIN PRIVATE KEY-----\nparity\n-----END PRIVATE KEY-----\n"}`,
 	"GET certificatemanager.api.cloud.ru/v1/operation/{id}":                         jsonOp,
+	"GET compute.api.cloud.ru/api/v1/tasks":                                         `{"items":[{"id":"` + parityNIC + `","entity_id":"` + parityVM + `","entity_type":"vm","name":"Create VM","status":"complete","created_time":"2026-11-12T10:00:00Z"}],"total":1}`,
 	"GET compute.api.cloud.ru/api/v1/backups/{id}": `{"id":"` + parityVM + `","project_id":"` + pvProject + `","name":"web-copy","state":"created","type":"full","size":20480,"created_at":"2026-11-12T10:00:00Z","tags":[],` +
 		`"resource":{"resource_id":"` + parityVM + `","resource_type":"virtual_machine","resource_exists":true,"resource_state":{"name":"web"}}}`,
 	"GET compute.api.cloud.ru/api/v1/disks/{id}":         `{"id":"` + parityVM + `","name":"old","size":20,"state":"available"}`,
@@ -987,6 +1011,11 @@ type freeFIPCloud struct{ provision.CloudAPI }
 
 func (freeFIPCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
 	return []*provision.FloatingIP{{ID: parityVM, IPAddress: "203.0.113.10", State: "available"}}, nil
+}
+
+// Use the same filtered HTTP reader in the CLI and MCP parity worlds.
+func (p parityCloud) VMTasks(ctx context.Context, project, vm string, offset, limit int) (*provision.VMTaskPage, error) {
+	return p.CloudAPI.(provision.VMTaskReader).VMTasks(ctx, project, vm, offset, limit)
 }
 
 // imageGetCloud returns an image ready in a zone with one required custom

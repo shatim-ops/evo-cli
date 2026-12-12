@@ -100,14 +100,16 @@ type Variant struct {
 	// TokenDrop: the exchange of the code is cut — the connection closes
 	// after the code is used, with no answer (a network break, R3-09).
 	TokenDrop     bool
-	BadIDToken    string // "iss", "aud", "nonce", "sig", "exp": the ID token fails that check
-	Denied        bool   // evaluate and bulk-evaluate: accessGranted false
-	AccountExists bool   // the project already has the account evo (step 13)
-	Conflict409   bool   // POST serviceAccounts: 409, the account appears in the list
-	Perm          Perm   // the account evo exists and holds the role (step 15)
-	PermForbidden bool   // permissions: 403
-	RoleCollision bool   // POST permissions by roleName: 400, by roleId: created
-	AccountLimit  bool   // the project has 10 service accounts, and IAM refuses one more
+	BadIDToken    string        // "iss", "aud", "nonce", "sig", "exp": the ID token fails that check
+	Denied        bool          // evaluate and bulk-evaluate: accessGranted false
+	AccountExists bool          // the project already has the account evo (step 13)
+	Conflict409   bool          // POST serviceAccounts: 409, the account appears in the list
+	Perm          Perm          // the account evo exists and holds the role (step 15)
+	PermExpiresIn time.Duration // when > 0, seeds account evo with a role expiring in this duration
+	Now           func() time.Time
+	PermForbidden bool // permissions: 403
+	RoleCollision bool // POST permissions by roleName: 400, by roleId: created
+	AccountLimit  bool // the project has 10 service accounts, and IAM refuses one more
 	// OtherAccounts: the project has this many accounts of others, and IAM
 	// still creates one more (acceptance C2.1, 06.11: 20, then 18 — no
 	// limit of 10 on the platform).
@@ -140,6 +142,10 @@ type Variant struct {
 	// BeforeKey, when set, runs as POST accessKeys begins: a test acts
 	// while the grant is under way (a Ctrl-C, a second «Grant access»).
 	BeforeKey func()
+	// BeforeAdmin, when set, runs before an /api/ administration request
+	// without holding the world's mutex. Returning true means the hook
+	// handled the response; returning false continues normal handling.
+	BeforeAdmin func(rw http.ResponseWriter, r *http.Request) bool
 	// KeyForbidden: POST accessKeys answers 403 («Риск», R-55: a refusal
 	// of the platform at the key is AUTH_FAILED, as at the account).
 	KeyForbidden bool
@@ -274,19 +280,21 @@ func New(t testing.TB, v Variant) *World {
 	for i := 0; i < v.OrgAccounts; i++ {
 		w.addAccount(fmt.Sprintf("org-%d", i), "").Org = true
 	}
-	if v.AccountExists || v.Conflict409 || v.KeyLimit || v.Perm != PermNone {
+	if v.AccountExists || v.Conflict409 || v.KeyLimit || v.Perm != PermNone || v.PermExpiresIn > 0 {
 		a := w.addAccount("evo", "evo login, earlier")
 		if v.Conflict409 {
 			a.Name = "" // hidden from the first list, shown after the 409
 		}
 		// The account holds the role from an earlier login: a day left, or
 		// a year — shorter or longer than any key of 7, 30 or 90 days.
-		switch v.Perm {
-		case PermShorter:
-			w.seedPermission(a.ID, time.Now().Add(24*time.Hour))
-		case PermLonger:
-			w.seedPermission(a.ID, time.Now().Add(365*24*time.Hour))
-		case PermForever:
+		switch {
+		case v.PermExpiresIn > 0:
+			w.seedPermission(a.ID, w.now().Add(v.PermExpiresIn))
+		case v.Perm == PermShorter:
+			w.seedPermission(a.ID, w.now().Add(24*time.Hour))
+		case v.Perm == PermLonger:
+			w.seedPermission(a.ID, w.now().Add(365*24*time.Hour))
+		case v.Perm == PermForever:
 			w.seedPermission(a.ID, time.Time{})
 		}
 	}
@@ -361,6 +369,9 @@ func (w *World) Keys() []Key {
 
 func (w *World) seedPermission(account string, exp time.Time) {
 	id := w.next("perm")
+	if !exp.IsZero() {
+		exp = exp.Truncate(time.Second)
+	}
 	w.perms[id] = &Permission{ID: id, Subject: account, RoleName: RoleName, RoleID: "role-admin", ExpiresAt: exp}
 }
 
@@ -444,6 +455,11 @@ func fail(rw http.ResponseWriter, code int, msg string) {
 }
 
 func (w *World) serve(rw http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") && w.v.BeforeAdmin != nil {
+		if w.v.BeforeAdmin(rw, r) {
+			return
+		}
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.calls = append(w.calls, r.Method+" "+r.URL.Path)
@@ -562,9 +578,17 @@ func (w *World) token(rw http.ResponseWriter, r *http.Request) {
 	writeJSON(rw, 200, map[string]any{"access_token": w.human, "id_token": id, "expires_in": 3600, "token_type": "Bearer"})
 }
 
+// now returns the fake cloud's current time.
+func (w *World) now() time.Time {
+	if w.v.Now != nil {
+		return w.v.Now()
+	}
+	return time.Now()
+}
+
 // idToken signs the ID token of step 7, broken as BadIDToken says.
 func (w *World) idToken(nonce string) string {
-	now := time.Now()
+	now := w.now()
 	claims := map[string]any{"iss": w.Issuer, "aud": []string{ClientID}, "sub": UserID,
 		"nonce": nonce, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()}
 	switch w.v.BadIDToken {
@@ -788,6 +812,9 @@ func (w *World) listPermissions(rw http.ResponseWriter, r *http.Request) {
 		if f["subject_id"] == p.Subject && f["resource_id"] == Project && (f["role_name"] == "" || f["role_name"] == p.RoleName) {
 			item := map[string]any{"id": p.ID, "roleName": p.RoleName, "subjectId": p.Subject,
 				"resourceId": Project, "enabled": true}
+			if p.RoleID != "" {
+				item["primaryRoleId"] = p.RoleID
+			}
 			// An unbounded role has no expiresAt.
 			if !p.ExpiresAt.IsZero() {
 				item["expiresAt"] = p.ExpiresAt.UTC().Format(time.RFC3339)
@@ -866,7 +893,7 @@ func (w *World) createPermission(rw http.ResponseWriter, r *http.Request) {
 	}
 	id := w.next("perm")
 	w.perms[id] = &Permission{ID: id, Subject: body.SubjectID, RoleName: RoleName, RoleID: "role-admin", ExpiresAt: body.ExpiresAt}
-	writeJSON(rw, 200, map[string]any{"id": id, "roleName": RoleName, "expiresAt": body.ExpiresAt, "enabled": true})
+	writeJSON(rw, 200, map[string]any{"id": id, "roleName": RoleName, "primaryRoleId": "role-admin", "expiresAt": body.ExpiresAt, "enabled": true})
 }
 
 func (w *World) updatePermission(rw http.ResponseWriter, r *http.Request, id string) {
@@ -880,7 +907,11 @@ func (w *World) updatePermission(rw http.ResponseWriter, r *http.Request, id str
 		fail(rw, 404, "permission not found")
 	default:
 		p.ExpiresAt = body.ExpiresAt
-		writeJSON(rw, 200, map[string]any{"id": id, "roleName": p.RoleName, "expiresAt": p.ExpiresAt})
+		item := map[string]any{"id": id, "roleName": p.RoleName, "expiresAt": p.ExpiresAt}
+		if p.RoleID != "" {
+			item["primaryRoleId"] = p.RoleID
+		}
+		writeJSON(rw, 200, item)
 	}
 }
 
@@ -899,7 +930,7 @@ func (w *World) accessKeys(rw http.ResponseWriter, r *http.Request) {
 			n = 50
 		}
 		for i := 0; i < n; i++ {
-			list = append(list, map[string]any{"id": fmt.Sprintf("other-key-%d", i)})
+			list = append(list, map[string]any{"id": fmt.Sprintf("other-key-%d", i), "keyId": fmt.Sprintf("other-keyid-%d", i)})
 		}
 		for _, k := range w.keys {
 			if k.Account == account {
@@ -929,7 +960,7 @@ func (w *World) accessKeys(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 		k := &Key{ID: w.next("key"), KeyID: w.next("keyid"), Secret: w.secret("keysecret"), Account: account,
-			Description: body.Description, ExpiredAt: time.Now().Add(ttl)}
+			Description: body.Description, ExpiredAt: w.now().Add(ttl)}
 		w.keys[k.ID] = k
 		if w.v.KeyAnswerLost {
 			if hj, ok := rw.(http.Hijacker); ok {

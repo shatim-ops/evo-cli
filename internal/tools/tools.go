@@ -112,6 +112,11 @@ func (s *Registry) registerTools() {
 			}),
 		},
 		{
+			Name:        "vm_history",
+			Description: "Read the platform's Compute Tasks history for one VM UUID in the current project, including after deletion. Each task has an ID, action, state and creation time. A failed or inconsistent later page returns the verified rows with partial=true. Visibility depends on the key. Offset pagination can change while tasks arrive.",
+			InputSchema: objSchema(map[string]any{"vm_id": uuidProp("VM UUID (from vm_list or the result of provision).")}, "vm_id"),
+		},
+		{
 			Name:        "vm_console",
 			Description: "Where a human opens the console of one VM, by vm_id or name: state, serial_ready and console_available (true only while the VM is running; a condition, not a promise that the console opens). The console opens in the Cloud.ru web console after the person signs in; evo does not open it, hand out a console link or connect to the VM, and an agent has no use for the page. A stopped VM is someone's decision: starting it is vm_start, charged, and the person's call.",
 			InputSchema: objSchema(map[string]any{
@@ -466,6 +471,15 @@ func (s *Registry) registerTools() {
 			}, "cluster_id"),
 		},
 		{
+			Name:        "k8s_upgrade",
+			Description: "Irreversibly upgrade a billable Managed Kubernetes cluster control plane to an explicit version from versionUpgrade.availableVersions ('latest' is refused). Already on version answers already_upgraded; upgrading to same version returns progress. Async — returns operation_id: wait with k8s_operation.",
+			InputSchema: objSchema(map[string]any{
+				"cluster_id": uuidProp("Cluster UUID (from k8s_list)."),
+				"version":    withMinLength(strProp("Explicit target Kubernetes version (from k8s_get versionUpgrade.availableVersions; 'latest' is refused).")),
+				"confirmed":  confirmedProp(),
+			}, "cluster_id", "version"),
+		},
+		{
 			Name:        "k8s_operation",
 			Description: "Poll a Managed Kubernetes async operation by id (from k8s_create, k8s_delete and the node pool changes). Returns {done, error, elapsed_sec, resource_status}. Read-only.",
 			InputSchema: objSchema(map[string]any{
@@ -491,6 +505,15 @@ func (s *Registry) registerTools() {
 				"count":       inRange(0, maxPoolCount, intProp("The number of nodes the pool is to have.")),
 				"confirmed":   confirmedProp(),
 			}, "nodepool_id", "count"),
+		},
+		{
+			Name:        "k8s_nodepool_upgrade",
+			Description: "Irreversibly upgrade a billable Managed Kubernetes node pool to an explicit version from upgrade_versions ('latest' is refused). Nodes may be recreated or restarted. Already on version answers already_upgraded; upgrading to same version returns progress. Async — returns operation_id: wait with k8s_operation.",
+			InputSchema: objSchema(map[string]any{
+				"nodepool_id": uuidProp("Node pool UUID (from k8s_nodepools)."),
+				"version":     withMinLength(strProp("Explicit target Kubernetes version (from k8s_nodepool_get upgrade_versions; 'latest' is refused).")),
+				"confirmed":   confirmedProp(),
+			}, "nodepool_id", "version"),
 		},
 		{
 			Name:        "k8s_nodepool_delete",
@@ -755,7 +778,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "whoami",
-			Description: "Show the profile, masked access key ID, credential and project sources, project_id, IAM token expiry and cache status. Read-only. roles and key_expires_at describe project access and key expiry (roles_note or key_term_note when unknown). key_expires_soon warns within 5 days. With --allow-project, skip the organization inventory and omit visible_projects. With no permitted default, roles_project_id identifies the project checked. Otherwise visible_projects is available when the organization lists projects. Fails with AUTH_REQUIRED, AUTH_FAILED or CONFIG_INVALID. Call it first when calls fail with an authentication error or land in an unexpected project.",
+			Description: "Show the profile, masked access key ID, credential and project sources, project_id, IAM token expiry and cache status. Read-only. service_account names the service account when the active key comes from an evo login profile. roles and key_expires_at describe project access and key expiry (roles_note or key_term_note when unknown). key_expires_soon warns within 5 days. With --allow-project, skip the organization inventory and omit visible_projects. With no permitted default, roles_project_id identifies the project checked. Otherwise visible_projects is available when the organization lists projects. Fails with AUTH_REQUIRED, AUTH_FAILED or CONFIG_INVALID. Call it first when calls fail with an authentication error or land in an unexpected project.",
 			InputSchema: objSchema(nil),
 		},
 		{
@@ -1567,6 +1590,7 @@ func (s *Registry) registerTools() {
 		"status":               s.handleStatus,
 		"list":                 s.handleList,
 		"vm_get":               s.handleVMGet,
+		"vm_history":           s.handleVMHistory,
 		"vm_console":           s.handleVMConsole,
 		"vm_start":             s.gated("vm_start", s.planVMPower("vm_start")),
 		"vm_stop":              s.gated("vm_stop", s.planVMPower("vm_stop")),
@@ -1609,11 +1633,13 @@ func (s *Registry) registerTools() {
 		"k8s_create":           s.gated("k8s_create", s.planK8sCreate),
 		"k8s_kubeconfig":       s.handleK8sKubeconfig,
 		"k8s_delete":           s.gated("k8s_delete", s.planK8sDelete),
+		"k8s_upgrade":          s.gated("k8s_upgrade", s.planK8sUpgrade),
 		"k8s_operation":        s.handleK8sOperation,
 		"k8s_add_nodepool":     s.gated("k8s_add_nodepool", s.planK8sAddNodePool),
 		"k8s_nodepools":        s.handleK8sNodePools,
 		"k8s_nodepool_get":     s.handleK8sNodePoolGet,
 		"k8s_nodepool_scale":   s.gated("k8s_nodepool_scale", s.planK8sNodePoolScale),
+		"k8s_nodepool_upgrade": s.gated("k8s_nodepool_upgrade", s.planK8sNodePoolUpgrade),
 		"k8s_nodepool_delete":  s.gated("k8s_nodepool_delete", s.planK8sNodePoolDelete),
 		"k8s_addons":           s.handleK8sAddons,
 		"k8s_addon_versions":   s.handleK8sAddonVersions,
@@ -1934,8 +1960,8 @@ func (s *Registry) composeChangedSinceConsent(ctx context.Context, args map[stri
 		return answer, true
 	}
 	m["compose_changed_since_consent"] = true
-	m["warning"] = i18n.T("The compose file changed since the consent this call carries (compose_hash): its services or ports may differ. Show the person this preview and ask again; on yes, call deploy with confirmed=true and without compose_hash.",
-		"Compose-файл изменился после согласия, с которым пришёл этот вызов (compose_hash): сервисы или порты могут отличаться. Покажите человеку это превью и спросите снова; при «да» вызовите deploy с confirmed=true без compose_hash.")
+	m["warning"] = i18n.T("The compose file changed since the consent this call carries (compose_hash): its services or ports may differ. Show the person this preview and ask again; on explicit approval, call deploy again without compose_hash.",
+		"Compose-файл изменился после согласия, с которым пришёл этот вызов (compose_hash): сервисы или порты могут отличаться. Покажите человеку это превью и спросите снова; после явного согласия вызовите deploy снова без compose_hash.")
 	return toJSON(m), true
 }
 
@@ -2064,8 +2090,8 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 		}
 		if u.Unchanged {
 			answer["unchanged"] = true
-			answer["message"] = i18n.Tf("The same compose file is already running on VM %s: deploy has nothing to do, and called with confirmed=true it changes nothing. force=true redeploys anyway.",
-				"На ВМ %s уже работает тот же compose-файл: deploy делать нечего, вызов с confirmed=true ничего не изменит. force=true — развернуть заново.",
+			answer["message"] = i18n.Tf("The same compose file is already running on VM %s: deploy has nothing to do and applying it changes nothing. force=true redeploys anyway.",
+				"На ВМ %s уже работает тот же compose-файл: deploy делать нечего, повторное применение ничего не изменит. force=true — развернуть заново.",
 				quoteCloud(firstNonEmptyStr(rec.VMName, rec.VMID)))
 		}
 		return s.deployAddressAnswer(ctx, eng, answer), nil
@@ -2260,6 +2286,25 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	if err != nil {
 		return nil, err
 	}
+	// The repeat of a call its budget cut (D69) finishes that VM: the
+	// question names it, as the call adopts it (creatingVM).
+	actx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
+	rec, vm, err := creatingVM(actx, eng, stringArg(args, "name"), false)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	// Any other VM with the name is refused before building the preview and
+	// calling price-calculation (D73): before, the create went out after
+	// consent and Cloud.ru answered 409.
+	if vm == nil {
+		lctx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
+		ans, refused := vmNameFree(lctx, eng, stringArg(args, "name"), func(string) bool { return false })
+		cancel()
+		if refused {
+			return answered(ans, true), nil
+		}
+	}
 	preview := provisionPreview(eng.Config, zone, args)
 	if preview, err = s.completePreview(ctx, eng, preview); err != nil {
 		if engine.IsNoSubnet(err) {
@@ -2285,24 +2330,6 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 			"provision создаёт платную ВМ (и публичный floating IP, если не задано no_public_ip=true). В preview — ВМ и её цена в месяц."),
 		"will_create": will,
 		"preview":     preview,
-	}
-	// The repeat of a call its budget cut (D69) finishes that VM: the
-	// question names it, as the call adopts it (creatingVM).
-	actx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
-	rec, vm, err := creatingVM(actx, eng, stringArg(args, "name"), false)
-	cancel()
-	if err != nil {
-		return nil, err
-	}
-	// Any other VM with the name is refused now (D73): before, the create
-	// went out after consent and Cloud.ru answered 409.
-	if vm == nil {
-		lctx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
-		ans, refused := vmNameFree(lctx, eng, stringArg(args, "name"), func(string) bool { return false })
-		cancel()
-		if refused {
-			return answered(ans, true), nil
-		}
 	}
 	if vm != nil {
 		status := provisionStatus(vm.Status)
@@ -3723,7 +3750,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	hasFIP := !onlyRuleReceipts && (fipRec.FloatingIPID != "" || fipRec.VMIP != "" || identifyErr != nil)
 
 	preview := destroyTargetPreview(target, alreadyGone, projectID, releaseIP, hasFIP, &fipRec, keptFIP, keptWhy, rulesPlanned)
-	previewMsg := destroyTargetMessage(target, alreadyGone)
+	previewMsg := destroyTargetMessage(alreadyGone)
 	// What this delete leaves open to the internet in the VM's groups
 	// (engine.OpenLeft): the groups its records here name, else those of
 	// its interfaces.
@@ -3744,11 +3771,22 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	}
 	if left := eng.OpenLeft(ctx, projectID, target.ID, groupIDs, engine.ClosingRules(rulesPlanned)); left != nil {
 		preview["open_to_internet_left"] = left
-		// Before the call for approval: assembled from distinct parts so a
-		// cloud VM name matching the prompt phrase cannot split the quote.
-		fact := upperFirst(strings.Join(left.Lines(), "; ")) + "."
-		previewMsg = destroyTargetMessage(target, alreadyGone, fact)
-		preview["message"] = previewMsg
+		// Before the call for approval: a neutral warning from evo;
+		// cloud security group names and rule details stay in open_to_internet_left under "_untrusted".
+		var parts []string
+		if len(left.Groups) > 0 {
+			parts = append(parts, i18n.T("Security group rules in open_to_internet_left stay open to the internet after the delete",
+				"После удаления в интернет останутся открыты правила групп безопасности из поля open_to_internet_left"))
+		}
+		if left.Unread != "" {
+			parts = append(parts, i18n.Tf("Evo could not read what stays open to the internet in the VM's security group (%s; see open_to_internet_left)",
+				"Что останется открытым в интернет в группе безопасности ВМ, evo не узнал (%s; см. open_to_internet_left)", left.Unread))
+		}
+		if len(parts) > 0 {
+			fact := strings.Join(parts, "; ") + "."
+			previewMsg = destroyTargetMessage(alreadyGone, fact)
+			preview["message"] = previewMsg
+		}
 	}
 	preview["provenance"] = engine.ProvenanceOf(engine.ProvenanceVM, target.ID, target.CreatedAt, nil, sf, readErr)
 	if uncheckedErr != nil {
@@ -3865,15 +3903,21 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			msg = i18n.T("VM already deleted (not found in the cloud)",
 				"ВМ уже удалена (в облаке не найдена)")
 		}
+		var keptFIPDetail string
 		if keptFIP != "" {
-			msg += i18n.Tf("; floating IP %q kept: %s — ask the person whether to release it",
-				"; floating IP %q сохранён: %s. Спросите человека, освобождать ли его", keptFIP, keptWhy)
+			keptFIPDetail = i18n.Tf("kept: %s — %s", "сохранён: %s — %s", keptFIP, keptWhy)
+			msg += i18n.T("; floating IP kept (see floating_ip) — ask the person whether to release it",
+				"; floating IP сохранён (см. floating_ip). Спросите человека, освобождать ли его")
 		}
 		fipLeft := false
+		var warnings []string
 		if !releaseIP && fipRec.LegacyFloatingIPPending && identifyErr != nil {
 			// Keeping an address does not settle a contradicted local decision.
-			msg += ". " + identifyErr.Error()
+			warnings = append(warnings, identifyErr.Error())
+			msg += i18n.T("; floating IP cleanup decision is unresolved (see warning)",
+				"; решение об уборке floating IP не урегулировано (см. warning)")
 		}
+		var releasedFIP string
 		if releaseIP && hasFIP {
 			ferr := identifyErr
 			if ferr == nil {
@@ -3881,10 +3925,14 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			}
 			if ferr != nil {
 				fipLeft = true
-				msg += i18n.Tf("; WARNING: release of floating IP %q is unconfirmed; if it was NOT released, charges may continue (%v)",
-					"; ВНИМАНИЕ: освобождение floating IP %q не подтверждено, начисления могут продолжаться (%v)", firstNonEmptyStr(fipRec.VMIP, fipRec.FloatingIPID), ferr)
+				warnings = append(warnings, i18n.Tf("release of floating IP %q is unconfirmed; if it was NOT released, charges may continue (%v)",
+					"освобождение floating IP %q не подтверждено, начисления могут продолжаться (%v)", firstNonEmptyStr(fipRec.VMIP, fipRec.FloatingIPID), ferr))
+				msg += i18n.T("; WARNING: floating IP release is unconfirmed; if it was NOT released, charges may continue (see warning)",
+					"; ВНИМАНИЕ: освобождение floating IP не подтверждено, начисления могут продолжаться (см. warning)")
 			} else if fipRec.FloatingIPID != "" {
-				msg += i18n.T("; released floating IP ", "; освобождён floating IP ") + firstNonEmptyStr(fipRec.VMIP, fipRec.FloatingIPID)
+				releasedFIP = firstNonEmptyStr(fipRec.VMIP, fipRec.FloatingIPID)
+				msg += i18n.T("; released floating IP (see released_floating_ip)",
+					"; освобождён floating IP (см. released_floating_ip)")
 			}
 		}
 		// An unresolved create stays on the deployment until its own address is gone.
@@ -3897,19 +3945,26 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			unconfirmedIDs = ids
 			for _, m := range rel {
 				lostReleased = append(lostReleased, m.Name)
-				msg += i18n.Tf("; released floating IP %s, requested with no answer from the cloud",
-					"; освобождён floating IP %s, запрошенный ранее без ответа облака", m.Name)
+			}
+			if len(lostReleased) == 1 {
+				msg += i18n.T("; released floating IP requested with no answer from the cloud (see lost_floating_ips_released)",
+					"; освобождён floating IP, запрошенный ранее без ответа облака (см. lost_floating_ips_released)")
+			} else if len(lostReleased) > 1 {
+				msg += i18n.T("; released floating IPs requested with no answer from the cloud (see lost_floating_ips_released)",
+					"; освобождены floating IP, запрошенные ранее без ответа облака (см. lost_floating_ips_released)")
 			}
 			for _, m := range miss {
 				lostMissing = append(lostMissing, m.Name)
-				msg += i18n.Tf("; floating IP %s, requested %s with no answer, is not listed. The receipt was kept. Check the request and address ID in the cloud before deciding whether to release it",
-					"; floating IP %s, запрошенный %s без ответа облака, в списке не найден. Квитанция сохранена. Перед решением об освобождении сверьте запрос и ID адреса в облаке",
-					m.Name, m.RequestedAt.UTC().Format(time.RFC3339))
+				msg += i18n.Tf("; floating IP requested %s with no answer is not listed (see lost_floating_ips_not_found). The receipt was kept. Check the request and address ID in the cloud before deciding whether to release it",
+					"; floating IP, запрошенный %s без ответа облака, в списке не найден (см. lost_floating_ips_not_found). Квитанция сохранена. Перед решением об освобождении сверьте запрос и ID адреса в облаке",
+					m.RequestedAt.UTC().Format(time.RFC3339))
 			}
 			if lerr != nil {
 				extraPending = true
-				msg += i18n.Tf("; cleanup of the floating IPs requested with no answer is unconfirmed (%v)",
-					"; уборка floating IP, запрошенных без ответа облака, не подтверждена (%v)", lerr)
+				warnings = append(warnings, i18n.Tf("cleanup of the floating IPs requested with no answer is unconfirmed (%v)",
+					"уборка floating IP, запрошенных без ответа облака, не подтверждена (%v)", lerr))
+				msg += i18n.T("; cleanup of the floating IPs requested with no answer is unconfirmed (see warning)",
+					"; уборка floating IP, запрошенных без ответа облака, не подтверждена (см. warning)")
 			}
 		}
 
@@ -3993,6 +4048,15 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			"deleted_vm": target.ID,
 			"name":       target.Name,
 		}
+		if keptFIPDetail != "" {
+			out["floating_ip"] = keptFIPDetail
+		}
+		if releasedFIP != "" {
+			out["released_floating_ip"] = releasedFIP
+		}
+		if len(warnings) > 0 {
+			out["warning"] = strings.Join(warnings, "; ")
+		}
 		if receiptPending {
 			hint := receiptHint(ctx)
 			out["hint"] = hint
@@ -4022,15 +4086,16 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			out["lost_floating_ip_ids_unconfirmed"] = unconfirmedIDs
 		}
 		if len(rules.Closed) > 0 {
-			msg += i18n.T("; closed ports ", "; закрыты порты ") + strings.Join(rules.Closed, ",")
+			msg += closedPortsMessage(rules.Closed)
 		}
 		if len(rules.Failed) > 0 {
-			msg += i18n.Tf("; WARNING: could not delete the rules for ports %s", "; ВНИМАНИЕ: не удалось удалить правила портов %s", strings.Join(rules.Failed, "; "))
+			msg += i18n.T("; WARNING: could not delete some port rules (see security_group_rules)",
+				"; ВНИМАНИЕ: не удалось удалить часть правил портов (см. security_group_rules)")
 		}
 		if len(rules.Failed) > 0 || uncheckedErr != nil || fipLeft || extraPending {
 			retry := destroyRetry(ctx, target.ID, args, s.projectBound)
 			appendCleanupHint(out, retry)
-			msg += ". " + retry
+			msg += i18n.T(". See hint for the next step.", ". Следующий шаг — в поле hint.")
 		}
 		if !rules.Empty() {
 			out["security_group_rules"] = rules
@@ -4048,6 +4113,27 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		out["message"] = msg
 		return toJSON(out), false
 	}}, nil
+}
+
+// closedPortsMessage formats closed port labels for an unmarked destroy
+// message without embedding raw VM IDs from labelled rules ("80 (vm <uuid>)"):
+// the VM ID stays in deleted_vm and security_group_rules under _untrusted.
+func closedPortsMessage(closed []string) string {
+	ports := make([]string, 0, len(closed))
+	hasVM := false
+	for _, entry := range closed {
+		if port, _, cut := strings.Cut(entry, " (vm "); cut {
+			ports = append(ports, port)
+			hasVM = true
+		} else {
+			ports = append(ports, entry)
+		}
+	}
+	msg := i18n.T("; closed ports ", "; закрыты порты ") + strings.Join(ports, ",")
+	if hasVM {
+		msg += i18n.T(" (see deleted_vm)", " (см. deleted_vm)")
+	}
+	return msg
 }
 
 // Called under the state lock after membership and approval. Read again
@@ -4190,35 +4276,29 @@ func addrLabel(ip, id string) string {
 
 // destroyTargetSummary describes the VM destroy targets without the approval
 // prompt, so warnings such as open_to_internet_left can be placed between the
-// target summary and the approval prompt without searching the cloud VM name.
-func destroyTargetSummary(target *provision.VM, alreadyGone bool) string {
-	// The name and the zone are the cloud's: quoted on one line in evo's
-	// words, as the target beside them is marked (#2427, #2463).
-	label := quoteCloud(target.ID)
-	if target.Name != "" {
-		label = quoteCloud(target.Name) + " (" + quoteCloud(target.ID) + ")"
-	}
-	if z := vmZone(target); z != "" {
-		label += i18n.T(" in zone ", " в зоне ") + quoteCloud(z)
-	}
+// target summary and the approval prompt cleanly.
+// Variant V: prose names the data field (target), while the cloud's VM
+// id, name and zone stay in target under "_untrusted". No confirmed=true
+// in preview prose.
+func destroyTargetSummary(alreadyGone bool) string {
 	if alreadyGone {
-		return i18n.Tf("VM %s is recorded here but is no longer in the cloud: destroy cleans up its local record and releases what is listed below.",
-			"ВМ %s записана здесь, но в облаке её уже нет: destroy удаляет её локальную запись и освобождает перечисленное ниже.", quoteCloud(target.ID))
+		return i18n.T("The VM in target is recorded here but is no longer in the cloud: destroy cleans up its local record and releases what is listed below.",
+			"ВМ из поля target записана здесь, но в облаке её уже нет: destroy удаляет её локальную запись и освобождает перечисленное ниже.")
 	}
-	return i18n.Tf("destroy permanently deletes VM %s and all data on its disks (irreversible).",
-		"destroy безвозвратно удаляет ВМ %s и все данные на её дисках.", label)
+	return i18n.T("destroy permanently deletes the VM in target and all data on its disks (irreversible).",
+		"destroy безвозвратно удаляет ВМ из поля target и все данные на её дисках.")
 }
 
 func destroyApprovalPrompt() string {
-	return i18n.T("Get the user's approval, then call again with confirmed=true.",
-		"Получите согласие пользователя, затем вызовите снова с confirmed=true.")
+	return i18n.T("Get the user's approval before proceeding.",
+		"Получите согласие пользователя перед продолжением.")
 }
 
 // destroyTargetMessage assembles the target summary, any extra warnings (such
 // as open_to_internet_left), and the approval prompt as distinct parts.
-func destroyTargetMessage(target *provision.VM, alreadyGone bool, extra ...string) string {
+func destroyTargetMessage(alreadyGone bool, extra ...string) string {
 	parts := make([]string, 0, len(extra)+2)
-	parts = append(parts, destroyTargetSummary(target, alreadyGone))
+	parts = append(parts, destroyTargetSummary(alreadyGone))
 	for _, e := range extra {
 		if e != "" {
 			parts = append(parts, e)
@@ -4228,6 +4308,10 @@ func destroyTargetMessage(target *provision.VM, alreadyGone bool, extra ...strin
 	return strings.Join(parts, " ")
 }
 
+// destroyTargetPreview is the preview of destroy vm_id=/name=:
+// the VM it deletes, the floating IP it releases or keeps and the port
+// rules evo opened for it (release audit, R-04). The person approving sees
+// which VM goes, not only an instruction.
 func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID string, releaseIP, hasFIP bool,
 	fipRec *state.DeploymentRecord, keptFIP, keptWhy string, rules []sgrules.Planned) map[string]any {
 	tgt := map[string]any{"id": target.ID, "name": target.Name, "zone": vmZone(target), "status": target.Status,
@@ -4235,7 +4319,7 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	if !target.CreatedAt.IsZero() {
 		tgt["created_at"] = target.CreatedAt
 	}
-	msg := destroyTargetMessage(target, alreadyGone)
+	msg := destroyTargetMessage(alreadyGone)
 	fip := i18n.T("none: no floating IP of this VM is known", "нет: floating IP этой ВМ не известен")
 	switch {
 	case keptFIP != "":
@@ -4651,19 +4735,21 @@ var consentWords = map[string]string{
 	"k8s_delete":          consentDeletes,
 	// What is lost with these is data, not a setting the caller names
 	// again (FB19I-29).
-	"disk_delete":      consentDeletes,
-	"image_delete":     consentDeletes,
-	"ar_delete":        consentDeletes,
-	"pg_db_delete":     consentDeletes,
-	"secret_delete":    consentDeletes,
-	"cert_delete":      consentDeletes,
-	"dns_zone_delete":  consentDeletes,
-	"dns_zone_unlink":  consentInterrupts,
-	"vm_stop":          consentInterrupts,
-	"vm_reboot":        consentInterrupts,
-	"secret_value":     consentReveals,
-	"cert_private_key": consentReveals,
-	"s3_put":           consentOverwrites,
+	"disk_delete":          consentDeletes,
+	"image_delete":         consentDeletes,
+	"ar_delete":            consentDeletes,
+	"pg_db_delete":         consentDeletes,
+	"secret_delete":        consentDeletes,
+	"cert_delete":          consentDeletes,
+	"dns_zone_delete":      consentDeletes,
+	"dns_zone_unlink":      consentInterrupts,
+	"vm_stop":              consentInterrupts,
+	"vm_reboot":            consentInterrupts,
+	"k8s_upgrade":          consentInterrupts,
+	"k8s_nodepool_upgrade": consentInterrupts,
+	"secret_value":         consentReveals,
+	"cert_private_key":     consentReveals,
+	"s3_put":               consentOverwrites,
 }
 
 // consentWordless are the deletes (Decl.Delete) whose consent note has
@@ -5061,8 +5147,8 @@ func errAnswer(err error, fields map[string]any) string {
 	if serviceText(err) {
 		untrusted = append([]string{"error"}, untrusted...)
 	}
-	if untrusted != nil {
-		res["_untrusted"] = untrusted
+	if len(untrusted) > 0 {
+		cloudText(res, untrusted...)
 	}
 	// A refusal of rights reads as such in fields of its own, whatever the
 	// service and its reason (decision 21.10): "no role" told apart from

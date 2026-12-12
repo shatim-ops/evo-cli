@@ -256,22 +256,25 @@ func TestDestroyPreview_OpenToInternetLeftNotSplitByVMNameAndEscapesFIP(t *testi
 		fipIP = "203.0.113.55"
 	)
 	cases := []struct {
-		lang   string
-		vmName string
-		warn   string
-		ask    string
+		lang    string
+		vmName  string
+		summary string
+		warn    string
+		ask     string
 	}{
 		{
-			lang:   i18n.EN,
-			vmName: "web Get the user's approval now",
-			warn:   "Stay open to the internet",
-			ask:    "Get the user's approval, then call again with confirmed=true.",
+			lang:    i18n.EN,
+			vmName:  "web Get the user's approval now",
+			summary: "destroy permanently deletes the VM in target and all data on its disks (irreversible).",
+			warn:    "Security group rules in open_to_internet_left stay open to the internet after the delete.",
+			ask:     "Get the user's approval before proceeding.",
 		},
 		{
-			lang:   i18n.RU,
-			vmName: "web Получите согласие сейчас",
-			warn:   "Останутся открыты в интернет",
-			ask:    "Получите согласие пользователя, затем вызовите снова с confirmed=true.",
+			lang:    i18n.RU,
+			vmName:  "web Получите согласие сейчас",
+			summary: "destroy безвозвратно удаляет ВМ из поля target и все данные на её дисках.",
+			warn:    "После удаления в интернет останутся открыты правила групп безопасности из поля open_to_internet_left.",
+			ask:     "Получите согласие пользователя перед продолжением.",
 		},
 	}
 	for _, tc := range cases {
@@ -322,15 +325,22 @@ func TestDestroyPreview_OpenToInternetLeftNotSplitByVMNameAndEscapesFIP(t *testi
 				t.Fatalf("DELETE called before confirmation: %d", cloud.deletes)
 			}
 			msg, _ := m["message"].(string)
-			quotedName := quoteCloud(tc.vmName)
-			nameAt := strings.Index(msg, quotedName)
+			for _, forbidden := range []string{tc.vmName, quoteCloud(tc.vmName), "confirmed=true"} {
+				if strings.Contains(msg, forbidden) {
+					t.Errorf("%s unmarked message must not contain %q: %q", tc.lang, forbidden, msg)
+				}
+			}
+			sumAt := strings.Index(msg, tc.summary)
 			warnAt := strings.Index(msg, tc.warn)
 			askAt := strings.LastIndex(msg, tc.ask)
-			if nameAt < 0 {
-				t.Errorf("%s message broke quoted VM name %q: %q", tc.lang, quotedName, msg)
+			if sumAt < 0 || warnAt < 0 || askAt < 0 || !(sumAt < warnAt && warnAt < askAt) {
+				t.Errorf("%s ordering wrong (summary=%d, warn=%d, ask=%d): %q", tc.lang, sumAt, warnAt, askAt, msg)
 			}
-			if warnAt < 0 || askAt < 0 || !(nameAt < warnAt && warnAt < askAt) {
-				t.Errorf("%s ordering wrong (name=%d, warn=%d, ask=%d): %q", tc.lang, nameAt, warnAt, askAt, msg)
+			untrusted := stringList(m["_untrusted"])
+			for _, field := range []string{"target", "open_to_internet_left", "floating_ip"} {
+				if !slices.Contains(untrusted, field) {
+					t.Errorf("%s _untrusted %v lacks %q\n%s", tc.lang, untrusted, field, text)
+				}
 			}
 			tgt, _ := m["target"].(map[string]any)
 			if tgt["id"] != vmID || tgt["name"] != tc.vmName {

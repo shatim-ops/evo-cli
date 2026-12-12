@@ -67,6 +67,7 @@ var treeRenders = map[string]renderFunc{
 	"image-list":       renderImageList,
 	"image-card":       renderImageCard,
 	"vm-card":          renderVMCard,
+	"vm-history":       renderVMHistory,
 	"marketplace-list": renderMarketplaceList,
 	"addon-list":       renderAddonList,
 	"addon-versions":   renderAddonVersions,
@@ -512,8 +513,14 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 		if c.Raw && printRaw(cmd.OutOrStdout(), cmd.ErrOrStderr(), text, err) {
 			return err
 		}
-		if err != nil || text == "" {
+		if err != nil {
+			if c.Render == "vm-history" && isPartialVMHistory(text) {
+				_ = c.show(cmdPrinter(cmd), cmd.OutOrStdout(), text)
+			}
 			return err
+		}
+		if text == "" {
+			return nil
 		}
 		return c.show(cmdPrinter(cmd), cmd.OutOrStdout(), text)
 	}
@@ -1266,19 +1273,21 @@ func renderList(p *output.Printer, w io.Writer, rows []any, view tableView) {
 	p.Table(headers, out)
 }
 
-// autoColumns picks up to maxAutoColumns keys with scalar values from the
-// first row: the preferred ones first, then the rest by name.
+// autoColumns picks up to maxAutoColumns keys with scalar values across all
+// rows: the preferred ones first, then the rest by name.
 func autoColumns(rows []any) []string {
-	first, _ := rows[0].(map[string]any)
 	scalar := map[string]bool{}
-	for k, v := range first {
-		switch v.(type) {
-		case map[string]any, []any:
-			if named, ok := v.(map[string]any); ok && named["name"] != nil {
-				scalar[k] = true // shown by its name
+	for _, r := range rows {
+		m, _ := r.(map[string]any)
+		for k, v := range m {
+			switch v.(type) {
+			case map[string]any, []any:
+				if named, ok := v.(map[string]any); ok && named["name"] != nil {
+					scalar[k] = true // shown by its name
+				}
+			default:
+				scalar[k] = true
 			}
-		default:
-			scalar[k] = true
 		}
 	}
 	var cols []string
