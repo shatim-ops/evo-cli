@@ -79,6 +79,12 @@ func (b *browser) open(authURL string) error {
 	go func() {
 		defer close(b.ended)
 		c := b.w.Client()
+		if tr, ok := c.Transport.(*http.Transport); ok {
+			tr = tr.Clone()
+			tr.DisableKeepAlives = true
+			c.Transport = tr
+		}
+		defer c.CloseIdleConnections()
 		resp, err := c.Get(authURL)
 		if err != nil {
 			return
