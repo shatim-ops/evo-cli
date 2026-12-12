@@ -249,24 +249,25 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 			FloatingIP:        wantFIP,
 			AttachFIPID:       attachFIPID,
 		},
-		Ports:              p.Ports,
-		PortsSource:        sgrules.Source(p.Cidr),
-		SSH:                SSHSpec{Login: access.login, KeyName: access.keyName},
-		Cost:               PriceVM(ctx, cloud, PriceInput{ProjectID: projectID, VM: vm, PublicIP: wantFIP, Marketplace: image.Type == provision.ImageTypeMarketplace}),
-		Warnings:           warnings,
-		ComposeRequired:    p.ComposeFile != "",
-		ComposeFile:        p.ComposeFile,
-		MetaFields:         access.fields,
-		MetaStatic:         access.static,
-		PublicKey:          p.SSHKey,
-		CallerSSHKey:       p.CallerSSHKey,
-		SSHKeyFingerprint:  access.keyFingerprint,
-		SSHKeyFields:       access.keyFields,
-		MetaSchemaVerified: access.schemaVerified,
-		CallerMetaKey:      access.callerMetaKey,
-		CallerMetaPassword: access.callerMetaPassword,
-		SensitiveFields:    access.sensitiveFields,
-		SourceParams:       p,
+		Ports:                p.Ports,
+		PortsSource:          sgrules.Source(p.Cidr),
+		SSH:                  SSHSpec{Login: access.login, KeyName: access.keyName},
+		Cost:                 PriceVM(ctx, cloud, PriceInput{ProjectID: projectID, VM: vm, PublicIP: wantFIP, Marketplace: image.Type == provision.ImageTypeMarketplace}),
+		Warnings:             warnings,
+		ComposeRequired:      p.ComposeFile != "",
+		ComposeFile:          p.ComposeFile,
+		MetaFields:           access.fields,
+		MetaStatic:           access.static,
+		PublicKey:            p.SSHKey,
+		CallerSSHKey:         p.CallerSSHKey,
+		SSHKeyFingerprint:    access.keyFingerprint,
+		SSHKeyFields:         access.keyFields,
+		SSHKeyFieldsComplete: access.keyFieldsComplete,
+		MetaSchemaVerified:   access.schemaVerified,
+		CallerMetaKey:        access.callerMetaKey,
+		CallerMetaPassword:   access.callerMetaPassword,
+		SensitiveFields:      access.sensitiveFields,
+		SourceParams:         p,
 	}
 	return plan, nil
 }
@@ -446,17 +447,21 @@ func pickImage(ctx context.Context, cloud provision.CloudAPI, projectID, want st
 	return provision.Image{}, false, fmt.Errorf("no images available")
 }
 
-// ParseOwnerPublicKey validates a caller-supplied OpenSSH public key without
-// echoing its raw text on failure.
+// ParseOwnerPublicKey validates a caller-supplied OpenSSH public key (plain or
+// with standard authorized_keys options) without echoing its raw text on failure.
 func ParseOwnerPublicKey(raw string) (string, error) {
-	key := strings.TrimSpace(raw)
-	pub, _, options, _, err := ssh.ParseAuthorizedKey([]byte(key))
-	_, cert := pub.(*ssh.Certificate)
-	if err != nil || len(options) != 0 || cert || strings.ContainsAny(key, "\r\n\x00") {
+	key, ok := images.ParseOwnerPublicKeyLine(raw)
+	if !ok {
+		if images.ContainsUnsupportedDSAKey(raw, true) {
+			return "", clierrors.New(clierrors.CodeConfigInvalid,
+				i18n.T("ssh_key uses unsupported SSH key algorithm ssh-dss (DSA)", "аргумент ssh_key использует неподдерживаемый алгоритм SSH-ключа ssh-dss (DSA)"),
+				i18n.T("DSA (ssh-dss) keys are no longer supported. Generate an Ed25519 key (ssh-keygen -t ed25519) or pass an RSA, ECDSA, or FIDO/SK OpenSSH .pub key in ssh_key or image_metadata.",
+					"Ключи DSA (ssh-dss) больше не поддерживаются. Создайте ключ Ed25519 (ssh-keygen -t ed25519) или передайте в ssh_key или image_metadata публичный ключ RSA, ECDSA или FIDO/SK из файла .pub."))
+		}
 		return "", clierrors.New(clierrors.CodeConfigInvalid,
 			i18n.T("ssh_key requires a valid public SSH key", "аргументу ssh_key нужен корректный публичный SSH-ключ"),
-			i18n.T("Pass one OpenSSH .pub key without authorized_keys options in ssh_key or image_metadata.",
-				"Передайте в ssh_key или image_metadata один публичный ключ OpenSSH из файла .pub без опций authorized_keys."))
+			i18n.T("Pass one OpenSSH .pub key (standard authorized_keys options are allowed) in ssh_key or image_metadata (Ed25519, RSA, ECDSA, or FIDO/SK; DSA/ssh-dss is not supported).",
+				"Передайте в ssh_key или image_metadata один публичный ключ OpenSSH из файла .pub (допустимы стандартные опции authorized_keys; поддерживаются Ed25519, RSA, ECDSA или FIDO/SK; DSA/ssh-dss не поддерживается)."))
 	}
 	return key, nil
 }
@@ -476,6 +481,7 @@ type accessResolution struct {
 	login              string
 	keyName            string
 	keyFields          []string
+	keyFieldsComplete  bool
 	keyFingerprint     string
 	schemaVerified     bool
 	callerMetaKey      bool
@@ -483,18 +489,36 @@ type accessResolution struct {
 	sensitiveFields    []string
 }
 
-func isKeyMetadataField(f provision.ImageMetadataField) bool {
-	if f.FieldType == images.TypePublicKey {
-		return true
+// validateUnverifiedMetaKeys checks explicit image_metadata values when the
+// image schema could not be read: well-known key fields and any key-like value
+// (including legacy ssh-dss/DSA in non-standard field names) must be valid,
+// supported OpenSSH public keys without echoing raw key text on failure.
+func validateUnverifiedMetaKeys(meta map[string]string) error {
+	if len(meta) == 0 {
+		return nil
 	}
-	if f.FieldType != "" && f.FieldType != images.TypeText {
-		return false
+	keys := make([]string, 0, len(meta))
+	for k := range meta {
+		keys = append(keys, k)
 	}
-	switch f.Name {
-	case "ssh_key", "public_key", "ssh_public_key":
-		return true
+	slices.Sort(keys)
+	for _, k := range keys {
+		v := meta[k]
+		if v == "" {
+			continue
+		}
+		isWellKnownKey := images.IsKeyMetadataFieldName(k)
+		if !isWellKnownKey && !images.ContainsUnsupportedDSAKey(v, true) && !images.LooksLikeSSHPublicKey(v) {
+			continue
+		}
+		if images.ContainsUnsupportedDSAKey(v, true) {
+			return images.ErrUnsupportedDSAMetadataField(k)
+		}
+		if _, err := ParseOwnerPublicKey(v); err != nil {
+			return images.ErrInvalidMetadataPublicKey(k)
+		}
 	}
-	return false
+	return nil
 }
 
 // resolveAccess fills the image's metadata by its declared fields
@@ -508,6 +532,12 @@ func resolveAccess(ctx context.Context, cloud provision.CloudAPI, imageID, hostn
 	if err != nil {
 		// Fallback for Ubuntu-style images if the template can't be read.
 		// MetaSchemaVerified remains false so HTTP refuses unverified key delivery.
+		if emptyErr := images.RejectEmptyMetadataValues(p.Meta); emptyErr != nil {
+			return res, nil, emptyErr
+		}
+		if keyErr := validateUnverifiedMetaKeys(p.Meta); keyErr != nil {
+			return res, nil, keyErr
+		}
 		fields := []string{"name", "hostname", "linux_password"}
 		key := "generated-password"
 		if withKey {
@@ -541,12 +571,13 @@ func resolveAccess(ctx context.Context, cloud provision.CloudAPI, imageID, hostn
 	res.fields = filled.PasswordFields
 	res.static = static
 	res.schemaVerified = true
+	res.keyFieldsComplete = true
 	res.callerMetaKey = filled.CallerKey
 	res.callerMetaPassword = filled.CallerPassword
 	res.sensitiveFields = filled.Sensitive
 	if filled.CallerKey {
 		for _, f := range detail.MetadataFields {
-			if isKeyMetadataField(f) {
+			if images.IsKeyMetadataField(f) {
 				if val, ok := static[f.Name]; ok && val != "" {
 					res.keyFields = append(res.keyFields, f.Name)
 					if res.keyFingerprint == "" {

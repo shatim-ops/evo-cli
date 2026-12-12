@@ -21,6 +21,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deploy"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -75,19 +76,27 @@ func loadUserKeyLines(stateDir string) (keys []string, rejected []rejectedKeyLin
 	if err != nil {
 		// A link or another non-regular file is not read, and said: the
 		// person sees why no key of the file goes to the VM (Qwen on #1179).
-		return nil, []rejectedKeyLine{{why: "the file is not a regular file (a symlink?): no key of it is read; delete it and put the keys in a file of its own"}}, name
+		return nil, []rejectedKeyLine{{why: i18n.T(
+			"the file is not a regular file (a symlink?): no key of it is read; delete it and put the keys in a file of its own",
+			"файл не является обычным файлом (символическая ссылка?): ключи из него не читаются; удалите его и поместите ключи в обычный файл",
+		)}}, name
 	}
 	lines := strings.Split(string(raw), "\n")
 	for i := 0; i < len(lines); i++ {
-		line := strings.TrimSpace(lines[i])
+		rawLine := strings.TrimSuffix(lines[i], "\r")
+		if strings.ContainsAny(rawLine, "\r\x00") {
+			rejected = append(rejected, rejectedKeyLine{first: i + 1, last: i + 1, why: i18n.T("not an authorized_keys entry", "не запись authorized_keys")})
+			continue
+		}
+		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		if strings.HasPrefix(line, "-----BEGIN") {
 			// A PEM block: one entry for the whole block, up to its END line.
-			r := rejectedKeyLine{first: i + 1, last: i + 1, why: "not a public key"}
+			r := rejectedKeyLine{first: i + 1, last: i + 1, why: i18n.T("not a public key", "не публичный ключ")}
 			if strings.Contains(line, "PRIVATE KEY") {
-				r.why = "a PRIVATE key: remove it from the file and keep it secret"
+				r.why = i18n.T("a PRIVATE key: remove it from the file and keep it secret", "ПРИВАТНЫЙ ключ: удалите его из файла и храните в тайне")
 			}
 			for j := i + 1; j < len(lines); j++ {
 				if strings.HasPrefix(strings.TrimSpace(lines[j]), "-----END") {
@@ -99,9 +108,14 @@ func loadUserKeyLines(stateDir string) (keys []string, rejected []rejectedKeyLin
 			continue
 		}
 		if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line)); err != nil {
-			why := "not an authorized_keys entry"
-			if t := strings.Fields(line)[0]; knownKeyType(t) {
-				why = "not a valid " + t + " public key"
+			why := i18n.T("not an authorized_keys entry", "не запись authorized_keys")
+			if images.IsUnsupportedDSAKey(line, true) {
+				why = i18n.T(
+					"unsupported ssh-dss (DSA) public key; replace with Ed25519, RSA, or ECDSA (ssh-keygen -t ed25519)",
+					"неподдерживаемый публичный ключ ssh-dss (DSA); замените на Ed25519, RSA или ECDSA (ssh-keygen -t ed25519)",
+				)
+			} else if t := strings.Fields(line)[0]; knownKeyType(t) {
+				why = i18n.Tf("not a valid %s public key", "некорректный публичный ключ %s", t)
 			}
 			rejected = append(rejected, rejectedKeyLine{first: i + 1, last: i + 1, why: why})
 			continue
@@ -157,7 +171,7 @@ func describeUserKeys(keys []string, rejected []rejectedKeyLine) []map[string]an
 	for _, k := range keys {
 		pub, comment, options, _, err := ssh.ParseAuthorizedKey([]byte(k))
 		if err != nil { // loadUserKeyLines parsed it already
-			out = append(out, map[string]any{"error": "not an authorized_keys entry; not sent to the VM"})
+			out = append(out, map[string]any{"error": i18n.T("not an authorized_keys entry; not sent to the VM", "не запись authorized_keys; на ВМ не отправляется")})
 			continue
 		}
 		e := map[string]any{"type": pub.Type(), "fingerprint": ssh.FingerprintSHA256(pub), "comment": comment}
@@ -167,16 +181,28 @@ func describeUserKeys(keys []string, rejected []rejectedKeyLine) []map[string]an
 		out = append(out, e)
 	}
 	for _, r := range rejected {
-		where := fmt.Sprintf("line %d", r.first)
+		where := i18n.Tf("line %d", "строка %d", r.first)
 		if r.first == 0 {
-			where = "the file"
+			where = i18n.T("the file", "файл")
 		} else if r.last > r.first {
-			where = fmt.Sprintf("lines %d-%d", r.first, r.last)
+			where = i18n.Tf("lines %d-%d", "строки %d-%d", r.first, r.last)
 		}
-		out = append(out, map[string]any{"error": where + ": " + r.why + "; not sent to the VM"})
+		out = append(out, map[string]any{"error": where + ": " + r.why + i18n.T("; not sent to the VM", "; на ВМ не отправляется")})
 	}
 	return out
 }
+
+type userKeysSSHClient interface {
+	Connect(ctx context.Context, host string, port int, user string, keyPEM []byte, knownHostKey string) error
+	Exec(ctx context.Context, command string) (string, error)
+	Close() error
+	HostKeyLine() string
+}
+
+var (
+	newUserKeysSSH    = func() userKeysSSHClient { return deploy.NewSSHDeployer() }
+	userKeysRetryWait = 10 * time.Second
+)
 
 // appendKeys is appendUserKeys; a test sees the keys deploy_apply appends
 // without an SSH server.
@@ -205,12 +231,15 @@ func appendUserKeys(ctx context.Context, host, login string, agentKeyPEM []byte,
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(10 * time.Second):
+			case <-time.After(userKeysRetryWait):
 			}
 		}
-		d := deploy.NewSSHDeployer()
+		d := newUserKeysSSH()
 		if err := d.Connect(ctx, host, 22, login, agentKeyPEM, ""); err != nil {
 			lastErr = err
+			if clierrors.IsPermanentSSHHostKeyError(err) {
+				return "", err
+			}
 			continue
 		}
 		_, err := d.Exec(ctx, script)

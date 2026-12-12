@@ -235,6 +235,9 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		if err := e.DeployInputError(); err != nil {
 			return err
 		}
+		if err := CheckUserAuthorizedKeys(e.StateDir); err != nil {
+			return err
+		}
 	}
 
 	// Step 1: Auth (must happen before any API calls).
@@ -394,6 +397,8 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 				rec.Status = "ssh_auth_failed"
 			case clerrors.CodeSSHHostKeyChanged:
 				rec.Status = "ssh_host_key_changed"
+			case clerrors.CodeSSHHostKeyUnsupported:
+				rec.Status = "ssh_host_key_unsupported"
 			}
 		}
 		rec.UpdatedAt = time.Now()
@@ -818,16 +823,9 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	// .evo.yaml. linux_password is set as well: without it the VM never
 	// leaves "creating" (seen live 2026-10-14). Login is by SSH key: the
 	// password is random and not kept.
-	imgMeta, filled, err := images.FillMetadata(imgDetail.MetadataFields, images.Inputs{
-		PublicKey:   e.SSHPubKey,
-		KeyLater:    true,
-		Hostname:    vmName,
-		Login:       "ubuntu",
-		GenPassword: func() string { return randomPassword(16) },
-		Values:      e.Config.ImageMetadata,
-	})
+	imgMeta, filled, err := e.fillDeployMetadata(imgDetail.MetadataFields, vmName, func() string { return randomPassword(16) })
 	if err != nil {
-		return state.DeploymentRecord{}, inProjectFile(err)
+		return state.DeploymentRecord{}, err
 	}
 	if len(filled.Missing) > 0 {
 		return state.DeploymentRecord{}, images.MissingError(clerrors.CodeConfigInvalid, filled.Missing,
@@ -1889,11 +1887,9 @@ func (e *Engine) waitForSSH(ctx context.Context, ip, user, knownHostKey string, 
 			noted = true
 		}
 
-		// Don't retry on auth failures or host key mismatches.
-		if cliErr, ok := err.(*clerrors.CLIError); ok {
-			if cliErr.Code == clerrors.CodeSSHAuthFailed || cliErr.Code == clerrors.CodeSSHHostKeyChanged {
-				return err
-			}
+		// Don't retry on auth failures, host key mismatches, or unsupported host key algorithms.
+		if isFatalSSHError(err) {
+			return err
 		}
 		// The bound of the deploy (D69): the next deploy waits on.
 		if e.past() {
@@ -2219,9 +2215,7 @@ func (e *Engine) reconnect(ctx context.Context, ip, user, hostKey string) error 
 
 // isFatalSSHError reports errors that retrying cannot fix.
 func isFatalSSHError(err error) bool {
-	var cliErr *clerrors.CLIError
-	return stderrors.As(err, &cliErr) &&
-		(cliErr.Code == clerrors.CodeSSHAuthFailed || cliErr.Code == clerrors.CodeSSHHostKeyChanged)
+	return clerrors.IsFatalSSHError(err)
 }
 
 // lastLines returns up to n trailing lines of s.

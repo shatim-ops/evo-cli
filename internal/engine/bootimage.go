@@ -7,7 +7,11 @@ package engine
 import (
 	"context"
 	stderrors "errors"
+	"os"
+	"path/filepath"
+	"strings"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
@@ -127,4 +131,62 @@ func inProjectFile(err error) error {
 		return clerrors.New(clerrors.CodeConfigInvalid, "image_metadata (.evo.yaml): "+ce.Message, ce.Hint)
 	}
 	return err
+}
+
+// CheckUserAuthorizedKeys inspects <dataDir>/user_authorized_keys (or the
+// legacy captain_authorized_keys fallback) inside the active data directory
+// (.evo or legacy .cloudru-vm) without following symlinks and refuses any active
+// legacy ssh-dss (DSA) key with CONFIG_INVALID (D134). Missing files,
+// non-regular files (symlinks), and valid modern keys (including with standard
+// authorized_keys options such as no-pty) return nil.
+func CheckUserAuthorizedKeys(stateDir string) error {
+	if strings.TrimSpace(stateDir) == "" {
+		return nil
+	}
+	dir := config.DataDir(stateDir)
+	name := "user_authorized_keys"
+	raw, err := config.ReadFileNoFollow(filepath.Join(dir, name))
+	if os.IsNotExist(err) {
+		name = "captain_authorized_keys"
+		raw, err = config.ReadFileNoFollow(filepath.Join(dir, name))
+	}
+	if err != nil {
+		return nil
+	}
+	if line := images.FirstUnsupportedDSAKeyLine(string(raw)); line > 0 {
+		return images.ErrUnsupportedDSAUserKeysFile(filepath.Base(dir)+"/"+name, line)
+	}
+	return nil
+}
+
+// fillDeployMetadata applies the shared image_metadata rules for Compose deploy
+// and its pre-consent preview (DeployPreview). Compose supports a single-line
+// or multiline OpenSSH authorized_keys list (blank lines and '#' comments
+// allowed) in declared key fields, preserving the exact value verbatim when
+// valid; every active line is validated by images.ParseOwnerPublicKeyLine
+// (rejecting ssh-dss/DSA, malformed entries, internal CR/NUL bytes, and
+// unknown/malformed authorized_keys options) before consent (D134).
+func (e *Engine) fillDeployMetadata(fields []provision.ImageMetadataField, vmName string, genPassword func() string) (map[string]string, images.Result, error) {
+	imgMeta, filled, err := images.FillMetadata(fields, images.Inputs{
+		PublicKey:   e.SSHPubKey,
+		KeyLater:    true,
+		Hostname:    vmName,
+		Login:       "ubuntu",
+		GenPassword: genPassword,
+		Values:      e.Config.ImageMetadata,
+	})
+	if err != nil {
+		return nil, filled, inProjectFile(err)
+	}
+	for _, f := range fields {
+		if !images.IsKeyMetadataField(f) {
+			continue
+		}
+		if v, ok := e.Config.ImageMetadata[f.Name]; ok {
+			if err := images.ValidateAuthorizedKeysMetadataField(f.Name, v); err != nil {
+				return nil, filled, err
+			}
+		}
+	}
+	return imgMeta, filled, nil
 }

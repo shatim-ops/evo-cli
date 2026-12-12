@@ -306,7 +306,7 @@ func (d *SSHDeployer) buildHostKeyCallback(knownHostKey string) ssh.HostKeyCallb
 			return clerrors.New(
 				clerrors.CodeSSHHostKeyChanged,
 				i18n.Tf("host key mismatch for %s: expected %s, got %s", "ключ хоста %s не совпадает: ожидался %s, получен %s", hostname, knownHostKey, fingerprint),
-				i18n.T("The remote host key has changed. This could indicate a MITM attack or server reinstall. Update the stored host key if the change is expected.", "Ключ удалённого хоста изменился. Это может быть атака «человек посередине» или переустановка сервера. Если смена ожидаема, обновите сохранённый ключ хоста."),
+				i18n.T("The remote host key has changed. This could indicate a MITM attack, a server reinstall, or a switch from a legacy host key algorithm (such as DSA). Verify the new host key fingerprint through an independent channel (for example, the Cloud.ru serial console) before updating the stored host key.", "Ключ удалённого хоста изменился. Это может быть атака «человек посередине», переустановка сервера или переход с устаревшего алгоритма ключа хоста (например, DSA). Если смена ожидаема, сначала сверьте новый отпечаток по независимому каналу (например, через серийную консоль Cloud.ru) и только затем обновите сохранённый ключ хоста."),
 			)
 		}
 		return nil
@@ -348,6 +348,15 @@ func classifyDialError(err error) *clerrors.CLIError {
 		return clerrors.Wrap(clerrors.CodeSSHTimeout, i18n.T("SSH connection timed out", "истекло время подключения по SSH"), i18n.T("Check that the host is reachable and the port is open.", "Проверьте, что хост доступен и порт открыт."), err)
 	}
 
+	if isHostKeyAlgorithmError(err) {
+		return clerrors.Wrap(
+			clerrors.CodeSSHHostKeyUnsupported,
+			i18n.T("SSH server offers no supported host key algorithm", "сервер SSH не предлагает поддерживаемый алгоритм ключа хоста"),
+			i18n.T("Configure the server with a supported host key (Ed25519, RSA, or ECDSA; legacy DSA/ssh-dss is no longer supported). If this VM already had a pinned host key fingerprint in .evo/state.json or .evo/known_hosts, verify the new fingerprint through an independent channel (for example, the Cloud.ru serial console) before updating the stored entry.", "Настройте на сервере поддерживаемый ключ хоста (Ed25519, RSA или ECDSA; устаревший алгоритм DSA/ssh-dss больше не поддерживается). Если для этой ВМ уже был закреплён отпечаток ключа хоста в .evo/state.json или .evo/known_hosts, сначала сверьте новый отпечаток по независимому каналу (например, через серийную консоль Cloud.ru) и только затем обновите сохранённую запись."),
+			err,
+		)
+	}
+
 	// Only a rejected key is an auth failure. Any other "handshake failed"
 	// (EOF, connection reset from an sshd that is still starting) is
 	// retryable: deploy stops retrying on SSH_AUTH_FAILED.
@@ -356,6 +365,15 @@ func classifyDialError(err error) *clerrors.CLIError {
 	}
 
 	return clerrors.Wrap(clerrors.CodeSSHTimeout, i18n.T("SSH connection failed", "не удалось подключиться по SSH"), i18n.T("Check host, port, and network connectivity.", "Проверьте хост, порт и сеть."), err)
+}
+
+// isHostKeyAlgorithmError reports a permanent SSH handshake failure where the
+// server offers no host key algorithm supported by the client (for example,
+// only legacy ssh-dss/DSA). Only the typed ssh.AlgorithmNegotiationError is
+// trusted so remote disconnect/banner text cannot spoof the classification.
+func isHostKeyAlgorithmError(err error) bool {
+	var algErr *ssh.AlgorithmNegotiationError
+	return errors.As(err, &algErr) && algErr.What == "host key"
 }
 
 // isTimeoutError checks whether err is a network timeout.

@@ -41,7 +41,7 @@ type DeploymentRecord struct {
 	VMName      string `json:"vm_name,omitempty"`
 	ZoneName    string `json:"zone_name,omitempty"`
 	FlavorName  string `json:"flavor_name,omitempty"`
-	Status      string `json:"status"` // creating, provisioned, deploying, running, error, ssh_timeout, ssh_auth_failed, ssh_host_key_changed, docker_failed, upload_failed, compose_failed, destroying, destroyed
+	Status      string `json:"status"` // creating, provisioned, deploying, running, error, ssh_timeout, ssh_auth_failed, ssh_host_key_changed, ssh_host_key_unsupported, docker_failed, upload_failed, compose_failed, destroying, destroyed
 	ComposeHash string `json:"compose_hash"`
 	// DeployedHash is the hash of the compose file whose 'docker compose
 	// up' finished on the VM, written with "running" after it. ComposeHash

@@ -269,3 +269,58 @@ func TestDocs_MigrationCitesABreakingDecision(t *testing.T) {
 		}
 	}
 }
+
+var (
+	d134Row = regexp.MustCompile(`(?m)^\| D134\b[^|]*\|.*$`)
+	d134Ref = regexp.MustCompile(`\bD134\b`)
+)
+
+func checkD134Migration(decisionsMD, fragmentMD string) error {
+	row := d134Row.FindString(decisionsMD)
+	if row == "" {
+		return fmt.Errorf("DECISIONS.md: missing row for D134")
+	}
+	if !breakingDecisions(decisionsMD)["134"] {
+		return fmt.Errorf("DECISIONS.md: D134 must be marked as a breaking change («ломающее»)")
+	}
+	if !strings.Contains(row, "DSA") || !strings.Contains(row, "ssh-dss") {
+		return fmt.Errorf("DECISIONS.md: D134 row must describe DSA and ssh-dss")
+	}
+	items := migrationItems(fragmentMD)
+	if len(items) == 0 {
+		return fmt.Errorf("changelog.d/deps-xcrypto-0590.md: missing ### Миграция section citing D134")
+	}
+	var titles []string
+	for title, item := range items {
+		titles = append(titles, title)
+		if (strings.Contains(item, "DSA") || strings.Contains(item, "ssh-dss")) && d134Ref.MatchString(item) {
+			return nil
+		}
+	}
+	return fmt.Errorf("changelog.d/deps-xcrypto-0590.md: «Миграция» items %q must explicitly cite D134 for DSA (ssh-dss)", titles)
+}
+
+// TestDocs_D134_MigrationCitesExactDecision pins the breaking DSA (ssh-dss)
+// migration entry in changelog.d/deps-xcrypto-0590.md specifically to D134
+// (replacing D134 with another breaking decision such as D131 must fail).
+func TestDocs_D134_MigrationCitesExactDecision(t *testing.T) {
+	root := filepath.Join("..", "..")
+	table, err := os.ReadFile(filepath.Join(root, "docs", "internal", "standalone", "DECISIONS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fragment, err := os.ReadFile(filepath.Join(root, "changelog.d", "deps-xcrypto-0590.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkD134Migration(string(table), string(fragment)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutant guard: substituting (D134) -> (D131) must fail and mention D134.
+	mutated := strings.ReplaceAll(string(fragment), "D134", "D131")
+	mutErr := checkD134Migration(string(table), mutated)
+	if mutErr == nil || !strings.Contains(mutErr.Error(), "D134") {
+		t.Fatalf("mutant D134->D131 did not fail mentioning D134: err=%v", mutErr)
+	}
+}

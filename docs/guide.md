@@ -456,8 +456,12 @@ SSH: ssh -i /home/me/proj/.evo/id_ed25519 -o UserKnownHostsFile=/home/me/proj/.e
 прежней ВМ на том же адресе (Cloud.ru выдаёт адреса повторно) evo удаляет,
 как `deploy apply`. Строки `SSH:` нет у ВМ без внешнего IP и у ВМ со своим
 ключом (`--meta public_key=…` или `--ssh-key` в `deploy plan`) — тогда `ssh`
-настраиваете вы. Для своего ключа передайте одну строку публичного файла OpenSSH `.pub`;
-комментарий после ключа допустим. Если для входа в ВМ (`vm create`, `deploy apply`
+настраиваете вы. Для своего ключа (в том числе в `.evo/user_authorized_keys`) передайте
+одну строку публичного файла OpenSSH `.pub` поддерживаемого алгоритма (Ed25519, RSA,
+ECDSA или FIDO/SK; устаревший DSA/`ssh-dss` не поддерживается, в том числе с опциями);
+стандартные опции `authorized_keys` (например, `no-pty`, `no-port-forwarding`, `restrict`)
+и комментарий после ключа допустимы.
+Если для входа в ВМ (`vm create`, `deploy apply`
 или шаг ВМ стека) нужен сгенерированный пароль, evo на Unix сохраняет его в личном файле
 `0600`. Поле `access_file` указывает путь `vm-access/<id>.txt` относительно каталога
 настроек evo (`CLOUDRU_CONFIG_DIR`, по умолчанию `~/.config/evo` на Linux или

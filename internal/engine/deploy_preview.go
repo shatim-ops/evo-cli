@@ -14,6 +14,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/compose"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -58,6 +59,9 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 		if err := e.DeployInputError(); err != nil {
 			return nil, err
 		}
+	}
+	if err := CheckUserAuthorizedKeys(e.StateDir); err != nil {
+		return nil, err
 	}
 	cfg := e.Config
 	projectName := cfg.ProjectName
@@ -158,6 +162,13 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 		return match.ID, FlavorOutOfZone(match, &vm.Zone)
 	}
 	if err := e.completePreview(ctx, p, pick, false); err != nil {
+		return nil, err
+	}
+	if p.BootImage != nil {
+		if _, _, err := e.fillDeployMetadata(p.BootImage.MetadataFields, p.Name, nil); err != nil {
+			return nil, err
+		}
+	} else if err := images.RejectUnsupportedDSAValues(e.Config.ImageMetadata); err != nil {
 		return nil, err
 	}
 	p.PortRules = unavailablePortPreview(project, cidr)
