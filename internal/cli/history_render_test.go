@@ -137,7 +137,16 @@ func TestVMHistoryRender(t *testing.T) {
 					if code != tc.code || answer["count"] != float64(tc.count) || answer["source"] != "Compute Tasks" || answer["partial"] != (tc.code != 0) || !reflect.DeepEqual(answer["tasks"], projected[:tc.count]) {
 						t.Fatalf("exit=%d JSON=%s", code, wire)
 					}
-					if !reflect.DeepEqual(answer["_untrusted"], machine["_untrusted"]) || (tc.code == 0 && !reflect.DeepEqual(answer, machine)) {
+					wantUntrusted := machine["_untrusted"]
+					if tc.code != 0 {
+						// CLI JSON error envelopes hoist MCP's "error" into error.message,
+						// so details._untrusted marks "message" alongside MCP's markers.
+						if !reflect.DeepEqual(machine["_untrusted"], []any{"error", "tasks"}) {
+							t.Fatalf("stdio _untrusted %v, want [error tasks] (%s)", machine["_untrusted"], reply.text)
+						}
+						wantUntrusted = []any{"error", "message", "tasks"}
+					}
+					if !reflect.DeepEqual(answer["_untrusted"], wantUntrusted) || (tc.code == 0 && !reflect.DeepEqual(answer, machine)) {
 						t.Fatalf("CLI JSON %s differs from stdio %s", wire, reply.text)
 					}
 					if firstJSON != "" && wire != firstJSON {
