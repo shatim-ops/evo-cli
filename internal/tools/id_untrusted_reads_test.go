@@ -38,8 +38,8 @@ func (a *natHostileAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 
 // The repeat of a create the platform took (repeat_of) names the id the
 // cloud gave the first call: "_untrusted" names repeat_of, and the message
-// — evo's text — carries the id quoted on one line (#2378, part 2; «Риск»,
-// 357).
+// — evo's prose — names repeat_of instead of interpolating the cloud's id
+// (#2378, part 2; #2254 variant V).
 func TestRepeatOf_CloudIDMarkedAndQuoted(t *testing.T) {
 	api := &natHostileAPI{}
 	r := waitingRegistry(t, api)
@@ -53,8 +53,8 @@ func TestRepeatOf_CloudIDMarkedAndQuoted(t *testing.T) {
 	if list, _ := m["_untrusted"].([]any); !slices.Contains(list, any("repeat_of")) {
 		t.Errorf("repeat_of holds the cloud's id, \"_untrusted\" %v does not name it", list)
 	}
-	if msg, _ := m["message"].(string); strings.ContainsAny(msg, "\n\r") || !strings.Contains(msg, quoteCloud(hostileName)) {
-		t.Errorf("the message carries the cloud's id unquoted: %q", msg)
+	if msg, _ := m["message"].(string); !strings.Contains(msg, "repeat_of") || strings.Contains(msg, hostileMarker) || strings.ContainsAny(msg, "\n\r") {
+		t.Errorf("the message must refer to repeat_of without carrying the cloud's id: %q", msg)
 	}
 }
 
