@@ -378,8 +378,8 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 	if name == "" {
 		return nil, usageErr("'name' is required (2-63 chars)", "нужен 'name' (2–63 символа)")
 	}
-	if b := pgInt(args, "brokers", 0); b < 0 {
-		return nil, usageErr("brokers: at least 1", "brokers: нужен хотя бы 1")
+	if err := checkPositiveIntArgs(args, "cpu", "ram", "brokers", "storage_gib"); err != nil {
+		return nil, err
 	}
 	cli, eng, err := s.kafkaClientEng(ctx)
 	if err != nil {

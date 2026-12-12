@@ -119,6 +119,9 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 	if name == "" {
 		return nil, usageErr("'name' is required", "нужен 'name'")
 	}
+	if err := checkPositiveIntArgs(args, "cpu", "ram", "shards", "storage_gb"); err != nil {
+		return nil, err
+	}
 	// The shape first, before the cloud: type=FOO and shards=20 went through
 	// to the preview (release audit, L-35).
 	rtype, shards, replicas, err := redisShape(args)

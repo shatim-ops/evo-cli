@@ -1,0 +1,284 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+)
+
+func TestPGCreate_NonPositiveArgsRefusedBeforeNetwork(t *testing.T) {
+	t.Cleanup(func() { i18n.SetLang(i18n.EN) })
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			var engineCalls atomic.Int32
+			r := New(func(map[string]any) (*engine.Engine, error) {
+				engineCalls.Add(1)
+				return nil, errors.New("must not call cloud")
+			})
+			r.SetStateDir(t.TempDir())
+			for _, tc := range []struct {
+				label     string
+				args      map[string]any
+				wantArg   string
+				forbidden []string
+			}{
+				{"cpu negative", map[string]any{"name": "pgneg", "cpu": float64(-7), "ram": float64(4)}, "cpu", []string{"-7"}},
+				{"cpu zero", map[string]any{"name": "pgzero", "cpu": float64(0), "ram": float64(4)}, "cpu", nil},
+				{"ram zero", map[string]any{"name": "pgram0", "cpu": float64(2), "ram": float64(0)}, "ram", nil},
+				{"ram negative", map[string]any{"name": "pgramneg", "cpu": float64(2), "ram": float64(-4)}, "ram", []string{"-4"}},
+				{"instances zero", map[string]any{"name": "pginst0", "instances": float64(0)}, "instances", nil},
+				{"instances negative", map[string]any{"name": "pginstneg", "instances": float64(-2)}, "instances", []string{"-2"}},
+				{"storage_gb zero", map[string]any{"name": "pgst0", "storage_gb": float64(0)}, "storage_gb", nil},
+				{"storage_gb negative", map[string]any{"name": "pgstneg", "storage_gb": float64(-10)}, "storage_gb", []string{"-10"}},
+			} {
+				m, text, isErr := callNamed(t, r, "pg_create", tc.args)
+				if !isErr {
+					t.Fatalf("%s: expected USAGE error, got: %s", tc.label, text)
+				}
+				wantReason(t, tc.label, m, text, clierrors.CodeUsage)
+				if !strings.Contains(text, tc.wantArg) {
+					t.Errorf("%s: refusal must name %q: %s", tc.label, tc.wantArg, text)
+				}
+				for _, tok := range tc.forbidden {
+					if strings.Contains(text, tok) {
+						t.Errorf("%s: refusal echoed %q: %s", tc.label, tok, text)
+					}
+				}
+				// Direct planner call (e.g. from stackCost) must also refuse before cloud.
+				if _, err := r.planPgCreate(context.Background(), tc.args); err == nil {
+					t.Errorf("%s: direct planPgCreate did not refuse", tc.label)
+				} else {
+					var ce *clierrors.CLIError
+					if !errors.As(err, &ce) || ce.Code != clierrors.CodeUsage {
+						t.Errorf("%s: direct planPgCreate err = %v, want USAGE", tc.label, err)
+					}
+				}
+			}
+			if n := engineCalls.Load(); n != 0 {
+				t.Errorf("pg_create built engine %d times for invalid numeric args, want 0", n)
+			}
+		})
+	}
+}
+
+func TestRedisCreate_NonPositiveArgsRefusedBeforeNetworkAndOmittedDefaults(t *testing.T) {
+	t.Cleanup(func() { i18n.SetLang(i18n.EN) })
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			var engineCalls atomic.Int32
+			r := New(func(map[string]any) (*engine.Engine, error) {
+				engineCalls.Add(1)
+				return nil, errors.New("must not call cloud")
+			})
+			r.SetStateDir(t.TempDir())
+			for _, tc := range []struct {
+				label     string
+				args      map[string]any
+				wantArg   string
+				forbidden []string
+			}{
+				{"ram zero", map[string]any{"name": "rz", "cpu": float64(1), "ram": float64(0)}, "ram", nil},
+				{"ram negative", map[string]any{"name": "rz", "cpu": float64(2), "ram": float64(-4)}, "ram", []string{"-4"}},
+				{"cpu zero", map[string]any{"name": "rz", "cpu": float64(0), "ram": float64(4)}, "cpu", nil},
+				{"cpu negative", map[string]any{"name": "rz", "cpu": float64(-1), "ram": float64(4)}, "cpu", []string{"-1"}},
+				{"shards zero", map[string]any{"name": "rz", "shards": float64(0)}, "shards", nil},
+				{"shards negative", map[string]any{"name": "rz", "shards": float64(-3)}, "shards", []string{"-3"}},
+				{"replicas zero default MASTER_REPLICA", map[string]any{"name": "rz", "replicas": float64(0)}, "replicas", nil},
+				{"replicas negative", map[string]any{"name": "rz", "replicas": float64(-1)}, "replicas", []string{"-1"}},
+				{"storage_gb zero", map[string]any{"name": "rz", "storage_gb": float64(0)}, "storage_gb", nil},
+				{"storage_gb negative", map[string]any{"name": "rz", "storage_gb": float64(-10)}, "storage_gb", []string{"-10"}},
+			} {
+				m, text, isErr := callNamed(t, r, "redis_create", tc.args)
+				if !isErr {
+					t.Fatalf("%s: expected USAGE error, got: %s", tc.label, text)
+				}
+				if m["status"] == "confirmation_required" {
+					t.Fatalf("%s: built preview instead of refusing: %s", tc.label, text)
+				}
+				wantReason(t, tc.label, m, text, clierrors.CodeUsage)
+				if !strings.Contains(text, tc.wantArg) {
+					t.Errorf("%s: refusal must name %q: %s", tc.label, tc.wantArg, text)
+				}
+				for _, tok := range tc.forbidden {
+					if strings.Contains(text, tok) {
+						t.Errorf("%s: refusal echoed %q: %s", tc.label, tok, text)
+					}
+				}
+			}
+			if n := engineCalls.Load(); n != 0 {
+				t.Errorf("redis_create built engine %d times for invalid numeric args, want 0", n)
+			}
+		})
+	}
+
+	// Omitted cpu/ram/shards/replicas/storage_gb preserves default spec selection and builds preview.
+	f := &fakeDbaas{}
+	r := dbaasRegistry(t, f, "")
+	m, text, _ := callNamed(t, r, "redis_create", map[string]any{"name": "rz-default"})
+	if m["status"] != "confirmation_required" {
+		t.Fatalf("redis_create with omitted optional args: text=%s", text)
+	}
+	will, _ := m["will_create"].(map[string]any)
+	if will["cpu"] != float64(2) || will["memory_gb"] != float64(4) {
+		t.Errorf("redis_create default spec mismatch: will_create=%v", will)
+	}
+
+	// STANDALONE explicitly allows replicas=0.
+	m, text, _ = callNamed(t, r, "redis_create", map[string]any{"name": "rz-sa", "type": "STANDALONE", "replicas": float64(0)})
+	if m["status"] != "confirmation_required" {
+		t.Fatalf("redis_create STANDALONE replicas=0: text=%s", text)
+	}
+}
+
+func TestKafkaCreate_NonPositiveArgsRefusedBeforeNetworkAndOmittedDefaults(t *testing.T) {
+	t.Cleanup(func() { i18n.SetLang(i18n.EN) })
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			var engineCalls atomic.Int32
+			r := New(func(map[string]any) (*engine.Engine, error) {
+				engineCalls.Add(1)
+				return nil, errors.New("must not call cloud")
+			})
+			r.SetStateDir(t.TempDir())
+			for _, tc := range []struct {
+				label     string
+				args      map[string]any
+				wantArg   string
+				forbidden []string
+			}{
+				{"cpu zero", map[string]any{"name": "kz", "cpu": float64(0), "ram": float64(4)}, "cpu", nil},
+				{"cpu negative", map[string]any{"name": "kz", "cpu": float64(-7), "ram": float64(4)}, "cpu", []string{"-7"}},
+				{"ram zero", map[string]any{"name": "kz", "cpu": float64(2), "ram": float64(0)}, "ram", nil},
+				{"ram negative", map[string]any{"name": "kz", "cpu": float64(2), "ram": float64(-4)}, "ram", []string{"-4"}},
+				{"brokers zero", map[string]any{"name": "kz", "brokers": float64(0)}, "brokers", nil},
+				{"brokers negative", map[string]any{"name": "kz", "brokers": float64(-3)}, "brokers", []string{"-3"}},
+				{"storage_gib zero", map[string]any{"name": "kz", "storage_gib": float64(0)}, "storage_gib", nil},
+				{"storage_gib negative", map[string]any{"name": "kz", "storage_gib": float64(-10)}, "storage_gib", []string{"-10"}},
+			} {
+				m, text, isErr := callNamed(t, r, "kafka_create", tc.args)
+				if !isErr {
+					t.Fatalf("%s: expected USAGE error, got: %s", tc.label, text)
+				}
+				if m["status"] == "confirmation_required" {
+					t.Fatalf("%s: built preview instead of refusing: %s", tc.label, text)
+				}
+				wantReason(t, tc.label, m, text, clierrors.CodeUsage)
+				if !strings.Contains(text, tc.wantArg) {
+					t.Errorf("%s: refusal must name %q: %s", tc.label, tc.wantArg, text)
+				}
+				for _, tok := range tc.forbidden {
+					if strings.Contains(text, tok) {
+						t.Errorf("%s: refusal echoed %q: %s", tc.label, tok, text)
+					}
+				}
+			}
+			if n := engineCalls.Load(); n != 0 {
+				t.Errorf("kafka_create built engine %d times for invalid numeric args, want 0", n)
+			}
+		})
+	}
+
+	// Omitted cpu/ram/brokers/storage_gib preserves default selection and builds preview.
+	f := &fakeDbaas{}
+	r := dbaasRegistry(t, f, "")
+	m, text, _ := callNamed(t, r, "kafka_create", map[string]any{"name": "kz-default"})
+	if m["status"] != "confirmation_required" {
+		t.Fatalf("kafka_create with omitted optional args: text=%s", text)
+	}
+}
+
+// Cloud.ru /api/v1/backups returns nested resource:{resource_id, resource_type}.
+// backup_list extracts those fields via backupRow and doctor closes the pending
+// backup_create receipt once state=="created".
+func TestDoctor_BackupListRealResourceObjectClosesIntent(t *testing.T) {
+	t.Setenv(config.EnvConfigDir, t.TempDir())
+	root := t.TempDir()
+	const vmID = "00000000-0000-4000-8000-0000000000bb"
+	const backupID = "00000000-0000-4000-8000-0000000000cc"
+
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		if req.Method == http.MethodGet && req.URL.Path == "/api/v1/backups" {
+			_, _ = rec.WriteString(`{"items":[{"id":"` + backupID + `","name":"bak408","state":"created","type":"manual","size":1024,"created_at":"2026-12-12T00:00:00Z","resource":{"resource_id":"` + vmID + `","resource_type":"virtual_machine","resource_exists":true,"resource_state":{"name":"web"}}}],"total":1}`)
+			return rec.Result(), nil
+		}
+		rec.WriteHeader(http.StatusNotFound)
+		_, _ = rec.WriteString(`{"message":"not found"}`)
+		return rec.Result(), nil
+	})
+	old := httpretry.DefaultBase
+	httpretry.DefaultBase = rt
+	t.Cleanup(func() { httpretry.DefaultBase = old })
+
+	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
+	cloud.SetToken("fake-token")
+	eng := &engine.Engine{
+		Config:   config.Config{ProjectID: raProject, KeyID: "k", Secret: "s"},
+		Auth:     staticToken{},
+		Cloud:    cloud,
+		Printer:  output.NewWithWriter(ioDiscard{}, output.ModeText, false),
+		StateDir: root,
+	}
+	r := New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
+	r.SetStateDir(root)
+
+	// Confirm backup_list exposes resource_id and resource_type extracted from resource.{...}.
+	m, text, isErr := callNamed(t, r, "backup_list", nil)
+	if isErr {
+		t.Fatalf("backup_list failed: %s", text)
+	}
+	raw, _ := json.Marshal(m["backups"])
+	if !strings.Contains(string(raw), vmID) || !strings.Contains(string(raw), `"virtual_machine"`) {
+		t.Fatalf("backup_list missing resource_id/resource_type: %s", raw)
+	}
+
+	dir := intent.Dir(root)
+	in, err := intent.Open(dir, intent.Intent{Tool: "backup_create", Name: "bak408", Target: "vm_id=" + vmID, ProjectID: raProject})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := r.doctorRecords(context.Background(), root, eng, raProject)
+	var pending *DoctorCheck
+	for i := range checks {
+		if checks[i].Name == "pending operation" {
+			pending = &checks[i]
+			break
+		}
+	}
+	if pending == nil || pending.Status != CheckOK {
+		t.Fatalf("doctor did not close backup_create intent: %+v", checks)
+	}
+	if got := len(intent.Pending(dir)); got != 0 {
+		t.Errorf("pending intents = %d, want 0", got)
+	}
+	j, err := history.ReadAll(history.DirOf(dir), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(j.Lines) != 1 || j.Lines[0].IntentID != in.ID || j.Lines[0].Outcome != history.Found || j.Lines[0].ResourceID != backupID {
+		t.Errorf("journal = %+v, want Found %s", j.Lines, backupID)
+	}
+}
