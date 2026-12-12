@@ -84,6 +84,7 @@ var cliSpecs = map[string]CLISpec{
 	// vm
 	"vm_list":      {Group: "vm", Verb: "list", Columns: []string{"id", "name", "state", "zone", "created_time"}},
 	"vm_get":       {Group: "vm", Verb: "get", Args: []string{"vm_id|name"}, Render: "vm-card"},
+	"vm_history":   {Group: "vm", Verb: "history", Args: []string{"vm_id"}, Render: "vm-history"},
 	"vm_console":   {Group: "vm", Verb: "console", Args: []string{"vm_id|name"}},
 	"vm_start":     {Group: "vm", Verb: "start", Args: []string{"vm_id|name"}},
 	"vm_stop":      {Group: "vm", Verb: "stop", Args: []string{"vm_id|name"}},
@@ -92,7 +93,7 @@ var cliSpecs = map[string]CLISpec{
 	"provision":    {Group: "vm", Verb: "create", Args: []string{"name"}, Rename: map[string]string{"image_metadata": "meta", "ports": "port"}, Pairs: map[string]bool{"image_metadata": true}, Render: "vm-created"},
 	"destroy":      {Group: "vm", Verb: "delete", Args: []string{"vm_id|name"}},
 	"list_zones":   {Group: "vm", Verb: "zones"},
-	"list_flavors": {Group: "vm", Verb: "flavors", Columns: []string{"name", "vcpus", "cpu_share", "ram_gb", "gpu", "spot", "est_monthly_rub", "free_tier"}},
+	"list_flavors": {Group: "vm", Verb: "flavors", Columns: []string{"name", "vcpus", "cpu_share", "ram_gb", "gpu", "spot", "est_monthly_rub", "free_tier", "zones"}},
 
 	// image
 	"image_list": {Group: "image", Verb: "list", Args: []string{"query?"}, Render: "image-list"},
@@ -130,6 +131,8 @@ var cliSpecs = map[string]CLISpec{
 	"subnet_delete":        {Group: "vpc", Verb: "subnet-delete", Args: []string{"subnet_id|name"}},
 	"list_security_groups": {Group: "vpc", Verb: "security-groups"},
 	"list_floating_ips":    {Group: "vpc", Verb: "fips"},
+	"list_interfaces":      {Group: "vpc", Verb: "interfaces", Columns: []string{"id", "name", "ip_address", "floating_ip", "state", "type", "primary", "free", "vm_id", "subnet_id", "security_groups"}},
+	"interface_get":        {Group: "vpc", Verb: "interface-get", Args: []string{"interface_id"}},
 	"fip_attach":           {Group: "vpc", Verb: "fip-attach", Args: []string{"fip"}},
 	"release_floating_ip":  {Group: "vpc", Verb: "fip-release", Args: []string{"id?"}},
 
@@ -158,7 +161,7 @@ var cliSpecs = map[string]CLISpec{
 	"pg_list":          {Group: "pg", Verb: "list"},
 	"pg_get":           {Group: "pg", Verb: "get", Args: []string{"cluster_id"}, Omit: map[string]bool{"id": true}},
 	"pg_versions":      {Group: "pg", Verb: "versions"},
-	"pg_specs":         {Group: "pg", Verb: "specs"},
+	"pg_specs":         {Group: "pg", Verb: "specs", Columns: []string{"id", "display_name", "cpu", "memory_gb", "deployment_mode", "flavor_type", "min_storage_gb", "max_hosts"}},
 	"pg_create":        {Group: "pg", Verb: "create", Args: []string{"name"}},
 	"pg_delete":        {Group: "pg", Verb: "delete", Args: []string{"cluster_id"}, Omit: map[string]bool{"id": true}},
 	"pg_operation":     {Group: "pg", Verb: "operation", Args: []string{"operation_id"}},

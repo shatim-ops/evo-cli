@@ -358,31 +358,32 @@ func TestD132_EmptyOptionalIDRefusedWithoutHTTP(t *testing.T) {
 }
 
 // A whitespace-only identifier is refused USAGE by CheckArgs before the
-// handler runs, with zero HTTP calls (D132).
+// handler runs, with zero HTTP calls (D132 / D133).
 func TestArgs_BlankIDRefusedWithoutHTTP(t *testing.T) {
 	cases := []struct {
-		tool string
-		args map[string]any
-		arg  string
+		tool    string
+		args    map[string]any
+		arg     string
+		wantErr string
 	}{
-		{"dns_zone_delete", map[string]any{"id": "   "}, "id"},
-		{"dns_zone_delete", map[string]any{"id": "   ", "confirmed": true}, "id"},
-		{"dns_zone_get", map[string]any{"id": "   "}, "id"},
-		{"kafka_get", map[string]any{"cluster_id": "   "}, "cluster_id"},
-		{"redis_get", map[string]any{"cluster_id": "   "}, "cluster_id"},
-		{"vpc_get", map[string]any{"id": "   "}, "id"},
-		{"k8s_get", map[string]any{"cluster_id": "   "}, "cluster_id"},
+		{"dns_zone_delete", map[string]any{"id": "   "}, "id", "empty value of id"},
+		{"dns_zone_delete", map[string]any{"id": "   ", "confirmed": true}, "id", "empty value of id"},
+		{"dns_zone_get", map[string]any{"id": "   "}, "id", "id is empty"},
+		{"kafka_get", map[string]any{"cluster_id": "   "}, "cluster_id", "cluster_id is empty"},
+		{"redis_get", map[string]any{"cluster_id": "   "}, "cluster_id", "cluster_id is empty"},
+		{"vpc_get", map[string]any{"id": "   "}, "id", "id is empty"},
+		{"k8s_get", map[string]any{"cluster_id": "   "}, "cluster_id", "cluster_id is empty"},
 	}
 	for _, tc := range cases {
 		f := &apiFake{}
 		r := apiFakeRegistry(t, f)
 		m, text, isErr := callNamed(t, r, tc.tool, tc.args)
 		errMsg, _ := m["error"].(string)
-		if !isErr || m["reason"] != clierrors.CodeUsage || m["argument"] != tc.arg || !strings.Contains(errMsg, "empty value of "+tc.arg) {
-			t.Errorf("%s %v: isErr=%v reason=%v argument=%v error=%q (%s)", tc.tool, tc.args, isErr, m["reason"], m["argument"], errMsg, text)
+		if !isErr || m["reason"] != clierrors.CodeUsage || m["argument"] != tc.arg || !strings.Contains(errMsg, tc.wantErr) {
+			t.Errorf("D132 %s %v: isErr=%v reason=%v argument=%v error=%q want %q (%s)", tc.tool, tc.args, isErr, m["reason"], m["argument"], errMsg, tc.wantErr, text)
 		}
 		if n := f.count(); n != 0 {
-			t.Errorf("%s %v: made %d HTTP calls, want 0", tc.tool, tc.args, n)
+			t.Errorf("D132 %s %v: made %d HTTP calls, want 0", tc.tool, tc.args, n)
 		}
 	}
 }

@@ -68,6 +68,9 @@ type idArg struct {
 	name string
 	kind *ownerKind
 	why  string
+	// listTool names the list tool where ids for this argument come from when
+	// kind is nil (for example, whyListed resolved directly by the handler).
+	listTool string
 	// target: the call changes this resource or creates inside it, and its
 	// request names no project of its own, so the write lands in the
 	// project of this resource (namedProject).
@@ -313,7 +316,8 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 					}
 					id = vm.ID
 				}
-				if t.Name == "vpc_route_create" && a.name == "next_hop_vm_id" && !looksUUID(id) {
+				if ((t.Name == "vpc_route_create" && a.name == "next_hop_vm_id") ||
+					((t.Name == "tg_create" || t.Name == "backup_create") && a.kind == kindVM && strings.TrimSpace(id) != "")) && !isUUID(id) {
 					return errResult(notInProject(a.kind, id)), true
 				}
 				if err := c.checkArgument(ctx, t.Name, a, id); err != nil {
@@ -359,6 +363,11 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 // DNS has project-scoped zone lists. Check only allowed collections, and
 // propagate an incomplete read rather than treating it as proof of absence.
 func (c *ownerCall) checkArgument(ctx context.Context, tool string, a idArg, id string) error {
+	if tool == "vm_get" && a.kind == kindVM && !isUUID(id) {
+		// vm_get validated the selector in checkVMGetArgs and resolves any
+		// non-UUID as a VM name within the call's project (handleVMGet).
+		return nil
+	}
 	if tool != "dns_record_create" || a.kind != kindDNSZone || !c.r.projects.Bound() {
 		return a.kind.check(ctx, c, a.kind, id)
 	}
@@ -936,8 +945,11 @@ var (
 		case d.ProjectID != "":
 			return c.admit(k, id, d.ProjectID)
 		}
-		list, err := eng.Cloud.ListImagesInProject(ctx, eng.Config.ProjectID)
+		list, err := provision.ProjectImagesForSelection(ctx, eng.Cloud, eng.Config.ProjectID)
 		if err != nil {
+			if images.MaskedImageList(err) {
+				return notInProject(k, id)
+			}
 			return err
 		}
 		for _, img := range list {
@@ -976,6 +988,32 @@ var (
 	}}
 )
 
+// checkConfiguredImage enforces kindImage ownership on a UUID image from
+// configuration (.evo.yaml / CLOUDRU_IMAGE_ID) when the registry is bound to
+// --allow-project and the call did not supply an explicit image argument.
+// Foreign private image UUIDs are cut off with a neutral NOT_FOUND before
+// BootImage or Resolve runs.
+func (r *Registry) checkConfiguredImage(ctx context.Context, eng *engine.Engine, args map[string]any) error {
+	if !r.projectBound || eng == nil {
+		return nil
+	}
+	if strings.TrimSpace(stringArg(args, "image")) != "" || strings.TrimSpace(stringArg(args, "image_id")) != "" {
+		return nil
+	}
+	ref := strings.TrimSpace(eng.ImageRef())
+	if !images.IsUUID(ref) {
+		return nil
+	}
+	if eng.Auth != nil && eng.Cloud != nil {
+		tok, err := eng.Auth.Token(ctx)
+		if err != nil {
+			return err
+		}
+		eng.Cloud.SetToken(tok.Value)
+	}
+	return kindImage.check(ctx, &ownerCall{r: r, args: args, eng: eng}, kindImage, ref)
+}
+
 // imageProject is the project of image ref (kindImage.project): the one
 // its card names, else the call's when the call's project lists it. A
 // name is resolved within the call's project; a public or Marketplace
@@ -993,14 +1031,17 @@ func imageProject(ctx context.Context, c *ownerCall, ref string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	if d.ProjectID != "" {
-		return d.ProjectID, nil
-	}
 	if d.Public || d.Type == provision.ImageTypePublic || d.Type == provision.ImageTypeMarketplace {
 		return "", nil
 	}
-	list, err := eng.Cloud.ListImagesInProject(ctx, eng.Config.ProjectID)
+	if d.ProjectID != "" {
+		return d.ProjectID, nil
+	}
+	list, err := provision.ProjectImagesForSelection(ctx, eng.Cloud, eng.Config.ProjectID)
 	if err != nil {
+		if images.MaskedImageList(err) {
+			return "", nil
+		}
 		return "", err
 	}
 	for _, img := range list {

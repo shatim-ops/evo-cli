@@ -67,7 +67,7 @@
     "id_args": [
       "backup_id why=\"\" target=false ids=false kind={what:\"backup\" byName:false list:\"backup_list\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[id name description tags resource_name source protection_plan created_at type] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[id name description state tags resource_id resource_type resource_name source protection_plan created_at last_restore_time type] whole:false own:[] workload:false deep:false}"
   },
   "backup_list": {
     "project": true,
@@ -266,7 +266,7 @@
     "id_args": [
       "vm_id why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false"
     ],
-    "untrusted": "{fields:[name target lost_floating_ip_ids_unconfirmed security_group_rules] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[name vm_status target lost_floating_ip_ids_unconfirmed security_group_rules] whole:false own:[] workload:false deep:false}"
   },
   "disk_attach": {
     "id_args": [
@@ -460,6 +460,17 @@
     "group": "image",
     "untrusted": "{fields:[images] whole:false own:[] workload:false deep:false}"
   },
+  "interface_get": {
+    "group": "vpc",
+    "project": true,
+    "id_args": [
+      "interface_id why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false list=\"list_interfaces\""
+    ],
+    "untrusted": "{fields:[id name description state type ip_address vm subnet floating_ip security_groups allowed_address_pairs created_time modified_time] whole:false own:[] workload:true deep:false}",
+    "completes": {
+      "interface_id": "{list:list_interfaces field:id byName:false}"
+    }
+  },
   "k8s_add_addon": {
     "project": true,
     "destructive": true,
@@ -574,7 +585,7 @@
     "id_args": [
       "nodepool_id why=\"\" target=false ids=false kind={what:\"node pool\" byName:false list:\"k8s_nodepools\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[id name cluster_name labels taints flavor version zone] whole:false own:[] workload:false deep:false}",
+    "untrusted": "{fields:[id cluster_id name cluster_name status labels taints flavor disk_type nodes_subnet_id security_group_id version upgrade_versions zone] whole:false own:[] workload:false deep:false}",
     "no_completion": {
       "nodepool_id": "k8s_nodepools requires cluster_id, which Tab has no value for"
     }
@@ -746,6 +757,21 @@
   "list_images": {
     "group": "image",
     "untrusted": "{fields:[images] whole:false own:[] workload:false deep:false}"
+  },
+  "list_interfaces": {
+    "group": "vpc",
+    "project": true,
+    "id_args": [
+      "vm why=\"a filter of a list of the call's project (listSpecs): evo resolves it through the project's own list and only compares it with the items that list read; it reaches no API as an id\" target=false ids=false",
+      "subnet why=\"a filter of a list of the call's project (listSpecs): evo resolves it through the project's own list and only compares it with the items that list read; it reaches no API as an id\" target=false ids=false",
+      "security_group why=\"a filter of a list of the call's project (listSpecs): evo resolves it through the project's own list and only compares it with the items that list read; it reaches no API as an id\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[interfaces] whole:false own:[] workload:true deep:false}",
+    "completes": {
+      "security_group": "{list:list_security_groups field:id byName:true}",
+      "subnet": "{list:list_subnets field:id byName:true}",
+      "vm": "{list:vm_list field:id byName:true}"
+    }
   },
   "list_security_groups": {
     "group": "vpc",
@@ -1208,7 +1234,7 @@
     ],
     "untrusted": "{fields:[targets] whole:false own:[] workload:false deep:false}",
     "no_completion": {
-      "interface_id": "no tool lists this resource"
+      "interface_id": "an interface of the target VM (vm_id), not any interface of the project"
     }
   },
   "tg_delete": {
@@ -1258,7 +1284,15 @@
     "id_args": [
       "vm_id why=\"\" target=false ids=true kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[id name interfaces security_groups checks not_checked exposure image flavor_id flavor_name] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[id name state private_ip public_ip interfaces security_groups checks not_checked exposure image flavor_id flavor_name] whole:false own:[] workload:false deep:false}"
+  },
+  "vm_history": {
+    "group": "vm",
+    "project": true,
+    "id_args": [
+      "vm_id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[tasks] whole:false own:[] workload:true deep:false}"
   },
   "vm_list": {
     "project": true,

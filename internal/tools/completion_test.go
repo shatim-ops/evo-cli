@@ -283,3 +283,51 @@ func TestComplete_UUIDOnlyArgsOfferUUIDNotName(t *testing.T) {
 		t.Errorf("k8s_add_nodepool.nodes_subnet_id+Tab: got %+v, want both UUID and name \"nodes\"", subnetCands)
 	}
 }
+
+type vmCaseCloud struct {
+	cancelCloud
+	vms []*provision.VM
+}
+
+func (c *vmCaseCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return c.vms, nil
+}
+
+// VM name resolution (resolveVM / listedVM) matches exact case: two VMs named
+// "Web" and "web" are both unambiguous for vm_get and must both be offered.
+// Case-insensitive filters (list_interfaces vm) still omit case-folded collisions.
+func TestComplete_VMNameCaseSensitiveAmbiguity(t *testing.T) {
+	const (
+		vmUpperID = "00000000-0000-4000-8000-0000000000a1"
+		vmLowerID = "00000000-0000-4000-8000-0000000000a2"
+		vmDup1ID  = "00000000-0000-4000-8000-0000000000a3"
+		vmDup2ID  = "00000000-0000-4000-8000-0000000000a4"
+	)
+	cloud := &vmCaseCloud{
+		cancelCloud: cancelCloud{cancel: func() {}},
+		vms: []*provision.VM{
+			{ID: vmUpperID, Name: "Web", Status: "running"},
+			{ID: vmLowerID, Name: "web", Status: "running"},
+			{ID: vmDup1ID, Name: "dup", Status: "running"},
+			{ID: vmDup2ID, Name: "dup", Status: "running"},
+		},
+	}
+	r := completionRegistry(t, cloud, completionCfg)
+
+	got := r.Complete(context.Background(), "vm_get", "vm_id", "web")
+	if len(got) != 2 || got[0] != (Candidate{Value: "Web", Note: vmUpperID}) || got[1] != (Candidate{Value: "web", Note: vmLowerID}) {
+		t.Fatalf("Complete(vm_get, vm_id, \"web\") = %+v, want both unambiguous Web and web", got)
+	}
+	for name, wantID := range map[string]string{"Web": vmUpperID, "web": vmLowerID} {
+		vm, err := r.resolveVM(context.Background(), name, completionCfg.ProjectID)
+		if err != nil || vm.ID != wantID {
+			t.Fatalf("resolveVM(%q) = (%+v, %v), want ID %s", name, vm, err, wantID)
+		}
+	}
+	if dup := r.Complete(context.Background(), "vm_get", "vm_id", "dup"); len(dup) != 0 {
+		t.Fatalf("Complete(vm_get, vm_id, \"dup\") = %+v, want empty for exact duplicate VM names", dup)
+	}
+	if filterGot := r.Complete(context.Background(), "list_interfaces", "vm", "web"); len(filterGot) != 0 {
+		t.Fatalf("Complete(list_interfaces, vm, \"web\") = %+v, want empty for case-insensitive filter collision", filterGot)
+	}
+}

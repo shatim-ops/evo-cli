@@ -204,9 +204,14 @@ func run(args []string) int {
 		flagJSON, flagVerbose, flagNoColor, flagYes, flagDryRun = false, false, false, false, false
 		flagProfile, flagProjectID, flagRegion = "", "", ""
 	}()
-	// Migrate before commands read their profiles. Emit the notice after
-	// Cobra has resolved the command and parsed its project restriction.
-	migration, migrationErr := config.MigrateLegacyDir()
+	// Migrate before commands read their profiles. Skip migration for
+	// `evo intent close` so unsupported platforms, flag/non-interactive
+	// refusals, and cancellations before consent never modify legacy files.
+	var migration string
+	var migrationErr error
+	if !isIntentCloseCommand(rootCmd, args) {
+		migration, migrationErr = config.MigrateLegacyDir()
+	}
 	reportMigration := func(cmd *cobra.Command, parseFailed bool) {
 		if migration == "" && migrationErr == nil {
 			return
@@ -282,6 +287,11 @@ func inMCPCommandTree(cmd *cobra.Command) bool {
 		}
 	}
 	return false
+}
+
+func isIntentCloseCommand(root *cobra.Command, args []string) bool {
+	c, _, err := root.Find(args)
+	return err == nil && c != nil && c.Name() == "close" && c.Parent() != nil && c.Parent().Name() == "intent" && c.Parent().Parent() == root
 }
 
 // mcpCommand reports whether args run the server, "evo mcp …", and not
@@ -496,7 +506,8 @@ func newRootCmd() *cobra.Command {
 			if mcp {
 				return nil
 			}
-			if cwd, err := stateDir(); err == nil {
+			// Manual close must not reconcile unrelated receipts during preflight.
+			if cwd, err := stateDir(); err == nil && cmd.CommandPath() != "evo intent close" {
 				printWarnings(output.New(flagJSON, flagNoColor), reg.PendingNotes(cwd))
 			}
 			return nil
@@ -538,6 +549,7 @@ func newRootCmd() *cobra.Command {
 		newProjectCmd(),
 		newWhoamiCmd(),
 		newDoctorCmd(),
+		newIntentCmd(),
 		newHistoryCmd(),
 		newToolsCmd(),
 		newAgentCmd(),
@@ -863,6 +875,24 @@ func handleError(p *output.Printer, err error) {
 	}
 
 	if p.IsJSON() {
+		if st := provision.HTTPStatus(err); st != 0 && code != clerrors.ExitInterrupted {
+			enriched := make(map[string]any, len(details)+3)
+			for k, v := range details {
+				enriched[k] = v
+			}
+			if st == http.StatusForbidden {
+				if _, ok := enriched["access_denied"]; !ok {
+					enriched["access_denied"] = true
+				}
+				if _, ok := enriched["http_status"]; !ok {
+					enriched["http_status"] = st
+				}
+			}
+			if _, ok := enriched["_untrusted"]; !ok {
+				enriched["_untrusted"] = []string{"error"}
+			}
+			details = enriched
+		}
 		_ = p.JSONError(code, clerrors.Reason(err), message, hint, details)
 		return
 	}
@@ -967,7 +997,7 @@ RED OS images are refused (create a plain VM from them: evo vm create).`, `Со�
 deploy нужен Ubuntu или Debian: образы Astra Linux, Альт и РЕД ОС
 отклоняются (ВМ из них создаёт evo vm create).`),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			eng, err := buildEngine(map[string]any{})
+			eng, err := toolEngine(map[string]any{})
 			if err != nil {
 				return err
 			}

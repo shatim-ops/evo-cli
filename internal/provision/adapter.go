@@ -202,7 +202,18 @@ func (a *CloudRuAdapter) ListImages(ctx context.Context, filter ...ImageFilter) 
 	if len(filter) > 0 {
 		q = filter[0].Query()
 	}
-	return listAll[Image](a, ctx, "/api/v1/images", q, true)
+	complete, _ := ctx.Value(imageSelectionKey{}).(bool)
+	shape := listCompatible
+	if complete {
+		shape = listComplete
+	}
+	items, err := listPages[Image](a, ctx, "/api/v1/images", q, true, shape)
+	if errors.Is(err, errMissingListPage) {
+		return nil, clierrors.New(clierrors.CodeAPIError,
+			i18n.T("Could not finish reading the image catalogue.", "Не удалось дочитать каталог образов."),
+			i18n.T("Retry reading the catalogue.", "Повторите чтение каталога."))
+	}
+	return items, err
 }
 
 // ListImagesInProject returns the images owned by one project — the ones
@@ -227,20 +238,38 @@ func (a *CloudRuAdapter) ListImagesInProject(ctx context.Context, projectID stri
 
 type imageSelectionKey struct{}
 
-// ProjectImagesForSelection reads a complete list before a deploy plan
-// declares an explicitly requested image absent. The context carries this
-// requirement through CloudAPI wrappers to the project catalogue reader.
-func ProjectImagesForSelection(ctx context.Context, cloud CloudAPI, projectID string) ([]*Image, error) {
-	items, err := cloud.ListImagesInProject(context.WithValue(ctx, imageSelectionKey{}, true), projectID)
+// WithImageSelection marks ctx for complete-page image catalogue reads:
+// pages without total or with a missing continuation fail with API_ERROR
+// instead of looking like an empty catalogue.
+func WithImageSelection(ctx context.Context) context.Context {
+	return context.WithValue(ctx, imageSelectionKey{}, true)
+}
+
+// ProjectImageLister is the minimal surface needed to read a project's own
+// images for selection.
+type ProjectImageLister interface {
+	ListImagesInProject(ctx context.Context, projectID string) ([]*Image, error)
+}
+
+// ProjectImagesForSelection reads a complete list before image selection
+// declares an explicitly requested or configured image absent. The context
+// carries this requirement through CloudAPI wrappers to the project catalogue
+// reader.
+func ProjectImagesForSelection(ctx context.Context, cloud ProjectImageLister, projectID string) ([]*Image, error) {
+	items, err := cloud.ListImagesInProject(WithImageSelection(ctx), projectID)
 	if err != nil {
 		return nil, err
 	}
 	seen := make(map[string]bool, len(items))
 	for _, img := range items {
-		if img == nil || img.ID == "" || img.Name == "" || seen[img.ID] {
+		if img == nil {
 			return nil, invalidListPage("/api/v1/images")
 		}
-		seen[img.ID] = true
+		id := strings.TrimSpace(img.ID)
+		if id == "" || seen[id] {
+			return nil, invalidListPage("/api/v1/images")
+		}
+		seen[id] = true
 	}
 	return items, nil
 }
@@ -533,7 +562,7 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		if httpretry.IsOnce(ctx) {
 			return nil, clierrors.Wrap(clierrors.CodeAPIRateLimited, i18n.T("API rate limit exceeded", "превышен лимит запросов к API"), hintRateLimited(), &StatusError{Status: resp.StatusCode})
 		}
-		return nil, clierrors.New(clierrors.CodeAPIRateLimited, msgRateLimited(), hintRateLimited())
+		return nil, clierrors.Wrap(clierrors.CodeAPIRateLimited, msgRateLimited(), hintRateLimited(), &StatusError{Status: resp.StatusCode})
 
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		respBody := readErrorBody(resp)
@@ -565,7 +594,7 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		// A read the transport repeated (computeRetry) and still failed.
 		respBody := readErrorBody(resp)
 		msg := i18n.Tf("API returned status %d after %d retries: %s", "API вернул статус %d после %d повторов: %s", resp.StatusCode, httpretry.MaxRetries, respBody)
-		return nil, clierrors.New(clierrors.CodeAPIError, msg, hintStatusPage())
+		return nil, clierrors.Wrap(clierrors.CodeAPIError, msg, hintStatusPage(), &StatusError{Status: resp.StatusCode, Body: respBody})
 
 	default:
 		respBody := readErrorBody(resp)
@@ -642,5 +671,22 @@ func (a *CloudRuAdapter) SetVMFlavor(ctx context.Context, id, flavorID string) e
 // ListInterfaces lists the project's network interfaces via
 // GET /api/v1/interfaces?project_id=….
 func (a *CloudRuAdapter) ListInterfaces(ctx context.Context, projectID string) ([]*Interface, error) {
-	return listProjectScoped[Interface](a, ctx, "/api/v1/interfaces", projectID)
+	items, err := listProjectPages[Interface](a, ctx, "/api/v1/interfaces", projectID, listComplete)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(items))
+	for _, in := range items {
+		if in == nil {
+			return nil, invalidListPage("/api/v1/interfaces")
+		}
+		id := strings.TrimSpace(in.ID)
+		key := strings.ToLower(id)
+		if !isUUID(id) || seen[key] {
+			return nil, invalidListPage("/api/v1/interfaces")
+		}
+		in.ID = id
+		seen[key] = true
+	}
+	return items, nil
 }

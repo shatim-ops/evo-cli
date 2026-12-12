@@ -60,10 +60,57 @@ func vmReadRefs(args map[string]any) []string {
 	return refs
 }
 
+// checkedVMGetSelector validates vm_get's vm_id/name selector locally before
+// project admission and any HTTP calls (including IAM token requests on
+// --allow-project servers, D133).
+func checkedVMGetSelector(name string, next Handler) Handler {
+	if name != "vm_get" {
+		return next
+	}
+	return func(ctx context.Context, args map[string]any) (string, bool) {
+		if err := checkVMGetArgs(args); err != nil {
+			return errResult(err), true
+		}
+		return next(ctx, args)
+	}
+}
+
+// checkVMGetArgs validates vm_get's vm_id/name selector locally before project
+// admission and any HTTP calls (including IAM token requests on --allow-project
+// servers, D133). A missing selector is rejected by handleVMGet before auth.
+func checkVMGetArgs(args map[string]any) error {
+	ref, key, err := oneOfArgs(args, vmRefNotBoth(), "vm_id", "name")
+	if err != nil {
+		return err
+	}
+	if ref == "" {
+		return nil
+	}
+	// Accept either a strict hex UUID or a valid Compute VM name; reject
+	// malformed selectors (including UUID-like strings with non-hex characters)
+	// before calling IAM or Compute.
+	if !isUUID(ref) && provision.ValidName(i18n.T("VM", "ВМ"), ref) != nil {
+		if key == "vm_id" {
+			return clierrors.New(clierrors.CodeUsage,
+				i18n.T("vm_id must be a VM UUID or a valid VM name", "vm_id должен быть UUID или корректным именем ВМ"),
+				i18n.T("Pass a VM UUID from vm_list, or pass the VM name via name.",
+					"Передайте UUID ВМ из vm_list или имя ВМ через name."))
+		}
+		return clierrors.New(clierrors.CodeUsage,
+			i18n.T("name must be a valid VM name or UUID", "name должен быть корректным именем ВМ или UUID"),
+			i18n.T("Use 1-64 characters (Latin letter first, then letters, digits, '.', '-', '_'), or pass a VM UUID from vm_list.",
+				"Допустимо 1–64 символа (первая — латинская буква, дальше буквы, цифры, '.', '-', '_'), или передайте UUID ВМ из vm_list."))
+	}
+	return nil
+}
+
 func (s *Registry) handleVMGet(ctx context.Context, args map[string]any) (string, bool) {
 	// Both: the vm_id was taken and the name dropped without a word (QA
 	// 20.10, QA-11), as release_floating_ip did with id and ip_address; one
 	// of only spaces was dropped as well (break r4, R4-11).
+	if err := checkVMGetArgs(args); err != nil {
+		return errResult(err), true
+	}
 	ref, _, err := oneOfArgs(args, vmRefNotBoth(), "vm_id", "name")
 	if err != nil {
 		return errResult(err), true
@@ -77,9 +124,9 @@ func (s *Registry) handleVMGet(ctx context.Context, args map[string]any) (string
 		return errResult(err), true
 	}
 
-	// Accept either a UUID or a human name.
+	// Accept either a strict UUID or a human name.
 	vmID := ref
-	if !looksUUID(ref) {
+	if !isUUID(ref) {
 		vm, e := s.resolveVM(ctx, ref, eng.Config.ProjectID)
 		if e != nil {
 			return errResult(e), true
@@ -162,6 +209,110 @@ func vmCardNetwork(ctx context.Context, eng *engine.Engine, det *provision.VMDet
 		return unchecked
 	}
 	return missing
+}
+
+func (s *Registry) handleVMHistory(ctx context.Context, args map[string]any) (string, bool) {
+	vm, _ := args["vm_id"].(string)
+	if !isUUID(vm) {
+		return usageT("vm_id must be a VM UUID", "vm_id должен быть UUID ВМ"), true
+	}
+	readCtx, cancel := callCtx(ctx)
+	defer cancel()
+	if err := readCtx.Err(); err != nil {
+		return errResult(vmHistoryCtxErr(ctx, readCtx, err)), true
+	}
+	eng, err := s.authedEngine(readCtx, nil)
+	if err != nil {
+		return errResult(vmHistoryCtxErr(ctx, readCtx, err)), true
+	}
+	api, ok := eng.Cloud.(provision.VMTaskReader)
+	if !ok {
+		return errResult(clierrors.New(clierrors.CodeConfigInvalid, i18n.T("This Compute client cannot read VM tasks.", "Этот клиент Compute не поддерживает чтение задач ВМ."), "")), true
+	}
+	const pageSize = 100
+	const maxPages = 32
+	rows := make([]map[string]any, 0)
+	seen := make(map[string]bool)
+	total := -1
+	result := func() map[string]any {
+		return map[string]any{"source": "Compute Tasks", "tasks": rows, "count": len(rows), "partial": false}
+	}
+	failed := func(err error) (string, bool) {
+		if len(rows) == 0 {
+			return errResult(err), true
+		}
+		out := result()
+		out["partial"] = true
+		out["status"] = "partial"
+		return errAnswer(err, out), true
+	}
+	for range maxPages {
+		if err := readCtx.Err(); err != nil {
+			return failed(vmHistoryCtxErr(ctx, readCtx, err))
+		}
+		offset := len(rows)
+		p, err := api.VMTasks(readCtx, eng.Config.ProjectID, vm, offset, pageSize)
+		if err != nil {
+			return failed(vmHistoryCtxErr(ctx, readCtx, err))
+		}
+		if !validTaskPage(p, offset, pageSize, total) {
+			return failed(clierrors.New(clierrors.CodeAPIError, i18n.T("Inconsistent Compute Tasks pagination.", "Нарушена последовательность страниц задач Compute."), ""))
+		}
+		total = *p.Total
+		for _, t := range p.Items {
+			key := strings.ToLower(t.ID)
+			if !strings.EqualFold(t.EntityID, vm) || t.EntityType != "vm" || !isUUID(key) || seen[key] || t.Created.IsZero() || strings.TrimSpace(t.Name) == "" || strings.TrimSpace(t.Status) == "" {
+				return failed(clierrors.New(clierrors.CodeAPIError, i18n.T("Compute Tasks returned an incomplete, unrelated or repeated task.", "Compute вернул неполную, постороннюю или повторную запись задачи."), ""))
+			}
+			seen[key] = true
+			row := map[string]any{"id": t.ID, "action": t.Name, "state": t.Status, "created_time": t.Created}
+			if t.Modified != nil {
+				row["modified_time"] = t.Modified
+			}
+			rows = append(rows, row)
+		}
+		if len(rows) == total {
+			return toJSON(result()), false
+		}
+	}
+	return failed(clierrors.New(clierrors.CodeAPIError, i18n.T("Compute Tasks page limit reached.", "Достигнут предел числа страниц задач Compute."), ""))
+}
+
+func vmHistoryCtxErr(caller, read context.Context, err error) error {
+	if callerErr := caller.Err(); callerErr != nil {
+		return callerErr
+	}
+	if errors.Is(err, context.DeadlineExceeded) && errors.Is(read.Err(), context.DeadlineExceeded) {
+		return clierrors.Wrap(
+			clierrors.CodeAPIUnreachable,
+			i18n.T("Compute Tasks history exceeded the call time budget.", "Чтение истории задач Compute превысило лимит времени вызова."),
+			"",
+			context.DeadlineExceeded,
+		)
+	}
+	return err
+}
+
+func validTaskPage(p *provision.VMTaskPage, offset, requested, previousTotal int) bool {
+	if p == nil || p.Items == nil || p.Total == nil {
+		return false
+	}
+	total := *p.Total
+	if total < offset || (previousTotal >= 0 && total != previousTotal) {
+		return false
+	}
+	if p.Offset != nil && *p.Offset != offset {
+		return false
+	}
+	limit := requested
+	if p.Limit != nil {
+		limit = *p.Limit
+		if limit < 1 || limit > requested {
+			return false
+		}
+	}
+	n := len(p.Items)
+	return n <= limit && n <= total-offset && (n > 0 || offset == total)
 }
 
 // handleVMConsole answers where a person opens the console of one VM, and

@@ -14,7 +14,12 @@ import (
 	"testing"
 )
 
-const vmCardFlavor = "00000000-0000-4000-8000-000000000311"
+const (
+	vmCardFlavor = "00000000-0000-4000-8000-000000000311"
+	vmCardNIC    = "00000000-0000-4000-8000-000000000312"
+	vmCardSG     = "00000000-0000-4000-8000-000000000313"
+	vmCardSubnet = "00000000-0000-4000-8000-000000000314"
+)
 
 func vmCardAPI(flavor string) *apiFake {
 	return &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
@@ -26,10 +31,10 @@ func vmCardAPI(flavor string) *apiFake {
 			}
 			fmt.Fprintf(w, `{"items":[{"id":%q,"name":"web"}],"total":1}`, resMine)
 		case "/api/v1/vms/" + resMine:
-			fmt.Fprintf(w, `{"id":%q,"name":"web","state":"running","interfaces":[{"id":"nic","ip_address":"192.0.2.1","primary":true,"type":"regular","state":"created"}],"image":{"id":"image","name":"system"}%s}`, resMine, flavor)
+			fmt.Fprintf(w, `{"id":%q,"name":"web","state":"running","interfaces":[{"id":%q,"ip_address":"192.0.2.1","primary":true,"type":"regular","state":"created"}],"image":{"id":"image","name":"system"}%s}`, resMine, vmCardNIC, flavor)
 		case "/api/v1/interfaces":
-			fmt.Fprintf(w, `[{"id":"nic","vm":{"id":%q},"security_groups":[{"id":"sg","name":"app-group","state":"created"}],"subnet":{"id":"sub","name":"app-subnet","state":"created"}}]`, resMine)
-		case "/api/v1/security-groups/sg/rules":
+			fmt.Fprintf(w, `[{"id":%q,"vm":{"id":%q},"security_groups":[{"id":%q,"name":"app-group","state":"created"}],"subnet":{"id":%q,"name":"app-subnet","state":"created"}}]`, vmCardNIC, resMine, vmCardSG, vmCardSubnet)
+		case "/api/v1/security-groups/" + vmCardSG + "/rules":
 			io.WriteString(w, `{"items":[],"total":0}`)
 		case "/api/v1/flavors":
 			io.WriteString(w, `{"items":[{"id":"decoy","name":"small"}],"total":1}`)
@@ -111,7 +116,7 @@ func TestVMGet_NameAndDiagnosisStillReadNetworkFacts(t *testing.T) {
 		m, raw, failed := callNamed(t, reg, "vm_get", map[string]any{"name": "web", "diagnose": diagnose})
 		want := []string{compute + "vms", compute + "vms/" + resMine, compute + "interfaces"}
 		if diagnose {
-			want = append(want, compute+"security-groups/sg/rules")
+			want = append(want, compute+"security-groups/"+vmCardSG+"/rules")
 		}
 		if failed || !slices.Equal(fake.calls, want) || m["id"] != resMine || !slices.Contains(vmCardUnchecked(m), "flavor_id") {
 			t.Fatalf("diagnose=%v, requests %v, card %s", diagnose, fake.calls, raw)
