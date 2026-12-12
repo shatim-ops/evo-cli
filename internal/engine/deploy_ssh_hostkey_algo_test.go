@@ -445,6 +445,35 @@ func TestDeployPreview_UnavailableCatalog_DSARefusedBeforePreview(t *testing.T) 
 		})
 	}
 
+	for _, tc := range []struct {
+		name string
+		val  string
+	}{
+		{"empty_string", ""},
+		{"whitespace_only", "   "},
+	} {
+		t.Run("refuse_empty_metadata_"+tc.name, func(t *testing.T) {
+			eng := newUnavailableCatalogEngine(t, map[string]string{"public_key": tc.val})
+			p, err := eng.DeployPreview(context.Background(), "")
+			if p != nil {
+				t.Fatalf("DeployPreview returned non-nil preview (got_preview=true) for empty value %q with BootImage==nil: %+v", tc.val, p)
+			}
+			if err == nil {
+				t.Fatalf("DeployPreview accepted empty value %q when BootImage==nil", tc.val)
+			}
+			if got := clerrors.Reason(err); got != clerrors.CodeConfigInvalid {
+				t.Fatalf("reason = %q, want %q (err: %v)", got, clerrors.CodeConfigInvalid, err)
+			}
+			var ce *clerrors.CLIError
+			if !stderrors.As(err, &ce) {
+				t.Fatalf("expected *CLIError, got %T", err)
+			}
+			if !strings.Contains(ce.Message, "image_metadata (.evo.yaml)") || !strings.Contains(ce.Message, "public_key") {
+				t.Errorf("message = %q, want image_metadata (.evo.yaml) and public_key", ce.Message)
+			}
+		})
+	}
+
 	t.Run("positive_control_ed25519_when_catalog_unavailable", func(t *testing.T) {
 		eng := newUnavailableCatalogEngine(t, map[string]string{"public_key": edMultiline})
 		p, err := eng.DeployPreview(context.Background(), "")

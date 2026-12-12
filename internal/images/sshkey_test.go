@@ -522,5 +522,89 @@ func TestFillMetadata_ValidateOwnerKey_AuthorizedKeysOptionsAllowedForModernKeys
 		if got := FirstUnsupportedDSAKeyLine("# comment\r\nno-pty " + edKey + "\r\nno-pty " + dsaKey + "\r\n"); got != 3 {
 			t.Errorf("FirstUnsupportedDSAKeyLine(mixed) = %d, want 3", got)
 		}
+
+		// FIPS 186-3 2048/256-bit DSA public key blob is also recognized as unsupported ssh-dss.
+		p2048 := new(big.Int).SetBit(new(big.Int), 2047, 1)
+		p2048.SetBit(p2048, 0, 1)
+		q256 := new(big.Int).SetBit(new(big.Int), 255, 1)
+		q256.SetBit(q256, 0, 1)
+		dsa2048 := SSHKeyAlgoDSA + " " + base64.StdEncoding.EncodeToString(ssh.Marshal(struct {
+			Type       string
+			P, Q, G, Y *big.Int
+		}{
+			Type: SSHKeyAlgoDSA,
+			P:    p2048,
+			Q:    q256,
+			G:    big.NewInt(2),
+			Y:    big.NewInt(3),
+		})) + " legacy2048@host"
+		if !IsUnsupportedDSAKey(dsa2048, true) {
+			t.Errorf("IsUnsupportedDSAKey(2048/256 DSA) = false, want true")
+		}
+		if !IsUnsupportedDSAKey("no-pty "+dsa2048, true) {
+			t.Errorf("IsUnsupportedDSAKey(no-pty 2048/256 DSA) = false, want true")
+		}
+
+		// ValidateUserAuthorizedKeysContent: empty/comments/valid modern keys pass;
+		// DSA, synthetic DSA, garbage, private key blocks, internal CR, and bad options fail
+		// with CONFIG_INVALID naming only relPath + line number without echoing secret content.
+		for _, okContent := range []string{
+			"",
+			"# comments only\n\n# second comment\r\n",
+			validBlock,
+		} {
+			if err := ValidateUserAuthorizedKeysContent(".evo/user_authorized_keys", okContent); err != nil {
+				t.Errorf("ValidateUserAuthorizedKeysContent(%q) = %v, want nil", okContent, err)
+			}
+		}
+		const (
+			secretMarker = "PRIVATE-BODY-NEVER-ECHO"
+			relKeysPath  = "user_authorized_keys"
+		)
+		privBlock := "-----BEGIN OPENSSH PRIVATE KEY-----\n" + secretMarker + "\n-----END OPENSSH PRIVATE KEY-----\n"
+		for _, lang := range []struct {
+			code       string
+			linePrefix string
+		}{
+			{i18n.EN, "line "},
+			{i18n.RU, "строка "},
+		} {
+			prev := i18n.Lang()
+			i18n.SetLang(lang.code)
+			for _, bad := range []struct {
+				name    string
+				content string
+				lineNum string
+				wantDSA bool
+			}{
+				{"dsa_line_1", dsaKey + "\n", "1", true},
+				{"dsa_line_2_after_ed", edKey + "\nno-pty " + dsaKey + "\n", "2", true},
+				{"dsa2048_line_2", edKey + "\nno-pty " + dsa2048 + "\n", "2", true},
+				{"synthetic_dsa_line_1", "ssh-dss AAAAB3NzaC1kc3M= synth@host\n", "1", false},
+				{"garbage_line_1", "not-a-key-GARBAGE-MARKER\n", "1", false},
+				{"private_key_line_1", privBlock, "1", false},
+				{"private_key_line_2", edKey + "\n" + privBlock, "2", false},
+				{"internal_cr_line_2", edKey + "\n" + edKey + "\rinjected\n", "2", false},
+				{"unknown_option_line_1", "unknown-opt " + edKey + "\n", "1", false},
+			} {
+				err := ValidateUserAuthorizedKeysContent(relKeysPath, bad.content)
+				if got := clierrors.Reason(err); got != clierrors.CodeConfigInvalid {
+					t.Errorf("[%s] ValidateUserAuthorizedKeysContent(%s) reason=%q, want CONFIG_INVALID (err=%v)", lang.code, bad.name, got, err)
+					continue
+				}
+				msg := err.Error()
+				wantLine := lang.linePrefix + bad.lineNum
+				if !strings.Contains(msg, relKeysPath) || !strings.Contains(msg, wantLine) {
+					t.Errorf("[%s] ValidateUserAuthorizedKeysContent(%s) msg=%q, want relPath and %q", lang.code, bad.name, msg, wantLine)
+				}
+				if bad.wantDSA && !strings.Contains(msg, "ssh-dss") {
+					t.Errorf("[%s] ValidateUserAuthorizedKeysContent(%s) msg=%q, want ssh-dss", lang.code, bad.name, msg)
+				}
+				if strings.Contains(msg, secretMarker) || strings.Contains(msg, "GARBAGE-MARKER") {
+					t.Errorf("[%s] ValidateUserAuthorizedKeysContent(%s) leaked line text in %q", lang.code, bad.name, msg)
+				}
+			}
+			i18n.SetLang(prev)
+		}
 	})
 }

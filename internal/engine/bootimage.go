@@ -135,10 +135,13 @@ func inProjectFile(err error) error {
 
 // CheckUserAuthorizedKeys inspects <dataDir>/user_authorized_keys (or the
 // legacy captain_authorized_keys fallback) inside the active data directory
-// (.evo or legacy .cloudru-vm) without following symlinks and refuses any active
-// legacy ssh-dss (DSA) key with CONFIG_INVALID (D134). Missing files,
-// non-regular files (symlinks), and valid modern keys (including with standard
-// authorized_keys options such as no-pty) return nil.
+// (.evo or legacy .cloudru-vm) without following symlinks and validates every
+// active line with images.ValidateUserAuthorizedKeysContent, refusing legacy
+// ssh-dss (DSA) keys, garbage lines, private key blocks, and malformed entries
+// with CONFIG_INVALID before any IAM/HTTP calls (D134). Missing files,
+// non-regular files (symlinks), blank/comment-only files, and valid modern
+// keys (including with standard authorized_keys options such as no-pty) return
+// nil.
 func CheckUserAuthorizedKeys(stateDir string) error {
 	if strings.TrimSpace(stateDir) == "" {
 		return nil
@@ -153,10 +156,7 @@ func CheckUserAuthorizedKeys(stateDir string) error {
 	if err != nil {
 		return nil
 	}
-	if line := images.FirstUnsupportedDSAKeyLine(string(raw)); line > 0 {
-		return images.ErrUnsupportedDSAUserKeysFile(filepath.Base(dir)+"/"+name, line)
-	}
-	return nil
+	return images.ValidateUserAuthorizedKeysContent(filepath.Base(dir)+"/"+name, string(raw))
 }
 
 // fillDeployMetadata applies the shared image_metadata rules for Compose deploy

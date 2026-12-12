@@ -995,11 +995,142 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 				t.Errorf("deploy --dry-run missing ssh-dss/user_authorized_keys:\nstdout=%s\nstderr=%s", out, errOut)
 			}
 
+			// deploy (without --yes or --dry-run) must also fail before IAM with 0 HTTP.
+			code, out, errOut = runCLI(t, "", "--json", "deploy")
+			if code != clerrors.ExitAuth {
+				t.Fatalf("deploy exit=%d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitAuth, out, errOut)
+			}
+			if !strings.Contains(out+errOut, clerrors.CodeConfigInvalid) || !strings.Contains(out+errOut, "ssh-dss") || !strings.Contains(out+errOut, "user_authorized_keys") {
+				t.Errorf("deploy missing CONFIG_INVALID/ssh-dss/user_authorized_keys:\nstdout=%s\nstderr=%s", out, errOut)
+			}
+
 			if calls := rec.snapshot(); len(calls) != 0 {
-				t.Errorf("expected 0 HTTP calls across vm create --dry-run and deploy --dry-run, got %v", calls)
+				t.Errorf("expected 0 HTTP calls across vm create --dry-run, deploy --dry-run, and deploy, got %v", calls)
 			}
 		})
 	}
+
+	// 2b. Zero-HTTP validation of .evo/user_authorized_keys across all new-VM preview paths:
+	//     - multiline Ed25519 + DSA on line 2 (including non-1024 / synthetic ssh-dss)
+	//     - garbage text and synthetic private key block (0 HTTP, 0 secret body echo)
+	//     - positive control with Ed25519 + optioned Ed25519 reaches confirmation_required (exit 3)
+	//     - deploy plan D134 contract preserved: excluded lines shown in plan without failing.
+	t.Run("zero_http_user_authorized_keys_multiline_dsa_garbage_and_private_key", func(t *testing.T) {
+		const (
+			garbageMarker = "USERKEYS-GARBAGE-NO-ECHO"
+			privMarker    = "USERKEYS-PRIVATE-BODY-NO-ECHO"
+		)
+		privBlock := "-----BEGIN OPENSSH PRIVATE KEY-----\n" + privMarker + "\n-----END OPENSSH PRIVATE KEY-----\n"
+		syntheticDSA := "ssh-dss AAAAB3NzaC1kc3MAAACB synthetic@host"
+
+		cases := []struct {
+			name     string
+			content  string
+			wantLine string
+			wantDSA  bool
+		}{
+			{"dsa_line_1", dsaKey + "\n", "line 1", true},
+			{"ed_plus_no_pty_dsa_line_2", edKey + "\nno-pty " + dsaKey + "\n", "line 2", true},
+			{"ed_plus_synthetic_dsa_line_2", edKey + "\nno-pty " + syntheticDSA + "\n", "line 2", false},
+			{"garbage_line_1", "not-a-key " + garbageMarker + "\n", "line 1", false},
+			{"private_key_line_1", privBlock, "line 1", false},
+			{"ed_plus_private_key_line_2", edKey + "\n" + privBlock, "line 2", false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir, rec := setupZeroHTTPDir(t)
+				keysPath := filepath.Join(config.DataDir(dir), "user_authorized_keys")
+				if err := os.MkdirAll(filepath.Dir(keysPath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(keysPath, []byte(tc.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "docker-compose.yml"), []byte(composeYAML), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				for _, cmdArgs := range [][]string{
+					{"--json", "vm", "create", "web", "--dry-run"},
+					{"--json", "deploy", "--dry-run"},
+					{"--json", "deploy"},
+				} {
+					code, out, errOut := runCLI(t, "", cmdArgs...)
+					combined := out + errOut
+					if code != clerrors.ExitAuth {
+						t.Fatalf("%v exit=%d, want %d (CONFIG_INVALID)\nstdout=%s\nstderr=%s", cmdArgs, code, clerrors.ExitAuth, out, errOut)
+					}
+					if !strings.Contains(combined, clerrors.CodeConfigInvalid) ||
+						!strings.Contains(combined, "user_authorized_keys") ||
+						!strings.Contains(combined, tc.wantLine) {
+						t.Errorf("%v missing CONFIG_INVALID/user_authorized_keys/%s:\nstdout=%s\nstderr=%s", cmdArgs, tc.wantLine, out, errOut)
+					}
+					if tc.wantDSA && !strings.Contains(combined, "ssh-dss") {
+						t.Errorf("%v missing ssh-dss diagnostic:\nstdout=%s\nstderr=%s", cmdArgs, out, errOut)
+					}
+					if strings.Contains(combined, privMarker) || strings.Contains(combined, garbageMarker) {
+						t.Errorf("%v leaked user_authorized_keys line content:\nstdout=%s\nstderr=%s", cmdArgs, out, errOut)
+					}
+				}
+				if calls := rec.snapshot(); len(calls) != 0 {
+					t.Errorf("expected 0 HTTP calls for %s, got %v", tc.name, calls)
+				}
+			})
+		}
+
+		// Positive control: replacing line 2 with optioned Ed25519 lets `evo deploy --json`
+		// reach the confirmation_required preview (exit 3) with 0 cloud writes.
+		t.Run("positive_control_deploy_multiline_optioned_ed25519", func(t *testing.T) {
+			w, fake := withJSONWorld(t)
+			t.Setenv("EVO_LANG", "en")
+			i18n.SetLang(i18n.EN)
+			keysPath := filepath.Join(config.DataDir(w.dir), "user_authorized_keys")
+			if err := os.MkdirAll(filepath.Dir(keysPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(keysPath, []byte(edKey+"\nno-pty "+edKey+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(w.dir, "docker-compose.yml"), []byte(composeYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, out, errOut := runCLI(t, "", "--json", "deploy")
+			if code != clerrors.ExitConfirmationRequired {
+				t.Fatalf("deploy exit=%d, want %d (confirmation_required)\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, out, errOut)
+			}
+			if !strings.Contains(out+errOut, "confirmation_required") {
+				t.Errorf("deploy missing confirmation_required:\nstdout=%s\nstderr=%s", out, errOut)
+			}
+			if writes := fake.takeWrites(); len(writes) != 0 {
+				t.Errorf("expected 0 cloud writes, got %v", writes)
+			}
+		})
+
+		// D134 contract preserved: `evo deploy plan` shows excluded garbage/private lines
+		// in the plan instead of failing and never echoes the private key body.
+		t.Run("deploy_plan_keeps_d134_excluded_lines_contract", func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			t.Setenv("EVO_LANG", "en")
+			i18n.SetLang(i18n.EN)
+			keysPath := filepath.Join(config.DataDir(w.dir), "user_authorized_keys")
+			if err := os.MkdirAll(filepath.Dir(keysPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(keysPath, []byte(edKey+"\nnot-a-key "+garbageMarker+"\n"+privBlock), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, out, errOut := runCLI(t, "", "--json", "deploy", "plan")
+			if code != 0 {
+				t.Fatalf("deploy plan exit=%d, want 0\nstdout=%s\nstderr=%s", code, out, errOut)
+			}
+			if !strings.Contains(out, `"plan_id"`) || !strings.Contains(out, "not sent to the VM") {
+				t.Errorf("deploy plan missing plan_id or excluded-line diagnostics:\nstdout=%s\nstderr=%s", out, errOut)
+			}
+			if strings.Contains(out+errOut, privMarker) || strings.Contains(out+errOut, garbageMarker) {
+				t.Errorf("deploy plan leaked rejected line content:\nstdout=%s\nstderr=%s", out, errOut)
+			}
+		})
+	})
 
 	// 3. Schema-aware CLI + MCP tests for empty public_key (USAGE, exit 1),
 	//    invalid/garbage/private public_key (CONFIG_INVALID, exit 2),

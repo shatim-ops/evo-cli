@@ -168,8 +168,13 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 		if _, _, err := e.fillDeployMetadata(p.BootImage.MetadataFields, p.Name, nil); err != nil {
 			return nil, err
 		}
-	} else if err := images.RejectUnsupportedDSAValues(e.Config.ImageMetadata); err != nil {
-		return nil, err
+	} else {
+		if err := images.RejectEmptyMetadataValues(e.Config.ImageMetadata); err != nil {
+			return nil, inProjectFile(err)
+		}
+		if err := images.RejectUnsupportedDSAValues(e.Config.ImageMetadata); err != nil {
+			return nil, err
+		}
 	}
 	p.PortRules = unavailablePortPreview(project, cidr)
 	if err := e.previewNetwork(ctx, p, sf, project, cidr); err != nil {

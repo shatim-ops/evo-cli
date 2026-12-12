@@ -223,6 +223,46 @@ func ErrUnsupportedDSAUserKeysFile(relPath string, line int) error {
 			"Ключи DSA (ssh-dss) больше не поддерживаются. Замените строку ssh-dss в %s на публичный ключ Ed25519 (ssh-keygen -t ed25519), RSA, ECDSA или FIDO/SK из файла .pub.", relPath))
 }
 
+// ErrInvalidUserKeysFileLine builds the CONFIG_INVALID error when a local user
+// authorized_keys file contains an active line that is not a valid supported
+// public SSH key entry (for example garbage text or a private key block). It
+// reports only relPath and the 1-based line number and never echoes line text.
+func ErrInvalidUserKeysFileLine(relPath string, line int) error {
+	return clierrors.New(clierrors.CodeConfigInvalid,
+		i18n.Tf("%s line %d is not a valid public SSH key",
+			"файл %s (строка %d) содержит некорректный публичный SSH-ключ", relPath, line),
+		i18n.Tf("Put one OpenSSH .pub key per line in %s (standard authorized_keys options are allowed; Ed25519, RSA, ECDSA, or FIDO/SK; DSA/ssh-dss is not supported; remove any private key or non-key text).",
+			"Укажите в %s по одному публичному ключу OpenSSH на строку (допустимы стандартные опции authorized_keys; поддерживаются Ed25519, RSA, ECDSA или FIDO/SK; DSA/ssh-dss не поддерживается; удалите приватные ключи и посторонний текст).", relPath))
+}
+
+// ValidateUserAuthorizedKeysContent validates every active (non-empty,
+// non-'#'-comment) line of a local user authorized_keys file using
+// ParseOwnerPublicKeyLine. Blank lines, '#' comments, and CRLF line endings
+// are allowed; any active line that is an unsupported legacy ssh-dss (DSA) key
+// or any other invalid entry (garbage, private key block, internal CR/NUL,
+// certificate, or unknown/malformed authorized_keys options) is refused with
+// CONFIG_INVALID naming only relPath and the 1-based line number.
+func ValidateUserAuthorizedKeysContent(relPath, content string) error {
+	for i, line := range strings.Split(content, "\n") {
+		rawLine := strings.TrimSuffix(line, "\r")
+		if strings.ContainsAny(rawLine, "\r\x00") {
+			return ErrInvalidUserKeysFileLine(relPath, i+1)
+		}
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if _, ok := ParseOwnerPublicKeyLine(trimmed); ok {
+			continue
+		}
+		if IsUnsupportedDSAKey(trimmed, true) {
+			return ErrUnsupportedDSAUserKeysFile(relPath, i+1)
+		}
+		return ErrInvalidUserKeysFileLine(relPath, i+1)
+	}
+	return nil
+}
+
 // RejectUnsupportedDSAValues checks explicit image_metadata values in sorted
 // key order and rejects any ssh-dss (DSA) key (with or without authorized_keys
 // options) with CONFIG_INVALID.
@@ -378,19 +418,19 @@ func isDSATypeAndBlob(s string) bool {
 	if err != nil {
 		return false
 	}
-	// RFC 4253 §6.6 + FIPS 186-2 (matching golang.org/x/crypto/ssh <= v0.58.0):
+	// RFC 4253 §6.6 + FIPS 186-2 / FIPS 186-3:
 	// string "ssh-dss" followed by 4 canonical positive mpints (p, q, g, y)
-	// with 1024-bit P, 160-bit Q, and 0 < G, Y < P.
+	// with standard DSA (L, N) bit lengths and 0 < G, Y < P.
 	algo, tail, ok := readSSHString(raw)
 	if !ok || string(algo) != SSHKeyAlgoDSA {
 		return false
 	}
 	p, tail, ok := readPositiveMPInt(tail)
-	if !ok || p.BitLen() != 1024 {
+	if !ok {
 		return false
 	}
 	q, tail, ok := readPositiveMPInt(tail)
-	if !ok || q.BitLen() != 160 {
+	if !ok || !validDSAParamBitLens(p.BitLen(), q.BitLen()) {
 		return false
 	}
 	g, tail, ok := readPositiveMPInt(tail)
@@ -402,6 +442,12 @@ func isDSATypeAndBlob(s string) bool {
 		return false
 	}
 	return len(tail) == 0
+}
+
+func validDSAParamBitLens(pBits, qBits int) bool {
+	return (pBits == 1024 && qBits == 160) ||
+		(pBits == 2048 && (qBits == 224 || qBits == 256)) ||
+		(pBits == 3072 && qBits == 256)
 }
 
 // readPositiveMPInt reads a canonical positive SSH mpint (RFC 4251 §5).

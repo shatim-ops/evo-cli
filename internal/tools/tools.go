@@ -1840,6 +1840,11 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 
 			force, _ := args["force"].(bool)
 			if eng.DeployUpdateOf(force) == nil {
+				if s.projectBound {
+					if err := engine.CheckUserAuthorizedKeys(eng.StateDir); err != nil {
+						return s.deployRefusal(eng, err, nil), true
+					}
+				}
 				if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
 					return s.deployRefusal(eng, err, nil), true
 				}
@@ -2098,6 +2103,11 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 	}
 	// The VM deploy would create, with the reads of provision's preview
 	// (spec REQ-7).
+	if s.projectBound {
+		if err := engine.CheckUserAuthorizedKeys(eng.StateDir); err != nil {
+			return "", err
+		}
+	}
 	if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
 		return "", err
 	}
