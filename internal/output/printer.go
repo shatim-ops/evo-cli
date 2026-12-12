@@ -327,17 +327,120 @@ type ErrorBody struct {
 	// Details are the fields of a tool's error answer beyond the error
 	// (clerrors.CLIError.Details); left out when there are none.
 	Details map[string]any `json:"details,omitempty"`
+	// Untrusted names the fields of this error object that may carry text
+	// from the cloud or a workload ("message", "hint").
+	Untrusted []string `json:"_untrusted,omitempty"`
 }
 
 // JSONError writes
-// {"error": {"code": N, "reason": "...", "message": "...", "hint": "...", "details": {...}}}
+// {"error": {"code": N, "reason": "...", "message": "...", "hint": "...", "details": {...}, "_untrusted": [...]}}
 // to the error writer. code is the process exit code, reason the symbolic
-// code of the error; without a hint or details their keys are left out.
+// code of the error; without a hint, details, or untrusted fields their keys
+// are left out.
 func (p *Printer) JSONError(code int, reason, message, hint string, details map[string]any) error {
+	cleanDetails, topUntrusted := splitErrorUntrusted(message, hint, details)
 	enc := json.NewEncoder(p.errOut)
 	return enc.Encode(struct {
 		Error ErrorBody `json:"error"`
-	}{ErrorBody{Code: code, Reason: reason, Message: message, Hint: hint, Details: details}})
+	}{ErrorBody{
+		Code:      code,
+		Reason:    reason,
+		Message:   message,
+		Hint:      hint,
+		Details:   cleanDetails,
+		Untrusted: topUntrusted,
+	}})
+}
+
+// splitErrorUntrusted separates the "_untrusted" entries carried in details
+// between the top-level error object ("message", "hint") and the keys that
+// actually remain inside details. Tool error answers list "error" and "hint"
+// on a flat object alongside extra fields; once the CLI lifts them into
+// ErrorBody.Message and ErrorBody.Hint, leaving "error"/"hint" inside
+// details._untrusted both leaves error.message unmarked and names keys absent
+// from details.
+func splitErrorUntrusted(message, hint string, details map[string]any) (map[string]any, []string) {
+	if len(details) == 0 {
+		return details, nil
+	}
+	raw, hasUntrusted := details["_untrusted"]
+	if !hasUntrusted {
+		return details, nil
+	}
+	names, ok := untrustedNames(raw)
+	if !ok {
+		return details, nil
+	}
+	var top, nested []string
+	addUnique := func(dst *[]string, s string) {
+		for _, v := range *dst {
+			if v == s {
+				return
+			}
+		}
+		*dst = append(*dst, s)
+	}
+	for _, k := range names {
+		switch k {
+		case "error":
+			if message != "" {
+				addUnique(&top, "message")
+			}
+			if _, present := details["error"]; present {
+				addUnique(&nested, "error")
+			}
+		case "message":
+			if _, present := details["message"]; present {
+				addUnique(&nested, "message")
+			} else if message != "" {
+				addUnique(&top, "message")
+			}
+		case "hint":
+			if hint != "" {
+				addUnique(&top, "hint")
+			}
+			if _, present := details["hint"]; present {
+				addUnique(&nested, "hint")
+			}
+		default:
+			if k != "" && k != "_untrusted" {
+				if _, present := details[k]; present {
+					addUnique(&nested, k)
+				}
+			}
+		}
+	}
+	clean := make(map[string]any, len(details))
+	for k, v := range details {
+		if k == "_untrusted" {
+			continue
+		}
+		clean[k] = v
+	}
+	if len(nested) > 0 {
+		clean["_untrusted"] = nested
+	}
+	if len(clean) == 0 {
+		clean = nil
+	}
+	return clean, top
+}
+
+func untrustedNames(raw any) ([]string, bool) {
+	switch v := raw.(type) {
+	case []string:
+		return v, true
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
 }
 
 func warningPrefix() string { return i18n.T("Warning: ", "Предупреждение: ") }

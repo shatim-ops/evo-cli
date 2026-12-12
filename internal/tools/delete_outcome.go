@@ -5,7 +5,9 @@
 package tools
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -59,6 +61,11 @@ func deleteOutcome(ctx context.Context, args map[string]any, w deleteWatch) (str
 		fields["operation_id"] = w.opID
 	}
 	maps.Copy(fields, w.ident)
+	for _, k := range slices.Sorted(maps.Keys(w.ident)) {
+		if k != "visibility" {
+			cloudText(fields, k)
+		}
+	}
 	if waitOff(args) {
 		return deleting(fields, w)
 	}
@@ -92,7 +99,7 @@ func deleteOutcome(ctx context.Context, args map[string]any, w deleteWatch) (str
 		if msg, code, failed := opFailure(m["error"]); failed {
 			return deleteOperationRefused(w, msg, code)
 		}
-		if done, _ := m["done"].(bool); done {
+		if done, _ := m["done"].(bool); done && isOpOKError(m["error"]) {
 			fields["status"] = "deleted"
 			return toJSON(fields), false
 		}
@@ -111,28 +118,128 @@ func deleteOperationRefused(w deleteWatch, msg, code any) (string, bool) {
 }
 
 // deleting is the answer of the delete w still under way: its fields and
-// the tool that shows its end.
+// the tool that shows its end. Cloud-originated values stay in next_args
+// (marked under "_untrusted") rather than in unmarked prose.
 func deleting(fields map[string]any, w deleteWatch) (string, bool) {
 	fields["status"] = "deleting"
-	if line, ok := argsLine(w.nextArgs); ok {
-		fields["next"] = i18n.Tf("%s %s shows when the delete ends", "%s %s покажет, когда удаление закончится", w.next, line)
-	} else {
-		fields["next"] = i18n.Tf("%s with next_args shows when the delete ends", "%s с next_args покажет, когда удаление закончится", w.next)
-	}
+	fields["next"] = i18n.Tf("%s with next_args shows when the delete ends", "%s с next_args покажет, когда удаление закончится", w.next)
 	nextStep(fields, w.next, w.nextArgs)
 	return toJSON(fields), false
 }
 
 // opFailure reads the error of an operation: an object with message and
-// code, or a text.
+// code, a text, or a json.RawMessage holding either. A gRPC OK status object
+// with zero code and empty message/details (e.g. {"code":0}) is not a failure.
 func opFailure(v any) (msg, code any, failed bool) {
+	if raw, ok := v.(json.RawMessage); ok {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return nil, nil, false
+		}
+		var decoded any
+		if err := json.Unmarshal(trimmed, &decoded); err != nil {
+			return string(trimmed), nil, true
+		}
+		v = decoded
+	}
 	switch e := v.(type) {
 	case map[string]any:
-		return e["message"], e["code"], len(e) > 0
+		if len(e) == 0 {
+			return nil, nil, false
+		}
+		if isZeroStatusErrorMap(e) {
+			return nil, nil, false
+		}
+		return e["message"], e["code"], true
 	case string:
 		return e, nil, strings.TrimSpace(e) != ""
 	}
 	return nil, nil, false
+}
+
+// isOpOKError reports whether an operation error field explicitly represents
+// no error: absent/nil, JSON null, empty string/object, or a zero gRPC OK
+// status (such as {"code":0,"message":""}). Non-OK or malformed payloads
+// return false.
+func isOpOKError(v any) bool {
+	if v == nil {
+		return true
+	}
+	if raw, ok := v.(json.RawMessage); ok {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return true
+		}
+		var decoded any
+		if err := json.Unmarshal(trimmed, &decoded); err != nil {
+			return false
+		}
+		v = decoded
+	}
+	switch e := v.(type) {
+	case nil:
+		return true
+	case map[string]any:
+		return len(e) == 0 || isZeroStatusErrorMap(e)
+	case string:
+		return strings.TrimSpace(e) == ""
+	default:
+		return false
+	}
+}
+
+func isZeroStatusErrorMap(e map[string]any) bool {
+	if !isEmptyOpErrorVal(e["message"]) || !isEmptyOpErrorVal(e["details"]) {
+		return false
+	}
+	if code, hasCode := e["code"]; hasCode && !isZeroOpErrorCode(code) {
+		return false
+	}
+	for k, val := range e {
+		if k == "code" || k == "message" || k == "details" {
+			continue
+		}
+		if !isEmptyOpErrorVal(val) {
+			return false
+		}
+	}
+	return true
+}
+
+func isZeroOpErrorCode(v any) bool {
+	switch c := v.(type) {
+	case nil:
+		return true
+	case float64:
+		return c == 0
+	case int:
+		return c == 0
+	case int64:
+		return c == 0
+	case json.Number:
+		n, err := c.Int64()
+		return err == nil && n == 0
+	case string:
+		s := strings.TrimSpace(c)
+		return s == "" || s == "0" || strings.EqualFold(s, "OK")
+	default:
+		return false
+	}
+}
+
+func isEmptyOpErrorVal(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return true
+	case string:
+		return strings.TrimSpace(x) == ""
+	case []any:
+		return len(x) == 0
+	case map[string]any:
+		return len(x) == 0
+	default:
+		return false
+	}
 }
 
 // deleteRefusal is the error of a delete Cloud.ru's operation ended with.
@@ -155,23 +262,6 @@ func deleteRefusal(w deleteWatch, msg, code any) error {
 	return clierrors.New(clierrors.CodeAPIError,
 		i18n.Tf("Cloud.ru did not delete %s %s: %s (code %s, operation %s)", "Cloud.ru не удалил %s %s: %s (код %s, операция %s)",
 			what, w.ref, quoted, quoteCloud(fmt.Sprint(code)), w.opID), hint)
-}
-
-// argsLine is args as a call's text: key=value, in the order of the keys.
-// A value is the cloud's — the id of an operation — and goes into evo's
-// text only in the form of one word (plainField); for any other, ok is
-// false and the value stays in next_args, a field "_untrusted" names
-// (#2392, risk review 362).
-func argsLine(args map[string]any) (line string, ok bool) {
-	parts := make([]string, 0, len(args))
-	for _, k := range slices.Sorted(maps.Keys(args)) {
-		v := fmt.Sprint(args[k])
-		if !plainField.MatchString(v) {
-			return "", false
-		}
-		parts = append(parts, k+"="+v)
-	}
-	return strings.Join(parts, " "), true
 }
 
 // opWatch is a deleteWatch whose operation is read by get and later by the

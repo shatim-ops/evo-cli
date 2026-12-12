@@ -5,6 +5,7 @@
 package tools
 
 import (
+	"context"
 	"iter"
 	"slices"
 )
@@ -77,12 +78,28 @@ type Decl struct {
 	// k8s_add_addon with resolve_mode OVERWRITE replaces objects already in
 	// the cluster.
 	Destructive bool
+	// Irreversible: a destructive mutating tool that changes a resource
+	// irreversibly without deleting it (such as Kubernetes upgrades): it keeps
+	// destructiveHint in MCP while catalogues label it as an irreversible
+	// change rather than deletion.
+	Irreversible bool
 	// PartialConsent: the tool takes confirmed but needs it only for the
 	// calls this rule of its handler's gate says: k8s_kubectl for a command
 	// that is not a read (kubectlNeedsConsent), k8s_helm for install,
 	// upgrade and uninstall (helmNeedsConsent). Every call of any other
 	// tool that takes confirmed needs it.
 	PartialConsent func(args map[string]any) bool
+	// ValidateArgs optionally checks tool-specific argument syntax inside
+	// checkArgs before project-ownership reads, locks or handlers run.
+	ValidateArgs func(args map[string]any) error
+	// RetryReview optionally intercepts a call before execution to inspect
+	// tool-owned receipts after an ambiguous or interrupted write and gate
+	// retries on a fresh preview + one-use retry_confirmation.
+	RetryReview func(ctx context.Context, r *Registry, t Tool, args map[string]any, token string, confirmed bool, preview Handler) string
+	// ReserveTarget optionally acquires a per-target lock before retry
+	// review and execution, returning a derived context and an idempotent
+	// release function deferred by the gate.
+	ReserveTarget func(ctx context.Context, r *Registry, t Tool, args map[string]any) (context.Context, func(), error)
 
 	// Created: the tool is a create, and this is what names what it makes
 	// (created.go).
@@ -267,7 +284,7 @@ var decls = map[string]Decl{
 	"vm_resize":            {Group: "vm", RequiredOneOf: [][]string{{"vm_id", "name"}}, Destructive: true, IDArgs: []idArg{{name: "vm_id", kind: kindVM, target: true}}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "state", "details"}}},
 	"vm_list":              {Project: true, Untrusted: untrustedAnswer{fields: []string{"vms"}}},
 	"logs":                 {Group: "deploy", Untrusted: untrustedAnswer{fields: []string{"log"}, workload: true}},
-	"destroy":              {Group: "deploy", Destructive: true, Delete: deleteTarget{arg: "vm_id", what: "VM", whRU: "ВМ"}, IDArgs: []idArg{{name: "vm_id", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"name", "vm_status", "target", "lost_floating_ip_ids_unconfirmed", "security_group_rules"}}},
+	"destroy":              {Group: "deploy", Destructive: true, Delete: deleteTarget{arg: "vm_id", what: "VM", whRU: "ВМ"}, IDArgs: []idArg{{name: "vm_id", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"name", "vm_status", "target", "deleted_vm", "floating_ip", "floating_ip_id", "released_floating_ip", "port_rules", "resources", "open_to_internet_left", "lost_floating_ips_released", "lost_floating_ips_not_found", "lost_floating_ip_ids_unconfirmed", "security_group_rules"}}},
 	"list_zones":           {Group: "vm", Untrusted: untrustedAnswer{fields: []string{"zones"}}},
 	"marketplace_list":     {Group: "image", Untrusted: untrustedAnswer{fields: []string{"items"}}},
 	"list_images":          {Group: "image", Untrusted: untrustedAnswer{fields: []string{"images"}}},
@@ -276,7 +293,7 @@ var decls = map[string]Decl{
 	"fip_attach":           {Group: "vpc", IDArgs: []idArg{{name: "fip", why: whyListed, party: partyFloatingIP}, {name: "vm", why: whyListed, party: partyVM}}},
 	"image_get":            {RequiredOneOf: [][]string{{"image", "image_id"}}, IDArgs: []idArg{{name: "image", kind: kindImage}, {name: "image_id", kind: kindImage}}, Untrusted: untrustedAnswer{fields: []string{"image", "create", "fields", "fields_required", "zone_states", "zones_ready"}}},
 	"image_delete":         {Delete: deleteTarget{arg: "image_id", what: "image", whRU: "образ"}, IDArgs: []idArg{{name: "image_id", kind: kindImage, target: true}}},
-	"deploy_plan":          {Source: []string{"cidr"}, Group: "deploy", Project: true, IDArgs: []idArg{{name: "image", kind: kindImage}, {name: "base_plan_id", why: whyLocal}}},
+	"deploy_plan":          {Source: []string{"cidr"}, Group: "deploy", Project: true, IDArgs: []idArg{{name: "image", kind: kindImage}, {name: "base_plan_id", why: whyLocal}}, Untrusted: untrustedAnswer{fields: []string{"vm"}}},
 	"deploy_apply":         {Group: "deploy", Created: created{id: "vm_id", delete: "destroy"}, Nameless: "the VM is named by the saved plan, checked by deploy_plan", IDArgs: []idArg{{name: "plan_id", why: whyLocal}, {name: "vm_id", why: whyContinued}}, Untrusted: untrustedAnswer{fields: []string{"vm_status", "public_ip", "floating_ip_id", "ssh", "note", "existing_id"}}},
 	"list_flavors":         {Group: "vm", Untrusted: untrustedAnswer{fields: []string{"flavors"}}},
 	"list_disk_types":      {Group: "disk", Untrusted: untrustedAnswer{fields: []string{"disk_types"}}},
@@ -295,8 +312,8 @@ var decls = map[string]Decl{
 	// The name of the group and the descriptions of its rules, in the
 	// preview and in the answer: anyone with access to the project writes
 	// them.
-	"sg_rule_create": {Source: []string{"cidr", "remote_group"}, Group: "vpc", Created: created{id: "rule_id", delete: "sg_rule_delete", read: "list_security_groups"}, Nameless: "a rule has no name: it is known by its fields, and the same rule there answers already_exists", IDArgs: []idArg{{name: "security_group", why: whyListed}, {name: "remote_group", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"security_group", "rule", "preview"}}},
-	"sg_rule_delete": {Group: "vpc", Delete: deleteTarget{arg: "rule_id", parent: "security_group", what: "security group rule", whRU: "правило группы безопасности"}, IDArgs: []idArg{{name: "security_group", why: whyListed}, {name: "rule_id", why: whyInParent}}, Untrusted: untrustedAnswer{fields: []string{"security_group", "resource_status", "rule", "still_allowed_by", "still_allowed_from_groups", "vms"}}},
+	"sg_rule_create": {Source: []string{"cidr", "remote_group"}, Group: "vpc", Created: created{id: "rule_id", delete: "sg_rule_delete", read: "list_security_groups"}, Nameless: "a rule has no name: it is known by its fields, and the same rule there answers already_exists", IDArgs: []idArg{{name: "security_group", why: whyListed}, {name: "remote_group", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"security_group", "rule", "preview", "state"}}},
+	"sg_rule_delete": {Group: "vpc", Delete: deleteTarget{arg: "rule_id", parent: "security_group", what: "security group rule", whRU: "правило группы безопасности"}, IDArgs: []idArg{{name: "security_group", why: whyListed}, {name: "rule_id", why: whyInParent}}, Untrusted: untrustedAnswer{fields: []string{"security_group", "target", "resource_status", "rule", "cuts_access", "still_allowed_by", "still_allowed_from_groups", "vms"}}},
 	// The clusters of a list by their names: anyone with access to the
 	// project names a cluster (release plan 1.9, «Просроченные убывающие
 	// списки»).
@@ -323,19 +340,25 @@ var decls = map[string]Decl{
 	// The cluster by its name, in the target of the preview of the delete.
 	"k8s_delete": {Delete: deleteTarget{arg: "cluster_id", what: "Kubernetes cluster", whRU: "кластер Kubernetes",
 		statePrefix: "OBJECT_STATUS_", creatingUnseen: unseenBeforeProbe, failedUnseen: unseenBeforeProbe}, IDArgs: []idArg{{name: "cluster_id", kind: kindK8s, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target"}}},
+	// Irreversible control-plane version upgrade; cloud names, versions,
+	// statuses, phases and operation_id are untrusted data.
+	"k8s_upgrade": {Destructive: true, Irreversible: true, ValidateArgs: validateK8sClusterUpgradeArgs, ReserveTarget: k8sUpgradeReserve, RetryReview: k8sUpgradeReview, IDArgs: []idArg{{name: "cluster_id", kind: kindK8s, target: true}, {name: "preview_id", why: "one-use consent token bound to the current session and transition preview, not a cloud resource"}}, NoCompletion: map[string]string{"preview_id": "one-use consent token returned by confirmation_required, not a listable cloud resource"}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "operation_id", "version", "from_version", "state", "phase", "details", "available_versions"}, workload: true}},
 	// The error of an operation, as Managed Kubernetes words it: the
 	// service's text, with the names of the project's resources in it.
 	"k8s_operation": {IDArgs: []idArg{{name: "operation_id", kind: kindOperation}}, Untrusted: opReadUntrusted},
 	"k8s_nodepools": {IDArgs: []idArg{{name: "cluster_id", kind: kindK8s}}},
 	// The name of a node pool and the labels and taints of its nodes:
 	// anyone with access to the project writes them.
-	"k8s_nodepool_get": {IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool}}, Untrusted: untrustedAnswer{fields: []string{"id", "cluster_id", "name", "cluster_name", "status", "labels", "taints", "flavor", "disk_type", "nodes_subnet_id", "security_group_id", "version", "upgrade_versions", "zone"}}},
+	"k8s_nodepool_get": {IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool}}, Untrusted: untrustedAnswer{fields: []string{"id", "cluster_id", "name", "cluster_name", "status", "labels", "taints", "flavor", "disk_type", "nodes_subnet_id", "security_group_id", "version", "upgrade_info", "upgrade_versions", "zone"}}},
 	// A scale down deletes nodes with the data on their disks; the hint is
 	// the tool's, not the call's, so a scale up asks too (D99; conclusion
 	// 112 of «Риск»).
 	// The name of the pool, in the preview and in the answer; the words
 	// and the code of the platform in a failed operation (details).
 	"k8s_nodepool_scale": {Destructive: true, IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool, target: true}}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "details"}}},
+	// Irreversible node-pool version upgrade; cloud names, versions,
+	// statuses, phases and operation_id are untrusted data.
+	"k8s_nodepool_upgrade": {Destructive: true, Irreversible: true, ValidateArgs: validateK8sNodePoolUpgradeArgs, ReserveTarget: k8sUpgradeReserve, RetryReview: k8sUpgradeReview, IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool, target: true}, {name: "preview_id", why: "one-use consent token bound to the current session and transition preview, not a cloud resource"}}, NoCompletion: map[string]string{"nodepool_id": "node pools are listed per cluster (cluster_id), not across the project", "preview_id": "one-use consent token returned by confirmation_required, not a listable cloud resource"}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "cluster_id", "cluster_name", "operation_id", "version", "from_version", "state", "phase", "details", "available_versions"}, workload: true}},
 	// The cluster of the pool by its name, in the preview of the delete;
 	// the name of the pool, in the target (FB19I-9); its status in a
 	// refusal.

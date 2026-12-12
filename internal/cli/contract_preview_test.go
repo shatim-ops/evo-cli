@@ -319,6 +319,23 @@ func comparePreviews(t *testing.T, name string, pc parityCommand, srv parityMCP,
 		}
 		got["http"] = h
 	}
+	if got["cli"] != nil && got["cli"]["preview_id"] != nil {
+		// preview_id is a random per-call consent UUID issued on stateful
+		// surfaces (CLI, tools call, stdio MCP), omitted on stateless HTTP.
+		for _, surf := range []string{"cli", "tools", "stdio"} {
+			if m := got[surf]; m != nil {
+				if pid, _ := m["preview_id"].(string); pid == "" {
+					lines = append(lines, name+": "+surf+": missing preview_id")
+				}
+				delete(m, "preview_id")
+			}
+		}
+		for _, surf := range []string{"http", "http --allow-secret-export"} {
+			if m := got[surf]; m != nil {
+				delete(m, "preview_id")
+			}
+		}
+	}
 	if why := parityDiff(name, got); why != "" {
 		lines = append(lines, why)
 	}

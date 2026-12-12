@@ -48,6 +48,7 @@ func genToolsDoc() []byte {
 (с `+"`EVO_LANG=en`"+` — по-английски). «Меняет»: «да» — инструмент
 создаёт или меняет ресурсы и без `+"`confirmed=true`"+` (в CLI — `+"`--yes`"+`)
 только показывает превью; «удаляет» — может удалить или перезаписать данные;
+«да (необратимо)» — необратимо меняет ресурс без отката в API (требует подтверждения и помечен `+"`destructiveHint`"+` в MCP);
 «нет, секрет» — ничего не меняет, но показывает секрет открытым текстом и
 тоже требует `+"`confirmed=true`"+` (`+"`--yes`"+`); «побочно» — согласия не
 просит, но это не чтение: кроме ответа вызов делает ещё одно действие
@@ -67,7 +68,11 @@ func genToolsDoc() []byte {
 			changes := "нет"
 			switch tools.EffectOf(t) {
 			case tools.EffectDestructive:
-				changes = "удаляет"
+				if t.Decl.Irreversible {
+					changes = "да (необратимо)"
+				} else {
+					changes = "удаляет"
+				}
 			case tools.EffectMutating:
 				changes = "да"
 			case tools.EffectSecret:
@@ -197,6 +202,34 @@ func TestToolsDoc_NoMeansARead(t *testing.T) {
 		}
 		if read := tools.EffectOf(tl) == tools.EffectRead; (cell == "нет") != read {
 			t.Errorf("%s: «Меняет» is %q, a read: %v", tl.Name, cell, read)
+		}
+	}
+}
+
+func TestToolsDoc_IrreversibleUpgradeLabelMatchesCard(t *testing.T) {
+	doc := string(genToolsDoc())
+	card, ok := tools.GroupCard("k8s")
+	if !ok {
+		t.Fatal("missing k8s group card")
+	}
+	reg := newRegistry()
+	for _, name := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
+		tl, ok := reg.Lookup(name)
+		if !ok {
+			t.Fatalf("missing tool %s", name)
+		}
+		if !tools.IsDestructive(tl) || tools.EffectOf(tl) != tools.EffectDestructive {
+			t.Errorf("%s must keep EffectDestructive for MCP destructiveHint", name)
+		}
+		wantDoc := "| `" + name + "` | " + toolCommandCell(tl) + " | да (необратимо) |"
+		if !strings.Contains(doc, wantDoc) {
+			t.Errorf("docs/tools.md row for %s missing %q", name, wantDoc)
+		}
+		if strings.Contains(doc, "| `"+name+"` | "+toolCommandCell(tl)+" | удаляет |") {
+			t.Errorf("docs/tools.md row for %s must not say «удаляет»", name)
+		}
+		if !strings.Contains(card, "| `"+name+"` |") || !strings.Contains(card, "changes (irreversible)") {
+			t.Errorf("k8s group card for %s should say changes (irreversible): %s", name, card)
 		}
 	}
 }
