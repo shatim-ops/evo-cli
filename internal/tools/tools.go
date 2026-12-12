@@ -2358,8 +2358,13 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 					return nil, err
 				}
 			}
-		} else if err := images.RejectUnsupportedDSAValues(metaValues); err != nil {
-			return nil, err
+		} else {
+			if err := images.RejectEmptyMetadataValues(metaValues); err != nil {
+				return nil, err
+			}
+			if err := images.RejectUnsupportedDSAValues(metaValues); err != nil {
+				return nil, err
+			}
 		}
 	}
 	// The address an earlier call of this name asked for with no answer,

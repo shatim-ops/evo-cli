@@ -258,9 +258,7 @@ func FillMetadata(fields []provision.ImageMetadataField, in Inputs) (map[string]
 				i18n.Tf("the image declares no metadata field %q", "в образе нет поля метаданных %q", k),
 				fieldsHint(fields))
 		case strings.TrimSpace(in.Values[k]) == "":
-			return nil, res, clierrors.New(clierrors.CodeUsage,
-				i18n.Tf("image metadata field %q: empty value", "поле метаданных образа %q: пустое значение", k),
-				fieldsHint(fields))
+			return nil, res, emptyMetadataFieldError(k, fieldsHint(fields))
 		}
 	}
 
@@ -465,4 +463,31 @@ func MissingError(code string, missing []MissingGroup, howTo string) error {
 		i18n.Tf("Give one field of each group (a | b: either): %s. The fields: evo image get <image>.",
 			"Задайте по одному полю из каждой группы (a | b — любое из них): %s. Поля образа: evo image get <образ>.",
 			fmt.Sprintf(howTo, first)))
+}
+
+func emptyMetadataFieldError(field, hint string) error {
+	return clierrors.New(clierrors.CodeUsage,
+		i18n.Tf("image metadata field %q: empty value", "поле метаданных образа %q: пустое значение", field),
+		hint)
+}
+
+// RejectEmptyMetadataValues rejects empty/whitespace-only image_metadata values
+// with USAGE when image schema fields are unavailable.
+func RejectEmptyMetadataValues(values map[string]string) error {
+	if len(values) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if strings.TrimSpace(values[k]) == "" {
+			return emptyMetadataFieldError(k,
+				i18n.T("Pass a non-empty value or omit the field from image_metadata.",
+					"Передайте непустое значение или уберите поле из image_metadata."))
+		}
+	}
+	return nil
 }

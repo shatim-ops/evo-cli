@@ -906,6 +906,13 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 			_, fake := withJSONWorld(t)
 			t.Setenv("EVO_LANG", "en")
 			i18n.SetLang(i18n.EN)
+			newMCPServer := func() *mcp.Server {
+				s := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+					return toolEngine(o)
+				}, "fixture")
+				declareStateDir(s)
+				return s
+			}
 			for _, tr := range []struct {
 				name string
 				call func(*testing.T, *mcp.Server, string, map[string]any) (map[string]any, string, bool)
@@ -914,7 +921,7 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 				{"http", callHTTPMCPTool},
 			} {
 				for _, tool := range []string{"provision", "deploy_plan"} {
-					m, raw, isErr := tr.call(t, newMCPServer(nil), tool, map[string]any{
+					m, raw, isErr := tr.call(t, newMCPServer(), tool, map[string]any{
 						"name":           "web-dsa",
 						"image_metadata": map[string]any{"public_key": tc.key},
 					})
@@ -1017,8 +1024,15 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 		}
 
 		// MCP empty public_key -> USAGE, 0 cloud writes.
+		newMCPServer := func() *mcp.Server {
+			s := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+				return toolEngine(o)
+			}, "fixture")
+			declareStateDir(s)
+			return s
+		}
 		for _, tool := range []string{"provision", "deploy_plan"} {
-			m, raw, isErr := callStdioMCPTool(t, newMCPServer(nil), tool, map[string]any{
+			m, raw, isErr := callStdioMCPTool(t, newMCPServer(), tool, map[string]any{
 				"name":           "web-empty",
 				"image_metadata": map[string]any{"public_key": ""},
 			})

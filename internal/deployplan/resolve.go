@@ -532,6 +532,9 @@ func resolveAccess(ctx context.Context, cloud provision.CloudAPI, imageID, hostn
 	if err != nil {
 		// Fallback for Ubuntu-style images if the template can't be read.
 		// MetaSchemaVerified remains false so HTTP refuses unverified key delivery.
+		if emptyErr := images.RejectEmptyMetadataValues(p.Meta); emptyErr != nil {
+			return res, nil, emptyErr
+		}
 		if keyErr := validateUnverifiedMetaKeys(p.Meta); keyErr != nil {
 			return res, nil, keyErr
 		}
