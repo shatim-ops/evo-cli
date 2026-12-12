@@ -421,7 +421,7 @@ func acquireReceiptMetaLock(intentsRoot *os.Root, dir, id string, wait time.Dura
 		var lockFile *os.File
 		err := config.YieldingToReaders(func() error {
 			var openErr error
-			lockFile, openErr = intentsRoot.OpenFile(lockName, os.O_CREATE|os.O_RDWR, 0o600)
+			lockFile, openErr = openOrCreateLockFile(intentsRoot, lockName)
 			return openErr
 		})
 		if err != nil {

@@ -130,6 +130,34 @@ func OpenIntentsRoot(intentsDir string) (*os.Root, error) {
 	return OpenPrivateSubdir(dataRoot, intentsDir, intentsBase)
 }
 
+// openOrCreateLockFile opens or creates a lock file inside root without calling
+// Root.OpenFile with O_CREATE and without O_EXCL. On Darwin (APFS/XNU),
+// concurrent openat(..., O_CREAT|O_NOFOLLOW) calls for a not-yet-existing path
+// can fail spuriously with ENOENT; opening existing files with O_RDWR and
+// creating missing ones with O_CREATE|O_EXCL|O_RDWR avoids that kernel race and
+// retries cleanly when another process creates or unlinks the lock file between
+// attempts.
+func openOrCreateLockFile(root *os.Root, name string) (*os.File, error) {
+	const maxAttempts = 8
+	for attempt := range maxAttempts {
+		f, err := root.OpenFile(name, os.O_RDWR, 0o600)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		f, err = root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, os.ErrExist) || attempt == maxAttempts-1 {
+			return nil, err
+		}
+	}
+	return nil, os.ErrNotExist
+}
+
 // LockCreate serializes inspection and reservation of a create target across
 // processes using this directory. Keep the inode after releasing it so that
 // waiters and new callers always lock the same file. Both dataDir and intents
@@ -141,14 +169,25 @@ func LockCreate(ctx context.Context, dir, scope string) (*os.File, error) {
 	}
 	defer intentsRoot.Close()
 	name := fmt.Sprintf("create-%x.lock", sha256.Sum256([]byte(scope)))
-	f, err := intentsRoot.OpenFile(name, os.O_CREATE|os.O_RDWR, 0o600)
+	if info, lstatErr := intentsRoot.Lstat(name); lstatErr == nil && !info.Mode().IsRegular() {
+		return nil, notWritten(dir, &os.PathError{Op: "open", Path: filepath.Join(filepath.Clean(dir), name), Err: os.ErrInvalid})
+	} else if lstatErr != nil && !errors.Is(lstatErr, os.ErrNotExist) {
+		return nil, notWritten(dir, lstatErr)
+	}
+	f, err := openOrCreateLockFile(intentsRoot, name)
 	if err != nil {
 		return nil, notWritten(dir, err)
 	}
-	if info, statErr := f.Stat(); statErr != nil || !info.Mode().IsRegular() {
+	info, statErr := f.Stat()
+	pathInfo, lstatErr := intentsRoot.Lstat(name)
+	if statErr != nil || lstatErr != nil || !info.Mode().IsRegular() || !pathInfo.Mode().IsRegular() || !os.SameFile(info, pathInfo) {
 		f.Close()
 		if statErr == nil {
-			statErr = os.ErrInvalid
+			if lstatErr != nil {
+				statErr = lstatErr
+			} else {
+				statErr = os.ErrInvalid
+			}
 		}
 		return nil, notWritten(dir, statErr)
 	}
