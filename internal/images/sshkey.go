@@ -139,17 +139,17 @@ func ParseOwnerPublicKeyLine(raw string) (string, bool) {
 	if key == "" || strings.ContainsAny(key, "\r\n\x00") {
 		return "", false
 	}
-	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(key))
+	pub, _, options, _, err := ssh.ParseAuthorizedKey([]byte(key))
 	if err != nil {
 		return "", false
 	}
 	if _, cert := pub.(*ssh.Certificate); cert {
 		return "", false
 	}
-	// If the leading token is not the key type itself, ssh.ParseAuthorizedKey
-	// parsed a leading options field; validate every option name and syntax
+	// If the leading token is not the key type itself (or ssh.ParseAuthorizedKey
+	// parsed a leading options field), validate every option name and syntax
 	// against OpenSSH sshd(8) rules.
-	if tok, _, _ := cutASCIIWhitespace(key); tok != pub.Type() {
+	if tok, _, _ := cutASCIIWhitespace(key); len(options) > 0 || tok != pub.Type() {
 		rawOpts, ok := splitAuthorizedKeysOptionsField(key)
 		if !ok || len(rawOpts) == 0 {
 			return "", false
@@ -217,30 +217,62 @@ func ErrInvalidUserKeysFileLine(relPath string, line int) error {
 			"Укажите в %s по одному публичному ключу OpenSSH на строку (допустимы стандартные опции authorized_keys; поддерживаются Ed25519, RSA, ECDSA или FIDO/SK; DSA/ssh-dss не поддерживается; удалите приватные ключи и посторонний текст).", relPath))
 }
 
+// UserAuthorizedKeyLineStatus classifies a single raw line (without the
+// trailing '\n') from a local user authorized_keys file.
+type UserAuthorizedKeyLineStatus int
+
+const (
+	// UserAuthorizedKeyLineSkip is a blank line or '#' comment line.
+	UserAuthorizedKeyLineSkip UserAuthorizedKeyLineStatus = iota
+	// UserAuthorizedKeyLineValid is a valid supported public key entry.
+	UserAuthorizedKeyLineValid
+	// UserAuthorizedKeyLineUnsupportedDSA is a legacy ssh-dss (DSA) key entry.
+	UserAuthorizedKeyLineUnsupportedDSA
+	// UserAuthorizedKeyLineInvalid is any other invalid entry (malformed key,
+	// internal CR/NUL, private key, certificate, or unknown/malformed options).
+	UserAuthorizedKeyLineInvalid
+)
+
+// ValidateUserAuthorizedKeysLine validates one raw line (already split on '\n')
+// from a local user authorized_keys file using ParseOwnerPublicKeyLine.
+// Standard trailing '\r' (CRLF) is stripped while internal CR/NUL bytes are
+// rejected. On UserAuthorizedKeyLineValid it returns the trimmed key entry
+// verbatim.
+func ValidateUserAuthorizedKeysLine(rawLine string) (string, UserAuthorizedKeyLineStatus) {
+	line := strings.TrimSuffix(rawLine, "\r")
+	if strings.ContainsAny(line, "\r\x00") {
+		return "", UserAuthorizedKeyLineInvalid
+	}
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return "", UserAuthorizedKeyLineSkip
+	}
+	if key, ok := ParseOwnerPublicKeyLine(trimmed); ok {
+		return key, UserAuthorizedKeyLineValid
+	}
+	if IsUnsupportedDSAKey(trimmed, true) {
+		return "", UserAuthorizedKeyLineUnsupportedDSA
+	}
+	return "", UserAuthorizedKeyLineInvalid
+}
+
 // ValidateUserAuthorizedKeysContent validates every active (non-empty,
 // non-'#'-comment) line of a local user authorized_keys file using
-// ParseOwnerPublicKeyLine. Blank lines, '#' comments, and CRLF line endings
-// are allowed; any active line that is an unsupported legacy ssh-dss (DSA) key
-// or any other invalid entry (garbage, private key block, internal CR/NUL,
-// certificate, or unknown/malformed authorized_keys options) is refused with
-// CONFIG_INVALID naming only relPath and the 1-based line number.
+// ValidateUserAuthorizedKeysLine. Blank lines, '#' comments, and CRLF line
+// endings are allowed; any active line that is an unsupported legacy ssh-dss
+// (DSA) key or any other invalid entry (garbage, private key block, internal
+// CR/NUL, certificate, or unknown/malformed authorized_keys options) is refused
+// with CONFIG_INVALID naming only relPath and the 1-based line number.
 func ValidateUserAuthorizedKeysContent(relPath, content string) error {
 	for i, line := range strings.Split(content, "\n") {
-		rawLine := strings.TrimSuffix(line, "\r")
-		if strings.ContainsAny(rawLine, "\r\x00") {
+		switch _, status := ValidateUserAuthorizedKeysLine(line); status {
+		case UserAuthorizedKeyLineSkip, UserAuthorizedKeyLineValid:
+			continue
+		case UserAuthorizedKeyLineUnsupportedDSA:
+			return ErrUnsupportedDSAUserKeysFile(relPath, i+1)
+		default:
 			return ErrInvalidUserKeysFileLine(relPath, i+1)
 		}
-		trimmed := strings.TrimSpace(rawLine)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		if _, ok := ParseOwnerPublicKeyLine(trimmed); ok {
-			continue
-		}
-		if IsUnsupportedDSAKey(trimmed, true) {
-			return ErrUnsupportedDSAUserKeysFile(relPath, i+1)
-		}
-		return ErrInvalidUserKeysFileLine(relPath, i+1)
 	}
 	return nil
 }

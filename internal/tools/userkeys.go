@@ -55,12 +55,12 @@ type rejectedKeyLine struct {
 	why         string // without the line's text: it may be a private key
 }
 
-// loadUserKeyLines reads the keys file: the authorized_keys entries, with
-// their options (command="…", from="…", no-agent-forwarding), as
-// ssh.ParseAuthorizedKey accepts them, and the lines it does not accept.
-// A pasted private key or arbitrary text must never reach a VM's
-// authorized_keys; until break r4 (R4-10) such lines, and option-prefixed
-// keys with them, were dropped without a word.
+// loadUserKeyLines reads the keys file and validates every active line with
+// images.ValidateUserAuthorizedKeysLine (the same validator used by
+// images.ValidateUserAuthorizedKeysContent): valid OpenSSH public keys with
+// optional standard sshd(8) authorized_keys options are accepted, and all
+// other active lines are returned in rejected with 1-based line numbers and
+// without echoing line content.
 func loadUserKeyLines(stateDir string) (keys []string, rejected []rejectedKeyLine, name string) {
 	dir := config.DataDir(stateDir)
 	name = userKeysFile
@@ -83,15 +83,30 @@ func loadUserKeyLines(stateDir string) (keys []string, rejected []rejectedKeyLin
 	}
 	lines := strings.Split(string(raw), "\n")
 	for i := 0; i < len(lines); i++ {
+		key, status := images.ValidateUserAuthorizedKeysLine(lines[i])
+		switch status {
+		case images.UserAuthorizedKeyLineSkip:
+			continue
+		case images.UserAuthorizedKeyLineValid:
+			keys = append(keys, key)
+			continue
+		case images.UserAuthorizedKeyLineUnsupportedDSA:
+			rejected = append(rejected, rejectedKeyLine{
+				first: i + 1,
+				last:  i + 1,
+				why: i18n.T(
+					"unsupported ssh-dss (DSA) public key; replace with Ed25519, RSA, or ECDSA (ssh-keygen -t ed25519)",
+					"неподдерживаемый публичный ключ ssh-dss (DSA); замените на Ed25519, RSA или ECDSA (ssh-keygen -t ed25519)",
+				),
+			})
+			continue
+		}
 		rawLine := strings.TrimSuffix(lines[i], "\r")
 		if strings.ContainsAny(rawLine, "\r\x00") {
 			rejected = append(rejected, rejectedKeyLine{first: i + 1, last: i + 1, why: i18n.T("not an authorized_keys entry", "не запись authorized_keys")})
 			continue
 		}
 		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
 		if strings.HasPrefix(line, "-----BEGIN") {
 			// A PEM block: one entry for the whole block, up to its END line.
 			r := rejectedKeyLine{first: i + 1, last: i + 1, why: i18n.T("not a public key", "не публичный ключ")}
@@ -107,34 +122,41 @@ func loadUserKeyLines(stateDir string) (keys []string, rejected []rejectedKeyLin
 			rejected = append(rejected, r)
 			continue
 		}
-		if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line)); err != nil {
-			why := i18n.T("not an authorized_keys entry", "не запись authorized_keys")
-			if images.IsUnsupportedDSAKey(line, true) {
-				why = i18n.T(
-					"unsupported ssh-dss (DSA) public key; replace with Ed25519, RSA, or ECDSA (ssh-keygen -t ed25519)",
-					"неподдерживаемый публичный ключ ssh-dss (DSA); замените на Ed25519, RSA или ECDSA (ssh-keygen -t ed25519)",
-				)
-			} else if t := strings.Fields(line)[0]; knownKeyType(t) {
-				why = i18n.Tf("not a valid %s public key", "некорректный публичный ключ %s", t)
+		why := i18n.T("not an authorized_keys entry", "не запись authorized_keys")
+		if fields := strings.Fields(line); len(fields) > 0 {
+			if algo, ok := knownKeyType(fields[0]); ok {
+				why = i18n.Tf("not a valid %s public key", "некорректный публичный ключ %s", algo)
 			}
-			rejected = append(rejected, rejectedKeyLine{first: i + 1, last: i + 1, why: why})
-			continue
 		}
-		keys = append(keys, line)
+		rejected = append(rejected, rejectedKeyLine{first: i + 1, last: i + 1, why: why})
 	}
 	return keys, rejected, name
 }
 
-// knownKeyType reports whether word names an SSH public key algorithm, so
-// that an error may quote it: any other first word may be a piece of a
-// secret pasted by mistake.
-func knownKeyType(word string) bool {
-	for _, prefix := range []string{"ssh-ed25519", "ssh-rsa", "ssh-dss", "ecdsa-sha2-", "sk-ssh-ed25519@", "sk-ecdsa-sha2-"} {
-		if strings.HasPrefix(word, prefix) {
-			return true
-		}
+// knownKeyType maps an exact OpenSSH public key algorithm identifier to its
+// canonical constant string so error messages never echo arbitrary raw tokens
+// from a rejected file line.
+func knownKeyType(word string) (string, bool) {
+	switch word {
+	case images.SSHKeyAlgoDSA:
+		return images.SSHKeyAlgoDSA, true
+	case "ssh-ed25519":
+		return "ssh-ed25519", true
+	case "ssh-rsa":
+		return "ssh-rsa", true
+	case "ecdsa-sha2-nistp256":
+		return "ecdsa-sha2-nistp256", true
+	case "ecdsa-sha2-nistp384":
+		return "ecdsa-sha2-nistp384", true
+	case "ecdsa-sha2-nistp521":
+		return "ecdsa-sha2-nistp521", true
+	case "sk-ssh-ed25519@openssh.com":
+		return "sk-ssh-ed25519@openssh.com", true
+	case "sk-ecdsa-sha2-nistp256@openssh.com":
+		return "sk-ecdsa-sha2-nistp256@openssh.com", true
+	default:
+		return "", false
 	}
-	return false
 }
 
 // userKeysHash is the hash of the keys deploy_apply appends, "" for none:

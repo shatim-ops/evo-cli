@@ -1211,3 +1211,289 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 		}
 	})
 }
+
+// Regression tests for .evo/user_authorized_keys in `deploy plan` (CLI text RU/EN,
+// CLI --json, stdio MCP, HTTP MCP) and parity with `deploy` validation:
+//   - tokens with a marker glued onto a key-type prefix (ssh-dssTEST_TOKEN_LEAK,
+//     ssh-ed25519TEST_TOKEN_LEAK) are excluded with their 1-based line number and
+//     never leak the marker into CLI or MCP output;
+//   - a modern Ed25519 key with an unknown option (bogus-opt ssh-ed25519 ...) is
+//     excluded from user_ssh_keys (with its 1-based line number) instead of being
+//     shown as accepted;
+//   - positive control: no-pty ssh-ed25519 ... is accepted in user_ssh_keys and
+//     passes validation through confirmation_required.
+func TestDeployPlan_UserKeys_NoTokenLeakAndUnknownOptionParity(t *testing.T) {
+	edKey := fb180UserKey
+	edPub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(edKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	edFP := ssh.FingerprintSHA256(edPub)
+	validNoPty := "no-pty " + edKey
+	bogusOptEd := "bogus-opt " + edKey
+
+	const (
+		leakMarker  = "TEST_TOKEN_LEAK"
+		composeYAML = "services:\n  web:\n    image: nginx:alpine\n    ports:\n      - \"80:80\"\n"
+	)
+
+	newMCPServer := func() *mcp.Server {
+		s := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+			return toolEngine(o)
+		}, "fixture")
+		declareStateDir(s)
+		return s
+	}
+
+	writeUserKeys := func(t *testing.T, dir, content string) {
+		t.Helper()
+		keysPath := filepath.Join(config.DataDir(dir), "user_authorized_keys")
+		if err := os.MkdirAll(filepath.Dir(keysPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(keysPath, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("glued_key_type_prefix_markers_never_leak_cli_or_mcp", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		content := strings.Join([]string{
+			"ssh-dss" + leakMarker,
+			"ssh-ed25519" + leakMarker + " AAAA comment",
+			validNoPty,
+		}, "\n") + "\n"
+		writeUserKeys(t, w.dir, content)
+
+		// 1. CLI human output in RU and EN.
+		for _, lang := range []struct {
+			code       string
+			wantLine1  string
+			wantLine2  string
+			forbidTail string
+		}{
+			{
+				code:       i18n.RU,
+				wantLine1:  "строка 1: не запись authorized_keys; на ВМ не отправляется",
+				wantLine2:  "строка 2: не запись authorized_keys; на ВМ не отправляется",
+				forbidTail: "not sent to the VM",
+			},
+			{
+				code:       i18n.EN,
+				wantLine1:  "line 1: not an authorized_keys entry; not sent to the VM",
+				wantLine2:  "line 2: not an authorized_keys entry; not sent to the VM",
+				forbidTail: "на ВМ не отправляется",
+			},
+		} {
+			prev := i18n.Lang()
+			t.Setenv("EVO_LANG", lang.code)
+			i18n.SetLang(lang.code)
+			code, out, errOut := runCLI(t, "", "deploy", "plan")
+			i18n.SetLang(prev)
+			if code != 0 {
+				t.Fatalf("[%s] CLI deploy plan exit=%d, want 0\nstdout=%s\nstderr=%s", lang.code, code, out, errOut)
+			}
+			combined := out + "\n" + errOut
+			if strings.Contains(combined, leakMarker) {
+				t.Errorf("[%s] CLI deploy plan leaked %q:\n%s", lang.code, leakMarker, combined)
+			}
+			if !strings.Contains(out, lang.wantLine1) || !strings.Contains(out, lang.wantLine2) {
+				t.Errorf("[%s] CLI deploy plan missing expected line exclusions:\nwant %q and %q\ngot:\n%s", lang.code, lang.wantLine1, lang.wantLine2, out)
+			}
+			if strings.Contains(out, lang.forbidTail) {
+				t.Errorf("[%s] CLI deploy plan leaked opposite-language tail:\n%s", lang.code, out)
+			}
+			if !strings.Contains(out, edFP) {
+				t.Errorf("[%s] CLI deploy plan missing accepted no-pty Ed25519 fingerprint %s:\n%s", lang.code, edFP, out)
+			}
+		}
+
+		// 2. CLI --json, stdio MCP, and HTTP MCP (EN).
+		prev := i18n.Lang()
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang(i18n.EN)
+		t.Cleanup(func() { i18n.SetLang(prev) })
+
+		code, jsonOut, jsonErr := runCLI(t, "", "--json", "deploy", "plan")
+		if code != 0 {
+			t.Fatalf("CLI --json deploy plan exit=%d, want 0\nstdout=%s\nstderr=%s", code, jsonOut, jsonErr)
+		}
+		if strings.Contains(jsonOut+jsonErr, leakMarker) {
+			t.Fatalf("CLI --json deploy plan leaked %q:\n%s", leakMarker, jsonOut+jsonErr)
+		}
+		var cliResp map[string]any
+		if err := json.Unmarshal([]byte(jsonOut), &cliResp); err != nil {
+			t.Fatalf("unmarshal CLI JSON: %v\n%s", err, jsonOut)
+		}
+
+		stdioResp, stdioRaw, stdioErr := callStdioMCPTool(t, newMCPServer(), "deploy_plan", map[string]any{})
+		if stdioErr {
+			t.Fatalf("stdio MCP deploy_plan error: %s", stdioRaw)
+		}
+		httpResp, httpRaw, httpErr := callHTTPMCPTool(t, newMCPServer(), "deploy_plan", map[string]any{})
+		if httpErr {
+			t.Fatalf("HTTP MCP deploy_plan error: %s", httpRaw)
+		}
+		for surface, raw := range map[string]string{"stdio MCP": stdioRaw, "HTTP MCP": httpRaw} {
+			if strings.Contains(raw, leakMarker) {
+				t.Errorf("%s deploy_plan leaked %q:\n%s", surface, leakMarker, raw)
+			}
+		}
+
+		for label, resp := range map[string]map[string]any{
+			"CLI --json": cliResp,
+			"stdio MCP":  stdioResp,
+			"HTTP MCP":   httpResp,
+		} {
+			if pid, _ := resp["plan_id"].(string); pid == "" {
+				t.Errorf("%s missing plan_id: %v", label, resp)
+			}
+			rows, _ := resp["user_ssh_keys"].([]any)
+			if len(rows) != 3 {
+				t.Fatalf("%s user_ssh_keys len=%d, want 3: %v", label, len(rows), rows)
+			}
+			acc, _ := rows[0].(map[string]any)
+			if acc["type"] != "ssh-ed25519" || acc["fingerprint"] != edFP {
+				t.Errorf("%s accepted key = %v, want ssh-ed25519 %s", label, acc, edFP)
+			}
+			for i, wantErr := range []string{
+				"line 1: not an authorized_keys entry; not sent to the VM",
+				"line 2: not an authorized_keys entry; not sent to the VM",
+			} {
+				rej, _ := rows[1+i].(map[string]any)
+				if got, _ := rej["error"].(string); got != wantErr {
+					t.Errorf("%s rejected[%d] = %q, want %q", label, i, got, wantErr)
+				}
+			}
+		}
+	})
+
+	t.Run("unknown_option_ed25519_excluded_in_deploy_plan_cli_and_mcp", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		writeUserKeys(t, w.dir, bogusOptEd+"\n")
+
+		prev := i18n.Lang()
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang(i18n.EN)
+		t.Cleanup(func() { i18n.SetLang(prev) })
+
+		code, jsonOut, jsonErr := runCLI(t, "", "--json", "deploy", "plan")
+		if code != 0 {
+			t.Fatalf("CLI --json deploy plan exit=%d, want 0\nstdout=%s\nstderr=%s", code, jsonOut, jsonErr)
+		}
+		if strings.Contains(jsonOut+jsonErr, "bogus-opt") {
+			t.Errorf("CLI --json deploy plan echoed unknown option name:\n%s", jsonOut+jsonErr)
+		}
+		var cliResp map[string]any
+		if err := json.Unmarshal([]byte(jsonOut), &cliResp); err != nil {
+			t.Fatalf("unmarshal CLI JSON: %v\n%s", err, jsonOut)
+		}
+
+		stdioResp, stdioRaw, stdioErr := callStdioMCPTool(t, newMCPServer(), "deploy_plan", map[string]any{})
+		if stdioErr {
+			t.Fatalf("stdio MCP deploy_plan error: %s", stdioRaw)
+		}
+		httpResp, httpRaw, httpErr := callHTTPMCPTool(t, newMCPServer(), "deploy_plan", map[string]any{})
+		if httpErr {
+			t.Fatalf("HTTP MCP deploy_plan error: %s", httpRaw)
+		}
+		for surface, raw := range map[string]string{"stdio MCP": stdioRaw, "HTTP MCP": httpRaw} {
+			if strings.Contains(raw, "bogus-opt") {
+				t.Errorf("%s deploy_plan echoed unknown option name:\n%s", surface, raw)
+			}
+		}
+
+		for label, resp := range map[string]map[string]any{
+			"CLI --json": cliResp,
+			"stdio MCP":  stdioResp,
+			"HTTP MCP":   httpResp,
+		} {
+			if pid, _ := resp["plan_id"].(string); pid == "" {
+				t.Errorf("%s missing plan_id: %v", label, resp)
+			}
+			rows, _ := resp["user_ssh_keys"].([]any)
+			if len(rows) != 1 {
+				t.Fatalf("%s user_ssh_keys len=%d, want 1 (excluded only, 0 accepted): %v", label, len(rows), rows)
+			}
+			row, _ := rows[0].(map[string]any)
+			if row["fingerprint"] != nil || row["type"] != nil {
+				t.Errorf("%s unexpectedly accepted bogus-opt key: %v", label, row)
+			}
+			want := "line 1: not an authorized_keys entry; not sent to the VM"
+			if got, _ := row["error"].(string); got != want {
+				t.Errorf("%s rejected error = %q, want %q", label, got, want)
+			}
+		}
+
+		// RU human CLI output also excludes line 1 without echoing bogus-opt.
+		t.Setenv("EVO_LANG", "ru")
+		i18n.SetLang(i18n.RU)
+		code, ruOut, ruErr := runCLI(t, "", "deploy", "plan")
+		if code != 0 {
+			t.Fatalf("RU CLI deploy plan exit=%d, want 0\nstdout=%s\nstderr=%s", code, ruOut, ruErr)
+		}
+		if strings.Contains(ruOut+ruErr, "bogus-opt") || strings.Contains(ruOut, edFP) {
+			t.Errorf("RU CLI deploy plan accepted or echoed bogus-opt key:\n%s", ruOut)
+		}
+		wantRU := "строка 1: не запись authorized_keys; на ВМ не отправляется"
+		if !strings.Contains(ruOut, wantRU) {
+			t.Errorf("RU CLI deploy plan missing %q:\n%s", wantRU, ruOut)
+		}
+	})
+
+	t.Run("positive_control_no_pty_ed25519_accepted_in_plan_and_reaches_confirmation", func(t *testing.T) {
+		w, fake := withJSONWorld(t)
+		prev := i18n.Lang()
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang(i18n.EN)
+		t.Cleanup(func() { i18n.SetLang(prev) })
+
+		writeUserKeys(t, w.dir, validNoPty+"\n")
+		if err := os.WriteFile(filepath.Join(w.dir, "docker-compose.yml"), []byte(composeYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. deploy plan accepts no-pty Ed25519 into user_ssh_keys (CLI & MCP).
+		code, out, errOut := runCLI(t, "", "--json", "deploy", "plan")
+		if code != 0 {
+			t.Fatalf("CLI --json deploy plan exit=%d, want 0\nstdout=%s\nstderr=%s", code, out, errOut)
+		}
+		var planResp map[string]any
+		if err := json.Unmarshal([]byte(out), &planResp); err != nil {
+			t.Fatalf("unmarshal CLI deploy plan JSON: %v\n%s", err, out)
+		}
+		planID, _ := planResp["plan_id"].(string)
+		if planID == "" {
+			t.Fatalf("missing plan_id: %s", out)
+		}
+		rows, _ := planResp["user_ssh_keys"].([]any)
+		if len(rows) != 1 {
+			t.Fatalf("user_ssh_keys len=%d, want 1: %v", len(rows), rows)
+		}
+		row, _ := rows[0].(map[string]any)
+		if row["type"] != "ssh-ed25519" || row["fingerprint"] != edFP || row["error"] != nil {
+			t.Fatalf("unexpected accepted key row: %v", row)
+		}
+		opts, _ := row["options"].([]any)
+		if len(opts) != 1 || opts[0] != "no-pty" {
+			t.Errorf("options = %v, want [no-pty]", row["options"])
+		}
+
+		// 2. deploy apply <plan_id> (CLI + MCP) and `evo deploy` reach confirmation_required with 0 writes.
+		code, applyOut, applyErr := runCLI(t, "", "--json", "deploy", "apply", planID)
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("CLI deploy apply exit=%d, want %d (confirmation_required)\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, applyOut, applyErr)
+		}
+		mMCP, rawMCP, isErrMCP := callStdioMCPTool(t, newMCPServer(), "deploy_apply", map[string]any{"plan_id": planID})
+		if !isErrMCP || mMCP["status"] != "confirmation_required" {
+			t.Fatalf("MCP deploy_apply status=%v isErr=%v, want confirmation_required (%s)", mMCP["status"], isErrMCP, rawMCP)
+		}
+		code, deployOut, deployErr := runCLI(t, "", "--json", "deploy")
+		if code != clerrors.ExitConfirmationRequired || !strings.Contains(deployOut+deployErr, "confirmation_required") {
+			t.Fatalf("CLI deploy exit=%d, want %d (confirmation_required)\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, deployOut, deployErr)
+		}
+		if writes := fake.takeWrites(); len(writes) != 0 {
+			t.Errorf("positive control made cloud writes: %v", writes)
+		}
+	})
+}

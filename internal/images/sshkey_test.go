@@ -480,6 +480,7 @@ func TestFillMetadata_ValidateOwnerKey_AuthorizedKeysOptionsAllowedForModernKeys
 			{"leading_comma", ",no-pty " + edKey},
 			{"empty_comma_segment", "no-pty,,restrict " + edKey},
 			{"only_comma_prefix", ", " + edKey},
+			{"algo_as_option", "ssh-ed25519 " + edKey},
 			{"internal_cr_in_comment", edKey + "\rinjected"},
 		}
 		for _, tc := range invalidOptionLines {
@@ -600,6 +601,28 @@ func TestFillMetadata_ValidateOwnerKey_AuthorizedKeysOptionsAllowedForModernKeys
 				}
 			}
 			i18n.SetLang(prev)
+		}
+
+		// ValidateUserAuthorizedKeysLine returns exact line classification matching
+		// ValidateUserAuthorizedKeysContent.
+		if _, st := ValidateUserAuthorizedKeysLine("# comment\r"); st != UserAuthorizedKeyLineSkip {
+			t.Errorf("ValidateUserAuthorizedKeysLine(comment) status=%v, want Skip", st)
+		}
+		if got, st := ValidateUserAuthorizedKeysLine("no-pty " + edKey + "\r"); st != UserAuthorizedKeyLineValid || got != "no-pty "+edKey {
+			t.Errorf("ValidateUserAuthorizedKeysLine(no-pty ed25519) = (%q, %v), want valid verbatim", got, st)
+		}
+		if _, st := ValidateUserAuthorizedKeysLine("no-pty " + dsaKey); st != UserAuthorizedKeyLineUnsupportedDSA {
+			t.Errorf("ValidateUserAuthorizedKeysLine(no-pty dsa) status=%v, want UnsupportedDSA", st)
+		}
+		for _, badLine := range []string{
+			"bogus-opt " + edKey,
+			"ssh-dssTEST_TOKEN_LEAK",
+			"ssh-ed25519TEST_TOKEN_LEAK",
+			edKey + "\rinjected",
+		} {
+			if _, st := ValidateUserAuthorizedKeysLine(badLine); st != UserAuthorizedKeyLineInvalid {
+				t.Errorf("ValidateUserAuthorizedKeysLine(%q) status=%v, want Invalid", badLine, st)
+			}
 		}
 	})
 }
