@@ -219,7 +219,7 @@ func readPermission(row map[string]any, grant bool) (Permission, error) {
 	} else if p.Enabled {
 		required = append(required, "roleName") // shown as an active role by whoami
 	}
-	if err := stringFields(row, required, "id", "roleName", "expiresAt"); err != nil {
+	if err := stringFields(row, required, "id", "roleName", "expiresAt", "primaryRoleId"); err != nil {
 		return Permission{}, err
 	}
 	if enabled, present := lookup(row, "enabled"); present {

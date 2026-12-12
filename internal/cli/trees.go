@@ -67,6 +67,7 @@ var treeRenders = map[string]renderFunc{
 	"image-list":       renderImageList,
 	"image-card":       renderImageCard,
 	"vm-card":          renderVMCard,
+	"vm-history":       renderVMHistory,
 	"marketplace-list": renderMarketplaceList,
 	"addon-list":       renderAddonList,
 	"addon-versions":   renderAddonVersions,
@@ -512,8 +513,14 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 		if c.Raw && printRaw(cmd.OutOrStdout(), cmd.ErrOrStderr(), text, err) {
 			return err
 		}
-		if err != nil || text == "" {
+		if err != nil {
+			if c.Render == "vm-history" && isPartialVMHistory(text) {
+				_ = c.show(cmdPrinter(cmd), cmd.OutOrStdout(), text)
+			}
 			return err
+		}
+		if text == "" {
+			return nil
 		}
 		return c.show(cmdPrinter(cmd), cmd.OutOrStdout(), text)
 	}

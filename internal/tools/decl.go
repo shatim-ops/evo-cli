@@ -245,6 +245,10 @@ var decls = map[string]Decl{
 	// The names of the VM, its interfaces, groups, subnets and the rules
 	// of the groups, as the cloud names them («Риск», conclusion 209, У5).
 	"vm_get": {Group: "vm", RequiredOneOf: [][]string{{"vm_id", "name"}}, ExclusiveFlags: []string{"light", "diagnose"}, IDArgs: []idArg{{name: "vm_id", kind: kindVM, ids: vmReadRefs}}, Untrusted: untrustedAnswer{fields: []string{"id", "name", "state", "private_ip", "public_ip", "interfaces", "security_groups", "checks", "not_checked", "exposure", "image", "flavor_id", "flavor_name"}}},
+	// Compute Tasks history: project-scoped read by exact VM UUID, including
+	// after VM deletion. Task names and states come from the platform and are
+	// marked untrusted with the standard warning note in the tool description.
+	"vm_history": {Group: "vm", Project: true, IDArgs: []idArg{{name: "vm_id", why: whyInProject}}, Untrusted: untrustedAnswer{fields: []string{"tasks"}, workload: true}},
 	// A read: no consent, on --read-only too. The name of the VM is the
 	// cloud's, and where and note quote it (brief vm-console.md, §4, У3).
 	"vm_console": {Group: "vm", RequiredOneOf: [][]string{{"vm_id", "name"}}, IDArgs: []idArg{{name: "vm_id", kind: kindVM, ids: vmReadRefs}}, Untrusted: untrustedAnswer{fields: []string{"name", "where", "note"}}},
