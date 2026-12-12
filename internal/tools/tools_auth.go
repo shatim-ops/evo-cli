@@ -501,10 +501,75 @@ func (s *Registry) diagnosticError(err error) error {
 	return clierrors.New(reason, msg, hint)
 }
 
+type doctorListScope struct {
+	list    string
+	project string
+	parent  string
+}
+
+type doctorNameGroup struct {
+	scope doctorListScope
+	name  string
+}
+
+func (s *Registry) doctorCreateListKey(in intent.Intent, recordedID string) (scope doctorListScope, exactID string, nameOnly bool) {
+	c, isCreate := createdOf(in.Tool)
+	if !isCreate || c.arg != "" || c.id == "" {
+		return doctorListScope{}, "", false
+	}
+	listTool := c.list
+	if listTool == "" && listsCreatedVM(in.Tool) {
+		listTool = s.listToolOf(in.Tool)
+	}
+	if listTool == "" {
+		return doctorListScope{}, "", false
+	}
+	parent := ""
+	if len(c.listArgs) == 1 {
+		parent = canonicalParent(in.Target)
+	}
+	scope = doctorListScope{list: listTool, project: projectscope.Canonical(in.ProjectID), parent: parent}
+	d, _ := deleteOf(c.delete)
+	exactID = firstNonEmptyStr(in.AcceptedID, recordedID)
+	if exactID == "" && hasCreateIDTarget(in.Target, c, d) {
+		_, exactID, _ = strings.Cut(in.Target, "=")
+	}
+	if exactID != "" {
+		return scope, exactID, false
+	}
+	if in.Name == "" {
+		return scope, "", false
+	}
+	return scope, "", true
+}
+
 func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine *engine.Engine, activeProject string) []DoctorCheck {
 	var checks []DoctorCheck
 	pending := s.pendingIntents(root)
 	vmIDs := s.doctorVMIDs(pending)
+	nameGroupCounts := map[doctorNameGroup]int{}
+	claimedIDs := map[doctorListScope]map[string]bool{}
+	claimID := func(scope doctorListScope, id string) {
+		if id == "" {
+			return
+		}
+		if claimedIDs[scope] == nil {
+			claimedIDs[scope] = map[string]bool{}
+		}
+		claimedIDs[scope][id] = true
+	}
+	for _, in := range pending {
+		if s.projectBound && in.OpenedHere() {
+			continue
+		}
+		recordedID, _ := vmIDs[pendingRecordID{in.Dir, in.ID}]
+		scope, exactID, nameOnly := s.doctorCreateListKey(in, recordedID)
+		if exactID != "" {
+			claimID(scope, exactID)
+		} else if nameOnly {
+			nameGroupCounts[doctorNameGroup{scope: scope, name: in.Name}]++
+		}
+	}
 	pendingCheck := func(status, detail string) DoctorCheck {
 		return DoctorCheck{Name: "pending operation", Status: status, Detail: detail, Untrusted: []string{"detail"}}
 	}
@@ -536,6 +601,34 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		}
 		found, settled, id := s.checkPending(ctx, in, eng, recordedID)
 		if settled {
+			scope, _, nameOnly := s.doctorCreateListKey(in, recordedID)
+			if nameOnly {
+				group := doctorNameGroup{scope: scope, name: in.Name}
+				if count := nameGroupCounts[group]; count > 1 {
+					shownName := quoteCloud(displayIntentName(in.Tool, in.Name))
+					var reason string
+					if id != "" {
+						reason = i18n.Tf("multiple open create records (%d) share the name %s (listed ID: %s). The record remains open.",
+							"несколько открытых записей создания (%d) используют имя %s (ID в списке: %s). Запись остаётся открытой.",
+							count, shownName, quoteCloud(id))
+					} else {
+						reason = i18n.Tf("multiple open create records (%d) share the name %s. The record remains open.",
+							"несколько открытых записей создания (%d) используют имя %s. Запись остаётся открытой.",
+							count, shownName)
+					}
+					checks = append(checks, pendingCheck(CheckWarn, s.pendingNote(in, eng)+"; "+reason))
+					continue
+				}
+				if id != "" && claimedIDs[scope][id] {
+					shownName := quoteCloud(displayIntentName(in.Tool, in.Name))
+					reason := i18n.Tf("the listed resource %s (id %s) is already matched by another open record. The record remains open.",
+						"ресурс %s в списке (id %s) уже сопоставлен с другой открытой записью. Запись остаётся открытой.",
+						shownName, quoteCloud(id))
+					checks = append(checks, pendingCheck(CheckWarn, s.pendingNote(in, eng)+"; "+reason))
+					continue
+				}
+				claimID(scope, id)
+			}
 			found += s.pendingAccessHint(in, eng)
 			intent.Close(in, settledOutcome(in, id))
 			checks = append(checks, pendingCheck(CheckOK, found))

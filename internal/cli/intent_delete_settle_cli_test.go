@@ -147,7 +147,7 @@ func TestIntent_CutDiskCreateClosedByDiskDeleteByUUID_CLIAndMCP(t *testing.T) {
 					mu.Lock()
 					cut := postCut
 					proj := r.URL.Query().Get("project_id")
-					var rows []map[string]any
+					rows := []map[string]any{}
 					for _, d := range disks {
 						if cut && d.id == diskMine {
 							continue
@@ -827,6 +827,496 @@ func TestIntent_RepeatCreateWarningAndDeployDoctor_CLI(t *testing.T) {
 		code, docClean, _ := runCLI(t, "", "--json", "doctor")
 		if code != 0 || doctorHasPending(t, docClean) {
 			t.Fatalf("doctor still reports pending operation after closing deploy receipt:\n%s", docClean)
+		}
+	})
+}
+
+// End-to-end CLI and MCP regression test for duplicate same-name disks:
+//   - two interrupted `evo disk create alpha` calls (POST -> 502 while list is
+//     empty) create two distinct disks (`alpha`) and leave two open receipts;
+//   - deleting ONLY the first UUID via CLI or MCP leaves the second disk
+//     active, keeps BOTH receipts open (`2 -> 2`), and keeps a visible warning
+//     in `evo doctor` (naming the remaining active disk UUID) and MCP
+//     `pending_operations`;
+//   - a single open receipt with two same-name disks in the project also stays
+//     open when deleting the first UUID (`1 -> 1`);
+//   - control: a single disk `alpha` with a single receipt still closes
+//     cleanly (`1 -> 0`) and leaves `evo doctor` clean.
+func TestIntent_DuplicateDiskNameAmbiguity_CLIAndMCP(t *testing.T) {
+	const (
+		diskFirst  = "00000000-0000-4000-8000-000000000004"
+		diskSecond = "00000000-0000-4000-8000-000000000054"
+	)
+
+	type diskEntry struct {
+		id, name, project string
+	}
+
+	setupDisks := func(t *testing.T, createCalls int, preExisting bool) (parityWorld, []string, *sync.Mutex, map[string]diskEntry) {
+		t.Helper()
+		w, _ := withJSONWorld(t)
+		var mu sync.Mutex
+		disks := map[string]diskEntry{}
+		if preExisting {
+			disks[diskSecond] = diskEntry{id: diskSecond, name: "alpha", project: pvProject}
+		}
+		createdOrder := []string{diskFirst, diskSecond}
+		postCount := 0
+		hideInList := true
+		inner := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "compute.api.cloud.ru" {
+				p := r.URL.Path
+				switch {
+				case r.Method == http.MethodPost && p == "/api/v1/disks":
+					mu.Lock()
+					idx := postCount
+					postCount++
+					if idx < len(createdOrder) {
+						id := createdOrder[idx]
+						disks[id] = diskEntry{id: id, name: "alpha", project: pvProject}
+					}
+					mu.Unlock()
+					rec := httptest.NewRecorder()
+					rec.WriteHeader(http.StatusBadGateway)
+					_, _ = io.WriteString(rec, `{"detail":"bad gateway"}`)
+					return rec.Result(), nil
+				case r.Method == http.MethodGet && p == "/api/v1/disks":
+					mu.Lock()
+					hide := hideInList
+					proj := r.URL.Query().Get("project_id")
+					rows := []map[string]any{}
+					if !hide {
+						for _, d := range disks {
+							if proj != "" && d.project != proj {
+								continue
+							}
+							rows = append(rows, map[string]any{
+								"id": d.id, "name": d.name, "project_id": d.project,
+								"size": 10, "state": "available", "bootable": false,
+							})
+						}
+					}
+					mu.Unlock()
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(rec).Encode(map[string]any{"items": rows})
+					return rec.Result(), nil
+				case r.Method == http.MethodGet && strings.HasPrefix(p, "/api/v1/disks/"):
+					id := strings.TrimPrefix(p, "/api/v1/disks/")
+					mu.Lock()
+					d, ok := disks[id]
+					mu.Unlock()
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					if !ok {
+						rec.WriteHeader(http.StatusNotFound)
+						_, _ = io.WriteString(rec, `{"detail":"disk not found"}`)
+						return rec.Result(), nil
+					}
+					_, _ = fmt.Fprintf(rec, `{"id":%q,"name":%q,"project_id":%q,"size":10,"state":"available","vms":[]}`, d.id, d.name, d.project)
+					return rec.Result(), nil
+				case r.Method == http.MethodDelete && strings.HasPrefix(p, "/api/v1/disks/"):
+					id := strings.TrimPrefix(p, "/api/v1/disks/")
+					mu.Lock()
+					_, ok := disks[id]
+					delete(disks, id)
+					mu.Unlock()
+					rec := httptest.NewRecorder()
+					if !ok {
+						rec.WriteHeader(http.StatusNotFound)
+						return rec.Result(), nil
+					}
+					rec.WriteHeader(http.StatusNoContent)
+					return rec.Result(), nil
+				}
+			}
+			return inner(r)
+		}
+
+		var lastOut, lastErr string
+		for i := range createCalls {
+			newProcess()
+			code, cOut, cErr := runCLI(t, "", "--json", "--yes", "disk", "create", "alpha", "--size-gb", "10")
+			lastOut, lastErr = cOut, cErr
+			if code == 0 {
+				t.Fatalf("create call %d unexpectedly exited 0:\n%s\n%s", i+1, cOut, cErr)
+			}
+			if !strings.Contains(cOut+cErr, "API_ERROR") && !strings.Contains(cOut+cErr, "API_UNREACHABLE") {
+				t.Fatalf("create call %d failed before POST (code %d):\nstdout: %s\nstderr: %s", i+1, code, cOut, cErr)
+			}
+		}
+		mu.Lock()
+		hideInList = false
+		gotPosts := postCount
+		mu.Unlock()
+
+		dir := intent.Dir(w.dir)
+		pending := intent.Pending(dir)
+		if len(pending) != createCalls {
+			t.Fatalf("expected %d open disk_create receipts, got %d (%+v); posts=%d\nstdout: %s\nstderr: %s", createCalls, len(pending), pending, gotPosts, lastOut, lastErr)
+		}
+		var ids []string
+		for _, p := range pending {
+			ids = append(ids, p.ID)
+		}
+		return w, ids, &mu, disks
+	}
+
+	t.Run("CLI deleting first of two alpha disks keeps both receipts open and doctor warns about second disk", func(t *testing.T) {
+		w, recIDs, mu, disks := setupDisks(t, 2, false)
+		dir := intent.Dir(w.dir)
+
+		newProcess()
+		code, out, errOut := runCLI(t, "", "--json", "--yes", "disk", "delete", diskFirst)
+		if code != 0 || (!strings.Contains(out, `"status": "deleted"`) && !strings.Contains(out, `"status":"deleted"`)) {
+			t.Fatalf("disk delete failed (code %d):\nstdout: %s\nstderr: %s", code, out, errOut)
+		}
+		mu.Lock()
+		_, stillActive := disks[diskSecond]
+		mu.Unlock()
+		if !stillActive {
+			t.Fatalf("expected second disk %s to remain active", diskSecond)
+		}
+		for _, id := range recIDs {
+			assertReceiptPresent(t, dir, id)
+		}
+		if len(intent.Pending(dir)) != 2 {
+			t.Fatalf("expected 2 receipts open after deleting first alpha disk, got %+v", intent.Pending(dir))
+		}
+
+		newProcess()
+		code, docOut, docErr := runCLI(t, "", "--json", "doctor")
+		if code != 0 {
+			t.Fatalf("doctor failed (code %d): %s %s", code, docOut, docErr)
+		}
+		if !doctorHasPending(t, docOut) || !strings.Contains(docOut, diskSecond) || !strings.Contains(docOut, `"warn"`) {
+			t.Errorf("doctor did not preserve warning for second active disk %s:\n%s", diskSecond, docOut)
+		}
+		for _, id := range recIDs {
+			assertReceiptPresent(t, dir, id)
+		}
+	})
+
+	t.Run("MCP disk_delete first of two alpha disks keeps both receipts open and reports pending_operations", func(t *testing.T) {
+		w, recIDs, _, _ := setupDisks(t, 2, false)
+		dir := intent.Dir(w.dir)
+
+		agent := mcp.New(toolEngine, "fixture")
+		declareStateDir(agent)
+		reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+			"name":      "disk_delete",
+			"arguments": map[string]any{"disk_id": diskFirst, "confirmed": true},
+		})
+		if reply.isErr || reply.rpcErr != "" || !strings.Contains(reply.text, `"deleted"`) {
+			t.Fatalf("MCP disk_delete failed: %+v", reply)
+		}
+		if !strings.Contains(reply.text, "pending_operations") {
+			t.Errorf("MCP disk_delete dropped pending_operations while second alpha disk remained active: %s", reply.text)
+		}
+		for _, id := range recIDs {
+			assertReceiptPresent(t, dir, id)
+		}
+		if len(intent.Pending(dir)) != 2 {
+			t.Fatalf("expected 2 receipts open after MCP disk_delete, got %+v", intent.Pending(dir))
+		}
+
+		docAgent := mcp.New(toolEngine, "fixture")
+		declareStateDir(docAgent)
+		docReply, _ := (roServers{}).stdio(t, docAgent, "tools/call", map[string]any{
+			"name":      "doctor",
+			"arguments": map[string]any{},
+		})
+		if docReply.isErr || !strings.Contains(docReply.text, diskSecond) || !strings.Contains(docReply.text, `"warn"`) {
+			t.Errorf("MCP doctor did not preserve warning for %s: %+v", diskSecond, docReply)
+		}
+		if len(intent.Pending(dir)) != 2 {
+			t.Fatalf("MCP doctor closed ambiguous receipts: %+v", intent.Pending(dir))
+		}
+	})
+
+	t.Run("single receipt stays open when second same-name disk exists in project", func(t *testing.T) {
+		w, recIDs, _, _ := setupDisks(t, 1, true)
+		dir := intent.Dir(w.dir)
+
+		newProcess()
+		code, out, errOut := runCLI(t, "", "--json", "--yes", "disk", "delete", diskFirst)
+		if code != 0 || (!strings.Contains(out, `"status": "deleted"`) && !strings.Contains(out, `"status":"deleted"`)) {
+			t.Fatalf("disk delete failed (code %d): %s %s", code, out, errOut)
+		}
+		assertReceiptPresent(t, dir, recIDs[0])
+	})
+
+	t.Run("control: single disk alpha and single receipt closes 1 to 0", func(t *testing.T) {
+		w, recIDs, _, _ := setupDisks(t, 1, false)
+		dir := intent.Dir(w.dir)
+
+		newProcess()
+		code, out, errOut := runCLI(t, "", "--json", "--yes", "disk", "delete", diskFirst)
+		if code != 0 || (!strings.Contains(out, `"status": "deleted"`) && !strings.Contains(out, `"status":"deleted"`)) {
+			t.Fatalf("disk delete failed (code %d): %s %s", code, out, errOut)
+		}
+		assertReceiptFilesAbsent(t, dir, recIDs[0])
+		if len(intent.Pending(dir)) != 0 {
+			t.Fatalf("expected 0 pending intents, got %+v", intent.Pending(dir))
+		}
+		newProcess()
+		code, docOut, docErr := runCLI(t, "", "--json", "doctor")
+		if code != 0 || doctorHasPending(t, docOut) {
+			t.Fatalf("doctor after single-disk delete (code %d): pending=%v\n%s\n%s", code, doctorHasPending(t, docOut), docOut, docErr)
+		}
+	})
+}
+
+// End-to-end CLI and MCP regression test for accepted VM create with
+// --wait=false (status=creating, held receipt with target=vm_id=<uuid>):
+//   - confirmed full VM deletion (DELETE 204 -> GET 404, no cleanup_pending,
+//     no release_ip=false) via CLI or MCP closes the held provision receipt
+//     (1 -> 0), even when the VM was renamed before deletion, and leaves
+//     doctor and MCP pending_operations clean;
+//   - negative controls (other VM UUID, already_deleted 404,
+//     --release-ip=false, retained FIP / cleanup_pending, different
+//     --project-id, different CLOUDRU_KEY_ID) keep the held receipt open.
+func TestIntent_AcceptedProvisionWaitFalseClosedByVMDelete_CLIAndMCP(t *testing.T) {
+	const (
+		vmMine     = "dddddddd-dddd-4ddd-8ddd-ddddddddd301"
+		vmOther    = "dddddddd-dddd-4ddd-8ddd-ddddddddd302"
+		vmGone     = "dddddddd-dddd-4ddd-8ddd-ddddddddd399"
+		otherProj  = "22222222-2222-4222-8222-222222222222"
+		otherKeyID = "dddddddddddddddddddddddddddddddd"
+	)
+
+	type vmEntry struct {
+		id, name, publicIP string
+	}
+
+	setupAcceptedProvision := func(t *testing.T, withForeignFIP bool) (parityWorld, string, *sync.Mutex, map[string]vmEntry) {
+		t.Helper()
+		w, _ := withJSONWorld(t)
+		prevEngine := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := prevEngine(o)
+			if err != nil {
+				return nil, err
+			}
+			if jc, ok := e.Cloud.(jsonCloud); ok {
+				e.Cloud = cutProvisionCloud{jsonCloud: jc}
+			}
+			return e, nil
+		}
+		t.Cleanup(func() { toolEngine = prevEngine })
+
+		var mu sync.Mutex
+		vms := map[string]vmEntry{
+			vmOther: {id: vmOther, name: "vm-other"},
+		}
+		inner := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "compute.api.cloud.ru" {
+				p := r.URL.Path
+				switch {
+				case r.Method == http.MethodPost && (p == "/api/v1.1/vms" || p == "/api/v1/vms"):
+					pubIP := ""
+					if withForeignFIP {
+						pubIP = "203.0.113.55"
+					}
+					mu.Lock()
+					vms[vmMine] = vmEntry{id: vmMine, name: "alpha", publicIP: pubIP}
+					mu.Unlock()
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(rec, `[{"id":%q,"name":"alpha","state":"creating"}]`, vmMine)
+					return rec.Result(), nil
+				case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
+					mu.Lock()
+					var items []map[string]any
+					for _, v := range vms {
+						iface := map[string]any{
+							"id": parityNIC, "name": "eth0", "type": "regular",
+							"ip_address": "192.0.2.5", "primary": true, "state": "created",
+						}
+						row := map[string]any{
+							"id": v.id, "name": v.name, "state": "running",
+							"availability_zone": map[string]any{"id": pvZone, "name": "ru.AZ-1"},
+							"flavor":            map[string]any{"id": pvFlavor, "name": "gen-2-4"},
+							"interfaces":        []any{iface},
+						}
+						if v.publicIP != "" {
+							row["floating_ip"] = v.publicIP
+						}
+						items = append(items, row)
+					}
+					mu.Unlock()
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(rec).Encode(map[string]any{"items": items})
+					return rec.Result(), nil
+				case r.Method == http.MethodGet && (strings.HasPrefix(p, "/api/v1/vms/") || strings.HasPrefix(p, "/api/v1.1/vms/")):
+					id := p[strings.LastIndex(p, "/")+1:]
+					mu.Lock()
+					v, ok := vms[id]
+					mu.Unlock()
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					if !ok {
+						rec.WriteHeader(http.StatusNotFound)
+						_, _ = io.WriteString(rec, `{"detail":"vm not found"}`)
+						return rec.Result(), nil
+					}
+					_, _ = fmt.Fprintf(rec, `{"id":%q,"name":%q,"state":"running"}`, v.id, v.name)
+					return rec.Result(), nil
+				case r.Method == http.MethodDelete && (strings.HasPrefix(p, "/api/v1/vms/") || strings.HasPrefix(p, "/api/v1.1/vms/")):
+					id := p[strings.LastIndex(p, "/")+1:]
+					mu.Lock()
+					_, ok := vms[id]
+					delete(vms, id)
+					mu.Unlock()
+					rec := httptest.NewRecorder()
+					if !ok {
+						rec.WriteHeader(http.StatusNotFound)
+						return rec.Result(), nil
+					}
+					rec.WriteHeader(http.StatusNoContent)
+					return rec.Result(), nil
+				case r.Method == http.MethodGet && p == "/api/v1/floating-ips":
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					if withForeignFIP {
+						_, _ = io.WriteString(rec, `{"items":[{"id":"00000000-0000-4000-8000-000000000f55","name":"user-reserved-ip","ip_address":"203.0.113.55","state":"created"}]}`)
+					} else {
+						_, _ = io.WriteString(rec, `{"items":[]}`)
+					}
+					return rec.Result(), nil
+				}
+			}
+			return inner(r)
+		}
+
+		// Step 1: evo vm create --wait=false succeeds with status=creating and holds receipt with target=vm_id=<vmMine>.
+		newProcess()
+		code, cOut, cErr := runCLI(t, "", "--json", "--yes", "vm", "create", "alpha",
+			"--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip", "--wait=false")
+		if code != 0 || !strings.Contains(cOut, `"creating"`) {
+			t.Fatalf("vm create --wait=false failed (code %d):\nstdout: %s\nstderr: %s", code, cOut, cErr)
+		}
+
+		dir := intent.Dir(w.dir)
+		pending := intent.Pending(dir)
+		if len(pending) != 1 || pending[0].Tool != "provision" || !pending[0].Held || pending[0].Target != "vm_id="+vmMine {
+			t.Fatalf("expected 1 held provision receipt with target=vm_id=%s, got %+v", vmMine, pending)
+		}
+		return w, pending[0].ID, &mu, vms
+	}
+
+	for _, renameVM := range []bool{false, true} {
+		name := "CLI vm delete closes held provision and cleans doctor"
+		if renameVM {
+			name = "CLI vm delete closes held provision after VM rename"
+		}
+		t.Run(name, func(t *testing.T) {
+			w, recID, mu, vms := setupAcceptedProvision(t, false)
+			dir := intent.Dir(w.dir)
+			if renameVM {
+				mu.Lock()
+				v := vms[vmMine]
+				v.name = "alpha-renamed"
+				vms[vmMine] = v
+				mu.Unlock()
+			}
+
+			newProcess()
+			code, out, errOut := runCLI(t, "", "--json", "--yes", "vm", "delete", vmMine)
+			if code != 0 || !strings.Contains(out, `"ok"`) {
+				t.Fatalf("vm delete failed (code %d):\nstdout: %s\nstderr: %s", code, out, errOut)
+			}
+			if strings.Contains(out, `"cleanup_pending"`) {
+				t.Fatalf("expected clean vm delete without cleanup_pending, got:\n%s", out)
+			}
+			assertReceiptFilesAbsent(t, dir, recID)
+			if left := intent.Pending(dir); len(left) != 0 {
+				t.Fatalf("held provision receipt stayed open: %+v", left)
+			}
+
+			newProcess()
+			code, docOut, docErr := runCLI(t, "", "--json", "doctor")
+			if code != 0 || doctorHasPending(t, docOut) {
+				t.Errorf("doctor after vm delete (code %d): pending=%v\n%s\n%s", code, doctorHasPending(t, docOut), docOut, docErr)
+			}
+
+			agent := mcp.New(toolEngine, "fixture")
+			declareStateDir(agent)
+			reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{"name": "vm_list", "arguments": map[string]any{}})
+			if reply.isErr || strings.Contains(reply.text, "pending_operations") {
+				t.Errorf("MCP vm_list still reported pending_operations: %+v", reply)
+			}
+		})
+	}
+
+	t.Run("MCP destroy closes held provision and clears pending_operations", func(t *testing.T) {
+		w, recID, _, _ := setupAcceptedProvision(t, false)
+		dir := intent.Dir(w.dir)
+
+		agent := mcp.New(toolEngine, "fixture")
+		declareStateDir(agent)
+		reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+			"name":      "destroy",
+			"arguments": map[string]any{"vm_id": vmMine, "confirmed": true},
+		})
+		if reply.isErr || reply.rpcErr != "" || !strings.Contains(reply.text, `"ok"`) {
+			t.Fatalf("MCP destroy failed: %+v", reply)
+		}
+		if strings.Contains(reply.text, "pending_operations") {
+			t.Errorf("MCP destroy returned pending_operations for closed held provision: %s", reply.text)
+		}
+		assertReceiptFilesAbsent(t, dir, recID)
+
+		newProcess()
+		code, docOut, docErr := runCLI(t, "", "--json", "doctor")
+		if code != 0 || doctorHasPending(t, docOut) {
+			t.Errorf("doctor after MCP destroy (code %d): pending=%v\n%s\n%s", code, doctorHasPending(t, docOut), docOut, docErr)
+		}
+	})
+
+	t.Run("negative controls keep held provision open", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			vmID           string
+			extraFlags     []string
+			withForeignFIP bool
+			otherKey       bool
+			wantCode       int
+			wantStatus     string
+		}{
+			{"other VM UUID", vmOther, nil, false, false, 0, "ok"},
+			{"already_deleted 404", vmGone, nil, false, false, 0, "already_deleted"},
+			{"release_ip false", vmMine, []string{"--release-ip=false"}, false, false, 0, "ok"},
+			{"retained non-evo FIP keeps cleanup_pending", vmMine, nil, true, false, 0, "ok"},
+			{"different --project-id", vmMine, []string{"--project-id", otherProj}, false, false, 2, ""},
+			{"different CLOUDRU_KEY_ID", vmMine, nil, false, true, 2, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				w, recID, _, _ := setupAcceptedProvision(t, tc.withForeignFIP)
+				dir := intent.Dir(w.dir)
+				if tc.otherKey {
+					t.Setenv("CLOUDRU_KEY_ID", otherKeyID)
+				}
+				args := append([]string{"--json", "--yes", "vm", "delete", tc.vmID}, tc.extraFlags...)
+				newProcess()
+				code, out, errOut := runCLI(t, "", args...)
+				if code != tc.wantCode {
+					t.Fatalf("vm delete %s exit code = %d, want %d:\nstdout: %s\nstderr: %s", tc.vmID, code, tc.wantCode, out, errOut)
+				}
+				if tc.wantStatus != "" {
+					var got map[string]any
+					if err := json.Unmarshal([]byte(out), &got); err != nil {
+						t.Fatalf("decode vm delete JSON: %v\n%s", err, out)
+					}
+					if got["status"] != tc.wantStatus {
+						t.Fatalf("vm delete status = %v, want %q\n%s", got["status"], tc.wantStatus, out)
+					}
+				}
+				assertReceiptPresent(t, dir, recID)
+			})
 		}
 	})
 }

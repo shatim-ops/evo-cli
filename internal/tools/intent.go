@@ -409,12 +409,13 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 	sameProject := r.sameRecordProject(deleteProject)
 	var eligible []intent.Intent
 	var needJournal []intent.Intent
+	ambiguousName := false
 	for _, in := range intent.PendingFor(dir, sameProject) {
 		c, isCreate := createdOf(in.Tool)
 		if !isCreate || c.delete != done.Tool {
 			continue
 		}
-		if in.ID == done.ID || in.StartedAt.After(done.StartedAt) || in.Held || in.InFlight() {
+		if in.ID == done.ID {
 			continue
 		}
 		if isS3 || groupOf(in.Tool) == "s3" {
@@ -452,8 +453,23 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 		if !parentMatchesDeleted(in, d, out) {
 			continue
 		}
+		hasTargetID := hasCreateIDTarget(in.Target, c, d)
+		// A held create whose continuation explicitly targets the created
+		// resource by its own ID (such as provision --wait=false with
+		// target=vm_id=<uuid>) can be settled by a confirmed delete of that
+		// exact ID. Other held creates, later creates, and in-flight creates
+		// stay open, and if ID-less with a matching name they make name-only
+		// settlement ambiguous.
+		if in.StartedAt.After(done.StartedAt) || in.InFlight() || (in.Held && !hasTargetID) {
+			if c.arg == "" && c.id != "" && in.AcceptedID == "" && !hasTargetID &&
+				in.Name != "" && slices.Contains(deletedNames, in.Name) &&
+				createListParentMatches(in, c, out, deletedParent) {
+				ambiguousName = true
+			}
+			continue
+		}
 		eligible = append(eligible, in)
-		if c.arg == "" && c.id != "" && in.AcceptedID == "" && !hasCreateIDTarget(in.Target, c, d) {
+		if !in.Held && c.arg == "" && c.id != "" && in.AcceptedID == "" && !hasTargetID {
 			needJournal = append(needJournal, in)
 		}
 	}
@@ -467,9 +483,28 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 		journalIDs, ambiguousJournal, journalComplete = r.recordedCreateIDsChecked(ctx, dir, needJournal)
 	}
 	settled := settledOf(out)
+	var exactMatches []intent.Intent
+	var nameOnlyMatches []intent.Intent
 	for _, in := range eligible {
 		c, _ := createdOf(in.Tool)
-		if createMatchesDeleted(in, c, d, out, journalIDs[in.ID], ambiguousJournal[in.ID], journalComplete, deletedNames, deletedParent) {
+		switch classifyCreateMatch(in, c, d, out, journalIDs[in.ID], ambiguousJournal[in.ID], journalComplete, deletedNames, deletedParent) {
+		case createMatchExact:
+			exactMatches = append(exactMatches, in)
+		case createMatchNameOnly:
+			nameOnlyMatches = append(nameOnlyMatches, in)
+		}
+	}
+	for _, in := range exactMatches {
+		intent.Close(in, settled)
+	}
+	// Close an ID-less create receipt by name only when the mapping is
+	// unambiguous: no exact-ID receipt already claimed the deleted resource,
+	// exactly one open ID-less receipt matches the name, and the cloud list
+	// confirms no other live resource with that name remains.
+	if len(exactMatches) == 0 && !ambiguousName && len(nameOnlyMatches) == 1 {
+		in := nameOnlyMatches[0]
+		c, _ := createdOf(in.Tool)
+		if r.noOtherLiveNamedResource(ctx, in, c, deleteProject, out.ResourceID) {
 			intent.Close(in, settled)
 		}
 	}
@@ -536,43 +571,168 @@ func targetMatchesCreateID(target string, c created, d deleteTarget, id string) 
 	return got == id
 }
 
-func createMatchesDeleted(in intent.Intent, c created, d deleteTarget, out history.Outcome, journalID string, journalAmbiguous, journalComplete bool, deletedNames []string, deletedParent string) bool {
+type createMatchKind int
+
+const (
+	createMatchNone createMatchKind = iota
+	createMatchExact
+	createMatchNameOnly
+)
+
+func classifyCreateMatch(in intent.Intent, c created, d deleteTarget, out history.Outcome, journalID string, journalAmbiguous, journalComplete bool, deletedNames []string, deletedParent string) createMatchKind {
 	if out.ResourceID == "" {
-		return false
+		return createMatchNone
 	}
 	if !parentMatchesDeleted(in, d, out) {
-		return false
+		return createMatchNone
 	}
 	if c.arg != "" {
-		return in.Name != "" && in.Name == out.ResourceID
+		if in.Name != "" && in.Name == out.ResourceID {
+			return createMatchExact
+		}
+		return createMatchNone
 	}
 	if c.id == "" {
-		return false
+		return createMatchNone
 	}
 	// When the create receipt already knows its cloud resource ID (on the
 	// receipt itself, in its target, or in the journal), only deleting that
 	// exact ID may close it — never another resource with the same name.
-	if in.AcceptedID != "" {
-		return in.AcceptedID == out.ResourceID
+	hasTargetID := hasCreateIDTarget(in.Target, c, d)
+	if in.AcceptedID != "" || hasTargetID {
+		if in.AcceptedID != "" && in.AcceptedID != out.ResourceID {
+			return createMatchNone
+		}
+		if hasTargetID && !targetMatchesCreateID(in.Target, c, d, out.ResourceID) {
+			return createMatchNone
+		}
+		return createMatchExact
 	}
-	if hasCreateIDTarget(in.Target, c, d) {
-		return targetMatchesCreateID(in.Target, c, d, out.ResourceID)
+	if in.Held {
+		return createMatchNone
 	}
 	if journalID != "" {
-		return journalID == out.ResourceID
+		if journalID == out.ResourceID {
+			return createMatchExact
+		}
+		return createMatchNone
 	}
 	if journalAmbiguous || !journalComplete {
-		return false
+		return createMatchNone
 	}
 	// A named create cut before the cloud returned an ID (e.g. SIGKILL or
-	// transport drop mid-POST) has no AcceptedID or journal ResourceID; close
-	// it when a confirmed delete in the same project and with the same maker
-	// removed the resource whose cloud-verified name (and parent, when scoped)
-	// matches the cut create.
+	// transport drop mid-POST) has no AcceptedID or journal ResourceID; it is
+	// a candidate for name-only settlement if no ambiguity remains.
 	if in.Name == "" || !slices.Contains(deletedNames, in.Name) {
+		return createMatchNone
+	}
+	if !createListParentMatches(in, c, out, deletedParent) {
+		return createMatchNone
+	}
+	return createMatchNameOnly
+}
+
+// noOtherLiveNamedResource checks the declared cloud list after a confirmed
+// delete to verify that no other live resource with the same name remains.
+// Any list failure or unexpected shape fails closed (returns false) so an
+// ambiguous ID-less receipt stays open for operator review.
+func (r *Registry) noOtherLiveNamedResource(ctx context.Context, in intent.Intent, c created, activeProject, deletedID string) bool {
+	if observe := everySendIsAChange[in.Tool].observe; observe != nil {
+		obsCtx := ctx
+		if activeProject != "" {
+			obsCtx = withCallProject(obsCtx, activeProject)
+		}
+		row, ok := observe(obsCtx, r, in)
+		if !ok {
+			return false
+		}
+		if row == nil {
+			return true
+		}
+		id := stringArg(row, "id")
+		return id != "" && id == deletedID
+	}
+	if c.list == "" && listsCreatedVM(in.Tool) {
+		c.list = r.listToolOf(in.Tool)
+		c.field = "vms"
+	}
+	if c.list == "" || c.field == "" {
 		return false
 	}
-	return createListParentMatches(in, c, out, deletedParent)
+	t, ok := r.Lookup(c.list)
+	h := t.Handler
+	if !ok || h == nil {
+		return false
+	}
+	listArgs := map[string]any{}
+	if len(c.listArgs) > 0 {
+		parentArg, targetID, hasTarget := strings.Cut(in.Target, "=")
+		if len(c.listArgs) != 1 || !hasTarget || c.listArgs[0] != parentArg || targetID == "" {
+			return false
+		}
+		listArgs[parentArg] = targetID
+	}
+	if props, _ := t.InputSchema["properties"].(map[string]any); props["project_id"] != nil && activeProject != "" {
+		listArgs["project_id"] = activeProject
+	}
+	listCtx := ctx
+	if activeProject != "" {
+		listCtx = withCallProject(listCtx, activeProject)
+	}
+	text, isErr := h(listCtx, listArgs)
+	var m map[string]any
+	if isErr || json.Unmarshal([]byte(text), &m) != nil {
+		return false
+	}
+	raw, present := m[c.field]
+	if !present {
+		return false
+	}
+	if raw == nil {
+		return true
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		return false
+	}
+	for _, it := range items {
+		o, _ := it.(map[string]any)
+		if statusGone(firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))) {
+			continue
+		}
+		id := stringArg(o, "id")
+		if id != "" && id == deletedID {
+			continue
+		}
+		if itemMatchesIntentName(in.Tool, o, in.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+func itemMatchesIntentName(tool string, item map[string]any, name string) bool {
+	if name == "" {
+		return false
+	}
+	if stringArg(item, "name") == name {
+		return true
+	}
+	if cn, ok := createNameOf(tool); ok {
+		for _, field := range cn.args {
+			v := stringArg(item, field)
+			if v == "" {
+				continue
+			}
+			if v == name {
+				return true
+			}
+			if field == "domain" && strings.EqualFold(strings.TrimSuffix(v, "."), strings.TrimSuffix(name, ".")) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // recordedCreateIDs looks up the unique unknown-outcome ResourceID recorded in

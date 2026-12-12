@@ -998,6 +998,17 @@ type namedDeleteCloud struct {
 	deletedVMs   []string
 }
 
+func (c *namedDeleteCloud) ListDisks(_ context.Context, projectID string) ([]map[string]any, error) {
+	var out []map[string]any
+	for _, d := range c.disks {
+		if projectID != "" && stringArg(d, "project_id") != "" && stringArg(d, "project_id") != projectID {
+			continue
+		}
+		out = append(out, d)
+	}
+	return out, nil
+}
+
 func (c *namedDeleteCloud) GetDisk(_ context.Context, id string) (map[string]any, error) {
 	if d, ok := c.disks[id]; ok {
 		return d, nil
@@ -1038,6 +1049,25 @@ func (c *namedDeleteCloud) GetVM(_ context.Context, id string) (*provision.VM, e
 	return nil, clerrors.New(clerrors.CodeVMNotFound, "vm not found", "")
 }
 
+func (c *namedDeleteCloud) ListImages(_ context.Context, _ ...provision.ImageFilter) ([]*provision.Image, error) {
+	return nil, nil
+}
+
+func (c *namedDeleteCloud) ListImagesInProject(_ context.Context, projectID string) ([]*provision.Image, error) {
+	var out []*provision.Image
+	for _, img := range c.images {
+		if projectID != "" && img.ProjectID != "" && img.ProjectID != projectID {
+			continue
+		}
+		out = append(out, &provision.Image{ID: img.ID, Name: img.Name, Status: img.Status})
+	}
+	return out, nil
+}
+
+func (c *namedDeleteCloud) ListAvailabilityZones(_ context.Context) ([]*provision.AvailabilityZone, error) {
+	return nil, nil
+}
+
 func (c *namedDeleteCloud) GetImage(_ context.Context, id string) (*provision.ImageDetail, error) {
 	if img, ok := c.images[id]; ok {
 		return img, nil
@@ -1048,6 +1078,17 @@ func (c *namedDeleteCloud) GetImage(_ context.Context, id string) (*provision.Im
 func (c *namedDeleteCloud) DeleteImage(_ context.Context, id, _ string) error {
 	delete(c.images, id)
 	return nil
+}
+
+func (c *namedDeleteCloud) ListSubnets(_ context.Context, projectID string) ([]*provision.Subnet, error) {
+	var out []*provision.Subnet
+	for _, s := range c.subnets {
+		if projectID != "" && stringArg(s, "project_id") != "" && stringArg(s, "project_id") != projectID {
+			continue
+		}
+		out = append(out, &provision.Subnet{ID: stringArg(s, "id"), Name: stringArg(s, "name"), State: stringArg(s, "state")})
+	}
+	return out, nil
 }
 
 func (c *namedDeleteCloud) GetSubnet(_ context.Context, id string) (map[string]any, error) {
@@ -1424,6 +1465,11 @@ func TestSettleCreatedByDelete_NameFallbackSafetyInvariants(t *testing.T) {
 
 	t.Run("parent-scoped create requires matching parent on name fallback", func(t *testing.T) {
 		r, root := targetRegistryWith(t, &goneCloud{}, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+		r.Wrap("k8s_nodepools", func(Handler) Handler {
+			return func(context.Context, map[string]any) (string, bool) {
+				return `{"node_pools":[]}`, false
+			}
+		})
 		dir := intent.Dir(root)
 		eng, _ := r.newEngine(nil)
 		t0 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
@@ -1739,6 +1785,523 @@ func TestPendingNote_CreateWarningAndDeployTargetConsistency(t *testing.T) {
 		check = doctorCheckWithList(t, r, "vm_list", `{"vms":[{"id":"`+vmB+`","name":"evo-repeat-deploy","status":"running"}]}`)
 		if check.Status != CheckWarn || !slices.ContainsFunc(intent.Pending(dir), func(p intent.Intent) bool { return p.ID == recID.ID }) {
 			t.Fatalf("doctor closed deploy receipt with AcceptedID=%s on different VM %s: %+v", vmA, vmB, check)
+		}
+	})
+}
+
+// Regression tests for ambiguous name-based create settlement on delete and in
+// doctor:
+//   - deleting one disk UUID when two open ID-less disk_create receipts share
+//     the same name ("alpha") keeps BOTH receipts open and doctor warns about
+//     the remaining active disk;
+//   - deleting one disk UUID when another active disk with the same name
+//     remains in the project keeps even a single ID-less receipt open;
+//   - when both an exact-ID receipt and an ID-less receipt share a name,
+//     deleting the exact ID closes only the exact-ID receipt;
+//   - the same ambiguity guards hold for provision, dns_zone_create,
+//     cross-tool disk_create+backup_restore, and list errors (fail closed).
+func TestSettleCreatedByDelete_AmbiguousDuplicateNamesKeepReceiptsOpen(t *testing.T) {
+	const (
+		projA = "11111111-1111-4111-8111-111111111111"
+		diskA = "00000000-0000-4000-8000-000000000004"
+		diskB = "00000000-0000-4000-8000-000000000054"
+		vmA   = "dddddddd-dddd-4ddd-8ddd-ddddddddd101"
+		zoneA = "eeeeeeee-eeee-4eee-8eee-eeeeeeeee101"
+		zoneB = "eeeeeeee-eeee-4eee-8eee-eeeeeeeee102"
+	)
+
+	t.Run("two ID-less disk_create receipts and two alpha disks keep both open through delete and doctor", func(t *testing.T) {
+		t.Setenv(config.EnvConfigDir, t.TempDir())
+		cloud := &namedDeleteCloud{
+			disks: map[string]map[string]any{
+				diskA: {"id": diskA, "name": "alpha", "project_id": projA, "state": "available", "vms": []any{}},
+				diskB: {"id": diskB, "name": "alpha", "project_id": projA, "state": "available", "vms": []any{}},
+			},
+		}
+		r, root := targetRegistryWith(t, cloud, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+		dir := intent.Dir(root)
+		eng, _ := r.newEngine(nil)
+		t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+		now := t0
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		rec1, err := intent.Open(dir, intent.Intent{
+			Tool: "disk_create", Name: "alpha", ProjectID: projA,
+			Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0, Sent: true, Ended: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec2, err := intent.Open(dir, intent.Intent{
+			Tool: "disk_create", Name: "alpha", ProjectID: projA,
+			Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0.Add(time.Second), Sent: true, Ended: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		now = t0.Add(time.Minute)
+		text, failed := r.handlers["disk_delete"](context.Background(), map[string]any{"disk_id": diskA, "confirmed": true})
+		if failed || !strings.Contains(text, `"deleted"`) {
+			t.Fatalf("disk_delete failed: %s", text)
+		}
+		if _, ok := cloud.disks[diskB]; !ok {
+			t.Fatalf("expected second disk %s to stay active", diskB)
+		}
+		left := intent.Pending(dir)
+		if len(left) != 2 {
+			t.Fatalf("pending after deleting first alpha disk = %d (%+v), want 2", len(left), left)
+		}
+		if !slices.ContainsFunc(left, func(p intent.Intent) bool { return p.ID == rec1.ID }) ||
+			!slices.ContainsFunc(left, func(p intent.Intent) bool { return p.ID == rec2.ID }) {
+			t.Fatalf("expected both receipts %s and %s to remain open, got %+v", rec1.ID, rec2.ID, left)
+		}
+
+		// Running doctor while diskB is the only remaining disk named "alpha"
+		// must NOT silently close both ambiguous receipts as OK.
+		checks := r.doctorRecords(context.Background(), root, eng, projA)
+		warnCount := 0
+		sawDiskB := false
+		for _, chk := range checks {
+			if chk.Name == "pending operation" {
+				if chk.Status != CheckWarn {
+					t.Errorf("expected doctor pending check to warn for ambiguous alpha receipts, got %+v", chk)
+				} else {
+					warnCount++
+				}
+				if strings.Contains(chk.Detail, diskB) {
+					sawDiskB = true
+				}
+			}
+		}
+		if warnCount != 2 {
+			t.Fatalf("expected 2 warning checks from doctor, got %d (%+v)", warnCount, checks)
+		}
+		if !sawDiskB {
+			t.Errorf("expected doctor warning to name remaining active disk %s: %+v", diskB, checks)
+		}
+		if afterDoc := intent.Pending(dir); len(afterDoc) != 2 {
+			t.Fatalf("doctor closed ambiguous receipts: %+v", afterDoc)
+		}
+	})
+
+	t.Run("single ID-less disk_create stays open when second same-name disk remains active", func(t *testing.T) {
+		cloud := &namedDeleteCloud{
+			disks: map[string]map[string]any{
+				diskA: {"id": diskA, "name": "alpha", "project_id": projA, "state": "available", "vms": []any{}},
+				diskB: {"id": diskB, "name": "alpha", "project_id": projA, "state": "available", "vms": []any{}},
+			},
+		}
+		r, root := targetRegistryWith(t, cloud, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+		dir := intent.Dir(root)
+		eng, _ := r.newEngine(nil)
+		t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+		now := t0
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		rec, err := intent.Open(dir, intent.Intent{
+			Tool: "disk_create", Name: "alpha", ProjectID: projA,
+			Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0, Sent: true, Ended: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		now = t0.Add(time.Minute)
+		text, failed := r.handlers["disk_delete"](context.Background(), map[string]any{"disk_id": diskA, "confirmed": true})
+		if failed || !strings.Contains(text, `"deleted"`) {
+			t.Fatalf("disk_delete failed: %s", text)
+		}
+		left := intent.Pending(dir)
+		if len(left) != 1 || left[0].ID != rec.ID {
+			t.Fatalf("pending = %+v, want receipt %s open while %s remains active", left, rec.ID, diskB)
+		}
+	})
+
+	t.Run("exact-ID receipt and ID-less receipt sharing name close only exact-ID receipt", func(t *testing.T) {
+		cloud := &namedDeleteCloud{
+			disks: map[string]map[string]any{
+				diskA: {"id": diskA, "name": "alpha", "project_id": projA, "state": "available", "vms": []any{}},
+			},
+		}
+		r, root := targetRegistryWith(t, cloud, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+		dir := intent.Dir(root)
+		eng, _ := r.newEngine(nil)
+		t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+		now := t0
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		recExact, err := intent.Open(dir, intent.Intent{
+			Tool: "disk_create", Name: "alpha", AcceptedID: diskA, ProjectID: projA,
+			Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0, Sent: true, Ended: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recNameless, err := intent.Open(dir, intent.Intent{
+			Tool: "disk_create", Name: "alpha", ProjectID: projA,
+			Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0.Add(time.Second), Sent: true, Ended: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		now = t0.Add(time.Minute)
+		if text, failed := r.handlers["disk_delete"](context.Background(), map[string]any{"disk_id": diskA, "confirmed": true}); failed {
+			t.Fatalf("disk_delete failed: %s", text)
+		}
+		left := intent.Pending(dir)
+		if len(left) != 1 || left[0].ID != recNameless.ID {
+			t.Fatalf("pending = %+v, want only ID-less %s open (closed exact %s)", left, recNameless.ID, recExact.ID)
+		}
+	})
+
+	t.Run("two ID-less provision receipts keep both open on single VM delete", func(t *testing.T) {
+		cloud := &namedDeleteCloud{
+			vms: []*provision.VM{{ID: vmA, Name: "alpha", Status: "active"}},
+		}
+		r, root := targetRegistryWith(t, cloud, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+		dir := intent.Dir(root)
+		eng, _ := r.newEngine(nil)
+		t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+		now := t0
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		for i := range 2 {
+			if _, err := intent.Open(dir, intent.Intent{
+				Tool: "provision", Name: "alpha", ProjectID: projA,
+				Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+				PID: exitedPID(t), StartedAt: t0.Add(time.Duration(i) * time.Second), Sent: true, Ended: true, Counts: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		now = t0.Add(time.Minute)
+		if text, failed := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmA, "confirmed": true}); failed {
+			t.Fatalf("destroy failed: %s", text)
+		}
+		if left := intent.Pending(dir); len(left) != 2 {
+			t.Fatalf("pending = %+v, want both ID-less provision receipts open", left)
+		}
+	})
+
+	t.Run("dns_zone_create ambiguity and single-zone control", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			receipts    int
+			zonesReply  string
+			wantPending int
+		}{
+			{"two receipts stay open", 2, `{"zones":[]}`, 2},
+			{"one receipt with remaining same-name zone stays open", 1, `{"zones":[{"id":"` + zoneB + `","name":"Friendly","domain":"other.example.","state":"active"}]}`, 1},
+			{"one receipt with no remaining same-name zone closes", 1, `{"zones":[]}`, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r, root := targetRegistryWith(t, &goneCloud{}, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+				r.Wrap("dns_zones", func(Handler) Handler {
+					return func(context.Context, map[string]any) (string, bool) {
+						return tc.zonesReply, false
+					}
+				})
+				dir := intent.Dir(root)
+				eng, _ := r.newEngine(nil)
+				t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+				now := t0
+				oldClock := clock.Now
+				clock.Now = func() time.Time { return now }
+				t.Cleanup(func() { clock.Now = oldClock })
+
+				for i := range tc.receipts {
+					if _, err := intent.Open(dir, intent.Intent{
+						Tool: "dns_zone_create", Name: "Friendly", ProjectID: projA,
+						Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+						PID: exitedPID(t), StartedAt: t0.Add(time.Duration(i) * time.Second), Sent: true, Ended: true, Counts: true,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				now = t0.Add(time.Minute)
+				delTool, _ := r.Lookup("dns_zone_delete")
+				del := r.intended(delTool, func(ctx context.Context, _ map[string]any) (string, bool) {
+					noteDeletedTarget(ctx, projA, []string{"Friendly", "example.com."}, "")
+					_ = httpretry.NoteWrite(ctx)
+					return `{"status":"deleted","id":"` + zoneA + `"}`, false
+				})
+				if text, failed := del(context.Background(), map[string]any{"id": zoneA, "confirmed": true}); failed {
+					t.Fatalf("dns_zone_delete failed: %s", text)
+				}
+				if left := intent.Pending(dir); len(left) != tc.wantPending {
+					t.Fatalf("pending = %d (%+v), want %d", len(left), left, tc.wantPending)
+				}
+			})
+		}
+	})
+
+	t.Run("disk_create and backup_restore sharing name alpha keep both open on single delete", func(t *testing.T) {
+		cloud := &namedDeleteCloud{
+			disks: map[string]map[string]any{
+				diskA: {"id": diskA, "name": "alpha", "project_id": projA, "state": "available", "vms": []any{}},
+			},
+		}
+		r, root := targetRegistryWith(t, cloud, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+		dir := intent.Dir(root)
+		eng, _ := r.newEngine(nil)
+		t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+		now := t0
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		if _, err := intent.Open(dir, intent.Intent{
+			Tool: "disk_create", Name: "alpha", ProjectID: projA,
+			Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0, Sent: true, Ended: true, Counts: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := intent.Open(dir, intent.Intent{
+			Tool: "backup_restore", Name: "alpha", Target: "backup_id=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", ProjectID: projA,
+			Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0.Add(time.Second), Sent: true, Ended: true, Counts: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		now = t0.Add(time.Minute)
+		if text, failed := r.handlers["disk_delete"](context.Background(), map[string]any{"disk_id": diskA, "confirmed": true}); failed {
+			t.Fatalf("disk_delete failed: %s", text)
+		}
+		if left := intent.Pending(dir); len(left) != 2 {
+			t.Fatalf("pending = %+v, want both disk_create and backup_restore receipts open", left)
+		}
+	})
+
+	t.Run("disk_list failure fails closed for ID-less name fallback", func(t *testing.T) {
+		cloud := &namedDeleteCloud{
+			disks: map[string]map[string]any{
+				diskA: {"id": diskA, "name": "alpha", "project_id": projA, "state": "available", "vms": []any{}},
+			},
+		}
+		r, root := targetRegistryWith(t, cloud, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+		r.Wrap("disk_list", func(Handler) Handler {
+			return func(context.Context, map[string]any) (string, bool) {
+				return `{"status":"error","reason":"API_UNREACHABLE","error":"timeout"}`, true
+			}
+		})
+		dir := intent.Dir(root)
+		eng, _ := r.newEngine(nil)
+		t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+		now := t0
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		rec, err := intent.Open(dir, intent.Intent{
+			Tool: "disk_create", Name: "alpha", ProjectID: projA,
+			Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0, Sent: true, Ended: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now = t0.Add(time.Minute)
+		if text, failed := r.handlers["disk_delete"](context.Background(), map[string]any{"disk_id": diskA, "confirmed": true}); failed {
+			t.Fatalf("disk_delete failed: %s", text)
+		}
+		if left := intent.Pending(dir); len(left) != 1 || left[0].ID != rec.ID {
+			t.Fatalf("expected receipt %s to remain open when disk_list fails, got %+v", rec.ID, left)
+		}
+	})
+}
+
+// Regression tests for settling a held provision receipt (wait=false,
+// status=creating, target=vm_id=<uuid>) on confirmed full VM deletion, while
+// preserving all negative controls (other UUID, already_deleted,
+// release_ip=false, cleanup_pending, other project, other key).
+func TestSettleCreatedByDelete_HeldProvisionWithVMID(t *testing.T) {
+	const (
+		projA   = "11111111-1111-4111-8111-111111111111"
+		projB   = "22222222-2222-4222-8222-222222222222"
+		vmMine  = "dddddddd-dddd-4ddd-8ddd-ddddddddd201"
+		vmOther = "dddddddd-dddd-4ddd-8ddd-ddddddddd202"
+	)
+
+	t.Run("confirmed destroy closes held provision even when VM was renamed", func(t *testing.T) {
+		t.Setenv(config.EnvConfigDir, t.TempDir())
+		cloud := &namedDeleteCloud{
+			vms: []*provision.VM{{ID: vmMine, Name: "renamed-alpha", Status: "active"}},
+		}
+		r, root := targetRegistryWith(t, cloud, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+		dir := intent.Dir(root)
+		t0 := time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC)
+		now := t0
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		// Simulate provision --wait=false returning status=creating with next_tool=provision.
+		provTool, _ := r.Lookup("provision")
+		creatingAns := `{"status":"creating","vm_id":"` + vmMine + `","vm_status":"creating","name":"alpha","next_tool":"provision","next_args":{"name":"alpha","vm_id":"` + vmMine + `","confirmed":true}}`
+		if text, failed := r.intended(provTool, func(ctx context.Context, _ map[string]any) (string, bool) {
+			_ = httpretry.NoteWrite(ctx)
+			return creatingAns, false
+		})(context.Background(), map[string]any{"name": "alpha", "wait": false, "confirmed": true}); failed {
+			t.Fatalf("provision failed: %s", text)
+		}
+		pending := intent.Pending(dir)
+		if len(pending) != 1 || !pending[0].Held || pending[0].Target != "vm_id="+vmMine || pending[0].AcceptedID != vmMine {
+			t.Fatalf("expected 1 held provision receipt with target=vm_id=%s, got %+v", vmMine, pending)
+		}
+		recID := pending[0].ID
+
+		now = t0.Add(time.Minute)
+		if text, failed := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmMine, "confirmed": true}); failed || !strings.Contains(text, `"ok"`) {
+			t.Fatalf("destroy failed: %s", text)
+		}
+		if left := intent.Pending(dir); len(left) != 0 {
+			t.Fatalf("held provision receipt remained open after confirmed destroy: %+v", left)
+		}
+		lines, _ := historyOf(t, root)
+		if !slices.ContainsFunc(lines, func(l history.Line) bool {
+			return l.IntentID == recID && l.Tool == "provision" && l.Outcome == history.Deleted && l.ResourceID == vmMine
+		}) {
+			t.Errorf("journal missing deleted line for held provision %s (vm %s): %+v", recID, vmMine, lines)
+		}
+	})
+
+	t.Run("held destroy continuation closes held provision", func(t *testing.T) {
+		r, root := targetRegistryWith(t, &goneCloud{}, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+		dir := intent.Dir(root)
+		t0 := time.Date(2026, 12, 12, 11, 30, 0, 0, time.UTC)
+		now := t0
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		eng, _ := r.newEngine(nil)
+		if _, err := intent.Open(dir, intent.Intent{
+			Tool: "provision", Name: "alpha", Target: "vm_id=" + vmMine, AcceptedID: vmMine,
+			ProjectID: projA, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0, Held: true, Sent: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		destroyTool, _ := r.Lookup("destroy")
+		now = t0.Add(time.Minute)
+		firstAns := `{"status":"deleting","vm_id":"` + vmMine + `","cleanup_pending":true,"next_tool":"destroy","next_args":{"vm_id":"` + vmMine + `","confirmed":true}}`
+		if text, failed := r.intended(destroyTool, func(ctx context.Context, _ map[string]any) (string, bool) {
+			_ = httpretry.NoteWrite(ctx)
+			return firstAns, false
+		})(context.Background(), map[string]any{"vm_id": vmMine, "confirmed": true}); failed {
+			t.Fatalf("first destroy failed: %s", text)
+		}
+		if len(intent.Pending(dir)) != 2 {
+			t.Fatalf("expected held provision + held destroy, got %+v", intent.Pending(dir))
+		}
+
+		now = now.Add(time.Minute)
+		if text, failed := r.intended(destroyTool, func(ctx context.Context, _ map[string]any) (string, bool) {
+			_ = httpretry.NoteWrite(ctx)
+			return `{"status":"ok","deleted_vm":"` + vmMine + `","cleanup_pending":false}`, false
+		})(context.Background(), map[string]any{"vm_id": vmMine, "confirmed": true}); failed {
+			t.Fatalf("continuation destroy failed: %s", text)
+		}
+		if left := intent.Pending(dir); len(left) != 0 {
+			t.Fatalf("expected both held destroy and held provision to close, got %+v", left)
+		}
+	})
+
+	t.Run("negative controls keep held provision open", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			deleteProj  string
+			deleteKeyID string
+			deleteArgs  map[string]any
+			deleteOut   string
+		}{
+			{
+				name:       "other VM UUID",
+				deleteProj: projA,
+				deleteArgs: map[string]any{"vm_id": vmOther, "confirmed": true},
+				deleteOut:  `{"status":"ok","deleted_vm":"` + vmOther + `","cleanup_pending":false}`,
+			},
+			{
+				name:       "already_deleted",
+				deleteProj: projA,
+				deleteArgs: map[string]any{"vm_id": vmMine, "confirmed": true},
+				deleteOut:  `{"status":"already_deleted","deleted_vm":"` + vmMine + `"}`,
+			},
+			{
+				name:       "release_ip false",
+				deleteProj: projA,
+				deleteArgs: map[string]any{"vm_id": vmMine, "release_ip": false, "confirmed": true},
+				deleteOut:  `{"status":"ok","deleted_vm":"` + vmMine + `","cleanup_pending":false}`,
+			},
+			{
+				name:       "cleanup_pending true",
+				deleteProj: projA,
+				deleteArgs: map[string]any{"vm_id": vmMine, "confirmed": true},
+				deleteOut:  `{"status":"ok","deleted_vm":"` + vmMine + `","cleanup_pending":true}`,
+			},
+			{
+				name:       "different project",
+				deleteProj: projB,
+				deleteArgs: map[string]any{"vm_id": vmMine, "confirmed": true},
+				deleteOut:  `{"status":"ok","deleted_vm":"` + vmMine + `","cleanup_pending":false}`,
+			},
+			{
+				name:        "different key",
+				deleteProj:  projA,
+				deleteKeyID: "k-other-9999",
+				deleteArgs:  map[string]any{"vm_id": vmMine, "confirmed": true},
+				deleteOut:   `{"status":"ok","deleted_vm":"` + vmMine + `","cleanup_pending":false}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				createCfg := config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"}
+				deleteCfg := config.Config{ProjectID: tc.deleteProj, KeyID: firstNonEmptyStr(tc.deleteKeyID, "k-1"), Secret: "s"}
+				r, root := targetRegistryWith(t, &goneCloud{}, deleteCfg)
+				dir := intent.Dir(root)
+				t0 := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+				now := t0
+				oldClock := clock.Now
+				clock.Now = func() time.Time { return now }
+				t.Cleanup(func() { clock.Now = oldClock })
+
+				createEng := &engine.Engine{Config: createCfg}
+				rec, err := intent.Open(dir, intent.Intent{
+					Tool: "provision", Name: "alpha", Target: "vm_id=" + vmMine, AcceptedID: vmMine,
+					ProjectID: projA, Key: createEng.Maker(), KeyFingerprint: makerFingerprint(createEng),
+					PID: exitedPID(t), StartedAt: t0, Held: true, Sent: true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				now = t0.Add(time.Minute)
+				destroyTool, _ := r.Lookup("destroy")
+				r.intended(destroyTool, func(ctx context.Context, _ map[string]any) (string, bool) {
+					_ = httpretry.NoteWrite(ctx)
+					return tc.deleteOut, false
+				})(context.Background(), tc.deleteArgs)
+
+				left := intent.Pending(dir)
+				if len(left) != 1 || left[0].ID != rec.ID {
+					t.Fatalf("negative control %q closed held provision %s: %+v", tc.name, rec.ID, left)
+				}
+			})
 		}
 	})
 }
