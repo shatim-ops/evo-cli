@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -340,5 +341,43 @@ func TestQA_StackStatusDoesNotStartPlannedJob(t *testing.T) {
 	again, err := stack.LoadJob(j.ID)
 	if err != nil || again.Status != "planned" {
 		t.Fatalf("job after stack_status = %+v %v, want planned", again, err)
+	}
+}
+
+func TestStackPlan_ExistingJobsRawResourceIDAndUntrusted(t *testing.T) {
+	stackHome(t)
+	r := newTestServer(t)
+
+	const vpcID = "00000000-0000-4000-8000-000000000001"
+	prior := planJob(t, `{"name":"compat","vpc":{"name":"v"}}`)
+	prior.Status = "done"
+	prior.Steps[0].Status = "done"
+	prior.Steps[0].ResourceID = vpcID
+	if err := prior.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	m, text, isErr := callNamed(t, r, "stack_plan", map[string]any{
+		"manifest": map[string]any{
+			"name": "compat",
+			"vpc":  map[string]any{"name": "v"},
+		},
+	})
+	if isErr {
+		t.Fatalf("stack_plan failed: %s", text)
+	}
+	existing, ok := m["existing_jobs"].([]any)
+	if !ok || len(existing) != 1 {
+		t.Fatalf("existing_jobs = %v (%s)", m["existing_jobs"], text)
+	}
+	entry, _ := existing[0].(map[string]any)
+	resources, _ := entry["resources"].([]any)
+	want := "vpc=" + vpcID
+	if len(resources) != 1 || resources[0] != want {
+		t.Fatalf("existing_jobs[0].resources = %#v, want [%q] (%s)", resources, want, text)
+	}
+	untrusted := stringList(m["_untrusted"])
+	if !slices.Contains(untrusted, "existing_jobs") {
+		t.Fatalf("_untrusted = %v, want existing_jobs (%s)", untrusted, text)
 	}
 }

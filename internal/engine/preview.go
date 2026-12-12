@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -358,16 +359,16 @@ func rulePreview(sf *state.File, ids []string, labeled []sgrules.Planned) ([]des
 	for _, p := range append(sgrules.Plan(sf, ids...), labeled...) {
 		label := sgrules.Label(p.Rule.Port)
 		if p.KeptFor != "" {
-			note := i18n.T("still needed by deployment ", "нужно развёртыванию ") + p.KeptFor
+			note := i18n.T("still needed by deployment ", "нужно развёртыванию ") + strconv.Quote(p.KeptFor)
 			res = append(res, destroyResource{Type: "security_group_rule", ID: p.Rule.ID, Address: p.Rule.Port, Action: "keep", Note: note})
 			lines = append(lines, i18n.Tf("keep the rule for port %s in security group %s (%s)",
-				"оставить правило для порта %s в группе безопасности %s (%s)", label, p.Rule.SecurityGroupID, note))
+				"оставить правило для порта %s в группе безопасности %s (%s)", label, strconv.Quote(p.Rule.SecurityGroupID), note))
 			continue
 		}
 		deleting = true
 		r := destroyResource{Type: "security_group_rule", ID: p.Rule.ID, Address: p.Rule.Port, Action: "delete"}
 		line := i18n.Tf("delete the rule %s opening port %s in security group %s",
-			"удалить правило %s, которое открывает порт %s в группе безопасности %s", p.Rule.ID, label, p.Rule.SecurityGroupID)
+			"удалить правило %s, которое открывает порт %s в группе безопасности %s", strconv.Quote(p.Rule.ID), label, strconv.Quote(p.Rule.SecurityGroupID))
 		if p.RecordID == "" {
 			// Found by the VM's label (P6): opened for this VM from
 			// another folder, or kept by none.
@@ -441,7 +442,7 @@ func destroyPreview(rec *state.DeploymentRecord, sf *state.File, pending []strin
 		res = append(res, destroyResource{Type: "floating_ip", Name: m.Name, Action: "release_if_listed",
 			Note: i18n.T("requested with no answer from the cloud", "запрошен без ответа облака")})
 		lines = append(lines, i18n.Tf("release floating IP %s if the list shows it (requested %s with no answer from the cloud)",
-			"освободить floating IP %s, если он есть в списке (запрошен %s без ответа облака)", m.Name, m.RequestedAt.Local().Format("02.01.2006 15:04")))
+			"освободить floating IP %s, если он есть в списке (запрошен %s без ответа облака)", strconv.Quote(m.Name), m.RequestedAt.Local().Format("02.01.2006 15:04")))
 	}
 	ruleRes, ruleLines := rulePreview(sf, append([]string{rec.ID}, pending...), labeled)
 	res = append(res, ruleRes...)

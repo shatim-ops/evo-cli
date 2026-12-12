@@ -417,7 +417,7 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 		return nil, fmt.Errorf(i18n.T("check the name is free: list clusters: %w", "проверка, что имя свободно: список кластеров: %w"), err)
 	}
 	if id, st, ok := takenName(listed, name); ok {
-		return answered(nameTakenResult(i18n.T("Kubernetes cluster", "кластер Kubernetes"), name, id, st, "k8s_get cluster_id="+id)), nil
+		return answered(nameTakenResult(i18n.T("Kubernetes cluster", "кластер Kubernetes"), name, id, st, "k8s_get cluster_id="+quoteCloud(id))), nil
 	}
 	// The plan before the consent: the preview names the cluster that is
 	// made — the masters' flavor, version, zone, VIP subnet — and a plan
@@ -449,13 +449,16 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 			}
 			return lostCreate(ctx, "k8s_create", list, i18n.T("Kubernetes cluster", "кластер Kubernetes"), name, nil, "k8s_get cluster_id", err)
 		}
+		ruNote := fmt.Sprintf("Кластер %s создаётся (асинхронно, около 10 мин). ID кластера содержит небезопасные для команды символы, поэтому готовая команда не подставлена — найдите его через evo k8s list или в консоли Cloud.ru, дождитесь статуса running и затем получите kubeconfig.", quoteCloud(op.ResourceID))
+		if q, ok := shellQuoteCLI(op.ResourceID); ok {
+			ruNote = fmt.Sprintf("Кластер создаётся (асинхронно, около 10 мин). Проверяйте evo k8s get %[1]s, пока статус не станет running, затем — evo k8s kubeconfig %[1]s.", q)
+		}
 		out := map[string]any{
 			"status":       "creating",
 			"cluster_id":   op.ResourceID,
 			"operation_id": op.ID,
 			"name":         req.Name,
-			"note": i18n.T("Cluster is provisioning (async, about 10 min). Poll k8s_get with this cluster_id until status is running, then k8s_kubeconfig.",
-				fmt.Sprintf("Кластер создаётся (асинхронно, около 10 мин). Проверяйте evo k8s get %[1]s, пока статус не станет running, затем — evo k8s kubeconfig %[1]s.", op.ResourceID)),
+			"note":         i18n.T("Cluster is provisioning (async, about 10 min). Poll k8s_get with this cluster_id until status is running, then k8s_kubeconfig.", ruNote),
 		}
 		s.goingOn(ctx, out, "k8s_operation", op.ID, op.ResourceID, nil)
 		return toJSON(out), false
@@ -923,7 +926,7 @@ func (s *Registry) planK8sNodePoolScale(ctx context.Context, args map[string]any
 					details["platform_code"] = code
 				}
 				return errAnswer(clierrors.New(clierrors.CodeAPIError,
-					i18n.Tf("the scale of node pool %s failed: its operation %s ended with the error %s", "изменение числа узлов группы %s не удалось: операция %s завершилась ошибкой %s", id, op.ID, quoteCloud(fmt.Sprint(msg))),
+					i18n.Tf("the scale of node pool %s failed: its operation %s ended with the error %s", "изменение числа узлов группы %s не удалось: операция %s завершилась ошибкой %s", id, quoteCloud(op.ID), quoteCloud(fmt.Sprint(msg))),
 					i18n.T("k8s_nodepool_get shows the pool as it is now.", "Группу, как она есть сейчас, показывает evo k8s nodepool-get.")),
 					map[string]any{"nodepool_id": id, "operation_id": op.ID, "details": details}), true
 			}
@@ -932,7 +935,7 @@ func (s *Registry) planK8sNodePoolScale(ctx context.Context, args map[string]any
 				return toJSON(ans), false
 			}
 		}
-		ans["next"] = fmt.Sprintf("k8s_operation operation_id=%s shows when the scale ends", op.ID)
+		ans["next"] = fmt.Sprintf("k8s_operation operation_id=%s shows when the scale ends", quoteCloud(op.ID))
 		nextStep(ans, "k8s_operation", map[string]any{"operation_id": op.ID, "wait_seconds": opWaitMaxSeconds})
 		return toJSON(ans), false
 	}}, nil

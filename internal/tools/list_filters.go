@@ -918,9 +918,18 @@ func (r *Registry) condition(ctx context.Context, f listFilter, v any) (_ condit
 			c.want = nonEmpty(id, name)
 		}
 		c.cloud = id
-		c.shown = addrLabel(name, id)
+		c.shown = refLabel(name, id)
 	}
 	return c, "", nil
+}
+
+// refLabel is "name (id)", or whichever of the two is known, for structured
+// filter summaries in list answers.
+func refLabel(name, id string) string {
+	if name == "" || id == "" {
+		return name + id
+	}
+	return name + " (" + id + ")"
 }
 
 // stringList are the strings of a list argument.

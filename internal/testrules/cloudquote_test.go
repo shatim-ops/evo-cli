@@ -45,9 +45,7 @@ const stepKey = "step: "
 // leaves it in the same PR, a new place fails the test. The errors and
 // refusals closed in 1.9 (owner's decision 14.11, before rc.1). Closes by
 // 1.10.
-var unquotedCloudSteps = map[string]int{
-	"internal/tools/tools.go|Registry.provisionVM": 2,
-}
+var unquotedCloudSteps = map[string]int{}
 
 // unquotedCloudLocals are the places the detector found when it learned to
 // follow a status, a state or an id of the cloud through a local variable
@@ -74,77 +72,11 @@ var unquotedCloudLocalSteps = map[string]int{}
 // fixed by quoteCloud leaves it in the same PR. Closes by 1.10 (owner's
 // decision 17.11: the places of the detector made before the tag 1.9
 // close in 1.10).
-var unquotedCloudFlows = map[string]int{
-	"internal/billing/client.go|Client.consumptionError":          1,
-	"internal/cli/configure.go|chooseProject":                     1,
-	"internal/cli/project.go|resolveProjectArg":                   1,
-	"internal/deployplan/apply.go|finishApply":                    1,
-	"internal/engine/create_preview.go|flavorNotFound":            1,
-	"internal/engine/deploy.go|Engine.Deploy":                     1,
-	"internal/engine/deploy.go|Engine.awaitCreated":               5,
-	"internal/engine/deploy.go|Engine.provisionVM":                12,
-	"internal/engine/deploy.go|Engine.settledBootFIP":             1,
-	"internal/engine/deploy.go|Engine.waitBootFIP":                1,
-	"internal/engine/deploy.go|Engine.waitVMGone":                 1,
-	"internal/engine/destroy.go|Engine.Destroy":                   1,
-	"internal/engine/init.go|Engine.Init":                         2,
-	"internal/engine/maker.go|Engine.NotVisibleToThisKey":         1,
-	"internal/engine/maker.go|makerName":                          1,
-	"internal/engine/own_record.go|AdoptedVM":                     2,
-	"internal/engine/own_record.go|uncheckedRecord":               1,
-	"internal/engine/preview.go|rulePreview":                      3,
-	"internal/engine/vm_stopped.go|Engine.vmStopped":              3,
-	"internal/engine/vm_stopped.go|inTransit":                     2,
-	"internal/mk8s/addons.go|Client.CreateClusterAddon":           1,
-	"internal/stack/store.go|FindResourcefulJobs":                 1,
-	"internal/tools/delete_outcome.go|deleteRefusal":              3,
-	"internal/tools/intent.go|Registry.checkByID":                 1,
-	"internal/tools/intent_targets.go|groupTarget":                1,
-	"internal/tools/intent_targets.go|vmTarget":                   1,
-	"internal/tools/tools.go|Registry.planDestroyTargeted":        2,
-	"internal/tools/tools.go|Registry.provisionVM":                9,
-	"internal/tools/tools.go|destroyDeleting":                     1,
-	"internal/tools/tools.go|destroyTargetPreview":                3,
-	"internal/tools/tools.go|fipLeftAnswer":                       1,
-	"internal/tools/tools_backup.go|Registry.planBackupCreate":    2,
-	"internal/tools/tools_backup.go|Registry.planBackupRestore":   1,
-	"internal/tools/tools_ca.go|Registry.planCaStartStop":         1,
-	"internal/tools/tools_ca.go|caStartStopAnswer":                1,
-	"internal/tools/tools_certmanager.go|certNameTaken":           1,
-	"internal/tools/tools_deploy.go|Registry.applyDeployPlan":     9,
-	"internal/tools/tools_disk.go|Registry.listedVM":              1,
-	"internal/tools/tools_disk.go|diskAtLimit.Error":              1,
-	"internal/tools/tools_dns.go|Registry.dnsZoneLinked":          1,
-	"internal/tools/tools_k8s.go|Registry.planK8sCreate":          3,
-	"internal/tools/tools_k8s.go|Registry.planK8sNodePoolScale":   2,
-	"internal/tools/tools_kafka.go|Registry.planKafkaCreate":      1,
-	"internal/tools/tools_pg.go|Registry.planPgCreate":            1,
-	"internal/tools/tools_sg.go|Registry.planSGRuleDelete":        1,
-	"internal/tools/tools_sg_create.go|Registry.planSGRuleCreate": 2,
-	"internal/tools/tools_stack.go|Registry.advance":              5,
-	"internal/tools/tools_stack.go|Registry.stepRead":             1,
-	"internal/tools/tools_stack.go|stepMissing":                   1,
-	"internal/tools/tools_subnet.go|Registry.planSubnetCreate":    1,
-	"internal/tools/tools_vm.go|Registry.finishVMPower":           9,
-	"internal/tools/tools_vm.go|Registry.finishVMResize":          10,
-	"internal/tools/tools_vm.go|Registry.planVMPower":             5,
-	"internal/tools/tools_vm.go|Registry.planVMResize":            5,
-	"internal/tools/tools_vm.go|Registry.vmPowerRefused":          1,
-	"internal/tools/tools_vm.go|Registry.vmResizeRefused":         1,
-	"internal/tools/tools_vm.go|Registry.waitVM":                  1,
-	"internal/tools/tools_vm.go|Registry.waitVMDetail":            1,
-	"internal/tools/tools_vm_diagnose.go|vmDiagnosis":             5,
-	"internal/tools/tools_vm_diagnose.go|vmGroupsOnRows":          1,
-	"internal/tools/tools_vpc.go|Registry.planVpcCreate":          1,
-}
+var unquotedCloudFlows = map[string]int{}
 
 // unquotedCloudFlowSteps are the steps of progress of unquotedCloudFlows.
 // The list only shrinks. Closes by 1.10.
-var unquotedCloudFlowSteps = map[string]int{
-	"internal/engine/deploy.go|Engine.recoverFloatingIP": 1,
-	"internal/engine/deploy.go|Engine.releaseBootFIP":    1,
-	"internal/engine/init.go|Engine.Init":                2,
-}
+var unquotedCloudFlowSteps = map[string]int{}
 
 // evoOwnValues are the values the detector takes for the cloud's by the
 // name of their field, and that are evo's own or the person's: the id of

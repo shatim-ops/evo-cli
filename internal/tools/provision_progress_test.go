@@ -130,10 +130,10 @@ func provisionRunIn(t *testing.T, ctx context.Context, dir string, cloud *progre
 // имя, зона, IP и ssh. По-русски — те же этапы словами deploy.
 func TestProvisionProgress_StagesInOrder(t *testing.T) {
 	for lang, want := range map[string][]string{
-		i18n.EN: {"==> Creating VM web…\n", "    Floating IP 203.0.113.9 reserved\n", "    Request accepted: VM web, id vm-made\n",
+		i18n.EN: {"==> Creating VM web…\n", "    Floating IP 203.0.113.9 reserved\n", "    Request accepted: VM web, id \"vm-made\"\n",
 			"    waiting for the VM… 0s (creating)\n", "    VM web active (", "    Public IP: 203.0.113.9\n",
 			"    Opened ports 80,443 in the security group\n", "VM web is ready: zone z, IP 203.0.113.9, ", ". SSH: ssh user1@203.0.113.9\n"},
-		i18n.RU: {"==> Создаю ВМ web…\n", "    Зарезервирован floating IP 203.0.113.9\n", "    Запрос принят: ВМ web, id vm-made\n",
+		i18n.RU: {"==> Создаю ВМ web…\n", "    Зарезервирован floating IP 203.0.113.9\n", "    Запрос принят: ВМ web, id \"vm-made\"\n",
 			"    ожидание ВМ… 0с (creating)\n", "    ВМ web активна (", "    Внешний IP: 203.0.113.9\n",
 			"    Открыты порты 80,443 в группе безопасности\n", "ВМ web готова: зона z, IP 203.0.113.9, ", ". SSH: ssh user1@203.0.113.9\n"},
 	} {

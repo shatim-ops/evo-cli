@@ -107,7 +107,7 @@ var untrustedMarkerOnly = map[string]string{
 	"k8s_kubeconfig":       "kubeconfig: the configuration as Managed Kubernetes gives it (#1803), not the output of a workload",
 	"s3_ls":                "objects: the keys of a bucket as whoever wrote the objects named them (#1804), not the output of a workload",
 	"deploy_apply":         "vm_status, public_ip, floating_ip_id, ssh, note, existing_id: the state, the addresses and the VM the cloud gave the apply (#2463), not the output of a workload",
-	"stack_plan":           "unknown_fields, error: the names of the fields a manifest has and its type does not, the caller's text (D108); vm, s3: the image, the zone and the bucket the reads found (#2463) — not the output of a workload",
+	"stack_plan":           "unknown_fields, error: the names of the fields a manifest has and its type does not, the caller's text (D108); vm, s3: the image, the zone and the bucket the reads found (#2463); existing_jobs: prior jobs with cloud resource ids — not the output of a workload",
 	"ar_list":              "registries: the names of the project's registries, not the output of a workload",
 	"ar_get":               "the whole answer: the registry as its service has it, not the output of a workload",
 	"ar_delete":            "target, message: the name of the registry and the service's words of a refusal, not the output of a workload",

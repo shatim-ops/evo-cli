@@ -41,7 +41,8 @@ func vmTarget(tool string) func(ctx context.Context, r *Registry, args map[strin
 		if err != nil {
 			return "", "", err
 		}
-		return "", "vm_id=" + vm.ID, nil
+		_, target := intentResource(tool, map[string]any{"vm_id": vm.ID})
+		return "", target, nil
 	}
 }
 
@@ -85,7 +86,7 @@ func vmSettled(tool string) func(ctx context.Context, r *Registry, args map[stri
 // opened for it, so a refusal that sent nothing does not settle the record
 // of a cut call of the same arguments (R-101; «Риск · 1.9 (2)», check of
 // #1726).
-func groupTarget(arg string, valid func(args map[string]any) error) func(ctx context.Context, r *Registry, args map[string]any) (name, target string, err error) {
+func groupTarget(tool, arg string, valid func(args map[string]any) error) func(ctx context.Context, r *Registry, args map[string]any) (name, target string, err error) {
 	return func(ctx context.Context, r *Registry, args map[string]any) (string, string, error) {
 		ref := stringArg(args, arg)
 		if ref == "" {
@@ -102,7 +103,8 @@ func groupTarget(arg string, valid func(args map[string]any) error) func(ctx con
 		if err != nil {
 			return "", "", err
 		}
-		return "", arg + "=" + group.ID, nil
+		_, target := intentResource(tool, map[string]any{arg: group.ID})
+		return "", target, nil
 	}
 }
 

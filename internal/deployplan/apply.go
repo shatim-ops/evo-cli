@@ -491,7 +491,7 @@ func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *
 				ElapsedSec: int(clock.Since(start).Seconds()),
 			}, fmt.Errorf("VM %s was created, but deploy_apply was interrupted; it is still running — "+
 				"call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), "+
-				"check it with vm_get; whether to delete it instead (destroy) — ask the person: %w", vm.ID, ctx.Err())
+				"check it with vm_get; whether to delete it instead (destroy) — ask the person: %w", strconv.Quote(vm.ID), ctx.Err())
 	}
 
 	// --- Poll until running ---

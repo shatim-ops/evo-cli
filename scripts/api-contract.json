@@ -21,7 +21,6 @@
     "mk8s POST /v3/clusters/{clusterId}:getKubeConfig": "не создаёт: выдаёт kubeconfig существующего кластера — чтение по смыслу, метод POST",
     "containers POST /v2/containers/{name}:start": "не создаёт: запускает существующий контейнер",
     "containers POST /v2/containers/{name}:stop": "не создаёт: останавливает существующий контейнер",
-    "secretmanager POST /v2/version": "создаёт: новую версию существующего секрета (добавление версии) — безопасность; creates/impact не объявлены — бэклог процесса, 1.9",
     "certificatemanager POST /v1/certificate/{certificateId}:renew": "не создаёт: продлевает существующий сертификат",
     "iam POST /api/v1/auth/token": "не создаёт: обмен ключа доступа на токен IAM",
     "oidc POST /auth/system/openid/token": "не создаёт: обмен ключа сервисного аккаунта на JWT для kube-apiserver (и кода входа на токены человека — evo login)"
@@ -353,7 +352,7 @@
         {"method": "GET", "path": "/v2/secret/{path}", "code": "internal/secret/client.go:137", "query": ["projectId"], "reads": ["secret.id", "secret.path"]},
         {"method": "POST", "path": "/v2/secret", "code": "internal/secret/client.go:157", "creates": ["secret_create"], "impact": {"payload": "безопасность", "kmsKeyId": "безопасность"}, "query": ["projectId"], "body": ["projectId", "path", "payload", "description", "kmsKeyId"], "reads": ["secret.id"],
          "accepted": {"query-unknown:projectId": "do() добавляет projectId ко всем запросам"}},
-        {"method": "POST", "path": "/v2/version", "code": "internal/secret/client.go:171", "query": ["projectId"], "body": ["projectId", "path", "payload"], "reads": ["version.id"],
+        {"method": "POST", "path": "/v2/version", "code": "internal/secret/client.go:171", "creates": ["secret_add_version"], "impact": {"payload": "безопасность"}, "query": ["projectId"], "body": ["projectId", "path", "payload"], "reads": ["version.id"],
          "accepted": {"query-unknown:projectId": "см. POST /v2/secret"}},
         {"method": "GET", "path": "/v2/version/{path}", "code": "internal/secret/client.go:190", "query": ["projectId", "version"], "reads": ["payload"]},
         {"method": "DELETE", "path": "/v2/secret/{path}", "code": "internal/secret/client.go:212", "query": ["projectId", "force"]}

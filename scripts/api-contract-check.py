@@ -215,6 +215,138 @@ def variants(s):
     return [s]
 
 
+def _expand_variants(s, depth=0):
+    """Expand oneOf/anyOf/allOf of schema s into concrete schema branches."""
+    if not isinstance(s, dict) or depth > 12 or s.get("x-recursive"):
+        return []
+    if s.get("oneOf") or s.get("anyOf"):
+        alts = s.get("oneOf") or s.get("anyOf")
+        out = []
+        for a in alts:
+            sub = _expand_variants(a, depth + 1)
+            if not sub:
+                return []
+            for b in sub:
+                if s.get("nullable") is True:
+                    b = {**b, "nullable": True}
+                out.append(b)
+        return out
+    if s.get("allOf"):
+        base = {k: v for k, v in s.items() if k != "allOf"}
+        branches = [base]
+        for part in s["allOf"]:
+            part_variants = _expand_variants(part, depth + 1)
+            if not part_variants:
+                return []
+            next_branches = []
+            for b in branches:
+                for pv in part_variants:
+                    merged = {**b}
+                    for k, v in pv.items():
+                        if k in ("properties", "required", "allOf"):
+                            continue
+                        if k == "type" and b.get("type") is not None and v is not None and b.get("type") != v:
+                            merged["type"] = "__conflict__"
+                        else:
+                            merged[k] = v
+                    merged["properties"] = {**(b.get("properties") or {}), **(pv.get("properties") or {})}
+                    if b.get("nullable") is True or pv.get("nullable") is True:
+                        merged["nullable"] = True
+                    next_branches.append(merged)
+            branches = next_branches
+        return branches
+    return [s]
+
+
+def _is_nullable(schema):
+    if not isinstance(schema, dict):
+        return True
+    if schema.get("nullable") is True:
+        return True
+    t = schema.get("type")
+    if isinstance(t, list) and "null" in t:
+        return True
+    return False
+
+
+def integer_id_schema(schema):
+    """Whether every concrete branch of schema is a non-null integer, matching
+    receipt.Number(...) (e.g. Secret Manager v2AddVersionResponse.version.id)."""
+    branches = _expand_variants(schema)
+    if not branches:
+        return False
+    for br in branches:
+        if _is_nullable(br):
+            return False
+        t = br.get("type")
+        if isinstance(t, list):
+            if not t or any(x != "integer" for x in t):
+                return False
+        elif t != "integer":
+            return False
+    return True
+
+
+def walk_all(schema, dotted):
+    """Follow `a.b[].c` through every oneOf/anyOf/allOf branch of schema.
+    Returns all concrete leaf schemas if every branch reaches a non-null leaf,
+    or None if any branch is nullable or misses a segment."""
+    if not isinstance(schema, dict):
+        return None
+    segs = dotted.split(".")
+
+    def step(cur, idx, depth=0):
+        if depth > 12:
+            return None
+        branches = _expand_variants(cur)
+        if not branches:
+            return None
+        leaves = []
+        for br in branches:
+            if _is_nullable(br):
+                return None
+            if idx == 0 and br.get("type") == "array" and not segs[0].startswith("[]"):
+                sub = br.get("items")
+                if not isinstance(sub, dict):
+                    return None
+                got = step(sub, 0, depth + 1)
+                if got is None:
+                    return None
+                leaves.extend(got)
+                continue
+            if idx == len(segs):
+                leaves.append(br)
+                continue
+            seg = segs[idx]
+            is_list = seg.endswith("[]")
+            name = seg[:-2] if is_list else seg
+            sub = br
+            if name:
+                props, _, _ = merge_schema(br)
+                if name not in props:
+                    return None
+                sub = props[name]
+            if is_list:
+                sub_branches = _expand_variants(sub)
+                if not sub_branches:
+                    return None
+                for sb in sub_branches:
+                    if _is_nullable(sb) or (sb.get("type") != "array" and "items" not in sb):
+                        return None
+                    got = step(sb.get("items") or {}, idx + 1, depth + 1)
+                    if got is None:
+                        return None
+                    leaves.extend(got)
+            else:
+                got = step(sub, idx + 1, depth + 1)
+                if got is None:
+                    return None
+                leaves.extend(got)
+        return leaves
+
+    return step(schema, 0)
+
+
 def walk(schema, dotted):
     """Follow `a.b[].c` through a schema; return the leaf schema or None.
 
@@ -545,7 +677,14 @@ def check_request(spec, req):
         ss = success_schema(op)
         fields = set(schema_fields(ss)) if ss else set()
         top = {f for f in fields if "." not in f and "[" not in f}
-        named = "id" in top or (len(top) == 1 and next(iter(top)) + ".id" in fields)
+        leaf = path.rstrip("/").rsplit("/", 1)[-1]
+        leaf_id = leaf + ".id"
+        leaf_schemas = walk_all(ss, leaf_id) if leaf in top and leaf_id in fields and leaf_id in (req.get("reads") or []) else None
+        named = (
+            "id" in top
+            or (len(top) == 1 and next(iter(top)) + ".id" in fields)
+            or (bool(leaf_schemas) and all(integer_id_schema(s) for s in leaf_schemas))
+        )
         if re.search(r"/\{[^}]+\}/action$", path):
             add("error", "create-answer-no-id",
                 "создание — действие над другим ресурсом: ответ называет его, а не созданное; повтор принятого запроса, "
