@@ -71,8 +71,8 @@ PostgreSQL, Kafka, Redis, S3, секреты, сертификаты, Artifact R
 
 Изменяющий инструмент (создаёт платный ресурс или удаляет данные) без
 `confirmed=true` ничего не делает и возвращает `status: "confirmation_required"`.
-Такой ответ бывает двух видов — клиент должен смотреть на `approval` и наличие
-превью, а не запрашивать согласие по одному только `status`:
+Такой ответ бывает нескольких видов — клиент должен смотреть на `approval` и
+наличие превью, а не запрашивать согласие по одному только `status`:
 
 1. **Обычное превью (можно запросить согласие человека).** Инструмент возвращает
    поля превью (что будет создано или удалено — у каждого инструмента свои),
@@ -83,27 +83,39 @@ PostgreSQL, Kafka, Redis, S3, секреты, сертификаты, Artifact R
 {"status": "confirmation_required", "message": "deploy creates a billable VM with a public floating IP …", "approval": "Stop here. Show this preview to the user and ask for explicit approval. Call again with confirmed=true only after the user approved …", "will_deploy": {…}}
 ```
 
-2. **Ожидание после прерванного создания или незавершённой проверки (согласие
+2. **Ожидание в окне видимости или при незавершённой проверке (согласие
    запрашивать рано).** После обрыва создания сетевого ресурса (в течение
    временного окна видимости облака, см. раздел «Повтор создания сетевого ресурса»
-   ниже), при идущей операции (`going_on`) или при недоступном / неполном чтении
-   списка ответ приходит **без превью** и **без `retry_confirmation`** — с
-   `interrupted.read_tool` и, пока окно не истекло, с `interrupted.wait_seconds`
-   (в том числе на вызов без `confirmed=true`). В этом случае `approval` прямо
-   предписывает подождать и **не запрашивать согласие человека** до полной
-   проверки списка:
+   ниже) или при недоступном / неполном чтении списка ответ приходит **без превью**
+   и **без `retry_confirmation`** — с `interrupted.read_tool` и, пока окно не
+   истекло, с `interrupted.wait_seconds` (в том числе на вызов без `confirmed=true`).
+   В этом случае `approval` прямо предписывает подождать и **не запрашивать
+   согласие человека** до полной проверки списка:
 
 ```json
 {"status": "confirmation_required", "reason": "CONFIRMATION_REQUIRED", "message": "An earlier request may have been accepted and its result may not be listed yet. The cloud visibility window has not elapsed yet: wait 60 s and check snat_list before requesting a new confirmation.", "interrupted": {"read_tool": "snat_list", "wait_seconds": 60}, "approval": "Stop here. Do not retry the write and do not request user approval yet: no preview or retry confirmation has been issued. Wait for the visibility window or ongoing operation to finish, or restore read access and re-check the listed read_tool first. Only after a complete check returns a preview (and retry_confirmation when required) may you present it to the user and request explicit approval."}
 ```
 
+3. **Идущая операция (`going_on`, согласие запрашивать рано).** Когда предыдущий
+   вызов для того же ресурса ещё выполняется, ответ также приходит **без превью**,
+   **без `retry_confirmation`** и **без поля `interrupted`** — с полем `going_on`
+   и тем же запретом в `approval` повторять запись или запрашивать согласие
+   человека до появления превью. В зависимости от обработчика `going_on` имеет
+   одну из двух форм:
+   - булеву форму `{"going_on": true}` (без `interrupted` и без имени инструмента
+     чтения — когда активный или удержанный вызов обнаружен проверкой повтора);
+   - объектную форму `{"going_on": {"calls": 1, "read": "<read_tool>"}}` с числом
+     активных вызовов и именем инструмента проверки в `going_on.read` (а не в
+     `interrupted.read_tool`).
+
 Поле `status` одинаково у всех инструментов; `message` описывает действие или
 причину остановки и не говорит, как дать согласие — инструкцию агенту сервер
 добавляет в поле `approval` (для обычного превью — показать превью и запросить
-согласие, для ожидания в окне видимости или при неполной проверке — сначала
-дождаться и проверить список через `interrupted.read_tool`). (До v1.2 `message`
-заканчивался ещё и фразой «call again with confirmed=true»; CLI показывает тот
-же `message` и вместо неё подсказывает `--yes`.)
+согласие, для ожидания в окне видимости, неполной проверки или идущей операции
+`going_on` — сначала дождаться и проверить состояние ресурса, не запрашивая
+согласие до появления превью). (До v1.2 `message` заканчивался ещё и фразой
+«call again with confirmed=true»; CLI показывает тот же `message` и вместо неё
+подсказывает `--yes`.)
 
 Агент должен показать превью человеку и, получив согласие, вызвать тот же
 инструмент с теми же аргументами и `"confirmed": true`; для команд с

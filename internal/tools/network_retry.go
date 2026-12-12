@@ -226,7 +226,7 @@ func writeFileAtomicInRoot(dir *os.Root, name string, data []byte) error {
 		return err
 	}
 	tmpName := "." + name + "." + hex.EncodeToString(suffix[:]) + ".tmp"
-	f, err := dir.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := config.CreatePrivateFileInRoot(dir, tmpName)
 	if err != nil {
 		return err
 	}

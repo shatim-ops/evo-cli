@@ -78,3 +78,61 @@ func TestCountOpenFDs_TracksOpenDescriptor(t *testing.T) {
 		t.Fatalf("countOpenFDs did not return to baseline after close: ok=%v before=%d after=%d", ok, before, after)
 	}
 }
+
+func TestOpenPrivateSubdir_NarrowsExistingPermissiveDirOnUnix(t *testing.T) {
+	root := t.TempDir()
+	intentsDir := Dir(root)
+	visDir := filepath.Join(intentsDir, "visibility")
+	if err := os.MkdirAll(visDir, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{filepath.Dir(intentsDir), intentsDir, visDir} {
+		if err := os.Chmod(d, 0o775); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Lstat(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0o775 {
+			t.Fatalf("%s mode before = %04o, want 0775", d, got)
+		}
+	}
+
+	intentsRoot, err := OpenIntentsRoot(intentsDir)
+	if err != nil {
+		t.Fatalf("OpenIntentsRoot: %v", err)
+	}
+	defer intentsRoot.Close()
+
+	visRoot, err := OpenPrivateSubdir(intentsRoot, visDir, "visibility")
+	if err != nil {
+		t.Fatalf("OpenPrivateSubdir(0775): %v", err)
+	}
+	_ = visRoot.Close()
+
+	for _, d := range []string{filepath.Dir(intentsDir), intentsDir, visDir} {
+		info, err := os.Lstat(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0o700 {
+			t.Fatalf("%s mode after = %04o, want 0700", d, got)
+		}
+		verifyPrivateDirProtection(t, d)
+	}
+
+	// Re-opening an already-0700 directory succeeds and keeps 0700.
+	visRoot2, err := OpenPrivateSubdir(intentsRoot, visDir, "visibility")
+	if err != nil {
+		t.Fatalf("OpenPrivateSubdir(0700 repeat): %v", err)
+	}
+	_ = visRoot2.Close()
+	info, err := os.Lstat(visDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o700 {
+		t.Fatalf("%s mode after repeat = %04o, want 0700", visDir, got)
+	}
+}

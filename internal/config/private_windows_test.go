@@ -5,6 +5,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -171,5 +172,66 @@ func TestWindowsReadCredentialsWarnsOnForeignACL(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("нет предупреждения об ACL credentials.yaml: %q", cfg.Warnings)
+	}
+}
+
+func TestWindowsCreatePrivateFileInRootProtectsDACLInPermissiveDir(t *testing.T) {
+	dir := t.TempDir()
+	sd, err := windows.SecurityDescriptorFromString("D:(A;OICI;FA;;;WD)(A;OICI;FA;;;BU)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.UNPROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(ForeignAccess(dir, true)) == 0 {
+		t.Fatalf("expected permissive DACL on %s", dir)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	f, err := CreatePrivateFileInRoot(root, "receipt.tmp")
+	if err != nil {
+		t.Fatalf("CreatePrivateFileInRoot: %v", err)
+	}
+	if _, err := f.Write([]byte(`{"ok":true}`)); err != nil {
+		_ = f.Close()
+		t.Fatalf("Write: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	filePath := filepath.Join(dir, "receipt.tmp")
+	checkPrivateDACL(t, filePath)
+	if who := ForeignAccess(filePath, false); len(who) != 0 {
+		t.Errorf("ForeignAccess(%s) = %v, want empty", filePath, who)
+	}
+	if warn := PrivateFileWarning(filePath); warn != "" {
+		t.Errorf("PrivateFileWarning(%s) = %q, want empty", filePath, warn)
+	}
+
+	if dup, err := CreatePrivateFileInRoot(root, "receipt.tmp"); !errors.Is(err, os.ErrExist) {
+		if dup != nil {
+			_ = dup.Close()
+		}
+		t.Errorf("duplicate CreatePrivateFileInRoot err = %v, want os.ErrExist", err)
+	}
+	for _, bad := range []string{"", ".", "..", `..\escape`, `sub\file`, "a/b", "file:ads"} {
+		if f, err := CreatePrivateFileInRoot(root, bad); !errors.Is(err, os.ErrInvalid) {
+			if f != nil {
+				_ = f.Close()
+			}
+			t.Errorf("CreatePrivateFileInRoot(%q) err = %v, want os.ErrInvalid", bad, err)
+		}
 	}
 }

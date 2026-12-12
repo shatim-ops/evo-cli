@@ -213,7 +213,7 @@ func TestD119_NetworkCreateHelpENUsesYesAndDescribesVisibilityWindow(t *testing.
 			if strings.Contains(stdout, "confirmed=true") {
 				t.Errorf("ru %v: CLI help must not mention MCP confirmed=true:\n%s", args, stdout)
 			}
-			for _, want := range []string{"--yes", "кодом 3"} {
+			for _, want := range []string{"--yes", "окно видимости", "тайм-аута", "без вопроса", "кодом 3"} {
 				if !strings.Contains(stdout, want) {
 					t.Errorf("ru %v: CLI help missing %q:\n%s", args, want, stdout)
 				}

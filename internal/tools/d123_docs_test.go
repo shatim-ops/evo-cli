@@ -187,11 +187,17 @@ func TestD123_MCPConfirmSectionDistinguishesPreviewAndVisibilityWait(t *testing.
 		"interrupted.read_tool",
 		"без превью",
 		"без `retry_confirmation`",
+		"без поля `interrupted`",
+		`{"going_on": true}`,
+		"going_on.read",
 		"не запрашивать согласие человека",
 	} {
 		if !strings.Contains(normalized, want) {
 			t.Errorf("docs/mcp.md \"## Подтверждения\" missing %q", want)
 		}
+	}
+	if strings.Contains(normalized, "при идущей операции (`going_on`) или при недоступном") {
+		t.Errorf("docs/mcp.md \"## Подтверждения\" must not conflate going_on with interrupted.read_tool")
 	}
 	if strings.Contains(normalized, "одну и ту же для всех инструментов инструкцию агенту: показать превью") {
 		t.Errorf("docs/mcp.md \"## Подтверждения\" still claims every confirmation_required asks to show a preview")

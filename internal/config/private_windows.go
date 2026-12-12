@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -98,7 +99,7 @@ func accountName(sid *windows.SID) string {
 	return acc
 }
 
-func privateAttributes(dir bool) (*windows.SecurityAttributes, error) {
+func privateSecurityDescriptor(dir bool) (*windows.SECURITY_DESCRIPTOR, error) {
 	sddl, err := privateSDDL(dir)
 	if err != nil {
 		return nil, err
@@ -107,9 +108,81 @@ func privateAttributes(dir bool) (*windows.SecurityAttributes, error) {
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("security descriptor: %w", "дескриптор безопасности: %w"), err)
 	}
+	return sd, nil
+}
+
+func privateAttributes(dir bool) (*windows.SecurityAttributes, error) {
+	sd, err := privateSecurityDescriptor(dir)
+	if err != nil {
+		return nil, err
+	}
 	sa := &windows.SecurityAttributes{SecurityDescriptor: sd}
 	sa.Length = uint32(unsafe.Sizeof(*sa))
 	return sa, nil
+}
+
+// CreatePrivateFileInRoot exclusively creates a new regular file named name
+// directly inside root with a protected owner-only DACL at creation time,
+// anchored to root's directory handle and without following symlinks or
+// reparse points.
+func CreatePrivateFileInRoot(root *os.Root, name string) (*os.File, error) {
+	if root == nil || name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:?`) || !filepath.IsLocal(name) {
+		return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrInvalid}
+	}
+	sd, err := privateSecurityDescriptor(false)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: name, Err: err}
+	}
+	ntName, err := windows.NewNTUnicodeString(name)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: name, Err: err}
+	}
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dirFile.Close()
+	raw, err := dirFile.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	var (
+		handle    windows.Handle
+		createErr error
+	)
+	if err := raw.Control(func(fd uintptr) {
+		attrs := windows.OBJECT_ATTRIBUTES{
+			RootDirectory:      windows.Handle(fd),
+			ObjectName:         ntName,
+			Attributes:         windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE,
+			SecurityDescriptor: sd,
+		}
+		attrs.Length = uint32(unsafe.Sizeof(attrs))
+		createErr = windows.NtCreateFile(
+			&handle,
+			windows.FILE_GENERIC_WRITE|windows.STANDARD_RIGHTS_READ|windows.FILE_READ_ATTRIBUTES|windows.FILE_READ_EA|windows.SYNCHRONIZE,
+			&attrs,
+			&windows.IO_STATUS_BLOCK{},
+			nil,
+			windows.FILE_ATTRIBUTE_NORMAL,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+			windows.FILE_CREATE,
+			windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_NON_DIRECTORY_FILE|windows.FILE_SYNCHRONOUS_IO_NONALERT,
+			0,
+			0,
+		)
+		runtime.KeepAlive(sd)
+		runtime.KeepAlive(ntName)
+	}); err != nil {
+		return nil, err
+	}
+	if createErr != nil {
+		if status, ok := createErr.(windows.NTStatus); ok {
+			createErr = status.Errno()
+		}
+		return nil, &os.PathError{Op: "open", Path: name, Err: createErr}
+	}
+	return os.NewFile(uintptr(handle), name), nil
 }
 
 // MkdirPrivate is os.MkdirAll(dir, 0o700): every directory it creates gets
@@ -194,6 +267,15 @@ func RestrictToOwner(path string, dir bool) error {
 	}
 	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
+}
+
+// RestrictDirRootToOwner enforces owner-only protection on the already-opened
+// directory root.
+func RestrictDirRootToOwner(root *os.Root, fullPath string) error {
+	if root == nil {
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: os.ErrInvalid}
+	}
+	return RestrictToOwner(fullPath, true)
 }
 
 // ForeignAccess lists who besides the current user, SYSTEM and

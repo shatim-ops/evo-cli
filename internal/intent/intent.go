@@ -666,7 +666,7 @@ func writeInRoot(root *os.Root, in Intent) error {
 	}
 	name := in.ID + ".json"
 	tmpName := "." + name + "." + hex.EncodeToString(suffix[:]) + ".tmp"
-	f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := config.CreatePrivateFileInRoot(root, tmpName)
 	if err != nil {
 		return err
 	}

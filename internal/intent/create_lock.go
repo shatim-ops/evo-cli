@@ -47,6 +47,10 @@ func OpenPrivateSubdir(parent *os.Root, fullPath, name string) (*os.Root, error)
 		_ = sub.Close()
 		return nil, err
 	}
+	if err := config.RestrictDirRootToOwner(sub, fullPath); err != nil {
+		_ = sub.Close()
+		return nil, err
+	}
 	return sub, nil
 }
 
