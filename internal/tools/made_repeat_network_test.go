@@ -372,7 +372,7 @@ func TestNetworkReceiptsRequireTheOriginalAccessKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := intent.Intent{Tool: "snat_create", Name: "evo-n", Target: "availability_zone_id=" + receiptZone, ProjectID: eng.Config.ProjectID, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng)}
-	if other.rememberMade(rec, `{"status":"created","nat_gateway":{"id":"other"}}`, eng) {
+	if other.rememberMade(rec, nil, `{"status":"created","nat_gateway":{"id":"other"}}`, eng) {
 		t.Fatal("another key replaced the receipt")
 	}
 	after, err := os.ReadFile(files[0])

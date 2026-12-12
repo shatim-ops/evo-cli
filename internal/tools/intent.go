@@ -26,6 +26,10 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
+type madeCreateScopeKey struct{}
+
+var madePublishLockTimeout = engine.PreviewLookupTimeout
+
 // beginIntent writes the intent of a consented call before it goes to the
 // cloud, at the one gate of consent (D35): a process cut between the
 // consent and the cloud's answer leaves it, and the next run names it
@@ -105,6 +109,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		own.open, own.hasOpen = rec, true
 	}
 	forgetPending(ctx)
+	madeScope, _ := ctx.Value(madeCreateScopeKey{}).(string)
 	return func(answer string) {
 		// Whatever the end does to the record, the call reads the
 		// directory anew after it.
@@ -181,11 +186,36 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		}
 		// A create the platform took whose operation goes on: the same
 		// call again reads it (rememberMade, repeatOfMade); a delete that
-		// answers its resource gone ends it (forgetMadeOf).
-		if !r.rememberMade(rec, answer, eng) && networkCreate(name) {
-			rec.Sent = rec.Sent || callSent(ctx)
-			intent.End(rec, out)
-			return
+		// answers its resource gone ends it (forgetMadeOf). When madeScope is
+		// set, serialize made/ publication and intent retirement under the
+		// shared target lock; if acquiring that lock fails, never publish made/
+		// unlocked — keep the sent intent with the accepted identifiers so
+		// repeats never send a second create.
+		if id, _, nextArgs, goesOn := madeGoesOn(name, answer); goesOn {
+			var publishLock *os.File
+			var lockErr error
+			if madeScope != "" {
+				lockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), madePublishLockTimeout)
+				publishLock, lockErr = intent.LockCreate(lockCtx, dir, madeScope)
+				cancel()
+				if publishLock != nil {
+					defer publishLock.Close()
+				}
+			}
+			published := lockErr == nil && r.rememberMade(rec, args, answer, eng)
+			if !published && (networkCreate(name) || rec.Key != nil || madeScope != "") {
+				rec.Sent = true
+				rec.AcceptedID = firstNonEmptyStr(rec.AcceptedID, id, out.ResourceID)
+				rec.AcceptedOperation = firstNonEmptyStr(rec.AcceptedOperation, strings.TrimSpace(stringArg(nextArgs, "operation_id")), answerOperationID(answer), out.OperationID)
+				if rec.AcceptedOperation != "" && len(rec.OperationMAC) == 0 && eng != nil {
+					if rec.KeyFingerprint == "" {
+						rec.KeyFingerprint = makerFingerprint(eng)
+					}
+					rec.OperationMAC = networkReceipt(rec).operationMAC(eng)
+				}
+				intent.End(rec, out)
+				return
+			}
 		}
 		forgetDeletedMade(root, name, args, answer, r.sameRecordProject(rec.ProjectID))
 		intent.Close(rec, out)
@@ -1558,15 +1588,25 @@ func readSkipOf(k *ownerKind, key *state.Maker, fingerprint string, eng *engine.
 // checkByList settles a create by its recorded VM ID or a unique name
 // in the declared list. A delete is settled when its target is absent.
 func (r *Registry) checkByList(ctx context.Context, in intent.Intent, active string) (found string, settled bool, listedID string) {
-	return r.checkListedResource(ctx, in, active, "")
+	found, settled, listedID, _ = r.checkListedResourceStatus(ctx, in, active, "")
+	return found, settled, listedID
+}
+
+func (r *Registry) checkByListWithStatus(ctx context.Context, in intent.Intent, active string) (found string, settled bool, listedID, listedStatus string) {
+	return r.checkListedResourceStatus(ctx, in, active, "")
 }
 
 func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID string) {
+	found, settled, listedID, _ = r.checkListedResourceStatus(ctx, in, active, recordedVMID)
+	return found, settled, listedID
+}
+
+func (r *Registry) checkListedResourceStatus(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID, listedStatus string) {
 	// The list is the active project's: an intent of another one is not
 	// read in it — a target of a delete there is «not listed» here
 	// whatever happened to it («Риск», conclusion 47; the lesson of L3).
 	if in.ProjectID != "" && active != "" && in.ProjectID != active {
-		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, ""
+		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, "", ""
 	}
 	if observe := everySendIsAChange[in.Tool].observe; observe != nil {
 		if active != "" {
@@ -1575,10 +1615,11 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 		row, _ := observe(ctx, r, in)
 		id := stringArg(row, "id")
 		if id == "" || in.AcceptedID != "" && id != in.AcceptedID || recordedVMID != "" && id != recordedVMID {
-			return "", false, ""
+			return "", false, "", ""
 		}
 		list := decls[in.Tool].Created.list
-		return i18n.Tf("%s lists the resource with ID %s.", "%s показывает ресурс с ID %s.", list, quoteCloud(id)), true, id
+		st := firstNonEmptyStr(stringArg(row, "status"), stringArg(row, "state"))
+		return i18n.Tf("%s lists the resource with ID %s.", "%s показывает ресурс с ID %s.", list, quoteCloud(id)), true, id, st
 	}
 	c, isCreate := createdOf(in.Tool)
 	if isCreate && c.list == "" && listsCreatedVM(in.Tool) {
@@ -1605,7 +1646,7 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	// create inside it names the parent as its target.
 	inParent := isCreate && len(c.listArgs) == 1 && c.listArgs[0] == parentArg && targetID != ""
 	if c.list == "" || c.field == "" || (len(c.listArgs) > 0 && !inParent) || !ok || h == nil || (isCreate && in.Name == "" && recordedVMID == "") || (!isCreate && !isDelete) {
-		return "", false, ""
+		return "", false, "", ""
 	}
 	listArgs := map[string]any{}
 	if inParent {
@@ -1614,16 +1655,20 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	if props, _ := t.InputSchema["properties"].(map[string]any); props["project_id"] != nil && in.ProjectID != "" {
 		listArgs["project_id"] = in.ProjectID
 	}
+	for k, v := range listedCheckArgs(in.Tool) {
+		listArgs[k] = v
+	}
 	text, isErr := h(ctx, listArgs)
 	var m map[string]any
 	if isErr || json.Unmarshal([]byte(text), &m) != nil {
-		return "", false, ""
+		return "", false, "", ""
 	}
 	items, _ := m[c.field].([]any)
 	// Count matching rows even for lists that omit IDs, such as PostgreSQL users.
 	matches := 0
 	listed := ""
 	listedName := in.Name
+	matchedStatus := ""
 	var ids []string
 	wantedID := recordedVMID
 	if !isCreate {
@@ -1631,19 +1676,24 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	}
 	for _, it := range items {
 		o, _ := it.(map[string]any)
+		if !listedRowMatchesTool(in.Tool, o) {
+			continue
+		}
 		id, _ := o["id"].(string)
 		name, _ := o["name"].(string)
-		if isCreate && statusGone(firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))) {
+		st := firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))
+		if isCreate && statusGone(st) {
 			continue
 		}
 		if !isCreate || wantedID != "" {
 			if id == wantedID {
-				matches, listed, listedName = 1, id, name
+				matches, listed, listedName, matchedStatus = 1, id, name, st
 				break
 			}
 		} else if name == in.Name {
 			matches++
 			listed = id
+			matchedStatus = st
 			if id != "" {
 				ids = append(ids, quoteCloud(id))
 			}
@@ -1662,18 +1712,18 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 		if len(ids) != 0 {
 			detail += i18n.T(" Matching IDs: ", " ID совпадений: ") + strings.Join(ids, ", ")
 		}
-		return detail, false, ""
+		return detail, false, "", ""
 	case isCreate && matches == 1 && (listed != "" || c.arg != "") && (wantedID == "" || listed == wantedID):
-		return i18n.Tf("%s lists %s%s: the create took effect; the record is closed", "%s показывает %s%s: создание прошло; запись закрыта", c.list, quoteCloud(listedName), idPart(listed)), true, listed
+		return i18n.Tf("%s lists %s%s: the create took effect; the record is closed", "%s показывает %s%s: создание прошло; запись закрыта", c.list, quoteCloud(listedName), idPart(listed)), true, listed, matchedStatus
 	case recordedVMID != "":
 		return i18n.Tf("no VM in the list has the recorded ID %s. The record remains open.",
-			"в списке нет ВМ с сохранённым ID %s. Запись остаётся открытой.", quoteCloud(recordedVMID)), false, ""
+			"в списке нет ВМ с сохранённым ID %s. Запись остаётся открытой.", quoteCloud(recordedVMID)), false, "", ""
 	case isCreate:
-		return i18n.Tf("%s has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s", "в %s пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", c.list, quoteCloud(in.Name), quoteCloud(in.Tool)), false, ""
+		return i18n.Tf("%s has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s", "в %s пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", c.list, quoteCloud(in.Name), quoteCloud(in.Tool)), false, "", ""
 	case matches == 0:
-		return i18n.Tf("%s no longer lists %s: the delete took effect; the record is closed", "%s больше не показывает %s: удаление прошло; запись закрыта", c.list, quoteCloud(targetID)), true, ""
+		return i18n.Tf("%s no longer lists %s: the delete took effect; the record is closed", "%s больше не показывает %s: удаление прошло; запись закрыта", c.list, quoteCloud(targetID)), true, "", ""
 	}
-	return i18n.Tf("%s still lists %s: the delete did not take effect (yet) — run doctor again, or the same %s", "%s ещё показывает %s: удаление не прошло (или идёт) — повторите doctor или тот же %s", c.list, quoteCloud(targetID), quoteCloud(in.Tool)), false, ""
+	return i18n.Tf("%s still lists %s: the delete did not take effect (yet) — run doctor again, or the same %s", "%s ещё показывает %s: удаление не прошло (или идёт) — повторите doctor или тот же %s", c.list, quoteCloud(targetID), quoteCloud(in.Tool)), false, "", ""
 }
 
 // listToolOf is the read that names what tool may have made: <service>_list

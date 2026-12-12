@@ -18,6 +18,7 @@
 package intent
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -524,9 +525,32 @@ func Records(dir string, admit func(string) bool) []Intent {
 	return out
 }
 
+// maxIntentFileBytes bounds a single intent receipt file read from disk so a
+// large or corrupted file cannot exhaust memory.
+const maxIntentFileBytes = 64 * 1024
+
 // ReadRecords distinguishes a missing journal from one whose entries cannot
 // be enumerated or read. Reservations must know which earlier sends are present.
 func ReadRecords(dir string, admit func(string) bool) ([]Intent, error) {
+	return readRecords(nil, dir, admit)
+}
+
+// ReadRecordsContext is ReadRecords with context cancellation checked before
+// opening the directory and between entries.
+func ReadRecordsContext(ctx context.Context, dir string, admit func(string) bool) ([]Intent, error) {
+	var check func() error
+	if ctx != nil {
+		check = ctx.Err
+	}
+	return readRecords(check, dir, admit)
+}
+
+func readRecords(check func() error, dir string, admit func(string) bool) ([]Intent, error) {
+	if check != nil {
+		if err := check(); err != nil {
+			return nil, err
+		}
+	}
 	journal, err := os.OpenRoot(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -535,11 +559,16 @@ func ReadRecords(dir string, admit func(string) bool) ([]Intent, error) {
 		return nil, err
 	}
 	defer journal.Close()
+	if check != nil {
+		if err := check(); err != nil {
+			return nil, err
+		}
+	}
 	entries, err := fs.ReadDir(journal.FS(), ".")
 	if err != nil {
 		return nil, err
 	}
-	out, _, err := scanEntries(dir, entries, admit, nil)
+	out, _, err := scanEntriesCheck(check, dir, entries, admit, nil)
 	sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
 	return out, err
 }
@@ -576,7 +605,16 @@ func scan(dir string, admit func(string) bool, match func(Intent) bool) (out []I
 }
 
 func scanEntries(dir string, entries []os.DirEntry, admit func(string) bool, match func(Intent) bool) (out []Intent, foreign []string, readErr error) {
+	return scanEntriesCheck(nil, dir, entries, admit, match)
+}
+
+func scanEntriesCheck(check func() error, dir string, entries []os.DirEntry, admit func(string) bool, match func(Intent) bool) (out []Intent, foreign []string, readErr error) {
 	for _, e := range entries {
+		if check != nil {
+			if err := check(); err != nil {
+				return out, foreign, err
+			}
+		}
 		id, ok := strings.CutSuffix(e.Name(), ".json")
 		if !ok {
 			continue
@@ -625,9 +663,12 @@ func readReceipt(file, id string) (Intent, error) {
 		return in, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, maxIntentFileBytes+1))
 	if err != nil {
 		return in, err
+	}
+	if len(data) > maxIntentFileBytes {
+		return in, config.ErrFileTooLarge
 	}
 	if err := json.Unmarshal(data, &in); err != nil {
 		return in, err

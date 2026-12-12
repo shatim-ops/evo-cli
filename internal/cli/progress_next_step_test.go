@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -17,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 // The answer of a change says whether the change is over (CLAUDE.md §6,
@@ -68,13 +70,7 @@ var statusOver = map[string]bool{
 // 1.9, «Сроки храповиков «к 1.7–1.9»», #1590 question 19 (c)); release plan
 // 1.9, «Инварианты до новых изменяющих операций», Н3; R-17: next_tool and
 // next_args are additive, not breaking).
-var noNextStep = map[string]string{
-	"ca_deploy":        "deploying, operation_id",
-	"cert_issue_le":    "issuing, no operation_id",
-	"cert_renew":       "renewing, no operation_id",
-	"image_create":     "building, no operation_id",
-	"vpc_route_delete": "deleting, operation_id: next is vpc_operation",
-}
+var noNextStep = map[string]string{}
 
 // resourceStateNamed are the creates whose answer, while the cloud makes
 // the resource, names its state now (resource_status), beside the step
@@ -92,14 +88,86 @@ var resourceStateNamed = map[string]bool{
 // is the backlog of 1.10).
 var afterOperation = map[string]string{"pg_backup_create": "pg_backups", "k8s_add_addon": "k8s_kubectl"}
 
+type nextStepToolInfo struct {
+	group    string
+	mutating bool
+	tool     tools.Tool
+}
+
+// nextStepArgsSchemaProblem validates next_args against the target tool's
+// declared JSON schema (types, unknown keys, required fields, and
+// RequiredOneOf groups) and forbids carrying confirmed=true in next_args.
+func nextStepArgsSchemaProblem(next string, info nextStepToolInfo, args map[string]any) string {
+	if confirmed, _ := args["confirmed"].(bool); confirmed {
+		return "next_args carries confirmed=true"
+	}
+	if info.tool.InputSchema == nil {
+		return ""
+	}
+	if err := tools.CheckArgs(info.tool, maps.Clone(args)); err != nil {
+		return fmt.Sprintf("next_args for %s fail schema check: %v", next, err)
+	}
+	checkPresent := func(k string) bool {
+		v, ok := args[k]
+		if !ok || v == nil {
+			return false
+		}
+		if s, isStr := v.(string); isStr {
+			return strings.TrimSpace(s) != ""
+		}
+		return true
+	}
+	switch req := info.tool.InputSchema["required"].(type) {
+	case []string:
+		for _, k := range req {
+			if !checkPresent(k) {
+				return fmt.Sprintf("next_args for %s missing required argument %q", next, k)
+			}
+		}
+	case []any:
+		for _, raw := range req {
+			if k, _ := raw.(string); k != "" && !checkPresent(k) {
+				return fmt.Sprintf("next_args for %s missing required argument %q", next, k)
+			}
+		}
+	}
+	for _, group := range info.tool.Decl.RequiredOneOf {
+		if len(group) == 0 {
+			continue
+		}
+		anyPresent := false
+		for _, k := range group {
+			if checkPresent(k) {
+				anyPresent = true
+				break
+			}
+		}
+		if !anyPresent {
+			return fmt.Sprintf("next_args for %s missing one of %v", next, group)
+		}
+	}
+	return ""
+}
+
+// operationCardFallback lists the exact tools whose platform API returns an
+// operation_id even though the service has no *_operation read endpoint, so
+// polling uses the service's card read tool instead. Every other tool that
+// returns operation_id MUST point to its own group's read-only *_operation.
+var operationCardFallback = map[string]string{
+	"ca_deploy": "ca_get",
+}
+
 // nextStepProblem reads the answer of a change that is going on: "" when
 // it names the machine's next step (D69, nextStep), else what is wrong.
-// One rule for the two ways the platform reports a change: with an
-// operation — the next step is the service's *_operation with the id of
-// the answer; without one (a VM's power: 204 and no id, D99) — the tool
-// itself, whose repeat reads the state and waits without a write, or a
-// tool that only reads.
-func nextStepProblem(tool string, answer map[string]any, registry map[string]bool) string {
+// One rule for the ways the platform reports a change: with an operation —
+// the next step is that group's read-only *_operation with the id of the
+// answer (except the explicitly declared operationCardFallback surface where
+// the platform has no *_operation endpoint, which must use that card read
+// tool with the matching resource identifier/name); without one (a VM's
+// power: 204 and no id, D99) — the tool itself, whose repeat reads the state
+// and waits without a write, or a tool that only reads. In every case
+// next_args must satisfy the target tool schema.
+func nextStepProblem(tool string, answer map[string]any, registry map[string]nextStepToolInfo, groupOp map[string]bool) string {
 	next, _ := answer["next_tool"].(string)
 	args, _ := answer["next_args"].(map[string]any)
 	switch {
@@ -108,23 +176,337 @@ func nextStepProblem(tool string, answer map[string]any, registry map[string]boo
 	case len(args) == 0:
 		return "names next_tool " + next + " without next_args"
 	}
-	mutating, known := registry[next]
+	nextInfo, known := registry[next]
 	if !known {
 		return "names next_tool " + next + ", which is not a tool of the registry"
 	}
+	if problem := nextStepArgsSchemaProblem(next, nextInfo, args); problem != "" {
+		return problem
+	}
 	if op, _ := answer["operation_id"].(string); op != "" {
-		if !strings.HasSuffix(next, "_operation") {
-			return fmt.Sprintf("has operation_id, and its next_tool is %s, not the read of the operation (*_operation)", next)
+		group := registry[tool].group
+		if wantNext, allowed := operationCardFallback[tool]; allowed && !groupOp[group] {
+			if next != wantNext || nextInfo.group != group || nextInfo.mutating {
+				return fmt.Sprintf("has operation_id and %s uses card read %s, not %s (group=%s, mutating=%v)", tool, wantNext, next, nextInfo.group, nextInfo.mutating)
+			}
+			if problem := nextStepResourceMatch(group, answer, args); problem != "" {
+				return problem
+			}
+			return ""
+		}
+		if !strings.HasSuffix(next, "_operation") || nextInfo.group != group || nextInfo.mutating {
+			return fmt.Sprintf("has operation_id, and its next_tool is %s (group=%s, mutating=%v), not the read-only *_operation of group %s", next, nextInfo.group, nextInfo.mutating, group)
 		}
 		if args["operation_id"] != op {
 			return fmt.Sprintf("next_args.operation_id is %v, the answer's operation_id is %s", args["operation_id"], op)
 		}
 		return ""
 	}
-	if mutating && next != tool {
+	if nextInfo.mutating && next != tool {
 		return "names next_tool " + next + ", another tool that changes the cloud: the next step of a change going on is the same call or a read"
 	}
 	return ""
+}
+
+// nextStepResourceMatch verifies that next_args targets the exact resource
+// identified by answer (matching id/<group>_id, name, or path) with no
+// contradictory resource identifier.
+func nextStepResourceMatch(group string, answer, args map[string]any) string {
+	type idPair struct {
+		ansKeys []string
+		argKeys []string
+	}
+	pairs := []idPair{
+		{ansKeys: []string{group + "_id", "id"}, argKeys: []string{group + "_id", "id"}},
+		{ansKeys: []string{"name"}, argKeys: []string{"name"}},
+		{ansKeys: []string{"path"}, argKeys: []string{"path"}},
+	}
+	matched := false
+	for _, p := range pairs {
+		want := ""
+		for _, k := range p.ansKeys {
+			if s, _ := answer[k].(string); strings.TrimSpace(s) != "" {
+				want = s
+				break
+			}
+		}
+		if want == "" {
+			continue
+		}
+		for _, ak := range p.argKeys {
+			raw, exists := args[ak]
+			if !exists {
+				continue
+			}
+			got, _ := raw.(string)
+			if got != want {
+				return fmt.Sprintf("next_args.%s is %v, want %q from the answer", ak, raw, want)
+			}
+			matched = true
+		}
+	}
+	if !matched {
+		return fmt.Sprintf("next_args %v does not match the resource identifier or name in the answer", args)
+	}
+	return ""
+}
+
+func TestNextStepProblem_NoOperationGroup(t *testing.T) {
+	reg := map[string]nextStepToolInfo{
+		"ca_deploy":      {group: "ca", mutating: true},
+		"ca_get":         {group: "ca", mutating: false},
+		"ca_logs":        {group: "ca", mutating: false},
+		"ca_list":        {group: "ca", mutating: false},
+		"ca_delete":      {group: "ca", mutating: true},
+		"cert_issue_le":  {group: "cert", mutating: true},
+		"cert_get":       {group: "cert", mutating: false},
+		"cert_operation": {group: "cert", mutating: false},
+	}
+	groupOp := map[string]bool{"cert": true}
+
+	valid := map[string]any{
+		"operation_id": "op-1",
+		"name":         "web-app",
+		"next_tool":    "ca_get",
+		"next_args":    map[string]any{"name": "web-app"},
+	}
+	if got := nextStepProblem("ca_deploy", valid, reg, groupOp); got != "" {
+		t.Fatalf("valid ca_deploy -> ca_get(name=web-app) failed: %s", got)
+	}
+
+	reject := []struct {
+		label  string
+		tool   string
+		answer map[string]any
+	}{
+		{
+			label: "ca_logs with unrelated app",
+			tool:  "ca_deploy",
+			answer: map[string]any{
+				"operation_id": "op-1",
+				"name":         "web-app",
+				"next_tool":    "ca_logs",
+				"next_args":    map[string]any{"name": "unrelated-app"},
+			},
+		},
+		{
+			label: "ca_logs with same app",
+			tool:  "ca_deploy",
+			answer: map[string]any{
+				"operation_id": "op-1",
+				"name":         "web-app",
+				"next_tool":    "ca_logs",
+				"next_args":    map[string]any{"name": "web-app"},
+			},
+		},
+		{
+			label: "ca_list instead of ca_get",
+			tool:  "ca_deploy",
+			answer: map[string]any{
+				"operation_id": "op-1",
+				"name":         "web-app",
+				"next_tool":    "ca_list",
+				"next_args":    map[string]any{"project_id": "p-1"},
+			},
+		},
+		{
+			label: "ca_get with mismatched name",
+			tool:  "ca_deploy",
+			answer: map[string]any{
+				"operation_id": "op-1",
+				"name":         "web-app",
+				"next_tool":    "ca_get",
+				"next_args":    map[string]any{"name": "unrelated-app"},
+			},
+		},
+		{
+			label: "ca_get without name arg",
+			tool:  "ca_deploy",
+			answer: map[string]any{
+				"operation_id": "op-1",
+				"name":         "web-app",
+				"next_tool":    "ca_get",
+				"next_args":    map[string]any{"project_id": "p-1"},
+			},
+		},
+		{
+			label: "ca_get when answer has no resource name or id",
+			tool:  "ca_deploy",
+			answer: map[string]any{
+				"operation_id": "op-1",
+				"next_tool":    "ca_get",
+				"next_args":    map[string]any{"name": "web-app"},
+			},
+		},
+		{
+			label: "mutating tool in same group",
+			tool:  "ca_deploy",
+			answer: map[string]any{
+				"operation_id": "op-1",
+				"name":         "web-app",
+				"next_tool":    "ca_delete",
+				"next_args":    map[string]any{"name": "web-app"},
+			},
+		},
+		{
+			label: "group with operation tool must not fall back to *_get",
+			tool:  "cert_issue_le",
+			answer: map[string]any{
+				"operation_id": "op-cert",
+				"id":           "cert-1",
+				"next_tool":    "cert_get",
+				"next_args":    map[string]any{"id": "cert-1"},
+			},
+		},
+	}
+	for _, tc := range reject {
+		if got := nextStepProblem(tc.tool, tc.answer, reg, groupOp); got == "" {
+			t.Errorf("%s: nextStepProblem accepted invalid next step %v", tc.label, tc.answer)
+		}
+	}
+}
+
+func TestNextStepProblem_StrictGroupModeAndSchema(t *testing.T) {
+	registry := map[string]nextStepToolInfo{}
+	groupOp := map[string]bool{}
+	for _, tl := range newRegistry().Tools() {
+		registry[tl.Name] = nextStepToolInfo{group: tl.Group, mutating: tl.Mutating, tool: tl}
+		if strings.HasSuffix(tl.Name, "_operation") {
+			groupOp[tl.Group] = true
+		}
+	}
+
+	// Valid real-schema cases.
+	for _, tc := range []struct {
+		label  string
+		tool   string
+		answer map[string]any
+	}{
+		{
+			label: "ca_deploy -> ca_get with name",
+			tool:  "ca_deploy",
+			answer: map[string]any{
+				"operation_id": "op-ca-1",
+				"name":         "web-app",
+				"next_tool":    "ca_get",
+				"next_args":    map[string]any{"name": "web-app"},
+			},
+		},
+		{
+			label: "cert_issue_le -> cert_operation with operation_id",
+			tool:  "cert_issue_le",
+			answer: map[string]any{
+				"operation_id": "00000000-0000-4000-8000-0000000000c1",
+				"next_tool":    "cert_operation",
+				"next_args":    map[string]any{"operation_id": "00000000-0000-4000-8000-0000000000c1"},
+			},
+		},
+		{
+			label: "disk_create without operation_id -> disk_get with required disk_id",
+			tool:  "disk_create",
+			answer: map[string]any{
+				"disk_id":   "00000000-0000-4000-8000-0000000000d1",
+				"next_tool": "disk_get",
+				"next_args": map[string]any{"disk_id": "00000000-0000-4000-8000-0000000000d1"},
+			},
+		},
+	} {
+		if got := nextStepProblem(tc.tool, tc.answer, registry, groupOp); got != "" {
+			t.Errorf("%s: valid case rejected: %s", tc.label, got)
+		}
+	}
+
+	// Invalid cases that MUST be rejected: non-exempt operation_id falling back
+	// to *_get, wrong/missing required schema args, foreign service
+	// *_operation, and mutating *_operation.
+	for _, tc := range []struct {
+		label  string
+		tool   string
+		answer map[string]any
+	}{
+		{
+			label: "disk_create with operation_id -> disk_get(disk_id) must not bypass *_operation",
+			tool:  "disk_create",
+			answer: map[string]any{
+				"operation_id": "op-disk-1",
+				"disk_id":      "00000000-0000-4000-8000-0000000000d1",
+				"next_tool":    "disk_get",
+				"next_args":    map[string]any{"disk_id": "00000000-0000-4000-8000-0000000000d1"},
+			},
+		},
+		{
+			label: "disk_create -> disk_get(name=demo) missing required disk_id",
+			tool:  "disk_create",
+			answer: map[string]any{
+				"operation_id": "op-disk-1",
+				"name":         "demo",
+				"next_tool":    "disk_get",
+				"next_args":    map[string]any{"name": "demo"},
+			},
+		},
+		{
+			label: "disk_create without operation_id -> disk_get(name=demo)",
+			tool:  "disk_create",
+			answer: map[string]any{
+				"name":      "demo",
+				"next_tool": "disk_get",
+				"next_args": map[string]any{"name": "demo"},
+			},
+		},
+		{
+			label: "cert_issue_le -> foreign group vpc_operation",
+			tool:  "cert_issue_le",
+			answer: map[string]any{
+				"operation_id": "00000000-0000-4000-8000-0000000000c1",
+				"next_tool":    "vpc_operation",
+				"next_args":    map[string]any{"operation_id": "00000000-0000-4000-8000-0000000000c1"},
+			},
+		},
+		{
+			label: "vpc_route_delete -> foreign group dns_operation",
+			tool:  "vpc_route_delete",
+			answer: map[string]any{
+				"operation_id": "00000000-0000-4000-8000-0000000000d1",
+				"next_tool":    "dns_operation",
+				"next_args":    map[string]any{"operation_id": "00000000-0000-4000-8000-0000000000d1"},
+			},
+		},
+		{
+			label: "image_create -> image_get with unknown arg id instead of image_id",
+			tool:  "image_create",
+			answer: map[string]any{
+				"next_tool": "image_get",
+				"next_args": map[string]any{"id": "00000000-0000-4000-8000-000000000501"},
+			},
+		},
+		{
+			label: "next_args carries confirmed=true",
+			tool:  "ca_deploy",
+			answer: map[string]any{
+				"operation_id": "op-ca-1",
+				"name":         "web-app",
+				"next_tool":    "ca_get",
+				"next_args":    map[string]any{"name": "web-app", "confirmed": true},
+			},
+		},
+	} {
+		if got := nextStepProblem(tc.tool, tc.answer, registry, groupOp); got == "" {
+			t.Errorf("%s: nextStepProblem accepted invalid next step %v", tc.label, tc.answer)
+		}
+	}
+
+	// Synthetic mutating *_operation in same group must also be rejected.
+	synReg := map[string]nextStepToolInfo{
+		"cert_issue_le":  {group: "cert", mutating: true},
+		"cert_operation": {group: "cert", mutating: true},
+	}
+	if got := nextStepProblem("cert_issue_le", map[string]any{
+		"operation_id": "op-1",
+		"next_tool":    "cert_operation",
+		"next_args":    map[string]any{"operation_id": "op-1"},
+	}, synReg, map[string]bool{"cert": true}); got == "" {
+		t.Error("mutating *_operation tool was accepted")
+	}
 }
 
 // TestProgress_ChangeGoingOnNamesTheNextStep: every command and tool with a
@@ -134,9 +516,13 @@ func nextStepProblem(tool string, answer map[string]any, registry map[string]boo
 func TestProgress_ChangeGoingOnNamesTheNextStep(t *testing.T) {
 	w, fake := withJSONWorld(t)
 	cases, _, _ := jsonCases(t)
-	registry := map[string]bool{}
+	registry := map[string]nextStepToolInfo{}
+	groupOp := map[string]bool{}
 	for _, tl := range newRegistry().Tools() {
-		registry[tl.Name] = tl.Mutating
+		registry[tl.Name] = nextStepToolInfo{group: tl.Group, mutating: tl.Mutating, tool: tl}
+		if strings.HasSuffix(tl.Name, "_operation") {
+			groupOp[tl.Group] = true
+		}
 	}
 	found := map[string]string{}
 	goingOn := 0
@@ -157,7 +543,7 @@ func TestProgress_ChangeGoingOnNamesTheNextStep(t *testing.T) {
 		case statusOver[status] || strings.HasPrefix(status, "already_"):
 		case statusGoingOn[status]:
 			goingOn++
-			if problem := nextStepProblem(c.tool.Name, answer, registry); problem != "" {
+			if problem := nextStepProblem(c.tool.Name, answer, registry, groupOp); problem != "" {
 				found[c.tool.Name] = fmt.Sprintf("status %s, %s", status, problem)
 			}
 			// A create of the database and Kubernetes services names the

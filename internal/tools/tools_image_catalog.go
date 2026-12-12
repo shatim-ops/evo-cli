@@ -148,7 +148,7 @@ func (s *Registry) handleImageList(ctx context.Context, args map[string]any) (st
 		out["hidden_not_in_project"] = res.HiddenNotInProject
 	}
 	if res.HiddenNotInProject > 0 || hasNotInProject(res.Images) {
-		out["note"] = notInProjectNote
+		out["note"] = i18n.T(notInProjectNote, notInProjectNoteRU)
 	}
 	if res.Warning != "" {
 		out["warning"] = res.Warning
@@ -159,6 +159,7 @@ func (s *Registry) handleImageList(ctx context.Context, args map[string]any) (st
 // notInProjectNote explains available_in_project=false and
 // hidden_not_in_project to an agent.
 const notInProjectNote = "Some images of the shared Cloud.ru catalogue are not available to this project (the catalogue as the project sees it, project_id=, leaves them out): a VM cannot be created from them — provision, deploy and deploy_plan refuse them before anything is created (the API would answer 422 wrong_image). Why is unverified: probably the Marketplace product has to be connected to the project first."
+const notInProjectNoteRU = "Часть образов общего каталога Cloud.ru недоступна этому проекту (каталог проекта их не включает): создать ВМ из них нельзя — provision, deploy и deploy_plan отклонят вызов заранее (API вернул бы 422 wrong_image). Причина не подтверждена: вероятно, продукт Маркетплейса нужно сначала подключить к проекту."
 
 func hasNotInProject(list []*provision.Image) bool {
 	for _, img := range list {
@@ -254,16 +255,15 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 			"args": map[string]any{"image_id": img.ID},
 		},
 	}
-	if len(needs) > 0 {
-		out["note"] = "The image has mandatory fields evo cannot fill (" + strings.Join(needs, ", ") +
-			"): pass them to provision in image_metadata (CLI: --meta field=value), or the call is refused before anything is created."
-	}
 	switch {
 	case img.NotInProject:
 		// No "create": provision would refuse it.
 		delete(out, "create")
 		out["available_in_project"] = false
-		out["note"] = notInProjectNote + " Pick another image: image_list (it hides such images by default)."
+		out["note"] = i18n.T(
+			notInProjectNote+" Pick another image: image_list (it hides such images by default).",
+			notInProjectNoteRU+" Выберите другой образ через image_list (по умолчанию такие образы скрыты).",
+		)
 	case res.VisibilityErr != nil:
 		// Project visibility was not verified: do not claim availability or
 		// offer "create" as if the check had succeeded.
@@ -273,7 +273,21 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 		out["project_visibility_reason"] = reason
 		out["warning"] = i18n.Tf("project availability was not verified: %s",
 			"доступность образа в проекте не проверена: %s", msg)
-		out["note"] = "Could not verify whether this image is available to the project (reading the project-scoped catalogue failed). Retry before creating a VM from it."
+		out["note"] = i18n.T(
+			"Could not verify whether this image is available to the project (reading the project-scoped catalogue failed). Retry before creating a VM from it.",
+			"Не удалось проверить, доступен ли этот образ в проекте (ошибка чтения каталога проекта). Повторите проверку перед созданием ВМ из него.",
+		)
+	case len(needs) > 0:
+		quoted := make([]string, len(needs))
+		for i, f := range needs {
+			quoted[i] = quoteCloud(f)
+		}
+		out["note"] = i18n.Tf(
+			"The image has mandatory fields evo cannot fill (%s): pass them to provision in image_metadata (CLI: --meta field=value), or the call is refused before anything is created.",
+			"У образа есть обязательные поля, которые evo не заполняет сам (%s): передайте их в provision через image_metadata (CLI: --meta имя=значение), иначе вызов будет отклонён до создания ВМ.",
+			strings.Join(quoted, ", "),
+		)
+		cloudText(out, "note")
 	}
 	return toJSON(out), false
 }

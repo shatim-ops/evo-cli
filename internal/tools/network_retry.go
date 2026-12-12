@@ -182,7 +182,7 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 	for _, dir := range g.dirs {
 		// Projectless receipts are consulted locally only for the parent ID
 		// supplied by this call. They never supply arguments for a cloud read.
-		records, err := intent.ReadRecords(dir, func(p string) bool {
+		records, err := intent.ReadRecordsContext(ctx, dir, func(p string) bool {
 			return projectscope.Canonical(p) == g.project || p == "" && (!r.projectBound || byID && proven.matches(g.target))
 		})
 		if err != nil {

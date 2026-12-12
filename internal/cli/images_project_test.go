@@ -74,7 +74,7 @@ func TestImageList_NotInProjectHiddenAndFlagged(t *testing.T) {
 			t.Errorf("row %v: available_in_project %v (present %v)", row["name"], v, has)
 		}
 	}
-	if !strings.Contains(got.Note, "not available to this project") || !strings.Contains(got.Note, "probably") {
+	if !strings.Contains(got.Note, "недоступна этому проекту") || !strings.Contains(got.Note, "вероятно") {
 		t.Errorf("note: %q", got.Note)
 	}
 	out, _, _ = execCLI(t, "--json", "image", "list", "astra")

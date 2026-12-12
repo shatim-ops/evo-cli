@@ -121,7 +121,9 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 		images, err := eng.Cloud.ListImagesInProject(ctx, req.ProjectID)
 		listed := make([]map[string]any, 0, len(images))
 		for _, im := range images {
-			if strings.EqualFold(im.Type, provision.ImageTypePrivate) {
+			// Project-scoped list entries may omit type; treat empty type as
+			// private, matching the image catalog.
+			if typ := strings.TrimSpace(im.Type); typ == "" || strings.EqualFold(typ, provision.ImageTypePrivate) {
 				listed = append(listed, map[string]any{"id": im.ID, "name": im.Name, "status": im.Status})
 			}
 		}
@@ -175,24 +177,28 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 
 		img, err := eng.Cloud.CreateImage(ctx, req)
-		if id, _ := img["id"].(string); err != nil || id == "" {
+		id := strings.TrimSpace(stringArg(img, "id"))
+		if err != nil || id == "" {
 			if err == nil {
 				err = noID("image")
 			}
 			return lostCreate(ctx, "image_create", list, i18n.T("image", "образ"), name, nil, "image_get id", fmt.Errorf(i18n.T("create image: %w", "создание образа: %w"), err))
 		}
+		img["id"] = id
 		// The template is the call's, a secret it may carry: the image the
 		// service answers goes out without it, as image_get shows it
 		// (secretsent).
 		delete(img, "user_data_template")
-		return toJSON(map[string]any{
+		out := map[string]any{
 			"status": "building",
 			"image":  img,
 			"note": i18n.T("Image build is queued, not finished: it runs at roughly 0.7 GB per minute. "+
 				"Poll image_get until it reports ready=true before booting from it.",
 				"Сборка образа поставлена в очередь и ещё не завершена: она идёт со скоростью примерно 0,7 ГБ в минуту. "+
 					"Прежде чем создавать из образа ВМ, дождитесь ready=true в evo image get."),
-		}), false
+		}
+		nextStep(out, "image_get", map[string]any{"image_id": id})
+		return toJSON(out), false
 	}}, nil
 }
 

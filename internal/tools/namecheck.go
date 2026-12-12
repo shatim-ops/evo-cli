@@ -8,6 +8,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -221,10 +222,106 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 		out["existing_id"] = id
 		out["warning"] = i18n.Tf("The create response was lost. %s now lists the requested %s (id %s). Its creator is unknown.", "Ответ на создание потерян. Теперь %s показывает запрошенный ресурс (%s, id %s). Кто его создал, неизвестно.", listTool, kind, quoteCloud(id))
 	}
+	if answer == "creating" {
+		if stepTool, stepArgs, cloudArg := lostCreateNextStep(tool, id, name, getHint, c); stepTool != "" {
+			nextStep(out, stepTool, stepArgs)
+			if cloudArg {
+				cloudText(out, "next_args")
+			}
+		}
+	}
 	// The state is the list's word, the service's: marked as goingOn marks
 	// it (Астра, #1952).
 	cloudText(out, "resource_status")
 	return toJSON(out), false
+}
+
+// lostCreateNextStep returns the machine read step (next_tool, next_args) for
+// a resource recovered in lostCreate, and whether next_args carries a
+// cloud-returned identifier that must be marked in _untrusted.
+func lostCreateNextStep(tool, id, name, getHint string, c created) (string, map[string]any, bool) {
+	trimmedID := strings.TrimSpace(id)
+	switch tool {
+	case "ca_deploy":
+		return "ca_get", map[string]any{"name": name}, false
+	case "secret_create":
+		return "secret_get", map[string]any{"path": name}, false
+	case "cert_issue_le", "cert_import":
+		if trimmedID != "" {
+			return "cert_get", map[string]any{"id": trimmedID}, true
+		}
+	case "image_create":
+		if trimmedID != "" {
+			return "image_get", map[string]any{"image_id": trimmedID}, true
+		}
+	case "ar_create":
+		if trimmedID != "" {
+			return "ar_get", map[string]any{"id": trimmedID}, true
+		}
+	case "backup_create":
+		if trimmedID != "" {
+			return "backup_get", map[string]any{"backup_id": trimmedID}, true
+		}
+	case "disk_create":
+		if trimmedID != "" {
+			return "disk_get", map[string]any{"disk_id": trimmedID}, true
+		}
+	case "dns_zone_create":
+		if trimmedID != "" {
+			args := map[string]any{"id": trimmedID}
+			for _, field := range strings.Fields(getHint) {
+				if k, v, ok := strings.Cut(field, "="); ok && k == "type" && (v == "private" || v == "public") {
+					args["type"] = v
+				}
+			}
+			return "dns_zone_get", args, true
+		}
+	case "dns_record_create":
+		if trimmedID != "" {
+			return "dns_record_get", map[string]any{"record_id": trimmedID}, true
+		}
+	case "k8s_create":
+		if trimmedID != "" {
+			return "k8s_get", map[string]any{"cluster_id": trimmedID}, true
+		}
+	case "k8s_add_nodepool":
+		if trimmedID != "" {
+			return "k8s_nodepool_get", map[string]any{"nodepool_id": trimmedID}, true
+		}
+	case "kafka_create":
+		if trimmedID != "" {
+			return "kafka_get", map[string]any{"cluster_id": trimmedID}, true
+		}
+	case "lb_create":
+		if trimmedID != "" {
+			return "lb_get", map[string]any{"id": trimmedID}, true
+		}
+	case "pg_create":
+		if trimmedID != "" {
+			return "pg_get", map[string]any{"id": trimmedID}, true
+		}
+	case "redis_create":
+		if trimmedID != "" {
+			return "redis_get", map[string]any{"cluster_id": trimmedID}, true
+		}
+	case "tg_create":
+		if trimmedID != "" {
+			return "tg_get", map[string]any{"id": trimmedID}, true
+		}
+	case "vpc_create":
+		if trimmedID != "" {
+			return "vpc_get", map[string]any{"id": trimmedID}, true
+		}
+	}
+	args := map[string]any{}
+	if len(c.listArgs) > 0 {
+		for _, field := range strings.Fields(getHint) {
+			if k, v, ok := strings.Cut(field, "="); ok && slices.Contains(c.listArgs, k) && v != "" {
+				args[k] = v
+			}
+		}
+	}
+	return c.list, args, false
 }
 
 // needSpecResult is the answer of pg_create, kafka_create and redis_create

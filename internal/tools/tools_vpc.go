@@ -167,10 +167,12 @@ func (s *Registry) handleVpcRoutes(ctx context.Context, args map[string]any) (st
 	if err != nil {
 		return errResult(err), true
 	}
+	candidates := s.snapshotStandaloneRouteDeletes(ctx, vpcID)
 	items, err := cli.ListRoutes(ctx, vpcID)
 	if err != nil {
 		return errResult(err), true
 	}
+	s.reconcileStandaloneRouteDeletes(ctx, vpcID, items, candidates)
 	out := make([]map[string]any, 0, len(items))
 	for _, m := range items {
 		out = append(out, map[string]any{"id": m["id"], "subnet": m["subnet"], "next_hop_type": m["nextHopType"], "status": m["status"]})
@@ -327,12 +329,19 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 		if err != nil {
 			return s.deleteFailed("vpc_route_delete", routeID, fmt.Errorf(i18n.T("delete route: %w", "удаление маршрута: %w"), err))
 		}
+		opID := strings.TrimSpace(op.ID)
 		if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
-			watch := deleteWatch{tool: "vpc_route_delete", ref: routeID, opID: op.ID}
+			watch := deleteWatch{tool: "vpc_route_delete", ref: routeID, opID: opID}
 			return deleteOperationRefused(watch, msg, code)
 		}
-		p.deleteDone = op.ID != "" && op.Done && (op.ResourceID == "" || op.ResourceID == routeID)
-		return toJSON(map[string]any{"status": "deleting", "route_id": routeID, "operation_id": op.ID}), false
+		p.deleteDone = opID != "" && op.Done && (op.ResourceID == "" || op.ResourceID == routeID)
+		out := map[string]any{"status": "deleting", "route_id": routeID, "operation_id": opID}
+		if opID != "" {
+			nextStep(out, "vpc_operation", map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
+		} else {
+			nextStep(out, "vpc_routes", map[string]any{"vpc_id": vpcID})
+		}
+		return toJSON(out), false
 	}
 	return p, nil
 }

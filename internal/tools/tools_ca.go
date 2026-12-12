@@ -219,20 +219,45 @@ func (s *Registry) planCaDeploy(ctx context.Context, args map[string]any) (*Plan
 			return errResult(err), true
 		}
 		op, err := cli.Create(ctx, req)
-		if err != nil || op.ID == "" {
+		if err == nil && op != nil {
+			if msg, code, failed := opFailure(op.Error); failed {
+				opID := strings.TrimSpace(op.ID)
+				e := clierrors.New(clierrors.CodeAPIError,
+					i18n.Tf("Cloud.ru did not deploy container app %q: %s (operation %s)",
+						"Cloud.ru не развернул приложение %q: %s (операция %s)",
+						name, quoteCloud(fmt.Sprint(msg)), quoteCloud(opID)),
+					i18n.T("ca_get shows the state of the app.", "Состояние приложения показывает ca_get."))
+				fields := map[string]any{"name": name, apiRefusedField: true}
+				if opID != "" {
+					fields["operation_id"] = opID
+				}
+				if code != nil {
+					fields["platform_code"] = code
+				}
+				return errAnswer(e, fields), true
+			}
+		}
+		opID := ""
+		if op != nil {
+			opID = strings.TrimSpace(op.ID)
+		}
+		if err != nil || opID == "" {
 			if err == nil {
 				err = noID("operation")
 			}
 			list := func(ctx context.Context) ([]map[string]any, error) { return namedResources(cli.List(ctx)) }
 			return lostCreate(ctx, "ca_deploy", list, i18n.T("container app", "приложение"), name, nil, "ca_get name", err)
 		}
-		return toJSON(map[string]any{
+		out := map[string]any{
 			"status":       "deploying",
 			"name":         name,
-			"operation_id": op.ID,
+			"operation_id": opID,
 			"note": i18n.T("Container app is deploying (async). Use ca_get for status + public URL, ca_logs for logs. Scales to zero when idle.",
 				"Container App развёртывается (асинхронно). Состояние и публичный URL покажет evo ca get, журнал — evo ca logs. Без нагрузки приложение масштабируется до нуля."),
-		}), false
+		}
+		// Container Apps has no operation-read endpoint; ca_get reads the app state.
+		nextStep(out, "ca_get", map[string]any{"name": name})
+		return toJSON(out), false
 	}}, nil
 }
 
