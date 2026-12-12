@@ -1401,8 +1401,8 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note strin
 	// Every call of the tool is one more change: the same call again does
 	// not settle the record, it changes the resource a second time.
 	if read := everySendIsAChange[in.Tool].read; read != "" {
-		return head + i18n.Tf(" — %s shows it; the same %s again is one more change, not a repeat: whether to send it is the person's decision",
-			" — его показывает %s; тот же %s ещё раз — это ещё одно изменение, а не повтор: слать ли его — решает человек", quoteCloud(read), tool)
+		return head + i18n.Tf(" — check the result with %s; the same %s again is one more change, not a repeat: whether to send it is the person's decision",
+			" — проверьте результат через %s; тот же %s ещё раз — это ещё одно изменение, а не повтор: слать ли его — решает человек", quoteCloud(read), tool)
 	}
 	// A delete addressed by id is not looked up in the list of the call's
 	// project, which does not tell a deleted resource from one of another

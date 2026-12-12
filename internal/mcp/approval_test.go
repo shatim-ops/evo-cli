@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -93,5 +95,40 @@ func TestD119_MCPStdioWaitApprovalNote(t *testing.T) {
 				t.Fatalf("D119: wait/unverified stop asked to show preview and request approval: %q", gotApproval)
 			}
 		})
+	}
+}
+
+func TestD119_MCPDocsWaitExampleMatchesStdioApproval(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "mcp.md"))
+	if err != nil {
+		t.Fatalf("read docs/mcp.md: %v", err)
+	}
+	mcpText := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	_, after, ok := strings.Cut(mcpText, "\n## Подтверждения\n")
+	if !ok {
+		t.Fatalf("docs/mcp.md missing section \"## Подтверждения\"")
+	}
+	section, _, _ := strings.Cut(after, "\n## ")
+
+	var docApproval string
+	for _, block := range strings.Split(section, "```json\n")[1:] {
+		body, _, ok := strings.Cut(block, "\n```")
+		if !ok {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(body), &obj) != nil {
+			continue
+		}
+		if interrupted, _ := obj["interrupted"].(map[string]any); interrupted != nil && interrupted["wait_seconds"] != nil {
+			docApproval, _ = obj["approval"].(string)
+			break
+		}
+	}
+	if docApproval == "" {
+		t.Fatalf("docs/mcp.md \"## Подтверждения\" missing wait_seconds JSON example with approval")
+	}
+	if docApproval != waitApprovalNote {
+		t.Fatalf("docs/mcp.md wait approval example drifted from stdio waitApprovalNote:\ngot:  %q\nwant: %q", docApproval, waitApprovalNote)
 	}
 }

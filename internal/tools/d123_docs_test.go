@@ -5,6 +5,7 @@
 package tools
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -164,5 +165,69 @@ func TestD123_MCPDocsPlacementReResolutionAndVisibilityWindow(t *testing.T) {
 		if !strings.Contains(guideWindowPara, check.sentence) {
 			t.Errorf("D123: visibility window paragraph in docs/guide.md missing %s clause %q; paragraph=%q", check.name, check.sentence, guideWindowPara)
 		}
+	}
+}
+
+func TestD123_MCPConfirmSectionDistinguishesPreviewAndVisibilityWait(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "mcp.md"))
+	if err != nil {
+		t.Fatalf("read docs/mcp.md: %v", err)
+	}
+	mcpText := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	_, after, ok := strings.Cut(mcpText, "\n## Подтверждения\n")
+	if !ok {
+		t.Fatalf("docs/mcp.md missing section \"## Подтверждения\"")
+	}
+	section, _, _ := strings.Cut(after, "\n## ")
+	normalized := strings.Join(strings.Fields(section), " ")
+
+	for _, want := range []string{
+		"Обычное превью",
+		"interrupted.wait_seconds",
+		"interrupted.read_tool",
+		"без превью",
+		"без `retry_confirmation`",
+		"не запрашивать согласие человека",
+	} {
+		if !strings.Contains(normalized, want) {
+			t.Errorf("docs/mcp.md \"## Подтверждения\" missing %q", want)
+		}
+	}
+	if strings.Contains(normalized, "одну и ту же для всех инструментов инструкцию агенту: показать превью") {
+		t.Errorf("docs/mcp.md \"## Подтверждения\" still claims every confirmation_required asks to show a preview")
+	}
+
+	// Verify the visibility-wait JSON example parses and has no preview or retry_confirmation.
+	foundWaitExample := false
+	for _, block := range strings.Split(section, "```json\n")[1:] {
+		body, _, ok := strings.Cut(block, "\n```")
+		if !ok {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(body), &obj); err != nil {
+			continue
+		}
+		interrupted, _ := obj["interrupted"].(map[string]any)
+		if interrupted == nil || interrupted["wait_seconds"] == nil {
+			continue
+		}
+		foundWaitExample = true
+		if obj["status"] != "confirmation_required" {
+			t.Errorf("wait example status=%v, want confirmation_required", obj["status"])
+		}
+		if interrupted["read_tool"] != "snat_list" || interrupted["retry_confirmation"] != nil {
+			t.Errorf("wait example interrupted=%v, want read_tool=snat_list without retry_confirmation", interrupted)
+		}
+		if obj["preview"] != nil || obj["will_create"] != nil || obj["will_deploy"] != nil {
+			t.Errorf("wait example must not carry a preview: %v", obj)
+		}
+		approval, _ := obj["approval"].(string)
+		if !strings.Contains(approval, "do not request user approval yet") {
+			t.Errorf("wait example approval must tell client not to request approval yet: %q", approval)
+		}
+	}
+	if !foundWaitExample {
+		t.Fatalf("docs/mcp.md \"## Подтверждения\" missing valid JSON example with interrupted.wait_seconds")
 	}
 }

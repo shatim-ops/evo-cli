@@ -6,11 +6,13 @@ package cli
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 )
 
@@ -168,5 +171,223 @@ func TestD119_CLIVisibilityWaitShowsReadCommand(t *testing.T) {
 				t.Fatalf("D119 %v: wait_seconds=%v, want 60: %s", flags, interrupted["wait_seconds"], stderr)
 			}
 		}
+	}
+}
+
+func TestD119_NetworkCreateHelpENUsesYesAndDescribesVisibilityWindow(t *testing.T) {
+	cmds := [][]string{
+		{"dns", "record-create", "--help"},
+		{"vpc", "route-create", "--help"},
+		{"snat", "create", "--help"},
+	}
+
+	t.Run("en", func(t *testing.T) {
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang("en")
+		t.Cleanup(func() { i18n.SetLang("en") })
+		for _, args := range cmds {
+			code, stdout, stderr := runCLI(t, "", args...)
+			if code != 0 || stderr != "" {
+				t.Fatalf("en %v: exit=%d stderr=%q stdout=%q", args, code, stderr, stdout)
+			}
+			if strings.Contains(stdout, "confirmed=true") {
+				t.Errorf("en %v: CLI help must not mention MCP confirmed=true:\n%s", args, stdout)
+			}
+			for _, want := range []string{"Requires --yes after the user approves.", "--yes", "visibility window", "exit code 3"} {
+				if !strings.Contains(stdout, want) {
+					t.Errorf("en %v: CLI help missing %q:\n%s", args, want, stdout)
+				}
+			}
+		}
+	})
+
+	t.Run("ru", func(t *testing.T) {
+		t.Setenv("EVO_LANG", "ru")
+		i18n.SetLang("ru")
+		t.Cleanup(func() { i18n.SetLang("en") })
+		for _, args := range cmds {
+			code, stdout, stderr := runCLI(t, "", args...)
+			if code != 0 || stderr != "" {
+				t.Fatalf("ru %v: exit=%d stderr=%q stdout=%q", args, code, stderr, stdout)
+			}
+			if strings.Contains(stdout, "confirmed=true") {
+				t.Errorf("ru %v: CLI help must not mention MCP confirmed=true:\n%s", args, stdout)
+			}
+			for _, want := range []string{"--yes", "кодом 3"} {
+				if !strings.Contains(stdout, want) {
+					t.Errorf("ru %v: CLI help missing %q:\n%s", args, want, stdout)
+				}
+			}
+		}
+	})
+}
+
+func TestD119_VisibilityWaitWarningNoFalseShowsIt(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     []string
+		readTool string
+		postPath string
+		listPath string
+		emptyRes string
+	}{
+		{
+			name:     "dns_record_create",
+			args:     []string{"dns", "record-create", pvImage, "www", "--type", "public", "--record-type", "a", "--value", "192.0.2.7"},
+			readTool: "dns_records",
+			postPath: "/v1/publicRecordsSole",
+			listPath: "/v1/publicRecordsSole",
+			emptyRes: `{"records":[]}`,
+		},
+		{
+			name:     "vpc_route_create",
+			args:     []string{"vpc", "route-create", parityVM, "--subnet", "192.0.2.0/24", "--next-hop-vm-id", parityVM, "--next-hop-interface-id", parityNIC},
+			readTool: "vpc_routes",
+			postPath: "/v1/vpcs/" + parityVM + "/routes/static",
+			listPath: "/v1/vpcs/" + parityVM + "/routes/static",
+			emptyRes: `{"routes":[]}`,
+		},
+		{
+			name:     "snat_create",
+			args:     []string{"snat", "create", "nat-new", "--availability-zone-id", pvZone},
+			readTool: "snat_list",
+			postPath: "/api/v1/nat-gateways",
+			listPath: "/api/v1/nat-gateways",
+			emptyRes: `{"items":[],"total":0}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			eng, err := toolEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+			oldNow := clock.Now
+			clock.Now = func() time.Time { return now }
+			t.Cleanup(func() { clock.Now = oldNow })
+			oldTTY, oldIn := confirm.StdinIsTTY, confirm.Stdin
+			t.Cleanup(func() { confirm.StdinIsTTY, confirm.Stdin = oldTTY, oldIn })
+			confirm.StdinIsTTY = func() bool { return false }
+
+			var posts atomic.Int32
+			base := w.rt.extra
+			w.rt.extra = func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodGet && req.URL.Path == "/v1/publicZones" {
+					resp := httptest.NewRecorder()
+					fmt.Fprintf(resp, `{"zones":[{"id":%q,"domain":"east.example.","projectId":%q}]}`, pvImage, eng.Config.ProjectID)
+					return resp.Result(), nil
+				}
+				if req.Method == http.MethodGet && req.URL.Path == tc.listPath {
+					resp := httptest.NewRecorder()
+					fmt.Fprint(resp, tc.emptyRes)
+					return resp.Result(), nil
+				}
+				if req.Method == http.MethodPost && req.URL.Path == tc.postPath {
+					posts.Add(1)
+					resp := httptest.NewRecorder()
+					resp.Header().Set("Retry-After", "0")
+					http.Error(resp, "temporary 503", http.StatusServiceUnavailable)
+					return resp.Result(), nil
+				}
+				return base(req)
+			}
+
+			// First create with --yes receives HTTP 503 and leaves one POST + an interrupted intent.
+			t.Setenv("EVO_LANG", "en")
+			i18n.SetLang("en")
+			newProcess()
+			firstCode, _, firstErr := runCLI(t, "", append(append([]string{}, tc.args...), "--yes")...)
+			if firstCode == 0 || posts.Load() != 1 {
+				t.Fatalf("first create: exit=%d posts=%d stderr=%q", firstCode, posts.Load(), firstErr)
+			}
+
+			// Repeat in RU, EN, and --json: exit 3, still 1 POST, no "shows it" / "его показывает".
+			modes := []struct {
+				name       string
+				lang       string
+				extraFlags []string
+				wantSub    string
+				forbidSub  string
+				isJSON     bool
+			}{
+				{
+					name:       "ru",
+					lang:       "ru",
+					extraFlags: []string{"--yes"},
+					wantSub:    fmt.Sprintf(`проверьте результат через %q`, tc.readTool),
+					forbidSub:  "его показывает",
+				},
+				{
+					name:       "en",
+					lang:       "en",
+					extraFlags: []string{"--yes"},
+					wantSub:    fmt.Sprintf(`check the result with %q`, tc.readTool),
+					forbidSub:  "shows it",
+				},
+				{
+					name:       "json",
+					lang:       "en",
+					extraFlags: []string{"--yes", "--json"},
+					wantSub:    fmt.Sprintf(`check the result with %q`, tc.readTool),
+					forbidSub:  "shows it",
+					isJSON:     true,
+				},
+			}
+			for _, m := range modes {
+				t.Run(m.name, func(t *testing.T) {
+					t.Setenv("EVO_LANG", m.lang)
+					i18n.SetLang(m.lang)
+					t.Cleanup(func() { i18n.SetLang("en") })
+					newProcess()
+					code, stdout, stderr := runCLI(t, "", append(append([]string{}, tc.args...), m.extraFlags...)...)
+					if code != clierrors.ExitConfirmationRequired || stdout != "" {
+						t.Fatalf("exit=%d (want %d), stdout=%q, stderr=%q", code, clierrors.ExitConfirmationRequired, stdout, stderr)
+					}
+					if posts.Load() != 1 {
+						t.Fatalf("posts=%d, want 1 (no duplicate POST during visibility window)", posts.Load())
+					}
+					if !m.isJSON {
+						if !strings.Contains(stderr, m.wantSub) {
+							t.Errorf("stderr missing %q:\n%s", m.wantSub, stderr)
+						}
+						if strings.Contains(stderr, m.forbidSub) {
+							t.Errorf("stderr must not contain %q:\n%s", m.forbidSub, stderr)
+						}
+					}
+					if m.isJSON {
+						dec := json.NewDecoder(strings.NewReader(stderr))
+						var gotWarn bool
+						var gotErr bool
+						for dec.More() {
+							var obj map[string]any
+							if err := dec.Decode(&obj); err != nil {
+								t.Fatalf("decode stderr JSON: %v\n%s", err, stderr)
+							}
+							if wStr, ok := obj["warning"].(string); ok {
+								gotWarn = true
+								if !strings.Contains(wStr, m.wantSub) || strings.Contains(wStr, m.forbidSub) {
+									t.Errorf("warning JSON field=%q, want %q and no %q", wStr, m.wantSub, m.forbidSub)
+								}
+							}
+							if errObj, ok := obj["error"].(map[string]any); ok {
+								gotErr = true
+								details, _ := errObj["details"].(map[string]any)
+								interrupted, _ := details["interrupted"].(map[string]any)
+								wait, _ := interrupted["wait_seconds"].(float64)
+								if errObj["reason"] != clierrors.CodeConfirmationRequired || interrupted["read_tool"] != tc.readTool || int(wait) != 60 || interrupted["retry_confirmation"] != nil {
+									t.Errorf("unexpected error JSON: %v", errObj)
+								}
+							}
+						}
+						if !gotWarn || !gotErr {
+							t.Fatalf("expected both warning and error JSON objects in stderr (gotWarn=%v gotErr=%v):\n%s", gotWarn, gotErr, stderr)
+						}
+					}
+				})
+			}
+		})
 	}
 }
