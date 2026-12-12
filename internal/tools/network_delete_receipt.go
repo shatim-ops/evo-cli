@@ -1764,7 +1764,7 @@ func (r *Registry) readDeleteOperation(ctx context.Context, mc madeCall) deleteO
 	if _, _, refused := opFailure(result["error"]); refused {
 		return deleteRefused
 	}
-	if result["error"] != nil {
+	if !isOpOKError(result["error"]) {
 		return deleteUnreadable
 	}
 	return deleteSucceeded
@@ -1913,23 +1913,22 @@ func (r *Registry) networkOperation(ctx context.Context, create string, args map
 			return answer, failed
 		}
 	}
-	if len(op.Error) > 0 && string(op.Error) != "null" {
-		var refusal any
-		_ = json.Unmarshal(op.Error, &refusal)
-		if _, _, denied := opFailure(refusal); denied {
-			for i := range proofs {
-				proof := &proofs[i]
-				if proof.made.DeleteOperation != id {
-					continue
-				}
-				if proof.standalone {
-					proof.replace(ctx, nil)
-				} else {
-					mc := proof.made.withoutDelete()
-					proof.replace(ctx, &mc)
-				}
+	if _, _, denied := opFailure(op.Error); denied {
+		for i := range proofs {
+			proof := &proofs[i]
+			if proof.made.DeleteOperation != id {
+				continue
+			}
+			if proof.standalone {
+				proof.replace(ctx, nil)
+			} else {
+				mc := proof.made.withoutDelete()
+				proof.replace(ctx, &mc)
 			}
 		}
+		return answer, failed
+	}
+	if !isOpOKError(op.Error) {
 		return answer, failed
 	}
 	for i := range proofs {

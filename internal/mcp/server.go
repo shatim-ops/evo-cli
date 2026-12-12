@@ -636,6 +636,13 @@ func (s *Server) call(ctx context.Context, scope string, req *rpcRequest) *rpcRe
 		return s.ok(req, map[string]any{"tools": s.ListTools()})
 
 	case "tools/call":
+		if !tools.HasConsentSession(ctx) {
+			if scope != "" {
+				ctx = tools.WithConsentSession(ctx, "mcp:http:"+scope)
+			} else {
+				ctx = tools.WithConsentSession(ctx, "mcp:stdio")
+			}
+		}
 		return s.handleToolCall(ctx, req)
 
 	case "notifications/cancelled":
@@ -770,6 +777,9 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 	}
 
 	ctx = tools.WithVMAccessMode(ctx, s.vmAccessMode)
+	if !tools.HasConsentSession(ctx) {
+		ctx = tools.WithConsentSession(ctx, "mcp:stdio")
+	}
 	text, isErr := s.callHandler(withProgress(ctx, p.Meta.ProgressToken), handler, p.Name, p.Arguments)
 	text = withApprovalNote(text)
 	if s.configNote != nil {

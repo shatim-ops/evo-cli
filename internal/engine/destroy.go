@@ -689,10 +689,27 @@ func (e *Engine) finishPendingRules(ctx context.Context, opts DestroyOptions, st
 
 func (e *Engine) printDestroyJSON(out map[string]any) error {
 	var untrusted []string
-	for _, field := range []string{"lost_floating_ip_ids_unconfirmed", "security_group_rules", "vm_id"} {
-		if _, ok := out[field]; ok {
-			untrusted = append(untrusted, field)
+	for _, field := range []string{
+		"floating_ip_unconfirmed",
+		"floating_ip_warning",
+		"lost_floating_ip_ids_unconfirmed",
+		"lost_floating_ips_not_found",
+		"lost_floating_ips_released",
+		"ports_left_open",
+		"security_group_rules",
+		"vm_id",
+		"vm_ip",
+		"vm_name",
+		"warning",
+	} {
+		v, ok := out[field]
+		if !ok {
+			continue
 		}
+		if s, isStr := v.(string); isStr && s == "" {
+			continue
+		}
+		untrusted = append(untrusted, field)
 	}
 	out["_untrusted"] = untrusted
 	return e.Printer.JSON(out)
