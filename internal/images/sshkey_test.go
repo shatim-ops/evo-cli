@@ -516,13 +516,6 @@ func TestFillMetadata_ValidateOwnerKey_AuthorizedKeysOptionsAllowedForModernKeys
 			}
 		}
 
-		if got := FirstUnsupportedDSAKeyLine("# comment\r\nno-pty " + edKey + "\r\n"); got != 0 {
-			t.Errorf("FirstUnsupportedDSAKeyLine(modern) = %d, want 0", got)
-		}
-		if got := FirstUnsupportedDSAKeyLine("# comment\r\nno-pty " + edKey + "\r\nno-pty " + dsaKey + "\r\n"); got != 3 {
-			t.Errorf("FirstUnsupportedDSAKeyLine(mixed) = %d, want 3", got)
-		}
-
 		// FIPS 186-3 2048/256-bit DSA public key blob is also recognized as unsupported ssh-dss.
 		p2048 := new(big.Int).SetBit(new(big.Int), 2047, 1)
 		p2048.SetBit(p2048, 0, 1)
@@ -551,6 +544,7 @@ func TestFillMetadata_ValidateOwnerKey_AuthorizedKeysOptionsAllowedForModernKeys
 		for _, okContent := range []string{
 			"",
 			"# comments only\n\n# second comment\r\n",
+			"# comment\r\nno-pty " + edKey + "\r\n",
 			validBlock,
 		} {
 			if err := ValidateUserAuthorizedKeysContent(".evo/user_authorized_keys", okContent); err != nil {
@@ -579,6 +573,7 @@ func TestFillMetadata_ValidateOwnerKey_AuthorizedKeysOptionsAllowedForModernKeys
 			}{
 				{"dsa_line_1", dsaKey + "\n", "1", true},
 				{"dsa_line_2_after_ed", edKey + "\nno-pty " + dsaKey + "\n", "2", true},
+				{"dsa_line_3_after_comment_and_ed_crlf", "# comment\r\nno-pty " + edKey + "\r\nno-pty " + dsaKey + "\r\n", "3", true},
 				{"dsa2048_line_2", edKey + "\nno-pty " + dsa2048 + "\n", "2", true},
 				{"synthetic_dsa_line_1", "ssh-dss AAAAB3NzaC1kc3M= synth@host\n", "1", false},
 				{"garbage_line_1", "not-a-key-GARBAGE-MARKER\n", "1", false},

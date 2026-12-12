@@ -195,24 +195,6 @@ func ValidateAuthorizedKeysMetadataField(fieldName, raw string) error {
 	return nil
 }
 
-// FirstUnsupportedDSAKeyLine scans content line by line (1-based) and returns
-// the line number of the first non-empty, non-comment line that is a
-// well-formed legacy ssh-dss (DSA) public key (plain or with authorized_keys
-// options), or 0 if none is found.
-func FirstUnsupportedDSAKeyLine(content string) int {
-	for i, line := range strings.Split(content, "\n") {
-		rawLine := strings.TrimSuffix(line, "\r")
-		trimmed := strings.TrimSpace(rawLine)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		if IsUnsupportedDSAKey(trimmed, true) {
-			return i + 1
-		}
-	}
-	return 0
-}
-
 // ErrUnsupportedDSAUserKeysFile builds the CONFIG_INVALID error when a local
 // user authorized_keys file contains an active legacy ssh-dss (DSA) key.
 func ErrUnsupportedDSAUserKeysFile(relPath string, line int) error {
