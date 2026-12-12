@@ -67,10 +67,8 @@ func opTerminal(m map[string]any) bool {
 			return true
 		}
 	}
-	if e, ok := m["error"]; ok && e != nil {
-		if s, isStr := e.(string); !isStr || strings.TrimSpace(s) != "" {
-			return true
-		}
+	if _, _, failed := opFailure(m["error"]); failed {
+		return true
 	}
 	return false
 }

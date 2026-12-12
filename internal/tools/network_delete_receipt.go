@@ -842,7 +842,7 @@ func (r *Registry) readDeleteOperation(ctx context.Context, mc madeCall) deleteO
 	if _, _, refused := opFailure(result["error"]); refused {
 		return deleteRefused
 	}
-	if result["error"] != nil {
+	if !isOpOKError(result["error"]) {
 		return deleteUnreadable
 	}
 	return deleteSucceeded
@@ -988,10 +988,8 @@ func (r *Registry) networkOperation(ctx context.Context, create string, args map
 	if mc.DeleteOperation == id && resource != "" && resource != mc.ID {
 		return answer, failed
 	}
-	if len(op.Error) > 0 && string(op.Error) != "null" {
-		var refusal any
-		_ = json.Unmarshal(op.Error, &refusal)
-		if _, _, denied := opFailure(refusal); denied && mc.DeleteOperation == id {
+	if _, _, denied := opFailure(op.Error); denied {
+		if mc.DeleteOperation == id {
 			if proof.standalone {
 				proof.replace(ctx, nil)
 			} else {
@@ -999,6 +997,9 @@ func (r *Registry) networkOperation(ctx context.Context, create string, args map
 				proof.replace(ctx, &mc)
 			}
 		}
+		return answer, failed
+	}
+	if !isOpOKError(op.Error) {
 		return answer, failed
 	}
 	if mc.OperationID == id && resource == "" {
