@@ -980,9 +980,9 @@ func TestInterfacesList_IncompleteBlocksSGWrites(t *testing.T) {
 // GET /api/v1/vms/{id} from an explicit empty array "interfaces": []:
 //   - explicit "interfaces": [] -> USAGE, 0 PUT, 0 GET /api/v1/interfaces;
 //   - omitted/null "interfaces" -> read complete GET /api/v1/interfaces:
-//     * incomplete/corrupt list (or omitted vm ownership) -> API_ERROR, 0 PUT;
-//     * complete list with VM's interface -> preview / successful PUT;
-//     * complete list with no interface for the VM -> USAGE, 0 PUT.
+//   - incomplete/corrupt list (or omitted vm ownership) -> API_ERROR, 0 PUT;
+//   - complete list with VM's interface -> preview / successful PUT;
+//   - complete list with no interface for the VM -> USAGE, 0 PUT.
 func TestFipAttach_MissingInterfacesFallback(t *testing.T) {
 	const (
 		fipID     = "11111111-1111-4111-8111-111111111111"
