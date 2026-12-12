@@ -1387,6 +1387,18 @@ func inFlightMadeAnswer(tool, resource string, in intent.Intent) string {
 
 func uncertainMadeAnswer(tool, resource string, in intent.Intent) string {
 	readTool, readArgs := madeReadStep(tool, resource)
+	var msg string
+	if readTool != "" {
+		msg = i18n.Tf(
+			"An earlier %s of %s was sent and its outcome is still unknown: no second create was sent. Check %s to verify whether the resource exists; if uncertainty remains, ask the operator to review intent %s and verify the cloud state before taking further action (local manual diagnostic review does not unlock a retry).",
+			"Предыдущий вызов %s для %s был отправлен, но его исход ещё неизвестен: второе создание не отправлено. Проверьте %s, появился ли ресурс; если неопределённость сохраняется, обратитесь к оператору для проверки намерения %s и состояния ресурса в облаке перед дальнейшими действиями (ручное диагностическое закрытие не открывает повторную отправку).",
+			tool, quoteCloud(resource), readTool, quoteCloud(in.ID))
+	} else {
+		msg = i18n.Tf(
+			"An earlier %s of %s was sent and its outcome is still unknown: no second create was sent. Ask the operator to review intent %s and verify the cloud state before taking further action (local manual diagnostic review does not unlock a retry).",
+			"Предыдущий вызов %s для %s был отправлен, но его исход ещё неизвестен: второе создание не отправлено. Обратитесь к оператору для проверки намерения %s и состояния ресурса в облаке перед дальнейшими действиями (ручное диагностическое закрытие не открывает повторную отправку).",
+			tool, quoteCloud(resource), quoteCloud(in.ID))
+	}
 	out := map[string]any{
 		"status": "confirmation_required",
 		"reason": clierrors.CodeConfirmationRequired,
@@ -1398,10 +1410,7 @@ func uncertainMadeAnswer(tool, resource string, in intent.Intent) string {
 			"started_at": in.StartedAt.UTC().Format(time.RFC3339),
 		},
 		"repeat_of": map[string]any{"tool": tool, "started_at": in.StartedAt.UTC().Format(time.RFC3339)},
-		"message": i18n.Tf(
-			"An earlier %s of %s was sent and its outcome is still unknown: no second create was sent. Check %s to verify whether it exists; if it does not, close intent %s explicitly before retrying.",
-			"Предыдущий вызов %s для %s был отправлен, но его исход ещё неизвестен: второе создание не отправлено. Проверьте %s, появился ли ресурс; если его нет, явно закройте намерение %s перед повтором.",
-			tool, quoteCloud(resource), readTool, quoteCloud(in.ID)),
+		"message":   msg,
 	}
 	cloudText(out, "message")
 	if readTool != "" {

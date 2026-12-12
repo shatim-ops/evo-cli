@@ -25,6 +25,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
@@ -1260,10 +1261,13 @@ func TestImageCreate_NormalizedID(t *testing.T) {
 
 // After HTTP 500 + empty ca_list, ca_deploy leaves a sent+ended intent without
 // an accepted ID. A fresh Registry (simulating restart) must keep the uncertain
-// send protected (POST=1) and return an actionable ca_get read step until the
-// app appears or the operator explicitly closes the intent.
+// send protected (POST=1), return an actionable ca_get read step, and direct
+// the caller to ca_get and operator review without falsely promising that
+// closing local diagnostic review unlocks a retry (both before and after a
+// local manual diagnostic decision).
 func TestCADeploy_HTTP500EmptyListRestartSendsOnePost(t *testing.T) {
 	faultToolsIsolate(t)
+	t.Setenv(config.EnvConfigDir, t.TempDir())
 	var mu sync.Mutex
 	listed := false
 	var posts atomic.Int32
@@ -1303,17 +1307,83 @@ func TestCADeploy_HTTP500EmptyListRestartSendsOnePost(t *testing.T) {
 		t.Fatalf("expected 1 sent+ended intent, got %+v", pending)
 	}
 
+	checkUncertainHint := func(phase string, r *Registry) {
+		t.Helper()
+		origLang := i18n.Lang()
+		t.Cleanup(func() { i18n.SetLang(origLang) })
+		for _, tc := range []struct {
+			lang      string
+			wantParts []string
+			forbid    []string
+		}{
+			{
+				lang:      i18n.EN,
+				wantParts: []string{"ca_get", "operator", pending[0].ID},
+				forbid:    []string{"close intent", "explicitly before retrying"},
+			},
+			{
+				lang:      i18n.RU,
+				wantParts: []string{"ca_get", "оператор", pending[0].ID},
+				forbid:    []string{"явно закройте намерение", "перед повтором"},
+			},
+		} {
+			i18n.SetLang(tc.lang)
+			m, text, isErr := callNamed(t, r, "ca_deploy", args)
+			if !isErr || posts.Load() != 1 {
+				t.Fatalf("%s (%s): isErr=%v posts=%d\n%s", phase, tc.lang, isErr, posts.Load(), text)
+			}
+			if m["status"] != "confirmation_required" || m["next_tool"] != "ca_get" {
+				t.Fatalf("%s (%s): expected confirmation_required with ca_get read step, got: %s", phase, tc.lang, text)
+			}
+			if nextArgs, _ := m["next_args"].(map[string]any); nextArgs["name"] != "web-app" {
+				t.Fatalf("%s (%s): expected next_args.name=web-app, got: %s", phase, tc.lang, text)
+			}
+			msg, _ := m["message"].(string)
+			for _, want := range tc.wantParts {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("%s (%s): message missing %q: %q", phase, tc.lang, want, msg)
+				}
+			}
+			for _, bad := range tc.forbid {
+				if strings.Contains(msg, bad) {
+					t.Fatalf("%s (%s): message must not suggest %q: %q", phase, tc.lang, bad, msg)
+				}
+			}
+		}
+		i18n.SetLang(origLang)
+	}
+
 	// Restart (new Registry, same state dir) with list still empty: must NOT send a 2nd POST.
 	r2 := asyncReceiptRegistry(t, root, raProject, "k-ca", "s-ca", api)
-	m2, text2, isErr2 := callNamed(t, r2, "ca_deploy", args)
-	if !isErr2 || posts.Load() != 1 {
-		t.Fatalf("repeat after restart (empty list): isErr=%v posts=%d\n%s", isErr2, posts.Load(), text2)
-	}
-	if m2["status"] != "confirmation_required" || m2["next_tool"] != "ca_get" {
-		t.Fatalf("expected confirmation_required with ca_get read step, got: %s", text2)
-	}
-	if nextArgs, _ := m2["next_args"].(map[string]any); nextArgs["name"] != "web-app" {
-		t.Fatalf("expected next_args.name=web-app, got: %s", text2)
+	checkUncertainHint("before manual diagnostic decision", r2)
+
+	// Record a local manual diagnostic decision where supported (Unix): the
+	// retry barrier MUST remain active (POST=1) with the same honest guidance.
+	if intent.ManualCloseSupported() == nil {
+		cfg := config.Config{Profile: "default", ProjectID: raProject, KeyID: "k-ca", Secret: "s-ca"}
+		load := func() (*intent.ManualSnapshot, error) {
+			return intent.PreviewManual(root, pending[0].ID, cfg.Profile)
+		}
+		snap, err := load()
+		if err != nil {
+			t.Fatalf("PreviewManual: %v", err)
+		}
+		defer snap.Close()
+		owner := intent.ManualOwnerFromConfig(cfg)
+		if err := snap.Eligible(owner, cfg.ProjectID); err != nil {
+			t.Fatalf("Eligible: %v", err)
+		}
+		if err := CheckManualIntentScope(snap.Record, cfg); err != nil {
+			t.Fatalf("CheckManualIntentScope: %v", err)
+		}
+		if err := snap.Apply(load); err != nil {
+			t.Fatalf("Apply manual decision: %v", err)
+		}
+		if marked, err := snap.Marked(); err != nil || !marked {
+			t.Fatalf("expected manual decision to be recorded: marked=%v err=%v", marked, err)
+		}
+		rAfterClose := asyncReceiptRegistry(t, root, raProject, "k-ca", "s-ca", api)
+		checkUncertainHint("after manual diagnostic decision", rAfterClose)
 	}
 
 	// Once the app shows up in ca_list, repeat reports it and still keeps POST=1.
@@ -1962,7 +2032,9 @@ func TestRouteDelete_ClearStandaloneDeletePreservesNewerOperationReceipt(t *test
 
 // When the made/ delete-poll success branch releases the lock during the HTTP
 // poll, a new generation written to deleting/ during that poll must NOT be
-// overwritten when the poll completes.
+// overwritten when the poll completes, AND the public response must reflect
+// the current generation (or a safe read step on uncertainty) rather than a
+// stale status=deleted for the older operation.
 func TestRouteDelete_MadeSuccessPollPreservesConcurrentNewGeneration(t *testing.T) {
 	faultToolsIsolate(t)
 	const (
@@ -1971,83 +2043,137 @@ func TestRouteDelete_MadeSuccessPollPreservesConcurrentNewGeneration(t *testing.
 		oldDelOp = "00000000-0000-4000-8000-00000000d401"
 		newDelOp = "00000000-0000-4000-8000-00000000d402"
 	)
-	inPoll := make(chan struct{})
-	releasePoll := make(chan struct{})
 	routeListPath := "/v1/vpcs/" + faultVPC + "/routes/static"
 
-	api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		rec := httptest.NewRecorder()
-		rec.Header().Set("Content-Type", "application/json")
-		switch {
-		case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
-			fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
-		case req.Method == http.MethodGet && req.URL.Path == routeListPath:
-			fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"10.88.0.0/24"}]}`, routeID)
-		case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/operations/"+oldDelOp:
-			close(inPoll)
-			<-releasePoll
-			fmt.Fprintf(rec, `{"id":%q,"done":true,"resourceId":%q}`, oldDelOp, routeID)
-		default:
-			http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+	runCase := func(t *testing.T, injectConcurrent func(t *testing.T, r *Registry, eng *engine.Engine, root, target, fileKey string) []byte, wantOp, wantNextTool string) {
+		t.Helper()
+		inPoll := make(chan struct{})
+		releasePoll := make(chan struct{})
+
+		api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+				fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+			case req.Method == http.MethodGet && req.URL.Path == routeListPath:
+				fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"10.88.0.0/24"}]}`, routeID)
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/operations/"+oldDelOp:
+				close(inPoll)
+				<-releasePoll
+				fmt.Fprintf(rec, `{"id":%q,"done":true,"resourceId":%q}`, oldDelOp, routeID)
+			default:
+				http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+			}
+			return rec.Result(), nil
+		})
+
+		root := t.TempDir()
+		r := asyncReceiptRegistry(t, root, raProject, "k-vpc", "s-vpc", api)
+		eng, err := r.engineFor(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return rec.Result(), nil
+		target := "vpc_id=" + faultVPC
+
+		// Seed a signed made/ receipt with oldDelOp already bound.
+		mc := madeCall{
+			Tool:            "vpc_route_create",
+			Name:            "10.88.0.0/24",
+			Target:          target,
+			ProjectID:       raProject,
+			Key:             eng.Maker(),
+			KeyFingerprint:  makerFingerprint(eng),
+			ID:              routeID,
+			OperationID:     createOp,
+			DeleteOperation: oldDelOp,
+			DeleteStartedAt: time.Now().UnixNano(),
+			Next:            "vpc_operation",
+			NextArgs:        map[string]any{"operation_id": createOp},
+			StartedAt:       time.Now(),
+		}
+		mc.OperationMAC = mc.operationMAC(eng)
+		mc.DeleteMAC = mc.deleteMAC(eng)
+		if !r.saveMade(MadeDir(root), networkMadeKey(mc), mc, eng) {
+			t.Fatal("failed to save seeded made/ receipt")
+		}
+
+		var (
+			gotMap  map[string]any
+			gotText string
+			gotErr  bool
+		)
+		doneCh := make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			gotMap, gotText, gotErr = callNamed(t, r, "vpc_route_delete", map[string]any{"vpc_id": faultVPC, "route_id": routeID, "confirmed": true})
+		}()
+		<-inPoll
+
+		// While oldDelOp is polling with lock released, write a newer generation to deleting/.
+		fileKey := standaloneDeleteKey("vpc_route_create", raProject, target, routeID)
+		newerBytes := injectConcurrent(t, r, eng, root, target, fileKey)
+
+		close(releasePoll)
+		<-doneCh
+
+		gotBytes, err := os.ReadFile(filepath.Join(networkDeleteDir(root), fileKey))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotBytes, newerBytes) {
+			t.Fatalf("new generation in deleting/ was overwritten during made/ poll:\ngot:  %s\nwant: %s", gotBytes, newerBytes)
+		}
+		if gotErr {
+			t.Fatalf("expected non-error progress response, got error: %s", gotText)
+		}
+		if gotMap["status"] != "deleting" {
+			t.Fatalf("expected status=deleting for concurrent generation (never stale deleted), got: %s", gotText)
+		}
+		if gotMap["next_tool"] != wantNextTool {
+			t.Fatalf("expected next_tool=%q, got: %s", wantNextTool, gotText)
+		}
+		if wantOp != "" {
+			if gotMap["operation_id"] != wantOp {
+				t.Fatalf("expected operation_id=%q, got: %s", wantOp, gotText)
+			}
+			if nextArgs, _ := gotMap["next_args"].(map[string]any); nextArgs["operation_id"] != wantOp {
+				t.Fatalf("expected next_args.operation_id=%q, got: %s", wantOp, gotText)
+			}
+		} else {
+			if _, hasOp := gotMap["operation_id"]; hasOp {
+				t.Fatalf("expected no stale operation_id on uncertain read step, got: %s", gotText)
+			}
+			if nextArgs, _ := gotMap["next_args"].(map[string]any); nextArgs["vpc_id"] != faultVPC {
+				t.Fatalf("expected next_args.vpc_id=%q, got: %s", faultVPC, gotText)
+			}
+		}
+	}
+
+	t.Run("pending_generation_B", func(t *testing.T) {
+		runCase(t, func(t *testing.T, r *Registry, eng *engine.Engine, root, target, fileKey string) []byte {
+			newerMC := r.newStandaloneDeleteReceipt(eng, raProject, "vpc_route_create", target, routeID, "", newDelOp)
+			b, err := r.writeStandaloneDeleteLocked(root, true, fileKey, newerMC)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return b
+		}, newDelOp, "vpc_operation")
 	})
 
-	root := t.TempDir()
-	r := asyncReceiptRegistry(t, root, raProject, "k-vpc", "s-vpc", api)
-	eng, err := r.engineFor(context.Background(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	target := "vpc_id=" + faultVPC
-
-	// Seed a signed made/ receipt with oldDelOp already bound.
-	mc := madeCall{
-		Tool:            "vpc_route_create",
-		Name:            "10.88.0.0/24",
-		Target:          target,
-		ProjectID:       raProject,
-		Key:             eng.Maker(),
-		KeyFingerprint:  makerFingerprint(eng),
-		ID:              routeID,
-		OperationID:     createOp,
-		DeleteOperation: oldDelOp,
-		DeleteStartedAt: time.Now().UnixNano(),
-		Next:            "vpc_operation",
-		NextArgs:        map[string]any{"operation_id": createOp},
-		StartedAt:       time.Now(),
-	}
-	mc.OperationMAC = mc.operationMAC(eng)
-	mc.DeleteMAC = mc.deleteMAC(eng)
-	if !r.saveMade(MadeDir(root), networkMadeKey(mc), mc, eng) {
-		t.Fatal("failed to save seeded made/ receipt")
-	}
-
-	doneCh := make(chan struct{})
-	go func() {
-		defer close(doneCh)
-		_, _, _ = callNamed(t, r, "vpc_route_delete", map[string]any{"vpc_id": faultVPC, "route_id": routeID, "confirmed": true})
-	}()
-	<-inPoll
-
-	// While oldDelOp is polling with lock released, write a newer generation to deleting/.
-	fileKey := standaloneDeleteKey("vpc_route_create", raProject, target, routeID)
-	newerMC := r.newStandaloneDeleteReceipt(eng, raProject, "vpc_route_create", target, routeID, "", newDelOp)
-	newerBytes, err := r.writeStandaloneDeleteLocked(root, true, fileKey, newerMC)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	close(releasePoll)
-	<-doneCh
-
-	gotBytes, err := os.ReadFile(filepath.Join(networkDeleteDir(root), fileKey))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(gotBytes, newerBytes) {
-		t.Fatalf("new generation in deleting/ was overwritten during made/ poll:\ngot:  %s\nwant: %s", gotBytes, newerBytes)
-	}
+	t.Run("uncertain_corrupted_generation_B", func(t *testing.T) {
+		runCase(t, func(t *testing.T, _ *Registry, _ *engine.Engine, root, _, fileKey string) []byte {
+			dir := networkDeleteDir(root)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			raw := []byte(`{"tool":"vpc_route_create"`)
+			if err := os.WriteFile(filepath.Join(dir, fileKey), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return raw
+		}, "", "vpc_routes")
+	})
 }
 
 // intent.ReadRecordsContext bounds single file size and honors cancellation,
@@ -2115,5 +2241,262 @@ func TestAsyncReceiptRead_IntentSizeLimitContextCancelAndTargetScopedSnapshot(t 
 	snapsScoped, err := r.snapshotStandaloneTargetBeforePlan(withCallProject(context.Background(), raProject), "vpc_route_create", target, wantRoute)
 	if err != nil || len(snapsScoped) != 1 || snapsScoped[wantKey] != wantDigest {
 		t.Fatalf("scoped snapshotStandaloneTargetBeforePlan: err=%v len=%d", err, len(snapsScoped))
+	}
+}
+
+// When acquiring LockCreate fails on completion, made/ must NOT be published
+// without the lock; instead the sent intent is kept with accepted identifiers
+// so the next call stays protected against sending a second POST.
+func TestAsyncCertIssueLE_PublishLockFailureKeepsSentIntentAndPreventsSecondPost(t *testing.T) {
+	faultToolsIsolate(t)
+	oldTimeout := madePublishLockTimeout
+	madePublishLockTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { madePublishLockTimeout = oldTimeout })
+
+	const opID = "00000000-0000-4000-8000-00000000c501"
+	var posts atomic.Int32
+	var opPolls atomic.Int32
+	root := t.TempDir()
+	scope := madeCreateLockScope("cert_issue_le", raProject, "site-cert")
+	var heldLock *os.File
+	var heldLockMu sync.Mutex
+
+	api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		switch {
+		case req.Method == http.MethodGet && req.URL.Path == "/v1/certificate":
+			io.WriteString(rec, `{"data":[]}`)
+		case req.Method == http.MethodPost && req.URL.Path == "/v1/certificate:issue_lenc_cert":
+			posts.Add(1)
+			// Hold the target create lock across completion so end() cannot
+			// acquire LockCreate when attempting to publish made/.
+			l, err := intent.LockCreate(context.Background(), intent.Dir(root), scope)
+			if err != nil {
+				t.Errorf("LockCreate during POST: %v", err)
+			} else {
+				heldLockMu.Lock()
+				heldLock = l
+				heldLockMu.Unlock()
+			}
+			fmt.Fprintf(rec, `{"id":%q,"done":false}`, opID)
+		case req.Method == http.MethodGet && req.URL.Path == "/v1/operation/"+opID:
+			opPolls.Add(1)
+			fmt.Fprintf(rec, `{"id":%q,"done":false}`, opID)
+		default:
+			http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+		}
+		return rec.Result(), nil
+	})
+	t.Cleanup(func() {
+		heldLockMu.Lock()
+		if heldLock != nil {
+			_ = heldLock.Close()
+			heldLock = nil
+		}
+		heldLockMu.Unlock()
+	})
+
+	r1 := asyncReceiptRegistry(t, root, raProject, "k-cert-lock", "s-cert-lock", api)
+	args := map[string]any{"name": "site-cert", "dns_names": []any{"site.example.com"}, "confirmed": true}
+
+	// 1. First confirmed call sends POST=1, but LockCreate times out during completion.
+	if _, text, isErr := callNamed(t, r1, "cert_issue_le", args); isErr || posts.Load() != 1 {
+		t.Fatalf("first cert_issue_le: isErr=%v posts=%d\n%s", isErr, posts.Load(), text)
+	}
+
+	// 2. made/ must NOT have been published without holding the lock.
+	if entries, err := os.ReadDir(MadeDir(root)); err == nil && len(entries) > 0 {
+		t.Fatalf("expected no unlocked made/ receipt after LockCreate failure, got %d entries", len(entries))
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("reading MadeDir: %v", err)
+	}
+
+	// 3. The sent intent MUST remain on disk with the accepted operation ID and MAC.
+	pending := intent.Pending(intent.Dir(root))
+	if len(pending) != 1 {
+		t.Fatalf("expected 1 preserved sent intent, got %d: %+v", len(pending), pending)
+	}
+	in := pending[0]
+	if !in.Sent || !in.Ended || in.AcceptedOperation != opID || len(in.OperationMAC) == 0 {
+		t.Fatalf("expected sent+ended intent with AcceptedOperation=%q and MAC, got %+v", opID, in)
+	}
+
+	// 4. Release the lock; a subsequent confirmed call (fresh Registry) must
+	// resolve the accepted operation from the preserved intent with POST=1.
+	heldLockMu.Lock()
+	if heldLock != nil {
+		_ = heldLock.Close()
+		heldLock = nil
+	}
+	heldLockMu.Unlock()
+
+	r2 := asyncReceiptRegistry(t, root, raProject, "k-cert-lock", "s-cert-lock", api)
+	m2, text2, isErr2 := callNamed(t, r2, "cert_issue_le", args)
+	if isErr2 || posts.Load() != 1 || opPolls.Load() < 1 {
+		t.Fatalf("repeat cert_issue_le after lock release: isErr=%v posts=%d opPolls=%d\n%s", isErr2, posts.Load(), opPolls.Load(), text2)
+	}
+	if m2["status"] != "waiting" || m2["next_tool"] != "cert_operation" {
+		t.Fatalf("expected waiting with cert_operation next_tool, got: %s", text2)
+	}
+	if nextArgs, _ := m2["next_args"].(map[string]any); nextArgs["operation_id"] != opID {
+		t.Fatalf("expected next_args.operation_id=%q, got: %s", opID, text2)
+	}
+}
+
+type cancelAfterChecksCtx struct {
+	context.Context
+	remaining atomic.Int32
+}
+
+func (c *cancelAfterChecksCtx) Err() error {
+	if c.remaining.Add(-1) < 0 {
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
+
+// finishedDeleteSend propagates ctx into intent.ReadRecordsContext so a
+// cancelled caller stops traversing intent records and releases the target lock
+// for subsequent callers.
+func TestRouteDelete_FinishedDeleteSendHonorsContextCancelAndReleasesLock(t *testing.T) {
+	faultToolsIsolate(t)
+	const (
+		routeID  = "00000000-0000-4000-8000-00000000a601"
+		createOp = "00000000-0000-4000-8000-00000000c601"
+		nextOp   = "00000000-0000-4000-8000-00000000c602"
+		subnet   = "10.99.0.0/24"
+	)
+	root := t.TempDir()
+	var posts atomic.Int32
+	var listCalls atomic.Int32
+	var cancelFirstCall context.CancelFunc
+	routeListPath := "/v1/vpcs/" + faultVPC + "/routes/static"
+
+	api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		switch {
+		case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+			fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+		case req.Method == http.MethodGet && req.URL.Path == routeListPath:
+			if listCalls.Add(1) == 1 && cancelFirstCall != nil {
+				// Cancel right as the empty route list returns, before
+				// pendingNetworkDelete calls finishedDeleteSend(ctx).
+				cancelFirstCall()
+			}
+			io.WriteString(rec, `{"routes":[]}`)
+		case req.Method == http.MethodPost && req.URL.Path == routeListPath:
+			posts.Add(1)
+			fmt.Fprintf(rec, `{"id":%q,"done":false,"resourceId":"00000000-0000-4000-8000-00000000a602"}`, nextOp)
+		default:
+			http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+		}
+		return rec.Result(), nil
+	})
+
+	r := asyncReceiptRegistry(t, root, raProject, "k-fin", "s-fin", api)
+	eng, err := r.engineFor(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := "vpc_id=" + faultVPC
+
+	// Seed extra intent files plus the matching sent vpc_route_delete intent.
+	for i := range 6 {
+		filler, err := intent.Open(intent.Dir(root), intent.Intent{
+			Tool: "disk_create", Name: fmt.Sprintf("filler-%d", i), ProjectID: raProject,
+			StartedAt: time.Now(), Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		filler.Sent = true
+		intent.End(filler, history.Outcome{Result: history.Unknown})
+	}
+	delRec, err := intent.Open(intent.Dir(root), intent.Intent{
+		Tool: "vpc_route_delete", Name: routeID, Target: target, ProjectID: raProject,
+		Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng), StartedAt: time.Now(), Counts: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delRec.Sent = true
+	intent.End(delRec, history.Outcome{Result: history.Unknown})
+
+	// Seed a signed made/ receipt with an unresolved delete (no DeleteOperation,
+	// DeleteSender pointing to the finished delete intent).
+	mc := madeCall{
+		Tool:            "vpc_route_create",
+		Name:            subnet,
+		Target:          target,
+		ProjectID:       raProject,
+		Key:             eng.Maker(),
+		KeyFingerprint:  makerFingerprint(eng),
+		ID:              routeID,
+		OperationID:     createOp,
+		DeleteStartedAt: time.Now().UnixNano(),
+		DeleteSender:    delRec.ID,
+		Next:            "vpc_operation",
+		NextArgs:        map[string]any{"operation_id": createOp},
+		StartedAt:       time.Now(),
+	}
+	mc.OperationMAC = mc.operationMAC(eng)
+	mc.DeleteMAC = mc.deleteMAC(eng)
+	if !r.saveMade(MadeDir(root), networkMadeKey(mc), mc, eng) {
+		t.Fatal("failed to save seeded made/ receipt")
+	}
+
+	// 1. Direct unit check: finishedDeleteSend honors both pre-cancelled and
+	// mid-traversal cancelled contexts, and succeeds with an active context.
+	d := networkDeletion{intentDir: intent.Dir(root), made: mc, eng: eng}
+	if !d.finishedDeleteSend(context.Background()) {
+		t.Fatal("finishedDeleteSend(Background) = false, want true")
+	}
+	preCancelled, cancelPre := context.WithCancel(context.Background())
+	cancelPre()
+	if d.finishedDeleteSend(preCancelled) {
+		t.Fatal("finishedDeleteSend(preCancelled) = true, want false")
+	}
+	midCancel := &cancelAfterChecksCtx{Context: context.Background()}
+	midCancel.remaining.Store(3) // passes initial check + dir open, cancels mid-entry scan
+	if d.finishedDeleteSend(midCancel) {
+		t.Fatal("finishedDeleteSend(midCancel) = true, want false")
+	}
+
+	// 2. End-to-end under target lock: first vpc_route_create gets cancelled
+	// before finishedDeleteSend, leaves receipt intact with POST=0, and releases
+	// the target lock so a second call proceeds cleanly.
+	createArgs := map[string]any{
+		"vpc_id":          faultVPC,
+		"subnet":          subnet,
+		"next_hop_vip_id": resOther,
+		"confirmed":       true,
+	}
+	tl, ok := r.Lookup("vpc_route_create")
+	if !ok {
+		t.Fatal("vpc_route_create not found")
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	cancelFirstCall = cancel1
+	text1, _ := tl.Handler(ctx1, createArgs)
+	cancel1()
+	if posts.Load() != 0 {
+		t.Fatalf("cancelled first vpc_route_create sent POST (%d): %s", posts.Load(), text1)
+	}
+	var m1 map[string]any
+	if err := json.Unmarshal([]byte(text1), &m1); err != nil || m1["status"] != "waiting" {
+		t.Fatalf("expected waiting response on cancelled finishedDeleteSend, got: %s", text1)
+	}
+	receiptPath := filepath.Join(MadeDir(root), networkMadeKey(mc))
+	if _, err := os.Stat(receiptPath); err != nil {
+		t.Fatalf("expected made/ receipt to remain after cancelled traversal, err=%v", err)
+	}
+
+	// 3. Next caller with live context acquires the released target lock, sees
+	// finishedDeleteSend == true, retires the stale receipt, and sends POST=1.
+	m2, text2, isErr2 := callNamed(t, r, "vpc_route_create", createArgs)
+	if isErr2 || posts.Load() != 1 || m2["operation_id"] != nextOp {
+		t.Fatalf("second vpc_route_create after lock release: isErr=%v posts=%d\n%s", isErr2, posts.Load(), text2)
 	}
 }

@@ -26,6 +26,10 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
+type madeCreateScopeKey struct{}
+
+var madePublishLockTimeout = engine.PreviewLookupTimeout
+
 // beginIntent writes the intent of a consented call before it goes to the
 // cloud, at the one gate of consent (D35): a process cut between the
 // consent and the cloud's answer leaves it, and the next run names it
@@ -105,6 +109,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		own.open, own.hasOpen = rec, true
 	}
 	forgetPending(ctx)
+	madeScope, _ := ctx.Value(madeCreateScopeKey{}).(string)
 	return func(answer string) {
 		// Whatever the end does to the record, the call reads the
 		// directory anew after it.
@@ -181,12 +186,25 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		}
 		// A create the platform took whose operation goes on: the same
 		// call again reads it (rememberMade, repeatOfMade); a delete that
-		// answers its resource gone ends it (forgetMadeOf). If saving the
-		// receipt fails, keep the sent intent with the accepted identifiers so
+		// answers its resource gone ends it (forgetMadeOf). When madeScope is
+		// set, serialize made/ publication and intent retirement under the
+		// shared target lock; if acquiring that lock fails, never publish made/
+		// unlocked — keep the sent intent with the accepted identifiers so
 		// repeats never send a second create.
-		if !r.rememberMade(rec, args, answer, eng) && (networkCreate(name) || rec.Key != nil) {
-			rec.Sent = rec.Sent || callSent(ctx)
-			if id, _, nextArgs, ok := madeGoesOn(name, answer); ok {
+		if id, _, nextArgs, goesOn := madeGoesOn(name, answer); goesOn {
+			var publishLock *os.File
+			var lockErr error
+			if madeScope != "" {
+				lockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), madePublishLockTimeout)
+				publishLock, lockErr = intent.LockCreate(lockCtx, dir, madeScope)
+				cancel()
+				if publishLock != nil {
+					defer publishLock.Close()
+				}
+			}
+			published := lockErr == nil && r.rememberMade(rec, args, answer, eng)
+			if !published && (networkCreate(name) || rec.Key != nil || madeScope != "") {
+				rec.Sent = true
 				rec.AcceptedID = firstNonEmptyStr(rec.AcceptedID, id, out.ResourceID)
 				rec.AcceptedOperation = firstNonEmptyStr(rec.AcceptedOperation, strings.TrimSpace(stringArg(nextArgs, "operation_id")), answerOperationID(answer), out.OperationID)
 				if rec.AcceptedOperation != "" && len(rec.OperationMAC) == 0 && eng != nil {
@@ -195,9 +213,9 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 					}
 					rec.OperationMAC = networkReceipt(rec).operationMAC(eng)
 				}
+				intent.End(rec, out)
+				return
 			}
-			intent.End(rec, out)
-			return
 		}
 		forgetDeletedMade(root, name, args, answer, r.sameRecordProject(rec.ProjectID))
 		intent.Close(rec, out)

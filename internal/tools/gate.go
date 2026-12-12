@@ -10,11 +10,9 @@ import (
 	"os"
 
 	"github.com/shatim-ops/evo-cli/internal/confirm"
-	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
-	"github.com/shatim-ops/evo-cli/internal/intent"
 )
 
 // The gate of consent is one function of the registry (owner's decision
@@ -282,27 +280,17 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 			end = func(answer string) { cutSendOf(ctx, held, answer) }
 		} else {
 			var err error
-			end, err = r.beginIntent(ctx, t.Name, args)
+			intentCtx := ctx
+			if madeScope != "" {
+				intentCtx = context.WithValue(ctx, madeCreateScopeKey{}, madeScope)
+			}
+			end, err = r.beginIntent(intentCtx, t.Name, args)
 			if madeLock != nil {
 				_ = madeLock.Close()
 				madeLock = nil
 			}
 			if err != nil {
 				return errResult(err), true
-			}
-			if madeScope != "" {
-				if root, rooted := r.stateDir(); rooted {
-					origEnd := end
-					end = func(answer string) {
-						lockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), engine.PreviewLookupTimeout)
-						l, _ := intent.LockCreate(lockCtx, intent.Dir(root), madeScope)
-						cancel()
-						if l != nil {
-							defer l.Close()
-						}
-						origEnd(answer)
-					}
-				}
 			}
 		}
 		// A handler that panics does not return: the server recovers it,
