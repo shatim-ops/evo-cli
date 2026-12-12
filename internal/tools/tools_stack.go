@@ -1048,7 +1048,7 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 		"cost":       s.stackCost(ctx, job),
 		// The instruction about consent, in next as deploy_plan has it
 		// (A9, decision 21.10).
-		"next": i18n.T("The stack is BILLABLE: show the user the steps and the cost, and on explicit approval call stack_apply with this job_id and confirmed=true.",
+		"next": i18n.T("The stack is BILLABLE: show the user the steps and the cost, and on explicit approval call stack_apply with this job_id.",
 			fmt.Sprintf("Стек ПЛАТНЫЙ: покажите пользователю шаги и стоимость и только после явного согласия выполните evo stack apply %s.", job.ID)),
 	}
 	if s.readOnly {
@@ -1447,8 +1447,8 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 		// unchanged compose file (unchanged: true).
 		if job.Done() {
 			preview["unchanged"] = true
-			preview["message"] = i18n.Tf("Stack job %s is done already: every step is made. stack_apply has nothing to do, and called with confirmed=true it creates nothing; stack_status shows the stack.",
-				"Задание стека %s уже выполнено: все шаги сделаны. stack_apply делать нечего, вызов с confirmed=true ничего не создаст; стек показывает stack_status.", id)
+			preview["message"] = i18n.Tf("Stack job %s is done already: every step is made. stack_apply has nothing to do and applying it creates nothing; stack_status shows the stack.",
+				"Задание стека %s уже выполнено: все шаги сделаны. stack_apply делать нечего, повторное применение ничего не создаст; стек показывает stack_status.", id)
 		}
 		return preview, nil
 	}
@@ -1811,7 +1811,7 @@ func (s *Registry) handleStackStatus(ctx context.Context, args map[string]any) (
 		maps.Copy(shown, job.Passwords())
 		if job.Planned() {
 			out := compact(job)
-			out["note"] = i18n.T("Not started: call stack_apply with this job_id and confirmed=true after the user approved the plan. stack_status only reports progress.",
+			out["note"] = i18n.T("Not started: call stack_apply with this job_id after the user approved the plan. stack_status only reports progress.",
 				fmt.Sprintf("Не начато: выполните evo stack apply %s после того, как пользователь одобрил план. evo stack status только сообщает ход.", job.ID))
 			return toJSON(out), false
 		}

@@ -221,7 +221,9 @@ func (s *Registry) planSnatDelete(ctx context.Context, args map[string]any) (*Pl
 			if err := eng.Cloud.DeleteNATGateway(ctx, id, eng.Config.ProjectID); err != nil {
 				return s.deleteFailed("snat_delete", id, fmt.Errorf(i18n.T("delete SNAT gateway: %w", "удаление шлюза SNAT: %w"), err))
 			}
-			return toJSON(map[string]any{"status": "deleted", "id": id}), false
+			out := map[string]any{"status": "deleted", "id": id}
+			cloudText(out, "id")
+			return toJSON(out), false
 		}), nil
 }
 
