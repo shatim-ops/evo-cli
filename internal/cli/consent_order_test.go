@@ -844,9 +844,16 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 		// world that has none of them (404), a call refused before the
 		// question must be refused with consent too, and not write.
 		plain := consentCase{name: "the preview's own reads are gone", args: copyArgs(base)}
-		call(tl, plain, false)
+		plainBefore, _, _ := call(tl, plain, false)
 		previewOnly := readsOf()
-		call(tl, plain, true)
+		plainConfirmed := plain
+		if tl.Name == "deploy" {
+			if tok, _ := plainBefore["preview_token"].(string); tok != "" {
+				plainConfirmed.args = copyArgs(plain.args)
+				plainConfirmed.args["preview_token"] = tok
+			}
+		}
+		call(tl, plainConfirmed, true)
 		for r := range readsOf() {
 			delete(previewOnly, r)
 		}
@@ -946,9 +953,15 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 			}
 			if tl.Name == "deploy" && before["status"] == "confirmation_required" && after["status"] == "confirmation_required" && writes == 0 {
 				// MCP deploy requires a prior preview in the same server instance
-				// before confirmed=true executes; now that before pinned the
-				// preview, run the confirmed call to test post-consent behavior.
-				after, failed, writes = call(tl, c, true)
+				// and its one-use preview_token before confirmed=true executes;
+				// now that before issued one, run the confirmed call to test
+				// post-consent behavior.
+				withToken := c
+				if tok, _ := before["preview_token"].(string); tok != "" {
+					withToken.args = copyArgs(c.args)
+					withToken.args["preview_token"] = tok
+				}
+				after, failed, writes = call(tl, withToken, true)
 				emptyIn(key+" (after consent)", after)
 			}
 			if writes > 0 && !failed && jobStarts[tl.Name] == "" {

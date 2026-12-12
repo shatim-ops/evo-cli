@@ -836,6 +836,11 @@ func computeParity(r *http.Request) *httptest.ResponseRecorder {
 	switch r.URL.Path {
 	case "/api/v1/vms/" + parityVM:
 		_, _ = io.WriteString(w, `{"id":"`+parityVM+`","name":"web","state":"running","interfaces":[{"id":"`+parityNIC+`","name":"eth0","type":"regular","ip_address":"192.0.2.5"}]}`)
+	case "/api/v1/floating-ips/" + parityRecordedFIP:
+		if r.Method != http.MethodGet {
+			return nil
+		}
+		_, _ = io.WriteString(w, `{"id":"`+parityRecordedFIP+`","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"`+parityVM+`"}}`)
 	case "/api/v1/vms/" + parityStoppedVM:
 		if r.Method != http.MethodGet {
 			return nil

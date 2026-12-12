@@ -352,6 +352,7 @@ func first(a roAnswer, _ []string) roAnswer { return a }
 func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[string]any, takeWrites func() []string) []string {
 	t.Helper()
 	var bad []string
+	var deployToken string
 	call := func(confirmed bool, do func(params any) roAnswer) (roAnswer, []string) {
 		a := copyArgs(args)
 		teardown := func() {}
@@ -364,6 +365,9 @@ func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[
 		}
 		if confirmed {
 			a["confirmed"] = true
+			if deployToken != "" {
+				a["preview_token"] = deployToken
+			}
 		}
 		takeWrites()
 		ans := do(map[string]any{"name": tl.Name, "arguments": a})
@@ -377,6 +381,9 @@ func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[
 
 	needs := tools.NeedsConsent(tl, args)
 	plain, plainWrites := call(false, plainCall)
+	if tl.Name == "deploy" {
+		deployToken, _ = parseObject(plain.text)["preview_token"].(string)
+	}
 	if gated := parseObject(plain.text)["status"] == "confirmation_required"; gated != needs {
 		bad = append(bad, fmt.Sprintf("%s: without confirmed the handler gates: %v, tools.NeedsConsent: %v: %s", tl.Name, gated, needs, clipLine(plain.text)))
 	}

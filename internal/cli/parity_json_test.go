@@ -391,6 +391,8 @@ var (
 	// deployKey: the preview of deploy_apply (FB180-7); its comment is
 	// quoted, and the quotes escaped once more inside a JSON string.
 	deployKey = regexp.MustCompile(`SHA256:[A-Za-z0-9+/]+(( \\?"[^"\\]*\\?")? \((the agent's deploy key of evo|ключ развёртывания evo для агента)\))`)
+	// deployPreviewTokenRe: the one-use random token issued on each deploy preview.
+	deployPreviewTokenRe = regexp.MustCompile(`"preview_token":\s*"[0-9a-f]{32}"`)
 )
 
 // sameVolatile reads the ids and the times each call makes anew as one.
@@ -408,6 +410,7 @@ func sameVolatile(s string) string {
 	s = stamp.ReplaceAllString(s, "<time>")
 	s = planName.ReplaceAllString(s, "-<minute>")
 	s = deployKey.ReplaceAllString(s, "SHA256:<deploy key>$1")
+	s = deployPreviewTokenRe.ReplaceAllString(s, `"preview_token": "<token>"`)
 	s = failedReads.ReplaceAllString(s, `"failed_reads": "<n>"`)
 	return latency.ReplaceAllString(s, "reachable (<latency>)")
 }
