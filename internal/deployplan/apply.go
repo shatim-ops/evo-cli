@@ -43,9 +43,22 @@ type ApplyResult struct {
 	VMID     string `json:"vm_id"`
 	Status   string `json:"status"`
 	PublicIP string `json:"public_ip,omitempty"`
-	// FloatingIPID is the VM's floating IP, kept in the state so destroy
-	// releases exactly it (QA r3 R2).
+	// FloatingIPID is the VM's evo-owned floating IP, kept in the state so
+	// destroy releases exactly it (QA r3 R2).
 	FloatingIPID string `json:"floating_ip_id,omitempty"`
+	// PendingFloatingIPID is a floating IP ID tracked only to resume an
+	// unfinished attachment without granting default destroy release rights
+	// (e.g. an older plan's attach_fip_id or an attaching external address).
+	PendingFloatingIPID string `json:"-"`
+	// FloatingIPExternal reports that PublicIP (or PendingFloatingIPID) came
+	// from an already-attached or pre-selected floating IP whose evo provenance
+	// was not confirmed, so destroy keeps it by default unless release_ip=true
+	// is explicitly requested.
+	FloatingIPExternal bool `json:"-"`
+	// FIPActionChanged reports that the confirmed floating IP reuse could no
+	// longer be fulfilled without switching to a paid create: no POST was sent
+	// and the caller must keep the plan and ask for fresh confirmation.
+	FIPActionChanged bool `json:"-"`
 	// LostFloatingIP is the name of the VM's floating IP whose create got
 	// no answer: it may exist and be billed (floatingip.LostError). The
 	// tool keeps its mark in the state.
@@ -57,6 +70,10 @@ type ApplyResult struct {
 	VMStatus   string `json:"vm_status,omitempty"`
 	ElapsedSec int    `json:"elapsed_sec"`
 	Note       string `json:"note,omitempty"`
+	// FIPNote is the localized diagnostic of the floating IP step alone, kept
+	// separate from English-only adopt/SSH/port notes so localized error
+	// answers never interpolate English prose.
+	FIPNote string `json:"-"`
 
 	// Ports is what Apply recorded about the security group: the group, the
 	// ports the VM needs and the rules Apply created (the caller keeps them
@@ -100,6 +117,9 @@ type ApplyOptions struct {
 	OnAccepted func(vmID string) error
 	// PollInterval overrides the VM polling interval when positive (defaults to pollInterval).
 	PollInterval time.Duration
+	// RefreshAuth, when set, refreshes the cloud API token after a single
+	// refused token (401) on a read after a write (for example, machine sleep).
+	RefreshAuth func(context.Context) error
 }
 
 // PlanPasswordFields returns the dynamic access-password metadata fields that
@@ -197,23 +217,24 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		switch existing.Status {
 		case "", "running", "active", "creating", "building", "starting", "pending":
 			show.step(i18n.Tf("Adopting VM %s: it already exists…", "Беру ВМ %s: она уже есть…", plan.VM.Name))
-			res, err := finishApply(ctx, cloud, plan, existing, start, pollTimeout, opts.PollInterval, until, show, note)
+			res, err := finishApply(ctx, cloud, plan, existing, start, pollTimeout, opts.PollInterval, until, show, note, opts.RefreshAuth)
 			if res != nil {
 				res.Adopted = true
 			}
 			return res, err
 		}
-		ip, fipID := attachedFloatingIP(ctx, cloud, existing.ID)
+		ip, fipID, fipExternal := attachedFloatingIP(ctx, cloud, plan, existing.ID, opts.RefreshAuth)
 		safeStatus := provision.SafeVMStatus(existing.Status)
 		return &ApplyResult{
-			VMID:         existing.ID,
-			Status:       safeStatus,
-			PublicIP:     ip,
-			FloatingIPID: fipID,
-			SSH:          sshString(plan.SSH.Login, ip),
-			ElapsedSec:   int(clock.Since(start).Seconds()),
-			Adopted:      true,
-			Note:         note + "; it is " + strconv.Quote(safeStatus) + ": start it in the Cloud.ru console, then call deploy_apply again; whether to delete it instead (destroy) — ask the person",
+			VMID:               existing.ID,
+			Status:             safeStatus,
+			PublicIP:           ip,
+			FloatingIPID:       fipID,
+			FloatingIPExternal: fipExternal,
+			SSH:                sshString(plan.SSH.Login, ip),
+			ElapsedSec:         int(clock.Since(start).Seconds()),
+			Adopted:            true,
+			Note:               note + "; it is " + strconv.Quote(safeStatus) + ": start it in the Cloud.ru console, then call deploy_apply again; whether to delete it instead (destroy) — ask the person",
 		}, nil
 	}
 
@@ -369,7 +390,7 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	}
 
 	show.done(i18n.Tf("Request accepted: VM %s, id %q", "Запрос принят: ВМ %s, id %q", plan.VM.Name, vm.ID))
-	return finishApply(ctx, cloud, plan, vm, start, pollTimeout, opts.PollInterval, until, show, "")
+	return finishApply(ctx, cloud, plan, vm, start, pollTimeout, opts.PollInterval, until, show, "", opts.RefreshAuth)
 }
 
 func collectSensitiveValues(password string, extra []string, meta map[string]string, plan *Plan) []string {
@@ -480,14 +501,15 @@ func lostCreateFoundError(vmID string, err error, secret bool) error {
 // finishApply waits for the VM to run, then gives it its floating IP, waits
 // for SSH and opens the plan's ports — for a VM just created and for one a
 // retry adopts. note goes first in the answer's note.
-func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *provision.VM, start time.Time, pollTimeout, interval time.Duration, until time.Time, show *Progress, note string) (*ApplyResult, error) {
+func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *provision.VM, start time.Time, pollTimeout, interval time.Duration, until time.Time, show *Progress, note string, refreshAuth func(context.Context) error) (*ApplyResult, error) {
 	// Cancelled from here on (the MCP client went away or cancelled the
 	// call): the VM exists and is billed. The result names it, so the
 	// caller can record it in the state, together with an error that says
 	// what to do with it.
-	interrupted := func(ip, fipID string) (*ApplyResult, error) {
+	interrupted := func(fipRes ensureFIPResult) (*ApplyResult, error) {
 		return &ApplyResult{
-				VMID: vm.ID, Status: "interrupted", PublicIP: ip, FloatingIPID: fipID,
+				VMID: vm.ID, Status: "interrupted", PublicIP: fipRes.ip, FloatingIPID: fipRes.fipID,
+				PendingFloatingIPID: fipRes.pendingFIPID, FloatingIPExternal: fipRes.external,
 				ElapsedSec: int(clock.Since(start).Seconds()),
 			}, fmt.Errorf("VM %s was created, but deploy_apply was interrupted; it is still running — "+
 				"call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), "+
@@ -523,7 +545,7 @@ poll:
 			show.Wait.Show()
 		case <-ctx.Done():
 			// The VM exists: say which, or nobody will find it.
-			return interrupted("", "")
+			return interrupted(ensureFIPResult{})
 		case <-budget:
 			// The VM is still being made: its filtered state so far.
 			return &ApplyResult{
@@ -568,7 +590,8 @@ poll:
 
 	// --- Floating IP ---
 	var lostFIP state.LostFloatingIP
-	ip, fipID, fipNote := ensureFloatingIP(ctx, cloud, plan, vm.ID, &lostFIP)
+	fipRes := ensureFloatingIP(ctx, cloud, plan, vm.ID, &lostFIP, refreshAuth)
+	ip := fipRes.ip
 	var lostName string
 	if lostFIP.ID == "" {
 		lostName = lostFIP.Name
@@ -579,11 +602,24 @@ poll:
 	if ctx.Err() != nil {
 		// The steps below would only fail on the cancelled context and
 		// report a half-done VM as "running".
-		r, err := interrupted(ip, fipID)
+		r, err := interrupted(fipRes)
 		if r != nil {
 			r.LostFloatingIP, r.FIPReceipt = lostName, lostFIP
 		}
 		return r, err
+	}
+	if fipRes.actionChanged {
+		return &ApplyResult{
+			VMID:                vm.ID,
+			Status:              status,
+			FloatingIPID:        fipRes.fipID,
+			PendingFloatingIPID: fipRes.pendingFIPID,
+			FloatingIPExternal:  fipRes.external,
+			FIPActionChanged:    true,
+			ElapsedSec:          int(clock.Since(start).Seconds()),
+			Note:                joinNotes(note, fipRes.note),
+			FIPNote:             fipRes.localizedErr,
+		}, nil
 	}
 
 	// --- Wait until SSH (port 22) is actually reachable, so the agent's very
@@ -618,16 +654,19 @@ poll:
 	}
 
 	return &ApplyResult{
-		VMID:           vm.ID,
-		Status:         status,
-		PublicIP:       ip,
-		FloatingIPID:   fipID,
-		LostFloatingIP: lostName,
-		FIPReceipt:     lostFIP,
-		SSH:            sshString(plan.SSH.Login, ip),
-		ElapsedSec:     int(clock.Since(start).Seconds()),
-		Note:           joinNotes(note, fipNote, sshNote, opened.Note()),
-		Ports:          ports,
+		VMID:                vm.ID,
+		Status:              status,
+		PublicIP:            ip,
+		FloatingIPID:        fipRes.fipID,
+		PendingFloatingIPID: fipRes.pendingFIPID,
+		FloatingIPExternal:  fipRes.external,
+		LostFloatingIP:      lostName,
+		FIPReceipt:          lostFIP,
+		SSH:                 sshString(plan.SSH.Login, ip),
+		ElapsedSec:          int(clock.Since(start).Seconds()),
+		Note:                joinNotes(note, fipRes.note, sshNote, opened.Note()),
+		FIPNote:             fipRes.localizedErr,
+		Ports:               ports,
 	}, nil
 }
 
@@ -733,40 +772,465 @@ func sshUnreachedNote(ip string, waited time.Duration, state portState) string {
 // new one. A free FIP of the user is never taken over: destroy releases the
 // deployment's FIP, and it used to release the user's reserved address with
 // it (QA r3 R9).
-// attachedFloatingIP is the floating IP already on the VM, if it can be read.
-func attachedFloatingIP(ctx context.Context, cloud provision.CloudAPI, vmID string) (ip, id string) {
-	detail, err := cloud.GetVMDetail(ctx, vmID)
-	if err != nil {
+func quoteCloud(s string) string { return strconv.Quote(s) }
+
+func fipStateReady(st string) bool {
+	switch st {
+	case "creating", "attaching", "detaching", "deleting", "available", "pending":
+		return false
+	}
+	return !strings.HasPrefix(st, "error")
+}
+
+// detailAttachedFIP returns the ready floating IP on detail (matching
+// expectedID when non-empty), together with its ID and interface ID.
+func detailAttachedFIP(detail *provision.VMDetail, expectedID string) (ip, id, ifaceID string) {
+	if detail == nil {
+		return "", "", ""
+	}
+	for _, in := range detail.Interfaces {
+		if in.FloatingIP == nil || in.FloatingIP.IPAddress == "" || !fipStateReady(in.FloatingIP.State) {
+			continue
+		}
+		if expectedID != "" && in.FloatingIP.ID != expectedID {
+			continue
+		}
+		return in.FloatingIP.IPAddress, in.FloatingIP.ID, in.ID
+	}
+	return "", "", ""
+}
+
+// detailPendingFIP returns a non-ready, non-failed floating IP already listed
+// on detail (such as one in "attaching" or "creating" state), matching
+// expectedID when non-empty.
+func detailPendingFIP(detail *provision.VMDetail, expectedID string) (id, ifaceID string) {
+	if detail == nil {
 		return "", ""
 	}
-	return detail.AttachedFloatingIP()
+	for _, in := range detail.Interfaces {
+		if in.FloatingIP == nil || in.FloatingIP.ID == "" {
+			continue
+		}
+		st := in.FloatingIP.State
+		if st == "deleting" || st == "detaching" || strings.HasPrefix(st, "error") {
+			continue
+		}
+		if in.FloatingIP.IPAddress != "" && fipStateReady(st) {
+			continue
+		}
+		if expectedID != "" && in.FloatingIP.ID != expectedID {
+			continue
+		}
+		return in.FloatingIP.ID, in.ID
+	}
+	return "", ""
+}
+
+func planRecordedFIPIDForVM(plan *Plan, vmID string) string {
+	if plan == nil || plan.RecordedFIPID == "" {
+		return ""
+	}
+	if plan.RecordedFIPVMID != "" && vmID != "" && plan.RecordedFIPVMID != vmID {
+		return ""
+	}
+	return plan.RecordedFIPID
+}
+
+func planPendingFIPIDForVM(plan *Plan, vmID string) string {
+	if plan == nil || plan.PendingFIPID == "" {
+		return ""
+	}
+	if plan.PendingFIPVMID != "" && vmID != "" && plan.PendingFIPVMID != vmID {
+		return ""
+	}
+	return plan.PendingFIPID
+}
+
+// attachedFloatingIPOwnership classifies an already-attached floating IP on
+// vmID: it returns (fipID, false) only when evo provenance is positively
+// confirmed (matching this plan's proven evo-owned recorded FIP ID, confirmed
+// by a receipt, or bearing a canonical evo name without receipt contradiction).
+// Otherwise it returns ("", true) so the address stays external and destroy
+// keeps it by default.
+func attachedFloatingIPOwnership(plan *Plan, vmID, ifaceID, ip, id string,
+	getFIP func(string) (*provision.FloatingIP, error),
+	listFIPs func() ([]*provision.FloatingIP, error)) (ownedID string, external bool) {
+	recorded := planRecordedFIPIDForVM(plan, vmID)
+	matchesRecorded := plan != nil && plan.RecordedFIPOwned && recorded != "" && id != "" && id == recorded
+	if matchesRecorded && len(plan.LostFIPs) == 0 {
+		return id, false
+	}
+	var f *provision.FloatingIP
+	if id != "" && getFIP != nil {
+		if card, err := getFIP(id); err == nil && card != nil && (card.ID == "" || card.ID == id) {
+			f = card
+		}
+	}
+	var fips []*provision.FloatingIP
+	var listErr error
+	if listFIPs != nil && (len(plan.LostFIPs) > 0 || f == nil) {
+		var list []*provision.FloatingIP
+		list, listErr = listFIPs()
+		if listErr == nil {
+			fips = list
+		}
+	}
+	if f == nil {
+		for _, cand := range fips {
+			if cand == nil || cand.ID == "" || cand.OnNATGateway() {
+				continue
+			}
+			if id != "" {
+				if cand.ID == id {
+					f = cand
+					break
+				}
+				continue
+			}
+			if ip != "" && cand.IPAddress == ip && (cand.BoundTo(vmID) || cand.BoundTo(ifaceID)) {
+				f = cand
+				break
+			}
+		}
+	}
+	if len(plan.LostFIPs) > 0 {
+		if listErr != nil || f == nil {
+			return "", true
+		}
+		if floatingip.ReceiptConflict(fips, f, plan.LostFIPs, plan.ProjectID) {
+			return "", true
+		}
+	}
+	if matchesRecorded {
+		return id, false
+	}
+	if f == nil || f.ID == "" || f.OnNATGateway() {
+		return "", true
+	}
+	if floatingip.ConfirmedByReceipt(fips, f, plan.LostFIPs, plan.ProjectID, FloatingIPMatch(vmID, ifaceID)) {
+		return f.ID, false
+	}
+	if provision.IsEvoFIPOf(f.Name, vmID, plan.VM.Name) {
+		return f.ID, false
+	}
+	return "", true
+}
+
+// pendingFIPOwnership classifies a pending (not yet ready) floating IP so its
+// continuation ID is kept without promoting an unproved/external address into
+// an evo-owned FloatingIPID.
+func pendingFIPOwnership(plan *Plan, vmID, ifaceID, id string,
+	getFIP func(string) (*provision.FloatingIP, error),
+	listFIPs func() ([]*provision.FloatingIP, error)) (ownedID, pendingID string, external bool) {
+	if id == "" {
+		return "", "", false
+	}
+	owned, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, "", id, getFIP, listFIPs)
+	if owned != "" && !ext {
+		return owned, "", false
+	}
+	return "", id, true
+}
+
+// attachedFloatingIP reads any ready floating IP already on a stopped VM and
+// classifies whether evo owns it.
+func attachedFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vmID string, refreshAuth func(context.Context) error) (ip, fipID string, external bool) {
+	retryAuthRead := func(err error) bool {
+		if clierrors.Reason(err) != clierrors.CodeAuthExpired || ctx.Err() != nil {
+			return false
+		}
+		if refreshAuth != nil {
+			_ = refreshAuth(ctx)
+		}
+		return true
+	}
+	detail, err := cloud.GetVMDetail(ctx, vmID)
+	if err != nil && retryAuthRead(err) {
+		detail, err = cloud.GetVMDetail(ctx, vmID)
+	}
+	if err != nil || detail == nil {
+		return "", "", false
+	}
+	attachedIP, attachedID, ifaceID := detailAttachedFIP(detail, "")
+	if attachedIP == "" {
+		return "", "", false
+	}
+	getFIP := func(id string) (*provision.FloatingIP, error) {
+		f, gerr := cloud.GetFloatingIP(ctx, id)
+		if gerr != nil && retryAuthRead(gerr) {
+			f, gerr = cloud.GetFloatingIP(ctx, id)
+		}
+		return f, gerr
+	}
+	listFIPs := func() ([]*provision.FloatingIP, error) {
+		list, lerr := cloud.ListFloatingIPs(ctx, plan.ProjectID)
+		if lerr != nil && retryAuthRead(lerr) {
+			list, lerr = cloud.ListFloatingIPs(ctx, plan.ProjectID)
+		}
+		return list, lerr
+	}
+	ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, attachedIP, attachedID, getFIP, listFIPs)
+	return attachedIP, ownedID, ext
+}
+
+func fipPendingNote() string {
+	return i18n.T(
+		"floating IP is created, but its public IP address and attachment to the VM are not confirmed yet",
+		"floating IP создан, но его публичный адрес и привязка к ВМ ещё не подтверждены",
+	)
+}
+
+func fipReadyForApply(f *provision.FloatingIP, expectedID, vmID, ifaceID string) bool {
+	if f == nil || f.ID == "" || f.IPAddress == "" || f.OnNATGateway() || !fipStateReady(f.State) {
+		return false
+	}
+	if expectedID != "" && f.ID != expectedID {
+		return false
+	}
+	if vmID != "" {
+		if boundVM := f.BoundVMID(); boundVM != "" && boundVM != vmID {
+			return false
+		}
+	}
+	if ifaceID != "" {
+		if boundIface := f.BoundInterfaceID(); boundIface != "" && boundIface != ifaceID {
+			return false
+		}
+	}
+	return (vmID != "" && f.BoundTo(vmID)) || (ifaceID != "" && f.BoundTo(ifaceID))
+}
+
+type ensureFIPResult struct {
+	ip            string
+	fipID         string
+	pendingFIPID  string
+	external      bool
+	actionChanged bool
+	note          string
+	localizedErr  string
+}
+
+func fipActionChangedResult() ensureFIPResult {
+	msg := i18n.T(
+		"the floating IP selected in the previous preview is no longer reusable; review the updated preview and confirm again",
+		"floating IP, выбранный в предыдущем превью, больше нельзя переиспользовать; проверьте обновлённое превью и подтвердите снова",
+	)
+	return ensureFIPResult{actionChanged: true, note: msg, localizedErr: msg}
 }
 
 // lostMark records the attempt when its create got no answer.
-func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vmID string, lostMark *state.LostFloatingIP) (ip, fipID, note string) {
+func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vmID string, lostMark *state.LostFloatingIP, refreshAuth func(context.Context) error) ensureFIPResult {
 	if !plan.Network.FloatingIP {
-		return "", "", ""
+		return ensureFIPResult{}
 	}
-	detail, err := cloud.GetVMDetail(ctx, vmID)
-	if err == nil {
-		if ip, id := detail.AttachedFloatingIP(); ip != "" {
-			return ip, id, i18n.T("public IP attached", "публичный IP подключён")
+	retryAuthRead := func(err error) bool {
+		if clierrors.Reason(err) != clierrors.CodeAuthExpired || ctx.Err() != nil {
+			return false
+		}
+		if refreshAuth != nil {
+			_ = refreshAuth(ctx)
+		}
+		return true
+	}
+	getDetail := func() (*provision.VMDetail, error) {
+		d, err := cloud.GetVMDetail(ctx, vmID)
+		if err != nil && retryAuthRead(err) {
+			d, err = cloud.GetVMDetail(ctx, vmID)
+		}
+		return d, err
+	}
+	getFIP := func(id string) (*provision.FloatingIP, error) {
+		f, err := cloud.GetFloatingIP(ctx, id)
+		if err != nil && retryAuthRead(err) {
+			f, err = cloud.GetFloatingIP(ctx, id)
+		}
+		return f, err
+	}
+	listFIPs := func() ([]*provision.FloatingIP, error) {
+		list, err := cloud.ListFloatingIPs(ctx, plan.ProjectID)
+		if err != nil && retryAuthRead(err) {
+			list, err = cloud.ListFloatingIPs(ctx, plan.ProjectID)
+		}
+		return list, err
+	}
+
+	recordedFIPID := planRecordedFIPIDForVM(plan, vmID)
+	pendingFIPID := planPendingFIPIDForVM(plan, vmID)
+	expectedReuseID := ""
+	if plan.ExpectedFIPAction == "reuse" {
+		expectedReuseID = plan.ExpectedFIPID
+	}
+
+	detail, err := getDetail()
+	if err == nil && detail != nil {
+		switch {
+		case recordedFIPID != "":
+			if dip, did, ifaceID := detailAttachedFIP(detail, recordedFIPID); dip != "" {
+				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, dip, did, getFIP, listFIPs)
+				return ensureFIPResult{ip: dip, fipID: ownedID, external: ext, note: i18n.T("public IP attached", "публичный IP подключён")}
+			}
+		case plan.Network.AttachFIPID != "":
+			if dip, did, ifaceID := detailAttachedFIP(detail, plan.Network.AttachFIPID); dip != "" {
+				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, dip, did, getFIP, listFIPs)
+				return ensureFIPResult{ip: dip, fipID: ownedID, external: ext, note: i18n.T("public IP attached (existing floating IP)", "публичный IP подключён (существующий floating IP)")}
+			}
+		case pendingFIPID != "":
+			if dip, did, ifaceID := detailAttachedFIP(detail, pendingFIPID); dip != "" {
+				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, dip, did, getFIP, listFIPs)
+				return ensureFIPResult{ip: dip, fipID: ownedID, external: ext, note: i18n.T("public IP attached (existing floating IP)", "публичный IP подключён (существующий floating IP)")}
+			}
+		case expectedReuseID != "":
+			if dip, did, ifaceID := detailAttachedFIP(detail, expectedReuseID); dip != "" {
+				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, dip, did, getFIP, listFIPs)
+				return ensureFIPResult{ip: dip, fipID: ownedID, external: ext, note: i18n.T("public IP attached (existing floating IP)", "публичный IP подключён (существующий floating IP)")}
+			}
+		default:
+			if dip, did, ifaceID := detailAttachedFIP(detail, ""); dip != "" {
+				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, dip, did, getFIP, listFIPs)
+				return ensureFIPResult{ip: dip, fipID: ownedID, external: ext, note: i18n.T("public IP attached", "публичный IP подключён")}
+			}
+		}
+		// Keep a floating IP already attaching/creating on this VM pending
+		// instead of issuing a second paid POST /floating-ips.
+		wantPending := recordedFIPID
+		if wantPending == "" {
+			wantPending = plan.Network.AttachFIPID
+		}
+		if wantPending == "" {
+			wantPending = pendingFIPID
+		}
+		if wantPending == "" {
+			wantPending = expectedReuseID
+		}
+		if pid, pIface := detailPendingFIP(detail, wantPending); pid != "" {
+			ownedID, contID, ext := pendingFIPOwnership(plan, vmID, pIface, pid, getFIP, listFIPs)
+			msg := fipPendingNote()
+			return ensureFIPResult{fipID: ownedID, pendingFIPID: contID, external: ext, note: msg, localizedErr: msg}
+		}
+	}
+	ifaceID := ""
+	if detail != nil && len(detail.Interfaces) > 0 {
+		ifaceID = detail.Interfaces[0].ID
+		for _, in := range detail.Interfaces {
+			if in.Primary {
+				ifaceID = in.ID
+				break
+			}
 		}
 	}
 	// Plans written by older versions may name a FIP attached at creation.
+	// Require confirmed IP and confirmed binding to this VM or its interface,
+	// and never promote an unproved attach_fip_id to an evo-owned FloatingIPID.
 	if plan.Network.AttachFIPID != "" {
-		if f, gerr := cloud.GetFloatingIP(ctx, plan.Network.AttachFIPID); gerr == nil && f.IPAddress != "" {
-			return f.IPAddress, f.ID, i18n.T("public IP attached (existing floating IP)", "публичный IP подключён (существующий floating IP)")
+		if f, gerr := getFIP(plan.Network.AttachFIPID); gerr == nil && fipReadyForApply(f, plan.Network.AttachFIPID, vmID, ifaceID) {
+			ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, f.IPAddress, f.ID, getFIP, listFIPs)
+			return ensureFIPResult{ip: f.IPAddress, fipID: ownedID, external: ext, note: i18n.T("public IP attached (existing floating IP)", "публичный IP подключён (существующий floating IP)")}
+		} else if gerr == nil && f != nil && f.ID == plan.Network.AttachFIPID && !f.OnNATGateway() {
+			ownedID, contID, ext := pendingFIPOwnership(plan, vmID, ifaceID, f.ID, getFIP, listFIPs)
+			msg := fipPendingNote()
+			return ensureFIPResult{fipID: ownedID, pendingFIPID: contID, external: ext, note: msg, localizedErr: msg}
+		} else if gerr != nil && !floatingip.ServiceNotFound(gerr) {
+			msg := i18n.T(
+				"could not confirm the existing floating IP yet — retry deploy_apply with the same plan_id",
+				"пока не удалось подтвердить существующий floating IP — повторите deploy_apply с тем же plan_id",
+			)
+			return ensureFIPResult{pendingFIPID: plan.Network.AttachFIPID, external: true, note: msg, localizedErr: msg}
+		} else if plan.ExpectedFIPAction == "reuse" {
+			return fipActionChangedResult()
 		}
 	}
-	if err != nil || len(detail.Interfaces) == 0 {
-		return "", "", "could not read the VM interface yet — attach a floating IP later via the Cloud.ru console"
+	if err != nil || detail == nil || len(detail.Interfaces) == 0 {
+		msg := i18n.T(
+			"could not read the VM interface yet — retry deploy_apply with the same plan_id once the VM interface is ready",
+			"пока не удалось прочитать сетевой интерфейс ВМ — повторите deploy_apply с тем же plan_id, когда интерфейс будет готов",
+		)
+		if recordedFIPID != "" && plan.RecordedFIPOwned {
+			return ensureFIPResult{fipID: recordedFIPID, note: msg, localizedErr: msg}
+		}
+		if pendingFIPID != "" {
+			return ensureFIPResult{pendingFIPID: pendingFIPID, external: true, note: msg, localizedErr: msg}
+		}
+		if recordedFIPID != "" {
+			return ensureFIPResult{pendingFIPID: recordedFIPID, external: true, note: msg, localizedErr: msg}
+		}
+		return ensureFIPResult{note: msg, localizedErr: msg}
 	}
-	ifaceID := detail.Interfaces[0].ID
-	for _, in := range detail.Interfaces {
-		if in.Primary {
-			ifaceID = in.ID
-			break
+
+	// Continue an already-recorded FIP resource ID from an earlier attempt
+	// whose IP address or attachment was still pending: never issue a second
+	// POST /floating-ips while that resource exists.
+	if recordedFIPID != "" {
+		f, gerr := getFIP(recordedFIPID)
+		if gerr == nil && f != nil && f.ID == recordedFIPID && !f.OnNATGateway() {
+			if fipReadyForApply(f, recordedFIPID, vmID, ifaceID) {
+				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, f.IPAddress, f.ID, getFIP, listFIPs)
+				return ensureFIPResult{ip: f.IPAddress, fipID: ownedID, external: ext, note: i18n.T("public IP attached (confirmed existing floating IP)", "публичный IP подключён (подтверждён существующий floating IP)")}
+			}
+			if plan.RecordedFIPOwned && f.IPAddress != "" && f.Available() && ifaceID != "" {
+				attachName := f.Name
+				if attachName == "" {
+					attachName = FloatingIPName(plan)
+				}
+				if _, aerr := cloud.AttachFloatingIP(ctx, f.ID, plan.ProjectID, ifaceID, attachName); aerr == nil {
+					if updated, uerr := getFIP(f.ID); uerr == nil && fipReadyForApply(updated, f.ID, vmID, ifaceID) {
+						return ensureFIPResult{ip: updated.IPAddress, fipID: updated.ID, note: i18n.T("public IP attached (attached existing floating IP)", "публичный IP подключён (привязан существующий floating IP)")}
+					}
+					if updatedDetail, derr := getDetail(); derr == nil && updatedDetail != nil {
+						if dip, did, _ := detailAttachedFIP(updatedDetail, f.ID); dip != "" {
+							return ensureFIPResult{ip: dip, fipID: did, note: i18n.T("public IP attached (attached existing floating IP)", "публичный IP подключён (привязан существующий floating IP)")}
+						}
+					}
+				}
+			}
+			ownedID, contID, ext := pendingFIPOwnership(plan, vmID, ifaceID, f.ID, getFIP, listFIPs)
+			msg := fipPendingNote()
+			return ensureFIPResult{fipID: ownedID, pendingFIPID: contID, external: ext, note: msg, localizedErr: msg}
+		}
+		if !floatingip.ServiceNotFound(gerr) {
+			msg := i18n.T(
+				"could not confirm the existing floating IP yet — retry deploy_apply with the same plan_id",
+				"пока не удалось подтвердить существующий floating IP — повторите deploy_apply с тем же plan_id",
+			)
+			if plan.RecordedFIPOwned {
+				return ensureFIPResult{fipID: recordedFIPID, note: msg, localizedErr: msg}
+			}
+			return ensureFIPResult{pendingFIPID: recordedFIPID, external: true, note: msg, localizedErr: msg}
+		}
+		if plan.ExpectedFIPAction == "reuse" {
+			return fipActionChangedResult()
+		}
+	}
+
+	// Continue a pending continuation ID (without automatic release rights)
+	// or an expected reuse ID chosen at preview (when no lost-FIP receipt is
+	// being settled by SettleIn below).
+	trackID := pendingFIPID
+	if trackID == "" && len(plan.LostFIPs) == 0 {
+		trackID = expectedReuseID
+	}
+	if trackID != "" && trackID != plan.Network.AttachFIPID && trackID != recordedFIPID {
+		f, gerr := getFIP(trackID)
+		if gerr == nil && f != nil && f.ID == trackID && !f.OnNATGateway() {
+			if fipReadyForApply(f, trackID, vmID, ifaceID) {
+				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, f.IPAddress, f.ID, getFIP, listFIPs)
+				return ensureFIPResult{ip: f.IPAddress, fipID: ownedID, external: ext, note: i18n.T("public IP attached (confirmed existing floating IP)", "публичный IP подключён (подтверждён существующий floating IP)")}
+			}
+			if f.BoundTo(vmID) || f.BoundTo(ifaceID) || f.State == "creating" || f.State == "attaching" {
+				ownedID, contID, ext := pendingFIPOwnership(plan, vmID, ifaceID, f.ID, getFIP, listFIPs)
+				msg := fipPendingNote()
+				return ensureFIPResult{fipID: ownedID, pendingFIPID: contID, external: ext, note: msg, localizedErr: msg}
+			}
+			if plan.ExpectedFIPAction == "reuse" {
+				return fipActionChangedResult()
+			}
+		} else if gerr != nil && !floatingip.ServiceNotFound(gerr) {
+			msg := i18n.T(
+				"could not confirm the existing floating IP yet — retry deploy_apply with the same plan_id",
+				"пока не удалось подтвердить существующий floating IP — повторите deploy_apply с тем же plan_id",
+			)
+			return ensureFIPResult{pendingFIPID: trackID, external: true, note: msg, localizedErr: msg}
+		} else if plan.ExpectedFIPAction == "reuse" {
+			return fipActionChangedResult()
 		}
 	}
 
@@ -775,27 +1239,90 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	// name only one), or still being created or attached — the create named
 	// the interface. A free one of the name is an orphan of an earlier VM,
 	// not this VM's public IP (Cursor 1.2.3, A3).
-	own := func(x provision.FloatingIP) bool { return x.BoundTo(vmID) || x.BoundTo(ifaceID) || x.Pending() }
+	own := FloatingIPMatch(vmID, ifaceID)
 	// One an earlier apply asked for with no answer, listed now, is taken:
 	// not a second create (D107; «Риск», conclusion 180, У2).
 	var x *provision.FloatingIP
 	if len(plan.LostFIPs) != 0 {
 		sf := &state.File{LostFloatingIPs: append([]state.LostFloatingIP(nil), plan.LostFIPs...)}
-		x, err = floatingip.Settle(ctx, cloud, sf, plan.ProjectID, plan.VM.Name, vmID, own)
+		fips, listErr := listFIPs()
+		if listErr != nil {
+			fips = nil
+		}
+		x, err = floatingip.SettleIn(fips, sf, plan.ProjectID, plan.VM.Name, vmID, own)
 		if err != nil {
-			return "", "", err.Error()
+			if ask, ok := floatingip.AsAsk(err); ok {
+				msg := i18n.Tf(
+					"floating IP %s, requested earlier with no answer, was not identified in the cloud list; confirm whether to reserve another address",
+					"floating IP %s, запрошенный ранее без ответа облака, не найден в списке; требуется подтверждение на резервирование другого адреса",
+					quoteCloud(ask.Mark.Name),
+				)
+				return ensureFIPResult{note: err.Error(), localizedErr: msg}
+			}
+			msg := i18n.Tf(
+				"could not settle the earlier floating IP request (%s)",
+				"не удалось сверить прошлый запрос floating IP (%s)",
+				clierrors.Reason(err),
+			)
+			return ensureFIPResult{note: err.Error(), localizedErr: msg}
 		}
 		if x != nil {
 			*lostMark = state.LostFloatingIP{Name: x.Name, Attempt: x.Description, ID: x.ID}
 		}
 	} else {
-		x = floatingip.Find(ctx, cloud, plan.ProjectID, provision.FitName(plan.VM.Name, "-fip"), func(f provision.FloatingIP) bool {
-			return f.BoundTo(vmID) || f.BoundTo(ifaceID)
-		})
+		fips, listErr := listFIPs()
+		if listErr != nil && plan.ExpectedFIPAction != "" {
+			msg := i18n.T(
+				"could not verify floating IP state before reserving an address — retry deploy_apply with the same plan_id",
+				"не удалось проверить состояние floating IP до резервирования адреса — повторите deploy_apply с тем же plan_id",
+			)
+			return ensureFIPResult{note: msg, localizedErr: msg}
+		}
+		if listErr == nil {
+			var anyBound *provision.FloatingIP
+			for _, f := range fips {
+				if f == nil || f.ID == "" || f.OnNATGateway() {
+					continue
+				}
+				if !f.BoundTo(vmID) && !f.BoundTo(ifaceID) {
+					continue
+				}
+				if f.Name == name {
+					if x != nil && f.ID != x.ID {
+						x = nil
+						break
+					}
+					x = f
+				}
+				if anyBound == nil {
+					anyBound = f
+				}
+			}
+			if x == nil && anyBound != nil {
+				if fipReadyForApply(anyBound, anyBound.ID, vmID, ifaceID) {
+					ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, anyBound.IPAddress, anyBound.ID, getFIP, listFIPs)
+					return ensureFIPResult{ip: anyBound.IPAddress, fipID: ownedID, external: ext, note: i18n.T("public IP attached", "публичный IP подключён")}
+				}
+				st := anyBound.State
+				if st != "deleting" && st != "detaching" && !strings.HasPrefix(st, "error") {
+					ownedID, contID, ext := pendingFIPOwnership(plan, vmID, ifaceID, anyBound.ID, getFIP, listFIPs)
+					msg := fipPendingNote()
+					return ensureFIPResult{fipID: ownedID, pendingFIPID: contID, external: ext, note: msg, localizedErr: msg}
+				}
+			}
+		}
 	}
 	if x != nil {
-		return x.IPAddress, x.ID, i18n.T("public IP attached (matched the requested floating IP)",
-			"публичный IP подключён (подтверждён запрошенный floating IP)")
+		if fipReadyForApply(x, x.ID, vmID, ifaceID) {
+			return ensureFIPResult{ip: x.IPAddress, fipID: x.ID, note: i18n.T("public IP attached (matched the requested floating IP)",
+				"публичный IP подключён (подтверждён запрошенный floating IP)")}
+		}
+		msg := fipPendingNote()
+		return ensureFIPResult{fipID: x.ID, note: msg, localizedErr: msg}
+	}
+	// Never escalate a preview-confirmed reuse into a paid POST /floating-ips.
+	if plan.ExpectedFIPAction == "reuse" {
+		return fipActionChangedResult()
 	}
 	// One create: with no answer it is looked for by its name, and not
 	// sent again (floatingip.Reserve; conclusion 180, У1).
@@ -806,26 +1333,78 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		AvailabilityZoneID: plan.VM.Zone.ID,
 	}, own, FIPLookupInterval, nil)
 	if e == nil && f != nil && f.ID != "" {
-		return f.IPAddress, f.ID, i18n.T("public IP attached (created a new floating IP)", "публичный IP подключён (создан новый floating IP)")
+		if fipReadyForApply(f, f.ID, vmID, ifaceID) {
+			return ensureFIPResult{ip: f.IPAddress, fipID: f.ID, note: i18n.T("public IP attached (created a new floating IP)", "публичный IP подключён (создан новый floating IP)")}
+		}
+		// Some API responses return the created FIP ID before ip_address or
+		// attachment is populated on the create response: confirm via a single
+		// read of the VM detail or FIP card for this exact FIP ID before
+		// keeping the plan for retry.
+		if updatedDetail, derr := getDetail(); derr == nil && updatedDetail != nil {
+			if dip, did, _ := detailAttachedFIP(updatedDetail, f.ID); dip != "" {
+				return ensureFIPResult{ip: dip, fipID: did, note: i18n.T("public IP attached (created a new floating IP)", "публичный IP подключён (создан новый floating IP)")}
+			}
+		}
+		if updated, uerr := getFIP(f.ID); uerr == nil && fipReadyForApply(updated, f.ID, vmID, ifaceID) {
+			return ensureFIPResult{ip: updated.IPAddress, fipID: updated.ID, note: i18n.T("public IP attached (created a new floating IP)", "публичный IP подключён (создан новый floating IP)")}
+		}
+		msg := fipPendingNote()
+		return ensureFIPResult{fipID: f.ID, note: msg, localizedErr: msg}
 	}
 	if provision.IsQuotaError(e) {
-		return "", "", "⚠️ Floating-IP quota exhausted — the VM was created WITHOUT a public IP. Increase the floating-IP quota in the Cloud.ru console, then attach an IP to this VM manually."
+		msg := i18n.T(
+			"⚠️ Floating-IP quota exhausted — the VM was created WITHOUT a public IP. Increase the floating-IP quota in the Cloud.ru console, then attach an IP to this VM manually.",
+			"квота floating IP исчерпана — ВМ создана без публичного IP. Увеличьте квоту floating IP в консоли Cloud.ru, затем повторите deploy_apply с тем же plan_id.",
+		)
+		return ensureFIPResult{note: msg, localizedErr: msg}
 	}
 	if lost, ok := floatingip.AsLost(e); ok {
 		lostMark.Name, lostMark.Attempt = lost.Name, lost.Attempt
-		return "", "", lostFIPNote(lost.Name, lost.Err)
+		return ensureFIPResult{note: lostFIPNote(lost.Name, lost.Err), localizedErr: lostFIPNoteLocalized(lost.Name, lost.Err)}
+	}
+	if provision.IsNameTaken(e) {
+		safeName := quoteCloud(name)
+		if provision.IsNameConflictBody(e) {
+			msg := i18n.Tf(
+				"floating IP name %s is already taken (HTTP 409) — run deploy_apply again with the same plan_id to pick a free name",
+				"имя floating IP %s уже занято (HTTP 409) — повторите deploy_apply с тем же plan_id, чтобы выбрать свободное имя",
+				safeName,
+			)
+			return ensureFIPResult{note: msg, localizedErr: msg}
+		}
+		msg := i18n.Tf(
+			"could not attach floating IP %s due to an operation conflict (HTTP 409) — run deploy_apply again with the same plan_id",
+			"не удалось привязать floating IP %s из-за конфликта операции (HTTP 409) — повторите deploy_apply с тем же plan_id",
+			safeName,
+		)
+		return ensureFIPResult{note: msg, localizedErr: msg}
 	}
 	// A refusal: no address came of it. deploy_apply again adopts the VM
 	// with the address it has, or attaches a new one.
-	return "", "", "could not attach a floating IP (" + e.Error() + ") — the VM has no public IP evo could confirm; run deploy_apply again with the same plan: it adopts the VM and the floating IP already on it, or attaches a new one"
+	msg := i18n.Tf(
+		"could not attach a floating IP (%s) — the VM has no public IP evo could confirm; run deploy_apply again with the same plan: it adopts the VM and the floating IP already on it, or attaches a new one",
+		"не удалось привязать floating IP (%s) — публичный IP ВМ не подтверждён; повторите deploy_apply с тем же plan_id: команда продолжит эту ВМ и подхватит её адрес или создаст новый",
+		clierrors.Reason(e),
+	)
+	return ensureFIPResult{note: msg, localizedErr: msg}
 }
 
 // lostFIPNote is the note of an apply whose create of the VM's floating IP
 // got no answer: the address may exist and be billed, and no second one
 // was requested (ApplyResult.LostFloatingIP names it).
 func lostFIPNote(name string, err error) string {
-	return "the create of floating IP " + name + " got no answer from the cloud (" + err.Error() + "): the request may have been accepted, and the address billed. No second address was requested. Check list_floating_ips for the name " + name +
+	safeName := quoteCloud(name)
+	return "the create of floating IP " + safeName + " got no answer from the cloud (" + quoteCloud(err.Error()) + "): the request may have been accepted, and the address billed. No second address was requested. Check list_floating_ips for the name " + safeName +
 		"; deploy_apply again with the same plan takes that address if the list identifies this request and its address on the VM; otherwise it asks first — whether to reserve another address is the person's to answer"
+}
+
+func lostFIPNoteLocalized(name string, err error) string {
+	safeName := quoteCloud(name)
+	return i18n.Tf(
+		"the create of floating IP %s got no answer from the cloud (%s): the request may have been accepted, and the address billed. No second address was requested. Check list_floating_ips for the name %[1]s; deploy_apply again with the same plan takes that address if the list identifies this request and its address on the VM; otherwise it asks first — whether to reserve another address is the person's to answer",
+		"создание floating IP %s не получило ответа облака (%s): запрос мог быть принят, а адрес — тарифицироваться. Второй адрес не запрашивался. Проверьте список floating IP по имени %[1]s; повтор deploy_apply с тем же plan_id подхватит этот адрес, если список подтвердит запрос и привязку к ВМ, иначе сначала запросит подтверждение",
+		safeName, clierrors.Reason(err),
+	)
 }
 
 // FloatingIPName is the name the plan's VM's floating IP is created by:
@@ -846,6 +1425,31 @@ func joinNotes(notes ...string) string {
 		}
 	}
 	return strings.Join(parts, "; ")
+}
+
+// FloatingIPMatch reports whether a floating IP can belong to the target VM
+// of deploy_apply: not on a NAT gateway, and either bound to the target VM or
+// its primary interface, or still pending creation/attachment. When vmID is
+// empty (a new VM not yet created), only a pending address can match.
+func FloatingIPMatch(vmID, ifaceID string) func(provision.FloatingIP) bool {
+	return func(x provision.FloatingIP) bool {
+		if x.OnNATGateway() {
+			return false
+		}
+		if x.Pending() {
+			return true
+		}
+		if vmID != "" && x.BoundTo(vmID) {
+			return true
+		}
+		return ifaceID != "" && x.BoundTo(ifaceID)
+	}
+}
+
+// AdoptableVM reports whether vm is the plan's own VM to adopt (same rule as
+// ApplyWithOptions).
+func AdoptableVM(plan *Plan, vm *provision.VM) bool {
+	return ownVM(plan, vm)
 }
 
 // ownVM reports whether vm, which has the plan's name, is the plan's to

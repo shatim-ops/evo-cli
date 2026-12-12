@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
 )
 
 // The class of a value evo sends that its preview does not name (release
@@ -32,26 +34,48 @@ const (
 // preview does not name — "tool path" with the class and why. The list
 // only shrinks: the preview of С4 («разработка», access first) names the
 // value and the line goes; a line whose value the preview names now, or
-// that is not sent any more, fails the test. Secret lines stay: the value
-// must not reach the preview.
+// that is not sent any more, fails the test.
 // Closes by 1.9, before rc.1 (owner's decision 13.11, #1590, question 19,
 // (c); release plan 1.9, «Просроченные убывающие списки»): what stays is an
 // exception declared with a reason «Риск · 1.9» accepted.
-var bodyUnnamed = map[string]struct{ class, why string }{
-	"deploy interface_id": {unnamedNoise, "интерфейс созданной ВМ"},
-	"deploy name":         {unnamedNoise, "имя floating IP, которое evo даёт само"},
-	"deploy description":  {unnamedNoise, "подпись правила «evo: port N»"},
+var bodyUnnamed = map[string]struct{ class, why string }{}
 
-	"deploy_apply interface_id": {unnamedNoise, "интерфейс созданной ВМ"},
-	"deploy_apply name":         {unnamedNoise, "имя floating IP, которое evo даёт само"},
+// bodySecrets is a closed list of permanent security exceptions, not a list
+// of misses (D135): secret values must never appear in a preview, either in
+// base64 or decoded. Every entry must be reached by a write and verified
+// absent from the preview.
+var bodySecrets = map[string]string{
+	"secret_add_version payload": "значение секрета не может попадать в превью (D135)",
+	"secret_create payload":      "значение секрета не может попадать в превью (D135)",
+}
 
-	"k8s_add_addon resolveMode": {unnamedNoise, "превью называет то же значение resolve_mode без префикса RESOLVE_CONFLICTS_MODE_; принято «Риском», 203"},
-
-	"provision interface_id": {unnamedNoise, "интерфейс созданной ВМ"},
-	"provision name":         {unnamedNoise, "имя floating IP, которое evo даёт само"},
-
-	"secret_add_version payload": {unnamedSecret, "значение секрета; принято «Риском», 294"},
-	"secret_create payload":      {unnamedSecret, "значение секрета; принято «Риском», 294"},
+// bodyRuntimeGenerated is a closed list of permanent exceptions for values
+// that do not exist yet at preview time, not a list of misses (D135):
+// post-create cloud IDs only — the new VM's primary interface_id and the
+// VM ID embedded in P6 SG rule labels, both issued by Cloud.ru only after
+// POST /vms. Each entry is restricted by match to its exact API write and
+// value form; any other unnamed field — or the same field on another write
+// — fails the test, and an unreached entry fails too.
+var bodyRuntimeGenerated = map[string]struct {
+	why   string
+	match func(write, value string) bool
+}{
+	"deploy interface_id": {
+		why:   "UUID основного интерфейса новой ВМ выдаётся облаком только после POST /vms (D135)",
+		match: isFloatingIPWrite,
+	},
+	"deploy description": {
+		why:   "метка правила SG «evo: port <N> (vm <vmID>)» (P6) включает ID ВМ, которого нет до POST /vms (D135)",
+		match: isDeploySGRuleLabel,
+	},
+	"deploy_apply interface_id": {
+		why:   "UUID основного интерфейса новой ВМ выдаётся облаком только после POST /vms (D135)",
+		match: isFloatingIPWrite,
+	},
+	"provision interface_id": {
+		why:   "UUID основного интерфейса новой ВМ выдаётся облаком только после POST /vms (D135)",
+		match: isFloatingIPWrite,
+	},
 }
 
 // bodyNamedAs are the values the preview names under the argument of the
@@ -89,8 +113,11 @@ var bodyNamedAs = map[string]string{
 	"deploy remote_ip_prefix":     "ports_source",
 
 	"deploy availability_zone_id":                               "id",
+	"deploy name":                                               "floating_ip_name",
 	"deploy_apply availability_zone_id":                         "id",
+	"deploy_apply name":                                         "floating_ip_name",
 	"provision availability_zone_id":                            "id",
+	"provision name":                                            "floating_ip_name",
 	"disk_create availability_zone_id":                          "id",
 	"disk_create size":                                          "size_gb",
 	"disk_resize size":                                          "size_gb",
@@ -172,6 +199,15 @@ func TestPreview_NamesWhatTheWriteSends(t *testing.T) {
 					key = c.tool.Name + " floating_ip.description"
 				}
 				last := path[strings.LastIndex(path, ".")+1:]
+				if _, ok := bodySecrets[key]; ok {
+					seen[key] = true
+					// The API takes it base64: the preview has neither form.
+					plain, _ := base64.StdEncoding.DecodeString(value)
+					if strings.Contains(preview, value) || len(plain) > 0 && strings.Contains(preview, string(plain)) {
+						bad = append(bad, key+": the secret value is in the preview")
+					}
+					continue
+				}
 				if d, ok := bodyUnnamed[key]; ok && d.class == unnamedSecret {
 					seen[key] = true
 					// The API takes it base64: the preview has neither form.
@@ -185,6 +221,13 @@ func TestPreview_NamesWhatTheWriteSends(t *testing.T) {
 					continue
 				}
 				if as, ok := bodyNamedAs[key]; ok && named[normKey(as)][value] {
+					seen[key] = true
+					continue
+				}
+				if d, ok := bodyRuntimeGenerated[key]; ok && d.match != nil && d.match(wr, value) {
+					if !seen[key] {
+						byClass[unnamedNoise]++
+					}
 					seen[key] = true
 					continue
 				}
@@ -222,6 +265,24 @@ func TestPreview_NamesWhatTheWriteSends(t *testing.T) {
 		case unnamedAccess, unnamedPrice, unnamedWork, unnamedNoise, unnamedSecret:
 		default:
 			bad = append(bad, fmt.Sprintf("%s: class %q", key, d.class))
+		}
+	}
+	for key, why := range bodySecrets {
+		switch {
+		case !seen[key]:
+			bad = append(bad, key+": in bodySecrets (D135), but not sent: remove the line")
+		case why == "":
+			bad = append(bad, key+": in bodySecrets (D135) without why")
+		}
+	}
+	for key, d := range bodyRuntimeGenerated {
+		switch {
+		case !seen[key]:
+			bad = append(bad, key+": in bodyRuntimeGenerated (D135), but sent named or not sent: remove the line")
+		case d.why == "":
+			bad = append(bad, key+": in bodyRuntimeGenerated (D135) without why")
+		case d.match == nil:
+			bad = append(bad, key+": in bodyRuntimeGenerated (D135) without match")
 		}
 	}
 	for key := range bodyNamedAs {
@@ -340,4 +401,82 @@ func leaves(v any, path string, f func(path, value string)) {
 // normKey is a key in one form: snake_case and camelCase alike.
 func normKey(k string) string {
 	return strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(k))
+}
+
+func isFloatingIPWrite(write, value string) bool {
+	if value != parityNIC {
+		return false
+	}
+	method, rest, ok := strings.Cut(write, " ")
+	if !ok {
+		return false
+	}
+	target, _, _ := strings.Cut(rest, " ")
+	path, _, _ := strings.Cut(target, "?")
+	switch method {
+	case "POST":
+		return path == "compute.api.cloud.ru/api/v1/floating-ips"
+	case "PUT":
+		fipID, matched := strings.CutPrefix(path, "compute.api.cloud.ru/api/v1/floating-ips/")
+		return matched && fipID == parityVM && !strings.Contains(fipID, "/")
+	default:
+		return false
+	}
+}
+
+func isDeploySGRuleLabel(write, value string) bool {
+	if value != sgrules.RuleLabel("80", parityVM) {
+		return false
+	}
+	method, rest, ok := strings.Cut(write, " ")
+	if !ok || method != "POST" {
+		return false
+	}
+	target, _, _ := strings.Cut(rest, " ")
+	path, _, _ := strings.Cut(target, "?")
+	mid, matched := strings.CutPrefix(path, "compute.api.cloud.ru/api/v1/security-groups/")
+	if !matched {
+		return false
+	}
+	sgID, hasSuffix := strings.CutSuffix(mid, "/rules")
+	return hasSuffix && sgID != "" && !strings.Contains(sgID, "/")
+}
+
+func TestPreviewBody_D135RuntimeMatch(t *testing.T) {
+	if !isFloatingIPWrite(fipCreateWrite+"project_id=p {}", parityNIC) {
+		t.Fatal("D135: expected floating IP create write with fixture primary NIC to match")
+	}
+	if !isFloatingIPWrite("PUT compute.api.cloud.ru/api/v1/floating-ips/"+parityVM+"? {}", parityNIC) {
+		t.Fatal("D135: expected floating IP attach write with fixture FIP and primary NIC to match")
+	}
+	if isFloatingIPWrite(fipCreateWrite+"project_id=p {}", "00000000-0000-4000-8000-000000000999") {
+		t.Fatal("D135: unrelated NIC must not match floating IP interface_id exception")
+	}
+	if isFloatingIPWrite("PUT compute.api.cloud.ru/api/v1/floating-ips/"+parityVM+"/extra? {}", parityNIC) {
+		t.Fatal("D135: PUT with extra path segment must not match floating IP interface_id exception")
+	}
+	if isFloatingIPWrite("PUT compute.api.cloud.ru/api/v1/floating-ips/00000000-0000-4000-8000-000000000999? {}", parityNIC) {
+		t.Fatal("D135: PUT to unrelated FIP ID must not match floating IP interface_id exception")
+	}
+	if isFloatingIPWrite("POST compute.api.cloud.ru/api/v1.1/vms? {}", parityNIC) {
+		t.Fatal("D135: VM create write must not match floating IP interface_id exception")
+	}
+
+	sgWrite := "POST compute.api.cloud.ru/api/v1/security-groups/sg-1/rules?project_id=p {}"
+	if !isDeploySGRuleLabel(sgWrite, sgrules.RuleLabel("80", parityVM)) {
+		t.Fatal("D135: expected P6 SG rule label for fixture VM and port 80 to match")
+	}
+	if isDeploySGRuleLabel(sgWrite, sgrules.RuleLabel("80", "00000000-0000-4000-8000-000000000999")) {
+		t.Fatal("D135: SG rule label with unrelated VM ID must not match")
+	}
+	if isDeploySGRuleLabel(sgWrite, sgrules.RuleLabel("443", parityVM)) {
+		t.Fatal("D135: SG rule label with unexpected port must not match")
+	}
+	if isDeploySGRuleLabel("POST compute.api.cloud.ru/api/v1/security-groups/sg-1/extra/rules?project_id=p {}", sgrules.RuleLabel("80", parityVM)) {
+		t.Fatal("D135: SG write with extra path segment must not match")
+	}
+	if isDeploySGRuleLabel(sgWrite, "opened via open_ports") ||
+		isDeploySGRuleLabel(fipCreateWrite+"project_id=p {}", sgrules.RuleLabel("80", parityVM)) {
+		t.Fatal("D135: non-label description or non-SG write must not match")
+	}
 }

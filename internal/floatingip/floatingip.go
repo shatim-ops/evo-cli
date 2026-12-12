@@ -20,6 +20,7 @@ import (
 	stderrors "errors"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -41,7 +42,7 @@ type LostError struct {
 }
 
 func (e *LostError) Error() string {
-	return "floating IP " + e.Name + ": the create got no answer: " + e.Err.Error()
+	return "floating IP " + strconv.Quote(e.Name) + ": the create got no answer: " + strconv.Quote(e.Err.Error())
 }
 
 func (e *LostError) Unwrap() error { return e.Err }
@@ -86,6 +87,17 @@ const (
 	lookupWait     = 30 * time.Second
 )
 
+// CreateDescriptionPrefix is the marker Reserve puts in Description of every
+// floating IP it creates ("evo-fip-<random>"), distinguishing evo-created
+// addresses from pre-existing user addresses in the project.
+const CreateDescriptionPrefix = "evo-fip-"
+
+// HasCreateMarker reports whether description carries the Reserve marker
+// ("evo-fip-<non-empty>").
+func HasCreateMarker(description string) bool {
+	return strings.HasPrefix(description, CreateDescriptionPrefix) && len(description) > len(CreateDescriptionPrefix)
+}
+
 // Reserve sends the create of req once. An answer with the address is the
 // address; a refusal (Refused) is its error — the caller may send another.
 // Any other outcome — no answer, a 5xx, an answer without an id, a cut —
@@ -96,7 +108,7 @@ const (
 // the call does while it reads.
 func Reserve(ctx context.Context, cloud provision.CloudAPI, req provision.CreateFloatingIPRequest,
 	own func(provision.FloatingIP) bool, interval time.Duration, say func(string)) (*provision.FloatingIP, error) {
-	req.Description = "evo-fip-" + rand.Text()
+	req.Description = CreateDescriptionPrefix + rand.Text()
 	fip, err := cloud.CreateFloatingIP(ctx, req)
 	// A caller that sent secret VM metadata may need to reject an echo
 	// before the reservation is reported or recorded.
@@ -105,6 +117,10 @@ func Reserve(ctx context.Context, cloud provision.CloudAPI, req provision.Create
 	}); ok {
 		err = checker.CheckFloatingIPResult(fip, err)
 	}
+	// Return the created floating IP as soon as its resource ID is known so
+	// callers record the ID and never send a second POST; callers that require
+	// an assigned public IP and attachment must verify IPAddress and binding
+	// before treating the network step as complete.
 	if err == nil && fip != nil && fip.ID != "" {
 		return fip, nil
 	}
@@ -290,13 +306,22 @@ func ReceiptIDs(marks []state.LostFloatingIP) []string {
 // receipt. Without this evidence the mark stays for a person to reconcile.
 func Settle(ctx context.Context, cloud provision.CloudAPI, sf *state.File, projectID, vmName, vmID string,
 	own func(provision.FloatingIP) bool) (*provision.FloatingIP, error) {
-	marks := Of(sf, projectID, vmName, vmID)
-	if len(marks) == 0 {
+	if len(Of(sf, projectID, vmName, vmID)) == 0 {
 		return nil, nil
 	}
 	fips, err := cloud.ListFloatingIPs(ctx, projectID)
 	if err != nil {
 		fips = nil // not read: a mark not found asks, as one not listed
+	}
+	return SettleIn(fips, sf, projectID, vmName, vmID, own)
+}
+
+// SettleIn is Settle over an already-fetched floating IP list.
+func SettleIn(fips []*provision.FloatingIP, sf *state.File, projectID, vmName, vmID string,
+	own func(provision.FloatingIP) bool) (*provision.FloatingIP, error) {
+	marks := Of(sf, projectID, vmName, vmID)
+	if len(marks) == 0 {
+		return nil, nil
 	}
 	var ask *state.LostFloatingIP
 	for _, m := range marks {
@@ -305,6 +330,32 @@ func Settle(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proje
 			return f, nil
 		}
 		if !m.Answered && ask == nil {
+			m := m
+			ask = &m
+		}
+	}
+	if ask != nil {
+		return nil, &AskError{Mark: *ask}
+	}
+	return nil, nil
+}
+
+// PeekSettle inspects an already-fetched floating IP list against the local
+// receipts of (projectID, vmName, vmID) without mutating sf: it returns the
+// address Settle would recover, or the AskError Settle would raise.
+func PeekSettle(fips []*provision.FloatingIP, sf *state.File, projectID, vmName, vmID string,
+	own func(provision.FloatingIP) bool) (*provision.FloatingIP, *AskError) {
+	marks := Of(sf, projectID, vmName, vmID)
+	if len(marks) == 0 {
+		return nil, nil
+	}
+	var ask *state.LostFloatingIP
+	for _, m := range marks {
+		if f := addressOfMark(fips, m, own); f != nil {
+			return f, nil
+		}
+		if !m.Answered && ask == nil {
+			m := m
 			ask = &m
 		}
 	}
@@ -315,19 +366,90 @@ func Settle(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proje
 }
 
 // A cloud name can belong to someone else, including for a legacy mark.
+// When a receipt already records an ID, only that exact ID may match (never
+// falling back to name+Description). When no ID is recorded, the create
+// attempt marker must identify a single unique address of that name in fips
+// before checking own.
 func addressOfMark(fips []*provision.FloatingIP, m state.LostFloatingIP, own func(provision.FloatingIP) bool) *provision.FloatingIP {
 	if m.Attempt == "" && m.ID == "" {
 		return nil
 	}
-	return uniqueAddress(fips, m.Name, func(f provision.FloatingIP) bool {
-		if own != nil && !own(f) {
-			return false
-		}
-		if m.ID != "" {
-			return f.ID == m.ID
-		}
+	if m.ID != "" {
+		return uniqueAddress(fips, m.Name, func(f provision.FloatingIP) bool {
+			return f.ID == m.ID && (own == nil || own(f))
+		})
+	}
+	found := uniqueAddress(fips, m.Name, func(f provision.FloatingIP) bool {
 		return f.Description == m.Attempt
 	})
+	if found == nil || (own != nil && !own(*found)) {
+		return nil
+	}
+	return found
+}
+
+// ReceiptConflict reports whether receipts for projectID contradict target or
+// leave target's provenance ambiguous:
+//   - a receipt with a known ID matching target's name or attempt marker names
+//     a different address ID; or
+//   - a receipt without a known ID matching target's name or attempt marker
+//     cannot uniquely identify target (for example, its attempt marker matches
+//     multiple addresses or no unique address confirms target).
+//
+// When ReceiptConflict returns true, automatic release must be blocked even if
+// target bears a canonical evo floating IP name.
+func ReceiptConflict(fips []*provision.FloatingIP, target *provision.FloatingIP, receipts []state.LostFloatingIP, projectID string) bool {
+	if target == nil {
+		return false
+	}
+	for _, m := range receipts {
+		if projectID != "" && m.ProjectID != projectID {
+			continue
+		}
+		matchesName := m.Name != "" && target.Name == m.Name
+		matchesAttempt := m.Attempt != "" && target.Description == m.Attempt
+		if !matchesName && !matchesAttempt {
+			continue
+		}
+		if m.ID != "" {
+			if target.ID != "" && target.ID != m.ID {
+				return true
+			}
+			continue
+		}
+		if m.Attempt == "" {
+			return true
+		}
+		matched := uniqueAddress(fips, m.Name, func(f provision.FloatingIP) bool {
+			return f.Description == m.Attempt
+		})
+		if matched == nil || (target.ID != "" && matched.ID != target.ID) {
+			return true
+		}
+	}
+	return false
+}
+
+// ConfirmedByReceipt reports whether target is uniquely proved to have been
+// created by evo by one of receipts in projectID using the same strict
+// provenance rule as Settle and Release (addressOfMark):
+//   - A receipt with a known ID matches only that exact ID (a conflicting ID
+//     never falls back to name+Description).
+//   - A receipt without an ID requires a non-empty Attempt and a unique match
+//     in fips within projectID (an ambiguous marker confirms nothing).
+func ConfirmedByReceipt(fips []*provision.FloatingIP, target *provision.FloatingIP, receipts []state.LostFloatingIP, projectID string, own func(provision.FloatingIP) bool) bool {
+	if target == nil || target.ID == "" {
+		return false
+	}
+	for _, m := range receipts {
+		if projectID != "" && m.ProjectID != projectID {
+			continue
+		}
+		if matched := addressOfMark(fips, m, own); matched != nil && matched.ID == target.ID {
+			return true
+		}
+	}
+	return false
 }
 
 // Apply makes in f the change of the marks from before to after: a mark
@@ -388,8 +510,45 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 	marks := Of(sf, projectID, vmName, vmID)
 	var fips []*provision.FloatingIP
 	var listErr error
+	listed := false
+	ensureList := func() ([]*provision.FloatingIP, error) {
+		if !listed {
+			fips, listErr = cloud.ListFloatingIPs(ctx, projectID)
+			listed = true
+		}
+		return fips, listErr
+	}
 	if slices.ContainsFunc(marks, func(m state.LostFloatingIP) bool { return m.ID == "" }) {
-		fips, listErr = cloud.ListFloatingIPs(ctx, projectID)
+		ensureList()
+	}
+	var keepCard *provision.FloatingIP
+	var keepErr error
+	keepChecked := false
+	ensureKeepCard := func() (*provision.FloatingIP, error) {
+		if keep == "" || keepChecked {
+			return keepCard, keepErr
+		}
+		keepChecked = true
+		list, lerr := ensureList()
+		if lerr != nil {
+			keepErr = lerr
+			return nil, keepErr
+		}
+		for _, f := range list {
+			if f != nil && f.ID == keep {
+				keepCard = f
+				return keepCard, nil
+			}
+		}
+		card, gerr := cloud.GetFloatingIP(ctx, keep)
+		if gerr != nil && !ServiceNotFound(gerr) {
+			keepErr = gerr
+			return nil, keepErr
+		}
+		if card != nil && card.ID == keep {
+			keepCard = card
+		}
+		return keepCard, nil
 	}
 	err = listErr
 	for _, m := range marks {
@@ -407,6 +566,39 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 			}
 			m.ID = f.ID
 			Note(sf, m)
+		} else {
+			// If another address in the project carries this receipt's name
+			// together with either its create attempt marker, binding to this
+			// VM, or the deployment's recorded FIP ID under a conflicting ID,
+			// keep both the address and the receipt without issuing DELETE.
+			list, lerr := ensureList()
+			if lerr != nil {
+				err = stderrors.Join(err, lerr)
+				continue
+			}
+			if keep != "" && keep != m.ID {
+				kc, kerr := ensureKeepCard()
+				if kerr != nil {
+					err = stderrors.Join(err, kerr)
+					continue
+				}
+				if kc != nil && ReceiptConflict(list, kc, []state.LostFloatingIP{m}, projectID) {
+					err = stderrors.Join(err, stderrors.New(i18n.Tf("floating IP %q: cloud address ID %q conflicts with receipt ID %q; address and receipt were kept", "floating IP %q: ID адреса %q в облаке расходится с ID %q в квитанции; адрес и квитанция сохранены", m.Name, keep, m.ID)))
+					continue
+				}
+			}
+			if slices.ContainsFunc(list, func(f *provision.FloatingIP) bool {
+				if f == nil || f.ID == "" || f.ID == m.ID {
+					return false
+				}
+				if m.Attempt != "" && f.Description == m.Attempt {
+					return true
+				}
+				return f.Name == m.Name && ((vmID != "" && f.BoundTo(vmID)) || (keep != "" && f.ID == keep))
+			}) {
+				err = stderrors.Join(err, stderrors.New(i18n.Tf("floating IP %q: cloud address ID conflicts with receipt ID %q; address and receipt were kept", "floating IP %q: ID адреса в облаке расходится с ID %q в квитанции; адрес и квитанция сохранены", m.Name, m.ID)))
+				continue
+			}
 		}
 		if releaseErr := releaseVerified(ctx, cloud, m, vmID, keep); releaseErr != nil {
 			err = stderrors.Join(err, releaseErr)
@@ -447,29 +639,42 @@ func releaseVerified(ctx context.Context, cloud provision.CloudAPI, m state.Lost
 	return nil
 }
 
-// NameFor is the name a create of an address for a VM gives it: base, or —
-// when a mark of the project already holds base (a person said yes to one
-// more while the first may still come) — base with the time after it, so
-// two addresses never bear one name and each mark finds only its own
-// («Риск», conclusion 205).
-func NameFor(sf *state.File, projectID, base string, now time.Time) string {
-	name := base
-	for n := 0; sf != nil; n++ {
-		used := false
+// NameFor is the deterministic name a create of an address for a VM gives
+// it: base, or — when a mark of the project already holds base (a person
+// said yes to one more while the first may still come) — the first free
+// numbered variant of base (provision.NextFIPName), so two addresses never
+// bear one name, each mark finds only its own, and preview and confirmed
+// create agree across clock ticks.
+func NameFor(sf *state.File, projectID, base string) string {
+	return FreeName(sf, nil, projectID, base)
+}
+
+// FreeName is NameFor that also skips names already used by existing floating
+// IPs in fips, so preview and confirmed create agree on the next free
+// numbered variant when base is occupied by an address that cannot be reused.
+func FreeName(sf *state.File, fips []*provision.FloatingIP, projectID, base string) string {
+	nMarks := 0
+	if sf != nil {
+		nMarks = len(sf.LostFloatingIPs)
+	}
+	used := make(map[string]struct{}, nMarks+len(fips))
+	if sf != nil {
 		for _, m := range sf.LostFloatingIPs {
-			if m.ProjectID == projectID && m.Name == name {
-				used = true
-				break
+			if m.ProjectID == projectID && m.Name != "" {
+				used[m.Name] = struct{}{}
 			}
 		}
-		if !used {
-			break
-		}
-		suffix := "-" + strconv.FormatInt(now.Unix(), 36)
-		if n > 0 {
-			suffix += "-" + strconv.Itoa(n)
-		}
-		name = provision.FitName(base, suffix)
 	}
-	return name
+	for _, f := range fips {
+		if f != nil && f.Name != "" {
+			used[f.Name] = struct{}{}
+		}
+	}
+	name := base
+	for n := 1; ; n++ {
+		if _, taken := used[name]; !taken {
+			return name
+		}
+		name = provision.NextFIPName(base, n)
+	}
 }

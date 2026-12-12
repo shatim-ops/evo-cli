@@ -209,7 +209,7 @@
       "image_id why=\"\" target=false ids=false kind={what:\"image\" byName:false list:\"image_list\" check:true project:true card:false}",
       "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false"
     ],
-    "untrusted": "{fields:[log output ports_open_only_to_groups phase_state vm_ip vm_name upload vm security_group subnet_id existing_id vm_state] whole:false own:[] workload:true deep:false}"
+    "untrusted": "{fields:[log output ports_open_only_to_groups phase_state vm_ip vm_name floating_ip_name upload vm security_group subnet_id existing_id vm_state] whole:false own:[] workload:true deep:false}"
   },
   "deploy_apply": {
     "group": "deploy",

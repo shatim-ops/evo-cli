@@ -18,6 +18,17 @@ type DeploymentRecord struct {
 	VMID         string `json:"vm_id"`
 	VMIP         string `json:"vm_ip"`
 	FloatingIPID string `json:"floating_ip_id,omitempty"` // released by destroy
+	// FloatingIPOwned records positive proof that evo created or verified
+	// ownership of FloatingIPID (authorizing default release by destroy).
+	FloatingIPOwned bool `json:"floating_ip_owned,omitempty"`
+	// PendingFloatingIPID tracks a floating IP ID only to resume an unfinished
+	// apply without granting default destroy release rights (e.g. an older
+	// plan's attach_fip_id whose evo provenance is not proved).
+	PendingFloatingIPID string `json:"pending_floating_ip_id,omitempty"`
+	// FloatingIPExternal records that VMIP was already attached to the VM when
+	// evo resumed/continued it and was not proved to be created by evo: destroy
+	// keeps it by default and only releases it when release_ip=true is explicit.
+	FloatingIPExternal bool `json:"floating_ip_external,omitempty"`
 	// A legacy receipt that was ambiguous stays pending across empty lists.
 	LegacyFloatingIPPending bool `json:"legacy_floating_ip_pending,omitempty"`
 	// Each entry records the human's independent evidence for one exact receipt.

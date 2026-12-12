@@ -113,15 +113,21 @@ func TestCheckKubeVersion(t *testing.T) {
 
 func TestResolveModeValue(t *testing.T) {
 	for in, want := range map[string]string{
-		"overwrite": "RESOLVE_CONFLICTS_MODE_OVERWRITE", "": "RESOLVE_CONFLICTS_MODE_NONE",
-		"RESOLVE_CONFLICTS_MODE_NONE": "RESOLVE_CONFLICTS_MODE_NONE", "none": "RESOLVE_CONFLICTS_MODE_NONE",
+		"OVERWRITE": "RESOLVE_CONFLICTS_MODE_OVERWRITE",
+		"NONE":      "RESOLVE_CONFLICTS_MODE_NONE",
+		"":          "RESOLVE_CONFLICTS_MODE_NONE",
 	} {
 		if got, err := ResolveModeValue(in); err != nil || got != want {
 			t.Errorf("ResolveModeValue(%q) = %q, %v", in, got, err)
 		}
 	}
+	// Строгое совпадение с перечислением (без TrimSpace/ToUpper/префиксов);
 	// PRESERVE к добавлению плагина неприменим (спецификация).
-	for _, bad := range []string{"merge", "preserve"} {
+	for _, bad := range []string{
+		"overwrite", "None", "OVERWRITE ", " OVERWRITE", "none", "bogus", " ",
+		"RESOLVE_CONFLICTS_MODE_NONE", "RESOLVE_CONFLICTS_MODE_OVERWRITE",
+		"merge", "preserve", "PRESERVE",
+	} {
 		if _, err := ResolveModeValue(bad); err == nil {
 			t.Errorf("resolve mode %q accepted", bad)
 		}

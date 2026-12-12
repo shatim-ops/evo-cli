@@ -433,7 +433,7 @@ func (e *Engine) checkIPProof(ctx context.Context, d *state.DeploymentRecord, m 
 			}
 		}
 		resolution := legacyIPResolution(e.projectOf(d), d)
-		proved, _, ambiguous := legacyBinding(d, vm, ips, nil, resolution)
+		proved, _, ambiguous := legacyBinding(e.projectOf(d), d, vm, ips, nil, resolution)
 		if proved != nil || ambiguous || listsReleasedAddress(ips, resolution) {
 			return contradictoryIPProof()
 		}

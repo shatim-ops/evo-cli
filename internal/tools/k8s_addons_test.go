@@ -285,14 +285,14 @@ func TestK8sAddAddon_InstallsWithConfig(t *testing.T) {
 		installed: `{"clusterAddons":[{"id":"ca-0","name":"traefik"}]}`}
 	r := addonRegistry(t, f)
 	args := map[string]any{"cluster_id": addonCluster, "name": "cert-manager", "version": "1.13.0",
-		"config": `{"replicas": 2, "clusterName": "{{clusterName}}"}`, "resolve_mode": "overwrite"}
+		"config": `{"replicas": 2, "clusterName": "{{clusterName}}"}`, "resolve_mode": "OVERWRITE"}
 	m, text, _ := callNamed(t, r, "k8s_add_addon", args)
 	if m["status"] != "confirmation_required" || m["version_from"] != "requested" || !strings.Contains(text, `"installed"`) ||
 		strings.Contains(text, "not_checked") || !strings.Contains(text, "clusterName,replicas") {
 		t.Fatalf("preview: %s", text)
 	}
-	// В превью — режим, как его пишет человек; в запросе — значение API.
-	if !strings.Contains(text, `"OVERWRITE"`) || strings.Contains(text, "RESOLVE_CONFLICTS_MODE_") {
+	// В превью и запросе — фактическое значение перечисления API resolveMode.
+	if !strings.Contains(text, `"RESOLVE_CONFLICTS_MODE_OVERWRITE"`) {
 		t.Errorf("preview resolve_mode: %s", text)
 	}
 	args["confirmed"] = true
@@ -392,6 +392,11 @@ func TestK8sAddAddon_BadArguments(t *testing.T) {
 		base("config", "[1,2]"),
 		base("config", []any{"a"}),
 		base("resolve_mode", "merge"),
+		base("resolve_mode", "bogus"),
+		base("resolve_mode", "overwrite"),
+		base("resolve_mode", "None"),
+		base("resolve_mode", "OVERWRITE "),
+		base("resolve_mode", " NONE"),
 		// PRESERVE есть в enum спецификации, но к добавлению неприменим.
 		base("resolve_mode", "PRESERVE"),
 		base("resolve_mode", "RESOLVE_CONFLICTS_MODE_PRESERVE"),
@@ -426,6 +431,40 @@ func TestK8sAddonTools_GroupAndMutating(t *testing.T) {
 	tl, _ := r.Lookup("k8s_add_addon")
 	if !IsDestructive(tl) {
 		t.Error("k8s_add_addon with resolve_mode OVERWRITE replaces objects: destructiveHint")
+	}
+}
+
+func TestK8sAddAddon_StrictResolveMode(t *testing.T) {
+	f := &fakeMK8s{
+		kubeVersion: "v1.30.2",
+		pools:       `{"nodePools":[{"scalePolicy":{"fixedScale":{"count":1}}}]}`,
+	}
+	r := addonRegistry(t, f)
+	for _, bad := range []string{"overwrite", "None", "OVERWRITE ", "bogus"} {
+		m, text, isErr := callNamed(t, r, "k8s_add_addon", map[string]any{
+			"cluster_id":   addonCluster,
+			"name":         "cert-manager",
+			"resolve_mode": bad,
+		})
+		if !isErr || m["reason"] != clierrors.CodeUsage || !strings.Contains(text, "resolve_mode: the value is not one of NONE, OVERWRITE") {
+			t.Errorf("resolve_mode=%q: want USAGE with exact enum error, got %s", bad, text)
+		}
+	}
+	if len(f.reqs) != 0 {
+		t.Fatalf("invalid resolve_mode reached the API: %v", f.reqs)
+	}
+	for mode, wantAPI := range map[string]string{
+		"NONE":      "RESOLVE_CONFLICTS_MODE_NONE",
+		"OVERWRITE": "RESOLVE_CONFLICTS_MODE_OVERWRITE",
+	} {
+		m, text, _ := callNamed(t, r, "k8s_add_addon", map[string]any{
+			"cluster_id":   addonCluster,
+			"name":         "cert-manager",
+			"resolve_mode": mode,
+		})
+		if m["status"] != "confirmation_required" || !strings.Contains(text, `"`+wantAPI+`"`) {
+			t.Errorf("resolve_mode=%q: want preview with %s, got %s", mode, wantAPI, text)
+		}
 	}
 }
 

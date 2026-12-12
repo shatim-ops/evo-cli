@@ -505,9 +505,9 @@ func (p *addonPlan) preview(clusterID, resolveMode string, configKeys []string) 
 	if p.addon.IsBillable != nil {
 		cp.Add("billable", *p.addon.IsBillable)
 	}
-	// As a person writes it (NONE, OVERWRITE): the request carries the API
-	// value RESOLVE_CONFLICTS_MODE_*.
-	cp.Add("resolve_mode", strings.TrimPrefix(resolveMode, "RESOLVE_CONFLICTS_MODE_"))
+	// Actual API enum value sent in CreateClusterAddonRequest.resolveMode
+	// (RESOLVE_CONFLICTS_MODE_NONE / RESOLVE_CONFLICTS_MODE_OVERWRITE).
+	cp.Add("resolve_mode", resolveMode)
 	if len(configKeys) > 0 {
 		cp.Add("config_keys", strings.Join(configKeys, ","))
 	}

@@ -20,6 +20,8 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -30,6 +32,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -105,6 +108,21 @@ type Registry struct {
 	jobMu    sync.Mutex
 	jobLocks map[string]*sync.Mutex
 
+	// previewSigs binds a confirmed call to the dynamic names (generated VM
+	// or floating IP names) shown in the last preview for the same client/session
+	// and scope, bounded by TTL and max entries. previewStale remembers keys
+	// whose entries expired or were evicted so a stale confirmation is not
+	// silently accepted without re-checking the preview.
+	previewMu       sync.Mutex
+	previewSigs     map[string]previewSigEntry
+	previewTokens   map[string]previewTokenEntry
+	previewStale    map[string]struct{}
+	previewStaleAll bool
+	// previewTTL overrides defaultPreviewSigTTL when positive (used in tests).
+	previewTTL time.Duration
+	// previewMax overrides defaultPreviewSigMax when positive (used in tests).
+	previewMax int
+
 	// readOnly: SetReadOnly was called; stack_status advances no stack,
 	// deploy_plan writes no deploy key and no plan.
 	readOnly bool
@@ -142,6 +160,467 @@ func (r *Registry) SetCallBudget(d time.Duration) { r.callBudget = d }
 func (r *Registry) CallBudget() time.Duration { return r.callBudget }
 
 type callUntilKey struct{}
+
+type confirmedPreviewSigKey struct{}
+
+func withConfirmedPreviewSig(ctx context.Context, sig string) context.Context {
+	return context.WithValue(ctx, confirmedPreviewSigKey{}, sig)
+}
+
+func confirmedPreviewSig(ctx context.Context) (string, bool) {
+	sig, ok := ctx.Value(confirmedPreviewSigKey{}).(string)
+	return sig, ok && sig != ""
+}
+
+type clientScopeKey struct{}
+
+// WithClientScope tags ctx with a transport/session client identifier (such as
+// an HTTP MCP session ID or "stdio") so preview signatures stay isolated per
+// client/session in a shared Registry.
+func WithClientScope(ctx context.Context, scope string) context.Context {
+	return context.WithValue(ctx, clientScopeKey{}, scope)
+}
+
+func clientScope(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if scope, ok := ctx.Value(clientScopeKey{}).(string); ok && scope != "" {
+		return scope
+	}
+	if callerOf(ctx) != nil {
+		return "cli"
+	}
+	return ""
+}
+
+const (
+	defaultPreviewSigTTL = 15 * time.Minute
+	defaultPreviewSigMax = 256
+	maxPreviewStaleKeys  = 1024
+	statelessScopePrefix = "http:stateless:"
+)
+
+type previewSigStatus int
+
+const (
+	previewSigAbsent previewSigStatus = iota
+	previewSigValid
+	previewSigStale
+	previewSigConflict
+)
+
+type previewSigEntry struct {
+	key       string
+	sig       string
+	stateless bool
+	expiresAt time.Time
+	lastUsed  time.Time
+}
+
+type previewTokenEntry struct {
+	key            string
+	sig            string
+	statelessUntil time.Time
+	scopes         map[string]time.Time
+	expiresAt      time.Time
+	lastUsed       time.Time
+}
+
+func previewTokenFor(sig string) string {
+	sum := sha256.Sum256([]byte(sig))
+	return "pt-" + hex.EncodeToString(sum[:12])
+}
+
+func previewTokenMapKey(key, token string) string {
+	return key + "\x00" + token
+}
+
+func supportsPreviewToken(name string) bool {
+	return name == "provision" || name == "deploy" || name == "deploy_apply"
+}
+
+func declarePreviewToken(t Tool) {
+	patterns, _ := t.InputSchema["patternProperties"].(map[string]any)
+	if patterns == nil {
+		patterns = map[string]any{}
+		t.InputSchema["patternProperties"] = patterns
+	}
+	patterns["^preview_token$"] = map[string]any{
+		"type":      "string",
+		"minLength": 1,
+	}
+}
+
+func isStatelessScope(scope string) bool {
+	return strings.HasPrefix(scope, statelessScopePrefix)
+}
+
+func (r *Registry) previewSigTTL() time.Duration {
+	if r.previewTTL > 0 {
+		return r.previewTTL
+	}
+	return defaultPreviewSigTTL
+}
+
+func (r *Registry) previewSigMax() int {
+	if r.previewMax > 0 {
+		return r.previewMax
+	}
+	return defaultPreviewSigMax
+}
+
+func scopedPreviewKey(ctx context.Context, key string) string {
+	if key == "" {
+		return ""
+	}
+	return clientScope(ctx) + "\x00" + key
+}
+
+func statelessStaleKey(key string) string {
+	return statelessScopePrefix + "\x00" + key
+}
+
+func (r *Registry) markPreviewStaleLocked(fullKey string, entry previewSigEntry) {
+	marker := fullKey
+	if entry.stateless {
+		marker = statelessStaleKey(entry.key)
+	}
+	if r.previewStale == nil {
+		r.previewStale = map[string]struct{}{}
+	}
+	if _, exists := r.previewStale[marker]; exists {
+		return
+	}
+	if len(r.previewStale) >= maxPreviewStaleKeys {
+		r.previewStaleAll = true
+		return
+	}
+	r.previewStale[marker] = struct{}{}
+}
+
+func (r *Registry) sweepExpiredPreviewSigsLocked(now time.Time) {
+	for k, e := range r.previewSigs {
+		if !now.Before(e.expiresAt) {
+			r.markPreviewStaleLocked(k, e)
+			delete(r.previewSigs, k)
+		}
+	}
+	for tok, e := range r.previewTokens {
+		if !e.statelessUntil.IsZero() && !now.Before(e.statelessUntil) {
+			e.statelessUntil = time.Time{}
+		}
+		for sc, exp := range e.scopes {
+			if !now.Before(exp) {
+				delete(e.scopes, sc)
+			}
+		}
+		if e.statelessUntil.IsZero() && len(e.scopes) == 0 {
+			delete(r.previewTokens, tok)
+		} else {
+			r.previewTokens[tok] = e
+		}
+	}
+}
+
+func (r *Registry) rememberPreviewSig(ctx context.Context, key, sig string) string {
+	return r.storePreviewSig(ctx, key, sig, false)
+}
+
+func (r *Registry) resetPreviewSig(ctx context.Context, key, sig string) string {
+	return r.storePreviewSig(ctx, key, sig, true)
+}
+
+func (r *Registry) storePreviewSig(ctx context.Context, key, sig string, resetStateless bool) string {
+	fullKey := scopedPreviewKey(ctx, key)
+	if fullKey == "" || sig == "" {
+		return ""
+	}
+	scope := clientScope(ctx)
+	stateless := isStatelessScope(scope)
+	now := clock.Now()
+	ttl := r.previewSigTTL()
+	limit := r.previewSigMax()
+	token := previewTokenFor(sig)
+	tokKey := previewTokenMapKey(key, token)
+	exp := now.Add(ttl)
+	r.previewMu.Lock()
+	defer r.previewMu.Unlock()
+	if r.previewSigs == nil {
+		r.previewSigs = map[string]previewSigEntry{}
+	}
+	if r.previewTokens == nil {
+		r.previewTokens = map[string]previewTokenEntry{}
+	}
+	r.sweepExpiredPreviewSigsLocked(now)
+	if stateless && resetStateless {
+		// Never delete another stateless client's live conflicting preview;
+		// only clear a stale-key marker when no conflicting live entry remains.
+		hasConflict := false
+		for _, e := range r.previewSigs {
+			if e.stateless && e.key == key && e.sig != sig {
+				hasConflict = true
+				break
+			}
+		}
+		if !hasConflict {
+			delete(r.previewStale, statelessStaleKey(key))
+		}
+	}
+	if _, exists := r.previewSigs[fullKey]; !exists && len(r.previewSigs) >= limit {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, e := range r.previewSigs {
+			if oldestKey == "" || e.lastUsed.Before(oldestTime) {
+				oldestKey, oldestTime = k, e.lastUsed
+			}
+		}
+		if oldestKey != "" {
+			r.markPreviewStaleLocked(oldestKey, r.previewSigs[oldestKey])
+			delete(r.previewSigs, oldestKey)
+		}
+	}
+	r.previewSigs[fullKey] = previewSigEntry{
+		key:       key,
+		sig:       sig,
+		stateless: stateless,
+		expiresAt: exp,
+		lastUsed:  now,
+	}
+	if !stateless {
+		delete(r.previewStale, fullKey)
+	}
+	e, exists := r.previewTokens[tokKey]
+	if !exists && len(r.previewTokens) >= limit {
+		var oldestTok string
+		var oldestTime time.Time
+		for tok, cur := range r.previewTokens {
+			if oldestTok == "" || cur.lastUsed.Before(oldestTime) {
+				oldestTok, oldestTime = tok, cur.lastUsed
+			}
+		}
+		if oldestTok != "" {
+			delete(r.previewTokens, oldestTok)
+		}
+	}
+	if !exists || e.key != key || e.sig != sig {
+		e = previewTokenEntry{
+			key: key,
+			sig: sig,
+		}
+	}
+	if stateless {
+		e.statelessUntil = exp
+	} else {
+		if e.scopes == nil {
+			e.scopes = map[string]time.Time{}
+		}
+		e.scopes[scope] = exp
+	}
+	if exp.After(e.expiresAt) {
+		e.expiresAt = exp
+	}
+	e.lastUsed = now
+	r.previewTokens[tokKey] = e
+	return token
+}
+
+func (r *Registry) checkPreviewSigWithToken(ctx context.Context, key, token string) (string, previewSigStatus) {
+	if key == "" {
+		return "", previewSigAbsent
+	}
+	if token != "" {
+		scope := clientScope(ctx)
+		stateless := isStatelessScope(scope)
+		tokKey := previewTokenMapKey(key, token)
+		now := clock.Now()
+		r.previewMu.Lock()
+		defer r.previewMu.Unlock()
+		e, ok := r.previewTokens[tokKey]
+		if !ok || e.key != key {
+			return "", previewSigStale
+		}
+		if stateless {
+			if e.statelessUntil.IsZero() || !now.Before(e.statelessUntil) {
+				e.statelessUntil = time.Time{}
+				if len(e.scopes) == 0 {
+					delete(r.previewTokens, tokKey)
+				} else {
+					r.previewTokens[tokKey] = e
+				}
+				return "", previewSigStale
+			}
+			return e.sig, previewSigValid
+		}
+		exp, ok := e.scopes[scope]
+		if !ok || !now.Before(exp) {
+			delete(e.scopes, scope)
+			if e.statelessUntil.IsZero() && len(e.scopes) == 0 {
+				delete(r.previewTokens, tokKey)
+			} else {
+				r.previewTokens[tokKey] = e
+			}
+			return "", previewSigStale
+		}
+		return e.sig, previewSigValid
+	}
+	return r.checkPreviewSig(ctx, key)
+}
+
+func (r *Registry) checkPreviewSig(ctx context.Context, key string) (string, previewSigStatus) {
+	if key == "" {
+		return "", previewSigAbsent
+	}
+	scope := clientScope(ctx)
+	now := clock.Now()
+	r.previewMu.Lock()
+	defer r.previewMu.Unlock()
+	if isStatelessScope(scope) {
+		for k, e := range r.previewSigs {
+			if e.stateless && e.key == key && !now.Before(e.expiresAt) {
+				r.markPreviewStaleLocked(k, e)
+				delete(r.previewSigs, k)
+			}
+		}
+		if _, stale := r.previewStale[statelessStaleKey(key)]; stale {
+			return "", previewSigStale
+		}
+		var seenSig string
+		found := false
+		for _, e := range r.previewSigs {
+			if !e.stateless || e.key != key {
+				continue
+			}
+			if !found {
+				seenSig = e.sig
+				found = true
+			} else if e.sig != seenSig {
+				return "", previewSigConflict
+			}
+		}
+		if found {
+			return seenSig, previewSigValid
+		}
+		if r.previewStaleAll {
+			return "", previewSigStale
+		}
+		return "", previewSigAbsent
+	}
+	fullKey := scopedPreviewKey(ctx, key)
+	if fullKey == "" {
+		return "", previewSigAbsent
+	}
+	e, ok := r.previewSigs[fullKey]
+	if ok {
+		if !now.Before(e.expiresAt) {
+			r.markPreviewStaleLocked(fullKey, e)
+			delete(r.previewSigs, fullKey)
+			return "", previewSigStale
+		}
+		return e.sig, previewSigValid
+	}
+	if r.previewStaleAll {
+		return "", previewSigStale
+	}
+	if _, stale := r.previewStale[fullKey]; stale {
+		return "", previewSigStale
+	}
+	return "", previewSigAbsent
+}
+
+func (r *Registry) forgetPreviewToken(ctx context.Context, key, token string) {
+	if key == "" {
+		return
+	}
+	if token != "" {
+		scope := clientScope(ctx)
+		stateless := isStatelessScope(scope)
+		tokKey := previewTokenMapKey(key, token)
+		r.previewMu.Lock()
+		if e, ok := r.previewTokens[tokKey]; ok {
+			if stateless {
+				e.statelessUntil = time.Time{}
+			} else {
+				delete(e.scopes, scope)
+			}
+			if e.statelessUntil.IsZero() && len(e.scopes) == 0 {
+				delete(r.previewTokens, tokKey)
+			} else {
+				r.previewTokens[tokKey] = e
+			}
+		}
+		if !stateless {
+			fullKey := scopedPreviewKey(ctx, key)
+			delete(r.previewSigs, fullKey)
+			delete(r.previewStale, fullKey)
+		}
+		r.previewMu.Unlock()
+		return
+	}
+	r.forgetPreviewSig(ctx, key)
+}
+
+func (r *Registry) forgetPreviewSig(ctx context.Context, key string) {
+	if key == "" {
+		return
+	}
+	scope := clientScope(ctx)
+	r.previewMu.Lock()
+	if isStatelessScope(scope) {
+		for k, e := range r.previewSigs {
+			if e.stateless && e.key == key {
+				delete(r.previewSigs, k)
+			}
+		}
+		delete(r.previewStale, statelessStaleKey(key))
+	} else {
+		fullKey := scopedPreviewKey(ctx, key)
+		delete(r.previewSigs, fullKey)
+		delete(r.previewStale, fullKey)
+		for tok, e := range r.previewTokens {
+			if e.key == key {
+				delete(e.scopes, scope)
+				if e.statelessUntil.IsZero() && len(e.scopes) == 0 {
+					delete(r.previewTokens, tok)
+				} else {
+					r.previewTokens[tok] = e
+				}
+			}
+		}
+	}
+	r.previewMu.Unlock()
+}
+
+// ForgetClientPreviewSigs drops all preview signatures owned by scope (for
+// example when an HTTP MCP session is explicitly deleted).
+func (r *Registry) ForgetClientPreviewSigs(scope string) {
+	if scope == "" {
+		return
+	}
+	prefix := scope + "\x00"
+	r.previewMu.Lock()
+	for k := range r.previewSigs {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.previewSigs, k)
+		}
+	}
+	for k := range r.previewStale {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.previewStale, k)
+		}
+	}
+	for tok, e := range r.previewTokens {
+		if _, ok := e.scopes[scope]; ok {
+			delete(e.scopes, scope)
+			if e.statelessUntil.IsZero() && len(e.scopes) == 0 {
+				delete(r.previewTokens, tok)
+			} else {
+				r.previewTokens[tok] = e
+			}
+		}
+	}
+	r.previewMu.Unlock()
+}
 
 // deleteDeadlineKey holds the caller's context before budgeted applies
 // errDeleteDeadline, so handlers and intent tracking can distinguish the
@@ -451,6 +930,9 @@ func New(factory EngineFactory) *Registry {
 		}
 		if networkCreate(t.Name) {
 			declareRetryConfirmation(*t)
+		}
+		if supportsPreviewToken(t.Name) {
+			declarePreviewToken(*t)
 		}
 		if takesConsent(*t) && t.Decl.PartialConsent == nil {
 			t.Description += " " + consentText(t.Name)

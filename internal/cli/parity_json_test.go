@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
-	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -366,18 +365,16 @@ func runJSONCase(t *testing.T, c jsonCase, w parityWorld, fake *jsonFake) jsonRu
 }
 
 // planID is the id deploy_plan gives each plan: two calls make two plans;
-// stamp is a time of the call (expires_at of a plan); fipName is a name of
-// a floating IP, which provision.BootFIPName ends with the time of the call;
-// planName is the minute deployplan.Resolve names a VM by when the plan
-// names none; latency is how long a probe of doctor took; failedReads is
-// how many reads a wait at its limit made; deployKey is the
-// fingerprint of the agent's deploy key, which each world makes anew. The
-// TTL of the token is not masked: the world's clock is stopped
+// stamp is a time of the call (expires_at of a plan); planName is the minute
+// deployplan.Resolve names a VM by when the plan names none; latency is how
+// long a probe of doctor took; failedReads is how many reads a wait at its
+// limit made; deployKey is the fingerprint of the agent's deploy key, which
+// each world makes anew. Floating IP names are deterministic and compared
+// literally. The TTL of the token is not masked: the world's clock is stopped
 // (stoppedClock).
 var (
 	planID   = regexp.MustCompile(`plan-[0-9a-f]{12,}`)
 	stamp    = regexp.MustCompile(`\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)`)
-	fipName  = regexp.MustCompile(`fip-[0-9a-z.-]+`)
 	planName = regexp.MustCompile(`-\d{8}-\d{4}\b`)
 	latency  = regexp.MustCompile(`reachable \(\d+(\.\d)?m?s\)`)
 	// failedReads: the reads of a wait that ended at its limit — how many
@@ -391,20 +388,22 @@ var (
 // sameVolatile reads the ids and the times each call makes anew as one.
 func sameVolatile(s string) string {
 	s = planID.ReplaceAllString(sameJobID(s), "plan-<id>")
-	// A command and its tool a second apart name the floating IP of a new
-	// VM differently: only the time differs.
-	s = fipName.ReplaceAllStringFunc(s, func(name string) string {
-		i := strings.LastIndex(name, "-")
-		if vm := strings.TrimPrefix(name[:i], "fip-"); provision.IsBootFIPOf(name, vm) {
-			return name[:i+1] + "<time>"
-		}
-		return name
-	})
 	s = stamp.ReplaceAllString(s, "<time>")
 	s = planName.ReplaceAllString(s, "-<minute>")
 	s = deployKey.ReplaceAllString(s, "SHA256:<deploy key>$1")
 	s = failedReads.ReplaceAllString(s, `"failed_reads": "<n>"`)
 	return latency.ReplaceAllString(s, "reachable (<latency>)")
+}
+
+func TestParity_SameVolatileKeepsDeterministicFIPNamesLiteral(t *testing.T) {
+	base := sameVolatile(`{"floating_ip_name":"fip-web-boot"}`)
+	fallback := sameVolatile(`{"floating_ip_name":"fip-web-boot1"}`)
+	if base != `{"floating_ip_name":"fip-web-boot"}` || fallback != `{"floating_ip_name":"fip-web-boot1"}` {
+		t.Fatalf("deterministic FIP names were normalized: base=%s fallback=%s", base, fallback)
+	}
+	if base == fallback {
+		t.Fatalf("base and occupied-name fallback compared equal after normalization: %s", base)
+	}
 }
 
 func TestParity_JSONEqualsTool(t *testing.T) {

@@ -1002,6 +1002,9 @@ func createPreview(name string, resp map[string]any) (confirm.Preview, bool) {
 		}
 	}
 	p.Lines = append(p.Lines, deployPortRuleLines(name, resp["port_rules"])...)
+	if tok, _ := resp["preview_token"].(string); tok != "" {
+		p.Lines = append(p.Lines, i18n.Tf("preview token: %s", "токен превью: %s", engine.PreviewText(tok)))
+	}
 	details := make(map[string]any, len(resp))
 	for k, v := range resp {
 		details[k] = v

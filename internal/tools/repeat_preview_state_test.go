@@ -21,9 +21,9 @@ func TestK8sAddAddon_QuestionSaysWhatHappensToTheInstalled(t *testing.T) {
 		mode, installed string
 		says, not       string
 	}{
-		{"overwrite", "cert-manager", "resolve_mode OVERWRITE replaces its objects", "may fail"},
+		{"OVERWRITE", "cert-manager", "resolve_mode OVERWRITE replaces its objects", "may fail"},
 		{"", "cert-manager", "with resolve_mode NONE its objects are kept, and the install may fail", "replaces"},
-		{"overwrite", "traefik", "", "already installed"},
+		{"OVERWRITE", "traefik", "", "already installed"},
 	} {
 		f := &fakeMK8s{kubeVersion: "v1.30.2", pools: `{"nodePools":[{"scalePolicy":{"autoScale":{"minCount":"1","maxCount":"3"}}}]}`,
 			installed: `{"clusterAddons":[{"id":"ca-0","name":"` + c.installed + `"}]}`}

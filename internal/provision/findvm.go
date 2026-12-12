@@ -5,9 +5,12 @@
 package provision
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -30,12 +33,26 @@ const createdVMClockSkew = 5 * time.Minute
 // context and returns nil when nothing matches or the lookup fails.
 // A nonempty description additionally requires the marker of this request.
 func FindCreatedVM(cloud CloudAPI, projectID, name string, since time.Time, description ...string) *VM {
-	ctx, cancel := context.WithTimeout(context.Background(), createdVMLookupTimeout)
+	return FindCreatedVMContext(context.Background(), cloud, projectID, name, since, description...)
+}
+
+// FindCreatedVMContext is FindCreatedVM bounded by ctx (and at most
+// createdVMLookupTimeout): it respects caller cancellation and shorter
+// deadlines.
+func FindCreatedVMContext(ctx context.Context, cloud CloudAPI, projectID, name string, since time.Time, description ...string) *VM {
+	lctx, cancel := context.WithTimeout(ctx, createdVMLookupTimeout)
 	defer cancel()
-	vms, err := cloud.ListVMsInProject(ctx, projectID)
+	vms, err := cloud.ListVMsInProject(lctx, projectID)
 	if err != nil {
 		return nil
 	}
+	return MatchCreatedVM(vms, name, since, description...)
+}
+
+// MatchCreatedVM matches a created VM in an already-fetched VM list using the
+// same rules as FindCreatedVM (name, creation time since, and optional unique
+// creation description).
+func MatchCreatedVM(vms []*VM, name string, since time.Time, description ...string) *VM {
 	var found *VM
 	for _, vm := range vms {
 		if vm == nil || vm.ID == "" || vm.Name != name || !MadeSince(vm, since) {
@@ -93,6 +110,230 @@ func CreateRejected(err error) bool {
 	return errors.As(err, &ce) && (ce.Code == clierrors.CodeAPIRateLimited || ce.Code == clierrors.CodeVMNotFound || ce.Code == clierrors.CodeNotFound)
 }
 
-// IsNameTaken reports the 409 of a create whose name is already used in
-// the project (vm_with_this_data_already_exists).
+// IsNameTaken reports an HTTP 409 conflict from a create call.
 func IsNameTaken(err error) bool { return HTTPStatus(err) == http.StatusConflict }
+
+// IsNameConflictBody reports whether an HTTP 409 error explicitly and
+// unambiguously identifies a name collision (as opposed to a 409 conflict on
+// another property such as duplicate address, quota, port, interface, or
+// resource state). When the body is structured JSON, code/reason fields take
+// precedence over free-form context or detail text; ambiguous bodies return
+// false so callers emit a neutral 409 diagnostic.
+func IsNameConflictBody(err error) bool {
+	if !IsNameTaken(err) {
+		return false
+	}
+	var se *StatusError
+	raw := ""
+	if errors.As(err, &se) {
+		raw = strings.TrimSpace(se.Body)
+	}
+	if raw != "" {
+		if structured, ok := parseStructured409(raw); ok {
+			return structured
+		}
+	}
+	text := strings.ToLower(raw)
+	if text == "" {
+		text = strings.ToLower(err.Error())
+	}
+	return textIsUnambiguousNameConflict(text)
+}
+
+func parseStructured409(raw string) (isNameConflict bool, structured bool) {
+	trimmed := bytes.TrimSpace([]byte(raw))
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return false, false
+	}
+	var items []map[string]json.RawMessage
+	switch trimmed[0] {
+	case '{':
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &obj) != nil {
+			return false, false
+		}
+		items = []map[string]json.RawMessage{obj}
+	case '[':
+		if json.Unmarshal(trimmed, &items) != nil || len(items) == 0 {
+			return false, false
+		}
+	}
+	var codes []string
+	var messages []string
+	for _, obj := range items {
+		collect409Fields(obj, &codes, &messages)
+	}
+	if len(codes) == 0 && len(messages) == 0 {
+		return false, true
+	}
+	sawNameCode := false
+	for _, code := range codes {
+		c := strings.ToLower(strings.TrimSpace(code))
+		if c == "" {
+			continue
+		}
+		if hasNonNameConflictToken(c) {
+			return false, true
+		}
+		if hasNameConflictNeedle(c) {
+			sawNameCode = true
+			continue
+		}
+		if isGenericConflictCode(c) {
+			continue
+		}
+		// Any other specific structured error code (e.g. duplicate_address,
+		// resource_busy, invalid_operation) rules out a name conflict.
+		return false, true
+	}
+	for _, msg := range messages {
+		if hasNonNameConflictToken(strings.ToLower(msg)) {
+			return false, true
+		}
+	}
+	if sawNameCode {
+		return true, true
+	}
+	sawNameMsg := false
+	for _, msg := range messages {
+		if hasNameConflictNeedle(strings.ToLower(msg)) {
+			sawNameMsg = true
+		}
+	}
+	return sawNameMsg, true
+}
+
+func collect409Fields(obj map[string]json.RawMessage, codes, messages *[]string) {
+	extractString := func(raw json.RawMessage) (string, bool) {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			return strings.TrimSpace(s), true
+		}
+		return "", false
+	}
+	for _, key := range []string{"code", "error_code", "reason", "type"} {
+		if raw, ok := obj[key]; ok {
+			if s, ok := extractString(raw); ok && s != "" {
+				*codes = append(*codes, s)
+			}
+		}
+	}
+	if raw, ok := obj["error"]; ok {
+		if s, ok := extractString(raw); ok && s != "" {
+			*codes = append(*codes, s)
+		} else {
+			var nested map[string]json.RawMessage
+			if json.Unmarshal(raw, &nested) == nil {
+				collect409Fields(nested, codes, messages)
+			}
+		}
+	}
+	for _, key := range []string{"message", "detail", "error_description"} {
+		if raw, ok := obj[key]; ok {
+			if s, ok := extractString(raw); ok && s != "" {
+				*messages = append(*messages, s)
+			}
+		}
+	}
+}
+
+func isGenericConflictCode(code string) bool {
+	switch code {
+	case "conflict", "409", "http_409", "already_exists", "already exists", "resource_already_exists", "duplicate":
+		return true
+	}
+	return false
+}
+
+func textIsUnambiguousNameConflict(text string) bool {
+	if hasNonNameConflictToken(text) {
+		return false
+	}
+	return hasNameConflictNeedle(text)
+}
+
+func hasNonNameConflictToken(text string) bool {
+	for _, nonName := range []string{
+		"address",
+		"duplicate_address",
+		"duplicate address",
+		"ip_address",
+		"ip address",
+		"port",
+		"ports",
+		"interface",
+		"quota",
+		"subnet",
+		"state",
+		"deleting",
+		"attaching",
+		"detaching",
+		"nat_gateway",
+		"nat gateway",
+	} {
+		if containsToken(text, nonName) {
+			return true
+		}
+	}
+	for _, nonNameRU := range []string{
+		"адрес",
+		"порт",
+		"интерфейс",
+		"квот",
+		"подсет",
+		"состояни",
+	} {
+		if strings.Contains(text, nonNameRU) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNameConflictNeedle(text string) bool {
+	for _, needle := range []string{
+		"name_taken",
+		"name taken",
+		"name_already",
+		"name already",
+		"name_exists",
+		"name exists",
+		"name_conflict",
+		"name conflict",
+		"duplicate_name",
+		"duplicate name",
+		"with this name already exists",
+		"with_this_name_already_exists",
+		"with the same name already exists",
+		"with_the_same_name_already_exists",
+		"имя уже занято",
+		"имя занято",
+		"с таким именем уже существует",
+	} {
+		if strings.Contains(text, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsToken(text, token string) bool {
+	isWordByte := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+	}
+	start := 0
+	for {
+		idx := strings.Index(text[start:], token)
+		if idx < 0 {
+			return false
+		}
+		abs := start + idx
+		leftOK := abs == 0 || !isWordByte(text[abs-1])
+		right := abs + len(token)
+		rightOK := right == len(text) || !isWordByte(text[right])
+		if leftOK && rightOK {
+			return true
+		}
+		start = abs + 1
+	}
+}

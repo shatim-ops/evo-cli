@@ -540,3 +540,150 @@ func TestDestroy_OwnFloatingIPNeedsFinalRead(t *testing.T) {
 		})
 	}
 }
+
+// Legacy state with a recorded FloatingIPID lacking FloatingIPOwned provenance
+// must not issue DELETE by default when cloud provenance is unknown or non-evo.
+func TestDestroy_LegacyRecordedFIPUnknownProvenance_ZeroDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rec  state.DeploymentRecord
+		card *provision.FloatingIP
+	}{
+		{
+			name: "deploy_apply_user_named_fip",
+			rec: state.DeploymentRecord{
+				ID: "vm-1", VMID: "vm-1", VMName: "app", ProjectID: "00000000-0000-0000-0000-000000000001",
+				VMIP: "203.0.113.80", FloatingIPID: "fip-user-1", Source: state.SourceDeployApply,
+				PlanID: "plan-legacy", Status: "running", CreatedAt: time.Now(), UpdatedAt: time.Now(),
+			},
+			card: &provision.FloatingIP{ID: "fip-user-1", Name: "corp-static-ip", IPAddress: "203.0.113.80", State: "available"},
+		},
+		{
+			name: "deploy_apply_unnamed_fip",
+			rec: state.DeploymentRecord{
+				ID: "vm-1", VMID: "vm-1", VMName: "app", ProjectID: "00000000-0000-0000-0000-000000000001",
+				VMIP: "203.0.113.81", FloatingIPID: "fip-unknown-1", Source: state.SourceDeployApply,
+				PlanID: "plan-legacy", Status: "running", CreatedAt: time.Now(), UpdatedAt: time.Now(),
+			},
+			card: &provision.FloatingIP{ID: "fip-unknown-1", Name: "", IPAddress: "203.0.113.81", State: "available"},
+		},
+		{
+			name: "deploy_user_named_fip",
+			rec: state.DeploymentRecord{
+				ID: "vm-1", VMID: "vm-1", VMName: "app", ProjectID: "00000000-0000-0000-0000-000000000001",
+				VMIP: "203.0.113.82", FloatingIPID: "fip-user-2",
+				Status: "running", CreatedAt: time.Now(), UpdatedAt: time.Now(),
+			},
+			card: &provision.FloatingIP{ID: "fip-user-2", Name: "external-reserved", IPAddress: "203.0.113.82", State: "available"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, cloud, _ := destroyFixture(t, tc.rec)
+			cloud.getFloatingIPFn = func(_ context.Context, id string) (*provision.FloatingIP, error) {
+				if id == tc.card.ID {
+					return tc.card, nil
+				}
+				return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
+			}
+			if err := eng.Destroy(context.Background(), DestroyOptions{Force: true}); err != nil {
+				t.Fatalf("Destroy: %v", err)
+			}
+			if len(cloud.deletedFIPs) != 0 {
+				t.Fatalf("deletedFIPs = %v, want 0 DELETE for unknown-provenance FIP", cloud.deletedFIPs)
+			}
+		})
+	}
+}
+
+// Conflicting receipt must survive VM deletion and FIP detachment across
+// repeated destroys with state re-read from disk, keeping DELETE=0 for the
+// disputed floating IP.
+func TestDestroy_ConflictingReceiptSurvivesDetachmentAcrossRetries(t *testing.T) {
+	const projectID = "00000000-0000-0000-0000-000000000001"
+	const disputedID = "fip-disputed"
+	const receiptID = "fip-other-receipt"
+	const fipName = "app-fip"
+
+	rec := state.DeploymentRecord{
+		ID: "vm-1", VMID: "vm-1", VMName: "app", ProjectID: projectID,
+		VMIP: "203.0.113.77", FloatingIPID: disputedID, FloatingIPOwned: true,
+		Status: "running", CreatedAt: time.Now(), UpdatedAt: time.Now(),
+	}
+	eng, cloud, _ := destroyFixture(t, rec)
+
+	// Add conflicting lost-FIP receipt to state on disk.
+	sf, err := state.Read(state.DefaultPath(eng.StateDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf.LostFloatingIPs = append(sf.LostFloatingIPs, state.LostFloatingIP{
+		Name:        fipName,
+		ID:          receiptID,
+		ProjectID:   projectID,
+		VMName:      "app",
+		VMID:        "vm-1",
+		RequestedAt: time.Now(),
+	})
+	if err := state.Write(state.DefaultPath(eng.StateDir), sf); err != nil {
+		t.Fatal(err)
+	}
+
+	vmDeleted := false
+	cloud.deleteVMFn = func(context.Context, string) error {
+		if vmDeleted {
+			return clerrors.New(clerrors.CodeVMNotFound, "gone", "")
+		}
+		vmDeleted = true
+		return nil
+	}
+	cloud.listFloatingIPsFn = func(context.Context, string) ([]*provision.FloatingIP, error) {
+		f := &provision.FloatingIP{ID: disputedID, Name: fipName, IPAddress: "203.0.113.77", State: "in_use", VM: json.RawMessage(`{"id":"vm-1"}`)}
+		if vmDeleted {
+			// After VM deletion, the floating IP is detached and available.
+			f.State = "available"
+			f.VM = nil
+		}
+		return []*provision.FloatingIP{f}, nil
+	}
+	cloud.getFloatingIPFn = func(_ context.Context, id string) (*provision.FloatingIP, error) {
+		if id == disputedID {
+			f := &provision.FloatingIP{ID: disputedID, Name: fipName, IPAddress: "203.0.113.77", State: "available"}
+			if !vmDeleted {
+				f.State = "in_use"
+				f.VM = json.RawMessage(`{"id":"vm-1"}`)
+			}
+			return f, nil
+		}
+		return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
+	}
+
+	// First destroy: deletes VM, detaches FIP, must keep disputed FIP and receipt.
+	if err := eng.Destroy(context.Background(), DestroyOptions{Force: true}); err != nil {
+		t.Fatalf("first Destroy: %v", err)
+	}
+	if len(cloud.deletedFIPs) != 0 {
+		t.Fatalf("after first destroy: deletedFIPs = %v, want 0", cloud.deletedFIPs)
+	}
+	sf1, err := state.Read(state.DefaultPath(eng.StateDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sf1.LostFloatingIPs) != 1 || sf1.LostFloatingIPs[0].ID != receiptID {
+		t.Fatalf("after first destroy: receipts = %+v, want conflicting receipt %q preserved", sf1.LostFloatingIPs, receiptID)
+	}
+
+	// Second destroy after re-reading state from disk: still 0 DELETE, receipt preserved.
+	if err := eng.Destroy(context.Background(), DestroyOptions{Force: true}); err != nil {
+		t.Fatalf("second Destroy: %v", err)
+	}
+	if len(cloud.deletedFIPs) != 0 {
+		t.Fatalf("after second destroy: deletedFIPs = %v, want 0", cloud.deletedFIPs)
+	}
+	sf2, err := state.Read(state.DefaultPath(eng.StateDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sf2.LostFloatingIPs) != 1 || sf2.LostFloatingIPs[0].ID != receiptID {
+		t.Fatalf("after second destroy: receipts = %+v, want conflicting receipt %q preserved", sf2.LostFloatingIPs, receiptID)
+	}
+}

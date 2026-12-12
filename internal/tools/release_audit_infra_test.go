@@ -61,6 +61,10 @@ func (raCloud) PriceCalculation(context.Context, string, provision.PriceCalculat
 // ListVMsInProject: no VM, so the name of a stack's VM is free.
 func (raCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) { return nil, nil }
 
+func (raCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	return nil, nil
+}
+
 func (raCloud) ListDiskTypes(context.Context, string) ([]*provision.DiskType, error) {
 	return nil, fmt.Errorf("disk types: not in this world")
 }

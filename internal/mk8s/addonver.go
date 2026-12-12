@@ -327,16 +327,14 @@ func checkComparator(c string, v semver) (bool, bool) {
 	return false, false
 }
 
-// ResolveModeValue turns a resolve mode as a person writes it ("overwrite")
+// ResolveModeValue turns an exact resolve mode ("NONE" or "OVERWRITE")
 // into the value sent to the API: RESOLVE_CONFLICTS_MODE_* (mk8s
 // openapi-v3, CreateClusterAddonRequest.resolveMode). "" is the default,
 // NONE.
 func ResolveModeValue(m string) (string, error) {
-	m = strings.ToUpper(strings.TrimSpace(m))
 	if m == "" {
 		return DefaultResolveMode, nil
 	}
-	m = strings.TrimPrefix(strings.TrimPrefix(m, "RESOLVE_CONFLICTS_MODE_"), "RESOLVE_MODE_")
 	for _, known := range ResolveModes {
 		if m == known {
 			return "RESOLVE_CONFLICTS_MODE_" + m, nil
