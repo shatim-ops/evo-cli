@@ -141,7 +141,8 @@ func provisionVMReadError(id string, err error) error {
 // adopts the VM (creatingVM). next_args leave out wait (wait=false would
 // answer this again) and image_metadata (its values may be passwords; the
 // repeat does not use them).
-func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, access provisionAccess, elapsedSec int, warning string) map[string]any {
+func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, access provisionAccess, elapsedSec int, warning string, cliFlag ...bool) map[string]any {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	out := map[string]any{
 		"status":      "creating",
 		"vm_id":       vmID,
@@ -157,14 +158,26 @@ func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, acces
 		repeat["confirmed"] = true
 		// The consent goes on for this VM and no other (continuedVM, D102).
 		repeat[continuedVMArg] = vmID
-		out["next"] = i18n.Tf("The VM is still being created. Call provision again with next_args (name %s, confirmed=true, vm_id) from the same folder: it adopts this VM (no second one), waits and finishes it (public IP, ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.%s",
-			"ВМ ещё создаётся. Повторите evo vm create %s с --vm-id %[2]s из той же папки: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.%[3]s",
-			vmName, vmID, warning)
+		if cli {
+			out["next"] = i18n.Tf("The VM is still being created. Re-run evo vm create %s with --vm-id %[2]s from the same folder: it adopts this VM (no second one), waits and finishes it (public IP, ports); if the VM is gone by then, it refuses and creates nothing. Check its state with evo vm get %[2]s.%[3]s",
+				"ВМ ещё создаётся. Повторите evo vm create %s с --vm-id %[2]s из той же папки: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.%[3]s",
+				vmName, vmID, warning)
+		} else {
+			out["next"] = i18n.Tf("The VM is still being created. Call provision again with next_args (name %s, confirmed=true, vm_id) from the same folder: it adopts this VM (no second one), waits and finishes it (public IP, ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.%s",
+				"ВМ ещё создаётся. Повторите evo vm create %s с --vm-id %[2]s из той же папки: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.%[3]s",
+				vmName, vmID, warning)
+		}
 		nextStep(out, "provision", repeat)
 	} else {
-		out["next"] = i18n.Tf("The VM %s is still being created, but its ID is not a valid UUID, so automatic continuation with carried consent is unavailable. Check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM.%s",
-			"ВМ %s ещё создаётся, но её ID не имеет формата UUID, поэтому продолжение с перенесённым согласием недоступно. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ.%s",
-			quoteCloud(vmID), warning)
+		if cli {
+			out["next"] = i18n.Tf("The VM %s is still being created, but its ID is not a valid UUID, so automatic continuation with carried consent is unavailable. Check the VM list in this project with evo vm list and ask the person before creating or deleting a VM.%s",
+				"ВМ %s ещё создаётся, но её ID не имеет формата UUID, поэтому продолжение с перенесённым согласием недоступно. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ.%s",
+				quoteCloud(vmID), warning)
+		} else {
+			out["next"] = i18n.Tf("The VM %s is still being created, but its ID is not a valid UUID, so automatic continuation with carried consent is unavailable. Check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM.%s",
+				"ВМ %s ещё создаётся, но её ID не имеет формата UUID, поэтому продолжение с перенесённым согласием недоступно. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ.%s",
+				quoteCloud(vmID), warning)
+		}
 	}
 	out["next"] = out["next"].(string) + access.note()
 	return access.fields(out)

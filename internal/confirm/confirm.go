@@ -42,6 +42,10 @@ var ErrConfirmationRequired = clerrors.New(clerrors.CodeConfirmationRequired, i1
 type Preview struct {
 	// Action is the operation name, e.g. "deploy" or "destroy".
 	Action string `json:"action"`
+	// Label, when non-empty, is the CLI command name shown in human refusal
+	// and cancellation messages (e.g. "evo vm create") while Action preserves
+	// the machine-readable JSON contract.
+	Label string `json:"-"`
 	// Summary is one line, phrased as what will happen:
 	// "create VM web (lowcost10-2-4) in ru.AZ-1".
 	Summary string `json:"summary"`
@@ -165,10 +169,13 @@ func Ask(ctx context.Context, p Preview, opts Options) (bool, error) {
 		} else {
 			fmt.Fprint(errOut, render(p, aboutTo()))
 		}
-		return false, clerrors.New(clerrors.CodeConfirmationRequired,
-			i18n.Tf("refusing to %s: confirmation required and %s",
-				"%s не выполняется: нужно подтверждение, а %s", p.Action, why),
-			hint)
+		refusal := i18n.Tf("refusing to %s: confirmation required and %s",
+			"%s не выполняется: нужно подтверждение, а %s", p.Action, why)
+		if p.Label != "" {
+			refusal = i18n.Tf("refusing to run %s: confirmation required and %s",
+				"%s не выполняется: нужно подтверждение, а %s", p.Label, why)
+		}
+		return false, clerrors.New(clerrors.CodeConfirmationRequired, refusal, hint)
 	}
 
 	fmt.Fprint(errOut, render(p, aboutTo()))
@@ -187,8 +194,12 @@ func Ask(ctx context.Context, p Preview, opts Options) (bool, error) {
 	if IsYes(answer) {
 		return true, nil
 	}
+	actionLabel := p.Action
+	if p.Label != "" {
+		actionLabel = p.Label
+	}
 	return false, clerrors.New(clerrors.CodeConfirmationRequired,
-		i18n.Tf("%s cancelled: confirmation not given", "%s отменён: подтверждение не получено", p.Action),
+		i18n.Tf("%s cancelled: confirmation not given", "%s отменён: подтверждение не получено", actionLabel),
 		i18n.T("Answer 'y' at the prompt, or re-run with --yes.",
 			"Ответьте y (или д) на вопрос либо повторите с --yes."))
 }

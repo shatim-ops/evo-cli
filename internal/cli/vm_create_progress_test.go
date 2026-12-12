@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -100,7 +101,7 @@ func TestVMCreate_TextStagesOnStderrTableOnStdout(t *testing.T) {
 		t.Errorf("stdout is not the answer's table:\n got %q\nwant %q", out, want.String())
 	}
 	at := 0
-	for _, w := range []string{"==> Создаю ВМ web…\n", "    Запрос принят: ВМ web, id " + vcVM + "\n", "    ВМ web активна (",
+	for _, w := range []string{"==> Создаю ВМ web…\n", "    Запрос принят: ВМ web, id " + strconv.Quote(vcVM) + "\n", "    ВМ web активна (",
 		"    Открыты порты 80 в группе безопасности\n", "ВМ web готова: зона ", ", без внешнего IP, "} {
 		i := strings.Index(errOut[at:], w)
 		if i < 0 {

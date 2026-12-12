@@ -535,7 +535,7 @@ func (s *Registry) planDeployApply(ctx context.Context, args map[string]any) (*P
 		// Only a plan that is gone: one that is there and expired or
 		// corrupt keeps Load's own words («Риск», conclusion 131, К1).
 		if deployplan.Gone(eng.StateDir, planID) {
-			if applied := s.appliedPlan(eng.StateDir, planID, nil, eng); applied != nil {
+			if applied := s.appliedPlan(eng.StateDir, planID, nil, eng, callerOf(ctx) != nil); applied != nil {
 				return nil, applied
 			}
 		}
@@ -686,6 +686,7 @@ func populatePlanState(eng *engine.Engine, plan *deployplan.Plan) {
 
 func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, continuedID string, approvedKeys []string, approvedFile string, until time.Time, show *deployplan.Progress, localKey bool) (answer string, failed bool) {
 	planID := plan.PlanID
+	cli := callerOf(ctx) != nil
 	var access provisionAccess
 	var accessFile *config.VMAccess
 	removeFile := true
@@ -723,7 +724,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			if cause == nil {
 				cause = recErr
 			}
-			return deployApplyEarlySaveErr(vmID, cause)
+			return deployApplyEarlySaveErr(vmID, cause, cli)
 		}
 		return nil
 	}
@@ -904,7 +905,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 					i18n.T("Ask the server operator to restore write access and retry deploy_apply with the same plan_id.", "Попросите оператора сервера восстановить права записи и повторите evo deploy apply с тем же plan_id.")),
 					fields), true
 			}
-			return errAnswer(deployApplyStateSaveErr(res.VMID, err), fields), true
+			return errAnswer(deployApplyStateSaveErr(res.VMID, err, cli), fields), true
 		}
 	}
 	// The plan stays until the VM runs: a timeout or a VM still creating
@@ -921,7 +922,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		// so far and the plan to repeat, which finishes the VM (D69).
 		out := access.fields(map[string]any{"status": "creating", "vm_id": res.VMID, "vm_status": res.VMStatus, "plan_id": planID,
 			"elapsed_sec": res.ElapsedSec,
-			"next":        deployApplyCreatingNext(planID, res.VMID)})
+			"next":        deployApplyCreatingNext(planID, res.VMID, cli)})
 		// The consent goes on for this VM and no other (continuedVM, D102).
 		if isUUID(res.VMID) {
 			nextStep(out, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true, continuedVMArg: res.VMID})
@@ -932,11 +933,11 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		deployplan.Delete(eng.StateDir, planID)
 		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
 			i18n.Tf("VM %s is in an error state — %s", "ВМ %s в состоянии ошибки — %s", safeVMID(res.VMID), res.Note),
-			deployApplyErrorHint(res.VMID)),
+			deployApplyErrorHint(res.VMID, cli)),
 			access.fields(map[string]any{"vm_id": res.VMID})), true
 	case "timeout":
 		fields := access.fields(map[string]any{"vm_id": res.VMID, "vm_status": res.Status, "plan_id": planID})
-		hint := deployApplyTimeoutHint(planID, res.VMID)
+		hint := deployApplyTimeoutHint(planID, res.VMID, cli)
 		hint += access.note()
 		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
 			i18n.Tf("VM %s is not running yet: %s", "ВМ %s ещё не запущена: %s", safeVMID(res.VMID), res.Note), hint), fields), true
@@ -945,7 +946,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		// start by itself: retrying the plan would answer the same.
 		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
 			i18n.Tf("VM %s is %s: %s", "ВМ %s в состоянии %s: %s", safeVMID(res.VMID), quoteCloud(res.Status), res.Note),
-			deployApplyStoppedHint(planID, res.VMID)),
+			deployApplyStoppedHint(planID, res.VMID, cli)),
 			access.fields(map[string]any{"vm_id": res.VMID, "vm_status": res.Status, "plan_id": planID})), true
 	}
 
@@ -1792,7 +1793,8 @@ func planNetworkView(plan *deployplan.Plan) map[string]any {
 // status is a VM that was not finished. The error is of the kind of a plan
 // that is not there — NOT_FOUND, the same exit code — with the words of
 // what happened. nil when no record of the folder names the plan.
-func (s *Registry) appliedPlan(stateDir, planID string, admits func(string) bool, callerEng *engine.Engine) error {
+func (s *Registry) appliedPlan(stateDir, planID string, admits func(string) bool, callerEng *engine.Engine, cliFlag ...bool) error {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	sf, err := state.Read(state.DefaultPath(stateDir))
 	if err != nil {
 		return nil
@@ -1838,7 +1840,7 @@ func (s *Registry) appliedPlan(stateDir, planID string, admits func(string) bool
 			return withAccess(clierrors.New(clierrors.CodeNotFound,
 				i18n.Tf("plan %q has been applied already: it made VM %s; there is nothing to apply",
 					"план %q уже применён: он создал ВМ %s; применять нечего", planID, vm),
-				appliedPlanRunningHint(d.VMID)))
+				appliedPlanRunningHint(d.VMID, cli)))
 		case "destroyed":
 			return clierrors.New(clierrors.CodeNotFound,
 				i18n.Tf("plan %q has been applied already: it made VM %s, which has been destroyed since; there is nothing to apply",
@@ -1848,22 +1850,35 @@ func (s *Registry) appliedPlan(stateDir, planID string, admits func(string) bool
 			return withAccess(clierrors.New(clierrors.CodeNotFound,
 				i18n.Tf("plan %q is gone: the VM it made, %s, is in an error state and the plan went with it",
 					"плана %q больше нет: ВМ, которую он создал, %s, в состоянии ошибки, и план снят вместе с ней", planID, vm),
-				appliedPlanErrorHint(d.VMID)))
+				appliedPlanErrorHint(d.VMID, cli)))
 		}
 		return withAccess(clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("plan %q is gone, and the VM it made, %s, was not finished (the record says %s)",
 				"плана %q больше нет, а ВМ, которую он создал, %s, не доведена (в записи — %s)", planID, vm, quoteCloud(d.Status)),
-			appliedPlanUnfinishedHint(d.VMID)))
+			appliedPlanUnfinishedHint(d.VMID, cli)))
 	}
 	return nil
 }
 
-func deployApplyEarlySaveErr(vmID string, cause error) error {
+func deployApplyEarlySaveErr(vmID string, cause error, cliFlag ...bool) error {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	if isUUID(vmID) {
+		if cli {
+			return fmt.Errorf(i18n.T(
+				"VM %s was created, but its recovery state could not be saved (%w); it is billed — re-run evo deploy apply with the same plan_id once the state is writable; check it with evo vm get %[3]s; whether to delete it instead (evo vm delete %[3]s or in the Cloud.ru console) — ask the person",
+				"ВМ %s создана, но не удалось сохранить её состояние для восстановления (%w); она оплачивается — повторите evo deploy apply с тем же plan_id, когда каталог состояния станет доступен на запись; проверить: evo vm get %[3]s; удалять ли её (evo vm delete %[3]s или в консоли Cloud.ru) — спросите человека"),
+				quoteCloud(vmID), cause, vmID)
+		}
 		return fmt.Errorf(i18n.T(
 			"VM %s was created, but its recovery state could not be saved (%w); it is billed — call deploy_apply again with the same plan_id once the state is writable, whether to delete it instead (destroy vm_id %s, or the Cloud.ru console) — ask the person",
 			"ВМ %s создана, но не удалось сохранить её состояние для восстановления (%w); она оплачивается — повторите evo deploy apply с тем же plan_id, когда каталог состояния станет доступен на запись; проверить: evo vm get %[3]s; удалять ли её (evo vm delete %[3]s или в консоли Cloud.ru) — спросите человека"),
 			quoteCloud(vmID), cause, vmID)
+	}
+	if cli {
+		return fmt.Errorf(i18n.T(
+			"VM %s was created, but its recovery state could not be saved (%w); it is billed — re-run evo deploy apply with the same plan_id once the state is writable, or find it with evo vm list; whether to delete it instead (in the Cloud.ru console) — ask the person",
+			"ВМ %s создана, но не удалось сохранить её состояние для восстановления (%w); она оплачивается — повторите evo deploy apply с тем же plan_id, когда каталог состояния станет доступен на запись, или найдите её через evo vm list; удалять ли её (в консоли Cloud.ru) — спросите человека"),
+			quoteCloud(vmID), cause)
 	}
 	return fmt.Errorf(i18n.T(
 		"VM %s was created, but its recovery state could not be saved (%w); it is billed — call deploy_apply again with the same plan_id once the state is writable, or find it with vm_list (evo vm list); whether to delete it instead (destroy, or the Cloud.ru console) — ask the person",
@@ -1871,12 +1886,25 @@ func deployApplyEarlySaveErr(vmID string, cause error) error {
 		quoteCloud(vmID), cause)
 }
 
-func deployApplyStateSaveErr(vmID string, cause error) error {
+func deployApplyStateSaveErr(vmID string, cause error, cliFlag ...bool) error {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	if isUUID(vmID) {
+		if cli {
+			return fmt.Errorf(i18n.T(
+				"VM %s was created, but the state file could not be saved (%w); it is running and billed — re-run evo deploy apply with the same plan_id once the state is writable; check it with evo vm get %[3]s; whether to delete it instead (evo vm delete %[3]s or in the Cloud.ru console) — ask the person",
+				"ВМ %s создана, но не удалось сохранить файл состояния (%w); она работает и оплачивается — повторите evo deploy apply с тем же plan_id, когда каталог состояния станет доступен на запись; проверить: evo vm get %[3]s; удалять ли её (evo vm delete %[3]s или в консоли Cloud.ru) — спросите человека"),
+				vmID, cause, vmID)
+		}
 		return fmt.Errorf(i18n.T(
 			"VM %s was created, but the state file could not be saved (%w); it is running and billed — call deploy_apply again with the same plan_id once the state is writable, whether to delete it instead (destroy vm_id %s, or the Cloud.ru console) — ask the person",
 			"ВМ %s создана, но не удалось сохранить файл состояния (%w); она работает и оплачивается — повторите evo deploy apply с тем же plan_id, когда каталог состояния станет доступен на запись; проверить: evo vm get %[3]s; удалять ли её (evo vm delete %[3]s или в консоли Cloud.ru) — спросите человека"),
 			vmID, cause, vmID)
+	}
+	if cli {
+		return fmt.Errorf(i18n.T(
+			"VM %s was created, but the state file could not be saved (%w); it is running and billed — re-run evo deploy apply with the same plan_id once the state is writable, or find it with evo vm list; whether to delete it instead (in the Cloud.ru console) — ask the person",
+			"ВМ %s создана, но не удалось сохранить файл состояния (%w); она работает и оплачивается — повторите evo deploy apply с тем же plan_id, когда каталог состояния станет доступен на запись, или найдите её через evo vm list; удалять ли её (в консоли Cloud.ru) — спросите человека"),
+			quoteCloud(vmID), cause)
 	}
 	return fmt.Errorf(i18n.T(
 		"VM %s was created, but the state file could not be saved (%w); it is running and billed — call deploy_apply again with the same plan_id once the state is writable, or find it with vm_list (evo vm list); whether to delete it instead (destroy, or the Cloud.ru console) — ask the person",
@@ -1884,12 +1912,25 @@ func deployApplyStateSaveErr(vmID string, cause error) error {
 		quoteCloud(vmID), cause)
 }
 
-func deployApplyCreatingNext(planID, vmID string) string {
+func deployApplyCreatingNext(planID, vmID string, cliFlag ...bool) string {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	if isUUID(vmID) {
+		if cli {
+			return i18n.Tf(
+				"The VM is still being created. Re-run evo deploy apply %s with --vm-id %[2]s: it adopts this VM (no second one), waits and finishes it (public IP, SSH, ports); if the VM is gone by then, it refuses and creates nothing. Check its state with evo vm get %[2]s.",
+				"ВМ ещё создаётся. Повторите evo deploy apply %s с --vm-id %[2]s: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, SSH, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.",
+				planID, vmID)
+		}
 		return i18n.Tf(
 			"The VM is still being created. Call deploy_apply again with next_args (plan_id %s, confirmed=true, vm_id): it adopts this VM (no second one), waits and finishes it (public IP, SSH, ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.",
 			"ВМ ещё создаётся. Повторите evo deploy apply %s с --vm-id %[2]s: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, SSH, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.",
 			planID, vmID)
+	}
+	if cli {
+		return i18n.Tf(
+			"The VM %s is still being created, but its ID is not a valid UUID, so automatic continuation with carried consent is unavailable. Check the VM list in this project with evo vm list and ask the person before creating or deleting a VM.",
+			"ВМ %s ещё создаётся, но её ID не имеет формата UUID, поэтому продолжение с перенесённым согласием недоступно. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ.",
+			quoteCloud(vmID))
 	}
 	return i18n.Tf(
 		"The VM %s is still being created, but its ID is not a valid UUID, so automatic continuation with carried consent is unavailable. Check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM.",
@@ -1897,12 +1938,25 @@ func deployApplyCreatingNext(planID, vmID string) string {
 		quoteCloud(vmID))
 }
 
-func deployApplyErrorHint(vmID string) string {
+func deployApplyErrorHint(vmID string, cliFlag ...bool) string {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	if isUUID(vmID) {
+		if cli {
+			return i18n.Tf(
+				"Check it with evo vm get %[1]s; whether to delete it (evo vm delete %[1]s) — ask the person; then run evo deploy plan again (in another zone if it repeats).",
+				"Проверьте её командой evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека; затем снова выполните evo deploy plan (при повторе — в другой зоне).",
+				vmID)
+		}
 		return i18n.Tf(
 			"Whether to delete it (destroy vm_id %s) — ask the person; then run deploy_plan again (in another zone if it repeats).",
 			"Проверьте её командой evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека; затем снова выполните evo deploy plan (при повторе — в другой зоне).",
 			vmID)
+	}
+	if cli {
+		return i18n.Tf(
+			"Find VM %s with evo vm list; whether to delete it — ask the person; then run evo deploy plan again (in another zone if it repeats).",
+			"Найдите ВМ %s через evo vm list; удалять ли её — спросите человека; затем снова выполните evo deploy plan (при повторе — в другой зоне).",
+			quoteCloud(vmID))
 	}
 	return i18n.Tf(
 		"Find VM %s with vm_list (or evo vm list); whether to delete it (destroy) — ask the person; then run deploy_plan again (in another zone if it repeats).",
@@ -1910,12 +1964,25 @@ func deployApplyErrorHint(vmID string) string {
 		quoteCloud(vmID))
 }
 
-func deployApplyTimeoutHint(planID, vmID string) string {
+func deployApplyTimeoutHint(planID, vmID string, cliFlag ...bool) string {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	if isUUID(vmID) {
+		if cli {
+			return i18n.Tf(
+				"Re-run evo deploy apply %s in a few minutes: it adopts the VM and finishes it (IP, SSH, ports); it is billed meanwhile; check it with evo vm get %[2]s; whether to delete it instead (evo vm delete %[2]s) — ask the person.",
+				"Повторите evo deploy apply %s через несколько минут: команда подхватит ВМ и завершит настройку (IP, SSH, порты); пока она оплачивается; проверить: evo vm get %[2]s; удалять ли её (evo vm delete %[2]s) — спросите человека.",
+				planID, vmID)
+		}
 		return i18n.Tf(
 			"Call deploy_apply again with the same plan_id %s in a few minutes: it adopts the VM and finishes it (IP, SSH, ports); it is billed meanwhile; whether to delete it instead (destroy vm_id %s) — ask the person.",
 			"Повторите evo deploy apply %s через несколько минут: команда подхватит ВМ и завершит настройку (IP, SSH, порты); пока она оплачивается; проверить: evo vm get %[2]s; удалять ли её (evo vm delete %[2]s) — спросите человека.",
 			planID, vmID)
+	}
+	if cli {
+		return i18n.Tf(
+			"VM %s is billed, but its ID is not a valid UUID, so automatic continuation is unavailable. Check the VM list in this project with evo vm list and ask the person before creating or deleting a VM.",
+			"ВМ %s оплачивается, но её ID не имеет формата UUID, поэтому автоматическое продолжение недоступно. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ.",
+			quoteCloud(vmID))
 	}
 	return i18n.Tf(
 		"VM %s is billed, but its ID is not a valid UUID, so automatic continuation is unavailable. Check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM.",
@@ -1923,12 +1990,25 @@ func deployApplyTimeoutHint(planID, vmID string) string {
 		quoteCloud(vmID))
 }
 
-func deployApplyStoppedHint(planID, vmID string) string {
+func deployApplyStoppedHint(planID, vmID string, cliFlag ...bool) string {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	if isUUID(vmID) {
+		if cli {
+			return i18n.Tf(
+				"Ask the user to start it in the Cloud.ru console, then re-run evo deploy apply %s; check it with evo vm get %[2]s; whether to delete it instead (evo vm delete %[2]s) — ask the person. Retrying before it runs answers the same.",
+				"Попросите человека запустить ВМ в консоли Cloud.ru, затем повторите evo deploy apply %s; проверить: evo vm get %[2]s; удалять ли её (evo vm delete %[2]s) — спросите человека. Повтор до запуска вернёт тот же ответ.",
+				planID, vmID)
+		}
 		return i18n.Tf(
 			"Ask the user to start it in the Cloud.ru console, then call deploy_apply again with the same plan_id %s; whether to delete it instead (destroy vm_id %s) — ask the person. Retrying before it runs answers the same.",
 			"Попросите человека запустить ВМ в консоли Cloud.ru, затем повторите evo deploy apply %s; проверить: evo vm get %[2]s; удалять ли её (evo vm delete %[2]s) — спросите человека. Повтор до запуска вернёт тот же ответ.",
 			planID, vmID)
+	}
+	if cli {
+		return i18n.Tf(
+			"VM %s is stopped, but its ID is not a valid UUID, so automatic continuation is unavailable. Check the VM list in this project with evo vm list and ask the person whether to start or delete it in the Cloud.ru console.",
+			"ВМ %s остановлена, но её ID не имеет формата UUID, поэтому автоматическое продолжение недоступно. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека, запускать ли её или удалять в консоли Cloud.ru.",
+			quoteCloud(vmID))
 	}
 	return i18n.Tf(
 		"VM %s is stopped, but its ID is not a valid UUID, so automatic continuation is unavailable. Check the VM list in this project with vm_list (or evo vm list) and ask the person whether to start or delete it in the Cloud.ru console.",
@@ -1936,19 +2016,39 @@ func deployApplyStoppedHint(planID, vmID string) string {
 		quoteCloud(vmID))
 }
 
-func appliedPlanRunningHint(vmID string) string {
+func appliedPlanRunningHint(vmID string, cliFlag ...bool) string {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	if isUUID(vmID) {
+		if cli {
+			return i18n.Tf("evo status and evo vm get %s show the VM.", "ВМ показывают evo status и evo vm get %s.", vmID)
+		}
 		return i18n.T("status and vm_get show the VM.", fmt.Sprintf("ВМ показывают evo status и evo vm get %s.", vmID))
+	}
+	if cli {
+		return i18n.T("evo status and evo vm list show the VM.", "ВМ показывают evo status и evo vm list.")
 	}
 	return i18n.T("status and vm_get show the VM.", "ВМ показывают evo status и evo vm list.")
 }
 
-func appliedPlanErrorHint(vmID string) string {
+func appliedPlanErrorHint(vmID string, cliFlag ...bool) string {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	if isUUID(vmID) {
+		if cli {
+			return i18n.Tf(
+				"The VM may still be there and billed. Check it with evo vm get %[1]s; whether to delete it (evo vm delete %[1]s) — ask the person; a new VM is a new evo deploy plan.",
+				"ВМ, возможно, осталась и оплачивается. Проверить: evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека; новая ВМ — новый evo deploy plan.",
+				vmID)
+		}
 		return i18n.Tf(
 			"The VM may still be there and billed. Whether to delete it (destroy vm_id %s) — ask the person; a new VM is a new deploy_plan.",
 			"ВМ, возможно, осталась и оплачивается. Проверить: evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека; новая ВМ — новый evo deploy plan.",
 			vmID)
+	}
+	if cli {
+		return i18n.Tf(
+			"The VM %s may still be there and billed. Find it with evo vm list; whether to delete it — ask the person; a new VM is a new evo deploy plan.",
+			"ВМ %s, возможно, осталась и оплачивается. Найти: evo vm list; удалять ли её — спросите человека; новая ВМ — новый evo deploy plan.",
+			quoteCloud(vmID))
 	}
 	return i18n.Tf(
 		"The VM %s may still be there and billed. Find it with vm_list (or evo vm list); whether to delete it (destroy) — ask the person; a new VM is a new deploy_plan.",
@@ -1956,12 +2056,25 @@ func appliedPlanErrorHint(vmID string) string {
 		quoteCloud(vmID))
 }
 
-func appliedPlanUnfinishedHint(vmID string) string {
+func appliedPlanUnfinishedHint(vmID string, cliFlag ...bool) string {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	if isUUID(vmID) {
+		if cli {
+			return i18n.Tf(
+				"evo status and evo vm get %[1]s show the VM. It may still be there and billed: whether to delete it (evo vm delete %[1]s) — ask the person.",
+				"ВМ показывают evo status и evo vm get %[1]s. Она, возможно, ещё есть и оплачивается: удалять ли её (evo vm delete %[1]s) — спросите человека.",
+				vmID)
+		}
 		return i18n.Tf(
 			"status and vm_get show the VM. It may still be there and billed: whether to delete it (destroy vm_id %s) — ask the person.",
 			"ВМ показывают evo status и evo vm get %[1]s. Она, возможно, ещё есть и оплачивается: удалять ли её (evo vm delete %[1]s) — спросите человека.",
 			vmID)
+	}
+	if cli {
+		return i18n.Tf(
+			"evo status and evo vm list show VM %s. It may still be there and billed: whether to delete it — ask the person.",
+			"ВМ %s показывают evo status и evo vm list. Она, возможно, ещё есть и оплачивается: удалять ли её — спросите человека.",
+			quoteCloud(vmID))
 	}
 	return i18n.Tf(
 		"status and vm_list (or evo vm list) show VM %s. It may still be there and billed: whether to delete it (destroy) — ask the person.",

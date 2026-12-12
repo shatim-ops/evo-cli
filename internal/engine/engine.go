@@ -79,6 +79,9 @@ type Engine struct {
 	// (FB171-4: two readings of the clock gave the record one answer and
 	// the caller another).
 	decided bool
+	// mcp records whether the running Deploy was invoked over MCP rather than
+	// the CLI so post-VM failure hints name the caller's own commands.
+	mcp bool
 }
 
 // DeployResult identifies the VM this call created, updated or found unchanged.
@@ -112,6 +115,9 @@ type DeployOptions struct {
 	// budget of an MCP call); zero, the CLI: none. Past it, Deploy returns
 	// *InProgress with what goes on, and the stages on the VM go on.
 	Until time.Time
+	// MCP marks a call invoked via MCP (stdio/HTTP) so recovery hints name MCP
+	// tools instead of CLI commands.
+	MCP bool
 }
 
 // EnsureSSHKey fills SSHKeyPEM/SSHPubKey from SSHKeyLoader unless they are

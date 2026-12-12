@@ -130,10 +130,10 @@ func provisionRunIn(t *testing.T, ctx context.Context, dir string, cloud *progre
 // имя, зона, IP и ssh. По-русски — те же этапы словами deploy.
 func TestProvisionProgress_StagesInOrder(t *testing.T) {
 	for lang, want := range map[string][]string{
-		i18n.EN: {"==> Creating VM web…\n", "    Floating IP 203.0.113.9 reserved\n", "    Request accepted: VM web, id vm-made\n",
+		i18n.EN: {"==> Creating VM web…\n", "    Floating IP 203.0.113.9 reserved\n", "    Request accepted: VM web, id \"vm-made\"\n",
 			"    waiting for the VM… 0s (creating)\n", "    VM web active (", "    Public IP: 203.0.113.9\n",
 			"    Opened ports 80,443 in the security group\n", "VM web is ready: zone z, IP 203.0.113.9, ", ". SSH: ssh user1@203.0.113.9\n"},
-		i18n.RU: {"==> Создаю ВМ web…\n", "    Зарезервирован floating IP 203.0.113.9\n", "    Запрос принят: ВМ web, id vm-made\n",
+		i18n.RU: {"==> Создаю ВМ web…\n", "    Зарезервирован floating IP 203.0.113.9\n", "    Запрос принят: ВМ web, id \"vm-made\"\n",
 			"    ожидание ВМ… 0с (creating)\n", "    ВМ web активна (", "    Внешний IP: 203.0.113.9\n",
 			"    Открыты порты 80,443 в группе безопасности\n", "ВМ web готова: зона z, IP 203.0.113.9, ", ". SSH: ssh user1@203.0.113.9\n"},
 	} {
@@ -237,8 +237,42 @@ func TestProvisionProgress_LiveLineClosedOnEveryExit(t *testing.T) {
 			if quiet != "" {
 				t.Errorf("MCP printed progress: %q", quiet)
 			}
-			if mcp = inDir(mcp, mcpDir, dir); mcp != text || mcpErr != isErr {
-				t.Errorf("the answer differs from MCP's:\nCLI %s\nMCP %s", text, mcp)
+			if mcpErr != isErr {
+				t.Errorf("isErr differs: CLI=%v MCP=%v\nCLI %s\nMCP %s", isErr, mcpErr, text, mcp)
+			}
+			if !tc.isErr {
+				if mcp = inDir(mcp, mcpDir, dir); mcp != text {
+					t.Errorf("the answer differs from MCP's:\nCLI %s\nMCP %s", text, mcp)
+				}
+			} else {
+				var cliAns, mcpAns map[string]any
+				if err := json.Unmarshal([]byte(text), &cliAns); err != nil {
+					t.Fatalf("CLI answer JSON: %v\n%s", err, text)
+				}
+				if err := json.Unmarshal([]byte(mcp), &mcpAns); err != nil {
+					t.Fatalf("MCP answer JSON: %v\n%s", err, mcp)
+				}
+				for _, k := range []string{"reason", "vm_id", "status"} {
+					if cliAns[k] != mcpAns[k] {
+						t.Errorf("field %s differs: CLI=%v MCP=%v", k, cliAns[k], mcpAns[k])
+					}
+				}
+				cliErrText, _ := cliAns["error"].(string)
+				mcpErrText, _ := mcpAns["error"].(string)
+				const id = "00000000-0000-4000-8000-0000000000b7"
+				for _, want := range []string{"evo vm get " + id, "evo vm delete " + id, "ask the person"} {
+					if !strings.Contains(cliErrText, want) {
+						t.Errorf("CLI EN error missing %q: %s", want, cliErrText)
+					}
+				}
+				for _, deny := range []string{"vm_get", "destroy vm_id", "vm_list"} {
+					if strings.Contains(cliErrText, deny) {
+						t.Errorf("CLI EN error must not contain MCP name %q: %s", deny, cliErrText)
+					}
+				}
+				if !strings.Contains(mcpErrText, "destroy vm_id "+id) || !strings.Contains(mcpErrText, "ask the person") {
+					t.Errorf("MCP EN error missing MCP recovery hint: %s", mcpErrText)
+				}
 			}
 			stateHasVM(t, mcpDir, "00000000-0000-4000-8000-0000000000b7")
 		})

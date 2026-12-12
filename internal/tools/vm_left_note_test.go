@@ -91,8 +91,8 @@ func TestVMLeftHints_CLICommandsAndNonUUIDGuard(t *testing.T) {
 			},
 		},
 		{
-			name:      "provisionTimeoutMsg",
-			render:    func(id string) string { return provisionTimeoutMsg(id, 5*time.Minute, "", "") },
+			name:      "provisionTimeoutMsgMCP",
+			render:    func(id string) string { return provisionTimeoutMsg(false, id, 5*time.Minute, "", "") },
 			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "Спросите человека"},
 			enWant:    []string{"vm_get", "destroy vm_id " + validID, "ask the person"},
 			ruDeny:    []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
@@ -103,8 +103,20 @@ func TestVMLeftHints_CLICommandsAndNonUUIDGuard(t *testing.T) {
 			},
 		},
 		{
-			name:      "provisionFailedMsg",
-			render:    func(id string) string { return provisionFailedMsg(id, "error_creating", "", "") },
+			name:      "provisionTimeoutMsgCLI",
+			render:    func(id string) string { return provisionTimeoutMsg(true, id, 5*time.Minute, "", "") },
+			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "Спросите человека"},
+			enWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "ask the person"},
+			ruDeny:    []string{"vm_get", "vm_list", "destroy vm_id", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"evo vm list", "ask the person"},
+			badPrefix: []string{
+				"evo vm get ", "evo vm delete ", "destroy vm_id ", "vm_get", "vm_list",
+			},
+		},
+		{
+			name:      "provisionFailedMsgMCP",
+			render:    func(id string) string { return provisionFailedMsg(false, id, "error_creating", "", "") },
 			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
 			enWant:    []string{"destroy vm_id " + validID, "ask the person"},
 			ruDeny:    []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
@@ -115,8 +127,20 @@ func TestVMLeftHints_CLICommandsAndNonUUIDGuard(t *testing.T) {
 			},
 		},
 		{
-			name:      "provisionLostCreateMsg",
-			render:    func(id string) string { return provisionLostOrInterruptedMsg(id, "", true) },
+			name:      "provisionFailedMsgCLI",
+			render:    func(id string) string { return provisionFailedMsg(true, id, "error_creating", "", "") },
+			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
+			enWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "ask the person"},
+			ruDeny:    []string{"vm_get", "vm_list", "destroy vm_id", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"evo vm list", "ask the person"},
+			badPrefix: []string{
+				"evo vm get ", "evo vm delete ", "destroy vm_id ", "vm_get", "vm_list",
+			},
+		},
+		{
+			name:      "provisionLostCreateMsgMCP",
+			render:    func(id string) string { return provisionLostOrInterruptedMsg(false, id, "", true) },
 			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
 			enWant:    []string{"vm_get", "destroy vm_id " + validID, "ask the person"},
 			ruDeny:    []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
@@ -127,8 +151,20 @@ func TestVMLeftHints_CLICommandsAndNonUUIDGuard(t *testing.T) {
 			},
 		},
 		{
-			name:      "provisionInterruptedMsg",
-			render:    func(id string) string { return provisionLostOrInterruptedMsg(id, "", false) },
+			name:      "provisionLostCreateMsgCLI",
+			render:    func(id string) string { return provisionLostOrInterruptedMsg(true, id, "", true) },
+			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
+			enWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "ask the person"},
+			ruDeny:    []string{"vm_get", "vm_list", "destroy vm_id", "%!(EXTRA"},
+			badRuWant: []string{"в текущем проекте", "спросите человека"},
+			badEnWant: []string{"evo vm list", "in this project", "ask the person"},
+			badPrefix: []string{
+				"evo vm get ", "evo vm delete ", "destroy vm_id ", "vm_get", "vm_list",
+			},
+		},
+		{
+			name:      "provisionInterruptedMsgMCP",
+			render:    func(id string) string { return provisionLostOrInterruptedMsg(false, id, "", false) },
 			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
 			enWant:    []string{"vm_get", "destroy vm_id " + validID, "ask the person"},
 			ruDeny:    []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
@@ -136,6 +172,18 @@ func TestVMLeftHints_CLICommandsAndNonUUIDGuard(t *testing.T) {
 			badEnWant: []string{"in this project", "ask the person"},
 			badPrefix: []string{
 				"evo vm get ", "evo vm delete ", "destroy vm_id ",
+			},
+		},
+		{
+			name:      "provisionInterruptedMsgCLI",
+			render:    func(id string) string { return provisionLostOrInterruptedMsg(true, id, "", false) },
+			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
+			enWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "ask the person"},
+			ruDeny:    []string{"vm_get", "vm_list", "destroy vm_id", "%!(EXTRA"},
+			badRuWant: []string{"в текущем проекте", "спросите человека"},
+			badEnWant: []string{"evo vm list", "in this project", "ask the person"},
+			badPrefix: []string{
+				"evo vm get ", "evo vm delete ", "destroy vm_id ", "vm_get", "vm_list",
 			},
 		},
 		{
@@ -211,6 +259,30 @@ func TestVMLeftHints_CLICommandsAndNonUUIDGuard(t *testing.T) {
 			},
 		},
 		{
+			name:      "deployApplyErrorHintCLI",
+			render:    func(id string) string { return deployApplyErrorHint(id, true) },
+			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "evo deploy plan", "спросите человека"},
+			enWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "evo deploy plan", "ask the person"},
+			ruDeny:    []string{"vm_get", "vm_list", "destroy vm_id", "deploy_plan", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"evo vm list", "evo deploy plan", "ask the person"},
+			badPrefix: []string{
+				"evo vm get ", "evo vm delete ", "destroy vm_id ", "vm_list", "deploy_plan",
+			},
+		},
+		{
+			name:      "deployApplyTimeoutHintCLI",
+			render:    func(id string) string { return deployApplyTimeoutHint(planID, id, true) },
+			ruWant:    []string{"evo deploy apply " + planID, "evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
+			enWant:    []string{"evo deploy apply " + planID, "evo vm get " + validID, "evo vm delete " + validID, "ask the person"},
+			ruDeny:    []string{"vm_get", "vm_list", "destroy vm_id", "deploy_apply", "%!(EXTRA"},
+			badRuWant: []string{"в текущем проекте", "спросите человека"},
+			badEnWant: []string{"evo vm list", "in this project", "ask the person"},
+			badPrefix: []string{
+				"evo vm get ", "evo vm delete ", "destroy vm_id ", "evo deploy apply", "deploy_apply", "vm_list", "подхватит", "adopts",
+			},
+		},
+		{
 			name:      "appliedPlanUnfinishedHint",
 			render:    func(id string) string { return appliedPlanUnfinishedHint(id) },
 			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
@@ -220,6 +292,18 @@ func TestVMLeftHints_CLICommandsAndNonUUIDGuard(t *testing.T) {
 			badEnWant: []string{"ask the person"},
 			badPrefix: []string{
 				"evo vm get ", "evo vm delete ", "destroy vm_id ",
+			},
+		},
+		{
+			name:      "appliedPlanUnfinishedHintCLI",
+			render:    func(id string) string { return appliedPlanUnfinishedHint(id, true) },
+			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
+			enWant:    []string{"evo status", "evo vm get " + validID, "evo vm delete " + validID, "ask the person"},
+			ruDeny:    []string{"vm_get", "vm_list", "destroy vm_id", "%!(EXTRA"},
+			badRuWant: []string{"спросите человека"},
+			badEnWant: []string{"evo status", "evo vm list", "ask the person"},
+			badPrefix: []string{
+				"evo vm get ", "evo vm delete ", "destroy vm_id ", "vm_list", "vm_get",
 			},
 		},
 	}

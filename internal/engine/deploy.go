@@ -52,7 +52,7 @@ const (
 
 // Deploy orchestrates the full deploy lifecycle.
 func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) {
-	e.until, e.boundFrom, e.phase, e.decided = opts.Until, time.Now(), "", false
+	e.until, e.boundFrom, e.phase, e.decided, e.mcp = opts.Until, time.Now(), "", false, opts.MCP
 	caller := ctx
 	defer func() { retErr = e.atBound(caller, retErr) }()
 	// Stage 1: Parse compose file.
@@ -1103,10 +1103,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		case <-bound:
 			return rec, &InProgress{Phase: "vm", Detail: vmState}
 		case <-pollDeadline:
-			return rec, clerrors.New(clerrors.CodeVMProvisionFailed,
-				i18n.Tf("VM %s did not become active within %s; it is still being created and is billed", "ВМ %s не стала активной за %s; она продолжает создаваться и оплачивается", vm.ID, t.VMPollTimeout),
-				i18n.Tf("Check the VM with 'evo vm get %s' or in the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
-					"Проверьте ВМ: 'evo vm get %s' или консоль Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", vm.ID))
+			return rec, e.deployVMTimeoutError(vm.ID, t.VMPollTimeout)
 		case <-wait.C():
 			wait.Show()
 		case <-pollTick:
@@ -1188,9 +1185,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 				stateFile.UpsertDeployment(rec)
 				// The record says the VM failed: so does the answer, whenever
 				// the bound comes (FB171-4).
-				return rec, e.writeDecided(statePath, stateFile, clerrors.New(clerrors.CodeVMProvisionFailed,
-					i18n.Tf("VM %s entered state %s", "ВМ %s перешла в состояние %s", vm.ID, strconv.Quote(updated.Status)),
-					i18n.T("Check Cloud.ru console for details.", "Подробности — в консоли Cloud.ru.")))
+				return rec, e.writeDecided(statePath, stateFile, e.deployVMFailedError(vm.ID, updated.Status))
 			}
 		case <-ctx.Done():
 			// The CLI cancels ctx on the same SIGINT/SIGTERM that sigCh
@@ -1774,10 +1769,7 @@ func (e *Engine) awaitCreated(ctx context.Context, rec *state.DeploymentRecord, 
 			}
 			return ctx.Err()
 		case <-timeout:
-			return clerrors.New(clerrors.CodeVMProvisionFailed,
-				i18n.Tf("VM %s did not become active within %s; it is still being created and is billed", "ВМ %s не стала активной за %s; она продолжает создаваться и оплачивается", rec.VMID, t.VMPollTimeout),
-				i18n.Tf("Check the VM with 'evo vm get %s' or in the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
-					"Проверьте ВМ: 'evo vm get %s' или консоль Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", rec.VMID))
+			return e.deployVMTimeoutError(rec.VMID, t.VMPollTimeout)
 		case <-tick:
 			vm, err := e.Cloud.GetVM(ctx, rec.VMID)
 			// One refused token is the sleep's; two, the key's (refusals).
@@ -1809,9 +1801,7 @@ func (e *Engine) awaitCreated(ctx context.Context, rec *state.DeploymentRecord, 
 				rec.UpdatedAt = time.Now()
 				stateFile.UpsertDeployment(*rec)
 				// As in provisionVM (FB171-4).
-				return e.writeDecided(statePath, stateFile, clerrors.New(clerrors.CodeVMProvisionFailed,
-					i18n.Tf("VM %s entered state %s", "ВМ %s перешла в состояние %s", rec.VMID, strconv.Quote(vm.Status)),
-					i18n.T("Check Cloud.ru console for details.", "Подробности — в консоли Cloud.ru.")))
+				return e.writeDecided(statePath, stateFile, e.deployVMFailedError(rec.VMID, vm.Status))
 			}
 		}
 	}
@@ -2295,6 +2285,60 @@ func (e *Engine) vmLeftRunning(ctx context.Context, err error, vmID string) erro
 		deployInterrupted(),
 		hint,
 		cause)
+}
+
+func quoteCloud(s string) string { return strconv.Quote(s) }
+
+// deployVMFailedError formats a post-creation VM failure (e.g. error_creating)
+// with a safe cloud ID, billing warning, surface-matched recovery commands, and
+// a requirement to ask the person before deleting.
+func (e *Engine) deployVMFailedError(vmID, status string) error {
+	if isUUID(vmID) {
+		msg := i18n.Tf("VM %s entered state %s and is billed", "ВМ %s перешла в состояние %s и оплачивается", vmID, quoteCloud(status))
+		if e.mcp {
+			return clerrors.New(clerrors.CodeVMProvisionFailed, msg,
+				i18n.Tf("VM %[1]s was left in the cloud and is billed. Check it with vm_get (vm_id %[1]s) or in the Cloud.ru console; ask the person whether to delete it (destroy vm_id %[1]s or destroy).",
+					"ВМ %[1]s осталась в облаке и оплачивается. Проверьте её через vm_get (vm_id %[1]s) или в консоли Cloud.ru; спросите человека, нужно ли удалить ВМ (destroy vm_id %[1]s или destroy).", vmID))
+		}
+		return clerrors.New(clerrors.CodeVMProvisionFailed, msg,
+			i18n.Tf("VM %[1]s was left in the cloud and is billed. Check it with evo vm get %[1]s (or in the Cloud.ru console); ask the person whether to delete it (evo vm delete %[1]s or evo destroy).",
+				"ВМ %[1]s осталась в облаке и оплачивается. Проверьте её командой evo vm get %[1]s (или в консоли Cloud.ru); спросите человека, нужно ли удалить ВМ (evo vm delete %[1]s или evo destroy).", vmID))
+	}
+	msg := i18n.Tf("VM %s entered state %s and is billed", "ВМ %s перешла в состояние %s и оплачивается", quoteCloud(vmID), quoteCloud(status))
+	if e.mcp {
+		return clerrors.New(clerrors.CodeVMProvisionFailed, msg,
+			i18n.Tf("VM %s was left in the cloud and is billed, and its ID is not a valid UUID. Find it with vm_list (or in the Cloud.ru console) and ask the person whether to delete it (destroy).",
+				"ВМ %s осталась в облаке и оплачивается, но её ID не имеет формата UUID. Найдите её через vm_list (или в консоли Cloud.ru) и спросите человека, нужно ли удалить ВМ (destroy).", quoteCloud(vmID)))
+	}
+	return clerrors.New(clerrors.CodeVMProvisionFailed, msg,
+		i18n.Tf("VM %s was left in the cloud and is billed, and its ID is not a valid UUID. Find it with evo vm list (or in the Cloud.ru console) and ask the person whether to delete it (evo destroy).",
+			"ВМ %s осталась в облаке и оплачивается, но её ID не имеет формата UUID. Найдите её через evo vm list (или в консоли Cloud.ru) и спросите человека, нужно ли удалить ВМ (evo destroy).", quoteCloud(vmID)))
+}
+
+// deployVMTimeoutError formats a post-creation VM polling timeout with a safe
+// cloud ID, billing warning, surface-matched recovery commands, and a
+// requirement to ask the person before deleting.
+func (e *Engine) deployVMTimeoutError(vmID string, timeout time.Duration) error {
+	if isUUID(vmID) {
+		msg := i18n.Tf("VM %s did not become active within %s; it is still being created and is billed", "ВМ %s не стала активной за %s; она продолжает создаваться и оплачивается", vmID, timeout)
+		if e.mcp {
+			return clerrors.New(clerrors.CodeVMProvisionFailed, msg,
+				i18n.Tf("Check the VM with vm_get (vm_id %[1]s) or in the Cloud.ru console; ask the person whether to delete it (destroy vm_id %[1]s or destroy); to wait longer, set CLOUDRU_TIMEOUT (seconds).",
+					"Проверьте ВМ через vm_get (vm_id %[1]s) или в консоли Cloud.ru; спросите человека, нужно ли удалить ВМ (destroy vm_id %[1]s или destroy); чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", vmID))
+		}
+		return clerrors.New(clerrors.CodeVMProvisionFailed, msg,
+			i18n.Tf("Check the VM with evo vm get %[1]s (or in the Cloud.ru console); ask the person whether to delete it (evo vm delete %[1]s or evo destroy); to wait longer, set CLOUDRU_TIMEOUT (seconds).",
+				"Проверьте ВМ командой evo vm get %[1]s (или в консоли Cloud.ru); спросите человека, нужно ли удалить ВМ (evo vm delete %[1]s или evo destroy); чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", vmID))
+	}
+	msg := i18n.Tf("VM %s did not become active within %s; it is still being created and is billed", "ВМ %s не стала активной за %s; она продолжает создаваться и оплачивается", quoteCloud(vmID), timeout)
+	if e.mcp {
+		return clerrors.New(clerrors.CodeVMProvisionFailed, msg,
+			i18n.Tf("VM %s is billed, and its ID is not a valid UUID. Find it with vm_list (or in the Cloud.ru console) and ask the person whether to delete it (destroy); to wait longer, set CLOUDRU_TIMEOUT (seconds).",
+				"ВМ %s оплачивается, но её ID не имеет формата UUID. Найдите её через vm_list (или в консоли Cloud.ru) и спросите человека, нужно ли удалить ВМ (destroy); чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", quoteCloud(vmID)))
+	}
+	return clerrors.New(clerrors.CodeVMProvisionFailed, msg,
+		i18n.Tf("VM %s is billed, and its ID is not a valid UUID. Find it with evo vm list (or in the Cloud.ru console) and ask the person whether to delete it (evo destroy); to wait longer, set CLOUDRU_TIMEOUT (seconds).",
+			"ВМ %s оплачивается, но её ID не имеет формата UUID. Найдите её через evo vm list (или в консоли Cloud.ru) и спросите человека, нужно ли удалить ВМ (evo destroy); чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", quoteCloud(vmID)))
 }
 
 func deployInterrupted() string {

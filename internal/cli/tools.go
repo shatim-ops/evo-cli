@@ -788,8 +788,12 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 	opts := confirm.Options{Yes: flagYes, DryRun: flagDryRun, JSON: flagJSON,
 		Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr()}
 
+	cmdLabel := ""
+	if human {
+		cmdLabel = toolCommandPath(t)
+	}
 	if t.Mutating && !takesConfirmed(t) {
-		ok, err := confirm.Ask(ctx, confirm.Preview{Action: t.Name, Summary: callSummary(t.Name),
+		ok, err := confirm.Ask(ctx, confirm.Preview{Action: t.Name, Label: cmdLabel, Summary: callSummary(t.Name),
 			Lines: argLines(args), Details: args}, opts)
 		if !ok {
 			return "", err
@@ -846,6 +850,9 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			}
 		} else {
 			preview = toolPreviewForView(t.Name, resp, t.CLI.Render)
+		}
+		if cmdLabel != "" {
+			preview.Label = cmdLabel
 		}
 		ask := opts
 		if interrupted != nil {

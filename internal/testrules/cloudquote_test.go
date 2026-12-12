@@ -45,9 +45,7 @@ const stepKey = "step: "
 // leaves it in the same PR, a new place fails the test. The errors and
 // refusals closed in 1.9 (owner's decision 14.11, before rc.1). Closes by
 // 1.10.
-var unquotedCloudSteps = map[string]int{
-	"internal/tools/tools.go|Registry.provisionVM": 2,
-}
+var unquotedCloudSteps = map[string]int{}
 
 // unquotedCloudLocals are the places the detector found when it learned to
 // follow a status, a state or an id of the cloud through a local variable
@@ -81,8 +79,8 @@ var unquotedCloudFlows = map[string]int{
 	"internal/deployplan/apply.go|finishApply":                    1,
 	"internal/engine/create_preview.go|flavorNotFound":            1,
 	"internal/engine/deploy.go|Engine.Deploy":                     1,
-	"internal/engine/deploy.go|Engine.awaitCreated":               5,
-	"internal/engine/deploy.go|Engine.provisionVM":                12,
+	"internal/engine/deploy.go|Engine.awaitCreated":               2,
+	"internal/engine/deploy.go|Engine.provisionVM":                9,
 	"internal/engine/deploy.go|Engine.settledBootFIP":             1,
 	"internal/engine/deploy.go|Engine.waitBootFIP":                1,
 	"internal/engine/deploy.go|Engine.waitVMGone":                 1,
