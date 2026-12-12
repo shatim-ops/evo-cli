@@ -422,3 +422,333 @@ func TestVPC_OpenPortsInterfacesIncomplete_CLIAndMCP(t *testing.T) {
 		}
 	})
 }
+
+func TestVPC_FipAttachMissingInterfaces_CLIAndMCP(t *testing.T) {
+	const (
+		fipID    = "11111111-1111-4111-8111-111111111111"
+		vmID     = "22222222-2222-4222-8222-222222222222"
+		otherVM  = "22222222-2222-4222-8222-222222222229"
+		nicID    = "33333333-3333-4333-8333-333333333331"
+		otherNic = "33333333-3333-4333-8333-333333333339"
+	)
+
+	fipList := `{"items":[{"id":"` + fipID + `","name":"qa-fip","ip_address":"203.0.113.10","state":"available"}],"total":1}`
+	vmList := `{"items":[{"id":"` + vmID + `","name":"web","state":"running"}],"total":1}`
+	vmCardOmitted := `{"id":"` + vmID + `","name":"web","state":"running"}`
+	vmCardEmpty := `{"id":"` + vmID + `","name":"web","state":"running","interfaces":[]}`
+	nicPrimary := `{"id":"` + nicID + `","name":"nic-pri","ip_address":"10.0.0.3","state":"created","type":"regular","primary":true,"vm":{"id":"` + vmID + `","name":"web","state":"running"},"security_groups":[]}`
+	nicOther := `{"id":"` + otherNic + `","name":"nic-other","ip_address":"10.0.0.9","state":"created","type":"regular","primary":true,"vm":{"id":"` + otherVM + `","name":"db","state":"running"},"security_groups":[]}`
+
+	t.Run("omitted_interfaces_incomplete_list_returns_api_error", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			pages []string
+		}{
+			{"missing_total_empty", []string{`{"items":[]}`}},
+			{"missing_total_nonempty", []string{`{"items":[` + nicPrimary + `]}`}},
+			{"truncated_second_page", []string{
+				`{"items":[` + nicOther + `],"total":2,"offset":0}`,
+				`{"items":[],"total":2,"offset":1}`,
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				setupCLI(t)
+				saveProfile(t, "default", allowedProject)
+				var puts, ifaceReads atomic.Int32
+				prev := httpretry.DefaultBase
+				httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if !strings.HasSuffix(r.URL.Hostname(), ".cloud.ru") {
+						return prev.RoundTrip(r)
+					}
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					switch {
+					case r.Method != http.MethodGet:
+						puts.Add(1)
+						http.Error(rec, `{"message":"unexpected write"}`, http.StatusMethodNotAllowed)
+					case r.URL.Path == "/api/v1/floating-ips":
+						_, _ = io.WriteString(rec, fipList)
+					case r.URL.Path == "/api/v1/vms":
+						_, _ = io.WriteString(rec, vmList)
+					case r.URL.Path == "/api/v1/vms/"+vmID:
+						_, _ = io.WriteString(rec, vmCardOmitted)
+					case r.URL.Path == "/api/v1/interfaces":
+						ifaceReads.Add(1)
+						if r.URL.Query().Get("offset") != "" && len(tc.pages) > 1 {
+							_, _ = io.WriteString(rec, tc.pages[1])
+						} else {
+							_, _ = io.WriteString(rec, tc.pages[0])
+						}
+					default:
+						http.Error(rec, "unexpected "+r.URL.Path, http.StatusInternalServerError)
+					}
+					return rec.Result(), nil
+				})
+				t.Cleanup(func() { httpretry.DefaultBase = prev })
+
+				code, out, errOut := runCLI(t, "", "vpc", "fip-attach", fipID, "--vm", vmID, "--yes", "--json")
+				if code != 5 {
+					t.Fatalf("cli exit code = %d, want 5 (out=%s err=%s)", code, out, errOut)
+				}
+				var cliResp struct {
+					Error struct {
+						Reason string `json:"reason"`
+					} `json:"error"`
+				}
+				if err := json.Unmarshal([]byte(strings.TrimSpace(out+errOut)), &cliResp); err != nil {
+					t.Fatalf("cli json decode: %v (out=%q err=%q)", err, out, errOut)
+				}
+				if cliResp.Error.Reason != "API_ERROR" {
+					t.Fatalf("cli reason = %q, want API_ERROR (%s)", cliResp.Error.Reason, out+errOut)
+				}
+
+				for transport, call := range mcpTransports(t, nil) {
+					ans := call("fip_attach", map[string]any{"fip": fipID, "vm": vmID, "confirmed": true})
+					if !ans.isErr {
+						t.Fatalf("mcp %s: expected error, got %s", transport, ans.text)
+					}
+					var m map[string]any
+					if err := json.Unmarshal([]byte(ans.text), &m); err != nil {
+						t.Fatalf("mcp %s decode: %v (%s)", transport, err, ans.text)
+					}
+					if m["reason"] != "API_ERROR" {
+						t.Fatalf("mcp %s reason = %v, want API_ERROR (%s)", transport, m["reason"], ans.text)
+					}
+				}
+
+				if puts.Load() != 0 {
+					t.Fatalf("expected 0 PUT requests, got %d", puts.Load())
+				}
+				if ifaceReads.Load() == 0 {
+					t.Fatalf("expected GET /api/v1/interfaces requests to be made")
+				}
+			})
+		}
+	})
+
+	t.Run("omitted_interfaces_valid_list_attaches", func(t *testing.T) {
+		setupCLI(t)
+		saveProfile(t, "default", allowedProject)
+		var puts, ifaceReads atomic.Int32
+		prev := httpretry.DefaultBase
+		httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if !strings.HasSuffix(r.URL.Hostname(), ".cloud.ru") {
+				return prev.RoundTrip(r)
+			}
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPut && r.URL.Path == "/api/v1/floating-ips/"+fipID:
+				puts.Add(1)
+				_, _ = io.WriteString(rec, `{"id":"`+fipID+`","name":"qa-fip","ip_address":"203.0.113.10","state":"in_use"}`)
+			case r.Method != http.MethodGet:
+				puts.Add(1)
+				http.Error(rec, `{"message":"unexpected write"}`, http.StatusMethodNotAllowed)
+			case r.URL.Path == "/api/v1/floating-ips":
+				_, _ = io.WriteString(rec, fipList)
+			case r.URL.Path == "/api/v1/vms":
+				_, _ = io.WriteString(rec, vmList)
+			case r.URL.Path == "/api/v1/vms/"+vmID:
+				_, _ = io.WriteString(rec, vmCardOmitted)
+			case r.URL.Path == "/api/v1/interfaces":
+				ifaceReads.Add(1)
+				_, _ = io.WriteString(rec, `{"items":[`+nicPrimary+`],"total":1}`)
+			default:
+				http.Error(rec, "unexpected "+r.URL.Path, http.StatusInternalServerError)
+			}
+			return rec.Result(), nil
+		})
+		t.Cleanup(func() { httpretry.DefaultBase = prev })
+
+		// Preview without --yes asks for confirmation with interface_id and sends 0 PUT.
+		code, out, errOut := runCLI(t, "", "vpc", "fip-attach", fipID, "--vm", vmID, "--json")
+		if code != 3 {
+			t.Fatalf("cli preview exit code = %d, want 3 (out=%s err=%s)", code, out, errOut)
+		}
+		if puts.Load() != 0 {
+			t.Fatalf("cli preview sent %d PUT, want 0", puts.Load())
+		}
+
+		// Confirmed CLI attaches via PUT.
+		code, out, errOut = runCLI(t, "", "vpc", "fip-attach", fipID, "--vm", vmID, "--yes", "--json")
+		if code != 0 {
+			t.Fatalf("cli attach exit code = %d, want 0 (out=%s err=%s)", code, out, errOut)
+		}
+		var cliOK map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &cliOK); err != nil {
+			t.Fatalf("cli attach decode: %v (%s)", err, out)
+		}
+		if cliOK["status"] != "attached" || cliOK["interface_id"] != nicID || puts.Load() != 1 {
+			t.Fatalf("cli attach = %v puts=%d, want status=attached interface_id=%s puts=1", cliOK, puts.Load(), nicID)
+		}
+
+		// MCP stdio + HTTP: preview then confirmed attach.
+		for transport, call := range mcpTransports(t, nil) {
+			before := puts.Load()
+			prevAns := call("fip_attach", map[string]any{"fip": fipID, "vm": vmID})
+			var prevMap map[string]any
+			if err := json.Unmarshal([]byte(prevAns.text), &prevMap); err != nil {
+				t.Fatalf("mcp %s preview decode: %v (%s)", transport, err, prevAns.text)
+			}
+			if prevMap["status"] != "confirmation_required" || puts.Load() != before {
+				t.Fatalf("mcp %s preview: status=%v puts=%d (%s)", transport, prevMap["status"], puts.Load()-before, prevAns.text)
+			}
+			if will, _ := prevMap["will_attach"].(map[string]any); will["interface_id"] != nicID {
+				t.Fatalf("mcp %s preview will_attach.interface_id = %v, want %s (%s)", transport, will["interface_id"], nicID, prevAns.text)
+			}
+			ans := call("fip_attach", map[string]any{"fip": fipID, "vm": vmID, "confirmed": true})
+			if ans.isErr {
+				t.Fatalf("mcp %s attach error: %s", transport, ans.text)
+			}
+			var m map[string]any
+			if err := json.Unmarshal([]byte(ans.text), &m); err != nil {
+				t.Fatalf("mcp %s decode: %v (%s)", transport, err, ans.text)
+			}
+			if m["status"] != "attached" || m["interface_id"] != nicID || puts.Load() != before+1 {
+				t.Fatalf("mcp %s attach = %v puts=%d, want attached/%s/+1", transport, m, puts.Load()-before, nicID)
+			}
+		}
+
+		if ifaceReads.Load() == 0 {
+			t.Fatalf("expected GET /api/v1/interfaces requests to be made")
+		}
+	})
+
+	t.Run("omitted_interfaces_complete_list_without_vm_interface_returns_usage", func(t *testing.T) {
+		setupCLI(t)
+		saveProfile(t, "default", allowedProject)
+		var puts, ifaceReads atomic.Int32
+		prev := httpretry.DefaultBase
+		httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if !strings.HasSuffix(r.URL.Hostname(), ".cloud.ru") {
+				return prev.RoundTrip(r)
+			}
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method != http.MethodGet:
+				puts.Add(1)
+				http.Error(rec, `{"message":"unexpected write"}`, http.StatusMethodNotAllowed)
+			case r.URL.Path == "/api/v1/floating-ips":
+				_, _ = io.WriteString(rec, fipList)
+			case r.URL.Path == "/api/v1/vms":
+				_, _ = io.WriteString(rec, vmList)
+			case r.URL.Path == "/api/v1/vms/"+vmID:
+				_, _ = io.WriteString(rec, vmCardOmitted)
+			case r.URL.Path == "/api/v1/interfaces":
+				ifaceReads.Add(1)
+				_, _ = io.WriteString(rec, `{"items":[`+nicOther+`],"total":1}`)
+			default:
+				http.Error(rec, "unexpected "+r.URL.Path, http.StatusInternalServerError)
+			}
+			return rec.Result(), nil
+		})
+		t.Cleanup(func() { httpretry.DefaultBase = prev })
+
+		code, out, errOut := runCLI(t, "", "vpc", "fip-attach", fipID, "--vm", vmID, "--yes", "--json")
+		if code != 1 {
+			t.Fatalf("cli exit code = %d, want 1 (out=%s err=%s)", code, out, errOut)
+		}
+		var cliResp struct {
+			Error struct {
+				Reason string `json:"reason"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out+errOut)), &cliResp); err != nil {
+			t.Fatalf("cli json decode: %v (out=%q err=%q)", err, out, errOut)
+		}
+		if cliResp.Error.Reason != "USAGE" {
+			t.Fatalf("cli reason = %q, want USAGE (%s)", cliResp.Error.Reason, out+errOut)
+		}
+
+		for transport, call := range mcpTransports(t, nil) {
+			ans := call("fip_attach", map[string]any{"fip": fipID, "vm": vmID, "confirmed": true})
+			if !ans.isErr {
+				t.Fatalf("mcp %s: expected error, got %s", transport, ans.text)
+			}
+			var m map[string]any
+			if err := json.Unmarshal([]byte(ans.text), &m); err != nil {
+				t.Fatalf("mcp %s decode: %v (%s)", transport, err, ans.text)
+			}
+			if m["reason"] != "USAGE" {
+				t.Fatalf("mcp %s reason = %v, want USAGE (%s)", transport, m["reason"], ans.text)
+			}
+		}
+
+		if puts.Load() != 0 {
+			t.Fatalf("expected 0 PUT requests, got %d", puts.Load())
+		}
+		if ifaceReads.Load() == 0 {
+			t.Fatalf("expected GET /api/v1/interfaces requests to be made")
+		}
+	})
+
+	t.Run("explicit_empty_interfaces_returns_usage_without_list_call", func(t *testing.T) {
+		setupCLI(t)
+		saveProfile(t, "default", allowedProject)
+		var puts, ifaceReads atomic.Int32
+		prev := httpretry.DefaultBase
+		httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if !strings.HasSuffix(r.URL.Hostname(), ".cloud.ru") {
+				return prev.RoundTrip(r)
+			}
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method != http.MethodGet:
+				puts.Add(1)
+				http.Error(rec, `{"message":"unexpected write"}`, http.StatusMethodNotAllowed)
+			case r.URL.Path == "/api/v1/floating-ips":
+				_, _ = io.WriteString(rec, fipList)
+			case r.URL.Path == "/api/v1/vms":
+				_, _ = io.WriteString(rec, vmList)
+			case r.URL.Path == "/api/v1/vms/"+vmID:
+				_, _ = io.WriteString(rec, vmCardEmpty)
+			case r.URL.Path == "/api/v1/interfaces":
+				ifaceReads.Add(1)
+				_, _ = io.WriteString(rec, `{"items":[`+nicPrimary+`],"total":1}`)
+			default:
+				http.Error(rec, "unexpected "+r.URL.Path, http.StatusInternalServerError)
+			}
+			return rec.Result(), nil
+		})
+		t.Cleanup(func() { httpretry.DefaultBase = prev })
+
+		code, out, errOut := runCLI(t, "", "vpc", "fip-attach", fipID, "--vm", vmID, "--yes", "--json")
+		if code != 1 {
+			t.Fatalf("cli exit code = %d, want 1 (out=%s err=%s)", code, out, errOut)
+		}
+		var cliResp struct {
+			Error struct {
+				Reason string `json:"reason"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out+errOut)), &cliResp); err != nil {
+			t.Fatalf("cli json decode: %v (out=%q err=%q)", err, out, errOut)
+		}
+		if cliResp.Error.Reason != "USAGE" {
+			t.Fatalf("cli reason = %q, want USAGE (%s)", cliResp.Error.Reason, out+errOut)
+		}
+
+		for transport, call := range mcpTransports(t, nil) {
+			ans := call("fip_attach", map[string]any{"fip": fipID, "vm": vmID, "confirmed": true})
+			if !ans.isErr {
+				t.Fatalf("mcp %s: expected error, got %s", transport, ans.text)
+			}
+			var m map[string]any
+			if err := json.Unmarshal([]byte(ans.text), &m); err != nil {
+				t.Fatalf("mcp %s decode: %v (%s)", transport, err, ans.text)
+			}
+			if m["reason"] != "USAGE" {
+				t.Fatalf("mcp %s reason = %v, want USAGE (%s)", transport, m["reason"], ans.text)
+			}
+		}
+
+		if puts.Load() != 0 {
+			t.Fatalf("expected 0 PUT requests, got %d", puts.Load())
+		}
+		if ifaceReads.Load() != 0 {
+			t.Fatalf("expected 0 GET /api/v1/interfaces requests for explicit interfaces:[], got %d", ifaceReads.Load())
+		}
+	})
+}

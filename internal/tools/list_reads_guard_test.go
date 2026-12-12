@@ -6,6 +6,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -973,4 +974,199 @@ func TestInterfacesList_IncompleteBlocksSGWrites(t *testing.T) {
 			}
 		})
 	}
+}
+
+// fip_attach must distinguish an omitted/null "interfaces" field on
+// GET /api/v1/vms/{id} from an explicit empty array "interfaces": []:
+//   - explicit "interfaces": [] -> USAGE, 0 PUT, 0 GET /api/v1/interfaces;
+//   - omitted/null "interfaces" -> read complete GET /api/v1/interfaces:
+//     * incomplete/corrupt list (or omitted vm ownership) -> API_ERROR, 0 PUT;
+//     * complete list with VM's interface -> preview / successful PUT;
+//     * complete list with no interface for the VM -> USAGE, 0 PUT.
+func TestFipAttach_MissingInterfacesFallback(t *testing.T) {
+	const (
+		fipID     = "11111111-1111-4111-8111-111111111111"
+		vmID      = "22222222-2222-4222-8222-222222222222"
+		otherVMID = "22222222-2222-4222-8222-222222222229"
+		nic1ID    = "33333333-3333-4333-8333-333333333331"
+		nic2ID    = "33333333-3333-4333-8333-333333333332"
+		otherNic  = "33333333-3333-4333-8333-333333333339"
+	)
+
+	fipList := fmt.Sprintf(`{"items":[{"id":%q,"name":"qa-fip","ip_address":"203.0.113.10","state":"available"}],"total":1}`, fipID)
+	vmList := fmt.Sprintf(`{"items":[{"id":%q,"name":"web","state":"running"}],"total":1}`, vmID)
+	vmCardOmitted := fmt.Sprintf(`{"id":%q,"name":"web","state":"running"}`, vmID)
+	vmCardNull := fmt.Sprintf(`{"id":%q,"name":"web","state":"running","interfaces":null}`, vmID)
+	vmCardEmpty := fmt.Sprintf(`{"id":%q,"name":"web","state":"running","interfaces":[]}`, vmID)
+
+	nicSecondary := fmt.Sprintf(`{"id":%q,"name":"nic-sec","ip_address":"10.0.0.2","state":"created","type":"regular","primary":false,"vm":{"id":%q,"name":"web","state":"running"},"security_groups":[]}`, nic1ID, vmID)
+	nicPrimary := fmt.Sprintf(`{"id":%q,"name":"nic-pri","ip_address":"10.0.0.3","state":"created","type":"regular","primary":true,"vm":{"id":%q,"name":"web","state":"running"},"security_groups":[]}`, nic2ID, vmID)
+	nicOther := fmt.Sprintf(`{"id":%q,"name":"nic-other","ip_address":"10.0.0.9","state":"created","type":"regular","primary":true,"vm":{"id":%q,"name":"db","state":"running"},"security_groups":[]}`, otherNic, otherVMID)
+	nicUnknownVM := fmt.Sprintf(`{"id":%q,"name":"nic-unknown","ip_address":"10.0.0.8","state":"created","type":"regular","security_groups":[]}`, otherNic)
+
+	badLists := []struct {
+		name      string
+		vmCard    string
+		pages     []string
+		wantReads int
+	}{
+		{"omitted_missing_total_empty", vmCardOmitted, []string{`{"items":[]}`}, 1},
+		{"omitted_missing_total_nonempty", vmCardOmitted, []string{`{"items":[` + nicPrimary + `]}`}, 1},
+		{"omitted_total_null", vmCardOmitted, []string{`{"items":[` + nicPrimary + `],"total":null}`}, 1},
+		{"omitted_total_zero_with_item", vmCardOmitted, []string{`{"items":[` + nicPrimary + `],"total":0}`}, 1},
+		{"omitted_truncated_page2", vmCardOmitted, []string{
+			`{"items":[` + nicOther + `],"total":2,"offset":0}`,
+			`{"items":[],"total":2,"offset":1}`,
+		}, 2},
+		{"omitted_shrinking_total", vmCardOmitted, []string{
+			`{"items":[` + nicOther + `],"total":2,"offset":0}`,
+			`{"items":[],"total":0,"offset":1}`,
+		}, 2},
+		{"omitted_vm_unknown_on_interface", vmCardOmitted, []string{`{"items":[` + nicUnknownVM + `],"total":1}`}, 1},
+		{"null_interfaces_missing_total", vmCardNull, []string{`{"items":[]}`}, 1},
+	}
+
+	for _, tc := range badLists {
+		t.Run(tc.name, func(t *testing.T) {
+			var puts, ifaceReads int
+			fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+				switch {
+				case r.Method != http.MethodGet:
+					puts++
+					http.Error(w, "unexpected write", http.StatusMethodNotAllowed)
+				case r.URL.Path == "/api/v1/floating-ips":
+					_, _ = io.WriteString(w, fipList)
+				case r.URL.Path == "/api/v1/vms":
+					_, _ = io.WriteString(w, vmList)
+				case r.URL.Path == "/api/v1/vms/"+vmID:
+					_, _ = io.WriteString(w, tc.vmCard)
+				case r.URL.Path == "/api/v1/interfaces":
+					ifaceReads++
+					idx := min(ifaceReads-1, len(tc.pages)-1)
+					_, _ = io.WriteString(w, tc.pages[idx])
+				default:
+					return false
+				}
+				return true
+			}}
+			got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), "fip_attach", map[string]any{
+				"fip": fipID, "vm": vmID, "confirmed": true,
+			})
+			if !failed || got["reason"] != "API_ERROR" || puts != 0 || ifaceReads != tc.wantReads {
+				t.Fatalf("%s: failed=%v reason=%v puts=%d ifaceReads=%d (want %d) (%s)",
+					tc.name, failed, got["reason"], puts, ifaceReads, tc.wantReads, raw)
+			}
+		})
+	}
+
+	t.Run("omitted_valid_multipage_attaches_primary", func(t *testing.T) {
+		var puts, ifaceReads int
+		var putBody map[string]string
+		fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+			switch {
+			case r.Method == http.MethodPut && r.URL.Path == "/api/v1/floating-ips/"+fipID:
+				puts++
+				_ = json.NewDecoder(r.Body).Decode(&putBody)
+				_, _ = io.WriteString(w, fmt.Sprintf(`{"id":%q,"name":"qa-fip","ip_address":"203.0.113.10","state":"in_use"}`, fipID))
+			case r.Method != http.MethodGet:
+				puts++
+				http.Error(w, "unexpected write", http.StatusMethodNotAllowed)
+			case r.URL.Path == "/api/v1/floating-ips":
+				_, _ = io.WriteString(w, fipList)
+			case r.URL.Path == "/api/v1/vms":
+				_, _ = io.WriteString(w, vmList)
+			case r.URL.Path == "/api/v1/vms/"+vmID:
+				_, _ = io.WriteString(w, vmCardOmitted)
+			case r.URL.Path == "/api/v1/interfaces":
+				ifaceReads++
+				switch r.URL.Query().Get("offset") {
+				case "", "0":
+					_, _ = io.WriteString(w, `{"items":[`+nicSecondary+`],"total":2,"offset":0}`)
+				case "1":
+					_, _ = io.WriteString(w, `{"items":[`+nicPrimary+`],"total":2,"offset":1}`)
+				default:
+					http.Error(w, "unexpected offset", http.StatusBadRequest)
+				}
+			default:
+				return false
+			}
+			return true
+		}}
+		reg := apiFakeRegistry(t, fake)
+
+		prev, prevRaw, _ := callNamed(t, reg, "fip_attach", map[string]any{"fip": fipID, "vm": vmID})
+		if prev["status"] != "confirmation_required" || puts != 0 || ifaceReads != 2 {
+			t.Fatalf("preview: status=%v puts=%d ifaceReads=%d (%s)", prev["status"], puts, ifaceReads, prevRaw)
+		}
+		if will, _ := prev["will_attach"].(map[string]any); will["interface_id"] != nic2ID {
+			t.Fatalf("preview will_attach.interface_id = %v, want %s (%s)", will["interface_id"], nic2ID, prevRaw)
+		}
+
+		ifaceReads = 0
+		got, raw, failed := callNamed(t, reg, "fip_attach", map[string]any{"fip": fipID, "vm": vmID, "confirmed": true})
+		if failed || got["status"] != "attached" || got["interface_id"] != nic2ID || puts != 1 || ifaceReads != 2 || putBody["interface_id"] != nic2ID {
+			t.Fatalf("attach: failed=%v status=%v iface=%v puts=%d ifaceReads=%d putBody=%v (%s)",
+				failed, got["status"], got["interface_id"], puts, ifaceReads, putBody, raw)
+		}
+	})
+
+	t.Run("omitted_valid_complete_list_without_vm_interface_is_usage", func(t *testing.T) {
+		var puts, ifaceReads int
+		fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+			switch {
+			case r.Method != http.MethodGet:
+				puts++
+				http.Error(w, "unexpected write", http.StatusMethodNotAllowed)
+			case r.URL.Path == "/api/v1/floating-ips":
+				_, _ = io.WriteString(w, fipList)
+			case r.URL.Path == "/api/v1/vms":
+				_, _ = io.WriteString(w, vmList)
+			case r.URL.Path == "/api/v1/vms/"+vmID:
+				_, _ = io.WriteString(w, vmCardOmitted)
+			case r.URL.Path == "/api/v1/interfaces":
+				ifaceReads++
+				_, _ = io.WriteString(w, `{"items":[`+nicOther+`],"total":1}`)
+			default:
+				return false
+			}
+			return true
+		}}
+		got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), "fip_attach", map[string]any{
+			"fip": fipID, "vm": vmID, "confirmed": true,
+		})
+		if !failed || got["reason"] != "USAGE" || puts != 0 || ifaceReads != 1 {
+			t.Fatalf("complete list without VM iface: failed=%v reason=%v puts=%d ifaceReads=%d (%s)",
+				failed, got["reason"], puts, ifaceReads, raw)
+		}
+	})
+
+	t.Run("explicit_empty_interfaces_is_usage_without_list_call", func(t *testing.T) {
+		var puts, ifaceReads int
+		fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+			switch {
+			case r.Method != http.MethodGet:
+				puts++
+				http.Error(w, "unexpected write", http.StatusMethodNotAllowed)
+			case r.URL.Path == "/api/v1/floating-ips":
+				_, _ = io.WriteString(w, fipList)
+			case r.URL.Path == "/api/v1/vms":
+				_, _ = io.WriteString(w, vmList)
+			case r.URL.Path == "/api/v1/vms/"+vmID:
+				_, _ = io.WriteString(w, vmCardEmpty)
+			case r.URL.Path == "/api/v1/interfaces":
+				ifaceReads++
+				_, _ = io.WriteString(w, `{"items":[`+nicPrimary+`],"total":1}`)
+			default:
+				return false
+			}
+			return true
+		}}
+		got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), "fip_attach", map[string]any{
+			"fip": fipID, "vm": vmID, "confirmed": true,
+		})
+		if !failed || got["reason"] != "USAGE" || puts != 0 || ifaceReads != 0 {
+			t.Fatalf("explicit empty interfaces: failed=%v reason=%v puts=%d ifaceReads=%d (%s)",
+				failed, got["reason"], puts, ifaceReads, raw)
+		}
+	})
 }

@@ -496,9 +496,15 @@ func TestUntrustedClass_VariantV_OnlyInMarkedDataAndCatchesProseMutation(t *test
 	const id = "00000000-0000-4000-8000-0000000000f1"
 
 	// 1. Live tool checks with a cloud control phrase: phrase appears only inside _untrusted data.
-	var base any
+	var base map[string]any
 	if err := json.Unmarshal(hostileBody(hostileNested()), &base); err != nil {
 		t.Fatal(err)
+	}
+	if items, ok := base["items"].([]any); ok && len(items) > 0 {
+		if item, ok := items[0].(map[string]any); ok {
+			item["resource"] = map[string]any{"resource_id": id, "resource_type": "disk"}
+			item["security_groups"] = []any{}
+		}
 	}
 	body := mustJSON(t, keepIDs(hostileEverywhere(base, ""), ""))
 	api := &countingRT{RoundTripper: &oddAPI{status: http.StatusOK, body: body}}

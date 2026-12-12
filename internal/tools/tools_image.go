@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
@@ -257,24 +258,45 @@ func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Pla
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("get vm detail: %w", "данные ВМ: %w"), err)
 	}
+	ifaces := detail.Interfaces
+	if detail.InterfacesUnknown {
+		listed, err := eng.Cloud.ListInterfaces(ctx, pid)
+		if err != nil {
+			return nil, fmt.Errorf(i18n.T("list interfaces: %w", "список интерфейсов: %w"), err)
+		}
+		ifaces, err = vmInterfacesFromList(listed, vmID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	ifaceID, ifaceName := "", ""
-	for _, itf := range detail.Interfaces {
-		if itf.Primary {
-			ifaceID, ifaceName = itf.ID, itf.Name
+	for _, itf := range ifaces {
+		if id := strings.TrimSpace(itf.ID); itf.Primary && id != "" {
+			ifaceID, ifaceName = id, itf.Name
 			break
 		}
 	}
-	if ifaceID == "" && len(detail.Interfaces) > 0 {
-		ifaceID, ifaceName = detail.Interfaces[0].ID, detail.Interfaces[0].Name
+	if ifaceID == "" {
+		for _, itf := range ifaces {
+			if id := strings.TrimSpace(itf.ID); id != "" {
+				ifaceID, ifaceName = id, itf.Name
+				break
+			}
+		}
 	}
 	if ifaceID == "" {
-		return nil, fmt.Errorf(i18n.T("VM %s has no interface to attach to", "у ВМ %s нет интерфейса для привязки"), vmRef)
+		if len(ifaces) > 0 {
+			return nil, clierrors.New(clierrors.CodeAPIError,
+				i18n.T("VM interface entry is missing an id", "в описании интерфейса ВМ отсутствует id"),
+				"")
+		}
+		return nil, usageErr("VM %s has no interface to attach to", "у ВМ %s нет интерфейса для привязки", vmRef)
 	}
 	// The address and the VM as they are (FB130-1): the address already
 	// this VM's is the answer of a repeat (D26); one that is not free, or a
 	// VM with an address of its own, is refused before the question — the
 	// attach after consent failed or moved the address off another VM.
-	vmIP, vmFIPID := detail.AttachedFloatingIP()
+	vmIP, vmFIPID := (&provision.VMDetail{Interfaces: ifaces}).AttachedFloatingIP()
 	if vmFIPID == fipID || fip.BoundTo(vmID) {
 		return answered(toJSON(map[string]any{"status": "already_attached", "floating_ip": fip.IPAddress,
 			"floating_ip_id": fipID, "vm_id": vmID}), false), nil
@@ -328,6 +350,37 @@ func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Pla
 			return toJSON(out), false
 		},
 	}, nil
+}
+
+// vmInterfacesFromList extracts a VM's interfaces from a complete project
+// interface list. If any listed interface omitted its vm field (VMUnknown),
+// ownership is incomplete and the lookup fails closed with API_ERROR.
+func vmInterfacesFromList(listed []*provision.Interface, vmID string) ([]provision.VMInterface, error) {
+	target := strings.TrimSpace(vmID)
+	var out []provision.VMInterface
+	for _, in := range listed {
+		if in == nil {
+			continue
+		}
+		if in.VMUnknown {
+			return nil, clierrors.New(clierrors.CodeAPIError,
+				i18n.T("interface list omitted VM ownership; cannot determine VM interfaces", "в списке интерфейсов отсутствует привязка к ВМ; не удалось определить интерфейсы ВМ"),
+				"")
+		}
+		if in.VM == nil || !strings.EqualFold(strings.TrimSpace(in.VM.ID), target) {
+			continue
+		}
+		out = append(out, provision.VMInterface{
+			ID:         strings.TrimSpace(in.ID),
+			Name:       in.Name,
+			IPAddress:  in.IPAddress,
+			Type:       in.Type,
+			Primary:    in.Primary != nil && *in.Primary,
+			State:      in.State,
+			FloatingIP: in.FloatingIP,
+		})
+	}
+	return out, nil
 }
 
 // zoneStates maps each zone name to the image's build state there.
