@@ -644,7 +644,7 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		PreviewChangedWarning: i18n.T("The floating IP selection changed since the previous preview. Review the updated preview and confirm again.",
 			"Выбор floating IP изменился после предыдущего превью. Проверьте обновлённое превью и подтвердите снова."),
 		Execute: func(ctx context.Context) (string, bool) {
-			return s.applyWithPlanLock(ctx, args, eng, plan, approvedKeys, approvedFile)
+			return s.applyWithPlanLock(ctx, args, eng, plan, approvedKeys, approvedFile, previewSig, previewDeferCheck)
 		},
 	}, nil
 }
@@ -652,7 +652,7 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 // applyWithPlanLock creates the VM of plan, with consent; approvedKeys are
 // the user's keys the plan showed and planDeployApply checked.
 func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, eng *engine.Engine, plan *deployplan.Plan,
-	approvedKeys []string, approvedFile string) (string, bool) {
+	approvedKeys []string, approvedFile, previewSig string, previewDeferCheck bool) (string, bool) {
 	planID := plan.PlanID
 	if !s.projectBound {
 		if err := authorize(ctx, eng); err != nil {
@@ -726,7 +726,18 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 					"План %s сохранён: повторите deploy_apply с тем же plan_id, когда API облака будет доступен.", plan.PlanID),
 				fip.Err), map[string]any{"plan_id": plan.PlanID}), true
 		}
-		if priorSig, ok := confirmedPreviewSig(ctx); ok && priorSig != fip.sig() {
+		expectedSig, hasExpectedSig := confirmedPreviewSig(ctx)
+		// When an MCP caller invokes deploy_apply(confirmed=true) directly on a
+		// fresh plan without an in-memory preview signature, the offline plan
+		// preview implied previewSig (the base "<vm>-fip" name). If cloud
+		// occupancy forces a different created FIP name (e.g. "<vm>-fip-r1"),
+		// stop before POST /vms and return the updated preview, matching CLI
+		// deploy apply --yes. Do not block adopting an existing VM whose FIP is
+		// already reused/attached.
+		if !hasExpectedSig && previewDeferCheck && previewSig != "" && !fip.Reused && !fip.OmitPreviewKey {
+			expectedSig, hasExpectedSig = previewSig, true
+		}
+		if hasExpectedSig && expectedSig != fip.sig() {
 			updated := engine.PlanPreview(plan)
 			if !fip.OmitPreviewKey && fip.Name != "" {
 				updated.Add("floating_ip_name", fip.Name)

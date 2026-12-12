@@ -371,7 +371,7 @@ func TestDeploy_PreviewAndCreateReuseLeftBootFIP(t *testing.T) {
 	cloud := &mockCloudAPI{
 		listFloatingIPsFn: func(context.Context, string) ([]*provision.FloatingIP, error) {
 			return []*provision.FloatingIP{
-				{ID: "fip-legacy", Name: legacyName, IPAddress: "203.0.113.21", State: "available"},
+				{ID: "fip-legacy", Name: legacyName, Description: "evo-fip-legacy-1", IPAddress: "203.0.113.21", State: "available"},
 			}, nil
 		},
 		createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
@@ -650,5 +650,107 @@ func TestDeployPreview_ListFloatingIPsTimeoutMarksUnchecked(t *testing.T) {
 	}
 	if !foundChecked {
 		t.Fatalf("preview missing floating_ip_name_checked=false on ListFloatingIPs timeout: %+v", preview.Params)
+	}
+}
+
+// D1: A pre-existing free floating IP in the project named fip-<vm>-boot
+// without evo's create marker must NOT be hijacked by leftBootFIPIn and must
+// NEVER be deleted on CreateVM rollback. Both DeployPreview and Deploy advance
+// to the next free name (fip-<vm>-boot1), and rollback deletes only the FIP
+// created by this run.
+func TestDeploy_PreExistingFreeBootFIP_NotReusedNotDeletedOnRollback(t *testing.T) {
+	var calls fipCalls
+	eng, dir := newTestEngine(t, nil, newMockDeployer())
+	opts := newDeployOpts(t, dir)
+	eng.Config.ComposeFile = opts.ComposeFile
+	eng.Config.ProjectName = "shop"
+	vmName := vmNameFor("shop")
+	base := provision.DefaultBootFIPName(vmName)
+	wantNext := provision.NextFIPName(base, 1)
+
+	cloud := &mockCloudAPI{
+		listFloatingIPsFn: func(context.Context, string) ([]*provision.FloatingIP, error) {
+			return []*provision.FloatingIP{
+				{ID: "fip-shop-1", Name: base, IPAddress: "203.0.113.41", State: "available"},
+			}, nil
+		},
+		createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+			calls.record(req)
+			return &provision.FloatingIP{ID: "fip-created-this-run", Name: req.Name, Description: req.Description, IPAddress: "203.0.113.42", State: "available"}, nil
+		},
+		createVMFn: func(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
+			return nil, stderrors.New("the VM creation request failed")
+		},
+	}
+	eng.Cloud = cloud
+
+	preview, err := eng.DeployPreview(context.Background(), "")
+	if err != nil {
+		t.Fatalf("DeployPreview: %v", err)
+	}
+	if got := previewParamString(t, preview, "floating_ip_name"); got != wantNext {
+		t.Fatalf("preview floating_ip_name = %q, want %q (must skip pre-existing %q)", got, wantNext, base)
+	}
+
+	if err := eng.Deploy(context.Background(), opts); err == nil {
+		t.Fatal("Deploy succeeded despite CreateVM failure, want error")
+	}
+	if len(calls.reqs) != 1 || calls.reqs[0].Name != wantNext {
+		t.Fatalf("CreateFloatingIP reqs = %+v, want 1 create with %q", calls.reqs, wantNext)
+	}
+	if got := cloud.createReq.Interfaces[0].AttachExternalIPID; got != "fip-created-this-run" {
+		t.Fatalf("CreateVM attached %q, want fip-created-this-run (must not touch fip-shop-1)", got)
+	}
+	if len(cloud.deletedFIPs) != 1 || cloud.deletedFIPs[0] != "fip-created-this-run" {
+		t.Fatalf("deleted FIPs = %v, want only [fip-created-this-run] (must never delete pre-existing fip-shop-1)", cloud.deletedFIPs)
+	}
+}
+
+// D1: Even when a free evo-marked leftover boot FIP is legitimately reused by
+// leftBootFIPIn, rollback after a CreateVM failure must NOT delete it because
+// the current call did not create it (0 DeleteFloatingIP).
+func TestDeploy_ReusedEvoLeftBootFIP_NotDeletedOnCreateVMFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"rejected_409", clerrors.Wrap(clerrors.CodeAPIError, "conflict", "", &provision.StatusError{Status: 409, Body: "already exists"})},
+		{"lost_500", stderrors.New("the VM creation request failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls fipCalls
+			eng, dir := newTestEngine(t, nil, newMockDeployer())
+			opts := newDeployOpts(t, dir)
+			eng.Config.ComposeFile = opts.ComposeFile
+			eng.Config.ProjectName = "shop"
+			vmName := vmNameFor("shop")
+			base := provision.DefaultBootFIPName(vmName)
+
+			cloud := &mockCloudAPI{
+				listFloatingIPsFn: func(context.Context, string) ([]*provision.FloatingIP, error) {
+					return []*provision.FloatingIP{
+						{ID: "fip-evo-left", Name: base, Description: "evo-fip-earlier-attempt", IPAddress: "203.0.113.43", State: "available"},
+					}, nil
+				},
+				createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+					calls.record(req)
+					return nil, stderrors.New("unexpected CreateFloatingIP")
+				},
+				createVMFn: func(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
+					return nil, tc.err
+				},
+			}
+			eng.Cloud = cloud
+
+			if err := eng.Deploy(context.Background(), opts); err == nil {
+				t.Fatal("Deploy succeeded despite CreateVM failure, want error")
+			}
+			if len(calls.reqs) != 0 {
+				t.Fatalf("CreateFloatingIP calls = %d, want 0", len(calls.reqs))
+			}
+			if len(cloud.deletedFIPs) != 0 {
+				t.Fatalf("deleted FIPs = %v, want 0 (current call did not create fip-evo-left)", cloud.deletedFIPs)
+			}
+		})
 	}
 }

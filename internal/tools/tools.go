@@ -2889,6 +2889,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		return toJSON(out), true
 	}
 	var bootFIP *provision.FloatingIP
+	var bootFIPCreated bool
 	if adopted != nil && adoptRec.FloatingIPID != "" {
 		// The boot FIP the first call made: waited for below, not made again.
 		bootFIP = &provision.FloatingIP{ID: adoptRec.FloatingIPID}
@@ -2901,7 +2902,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			fipCtx = engine.WithExpectedFIP(ctx, plannedFIP.Choice())
 		}
 		err, werr := withProvisionAddressMarks(ctx, statePath, func(sf *state.File) (err error) {
-			bootFIP, err = eng.CreateBootFIP(fipCtx, projectID, region, vmName, sf)
+			bootFIP, bootFIPCreated, err = eng.CreateBootFIP(fipCtx, projectID, region, vmName, sf)
 			return err
 		})
 		if _, changed := engine.AsFIPChoiceChanged(err); changed {
@@ -2998,9 +2999,13 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			removeFile = true
 			// The API refused the create: this call made no VM. A VM found by
 			// the name now is another one (a 409 for a name already taken) —
-			// it is not adopted and its record is not touched; the boot FIP
-			// made for this call is released (release audit, L-01).
-			fipErr := eng.ReleaseBootFIP(bootFIP, projectID)
+			// it is not adopted and its record is not touched; a boot FIP
+			// created by this call is released (release audit, L-01), while a
+			// pre-existing/reused FIP is never deleted on rollback.
+			var fipErr error
+			if bootFIPCreated {
+				fipErr = eng.ReleaseBootFIP(bootFIP, projectID)
+			}
 			if provision.IsNameTaken(err) {
 				return fipLeftAnswer(clierrors.Wrap(clierrors.CodeUsage,
 					i18n.Tf("a VM named %s already exists in this project (Cloud.ru answered 409); no VM was created", "ВМ с именем %s в проекте уже есть (Cloud.ru ответил 409); ВМ не создана", vmName),
@@ -3028,7 +3033,10 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			}
 			noteUnknownStackVM(ctx)
 			createErr := vmCreateError(err, req.SecretMetadata)
-			fipErr := eng.ReleaseBootFIP(bootFIP, projectID)
+			var fipErr error
+			if bootFIPCreated {
+				fipErr = eng.ReleaseBootFIP(bootFIP, projectID)
+			}
 			if access.fileID != "" {
 				createErr = unknownVMCreateError(err)
 				if fipErr != nil {

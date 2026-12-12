@@ -305,10 +305,11 @@ func TestPreviewFloatingIPName_ReusesLeftBootFIP(t *testing.T) {
 	legacyName := provision.BootFIPPrefix("web") + "1a2b3c"
 	cloud.mu.Lock()
 	cloud.fips = append(cloud.fips, faultFIP{
-		ID:    "fip-legacy-1",
-		Name:  legacyName,
-		IP:    "203.0.113.31",
-		State: "available",
+		ID:          "fip-legacy-1",
+		Name:        legacyName,
+		Description: "evo-fip-legacy-1",
+		IP:          "203.0.113.31",
+		State:       "available",
 	})
 	cloud.mu.Unlock()
 

@@ -961,7 +961,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	// mirror timeouts before sshd starts. A FIP that cannot be made now is
 	// attached after boot, as before.
 	receiptState, receiptProject, checkpoint := e.deployAddressState(stateFile, projectID)
-	bootFIP, err := e.createBootFIP(ctx, receiptProject, region, vmName, receiptState)
+	bootFIP, bootFIPCreated, err := e.createBootFIP(ctx, receiptProject, region, vmName, receiptState)
 	checkpoint()
 	if _, lost := floatingip.AsLost(err); lost {
 		// The mark of the address goes to the state before the answer:
@@ -980,9 +980,13 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	if createErr != nil && provision.CreateRejected(createErr) {
 		// The API refused the create: no VM came of it, and one found by
 		// the name is another (a 409 for a name already taken). It is not
-		// adopted or recorded over; the boot FIP is released (release
-		// audit, L-01).
-		relErr := e.releaseBootFIP(bootFIP, projectID) // the warning is printed
+		// adopted or recorded over; a boot FIP created by this call is
+		// released (release audit, L-01), whereas a pre-existing/reused FIP
+		// is never deleted on rollback.
+		var relErr error
+		if bootFIPCreated {
+			relErr = e.releaseBootFIP(bootFIP, projectID) // the warning is printed
+		}
 		if provision.IsNameTaken(createErr) {
 			created := i18n.T("nothing was created", "ничего не создано")
 			if relErr != nil {
@@ -1003,7 +1007,9 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		// both below instead of releasing the FIP and forgetting the VM.
 		vm = provision.FindCreatedVM(e.Cloud, projectID, vmName, createStart)
 		if vm == nil {
-			_ = e.releaseBootFIP(bootFIP, projectID) // the warning is printed
+			if bootFIPCreated {
+				_ = e.releaseBootFIP(bootFIP, projectID) // the warning is printed
+			}
 			return state.DeploymentRecord{}, createErr
 		}
 	}
@@ -1539,18 +1545,18 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 // before the VM, with the mark of the address in sf (a LostError the
 // caller writes), and no VM is billed beside an address nothing finds
 // (D107; «Риск», conclusion 180, (а)). sf is changed in memory only.
-func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName string, sf *state.File) (*provision.FloatingIP, error) {
+func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName string, sf *state.File) (*provision.FloatingIP, bool, error) {
 	expected, hasExpected := ExpectedFIP(ctx)
 	fips, fipErr := e.Cloud.ListFloatingIPs(ctx, projectID)
 	if fipErr != nil {
 		if _, ask := floatingip.PeekSettle(nil, sf, projectID, vmName, "", floatingip.Free); ask != nil {
-			return nil, askAddress(ask)
+			return nil, false, askAddress(ask)
 		}
 		code := clerrors.Reason(fipErr)
 		if code == "" || code == clerrors.ReasonGeneral {
 			code = clerrors.CodeAPIError
 		}
-		return nil, clerrors.Wrap(code,
+		return nil, false, clerrors.Wrap(code,
 			i18n.Tf("could not verify floating IP availability before creating VM %s (%s); nothing was created",
 				"не удалось проверить доступность floating IP до создания ВМ %s (%s); ничего не создано",
 				strconv.Quote(vmName), code),
@@ -1561,36 +1567,36 @@ func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName stri
 	if f, ask := floatingip.PeekSettle(fips, sf, projectID, vmName, "", floatingip.Free); f != nil {
 		actual := FIPChoice{Name: f.Name, ID: f.ID, Reused: true}
 		if hasExpected && actual != expected {
-			return nil, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+			return nil, false, &FIPChoiceChangedError{Expected: expected, Actual: actual}
 		}
 		f, err := floatingip.SettleIn(fips, sf, projectID, vmName, "", floatingip.Free)
 		if err != nil {
-			return nil, askAddress(err)
+			return nil, false, askAddress(err)
 		}
 		if f != nil {
 			e.Printer.StepDone(i18n.Tf("Taking floating IP %s, which an earlier call reserved with no answer",
 				"Беру floating IP %s, который прошлый вызов зарезервировал без ответа облака", f.IPAddress))
-			return e.settledBootFIP(ctx, f, projectID), nil
+			return e.settledBootFIP(ctx, f, projectID, false), false, nil
 		}
 	} else if ask != nil {
-		return nil, askAddress(ask)
+		return nil, false, askAddress(ask)
 	}
-	// A free boot FIP of this VM name left by an earlier run (its release
+	// A free boot FIP of this VM name left by an earlier evo run (its release
 	// failed after a 409, break r3a R3A-2) is taken instead of a second
 	// billed address. An unresolved create is reconciled only by its receipt.
 	if f := leftBootFIPIn(fips, projectID, vmName, sf); f != nil {
 		actual := FIPChoice{Name: f.Name, ID: f.ID, Reused: true}
 		if hasExpected && actual != expected {
-			return nil, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+			return nil, false, &FIPChoiceChangedError{Expected: expected, Actual: actual}
 		}
 		e.Printer.StepDone(i18n.Tf("Reusing floating IP %s left by an earlier run",
 			"Использую floating IP %s, оставшийся от прошлого запуска", f.IPAddress))
-		return f, nil
+		return f, false, nil
 	}
 	name := floatingip.FreeName(sf, fips, projectID, provision.DefaultBootFIPName(vmName))
 	actual := FIPChoice{Name: name, Reused: false}
 	if hasExpected && actual != expected {
-		return nil, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+		return nil, false, &FIPChoiceChangedError{Expected: expected, Actual: actual}
 	}
 	fip, err := floatingip.Reserve(ctx, e.Cloud, provision.CreateFloatingIPRequest{
 		Name:               name,
@@ -1600,11 +1606,11 @@ func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName stri
 	if lost, ok := floatingip.AsLost(err); ok {
 		floatingip.Note(sf, state.LostFloatingIP{Name: lost.Name, Attempt: lost.Attempt, ProjectID: projectID, VMName: vmName,
 			RequestedAt: clock.Now(), CreatedBy: e.Maker()})
-		return nil, LostAddressError(lost, "", "")
+		return nil, false, LostAddressError(lost, "", "")
 	}
 	if err != nil {
 		if provision.IsQuotaError(err) {
-			return nil, clerrors.Wrap(clerrors.CodeVMProvisionFailed,
+			return nil, false, clerrors.Wrap(clerrors.CodeVMProvisionFailed,
 				i18n.T("no public IP can be reserved: the floating IP quota is exhausted",
 					"не удалось зарезервировать внешний IP: квота floating IP исчерпана"),
 				i18n.T("Nothing was created. Raise the quota in the Cloud.ru console, or ask the person which floating IP may be released (list_floating_ips / release_floating_ip), then retry.",
@@ -1613,14 +1619,14 @@ func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName stri
 		}
 		if provision.IsNameTaken(err) {
 			if provision.IsNameConflictBody(err) {
-				return nil, clerrors.Wrap(clerrors.CodeVMProvisionFailed,
+				return nil, false, clerrors.Wrap(clerrors.CodeVMProvisionFailed,
 					i18n.Tf("floating IP name %s is already taken (Cloud.ru answered 409); no VM was created",
 						"имя floating IP %s уже занято (Cloud.ru ответил 409); ВМ не создана", name),
 					i18n.T("Nothing was created. Check existing floating IPs (list_floating_ips) and retry.",
 						"Ничего не создано. Проверьте существующие floating IP ('evo vpc fips') и повторите."),
 					err)
 			}
-			return nil, clerrors.Wrap(clerrors.CodeVMProvisionFailed,
+			return nil, false, clerrors.Wrap(clerrors.CodeVMProvisionFailed,
 				i18n.Tf("could not reserve floating IP %s due to an operation conflict (Cloud.ru answered 409); no VM was created",
 					"не удалось зарезервировать floating IP %s из-за конфликта операции (Cloud.ru ответил 409); ВМ не создана", name),
 				i18n.T("Nothing was created. Check existing floating IPs (list_floating_ips) and retry.",
@@ -1630,12 +1636,13 @@ func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName stri
 		// Refused: no address came of it (floatingip.Refused).
 		e.Printer.Warning(i18n.Tf("could not reserve a public IP before creating the VM (%v); it will be attached after boot, which can make the first boot slow",
 			"не удалось зарезервировать внешний IP до создания ВМ (%v); он будет привязан после загрузки, из-за этого первая загрузка может затянуться", err))
-		return nil, nil
+		return nil, false, nil
 	}
 	if fip != nil && fip.Name == "" {
 		fip.Name = name
 	}
-	return e.settledBootFIP(ctx, fip, projectID), nil
+	settled := e.settledBootFIP(ctx, fip, projectID)
+	return settled, settled != nil, nil
 }
 
 // askAddress is the refusal of a call that reached the reserve of an
@@ -1703,7 +1710,11 @@ func (t Timings) settlePolls() int {
 // gets it after boot (waitBootFIP), so no second address is reserved. One
 // that failed to create is released, and the VM gets an IP after boot as
 // when none could be reserved (nil).
-func (e *Engine) settledBootFIP(ctx context.Context, fip *provision.FloatingIP, projectID string) *provision.FloatingIP {
+func (e *Engine) settledBootFIP(ctx context.Context, fip *provision.FloatingIP, projectID string, releaseOnError ...bool) *provision.FloatingIP {
+	release := true
+	if len(releaseOnError) > 0 {
+		release = releaseOnError[0]
+	}
 	t := e.timings()
 	last := ""
 	for poll := 0; poll < t.settlePolls() && !fip.Available() && !strings.HasPrefix(fip.State, "error"); poll++ {
@@ -1728,7 +1739,9 @@ func (e *Engine) settledBootFIP(ctx context.Context, fip *provision.FloatingIP, 
 	case strings.HasPrefix(fip.State, "error"):
 		e.Printer.Warning(i18n.Tf("floating IP %s could not be created (state %s); the VM gets a public IP after boot",
 			"floating IP %s не создался (состояние %s); внешний IP ВМ получит после загрузки", fip.IPAddress, strconv.Quote(fip.State)))
-		_ = e.releaseBootFIP(fip, projectID) // the warning is printed
+		if release {
+			_ = e.releaseBootFIP(fip, projectID) // the warning is printed
+		}
 		return nil
 	default:
 		e.Printer.Warning(i18n.Tf("floating IP %s is not ready yet (state %s); the VM is created without it and gets it after boot, which can make the first boot slow",
@@ -1746,8 +1759,10 @@ func BootFIPAttachID(fip *provision.FloatingIP) string {
 	return fip.ID
 }
 
-// leftBootFIPIn finds a unique free boot FIP of vmName in fips, or nil when
-// open receipts exist or more than one candidate matches.
+// leftBootFIPIn finds a unique free evo-created boot FIP of vmName in fips, or
+// nil when open receipts exist, no evo create marker is present, or more than
+// one candidate matches. Requiring the evo create marker prevents hijacking a
+// pre-existing user floating IP that happens to bear the same name.
 func leftBootFIPIn(fips []*provision.FloatingIP, projectID, vmName string, sf *state.File) *provision.FloatingIP {
 	// An outstanding create requires its matching receipt, even after consent
 	// to reserve another address. Reuse by prefix would bypass Settle.
@@ -1759,7 +1774,7 @@ func leftBootFIPIn(fips []*provision.FloatingIP, projectID, vmName string, sf *s
 	// by its exact name (floatingip.Settle), not by its prefix.
 	var left *provision.FloatingIP
 	for _, f := range fips {
-		if f != nil && f.ID != "" && provision.IsBootFIPOf(f.Name, vmName) && f.Available() {
+		if f != nil && f.ID != "" && provision.IsBootFIPOf(f.Name, vmName) && f.Available() && floatingip.HasCreateMarker(f.Description) {
 			if left != nil {
 				return nil
 			}
@@ -2555,8 +2570,10 @@ func (e *Engine) printVerifyResults(results []verify.ProbeResult, ip string) {
 }
 
 // CreateBootFIP, WaitBootFIP and ReleaseBootFIP give the MCP provision tool
-// the same public-IP-at-create path as deploy.
-func (e *Engine) CreateBootFIP(ctx context.Context, projectID, azID, vmName string, sf *state.File) (*provision.FloatingIP, error) {
+// the same public-IP-at-create path as deploy. The bool reports whether this
+// call itself created the returned floating IP (true only after POST); callers
+// must only roll back a floating IP when created is true.
+func (e *Engine) CreateBootFIP(ctx context.Context, projectID, azID, vmName string, sf *state.File) (*provision.FloatingIP, bool, error) {
 	return e.createBootFIP(ctx, projectID, azID, vmName, sf)
 }
 

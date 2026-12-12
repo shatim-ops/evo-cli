@@ -20,6 +20,7 @@ import (
 	stderrors "errors"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -86,6 +87,17 @@ const (
 	lookupWait     = 30 * time.Second
 )
 
+// CreateDescriptionPrefix is the marker Reserve puts in Description of every
+// floating IP it creates ("evo-fip-<random>"), distinguishing evo-created
+// addresses from pre-existing user addresses in the project.
+const CreateDescriptionPrefix = "evo-fip-"
+
+// HasCreateMarker reports whether description carries the Reserve marker
+// ("evo-fip-<non-empty>").
+func HasCreateMarker(description string) bool {
+	return strings.HasPrefix(description, CreateDescriptionPrefix) && len(description) > len(CreateDescriptionPrefix)
+}
+
 // Reserve sends the create of req once. An answer with the address is the
 // address; a refusal (Refused) is its error — the caller may send another.
 // Any other outcome — no answer, a 5xx, an answer without an id, a cut —
@@ -96,7 +108,7 @@ const (
 // the call does while it reads.
 func Reserve(ctx context.Context, cloud provision.CloudAPI, req provision.CreateFloatingIPRequest,
 	own func(provision.FloatingIP) bool, interval time.Duration, say func(string)) (*provision.FloatingIP, error) {
-	req.Description = "evo-fip-" + rand.Text()
+	req.Description = CreateDescriptionPrefix + rand.Text()
 	fip, err := cloud.CreateFloatingIP(ctx, req)
 	// A caller that sent secret VM metadata may need to reject an echo
 	// before the reservation is reported or recorded.

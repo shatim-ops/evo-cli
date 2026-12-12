@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -859,4 +860,252 @@ func TestResolveDeployApplyFIP_RespectsCallerCtxAndSingleVMList(t *testing.T) {
 			t.Fatalf("ListVMsInProject calls = %d on expired ctx, want 1", calls)
 		}
 	})
+}
+
+type failCreateVMCloud struct {
+	*faultCloud
+	mu          sync.Mutex
+	deletedIDs  []string
+	createdFIPs []string
+	vmErr       error
+	fipErr      error
+}
+
+func (c *failCreateVMCloud) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	if c.fipErr != nil {
+		return nil, c.fipErr
+	}
+	f, err := c.faultCloud.CreateFloatingIP(ctx, req)
+	if err == nil && f != nil {
+		c.mu.Lock()
+		c.createdFIPs = append(c.createdFIPs, f.ID)
+		c.mu.Unlock()
+	}
+	return f, err
+}
+
+func (c *failCreateVMCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	if c.vmErr != nil {
+		return nil, c.vmErr
+	}
+	return c.faultCloud.CreateVM(ctx, req)
+}
+
+func (c *failCreateVMCloud) DeleteFloatingIP(ctx context.Context, id, project string) error {
+	c.mu.Lock()
+	c.deletedIDs = append(c.deletedIDs, id)
+	c.mu.Unlock()
+	return c.faultCloud.DeleteFloatingIP(ctx, id, project)
+}
+
+// D1 (MCP provision & deploy): A pre-existing free floating IP bearing the
+// generated boot name (fip-qa-vm-1-boot / fip-evo-shop-boot) without evo's
+// create marker must NOT be hijacked or deleted on CreateVM failure. Preview
+// advances to the next free name, confirmed create allocates a new FIP with
+// that free name, and rollback deletes only the newly created FIP (never the
+// pre-existing one). When a reused evo-marked FIP is attached and CreateVM
+// fails, rollback issues 0 DeleteFloatingIP calls.
+func TestFIP_PreExistingFreeBootFIP_NotHijackedOrDeleted_ProvisionAndDeploy(t *testing.T) {
+	t.Run("provision_preexisting_free_fip_skipped_and_never_deleted", func(t *testing.T) {
+		base := provision.DefaultBootFIPName("qa-vm-1")
+		wantNext := provision.NextFIPName(base, 1)
+		cloud := &failCreateVMCloud{
+			faultCloud: &faultCloud{},
+			vmErr:      errors.New("the VM creation request failed"),
+		}
+		cloud.fips = append(cloud.fips, faultFIP{
+			ID:    "fip-taken-1",
+			Name:  base,
+			IP:    "203.0.113.51",
+			State: "available",
+		})
+		r, _ := faultToolsRegistryOver(t, cloud)
+
+		prevText, _ := r.handlers["provision"](context.Background(), map[string]any{"name": "qa-vm-1"})
+		st, _, fipName := previewFloatingIPName(t, prevText)
+		if st != "confirmation_required" || fipName != wantNext {
+			t.Fatalf("provision preview = (%q, %q), want (confirmation_required, %q): %s", st, fipName, wantNext, prevText)
+		}
+
+		resText, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "qa-vm-1", "confirmed": true})
+		if !isErr {
+			t.Fatalf("confirmed provision succeeded despite CreateVM failure: %s", resText)
+		}
+		if len(cloud.createdFIPs) != 1 {
+			t.Fatalf("createdFIPs = %v, want 1 newly created FIP", cloud.createdFIPs)
+		}
+		for _, delID := range cloud.deletedIDs {
+			if delID == "fip-taken-1" {
+				t.Fatalf("rollback deleted pre-existing fip-taken-1! deleted=%v created=%v", cloud.deletedIDs, cloud.createdFIPs)
+			}
+		}
+		if len(cloud.deletedIDs) != 1 || cloud.deletedIDs[0] != cloud.createdFIPs[0] {
+			t.Fatalf("deletedIDs = %v, want only newly created %v", cloud.deletedIDs, cloud.createdFIPs)
+		}
+	})
+
+	t.Run("provision_reused_evo_fip_not_deleted_on_vm_failure", func(t *testing.T) {
+		base := provision.DefaultBootFIPName("qa-vm-1")
+		cloud := &failCreateVMCloud{
+			faultCloud: &faultCloud{},
+			vmErr:      errors.New("the VM creation request failed"),
+		}
+		cloud.fips = append(cloud.fips, faultFIP{
+			ID:          "fip-evo-prior",
+			Name:        base,
+			Description: "evo-fip-prior-attempt",
+			IP:          "203.0.113.52",
+			State:       "available",
+		})
+		r, _ := faultToolsRegistryOver(t, cloud)
+
+		resText, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "qa-vm-1", "confirmed": true})
+		if !isErr {
+			t.Fatalf("confirmed provision succeeded despite CreateVM failure: %s", resText)
+		}
+		if len(cloud.createdFIPs) != 0 {
+			t.Fatalf("createdFIPs = %v, want 0 (reused evo FIP)", cloud.createdFIPs)
+		}
+		if len(cloud.deletedIDs) != 0 {
+			t.Fatalf("deletedIDs = %v, want 0 (must not delete FIP not created by this call)", cloud.deletedIDs)
+		}
+	})
+
+	t.Run("deploy_preexisting_free_fip_skipped_and_never_deleted", func(t *testing.T) {
+		deployDir := t.TempDir()
+		composePath := filepath.Join(deployDir, "docker-compose.yml")
+		if err := os.WriteFile(composePath, []byte("services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:80\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		base := provision.DefaultBootFIPName("evo-shop")
+		wantNext := provision.NextFIPName(base, 1)
+		cloud := &failCreateVMCloud{
+			faultCloud: &faultCloud{},
+			vmErr:      errors.New("the VM creation request failed"),
+		}
+		cloud.fips = append(cloud.fips, faultFIP{
+			ID:    "fip-shop-1",
+			Name:  base,
+			IP:    "203.0.113.53",
+			State: "available",
+		})
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config: config.Config{
+					ProjectID:   faultProject,
+					ProjectName: "shop",
+					Region:      faultZone,
+					ImageID:     faultImage,
+					Flavor:      "auto",
+					KeyID:       "k",
+					Secret:      "s",
+					ComposeFile: composePath,
+				},
+				Auth:     staticToken{},
+				Cloud:    cloud,
+				Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+				StateDir: deployDir,
+			}, nil
+		})
+		r.SetStateDir(deployDir)
+
+		prevText, _ := r.handlers["deploy"](context.Background(), map[string]any{"compose_file": composePath})
+		st, _, fipName := previewFloatingIPName(t, prevText)
+		if st != "confirmation_required" || fipName != wantNext {
+			t.Fatalf("deploy preview = (%q, %q), want (confirmation_required, %q): %s", st, fipName, wantNext, prevText)
+		}
+
+		resText, isErr := r.handlers["deploy"](context.Background(), map[string]any{"compose_file": composePath, "confirmed": true})
+		if !isErr {
+			t.Fatalf("confirmed deploy succeeded despite CreateVM failure: %s", resText)
+		}
+		if len(cloud.createdFIPs) != 1 {
+			t.Fatalf("createdFIPs = %v, want 1 newly created FIP", cloud.createdFIPs)
+		}
+		for _, delID := range cloud.deletedIDs {
+			if delID == "fip-shop-1" {
+				t.Fatalf("rollback deleted pre-existing fip-shop-1! deleted=%v created=%v", cloud.deletedIDs, cloud.createdFIPs)
+			}
+		}
+		if len(cloud.deletedIDs) != 1 || cloud.deletedIDs[0] != cloud.createdFIPs[0] {
+			t.Fatalf("deletedIDs = %v, want only newly created %v", cloud.deletedIDs, cloud.createdFIPs)
+		}
+	})
+}
+
+// D2: MCP deploy_apply called directly with confirmed=true on a fresh plan
+// (no prior preview in Registry memory) when the plan's base floating IP name
+// (plan-vm-fip) is already occupied by a free FIP must stop BEFORE POST /vms
+// (0 CreateVM, 0 CreateFloatingIP, 0 DeleteFloatingIP) and return an updated
+// confirmation_required preview naming plan-vm-fip-r1, matching CLI deploy
+// apply --yes parity. Confirming the updated preview then succeeds.
+func TestDeployApply_MCPDirectConfirmed_OccupiedFIP_StopsBeforeCreateVM(t *testing.T) {
+	prevWait := deployplan.SSHPortWait
+	prevDial := deployplan.DialSSH
+	deployplan.SSHPortWait = time.Millisecond
+	deployplan.DialSSH = func(context.Context, string, time.Duration) error { return errors.New("test no dial") }
+	t.Cleanup(func() {
+		deployplan.SSHPortWait = prevWait
+		deployplan.DialSSH = prevDial
+	})
+
+	cloud := &faultCloud{}
+	r, dir := faultToolsRegistry(t, cloud)
+
+	plan := withOwnerSSHKey(faultPlan())
+	plan.VM.Name = "plan-vm"
+	if err := deployplan.Save(dir, plan); err != nil {
+		t.Fatal(err)
+	}
+
+	base := provision.FitName("plan-vm", "-fip")
+	wantNext := provision.NextFIPName(base, 1)
+
+	cloud.mu.Lock()
+	cloud.fips = append(cloud.fips, faultFIP{
+		ID:    "fip-occupied-free",
+		Name:  base,
+		IP:    "203.0.113.61",
+		State: "available",
+	})
+	cloud.mu.Unlock()
+
+	// Direct confirmed=true call (no prior preview in this Registry) must NOT
+	// send POST /vms or POST /floating-ips or DELETE /floating-ips.
+	driftText, driftErr := r.handlers["deploy_apply"](context.Background(), map[string]any{
+		"plan_id":   plan.PlanID,
+		"confirmed": true,
+	})
+	if !driftErr {
+		t.Fatalf("direct confirmed deploy_apply proceeded on occupied FIP name %q: %s", base, driftText)
+	}
+	st, _, nextFIP := previewFloatingIPName(t, driftText)
+	if st != "confirmation_required" || nextFIP != wantNext {
+		t.Fatalf("updated preview = (%q, %q), want (confirmation_required, %q): %s", st, nextFIP, wantNext, driftText)
+	}
+	for _, call := range cloud.callLog() {
+		if call == "CreateVM" || call == "CreateFloatingIP" || call == "DeleteFloatingIP" {
+			t.Fatalf("direct confirmed deploy_apply sent write %q on occupied FIP name: %v", call, cloud.callLog())
+		}
+	}
+
+	// Confirming the updated preview proceeds and allocates wantNext.
+	doneText, doneErr := r.handlers["deploy_apply"](context.Background(), map[string]any{
+		"plan_id":   plan.PlanID,
+		"confirmed": true,
+	})
+	if doneErr {
+		t.Fatalf("confirmed deploy_apply after updated preview failed: %s", doneText)
+	}
+	var done map[string]any
+	_ = json.Unmarshal([]byte(doneText), &done)
+	if done["status"] != "running" || done["public_ip"] == "" || done["public_ip"] == nil {
+		t.Fatalf("done = %s, want running with public_ip", doneText)
+	}
+	cloud.mu.Lock()
+	fips := append([]faultFIP(nil), cloud.fips...)
+	cloud.mu.Unlock()
+	if len(fips) != 2 || fips[1].Name != wantNext {
+		t.Fatalf("cloud FIPs = %+v, want second FIP named %q", fips, wantNext)
+	}
 }
