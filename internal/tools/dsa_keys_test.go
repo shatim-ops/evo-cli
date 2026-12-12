@@ -1223,13 +1223,18 @@ func TestDeployApply_LegacyPlannerVersionTransition_PublicKeyFieldTypes(t *testi
 	}
 }
 
-type customKeyNonKeyPublicKeyFaultCloud struct {
+type customKeyNonKeyFieldFaultCloud struct {
 	*faultCloud
-	publicKeyFieldType string
-	lastCreateReq      provision.CreateVMRequest
+	extraFieldName string
+	extraFieldType string
+	lastCreateReq  provision.CreateVMRequest
 }
 
-func (c *customKeyNonKeyPublicKeyFaultCloud) GetImage(context.Context, string) (*provision.ImageDetail, error) {
+func (c *customKeyNonKeyFieldFaultCloud) GetImage(context.Context, string) (*provision.ImageDetail, error) {
+	extraName := c.extraFieldName
+	if extraName == "" {
+		extraName = "extra_note"
+	}
 	return &provision.ImageDetail{
 		ID:          faultImage,
 		Name:        "ubuntu-22.04",
@@ -1240,35 +1245,35 @@ func (c *customKeyNonKeyPublicKeyFaultCloud) GetImage(context.Context, string) (
 			{Name: "hostname", FieldType: images.TypeHostname, MandatoryGroup: "hostname"},
 			{Name: "linux_password", FieldType: images.TypeLinuxPassword, MandatoryGroup: "authentication", Sensitive: true},
 			{Name: "custom_key", FieldType: images.TypePublicKey, MandatoryGroup: "authentication"},
-			{Name: "public_key", FieldType: c.publicKeyFieldType},
+			{Name: extraName, FieldType: c.extraFieldType},
 		},
 	}, nil
 }
 
-func (c *customKeyNonKeyPublicKeyFaultCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+func (c *customKeyNonKeyFieldFaultCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
 	c.lastCreateReq = req
 	return c.faultCloud.CreateVM(ctx, req)
 }
 
 // D134: end-to-end deploy_plan -> deploy_apply when an image declares
-// custom_key (type public_key) alongside a non-key public_key field (type info
-// or flag), plus legacy saved plan protection when SSHKeyFieldsComplete is false
-// and SSHKeyFields is only partially populated.
+// custom_key (type public_key) alongside a non-key metadata field (type info
+// or flag), plus saved plan validation when SSHKeyFieldsComplete is true vs
+// false.
 func TestDeployPlanAndApply_D134_CustomKeyWithNonKeyPublicKeyField(t *testing.T) {
 	edKey := testPubKey(t, "owner-custom-key@example.test")
 	dsaExample := testValidDSAKey("legacy-partial@example.test")
 
 	for _, ft := range []string{images.TypeInfo, images.TypeFlag} {
-		t.Run("public_key_field_type_"+ft, func(t *testing.T) {
+		t.Run("custom_key_with_extra_field_type_"+ft, func(t *testing.T) {
 			base := &faultCloud{noDial: true}
-			cloud := &customKeyNonKeyPublicKeyFaultCloud{faultCloud: base, publicKeyFieldType: ft}
+			cloud := &customKeyNonKeyFieldFaultCloud{faultCloud: base, extraFieldName: "extra_note", extraFieldType: ft}
 			r, dir := newNamedImageRegistry(t, cloud, faultImage, "")
 
 			planText, isErr := r.handlers["deploy_plan"](context.Background(), map[string]any{
 				"name": "web",
 				"image_metadata": map[string]any{
 					"custom_key": edKey,
-					"public_key": "true",
+					"extra_note": "true",
 				},
 			})
 			if isErr {
@@ -1290,8 +1295,8 @@ func TestDeployPlanAndApply_D134_CustomKeyWithNonKeyPublicKeyField(t *testing.T)
 			if len(saved.SSHKeyFields) != 1 || saved.SSHKeyFields[0] != "custom_key" {
 				t.Fatalf("D134 field_type=%q: SSHKeyFields=%v, want [custom_key]", ft, saved.SSHKeyFields)
 			}
-			if saved.MetaStatic["public_key"] != "true" {
-				t.Fatalf("D134 field_type=%q: saved MetaStatic[public_key]=%q, want %q", ft, saved.MetaStatic["public_key"], "true")
+			if saved.MetaStatic["extra_note"] != "true" {
+				t.Fatalf("D134 field_type=%q: saved MetaStatic[extra_note]=%q, want %q", ft, saved.MetaStatic["extra_note"], "true")
 			}
 			if saved.MetaStatic["custom_key"] != edKey {
 				t.Fatalf("D134 field_type=%q: saved MetaStatic[custom_key]=%q, want %q", ft, saved.MetaStatic["custom_key"], edKey)
@@ -1312,19 +1317,62 @@ func TestDeployPlanAndApply_D134_CustomKeyWithNonKeyPublicKeyField(t *testing.T)
 				t.Fatalf("D134 field_type=%q: cloud writes before confirmation: VM=%d FIP=%d (%v)", ft, vms, fips, previewCalls)
 			}
 
-			// Confirmed deploy_apply succeeds and forwards both public_key="true" and custom_key=edKey verbatim.
+			// Confirmed deploy_apply succeeds and forwards both extra_note="true" and custom_key=edKey verbatim.
 			applyText, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": planID, "confirmed": true})
 			if isErr {
 				t.Fatalf("D134 field_type=%q: confirmed deploy_apply failed: %s", ft, applyText)
 			}
-			if got := cloud.lastCreateReq.ImageMetadata["public_key"]; got != "true" {
-				t.Errorf("D134 field_type=%q: CreateVM ImageMetadata[public_key]=%q, want %q", ft, got, "true")
+			if got := cloud.lastCreateReq.ImageMetadata["extra_note"]; got != "true" {
+				t.Errorf("D134 field_type=%q: CreateVM ImageMetadata[extra_note]=%q, want %q", ft, got, "true")
 			}
 			if got := cloud.lastCreateReq.ImageMetadata["custom_key"]; got != edKey {
 				t.Errorf("D134 field_type=%q: CreateVM ImageMetadata[custom_key]=%q, want %q", ft, got, edKey)
 			}
 		})
 	}
+
+	// Saved plan with MetaSchemaVerified=true and SSHKeyFieldsComplete=true trusts SSHKeyFields
+	// and does not falsely reject a non-key public_key entry in deploy_apply.
+	t.Run("saved_plan_complete_ssh_key_fields_trusts_schema", func(t *testing.T) {
+		base := &faultCloud{noDial: true}
+		cloud := &customKeyNonKeyFieldFaultCloud{faultCloud: base, extraFieldName: "public_key", extraFieldType: images.TypeFlag}
+		r, dir := newNamedImageRegistry(t, cloud, faultImage, "")
+
+		plan := faultPlan()
+		plan.PlanID = "plan-000000000930"
+		plan.MetaSchemaVerified = true
+		plan.SSHKeyFieldsComplete = true
+		plan.CallerMetaKey = true
+		plan.CallerSSHKey = false
+		plan.PublicKey = ""
+		plan.SSHKeyFields = []string{"custom_key"}
+		plan.SSHKeyFingerprint = deployplan.KeyFingerprint(edKey)
+		plan.MetaFields = []string{"linux_password"}
+		plan.MetaStatic = map[string]string{
+			"name":       "user1",
+			"hostname":   "web",
+			"custom_key": edKey,
+			"public_key": "true",
+		}
+		if err := deployplan.Save(dir, plan); err != nil {
+			t.Fatal(err)
+		}
+
+		previewText, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID})
+		if !isErr || faultJSON(t, previewText)["status"] != "confirmation_required" {
+			t.Fatalf("saved complete plan preview = %s, want confirmation_required", previewText)
+		}
+		applyText, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+		if isErr {
+			t.Fatalf("saved complete plan apply failed: %s", applyText)
+		}
+		if got := cloud.lastCreateReq.ImageMetadata["public_key"]; got != "true" {
+			t.Errorf("CreateVM ImageMetadata[public_key]=%q, want true", got)
+		}
+		if got := cloud.lastCreateReq.ImageMetadata["custom_key"]; got != edKey {
+			t.Errorf("CreateVM ImageMetadata[custom_key]=%q, want %q", got, edKey)
+		}
+	})
 
 	t.Run("legacy_partial_ssh_key_fields_with_dsa_in_public_key_refused", func(t *testing.T) {
 		for _, confirmed := range []bool{false, true} {
@@ -1586,23 +1634,29 @@ func TestAuthorizedKeysOptions_ModernAcceptedAndDSARejectedZeroCalls(t *testing.
 			}
 		})
 
-		t.Run("deploy_plan_meta_public_key_schema_refused_"+tc.name, func(t *testing.T) {
-			r, _, base, _ := newZeroCallRegistry(t)
+		t.Run("zero_calls_deploy_plan_meta_public_key_"+tc.name, func(t *testing.T) {
+			r, tok, base, _ := newZeroCallRegistry(t)
 			text, isErr := r.handlers["deploy_plan"](context.Background(), map[string]any{
 				"name":           "web",
 				"image_metadata": map[string]any{"public_key": tc.key},
 			})
-			if !isErr || faultJSON(t, text)["reason"] != clierrors.CodeConfigInvalid {
-				t.Fatalf("expected CONFIG_INVALID, got isErr=%v body=%s", isErr, text)
+			if !isErr {
+				t.Fatalf("expected CONFIG_INVALID, got: %s", text)
 			}
-			calls := base.callLog()
-			if vms, fips := countCallPrefix(calls, "CreateVM"), countCallPrefix(calls, "CreateFloatingIP"); vms != 0 || fips != 0 {
-				t.Errorf("expected 0 cloud writes, got VM=%d FIP=%d (%v)", vms, fips, calls)
+			resp := faultJSON(t, text)
+			if resp["reason"] != clierrors.CodeConfigInvalid {
+				t.Fatalf("reason = %v, want CONFIG_INVALID (%s)", resp["reason"], text)
+			}
+			if errText, _ := resp["error"].(string); !strings.Contains(errText, "ssh-dss") {
+				t.Errorf("error = %q, want ssh-dss diagnostic", errText)
+			}
+			if tok.calls.Load() != 0 || len(base.callLog()) != 0 {
+				t.Errorf("expected 0 auth and 0 cloud calls, got auth=%d cloud=%v", tok.calls.Load(), base.callLog())
 			}
 		})
 
-		t.Run("provision_meta_public_key_schema_refused_"+tc.name, func(t *testing.T) {
-			r, _, base, _ := newZeroCallRegistry(t)
+		t.Run("zero_calls_provision_meta_public_key_"+tc.name, func(t *testing.T) {
+			r, tok, base, _ := newZeroCallRegistry(t)
 			text, isErr := r.handlers["provision"](context.Background(), map[string]any{
 				"name":           "web",
 				"image_metadata": map[string]any{"public_key": tc.key},
@@ -1617,9 +1671,29 @@ func TestAuthorizedKeysOptions_ModernAcceptedAndDSARejectedZeroCalls(t *testing.
 			if errText, _ := resp["error"].(string); !strings.Contains(errText, "ssh-dss") {
 				t.Errorf("error = %q, want ssh-dss diagnostic", errText)
 			}
-			calls := base.callLog()
-			if vms, fips := countCallPrefix(calls, "CreateVM"), countCallPrefix(calls, "CreateFloatingIP"); vms != 0 || fips != 0 {
-				t.Errorf("expected 0 cloud writes, got VM=%d FIP=%d (%v)", vms, fips, calls)
+			if tok.calls.Load() != 0 || len(base.callLog()) != 0 {
+				t.Errorf("expected 0 auth and 0 cloud calls, got auth=%d cloud=%v", tok.calls.Load(), base.callLog())
+			}
+		})
+
+		t.Run("zero_calls_deploy_plan_base_plan_id_inherited_meta_dsa_"+tc.name, func(t *testing.T) {
+			r, tok, base, dir := newZeroCallRegistry(t)
+			bp := faultPlan()
+			bp.PlanID = "plan-000000000952"
+			bp.SourceParams.Meta = map[string]string{"public_key": tc.key}
+			if err := deployplan.Save(dir, bp); err != nil {
+				t.Fatal(err)
+			}
+
+			text, isErr := r.handlers["deploy_plan"](context.Background(), map[string]any{
+				"base_plan_id": bp.PlanID,
+				"disk_gb":      20,
+			})
+			if !isErr || faultJSON(t, text)["reason"] != clierrors.CodeConfigInvalid {
+				t.Fatalf("expected CONFIG_INVALID for inherited meta DSA key, got isErr=%v body=%s", isErr, text)
+			}
+			if tok.calls.Load() != 0 || len(base.callLog()) != 0 {
+				t.Errorf("expected 0 auth and 0 cloud calls for base_plan_id meta DSA, got auth=%d cloud=%v", tok.calls.Load(), base.callLog())
 			}
 		})
 
@@ -1680,51 +1754,94 @@ func TestAuthorizedKeysOptions_ModernAcceptedAndDSARejectedZeroCalls(t *testing.
 		})
 	}
 
-	// D134: schema-aware classification — when an image declares custom_key
-	// (FieldType=public_key) alongside a non-key public_key field (FieldType=info),
-	// a fresh deploy_plan and provision carrying a DSA migration example inside
-	// public_key must NOT be pre-rejected before reading the schema.
-	t.Run("fresh_plan_and_provision_custom_key_with_info_public_key_carrying_dsa_example", func(t *testing.T) {
+	// Invalid/malformed and empty image_metadata.public_key must also fail at 0 auth/cloud calls.
+	t.Run("zero_calls_meta_public_key_invalid_and_empty", func(t *testing.T) {
+		privKey := "-----BEGIN OPENSSH PRIVATE KEY-----\nPRIVATE-KEY-DO-NOT-ECHO\n-----END OPENSSH PRIVATE KEY-----"
+		cases := []struct {
+			name       string
+			val        string
+			wantReason string
+			wantSubstr string
+		}{
+			{"garbage", "not-a-valid-key", clierrors.CodeConfigInvalid, "public SSH key"},
+			{"private_key", privKey, clierrors.CodeConfigInvalid, "public SSH key"},
+			{"multiline_modern", edKey + "\n" + rsaKey, clierrors.CodeConfigInvalid, "public SSH key"},
+			{"empty", "", clierrors.CodeUsage, "empty value"},
+			{"spaces_only", "   ", clierrors.CodeUsage, "empty value"},
+		}
+		for _, tool := range []string{"provision", "deploy_plan"} {
+			for _, tc := range cases {
+				t.Run(tool+"_"+tc.name, func(t *testing.T) {
+					r, tok, base, _ := newZeroCallRegistry(t)
+					text, isErr := r.handlers[tool](context.Background(), map[string]any{
+						"name":           "web",
+						"image_metadata": map[string]any{"public_key": tc.val},
+					})
+					if !isErr {
+						t.Fatalf("%s(%s): expected error, got: %s", tool, tc.name, text)
+					}
+					resp := faultJSON(t, text)
+					if resp["reason"] != tc.wantReason {
+						t.Fatalf("%s(%s): reason = %v, want %s (%s)", tool, tc.name, resp["reason"], tc.wantReason, text)
+					}
+					if errText, _ := resp["error"].(string); !strings.Contains(errText, tc.wantSubstr) {
+						t.Errorf("%s(%s): error = %q, want substring %q", tool, tc.name, errText, tc.wantSubstr)
+					}
+					if strings.Contains(text, "PRIVATE-KEY-DO-NOT-ECHO") {
+						t.Errorf("%s(%s): leaked private key body: %s", tool, tc.name, text)
+					}
+					if tok.calls.Load() != 0 || len(base.callLog()) != 0 {
+						t.Errorf("%s(%s): expected 0 auth and 0 cloud calls, got auth=%d cloud=%v", tool, tc.name, tok.calls.Load(), base.callLog())
+					}
+				})
+			}
+		}
+	})
+
+	// D134: non-key info fields (not well-known SSH key field names) carrying a
+	// DSA migration example alongside a valid custom_key are NOT pre-rejected
+	// before reading the schema, while DSA in custom_key IS rejected by FillMetadata.
+	t.Run("fresh_plan_and_provision_custom_key_with_info_field_carrying_dsa_example", func(t *testing.T) {
 		base := &faultCloud{noDial: true}
-		cloud := &customKeyNonKeyPublicKeyFaultCloud{faultCloud: base, publicKeyFieldType: images.TypeInfo}
+		cloud := &customKeyNonKeyFieldFaultCloud{faultCloud: base, extraFieldName: "release_notes", extraFieldType: images.TypeInfo}
 		r, dir := newNamedImageRegistry(t, cloud, faultImage, "")
 
 		planText, isErr := r.handlers["deploy_plan"](context.Background(), map[string]any{
 			"name": "web",
 			"image_metadata": map[string]any{
-				"custom_key": "no-pty " + edKey,
-				"public_key": dsaKey,
+				"custom_key":    "no-pty " + edKey,
+				"release_notes": dsaKey,
 			},
 		})
 		if isErr {
-			t.Fatalf("fresh deploy_plan rejected info-typed public_key: %s", planText)
+			t.Fatalf("fresh deploy_plan rejected info-typed release_notes: %s", planText)
 		}
 		planID, _ := faultJSON(t, planText)["plan_id"].(string)
 		saved, err := deployplan.Load(dir, planID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if saved.MetaStatic["public_key"] != dsaKey || saved.MetaStatic["custom_key"] != "no-pty "+edKey {
+		if saved.MetaStatic["release_notes"] != dsaKey || saved.MetaStatic["custom_key"] != "no-pty "+edKey {
 			t.Errorf("saved MetaStatic = %v", saved.MetaStatic)
 		}
 
 		provText, isErr := r.handlers["provision"](context.Background(), map[string]any{
 			"name": "web2",
 			"image_metadata": map[string]any{
-				"custom_key": "no-pty " + edKey,
-				"public_key": dsaKey,
+				"custom_key":    "no-pty " + edKey,
+				"release_notes": dsaKey,
 			},
 		})
 		if !isErr || faultJSON(t, provText)["status"] != "confirmation_required" {
-			t.Fatalf("provision with info-typed public_key = %s, want confirmation_required", provText)
+			t.Fatalf("provision with info-typed release_notes = %s, want confirmation_required", provText)
 		}
 
 		// Negative control on the same image: DSA in the declared public_key-typed custom_key IS rejected.
 		badText, isErr := r.handlers["deploy_plan"](context.Background(), map[string]any{
 			"name": "web3",
 			"image_metadata": map[string]any{
-				"custom_key": dsaKey,
-				"public_key": "info-text",
+				"custom_key":    dsaKey,
+				"release_notes": "info-text",
 			},
 		})
 		if !isErr || faultJSON(t, badText)["reason"] != clierrors.CodeConfigInvalid {

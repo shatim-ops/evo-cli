@@ -206,4 +206,27 @@ func TestProjectTools_DeployPlanNoProjectBeforeSSHKeyValidation(t *testing.T) {
 			}
 		})
 	}
+	for _, tool := range []string{"deploy_plan", "provision"} {
+		for _, tc := range []struct {
+			name string
+			val  string
+		}{
+			{"meta_dsa", testValidDSAKey("legacy@host")},
+			{"meta_broken", "not-a-valid-key"},
+		} {
+			t.Run(tool+"_"+tc.name, func(t *testing.T) {
+				r, rec := noProjectRegistry(t)
+				m, text, isErr := callNamed(t, r, tool, map[string]any{
+					"name":           "web",
+					"image_metadata": map[string]any{"public_key": tc.val},
+				})
+				if !isErr || m["reason"] != clierrors.CodeConfigInvalid || m["error"] != want.Message || m["hint"] != want.Hint {
+					t.Fatalf("%s(%s) without project: %.300s", tool, tc.name, text)
+				}
+				if reqs := rec.take(); len(reqs) != 0 {
+					t.Errorf("%s(%s) without project sent %v, want 0 requests", tool, tc.name, reqs)
+				}
+			})
+		}
+	}
 }

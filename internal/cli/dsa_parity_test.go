@@ -761,6 +761,7 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 	}{
 		{"no_pty_ed25519", "no-pty " + edKey},
 		{"no_port_forwarding_no_pty_ed25519", "no-port-forwarding,no-pty " + edKey},
+		{"from_no_pty_ed25519", `from="10.0.0.0/8",no-pty ` + edKey},
 		{"restrict_no_pty_rsa", "restrict,no-pty " + rsaKey},
 	}
 
@@ -865,19 +866,86 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 			}
 		})
 
-		t.Run("schema_refused_vm_create_meta_public_key_"+tc.name, func(t *testing.T) {
-			_, fake := withJSONWorld(t)
-			t.Setenv("EVO_LANG", "en")
-			i18n.SetLang(i18n.EN)
-			code, out, errOut := runCLI(t, "", "--json", "vm", "create", "web-dsa", "--dry-run", "--meta", "public_key="+tc.key)
+		t.Run("zero_http_vm_create_meta_public_key_"+tc.name, func(t *testing.T) {
+			_, rec := setupZeroHTTPDir(t)
+			for _, extra := range [][]string{{}, {"--dry-run"}} {
+				args := append([]string{"--json", "vm", "create", "web-dsa"}, extra...)
+				args = append(args, "--meta", "public_key="+tc.key)
+				code, out, errOut := runCLI(t, "", args...)
+				if code != clerrors.ExitAuth {
+					t.Fatalf("vm create %v exit=%d, want %d (CONFIG_INVALID)\nstdout=%s\nstderr=%s", extra, code, clerrors.ExitAuth, out, errOut)
+				}
+				if !strings.Contains(out+errOut, clerrors.CodeConfigInvalid) || !strings.Contains(out+errOut, "ssh-dss") {
+					t.Errorf("vm create %v missing CONFIG_INVALID/ssh-dss diagnostic:\nstdout=%s\nstderr=%s", extra, out, errOut)
+				}
+			}
+			if calls := rec.snapshot(); len(calls) != 0 {
+				t.Errorf("expected 0 HTTP calls for vm create --meta public_key, got %v", calls)
+			}
+		})
+
+		t.Run("zero_http_deploy_plan_meta_public_key_"+tc.name, func(t *testing.T) {
+			_, rec := setupZeroHTTPDir(t)
+			code, out, errOut := runCLI(t, "", "--json", "deploy", "plan", "--meta", "public_key="+tc.key)
 			if code != clerrors.ExitAuth {
-				t.Fatalf("exit=%d, want %d (CONFIG_INVALID)\nstdout=%s\nstderr=%s", code, clerrors.ExitAuth, out, errOut)
+				t.Fatalf("deploy plan --meta exit=%d, want %d (CONFIG_INVALID)\nstdout=%s\nstderr=%s", code, clerrors.ExitAuth, out, errOut)
 			}
 			if !strings.Contains(out+errOut, clerrors.CodeConfigInvalid) || !strings.Contains(out+errOut, "ssh-dss") {
-				t.Errorf("missing CONFIG_INVALID/ssh-dss diagnostic:\nstdout=%s\nstderr=%s", out, errOut)
+				t.Errorf("deploy plan --meta missing CONFIG_INVALID/ssh-dss diagnostic:\nstdout=%s\nstderr=%s", out, errOut)
 			}
-			if writes := fake.takeWrites(); len(writes) != 0 {
-				t.Errorf("expected 0 cloud writes, got %v", writes)
+			if calls := rec.snapshot(); len(calls) != 0 {
+				t.Errorf("expected 0 HTTP calls for deploy plan --meta public_key, got %v", calls)
+			}
+		})
+
+		t.Run("zero_http_mcp_provision_and_deploy_plan_meta_public_key_"+tc.name, func(t *testing.T) {
+			_, rec := setupZeroHTTPDir(t)
+			for _, tr := range []struct {
+				name string
+				call func(*testing.T, *mcp.Server, string, map[string]any) (map[string]any, string, bool)
+			}{
+				{"stdio", callStdioMCPTool},
+				{"http", callHTTPMCPTool},
+			} {
+				for _, tool := range []string{"provision", "deploy_plan"} {
+					m, raw, isErr := tr.call(t, newMCPServer(nil), tool, map[string]any{
+						"name":           "web-dsa",
+						"image_metadata": map[string]any{"public_key": tc.key},
+					})
+					if !isErr || m["reason"] != clerrors.CodeConfigInvalid {
+						t.Fatalf("%s MCP %s: isErr=%v reason=%v, want CONFIG_INVALID (%s)", tr.name, tool, isErr, m["reason"], raw)
+					}
+					if !strings.Contains(raw, "ssh-dss") {
+						t.Errorf("%s MCP %s missing ssh-dss diagnostic: %s", tr.name, tool, raw)
+					}
+				}
+			}
+			if calls := rec.snapshot(); len(calls) != 0 {
+				t.Errorf("expected 0 HTTP calls across MCP provision & deploy_plan, got %v", calls)
+			}
+		})
+
+		t.Run("zero_http_deploy_evo_yaml_meta_public_key_"+tc.name, func(t *testing.T) {
+			dir, rec := setupZeroHTTPDir(t)
+			if err := os.WriteFile(filepath.Join(dir, "docker-compose.yml"), []byte(composeYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			evoYAML := "image_id: " + pvImage + "\nimage_metadata:\n  public_key: " + strconv.Quote(tc.key) + "\n"
+			if err := os.WriteFile(filepath.Join(dir, ".evo.yaml"), []byte(evoYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, extra := range [][]string{{"--dry-run"}, {"--yes"}} {
+				args := append([]string{"--json", "deploy"}, extra...)
+				code, out, errOut := runCLI(t, "", args...)
+				if code != clerrors.ExitAuth {
+					t.Fatalf("deploy %v exit=%d, want %d (CONFIG_INVALID)\nstdout=%s\nstderr=%s", extra, code, clerrors.ExitAuth, out, errOut)
+				}
+				if !strings.Contains(out+errOut, clerrors.CodeConfigInvalid) || !strings.Contains(out+errOut, "ssh-dss") {
+					t.Errorf("deploy %v missing CONFIG_INVALID/ssh-dss diagnostic:\nstdout=%s\nstderr=%s", extra, out, errOut)
+				}
+			}
+			if calls := rec.snapshot(); len(calls) != 0 {
+				t.Errorf("expected 0 HTTP calls for deploy with .evo.yaml DSA public_key, got %v", calls)
 			}
 		})
 
@@ -917,4 +985,74 @@ func TestCLI_AuthorizedKeysOptionsAndZeroHTTPCallsOnDSA(t *testing.T) {
 			}
 		})
 	}
+
+	// 3. Zero-HTTP CLI + MCP tests for empty public_key (USAGE, exit 1),
+	//    invalid/garbage/private public_key (CONFIG_INVALID, exit 2),
+	//    and file (@path) / stdin (-) inputs carrying ssh-dss.
+	t.Run("zero_http_meta_public_key_empty_invalid_file_and_stdin", func(t *testing.T) {
+		dir, rec := setupZeroHTTPDir(t)
+
+		// Empty string --meta public_key= -> exit 1 (USAGE), 0 HTTP.
+		for _, cmdArgs := range [][]string{
+			{"--json", "vm", "create", "web-empty", "--meta", "public_key="},
+			{"--json", "deploy", "plan", "--meta", "public_key="},
+		} {
+			code, out, errOut := runCLI(t, "", cmdArgs...)
+			if code != clerrors.ExitGeneral {
+				t.Fatalf("%v exit=%d, want %d (USAGE)\nstdout=%s\nstderr=%s", cmdArgs, code, clerrors.ExitGeneral, out, errOut)
+			}
+			if !strings.Contains(out+errOut, clerrors.CodeUsage) || !strings.Contains(out+errOut, "empty value") {
+				t.Errorf("%v missing USAGE/empty value:\nstdout=%s\nstderr=%s", cmdArgs, out, errOut)
+			}
+		}
+
+		// MCP empty public_key -> USAGE, 0 HTTP.
+		for _, tool := range []string{"provision", "deploy_plan"} {
+			m, raw, isErr := callStdioMCPTool(t, newMCPServer(nil), tool, map[string]any{
+				"name":           "web-empty",
+				"image_metadata": map[string]any{"public_key": ""},
+			})
+			if !isErr || m["reason"] != clerrors.CodeUsage {
+				t.Fatalf("MCP %s empty public_key: isErr=%v reason=%v, want USAGE (%s)", tool, isErr, m["reason"], raw)
+			}
+		}
+
+		// Garbage and private key -> exit 2 (CONFIG_INVALID), 0 HTTP, zero secret echo.
+		privKey := "-----BEGIN OPENSSH PRIVATE KEY-----\nCLI-SECRET-BODY-NO-ECHO\n-----END OPENSSH PRIVATE KEY-----"
+		for _, badVal := range []string{"not-a-key", privKey} {
+			for _, cmdArgs := range [][]string{
+				{"--json", "vm", "create", "web-bad", "--meta", "public_key=" + badVal},
+				{"--json", "deploy", "plan", "--meta", "public_key=" + badVal},
+			} {
+				code, out, errOut := runCLI(t, "", cmdArgs...)
+				if code != clerrors.ExitAuth {
+					t.Fatalf("%v exit=%d, want %d (CONFIG_INVALID)\nstdout=%s\nstderr=%s", cmdArgs, code, clerrors.ExitAuth, out, errOut)
+				}
+				if !strings.Contains(out+errOut, clerrors.CodeConfigInvalid) || !strings.Contains(out+errOut, "public SSH key") {
+					t.Errorf("%v missing CONFIG_INVALID/public SSH key:\nstdout=%s\nstderr=%s", cmdArgs, out, errOut)
+				}
+				if strings.Contains(out+errOut, "CLI-SECRET-BODY-NO-ECHO") {
+					t.Errorf("%v leaked private key body", cmdArgs)
+				}
+			}
+		}
+
+		// @file and stdin (-) carrying ssh-dss -> exit 2 (CONFIG_INVALID), 0 HTTP.
+		dsaPath := filepath.Join(dir, "id_dsa.pub")
+		if err := os.WriteFile(dsaPath, []byte("no-pty "+dsaKey+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, out, errOut := runCLI(t, "", "--json", "vm", "create", "web-file", "--meta", "public_key=@"+dsaPath)
+		if code != clerrors.ExitAuth || !strings.Contains(out+errOut, "ssh-dss") {
+			t.Fatalf("vm create @file exit=%d want %d with ssh-dss\nstdout=%s\nstderr=%s", code, clerrors.ExitAuth, out, errOut)
+		}
+		code, out, errOut = runCLI(t, dsaKey+"\n", "--json", "vm", "create", "web-stdin", "--meta", "public_key=-")
+		if code != clerrors.ExitAuth || !strings.Contains(out+errOut, "ssh-dss") {
+			t.Fatalf("vm create stdin exit=%d want %d with ssh-dss\nstdout=%s\nstderr=%s", code, clerrors.ExitAuth, out, errOut)
+		}
+
+		if calls := rec.snapshot(); len(calls) != 0 {
+			t.Errorf("expected 0 HTTP calls across all empty/invalid/file/stdin checks, got %v", calls)
+		}
+	})
 }
