@@ -12,11 +12,14 @@ package s3
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -25,6 +28,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
 
 // Client wraps a minio S3 client. Each method that takes a ctx is one
@@ -85,16 +89,286 @@ func New(cfg Config) (*Client, error) {
 	return &Client{mc: mc, region: region}, nil
 }
 
+const (
+	maxS3ListBody  = 16 << 20
+	maxS3ListPages = 1000
+)
+
+type s3OpKind int
+
+const (
+	s3OpOther s3OpKind = iota
+	s3OpListBuckets
+	s3OpListObjects
+)
+
+type s3OpGuardKey struct{}
+
+// s3OpGuard records terminal format/protocol errors from s3Transport and
+// cancels the per-operation context so minio does not retry them as transient
+// transport failures.
+type s3OpGuard struct {
+	kind       s3OpKind
+	bucket     string
+	cancel     context.CancelFunc
+	mu         sync.Mutex
+	err        error
+	seenTokens map[string]bool
+	seenKeys   map[string]struct{}
+	pages      int
+}
+
+func withS3OpGuard(ctx context.Context, kind s3OpKind, bucket string) (context.Context, *s3OpGuard, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	g := &s3OpGuard{kind: kind, bucket: bucket, cancel: cancel}
+	if kind == s3OpListObjects {
+		g.seenTokens = map[string]bool{}
+		g.seenKeys = map[string]struct{}{}
+	}
+	return context.WithValue(ctx, s3OpGuardKey{}, g), g, cancel
+}
+
+func (g *s3OpGuard) fail(err error) error {
+	g.mu.Lock()
+	if g.err == nil {
+		g.err = err
+	}
+	g.mu.Unlock()
+	g.cancel()
+	return context.Canceled
+}
+
+func (g *s3OpGuard) getErr() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.err
+}
+
+func decodeSingleXMLRoot(body []byte, wantRoot string, dst any) bool {
+	dec := xml.NewDecoder(bytes.NewReader(body))
+	var root xml.StartElement
+	found := false
+	for !found {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if t.Name.Local != wantRoot {
+				return false
+			}
+			root = t
+			found = true
+		case xml.ProcInst, xml.Comment, xml.Directive:
+			continue
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) != 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	if err := dec.DecodeElement(dst, &root); err != nil {
+		return false
+	}
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		switch t := tok.(type) {
+		case xml.Comment:
+			continue
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) != 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+}
+
+func validateListBucketsXML(body []byte) error {
+	var env struct {
+		XMLName xml.Name `xml:"ListAllMyBucketsResult"`
+		Buckets []struct {
+			Bucket []struct {
+				Name string `xml:"Name"`
+			} `xml:"Bucket"`
+		} `xml:"Buckets"`
+		ContinuationTokens     []string `xml:"ContinuationToken"`
+		NextContinuationTokens []string `xml:"NextContinuationToken"`
+		IsTruncated            []string `xml:"IsTruncated"`
+	}
+	if !decodeSingleXMLRoot(body, "ListAllMyBucketsResult", &env) || len(env.Buckets) != 1 {
+		return pager.Incomplete(i18n.T("S3 returned an unexpected bucket list XML response", "S3 вернул неожиданный XML-ответ списка бакетов"))
+	}
+	for _, tok := range env.ContinuationTokens {
+		if strings.TrimSpace(tok) != "" {
+			return pager.Incomplete(i18n.T("S3 bucket list is truncated with a continuation token", "список бакетов S3 неполный (содержит токен продолжения)"))
+		}
+	}
+	for _, tok := range env.NextContinuationTokens {
+		if strings.TrimSpace(tok) != "" {
+			return pager.Incomplete(i18n.T("S3 bucket list is truncated with a continuation token", "список бакетов S3 неполный (содержит токен продолжения)"))
+		}
+	}
+	if len(env.IsTruncated) > 1 {
+		return pager.Incomplete(i18n.T("S3 returned an unexpected bucket list XML response", "S3 вернул неожиданный XML-ответ списка бакетов"))
+	}
+	if len(env.IsTruncated) == 1 && strings.ToLower(strings.TrimSpace(env.IsTruncated[0])) != "false" {
+		return pager.Incomplete(i18n.T("S3 bucket list is truncated", "список бакетов S3 оборван"))
+	}
+	return nil
+}
+
+func validateListObjectsXML(body []byte, expectedBucket string) (truncated bool, nextToken string, keys []string, err error) {
+	var env struct {
+		XMLName                xml.Name `xml:"ListBucketResult"`
+		Names                  []string `xml:"Name"`
+		IsTruncated            []string `xml:"IsTruncated"`
+		KeyCounts              []string `xml:"KeyCount"`
+		NextContinuationTokens []string `xml:"NextContinuationToken"`
+		Contents               []struct {
+			Keys []string `xml:"Key"`
+		} `xml:"Contents"`
+		CommonPrefixes []struct{} `xml:"CommonPrefixes"`
+	}
+	if !decodeSingleXMLRoot(body, "ListBucketResult", &env) ||
+		len(env.IsTruncated) != 1 || len(env.Names) > 1 || len(env.KeyCounts) > 1 || len(env.NextContinuationTokens) > 1 {
+		return false, "", nil, pager.Incomplete(i18n.T("S3 returned an unexpected object list XML response", "S3 вернул неожиданный XML-ответ списка объектов"))
+	}
+	if len(env.Names) == 1 && env.Names[0] != expectedBucket {
+		return false, "", nil, pager.Incomplete(i18n.T("S3 returned an object list for a different bucket", "S3 вернул список объектов другого бакета"))
+	}
+	if len(env.KeyCounts) == 1 {
+		kc, kcErr := strconv.Atoi(strings.TrimSpace(env.KeyCounts[0]))
+		if kcErr != nil || kc < 0 || kc != len(env.Contents)+len(env.CommonPrefixes) {
+			return false, "", nil, pager.Incomplete(i18n.T("S3 object list KeyCount does not match returned entries", "поле KeyCount списка объектов S3 не совпадает с числом записей"))
+		}
+	}
+	keys = make([]string, 0, len(env.Contents))
+	pageKeys := make(map[string]struct{}, len(env.Contents))
+	for _, item := range env.Contents {
+		if len(item.Keys) > 1 {
+			return false, "", nil, pager.Incomplete(i18n.T("S3 returned an unexpected object list XML response", "S3 вернул неожиданный XML-ответ списка объектов"))
+		}
+		if len(item.Keys) == 0 || item.Keys[0] == "" {
+			return false, "", nil, pager.Incomplete(i18n.T("an object in the list has no key", "у объекта в списке нет ключа"))
+		}
+		key := item.Keys[0]
+		if _, dup := pageKeys[key]; dup {
+			return false, "", nil, pager.Incomplete(i18n.Tf("S3 list returned duplicate object key %q", "список S3 вернул повторный ключ объекта %q", key))
+		}
+		pageKeys[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	var tok string
+	if len(env.NextContinuationTokens) == 1 {
+		tok = env.NextContinuationTokens[0]
+	}
+	switch strings.ToLower(strings.TrimSpace(env.IsTruncated[0])) {
+	case "false":
+		if strings.TrimSpace(tok) != "" {
+			return false, "", nil, pager.Incomplete(i18n.T("S3 object list is marked complete but includes a continuation token", "список объектов S3 помечен завершённым, но содержит токен продолжения"))
+		}
+		return false, "", keys, nil
+	case "true":
+		if strings.TrimSpace(tok) == "" {
+			return false, "", nil, pager.Incomplete(i18n.T("S3 object list is truncated without a continuation token", "список объектов S3 оборван без токена продолжения"))
+		}
+		return true, tok, keys, nil
+	default:
+		return false, "", nil, pager.Incomplete(i18n.T("S3 returned an invalid IsTruncated flag", "S3 вернул некорректный флаг IsTruncated"))
+	}
+}
+
 // s3Transport wraps httpretry.UserAgent so a bare gateway 404 (not an S3
-// <Error> response) is turned into a 502 before minio synthesizes NoSuchBucket.
+// <Error> response) is turned into a 502 before minio synthesizes NoSuchBucket,
+// and protocol/format violations on list reads fail immediately without retry.
 type s3Transport struct {
 	base http.RoundTripper
 }
 
 func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	guard, _ := req.Context().Value(s3OpGuardKey{}).(*s3OpGuard)
 	resp, err := t.base.RoundTrip(req)
 	if err != nil {
 		return nil, err
+	}
+	failTerminal := func(e error) (*http.Response, error) {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		if guard != nil {
+			return nil, guard.fail(e)
+		}
+		return nil, e
+	}
+	if req.Method == http.MethodGet && req.Header.Get("Range") == "" &&
+		(resp.StatusCode == http.StatusPartialContent || resp.Header.Get("Content-Range") != "") {
+		return failTerminal(pager.Incomplete(i18n.T("S3 returned an unexpected partial response", "S3 вернул неожиданный частичный ответ")))
+	}
+	if guard != nil && guard.kind == s3OpListObjects && resp.StatusCode == http.StatusNotFound &&
+		(req.URL.Query().Get("continuation-token") != "" || req.URL.Query().Get("marker") != "") {
+		return failTerminal(pager.Incomplete(i18n.T("S3 returned 404 on a continuation page", "S3 вернул 404 на странице продолжения списка")))
+	}
+	if guard != nil && resp.StatusCode == http.StatusOK && (guard.kind == s3OpListBuckets || guard.kind == s3OpListObjects) {
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxS3ListBody+1))
+		resp.Body.Close()
+		if readErr != nil || len(body) > maxS3ListBody || (resp.ContentLength > 0 && int64(len(body)) != resp.ContentLength) {
+			return nil, guard.fail(pager.Incomplete(i18n.T("S3 list response could not be read completely", "ответ списка S3 не удалось прочитать целиком")))
+		}
+		switch guard.kind {
+		case s3OpListBuckets:
+			if err := validateListBucketsXML(body); err != nil {
+				return nil, guard.fail(err)
+			}
+		case s3OpListObjects:
+			truncated, nextTok, keys, err := validateListObjectsXML(body, guard.bucket)
+			if err != nil {
+				return nil, guard.fail(err)
+			}
+			guard.mu.Lock()
+			guard.pages++
+			overPages := guard.pages > maxS3ListPages
+			var dupKey string
+			for _, k := range keys {
+				if _, dup := guard.seenKeys[k]; dup {
+					dupKey = k
+					break
+				}
+				guard.seenKeys[k] = struct{}{}
+			}
+			repeatedTok := false
+			if truncated {
+				if reqTok := req.URL.Query().Get("continuation-token"); reqTok != "" {
+					guard.seenTokens[reqTok] = true
+				}
+				if guard.seenTokens[nextTok] {
+					repeatedTok = true
+				} else {
+					guard.seenTokens[nextTok] = true
+				}
+			}
+			guard.mu.Unlock()
+			if overPages {
+				return nil, guard.fail(pager.Named("s3: list objects", pager.TooManyPages(maxS3ListPages)))
+			}
+			if repeatedTok {
+				return nil, guard.fail(pager.Named("s3: list objects", pager.RepeatedToken(nextTok)))
+			}
+			if dupKey != "" {
+				return nil, guard.fail(pager.Incomplete(i18n.Tf("S3 list returned duplicate object key %q", "список S3 вернул повторный ключ объекта %q", dupKey)))
+			}
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		return resp, nil
 	}
 	return httpretry.S3RouteNotFoundAsBadGateway(req, resp), nil
 }
@@ -108,12 +382,23 @@ type Bucket struct {
 // ListBuckets lists all buckets.
 func (c *Client) ListBuckets(ctx context.Context) ([]Bucket, error) {
 	ctx = httpretry.Operation(ctx)
-	bs, err := c.mc.ListBuckets(ctx)
+	opCtx, guard, cancel := withS3OpGuard(ctx, s3OpListBuckets, "")
+	defer cancel()
+	bs, err := c.mc.ListBuckets(opCtx)
+	if gErr := guard.getErr(); gErr != nil {
+		return nil, gErr
+	}
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("list buckets: %w", "список бакетов: %w"), err)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	out := make([]Bucket, 0, len(bs))
 	for _, b := range bs {
+		if strings.TrimSpace(b.Name) == "" {
+			return nil, pager.Incomplete(i18n.T("a bucket in the list has no name", "у бакета в списке нет имени"))
+		}
 		out = append(out, Bucket{Name: b.Name, Created: b.CreationDate.Format(time.RFC3339)})
 	}
 	return out, nil
@@ -132,16 +417,35 @@ func (c *Client) ListObjects(ctx context.Context, bucket, prefix string, maxKeys
 	if maxKeys <= 0 {
 		maxKeys = 1000
 	}
+	opCtx, guard, cancel := withS3OpGuard(ctx, s3OpListObjects, bucket)
+	defer cancel()
 	opts := minio.ListObjectsOptions{Prefix: prefix, Recursive: true, MaxKeys: maxKeys}
 	var out []Object
-	for obj := range c.mc.ListObjects(ctx, bucket, opts) {
+	seenKeys := make(map[string]struct{})
+	for obj := range c.mc.ListObjectsIter(opCtx, bucket, opts) {
+		if gErr := guard.getErr(); gErr != nil {
+			return nil, gErr
+		}
 		if obj.Err != nil {
 			return nil, notFound(fmt.Errorf(i18n.T("list objects: %w", "список объектов: %w"), obj.Err), bucket, prefix)
 		}
+		if obj.Key == "" {
+			return nil, pager.Incomplete(i18n.T("an object in the list has no key", "у объекта в списке нет ключа"))
+		}
+		if _, dup := seenKeys[obj.Key]; dup {
+			return nil, pager.Incomplete(i18n.Tf("S3 list returned duplicate object key %q", "список S3 вернул повторный ключ объекта %q", obj.Key))
+		}
+		seenKeys[obj.Key] = struct{}{}
 		out = append(out, Object{Key: obj.Key, Size: obj.Size, LastModified: obj.LastModified.Format(time.RFC3339)})
 		if len(out) >= maxKeys {
 			break
 		}
+	}
+	if gErr := guard.getErr(); gErr != nil {
+		return nil, gErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -164,7 +468,12 @@ func (e *TooLargeError) Error() string {
 // the limit: an object can be up to 5 TB (docs, Object Storage limits).
 func (c *Client) GetObject(ctx context.Context, bucket, key string, limit int64) ([]byte, error) {
 	ctx = httpretry.Operation(ctx)
-	obj, err := c.mc.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
+	opCtx, guard, cancel := withS3OpGuard(ctx, s3OpOther, bucket)
+	defer cancel()
+	obj, err := c.mc.GetObject(opCtx, bucket, key, minio.GetObjectOptions{})
+	if gErr := guard.getErr(); gErr != nil {
+		return nil, gErr
+	}
 	if err != nil {
 		return nil, notFound(fmt.Errorf(i18n.T("get object: %w", "чтение объекта: %w"), err), bucket, key)
 	}
@@ -173,6 +482,9 @@ func (c *Client) GetObject(ctx context.Context, bucket, key string, limit int64)
 	if limit > 0 {
 		// The size from the answer's headers, before any body is read.
 		st, serr := obj.Stat()
+		if gErr := guard.getErr(); gErr != nil {
+			return nil, gErr
+		}
 		var ce *clierrors.CLIError
 		if serr != nil {
 			if e := notFound(serr, bucket, key); errors.As(e, &ce) {
@@ -184,6 +496,9 @@ func (c *Client) GetObject(ctx context.Context, bucket, key string, limit int64)
 		r = io.LimitReader(obj, limit+1)
 	}
 	data, err := io.ReadAll(r)
+	if gErr := guard.getErr(); gErr != nil {
+		return nil, gErr
+	}
 	if err != nil {
 		return nil, notFound(fmt.Errorf(i18n.T("read object %s/%s: %w", "чтение объекта %s/%s: %w"), bucket, key, err), bucket, key)
 	}

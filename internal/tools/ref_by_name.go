@@ -78,6 +78,9 @@ func securityGroupRef(ctx context.Context, eng *engine.Engine, ref string) (stri
 	}
 	sgs, err := eng.Cloud.ListSecurityGroups(ctx, eng.Config.ProjectID)
 	if err != nil {
+		if clierrors.Reason(err) == clierrors.CodeAPIError {
+			return "", err
+		}
 		// As the value was before D57: the handler's.
 		return ref, nil
 	}

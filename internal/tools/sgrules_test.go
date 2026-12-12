@@ -238,7 +238,7 @@ type openPortsCloud struct {
 
 func (c *openPortsCloud) AddSecurityGroupRule(_ context.Context, _, _ string, r provision.SGRule) (*provision.SGRule, error) {
 	c.added = append(c.added, r)
-	return &provision.SGRule{ID: "r-new"}, nil
+	return &provision.SGRule{ID: "r-new", State: "created"}, nil
 }
 
 func TestOpenPorts_ProtocolEnumAndPerProtocolSkip(t *testing.T) {

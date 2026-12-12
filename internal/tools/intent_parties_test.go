@@ -107,7 +107,7 @@ func (c *partiesCloud) AddSecurityGroupRule(ctx context.Context, sgID, _ string,
 	if err := c.write(ctx, sgID); err != nil {
 		return nil, err
 	}
-	return &provision.SGRule{ID: faultID(0x61)}, nil
+	return &provision.SGRule{ID: faultID(0x61), State: "created"}, nil
 }
 
 // The name a call resolved moved to another VM or group: the same

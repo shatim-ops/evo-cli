@@ -36,6 +36,14 @@ const (
 	liveName = "live-thing"
 )
 
+func s3RequestBucket(r *http.Request) string {
+	if b, ok := strings.CutSuffix(r.URL.Host, ".s3.cloud.ru"); ok && b != "" {
+		return b
+	}
+	bucket, _, _ := strings.Cut(strings.Trim(r.URL.Path, "/"), "/")
+	return bucket
+}
+
 func goneWorld(w http.ResponseWriter, r *http.Request) bool {
 	where := r.URL.Path + "?" + r.URL.RawQuery
 	gone := strings.Contains(where, goneID) || strings.Contains(where, goneName)
@@ -43,14 +51,18 @@ func goneWorld(w http.ResponseWriter, r *http.Request) bool {
 		// Object Storage: a bucket that is not there is 404; a key that is
 		// not there is not listed.
 		w.Header().Set("Content-Type", "application/xml")
-		if bucket, _, _ := strings.Cut(strings.Trim(r.URL.Path, "/"), "/"); strings.Contains(bucket, goneName) {
+		bucket := s3RequestBucket(r)
+		if strings.Contains(bucket, goneName) {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchBucket</Code><Message>not found</Message></Error>`)
 			return true
 		}
 		if r.Method == http.MethodGet {
+			if bucket == "" {
+				bucket = liveName
+			}
 			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`+
-				`<Name>`+liveName+`</Name><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`)
+				`<Name>`+bucket+`</Name><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`)
 			return true
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -315,8 +327,13 @@ func TestAlreadyDeleted_Answer(t *testing.T) {
 func liveWorld(w http.ResponseWriter, r *http.Request) bool {
 	if r.URL.Host == "s3.cloud.ru" || strings.HasSuffix(r.URL.Host, ".s3.cloud.ru") {
 		w.Header().Set("Content-Type", "application/xml")
+		bucket := s3RequestBucket(r)
+		if bucket == "" {
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Buckets></Buckets></ListAllMyBucketsResult>`)
+			return true
+		}
 		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`+
-			`<Name>`+liveName+`</Name><KeyCount>1</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated>`+
+			`<Name>`+bucket+`</Name><KeyCount>1</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated>`+
 			`<Contents><Key>`+liveName+`</Key><Size>1</Size></Contents></ListBucketResult>`)
 		return true
 	}

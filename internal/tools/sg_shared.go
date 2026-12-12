@@ -27,11 +27,18 @@ const allowInternetArg = "allow_internet_on_shared_group"
 const allowInternetDesc = "true to open to the whole internet on a shared group: the person decides, not the model."
 
 // sgGroupUse reads who a rule of group acts on: the interfaces of the
-// project that are in it. A list that cannot be read is said as such, and
-// the group is judged on the careful side (sgrules.Use).
-func sgGroupUse(ctx context.Context, eng *engine.Engine, group *provision.SecurityGroup) sgrules.GroupUse {
+// project that are in it. An incomplete, truncated, or malformed list fails
+// closed so pre-write checks never act on a partial inventory; other read
+// failures leave the group judged on the careful side (sgrules.Use).
+func sgGroupUse(ctx context.Context, eng *engine.Engine, group *provision.SecurityGroup) (sgrules.GroupUse, error) {
 	interfaces, err := eng.Cloud.ListInterfaces(ctx, eng.Config.ProjectID)
-	return sgrules.Use(group, interfaces, err == nil)
+	if err != nil {
+		if provision.IsIncompleteList(err) {
+			return sgrules.GroupUse{}, err
+		}
+		return sgrules.Use(group, nil, false), nil
+	}
+	return sgrules.Use(group, interfaces, true), nil
 }
 
 // sgUseFields puts the use of the group into a preview: whether it is

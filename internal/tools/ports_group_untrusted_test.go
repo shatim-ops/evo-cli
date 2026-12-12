@@ -25,7 +25,8 @@ func TestPorts_GroupNameOfTheCloudMarked(t *testing.T) {
 	// Every list answers one item that is both the group and a rule of
 	// it, 443/tcp from anywhere: close_ports has a rule to close.
 	item := map[string]any{"id": "00000000-0000-4000-8000-0000000000f1", "name": hostileName, "status": "RUNNING", "state": "running",
-		"direction": "ingress", "ether_type": "IPv4", "ip_protocol": "tcp", "port_range": "443:443", "remote_ip_prefix": "0.0.0.0/0"}
+		"direction": "ingress", "ether_type": "IPv4", "ip_protocol": "tcp", "port_range": "443:443", "remote_ip_prefix": "0.0.0.0/0",
+		"security_groups": []any{}}
 	api := &oddAPI{status: http.StatusOK, body: hostileBody(map[string]any{"items": []any{item}})}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
 	cloud.SetToken("t")

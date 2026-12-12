@@ -8,12 +8,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -118,14 +119,17 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 	// the name is the call's own. A catalogue image of the same name is not
 	// the project's and takes no name of it.
 	list := func(ctx context.Context) ([]map[string]any, error) {
-		images, err := eng.Cloud.ListImagesInProject(ctx, req.ProjectID)
-		listed := make([]map[string]any, 0, len(images))
-		for _, im := range images {
-			if strings.EqualFold(im.Type, provision.ImageTypePrivate) {
+		imgs, err := eng.Cloud.ListImagesInProject(provision.WithCompleteList(ctx), req.ProjectID)
+		listed := make([]map[string]any, 0, len(imgs))
+		for _, im := range imgs {
+			if im == nil {
+				return nil, pager.Incomplete(i18n.T("an image in the list is null", "элемент списка образов пуст"))
+			}
+			if images.IsProjectPrivate(im) {
 				listed = append(listed, map[string]any{"id": im.ID, "name": im.Name, "status": im.Status})
 			}
 		}
-		return listed, err
+		return namedResources(listed, err)
 	}
 	if ans, refused := nameFree(ctx, list, i18n.T("image", "образ"), name, "image_list type=private"); refused {
 		return answered(ans, true), nil

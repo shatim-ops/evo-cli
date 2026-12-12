@@ -513,7 +513,7 @@ func (c *diskCloud) state() string {
 }
 func (c *diskCloud) ListDisks(context.Context, string) ([]map[string]any, error) {
 	c.lists++
-	return []map[string]any{{"id": "00000000-0000-4000-8000-0000000000d0", "state": "available"}, {"id": c.made(), "state": c.state()}}, nil
+	return []map[string]any{{"id": "00000000-0000-4000-8000-0000000000d0", "name": "other", "state": "available"}, {"id": c.made(), "name": "made", "state": c.state()}}, nil
 }
 func (c *diskCloud) AttachDisk(context.Context, string, string, string) (map[string]any, error) {
 	if c.attachErr != nil {

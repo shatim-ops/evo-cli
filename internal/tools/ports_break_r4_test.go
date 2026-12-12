@@ -30,6 +30,8 @@ func TestBreakR4_R4_19_DuplicateOpenPortOnce(t *testing.T) {
 			_, _ = w.Write([]byte(`{"id":"00000000-0000-4000-8000-0000000000c1","direction":"ingress","port_range":"22:22"}`))
 		case strings.Contains(r.URL.Path, "/rules"):
 			_, _ = w.Write([]byte(`{"items":[],"total":0}`))
+		case r.URL.Path == "/api/v1/interfaces":
+			_, _ = w.Write([]byte(`{"items":[],"total":0}`))
 		default:
 			_, _ = w.Write([]byte(`{"items":[{"id":"00000000-0000-4000-8000-0000000000b1","name":"web"}],"total":1}`))
 		}

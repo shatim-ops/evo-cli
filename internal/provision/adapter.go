@@ -204,7 +204,7 @@ func (a *CloudRuAdapter) ListImages(ctx context.Context, filter ...ImageFilter) 
 	}
 	complete, _ := ctx.Value(imageSelectionKey{}).(bool)
 	shape := listCompatible
-	if complete {
+	if complete || completeListRequested(ctx) {
 		shape = listComplete
 	}
 	items, err := listPages[Image](a, ctx, "/api/v1/images", q, true, shape)
@@ -224,7 +224,7 @@ func (a *CloudRuAdapter) ListImagesInProject(ctx context.Context, projectID stri
 	}
 	complete, _ := ctx.Value(imageSelectionKey{}).(bool)
 	shape := listCompatible
-	if complete {
+	if complete || completeListRequested(ctx) {
 		shape = listComplete
 	}
 	items, err := listPages[Image](a, ctx, "/api/v1/images", url.Values{"project_id": {projectID}}, true, shape)

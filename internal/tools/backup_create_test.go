@@ -393,7 +393,7 @@ func TestBackupCreate_SourceOfAnotherProject(t *testing.T) {
 // is not this one's (mutation M2); the description goes into the POST and
 // the preview alike (mutation M7).
 func TestBackupCreate_PreviewStateTypeAndOnlyItsOwn(t *testing.T) {
-	other := `{"id":"o1","name":"before-change","state":"created","created_at":"2026-01-01T00:00:00Z","resource":{"resource_id":"someone-else","resource_type":"disk"}}`
+	other := `{"id":"o1","name":"before-change","state":"created","created_at":"2026-01-01T00:00:00Z","resource":{"resource_id":"` + bcDisk + `","resource_type":"disk"}}`
 	w := &createWorld{kept: []string{other}, readyAfter: 1}
 	m, text, _ := callNamed(t, createRegistry(t, w), "backup_create", map[string]any{"vm_id": bcVM, "name": "before-change", "description": "pre-upgrade"})
 	will, _ := m["will_create"].(map[string]any)

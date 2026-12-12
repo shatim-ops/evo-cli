@@ -549,12 +549,15 @@ func consentDiskAnswer(fields string) func(r *http.Request) *http.Response {
 
 // consentRulesAnswer answers the rules of every security group with items.
 func consentRulesAnswer(items string) func(r *http.Request) *http.Response {
+	var parsed []json.RawMessage
+	_ = json.Unmarshal([]byte("["+items+"]"), &parsed)
+	body := fmt.Sprintf(`{"items":[%s],"total":%d}`, items, len(parsed))
 	return func(r *http.Request) *http.Response {
 		if r.Method != http.MethodGet || r.URL.Host != "compute.api.cloud.ru" ||
 			!strings.HasPrefix(r.URL.Path, "/api/v1/security-groups/") || !strings.Contains(r.URL.Path, "/rules") {
 			return nil
 		}
-		return consentJSON(http.StatusOK, `{"items":[`+items+`]}`)
+		return consentJSON(http.StatusOK, body)
 	}
 }
 

@@ -7,6 +7,8 @@ package tools
 import (
 	"context"
 	"fmt"
+	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
@@ -63,6 +65,129 @@ type portRuleChange struct {
 	Port int    `json:"port"`
 }
 
+func sgRuleStateError(groupName, state string) error {
+	return clierrors.New(clierrors.CodeAPIError,
+		i18n.Tf("the new rule of security group %s is in state %s after the create",
+			"новое правило группы безопасности %s после создания в состоянии %s", quoteCloud(groupName), quoteCloud(state)),
+		i18n.T("Check the group's rules with list_security_groups (rules=true).",
+			"Проверьте правила группы через list_security_groups (rules=true)."))
+}
+
+func sgRuleMatchesExpected(r *provision.SGRule, port int, proto, cidr string) bool {
+	if r == nil || r.RemoteSecurityGroup != nil {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(r.Direction), "ingress") {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(r.IPProtocol), proto) {
+		return false
+	}
+	if strings.TrimSpace(r.PortRange) != fmt.Sprintf("%d:%d", port, port) {
+		return false
+	}
+	return sgRuleSameCIDR(r.RemoteIPPrefix, cidr)
+}
+
+func sgRuleSameCIDR(got, want string) bool {
+	got = strings.TrimSpace(got)
+	want = strings.TrimSpace(want)
+	if got == "" {
+		return want == sgrules.Anywhere
+	}
+	if got == want {
+		return true
+	}
+	gp, gerr := netip.ParsePrefix(got)
+	wp, werr := netip.ParsePrefix(want)
+	if gerr == nil && werr == nil {
+		return gp.Masked() == wp.Masked()
+	}
+	return false
+}
+
+// confirmCreatedPortRules waits for rules returned in a non-terminal or empty
+// state to reach "created" or fail, reading the same group's rules completely
+// and checking both canonical ID uniqueness and rule parameters.
+func (s *Registry) confirmCreatedPortRules(ctx context.Context, eng *engine.Engine, group *provision.SecurityGroup, proto, cidr string, pending []portRuleChange) (confirmed []portRuleChange, failed map[int]error, unresolved []portRuleChange, conflicted bool) {
+	if len(pending) == 0 {
+		return nil, nil, nil, false
+	}
+	idCounts := make(map[string]int, len(pending))
+	for _, p := range pending {
+		idCounts[strings.ToLower(strings.TrimSpace(p.ID))]++
+	}
+	remaining := make(map[string]portRuleChange, len(pending))
+	for _, p := range pending {
+		key := strings.ToLower(strings.TrimSpace(p.ID))
+		if idCounts[key] > 1 {
+			conflicted = true
+			continue
+		}
+		remaining[key] = p
+	}
+	confirmedByID := make(map[string]portRuleChange, len(remaining))
+	failedByPort := make(map[int]error)
+	const doneState, waitingState = "done", "creating"
+	if len(remaining) > 0 {
+		_, _, _, _, _ = waitState(ctx, eng, sgRuleMadeTimeout,
+			func(ctx context.Context) (string, bool, error) {
+				rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, group.ID)
+				if err != nil {
+					return "", false, nil
+				}
+				byID := make(map[string]*provision.SGRule, len(rules))
+				for _, r := range rules {
+					if r != nil && r.ID != "" {
+						byID[strings.ToLower(strings.TrimSpace(r.ID))] = r
+					}
+				}
+				for key, p := range remaining {
+					r, ok := byID[key]
+					if !ok {
+						continue
+					}
+					if !sgRuleMatchesExpected(r, p.Port, proto, cidr) {
+						conflicted = true
+						delete(remaining, key)
+						continue
+					}
+					st := firstNonEmptyStr(strings.TrimSpace(r.State), "created")
+					switch {
+					case st == "created":
+						confirmedByID[key] = p
+						delete(remaining, key)
+					case sgRuleFailed(st) || engine.DeletingState(st):
+						failedByPort[p.Port] = sgRuleStateError(group.Name, st)
+						delete(remaining, key)
+					}
+				}
+				if len(remaining) == 0 {
+					return doneState, true, nil
+				}
+				return waitingState, true, nil
+			},
+			func(string) string {
+				return i18n.T("waiting for new security group rules to be created…", "жду создания новых правил группы безопасности…")
+			},
+			func(st string) (bool, error) { return st == doneState, nil })
+	}
+
+	for _, p := range pending {
+		key := strings.ToLower(strings.TrimSpace(p.ID))
+		if idCounts[key] > 1 {
+			unresolved = append(unresolved, p)
+			continue
+		}
+		if c, ok := confirmedByID[key]; ok {
+			confirmed = append(confirmed, c)
+		} else if _, isFailed := failedByPort[p.Port]; !isFailed {
+			unresolved = append(unresolved, p)
+		}
+	}
+	return confirmed, failedByPort, unresolved, conflicted
+}
+
 // A successful DELETE can leave the rule in "deleting". Verify all
 // accepted requests with one complete read of the group.
 func deletedPortRules(ctx context.Context, eng *engine.Engine, groupID string, accepted []portRuleChange) []portRuleChange {
@@ -79,10 +204,10 @@ func deletedPortRules(ctx context.Context, eng *engine.Engine, groupID string, a
 		if rule == nil || rule.ID == "" {
 			return deleted
 		}
-		present[rule.ID] = true
+		present[strings.ToLower(rule.ID)] = true
 	}
 	for _, rule := range accepted {
-		if !present[rule.ID] {
+		if !present[strings.ToLower(rule.ID)] {
 			deleted = append(deleted, rule)
 		}
 	}
@@ -151,7 +276,7 @@ func (s *Registry) planSGRuleDelete(ctx context.Context, args map[string]any) (*
 	if err != nil {
 		return nil, err
 	}
-	rules, err := eng.Cloud.ListSecurityGroupRules(ctx, group.ID)
+	rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, group.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +332,11 @@ func (s *Registry) planSGRuleDelete(ctx context.Context, args map[string]any) (*
 	}
 	p.Preview["rule"] = sgRuleFields(rule)
 	p.Preview["security_group"] = map[string]any{"id": group.ID, "name": group.Name, "default": group.Default}
-	sgUseFields(p.Preview, sgGroupUse(ctx, eng, group))
+	use, err := sgGroupUse(ctx, eng, group)
+	if err != nil {
+		return nil, err
+	}
+	sgUseFields(p.Preview, use)
 	if cutsSSH {
 		p.Preview["cuts_ssh"] = true
 	}
@@ -310,7 +439,7 @@ func sgRuleElsewhere(ctx context.Context, eng *engine.Engine, notIn, ruleID stri
 		if g == nil || g.ID == notIn {
 			continue
 		}
-		rules, err := eng.Cloud.ListSecurityGroupRules(ctx, g.ID)
+		rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, g.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -348,7 +477,7 @@ func folderDeploymentInGroup(stateDir, groupID string) bool {
 func (s *Registry) sgRuleDeleted(ctx context.Context, eng *engine.Engine, group *provision.SecurityGroup, ruleID string) (string, bool) {
 	last, timedOut, atLimit, reads, err := waitState(ctx, eng, sgRuleGoneTimeout,
 		func(ctx context.Context) (string, bool, error) {
-			rules, err := eng.Cloud.ListSecurityGroupRules(ctx, group.ID)
+			rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, group.ID)
 			if err != nil {
 				return "", false, nil
 			}

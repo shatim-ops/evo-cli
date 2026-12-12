@@ -182,6 +182,12 @@ func Named(what string, err error) error {
 // them by it.
 var errIncomplete = stderrors.New("the list is not complete")
 
+// IsIncomplete reports whether err came from an incomplete or broken page
+// sequence produced by this package.
+func IsIncomplete(err error) bool {
+	return stderrors.Is(err, errIncomplete)
+}
+
 // Incomplete is the error of a list read only in part: API_ERROR, as
 // billing answered a broken page sequence before (QA-2).
 func Incomplete(why string) *clierrors.CLIError {
