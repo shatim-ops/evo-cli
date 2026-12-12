@@ -2266,6 +2266,25 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	if err != nil {
 		return nil, err
 	}
+	// The repeat of a call its budget cut (D69) finishes that VM: the
+	// question names it, as the call adopts it (creatingVM).
+	actx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
+	rec, vm, err := creatingVM(actx, eng, stringArg(args, "name"), false)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	// Any other VM with the name is refused before building the preview and
+	// calling price-calculation (D73): before, the create went out after
+	// consent and Cloud.ru answered 409.
+	if vm == nil {
+		lctx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
+		ans, refused := vmNameFree(lctx, eng, stringArg(args, "name"), func(string) bool { return false })
+		cancel()
+		if refused {
+			return answered(ans, true), nil
+		}
+	}
 	preview := provisionPreview(eng.Config, zone, args)
 	if preview, err = s.completePreview(ctx, eng, preview); err != nil {
 		if engine.IsNoSubnet(err) {
@@ -2291,24 +2310,6 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 			"provision создаёт платную ВМ (и публичный floating IP, если не задано no_public_ip=true). В preview — ВМ и её цена в месяц."),
 		"will_create": will,
 		"preview":     preview,
-	}
-	// The repeat of a call its budget cut (D69) finishes that VM: the
-	// question names it, as the call adopts it (creatingVM).
-	actx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
-	rec, vm, err := creatingVM(actx, eng, stringArg(args, "name"), false)
-	cancel()
-	if err != nil {
-		return nil, err
-	}
-	// Any other VM with the name is refused now (D73): before, the create
-	// went out after consent and Cloud.ru answered 409.
-	if vm == nil {
-		lctx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
-		ans, refused := vmNameFree(lctx, eng, stringArg(args, "name"), func(string) bool { return false })
-		cancel()
-		if refused {
-			return answered(ans, true), nil
-		}
 	}
 	if vm != nil {
 		status := provisionStatus(vm.Status)

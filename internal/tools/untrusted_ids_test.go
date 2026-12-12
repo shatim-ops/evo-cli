@@ -487,7 +487,7 @@ func TestProvision_RepeatEmptyAndNonEmptyStatus(t *testing.T) {
 				i18n.SetLang(lang)
 				var writeCalls []string
 				fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
-					if r.Method == http.MethodPost && !strings.Contains(r.URL.Host, "price") && !strings.Contains(r.URL.Path, "price") && !strings.Contains(r.URL.Host, "calculators") {
+					if r.Method == http.MethodPost {
 						writeCalls = append(writeCalls, r.Method+" "+r.URL.Host+r.URL.Path)
 					}
 					w.Header().Set("Content-Type", "application/json")

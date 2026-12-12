@@ -38,3 +38,53 @@ func TestJSONError_NoHintOmitted(t *testing.T) {
 		t.Errorf("got %q, want %q", stderr.String(), want)
 	}
 }
+
+func TestJSONError_SplitsUntrustedAcrossErrorAndDetails(t *testing.T) {
+	t.Run("message_hint_and_detail_field", func(t *testing.T) {
+		var stderr bytes.Buffer
+		p := NewWithWriters(&bytes.Buffer{}, &stderr, ModeJSON, false)
+		orig := map[string]any{
+			"existing_id": "18181818-1818-4181-8181-181818181818",
+			"_untrusted":  []any{"error", "hint", "existing_id", "nonexistent_key"},
+		}
+		if err := p.JSONError(1, "USAGE", `a disk named "qa-disk-dup" already exists`, "Use the existing one.", orig); err != nil {
+			t.Fatal(err)
+		}
+		want := `{"error":{"code":1,"reason":"USAGE","message":"a disk named \"qa-disk-dup\" already exists","hint":"Use the existing one.","details":{"_untrusted":["existing_id"],"existing_id":"18181818-1818-4181-8181-181818181818"},"_untrusted":["message","hint"]}}` + "\n"
+		if stderr.String() != want {
+			t.Errorf("got  %s\nwant %s", stderr.String(), want)
+		}
+		// Input map must not be mutated.
+		if got, _ := orig["_untrusted"].([]any); len(got) != 4 {
+			t.Errorf("input details map was mutated: %v", orig)
+		}
+	})
+
+	t.Run("only_error_omits_empty_details", func(t *testing.T) {
+		var stderr bytes.Buffer
+		p := NewWithWriters(&bytes.Buffer{}, &stderr, ModeJSON, false)
+		if err := p.JSONError(5, "API_ERROR", "HTTP 500", "", map[string]any{"_untrusted": []string{"error", "hint"}}); err != nil {
+			t.Fatal(err)
+		}
+		want := `{"error":{"code":5,"reason":"API_ERROR","message":"HTTP 500","_untrusted":["message"]}}` + "\n"
+		if stderr.String() != want {
+			t.Errorf("got  %s\nwant %s", stderr.String(), want)
+		}
+	})
+
+	t.Run("trusted_details_without_nested_untrusted", func(t *testing.T) {
+		var stderr bytes.Buffer
+		p := NewWithWriters(&bytes.Buffer{}, &stderr, ModeJSON, false)
+		if err := p.JSONError(2, "AUTH_FAILED", "403 forbidden", "", map[string]any{
+			"access_denied": true,
+			"http_status":   403,
+			"_untrusted":    []string{"error"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want := `{"error":{"code":2,"reason":"AUTH_FAILED","message":"403 forbidden","details":{"access_denied":true,"http_status":403},"_untrusted":["message"]}}` + "\n"
+		if stderr.String() != want {
+			t.Errorf("got  %s\nwant %s", stderr.String(), want)
+		}
+	})
+}

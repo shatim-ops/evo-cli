@@ -1136,6 +1136,7 @@ func TestVMCreate_RepeatEmptyAndNonEmptyStatus(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := withParityWorld(t)
+			priceCalls := 0
 			base := toolEngine
 			toolEngine = func(o map[string]any) (*engine.Engine, error) {
 				e, err := base(o)
@@ -1145,6 +1146,7 @@ func TestVMCreate_RepeatEmptyAndNonEmptyStatus(t *testing.T) {
 				e.Cloud = repeatVMCloud{
 					parityCloud: parityCloud{},
 					vm:          &provision.VM{ID: vmID, Name: vmName, Status: tc.status},
+					priceCalls:  &priceCalls,
 				}
 				return e, nil
 			}
@@ -1154,6 +1156,9 @@ func TestVMCreate_RepeatEmptyAndNonEmptyStatus(t *testing.T) {
 			code, out, errOut := runCLI(t, "", "vm", "create", vmName, "--no-public-ip", "--json")
 			if writes := w.rt.takeWrites(); len(writes) > 0 {
 				t.Fatalf("vm create repeat performed writes: %v", writes)
+			}
+			if priceCalls != 0 {
+				t.Fatalf("vm create repeat called PriceCalculation %d times, want 0", priceCalls)
 			}
 			if code != clerrors.ExitGeneral || out != "" {
 				t.Fatalf("exit=%d out=%q err=%s", code, out, errOut)
@@ -1166,6 +1171,18 @@ func TestVMCreate_RepeatEmptyAndNonEmptyStatus(t *testing.T) {
 			if errObj["reason"] != clerrors.CodeUsage {
 				t.Fatalf("reason=%v err=%s", errObj["reason"], errOut)
 			}
+			errUntrusted := untrustedList(errObj["_untrusted"])
+			if !slices.Contains(errUntrusted, "message") {
+				t.Errorf("error._untrusted %v lacks \"message\" (%s)", errUntrusted, errOut)
+			}
+			if hint, _ := errObj["hint"].(string); hint != "" && !slices.Contains(errUntrusted, "hint") {
+				t.Errorf("error._untrusted %v lacks \"hint\" (%s)", errUntrusted, errOut)
+			}
+			for _, k := range errUntrusted {
+				if _, exists := errObj[k]; !exists {
+					t.Errorf("error._untrusted names absent key %q (%s)", k, errOut)
+				}
+			}
 			details, _ := errObj["details"].(map[string]any)
 			if details["existing_id"] != vmID {
 				t.Fatalf("details.existing_id=%v want %q (%s)", details["existing_id"], vmID, errOut)
@@ -1173,6 +1190,11 @@ func TestVMCreate_RepeatEmptyAndNonEmptyStatus(t *testing.T) {
 			u := untrustedList(details["_untrusted"])
 			if !slices.Contains(u, "existing_id") {
 				t.Errorf("details._untrusted %v lacks existing_id (%s)", u, errOut)
+			}
+			for _, k := range u {
+				if _, exists := details[k]; !exists {
+					t.Errorf("details._untrusted names absent key %q (%s)", k, errOut)
+				}
 			}
 			if slices.Contains(u, "status") {
 				t.Errorf("details._untrusted %v must not mark status (%s)", u, errOut)
@@ -1192,11 +1214,116 @@ func TestVMCreate_RepeatEmptyAndNonEmptyStatus(t *testing.T) {
 	}
 }
 
+// TestDuplicateDiskCreate_JSONErrorUntrustedContract verifies that `evo disk
+// create <dup> --size-gb 10 --json` marks message and hint on the top-level
+// error object (error._untrusted), keeps only present keys (existing_id) in
+// error.details._untrusted, and performs zero POST requests.
+func TestDuplicateDiskCreate_JSONErrorUntrustedContract(t *testing.T) {
+	const (
+		diskID   = "18181818-1818-4181-8181-181818181818"
+		diskName = "qa-disk-dup"
+	)
+	w := withParityWorld(t)
+	priceCalls := 0
+	base := toolEngine
+	toolEngine = func(o map[string]any) (*engine.Engine, error) {
+		e, err := base(o)
+		if err != nil {
+			return nil, err
+		}
+		e.Cloud = repeatDiskCloud{
+			parityCloud: parityCloud{},
+			disk:        map[string]any{"id": diskID, "name": diskName, "state": ""},
+			priceCalls:  &priceCalls,
+		}
+		return e, nil
+	}
+	t.Cleanup(func() { toolEngine = base })
+
+	w.rt.takeWrites()
+	code, out, errOut := runCLI(t, "", "disk", "create", diskName, "--size-gb", "10", "--json")
+	if writes := w.rt.takeWrites(); len(writes) > 0 {
+		t.Fatalf("disk create repeat performed writes: %v", writes)
+	}
+	if priceCalls != 0 {
+		t.Fatalf("disk create repeat called PriceCalculation %d times, want 0", priceCalls)
+	}
+	if code != clerrors.ExitGeneral || out != "" {
+		t.Fatalf("exit=%d out=%q err=%s", code, out, errOut)
+	}
+	env := decodeObject(t, strings.TrimSpace(errOut))
+	errObj, ok := env["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing top-level error object: %s", errOut)
+	}
+	if errObj["reason"] != clerrors.CodeUsage {
+		t.Fatalf("reason=%v err=%s", errObj["reason"], errOut)
+	}
+	errUntrusted := untrustedList(errObj["_untrusted"])
+	for _, want := range []string{"message", "hint"} {
+		if !slices.Contains(errUntrusted, want) {
+			t.Errorf("error._untrusted %v lacks %q (%s)", errUntrusted, want, errOut)
+		}
+	}
+	for _, k := range errUntrusted {
+		if _, exists := errObj[k]; !exists {
+			t.Errorf("error._untrusted names absent key %q (%s)", k, errOut)
+		}
+	}
+	details, _ := errObj["details"].(map[string]any)
+	if details["existing_id"] != diskID {
+		t.Fatalf("details.existing_id=%v want %q (%s)", details["existing_id"], diskID, errOut)
+	}
+	detailUntrusted := untrustedList(details["_untrusted"])
+	if !slices.Contains(detailUntrusted, "existing_id") {
+		t.Errorf("details._untrusted %v lacks existing_id (%s)", detailUntrusted, errOut)
+	}
+	for _, forbidden := range []string{"error", "hint"} {
+		if slices.Contains(detailUntrusted, forbidden) {
+			t.Errorf("details._untrusted %v must not reference absent key %q (%s)", detailUntrusted, forbidden, errOut)
+		}
+	}
+	for _, k := range detailUntrusted {
+		if _, exists := details[k]; !exists {
+			t.Errorf("details._untrusted names absent key %q (%s)", k, errOut)
+		}
+	}
+	msg, _ := errObj["message"].(string)
+	if !strings.Contains(msg, diskName) || !strings.Contains(msg, `(id "`+diskID+`")`) || strings.Contains(strings.ToLower(msg), "unknown") {
+		t.Errorf("unexpected duplicate disk message %q", msg)
+	}
+}
+
 type repeatVMCloud struct {
 	parityCloud
-	vm *provision.VM
+	vm         *provision.VM
+	priceCalls *int
 }
 
 func (c repeatVMCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
 	return []*provision.VM{c.vm}, nil
+}
+
+func (c repeatVMCloud) PriceCalculation(ctx context.Context, projectID string, req provision.PriceCalculationRequest) (*provision.PriceCalculation, error) {
+	if c.priceCalls != nil {
+		*c.priceCalls++
+	}
+	return c.parityCloud.PriceCalculation(ctx, projectID, req)
+}
+
+type repeatDiskCloud struct {
+	parityCloud
+	disk       map[string]any
+	priceCalls *int
+}
+
+func (c repeatDiskCloud) ListDisks(context.Context, string) ([]map[string]any, error) {
+	return []map[string]any{c.disk}, nil
+}
+
+func (c repeatDiskCloud) PriceCalculation(ctx context.Context, projectID string, req provision.PriceCalculationRequest) (*provision.PriceCalculation, error) {
+	if c.priceCalls != nil {
+		*c.priceCalls++
+	}
+	return c.parityCloud.PriceCalculation(ctx, projectID, req)
 }
