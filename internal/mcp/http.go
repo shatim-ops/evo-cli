@@ -188,6 +188,7 @@ func (h *HTTPHandler) serveMCP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unknown session", http.StatusNotFound)
 			return
 		}
+		h.srv.reg.DropConsentSession("mcp:http:" + id)
 		// The client is done with the session: nobody awaits its calls.
 		h.srv.inflight.cancelScope(id, errSessionDeleted)
 		h.srv.reg.ForgetClientPreviewSigs("http:" + id)
@@ -328,6 +329,7 @@ func (h *HTTPHandler) post(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	if scope != "" {
 		ctx = tools.WithClientScope(ctx, "http:"+scope)
+		ctx = tools.WithConsentSession(ctx, "mcp:http:"+scope)
 	} else {
 		ctx = tools.WithClientScope(ctx, "http:stateless:"+crand.Text())
 	}
@@ -514,6 +516,11 @@ func (h *HTTPHandler) dispatch(ctx context.Context, scope string, req *rpcReques
 			done()
 		}()
 	}
+	if scope == "" {
+		// Stateless HTTP calls carry no session across requests and must not
+		// share preview consent across calls or batches.
+		ctx = tools.WithStatelessConsentSession(ctx, "mcp:http-stateless")
+	}
 	start := time.Now()
 	resp = h.srv.handle(ctx, scope, req)
 	if h.opts.Logger != nil {
@@ -590,6 +597,7 @@ func (h *HTTPHandler) newSession() string {
 		for k, seen := range h.sessions {
 			if now.Sub(seen.lastUsed) > httpSessionTTL {
 				delete(h.sessions, k)
+				h.srv.reg.DropConsentSession("mcp:http:" + k)
 			}
 		}
 		// Still full: forget the stalest one; its client re-initializes.
@@ -602,6 +610,7 @@ func (h *HTTPHandler) newSession() string {
 				}
 			}
 			delete(h.sessions, oldest)
+			h.srv.reg.DropConsentSession("mcp:http:" + oldest)
 		}
 	}
 	h.sessions[id] = &httpSession{lastUsed: now}

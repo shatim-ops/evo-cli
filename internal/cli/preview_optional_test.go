@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -169,6 +170,11 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 			return text, writes
 		}
 		preview, _ := call(false)
+		if slices.Contains(set, "preview_id") {
+			if pid, _ := parseObject(preview)["preview_id"].(string); pid != "" {
+				full["preview_id"] = pid
+			}
+		}
 		answer, writes := call(true)
 		if len(writes) == 0 {
 			bad = append(bad, fmt.Sprintf("%s: the call with every optional argument writes nothing — a value of optionalArgs, or a line of optionalLeftOut: %s", c.tool.Name, clipLine(answer)))

@@ -355,6 +355,15 @@ func runJSONCase(t *testing.T, c jsonCase, w parityWorld, fake *jsonFake) jsonRu
 	flagJSON, flagDryRun, flagYes = false, false, false
 	tl, _ := newRegistry().Lookup(c.tool.Name)
 	r.text, r.isErr = tl.Handler(context.Background(), args)
+	if (c.tool.Name == "k8s_upgrade" || c.tool.Name == "k8s_nodepool_upgrade") && parseObject(r.text)["status"] == "confirmation_required" {
+		if len(takeWrites()) != 0 {
+			t.Fatalf("%s: first confirmed=true without preview wrote to the cloud", c.tool.Name)
+		}
+		if pid, _ := parseObject(r.text)["preview_id"].(string); pid != "" {
+			args["preview_id"] = pid
+		}
+		r.text, r.isErr = tl.Handler(context.Background(), args)
+	}
 	r.toolWrites = takeWrites()
 	done()
 	// What the command or the tool recorded (deploy writes the state) is
@@ -373,10 +382,12 @@ func runJSONCase(t *testing.T, c jsonCase, w parityWorld, fake *jsonFake) jsonRu
 // literally. The TTL of the token is not masked: the world's clock is stopped
 // (stoppedClock).
 var (
-	planID   = regexp.MustCompile(`plan-[0-9a-f]{12,}`)
-	stamp    = regexp.MustCompile(`\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)`)
-	planName = regexp.MustCompile(`-\d{8}-\d{4}\b`)
-	latency  = regexp.MustCompile(`reachable \(\d+(\.\d)?m?s\)`)
+	planID        = regexp.MustCompile(`plan-[0-9a-f]{12,}`)
+	previewIDJSON = regexp.MustCompile(`("preview_id":\s*")([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(")`)
+	previewIDText = regexp.MustCompile(`(preview_id:\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b`)
+	stamp         = regexp.MustCompile(`\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)`)
+	planName      = regexp.MustCompile(`-\d{8}-\d{4}\b`)
+	latency       = regexp.MustCompile(`reachable \(\d+(\.\d)?m?s\)`)
 	// failedReads: the reads of a wait that ended at its limit — how many
 	// fit in it depends on the clock of the call (waitReads).
 	failedReads = regexp.MustCompile(`"failed_reads": \d+`)
@@ -388,6 +399,8 @@ var (
 // sameVolatile reads the ids and the times each call makes anew as one.
 func sameVolatile(s string) string {
 	s = planID.ReplaceAllString(sameJobID(s), "plan-<id>")
+	s = previewIDJSON.ReplaceAllString(s, `${1}<preview-id>${3}`)
+	s = previewIDText.ReplaceAllString(s, `${1}<preview-id>`)
 	s = stamp.ReplaceAllString(s, "<time>")
 	s = planName.ReplaceAllString(s, "-<minute>")
 	s = deployKey.ReplaceAllString(s, "SHA256:<deploy key>$1")
@@ -636,11 +649,12 @@ func s3BadRequest(r *http.Request) (*http.Response, error) {
 
 // cliError is the error envelope of a command with --json.
 type cliError struct {
-	Code    int            `json:"code"`
-	Reason  string         `json:"reason"`
-	Message string         `json:"message"`
-	Hint    string         `json:"hint"`
-	Details map[string]any `json:"details"`
+	Code      int            `json:"code"`
+	Reason    string         `json:"reason"`
+	Message   string         `json:"message"`
+	Hint      string         `json:"hint"`
+	Details   map[string]any `json:"details"`
+	Untrusted []string       `json:"_untrusted"`
 }
 
 // errorEnvelope is the last {"error":…} line of stderr.

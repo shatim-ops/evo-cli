@@ -782,15 +782,16 @@ func SafeVMStatus(status string) string {
 	}
 }
 
-// VMStatusPhrase is "status <status>" for a text of evo: the cloud's
-// status in quotes, as every value of the cloud there; none — evo's own
-// word, not in quotes, so that it does not read as the status the cloud
-// gave (Астра, #2153).
-func VMStatusPhrase(status string) string {
+// VMIDStatus formats the parenthetical details for an existing VM: "id %q"
+// when the cloud gave no status, or "id %q, status %q" ("id %q, статус %q"
+// in Russian) when it did — matching nameTakenResult for disks and VPCs
+// without fabricating "status unknown".
+func VMIDStatus(id, status string) string {
+	status = strings.TrimSpace(status)
 	if status == "" {
-		return i18n.T("status unknown", "статус неизвестен")
+		return fmt.Sprintf("id %q", id)
 	}
-	return i18n.Tf("status %q", "статус %q", status)
+	return i18n.Tf("id %q, status %q", "id %q, статус %q", id, status)
 }
 
 // ImageDetail contains full image info including required metadata fields.

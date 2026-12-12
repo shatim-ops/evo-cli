@@ -227,7 +227,8 @@
     "id_args": [
       "image why=\"\" target=false ids=false kind={what:\"image\" byName:false list:\"image_list\" check:true project:true card:false}",
       "base_plan_id why=\"a saved plan or stack job: the registry checks its stored project before using the object\" target=false ids=false"
-    ]
+    ],
+    "untrusted": "{fields:[vm] whole:false own:[] workload:false deep:false}"
   },
   "destroy": {
     "group": "deploy",
@@ -236,7 +237,7 @@
     "id_args": [
       "vm_id why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false"
     ],
-    "untrusted": "{fields:[name vm_status target lost_floating_ip_ids_unconfirmed security_group_rules] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[name vm_status target deleted_vm floating_ip floating_ip_id released_floating_ip port_rules resources open_to_internet_left lost_floating_ips_released lost_floating_ips_not_found lost_floating_ip_ids_unconfirmed security_group_rules] whole:false own:[] workload:false deep:false}"
   },
   "disk_attach": {
     "id_args": [
@@ -543,7 +544,7 @@
     "id_args": [
       "nodepool_id why=\"\" target=false ids=false kind={what:\"node pool\" byName:false list:\"k8s_nodepools\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[id cluster_id name cluster_name status labels taints flavor disk_type nodes_subnet_id security_group_id version upgrade_versions zone] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[id cluster_id name cluster_name status labels taints flavor disk_type nodes_subnet_id security_group_id version upgrade_info upgrade_versions zone] whole:false own:[] workload:false deep:false}"
   },
   "k8s_nodepool_scale": {
     "destructive": true,
@@ -551,6 +552,22 @@
       "nodepool_id why=\"\" target=true ids=false kind={what:\"node pool\" byName:false list:\"k8s_nodepools\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[preview name details] whole:false own:[] workload:false deep:false}"
+  },
+  "k8s_nodepool_upgrade": {
+    "destructive": true,
+    "irreversible": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.validateK8sNodePoolUpgradeArgs",
+    "retry_review": "github.com/shatim-ops/evo-cli/internal/tools.k8sUpgradeReview",
+    "reserve_target": "github.com/shatim-ops/evo-cli/internal/tools.k8sUpgradeReserve",
+    "id_args": [
+      "nodepool_id why=\"\" target=true ids=false kind={what:\"node pool\" byName:false list:\"k8s_nodepools\" check:true project:true card:true}",
+      "preview_id why=\"one-use consent token bound to the current session and transition preview, not a cloud resource\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[preview name cluster_id cluster_name operation_id version from_version state phase details available_versions] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "nodepool_id": "node pools are listed per cluster (cluster_id), not across the project",
+      "preview_id": "one-use consent token returned by confirmation_required, not a listable cloud resource"
+    }
   },
   "k8s_nodepools": {
     "id_args": [
@@ -582,6 +599,21 @@
     },
     "no_completion": {
       "flavor": "a control-plane flavor of k8s_options, not a VM flavor"
+    }
+  },
+  "k8s_upgrade": {
+    "destructive": true,
+    "irreversible": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.validateK8sClusterUpgradeArgs",
+    "retry_review": "github.com/shatim-ops/evo-cli/internal/tools.k8sUpgradeReview",
+    "reserve_target": "github.com/shatim-ops/evo-cli/internal/tools.k8sUpgradeReserve",
+    "id_args": [
+      "cluster_id why=\"\" target=true ids=false kind={what:\"Kubernetes cluster\" byName:false list:\"k8s_list\" check:true project:true card:true}",
+      "preview_id why=\"one-use consent token bound to the current session and transition preview, not a cloud resource\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[preview name operation_id version from_version state phase details available_versions] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "preview_id": "one-use consent token returned by confirmation_required, not a listable cloud resource"
     }
   },
   "kafka_create": {
@@ -1031,7 +1063,7 @@
       "security_group why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false",
       "remote_group why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false"
     ],
-    "untrusted": "{fields:[security_group rule preview] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[security_group rule preview state] whole:false own:[] workload:false deep:false}"
   },
   "sg_rule_delete": {
     "group": "vpc",
@@ -1040,7 +1072,7 @@
       "security_group why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false",
       "rule_id why=\"a part of the resource the call's other id argument names (checked): the API addresses it inside that resource\" target=false ids=false"
     ],
-    "untrusted": "{fields:[security_group resource_status rule still_allowed_by still_allowed_from_groups vms] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[security_group target resource_status rule cuts_access still_allowed_by still_allowed_from_groups vms] whole:false own:[] workload:false deep:false}"
   },
   "snat_create": {
     "project": true,
