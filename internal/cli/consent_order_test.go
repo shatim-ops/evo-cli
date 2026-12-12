@@ -458,14 +458,14 @@ var consentWorlds = map[string]consentWorld{
 		return consentJSON(http.StatusOK, stoppedVMJSON("deleting"))
 	}, refusedBy: []string{"vm_start"}, names: "deleting"},
 	// The disk has the size disk_resize asks for (parityArgs: 50 GB): the
-	// repeat of a resize is refused before the question, and the refusal
-	// names the size the disk has (repeatRefused).
+	// repeat of a resize is refused before the question, naming size_gb
+	// without echoing the requested number (repeatRefused, #2583).
 	"disk of the size asked": {answer: func(r *http.Request) *http.Response {
 		if r.Method != http.MethodGet || r.URL.Host != "compute.api.cloud.ru" || !strings.HasPrefix(r.URL.Path, "/api/v1/disks/") {
 			return nil
 		}
 		return consentJSON(http.StatusOK, `{"id":"`+parityVM+`","name":"old","size":50,"state":"available"}`)
-	}, refusedBy: []string{"disk_resize"}, names: "50 GB"},
+	}, refusedBy: []string{"disk_resize"}, names: "size_gb"},
 	"disk larger than requested": {answer: func(r *http.Request) *http.Response {
 		if r.Method != http.MethodGet || r.URL.Host != "compute.api.cloud.ru" || !strings.HasPrefix(r.URL.Path, "/api/v1/disks/") {
 			return nil

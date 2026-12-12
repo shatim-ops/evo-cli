@@ -119,6 +119,9 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 	if name == "" {
 		return nil, usageErr("'name' is required", "нужен 'name'")
 	}
+	if err := checkPositiveIntArgs(args, "cpu", "ram", "shards", "storage_gb"); err != nil {
+		return nil, err
+	}
 	// The shape first, before the cloud: type=FOO and shards=20 went through
 	// to the preview (release audit, L-35).
 	rtype, shards, replicas, err := redisShape(args)
@@ -285,14 +288,14 @@ func redisShape(args map[string]any) (rtype string, shards, replicas int, err er
 	}
 	shards = pgInt(args, "shards", 1)
 	if shards < 1 || shards > 8 {
-		return "", 0, 0, fmt.Errorf(i18n.T("shards %d is out of range: 1-8", "shards %d вне диапазона 1–8"), shards)
+		return "", 0, 0, errors.New(i18n.T("shards is out of range: 1-8", "shards вне диапазона 1–8"))
 	}
 	replicas = pgInt(args, "replicas", defReplicas)
 	if replicas != defReplicas {
 		if rtype == redisMasterReplica {
-			return "", 0, 0, fmt.Errorf(i18n.T("replicas %d: MASTER_REPLICA takes replicas=2 (a master and two replicas per shard; replicas counts the replicas without the master — redis_get reports 3 hosts)", "replicas %d: для MASTER_REPLICA нужно replicas=2 (мастер и две реплики на шард; replicas считает реплики без мастера — redis_get покажет 3 хоста)"), replicas)
+			return "", 0, 0, errors.New(i18n.T("replicas: MASTER_REPLICA takes replicas=2 (a master and two replicas per shard; replicas counts the replicas without the master — redis_get reports 3 hosts)", "replicas: для MASTER_REPLICA нужно replicas=2 (мастер и две реплики на шард; replicas считает реплики без мастера — redis_get покажет 3 хоста)"))
 		}
-		return "", 0, 0, fmt.Errorf(i18n.T("replicas %d: a STANDALONE cluster has no replicas (replicas=0)", "replicas %d: у кластера STANDALONE нет реплик (replicas=0)"), replicas)
+		return "", 0, 0, errors.New(i18n.T("replicas: a STANDALONE cluster has no replicas (replicas=0)", "replicas: у кластера STANDALONE нет реплик (replicas=0)"))
 	}
 	return rtype, shards, replicas, nil
 }

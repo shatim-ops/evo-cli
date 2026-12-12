@@ -52,8 +52,8 @@ func specStorage(args map[string]any, arg string, spec map[string]any, def int) 
 		return def, nil
 	case storage < least:
 		id, _ := spec["id"].(string)
-		return 0, usageErr("%s %d is below the minimum of specification %s: %d GB",
-			"%s %d меньше минимума спецификации %s: %d ГБ", arg, storage, id, least)
+		return 0, usageErr("%s is below the minimum of specification %s: %d GB",
+			"%s меньше минимума спецификации %s: %d ГБ", arg, id, least)
 	}
 	return storage, nil
 }
@@ -378,8 +378,8 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 	if name == "" {
 		return nil, usageErr("'name' is required (2-63 chars)", "нужен 'name' (2–63 символа)")
 	}
-	if b := pgInt(args, "brokers", 0); b < 0 {
-		return nil, usageErr("brokers %d: at least 1", "brokers %d: нужен хотя бы 1", b)
+	if err := checkPositiveIntArgs(args, "cpu", "ram", "brokers", "storage_gib"); err != nil {
+		return nil, err
 	}
 	cli, eng, err := s.kafkaClientEng(ctx)
 	if err != nil {
@@ -512,10 +512,10 @@ func kafkaBrokers(arg int, spec map[string]any) (brokers int, note string, err e
 			"brokers: 1 (спецификация не задаёт минимума): единственный брокер хранит одну копию каждой партиции и останавливается при любом сбое брокера. Для кластера с репликацией передайте brokers=3.")
 	}
 	if minB > 0 && brokers < minB {
-		return 0, "", fmt.Errorf(i18n.T("brokers %d: this specification takes at least %d", "brokers %d: для этой конфигурации нужно не меньше %d"), brokers, minB)
+		return 0, "", fmt.Errorf(i18n.T("brokers: this specification takes at least %d", "brokers: для этой конфигурации нужно не меньше %d"), minB)
 	}
 	if maxB > 0 && brokers > maxB {
-		return 0, "", fmt.Errorf(i18n.T("brokers %d: this specification takes at most %d", "brokers %d: для этой конфигурации можно не больше %d"), brokers, maxB)
+		return 0, "", fmt.Errorf(i18n.T("brokers: this specification takes at most %d", "brokers: для этой конфигурации можно не больше %d"), maxB)
 	}
 	return brokers, note, nil
 }

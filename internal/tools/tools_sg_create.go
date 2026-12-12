@@ -6,7 +6,6 @@ package tools
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -236,12 +235,18 @@ func (s *Registry) planSGRuleCreate(ctx context.Context, args map[string]any) (*
 			// The answer was lost, or named no rule: the rule may be
 			// there. The rules are read again — the same rule, there now
 			// and not before the request, is the one this call made.
-			var refused *provision.StatusError
-			errors.As(err, &refused)
-			// A refusal of the platform (4xx) made nothing; anything else
-			// — a lost answer, a 5xx, an answer with no id — leaves the
-			// outcome unknown.
-			refusedByPlatform := refused != nil && refused.Status >= 400 && refused.Status < 500
+			// A refusal of the platform (4xx other than 408) made nothing;
+			// anything else — a lost answer, 408, a 5xx, an answer with no id —
+			// leaves the outcome unknown.
+			refusedByPlatform := err != nil && definiteRefusal(err)
+			isConflict := apiStatus(err) == http.StatusConflict
+			if refusedByPlatform && !isConflict {
+				fields := map[string]any{"security_group": group.Name, "security_group_id": group.ID}
+				if code := platformCode(err); code != "" {
+					fields["details"] = map[string]any{"platform_code": code}
+				}
+				return errAnswer(fmt.Errorf(i18n.T("create rule: %w", "создание правила: %w"), err), fields), true
+			}
 			again, listErr := eng.Cloud.ListSecurityGroupRules(ctx, group.ID)
 			there := sgRuleSame(again, want)
 			if there == nil && !refusedByPlatform {
@@ -250,14 +255,14 @@ func (s *Registry) planSGRuleCreate(ctx context.Context, args map[string]any) (*
 				// be listed before it says the outcome is unknown.
 				there = s.sgRuleListed(ctx, eng, group, want)
 			}
-			if there != nil && refused != nil && refused.Status == http.StatusConflict {
+			if there != nil && isConflict {
 				// The platform refused the write as a conflict and the
 				// rule is there: another call made it between the read of
 				// the plan and the write — not this one.
 				return toJSON(map[string]any{"status": "already_exists", "rule_id": there.ID, "rule": sgRuleFields(there),
 					"security_group": group.Name, "security_group_id": group.ID}), false
 			}
-			if there != nil {
+			if there != nil && !refusedByPlatform {
 				id = there.ID
 			}
 			if id == "" {

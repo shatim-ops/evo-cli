@@ -407,9 +407,14 @@ func withMinLength(p map[string]any) map[string]any {
 	return p
 }
 
-// emptyScopeField is the path of the first scope field (scopeArgs) with an
-// empty string value in the object v, a manifest of steps: "" when there
-// is none. path names v itself.
+// manifestChoiceArgs are the optional choice fields inside a stack manifest
+// that follow the same no-empty-string rule as Decl.Choice on direct tools
+// (D100): omitted selects the default, while "" or whitespace is refused USAGE.
+var manifestChoiceArgs = []string{"flavor", "specification_id", "kms_key_id"}
+
+// emptyScopeField is the path of the first scope (scopeArgs) or choice
+// (manifestChoiceArgs) field with an empty or whitespace-only string value in
+// the object v, a manifest of steps: "" when there is none. path names v itself.
 func emptyScopeField(v any, path string) string {
 	switch x := v.(type) {
 	case map[string]any:
@@ -419,7 +424,8 @@ func emptyScopeField(v any, path string) string {
 		}
 		slices.Sort(keys)
 		for _, k := range keys {
-			if s, ok := x[k].(string); ok && strings.TrimSpace(s) == "" && slices.Contains(scopeArgs, k) {
+			if s, ok := x[k].(string); ok && strings.TrimSpace(s) == "" &&
+				(slices.Contains(scopeArgs, k) || slices.Contains(manifestChoiceArgs, k)) {
 				return path + "." + k
 			}
 			if p := emptyScopeField(x[k], path+"."+k); p != "" {

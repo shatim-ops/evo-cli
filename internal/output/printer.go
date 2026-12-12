@@ -333,11 +333,62 @@ type ErrorBody struct {
 // {"error": {"code": N, "reason": "...", "message": "...", "hint": "...", "details": {...}}}
 // to the error writer. code is the process exit code, reason the symbolic
 // code of the error; without a hint or details their keys are left out.
+// When details["_untrusted"] marks "error" (the MCP field name), "message"
+// (the CLI JSON field name in ErrorBody) is also included so CLI clients
+// matching field names against _untrusted find error.message.
 func (p *Printer) JSONError(code int, reason, message, hint string, details map[string]any) error {
+	details = normalizeErrorUntrusted(details)
 	enc := json.NewEncoder(p.errOut)
 	return enc.Encode(struct {
 		Error ErrorBody `json:"error"`
 	}{ErrorBody{Code: code, Reason: reason, Message: message, Hint: hint, Details: details}})
+}
+
+func normalizeErrorUntrusted(details map[string]any) map[string]any {
+	if len(details) == 0 {
+		return details
+	}
+	raw, ok := details["_untrusted"]
+	if !ok {
+		return details
+	}
+	var fields []string
+	switch v := raw.(type) {
+	case []string:
+		fields = append(fields, v...)
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				fields = append(fields, s)
+			}
+		}
+	default:
+		return details
+	}
+	hasError, hasMessage := false, false
+	for _, f := range fields {
+		if f == "error" {
+			hasError = true
+		} else if f == "message" {
+			hasMessage = true
+		}
+	}
+	if !hasError || hasMessage {
+		return details
+	}
+	out := make(map[string]any, len(details))
+	for k, v := range details {
+		out[k] = v
+	}
+	updated := make([]string, 0, len(fields)+1)
+	for _, f := range fields {
+		updated = append(updated, f)
+		if f == "error" {
+			updated = append(updated, "message")
+		}
+	}
+	out["_untrusted"] = updated
+	return out
 }
 
 func warningPrefix() string { return i18n.T("Warning: ", "Предупреждение: ") }

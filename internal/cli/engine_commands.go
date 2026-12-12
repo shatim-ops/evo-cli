@@ -211,8 +211,10 @@ func withAnswerDetails(err error, text, tool string) error {
 	if marked, ok := m["_untrusted"].([]any); ok && len(marked) > 0 {
 		add["_untrusted"] = marked
 		for _, f := range marked {
-			if k, _ := f.(string); k != "" {
-				add[k] = m[k]
+			if k, _ := f.(string); k != "" && k != "error" && k != "hint" {
+				if v, exists := m[k]; exists {
+					add[k] = v
+				}
 			}
 		}
 	}

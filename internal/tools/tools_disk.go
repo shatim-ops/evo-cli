@@ -142,13 +142,13 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 		return answered(usageT("'size_gb' is required", "нужен 'size_gb'"), true), nil
 	}
 	if sizeGB <= 0 {
-		return answered(usageT("size_gb must be greater than 0, got %d", "size_gb должен быть больше 0, передано %d", sizeGB), true), nil
+		return answered(usageT("size_gb must be greater than 0", "size_gb должен быть больше 0"), true), nil
 	}
 	if err := provision.ValidName(i18n.T("disk", "диска"), name); err != nil {
 		return nil, err
 	}
 	if sizeGB > provision.MaxDiskGB {
-		return answered(usageT("size_gb %d is over the disk maximum of %d GB", "size_gb %d больше предельного размера диска %d ГБ", sizeGB, provision.MaxDiskGB), true), nil
+		return answered(usageT("size_gb is over the disk maximum of %d GB", "size_gb больше предельного размера диска %d ГБ", provision.MaxDiskGB), true), nil
 	}
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
@@ -689,10 +689,10 @@ func (s *Registry) planDiskResize(ctx context.Context, args map[string]any) (*Pl
 		return nil, usageErr("'size_gb' is required (the new size, larger than the current one)", "нужен 'size_gb' — новый размер, больше текущего")
 	}
 	if sizeGB <= 0 {
-		return nil, usageErr("size_gb must be greater than 0, got %d", "size_gb должен быть больше 0, передано %d", sizeGB)
+		return nil, usageErr("size_gb must be greater than 0", "size_gb должен быть больше 0")
 	}
 	if sizeGB > provision.MaxDiskGB {
-		return nil, usageErr("size_gb %d is over the disk maximum of %d GB", "size_gb %d больше предельного размера диска %d ГБ", sizeGB, provision.MaxDiskGB)
+		return nil, usageErr("size_gb is over the disk maximum of %d GB", "size_gb больше предельного размера диска %d ГБ", provision.MaxDiskGB)
 	}
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
@@ -709,11 +709,12 @@ func (s *Registry) planDiskResize(ctx context.Context, args map[string]any) (*Pl
 		switch {
 		case float64(sizeGB) < cur:
 			return nil, clierrors.New(clierrors.CodeUsage,
-				i18n.Tf("disk %s has %v GB: disk_resize only grows it, %d GB is smaller", "у диска %s %v ГБ: disk_resize только увеличивает, %d ГБ меньше", diskID, cur, sizeGB),
+				i18n.Tf("disk %s has %v GB: disk_resize only grows it, size_gb must be larger", "у диска %s %v ГБ: disk_resize только увеличивает, size_gb должен быть больше", diskID, cur),
 				i18n.T("Pass a size larger than the current one.", "Укажите размер больше текущего."))
 		case float64(sizeGB) == cur:
 			return nil, clierrors.New(clierrors.CodeUsage,
-				i18n.Tf("disk %s already has %d GB: nothing to change", "у диска %s уже %d ГБ: менять нечего", diskID, sizeGB),
+				i18n.Tf("disk %s already has the requested size: size_gb must be larger than the current size",
+					"диск %s уже имеет запрошенный размер: size_gb должен быть больше текущего", diskID),
 				i18n.T("Pass a size larger than the current one.", "Укажите размер больше текущего."))
 		}
 	}

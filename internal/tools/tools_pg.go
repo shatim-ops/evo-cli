@@ -117,6 +117,22 @@ func pgInt(args map[string]any, key string, def int) int {
 	return def
 }
 
+// checkPositiveIntArgs refuses explicitly passed integer arguments whose value
+// is below 1 before any cloud call, while allowing omitted keys (or nil) to
+// keep their defaults. Never echoes the caller's number.
+func checkPositiveIntArgs(args map[string]any, keys ...string) error {
+	for _, k := range keys {
+		v, ok := args[k]
+		if !ok || v == nil {
+			continue
+		}
+		if n, ok := numberValue(v); ok && n < 1 {
+			return usageErr("%s is below the minimum 1", "%s меньше минимума 1", k)
+		}
+	}
+	return nil
+}
+
 func toF(v any) float64 {
 	switch n := v.(type) {
 	case float64:
@@ -392,6 +408,9 @@ func (s *Registry) planPgCreate(ctx context.Context, args map[string]any) (*Plan
 	if name == "" {
 		return nil, usageErr("'name' is required", "нужен 'name'")
 	}
+	if err := checkPositiveIntArgs(args, "cpu", "ram", "instances", "storage_gb"); err != nil {
+		return nil, err
+	}
 	instances := pgInt(args, "instances", 1)
 	cli, eng, err := s.pgClientEng(ctx)
 	if err != nil {
@@ -442,7 +461,7 @@ func (s *Registry) planPgCreate(ctx context.Context, args map[string]any) (*Plan
 	}
 	specID, _ := spec["id"].(string)
 	if maxHosts := pgMaxHosts(spec); maxHosts > 0 && instances > maxHosts {
-		return answered(usageResult(fmt.Errorf("instances %d: specification %s (%s) takes 1-%d nodes", instances, quoteCloud(specID), quoteCloud(fmt.Sprint(firstNonNil(spec["deployment_mode"], spec["display_name"]))), maxHosts)), true), nil
+		return answered(usageResult(fmt.Errorf(i18n.T("instances: specification %s (%s) takes 1-%d nodes", "instances: спецификация %s (%s) принимает 1–%d узл."), quoteCloud(specID), quoteCloud(fmt.Sprint(firstNonNil(spec["deployment_mode"], spec["display_name"]))), maxHosts)), true), nil
 	}
 
 	storageGB, err := specStorage(args, "storage_gb", spec, 50)

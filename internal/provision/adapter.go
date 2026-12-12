@@ -587,8 +587,12 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		} else {
 			resp.Body.Close()
 		}
-		return nil, clierrors.Wrap(notFoundCode(path), i18n.Tf("resource not found: %s %s", "ресурс не найден: %s %s", method, path),
-			i18n.T("Verify the resource ID and API endpoint", "Проверьте ID ресурса и адрес API"), evidence)
+		cause := error(&StatusError{Status: resp.StatusCode})
+		if evidence != nil {
+			cause = errors.Join(evidence, cause)
+		}
+		return nil, clierrors.Wrap(notFoundCode(path), i18n.Tf("resource not found: %s %s", "ресурс не найден — %s %s", method, path),
+			i18n.T("Verify the resource ID and API endpoint", "Проверьте ID ресурса и адрес API"), cause)
 
 	case resp.StatusCode >= 500 && resp.StatusCode < 600 && method == http.MethodGet && resp.Header.Get(httpretry.Replaced) == "":
 		// A read the transport repeated (computeRetry) and still failed.

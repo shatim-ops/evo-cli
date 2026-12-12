@@ -467,6 +467,7 @@ func New(factory EngineFactory) *Registry {
 		noEmptyValue(t, scopeArgs...)
 		noEmptyValue(t, t.Decl.Place...)
 		noEmptyValue(t, t.Decl.Source...)
+		noEmptyValue(t, t.Decl.Choice...)
 		noEmptyValue(t, spec.own...)
 		declareLegacyAliases(t)
 		if h := r.handlers[t.Name]; h != nil {

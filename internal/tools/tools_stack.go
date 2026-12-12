@@ -23,6 +23,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
@@ -165,17 +166,28 @@ func (s *Registry) stackNamedResource(ctx context.Context, st *stack.Step, check
 		}
 		return id, nil
 	}
+	id := ""
 	for _, it := range arr {
 		m, _ := it.(map[string]any)
 		if stringArg(m, "name") != f.name || statusGone(stringArg(m, "status")) {
 			continue
 		}
-		if id := stringArg(m, "id"); id != "" || !checkingName {
-			return id, nil
+		cur := strings.TrimSpace(stringArg(m, "id"))
+		if checkingName {
+			if cur != "" {
+				return cur, nil
+			}
+			return f.name, nil
 		}
-		return f.name, nil
+		if cur == "" {
+			return "", fmt.Errorf(i18n.T("%s listed %q without an id", "%s вернул %q без id"), f.list, f.name)
+		}
+		if id != "" && id != cur {
+			return "", fmt.Errorf(i18n.T("%s returned multiple resources named %q", "%s вернул несколько ресурсов с именем %q"), f.list, f.name)
+		}
+		id = cur
 	}
-	return "", nil
+	return id, nil
 }
 
 // The list is scoped by zone_id. A dotted name or the apex on either side
@@ -422,11 +434,15 @@ func stepMissing(job *stack.Job, st *stack.Step, why, check, reason string) bool
 	if reason != clierrors.CodeNotFound {
 		what = "not read by its id (" + reason + ")"
 	}
+	target := "resource of the step"
+	if st.ResourceID != "" {
+		target = "resource " + st.ResourceID + " of the step"
+	}
 	failStep(job, st, reason, fmt.Sprintf(
-		"%s: resource %s of the step %s: %s, %d times since %s; no new one was made. "+
+		"%s: %s %s: %s, %d times since %s; no new one was made. "+
 			"Whether it is there, %s tells; stack_destroy of this job removes what the job made by id, and one that is not there any more is not an error to it — whether to remove it, ask the person; "+
 			"a new plan with the same names is refused while that resource is there",
-		st.Key, st.ResourceID, what, why, st.Missing, st.MissingSince.UTC().Format(time.RFC3339), check))
+		st.Key, target, what, why, st.Missing, st.MissingSince.UTC().Format(time.RFC3339), check))
 	return true
 }
 
@@ -443,7 +459,7 @@ func foundAgain(st *stack.Step) {
 // (then the id is not checked, and the step does not end done on it:
 // Астра, #1830, #1866; «Риск», 239). check is the addressed read the
 // answer names.
-func (s *Registry) stepRead(ctx context.Context, st *stack.Step) (found, ok bool, reason, check string) {
+func (s *Registry) stepRead(ctx context.Context, st *stack.Step) (card map[string]any, found, ok bool, reason, check string, noState bool) {
 	reads := operationReads[st.PollTool]
 	own := strings.TrimSuffix(st.Tool, "_create") + "_get"
 	for _, r := range reads {
@@ -455,22 +471,32 @@ func (s *Registry) stepRead(ctx context.Context, st *stack.Step) (found, ok bool
 		}
 	}
 	if len(reads) == 0 {
-		return false, false, "", ""
+		return nil, false, false, "", "", false
 	}
 	check = reads[0].tool + " " + reads[0].arg + "=" + st.ResourceID
 	for _, r := range reads {
 		res, err := s.callTool(ctx, r.tool, map[string]any{r.arg: st.ResourceID})
 		if err == nil {
-			return true, true, "", check
+			return res, true, true, "", check, r.noState != ""
 		}
 		if reason, _ = res["reason"].(string); reason != clierrors.CodeNotFound {
 			if reason == "" {
 				reason = clierrors.CodeAPIError
 			}
-			return false, false, reason, check
+			return nil, false, false, reason, check, r.noState != ""
 		}
 	}
-	return false, true, clierrors.CodeNotFound, check
+	return nil, false, true, clierrors.CodeNotFound, check, reads[0].noState != ""
+}
+
+// isPendingResourceStatus reports a resource status that means creation or
+// update is still in progress (not yet ready and not failed).
+func isPendingResourceStatus(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "CREATING", "UPDATING", "PENDING", "PROVISIONING", "STARTING", "IN_PROGRESS", "INITIALIZING", "BUILDING":
+		return true
+	}
+	return false
 }
 
 // stackCrankInterval is the pause between cranks inside one stack_status
@@ -531,8 +557,43 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 			case "waiting":
 				if st.ReadyKind == "op" {
 					if st.OpID == "" {
-						failStep(job, st, clierrors.CodeAPIError, st.Key+": missing operation id")
-						return
+						if st.ResourceID == "" {
+							failStep(job, st, clierrors.CodeAPIError, st.Key+": missing operation id")
+							return
+						}
+						card, found, _, reason, check, noState := s.stepRead(ctx, st)
+						if check == "" {
+							failStep(job, st, clierrors.CodeAPIError, st.Key+": missing operation id")
+							return
+						}
+						if !found {
+							if stepMissing(job, st, check+" answers "+reason, check, reason) {
+								return
+							}
+							continue
+						}
+						foundAgain(st)
+						status := firstNonEmptyStr(stringArg(card, "status"), stringArg(card, "state"))
+						switch {
+						case isTerminalFail(status):
+							failStep(job, st, clierrors.CodeAPIError, fmt.Sprintf("%s: resource reached terminal status %s", st.Key, quoteCloud(status)))
+							return
+						case !noState && isPendingResourceStatus(status):
+							st.Detail = "status=" + status
+							continue
+						default:
+							job.Outputs[st.Key] = st.ResourceID
+							if st.Key == "lb" {
+								if ext, ok := card["external_address"].(map[string]any); ok {
+									if ip, _ := ext["ipv4"].(string); ip != "" {
+										job.Outputs["lb_external_ip"] = ip
+									}
+								}
+							}
+							st.Status = "done"
+							progress = true
+							continue
+						}
 					}
 					op, err := s.callTool(ctx, st.PollTool, map[string]any{"operation_id": st.OpID})
 					if err != nil {
@@ -554,7 +615,7 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 						// («Риск», 222, У2).
 						if st.ResourceID == "" {
 							st.ResourceID = s.findStepID(ctx, st)
-						} else if found, _, reason, check := s.stepRead(ctx, st); check != "" && !found {
+						} else if _, found, _, reason, check, _ := s.stepRead(ctx, st); check != "" && !found {
 							// The operation is done and the step's resource
 							// is not read: not found, or the read fails. Not
 							// done with an output that is not checked; the
@@ -627,6 +688,42 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 				if !depsDone(st, job) {
 					continue
 				}
+				if st.UnknownOutcome {
+					// A previous write left the client with an unknown outcome
+					// (408, 5xx, dropped connection). Subsequent polls only
+					// read/reconcile; never send a second POST automatically.
+					id, state := st.ResourceID, ""
+					if id == "" {
+						id, state = s.findStepResource(ctx, st)
+					}
+					if ctx.Err() != nil {
+						return
+					}
+					if id != "" {
+						st.UnknownOutcome = false
+						st.Interrupted = false
+						foundAgain(st)
+						if st.Tool == "provision" && state != "" {
+							s.adoptVM(ctx, job, st, id, state)
+							if job.Failed() {
+								return
+							}
+						} else {
+							s.finalizeStep(ctx, job, st, id)
+						}
+						st.Detail = "adopted after an unknown create outcome"
+						progress = true
+						continue
+					}
+					check := st.Tool
+					if f, ok := stepFinder(st); ok {
+						check = f.list
+					}
+					if stepMissing(job, st, i18n.T("creation not yet confirmed", "создание ещё не подтверждено"), check, clierrors.CodeNotFound) {
+						return
+					}
+					continue
+				}
 				resumed := st.Interrupted
 				if st.Interrupted {
 					// The previous create was cut off and may have reached the
@@ -690,12 +787,22 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					// conclusion 216, У2).
 					args["vm_id"] = st.ResourceID
 				}
-				stepCtx := ctx
+				tracker := &stepExecTracker{}
+				stepCtx := context.WithValue(ctx, stepExecKey{}, tracker)
+				stepCtx = httpretry.CountWrites(stepCtx, func() (bool, error) {
+					st.WriteSent = true
+					if err := httpretry.NoteWrite(ctx); err != nil {
+						return false, err
+					}
+					return true, nil
+				})
 				source := stackAccessSource{job: job, step: st, restricted: s.projectBound}
 				if st.Tool == "provision" {
-					stepCtx = context.WithValue(ctx, stackAccessKey{}, &source)
+					stepCtx = context.WithValue(stepCtx, stackAccessKey{}, &source)
 				}
 				res, err := s.callTool(stepCtx, st.Tool, args)
+				writes, _ := httpretry.Writes(stepCtx)
+				preWriteFail := tracker.usedGate && !tracker.executed && writes == 0
 				noVM := source.bound && !source.unknown && createdID(st.Tool, res) == ""
 				if st.Tool == "provision" {
 					path := firstStr(res, "access_file")
@@ -729,17 +836,41 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 				if err != nil && ctx.Err() != nil {
 					// Cancelled mid-create: not a failed attempt. Keep the id
 					// the tool reported (provision names the VM it made).
-					st.Interrupted = !noVM
+					st.Interrupted = !noVM && !preWriteFail
 					st.ResourceID = createdID(st.Tool, res)
 					st.Detail = "interrupted: " + err.Error()
 					return
 				}
 				if err != nil {
-					st.Attempts++
 					st.Detail = err.Error()
 					// The class of the refusal, as its tool answered it, for
 					// the branches below that end the step on it (G140-5).
 					reason, _ := res["reason"].(string)
+					if preWriteFail {
+						// Failed inside the tool's read-only planner before any
+						// write left the client (e.g. 408 on pg ListVersions):
+						// nothing was created, so never adopt a same-named
+						// resource and keep MayHaveCreated false.
+						st.ReadAttempts++
+						if !st.WriteSent && !st.Interrupted && st.ResourceID == "" {
+							st.StartedAt = time.Time{}
+						}
+						if ex := firstStr(res, "existing_id"); ex != "" && !resumed {
+							failStep(job, st, reason, fmt.Sprintf("%s: %s — rename it in the manifest, or remove the existing one (%s); "+
+								"if an earlier attempt of this step created it, delete it or keep it: the stack does not adopt it by name", st.Key, err.Error(), ex))
+							return
+						}
+						if !resumed && st.ReadAttempts == 1 && createRefused(res, err) {
+							failStep(job, st, reason, fmt.Sprintf("%s: %s", st.Key, err.Error()))
+							return
+						}
+						if st.ReadAttempts >= maxStepAttempts {
+							failStep(job, st, reason, fmt.Sprintf("%s: %s (after %d attempts)", st.Key, err.Error(), st.ReadAttempts))
+							return
+						}
+						continue
+					}
+					st.Attempts++
 					// The tool named what it made although the call failed
 					// (provision: a VM in error_creating or not active in
 					// time). It exists and is billed: record it for
@@ -791,11 +922,23 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 						failStep(job, st, reason, fmt.Sprintf("%s: %s", st.Key, err.Error()))
 						return
 					}
-					// Reconcile before retrying: a create can fail the RESPONSE yet
-					// succeed server-side (e.g. 504 gateway timeout after the backend
-					// applied it). If the resource now exists by name, ADOPT it — never
-					// blindly retry a create (that would double-provision).
+					// 429 Too Many Requests is a definite server refusal (nothing
+					// created) that remains retryable on later cranks without
+					// adopting any unrelated resource by name.
+					if apiStatus(err) == http.StatusTooManyRequests || (tracker.usedGate && writes == 0) {
+						if st.Attempts >= maxStepAttempts {
+							failStep(job, st, reason, fmt.Sprintf("%s: %s (after %d attempts)", st.Key, err.Error(), st.Attempts))
+							return
+						}
+						continue
+					}
+					// Reconcile before holding: a create can fail the RESPONSE yet
+					// succeed server-side (e.g. 408 or 504 after the backend
+					// applied it). If the resource now exists uniquely by name,
+					// ADOPT it — never blindly retry a create (that would
+					// double-provision).
 					if id, state := s.findStepResource(ctx, st); id != "" {
+						st.UnknownOutcome = false
 						if st.Tool == "provision" {
 							s.adoptVM(ctx, job, st, id, state)
 							if job.Failed() {
@@ -807,12 +950,25 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 						progress = true
 						continue
 					}
-					// Genuinely not created → retry on a later crank, bounded.
-					if st.Attempts >= maxStepAttempts {
-						failStep(job, st, reason, fmt.Sprintf("%s: %s (after %d attempts)", st.Key, err.Error(), st.Attempts))
+					// The write may have been accepted while the list lags.
+					// Network create steps keep their own intent reservation
+					// across stack cranks (gate.go:178 + line 718); for all
+					// other steps record UnknownOutcome so later stack_status
+					// cranks only read/reconcile and never send a second POST.
+					st.WriteSent = true
+					if networkCreate(st.Tool) && tracker.usedGate {
+						if st.Attempts >= maxStepAttempts {
+							failStep(job, st, reason, fmt.Sprintf("%s: %s (after %d attempts)", st.Key, err.Error(), st.Attempts))
+							return
+						}
+						continue
+					}
+					st.UnknownOutcome = true
+					if _, findable := stepFinder(st); !findable && st.Tool != "provision" {
+						failStep(job, st, reason, fmt.Sprintf("%s: %s (create request was sent with unknown outcome; check the cloud before retrying)", st.Key, err.Error()))
 						return
 					}
-					continue // stay pending, no progress → retried next stack_status crank
+					continue
 				}
 				if st.Tool == "provision" && firstStr(res, "status") == "creating" {
 					// The VM is made and still coming up when the call's
@@ -874,15 +1030,18 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 
 // createRefused reports a step create the cloud refused on purpose: its
 // answer's reason is USAGE, NOT_FOUND or CONFIG_INVALID, or the error
-// carries a 4xx status other than 429 (lostCreate draws the same line,
-// D42). A lost answer — no status, a 5xx, 429 — is not one.
+// carries a 4xx status other than 408 and 429. Unlike lostCreate (which
+// via intent.DefiniteRefusal treats 429 as a definite refusal and 408 as
+// an unknown outcome, D42), a stack step excludes 429 as well so
+// rate-limited creates can be retried. No status, 408, 429, or 5xx is
+// not a refusal here.
 func createRefused(res map[string]any, err error) bool {
 	switch reason, _ := res["reason"].(string); reason {
 	case clierrors.CodeUsage, clierrors.CodeNotFound, clierrors.CodeConfigInvalid:
 		return true
 	}
 	st := apiStatus(err)
-	return st >= 400 && st < 500 && st != http.StatusTooManyRequests
+	return definiteRefusal(err) && st != http.StatusTooManyRequests
 }
 
 func firstStr(m map[string]any, keys ...string) string {
@@ -939,6 +1098,44 @@ func unknownManifestFields(unknown []unknownField) string {
 		fields)
 }
 
+// manifestDecodeError turns a JSON decoding error on a stack manifest into a
+// localized USAGE error naming only the field path and expected type, without
+// echoing caller numbers or raw English decoder text.
+func manifestDecodeError(err error) error {
+	hint := i18n.T("Fix the field type in the manifest and try again.", "Исправьте тип поля в манифесте и повторите попытку.")
+	var ute *json.UnmarshalTypeError
+	if errors.As(err, &ute) {
+		path := "manifest"
+		if ute.Field != "" {
+			path += "." + ute.Field
+		}
+		var msg string
+		if ute.Type != nil {
+			switch ute.Type.Kind() {
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+				reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+				msg = i18n.Tf("invalid manifest: %s must be an integer", "неверный манифест: %s должно быть целым числом", path)
+			case reflect.Float32, reflect.Float64:
+				msg = i18n.Tf("invalid manifest: %s must be a number", "неверный манифест: %s должно быть числом", path)
+			case reflect.Bool:
+				msg = i18n.Tf("invalid manifest: %s must be a boolean", "неверный манифест: %s должно быть логическим значением", path)
+			case reflect.String:
+				msg = i18n.Tf("invalid manifest: %s must be a string", "неверный манифест: %s должно быть строкой", path)
+			case reflect.Slice, reflect.Array:
+				msg = i18n.Tf("invalid manifest: %s must be a list", "неверный манифест: %s должно быть списком", path)
+			case reflect.Struct, reflect.Pointer, reflect.Map:
+				msg = i18n.Tf("invalid manifest: %s must be an object", "неверный манифест: %s должно быть объектом", path)
+			default:
+				msg = i18n.Tf("invalid manifest: %s has an invalid value type", "неверный манифест: у %s неверный тип значения", path)
+			}
+		} else {
+			msg = i18n.Tf("invalid manifest: %s has an invalid value type", "неверный манифест: у %s неверный тип значения", path)
+		}
+		return clierrors.New(clierrors.CodeUsage, msg, hint)
+	}
+	return clierrors.New(clierrors.CodeUsage, i18n.T("invalid manifest", "неверный манифест"), hint)
+}
+
 func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (string, bool) {
 	raw, ok := args["manifest"]
 	if !ok {
@@ -962,7 +1159,7 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 	b, _ := json.Marshal(raw)
 	var m stack.Manifest
 	if err := json.Unmarshal(b, &m); err != nil {
-		return errResult(fmt.Errorf(i18n.T("invalid manifest: %w", "неверный манифест: %w"), err)), true
+		return errResult(manifestDecodeError(err)), true
 	}
 	if m.Name == "" {
 		return usageT("manifest.name is required", "нужен manifest.name"), true
@@ -1014,7 +1211,7 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 		}
 	}
 	if m.Kafka != nil && m.Kafka.Brokers < 0 {
-		return usageT("manifest.kafka.brokers %d: must be 1 or more (or omitted)", "manifest.kafka.brokers %d: нужно 1 или больше (или не указывать)", m.Kafka.Brokers), true
+		return usageT("manifest.kafka.brokers: must be 1 or more (or omitted)", "manifest.kafka.brokers: нужно 1 или больше (или не указывать)"), true
 	}
 	if m.K8s != nil && m.K8s.MasterCount != 0 {
 		if err := k8sArgsError(map[string]any{"master_count": m.K8s.MasterCount}); err != nil {
