@@ -643,7 +643,7 @@ evo mcp --http 127.0.0.1:8080 --auth bearer --read-only --toolsets vm,vpc,disk,i
 сессии. У клиентов есть и предел числа: VS Code с GitHub Copilot принимает не
 больше 128 инструментов в одном запросе чата и сверх этого отвечает ошибкой
 ([документация VS Code](https://code.visualstudio.com/docs/copilot/agents/agent-tools)).
-Группы `vm,vpc,disk,image` дают 23 инструмента на чтение, ~20 КБ схем
+Группы `vm,vpc,disk,image` дают 24 инструмента на чтение, ~20 КБ схем
 вместе с общими `agent_skill` и `history`.
 
 **Тайм-аут вызова.** Часть инструментов ждёт внутри вызова: `*_operation` с
@@ -677,8 +677,13 @@ evo mcp --http 127.0.0.1:8080 --auth bearer --read-only --toolsets vm,vpc,disk,i
   `CLOUDRU_SECRET` или `CLOUDRU_API_KEY`; `env (CLOUDRU_KEY_ID,
   CLOUDRU_KEY_SECRET)`; `env (EVOLUTION_SERVICE_ACCOUNT_KEY_ID,
   EVOLUTION_SERVICE_ACCOUNT_KEY_SECRET)` — ключ сервисного аккаунта AI
-  Agents) и проект (`project_from`: `profile`, `env`, `project`, `flag`,
-  `default`), проект (`project_id`), срок токена IAM (`token_expires_at`,
+  Agents), имя сервисного аккаунта (`service_account` — только когда активный
+  ключ взят из профиля входа `evo login` с сохранённым именем аккаунта или
+  назначением; для ключей из `evo configure`, переменных окружения и старых
+  профилей без этих полей, например `v1.9.2`, поля нет до следующего
+  `evo login`) и откуда взят проект (`project_from`:
+  `profile`, `env`, `project`, `flag`, `default`), проект (`project_id`),
+  срок токена IAM (`token_expires_at`,
   `token_ttl_seconds`), из кэша он или выдан сейчас (`token_source`: `cache`
   или `iam`) и сколько проектов видит ключ (`visible_projects`; поля нет,
   если Organization API не отдаёт ключу список — это не ошибка). Нет ключа или

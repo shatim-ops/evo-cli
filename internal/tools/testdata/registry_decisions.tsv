@@ -165,6 +165,7 @@ tg_get	-	none	none	-	id=id	-
 tg_list	-	none	none	name	vpc_id=vpc_id	-
 vm_console	-	none	none	name	vm_id=vm_id	-
 vm_get	-	none	none	name	vm_id=vm_id	-
+vm_history	-	none	none	-	vm_id=vm_id	-
 vm_list	-	none	none	name	-	-
 vm_reboot	vm_get	always	before-handler	name	vm_id=vm_id	vm_id,resolver
 vm_resize	-	always	before-handler	name	vm_id=vm_id	vm_id
