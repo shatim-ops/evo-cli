@@ -191,7 +191,7 @@ func withAnswerDetails(err error, text, tool string) error {
 	var keys []string
 	switch {
 	case tool == "deploy" && m["vm_id"] != nil:
-		keys = []string{"vm_id", "region"}
+		keys = []string{"vm_id", "region", "status"}
 	case tool == "destroy" && m["cleanup_pending"] == true:
 		keys = []string{"vm_id", "floating_ip_id", "lost_floating_ip_ids_unconfirmed", "security_group_rules", "cleanup_pending", "status"}
 	}

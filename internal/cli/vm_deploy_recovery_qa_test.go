@@ -158,7 +158,7 @@ func TestProvision_CLIAndMCP_ErrorRecoveryParity(t *testing.T) {
 			cliENWant:   []string{"billed", "evo vm get " + validUUID, "evo vm delete " + validUUID, "ask the person"},
 			cliJSONWant: []string{"billed", "evo vm get " + validUUID, "evo vm delete " + validUUID, "ask the person"},
 			cliDeny:     []string{"vm_get", "vm_list", "destroy vm_id"},
-			mcpWant:     []string{"destroy vm_id " + validUUID, "ask the person"},
+			mcpWant:     []string{`entered state "error_creating" and is billed`, "destroy vm_id " + validUUID, "ask the person"},
 			mcpDeny:     []string{"evo vm get", "evo vm delete"},
 		},
 		{
@@ -169,11 +169,11 @@ func TestProvision_CLIAndMCP_ErrorRecoveryParity(t *testing.T) {
 			pollTimeout:  time.Second,
 			wantCode:     clerrors.ExitAPI,
 			wantReason:   clerrors.CodeAPIError,
-			cliRUWant:    []string{"evo vpc fips", "evo vpc fip-attach", "--vm " + validUUID, "evo vm delete " + validUUID, "спросите человека"},
-			cliENWant:    []string{"evo vpc fips", "evo vpc fip-attach", "--vm " + validUUID, "evo vm delete " + validUUID, "ask the person"},
-			cliJSONWant:  []string{"evo vpc fips", "evo vpc fip-attach", "--vm " + validUUID, "evo vm delete " + validUUID, "ask the person"},
+			cliRUWant:    []string{"оплачивается", "evo vpc fips", "evo vpc fip-attach", "--vm " + validUUID, "evo vm delete " + validUUID, "спросите человека"},
+			cliENWant:    []string{"billed", "evo vpc fips", "evo vpc fip-attach", "--vm " + validUUID, "evo vm delete " + validUUID, "ask the person"},
+			cliJSONWant:  []string{"billed", "evo vpc fips", "evo vpc fip-attach", "--vm " + validUUID, "evo vm delete " + validUUID, "ask the person"},
 			cliDeny:      []string{"fip_attach", "list_floating_ips", "destroy vm_id"},
-			mcpWant:      []string{"fip_attach", "list_floating_ips", "destroy vm_id=" + validUUID, "ask the person"},
+			mcpWant:      []string{"billed", "fip_attach", "list_floating_ips", "destroy vm_id=" + validUUID, "ask the person"},
 			mcpDeny:      []string{"evo vpc fips", "evo vpc fip-attach", "evo vm delete"},
 		},
 		{
@@ -238,7 +238,9 @@ func TestProvision_CLIAndMCP_ErrorRecoveryParity(t *testing.T) {
 						if surface == "cli-en" {
 							wants = sc.cliENWant
 						}
-						assertContainsAll(t, surface, errOut, wants)
+						errMsg, errHint := personText(errOut)
+						finalErr := errMsg + "\n" + errHint
+						assertContainsAll(t, surface+" final error", finalErr, wants)
 						assertContainsNone(t, surface, errOut, sc.cliDeny)
 						if sc.checkProgressQ {
 							quoted := strconv.Quote(sc.vmID)
@@ -521,6 +523,281 @@ func TestDeploy_ErrorCreating_CLIAndMCP_HintsAndQuoting(t *testing.T) {
 						for _, deny := range []string{"evo vm list", "evo vm get ", "evo vm delete ", "destroy vm_id "} {
 							if strings.Contains(fullOut, deny) {
 								t.Errorf("mcp non-UUID must not contain %q:\n%s", deny, fullOut)
+							}
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// Regression test: MCP provision on error_creating must explicitly warn about
+// VM billing in the final tools/call result content (independent of progress
+// notifications), both with a public IP and with no_public_ip: true.
+func TestProvision_MCP_ErrorCreating_BillingInFinalResult(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const validUUID = "00000000-0000-4000-8000-00000000b404"
+
+	for _, noPublicIP := range []bool{false, true} {
+		name := "public_ip"
+		if noPublicIP {
+			name = "no_public_ip"
+		}
+		t.Run(name, func(t *testing.T) {
+			setupCLI(t)
+			cloud := withVMCreateCloud(t)
+			cloud.detail[imgID(4)] = &provision.ImageDetail{
+				ID:   imgID(4),
+				Name: "Ubuntu-24.04",
+				MetadataFields: []provision.ImageMetadataField{
+					{Name: "public_key", FieldType: "public_key", MandatoryGroup: "authentication"},
+				},
+			}
+			cloud.fip = &provision.FloatingIP{ID: "00000000-0000-4000-8000-00000000b405", IPAddress: "203.0.113.10", State: "available"}
+			qa := &provisionQACloud{
+				vmCreateCloud: cloud,
+				vmID:          validUUID,
+				pollStatus:    "error_creating",
+			}
+			base := toolEngine
+			toolEngine = func(opts map[string]any) (*engine.Engine, error) {
+				e, err := base(opts)
+				if err == nil {
+					e.Cloud = qa
+					timings := parityTimings
+					timings.VMPollInterval = time.Millisecond
+					timings.VMPollTimeout = time.Second
+					e.Timings = timings
+				}
+				return e, err
+			}
+
+			i18n.SetLang(i18n.EN)
+			raw := stdioRaw(t, parityServers(t).stdio, "provision", map[string]any{
+				"name":           "web-1",
+				"image":          "Ubuntu-24.04",
+				"confirmed":      true,
+				"no_public_ip":   noPublicIP,
+				"image_metadata": map[string]any{"public_key": vmCreateOwnerKey},
+			})
+			reply, _ := roDecode(t, raw)
+			if !reply.isErr {
+				t.Fatalf("expected MCP isError:true, got %s", raw)
+			}
+			fields := parseObject(reply.text)
+			if fields["reason"] != clerrors.CodeVMProvisionFailed {
+				t.Fatalf("reason=%v want %q (%s)", fields["reason"], clerrors.CodeVMProvisionFailed, reply.text)
+			}
+			errMsg, _ := fields["error"].(string)
+			for _, want := range []string{
+				validUUID,
+				`entered state "error_creating" and is billed`,
+				"destroy vm_id " + validUUID,
+				"ask the person",
+			} {
+				if !strings.Contains(errMsg, want) {
+					t.Errorf("MCP final error missing %q:\n%s", want, errMsg)
+				}
+			}
+			if noPublicIP && strings.Contains(strings.ToLower(errMsg), "floating ip") {
+				t.Errorf("no_public_ip=true error should not mention floating IP:\n%s", errMsg)
+			}
+		})
+	}
+}
+
+// Regression test: deploy when PUT floating IP returns HTTP 500 (with either a
+// known IP or empty ip_address) or when the floating IP has an empty address
+// must stop before SSH (never printing Public IP or entering step 4), and must
+// return a partial error naming the VM UUID, billing warning, recovery commands,
+// and ask-the-person guidance across CLI RU, CLI EN, CLI --json, and MCP.
+func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		vmUUID  = "00000000-0000-4000-8000-00000000d201"
+		fipUUID = "00000000-0000-4000-8000-00000000d202"
+		ifaceID = "00000000-0000-4000-8000-00000000d203"
+	)
+
+	cases := []struct {
+		name       string
+		fipIP      string
+		fipState   string
+		put500     bool
+		wantCode   int
+		wantReason string
+		wantPuts   int
+	}{
+		{
+			name:       "put500_known_ip",
+			fipIP:      "192.0.2.10",
+			fipState:   "available",
+			put500:     true,
+			wantCode:   clerrors.ExitAPI,
+			wantReason: clerrors.CodeAPIError,
+			wantPuts:   1,
+		},
+		{
+			name:       "put500_empty_ip",
+			fipIP:      "",
+			fipState:   "available",
+			put500:     true,
+			wantCode:   clerrors.ExitAPI,
+			wantReason: clerrors.CodeAPIError,
+			wantPuts:   1,
+		},
+		{
+			name:       "empty_ip_without_put_error",
+			fipIP:      "",
+			fipState:   "in_use",
+			put500:     false,
+			wantCode:   clerrors.ExitGeneral,
+			wantReason: clerrors.CodeVMProvisionFailed,
+			wantPuts:   0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, surface := range []string{"cli-ru", "cli-en", "cli-json", "mcp"} {
+				t.Run(surface, func(t *testing.T) {
+					w, _ := withJSONWorld(t)
+					t.Setenv("CLOUDRU_REGION", "ru.AZ-1")
+					writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n")
+					world := w.rt.extra
+					vmPosts, fipPuts := 0, 0
+					fipBody := `{"id":"` + fipUUID + `","name":"fip-boot","ip_address":"` + tc.fipIP + `","state":"` + tc.fipState + `"}`
+					w.rt.extra = func(r *http.Request) (*http.Response, error) {
+						if r.URL.Host == "compute.api.cloud.ru" {
+							switch {
+							case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
+								return consentJSON(http.StatusCreated, fipBody), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
+								return consentJSON(http.StatusOK, fipBody), nil
+							case r.Method == http.MethodPut && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
+								fipPuts++
+								if tc.put500 {
+									return consentJSON(http.StatusInternalServerError, `{"error":"internal error"}`), nil
+								}
+								return consentJSON(http.StatusOK, fipBody), nil
+							case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
+								vmPosts++
+								return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","availability_zone_id":"`+pvZone+`","state":"creating"}]`), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+								return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"evo-app","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceID+`","primary":true,"state":"created"}]}`), nil
+							}
+						}
+						return world(r)
+					}
+
+					var combined, progressOut string
+					switch surface {
+					case "cli-ru", "cli-en":
+						lang := i18n.RU
+						if surface == "cli-en" {
+							lang = i18n.EN
+						}
+						t.Setenv("EVO_LANG", lang)
+						i18n.SetLang(lang)
+						newProcess()
+						code, out, stderr := runCLI(t, "", "deploy", "--yes")
+						if code != tc.wantCode {
+							t.Fatalf("%s exit=%d want=%d\nstdout:\n%s\nstderr:\n%s", surface, code, tc.wantCode, out, stderr)
+						}
+						progressOut = out + "\n" + stderr
+						msg, hint := personText(stderr)
+						combined = msg + "\n" + hint
+
+					case "cli-json":
+						t.Setenv("EVO_LANG", i18n.EN)
+						i18n.SetLang(i18n.EN)
+						newProcess()
+						code, out, stderr := runCLI(t, "", "deploy", "--yes", "--json")
+						if code != tc.wantCode || out != "" {
+							t.Fatalf("cli-json exit=%d want=%d stdout=%q stderr=%q", code, tc.wantCode, out, stderr)
+						}
+						env, ok := errorEnvelope(stderr)
+						if !ok || env.Reason != tc.wantReason {
+							t.Fatalf("cli-json envelope: ok=%v env=%+v stderr=%s", ok, env, stderr)
+						}
+						if env.Details["status"] != "partial" {
+							t.Errorf("cli-json details.status=%v want partial (%+v)", env.Details["status"], env.Details)
+						}
+						if env.Details["vm_id"] != vmUUID {
+							t.Errorf("cli-json details.vm_id=%v want %s (%+v)", env.Details["vm_id"], vmUUID, env.Details)
+						}
+						combined = env.Message + "\n" + env.Hint
+
+					case "mcp":
+						i18n.SetLang(i18n.EN)
+						raw := stdioRaw(t, parityServers(t).stdio, "deploy", map[string]any{"confirmed": true})
+						reply, _ := roDecode(t, raw)
+						fields := parseObject(reply.text)
+						if !reply.isErr || fields["reason"] != tc.wantReason {
+							t.Fatalf("unexpected MCP deploy reply: %s", raw)
+						}
+						if fields["status"] != "partial" {
+							t.Errorf("mcp status=%v want partial (%s)", fields["status"], reply.text)
+						}
+						if fields["vm_id"] != vmUUID {
+							t.Errorf("mcp vm_id=%v want %s (%s)", fields["vm_id"], vmUUID, reply.text)
+						}
+						logText, _ := fields["log"].(string)
+						progressOut = logText
+						msg, _ := fields["error"].(string)
+						hint, _ := fields["hint"].(string)
+						combined = msg + "\n" + hint
+					}
+
+					if vmPosts != 1 {
+						t.Fatalf("VM POST count = %d, want 1", vmPosts)
+					}
+					if fipPuts != tc.wantPuts {
+						t.Fatalf("FIP PUT count = %d, want %d", fipPuts, tc.wantPuts)
+					}
+					for _, badStep := range []string{"Public IP:", "Внешний IP:", "Deploying application", "Развёртывание приложения", "waiting for SSH", "ожидание SSH"} {
+						if strings.Contains(progressOut, badStep) {
+							t.Errorf("%s must stop before SSH; found %q in output:\n%s", surface, badStep, progressOut)
+						}
+					}
+
+					switch surface {
+					case "cli-ru":
+						for _, want := range []string{vmUUID, "оплачивается", "evo vm get " + vmUUID, "evo vpc fips", "evo vpc fip-attach", "--vm " + vmUUID, "evo vm delete " + vmUUID, "evo destroy", "спросите человека"} {
+							if !strings.Contains(combined, want) {
+								t.Errorf("cli-ru missing %q:\n%s", want, combined)
+							}
+						}
+						for _, deny := range []string{"vm_get", "list_floating_ips", "fip_attach", "destroy vm_id"} {
+							if strings.Contains(combined, deny) {
+								t.Errorf("cli-ru leaked MCP name %q:\n%s", deny, combined)
+							}
+						}
+					case "cli-en", "cli-json":
+						for _, want := range []string{vmUUID, "billed", "evo vm get " + vmUUID, "evo vpc fips", "evo vpc fip-attach", "--vm " + vmUUID, "evo vm delete " + vmUUID, "evo destroy", "ask the person"} {
+							if !strings.Contains(combined, want) {
+								t.Errorf("%s missing %q:\n%s", surface, want, combined)
+							}
+						}
+						for _, deny := range []string{"vm_get", "vm_list", "list_floating_ips", "fip_attach", "destroy vm_id"} {
+							if strings.Contains(combined, deny) {
+								t.Errorf("%s leaked MCP name %q:\n%s", surface, deny, combined)
+							}
+						}
+					case "mcp":
+						for _, want := range []string{vmUUID, "billed", "vm_get", "list_floating_ips", "fip_attach", "destroy vm_id " + vmUUID, "ask the person"} {
+							if !strings.Contains(combined, want) {
+								t.Errorf("mcp missing %q:\n%s", want, combined)
+							}
+						}
+						for _, deny := range []string{"evo vm get", "evo vpc fips", "evo vpc fip-attach", "evo vm delete", "evo destroy"} {
+							if strings.Contains(combined, deny) {
+								t.Errorf("mcp leaked CLI command %q:\n%s", deny, combined)
 							}
 						}
 					}

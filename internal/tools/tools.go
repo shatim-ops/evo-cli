@@ -2204,6 +2204,9 @@ func deployFields(err error, fields map[string]any) map[string]any {
 	}
 	var ce *clierrors.CLIError
 	if stderrors.As(err, &ce) {
+		if status, _ := ce.Details["status"].(string); status == "partial" {
+			add("status", status)
+		}
 		if out, _ := ce.Details["output"].(string); out != "" {
 			add("output", out)
 		}
@@ -3183,8 +3186,8 @@ func provisionFailedMsg(cli bool, vmID, vmStatus, fipNote, notInState string) st
 			)
 		}
 		return i18n.Tf(
-			"VM %[1]s entered state %[2]s. Check it and ask the person whether to delete it (destroy vm_id %[1]s).%[3]s%[4]s",
-			"ВМ %[1]s перешла в состояние %[2]s. Проверьте её командой evo vm get %[1]s и спросите человека, удалять ли ВМ (evo vm delete %[1]s).%[3]s%[4]s",
+			"VM %[1]s entered state %[2]s and is billed. Check it and ask the person whether to delete it (destroy vm_id %[1]s).%[3]s%[4]s",
+			"ВМ %[1]s перешла в состояние %[2]s и оплачивается. Проверьте её командой evo vm get %[1]s и спросите человека, удалять ли ВМ (evo vm delete %[1]s).%[3]s%[4]s",
 			vmID, quoteCloud(vmStatus), fipNote, notInState,
 		)
 	}
@@ -3196,8 +3199,8 @@ func provisionFailedMsg(cli bool, vmID, vmStatus, fipNote, notInState string) st
 		)
 	}
 	return i18n.Tf(
-		"VM %[1]s entered state %[2]s. Find it with vm_list (or evo vm list) and ask the person whether to delete it (destroy).%[3]s%[4]s",
-		"ВМ %[1]s перешла в состояние %[2]s. Найдите её через evo vm list и спросите человека, удалять ли ВМ.%[3]s%[4]s",
+		"VM %[1]s entered state %[2]s and is billed. Find it with vm_list (or evo vm list) and ask the person whether to delete it (destroy).%[3]s%[4]s",
+		"ВМ %[1]s перешла в состояние %[2]s и оплачивается. Найдите её через evo vm list и спросите человека, удалять ли ВМ.%[3]s%[4]s",
 		quoteCloud(vmID), quoteCloud(vmStatus), fipNote, notInState,
 	)
 }
@@ -4608,7 +4611,7 @@ func provisionNoPublicIP(cli bool, res map[string]any, vmID, fipID string, fipEr
 			"Посмотрите свободные адреса командой evo vpc fips и найдите ВМ %s через evo vm list, затем привяжите выбранный адрес командой evo vpc fip-attach <адрес> --vm <id>. Если хотите удалить ВМ, спросите человека.", quoteCloud(vmID))
 	}
 	return errAnswer(clierrors.Wrap(code,
-		i18n.Tf("VM %s is active, but its public IP was not attached (%v)", "ВМ %s работает, но публичный IP не привязан: %v", id, fipErr),
+		i18n.Tf("VM %s is active and billed, but its public IP was not attached (%v)", "ВМ %s работает и оплачивается, но публичный IP не привязан: %v", id, fipErr),
 		hint,
 		fipErr), res)
 }

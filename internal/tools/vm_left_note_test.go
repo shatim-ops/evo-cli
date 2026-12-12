@@ -117,11 +117,11 @@ func TestVMLeftHints_CLICommandsAndNonUUIDGuard(t *testing.T) {
 		{
 			name:      "provisionFailedMsgMCP",
 			render:    func(id string) string { return provisionFailedMsg(false, id, "error_creating", "", "") },
-			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
-			enWant:    []string{"destroy vm_id " + validID, "ask the person"},
+			ruWant:    []string{"оплачивается", "evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
+			enWant:    []string{"billed", "destroy vm_id " + validID, "ask the person"},
 			ruDeny:    []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
-			badRuWant: []string{"спросите человека"},
-			badEnWant: []string{"ask the person"},
+			badRuWant: []string{"оплачивается", "спросите человека"},
+			badEnWant: []string{"billed", "ask the person"},
 			badPrefix: []string{
 				"evo vm get ", "evo vm delete ", "destroy vm_id ",
 			},

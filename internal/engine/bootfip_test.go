@@ -7,6 +7,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -210,5 +212,264 @@ func TestAssignFloatingIP_AfterAYesAnotherName(t *testing.T) {
 	}
 	if len(sf.LostFloatingIPs) != 1 {
 		t.Fatalf("marks %+v; want the first address's kept", sf.LostFloatingIPs)
+	}
+}
+
+type fipAttachTestCloud struct {
+	*mockCloudAPI
+	mu        sync.Mutex
+	vmID      string
+	fip       *provision.FloatingIP
+	afterPut  *provision.FloatingIP
+	attachErr error
+	puts      int
+}
+
+func (c *fipAttachTestCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	c.mu.Lock()
+	c.createReq = req
+	c.createCalled = true
+	id := c.vmID
+	c.mu.Unlock()
+	return &provision.VM{ID: id, Name: req.Name, Status: "creating"}, nil
+}
+
+func (c *fipAttachTestCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	return &provision.VM{ID: id, Name: "evo-app", Status: "running"}, nil
+}
+
+func (c *fipAttachTestCloud) CreateFloatingIP(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cp := *c.fip
+	if cp.Name == "" {
+		cp.Name = req.Name
+	}
+	return &cp, nil
+}
+
+func (c *fipAttachTestCloud) GetFloatingIP(_ context.Context, _ string) (*provision.FloatingIP, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.puts > 0 && c.afterPut != nil {
+		cp := *c.afterPut
+		return &cp, nil
+	}
+	cp := *c.fip
+	return &cp, nil
+}
+
+func (c *fipAttachTestCloud) AttachFloatingIP(_ context.Context, _, _, _, _ string) (*provision.FloatingIP, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.puts++
+	if c.attachErr != nil {
+		return nil, c.attachErr
+	}
+	if c.afterPut != nil {
+		cp := *c.afterPut
+		return &cp, nil
+	}
+	cp := *c.fip
+	return &cp, nil
+}
+
+// When PUT floating IP fails (HTTP 500) and the follow-up GET confirms the
+// address is NOT bound to the VM, deploy must NOT announce "Public IP:" or
+// enter SSH; it must stop with a partial error containing the VM UUID, billing
+// warning, recovery commands, and ask-the-person guidance, while recording
+// FloatingIPID for destroy.
+func TestDeploy_FIPAttach500_UnconfirmedStopsBeforeSSH(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const vmUUID = "00000000-0000-4000-8000-00000000e101"
+	const fipUUID = "00000000-0000-4000-8000-00000000e102"
+
+	for _, tc := range []struct {
+		name string
+		lang string
+		mcp  bool
+		ip   string
+		want []string
+		deny []string
+	}{
+		{
+			name: "cli_en_known_ip",
+			lang: i18n.EN,
+			ip:   "192.0.2.10",
+			want: []string{vmUUID, "billed", "evo vm get " + vmUUID, "evo vpc fips", "evo vpc fip-attach", "--vm " + vmUUID, "evo vm delete " + vmUUID, "evo destroy", "ask the person"},
+			deny: []string{"vm_get", "list_floating_ips", "fip_attach", "destroy vm_id"},
+		},
+		{
+			name: "cli_ru_known_ip",
+			lang: i18n.RU,
+			ip:   "192.0.2.10",
+			want: []string{vmUUID, "оплачивается", "evo vm get " + vmUUID, "evo vpc fips", "evo vpc fip-attach", "--vm " + vmUUID, "evo vm delete " + vmUUID, "evo destroy", "спросите человека"},
+			deny: []string{"vm_get", "list_floating_ips", "fip_attach", "destroy vm_id"},
+		},
+		{
+			name: "cli_en_empty_ip",
+			lang: i18n.EN,
+			ip:   "",
+			want: []string{vmUUID, "billed", "evo vm get " + vmUUID, "evo vpc fips", "evo vpc fip-attach", "--vm " + vmUUID, "evo vm delete " + vmUUID, "ask the person"},
+			deny: []string{"vm_get", "list_floating_ips", "fip_attach", "destroy vm_id"},
+		},
+		{
+			name: "mcp_known_ip",
+			lang: i18n.EN,
+			mcp:  true,
+			ip:   "192.0.2.10",
+			want: []string{vmUUID, "billed", "vm_get", "list_floating_ips", "fip_attach", "destroy vm_id " + vmUUID, "ask the person"},
+			deny: []string{"evo vm get", "evo vpc fips", "evo vpc fip-attach", "evo vm delete", "evo destroy"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			cloud := &fipAttachTestCloud{
+				mockCloudAPI: &mockCloudAPI{},
+				vmID:         vmUUID,
+				fip:          &provision.FloatingIP{ID: fipUUID, IPAddress: tc.ip, State: "available"},
+				attachErr:    clerrors.Wrap(clerrors.CodeAPIError, "API returned status 500", "", &provision.StatusError{Status: 500}),
+			}
+			dep := newMockDeployer()
+			var out bytes.Buffer
+			eng, dir := newTestEngine(t, cloud.mockCloudAPI, dep)
+			eng.Cloud = cloud
+			eng.Printer = output.NewWithWriter(&out, output.ModePlain, false)
+			opts := newDeployOpts(t, dir)
+			opts.MCP = tc.mcp
+
+			err := eng.Deploy(context.Background(), opts)
+			if err == nil {
+				t.Fatalf("deploy succeeded after PUT 500; want partial error before SSH")
+			}
+			if cloud.puts != 1 {
+				t.Fatalf("AttachFloatingIP calls = %d, want 1", cloud.puts)
+			}
+			if dep.connectCalled || dep.connectCalls != 0 {
+				t.Fatalf("SSH was attempted (%d calls) after unconfirmed floating IP PUT 500", dep.connectCalls)
+			}
+			if strings.Contains(out.String(), "Public IP:") || strings.Contains(out.String(), "Внешний IP:") {
+				t.Errorf("printed unconfirmed public IP:\n%s", out.String())
+			}
+			if strings.Contains(out.String(), "Deploying application") || strings.Contains(out.String(), "Развёртывание приложения") {
+				t.Errorf("entered step 4 after unconfirmed floating IP:\n%s", out.String())
+			}
+			var ce *clerrors.CLIError
+			if !stderrors.As(err, &ce) {
+				t.Fatalf("err = %T %v, want *CLIError", err, err)
+			}
+			if ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+				t.Fatalf("code=%q details=%+v, want API_ERROR + status=partial", ce.Code, ce.Details)
+			}
+			combined := ce.Message + "\n" + ce.Hint
+			for _, w := range tc.want {
+				if !strings.Contains(combined, w) {
+					t.Errorf("error+hint missing %q:\n%s", w, combined)
+				}
+			}
+			for _, d := range tc.deny {
+				if strings.Contains(combined, d) {
+					t.Errorf("error+hint leaked %q:\n%s", d, combined)
+				}
+			}
+			a := readActive(t, dir)
+			if a == nil || a.VMID != vmUUID || a.FloatingIPID != fipUUID || a.VMIP != "" || a.Status != "provisioned" {
+				t.Fatalf("state = %+v, want vm=%s fip=%s empty VMIP and status=provisioned", a, vmUUID, fipUUID)
+			}
+		})
+	}
+}
+
+// When PUT floating IP returns HTTP 500, but the follow-up GET confirms the
+// address is actually in_use and bound to the target VM, deploy continues and
+// succeeds.
+func TestDeploy_FIPAttach500_ConfirmedOnVMContinues(t *testing.T) {
+	const vmUUID = "00000000-0000-4000-8000-00000000e201"
+	const fipUUID = "00000000-0000-4000-8000-00000000e202"
+
+	cloud := &fipAttachTestCloud{
+		mockCloudAPI: &mockCloudAPI{},
+		vmID:         vmUUID,
+		fip:          &provision.FloatingIP{ID: fipUUID, IPAddress: "192.0.2.10", State: "available"},
+		afterPut: &provision.FloatingIP{
+			ID:        fipUUID,
+			IPAddress: "192.0.2.10",
+			State:     "in_use",
+			VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+		},
+		attachErr: clerrors.Wrap(clerrors.CodeAPIError, "API returned status 500", "", &provision.StatusError{Status: 500}),
+	}
+	dep := newMockDeployer()
+	eng, dir := newTestEngine(t, cloud.mockCloudAPI, dep)
+	eng.Cloud = cloud
+
+	if err := eng.Deploy(context.Background(), newDeployOpts(t, dir)); err != nil {
+		t.Fatalf("deploy should continue when follow-up GET confirms FIP is bound to VM: %v", err)
+	}
+	if cloud.puts != 1 {
+		t.Fatalf("AttachFloatingIP calls = %d, want 1", cloud.puts)
+	}
+	if !dep.connectCalled {
+		t.Fatalf("expected SSH deploy to proceed after confirmed attachment")
+	}
+	a := readActive(t, dir)
+	if a == nil || a.VMIP != "192.0.2.10" || a.FloatingIPID != fipUUID || a.Status != "running" {
+		t.Fatalf("state = %+v, want running with confirmed IP 192.0.2.10", a)
+	}
+}
+
+// Resumed deploy (e.g. MCP call after budget expired while waiting for boot FIP)
+// must check/attach the recorded FIP via PUT instead of jumping straight to SSH
+// with an unconfirmed address.
+func TestDeploy_FIPAttach500_ResumedFromProvisionedStopsBeforeSSH(t *testing.T) {
+	const vmUUID = "00000000-0000-4000-8000-00000000e301"
+	const fipUUID = "00000000-0000-4000-8000-00000000e302"
+
+	cloud := &fipAttachTestCloud{
+		mockCloudAPI: &mockCloudAPI{},
+		vmID:         vmUUID,
+		fip:          &provision.FloatingIP{ID: fipUUID, IPAddress: "192.0.2.10", State: "available"},
+		attachErr:    clerrors.Wrap(clerrors.CodeAPIError, "API returned status 500", "", &provision.StatusError{Status: 500}),
+	}
+	dep := newMockDeployer()
+	eng, dir := newTestEngine(t, cloud.mockCloudAPI, dep)
+	eng.Cloud = cloud
+	sf := &state.File{Version: 1}
+	sf.UpsertDeployment(state.DeploymentRecord{
+		ID:           vmUUID,
+		VMID:         vmUUID,
+		FloatingIPID: fipUUID,
+		ProjectID:    eng.Config.ProjectID,
+		Region:       testZoneID,
+		SSHUser:      "user1",
+		Status:       "provisioned",
+		ComposeHash:  "old",
+	})
+	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := newDeployOpts(t, dir)
+	opts.MCP = true
+	err := eng.Deploy(context.Background(), opts)
+	if err == nil {
+		t.Fatalf("resumed deploy succeeded despite PUT 500")
+	}
+	if cloud.puts != 1 {
+		t.Fatalf("AttachFloatingIP calls = %d, want 1", cloud.puts)
+	}
+	if dep.connectCalled {
+		t.Fatalf("SSH must not be attempted on resumed deploy when PUT fails")
+	}
+	var ce *clerrors.CLIError
+	if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+		t.Fatalf("err = %v, want API_ERROR + status=partial", err)
+	}
+	for _, want := range []string{vmUUID, "billed", "vm_get", "list_floating_ips", "fip_attach", "destroy vm_id " + vmUUID, "ask the person"} {
+		if !strings.Contains(ce.Message+"\n"+ce.Hint, want) {
+			t.Errorf("resumed MCP error missing %q:\n%s\n%s", want, ce.Message, ce.Hint)
+		}
 	}
 }

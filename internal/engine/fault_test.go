@@ -417,13 +417,19 @@ func TestFault_Deploy_EmptyStatusTimesOutAndRetryReuses(t *testing.T) {
 func TestFault_Deploy_FIPStaysDownIsRecorded(t *testing.T) {
 	faultIsolate(t)
 	cloud := &faultCloud{fipDown: true}
-	eng, buf, dir := faultEngine(t, cloud, &faultDeployer{})
-	if err := faultDeploy(t, eng, dir); err != nil {
-		t.Fatalf("deploy: %v\nout=%s", err, buf.String())
+	dep := &faultDeployer{}
+	eng, buf, dir := faultEngine(t, cloud, dep)
+	err := faultDeploy(t, eng, dir)
+	faultWantExit(t, err, clerrors.ExitAPI, clerrors.CodeAPIError)
+	if dep.connects != 0 {
+		t.Fatalf("SSH must not be attempted when floating IP attachment fails (connects=%d)\nout=%s", dep.connects, buf.String())
+	}
+	if strings.Contains(buf.String(), "Public IP:") || strings.Contains(buf.String(), "Deploying application") {
+		t.Fatalf("deploy announced unconfirmed public IP or entered SSH phase:\n%s", buf.String())
 	}
 	active := faultState(t, dir).ActiveDeployment()
-	if active == nil || active.FloatingIPID == "" || active.Status != "running" {
-		t.Fatalf("state %+v", active)
+	if active == nil || active.FloatingIPID == "" || active.VMIP != "" || active.Status != "provisioned" {
+		t.Fatalf("state %+v, want recorded FloatingIPID, empty VMIP, and provisioned status", active)
 	}
 	if len(cloud.liveFIPs()) != 1 || cloud.liveFIPs()[0].ID != active.FloatingIPID {
 		t.Fatalf("fips %+v", cloud.liveFIPs())

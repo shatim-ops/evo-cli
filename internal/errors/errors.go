@@ -81,7 +81,9 @@ func Prefix(prefix string, err error) error {
 func Suffix(err error, suffix string) error {
 	var ce *CLIError
 	if stderrors.As(err, &ce) {
-		return Wrap(ce.Code, ce.Message+suffix, ce.Hint, err)
+		out := Wrap(ce.Code, ce.Message+suffix, ce.Hint, err)
+		out.Details = ce.Details
+		return out
 	}
 	return fmt.Errorf(i18n.T("%w%s", "%w%s"), err, suffix)
 }
