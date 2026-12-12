@@ -876,7 +876,9 @@ func forgetDeletedMade(root, name string, args map[string]any, answer string, ow
 func forgetMadeOf(journal, file string) {
 	dir := filepath.Dir(file)
 	name := filepath.Base(file)
-	if (dir != filepath.Join(journal, "made") && dir != filepath.Join(journal, "observed")) || !madeName.MatchString(name) {
+	if (dir != filepath.Join(journal, "made") &&
+		dir != filepath.Join(journal, "observed") &&
+		dir != filepath.Join(journal, "deleting")) || !madeName.MatchString(name) {
 		return
 	}
 	info, err := os.Lstat(dir)

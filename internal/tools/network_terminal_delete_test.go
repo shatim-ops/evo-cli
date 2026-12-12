@@ -5,13 +5,17 @@
 package tools
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
@@ -876,6 +880,342 @@ func TestVpcRouteDelete_StandaloneReceiptPreservesOperationAndNextTool(t *testin
 					t.Fatalf("total deletes=%d, want 1", deletes)
 				}
 			})
+		}
+	}
+}
+
+func deleteReceiptEntries(t *testing.T, root string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(deleteReceiptDir(root))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatalf("read deleting receipt dir: %v", err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	slices.Sort(names)
+	return names
+}
+
+// Standalone vpc_route_delete receipts in deleting/ must:
+//  1. keep returning operation_id and next_tool=vpc_operation while done:false
+//     with no second DELETE,
+//  2. be removed from deleting/ when the operation finishes with an error and
+//     the route remains CREATED,
+//  3. allow a subsequent confirmed delete attempt to send exactly one new
+//     DELETE and save the new receipt,
+//  4. never be removed if a newer generation replaced the file on disk after
+//     the snapshot was taken.
+func TestDeleteStandaloneVpcRouteReceiptRetirement(t *testing.T) {
+	postPath := "/v1/vpcs/" + faultVPC + "/routes/static"
+	operationPath := "/v1/vpcs/operations/"
+	deleteArgs := func(confirmed bool) map[string]any {
+		return map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": confirmed}
+	}
+
+	for _, mode := range []string{"poll_then_retry", "preview_then_retry", "direct_confirmed_retry"} {
+		t.Run(mode, func(t *testing.T) {
+			faultToolsIsolate(t)
+			root := t.TempDir()
+			routeStatus := "ROUTE_STATUS_CREATED"
+			op1Done := false
+			op1Failed := false
+			deletes, polls := 0, 0
+			sawCleanDirBeforeSecondDelete := false
+
+			api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+				switch {
+				case req.Method == http.MethodDelete && req.URL.Path == postPath+"/"+resMine:
+					deletes++
+					if deletes == 2 {
+						sawCleanDirBeforeSecondDelete = len(deleteReceiptEntries(t, root)) == 0
+					}
+					op := resOther
+					if deletes > 1 {
+						op = zoneOther
+					}
+					routeStatus = "ROUTE_STATUS_DELETING"
+					fmt.Fprintf(w, `{"id":%q,"done":false}`, op)
+				case req.Method == http.MethodGet && req.URL.Path == operationPath+resOther:
+					polls++
+					op := map[string]any{"id": resOther, "done": op1Done, "resourceId": resMine}
+					if op1Failed {
+						op["error"] = map[string]any{"code": 13, "message": "delete failed"}
+					}
+					_ = json.NewEncoder(w).Encode(op)
+				case req.Method == http.MethodGet && req.URL.Path == postPath:
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"routes": []map[string]any{{
+							"id":     resMine,
+							"subnet": "192.0.2.0/24",
+							"status": routeStatus,
+							"vpcId":  faultVPC,
+						}},
+					})
+				case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+					fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
+				case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+resMine:
+					http.Error(w, `{"code":5,"message":"not a VPC"}`, http.StatusNotFound)
+				default:
+					t.Fatalf("unexpected %s %s", req.Method, req.URL)
+				}
+				return true
+			}}
+			fresh := func() *Registry { r := apiFakeRegistry(t, api); r.SetStateDir(root); return r }
+
+			// Step 1: initial standalone DELETE (no prior vpc_route_create receipt).
+			m1, reply1, bad1 := callNamed(t, fresh(), "vpc_route_delete", deleteArgs(true))
+			next1, _ := m1["next_args"].(map[string]any)
+			if bad1 || m1["status"] != "deleting" || m1["operation_id"] != resOther || m1["next_tool"] != "vpc_operation" || next1["operation_id"] != resOther || deletes != 1 {
+				t.Fatalf("step 1 delete: deletes=%d %s", deletes, reply1)
+			}
+			if files := deleteReceiptEntries(t, root); len(files) != 1 {
+				t.Fatalf("step 1 expected 1 deleting receipt, got %v", files)
+			}
+
+			// Outcome 1 (done:false): repeat confirmed delete preserves operation_id and next_tool with deletes=1.
+			m2, reply2, bad2 := callNamed(t, fresh(), "vpc_route_delete", deleteArgs(true))
+			next2, _ := m2["next_args"].(map[string]any)
+			if bad2 || m2["status"] != "deleting" || m2["already_deleting"] != true ||
+				m2["operation_id"] != resOther || m2["next_tool"] != "vpc_operation" || next2["operation_id"] != resOther {
+				t.Fatalf("outcome 1 (done:false): %s", reply2)
+			}
+			if deletes != 1 || polls != 1 {
+				t.Fatalf("outcome 1 counts: deletes=%d polls=%d, want 1, 1", deletes, polls)
+			}
+
+			// Transition to terminal refusal: done:true with error, route back in CREATED.
+			op1Done = true
+			op1Failed = true
+			routeStatus = "ROUTE_STATUS_CREATED"
+
+			switch mode {
+			case "poll_then_retry":
+				// Outcome 2: polling the refused operation removes the stale receipt from deleting/.
+				mPoll, replyPoll, badPoll := callNamed(t, fresh(), "vpc_operation", map[string]any{
+					"operation_id": resOther,
+					"wait_seconds": 0,
+				})
+				if badPoll || mPoll["done"] != true {
+					t.Fatalf("outcome 2 poll: %s", replyPoll)
+				}
+				if files := deleteReceiptEntries(t, root); len(files) != 0 {
+					t.Fatalf("outcome 2 expected deleting receipt removed after poll, got %v", files)
+				}
+
+				// Outcome 3: new confirmed delete sends exactly 1 new DELETE (total 2) and writes the new receipt.
+				m3, reply3, bad3 := callNamed(t, fresh(), "vpc_route_delete", deleteArgs(true))
+				next3, _ := m3["next_args"].(map[string]any)
+				if bad3 || m3["status"] != "deleting" || m3["operation_id"] != zoneOther || m3["next_tool"] != "vpc_operation" || next3["operation_id"] != zoneOther {
+					t.Fatalf("outcome 3 retry delete: %s", reply3)
+				}
+			case "preview_then_retry":
+				// Outcome 2: preview call retires the stale receipt from deleting/ without sending DELETE.
+				mPrev, replyPrev, badPrev := callNamed(t, fresh(), "vpc_route_delete", deleteArgs(false))
+				if !badPrev || mPrev["status"] != "confirmation_required" || deletes != 1 {
+					t.Fatalf("outcome 2 preview: deletes=%d %s", deletes, replyPrev)
+				}
+				if files := deleteReceiptEntries(t, root); len(files) != 0 {
+					t.Fatalf("outcome 2 expected deleting receipt removed after preview, got %v", files)
+				}
+
+				// Outcome 3: confirmed delete sends exactly 1 new DELETE (total 2).
+				m3, reply3, bad3 := callNamed(t, fresh(), "vpc_route_delete", deleteArgs(true))
+				next3, _ := m3["next_args"].(map[string]any)
+				if bad3 || m3["status"] != "deleting" || m3["operation_id"] != zoneOther || m3["next_tool"] != "vpc_operation" || next3["operation_id"] != zoneOther {
+					t.Fatalf("outcome 3 retry delete: %s", reply3)
+				}
+			case "direct_confirmed_retry":
+				// Outcomes 2 & 3 in one confirmed call: old receipt is removed from deleting/
+				// and excluded from the current delete plan, allowing exactly 1 new DELETE.
+				m3, reply3, bad3 := callNamed(t, fresh(), "vpc_route_delete", deleteArgs(true))
+				next3, _ := m3["next_args"].(map[string]any)
+				if bad3 || m3["status"] != "deleting" || m3["operation_id"] != zoneOther || m3["next_tool"] != "vpc_operation" || next3["operation_id"] != zoneOther {
+					t.Fatalf("outcomes 2+3 direct confirmed retry: %s", reply3)
+				}
+			}
+
+			if deletes != 2 {
+				t.Fatalf("expected total deletes=2, got %d", deletes)
+			}
+			if !sawCleanDirBeforeSecondDelete {
+				t.Fatalf("expected old deleting receipt to be gone from disk before second DELETE")
+			}
+			files := deleteReceiptEntries(t, root)
+			if len(files) != 1 {
+				t.Fatalf("expected 1 new deleting receipt after second DELETE, got %v", files)
+			}
+			data, err := os.ReadFile(filepath.Join(deleteReceiptDir(root), files[0]))
+			if err != nil {
+				t.Fatalf("read new deleting receipt: %v", err)
+			}
+			var saved madeCall
+			if err := json.Unmarshal(data, &saved); err != nil || saved.DeleteOperation != zoneOther {
+				t.Fatalf("expected new receipt for %s, got %s (%v)", zoneOther, data, err)
+			}
+		})
+	}
+
+	// Race / generation mismatch: if the file in deleting/ changed on disk after
+	// snapshot, cleanup must NOT delete the newer generation.
+	for _, caller := range []string{"vpc_route_delete", "vpc_operation"} {
+		t.Run("generation_mismatch/"+caller, func(t *testing.T) {
+			faultToolsIsolate(t)
+			root := t.TempDir()
+			routeStatus := "ROUTE_STATUS_CREATED"
+			deletes := 0
+			var receiptPath string
+			var replacedBytes []byte
+
+			api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+				switch {
+				case req.Method == http.MethodDelete && req.URL.Path == postPath+"/"+resMine:
+					deletes++
+					fmt.Fprintf(w, `{"id":%q,"done":false}`, resOther)
+				case req.Method == http.MethodGet && req.URL.Path == operationPath+resOther:
+					if receiptPath != "" && len(replacedBytes) == 0 {
+						raw, err := os.ReadFile(receiptPath)
+						if err != nil {
+							t.Fatalf("read receipt before swap: %v", err)
+						}
+						var newer madeCall
+						if err := json.Unmarshal(raw, &newer); err != nil {
+							t.Fatalf("unmarshal receipt before swap: %v", err)
+						}
+						newer.DeleteOperation = zoneOther
+						newer.DeleteStartedAt++
+						replacedBytes, err = json.Marshal(newer)
+						if err != nil {
+							t.Fatalf("marshal replacement receipt: %v", err)
+						}
+						if err := os.WriteFile(receiptPath, replacedBytes, 0600); err != nil {
+							t.Fatalf("write replacement receipt: %v", err)
+						}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id":         resOther,
+						"done":       true,
+						"resourceId": resMine,
+						"error":      map[string]any{"code": 13, "message": "delete failed"},
+					})
+				case req.Method == http.MethodGet && req.URL.Path == postPath:
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"routes": []map[string]any{{
+							"id":     resMine,
+							"subnet": "192.0.2.0/24",
+							"status": routeStatus,
+							"vpcId":  faultVPC,
+						}},
+					})
+				case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+					fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
+				case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+resMine:
+					http.Error(w, `{"code":5,"message":"not a VPC"}`, http.StatusNotFound)
+				default:
+					t.Fatalf("unexpected %s %s", req.Method, req.URL)
+				}
+				return true
+			}}
+			fresh := func() *Registry { r := apiFakeRegistry(t, api); r.SetStateDir(root); return r }
+
+			if _, reply1, bad1 := callNamed(t, fresh(), "vpc_route_delete", deleteArgs(true)); bad1 || deletes != 1 {
+				t.Fatalf("step 1 delete: deletes=%d %s", deletes, reply1)
+			}
+			files := deleteReceiptEntries(t, root)
+			if len(files) != 1 {
+				t.Fatalf("expected 1 receipt after step 1, got %v", files)
+			}
+			receiptPath = filepath.Join(deleteReceiptDir(root), files[0])
+
+			if caller == "vpc_route_delete" {
+				m, reply, bad := callNamed(t, fresh(), "vpc_route_delete", deleteArgs(true))
+				if !bad || m["reason"] != "CONFIRMATION_REQUIRED" || deletes != 1 {
+					t.Fatalf("expected safe stop on generation mismatch without second DELETE, got deletes=%d %s", deletes, reply)
+				}
+			} else {
+				m, reply, bad := callNamed(t, fresh(), "vpc_operation", map[string]any{
+					"operation_id": resOther,
+					"wait_seconds": 0,
+				})
+				if bad || m["done"] != true {
+					t.Fatalf("poll during generation mismatch: %s", reply)
+				}
+			}
+
+			if len(replacedBytes) == 0 {
+				t.Fatal("test setup error: receipt was not replaced during operation poll")
+			}
+			stillThere, err := os.ReadFile(receiptPath)
+			if err != nil {
+				t.Fatalf("replacement receipt was unexpectedly removed: %v", err)
+			}
+			if !bytes.Equal(stillThere, replacedBytes) {
+				t.Fatalf("replacement receipt content changed: got %s, want %s", stillThere, replacedBytes)
+			}
+		})
+	}
+}
+
+func TestDeleteForgetMadeOfGuards(t *testing.T) {
+	root := t.TempDir()
+	journal := intent.Dir(root)
+	validName := "0123456789abcdef01234567.json"
+
+	delDir := deleteReceiptDir(root)
+	otherDir := filepath.Join(journal, "other")
+	for _, dir := range []string{delDir, otherDir} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Regular receipt file in deleting/ is removed.
+	validFile := filepath.Join(delDir, validName)
+	if err := os.WriteFile(validFile, []byte(`{"ok":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	forgetMadeOf(journal, validFile)
+	if _, err := os.Lstat(validFile); !os.IsNotExist(err) {
+		t.Fatalf("expected valid deleting receipt to be removed, err=%v", err)
+	}
+
+	// File with invalid name in deleting/ must NOT be removed.
+	badNameFile := filepath.Join(delDir, "not-a-receipt.json")
+	if err := os.WriteFile(badNameFile, []byte(`keep`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	forgetMadeOf(journal, badNameFile)
+	if _, err := os.Lstat(badNameFile); err != nil {
+		t.Fatalf("non-receipt file in deleting/ must not be removed: %v", err)
+	}
+
+	// Regular file with valid receipt name in an unrelated directory must NOT be removed.
+	otherFile := filepath.Join(otherDir, validName)
+	if err := os.WriteFile(otherFile, []byte(`keep`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	forgetMadeOf(journal, otherFile)
+	if _, err := os.Lstat(otherFile); err != nil {
+		t.Fatalf("file outside receipt dirs must not be removed: %v", err)
+	}
+
+	// Symlink in deleting/ must NOT be removed and its target must stay intact.
+	targetFile := filepath.Join(root, "target.txt")
+	if err := os.WriteFile(targetFile, []byte(`keep`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	linkFile := filepath.Join(delDir, validName)
+	if err := os.Symlink(targetFile, linkFile); err == nil {
+		forgetMadeOf(journal, linkFile)
+		if info, err := os.Lstat(linkFile); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlink in deleting/ must not be removed: info=%v err=%v", info, err)
+		}
+		if _, err := os.Stat(targetFile); err != nil {
+			t.Fatalf("symlink target must remain intact: %v", err)
 		}
 	}
 }

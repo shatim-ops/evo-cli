@@ -250,6 +250,9 @@ func (d *networkDeletion) replace(ctx context.Context, next *madeCall) bool {
 // The create reservation already holds the same target lock. Compare the
 // snapshot on both paths so a later receipt can never be retired by this poll.
 func (d *networkDeletion) replaceLocked(next *madeCall) bool {
+	if len(d.before) == 0 {
+		return false
+	}
 	current, err := config.ReadFileNoFollow(d.file)
 	if err != nil || !bytes.Equal(current, d.before) {
 		return false
@@ -260,6 +263,7 @@ func (d *networkDeletion) replaceLocked(next *madeCall) bool {
 			return false
 		}
 		d.before = nil
+		d.made = madeCall{}
 		return true
 	}
 	data, err := json.Marshal(next)
@@ -337,7 +341,7 @@ const (
 )
 
 func isPendingDeleteReceipt(d *networkDeletion) bool {
-	return d != nil && (d.made.DeleteOperation != "" || d.made.DeleteStartedAt != 0)
+	return d != nil && len(d.before) > 0 && (d.made.DeleteOperation != "" || d.made.DeleteStartedAt != 0)
 }
 
 func hasPendingDelete(receipts []networkDeletion) bool {
@@ -387,12 +391,20 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		tool := decls[create].Created.delete
 		id := stringArg(args, decls[tool].Delete.arg)
 		async := receiptOperation(create) != ""
+		retireReceipt := func(target *networkDeletion) {
+			for i := range receipts {
+				if &receipts[i] == target {
+					receipts = append(receipts[:i], receipts[i+1:]...)
+					return
+				}
+			}
+		}
 		match := func(ctx context.Context, gone bool) (*networkDeletion, bool) {
 			var found *networkDeletion
 			ambiguous := false
 			for i := range receipts {
 				d := &receipts[i]
-				if d.made.ID != "" && d.made.ID != id || gone && !d.previouslySeen(id) {
+				if len(d.before) == 0 || d.made.ID != "" && d.made.ID != id || gone && !d.previouslySeen(id) {
 					continue
 				}
 				switch r.deleteResourceMatches(ctx, d, args, id, gone) {
@@ -453,9 +465,13 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					return deleteProgress(previous, id, "deleting"), false, true
 				}
 				if d.standalone {
-					if !d.replace(ctx, nil) && priorAnswer == "" {
-						return safeRetryStop(false), true, true
+					if !d.replace(ctx, nil) {
+						if priorAnswer == "" {
+							return safeRetryStop(false), true, true
+						}
+						return "", false, false
 					}
+					retireReceipt(d)
 				} else {
 					previous = previous.withoutDelete()
 					if !d.replace(ctx, &previous) && priorAnswer == "" {
@@ -477,7 +493,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							switch state := r.readDeleteOperation(ctx, d.made); state {
 							case deleteRefused:
 								if d.standalone {
-									d.replace(ctx, nil)
+									if d.replace(ctx, nil) {
+										retireReceipt(d)
+									}
 								} else {
 									previous := d.made.withoutDelete()
 									d.replace(ctx, &previous)
@@ -491,7 +509,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 								}
 							}
 						}
-						d.replace(ctx, nil)
+						if d.replace(ctx, nil) {
+							retireReceipt(d)
+						}
 					}
 				case "deleting":
 					if async {
@@ -522,6 +542,18 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			if ambiguous {
 				return errResult(pendingDeleteAmbiguousErr()), true
 			}
+			if d != nil && async {
+				standalone := d.standalone
+				if ans, isErr, handled := resolvePending(ctx, d, ""); handled {
+					return ans, isErr
+				}
+				if standalone {
+					d, ambiguous = match(ctx, false)
+					if ambiguous {
+						return errResult(pendingDeleteAmbiguousErr()), true
+					}
+				}
+			}
 			if d == nil {
 				if !standaloneAsync {
 					return run(ctx)
@@ -536,11 +568,6 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					}
 				}
 				return answer, failed
-			}
-			if async {
-				if ans, isErr, handled := resolvePending(ctx, d, ""); handled {
-					return ans, isErr
-				}
 			}
 			previous := d.made
 			if async && !d.bindDelete(ctx, id, "") {
@@ -574,7 +601,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				return answer, true
 			}
 			if p.deleteDone || st == "deleted" || st == "already_deleted" {
-				d.replace(ctx, nil)
+				if d.replace(ctx, nil) {
+					retireReceipt(d)
+				}
 			}
 			return answer, failed
 		}
