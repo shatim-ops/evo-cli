@@ -332,7 +332,11 @@ func (s *Registry) planSGRuleDelete(ctx context.Context, args map[string]any) (*
 	}
 	p.Preview["rule"] = sgRuleFields(rule)
 	p.Preview["security_group"] = map[string]any{"id": group.ID, "name": group.Name, "default": group.Default}
-	sgUseFields(p.Preview, sgGroupUse(ctx, eng, group))
+	use, err := sgGroupUse(ctx, eng, group)
+	if err != nil {
+		return nil, err
+	}
+	sgUseFields(p.Preview, use)
 	if cutsSSH {
 		p.Preview["cuts_ssh"] = true
 	}

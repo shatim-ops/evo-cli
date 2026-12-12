@@ -1303,7 +1303,10 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 	// Who the rules act on, and the rule of D105: the whole internet on a
 	// shared group needs the person's word — refused before the question,
 	// with or without the consent. Only when a rule would be added.
-	use := sgGroupUse(ctx, eng, target)
+	use, err := sgGroupUse(ctx, eng, target)
+	if err != nil {
+		return nil, err
+	}
 	if len(willOpen) > 0 {
 		if err := internetOnSharedGroup(target, use, portsWords(willOpen, proto), cidr, boolArg(args, allowInternetArg, false)); err != nil {
 			return nil, err

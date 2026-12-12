@@ -191,7 +191,10 @@ func (s *Registry) planSGRuleCreate(ctx context.Context, args map[string]any) (*
 			coveredBy = append(coveredBy, sgRuleFields(r))
 		}
 	}
-	use := sgGroupUse(ctx, eng, group)
+	use, err := sgGroupUse(ctx, eng, group)
+	if err != nil {
+		return nil, err
+	}
 	internet := direction == "ingress" && sourceArg == "cidr" && sgrules.Internet(want.RemoteIPPrefix)
 	if direction == "ingress" && sourceArg == "cidr" {
 		if err := internetOnSharedGroup(group, use, ports+"/"+proto, want.RemoteIPPrefix, boolArg(args, allowInternetArg, false)); err != nil {

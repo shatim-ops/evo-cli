@@ -126,8 +126,20 @@ func listAll[T any](a *CloudRuAdapter, ctx context.Context, path string, q url.V
 
 var errMissingListPage = errors.New("a promised list page was not found")
 
+type incompleteListError struct{ err error }
+
+func (e incompleteListError) Error() string { return e.err.Error() }
+func (e incompleteListError) Unwrap() error { return e.err }
+
+// IsIncompleteList reports whether err came from an incomplete, truncated, or
+// malformed list response rather than an initial transport or service refusal.
+func IsIncompleteList(err error) bool {
+	var inc incompleteListError
+	return errors.As(err, &inc) || pager.IsIncomplete(err)
+}
+
 func invalidListPage(path string) error {
-	return clierrors.New(clierrors.CodeAPIError, i18n.Tf("incomplete or invalid list response for %s", "неполный или некорректный список %s", path), hintUnexpectedFormatVerbose())
+	return incompleteListError{err: clierrors.New(clierrors.CodeAPIError, i18n.Tf("incomplete or invalid list response for %s", "неполный или некорректный список %s", path), hintUnexpectedFormatVerbose())}
 }
 
 // A caller that requires completeness needs whole HTTP 200 pages with
@@ -170,6 +182,9 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 			// list incomplete. A gateway failure already carries API_ERROR.
 			if offset > 0 && (clierrors.Reason(err) == clierrors.CodeNotFound || clierrors.Reason(err) == clierrors.CodeVMNotFound) {
 				return nil, errMissingListPage
+			}
+			if offset > 0 {
+				return nil, incompleteListError{err: err}
 			}
 			return nil, err
 		}
@@ -271,7 +286,7 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 			}
 			return arr, nil
 		}
-		return nil, clierrors.New(clierrors.CodeAPIError, i18n.Tf("failed to decode list response for %s", "не удалось разобрать список %s", path), hintUnexpectedFormatVerbose())
+		return nil, incompleteListError{err: clierrors.New(clierrors.CodeAPIError, i18n.Tf("failed to decode list response for %s", "не удалось разобрать список %s", path), hintUnexpectedFormatVerbose())}
 	}
 	// Past listMaxPages the list is cut short: an error, as pager.All
 	// gives, not a partial list without a word (QA-9).
@@ -405,7 +420,7 @@ func readListPage(resp *http.Response, path string) ([]byte, error) {
 			return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.Tf("timed out reading %s", "истекло время ожидания ответа %s", path),
 				i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите"), err)
 		}
-		return nil, clierrors.Wrap(clierrors.CodeAPIError, i18n.Tf("failed to read response for %s", "не удалось прочитать ответ %s", path), hintUnexpectedFormat(), err)
+		return nil, incompleteListError{err: clierrors.Wrap(clierrors.CodeAPIError, i18n.Tf("failed to read response for %s", "не удалось прочитать ответ %s", path), hintUnexpectedFormat(), err)}
 	}
 
 	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Range") != "" || len(body) > maxListBody || resp.ContentLength > 0 && int64(len(body)) != resp.ContentLength {

@@ -784,3 +784,193 @@ func TestS3RmAndBucketDelete_RejectIncompleteOrContradictoryList(t *testing.T) {
 		}
 	}
 }
+
+// Security group mutations that read GET /api/v1/interfaces for blast-radius
+// checks (open_ports, sg_rule_create, sg_rule_delete) must fail closed with
+// API_ERROR and zero POST/DELETE requests when the interface list omits total
+// or breaks pagination, and must paginate completely when valid.
+func TestInterfacesList_IncompleteBlocksSGWrites(t *testing.T) {
+	const (
+		sgID   = "22222222-2222-4222-8222-222222222222"
+		ruleID = "33333333-3333-4333-8333-333333333333"
+		nic1ID = "44444444-4444-4444-8444-444444444441"
+		nic2ID = "44444444-4444-4444-8444-444444444442"
+		vm1ID  = "55555555-5555-4555-8555-555555555551"
+		vm2ID  = "55555555-5555-4555-8555-555555555552"
+	)
+
+	nic1 := fmt.Sprintf(`{"id":%q,"name":"nic-1","vm":{"id":%q,"name":"vm-1","state":"running"},"security_groups":[{"id":%q,"name":"qa-sg","state":"created"}]}`, nic1ID, vm1ID, sgID)
+	nic2 := fmt.Sprintf(`{"id":%q,"name":"nic-2","vm":{"id":%q,"name":"vm-2","state":"running"},"security_groups":[{"id":%q,"name":"qa-sg","state":"created"}]}`, nic2ID, vm2ID, sgID)
+
+	badScenarios := []struct {
+		name      string
+		pages     []string
+		stat2     int
+		wantReads int
+	}{
+		{
+			name:      "empty_missing_total",
+			pages:     []string{`{"items":[]}`},
+			stat2:     http.StatusOK,
+			wantReads: 1,
+		},
+		{
+			name:      "nonempty_missing_total",
+			pages:     []string{`{"items":[` + nic1 + `]}`},
+			stat2:     http.StatusOK,
+			wantReads: 1,
+		},
+		{
+			name: "total_2_stuck_offset_zero",
+			pages: []string{
+				`{"items":[` + nic1 + `],"total":2,"offset":0}`,
+				`{"items":[` + nic1 + `],"total":2,"offset":0}`,
+			},
+			stat2:     http.StatusOK,
+			wantReads: 2,
+		},
+		{
+			name: "total_2_repeated_item_no_progress",
+			pages: []string{
+				`{"items":[` + nic1 + `],"total":2,"offset":0}`,
+				`{"items":[` + nic1 + `],"total":2,"offset":1}`,
+			},
+			stat2:     http.StatusOK,
+			wantReads: 2,
+		},
+		{
+			name: "total_2_empty_second_page",
+			pages: []string{
+				`{"items":[` + nic1 + `],"total":2,"offset":0}`,
+				`{"items":[],"total":2,"offset":1}`,
+			},
+			stat2:     http.StatusOK,
+			wantReads: 2,
+		},
+		{
+			name: "total_2_second_page_404",
+			pages: []string{
+				`{"items":[` + nic1 + `],"total":2,"offset":0}`,
+				`{"message":"not found"}`,
+			},
+			stat2:     http.StatusNotFound,
+			wantReads: 2,
+		},
+	}
+
+	toolCases := []struct {
+		name      string
+		tool      string
+		args      map[string]any
+		rulesBody string
+	}{
+		{
+			name:      "open_ports",
+			tool:      "open_ports",
+			args:      map[string]any{"security_group": "qa-sg", "ports": []any{float64(80)}, "cidr": "10.1.0.0/16", "confirmed": true},
+			rulesBody: `{"items":[],"total":0}`,
+		},
+		{
+			name:      "sg_rule_create",
+			tool:      "sg_rule_create",
+			args:      map[string]any{"security_group": "qa-sg", "direction": "ingress", "protocol": "tcp", "ports": "80", "cidr": "10.1.0.0/16", "confirmed": true},
+			rulesBody: `{"items":[],"total":0}`,
+		},
+		{
+			name:      "sg_rule_delete",
+			tool:      "sg_rule_delete",
+			args:      map[string]any{"security_group": "qa-sg", "rule_id": ruleID, "confirmed": true},
+			rulesBody: fmt.Sprintf(`{"items":[{"id":%q,"direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"80:80","remote_ip_prefix":"10.1.0.0/16","state":"created"}],"total":1}`, ruleID),
+		},
+	}
+
+	for _, tc := range toolCases {
+		for _, sc := range badScenarios {
+			t.Run(tc.name+"/"+sc.name, func(t *testing.T) {
+				var writes, ifaceReads int
+				fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+					switch {
+					case r.Method != http.MethodGet:
+						writes++
+						http.Error(w, "unexpected write", http.StatusMethodNotAllowed)
+					case r.URL.Path == "/api/v1/security-groups":
+						_, _ = io.WriteString(w, fmt.Sprintf(`{"items":[{"id":%q,"name":"qa-sg","project_id":%q}],"total":1}`, sgID, dbaasProject))
+					case r.URL.Path == "/api/v1/security-groups/"+sgID+"/rules":
+						_, _ = io.WriteString(w, tc.rulesBody)
+					case r.URL.Path == "/api/v1/interfaces":
+						ifaceReads++
+						idx := min(ifaceReads-1, len(sc.pages)-1)
+						if ifaceReads >= 2 && sc.stat2 != http.StatusOK {
+							w.WriteHeader(sc.stat2)
+						}
+						_, _ = io.WriteString(w, sc.pages[idx])
+					default:
+						return false
+					}
+					return true
+				}}
+				got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), tc.tool, tc.args)
+				if !failed || got["reason"] != "API_ERROR" || writes != 0 || ifaceReads != sc.wantReads {
+					t.Fatalf("%s/%s: failed=%v reason=%v writes=%d ifaceReads=%d (want %d) (%s)",
+						tc.name, sc.name, failed, got["reason"], writes, ifaceReads, sc.wantReads, raw)
+				}
+			})
+		}
+
+		t.Run(tc.name+"/valid_multipage_total_2", func(t *testing.T) {
+			var writes, ifaceReads int
+			var deleted bool
+			fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/security-groups/"+sgID+"/rules":
+					writes++
+					w.WriteHeader(http.StatusCreated)
+					_, _ = io.WriteString(w, fmt.Sprintf(`{"id":%q,"direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"80:80","remote_ip_prefix":"10.1.0.0/16","state":"created"}`, ruleID))
+				case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/security-groups/"+sgID+"/rules/"+ruleID:
+					writes++
+					deleted = true
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method != http.MethodGet:
+					writes++
+					http.Error(w, "unexpected write", http.StatusMethodNotAllowed)
+				case r.URL.Path == "/api/v1/security-groups":
+					_, _ = io.WriteString(w, fmt.Sprintf(`{"items":[{"id":%q,"name":"qa-sg","project_id":%q}],"total":1}`, sgID, dbaasProject))
+				case r.URL.Path == "/api/v1/security-groups/"+sgID+"/rules":
+					if deleted {
+						_, _ = io.WriteString(w, `{"items":[],"total":0}`)
+					} else {
+						_, _ = io.WriteString(w, tc.rulesBody)
+					}
+				case r.URL.Path == "/api/v1/interfaces":
+					ifaceReads++
+					switch r.URL.Query().Get("offset") {
+					case "", "0":
+						_, _ = io.WriteString(w, `{"items":[`+nic1+`],"total":2,"offset":0}`)
+					case "1":
+						_, _ = io.WriteString(w, `{"items":[`+nic2+`],"total":2,"offset":1}`)
+					default:
+						http.Error(w, "unexpected offset", http.StatusBadRequest)
+					}
+				default:
+					return false
+				}
+				return true
+			}}
+			reg := apiFakeRegistry(t, fake)
+			if tc.tool == "open_ports" {
+				previewArgs := map[string]any{"security_group": "qa-sg", "ports": []any{float64(80)}, "cidr": "10.1.0.0/16"}
+				prev, prevRaw, _ := callNamed(t, reg, tc.tool, previewArgs)
+				if prev["status"] != "confirmation_required" || prev["shared"] != true || prev["interfaces"] != float64(2) || writes != 0 || ifaceReads != 2 {
+					t.Fatalf("preview: status=%v shared=%v interfaces=%v writes=%d ifaceReads=%d (%s)",
+						prev["status"], prev["shared"], prev["interfaces"], writes, ifaceReads, prevRaw)
+				}
+				ifaceReads = 0
+			}
+			got, raw, failed := callNamed(t, reg, tc.tool, tc.args)
+			if failed || writes != 1 || ifaceReads != 2 {
+				t.Fatalf("%s valid multipage: failed=%v writes=%d ifaceReads=%d got=%v (%s)",
+					tc.name, failed, writes, ifaceReads, got, raw)
+			}
+		})
+	}
+}
