@@ -58,6 +58,12 @@ var legacyArgAliases = map[string]map[string]string{
 	"s3_bucket_create": {"region": "s3_region"},
 }
 
+// strictEnumArgs lists tool arguments whose enum must match the schema
+// spelling exactly (no case folding, no trimming of surrounding spaces).
+var strictEnumArgs = map[string]map[string]bool{
+	"k8s_add_addon": {"resolve_mode": true},
+}
+
 // declareLegacyAliases publishes compatibility aliases in patternProperties
 // (outside properties, keeping CLI flag collision checks clean) and forbids
 // passing the alias alongside its canonical argument via dependentSchemas so
@@ -184,7 +190,7 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 			continue
 		}
 		if s, isStr := v.(string); isStr {
-			canon, err := enumValue(k, p, s)
+			canon, err := enumValueMatch(k, p, s, strictEnumArgs[name][k])
 			if err != nil {
 				return err
 			}
@@ -211,6 +217,10 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 // enumValue is s in the spelling of the enum of its schema p (any case,
 // no spaces around); s itself when p has no enum or s is empty.
 func enumValue(k string, p map[string]any, s string) (string, error) {
+	return enumValueMatch(k, p, s, false)
+}
+
+func enumValueMatch(k string, p map[string]any, s string, exact bool) (string, error) {
 	enum, _ := p["enum"].([]any)
 	if len(enum) == 0 || s == "" {
 		return s, nil
@@ -219,6 +229,12 @@ func enumValue(k string, p map[string]any, s string) (string, error) {
 	for _, e := range enum {
 		es, _ := e.(string)
 		allowed = append(allowed, es)
+		if exact {
+			if es == s {
+				return es, nil
+			}
+			continue
+		}
 		// Spaces around the value are not part of it (" public ").
 		if strings.EqualFold(es, strings.TrimSpace(s)) {
 			return es, nil

@@ -35,9 +35,10 @@ const addonNodePool = `{"id":"` + parityVM + `","clusterId":"` + addonClusterID 
 			"scalePolicy":{"fixedScale":{"count":2}},"machineConfiguration":{"flavor":{"name":"k8s-2-4","cpu":2,"ram":4},"disk":{"size":20,"typeName":"SSD"}},
 			"networkConfiguration":{"nodesSubnetId":"00000000-0000-4000-8000-0000000005b1","securityGroupId":"00000000-0000-4000-8000-0000000005c1"},"autoRepair":{"enabled":true}}`
 
-// addonAPI отвечает вместо mk8s.api.cloud.ru и запоминает тела POST.
+// addonAPI отвечает вместо mk8s.api.cloud.ru и запоминает запросы и тела POST.
 type addonAPI struct {
 	mu         sync.Mutex
+	reqs       []string
 	posts      []string
 	addonsJSON string
 	releasesBy map[string]string
@@ -47,6 +48,7 @@ func (a *addonAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 	w := httptest.NewRecorder()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.reqs = append(a.reqs, r.Method+" "+r.URL.Path)
 	switch {
 	case r.URL.Host != "mk8s.api.cloud.ru" || r.URL.Query().Get("projectId") == "" && r.URL.Query().Get("project_id") == "":
 		http.Error(w, `{"message":"unexpected"}`, 400)
@@ -598,6 +600,33 @@ func TestK8sAddAddon_ConfirmationAndConfigFile(t *testing.T) {
 	}
 	if len(api.posts) != 2 {
 		t.Errorf("a bad --config reached the API: %v", api.posts)
+	}
+}
+
+func TestK8sAddAddon_StrictResolveMode(t *testing.T) {
+	prev := i18n.Lang()
+	i18n.SetLang(i18n.EN)
+	t.Cleanup(func() { i18n.SetLang(prev) })
+	api := withAddonAPI(t)
+
+	for _, bad := range []string{"overwrite", "None", "OVERWRITE ", "bogus"} {
+		_, errOut, code := execCLI(t, "k8s", "add-addon", addonClusterID, "cert-manager", "--resolve-mode", bad)
+		if code != clerrors.ExitGeneral || !strings.Contains(errOut, "USAGE: resolve_mode: the value is not one of NONE, OVERWRITE") {
+			t.Errorf("--resolve-mode %q: exit %d, want 1 USAGE with exact enum error:\n%s", bad, code, errOut)
+		}
+	}
+	if len(api.reqs) != 0 {
+		t.Fatalf("invalid --resolve-mode reached the API: %v", api.reqs)
+	}
+
+	for mode, wantAPI := range map[string]string{
+		"NONE":      "RESOLVE_CONFLICTS_MODE_NONE",
+		"OVERWRITE": "RESOLVE_CONFLICTS_MODE_OVERWRITE",
+	} {
+		out, errOut, code := execCLI(t, "--json", "k8s", "add-addon", addonClusterID, "cert-manager", "--resolve-mode", mode, "--dry-run")
+		if code != 0 || !strings.Contains(out+errOut, `"`+wantAPI+`"`) {
+			t.Errorf("--resolve-mode %q --dry-run: exit %d, want 0 with %s:\nout=%s\nerr=%s", mode, code, wantAPI, out, errOut)
+		}
 	}
 }
 
