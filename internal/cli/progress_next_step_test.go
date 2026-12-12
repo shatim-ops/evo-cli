@@ -43,6 +43,8 @@ var statusGoingOn = map[string]bool{
 	"rebooting": true,
 	// vm_resize (§6.4): the VM is updating to the flavor.
 	"resizing": true,
+	// k8s_upgrade / k8s_nodepool_upgrade: the cluster or node pool is upgrading.
+	"upgrading": true,
 }
 
 // statusOver are the statuses of a change that is over, as far as the
@@ -55,6 +57,7 @@ var statusOver = map[string]bool{
 	"started":       true,
 	"stopped":       true,
 	"scaled":        true,
+	"upgraded":      true,
 	// vm_reboot (D99, §5): the reboot seen to its end; and a command the
 	// platform took whose transition evo did not see — over as far as the
 	// call goes, with the read of the VM as the step.
