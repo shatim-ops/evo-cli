@@ -18,6 +18,7 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -126,7 +127,16 @@ func TestDeploy_SSHRetriesOnExistingVM(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dep := newMockDeployer()
 			dep.connectErr = dialErr(timeoutErr{})
-			eng, dir := newTestEngine(t, &mockCloudAPI{}, dep)
+			cloud := &mockCloudAPI{getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+				return &provision.VMDetail{
+					ID: id, Name: "test-vm", State: "running",
+					Interfaces: []provision.VMInterface{{
+						ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+						FloatingIP: &provision.IfaceFloatingIP{IPAddress: "192.0.2.10", State: "in_use"},
+					}},
+				}, nil
+			}}
+			eng, dir := newTestEngine(t, cloud, dep)
 			sf := &state.File{Version: 1}
 			sf.UpsertDeployment(state.DeploymentRecord{
 				ID: "dep-1", VMID: "vm-1", VMIP: "192.0.2.10", SSHUser: "user1", Status: "ssh_timeout",

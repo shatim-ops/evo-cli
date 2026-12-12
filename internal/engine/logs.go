@@ -69,8 +69,8 @@ func (e *Engine) Logs(ctx context.Context, opts LogsOptions) error {
 			if err := e.verifyHeldFIPReadOnly(ctx, active.FloatingIPID, active.VMID, active.VMIP); err != nil {
 				return err
 			}
-		} else if active.FloatingIPUnconfirmed || preFirstSSHStatuses[active.Status] {
-			if err := e.verifyVMIPReadOnly(ctx, active.VMID, active.VMIP); err != nil {
+		} else {
+			if _, err := e.verifyVMIPReadOnly(ctx, active.VMID, active.VMIP); err != nil {
 				return err
 			}
 		}

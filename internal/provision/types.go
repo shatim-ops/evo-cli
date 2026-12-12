@@ -955,20 +955,18 @@ func (f FloatingIP) OnNATGateway() bool { return !isEmptyRaw(f.NATGateway) }
 // deleting, error*): an address stuck in error_deleting has no binding but
 // can be neither attached nor deleted (cloud-e2e 17.10.2026, register NET-7).
 func (f FloatingIP) Available() bool {
-	if f.OnNATGateway() {
+	if f.OnNATGateway() || f.Bound() {
 		return false
 	}
 	switch f.State {
-	case "available":
+	case "available", "":
 		return true
-	case "":
-		return isEmptyRaw(f.Interface) && isEmptyRaw(f.VM)
 	}
 	return false
 }
 
 func isEmptyRaw(r json.RawMessage) bool {
-	s := string(r)
+	s := strings.TrimSpace(string(r))
 	return s == "" || s == "null" || s == "\"\"" || s == "{}" || s == "[]"
 }
 

@@ -336,10 +336,146 @@ func comparePreviews(t *testing.T, name string, pc parityCommand, srv parityMCP,
 			}
 		}
 	}
+	if tokErrs := normalizePreviewTokens(name, pc.tool.Name, got); len(tokErrs) > 0 {
+		lines = append(lines, tokErrs...)
+	}
 	if why := parityDiff(name, got); why != "" {
 		lines = append(lines, why)
 	}
 	return strings.Join(lines, "\n")
+}
+
+func isValidDeployPreviewToken(v any) bool {
+	s, ok := v.(string)
+	if !ok || len(s) != 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizePreviewTokens validates and normalizes preview_token only for
+// confirmable deploy previews on MCP transports. Other tools (including
+// destroy) and CLI dry-run outputs are left untouched so any unexpected
+// preview_token is caught by parityDiff.
+func normalizePreviewTokens(name, toolName string, got map[string]map[string]any) []string {
+	if toolName != "deploy" {
+		return nil
+	}
+	var errs []string
+	for _, surf := range []string{"stdio", "http", "http --allow-secret-export"} {
+		m := got[surf]
+		if m == nil || m["status"] != "confirmation_required" {
+			continue
+		}
+		raw, present := m["preview_token"]
+		if !present {
+			errs = append(errs, name+": "+surf+": missing preview_token")
+			continue
+		}
+		if !isValidDeployPreviewToken(raw) {
+			errs = append(errs, fmt.Sprintf("%s: %s: invalid preview_token %T (%v)", name, surf, raw, raw))
+			continue
+		}
+		delete(m, "preview_token")
+	}
+	return errs
+}
+
+func stripValidatedDeployPreviewToken(t *testing.T, obj map[string]any) {
+	t.Helper()
+	if obj["status"] != "confirmation_required" {
+		t.Fatalf("deploy preview status = %v, want confirmation_required", obj["status"])
+	}
+	raw, present := obj["preview_token"]
+	if !present || !isValidDeployPreviewToken(raw) {
+		t.Fatalf("deploy MCP preview missing or invalid preview_token: %#v", raw)
+	}
+	delete(obj, "preview_token")
+}
+
+func TestContract_PreviewParity_PreviewTokenEnforcement(t *testing.T) {
+	const validToken = "0123456789abcdef0123456789abcdef"
+
+	t.Run("toolTextObject_preserves_preview_token", func(t *testing.T) {
+		raw := []byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"status\":\"confirmation_required\",\"preview_token\":\"` + validToken + `\",\"approval\":{\"note\":\"x\"}}"}]}}`)
+		obj, err := toolTextObject(raw)
+		if err != nil {
+			t.Fatalf("toolTextObject error: %v", err)
+		}
+		if obj["preview_token"] != validToken {
+			t.Fatalf("toolTextObject stripped preview_token: %v", obj)
+		}
+		if _, hasApproval := obj["approval"]; hasApproval {
+			t.Fatalf("toolTextObject kept approval: %v", obj)
+		}
+	})
+
+	t.Run("extra_preview_token_on_destroy_caught_by_parityDiff", func(t *testing.T) {
+		got := map[string]map[string]any{
+			"cli":   {"status": "confirmation_required", "vm_id": parityVM},
+			"tools": {"status": "confirmation_required", "vm_id": parityVM},
+			"stdio": {"status": "confirmation_required", "vm_id": parityVM, "preview_token": validToken},
+			"http":  {"status": "confirmation_required", "vm_id": parityVM, "preview_token": validToken},
+		}
+		if errs := normalizePreviewTokens("destroy", "destroy", got); len(errs) != 0 {
+			t.Fatalf("unexpected normalize errors for destroy: %v", errs)
+		}
+		if _, ok := got["stdio"]["preview_token"]; !ok {
+			t.Fatal("normalizePreviewTokens stripped preview_token from destroy")
+		}
+		if diff := parityDiff("destroy", got); !strings.Contains(diff, "preview_token") {
+			t.Fatalf("parityDiff missed extra preview_token on destroy: %q", diff)
+		}
+	})
+
+	t.Run("missing_preview_token_on_deploy_fails", func(t *testing.T) {
+		got := map[string]map[string]any{
+			"cli":                        {"status": "confirmation_required", "update": false},
+			"tools":                      {"status": "confirmation_required", "update": false},
+			"stdio":                      {"status": "confirmation_required", "update": false},
+			"http":                       {"status": "confirmation_required", "update": false, "preview_token": validToken},
+			"http --allow-secret-export": {"status": "confirmation_required", "update": false, "preview_token": validToken},
+		}
+		errs := normalizePreviewTokens("deploy", "deploy", got)
+		if len(errs) == 0 || !strings.Contains(strings.Join(errs, "\n"), "stdio: missing preview_token") {
+			t.Fatalf("normalizePreviewTokens errs = %v, want stdio missing preview_token", errs)
+		}
+	})
+
+	t.Run("invalid_preview_token_on_deploy_fails", func(t *testing.T) {
+		for _, bad := range []any{"", "not-a-valid-hex-token", 12345, strings.ToUpper(validToken)} {
+			got := map[string]map[string]any{
+				"cli":   {"status": "confirmation_required", "update": false},
+				"stdio": {"status": "confirmation_required", "update": false, "preview_token": bad},
+			}
+			errs := normalizePreviewTokens("deploy", "deploy", got)
+			if len(errs) == 0 || !strings.Contains(strings.Join(errs, "\n"), "invalid preview_token") {
+				t.Fatalf("bad token %#v: errs = %v, want invalid preview_token", bad, errs)
+			}
+		}
+	})
+
+	t.Run("valid_preview_token_on_deploy_normalizes_cleanly", func(t *testing.T) {
+		got := map[string]map[string]any{
+			"cli":                        {"status": "confirmation_required", "update": false},
+			"tools":                      {"status": "confirmation_required", "update": false},
+			"stdio":                      {"status": "confirmation_required", "update": false, "preview_token": validToken},
+			"http":                       {"status": "confirmation_required", "update": false, "preview_token": "fedcba9876543210fedcba9876543210"},
+			"http --allow-secret-export": {"status": "confirmation_required", "update": false, "preview_token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		}
+		if errs := normalizePreviewTokens("deploy", "deploy", got); len(errs) != 0 {
+			t.Fatalf("valid deploy tokens failed: %v", errs)
+		}
+		if diff := parityDiff("deploy", got); diff != "" {
+			t.Fatalf("parityDiff on normalized deploy = %q, want empty", diff)
+		}
+	})
 }
 
 // unmaskHTTP is the HTTP answer as stdio gives it, where H7 is the
@@ -714,7 +850,6 @@ func toolTextObject(raw []byte) (map[string]any, error) {
 		return nil, fmt.Errorf("tool text is not an object: %s", clipLine(resp.Result.Content[0].Text))
 	}
 	delete(obj, "approval")
-	delete(obj, "preview_token")
 	return obj, nil
 }
 

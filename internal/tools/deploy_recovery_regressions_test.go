@@ -645,23 +645,50 @@ func TestMCPDeploy_ConsentPinsTarget(t *testing.T) {
 		r, _, _, cloud, dep, _ := setup(t)
 		ctx := WithDeployScope(context.Background(), "http:cidr-check")
 
-		// 1. Preview with restricted CIDR 10.0.0.0/8.
+		// 1. Preview with restricted CIDR 10.0.0.0/8 and capture its valid preview_token.
+		prevText, prevErr := r.handlers["deploy"](ctx, map[string]any{"cidr": "10.0.0.0/8"})
+		prevObj := decode(t, prevText)
+		tok, _ := prevObj["preview_token"].(string)
+		if !prevErr || prevObj["status"] != "confirmation_required" || tok == "" {
+			t.Fatalf("preview with cidr = %s (err=%t), want confirmation_required with preview_token", prevText, prevErr)
+		}
+
+		// 2. Confirm carrying the valid preview_token while changing ONLY CIDR to 0.0.0.0/0:
+		// must require a fresh preview with target_changed_since_consent=true and 0 writes/rules/SSH.
+		staleText, staleErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "cidr": "0.0.0.0/0", "preview_token": tok})
+		if !staleErr {
+			t.Fatalf("confirmation with valid token and changed cidr succeeded: %s", staleText)
+		}
+		stale := decode(t, staleText)
+		freshTok, _ := stale["preview_token"].(string)
+		if stale["status"] != "confirmation_required" || stale["target_changed_since_consent"] != true || freshTok == "" || freshTok == tok {
+			t.Fatalf("changed cidr answer = %s, want confirmation_required target_changed_since_consent=true with fresh preview_token", staleText)
+		}
+		if cloud.createCalls != 0 || cloud.fipCreates != 0 || cloud.addedRules != 0 || dep.connects != 0 || dep.uploads != 0 {
+			t.Fatalf("changed cidr mutated resources: create=%d fip=%d rules=%d connect=%d upload=%d",
+				cloud.createCalls, cloud.fipCreates, cloud.addedRules, dep.connects, dep.uploads)
+		}
+	})
+
+	t.Run("missing_preview_token_with_same_cidr_requires_new_preview", func(t *testing.T) {
+		r, _, _, cloud, dep, _ := setup(t)
+		ctx := WithDeployScope(context.Background(), "http:cidr-missing-token")
+
 		prevText, prevErr := r.handlers["deploy"](ctx, map[string]any{"cidr": "10.0.0.0/8"})
 		if !prevErr || decode(t, prevText)["status"] != "confirmation_required" {
 			t.Fatalf("preview with cidr = %s (err=%t), want confirmation_required", prevText, prevErr)
 		}
 
-		// 2. Confirm with wider CIDR (0.0.0.0/0 / omitted): must require a fresh preview with 0 writes/rules/SSH.
-		staleText, staleErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "cidr": "0.0.0.0/0"})
+		staleText, staleErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "cidr": "10.0.0.0/8"})
 		if !staleErr {
-			t.Fatalf("confirmation with changed cidr succeeded: %s", staleText)
+			t.Fatalf("confirmation without preview_token succeeded: %s", staleText)
 		}
 		stale := decode(t, staleText)
 		if stale["status"] != "confirmation_required" || stale["target_changed_since_consent"] != true {
-			t.Fatalf("changed cidr answer = %s, want confirmation_required target_changed_since_consent=true", staleText)
+			t.Fatalf("missing token answer = %s, want confirmation_required target_changed_since_consent=true", staleText)
 		}
 		if cloud.createCalls != 0 || cloud.fipCreates != 0 || cloud.addedRules != 0 || dep.connects != 0 || dep.uploads != 0 {
-			t.Fatalf("changed cidr mutated resources: create=%d fip=%d rules=%d connect=%d upload=%d",
+			t.Fatalf("missing token mutated resources: create=%d fip=%d rules=%d connect=%d upload=%d",
 				cloud.createCalls, cloud.fipCreates, cloud.addedRules, dep.connects, dep.uploads)
 		}
 	})

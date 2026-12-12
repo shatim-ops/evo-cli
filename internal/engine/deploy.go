@@ -434,6 +434,26 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			if ferr != nil {
 				return ferr
 			}
+			if publicIP == "" {
+				return heldFIPUnconfirmedErr(rec.FloatingIPID, rec.VMID,
+					fmt.Sprintf("floating IP %q address for VM %q could not be confirmed before SSH", rec.FloatingIPID, rec.VMID),
+					fmt.Sprintf("адрес floating IP %q для ВМ %q не подтверждён перед SSH", rec.FloatingIPID, rec.VMID), nil)
+			}
+		} else if needStrictFIP && rec.VMIP != "" {
+			fipID, ferr := e.verifyVMIPReadOnly(ctx, rec.VMID, rec.VMIP)
+			if ferr == nil && fipID != "" && rec.FloatingIPID == "" {
+				rec.FloatingIPID = fipID
+			}
+			rec.FloatingIPUnconfirmed = true
+			rec.UpdatedAt = time.Now()
+			stateFile.UpsertDeployment(rec)
+			_ = state.Write(statePath, stateFile)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if ferr != nil {
+				return ferr
+			}
 		}
 		if rec.VMIP == "" && rec.VMID != "" {
 			// The floating IP failed on an earlier run: try again instead
@@ -1594,7 +1614,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 					return rec, ctx.Err()
 				}
 				if err != nil {
-					if isHeldFIPUnconfirmed(err) || bootFIP != nil {
+					if isHeldFIPUnconfirmed(err) || bootFIP != nil || publicIP != "" {
 						return rec, err
 					}
 					e.Printer.Warning(i18n.Tf("floating IP: %v", "floating IP не назначен: %v", err))
@@ -1705,7 +1725,15 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 					fmt.Sprintf("floating IP %q привязан к другому ресурсу, а не к ВМ %q", f.ID, vmID), nil)
 			}
 			if owned && (f.State == "in_use" || f.State == "active") {
-				return f.IPAddress, f.ID, nil
+				ip := f.IPAddress
+				if ip == "" {
+					resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, f.ID, "", false)
+					if rerr != nil {
+						return "", f.ID, rerr
+					}
+					ip = resolved
+				}
+				return ip, f.ID, nil
 			}
 			return e.confirmHeldFIP(ctx, f, vmID, projectID)
 		}
@@ -1849,6 +1877,11 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 		}
 		if fip.State == "in_use" || fip.State == "active" {
 			if !strict || rawRefID(fip.VM) == vmID || rawRefID(fip.Interface) == ifaceID {
+				if strict && fip.IPAddress == "" {
+					return "", fipID, heldFIPUnconfirmedErr(fipID, vmID,
+						fmt.Sprintf("floating IP %q address for VM %q could not be confirmed before SSH", fipID, vmID),
+						fmt.Sprintf("адрес floating IP %q для ВМ %q не подтверждён перед SSH", fipID, vmID), nil)
+				}
 				return fip.IPAddress, fipID, nil
 			}
 		}
@@ -2205,17 +2238,83 @@ func heldFIPUnconfirmedErr(fipID, vmID, msgEN, msgRU string, cause error) error 
 	return &heldFIPUnconfirmedError{err: clerrors.New(clerrors.CodeVMProvisionFailed, i18n.T(msgEN, msgRU), hint)}
 }
 
+// confirmFIPAddressOnVM independently confirms the destination IP address for
+// fipID on vmID by inspecting vmID's current network interfaces. When
+// requireExpected is true (read-only verification of a fixed target address),
+// the confirmed interface address must equal expectedIP.
+func (e *Engine) confirmFIPAddressOnVM(ctx context.Context, vmID, fipID, expectedIP string, requireExpected bool) (string, error) {
+	if vmID == "" || (requireExpected && expectedIP == "") {
+		return "", heldFIPUnconfirmedErr(fipID, vmID,
+			fmt.Sprintf("floating IP %q address for VM %q could not be confirmed before SSH", fipID, vmID),
+			fmt.Sprintf("адрес floating IP %q для ВМ %q не подтверждён перед SSH", fipID, vmID), nil)
+	}
+	detail, err := e.Cloud.GetVMDetail(ctx, vmID)
+	if err != nil {
+		return "", heldFIPUnconfirmedErr(fipID, vmID,
+			fmt.Sprintf("could not confirm floating IP %q address on VM %q before SSH", fipID, vmID),
+			fmt.Sprintf("не удалось подтвердить адрес floating IP %q на ВМ %q перед SSH", fipID, vmID), err)
+	}
+	if detail == nil || (detail.ID != "" && detail.ID != vmID) {
+		return "", heldFIPUnconfirmedErr(fipID, vmID,
+			fmt.Sprintf("floating IP %q address for VM %q could not be confirmed before SSH", fipID, vmID),
+			fmt.Sprintf("адрес floating IP %q для ВМ %q не подтверждён перед SSH", fipID, vmID), nil)
+	}
+	var matched string
+	for _, iface := range detail.Interfaces {
+		if iface.FloatingIP == nil || iface.FloatingIP.IPAddress == "" {
+			continue
+		}
+		st := iface.FloatingIP.State
+		if strings.HasPrefix(st, "error") || st == "deleting" || st == "available" {
+			continue
+		}
+		if fipID != "" && iface.FloatingIP.ID != "" && iface.FloatingIP.ID != fipID {
+			continue
+		}
+		if requireExpected {
+			if iface.FloatingIP.IPAddress == expectedIP {
+				return expectedIP, nil
+			}
+			continue
+		}
+		if iface.FloatingIP.ID != "" && iface.FloatingIP.ID == fipID {
+			return iface.FloatingIP.IPAddress, nil
+		}
+		if expectedIP != "" && iface.FloatingIP.IPAddress == expectedIP {
+			return expectedIP, nil
+		}
+		if matched != "" && matched != iface.FloatingIP.IPAddress {
+			return "", heldFIPUnconfirmedErr(fipID, vmID,
+				fmt.Sprintf("floating IP %q address for VM %q is ambiguous before SSH", fipID, vmID),
+				fmt.Sprintf("адрес floating IP %q для ВМ %q неоднозначен перед SSH", fipID, vmID), nil)
+		}
+		matched = iface.FloatingIP.IPAddress
+	}
+	if matched != "" && !requireExpected && expectedIP == "" {
+		return matched, nil
+	}
+	return "", heldFIPUnconfirmedErr(fipID, vmID,
+		fmt.Sprintf("floating IP %q address for VM %q could not be confirmed before SSH", fipID, vmID),
+		fmt.Sprintf("адрес floating IP %q для ВМ %q не подтверждён перед SSH", fipID, vmID), nil)
+}
+
 // verifyHeldFIPReadOnly confirms via read-only cloud calls that fipID is
 // currently attached to vmID (by structural VM ID or one of vmID's interfaces)
-// before starting a first SSH connection without a stored host key fingerprint.
+// and resolves to expectedIP before starting a first SSH connection without a
+// stored host key fingerprint.
 func (e *Engine) verifyHeldFIPReadOnly(ctx context.Context, fipID, vmID, expectedIP string) error {
+	if fipID == "" || vmID == "" || expectedIP == "" {
+		return heldFIPUnconfirmedErr(fipID, vmID,
+			fmt.Sprintf("floating IP %q attachment to VM %q could not be confirmed before SSH", fipID, vmID),
+			fmt.Sprintf("привязка floating IP %q к ВМ %q не подтверждена перед SSH", fipID, vmID), nil)
+	}
 	f, err := e.Cloud.GetFloatingIP(ctx, fipID)
 	if err != nil {
 		return heldFIPUnconfirmedErr(fipID, vmID,
 			fmt.Sprintf("could not verify floating IP %q attachment to VM %q before SSH", fipID, vmID),
 			fmt.Sprintf("не удалось проверить привязку floating IP %q к ВМ %q перед SSH", fipID, vmID), err)
 	}
-	if f == nil {
+	if f == nil || (f.ID != "" && f.ID != fipID) {
 		return heldFIPUnconfirmedErr(fipID, vmID,
 			fmt.Sprintf("floating IP %q attachment to VM %q could not be confirmed before SSH", fipID, vmID),
 			fmt.Sprintf("привязка floating IP %q к ВМ %q не подтверждена перед SSH", fipID, vmID), nil)
@@ -2230,7 +2329,7 @@ func (e *Engine) verifyHeldFIPReadOnly(ctx context.Context, fipID, vmID, expecte
 			fmt.Sprintf("floating IP %q (state %q) is not attached to VM %q", f.ID, f.State, vmID),
 			fmt.Sprintf("floating IP %q (состояние %q) не привязан к ВМ %q", f.ID, f.State, vmID), nil)
 	}
-	if expectedIP != "" && f.IPAddress != "" && f.IPAddress != expectedIP {
+	if f.IPAddress != "" && f.IPAddress != expectedIP {
 		return heldFIPUnconfirmedErr(f.ID, vmID,
 			fmt.Sprintf("floating IP %q now has address %q, not %q for VM %q", f.ID, f.IPAddress, expectedIP, vmID),
 			fmt.Sprintf("floating IP %q теперь имеет адрес %q, а не %q для ВМ %q", f.ID, f.IPAddress, expectedIP, vmID), nil)
@@ -2251,30 +2350,50 @@ func (e *Engine) verifyHeldFIPReadOnly(ctx context.Context, fipID, vmID, expecte
 			fmt.Sprintf("floating IP %q (state %q) is not confirmed attached to VM %q", f.ID, f.State, vmID),
 			fmt.Sprintf("привязка floating IP %q (состояние %q) к ВМ %q не подтверждена", f.ID, f.State, vmID), nil)
 	}
+	if f.IPAddress == "" {
+		if _, err := e.confirmFIPAddressOnVM(ctx, vmID, fipID, expectedIP, true); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 // verifyVMIPReadOnly confirms via read-only VM interface inspection that ip is
-// currently bound as a floating IP on one of vmID's interfaces when a legacy
-// pre-first-SSH record lacks FloatingIPID.
-func (e *Engine) verifyVMIPReadOnly(ctx context.Context, vmID, ip string) error {
+// currently bound on one of vmID's interfaces when a pre-first-SSH record lacks
+// FloatingIPID. Returns the verified floating IP ID if present on the interface.
+func (e *Engine) verifyVMIPReadOnly(ctx context.Context, vmID, ip string) (string, error) {
+	if vmID == "" || ip == "" {
+		return "", heldFIPUnconfirmedErr("", vmID,
+			fmt.Sprintf("public IP %q is not confirmed attached to VM %q before SSH", ip, vmID),
+			fmt.Sprintf("привязка внешнего IP %q к ВМ %q не подтверждена перед SSH", ip, vmID), nil)
+	}
 	detail, err := e.Cloud.GetVMDetail(ctx, vmID)
 	if err != nil {
-		return heldFIPUnconfirmedErr("", vmID,
+		return "", heldFIPUnconfirmedErr("", vmID,
 			fmt.Sprintf("could not verify public IP %q on VM %q before SSH", ip, vmID),
 			fmt.Sprintf("не удалось проверить внешний IP %q на ВМ %q перед SSH", ip, vmID), err)
 	}
-	if detail != nil {
+	if detail != nil && (detail.ID == "" || detail.ID == vmID) {
 		for _, iface := range detail.Interfaces {
 			if iface.FloatingIP != nil && iface.FloatingIP.IPAddress == ip {
 				if iface.FloatingIP.ID != "" {
-					return e.verifyHeldFIPReadOnly(ctx, iface.FloatingIP.ID, vmID, ip)
+					if err := e.verifyHeldFIPReadOnly(ctx, iface.FloatingIP.ID, vmID, ip); err != nil {
+						return "", err
+					}
+					return iface.FloatingIP.ID, nil
 				}
-				return nil
+				st := iface.FloatingIP.State
+				if strings.HasPrefix(st, "error") || st == "deleting" || st == "available" {
+					continue
+				}
+				return "", nil
+			}
+			if iface.Type == "direct_ip" && iface.IPAddress == ip {
+				return "", nil
 			}
 		}
 	}
-	return heldFIPUnconfirmedErr("", vmID,
+	return "", heldFIPUnconfirmedErr("", vmID,
 		fmt.Sprintf("public IP %q is not confirmed attached to VM %q before SSH", ip, vmID),
 		fmt.Sprintf("привязка внешнего IP %q к ВМ %q не подтверждена перед SSH", ip, vmID), nil)
 }
@@ -2283,6 +2402,10 @@ func (e *Engine) verifyVMIPReadOnly(ctx context.Context, vmID, ip string) error 
 // platform did not attach it, it is attached to the primary interface now.
 func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmID, projectID string) (string, string, error) {
 	strict, _ := ctx.Value(strictHeldFIPKey{}).(bool)
+	expectedIP := ""
+	if fip != nil {
+		expectedIP = fip.IPAddress
+	}
 	t := e.timings()
 	last := ""
 	var observed *provision.FloatingIP
@@ -2323,7 +2446,15 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 			observedOwned = owned
 			if f.State == "in_use" || f.State == "active" {
 				if owned || !strict {
-					return f.IPAddress, f.ID, nil
+					ip := f.IPAddress
+					if strict && ip == "" {
+						resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, f.ID, expectedIP, false)
+						if rerr != nil {
+							return "", f.ID, rerr
+						}
+						ip = resolved
+					}
+					return ip, f.ID, nil
 				}
 			}
 		} else {
@@ -2350,7 +2481,15 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 		// bound to this exact VM; accept it only when the latest GET and
 		// ownership check both succeeded without error.
 		if lastGetErr == nil && lastDetailErr == nil && observed.State == "down" && observedOwned {
-			return observed.IPAddress, observed.ID, nil
+			ip := observed.IPAddress
+			if ip == "" {
+				resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, observed.ID, expectedIP, false)
+				if rerr != nil {
+					return "", observed.ID, rerr
+				}
+				ip = resolved
+			}
+			return ip, observed.ID, nil
 		}
 		cause := lastDetailErr
 		if cause == nil {
@@ -2496,6 +2635,13 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 						fmt.Sprintf("floating IP %q (state %q) is not confirmed attached to VM %q", id, confirmed.State, vmID),
 						fmt.Sprintf("привязка floating IP %q (состояние %q) к ВМ %q не подтверждена", id, confirmed.State, vmID), nil)
 				}
+			}
+			if strict && ip == "" {
+				resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, id, "", false)
+				if rerr != nil {
+					return "", id, rerr
+				}
+				ip = resolved
 			}
 			return ip, id, nil
 		}

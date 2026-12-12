@@ -49,7 +49,7 @@ func (c *interruptCloud) GetFloatingIP(_ context.Context, id string) (*provision
 	if slices.Contains(c.deletedFIPs, id) {
 		return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
 	}
-	return &provision.FloatingIP{ID: id}, nil
+	return &provision.FloatingIP{ID: id, IPAddress: "203.0.113.7", State: "available"}, nil
 }
 
 func (c *interruptCloud) DeleteFloatingIP(_ context.Context, id, _ string) error {

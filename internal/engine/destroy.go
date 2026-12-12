@@ -897,11 +897,12 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 				return nil
 			}
 			ownedOrFree := fip != nil && floatingip.FreeOrOf(rec.VMID)(*fip)
-			if rec.FloatingIPUnconfirmed && fip != nil {
-				// An unconfirmed floating IP must be positively available/free
-				// or structurally bound to this exact VM; an opaque in_use card
-				// with no owner cannot be deleted.
-				ownedOrFree = fip.Available() || fip.BoundTo(rec.VMID)
+			if rec.FloatingIPUnconfirmed {
+				// An unconfirmed floating IP requires a complete,
+				// self-consistent cloud card: explicitly "available" with no
+				// VM/interface/NAT references, or structurally bound to this
+				// exact VM.
+				ownedOrFree = unconfirmedFIPDeletable(fip, rec.VMID)
 			}
 			if err != nil || fip == nil || fip.ID != fipID || fip.State == "deleting" || fip.OnNATGateway() || !ownedOrFree {
 				return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
@@ -930,6 +931,53 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 }
 
 var errFloatingIPReleaseUnconfirmed = stderrors.New("floating IP release not confirmed")
+
+// unconfirmedFIPDeletable reports whether a floating IP whose binding was never
+// confirmed before SSH has a complete, self-consistent cloud card proving it is
+// safe to delete: either explicitly "available" with no VM, interface, or NAT
+// gateway binding, or positively bound to vmID with a valid attached state and
+// no contradictory foreign owner. Incomplete cards (such as only an ID with
+// empty state) are refused.
+func unconfirmedFIPDeletable(f *provision.FloatingIP, vmID string) bool {
+	if f == nil || f.OnNATGateway() || f.State == "" || f.State == "deleting" || strings.HasPrefix(f.State, "error") {
+		return false
+	}
+	if f.State == "available" {
+		return !f.Bound()
+	}
+	if vmID == "" || !f.BoundTo(vmID) {
+		return false
+	}
+	if !isEmptyRawMsg(f.VM) && rawRefID(f.VM) != vmID {
+		return false
+	}
+	if ifaceVM := ifaceVMRefID(f.Interface); ifaceVM != "" && ifaceVM != vmID {
+		return false
+	}
+	return f.State == "in_use" || f.State == "active" || f.State == "down" || f.State == "detaching"
+}
+
+func isEmptyRawMsg(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s == "" || s == "null" || s == `""` || s == "{}" || s == "[]"
+}
+
+func ifaceVMRefID(raw json.RawMessage) string {
+	if isEmptyRawMsg(raw) {
+		return ""
+	}
+	var obj struct {
+		VMID string          `json:"vm_id"`
+		VM   json.RawMessage `json:"vm"`
+	}
+	if json.Unmarshal(raw, &obj) != nil {
+		return ""
+	}
+	if id := strings.TrimSpace(obj.VMID); id != "" {
+		return id
+	}
+	return rawRefID(obj.VM)
+}
 
 // An accepted DELETE can leave the address billed. A definite GET 404 on
 // its recorded ID confirms release. An uncertain read keeps it for retry.

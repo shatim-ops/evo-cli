@@ -60,6 +60,16 @@ func (b *stateBackend) GetVM(_ context.Context, id string) (*provision.VM, error
 	return &provision.VM{ID: id, Name: "cloud-" + id, Status: "active"}, nil
 }
 
+func (b *stateBackend) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{
+		ID: id, Name: "cloud-" + id, State: "active",
+		Interfaces: []provision.VMInterface{{
+			ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+			FloatingIP: &provision.IfaceFloatingIP{IPAddress: "192.0.2.10", State: "in_use"},
+		}},
+	}, nil
+}
+
 func (b *stateBackend) Connect(_ context.Context, host string, _ int, _ string, _ []byte, _ string) error {
 	b.connections = append(b.connections, host)
 	return nil
@@ -126,7 +136,7 @@ func deploymentWorld(t *testing.T, bound bool) *stateWorld {
 }
 
 func localVM(id, project string) state.DeploymentRecord {
-	return state.DeploymentRecord{ID: id, VMID: id, ProjectID: project, VMIP: "192.0.2.10", SSHUser: "user", Status: "running"}
+	return state.DeploymentRecord{ID: id, VMID: id, ProjectID: project, VMIP: "192.0.2.10", SSHUser: "user", SSHHostKeyFingerprint: "SHA256:known", Status: "running"}
 }
 
 func (w *stateWorld) save(rows ...state.DeploymentRecord) {

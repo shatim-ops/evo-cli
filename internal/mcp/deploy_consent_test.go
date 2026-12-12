@@ -249,32 +249,71 @@ func TestHTTPDeploy_StatelessOverlappingPreviewsRequireFreshPreview(t *testing.T
 }
 
 func TestHTTPDeploy_SameSessionOverlappingPreviewsAndCidrChange(t *testing.T) {
-	w := deploymentWorld(t, false)
-	recA := localVM("vm-a", stateEast)
-	recA.ComposePath = w.file
-	w.save(recA)
+	t.Run("changed_cidr_with_valid_preview_token_requires_new_preview", func(t *testing.T) {
+		w := deploymentWorld(t, false)
+		recA := localVM("vm-a", stateEast)
+		recA.ComposePath = w.file
+		w.save(recA)
 
-	h := NewHTTPHandler(w.server, HTTPOptions{BearerToken: testToken})
-	ts := httptest.NewServer(h)
-	defer ts.Close()
-	defer h.Close()
+		h := NewHTTPHandler(w.server, HTTPOptions{BearerToken: testToken})
+		ts := httptest.NewServer(h)
+		defer ts.Close()
+		defer h.Close()
 
-	sid := httpInitSession(t, ts)
+		sid := httpInitSession(t, ts)
 
-	// Preview with restricted CIDR 10.0.0.0/8.
-	prev, errPrev := httpSessionToolCall(t, ts, sid, "deploy", map[string]any{"project_id": stateEast, "cidr": "10.0.0.0/8"})
-	if !errPrev || prev["status"] != "confirmation_required" || prev["vm_id"] != "vm-a" {
-		t.Fatalf("preview with cidr = %v (err=%t), want confirmation_required vm-a", prev, errPrev)
-	}
+		// Preview with restricted CIDR 10.0.0.0/8 and capture its valid preview_token.
+		prev, errPrev := httpSessionToolCall(t, ts, sid, "deploy", map[string]any{"project_id": stateEast, "cidr": "10.0.0.0/8"})
+		tok, _ := prev["preview_token"].(string)
+		if !errPrev || prev["status"] != "confirmation_required" || prev["vm_id"] != "vm-a" || tok == "" {
+			t.Fatalf("preview with cidr = %v (err=%t), want confirmation_required vm-a with preview_token", prev, errPrev)
+		}
 
-	// Confirmed deploy with different CIDR (0.0.0.0/0) must require a new preview with 0 external work.
-	stale, staleErr := httpSessionToolCall(t, ts, sid, "deploy", map[string]any{"project_id": stateEast, "cidr": "0.0.0.0/0", "confirmed": true})
-	if !staleErr || stale["status"] != "confirmation_required" || stale["target_changed_since_consent"] != true {
-		t.Fatalf("confirm with changed cidr = %v (err=%t), want confirmation_required target_changed_since_consent=true", stale, staleErr)
-	}
-	b := w.backends[stateEast]
-	if len(b.connections) != 0 || b.vmCreates != 0 || b.fipCreates != 0 {
-		t.Fatalf("changed cidr confirm caused external work: connections=%d vmCreates=%d fipCreates=%d",
-			len(b.connections), b.vmCreates, b.fipCreates)
-	}
+		// Confirm carrying the valid preview_token from preview 1, changing ONLY cidr to 0.0.0.0/0:
+		// must require a fresh preview with target_changed_since_consent=true and 0 external work.
+		stale, staleErr := httpSessionToolCall(t, ts, sid, "deploy", map[string]any{
+			"project_id":    stateEast,
+			"cidr":          "0.0.0.0/0",
+			"confirmed":     true,
+			"preview_token": tok,
+		})
+		freshTok, _ := stale["preview_token"].(string)
+		if !staleErr || stale["status"] != "confirmation_required" || stale["target_changed_since_consent"] != true || freshTok == "" || freshTok == tok {
+			t.Fatalf("confirm with valid token and changed cidr = %v (err=%t), want confirmation_required target_changed_since_consent=true with fresh preview_token", stale, staleErr)
+		}
+		b := w.backends[stateEast]
+		if len(b.connections) != 0 || b.vmCreates != 0 || b.fipCreates != 0 {
+			t.Fatalf("changed cidr confirm caused external work: connections=%d vmCreates=%d fipCreates=%d",
+				len(b.connections), b.vmCreates, b.fipCreates)
+		}
+	})
+
+	t.Run("missing_preview_token_requires_new_preview", func(t *testing.T) {
+		w := deploymentWorld(t, false)
+		recA := localVM("vm-a", stateEast)
+		recA.ComposePath = w.file
+		w.save(recA)
+
+		h := NewHTTPHandler(w.server, HTTPOptions{BearerToken: testToken})
+		ts := httptest.NewServer(h)
+		defer ts.Close()
+		defer h.Close()
+
+		sid := httpInitSession(t, ts)
+
+		prev, errPrev := httpSessionToolCall(t, ts, sid, "deploy", map[string]any{"project_id": stateEast, "cidr": "10.0.0.0/8"})
+		if !errPrev || prev["status"] != "confirmation_required" || prev["vm_id"] != "vm-a" {
+			t.Fatalf("preview with cidr = %v (err=%t), want confirmation_required vm-a", prev, errPrev)
+		}
+
+		stale, staleErr := httpSessionToolCall(t, ts, sid, "deploy", map[string]any{"project_id": stateEast, "cidr": "10.0.0.0/8", "confirmed": true})
+		if !staleErr || stale["status"] != "confirmation_required" || stale["target_changed_since_consent"] != true {
+			t.Fatalf("confirm without preview_token = %v (err=%t), want confirmation_required target_changed_since_consent=true", stale, staleErr)
+		}
+		b := w.backends[stateEast]
+		if len(b.connections) != 0 || b.vmCreates != 0 || b.fipCreates != 0 {
+			t.Fatalf("missing token confirm caused external work: connections=%d vmCreates=%d fipCreates=%d",
+				len(b.connections), b.vmCreates, b.fipCreates)
+		}
+	})
 }
