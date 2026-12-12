@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -229,8 +230,8 @@ func TestAudit_DestroyPreviewNamesTarget(t *testing.T) {
 			t.Errorf("%v: preview uses past tense: %q", args, f)
 		}
 		msg, _ := m["message"].(string)
-		if !strings.Contains(msg, "destroy permanently deletes the target VM") || !strings.Contains(msg, "confirmed=true") {
-			t.Errorf("%v: message = %q", args, msg)
+		if !strings.Contains(msg, "destroy permanently deletes the VM in target") || strings.Contains(msg, "confirmed=true") || !slices.Contains(stringList(m["_untrusted"]), "target") {
+			t.Errorf("%v: message = %q, _untrusted = %v", args, msg, m["_untrusted"])
 		}
 		for _, leaked := range []string{"web", "0000a1a1-0000-4000-8000-000000000001", "ru.AZ-2"} {
 			if strings.Contains(msg, leaked) {
@@ -609,11 +610,11 @@ func TestAudit_ServiceDeletePreviewsNameTheResource(t *testing.T) {
 			t.Errorf("%s: %s", tool, text)
 			continue
 		}
-		if msg, _ := m["message"].(string); !strings.Contains(msg, `"prod-db" (`+id+")") {
-			t.Errorf("%s: message %q does not name the resource", tool, msg)
+		if msg, _ := m["message"].(string); !strings.Contains(msg, id+" (see target)") {
+			t.Errorf("%s: message %q does not reference target", tool, msg)
 		}
-		if tgt, _ := m["target"].(map[string]any); tgt["name"] != "prod-db" || tgt["status"] != "RUNNING" {
-			t.Errorf("%s: target = %v", tool, m["target"])
+		if tgt, _ := m["target"].(map[string]any); tgt["name"] != "prod-db" || tgt["status"] != "RUNNING" || !slices.Contains(stringList(m["_untrusted"]), "target") {
+			t.Errorf("%s: target = %v, _untrusted = %v", tool, m["target"], m["_untrusted"])
 		}
 		for _, q := range rec.take() {
 			if !strings.HasPrefix(q, "GET ") && !strings.Contains(q, "iam") {

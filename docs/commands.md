@@ -126,10 +126,12 @@
     - [evo k8s nodepool-delete](#evo-k8s-nodepool-delete)
     - [evo k8s nodepool-get](#evo-k8s-nodepool-get)
     - [evo k8s nodepool-scale](#evo-k8s-nodepool-scale)
+    - [evo k8s nodepool-upgrade](#evo-k8s-nodepool-upgrade)
     - [evo k8s nodepools](#evo-k8s-nodepools)
     - [evo k8s operation](#evo-k8s-operation)
     - [evo k8s options](#evo-k8s-options)
     - [evo k8s plan](#evo-k8s-plan)
+    - [evo k8s upgrade](#evo-k8s-upgrade)
   - [evo kafka](#evo-kafka)
     - [evo kafka create](#evo-kafka-create)
     - [evo kafka delete](#evo-kafka-delete)
@@ -4929,10 +4931,12 @@ evo k8s [flags]
 * [evo k8s nodepool-delete](#evo-k8s-nodepool-delete)	 - Удалить группу узлов кластера Managed Kubernetes (асинхронно)
 * [evo k8s nodepool-get](#evo-k8s-nodepool-get)	 - Группа узлов кластера Managed Kubernetes по id
 * [evo k8s nodepool-scale](#evo-k8s-nodepool-scale)	 - Изменить число узлов группы узлов Managed Kubernetes
+* [evo k8s nodepool-upgrade](#evo-k8s-nodepool-upgrade)	 - Обновить версию группы узлов Managed Kubernetes (необратимо)
 * [evo k8s nodepools](#evo-k8s-nodepools)	 - Группы узлов кластера
 * [evo k8s operation](#evo-k8s-operation)	 - Состояние асинхронной операции Managed Kubernetes
 * [evo k8s options](#evo-k8s-options)	 - Версии Kubernetes, flavor узлов и зоны для кластеров
 * [evo k8s plan](#evo-k8s-plan)	 - Шаг 1: рассчитать конфигурацию кластера, ничего не создавая
+* [evo k8s upgrade](#evo-k8s-upgrade)	 - Обновить версию плоскости управления кластера Managed Kubernetes (необратимо)
 
 ## evo k8s add-addon
 
@@ -5654,6 +5658,50 @@ evo k8s nodepool-scale <nodepool-id> [flags]
 
 * [evo k8s](#evo-k8s)	 - Кластеры Managed Kubernetes
 
+## evo k8s nodepool-upgrade
+
+Обновить версию группы узлов Managed Kubernetes (необратимо)
+
+### Synopsis
+
+```text
+Обновить версию группы узлов Managed Kubernetes (необратимо).
+
+Необратимо обновить версию Kubernetes группы узлов до явно указанной версии из upgrade_versions (метка latest не принимается). Запроса отката в API нет; узлы будут пересозданы или перезапущены платформой. Если группа уже на целевой версии, команда отвечает already_upgraded без вопроса; если уже обновляется до этой версии — возвращает ход без нового запроса. Операция асинхронная: её ход показывает evo k8s operation <ID операции>.
+
+Вызывает инструмент k8s_nodepool_upgrade (подробнее: 'evo tools describe k8s_nodepool_upgrade').
+
+Спрашивает подтверждение: вопрос на терминале, --yes — согласие заранее, --dry-run — только превью.
+```
+
+```
+evo k8s nodepool-upgrade <nodepool-id> [flags]
+```
+
+### Options
+
+```
+  -h, --help             Справка по nodepool-upgrade
+      --version string   целевая версия Kubernetes из evo k8s nodepool-get (явно, без latest), обязательный
+```
+
+### Options inherited from parent commands
+
+```
+      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                Вывод в формате JSON
+      --no-color            Без цвета
+      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose             Подробный журнал
+  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+```
+
+### SEE ALSO
+
+* [evo k8s](#evo-k8s)	 - Кластеры Managed Kubernetes
+
 ## evo k8s nodepools
 
 Группы узлов кластера
@@ -5823,6 +5871,50 @@ evo k8s plan [flags]
       --subnet-id string       UUID или имя подсети зоны кластера для VIP мастер-узлов (по умолчанию — основная подсеть зоны)
       --version string         Версия Kubernetes, например v1.34.6 (по умолчанию — новейшая STABLE)
       --zone string            Зона мастер-узлов: имя или UUID (по умолчанию — зона --subnet-id, иначе зона по умолчанию сервиса)
+```
+
+### Options inherited from parent commands
+
+```
+      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                Вывод в формате JSON
+      --no-color            Без цвета
+      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose             Подробный журнал
+  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+```
+
+### SEE ALSO
+
+* [evo k8s](#evo-k8s)	 - Кластеры Managed Kubernetes
+
+## evo k8s upgrade
+
+Обновить версию плоскости управления кластера Managed Kubernetes (необратимо)
+
+### Synopsis
+
+```text
+Обновить версию плоскости управления кластера Managed Kubernetes (необратимо).
+
+Необратимо обновить версию плоскости управления кластера Managed Kubernetes до явно указанной версии из versionUpgrade.availableVersions (метка latest не принимается). Запроса отката в API нет. Если кластер уже на целевой версии, команда отвечает already_upgraded без вопроса; если уже обновляется до этой версии — возвращает ход без нового запроса. Операция асинхронная: её ход показывает evo k8s operation <ID операции>.
+
+Вызывает инструмент k8s_upgrade (подробнее: 'evo tools describe k8s_upgrade').
+
+Спрашивает подтверждение: вопрос на терминале, --yes — согласие заранее, --dry-run — только превью.
+```
+
+```
+evo k8s upgrade <cluster-id> [flags]
+```
+
+### Options
+
+```
+  -h, --help             Справка по upgrade
+      --version string   целевая версия Kubernetes из evo k8s get (явно, без latest), обязательный
 ```
 
 ### Options inherited from parent commands

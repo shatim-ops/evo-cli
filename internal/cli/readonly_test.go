@@ -151,8 +151,8 @@ func roStackPlanNext(ro, plain string) (string, string, string) {
 	if next, _ := r["next"].(string); !strings.Contains(next, "--read-only") {
 		why = append(why, "the read-only next does not name --read-only")
 	}
-	if next, _ := p["next"].(string); !strings.Contains(next, "confirmed=true") {
-		why = append(why, "next without --read-only asks for no consent")
+	if next, _ := p["next"].(string); !strings.Contains(next, "explicit approval") || strings.Contains(next, "confirmed=true") {
+		why = append(why, "next without --read-only must ask for explicit approval without confirmed=true")
 	}
 	for _, m := range []map[string]any{r, p} {
 		if m["message"] != m["next"] {
@@ -353,7 +353,7 @@ func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[
 	t.Helper()
 	var bad []string
 	var deployToken string
-	call := func(confirmed bool, do func(params any) roAnswer) (roAnswer, []string) {
+	callWith := func(confirmed bool, extraArgs map[string]any, do func(params any) roAnswer) (roAnswer, []string) {
 		a := copyArgs(args)
 		teardown := func() {}
 		if setup := paritySetup[tl.Name]; setup != nil {
@@ -362,6 +362,9 @@ func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[
 				a[k] = v
 			}
 			teardown = done
+		}
+		for k, v := range extraArgs {
+			a[k] = v
 		}
 		if confirmed {
 			a["confirmed"] = true
@@ -374,6 +377,9 @@ func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[
 		writes := takeWrites()
 		teardown()
 		return ans, writes
+	}
+	call := func(confirmed bool, do func(params any) roAnswer) (roAnswer, []string) {
+		return callWith(confirmed, nil, do)
 	}
 	plainCall := func(params any) roAnswer { return first(srv.stdio(t, srv.plain, "tools/call", params)) }
 	roStdio := func(params any) roAnswer { return first(srv.stdio(t, srv.ro, "tools/call", params)) }
@@ -443,7 +449,11 @@ func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[
 		}
 		return bad
 	}
-	if a, _ := call(true, plainCall); parseObject(a.text)["status"] == "confirmation_required" || roRefused(a) {
+	var confirmExtra map[string]any
+	if pid, _ := parseObject(plain.text)["preview_id"].(string); pid != "" {
+		confirmExtra = map[string]any{"preview_id": pid}
+	}
+	if a, _ := callWith(true, confirmExtra, plainCall); parseObject(a.text)["status"] == "confirmation_required" || roRefused(a) {
 		bad = append(bad, tl.Name+": with confirmed=true and without --read-only it does not go past its gate: the refusal below proves nothing: "+clipLine(a.text))
 	}
 	for _, confirmed := range []bool{false, true} {

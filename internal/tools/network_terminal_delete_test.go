@@ -152,3 +152,142 @@ func TestNetworkRetryReadsAcceptedDeleteOutcome(t *testing.T) {
 		}
 	}
 }
+
+// Explicit zero gRPC OK status error={"code":0,"message":""} on done=true
+// network delete operations must be handled identically to an omitted error
+// across delete, direct operation polling, and receipt recovery (DNS record
+// and VPC route: retry_delete_absent -> already_deleted, and recreate).
+func TestNetworkRetryReadsAcceptedDeleteOutcome_ZeroStatusError(t *testing.T) {
+	for _, resource := range []string{"record", "route"} {
+		for _, errorMode := range []string{"absent_error", "zero_status_error"} {
+			scenarios := []string{"retry_delete_absent", "recreate", "direct_operation_poll"}
+			if resource == "record" {
+				scenarios = append(scenarios, "sync_delete_wait")
+			}
+			for _, scenario := range scenarios {
+				t.Run(resource+"/"+errorMode+"/"+scenario, func(t *testing.T) {
+					faultToolsIsolate(t)
+					record := resource == "record"
+					postPath := "/v1/vpcs/" + faultVPC + "/routes/static"
+					operationPath := "/v1/vpcs/operations/"
+					create, remove, opTool := "vpc_route_create", "vpc_route_delete", "vpc_operation"
+					createArgs := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.3/24", "next_hop_vip_id": resForeign, "confirmed": true}
+					deleteArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
+					if record {
+						postPath, operationPath = "/v1/publicRecordsSole", "/v1/operations/"
+						create, remove, opTool = "dns_record_create", "dns_record_delete", "dns_operation"
+						createArgs = map[string]any{"zone_id": receiptZone, "type": "public", "name": "www", "record_type": "A", "value": "192.0.2.3", "confirmed": true}
+						deleteArgs = map[string]any{"record_id": resMine, "type": "public", "wait": scenario == "sync_delete_wait", "confirmed": true}
+					}
+					root := t.TempDir()
+					visible := false
+					posts, deletes, polls := 0, 0, 0
+					row := map[string]any{"id": resMine}
+					if record {
+						row["publicZoneId"], row["name"], row["type"] = receiptZone, "www", "A"
+					} else {
+						row["subnet"] = "192.0.2.0/24"
+					}
+					api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+						switch {
+						case req.Method == http.MethodPost && req.URL.Path == postPath:
+							posts++
+							visible = true
+							fmt.Fprintf(w, `{"id":%q}`, receiptOperationID)
+						case req.Method == http.MethodDelete && req.URL.Path == postPath+"/"+resMine:
+							deletes++
+							if scenario == "sync_delete_wait" {
+								visible = false
+							}
+							fmt.Fprintf(w, `{"id":%q}`, resOther)
+						case req.Method == http.MethodGet && req.URL.Path == operationPath+resOther:
+							polls++
+							op := map[string]any{
+								"id":         resOther,
+								"resourceId": resMine,
+								"done":       true,
+							}
+							if errorMode == "zero_status_error" {
+								op["error"] = map[string]any{"code": 0, "message": ""}
+							}
+							_ = json.NewEncoder(w).Encode(op)
+						case req.Method == http.MethodGet && req.URL.Path == postPath:
+							key := "routes"
+							if record {
+								key = "records"
+							}
+							rows := []map[string]any{}
+							if visible {
+								rows = append(rows, row)
+							}
+							_ = json.NewEncoder(w).Encode(map[string]any{key: rows})
+						case record && req.Method == http.MethodGet && req.URL.Path == postPath+"/"+resMine:
+							if visible {
+								_ = json.NewEncoder(w).Encode(row)
+							} else {
+								http.Error(w, `{"code":5,"message":"record not found"}`, http.StatusNotFound)
+							}
+						case record && req.Method == http.MethodGet && req.URL.Path == "/v1/privateRecordsSole/"+resMine:
+							http.Error(w, `{"code":5,"message":"record not found"}`, http.StatusNotFound)
+						case !record && req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+resMine:
+							http.Error(w, `{"code":5,"message":"vpc not found"}`, http.StatusNotFound)
+						case req.URL.Path == "/v1/publicZones":
+							fmt.Fprintf(w, `{"zones":[{"id":%q,"domain":"east.example."}]}`, receiptZone)
+						case req.URL.Path == "/v1/privateZones":
+							io.WriteString(w, `{"zones":[]}`)
+						case req.URL.Path == "/v1/vpcs/"+faultVPC:
+							fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
+						default:
+							t.Fatalf("unexpected %s %s", req.Method, req.URL)
+						}
+						return true
+					}}
+					fresh := func() *Registry { r := apiFakeRegistry(t, api); r.SetStateDir(root); return r }
+					r := fresh()
+					if _, reply, bad := callNamed(t, r, create, createArgs); bad || posts != 1 {
+						t.Fatal(reply, posts)
+					}
+
+					if scenario == "sync_delete_wait" {
+						// Synchronous DNS delete (wait=true): done=true with absent or zero-status error
+						// must report deleted and clear the receipt.
+						m, reply, bad := callNamed(t, r, remove, deleteArgs)
+						if bad || m["status"] != "deleted" || deletes != 1 || polls != 1 || madeFiles(t, r) != 0 {
+							t.Fatalf("sync delete: %s, deletes=%d polls=%d receipts=%d", reply, deletes, polls, madeFiles(t, r))
+						}
+						return
+					}
+
+					if m, reply, bad := callNamed(t, r, remove, deleteArgs); bad || deletes != 1 || m["operation_id"] != resOther {
+						t.Fatal(reply, deletes)
+					}
+					r = fresh()
+					if scenario == "recreate" || scenario == "direct_operation_poll" {
+						r.SetProjectPolicy(projectscope.New([]string{dbaasProject}))
+					}
+					visible = false
+
+					switch scenario {
+					case "retry_delete_absent":
+						m, reply, bad := callNamed(t, r, remove, deleteArgs)
+						if bad || m["status"] != "already_deleted" || madeFiles(t, r) != 0 || deletes != 1 || polls != 1 {
+							t.Fatalf("retry_delete_absent: %s, deletes=%d polls=%d receipts=%d", reply, deletes, polls, madeFiles(t, r))
+						}
+						if _, reply, bad := callNamed(t, r, create, createArgs); bad || polls != 1 || posts != 2 || deletes != 1 {
+							t.Fatalf("recreate after already_deleted: %s, posts=%d deletes=%d polls=%d", reply, posts, deletes, polls)
+						}
+					case "recreate":
+						if _, reply, bad := callNamed(t, r, create, createArgs); bad || polls != 1 || posts != 2 || deletes != 1 {
+							t.Fatalf("recreate: %s, posts=%d deletes=%d polls=%d", reply, posts, deletes, polls)
+						}
+					case "direct_operation_poll":
+						// Direct *_operation poll of done=true with zero-status error must clear the receipt.
+						if _, reply, bad := callNamed(t, r, opTool, map[string]any{"operation_id": resOther}); bad || polls != 1 || madeFiles(t, r) != 0 {
+							t.Fatalf("direct_operation_poll: %s, polls=%d receipts=%d", reply, polls, madeFiles(t, r))
+						}
+					}
+				})
+			}
+		}
+	}
+}

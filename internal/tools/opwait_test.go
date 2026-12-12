@@ -29,6 +29,7 @@ func TestOpTerminal(t *testing.T) {
 		{"error-nonempty", map[string]any{"error": "boom"}, true},
 		{"error-empty-string", map[string]any{"error": ""}, false},
 		{"error-null", map[string]any{"error": nil}, false},
+		{"error-zero-code-empty-message", map[string]any{"done": false, "error": map[string]any{"code": float64(0), "message": ""}}, false},
 		{"empty", map[string]any{}, false},
 		{"nil", nil, false},
 	}
@@ -101,5 +102,31 @@ func TestWaitForOpJSON_DeadlineMarksStillRunning(t *testing.T) {
 	}
 	if m["still_running"] != true || m["done"] != false {
 		t.Errorf("deadline answer = %v, want done=false and still_running=true", m)
+	}
+}
+
+func TestWaitForOpJSON_ZeroCodeErrorContinuesPolling(t *testing.T) {
+	defer func(d time.Duration) { opWaitFirstDelay = d }(opWaitFirstDelay)
+	opWaitFirstDelay = time.Millisecond
+	calls := 0
+	fetch := func(ctx context.Context) (map[string]any, error) {
+		calls++
+		if calls == 1 {
+			return map[string]any{
+				"done":  false,
+				"error": map[string]any{"code": float64(0), "message": ""},
+			}, nil
+		}
+		return map[string]any{"done": true}, nil
+	}
+	m, err := waitForOpJSON(context.Background(), 10, fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 fetches (non-terminal zero-code error must not stop wait), got %d", calls)
+	}
+	if !opTerminal(m) || m["done"] != true {
+		t.Fatalf("expected terminal done=true after polling, got %v", m)
 	}
 }

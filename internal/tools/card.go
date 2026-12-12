@@ -240,6 +240,9 @@ func cardDoes(t Tool, bound bool) string {
 	case HasSideEffects(t):
 		return t.Decl.SideEffects
 	case t.Mutating:
+		if t.Decl.Irreversible {
+			return "changes (irreversible)"
+		}
 		return "changes"
 	}
 	return "reads"

@@ -51,6 +51,9 @@ func argDescriptionsRU(t Tool, ru map[string]string) map[string]string {
 	if props["retry_confirmation"] != nil {
 		out["retry_confirmation"] = "Одноразовое подтверждение ещё одной отправки после обрыва. Требует отдельного явного согласия человека."
 	}
+	if props["preview_id"] != nil {
+		out["preview_id"] = "Одноразовый идентификатор превью из ответа confirmation_required. Передаётся при подтверждении только после явного согласия человека с этим превью."
+	}
 	return out
 }
 
@@ -589,6 +592,17 @@ var toolsRU = map[string]toolRU{
 			"cluster_id": "UUID кластера",
 		},
 	},
+	"k8s_upgrade": {
+		Short: "Обновить версию плоскости управления кластера Managed Kubernetes (необратимо)",
+		Long: "Необратимо обновить версию плоскости управления кластера Managed Kubernetes до явно указанной версии из " +
+			"versionUpgrade.availableVersions (метка latest не принимается). Запроса отката в API нет. " +
+			"Если кластер уже на целевой версии, команда отвечает already_upgraded без вопроса; если уже обновляется " +
+			"до этой версии — возвращает ход без нового запроса. Операция асинхронная: её ход показывает evo k8s operation <ID операции>.",
+		Args: map[string]string{
+			"cluster_id": "UUID кластера (список: evo k8s list), обязательный",
+			"version":    "целевая версия Kubernetes из evo k8s get (явно, без latest), обязательный",
+		},
+	},
 	"k8s_nodepool_get": {
 		Short: "Группа узлов кластера Managed Kubernetes по id",
 		Long: "Группа узлов Managed Kubernetes по id: кластер, состояние, версия, зона, масштаб (фиксированный — desired, " +
@@ -606,6 +620,17 @@ var toolsRU = map[string]toolRU{
 		Args: map[string]string{
 			"nodepool_id": "UUID группы узлов (список: evo k8s nodepools <ID кластера>), обязательный",
 			"count":       "сколько узлов должно быть в группе, обязательный",
+		},
+	},
+	"k8s_nodepool_upgrade": {
+		Short: "Обновить версию группы узлов Managed Kubernetes (необратимо)",
+		Long: "Необратимо обновить версию Kubernetes группы узлов до явно указанной версии из upgrade_versions " +
+			"(метка latest не принимается). Запроса отката в API нет; узлы будут пересозданы или перезапущены платформой. " +
+			"Если группа уже на целевой версии, команда отвечает already_upgraded без вопроса; если уже обновляется " +
+			"до этой версии — возвращает ход без нового запроса. Операция асинхронная: её ход показывает evo k8s operation <ID операции>.",
+		Args: map[string]string{
+			"nodepool_id": "UUID группы узлов (список: evo k8s nodepools <ID кластера>), обязательный",
+			"version":     "целевая версия Kubernetes из evo k8s nodepool-get (явно, без latest), обязательный",
 		},
 	},
 	"k8s_nodepool_delete": {
