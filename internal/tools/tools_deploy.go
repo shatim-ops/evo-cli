@@ -1653,7 +1653,7 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 		if e != nil {
 			return answered(s.deleteFailed("release_floating_ip", id, fmt.Errorf(i18n.T("floating IP %q: %w", "адрес floating IP %q: %w"), id, e))), nil
 		}
-		fipID, fipIP, state, onNAT = id, f.IPAddress, f.State, f.OnNATGateway()
+		fipID, fipIP, state, onNAT = id, f.IPAddress, f.EffectiveState(), f.OnNATGateway()
 	} else {
 		fips, e := eng.Cloud.ListFloatingIPs(ctx, projectID)
 		if e != nil {
@@ -1661,7 +1661,7 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 		}
 		for _, f := range fips {
 			if f.IPAddress == ip {
-				fipID, fipIP, state, onNAT = f.ID, f.IPAddress, f.State, f.OnNATGateway()
+				fipID, fipIP, state, onNAT = f.ID, f.IPAddress, f.EffectiveState(), f.OnNATGateway()
 				break
 			}
 		}
@@ -1754,7 +1754,7 @@ func (s *Registry) handleListFloatingIPs(ctx context.Context, args map[string]an
 			"id":          f.ID,
 			"name":        f.Name,
 			"ip_address":  f.IPAddress,
-			"state":       f.State,
+			"state":       f.EffectiveState(),
 			"available":   f.Available(),
 			"nat_gateway": f.OnNATGateway(),
 		}

@@ -872,6 +872,7 @@ type FloatingIP struct {
 	Name        string          `json:"name"`
 	IPAddress   string          `json:"ip_address"`
 	State       string          `json:"state"`
+	Status      string          `json:"status,omitempty"`
 	Interface   json.RawMessage `json:"interface,omitempty"`
 	VM          json.RawMessage `json:"vm,omitempty"`
 	Description string          `json:"description,omitempty"`
@@ -884,6 +885,15 @@ type FloatingIP struct {
 	// Zone is the zone of the address (PublicFloatingIpResponse.
 	// availability_zone); nil when the answer does not name it.
 	Zone *ZoneRef `json:"availability_zone,omitempty"`
+}
+
+// EffectiveState returns the trimmed state of the floating IP: State when
+// non-blank, otherwise Status.
+func (f FloatingIP) EffectiveState() string {
+	if s := strings.TrimSpace(f.State); s != "" {
+		return s
+	}
+	return strings.TrimSpace(f.Status)
 }
 
 // BoundTo reports whether the answer names vmID — a VM, or its interface —
@@ -904,7 +914,8 @@ func (f FloatingIP) Bound() bool { return !isEmptyRaw(f.VM) || !isEmptyRaw(f.Int
 // Pending reports an address still being created or attached, not bound
 // to anything yet: one a create that named an interface has just made.
 func (f FloatingIP) Pending() bool {
-	return isEmptyRaw(f.VM) && isEmptyRaw(f.Interface) && (f.State == "creating" || f.State == "attaching")
+	st := f.EffectiveState()
+	return isEmptyRaw(f.VM) && isEmptyRaw(f.Interface) && (st == "creating" || st == "attaching")
 }
 
 // OnNATGateway reports an address bound to a SNAT gateway.
@@ -921,7 +932,7 @@ func (f FloatingIP) Available() bool {
 	if f.OnNATGateway() {
 		return false
 	}
-	switch f.State {
+	switch f.EffectiveState() {
 	case "available":
 		return true
 	case "":

@@ -842,7 +842,7 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 				e.Printer.StepDone(i18n.T("Floating IP already released", "Floating IP уже освобождён"))
 				return nil
 			}
-			if err != nil || fip == nil || fip.ID != fipID || fip.State == "deleting" || fip.OnNATGateway() || !floatingip.FreeOrOf(rec.VMID)(*fip) {
+			if err != nil || fip == nil || fip.ID != fipID || DeletingState(fip.EffectiveState()) || fip.OnNATGateway() || !floatingip.FreeOrOf(rec.VMID)(*fip) {
 				return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
 			}
 		}

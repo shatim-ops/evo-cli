@@ -363,3 +363,121 @@ func TestFipRelease_ReleasedInUntrustedCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestFIPRelease_StatusFallbackCLI(t *testing.T) {
+	const ip = "203.0.113.10"
+	cases := []struct {
+		name      string
+		hasState  bool
+		stateVal  string
+		statusVal string
+		deleting  bool
+	}{
+		{"omitted_state_deleting", false, "", "deleting", true},
+		{"empty_state_deleting", true, "", "deleting", true},
+		{"spaces_state_padded_deleting", true, "   ", " deleting ", true},
+		{"empty_state_padded_deleted", true, "", " deleted ", false},
+		{"spaces_state_padded_deleted", true, "   ", " deleted ", false},
+	}
+	for _, tc := range cases {
+		for _, sel := range []struct {
+			name string
+			argv []string
+		}{
+			{"by_id", []string{"vpc", "fip-release", parityVM}},
+			{"by_ip", []string{"vpc", "fip-release", "--ip-address", ip}},
+		} {
+			t.Run(tc.name+"/"+sel.name, func(t *testing.T) {
+				setup := func(t *testing.T) parityWorld {
+					t.Helper()
+					w := withParityWorld(t)
+					item := map[string]any{
+						"id":         parityVM,
+						"ip_address": ip,
+						"status":     tc.statusVal,
+						"project_id": pvProject,
+					}
+					if tc.hasState {
+						item["state"] = tc.stateVal
+					}
+					w.rt.extra = func(r *http.Request) (*http.Response, error) {
+						if r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+parityVM {
+							b, _ := json.Marshal(item)
+							return contractRT{status: http.StatusOK, body: string(b)}.RoundTrip(r)
+						}
+						if r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips" {
+							b, _ := json.Marshal(map[string]any{"items": []any{item}, "total": 1})
+							return contractRT{status: http.StatusOK, body: string(b)}.RoundTrip(r)
+						}
+						if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/floating-ips/") {
+							return contractRT{status: http.StatusConflict, body: `{"message":"unexpected delete"}`}.RoundTrip(r)
+						}
+						return nil, nil
+					}
+					compute := provision.NewCloudRuAdapter(&http.Client{Transport: w.rt}, "")
+					compute.SetToken("fake-token")
+					prevEngine := toolEngine
+					toolEngine = func(o map[string]any) (*engine.Engine, error) {
+						e, err := prevEngine(o)
+						if err != nil {
+							return nil, err
+						}
+						e.Cloud = compute
+						return e, nil
+					}
+					t.Cleanup(func() { toolEngine = prevEngine })
+					return w
+				}
+
+				for _, extra := range [][]string{{"--json"}, {"--yes", "--json"}} {
+					w := setup(t)
+					argv := append(append([]string{}, sel.argv...), extra...)
+					out, errOut, code := execCLI(t, argv...)
+					if code != 0 {
+						t.Fatalf("%v: exit %d, want 0; out=%q err=%q", argv, code, out, errOut)
+					}
+					if writes := w.rt.takeWrites(); len(writes) != 0 {
+						t.Fatalf("%v: sent writes %v, want 0", argv, writes)
+					}
+					var m map[string]any
+					if err := json.Unmarshal([]byte(out), &m); err != nil {
+						t.Fatalf("%v: invalid JSON %q: %v", argv, out, err)
+					}
+					if tc.deleting {
+						if m["status"] != "deleting" || m["already_deleting"] != true || m["resource_status"] != "deleting" {
+							t.Fatalf("%v: want already_deleting, got %s", argv, out)
+						}
+					} else {
+						if m["status"] != "already_deleted" || m["existed"] != false {
+							t.Fatalf("%v: want already_deleted, got %s", argv, out)
+						}
+					}
+				}
+
+				for _, langCase := range []struct {
+					lang         string
+					wantDeleting string
+					wantDeleted  string
+				}{
+					{i18n.RU, "уже удаляется", "отсутствует"},
+					{i18n.EN, "already being deleted", "deleted earlier"},
+				} {
+					oldLang := i18n.Lang()
+					t.Setenv("EVO_LANG", langCase.lang)
+					i18n.SetLang(langCase.lang)
+					t.Cleanup(func() { i18n.SetLang(oldLang) })
+
+					w := setup(t)
+					out, errOut, code := execCLI(t, sel.argv...)
+					want := langCase.wantDeleted
+					if tc.deleting {
+						want = langCase.wantDeleting
+					}
+					if code != 0 || len(w.rt.takeWrites()) != 0 || !strings.Contains(out, want) || strings.Contains(errOut, "confirmation") {
+						t.Fatalf("human (%s) %v: code=%d out=%q err=%q", langCase.lang, sel.argv, code, out, errOut)
+					}
+				}
+			})
+		}
+	}
+}

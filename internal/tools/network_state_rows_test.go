@@ -1020,3 +1020,88 @@ func TestReleaseFloatingIP_ReleasedFieldInUntrusted(t *testing.T) {
 		}
 	}
 }
+
+// Floating IPs whose state is omitted, empty, or whitespace-only must fall back
+// to status (with strings.TrimSpace), settling deleting/deleted idempotently
+// with zero DELETEs and no confirmation prompt for both id and ip_address.
+func TestReleaseFloatingIP_StatusFallbackByIDAndAddress(t *testing.T) {
+	const ip = "203.0.113.10"
+	cases := []struct {
+		name      string
+		hasState  bool
+		stateVal  string
+		statusVal string
+		wantState string
+		deleting  bool
+	}{
+		{"omitted_state_deleting", false, "", "deleting", "deleting", true},
+		{"empty_state_deleting", true, "", "deleting", "deleting", true},
+		{"spaces_state_padded_deleting", true, "   ", " deleting ", "deleting", true},
+		{"omitted_state_padded_deleted", false, "", " deleted ", "deleted", false},
+		{"empty_state_padded_deleted", true, "", " deleted ", "deleted", false},
+		{"spaces_state_upper_deleted", true, "   ", "\tDELETED\n", "DELETED", false},
+		{"state_precedence_deleting", true, " deleting ", "available", "deleting", true},
+	}
+	for _, tc := range cases {
+		for _, sel := range []struct {
+			name string
+			args map[string]any
+			byID bool
+		}{
+			{"by_id", map[string]any{"id": liveID}, true},
+			{"by_ip_address", map[string]any{"ip_address": ip}, false},
+		} {
+			t.Run(tc.name+"/"+sel.name, func(t *testing.T) {
+				for _, confirmed := range []bool{false, true} {
+					reads, deletes := 0, 0
+					f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+						w.Header().Set("Content-Type", "application/json")
+						if r.Method != http.MethodGet {
+							deletes++
+							w.WriteHeader(http.StatusConflict)
+							_, _ = io.WriteString(w, `{"message":"unexpected write"}`)
+							return true
+						}
+						item := map[string]any{
+							"id":         liveID,
+							"ip_address": ip,
+							"status":     tc.statusVal,
+							"project_id": dbaasProject,
+						}
+						if tc.hasState {
+							item["state"] = tc.stateVal
+						}
+						if sel.byID && r.URL.Path == "/api/v1/floating-ips/"+liveID {
+							reads++
+							_ = json.NewEncoder(w).Encode(item)
+							return true
+						}
+						if !sel.byID && r.URL.Path == "/api/v1/floating-ips" && r.URL.Query().Get("project_id") == dbaasProject {
+							reads++
+							_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{item}, "total": 1})
+							return true
+						}
+						return false
+					}}
+					r := apiFakeRegistry(t, f)
+					out, text, isErr := callNamed(t, r, "release_floating_ip", withConfirmed(sel.args, confirmed))
+					if tc.deleting {
+						target, _ := out["target"].(map[string]any)
+						if isErr || out["status"] != "deleting" || out["already_deleting"] != true ||
+							out["resource_status"] != tc.wantState || target["id"] != liveID ||
+							target["ip_address"] != ip || target["status"] != tc.wantState {
+							t.Errorf("confirmed=%v: want already_deleting (%s), got %s", confirmed, tc.wantState, text)
+						}
+					} else {
+						if isErr || out["status"] != "already_deleted" || out["existed"] != false {
+							t.Errorf("confirmed=%v: want already_deleted, got %s", confirmed, text)
+						}
+					}
+					if reads == 0 || deletes != 0 {
+						t.Errorf("confirmed=%v: reads=%d writes=%d, want reads>0 writes=0", confirmed, reads, deletes)
+					}
+				}
+			})
+		}
+	}
+}

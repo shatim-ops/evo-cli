@@ -74,6 +74,15 @@ func TestFloatingIP_AvailableStates(t *testing.T) {
 			t.Errorf("%q: %v, want %v", state, got, want)
 		}
 	}
+	if got := (FloatingIP{State: "   ", Status: " deleting "}).EffectiveState(); got != "deleting" {
+		t.Errorf("EffectiveState fallback: got %q, want %q", got, "deleting")
+	}
+	if (FloatingIP{State: "   ", Status: " deleting "}).Available() {
+		t.Errorf("status=deleting with blank state must not be available")
+	}
+	if got := (FloatingIP{State: " available ", Status: "deleting"}).EffectiveState(); got != "available" {
+		t.Errorf("EffectiveState precedence: got %q, want %q", got, "available")
+	}
 }
 
 // Имя по шаблону compute (^[a-zA-Z][a-zA-Z0-9.\-_]*$, 1–64) — до создания
