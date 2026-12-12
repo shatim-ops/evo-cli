@@ -1273,6 +1273,7 @@ func TestK8sUpgrade_UnknownOutcomeExit_OldReceipt(t *testing.T) {
 				StartedAt:      now.Add(-2 * time.Hour),
 				UpdatedAt:      now.Add(-2 * time.Hour),
 			}
+			oldRec.ReceiptMAC = oldRec.receiptMAC(eng)
 			if err := saveK8sUpgradeReceipt(root, oldRec); err != nil {
 				t.Fatal(err)
 			}
