@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -261,6 +262,7 @@ func (r *Registry) admitCall(t Tool, next Handler) Handler {
 			if eng == nil || !r.admitRecordProject(eng.Config.ProjectID) || (id != "" && projectscope.Canonical(eng.Config.ProjectID) != id) {
 				return errResult(clierrors.ProjectRequired()), true
 			}
+			callAuthPinOf(ctx).setEngineIfEmpty(eng)
 			ctx = withCallProject(ctx, eng.Config.ProjectID)
 			if t.Name == "deploy" {
 				// Check the local target before resolving image IDs or opening an intent.
@@ -295,7 +297,7 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 		if !r.projectBound {
 			return next(ctx, args)
 		}
-		c := &ownerCall{r: r, args: args, group: t.Group}
+		c := &ownerCall{r: r, args: args, group: t.Group, pin: callAuthPinOf(ctx)}
 		for _, a := range checks {
 			ids := a.values(args)
 			if a.target && a.kind == kindVM && len(ids) == 0 && stringArg(args, "name") != "" {
@@ -345,15 +347,44 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 			// Pin a read to the same project that established membership.
 			ctx = withCallProject(ctx, c.verified)
 		}
+		if c.admittedOp != nil {
+			ctx = withAdmittedK8sOperation(ctx, *c.admittedOp)
+		}
 		text, isErr := next(ctx, args)
 		if t.Mutating && !isErr {
-			r.ops.remember(t.Group, answerOperationID(text))
+			if opID := answerOperationID(text); opID != "" {
+				if c.primary != "" {
+					if eng, err := r.pinnedEngineFor(withCallProject(ctx, c.primary)); err == nil && eng != nil && projectscope.Canonical(eng.Config.ProjectID) == c.primary {
+						var saID string
+						if m := pinnedMaker(ctx, eng); m != nil {
+							saID = m.ServiceAccountID
+						}
+						if fp := makerFingerprint(eng); fp != "" || saID != "" {
+							r.ops.rememberOwner(t.Group, opID, operationOwner{
+								project:     c.primary,
+								fingerprint: fp,
+								saID:        saID,
+							})
+						} else {
+							r.ops.remember(t.Group, opID)
+						}
+					} else {
+						r.ops.remember(t.Group, opID)
+					}
+				} else {
+					r.ops.remember(t.Group, opID)
+				}
+			}
 		} else if isErr && (t.Name == "dns_record_delete" || t.Name == "vpc_route_delete") {
 			// A cancelled wait can return the accepted operation even when
 			// the deleted resource was originally created outside evo.
 			own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
 			if own != nil && own.hasOpen && own.open.Tool == t.Name && own.open.KeyFingerprint != "" && own.open.ProjectID == c.primary && c.primary != "" {
-				r.ops.rememberOwner(t.Group, answerOperationID(text), operationOwner{project: c.primary, fingerprint: own.open.KeyFingerprint})
+				var saID string
+				if own.open.Key != nil {
+					saID = own.open.Key.ServiceAccountID
+				}
+				r.ops.rememberOwner(t.Group, answerOperationID(text), operationOwner{project: c.primary, fingerprint: own.open.KeyFingerprint, saID: saID})
 			}
 		}
 		return text, isErr
@@ -387,12 +418,14 @@ func (c *ownerCall) checkArgument(ctx context.Context, tool string, a idArg, id 
 // ownerCall is one call being checked: the registry, the arguments and the
 // engine of the call's project, built once.
 type ownerCall struct {
-	r        *Registry
-	args     map[string]any
-	group    string
-	eng      *engine.Engine
-	verified string
-	primary  string
+	r          *Registry
+	args       map[string]any
+	group      string
+	eng        *engine.Engine
+	pin        *callAuthPin
+	verified   string
+	primary    string
+	admittedOp *admittedK8sOperation
 }
 
 // engine is the authenticated engine of the call's project: project_id of
@@ -447,6 +480,14 @@ func (c *ownerCall) admit(k *ownerKind, id, project string) error {
 	if c.r.projects.Bound() && !c.r.projects.Allows(project) {
 		return notInProject(k, id)
 	}
+	if c.pin != nil {
+		if pinned := c.pin.pinnedEngine(); pinned != nil {
+			if projectscope.Canonical(pinned.Config.ProjectID) == project || c.r.projects.Bound() {
+				c.verified = project
+				return nil
+			}
+		}
+	}
 	if eng, err := c.r.newEngine(map[string]any{"ProjectID": project}); err != nil {
 		if stderrors.Is(err, ErrProjectNotAllowed) {
 			return notInProject(k, id)
@@ -456,6 +497,8 @@ func (c *ownerCall) admit(k *ownerKind, id, project string) error {
 		return err
 	} else if eng == nil || projectscope.Canonical(eng.Config.ProjectID) != project {
 		return clierrors.ProjectRequired()
+	} else if c.pin != nil {
+		c.pin.setEngineIfEmpty(eng)
 	}
 	c.verified = project
 	return nil
@@ -967,16 +1010,36 @@ var (
 	// server's project did (crankJob).
 	kindOperation = &ownerKind{what: "operation", check: func(ctx context.Context, c *ownerCall, _ *ownerKind, id string) error {
 		owner, known := c.r.ops.lookup(c.group, id)
-		if !known && (c.group == "dns" || c.group == "vpc") {
-			owner, known = c.r.savedNetworkOperation(ctx, c.group, id)
+		incomplete := known && !owner.conflict && owner.project == ""
+		if (!known || incomplete) && (c.group == "dns" || c.group == "vpc") {
+			if saved, ok := c.r.savedNetworkOperation(ctx, c.group, id); ok {
+				owner, known, incomplete = saved, true, false
+			}
+		}
+		if (!known || incomplete) && c.group == "k8s" {
+			if saved, ok := c.r.savedK8sUpgradeOperation(ctx, id); ok {
+				owner, known, incomplete = saved, true, false
+			} else if incomplete && c.r.hasK8sUpgradeOperationReceipt(id) {
+				known = false
+			}
 		}
 		if known && !owner.conflict && owner.project == "" {
 			return nil
 		}
 		if known && !owner.conflict && c.r.admitRecordProject(owner.project) {
-			eng, err := c.r.engineFor(withCallProject(ctx, owner.project), nil)
-			if err == nil && eng != nil && projectscope.Canonical(eng.Config.ProjectID) == owner.project && makerFingerprint(eng) == owner.fingerprint {
+			eng, err := c.r.pinnedEngineFor(withCallProject(ctx, owner.project))
+			if err == nil && owner.matchesContext(ctx, eng, c.group == "k8s") {
 				c.primary = owner.project
+				if c.group == "k8s" && owner.resourceID != "" {
+					c.admittedOp = &admittedK8sOperation{
+						project:            owner.project,
+						resourceID:         owner.resourceID,
+						tool:               owner.tool,
+						attemptStartedAt:   owner.attemptStartedAt,
+						operationCreatedAt: owner.operationCreatedAt,
+						rotatedKey:         owner.rotatedKey || (owner.fingerprint != "" && makerFingerprint(eng) != owner.fingerprint),
+					}
+				}
 				return nil
 			}
 		}
@@ -1129,8 +1192,47 @@ type operationSet struct {
 }
 
 type operationOwner struct {
-	project, fingerprint string
-	conflict             bool
+	project, fingerprint, saID string
+	resourceID, tool           string
+	receiptID, targetVersion   string
+	verifiedTarget             bool
+	attemptStartedAt           time.Time
+	operationCreatedAt         string
+	rotatedKey                 bool
+	conflict                   bool
+}
+
+func (o operationOwner) matchesContext(ctx context.Context, eng *engine.Engine, resolveIAM bool) bool {
+	if eng == nil || o.project == "" || projectscope.Canonical(eng.Config.ProjectID) != o.project {
+		return false
+	}
+	cur := pinnedMaker(ctx, eng)
+	if resolveIAM && o.saID != "" {
+		if _, err := resolveIAMSubjectChecked(ctx, eng); stderrors.Is(err, errProfileSubjectMismatch) {
+			return false
+		}
+		cur, _ = effectiveMaker(ctx, eng)
+	}
+	if o.saID != "" && cur != nil && cur.ServiceAccountID != "" {
+		return sameServiceAccountID(o.saID, cur.ServiceAccountID)
+	}
+	return o.fingerprint != "" && makerFingerprint(eng) == o.fingerprint
+}
+
+func (o operationOwner) samePrincipal(other operationOwner) bool {
+	if o.project != other.project {
+		return false
+	}
+	if o.resourceID != "" && other.resourceID != "" && o.resourceID != other.resourceID {
+		return false
+	}
+	if o.tool != "" && other.tool != "" && o.tool != other.tool {
+		return false
+	}
+	if o.saID != "" && other.saID != "" {
+		return sameServiceAccountID(o.saID, other.saID)
+	}
+	return o.fingerprint != "" && o.fingerprint == other.fingerprint
 }
 
 func (o *operationSet) remember(group, id string) {
@@ -1151,8 +1253,32 @@ func (o *operationSet) rememberOwner(group, id string, owner operationOwner) {
 	if previous.conflict || previous.project != "" && owner.project == "" {
 		return
 	}
-	if previous.project != "" && previous != owner {
+	if previous.project != "" && !previous.samePrincipal(owner) {
 		owner.conflict = true
+	}
+	if !owner.conflict && previous.saID != "" && owner.saID == "" {
+		owner.saID = previous.saID
+	}
+	if !owner.conflict && previous.resourceID != "" && owner.resourceID == "" {
+		owner.resourceID = previous.resourceID
+	}
+	if !owner.conflict && previous.tool != "" && owner.tool == "" {
+		owner.tool = previous.tool
+	}
+	if !owner.conflict && !previous.attemptStartedAt.IsZero() && owner.attemptStartedAt.IsZero() {
+		owner.attemptStartedAt = previous.attemptStartedAt
+	}
+	if !owner.conflict && previous.operationCreatedAt != "" && owner.operationCreatedAt == "" {
+		owner.operationCreatedAt = previous.operationCreatedAt
+	}
+	if !owner.conflict && previous.verifiedTarget {
+		if !owner.verifiedTarget {
+			owner.receiptID = previous.receiptID
+			owner.targetVersion = previous.targetVersion
+			owner.verifiedTarget = true
+		} else if previous.receiptID != owner.receiptID || previous.targetVersion != owner.targetVersion {
+			owner.conflict = true
+		}
 	}
 	o.ids[key] = owner
 }

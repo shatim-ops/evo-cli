@@ -126,11 +126,13 @@ var untrustedClassPending = map[string]string{}
 // to reach the cloud: a rule needs its source, helm status its release,
 // destroy a VM when there is no deployment in the folder (#2434).
 var classWorldArgs = map[string]map[string]any{
-	"sg_rule_create": {"cidr": "0.0.0.0/0"},
-	"k8s_helm":       {"release": "web"},
-	"k8s_kubectl":    {"args": "delete pod web"},
-	"destroy":        {"vm_id": "00000000-0000-4000-8000-0000000000f1"},
-	"stack_status":   {"wait_seconds": 1},
+	"sg_rule_create":       {"cidr": "0.0.0.0/0"},
+	"k8s_helm":             {"release": "web"},
+	"k8s_kubectl":          {"args": "delete pod web"},
+	"k8s_upgrade":          {"version": "v1.32.1"},
+	"k8s_nodepool_upgrade": {"version": "v1.32.1"},
+	"destroy":              {"vm_id": "00000000-0000-4000-8000-0000000000f1"},
+	"stack_status":         {"wait_seconds": 1},
 }
 
 // classLocal are the tools whose answer is evo's own, of the folder or of

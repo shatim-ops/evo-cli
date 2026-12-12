@@ -679,7 +679,38 @@ func WriteFilePrivate(path string, data []byte) error {
 // a private perm (no group/other bits) is created with a DACL for the
 // current user, SYSTEM and Administrators only, without inheritance; a
 // wider perm keeps the inherited ACL.
-func WriteFileAtomic(path string, data []byte, perm fs.FileMode) error {
+// WriteOption configures optional behavior of WriteFileAtomic.
+type WriteOption func(*writeAtomicOpts)
+
+type writeAtomicOpts struct {
+	durable  bool
+	syncFile func(*os.File) error
+	syncDir  func(string) error
+}
+
+// WithDurableSync makes WriteFileAtomic fsync the temporary file before rename
+// and fsync the parent directory after rename so critical receipts survive an
+// OS crash or power loss.
+func WithDurableSync() WriteOption {
+	return func(o *writeAtomicOpts) { o.durable = true }
+}
+
+// WithSyncHooks supplies optional file/directory fsync callbacks for durability
+// fault tests (nil callbacks fall back to os.File.Sync and SyncDir).
+func WithSyncHooks(syncFile func(*os.File) error, syncDir func(string) error) WriteOption {
+	return func(o *writeAtomicOpts) {
+		o.syncFile = syncFile
+		o.syncDir = syncDir
+	}
+}
+
+func WriteFileAtomic(path string, data []byte, perm fs.FileMode, opts ...WriteOption) error {
+	var cfg writeAtomicOpts
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	dir := filepath.Dir(path)
 	if err := MkdirPrivate(dir); err != nil {
 		return fmt.Errorf(i18n.T("create %s: %w", "создание %s: %w"), dir, err)
@@ -702,11 +733,30 @@ func WriteFileAtomic(path string, data []byte, perm fs.FileMode) error {
 		tmp.Close()
 		return fmt.Errorf(i18n.T("write %s: %w", "запись %s: %w"), path, err)
 	}
+	if cfg.durable {
+		sf := cfg.syncFile
+		if sf == nil {
+			sf = func(f *os.File) error { return f.Sync() }
+		}
+		if err := sf(tmp); err != nil {
+			tmp.Close()
+			return fmt.Errorf(i18n.T("sync %s: %w", "синхронизация %s: %w"), path, err)
+		}
+	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf(i18n.T("write %s: %w", "запись %s: %w"), path, err)
 	}
 	if err := renameAtomic(tmpName, path); err != nil {
 		return fmt.Errorf(i18n.T("write %s: %w", "запись %s: %w"), path, err)
+	}
+	if cfg.durable {
+		sd := cfg.syncDir
+		if sd == nil {
+			sd = SyncDir
+		}
+		if err := sd(dir); err != nil {
+			return fmt.Errorf(i18n.T("sync dir %s: %w", "синхронизация каталога %s: %w"), dir, err)
+		}
 	}
 	return nil
 }
