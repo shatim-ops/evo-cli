@@ -46,6 +46,19 @@ type Plan struct {
 	// deleteDone records a successful terminal operation returned by DELETE.
 	// An asynchronous command can still return its usual operation handle.
 	deleteDone bool
+	// provenProject carries the canonical project ID proved from the cloud API
+	// by a by-ID planner without domain handlers calling into the intent layer
+	// directly. For creates (such as backup_restore or k8s_add_nodepool), the
+	// gate records it on the active intent; for deletes, the gate records it
+	// alongside provenNames/provenParent on the call context so settlement
+	// matches the resource's real project without altering the delete's own
+	// journal project scope.
+	provenProject string
+	// provenNames and provenParent carry the cloud-verified name(s) and
+	// optional parent ("arg=id") of the target read by a delete planner before
+	// deletion so the gate records them on the call context before execution.
+	provenNames  []string
+	provenParent string
 	// answer is the whole answer of a call with nothing to consent to.
 	answer    string
 	answerErr bool
@@ -90,6 +103,13 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		if context.Cause(ctx) == errDeleteDeadline {
 			return errResult(errDeleteDeadline), true
 		}
+		if _, isDelete := deleteOf(name); isDelete {
+			if p.provenProject != "" || len(p.provenNames) > 0 || p.provenParent != "" {
+				noteDeletedTarget(ctx, p.provenProject, p.provenNames, p.provenParent)
+			}
+		} else if p.provenProject != "" {
+			noteIntentProject(ctx, p.provenProject)
+		}
 		text, isErr := p.Execute(ctx)
 		if isErr && context.Cause(ctx) == errDeleteDeadline && callSent(ctx) {
 			text = deleteDeadlineAnswer(name, args, text)
@@ -104,12 +124,18 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 // the engine makes first; any other call gates here on confirmed —
 // without it, preview answers; with it, execute runs.
 func (r *Registry) engineGated(ctx context.Context, name string, args map[string]any,
-	live func(*Caller) (string, bool), preview, execute func() (string, bool)) (string, bool) {
+	live func(context.Context, *Caller) (string, bool), preview, execute func() (string, bool)) (string, bool) {
 	if c := liveCaller(ctx); c != nil {
+		if _, counted := httpretry.Writes(ctx); !counted {
+			holder := ctx
+			ctx = httpretry.CountWrites(ctx, func() (bool, error) {
+				return markSent(holder, func() []string { return r.partiesOf(holder, name, args) })
+			})
+		}
 		// The engine asks at its own gate: the intent is written on the
 		// yes, before the engine writes anything (Caller.ask); a call with
 		// confirmed has it from intended already.
-		var end func(string)
+		var end func(string, ...bool)
 		prev := c.consent
 		c.consent = func(p *confirm.Preview) error {
 			if confirmed, _ := args["confirmed"].(bool); end != nil || confirmed {
@@ -130,9 +156,14 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 			return err
 		}
 		defer func() { c.consent = prev }()
-		text, isErr := live(c)
+		text, isErr := live(ctx, c)
+		if err := httpretry.WriteRefused(ctx); err != nil {
+			text, isErr = errResult(r.intentWriteError(name, err)), true
+		}
 		if end != nil {
-			end(text)
+			end(text, isErr)
+		} else if !isErr && !c.DryRun {
+			r.settleUnchangedDeploy(ctx, name, args, text)
 		}
 		return text, isErr
 	}
@@ -214,7 +245,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		}
 		if !confirmed || !NeedsConsent(t, args) {
 			text, isErr := next(ctx, args)
-			r.settleHeld(ctx, t.Name, args, text)
+			r.settleHeld(ctx, t.Name, args, text, isErr)
 			if !guarded {
 				text = r.questionNamesTheCut(ctx, t.Name, args, text)
 			}
@@ -254,9 +285,9 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		// record would take the place of the first and move the start
 		// the limit of the repeats counts from («Риск», conclusion 177,
 		// У7).
-		var end func(string)
+		var end func(string, ...bool)
 		if held, goesOn := r.goesOn(ctx, t.Name, args); goesOn {
-			end = func(answer string) { cutSendOf(ctx, held, answer) }
+			end = func(answer string, _ ...bool) { cutSendOf(ctx, held, answer) }
 		} else {
 			var err error
 			if end, err = r.beginIntent(ctx, t.Name, args); err != nil {
@@ -271,7 +302,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		defer func() {
 			if !returned {
 				end(toJSON(map[string]any{"status": "error", "reason": clierrors.ReasonInterrupted,
-					"error": i18n.T("the call stopped before it returned", "вызов остановился, не вернувшись")}))
+					"error": i18n.T("the call stopped before it returned", "вызов остановился, не вернувшись")}), true)
 			}
 		}()
 		text, isErr := next(ctx, args)
@@ -282,10 +313,10 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		if err := httpretry.WriteRefused(ctx); err != nil {
 			text, isErr = errResult(r.intentWriteError(t.Name, err)), true
 		}
-		end(text)
+		end(text, isErr)
 		// A held record the call names by another argument than its step
 		// (a name, where the record has the id).
-		r.settleHeld(ctx, t.Name, args, text)
+		r.settleHeld(ctx, t.Name, args, text, isErr)
 		return r.namedKept(ctx, t.Name, args, text), isErr
 	}
 }

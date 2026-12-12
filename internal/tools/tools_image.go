@@ -350,14 +350,21 @@ func (s *Registry) planImageDelete(ctx context.Context, args map[string]any) (*P
 		return nil, err
 	}
 	// An image that is not there is already deleted (D26).
-	if _, err := eng.Cloud.GetImage(ctx, imageID); err != nil {
+	img, err := eng.Cloud.GetImage(ctx, imageID)
+	if err != nil {
 		return answered(s.deleteFailed("image_delete", imageID, err)), nil
 	}
 	preview := map[string]any{"message": i18n.T("image_delete permanently removes the image. VMs already running keep working, but no new VM can be created from it.",
 		"image_delete безвозвратно удаляет образ. Уже работающие ВМ продолжат работать, но новую ВМ из него не создать."),
 		"will_delete": map[string]any{"image_id": imageID},
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	var provenProject string
+	var provenNames []string
+	if img != nil {
+		provenProject = img.ProjectID
+		provenNames = nonEmptyStrings(img.Name)
+	}
+	return &Plan{provenProject: provenProject, provenNames: provenNames, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		if err := eng.Cloud.DeleteImage(ctx, imageID, eng.Config.ProjectID); err != nil {
 			return s.deleteFailed("image_delete", imageID, fmt.Errorf(i18n.T("delete image: %w", "удаление образа: %w"), err))
 		}

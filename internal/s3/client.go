@@ -15,7 +15,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -85,6 +87,58 @@ func New(cfg Config) (*Client, error) {
 	return &Client{mc: mc, region: region}, nil
 }
 
+// CanonicalEndpoint returns a normalized, non-secret S3 endpoint identifier
+// (scheme://host[:port][path]) matching the defaults of New. Userinfo, query
+// parameters, fragments, and default ports are stripped.
+func CanonicalEndpoint(raw string) string {
+	ep := strings.TrimSpace(raw)
+	if ep == "" {
+		ep = "https://s3.cloud.ru"
+	}
+	if !strings.Contains(ep, "://") {
+		ep = "https://" + ep
+	}
+	u, err := url.Parse(ep)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return ""
+	}
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	authority := host
+	if port != "" {
+		authority = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		authority = "[" + host + "]"
+	}
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	return scheme + "://" + authority + path
+}
+
+type removeObserverKey struct{}
+
+// PutResult reports the uploaded byte count and any object version returned by S3.
+type PutResult struct {
+	Size      int64
+	VersionID string
+}
+
+// RemoveResult reports whether S3 placed a delete marker instead of removing an
+// object version permanently, along with any version ID returned by the server.
+type RemoveResult struct {
+	DeleteMarker bool
+	VersionID    string
+}
+
 // s3Transport wraps httpretry.UserAgent so a bare gateway 404 (not an S3
 // <Error> response) is turned into a 502 before minio synthesizes NoSuchBucket.
 type s3Transport struct {
@@ -96,7 +150,14 @@ func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	return httpretry.S3RouteNotFoundAsBadGateway(req, resp), nil
+	resp = httpretry.S3RouteNotFoundAsBadGateway(req, resp)
+	if req.Method == http.MethodDelete && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if obs, ok := req.Context().Value(removeObserverKey{}).(*RemoveResult); ok && obs != nil {
+			obs.DeleteMarker = strings.EqualFold(strings.TrimSpace(resp.Header.Get("X-Amz-Delete-Marker")), "true")
+			obs.VersionID = strings.TrimSpace(resp.Header.Get("X-Amz-Version-Id"))
+		}
+	}
+	return resp, nil
 }
 
 // Bucket describes a bucket.
@@ -229,26 +290,29 @@ func notFound(err error, bucket, key string) error {
 	return err
 }
 
-// PutObject uploads bytes to bucket/key.
-func (c *Client) PutObject(ctx context.Context, bucket, key string, data []byte, contentType string) (int64, error) {
+// PutObjectMeta uploads bytes to bucket/key and returns size and version metadata.
+func (c *Client) PutObjectMeta(ctx context.Context, bucket, key string, data []byte, contentType string) (PutResult, error) {
 	ctx = httpretry.Operation(ctx)
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
 	info, err := c.mc.PutObject(ctx, bucket, key, bytes.NewReader(data), int64(len(data)), minio.PutObjectOptions{ContentType: contentType})
 	if err != nil {
-		return 0, fmt.Errorf(i18n.T("put object: %w", "загрузка объекта: %w"), err)
+		return PutResult{}, fmt.Errorf(i18n.T("put object: %w", "загрузка объекта: %w"), err)
 	}
-	return info.Size, nil
+	return PutResult{Size: info.Size, VersionID: info.VersionID}, nil
 }
 
-// RemoveObject deletes bucket/key.
-func (c *Client) RemoveObject(ctx context.Context, bucket, key string) error {
+// RemoveObjectMeta deletes bucket/key and reports whether S3 only added a
+// delete marker (versioned bucket).
+func (c *Client) RemoveObjectMeta(ctx context.Context, bucket, key string) (RemoveResult, error) {
 	ctx = httpretry.Operation(ctx)
+	var res RemoveResult
+	ctx = context.WithValue(ctx, removeObserverKey{}, &res)
 	if err := c.mc.RemoveObject(ctx, bucket, key, minio.RemoveObjectOptions{}); err != nil {
-		return fmt.Errorf(i18n.T("remove object: %w", "удаление объекта: %w"), err)
+		return RemoveResult{}, fmt.Errorf(i18n.T("remove object: %w", "удаление объекта: %w"), err)
 	}
-	return nil
+	return res, nil
 }
 
 // AccessDenied tells an error of S3 that refuses the request to this key

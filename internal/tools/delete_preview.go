@@ -80,10 +80,12 @@ func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]an
 			"он в состоянии %s: удаляет ли Cloud.ru ресурс (%s) в этом состоянии, ни один прогон не показал — исход удаления неизвестен; отказ назовёт ответ платформы",
 			quoteCloud(status), i18n.T(decl.what, decl.whRU))
 	}
+	provenProject := firstNonEmptyStr(stringArg(m, "project_id"), stringArg(m, "projectId"))
+	provenNames := nonEmptyStrings(name)
 	if unseen {
-		return &Plan{Preview: out, Execute: withStatus(execute, tool, status, id)}
+		return &Plan{provenProject: provenProject, provenNames: provenNames, Preview: out, Execute: withStatus(execute, tool, status, id)}
 	}
-	return &Plan{Preview: out, Execute: withWayOut(execute, state, status, id)}
+	return &Plan{provenProject: provenProject, provenNames: provenNames, Preview: out, Execute: withWayOut(execute, state, status, id)}
 }
 
 // inError reports whether state is an error of the resource: one Cloud.ru

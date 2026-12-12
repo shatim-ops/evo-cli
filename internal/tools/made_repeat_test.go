@@ -25,6 +25,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
@@ -504,12 +505,12 @@ func TestMade_ADeleteOfTheResourceTakesItsFileAway(t *testing.T) {
 	}
 }
 
-// A delete that answers already_deleted — a read found nothing — within
-// madeListGrace of the create is no word that the resource is gone: the
-// list lags, and the platform may still be making it. The file stays, and
-// the same create with consent sends no second POST — a second paid create
-// (A19-47; «Риск» on main 714cf7c8). Past the grace the empty read is an
-// answer, and the delete takes the file away.
+// A delete that answers already_deleted — a read found nothing — is no word
+// that an ongoing create operation has ended, even past madeListGrace: the
+// platform may still be making the resource. The receipt stays so a repeat of
+// the create with consent checks the operation and sends no second POST (0
+// extra POSTs). Once the operation is done and the resource is still absent
+// past the grace window, the repeat drops the receipt and creates anew.
 func TestMade_ARepeatAfterAlreadyDeletedInTheGraceSendsNoSecondCreate(t *testing.T) {
 	api := &dnsWaitAPI{}
 	r := waitingRegistry(t, api)
@@ -533,10 +534,28 @@ func TestMade_ARepeatAfterAlreadyDeletedInTheGraceSendsNoSecondCreate(t *testing
 	if api.posts != 1 || m["repeat_of"] == nil {
 		t.Errorf("the repeat after already_deleted within the grace: %d POSTs, want 1 and repeat_of: %s", api.posts, text)
 	}
+	// Past madeListGrace while the create operation is still unfinished:
+	// already_deleted must keep the receipt, and repeating the create must send
+	// 0 extra POSTs.
 	now = now.Add(madeListGrace)
-	callNamed(t, r, "dns_zone_delete", del)
-	if n := madeFiles(t, r); n != 0 {
-		t.Errorf("already_deleted past the grace keeps the file: %d files", n)
+	if m, text, _ := callNamed(t, r, "dns_zone_delete", del); m["status"] != "already_deleted" {
+		t.Fatalf("delete past grace: %s", text)
+	}
+	if n := madeFiles(t, r); n != 1 {
+		t.Fatalf("already_deleted past the grace removed the receipt of an unfinished create: %d files", n)
+	}
+	m, text, _ = callNamed(t, r, "dns_zone_create", args)
+	if api.posts != 1 || m["repeat_of"] == nil || madeFiles(t, r) != 1 {
+		t.Fatalf("repeat past grace while create is unfinished: %d POSTs, %d files, %s", api.posts, madeFiles(t, r), text)
+	}
+	// Once the operation completes and the zone is still absent past the grace
+	// window, the repeat retires the receipt and creates anew.
+	api.mu.Lock()
+	api.done = true
+	api.mu.Unlock()
+	m, text, _ = callNamed(t, r, "dns_zone_create", args)
+	if api.posts != 2 || m["repeat_of"] != nil {
+		t.Errorf("repeat after finished operation absent past grace: %d POSTs, want 2 and no repeat_of: %s", api.posts, text)
 	}
 }
 
@@ -571,7 +590,7 @@ func TestMade_ForgetTakesOnlyTheFileOfTheDeletedResource(t *testing.T) {
 		left         []string
 	}{
 		{"deleted", `{"status":"deleted"}`, []string{"odd", "other"}},
-		{"already deleted", `{"status":"already_deleted"}`, []string{"odd", "other"}},
+		{"already deleted", `{"status":"already_deleted"}`, []string{"gone", "odd", "other"}},
 		{"the delete failed", `{"status":"error","reason":"API_ERROR","error":"x"}`, []string{"gone", "odd", "other"}},
 		{"the delete goes on", `{"status":"deleting"}`, []string{"gone", "odd", "other"}},
 	} {
@@ -594,7 +613,7 @@ func TestMade_ForgetTakesOnlyTheFileOfTheDeletedResource(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			forgetDeletedMade(root, "dns_zone_delete", map[string]any{"id": gone, "confirmed": true}, c.answer, nil)
+			forgetDeletedMadeFor(root, intent.Intent{Tool: "dns_zone_delete"}, map[string]any{"id": gone, "confirmed": true}, c.answer, nil, nil)
 			var left []string
 			for k, f := range files {
 				if _, err := os.Stat(filepath.Join(dir, f)); err == nil {

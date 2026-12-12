@@ -196,6 +196,9 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		if !proceed {
 			return nil // --dry-run
 		}
+		if opts.OnVMAccepted != nil && existing.VMID != "" {
+			_ = opts.OnVMAccepted(ctx, existing.VMID)
+		}
 	}
 
 	// An existing VM needs the key for SSH from here on; a new one gets it
@@ -662,6 +665,22 @@ func (e *Engine) DeployAddressAsked(ctx context.Context) *floatingip.AskError {
 	return ask
 }
 
+// DeployVMName returns the VM name deploy will create or update in this
+// directory, or "" when neither ProjectName nor StateDir is configured.
+func (e *Engine) DeployVMName(force bool) string {
+	if !force {
+		if sf, err := e.ReadDeploymentView(); err == nil && sf != nil {
+			if rec := sf.ActiveComposeDeployment(); rec != nil && rec.VMName != "" {
+				return rec.VMName
+			}
+		}
+	}
+	if e.Config.ProjectName == "" && e.StateDir == "" {
+		return ""
+	}
+	return e.deployVMName()
+}
+
 // deployVMName is the name deploy gives the VM of this directory.
 func (e *Engine) deployVMName() string {
 	projectName := e.Config.ProjectName
@@ -1021,6 +1040,9 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		return rec, clerrors.New(clerrors.CodeVMProvisionFailed,
 			i18n.Tf("VM %q was created, but its deployment record could not be saved", "ВМ %q создана, но записать развёртывание не удалось", vm.ID),
 			i18n.T("Ask the server operator to reconcile the billed VM in the deployment state.", "Попросите оператора сервера сверить оплачиваемую ВМ с записями состояния."))
+	}
+	if opts.OnVMAccepted != nil && vm.ID != "" {
+		_ = opts.OnVMAccepted(ctx, vm.ID)
 	}
 	stateFile.UpsertDeployment(rec)
 	if err := state.Write(statePath, stateFile); err != nil {

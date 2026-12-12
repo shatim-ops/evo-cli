@@ -42,6 +42,10 @@ type DestroyOptions struct {
 type DestroyResult struct {
 	Status                   string
 	VMID                     string
+	VMName                   string
+	ProjectID                string
+	VMAlreadyDeleted         bool
+	RulesOnly                bool
 	FloatingIPID             string
 	UnconfirmedFloatingIPIDs []string
 	CleanupPending           bool
@@ -160,6 +164,12 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 
 	if opts.Result != nil {
 		opts.Result.VMID = active.VMID
+		opts.Result.ProjectID = e.projectOf(active)
+		if vm != nil && vm.Name != "" {
+			opts.Result.VMName = vm.Name
+		} else {
+			opts.Result.VMName = active.VMName
+		}
 		opts.Result.FloatingIPID = active.FloatingIPID
 		opts.Result.CleanupPending = true
 	}
@@ -226,6 +236,9 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 					"Переключитесь на проект записи ('evo project use %s' или CLOUDRU_PROJECT_ID) и повторите 'evo destroy'.",
 					active.ProjectID), err)
 		} else if stderrors.As(err, &cliErr) && cliErr.Code == clerrors.CodeVMNotFound {
+			if opts.Result != nil {
+				opts.Result.VMAlreadyDeleted = true
+			}
 			e.Printer.StepDone(i18n.T("VM already deleted", "ВМ уже удалена"))
 		} else {
 			// The VM is still there: the record keeps saying what it was.
@@ -628,6 +641,7 @@ func (e *Engine) finishPendingRules(ctx context.Context, opts DestroyOptions, st
 	if opts.Result != nil {
 		opts.Result.CleanupPending = true
 		opts.Result.RuleCleanupPending = true
+		opts.Result.RulesOnly = true
 		opts.Result.VMID = vmID
 	}
 	tok, err := e.Auth.Token(ctx)

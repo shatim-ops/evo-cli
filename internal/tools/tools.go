@@ -1789,7 +1789,7 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 		}
 	}
 	return s.engineGated(ctx, "deploy", args,
-		func(c *Caller) (string, bool) { return s.deployLive(ctx, args, overrides, c) },
+		func(ctx context.Context, c *Caller) (string, bool) { return s.deployLive(ctx, args, overrides, c) },
 		func() (string, bool) {
 			// An engine that cannot be built fails the confirmed call too:
 			// refused here, not answered with a preview (D48).
@@ -1833,6 +1833,7 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 				NonInteractive: true,
 				Yes:            true, // confirmed above
 				Cidr:           stringArg(args, "cidr"),
+				OnVMAccepted:   recordAcceptedDeployVM,
 			}
 			// The budget of an MCP call (D69): what goes on past it is
 			// answered as it is, the stages on the VM go on (vmstage).
@@ -2136,6 +2137,7 @@ func (s *Registry) deployLive(ctx context.Context, args, overrides map[string]an
 		NonInteractive: c.NonInteractive,
 		DryRun:         c.DryRun,
 		Cidr:           stringArg(args, "cidr"),
+		OnVMAccepted:   recordAcceptedDeployVM,
 		Gate: func(ctx context.Context, redeploy *confirm.Preview) (bool, error) {
 			answer, err := s.deployAnswer(ctx, args, eng)
 			if err != nil {
@@ -3208,7 +3210,7 @@ func (s *Registry) handleDestroy(ctx context.Context, args map[string]any) (stri
 		}
 	}
 	return s.engineGated(ctx, "destroy", args,
-		func(c *Caller) (string, bool) { return s.destroyLive(ctx, c) },
+		func(ctx context.Context, c *Caller) (string, bool) { return s.destroyLive(ctx, c) },
 		func() (string, bool) {
 			// What 'evo destroy' lists before it asks (spec REQ-4): the VM by
 			// name, its floating IP, the port rules and the record.
@@ -3260,6 +3262,9 @@ func (s *Registry) handleDestroy(ctx context.Context, args map[string]any) (stri
 			}
 			out := destroyResultFields(result)
 			out["log"] = buf.String()
+			if result.VMName != "" && !result.VMAlreadyDeleted && !result.RulesOnly {
+				noteDeletedTarget(ctx, result.ProjectID, []string{result.VMName}, "")
+			}
 			if result.CleanupPending {
 				if pending, _ := eng.PendingFloatingIPReceipts(""); len(pending) > 0 {
 					out["hint"] = receiptHint(ctx)
@@ -3325,6 +3330,9 @@ func (s *Registry) destroyLive(ctx context.Context, c *Caller) (string, bool) {
 		return failed(ctx, err, destroyErrorFields(err, result)), true
 	}
 	out := destroyResultFields(result)
+	if result.VMName != "" && !result.VMAlreadyDeleted && !result.RulesOnly {
+		noteDeletedTarget(ctx, result.ProjectID, []string{result.VMName}, "")
+	}
 	if result.RuleCleanupPending {
 		appendCleanupHint(out, sgrules.RuleRetryHint())
 	}
@@ -3335,6 +3343,11 @@ func destroyResultFields(result engine.DestroyResult) map[string]any {
 	out := map[string]any{"status": "ok", "deleted_vm": result.VMID, "cleanup_pending": result.CleanupPending}
 	if result.CleanupPending {
 		out["status"] = result.Status
+	} else if result.VMAlreadyDeleted {
+		out["status"] = "already_deleted"
+	}
+	if result.RulesOnly {
+		out[rulesOnlyDestroyField] = true
 	}
 	if !result.SecurityGroupRules.Empty() {
 		out["security_group_rules"] = result.SecurityGroupRules
@@ -3666,6 +3679,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	_, releaseAsked := args["release_ip"]
 	explicitRelease := releaseAsked && releaseIP
 	keptFIP, keptWhy := "", i18n.T("evo did not make it", "его создал не evo")
+	keptFIPUnconfirmed := false
 	hasPriorIPDecision := eng.HasLegacyFloatingIPResolution(&fipRec)
 	// The saved address, including its absence, is part of the receipt ID.
 	if fipRec.VMIP == "" && !hasPriorIPDecision {
@@ -3682,6 +3696,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				}
 			}
 			if e != nil {
+				keptFIPUnconfirmed = true
 				// The error carries what the cloud answered: quoted, one line.
 				keptWhy = i18n.Tf("could not check who made it (%s)", "не удалось проверить, кто его создал (%s)", quoteCloud(e.Error()))
 			}
@@ -3744,7 +3759,19 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		preview["labelled_rules_unchecked"] = clierrors.Reason(uncheckedErr)
 		preview["message"] = fmt.Sprint(preview["message"]) + "; " + engine.UncheckedRules(uncheckedErr)
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	var provenNames []string
+	if !alreadyGone && target.Name != "" {
+		sameName := 0
+		for _, v := range vms {
+			if v.Name == target.Name {
+				sameName++
+			}
+		}
+		if sameName == 1 {
+			provenNames = []string{target.Name}
+		}
+	}
+	return &Plan{provenProject: projectID, provenNames: provenNames, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		// The wait for the VM to be gone (WaitVMGone) says the VM's state
 		// to whoever watches the call, as provision's wait does.
 		if pp, watched := progressOf(ctx); watched {
@@ -3993,7 +4020,10 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					". ID этого адреса сохранён в записи развёртывания для следующей попытки уборки.")
 			}
 		}
-		if fipLeft || extraPending || receiptPending || len(rules.Failed) > 0 || stateErr != nil || uncheckedErr != nil || len(lostMissing) > 0 {
+		if keptFIP != "" {
+			out[floatingIPRetainedField] = true
+		}
+		if fipLeft || keptFIPUnconfirmed || extraPending || receiptPending || len(rules.Failed) > 0 || stateErr != nil || uncheckedErr != nil || len(lostMissing) > 0 {
 			out["cleanup_pending"] = true
 			out["vm_id"] = target.ID
 		}

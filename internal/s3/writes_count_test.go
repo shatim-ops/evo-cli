@@ -43,10 +43,10 @@ func TestWrites_OfS3AreCountedForTheirCall(t *testing.T) {
 	if n, _ := httpretry.Writes(ctx); n != 0 {
 		t.Fatalf("a read counted %d writes", n)
 	}
-	if _, err := cli.PutObject(ctx, "bkt", "k", []byte("x"), "text/plain"); err != nil {
+	if _, err := cli.PutObjectMeta(ctx, "bkt", "k", []byte("x"), "text/plain"); err != nil {
 		t.Fatal(err)
 	}
-	if err := cli.RemoveObject(ctx, "bkt", "k"); err != nil {
+	if _, err := cli.RemoveObjectMeta(ctx, "bkt", "k"); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := httpretry.Writes(ctx); n < 2 {

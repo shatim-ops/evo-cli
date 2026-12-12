@@ -63,21 +63,26 @@ func dnsDelegationWarning(vis string) string {
 // and a private zone answered 403 there (live run 18.10: dns_zone_delete
 // left the zone). A zone in neither list is NOT_FOUND.
 func dnsZoneVisibility(ctx context.Context, cli *dns.Client, args map[string]any, zoneID string) (string, error) {
+	vis, _, err := dnsZoneLookup(ctx, cli, args, zoneID)
+	return vis, err
+}
+
+func dnsZoneLookup(ctx context.Context, cli *dns.Client, args map[string]any, zoneID string) (string, map[string]any, error) {
 	if stringArg(args, "type") != "" {
-		return dnsVisibility(args), nil
+		return dnsVisibility(args), nil, nil
 	}
 	for _, vis := range []string{"public", "private"} {
 		zones, err := cli.ListZones(ctx, vis)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		for _, z := range zones {
 			if fmt.Sprint(z["id"]) == zoneID {
-				return vis, nil
+				return vis, z, nil
 			}
 		}
 	}
-	return "", clierrors.New(clierrors.CodeNotFound,
+	return "", nil, clierrors.New(clierrors.CodeNotFound,
 		i18n.Tf("DNS zone %s is in neither the public nor the private zone list", "DNS-зоны %s нет ни среди публичных, ни среди приватных зон", zoneID),
 		i18n.T("See dns_zones for the zone ids.", "ID зон — в выводе dns_zones."))
 }
@@ -139,20 +144,25 @@ func dnsDeleteRecord(ctx context.Context, cli *dns.Client, vis, recordID string)
 // other error (401, 5xx, no connection) is returned as is. Neither API has
 // the record — NOT_FOUND.
 func dnsRecordVisibility(ctx context.Context, cli *dns.Client, args map[string]any, recordID string) (string, error) {
+	vis, _, err := dnsRecordLookup(ctx, cli, args, recordID)
+	return vis, err
+}
+
+func dnsRecordLookup(ctx context.Context, cli *dns.Client, args map[string]any, recordID string) (string, map[string]any, error) {
 	if stringArg(args, "type") != "" {
-		return dnsVisibility(args), nil
+		return dnsVisibility(args), nil, nil
 	}
 	for _, vis := range []string{"public", "private"} {
-		_, err := readDNSRecord(ctx, cli, vis, recordID)
+		rec, err := readDNSRecord(ctx, cli, vis, recordID)
 		if err == nil {
-			return vis, nil
+			return vis, rec, nil
 		}
 		var ae *dns.APIError
 		if !dnsRecordGone(err) && (!errors.As(err, &ae) || ae.Status != http.StatusForbidden) {
-			return "", err
+			return "", nil, err
 		}
 	}
-	return "", clierrors.New(clierrors.CodeNotFound,
+	return "", nil, clierrors.New(clierrors.CodeNotFound,
 		i18n.Tf("DNS record %s is found in neither the public nor the private API", "DNS-запись %s не найдена ни в публичном, ни в приватном API", recordID),
 		i18n.T("See dns_records (zone_id) for the record ids.", "ID записей — в выводе dns_records (zone_id)."))
 }
@@ -353,14 +363,14 @@ func (s *Registry) planDnsZoneDelete(ctx context.Context, args map[string]any) (
 	if err != nil {
 		return nil, err
 	}
-	vis, err := dnsZoneVisibility(ctx, cli, args, id)
+	vis, zone, err := dnsZoneLookup(ctx, cli, args, id)
 	if err != nil {
 		return answered(s.deleteFailed("dns_zone_delete", id, err)), nil
 	}
 	// With type the zone was not looked up: a zone that is not there
 	// is already deleted (D26). A private zone is read for its links.
 	if stringArg(args, "type") != "" || vis == "private" {
-		zone, err := cli.GetZone(ctx, vis, id)
+		zone, err = cli.GetZone(ctx, vis, id)
 		if err != nil {
 			return answered(s.deleteFailed("dns_zone_delete", id, err)), nil
 		}
@@ -370,13 +380,17 @@ func (s *Registry) planDnsZoneDelete(ctx context.Context, args map[string]any) (
 	}
 	preview := map[string]any{"message": i18n.Tf("dns_zone_delete PERMANENTLY deletes %s zone %s and its records (async).",
 		"dns_zone_delete БЕЗВОЗВРАТНО удаляет зону (%s) %s и её записи (асинхронно).", vis, id)}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
-		op, err := cli.DeleteZone(ctx, vis, id)
-		if err != nil {
-			return s.deleteFailed("dns_zone_delete", id, fmt.Errorf(i18n.T("delete zone: %w", "удаление зоны: %w"), err))
-		}
-		return dnsZoneDeleted(ctx, args, cli, vis, id, op)
-	}}, nil
+	return &Plan{
+		provenProject: firstNonEmptyStr(stringArg(zone, "projectId"), stringArg(zone, "project_id")),
+		provenNames:   nonEmptyStrings(stringArg(zone, "name"), stringArg(zone, "domain")),
+		Preview:       preview,
+		Execute: func(ctx context.Context) (string, bool) {
+			op, err := cli.DeleteZone(ctx, vis, id)
+			if err != nil {
+				return s.deleteFailed("dns_zone_delete", id, fmt.Errorf(i18n.T("delete zone: %w", "удаление зоны: %w"), err))
+			}
+			return dnsZoneDeleted(ctx, args, cli, vis, id, op)
+		}}, nil
 }
 
 // dnsZoneDeleted is the answer of the delete of zone id whose operation is
@@ -918,7 +932,12 @@ func (s *Registry) planDnsRecordCreate(ctx context.Context, args map[string]any)
 			i18n.T("Use dns_records to inspect the existing record.", "Посмотрите существующую запись через dns_records.")), map[string]any{"existing_id": row["id"]}), true), nil
 	}
 	vis := z.visibility
+	provenProject := ""
+	if z.client != nil {
+		provenProject = z.client.ProjectID()
+	}
 	return &Plan{
+		provenProject: provenProject,
 		Preview: map[string]any{
 			"project_id":   z.client.ProjectID(),
 			"project_from": engine.OriginResource,
@@ -960,35 +979,46 @@ func (s *Registry) planDnsRecordDelete(ctx context.Context, args map[string]any)
 	if err != nil {
 		return nil, err
 	}
-	vis, err := dnsRecordVisibility(ctx, cli, args, id)
+	vis, rec, err := dnsRecordLookup(ctx, cli, args, id)
 	if err != nil {
 		return answered(s.deleteFailed("dns_record_delete", id, err)), nil
 	}
 	// With type the record was not looked up: one that is not there is
 	// already deleted (D26).
 	if stringArg(args, "type") != "" {
-		if _, err := dnsGetRecord(ctx, cli, vis, id); err != nil {
+		rec, err = dnsGetRecord(ctx, cli, vis, id)
+		if err != nil {
 			return answered(s.deleteFailed("dns_record_delete", id, err)), nil
 		}
 	}
 	preview := map[string]any{"message": i18n.Tf("dns_record_delete deletes %s record %s (async).",
 		"dns_record_delete удаляет запись (%s) %s (асинхронно).", vis, id)}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
-		op, err := dnsDeleteRecord(ctx, cli, vis, id)
-		if err != nil {
-			return s.deleteFailed("dns_record_delete", id, fmt.Errorf(i18n.T("delete record: %w", "удаление записи: %w"), err))
-		}
-		read := func(ctx context.Context, operation string) (*dns.Operation, error) {
-			result, err := cli.GetOperation(ctx, operation)
-			if err == nil && (operation == "" || result.ID != operation || result.ResourceID != "" && result.ResourceID != id) {
-				return nil, pager.Incomplete(i18n.T("the operation does not identify this DNS record deletion", "операция не подтверждает удаление этой DNS-записи"))
+	var provenNames []string
+	if rName, rType := stringArg(rec, "name"), strings.ToLower(firstNonEmptyStr(stringArg(rec, "type"), stringArg(rec, "record_type"))); rName != "" && rType != "" {
+		provenNames = []string{strings.ToLower(rName) + "\x00" + rType}
+	}
+	provenParent := parentRef("zone_id", firstNonEmptyStr(stringArg(rec, "zoneId"), stringArg(rec, "zone_id")))
+	return &Plan{
+		provenProject: firstNonEmptyStr(stringArg(rec, "projectId"), stringArg(rec, "project_id")),
+		provenNames:   provenNames,
+		provenParent:  provenParent,
+		Preview:       preview,
+		Execute: func(ctx context.Context) (string, bool) {
+			op, err := dnsDeleteRecord(ctx, cli, vis, id)
+			if err != nil {
+				return s.deleteFailed("dns_record_delete", id, fmt.Errorf(i18n.T("delete record: %w", "удаление записи: %w"), err))
 			}
-			return result, err
-		}
-		watch := opWatch("dns_record_delete", id, map[string]any{"id": id}, op.ID, "dns_operation", read)
-		if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
-			return deleteOperationRefused(watch, msg, code)
-		}
-		return deleteOutcome(ctx, args, watch)
-	}}, nil
+			read := func(ctx context.Context, operation string) (*dns.Operation, error) {
+				result, err := cli.GetOperation(ctx, operation)
+				if err == nil && (operation == "" || result.ID != operation || result.ResourceID != "" && result.ResourceID != id) {
+					return nil, pager.Incomplete(i18n.T("the operation does not identify this DNS record deletion", "операция не подтверждает удаление этой DNS-записи"))
+				}
+				return result, err
+			}
+			watch := opWatch("dns_record_delete", id, map[string]any{"id": id}, op.ID, "dns_operation", read)
+			if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
+				return deleteOperationRefused(watch, msg, code)
+			}
+			return deleteOutcome(ctx, args, watch)
+		}}, nil
 }

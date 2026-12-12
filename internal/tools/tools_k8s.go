@@ -602,16 +602,18 @@ var scaleWait = opWaitMaxSeconds
 // poolClusterName writes into out the cluster of the pool card by its
 // name, cluster_name, next to its id — as a person knows it. A cluster
 // that is not read leaves out as it is: the id is there.
-func poolClusterName(ctx context.Context, cli *mk8s.Client, card, out map[string]any) {
+func poolClusterName(ctx context.Context, cli *mk8s.Client, card, out map[string]any) string {
 	cid, _ := card["cluster_id"].(string)
 	if cid == "" {
-		return
+		return ""
 	}
 	if c, err := cli.GetCluster(ctx, cid); err == nil {
 		if name, _ := c["name"].(string); name != "" {
 			out["cluster_name"] = name
 		}
+		return firstNonEmptyStr(stringArg(c, "projectId"), stringArg(c, "project_id"))
 	}
+	return ""
 }
 
 // poolScale is the scale of a pool as its card reads: the count of a fixed
@@ -763,7 +765,7 @@ func (s *Registry) planK8sNodePoolScale(ctx context.Context, args map[string]any
 			will[k] = v
 		}
 	}
-	poolClusterName(ctx, cli, card, will)
+	_ = poolClusterName(ctx, cli, card, will)
 	preview := map[string]any{"preview": will}
 	var warnings []string
 	switch {
@@ -938,11 +940,14 @@ func (s *Registry) planK8sNodePoolDelete(ctx context.Context, args map[string]an
 	if n, fixed := poolScale(card); fixed {
 		will["nodes"] = n
 	}
-	poolClusterName(ctx, cli, card, will)
+	if proj := poolClusterName(ctx, cli, card, will); proj != "" {
+		p.provenProject = proj
+	}
 	// The other pools of the cluster: a pool that is going is not one the
 	// cluster keeps. A list that is not read refuses the call — the
 	// preview would not know what the cluster is left with.
 	cid, _ := card["cluster_id"].(string)
+	p.provenParent = parentRef("cluster_id", cid)
 	pools, err := cli.ListNodePools(ctx, cid)
 	if err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeAPIError,
@@ -1094,10 +1099,11 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 	// the project's first subnet of any zone — the class of L-08 for worker
 	// nodes (release audit, L-08 follow-up).
 	zoneRef := stringArg(args, "zone")
+	clusterProject := ""
 	if zoneRef == "" {
 		// Not the product's default zone when the cluster's is unreadable:
 		// that is how the pool would land away from the control plane.
-		zid, zerr := clusterZoneID(ctx, cli, clusterID)
+		zid, cproj, zerr := clusterZoneID(ctx, cli, clusterID)
 		if zerr != nil {
 			return nil, fmt.Errorf(i18n.T("read the zone of cluster %s: %w (or pass zone)", "чтение зоны кластера %s: %w (или передайте zone)"), clusterID, zerr)
 		}
@@ -1106,7 +1112,7 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 				i18n.Tf("cluster %s does not report its zone (controlPlane.zones is empty)", "кластер %s не сообщает свою зону (controlPlane.zones пуст)", clusterID),
 				i18n.T("Pass zone: the availability zone of the cluster's control plane (k8s_get).", "Передайте --zone — зону доступности мастер-узлов кластера (evo k8s get <ID кластера>)."))
 		}
-		zoneRef = zid
+		zoneRef, clusterProject = zid, cproj
 	}
 	zone, err := s.k8sZone(ctx, pc, zoneRef)
 	if err != nil {
@@ -1161,7 +1167,7 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 			"preview": preview,
 		}, nil
 	}
-	return &Plan{PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{provenProject: clusterProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		req := mk8s.CreateNodePoolReq{
 			ClusterID:            clusterID,
 			Name:                 name,
@@ -1353,18 +1359,19 @@ func (s *Registry) k8sVIPSubnet(ctx context.Context, pid, subnetID string, zone 
 // clusterZoneID is the zone ID of the cluster's control plane
 // (controlPlane.zones[0] of GET /v3/clusters/{id}), "" when the cluster
 // does not list one.
-func clusterZoneID(ctx context.Context, cli *mk8s.Client, clusterID string) (string, error) {
+func clusterZoneID(ctx context.Context, cli *mk8s.Client, clusterID string) (string, string, error) {
 	m, err := cli.GetCluster(ctx, clusterID)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
+	project := firstNonEmptyStr(stringArg(m, "projectId"), stringArg(m, "project_id"))
 	cp, _ := m["controlPlane"].(map[string]any)
 	zones, _ := cp["zones"].([]any)
 	if len(zones) == 0 {
-		return "", nil
+		return "", project, nil
 	}
 	z, _ := zones[0].(string)
-	return z, nil
+	return z, project, nil
 }
 
 // k8sNodesSubnet is the subnet of a node pool: nodes_subnet_id as given

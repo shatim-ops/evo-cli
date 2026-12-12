@@ -770,12 +770,16 @@ func (s *Registry) planDiskDelete(ctx context.Context, args map[string]any) (*Pl
 	}
 	preview := map[string]any{"message": i18n.Tf("disk_delete permanently destroys disk %s and its data.",
 		"disk_delete безвозвратно удаляет диск %s и его данные.", diskID)}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
-		if err := eng.Cloud.DeleteDisk(ctx, diskID, eng.Config.ProjectID); err != nil {
-			return s.deleteFailed("disk_delete", diskID, fmt.Errorf(i18n.T("delete disk: %w", "удаление диска: %w"), err))
-		}
-		return toJSON(map[string]any{"status": "deleted", "disk_id": diskID}), false
-	}}, nil
+	return &Plan{
+		provenProject: stringArg(disk, "project_id"),
+		provenNames:   nonEmptyStrings(stringArg(disk, "name")),
+		Preview:       preview,
+		Execute: func(ctx context.Context) (string, bool) {
+			if err := eng.Cloud.DeleteDisk(ctx, diskID, eng.Config.ProjectID); err != nil {
+				return s.deleteFailed("disk_delete", diskID, fmt.Errorf(i18n.T("delete disk: %w", "удаление диска: %w"), err))
+			}
+			return toJSON(map[string]any{"status": "deleted", "disk_id": diskID}), false
+		}}, nil
 }
 
 // diskAttachedError refuses the delete of a disk a VM still has (D59):
