@@ -290,6 +290,8 @@ func resolve(opts Options) (Config, map[string]string, error) {
 	if err := pickImage(&cfg, origins); err != nil {
 		return Config{}, nil, err
 	}
+	clerrors.RegisterProcessSecret(cfg.Secret)
+	clerrors.RegisterProcessSecret(cfg.S3.SecretKey)
 
 	return cfg, origins, nil
 }

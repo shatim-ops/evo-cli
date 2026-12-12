@@ -90,6 +90,7 @@ func NewIAMProvider(creds Credentials, client *http.Client, cache TokenCache) *I
 	if client == nil {
 		client = &http.Client{Timeout: 60 * time.Second, Transport: httpretry.UserAgent(nil)}
 	}
+	clerrors.RegisterProcessSecret(creds.Secret)
 	p := &IAMProvider{creds: creds, client: client, cache: cache, sleep: sleepCtx}
 	register(p)
 	return p
@@ -251,8 +252,10 @@ func (p *IAMProvider) Token(ctx context.Context) (Token, error) {
 	if p.creds.KeyID == "" || p.creds.Secret == "" {
 		return Token{}, ErrNoCredentials()
 	}
+	clerrors.RegisterProcessSecret(p.creds.Secret)
 
 	if p.cached != nil && p.cached.IsValid(refreshTTL) {
+		clerrors.RegisterProcessSecret(p.cached.Value)
 		return *p.cached, nil
 	}
 	if p.cache != nil {
@@ -290,6 +293,7 @@ func (p *IAMProvider) Token(ctx context.Context) (Token, error) {
 // keep makes tok the provider's current token and one it issued; p.mu is
 // held.
 func (p *IAMProvider) keep(tok Token) {
+	clerrors.RegisterProcessSecret(tok.Value)
 	p.cached = &tok
 	// A few at most: one per hour of a long session, one per sleep.
 	if p.issued == nil || len(p.issued) >= 16 {
@@ -431,6 +435,7 @@ func (p *IAMProvider) exchangeOnce(ctx context.Context, id string) (tok Token, r
 		)
 	}
 
+	clerrors.RegisterProcessSecret(result.AccessToken)
 	expires := time.Now().Add(time.Duration(result.ExpiresIn) * time.Second)
 	if exp, ok := jwtExpiry(result.AccessToken); ok && exp.Before(expires) {
 		expires = exp

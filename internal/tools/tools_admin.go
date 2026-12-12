@@ -63,6 +63,7 @@ func tokenGETRaw(ctx context.Context, tp auth.TokenProvider, rawurl string) ([]b
 	if err != nil {
 		return nil, 0, err
 	}
+	clierrors.RegisterProcessSecret(tok.Value)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawurl, nil)
 	if err != nil {
 		return nil, 0, err
@@ -79,9 +80,10 @@ func tokenGETRaw(ctx context.Context, tp auth.TokenProvider, rawurl string) ([]b
 func adminStatusError(status int, data []byte) error {
 	var msg struct{ Message string }
 	if err := json.Unmarshal(data, &msg); err != nil {
-		return &adminHTTPError{Status: status, Msg: string(data[:min(len(data), 300)])}
+		clean := clierrors.SanitizeCloudBody(string(data))
+		return &adminHTTPError{Status: status, Msg: clean[:min(len(clean), 300)]}
 	}
-	return &adminHTTPError{Status: status, Msg: msg.Message}
+	return &adminHTTPError{Status: status, Msg: clierrors.SanitizeCloudBody(msg.Message)}
 }
 
 // adminHTTPError is an answer of the API other than 200 (or not JSON): the
@@ -91,7 +93,9 @@ type adminHTTPError struct {
 	Msg    string
 }
 
-func (e *adminHTTPError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.Status, e.Msg) }
+func (e *adminHTTPError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.Status, clierrors.SanitizeCloudBody(e.Msg))
+}
 
 // projectID returns the configured project id.
 func (s *Registry) projectID(ctx context.Context) string {

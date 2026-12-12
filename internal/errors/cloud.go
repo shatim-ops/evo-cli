@@ -23,17 +23,18 @@ type CloudError struct {
 
 // Error renders the cloud response in the active CLI language.
 func (e *CloudError) Error() string {
-	if strings.TrimSpace(e.Body) == "" {
+	body := SanitizeCloudBody(e.Body)
+	if strings.TrimSpace(body) == "" {
 		return i18n.Tf(
 			"%s API %d: %s",
 			"Cloud.ru отклонил запрос (%s API %d).%s",
-			e.Service, e.Status, i18n.T(e.Body, ""),
+			e.Service, e.Status, i18n.T(body, ""),
 		)
 	}
 	return i18n.Tf(
 		"%s API %d: %s",
 		"Cloud.ru отклонил запрос (%s API %d). Ответ облака: «%s»",
-		e.Service, e.Status, e.Body,
+		e.Service, e.Status, body,
 	)
 }
 
@@ -42,8 +43,9 @@ func (e *CloudError) Error() string {
 // mapped code and hint wrapping the *CloudError; otherwise it returns the
 // *CloudError itself.
 func Cloud(service string, status int, body string) error {
-	ce := &CloudError{Service: service, Status: status, Body: body}
-	if code, hint, ok := matchCloudKnown(service, status, body); ok {
+	clean := SanitizeCloudBody(body)
+	ce := &CloudError{Service: service, Status: status, Body: clean}
+	if code, hint, ok := matchCloudKnown(service, status, clean); ok {
 		return Wrap(code, ce.Error(), hint, ce)
 	}
 	return ce

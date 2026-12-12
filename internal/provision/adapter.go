@@ -63,6 +63,7 @@ func NewCloudRuAdapter(client *http.Client, baseURL string) *CloudRuAdapter {
 
 // SetToken updates the bearer token used for API calls.
 func (a *CloudRuAdapter) SetToken(token string) {
+	clierrors.RegisterProcessSecret(token)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.token = token
@@ -85,6 +86,7 @@ func (a *CloudRuAdapter) getToken(ctx context.Context) string {
 	a.mu.RUnlock()
 	if src != nil {
 		if t, err := src(ctx); err == nil && t != "" {
+			clierrors.RegisterProcessSecret(t)
 			return t
 		}
 	}
@@ -128,7 +130,7 @@ func (a *CloudRuAdapter) CreateVM(ctx context.Context, req CreateVMRequest) (*VM
 		return &vm, nil
 	}
 
-	return nil, clierrors.New(clierrors.CodeAPIError, i18n.Tf("create VM returned unexpected response: %s", "неожиданный ответ API на создание ВМ: %s", hideConsole(respBody)), i18n.T("Check API documentation", "Сверьтесь с документацией API"))
+	return nil, clierrors.New(clierrors.CodeAPIError, i18n.Tf("create VM returned unexpected response: %s", "неожиданный ответ API на создание ВМ: %s", clierrors.SanitizeCloudBody(hideConsole(respBody))), i18n.T("Check API documentation", "Сверьтесь с документацией API"))
 }
 
 // GetVM retrieves a virtual machine by ID via GET /api/v1/vms/{id}.
@@ -434,7 +436,7 @@ const maxErrorBody = 64 << 10
 func readErrorBody(resp *http.Response) string {
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 	resp.Body.Close()
-	return hideConsole(b)
+	return clierrors.SanitizeCloudBody(hideConsole(b))
 }
 
 // Texts shared by several errors of the adapter, in the language of the CLI.
@@ -474,7 +476,9 @@ type StatusError struct {
 	Body   string
 }
 
-func (e *StatusError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.Status, e.Body) }
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.Status, clierrors.SanitizeCloudBody(e.Body))
+}
 
 // HTTPStatus returns the HTTP status behind err, or 0.
 func HTTPStatus(err error) int {

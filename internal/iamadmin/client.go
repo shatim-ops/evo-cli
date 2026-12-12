@@ -335,7 +335,7 @@ func apiError(status int, body []byte) error {
 	if msg == "" {
 		msg = http.StatusText(status)
 	}
-	se := &StatusError{Status: status, Msg: msg}
+	se := &StatusError{Status: status, Msg: clierrors.SanitizeCloudBody(msg)}
 	if status == http.StatusTooManyRequests {
 		return clierrors.Wrap(clierrors.CodeAPIRateLimited, se.Error(),
 			i18n.T("Retry in a minute.", "Повторите через минуту."), se)

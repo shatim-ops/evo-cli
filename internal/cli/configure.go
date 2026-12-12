@@ -373,6 +373,7 @@ func listProjectsPage(ctx context.Context, token, pageToken string) ([]orgProjec
 	if err != nil {
 		return nil, "", err
 	}
+	clerrors.RegisterProcessSecret(token)
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := orgClient.Do(req)
 	if err != nil {
@@ -399,7 +400,7 @@ func listProjectsPage(ctx context.Context, token, pageToken string) ([]orgProjec
 			Message string `json:"message"`
 		}
 		if json.Unmarshal(body, &apiErr) == nil && apiErr.Message != "" {
-			msg += ": " + apiErr.Message
+			msg += ": " + clerrors.SanitizeCloudBody(apiErr.Message)
 		}
 		// Observed 2026-10-14: for a service account the API answers
 		// 400 "(user_id) is invalid argument: user not found".

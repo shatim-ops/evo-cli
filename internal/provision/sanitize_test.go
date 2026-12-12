@@ -1,0 +1,147 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package provision
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+)
+
+func TestComputeRequest_MasksReflectedSecretsAcrossStatuses(t *testing.T) {
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+	i18n.SetLang(i18n.EN)
+
+	const (
+		bearerMarker = "compute-bearer-marker-987654321"
+		secretMarker = "compute-secret-marker-123456789"
+	)
+	t.Setenv("CLOUDRU_SECRET", secretMarker)
+
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		wantCode   string
+		wantExit   int
+		wantSub    []string
+		wantHintNE bool
+	}{
+		{
+			name:       "403 with bearer and secret",
+			status:     http.StatusForbidden,
+			body:       fmt.Sprintf(`{"message":"denied for Authorization: Bearer %s and CLOUDRU_SECRET=%s (%s)"}`, bearerMarker, secretMarker, bearerMarker),
+			wantCode:   clierrors.CodeAuthFailed,
+			wantExit:   clierrors.ExitAuth,
+			wantSub:    []string{"403", "Bearer [REDACTED]", "CLOUDRU_SECRET=[REDACTED]"},
+			wantHintNE: true,
+		},
+		{
+			name:       "408 request timeout with reflected secrets",
+			status:     http.StatusRequestTimeout,
+			body:       fmt.Sprintf(`{"message":"timeout while checking Bearer %s for %s"}`, bearerMarker, secretMarker),
+			wantCode:   clierrors.CodeAPIError,
+			wantExit:   clierrors.ExitAPI,
+			wantSub:    []string{"408", "Bearer [REDACTED]", "[REDACTED]"},
+			wantHintNE: true,
+		},
+		{
+			name:       "422 validation detail.input",
+			status:     http.StatusUnprocessableEntity,
+			body:       fmt.Sprintf(`{"detail":[{"type":"value_error","loc":["body","name"],"msg":"invalid name for %s","input":{"auth":"Bearer %s","secret":"%s"}}]}`, secretMarker, bearerMarker, secretMarker),
+			wantCode:   clierrors.CodeAPIError,
+			wantExit:   clierrors.ExitAPI,
+			wantSub:    []string{"422", `"type":"value_error"`, `"loc":["body","name"]`, `"input":"[REDACTED]"`},
+			wantHintNE: true,
+		},
+		{
+			name:       "503 service unavailable with bare token and secret",
+			status:     http.StatusServiceUnavailable,
+			body:       fmt.Sprintf("gateway failed: %s / %s", bearerMarker, secretMarker),
+			wantCode:   clierrors.CodeAPIError,
+			wantExit:   clierrors.ExitAPI,
+			wantSub:    []string{"503", "[REDACTED]"},
+			wantHintNE: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			})
+			defer srv.Close()
+			adapter.SetToken(bearerMarker)
+
+			_, err := adapter.GetVM(context.Background(), "00000000-0000-4000-8000-000000000001")
+			if err == nil {
+				t.Fatalf("expected error for HTTP %d, got nil", tc.status)
+			}
+
+			var ce *clierrors.CLIError
+			if !errors.As(err, &ce) {
+				t.Fatalf("expected *CLIError, got %T: %v", err, err)
+			}
+			if ce.Code != tc.wantCode {
+				t.Errorf("Code = %q, want %q", ce.Code, tc.wantCode)
+			}
+			if got := clierrors.ExitCode(err); got != tc.wantExit {
+				t.Errorf("ExitCode = %d, want %d", got, tc.wantExit)
+			}
+			if got := HTTPStatus(err); got != tc.status {
+				t.Errorf("HTTPStatus = %d, want %d", got, tc.status)
+			}
+			if tc.wantHintNE && strings.TrimSpace(ce.Hint) == "" {
+				t.Errorf("expected non-empty hint for HTTP %d", tc.status)
+			}
+
+			var se *StatusError
+			if !errors.As(err, &se) {
+				t.Fatalf("expected wrapped *StatusError, got %v", err)
+			}
+
+			allText := err.Error() + "\n" + ce.Hint + "\n" + se.Body + "\n" + se.Error()
+			for _, bad := range []string{bearerMarker, secretMarker} {
+				if strings.Contains(allText, bad) {
+					t.Errorf("leaked secret marker %q in:\n%s", bad, allText)
+				}
+			}
+			for _, sub := range tc.wantSub {
+				if !strings.Contains(allText, sub) {
+					t.Errorf("missing expected %q in:\n%s", sub, allText)
+				}
+			}
+
+			if tc.status == http.StatusUnprocessableEntity {
+				var parsed map[string]any
+				if jerr := json.Unmarshal([]byte(se.Body), &parsed); jerr != nil {
+					t.Errorf("422 StatusError.Body should remain valid JSON: %v (%q)", jerr, se.Body)
+				}
+			}
+		})
+	}
+}
+
+func TestStatusError_LiteralSanitizesOnError(t *testing.T) {
+	const marker = "status-literal-bearer-marker-55555"
+	se := &StatusError{Status: 422, Body: "Authorization: Bearer " + marker}
+	got := se.Error()
+	if strings.Contains(got, marker) {
+		t.Fatalf("StatusError.Error() leaked marker: %q", got)
+	}
+	if got != "HTTP 422: Authorization: Bearer [REDACTED]" {
+		t.Errorf("Error() = %q", got)
+	}
+}

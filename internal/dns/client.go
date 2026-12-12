@@ -151,7 +151,7 @@ func apiError(status int, body []byte) error {
 	if msg == "" {
 		msg = string(body)
 	}
-	return &APIError{Status: status, Message: msg}
+	return &APIError{Status: status, Message: clierrors.SanitizeCloudBody(msg)}
 }
 
 // getList reads every page of a list: the answer carries nextPageToken
