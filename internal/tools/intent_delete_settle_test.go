@@ -1464,3 +1464,281 @@ func TestSettleCreatedByDelete_NameFallbackSafetyInvariants(t *testing.T) {
 		}
 	})
 }
+
+// Regression tests: a confirmed delete executed in project B
+// (--project-id projB) with the same key must NEVER close an open create
+// receipt (or made-repeat receipt) belonging to project A — across disk_delete,
+// destroy, s3_bucket_delete, and s3_rm.
+func TestSettleCreatedByDelete_DifferentProjectIDFlagKeepsOriginalReceipt(t *testing.T) {
+	const (
+		projA  = "11111111-1111-4111-8111-111111111111"
+		projB  = "22222222-2222-4222-8222-222222222222"
+		diskID = "77777777-7777-4777-8777-777777777729"
+		vmID   = "dddddddd-dddd-4ddd-8ddd-ddddddddd011"
+	)
+
+	t.Run("disk_delete in projB never closes projA disk_create (even when GetDisk card reports projA)", func(t *testing.T) {
+		for _, withAcceptedID := range []bool{false, true} {
+			name := "without_accepted_id"
+			if withAcceptedID {
+				name = "with_accepted_id"
+			}
+			t.Run(name, func(t *testing.T) {
+				cloud := &namedDeleteCloud{
+					disks: map[string]map[string]any{
+						diskID: {"id": diskID, "name": "data-del", "project_id": projA, "state": "available", "vms": []any{}},
+					},
+				}
+				// Registry configured with projB (simulating --project-id projB) and same key.
+				cfg := config.Config{ProjectID: projB, KeyID: "key-owner-1111", Secret: "secret-1"}
+				r, root := targetRegistryWith(t, cloud, cfg)
+				dir := intent.Dir(root)
+				eng, _ := r.newEngine(nil)
+
+				t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+				now := t0
+				oldClock := clock.Now
+				clock.Now = func() time.Time { return now }
+				t.Cleanup(func() { clock.Now = oldClock })
+
+				in := intent.Intent{
+					Tool: "disk_create", Name: "data-del", ProjectID: projA,
+					Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+					PID: exitedPID(t), StartedAt: t0, Sent: true, Counts: true,
+				}
+				if withAcceptedID {
+					in.AcceptedID = diskID
+				}
+				rec, err := intent.Open(dir, in)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				now = t0.Add(time.Minute)
+				text, failed := r.handlers["disk_delete"](context.Background(), map[string]any{"disk_id": diskID, "confirmed": true})
+				if failed || !strings.Contains(text, `"deleted"`) {
+					t.Fatalf("disk_delete failed: %s", text)
+				}
+				if !slices.ContainsFunc(intent.Pending(dir), func(p intent.Intent) bool { return p.ID == rec.ID }) {
+					t.Fatalf("disk_delete executed in projB closed projA disk_create receipt %s", rec.ID)
+				}
+			})
+		}
+	})
+
+	t.Run("destroy in projB never closes projA provision receipt", func(t *testing.T) {
+		cloud := &namedDeleteCloud{
+			vms: []*provision.VM{{ID: vmID, Name: "vm-clean", Status: "active"}},
+		}
+		cfg := config.Config{ProjectID: projB, KeyID: "key-owner-1111", Secret: "secret-1"}
+		r, root := targetRegistryWith(t, cloud, cfg)
+		dir := intent.Dir(root)
+		eng, _ := r.newEngine(nil)
+
+		t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+		now := t0
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		rec, err := intent.Open(dir, intent.Intent{
+			Tool: "provision", Name: "vm-clean", ProjectID: projA,
+			Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0, Sent: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		now = t0.Add(time.Minute)
+		text, failed := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+		if failed {
+			t.Fatalf("destroy failed: %s", text)
+		}
+		if !slices.ContainsFunc(intent.Pending(dir), func(p intent.Intent) bool { return p.ID == rec.ID }) {
+			t.Fatalf("destroy executed in projB closed projA provision receipt %s", rec.ID)
+		}
+	})
+
+	t.Run("s3_bucket_delete and s3_rm in projB never close projA S3 receipts", func(t *testing.T) {
+		cfg := config.Config{
+			ProjectID: projB, KeyID: "key-owner-1111", Secret: "secret-1",
+			S3: config.S3Config{Endpoint: "https://s3.cloud.ru", AccessKey: "s3-ak-1", SecretKey: "s3-sk-1"},
+		}
+		r, root := targetRegistryWith(t, &goneCloud{}, cfg)
+		dir := intent.Dir(root)
+		eng, _ := r.newEngine(nil)
+
+		t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+		now := t0
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		recBucket, err := intent.Open(dir, intent.Intent{
+			Tool: "s3_bucket_create", Name: "qa-bucket", ProjectID: projA,
+			Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			S3Endpoint: "https://s3.cloud.ru", S3Principal: s3PrincipalFingerprint("s3-ak-1"),
+			PID: exitedPID(t), StartedAt: t0, Sent: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recObj, err := intent.Open(dir, intent.Intent{
+			Tool: "s3_put", Name: "sample.txt", Target: "bucket=qa-bucket", ProjectID: projA,
+			Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			S3Endpoint: "https://s3.cloud.ru", S3Principal: s3PrincipalFingerprint("s3-ak-1"),
+			PID: exitedPID(t), StartedAt: t0.Add(time.Second), Sent: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		now = t0.Add(time.Minute)
+		bDelTool, _ := r.Lookup("s3_bucket_delete")
+		r.intended(bDelTool, func(ctx context.Context, _ map[string]any) (string, bool) {
+			_ = httpretry.NoteWrite(ctx)
+			return `{"status":"deleted","bucket":"qa-bucket"}`, false
+		})(context.Background(), map[string]any{"bucket": "qa-bucket", "confirmed": true})
+
+		rmTool, _ := r.Lookup("s3_rm")
+		r.intended(rmTool, func(ctx context.Context, _ map[string]any) (string, bool) {
+			_ = httpretry.NoteWrite(ctx)
+			return `{"status":"deleted","bucket":"qa-bucket","key":"sample.txt"}`, false
+		})(context.Background(), map[string]any{"bucket": "qa-bucket", "key": "sample.txt", "confirmed": true})
+
+		left := intent.Pending(dir)
+		if !slices.ContainsFunc(left, func(p intent.Intent) bool { return p.ID == recBucket.ID }) {
+			t.Fatalf("s3_bucket_delete in projB closed projA s3_bucket_create receipt")
+		}
+		if !slices.ContainsFunc(left, func(p intent.Intent) bool { return p.ID == recObj.ID }) {
+			t.Fatalf("s3_rm in projB closed projA s3_put receipt")
+		}
+	})
+}
+
+// Regression tests for create retry warnings and deploy receipts:
+//   - pendingNote for list-checkable creates points to evo doctor (not falsely
+//     claiming that repeating create closes the record when the resource already
+//     exists), and never advises searching vm_list for input targets like
+//     "image=Ubuntu-24.04";
+//   - deploy records its actual VM name on the receipt so doctor checks vm_list
+//     by that VM name and closes it when uniquely listed (while respecting
+//     AcceptedID when known).
+func TestPendingNote_CreateWarningAndDeployTargetConsistency(t *testing.T) {
+	const (
+		projA = "11111111-1111-4111-8111-111111111111"
+		vmA   = "dddddddd-dddd-4ddd-8ddd-ddddddddd021"
+		vmB   = "dddddddd-dddd-4ddd-8ddd-ddddddddd022"
+	)
+
+	t.Run("pendingNote wording matches create retry contract and avoids input targets", func(t *testing.T) {
+		r, _ := targetRegistryWith(t, &goneCloud{}, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+		eng, _ := r.newEngine(nil)
+
+		cases := []struct {
+			name        string
+			in          intent.Intent
+			wantContain []string
+			wantAbsent  []string
+		}{
+			{
+				name: "disk_create points to doctor and qualifies repeat",
+				in: intent.Intent{
+					Tool: "disk_create", Name: "data-del", ProjectID: projA,
+					Key: eng.Maker(), PID: exitedPID(t), Ended: true, Sent: true,
+				},
+				wantContain: []string{`"disk_list"`, `"data-del"`, "evo doctor", "if it is not there"},
+				wantAbsent:  []string{"delete"},
+			},
+			{
+				name: "provision with image target uses VM name not image target",
+				in: intent.Intent{
+					Tool: "provision", Name: "vm-clean", Target: "image=Ubuntu-24.04", ProjectID: projA,
+					Key: eng.Maker(), PID: exitedPID(t), Ended: true, Sent: true,
+				},
+				wantContain: []string{`"vm_list"`, `"vm-clean"`, "evo doctor", "if it is not there"},
+				wantAbsent:  []string{"image=Ubuntu-24.04", "delete"},
+			},
+			{
+				name: "deploy with VM name never suggests image target or repeat settlement",
+				in: intent.Intent{
+					Tool: "deploy", Name: "evo-repeat-deploy", Target: "image=Ubuntu-24.04", ProjectID: projA,
+					Key: eng.Maker(), PID: exitedPID(t), Ended: true, Sent: true,
+				},
+				wantContain: []string{`"vm_list"`, `"evo-repeat-deploy"`, "evo doctor"},
+				wantAbsent:  []string{"image=Ubuntu-24.04", "settles it", "delete"},
+			},
+			{
+				name: "legacy nameless deploy with image target never suggests searching vm_list for image=",
+				in: intent.Intent{
+					Tool: "deploy", Target: "image=Ubuntu-24.04", ProjectID: projA,
+					Key: eng.Maker(), PID: exitedPID(t), Ended: true, Sent: true,
+				},
+				wantContain: []string{`"vm_list"`, "evo doctor"},
+				wantAbsent:  []string{"image=Ubuntu-24.04", "settles it", "delete"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				note := r.pendingNote(tc.in, eng)
+				for _, want := range tc.wantContain {
+					if !strings.Contains(note, want) {
+						t.Errorf("pendingNote missing %q:\n%s", want, note)
+					}
+				}
+				for _, bad := range tc.wantAbsent {
+					if strings.Contains(strings.ToLower(note), strings.ToLower(bad)) {
+						t.Errorf("pendingNote unexpectedly contains %q:\n%s", bad, note)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("doctor checks deploy by VM name and respects AcceptedID", func(t *testing.T) {
+		r, root := targetRegistryWith(t, &goneCloud{}, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+		dir := intent.Dir(root)
+		eng, _ := r.newEngine(nil)
+
+		// Cut deploy without AcceptedID, with VM name and image input target.
+		rec, err := intent.Open(dir, intent.Intent{
+			Tool: "deploy", Name: "evo-repeat-deploy", Target: "image=Ubuntu-24.04",
+			ProjectID: projA, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), Ended: true, Sent: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// When VM is not listed yet, doctor warns using VM name (never image=Ubuntu-24.04).
+		check := doctorCheckWithList(t, r, "vm_list", `{"vms":[]}`)
+		if check.Status != CheckWarn || !strings.Contains(check.Detail, "evo-repeat-deploy") || strings.Contains(check.Detail, "image=Ubuntu-24.04") {
+			t.Fatalf("doctor before VM listed = %+v", check)
+		}
+		if len(intent.Pending(dir)) != 1 {
+			t.Fatalf("expected receipt %s to stay open before VM is listed", rec.ID)
+		}
+
+		// When VM is uniquely listed in vm_list, doctor closes the receipt.
+		check = doctorCheckWithList(t, r, "vm_list", `{"vms":[{"id":"`+vmA+`","name":"evo-repeat-deploy","status":"running"}]}`)
+		if check.Status != CheckOK || !strings.Contains(check.Detail, "evo-repeat-deploy") || len(intent.Pending(dir)) != 0 {
+			t.Fatalf("doctor with listed deploy VM = %+v, pending = %+v", check, intent.Pending(dir))
+		}
+
+		// A deploy receipt that already recorded AcceptedID=vmA must NOT close
+		// when vm_list only lists a different VM vmB with the same name.
+		recID, err := intent.Open(dir, intent.Intent{
+			Tool: "deploy", Name: "evo-repeat-deploy", Target: "image=Ubuntu-24.04", AcceptedID: vmA,
+			ProjectID: projA, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), Ended: true, Sent: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		check = doctorCheckWithList(t, r, "vm_list", `{"vms":[{"id":"`+vmB+`","name":"evo-repeat-deploy","status":"running"}]}`)
+		if check.Status != CheckWarn || !slices.ContainsFunc(intent.Pending(dir), func(p intent.Intent) bool { return p.ID == recID.ID }) {
+			t.Fatalf("doctor closed deploy receipt with AcceptedID=%s on different VM %s: %+v", vmA, vmB, check)
+		}
+	})
+}

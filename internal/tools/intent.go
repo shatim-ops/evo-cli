@@ -88,10 +88,18 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		return nil, err
 	}
 	in.ProjectID = firstNonEmptyStr(callProject(ctx), projectOfCall(eng, in, args))
-	if planID := stringArg(args, "plan_id"); planID != "" && callProject(ctx) == "" {
-		if plan, lErr := deployplan.Load(root, planID); lErr == nil && plan != nil && plan.ProjectID != "" {
-			in.ProjectID = plan.ProjectID
+	if planID := stringArg(args, "plan_id"); planID != "" {
+		if plan, lErr := deployplan.Load(root, planID); lErr == nil && plan != nil {
+			if callProject(ctx) == "" && plan.ProjectID != "" {
+				in.ProjectID = plan.ProjectID
+			}
+			if in.Name == "" && plan.VM.Name != "" {
+				in.Name = plan.VM.Name
+			}
 		}
+	}
+	if in.Name == "" && isNamelessCreateByID(name) && listsCreatedVM(name) && eng != nil {
+		in.Name = eng.DeployVMName(boolArg(args, "force", false))
 	}
 	if z, _ := args["zone"].(string); z != "" {
 		in.Zone = z
@@ -210,11 +218,19 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			return
 		}
 		deletedProject, _, _ := deletedTargetOf(ctx)
-		doneForMade := rec
-		if deletedProject != "" {
-			doneForMade.ProjectID = deletedProject
+		callProj := firstNonEmptyStr(callProject(ctx), rec.ProjectID)
+		if callProj == "" && eng != nil {
+			callProj = eng.Config.ProjectID
 		}
-		forgetDeletedMadeFor(root, doneForMade, args, answer, r.sameRecordProject(firstNonEmptyStr(deletedProject, rec.ProjectID)), eng)
+		callProj = projectscope.Canonical(callProj)
+		deletedProject = projectscope.Canonical(deletedProject)
+		if callProj == "" || deletedProject == "" || callProj == deletedProject {
+			doneForMade := rec
+			if deletedProject != "" {
+				doneForMade.ProjectID = deletedProject
+			}
+			forgetDeletedMadeFor(root, doneForMade, args, answer, r.sameRecordProject(firstNonEmptyStr(deletedProject, callProj)), eng)
+		}
 		intent.Close(rec, out)
 		if networkCreate(name) {
 			return // Earlier sends are closed only by observed evidence or a redeemed decision.
@@ -322,6 +338,9 @@ func (r *Registry) settleUnchangedDeploy(ctx context.Context, name string, args 
 	if r.projectBound && !r.admitRecordProject(project) {
 		return
 	}
+	if resName == "" && existing.VMName != "" {
+		resName = existing.VMName
+	}
 	done := intent.Intent{
 		Tool:           name,
 		Name:           resName,
@@ -367,11 +386,16 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 		return
 	}
 	deletedProject, deletedNames, deletedParent := deletedTargetOf(ctx)
-	deleteProject := firstNonEmptyStr(deletedProject, done.ProjectID)
-	if deleteProject == "" && eng != nil {
-		deleteProject = eng.Config.ProjectID
+	callProj := firstNonEmptyStr(callProject(ctx), done.ProjectID)
+	if callProj == "" && eng != nil {
+		callProj = eng.Config.ProjectID
 	}
-	deleteProject = projectscope.Canonical(deleteProject)
+	callProj = projectscope.Canonical(callProj)
+	deletedProject = projectscope.Canonical(deletedProject)
+	if callProj != "" && deletedProject != "" && callProj != deletedProject {
+		return
+	}
+	deleteProject := firstNonEmptyStr(deletedProject, callProj)
 	if !isS3 && deleteProject == "" {
 		return
 	}
@@ -1418,7 +1442,7 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 		// is another operation («Риск», conclusion 176, У4).
 		if (in.Name == resource && in.Target == target && (resource != "" || target != "")) ||
 			(in.Name == "" && answerNames(answer, in.Target)) ||
-			(namelessCreate && in.Name == "" && in.Target == target && in.AcceptedID != "" && in.AcceptedID == createdAnsID) {
+			(namelessCreate && (in.Name == "" || resource == "" || in.Name == resource) && in.Target == target && in.AcceptedID != "" && in.AcceptedID == createdAnsID) {
 			held = append(held, in)
 		}
 	}
@@ -1926,12 +1950,36 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note strin
 	if in.Zone != "" {
 		where += i18n.Tf(", zone %s", ", зона %s", quoteCloud(in.Zone))
 	}
-	// A call on an existing resource is named by its id (Target).
-	name := firstNonEmptyStr(displayIntentName(in.Tool, in.Name), in.Target, in.AcceptedID)
+	// A call on an existing resource is named by its id (Target). For a create,
+	// Target may be an input argument (such as image=Ubuntu-24.04 or plan_id=...)
+	// rather than the created resource's ID; do not treat input targets as the
+	// resource name to look up in the list.
+	c, isCreate := createdOf(in.Tool)
+	createTargetIsResource := false
+	if isCreate && in.Target != "" {
+		if arg, val, ok := strings.Cut(in.Target, "="); ok && val != "" {
+			createTargetIsResource = arg == continuedVMArg || (!strings.Contains(c.id, ".") && arg == c.id)
+		}
+	}
+	var rawName string
+	if isCreate {
+		if createTargetIsResource {
+			rawName = firstNonEmptyStr(displayIntentName(in.Tool, in.Name), in.AcceptedID, in.Target)
+		} else {
+			rawName = firstNonEmptyStr(displayIntentName(in.Tool, in.Name), in.AcceptedID)
+		}
+	} else {
+		rawName = firstNonEmptyStr(displayIntentName(in.Tool, in.Name), in.Target, in.AcceptedID)
+	}
+	name := rawName
 	if name == "" {
 		name = i18n.T("(no name)", "(без имени)")
 	} else {
 		name = quoteCloud(name)
+	}
+	label := name
+	if in.AcceptedID != "" && rawName != "" && rawName != in.AcceptedID {
+		label = name + i18n.Tf(" (id %s)", " (id %s)", quoteCloud(in.AcceptedID))
 	}
 	tool := quoteCloud(in.Tool)
 	// A call that has not returned: no outcome to tell yet — the same
@@ -1940,7 +1988,7 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note strin
 	if in.InFlight() {
 		return i18n.Tf("%s %s%s, started %s (%s, pid %d): the call has not returned yet, it is going on",
 			"%s %s%s, начат %s (%s, pid %d): вызов ещё не вернулся, он идёт",
-			tool, name, where, started, quoteCloud(in.Surface), in.PID)
+			tool, label, where, started, quoteCloud(in.Surface), in.PID)
 	}
 	outcome := i18n.T("the cloud did not answer, the outcome is unknown", "облако не ответило, исход неизвестен")
 	if in.Tool == "ca_delete" {
@@ -1949,7 +1997,7 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note strin
 	}
 	head := i18n.Tf("%s %s%s, started %s (%s, pid %d): %s",
 		"%s %s%s, начат %s (%s, pid %d): %s",
-		tool, name, where, started, quoteCloud(in.Surface), in.PID, outcome)
+		tool, label, where, started, quoteCloud(in.Surface), in.PID, outcome)
 	// An operation that goes on: the call that started it ended at its
 	// time limit, and the step its answer named goes on with it.
 	other := in.Key.Other(cur)
@@ -1962,7 +2010,7 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note strin
 	if in.Held && same {
 		return i18n.Tf("%s %s%s, started %s (%s, pid %d): the call ended at its time limit and the operation was still going — the same %s on it goes on; the record stays while evo goes on with the operation, and closes when a call of %s ends it or stops waiting for it",
 			"%s %s%s, начат %s (%s, pid %d): вызов закончился на пределе времени, операция ещё шла — тот же %s на нём продолжит; запись остаётся, пока evo сам продолжает операцию, и закрывается, когда вызов %s её завершит или перестанет её ждать",
-			tool, name, where, started, quoteCloud(in.Surface), in.PID, tool, tool)
+			tool, label, where, started, quoteCloud(in.Surface), in.PID, tool, tool)
 	}
 	// A record another key left: a call with this key does not settle it
 	// (intent.Settle), and this key may not see what that one changed.
@@ -1990,6 +2038,22 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note strin
 				" — у evo нет чтения по id, которое отличит удалённый ресурс «%s» от ресурса другого проекта: проверьте %s там, где он был, — тот же %s с теми же аргументами закроет запись", k.what, quoteCloud(id), tool)
 		}
 		return head + i18n.T(" — evo doctor checks it by id", " — evo doctor проверит по id")
+	}
+	// A list-checkable create refuses with USAGE if the resource already exists
+	// in the cloud (creating no duplicate and keeping the record open): send the
+	// caller to evo doctor to check the list and close the record when created.
+	if isCreate && (c.list != "" || listsCreatedVM(in.Tool)) {
+		listTool := quoteCloud(r.listToolOf(in.Tool))
+		if rawName == "" {
+			return head + i18n.Tf(" — check %s; run evo doctor to check the outcome",
+				" — проверьте %s; запустите evo doctor, чтобы проверить исход", listTool)
+		}
+		if isNamelessCreateByID(in.Tool) {
+			return head + i18n.Tf(" — check %s for %s; run evo doctor to check the list and close the record if it was created",
+				" — проверьте %s по %s; запустите evo doctor — он проверит список и закроет запись, если ресурс создан", listTool, name)
+		}
+		return head + i18n.Tf(" — check %s for %s; run evo doctor to close the record if it was created (if it is not there, repeating %s with the same arguments settles it)",
+			" — проверьте %s по %s; запустите evo doctor, чтобы закрыть запись, если ресурс создан (если его нет, повтор %s с теми же аргументами закроет запись)", listTool, name, tool)
 	}
 	// The same call is the same arguments (intent.Settle): another call
 	// of the tool on the resource leaves the record.
@@ -2186,6 +2250,9 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	// of creates can be inputs (an image, subnet or parent cluster).
 	if c.id == continuedVMArg && parentArg == continuedVMArg && targetID != "" {
 		recordedVMID = targetID
+	}
+	if recordedVMID == "" && c.id == continuedVMArg && in.AcceptedID != "" {
+		recordedVMID = in.AcceptedID
 	}
 	if !isCreate {
 		for _, cc := range allCreated() {

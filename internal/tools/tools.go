@@ -1789,7 +1789,7 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 		}
 	}
 	return s.engineGated(ctx, "deploy", args,
-		func(c *Caller) (string, bool) { return s.deployLive(ctx, args, overrides, c) },
+		func(ctx context.Context, c *Caller) (string, bool) { return s.deployLive(ctx, args, overrides, c) },
 		func() (string, bool) {
 			// An engine that cannot be built fails the confirmed call too:
 			// refused here, not answered with a preview (D48).
@@ -3210,7 +3210,7 @@ func (s *Registry) handleDestroy(ctx context.Context, args map[string]any) (stri
 		}
 	}
 	return s.engineGated(ctx, "destroy", args,
-		func(c *Caller) (string, bool) { return s.destroyLive(ctx, c) },
+		func(ctx context.Context, c *Caller) (string, bool) { return s.destroyLive(ctx, c) },
 		func() (string, bool) {
 			// What 'evo destroy' lists before it asks (spec REQ-4): the VM by
 			// name, its floating IP, the port rules and the record.
@@ -3263,7 +3263,7 @@ func (s *Registry) handleDestroy(ctx context.Context, args map[string]any) (stri
 			out := destroyResultFields(result)
 			out["log"] = buf.String()
 			if result.VMName != "" && !result.VMAlreadyDeleted && !result.RulesOnly {
-				noteDeletedTarget(ctx, "", []string{result.VMName}, "")
+				noteDeletedTarget(ctx, result.ProjectID, []string{result.VMName}, "")
 			}
 			if result.CleanupPending {
 				if pending, _ := eng.PendingFloatingIPReceipts(""); len(pending) > 0 {
@@ -3331,7 +3331,7 @@ func (s *Registry) destroyLive(ctx context.Context, c *Caller) (string, bool) {
 	}
 	out := destroyResultFields(result)
 	if result.VMName != "" && !result.VMAlreadyDeleted && !result.RulesOnly {
-		noteDeletedTarget(ctx, "", []string{result.VMName}, "")
+		noteDeletedTarget(ctx, result.ProjectID, []string{result.VMName}, "")
 	}
 	if result.RuleCleanupPending {
 		appendCleanupHint(out, sgrules.RuleRetryHint())

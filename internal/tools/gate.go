@@ -124,8 +124,14 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 // the engine makes first; any other call gates here on confirmed —
 // without it, preview answers; with it, execute runs.
 func (r *Registry) engineGated(ctx context.Context, name string, args map[string]any,
-	live func(*Caller) (string, bool), preview, execute func() (string, bool)) (string, bool) {
+	live func(context.Context, *Caller) (string, bool), preview, execute func() (string, bool)) (string, bool) {
 	if c := liveCaller(ctx); c != nil {
+		if _, counted := httpretry.Writes(ctx); !counted {
+			holder := ctx
+			ctx = httpretry.CountWrites(ctx, func() (bool, error) {
+				return markSent(holder, func() []string { return r.partiesOf(holder, name, args) })
+			})
+		}
 		// The engine asks at its own gate: the intent is written on the
 		// yes, before the engine writes anything (Caller.ask); a call with
 		// confirmed has it from intended already.
@@ -150,7 +156,10 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 			return err
 		}
 		defer func() { c.consent = prev }()
-		text, isErr := live(c)
+		text, isErr := live(ctx, c)
+		if err := httpretry.WriteRefused(ctx); err != nil {
+			text, isErr = errResult(r.intentWriteError(name, err)), true
+		}
 		if end != nil {
 			end(text, isErr)
 		} else if !isErr && !c.DryRun {

@@ -665,6 +665,22 @@ func (e *Engine) DeployAddressAsked(ctx context.Context) *floatingip.AskError {
 	return ask
 }
 
+// DeployVMName returns the VM name deploy will create or update in this
+// directory, or "" when neither ProjectName nor StateDir is configured.
+func (e *Engine) DeployVMName(force bool) string {
+	if !force {
+		if sf, err := e.ReadDeploymentView(); err == nil && sf != nil {
+			if rec := sf.ActiveComposeDeployment(); rec != nil && rec.VMName != "" {
+				return rec.VMName
+			}
+		}
+	}
+	if e.Config.ProjectName == "" && e.StateDir == "" {
+		return ""
+	}
+	return e.deployVMName()
+}
+
 // deployVMName is the name deploy gives the VM of this directory.
 func (e *Engine) deployVMName() string {
 	projectName := e.Config.ProjectName

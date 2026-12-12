@@ -743,7 +743,7 @@ func SettleWithIDs(dir string, done Intent, out history.Outcome, sameProject fun
 			// settles only an earlier identical call without a distinct target
 			// (allowing the recordAcceptedVM fallback target vm_id=<AcceptedID>).
 			gotTargetID, isVMTarget := strings.CutPrefix(in.Target, "vm_id=")
-			if namelessByID && done.Target == "" && (in.Name != "" || (in.Target != "" && !(isVMTarget && gotTargetID == done.AcceptedID))) {
+			if namelessByID && done.Target == "" && ((in.Name != "" && in.Name != done.Name) || (in.Target != "" && !(isVMTarget && gotTargetID == done.AcceptedID))) {
 				continue
 			}
 		} else if namelessByID || in.Name != done.Name || in.Target != done.Target {
