@@ -156,11 +156,11 @@ func (s *Registry) planS3Rm(ctx context.Context, args map[string]any) (*Plan, er
 	// a key that is not there as done, and a bucket that is not there is
 	// the call's error (NOT_FOUND), not a repeat (D26). The first key at or
 	// after key is key itself when it is there.
-	objs, err := cli.ListObjects(ctx, bucket, key, 1)
+	objs, err := cli.ListObjects(ctx, bucket, key, 0)
 	if err != nil {
 		return nil, err
 	}
-	if len(objs) == 0 || objs[0].Key != key {
+	if !slices.ContainsFunc(objs, func(o s3.Object) bool { return o.Key == key }) {
 		return answered(s.deleteFailed("s3_rm", key, clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("no object s3://%s/%s", "объекта s3://%s/%s нет", bucket, key), ""))), nil
 	}
@@ -277,7 +277,7 @@ func (s *Registry) planS3BucketDelete(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return nil, err
 	}
-	objs, err := cli.ListObjects(ctx, bucket, "", 1)
+	objs, err := cli.ListObjects(ctx, bucket, "", 0)
 	if err != nil {
 		return answered(s.deleteFailed("s3_bucket_delete", bucket, err)), nil
 	}

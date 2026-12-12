@@ -276,7 +276,7 @@ func (s *Registry) planSGRuleDelete(ctx context.Context, args map[string]any) (*
 	if err != nil {
 		return nil, err
 	}
-	rules, err := eng.Cloud.ListSecurityGroupRules(ctx, group.ID)
+	rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, group.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -435,7 +435,7 @@ func sgRuleElsewhere(ctx context.Context, eng *engine.Engine, notIn, ruleID stri
 		if g == nil || g.ID == notIn {
 			continue
 		}
-		rules, err := eng.Cloud.ListSecurityGroupRules(ctx, g.ID)
+		rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, g.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -473,7 +473,7 @@ func folderDeploymentInGroup(stateDir, groupID string) bool {
 func (s *Registry) sgRuleDeleted(ctx context.Context, eng *engine.Engine, group *provision.SecurityGroup, ruleID string) (string, bool) {
 	last, timedOut, atLimit, reads, err := waitState(ctx, eng, sgRuleGoneTimeout,
 		func(ctx context.Context) (string, bool, error) {
-			rules, err := eng.Cloud.ListSecurityGroupRules(ctx, group.ID)
+			rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, group.ID)
 			if err != nil {
 				return "", false, nil
 			}

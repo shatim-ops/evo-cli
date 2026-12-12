@@ -202,3 +202,40 @@ func TestSecurityGroupRules_NullPaginationFieldsRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestSecurityGroups_MissingTotalRejected(t *testing.T) {
+	const sgID = "22222222-2222-4222-8222-222222222222"
+	for _, tc := range []struct {
+		name     string
+		body     string
+		wantRows int // -1 means API_ERROR
+	}{
+		{"missing total with matching item", `{"items":[{"id":"` + sgID + `","name":"qa-sg"}]}`, -1},
+		{"missing total empty items", `{"items":[]}`, -1},
+		{"null total empty items", `{"items":[],"total":null}`, -1},
+		{"conflicting total and Total", `{"items":[{"id":"` + sgID + `","name":"qa-sg"}],"total":2,"Total":1}`, -1},
+		{"valid empty list", `{"items":[],"total":0}`, 0},
+		{"valid one group", `{"items":[{"id":"` + sgID + `","name":"qa-sg"}],"total":1}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/security-groups" {
+					t.Errorf("path = %q, want /api/v1/security-groups", r.URL.Path)
+				}
+				_, _ = io.WriteString(w, tc.body)
+			})
+			defer srv.Close()
+
+			groups, err := adapter.ListSecurityGroups(context.Background(), "proj")
+			if tc.wantRows < 0 {
+				if groups != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Fatalf("groups=%v err=%v (reason=%s), want nil and API_ERROR", groups, err, clierrors.Reason(err))
+				}
+				return
+			}
+			if err != nil || len(groups) != tc.wantRows {
+				t.Fatalf("groups=%v err=%v, want %d", groups, err, tc.wantRows)
+			}
+		})
+	}
+}

@@ -114,6 +114,7 @@ type s3OpGuard struct {
 	mu         sync.Mutex
 	err        error
 	seenTokens map[string]bool
+	seenKeys   map[string]struct{}
 	pages      int
 }
 
@@ -122,6 +123,7 @@ func withS3OpGuard(ctx context.Context, kind s3OpKind, bucket string) (context.C
 	g := &s3OpGuard{kind: kind, bucket: bucket, cancel: cancel}
 	if kind == s3OpListObjects {
 		g.seenTokens = map[string]bool{}
+		g.seenKeys = map[string]struct{}{}
 	}
 	return context.WithValue(ctx, s3OpGuardKey{}, g), g, cancel
 }
@@ -226,28 +228,46 @@ func validateListBucketsXML(body []byte) error {
 	return nil
 }
 
-func validateListObjectsXML(body []byte, expectedBucket string) (truncated bool, nextToken string, err error) {
+func validateListObjectsXML(body []byte, expectedBucket string) (truncated bool, nextToken string, keys []string, err error) {
 	var env struct {
-		XMLName                xml.Name   `xml:"ListBucketResult"`
-		Names                  []string   `xml:"Name"`
-		IsTruncated            []string   `xml:"IsTruncated"`
-		KeyCounts              []string   `xml:"KeyCount"`
-		NextContinuationTokens []string   `xml:"NextContinuationToken"`
-		Contents               []struct{} `xml:"Contents"`
-		CommonPrefixes         []struct{} `xml:"CommonPrefixes"`
+		XMLName                xml.Name `xml:"ListBucketResult"`
+		Names                  []string `xml:"Name"`
+		IsTruncated            []string `xml:"IsTruncated"`
+		KeyCounts              []string `xml:"KeyCount"`
+		NextContinuationTokens []string `xml:"NextContinuationToken"`
+		Contents               []struct {
+			Keys []string `xml:"Key"`
+		} `xml:"Contents"`
+		CommonPrefixes []struct{} `xml:"CommonPrefixes"`
 	}
 	if !decodeSingleXMLRoot(body, "ListBucketResult", &env) ||
 		len(env.IsTruncated) != 1 || len(env.Names) > 1 || len(env.KeyCounts) > 1 || len(env.NextContinuationTokens) > 1 {
-		return false, "", pager.Incomplete(i18n.T("S3 returned an unexpected object list XML response", "S3 вернул неожиданный XML-ответ списка объектов"))
+		return false, "", nil, pager.Incomplete(i18n.T("S3 returned an unexpected object list XML response", "S3 вернул неожиданный XML-ответ списка объектов"))
 	}
 	if len(env.Names) == 1 && env.Names[0] != expectedBucket {
-		return false, "", pager.Incomplete(i18n.T("S3 returned an object list for a different bucket", "S3 вернул список объектов другого бакета"))
+		return false, "", nil, pager.Incomplete(i18n.T("S3 returned an object list for a different bucket", "S3 вернул список объектов другого бакета"))
 	}
 	if len(env.KeyCounts) == 1 {
 		kc, kcErr := strconv.Atoi(strings.TrimSpace(env.KeyCounts[0]))
 		if kcErr != nil || kc < 0 || kc != len(env.Contents)+len(env.CommonPrefixes) {
-			return false, "", pager.Incomplete(i18n.T("S3 object list KeyCount does not match returned entries", "поле KeyCount списка объектов S3 не совпадает с числом записей"))
+			return false, "", nil, pager.Incomplete(i18n.T("S3 object list KeyCount does not match returned entries", "поле KeyCount списка объектов S3 не совпадает с числом записей"))
 		}
+	}
+	keys = make([]string, 0, len(env.Contents))
+	pageKeys := make(map[string]struct{}, len(env.Contents))
+	for _, item := range env.Contents {
+		if len(item.Keys) > 1 {
+			return false, "", nil, pager.Incomplete(i18n.T("S3 returned an unexpected object list XML response", "S3 вернул неожиданный XML-ответ списка объектов"))
+		}
+		if len(item.Keys) == 0 || item.Keys[0] == "" {
+			return false, "", nil, pager.Incomplete(i18n.T("an object in the list has no key", "у объекта в списке нет ключа"))
+		}
+		key := item.Keys[0]
+		if _, dup := pageKeys[key]; dup {
+			return false, "", nil, pager.Incomplete(i18n.Tf("S3 list returned duplicate object key %q", "список S3 вернул повторный ключ объекта %q", key))
+		}
+		pageKeys[key] = struct{}{}
+		keys = append(keys, key)
 	}
 	var tok string
 	if len(env.NextContinuationTokens) == 1 {
@@ -256,16 +276,16 @@ func validateListObjectsXML(body []byte, expectedBucket string) (truncated bool,
 	switch strings.ToLower(strings.TrimSpace(env.IsTruncated[0])) {
 	case "false":
 		if strings.TrimSpace(tok) != "" {
-			return false, "", pager.Incomplete(i18n.T("S3 object list is marked complete but includes a continuation token", "список объектов S3 помечен завершённым, но содержит токен продолжения"))
+			return false, "", nil, pager.Incomplete(i18n.T("S3 object list is marked complete but includes a continuation token", "список объектов S3 помечен завершённым, но содержит токен продолжения"))
 		}
-		return false, "", nil
+		return false, "", keys, nil
 	case "true":
 		if strings.TrimSpace(tok) == "" {
-			return false, "", pager.Incomplete(i18n.T("S3 object list is truncated without a continuation token", "список объектов S3 оборван без токена продолжения"))
+			return false, "", nil, pager.Incomplete(i18n.T("S3 object list is truncated without a continuation token", "список объектов S3 оборван без токена продолжения"))
 		}
-		return true, tok, nil
+		return true, tok, keys, nil
 	default:
-		return false, "", pager.Incomplete(i18n.T("S3 returned an invalid IsTruncated flag", "S3 вернул некорректный флаг IsTruncated"))
+		return false, "", nil, pager.Incomplete(i18n.T("S3 returned an invalid IsTruncated flag", "S3 вернул некорректный флаг IsTruncated"))
 	}
 }
 
@@ -310,13 +330,21 @@ func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				return nil, guard.fail(err)
 			}
 		case s3OpListObjects:
-			truncated, nextTok, err := validateListObjectsXML(body, guard.bucket)
+			truncated, nextTok, keys, err := validateListObjectsXML(body, guard.bucket)
 			if err != nil {
 				return nil, guard.fail(err)
 			}
 			guard.mu.Lock()
 			guard.pages++
 			overPages := guard.pages > maxS3ListPages
+			var dupKey string
+			for _, k := range keys {
+				if _, dup := guard.seenKeys[k]; dup {
+					dupKey = k
+					break
+				}
+				guard.seenKeys[k] = struct{}{}
+			}
 			repeatedTok := false
 			if truncated {
 				if reqTok := req.URL.Query().Get("continuation-token"); reqTok != "" {
@@ -334,6 +362,9 @@ func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			if repeatedTok {
 				return nil, guard.fail(pager.Named("s3: list objects", pager.RepeatedToken(nextTok)))
+			}
+			if dupKey != "" {
+				return nil, guard.fail(pager.Incomplete(i18n.Tf("S3 list returned duplicate object key %q", "список S3 вернул повторный ключ объекта %q", dupKey)))
 			}
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(body))

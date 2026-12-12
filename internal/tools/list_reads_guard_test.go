@@ -588,3 +588,199 @@ func TestPreWriteComputeLists_RequireTotal(t *testing.T) {
 		}
 	}
 }
+
+// Security group resolvers and list reads must reject GET /api/v1/security-groups
+// responses without total as API_ERROR with zero writes, whether a matching group
+// appears on the page or items is empty.
+func TestSecurityGroupList_MissingTotalBlocksWrites(t *testing.T) {
+	const (
+		sgID   = "22222222-2222-4222-8222-222222222222"
+		ruleID = "33333333-3333-4333-8333-333333333333"
+	)
+
+	listBodies := []struct {
+		name       string
+		body       string
+		wantReason string
+	}{
+		{"missing_total_with_match", fmt.Sprintf(`{"items":[{"id":%q,"name":"qa-sg","project_id":%q}]}`, sgID, dbaasProject), "API_ERROR"},
+		{"missing_total_empty", `{"items":[]}`, "API_ERROR"},
+		{"null_total_empty", `{"items":[],"total":null}`, "API_ERROR"},
+		{"valid_empty_total_zero", `{"items":[],"total":0}`, "NOT_FOUND"},
+	}
+
+	toolCases := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{
+			name: "open_ports",
+			tool: "open_ports",
+			args: map[string]any{"security_group": "qa-sg", "ports": []any{float64(80)}, "cidr": "10.1.0.0/16", "confirmed": true},
+		},
+		{
+			name: "close_ports",
+			tool: "close_ports",
+			args: map[string]any{"security_group": "qa-sg", "ports": []any{float64(80)}, "cidr": "10.1.0.0/16", "confirmed": true},
+		},
+		{
+			name: "sg_rule_create",
+			tool: "sg_rule_create",
+			args: map[string]any{"security_group": "qa-sg", "direction": "ingress", "protocol": "tcp", "ports": "80", "cidr": "10.1.0.0/16", "confirmed": true},
+		},
+		{
+			name: "sg_rule_delete",
+			tool: "sg_rule_delete",
+			args: map[string]any{"security_group": "qa-sg", "rule_id": ruleID, "confirmed": true},
+		},
+		{
+			name: "list_security_groups",
+			tool: "list_security_groups",
+			args: map[string]any{},
+		},
+	}
+
+	for _, tc := range toolCases {
+		for _, lb := range listBodies {
+			t.Run(tc.name+"/"+lb.name, func(t *testing.T) {
+				var writes int
+				fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+					switch {
+					case r.Method != http.MethodGet:
+						writes++
+						http.Error(w, "unexpected write", http.StatusMethodNotAllowed)
+					case r.URL.Path == "/api/v1/security-groups":
+						_, _ = io.WriteString(w, lb.body)
+					case r.URL.Path == "/api/v1/security-groups/"+sgID+"/rules":
+						_, _ = io.WriteString(w, `{"items":[],"total":0}`)
+					default:
+						return false
+					}
+					return true
+				}}
+				got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), tc.tool, tc.args)
+				if tc.tool == "list_security_groups" && lb.wantReason == "NOT_FOUND" {
+					if failed || writes != 0 {
+						t.Fatalf("failed=%v writes=%d, want valid empty list (%s)", failed, writes, raw)
+					}
+					return
+				}
+				if !failed || got["reason"] != lb.wantReason || writes != 0 {
+					t.Fatalf("failed=%v reason=%v writes=%d, want %s and 0 writes (%s)", failed, got["reason"], writes, lb.wantReason, raw)
+				}
+			})
+		}
+	}
+}
+
+// s3_rm and s3_bucket_delete must reject incomplete or contradictory ListObjects
+// responses (duplicate key, 404 on continuation page, repeated continuation token,
+// cross-page duplicate key) with API_ERROR and zero DELETE requests.
+func TestS3RmAndBucketDelete_RejectIncompleteOrContradictoryList(t *testing.T) {
+	const (
+		projID = "00000000-0000-4000-8000-000000000001"
+		bucket = "qabucket"
+	)
+
+	type s3Scenario struct {
+		name      string
+		pages     []string
+		stat2     int
+		wantReads int
+	}
+
+	scenarios := []s3Scenario{
+		{
+			name: "duplicate_key_page1",
+			pages: []string{
+				`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>` + bucket + `</Name><KeyCount>2</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>dup</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents><Contents><Key>dup</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents></ListBucketResult>`,
+			},
+			stat2:     http.StatusOK,
+			wantReads: 1,
+		},
+		{
+			name: "404_on_continuation_page",
+			pages: []string{
+				`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>` + bucket + `</Name><KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>NEXT</NextContinuationToken><Contents><Key>a</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents></ListBucketResult>`,
+				`<Error><Code>NoSuchBucket</Code><Message>gone</Message></Error>`,
+			},
+			stat2:     http.StatusNotFound,
+			wantReads: 2,
+		},
+		{
+			name: "repeated_continuation_token",
+			pages: []string{
+				`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>` + bucket + `</Name><KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>SAME</NextContinuationToken><Contents><Key>a</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents></ListBucketResult>`,
+				`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>` + bucket + `</Name><KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>SAME</NextContinuationToken><Contents><Key>b</Key><Size>1</Size><LastModified>2026-10-12T10:00:01Z</LastModified></Contents></ListBucketResult>`,
+			},
+			stat2:     http.StatusOK,
+			wantReads: 2,
+		},
+		{
+			name: "duplicate_key_across_pages",
+			pages: []string{
+				`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>` + bucket + `</Name><KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>P2</NextContinuationToken><Contents><Key>dup</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents></ListBucketResult>`,
+				`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>` + bucket + `</Name><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>dup</Key><Size>1</Size><LastModified>2026-10-12T10:00:01Z</LastModified></Contents></ListBucketResult>`,
+			},
+			stat2:     http.StatusOK,
+			wantReads: 2,
+		},
+	}
+
+	toolCases := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{"s3_rm_target_dup", "s3_rm", map[string]any{"bucket": bucket, "key": "dup", "confirmed": true}},
+		{"s3_rm_other_key", "s3_rm", map[string]any{"bucket": bucket, "key": "obj", "confirmed": true}},
+		{"s3_bucket_delete", "s3_bucket_delete", map[string]any{"bucket": bucket, "confirmed": true}},
+	}
+
+	for _, tc := range toolCases {
+		for _, sc := range scenarios {
+			t.Run(tc.name+"/"+sc.name, func(t *testing.T) {
+				var reads, deletes int
+				old := httpretry.DefaultBase
+				httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.Method != http.MethodGet {
+						deletes++
+						return &http.Response{StatusCode: http.StatusMethodNotAllowed, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}, Request: r}, nil
+					}
+					reads++
+					idx := min(reads-1, len(sc.pages)-1)
+					status := http.StatusOK
+					if reads >= 2 {
+						status = sc.stat2
+					}
+					return &http.Response{
+						StatusCode: status,
+						Body:       io.NopCloser(strings.NewReader(sc.pages[idx])),
+						Header:     http.Header{"Content-Type": {"application/xml"}},
+						Request:    r,
+					}, nil
+				})
+				t.Cleanup(func() { httpretry.DefaultBase = old })
+
+				reg := New(func(map[string]any) (*engine.Engine, error) {
+					return &engine.Engine{
+						Config: config.Config{
+							ProjectID: projID, KeyID: "k", Secret: "s",
+							S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: "sk"},
+						},
+						Auth:    staticToken{},
+						Cloud:   provision.NewCloudRuAdapter(&http.Client{}, ""),
+						Printer: output.NewWithWriter(io.Discard, output.ModeText, false),
+					}, nil
+				})
+				reg.SetStateDir(t.TempDir())
+				got, raw, failed := callNamed(t, reg, tc.tool, tc.args)
+				if !failed || got["reason"] != "API_ERROR" || got["status"] == "deleted" || got["status"] == "already_deleted" || deletes != 0 || reads != sc.wantReads {
+					t.Fatalf("%s/%s: failed=%v reason=%v status=%v reads=%d (want %d) deletes=%d (%s)",
+						tc.name, sc.name, failed, got["reason"], got["status"], reads, sc.wantReads, deletes, raw)
+				}
+			})
+		}
+	}
+}

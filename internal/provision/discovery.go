@@ -775,7 +775,7 @@ func (a *CloudRuAdapter) ListSecurityGroups(ctx context.Context, projectID strin
 	if strict, _ := ctx.Value(cleanupGroupsKey{}).(bool); strict {
 		return a.completeSecurityGroups(ctx, projectID)
 	}
-	return listProjectScoped[SecurityGroup](a, ctx, "/api/v1/security-groups", projectID)
+	return listProjectPages[SecurityGroup](a, ctx, "/api/v1/security-groups", projectID, listComplete)
 }
 
 // ListFloatingIPs lists floating IPs via GET /api/v1/floating-ips.

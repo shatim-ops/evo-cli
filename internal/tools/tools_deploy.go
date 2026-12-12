@@ -1236,7 +1236,7 @@ func (s *Registry) handleListSecurityGroups(ctx context.Context, args map[string
 			item["availability_zone_name"] = g.AvailabilityZoneName
 		}
 		if withRules {
-			rules, err := eng.Cloud.ListSecurityGroupRules(ctx, g.ID)
+			rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, g.ID)
 			if err != nil {
 				return errResult(fmt.Errorf(i18n.T("rules of security group %s: %w", "правила группы безопасности %s: %w"), quoteCloud(g.Name), err)), true
 			}
