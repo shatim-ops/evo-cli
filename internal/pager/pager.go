@@ -16,10 +16,13 @@
 package pager
 
 import (
+	"context"
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -241,10 +244,35 @@ type PageFields struct {
 	Token string
 }
 
+type strictEmptyKey struct{}
+
+// WithStrictEmpty marks ctx so that ObjectPageCtx accepts an omitted items
+// array only for an empty protobuf object ({}) or an object carrying solely
+// the declared pagination cursor. Any other key fails with API_ERROR.
+func WithStrictEmpty(ctx context.Context) context.Context {
+	return context.WithValue(ctx, strictEmptyKey{}, true)
+}
+
+func isStrictEmpty(ctx context.Context) bool {
+	v, _ := ctx.Value(strictEmptyKey{}).(bool)
+	return v
+}
+
 // ObjectPage decodes a protobuf JSON list with an optional array of objects
 // and optional string cursor. A field that is present must have its declared
 // type. Pass an empty tokenField for an endpoint without a cursor.
 func ObjectPage[T any](data []byte, field, tokenField string, aliases ...PageFields) ([]T, string, error) {
+	return objectPage[T](data, field, tokenField, false, false, aliases...)
+}
+
+// ObjectPageCtx decodes a protobuf JSON list for endpoints whose empty list
+// omits the items array ({}) while rejecting HTTP 200 error payloads. Under
+// WithStrictEmpty(ctx), any unrelated key when items is omitted is rejected.
+func ObjectPageCtx[T any](ctx context.Context, data []byte, field, tokenField string, aliases ...PageFields) ([]T, string, error) {
+	return objectPage[T](data, field, tokenField, true, isStrictEmpty(ctx), aliases...)
+}
+
+func objectPage[T any](data []byte, field, tokenField string, rejectErrorKeys, strictEmpty bool, aliases ...PageFields) ([]T, string, error) {
 	var page map[string]json.RawMessage
 	if err := json.Unmarshal(data, &page); err != nil {
 		return nil, "", Incomplete(i18n.T("expected a JSON page object", "ожидался JSON-объект страницы"))
@@ -261,11 +289,28 @@ func ObjectPage[T any](data []byte, field, tokenField string, aliases ...PageFie
 			return nil, "", err
 		}
 	}
+	if rejectErrorKeys || strictEmpty {
+		if err := rejectPageErrorFields(page, field, tokenField); err != nil {
+			return nil, "", err
+		}
+	}
 	var items []T
 	if raw, ok := page[field]; ok {
 		var err error
 		if items, err = ObjectRows[T](raw, field); err != nil {
 			return nil, "", err
+		}
+	} else if rejectErrorKeys || strictEmpty {
+		// An empty protobuf JSON list may omit the items array ({} or only the cursor),
+		// but an error payload (or in strict mode any unrelated key) must not pass as
+		// a proven empty list.
+		for k := range page {
+			if tokenField != "" && k == tokenField {
+				continue
+			}
+			if strictEmpty || isPageErrorKey(k) {
+				return nil, "", Incomplete(i18n.Tf("missing %s in non-empty page response", "в непустом ответе страницы отсутствует поле %s", field))
+			}
 		}
 	}
 	var next string
@@ -277,6 +322,63 @@ func ObjectPage[T any](data []byte, field, tokenField string, aliases ...PageFie
 		}
 	}
 	return items, next, nil
+}
+
+// RejectPageErrorFields rejects a JSON page object carrying any non-zero
+// error-like field (error, errors, message, detail, details, code), ignoring
+// declared field names such as the items or cursor key.
+func RejectPageErrorFields(data []byte, ignore ...string) error {
+	var page map[string]json.RawMessage
+	if err := json.Unmarshal(data, &page); err != nil {
+		return Incomplete(i18n.T("expected a JSON page object", "ожидался JSON-объект страницы"))
+	}
+	if page == nil {
+		return Incomplete(i18n.T("null page", "страница равна null"))
+	}
+	return rejectPageErrorFields(page, ignore...)
+}
+
+func rejectPageErrorFields(page map[string]json.RawMessage, ignore ...string) error {
+	for k, raw := range page {
+		if k != "" && slices.Contains(ignore, k) {
+			continue
+		}
+		if isPageErrorKey(k) && hasNonZeroJSONValue(raw) {
+			return Incomplete(i18n.Tf("page response contains error field %s", "ответ страницы содержит поле ошибки %s", k))
+		}
+	}
+	return nil
+}
+
+func isPageErrorKey(k string) bool {
+	switch k {
+	case "error", "errors", "message", "detail", "details", "code":
+		return true
+	}
+	return false
+}
+
+func hasNonZeroJSONValue(raw json.RawMessage) bool {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return true
+	}
+	switch x := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return x
+	case float64:
+		return x != 0
+	case string:
+		return strings.TrimSpace(x) != ""
+	case []any:
+		return len(x) > 0
+	case map[string]any:
+		return len(x) > 0
+	default:
+		return true
+	}
 }
 
 func pageField(page map[string]json.RawMessage, primary, alias string) (string, error) {

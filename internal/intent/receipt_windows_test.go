@@ -32,7 +32,7 @@ func TestReceiptPendingDeletionOnWindows(t *testing.T) {
 	}
 	defer reader.Close()
 	Close(in, history.Outcome{Result: history.Found})
-	if _, err := readReceipt(recordPath(dir, in.ID), in.ID); !errors.Is(err, os.ErrNotExist) {
+	if _, err := readReceiptInRoot(root, dir, in.ID+".json", in.ID); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("opening a deleted receipt with an outstanding reader returned %v", err)
 	}
 	if got := Foreign(dir); len(got) != 0 {

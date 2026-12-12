@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 )
@@ -65,6 +67,10 @@ func TestPaidCreate_TheRepeatAfterALostAnswerAsks(t *testing.T) {
 		}
 		ran++
 		t.Run(c.tool, func(t *testing.T) {
+			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			oldNow := clock.Now
+			clock.Now = func() time.Time { return now }
+			t.Cleanup(func() { clock.Now = oldNow })
 			api, r, dir, k, ctx := paidCreateWorld(t, c, 1000)
 			api.failAt(k, faultLost)
 			r.handlers[c.tool](ctx, maps.Clone(c.args))
@@ -78,6 +84,16 @@ func TestPaidCreate_TheRepeatAfterALostAnswerAsks(t *testing.T) {
 			tl, _ := r.Lookup(c.tool)
 			if props, _ := tl.InputSchema["properties"].(map[string]any); props["description"] != nil {
 				other["description"] = "another"
+			}
+			if networkCreate(c.tool) {
+				earlyText, earlyErr := r.handlers[c.tool](context.Background(), other)
+				var early map[string]any
+				_ = json.Unmarshal([]byte(earlyText), &early)
+				earlyCut, _ := early["interrupted"].(map[string]any)
+				if !earlyErr || early["status"] != "confirmation_required" || early["reason"] != "CONFIRMATION_REQUIRED" || earlyCut["wait_seconds"] == nil || stringArg(earlyCut, "retry_confirmation") != "" || creates(api) != sent {
+					t.Fatalf("within visibility window: create requests %d (were %d)\n%s", creates(api), sent, earlyText)
+				}
+				now = now.Add(networkVisibilityWindow + time.Second)
 			}
 			text, isErr := r.handlers[c.tool](context.Background(), other)
 			var m map[string]any
@@ -323,10 +339,17 @@ func TestPaidCreate_TheQuestionOfAConsentedRepeatCarriesThePreview(t *testing.T)
 			// The repeat of each kind in a world of its own, after the
 			// same lost answer.
 			repeat := func(consented bool) (map[string]any, int) {
+				now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+				oldNow := clock.Now
+				clock.Now = func() time.Time { return now }
+				defer func() { clock.Now = oldNow }()
 				api, r, _, k, ctx := paidCreateWorld(t, c, 1000)
 				api.failAt(k, faultLost)
 				r.handlers[c.tool](ctx, maps.Clone(c.args))
 				api.disarm()
+				if networkCreate(c.tool) {
+					now = now.Add(networkVisibilityWindow + time.Second)
+				}
 				args := maps.Clone(c.args)
 				if !consented {
 					delete(args, "confirmed")

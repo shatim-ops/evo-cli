@@ -108,7 +108,7 @@ func TestReceiptOwner(t *testing.T) {
 		}
 	}
 	check(dir, true, false)
-	beforeSend, err := readReceipt(recordPath(dir, id), id)
+	beforeSend, err := readReceiptForTest(dir, id)
 	if err != nil || beforeSend.Sent {
 		t.Fatalf("expected the original unsent receipt: %v", err)
 	}
@@ -139,12 +139,12 @@ func TestReceiptOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(dir, false, true)
-	final, err := beforeSend.snapshotOwner(recordPath(dir, id))
+	final, err := beforeSend.snapshotOwnerForTest()
 	if err != nil || !final.Sent {
 		t.Fatalf("a reader that observed the owner's exit missed its last send: %v", err)
 	}
 	Settle(dir, done, history.Outcome{Result: history.Found}, nil)
-	if _, err := beforeSend.snapshotOwner(recordPath(dir, id)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := beforeSend.snapshotOwnerForTest(); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("re-reading a settled receipt returned %v, want os.ErrNotExist", err)
 	}
 	if left, err := os.ReadDir(dir); err != nil || len(left) != 0 {
@@ -262,4 +262,22 @@ func TestOwnerBusyWithUnreadableLock(t *testing.T) {
 	if !ownerBusy(dir, id) {
 		t.Fatal("could not inspect the lock, but the owner was reported as inactive")
 	}
+}
+
+func readReceiptForTest(dir, id string) (Intent, error) {
+	root, err := OpenExistingIntentsRoot(dir)
+	if err != nil {
+		return Intent{}, err
+	}
+	defer root.Close()
+	return readReceiptInRoot(root, dir, id+".json", id)
+}
+
+func (in Intent) snapshotOwnerForTest() (Intent, error) {
+	root, err := OpenExistingIntentsRoot(in.Dir)
+	if err != nil {
+		return Intent{}, err
+	}
+	defer root.Close()
+	return in.snapshotOwnerInRoot(root, in.ID+".json")
 }

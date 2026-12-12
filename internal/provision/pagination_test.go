@@ -431,3 +431,121 @@ func TestUnpagedComputeCatalogRequiresAllRows(t *testing.T) {
 		})
 	}
 }
+
+func TestD119_ListNATGatewaysRequiresEnvelopeAndCompletePagination(t *testing.T) {
+	bare100 := make([]map[string]any, listPageSize)
+	for i := range bare100 {
+		bare100[i] = map[string]any{"id": fmt.Sprintf("gw-%03d", i), "name": fmt.Sprintf("other-%03d", i), "nat_type": NATTypePublicSNAT}
+	}
+	bare100Body, err := json.Marshal(bare100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"bare empty array", `[]`},
+		{"bare 100-item array", string(bare100Body)},
+		{"missing total", `{"items":[]}`},
+		{"http 200 error message", `{"message":"catalog temporarily unavailable"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, tc.body)
+			})
+			defer srv.Close()
+			rows, err := adapter.ListNATGateways(t.Context(), "p")
+			if rows != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+				t.Fatalf("D119: ListNATGateways accepted unproven shape %s: rows=%d err=%v", tc.name, len(rows), err)
+			}
+		})
+	}
+
+	t.Run("mixed_envelope", func(t *testing.T) {
+		firstPage := map[string]any{"items": bare100, "total": listPageSize + 1}
+		firstPageBody, err := json.Marshal(firstPage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		secondItem := map[string]any{
+			"id":       fmt.Sprintf("gw-%03d", listPageSize),
+			"name":     fmt.Sprintf("other-%03d", listPageSize),
+			"nat_type": NATTypePublicSNAT,
+		}
+		secondItemJSON, err := json.Marshal(secondItem)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Run("valid_two_pages_without_error", func(t *testing.T) {
+			secondValidBody := fmt.Sprintf(`{"items":[%s],"total":%d}`, secondItemJSON, listPageSize+1)
+			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("offset") == "" {
+					w.Write(firstPageBody)
+					return
+				}
+				io.WriteString(w, secondValidBody)
+			})
+			defer srv.Close()
+			rows, err := adapter.ListNATGateways(t.Context(), "p")
+			if err != nil || len(rows) != listPageSize+1 {
+				t.Fatalf("D119: ListNATGateways rejected valid 2-page response: rows=%d err=%v", len(rows), err)
+			}
+		})
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"error_object", `{"items":[],"total":0,"error":{"code":14,"message":"catalog unavailable"}}`},
+			{"errors_array", `{"items":[],"total":0,"errors":["backend unavailable"]}`},
+			{"message_string", `{"items":[],"total":0,"message":"temporary failure"}`},
+			{"detail_string", `{"items":[],"total":0,"detail":"gateway backend error"}`},
+			{"details_array", `{"items":[],"total":0,"details":[{"reason":"OVERLOADED"}]}`},
+			{"code_number", `{"items":[],"total":0,"code":503}`},
+		} {
+			t.Run("first_page/"+tc.name, func(t *testing.T) {
+				srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+					io.WriteString(w, tc.body)
+				})
+				defer srv.Close()
+				rows, err := adapter.ListNATGateways(t.Context(), "p")
+				if rows != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Fatalf("D119: ListNATGateways accepted mixed error envelope on page 1 (%s): rows=%d err=%v", tc.name, len(rows), err)
+				}
+			})
+			t.Run("second_page/"+tc.name, func(t *testing.T) {
+				// Return the complete 101st unique item alongside the error field so
+				// completeness checks pass and only page-error rejection catches it.
+				secondBody := strings.Replace(tc.body, `"items":[]`, fmt.Sprintf(`"items":[%s]`, secondItemJSON), 1)
+				secondBody = strings.Replace(secondBody, `"total":0`, fmt.Sprintf(`"total":%d`, listPageSize+1), 1)
+				srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Query().Get("offset") == "" {
+						w.Write(firstPageBody)
+						return
+					}
+					io.WriteString(w, secondBody)
+				})
+				defer srv.Close()
+				rows, err := adapter.ListNATGateways(t.Context(), "p")
+				if rows != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Fatalf("D119: ListNATGateways accepted mixed error envelope on page 2 (%s): rows=%d err=%v", tc.name, len(rows), err)
+				}
+			})
+		}
+		t.Run("valid_empty_envelope", func(t *testing.T) {
+			for _, body := range []string{
+				`{"items":[],"total":0}`,
+				`{"items":[],"total":0,"error":null,"errors":[],"message":"","detail":"","details":{},"code":0}`,
+			} {
+				srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+					io.WriteString(w, body)
+				})
+				rows, err := adapter.ListNATGateways(t.Context(), "p")
+				srv.Close()
+				if err != nil || len(rows) != 0 {
+					t.Fatalf("D119: ListNATGateways rejected valid empty envelope %s: rows=%d err=%v", body, len(rows), err)
+				}
+			}
+		})
+	})
+}

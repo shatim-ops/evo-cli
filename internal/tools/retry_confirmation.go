@@ -32,32 +32,88 @@ type retryDecisions struct {
 type retryDecision struct {
 	token   string
 	expires time.Time
+	inUse   bool
+}
+
+func (d *retryDecisions) pruneLocked(now time.Time) {
+	for key, old := range d.pending {
+		if !old.inUse && !old.expires.After(now) {
+			delete(d.pending, key)
+		}
+	}
 }
 
 func (d *retryDecisions) decide(binding [32]byte, token string) (string, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := clock.Now()
-	for key, old := range d.pending {
-		if !old.expires.After(now) {
-			delete(d.pending, key)
-		}
-	}
+	d.pruneLocked(now)
 	if old, ok := d.pending[binding]; ok {
-		if old.token == token {
+		if !old.inUse && old.token == token {
 			delete(d.pending, binding)
 			return "", true
 		}
 		return old.token, false
 	}
+	return d.issueLocked(binding, now), false
+}
+
+// claim reserves an existing unexpired decision until the write is durably
+// marked (commit) or the attempt aborts before sending (unclaim).
+func (d *retryDecisions) claim(binding [32]byte, token string) bool {
+	if token == "" {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := clock.Now()
+	d.pruneLocked(now)
+	old, ok := d.pending[binding]
+	if !ok || old.inUse || old.token != token {
+		return false
+	}
+	old.inUse = true
+	d.pending[binding] = old
+	return true
+}
+
+func (d *retryDecisions) commit(binding [32]byte, token string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if old, ok := d.pending[binding]; ok && old.token == token {
+		delete(d.pending, binding)
+	}
+}
+
+func (d *retryDecisions) unclaim(binding [32]byte, token string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if old, ok := d.pending[binding]; ok && old.token == token && old.inUse {
+		old.inUse = false
+		d.pending[binding] = old
+	}
+}
+
+func (d *retryDecisions) issue(binding [32]byte) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := clock.Now()
+	d.pruneLocked(now)
+	if old, ok := d.pending[binding]; ok && !old.inUse {
+		return old.token
+	}
+	return d.issueLocked(binding, now)
+}
+
+func (d *retryDecisions) issueLocked(binding [32]byte, now time.Time) string {
 	if d.pending == nil {
 		d.pending = make(map[[32]byte]retryDecision)
 	}
 	var nonce [16]byte
 	rand.Read(nonce[:])
 	fresh := hex.EncodeToString(nonce[:])
-	d.pending[binding] = retryDecision{fresh, now.Add(30 * time.Minute)}
-	return fresh, false
+	d.pending[binding] = retryDecision{token: fresh, expires: now.Add(30 * time.Minute)}
+	return fresh
 }
 
 func safeRetryStop(going bool) string {
@@ -161,10 +217,15 @@ func (r *Registry) retryByID(ctx context.Context, t Tool, args map[string]any, t
 	return toJSON(out), true
 }
 
+func retryDecisionBinding(project, fingerprint, tool, name, target string, canon []byte, sources []string) [32]byte {
+	sorted := slices.Clone(sources)
+	sort.Strings(sorted)
+	data, _ := json.Marshal([]any{project, fingerprint, tool, name, target, canon, sorted})
+	return sha256.Sum256(data)
+}
+
 func (r *Registry) retryDecision(project, fingerprint, tool, name, target string, canon []byte, sources []string, token string) (string, bool) {
-	sort.Strings(sources)
-	data, _ := json.Marshal([]any{project, fingerprint, tool, name, target, canon, sources})
-	return r.retries.decide(sha256.Sum256(data), token)
+	return r.retries.decide(retryDecisionBinding(project, fingerprint, tool, name, target, canon, sources), token)
 }
 
 func declareRetryConfirmation(t Tool) {

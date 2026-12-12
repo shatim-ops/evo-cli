@@ -503,11 +503,38 @@ func (s *Registry) diagnosticError(err error) error {
 
 func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine *engine.Engine, activeProject string) []DoctorCheck {
 	var checks []DoctorCheck
-	pending := s.pendingIntents(root)
-	vmIDs := s.doctorVMIDs(pending)
 	pendingCheck := func(status, detail string) DoctorCheck {
 		return DoctorCheck{Name: "pending operation", Status: status, Detail: detail, Untrusted: []string{"detail"}}
 	}
+	var pending []intent.Intent
+	badDirs := map[string]bool{}
+	for _, dir := range intent.Dirs(root) {
+		recs, err := intent.PendingForChecked(dir, s.admitRecordProject)
+		if err != nil {
+			if errors.Is(err, intent.ErrCleanupPending) {
+				detail := i18n.T("could not remove an abandoned unsent operation record; check state directory permissions and run doctor again",
+					"не удалось удалить брошенную неотправленную запись операции; проверьте права доступа к каталогу состояния и повторите doctor")
+				if !s.projectBound {
+					detail = i18n.Tf("could not remove an abandoned unsent operation record in %s (%s); check state directory permissions and run doctor again",
+						"не удалось удалить брошенную неотправленную запись операции в %s (%s); проверьте права доступа к каталогу состояния и повторите doctor", quoteCloud(dir), quoteCloud(err.Error()))
+				}
+				checks = append(checks, pendingCheck(CheckWarn, detail))
+				pending = append(pending, recs...)
+				continue
+			}
+			badDirs[dir] = true
+			detail := i18n.T("could not inspect pending operations: state directory boundary check failed",
+				"не удалось проверить незавершённые операции: каталог состояния не прошёл проверку границ")
+			if !s.projectBound {
+				detail = i18n.Tf("could not inspect pending operations in %s: state directory boundary check failed",
+					"не удалось проверить незавершённые операции в %s: каталог состояния не прошёл проверку границ", quoteCloud(dir))
+			}
+			checks = append(checks, pendingCheck(CheckWarn, detail))
+			continue
+		}
+		pending = append(pending, recs...)
+	}
+	vmIDs := s.doctorVMIDs(pending)
 	manuallyClosed := 0
 	for _, in := range pending {
 		eng := defaultEngine
@@ -534,10 +561,17 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 				"не удалось проверить ID ВМ по журналу; запись остаётся открытой")))
 			continue
 		}
-		found, settled, id := s.checkPending(ctx, in, eng, recordedID)
+		found, settled, id, row := s.checkPending(ctx, in, eng, recordedID)
 		if settled {
+			if !s.settleObservedIntent(in, id, row, eng) {
+				detail := s.pendingNote(in, eng)
+				if found != "" {
+					detail += "; " + found
+				}
+				checks = append(checks, pendingCheck(CheckWarn, detail))
+				continue
+			}
 			found += s.pendingAccessHint(in, eng)
-			intent.Close(in, settledOutcome(in, id))
 			checks = append(checks, pendingCheck(CheckOK, found))
 			continue
 		}
@@ -576,6 +610,9 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		return append(checks, DoctorCheck{Name: "local journal", Status: CheckSkip, Detail: i18n.T("Ask the operator to inspect shared journal files on the server.", "Попросите оператора проверить общие файлы журнала на сервере.")})
 	}
 	for _, dir := range intent.Dirs(root) {
+		if badDirs[dir] {
+			continue
+		}
 		for _, path := range intent.Foreign(dir) {
 			checks = append(checks, DoctorCheck{Name: "foreign intent record", Status: CheckWarn,
 				Detail: i18n.Tf("%s is not a record evo wrote: evo neither reads nor removes it — check where it came from (a cloned repository may bring it) and delete it yourself",

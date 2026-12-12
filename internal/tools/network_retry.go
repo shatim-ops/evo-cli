@@ -6,18 +6,33 @@ package tools
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
+
+// networkVisibilityWindow is the conservative minimum wait after an
+// interrupted network create before an empty list read may issue a one-use
+// retry confirmation, pending live platform measurements.
+const networkVisibilityWindow = 60 * time.Second
 
 func networkCreate(tool string) bool {
 	return tool == "dns_record_create" || tool == "vpc_route_create" || tool == "snat_create"
@@ -52,7 +67,14 @@ func observedVPCRoute(ctx context.Context, r *Registry, in intent.Intent) (map[s
 	rows := networkListRows(ctx, r, in.Tool, map[string]any{"vpc_id": parent})
 	var match map[string]any
 	for _, row := range rows {
-		if stringArg(row, "subnet") != in.Name || statusGone(madeState(row)) {
+		subnet := stringArg(row, "subnet")
+		if statusGone(madeState(row)) {
+			continue
+		}
+		if subnet == "" {
+			return nil, false
+		}
+		if subnet != in.Name {
 			continue
 		}
 		id := stringArg(row, "id")
@@ -82,10 +104,13 @@ func observedGateway(ctx context.Context, r *Registry, in intent.Intent) (map[st
 
 // Older records can omit the DNS record type, route destination or gateway
 // zone. They can block a new send but cannot prove that the resource exists.
+// For SNAT, an old receipt without a zone still guards its own name without
+// blocking unrelated gateways in explicit zones.
 func networkTargetsOverlap(tool, name, target, oldName, oldTarget string) bool {
+	target = canonicalNetworkTarget(target)
 	oldTarget = canonicalNetworkTarget(oldTarget)
 	if tool == "snat_create" {
-		return name == oldName || target == oldTarget || oldTarget == "" || target == ""
+		return (name != "" && name == oldName) || (target != "" && oldTarget != "" && target == oldTarget)
 	}
 	if target != oldTarget {
 		return false
@@ -96,6 +121,247 @@ func networkTargetsOverlap(tool, name, target, oldName, oldTarget string) bool {
 		return true
 	}
 	return name == oldName || oldName == ""
+}
+
+// settleObservedIntent persists durable gateway readiness evidence before
+// closing an observed intent. Used by both direct retry reconciliation and
+// doctor diagnostics so a closed SNAT intent never loses paid-retry protection.
+func (r *Registry) settleObservedIntent(in intent.Intent, id string, row map[string]any, eng *engine.Engine) bool {
+	if in.Tool == "snat_create" {
+		project := projectscope.Canonical(in.ProjectID)
+		if project == "" {
+			return false
+		}
+		if eng != nil && eng.Config.ProjectID != "" && project != projectscope.Canonical(eng.Config.ProjectID) {
+			return false
+		}
+		mc := networkReceipt(in)
+		mc.ProjectID = project
+		if mc.Key == nil && eng != nil {
+			mc.Key = eng.Maker()
+		}
+		if mc.KeyFingerprint == "" && eng != nil {
+			mc.KeyFingerprint = makerFingerprint(eng)
+		}
+		if mc.StartedAt.IsZero() {
+			mc.StartedAt = clock.Now()
+		}
+		if !r.recordGatewayReady(mc, row, eng) {
+			return false
+		}
+	}
+	return intent.Close(in, settledOutcome(in, id)) == nil
+}
+
+func (r *Registry) observeNetwork(ctx context.Context, in intent.Intent, active string) (id string, row map[string]any, complete bool) {
+	if in.ProjectID != "" && active != "" && projectscope.Canonical(in.ProjectID) != projectscope.Canonical(active) {
+		return "", nil, false
+	}
+	observe := everySendIsAChange[in.Tool].observe
+	if observe == nil {
+		return "", nil, false
+	}
+	if active != "" {
+		ctx = withCallProject(ctx, active)
+	}
+	row, complete = observe(pager.WithStrictEmpty(ctx), r, in)
+	if !complete {
+		return "", nil, false
+	}
+	id = stringArg(row, "id")
+	if row != nil && id == "" {
+		return "", nil, false
+	}
+	if in.AcceptedID != "" && id != "" && id != in.AcceptedID {
+		return "", nil, false
+	}
+	return id, row, true
+}
+
+func visibilityAnchor(in intent.Intent) time.Time {
+	var anchor time.Time
+	if in.Ended && !in.EndedAt.IsZero() {
+		anchor = in.EndedAt
+	}
+	if in.ObservedAt.After(anchor) {
+		anchor = in.ObservedAt
+	}
+	if anchor.IsZero() {
+		// Without a trustworthy completion timestamp (EndedAt) or a durable
+		// post-termination observation (ObservedAt), never fall back to an
+		// old StartedAt/SentAt — start a full visibility window from the first
+		// safe observation.
+		return time.Time{}
+	}
+	if in.SentAt.After(anchor) {
+		anchor = in.SentAt
+	}
+	if in.StartedAt.After(anchor) {
+		anchor = in.StartedAt
+	}
+	return anchor
+}
+
+type legacyVisibilityObservation struct {
+	Scope      string    `json:"scope"`
+	ObservedAt time.Time `json:"observed_at"`
+}
+
+// openVisibilityDir opens <state>/intents/visibility confined to the state
+// directory and rejects symlinks or reparse points on the data, intents, or
+// visibility directory components (R-67).
+func openVisibilityDir(intentsDir string) (*os.Root, error) {
+	intentsRoot, err := intent.OpenIntentsRoot(intentsDir)
+	if err != nil {
+		return nil, err
+	}
+	defer intentsRoot.Close()
+	const visName = "visibility"
+	return intent.OpenPrivateSubdir(intentsRoot, filepath.Join(filepath.Clean(intentsDir), visName), visName)
+}
+
+func writeFileAtomicInRoot(dir *os.Root, name string, data []byte) error {
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	tmpName := "." + name + "." + hex.EncodeToString(suffix[:]) + ".tmp"
+	f, err := dir.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer dir.Remove(tmpName)
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return config.YieldingToReaders(func() error {
+		return dir.Rename(tmpName, name)
+	})
+}
+
+// ensureLegacyVisibilityAnchor persists the first post-termination observation
+// of a projectless historical receipt inside a scoped file under intents/visibility
+// so the original receipt remains byte-for-byte untouched while the visibility
+// window still progresses across process restarts.
+func (g *networkReservation) ensureLegacyVisibilityAnchor(in intent.Intent, fingerprint string, now time.Time) (time.Time, error) {
+	if anchor := visibilityAnchor(in); !anchor.IsZero() {
+		return anchor, nil
+	}
+	if len(g.dirs) == 0 || g.dirs[0] == "" {
+		return time.Time{}, os.ErrInvalid
+	}
+	var serviceAccount string
+	if g.engine != nil && g.engine.Maker() != nil {
+		serviceAccount = g.engine.Maker().ServiceAccountID
+	}
+	scopeBytes, err := json.Marshal([]string{
+		g.project,
+		serviceAccount,
+		fingerprint,
+		g.tool,
+		canonicalNetworkTarget(g.target),
+		filepath.Clean(in.Dir),
+		in.ID,
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	sum := sha256.Sum256(scopeBytes)
+	scopeHex := hex.EncodeToString(sum[:])
+	visRoot, err := openVisibilityDir(g.dirs[0])
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer visRoot.Close()
+	fileName := scopeHex[:24] + ".json"
+	info, err := visRoot.Lstat(fileName)
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return time.Time{}, &os.PathError{Op: "open", Path: fileName, Err: os.ErrInvalid}
+		}
+		data, readErr := visRoot.ReadFile(fileName)
+		if readErr != nil {
+			return time.Time{}, readErr
+		}
+		var obs legacyVisibilityObservation
+		if json.Unmarshal(data, &obs) == nil && obs.Scope == scopeHex && !obs.ObservedAt.IsZero() {
+			in.ObservedAt = obs.ObservedAt
+			return visibilityAnchor(in), nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return time.Time{}, err
+	}
+	data, err := json.Marshal(legacyVisibilityObservation{Scope: scopeHex, ObservedAt: now})
+	if err != nil {
+		return time.Time{}, err
+	}
+	if err := writeFileAtomicInRoot(visRoot, fileName, data); err != nil {
+		return time.Time{}, err
+	}
+	in.ObservedAt = now
+	return visibilityAnchor(in), nil
+}
+
+func networkVisibilityStorageError(err error) string {
+	return errResult(clierrors.Wrap(clierrors.CodeConfigInvalid,
+		i18n.T("Could not record local state for an earlier network request.",
+			"Не удалось сохранить локальное состояние для предыдущего сетевого запроса."),
+		i18n.T("Check access to the state directory before retrying.",
+			"Проверьте доступ к каталогу состояния перед повтором."), err))
+}
+
+func networkVisibilityWaitAt(anchor, now time.Time) int {
+	if anchor.IsZero() {
+		return int((networkVisibilityWindow + time.Second - 1) / time.Second)
+	}
+	elapsed := now.Sub(anchor)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	if elapsed >= networkVisibilityWindow {
+		return 0
+	}
+	remaining := networkVisibilityWindow - elapsed
+	seconds := int((remaining + time.Second - 1) / time.Second)
+	if seconds < 1 {
+		return 1
+	}
+	return seconds
+}
+
+func networkVisibilityWaitAnswer(read string, waitSeconds int) string {
+	return toJSON(map[string]any{
+		"status": "confirmation_required",
+		"reason": clierrors.CodeConfirmationRequired,
+		"message": i18n.Tf(
+			"An earlier request may have been accepted and its result may not be listed yet. The cloud visibility window has not elapsed yet: wait %d s and check %s before requesting a new confirmation.",
+			"Предыдущий запрос мог быть принят, а ресурс мог ещё не появиться в списке. Окно видимости облака ещё не истекло: подождите %d с и перепроверьте %s перед новым запросом согласия.",
+			waitSeconds, read,
+		),
+		"interrupted": map[string]any{
+			"read_tool":    read,
+			"wait_seconds": waitSeconds,
+		},
+	})
+}
+
+func networkListUnverifiedAnswer(read string) string {
+	return toJSON(map[string]any{
+		"status": "confirmation_required",
+		"reason": clierrors.CodeConfirmationRequired,
+		"message": i18n.Tf(
+			"An earlier request may have been accepted, and the resource list could not be read completely to verify that it is absent. Check %s when it is available before requesting a new confirmation.",
+			"Предыдущий запрос мог быть принят, но не удалось полностью прочитать список ресурсов и убедиться в отсутствии ресурса. Проверьте %s, когда список станет доступен, перед новым запросом согласия.",
+			read,
+		),
+		"interrupted": map[string]any{
+			"read_tool": read,
+		},
+	})
 }
 
 func canonicalNetworkTarget(target string) string {
@@ -113,6 +379,39 @@ type networkReservation struct {
 	engine                      *engine.Engine
 	sources                     []intent.Intent
 	receipts                    []string
+	retries                     *retryDecisions
+	claimedBinding              [32]byte
+	claimedToken                string
+}
+
+// verifyNetworkStateBoundary rejects symlinks, reparse points, or non-directory
+// entries on existing dataDir, intents, or visibility components before
+// LockCreate creates any create-*.lock file inside intents.
+func verifyNetworkStateBoundary(intentsDir string) error {
+	intentsRoot, err := intent.OpenExistingIntentsRoot(intentsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer intentsRoot.Close()
+	const visName = "visibility"
+	info, err := intentsRoot.Lstat(visName)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode().Type() != fs.ModeDir {
+		return &os.PathError{Op: "open", Path: filepath.Join(filepath.Clean(intentsDir), visName), Err: os.ErrInvalid}
+	}
+	visRoot, err := intentsRoot.OpenRoot(visName)
+	if err != nil {
+		return err
+	}
+	return visRoot.Close()
 }
 
 func (r *Registry) reserveNetwork(ctx context.Context, tool string, args map[string]any) (*networkReservation, error) {
@@ -132,9 +431,15 @@ func (r *Registry) reserveNetwork(ctx context.Context, tool string, args map[str
 		return nil, errNoStateDir()
 	}
 	project := projectscope.Canonical(eng.Config.ProjectID)
+	intentsDir := intent.Dir(root)
+	if err := verifyNetworkStateBoundary(intentsDir); err != nil {
+		return nil, clierrors.Wrap(clierrors.CodeConfigInvalid,
+			i18n.T("Could not lock the state directory for this creation.", "Не удалось заблокировать каталог состояния для создания ресурса."),
+			i18n.T("Check access to the state directory before retrying.", "Проверьте доступ к каталогу состояния перед повтором."), err)
+	}
 	// A gateway occupies both a name and a zone. Even renamed retries
 	// share the project's lock through the durable sent mark.
-	lock, err := intent.LockCreate(ctx, intent.Dir(root), networkLockScope(tool, project, target))
+	lock, err := intent.LockCreate(ctx, intentsDir, networkLockScope(tool, project, target))
 	if err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeConfigInvalid,
 			i18n.T("Could not lock the state directory for this creation.", "Не удалось заблокировать каталог состояния для создания ресурса."),
@@ -153,6 +458,10 @@ func networkLockScope(tool, project, target string) string {
 }
 
 func (g *networkReservation) release() {
+	if g.retries != nil && g.claimedToken != "" {
+		g.retries.unclaim(g.claimedBinding, g.claimedToken)
+		g.claimedToken = ""
+	}
 	if g.lock != nil {
 		g.lock.Close()
 		g.lock = nil
@@ -162,6 +471,10 @@ func (g *networkReservation) release() {
 // A fresh decision replaces earlier sends only when its own durable sent
 // mark exists. A refused plan, failed mark or process exit preserves them.
 func (g *networkReservation) sent() {
+	if g.retries != nil && g.claimedToken != "" {
+		g.retries.commit(g.claimedBinding, g.claimedToken)
+		g.claimedToken = ""
+	}
 	for _, in := range g.sources {
 		intent.Close(in, history.Outcome{Result: history.Unknown})
 	}
@@ -179,11 +492,15 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 	proven, byID := targetOfCall(ctx, g.tool)
 	var ids []string
 	var observed, exactID string
+	var waitSeconds int
+	var unverified bool
 	for _, dir := range g.dirs {
 		// Projectless receipts are consulted locally only for the parent ID
-		// supplied by this call. They never supply arguments for a cloud read.
+		// supplied by this call, and for SNAT whose availability zone is a
+		// shared catalogue rather than a project-owned target. They never
+		// supply arguments for a cloud read.
 		records, err := intent.ReadRecords(dir, func(p string) bool {
-			return projectscope.Canonical(p) == g.project || p == "" && (!r.projectBound || byID && proven.matches(g.target))
+			return projectscope.Canonical(p) == g.project || p == "" && (!r.projectBound || g.tool == "snat_create" || byID && proven.matches(g.target))
 		})
 		if err != nil {
 			return errResult(clierrors.Wrap(clierrors.CodeConfigInvalid,
@@ -208,6 +525,9 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 			if active || in.Held {
 				return safeRetryStop(true)
 			}
+			if r.projectBound && g.tool == "snat_create" && legacy {
+				return safeRetryStop(false)
+			}
 			full := in.Target != "" && in.Name != "" && (g.tool != "dns_record_create" || strings.Contains(in.Name, "\x00"))
 			if !full && !in.SameCall(canon) {
 				return safeRetryStop(false)
@@ -217,29 +537,85 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 				!slices.Equal(in.Parties, r.partiesOf(ctx, g.tool, args))) {
 				return safeRetryStop(false)
 			}
-			ids = append(ids, in.Dir+"\x00"+in.ID)
 			if legacy {
+				ids = append(ids, in.Dir+"\x00"+in.ID)
+				readStarted := clock.Now()
+				anchor, err := g.ensureLegacyVisibilityAnchor(in, fingerprint, readStarted)
+				if err != nil {
+					return networkVisibilityStorageError(err)
+				}
+				// Read strictly using the verified scope of this call; never supply
+				// cloud read arguments from a projectless historical receipt.
+				probe := intent.Intent{Tool: g.tool, Name: g.name, Target: g.target, ProjectID: g.project}
+				id, _, complete := r.observeNetwork(ctx, probe, g.project)
+				if id != "" {
+					observed = id
+					exactID = id
+					continue
+				}
+				if !complete {
+					unverified = true
+				}
+				waitSeconds = max(waitSeconds, networkVisibilityWaitAt(anchor, readStarted))
 				continue
 			}
+			var readStarted time.Time
+			var anchor time.Time
+			if in.AcceptedID == "" && in.AcceptedOperation == "" {
+				readStarted = clock.Now()
+				anchor = visibilityAnchor(in)
+				if anchor.IsZero() {
+					updated, err := intent.MarkObserved(in, readStarted)
+					if errors.Is(err, config.ErrLocked) {
+						return safeRetryStop(true)
+					}
+					if errors.Is(err, os.ErrNotExist) {
+						continue
+					}
+					if err != nil {
+						return networkVisibilityStorageError(err)
+					}
+					in = updated
+					in.Target = canonicalNetworkTarget(in.Target)
+					if in.Held {
+						return safeRetryStop(true)
+					}
+					full = in.Target != "" && in.Name != "" && (g.tool != "dns_record_create" || strings.Contains(in.Name, "\x00"))
+					anchor = visibilityAnchor(in)
+				}
+			}
+			ids = append(ids, in.Dir+"\x00"+in.ID)
 			if !full {
 				in.Name, in.Target = g.name, g.target
 			}
 			var id string
+			var row map[string]any
 			if in.AcceptedID != "" || in.AcceptedOperation != "" {
 				mc := networkReceipt(in)
-				progress, row := r.acceptedNetworkStop(ctx, args, mc, g.engine, false, nil)
+				var progress string
+				var absent bool
+				progress, row, absent = r.acceptedNetworkStop(ctx, args, mc, g.engine, false, nil)
 				if progress != "" {
 					return progress
 				}
 				id = stringArg(row, "id")
-				if id != "" && in.Tool == "snat_create" && !r.recordGatewayReady(mc, row, g.engine) {
-					return g.observedAnswer(id, in.Name == g.name && in.Target == g.target)
+				if id == "" && !absent {
+					unverified = true
 				}
 			} else {
-				_, _, id = r.checkByList(ctx, in, g.project)
+				var complete bool
+				id, row, complete = r.observeNetwork(ctx, in, g.project)
+				if id == "" {
+					if !complete {
+						unverified = true
+					}
+					waitSeconds = max(waitSeconds, networkVisibilityWaitAt(anchor, readStarted))
+				}
 			}
 			if id != "" {
-				intent.Close(in, settledOutcome(in, id))
+				if !r.settleObservedIntent(in, id, row, g.engine) {
+					return g.observedAnswer(id, in.Name == g.name && in.Target == g.target)
+				}
 				forgetPending(ctx)
 				observed = id
 				if in.Name == g.name && in.Target == g.target {
@@ -253,9 +629,12 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 	if observed != "" {
 		return g.observedAnswer(firstNonEmptyStr(exactID, observed), exactID != "")
 	}
-	answer, receipts := g.reviewMade(ctx, r, args)
+	answer, receipts, madeUnverified := g.reviewMade(ctx, r, args)
 	if answer != "" {
 		return answer
+	}
+	if madeUnverified {
+		unverified = true
 	}
 	ids = append(ids, receipts...)
 	if len(ids) == 0 {
@@ -264,18 +643,32 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 		}
 		return ""
 	}
-	if !confirmed {
-		token = ""
+	read := everySendIsAChange[g.tool].read
+	if waitSeconds > 0 {
+		return networkVisibilityWaitAnswer(read, waitSeconds)
 	}
-	fresh, authorized := r.retryDecision(g.project, fingerprint, g.tool, g.name, g.target, canon, ids, token)
-	if authorized {
+	if unverified {
+		return networkListUnverifiedAnswer(read)
+	}
+	binding := retryDecisionBinding(g.project, fingerprint, g.tool, g.name, g.target, canon, ids)
+	if confirmed && token != "" && r.retries.claim(binding, token) {
+		g.retries = &r.retries
+		g.claimedBinding = binding
+		g.claimedToken = token
 		return ""
 	}
-	out := map[string]any{"status": "confirmation_required"}
-	if text, _ := preview(ctx, withoutConsent(args)); answerStatus(text) == "confirmation_required" {
-		_ = json.Unmarshal([]byte(text), &out)
+	text, _ := preview(ctx, withoutConsent(args))
+	if answerStatus(text) != "confirmation_required" {
+		return text
 	}
-	read := everySendIsAChange[g.tool].read
+	out := map[string]any{}
+	if json.Unmarshal([]byte(text), &out) != nil || out == nil {
+		return text
+	}
+	if out["preview"] == nil && out["will_create"] == nil {
+		return text
+	}
+	fresh := r.retries.issue(binding)
 	warning := i18n.Tf("The request may have been accepted and its result may not be listed yet. An empty list immediately after an interruption does not prove that the cloud rejected the request. Check %s. Never pass retry_confirmation without the person's new explicit approval for a second send.", "Запрос мог быть принят, а ресурс мог ещё не появиться в списке. Пустой список сразу после обрыва не доказывает, что облако отклонило запрос. Проверьте %s. Передавайте retry_confirmation только с новым явным согласием человека на повторную отправку.", read)
 	if !everySendIsAChange[g.tool].notBilled {
 		warning += i18n.T(" A second resource may be billed.", " Второй ресурс может быть платным.")

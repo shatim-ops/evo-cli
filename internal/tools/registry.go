@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -386,7 +387,11 @@ func markSent(ctx context.Context, parties func() []string) (marked bool, err er
 	if parties != nil {
 		c.open.Parties = parties()
 	}
+	if c.open.SentAt.IsZero() {
+		c.open.SentAt = clock.Now()
+	}
 	if err := intent.MarkSent(c.open); err != nil {
+		c.open.SentAt = time.Time{}
 		return false, err
 	}
 	c.open.Sent = true

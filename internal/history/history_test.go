@@ -256,3 +256,42 @@ func TestLive_ALaterLineOpensWhatNotFoundClosed(t *testing.T) {
 		t.Errorf("found again after not_found: live %+v; want the later line", live)
 	}
 }
+
+func TestLive_DeduplicatesRepeatedTerminalLinesForSameIntent(t *testing.T) {
+	lines := []Line{
+		{Format: Format, Time: "2026-11-17T12:00:01Z", Tool: "snat_create", ProjectID: "p1", Kind: "nat_gateway", ResourceID: "gw-1", Outcome: Found, IntentID: "1000000000000001"},
+		{Format: Format, Time: "2026-11-17T12:00:02Z", Tool: "snat_create", ProjectID: "p1", Kind: "nat_gateway", ResourceID: "gw-1", Outcome: Found, IntentID: "1000000000000001"},
+		{Format: Format, Time: "2026-11-17T12:00:03Z", Tool: "snat_create", ProjectID: "p1", Kind: "nat_gateway", ResourceID: "gw-1", Outcome: Found, IntentID: "1000000000000001"},
+	}
+	for _, tc := range []struct {
+		name string
+		fn   func([]Line) []Line
+	}{
+		{"Live", Live},
+		{"LiveByProject", LiveByProject},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.fn(lines)
+			if len(got) != 1 {
+				t.Fatalf("%s returned %d live entries, want 1: %+v", tc.name, len(got), got)
+			}
+			if got[0].Time != "2026-11-17T12:00:03Z" || got[0].IntentID != "1000000000000001" || got[0].ResourceID != "gw-1" {
+				t.Fatalf("%s returned unexpected live line: %+v", tc.name, got[0])
+			}
+		})
+	}
+	// A subsequent delete must still close the deduplicated entry cleanly.
+	withDelete := append(append([]Line(nil), lines...), Line{
+		Format: Format, Time: "2026-11-17T12:00:04Z", Tool: "snat_delete", ProjectID: "p1", Kind: "nat_gateway", ResourceID: "gw-1", Outcome: Deleted, IntentID: "1000000000000002",
+	})
+	if got := Live(withDelete); len(got) != 0 {
+		t.Fatalf("Live after delete returned %d entries, want 0: %+v", len(got), got)
+	}
+	// A distinct intent finding the same resource stays a distinct live line.
+	withOtherIntent := append(append([]Line(nil), lines...), Line{
+		Format: Format, Time: "2026-11-17T12:00:04Z", Tool: "snat_create", ProjectID: "p1", Kind: "nat_gateway", ResourceID: "gw-1", Outcome: Found, IntentID: "1000000000000003",
+	})
+	if got := Live(withOtherIntent); len(got) != 2 {
+		t.Fatalf("Live with distinct intents returned %d entries, want 2: %+v", len(got), got)
+	}
+}

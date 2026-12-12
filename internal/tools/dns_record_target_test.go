@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/intent"
@@ -292,6 +293,39 @@ func TestDNSRecordRetryAcrossProcesses(t *testing.T) {
 			}
 			if got := run(strings.ToUpper(east), "www", "A", 300, ""); got["reason"] != "API_ERROR" {
 				t.Fatalf("lost response: %v", got)
+			}
+			// Before the visibility window elapses, no retry_confirmation is issued.
+			early := run(east, "WWW.east.example.", "a", 60, "AAAA")
+			earlyCut, _ := early["interrupted"].(map[string]any)
+			if early["status"] != "confirmation_required" || early["reason"] != "CONFIRMATION_REQUIRED" || stringArg(earlyCut, "retry_confirmation") != "" || earlyCut["wait_seconds"] == nil {
+				t.Fatalf("within visibility window: %v", early)
+			}
+			// Age the pending intent past the visibility window across processes.
+			for _, in := range intent.Pending(intent.Dir(root)) {
+				path := filepath.Join(in.Dir, in.ID+".json")
+				b, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var rec intent.Intent
+				if err := json.Unmarshal(b, &rec); err != nil {
+					t.Fatal(err)
+				}
+				shift := -networkVisibilityWindow - time.Second
+				rec.StartedAt = rec.StartedAt.Add(shift)
+				if !rec.SentAt.IsZero() {
+					rec.SentAt = rec.SentAt.Add(shift)
+				}
+				if !rec.EndedAt.IsZero() {
+					rec.EndedAt = rec.EndedAt.Add(shift)
+				}
+				updated, err := json.MarshalIndent(rec, "", "  ")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, updated, 0600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			for _, name := range []string{"WWW.east.example.", "WwW"} {
 				got := run(east, name, "a", 60, "AAAA")

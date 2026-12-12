@@ -12,7 +12,9 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
@@ -89,5 +91,82 @@ func TestNetworkCreateStopsWithoutAnActionableRetry(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestD119_CLIVisibilityWaitShowsReadCommand(t *testing.T) {
+	w, fake := withJSONWorld(t)
+	eng, err := toolEngine(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fingerprint := fmt.Sprintf("%x", sha256.Sum256([]byte(eng.Config.KeyID)))
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	oldNow := clock.Now
+	clock.Now = func() time.Time { return now }
+	t.Cleanup(func() { clock.Now = oldNow })
+	oldTTY, oldIn := confirm.StdinIsTTY, confirm.Stdin
+	t.Cleanup(func() { confirm.StdinIsTTY, confirm.Stdin = oldTTY, oldIn })
+
+	dir := intent.Dir(w.dir)
+	record, err := intent.Open(dir, intent.Intent{
+		ProjectID:      eng.Config.ProjectID,
+		Tool:           "dns_record_create",
+		Target:         "zone_id=" + pvImage,
+		Name:           "www\x00a",
+		Key:            eng.Maker(),
+		KeyFingerprint: fingerprint,
+		PID:            os.Getpid(),
+		Sent:           true,
+		Counts:         true,
+		Ended:          true,
+		StartedAt:      now,
+		EndedAt:        now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { intent.Close(record, history.Outcome{Result: history.Unknown}) })
+
+	base := w.rt.extra
+	w.rt.extra = func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet && req.URL.Path == "/v1/publicZones" {
+			resp := httptest.NewRecorder()
+			fmt.Fprintf(resp, `{"zones":[{"id":%q,"domain":"east.example.","projectId":%q}]}`, pvImage, eng.Config.ProjectID)
+			return resp.Result(), nil
+		}
+		if req.Method == http.MethodGet && req.URL.Path == "/v1/publicRecordsSole" {
+			resp := httptest.NewRecorder()
+			fmt.Fprint(resp, `{"records":[]}`)
+			return resp.Result(), nil
+		}
+		return base(req)
+	}
+
+	line := []string{"dns", "record-create", pvImage, "www", "--type", "public", "--record-type", "a", "--value", "192.0.2.7"}
+	wantCmd := "evo dns records " + pvImage
+	for _, flags := range [][]string{{"--yes"}, {"--yes", "--json"}, {"--dry-run", "--json"}} {
+		fake.reset()
+		confirm.StdinIsTTY = func() bool { return false }
+		confirm.Stdin = strings.NewReader("yes\n")
+		code, stdout, stderr := runCLI(t, "", append(line, flags...)...)
+		if code != clierrors.ExitConfirmationRequired || stdout != "" || len(fake.takeWrites()) != 0 {
+			t.Fatalf("D119 %v: exit=%d stdout=%q stderr=%q", flags, code, stdout, stderr)
+		}
+		if !strings.Contains(stderr, wantCmd) {
+			t.Fatalf("D119 %v: stderr missing CLI read command %q: %s", flags, wantCmd, stderr)
+		}
+		if strings.Contains(stderr, "Proceed?") {
+			t.Fatalf("D119 %v: must not prompt during visibility wait: %s", flags, stderr)
+		}
+		if len(flags) == 2 {
+			failure, _ := parseObject(stderr)["error"].(map[string]any)
+			details, _ := failure["details"].(map[string]any)
+			interrupted, _ := details["interrupted"].(map[string]any)
+			wait, _ := interrupted["wait_seconds"].(float64)
+			if int(wait) != 60 {
+				t.Fatalf("D119 %v: wait_seconds=%v, want 60: %s", flags, interrupted["wait_seconds"], stderr)
+			}
+		}
 	}
 }

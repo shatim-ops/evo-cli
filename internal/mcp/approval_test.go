@@ -6,7 +6,9 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -44,4 +46,52 @@ func mustJSON(t *testing.T, v any) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+func TestD119_MCPStdioWaitApprovalNote(t *testing.T) {
+	waitResp := `{"status":"confirmation_required","reason":"CONFIRMATION_REQUIRED","message":"wait 60 s","interrupted":{"read_tool":"snat_list","wait_seconds":60}}`
+	unverifiedResp := `{"status":"confirmation_required","reason":"CONFIRMATION_REQUIRED","message":"list unavailable","interrupted":{"read_tool":"dns_records"}}`
+	goingOnResp := `{"status":"confirmation_required","reason":"CONFIRMATION_REQUIRED","message":"running","going_on":{"calls":1,"read":"snat_list"}}`
+	actionableRetryResp := `{"status":"confirmation_required","reason":"CONFIRMATION_REQUIRED","message":"ask user","preview":{"resource":"SNAT"},"interrupted":{"read_tool":"snat_list","retry_confirmation":"tok-1"}}`
+
+	for _, tc := range []struct {
+		name           string
+		payload        string
+		wantApproval   string
+		forbidPreviewQ bool
+	}{
+		{"visibility window wait", waitResp, waitApprovalNote, true},
+		{"unverified list stop", unverifiedResp, waitApprovalNote, true},
+		{"going on stop", goingOnResp, waitApprovalNote, true},
+		{"actionable retry with preview and token", actionableRetryResp, approvalNote, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			s.handlers["test_d119_gate"] = func(context.Context, map[string]any) (string, bool) {
+				return tc.payload, true
+			}
+			rpc := roundTrip(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"test_d119_gate","arguments":{}}}`)
+			res, _ := rpc["result"].(map[string]any)
+			if isErr, _ := res["isError"].(bool); !isErr {
+				t.Fatalf("D119: expected isError=true on stdio transport, got %v", rpc)
+			}
+			content, _ := res["content"].([]any)
+			if len(content) == 0 {
+				t.Fatalf("D119: empty content in stdio response: %v", rpc)
+			}
+			item, _ := content[0].(map[string]any)
+			text, _ := item["text"].(string)
+			var body map[string]any
+			if err := json.Unmarshal([]byte(text), &body); err != nil {
+				t.Fatalf("D119: decode tool text %q: %v", text, err)
+			}
+			gotApproval, _ := body["approval"].(string)
+			if gotApproval != tc.wantApproval {
+				t.Fatalf("D119: approval=%q, want %q", gotApproval, tc.wantApproval)
+			}
+			if tc.forbidPreviewQ && (strings.Contains(gotApproval, "Show this preview") || strings.Contains(gotApproval, "ask for explicit approval")) {
+				t.Fatalf("D119: wait/unverified stop asked to show preview and request approval: %q", gotApproval)
+			}
+		})
+	}
 }
