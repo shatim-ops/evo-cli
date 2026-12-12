@@ -3490,7 +3490,7 @@ evo disk create <name> [flags]
 ```text
 Удалить диск и все данные на нём (безвозвратно).
 
-Удалить диск и все данные на нём безвозвратно. Подключённый диск сначала отключите: 'evo disk detach'.
+Удалить диск и все данные на нём безвозвратно. Подключённый диск сначала отключите: 'evo disk detach'. Живой диск требует подтверждения (1 DELETE); если диск уже удаляется — status=deleting (already_deleting=true, 0 DELETE, без вопроса); если удалён или отсутствует — already_deleted (0 DELETE, без вопроса; NOT_FOUND на сервере с --allow-project).
 
 Вызывает инструмент disk_delete (подробнее: 'evo tools describe disk_delete').
 
@@ -11080,7 +11080,7 @@ evo vpc fip-attach <fip> [flags]
 ```text
 Освободить floating IP (адрес, занятый ВМ или SNAT-шлюзом, не освобождается).
 
-Освободить (удалить) публичный IP: адрес уходит из проекта. Адрес задаётся аргументом <id> или флагом --ip-address. Адрес, занятый ВМ, не освобождается: сначала отвяжите его или удалите ВМ ('evo vm delete'). Адрес SNAT-шлюза тоже не освобождается: он удаляется вместе со шлюзом ('evo snat delete').
+Освободить (удалить) публичный IP: адрес уходит из проекта. Адрес задаётся аргументом <id> или флагом --ip-address. Адрес, занятый ВМ, не освобождается: сначала отвяжите его или удалите ВМ ('evo vm delete'). Адрес SNAT-шлюза тоже не освобождается: он удаляется вместе со шлюзом ('evo snat delete'). Живой адрес требует подтверждения (1 DELETE); если адрес уже удаляется — status=deleting (already_deleting=true, 0 DELETE, без вопроса); если удалён или отсутствует — already_deleted (0 DELETE, без вопроса; NOT_FOUND на сервере с --allow-project).
 
 Вызывает инструмент release_floating_ip (подробнее: 'evo tools describe release_floating_ip').
 
@@ -11518,7 +11518,7 @@ evo vpc route-create <vpc-id> [flags]
 ```text
 Удалить статический маршрут из VPC (асинхронно).
 
-Удалить статический маршрут из VPC по id маршрута (список: 'evo vpc routes <vpc-id>'). Операция асинхронная: ход — 'evo vpc operation <operation-id>'.
+Удалить статический маршрут из VPC по id маршрута (список: 'evo vpc routes <vpc-id>'). Операция асинхронная: ход — 'evo vpc operation <operation-id>'. Живой маршрут требует подтверждения (1 DELETE); если маршрут уже удаляется — status=deleting (already_deleting=true, 0 DELETE, без вопроса); если удалён или отсутствует — already_deleted (0 DELETE, без вопроса; NOT_FOUND на сервере с --allow-project).
 
 Вызывает инструмент vpc_route_delete (подробнее: 'evo tools describe vpc_route_delete').
 

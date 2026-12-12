@@ -682,8 +682,15 @@ func (in Intent) snapshotOwner(file string) (Intent, error) {
 // When sameProject is set, cleanup requires an admitted project and a known
 // matching key. A nil predicate preserves unrestricted settlement.
 func Settle(dir string, done Intent, out history.Outcome, sameProject func(string) bool) (kept []Intent) {
+	_, kept = SettleRecords(dir, done, out, sameProject)
+	return kept
+}
+
+// SettleRecords removes the earlier intents of the same call as done and
+// returns both the settled records and any records kept for another key.
+func SettleRecords(dir string, done Intent, out history.Outcome, sameProject func(string) bool) (settled, kept []Intent) {
 	if out.CleanupPending || (done.Name == "" && done.Target == "") {
-		return nil
+		return nil, nil
 	}
 	for _, in := range PendingFor(dir, sameProject) {
 		if in.ID == done.ID || in.Tool != done.Tool || (sameProject == nil && in.ProjectID != done.ProjectID) {
@@ -711,8 +718,9 @@ func Settle(dir string, done Intent, out history.Outcome, sameProject func(strin
 		}
 		journal(in, out)
 		in.removeFiles()
+		settled = append(settled, in)
 	}
-	return kept
+	return settled, kept
 }
 
 // Close removes the intent in: what the call did is now known, and out

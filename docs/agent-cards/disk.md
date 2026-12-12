@@ -20,3 +20,4 @@ Filters of the lists (the rule of the `evo` skill): `disk_list` — zone, state,
 ## Notes
 
 - `disk_get` takes a disk_id UUID. It reads one disk card, after checking project membership on a restricted server. Missing facts appear in not_checked. A reported false flag and an empty vms list are known values.
+- `disk_delete`: live disk asks for consent (1 DELETE); `deleting` returns `status=deleting` (`already_deleting=true`, 0 DELETE, no prompt); `deleted` or absent returns `already_deleted` (0 DELETE, no prompt).

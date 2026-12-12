@@ -699,7 +699,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "disk_delete",
-			Description: "Permanently delete a disk and all its data (irreversible). Detach it first if attached.",
+			Description: "Permanently delete a disk and all its data (irreversible). Detach it first if attached. If deleting, returns status: deleting (already_deleting: true, 0 DELETE, no prompt); if deleted or absent, returns already_deleted (0 DELETE, no prompt; NOT_FOUND with --allow-project).",
 			InputSchema: objSchema(map[string]any{
 				"disk_id":   uuidProp("Disk UUID (from disk_list)."),
 				"confirmed": confirmedProp(),
@@ -798,7 +798,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "release_floating_ip",
-			Description: "Release (delete) a floating IP, freeing it from the project. Identify by 'id' or 'ip_address'. REFUSES if in use by a VM (detach/destroy first) or SNAT gateway (snat_delete). If state=deleting, returns status: deleting and already_deleting: true (exit 0, no DELETE; deletion still in progress, not complete).",
+			Description: "Release (delete) a floating IP, freeing it from the project. Identify by 'id' or 'ip_address'. REFUSES if in use by a VM (detach/destroy first) or SNAT gateway (snat_delete). If state=deleting, returns status: deleting and already_deleting: true (exit 0, 0 DELETE, no prompt; still in progress); if deleted or absent, returns already_deleted (0 DELETE, no prompt; NOT_FOUND with --allow-project).",
 			InputSchema: objSchema(map[string]any{
 				"id":         uuidProp("Floating IP UUID (from list_floating_ips). Either id or ip_address is required, not both."),
 				"ip_address": strProp("Floating IP address, e.g. '203.0.113.11' (alternative to id; not with it)."),
@@ -1187,7 +1187,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "vpc_route_delete",
-			Description: "Delete a static route from a VPC by id (from vpc_routes) (async).",
+			Description: "Delete a static route from a VPC by id (from vpc_routes) (async). If deleting, returns status: deleting (already_deleting: true, 0 DELETE, no prompt); if deleted or absent, returns already_deleted (0 DELETE, no prompt; NOT_FOUND with --allow-project).",
 			InputSchema: objSchema(map[string]any{
 				"vpc_id":    uuidProp("VPC UUID. Required."),
 				"route_id":  uuidProp("Static route UUID (from vpc_routes). Required."),

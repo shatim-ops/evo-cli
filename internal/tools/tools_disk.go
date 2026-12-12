@@ -772,8 +772,7 @@ func (s *Registry) planDiskDelete(ctx context.Context, args map[string]any) (*Pl
 		label = fmt.Sprintf("%s (%s)", quoteCloud(name), diskID)
 	}
 	if statusGone(state) {
-		return answered(s.deleteFailed("disk_delete", diskID, clierrors.New(clierrors.CodeNotFound,
-			i18n.Tf("%s is %s", "%s в состоянии %s", label, quoteCloud(state)), ""))), nil
+		return answered(s.alreadyDeletedStatus("disk_delete", "", diskID, state)), nil
 	}
 	if deleting := alreadyDeleting(label, state, map[string]any{"id": diskID, "name": name, "status": state}); deleting != nil {
 		return deleting, nil

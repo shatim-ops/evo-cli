@@ -37,9 +37,9 @@ import (
 // the same call another key left is not settled by this one
 // (intent.Settle), and the answer names it (namedKept). An intent that
 // cannot be written refuses the call before it goes out.
-func (r *Registry) beginIntent(ctx context.Context, name string, args map[string]any) (end func(answer string), err error) {
+func (r *Registry) beginIntent(ctx context.Context, name string, args map[string]any) (end func(answer string) string, err error) {
 	if r.newEngine == nil {
-		return func(string) {}, nil
+		return func(answer string) string { return answer }, nil
 	}
 	// The directory is the registry's, declared at its build: a record
 	// that cannot be placed refuses the call before it goes out.
@@ -105,7 +105,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		own.open, own.hasOpen = rec, true
 	}
 	forgetPending(ctx)
-	return func(answer string) {
+	return func(answer string) string {
 		// Whatever the end does to the record, the call reads the
 		// directory anew after it.
 		defer forgetPending(ctx)
@@ -156,13 +156,13 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 					out.Reason = clierrors.ReasonInterrupted
 				}
 				intent.Close(rec, out)
-				return
+				return answer
 			}
 			// The call returned, the record stays: a later call of the
 			// same may settle it (intent.Settle).
 			rec.Sent = rec.Sent || callSent(ctx)
 			intent.End(rec, out)
-			return
+			return answer
 		}
 		// The call ended and the operation goes on: its answer names the
 		// same tool as the next step. The record stays, named as that
@@ -182,7 +182,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			intent.Hold(rec, out)
 			rec.Held = true
 			intent.Settle(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
-			return
+			return answer
 		}
 		// A create the platform took whose operation goes on: the same
 		// call again reads it (rememberMade, repeatOfMade); a delete that
@@ -190,14 +190,15 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		if !r.rememberMade(rec, answer, eng) && networkCreate(name) {
 			rec.Sent = rec.Sent || callSent(ctx)
 			intent.End(rec, out)
-			return
+			return answer
 		}
 		forgetDeletedMade(root, name, args, answer, r.sameRecordProject(rec.ProjectID))
 		intent.Close(rec, out)
 		if networkCreate(name) {
-			return // Earlier sends are closed only by observed evidence or a redeemed decision.
+			return answer // Earlier sends are closed only by observed evidence or a redeemed decision.
 		}
-		intent.Settle(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
+		settled, _ := intent.SettleRecords(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
+		return enrichSettledDelete(name, answer, settled)
 	}, nil
 }
 
@@ -215,6 +216,73 @@ func listsCreatedVM(tool string) bool {
 		}
 	}
 	return false
+}
+
+// recordResolvedTarget attaches a resolved resource ID (such as a floating IP
+// UUID resolved from ip_address) to the open intent record before the write is
+// sent, so interrupted receipts carry both the caller's selector and the ID.
+func recordResolvedTarget(ctx context.Context, arg, id string) {
+	if arg == "" || id == "" {
+		return
+	}
+	if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok {
+		target := arg + "=" + id
+		if own.resolvedTarget == "" {
+			own.resolvedTarget = target
+		}
+		if own.hasOpen && own.open.Target == "" {
+			own.open.Target = target
+		}
+	}
+}
+
+// settleConfirmedDelete settles earlier open delete intents when a CLI caller
+// gave advance consent (--yes, not --dry-run) and the preview read already
+// established already_deleted or deleting without sending another DELETE.
+func (r *Registry) settleConfirmedDelete(ctx context.Context, name string, args map[string]any, answer string) string {
+	if _, isDelete := deleteOf(name); !isDelete {
+		return answer
+	}
+	c := callerOf(ctx)
+	if c == nil || !c.consented() {
+		return answer
+	}
+	st := answerStatus(answer)
+	if st != "already_deleted" && st != "deleting" {
+		return answer
+	}
+	root, ok := r.stateDir()
+	if !ok {
+		return answer
+	}
+	resource, target := r.named(ctx, name, args)
+	if resource == "" && target == "" {
+		return answer
+	}
+	eng, _ := r.engineOfProjectCall(ctx, args)
+	rec := intent.Intent{
+		Tool:      name,
+		Name:      resource,
+		Target:    target,
+		StartedAt: clock.Now(),
+		Canon:     r.canonArgs(name, args),
+		Parties:   r.partiesOf(ctx, name, args),
+	}
+	if eng != nil {
+		rec.Key = pinnedMaker(ctx, eng)
+		rec.KeyFingerprint = makerFingerprint(eng)
+	}
+	rec.ProjectID = firstNonEmptyStr(callProject(ctx), projectOfCall(eng, rec, args))
+	if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && rec.Target == "" && own.resolvedTarget != "" {
+		rec.Target = own.resolvedTarget
+	}
+	out := historyOutcome(name, args, answer)
+	settled, _ := intent.SettleRecords(intent.Dir(root), rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
+	if len(settled) == 0 {
+		return answer
+	}
+	forgetPending(ctx)
+	return enrichSettledDelete(name, answer, settled)
 }
 
 // Record the accepted create against the original call before reporting progress.
@@ -1104,6 +1172,25 @@ func intentResource(tool string, args map[string]any) (name, target string) {
 			return name, a.name + "=" + v
 		}
 	}
+	// A delete that also accepts an alternative selector (such as ip_address
+	// alongside id) still names its resource when called by that selector.
+	if name == "" {
+		if d, ok := deleteOf(tool); ok {
+			for _, set := range decls[tool].RequiredOneOf {
+				if !slices.Contains(set, d.arg) {
+					continue
+				}
+				for _, alt := range set {
+					if alt == d.arg {
+						continue
+					}
+					if v, _ := args[alt].(string); v != "" {
+						return v, ""
+					}
+				}
+			}
+		}
+	}
 	return name, ""
 }
 
@@ -1403,6 +1490,10 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note strin
 	// project (R-82): doctor reads it by id and says what to do.
 	if _, k, id, byID := deleteByID(in); byID {
 		if k.card == nil {
+			if in.Name != "" && in.ProjectID != "" && k.listTool != "" {
+				return head + i18n.Tf(" — check %s for %s (id %s); the same %s with the same arguments settles the record",
+					" — проверьте %s по %s (id %s); тот же %s с теми же аргументами закроет запись", quoteCloud(k.listTool), name, quoteCloud(id), tool)
+			}
 			// No read by id closes it: doctor says the same and no more.
 			return head + i18n.Tf(" — evo has no read by id that tells a deleted %s from one of another project: check %s where it was — the same %s with the same arguments settles the record",
 				" — у evo нет чтения по id, которое отличит удалённый ресурс «%s» от ресурса другого проекта: проверьте %s там, где он был, — тот же %s с теми же аргументами закроет запись", k.what, quoteCloud(id), tool)
@@ -1707,6 +1798,13 @@ func (r *Registry) listToolOf(tool string) string {
 		if base, ok := strings.CutSuffix(tool, suffix); ok {
 			if _, found := r.Lookup(base + "_list"); found {
 				return base + "_list"
+			}
+		}
+	}
+	if d, ok := deleteOf(tool); ok {
+		for _, a := range decls[tool].IDArgs {
+			if a.name == d.arg && a.kind != nil && a.kind.listTool != "" {
+				return a.kind.listTool
 			}
 		}
 	}

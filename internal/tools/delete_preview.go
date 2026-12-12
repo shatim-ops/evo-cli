@@ -59,8 +59,7 @@ func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]an
 		state = ""
 	}
 	if statusGone(state) {
-		return answered(s.deleteFailed(tool, id, clierrors.New(clierrors.CodeNotFound,
-			i18n.Tf("%s is %s", "%s в состоянии %s", label, quoteCloud(status)), "")))
+		return answered(s.alreadyDeletedStatus(tool, "", id, status))
 	}
 	target := map[string]any{"id": id, "name": name, "status": status}
 	if refused := passingRefusal(label, id, state, target); refused != nil {

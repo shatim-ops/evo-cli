@@ -448,8 +448,11 @@ func TestFIPRelease_StatusFallbackCLI(t *testing.T) {
 							t.Fatalf("%v: want already_deleting, got %s", argv, out)
 						}
 					} else {
-						if m["status"] != "already_deleted" || m["existed"] != false {
-							t.Fatalf("%v: want already_deleted, got %s", argv, out)
+						if m["status"] != "already_deleted" || m["existed"] != false || m["resource_status"] != "deleted" {
+							t.Fatalf("%v: want already_deleted with resource_status=deleted, got %s", argv, out)
+						}
+						if note, _ := m["note"].(string); strings.Contains(note, "is wrong") || strings.Contains(note, "указан неверно") {
+							t.Fatalf("%v: terminal deleted record must not suggest wrong ID/IP: %q", argv, note)
 						}
 					}
 				}
@@ -458,9 +461,10 @@ func TestFIPRelease_StatusFallbackCLI(t *testing.T) {
 					lang         string
 					wantDeleting string
 					wantDeleted  string
+					forbidWrong  string
 				}{
-					{i18n.RU, "уже удаляется", "отсутствует"},
-					{i18n.EN, "already being deleted", "deleted earlier"},
+					{i18n.RU, "уже удаляется", "терминальном состоянии", "указан неверно"},
+					{i18n.EN, "already being deleted", "terminal deleted state", "is wrong"},
 				} {
 					oldLang := i18n.Lang()
 					t.Setenv("EVO_LANG", langCase.lang)
@@ -473,11 +477,200 @@ func TestFIPRelease_StatusFallbackCLI(t *testing.T) {
 					if tc.deleting {
 						want = langCase.wantDeleting
 					}
-					if code != 0 || len(w.rt.takeWrites()) != 0 || !strings.Contains(out, want) || strings.Contains(errOut, "confirmation") {
+					if code != 0 || len(w.rt.takeWrites()) != 0 || !strings.Contains(out, want) || strings.Contains(out, langCase.forbidWrong) || strings.Contains(errOut, "confirmation") {
 						t.Fatalf("human (%s) %v: code=%d out=%q err=%q", langCase.lang, sel.argv, code, out, errOut)
 					}
 				}
 			})
 		}
 	}
+}
+
+func TestDeleteUncertainAndSettledReceiptsCLI(t *testing.T) {
+	const fipIP = "203.0.113.11"
+
+	t.Run("fip_by_ip_503_then_confirmed_repeat_settles", func(t *testing.T) {
+		w := withParityWorld(t)
+		t.Setenv("CLOUDRU_KEY_ID", "cli-test-key-id")
+		t.Setenv("CLOUDRU_SECRET", "cli-test-secret")
+		live := true
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips" {
+				if live {
+					b, _ := json.Marshal(map[string]any{
+						"items": []any{map[string]any{
+							"id": parityVM, "ip_address": fipIP, "state": "free", "project_id": pvProject,
+						}},
+						"total": 1,
+					})
+					return contractRT{status: http.StatusOK, body: string(b)}.RoundTrip(r)
+				}
+				return contractRT{status: http.StatusOK, body: `{"items":[],"total":0}`}.RoundTrip(r)
+			}
+			if r.Method == http.MethodDelete && r.URL.Path == "/api/v1/floating-ips/"+parityVM {
+				live = false
+				return contractRT{status: http.StatusServiceUnavailable, body: `{"message":"gateway unavailable"}`}.RoundTrip(r)
+			}
+			return nil, nil
+		}
+		compute := provision.NewCloudRuAdapter(&http.Client{Transport: w.rt}, "")
+		compute.SetToken("fake-token")
+		prevEngine := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := prevEngine(o)
+			if err != nil {
+				return nil, err
+			}
+			e.Cloud = compute
+			return e, nil
+		}
+		t.Cleanup(func() { toolEngine = prevEngine })
+
+		// 1. First confirmed call gets 503 -> exit 5, uncertain delete hint naming evo vpc fips.
+		code, out, errOut := runCLI(t, "", "vpc", "fip-release", "--ip-address", fipIP, "--yes", "--json")
+		if code != 5 {
+			t.Fatalf("first call exit %d, want 5; out=%q err=%q", code, out, errOut)
+		}
+		payload := strings.TrimSpace(errOut)
+		if payload == "" {
+			payload = strings.TrimSpace(out)
+		}
+		lines := strings.Split(payload, "\n")
+		lastLine := strings.TrimSpace(lines[len(lines)-1])
+		var errEnv struct {
+			Error struct {
+				Reason string `json:"reason"`
+				Hint   string `json:"hint"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(lastLine), &errEnv); err != nil {
+			t.Fatalf("invalid error json %q: %v", lastLine, err)
+		}
+		if errEnv.Error.Reason != "API_ERROR" || !strings.Contains(errEnv.Error.Hint, "503") || !strings.Contains(errEnv.Error.Hint, "evo vpc fips") {
+			t.Fatalf("unexpected 503 error envelope: %+v", errEnv.Error)
+		}
+
+		// 2. Confirmed repeat sees empty list -> exit 0, settles receipt, reports previous_delete, no wrong-ID note.
+		code, out, errOut = runCLI(t, "", "vpc", "fip-release", "--ip-address", fipIP, "--yes", "--json")
+		if code != 0 {
+			t.Fatalf("repeat exit %d, want 0; out=%q err=%q", code, out, errOut)
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(out), &m); err != nil {
+			t.Fatalf("invalid repeat json %q: %v", out, err)
+		}
+		if m["status"] != "already_deleted" || m["existed"] != false {
+			t.Fatalf("repeat status mismatch: %s", out)
+		}
+		prev, _ := m["previous_delete"].(map[string]any)
+		if prev == nil || prev["sent"] != true || prev["settled"] != true || prev["name"] != fipIP || prev["target"] != "id="+parityVM {
+			t.Fatalf("repeat missing previous_delete: %s", out)
+		}
+		if note, _ := m["note"].(string); strings.Contains(note, "is wrong") || strings.Contains(note, "указан неверно") {
+			t.Fatalf("repeat note must not suggest wrong IP/ID: %q", note)
+		}
+
+		// 3. Third call has no lingering receipt warning in stderr.
+		code, out, errOut = runCLI(t, "", "vpc", "fip-release", "--ip-address", fipIP, "--yes", "--json")
+		if code != 0 || strings.Contains(errOut, "(no name)") || strings.Contains(errOut, "settles") {
+			t.Fatalf("third call still warned about receipt: code=%d out=%q err=%q", code, out, errOut)
+		}
+	})
+
+	t.Run("disk_delete_503_and_repeat_ru_en_json", func(t *testing.T) {
+		for _, lang := range []string{i18n.RU, i18n.EN} {
+			t.Run(lang, func(t *testing.T) {
+				oldLang := i18n.Lang()
+				t.Setenv("EVO_LANG", lang)
+				i18n.SetLang(lang)
+				t.Cleanup(func() { i18n.SetLang(oldLang) })
+
+				w := withParityWorld(t)
+				t.Setenv("CLOUDRU_KEY_ID", "cli-test-key-id")
+				t.Setenv("CLOUDRU_SECRET", "cli-test-secret")
+				live := true
+				w.rt.extra = func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/api/v1/disks/"+parityVM {
+						if r.Method == http.MethodGet {
+							if live {
+								b, _ := json.Marshal(map[string]any{"id": parityVM, "name": "d1", "state": "available", "vms": []any{}})
+								return contractRT{status: http.StatusOK, body: string(b)}.RoundTrip(r)
+							}
+							return contractRT{status: http.StatusNotFound, body: `{"code":"disk_not_found","message":"disk not found"}`}.RoundTrip(r)
+						}
+						if r.Method == http.MethodDelete {
+							live = false
+							return contractRT{status: http.StatusServiceUnavailable, body: `{"message":"gateway unavailable"}`}.RoundTrip(r)
+						}
+					}
+					return nil, nil
+				}
+
+				code, out, errOut := runCLI(t, "", "disk", "delete", parityVM, "--yes")
+				if code != 5 {
+					t.Fatalf("503 exit %d, want 5; out=%q err=%q", code, out, errOut)
+				}
+				combined := out + errOut
+				if lang == i18n.EN && (!strings.Contains(combined, "may have already removed") || !strings.Contains(combined, "evo disk get")) {
+					t.Fatalf("EN 503 output missing uncertain delete hint: %q", combined)
+				}
+				if lang == i18n.RU && (!strings.Contains(combined, "мог быть удалён") || !strings.Contains(combined, "evo disk get")) {
+					t.Fatalf("RU 503 output missing uncertain delete hint: %q", combined)
+				}
+
+				code, out, errOut = runCLI(t, "", "disk", "delete", parityVM, "--yes", "--json")
+				if code != 0 {
+					t.Fatalf("repeat exit %d, want 0; out=%q err=%q", code, out, errOut)
+				}
+				var m map[string]any
+				if err := json.Unmarshal([]byte(out), &m); err != nil {
+					t.Fatalf("invalid json %q: %v", out, err)
+				}
+				if m["status"] != "already_deleted" || m["previous_delete"] == nil {
+					t.Fatalf("repeat json missing previous_delete: %s", out)
+				}
+				if note, _ := m["note"].(string); strings.Contains(note, "is wrong") || strings.Contains(note, "указан неверно") {
+					t.Fatalf("repeat note must not suggest wrong ID: %q", note)
+				}
+			})
+		}
+	})
+
+	t.Run("disk_delete_terminal_deleted_vs_404_cli", func(t *testing.T) {
+		for _, mode := range []string{"deleted", "404"} {
+			t.Run(mode, func(t *testing.T) {
+				w := withParityWorld(t)
+				t.Setenv("CLOUDRU_KEY_ID", "cli-test-key-id")
+				t.Setenv("CLOUDRU_SECRET", "cli-test-secret")
+				w.rt.extra = func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/api/v1/disks/"+parityVM && r.Method == http.MethodGet {
+						if mode == "deleted" {
+							b, _ := json.Marshal(map[string]any{"id": parityVM, "name": "d1", "state": "deleted", "vms": []any{}})
+							return contractRT{status: http.StatusOK, body: string(b)}.RoundTrip(r)
+						}
+						return contractRT{status: http.StatusNotFound, body: `{"code":"disk_not_found","message":"disk not found"}`}.RoundTrip(r)
+					}
+					return nil, nil
+				}
+				out, errOut, code := execCLI(t, "disk", "delete", parityVM, "--json")
+				if code != 0 || len(w.rt.takeWrites()) != 0 {
+					t.Fatalf("%s: code=%d out=%q err=%q", mode, code, out, errOut)
+				}
+				var m map[string]any
+				if err := json.Unmarshal([]byte(out), &m); err != nil {
+					t.Fatalf("%s: invalid json %q: %v", mode, out, err)
+				}
+				note, _ := m["note"].(string)
+				if mode == "deleted" {
+					if m["resource_status"] != "deleted" || strings.Contains(note, "is wrong") {
+						t.Fatalf("deleted mode must report resource_status without wrong-ID caveat: %s", out)
+					}
+				} else {
+					if _, hasStatus := m["resource_status"]; hasStatus || !strings.Contains(note, "is wrong") {
+						t.Fatalf("404 mode must retain wrong-ID caveat and omit resource_status: %s", out)
+					}
+				}
+			})
+		}
+	})
 }

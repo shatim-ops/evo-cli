@@ -281,8 +281,9 @@ type callRecords struct {
 	read    bool
 
 	// open is the record the call opened (beginIntent), with hasOpen.
-	open    intent.Intent
-	hasOpen bool
+	open           intent.Intent
+	hasOpen        bool
+	resolvedTarget string
 
 	// resolved is what the call has resolved of the cloud by a read that
 	// more than one of its layers needs (onceACall).

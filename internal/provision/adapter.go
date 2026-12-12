@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -542,13 +543,31 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 	client.Transport = &httpretry.Transport{Base: a.client.Transport, Backoff: a.firstBackoff(), Policy: computeRetry}
 	resp, err := client.Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
 			return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.T("request cancelled", "запрос отменён"), hintCancelled(), err)
+		}
+		var netErr net.Error
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			msg := i18n.T("cannot reach Cloud.ru API", "API Cloud.ru недоступен")
+			hint := clierrors.NetworkHint(err, i18n.T("The request timed out locally before a response arrived. Check your network connection and try again.",
+				"Истекло локальное время ожидания ответа. Проверьте подключение к сети и повторите."))
+			if method == http.MethodDelete {
+				msg = i18n.T("delete request timed out locally waiting for Cloud.ru API response", "истекло локальное время ожидания ответа API Cloud.ru на запрос удаления")
+				hint = i18n.T("The delete request was sent and timed out locally before a response arrived; it may have already removed the resource. Check its state before retrying.",
+					"Запрос удаления был отправлен, но истекло локальное время ожидания ответа; ресурс уже мог быть удалён. Проверьте его состояние перед повтором.")
+			} else if method != http.MethodGet && method != http.MethodHead {
+				hint = i18n.T("The request timed out locally after it may have reached Cloud.ru: check the Cloud.ru console for a resource it created before retrying.",
+					"Истекло локальное время ожидания после возможной отправки запроса в Cloud.ru: прежде чем повторять, проверьте в консоли Cloud.ru, не создан ли ресурс.")
+			}
+			return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, msg, hint, err)
 		}
 		// An untrusted certificate stays untrusted; the request never left.
 		untrusted := clierrors.TLSUntrusted(err)
 		hint := clierrors.NetworkHint(err, i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите"))
-		if method != http.MethodGet && method != http.MethodDelete && !untrusted {
+		if method == http.MethodDelete && !untrusted {
+			hint = i18n.T("The delete request was sent and may have already removed the resource before the connection broke. Check its state before retrying.",
+				"Запрос удаления был отправлен и мог уже удалить ресурс до обрыва соединения. Проверьте его состояние перед повтором.")
+		} else if method != http.MethodGet && method != http.MethodHead && !untrusted {
 			hint = i18n.T("The request may have reached Cloud.ru before the connection broke: check the Cloud.ru console for a resource it created before retrying.",
 				"Запрос мог дойти до Cloud.ru до обрыва соединения: прежде чем повторять, проверьте в консоли Cloud.ru, не создан ли ресурс.")
 		}
@@ -615,6 +634,10 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		if resp.StatusCode < 500 {
 			// 400/409/422: this request is refused; waiting will not help.
 			hint = i18n.T("Cloud.ru rejected the request; the message above says why.", "Cloud.ru отклонил запрос; причина — в сообщении выше.")
+		} else if method == http.MethodDelete && resp.Header.Get(httpretry.Replaced) == "" &&
+			(resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout) {
+			hint = i18n.Tf("The delete request was sent (HTTP %d) and may have already removed the resource. Check its state before retrying.",
+				"Запрос удаления был отправлен (HTTP %d) и мог уже удалить ресурс. Проверьте его состояние перед повтором.", resp.StatusCode)
 		}
 		return nil, clierrors.Wrap(clierrors.CodeAPIError, msg, hint, &StatusError{Status: resp.StatusCode, Body: respBody})
 	}

@@ -1671,14 +1671,14 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 		}
 	}
 
+	recordResolvedTarget(ctx, "id", fipID)
+
 	state = strings.TrimSpace(state)
 	if statusGone(state) {
 		if id != "" {
-			return answered(s.deleteFailed("release_floating_ip", id, clierrors.New(clierrors.CodeNotFound,
-				i18n.Tf("floating IP %s is %s", "floating IP %s в состоянии %s", firstNonEmptyStr(fipIP, fipID), quoteCloud(state)), ""))), nil
+			return answered(s.alreadyDeletedStatus("release_floating_ip", "", id, state)), nil
 		}
-		return answered(s.deleteFailedAs("release_floating_ip", "ip_address", ip, clierrors.New(clierrors.CodeNotFound,
-			i18n.Tf("floating IP %s is %s", "floating IP %s в состоянии %s", firstNonEmptyStr(fipIP, fipID), quoteCloud(state)), ""))), nil
+		return answered(s.alreadyDeletedStatusWith("release_floating_ip", "ip_address", ip, state, map[string]any{"id": fipID})), nil
 	}
 	target := map[string]any{"id": fipID, "ip_address": fipIP, "status": state}
 	if deleting := alreadyDeleting(firstNonEmptyStr(fipIP, fipID), state, target); deleting != nil {

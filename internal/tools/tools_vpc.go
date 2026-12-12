@@ -384,8 +384,7 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 		))
 	}
 	if statusGone(state) {
-		return answered(s.deleteFailed("vpc_route_delete", routeID, clierrors.New(clierrors.CodeNotFound,
-			i18n.Tf("route %s in VPC %s is %s", "маршрут %s в VPC %s в состоянии %s", routeID, vpcID, quoteCloud(status)), ""))), nil
+		return answered(s.alreadyDeletedStatus("vpc_route_delete", "", routeID, status)), nil
 	}
 	target := map[string]any{"id": routeID, "vpc_id": vpcID, "status": status}
 	if subnet := stringArg(route, "subnet"); subnet != "" {
