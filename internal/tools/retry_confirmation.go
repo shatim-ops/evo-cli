@@ -73,6 +73,9 @@ func safeRetryStop(going bool) string {
 // target. The records stay local and untouched. Issuing the question does
 // not authorize a write, and a late duplicate carries no fresh decision.
 func (r *Registry) retryByID(ctx context.Context, t Tool, args map[string]any, token string, confirmed bool, preview Handler) (answer string, guarded bool) {
+	if t.Decl.RetryReview != nil {
+		return t.Decl.RetryReview(ctx, r, t, args, token, confirmed, preview), true
+	}
 	proven, hasTarget := targetOfCall(ctx, t.Name)
 	if !r.projectBound || !hasTarget {
 		if token != "" {

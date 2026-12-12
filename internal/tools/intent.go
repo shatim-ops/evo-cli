@@ -64,7 +64,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	// «Риск», conclusion 177, У9).
 	eng, noEngine := r.engineOfProjectCall(ctx, args)
 	if eng != nil {
-		in.Zone, in.Key = eng.Config.Region, eng.Maker()
+		in.Zone, in.Key = eng.Config.Region, pinnedMaker(ctx, eng)
 		in.KeyFingerprint = makerFingerprint(eng)
 		in.KeyAuthDigest = intent.KeyAuthDigest(eng.Config.KeyID, eng.Config.Secret)
 		if groupOf(name) == "s3" && eng.Config.S3.AccessKey != "" {
@@ -78,7 +78,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		in.Surface = "cli"
 	}
 	for k := range args {
-		if k != "confirmed" {
+		if k != "confirmed" && k != "preview_id" {
 			in.Args = append(in.Args, k)
 		}
 	}
@@ -142,6 +142,11 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			rec.ProjectID = firstNonEmptyStr(rec.ProjectID, own.open.ProjectID)
 			rec.AcceptedID = firstNonEmptyStr(rec.AcceptedID, own.open.AcceptedID)
 			rec.Sent = rec.Sent || own.open.Sent
+		}
+		if eng != nil {
+			if pm := pinnedMaker(ctx, eng); pm != nil && pm.ServiceAccountID != "" {
+				rec.Key = pm
+			}
 		}
 		if rec.Parties == nil {
 			rec.Parties = r.partiesOf(ctx, name, args)
@@ -775,6 +780,15 @@ func (r *Registry) engineOfProjectCall(ctx context.Context, args map[string]any)
 	if r.newEngine == nil {
 		return nil, clierrors.ProjectRequired()
 	}
+	if pin := callAuthPinOf(ctx); pin != nil && pin.pinnedEngine() != nil {
+		callCtx := ctx
+		if callProject(ctx) == "" {
+			if p := stringArg(args, "project_id"); p != "" {
+				callCtx = withCallProject(ctx, p)
+			}
+		}
+		return r.pinnedEngineFor(callCtx)
+	}
 	if id := callProject(ctx); id != "" {
 		return r.newEngine(map[string]any{"ProjectID": id})
 	}
@@ -873,7 +887,7 @@ func (r *Registry) canonArgs(name string, args map[string]any) []byte {
 	t, _ := r.Lookup(name)
 	sig := make(map[string]any, len(args))
 	for k, v := range args {
-		if k != "confirmed" && !waitArgs[k] && !t.CLI.SecretFiles[k] {
+		if k != "confirmed" && k != "preview_id" && !waitArgs[k] && !t.CLI.SecretFiles[k] {
 			sig[k] = v
 		}
 	}
