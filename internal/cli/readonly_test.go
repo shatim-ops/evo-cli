@@ -151,8 +151,8 @@ func roStackPlanNext(ro, plain string) (string, string, string) {
 	if next, _ := r["next"].(string); !strings.Contains(next, "--read-only") {
 		why = append(why, "the read-only next does not name --read-only")
 	}
-	if next, _ := p["next"].(string); !strings.Contains(next, "confirmed=true") {
-		why = append(why, "next without --read-only asks for no consent")
+	if next, _ := p["next"].(string); !strings.Contains(next, "explicit approval") || strings.Contains(next, "confirmed=true") {
+		why = append(why, "next without --read-only must ask for explicit approval without confirmed=true")
 	}
 	for _, m := range []map[string]any{r, p} {
 		if m["message"] != m["next"] {

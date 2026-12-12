@@ -508,8 +508,8 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 	}
 	will["wait"] = i18n.T("a disk's backup takes about a minute, a VM's about ten", "копия диска делается около минуты, ВМ — около десяти")
 	preview := map[string]any{
-		"message": i18n.Tf("backup_create makes a billable backup of %s %s (%s).", "backup_create делает платную резервную копию %s %s (%s).",
-			backupKindWord(src.kind), quoteCloud(src.name), src.id),
+		"message": i18n.Tf("backup_create makes a billable backup of %s %s (see will_create).", "backup_create делает платную резервную копию %s %s (см. will_create).",
+			backupKindWord(src.kind), src.id),
 		"preview":     willPreview(engine.ResourceBackup, name, src.zone, will, []string{"resource_type", "resource_state", "type", "resource_id", "resource_name", "resource_size_gb", "resource_disks", "backups_of_resource", "backups_of_resource_size_mb", "kept", "outlives", "description", "wait"}),
 		"will_create": will,
 	}
