@@ -141,6 +141,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			rec.Target = own.open.Target
 			rec.ProjectID = firstNonEmptyStr(rec.ProjectID, own.open.ProjectID)
 			rec.AcceptedID = firstNonEmptyStr(rec.AcceptedID, own.open.AcceptedID)
+			rec.Sent = rec.Sent || own.open.Sent
 		}
 		if rec.Parties == nil {
 			rec.Parties = r.partiesOf(ctx, name, args)
@@ -170,8 +171,9 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			// No write went out — every client of evo counts its writes,
 			// and so do kubectl, helm and ssh (httpretry.NoteWrite): the
 			// call changed nothing, whatever cut it («Риск», conclusion
-			// 187, У2).
-			if n, counted := httpretry.Writes(ctx); counted && n == 0 {
+			// 187, У2). A record already marked sent (for example once a VM
+			// create was accepted) must stay open.
+			if n, counted := httpretry.Writes(ctx); counted && n == 0 && !rec.Sent {
 				out.Result = history.Error
 				if out.Reason == "" {
 					out.Reason = clierrors.ReasonInterrupted
@@ -692,7 +694,11 @@ func recordAcceptedDeployVM(ctx context.Context, vmID string) error {
 		return nil
 	}
 	own.open.AcceptedID = vmID
-	return intent.MarkSent(own.open)
+	if err := intent.MarkSent(own.open); err != nil {
+		return err
+	}
+	own.open.Sent = true
+	return nil
 }
 
 // Record the accepted create against the original call before reporting progress.
@@ -714,11 +720,19 @@ func recordAcceptedVM(ctx context.Context, vmID string) error {
 	own.open.AcceptedID = vmID
 	// Journal fields have a size limit. Only use this store for standard VM IDs.
 	if projectscope.IsUUID(vmID) && history.Append(history.DirOf(in.Dir), line) == nil {
-		return intent.MarkSent(own.open)
+		if err := intent.MarkSent(own.open); err != nil {
+			return err
+		}
+		own.open.Sent = true
+		return nil
 	}
 	// Preserve the full ID in the sent intent if the journal cannot store it.
 	own.open.Target = continuedVMArg + "=" + vmID
-	return intent.MarkSent(own.open)
+	if err := intent.MarkSent(own.open); err != nil {
+		return err
+	}
+	own.open.Sent = true
+	return nil
 }
 
 // intentWriteError retains the local cause for callers while presenting an
