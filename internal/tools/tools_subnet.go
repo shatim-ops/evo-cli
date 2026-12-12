@@ -344,7 +344,9 @@ func (s *Registry) planSubnetDelete(ctx context.Context, args map[string]any) (*
 			if err := eng.Cloud.DeleteSubnet(ctx, id, eng.Config.ProjectID); err != nil {
 				return s.deleteFailed("subnet_delete", id, fmt.Errorf(i18n.T("delete subnet: %w", "удаление подсети: %w"), err))
 			}
-			return toJSON(map[string]any{"status": "deleted", "subnet_id": id}), false
+			out := map[string]any{"status": "deleted", "subnet_id": id}
+			cloudText(out, "subnet_id")
+			return toJSON(out), false
 		})
 	if canDelete, ok := m["can_delete"].(bool); p.Execute != nil && ok && !canDelete {
 		return nil, clierrors.New(clierrors.CodeUsage,
