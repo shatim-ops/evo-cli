@@ -13,7 +13,7 @@ import (
 
 // ErrQuotasForbidden is the error of Engine.QuotaProbe for a key the
 // quota API refuses (403): a key of a project reads no quotas (P37).
-var ErrQuotasForbidden = errors.New("quotas: the key reads no quotas (403)")
+var ErrQuotasForbidden = i18n.Err("quotas: the key reads no quotas (403)", "квоты: ключ не имеет доступа к чтению квот (403)")
 
 // Why the preview did not check the quotas (QuotaCheck.Reason).
 const (

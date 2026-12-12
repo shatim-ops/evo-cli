@@ -359,7 +359,7 @@ type resolvedOnlyKey struct{}
 
 // errNotResolved is onceACall's answer under resolvedOnly for what the
 // call has not resolved.
-var errNotResolved = errors.New("not resolved by the call")
+var errNotResolved = i18n.Err("not resolved by the call", "вызов не дал значения")
 
 // resolvedOnly is ctx in which onceACall reads nothing (resolvedOnlyKey).
 func resolvedOnly(ctx context.Context) context.Context {
@@ -676,7 +676,7 @@ func ParseToolsets(groups []string) ([]string, error) {
 		case !known[g]:
 			// Named by its place in the list, not repeated: anything typed
 			// may be a secret in the wrong place (Астра, #2371).
-			return nil, fmt.Errorf("unknown toolset (item %d of the list); known: all, %s", i+1, strings.Join(Groups(), ", "))
+			return nil, fmt.Errorf(i18n.T("unknown toolset (item %d of the list); known: all, %s", "неизвестный набор инструментов (элемент %d списка); допустимые: all, %s"), i+1, strings.Join(Groups(), ", "))
 		default:
 			seen[g] = true
 			want = append(want, g)

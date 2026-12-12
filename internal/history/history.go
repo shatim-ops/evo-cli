@@ -33,6 +33,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -154,7 +155,7 @@ const lockWait = 2 * time.Second
 // are evo's own: a link in their place is refused, not followed.
 func Append(dir string, l Line) error {
 	if !Known(l.Outcome) {
-		return fmt.Errorf("outcome %q is not of the journal", l.Outcome)
+		return fmt.Errorf(i18n.T("outcome %q is not of the journal", "исход %q не относится к журналу"), l.Outcome)
 	}
 	l.Format = Format
 	// What evo writes evo reads: a text longer than a reader takes is cut,
@@ -177,7 +178,7 @@ func Append(dir string, l Line) error {
 	// are written in.
 	l.Time = at.UTC().Format(time.RFC3339)
 	if fi, err := os.Lstat(dir); err == nil && !fi.IsDir() {
-		return fmt.Errorf("%s is not a directory of evo", dir)
+		return fmt.Errorf(i18n.T("%s is not a directory of evo", "%s не является каталогом evo"), dir)
 	}
 	if err := config.MkdirPrivate(dir); err != nil {
 		return err

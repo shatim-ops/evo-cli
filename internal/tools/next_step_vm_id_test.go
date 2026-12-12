@@ -5,14 +5,21 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // D102: the next step of provision and deploy_apply names the VM it goes
@@ -43,7 +50,7 @@ func TestNextStep_VMGoneRefusesWithoutANextStep(t *testing.T) {
 			cloud.mu.Lock()
 			cloud.slow = true
 			cloud.mu.Unlock()
-			r := progressed(budgetComputeRegistry(t, cloud, dir, engine.Timings{}))
+			r := toctouBudgetRegistry(t, cloud, dir)
 			call := func(args map[string]any) (map[string]any, string, bool) {
 				text, isErr := r.handlers[c.tool](context.Background(), args)
 				var m map[string]any
@@ -178,4 +185,268 @@ func TestNextStep_VMOfAnotherNameIsRefused(t *testing.T) {
 	if !isErr || m["reason"] != clerrors.CodeUsage || n != 1 {
 		t.Errorf("the step under another name: %s (CreateVM %d times, want 1)", text, n)
 	}
+}
+
+type toctouCloud struct {
+	*faultCloud
+	hookMu      sync.Mutex
+	getCalls    int
+	afterGetNth int
+	onAfterGet  func()
+}
+
+func (c *toctouCloud) GetVM(ctx context.Context, id string) (*provision.VM, error) {
+	vm, err := c.faultCloud.GetVM(ctx, id)
+	c.hookMu.Lock()
+	c.getCalls++
+	fire := c.afterGetNth > 0 && c.getCalls == c.afterGetNth && c.onAfterGet != nil
+	fn := c.onAfterGet
+	if fire {
+		c.onAfterGet = nil
+	}
+	c.hookMu.Unlock()
+	if fire {
+		fn()
+	}
+	return vm, err
+}
+
+func toctouBudgetRegistry(t *testing.T, cloud provision.CloudAPI, dir string) *Registry {
+	t.Helper()
+	r := New(func(map[string]any) (*engine.Engine, error) {
+		var buf bytes.Buffer
+		return &engine.Engine{
+			Config: config.Config{ProjectID: faultProject, Region: faultZone, ImageID: faultImage,
+				Flavor: "low-1-1", DiskSize: 10, KeyID: "k", Secret: "s"},
+			Auth:      staticToken{},
+			Cloud:     cloud,
+			Printer:   output.NewWithWriter(&buf, output.ModeText, false),
+			StateDir:  dir,
+			SSHKeyPEM: []byte("fake-key"),
+			SSHPubKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+		}, nil
+	})
+	r.SetStateDir(dir)
+	return progressed(r)
+}
+
+// Targeted continuation TOCTOU regression: even when the pre-check
+// (continuedVM) succeeds and sees the target UUID, if the target VM vanishes,
+// is replaced by a namesake with another UUID, or loses its local record before
+// execution runs, both deploy_apply and provision must refuse BEFORE sending
+// any billable CreateVM or CreateFloatingIP request.
+func TestNextStep_TOCTOU_TargetLostBetweenPreCheckAndExecution(t *testing.T) {
+	const namesakeID = "00000000-0000-4000-8000-0000000000fe"
+
+	t.Run("deploy_apply_vm_disappears_after_precheck", func(t *testing.T) {
+		faultToolsIsolate(t)
+		base := &faultCloud{noDial: true, slow: true}
+		cloud := &toctouCloud{faultCloud: base}
+		dir := t.TempDir()
+		if err := deployplan.Save(dir, withOwnerSSHKey(faultPlan())); err != nil {
+			t.Fatal(err)
+		}
+		r := toctouBudgetRegistry(t, cloud, dir)
+
+		text, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": "plan-0123456789ab", "confirmed": true})
+		var first map[string]any
+		if err := json.Unmarshal([]byte(text), &first); err != nil || isErr || first["status"] != "creating" {
+			t.Fatalf("first deploy_apply: isErr=%v %s", isErr, text)
+		}
+		next, _ := first["next_args"].(map[string]any)
+		base.mu.Lock()
+		base.slow = false
+		vmsBefore, fipsBefore := base.seen["CreateVM"], base.seen["CreateFloatingIP"]
+		base.mu.Unlock()
+
+		// Pre-check GetVM succeeds (1st call of step 2), then deletes the VM
+		// before ApplyWithOptions lists VMs under the apply lock.
+		cloud.hookMu.Lock()
+		cloud.getCalls = 0
+		cloud.afterGetNth = 1
+		cloud.onAfterGet = func() {
+			base.mu.Lock()
+			base.vms = nil
+			base.mu.Unlock()
+		}
+		cloud.hookMu.Unlock()
+
+		text, isErr = r.handlers["deploy_apply"](context.Background(), next)
+		var m map[string]any
+		if err := json.Unmarshal([]byte(text), &m); err != nil {
+			t.Fatalf("not JSON: %s", text)
+		}
+		if !isErr || m["reason"] != clerrors.CodeVMNotFound {
+			t.Fatalf("expected VM_NOT_FOUND refusal on TOCTOU vanish, got isErr=%v %s", isErr, text)
+		}
+		if !strings.Contains(text, "no new VM was created") && !strings.Contains(text, "новая не создана") {
+			t.Errorf("refusal must state nothing was created: %s", text)
+		}
+		base.mu.Lock()
+		vmsAfter, fipsAfter := base.seen["CreateVM"], base.seen["CreateFloatingIP"]
+		base.mu.Unlock()
+		if vmsAfter != vmsBefore || fipsAfter != fipsBefore {
+			t.Errorf("TOCTOU vanish created billable resources: CreateVM %d→%d, CreateFloatingIP %d→%d", vmsBefore, vmsAfter, fipsBefore, fipsAfter)
+		}
+	})
+
+	t.Run("deploy_apply_vm_replaced_by_namesake_after_precheck", func(t *testing.T) {
+		faultToolsIsolate(t)
+		base := &faultCloud{noDial: true, slow: true}
+		cloud := &toctouCloud{faultCloud: base}
+		dir := t.TempDir()
+		if err := deployplan.Save(dir, withOwnerSSHKey(faultPlan())); err != nil {
+			t.Fatal(err)
+		}
+		r := toctouBudgetRegistry(t, cloud, dir)
+
+		text, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": "plan-0123456789ab", "confirmed": true})
+		var first map[string]any
+		if err := json.Unmarshal([]byte(text), &first); err != nil || isErr || first["status"] != "creating" {
+			t.Fatalf("first deploy_apply: isErr=%v %s", isErr, text)
+		}
+		next, _ := first["next_args"].(map[string]any)
+		base.mu.Lock()
+		base.slow = false
+		vmsBefore, fipsBefore := base.seen["CreateVM"], base.seen["CreateFloatingIP"]
+		origName := base.vms[0].Name
+		base.mu.Unlock()
+
+		// After pre-check GetVM succeeds, replace the original VM with a
+		// different UUID carrying the exact same name.
+		cloud.hookMu.Lock()
+		cloud.getCalls = 0
+		cloud.afterGetNth = 1
+		cloud.onAfterGet = func() {
+			base.mu.Lock()
+			base.vms = []faultVM{{ID: namesakeID, Name: origName, Status: "running", CreatedAt: time.Now()}}
+			base.mu.Unlock()
+		}
+		cloud.hookMu.Unlock()
+
+		text, isErr = r.handlers["deploy_apply"](context.Background(), next)
+		var m map[string]any
+		if err := json.Unmarshal([]byte(text), &m); err != nil {
+			t.Fatalf("not JSON: %s", text)
+		}
+		if !isErr || m["reason"] != clerrors.CodeVMNotFound {
+			t.Fatalf("expected VM_NOT_FOUND refusal on namesake swap, got isErr=%v %s", isErr, text)
+		}
+		if strings.Contains(text, namesakeID) {
+			t.Errorf("must not adopt or leak namesake VM %s: %s", namesakeID, text)
+		}
+		base.mu.Lock()
+		vmsAfter, fipsAfter := base.seen["CreateVM"], base.seen["CreateFloatingIP"]
+		base.mu.Unlock()
+		if vmsAfter != vmsBefore || fipsAfter != fipsBefore {
+			t.Errorf("namesake swap created billable resources: CreateVM %d→%d, CreateFloatingIP %d→%d", vmsBefore, vmsAfter, fipsBefore, fipsAfter)
+		}
+	})
+
+	t.Run("provision_vm_disappears_after_preview_before_execute", func(t *testing.T) {
+		faultToolsIsolate(t)
+		base := &faultCloud{slow: true}
+		cloud := &toctouCloud{faultCloud: base}
+		dir := t.TempDir()
+		r := toctouBudgetRegistry(t, cloud, dir)
+
+		text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+		var first map[string]any
+		if err := json.Unmarshal([]byte(text), &first); err != nil || isErr || first["status"] != "creating" {
+			t.Fatalf("first provision: isErr=%v %s", isErr, text)
+		}
+		next, _ := first["next_args"].(map[string]any)
+		base.mu.Lock()
+		base.slow = false
+		vmsBefore, fipsBefore := base.seen["CreateVM"], base.seen["CreateFloatingIP"]
+		base.mu.Unlock()
+
+		// Step 2 calls GetVM in continuedVM (call 1), then in planProvision's
+		// creatingVMTarget (call 2), and then in provisionVM's creatingVMTarget (call 3).
+		// Delete the VM right after call 2 so pre-check AND preview succeed,
+		// and execution sees 404.
+		cloud.hookMu.Lock()
+		cloud.getCalls = 0
+		cloud.afterGetNth = 2
+		cloud.onAfterGet = func() {
+			base.mu.Lock()
+			base.vms = nil
+			base.mu.Unlock()
+		}
+		cloud.hookMu.Unlock()
+
+		text, isErr = r.handlers["provision"](context.Background(), next)
+		var m map[string]any
+		if err := json.Unmarshal([]byte(text), &m); err != nil {
+			t.Fatalf("not JSON: %s", text)
+		}
+		if !isErr || m["reason"] != clerrors.CodeVMNotFound {
+			t.Fatalf("expected VM_NOT_FOUND refusal on provision TOCTOU vanish, got isErr=%v %s", isErr, text)
+		}
+		if !strings.Contains(text, "no new VM was created") && !strings.Contains(text, "новая не создана") {
+			t.Errorf("refusal must state nothing was created: %s", text)
+		}
+		base.mu.Lock()
+		vmsAfter, fipsAfter := base.seen["CreateVM"], base.seen["CreateFloatingIP"]
+		base.mu.Unlock()
+		if vmsAfter != vmsBefore || fipsAfter != fipsBefore {
+			t.Errorf("provision TOCTOU vanish created billable resources: CreateVM %d→%d, CreateFloatingIP %d→%d", vmsBefore, vmsAfter, fipsBefore, fipsAfter)
+		}
+	})
+
+	t.Run("provision_record_swapped_after_preview_before_execute", func(t *testing.T) {
+		faultToolsIsolate(t)
+		base := &faultCloud{slow: true}
+		cloud := &toctouCloud{faultCloud: base}
+		dir := t.TempDir()
+		r := toctouBudgetRegistry(t, cloud, dir)
+
+		text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+		var first map[string]any
+		if err := json.Unmarshal([]byte(text), &first); err != nil || isErr || first["status"] != "creating" {
+			t.Fatalf("first provision: isErr=%v %s", isErr, text)
+		}
+		next, _ := first["next_args"].(map[string]any)
+		base.mu.Lock()
+		base.slow = false
+		vmsBefore, fipsBefore := base.seen["CreateVM"], base.seen["CreateFloatingIP"]
+		base.mu.Unlock()
+
+		// Right after preview succeeds, replace the local creating record with
+		// a namesake record pointing to a different VM ID.
+		cloud.hookMu.Lock()
+		cloud.getCalls = 0
+		cloud.afterGetNth = 2
+		cloud.onAfterGet = func() {
+			path := state.DefaultPath(dir)
+			sf, err := state.Read(path)
+			if err != nil {
+				return
+			}
+			for i := range sf.Deployments {
+				sf.Deployments[i].ID = namesakeID
+				sf.Deployments[i].VMID = namesakeID
+			}
+			_ = state.Write(path, sf)
+		}
+		cloud.hookMu.Unlock()
+
+		text, isErr = r.handlers["provision"](context.Background(), next)
+		var m map[string]any
+		if err := json.Unmarshal([]byte(text), &m); err != nil {
+			t.Fatalf("not JSON: %s", text)
+		}
+		if !isErr || m["reason"] != clerrors.CodeVMNotFound {
+			t.Fatalf("expected VM_NOT_FOUND refusal on record swap, got isErr=%v %s", isErr, text)
+		}
+		if !strings.Contains(text, "no new VM was created") && !strings.Contains(text, "новая не создана") {
+			t.Errorf("refusal must state nothing was created: %s", text)
+		}
+		base.mu.Lock()
+		vmsAfter, fipsAfter := base.seen["CreateVM"], base.seen["CreateFloatingIP"]
+		base.mu.Unlock()
+		if vmsAfter != vmsBefore || fipsAfter != fipsBefore {
+			t.Errorf("provision record swap created billable resources: CreateVM %d→%d, CreateFloatingIP %d→%d", vmsBefore, vmsAfter, fipsBefore, fipsAfter)
+		}
+	})
 }

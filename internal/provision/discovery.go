@@ -124,7 +124,7 @@ func listAll[T any](a *CloudRuAdapter, ctx context.Context, path string, q url.V
 	return items, err
 }
 
-var errMissingListPage = errors.New("a promised list page was not found")
+var errMissingListPage = i18n.Err("a promised list page was not found", "обещанная страница списка не найдена")
 
 func invalidListPage(path string) error {
 	return clierrors.New(clierrors.CodeAPIError, i18n.Tf("incomplete or invalid list response for %s", "неполный или некорректный список %s", path), hintUnexpectedFormatVerbose())
@@ -488,7 +488,7 @@ func (a *CloudRuAdapter) ListSecurityGroupRules(ctx context.Context, sgID string
 	return nil, pager.Named(base, pager.TooManyPages(sgRulesMaxPages))
 }
 
-var errRuleGroupMissing = errors.New("compute reported a missing security group")
+var errRuleGroupMissing = i18n.Err("compute reported a missing security group", "сервис вычислений сообщил об отсутствующей группе безопасности")
 
 // Compute uses both JSON objects and arrays for resource errors. Only an
 // explicit not-found message can trigger the independent inventory read.

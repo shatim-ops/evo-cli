@@ -68,6 +68,7 @@ func TestUncodedReason(t *testing.T) {
 		{"URL не разбирается", &url.Error{Op: "parse", URL: "::", Err: errors.New("missing protocol scheme")}, nil, clierrors.CodeUsage, 1},
 		// Операция облака завершилась ошибкой.
 		{"операция", errors.New("mk8s operation op-1 failed: quota exceeded"), nil, clierrors.CodeAPIError, 5},
+		{"операция (RU)", errors.New("операция mk8s op-1 завершилась ошибкой: quota exceeded"), nil, clierrors.CodeAPIError, 5},
 		// kubectl / helm.
 		{"kubectl: сервер отказал", exitErr, map[string]any{"output": "Error from server (Forbidden): pods is forbidden"}, clierrors.CodeAPIError, 5},
 		{"kubectl: не найдено", exitErr, map[string]any{"output": `Error from server (NotFound): pods "x" not found`}, clierrors.CodeNotFound, 4},

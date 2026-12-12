@@ -186,11 +186,13 @@ func (s *Registry) handleOrgProjects(ctx context.Context, args map[string]any) (
 		return failed(ctx, s.diagnosticError(orgHTTPError(he)), nil), true
 	}
 	if errors.As(err, &he) {
-		hint := "Not an error: the key works in the active project (whoami). Pass project_id where a tool takes one."
+		hint := i18n.T("Not an error: the key works in the active project (whoami). Pass project_id where a tool takes one.",
+			"Это не ошибка: ключ работает в активном проекте (evo whoami). Передавайте project_id там, где инструмент его принимает.")
 		if active == "" {
 			// No active project: "the key works in the active project" was
 			// wrong exactly where it was shown (release audit, R-13).
-			hint = orgNoProjectHint
+			hint = i18n.T(orgNoProjectHint,
+				"Проект не задан, а этот ключ не может получить список проектов (ключ сервисного аккаунта никогда не может). Возьмите UUID проекта из консоли Cloud.ru (того проекта, где у сервисного аккаунта есть роли) и задайте его: evo configure --project-id <uuid>, CLOUDRU_PROJECT_ID или project_id там, где инструмент его принимает.")
 		}
 		return toJSON(map[string]any{
 			"projects":    nil,
@@ -274,7 +276,7 @@ func orgHTTPError(he *adminHTTPError) error {
 	case he.Status == http.StatusTooManyRequests:
 		code, hint = clierrors.CodeAPIRateLimited, i18n.T("Too many requests; retry in a minute.", "Слишком много запросов. Повторите через минуту.")
 	}
-	return clierrors.Wrap(code, "Organization API: "+he.Error(), hint, he)
+	return clierrors.Wrap(code, i18n.T("Organization API: ", "Сбой Organization API: ")+he.Error(), hint, he)
 }
 
 // quotaUsagesURL is the quota usages of the organization API, of the
@@ -294,7 +296,7 @@ func QuotaProbe(ctx context.Context, tp auth.TokenProvider, projectID string) er
 	_, err := tokenGET(ctx, tp, quotaUsagesURL(projectID))
 	var he *adminHTTPError
 	if errors.As(err, &he) && he.Status == http.StatusForbidden {
-		return fmt.Errorf("%w: %s", engine.ErrQuotasForbidden, he.Msg)
+		return fmt.Errorf(i18n.T("%w: %s", "%w: %s"), engine.ErrQuotasForbidden, he.Msg)
 	}
 	return err
 }

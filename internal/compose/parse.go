@@ -224,7 +224,7 @@ func parsePorts(svc map[string]interface{}) ([]PortMapping, []string, error) {
 	}
 	portsList, ok := portsRaw.([]interface{})
 	if !ok {
-		return nil, nil, fmt.Errorf("ports must be a list")
+		return nil, nil, fmt.Errorf("%s", i18n.T("ports must be a list", "поле ports должно быть списком"))
 	}
 
 	var (
@@ -252,7 +252,7 @@ func parsePorts(svc map[string]interface{}) ([]PortMapping, []string, error) {
 		case map[string]interface{}:
 			ms, err = parseLongPort(v)
 		default:
-			err = fmt.Errorf("unsupported port entry %v", v)
+			err = fmt.Errorf(i18n.T("unsupported port entry %v", "неподдерживаемая запись порта %v"), v)
 		}
 		if err != nil {
 			return nil, nil, err
@@ -327,7 +327,7 @@ func parsePortString(s string) ([]PortMapping, error) {
 		s = s[:idx]
 	}
 	if proto != "tcp" && proto != "udp" && proto != "sctp" {
-		return nil, fmt.Errorf("port %q: unknown protocol %q", orig, proto)
+		return nil, fmt.Errorf(i18n.T("port %q: unknown protocol %q", "порт %q: неизвестный протокол %q"), orig, proto)
 	}
 	s = strings.TrimSpace(s)
 
@@ -335,7 +335,7 @@ func parsePortString(s string) ([]PortMapping, error) {
 	if strings.HasPrefix(s, "[") { // [::1]:8080:80
 		end := strings.Index(s, "]")
 		if end < 0 || end+1 >= len(s) || s[end+1] != ':' {
-			return nil, fmt.Errorf("port %q: bad IPv6 address", orig)
+			return nil, fmt.Errorf(i18n.T("port %q: bad IPv6 address", "порт %q: некорректный адрес IPv6"), orig)
 		}
 		hostIP, s = s[1:end], s[end+2:]
 		if !strings.Contains(s, ":") {
@@ -352,17 +352,17 @@ func parsePortString(s string) ([]PortMapping, error) {
 	case len(parts) == 3 && hostIP == "":
 		hostIP, hostPart, contPart = parts[0], parts[1], parts[2]
 	default:
-		return nil, fmt.Errorf("port %q: expected [IP:][HOST:]CONTAINER", orig)
+		return nil, fmt.Errorf(i18n.T("port %q: expected [IP:][HOST:]CONTAINER", "порт %q: ожидается формат [IP:][HOST:]CONTAINER"), orig)
 	}
 
 	cLo, cHi, err := parsePortRange(contPart)
 	if err != nil {
-		return nil, fmt.Errorf("port %q: %v", orig, err)
+		return nil, fmt.Errorf(i18n.T("port %q: %v", "порт %q: %v"), orig, err)
 	}
 	var hLo, hHi int
 	if hostPart != "" {
 		if hLo, hHi, err = parsePortRange(hostPart); err != nil {
-			return nil, fmt.Errorf("port %q: %v", orig, err)
+			return nil, fmt.Errorf(i18n.T("port %q: %v", "порт %q: %v"), orig, err)
 		}
 	}
 
@@ -379,7 +379,7 @@ func parsePortString(s string) ([]PortMapping, error) {
 	case cLo == cHi: // a host range for one container port: Docker picks one
 		out = append(out, PortMapping{Container: cLo, Protocol: proto, HostIP: hostIP})
 	default:
-		return nil, fmt.Errorf("port %q: host and container ranges differ in size", orig)
+		return nil, fmt.Errorf(i18n.T("port %q: host and container ranges differ in size", "порт %q: диапазоны портов хоста и контейнера различаются по размеру"), orig)
 	}
 	return out, nil
 }
@@ -400,7 +400,7 @@ func parsePortRange(s string) (int, int, error) {
 		return 0, 0, err
 	}
 	if b < a {
-		return 0, 0, fmt.Errorf("range %q is reversed", s)
+		return 0, 0, fmt.Errorf(i18n.T("range %q is reversed", "диапазон %q задан в обратном порядке"), s)
 	}
 	return a, b, nil
 }
@@ -408,7 +408,7 @@ func parsePortRange(s string) (int, int, error) {
 func parsePortNumber(s string) (int, error) {
 	n, err := strconv.Atoi(strings.TrimSpace(s))
 	if err != nil || n < 1 || n > 65535 {
-		return 0, fmt.Errorf("%q is not a port number (1-65535)", s)
+		return 0, fmt.Errorf(i18n.T("%q is not a port number (1-65535)", "%q не является номером порта (1-65535)"), s)
 	}
 	return n, nil
 }
@@ -427,7 +427,7 @@ func parseLongPort(m map[string]interface{}) ([]PortMapping, error) {
 	}
 	target := str("target")
 	if target == "" {
-		return nil, fmt.Errorf("port %v: target is required", m)
+		return nil, fmt.Errorf(i18n.T("port %v: target is required", "порт %v: требуется поле target"), m)
 	}
 	s := target
 	if pub := str("published"); pub != "" {
@@ -468,14 +468,14 @@ func parseResources(svc map[string]interface{}) (Resources, error) {
 		f, err := parseFloat(cpus)
 		// 4096 vCPU is beyond any flavor and keeps int conversions sane.
 		if err != nil || f < 0 || f > 4096 {
-			return Resources{}, fmt.Errorf("cpus %v is not a number of CPUs", cpus)
+			return Resources{}, fmt.Errorf(i18n.T("cpus %v is not a number of CPUs", "значение cpus %v не является числом CPU"), cpus)
 		}
 		res.CPUCores = f
 	}
 	if mem, ok := limits["memory"]; ok {
 		mb, err := parseMemory(mem)
 		if err != nil {
-			return Resources{}, fmt.Errorf("memory %v: %v", mem, err)
+			return Resources{}, fmt.Errorf(i18n.T("memory %v: %v", "память %v: %v"), mem, err)
 		}
 		res.MemoryMB = mb
 	}
@@ -496,10 +496,10 @@ func parseFloat(v interface{}) (float64, error) {
 	case int:
 		f = float64(val)
 	default:
-		return 0, fmt.Errorf("not a number")
+		return 0, fmt.Errorf("%s", i18n.T("not a number", "не является числом"))
 	}
 	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, fmt.Errorf("not a finite number")
+		return 0, fmt.Errorf("%s", i18n.T("not a finite number", "не является конечным числом"))
 	}
 	return f, nil
 }
@@ -533,14 +533,14 @@ func parseMemory(v interface{}) (int, error) {
 		}
 		f, err := strconv.ParseFloat(num, 64)
 		if err != nil {
-			return 0, fmt.Errorf("not a byte value (use e.g. 512M or 1G)")
+			return 0, fmt.Errorf("%s", i18n.T("not a byte value (use e.g. 512M or 1G)", "не является размером в байтах (например, 512M или 1G)"))
 		}
 		n = f * mult
 	default:
-		return 0, fmt.Errorf("not a byte value (use e.g. 512M or 1G)")
+		return 0, fmt.Errorf("%s", i18n.T("not a byte value (use e.g. 512M or 1G)", "не является размером в байтах (например, 512M или 1G)"))
 	}
 	if math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n/(1<<20) > maxMemoryMB {
-		return 0, fmt.Errorf("out of range")
+		return 0, fmt.Errorf("%s", i18n.T("out of range", "вне допустимого диапазона"))
 	}
 	return int(math.Ceil(n / (1 << 20))), nil
 }

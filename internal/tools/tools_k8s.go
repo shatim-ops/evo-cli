@@ -443,7 +443,7 @@ func (s *Registry) handleK8sKubeconfig(ctx context.Context, args map[string]any)
 	}
 	embedded, e := mk8s.EmbedToken(plain, tok)
 	if e != nil {
-		return errResult(fmt.Errorf("embed_token: %w", e)), true
+		return errResult(fmt.Errorf(i18n.T("embed_token: %w", "embed_token: %w"), e)), true
 	}
 	return toJSON(map[string]any{
 		"kubeconfig": embedded,

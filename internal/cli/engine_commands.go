@@ -116,7 +116,7 @@ func engineCmd(cmd *cobra.Command, tool string) *cobra.Command {
 func callEngineTool(cmd *cobra.Command, tool string, args map[string]any, c *tools.Caller) (string, error) {
 	t, ok := registryOf(cmd).Lookup(tool)
 	if !ok {
-		return "", fmt.Errorf("no tool %s", tool)
+		return "", fmt.Errorf(i18n.T("no tool %s", "инструмент %s недоступен"), tool)
 	}
 	text, isErr := t.Handler(tools.WithCaller(cmd.Context(), c), args)
 	if isErr {

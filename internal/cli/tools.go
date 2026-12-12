@@ -788,8 +788,12 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 	opts := confirm.Options{Yes: flagYes, DryRun: flagDryRun, JSON: flagJSON,
 		Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr()}
 
+	cmdLabel := ""
+	if human {
+		cmdLabel = toolCommandPath(t)
+	}
 	if t.Mutating && !takesConfirmed(t) {
-		ok, err := confirm.Ask(ctx, confirm.Preview{Action: t.Name, Summary: callSummary(t.Name),
+		ok, err := confirm.Ask(ctx, confirm.Preview{Action: t.Name, Label: cmdLabel, Summary: callSummary(t.Name),
 			Lines: argLines(args), Details: args}, opts)
 		if !ok {
 			return "", err
@@ -846,6 +850,9 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			}
 		} else {
 			preview = toolPreviewForView(t.Name, resp, t.CLI.Render)
+		}
+		if cmdLabel != "" {
+			preview.Label = cmdLabel
 		}
 		ask := opts
 		if interrupted != nil {
@@ -1268,7 +1275,7 @@ func toolError(text string, h toolHints) error {
 	if reason == clerrors.ReasonInterrupted {
 		// The tool was cancelled (D69): exit code 130, reason INTERRUPTED,
 		// as a command the person interrupted.
-		return fmt.Errorf("%w: %w", context.Canceled, ce)
+		return fmt.Errorf(i18n.T("%w: %w", "%w: %w"), context.Canceled, ce)
 	}
 	return ce
 }

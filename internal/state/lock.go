@@ -106,7 +106,7 @@ func Update(path string, maxWait time.Duration, change func(*File) error) error 
 
 // ErrFileLocked is returned by FileLock when another holder kept the lock
 // for the whole wait.
-var ErrFileLocked = errors.New("held by another process")
+var ErrFileLocked = i18n.Err("held by another process", "заблокировано другим процессом")
 
 // FileLock takes an exclusive OS file lock on lockPath (created 0600 in a
 // private directory), waiting up to maxWait for another holder to release

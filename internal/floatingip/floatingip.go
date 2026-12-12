@@ -41,7 +41,7 @@ type LostError struct {
 }
 
 func (e *LostError) Error() string {
-	return "floating IP " + e.Name + ": the create got no answer: " + e.Err.Error()
+	return i18n.Tf("floating IP %s: the create got no answer: %s", "плавающий IP %s: запрос создания остался без ответа: %s", e.Name, e.Err.Error())
 }
 
 func (e *LostError) Unwrap() error { return e.Err }
@@ -54,8 +54,9 @@ type AskError struct {
 }
 
 func (e *AskError) Error() string {
-	return "floating IP " + e.Mark.Name + ", requested " + e.Mark.RequestedAt.UTC().Format(time.RFC3339) +
-		", got no answer and its address could not be identified: a person decides whether to reserve another"
+	return i18n.Tf("floating IP %s, requested %s, got no answer and its address could not be identified: a person decides whether to reserve another",
+		"плавающий IP %s (запрошен %s) остался без ответа, и адрес не удалось определить: решение о резервировании другого принимает человек",
+		e.Mark.Name, e.Mark.RequestedAt.UTC().Format(time.RFC3339))
 }
 
 // AsLost and AsAsk unwrap the errors of this package.
@@ -112,7 +113,7 @@ func Reserve(ctx context.Context, cloud provision.CloudAPI, req provision.Create
 		return nil, err
 	}
 	if err == nil {
-		err = stderrors.New("the create answered no floating IP id")
+		err = stderrors.New(i18n.T("the create answered no floating IP id", "ответ на создание не содержит ID плавающего IP"))
 	}
 	match := func(f provision.FloatingIP) bool { return f.Description == req.Description && (own == nil || own(f)) }
 	if f := Lookup(ctx, cloud, req.ProjectID, req.Name, match, interval, say); f != nil {

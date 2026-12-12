@@ -5,6 +5,7 @@
 package i18n
 
 import (
+	"errors"
 	"sync"
 	"testing"
 )
@@ -92,5 +93,22 @@ func TestUnsupported(t *testing.T) {
 		if got := Unsupported(lang); got != want {
 			t.Errorf("Unsupported(%q) = %v, want %v", lang, got, want)
 		}
+	}
+}
+
+func TestErr(t *testing.T) {
+	defer SetLang(Lang())
+	a := Err("locked", "заблокировано")
+	b := Err("locked", "заблокировано")
+	if errors.Is(a, b) {
+		t.Fatal("distinct Err sentinels must not match each other")
+	}
+	SetLang(EN)
+	if got := a.Error(); got != "locked" {
+		t.Errorf("EN = %q, want locked", got)
+	}
+	SetLang(RU)
+	if got := a.Error(); got != "заблокировано" {
+		t.Errorf("RU = %q, want заблокировано", got)
 	}
 }

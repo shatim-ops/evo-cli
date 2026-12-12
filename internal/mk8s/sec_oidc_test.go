@@ -6,10 +6,13 @@ package mk8s
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 type recordTransport struct{ hosts []string }
@@ -122,6 +125,58 @@ func TestFetchOIDCToken_Retries5xx(t *testing.T) {
 		tok, err := FetchOIDCToken(context.Background(), DefaultOIDCTokenURL, "k", "s")
 		if rt.calls != tc.calls || (err == nil) != tc.ok || (tc.ok && tok != "t") {
 			t.Errorf("%v: %d requests, token %q, err %v; want %d requests, ok=%v", tc.codes, rt.calls, tok, err, tc.calls, tc.ok)
+		}
+	}
+}
+
+type canaryBodyTransport struct {
+	status int
+	body   string
+}
+
+func (c canaryBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: c.status,
+		Body:       io.NopCloser(strings.NewReader(c.body)),
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Request:    req,
+	}, nil
+}
+
+// OIDC token exchange failures must report only the HTTP status and a fixed
+// localized explanation — never raw response body bytes that could echo
+// sensitive request or token material into CLI diagnostics or MCP answers.
+func TestFetchOIDCToken_ErrorBodyNotLeaked(t *testing.T) {
+	orig, origDelay := oidcClient, oidcRetryDelay
+	prevLang := i18n.Lang()
+	t.Cleanup(func() {
+		oidcClient, oidcRetryDelay = orig, origDelay
+		i18n.SetLang(prevLang)
+	})
+	oidcRetryDelay = 0
+
+	const canary = "CANARY-OIDC-SECRET-ECHO-918273"
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		for _, status := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusBadGateway} {
+			t.Run(fmt.Sprintf("%s_%d", lang, status), func(t *testing.T) {
+				i18n.SetLang(lang)
+				oidcClient = &http.Client{
+					Transport:     canaryBodyTransport{status: status, body: `{"error":"invalid_client","echo":"` + canary + `"}`},
+					CheckRedirect: orig.CheckRedirect,
+				}
+				_, err := FetchOIDCToken(context.Background(), DefaultOIDCTokenURL, "k", "s")
+				if err == nil {
+					t.Fatalf("HTTP %d: expected error, got nil", status)
+				}
+				got := err.Error()
+				if strings.Contains(got, canary) {
+					t.Errorf("OIDC error leaked response body canary %q: %q", canary, got)
+				}
+				wantStatus := fmt.Sprintf("HTTP %d", status)
+				if !strings.Contains(got, wantStatus) {
+					t.Errorf("OIDC error %q missing %q", got, wantStatus)
+				}
+			})
 		}
 	}
 }

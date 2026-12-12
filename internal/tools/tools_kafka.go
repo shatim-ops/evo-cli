@@ -535,7 +535,7 @@ func (s *Registry) planKafkaDelete(ctx context.Context, args map[string]any) (*P
 		func(ctx context.Context) (string, bool) {
 			op, err := cli.DeleteCluster(ctx, id)
 			if err != nil {
-				if msg := fmt.Sprintf("delete cluster: %v", err); strings.Contains(msg, "API 500") {
+				if msg := i18n.Tf("delete cluster: %v", "удаление кластера: %v", err); strings.Contains(msg, "API 500") {
 					// Cloud.ru answers 500 to the delete of a cluster still being
 					// created (register DB-17) and of a FAILED one (G13-19).
 					return errResult(clierrors.New(clierrors.CodeAPIError, msg, i18n.T(

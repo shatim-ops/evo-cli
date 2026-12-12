@@ -180,7 +180,8 @@ func LockApply(stateDir string, p *Plan) (unlock func(), err error) {
 	sum := sha256.Sum256([]byte(p.ProjectID + "/" + p.VM.Name))
 	unlock, err = state.FileLock(filepath.Join(dir, "apply-"+hex.EncodeToString(sum[:8])+".lock"), 0)
 	if errors.Is(err, state.ErrFileLocked) {
-		return nil, fmt.Errorf("another deploy_apply for VM %q is running; wait for it to finish, then call deploy_apply again (the VM is adopted, not recreated)", p.VM.Name)
+		return nil, fmt.Errorf(i18n.T("another deploy_apply for VM %q is running; wait for it to finish, then call deploy_apply again (the VM is adopted, not recreated)",
+			"для ВМ %q уже выполняется другой evo deploy apply; дождитесь завершения и повторите evo deploy apply (ВМ будет подхвачена, а не создана заново)"), p.VM.Name)
 	}
 	return unlock, err
 }

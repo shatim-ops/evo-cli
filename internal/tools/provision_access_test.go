@@ -51,7 +51,7 @@ func TestProvisionRetainsOtherProjectsWhenVMIsGone(t *testing.T) {
 	if err := state.Write(path, &state.File{Deployments: []state.DeploymentRecord{foreign, row, legacy}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := creatingVM(withCallProject(t.Context(), project), eng, row.VMName, true); err != nil {
+	if _, _, err := creatingVM(withCallProject(t.Context(), project), eng, row.VMName, "", true); err != nil {
 		t.Fatal(err)
 	}
 	sf, err := state.Read(path)

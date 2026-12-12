@@ -67,7 +67,7 @@ type Params struct {
 // mutates Cloud.ru. The caller is expected to Save() the returned plan.
 func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p Params) (*Plan, error) {
 	if projectID == "" {
-		return nil, fmt.Errorf("project_id is required")
+		return nil, fmt.Errorf("%s", i18n.T("project_id is required", "требуется project_id"))
 	}
 	if err := provision.CheckBootDiskGB(p.DiskGB); err != nil {
 		return nil, err
@@ -101,7 +101,7 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 		}
 	}
 	if !uuidRe.MatchString(zone.ID) {
-		return nil, fmt.Errorf("could not resolve availability zone %q to a UUID", zoneInput)
+		return nil, fmt.Errorf(i18n.T("could not resolve availability zone %q to a UUID", "не удалось определить UUID зоны доступности %q"), zoneInput)
 	}
 	if err := provision.ClosedZoneError(zones, zone.ID); err != nil {
 		return nil, err
@@ -166,7 +166,10 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 	}
 	subnet := pickSubnet(subnets, zone.ID, zone.Name)
 	if subnet == nil {
-		return nil, fmt.Errorf("no subnet found for project/zone %s — create a network+subnet in the Cloud.ru console first", zone.Name)
+		return nil, clierrors.New(clierrors.CodeUsage,
+			i18n.Tf("no subnet found for project/zone %s — create a network+subnet in the Cloud.ru console first",
+				"не найдена подсеть для проекта и зоны %s — сначала создайте сеть и подсеть в консоли Cloud.ru", zone.Name),
+			"")
 	}
 	subnetID := subnet.ID
 	if subnet.NoDNS() {
@@ -183,8 +186,9 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 	i := provision.PickSecurityGroup(sgs, zone.ID, zone.Name)
 	if i < 0 {
 		return nil, clierrors.New(clierrors.CodeConfigInvalid,
-			fmt.Sprintf("no security group for zone %s in the project", zone.Name),
-			"Create a security group whose name contains the zone name (e.g. 'web_"+zone.Name+"') in the Cloud.ru console, or plan in another zone.")
+			i18n.Tf("no security group for zone %s in the project", "в проекте нет группы безопасности для зоны %s", zone.Name),
+			i18n.Tf("Create a security group whose name contains the zone name (e.g. 'web_%s') in the Cloud.ru console, or plan in another zone.",
+				"Создайте в консоли Cloud.ru группу безопасности с именем зоны в названии (например, 'web_%s') или спланируйте в другой зоне.", zone.Name))
 	}
 	sgID := sgs[i].ID
 	// The rules a new VM needs (ingress TCP 22, system egress): a warning
@@ -443,7 +447,7 @@ func pickImage(ctx context.Context, cloud provision.CloudAPI, projectID, want st
 	if len(list) > 0 {
 		return *list[0], false, nil
 	}
-	return provision.Image{}, false, fmt.Errorf("no images available")
+	return provision.Image{}, false, fmt.Errorf("%s", i18n.T("no images available", "нет доступных образов"))
 }
 
 // ParseOwnerPublicKey validates a caller-supplied OpenSSH public key without

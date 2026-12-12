@@ -278,11 +278,11 @@ func noticeFromCache(c cacheFile, currentVersion string, now time.Time) Notice {
 // a GitHub releases/latest Location redirect header for cloud-ru/evo-cmcp.
 func parseReleaseLocation(loc string) (string, error) {
 	if loc == "" || len(loc) > 512 {
-		return "", errors.New("empty or oversized location")
+		return "", errors.New(i18n.T("empty or oversized location", "пустой или слишком длинный заголовок Location"))
 	}
 	for _, r := range loc {
 		if r < 0x21 || r > 0x7e {
-			return "", errors.New("disallowed character in location")
+			return "", errors.New(i18n.T("disallowed character in location", "недопустимый символ в заголовке Location"))
 		}
 	}
 	u, err := neturl.Parse(loc)
@@ -290,16 +290,16 @@ func parseReleaseLocation(loc string) (string, error) {
 		return "", err
 	}
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return "", errors.New("disallowed location components")
+		return "", errors.New(i18n.T("disallowed location components", "недопустимые компоненты адреса в заголовке Location"))
 	}
 	if u.Scheme != "" || u.Host != "" {
 		if !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Hostname(), "github.com") || u.Port() != "" {
-			return "", errors.New("disallowed location host or scheme")
+			return "", errors.New(i18n.T("disallowed location host or scheme", "недопустимый хост или протокол в заголовке Location"))
 		}
 	}
 	tag, ok := strings.CutPrefix(u.Path, expectedTagPathPrefix)
 	if !ok || !semverRe.MatchString(tag) {
-		return "", errors.New("location does not point to a stable evo-cmcp release tag")
+		return "", errors.New(i18n.T("location does not point to a stable evo-cmcp release tag", "адрес не указывает на стабильный релизный тег evo-cmcp"))
 	}
 	return tag, nil
 }
@@ -336,7 +336,7 @@ func fetchLatestTag(ctx context.Context, timeout time.Duration) (string, error) 
 	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
 		return parseReleaseLocation(resp.Header.Get("Location"))
 	default:
-		return "", fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return "", fmt.Errorf(i18n.T("unexpected status %d", "неожиданный статус HTTP %d"), resp.StatusCode)
 	}
 }
 

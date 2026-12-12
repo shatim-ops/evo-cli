@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // Limit is the most the journal file holds over the whole dogfood. A record
@@ -319,4 +320,4 @@ func Export(dst string) (Summary, error) {
 }
 
 // ErrEmpty: there is no journal to export yet.
-var ErrEmpty = errors.New("the journal is empty")
+var ErrEmpty = i18n.Err("the journal is empty", "журнал пуст")

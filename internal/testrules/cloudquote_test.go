@@ -45,9 +45,7 @@ const stepKey = "step: "
 // leaves it in the same PR, a new place fails the test. The errors and
 // refusals closed in 1.9 (owner's decision 14.11, before rc.1). Closes by
 // 1.10.
-var unquotedCloudSteps = map[string]int{
-	"internal/tools/tools.go|Registry.provisionVM": 2,
-}
+var unquotedCloudSteps = map[string]int{}
 
 // unquotedCloudLocals are the places the detector found when it learned to
 // follow a status, a state or an id of the cloud through a local variable
@@ -81,8 +79,8 @@ var unquotedCloudFlows = map[string]int{
 	"internal/deployplan/apply.go|finishApply":                    1,
 	"internal/engine/create_preview.go|flavorNotFound":            1,
 	"internal/engine/deploy.go|Engine.Deploy":                     1,
-	"internal/engine/deploy.go|Engine.awaitCreated":               5,
-	"internal/engine/deploy.go|Engine.provisionVM":                12,
+	"internal/engine/deploy.go|Engine.awaitCreated":               2,
+	"internal/engine/deploy.go|Engine.provisionVM":                9,
 	"internal/engine/deploy.go|Engine.settledBootFIP":             1,
 	"internal/engine/deploy.go|Engine.waitBootFIP":                1,
 	"internal/engine/deploy.go|Engine.waitVMGone":                 1,
@@ -102,7 +100,7 @@ var unquotedCloudFlows = map[string]int{
 	"internal/tools/intent_targets.go|groupTarget":                1,
 	"internal/tools/intent_targets.go|vmTarget":                   1,
 	"internal/tools/tools.go|Registry.planDestroyTargeted":        2,
-	"internal/tools/tools.go|Registry.provisionVM":                9,
+	"internal/tools/tools.go|Registry.provisionVM":                3,
 	"internal/tools/tools.go|destroyDeleting":                     1,
 	"internal/tools/tools.go|destroyTargetPreview":                3,
 	"internal/tools/tools.go|fipLeftAnswer":                       1,
@@ -111,7 +109,7 @@ var unquotedCloudFlows = map[string]int{
 	"internal/tools/tools_ca.go|Registry.planCaStartStop":         1,
 	"internal/tools/tools_ca.go|caStartStopAnswer":                1,
 	"internal/tools/tools_certmanager.go|certNameTaken":           1,
-	"internal/tools/tools_deploy.go|Registry.applyDeployPlan":     9,
+	"internal/tools/tools_deploy.go|Registry.applyDeployPlan":     1,
 	"internal/tools/tools_disk.go|Registry.listedVM":              1,
 	"internal/tools/tools_disk.go|diskAtLimit.Error":              1,
 	"internal/tools/tools_dns.go|Registry.dnsZoneLinked":          1,

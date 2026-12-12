@@ -154,9 +154,9 @@ type TooLargeError struct {
 
 func (e *TooLargeError) Error() string {
 	if e.Size > 0 {
-		return fmt.Sprintf("object is %d bytes, over the %d-byte limit", e.Size, e.Limit)
+		return i18n.Tf("object is %d bytes, over the %d-byte limit", "размер объекта %d байт превышает лимит %d байт", e.Size, e.Limit)
 	}
-	return fmt.Sprintf("object is over the %d-byte limit", e.Limit)
+	return i18n.Tf("object is over the %d-byte limit", "размер объекта превышает лимит %d байт", e.Limit)
 }
 
 // GetObject returns an object's bytes, at most limit of them (limit <= 0:
