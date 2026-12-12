@@ -1653,7 +1653,7 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 		if e != nil {
 			return answered(s.deleteFailed("release_floating_ip", id, fmt.Errorf(i18n.T("floating IP %q: %w", "адрес floating IP %q: %w"), id, e))), nil
 		}
-		fipID, fipIP, state, onNAT = id, f.IPAddress, f.State, f.OnNATGateway()
+		fipID, fipIP, state, onNAT = id, f.IPAddress, f.EffectiveState(), f.OnNATGateway()
 	} else {
 		fips, e := eng.Cloud.ListFloatingIPs(ctx, projectID)
 		if e != nil {
@@ -1661,7 +1661,7 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 		}
 		for _, f := range fips {
 			if f.IPAddress == ip {
-				fipID, fipIP, state, onNAT = f.ID, f.IPAddress, f.State, f.OnNATGateway()
+				fipID, fipIP, state, onNAT = f.ID, f.IPAddress, f.EffectiveState(), f.OnNATGateway()
 				break
 			}
 		}
@@ -1669,6 +1669,20 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 			return answered(s.deleteFailedAs("release_floating_ip", "ip_address", ip, clierrors.New(clierrors.CodeNotFound,
 				i18n.Tf("no floating IP with address %q in this project", "в проекте нет floating IP с адресом %q", ip), ""))), nil
 		}
+	}
+
+	state = strings.TrimSpace(state)
+	if statusGone(state) {
+		if id != "" {
+			return answered(s.deleteFailed("release_floating_ip", id, clierrors.New(clierrors.CodeNotFound,
+				i18n.Tf("floating IP %s is %s", "floating IP %s в состоянии %s", firstNonEmptyStr(fipIP, fipID), quoteCloud(state)), ""))), nil
+		}
+		return answered(s.deleteFailedAs("release_floating_ip", "ip_address", ip, clierrors.New(clierrors.CodeNotFound,
+			i18n.Tf("floating IP %s is %s", "floating IP %s в состоянии %s", firstNonEmptyStr(fipIP, fipID), quoteCloud(state)), ""))), nil
+	}
+	target := map[string]any{"id": fipID, "ip_address": fipIP, "status": state}
+	if deleting := alreadyDeleting(firstNonEmptyStr(fipIP, fipID), state, target); deleting != nil {
+		return deleting, nil
 	}
 
 	// A SNAT gateway's address goes with the gateway: the API refuses to
@@ -1685,14 +1699,14 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 	}
 
 	// Safety: never release an IP that is attached to a VM.
-	if state == "in_use" {
+	if strings.EqualFold(state, "in_use") {
 		msg := fmt.Sprintf("floating IP %s (%s) is in use by a VM — detach it from the VM first; not released", fipIP, quoteCloud(fipID))
 		return answered(errAnswer(clierrors.New(clierrors.CodeUsage, msg,
 			i18n.T("Detach it from the VM, then release it.", "Отвяжите его от ВМ, затем освободите.")),
 			map[string]any{"status": "refused", "message": msg, "id": fipID, "ip_address": fipIP}), true), nil
 	}
 
-	if refused := passingRefusal(fipIP, fipID, state, map[string]any{"id": fipID, "ip_address": fipIP, "status": state}); refused != nil {
+	if refused := passingRefusal(fipIP, fipID, state, target); refused != nil {
 		return refused, nil
 	}
 	preview := map[string]any{"message": i18n.Tf("release_floating_ip releases floating IP %s: the address leaves the project.",
@@ -1740,7 +1754,7 @@ func (s *Registry) handleListFloatingIPs(ctx context.Context, args map[string]an
 			"id":          f.ID,
 			"name":        f.Name,
 			"ip_address":  f.IPAddress,
-			"state":       f.State,
+			"state":       f.EffectiveState(),
 			"available":   f.Available(),
 			"nat_gateway": f.OnNATGateway(),
 		}

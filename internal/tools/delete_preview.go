@@ -33,9 +33,10 @@ func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]an
 	}
 	name, _ := m["name"].(string)
 	status, _ := m["status"].(string)
-	if status == "" {
+	if strings.TrimSpace(status) == "" {
 		status, _ = m["state"].(string)
 	}
+	status = strings.TrimSpace(status)
 	label := id
 	if name != "" {
 		label = fmt.Sprintf("%s (%s)", quoteCloud(name), id)
@@ -47,7 +48,7 @@ func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]an
 	// The state as every delete names it; status stays the service's own
 	// word in the answer's fields.
 	decl := decls[tool].Delete
-	state := strings.TrimPrefix(status, decl.statePrefix)
+	state := trimStatePrefix(status, decl.statePrefix)
 	unseen := decl.creatingUnseen != "" && engine.PassingDeleteState(state) ||
 		decl.failedUnseen != "" && inError(state)
 	if unseen {
@@ -86,11 +87,19 @@ func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]an
 	return &Plan{Preview: out, Execute: withWayOut(execute, state, status, id)}
 }
 
+func trimStatePrefix(status, prefix string) string {
+	s := strings.TrimSpace(status)
+	if prefix != "" && len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+		return strings.TrimSpace(s[len(prefix):])
+	}
+	return s
+}
+
 // inError reports whether state is an error of the resource: one Cloud.ru
 // does not delete in (engine.FinalDeleteState), or another error state of
 // the service, such as error_creating of a backup.
 func inError(state string) bool {
-	return engine.FinalDeleteState(state) || strings.HasPrefix(strings.ToUpper(state), "ERROR")
+	return engine.FinalDeleteState(state) || strings.HasPrefix(strings.ToUpper(strings.TrimSpace(state)), "ERROR")
 }
 
 // withStatus is execute whose refusal, of a resource in a state no run
@@ -163,17 +172,20 @@ func passingRefusal(label, id, status string, target map[string]any) *Plan {
 // ask — status deleting, exit code 0, as a repeated delete is answered
 // (D61, D26); nil in any other status.
 func alreadyDeleting(label, status string, target map[string]any) *Plan {
-	if !engine.DeletingState(status) {
+	cleanStatus := strings.TrimSpace(status)
+	if !engine.DeletingState(cleanStatus) {
 		return nil
 	}
-	return answered(toJSON(map[string]any{
+	out := map[string]any{
 		"status":           "deleting",
 		"already_deleting": true,
 		"resource_status":  target["status"],
 		"target":           target,
 		"message": i18n.Tf("%s is already being deleted by Cloud.ru (%s); nothing was sent — check later that it is gone",
-			"%s уже удаляется Cloud.ru (%s); ничего не отправлено — позже проверьте, что его нет", label, status),
-	}), false)
+			"%s уже удаляется Cloud.ru (%s); ничего не отправлено — позже проверьте, что его нет", label, cleanStatus),
+	}
+	cloudText(out, "resource_status", "target", "message")
+	return answered(toJSON(out), false)
 }
 
 // notTheState are the reasons of an error that the status of the resource

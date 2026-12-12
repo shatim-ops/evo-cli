@@ -304,13 +304,25 @@ func (r *Registry) savedNetworkOperation(ctx context.Context, group, id string) 
 	var owner operationOwner
 	verify := func(mc madeCall) {
 		if !networkCreate(mc.Tool) || receiptOperation(mc.Tool) != group+"_operation" || (mc.OperationID != id && mc.DeleteOperation != id) ||
-			mc.ProjectID == "" || !r.admitRecordProject(mc.ProjectID) || len(mc.OperationMAC) == 0 {
+			mc.ProjectID == "" || !r.admitRecordProject(mc.ProjectID) {
+			return
+		}
+		if mc.OperationID == id && len(mc.OperationMAC) == 0 {
+			return
+		}
+		if mc.OperationID != "" && len(mc.OperationMAC) == 0 {
 			return
 		}
 		candidate := mc.operationOwner()
 		eng, err := r.engineFor(withCallProject(ctx, candidate.project), nil)
 		if err != nil || eng == nil || projectscope.Canonical(eng.Config.ProjectID) != candidate.project ||
-			candidate.fingerprint == "" || !mc.sameNetworkMaker(eng) || !hmac.Equal(mc.OperationMAC, mc.operationMAC(eng)) || (mc.OperationID != id && !mc.deleting(eng)) {
+			candidate.fingerprint == "" || !mc.sameNetworkMaker(eng) {
+			return
+		}
+		if mc.OperationID != "" && !hmac.Equal(mc.OperationMAC, mc.operationMAC(eng)) {
+			return
+		}
+		if mc.OperationID != id && !mc.deleting(eng) {
 			return
 		}
 		if owner.project != "" && owner != candidate {
@@ -319,16 +331,25 @@ func (r *Registry) savedNetworkOperation(ctx context.Context, group, id string) 
 		}
 		owner = candidate
 	}
-	dir := MadeDir(root)
-	entries, _ := os.ReadDir(dir)
-	for _, entry := range entries {
-		if !madeName.MatchString(entry.Name()) || !entry.Type().IsRegular() {
-			continue
-		}
-		data, err := config.ReadFileNoFollow(filepath.Join(dir, entry.Name()))
-		var mc madeCall
-		if err == nil && json.Unmarshal(data, &mc) == nil && entry.Name() == networkMadeKey(mc) {
-			verify(mc)
+	for _, dir := range []string{MadeDir(root), deleteReceiptDir(root)} {
+		standalone := dir == deleteReceiptDir(root)
+		entries, _ := os.ReadDir(dir)
+		for _, entry := range entries {
+			if !madeName.MatchString(entry.Name()) || !entry.Type().IsRegular() {
+				continue
+			}
+			data, err := config.ReadFileNoFollow(filepath.Join(dir, entry.Name()))
+			var mc madeCall
+			if err != nil || json.Unmarshal(data, &mc) != nil {
+				continue
+			}
+			wantKey := networkMadeKey(mc)
+			if standalone {
+				wantKey = standaloneDeleteKey(mc)
+			}
+			if entry.Name() == wantKey {
+				verify(mc)
+			}
 		}
 	}
 	for _, dir := range intent.Dirs(root) {
@@ -855,7 +876,9 @@ func forgetDeletedMade(root, name string, args map[string]any, answer string, ow
 func forgetMadeOf(journal, file string) {
 	dir := filepath.Dir(file)
 	name := filepath.Base(file)
-	if (dir != filepath.Join(journal, "made") && dir != filepath.Join(journal, "observed")) || !madeName.MatchString(name) {
+	if (dir != filepath.Join(journal, "made") &&
+		dir != filepath.Join(journal, "observed") &&
+		dir != filepath.Join(journal, "deleting")) || !madeName.MatchString(name) {
 		return
 	}
 	info, err := os.Lstat(dir)

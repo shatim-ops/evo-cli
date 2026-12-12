@@ -765,6 +765,19 @@ func (s *Registry) planDiskDelete(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return answered(s.deleteFailed("disk_delete", diskID, err)), nil
 	}
+	state := firstNonEmptyStr(strings.TrimSpace(stringArg(disk, "state")), strings.TrimSpace(stringArg(disk, "status")))
+	name := stringArg(disk, "name")
+	label := diskID
+	if name != "" {
+		label = fmt.Sprintf("%s (%s)", quoteCloud(name), diskID)
+	}
+	if statusGone(state) {
+		return answered(s.deleteFailed("disk_delete", diskID, clierrors.New(clierrors.CodeNotFound,
+			i18n.Tf("%s is %s", "%s в состоянии %s", label, quoteCloud(state)), ""))), nil
+	}
+	if deleting := alreadyDeleting(label, state, map[string]any{"id": diskID, "name": name, "status": state}); deleting != nil {
+		return deleting, nil
+	}
 	if vms, err := diskAttachedError(diskID, disk); err != nil {
 		return answered(errAnswer(err, map[string]any{"disk_id": diskID, "attached_vms": vms}), true), nil
 	}

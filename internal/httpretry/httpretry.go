@@ -96,7 +96,8 @@ type Transport struct {
 // it. The zero Policy repeats only what the Transport's doc lists.
 type Policy struct {
 	// DropMethods are methods besides GET and HEAD repeated after a
-	// transport error: a DELETE where a repeat answering 404 reads as done.
+	// transport error: e.g. a Compute DELETE retried with WriteRetry tracking
+	// so a subsequent 404 is not misread as "already absent".
 	DropMethods []string
 	// ReadStatuses are statuses besides 502, 503 and 504 a GET or HEAD is
 	// repeated on: a 500 of an API that answers it under load.
@@ -332,16 +333,22 @@ var tokenRenewed atomic.Pointer[func(ctx context.Context, token string) (string,
 
 // OnTokenRenewed sets f to be asked, for the bearer token a service
 // refused, the token that replaces it: a new one from the provider that
-// issued it, and the request goes once more with that. A service client takes its token once, when it is built; after
+// issued it, and the request goes once more with that. It returns the
+// previously installed hook (nil if none) so tests can restore it.
+// A service client takes its token once, when it is built; after
 // the machine slept the services refuse it, and a wait would end with
 // the 401 of one poll while the operation goes on (process backlog 1.6,
 // priority 1). nil stops it.
-func OnTokenRenewed(f func(ctx context.Context, token string) (string, bool)) {
-	if f == nil {
-		tokenRenewed.Store(nil)
-		return
+func OnTokenRenewed(f func(ctx context.Context, token string) (string, bool)) func(ctx context.Context, token string) (string, bool) {
+	var next *func(ctx context.Context, token string) (string, bool)
+	if f != nil {
+		next = &f
 	}
-	tokenRenewed.Store(&f)
+	prev := tokenRenewed.Swap(next)
+	if prev == nil {
+		return nil
+	}
+	return *prev
 }
 
 // renewedToken is req with the bearer token its provider renewed, or req
@@ -352,7 +359,7 @@ func renewedToken(req *http.Request) *http.Request {
 	if !ok || f == nil {
 		return req
 	}
-	fresh, ok := (*f)(req.Context(), tok)
+	fresh, ok := (*f)(context.WithValue(req.Context(), writeRetryKey{}, (*WriteRetry)(nil)), tok)
 	if !ok || fresh == tok {
 		return req
 	}
@@ -493,6 +500,28 @@ func RouteNotFound(err error) bool {
 // API's (HTMLAsBadGateway, RouteNotFoundAsBadGateway): a 502 that was not
 // repeated, whatever its method.
 const Replaced = "Evo-Replaced-Answer"
+
+type writeRetryKey struct{}
+
+// WriteRetry records whether a non-read attempt in a logical HTTP call was
+// retried following a transport drop. Attached to a request context with
+// WithWriteRetry before client.Do, it spans transport retries, 401 token
+// renewals, and HTTP redirects, and cannot be spoofed by a server header.
+type WriteRetry struct {
+	retried atomic.Bool
+}
+
+// RetriedAfterDrop reports whether a non-read attempt in this logical call was
+// retried after a transport drop.
+func (w *WriteRetry) RetriedAfterDrop() bool {
+	return w != nil && w.retried.Load()
+}
+
+// WithWriteRetry returns ctx carrying a new WriteRetry tracker and that tracker.
+func WithWriteRetry(ctx context.Context) (context.Context, *WriteRetry) {
+	w := &WriteRetry{}
+	return context.WithValue(ctx, writeRetryKey{}, w), w
+}
 
 // maxServiceBody is how much of a 404 serviceNotFound reads.
 const maxServiceBody = 64 << 10
@@ -643,6 +672,11 @@ func (t *Transport) roundTrip(req *http.Request, reads *readAttempts, retryStatu
 			resend := readMethod(req.Method) || slices.Contains(t.Policy.DropMethods, req.Method)
 			if last || !resend || !replayable || clerrors.TLSUntrusted(err) {
 				return nil, err
+			}
+			if !readMethod(req.Method) {
+				if w, _ := req.Context().Value(writeRetryKey{}).(*WriteRetry); w != nil {
+					w.retried.Store(true)
+				}
 			}
 		} else {
 			retry := replayable && (resp.StatusCode == http.StatusTooManyRequests ||

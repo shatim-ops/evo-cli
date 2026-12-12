@@ -85,16 +85,18 @@ func apiFakeRegistry(t *testing.T, f *apiFake) *Registry {
 	old := httpretry.DefaultBase
 	httpretry.DefaultBase = f
 	t.Cleanup(func() { httpretry.DefaultBase = old })
+	dir := t.TempDir()
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		return &engine.Engine{
-			Config:  config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "s"},
-			Auth:    staticToken{},
-			Cloud:   provision.NewCloudRuAdapter(&http.Client{Transport: f}, ""),
-			Printer: output.NewWithWriter(&buf, output.ModeText, false),
+			Config:   config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "s"},
+			Auth:     staticToken{},
+			Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: f}, ""),
+			Printer:  output.NewWithWriter(&buf, output.ModeText, false),
+			StateDir: dir,
 		}, nil
 	})
-	r.SetStateDir(t.TempDir())
+	r.SetStateDir(dir)
 	return r
 }
 

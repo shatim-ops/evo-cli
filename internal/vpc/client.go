@@ -19,6 +19,8 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -139,13 +141,75 @@ func (c *Client) ListVPCs(ctx context.Context) ([]map[string]any, error) {
 	if c.projectID != "" {
 		q.Set("project_id", c.projectID)
 	}
-	return c.listPages(ctx, "/v1/vpcs", q, "vpcs")
+	return c.listPages(ctx, "/v1/vpcs", q, "vpcs", nil, nil)
+}
+
+// parsePageTotal extracts an optional non-negative integer total from a VPC
+// list page (supporting total, totalCount, and total_count).
+func parsePageTotal(data []byte) (int, bool, error) {
+	var page map[string]json.RawMessage
+	if err := json.Unmarshal(data, &page); err != nil || page == nil {
+		return 0, false, nil
+	}
+	var foundField string
+	var raw json.RawMessage
+	for _, field := range []string{"total", "totalCount", "total_count"} {
+		v, ok := page[field]
+		if !ok {
+			continue
+		}
+		if foundField != "" {
+			return 0, false, pager.Incomplete(i18n.Tf(
+				"the page contains both %s and %s",
+				"страница содержит одновременно %s и %s",
+				foundField, field,
+			))
+		}
+		foundField, raw = field, v
+	}
+	if foundField == "" {
+		return 0, false, nil
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0, false, pager.Incomplete(i18n.Tf("%s must be a non-negative integer", "%s должно быть неотрицательным целым числом", foundField))
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return 0, false, pager.Incomplete(i18n.Tf("%s must be a non-negative integer", "%s должно быть неотрицательным целым числом", foundField))
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil || n < 0 {
+			return 0, false, pager.Incomplete(i18n.Tf("%s must be a non-negative integer", "%s должно быть неотрицательным целым числом", foundField))
+		}
+		return n, true, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var num json.Number
+	if err := dec.Decode(&num); err != nil {
+		return 0, false, pager.Incomplete(i18n.Tf("%s must be a non-negative integer", "%s должно быть неотрицательным целым числом", foundField))
+	}
+	n, err := strconv.Atoi(num.String())
+	if err != nil || n < 0 {
+		return 0, false, pager.Incomplete(i18n.Tf("%s must be a non-negative integer", "%s должно быть неотрицательным целым числом", foundField))
+	}
+	return n, true, nil
 }
 
 // listPages reads every page of a list whose items are in field.
-func (c *Client) listPages(ctx context.Context, path string, query url.Values, field string) ([]map[string]any, error) {
+func (c *Client) listPages(
+	ctx context.Context,
+	path string,
+	query url.Values,
+	field string,
+	normalize func([]map[string]any) error,
+	same func(prev, cur map[string]any) bool,
+) ([]map[string]any, error) {
 	var all []map[string]any
 	var progress pager.ItemProgress
+	expectedTotal := -1
 	err := pager.All("vpc: "+field, func(token string) (string, error) {
 		q := url.Values{}
 		for k, v := range query {
@@ -165,8 +229,38 @@ func (c *Client) listPages(ctx context.Context, path string, query url.Values, f
 		if err != nil {
 			return "", err
 		}
-		if err := pager.CheckProgress(&progress, page, next, pager.ObjectID); err != nil {
+		pageTotal, hasTotal, err := parsePageTotal(data)
+		if err != nil {
 			return "", err
+		}
+		if hasTotal {
+			if expectedTotal >= 0 && pageTotal != expectedTotal {
+				return "", pager.Incomplete(i18n.Tf(
+					"pages report conflicting totals (%d and %d)",
+					"страницы сообщают противоречивое общее число объектов (%d и %d)",
+					expectedTotal, pageTotal,
+				))
+			}
+			expectedTotal = pageTotal
+		}
+		if normalize != nil {
+			if err := normalize(page); err != nil {
+				return "", err
+			}
+		}
+		if same != nil {
+			if err := pager.CheckProgressAllowTerminalOverlap(&progress, page, next, pager.ObjectID, same); err != nil {
+				return "", err
+			}
+		} else if err := pager.CheckProgress(&progress, page, next, pager.ObjectID); err != nil {
+			return "", err
+		}
+		if next == "" && expectedTotal >= 0 && progress.UniqueCount() < expectedTotal {
+			return "", pager.Incomplete(i18n.Tf(
+				"the list ended after %d of %d items without a next page token",
+				"список завершился после %d из %d объектов без токена следующей страницы",
+				progress.UniqueCount(), expectedTotal,
+			))
 		}
 		all = append(all, page...)
 		return next, nil
@@ -221,22 +315,88 @@ func (c *Client) GetOperation(ctx context.Context, id string) (*Operation, error
 
 // --- Static routes ---
 
-// ListRoutes lists static routes of a VPC, every page.
-func (c *Client) ListRoutes(ctx context.Context, vpcID string) ([]map[string]any, error) {
-	rows, err := c.listPages(ctx, "/v1/vpcs/"+url.PathEscape(vpcID)+"/routes/static", url.Values{}, "routes")
-	if err != nil {
-		return nil, err
+const routeStatusPrefix = "ROUTE_STATUS_"
+
+func optionalStringField(row map[string]any, key string) (string, bool) {
+	v, exists := row[key]
+	if !exists || v == nil {
+		return "", true
 	}
-	for _, row := range rows {
+	s, ok := v.(string)
+	return s, ok
+}
+
+func stripRouteStatusPrefix(status string) string {
+	s := strings.ToUpper(strings.TrimSpace(status))
+	return strings.TrimPrefix(s, routeStatusPrefix)
+}
+
+// RouteState extracts the trimmed raw status and canonical prefix-stripped
+// state of a VPC static route row. It rejects non-string status/state values
+// and rows whose status and state fields disagree.
+func RouteState(row map[string]any) (raw, state string, ok bool) {
+	rawStatus, okStatus := optionalStringField(row, "status")
+	rawState, okState := optionalStringField(row, "state")
+	if !okStatus || !okState {
+		return "", "", false
+	}
+	rawStatus = strings.TrimSpace(rawStatus)
+	rawState = strings.TrimSpace(rawState)
+	st := stripRouteStatusPrefix(rawStatus)
+	alt := stripRouteStatusPrefix(rawState)
+	if st != "" && alt != "" && st != alt {
+		return "", "", false
+	}
+	if rawStatus != "" {
+		return rawStatus, st, true
+	}
+	return rawState, alt, true
+}
+
+// RoutesEquivalent reports whether two list entries for the same route ID agree
+// on normalized state, destination CIDR, next hop, and all other attributes.
+func RoutesEquivalent(a, b map[string]any) bool {
+	_, stateA, okA := RouteState(a)
+	_, stateB, okB := RouteState(b)
+	if !okA || !okB || stateA != stateB {
+		return false
+	}
+	stripState := func(row map[string]any) map[string]any {
+		cp := make(map[string]any, len(row))
+		for k, v := range row {
+			if k == "status" || k == "state" {
+				continue
+			}
+			cp[k] = v
+		}
+		return cp
+	}
+	return reflect.DeepEqual(stripState(a), stripState(b))
+}
+
+func normalizeRoutePage(page []map[string]any) error {
+	for _, row := range page {
 		id, _ := row["id"].(string)
 		subnet, _ := row["subnet"].(string)
 		prefix, err := netip.ParsePrefix(subnet)
 		if strings.TrimSpace(id) == "" || err != nil {
-			return nil, pager.Incomplete(i18n.T("a static route has no ID or valid destination CIDR", "у статического маршрута нет ID или корректного CIDR назначения"))
+			return pager.Incomplete(i18n.T("a static route has no ID or valid destination CIDR", "у статического маршрута нет ID или корректного CIDR назначения"))
+		}
+		if _, _, ok := RouteState(row); !ok {
+			return pager.Incomplete(i18n.Tf(
+				"route %q has conflicting state fields",
+				"маршрут %q содержит противоречивые поля состояния",
+				id,
+			))
 		}
 		row["subnet"] = prefix.Masked().String()
 	}
-	return rows, nil
+	return nil
+}
+
+// ListRoutes lists static routes of a VPC, every page.
+func (c *Client) ListRoutes(ctx context.Context, vpcID string) ([]map[string]any, error) {
+	return c.listPages(ctx, "/v1/vpcs/"+url.PathEscape(vpcID)+"/routes/static", url.Values{}, "routes", normalizeRoutePage, RoutesEquivalent)
 }
 
 // CreateRoute creates a static route (async). body: {vpcId, projectId, subnet, nextHop}.

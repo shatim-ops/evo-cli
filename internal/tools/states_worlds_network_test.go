@@ -28,6 +28,8 @@ const (
 	netRowPassingRefused netStateRow = "refused: still creating"
 	// Platform is already deleting it (D61): status deleting, already_deleting=true; 0 writes.
 	netRowAlreadyDeleting netStateRow = "under way"
+	// Platform reports it already deleted (D61): status already_deleted, existed=false; 0 writes.
+	netRowAlreadyDeleted netStateRow = "already_deleted"
 	// Asks for confirmation without a state warning; 1 write after confirmed=true.
 	netRowAsks netStateRow = "asks"
 	// Asks for confirmation with a warning naming the state; 1 write after confirmed=true.
@@ -56,7 +58,7 @@ var networkStateRows = map[string]map[string]netStateRow{
 		"error_creating": netRowAsks,
 		"error_deleting": netRowAsksWarned,
 		"creating":       netRowPassingRefused,
-		"deleting":       netRowAsksWarned,
+		"deleting":       netRowAlreadyDeleting,
 		"updating":       netRowAsks,
 		"attaching":      netRowAsks,
 		"detaching":      netRowAsks,
@@ -113,8 +115,8 @@ var networkStateRows = map[string]map[string]netStateRow{
 		"ROUTE_STATUS_CREATING":      netRowAsks,
 		"ROUTE_STATUS_CREATED":       netRowAsks,
 		"ROUTE_STATUS_FAILED_CREATE": netRowAsks,
-		"ROUTE_STATUS_DELETING":      netRowAsks,
-		"ROUTE_STATUS_DELETED":       netRowAsks,
+		"ROUTE_STATUS_DELETING":      netRowAlreadyDeleting,
+		"ROUTE_STATUS_DELETED":       netRowAlreadyDeleted,
 		"ROUTE_STATUS_FAILED_DELETE": netRowAsks,
 	},
 }
@@ -167,6 +169,10 @@ func TestStates_Network_EveryStateOfTheSpecHasAWorld(t *testing.T) {
 				case netRowAlreadyDeleting:
 					if isErr || m["status"] != "deleting" || m["already_deleting"] != true || m["resource_status"] != state {
 						problem = "not deleting with already_deleting and resource_status"
+					}
+				case netRowAlreadyDeleted:
+					if isErr || m["status"] != "already_deleted" || m["existed"] != false {
+						problem = "not already_deleted with existed=false"
 					}
 				case netRowAsks, netRowAsksWarned:
 					if confirmed {

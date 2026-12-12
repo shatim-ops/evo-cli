@@ -502,9 +502,10 @@ func (a *CloudRuAdapter) firstBackoff() time.Duration {
 }
 
 // computeRetry is what the compute API repeats beyond httpretry's own: a
-// DELETE after a dropped connection (a repeated DELETE answers 404, which
-// this adapter reads as "already gone") and a read after a 500 (the API
-// 500s under bursts of concurrent reads; a couple of retries clear it).
+// DELETE after a dropped connection (tracked via httpretry.WriteRetry so a
+// repeat answering 404 reports API_UNREACHABLE rather than NOT_FOUND) and a
+// read after a 500 (the API 500s under bursts of concurrent reads; a couple of
+// retries clear it).
 // Its Retry-After is not waited out: a 429 is retried after the backoff
 // (TestFault_HTTP_CreateVM429UsesBackoffNotRetryAfter). POST and PUT are
 // never repeated after a dropped connection: the server may have applied
@@ -523,6 +524,10 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 	var bodyReader io.Reader
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
+	}
+	var writeRetry *httpretry.WriteRetry
+	if method != http.MethodGet && method != http.MethodHead {
+		ctx, writeRetry = httpretry.WithWriteRetry(ctx)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, a.baseURL+path, bodyReader)
 	if err != nil {
@@ -575,6 +580,13 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 			clierrors.NoRoleHint(), cause)
 
 	case resp.StatusCode == http.StatusNotFound:
+		if method != http.MethodGet && method != http.MethodHead && writeRetry.RetriedAfterDrop() {
+			resp.Body.Close()
+			return nil, clierrors.New(clierrors.CodeAPIUnreachable,
+				i18n.Tf("delete response was lost and the retry returned 404: %s %s", "ответ на удаление потерян, повтор вернул 404: %s %s", method, path),
+				i18n.T("The first delete request may have already removed the resource. Check it or repeat the delete to confirm it is gone.",
+					"Первый запрос уже мог удалить ресурс. Проверьте его состояние или повторите удаление, чтобы подтвердить отсутствие."))
+		}
 		var evidence error
 		if verifyMissing != nil {
 			if err := verifyMissing(req, resp); err != nil {
