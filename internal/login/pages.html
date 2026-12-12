@@ -58,15 +58,15 @@ b { font-weight: 600; letter-spacing: 0; color: var(--text); }
 .brand .product { color: var(--support); }
 .until { color: var(--support); }
 .content { width: 680px; max-width: 100%; background: var(--bg1); border-radius: 12px; padding: 20px 0; display: flex; flex-direction: column; gap: 24px; }
-.content.consent { flex: 1 1 auto; justify-content: space-between; gap: 20px; }
+.content.consent { flex: 1 1 auto; justify-content: space-between; gap: 12px; }
 /* Отступы внутри согласия плотнее макета на 4–8 px, подсказки поля и строка
    находки 90 — мелким кеглем (12/16): самое высокое состояние («Агенту»,
    замена ключа, строка находки 90 и «право не проверено» вместе) помещается
    в 1280×720 без прокрутки; вертикальные паддинги блока — 20, как в макете. */
-.cbody { padding: 0 32px; display: flex; flex-direction: column; gap: 16px; flex: 1 1 auto; }
+.cbody { padding: 0 32px; display: flex; flex-direction: column; gap: 12px; flex: 1 1 auto; }
 .sbody { padding: 0 32px; display: flex; flex-direction: column; gap: 24px; }
 .rule { height: 1px; background: var(--decor); }
-.footer { display: flex; flex-direction: column; gap: 20px; }
+.footer { display: flex; flex-direction: column; gap: 14px; }
 .footer-row { padding: 0 32px; display: flex; align-items: center; gap: 24px; }
 .footer-note { padding: 0 32px; color: var(--support); }
 /* форма */
@@ -183,7 +183,7 @@ button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 
 {{define "icon"}}{{if eq . "user"}}<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 20L7 15H17L21 20M15.5 7.5C15.5 5.567 13.933 4 12 4C10.067 4 8.5 5.567 8.5 7.5C8.5 9.433 10.067 11 12 11C13.933 11 15.5 9.433 15.5 7.5Z" stroke="currentColor" stroke-width="1.5"/></svg>{{else if eq . "key"}}<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M14.0938 13.0938L7.1875 20H4V16.8125L10.9062 9.90625M17 6.1875V7.78125M21 8.3125C21 11.2465 18.6215 13.625 15.6875 13.625C12.7535 13.625 10.375 11.2465 10.375 8.3125C10.375 5.37849 12.7535 3 15.6875 3C18.6215 3 21 5.37849 21 8.3125Z" stroke="currentColor" stroke-width="1.5"/></svg>{{else if eq . "lock"}}<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12.5 15C12.5 15.2761 12.2761 15.5 12 15.5C11.7239 15.5 11.5 15.2761 11.5 15C11.5 14.7239 11.7239 14.5 12 14.5C12.2761 14.5 12.5 14.7239 12.5 15Z" fill="currentColor"/><path d="M16 10V7.0625C16 6.1875 14.9476 4 12 4C10 4 8.26667 4.9625 8 7.0625V10M6 18.3333V11.6667L7.71429 10H16.2857L18 11.6667V18.3333L16.2857 20H7.71429L6 18.3333ZM12.5 15C12.5 15.2761 12.2761 15.5 12 15.5C11.7239 15.5 11.5 15.2761 11.5 15C11.5 14.7239 11.7239 14.5 12 14.5C12.2761 14.5 12.5 14.7239 12.5 15Z" stroke="currentColor" stroke-width="1.5"/></svg>{{else if eq . "check"}}<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M7 11L11 15L17 9" stroke="currentColor" stroke-width="1.5"/></svg>{{else if eq . "close"}}<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 18L18 6M6 6L18 18" stroke="currentColor" stroke-width="1.5"/></svg>{{else if eq . "alarm"}}<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M9 20H15L20 15V9L15 4H9L4 9V15L9 20ZM13.7778 13V5H10.2222V13H13.7778ZM13.7778 18.2222V14.6667H10.2222V18.2222H13.7778Z" fill="currentColor" stroke="currentColor" stroke-width="1.5"/></svg>{{else if eq . "alarm16"}}<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M6 14H10L14 10V6L10 2H6L2 6V10L6 14ZM9.5 9.5V3H6.5V9.5H9.5ZM9.5 13V10H6.5V13H9.5Z" fill="currentColor" stroke="currentColor" stroke-width="1.5"/></svg>{{else if eq . "question"}}<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6.125 6.24977C6.125 5.66643 6.5 4.49977 8 4.49977C8.625 4.49977 9.875 4.84977 9.875 6.24977C9.875 7.12477 9.40625 7.56227 8.9375 7.99977L8.46875 8.43727C8.3749 8.52486 7.65091 9.1867 7.65091 9.74977M7.65091 10.5005C7.64849 11.0861 7.64472 12 7.64472 12M14 8C14 11.3137 11.3137 14 8 14C4.68629 14 2 11.3137 2 8C2 4.68629 4.68629 2 8 2C11.3137 2 14 4.68629 14 8Z" stroke="currentColor" stroke-width="1.5"/></svg>{{else if eq . "chevron"}}<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M7 9L12 14L17 9" stroke="currentColor" stroke-width="1.5"/></svg>{{end}}{{end}}
 
-{{define "q"}}{{if .Text}}<span class="q" tabindex="0" aria-describedby="{{.ID}}">{{template "icon" "question"}}<span class="tip" role="tooltip" id="{{.ID}}">{{.Text}}</span></span>{{end}}{{end}}
+{{define "q"}}{{if .Text}}<span class="q" tabindex="0" aria-describedby="{{.ID}}">{{template "icon" "question"}}<span class="tip" role="tooltip" id="{{.ID}}">{{if .AltText}}<data class="{{.ID}}-def">{{.Text}}</data><data class="x {{.ID}}-alt">{{.AltText}}</data>{{else}}{{.Text}}{{end}}</span></span>{{end}}{{end}}
 
 {{define "parts"}}{{range .}}{{if .Bold}}<b>{{.Text}}</b>{{else}}{{.Text}}{{end}}{{end}}{{end}}
 
@@ -232,7 +232,7 @@ button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
       </div>
       <div class="plan" aria-live="polite">
         <p class="row">{{template "icon" "user"}}<span class="rt">{{index .PlanAccount 0}}<b><span class="x s-a-me">{{.AccountMe}}</span><span class="x s-a-agent">{{.AccountAgent}}</span></b><span class="s-any">{{.PlanAnyProject}}</span>{{range .Projects}}<span class="x s-{{.HTMLID}}">{{index $.PlanAccount 1}}<b>{{.Name}}</b></span>{{end}}{{index .PlanAccount 2}}</span>{{template "q" .AccountHint}}</p>
-        <p class="row">{{template "icon" "key"}}<span class="rt">{{index .PlanRole 0}}<b>{{.RoleName}}</b>{{index .PlanRole 1}}<b>{{range .Terms}}<span class="x s-t-{{.Days}}">{{.Until}}</span>{{end}}</b>{{index .PlanRole 2}}</span>{{template "q" .RoleHint}}</p>
+        <p class="row">{{template "icon" "key"}}<span class="rt">{{index .PlanKey 0}}<b>{{range .Terms}}<span class="x s-t-{{.Days}}">{{.Until}}</span>{{end}}</b>{{index .PlanKey 1}}{{if .ShowPlanRole}}<span class="{{if .PlanRoleHidden}}x {{end}}role-default">{{index .PlanRole 0}}<b>{{.RoleName}}</b>{{index .PlanRole 1}}<b>{{range .Terms}}<span class="x s-t-{{.Days}}">{{.Until}}</span>{{end}}</b>{{index .PlanRole 2}}</span>{{end}}{{if .ShowPlanRoleUnknown}}<span class="role-unknown">{{template "parts" .PlanRoleUnknown}}</span>{{end}}{{if .ShowPlanRoleFallback}}<span class="role-fallback">{{template "parts" .PlanRoleFallback}}</span>{{end}}{{range .PlanExistingRoles}}<span class="x s-{{.ID}}">{{template "parts" .Parts}}</span>{{end}}</span>{{template "q" .RoleHint}}</p>
 {{range .Replace}}        <p class="row xr s-{{.For}}">{{template "icon" "lock"}}<span class="rt">{{template "parts" .Parts}}</span></p>
 {{end}}{{range .Other}}        <p class="row xr warning s-{{.For}}">{{template "icon" "alarm16"}}<span class="rt">{{template "parts" .Parts}}</span></p>
 {{end}}      </div>
