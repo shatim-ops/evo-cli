@@ -626,14 +626,14 @@ func healthyProbe(_ context.Context, _ string, ports []int, _ time.Duration) []v
 // set, since a zero one is the production wait, which the fakes answering
 // at once only turn into sleep (TestParityWorlds_NoProductionWaits).
 var parityTimings = engine.Timings{
-	VMPollInterval: time.Millisecond, VMPollTimeout: time.Second, VMProgressInterval: time.Second,
+	VMPollInterval: 2 * time.Millisecond, VMPollTimeout: 50 * time.Millisecond, VMProgressInterval: time.Second,
 	IfacePollInterval: time.Millisecond, FIPRetryInterval: time.Millisecond, FIPLookupInterval: time.Millisecond,
 	FIPPollInterval: time.Millisecond, FIPSettleTimeout: 20 * time.Millisecond, SSHRetryInterval: time.Millisecond, SSHSlowNote: time.Second,
 	SettleDelay: time.Millisecond, VerifyTimeout: 50 * time.Millisecond,
-	DockerPollInterval: time.Millisecond, DockerWaitTimeout: time.Second, StagePollInterval: time.Millisecond,
-	DestroyPollInterval: time.Millisecond, DestroyPollTimeout: time.Second,
-	DeletableWaitTimeout: time.Second, DeletablePollInterval: time.Millisecond,
-	StatusRefreshTimeout: time.Second,
+	DockerPollInterval: time.Millisecond, DockerWaitTimeout: 50 * time.Millisecond, StagePollInterval: time.Millisecond,
+	DestroyPollInterval: time.Millisecond, DestroyPollTimeout: 50 * time.Millisecond,
+	DeletableWaitTimeout: 50 * time.Millisecond, DeletablePollInterval: time.Millisecond,
+	StatusRefreshTimeout: 50 * time.Millisecond,
 }
 
 func stdioDetails(t *testing.T, s *mcp.Server, name string, args map[string]any) map[string]any {
