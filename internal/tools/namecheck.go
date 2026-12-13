@@ -315,6 +315,20 @@ func lostCreateNextStep(tool, id, name, getHint string, c created) (string, map[
 		if trimmedID != "" {
 			return "tg_get", map[string]any{"id": trimmedID}, true
 		}
+	case "subnet_create":
+		if isUUID(trimmedID) {
+			return "list_subnets", map[string]any{"ids": []any{trimmedID}}, true
+		}
+		if trimmedName := strings.TrimSpace(name); trimmedName != "" {
+			return "list_subnets", map[string]any{"name": trimmedName}, false
+		}
+	case "snat_create":
+		if isUUID(trimmedID) {
+			return "snat_list", map[string]any{"ids": []any{trimmedID}}, true
+		}
+		if trimmedName := strings.TrimSpace(name); trimmedName != "" {
+			return "snat_list", map[string]any{"name": trimmedName}, false
+		}
 	case "vpc_create":
 		if trimmedID != "" {
 			return "vpc_get", map[string]any{"id": trimmedID}, true
@@ -325,6 +339,16 @@ func lostCreateNextStep(tool, id, name, getHint string, c created) (string, map[
 		for _, field := range strings.Fields(getHint) {
 			if k, v, ok := strings.Cut(field, "="); ok && slices.Contains(c.listArgs, k) && v != "" {
 				args[k] = v
+			}
+		}
+	}
+	if len(args) == 0 {
+		if spec, ok := listSpecs[c.list]; ok {
+			if isUUID(trimmedID) && spec.noIDs == "" {
+				return c.list, map[string]any{"ids": []any{trimmedID}}, true
+			}
+			if trimmedName := strings.TrimSpace(name); trimmedName != "" && !strings.ContainsRune(trimmedName, '\x00') && slices.Contains(spec.args(), "name") {
+				return c.list, map[string]any{"name": trimmedName}, false
 			}
 		}
 	}

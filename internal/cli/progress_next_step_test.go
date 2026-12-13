@@ -6,18 +6,22 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -160,33 +164,84 @@ var operationCardFallback = map[string]string{
 	"ca_deploy": "ca_get",
 }
 
+// answerNextStepOperationID extracts the operation identifier carried either
+// at top-level operation_id or nested under operation.id (used by Certificate
+// Manager tools such as cert_issue_le and cert_renew). Conflicting non-empty
+// values are reported as an error.
+func answerNextStepOperationID(answer map[string]any) (string, string) {
+	top, _ := answer["operation_id"].(string)
+	top = strings.TrimSpace(top)
+	nested := ""
+	if opObj, ok := answer["operation"].(map[string]any); ok {
+		if raw, _ := opObj["id"].(string); strings.TrimSpace(raw) != "" {
+			nested = strings.TrimSpace(raw)
+		}
+	}
+	if top != "" && nested != "" && top != nested {
+		return "", fmt.Sprintf("conflicting operation_id %q and operation.id %q", top, nested)
+	}
+	if top != "" {
+		return top, ""
+	}
+	return nested, ""
+}
+
+// toolAllowsEmptyNextArgs reports whether a read-only target tool declares no
+// required arguments and no target/filter properties in its schema, so an
+// empty next_args map ({}) is the only valid call shape. Any list tool that
+// declares filter properties (such as ids, name, or vpc_id) must pass a
+// non-empty filter instead of polling the full list blindly.
+func toolAllowsEmptyNextArgs(info nextStepToolInfo) bool {
+	if info.mutating || info.tool.InputSchema == nil || len(info.tool.Decl.RequiredOneOf) > 0 {
+		return false
+	}
+	switch req := info.tool.InputSchema["required"].(type) {
+	case []string:
+		if len(req) > 0 {
+			return false
+		}
+	case []any:
+		if len(req) > 0 {
+			return false
+		}
+	}
+	props, _ := info.tool.InputSchema["properties"].(map[string]any)
+	return len(props) == 0
+}
+
 // nextStepProblem reads the answer of a change that is going on: "" when
 // it names the machine's next step (D69, nextStep), else what is wrong.
-// One rule for the ways the platform reports a change: with an operation —
-// the next step is that group's read-only *_operation with the id of the
-// answer (except the explicitly declared operationCardFallback surface where
-// the platform has no *_operation endpoint, which must use that card read
-// tool with the matching resource identifier/name); without one (a VM's
-// power: 204 and no id, D99) — the tool itself, whose repeat reads the state
-// and waits without a write, or a tool that only reads. In every case
-// next_args must satisfy the target tool schema.
+// One rule for the ways the platform reports a change: with an operation
+// (top-level operation_id or nested operation.id) — the next step is that
+// group's read-only *_operation with the id of the answer (except the
+// explicitly declared operationCardFallback surface where the platform has
+// no *_operation endpoint, which must use that card read tool with the
+// matching resource identifier/name); without one (a VM's power: 204 and no
+// id, D99) — the tool itself, whose repeat reads the state and waits without
+// a write, or a tool that only reads. In every case next_args must satisfy
+// the target tool schema and provide a target/filter argument whenever the
+// target schema declares any.
 func nextStepProblem(tool string, answer map[string]any, registry map[string]nextStepToolInfo, groupOp map[string]bool) string {
 	next, _ := answer["next_tool"].(string)
-	args, _ := answer["next_args"].(map[string]any)
-	switch {
-	case next == "":
+	args, hasArgs := answer["next_args"].(map[string]any)
+	if next == "" {
 		return "names no next_tool: the agent has nothing to call but a list"
-	case len(args) == 0:
-		return "names next_tool " + next + " without next_args"
 	}
 	nextInfo, known := registry[next]
 	if !known {
 		return "names next_tool " + next + ", which is not a tool of the registry"
 	}
+	if !hasArgs || args == nil || (len(args) == 0 && !toolAllowsEmptyNextArgs(nextInfo)) {
+		return "names next_tool " + next + " without next_args"
+	}
 	if problem := nextStepArgsSchemaProblem(next, nextInfo, args); problem != "" {
 		return problem
 	}
-	if op, _ := answer["operation_id"].(string); op != "" {
+	op, opProblem := answerNextStepOperationID(answer)
+	if opProblem != "" {
+		return opProblem
+	}
+	if op != "" {
 		group := registry[tool].group
 		if wantNext, allowed := operationCardFallback[tool]; allowed && !groupOp[group] {
 			if next != wantNext || nextInfo.group != group || nextInfo.mutating {
@@ -405,6 +460,42 @@ func TestNextStepProblem_StrictGroupModeAndSchema(t *testing.T) {
 			},
 		},
 		{
+			label: "cert_issue_le -> cert_operation with nested operation.id",
+			tool:  "cert_issue_le",
+			answer: map[string]any{
+				"operation": map[string]any{"id": "00000000-0000-4000-8000-0000000000c2"},
+				"next_tool": "cert_operation",
+				"next_args": map[string]any{"operation_id": "00000000-0000-4000-8000-0000000000c2", "wait_seconds": 30},
+			},
+		},
+		{
+			label: "cert_renew -> cert_operation with nested operation.id",
+			tool:  "cert_renew",
+			answer: map[string]any{
+				"operation": map[string]any{"id": "00000000-0000-4000-8000-0000000000c3"},
+				"next_tool": "cert_operation",
+				"next_args": map[string]any{"operation_id": "00000000-0000-4000-8000-0000000000c3", "wait_seconds": 30},
+			},
+		},
+		{
+			label: "subnet_create -> list_subnets with ids filter",
+			tool:  "subnet_create",
+			answer: map[string]any{
+				"subnet_id": "00000000-0000-4000-8000-000000000511",
+				"next_tool": "list_subnets",
+				"next_args": map[string]any{"ids": []any{"00000000-0000-4000-8000-000000000511"}},
+			},
+		},
+		{
+			label: "snat_create -> snat_list with ids filter",
+			tool:  "snat_create",
+			answer: map[string]any{
+				"nat_gateway_id": "00000000-0000-4000-8000-000000000512",
+				"next_tool":      "snat_list",
+				"next_args":      map[string]any{"ids": []any{"00000000-0000-4000-8000-000000000512"}},
+			},
+		},
+		{
 			label: "disk_create without operation_id -> disk_get with required disk_id",
 			tool:  "disk_create",
 			answer: map[string]any{
@@ -492,10 +583,74 @@ func TestNextStepProblem_StrictGroupModeAndSchema(t *testing.T) {
 				"next_args":    map[string]any{"name": "web-app", "confirmed": true},
 			},
 		},
+		{
+			label: "cert_issue_le nested operation.id mismatch with next_args.operation_id",
+			tool:  "cert_issue_le",
+			answer: map[string]any{
+				"operation": map[string]any{"id": "00000000-0000-4000-8000-0000000000c1"},
+				"next_tool": "cert_operation",
+				"next_args": map[string]any{"operation_id": "00000000-0000-4000-8000-0000000000c9"},
+			},
+		},
+		{
+			label: "cert_renew nested operation.id mismatch with next_args.operation_id",
+			tool:  "cert_renew",
+			answer: map[string]any{
+				"operation": map[string]any{"id": "00000000-0000-4000-8000-0000000000c2"},
+				"next_tool": "cert_operation",
+				"next_args": map[string]any{"operation_id": "00000000-0000-4000-8000-0000000000c8"},
+			},
+		},
+		{
+			label: "cert_renew nested operation.id pointing to cert_get instead of cert_operation",
+			tool:  "cert_renew",
+			answer: map[string]any{
+				"operation": map[string]any{"id": "00000000-0000-4000-8000-0000000000c2"},
+				"next_tool": "cert_get",
+				"next_args": map[string]any{"id": "00000000-0000-4000-8000-0000000000f1"},
+			},
+		},
+		{
+			label: "subnet_create -> list_subnets with empty next_args rejected when schema declares filters",
+			tool:  "subnet_create",
+			answer: map[string]any{
+				"subnet_id": "00000000-0000-4000-8000-000000000511",
+				"next_tool": "list_subnets",
+				"next_args": map[string]any{},
+			},
+		},
+		{
+			label: "snat_create -> snat_list with empty next_args rejected when schema declares filters",
+			tool:  "snat_create",
+			answer: map[string]any{
+				"nat_gateway_id": "00000000-0000-4000-8000-000000000512",
+				"next_tool":      "snat_list",
+				"next_args":      map[string]any{},
+			},
+		},
 	} {
 		if got := nextStepProblem(tc.tool, tc.answer, registry, groupOp); got == "" {
 			t.Errorf("%s: nextStepProblem accepted invalid next step %v", tc.label, tc.answer)
 		}
+	}
+
+	// Synthetic parameterless read-only list tool (zero properties) allows empty next_args={}.
+	noFilterReg := map[string]nextStepToolInfo{
+		"demo_create": {group: "demo", mutating: true},
+		"demo_list": {
+			group:    "demo",
+			mutating: false,
+			tool: tools.Tool{
+				Name:        "demo_list",
+				InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+			},
+		},
+	}
+	if got := nextStepProblem("demo_create", map[string]any{
+		"next_tool": "demo_list",
+		"next_args": map[string]any{},
+	}, noFilterReg, map[string]bool{}); got != "" {
+		t.Errorf("parameterless read-only list tool with next_args={} was rejected: %s", got)
 	}
 
 	// Synthetic mutating *_operation in same group must also be rejected.
@@ -743,5 +898,244 @@ func TestProgress_AnOverAnswerIsOver(t *testing.T) {
 		if !found[name] {
 			t.Errorf("overWhileGoingOn names %s, whose answer no longer says created with its resource being made: remove the line (the list only shrinks)", name)
 		}
+	}
+}
+
+type lostCreateCloud struct {
+	jsonCloud
+	mu            sync.Mutex
+	subnetCreated bool
+	snatCreated   bool
+}
+
+const (
+	lostSubnetID = "00000000-0000-4000-8000-000000005101"
+	lostSnatID   = "00000000-0000-4000-8000-000000005102"
+	lostImageID  = "00000000-0000-4000-8000-000000005103"
+	lostCertID   = "00000000-0000-4000-8000-000000005104"
+	lostRouteID  = "00000000-0000-4000-8000-000000005105"
+)
+
+func (c *lostCreateCloud) ListSubnets(ctx context.Context, projectID string) ([]*provision.Subnet, error) {
+	base, err := c.jsonCloud.ListSubnets(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	created := c.subnetCreated
+	c.mu.Unlock()
+	if !created {
+		return base, nil
+	}
+	return append(base, &provision.Subnet{
+		ID:                 lostSubnetID,
+		Name:               "lost-net",
+		SubnetAddress:      "10.88.0.0/24",
+		State:              "creating",
+		VPCID:              parityVM,
+		AvailabilityZoneID: pvZone,
+	}), nil
+}
+
+func (c *lostCreateCloud) CreateSubnet(_ context.Context, _ provision.CreateSubnetRequest) (map[string]any, error) {
+	c.mu.Lock()
+	c.subnetCreated = true
+	c.mu.Unlock()
+	return nil, io.ErrUnexpectedEOF
+}
+
+func (c *lostCreateCloud) ListNATGateways(ctx context.Context, projectID string) ([]map[string]any, error) {
+	base, err := c.jsonCloud.ListNATGateways(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	created := c.snatCreated
+	c.mu.Unlock()
+	if !created {
+		return base, nil
+	}
+	return append(base, map[string]any{
+		"id":                   lostSnatID,
+		"name":                 "lost-snat",
+		"nat_type":             provision.NATTypePublicSNAT,
+		"status":               "CREATING",
+		"availability_zone_id": pvZone,
+	}), nil
+}
+
+func (c *lostCreateCloud) CreateNATGateway(_ context.Context, _ provision.CreateNATGatewayRequest) (map[string]any, error) {
+	c.mu.Lock()
+	c.snatCreated = true
+	c.mu.Unlock()
+	return nil, io.ErrUnexpectedEOF
+}
+
+// TestProgress_LostCreateRecoveredNextStep extends the general next_step
+// invariant (nextStepProblem) to recovered lostCreate answers across compute,
+// network, image, Container Apps, Certificate Manager, and VPC routes.
+func TestProgress_LostCreateRecoveredNextStep(t *testing.T) {
+	w, _ := withJSONWorld(t)
+	registry := map[string]nextStepToolInfo{}
+	groupOp := map[string]bool{}
+	for _, tl := range newRegistry().Tools() {
+		registry[tl.Name] = nextStepToolInfo{group: tl.Group, mutating: tl.Mutating, tool: tl}
+		if strings.HasSuffix(tl.Name, "_operation") {
+			groupOp[tl.Group] = true
+		}
+	}
+
+	var mu sync.Mutex
+	posted := map[string]bool{}
+	baseExtra := w.rt.extra
+	w.rt.extra = func(r *http.Request) (*http.Response, error) {
+		p := r.URL.Path
+		host := r.URL.Host
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		jsonResp := func(status int, body string) *http.Response {
+			rec.WriteHeader(status)
+			_, _ = io.WriteString(rec, body)
+			return rec.Result()
+		}
+		mu.Lock()
+		switch {
+		case host == "compute.api.cloud.ru" && p == "/api/v1/images" && r.Method == http.MethodPost:
+			posted["image"] = true
+			mu.Unlock()
+			return jsonResp(http.StatusBadGateway, `{"message":"lost image response"}`), nil
+		case host == "compute.api.cloud.ru" && p == "/api/v1/images" && r.Method == http.MethodGet:
+			isPosted := posted["image"]
+			mu.Unlock()
+			if isPosted {
+				return jsonResp(http.StatusOK, fmt.Sprintf(`{"items":[{"id":%q,"name":"lost-img","state":"creating"}],"total":1}`, lostImageID)), nil
+			}
+			return jsonResp(http.StatusOK, `{"items":[],"total":0}`), nil
+		case host == "containers.api.cloud.ru" && p == "/v2/containers" && r.Method == http.MethodPost:
+			posted["ca"] = true
+			mu.Unlock()
+			return jsonResp(http.StatusBadGateway, `{"message":"lost ca response"}`), nil
+		case host == "containers.api.cloud.ru" && p == "/v2/containers" && r.Method == http.MethodGet:
+			isPosted := posted["ca"]
+			mu.Unlock()
+			if isPosted {
+				return jsonResp(http.StatusOK, `{"data":[{"name":"lost-app","status":"CREATING"}]}`), nil
+			}
+			return jsonResp(http.StatusOK, `{"data":[]}`), nil
+		case host == "certificatemanager.api.cloud.ru" && p == "/v1/certificate:issue_lenc_cert" && r.Method == http.MethodPost:
+			posted["cert"] = true
+			mu.Unlock()
+			return jsonResp(http.StatusBadGateway, `{"message":"lost cert response"}`), nil
+		case host == "certificatemanager.api.cloud.ru" && p == "/v1/certificate" && r.Method == http.MethodGet:
+			isPosted := posted["cert"]
+			mu.Unlock()
+			if isPosted {
+				return jsonResp(http.StatusOK, fmt.Sprintf(`{"certificates":[{"id":%q,"name":"lost-cert","status":"CREATING"}]}`, lostCertID)), nil
+			}
+			return jsonResp(http.StatusOK, `{"certificates":[]}`), nil
+		case host == "vpc.api.cloud.ru" && p == "/v1/vpcs/"+parityVM+"/routes/static" && r.Method == http.MethodPost:
+			posted["route"] = true
+			mu.Unlock()
+			return jsonResp(http.StatusBadGateway, `{"message":"lost route response"}`), nil
+		case host == "vpc.api.cloud.ru" && p == "/v1/vpcs/"+parityVM+"/routes/static" && r.Method == http.MethodGet:
+			isPosted := posted["route"]
+			mu.Unlock()
+			if isPosted {
+				return jsonResp(http.StatusOK, fmt.Sprintf(`{"routes":[{"id":%q,"subnet":"10.99.0.0/24","state":"creating"}]}`, lostRouteID)), nil
+			}
+			return jsonResp(http.StatusOK, `{"routes":[]}`), nil
+		}
+		mu.Unlock()
+		return baseExtra(r)
+	}
+
+	cloud := &lostCreateCloud{}
+	prevEngine := toolEngine
+	toolEngine = func(o map[string]any) (*engine.Engine, error) {
+		e, err := prevEngine(o)
+		if err != nil {
+			return nil, err
+		}
+		if jc, ok := e.Cloud.(jsonCloud); ok {
+			cloud.jsonCloud = jc
+			e.Cloud = cloud
+		}
+		return e, nil
+	}
+	t.Cleanup(func() { toolEngine = prevEngine })
+
+	cases := []struct {
+		tool          string
+		args          map[string]any
+		wantNextTool  string
+		wantUntrusted bool
+	}{
+		{
+			tool:          "subnet_create",
+			args:          map[string]any{"name": "lost-net", "cidr": "10.88.0.0/24", "vpc_id": parityVM, "confirmed": true},
+			wantNextTool:  "list_subnets",
+			wantUntrusted: true,
+		},
+		{
+			tool:          "snat_create",
+			args:          map[string]any{"name": "lost-snat", "availability_zone_id": pvZone, "confirmed": true},
+			wantNextTool:  "snat_list",
+			wantUntrusted: true,
+		},
+		{
+			tool:          "image_create",
+			args:          map[string]any{"name": "lost-img", "disk_id": parityVM, "confirmed": true},
+			wantNextTool:  "image_get",
+			wantUntrusted: true,
+		},
+		{
+			tool:          "ca_deploy",
+			args:          map[string]any{"name": "lost-app", "image": "nginx:1.27", "confirmed": true},
+			wantNextTool:  "ca_get",
+			wantUntrusted: false,
+		},
+		{
+			tool:          "cert_issue_le",
+			args:          map[string]any{"name": "lost-cert", "dns_names": []any{"lost.example.com"}, "confirmed": true},
+			wantNextTool:  "cert_get",
+			wantUntrusted: true,
+		},
+		{
+			tool:          "vpc_route_create",
+			args:          map[string]any{"vpc_id": parityVM, "subnet": "10.99.0.0/24", "next_hop_vip_id": parityVM, "confirmed": true},
+			wantNextTool:  "vpc_routes",
+			wantUntrusted: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.tool, func(t *testing.T) {
+			tl, ok := newRegistry().Lookup(tc.tool)
+			if !ok {
+				t.Fatalf("tool %q not found", tc.tool)
+			}
+			text, isErr := tl.Handler(context.Background(), tc.args)
+			if isErr {
+				t.Fatalf("%s lostCreate returned error: %s", tc.tool, text)
+			}
+			var answer map[string]any
+			if err := json.Unmarshal([]byte(text), &answer); err != nil {
+				t.Fatalf("unmarshal %s answer: %v\n%s", tc.tool, err, text)
+			}
+			if answer["status"] != "creating" {
+				t.Fatalf("%s status = %v, want creating\n%s", tc.tool, answer["status"], text)
+			}
+			if answer["next_tool"] != tc.wantNextTool {
+				t.Fatalf("%s next_tool = %v, want %q\n%s", tc.tool, answer["next_tool"], tc.wantNextTool, text)
+			}
+			if problem := nextStepProblem(tc.tool, answer, registry, groupOp); problem != "" {
+				t.Fatalf("%s lostCreate failed nextStepProblem: %s\n%s", tc.tool, problem, text)
+			}
+			u, _ := answer["_untrusted"].([]any)
+			hasUntrusted := slices.Contains(u, any("next_args"))
+			if tc.wantUntrusted && !hasUntrusted {
+				t.Fatalf("%s lostCreate next_args missing from _untrusted: %v\n%s", tc.tool, u, text)
+			}
+		})
 	}
 }

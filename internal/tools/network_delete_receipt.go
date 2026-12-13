@@ -43,11 +43,21 @@ type networkDeletion struct {
 	eng             *engine.Engine
 }
 
-// An unknown return after a counted DELETE proves an attempt on a live ID.
-// An accepted asynchronous DELETE without a usable operation ID records that
-// the cloud accepted the deletion so repeats report progress without sending a
-// second DELETE. The signed sender otherwise names the intent that still owns
-// the request.
+// An unknown return after a counted DELETE (deleteReturnedUnknown) proves an
+// attempt on a live ID whose call finished without an operation ID or cloud
+// acceptance (EOF, 5xx, 408, cancellation). Across both made/ and deleting/:
+//   - when the resource is absent, repeats retire the receipt and answer
+//     already_deleted with 0 DELETEs;
+//   - when the resource is still visible and the repeat is unconfirmed, only
+//     a preview is returned with 0 DELETEs;
+//   - when the resource is still visible and the repeat is confirmed, the
+//     stale deleteReturnedUnknown marker is retired and a fresh DELETE is sent
+//     (matching the base contract in network_delete_unknown_test.go).
+//
+// By contrast, an active sender, a crashed sender that died after durably
+// marking Sent=true, an accepted asynchronous DELETE without an operation ID
+// (deleteAcceptedNoOp), a tracked DeleteOperation, or deleteSucceededMarker
+// NEVER sends a second DELETE while active/within its wait window.
 const (
 	deleteReturnedUnknown = "returned_unknown"
 	deleteAcceptedNoOp    = "accepted_no_op"
@@ -187,6 +197,22 @@ func (d networkDeletion) finishedDeleteSend(ctx context.Context) bool {
 func (d networkDeletion) senderOwnsLock() bool {
 	owner := intent.Intent{Dir: d.intentDir, ID: d.made.DeleteSender, OwnerLock: true}
 	return owner.InFlight()
+}
+
+// deadSentDeletePending reports whether a previous DELETE sender with an
+// intent ID exited after durably marking Sent=true without finishing into
+// deleteReturnedUnknown, deleteAcceptedNoOp, or deleteSucceededMarker (for
+// example, a process crash mid-request), within the deletePending window.
+func (d networkDeletion) deadSentDeletePending(ctx context.Context) bool {
+	mc := d.made
+	switch mc.DeleteSender {
+	case "", deleteReturnedUnknown, deleteAcceptedNoOp, deleteSucceededMarker:
+		return false
+	}
+	if mc.deleteWaitExpired(deletePending) {
+		return false
+	}
+	return d.finishedDeleteSend(ctx)
 }
 
 func (d *networkDeletion) replace(ctx context.Context, next *madeCall) bool {
@@ -1115,6 +1141,15 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 						unlockAcquire()
 						return errResult(fmt.Errorf(i18n.T("cannot read delete receipt before sending DELETE: %w", "не удалось прочитать квитанцию удаления до отправки DELETE: %w"), loadErr)), true
 					}
+					if active && strings.TrimSpace(mc.DeleteOperation) == "" && mc.DeleteSender == deleteReturnedUnknown {
+						// Unified with made/: the previous DELETE already
+						// finished with an unknown outcome (EOF/5xx/canceled)
+						// without an operation_id or cloud acceptance. On a
+						// confirmed repeat while the route is still live,
+						// retire the unknown marker and send a fresh DELETE.
+						r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, snapshot)
+						active = false
+					}
 					if active {
 						if mc.DeleteSender == deleteSucceededMarker {
 							unlockAcquire()
@@ -1144,7 +1179,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							}
 							curMC, _, curActive, curErr := r.loadStandaloneDeleteLocked(ctx, root, rooted, standaloneEng, standaloneProject, create, standaloneTarget, id)
 							unlockAcquire()
-							if curErr == nil && curActive {
+							if curErr == nil && curActive && curMC.DeleteSender != deleteReturnedUnknown {
 								if curMC.DeleteSender == deleteSucceededMarker {
 									return deleteSucceededAnswer(curMC, id), false
 								}
@@ -1187,7 +1222,8 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 								return safeRetryStop(false), true
 							}
 							if d.senderActive(ctx, r, tool, args) ||
-								previous.DeleteSender == deleteAcceptedNoOp && !previous.deleteWaitExpired(deletePending) {
+								(previous.DeleteSender == deleteAcceptedNoOp && !previous.deleteWaitExpired(deletePending)) ||
+								d.deadSentDeletePending(ctx) {
 								unlockAcquire()
 								return deleteProgress(previous, id, "deleting"), false
 							}
@@ -1240,7 +1276,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 								// current receipt under the lock instead of returning a stale
 								// deleted status for the older operation.
 								curMC, _, curActive, curErr := r.loadStandaloneDeleteLocked(ctx, root, rooted, standaloneEng, standaloneProject, create, standaloneTarget, id)
-								if curErr == nil && curActive {
+								if curErr == nil && curActive && curMC.DeleteSender != deleteReturnedUnknown {
 									unlockAcquire()
 									if curMC.DeleteSender == deleteSucceededMarker {
 										return deleteSucceededAnswer(curMC, id), false
@@ -1477,8 +1513,10 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 						}
 					} else if rooted && updateLockErr == nil {
 						// Unknown outcome after a sent (or uncounted) DELETE without a
-						// durable made/ update: keep a signed standalone receipt so
-						// repeats report vpc_routes instead of sending a second DELETE.
+						// durable made/ update: record signed deleteReturnedUnknown so
+						// absence reconciles cleanly with 0 DELETEs, unconfirmed repeats
+						// only preview, and confirmed repeats while still live follow the
+						// same contract as made/ (network_delete_unknown_test.go).
 						unknownMC := pendingMC
 						unknownMC.DeleteSender = deleteReturnedUnknown
 						unknownMC.DeleteMAC = unknownMC.deleteMAC(standaloneEng)
@@ -1546,7 +1584,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				if !previous.deleting(d.eng) {
 					return safeRetryStop(false), true
 				}
-				if d.senderActive(ctx, r, tool, args) || previous.DeleteSender == deleteAcceptedNoOp && !previous.deleteWaitExpired(deletePending) {
+				if d.senderActive(ctx, r, tool, args) ||
+					(previous.DeleteSender == deleteAcceptedNoOp && !previous.deleteWaitExpired(deletePending)) ||
+					d.deadSentDeletePending(ctx) {
 					return deleteProgress(previous, id, "deleting"), false
 				}
 			}

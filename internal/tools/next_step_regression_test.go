@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2390,4 +2391,102 @@ func TestVpcRouteDelete_StandaloneOperationReceiptLifecycle(t *testing.T) {
 			t.Fatalf("next_args missing operation_id %q: %v\n%s", opID, nextArgs, text)
 		}
 	})
+}
+
+// TestNextStep_LostCreateAllCallersProduceValidNextStep checks every tool that
+// recovers through lostCreate against the real tool schema, ensuring every
+// recovered creating answer carries a valid non-empty next_tool/next_args pair
+// with no confirmed=true and proper _untrusted marking for cloud-returned IDs.
+func TestNextStep_LostCreateAllCallersProduceValidNextStep(t *testing.T) {
+	const sampleID = "00000000-0000-4000-8000-00000000aa01"
+	const sampleParent = "00000000-0000-4000-8000-00000000bb01"
+	r := newTestServer(t)
+
+	cases := []struct {
+		name          string
+		tool          string
+		itemID        string
+		itemName      string
+		getHint       string
+		wantNextTool  string
+		wantUntrusted bool
+	}{
+		{"ar_create", "ar_create", sampleID, "reg-1", "ar_get id", "ar_get", true},
+		{"backup_create", "backup_create", sampleID, "bk-1", "backup_get backup_id", "backup_get", true},
+		{"ca_deploy", "ca_deploy", sampleID, "app-1", "ca_get name", "ca_get", false},
+		{"cert_import", "cert_import", sampleID, "cert-1", "cert_get id", "cert_get", true},
+		{"cert_issue_le", "cert_issue_le", sampleID, "cert-le", "cert_get id", "cert_get", true},
+		{"disk_create", "disk_create", sampleID, "disk-1", "disk_list", "disk_get", true},
+		{"dns_record_create", "dns_record_create", sampleID, "www\x00a", "dns_records zone_id=" + sampleParent, "dns_record_get", true},
+		{"dns_zone_create_public", "dns_zone_create", sampleID, "pub.example.", "dns_zone_get zone_id", "dns_zone_get", true},
+		{"dns_zone_create_private", "dns_zone_create", sampleID, "priv.example.", "dns_zone_get zone_id type=private", "dns_zone_get", true},
+		{"image_create", "image_create", sampleID, "img-1", "image_get id", "image_get", true},
+		{"k8s_add_nodepool", "k8s_add_nodepool", sampleID, "np-1", "k8s_nodepools cluster_id=" + sampleParent, "k8s_nodepool_get", true},
+		{"k8s_create", "k8s_create", sampleID, "k8s-1", "k8s_get cluster_id", "k8s_get", true},
+		{"kafka_create", "kafka_create", sampleID, "kf-1", "kafka_get cluster_id", "kafka_get", true},
+		{"lb_create", "lb_create", sampleID, "lb-1", "lb_get id", "lb_get", true},
+		{"pg_backup_create", "pg_backup_create", sampleID, "pgb-1", "pg_backups cluster_id=" + sampleParent, "pg_backups", false},
+		{"pg_create", "pg_create", sampleID, "pg-1", "pg_get id", "pg_get", true},
+		{"redis_create", "redis_create", sampleID, "rd-1", "redis_get cluster_id", "redis_get", true},
+		{"secret_create", "secret_create", sampleID, "app/db", "secret_get path", "secret_get", false},
+		{"snat_create_uuid", "snat_create", sampleID, "gw-1", "snat_list", "snat_list", true},
+		{"snat_create_non_uuid", "snat_create", "gw-opaque-1", "gw-1", "snat_list", "snat_list", false},
+		{"subnet_create_uuid", "subnet_create", sampleID, "net-1", "list_subnets", "list_subnets", true},
+		{"subnet_create_non_uuid", "subnet_create", "net-opaque-1", "net-1", "list_subnets", "list_subnets", false},
+		{"tg_create", "tg_create", sampleID, "tg-1", "tg_list", "tg_get", true},
+		{"vpc_create", "vpc_create", sampleID, "vpc-1", "vpc_list", "vpc_get", true},
+		{"vpc_route_create", "vpc_route_create", sampleID, "10.99.0.0/24", "vpc_routes vpc_id=" + sampleParent, "vpc_routes", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			list := func(context.Context) ([]map[string]any, error) {
+				return []map[string]any{{"id": tc.itemID, "name": tc.itemName, "status": "CREATING"}}, nil
+			}
+			raw, isErr := lostCreate(context.Background(), tc.tool, list, "resource", tc.itemName, nil, tc.getHint, io.ErrUnexpectedEOF)
+			if isErr {
+				t.Fatalf("lostCreate(%s) returned error: %s", tc.tool, raw)
+			}
+			var answer map[string]any
+			if err := json.Unmarshal([]byte(raw), &answer); err != nil {
+				t.Fatalf("unmarshal %s: %v\n%s", tc.tool, err, raw)
+			}
+			if answer["status"] != "creating" {
+				t.Fatalf("%s status = %v, want creating\n%s", tc.tool, answer["status"], raw)
+			}
+			nextTool, _ := answer["next_tool"].(string)
+			nextArgs, _ := answer["next_args"].(map[string]any)
+			if nextTool != tc.wantNextTool {
+				t.Fatalf("%s next_tool = %q, want %q\n%s", tc.tool, nextTool, tc.wantNextTool, raw)
+			}
+			if len(nextArgs) == 0 {
+				t.Fatalf("%s emitted empty next_args for %s\n%s", tc.tool, nextTool, raw)
+			}
+			if confirmed, _ := nextArgs["confirmed"].(bool); confirmed {
+				t.Fatalf("%s next_args carries confirmed=true\n%s", tc.tool, raw)
+			}
+			target, ok := r.Lookup(nextTool)
+			if !ok {
+				t.Fatalf("%s next_tool %q not found in registry", tc.tool, nextTool)
+			}
+			if target.Mutating {
+				t.Fatalf("%s next_tool %q is mutating", tc.tool, nextTool)
+			}
+			if err := CheckArgs(target, maps.Clone(nextArgs)); err != nil {
+				t.Fatalf("%s next_args %v failed CheckArgs(%s): %v", tc.tool, nextArgs, nextTool, err)
+			}
+			if req, ok := target.InputSchema["required"].([]string); ok {
+				for _, k := range req {
+					if v, exists := nextArgs[k]; !exists || v == nil || strings.TrimSpace(fmt.Sprint(v)) == "" {
+						t.Fatalf("%s next_args missing required %q for %s: %v", tc.tool, k, nextTool, nextArgs)
+					}
+				}
+			}
+			u, _ := answer["_untrusted"].([]any)
+			hasUntrusted := slices.Contains(u, any("next_args"))
+			if tc.wantUntrusted && !hasUntrusted {
+				t.Fatalf("%s next_args missing from _untrusted: %v\n%s", tc.tool, u, raw)
+			}
+		})
+	}
 }

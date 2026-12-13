@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/history"
@@ -379,99 +380,272 @@ func TestVpcRouteDelete_StandaloneOwnerFromParentVPC(t *testing.T) {
 	})
 }
 
-// Lost response or dead sender after sent-mark on standalone vpc_route_delete
-// must retain protection so repeats do not send a second DELETE while the route
-// stays listed.
+// Unified deleteReturnedUnknown and restart-after-sent-mark contract across
+// both standalone deleting/ receipts and creation made/ receipts:
+//   - After a finished lost DELETE (EOF or 5xx, no operation_id, not accepted):
+//   - unconfirmed repeat while live returns preview with 0 new DELETEs;
+//   - repeat after restart when route is absent retires receipt and returns
+//     already_deleted with 0 new DELETEs;
+//   - confirmed repeat after restart while route is still live retires the
+//     stale deleteReturnedUnknown marker and sends a fresh DELETE (matching
+//     network_delete_unknown_test.go).
+//   - After a process crash mid-request (Sent=true, DeleteSender=intent.ID,
+//     never transitioned to deleteReturnedUnknown): both made/ and deleting/
+//     keep protection (status=deleting, 0 DELETEs) while the route stays listed
+//     within deletePending, and retire cleanly when absent.
 func TestVpcRouteDelete_StandaloneLostResponseAndRestartProtection(t *testing.T) {
 	faultToolsIsolate(t)
 	routeList := "/v1/vpcs/" + faultVPC + "/routes/static"
 
-	t.Run("lost_response_keeps_signed_receipt", func(t *testing.T) {
-		var deletes atomic.Int32
-		api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			rec := httptest.NewRecorder()
-			rec.Header().Set("Content-Type", "application/json")
-			switch {
-			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
-				fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
-			case req.Method == http.MethodGet && req.URL.Path == routeList:
-				fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24"}]}`, resMine)
-			case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
-				deletes.Add(1)
-				return nil, io.ErrUnexpectedEOF
-			default:
-				http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
-			}
-			return rec.Result(), nil
-		})
-		r := waitingRegistry(t, api)
-		root, _ := r.stateDir()
-		delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
-		if _, text, isErr := callNamed(t, r, "vpc_route_delete", delArgs); !isErr || deletes.Load() != 1 {
-			t.Fatalf("first lost DELETE: isErr=%v deletes=%d\n%s", isErr, deletes.Load(), text)
-		}
-		// Repeat in a fresh Registry must NOT send a second DELETE.
-		r2 := waitingRegistry(t, api)
-		r2.SetStateDir(root)
-		m2, text2, isErr2 := callNamed(t, r2, "vpc_route_delete", delArgs)
-		if isErr2 || deletes.Load() != 1 || m2["status"] != "deleting" || m2["next_tool"] != "vpc_routes" {
-			t.Fatalf("repeat after lost standalone DELETE: isErr=%v deletes=%d\n%s", isErr2, deletes.Load(), text2)
-		}
-	})
-
-	t.Run("restart_after_sent_mark_keeps_protection", func(t *testing.T) {
-		var deletes atomic.Int32
-		api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			rec := httptest.NewRecorder()
-			rec.Header().Set("Content-Type", "application/json")
-			switch {
-			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
-				fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
-			case req.Method == http.MethodGet && req.URL.Path == routeList:
-				fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24"}]}`, resMine)
-			case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
-				deletes.Add(1)
-				io.WriteString(rec, `{"id":"op-should-not-run","done":false}`)
-			default:
-				http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
-			}
-			return rec.Result(), nil
-		})
-		r := waitingRegistry(t, api)
-		root, _ := r.stateDir()
+	seedMade := func(t *testing.T, r *Registry, root string) *engine.Engine {
+		t.Helper()
 		eng, err := r.engineFor(context.Background(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Simulate a crashed process that opened an intent, marked it Sent=true,
-		// wrote a pending standalone receipt with DeleteSender=in.ID, and exited.
-		in, err := intent.Open(intent.Dir(root), intent.Intent{
-			Tool: "vpc_route_delete", ProjectID: raProject, Target: "route_id=" + resMine,
-			Counts: true, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+		mc := madeCall{
+			Tool:           "vpc_route_create",
+			Name:           "192.0.2.0/24",
+			Target:         "vpc_id=" + faultVPC,
+			ID:             resMine,
+			OperationID:    receiptOperationID,
+			ProjectID:      raProject,
+			StartedAt:      clock.Now(),
+			Key:            eng.Maker(),
+			KeyFingerprint: makerFingerprint(eng),
+			Next:           "vpc_operation",
+			NextArgs:       map[string]any{"operation_id": receiptOperationID},
+		}
+		mc.OperationMAC = mc.operationMAC(eng)
+		if !r.saveMade(MadeDir(root), networkMadeKey(mc), mc, eng) {
+			t.Fatal("cannot save made/ receipt")
+		}
+		return eng
+	}
+
+	for _, receiptKind := range []string{"deleting", "made"} {
+		for _, faultKind := range []string{"eof", "5xx"} {
+			t.Run(receiptKind+"/"+faultKind+"/live_unconfirmed_then_confirmed_after_restart", func(t *testing.T) {
+				var deletes atomic.Int32
+				var live atomic.Bool
+				live.Store(true)
+				var failFirst atomic.Bool
+				failFirst.Store(true)
+				api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					switch {
+					case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+						fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+					case req.Method == http.MethodGet && req.URL.Path == routeList:
+						if live.Load() {
+							fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24"}]}`, resMine)
+						} else {
+							io.WriteString(rec, `{"routes":[]}`)
+						}
+					case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
+						deletes.Add(1)
+						if failFirst.Swap(false) {
+							if faultKind == "eof" {
+								return nil, io.ErrUnexpectedEOF
+							}
+							http.Error(rec, `{"message":"temporary gateway error"}`, http.StatusServiceUnavailable)
+							return rec.Result(), nil
+						}
+						live.Store(false)
+						fmt.Fprintf(rec, `{"id":%q,"done":true,"resourceId":%q}`, resOther, resMine)
+					case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/operations/"+resOther:
+						fmt.Fprintf(rec, `{"id":%q,"done":true,"resourceId":%q}`, resOther, resMine)
+					default:
+						http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+					}
+					return rec.Result(), nil
+				})
+				r := waitingRegistry(t, api)
+				root, _ := r.stateDir()
+				if receiptKind == "made" {
+					seedMade(t, r, root)
+				}
+				delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
+				if _, text, isErr := callNamed(t, r, "vpc_route_delete", delArgs); !isErr || deletes.Load() != 1 {
+					t.Fatalf("first lost DELETE: isErr=%v deletes=%d\n%s", isErr, deletes.Load(), text)
+				}
+				// Verify signed deleteReturnedUnknown receipt was persisted in the expected store.
+				if receiptKind == "deleting" {
+					files, _ := filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json"))
+					if len(files) != 1 {
+						t.Fatalf("expected 1 deleting/ receipt after lost DELETE, got %d", len(files))
+					}
+				} else if madeFiles(t, r) != 1 {
+					t.Fatalf("expected 1 made/ receipt after lost DELETE, got %d", madeFiles(t, r))
+				}
+				// Unconfirmed repeat in a fresh Registry (after restart) must NOT send DELETE.
+				rPreview := waitingRegistry(t, api)
+				rPreview.SetStateDir(root)
+				mPrev, textPrev, _ := callNamed(t, rPreview, "vpc_route_delete", map[string]any{"vpc_id": faultVPC, "route_id": resMine})
+				if deletes.Load() != 1 || mPrev["status"] != "confirmation_required" {
+					t.Fatalf("unconfirmed repeat after lost DELETE: deletes=%d status=%v\n%s", deletes.Load(), mPrev["status"], textPrev)
+				}
+				// Confirmed repeat in a fresh Registry (after restart) while route stays live sends fresh DELETE.
+				r2 := waitingRegistry(t, api)
+				r2.SetStateDir(root)
+				m2, text2, isErr2 := callNamed(t, r2, "vpc_route_delete", delArgs)
+				if isErr2 || deletes.Load() != 2 || live.Load() || m2["status"] != "deleting" || m2["operation_id"] != resOther || m2["next_tool"] != "vpc_operation" {
+					t.Fatalf("confirmed repeat after lost DELETE while live: isErr=%v deletes=%d live=%v status=%v\n%s", isErr2, deletes.Load(), live.Load(), m2["status"], text2)
+				}
+			})
+
+			t.Run(receiptKind+"/"+faultKind+"/absent_after_restart_already_deleted_zero_deletes", func(t *testing.T) {
+				var deletes atomic.Int32
+				var live atomic.Bool
+				live.Store(true)
+				api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					switch {
+					case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+						fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+					case req.Method == http.MethodGet && req.URL.Path == routeList:
+						if live.Load() {
+							fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24"}]}`, resMine)
+						} else {
+							io.WriteString(rec, `{"routes":[]}`)
+						}
+					case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
+						deletes.Add(1)
+						live.Store(false) // Cloud deleted it despite transport/5xx error.
+						if faultKind == "eof" {
+							return nil, io.ErrUnexpectedEOF
+						}
+						http.Error(rec, `{"message":"gateway timeout"}`, http.StatusBadGateway)
+						return rec.Result(), nil
+					default:
+						http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+					}
+					return rec.Result(), nil
+				})
+				r := waitingRegistry(t, api)
+				root, _ := r.stateDir()
+				if receiptKind == "made" {
+					seedMade(t, r, root)
+				}
+				delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
+				if _, text, isErr := callNamed(t, r, "vpc_route_delete", delArgs); !isErr || deletes.Load() != 1 {
+					t.Fatalf("first lost DELETE: isErr=%v deletes=%d\n%s", isErr, deletes.Load(), text)
+				}
+				// Repeat in a fresh Registry once route is absent: already_deleted, 0 new DELETEs, receipt retired.
+				r2 := waitingRegistry(t, api)
+				r2.SetStateDir(root)
+				m2, text2, isErr2 := callNamed(t, r2, "vpc_route_delete", delArgs)
+				if isErr2 || deletes.Load() != 1 || m2["status"] != "already_deleted" {
+					t.Fatalf("repeat when absent after lost DELETE: isErr=%v deletes=%d status=%v\n%s", isErr2, deletes.Load(), m2["status"], text2)
+				}
+				if files, _ := filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json")); len(files) != 0 {
+					t.Fatalf("deleting/ receipt remained after absence: %v", files)
+				}
+				if madeFiles(t, r2) != 0 {
+					t.Fatalf("made/ receipt remained after absence: %d", madeFiles(t, r2))
+				}
+			})
+		}
+
+		t.Run(receiptKind+"/restart_after_sent_mark_keeps_protection", func(t *testing.T) {
+			var deletes atomic.Int32
+			var live atomic.Bool
+			live.Store(true)
+			api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				switch {
+				case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+					fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+				case req.Method == http.MethodGet && req.URL.Path == routeList:
+					if live.Load() {
+						fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24"}]}`, resMine)
+					} else {
+						io.WriteString(rec, `{"routes":[]}`)
+					}
+				case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
+					deletes.Add(1)
+					io.WriteString(rec, `{"id":"op-should-not-run","done":false}`)
+				default:
+					http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+				}
+				return rec.Result(), nil
+			})
+			r := waitingRegistry(t, api)
+			root, _ := r.stateDir()
+			eng, err := r.engineFor(context.Background(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Simulate a crashed process that opened an intent, marked it Sent=true,
+			// wrote a pending delete receipt with DeleteSender=in.ID, and exited.
+			in, err := intent.Open(intent.Dir(root), intent.Intent{
+				Tool: "vpc_route_delete", ProjectID: raProject, Target: "route_id=" + resMine,
+				Counts: true, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := intent.MarkSent(in); err != nil {
+				t.Fatal(err)
+			}
+			in.Sent = true
+			intent.End(in, historyOutcome("vpc_route_delete", nil, `{"reason":"INTERRUPTED"}`))
+
+			target := "vpc_id=" + faultVPC
+			if receiptKind == "deleting" {
+				fileKey := standaloneDeleteKey("vpc_route_create", raProject, target, resMine)
+				pending := r.newStandaloneDeleteReceipt(eng, raProject, "vpc_route_create", target, resMine, in.ID, "")
+				if _, err := r.writeStandaloneDeleteLocked(root, true, fileKey, pending); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				mc := madeCall{
+					Tool:            "vpc_route_create",
+					Name:            "192.0.2.0/24",
+					Target:          target,
+					ID:              resMine,
+					OperationID:     receiptOperationID,
+					ProjectID:       raProject,
+					StartedAt:       clock.Now(),
+					Key:             eng.Maker(),
+					KeyFingerprint:  makerFingerprint(eng),
+					Next:            "vpc_operation",
+					NextArgs:        map[string]any{"operation_id": receiptOperationID},
+					DeleteStartedAt: clock.Now().UnixNano(),
+					DeleteSender:    in.ID,
+				}
+				mc.OperationMAC = mc.operationMAC(eng)
+				mc.DeleteMAC = mc.deleteMAC(eng)
+				if !r.saveMade(MadeDir(root), networkMadeKey(mc), mc, eng) {
+					t.Fatal("cannot save made/ receipt with dead sent-mark")
+				}
+			}
+
+			// Repeat in a fresh Registry while live must NOT send DELETE.
+			r2 := waitingRegistry(t, api)
+			r2.SetStateDir(root)
+			m, text, isErr := callNamed(t, r2, "vpc_route_delete", map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true})
+			if isErr || deletes.Load() != 0 || m["status"] != "deleting" || m["next_tool"] != "vpc_routes" {
+				t.Fatalf("repeat after dead sent-mark (%s): isErr=%v deletes=%d\n%s", receiptKind, isErr, deletes.Load(), text)
+			}
+
+			// Once route is gone, repeat retires receipt and returns already_deleted with 0 DELETEs.
+			live.Store(false)
+			mGone, textGone, isErrGone := callNamed(t, r2, "vpc_route_delete", map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true})
+			if isErrGone || deletes.Load() != 0 || mGone["status"] != "already_deleted" {
+				t.Fatalf("absent after dead sent-mark (%s): isErr=%v deletes=%d\n%s", receiptKind, isErrGone, deletes.Load(), textGone)
+			}
+			if files, _ := filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json")); len(files) != 0 {
+				t.Fatalf("deleting/ receipt remained after dead sent-mark absence: %v", files)
+			}
+			if madeFiles(t, r2) != 0 {
+				t.Fatalf("made/ receipt remained after dead sent-mark absence: %d", madeFiles(t, r2))
+			}
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := intent.MarkSent(in); err != nil {
-			t.Fatal(err)
-		}
-		intent.End(in, historyOutcome("vpc_route_delete", nil, `{"reason":"INTERRUPTED"}`))
-
-		target := "vpc_id=" + faultVPC
-		fileKey := standaloneDeleteKey("vpc_route_create", raProject, target, resMine)
-		pending := r.newStandaloneDeleteReceipt(eng, raProject, "vpc_route_create", target, resMine, in.ID, "")
-		if _, err := r.writeStandaloneDeleteLocked(root, true, fileKey, pending); err != nil {
-			t.Fatal(err)
-		}
-
-		// Repeat in a fresh Registry must NOT retire the receipt or send DELETE.
-		r2 := waitingRegistry(t, api)
-		r2.SetStateDir(root)
-		m, text, isErr := callNamed(t, r2, "vpc_route_delete", map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true})
-		if isErr || deletes.Load() != 0 || m["status"] != "deleting" || m["next_tool"] != "vpc_routes" {
-			t.Fatalf("repeat after dead sent-mark: isErr=%v deletes=%d\n%s", isErr, deletes.Load(), text)
-		}
-	})
+	}
 }
 
 // Direct repeat after deleteSucceeded must NOT send a second DELETE while the

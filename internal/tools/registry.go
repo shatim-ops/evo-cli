@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -509,13 +510,12 @@ func New(factory EngineFactory) *Registry {
 	for i := range r.tools {
 		t := &r.tools[i]
 		t.Decl = decls[t.Name]
-		// Tools whose InputSchema["properties"] SetProjectBound mutates in
-		// place get their own shallow copy of the schema and properties map,
-		// so callers that already copied Tool (such as mcp.Server) still see
-		// SetProjectBound updates while other Registry instances stay isolated.
-		if t.Name == "stack_plan" || (everySendIsAChange[t.Name].read != "" && len(targetArgs(t.Name)) != 0) {
-			cloneToolSchemaProps(t)
-		}
+		// Deep-clone every tool's mutable schema tree and arg descriptions so
+		// independent Registry instances share no maps or slices, while
+		// callers that already copied Tool from this Registry still see
+		// in-place SetProjectBound updates.
+		t.InputSchema = deepCloneSchemaMap(t.InputSchema)
+		t.ArgDescriptionsRU = maps.Clone(t.ArgDescriptionsRU)
 		spec, isList := listSpecs[t.Name]
 		if h := r.handlers[t.Name]; h != nil {
 			// Innermost: every policy of the call stands over the list
@@ -680,12 +680,85 @@ func (r *Registry) SetReadOnly() { r.readOnly = true }
 // projects. Without it the CLI and MCP read as documented: the agreement,
 // the organization, a resource by id with no check. Call it before the
 // registry serves calls.
-func cloneToolSchemaProps(t *Tool) map[string]any {
-	schema := maps.Clone(t.InputSchema)
-	props := maps.Clone(schema["properties"].(map[string]any))
-	schema["properties"] = props
-	t.InputSchema = schema
-	return props
+func deepCloneSchemaMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = deepCloneSchemaValue(v)
+	}
+	return dst
+}
+
+func deepCloneSchemaValue(v any) any {
+	switch x := v.(type) {
+	case nil, string, bool, int, int64, float64:
+		return x
+	case map[string]any:
+		return deepCloneSchemaMap(x)
+	case []any:
+		if x == nil {
+			return []any(nil)
+		}
+		dst := make([]any, len(x))
+		for i, item := range x {
+			dst[i] = deepCloneSchemaValue(item)
+		}
+		return dst
+	case []string:
+		return slices.Clone(x)
+	case []int:
+		return slices.Clone(x)
+	case []float64:
+		return slices.Clone(x)
+	case []bool:
+		return slices.Clone(x)
+	case map[string]string:
+		return maps.Clone(x)
+	case []map[string]any:
+		if x == nil {
+			return []map[string]any(nil)
+		}
+		dst := make([]map[string]any, len(x))
+		for i, item := range x {
+			dst[i] = deepCloneSchemaMap(item)
+		}
+		return dst
+	default:
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Map:
+			if rv.IsNil() {
+				return v
+			}
+			dst := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+			iter := rv.MapRange()
+			for iter.Next() {
+				val := deepCloneSchemaValue(iter.Value().Interface())
+				if val == nil {
+					dst.SetMapIndex(iter.Key(), reflect.Zero(rv.Type().Elem()))
+				} else {
+					dst.SetMapIndex(iter.Key(), reflect.ValueOf(val))
+				}
+			}
+			return dst.Interface()
+		case reflect.Slice:
+			if rv.IsNil() {
+				return v
+			}
+			dst := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+			for i := 0; i < rv.Len(); i++ {
+				val := deepCloneSchemaValue(rv.Index(i).Interface())
+				if val != nil {
+					dst.Index(i).Set(reflect.ValueOf(val))
+				}
+			}
+			return dst.Interface()
+		default:
+			return v
+		}
+	}
 }
 
 func (r *Registry) SetProjectBound() {
