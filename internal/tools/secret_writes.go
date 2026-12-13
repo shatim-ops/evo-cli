@@ -72,7 +72,7 @@ var (
 // list («Риск», conclusion 266).
 var refusalKeys = map[string]bool{
 	"status": true, "reason": true, "hint": true, "warning": true, "argument": true, "format": true,
-	"access_denied": true, "http_status": true, apiStatusField: true,
+	"access_denied": true, "http_status": true, "access_file": true, apiStatusField: true,
 }
 
 // untrustedError reports an error answer whose text is a service's: its
@@ -143,7 +143,11 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 	}
 	if c := callerOf(ctx); c != nil && c.Err != nil {
 		hint, _ := out["hint"].(string)
-		c.Err = clierrors.New(reason, msg, hint)
+		ce := clierrors.New(reason, msg, hint)
+		if af, ok := out["access_file"].(string); ok && af != "" {
+			ce.Details = map[string]any{"access_file": af}
+		}
+		c.Err = ce
 	}
 	return toJSON(out)
 }

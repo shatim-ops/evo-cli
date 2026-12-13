@@ -83,6 +83,7 @@ func TestSecretWriteAnswer_HTTP408UsesNeutralTimeoutPhrasing(t *testing.T) {
 				apiStatusField: http.StatusRequestTimeout,
 				"error":        "provision failed: password P@ss12345",
 				"hint":         clierrors.RequestTimeoutHint(),
+				"access_file":  "vm-access/test-access-id",
 				"_untrusted":   []string{"error"},
 			})
 			sent := secretsent.Watch(context.Background())
@@ -99,6 +100,9 @@ func TestSecretWriteAnswer_HTTP408UsesNeutralTimeoutPhrasing(t *testing.T) {
 			}
 			if !strings.Contains(hintText, tc.wantHint) {
 				t.Errorf("hint = %q, want substring %q", hintText, tc.wantHint)
+			}
+			if af, _ := m["access_file"].(string); af != "vm-access/test-access-id" {
+				t.Errorf("access_file = %q, want %q", af, "vm-access/test-access-id")
 			}
 			for _, bad := range tc.forbid {
 				if strings.Contains(got, bad) {

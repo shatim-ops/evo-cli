@@ -328,7 +328,7 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 		}
 	}
 	views := buildTextViews(val)
-	for _, sec := range baseSecrets {
+	checkSecret := func(sec string, allowPrefix bool) bool {
 		lowSec := strings.ToLower(sec)
 		secIsUUID := headerUUIDRe.MatchString(lowSec)
 		for _, v := range views {
@@ -339,12 +339,23 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 			if strings.Contains(lowView, lowSec) {
 				return true
 			}
-			if len(lowView) >= minExactSecretLen && strings.Contains(lowSec, lowView) {
+			if allowPrefix && len(lowView) >= minExactSecretLen && strings.Contains(lowSec, lowView) {
 				return true
 			}
-			if !isUUID && !secIsUUID && len(lowSec) >= minHeaderSecretPrefix && strings.Contains(lowView, lowSec[:minHeaderSecretPrefix]) {
+			if allowPrefix && !isUUID && !secIsUUID && len(lowSec) >= minHeaderSecretPrefix && strings.Contains(lowView, lowSec[:minHeaderSecretPrefix]) {
 				return true
 			}
+		}
+		return false
+	}
+	for _, sec := range baseSecrets.withPrefix {
+		if checkSecret(sec, true) {
+			return true
+		}
+	}
+	for _, sec := range baseSecrets.exactOnly {
+		if checkSecret(sec, false) {
+			return true
 		}
 	}
 	return SanitizeCloudBodyWithExtra(val, extraSecrets...) != val
@@ -378,7 +389,7 @@ func sanitizeCloudBody(body string, extraSecrets []string) string {
 		if overflow {
 			return bodyOmittedOther()
 		}
-		secrets := mergeSecrets(baseSecrets, ephemeral)
+		secrets := mergeSecretSet(baseSecrets, ephemeral)
 		if sanitizeJSONNode(val, secrets, 0) {
 			if out, err := marshalCompactJSON(val); err == nil {
 				return out
@@ -397,7 +408,7 @@ func sanitizeCloudBody(body string, extraSecrets []string) string {
 	if overflow {
 		return bodyOmittedOther()
 	}
-	secrets := mergeSecrets(baseSecrets, ephemeral)
+	secrets := mergeSecretSet(baseSecrets, ephemeral)
 	return sanitizeText(s, secrets, false)
 }
 
@@ -484,7 +495,7 @@ func collectJSONBodySecrets(v any, nestedDepth int) ([]string, bool) {
 	return sortedSecrets(seen), overflow
 }
 
-func sanitizeJSONNode(v any, secrets []string, nestedDepth int) bool {
+func sanitizeJSONNode(v any, secrets secretSet, nestedDepth int) bool {
 	changed := false
 	switch node := v.(type) {
 	case map[string]any:
@@ -572,7 +583,7 @@ func sanitizeJSONNode(v any, secrets []string, nestedDepth int) bool {
 	return changed
 }
 
-func matchesSecretNumber(num json.Number, secrets []string) bool {
+func matchesSecretNumber(num json.Number, secrets secretSet) bool {
 	s := num.String()
 	if s == "" {
 		return false
@@ -580,7 +591,7 @@ func matchesSecretNumber(num json.Number, secrets []string) bool {
 	return maskSecretSpans(s, secrets) != s
 }
 
-func sanitizeJSONFieldString(lowKey, val string, secrets []string, nestedDepth int) string {
+func sanitizeJSONFieldString(lowKey, val string, secrets secretSet, nestedDepth int) string {
 	if lowKey == "authorization" || lowKey == "proxy-authorization" {
 		trim := strings.TrimSpace(val)
 		if trim == "" || trim == redactedPlaceholder || strings.EqualFold(trim, "Bearer "+redactedPlaceholder) {
@@ -600,7 +611,7 @@ func sanitizeJSONFieldString(lowKey, val string, secrets []string, nestedDepth i
 	return sanitizeJSONStringValue(val, secrets, nestedDepth)
 }
 
-func sanitizeJSONStringValue(val string, secrets []string, nestedDepth int) string {
+func sanitizeJSONStringValue(val string, secrets secretSet, nestedDepth int) string {
 	if val == "" || IsOmittedBody(val) {
 		return val
 	}
@@ -649,7 +660,7 @@ func sanitizeJSONStringValue(val string, secrets []string, nestedDepth int) stri
 	return sanitizeText(val, secrets, true)
 }
 
-func sanitizeText(s string, secrets []string, decodedJSON bool) string {
+func sanitizeText(s string, secrets secretSet, decodedJSON bool) string {
 	if s == "" || IsOmittedBody(s) {
 		return s
 	}
@@ -1339,10 +1350,39 @@ func addExtractedSecret(seen map[string]struct{}, cand string, overflow *bool) {
 	}
 }
 
-func collectBaseSecrets(extraSecrets []string) (exact []string, short []string) {
-	exactSeen := map[string]struct{}{}
+// secretSet groups secrets into active secrets eligible for truncated-prefix
+// masking and exact-only secrets (short 6..7 byte secrets, extracted response
+// tokens, or composite keyId:secret values whose leading keyId is not secret).
+type secretSet struct {
+	withPrefix []string
+	exactOnly  []string
+}
+
+// secretPrefixAnchorLen returns the minimum leading prefix length of an active
+// secret of length n bytes that triggers truncated-prefix redaction, or 0 when
+// only exact matching applies (n < 8).
+//
+// For lengths 8..9 this masks n-1 (secret[:-1]); for 10..15 it masks prefixes
+// from max(8, n-3) up to n-1; for >= 16 it masks any leading prefix of at
+// least 12 bytes (such as 12..18-byte truncated tokens or secret[:-1]).
+func secretPrefixAnchorLen(n int) int {
+	switch {
+	case n < 8:
+		return 0
+	case n <= 9:
+		return n - 1
+	case n <= 15:
+		return max(8, n-3)
+	default:
+		return 12
+	}
+}
+
+func collectBaseSecrets(extraSecrets []string) (base secretSet, short []string) {
+	prefixSeen := map[string]struct{}{}
+	exactOnlySeen := map[string]struct{}{}
 	shortSeen := map[string]struct{}{}
-	add := func(secret string) {
+	add := func(secret string, allowPrefix bool) {
 		secret = strings.TrimSpace(secret)
 		if secret == "" || secret == redactedPlaceholder || IsOmittedBody(secret) {
 			return
@@ -1351,26 +1391,33 @@ func collectBaseSecrets(extraSecrets []string) (exact []string, short []string) 
 			shortSeen[secret] = struct{}{}
 			return
 		}
-		exactSeen[secret] = struct{}{}
+		if allowPrefix && secretPrefixAnchorLen(len(secret)) > 0 {
+			prefixSeen[secret] = struct{}{}
+			delete(exactOnlySeen, secret)
+			return
+		}
+		if _, inPrefix := prefixSeen[secret]; !inPrefix {
+			exactOnlySeen[secret] = struct{}{}
+		}
 	}
 
 	processSecretsMu.RLock()
 	for _, sec := range pinnedSecrets {
-		add(sec)
+		add(sec, true)
 	}
 	for _, sec := range processSecrets {
-		add(sec)
+		add(sec, true)
 	}
 	for _, sec := range pinnedShortSecrets {
-		add(sec)
+		add(sec, true)
 	}
 	for _, sec := range shortProcessSecrets {
-		add(sec)
+		add(sec, true)
 	}
 	processSecretsMu.RUnlock()
 
 	for _, sec := range extraSecrets {
-		add(sec)
+		add(sec, true)
 	}
 
 	for _, entry := range os.Environ() {
@@ -1379,19 +1426,34 @@ func collectBaseSecrets(extraSecrets []string) (exact []string, short []string) 
 			continue
 		}
 		if secretEnvVarSet[name] {
-			add(val)
+			add(val, true)
 			continue
 		}
 		if name == "CLOUDRU_API_KEY" {
 			apiKey := strings.TrimSpace(val)
-			add(apiKey)
 			if _, sec, ok := strings.Cut(apiKey, ":"); ok {
-				add(sec)
+				add(apiKey, false)
+				add(sec, true)
+			} else {
+				add(apiKey, true)
 			}
 		}
 	}
 
-	return sortedSecrets(exactSeen), sortedSecrets(shortSeen)
+	return secretSet{
+		withPrefix: sortedSecrets(prefixSeen),
+		exactOnly:  sortedSecrets(exactOnlySeen),
+	}, sortedSecrets(shortSeen)
+}
+
+func mergeSecretSet(base secretSet, ephemeral []string) secretSet {
+	if len(ephemeral) == 0 {
+		return base
+	}
+	return secretSet{
+		withPrefix: base.withPrefix,
+		exactOnly:  mergeSecrets(base.exactOnly, ephemeral),
+	}
 }
 
 func mergeSecrets(a, b []string) []string {
@@ -1459,29 +1521,73 @@ type byteSpan struct {
 	end   int
 }
 
-func maskSecretSpans(s string, secrets []string) string {
+func maskSecretSpans(s string, secrets secretSet) string {
 	views := buildTextViews(s)
 	var spans []byteSpan
 
+	addExactSpans := func(v textView, sec string, off int) {
+		if len(sec) == 0 || len(sec) > len(v.decoded) {
+			return
+		}
+		for off <= len(v.decoded)-len(sec) {
+			idx := strings.Index(v.decoded[off:], sec)
+			if idx < 0 {
+				break
+			}
+			a := off + idx
+			b := a + len(sec)
+			os, oe := v.origRange(a, b)
+			if oe > os {
+				spans = append(spans, byteSpan{start: os, end: oe})
+			}
+			off = b
+		}
+	}
+
 	for _, v := range views {
-		for _, sec := range secrets {
-			if len(sec) == 0 || len(sec) > len(v.decoded) {
+		for _, sec := range secrets.withPrefix {
+			anchorLen := secretPrefixAnchorLen(len(sec))
+			if anchorLen <= 0 || anchorLen > len(v.decoded) {
 				continue
 			}
-			off := 0
-			for off <= len(v.decoded)-len(sec) {
-				idx := strings.Index(v.decoded[off:], sec)
+			anchor := sec[:anchorLen]
+			first := strings.Index(v.decoded, anchor)
+			if first < 0 {
+				continue
+			}
+			// Always check exact matches from the first anchor offset so full
+			// secrets with self-overlapping prefixes are never missed.
+			addExactSpans(v, sec, first)
+			// Match any truncated leading prefix of length [anchorLen, len(sec)]
+			// by extending rightward from the anchor in O(1) extra memory.
+			off := first
+			for off <= len(v.decoded)-anchorLen {
+				idx := strings.Index(v.decoded[off:], anchor)
 				if idx < 0 {
 					break
 				}
 				a := off + idx
-				b := a + len(sec)
-				os, oe := v.origRange(a, b)
-				if oe > os {
-					spans = append(spans, byteSpan{start: os, end: oe})
+				matched := anchorLen
+				for a+matched < len(v.decoded) && matched < len(sec) && v.decoded[a+matched] == sec[matched] {
+					matched++
 				}
-				off = b
+				b := a + matched
+				for b > a && b < len(v.decoded) && !utf8.RuneStart(v.decoded[b]) {
+					b--
+				}
+				if b-a >= anchorLen {
+					os, oe := v.origRange(a, b)
+					if oe > os {
+						spans = append(spans, byteSpan{start: os, end: oe})
+					}
+					off = b
+				} else {
+					off = a + 1
+				}
 			}
+		}
+		for _, sec := range secrets.exactOnly {
+			addExactSpans(v, sec, 0)
 		}
 		// Detect JWT-like tokens in every decoded view as well (e.g. %2E or \u0065
 		// encoded JWTs reflected by services that never called IAM).

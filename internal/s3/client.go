@@ -144,6 +144,10 @@ type s3Transport struct {
 }
 
 func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req, err := bufferSmallS3RequestBody(req)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := t.base.RoundTrip(req)
 	if err != nil {
 		return nil, err
@@ -183,6 +187,58 @@ func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		resp.ContentLength = int64(len(replacement))
 	}
 	return resp, nil
+}
+
+type s3BodyReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+func isStreamingS3Request(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	if strings.Contains(strings.ToLower(req.Header.Get("Content-Encoding")), "aws-chunked") {
+		return true
+	}
+	if strings.HasPrefix(strings.ToUpper(req.Header.Get("X-Amz-Content-Sha256")), "STREAMING-") {
+		return true
+	}
+	return req.Header.Get("X-Amz-Decoded-Content-Length") != ""
+}
+
+// bufferSmallS3RequestBody makes small, fixed-length, non-streaming S3 request
+// bodies (such as MakeBucket's CreateBucketConfiguration XML) replayable via
+// GetBody so httpretry's X-Request-Id echo filter can verify the body and keep
+// safe response UUIDs instead of dropping them fail-closed.
+func bufferSmallS3RequestBody(req *http.Request) (*http.Request, error) {
+	if req == nil || req.GetBody != nil || req.Body == nil || req.Body == http.NoBody {
+		return req, nil
+	}
+	if req.ContentLength <= 0 || req.ContentLength > maxS3ErrorBody || isStreamingS3Request(req) {
+		return req, nil
+	}
+	origBody := req.Body
+	b, err := io.ReadAll(io.LimitReader(origBody, maxS3ErrorBody+1))
+	if err != nil {
+		_ = origBody.Close()
+		return nil, err
+	}
+	cloned := req.Clone(req.Context())
+	if int64(len(b)) <= maxS3ErrorBody {
+		_ = origBody.Close()
+		cloned.Body = io.NopCloser(bytes.NewReader(b))
+		cloned.ContentLength = int64(len(b))
+		cloned.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(b)), nil
+		}
+		return cloned, nil
+	}
+	cloned.Body = s3BodyReadCloser{
+		Reader: io.MultiReader(bytes.NewReader(b), origBody),
+		Closer: origBody,
+	}
+	return cloned, nil
 }
 
 func s3OmittedXML(msg string) string {
@@ -227,7 +283,7 @@ func (c *Client) ListBuckets(ctx context.Context) ([]Bucket, error) {
 	ctx = httpretry.Operation(ctx)
 	bs, err := c.mc.ListBuckets(ctx)
 	if err != nil {
-		return nil, clierrors.Prefix(i18n.T("list buckets: ", "список бакетов: "), c.sanitizeErr(err))
+		return nil, fmt.Errorf(i18n.T("list buckets: %w", "список бакетов: %w"), c.sanitizeErr(err))
 	}
 	out := make([]Bucket, 0, len(bs))
 	for _, b := range bs {
@@ -253,7 +309,7 @@ func (c *Client) ListObjects(ctx context.Context, bucket, prefix string, maxKeys
 	var out []Object
 	for obj := range c.mc.ListObjects(ctx, bucket, opts) {
 		if obj.Err != nil {
-			return nil, notFound(clierrors.Prefix(i18n.T("list objects: ", "список объектов: "), c.sanitizeErr(obj.Err)), bucket, prefix)
+			return nil, notFound(fmt.Errorf(i18n.T("list objects: %w", "список объектов: %w"), c.sanitizeErr(obj.Err)), bucket, prefix)
 		}
 		out = append(out, Object{Key: obj.Key, Size: obj.Size, LastModified: obj.LastModified.Format(time.RFC3339)})
 		if len(out) >= maxKeys {
@@ -283,7 +339,7 @@ func (c *Client) GetObject(ctx context.Context, bucket, key string, limit int64)
 	ctx = httpretry.Operation(ctx)
 	obj, err := c.mc.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
 	if err != nil {
-		return nil, notFound(clierrors.Prefix(i18n.T("get object: ", "чтение объекта: "), c.sanitizeErr(err)), bucket, key)
+		return nil, notFound(fmt.Errorf(i18n.T("get object: %w", "чтение объекта: %w"), c.sanitizeErr(err)), bucket, key)
 	}
 	defer obj.Close()
 	var r io.Reader = obj
@@ -302,7 +358,7 @@ func (c *Client) GetObject(ctx context.Context, bucket, key string, limit int64)
 	}
 	data, err := io.ReadAll(r)
 	if err != nil {
-		return nil, notFound(clierrors.Prefix(i18n.Tf("read object %s/%s: ", "чтение объекта %s/%s: ", bucket, key), c.sanitizeErr(err)), bucket, key)
+		return nil, notFound(fmt.Errorf(i18n.T("read object %s/%s: %w", "чтение объекта %s/%s: %w"), bucket, key, c.sanitizeErr(err)), bucket, key)
 	}
 	if limit > 0 && int64(len(data)) > limit {
 		return nil, &TooLargeError{Limit: limit}
@@ -357,7 +413,7 @@ func (c *Client) PutObject(ctx context.Context, bucket, key string, data []byte,
 	}
 	info, err := c.mc.PutObject(ctx, bucket, key, bytes.NewReader(data), int64(len(data)), minio.PutObjectOptions{ContentType: contentType})
 	if err != nil {
-		return 0, clierrors.Prefix(i18n.T("put object: ", "загрузка объекта: "), c.sanitizeErr(err))
+		return 0, fmt.Errorf(i18n.T("put object: %w", "загрузка объекта: %w"), c.sanitizeErr(err))
 	}
 	return info.Size, nil
 }
@@ -366,7 +422,7 @@ func (c *Client) PutObject(ctx context.Context, bucket, key string, data []byte,
 func (c *Client) RemoveObject(ctx context.Context, bucket, key string) error {
 	ctx = httpretry.Operation(ctx)
 	if err := c.mc.RemoveObject(ctx, bucket, key, minio.RemoveObjectOptions{}); err != nil {
-		return clierrors.Prefix(i18n.T("remove object: ", "удаление объекта: "), c.sanitizeErr(err))
+		return fmt.Errorf(i18n.T("remove object: %w", "удаление объекта: %w"), c.sanitizeErr(err))
 	}
 	return nil
 }
@@ -402,7 +458,7 @@ func (c *Client) MakeBucket(ctx context.Context, bucket, region string) (existed
 				}
 			}
 		}
-		return false, clierrors.Prefix(i18n.T("create bucket: ", "создание бакета: "), c.sanitizeErr(err))
+		return false, fmt.Errorf(i18n.T("create bucket: %w", "создание бакета: %w"), c.sanitizeErr(err))
 	}
 	return false, nil
 }
@@ -411,7 +467,7 @@ func (c *Client) MakeBucket(ctx context.Context, bucket, region string) (existed
 func (c *Client) RemoveBucket(ctx context.Context, bucket string) error {
 	ctx = httpretry.Operation(ctx)
 	if err := c.mc.RemoveBucket(ctx, bucket); err != nil {
-		return clierrors.Prefix(i18n.T("remove bucket: ", "удаление бакета: "), c.sanitizeErr(err))
+		return fmt.Errorf(i18n.T("remove bucket: %w", "удаление бакета: %w"), c.sanitizeErr(err))
 	}
 	return nil
 }
@@ -421,7 +477,13 @@ type s3StatusError struct {
 	resp  minio.ErrorResponse
 }
 
-func (e *s3StatusError) Error() string { return e.cloud.Error() }
+func (e *s3StatusError) Error() string {
+	var ce *clierrors.CLIError
+	if errors.As(e.cloud, &ce) {
+		return ce.Message
+	}
+	return e.cloud.Error()
+}
 
 func (e *s3StatusError) Unwrap() []error { return []error{e.cloud, e.resp} }
 

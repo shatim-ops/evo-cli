@@ -80,11 +80,6 @@ func (a *CloudRuAdapter) SetTokenSource(src func(context.Context) (string, error
 	a.tokenSrc = src
 }
 
-func (a *CloudRuAdapter) getToken(ctx context.Context) string {
-	tok, _ := a.getTokenAndSecrets(ctx)
-	return tok
-}
-
 func (a *CloudRuAdapter) getTokenAndSecrets(ctx context.Context) (string, []string) {
 	a.mu.RLock()
 	src, fallback := a.tokenSrc, a.token

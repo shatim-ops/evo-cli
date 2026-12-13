@@ -646,3 +646,90 @@ func TestS3_ResponseRequestIDMaskingAndNonXML404PreservesStatus404(t *testing.T)
 		})
 	}
 }
+
+func TestMakeBucket_PreservesSafeResponseRequestIDAndDropsSecrets(t *testing.T) {
+	prevRetry, prevUnit := minio.MaxRetry, minio.DefaultRetryUnit
+	minio.MaxRetry, minio.DefaultRetryUnit = 1, 0
+	t.Cleanup(func() { minio.MaxRetry, minio.DefaultRetryUnit = prevRetry, prevUnit })
+
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+	i18n.SetLang(i18n.EN)
+
+	const (
+		s3Secret  = "qa-dummy-sec-MakeBucketS3"
+		safeUUID  = "4f1d2c3b-0000-4000-8000-00000000b400"
+		secretHdr = "qa-dummy-sec-MakeBucket"
+	)
+
+	cases := []struct {
+		name      string
+		respReqID string
+		wantUUID  string
+	}{
+		{name: "safe_uuid_preserved", respReqID: safeUUID, wantUUID: safeUUID},
+		{name: "secret_prefix_dropped", respReqID: secretHdr, wantUUID: ""},
+		{name: "full_secret_dropped", respReqID: s3Secret, wantUUID: ""},
+		{name: "non_uuid_header_dropped", respReqID: "plain-header-400", wantUUID: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var sawPutBody int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					w.Header().Set("Content-Type", "application/xml")
+					_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult><Buckets></Buckets></ListAllMyBucketsResult>`)
+					return
+				}
+				b, _ := io.ReadAll(r.Body)
+				sawPutBody = len(b)
+				w.Header().Set("Content-Type", "application/xml")
+				w.Header().Set(httpretry.RequestIDHeader, tc.respReqID)
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `<Error><Code>InvalidBucketName</Code><Message>bad bucket request</Message></Error>`)
+			}))
+			defer srv.Close()
+
+			c, err := New(Config{Endpoint: srv.URL, AccessKey: "tenant:key", SecretKey: s3Secret})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := httpretry.TraceRequests(context.Background())
+			_, err = c.MakeBucket(ctx, "qa-bucket", "ru-central-1")
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if sawPutBody == 0 {
+				t.Fatal("expected MakeBucket PUT request with XML body")
+			}
+			f, ok := httpretry.FailedRequest(ctx, http.StatusBadRequest)
+			if !ok || f.Sent == "" {
+				t.Fatalf("FailedRequest(ctx, 400) = (%+v, %v), want recorded 400", f, ok)
+			}
+			if f.Answered != tc.wantUUID {
+				t.Errorf("FailedRequest.Answered = %q, want %q", f.Answered, tc.wantUUID)
+			}
+		})
+	}
+
+	t.Run("streaming_aws_chunked_request_stays_fail_closed", func(t *testing.T) {
+		rawBody := io.NopCloser(strings.NewReader("chunked-stream-body"))
+		req, err := http.NewRequest(http.MethodPut, "https://s3.cloud.ru/bucket/key", rawBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.ContentLength = int64(len("chunked-stream-body"))
+		req.GetBody = nil
+		req.Header.Set("Content-Encoding", "aws-chunked")
+		req.Header.Set("X-Amz-Content-Sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+
+		out, err := bufferSmallS3RequestBody(req)
+		if err != nil {
+			t.Fatalf("bufferSmallS3RequestBody error: %v", err)
+		}
+		if out.GetBody != nil {
+			t.Errorf("streaming aws-chunked request must not be buffered with GetBody")
+		}
+	})
+}

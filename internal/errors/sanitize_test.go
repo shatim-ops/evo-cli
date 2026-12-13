@@ -937,3 +937,96 @@ func TestEchoesActiveSecret(t *testing.T) {
 		})
 	}
 }
+
+func TestSanitizeCloudBody_TruncatedActiveSecretPrefixes(t *testing.T) {
+	isolateProcessSecrets(t)
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+	i18n.SetLang(i18n.EN)
+
+	const (
+		tok24     = "qa-dummy-tok-qwerty12345"
+		tokPrefix = "qa-dummy-tok-qwert" // 18-char prefix
+		s3Sec     = "qa-dummy-sec-OnlyS3+=/qa"
+		med10     = "medSec10ab"
+		med8      = "short8xy"
+		num9      = "987654321"
+	)
+	RegisterProcessSecret(tok24)
+	PinProcessSecret(s3Sec)
+	RegisterProcessSecret(med10)
+	RegisterProcessSecret(med8)
+	RegisterProcessSecret(num9)
+	t.Setenv("CLOUDRU_API_KEY", "public-key-id-123456:apiKeySecret987654")
+
+	t.Run("full_18char_prefix_and_minus_one_plain_and_json", func(t *testing.T) {
+		bodies := []struct {
+			name   string
+			in     string
+			forbid []string
+		}{
+			{
+				name:   "plain full and 18-char prefix",
+				in:     fmt.Sprintf("echo %s %s", tok24, tokPrefix),
+				forbid: []string{tok24, tokPrefix, "qa-dummy-tok"},
+			},
+			{
+				name:   "plain secret minus last char",
+				in:     "echo " + tok24[:len(tok24)-1],
+				forbid: []string{tok24[:len(tok24)-1], "qa-dummy-tok"},
+			},
+			{
+				name:   "json full and truncated prefixes",
+				in:     fmt.Sprintf(`{"message":"echo %s | %s | %s"}`, tok24, tokPrefix, s3Sec[:len(s3Sec)-1]),
+				forbid: []string{tok24, tokPrefix, "qa-dummy-tok", "qa-dummy-sec"},
+			},
+			{
+				name:   "url and xml encoded truncated prefixes",
+				in:     fmt.Sprintf(`<Error><Message>%s %s</Message></Error>`, url.QueryEscape(s3Sec[:18]), html.EscapeString(s3Sec[:len(s3Sec)-1])),
+				forbid: []string{"qa-dummy-sec", "OnlyS3"},
+			},
+			{
+				name:   "medium 10-byte and 8-byte minus-one prefixes",
+				in:     fmt.Sprintf("echo %s %s %s", med10[:8], med10[:9], med8[:7]),
+				forbid: []string{med10[:8], med8[:7]},
+			},
+			{
+				name:   "numeric 9-digit minus-one prefix",
+				in:     `{"echo":98765432,"ok":42}`,
+				forbid: []string{"98765432"},
+			},
+			{
+				name:   "api key secret prefix masked",
+				in:     "echo apiKeySecret987",
+				forbid: []string{"apiKeySecret"},
+			},
+		}
+		for _, tc := range bodies {
+			t.Run(tc.name, func(t *testing.T) {
+				got := SanitizeCloudBody(tc.in)
+				for _, bad := range tc.forbid {
+					if strings.Contains(got, bad) {
+						t.Errorf("leaked %q in %q", bad, got)
+					}
+				}
+				if !strings.Contains(got, "[REDACTED]") {
+					t.Errorf("expected [REDACTED] in %q", got)
+				}
+			})
+		}
+	})
+
+	t.Run("non_secret_controls_untouched", func(t *testing.T) {
+		controls := []string{
+			`{"message":"subnet not found"}`,
+			`{"message":"invalid parameter","request_id":"4f1d2c3b-0000-4000-8000-00000000b400"}`,
+			`quota exceeded for vm (4f1d2c3b-0000-4000-8000-00000000c0de)`,
+			`{"message":"key public-key-id-123456 is disabled"}`,
+		}
+		for _, ctrl := range controls {
+			if got := SanitizeCloudBody(ctrl); got != ctrl {
+				t.Errorf("non-secret control modified:\nwant: %q\ngot:  %q", ctrl, got)
+			}
+		}
+	})
+}
