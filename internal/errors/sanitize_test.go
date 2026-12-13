@@ -895,3 +895,45 @@ func TestSanitizeCloudBody_ExtractedCandidateOverflowFailClosed(t *testing.T) {
 		}
 	})
 }
+
+func TestEchoesActiveSecret(t *testing.T) {
+	const (
+		envSecret   = "qa-dummy-sec-OnlyIAM"
+		extraSecret = "qa-dummy-sec-OnlyS3"
+		shortSecret = "ab"
+		validUUID   = "4f1d2c3b-0000-4000-8000-00000000c0de"
+	)
+	t.Setenv("CLOUDRU_SECRET", envSecret)
+
+	cases := []struct {
+		name  string
+		val   string
+		extra []string
+		want  bool
+	}{
+		{name: "empty", val: "", want: false},
+		{name: "ordinary UUID preserved", val: validUUID, extra: []string{extraSecret}, want: false},
+		{name: "ordinary short ID preserved", val: "srv-404", extra: []string{extraSecret}, want: false},
+		{name: "exact env secret", val: envSecret, want: true},
+		{name: "case-variant env secret", val: strings.ToUpper(envSecret), want: true},
+		{name: "wrapped env secret", val: "req-" + envSecret + "-1", want: true},
+		{name: "prefix of env secret", val: "qa-dummy-sec", want: true},
+		{name: "shared leading prefix with different suffix", val: "qa-dummy-sec-hdr-403", want: true},
+		{name: "extra secret exact", val: extraSecret, extra: []string{extraSecret}, want: true},
+		{name: "extra secret prefix", val: "qa-dummy-sec-Only", extra: []string{extraSecret}, want: true},
+		{name: "short secret exact", val: shortSecret, extra: []string{shortSecret}, want: true},
+		{name: "short secret upper", val: strings.ToUpper(shortSecret), extra: []string{shortSecret}, want: true},
+		{name: "short secret wrapped", val: "req-ab-1", extra: []string{shortSecret}, want: true},
+		{name: "short secret wrapped upper", val: "REQ-AB-1", extra: []string{shortSecret}, want: true},
+		{name: "jwt-like token", val: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig123456", want: true},
+		{name: "UUID that itself is active secret", val: validUUID, extra: []string{validUUID}, want: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := EchoesActiveSecret(tc.val, tc.extra...); got != tc.want {
+				t.Errorf("EchoesActiveSecret(%q) = %v, want %v", tc.val, got, tc.want)
+			}
+		})
+	}
+}

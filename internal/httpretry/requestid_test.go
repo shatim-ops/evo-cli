@@ -388,3 +388,65 @@ func TestFailedRequest_TheWriteOverTheReadAfterIt(t *testing.T) {
 		t.Errorf("the error names %q (the GET's is %q), want the POST's %q", got.Sent, sent[1], sent[0])
 	}
 }
+
+func TestFailedRequest_AnsweredIDActiveSecretAndPrefixIsDropped(t *testing.T) {
+	const (
+		envSecret = "qa-dummy-sec-OnlyIAM"
+		validUUID = "4f1d2c3b-0000-4000-8000-00000000c0de"
+	)
+	t.Setenv("CLOUDRU_SECRET", envSecret)
+
+	cases := []struct {
+		name     string
+		answered string
+		wantKept bool
+	}{
+		{name: "exact env secret dropped", answered: envSecret, wantKept: false},
+		{name: "case variant env secret dropped", answered: strings.ToUpper(envSecret), wantKept: false},
+		{name: "wrapped env secret dropped", answered: "req-" + envSecret, wantKept: false},
+		{name: "secret prefix dropped", answered: "qa-dummy-sec", wantKept: false},
+		{name: "shared prefix header dropped", answered: "qa-dummy-sec-hdr-1", wantKept: false},
+		{name: "ordinary UUID kept", answered: validUUID, wantKept: true},
+	}
+
+	for _, tc := range cases {
+		for _, tr := range []struct {
+			name string
+			rt   func(http.RoundTripper) http.RoundTripper
+		}{
+			{"ua", UserAgent},
+			{"retry", func(b http.RoundTripper) http.RoundTripper { return &Transport{Base: b} }},
+		} {
+			t.Run(tr.name+"/"+tc.name, func(t *testing.T) {
+				f := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					h := http.Header{}
+					h.Set(RequestIDHeader, tc.answered)
+					return &http.Response{
+						StatusCode: http.StatusForbidden,
+						Header:     h,
+						Body:       io.NopCloser(strings.NewReader(`{"message":"denied"}`)),
+						Request:    r,
+					}, nil
+				})
+				ctx := TraceRequests(context.Background())
+				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://vpc.api.cloud.ru/v1/vpcs", nil)
+				resp, err := tr.rt(f).RoundTrip(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+
+				got, ok := FailedRequest(ctx, http.StatusForbidden)
+				if !ok || got.Sent == "" {
+					t.Fatalf("missing failed request: %+v, ok=%v", got, ok)
+				}
+				if tc.wantKept && got.Answered != tc.answered {
+					t.Errorf("Answered = %q, want %q", got.Answered, tc.answered)
+				}
+				if !tc.wantKept && got.Answered != "" {
+					t.Errorf("Answered = %q, want empty (dropped)", got.Answered)
+				}
+			})
+		}
+	}
+}

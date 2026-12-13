@@ -21,6 +21,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
 
@@ -102,6 +103,63 @@ func TestSecretWriteAnswer_HTTP408UsesNeutralTimeoutPhrasing(t *testing.T) {
 			for _, bad := range tc.forbid {
 				if strings.Contains(got, bad) {
 					t.Errorf("HTTP 408 secretWriteAnswer must not contain %q in: %s", bad, got)
+				}
+			}
+		})
+	}
+}
+
+func TestUnknownVMCreateError_HTTP408MessageAndHint(t *testing.T) {
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+
+	for _, tc := range []struct {
+		lang       string
+		wantMsg    []string
+		wantHint   []string
+		forbidBoth []string
+	}{
+		{
+			lang:       i18n.EN,
+			wantMsg:    []string{"timed out", "408", "outcome is unknown"},
+			wantHint:   []string{"408", "outcome is unknown", "VM list", "Cloud.ru", "before retrying"},
+			forbidBoth: []string{"refused", "rejected", "отклонил запрос", "Отказ"},
+		},
+		{
+			lang:       i18n.RU,
+			wantMsg:    []string{"таймаут", "408", "результат создания ВМ неизвестен"},
+			wantHint:   []string{"408", "исход операции неизвестен", "список ВМ", "Cloud.ru"},
+			forbidBoth: []string{"refused", "rejected", "отклонил запрос", "Отказ"},
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			rawErr := &provision.StatusError{Status: http.StatusRequestTimeout, Body: "gateway timeout"}
+			for name, got := range map[string]error{
+				"unknownVMCreateError": unknownVMCreateError(rawErr),
+				"vmCreateError_secret": vmCreateError(rawErr, true),
+			} {
+				reason, msg, hint := errReason(got, nil)
+				if reason != clierrors.CodeAPIError {
+					t.Errorf("%s: reason = %q, want %q", name, reason, clierrors.CodeAPIError)
+				}
+				if st := apiStatus(got); st != http.StatusRequestTimeout {
+					t.Errorf("%s: apiStatus = %d, want 408", name, st)
+				}
+				for _, sub := range tc.wantMsg {
+					if !strings.Contains(strings.ToLower(msg), strings.ToLower(sub)) {
+						t.Errorf("%s: message = %q, want substring %q", name, msg, sub)
+					}
+				}
+				for _, sub := range tc.wantHint {
+					if !strings.Contains(strings.ToLower(hint), strings.ToLower(sub)) {
+						t.Errorf("%s: hint = %q, want substring %q", name, hint, sub)
+					}
+				}
+				for _, bad := range tc.forbidBoth {
+					if strings.Contains(msg+"\n"+hint, bad) {
+						t.Errorf("%s: must not contain %q in msg=%q hint=%q", name, bad, msg, hint)
+					}
 				}
 			}
 		})

@@ -42,7 +42,7 @@ func withRequestID(ctx context.Context, answer string) string {
 		return answer
 	}
 	named := i18n.Tf(" (X-Request-Id %s)", " (X-Request-Id %s)", f.Sent)
-	if f.Answered != "" && f.Answered != f.Sent {
+	if f.Answered != "" && f.Answered != f.Sent && !clierrors.EchoesActiveSecret(f.Answered) {
 		named = i18n.Tf(" (X-Request-Id %s, the answer's %s)", " (X-Request-Id %s, в ответе %s)", f.Sent, f.Answered)
 	}
 	m["error"] = msg + named

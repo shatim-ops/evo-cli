@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 )
 
 // RequestIDHeader is the header that names a request to Cloud.ru: evo
@@ -147,7 +149,9 @@ func traced(req *http.Request, resp *http.Response, err error) {
 	case err != nil:
 	case resp.StatusCode >= 400:
 		f.Status = resp.StatusCode
-		if id := resp.Header.Get(RequestIDHeader); answeredID.MatchString(id) && !inRequest(req, id) && (resp.Request == nil || !inRequest(resp.Request, id)) {
+		if id := resp.Header.Get(RequestIDHeader); answeredID.MatchString(id) &&
+			!inRequest(req, id) && (resp.Request == nil || !inRequest(resp.Request, id)) &&
+			!clerrors.EchoesActiveSecret(id) {
 			f.Answered = id
 		}
 	default:

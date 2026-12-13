@@ -46,6 +46,11 @@ const (
 	// body redaction if reflected in raw/URL/JSON/XML views.
 	minExactSecretLen = 6
 
+	// minHeaderSecretPrefix is the minimum leading prefix length of an active
+	// non-UUID secret that causes an untrusted non-UUID response header value
+	// (such as X-Request-Id) to be rejected fail-closed.
+	minHeaderSecretPrefix = 8
+
 	// maxRegisteredSecrets bounds memory for ephemeral tokens rotated in
 	// long-running processes.
 	maxRegisteredSecrets = 1024
@@ -247,6 +252,10 @@ var (
 	// Fallback scanner for truncated JSON validation payloads with detail[].input.
 	detailArrayStartRe = regexp.MustCompile(`(?i)"detail"\s*:\s*\[`)
 	inputKeyRe         = regexp.MustCompile(`(?i)("input"\s*:\s*)`)
+
+	// Standard UUID format used to avoid false positives on valid request IDs
+	// when checking leading secret prefixes in response metadata headers.
+	headerUUIDRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 )
 
 // bearerProseWords are ordinary English words that follow "Bearer " in error
@@ -291,6 +300,54 @@ func SanitizeCloudBody(body string) string {
 // SecretKey so active clients are never affected by global registry limits).
 func SanitizeCloudBodyWithExtra(body string, extraSecrets ...string) string {
 	return sanitizeCloudBody(body, extraSecrets)
+}
+
+// EchoesActiveSecret reports whether val contains, is a substring/prefix of,
+// or carries a leading prefix of any active secret (pinned, ephemeral,
+// environment, or caller-supplied), or matches credential patterns (such as
+// JWTs or Bearer tokens). Ordinary non-secret request IDs (such as random
+// UUIDs) return false so they remain visible for support diagnostics.
+func EchoesActiveSecret(val string, extraSecrets ...string) bool {
+	if val == "" {
+		return false
+	}
+	baseSecrets, shortSecrets := collectBaseSecrets(extraSecrets)
+	isUUID := headerUUIDRe.MatchString(strings.TrimSpace(val))
+	if len(shortSecrets) > 0 {
+		if containsAnyShortSecret(val, shortSecrets) {
+			return true
+		}
+		lowVal := strings.ToLower(val)
+		for _, sec := range shortSecrets {
+			if strings.EqualFold(val, sec) {
+				return true
+			}
+			if !isUUID && len(sec) >= 2 && strings.Contains(lowVal, strings.ToLower(sec)) {
+				return true
+			}
+		}
+	}
+	views := buildTextViews(val)
+	for _, sec := range baseSecrets {
+		lowSec := strings.ToLower(sec)
+		secIsUUID := headerUUIDRe.MatchString(lowSec)
+		for _, v := range views {
+			lowView := strings.ToLower(v.decoded)
+			if lowView == "" {
+				continue
+			}
+			if strings.Contains(lowView, lowSec) {
+				return true
+			}
+			if len(lowView) >= minExactSecretLen && strings.Contains(lowSec, lowView) {
+				return true
+			}
+			if !isUUID && !secIsUUID && len(lowSec) >= minHeaderSecretPrefix && strings.Contains(lowView, lowSec[:minHeaderSecretPrefix]) {
+				return true
+			}
+		}
+	}
+	return SanitizeCloudBodyWithExtra(val, extraSecrets...) != val
 }
 
 func sanitizeCloudBody(body string, extraSecrets []string) string {

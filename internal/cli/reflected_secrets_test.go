@@ -5,12 +5,14 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"html"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,8 +20,10 @@ import (
 
 	"github.com/minio/minio-go/v7"
 	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
@@ -907,6 +911,12 @@ func TestDuplicateJSONKeyAndNestedDetailInput_InertMarkerAcrossSurfaces(t *testi
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			w, _ := withJSONWorld(t)
+			if err := os.MkdirAll(config.Dir(), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(config.Dir(), 0o700); err != nil {
+				t.Fatal(err)
+			}
 			origExtra := w.rt.extra
 			hits := 0
 			w.rt.extra = func(r *http.Request) (*http.Response, error) {
@@ -1062,6 +1072,555 @@ func TestConfigureListProjects_AmbiguousJSONAndActiveTokenSurvival(t *testing.T)
 				if strings.Contains(got, bad) {
 					t.Errorf("got %q, must not contain %q", got, bad)
 				}
+			}
+		})
+	}
+}
+
+// TestResponseRequestID_MaskingAcrossServicesAndSurfaces verifies that secrets
+// (and their prefixes) reflected in incoming X-Request-Id response headers
+// (alongside body reflections) are never leaked across Compute, VPC, DNS, IAM,
+// and S3 on CLI text (EN/RU), CLI --json (EN/RU), and MCP (EN/RU), while an
+// ordinary UUID in X-Request-Id is preserved.
+func TestResponseRequestID_MaskingAcrossServicesAndSurfaces(t *testing.T) {
+	prevRetry, prevUnit := minio.MaxRetry, minio.DefaultRetryUnit
+	minio.MaxRetry, minio.DefaultRetryUnit = 1, 0
+	t.Cleanup(func() { minio.MaxRetry, minio.DefaultRetryUnit = prevRetry, prevUnit })
+
+	const (
+		iamSecret = "qa-dummy-sec-OnlyIAM"
+		s3Secret  = "qa-dummy-sec-OnlyS3"
+		secPrefix = "qa-dummy-sec"
+		validUUID = "4f1d2c3b-0000-4000-8000-00000000c0de"
+	)
+
+	type svcCase struct {
+		name        string
+		tool        string
+		cliArgs     []string
+		isS3        bool
+		matchPath   string
+		status      int
+		contentType string
+		secretBody  string
+		controlBody string
+		secretHdr   string
+	}
+
+	services := []svcCase{
+		{
+			name:        "compute",
+			tool:        "vm_list",
+			cliArgs:     []string{"vm", "list"},
+			matchPath:   "/api/v1/vms",
+			status:      http.StatusForbidden,
+			contentType: "application/json",
+			secretBody:  fmt.Sprintf(`{"message":"denied %s"}`, iamSecret),
+			controlBody: `{"message":"denied control"}`,
+			secretHdr:   iamSecret,
+		},
+		{
+			name:        "vpc",
+			tool:        "vpc_list",
+			cliArgs:     []string{"vpc", "list"},
+			matchPath:   "/v1/vpcs",
+			status:      http.StatusForbidden,
+			contentType: "application/json",
+			secretBody:  fmt.Sprintf(`{"message":"denied %s"}`, iamSecret),
+			controlBody: `{"message":"denied control"}`,
+			secretHdr:   iamSecret,
+		},
+		{
+			name:        "dns",
+			tool:        "dns_zones",
+			cliArgs:     []string{"dns", "zones"},
+			matchPath:   "/v1/publicZones",
+			status:      http.StatusForbidden,
+			contentType: "application/json",
+			secretBody:  fmt.Sprintf(`{"message":"denied %s"}`, iamSecret),
+			controlBody: `{"message":"denied control"}`,
+			secretHdr:   iamSecret,
+		},
+		{
+			name:        "iam",
+			tool:        "iam_service_accounts",
+			cliArgs:     []string{"iam", "service-accounts"},
+			matchPath:   "/api/v2/serviceAccounts",
+			status:      http.StatusForbidden,
+			contentType: "application/json",
+			secretBody:  fmt.Sprintf(`{"message":"denied %s"}`, iamSecret),
+			controlBody: `{"message":"denied control"}`,
+			secretHdr:   iamSecret,
+		},
+		{
+			name:        "s3_full_secret",
+			tool:        "s3_buckets",
+			cliArgs:     []string{"s3", "buckets"},
+			isS3:        true,
+			status:      http.StatusForbidden,
+			contentType: "application/xml",
+			secretBody:  fmt.Sprintf(`<Error><Code>AccessDenied</Code><Message>%s</Message></Error>`, s3Secret),
+			controlBody: `<Error><Code>AccessDenied</Code><Message>denied control</Message></Error>`,
+			secretHdr:   s3Secret,
+		},
+		{
+			name:        "s3_prefix_header",
+			tool:        "s3_buckets",
+			cliArgs:     []string{"s3", "buckets"},
+			isS3:        true,
+			status:      http.StatusForbidden,
+			contentType: "application/xml",
+			secretBody:  fmt.Sprintf(`<Error><Code>AccessDenied</Code><Message>%s</Message></Error>`, s3Secret),
+			controlBody: `<Error><Code>AccessDenied</Code><Message>denied control</Message></Error>`,
+			secretHdr:   secPrefix + "-hdr-403",
+		},
+	}
+
+	for _, tc := range services {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			t.Setenv("CLOUDRU_SECRET", iamSecret)
+			t.Setenv("CLOUDRU_S3_ACCESS_KEY", "tenant:key")
+			t.Setenv("CLOUDRU_S3_SECRET_KEY", s3Secret)
+			t.Setenv("CLOUDRU_S3_ENDPOINT", "https://s3.cloud.ru")
+
+			origExtra := w.rt.extra
+			respReqID := tc.secretHdr
+			respBody := tc.secretBody
+
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				matched := (!tc.isS3 && r.URL.Path == tc.matchPath) || (tc.isS3 && strings.Contains(r.URL.Host, "s3.cloud.ru"))
+				if matched {
+					h := http.Header{"Content-Type": {tc.contentType}}
+					h.Set(httpretry.RequestIDHeader, respReqID)
+					if tc.isS3 {
+						h.Set("X-Amz-Request-Id", respReqID)
+						h.Set("X-Amz-Id-2", respReqID)
+					}
+					return &http.Response{
+						StatusCode: tc.status,
+						Header:     h,
+						Body:       io.NopCloser(strings.NewReader(respBody)),
+						Request:    r,
+					}, nil
+				}
+				return origExtra(r)
+			}
+
+			if tc.name == "compute" {
+				compute := provision.NewCloudRuAdapter(&http.Client{Transport: httpretry.UserAgent(w.rt)}, "")
+				compute.SetToken("compute-reqid-test-token")
+				compute.Backoff = time.Millisecond
+				prevEngine := toolEngine
+				toolEngine = func(o map[string]any) (*engine.Engine, error) {
+					e, err := prevEngine(o)
+					if err != nil {
+						return nil, err
+					}
+					e.Cloud = compute
+					return e, nil
+				}
+				t.Cleanup(func() { toolEngine = prevEngine })
+			}
+
+			srv := parityServers(t)
+
+			checkAll6 := func(mode string, forbid []string, wantSub string) {
+				t.Helper()
+				for _, lang := range []string{i18n.EN, i18n.RU} {
+					t.Setenv("EVO_LANG", lang)
+					i18n.SetLang(lang)
+
+					// CLI text
+					_, outText, errText := runCLI(t, "", tc.cliArgs...)
+					combinedText := outText + "\n" + errText
+					for _, bad := range forbid {
+						if strings.Contains(combinedText, bad) {
+							t.Fatalf("%s CLI text (%s) leaked %q in:\n%s", mode, lang, bad, combinedText)
+						}
+					}
+					if wantSub != "" && !strings.Contains(combinedText, wantSub) {
+						t.Errorf("%s CLI text (%s) missing %q in:\n%s", mode, lang, wantSub, combinedText)
+					}
+
+					// CLI --json
+					_, outJSON, errJSON := runCLI(t, "", append(append([]string{}, tc.cliArgs...), "--json")...)
+					combinedJSON := outJSON + "\n" + errJSON
+					for _, bad := range forbid {
+						if strings.Contains(combinedJSON, bad) {
+							t.Fatalf("%s CLI --json (%s) leaked %q in:\n%s", mode, lang, bad, combinedJSON)
+						}
+					}
+					if wantSub != "" && !strings.Contains(combinedJSON, wantSub) {
+						t.Errorf("%s CLI --json (%s) missing %q in:\n%s", mode, lang, wantSub, combinedJSON)
+					}
+
+					// MCP stdio
+					mcpRaw := string(stdioRaw(t, srv.stdio, tc.tool, map[string]any{}))
+					for _, bad := range forbid {
+						if strings.Contains(mcpRaw, bad) {
+							t.Fatalf("%s MCP (%s) leaked %q in:\n%s", mode, lang, bad, mcpRaw)
+						}
+					}
+					if wantSub != "" && !strings.Contains(mcpRaw, wantSub) {
+						t.Errorf("%s MCP (%s) missing %q in:\n%s", mode, lang, wantSub, mcpRaw)
+					}
+				}
+			}
+
+			// 1. Secret in both body and X-Request-Id: 0 leaks across all 6 surfaces.
+			checkAll6("secret", []string{iamSecret, s3Secret, secPrefix, tc.secretHdr}, "[REDACTED]")
+
+			// 2. Control with ordinary UUID in X-Request-Id: UUID is preserved.
+			respReqID = validUUID
+			respBody = tc.controlBody
+			checkAll6("control", []string{iamSecret, s3Secret}, validUUID)
+		})
+	}
+}
+
+type passwordImageCloud struct{ provision.CloudAPI }
+
+func (c passwordImageCloud) GetImage(ctx context.Context, id string) (*provision.ImageDetail, error) {
+	img, err := c.CloudAPI.GetImage(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	cp := *img
+	cp.MetadataFields = []provision.ImageMetadataField{
+		{Name: "name", FieldType: "linux_login", DefaultValue: "user1", MandatoryGroup: "name"},
+		{Name: "public_key", FieldType: "public_key", MandatoryGroup: "authentication"},
+		{Name: "linux_password", FieldType: "linux_password", MandatoryGroup: "authentication", Sensitive: true},
+	}
+	return &cp, nil
+}
+
+// TestVMCreate_HTTP408_GeneratedPasswordUnknownOutcome verifies that POST
+// /api/v1.1/vms returning HTTP 408 preserves explicit timeout and 408 in
+// message AND full unknown-outcome + Cloud.ru VM list guidance in hint
+// independently across EN/RU CLI text, CLI --json, and MCP — both when a
+// generated password file is created (access.fileID != "") and when caller
+// supplies secret metadata.
+func TestVMCreate_HTTP408_GeneratedPasswordUnknownOutcome(t *testing.T) {
+	cases := []struct {
+		name    string
+		cliArgs []string
+		mcpArgs map[string]any
+	}{
+		{
+			name:    "generated_password_access_file",
+			cliArgs: []string{"--yes", "vm", "create", "timeout-vm-gen", "--no-public-ip"},
+			mcpArgs: map[string]any{
+				"name":         "timeout-vm-gen",
+				"no_public_ip": true,
+				"confirmed":    true,
+			},
+		},
+		{
+			name:    "caller_secret_password_metadata",
+			cliArgs: []string{"--yes", "vm", "create", "timeout-vm-meta", "--no-public-ip", "--meta", "linux_password=caller-secret-pw-9988"},
+			mcpArgs: map[string]any{
+				"name":           "timeout-vm-meta",
+				"no_public_ip":   true,
+				"image_metadata": map[string]any{"linux_password": "caller-secret-pw-9988"},
+				"confirmed":      true,
+			},
+		},
+	}
+
+	forbids := []string{"Cloud.ru rejected the request", "refused", "отклонил запрос", "Отказ", "caller-secret-pw-9988"}
+
+	findLineWithPrefix := func(text, prefix string) string {
+		for _, line := range strings.Split(text, "\n") {
+			if strings.HasPrefix(line, prefix) {
+				return line
+			}
+		}
+		return ""
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			if err := os.MkdirAll(config.Dir(), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(config.Dir(), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			origExtra := w.rt.extra
+			hits := 0
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms" {
+					hits++
+					return httpFault(http.StatusRequestTimeout, `{"message":"gateway timeout"}`)(r)
+				}
+				return origExtra(r)
+			}
+
+			prevEngine := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := prevEngine(o)
+				if err != nil {
+					return nil, err
+				}
+				e.Cloud = passwordImageCloud{CloudAPI: e.Cloud}
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = prevEngine })
+
+			srv := parityServers(t)
+
+			// 1. CLI text EN
+			forgetRun(w)
+			t.Setenv("EVO_LANG", i18n.EN)
+			i18n.SetLang(i18n.EN)
+			codeEN, outEN, errEN := runCLI(t, "", tc.cliArgs...)
+			if codeEN != clerrors.ExitAPI {
+				t.Errorf("CLI EN exit = %d, want %d (stderr=%q)", codeEN, clerrors.ExitAPI, errEN)
+			}
+			errLineEN := findLineWithPrefix(errEN, "Error: ")
+			if errLineEN == "" || !strings.Contains(strings.ToLower(errLineEN), "timed out") || !strings.Contains(errLineEN, "408") {
+				t.Errorf("CLI EN error line missing timed out / 408: %q (stderr=%q)", errLineEN, errEN)
+			}
+			restEN := strings.Replace(errEN, errLineEN, "", 1)
+			for _, sub := range []string{"outcome is unknown", "VM list", "Cloud.ru", "before retrying"} {
+				if !strings.Contains(restEN, sub) {
+					t.Errorf("CLI EN hint missing %q in %q", sub, restEN)
+				}
+			}
+			for _, bad := range forbids {
+				if strings.Contains(outEN+errEN, bad) {
+					t.Errorf("CLI EN contains forbidden %q in %q", bad, outEN+errEN)
+				}
+			}
+
+			// 2. CLI text RU
+			forgetRun(w)
+			t.Setenv("EVO_LANG", i18n.RU)
+			i18n.SetLang(i18n.RU)
+			codeRU, outRU, errRU := runCLI(t, "", tc.cliArgs...)
+			if codeRU != clerrors.ExitAPI {
+				t.Errorf("CLI RU exit = %d, want %d (stderr=%q)", codeRU, clerrors.ExitAPI, errRU)
+			}
+			errLineRU := findLineWithPrefix(errRU, "Ошибка: ")
+			if errLineRU == "" || !strings.Contains(strings.ToLower(errLineRU), "таймаут") || !strings.Contains(errLineRU, "408") {
+				t.Errorf("CLI RU error line missing таймаут / 408: %q (stderr=%q)", errLineRU, errRU)
+			}
+			restRU := strings.Replace(errRU, errLineRU, "", 1)
+			for _, sub := range []string{"исход операции неизвестен", "список ВМ", "Cloud.ru"} {
+				if !strings.Contains(restRU, sub) {
+					t.Errorf("CLI RU hint missing %q in %q", sub, restRU)
+				}
+			}
+			for _, bad := range forbids {
+				if strings.Contains(outRU+errRU, bad) {
+					t.Errorf("CLI RU contains forbidden %q in %q", bad, outRU+errRU)
+				}
+			}
+
+			// 3. CLI --json (EN and RU both keep English JSON fields)
+			for _, lang := range []string{i18n.EN, i18n.RU} {
+				forgetRun(w)
+				t.Setenv("EVO_LANG", lang)
+				i18n.SetLang(lang)
+				codeJSON, outJSON, errJSON := runCLI(t, "", append(append([]string{}, tc.cliArgs...), "--json")...)
+				if codeJSON != clerrors.ExitAPI {
+					t.Errorf("CLI --json (%s) exit = %d, want %d", lang, codeJSON, clerrors.ExitAPI)
+				}
+				var lastLine string
+				for _, l := range strings.Split(strings.TrimSpace(errJSON), "\n") {
+					if strings.TrimSpace(l) != "" {
+						lastLine = l
+					}
+				}
+				var cliJSON map[string]any
+				if err := json.Unmarshal([]byte(lastLine), &cliJSON); err != nil {
+					t.Fatalf("CLI --json (%s) invalid JSON: %v (%q)", lang, err, errJSON)
+				}
+				errObj, _ := cliJSON["error"].(map[string]any)
+				msgJSON, _ := errObj["message"].(string)
+				hintJSON, _ := errObj["hint"].(string)
+				if !strings.Contains(strings.ToLower(msgJSON), "timed out") || !strings.Contains(msgJSON, "408") {
+					t.Errorf("CLI --json (%s) message missing timed out / 408: %q", lang, msgJSON)
+				}
+				for _, sub := range []string{"outcome is unknown", "VM list", "Cloud.ru", "before retrying"} {
+					if !strings.Contains(hintJSON, sub) {
+						t.Errorf("CLI --json (%s) hint missing %q: %q", lang, sub, hintJSON)
+					}
+				}
+				for _, bad := range forbids {
+					if strings.Contains(outJSON+errJSON, bad) {
+						t.Errorf("CLI --json (%s) contains forbidden %q", lang, bad)
+					}
+				}
+			}
+
+			// 4. MCP stdio (MCP keeps English responses regardless of EVO_LANG)
+			for _, envLang := range []string{i18n.EN, i18n.RU} {
+				forgetRun(w)
+				t.Setenv("EVO_LANG", envLang)
+				i18n.SetLang(i18n.EN)
+				mcpRaw := string(stdioRaw(t, srv.stdio, "provision", tc.mcpArgs))
+				var mcpEnv struct {
+					Result struct {
+						IsError bool `json:"isError"`
+						Content []struct {
+							Text string `json:"text"`
+						} `json:"content"`
+					} `json:"result"`
+				}
+				if err := json.Unmarshal([]byte(mcpRaw), &mcpEnv); err != nil {
+					t.Fatalf("MCP (%s) invalid JSON: %v (%q)", envLang, err, mcpRaw)
+				}
+				if !mcpEnv.Result.IsError || len(mcpEnv.Result.Content) == 0 {
+					t.Fatalf("MCP (%s) expected error content, got %q", envLang, mcpRaw)
+				}
+				var mcpPayload map[string]any
+				if err := json.Unmarshal([]byte(mcpEnv.Result.Content[0].Text), &mcpPayload); err != nil {
+					t.Fatalf("MCP (%s) content not JSON: %v", envLang, err)
+				}
+				mcpErr, _ := mcpPayload["error"].(string)
+				mcpHint, _ := mcpPayload["hint"].(string)
+				if !strings.Contains(strings.ToLower(mcpErr), "timed out") || !strings.Contains(mcpErr, "408") {
+					t.Errorf("MCP (%s) error missing timed out / 408: %q", envLang, mcpErr)
+				}
+				for _, sub := range []string{"outcome is unknown", "VM list", "Cloud.ru", "before retrying"} {
+					if !strings.Contains(mcpHint, sub) {
+						t.Errorf("MCP (%s) hint missing %q: %q", envLang, sub, mcpHint)
+					}
+				}
+				for _, bad := range forbids {
+					if strings.Contains(mcpRaw, bad) {
+						t.Errorf("MCP (%s) contains forbidden %q in %q", envLang, bad, mcpRaw)
+					}
+				}
+			}
+
+			if hits < 6 {
+				t.Fatalf("POST /api/v1.1/vms 408 handler hit %d times, want >= 6", hits)
+			}
+		})
+	}
+}
+
+// TestS3_NonXML404LongBody_Preserves404APIErrorAcrossSurfaces verifies that an
+// S3 HTTP 404 with a long text/plain body (>1024 bytes, with or without secret)
+// keeps numeric status 404 (not 502) and API_ERROR classification across CLI
+// text (EN/RU), CLI --json, and MCP without leaking secrets.
+func TestS3_NonXML404LongBody_Preserves404APIErrorAcrossSurfaces(t *testing.T) {
+	prevRetry, prevUnit := minio.MaxRetry, minio.DefaultRetryUnit
+	minio.MaxRetry, minio.DefaultRetryUnit = 1, 0
+	t.Cleanup(func() { minio.MaxRetry, minio.DefaultRetryUnit = prevRetry, prevUnit })
+
+	const s3Secret = "qa-dummy-sec-OnlyS3"
+
+	cases := []struct {
+		name      string
+		body      string
+		respReqID string
+	}{
+		{
+			name:      "long_plain_404_with_secret",
+			body:      strings.Repeat("p", 1200) + " " + s3Secret + " " + strings.Repeat("q", 300),
+			respReqID: s3Secret,
+		},
+		{
+			name:      "long_plain_404_without_secret",
+			body:      strings.Repeat("n", 1500),
+			respReqID: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			t.Setenv("CLOUDRU_S3_ACCESS_KEY", "tenant:key")
+			t.Setenv("CLOUDRU_S3_SECRET_KEY", s3Secret)
+			t.Setenv("CLOUDRU_S3_ENDPOINT", "https://s3.cloud.ru")
+
+			origExtra := w.rt.extra
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if strings.Contains(r.URL.Host, "s3.cloud.ru") {
+					h := http.Header{"Content-Type": {"text/plain"}}
+					if tc.respReqID != "" {
+						h.Set(httpretry.RequestIDHeader, tc.respReqID)
+					}
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Header:     h,
+						Body:       io.NopCloser(strings.NewReader(tc.body)),
+						Request:    r,
+					}, nil
+				}
+				return origExtra(r)
+			}
+
+			srv := parityServers(t)
+
+			// 1. CLI text EN & RU
+			for _, lang := range []string{i18n.EN, i18n.RU} {
+				t.Setenv("EVO_LANG", lang)
+				i18n.SetLang(lang)
+				code, out, errOut := runCLI(t, "", "s3", "buckets")
+				if code != clerrors.ExitAPI {
+					t.Errorf("CLI (%s) exit = %d, want %d (stderr=%q)", lang, code, clerrors.ExitAPI, errOut)
+				}
+				combined := out + "\n" + errOut
+				if !strings.Contains(combined, "s3 API 404") {
+					t.Errorf("CLI (%s) missing s3 API 404 in:\n%s", lang, combined)
+				}
+				if strings.Contains(combined, "s3 API 502") || strings.Contains(combined, s3Secret) {
+					t.Errorf("CLI (%s) contains forbidden 502 or secret in:\n%s", lang, combined)
+				}
+			}
+
+			// 2. CLI --json
+			t.Setenv("EVO_LANG", i18n.EN)
+			i18n.SetLang(i18n.EN)
+			codeJSON, _, errJSON := runCLI(t, "", "s3", "buckets", "--json")
+			if codeJSON != clerrors.ExitAPI {
+				t.Errorf("CLI --json exit = %d, want %d", codeJSON, clerrors.ExitAPI)
+			}
+			var cliJSON map[string]any
+			if err := json.Unmarshal([]byte(strings.TrimSpace(errJSON)), &cliJSON); err != nil {
+				t.Fatalf("CLI --json invalid JSON: %v (%q)", err, errJSON)
+			}
+			errObj, _ := cliJSON["error"].(map[string]any)
+			if errObj["reason"] != clerrors.CodeAPIError {
+				t.Errorf("CLI --json reason = %v, want %s", errObj["reason"], clerrors.CodeAPIError)
+			}
+			msgJSON, _ := errObj["message"].(string)
+			if !strings.Contains(msgJSON, "s3 API 404") || strings.Contains(msgJSON, "s3 API 502") || strings.Contains(errJSON, s3Secret) {
+				t.Errorf("CLI --json message invalid: %q", msgJSON)
+			}
+
+			// 3. MCP stdio
+			mcpRaw := string(stdioRaw(t, srv.stdio, "s3_buckets", map[string]any{}))
+			var mcpEnv struct {
+				Result struct {
+					IsError bool `json:"isError"`
+					Content []struct {
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal([]byte(mcpRaw), &mcpEnv); err != nil {
+				t.Fatalf("MCP invalid JSON: %v (%q)", err, mcpRaw)
+			}
+			if !mcpEnv.Result.IsError || len(mcpEnv.Result.Content) == 0 {
+				t.Fatalf("MCP expected error, got %q", mcpRaw)
+			}
+			var mcpPayload map[string]any
+			if err := json.Unmarshal([]byte(mcpEnv.Result.Content[0].Text), &mcpPayload); err != nil {
+				t.Fatalf("MCP content invalid JSON: %v", err)
+			}
+			if mcpPayload["reason"] != clerrors.CodeAPIError {
+				t.Errorf("MCP reason = %v, want %s", mcpPayload["reason"], clerrors.CodeAPIError)
+			}
+			mcpErr, _ := mcpPayload["error"].(string)
+			if !strings.Contains(mcpErr, "s3 API 404") || strings.Contains(mcpErr, "s3 API 502") || strings.Contains(mcpRaw, s3Secret) {
+				t.Errorf("MCP error invalid: %q", mcpErr)
 			}
 		})
 	}

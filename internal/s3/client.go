@@ -36,7 +36,10 @@ import (
 
 const maxS3ErrorBody = 64 << 10
 
-var safeS3MetaRe = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+var (
+	safeS3MetaRe = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+	s3UUIDRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+)
 
 // Client wraps a minio S3 client. Each method that takes a ctx is one
 // operation (httpretry.Operation): minio makes its request anew for each
@@ -89,9 +92,13 @@ func New(cfg Config) (*Client, error) {
 		Creds:  credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
 		Secure: secure,
 		Region: region,
-		// evo's User-Agent, 2xx HTML as 502, bare 404 without S3 XML as 502,
+		// evo's User-Agent, 2xx HTML as 502, bare 404 without S3 XML marked as
+		// RouteNotFound while keeping HTTP 404, untrusted X-Request-Id filtering,
 		// and fail-closed error body cap/sanitization before SDK parsing.
-		Transport: s3Transport{base: httpretry.UserAgent(nil), secretKey: cfg.SecretKey},
+		Transport: s3Transport{
+			base:      httpretry.UserAgent(s3HeaderGuard{secretKey: cfg.SecretKey}),
+			secretKey: cfg.SecretKey,
+		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("init S3 client: %w", "инициализация клиента S3: %w"), err)
@@ -99,10 +106,38 @@ func New(cfg Config) (*Client, error) {
 	return &Client{mc: mc, region: region, secretKey: cfg.SecretKey}, nil
 }
 
+// s3HeaderGuard runs inside httpretry.UserAgent so untrusted or secret-bearing
+// upstream X-Request-Id headers on S3 error responses are dropped before
+// httpretry records FailedRequest metadata.
+type s3HeaderGuard struct {
+	base      http.RoundTripper
+	secretKey string
+}
+
+func (g s3HeaderGuard) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := g.base
+	if base == nil {
+		base = httpretry.DefaultBase
+	}
+	resp, err := base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 && resp.Header != nil {
+		if id := resp.Header.Get(httpretry.RequestIDHeader); id != "" {
+			if !s3UUIDRe.MatchString(id) || clierrors.EchoesActiveSecret(id, g.secretKey) {
+				resp.Header = resp.Header.Clone()
+				resp.Header.Del(httpretry.RequestIDHeader)
+			}
+		}
+	}
+	return resp, nil
+}
+
 // s3Transport wraps httpretry.UserAgent so a bare gateway 404 (not an S3
-// <Error> response) is turned into a 502 before minio synthesizes NoSuchBucket,
-// and non-2xx error bodies are bounded (64 KiB + 1) and sanitized before minio
-// parses or truncates them.
+// <Error> response) carries the RouteNotFound XML error while preserving HTTP
+// 404 before minio synthesizes NoSuchBucket, and non-2xx error bodies are
+// bounded (64 KiB + 1) and sanitized before minio parses or truncates them.
 type s3Transport struct {
 	base      http.RoundTripper
 	secretKey string
@@ -113,7 +148,16 @@ func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	origStatus := resp.StatusCode
 	resp = httpretry.S3RouteNotFoundAsBadGateway(req, resp)
+	if origStatus == http.StatusNotFound && resp.StatusCode == http.StatusBadGateway {
+		// Preserve the original HTTP 404 numeric status while keeping the
+		// synthetic S3 XML RouteNotFound body so callers classify it as
+		// API_ERROR rather than NOT_FOUND.
+		resp.StatusCode = http.StatusNotFound
+		resp.Status = "404 Not Found"
+		return resp, nil
+	}
 	if resp.StatusCode >= 400 && req.Method != http.MethodHead && resp.Body != nil {
 		b, rerr := io.ReadAll(io.LimitReader(resp.Body, maxS3ErrorBody+1))
 		resp.Body.Close()
@@ -183,7 +227,7 @@ func (c *Client) ListBuckets(ctx context.Context) ([]Bucket, error) {
 	ctx = httpretry.Operation(ctx)
 	bs, err := c.mc.ListBuckets(ctx)
 	if err != nil {
-		return nil, fmt.Errorf(i18n.T("list buckets: %w", "список бакетов: %w"), c.sanitizeErr(err))
+		return nil, clierrors.Prefix(i18n.T("list buckets: ", "список бакетов: "), c.sanitizeErr(err))
 	}
 	out := make([]Bucket, 0, len(bs))
 	for _, b := range bs {
@@ -209,7 +253,7 @@ func (c *Client) ListObjects(ctx context.Context, bucket, prefix string, maxKeys
 	var out []Object
 	for obj := range c.mc.ListObjects(ctx, bucket, opts) {
 		if obj.Err != nil {
-			return nil, notFound(fmt.Errorf(i18n.T("list objects: %w", "список объектов: %w"), c.sanitizeErr(obj.Err)), bucket, prefix)
+			return nil, notFound(clierrors.Prefix(i18n.T("list objects: ", "список объектов: "), c.sanitizeErr(obj.Err)), bucket, prefix)
 		}
 		out = append(out, Object{Key: obj.Key, Size: obj.Size, LastModified: obj.LastModified.Format(time.RFC3339)})
 		if len(out) >= maxKeys {
@@ -239,7 +283,7 @@ func (c *Client) GetObject(ctx context.Context, bucket, key string, limit int64)
 	ctx = httpretry.Operation(ctx)
 	obj, err := c.mc.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
 	if err != nil {
-		return nil, notFound(fmt.Errorf(i18n.T("get object: %w", "чтение объекта: %w"), c.sanitizeErr(err)), bucket, key)
+		return nil, notFound(clierrors.Prefix(i18n.T("get object: ", "чтение объекта: "), c.sanitizeErr(err)), bucket, key)
 	}
 	defer obj.Close()
 	var r io.Reader = obj
@@ -258,7 +302,7 @@ func (c *Client) GetObject(ctx context.Context, bucket, key string, limit int64)
 	}
 	data, err := io.ReadAll(r)
 	if err != nil {
-		return nil, notFound(fmt.Errorf(i18n.T("read object %s/%s: %w", "чтение объекта %s/%s: %w"), bucket, key, c.sanitizeErr(err)), bucket, key)
+		return nil, notFound(clierrors.Prefix(i18n.Tf("read object %s/%s: ", "чтение объекта %s/%s: ", bucket, key), c.sanitizeErr(err)), bucket, key)
 	}
 	if limit > 0 && int64(len(data)) > limit {
 		return nil, &TooLargeError{Limit: limit}
@@ -287,6 +331,9 @@ func CheckBucketName(bucket string) error {
 // not API_ERROR (release audit, L-15: s3_get of a missing object was rc 5).
 // Any other error is returned as it is.
 func notFound(err error, bucket, key string) error {
+	if httpretry.RouteNotFound(err) {
+		return err
+	}
 	var resp minio.ErrorResponse
 	if !errors.As(err, &resp) {
 		return err
@@ -295,7 +342,7 @@ func notFound(err error, bucket, key string) error {
 	case resp.Code == "NoSuchBucket":
 		return clierrors.Wrap(clierrors.CodeNotFound, i18n.Tf("bucket %q not found", "бакет %q не найден", bucket),
 			i18n.T("s3_buckets lists the buckets of these keys.", "Бакеты этих ключей — в выводе s3_buckets."), err)
-	case resp.Code == "NoSuchKey" || resp.StatusCode == http.StatusNotFound:
+	case resp.Code == "NoSuchKey" || (resp.StatusCode == http.StatusNotFound && resp.Code != "BadGateway" && !clierrors.IsOmittedBody(resp.Message)):
 		return clierrors.Wrap(clierrors.CodeNotFound, i18n.Tf("object %s/%s not found", "объект %s/%s не найден", bucket, key),
 			i18n.T("s3_ls lists the objects of the bucket.", "Объекты бакета — в выводе s3_ls."), err)
 	}
@@ -310,7 +357,7 @@ func (c *Client) PutObject(ctx context.Context, bucket, key string, data []byte,
 	}
 	info, err := c.mc.PutObject(ctx, bucket, key, bytes.NewReader(data), int64(len(data)), minio.PutObjectOptions{ContentType: contentType})
 	if err != nil {
-		return 0, fmt.Errorf(i18n.T("put object: %w", "загрузка объекта: %w"), c.sanitizeErr(err))
+		return 0, clierrors.Prefix(i18n.T("put object: ", "загрузка объекта: "), c.sanitizeErr(err))
 	}
 	return info.Size, nil
 }
@@ -319,7 +366,7 @@ func (c *Client) PutObject(ctx context.Context, bucket, key string, data []byte,
 func (c *Client) RemoveObject(ctx context.Context, bucket, key string) error {
 	ctx = httpretry.Operation(ctx)
 	if err := c.mc.RemoveObject(ctx, bucket, key, minio.RemoveObjectOptions{}); err != nil {
-		return fmt.Errorf(i18n.T("remove object: %w", "удаление объекта: %w"), c.sanitizeErr(err))
+		return clierrors.Prefix(i18n.T("remove object: ", "удаление объекта: "), c.sanitizeErr(err))
 	}
 	return nil
 }
@@ -355,7 +402,7 @@ func (c *Client) MakeBucket(ctx context.Context, bucket, region string) (existed
 				}
 			}
 		}
-		return false, fmt.Errorf(i18n.T("create bucket: %w", "создание бакета: %w"), c.sanitizeErr(err))
+		return false, clierrors.Prefix(i18n.T("create bucket: ", "создание бакета: "), c.sanitizeErr(err))
 	}
 	return false, nil
 }
@@ -364,7 +411,7 @@ func (c *Client) MakeBucket(ctx context.Context, bucket, region string) (existed
 func (c *Client) RemoveBucket(ctx context.Context, bucket string) error {
 	ctx = httpretry.Operation(ctx)
 	if err := c.mc.RemoveBucket(ctx, bucket); err != nil {
-		return fmt.Errorf(i18n.T("remove bucket: %w", "удаление бакета: %w"), c.sanitizeErr(err))
+		return clierrors.Prefix(i18n.T("remove bucket: ", "удаление бакета: "), c.sanitizeErr(err))
 	}
 	return nil
 }
@@ -521,6 +568,9 @@ func sanitizeS3Meta(v, secretKey string) string {
 	if v == "" {
 		return ""
 	}
+	if clierrors.EchoesActiveSecret(v, secretKey) {
+		return "[REDACTED]"
+	}
 	clean := clierrors.SanitizeCloudBodyWithExtra(v, secretKey)
 	if clean == v && safeS3MetaRe.MatchString(v) {
 		return v
@@ -556,8 +606,14 @@ func sanitizeErrWithSecret(err error, secretKey string) error {
 			if msg == "" {
 				msg = resp.Code
 			}
+			cloud := clierrors.CloudWithExtra("s3", resp.StatusCode, msg, secretKey)
+			if httpretry.RouteNotFound(cloud) {
+				cloud = clierrors.Wrap(clierrors.CodeAPIError, cloud.Error(), clierrors.RouteNotFoundHint(), cloud)
+			} else if resp.StatusCode == http.StatusNotFound && resp.Code != "NoSuchBucket" && resp.Code != "NoSuchKey" && clierrors.IsOmittedBody(resp.Message) {
+				cloud = clierrors.Wrap(clierrors.CodeAPIError, cloud.Error(), "", cloud)
+			}
 			return &s3StatusError{
-				cloud: clierrors.CloudWithExtra("s3", resp.StatusCode, msg, secretKey),
+				cloud: cloud,
 				resp:  resp,
 			}
 		}

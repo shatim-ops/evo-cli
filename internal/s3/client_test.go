@@ -526,3 +526,123 @@ func TestSanitizeErr_ErrorResponseMetaAndTransportUnwrap(t *testing.T) {
 		t.Errorf("errors.Is(gotCancel, context.Canceled) = false")
 	}
 }
+
+func TestS3_ResponseRequestIDMaskingAndNonXML404PreservesStatus404(t *testing.T) {
+	prevRetry, prevUnit := minio.MaxRetry, minio.DefaultRetryUnit
+	minio.MaxRetry, minio.DefaultRetryUnit = 1, 0
+	t.Cleanup(func() { minio.MaxRetry, minio.DefaultRetryUnit = prevRetry, prevUnit })
+
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+	i18n.SetLang(i18n.EN)
+
+	const (
+		s3Secret  = "qa-dummy-sec-OnlyS3"
+		s3Prefix  = "qa-dummy-sec"
+		validUUID = "4f1d2c3b-0000-4000-8000-00000000c0de"
+	)
+
+	// 1. S3 HTTP 404 with long text/plain (>1024 bytes), with and without secret,
+	// preserves numeric status 404 (not 502) and API_ERROR classification.
+	for _, tc := range []struct {
+		name      string
+		body      string
+		respReqID string
+		wantUUID  string
+		forbid    []string
+	}{
+		{
+			name:      "long_plain_404_with_secret_and_spoofed_reqid",
+			body:      strings.Repeat("a", 1200) + " " + s3Secret + " " + strings.Repeat("b", 400),
+			respReqID: s3Secret,
+			forbid:    []string{s3Secret, s3Prefix, "s3 API 502"},
+		},
+		{
+			name:      "long_plain_404_with_prefix_reqid",
+			body:      strings.Repeat("x", 1500),
+			respReqID: s3Prefix + "-hdr-404",
+			forbid:    []string{s3Secret, s3Prefix, "s3 API 502"},
+		},
+		{
+			name:      "long_plain_404_without_secret_valid_uuid",
+			body:      strings.Repeat("y", 1500),
+			respReqID: validUUID,
+			wantUUID:  validUUID,
+			forbid:    []string{"s3 API 502"},
+		},
+		{
+			name:      "oversized_64k_plain_404_with_secret",
+			body:      strings.Repeat("z", maxS3ErrorBody+256) + s3Secret,
+			respReqID: s3Secret,
+			forbid:    []string{s3Secret, s3Prefix, "s3 API 502"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/plain")
+				if tc.respReqID != "" {
+					w.Header().Set(httpretry.RequestIDHeader, tc.respReqID)
+					w.Header().Set("X-Amz-Request-Id", tc.respReqID)
+					w.Header().Set("X-Amz-Id-2", tc.respReqID)
+				}
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			c, err := New(Config{Endpoint: srv.URL, AccessKey: "tenant:key", SecretKey: s3Secret})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := httpretry.TraceRequests(context.Background())
+			_, err = c.ListBuckets(ctx)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+
+			got := err.Error()
+			if !strings.Contains(got, "s3 API 404:") {
+				t.Errorf("expected s3 API 404 in %q", got)
+			}
+			for _, bad := range tc.forbid {
+				if strings.Contains(got, bad) {
+					t.Errorf("error contains forbidden %q: %q", bad, got)
+				}
+			}
+			var ce *clierrors.CloudError
+			if !errors.As(err, &ce) || ce.Status != http.StatusNotFound {
+				t.Errorf("expected CloudError status 404, got %+v", ce)
+			}
+			var mr minio.ErrorResponse
+			if !errors.As(err, &mr) || mr.StatusCode != http.StatusNotFound {
+				t.Errorf("expected minio.ErrorResponse status 404, got %+v", mr)
+			}
+			if reason := clierrors.Reason(err); reason != clierrors.CodeAPIError {
+				t.Errorf("clierrors.Reason(err) = %q, want %q", reason, clierrors.CodeAPIError)
+			}
+			f, ok := httpretry.FailedRequest(ctx, http.StatusNotFound)
+			if !ok || f.Sent == "" {
+				t.Fatalf("FailedRequest(ctx, 404) = (%+v, %v), want recorded 404", f, ok)
+			}
+			if tc.wantUUID != "" {
+				if f.Answered != tc.wantUUID {
+					t.Errorf("FailedRequest.Answered = %q, want %q", f.Answered, tc.wantUUID)
+				}
+			} else if f.Answered != "" {
+				t.Errorf("FailedRequest.Answered = %q, want empty (dropped)", f.Answered)
+			}
+
+			// ListObjects on the same non-XML 404 must also remain API_ERROR, not NOT_FOUND.
+			_, listErr := c.ListObjects(context.Background(), "mybucket", "", 10)
+			if listErr == nil {
+				t.Fatal("ListObjects: expected error, got nil")
+			}
+			if reason := clierrors.Reason(listErr); reason != clierrors.CodeAPIError {
+				t.Errorf("ListObjects reason = %q, want %q (%v)", reason, clierrors.CodeAPIError, listErr)
+			}
+			if strings.Contains(listErr.Error(), "s3 API 502") {
+				t.Errorf("ListObjects replaced 404 with 502: %q", listErr.Error())
+			}
+		})
+	}
+}
