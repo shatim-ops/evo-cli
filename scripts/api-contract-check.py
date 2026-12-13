@@ -208,6 +208,26 @@ def success_schema(op):
     return None
 
 
+def success_schemas(op):
+    """Every 2xx response schema of op (None when a 2xx response omits a schema)."""
+    out = []
+    for code, r in (op.get("responses") or {}).items():
+        if not str(code).startswith("2"):
+            continue
+        if not isinstance(r, dict):
+            out.append(None)
+            continue
+        content = r.get("content") or {}
+        if content:
+            for c in content.values():
+                out.append(c.get("schema") if isinstance(c, dict) else None)
+        elif "schema" in r:
+            out.append(r["schema"])
+        else:
+            out.append(None)
+    return out
+
+
 def variants(s):
     """A schema or, for oneOf/anyOf, each alternative (allOf is merged later)."""
     if isinstance(s, dict) and (s.get("oneOf") or s.get("anyOf")):
@@ -269,9 +289,23 @@ def _is_nullable(schema):
     return False
 
 
-def integer_id_schema(schema):
-    """Whether every concrete branch of schema is a non-null integer, matching
-    receipt.Number(...) (e.g. Secret Manager v2AddVersionResponse.version.id)."""
+def _is_object_branch(br):
+    if not isinstance(br, dict) or _is_nullable(br):
+        return False
+    t = br.get("type")
+    if isinstance(t, list):
+        if not t or any(x != "object" for x in t):
+            return False
+    elif t is not None and t != "object":
+        return False
+    if "items" in br:
+        return False
+    return True
+
+
+def typed_id_schema(schema, want_type):
+    """Whether every concrete branch of schema is a non-null scalar of want_type
+    ('integer' for receipt.Number, 'string' for string ids such as secret.id)."""
     branches = _expand_variants(schema)
     if not branches:
         return False
@@ -280,17 +314,56 @@ def integer_id_schema(schema):
             return False
         t = br.get("type")
         if isinstance(t, list):
-            if not t or any(x != "integer" for x in t):
+            if not t or any(x != want_type for x in t):
                 return False
-        elif t != "integer":
+        elif t != want_type:
             return False
+        if want_type == "integer":
+            mx = br.get("maximum")
+            ex = br.get("exclusiveMaximum")
+            if isinstance(mx, (int, float)) and not isinstance(mx, bool):
+                if mx < 1 or (ex is True and mx <= 1):
+                    return False
+            if isinstance(ex, (int, float)) and not isinstance(ex, bool) and ex <= 1:
+                return False
+            if "const" in br:
+                v = br["const"]
+                if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                    return False
+            if "enum" in br:
+                vals = br["enum"]
+                if not isinstance(vals, list) or not vals or any(
+                    isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in vals
+                ):
+                    return False
+        elif want_type == "string":
+            ml = br.get("maxLength")
+            if isinstance(ml, int) and not isinstance(ml, bool) and ml == 0:
+                return False
+            if "const" in br:
+                v = br["const"]
+                if not isinstance(v, str) or not v.strip():
+                    return False
+            if "enum" in br:
+                vals = br["enum"]
+                if not isinstance(vals, list) or not vals or any(
+                    not isinstance(v, str) or not v.strip() for v in vals
+                ):
+                    return False
     return True
 
 
+def integer_id_schema(schema):
+    """Whether every concrete branch of schema is a non-null positive integer,
+    matching receipt.Number(...) (e.g. Secret Manager v2AddVersionResponse.version.id)."""
+    return typed_id_schema(schema, "integer")
+
+
 def walk_all(schema, dotted):
-    """Follow `a.b[].c` through every oneOf/anyOf/allOf branch of schema.
-    Returns all concrete leaf schemas if every branch reaches a non-null leaf,
-    or None if any branch is nullable or misses a segment."""
+    """Follow `a.b.c` through every oneOf/anyOf/allOf branch of an object schema.
+    Returns all concrete leaf schemas if every branch starts at a non-null JSON
+    object (never a root array) and reaches a non-null leaf, or None if any
+    branch is nullable, non-object where an object is required, or misses a segment."""
     if not isinstance(schema, dict):
         return None
     segs = dotted.split(".")
@@ -305,15 +378,6 @@ def walk_all(schema, dotted):
         for br in branches:
             if _is_nullable(br):
                 return None
-            if idx == 0 and br.get("type") == "array" and not segs[0].startswith("[]"):
-                sub = br.get("items")
-                if not isinstance(sub, dict):
-                    return None
-                got = step(sub, 0, depth + 1)
-                if got is None:
-                    return None
-                leaves.extend(got)
-                continue
             if idx == len(segs):
                 leaves.append(br)
                 continue
@@ -322,6 +386,8 @@ def walk_all(schema, dotted):
             name = seg[:-2] if is_list else seg
             sub = br
             if name:
+                if not _is_object_branch(br):
+                    return None
                 props, _, _ = merge_schema(br)
                 if name not in props:
                     return None
@@ -345,6 +411,50 @@ def walk_all(schema, dotted):
         return leaves
 
     return step(schema, 0)
+
+
+# Explicit create receipt contracts matching Go decoders (receipt.Decode /
+# secretID): when a create matches an entry below, every 2xx response must be
+# a JSON object whose declared field has the exact scalar type across all
+# schema variants. Generic `named` heuristics cannot bypass these checks.
+CREATE_RECEIPTS = {
+    ("POST", "/v2/version"): ("version.id", "integer"),
+    ("POST", "/v2/secret"): ("secret.id", "string"),
+}
+CREATE_TOOL_RECEIPTS = {
+    "secret_add_version": ("version.id", "integer"),
+    "secret_create": ("secret.id", "string"),
+}
+
+
+def receipt_contract(req):
+    """Return (field_path, want_type) for creates with an explicit typed
+    receipt contract, or None for the default id-naming check."""
+    method = (req.get("method") or "").upper()
+    path = (req.get("path") or "").rstrip("/")
+    if (method, path) in CREATE_RECEIPTS:
+        return CREATE_RECEIPTS[(method, path)]
+    for tool in req.get("creates") or []:
+        if tool in CREATE_TOOL_RECEIPTS:
+            return CREATE_TOOL_RECEIPTS[tool]
+    return None
+
+
+def receipt_matches(op, req, receipt_field, receipt_type):
+    """Whether every 2xx response of op is a JSON object whose receipt_field
+    (declared in req['reads']) has type receipt_type on every schema branch."""
+    if receipt_field not in (req.get("reads") or []):
+        return False
+    schemas = success_schemas(op)
+    if not schemas:
+        return False
+    for ss in schemas:
+        if ss is None:
+            return False
+        leaves = walk_all(ss, receipt_field)
+        if not leaves or not all(typed_id_schema(s, receipt_type) for s in leaves):
+            return False
+    return True
 
 
 def walk(schema, dotted):
@@ -674,25 +784,27 @@ def check_request(spec, req):
     # second one (backup_restore, #1580). Such a request says what holds its
     # repeat: "accepted" with the test, or why a second is not made.
     if req.get("creates") and method != "GET":
-        ss = success_schema(op)
-        fields = set(schema_fields(ss)) if ss else set()
-        top = {f for f in fields if "." not in f and "[" not in f}
-        leaf = path.rstrip("/").rsplit("/", 1)[-1]
-        leaf_id = leaf + ".id"
-        leaf_schemas = walk_all(ss, leaf_id) if leaf in top and leaf_id in fields and leaf_id in (req.get("reads") or []) else None
-        named = (
-            "id" in top
-            or (len(top) == 1 and next(iter(top)) + ".id" in fields)
-            or (bool(leaf_schemas) and all(integer_id_schema(s) for s in leaf_schemas))
-        )
+        contract = receipt_contract(req)
         if re.search(r"/\{[^}]+\}/action$", path):
             add("error", "create-answer-no-id",
                 "создание — действие над другим ресурсом: ответ называет его, а не созданное; повтор принятого запроса, "
                 "ресурс которого ещё не в списке, шлёт второй — объявите в accepted тест, который это держит")
-        elif not named:
-            add("error", "create-answer-no-id",
-                "ответ создания не несёт id созданного: повтор принятого запроса, ресурс которого ещё не в списке, "
-                "шлёт второй — объявите в accepted тест, который это держит, либо почему второй не создаётся")
+        elif contract is not None:
+            receipt_field, receipt_type = contract
+            if not receipt_matches(op, req, receipt_field, receipt_type):
+                add("error", "create-answer-no-id",
+                    f"ответ создания не несёт квитанцию `{receipt_field}` типа {receipt_type} в каждом успешном объекте: "
+                    "повтор принятого запроса, ресурс которого ещё не в списке, шлёт второй — объявите в accepted тест, "
+                    "который это держит, либо почему второй не создаётся")
+        else:
+            ss = success_schema(op)
+            fields = set(schema_fields(ss)) if ss else set()
+            top = {f for f in fields if "." not in f and "[" not in f}
+            named = "id" in top or (len(top) == 1 and next(iter(top)) + ".id" in fields)
+            if not named:
+                add("error", "create-answer-no-id",
+                    "ответ создания не несёт id созданного: повтор принятого запроса, ресурс которого ещё не в списке, "
+                    "шлёт второй — объявите в accepted тест, который это держит, либо почему второй не создаётся")
 
     # --- fields of impact (CLAUDE.md §6, axis 4): each is a field of the body ---
     impact = req.get("impact") or {}

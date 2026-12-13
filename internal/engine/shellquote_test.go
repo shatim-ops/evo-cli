@@ -62,62 +62,101 @@ func TestCLIHintCommands_SingleQuoteShellMetacharacters(t *testing.T) {
 	)
 
 	t.Run("AdoptedVM", func(t *testing.T) {
-		i18n.SetLang(i18n.RU)
-		t.Cleanup(func() { i18n.SetLang(i18n.EN) })
 		recorded := time.Now()
+		const (
+			newlineID = "vm-1\nline-2"
+			escID     = "vm-1\x1b[31m"
+		)
 
-		for _, tc := range []struct {
-			name    string
-			id      string
-			wantCmd string
-			badCmd  string
-		}{
-			{"uuid", validUUID, "evo vm delete " + singleUUID, ""},
-			{"metachar", specialID, "evo vm delete " + singleSpec, "evo vm delete " + doubleSpec},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				rec := state.DeploymentRecord{ID: tc.id, VMID: tc.id, CreatedAt: recorded}
-				vm := &provision.VM{ID: tc.id, CreatedAt: recorded.Add(-24 * time.Hour)}
-				var ce *clerrors.CLIError
-				if err := AdoptedVM(rec, vm); !stderrors.As(err, &ce) {
-					t.Fatalf("AdoptedVM = %v, want CLIError", err)
-				}
-				if !strings.Contains(ce.Message, strconv.Quote(tc.id)) {
-					t.Errorf("prose message should keep strconv.Quote: %q", ce.Message)
-				}
-				if !strings.Contains(ce.Hint, tc.wantCmd) {
-					t.Errorf("RU hint = %q, want %q", ce.Hint, tc.wantCmd)
-				}
-				if tc.badCmd != "" && strings.Contains(ce.Hint, tc.badCmd) {
-					t.Errorf("RU hint must not contain %q: %q", tc.badCmd, ce.Hint)
-				}
-			})
-		}
+		for _, lang := range []string{i18n.RU, i18n.EN} {
+			t.Run(lang, func(t *testing.T) {
+				i18n.SetLang(lang)
+				t.Cleanup(func() { i18n.SetLang(i18n.EN) })
 
-		for _, badCase := range []struct {
-			name string
-			id   string
-		}{
-			{"apostrophe", quoteID},
-			{"non_printable", nonPrintID},
-		} {
-			t.Run(badCase.name, func(t *testing.T) {
-				rec := state.DeploymentRecord{ID: badCase.id, VMID: badCase.id, CreatedAt: recorded}
-				vm := &provision.VM{ID: badCase.id, CreatedAt: recorded.Add(-24 * time.Hour)}
-				var ce *clerrors.CLIError
-				if err := AdoptedVM(rec, vm); !stderrors.As(err, &ce) {
-					t.Fatalf("AdoptedVM = %v, want CLIError", err)
-				}
-				for _, raw := range []string{"\n", "\r", "\x1b"} {
-					if strings.Contains(ce.Hint, raw) {
-						t.Errorf("hint contains raw %q: %q", raw, ce.Hint)
-					}
-				}
-				if strings.Contains(ce.Hint, "evo vm delete") {
-					t.Errorf("%s ID must not emit broken delete command: %q", badCase.name, ce.Hint)
-				}
-				if !strings.Contains(ce.Hint, strconv.Quote(badCase.id)) || !strings.Contains(ce.Hint, "evo vm list") {
-					t.Errorf("hint should show diagnostic ID and evo vm list: %q", ce.Hint)
+				for _, tc := range []struct {
+					name    string
+					id      string
+					safe    bool
+					wantCmd string
+					badCmd  string
+				}{
+					{"uuid", validUUID, true, "evo vm delete " + singleUUID, ""},
+					{"metachar", specialID, true, "evo vm delete " + singleSpec, "evo vm delete " + doubleSpec},
+					{"apostrophe", quoteID, false, "", ""},
+					{"newline", newlineID, false, "", ""},
+					{"esc", escID, false, "", ""},
+					{"non_printable", nonPrintID, false, "", ""},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						rec := state.DeploymentRecord{ID: tc.id, VMID: tc.id, CreatedAt: recorded}
+						vm := &provision.VM{ID: tc.id, CreatedAt: recorded.Add(-24 * time.Hour)}
+						var ce *clerrors.CLIError
+						if err := AdoptedVM(rec, vm); !stderrors.As(err, &ce) {
+							t.Fatalf("AdoptedVM = %v, want CLIError", err)
+						}
+						if ce.Code != clerrors.CodeUsage {
+							t.Errorf("code = %q, want USAGE", ce.Code)
+						}
+						if !strings.Contains(ce.Message, strconv.Quote(tc.id)) {
+							t.Errorf("prose message should keep strconv.Quote: %q", ce.Message)
+						}
+						for _, raw := range []string{"\n", "\r", "\x1b"} {
+							if strings.Contains(ce.Message, raw) {
+								t.Errorf("message contains raw %q: %q", raw, ce.Message)
+							}
+							if strings.Contains(ce.Hint, raw) {
+								t.Errorf("hint contains raw %q: %q", raw, ce.Hint)
+							}
+						}
+						if lang == i18n.RU {
+							for _, want := range []string{
+								"Спросите человека, чья это ВМ",
+								"если его и больше не нужна",
+								"если нет — не трогайте её",
+							} {
+								if !strings.Contains(ce.Hint, want) {
+									t.Errorf("RU hint missing %q: %q", want, ce.Hint)
+								}
+							}
+							for _, imperative := range []string{"найдите", "удалите"} {
+								if strings.Contains(strings.ToLower(ce.Hint), imperative) {
+									t.Errorf("RU hint must not use unconditional imperative %q: %q", imperative, ce.Hint)
+								}
+							}
+							if tc.safe {
+								if !strings.Contains(ce.Hint, tc.wantCmd) {
+									t.Errorf("RU hint = %q, want %q", ce.Hint, tc.wantCmd)
+								}
+								if tc.badCmd != "" && strings.Contains(ce.Hint, tc.badCmd) {
+									t.Errorf("RU hint must not contain %q: %q", tc.badCmd, ce.Hint)
+								}
+							} else {
+								if strings.Contains(ce.Hint, "evo vm delete") {
+									t.Errorf("%s ID must not emit broken delete command: %q", tc.name, ce.Hint)
+								}
+								for _, want := range []string{strconv.Quote(tc.id), "evo vm list", "консоли Cloud.ru", "он сам находит", "и удаляет"} {
+									if !strings.Contains(ce.Hint, want) {
+										t.Errorf("RU unsafe hint missing %q: %q", want, ce.Hint)
+									}
+								}
+							}
+						} else {
+							for _, want := range []string{
+								"Ask the person whose VM it is",
+								"if it is theirs and no longer needed",
+								"they delete it by its id",
+								"vm_delete " + strconv.Quote(tc.id),
+								"if it is not, leave it",
+							} {
+								if !strings.Contains(ce.Hint, want) {
+									t.Errorf("EN hint missing %q: %q", want, ce.Hint)
+								}
+							}
+							if strings.Contains(ce.Hint, "evo vm delete") {
+								t.Errorf("EN hint must not emit shell delete command: %q", ce.Hint)
+							}
+						}
+					})
 				}
 			})
 		}

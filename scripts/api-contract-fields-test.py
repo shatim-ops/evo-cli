@@ -313,11 +313,16 @@ paths:
       requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}
       responses:
         "200": {content: {application/json: {schema: {type: object, properties: {id: {type: string}}}}}}
-  /v1/version:
+  /v2/version:
     post:
       requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}
       responses:
-        "200": {content: {application/json: {schema: {type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer}}}}}}}}
+        "200": {content: {application/json: {schema: {type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer}}}}}}}}
+  /v2/secret:
+    post:
+      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}
+      responses:
+        "200": {content: {application/json: {schema: {type: object, properties: {secret: {type: object, properties: {id: {type: string}}}}}}}}
 """
 
 
@@ -379,24 +384,23 @@ class CreateAnswer(unittest.TestCase):
         self.assertEqual(lines, [])
 
     def test_wrapped_leaf_object_with_read_id_is_named(self):
-        # A response with both parent and created objects names what it made
-        # when evo explicitly reads <leaf>.id (e.g. POST /v2/version reading version.id)
-        # and every branch of the schema types <leaf>.id as a non-null integer
-        # matching receipt.Number("version.id").
-        self.requests = [{"method": "POST", "path": "/v1/version", "creates": ["thing_create"], "body": ["name"], "reads": ["version.id"]}]
+        # POST /v2/version (secret_add_version) names what it made when evo reads
+        # version.id and every 2xx response object types version.id as a non-null
+        # positive integer matching receipt.Number("version.id").
+        self.requests = [{"method": "POST", "path": "/v2/version", "creates": ["secret_add_version"], "body": ["name"], "reads": ["version.id"]}]
         rc, lines = self.run_check()
         self.assertEqual(rc, 0, lines)
         self.assertEqual(lines, [])
         # Without reading version.id, the check still fails.
-        self.requests[0]["reads"] = ["parent.id"]
+        self.requests[0]["reads"] = ["secret.id"]
         rc, lines = self.run_check()
         self.assertEqual(rc, 1, lines)
         self.assertEqual(len(lines), 1, lines)
 
     def test_wrapped_leaf_object_id_schema_types(self):
-        # Only non-null integer satisfies <leaf>.id (matching receipt.Number);
-        # string, number, object, boolean, array and nullable integer must fail.
-        self.requests = [{"method": "POST", "path": "/v1/version", "creates": ["thing_create"], "body": ["name"], "reads": ["version.id"]}]
+        # Only non-null positive integer satisfies POST /v2/version's version.id;
+        # string, number, object, boolean, array, zero-bounded and nullable integer must fail.
+        self.requests = [{"method": "POST", "path": "/v2/version", "creates": ["secret_add_version"], "body": ["name"], "reads": ["version.id"]}]
         spec_path = os.path.join(self.dir, "specs", "svc", "api.yaml")
         cases = [
             ("{type: integer}", 0),
@@ -409,6 +413,8 @@ class CreateAnswer(unittest.TestCase):
             ("{type: array, items: {type: integer}}", 1),
             ("{type: integer, nullable: true}", 1),
             ('{type: [integer, "null"]}', 1),
+            ("{type: integer, maximum: 0}", 1),
+            ("{type: integer, enum: [0, 1]}", 1),
             ("{oneOf: [{type: integer}, {type: boolean}]}", 1),
             ("{oneOf: [{type: boolean}, {type: integer}]}", 1),
             ("{oneOf: [{type: integer}, {type: string}]}", 1),
@@ -430,13 +436,13 @@ class CreateAnswer(unittest.TestCase):
     def test_wrapped_leaf_object_composite_variants_order_independent(self):
         # Mixed oneOf/anyOf at root or nested object must fail regardless of branch order;
         # a nullable wrapper object or missing branch must also fail.
-        self.requests = [{"method": "POST", "path": "/v1/version", "creates": ["thing_create"], "body": ["name"], "reads": ["version.id"]}]
+        self.requests = [{"method": "POST", "path": "/v2/version", "creates": ["secret_add_version"], "body": ["name"], "reads": ["version.id"]}]
         spec_path = os.path.join(self.dir, "specs", "svc", "api.yaml")
-        base_schema = "{type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer}}}}}"
-        br_int = "{type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer}}}}}"
-        br_bool = "{type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: boolean}}}}}"
-        br_str = "{type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: string}}}}}"
-        br_no_ver = "{type: object, properties: {parent: {type: object, properties: {id: {type: string}}}}}"
+        base_schema = "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer}}}}}"
+        br_int = "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer}}}}}"
+        br_bool = "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: boolean}}}}}"
+        br_str = "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: string}}}}}"
+        br_no_ver = "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}}}"
         cases = [
             ("root_oneOf_int_then_bool", f"{{oneOf: [{br_int}, {br_bool}]}}", 1),
             ("root_oneOf_bool_then_int", f"{{oneOf: [{br_bool}, {br_int}]}}", 1),
@@ -445,9 +451,9 @@ class CreateAnswer(unittest.TestCase):
             ("root_oneOf_missing_version", f"{{oneOf: [{br_int}, {br_no_ver}]}}", 1),
             ("root_anyOf_int_then_bool", f"{{anyOf: [{br_int}, {br_bool}]}}", 1),
             ("root_oneOf_all_int", f"{{oneOf: [{br_int}, {br_int}]}}", 0),
-            ("nested_version_oneOf_int_then_bool", "{type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, version: {oneOf: [{type: object, properties: {id: {type: integer}}}, {type: object, properties: {id: {type: boolean}}}]}}}", 1),
-            ("nested_version_oneOf_bool_then_int", "{type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, version: {oneOf: [{type: object, properties: {id: {type: boolean}}}, {type: object, properties: {id: {type: integer}}}]}}}", 1),
-            ("nullable_version_object", "{type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, version: {type: object, nullable: true, properties: {id: {type: integer}}}}}", 1),
+            ("nested_version_oneOf_int_then_bool", "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {oneOf: [{type: object, properties: {id: {type: integer}}}, {type: object, properties: {id: {type: boolean}}}]}}}", 1),
+            ("nested_version_oneOf_bool_then_int", "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {oneOf: [{type: object, properties: {id: {type: boolean}}}, {type: object, properties: {id: {type: integer}}}]}}}", 1),
+            ("nullable_version_object", "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, nullable: true, properties: {id: {type: integer}}}}}", 1),
         ]
         for label, resp_schema, want_rc in cases:
             with self.subTest(label=label):
@@ -455,6 +461,110 @@ class CreateAnswer(unittest.TestCase):
                 self.assertNotEqual(spec, CREATE_SPEC, label)
                 with open(spec_path, "w") as f:
                     f.write(spec)
+                rc, lines = self.run_check()
+                self.assertEqual(rc, want_rc, (label, lines))
+                if want_rc == 0:
+                    self.assertEqual(lines, [], label)
+                else:
+                    self.assertEqual(len(lines), 1, (label, lines))
+                    self.assertIn("create-answer-no-id", lines[0])
+
+    def test_explicit_receipt_contracts_reject_incompatible_schemas(self):
+        # Explicit receipt contracts bind each create path to its Go decoder:
+        # /v2/secret requires string secret.id, /v2/version requires integer version.id,
+        # both require a root JSON object across every 2xx response, and generic
+        # `named` heuristics (top-level id, single wrapper, root array) cannot bypass them.
+        spec_path = os.path.join(self.dir, "specs", "svc", "api.yaml")
+        cases = [
+            (
+                "secret_two_objects_integer_id",
+                "/v2/secret", "secret_create", ["secret.id"],
+                '        "200": {content: {application/json: {schema: {type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, secret: {type: object, properties: {id: {type: integer}}}}}}}}',
+                1,
+            ),
+            (
+                "secret_single_wrapper_string_id",
+                "/v2/secret", "secret_create", ["secret.id"],
+                '        "200": {content: {application/json: {schema: {type: object, properties: {secret: {type: object, properties: {id: {type: string}}}}}}}}',
+                0,
+            ),
+            (
+                "secret_single_wrapper_integer_id",
+                "/v2/secret", "secret_create", ["secret.id"],
+                '        "200": {content: {application/json: {schema: {type: object, properties: {secret: {type: object, properties: {id: {type: integer}}}}}}}}',
+                1,
+            ),
+            (
+                "secret_root_array_string_id",
+                "/v2/secret", "secret_create", ["secret.id"],
+                '        "200": {content: {application/json: {schema: {type: array, items: {type: object, properties: {secret: {type: object, properties: {id: {type: string}}}}}}}}}',
+                1,
+            ),
+            (
+                "secret_top_id_and_integer_secret_id",
+                "/v2/secret", "secret_create", ["secret.id"],
+                '        "200": {content: {application/json: {schema: {type: object, properties: {id: {type: string}, secret: {type: object, properties: {id: {type: integer}}}}}}}}',
+                1,
+            ),
+            (
+                "version_two_objects_integer_id",
+                "/v2/version", "secret_add_version", ["version.id"],
+                '        "200": {content: {application/json: {schema: {type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer}}}}}}}}',
+                0,
+            ),
+            (
+                "version_root_array_integer_id",
+                "/v2/version", "secret_add_version", ["version.id"],
+                '        "200": {content: {application/json: {schema: {type: array, items: {type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer}}}}}}}}}',
+                1,
+            ),
+            (
+                "version_single_wrapper_string_id",
+                "/v2/version", "secret_add_version", ["version.id"],
+                '        "200": {content: {application/json: {schema: {type: object, properties: {version: {type: object, properties: {id: {type: string}}}}}}}}',
+                1,
+            ),
+            (
+                "version_top_id_and_string_version_id",
+                "/v2/version", "secret_add_version", ["version.id"],
+                '        "200": {content: {application/json: {schema: {type: object, properties: {id: {type: string}, version: {type: object, properties: {id: {type: string}}}}}}}}',
+                1,
+            ),
+            (
+                "version_second_2xx_string_id",
+                "/v2/version", "secret_add_version", ["version.id"],
+                '        "200": {content: {application/json: {schema: {type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer}}}}}}}}\n'
+                '        "201": {content: {application/json: {schema: {type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: string}}}}}}}}',
+                1,
+            ),
+            (
+                "version_second_2xx_without_schema",
+                "/v2/version", "secret_add_version", ["version.id"],
+                '        "200": {content: {application/json: {schema: {type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer}}}}}}}}\n'
+                '        "204": {description: no content}',
+                1,
+            ),
+            (
+                "unrelated_path_two_objects_integer_leaf_id",
+                "/v1/other", "thing_create", ["other.id"],
+                '        "200": {content: {application/json: {schema: {type: object, properties: {parent: {type: object, properties: {id: {type: string}}}, other: {type: object, properties: {id: {type: integer}}}}}}}}',
+                1,
+            ),
+        ]
+        for label, path, tool, reads, responses, want_rc in cases:
+            with self.subTest(label=label):
+                spec = (
+                    "openapi: 3.0.0\n"
+                    "paths:\n"
+                    f"  {path}:\n"
+                    "    post:\n"
+                    "      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}\n"
+                    "      responses:\n"
+                    f"{responses}\n"
+                )
+                with open(spec_path, "w") as f:
+                    f.write(spec)
+                self.requests = [{"method": "POST", "path": path, "creates": [tool], "body": ["name"], "reads": reads}]
                 rc, lines = self.run_check()
                 self.assertEqual(rc, want_rc, (label, lines))
                 if want_rc == 0:

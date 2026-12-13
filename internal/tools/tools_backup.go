@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
@@ -824,7 +825,8 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 		dp.Add("action", "restore")
 		dp.Add("backup_id", id)
 		dp.Add("backup_name", b["name"])
-		dp.Add("source_disk", fmt.Sprintf("%s (%s)", srcName, quoteCloud(fmt.Sprint(r["resource_id"]))))
+		srcID := strings.ReplaceAll(quoteCloud(fmt.Sprint(r["resource_id"])), string(utf8.RuneError), `\ufffd`)
+		dp.Add("source_disk", fmt.Sprintf("%s (%s)", engine.PreviewText(srcName), srcID))
 		dp.Add("source_exists", r["resource_exists"])
 		dp.Add("disk_type_from", typeFrom)
 		dp.Add("unchanged", i18n.T("the backup and the disk it was made of", "копия и диск, из которого она сделана"))
